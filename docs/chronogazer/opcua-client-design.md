@@ -1,7 +1,7 @@
 # ChronoGazer の OPC UA のクライアント（共有のドライバ）の設計
 
 作成日: 2026-11-24
-状態: **設計確定（2026-11-24 のオーナー決定を記録。§7 の 11 項目も同日に決めた。2026-11-26: §6 の段 1 の banto-opcua 側は v0.3.3 で済み、Hub の固定も v0.3.3 に上げた（#1332。None・Anonymous の公開は `with_none_endpoint(true)` で保つ）。段 2 のうち Hub のサーバーの側（型・説明・単位・レンジ）は 2026-11-27 に済んだ。管理画面の LAN への公開の注意は設定画面（ConnectivitySection.svelte「LAN への公開に注意」）に既にある。NodeId を写す口は `/tags` の行のメニュー「OPC UA の NodeId をコピー」で済んだ（admin のみ。Namespace URI が admin 限定の設定 API にあるため）。段 2 は完了。段 3 に着手: 最初の PR で `banto-driver-api` に品質と時刻の口を足した。2 本目で `crates/banto-driver-opcua`（周期 Read・Write、None・Anonymous、購読なし）を作った。`banto-drivers` への登録（2026-11-28、slmp・modbus-tcp の後ろ）と、接続の画面の「平文・匿名」の注意書き（Hub・ChronoGazer の両方）も済んだ。収集（`banto-collect`）は `read_batch_detailed` で読み、Uncertain は値つきの保存された Stale（値は現在値に保持・Hub の通常の画面では出さない、記録は値なし、しきい値は判定しない）にする（Good に見せない）。SourceTimestamp は次の PR。素の `read_batch`（いま読む・接続の試験）は品質を持たないので Uncertain を Bad（`ItemError::Device`）にする）**
+状態: **設計確定（2026-11-24 のオーナー決定を記録。§7 の 11 項目も同日に決めた。2026-11-26: §6 の段 1 の banto-opcua 側は v0.3.3 で済み、Hub の固定も v0.3.3 に上げた（#1332。None・Anonymous の公開は `with_none_endpoint(true)` で保つ）。段 2 のうち Hub のサーバーの側（型・説明・単位・レンジ）は 2026-11-27 に済んだ。管理画面の LAN への公開の注意は設定画面（ConnectivitySection.svelte「LAN への公開に注意」）に既にある。NodeId を写す口は `/tags` の行のメニュー「OPC UA の NodeId をコピー」で済んだ（admin のみ。Namespace URI が admin 限定の設定 API にあるため）。段 2 は完了。段 3 に着手: 最初の PR で `banto-driver-api` に品質と時刻の口を足した。2 本目で `crates/banto-driver-opcua`（周期 Read・Write、None・Anonymous、購読なし）を作った。`banto-drivers` への登録（2026-11-28、slmp・modbus-tcp の後ろ）と、接続の画面の「平文・匿名」の注意書き（Hub・ChronoGazer の両方）も済んだ。収集（`banto-collect`）は `read_batch_detailed` で読み、Uncertain は値つきの保存された Stale（値は現在値に保持・Hub の通常の画面では出さない、記録は値なし、しきい値は判定しない）にする（Good に見せない）。SourceTimestamp は現在値に載せ、Hub は機器の時刻（無ければ採取の時刻）を `source_time_ms` に出す。記録は周期の時刻のまま。素の `read_batch`（いま読む・接続の試験）は品質を持たないので Uncertain を Bad（`ItemError::Device`）にする）**
 関連: [#1324](https://github.com/tyaro/banto-industrial/issues/1324)（Hub 経由の専用のつなぎをやめ、OPC UA でつなぐ）、[#678](https://github.com/tyaro/banto-industrial/issues/678)（OPC UA のクライアントのドライバ）、[#383](https://github.com/tyaro/banto-industrial/issues/383)（3 ドライバの決定。この設計で改める）、[#700](https://github.com/tyaro/banto-industrial/pull/700)（OPC UA のクライアントは WASM の対象外）、[#1306](https://github.com/tyaro/banto-industrial/issues/1306)（記録の持ち主は ChronoGazer）、tyaro/banto-opcua の [ADR-0005](https://github.com/tyaro/banto-opcua/blob/v0.2.0/docs/adr/0005-client-as-hub-driver.md)・[ADR-0006](https://github.com/tyaro/banto-opcua/blob/v0.2.0/docs/adr/0006-client-subscription-latest-values.md)、提案 [banto-opcua#54](https://github.com/tyaro/banto-opcua/issues/54)（セキュリティ）・[#55](https://github.com/tyaro/banto-opcua/issues/55)（属性）・[#56](https://github.com/tyaro/banto-opcua/issues/56)（型）、[記録計要件](recorder-requirements.md) §7、[画面改善案](chronogazer-ui-improvement-proposal.md) §5、[タグサーバーの設計](../hub/tag-server-design.md) §3.4.1・§5.5、[Driver API の設計](../hub/driver/banto-driver-api-design.md)
 
 ## 1. 目的と範囲・決まったこと
@@ -183,7 +183,10 @@ ChronoGazer の記録は `f64` と bit だけ（§2.2）。ChronoGazer で受け
 - **記録の時刻**（§7 の 1 で決めた）: **今と同じく周期の時刻（ホストの時計の `ptime_ms`）で記録し、SourceTimestamp は記録に使わない**。
   - 保存は「1 周期 = 1 行 = 1 つの時刻」なので（§2.2）、タグごとの SourceTimestamp を時刻として残す場所が無い。グループの中で時刻がばらばらになり、行の形を変えることになる。
   - SourceTimestamp は相手によって当てにならない。付けないサーバーがある（ADR-0005: 部品は現在時刻で補わない）、機器の時計がずれている（#1162 の PLC の時計）、購読ではサーバーの既定のフィルタ（値か StatusCode が変わったら通知）のため、値が変わらない間は最後に変わったときの時刻のまま。SourceTimestamp で鮮度を判定すると、変わらない定常値が古く見える。今の Hub 経由の H4（Hub の `t` で鮮度を判定しない）と同じく、鮮度の判定にも使わない。
-  - なお Hub の OPC UA サーバーは、照合の鍵（`opcua.rs` の `ReadingKey`）に採取の時刻を含むので、周期 Read では値が同じでも Hub の採取ごとに SourceTimestamp が進む見込み（コードからの推定。段 4 で確かめる）。
+  - Hub の OPC UA サーバーの SourceTimestamp（2026-11-28、PR #1361 のオーナーのレビューで直した）は、上流の時刻があるかで分かれる。
+    - 上流が時刻を付けないタグ（SLMP・Modbus と、時刻を付けない OPC UA サーバー）: SourceTimestamp は Hub の採取の時刻で、Good を採取するたびに進む。
+    - 上流が SourceTimestamp を付けるタグ: 上流の時刻をミリ秒の精度で出し（§3.6）、上流が同じ時刻を返す間は進まない。
+    - どちらの場合も、Good を採取するたびに更新を送り、ServerTimestamp（Hub が値を受けた・確かめた時刻、Part 4 §7.11.4）を進める（照合の鍵 `ReadingKey` に Good の採取の時刻を含める）。Stale・Bad の間は、品質か時刻が変わるまで送らない。
   - SourceTimestamp は、ドライバから受け取って現在値の画面の診断（「機器の時刻」）に出す程度に留める（段 4 の任意）。
 - #678（Hub）では「SourceTimestamp があれば採取の時刻に使い、無ければ受けた時刻」と決めている。Hub は値ごとに時刻を持てるので、Hub と ChronoGazer で使い方が違ってよい。
 
@@ -195,7 +198,12 @@ Uncertain（Stale）と SourceTimestamp をドライバから渡すために、`
   - trait に既定つきのメソッドを足すのは破壊的変更にならない（設計 §9.1 と同じ考え）。`Value` は変えない。
   - 使う側（`banto-collect` の周期の収集）は新しいメソッドを呼び、Uncertain を**保存された Stale**として扱う（値は現在値に保持、履歴は値なしの行、しきい値は判定しない、`last_good_ms` は進めない。外部タグの Stale と同じ経路）。素の `read_batch`（いま読む・接続の試験）は品質を持たないので Uncertain は `ItemError::Device`（Good の値と並びは詳細の読みと同じ、違うのは値つき Uncertain だけ）。
   - **「値は保持」の範囲（2026-11-28 オーナーの指摘）**: Stale の値は現在値と Hub の WS（`v`・`q`）には載るが、Hub の通常の画面（`monitorCellDisplay` を使うタグ一覧・モニタ・見張り）は今までどおり値を出さない。最初の Good の前は「-- / 未確認」、Good の後は「-- / 陳腐化」。運転員向けの表示は変えない。「未確認」は「まだ良好な品質の値を受けていない」の意味で、応答はあるが Uncertain だけのタグもここに入る。
-- **段 3 の最初の PR で足した**（`Session::read_batch_detailed`・`Reading`・`ReadQuality`。`banto-driver-api` の未公開の 0.3.0 に入れた。broker の `read_detailed` と `banto-collect` の収集は後続の PR で使うようにした。SourceTimestamp を現在値に載せるのは次の PR）。
+- **段 3 の最初の PR で足した**（`Session::read_batch_detailed`・`Reading`・`ReadQuality`。`banto-driver-api` の未公開の 0.3.0 に入れた。broker の `read_detailed` と `banto-collect` の収集は後続の PR で使うようにした。SourceTimestamp は現在値の `CurrentReading::source_time_ms` に載せた（最後の Good の機器の時刻、無ければその採取の時刻。Bad・Stale では前の値を保つ）。Hub は `CurrentView::source_time_ms` に出し、Hub の OPC UA サーバーの SourceTimestamp に使う。記録は周期の時刻のまま）。
+- **Hub は上流の値を正規化して出し直す。そのまま中継はしない**（2026-11-28、PR #1361 のオーナーのレビュー）。上流の OPC UA サーバーから読んだタグを Hub の OPC UA サーバーで公開し直すとき、次の点が上流と違う。
+  - 時刻はミリ秒に丸める。Driver API の `source_time_ms` も Hub の現在値もミリ秒なので、上流の `.1234000` 秒と `.1239000` 秒はどちらも `.1230000` 秒になる。100 ns の精度は保たない。
+  - StatusCode は Good・Uncertain・Bad の 3 つにまとめる。Uncertain の細かい符号は保たず、Hub では `UncertainLastUsableValue` になる。
+  - Stale・Bad の SourceTimestamp は、品質が変わった時刻（`quality_since_ms`）にする。上流が返した Uncertain の SourceTimestamp もこれで、上流の時刻ではない。
+  - 上流が返した Uncertain を、Hub が作る通信断・鮮度切れの Stale と分けて、上流の StatusCode と SourceTimestamp を保って中継する（Part 4 §7.11.3 に沿う）か。PR #1361 のレビューで分ける案が出た。オーナーの判断待ち。
 - 別案: `ItemError` に「Uncertain」を足す。足すのは易しいが、値を持てない（UncertainLastUsableValue の値を捨てる）うえ、エラーとして数えられるので採らない。
 - 書き込みの途中の切断（ADR-0005 の `WriteOutcome` の `Unknown`・`NotSent`）を返す形も Hub の #678 で要る。→ `ItemError::Indeterminate` を足した（`banto-driver-api` 0.3.0、未公開。WIT には足さない: WASM のゲストは Write を分けて送らない）。ChronoGazer は書かないので、これ以上はこの設計では扱わない。
 

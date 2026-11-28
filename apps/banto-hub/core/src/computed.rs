@@ -215,6 +215,8 @@ impl ServerTagStore {
                 quality: s.quality,
             },
             last_good_ms: s.last_good_ms,
+            // No device clock for a server-side tag: the receive time.
+            source_time_ms: s.last_good_ms,
             quality_since_ms: Some(s.quality_since_ms),
         })
     }

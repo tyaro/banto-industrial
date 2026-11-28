@@ -44,6 +44,11 @@
 //! since collection started - a restart builds a fresh collector and a fresh
 //! cache). A non-finite Good value (NaN/±∞ from a float register) does not
 //! count: the display layers publish it as Bad (no usable value).
+//! Alongside it the entry keeps [`CurrentReading::source_time_ms`]: the
+//! device's time (an OPC UA SourceTimestamp) of that same last usable Good
+//! sample, or its `ptime_ms` when the device gave none. It moves and is held
+//! exactly like `last_good_ms`; `last_good_ms` itself stays the receive time.
+//! Records never use it (they keep the period time).
 //! Exposed through [`CurrentValuesHandle::snapshot_readings`]; the plain
 //! [`CurrentValuesHandle::get`]/[`CurrentValuesHandle::snapshot`] and
 //! [`CurrentSample`] are unchanged. banto-hub's server tag store tracks
@@ -122,6 +127,13 @@ pub struct CurrentReading {
     /// `ptime_ms` of the last Good sample with a finite value; `None` = none
     /// since this cache was created. Never advanced by Bad samples.
     pub last_good_ms: Option<i64>,
+    /// The device's time of the last usable Good sample (an OPC UA
+    /// SourceTimestamp), or that sample's `ptime_ms` when the device gave no
+    /// time. Moves together with `last_good_ms` (Good with a finite value
+    /// only) and is kept through Bad and Stale (Uncertain included). `None`
+    /// until the first such sample. Records never use it (they keep the
+    /// period time).
+    pub source_time_ms: Option<i64>,
     /// First timestamp of the current effective quality; derived Stale uses
     /// the deterministic threshold crossing rather than the read time.
     /// Missing/non-finite Good values count as Bad for this metadata, as
@@ -142,6 +154,8 @@ struct Entry {
     period_ms: u32,
     /// See [`CurrentReading::last_good_ms`].
     last_good_ms: Option<i64>,
+    /// See [`CurrentReading::source_time_ms`].
+    source_time_ms: Option<i64>,
     quality_since_ms: i64,
 }
 
@@ -245,6 +259,7 @@ impl CurrentValuesHandle {
     /// external-source task (`crate::external`) may also pass
     /// [`Quality::Stale`] when the source itself labelled the value stale
     /// (module doc, "Stored Stale").
+    #[cfg(test)]
     pub(crate) fn set(
         &self,
         tag_key: &str,
@@ -253,17 +268,33 @@ impl CurrentValuesHandle {
         stored_quality: Quality,
         period_ms: u32,
     ) {
+        self.set_with_source_time(tag_key, value, ptime_ms, stored_quality, period_ms, None);
+    }
+
+    /// [`Self::set`] with the device's time of a Good sample
+    /// ([`CurrentReading::source_time_ms`]); `None` falls back to `ptime_ms`.
+    /// Ignored unless the sample is usable (Good, finite).
+    pub(crate) fn set_with_source_time(
+        &self,
+        tag_key: &str,
+        value: Option<f64>,
+        ptime_ms: i64,
+        stored_quality: Quality,
+        period_ms: u32,
+        source_time_ms: Option<i64>,
+    ) {
         let mut map = self
             .map
             .write()
             .expect("current-value cache lock poisoned (a writer panicked)");
         let usable = stored_quality == Quality::Good && value.is_some_and(f64::is_finite);
-        let last_good_ms = if usable {
+        let (last_good_ms, source_time_ms) = if usable {
             // Lock order (module doc): map, then history.
             self.good_history.record(tag_key);
-            Some(ptime_ms)
+            (Some(ptime_ms), Some(source_time_ms.unwrap_or(ptime_ms)))
         } else {
-            map.get(tag_key).and_then(|previous| previous.last_good_ms)
+            map.get(tag_key)
+                .map_or((None, None), |p| (p.last_good_ms, p.source_time_ms))
         };
         let effective_quality = if stored_quality == Quality::Good && !usable {
             Quality::Bad
@@ -293,6 +324,7 @@ impl CurrentValuesHandle {
                 stored_quality,
                 period_ms,
                 last_good_ms,
+                source_time_ms,
                 quality_since_ms,
             },
         );
@@ -340,6 +372,7 @@ impl CurrentValuesHandle {
         CurrentReading {
             sample,
             last_good_ms: entry.last_good_ms,
+            source_time_ms: entry.source_time_ms,
             quality_since_ms: Some(quality_since_ms),
         }
     }
@@ -708,6 +741,40 @@ mod tests {
         let reading = handle.snapshot_readings()["t1"];
         assert_eq!(reading.sample.quality, Quality::Stale);
         assert_eq!(reading.last_good_ms, Some(1_000));
+    }
+
+    #[test]
+    fn source_time_is_the_device_time_else_the_receive_time_and_is_held() {
+        let (handle, _clock) = handle_at(1_000);
+        let src = |h: &CurrentValuesHandle| h.snapshot_readings()["t1"].source_time_ms;
+        assert_eq!(handle.get_reading("t1"), None);
+        // Good with a device time: the device time; last_good_ms stays the ptime.
+        handle.set_with_source_time("t1", Some(1.0), 1_000, Quality::Good, 1_000, Some(950));
+        let reading = handle.snapshot_readings()["t1"];
+        assert_eq!(reading.source_time_ms, Some(950));
+        assert_eq!(reading.last_good_ms, Some(1_000));
+        // Bad and a stored Stale (Uncertain) hold the previous one, even if
+        // they carry a time.
+        handle.set("t1", None, 1_100, Quality::Bad, 1_000);
+        assert_eq!(src(&handle), Some(950));
+        handle.set_with_source_time("t1", Some(2.0), 1_200, Quality::Stale, 1_000, Some(1_190));
+        assert_eq!(src(&handle), Some(950));
+        // A non-finite Good is not usable: held too.
+        handle.set_with_source_time(
+            "t1",
+            Some(f64::NAN),
+            1_300,
+            Quality::Good,
+            1_000,
+            Some(1_290),
+        );
+        assert_eq!(src(&handle), Some(950));
+        // Good without a device time: the receive time.
+        handle.set("t1", Some(3.0), 1_400, Quality::Good, 1_000);
+        assert_eq!(src(&handle), Some(1_400));
+        // Never a usable sample: none.
+        handle.set("t2", None, 1_000, Quality::Bad, 1_000);
+        assert_eq!(handle.snapshot_readings()["t2"].source_time_ms, None);
     }
 
     /// #383 段階3 P3: a stored Stale (an external source's own label) reads
