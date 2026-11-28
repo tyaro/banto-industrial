@@ -3411,6 +3411,7 @@ mod tests {
                     CurrentReading {
                         sample,
                         last_good_ms: None,
+                        source_time_ms: None,
                         quality_since_ms: None,
                     },
                 )
@@ -3431,6 +3432,8 @@ mod tests {
                 quality,
             },
             last_good_ms,
+            // ChronoGazer does not use the device time; same as the receive time.
+            source_time_ms: last_good_ms,
             quality_since_ms: None,
         };
         let data: HashMap<String, CurrentReading> = [

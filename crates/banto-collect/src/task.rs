@@ -673,6 +673,10 @@ struct TagTick {
     shown: Option<f64>,
     quality: Quality,
     recorded: Option<f64>,
+    /// The device's time of a Good reading (an OPC UA SourceTimestamp); `None`
+    /// when the device gave none and for every non-Good tick (the cache keeps
+    /// the previous one). Shown only; never recorded.
+    source_time_ms: Option<i64>,
 }
 
 /// The PLC mapping table as one pure function (mirrors `classify_external`):
@@ -681,6 +685,9 @@ struct TagTick {
 /// - **Uncertain** Bit/F64 (OPC UA) -> a stored Stale: shown with its value,
 ///   recorded as no value, so it never becomes Good, is not judged against
 ///   thresholds and does not move `last_good_ms` (2026-11 オーナー決定);
+///   its device time is not taken either (the cache keeps the last Good's);
+/// - a Good reading's device time (`source_time_ms`) rides along to the cache
+///   only; records keep the period time;
 ///   a non-finite Uncertain value is Bad;
 /// - a string, a per-item error, no reading at all, or a quality this crate
 ///   does not know (the enum is `#[non_exhaustive]`) -> Bad.
@@ -692,6 +699,7 @@ fn classify_plc(
         shown: None,
         quality: Quality::Bad,
         recorded: None,
+        source_time_ms: None,
     };
     let Some(Ok(reading)) = reading else {
         return BAD;
@@ -715,11 +723,13 @@ fn classify_plc(
             shown: Some(number),
             quality: Quality::Good,
             recorded: Some(number),
+            source_time_ms: reading.source_time_ms,
         },
         ReadQuality::Uncertain if number.is_finite() => TagTick {
             shown: Some(number),
             quality: Quality::Stale,
             recorded: None,
+            source_time_ms: None,
         },
         _ => BAD,
     }
@@ -778,6 +788,7 @@ async fn record_external_group(
                 shown: outcome.shown,
                 quality: outcome.quality,
                 recorded: outcome.recorded,
+                source_time_ms: None,
             }
         })
         .collect();
@@ -809,12 +820,13 @@ async fn record_ticks(
 
     for (idx, (tag, tick)) in group.tags.iter().zip(ticks).enumerate() {
         values.push(tick.recorded);
-        ctx.current.set(
+        ctx.current.set_with_source_time(
             &tag.key,
             tick.shown,
             ptime_ms,
             tick.quality,
             group.period_ms,
+            tick.source_time_ms,
         );
 
         // Judged on a Good value only - a Stale (external) value is not a new
@@ -1859,7 +1871,8 @@ mod tests {
             TagTick {
                 shown: Some(5.0),
                 quality: Quality::Good,
-                recorded: Some(5.0)
+                recorded: Some(5.0),
+                source_time_ms: None
             }
         );
         let good_bit = reading_of(Value::Bit(true), ReadQuality::Good);
@@ -1872,7 +1885,8 @@ mod tests {
             TagTick {
                 shown: Some(50.0),
                 quality: Quality::Stale,
-                recorded: None
+                recorded: None,
+                source_time_ms: None
             }
         );
         let unc_bit = reading_of(Value::Bit(false), ReadQuality::Uncertain);
@@ -1881,7 +1895,8 @@ mod tests {
             TagTick {
                 shown: Some(0.0),
                 quality: Quality::Stale,
-                recorded: None
+                recorded: None,
+                source_time_ms: None
             }
         );
         // A non-finite Uncertain value is Bad, never a shown Stale.
@@ -2030,6 +2045,176 @@ mod tests {
                 (T0_MS + 100, vec![Some(50.0), Some(1.0)]),
                 (T0_MS + 200, vec![None, Some(1.0)]),
                 (T0_MS + 300, vec![Some(90.0), Some(1.0)]),
+            ]
+        );
+    }
+
+    /// The owner's ordering case: no answer -> Uncertain -> Good -> Uncertain ->
+    /// Good on one tag. The device's time (`source_time_ms`) and `last_good_ms`
+    /// move only on a Good sample and are held through Uncertain; Uncertain is
+    /// shown but never recorded; a Good tag beside it is unaffected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_time_follows_good_and_is_held_through_no_answer_and_uncertain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(T0_MS, 9 * 3_600_000));
+        let column = |key: &str| TagColumn {
+            key: key.to_string(),
+            name: key.to_string(),
+            data_type: "f32".to_string(),
+            unit: None,
+            decimals: 0,
+        };
+        let config = StoreConfig {
+            groups: vec![GroupConfig {
+                key: "g".to_string(),
+                name: "G".to_string(),
+                period_ms: 100,
+                tags: vec![column("u"), column("g")],
+            }],
+        };
+        let writer = Arc::new(
+            TsWriter::open(dir.path(), config, clock.clone())
+                .await
+                .expect("writer should open"),
+        );
+        let (writer_tx, writer_rx) = watch::channel(writer.clone());
+        let pool = banto_storage::connect_sqlite_memory()
+            .await
+            .expect("sqlite memory pool");
+        crate::migrate(&pool).await.expect("collect_events");
+        let ctx = TaskContext {
+            writer_rx,
+            clock: clock.clone(),
+            current: CurrentValuesHandle::new(clock.clone()),
+            events: EventSink::new(pool),
+            status: Arc::new(RwLock::new(HashMap::new())),
+            backoff: BackoffConfig::default(),
+            simulation: false,
+            factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
+        };
+        let plan = |key: &str| crate::config::TagPlan {
+            key: key.to_string(),
+            scaling: None,
+            thresholds: Thresholds {
+                hh: None,
+                h: None,
+                l: None,
+                ll: None,
+            },
+        };
+        let group = GroupPlan {
+            key: "g".to_string(),
+            period: Duration::from_millis(100),
+            period_ms: 100,
+            requests: vec![],
+            external_names: vec![],
+            tags: vec![plan("u"), plan("g")],
+        };
+        let mut threshold_state = vec![None, None];
+        let mut append_health = AppendHealth::default();
+        let err: Result<Reading, ItemError> = Err(ItemError::Device(
+            banto_driver_api::DeviceError::new(1, "no answer"),
+        ));
+        let at = |q: ReadQuality, v: f64, st: i64| -> Result<Reading, ItemError> {
+            Ok(Reading::new(Value::F64(v), q, Some(T0_MS + st)))
+        };
+        // (offset, the u outcome, shown, quality, last_good, source_time)
+        type Case = (
+            i64,
+            Result<Reading, ItemError>,
+            Option<f64>,
+            Quality,
+            Option<i64>,
+            Option<i64>,
+        );
+        let cases: Vec<Case> = vec![
+            (100, err, None, Quality::Bad, None, None),
+            (
+                200,
+                at(ReadQuality::Uncertain, 90.0, 150),
+                Some(90.0),
+                Quality::Stale,
+                None,
+                None,
+            ),
+            (
+                300,
+                at(ReadQuality::Good, 80.0, 260),
+                Some(80.0),
+                Quality::Good,
+                Some(T0_MS + 300),
+                Some(T0_MS + 260),
+            ),
+            (
+                400,
+                at(ReadQuality::Uncertain, 70.0, 390),
+                Some(70.0),
+                Quality::Stale,
+                Some(T0_MS + 300),
+                Some(T0_MS + 260),
+            ),
+            (
+                500,
+                at(ReadQuality::Good, 60.0, 480),
+                Some(60.0),
+                Quality::Good,
+                Some(T0_MS + 500),
+                Some(T0_MS + 480),
+            ),
+        ];
+        // `quality_since_ms` is the tick that last changed the quality.
+        let since = [100, 200, 300, 400, 500];
+        for ((off, u, shown, quality, last_good, source), since) in cases.into_iter().zip(since) {
+            let batch = vec![u, reading_of(Value::F64(1.0), ReadQuality::Good)];
+            record_group(
+                &group,
+                Some(&batch),
+                T0_MS + off,
+                &ctx,
+                "conn:1",
+                &mut threshold_state,
+                &mut append_health,
+            )
+            .await;
+            let r = ctx.current.snapshot_readings();
+            assert_eq!(r["u"].sample.value, shown, "value at {off}");
+            assert_eq!(r["u"].sample.quality, quality, "quality at {off}");
+            assert_eq!(r["u"].last_good_ms, last_good, "last_good_ms at {off}");
+            assert_eq!(r["u"].source_time_ms, source, "source_time_ms at {off}");
+            assert_eq!(
+                r["u"].quality_since_ms,
+                Some(T0_MS + since),
+                "quality_since_ms at {off}"
+            );
+            // The neighbour: Good, 1.0, receive time = this tick, no device time.
+            assert_eq!(r["g"].sample.quality, Quality::Good);
+            assert_eq!(r["g"].sample.value, Some(1.0));
+            assert_eq!(r["g"].last_good_ms, Some(T0_MS + off));
+            assert_eq!(r["g"].source_time_ms, Some(T0_MS + off));
+        }
+
+        drop(ctx);
+        drop(writer_tx);
+        let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
+        writer.close().await.unwrap();
+        let mut stored = Vec::new();
+        for file in banto_tstore::list_data_files(dir.path()).unwrap() {
+            let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
+            for sample in reader.read_range("g", i64::MIN, i64::MAX).await.unwrap() {
+                stored.push((sample.ptime_ms, sample.values.clone()));
+            }
+        }
+        stored.sort_by_key(|(p, _)| *p);
+        // Recorded at the period time; the device time never shows up, and
+        // neither the no-answer nor the Uncertain ticks record a value.
+        assert_eq!(
+            stored,
+            vec![
+                (T0_MS + 100, vec![None, Some(1.0)]),
+                (T0_MS + 200, vec![None, Some(1.0)]),
+                (T0_MS + 300, vec![Some(80.0), Some(1.0)]),
+                (T0_MS + 400, vec![None, Some(1.0)]),
+                (T0_MS + 500, vec![Some(60.0), Some(1.0)]),
             ]
         );
     }

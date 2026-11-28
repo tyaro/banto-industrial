@@ -277,6 +277,7 @@ pub fn effective_sample(
         sample.map(|sample| CurrentReading {
             sample,
             last_good_ms: None,
+            source_time_ms: None,
             quality_since_ms: None,
         }),
         now_ms,
@@ -317,8 +318,10 @@ pub struct CurrentView {
     pub value: Option<f64>,
     pub quality: Quality,
     pub timestamp_ms: i64,
-    /// Last finite Good sample time, retained across Bad/Stale; unknown for
-    /// missing or disabled tags and before the first usable sample.
+    /// The device's time of the last finite Good sample (an OPC UA
+    /// SourceTimestamp), or the time that sample was collected when the device
+    /// gave none. Retained across Bad/Stale; unknown for missing or disabled
+    /// tags and before the first usable sample.
     pub source_time_ms: Option<i64>,
     /// Start of the current quality, or None for missing/disabled tags.
     pub quality_since_ms: Option<i64>,
@@ -363,9 +366,15 @@ fn effective_current_view(
             source_time_ms: if reading.sample.quality != Quality::Bad
                 && reading.sample.value.is_some()
             {
-                reading.last_good_ms.filter(|time| *time != timestamp_ms)
+                // Compare receive times (`last_good_ms` vs the sample's
+                // `ptime`); the device time is a different clock.
+                if reading.last_good_ms == Some(timestamp_ms) {
+                    None
+                } else {
+                    reading.source_time_ms
+                }
             } else {
-                reading.last_good_ms
+                reading.source_time_ms
             },
             quality_since_ms: Some(reading.quality_since_ms.map_or(timestamp_ms, |since| {
                 if invalid_bit && reading.sample.quality != Quality::Bad {
@@ -380,7 +389,7 @@ fn effective_current_view(
         value: reading.sample.value,
         quality: reading.sample.quality,
         timestamp_ms,
-        source_time_ms: reading.last_good_ms,
+        source_time_ms: reading.source_time_ms,
         quality_since_ms: reading.quality_since_ms,
     }
 }
@@ -2837,16 +2846,35 @@ mod tests {
                         ptime_ms: 1_000,
                     },
                     last_good_ms: Some(500),
+                    // The device clock differs from the receive time.
+                    source_time_ms: Some(480),
                     quality_since_ms: Some(700),
                 }),
                 20_000,
             );
-            assert_eq!(view.source_time_ms, Some(500));
+            assert_eq!(view.source_time_ms, Some(480));
             assert_eq!(
                 view.quality_since_ms,
                 Some(if quality == Quality::Bad { 700 } else { 1_000 })
             );
         }
+        // An invalid bit stored Good by this very sample (receive time ==
+        // sample time) has no usable source time, whatever the device clock says.
+        let view = effective_current_view(
+            &entry,
+            Some(CurrentReading {
+                sample: CurrentSample {
+                    value: Some(2.0),
+                    quality: Quality::Good,
+                    ptime_ms: 1_000,
+                },
+                last_good_ms: Some(1_000),
+                source_time_ms: Some(980),
+                quality_since_ms: Some(1_000),
+            }),
+            1_000,
+        );
+        assert_eq!(view.source_time_ms, None);
     }
 
     /// `read_current_view_with_stored`（試験の観測のため、#946/#947）は
