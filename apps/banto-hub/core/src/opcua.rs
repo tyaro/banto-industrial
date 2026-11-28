@@ -267,12 +267,16 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "理由不明".to_owned())
 }
 
+/// 公開値を更新するかの判定の鍵。`good_sample_ms` は Good の採取ごとに進むので、
+/// 機器が同じ値・同じ SourceTimestamp を返し続けても、Good を取り直すたびに
+/// 更新して ServerTimestamp を進める（Stale・Bad の間は動かない）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ReadingKey {
     value: Option<f64>,
     quality: Quality,
     source_time_ms: Option<i64>,
     quality_since_ms: Option<i64>,
+    good_sample_ms: Option<i64>,
 }
 
 impl From<CurrentView> for ReadingKey {
@@ -282,6 +286,7 @@ impl From<CurrentView> for ReadingKey {
             quality: view.quality,
             source_time_ms: view.source_time_ms,
             quality_since_ms: view.quality_since_ms,
+            good_sample_ms: (view.quality == Quality::Good).then_some(view.timestamp_ms),
         }
     }
 }
@@ -564,8 +569,9 @@ impl OpcUaPublisher {
         inner.last_metadata_errors.clear();
     }
 
-    /// 値取得は共通の `read_current_view` を使う。ServerTimestamp だけが
-    /// 進む場合は更新を送らず、不要な DataChange 通知を抑える。
+    /// 値取得は共通の `read_current_view` を使う。Good の採取ごとに更新して
+    /// ServerTimestamp を進める（SourceTimestamp は機器の時刻か、無ければ採取の
+    /// 時刻）。Stale・Bad の間は、品質か時刻が変わるまで更新を送らない。
     fn reconcile(&self, inner: &mut Inner) {
         let Some(server) = inner.server.as_ref() else {
             return;
@@ -1431,6 +1437,27 @@ mod tests {
         assert_eq!(reading.timestamps.source, system_time(175));
         assert_eq!(reading.quality, UaQuality::Stale);
         assert_eq!(reading.value, Some(MappedValue::Boolean(true)));
+    }
+
+    #[test]
+    fn good_resample_changes_the_key_but_stale_does_not() {
+        let view = |quality, timestamp_ms| CurrentView {
+            value: Some(1.0),
+            quality,
+            timestamp_ms,
+            source_time_ms: Some(100),
+            quality_since_ms: Some(100),
+        };
+        assert_ne!(
+            ReadingKey::from(view(Quality::Good, 200)),
+            ReadingKey::from(view(Quality::Good, 300))
+        );
+        for quality in [Quality::Stale, Quality::Bad] {
+            assert_eq!(
+                ReadingKey::from(view(quality, 200)),
+                ReadingKey::from(view(quality, 300))
+            );
+        }
     }
 
     // ---- #1324 段 2: 公開する型と属性（banto-opcua ADR-0007・ADR-0008） ----
