@@ -185,7 +185,7 @@ ChronoGazer の記録は `f64` と bit だけ（§2.2）。ChronoGazer で受け
   - SourceTimestamp は相手によって当てにならない。付けないサーバーがある（ADR-0005: 部品は現在時刻で補わない）、機器の時計がずれている（#1162 の PLC の時計）、購読ではサーバーの既定のフィルタ（値か StatusCode が変わったら通知）のため、値が変わらない間は最後に変わったときの時刻のまま。SourceTimestamp で鮮度を判定すると、変わらない定常値が古く見える。今の Hub 経由の H4（Hub の `t` で鮮度を判定しない）と同じく、鮮度の判定にも使わない。
   - Hub の OPC UA サーバーの SourceTimestamp（2026-11-28、PR #1361 のオーナーのレビューで直した）は、上流の時刻があるかで分かれる。
     - 上流が時刻を付けないタグ（SLMP・Modbus と、時刻を付けない OPC UA サーバー）: SourceTimestamp は Hub の採取の時刻で、Good を採取するたびに進む。
-    - 上流が SourceTimestamp を付けるタグ: 上流の時刻をそのまま出し、上流が同じ時刻を返す間は進まない。
+    - 上流が SourceTimestamp を付けるタグ: 上流の時刻をミリ秒の精度で出し（§3.6）、上流が同じ時刻を返す間は進まない。
     - どちらの場合も、Good を採取するたびに更新を送り、ServerTimestamp（Hub が値を受けた・確かめた時刻、Part 4 §7.11.4）を進める（照合の鍵 `ReadingKey` に Good の採取の時刻を含める）。Stale・Bad の間は、品質か時刻が変わるまで送らない。
   - SourceTimestamp は、ドライバから受け取って現在値の画面の診断（「機器の時刻」）に出す程度に留める（段 4 の任意）。
 - #678（Hub）では「SourceTimestamp があれば採取の時刻に使い、無ければ受けた時刻」と決めている。Hub は値ごとに時刻を持てるので、Hub と ChronoGazer で使い方が違ってよい。
@@ -203,7 +203,7 @@ Uncertain（Stale）と SourceTimestamp をドライバから渡すために、`
   - 時刻はミリ秒に丸める。Driver API の `source_time_ms` も Hub の現在値もミリ秒なので、上流の `.1234000` 秒と `.1239000` 秒はどちらも `.1230000` 秒になる。100 ns の精度は保たない。
   - StatusCode は Good・Uncertain・Bad の 3 つにまとめる。Uncertain の細かい符号は保たず、Hub では `UncertainLastUsableValue` になる。
   - Stale・Bad の SourceTimestamp は、品質が変わった時刻（`quality_since_ms`）にする。上流が返した Uncertain の SourceTimestamp もこれで、上流の時刻ではない。
-  - 上流が返した Uncertain を、Hub が作る通信断・鮮度切れの Stale と分けて、上流の StatusCode と SourceTimestamp を保って中継する（Part 4 §7.11.3 に沿う）か。オーナーは分けるのを勧めている。決めるのはオーナーで、まだ決まっていない。
+  - 上流が返した Uncertain を、Hub が作る通信断・鮮度切れの Stale と分けて、上流の StatusCode と SourceTimestamp を保って中継する（Part 4 §7.11.3 に沿う）か。PR #1361 のレビューで分ける案が出た。オーナーの判断待ち。
 - 別案: `ItemError` に「Uncertain」を足す。足すのは易しいが、値を持てない（UncertainLastUsableValue の値を捨てる）うえ、エラーとして数えられるので採らない。
 - 書き込みの途中の切断（ADR-0005 の `WriteOutcome` の `Unknown`・`NotSent`）を返す形も Hub の #678 で要る。→ `ItemError::Indeterminate` を足した（`banto-driver-api` 0.3.0、未公開。WIT には足さない: WASM のゲストは Write を分けて送らない）。ChronoGazer は書かないので、これ以上はこの設計では扱わない。
 
