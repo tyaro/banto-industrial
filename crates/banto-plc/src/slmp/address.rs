@@ -485,7 +485,7 @@ pub(crate) fn parse(raw: &str) -> Result<(SlmpDevice, u32, Option<u8>), PlcError
 /// rendered as a single uppercase hex digit (`.0`-`.F`), matching [`parse`]'s
 /// hex suffix and keeping the parse/format round trip stable regardless of
 /// whether the original text was upper- or lowercase.
-pub(crate) fn format(device: SlmpDevice, number: u32, bit: Option<u8>) -> String {
+pub fn format(device: SlmpDevice, number: u32, bit: Option<u8>) -> String {
     let base = match device.radix() {
         16 => format!("{device}{number:X}"),
         _ => format!("{device}{number}"),
@@ -494,6 +494,34 @@ pub(crate) fn format(device: SlmpDevice, number: u32, bit: Option<u8>) -> String
         Some(b) => format!("{base}.{b:X}"),
         None => base,
     }
+}
+
+/// #1334: 先頭番号から `words` 語（連続したワード）がデバイス番号の範囲
+/// （`0..=`[`MAX_DEVICE_NUMBER`]）に収まるかを、番地の文字列を作らずに確かめる。
+///
+/// 誤りになるのは、`words == 0`、ビットのデバイス（`M` など。語として読めない）、
+/// 先頭か最後の番号が [`MAX_DEVICE_NUMBER`] を超えるとき。足し算は `u64` で行い、
+/// `u32` の上限付近でもあふれない。文言は [`parse`] の拒否と同じ
+/// [`PlcError::InvalidAddress`] で、理由を添える。
+pub fn check_word_span(device: SlmpDevice, start: u32, words: u32) -> Result<(), PlcError> {
+    let at = format(device, start, None);
+    if device.access() != SlmpAccess::Word {
+        return Err(PlcError::InvalidAddress(format!(
+            "{at}: {device} はビットのデバイスで、ワードの塊としては読めません"
+        )));
+    }
+    if words == 0 {
+        return Err(PlcError::InvalidAddress(format!(
+            "{at}: 語数は 1 以上にしてください"
+        )));
+    }
+    let last = u64::from(start) + u64::from(words) - 1;
+    if last > u64::from(MAX_DEVICE_NUMBER) {
+        return Err(PlcError::InvalidAddress(format!(
+            "{at} から {words} 語を占めると、デバイス番号の上限 {MAX_DEVICE_NUMBER}（0x{MAX_DEVICE_NUMBER:X}）を超えます"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -901,5 +929,42 @@ mod tests {
                 "{text} should survive a parse/format round trip"
             );
         }
+    }
+
+    #[test]
+    fn check_word_span_bounds() {
+        let max = MAX_DEVICE_NUMBER;
+        assert!(check_word_span(SlmpDevice::D, 0, 1).is_ok());
+        assert!(check_word_span(SlmpDevice::D, 0, max + 1).is_ok());
+        assert!(check_word_span(SlmpDevice::D, 0, max + 2).is_err());
+        assert!(check_word_span(SlmpDevice::D, max, 1).is_ok());
+        assert!(check_word_span(SlmpDevice::D, max, 2).is_err());
+        assert!(check_word_span(SlmpDevice::D, max - 9, 10).is_ok());
+        assert!(check_word_span(SlmpDevice::D, max - 9, 11).is_err());
+        assert!(check_word_span(SlmpDevice::D, max + 1, 1).is_err());
+        assert!(check_word_span(SlmpDevice::W, 0x10, 0).is_err());
+    }
+
+    #[test]
+    fn check_word_span_does_not_overflow_near_u32_max() {
+        assert!(check_word_span(SlmpDevice::D, u32::MAX, u32::MAX).is_err());
+        assert!(check_word_span(SlmpDevice::D, 1, u32::MAX).is_err());
+        assert!(check_word_span(SlmpDevice::D, u32::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn check_word_span_rejects_bit_devices_with_a_reason() {
+        for device in [SlmpDevice::M, SlmpDevice::X, SlmpDevice::Y, SlmpDevice::B] {
+            let e = check_word_span(device, 0, 1).unwrap_err().to_string();
+            assert!(e.contains("ビットのデバイス"), "{device}: {e}");
+        }
+        assert!(check_word_span(SlmpDevice::ZR, 0, 10).is_ok());
+    }
+
+    #[test]
+    fn format_round_trips_through_parse_for_hex_and_decimal_devices() {
+        assert_eq!(format(SlmpDevice::D, 100, None), "D100");
+        assert_eq!(format(SlmpDevice::W, 0x1FF, None), "W1FF");
+        assert_eq!(parse(&format(SlmpDevice::W, 0x1FF, None)).unwrap().1, 0x1FF);
     }
 }

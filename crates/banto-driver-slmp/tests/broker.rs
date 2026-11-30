@@ -271,3 +271,83 @@ async fn string_write_then_read_round_trips_over_the_single_session() {
 
     supervisor.shutdown().await;
 }
+
+/// #1334: `word_block_specs` の塊を `read_words` で読む。1 回の要求の上限
+/// （`plan_slmp_batch` の 480 語）を越える 2000 語は、480 語 ×4 ＋ 80 語の計 5 本の
+/// 要求に分けて読まれ、値は 1 語もずれない。
+#[tokio::test]
+async fn word_block_over_the_request_limit_is_split_and_read_in_order() {
+    use banto_broker::WordReadError;
+    use banto_driver_slmp::word_block_specs;
+    use banto_plc::SlmpDevice;
+
+    let sim = Simulator::start().await;
+    let start = 1000u32;
+    let words = 2000u32;
+    for i in 0..words {
+        sim.set_word(SlmpDevice::D, start + i, (i * 7 % 65536) as u16);
+    }
+    let supervisor = BrokerSupervisor::spawn(
+        &[conn(1, sim.addr.port(), "R")],
+        BackoffConfig::default(),
+        slmp_registry(),
+    )
+    .expect("spawn");
+    let handle = supervisor.handle(1).expect("handle");
+    let specs = word_block_specs(SlmpDevice::D, start, words).expect("specs");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let got = loop {
+        match handle.read_words(specs.clone()).await {
+            Ok(w) => break w,
+            Err(WordReadError::Broker(BrokerError::Disconnected { .. }))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let want: Vec<u16> = (0..words).map(|i| (i * 7 % 65536) as u16).collect();
+    assert_eq!(got, want);
+    assert_eq!(sim.read_command_count(), 5, "480 語 x4 + 80 語");
+
+    supervisor.shutdown().await;
+    sim.stop();
+}
+
+/// #1334: 16 進のデバイス（W）の塊も、手で書いた番地と同じ語を読む。
+#[tokio::test]
+async fn hex_device_word_block_reads_the_same_words_as_hand_written_addresses() {
+    use banto_broker::WordReadError;
+    use banto_driver_slmp::word_block_specs;
+    use banto_plc::SlmpDevice;
+
+    let sim = Simulator::start().await;
+    sim.set_word(SlmpDevice::W, 0x1FE, 11);
+    sim.set_word(SlmpDevice::W, 0x1FF, 22);
+    sim.set_word(SlmpDevice::W, 0x200, 33);
+    let supervisor = BrokerSupervisor::spawn(
+        &[conn(1, sim.addr.port(), "R")],
+        BackoffConfig::default(),
+        slmp_registry(),
+    )
+    .expect("spawn");
+    let handle = supervisor.handle(1).expect("handle");
+    let specs = word_block_specs(SlmpDevice::W, 0x1FE, 3).expect("specs");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let got = loop {
+        match handle.read_words(specs.clone()).await {
+            Ok(w) => break w,
+            Err(WordReadError::Broker(BrokerError::Disconnected { .. }))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(got, vec![11, 22, 33]);
+    supervisor.shutdown().await;
+    sim.stop();
+}
