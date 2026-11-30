@@ -32,9 +32,20 @@
 //! - アイコンなど窓の見た目: アプリの `tauri.conf.json` に書く。設定の
 //!   [`KioskConfig::with_window_label`] のラベルの窓が既にあればそれを使い（URL・
 //!   全画面だけこの crate が操作する）、無ければ題つきで作る。窓は
-//!   `RunEvent::Ready`（設定の窓が作られた後）で探す。プラグインの setup は設定の窓より
-//!   先に走るので、そこで作ると設定の同名の窓とぶつかる。
+//!   `RunEvent::Ready`（設定の窓が作られた後）を合図に探す。プラグインの setup は
+//!   設定の窓より先に走るので、そこで作ると設定の同名の窓とぶつかる。ただし Ready の
+//!   コールバックの中では作らない（tauri はプラグインの置き場のロックを持ったまま
+//!   呼ぶので、窓の作成が同じロックを取り直して止まる）。コールバックは見張りの
+//!   スレッドを起こすだけで戻り、窓の取得か作成・全画面・最初の頁はそのスレッドで
+//!   行う（作成はメインループへ依頼して待つ）。設定の窓の有無で経路は分けない。
 //! - 管理者の認証・「抜けてよいか」の判断。
+//!
+//! # 確かめていない点（PR の受入）
+//!
+//! - 実際の窓の生成は単体の試験にできない。派生アプリで、**`tauri.conf.json` に
+//!   設定のラベルの窓がある場合**と**無い場合（この crate が作る）**のそれぞれで、
+//!   起動にタイムアウト（例: 30 秒）をつけて、止まらずに全画面のオフラインの頁 →
+//!   設定の URL へ進むことを確かめる。
 //!
 //! # 使い方
 //!
@@ -319,8 +330,10 @@ pub fn init<R: Runtime>(config: KioskConfig) -> TauriPlugin<R> {
                 if started.swap(true, Ordering::SeqCst) {
                     return;
                 }
+                // ここ（メインスレッド・プラグインの置き場のロックの中）では窓を
+                // 作らない。別スレッドを起こすだけにして、すぐ戻る（`start_kiosk`）。
                 if let Err(e) = start_kiosk(app, &config_on_event, &stop) {
-                    eprintln!("banto-kiosk-window: 窓の開始に失敗: {e}");
+                    eprintln!("banto-kiosk-window: 見張りのスレッドを起こせない: {e}");
                 }
             }
             RunEvent::Exit => stop_on_exit.store(true, Ordering::SeqCst),
@@ -329,12 +342,46 @@ pub fn init<R: Runtime>(config: KioskConfig) -> TauriPlugin<R> {
         .build()
 }
 
-/// `RunEvent::Ready`（設定の窓が作られた後）で、窓を探す（無ければ作る）・全画面にして
-/// オフラインの頁を出し、見張りのスレッドを始める。
+/// `RunEvent::Ready` のコールバックから呼ぶ。**見張りのスレッドを起こすだけで、
+/// 窓には触らずに戻る**。窓の取得か作成・全画面・最初の頁はそのスレッドで
+/// （[`open_window`]）、終わったら [`watch_loop`] に入る。
+///
+/// コールバックの中で窓を作らない理由（tauri 2.12.2 で確かめた）: プラグインへの
+/// イベントの配信（`app.rs` の `on_event_loop_event` の末尾）は、プラグインの置き場の
+/// `Mutex` を持ったまま各プラグインの `on_event` を呼ぶ。窓の作成
+/// （`WebviewWindowBuilder::build` → `manager/webview.rs` の `prepare_pending_webview`）は
+/// 呼んだスレッドで同じ `Mutex` を取り直すので、コールバックの中で作ると止まる。
+/// `AppHandle::run_on_main_thread` へ逃がしても、メインスレッドから呼ぶと
+/// `tauri-runtime-wry` の `send_user_message` がその場で同期に実行するので避けられない。
+/// 別スレッドなら、`prepare_pending_webview` はコールバックが戻ってロックが外れるまで
+/// 待ち、作成そのもの（`create_window`）はメインループへ依頼して応答を待つ。
 fn start_kiosk<R: Runtime>(
     app: &AppHandle<R>,
     config: &Arc<KioskConfig>,
     stop: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let app = app.clone();
+    let config = config.clone();
+    let stop = stop.clone();
+    std::thread::Builder::new()
+        .name("banto-kiosk-watch".into())
+        .spawn(move || {
+            if let Err(e) = open_window(&app, &config) {
+                eprintln!("banto-kiosk-window: 窓の開始に失敗: {e}");
+                return;
+            }
+            let handle = app.state::<KioskHandle<R>>().inner().clone();
+            watch_loop(&config, &handle, &stop);
+        })?;
+    Ok(())
+}
+
+/// 見張りのスレッドで、窓を探す（無ければ題つきで作る）・装飾を消して全画面にし、
+/// 確かめ中のオフラインの頁を出す。**Ready のコールバックの中から呼ばない**
+/// （[`start_kiosk`] の理由）。
+fn open_window<R: Runtime>(
+    app: &AppHandle<R>,
+    config: &KioskConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let window = match app.get_webview_window(&config.window_label) {
         Some(w) => w,
@@ -349,12 +396,6 @@ fn start_kiosk<R: Runtime>(
     window.set_decorations(false)?;
     window.set_fullscreen(true)?;
     window.navigate(offline_url(true))?;
-    let handle = app.state::<KioskHandle<R>>().inner().clone();
-    let config = config.clone();
-    let stop = stop.clone();
-    std::thread::Builder::new()
-        .name("banto-kiosk-watch".into())
-        .spawn(move || watch_loop(&config, &handle, &stop))?;
     Ok(())
 }
 
