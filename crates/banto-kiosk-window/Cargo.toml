@@ -1,0 +1,24 @@
+[package]
+name = "banto-kiosk-window"
+description = "Kiosk window plugin for Tauri 2 shells (#1333): loopback-only URL, connection watch with built-in offline page, fullscreen enter/leave with idle return, single instance and HKCU Run autostart"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# 窓・プラグイン・URI scheme。トレイは使わない（`banto-desktop-tray` とは別の部品）。
+tauri = { version = "2" }
+thiserror = { workspace = true }
+# 単一起動（`single_instance`）。
+banto-instance-lock = { path = "../banto-instance-lock" }
+
+[target.'cfg(windows)'.dependencies]
+# 無操作の測定（`GetLastInputInfo`）と HKCU\...\Run の登録（レジストリ API）。
+# banto-instance-lock と同じ 0.61 系。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
