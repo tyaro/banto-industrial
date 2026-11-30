@@ -76,7 +76,9 @@ pub use autostart::{
     unregister_autostart,
 };
 pub use banto_instance_lock::InstanceLockGuard;
-pub use decide::{decide, should_return_to_fullscreen, Action, Shown, WatchState, OFFLINE_AFTER};
+pub use decide::{
+    decide, should_return_to_fullscreen, step, Action, Shown, WatchState, OFFLINE_AFTER,
+};
 pub use probe::{default_probe, idle_time};
 
 /// プラグインの名前。
@@ -334,20 +336,21 @@ fn watch_loop<R: Runtime>(config: &KioskConfig, handle: &KioskHandle<R>, stop: &
     let mut state = WatchState::initial();
     while !stop.load(Ordering::SeqCst) {
         let ok = (config.probe)(&config.url);
-        let (next, action) = decide(state, ok, OFFLINE_AFTER);
-        state = next;
-        if let Ok(w) = handle.window() {
-            // 窓の操作の失敗（閉じる途中など）は次の周期でやり直すので無視する。
-            let _ = match action {
-                Action::None => Ok(()),
-                Action::ShowOffline => w.navigate(offline_url(false)),
-                Action::UpdateOffline => w.eval(format!(
-                    "window.kioskLastTry&&window.kioskLastTry({})",
-                    now_ms()
-                )),
-                Action::ShowTarget => w.navigate(config.url.clone()),
-            };
-        }
+        // 窓の操作の失敗（閉じる途中など）は表示の状態を進めず、次の周期でやり直す。
+        state = step(state, ok, OFFLINE_AFTER, |action| match handle.window() {
+            Ok(w) => match action {
+                Action::None => true,
+                Action::ShowOffline => w.navigate(offline_url(false)).is_ok(),
+                Action::UpdateOffline => w
+                    .eval(format!(
+                        "window.kioskLastTry&&window.kioskLastTry({})",
+                        now_ms()
+                    ))
+                    .is_ok(),
+                Action::ShowTarget => w.navigate(config.url.clone()).is_ok(),
+            },
+            Err(_) => false,
+        });
         if should_return_to_fullscreen(handle.is_fullscreen(), idle_time(), config.idle_return) {
             let _ = handle.enter_fullscreen();
         }

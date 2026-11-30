@@ -80,6 +80,40 @@ pub fn decide(state: WatchState, ok: bool, threshold: u32) -> (WatchState, Actio
     }
 }
 
+/// `decide` の結果を窓へ適用し、**切り替えの要求が通ったときだけ**表示の状態を進める。
+///
+/// `apply` は動作を窓へ行い、成功なら true を返す。`ShowOffline`・`ShowTarget` の
+/// 要求が失敗したら、表示（`shown`）は今のまま据え置き、連続失敗の数だけ進める。
+/// これで次の周期に同じ切り替えをもう一度試す（失敗を挟んでも、サーバーが戻れば
+/// 内蔵の画面が残らない）。`None`・`UpdateOffline` は結果に関わらず `decide` の次の状態。
+///
+/// 「通った」は切り替えの要求（`navigate`）の成功で、ページの表示の成功ではない
+/// （WebView2 での確かめは実機の受入の項目）。
+pub fn step(
+    state: WatchState,
+    ok: bool,
+    threshold: u32,
+    apply: impl FnOnce(Action) -> bool,
+) -> WatchState {
+    let (next, action) = decide(state, ok, threshold);
+    match action {
+        Action::ShowOffline | Action::ShowTarget => {
+            if apply(action) {
+                next
+            } else {
+                WatchState {
+                    shown: state.shown,
+                    fails: next.fails,
+                }
+            }
+        }
+        Action::None | Action::UpdateOffline => {
+            let _ = apply(action);
+            next
+        }
+    }
+}
+
 /// 全画面でない間に、無操作が `timeout` を超えたら全画面へ戻す。
 /// `timeout` が `None`（戻さない）・無操作を測れない（`idle` が `None`）・既に
 /// 全画面のときは戻さない。ちょうど `timeout` は「超えた」に含める（以上）。
@@ -182,5 +216,51 @@ mod tests {
                 "fs={fs} idle={idle:?} timeout={timeout:?}"
             );
         }
+    }
+
+    #[test]
+    fn step_retries_switch_after_failed_request() {
+        use Shown::*;
+        // Offline -> 成功 -> ShowTarget が失敗 -> 状態は Offline のまま。
+        let s = step(st(Offline, 3), true, 2, |a| {
+            assert_eq!(a, Action::ShowTarget);
+            false
+        });
+        assert_eq!(s, st(Offline, 0));
+        // 次の成功でもう一度 ShowTarget。成功で Target。
+        let mut called = None;
+        let s = step(s, true, 2, |a| {
+            called = Some(a);
+            true
+        });
+        assert_eq!(called, Some(Action::ShowTarget));
+        assert_eq!(s, st(Target, 0));
+    }
+
+    #[test]
+    fn step_retries_offline_after_failed_request() {
+        use Shown::*;
+        // Target（失敗 1 回済み）-> 失敗 -> ShowOffline が失敗 -> Target のまま。
+        let s = step(st(Target, 1), false, 2, |a| {
+            assert_eq!(a, Action::ShowOffline);
+            false
+        });
+        assert_eq!(s, st(Target, 2));
+        // 次の失敗でもう一度 ShowOffline。成功で Offline。
+        let mut called = None;
+        let s = step(s, false, 2, |a| {
+            called = Some(a);
+            true
+        });
+        assert_eq!(called, Some(Action::ShowOffline));
+        assert_eq!(s.shown, Offline);
+    }
+
+    #[test]
+    fn step_none_and_update_offline_ignore_apply_failure() {
+        use Shown::*;
+        assert_eq!(step(st(Target, 0), true, 2, |_| false), st(Target, 0));
+        assert_eq!(step(st(Target, 0), false, 2, |_| false), st(Target, 1));
+        assert_eq!(step(st(Offline, 2), false, 2, |_| false), st(Offline, 3));
     }
 }
