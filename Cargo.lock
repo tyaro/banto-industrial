@@ -1126,6 +1126,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "banto-kiosk-window"
+version = "0.1.0"
+dependencies = [
+ "banto-instance-lock",
+ "tauri",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "banto-mcp"
 version = "0.1.0"
 dependencies = [
