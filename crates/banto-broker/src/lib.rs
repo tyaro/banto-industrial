@@ -12,7 +12,9 @@
 //! `D` block, a Modbus holding-register run) and returns `Vec<u16>`: it is
 //! `read` plus turning each `Value::F64` back into a word, protocol-agnostic.
 //! Non-`U16` specs are refused before sending; one bad word fails the whole
-//! block with its position ([`WordReadError`]).
+//! block with its position ([`WordReadError`]). "No partial block" is not "one
+//! point in time": a block split over several requests (SLMP needs more than
+//! one above 480 words) is **not** a same-instant snapshot of the PLC.
 //!
 //! ## Extraction history (I6, 2026-08-05)
 //!
@@ -1019,6 +1021,10 @@ impl BrokerHandle {
     /// anything is sent ([`WordReadError::NotAWordSpec`]); **one bad word
     /// fails the whole block**, naming its position
     /// ([`WordReadError::Item`] / [`WordReadError::NotAWord`]).
+    ///
+    /// Note: failing the whole block is not a same-instant guarantee. If the
+    /// driver splits the block over several requests (SLMP: more than 480
+    /// words), the values are **not** a snapshot of one point in time.
     pub async fn read_words(&self, specs: Vec<TagSpec>) -> Result<Vec<u16>, WordReadError> {
         check_word_specs(&specs)?;
         let expected = specs.len();

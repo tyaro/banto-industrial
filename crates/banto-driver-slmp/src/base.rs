@@ -493,6 +493,14 @@ pub(crate) fn past_last_number(
     ))
 }
 
+/// #1334: [`word_block_specs`] が受ける語数の上限。
+///
+/// 1 台分の N 語を M 台ぶん周期で読む用途には 8192 語で足りる（SLMP の 1 要求 480 語
+/// ずつの分割で 18 要求ほど）。割付の語数の間違いで、分割の前に大きな `Vec` と
+/// 番地の解析に時間を使わないための歯止め。番地の範囲だけを見る `check_word_span`
+/// には掛けない。
+pub const MAX_WORD_BLOCK_WORDS: u32 = 8192;
+
 /// #1334: 連続したワードの塊（`start` から `words` 語）を、信号ごとに番地の文字列を
 /// 組み立てて `parse_address` に通す手間なしに、`BrokerHandle::read_words` へ渡せる
 /// `TagSpec` の並びにする。
@@ -505,6 +513,13 @@ pub(crate) fn past_last_number(
 ///
 /// 1 回の要求の上限（`plan_slmp_batch` の 480 語）は気にしなくてよい。ドライバが
 /// 連続した語をまとめ、上限で分けて読む（`tests/broker.rs` で 2000 語を確かめている）。
+///
+/// 語数は [`MAX_WORD_BLOCK_WORDS`] まで。`TagSpec` を作る前（確保の前）に調べ、
+/// 超えたら上限と渡された語数を含む誤りにする。
+///
+/// 注意: 「1 語でも失敗なら塊ごと返さない」ことと「PLC 上で同じ時点の値を読む」ことは
+/// 別。480 語を超えて複数の要求に分けて読んだ場合は、同じ時点のスナップショットを
+/// 保証しない（要求の間に PLC のプログラムが値を書き換えうる）。
 pub fn word_block_specs(
     device: SlmpDevice,
     start: u32,
@@ -512,6 +527,11 @@ pub fn word_block_specs(
 ) -> Result<Vec<TagSpec>, AddressError> {
     check_word_span(device, start, words).map_err(|e| AddressError::new(e.to_string()))?;
     reject_v_device(device)?;
+    if words > MAX_WORD_BLOCK_WORDS {
+        return Err(AddressError::new(format!(
+            "ワードの塊は {MAX_WORD_BLOCK_WORDS} 語までです（{words} 語が指定されました）"
+        )));
+    }
     let kind = TagKind::numeric(DataType::U16);
     (0..words)
         .map(|i| {
@@ -678,6 +698,17 @@ mod tests {
         }
         let w = word_block_specs(SlmpDevice::W, 0x1FE, 4).unwrap();
         assert_eq!(w[2].address.canonical, "W200");
+    }
+
+    #[test]
+    fn word_block_specs_cap_the_word_count_before_building() {
+        let ok = word_block_specs(SlmpDevice::D, 0, MAX_WORD_BLOCK_WORDS).unwrap();
+        assert_eq!(ok.len(), MAX_WORD_BLOCK_WORDS as usize);
+        let e = word_block_specs(SlmpDevice::D, 0, MAX_WORD_BLOCK_WORDS + 1).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("8192") && msg.contains("8193"), "{msg}");
+        // 番地の範囲には入る巨大な語数も、確保の前に断る。
+        assert!(word_block_specs(SlmpDevice::D, 0, MAX_DEVICE_NUMBER).is_err());
     }
 
     #[test]
