@@ -4,6 +4,10 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+## v0.3.0-alpha.5 — 2026-11-30（参照用のタグ）
+
+temp-scada などが crate を参照するためのタグ（`66fa1303`）で、配布物（インストーラ）は作っていません。版の表記は alpha.4 のままです（alpha.3 と同じ扱い）。alpha.4 の後の変更をすべて含みます。この版の実機確認は済んでいません（キオスク表示の窓は実際の窓で未確認）。
+
 - キオスク表示の窓の部品 `crates/banto-kiosk-window` を足しました（#1333、Tauri 2 のプラグイン）。ループバックの URL だけを全画面で表示し、サーバーに届かなければ内蔵の「接続できません」の画面を出して、届くようになれば自動で戻します。全画面の出入り（抜ける判断はアプリ）、無操作での全画面への復帰（Windows）、単一起動、HKCU の Run による自動起動つきです。窓が落ちたときの再起動は OS のタスク・サービスに任せます。
 - 派生アプリ向けに、PLC のワードの塊を信号ごとの `TagSpec` を作らずに読み、番地の範囲を文字列なしで確かめる口を足しました（#1334）。`banto-plc` に `slmp::address::check_word_span`（先頭番号から N 語がデバイス番号の範囲に収まるか。0 語・ビットのデバイスは誤り）と `format` の公開、`banto-driver-slmp` に `word_block_specs`（連続した U16 の `TagSpec` を、手で書いた番地と同じ `DriverAddress` で作る。1 回の要求の上限を越える長さはドライバが分けて読む）、`banto-broker` に `BrokerHandle::read_words`（`Vec<u16>` で返す。1 語でも誤りなら塊ごと誤りで、位置と元の `ItemError` を持つ `WordReadError`）を足しました。`word_block_specs` の語数は `MAX_WORD_BLOCK_WORDS`（8192）までで、超えると確保の前に誤りにします。分けて読んだ場合（SLMP は 480 語超）は同じ時点の値を保証しません。
 - Hub の `/tags` の行のメニューに「OPC UA の NodeId をコピー」を足しました（admin のみ、#1324 段 2）。`nsu=<Namespace URI>;s=<接続.グループ.タグ>` を 1 行 1 件でコピーし、ChronoGazer の記録項目のアドレスに貼れます。string 型のタグは OPC UA に出ないので除きます。 Namespace URI の `%`・`;` は `%25`・`%3B` に符号化します。
