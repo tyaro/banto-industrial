@@ -1,40 +1,63 @@
 <!doctype html>
 <html lang="ja">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>接続できません</title>
-<style>
-  html, body { height: 100%; margin: 0; }
-  body {
-    display: flex; align-items: center; justify-content: center;
-    background: #1b1f24; color: #e6e8eb;
-    font-family: "Yu Gothic UI", "Meiryo UI", system-ui, sans-serif;
-    text-align: center; cursor: none;
-  }
-  h1 { font-size: 2.2rem; margin: 0 0 1rem; }
-  p { font-size: 1.2rem; margin: .4rem 0; color: #b4bcc6; }
-  #t { font-variant-numeric: tabular-nums; }
-</style>
-</head>
-<body>
-<main>
-  <h1 id="h">サーバーに接続できません</h1>
-  <p id="m">自動で再接続します。</p>
-  <p>最後に試した時刻: <span id="t">--:--:--</span></p>
-</main>
-<script>
-  if (location.search.indexOf('checking') >= 0) {
-    document.getElementById('h').textContent = '接続を確認しています';
-  }
-  // 見張りが再読み込みせずに最後に試した時刻だけを更新する。
-  window.kioskLastTry = function (ms) {
-    var d = new Date(ms), p = function (n) { return (n < 10 ? '0' : '') + n; };
-    document.getElementById('h').textContent = 'サーバーに接続できません';
-    document.getElementById('t').textContent = p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
-  };
-  // 表示された時点が「最後に試した時刻」（切り替えは失敗した確認の直後）。
-  if (location.search.indexOf('checking') < 0) { window.kioskLastTry(Date.now()); }
-</script>
-</body>
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>接続できません</title>
+		<style>
+			html,
+			body {
+				height: 100%;
+				margin: 0;
+			}
+			body {
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				background: #1b1f24;
+				color: #e6e8eb;
+				font-family: 'Yu Gothic UI', 'Meiryo UI', system-ui, sans-serif;
+				text-align: center;
+				cursor: none;
+			}
+			h1 {
+				font-size: 2.2rem;
+				margin: 0 0 1rem;
+			}
+			p {
+				font-size: 1.2rem;
+				margin: 0.4rem 0;
+				color: #b4bcc6;
+			}
+			#t {
+				font-variant-numeric: tabular-nums;
+			}
+		</style>
+	</head>
+	<body>
+		<main>
+			<h1 id="h">サーバーに接続できません</h1>
+			<p id="m">自動で再接続します。</p>
+			<p>最後に試した時刻: <span id="t">--:--:--</span></p>
+		</main>
+		<script>
+			if (location.search.indexOf('checking') >= 0) {
+				document.getElementById('h').textContent = '接続を確認しています';
+			}
+			// 見張りが再読み込みせずに最後に試した時刻だけを更新する。
+			window.kioskLastTry = function (ms) {
+				var d = new Date(ms),
+					p = function (n) {
+						return (n < 10 ? '0' : '') + n;
+					};
+				document.getElementById('h').textContent = 'サーバーに接続できません';
+				document.getElementById('t').textContent =
+					p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+			};
+			// 表示された時点が「最後に試した時刻」（切り替えは失敗した確認の直後）。
+			if (location.search.indexOf('checking') < 0) {
+				window.kioskLastTry(Date.now());
+			}
+		</script>
+	</body>
 </html>

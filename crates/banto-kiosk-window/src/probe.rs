@@ -20,10 +20,11 @@ const IO_TIMEOUT: Duration = Duration::from_millis(1500);
 ///   待ち受けていれば、サービスの停止・再起動は検出できる）。
 ///   中身まで確かめたいアプリは `KioskConfig::with_probe` で差し替える。
 pub fn default_probe(url: &Url) -> bool {
-    let Some(addr) = resolve(url) else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+    // 解決した候補を IPv4 優先で順に試し、最初に繋がった stream で続ける。
+    let Some(mut stream) = resolve(url)
+        .into_iter()
+        .find_map(|addr| TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).ok())
+    else {
         return false;
     };
     if url.scheme() != "http" {
@@ -40,16 +41,19 @@ pub fn default_probe(url: &Url) -> bool {
     stream.read_exact(&mut head).is_ok() && &head == b"HTTP/"
 }
 
-fn resolve(url: &Url) -> Option<SocketAddr> {
-    let host = url
-        .host_str()?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let port = url.port_or_known_default()?;
-    // `localhost` は IPv4 を先に試す（待受が 127.0.0.1 のことが多い）。
-    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+/// 解決した全候補。IPv4 を先に（`localhost` は待受が 127.0.0.1 のことが多い）。
+/// `::1` だけで待ち受ける場合にも届くよう、IPv6 も捨てずに後ろへ残す。
+fn resolve(url: &Url) -> Vec<SocketAddr> {
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Vec::new();
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let mut addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map(|i| i.collect())
+        .unwrap_or_default();
     addrs.sort_by_key(|a| a.is_ipv6());
-    addrs.into_iter().next()
+    addrs
 }
 
 /// OS の最終入力からの経過時間。測れない OS（Windows 以外）・失敗では `None`
@@ -115,5 +119,23 @@ mod tests {
         assert!(default_probe(&url));
         drop(l);
         assert!(!default_probe(&url));
+    }
+
+    #[test]
+    fn localhost_reaches_an_ipv6_only_listener() {
+        let Ok(l) = TcpListener::bind("[::1]:0") else {
+            return; // ::1 に bind できない環境では飛ばす。
+        };
+        let port = l.local_addr().unwrap().port();
+        let url: Url = format!("http://localhost:{port}/").parse().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 64];
+            let _ = s.read(&mut b);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert!(default_probe(&url), "::1 だけの待受でも到達");
+        t.join().unwrap();
     }
 }
