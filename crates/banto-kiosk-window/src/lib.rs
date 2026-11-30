@@ -31,7 +31,9 @@
 //!   ここでは監視しない。
 //! - アイコンなど窓の見た目: アプリの `tauri.conf.json` に書く。設定の
 //!   [`KioskConfig::with_window_label`] のラベルの窓が既にあればそれを使い（URL・
-//!   全画面だけこの crate が操作する）、無ければ題つきで作る。
+//!   全画面だけこの crate が操作する）、無ければ題つきで作る。窓は
+//!   `RunEvent::Ready`（設定の窓が作られた後）で探す。プラグインの setup は設定の窓より
+//!   先に走るので、そこで作ると設定の同名の窓とぶつかる。
 //! - 管理者の認証・「抜けてよいか」の判断。
 //!
 //! # 使い方
@@ -289,6 +291,9 @@ fn now_ms() -> u128 {
 pub fn init<R: Runtime>(config: KioskConfig) -> TauriPlugin<R> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_on_exit = stop.clone();
+    let config = Arc::new(config);
+    let config_on_event = config.clone();
+    let started = Arc::new(AtomicBool::new(false));
     Builder::<R>::new(PLUGIN_NAME)
         .register_uri_scheme_protocol(OFFLINE_SCHEME, |_ctx, _req| {
             tauri::http::Response::builder()
@@ -298,38 +303,59 @@ pub fn init<R: Runtime>(config: KioskConfig) -> TauriPlugin<R> {
                 .expect("固定の応答")
         })
         .setup(move |app, _api| {
-            let window = match app.get_webview_window(&config.window_label) {
-                Some(w) => w,
-                None => WebviewWindowBuilder::new(
-                    app,
-                    &config.window_label,
-                    WebviewUrl::External(offline_url(true)),
-                )
-                .title(&config.title)
-                .build()?,
-            };
-            window.set_decorations(false)?;
-            window.set_fullscreen(true)?;
-            window.navigate(offline_url(true))?;
-            let fullscreen = Arc::new(AtomicBool::new(true));
-            let handle = KioskHandle {
+            // 窓はまだ作らない。プラグインの setup は `Builder::build` の中で走り、
+            // `tauri.conf.json` の窓はその後（`run` の setup）で作られるため、
+            // ここで同じ名前を作るとアプリ側が `WindowLabelAlreadyExists` になる。
+            // 口だけ先に登録する（窓は名前で都度探すので、まだ無くてもよい）。
+            app.manage(KioskHandle {
                 app: app.clone(),
                 label: config.window_label.clone(),
-                fullscreen: fullscreen.clone(),
-            };
-            app.manage(handle.clone());
-            let stop = stop.clone();
-            std::thread::Builder::new()
-                .name("banto-kiosk-watch".into())
-                .spawn(move || watch_loop(&config, &handle, &stop))?;
+                fullscreen: Arc::new(AtomicBool::new(true)),
+            });
             Ok(())
         })
-        .on_event(move |_app, event| {
-            if matches!(event, RunEvent::Exit) {
-                stop_on_exit.store(true, Ordering::SeqCst);
+        .on_event(move |app, event| match event {
+            RunEvent::Ready => {
+                if started.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(e) = start_kiosk(app, &config_on_event, &stop) {
+                    eprintln!("banto-kiosk-window: 窓の開始に失敗: {e}");
+                }
             }
+            RunEvent::Exit => stop_on_exit.store(true, Ordering::SeqCst),
+            _ => {}
         })
         .build()
+}
+
+/// `RunEvent::Ready`（設定の窓が作られた後）で、窓を探す（無ければ作る）・全画面にして
+/// オフラインの頁を出し、見張りのスレッドを始める。
+fn start_kiosk<R: Runtime>(
+    app: &AppHandle<R>,
+    config: &Arc<KioskConfig>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let window = match app.get_webview_window(&config.window_label) {
+        Some(w) => w,
+        None => WebviewWindowBuilder::new(
+            app,
+            &config.window_label,
+            WebviewUrl::External(offline_url(true)),
+        )
+        .title(&config.title)
+        .build()?,
+    };
+    window.set_decorations(false)?;
+    window.set_fullscreen(true)?;
+    window.navigate(offline_url(true))?;
+    let handle = app.state::<KioskHandle<R>>().inner().clone();
+    let config = config.clone();
+    let stop = stop.clone();
+    std::thread::Builder::new()
+        .name("banto-kiosk-watch".into())
+        .spawn(move || watch_loop(&config, &handle, &stop))?;
+    Ok(())
 }
 
 fn watch_loop<R: Runtime>(config: &KioskConfig, handle: &KioskHandle<R>, stop: &AtomicBool) {
