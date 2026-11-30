@@ -6,6 +6,14 @@
 //! shape and how serialization is guaranteed" below for exactly how that is
 //! a structural property, not a lock.
 //!
+//! ## Word blocks (#1334)
+//!
+//! [`BrokerHandle::read_words`] reads a run of `Numeric(U16)` specs (an SLMP
+//! `D` block, a Modbus holding-register run) and returns `Vec<u16>`: it is
+//! `read` plus turning each `Value::F64` back into a word, protocol-agnostic.
+//! Non-`U16` specs are refused before sending; one bad word fails the whole
+//! block with its position ([`WordReadError`]).
+//!
 //! ## Extraction history (I6, 2026-08-05)
 //!
 //! This crate *is* `apps/relay-wright/core/src/engine/broker.rs` (W3-A, 1119
@@ -205,8 +213,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use banto_driver_api::{
-    CivilTime, ConnectContext, DiagnosticReport, DriverKind, DriverRegistry, FatalError, ItemError,
-    Reading, Session, SessionDriver, Settings, TagSpec, Value, WordOrder, WriteItem,
+    CivilTime, ConnectContext, DataType, DiagnosticReport, DriverKind, DriverRegistry, FatalError,
+    ItemError, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, Value, WordOrder,
+    WriteItem,
 };
 pub use banto_driver_engine::sim::SimDevice;
 use banto_tags::PlcConnection;
@@ -693,6 +702,71 @@ enum Job {
 /// What a read job answers: one result per spec, in order.
 pub type ReadOutcome = Result<Vec<Result<Value, ItemError>>, BrokerError>;
 
+/// #1334: why [`BrokerHandle::read_words`] gave no words. `offset` is the 0-based
+/// position in the `specs` given (= the word number from the block's first word).
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum WordReadError {
+    /// The read itself failed (not connected, connection lost, ...).
+    #[error(transparent)]
+    Broker(#[from] BrokerError),
+
+    /// The device or driver refused this word. One bad word fails the whole
+    /// block (a block with a hole in it is not a block of words).
+    #[error("{offset} 語目の読み取りに失敗しました: {error}")]
+    Item { offset: usize, error: ItemError },
+
+    /// A spec is not a one-word unsigned number (`Numeric(U16)`). Decided
+    /// **before** anything is sent.
+    #[error("{offset} 語目のタグが U16 の数値ではありません（送信していません）")]
+    NotAWordSpec { offset: usize },
+
+    /// The device answered, but the value is not a whole number in
+    /// `0..=65535` (a bit, a string, out of range, fractional, NaN).
+    #[error("{offset} 語目の値 {value} が 0〜65535 の整数ではありません")]
+    NotAWord { offset: usize, value: String },
+
+    /// The driver answered with a different number of results than specs.
+    #[error("読み取りの結果が {got} 個で、要求の {expected} 語と合いません")]
+    CountMismatch { expected: usize, got: usize },
+}
+
+/// Refuse, before sending, any spec that is not `Numeric(U16)`.
+fn check_word_specs(specs: &[TagSpec]) -> Result<(), WordReadError> {
+    match specs
+        .iter()
+        .position(|s| !matches!(s.kind, TagKind::Numeric(DataType::U16)))
+    {
+        Some(offset) => Err(WordReadError::NotAWordSpec { offset }),
+        None => Ok(()),
+    }
+}
+
+/// Turn a read's per-spec results back into `u16`s; the first bad one fails
+/// the block.
+fn words_of(
+    expected: usize,
+    results: Vec<Result<Value, ItemError>>,
+) -> Result<Vec<u16>, WordReadError> {
+    if results.len() != expected {
+        return Err(WordReadError::CountMismatch {
+            expected,
+            got: results.len(),
+        });
+    }
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(offset, result)| match result {
+            Err(error) => Err(WordReadError::Item { offset, error }),
+            Ok(Value::F64(v)) if v.fract() == 0.0 && (0.0..=65535.0).contains(&v) => Ok(v as u16),
+            Ok(other) => Err(WordReadError::NotAWord {
+                offset,
+                value: format!("{other:?}"),
+            }),
+        })
+        .collect()
+}
+
 /// What a detailed read job answers: one result per spec, in order, each
 /// with its quality and the device's source time (see
 /// `Session::read_batch_detailed`). Same errors as [`ReadOutcome`].
@@ -938,6 +1012,19 @@ impl BrokerHandle {
         })?
     }
 
+    /// #1334: read a block of one-word unsigned numbers as `u16`s - the
+    /// `read` of `specs` (all `Numeric(U16)`, e.g. SLMP's `word_block_specs`
+    /// or a Modbus holding-register run) with each `Value::F64` turned back
+    /// into a word. Any spec that is not `Numeric(U16)` is refused before
+    /// anything is sent ([`WordReadError::NotAWordSpec`]); **one bad word
+    /// fails the whole block**, naming its position
+    /// ([`WordReadError::Item`] / [`WordReadError::NotAWord`]).
+    pub async fn read_words(&self, specs: Vec<TagSpec>) -> Result<Vec<u16>, WordReadError> {
+        check_word_specs(&specs)?;
+        let expected = specs.len();
+        words_of(expected, self.read(specs).await?)
+    }
+
     /// Submit a write batch and await its result: one `Result<(), ItemError>`
     /// per item, in order. The whole batch is one job - nothing else runs on
     /// the session until it is done (one logical write, design §9). Same
@@ -1069,6 +1156,11 @@ impl ReadOnlyHandle {
     /// Identical to [`BrokerHandle::read`].
     pub async fn read(&self, specs: Vec<TagSpec>) -> ReadOutcome {
         self.inner.read(specs).await
+    }
+
+    /// Identical to [`BrokerHandle::read_words`].
+    pub async fn read_words(&self, specs: Vec<TagSpec>) -> Result<Vec<u16>, WordReadError> {
+        self.inner.read_words(specs).await
     }
 
     /// Identical to [`BrokerHandle::read_detailed`].
@@ -2857,6 +2949,112 @@ mod tests {
 
         drop(handle);
         let _ = task.join_handle.await;
+    }
+
+    #[tokio::test]
+    async fn read_words_returns_the_block_as_u16() {
+        let plc = FakePlc::new();
+        plc.set_word("D10", 1);
+        plc.set_word("D11", 65535);
+        let (handle, task, _shutdown) = spawn_task(
+            plc.connector(),
+            BackoffConfig::default(),
+            SessionTimeouts::default(),
+        );
+        let specs = vec![
+            rspec("D10", DataType::U16),
+            rspec("D11", DataType::U16),
+            rspec("D12", DataType::U16),
+        ];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let words = loop {
+            match handle.read_words(specs.clone()).await {
+                Ok(w) => break w,
+                Err(WordReadError::Broker(BrokerError::Disconnected { .. }))
+                    if tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(words, vec![1, 65535, 0]);
+        assert_eq!(handle.read_only().read_words(specs).await.unwrap(), words);
+
+        drop(handle);
+        let _ = task.join_handle.await;
+    }
+
+    #[tokio::test]
+    async fn read_words_refuses_a_non_u16_spec_before_sending() {
+        let plc = FakePlc::new();
+        let (handle, task, _shutdown) = spawn_task(
+            plc.connector(),
+            BackoffConfig::default(),
+            SessionTimeouts::default(),
+        );
+        // Connected or not, the refusal comes first.
+        let specs = vec![rspec("D1", DataType::U16), rspec("D2", DataType::I16)];
+        assert_eq!(
+            handle.read_words(specs).await,
+            Err(WordReadError::NotAWordSpec { offset: 1 })
+        );
+        drop(handle);
+        let _ = task.join_handle.await;
+    }
+
+    #[test]
+    fn words_of_names_the_first_bad_word() {
+        assert_eq!(
+            words_of(
+                3,
+                vec![
+                    Ok(Value::F64(0.0)),
+                    Ok(Value::F64(65535.0)),
+                    Ok(Value::F64(7.0))
+                ]
+            ),
+            Ok(vec![0, 65535, 7])
+        );
+        let refused = ItemError::Unsupported("x".into());
+        assert_eq!(
+            words_of(
+                3,
+                vec![
+                    Ok(Value::F64(1.0)),
+                    Err(refused.clone()),
+                    Ok(Value::F64(f64::NAN))
+                ]
+            ),
+            Err(WordReadError::Item {
+                offset: 1,
+                error: refused
+            })
+        );
+        for bad in [
+            Value::F64(1.5),
+            Value::F64(-1.0),
+            Value::F64(65536.0),
+            Value::F64(f64::NAN),
+            Value::F64(f64::INFINITY),
+            Value::Bit(true),
+            Value::Str("a".into()),
+        ] {
+            assert!(
+                matches!(
+                    words_of(2, vec![Ok(Value::F64(1.0)), Ok(bad.clone())]),
+                    Err(WordReadError::NotAWord { offset: 1, .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            words_of(2, vec![Ok(Value::F64(1.0))]),
+            Err(WordReadError::CountMismatch {
+                expected: 2,
+                got: 1
+            })
+        );
     }
 
     #[tokio::test]

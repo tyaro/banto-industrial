@@ -49,7 +49,7 @@ mod request;
 #[cfg(test)]
 mod slmp_parity;
 
-pub use base::{driver, SlmpDriver};
+pub use base::{driver, word_block_specs, SlmpDriver};
 pub use classify::{classify_read, classify_write};
 
 /// The protocol string (`PlcConnection::protocol`) this driver serves - the

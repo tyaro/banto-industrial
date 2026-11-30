@@ -35,9 +35,9 @@ use std::sync::{Arc, OnceLock};
 use banto_driver_api::{
     keys, AddressError, Capabilities, ChoiceOption, DataType, DriverAddress, DriverBase,
     DriverDescriptor, DriverId, FieldError, FieldKind, KindName, SettingField, Settings,
-    SettingsSchema, TagKind,
+    SettingsSchema, TagKind, TagSpec,
 };
-use banto_plc::slmp::address::MAX_DEVICE_NUMBER;
+use banto_plc::slmp::address::{check_word_span, format as slmp_format, MAX_DEVICE_NUMBER};
 use banto_plc::{Address, SlmpAccess, SlmpDevice};
 use banto_tags::{ALLOWED_CPU_TYPES, ALLOWED_WORD_ORDERS};
 
@@ -493,6 +493,37 @@ pub(crate) fn past_last_number(
     ))
 }
 
+/// #1334: 連続したワードの塊（`start` から `words` 語）を、信号ごとに番地の文字列を
+/// 組み立てて `parse_address` に通す手間なしに、`BrokerHandle::read_words` へ渡せる
+/// `TagSpec` の並びにする。
+///
+/// 各要素は `U16` の数値タグ 1 語で、番地は同じ番号を [`banto_plc::slmp::address::format`]
+/// で書いて [`SlmpDriver::parse_address`] に通したもの＝手で書いた番地と同じ
+/// `DriverAddress`（16 進のデバイス `W` などは 16 進で綴る）。最初に
+/// [`banto_plc::slmp::address::check_word_span`] で範囲（0 語・ビットのデバイス・
+/// 番号の上限超え）を断る。`V` デバイスは `parse_address` と同じく断る。
+///
+/// 1 回の要求の上限（`plan_slmp_batch` の 480 語）は気にしなくてよい。ドライバが
+/// 連続した語をまとめ、上限で分けて読む（`tests/broker.rs` で 2000 語を確かめている）。
+pub fn word_block_specs(
+    device: SlmpDevice,
+    start: u32,
+    words: u32,
+) -> Result<Vec<TagSpec>, AddressError> {
+    check_word_span(device, start, words).map_err(|e| AddressError::new(e.to_string()))?;
+    reject_v_device(device)?;
+    let kind = TagKind::numeric(DataType::U16);
+    (0..words)
+        .map(|i| {
+            let text = slmp_format(device, start + i, None);
+            Ok(TagSpec::new(
+                SlmpDriver.parse_address(&text, &kind)?,
+                kind.clone(),
+            ))
+        })
+        .collect()
+}
+
 fn require_text(settings: &Settings, key: &str, errors: &mut Vec<FieldError>) {
     match settings.get(key) {
         Some(value) if !value.trim().is_empty() => {}
@@ -621,6 +652,46 @@ mod tests {
         assert!(w("D0", -1).is_err());
         assert!(w("D16777215", 1).is_err());
         assert!(w("40001", 1).is_err());
+    }
+
+    #[test]
+    fn word_block_specs_match_what_parse_address_returns() {
+        let kind = TagKind::numeric(DataType::U16);
+        for (device, start, words) in [
+            (SlmpDevice::D, 100u32, 5u32),
+            (SlmpDevice::W, 0x1FE, 4), // 16 進のデバイスは桁上がりも 16 進
+            (SlmpDevice::ZR, 0, 3),
+        ] {
+            let specs = word_block_specs(device, start, words).unwrap();
+            assert_eq!(specs.len(), words as usize);
+            for (i, spec) in specs.iter().enumerate() {
+                let n = start + i as u32;
+                let text = if device.radix() == 16 {
+                    format!("{device}{n:X}")
+                } else {
+                    format!("{device}{n}")
+                };
+                let expected = SlmpDriver.parse_address(&text, &kind).unwrap();
+                assert_eq!(spec.address, expected, "{text}");
+                assert_eq!(spec.kind, kind);
+            }
+        }
+        let w = word_block_specs(SlmpDevice::W, 0x1FE, 4).unwrap();
+        assert_eq!(w[2].address.canonical, "W200");
+    }
+
+    #[test]
+    fn word_block_specs_refuse_bad_spans() {
+        assert!(word_block_specs(SlmpDevice::D, 0, 0).is_err());
+        assert!(word_block_specs(SlmpDevice::M, 0, 4).is_err());
+        assert!(word_block_specs(SlmpDevice::V, 0, 4).is_err());
+        assert!(word_block_specs(SlmpDevice::D, MAX_DEVICE_NUMBER, 2).is_err());
+        assert_eq!(
+            word_block_specs(SlmpDevice::D, MAX_DEVICE_NUMBER - 1, 2)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
