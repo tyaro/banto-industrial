@@ -1462,7 +1462,9 @@ relay-wright が構想していた領域で、同アプリは 2026-09-24 に mai
 セッション専用（API キーは 403 `api_key_cannot_use_admin_write`）・Editor 以上で、同じ
 `execute_write` の関門を通り、確認画面で見せた書き込み先の識別子（`expectedTarget`）を
 送る直前に照合する。監査の行は口 `admin_ui` と操作者（`actor_*`）で残り、レート制限は
-外部の口と数を共有する（API キーは止めない）。詳細は
+外部の口と数を共有する（管理 UI の要求が上限を超えたときは、止める API キーが無いので
+キーの停止はしない。一方、管理 UI の書き込みも共通の枠を使うので、その後の API キーの
+書き込みが上限を超えて止まることはある）。詳細は
 [hub-manual-write-design.md](hub-manual-write-design.md)。
 
 外部システム起点の書き込みには同水準のガードを敷く:

@@ -88,7 +88,7 @@ REST:
   - `require_session` と `require_editor`。Editor・Admin が書ける。
   - API キーで呼ばれたら 403（この口はセッション専用。外部の口と混ぜない）。理由の語は `api_key_cannot_use_admin_write`（§11）。
 - タグはパスの `id`（内部 ID）で選ぶ。画面はタグの ID を持っているので、外部名の符号化を避けられる。
-- 成功の応答: `{ "tagId", "tag", "result": "ok", "auditId", "correlationId"?, "target": "plc" | "simulator" }`
+- 成功の応答: `{ "tagId", "tag", "result": "ok", "auditId", "correlationId"?, "target"?: "plc" | "simulator" }`（`target` は PLC タグのときだけ。内部タグの成功では省く）
 - 失敗の応答: エラーコードと HTTP の状態は `POST /api/v1/values/{tag}` と同じ表を使う（§3）。監査の行ができた後の失敗には `auditId` を付ける。
 
 外部の口 `POST /api/v1/values/{tag}` は変えない（セッションのトークンは今までどおり 403）。
@@ -280,7 +280,7 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
 - 実機の PLC への書き込み（試験機 R08 の安全な番地 D3000〜4999・M1000〜2000 で、PR2 の後にする）。
 - サービスの形・デスクトップの形のそれぞれで、grant とログインの両方の行が監査画面に正しく出ること。
 - Tauri（WebView2）での画面: 右ペインとドロワーの入れ替え、確認のモーダル、送り先の帯。
-- `uncertain`・`failed` の結果の画面は、結果の分類の vitest だけで見ている（シミュレータでは起こしにくい）。409 の後の読み直しの間に画面の幅が変わる経路も、コードの確認だけ。
+- 結果の画面の試験の範囲: `uncertain` は応答を模擬した E2E（送信中に画面の幅を変えた後の注意と監査 ID）で見ている。`failed` は結果の分類の vitest だけで、画面の E2E は無い。どちらも実機では起こしていない。409 の後の読み直しの間に画面の幅が変わる経路は、コードの確認だけ。
 - 閲覧者（Viewer）に出る理由の文言（閲覧者でログインする E2E の仕組みが無い）。
 
 ## 11. 実装で決めたこと
