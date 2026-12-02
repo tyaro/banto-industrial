@@ -464,4 +464,25 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		expect(await ok.json()).toMatchObject({ result: 'ok', tagId: tag.id });
 		expect(registry.writtenValues.get(tag.id)).toBe(42);
 	});
+
+	it('文字列の書き込みは保存し、未対応の型は 422 で断る', async () => {
+		const registry = new HubRegistry();
+		const routes = createHubRoutes(registry);
+		const tag = registry.tags.find((t) => t.dataType === 'string')!;
+		tag.writable = true;
+		const view = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
+		const ok = await call(routes, 'POST', `/api/tags/${tag.id}/write`, {
+			v: 'ABC-01',
+			expectedTarget: view.target
+		});
+		expect(ok.status).toBe(200);
+		expect(registry.writtenValues.get(tag.id)).toBe('ABC-01');
+		const bad = await call(routes, 'POST', `/api/tags/${tag.id}/write`, {
+			v: { x: 1 },
+			expectedTarget: view.target
+		});
+		expect(bad.status).toBe(422);
+		expect(await bad.json()).toMatchObject({ error: 'unsupported_value_type', tagId: tag.id });
+		expect(registry.writtenValues.get(tag.id)).toBe('ABC-01');
+	});
 });

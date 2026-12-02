@@ -24,7 +24,7 @@ const EVAL_TICK_MS = 250;
 interface WireValue {
 	tag: string;
 	id: number;
-	v: number | null;
+	v: number | string | null;
 	q: 'good' | 'bad';
 	t: number;
 }
@@ -38,7 +38,7 @@ interface Subscription {
 	exact: Set<string>;
 	ids: Set<number>;
 	/** タグごとに最後に送った値（`t`・`v`・`q`）。変わっていなければ送らない。 */
-	sent: Map<number, { t: number; v: number | null; q: 'good' | 'bad' }>;
+	sent: Map<number, { t: number; v: number | string | null; q: 'good' | 'bad' }>;
 }
 
 type Subscribe = { op: 'subscribe'; id: number; tags?: unknown; ids?: unknown };

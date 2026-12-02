@@ -386,7 +386,9 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 					return json({ error: 'write_target_changed', tagId: id }, { status: 409 });
 				}
 				if (typeof body.v === 'boolean') registry.writtenValues.set(id, body.v ? 1 : 0);
-				else if (typeof body.v === 'number') registry.writtenValues.set(id, body.v);
+				else if (typeof body.v === 'number' || typeof body.v === 'string')
+					registry.writtenValues.set(id, body.v);
+				else return json({ error: 'unsupported_value_type', tagId: id }, { status: 422 });
 				return json({ tagId: id, tag: view.tag, result: 'ok', auditId: ++demoAuditId });
 			})
 		},
