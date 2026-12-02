@@ -73,6 +73,11 @@ export class HubRegistry {
 	tags: Tag[] = seedTags();
 	readonly drivers: DriverInfo[] = demoDrivers();
 	revision = 1;
+	/**
+	 * `POST /api/tags/{id}/write` の模擬で書いた値（タグ ID → 現在値）。値の購読の模擬
+	 * （`hubStream.ts`）は、あればタグごとの合成の値の代わりにこれを返す。このタブのメモリだけ。
+	 */
+	readonly writtenValues = new Map<number, number | string>();
 	#nextConnectionId = 1 + Math.max(0, ...this.connections.map((c) => c.id));
 	#nextGroupId = 1 + Math.max(0, ...this.groups.map((g) => g.id));
 	#nextTagId = 1 + Math.max(0, ...this.tags.map((t) => t.id));

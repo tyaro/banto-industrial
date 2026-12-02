@@ -215,3 +215,23 @@ test('Hub /tags: 連続登録（アドレスの計算 `offset-addresses` の模�
 	expect(traffic.forbidden()).toEqual([]);
 	expect(traffic.unsupported).toEqual([]);
 });
+
+test('Hub /tags: 右ペインの「値を書き込む」欄が模擬の write-target を読み、書けない理由を出す（501 を出さない）', async ({
+	page,
+	baseURL
+}) => {
+	const traffic = recordTraffic(page, new URL(baseURL!).origin);
+	await page.goto(TAGS_URL);
+	await groupNode(page, 'pump').click();
+	await page.getByRole('gridcell', { name: 'pump_flow', exact: true }).click();
+	const pane = page.getByRole('complementary', { name: 'pump_flow を編集' });
+	await expect(pane).toBeVisible();
+	// 初期のタグは書き込み不可。理由が出て、書き込みのボタンは無い。
+	await expect(pane.getByTestId('tag-write-unavailable')).toHaveAttribute(
+		'data-reason',
+		'not_writable'
+	);
+	await expect(pane.getByRole('button', { name: '書き込む…' })).toHaveCount(0);
+	expect(traffic.forbidden()).toEqual([]);
+	expect(traffic.unsupported).toEqual([]);
+});

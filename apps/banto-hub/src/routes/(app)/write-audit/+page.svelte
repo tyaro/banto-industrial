@@ -9,10 +9,17 @@
 	 * 速くない想定 - 収集ではなく能動的な書き込み操作のみが対象）。
 	 */
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
 	import { isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
 	import { listWriteAudit, type WriteAuditEntry } from '#lib/banto/writeAuditAdmin.js';
+	import {
+		channelLabel,
+		operatorLabel,
+		parseTagIdParam,
+		writeAuditFilters
+	} from '#lib/banto/tagWrite.js';
 
 	function errorMessage(err: unknown): string {
 		return isProviderError(err) ? err.message : String(err);
@@ -77,6 +84,11 @@
 	 * 送ったあとで結果が分からなくなった書込み）を `failed` と分けて見るため。
 	 */
 	let resultFilter = $state('');
+	/**
+	 * タグ ID での絞り込み（#1280 PR2: 書き込みの結果の「履歴を見る」が
+	 * `?tagId=<id>` で開く）。URL から読み、「絞り込みを解除」で外せる。
+	 */
+	let tagIdFilter: number | null = $state(parseTagIdParam(page.url.searchParams.get('tagId')));
 
 	/**
 	 * 絞り込みを変えるたびに進める世代。`loadMore` は await の前に控え、戻った
@@ -91,7 +103,7 @@
 			const result = await listWriteAudit({
 				pagination: { offset: loadedOffset, limit: BLOCK_SIZE },
 				sort: [{ field: 'ts', direction: 'desc' }],
-				filters: resultFilter ? [{ field: 'result', op: 'eq', value: resultFilter }] : []
+				filters: writeAuditFilters(resultFilter, tagIdFilter)
 			});
 			if (gen !== generation) return;
 			rows = [...rows, ...result.rows];
@@ -110,6 +122,16 @@
 	onMount(() => {
 		void loadMore();
 	});
+
+	function clearTagIdFilter(): void {
+		generation += 1;
+		tagIdFilter = null;
+		rows = [];
+		totalCount = 0;
+		loadedOffset = 0;
+		selected = null;
+		void loadMore();
+	}
 
 	function changeResultFilter(event: Event): void {
 		generation += 1;
@@ -152,6 +174,15 @@
 		</select>
 	</label>
 
+	{#if tagIdFilter !== null}
+		<p class="note" data-testid="write-audit-tag-filter">
+			タグ ID {tagIdFilter} の記録だけを表示しています。
+			<button type="button" class="secondary small" onclick={clearTagIdFilter}>
+				絞り込みを解除
+			</button>
+		</p>
+	{/if}
+
 	<p class="note">
 		{totalCount.toLocaleString()}件の記録があります（{rows.length}件読み込み済み）。行をクリックすると下に詳細が表示されます。
 	</p>
@@ -166,7 +197,8 @@
 				<thead>
 					<tr>
 						<th>時刻</th>
-						<th>APIキー</th>
+						<th>口</th>
+						<th>操作者</th>
 						<th>タグ</th>
 						<th>要求値</th>
 						<th>アクション</th>
@@ -177,8 +209,9 @@
 					{#each rows as row (row.id)}
 						<tr class:alert-row={isAlertResult(row.result)} onclick={() => selectRow(row)}>
 							<td>{formatSqliteUtc(row.ts)}</td>
-							<td>
-								{row.apiKeyNameSnapshot}{#if row.apiKeyPrefixSnapshot}
+							<td data-testid="write-audit-channel">{channelLabel(row.channel)}</td>
+							<td data-testid="write-audit-operator">
+								{operatorLabel(row)}{#if row.apiKeyPrefixSnapshot}
 									<small class="key-prefix">
 										{row.apiKeyPrefixSnapshot}
 									</small>{/if}{#if row.operatorClaim}
@@ -209,10 +242,14 @@
 			<dl>
 				<dt>時刻</dt>
 				<dd>{formatSqliteUtc(selected.ts)}</dd>
-				<dt>APIキー</dt>
+				<dt>口</dt>
+				<dd>{channelLabel(selected.channel)}</dd>
+				<dt>操作者</dt>
 				<dd>
-					{selected.apiKeyNameSnapshot}{#if selected.apiKeyPrefixSnapshot}
-						<small class="key-prefix">{selected.apiKeyPrefixSnapshot}</small>{/if}（ID: {selected.apiKeyId}）
+					{operatorLabel(selected)}{#if selected.apiKeyPrefixSnapshot}
+						<small class="key-prefix">
+							{selected.apiKeyPrefixSnapshot}
+						</small>{/if}{#if selected.apiKeyId !== null}（キー ID: {selected.apiKeyId}）{/if}
 				</dd>
 				<dt>操作者（申告）</dt>
 				<dd class="wrap">
@@ -418,6 +455,11 @@
 	button:disabled {
 		opacity: 0.6;
 		cursor: not-allowed;
+	}
+
+	button.small {
+		padding: 0.15rem 0.5rem;
+		font-size: 0.75rem;
 	}
 
 	button.secondary {

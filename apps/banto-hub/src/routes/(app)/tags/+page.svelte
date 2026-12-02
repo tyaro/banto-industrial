@@ -108,6 +108,7 @@
 	} from '@banto/dock-svelte';
 	import { createDockLayoutStore } from '#lib/dockLayoutStore.js';
 	import LogPanel from '#lib/components/LogPanel.svelte';
+	import TagWritePanel from '#lib/components/TagWritePanel.svelte';
 	import WatchPanel, { type WatchRowView } from '#lib/components/WatchPanel.svelte';
 	import { createWatchListStore, type WatchSaveStatus } from '#lib/watchListStore.js';
 	import { WATCH_LIMIT, checkIdsConcurrently, type WatchOp } from '#lib/watchList.js';
@@ -7177,6 +7178,26 @@
 	- 保存・検証・エラー表示・式チェックの経路は一切変えていない。
 -->
 {#snippet editFormBody()}
+	<!--
+		#1280 PR2（docs/hub/hub-manual-write-design.md §7.1）: 「値を書き込む」欄。表編集モード
+		（`gridEditMode`）の間と、タグの定義を直している最中（未保存の変更あり）は出さない
+		（定義の編集中の誤操作を避ける、Q7）。選んだタグが変わるたびに読み直す（`{#key}`）。
+		送るのは欄の確認のモーダルの「書き込む」だけ。
+	-->
+	{#if selected && !gridEditMode && !isDrawerDirty()}
+		{@const writeCell = qualityCell(selected)}
+		{#key selected.id}
+			<TagWritePanel
+				tagId={selected.id}
+				current={{
+					value: writeCell.value,
+					quality: writeCell.qualityLabel,
+					time: tagValueTime(valueStream.values, externalNameForTag(selected), valueStream.mode)
+				}}
+				showHistoryLink={isAdmin(sessionStore.role)}
+			/>
+		{/key}
+	{/if}
 	<form
 		class="drawer-section"
 		onsubmit={(e) => {
@@ -7500,14 +7521,16 @@
 				</aside>
 			{:else}
 				<div class="attribute-empty" data-testid="tag-attribute-empty">
-					{#if layoutNarrow && paneCapableMode}
+					{#if !canWrite}
+						<p class="note" data-testid="tag-write-viewer-reason">
+							属性の編集と値の書き込みには、編集者以上の権限が要ります。
+						</p>
+					{:else if layoutNarrow && paneCapableMode}
 						<p class="note">狭い画面では、編集は画面の手前のダイアログに出ます。</p>
 					{:else if canWrite}
 						<p class="note">
 							一覧のタグを選ぶと、ここに属性を出して編集できます。グループを選ぶと「タグを追加」も使えます。
 						</p>
-					{:else}
-						<p class="note">属性の編集には書き込みの権限が要ります。</p>
 					{/if}
 				</div>
 			{/if}
