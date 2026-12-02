@@ -228,3 +228,89 @@ describe('DeferredDeleteCore: run が失敗した場合', () => {
 		expect(core.pendingIds.has(1)).toBe(false);
 	});
 });
+
+describe('DeferredDeleteCore.setHeld / モーダル中の一時停止（banto#1059）', () => {
+	it('止めない場合は猶予ちょうどで実行される', async () => {
+		const { core } = makeCore();
+		const run = vi.fn(async () => {});
+		core.schedule({ ids: [1], run });
+		await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS - 1);
+		expect(run).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it('止めている間は猶予を過ぎても実行しない', async () => {
+		const { core } = makeCore();
+		const run = vi.fn(async () => {});
+		core.schedule({ ids: [1], run });
+		await vi.advanceTimersByTimeAsync(1000);
+		core.setHeld(true);
+		await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS * 3);
+		expect(run).not.toHaveBeenCalled();
+		expect(core.hasPending).toBe(true);
+	});
+
+	it('再開すると止めた時点の残り時間で実行する（猶予に戻さない）', async () => {
+		const { core } = makeCore();
+		const run = vi.fn(async () => {});
+		core.schedule({ ids: [1], run });
+		await vi.advanceTimersByTimeAsync(4000);
+		core.setHeld(true);
+		await vi.advanceTimersByTimeAsync(10_000);
+		core.setHeld(false);
+		await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS - 4000 - 1);
+		expect(run).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it('止めている間の undo は成功し run は呼ばれない', async () => {
+		const { core } = makeCore();
+		const run = vi.fn(async () => {});
+		core.schedule({ ids: [1], run });
+		core.setHeld(true);
+		expect(core.undo()).toBe(true);
+		core.setHeld(false);
+		await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS * 2);
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it('止めている間の flush は実行する', async () => {
+		const { core } = makeCore();
+		const run = vi.fn(async () => {});
+		core.schedule({ ids: [1], run });
+		core.setHeld(true);
+		await core.flush();
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it('止めている間に積んだ削除は、再開してから猶予を数える', async () => {
+		const { core } = makeCore();
+		core.setHeld(true);
+		const run = vi.fn(async () => {});
+		core.schedule({ ids: [1], run });
+		await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS * 2);
+		expect(run).not.toHaveBeenCalled();
+		core.setHeld(false);
+		await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it('止める・再開するを繰り返しても、動いていた時間の合計で実行する', async () => {
+		const { core } = makeCore();
+		const run = vi.fn(async () => {});
+		core.schedule({ ids: [1], run });
+		for (let i = 0; i < 3; i++) {
+			await vi.advanceTimersByTimeAsync(1000);
+			core.setHeld(true);
+			core.setHeld(true);
+			await vi.advanceTimersByTimeAsync(5000);
+			core.setHeld(false);
+			core.setHeld(false);
+		}
+		expect(run).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(UNDO_WINDOW_MS - 3000);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+});

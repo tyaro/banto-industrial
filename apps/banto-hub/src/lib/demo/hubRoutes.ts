@@ -17,6 +17,7 @@ import {
 import type { ListParams, ListResult } from '@banto/admin-core';
 import type { CommissioningStatus } from '#lib/banto/commissioning.js';
 import type { RawStatusResponse } from '#lib/banto/hubStatus.js';
+import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
 import type { PendingChange } from '#lib/banto/pendingChangesAdmin.js';
 import type {
 	CollectionGroupInput,
@@ -176,6 +177,21 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 			method: 'GET',
 			path: '/api/log-feed',
 			handle: () => json({ entries: [], cursor: 'demo', more: false })
+		},
+
+		// /tags の NodeId のコピーが読む。デモは Hub の既定を返す。
+		{
+			method: 'GET',
+			path: '/api/opcua-settings',
+			handle: () =>
+				json({
+					enabled: false,
+					bind: '127.0.0.1',
+					port: 4840,
+					endpointPath: '/',
+					namespaceUri: 'urn:banto:opcua:tags',
+					advertisedHost: null
+				} satisfies OpcUaSettings)
 		},
 
 		// --- 接続 ---

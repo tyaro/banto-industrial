@@ -77,21 +77,18 @@ function watchNoDialog(page: Page): { shown: () => boolean; stop: () => void } {
 /**
  * ブロックされたことを知らせる `onBlockedClose` トースト（`notifyBlockedClose`、
  * `tags/+page.svelte`/`ConnectionDrawer.svelte`/`CollectionGroupDrawer.svelte`
- * 共通の文言）が出たことを確認し、その場で消しておく。トーストの `×`
- * （`@banto/ui` の `ToastHost`）は Drawer の `×`（`aria-label="閉じる"`）と同じ
- * アクセシブル名を持つため、`page.getByRole('status')` に限定して押す
- * - スコープしないと後続の操作で `名前 '閉じる'` ボタンが2つヒットし
- * strict mode 違反になる。
+ * 共通の文言）が出たことを確認し、自動で消えるのを待つ。banto v10.0.0
+ * （banto#1055）では Drawer/Modal の間は外側が `inert` になり、トーストの `×`
+ * （`@banto/ui` の `ToastHost`）は押せない。そのため押さずに、既定の表示時間
+ * （`DEFAULT_TOAST_DURATION_MS` = 4000ms）で消えるのを待つ。後続の
+ * `closeDirtyDrawerViaCloseButton` が Drawer の `×`（同じ名前 `閉じる`）を押すとき
+ * トーストの `×` と strict mode でぶつからないよう、消えてから戻る。
  */
-async function expectBlockedCloseToastAndDismiss(page: Page): Promise<void> {
+async function expectBlockedCloseToastAndWaitHidden(page: Page): Promise<void> {
 	const status = page.getByRole('status');
-	await expect(
-		status.getByText('未保存の変更があります。閉じるには × を押してください。')
-	).toBeVisible();
-	await status.getByRole('button', { name: '閉じる' }).click();
-	await expect(
-		status.getByText('未保存の変更があります。閉じるには × を押してください。')
-	).toBeHidden();
+	const message = status.getByText('未保存の変更があります。閉じるには × を押してください。');
+	await expect(message).toBeVisible();
+	await expect(message).toBeHidden({ timeout: 8_000 });
 }
 
 /**
@@ -199,7 +196,7 @@ test.describe.serial('banto-hub Drawer/Modal 誤爆クローズ防止 (2026-09-1
 			await expect(baseAddress).toHaveValue('D4100');
 			expect(dialogWatch.shown()).toBe(false);
 			dialogWatch.stop();
-			await expectBlockedCloseToastAndDismiss(page);
+			await expectBlockedCloseToastAndWaitHidden(page);
 
 			await closeDirtyDrawerViaCloseButton(page, drawer);
 		});
@@ -216,7 +213,7 @@ test.describe.serial('banto-hub Drawer/Modal 誤爆クローズ防止 (2026-09-1
 			await expect(baseAddress).toHaveValue('D4200');
 			expect(dialogWatch.shown()).toBe(false);
 			dialogWatch.stop();
-			await expectBlockedCloseToastAndDismiss(page);
+			await expectBlockedCloseToastAndWaitHidden(page);
 
 			await closeDirtyDrawerViaCloseButton(page, drawer);
 		});
@@ -272,7 +269,7 @@ test.describe.serial('banto-hub Drawer/Modal 誤爆クローズ防止 (2026-09-1
 			await expect(nameInput).toHaveValue(`${CONNECTION_NAME}-esc`);
 			expect(dialogWatch.shown()).toBe(false);
 			dialogWatch.stop();
-			await expectBlockedCloseToastAndDismiss(page);
+			await expectBlockedCloseToastAndWaitHidden(page);
 
 			await closeDirtyDrawerViaCloseButton(page, drawer);
 		});
@@ -289,7 +286,7 @@ test.describe.serial('banto-hub Drawer/Modal 誤爆クローズ防止 (2026-09-1
 			await expect(nameInput).toHaveValue(`${CONNECTION_NAME}-overlay`);
 			expect(dialogWatch.shown()).toBe(false);
 			dialogWatch.stop();
-			await expectBlockedCloseToastAndDismiss(page);
+			await expectBlockedCloseToastAndWaitHidden(page);
 
 			await closeDirtyDrawerViaCloseButton(page, drawer);
 		});

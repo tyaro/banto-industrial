@@ -34,13 +34,17 @@
  */
 
 /**
- * 取り消し猶予の長さ。トースト（`toast.svelte.ts`）の表示時間はこれ以下に
- * すること（レビュー対応・2026-09-03: かつては「これより長く」だったが、
- * それだと猶予切れ後も取り消しボタンが最大でその差分だけ画面に残り、
- * 押しても実行済みの削除は戻せないのに `undo()` が黙って無視する不具合
- * だった。今は `undo()` が「実際に取り消せたか」を真偽値で返し、実行済み
- * なら成功トーストを出さないため、猶予より長く表示する理由は無い -
- * `(app)/tags/+page.svelte` の `scheduleTagDeletion` 参照）。
+ * 取り消し猶予の長さ（モーダルで止めている時間は数えない）。
+ *
+ * 2026-12-02 オーナー決定（banto#1055・#1059）: banto v10 では Modal・Drawer・
+ * ConfirmDialog・コマンドパレットが開いている間、外側が `inert` になりトーストの
+ * 取り消しボタンも押せない。猶予が進むままだと、パレットを開いただけで取り消せない
+ * まま削除が確定するので、**モーダルが開いている間は猶予を止め（`setHeld(true)`）、
+ * 閉じたら止めた時点の残りから数え直す**（6 秒に戻さない）。そのため取り消しの
+ * トーストは自動では消さず、実行・失敗・取り消しのときにアプリから `dismiss` する
+ * （`(app)/tags/+page.svelte` の `scheduleTagDeletion`）。かつて「トーストは猶予
+ * 以下」にしたのは、猶予切れ後にボタンが残る不具合のためで、実行時の即時 dismiss
+ * （`onExecuted`/`onError`）が代わりにそれを防ぐ。
  */
 export const UNDO_WINDOW_MS = 6000;
 
@@ -72,6 +76,11 @@ export class DeferredDeleteCore {
 	/** 猶予タイマーが生きている、まだ実行を始めていないエントリ。同時に高々1件。 */
 	#current: PendingEntry | null = null;
 	#timer: ReturnType<typeof setTimeout> | null = null;
+	/** 猶予の残り（ms）。タイマーが動いている間は `#startedAt` からの経過で減る。 */
+	#remainingMs = UNDO_WINDOW_MS;
+	#startedAt = 0;
+	/** モーダルなどで猶予を止めているか。`flush()`・`undo()` は止めていても効く。 */
+	#held = false;
 	/**
 	 * いずれかのエントリの `run()` が現在実行中かどうか（トリガーが
 	 * タイマー満了・`flush()`・`schedule()` の前倒し確定のいずれでも true）。
@@ -118,13 +127,42 @@ export class DeferredDeleteCore {
 		}
 
 		this.#current = entry;
+		this.#remainingMs = UNDO_WINDOW_MS;
 		this.#setPendingIds(new Set([...this.#pendingIds, ...entry.ids]));
+		// `onPendingIdsChange` の中から `setHeld` が呼ばれることがある（画面側が
+		// 積んだ直後にモーダルの有無を確かめる）。止めているならタイマーは
+		// 再開まで張らない。
+		this.#startTimer();
+	}
+
+	/**
+	 * 猶予を止める／再開する（モーダルが開いている間は止める - 上の
+	 * `UNDO_WINDOW_MS` の doc 参照）。止めた時点の残りを覚え、再開は残りで数える。
+	 * 何度呼んでも、保留が無いときに呼んでも安全（保留が無ければ旗だけ覚える）。
+	 */
+	setHeld(held: boolean): void {
+		if (held === this.#held) return;
+		this.#held = held;
+		if (held) {
+			if (this.#timer !== null) {
+				clearTimeout(this.#timer);
+				this.#timer = null;
+				this.#remainingMs = Math.max(0, this.#remainingMs - (Date.now() - this.#startedAt));
+			}
+		} else {
+			this.#startTimer();
+		}
+	}
+
+	#startTimer(): void {
+		if (this.#held || this.#timer !== null || !this.#current) return;
+		this.#startedAt = Date.now();
 		this.#timer = setTimeout(() => {
 			this.#timer = null;
 			const due = this.#current;
 			this.#current = null;
 			if (due) void this.#run(due);
-		}, UNDO_WINDOW_MS);
+		}, this.#remainingMs);
 	}
 
 	/**
@@ -143,8 +181,10 @@ export class DeferredDeleteCore {
 			this.#timer = null;
 		}
 		if (this.#current) {
-			this.#removeIds(this.#current.ids);
+			const ids = this.#current.ids;
+			// `onPendingIdsChange` の時点で `hasPending` が false になるよう先に空にする。
 			this.#current = null;
+			this.#removeIds(ids);
 			return true;
 		}
 		return false;
