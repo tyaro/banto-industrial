@@ -222,7 +222,7 @@ describe('下書きの読み書き', () => {
 		expect(parseDraft({ ...ok, pens: many })).toBeNull();
 	});
 	it('壊れた JSON・投げるストレージでも例外にしない', () => {
-		const storage = memoryStorage({ [`${DRAFT_STORAGE_PREFIX}account%3Aa:1`]: '{oops' });
+		const storage = memoryStorage({ [draftStorageKey('acct:a', 1)]: '{oops' });
 		expect(loadDraft(storage, 'acct:a', 1)).toBeNull();
 		const throwing = {
 			getItem: () => {
