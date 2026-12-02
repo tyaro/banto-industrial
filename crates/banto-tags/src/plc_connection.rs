@@ -1314,8 +1314,9 @@ fn column_map() -> ColumnMap {
     // text match against JSON would be meaningless, and it holds secret references.
 }
 
-const RESOURCE: &str = "plc_connections";
-const COLUMNS: &str = "id, name, protocol, enabled, simulation, settings, settings_version";
+pub(crate) const RESOURCE: &str = "plc_connections";
+pub(crate) const COLUMNS: &str =
+    "id, name, protocol, enabled, simulation, settings, settings_version";
 
 /// `SELECT protocol, settings` of the row an update is about to overwrite.
 const EXISTING_ROW_SQL: &str = "SELECT protocol, settings FROM plc_connections WHERE id = ?";

@@ -133,6 +133,7 @@ pub enum ExternalChannel { Rest, Grpc, Mcp }
     - **照合の前**（確認から要求が届くまで）の変更は、タグ・接続のどちらでも識別子が変わるので 409。
   - 照合で違えば送らない。監査の行を入れる前なら 409 `write_target_changed` と `rejected` の行（理由 `write_target_changed`）。監査の行を入れた後（セッションの指紋の不一致）なら、その行を `failed`（何も送っていない）に確定し、同じ 409 を返す。
   - 画面は「確認の後で書き込み先が変わりました」と出し、モーダルを読み直して確認からやり直させる。
+  - **catalog と DB の設定が揃うときだけ許す**（PR #1381 のレビュー P2）。タグの更新は DB の commit と catalog への反映が別なので、その間は関門 1〜4 が見る catalog（接続 ID・書込可否・有効）と DB の行がずれ得る。送るのに使う一組（タグの行・グループ・接続の行）は DB から 1 つの読み取りの transaction で読み、接続はこの読みのグループから決める。その一組が catalog と、接続・グループ・タグの ID、書込可否、実効の有効、番地、型、タグの種類、接続の模擬で揃っていなければ、GET は書けない（理由 `settings_not_applied`、識別子は空）、POST は送らずに `rejected` の行（理由 `write_target_changed`）と 409 `write_target_changed`。揃っていれば、DB の一組で実効の関門（プロトコルを含む）を見る。
   - 外部の口（API キー）の契約と動きは変えない。
 - 識別子は書き込み先だけから作る。現在値・品質・`write_enabled`・収集の状態は入れない（これらは送る直前の関門で見る）。
 
@@ -194,6 +195,7 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
 - プロトコルが書き込みに対応しない。
 - `write_enabled` が切れている。
 - 収集が止まっている。
+- 設定の反映を待っている（`settings_not_applied`。少し待ってから開き直す、§4.3）。
 - 権限が無い（Viewer）。
 
 編集モード（タグの定義の編集）の間は、この欄を出さない。定義を直している最中の誤操作を避けるため。

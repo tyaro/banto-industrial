@@ -186,8 +186,8 @@
 //! ## 管理 UI の書き込み: 確認した書き込み先と送る先を一致させる(#1280)
 //!
 //! docs/hub/hub-manual-write-design.md §4.3。[`WritePrincipal::AdminUi`] の経路だけ、
-//! gate 1〜4([`resolve_write_target`]、ここで接続の行を DB から読む)の直後に、送るのに使う
-//! 一組(その接続の行・DB から読んだタグの行・送り先の種類)を**一度だけ**読み、
+//! gate 1〜4([`resolve_write_target`])の直後に、送るのに使う一組(DB から読んだタグの行・
+//! そのグループと接続の行・送り先の種類)を**一度だけ**読み、
 //! `crate::write_target::target_identifier` で識別子を作って `expected_target` と照合する。
 //! 違えば `rejected` の行(理由 `write_target_changed`)を残して
 //! [`WriteRejection::WriteTargetChanged`](409)。合えば、その後の関門(値変換の型)・組み立て
@@ -199,6 +199,21 @@
 //! 比べる(`banto_broker` の `write_target` モジュール)。違えば何も送らず
 //! `ItemError::TargetChanged` になり、監査の行を `failed` に確定して `WriteTargetChanged`
 //! (409)を返す。
+//!
+//! **catalog と DB の設定が揃うときだけ許す**(PR #1381 のオーナーのレビュー P2)。タグの
+//! 更新は DB の commit と catalog への反映が別なので、その間は catalog(関門 1〜4 が見る
+//! 接続 ID・書込可否・有効)と DB の行がずれ得る。broker の指紋の比べはタグの書込可否までは
+//! 守らない。そこで管理 UI の経路(GET の [`admin_write_target`] と POST の照合)は:
+//! - 一組([`read_write_set`])のタグの行・グループ・接続の行を、DB から **1 つの読み取りの
+//!   transaction** で読む(`banto_tags::TagService::get_with_owners`)。接続は catalog の
+//!   接続 ID ではなく、この読みのグループから決める。
+//! - その一組が catalog の項目と、接続・グループ・タグの ID、書込可否、実効の有効、番地、型、
+//!   タグの種類、接続の模擬で揃っているかを見る(catalog に設定の世代は無いので欄ごとに比べる)。
+//!   揃わなければ、GET は書けない(理由 `settings_not_applied`、識別子は空)、POST は送らずに
+//!   `rejected` の行(理由 `write_target_changed`)を残して 409 `write_target_changed`。
+//! - 揃っていれば、DB の一組で実効の関門(プロトコルを含む)を見る。
+//!
+//! 位置は関門 1〜4 の後・受付(関門 5)の前で、識別子の照合より先。
 //!
 //! 外部の口([`WritePrincipal::ApiKey`])は照合しない。関門の順・行・エラーコード・
 //! 送り方(`BrokerHandle::write`)は今までと同じ。
@@ -795,9 +810,15 @@ const WRITE_TARGET_CHANGED_DETAIL: &str =
 
 /// #1280(このモジュールの doc「管理 UI の書き込み」): 管理 UI の書き込みが送るのに使う一組。
 /// 一度だけ読み、識別子の照合とその後の組み立て・送信の両方に使う(読み直さない)。
+/// タグの行・そのグループ・接続の行は 1 つの読み取りの transaction で読む
+/// (`TagService::get_with_owners`)ので、同じ設定の世代の組になる。
 struct WriteSet {
-    /// PLC タグの接続の行(DB から読んだもの。internal タグは `None`)。
+    /// PLC タグの接続の行(DB から読んだもの。PLC タグでなければ `None`)。
     conn: Option<banto_tags::PlcConnection>,
+    /// タグの持ち主の接続の行(タグの種類によらない。実効の有効・模擬・ID を見るため)。
+    owner: banto_tags::PlcConnection,
+    /// タグのグループの行。
+    group: banto_tags::CollectionGroup,
     /// DB から読んだタグの行。
     tag_row: banto_tags::Tag,
     /// 送り先の種類(接続の行の `simulation` と収集の形から)。
@@ -805,6 +826,14 @@ struct WriteSet {
     /// 収集の形が全部シミュレーションか。
     all_simulation: bool,
 }
+
+/// #1280(PR #1381 のレビュー P2): catalog と DB の一組が揃っていないときの理由の語
+/// (GET の `reason`)。DB の commit と catalog への反映の間に当たったとき。
+pub(crate) const SETTINGS_NOT_APPLIED: &str = "settings_not_applied";
+
+/// #1280(PR #1381 のレビュー P2): POST で catalog と DB の一組が揃っていないときの文。
+const SETTINGS_NOT_APPLIED_DETAIL: &str =
+    "設定の反映を待っています。少し待ってから書き込み先を読み直して、確認からやり直してください";
 
 impl WriteSet {
     /// 書き込み先の識別子(`crate::write_target::target_identifier`)。
@@ -823,38 +852,76 @@ impl WriteSet {
             crate::write_target::connection_fingerprint(conn, self.target.map(WriteTarget::as_str))
         })
     }
+
+    /// 実効の有効(接続・グループ・タグのどれかが無効なら false。catalog の `enabled` と
+    /// 同じ作り方、`crate::hub` の `catalog_entries`)。
+    fn enabled(&self) -> bool {
+        self.owner.enabled && self.group.enabled && self.tag_row.enabled
+    }
+
+    /// catalog の項目と、書き込みに効く点で揃っているか(PR #1381 のレビュー P2)。
+    /// catalog に設定の世代(タグの `revision`)は無いので、関門 1〜4 と送り先が catalog から
+    /// 読む欄を一つずつ比べる: 接続・グループ・タグの ID、書込可否、実効の有効、番地、型、
+    /// タグの種類、接続の模擬。どれかが違えば、DB の commit の後で catalog への反映を
+    /// 待っている間(またはその逆)なので、確認も送信も止める。
+    fn matches_catalog(&self, entry: &crate::hub::TagEntry) -> bool {
+        entry.ids == (self.owner.id, self.group.id, self.tag_row.id)
+            && entry.writable == self.tag_row.writable
+            && entry.enabled == self.enabled()
+            && entry.address == self.tag_row.address
+            && entry.data_type == self.tag_row.data_type
+            && entry.tag_kind == self.tag_row.tag_kind
+            && entry.simulation == self.owner.simulation
+    }
+
+    /// DB の一組で見た関門(タグそのもの → プロトコル)。書けなければ理由の語(§7.1、GET の
+    /// `reason` と同じ語)。`protocol_supported` は接続のプロトコルに broker のドライバが
+    /// あるか(PLC タグでなければ true)。
+    fn gate_reason(&self, protocol_supported: bool) -> Option<&'static str> {
+        if self.tag_row.tag_kind == banto_tags::COMPUTED_TAG_KIND {
+            Some("computed_tag")
+        } else if self.tag_row.tag_kind == banto_tags::DB_TAG_KIND {
+            Some("db_tag")
+        } else if !self.tag_row.writable {
+            Some(WriteRejection::NotWritable.rest_error_code())
+        } else if !self.enabled() {
+            Some(WriteRejection::TagDisabled.rest_error_code())
+        } else if !protocol_supported {
+            Some(WriteRejection::UnsupportedProtocol.rest_error_code())
+        } else {
+            None
+        }
+    }
 }
 
-/// [`WriteSet`] を読む。`conn` は呼び手が DB から読んだ接続の行(POST は
-/// [`resolve_write_target`] が読んだもの、GET は [`admin_write_target`] が読んだもの)。
-/// タグの行はここで DB から読む。送り先の種類は [`resolve_write_target_kind`] と同じ条件を、
-/// catalog ではなく接続の行の `simulation` で見る。
+/// [`WriteSet`] を読む。タグの行・グループ・接続の行は DB から 1 つの読み取りの
+/// transaction でまとめて読む(`TagService::get_with_owners`)。接続は catalog の
+/// 接続 ID ではなく、この読みのグループから決める。送り先の種類は
+/// [`resolve_write_target_kind`] と同じ条件を、catalog ではなく接続の行の `simulation` で見る。
 async fn read_write_set(
     deps: &WriteDeps<'_>,
     tag_id: i64,
-    entry: &crate::hub::TagEntry,
-    conn: Option<banto_tags::PlcConnection>,
     collection_mode: Option<RunMode>,
 ) -> Result<WriteSet, WriteRejection> {
-    let tag_row = deps
+    let (tag_row, group, owner) = deps
         .manager
         .tags()
-        .get(tag_id)
+        .get_with_owners(tag_id)
         .await
         .map_err(map_registry_error)?;
     let all_simulation = collection_mode == Some(RunMode::AllSimulation);
-    let target = match &conn {
-        Some(conn) if entry.tag_kind == PLC_TAG_KIND => {
-            if conn.simulation || all_simulation {
-                Some(WriteTarget::Simulator)
-            } else {
-                Some(WriteTarget::Plc)
-            }
+    let conn = (tag_row.tag_kind == PLC_TAG_KIND).then(|| owner.clone());
+    let target = conn.as_ref().map(|conn| {
+        if conn.simulation || all_simulation {
+            WriteTarget::Simulator
+        } else {
+            WriteTarget::Plc
         }
-        _ => None,
-    };
+    });
     Ok(WriteSet {
         conn,
+        owner,
+        group,
         tag_row,
         target,
         all_simulation,
@@ -876,7 +943,8 @@ pub fn catalog_entry_by_id(
 /// #1280(docs/hub/hub-manual-write-design.md §4.3): `GET /api/tags/{id}/write-target` の
 /// 本体。送るときと同じ一組([`read_write_set`])を読み、書き込み先・識別子・書けるか
 /// (書けなければ理由、§7.1)を返す。何も書かない。catalog に無い ID は
-/// [`WriteRejection::NotFound`]。
+/// [`WriteRejection::NotFound`]。catalog と DB の一組が揃っていなければ
+/// (PR #1381 のレビュー P2)書けない(`settings_not_applied`)とし、識別子は空にする。
 pub async fn admin_write_target(
     deps: &WriteDeps<'_>,
     tag_id: i64,
@@ -886,24 +954,17 @@ pub async fn admin_write_target(
         .collection_controller
         .map(|controller| controller.status());
     let collection_mode = status.as_ref().map(|status| status.mode);
-    let conn = if entry.tag_kind == PLC_TAG_KIND {
-        Some(
-            deps.manager
-                .plc_connections()
-                .get(entry.ids.0)
-                .await
-                .map_err(map_registry_error)?,
-        )
-    } else {
-        None
-    };
-    let protocol_supported = conn
+    let set = read_write_set(deps, tag_id, collection_mode).await?;
+    let protocol_supported = set
+        .conn
         .as_ref()
         .is_none_or(|conn| deps.manager.sessions().is_broker_managed(&conn.protocol));
-    let set = read_write_set(deps, tag_id, &entry, conn, collection_mode).await?;
 
-    // §7.1 の順(タグそのもの → プロトコル → 受付 → 収集)。
-    let reason = if entry.tag_kind == banto_tags::COMPUTED_TAG_KIND {
+    // §7.1 の順(タグそのもの → プロトコル → 受付 → 収集)。POST と同じく、まず catalog の
+    // 項目で関門 1〜3 を見て、次に catalog と DB の一組が揃っているかを見て(揃わなければ
+    // `settings_not_applied`、PR #1381 のレビュー P2)、揃っていれば DB の一組で実効の関門
+    // (プロトコルを含む)を見る。
+    let catalog_reason = if entry.tag_kind == banto_tags::COMPUTED_TAG_KIND {
         Some("computed_tag")
     } else if entry.tag_kind == banto_tags::DB_TAG_KIND {
         Some("db_tag")
@@ -911,8 +972,15 @@ pub async fn admin_write_target(
         Some(WriteRejection::NotWritable.rest_error_code())
     } else if !entry.enabled {
         Some(WriteRejection::TagDisabled.rest_error_code())
-    } else if !protocol_supported {
-        Some(WriteRejection::UnsupportedProtocol.rest_error_code())
+    } else {
+        None
+    };
+    let reason = if catalog_reason.is_some() {
+        catalog_reason
+    } else if !set.matches_catalog(&entry) {
+        Some(SETTINGS_NOT_APPLIED)
+    } else if let Some(reason) = set.gate_reason(protocol_supported) {
+        Some(reason)
     } else if !deps.write_control.is_enabled() {
         Some(WriteRejection::WritesDisabled.rest_error_code())
     } else if status
@@ -929,7 +997,13 @@ pub async fn admin_write_target(
         tag: entry.external_name.clone(),
         writable: reason.is_none(),
         reason,
-        target: set.identifier(),
+        // 揃っていない一組の識別子は返さない(空の識別子はどの一組とも合わないので、
+        // 送り返されても POST の照合で 409 になる)。
+        target: if reason == Some(SETTINGS_NOT_APPLIED) {
+            String::new()
+        } else {
+            set.identifier()
+        },
         destination: set.target.map(WriteTarget::as_str),
         connection: set.conn.as_ref().map(AdminWriteConnection::of),
         address: set.tag_row.address.clone(),
@@ -1420,14 +1494,33 @@ async fn execute_write_gated(
         WritePrincipal::AdminUi {
             expected_target, ..
         } => {
-            let set = read_write_set(
-                deps,
-                resolved.tag_id,
-                &resolved.entry,
-                resolved.conn.clone(),
-                collection_mode,
-            )
-            .await?;
+            let set = read_write_set(deps, resolved.tag_id, collection_mode).await?;
+            // PR #1381 のレビュー P2: 関門 1〜4 は catalog の項目で見た。DB の一組がそれと
+            // 揃っていなければ(DB の commit の後で catalog への反映を待っている間など)、
+            // 実効の可否も接続も catalog とずれ得るので送らない。
+            if !set.matches_catalog(&resolved.entry) {
+                insert_admin_ui_rejection(
+                    deps,
+                    principal,
+                    resolved.tag_id,
+                    &resolved.tag_name,
+                    WriteRejectionReason::WriteTargetChanged,
+                    &claim,
+                )
+                .await;
+                return Err(WriteRejection::WriteTargetChanged(
+                    SETTINGS_NOT_APPLIED_DETAIL.to_string(),
+                ));
+            }
+            // 揃っていれば、DB の一組で見た関門 1〜3 は catalog で見たものと同じ。プロトコル
+            // (関門 4)だけは、送るのに使うこの接続の行で見直す。
+            if set
+                .conn
+                .as_ref()
+                .is_some_and(|conn| !deps.manager.sessions().is_broker_managed(&conn.protocol))
+            {
+                return Err(WriteRejection::UnsupportedProtocol);
+            }
             if set.identifier() != expected_target {
                 insert_admin_ui_rejection(
                     deps,
@@ -1446,6 +1539,7 @@ async fn execute_write_gated(
             resolved.entry.address = set.tag_row.address.clone();
             resolved.entry.data_type = set.tag_row.data_type.clone();
             resolved.target = set.target;
+            resolved.conn = set.conn.clone();
             Some(set)
         }
     };
@@ -2706,7 +2800,10 @@ impl WriteRejection {
     }
 }
 
+// 試験のファイルは `tests/` の下に置く(banto-hub-host の `registry_entrances` の走査が
+// 試験として飛ばす場所。`rest/tests/` と同じ)。
 #[cfg(test)]
+#[path = "write_path/tests/admin_ui_target.rs"]
 mod admin_ui_target_tests;
 
 #[cfg(test)]

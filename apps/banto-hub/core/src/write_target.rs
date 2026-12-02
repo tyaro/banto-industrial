@@ -86,7 +86,9 @@ pub struct AdminWriteTarget {
     pub tag: String,
     pub writable: bool,
     /// 書けないときの理由（§7.1）: `not_writable`・`computed_tag`・`db_tag`・`tag_disabled`・
-    /// `write_unsupported_protocol`・`writes_disabled`・`collection_not_running`。
+    /// `write_unsupported_protocol`・`writes_disabled`・`collection_not_running`、
+    /// `settings_not_applied`（catalog と DB の設定が揃っていない。設定の反映を待っている
+    /// ので、少し待ってから開き直す。PR #1381 のレビュー P2）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     /// 書き込み先の識別子（不透明）。

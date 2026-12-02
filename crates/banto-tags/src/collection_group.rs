@@ -375,8 +375,8 @@ fn column_map() -> ColumnMap {
         .column("querySql", "query_sql")
 }
 
-const RESOURCE: &str = "collection_groups";
-const COLUMNS: &str =
+pub(crate) const RESOURCE: &str = "collection_groups";
+pub(crate) const COLUMNS: &str =
     "id, name, plc_connection_id, period_ms, enabled, default_writable, query_sql";
 const FK_MESSAGE: &str = "指定されたPLC接続が見つかりません";
 

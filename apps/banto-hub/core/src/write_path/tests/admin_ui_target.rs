@@ -648,3 +648,140 @@ async fn an_uncertain_write_is_not_resent() {
     assert_eq!(env.last_row().await.1, "uncertain");
     assert_eq!(env.seen().len(), 1, "sent exactly once");
 }
+
+/// PR #1381 のレビュー P2: DB でタグを書込不可に commit したが、catalog へはまだ反映して
+/// いない間 → GET は書けない(`settings_not_applied`、識別子は空)、前に取った識別子の
+/// POST は 409・送らない・`rejected` の行。反映した後は catalog の理由(`not_writable`)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_db_change_not_yet_in_the_catalog_refuses_the_check_and_the_write() {
+    let env = env().await;
+    let target = env.target(env.tag_id).await;
+    env.sql(&format!(
+        "UPDATE tags SET writable = 0 WHERE id = {}",
+        env.tag_id
+    ))
+    .await;
+
+    let shown = admin_write_target(&env.deps(), env.tag_id).await.unwrap();
+    assert!(!shown.writable);
+    assert_eq!(shown.reason, Some("settings_not_applied"));
+    assert_eq!(shown.target, "");
+
+    let outcome = admin_write(&env, env.tag_id, &target, RequestedValue::Num(50.0), "p2-w").await;
+    assert!(
+        matches!(outcome.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(outcome.audit_id, None);
+    assert_eq!(
+        env.last_row().await,
+        (
+            "write".into(),
+            "rejected".into(),
+            Some("write_target_changed".into())
+        )
+    );
+    // 空の識別子を送り返しても通らない。
+    let outcome = admin_write(&env, env.tag_id, "", RequestedValue::Num(50.0), "p2-e").await;
+    assert!(
+        matches!(outcome.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(env.seen(), vec![], "nothing reached any device");
+
+    env.commit().await;
+    let shown = admin_write_target(&env.deps(), env.tag_id).await.unwrap();
+    assert_eq!(shown.reason, Some("not_writable"));
+}
+
+/// PR #1381 のレビュー P2: DB でタグを別の接続のグループへ移したが、catalog は古いまま
+/// → GET は書けない、前に取った識別子の POST は 409、どちらの接続にも送らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_move_not_yet_in_the_catalog_reaches_neither_connection() {
+    let env = env().await;
+    let other_conn = env
+        .manager
+        .plc_connections()
+        .create(PlcConnectionInput {
+            name: "line2".to_string(),
+            protocol: "modbus-tcp".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 502,
+            unit_id: 2,
+            enabled: true,
+            simulation: false,
+            word_order: "high_low".to_string(),
+            cpu_type: None,
+            database: None,
+            username: None,
+            secrets: Default::default(),
+            settings: None,
+        })
+        .await
+        .unwrap();
+    let other_group = CollectionGroupService::new(env.pool.clone())
+        .create(CollectionGroupInput {
+            name: "g2".into(),
+            plc_connection_id: other_conn.id,
+            period_ms: 1_000,
+            enabled: true,
+            default_writable: true,
+            query_sql: None,
+        })
+        .await
+        .unwrap();
+    // 新しい接続のセッションも動かしておく(送られたら記録に残る)。
+    env.commit().await;
+    let handle = env
+        .manager
+        .sessions()
+        .ensure_connection(&other_conn)
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while handle.read(Vec::new()).await.is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let target = env.target(env.tag_id).await;
+    env.sql(&format!(
+        "UPDATE tags SET collection_group_id = {} WHERE id = {}",
+        other_group.id, env.tag_id
+    ))
+    .await;
+
+    let shown = admin_write_target(&env.deps(), env.tag_id).await.unwrap();
+    assert!(!shown.writable);
+    assert_eq!(shown.reason, Some("settings_not_applied"));
+
+    let outcome = admin_write(&env, env.tag_id, &target, RequestedValue::Num(50.0), "p2-g").await;
+    assert!(
+        matches!(outcome.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(outcome.audit_id, None);
+    assert_eq!(env.seen(), vec![], "neither connection got the write");
+
+    // 反映した後は揃うので、新しい接続の識別子で確認し直せば書ける。
+    env.commit().await;
+    let shown = admin_write_target(&env.deps(), env.tag_id).await.unwrap();
+    assert!(shown.writable, "{:?}", shown.reason);
+    let outcome = admin_write(
+        &env,
+        env.tag_id,
+        &shown.target,
+        RequestedValue::Num(50.0),
+        "p2-g2",
+    )
+    .await;
+    outcome.result.expect("write");
+    let seen = env.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].unit_id, "2");
+}
