@@ -43,14 +43,18 @@ thiserror = { workspace = true }
 # 最小構成（"rt-multi-thread"/"macros" はここでは不要 - 実行環境は呼び出し側
 # アプリが用意する）。
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+# #1280（docs/hub/hub-manual-write-design.md §4.3）: 書き込み先の指紋
+# （`WriteTargetFingerprint`）。接続の行を正規化した JSON（`serde_json`）の
+# SHA-256（`sha2`・`hex`）。どれもワークスペースに既にある（新しい crate は増えない）。
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util", "sync"] }
 # ユニットテストの並行書き込みバーストで `join_all` を使う（旧 broker.rs の
 # テストと同じ理由）。
 futures-util = { workspace = true }
-# R2b-3a-2: テストの接続（`PlcConnection::settings` は JSON のオブジェクト）。
-serde_json = { workspace = true }
 # R1-4a: ブローカーの単体テストは in-memory の偽セッション（src/fake.rs）を相手に
 # する。SLMP / Modbus のシミュレータで broker 越しの振る舞いを見るテストは、
 # 各ドライバ crate の tests/broker.rs へ移した（docs/hub/driver/banto-driver-api-design.md §4.4）。

@@ -111,6 +111,11 @@ impl FakePlc {
         self.lock().words.insert(canonical.to_string(), value);
     }
 
+    /// The word at a canonical address (`None` if never seeded or written).
+    pub(crate) fn word(&self, canonical: &str) -> Option<u16> {
+        self.lock().words.get(canonical).copied()
+    }
+
     /// While `true`, every connect attempt fails (a closed port).
     pub(crate) fn refuse_connections(&self, refuse: bool) {
         self.lock().refuse_connect = refuse;

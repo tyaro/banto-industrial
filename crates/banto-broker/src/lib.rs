@@ -230,8 +230,12 @@ mod fake;
 #[cfg(test)]
 mod frame_tests;
 mod session;
+mod write_target;
 
 pub use session::{Connector, NoSecretOpener, SecretOpener};
+pub use write_target::{
+    canonical_json, canonical_json_without, WriteTargetFingerprint, CONNECTION_EXCLUDED_FIELDS,
+};
 
 /// Parse a connection's `word_order` setting (`"high_low"` / `"low_high"`)
 /// into a [`WordOrder`] (P3-b, 監査指摘 2026-08-12). Falls back to
@@ -684,6 +688,11 @@ enum Job {
     },
     Write {
         items: Vec<WriteItem>,
+        /// #1280: the write target the caller confirmed
+        /// ([`BrokerHandle::write_expecting_target`]). The task compares it
+        /// with its own session's fingerprint right before handing the items
+        /// to the session; `None` (every external write) is not compared.
+        expected: Option<WriteTargetFingerprint>,
         respond_to: oneshot::Sender<WriteOutcome>,
     },
     /// Writes the PLC clock, so only a full [`BrokerHandle`] can send it.
@@ -1036,9 +1045,39 @@ impl BrokerHandle {
     /// the session until it is done (one logical write, design §9). Same
     /// fail-fast-when-down policy as [`Self::read`].
     pub async fn write(&self, items: Vec<WriteItem>) -> WriteOutcome {
+        self.submit_write(items, None).await
+    }
+
+    /// #1280 (docs/hub/hub-manual-write-design.md §4.3): [`Self::write`], sent
+    /// only if the session was started for the write target `expected`.
+    /// The broker task compares `expected` with the fingerprint of the
+    /// connection row its session was started with
+    /// ([`WriteTargetFingerprint::of_connection`]) **inside the task, right
+    /// before handing the items to the session**; on a mismatch nothing is
+    /// sent and every item answers [`ItemError::TargetChanged`]. A session
+    /// re-created with other settings is another task, so the check and the
+    /// send cannot be split by a session swap. A handle without a session
+    /// fingerprint (the test-util fakes) always mismatches.
+    pub async fn write_expecting_target(
+        &self,
+        items: Vec<WriteItem>,
+        expected: WriteTargetFingerprint,
+    ) -> WriteOutcome {
+        self.submit_write(items, Some(expected)).await
+    }
+
+    async fn submit_write(
+        &self,
+        items: Vec<WriteItem>,
+        expected: Option<WriteTargetFingerprint>,
+    ) -> WriteOutcome {
         let (respond_to, rx) = oneshot::channel();
         self.tx
-            .send(Job::Write { items, respond_to })
+            .send(Job::Write {
+                items,
+                expected,
+                respond_to,
+            })
             .await
             .map_err(|_| BrokerError::TaskGone {
                 connection_id: self.connection_id,
@@ -1251,8 +1290,19 @@ pub fn spawn_test_handle_with_status(
                 Job::ReadDetailed { respond_to, .. } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
-                Job::Write { items, respond_to } => {
-                    let _ = respond_to.send(Ok(items.iter().map(|_| Ok(())).collect()));
+                Job::Write {
+                    items,
+                    expected,
+                    respond_to,
+                } => {
+                    // No session fingerprint here: a confirmed target never matches.
+                    let _ = respond_to.send(Ok(items
+                        .iter()
+                        .map(|_| match &expected {
+                            Some(_) => Err(target_changed(connection_id)),
+                            None => Ok(()),
+                        })
+                        .collect()));
                 }
                 Job::SetClock { respond_to, .. } => {
                     let _ = respond_to.send((Ok(None), None));
@@ -1493,6 +1543,8 @@ impl SessionDirectory {
             &secret_keys,
             simulated,
         );
+        // #1280: from the connection row this session is started with.
+        let write_target = WriteTargetFingerprint::of_connection(conn, simulated.is_some());
         let connector = make_connector(driver, settings, secret_keys);
         let connect_limit = resolved.connect_limit(self.options.timeouts);
         let (mut handle, task) = spawn_task_with_connector_limit(
@@ -1502,6 +1554,7 @@ impl SessionDirectory {
             self.options.timeouts,
             connect_limit,
             self.shutdown_tx.subscribe(),
+            Some(write_target),
         );
         handle.fingerprint = Some(fingerprint);
         handles.insert(conn.id, handle.clone());
@@ -1835,6 +1888,7 @@ fn spawn_task_with_connector(
         timeouts,
         timeouts.connect.saturating_add(CONNECT_SLACK),
         shutdown_rx,
+        None,
     )
 }
 
@@ -1845,6 +1899,7 @@ fn spawn_task_with_connector_limit(
     timeouts: SessionTimeouts,
     connect_limit: Duration,
     shutdown_rx: watch::Receiver<bool>,
+    write_target: Option<WriteTargetFingerprint>,
 ) -> (BrokerHandle, TaskEntry) {
     let (tx, rx) = mpsc::channel(JOB_CHANNEL_CAPACITY);
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -1863,6 +1918,7 @@ fn spawn_task_with_connector_limit(
         shutdown_rx,
         stop_rx,
         status_tx,
+        write_target,
     ));
     (
         BrokerHandle {
@@ -1979,6 +2035,10 @@ async fn run_broker_task(
     mut shutdown_rx: watch::Receiver<bool>,
     mut stop_rx: watch::Receiver<bool>,
     status_tx: watch::Sender<BrokerConnectionStatus>,
+    // #1280: the write target this session was started for (`None` only for
+    // the in-crate test spawns). Fixed for the task's life: a session with
+    // other settings is another task.
+    write_target: Option<WriteTargetFingerprint>,
 ) {
     let mut attempt: u32 = 0;
     let mut state = ConnState::Backoff { at: Instant::now() };
@@ -2139,7 +2199,14 @@ async fn run_broker_task(
                         };
                         answer(connection_id, respond_to, outcome)
                     }
-                    Job::Write { items, respond_to } => {
+                    Job::Write { items, expected, respond_to } => {
+                        // #1280: compared here, in the task, right before the
+                        // session gets the items (module `write_target`).
+                        if expected.is_some() && expected != write_target {
+                            let refused = items.iter().map(|_| Err(target_changed(connection_id))).collect();
+                            let _ = respond_to.send(Ok(refused));
+                            continue;
+                        }
                         let outcome = match &mut state {
                             ConnState::Connected(session) => Some(
                                 bounded_job(
@@ -2238,6 +2305,14 @@ fn answer<T>(
     let (outcome, fatal) = settle(connection_id, outcome);
     let _ = respond_to.send(outcome);
     fatal
+}
+
+/// #1280: the per-item answer of a write refused because its confirmed write
+/// target is not this session's ([`BrokerHandle::write_expecting_target`]).
+fn target_changed(connection_id: i64) -> ItemError {
+    ItemError::TargetChanged(format!(
+        "接続 {connection_id} のセッションは、確認した書き込み先とは違う設定で動いています"
+    ))
 }
 
 /// [`answer`]'s mapping without the send: the caller's result and whether it
@@ -2812,6 +2887,123 @@ mod tests {
     // -----------------------------------------------------------------
     // Session removal (T7-2 backlog item, 2026-08-05)
     // -----------------------------------------------------------------
+
+    // -----------------------------------------------------------------
+    // #1280: the confirmed write target (module `write_target`)
+    // -----------------------------------------------------------------
+
+    /// 境界 6(docs/hub/hub-manual-write-design.md §9): 比べるのも送るのも broker の
+    /// タスクの中。指紋はタスク(=セッションを始めたときの接続の行)が持ち、作り直した
+    /// セッションは別のタスクになるので、比べた後に別の設定のセッションへ渡ることは無い。
+    #[tokio::test]
+    async fn a_confirmed_write_reaches_only_the_session_started_for_that_target() {
+        let plc = FakePlc::new();
+        let directory = SessionDirectory::new(
+            fake::registry_of(FakeDriver::new(ID, plc.clone())),
+            BrokerOptions::default(),
+            Arc::new(watch::channel(false).0),
+        );
+        let old = conn_with(
+            7,
+            ID,
+            json!({ "host": "127.0.0.1", "port": 5000, "unit_id": 1 }),
+        );
+        let new = conn_with(
+            7,
+            ID,
+            json!({ "host": "127.0.0.1", "port": 5000, "unit_id": 2 }),
+        );
+        let old_target = WriteTargetFingerprint::of_connection(&old, false);
+        let new_target = WriteTargetFingerprint::of_connection(&new, false);
+        assert_ne!(old_target, new_target);
+
+        let handle = directory.ensure_connection(&old).expect("ensure");
+        let _ = read_once_connected(&handle, vec![rspec("D0", DataType::U16)]).await;
+
+        // 同じ書き込み先: 送る。
+        let sent = handle
+            .write_expecting_target(vec![witem("D0", 1.0)], old_target.clone())
+            .await
+            .expect("write");
+        assert_eq!(sent, vec![Ok(())]);
+        assert_eq!(plc.word("D0"), Some(1));
+
+        // 違う書き込み先: 送らない(項目ごとの TargetChanged、接続は保つ)。
+        let refused = handle
+            .write_expecting_target(vec![witem("D0", 2.0)], new_target.clone())
+            .await
+            .expect("write");
+        assert!(
+            matches!(refused.as_slice(), [Err(ItemError::TargetChanged(_))]),
+            "{refused:?}"
+        );
+        assert_eq!(plc.word("D0"), Some(1), "nothing was sent");
+        // 指紋を載せない書き込み(外部の口)は今までどおり送る。
+        assert_eq!(
+            handle.write(vec![witem("D0", 3.0)]).await.expect("write"),
+            vec![Ok(())]
+        );
+        assert_eq!(plc.word("D0"), Some(3));
+
+        // 新しい設定で作り直す: 新しいタスクは新しい指紋を持つ。確認した(古い)書き込み先の
+        // 要求は、新しいセッションでは断られ、古いハンドルはもう送れない(タスクが無い)。
+        assert!(directory.stop_and_join(7).await);
+        let fresh = directory.ensure_connection(&new).expect("ensure");
+        let _ = read_once_connected(&fresh, vec![rspec("D0", DataType::U16)]).await;
+        let refused = fresh
+            .write_expecting_target(vec![witem("D0", 4.0)], old_target.clone())
+            .await
+            .expect("write");
+        assert!(
+            matches!(refused.as_slice(), [Err(ItemError::TargetChanged(_))]),
+            "{refused:?}"
+        );
+        assert!(matches!(
+            handle
+                .write_expecting_target(vec![witem("D0", 5.0)], old_target)
+                .await,
+            Err(BrokerError::TaskGone { .. })
+        ));
+        assert_eq!(
+            plc.word("D0"),
+            Some(3),
+            "neither session wrote the old target's value"
+        );
+        assert_eq!(
+            fresh
+                .write_expecting_target(vec![witem("D0", 6.0)], new_target)
+                .await
+                .expect("write"),
+            vec![Ok(())]
+        );
+        assert_eq!(plc.word("D0"), Some(6));
+    }
+
+    /// シミュレータのセッションと実機のセッションは、同じ行でも指紋が違う。
+    #[tokio::test]
+    async fn a_simulated_session_refuses_a_write_confirmed_for_the_real_device() {
+        let directory = SessionDirectory::new(
+            fake_registry(),
+            BrokerOptions::default(),
+            Arc::new(watch::channel(false).0),
+        );
+        let row = conn(9, 5000);
+        let handle = directory
+            .ensure_simulated_connection(
+                &row,
+                banto_tags::settings_to_api(&row.settings),
+                SimDevice::new(),
+            )
+            .expect("ensure");
+        let real = WriteTargetFingerprint::of_connection(&row, false);
+        let refused = handle
+            .write_expecting_target(vec![witem("D0", 1.0)], real)
+            .await;
+        assert!(
+            matches!(refused.as_deref(), Ok([Err(ItemError::TargetChanged(_))])),
+            "{refused:?}"
+        );
+    }
 
     #[tokio::test]
     async fn remove_untracks_a_connection() {
