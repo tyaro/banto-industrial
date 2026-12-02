@@ -328,6 +328,33 @@ describe('/api/log-feed の模擬', () => {
 	});
 });
 
+describe('/api/opcua-settings の模擬', () => {
+	it('Hub の既定を返す', async () => {
+		const route = createHubRoutes().find(
+			(r) => r.method === 'GET' && r.path === '/api/opcua-settings'
+		)!;
+		expect(route).toBeDefined();
+		const response = await route.handle({
+			method: 'GET',
+			url: new URL('http://demo.test/api/opcua-settings'),
+			params: {},
+			headers: new Headers(),
+			signal: new AbortController().signal,
+			text: async () => '',
+			json: async () => ({}) as never
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			enabled: false,
+			bind: '127.0.0.1',
+			port: 4840,
+			endpointPath: '/',
+			namespaceUri: 'urn:banto:opcua:tags',
+			advertisedHost: null
+		});
+	});
+});
+
 describe('HubRegistry.offsetAddress（模擬のアドレス移動）', () => {
 	const item = (o: Record<string, unknown>) =>
 		({

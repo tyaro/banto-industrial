@@ -599,7 +599,11 @@ test.describe.serial('chronogazer 監視画面（R1-D の D-1・D-2）', () => {
 			new RegExp(`^${TAG_BIT} (True|False)$`),
 			{ timeout: 20_000 }
 		);
-		await expect(bitCell.locator('svg text.range-label')).toHaveText(['False', 'True']);
+		// banto v10.2.0 の Gauge は文字の大きさを測る隠れた text を足す（banto#1056）ので除く。
+		await expect(bitCell.locator('svg text.range-label:not([data-banto-font-probe])')).toHaveText([
+			'False',
+			'True'
+		]);
 		await expect(bitCell.locator('.sr-only')).toHaveText(
 			'レンジ False〜True（bit の既定）。しきい値: なし'
 		);
