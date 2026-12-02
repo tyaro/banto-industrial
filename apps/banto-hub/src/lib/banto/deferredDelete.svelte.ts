@@ -13,6 +13,7 @@ import {
 	UNDO_WINDOW_MS,
 	type DeferredDeleteOptions
 } from './deferredDeleteCore';
+import { watchModalLayer } from './modalLayerWatch';
 
 export { UNDO_WINDOW_MS, type DeferredDeleteOptions };
 
@@ -21,8 +22,27 @@ class DeferredDeleteStore {
 	#core = new DeferredDeleteCore({
 		onPendingIdsChange: (next) => {
 			this.#pendingIds = next;
+			this.#syncWatch();
 		}
 	});
+	#unwatch: (() => void) | null = null;
+
+	/**
+	 * 猶予中のエントリがある間だけ、モーダルの有無を監視して猶予を止める／再開する
+	 * （banto#1059、`deferredDeleteCore.ts` の `UNDO_WINDOW_MS` の doc 参照）。
+	 * エントリが無くなれば監視を外し、止めた旗も戻す。
+	 */
+	#syncWatch(): void {
+		if (this.#core.hasPending) {
+			if (!this.#unwatch && typeof document !== 'undefined') {
+				this.#unwatch = watchModalLayer((open) => this.#core.setHeld(open));
+			}
+		} else if (this.#unwatch) {
+			this.#unwatch();
+			this.#unwatch = null;
+			this.#core.setHeld(false);
+		}
+	}
 
 	/** 画面が一覧から隠すべき id の集合。 */
 	get pendingIds(): ReadonlySet<number> {

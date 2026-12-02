@@ -63,7 +63,7 @@
 	import { BantoGrid, type CellEdit, type GridColumn } from '@banto/grid-svelte';
 	import { isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
-	import { deferredDelete, UNDO_WINDOW_MS } from '#lib/banto/deferredDelete.svelte.js';
+	import { deferredDelete } from '#lib/banto/deferredDelete.svelte.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { mobileNavStore } from '#lib/mobileNav.svelte.js';
 	import { sharedTreeTarget } from '#lib/treeSelection.svelte.js';
@@ -1934,12 +1934,12 @@
 	 * された瞬間（`onExecuted`/`onError`）に取り消しトースト自体を
 	 * `dismiss()` する - 猶予切れ・`flush()` 前倒しのどちらでも、実行後に
 	 * 押せない「取り消し」ボタンが画面に残らないようにするため。
-	 * トーストの表示時間（`durationMs`）は猶予（`UNDO_WINDOW_MS`）ちょうどに
-	 * する - 上記の即時 dismiss が効かなかった場合の保険。かつて
-	 * `UNDO_WINDOW_MS + 1000` にしていたが、それだと dismiss が漏れた際に
-	 * 猶予より最大1秒長くボタンが残ってしまうため、猶予より長くしない
-	 * 方針に変更した（意図的な変更 - 「トーストが早く消えすぎる」不具合
-	 * ではないので +1000 を足し戻さないこと）。
+	 * トーストは自動では消さない（`durationMs: 0`、banto の `ToastPushOptions`:
+	 * 0 は dismiss されるまで残る）。モーダルが開いている間は猶予を止める
+	 * （2026-12-02 オーナー決定、banto#1059、`deferredDeleteCore.ts` の
+	 * `UNDO_WINDOW_MS` の doc 参照）ので、タイマーで消すと止めている間に
+	 * 取り消しボタンだけ無くなる。消すのは実行・失敗（上の `dismiss`）と取り消し
+	 * （banto 側が `onAction` の後に dismiss する。二重の dismiss は無害）。
 	 */
 	function scheduleTagDeletion(options: {
 		ids: number[];
@@ -1972,7 +1972,7 @@
 					}
 				}
 			},
-			durationMs: UNDO_WINDOW_MS
+			durationMs: 0
 		});
 	}
 

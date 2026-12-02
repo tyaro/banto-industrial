@@ -292,4 +292,72 @@ test.describe.serial('banto-hub タグ削除前の参照影響表示 (TAG-UX-C)'
 			page.off('request', onRequest);
 		}
 	});
+	// 2026-12-02（banto#1059、オーナー決定）: モーダルが開いている間は猶予を止め、
+	// 閉じたら残りから数え直す。パレット（Ctrl+K）は `aria-modal` のモーダル。
+	async function deleteReferencedTagWithDelayWatch(): Promise<{
+		seen: () => boolean;
+		stop: () => void;
+	}> {
+		let deleteRequestSeen = false;
+		const onRequest = (req: Request): void => {
+			if (req.method() === 'DELETE' && /\/api\/tags\/\d+$/.test(req.url())) {
+				deleteRequestSeen = true;
+			}
+		};
+		page.on('request', onRequest);
+		await page.getByRole('gridcell', { name: REFERENCED_TAG_NAME, exact: true }).click();
+		const drawer = page.getByRole('complementary', { name: `${REFERENCED_TAG_NAME} を編集` });
+		await expect(drawer).toBeVisible();
+		page.once('dialog', (dialog) => {
+			void dialog.accept();
+		});
+		await drawer.getByRole('button', { name: '削除' }).click();
+		await expect(drawer).toBeHidden();
+		await expect(page.getByRole('button', { name: '取り消し' })).toBeVisible();
+		return { seen: () => deleteRequestSeen, stop: () => page.off('request', onRequest) };
+	}
+
+	test('5. 猶予中にコマンドパレットを開いて期限内に閉じても、取り消せる', async () => {
+		const watch = await deleteReferencedTagWithDelayWatch();
+		try {
+			await page.keyboard.press('Control+k');
+			const palette = page.getByRole('dialog', { name: 'コマンドパレット' });
+			await expect(palette).toBeVisible();
+			await page.keyboard.press('Escape');
+			await expect(palette).not.toBeVisible();
+
+			await page.getByRole('button', { name: '取り消し' }).click();
+			await expect(
+				page.getByRole('gridcell', { name: REFERENCED_TAG_NAME, exact: true })
+			).toBeVisible();
+			await page.waitForTimeout(7000);
+			expect(watch.seen()).toBe(false);
+		} finally {
+			watch.stop();
+		}
+	});
+
+	test('6. 猶予（6秒）を越えてパレットを開いたままにしても、閉じた後に取り消せる', async () => {
+		const watch = await deleteReferencedTagWithDelayWatch();
+		try {
+			await page.keyboard.press('Control+k');
+			const palette = page.getByRole('dialog', { name: 'コマンドパレット' });
+			await expect(palette).toBeVisible();
+			// 猶予を大きく越える間、止まったままであること。
+			await page.waitForTimeout(8000);
+			expect(watch.seen()).toBe(false);
+			await page.keyboard.press('Escape');
+			await expect(palette).not.toBeVisible();
+
+			// 閉じた直後はトーストが残っていて、残り時間のうちに取り消せる。
+			await page.getByRole('button', { name: '取り消し' }).click();
+			await expect(
+				page.getByRole('gridcell', { name: REFERENCED_TAG_NAME, exact: true })
+			).toBeVisible();
+			await page.waitForTimeout(7000);
+			expect(watch.seen()).toBe(false);
+		} finally {
+			watch.stop();
+		}
+	});
 });
