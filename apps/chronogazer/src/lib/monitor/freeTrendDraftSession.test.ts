@@ -31,7 +31,7 @@ const none: DraftSessionSnapshot = { status: 'none', kind: null, identity: null 
 const account = (id: string): DraftSessionSnapshot => ({
 	status: 'active',
 	kind: 'account',
-	identity: { id }
+	identity: { accountId: id }
 });
 const localDesktop: DraftSessionSnapshot = {
 	status: 'active',
@@ -65,9 +65,9 @@ function run(
 	return { phase, generation };
 }
 
-const aliceKey = draftStorageKey('account:alice', 7);
-const aliceNew = draftStorageKey('account:alice', 'new');
-const bobKey = draftStorageKey('account:bob', 7);
+const aliceKey = draftStorageKey('acct:alice', 7);
+const aliceNew = draftStorageKey('acct:alice', 'new');
+const bobKey = draftStorageKey('acct:bob', 7);
 const localKey = draftStorageKey('localDesktop', 'new');
 const draftKeys = (s: ReturnType<typeof memoryStorage>) =>
 	[...s.data.keys()].filter((k) => k.startsWith(DRAFT_STORAGE_PREFIX)).sort();
@@ -76,11 +76,21 @@ describe('draftOwnerOfSnapshot', () => {
 	it.each([
 		['読み込み中', loading, null],
 		['ログアウト', none, null],
-		['アカウント（ログイン名）', account('alice'), 'account:alice'],
+		['アカウント（accountId）', account('alice'), 'acct:alice'],
 		['この PC', localDesktop, 'localDesktop'],
 		['閲覧公開', publicViewer, null],
 		['ログイン不要モード', authDisabled, null],
-		['ID の無いアカウント', { status: 'active', kind: 'account', identity: {} }, null]
+		['ID の無いアカウント', { status: 'active', kind: 'account', identity: {} }, null],
+		[
+			'ログイン名だけで accountId の無いアカウント',
+			{ status: 'active', kind: 'account', identity: { id: 'alice' } },
+			null
+		],
+		[
+			'同じログイン名でも accountId が違えば別の持ち主（#1260）',
+			{ status: 'active', kind: 'account', identity: { id: 'alice', accountId: 'u2' } },
+			'acct:u2'
+		]
 	] as const)('%s', (_n, snapshot, owner) => {
 		expect(draftOwnerOfSnapshot(snapshot)).toBe(owner);
 	});
@@ -101,86 +111,96 @@ describe('セッションの境界で下書きを捨てる', () => {
 	it.each<BoundaryCase>([
 		{
 			name: '再読み込み（印あり・読み込み中 → 同じ持ち主で有効）= 残す',
-			initial: { [aliceKey]: '{}', [aliceNew]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [aliceNew]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [loading, account('alice')],
 			kept: [aliceKey, aliceNew],
-			mark: 'account:alice'
+			mark: 'acct:alice'
+		},
+		{
+			name: '旧形式の印・キー（account:<ログイン名>）は移行せず捨てる',
+			initial: {
+				[draftStorageKey('account:alice', 7)]: '{}',
+				[DRAFT_OWNER_MARK_KEY]: 'account:alice'
+			},
+			snapshots: [loading, account('alice')],
+			kept: [],
+			mark: 'acct:alice'
 		},
 		{
 			name: '読み込み中だけ（取り戻している途中）= 残す',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [loading, loading],
 			kept: [aliceKey],
-			mark: 'account:alice'
+			mark: 'acct:alice'
 		},
 		{
 			name: '有効 → ログアウト = 捨てる',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [account('alice'), none],
 			kept: [],
 			mark: null
 		},
 		{
 			name: 'ログアウト → 同じ名前で有効 = 前に捨ててあるので残っていない',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [account('alice'), none, account('alice')],
 			kept: [],
-			mark: 'account:alice'
+			mark: 'acct:alice'
 		},
 		{
 			name: 'ログアウトの後に同じ名前のキーが残っていても（捨て損ね）、有効になったときに捨てる',
-			initial: { [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [account('alice'), none],
 			afterEnd: { [aliceKey]: '{}' },
 			then: [account('alice')],
 			kept: [],
-			mark: 'account:alice'
+			mark: 'acct:alice'
 		},
 		{
 			name: '有効 A → 有効 B（別のタブのログイン）= 捨てる',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [account('alice'), account('bob')],
 			kept: [],
-			mark: 'account:bob'
+			mark: 'acct:bob'
 		},
 		{
 			name: '有効 A → 読み込み中（hold）→ 有効 A（別のタブで同じ名前のログイン）= 捨てる',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [account('alice'), loading, account('alice')],
 			kept: [],
-			mark: 'account:alice'
+			mark: 'acct:alice'
 		},
 		{
 			name: '印と違う持ち主で有効 = 捨てる',
-			initial: { [aliceKey]: '{}', [bobKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [bobKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [loading, account('bob')],
 			kept: [],
-			mark: 'account:bob'
+			mark: 'acct:bob'
 		},
 		{
 			name: '印が無いまま有効 = 捨てる（持ち主の分からない下書きを引き継がない）',
 			initial: { [aliceKey]: '{}' },
 			snapshots: [loading, account('alice')],
 			kept: [],
-			mark: 'account:alice'
+			mark: 'acct:alice'
 		},
 		{
 			name: '閲覧公開 = 捨てる',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [loading, publicViewer],
 			kept: [],
 			mark: null
 		},
 		{
 			name: 'ログイン不要モード = 捨てる',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [loading, authDisabled],
 			kept: [],
 			mark: null
 		},
 		{
 			name: '未ログイン（ログイン画面）= 捨てる',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [loading, none],
 			kept: [],
 			mark: null
@@ -194,10 +214,10 @@ describe('セッションの境界で下書きを捨てる', () => {
 		},
 		{
 			name: '同じ持ち主のままの再確認 = 残す',
-			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'account:alice' },
+			initial: { [aliceKey]: '{}', [DRAFT_OWNER_MARK_KEY]: 'acct:alice' },
 			snapshots: [loading, account('alice'), account('alice')],
 			kept: [aliceKey],
-			mark: 'account:alice'
+			mark: 'acct:alice'
 		}
 	])('$name', ({ initial, snapshots, afterEnd, then, kept, mark }) => {
 		const storage = memoryStorage({ ...initial, other: 'keep' });

@@ -132,7 +132,7 @@ describe('draftToKeep', () => {
 });
 
 describe('下書きの読み書き', () => {
-	const OWNER = 'account:alice';
+	const OWNER = 'acct:alice';
 	const K = (owner: string, t: string | number) =>
 		`${DRAFT_STORAGE_PREFIX}${encodeURIComponent(owner)}:${t}`;
 	it('持ち主と対象ごとのキーで往復し、属性を保つ', () => {
@@ -150,24 +150,24 @@ describe('下書きの読み書き', () => {
 	it('別の持ち主の下書きは読めない。持ち主なしは読まない・書かない・消さない', () => {
 		const storage = memoryStorage();
 		saveDraft(storage, OWNER, 7, draftFromFreeTrend(saved));
-		expect(loadDraft(storage, 'account:bob', 7)).toBeNull();
+		expect(loadDraft(storage, 'acct:bob', 7)).toBeNull();
 		expect(loadDraft(storage, 'localDesktop', 7)).toBeNull();
 		expect(loadDraft(storage, null, 7)).toBeNull();
 		saveDraft(storage, null, 7, emptyDraft());
 		expect([...storage.data.keys()]).toEqual([K(OWNER, 7)]);
 		clearDraft(storage, null, 7);
-		clearDraft(storage, 'account:bob', 7);
+		clearDraft(storage, 'acct:bob', 7);
 		expect(loadDraft(storage, OWNER, 7)).not.toBeNull();
 	});
 	it('持ち主の ID にコロンがあっても取り違えない', () => {
 		const storage = memoryStorage();
-		saveDraft(storage, 'account:a:7', 'new', emptyDraft());
-		expect(loadDraft(storage, 'account:a', 7)).toBeNull();
-		expect(loadDraft(storage, 'account:a:7', 'new')).toEqual(emptyDraft());
+		saveDraft(storage, 'acct:a:7', 'new', emptyDraft());
+		expect(loadDraft(storage, 'acct:a', 7)).toBeNull();
+		expect(loadDraft(storage, 'acct:a:7', 'new')).toEqual(emptyDraft());
 	});
 	it.each([
-		['書ける', memoryStorage(), 'account:a', true],
-		['ストレージ無し', undefined, 'account:a', false],
+		['書ける', memoryStorage(), 'acct:a', true],
+		['ストレージ無し', undefined, 'acct:a', false],
 		['持ち主 null', memoryStorage(), null, false],
 		[
 			'setItem が例外',
@@ -176,7 +176,7 @@ describe('下書きの読み書き', () => {
 					throw new Error('quota');
 				}
 			},
-			'account:a',
+			'acct:a',
 			false
 		]
 	])('saveDraft の戻り値: %s', (_name, storage, owner, expected) => {
@@ -223,7 +223,7 @@ describe('下書きの読み書き', () => {
 	});
 	it('壊れた JSON・投げるストレージでも例外にしない', () => {
 		const storage = memoryStorage({ [`${DRAFT_STORAGE_PREFIX}account%3Aa:1`]: '{oops' });
-		expect(loadDraft(storage, 'account:a', 1)).toBeNull();
+		expect(loadDraft(storage, 'acct:a', 1)).toBeNull();
 		const throwing = {
 			getItem: () => {
 				throw new Error('denied');
@@ -243,7 +243,7 @@ describe('下書きの読み書き', () => {
 });
 
 describe('不要な下書きを捨てる', () => {
-	const mine = 'account:alice';
+	const mine = 'acct:alice';
 	const K = (owner: string, t: string | number) =>
 		`${DRAFT_STORAGE_PREFIX}${encodeURIComponent(owner)}:${t}`;
 	it('判定: 一覧に無い ID・形の違うキー・他の持ち主・古い形を捨てる', () => {
@@ -253,7 +253,7 @@ describe('不要な下書きを捨てる', () => {
 			K(mine, 'new'),
 			K(mine, 'abc'),
 			K('localDesktop', 1),
-			K('account:bob', 'new'),
+			K('acct:bob', 'new'),
 			`${DRAFT_STORAGE_PREFIX}1`,
 			`${DRAFT_STORAGE_PREFIX}new`,
 			'other'
@@ -262,7 +262,7 @@ describe('不要な下書きを捨てる', () => {
 			K(mine, 2),
 			K(mine, 'abc'),
 			K('localDesktop', 1),
-			K('account:bob', 'new'),
+			K('acct:bob', 'new'),
 			`${DRAFT_STORAGE_PREFIX}1`,
 			`${DRAFT_STORAGE_PREFIX}new`
 		]);
@@ -276,7 +276,7 @@ describe('不要な下書きを捨てる', () => {
 			[K(mine, 1)]: '{}',
 			[K(mine, 2)]: '{}',
 			[K(mine, 'new')]: '{}',
-			[K('account:bob', 'new')]: '{}',
+			[K('acct:bob', 'new')]: '{}',
 			[`${DRAFT_STORAGE_PREFIX}new`]: '{}',
 			other: 'x'
 		});
@@ -289,7 +289,7 @@ describe('不要な下書きを捨てる', () => {
 describe('draftOwner', () => {
 	const base = { authDisabled: false, publicViewer: false, localDesktop: false, accountId: null };
 	it.each([
-		['アカウント', { ...base, accountId: 'alice' }, 'account:alice'],
+		['アカウント', { ...base, accountId: 'alice' }, 'acct:alice'],
 		['この PC からの接続', { ...base, localDesktop: true }, 'localDesktop'],
 		['ID が分からない', base, null],
 		['空の ID', { ...base, accountId: '' }, null],
@@ -394,8 +394,8 @@ describe('保存の完了後の判断（持ち主・世代・セッション）'
 		currentTarget: 7 as number | 'new' | null,
 		startedGen: 3,
 		currentGen: 3,
-		startedOwner: 'account:alice' as string | null,
-		currentOwner: 'account:alice' as string | null,
+		startedOwner: 'acct:alice' as string | null,
+		currentOwner: 'acct:alice' as string | null,
 		startedSessionGen: 5,
 		currentSessionGen: 5
 	};
@@ -449,7 +449,7 @@ describe('保存の完了後の判断（持ち主・世代・セッション）'
 	});
 	it.each([
 		['セッションの世代が進んだ', { currentSessionGen: 6 }],
-		['持ち主が変わった', { currentOwner: 'account:bob' }],
+		['持ち主が変わった', { currentOwner: 'acct:bob' }],
 		['持ち主がなくなった', { currentOwner: null }],
 		['セッションが替わり、画面も破棄された', { currentSessionGen: 6, destroyed: true }]
 	])('%s: 前のセッションの完了なので、通知も画面も下書きも触らない', (_n, patch) => {

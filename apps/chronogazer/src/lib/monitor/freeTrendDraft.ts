@@ -38,7 +38,7 @@ export const DRAFT_STORAGE_PREFIX = 'chronogazer.freeTrends.draft:';
 export type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
 
 /**
- * 下書きの持ち主（認証済みの主体）。アカウントのログインはアカウントの ID、この PC からの接続は
+ * 下書きの持ち主（認証済みの主体）。アカウントのログインは再利用されないアカウント ID（持ち主の名前空間は `acct:`。旧い `account:<ログイン名>` のキーは読まない）、この PC からの接続は
  * `localDesktop`。ログイン不要モード・閲覧公開・ID が分からないときは `null` = 下書きを読まない・書かない
  * （未保存の下書きを、別の利用者や閲覧公開に引き継がない。共有は保存済みのものだけ）。
  */
@@ -46,12 +46,12 @@ export function draftOwner(session: {
 	authDisabled: boolean;
 	publicViewer: boolean;
 	localDesktop: boolean;
-	/** アカウントのログインの `identity.id`（ChronoGazer ではログイン名）。無ければ `null`。下書きはタブの中だけなので、同じ名前のアカウントの作り直しは考えない（#1260。再利用されない ID を tyaro/banto#790 で提案した）。 */
+	/** アカウントの再利用されない ID（`identity.accountId`、banto ADR-0034 §1・banto#790。ログイン名は退役後に作り直せるので使わない、#1260）。無ければ `null` = 下書きを持たない。 */
 	accountId: string | null;
 }): string | null {
 	if (session.authDisabled || session.publicViewer) return null;
 	if (session.localDesktop) return 'localDesktop';
-	return session.accountId ? `account:${session.accountId}` : null;
+	return session.accountId ? `acct:${session.accountId}` : null;
 }
 
 /** `chronogazer.freeTrends.draft:<持ち主（URL エンコード）>:<id|new>`。 */
