@@ -128,6 +128,24 @@ const REASON_TEXTS: Record<string, string> = {
 	not_found: 'タグが見つかりません（削除された可能性があります）。'
 };
 
+/** 一時的な理由（待てば書けるようになる）。画面は書けるようになるまで読み直す。 */
+const TRANSIENT_REASONS = new Set([
+	'collection_not_running',
+	'writes_disabled',
+	'settings_not_applied'
+]);
+
+/**
+ * 書き込み先の応答が「いまは書けないが、待てば書けるようになる」ものか。収集の停止・書き込みの
+ * 停止・設定の反映待ちだけが当たる。権限・存在・型・無効などの恒久的な理由や、書けるものは当たらない。
+ */
+export function isTransientUnwritable(target: AdminWriteTarget | null): boolean {
+	return !!target && !target.writable && !!target.reason && TRANSIENT_REASONS.has(target.reason);
+}
+
+/** 一時的な理由で書けないあいだ、書き込み先を読み直す間隔（ミリ秒）。 */
+export const WRITE_TARGET_RECHECK_MS = 3000;
+
 export function reasonText(reason: string | undefined): string {
 	if (!reason) return '書き込めません。';
 	return REASON_TEXTS[reason] ?? `書き込めません（${reason}）。`;
