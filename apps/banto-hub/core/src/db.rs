@@ -1108,6 +1108,71 @@ mod tests {
         pool.close().await;
     }
 
+    /// 0113 より前まで当てた DB で 3 行入れ、`delete_sql` で消してから 0113 を当て、
+    /// 1 行入れたときの `id` を返す（AUTOINCREMENT の上限の引き継ぎの試験用）。
+    async fn next_audit_id_after_0113(delete_sql: &'static str) -> i64 {
+        let dir = tempfile::tempdir().unwrap();
+        let old_set = dir.path().join("migrations-before-0113");
+        std::fs::create_dir(&old_set).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("0113_") {
+                continue;
+            }
+            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
+        }
+        let db_path = dir.path().join("registry.sqlite3");
+        let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
+        let mut old = sqlx::migrate::Migrator::new(old_set.as_path())
+            .await
+            .unwrap();
+        old.dangerous_set_table_name(MIGRATIONS_TABLE);
+        old.run(&pool).await.unwrap();
+        for _ in 0..3 {
+            sqlx::query(
+                "INSERT INTO hub_write_audit (api_key_id, api_key_name_snapshot, tag_id,                  external_name_snapshot, action, result)                  VALUES (7, 'mes', 10, 'line.t', 'write', 'ok')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(delete_sql).execute(&pool).await.unwrap();
+        pool.close().await;
+
+        let pool = init_db(&db_path).await.unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, tag_id,              external_name_snapshot, action, result)              VALUES ('rest', 7, 'mes', 10, 'line.t', 'write', 'ok') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_sequence WHERE name LIKE 'hub_write_audit%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(names, vec!["hub_write_audit".to_string()], "RENAME follows");
+        pool.close().await;
+        id
+    }
+
+    /// 最大 ID の行が消えた DB でも、0113 の作り直しの後に払い出し済みの ID を再利用しない。
+    #[tokio::test]
+    async fn the_0113_rebuild_keeps_the_autoincrement_floor_when_the_max_row_is_gone() {
+        let id = next_audit_id_after_0113("DELETE FROM hub_write_audit WHERE id = 3").await;
+        assert_eq!(id, 4);
+    }
+
+    /// 全部の行が消えた DB（写す行が 0 本）でも、旧い上限から続く。
+    #[tokio::test]
+    async fn the_0113_rebuild_keeps_the_autoincrement_floor_when_every_row_is_gone() {
+        let id = next_audit_id_after_0113("DELETE FROM hub_write_audit").await;
+        assert_eq!(id, 4);
+    }
+
     /// #1280: `0113` は `hub_write_audit` を作り直して `channel` と `actor_*` を足す。
     /// 0112 までを適用済みの DB が 0113 を取り、既存の行が `channel = 'api'` で残り
     /// (`change_seq`・0111 の列も写る)、AUTOINCREMENT と `change_seq` が続き、新しい

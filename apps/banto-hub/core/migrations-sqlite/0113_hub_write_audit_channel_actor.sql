@@ -18,8 +18,10 @@
 -- `api_key_prefix_snapshot`、0111 の `correlation_id`・`operator_claim`、0112 の
 -- `change_seq` も写す。`DROP TABLE` は 0112 のトリガと索引も消すので、下で作り直す
 -- （0112 の header。試験 `the_change_seq_triggers_survive_on_the_latest_schema`）。
--- `id` を写すので AUTOINCREMENT の続き番号も保たれる（`sqlite_sequence` は写した
--- 最大の `id` から続く）。
+-- `id` は写すが、`sqlite_sequence`（AUTOINCREMENT の上限）は `DROP TABLE` で消える。
+-- 最大 `id` の行がすでに消えた DB では、写した行の最大より旧い上限のほうが大きく、
+-- そのままだと払い出し済みの監査 ID が再利用されるので、旧い上限を新しい表へ移す
+-- （下の `sqlite_sequence` の 2 文）。
 CREATE TABLE hub_write_audit_new (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT NOT NULL DEFAULT (datetime('now')),
@@ -56,6 +58,16 @@ SELECT
   value_requested, action, result, detail, value_requested_text,
   api_key_prefix_snapshot, correlation_id, operator_claim, change_seq, 'api'
 FROM hub_write_audit;
+
+-- 旧い上限（旧い表の行が無ければ何もしない）を、新しい表の今の上限と比べて大きいほうにする。
+-- 新しい表に行が 1 本も写らなかったときは行が無いので INSERT で作る。
+UPDATE sqlite_sequence
+   SET seq = max(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'hub_write_audit'), 0))
+ WHERE name = 'hub_write_audit_new';
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'hub_write_audit_new', seq FROM sqlite_sequence
+ WHERE name = 'hub_write_audit'
+   AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'hub_write_audit_new');
 
 DROP TABLE hub_write_audit;
 
