@@ -213,6 +213,12 @@
 				return;
 			}
 			const fresh = await fetchWriteTarget(sentTagId);
+			if (!alive) {
+				// 読み直しの間にパネルが外れた（幅の切替など）。新しいパネルに「何も送っていない・
+				// 確認からやり直し」を出せるよう、結果だけを残す（PR #1383 のオーナーのレビュー P3）。
+				setTagWriteOutcome(sentTagId, result);
+				return;
+			}
 			if (
 				fresh.kind === 'ok' &&
 				fresh.target.writable &&
