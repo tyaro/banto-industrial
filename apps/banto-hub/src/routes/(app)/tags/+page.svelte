@@ -7521,14 +7521,16 @@
 				</aside>
 			{:else}
 				<div class="attribute-empty" data-testid="tag-attribute-empty">
-					{#if layoutNarrow && paneCapableMode}
+					{#if !canWrite}
+						<p class="note" data-testid="tag-write-viewer-reason">
+							属性の編集と値の書き込みには、編集者以上の権限が要ります。
+						</p>
+					{:else if layoutNarrow && paneCapableMode}
 						<p class="note">狭い画面では、編集は画面の手前のダイアログに出ます。</p>
 					{:else if canWrite}
 						<p class="note">
 							一覧のタグを選ぶと、ここに属性を出して編集できます。グループを選ぶと「タグを追加」も使えます。
 						</p>
-					{:else}
-						<p class="note">属性の編集には書き込みの権限が要ります。</p>
 					{/if}
 				</div>
 			{/if}

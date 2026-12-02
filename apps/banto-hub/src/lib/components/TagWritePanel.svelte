@@ -169,8 +169,18 @@
 	async function send(): Promise<void> {
 		if (!confirmTarget || confirmValue === null || sending) return;
 		sending = true;
+		try {
+			await sendInner();
+		} finally {
+			// target_changed の読み直しが終わる（確認が新しい書き込み先になる・閉じる）まで
+			// 「書き込む」を無効にしておく。古い識別子での再送を防ぐ。
+			sending = false;
+		}
+	}
+
+	async function sendInner(): Promise<void> {
+		if (!confirmTarget || confirmValue === null) return;
 		const result = await postTagWrite(tagId, confirmValue, confirmTarget.target);
-		sending = false;
 		if (result.kind === 'target_changed') {
 			// 何も送っていない。新しい書き込み先を読み直して、確認からやり直してもらう。
 			const fresh = await fetchWriteTarget(tagId);
