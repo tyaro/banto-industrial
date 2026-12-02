@@ -13,7 +13,16 @@
 	 *   現在値を「書けた」の証拠にしない注意を出す。
 	 * - 「履歴を見る」は監査画面を開ける管理者にだけ出す（Editor には監査 ID だけ）。
 	 */
+	import { onDestroy, untrack } from 'svelte';
 	import { Modal } from '@banto/ui';
+	import {
+		beginTagWrite,
+		clearOtherTagOutcome,
+		finishTagWrite,
+		isSendingTag,
+		setTagWriteOutcome,
+		tagWriteSession
+	} from '#lib/banto/tagWriteSession.svelte.js';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import {
 		changedTargetFields,
@@ -65,8 +74,15 @@
 	let confirmNotice = $state('');
 	let opening = $state(false);
 	let shapeNotice = $state('');
-	let sending = $state(false);
-	let outcome: WriteOutcome | null = $state(null);
+	// 送信中と結果はパネルの寿命から切り離したストアに置く（幅の切替でパネルが作り直されても残す）。
+	const sending = $derived(isSendingTag(tagId));
+	const outcome: WriteOutcome | null = $derived(
+		tagWriteSession.tagId === tagId ? tagWriteSession.outcome : null
+	);
+	let alive = true;
+	onDestroy(() => {
+		alive = false;
+	});
 
 	/** タグを切り替えた・再読み込みしたときの古い応答を捨てる世代。 */
 	let generation = 0;
@@ -94,7 +110,8 @@
 		numText = '';
 		strText = '';
 		inputError = null;
-		outcome = null;
+		// ストアの読み取りで再実行しない（送信の開始・終了で確認を閉じてしまう）。
+		untrack(() => clearOtherTagOutcome(tagId));
 		confirmOpen = false;
 		confirmTarget = null;
 		confirmNotice = '';
@@ -126,7 +143,7 @@
 		const value = pendingValue(target);
 		if (value === null) return;
 		opening = true;
-		outcome = null;
+		setTagWriteOutcome(tagId, null);
 		shapeNotice = '';
 		let fresh: Awaited<ReturnType<typeof fetchWriteTarget>>;
 		try {
@@ -168,22 +185,34 @@
 
 	async function send(): Promise<void> {
 		if (!confirmTarget || confirmValue === null || sending) return;
-		sending = true;
+		const sentTagId = tagId;
+		if (!beginTagWrite(sentTagId)) {
+			// 別のタグの書き込みの結果を待っている間は送らない（同時に 1 件だけ）。黙って
+			// 何もしないと押せたように見えるので、確認の中に知らせを出す。
+			confirmNotice =
+				'別のタグの書き込みの結果を待っています。結果が出てから、もう一度「書き込む」を押してください。';
+			return;
+		}
 		try {
-			await sendInner();
+			await sendInner(sentTagId);
 		} finally {
 			// target_changed の読み直しが終わる（確認が新しい書き込み先になる・閉じる）まで
 			// 「書き込む」を無効にしておく。古い識別子での再送を防ぐ。
-			sending = false;
+			finishTagWrite(sentTagId);
 		}
 	}
 
-	async function sendInner(): Promise<void> {
+	async function sendInner(sentTagId: number): Promise<void> {
 		if (!confirmTarget || confirmValue === null) return;
-		const result = await postTagWrite(tagId, confirmValue, confirmTarget.target);
+		const result = await postTagWrite(sentTagId, confirmValue, confirmTarget.target);
 		if (result.kind === 'target_changed') {
 			// 何も送っていない。新しい書き込み先を読み直して、確認からやり直してもらう。
-			const fresh = await fetchWriteTarget(tagId);
+			if (!alive) {
+				// 送った側のパネルはもう無い（幅の切替など）。結果だけを残す。
+				setTagWriteOutcome(sentTagId, result);
+				return;
+			}
+			const fresh = await fetchWriteTarget(sentTagId);
 			if (
 				fresh.kind === 'ok' &&
 				fresh.target.writable &&
@@ -198,7 +227,7 @@
 				numText = '';
 				strText = '';
 				inputError = null;
-				outcome = { ...result, shapeChanged: true };
+				setTagWriteOutcome(sentTagId, { ...result, shapeChanged: true });
 				return;
 			}
 			if (fresh.kind === 'ok' && fresh.target.writable) {
@@ -212,12 +241,12 @@
 				return;
 			}
 			confirmOpen = false;
-			outcome = result;
+			setTagWriteOutcome(sentTagId, result);
 			if (fresh.kind === 'ok') target = fresh.target;
 			return;
 		}
 		confirmOpen = false;
-		outcome = result;
+		setTagWriteOutcome(sentTagId, result);
 	}
 
 	const destinationLabel = (t: AdminWriteTarget): string => destinationText(t.destination);
@@ -338,7 +367,7 @@
 				disabled={opening || sending}
 				data-testid="tag-write-open"
 			>
-				書き込む…
+				{sending ? '送信中…' : '書き込む…'}
 			</button>
 		</div>
 		{#if inputError}

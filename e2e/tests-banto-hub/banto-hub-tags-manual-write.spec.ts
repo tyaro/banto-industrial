@@ -204,4 +204,49 @@ test.describe.serial('banto-hub 管理画面からの手動書き込み (#1280 P
 		expect(second.status()).toBe(200);
 		await expect(panel.getByTestId('tag-write-result')).toHaveAttribute('data-kind', 'ok');
 	});
+	test('4. 送信中に画面幅が変わっても、結果（結果不明・監査 ID）が失われない', async () => {
+		await selectTag(TAG_W);
+		const panel = page.getByTestId('tag-write-panel');
+		await panel.getByTestId('tag-write-input').fill('55');
+		await panel.getByRole('button', { name: '書き込む…' }).click();
+		const confirm = page.getByTestId('tag-write-confirm');
+		await expect(confirm).toBeVisible();
+
+		// 装置には触れない: POST の応答を止めておく。
+		let release: (() => void) | undefined;
+		const held = new Promise<void>((resolve) => (release = resolve));
+		let posted = false;
+		await page.route('**/api/tags/*/write', async (route) => {
+			if (route.request().method() !== 'POST') return route.fallback();
+			posted = true;
+			await held;
+			await route.fulfill({
+				status: 502,
+				contentType: 'application/json',
+				body: JSON.stringify({ error: 'write_uncertain', tagId: tagWId, auditId: 999 })
+			});
+		});
+		try {
+			await confirm.getByTestId('tag-write-confirm-send').click();
+			await expect.poll(() => posted).toBe(true);
+
+			// 送信中に狭い幅へ。右ペインのパネルは壊れ、ドロワーのパネルが作られる。
+			await page.setViewportSize({ width: 880, height: 800 });
+			const drawer = page.getByRole('dialog', { name: `${TAG_W} を編集` });
+			await expect(drawer).toBeVisible();
+			const drawerPanel = drawer.getByTestId('tag-write-panel');
+			// 送信中は二重に書き込めない。
+			await expect(drawerPanel.getByTestId('tag-write-open')).toBeDisabled();
+
+			release?.();
+			const result = drawerPanel.getByTestId('tag-write-result');
+			await expect(result).toHaveAttribute('data-kind', 'uncertain');
+			await expect(result.getByTestId('tag-write-uncertain-caution')).toBeVisible();
+			await expect(result.getByTestId('tag-write-audit-id')).toContainText('999');
+		} finally {
+			release?.();
+			await page.unroute('**/api/tags/*/write');
+			await page.setViewportSize({ width: 1280, height: 720 });
+		}
+	});
 });
