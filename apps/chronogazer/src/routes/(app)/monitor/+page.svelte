@@ -307,7 +307,7 @@
 			authDisabled: sessionStore.authDisabled,
 			publicViewer: sessionStore.publicViewer,
 			localDesktop: sessionStore.localDesktop,
-			accountId: sessionStore.identity?.id ?? null
+			accountId: sessionStore.identity?.accountId ?? null
 		});
 		if (owner === null) return;
 		const storage = sessionDraftStorage();

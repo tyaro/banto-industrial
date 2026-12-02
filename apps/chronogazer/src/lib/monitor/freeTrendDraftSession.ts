@@ -2,10 +2,11 @@
  * 自由トレンドの下書きとセッションの境界（#1207・#1231 PR 8b2a のオーナー再レビュー P2、
  * docs/chronogazer/trend-design.md §10 の 8b2a）。
  *
- * 下書きのキーの持ち主は `account:<identity.id>` だが、ChronoGazer の `identity.id` は**ログイン名**で、
- * 不変のアカウント ID ではない（REST は `identity.username`、Tauri も同じ）。アカウントを退役させて
- * 同じ名前で作り直すと、キーの名前空間が同じになる。不変の ID は取れないので、名前の再利用そのものは
- * キーでは防げない。そこで**セッションの境界で、このタブの下書きを全部捨てる**:
+ * 下書きのキーの持ち主は `acct:<identity.accountId>`（再利用されないアカウント ID、banto ADR-0034 §1・
+ * banto#790、#1260）。ログイン名は退役後に同じ名前で作り直せるので使わない。`accountId` が無い
+ * アカウントは持ち主なし（下書きを持たない）。旧い `account:<ログイン名>` の持ち主・印は読まず、
+ * 境界か印の不一致で捨てる（移行しない）。それでも**セッションの境界で、このタブの下書きを全部捨てる**
+ * 規則は残す（別のアカウントへ替わる前の取りこぼしを作らないため）:
  *
  * - 同じタブで別のアカウント（同じ名前の作り直しを含む）に替わるには、セッションが必ず
  *   「確定的に無効」を通る:
@@ -18,10 +19,6 @@
  *   セッションを取り戻している途中なので捨てない。その後の `active` が印（前に有効だった持ち主）と
  *   同じなら残す（再読み込み・画面の移動で下書きが残る、8b2a の約束）。
  * - 閲覧公開・ログイン不要モードなど、持ち主の無い有効なセッションは下書きを持たないので捨てる。
- *
- * 残る穴: タブが閉じられずに止まっている間（ブラウザがタブを捨てて後で読み直す、など）に、別のタブで
- * 退役と同じ名前の作り直し・ログインが済むと、このタブは境界を見ずに同じ持ち主として戻る。
- * 不変のアカウント ID が identity に載るまでは防げない。
  *
  * あわせて**セッションの世代**を数える。有効なセッション（持ち主）が替わる・無効になるたびに進む。
  * 保存・削除・一覧の応答は、始めたときの世代と違えば UI にも保存領域にも反映しない。
@@ -47,18 +44,18 @@ export type DraftSessionPhase =
 export interface DraftSessionSnapshot {
 	status: 'unknown' | 'none' | 'active';
 	kind: SessionKind | null;
-	identity: { id?: unknown } | null;
+	identity: { id?: unknown; accountId?: unknown } | null;
 }
 
 /** snapshot から下書きの持ち主（`draftOwner` と同じ規則）。有効でなければ `null`。 */
 export function draftOwnerOfSnapshot(snapshot: DraftSessionSnapshot): string | null {
 	if (snapshot.status !== 'active') return null;
-	const id = snapshot.identity?.id;
+	const id = snapshot.identity?.accountId;
 	return draftOwner({
 		authDisabled: snapshot.kind === 'local',
 		publicViewer: snapshot.kind === 'publicViewer',
 		localDesktop: snapshot.kind === 'localDesktop',
-		accountId: typeof id === 'string' || typeof id === 'number' ? String(id) || null : null
+		accountId: typeof id === 'string' && id !== '' ? id : null
 	});
 }
 

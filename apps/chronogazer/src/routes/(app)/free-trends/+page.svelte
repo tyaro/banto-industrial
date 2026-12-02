@@ -197,7 +197,7 @@
 			authDisabled: sessionStore.authDisabled,
 			publicViewer: sessionStore.publicViewer,
 			localDesktop: sessionStore.localDesktop,
-			accountId: sessionStore.identity?.id ?? null
+			accountId: sessionStore.identity?.accountId ?? null
 		})
 	);
 	/** 編集の世代。編集欄を開く・閉じる・対象が替わるたびに進める（保存の完了が、開き直した欄を触らないため）。 */
