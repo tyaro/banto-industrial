@@ -8,15 +8,13 @@
  * 失敗したら（`?demo-fail-init=1` の試験の口を含む）、`setup.ts` は通常の provider を
  * 作らずに `bantoReady` を reject し、root layout が「デモを始められませんでした」を出す。
  */
+import type { AuthOperationResult } from '@banto/admin-core';
 import { resolve } from '$app/paths';
 import { installDemoBackend, mountDemoBanner } from '@banto-industrial/demo-backend';
-import { createBantoRoutes, resetDemoToken } from './bantoRoutes';
+import { createBantoRoutes, DEMO_LOGIN_PARAMS } from './bantoRoutes';
 import { createHubRoutes } from './hubRoutes';
 import { HubRegistry } from './hubState';
 import { createHubSocketRoute } from './hubStream';
-
-/** デモ専用のトークンのキー（既定の `banto.auth.token` は使わない、設計 §3.2）。 */
-export const DEMO_TOKEN_STORAGE_KEY = 'banto-industrial.demo.hub.token';
 
 /** 模擬の初期化を失敗させる試験の口（`e2e/tests-demo-pages/`）。デモのビルドにだけある。 */
 export const DEMO_FAIL_INIT_PARAM = 'demo-fail-init';
@@ -25,7 +23,15 @@ export const DEMO_FAIL_INIT_PARAM = 'demo-fail-init';
 export const DEMO_BANNER_TEXT = 'デモ版 — 機器にはつながりません。読み直すと元に戻ります';
 
 export interface DemoStart {
-	tokenStorageKey: string;
+	/**
+	 * メモリだけのトークンの provider（`createHttpAuthProvider({ storage: 'memory' })`、banto#838）で
+	 * 模擬の `POST /api/auth/login` にログインする。`setup.ts` が provider を作った直後・
+	 * `initBanto` の前に呼ぶ（トークンが無いと `resolve()` が none になりログイン画面へ行くため）。
+	 * 失敗（`success` が偽）したら reject し、`bantoReady` が止まった画面になる。
+	 */
+	signIn(auth: {
+		login(params: Record<string, unknown>): Promise<AuthOperationResult>;
+	}): Promise<void>;
 }
 
 export async function startDemo(): Promise<DemoStart> {
@@ -48,7 +54,13 @@ export async function startDemo(): Promise<DemoStart> {
 				console.warn(`demo: 模擬に口がありません: ${method} ${url.pathname}`)
 		}
 	);
-	resetDemoToken(DEMO_TOKEN_STORAGE_KEY);
 	mountDemoBanner(DEMO_BANNER_TEXT);
-	return { tokenStorageKey: DEMO_TOKEN_STORAGE_KEY };
+	return {
+		async signIn(auth) {
+			const result = await auth.login({ ...DEMO_LOGIN_PARAMS });
+			if (!result.success) {
+				throw new Error(`demo: 模擬のログインに失敗しました: ${result.error ?? '不明'}`);
+			}
+		}
+	};
 }

@@ -2,8 +2,9 @@
  * banto の標準の口（`/api/auth/*`・`/api/ui-settings/*`・`/api/events`）の模擬
  * （設計 docs/demo-pages-design.md §3.2・§3.3）。
  *
- * - 認証: いつもログイン済みの admin。トークンの中身では何も判断しない（どのトークンでも、
- *   トークンが無くても admin）。初回の管理者作成・試運転の grant は出さない
+ * - 認証: いつもログイン済みの admin。`login` はどの引数でも固定のトークンを返し、
+ *   トークンの中身では何も判断しない（どのトークンでも、トークンが無くても admin）。
+ *   初回の管理者作成・試運転の grant は出さない
  *   （`status` は `grants: {}` だけ。banto v8 に `initialized` は無い）。identity は `accountId` つき。
  * - UI 設定: このタブのメモリだけ（読み直すと消える）。v8 の形（revision つき・DELETE あり、
  *   `createUiSettingsRoutes`）。
@@ -20,6 +21,16 @@ import {
 	type DemoHttpRoute
 } from '@banto-industrial/demo-backend';
 
+/**
+ * デモのログインの引数（`signIn`）。模擬はこの中身で何も判断しない（どれでも成功する）。
+ * `createHttpAuthProvider({ storage: 'memory' })` はトークンの初期値を受けないので、
+ * 起動時に `POST /api/auth/login` で得る（banto#838）。
+ */
+export const DEMO_LOGIN_PARAMS = { username: 'demo', password: 'demo' } as const;
+
+/** 模擬の `login` が返す固定のトークン（中身は模擬が見ない）。 */
+const DEMO_TOKEN = 'demo';
+
 /** デモの利用者。 */
 export const DEMO_IDENTITY: Identity = {
 	id: 'demo-admin',
@@ -30,6 +41,11 @@ export const DEMO_IDENTITY: Identity = {
 
 export function createBantoRoutes(identity: Identity = DEMO_IDENTITY): DemoHttpRoute[] {
 	return [
+		{
+			method: 'POST',
+			path: '/api/auth/login',
+			handle: () => json({ success: true, token: DEMO_TOKEN })
+		},
 		{ method: 'GET', path: '/api/auth/check', handle: () => json(true) },
 		{ method: 'GET', path: '/api/auth/identity', handle: () => json(identity) },
 		{
@@ -41,17 +57,4 @@ export function createBantoRoutes(identity: Identity = DEMO_IDENTITY): DemoHttpR
 		...createUiSettingsRoutes(),
 		{ method: 'GET', path: '/api/events', handle: (req) => idleEventStream(req.signal) }
 	];
-}
-
-/**
- * デモ専用のトークンのキーを、起動のたびに両方の storage から消してから、このタブの
- * sessionStorage に置き直す（banto#838 の「メモリだけのトークン」が入るまでの回り道、
- * 設計 §3.2）。`createHttpAuthProvider` はトークンが無いと `resolve()` が `none` になり
- * ログイン画面へ送るので、置いておく。中身は模擬が見ないので固定の文字列。
- * 既定のキー `banto.auth.token` は読みも書きもしない。
- */
-export function resetDemoToken(storageKey: string): void {
-	localStorage.removeItem(storageKey);
-	sessionStorage.removeItem(storageKey);
-	sessionStorage.setItem(storageKey, 'demo');
 }

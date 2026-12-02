@@ -14,7 +14,8 @@
  *   （メモリ上の空データ）に落ち、二度と戻らなかった。
  * - `VITE_BANTO_DEMO=1` のビルド（GitHub Pages のデモ、docs/demo-pages-design.md §3.1）は、
  *   タブの中の模擬（`#lib/demo/`）を入れ終えてから、probe せずに `server` の provider で起動する。
- *   トークンはデモ専用のキー。模擬の初期化が失敗したら通常の provider を作らずに reject する。
+ *   トークンはメモリだけ（`storage: 'memory'`、banto#838）で、模擬の login で得てから `initBanto` へ進む。
+ *   模擬の初期化・login が失敗したら通常の provider を作らずに reject する。
  * - 同じオリジンが `404`（静的ホスト・`vite dev`）と答えたときも届かない扱い（旧 demo は
  *   消した、docs/demo-pages-design.md §3.2）: 起動待ちのまま「サーバーに接続できません」。
  *
@@ -32,6 +33,7 @@ const core = vi.hoisted(() => ({
 // デモの模擬（`#lib/demo/index.js`）。本物は fetch・WebSocket を差し替えるので、ここでは呼ばれた
 // 順と返す値だけを見る。
 const demo = vi.hoisted(() => ({ startDemo: vi.fn() }));
+const signIn = vi.hoisted(() => vi.fn());
 vi.mock('#lib/demo/index.js', () => ({ startDemo: demo.startDemo }));
 // #392 B2-2: サービスへ navigate した Tauri の窓で invoke を呼ばないことを見る。
 const tauriCore = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -110,6 +112,7 @@ beforeEach(() => {
 	core.connectEvents.mockReset();
 	core.createHttpAuthProvider.mockClear();
 	demo.startDemo.mockReset();
+	signIn.mockReset();
 	vi.stubGlobal('location', { origin: 'http://lan.test' });
 });
 
@@ -187,14 +190,17 @@ describe(
 );
 
 describe('bantoReady: デモのビルド・静的ホスト', { timeout: 30_000 }, () => {
-	it('VITE_BANTO_DEMO=1 のビルドは模擬を入れ終えてから、probe せずに server（デモ専用のトークンのキー）', async () => {
+	it('VITE_BANTO_DEMO=1 のビルドは模擬を入れ終えてから、probe せずに server（メモリだけのトークンで login）', async () => {
 		vi.stubEnv('VITE_BANTO_DEMO', '1');
 		const fetchMock = vi.fn(async () => json(200, false));
 		vi.stubGlobal('fetch', fetchMock);
 		const order: string[] = [];
 		demo.startDemo.mockImplementation(async () => {
 			order.push('startDemo');
-			return { tokenStorageKey: 'banto-industrial.demo.chronogazer.token' };
+			return { signIn };
+		});
+		signIn.mockImplementation(async () => {
+			order.push('login');
 		});
 		core.initBanto.mockImplementation(() => order.push('initBanto'));
 
@@ -202,10 +208,9 @@ describe('bantoReady: デモのビルド・静的ホスト', { timeout: 30_000 }
 		await setup.bantoReady;
 
 		expect(setup.getBantoMode()).toBe('server');
-		expect(order).toEqual(['startDemo', 'initBanto']);
-		expect(core.createHttpAuthProvider).toHaveBeenCalledWith({
-			storageKey: 'banto-industrial.demo.chronogazer.token'
-		});
+		expect(order).toEqual(['startDemo', 'login', 'initBanto']);
+		expect(core.createHttpAuthProvider).toHaveBeenCalledWith({ storage: 'memory' });
+		expect(signIn).toHaveBeenCalledTimes(1);
 		// probe（`/api/auth/check`）もしない。
 		expect(fetchMock).not.toHaveBeenCalled();
 		expect(core.connectEvents).toHaveBeenCalledTimes(1);
@@ -224,6 +229,23 @@ describe('bantoReady: デモのビルド・静的ホスト', { timeout: 30_000 }
 		expect(core.initBanto).not.toHaveBeenCalled();
 		expect(core.connectEvents).not.toHaveBeenCalled();
 		expect(fetchMock).not.toHaveBeenCalled();
+		expect(setup.isBantoReady()).toBe(false);
+	});
+
+	it('VITE_BANTO_DEMO=1 で login が失敗したら、initBanto に進まずに reject', async () => {
+		vi.stubEnv('VITE_BANTO_DEMO', '1');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => json(200, false))
+		);
+		demo.startDemo.mockResolvedValue({ signIn });
+		signIn.mockRejectedValue(new Error('demo login failed'));
+
+		const { setup } = await loadSetup();
+		await expect(setup.bantoReady).rejects.toThrow('demo login failed');
+
+		expect(core.initBanto).not.toHaveBeenCalled();
+		expect(core.connectEvents).not.toHaveBeenCalled();
 		expect(setup.isBantoReady()).toBe(false);
 	});
 

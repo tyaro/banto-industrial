@@ -60,6 +60,7 @@ import {
 	initBanto
 } from '@banto/admin-core';
 import type { Notifier, UiSettingsProvider } from '@banto/admin-core';
+import type { DemoStart } from '#lib/demo/index.js';
 // Safe to import in a plain browser (no Tauri runtime): only ever *called*
 // when isTauri() is true.
 import { invoke } from '@tauri-apps/api/core';
@@ -135,10 +136,10 @@ export const bantoReady: Promise<void> = (async () => {
 	// `import.meta.env.VITE_BANTO_DEMO` はビルドの時点で定数になるので、製品のビルドでは
 	// この分岐と `#lib/demo/` の chunk ごと消える。模擬の import か初期化が失敗したら、
 	// ここで reject して通常の provider を作らない（root layout が止まった画面を出す）。
-	let demoTokenStorageKey: string | undefined;
+	let demoStart: DemoStart | undefined;
 	if (import.meta.env.VITE_BANTO_DEMO === '1') {
 		const demo = await import('#lib/demo/index.js');
-		demoTokenStorageKey = (await demo.startDemo()).tokenStorageKey;
+		demoStart = await demo.startDemo();
 	}
 
 	// Deployment kind is decided explicitly (Tauri / `VITE_BANTO_DEMO` build /
@@ -174,9 +175,9 @@ export const bantoReady: Promise<void> = (async () => {
 
 	// target === 'server'（LAN ブラウザ、または模擬を入れた Pages のデモ）。
 	bantoMode = 'server';
-	const authProvider = createHttpAuthProvider(
-		demoTokenStorageKey === undefined ? {} : { storageKey: demoTokenStorageKey }
-	);
+	const authProvider = createHttpAuthProvider(demoStart ? { storage: 'memory' } : {});
+	// デモのトークンはメモリだけ（banto#838）。模擬の `login` で得てから `initBanto` へ進む。
+	await demoStart?.signIn(authProvider);
 	const dataProvider = createHttpDataProvider({ getToken: authProvider.getToken });
 	uiSettings = createHttpUiSettings({ getToken: authProvider.getToken });
 	initBanto({ dataProvider, authProvider, notifier, resources: [] });
