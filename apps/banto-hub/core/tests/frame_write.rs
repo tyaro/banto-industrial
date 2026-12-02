@@ -654,7 +654,8 @@ async fn fc22_hint_run() {
     connected(handle.clone()).await;
     let batch = banto_hub_core::write_path::execute_write_batch(
         &deps,
-        rest(&ctx),
+        &ctx,
+        ExternalChannel::Rest,
         vec![
             ("line.slow.word".into(), Some(RequestedValue::Num(7.0))),
             ("line.slow.bit".into(), Some(RequestedValue::Bool(true))),

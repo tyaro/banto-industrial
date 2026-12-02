@@ -519,10 +519,8 @@ pub(super) async fn v1_write_values_batch(
 
     let outcomes = crate::write_path::execute_write_batch(
         &deps,
-        crate::write_path::WritePrincipal::ApiKey {
-            ctx: &ctx,
-            channel: crate::write_path::ExternalChannel::Rest,
-        },
+        &ctx,
+        crate::write_path::ExternalChannel::Rest,
         entries,
     )
     .await;

@@ -1747,9 +1747,13 @@ pub struct BatchEntryOutcome {
 ///    エントリ達はすでに record 済み - 単票が broker 呼び出し失敗時も
 ///    record 済みのまま戻すのと同じ)。
 /// 6. **per-entry 結果を入力順で返す**。
+///
+/// 管理 UI の書き込みは単票([`execute_write`])だけ。一括は書き込み先の照合をしないので、
+/// API キーだけを受ける(#1280)。
 pub async fn execute_write_batch(
     deps: &WriteDeps<'_>,
-    principal: WritePrincipal<'_>,
+    ctx: &ApiKeyContext,
+    channel: ExternalChannel,
     entries: Vec<(String, Option<RequestedValue>)>,
 ) -> Vec<BatchEntryOutcome> {
     // -1. 件数上限(#954、多層防御)。transport の入口検査(REST/MCP)を通った後は
@@ -1829,28 +1833,12 @@ pub async fn execute_write_batch(
     // (DB を待たない。#945 の総点検)。
     if !rejected.is_empty() {
         let map = deps.manager.tag_map();
-        match principal {
-            WritePrincipal::ApiKey { ctx, channel } => deps.write_audit.record_rejections(
-                rejecting_key(ctx, channel),
-                rejected
-                    .iter()
-                    .map(|&(tag, reason)| (rejection_tag_id(&map, tag), tag, reason)),
-            ),
-            WritePrincipal::AdminUi { .. } => {
-                for &(tag, reason) in &rejected {
-                    let tag_id = rejection_tag_id(&map, tag);
-                    insert_admin_ui_rejection(
-                        deps,
-                        principal,
-                        tag_id,
-                        tag,
-                        reason,
-                        &AuditClaim::default(),
-                    )
-                    .await;
-                }
-            }
-        }
+        deps.write_audit.record_rejections(
+            rejecting_key(ctx, channel),
+            rejected
+                .iter()
+                .map(|&(tag, reason)| (rejection_tag_id(&map, tag), tag, reason)),
+        );
     }
 
     if prepare_results.iter().any(Result::is_err) {
@@ -1878,7 +1866,7 @@ pub async fn execute_write_batch(
     if !deps.write_control.is_enabled() {
         for p in &prepared {
             let row = WriteAuditRow::new(
-                principal.audit(),
+                AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
                 p.tag_id,
                 p.tag_name.clone(),
                 WriteAuditAction::Write,
@@ -1911,37 +1899,6 @@ pub async fn execute_write_batch(
             .collect()
     };
     if exceeded.iter().any(|&x| x) {
-        // #1280(§6): 管理 UI は `trip` を呼ばず、超えたエントリに
-        // `suppressed_rate_limited` の行だけを残す(単票と同じ)。
-        let WritePrincipal::ApiKey { ctx, .. } = principal else {
-            for (p, &was_exceeded) in prepared.iter().zip(&exceeded) {
-                if !was_exceeded {
-                    continue;
-                }
-                let row = WriteAuditRow::new(
-                    principal.audit(),
-                    p.tag_id,
-                    p.tag_name.clone(),
-                    WriteAuditAction::Write,
-                    WriteAuditResult::SuppressedRateLimited,
-                )
-                .with_value_requested_opt(p.value.as_audit_value())
-                .with_value_requested_text(p.value.as_audit_text())
-                .with_detail(ADMIN_UI_RATE_LIMITED_DETAIL);
-                if let Err(err) = deps.write_audit.insert_row(&row).await {
-                    eprintln!(
-                        "banto-hub: 書き込み監査(suppressed_rate_limited、管理画面のバッチ)の記録に失敗しました: {err}"
-                    );
-                }
-            }
-            return prepared
-                .into_iter()
-                .map(|p| BatchEntryOutcome {
-                    tag: p.tag_name,
-                    result: Err(WriteRejection::RateLimited),
-                })
-                .collect();
-        };
         let trip_result = deps.api_keys.trip(ctx.id).await;
         let detail = match trip_result {
             Ok(_) => "レート制限を超過したため API キーをトリップしました".to_string(),
@@ -1954,7 +1911,7 @@ pub async fn execute_write_batch(
                 continue;
             }
             let row = WriteAuditRow::new(
-                principal.audit(),
+                AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
                 p.tag_id,
                 p.tag_name.clone(),
                 WriteAuditAction::RateLimitTripped,
@@ -2040,7 +1997,7 @@ pub async fn execute_write_batch(
             }
         };
         let pending_row = WriteAuditRow::new(
-            principal.audit(),
+            AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
             p.tag_id,
             p.tag_name.clone(),
             WriteAuditAction::Write,
@@ -2110,7 +2067,7 @@ pub async fn execute_write_batch(
                 }
             };
             let pending_row = WriteAuditRow::new(
-                principal.audit(),
+                AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
                 p.tag_id,
                 p.tag_name.clone(),
                 WriteAuditAction::Write,
