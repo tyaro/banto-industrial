@@ -17,9 +17,11 @@ vi.mock('@banto/admin-core', async (importOriginal) => ({
 }));
 
 import {
+	changedTargetFields,
 	channelLabel,
 	checkNumberInput,
 	classifyWriteResponse,
+	connectionSettingsEntries,
 	fetchWriteTarget,
 	operatorLabel,
 	parseTagIdParam,
@@ -261,5 +263,61 @@ describe('valueShapeChanged', () => {
 		expect(valueShapeChanged(base, mk({ scaling: { ...base.scaling!, engHi: 20 } }))).toBe(true);
 		expect(valueShapeChanged(base, mk({ stringLength: 8 }))).toBe(true);
 		expect(valueShapeChanged(base, mk({ stringEncoding: 'utf16' }))).toBe(true);
+	});
+});
+
+describe('connectionSettingsEntries / changedTargetFields', () => {
+	const base = (over: Partial<AdminWriteTarget> = {}): AdminWriteTarget =>
+		({
+			tagId: 1,
+			tag: 't',
+			writable: true,
+			target: 'x',
+			destination: 'plc',
+			connection: {
+				id: 1,
+				name: 'c',
+				protocol: 'modbus',
+				host: 'h',
+				port: 502,
+				settings: { unit_id: 1, opts: { a: 1 } }
+			},
+			address: '40001',
+			dataType: 'u16',
+			tagKind: 'physical',
+			scaling: null,
+			stringLength: null,
+			stringEncoding: '',
+			unit: null,
+			...over
+		}) as AdminWriteTarget;
+
+	it('キー順で並べ、入れ子は JSON にする', () => {
+		expect(connectionSettingsEntries({ unit_id: 1, a: 'x', opts: { b: 2 } })).toEqual([
+			{ key: 'a', value: 'x' },
+			{ key: 'opts', value: '{"b":2}' },
+			{ key: 'unit_id', value: '1' }
+		]);
+		expect(connectionSettingsEntries(null)).toEqual([]);
+	});
+
+	it('違いがなければ空', () => {
+		expect(changedTargetFields(base(), base())).toEqual([]);
+	});
+
+	it('unit_id・番地・ホスト・送り先の違いを返す', () => {
+		const b = base({
+			address: '40002',
+			destination: 'simulator',
+			connection: {
+				id: 1,
+				name: 'c',
+				protocol: 'modbus',
+				host: 'h2',
+				port: 502,
+				settings: { unit_id: 2, opts: { a: 1 } }
+			}
+		});
+		expect(changedTargetFields(base(), b)).toEqual(['ホスト', 'unit_id', '番地', '送り先']);
 	});
 });

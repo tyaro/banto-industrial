@@ -16,7 +16,9 @@
 	import { Modal } from '@banto/ui';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import {
+		changedTargetFields,
 		checkNumberInput,
+		connectionSettingsEntries,
 		fetchWriteTarget,
 		isBitType,
 		isStringType,
@@ -54,6 +56,8 @@
 	let confirmOpen = $state(false);
 	/** モーダルが見せている書き込み先（開くときの読み直し。この `target` を送る）。 */
 	let confirmTarget: AdminWriteTarget | null = $state(null);
+	/** target_changed の後に、前の確認から変わった項目名（モーダルの該当行を強調する）。 */
+	let changedFields: string[] = $state([]);
 	let confirmValue: WriteValue | null = $state(null);
 	let confirmNotice = $state('');
 	let opening = $state(false);
@@ -132,6 +136,7 @@
 		confirmTarget = fresh.target;
 		confirmValue = value;
 		confirmNotice = '';
+		changedFields = [];
 		confirmOpen = true;
 	}
 
@@ -166,10 +171,13 @@
 				return;
 			}
 			if (fresh.kind === 'ok' && fresh.target.writable) {
+				changedFields = changedTargetFields(confirmTarget, fresh.target);
 				target = fresh.target;
 				confirmTarget = fresh.target;
 				confirmNotice =
-					'確認の後で書き込み先の設定が変わりました。何も送っていません。下の書き込み先を確かめて、よければもう一度「書き込む」を押してください。';
+					'確認の後で書き込み先の設定が変わりました。何も送っていません。' +
+					(changedFields.length ? `変わったところ: ${changedFields.join('、')}。` : '') +
+					'下の書き込み先を確かめて、よければもう一度「書き込む」を押してください。';
 				return;
 			}
 			confirmOpen = false;
@@ -190,6 +198,9 @@
 		const hostPort = c.host ? ` ${c.host}${c.port ? `:${c.port}` : ''}` : '';
 		return `${c.name}（${c.protocol}${hostPort}）`;
 	}
+
+	const CONN_FIELDS = ['接続', '接続名', 'プロトコル', 'ホスト', 'ポート'];
+	const isChanged = (...labels: string[]): boolean => labels.some((l) => changedFields.includes(l));
 
 	function formatInput(t: AdminWriteTarget, v: WriteValue | null): string {
 		if (v === null) return '';
@@ -217,6 +228,14 @@
 			<dd class="mono">{target.tag}</dd>
 			<dt>接続先</dt>
 			<dd>{connectionLabel(target)}</dd>
+			{#if connectionSettingsEntries(target.connection?.settings).length}
+				<dt>機器の設定</dt>
+				<dd class="mono" data-testid="tag-write-settings">
+					{connectionSettingsEntries(target.connection?.settings)
+						.map((e) => `${e.key}: ${e.value}`)
+						.join(' / ')}
+				</dd>
+			{/if}
 			<dt>現在値</dt>
 			<dd data-testid="tag-write-current">{current.value}（{current.quality}）</dd>
 			<dt>更新時刻</dt>
@@ -360,9 +379,19 @@
 				<dt>対象タグ</dt>
 				<dd class="mono" data-testid="tag-write-confirm-tag">{confirmTarget.tag}</dd>
 				<dt>接続先</dt>
-				<dd>{connectionLabel(confirmTarget)}</dd>
+				<dd class:changed={isChanged(...CONN_FIELDS)}>{connectionLabel(confirmTarget)}</dd>
+				<dt>機器の設定</dt>
+				<dd class="mono" data-testid="tag-write-confirm-settings">
+					{#each connectionSettingsEntries(confirmTarget.connection?.settings) as e (e.key)}
+						<div class:changed={isChanged(e.key)}>{e.key}: {e.value}</div>
+					{:else}
+						—
+					{/each}
+				</dd>
 				<dt>番地・型</dt>
-				<dd class="mono">{confirmTarget.address}（{confirmTarget.dataType}）</dd>
+				<dd class="mono" class:changed={isChanged('番地', '型')}>
+					{confirmTarget.address}（{confirmTarget.dataType}）
+				</dd>
 				<dt>現在値 → 新しい値</dt>
 				<dd data-testid="tag-write-confirm-values">
 					{current.value} → <strong>{formatInput(confirmTarget, confirmValue)}</strong>
@@ -371,6 +400,7 @@
 			<div
 				class="dest-band"
 				class:simulator={confirmTarget.destination === 'simulator'}
+				class:changed={isChanged('送り先')}
 				data-testid="tag-write-confirm-destination"
 			>
 				送り先: {destinationLabel(confirmTarget)}
@@ -419,6 +449,11 @@
 		margin: 0;
 		color: var(--banto-danger);
 		font-size: 0.8rem;
+	}
+
+	.changed {
+		outline: 2px solid var(--bi-warning, #d97706);
+		background: color-mix(in srgb, var(--bi-warning, #d97706) 15%, transparent);
 	}
 
 	.facts {

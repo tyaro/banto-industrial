@@ -130,6 +130,7 @@ test.describe.serial('banto-hub 管理画面からの手動書き込み (#1280 P
 			'シミュレータ'
 		);
 		await expect(confirm.getByTestId('tag-write-confirm-values')).toContainText('123');
+		await expect(confirm.getByTestId('tag-write-confirm-settings')).toContainText('unit_id: 1');
 		await confirm.getByTestId('tag-write-confirm-send').click();
 
 		const result = panel.getByTestId('tag-write-result');

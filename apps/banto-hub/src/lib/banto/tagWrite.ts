@@ -346,3 +346,37 @@ export function writeAuditFilters(
 	if (tagId !== null) filters.push({ field: 'tagId', op: 'eq', value: tagId });
 	return filters;
 }
+
+/** 接続の機器の振り分けの設定（例: Modbus の `unit_id`）をキー順の「キー: 値」に直す。入れ子の値は JSON。 */
+export function connectionSettingsEntries(
+	settings: Record<string, unknown> | null | undefined
+): { key: string; value: string }[] {
+	if (!settings) return [];
+	return Object.keys(settings)
+		.sort()
+		.map((key) => {
+			const v = settings[key];
+			return { key, value: typeof v === 'string' ? v : (JSON.stringify(v) ?? 'null') };
+		});
+}
+
+/** 書き込み先 2 つの違いを日本語の項目名で返す（設定は鍵の名前のまま）。 */
+export function changedTargetFields(a: AdminWriteTarget, b: AdminWriteTarget): string[] {
+	const out: string[] = [];
+	const ca = a.connection;
+	const cb = b.connection;
+	if ((ca?.id ?? null) !== (cb?.id ?? null)) out.push('接続');
+	if ((ca?.name ?? null) !== (cb?.name ?? null)) out.push('接続名');
+	if ((ca?.protocol ?? null) !== (cb?.protocol ?? null)) out.push('プロトコル');
+	if ((ca?.host ?? null) !== (cb?.host ?? null)) out.push('ホスト');
+	if ((ca?.port ?? null) !== (cb?.port ?? null)) out.push('ポート');
+	const ea = new Map(connectionSettingsEntries(ca?.settings).map((e) => [e.key, e.value]));
+	const eb = new Map(connectionSettingsEntries(cb?.settings).map((e) => [e.key, e.value]));
+	for (const key of [...new Set([...ea.keys(), ...eb.keys()])].sort()) {
+		if (ea.get(key) !== eb.get(key)) out.push(key);
+	}
+	if (a.address !== b.address) out.push('番地');
+	if (a.dataType !== b.dataType) out.push('型');
+	if (a.destination !== b.destination) out.push('送り先');
+	return out;
+}
