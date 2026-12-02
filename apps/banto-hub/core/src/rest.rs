@@ -267,6 +267,8 @@ use sink::{sink_admin_router, sink_groups_router};
 // `rest/{tag_space,admin_status,write}.rs` へ移した（docs/hub/driver/banto-hub-driver-refactor-plan.md §8.1）。
 // `ApiDoc` の `paths(...)`・`schemas(...)` と composition が使う名前はここで取り込む。
 mod admin_status;
+// #1280: 管理画面からの手動書き込みの口（`/api/tags/{id}/write-target`・`/api/tags/{id}/write`）。
+mod admin_write;
 mod tag_space;
 mod write;
 use admin_status::{
@@ -934,6 +936,22 @@ fn api_router_with_controller_mode(
             write_audit.clone(),
             audit.clone(),
             auth.clone(),
+        ))
+        // #1280: 管理画面からの手動書き込み（セッションだけ・Editor 以上、CSRF の内側）。
+        // 外部の口（`tag_space_router` の `WriteState`）と同じ `manager`・`write_control`・
+        // `write_audit`・`rate_limiter`（レート制限を口をまたいで数える、設計 §6）。
+        .merge(admin_write::admin_write_router(
+            WriteState {
+                manager: manager.clone(),
+                collection_controller: (!legacy_compat_router).then_some(controller.clone()),
+                api_keys: api_keys.clone(),
+                write_audit: write_audit.clone(),
+                write_control: write_control.clone(),
+                rate_limiter: rate_limiter.clone(),
+                events: events.clone(),
+            },
+            auth.clone(),
+            audit.clone(),
         ))
         // #1253: 下のログのパネル。画面のセッションだけ（ロールの最低は付けず、見せる
         // 範囲はハンドラがロールで絞る。`rest::log_feed` のモジュール doc）。

@@ -297,6 +297,9 @@ fn write_rejection_status(
         // #1201: 結果不明は再試行してよい合図(UNAVAILABLE)にしない。
         WriteRejection::WriteUncertain(_) => tonic::Code::Unknown,
         WriteRejection::AuditWriteFailed | WriteRejection::Internal(_) => tonic::Code::Internal,
+        // #1280: 管理 UI の書き込みだけが返す(gRPC は API キーの口なので来ない)。来たら
+        // REST の 409 と同じ意味の FAILED_PRECONDITION。
+        WriteRejection::WriteTargetChanged(_) => tonic::Code::FailedPrecondition,
         // T20-3a: `execute_write`(単票、この関数が変換する唯一の呼び出し
         // 元)は `BatchAborted`/`DuplicateTagInBatch` を絶対に返さない -
         // `write_path`の各バリアントのdoc comment参照。バッチ専用の

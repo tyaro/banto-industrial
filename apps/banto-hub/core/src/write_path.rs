@@ -182,6 +182,26 @@
 //! `WriteUncertain`(REST: 502 `write_uncertain`, gRPC: UNKNOWN)。
 //! 監査の結果と拒否がずれないよう、組は [`PlcWriteFailure::new`] で作る。
 //! `uncertain` でも自動では再送しない。
+//!
+//! ## 管理 UI の書き込み: 確認した書き込み先と送る先を一致させる(#1280)
+//!
+//! docs/hub/hub-manual-write-design.md §4.3。[`WritePrincipal::AdminUi`] の経路だけ、
+//! gate 1〜4([`resolve_write_target`]、ここで接続の行を DB から読む)の直後に、送るのに使う
+//! 一組(その接続の行・DB から読んだタグの行・送り先の種類)を**一度だけ**読み、
+//! `crate::write_target::target_identifier` で識別子を作って `expected_target` と照合する。
+//! 違えば `rejected` の行(理由 `write_target_changed`)を残して
+//! [`WriteRejection::WriteTargetChanged`](409)。合えば、その後の関門(値変換の型)・組み立て
+//! (番地・スケーリング・文字列の長さと符号化)・送信は、この同じ一組だけを使い、読み直さない
+//! (catalog の番地・型も照合したタグの行の値に置き換える)。
+//!
+//! 送る先の機器は、送る瞬間に broker が確かめる: 照合した接続の行の指紋を
+//! `BrokerHandle::write_expecting_target` で載せ、broker のタスクが自分のセッションの指紋と
+//! 比べる(`banto_broker` の `write_target` モジュール)。違えば何も送らず
+//! `ItemError::TargetChanged` になり、監査の行を `failed` に確定して `WriteTargetChanged`
+//! (409)を返す。
+//!
+//! 外部の口([`WritePrincipal::ApiKey`])は照合しない。関門の順・行・エラーコード・
+//! 送り方(`BrokerHandle::write`)は今までと同じ。
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -208,6 +228,8 @@ use crate::write_audit::{
 };
 use crate::write_control::WriteControl;
 use crate::write_rate::WriteRateLimiter;
+use crate::write_target::{AdminWriteConnection, AdminWriteScaling, AdminWriteTarget};
+use banto_broker::WriteTargetFingerprint;
 
 pub use crate::write_audit::ExternalChannel;
 
@@ -234,9 +256,13 @@ pub enum WritePrincipal<'a> {
         ctx: &'a ApiKeyContext,
         channel: ExternalChannel,
     },
-    /// 管理 UI(#1280)。認証されたセッションの `AuditActor`。口
-    /// (`POST /api/tags/{id}/write`)は PR1b で足す(今は試験だけが組み立てる)。
-    AdminUi { actor: &'a AuditActor },
+    /// 管理 UI(#1280、`POST /api/tags/{id}/write`)。認証されたセッションの `AuditActor` と、
+    /// 確認のモーダルで見せた書き込み先の識別子(`GET /api/tags/{id}/write-target` の
+    /// `target`)。送る前に照合する(このモジュールの doc「管理 UI の書き込み」)。
+    AdminUi {
+        actor: &'a AuditActor,
+        expected_target: &'a str,
+    },
 }
 
 /// #1280: 管理 UI の書き込みがレート制限を超えたときの `suppressed_rate_limited` の行の
@@ -251,7 +277,7 @@ impl WritePrincipal<'_> {
             WritePrincipal::ApiKey { ctx, channel } => {
                 AuditPrincipal::api_key(*channel, ctx.id, ctx.name.clone(), ctx.prefix.clone())
             }
-            WritePrincipal::AdminUi { actor } => AuditPrincipal::AdminUi {
+            WritePrincipal::AdminUi { actor, .. } => AuditPrincipal::AdminUi {
                 username: actor.username.clone(),
                 id: actor.id,
                 kind: actor.kind.clone(),
@@ -446,6 +472,9 @@ pub struct WriteOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteOk {
     pub tag: String,
+    /// #1280: 書き込みが届いた先の種類(`plc` / `simulator`。internal タグは `None`)。
+    /// 管理 UI の口の応答の `target`。
+    pub target: Option<&'static str>,
 }
 
 /// [`execute_write`] の拒否理由。各 transport がここから自分のワイヤ表現
@@ -525,8 +554,13 @@ pub enum WriteRejection {
     /// #954: バッチのエントリ数が [`MAX_BATCH_WRITE_ENTRIES`] を超えた。
     /// DB・監査・レート制限のどれにも触れずに全エントリを拒否する
     /// ([`execute_write_batch`] の最初のゲート。transport 側の入口検査(スコープ検査より前、
-    /// 監査なし)をすり抜けたときの多層防御)。`execute_write`(単票)からは絶対に返らない。
+    /// `execute_write`(単票)からは絶対に返らない。
     BatchTooLarge,
+    /// #1280(docs/hub/hub-manual-write-design.md §4.3): 管理 UI の書き込みで、確認した
+    /// 書き込み先と送る先が違う(REST: 409 `write_target_changed`)。照合で違えば監査の
+    /// 行(`insert_pending`)の前(`rejected` の行)、送る瞬間の broker の指紋の比べで違えば
+    /// 後(行は `failed`、何も送っていない)。外部の口(API キー)からは返らない。
+    WriteTargetChanged(String),
 }
 
 /// #954: 1 回のバッチ書き込み(REST `POST /api/v1/values/batch`・MCP `write_recipe`)に
@@ -751,6 +785,201 @@ fn write_target_detail(target: Option<WriteTarget>, failure: Option<&str>) -> Op
         (Some(target), None) => Some(json!({ "target": target.as_str() }).to_string()),
         (Some(target), Some(failure)) => {
             Some(json!({ "target": target.as_str(), "detail": failure }).to_string())
+        }
+    }
+}
+
+/// #1280: 照合で違ったとき([`WriteRejection::WriteTargetChanged`])の文。
+const WRITE_TARGET_CHANGED_DETAIL: &str =
+    "確認した後で書き込み先が変わりました。書き込み先を読み直して、確認からやり直してください";
+
+/// #1280(このモジュールの doc「管理 UI の書き込み」): 管理 UI の書き込みが送るのに使う一組。
+/// 一度だけ読み、識別子の照合とその後の組み立て・送信の両方に使う(読み直さない)。
+struct WriteSet {
+    /// PLC タグの接続の行(DB から読んだもの。internal タグは `None`)。
+    conn: Option<banto_tags::PlcConnection>,
+    /// DB から読んだタグの行。
+    tag_row: banto_tags::Tag,
+    /// 送り先の種類(接続の行の `simulation` と収集の形から)。
+    target: Option<WriteTarget>,
+    /// 収集の形が全部シミュレーションか。
+    all_simulation: bool,
+}
+
+impl WriteSet {
+    /// 書き込み先の識別子(`crate::write_target::target_identifier`)。
+    fn identifier(&self) -> String {
+        crate::write_target::target_identifier(
+            self.conn.as_ref(),
+            &self.tag_row,
+            self.target.map(WriteTarget::as_str),
+            self.all_simulation,
+        )
+    }
+
+    /// broker に載せる接続の指紋(PLC タグだけ)。
+    fn connection_fingerprint(&self) -> Option<WriteTargetFingerprint> {
+        self.conn.as_ref().map(|conn| {
+            crate::write_target::connection_fingerprint(conn, self.target.map(WriteTarget::as_str))
+        })
+    }
+}
+
+/// [`WriteSet`] を読む。`conn` は呼び手が DB から読んだ接続の行(POST は
+/// [`resolve_write_target`] が読んだもの、GET は [`admin_write_target`] が読んだもの)。
+/// タグの行はここで DB から読む。送り先の種類は [`resolve_write_target_kind`] と同じ条件を、
+/// catalog ではなく接続の行の `simulation` で見る。
+async fn read_write_set(
+    deps: &WriteDeps<'_>,
+    tag_id: i64,
+    entry: &crate::hub::TagEntry,
+    conn: Option<banto_tags::PlcConnection>,
+    collection_mode: Option<RunMode>,
+) -> Result<WriteSet, WriteRejection> {
+    let tag_row = deps
+        .manager
+        .tags()
+        .get(tag_id)
+        .await
+        .map_err(map_registry_error)?;
+    let all_simulation = collection_mode == Some(RunMode::AllSimulation);
+    let target = match &conn {
+        Some(conn) if entry.tag_kind == PLC_TAG_KIND => {
+            if conn.simulation || all_simulation {
+                Some(WriteTarget::Simulator)
+            } else {
+                Some(WriteTarget::Plc)
+            }
+        }
+        _ => None,
+    };
+    Ok(WriteSet {
+        conn,
+        tag_row,
+        target,
+        all_simulation,
+    })
+}
+
+/// #1280: 内部のタグ ID から catalog の項目を引く(管理 UI の口はパスの ID でタグを選ぶ)。
+pub fn catalog_entry_by_id(
+    manager: &CollectorManager,
+    tag_id: i64,
+) -> Option<crate::hub::TagEntry> {
+    manager
+        .tag_map()
+        .iter()
+        .find(|entry| entry.ids.2 == tag_id)
+        .cloned()
+}
+
+/// #1280(docs/hub/hub-manual-write-design.md §4.3): `GET /api/tags/{id}/write-target` の
+/// 本体。送るときと同じ一組([`read_write_set`])を読み、書き込み先・識別子・書けるか
+/// (書けなければ理由、§7.1)を返す。何も書かない。catalog に無い ID は
+/// [`WriteRejection::NotFound`]。
+pub async fn admin_write_target(
+    deps: &WriteDeps<'_>,
+    tag_id: i64,
+) -> Result<AdminWriteTarget, WriteRejection> {
+    let entry = catalog_entry_by_id(deps.manager, tag_id).ok_or(WriteRejection::NotFound)?;
+    let status = deps
+        .collection_controller
+        .map(|controller| controller.status());
+    let collection_mode = status.as_ref().map(|status| status.mode);
+    let conn = if entry.tag_kind == PLC_TAG_KIND {
+        Some(
+            deps.manager
+                .plc_connections()
+                .get(entry.ids.0)
+                .await
+                .map_err(map_registry_error)?,
+        )
+    } else {
+        None
+    };
+    let protocol_supported = conn
+        .as_ref()
+        .is_none_or(|conn| deps.manager.sessions().is_broker_managed(&conn.protocol));
+    let set = read_write_set(deps, tag_id, &entry, conn, collection_mode).await?;
+
+    // §7.1 の順(タグそのもの → プロトコル → 受付 → 収集)。
+    let reason = if entry.tag_kind == banto_tags::COMPUTED_TAG_KIND {
+        Some("computed_tag")
+    } else if entry.tag_kind == banto_tags::DB_TAG_KIND {
+        Some("db_tag")
+    } else if !entry.writable {
+        Some(WriteRejection::NotWritable.rest_error_code())
+    } else if !entry.enabled {
+        Some(WriteRejection::TagDisabled.rest_error_code())
+    } else if !protocol_supported {
+        Some(WriteRejection::UnsupportedProtocol.rest_error_code())
+    } else if !deps.write_control.is_enabled() {
+        Some(WriteRejection::WritesDisabled.rest_error_code())
+    } else if status
+        .as_ref()
+        .is_some_and(|status| status.state != CollectionState::Running)
+    {
+        Some("collection_not_running")
+    } else {
+        None
+    };
+
+    Ok(AdminWriteTarget {
+        tag_id,
+        tag: entry.external_name.clone(),
+        writable: reason.is_none(),
+        reason,
+        target: set.identifier(),
+        destination: set.target.map(WriteTarget::as_str),
+        connection: set.conn.as_ref().map(AdminWriteConnection::of),
+        address: set.tag_row.address.clone(),
+        data_type: set.tag_row.data_type.clone(),
+        tag_kind: set.tag_row.tag_kind.clone(),
+        scaling: AdminWriteScaling::of(&set.tag_row),
+        string_length: set.tag_row.string_length,
+        string_encoding: set.tag_row.string_encoding.clone(),
+        unit: set.tag_row.unit.clone(),
+    })
+}
+
+/// #1280 の試験だけの差し込み口: 管理 UI の書き込みが照合を通り、監査の行を入れた後・
+/// broker へ渡す前に止まる。試験は [`test_hooks::pause_after_verify`] で止める場所を
+/// `correlation_id` ごとに用意し(試験どうしで取り合わないよう、試験ごとに違う値にする)、
+/// 止まったのを受けて設定を変え、続けさせる。製品のビルドには無い。
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    static PAUSES: Mutex<Option<HashMap<String, Pause>>> = Mutex::new(None);
+
+    /// 次に `correlation_id` の管理 UI の書き込みが来たら止める。返り値は(止まったことの
+    /// 知らせ、続けさせる送り口)。
+    pub(crate) fn pause_after_verify(
+        correlation_id: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        PAUSES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(correlation_id.to_string(), (reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(super) async fn after_verify(correlation_id: &str) {
+        let pause = PAUSES
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|pauses| pauses.remove(correlation_id));
+        if let Some((reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.await;
         }
     }
 }
@@ -1176,11 +1405,48 @@ async fn execute_write_gated(
         None
     };
 
-    let resolved = match resolve_write_target(deps, collection_mode, tag, requested).await {
+    let mut resolved = match resolve_write_target(deps, collection_mode, tag, requested).await {
         Ok(resolved) => resolved,
         Err(rejection) => {
             record_gate_rejection(deps, principal, tag, &rejection, meta).await;
             return Err(rejection);
+        }
+    };
+
+    // #1280: 管理 UI の経路だけ、送るのに使う一組を一度だけ読んで照合する(このモジュールの
+    // doc「管理 UI の書き込み」)。外部の口は `None` のまま、以下は今までと同じ。
+    let verified = match principal {
+        WritePrincipal::ApiKey { .. } => None,
+        WritePrincipal::AdminUi {
+            expected_target, ..
+        } => {
+            let set = read_write_set(
+                deps,
+                resolved.tag_id,
+                &resolved.entry,
+                resolved.conn.clone(),
+                collection_mode,
+            )
+            .await?;
+            if set.identifier() != expected_target {
+                insert_admin_ui_rejection(
+                    deps,
+                    principal,
+                    resolved.tag_id,
+                    &resolved.tag_name,
+                    WriteRejectionReason::WriteTargetChanged,
+                    &claim,
+                )
+                .await;
+                return Err(WriteRejection::WriteTargetChanged(
+                    WRITE_TARGET_CHANGED_DETAIL.to_string(),
+                ));
+            }
+            // 照合した一組を、この後の値変換・組み立てに使う(catalog の値は使わない)。
+            resolved.entry.address = set.tag_row.address.clone();
+            resolved.entry.data_type = set.tag_row.data_type.clone();
+            resolved.target = set.target;
+            Some(set)
         }
     };
 
@@ -1274,13 +1540,22 @@ async fn execute_write_gated(
     // gate 7: 値変換(元の位置 - gate 5/6 の後)。
     let converted = convert_value(&resolved.entry, resolved.requested)?;
 
-    // tag_row の読み込みも元の位置(gate 7 の後・gate 8 の前)に戻す。
-    let tag_row = deps
-        .manager
-        .tags()
-        .get(resolved.tag_id)
-        .await
-        .map_err(map_registry_error)?;
+    // tag_row の読み込みも元の位置(gate 7 の後・gate 8 の前)に戻す。#1280: 管理 UI は
+    // 照合したタグの行をそのまま使い、読み直さない。
+    let (tag_row, expected_target) = match verified {
+        Some(set) => {
+            let expected = set.connection_fingerprint();
+            (set.tag_row, expected)
+        }
+        None => (
+            deps.manager
+                .tags()
+                .get(resolved.tag_id)
+                .await
+                .map_err(map_registry_error)?,
+            None,
+        ),
+    };
 
     // gate 8: log-before-write(PLC/internal 共通 - 実行前に必ず監査行を
     // 先に作る、§6-3)。T20 ①a: 文字列書き込みは `value_requested` を NULL
@@ -1312,6 +1587,14 @@ async fn execute_write_gated(
         limiter.record(resolved.tag_id, now);
     }
 
+    // #1280 の試験だけの差し込み口(照合の後・送る前に変更を挟む)。製品のビルドには無い。
+    #[cfg(test)]
+    if matches!(principal, WritePrincipal::AdminUi { .. }) {
+        if let Some(key) = meta.correlation_id() {
+            test_hooks::after_verify(key).await;
+        }
+    }
+
     // T20 ①a(案A): string は常に PLC タグ([`ConvertedValue`]のdoc comment
     // 参照)なので internal 分岐には絶対に来ない - 到達したら防御的に
     // `Internal` を返す(banto-tags の登録時検証が緩んだ場合の保険)。
@@ -1321,7 +1604,16 @@ async fn execute_write_gated(
     let outcome: Result<(), PlcWriteFailure> = match &converted {
         ConvertedValue::Numeric(data_type, value) => {
             if let Some(conn) = &resolved.conn {
-                write_plc_tag(deps, conn, &resolved.entry, *data_type, &tag_row, *value).await
+                write_plc_tag(
+                    deps,
+                    conn,
+                    &resolved.entry,
+                    *data_type,
+                    &tag_row,
+                    *value,
+                    expected_target.as_ref(),
+                )
+                .await
             } else {
                 write_internal_tag(
                     deps,
@@ -1336,7 +1628,17 @@ async fn execute_write_gated(
             }
         }
         ConvertedValue::Str(text) => match &resolved.conn {
-            Some(conn) => write_plc_string_tag(deps, conn, &resolved.entry, &tag_row, text).await,
+            Some(conn) => {
+                write_plc_string_tag(
+                    deps,
+                    conn,
+                    &resolved.entry,
+                    &tag_row,
+                    text,
+                    expected_target.as_ref(),
+                )
+                .await
+            }
             None => Err(WriteRejection::Internal(
                 "internal タグへの文字列書き込みが解決されました(想定外)".to_string(),
             )
@@ -1374,6 +1676,7 @@ async fn execute_write_gated(
 
     outcome.map(|()| WriteOk {
         tag: resolved.tag_name,
+        target: resolved.target.map(WriteTarget::as_str),
     })
 }
 
@@ -1999,6 +2302,7 @@ async fn write_plc_tag(
     data_type: DataType,
     tag_row: &banto_tags::Tag,
     requested: f64,
+    expected: Option<&WriteTargetFingerprint>,
 ) -> Result<(), PlcWriteFailure> {
     let request = build_plc_write_item(
         deps.manager.registry(),
@@ -2017,9 +2321,23 @@ async fn write_plc_tag(
         return Err(no_session_rejection().into());
     };
 
-    match handle.write(vec![request]).await {
+    match send_plc_write(&handle, vec![request], expected).await {
         Ok(results) => item_outcome(results.first()),
         Err(err) => Err(broker_failure(&err, register_bit)),
+    }
+}
+
+/// broker へ渡す(単票の数値・文字列が共有する)。`expected` があれば(管理 UI の書き込み、
+/// #1280)、broker のタスクがセッションの指紋と比べてから送る。外部の口は `None` で、
+/// 今までどおり `BrokerHandle::write`。
+async fn send_plc_write(
+    handle: &banto_broker::BrokerHandle,
+    items: Vec<WriteItem>,
+    expected: Option<&WriteTargetFingerprint>,
+) -> banto_broker::WriteOutcome {
+    match expected {
+        Some(expected) => handle.write_expecting_target(items, expected.clone()).await,
+        None => handle.write(items).await,
     }
 }
 
@@ -2167,9 +2485,11 @@ fn item_error_audit_result(err: &ItemError) -> WriteAuditResult {
     match err {
         // PLC が完全な応答でエラーを返した・送る前の組み合わせの拒否・
         // ドライバの送る前の拒否。どれも効いていない。
-        ItemError::Device(_) | ItemError::Unsupported(_) | ItemError::Rejected(_) => {
-            WriteAuditResult::Failed
-        }
+        // #1280: `TargetChanged` は broker が送る前に断った(管理 UI の書き込みだけ)。
+        ItemError::Device(_)
+        | ItemError::Unsupported(_)
+        | ItemError::Rejected(_)
+        | ItemError::TargetChanged(_) => WriteAuditResult::Failed,
         // 送ったあとの確認読みの不一致(#902)。機器には効いているかもしれ
         // ないので、「効いていない」と言い切らない。
         ItemError::VerificationFailed(_) => WriteAuditResult::Uncertain,
@@ -2220,6 +2540,12 @@ fn broker_failure(err: &banto_broker::BrokerError, register_bit: bool) -> PlcWri
 fn item_outcome(result: Option<&Result<(), ItemError>>) -> Result<(), PlcWriteFailure> {
     match result {
         Some(Ok(())) => Ok(()),
+        // #1280: broker が書き込み先の指紋の不一致で送らなかった。何も送っていないので
+        // `failed`、呼び手には 409 `write_target_changed`。
+        Some(Err(item_err @ ItemError::TargetChanged(_))) => Err(PlcWriteFailure {
+            rejection: WriteRejection::WriteTargetChanged(item_err.to_string()),
+            audit: WriteAuditResult::Failed,
+        }),
         Some(Err(item_err)) => Err(PlcWriteFailure::new(
             item_error_audit_result(item_err),
             item_err.to_string(),
@@ -2244,6 +2570,7 @@ async fn write_plc_string_tag(
     entry: &crate::hub::TagEntry,
     tag_row: &banto_tags::Tag,
     value: &str,
+    expected: Option<&WriteTargetFingerprint>,
 ) -> Result<(), PlcWriteFailure> {
     let request =
         build_plc_string_write_item(deps.manager.registry(), conn, entry, tag_row, value)?;
@@ -2254,7 +2581,7 @@ async fn write_plc_string_tag(
         return Err(no_session_rejection().into());
     };
 
-    match handle.write(vec![request]).await {
+    match send_plc_write(&handle, vec![request], expected).await {
         Ok(results) => item_outcome(results.first()),
         Err(err) => Err(broker_failure(&err, false)),
     }
@@ -2379,6 +2706,7 @@ impl WriteRejection {
             WriteRejection::BatchAborted => "batch_aborted",
             WriteRejection::DuplicateTagInBatch(_) => "duplicate_tag_in_batch",
             WriteRejection::BatchTooLarge => "batch_too_large",
+            WriteRejection::WriteTargetChanged(_) => "write_target_changed",
         }
     }
 
@@ -2395,6 +2723,7 @@ impl WriteRejection {
             | WriteRejection::InvalidAddress(detail)
             | WriteRejection::WriteFailed(detail)
             | WriteRejection::WriteUncertain(detail)
+            | WriteRejection::WriteTargetChanged(detail)
             | WriteRejection::Internal(detail) => Some(detail.clone()),
             WriteRejection::BatchAborted => Some(
                 "同じバッチ内の他のエントリがゲートで拒否されたため、書き込みを行いませんでした"
@@ -2419,6 +2748,9 @@ impl WriteRejection {
         }
     }
 }
+
+#[cfg(test)]
+mod admin_ui_target_tests;
 
 #[cfg(test)]
 mod tests {

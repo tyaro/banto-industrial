@@ -1,7 +1,8 @@
 //! #1280 PR1a(docs/hub/hub-manual-write-design.md §4.2・§5・§6): 管理 UI の書き込みの
 //! 呼び手 `WritePrincipal::AdminUi` が、外部の口と同じ関門を通り、違うのはレート制限と
 //! 監査の列だけであることを、実際の `execute_write` の経路で確かめる(PLC が要らないので
-//! internal タグを使う)。管理 UI の口(`POST /api/tags/{id}/write`)は PR1b で足す。
+//! internal タグを使う)。PR1b: 書き込み先の識別子(`admin_write_target` の `target`)を
+//! 照合し、違えば送らずに `write_target_changed` の `rejected` の行を残す。
 mod common;
 
 use std::sync::Arc;
@@ -17,8 +18,8 @@ use banto_hub_core::{
     write_audit::WriteAuditService,
     write_control::WriteControl,
     write_path::{
-        execute_write, ExternalChannel, RequestedValue, WriteDeps, WriteMeta, WritePrincipal,
-        WriteRejection,
+        admin_write_target, execute_write, ExternalChannel, RequestedValue, WriteDeps, WriteMeta,
+        WritePrincipal, WriteRejection,
     },
     write_rate::{WriteRateLimitConfig, WriteRateLimiter},
 };
@@ -90,7 +91,7 @@ async fn run() {
         })
         .await
         .unwrap();
-    TagService::new(pool.clone())
+    let tag_row = TagService::new(pool.clone())
         .create(TagInput {
             comment: None,
             name: "a".into(),
@@ -169,7 +170,24 @@ async fn run() {
         role: "admin".to_string(),
         kind: "grant:commissioning".to_string(),
     };
-    let admin_ui = WritePrincipal::AdminUi { actor: &actor };
+    // PR1b: 確認のモーダルが読む書き込み先の識別子。
+    let view = admin_write_target(&deps, tag_row.id).await.unwrap();
+    assert!(
+        !view.writable && view.reason == Some("writes_disabled"),
+        "{view:?}"
+    );
+    assert_eq!(
+        view.destination, None,
+        "internal タグは送り先の種類を持たない"
+    );
+    let admin_ui = WritePrincipal::AdminUi {
+        actor: &actor,
+        expected_target: &view.target,
+    };
+    let stale = WritePrincipal::AdminUi {
+        actor: &actor,
+        expected_target: "0000",
+    };
     let rest = WritePrincipal::ApiKey {
         ctx: &ctx,
         channel: ExternalChannel::Rest,
@@ -211,6 +229,19 @@ async fn run() {
         admin_row("suppressed_disabled", None)
     );
     control.enable();
+
+    // 確認した書き込み先と違えば送らない: `write_target_changed` の `rejected` の行。
+    let outcome = write(&deps, stale, tag.clone()).await;
+    assert!(
+        matches!(outcome.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(outcome.audit_id, None);
+    assert_eq!(
+        last_row(&pool).await,
+        admin_row("rejected", Some("write_target_changed"))
+    );
 
     // 定義上の拒否(catalog に無い)も、管理 UI の列で 1 件の行になる(拒否の表を通さない)。
     let outcome = write(&deps, admin_ui, format!("{MEM_CONNECTION_NAME}.g.nope")).await;
