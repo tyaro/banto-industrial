@@ -439,6 +439,9 @@ pub enum WriteRejectionReason {
     MissingWriteScope,
     /// 実効 enabled が false。
     TagDisabled,
+    /// #1280(docs/hub/hub-manual-write-design.md §4.3): 管理画面で確認した書き込み先と、
+    /// 送る前に読んだ書き込み先が違う(管理 UI の経路だけ。拒否の表は通らない)。
+    WriteTargetChanged,
 }
 
 impl WriteRejectionReason {
@@ -448,6 +451,7 @@ impl WriteRejectionReason {
             WriteRejectionReason::NotFound => "not_found",
             WriteRejectionReason::MissingWriteScope => "missing_write_scope",
             WriteRejectionReason::TagDisabled => "tag_disabled",
+            WriteRejectionReason::WriteTargetChanged => "write_target_changed",
         }
     }
 }

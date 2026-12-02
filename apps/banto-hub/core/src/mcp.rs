@@ -1762,7 +1762,7 @@ async fn tool_write_recipe(
     // §3.7・実装指示「絶対」: ゲート本体(重複タグ検出・事前ゲート
     // all-or-nothing・write_control・レート限・commit)は一切再実装せず、
     // REST の `/api/v1/values/batch` と同じこの1関数へそのまま委譲する。
-    let outcomes = execute_write_batch(&deps, mcp_principal(ctx), entries).await;
+    let outcomes = execute_write_batch(&deps, ctx, ExternalChannel::Mcp, entries).await;
     // モデルが「バッチ全体として1件も書けなかったのか、一部成功か」を
     // 一目で判断できるよう、per-entry の配列に加えて成功件数も返す
     // (REST の `BatchWriteValuesResponse` にはこのフィールドは無いが、MCP

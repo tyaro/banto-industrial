@@ -60,6 +60,13 @@ pub enum ItemError {
     ///   write (OPC UA `Good_CompletesAsynchronously` or an Uncertain
     ///   status). The connection stays as it is.
     Indeterminate(String),
+    /// #1280 (docs/hub/hub-manual-write-design.md §4.3): the host (the broker)
+    /// refused **before sending**, because the write was made for another
+    /// write target than the session's - the settings the caller confirmed are
+    /// not the ones the session was started with (it was re-created with new
+    /// settings in between). Nothing reached the device. Never produced by a
+    /// driver; not a WIT case.
+    TargetChanged(String),
 }
 
 impl fmt::Display for ItemError {
@@ -73,6 +80,12 @@ impl fmt::Display for ItemError {
             }
             ItemError::Indeterminate(m) => {
                 write!(f, "書き込み先への反映を確かめられません: {m}")
+            }
+            ItemError::TargetChanged(m) => {
+                write!(
+                    f,
+                    "書き込み先の設定が確認したときと違うため送りませんでした: {m}"
+                )
             }
         }
     }
@@ -212,6 +225,10 @@ mod tests {
         assert_eq!(
             ItemError::Indeterminate("ns=2;s=Level".into()).to_string(),
             "書き込み先への反映を確かめられません: ns=2;s=Level"
+        );
+        assert_eq!(
+            ItemError::TargetChanged("接続 3".into()).to_string(),
+            "書き込み先の設定が確認したときと違うため送りませんでした: 接続 3"
         );
     }
 

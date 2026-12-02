@@ -145,11 +145,28 @@ fn write_rejection_response(
         return (StatusCode::NOT_FOUND, Json(body)).into_response();
     }
 
-    let status = match &rejection {
+    let status = write_rejection_status(&rejection);
+    let mut body = rejection.to_json();
+    if let Some(map) = body.as_object_mut() {
+        if let Some(id) = audit_id {
+            map.insert("audit_id".to_string(), serde_json::json!(id));
+        }
+        if let Some(id) = correlation_id {
+            map.insert("correlation_id".to_string(), serde_json::json!(id));
+        }
+    }
+    (status, Json(body)).into_response()
+}
+
+/// [`crate::write_path::WriteRejection`] の HTTP の状態(`POST /api/v1/values/{tag}` の表)。
+/// #1280: 管理 UI の口(`super::admin_write`)も同じ表を使う(`write_target_changed` は 409)。
+pub(super) fn write_rejection_status(rejection: &crate::write_path::WriteRejection) -> StatusCode {
+    use crate::write_path::WriteRejection;
+    match rejection {
         WriteRejection::CollectionNotRunning(_) => StatusCode::SERVICE_UNAVAILABLE,
-        WriteRejection::NotFound => unreachable!("上で特別扱い済み"),
+        WriteRejection::NotFound => StatusCode::NOT_FOUND,
         WriteRejection::NotWritable => StatusCode::FORBIDDEN,
-        WriteRejection::TagDisabled => StatusCode::CONFLICT,
+        WriteRejection::TagDisabled | WriteRejection::WriteTargetChanged(_) => StatusCode::CONFLICT,
         WriteRejection::UnsupportedProtocol => StatusCode::NOT_IMPLEMENTED,
         WriteRejection::WritesDisabled => StatusCode::SERVICE_UNAVAILABLE,
         WriteRejection::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -185,17 +202,7 @@ fn write_rejection_response(
                 "execute_write は BatchTooLarge を返さない - execute_write_batch 専用の結果"
             )
         }
-    };
-    let mut body = rejection.to_json();
-    if let Some(map) = body.as_object_mut() {
-        if let Some(id) = audit_id {
-            map.insert("audit_id".to_string(), serde_json::json!(id));
-        }
-        if let Some(id) = correlation_id {
-            map.insert("correlation_id".to_string(), serde_json::json!(id));
-        }
     }
-    (status, Json(body)).into_response()
 }
 
 /// [`v1_write_value`] とその周辺(レート制限・受付・監査)が必要とする状態
@@ -512,10 +519,8 @@ pub(super) async fn v1_write_values_batch(
 
     let outcomes = crate::write_path::execute_write_batch(
         &deps,
-        crate::write_path::WritePrincipal::ApiKey {
-            ctx: &ctx,
-            channel: crate::write_path::ExternalChannel::Rest,
-        },
+        &ctx,
+        crate::write_path::ExternalChannel::Rest,
         entries,
     )
     .await;

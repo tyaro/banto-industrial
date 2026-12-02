@@ -40,6 +40,7 @@ GET /api/tags
 GET /api/tags/expression/functions
 GET /api/tags/group-counts
 GET /api/tags/{id}
+GET /api/tags/{id}/write-target
 GET /api/ui-settings/{key}
 GET /api/users
 GET /api/v1/events
@@ -90,6 +91,7 @@ POST /api/tags/expression/check
 POST /api/tags/list
 POST /api/tags/offset-addresses
 POST /api/tags/parse-addresses
+POST /api/tags/{id}/write
 POST /api/users
 POST /api/users/{id}/reset-password
 POST /api/v1/ingest/{id}/values

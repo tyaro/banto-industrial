@@ -1,3 +1,4 @@
+mod admin_write;
 mod api_keys;
 mod audit_retention;
 mod cascade_delete;

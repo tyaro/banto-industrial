@@ -2591,6 +2591,75 @@ impl TagService {
         .map_err(|err| banto_storage::not_found(err, RESOURCE, id.to_string()))
     }
 
+    /// Tag `id` with the collection group and the connection it belongs to, read in
+    /// **one** read transaction (a deferred `BEGIN`, rolled back - the same as
+    /// `banto_collect::RegistrySnapshot::load`), so the three rows are of one settings
+    /// generation: a write that moves the tag to another group, or changes the group's
+    /// connection, cannot commit between the reads. banto-industrial #1280 (PR #1381
+    /// owner review P2): banto-hub's admin-UI write reads its write target with this
+    /// and compares it with the catalog. A missing tag is `NotFound` (`tags`); a missing
+    /// group/connection (the foreign keys forbid it) is `NotFound` of that resource.
+    pub async fn get_with_owners(
+        &self,
+        id: i64,
+    ) -> Result<
+        (
+            Tag,
+            crate::collection_group::CollectionGroup,
+            crate::plc_connection::PlcConnection,
+        ),
+        BantoError,
+    > {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(banto_storage::storage_error)?;
+        // AssertSqlSafe(3 本とも): 補間されるのは各モジュールの COLUMNS 定数のみで、
+        // 外部入力は含まない。ID はプレースホルダでバインドする。
+        let tag = sqlx::query_as::<_, Tag>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM tags WHERE id = ?"
+        )))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| banto_storage::not_found(err, RESOURCE, id.to_string()))?;
+        let group = sqlx::query_as::<_, crate::collection_group::CollectionGroup>(
+            sqlx::AssertSqlSafe(format!(
+                "SELECT {} FROM collection_groups WHERE id = ?",
+                crate::collection_group::COLUMNS
+            )),
+        )
+        .bind(tag.collection_group_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            banto_storage::not_found(
+                err,
+                crate::collection_group::RESOURCE,
+                tag.collection_group_id.to_string(),
+            )
+        })?;
+        let conn = sqlx::query_as::<_, crate::plc_connection::PlcConnection>(sqlx::AssertSqlSafe(
+            format!(
+                "SELECT {} FROM plc_connections WHERE id = ?",
+                crate::plc_connection::COLUMNS
+            ),
+        ))
+        .bind(group.plc_connection_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            banto_storage::not_found(
+                err,
+                crate::plc_connection::RESOURCE,
+                group.plc_connection_id.to_string(),
+            )
+        })?;
+        tx.rollback().await.map_err(banto_storage::storage_error)?;
+        Ok((tag, group, conn))
+    }
+
     /// With a registry ([`Self::with_registry`]) the whole call is one
     /// `BEGIN IMMEDIATE` transaction around [`Self::create_tx`]: the
     /// connection's protocol is read, the address parsed by that driver and

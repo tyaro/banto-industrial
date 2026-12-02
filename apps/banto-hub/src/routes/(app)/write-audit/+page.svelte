@@ -37,7 +37,9 @@
 		not_writable: '書込み不可のタグ',
 		not_found: 'タグが存在しない',
 		missing_write_scope: '書込みスコープがない',
-		tag_disabled: 'タグが無効'
+		tag_disabled: 'タグが無効',
+		// #1280: 管理画面の書き込みで、確認した後に書き込み先が変わった。
+		write_target_changed: '確認の後で書き込み先が変わった'
 	};
 
 	/**
