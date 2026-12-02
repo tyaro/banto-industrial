@@ -80,17 +80,21 @@ const KEY_AUTH_DISABLED: &str = "auth.disabled";
 /// 試運転モードの grant セッション（[`commissioning_grant_spec`]）の固定
 /// identity の `id`。実在ユーザーの `username`（`users.username`は
 /// 空文字を許さない・`MIN_USERNAME_LEN = 1`）とは絶対に衝突しない固定値と
-/// して、実運用のユーザー名と紛れないよう `_` を含む形にしてある。監査ログ
-/// (`audit_log.actor_username`)にこの値がそのまま残ることで、後から
-/// 「試運転モード中に行われた操作」だと判別できる（設計 §5.6「監査ログには
-/// 合成 identity がそのまま記録される」・意図した挙動）。
+/// して、実運用のユーザー名と紛れないよう `_` を含む形にしてある。
+///
+/// #1280（2026-12-02 オーナー決定 Q1）から、監査ログ（`audit_log.actor_username`）には
+/// この値ではなく組み込みの `admin` が残る（[`commissioning_grant_spec`] の
+/// `audit_as_builtin_admin`）。「試運転モード中に行われた操作」は
+/// `actor_kind = 'grant:commissioning'` で判別する（以前の設計 §5.6「監査ログには
+/// 合成 identity がそのまま記録される」を置き換えた）。
 pub const SYNTHETIC_ACTOR_ID: &str = "commissioning";
 
 /// 試運転モードの grant セッションが持つ固定の identity。role は常に
 /// `Role::Admin` 相当（設計 §5.6）。banto v3.0.0 の grant は発行口で
 /// identity/role を一切受け取らず（ADR-0017「帰結」）、この値が
 /// `GrantSpec.identity` としてトークンに結び付く。監査の `actor_username` は
-/// 従来（要求ごとの合成 identity）と同じ `commissioning` になる。
+/// 組み込みの `admin`、`actor_kind` は `grant:commissioning`（#1280、
+/// [`commissioning_grant_spec`]）。
 pub fn synthetic_identity() -> Identity {
     Identity {
         id: SYNTHETIC_ACTOR_ID.to_string(),
@@ -141,6 +145,12 @@ pub fn commissioning_grant_kind() -> GrantKind {
 ///   （ADR-0017 §6、運用ガイド §6・§19）。
 /// - `max_sessions`: [`COMMISSIONING_GRANT_MAX_SESSIONS`]。
 /// - 寿命: 既定（8h / idle 1h、remembered にしない）。
+/// - `audit_as_builtin_admin: true`（#1280、2026-12-02 オーナー決定 Q1。
+///   docs/hub/hub-manual-write-design.md §5.1）: banto の `AuditActor::attribute` が、grant の
+///   操作を組み込みの `admin`（`actor_id` は組み込みの行の ID）として残す。認証の方式は
+///   `actor_kind = 'grant:commissioning'` のまま残るので、ログインした `admin`（`account`）と
+///   区別できる。banto の `audit_log` に残る grant の操作全部（タグの編集など）の
+///   `actor_username` が `commissioning` から `admin` に変わる。
 pub fn commissioning_grant_spec(state: CommissioningState) -> GrantSpec {
     let enabled: GrantCondition = Arc::new(move || {
         let state = state.clone();
@@ -149,6 +159,7 @@ pub fn commissioning_grant_spec(state: CommissioningState) -> GrantSpec {
     let mut spec = GrantSpec::new(commissioning_grant_kind(), synthetic_identity(), enabled);
     spec.max_sessions = COMMISSIONING_GRANT_MAX_SESSIONS;
     spec.require_loopback_peer = true;
+    spec.audit_as_builtin_admin = true;
     spec
 }
 
@@ -675,6 +686,34 @@ mod tests {
         assert!(!(spec.enabled)().await.expect("condition never fails"));
         // 2 回目は保存せず失効だけ（0 件）。
         assert_eq!(service.lock_down().await.expect("idempotent"), 0);
+    }
+
+    /// #1280（Q1、docs/hub/hub-manual-write-design.md §5.1）: 試運転の grant の操作は
+    /// 監査で組み込みの `admin`（`actor_id` は組み込みの行の ID）に結びつき、認証の方式は
+    /// `grant:commissioning` のまま残る。role は grant の固定 identity の `admin`。
+    #[tokio::test]
+    async fn the_commissioning_grant_is_audited_as_the_builtin_admin() {
+        const BUILTIN_ADMIN_ID: i64 = 42;
+        let spec = commissioning_grant_spec(CommissioningState::new(false));
+        assert!(spec.audit_as_builtin_admin);
+        let auth = auth().with_builtin_admin_id(BUILTIN_ADMIN_ID);
+        let token = auth
+            .issue_grant_token(&spec, auth.grant_generation(&spec.kind))
+            .expect("grant token");
+        let session = auth
+            .authenticate(&token)
+            .await
+            .expect("authenticate")
+            .expect("a live grant session");
+        assert_eq!(
+            auth.audit_actor(&session),
+            crate::audit::AuditActor {
+                username: "admin".to_string(),
+                id: Some(BUILTIN_ADMIN_ID),
+                role: "admin".to_string(),
+                kind: "grant:commissioning".to_string(),
+            }
+        );
     }
 
     #[test]

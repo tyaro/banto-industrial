@@ -958,6 +958,7 @@ impl TagServiceTrait for GrpcService {
                 self.manager.as_ref(),
                 &self.write_audit,
                 &ctx,
+                write_path::ExternalChannel::Grpc,
                 &req.tag,
                 &meta,
             );
@@ -990,7 +991,17 @@ impl TagServiceTrait for GrpcService {
             events: &self.events,
         };
 
-        let outcome = write_path::execute_write(&deps, &ctx, &req.tag, requested, &meta).await;
+        let outcome = write_path::execute_write(
+            &deps,
+            write_path::WritePrincipal::ApiKey {
+                ctx: &ctx,
+                channel: write_path::ExternalChannel::Grpc,
+            },
+            &req.tag,
+            requested,
+            &meta,
+        )
+        .await;
         match outcome.result {
             Ok(ok) => Ok(Response::new(WriteValueResponse {
                 tag: ok.tag,

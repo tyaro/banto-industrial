@@ -13,7 +13,10 @@ use banto_hub_core::{
     hub::CollectorManager,
     write_audit::WriteAuditService,
     write_control::WriteControl,
-    write_path::{execute_write, RequestedValue, WriteDeps, WriteMeta, WriteRejection},
+    write_path::{
+        execute_write, ExternalChannel, RequestedValue, WriteDeps, WriteMeta, WritePrincipal,
+        WriteRejection,
+    },
     write_rate::{WriteRateLimitConfig, WriteRateLimiter},
 };
 
@@ -25,6 +28,14 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{broadcast, mpsc, oneshot, Mutex},
 };
+
+/// 外部の口(REST)の API キーの呼び手。
+fn rest(ctx: &ApiKeyContext) -> WritePrincipal<'_> {
+    WritePrincipal::ApiKey {
+        ctx,
+        channel: ExternalChannel::Rest,
+    }
+}
 
 struct Cleanup {
     manager: Arc<CollectorManager>,
@@ -233,7 +244,7 @@ async fn run(mode: Mode) {
     assert!(matches!(
         execute_write(
             &deps,
-            &ctx,
+            rest(&ctx),
             "line.slow.bit",
             Some(RequestedValue::Bool(true)),
             &WriteMeta::default()
@@ -251,7 +262,7 @@ async fn run(mode: Mode) {
     assert!(matches!(
         execute_write(
             &deps,
-            &ctx,
+            rest(&ctx),
             "line.slow.bit",
             Some(RequestedValue::Bool(true)),
             &WriteMeta::default()
@@ -272,7 +283,7 @@ async fn run(mode: Mode) {
     let write = async {
         execute_write(
             &deps,
-            &ctx,
+            rest(&ctx),
             "line.slow.bit",
             Some(RequestedValue::Bool(true)),
             &meta,
@@ -623,7 +634,7 @@ async fn fc22_hint_run() {
     // 単票: 保持レジスタのビット。
     let single = execute_write(
         &deps,
-        &ctx,
+        rest(&ctx),
         "line.slow.bit",
         Some(RequestedValue::Bool(true)),
         &WriteMeta::default(),
@@ -643,7 +654,7 @@ async fn fc22_hint_run() {
     connected(handle.clone()).await;
     let batch = banto_hub_core::write_path::execute_write_batch(
         &deps,
-        &ctx,
+        rest(&ctx),
         vec![
             ("line.slow.word".into(), Some(RequestedValue::Num(7.0))),
             ("line.slow.bit".into(), Some(RequestedValue::Bool(true))),

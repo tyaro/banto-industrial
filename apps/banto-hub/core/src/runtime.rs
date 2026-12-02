@@ -2612,6 +2612,7 @@ mod tests {
             id: 1,
             name: "k",
             prefix: "pfx",
+            channel: crate::write_audit::ExternalChannel::Rest,
         };
         for i in 0..20 {
             hub.write_audit.record_rejection(

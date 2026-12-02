@@ -17,8 +17,12 @@ import { CSRF_HEADER } from './setup';
 export interface WriteAuditEntry {
 	id: number;
 	ts: string;
-	apiKeyId: number;
-	apiKeyNameSnapshot: string;
+	/** #1280: 書き込みの口（`rest`・`grpc`・`mcp`・`admin_ui`。0113 より前の行は `api`）。 */
+	channel: 'rest' | 'grpc' | 'mcp' | 'admin_ui' | 'api' | string;
+	/** #1280: 管理 UI の書き込み（`channel: 'admin_ui'`）は null。 */
+	apiKeyId: number | null;
+	/** #1280: 管理 UI の書き込みは null。 */
+	apiKeyNameSnapshot: string | null;
 	/** #713: 書込み時点のプレフィックス（古い行は null）。 */
 	apiKeyPrefixSnapshot: string | null;
 	tagId: number;
@@ -39,6 +43,12 @@ export interface WriteAuditEntry {
 	correlationId: string | null;
 	/** #1201: 要求の `on_behalf_of`。呼出側の自己申告で、Hub は確かめていない。 */
 	operatorClaim: string | null;
+	/** #1280: 管理 UI の書き込みの操作者（ログインなしは組み込みの `admin`）。API キーの行は null。 */
+	actorUsername: string | null;
+	/** #1280: 操作者の `users.id`。 */
+	actorId: number | null;
+	/** #1280: 認証の方式（`account`・`grant:commissioning`）。 */
+	actorKind: string | null;
 }
 
 const NETWORK_ERROR_MESSAGE = 'サーバーに接続できません';

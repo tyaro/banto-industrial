@@ -119,7 +119,9 @@ use crate::settings::{HubSettingsExt, MqttSettings, SettingsService, StoreSettin
 use crate::system_info::SystemInfoSampler;
 use crate::write_audit::WriteAuditService;
 use crate::write_control::{WriteControl, WriteControlChange};
-use crate::write_path::{execute_write, execute_write_batch, WriteDeps};
+use crate::write_path::{
+    execute_write, execute_write_batch, ExternalChannel, WriteDeps, WritePrincipal,
+};
 use crate::write_rate::WriteRateLimiter;
 use banto_server::routes::{record_write_as, AuditActor};
 use banto_server::ServerEvent;
@@ -1527,6 +1529,14 @@ async fn tool_get_server_status(state: &McpState, ctx: &ApiKeyContext) -> Value 
 
 // --- 5. write_tag_value ----------------------------------------------------
 
+/// #1280: MCP の書き込みの呼び手(監査の `channel = 'mcp'`)。
+fn mcp_principal(ctx: &ApiKeyContext) -> WritePrincipal<'_> {
+    WritePrincipal::ApiKey {
+        ctx,
+        channel: ExternalChannel::Mcp,
+    }
+}
+
 async fn tool_write_tag_value(
     state: &McpState,
     ctx: &ApiKeyContext,
@@ -1569,6 +1579,7 @@ async fn tool_write_tag_value(
             state.manager.as_ref(),
             &state.write_audit,
             ctx,
+            ExternalChannel::Mcp,
             &tag,
             &meta,
         );
@@ -1596,7 +1607,7 @@ async fn tool_write_tag_value(
     // §3.7・実装指示 「絶対」: ゲート(catalog/writable/enabled/simulation/
     // protocol/write_enabled/rate limit/値変換)は一切再実装せず、REST/gRPC
     // と同じこの1関数へそのまま委譲する。
-    let outcome = execute_write(&deps, ctx, &tag, requested, &meta).await;
+    let outcome = execute_write(&deps, mcp_principal(ctx), &tag, requested, &meta).await;
     match outcome.result {
         Ok(ok) => {
             let mut result = json!({
@@ -1725,6 +1736,7 @@ async fn tool_write_recipe(
             state.manager.as_ref(),
             &state.write_audit,
             ctx,
+            ExternalChannel::Mcp,
             &missing_scope,
         );
         return Ok(tool_error(format!(
@@ -1750,7 +1762,7 @@ async fn tool_write_recipe(
     // §3.7・実装指示「絶対」: ゲート本体(重複タグ検出・事前ゲート
     // all-or-nothing・write_control・レート限・commit)は一切再実装せず、
     // REST の `/api/v1/values/batch` と同じこの1関数へそのまま委譲する。
-    let outcomes = execute_write_batch(&deps, ctx, entries).await;
+    let outcomes = execute_write_batch(&deps, mcp_principal(ctx), entries).await;
     // モデルが「バッチ全体として1件も書けなかったのか、一部成功か」を
     // 一目で判断できるよう、per-entry の配列に加えて成功件数も返す
     // (REST の `BatchWriteValuesResponse` にはこのフィールドは無いが、MCP

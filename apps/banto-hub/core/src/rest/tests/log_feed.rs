@@ -2,7 +2,10 @@
 //! 見せる範囲・認証・続きの位置。
 
 use super::common::*;
-use crate::write_audit::{WriteAuditAction, WriteAuditResult, WriteAuditRow, WriteAuditService};
+use crate::write_audit::{
+    AuditPrincipal, ExternalChannel, WriteAuditAction, WriteAuditResult, WriteAuditRow,
+    WriteAuditService,
+};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
@@ -56,9 +59,7 @@ async fn audit_row(
 
 fn write_row() -> WriteAuditRow {
     WriteAuditRow::new(
-        7,
-        "secret-writer-key",
-        "bh_writer",
+        AuditPrincipal::api_key(ExternalChannel::Rest, 7, "secret-writer-key", "bh_writer"),
         10,
         "line1.temp",
         WriteAuditAction::Write,
@@ -172,6 +173,9 @@ async fn admins_see_all_three_and_viewers_see_connections_only() {
     assert_eq!(write_entry["source"], "write");
     assert_eq!(write_entry["result"], "ok");
     assert_eq!(write_entry["tag_name"], "line1.temp");
+    assert_eq!(write_entry["channel"], "rest");
+    assert_eq!(write_entry["api_key_id"], 7);
+    assert_eq!(write_entry["actor_username"], Value::Null);
     assert!(
         entries(&admin)
             .iter()
@@ -434,6 +438,40 @@ async fn a_settled_write_comes_back_with_the_same_id() {
             .all(|entry| entry["source"] != "write"),
         "{quiet}"
     );
+}
+
+/// #1280: 管理 UI の書き込みの行は、API キーの列が `null` のまま壊れずに届き、
+/// 口と操作者の列を持つ。
+#[tokio::test]
+async fn an_admin_ui_write_comes_with_its_channel_and_actor() {
+    let env = test_env().await;
+    let write_audit = WriteAuditService::new(env.pool.clone());
+    let row = WriteAuditRow::new(
+        AuditPrincipal::AdminUi {
+            username: "admin".to_string(),
+            id: Some(1),
+            kind: "grant:commissioning".to_string(),
+        },
+        10,
+        "line1.temp",
+        WriteAuditAction::Write,
+        WriteAuditResult::Ok,
+    );
+    let id = write_audit.insert_row(&row).await.unwrap();
+
+    let (status, body) = feed(&env, &env.admin_token, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = entries(&body)
+        .iter()
+        .find(|entry| entry["key"] == format!("w:{id}"))
+        .cloned()
+        .unwrap_or_else(|| panic!("w:{id} missing in {body}"));
+    assert_eq!(entry["channel"], "admin_ui");
+    assert_eq!(entry["api_key_id"], Value::Null);
+    assert_eq!(entry["api_key_name"], Value::Null);
+    assert_eq!(entry["actor_username"], "admin");
+    assert_eq!(entry["actor_id"], 1);
+    assert_eq!(entry["actor_kind"], "grant:commissioning");
 }
 
 /// 保留から元の古い時刻のまま後で入った `audit_log` の行も、続きの位置から取る。
