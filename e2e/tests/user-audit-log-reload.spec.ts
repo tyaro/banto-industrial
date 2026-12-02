@@ -53,7 +53,11 @@ async function recordFailedLogin(page: Page): Promise<void> {
 }
 
 async function setActionFilter(page: Page, value: string | null): Promise<void> {
-	await page.getByRole('button', { name: 'アクションの絞り込み' }).click();
+	// v10.0.0（banto#1035）: ボタンの名前は列によらず「絞り込み」。列見出しから辿る。
+	await page
+		.getByRole('columnheader', { name: 'アクション' })
+		.getByRole('button', { name: '絞り込み' })
+		.click();
 	const popover = page.getByRole('dialog', { name: 'アクションの絞り込み' });
 	if (value === null) {
 		await popover.getByRole('button', { name: 'クリア' }).click();
