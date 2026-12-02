@@ -82,7 +82,10 @@ impl fmt::Display for ItemError {
                 write!(f, "書き込み先への反映を確かめられません: {m}")
             }
             ItemError::TargetChanged(m) => {
-                write!(f, "書き込み先の設定が確認したときと違うため送りませんでした: {m}")
+                write!(
+                    f,
+                    "書き込み先の設定が確認したときと違うため送りませんでした: {m}"
+                )
             }
         }
     }
