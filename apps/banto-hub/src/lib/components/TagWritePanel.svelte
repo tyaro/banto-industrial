@@ -11,6 +11,9 @@
 	 * - 結果は §7.2 の表のとおり。現在値は次の受信値で更新され、送った値で上書きしない
 	 *   （このコンポーネントは現在値を props で読むだけ）。`uncertain` は自動で送り直さず、
 	 *   現在値を「書けた」の証拠にしない注意を出す。
+	 * - 収集の停止・書き込みの停止のような一時的な理由で書けないあいだは、数秒おきに書き込み先を
+	 *   読み直し、書けるようになったら欄を出す（状態が変わったときだけ描き直す。確認・送信の間は
+	 *   読み直さない）。恒久的な理由では読み直さない（読み直し中の通信の誤りは次の回へ回す）。
 	 * - 「履歴を見る」は監査画面を開ける管理者にだけ出す（Editor には監査 ID だけ）。
 	 */
 	import { onDestroy, untrack } from 'svelte';
@@ -30,6 +33,8 @@
 		connectionSettingsEntries,
 		fetchWriteTarget,
 		isBitType,
+		isTransientUnwritable,
+		WRITE_TARGET_RECHECK_MS,
 		isStringType,
 		postTagWrite,
 		reasonText,
@@ -80,21 +85,59 @@
 		tagWriteSession.tagId === tagId ? tagWriteSession.outcome : null
 	);
 	let alive = true;
+	let recheckTimer: ReturnType<typeof setTimeout> | undefined;
+	function stopRecheck(): void {
+		if (recheckTimer !== undefined) clearTimeout(recheckTimer);
+		recheckTimer = undefined;
+	}
 	onDestroy(() => {
 		alive = false;
+		stopRecheck();
 	});
 
 	/** タグを切り替えた・再読み込みしたときの古い応答を捨てる世代。 */
 	let generation = 0;
 
+	/** 一時的な理由で書けないあいだ、一定間隔で（setTimeout の連鎖で）書き込み先を読み直す。 */
+	function scheduleRecheck(gen: number): void {
+		stopRecheck();
+		if (!alive || gen !== generation || !isTransientUnwritable(target)) return;
+		recheckTimer = setTimeout(() => void recheck(gen), WRITE_TARGET_RECHECK_MS);
+	}
+
+	async function recheck(gen: number): Promise<void> {
+		recheckTimer = undefined;
+		if (!alive || gen !== generation) return;
+		// 確認・送信の最中は読み直さない（確認は開くときに自分で読み直す）。
+		if (confirmOpen || opening || sending) {
+			scheduleRecheck(gen);
+			return;
+		}
+		const result = await fetchWriteTarget(tagId);
+		if (!alive || gen !== generation) return;
+		// 通信の誤り（`network`・`error`）では欄を変えずに次の回へ回す（一時的な切断で読み直しが
+		// 止まり、案内が残ったままになるのを防ぐ）。権限なし・存在なしでは読み直しを止める。
+		if (result.kind !== 'ok') {
+			if (result.reason === 'network' || result.reason === 'error') scheduleRecheck(gen);
+			return;
+		}
+		// 変わったときだけ描き直す（入力中の値は触らない）。
+		if (target?.writable !== result.target.writable || target?.reason !== result.target.reason) {
+			target = result.target;
+		}
+		scheduleRecheck(gen);
+	}
+
 	async function load(): Promise<void> {
 		const gen = ++generation;
+		stopRecheck();
 		loadState = 'loading';
 		const result = await fetchWriteTarget(tagId);
 		if (gen !== generation) return;
 		if (result.kind === 'ok') {
 			target = result.target;
 			loadState = 'ready';
+			scheduleRecheck(gen);
 		} else {
 			target = null;
 			loadError = result.message;

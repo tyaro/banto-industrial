@@ -21,6 +21,7 @@ import {
 	channelLabel,
 	checkNumberInput,
 	checkStringLength,
+	isTransientUnwritable,
 	encodedByteLength,
 	classifyWriteResponse,
 	connectionSettingsEntries,
@@ -382,5 +383,23 @@ describe('fetchWriteTarget の本文の読み取り失敗', () => {
 			}))
 		);
 		expect(await fetchWriteTarget(1)).toMatchObject({ kind: 'error', reason: 'network' });
+	});
+});
+
+describe('isTransientUnwritable', () => {
+	const base = { writable: false } as AdminWriteTarget;
+	it('待てば書けるようになる理由だけ当たる', () => {
+		for (const reason of ['collection_not_running', 'writes_disabled', 'settings_not_applied']) {
+			expect(isTransientUnwritable({ ...base, reason })).toBe(true);
+		}
+	});
+	it('恒久的な理由・書けるもの・null は当たらない', () => {
+		for (const reason of ['not_writable', 'computed_tag', 'db_tag', 'tag_disabled', undefined]) {
+			expect(isTransientUnwritable({ ...base, reason })).toBe(false);
+		}
+		expect(isTransientUnwritable({ ...base, writable: true, reason: 'writes_disabled' })).toBe(
+			false
+		);
+		expect(isTransientUnwritable(null)).toBe(false);
 	});
 });
