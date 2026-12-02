@@ -1,7 +1,7 @@
 # Hub の管理画面からの手動書き込みの設計（#1280・段階 2）
 
 作成日: 2026-12-02
-状態: **設計（オーナー判断待ち）**。§8 の判断を受けてから実装する。
+状態: **設計確定（2026-12-02）**。§8 の Q1〜Q8 はオーナーが推奨どおりに決めた（2026-12-02）。PR #1378 のレビューの P2（確認した書き込み先との照合、§4.3）・P3（`uncertain` の注意、§7.2）を反映した。実装はまだ。
 
 関連する決定・仕様:
 
@@ -80,8 +80,9 @@ REST:
 
 `POST /api/tags/{id}/write`（管理 UI 用。セッションだけを受ける）
 
-- 本文: `{ "v": <値>, "correlationId"?: string }`
+- 本文: `{ "v": <値>, "expectedTarget": string, "correlationId"?: string }`
   - `v` の形は `POST /api/v1/values/{tag}` と同じ。
+  - `expectedTarget` は、確認画面で見せた書き込み先の識別子（§4.3）。必須。
   - `on_behalf_of` は受けない。操作者は認証されたセッションそのもので、自己申告の欄は要らない。
 - 認可:
   - `require_session` と `require_editor`。Editor・Admin が書ける。
@@ -91,6 +92,21 @@ REST:
 - 失敗の応答: エラーコードと HTTP の状態は `POST /api/v1/values/{tag}` と同じ表を使う（§3）。監査の行ができた後の失敗には `auditId` を付ける。
 
 外部の口 `POST /api/v1/values/{tag}` は変えない（セッションのトークンは今までどおり 403）。
+
+### 4.3 確認した書き込み先と送る先を一致させる（PR #1378 のレビュー P2）
+
+画面は確認のモーダルで接続先・番地・送り先（実機かシミュレータか）を見せるが、確認してから「書き込む」を押すまでの間に、同じタグ ID の接続・番地・型・模擬の設定が変わることがある。今の設定で正しく解決できても、確認した先へ送るとは限らない。そこで書き込み先を識別子で束ね、送る前にサーバーで照合する。
+
+- `GET /api/tags/{id}/write-target`（管理 UI 用、セッションだけ、`require_editor`）。返すもの:
+  - `writable`（書けないなら `reason`。§7.1 の理由と同じ語）。
+  - 画面に見せる書き込み先: 接続の名前・プロトコル・ホスト・番地・型・スケーリング・送り先（`plc` / `simulator`）。
+  - `target`: 上の書き込み先を束ねた不透明な識別子。サーバーが `resolve_write_target` の結果（接続の ID・プロトコル・ホスト・ポート・番地・値の型・スケーリング・送り先の種類）から作るハッシュで、画面は中を見ない。
+- 確認のモーダルは、開くときにこれを読む。モーダルが見せる書き込み先は、この応答から描く（一覧の行の古い値は使わない）。
+- `POST /api/tags/{id}/write` は、`execute_write` が実際に送るのに使う解決の結果から同じ識別子を作り、`expectedTarget` と照合する。
+  - 違えば送らない。409 `write_target_changed` を返し、`rejected` の監査の行を残す（理由 `write_target_changed`）。
+  - 画面は「確認の後で書き込み先が変わりました」と出し、モーダルを読み直して確認からやり直させる。
+- 照合は、送るのに使う解決の結果そのものに対して行う（別に解決し直した結果と比べない）。解決から送るまでの間の設定の変更は、今の外部の口と同じ扱い。
+- 識別子は書き込み先だけから作る。現在値・品質・`write_enabled`・収集の状態は入れない（これらは送る直前の関門で見る）。
 
 ### 4.2 `execute_write` の呼び手の形
 
@@ -124,7 +140,7 @@ pub enum ExternalChannel { Rest, Grpc, Mcp }
 
 - CHECK: `(channel = 'admin_ui') = (api_key_id IS NULL)`。さらに `channel = 'admin_ui'` なら `actor_username` と `actor_kind` が NOT NULL。
 - `api_key_name_snapshot` は NOT NULL を外す（管理 UI の行には無い）。
-- 既存の行の `channel` は、REST・gRPC・MCP を区別できない。そのため、新しい値 `api`（0113 より前の API キーの書き込み）を入れる。**§8 の Q4**。
+- 既存の行の `channel` は、REST・gRPC・MCP を区別できない。そのため、新しい値 `api`（0113 より前の API キーの書き込み）を入れる。§8 の Q4（`api` を入れて残すと決定）。
 - 一覧の API（`POST /api/write-audit/list`）と下のログのパネル（`GET /api/log-feed`）は、新しい列を返す。
   - 監査画面には「口」と「操作者」の列を足す。
   - ログのパネルの書き込みの行は、管理 UI の書き込みなら操作者の名前を出す。
@@ -133,7 +149,7 @@ pub enum ExternalChannel { Rest, Grpc, Mcp }
 
 Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true` を立てる。すると banto の `AuditActor::attribute` が、grant の操作を組み込みの `admin`（`actor_id` は組み込みの行の ID）として残す。認証の方式は `actor_kind = 'grant:commissioning'` のまま残るので、ログインした `admin`（`account`）と区別できる。
 
-- これは手動書き込みだけでなく、**banto の `audit_log` に残る grant の操作全部**（タグの編集など）の操作者を `commissioning` から `admin` に変える。**§8 の Q1**。
+- これは手動書き込みだけでなく、**banto の `audit_log` に残る grant の操作全部**（タグの編集など）の操作者を `commissioning` から `admin` に変える。§8 の Q1（立てると決定）。
 - 手動書き込みの行の `actor_*` は、要求に載った `AuditActor` をそのまま写す。
 
 ## 6. レート制限
@@ -145,7 +161,7 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
 - `AdminUi` の書き込み: `suppressed_rate_limited` の行を残して 429 `rate_limited` を返す。止める API キーが無いので、`api_keys.trip` は呼ばない。画面は「1 分あたりの上限に達した」と示し、次の書き込みはしばらく待つよう案内する。
 - `rate_limit_tripped` の行は、API キーを止めたときだけ残す（今と同じ）。
 
-人の書き込みで数が埋まった後に API キーの書き込みが来ると、その API キーが止まることがある。数を共有する以上、避けられない。**§8 の Q3**。
+人の書き込みで数が埋まった後に API キーの書き込みが来ると、その API キーが止まることがある。数を共有する以上、避けられない。§8 の Q3（数えると決定）。
 
 ## 7. 画面
 
@@ -179,18 +195,26 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
 | `ok`                                     | 「書き込みました」。現在値は次の受信値で更新する（送った値で上書きしない） |
 | `rejected` 系（404・403・409・422 など） | 理由を示す。何も送っていない                                               |
 | `failed`（502 `write_failed`）           | 「書き込めませんでした」。機器に効いていない                               |
-| `uncertain`（502 `write_uncertain`）     | 「書けたか分かりません」。自動で送り直さない。現在値で確かめるよう案内する |
+| `uncertain`（502 `write_uncertain`）     | 「書けたか分かりません」。自動で送り直さない。下の注意を出す               |
 | 429・503                                 | 上限・書き込みの停止・収集の停止を示す                                     |
+
+`uncertain` の注意（PR #1378 のレビュー P3）:
+
+- 現在値は書き込みの結果ではない。次に読めた値が送った値と同じでも、前から同じ値だった場合などがあり、この要求が効いた証拠にはならない。画面は現在値を「書けた」の判定に使わず、そう書かない。
+- 結果は、設備側の応答や状態を運用の手順で確かめる。確かめるまでは、同じ書き込みを画面からやり直さない。
+- 画面はこの注意を結果の欄に出す。監査の行は `uncertain` のまま残る（後から書き換えない）。
 
 - 監査の行がある結果には、監査の ID と「履歴を見る」（そのタグで絞った `/write-audit?tagId=<id>`）を添える。
 - `/write-audit` は URL の `tagId` を読んで絞り込む（一覧の API は `tagId` で絞れる）。
-- 監査画面は管理者だけが開ける（`+page.ts` が他の役割を `/status` へ送る）ので、「履歴を見る」は管理者にだけ出す。Editor には監査の ID だけを示す（**§8 の Q8**）。
+- 監査画面は管理者だけが開ける（`+page.ts` が他の役割を `/status` へ送る）ので、「履歴を見る」は管理者にだけ出す。Editor には監査の ID だけを示す（§8 の Q8（出さないと決定））。
 
 ### 7.3 デモ（GitHub Pages）
 
-デモの模擬に `POST /api/tags/{id}/write` を足す。値を内蔵の模擬の現在値に反映し、`ok` を返す。demo-pages の E2E が、画面の読む API の足し忘れで落ちないようにする。
+デモの模擬に `GET /api/tags/{id}/write-target` と `POST /api/tags/{id}/write` を足す。値を内蔵の模擬の現在値に反映し、`ok` を返す。demo-pages の E2E が、画面の読む API の足し忘れで落ちないようにする。
 
-## 8. オーナーに決めてほしいこと
+## 8. オーナーの判断（2026-12-02 決定）
+
+**2026-12-02 オーナー決定: Q1〜Q8 はすべて推奨どおり。** 下の表の「推奨」の列がそのまま決定。
 
 | #   | 問い                                                                                                                                              | 推奨                                                                                |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -207,7 +231,7 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
 
 1. **PR1（サーバー）**
    - migration 0113（`channel`・`actor_*`、表の作り直し）と `WritePrincipal`。
-   - `POST /api/tags/{id}/write`。
+   - `POST /api/tags/{id}/write` と `GET /api/tags/{id}/write-target`（§4.3 の識別子と照合）。
    - grant の `audit_as_builtin_admin`。
    - 監査の一覧と log-feed の新しい列。
    - `routes.txt` のスナップショットの更新。
@@ -218,11 +242,13 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
      - grant の行は `admin`・`grant:commissioning`、ログインの行は `account`。
      - レート制限で API キーを止めない。
      - `uncertain` で送り直さない。
+     - 識別子を読んだ後で、模擬の接続の番地・送り先（模擬の割り付け）を変えると、409 `write_target_changed` になり、どちらにも送らない（実機ではなく模擬で確かめる）。
 2. **PR2（画面）**
    - 右ペインの「値を書き込む」と確認のモーダル、結果の表示。
    - `/write-audit?tagId=`。
    - デモの模擬。
-   - E2E: 内蔵シミュレータのタグに書いて `ok` と監査の行を見る。書き込み不可のタグには欄が出ない。
+   - E2E: 内蔵シミュレータのタグに書いて `ok` と監査の行を見る。書き込み不可のタグには欄が出ない。確認のモーダルを開いたまま、別の操作でそのタグの番地を変えると、送らずに確認のやり直しになる。
+   - `uncertain` の注意が出ること（vitest、応答を模擬して）。
 3. **PR3（文書）**
    - 改善案・タグサーバー設計 §6（口に「管理 UI」を足す）・MCP リファレンスの推奨の文言の確認。
    - 本書の状態を「実装済み」に。
