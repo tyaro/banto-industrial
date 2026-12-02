@@ -19,6 +19,7 @@ import type { CommissioningStatus } from '#lib/banto/commissioning.js';
 import type { RawStatusResponse } from '#lib/banto/hubStatus.js';
 import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
 import type { PendingChange } from '#lib/banto/pendingChangesAdmin.js';
+import type { AdminWriteTarget } from '#lib/banto/tagWrite.js';
 import type {
 	CollectionGroupInput,
 	ParseAddressItem,
@@ -160,6 +161,53 @@ function listTags(tags: Tag[], params: ListParams): ListResult<Tag> {
 		rows = rows.slice(params.pagination.offset, params.pagination.offset + params.pagination.limit);
 	}
 	return { rows, totalCount };
+}
+
+/** 模擬の監査 ID（書き込みのたびに進める）。 */
+let demoAuditId = 0;
+
+/** `GET /api/tags/{id}/write-target` の模擬。 */
+function writeTargetOf(registry: HubRegistry, tagId: number): AdminWriteTarget {
+	const tag = registry.tag(tagId);
+	if (!tag) throw new DemoNotFoundError('tags', tagId);
+	const group = registry.group(tag.collectionGroupId);
+	const connection = group ? registry.connection(group.plcConnectionId) : undefined;
+	const base = {
+		tagId,
+		tag: registry.externalName(tag) ?? tag.name,
+		address: tag.address,
+		dataType: tag.dataType,
+		tagKind: tag.tagKind,
+		scaling:
+			tag.rawLo !== null && tag.rawHi !== null && tag.engLo !== null && tag.engHi !== null
+				? { rawLo: tag.rawLo, rawHi: tag.rawHi, engLo: tag.engLo, engHi: tag.engHi }
+				: null,
+		stringLength: tag.stringLength,
+		stringEncoding: tag.stringEncoding,
+		unit: tag.unit,
+		destination: connection
+			? connection.simulation
+				? ('simulator' as const)
+				: ('plc' as const)
+			: null,
+		connection: connection
+			? {
+					id: connection.id,
+					name: connection.name,
+					protocol: connection.protocol,
+					host: typeof connection.settings.host === 'string' ? connection.settings.host : null,
+					port: typeof connection.settings.port === 'number' ? connection.settings.port : null,
+					settings: connection.settings
+				}
+			: null
+	};
+	const reason = !tag.writable ? 'not_writable' : !tag.enabled ? 'tag_disabled' : undefined;
+	if (reason) return { ...base, writable: false, reason, target: '' };
+	return {
+		...base,
+		writable: true,
+		target: `demo:${tag.id}:${tag.revision}:${tag.address}:${tag.dataType}:${connection?.id ?? 0}`
+	};
 }
 
 export function createHubRoutes(registry: HubRegistry = new HubRegistry()): DemoHttpRoute[] {
@@ -314,6 +362,32 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 			handle: guarded(async (req) => {
 				const body = await req.json<{ ids: number[] }>();
 				return json(registry.deleteTagsBatch(body.ids));
+			})
+		},
+		{
+			// 管理画面からの手動書き込み（#1280、設計 hub-manual-write-design.md §7.3）。
+			// 書ける条件はタグの `writable` と有効だけ。接続の模擬（simulation）は送り先を
+			// 「シミュレータ」にする。`target` は設定から作る印（照合の食い違いは `expectedTarget` の不一致で返す）。
+			method: 'GET',
+			path: '/api/tags/:id/write-target',
+			handle: guarded((req) => json(writeTargetOf(registry, idOf(req))))
+		},
+		{
+			method: 'POST',
+			path: '/api/tags/:id/write',
+			handle: guarded(async (req) => {
+				const id = idOf(req);
+				const view = writeTargetOf(registry, id);
+				const body = await req.json<{ v: unknown; expectedTarget: string }>();
+				if (!view.writable) {
+					return json({ error: view.reason ?? 'not_writable', tagId: id }, { status: 403 });
+				}
+				if (body.expectedTarget !== view.target) {
+					return json({ error: 'write_target_changed', tagId: id }, { status: 409 });
+				}
+				if (typeof body.v === 'boolean') registry.writtenValues.set(id, body.v ? 1 : 0);
+				else if (typeof body.v === 'number') registry.writtenValues.set(id, body.v);
+				return json({ tagId: id, tag: view.tag, result: 'ok', auditId: ++demoAuditId });
 			})
 		},
 		{

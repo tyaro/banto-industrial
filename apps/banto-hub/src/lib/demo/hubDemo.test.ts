@@ -419,3 +419,49 @@ describe('HubRegistry.offsetAddress（模擬のアドレス移動）', () => {
 		});
 	});
 });
+
+describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
+	const call = async (
+		routes: ReturnType<typeof createHubRoutes>,
+		method: 'GET' | 'POST',
+		path: string,
+		body?: unknown
+	) => {
+		const pattern = path.replace(/\/\d+\//, '/:id/');
+		const route = routes.find((r) => r.method === method && r.path === pattern)!;
+		expect(route).toBeDefined();
+		return route.handle({
+			method,
+			url: new URL(`http://demo.test${path}`),
+			params: { id: path.split('/')[3] },
+			headers: new Headers(),
+			signal: new AbortController().signal,
+			text: async () => '',
+			json: async () => body as never
+		});
+	};
+
+	it('書き込み不可のタグは理由を返し、書き込めるタグは ok で現在値に反映する', async () => {
+		const registry = new HubRegistry();
+		const routes = createHubRoutes(registry);
+		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
+		const closed = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
+		expect(closed).toMatchObject({ writable: false, reason: 'not_writable', target: '' });
+
+		tag.writable = true;
+		const view = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
+		expect(view).toMatchObject({ writable: true, destination: 'simulator' });
+		const stale = await call(routes, 'POST', `/api/tags/${tag.id}/write`, {
+			v: 42,
+			expectedTarget: 'old'
+		});
+		expect(stale.status).toBe(409);
+		const ok = await call(routes, 'POST', `/api/tags/${tag.id}/write`, {
+			v: 42,
+			expectedTarget: view.target
+		});
+		expect(ok.status).toBe(200);
+		expect(await ok.json()).toMatchObject({ result: 'ok', tagId: tag.id });
+		expect(registry.writtenValues.get(tag.id)).toBe(42);
+	});
+});
