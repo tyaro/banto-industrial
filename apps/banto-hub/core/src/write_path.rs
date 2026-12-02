@@ -862,8 +862,9 @@ impl WriteSet {
     /// catalog の項目と、書き込みに効く点で揃っているか(PR #1381 のレビュー P2)。
     /// catalog に設定の世代(タグの `revision`)は無いので、関門 1〜4 と送り先が catalog から
     /// 読む欄を一つずつ比べる: 接続・グループ・タグの ID、書込可否、実効の有効、番地、型、
-    /// タグの種類、接続の模擬。どれかが違えば、DB の commit の後で catalog への反映を
-    /// 待っている間(またはその逆)なので、確認も送信も止める。
+    /// タグの種類、接続の模擬、タグの名前(PR #1381 のレビュー P3: 改名の反映待ちに旧名で
+    /// 表示・新名で照合にならないように)。どれかが違えば、DB の commit の後で catalog への
+    /// 反映を待っている間(またはその逆)なので、確認も送信も止める。
     fn matches_catalog(&self, entry: &crate::hub::TagEntry) -> bool {
         entry.ids == (self.owner.id, self.group.id, self.tag_row.id)
             && entry.writable == self.tag_row.writable
@@ -872,6 +873,7 @@ impl WriteSet {
             && entry.data_type == self.tag_row.data_type
             && entry.tag_kind == self.tag_row.tag_kind
             && entry.simulation == self.owner.simulation
+            && entry.name == self.tag_row.name
     }
 
     /// DB の一組で見た関門(タグそのもの → プロトコル)。書けなければ理由の語(§7.1、GET の

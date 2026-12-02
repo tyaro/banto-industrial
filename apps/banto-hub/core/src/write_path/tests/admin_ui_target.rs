@@ -696,6 +696,39 @@ async fn a_db_change_not_yet_in_the_catalog_refuses_the_check_and_the_write() {
     assert_eq!(shown.reason, Some("not_writable"));
 }
 
+/// PR #1381 のレビュー P3: DB でタグを改名したが catalog へはまだ反映していない間 →
+/// GET は書けない(`settings_not_applied`)、前に取った識別子の POST は 409・送らない。
+/// 反映した後は書けて、新しい名前の識別子が返る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_not_yet_in_the_catalog_refuses_the_check_and_the_write() {
+    let env = env().await;
+    let target = env.target(env.tag_id).await;
+    env.sql(&format!(
+        "UPDATE tags SET name = 'renamed_tag' WHERE id = {}",
+        env.tag_id
+    ))
+    .await;
+
+    let shown = admin_write_target(&env.deps(), env.tag_id).await.unwrap();
+    assert!(!shown.writable);
+    assert_eq!(shown.reason, Some("settings_not_applied"));
+    assert_eq!(shown.target, "");
+
+    let outcome = admin_write(&env, env.tag_id, &target, RequestedValue::Num(50.0), "p3-w").await;
+    assert!(
+        matches!(outcome.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(env.seen(), vec![], "nothing reached any device");
+
+    env.commit().await;
+    let shown = admin_write_target(&env.deps(), env.tag_id).await.unwrap();
+    assert!(shown.writable, "{:?}", shown.reason);
+    assert_ne!(shown.target, target, "the identifier includes the name");
+    assert_eq!(shown.target, env.target(env.tag_id).await);
+}
+
 /// PR #1381 のレビュー P2: DB でタグを別の接続のグループへ移したが、catalog は古いまま
 /// → GET は書けない、前に取った識別子の POST は 409、どちらの接続にも送らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
