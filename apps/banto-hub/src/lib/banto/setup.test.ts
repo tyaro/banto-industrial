@@ -3,7 +3,8 @@
  * §3.1・§3.2）の確認:
  *
  * - `VITE_BANTO_DEMO=1` のビルドは、模擬（`#lib/demo/`）を入れ終えてから通常の provider を
- *   作る。トークンはデモ専用のキーで、loopback の掃除（`purgeLoopbackRememberedToken`）は呼ばない。
+ *   作る。トークンはメモリだけ（`storage: 'memory'`、banto#838）で、模擬の login で得てから
+ *   `initBanto` へ進む。loopback の掃除（`purgeLoopbackRememberedToken`）は呼ばない。
  * - 模擬の初期化が失敗したら、通常の provider を作らずに reject する。
  * - フラグの無いビルドは今までどおり（掃除の後に既定のキーで作る。模擬は読み込まない）。
  *
@@ -19,6 +20,7 @@ const core = vi.hoisted(() => ({
 }));
 const purge = vi.hoisted(() => ({ purgeLoopbackRememberedToken: vi.fn() }));
 const demo = vi.hoisted(() => ({ startDemo: vi.fn() }));
+const signIn = vi.hoisted(() => vi.fn());
 
 vi.mock('@banto/admin-core', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@banto/admin-core')>()),
@@ -28,8 +30,6 @@ vi.mock('@banto/admin-core', async (importOriginal) => ({
 }));
 vi.mock('./loopbackTokenPurge', () => purge);
 vi.mock('#lib/demo/index.js', () => demo);
-
-const DEMO_KEY = 'banto-industrial.demo.hub.token';
 
 async function loadSetup() {
 	const setup = await import('./setup');
@@ -44,6 +44,7 @@ beforeEach(() => {
 	core.connectEvents.mockReset();
 	core.createHttpAuthProvider.mockReset();
 	core.createHttpAuthProvider.mockImplementation(() => ({ getToken: () => null }));
+	signIn.mockReset();
 	purge.purgeLoopbackRememberedToken.mockReset();
 	purge.purgeLoopbackRememberedToken.mockResolvedValue(undefined);
 	demo.startDemo.mockReset();
@@ -54,24 +55,29 @@ afterEach(() => {
 });
 
 describe('bantoReady: デモのビルド', () => {
-	it('模擬を入れ終えてから、デモ専用のキーで通常の provider を作る（掃除はしない）', async () => {
+	it('模擬を入れ終えてから、メモリだけの provider を作って login し、initBanto へ進む（掃除はしない）', async () => {
 		vi.stubEnv('VITE_BANTO_DEMO', '1');
 		const order: string[] = [];
+		const auth = { getToken: () => null };
 		demo.startDemo.mockImplementation(async () => {
 			order.push('startDemo');
-			return { tokenStorageKey: DEMO_KEY };
+			return { signIn };
+		});
+		signIn.mockImplementation(async () => {
+			order.push('login');
 		});
 		core.createHttpAuthProvider.mockImplementation(() => {
 			order.push('createHttpAuthProvider');
-			return { getToken: () => null };
+			return auth;
 		});
 		core.initBanto.mockImplementation(() => order.push('initBanto'));
 
 		const setup = await loadSetup();
 		await setup.bantoReady;
 
-		expect(order).toEqual(['startDemo', 'createHttpAuthProvider', 'initBanto']);
-		expect(core.createHttpAuthProvider).toHaveBeenCalledWith({ storageKey: DEMO_KEY });
+		expect(order).toEqual(['startDemo', 'createHttpAuthProvider', 'login', 'initBanto']);
+		expect(core.createHttpAuthProvider).toHaveBeenCalledWith({ storage: 'memory' });
+		expect(signIn).toHaveBeenCalledWith(auth);
 		expect(core.connectEvents).toHaveBeenCalledTimes(1);
 		expect(purge.purgeLoopbackRememberedToken).not.toHaveBeenCalled();
 	});
@@ -87,6 +93,20 @@ describe('bantoReady: デモのビルド', () => {
 		expect(core.initBanto).not.toHaveBeenCalled();
 		expect(core.connectEvents).not.toHaveBeenCalled();
 		expect(purge.purgeLoopbackRememberedToken).not.toHaveBeenCalled();
+	});
+});
+
+describe('bantoReady: デモのログインの失敗', () => {
+	it('login が失敗したら、initBanto・connectEvents に進まずに reject', async () => {
+		vi.stubEnv('VITE_BANTO_DEMO', '1');
+		demo.startDemo.mockResolvedValue({ signIn });
+		signIn.mockRejectedValue(new Error('demo login failed'));
+
+		const setup = await loadSetup();
+		await expect(setup.bantoReady).rejects.toThrow('demo login failed');
+
+		expect(core.initBanto).not.toHaveBeenCalled();
+		expect(core.connectEvents).not.toHaveBeenCalled();
 	});
 });
 

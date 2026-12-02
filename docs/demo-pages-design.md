@@ -1,7 +1,7 @@
 # ブラウザで触れるデモ（GitHub Pages）の設計
 
 作成日: 2026-11-22
-状態: **実装中**（2026-11-23、§6 の 6 = README から入口への案内（#1315）と初回の配信（2026-11-23、`ref=main`）。配信した画面で見つけた Hub の `/api/log-feed` の 501 を #1316 で直して配信し直し、README を公開済みの表記にした（本 PR）。§6 の 2 を 2a・2b に分けた。2a = 共通パッケージ `packages/demo-backend`・両アプリのデモ用の起動とログイン無し・対象のルートごとの静的な入口・静的な配信の上の E2E（#1308 でマージ済み）。2b-1 = `deploy-demo.yml`・普段の CI の `e2e-demo-pages` ジョブ・implementation-checklist の 1 行（#1309 でマージ済み）。2b-2 = 公開の関門（メニューを対象だけに・対象外の案内・「デモを最初から」・`public-gate.spec.ts`。#1310 でマージ済み）。§6 の 3 = Hub の `/tags` の中身（登録・編集・削除と WebSocket の値。#1311 でマージ済み）。§6 の 4 を 4a・4b に分けた。4a = ChronoGazer の旧 demo モードを消す（#1312）。4b = ChronoGazer の `/tags` の模擬（#1313 でマージ済み）。§6 の 5 = ChronoGazer の `/monitor` の履歴の模擬（#1314 でマージ済み））。2026-11-22 オーナー決定（目的・範囲・配信の契機・ログイン無し）を記録し、作りの案を置いた。同日、オーナーのレビュー（#1301）で、直に開く・読み直すことの保証（§3.5）と、本物の API に出ないことの制約（§3.1・§3.2）を足した。実装は §6 の順に小さな PR で進める。
+状態: **実装中**（2026-12-03、デモのトークンの置き方を banto v10.2.0 の `storage: 'memory'` ＋模擬の `POST /api/auth/login` に置き換えた（回り道の専用キーを廃止）。以前: 2026-11-23、§6 の 6 = README から入口への案内（#1315）と初回の配信（2026-11-23、`ref=main`）。配信した画面で見つけた Hub の `/api/log-feed` の 501 を #1316 で直して配信し直し、README を公開済みの表記にした（本 PR）。§6 の 2 を 2a・2b に分けた。2a = 共通パッケージ `packages/demo-backend`・両アプリのデモ用の起動とログイン無し・対象のルートごとの静的な入口・静的な配信の上の E2E（#1308 でマージ済み）。2b-1 = `deploy-demo.yml`・普段の CI の `e2e-demo-pages` ジョブ・implementation-checklist の 1 行（#1309 でマージ済み）。2b-2 = 公開の関門（メニューを対象だけに・対象外の案内・「デモを最初から」・`public-gate.spec.ts`。#1310 でマージ済み）。§6 の 3 = Hub の `/tags` の中身（登録・編集・削除と WebSocket の値。#1311 でマージ済み）。§6 の 4 を 4a・4b に分けた。4a = ChronoGazer の旧 demo モードを消す（#1312）。4b = ChronoGazer の `/tags` の模擬（#1313 でマージ済み）。§6 の 5 = ChronoGazer の `/monitor` の履歴の模擬（#1314 でマージ済み））。2026-11-22 オーナー決定（目的・範囲・配信の契機・ログイン無し）を記録し、作りの案を置いた。同日、オーナーのレビュー（#1301）で、直に開く・読み直すことの保証（§3.5）と、本物の API に出ないことの制約（§3.1・§3.2）を足した。実装は §6 の順に小さな PR で進める。
 
 関連: banto の `deploy-demo.yml`（admin-template を InMemory で配信）、temp-scada の `pages.yml`・`docs/guides/demo-pages.md`（模擬値の画面を配信）。
 
@@ -51,7 +51,7 @@ banto・temp-scada と同じく、インストールせずにブラウザで画�
 - ChronoGazer の今の demo（InMemory・admin/admin のログイン・全部断る）は、この作りで置き換えて消す（互換は考えない）。
 - **模擬の利用者・認証はメモリだけに持つ**（2026-11-22 オーナーのレビュー）。Pages は `tyaro.github.io` のオリジンを banto・temp-scada のデモと共有するので、ほかのデモの設定やセッションを拾わない・残さない。
   - 模擬はトークンの中身で何も判断しない（どのトークンでも admin、トークンが無くても admin）。
-  - `@banto/admin-core` の `createHttpAuthProvider` は、トークンを必ず localStorage・sessionStorage に書く（選べるのはキーの名前 `storageKey` だけ）。メモリに持つ口を banto に提案した（[tyaro/banto#838](https://github.com/tyaro/banto/issues/838)、v8 の作業に合わせる）。入るまでは、デモ専用のキー（例 `banto-industrial.demo.hub.token`）を使い、起動のたびに消してから始める。既定のキー `banto.auth.token` は読みも書きもしない。
+  - banto v10.2.0 で入った `createHttpAuthProvider({ storage: 'memory' })`（[tyaro/banto#838](https://github.com/tyaro/banto/issues/838)）を使い、トークンはメモリだけに持つ（storage には書かない。既定のキー `banto.auth.token` も読み書きしない）。メモリには初期のトークンを入れる口が無いので、provider を作った直後・`initBanto` の前に、模擬の `POST /api/auth/login`（固定のトークンを返す）でログインする（`startDemo()` が返す `signIn`、2026-12-03）。ログイン画面や試運転の表示は出さない。ログインが失敗したら、模擬の初期化の失敗と同じく `bantoReady` が reject する。
   - テーマなどの保存が要るなら、デモ専用の接頭辞のキーにする（今の範囲では保存しない。§3.3）。
   - **実装の決定（2026-11-23）**: デモのビルドでは `localStorage`・`sessionStorage` の両方をタブの中のメモリの `Storage` に差し替える（`packages/demo-backend` の `installDemoStorage()`、各アプリの `src/hooks.client.ts` の最上位で、アプリのモジュールの読み込みより前に）。テーマ・ドックの配置・見張りの一覧・トークンなど既存の画面のコードが既定のキーで書いても、オリジンの本物の storage には何も残らず、ほかのデモの値も拾わない。`app.html` の FOUC 対策は JS の前に本物の `banto.theme`・`banto.preset` を**読むだけ**（書かない）なので、そのままにしている。
 
