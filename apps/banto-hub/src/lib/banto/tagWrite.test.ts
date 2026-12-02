@@ -20,6 +20,8 @@ import {
 	changedTargetFields,
 	channelLabel,
 	checkNumberInput,
+	checkStringLength,
+	encodedByteLength,
 	classifyWriteResponse,
 	connectionSettingsEntries,
 	destinationText,
@@ -346,5 +348,39 @@ describe('connectionSettingsEntries / changedTargetFields', () => {
 			}
 		});
 		expect(changedTargetFields(base(), b)).toEqual(['ホスト', 'unit_id', '番地', '送り先']);
+	});
+});
+
+describe('文字列の長さ（バイト）', () => {
+	it('UTF-8・ASCII だけ数え、ほかの符号化は null', () => {
+		expect(encodedByteLength('あa', 'utf8')).toBe(4);
+		expect(encodedByteLength('abc', 'ascii')).toBe(3);
+		expect(encodedByteLength('あ', 'shift_jis')).toBeNull();
+	});
+
+	it('stringLength はワード数なので上限は 2 倍のバイト', () => {
+		expect(checkStringLength('abcd', 2, 'utf8')).toBe('');
+		expect(checkStringLength('abcde', 2, 'utf8')).toContain('最大 4 バイト');
+		expect(checkStringLength('あい', 2, 'utf8')).toContain('6 バイト');
+		expect(checkStringLength('あいうえお', 2, 'shift_jis')).toBe('');
+		expect(checkStringLength('abcdefgh', null, 'utf8')).toBe('');
+	});
+});
+
+describe('fetchWriteTarget の本文の読み取り失敗', () => {
+	afterEach(() => vi.unstubAllGlobals());
+	it('200 でも json() が失敗したら network の誤りにする', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => ({
+				ok: true,
+				status: 200,
+				statusText: 'OK',
+				json: async () => {
+					throw new SyntaxError('truncated');
+				}
+			}))
+		);
+		expect(await fetchWriteTarget(1)).toMatchObject({ kind: 'error', reason: 'network' });
 	});
 });

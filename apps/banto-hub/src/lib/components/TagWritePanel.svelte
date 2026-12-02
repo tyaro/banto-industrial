@@ -29,6 +29,7 @@
 		destinationText,
 		scalingText,
 		type AdminWriteTarget,
+		checkStringLength,
 		type WriteOutcome,
 		type WriteValue
 	} from '#lib/banto/tagWrite.js';
@@ -111,8 +112,9 @@
 			return bitValue;
 		}
 		if (isStringType(t.dataType)) {
-			inputError = null;
-			return strText;
+			const lengthMessage = checkStringLength(strText, t.stringLength, t.stringEncoding);
+			inputError = lengthMessage || null;
+			return lengthMessage ? null : strText;
 		}
 		const message = checkNumberInput(numText, t.dataType, t.scaling);
 		inputError = message;
@@ -126,8 +128,12 @@
 		opening = true;
 		outcome = null;
 		shapeNotice = '';
-		const fresh = await fetchWriteTarget(tagId);
-		opening = false;
+		let fresh: Awaited<ReturnType<typeof fetchWriteTarget>>;
+		try {
+			fresh = await fetchWriteTarget(tagId);
+		} finally {
+			opening = false;
+		}
 		if (fresh.kind !== 'ok') {
 			target = null;
 			loadError = fresh.message;
@@ -294,12 +300,12 @@
 			{:else if isStringType(target.dataType)}
 				<label class="field">
 					書き込む文字列
-					<input
-						type="text"
-						bind:value={strText}
-						maxlength={target.stringLength ?? undefined}
-						data-testid="tag-write-input"
-					/>
+					<input type="text" bind:value={strText} data-testid="tag-write-input" />
+					{#if target.stringLength != null}
+						<span class="note">
+							最大 {target.stringLength * 2} バイト（{target.stringEncoding} で符号化）
+						</span>
+					{/if}
 				</label>
 			{:else}
 				<label class="field">

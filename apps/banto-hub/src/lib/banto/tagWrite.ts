@@ -68,7 +68,15 @@ export async function fetchWriteTarget(tagId: number): Promise<WriteTargetFetch>
 		return { kind: 'error', reason: 'network', message: NETWORK_ERROR_MESSAGE };
 	}
 	if (response.ok) {
-		return { kind: 'ok', target: (await response.json()) as AdminWriteTarget };
+		try {
+			return { kind: 'ok', target: (await response.json()) as AdminWriteTarget };
+		} catch {
+			return {
+				kind: 'error',
+				reason: 'network',
+				message: '応答を読み取れませんでした。少し待ってからタグを選び直してください。'
+			};
+		}
 	}
 	if (response.status === 401 || response.status === 403) {
 		return { kind: 'error', reason: 'no_permission', message: reasonText('no_permission') };
@@ -81,6 +89,29 @@ export async function fetchWriteTarget(tagId: number): Promise<WriteTargetFetch>
 		reason: 'error',
 		message: `${response.status} ${response.statusText}`.trim()
 	};
+}
+
+/**
+ * 文字列の符号化後のバイト数（UTF-8・ASCII だけ数える。ほかの符号化は画面では数えず、
+ * サーバーに任せるので `null`）。`stringLength` は 16 ビットワードの数で、上限は 2 倍のバイト。
+ */
+export function encodedByteLength(text: string, encoding: string): number | null {
+	const e = encoding.toLowerCase().replace(/[-_]/g, '');
+	if (e === 'utf8' || e === 'ascii') return new TextEncoder().encode(text).length;
+	return null;
+}
+
+/** 長さの超過を画面で確かめる。超えていれば文言、問題なし・確かめられないときは空。 */
+export function checkStringLength(
+	text: string,
+	stringLength: number | null,
+	encoding: string
+): string {
+	if (stringLength == null) return '';
+	const bytes = encodedByteLength(text, encoding);
+	if (bytes === null) return '';
+	const max = stringLength * 2;
+	return bytes > max ? `文字列が長すぎます（${bytes} バイト、最大 ${max} バイト）。` : '';
 }
 
 /** 書けないときの理由（`reason` の語 → 画面の文言、§7.1）。 */
