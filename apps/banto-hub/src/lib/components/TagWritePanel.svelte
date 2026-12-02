@@ -26,6 +26,8 @@
 		reasonText,
 		UNCERTAIN_CAUTION_LINES,
 		valueShapeChanged,
+		destinationText,
+		scalingText,
 		type AdminWriteTarget,
 		type WriteOutcome,
 		type WriteValue
@@ -61,6 +63,7 @@
 	let confirmValue: WriteValue | null = $state(null);
 	let confirmNotice = $state('');
 	let opening = $state(false);
+	let shapeNotice = $state('');
 	let sending = $state(false);
 	let outcome: WriteOutcome | null = $state(null);
 
@@ -122,6 +125,7 @@
 		if (value === null) return;
 		opening = true;
 		outcome = null;
+		shapeNotice = '';
 		const fresh = await fetchWriteTarget(tagId);
 		opening = false;
 		if (fresh.kind !== 'ok') {
@@ -131,8 +135,19 @@
 			loadState = 'error';
 			return;
 		}
+		const old = target;
 		target = fresh.target;
 		if (!fresh.target.writable) return; // 理由は欄に出る（モーダルは開かない）
+		if (valueShapeChanged(old, fresh.target)) {
+			// 値の検証に効く設定が変わった。入力は古い設定で検証したので捨てる。
+			bitValue = null;
+			numText = '';
+			strText = '';
+			inputError = null;
+			shapeNotice =
+				'タグの設定（型・スケール・文字列の長さなど）が変わりました。何も送っていません。値をもう一度入力してください。';
+			return;
+		}
 		confirmTarget = fresh.target;
 		confirmValue = value;
 		confirmNotice = '';
@@ -189,12 +204,11 @@
 		outcome = result;
 	}
 
-	const destinationLabel = (t: AdminWriteTarget): string =>
-		t.destination === 'simulator' ? 'シミュレータ（実機には送りません）' : '実機（PLC）';
+	const destinationLabel = (t: AdminWriteTarget): string => destinationText(t.destination);
 
 	function connectionLabel(t: AdminWriteTarget): string {
 		const c = t.connection;
-		if (!c) return '—';
+		if (!c) return '—（内部タグ）';
 		const hostPort = c.host ? ` ${c.host}${c.port ? `:${c.port}` : ''}` : '';
 		return `${c.name}（${c.protocol}${hostPort}）`;
 	}
@@ -244,11 +258,16 @@
 		<div
 			class="dest-band"
 			class:simulator={target.destination === 'simulator'}
+			class:internal={target.destination === null}
 			data-testid="tag-write-destination"
 			data-destination={target.destination}
 		>
 			送り先: {destinationLabel(target)}
 		</div>
+
+		{#if shapeNotice}
+			<p class="notice" role="status" data-testid="tag-write-shape-notice">{shapeNotice}</p>
+		{/if}
 
 		<div class="input-row">
 			{#if isBitType(target.dataType)}
@@ -392,6 +411,8 @@
 				<dd class="mono" class:changed={isChanged('番地', '型')}>
 					{confirmTarget.address}（{confirmTarget.dataType}）
 				</dd>
+				<dt>スケール</dt>
+				<dd data-testid="tag-write-confirm-scaling">{scalingText(confirmTarget.scaling)}</dd>
 				<dt>現在値 → 新しい値</dt>
 				<dd data-testid="tag-write-confirm-values">
 					{current.value} → <strong>{formatInput(confirmTarget, confirmValue)}</strong>
@@ -400,6 +421,7 @@
 			<div
 				class="dest-band"
 				class:simulator={confirmTarget.destination === 'simulator'}
+				class:internal={confirmTarget.destination === null}
 				class:changed={isChanged('送り先')}
 				data-testid="tag-write-confirm-destination"
 			>
@@ -489,6 +511,12 @@
 		border-color: var(--banto-warning);
 		color: var(--banto-warning);
 		background: color-mix(in srgb, var(--banto-warning) 12%, transparent);
+	}
+
+	.dest-band.internal {
+		border-color: var(--banto-accent, var(--banto-border));
+		color: var(--banto-text-muted, inherit);
+		border-style: dashed;
 	}
 
 	.input-row {

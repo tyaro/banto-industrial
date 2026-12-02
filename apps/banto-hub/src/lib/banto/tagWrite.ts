@@ -196,6 +196,22 @@ const REJECTION_TEXTS: Record<string, string> = {
 export const UNKNOWN_OUTCOME_MESSAGE =
 	'サーバーの内部エラーです。書き込まれたかどうか分かりません。監査の履歴で確かめてください。';
 
+export const UNREADABLE_RESPONSE_MESSAGE =
+	'応答を読み取れませんでした。書き込まれたかどうか分かりません。監査の履歴で確かめてください。';
+
+/** 送り先の表示（`null` は接続の無い内部タグ。機器には送らない）。 */
+export function destinationText(d: AdminWriteTarget['destination']): string {
+	if (d === 'simulator') return 'シミュレータ（実機には送りません）';
+	if (d === null) return '内部タグ（Hub のメモリ。機器には送りません）';
+	return '実機（PLC）';
+}
+
+/** スケールの表示。 */
+export function scalingText(s: AdminWriteScaling | null): string {
+	if (!s) return 'なし';
+	return `生値 ${s.rawLo}〜${s.rawHi} ↔ 工学値 ${s.engLo}〜${s.engHi}`;
+}
+
 /** 値の検証に効く書き込み先の設定（型・スケール・文字列の長さと符号化）が変わったか。 */
 export function valueShapeChanged(a: AdminWriteTarget, b: AdminWriteTarget): boolean {
 	const sa = a.scaling;
@@ -221,12 +237,16 @@ export function classifyWriteResponse(status: number, body: unknown): WriteOutco
 	const obj = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
 	const auditId = typeof obj.auditId === 'number' ? obj.auditId : undefined;
 	const detail = typeof obj.detail === 'string' ? obj.detail : undefined;
-	if (status >= 200 && status < 300 && obj.result === 'ok') {
-		return {
-			kind: 'ok',
-			auditId: auditId ?? 0,
-			correlationId: typeof obj.correlationId === 'string' ? obj.correlationId : undefined
-		};
+	if (status >= 200 && status < 300) {
+		if (obj.result === 'ok') {
+			return {
+				kind: 'ok',
+				auditId: auditId ?? 0,
+				correlationId: typeof obj.correlationId === 'string' ? obj.correlationId : undefined
+			};
+		}
+		// 2xx なのに想定外の本文。成功とも拒否とも言えない。
+		return { kind: 'unknown', message: UNREADABLE_RESPONSE_MESSAGE, auditId };
 	}
 	const code =
 		typeof obj.error === 'string' ? obj.error : typeof obj.kind === 'string' ? obj.kind : 'error';
@@ -270,11 +290,12 @@ export async function postTagWrite(
 		// 送ったかどうかも分からないので、「送っていない」とは言わない。
 		return { kind: 'network_error', message: NETWORK_ERROR_MESSAGE };
 	}
-	let body: unknown = null;
+	let body: unknown;
 	try {
 		body = await response.json();
 	} catch {
-		// 本文なし。状態だけで分類する。
+		// 本文が切れた・読めない。サーバーは処理した後かもしれないので、状態に関わらず「分からない」。
+		return { kind: 'unknown', message: UNREADABLE_RESPONSE_MESSAGE };
 	}
 	return classifyWriteResponse(response.status, body);
 }

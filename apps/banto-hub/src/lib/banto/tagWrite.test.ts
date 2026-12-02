@@ -22,6 +22,8 @@ import {
 	checkNumberInput,
 	classifyWriteResponse,
 	connectionSettingsEntries,
+	destinationText,
+	scalingText,
 	fetchWriteTarget,
 	operatorLabel,
 	parseTagIdParam,
@@ -127,6 +129,31 @@ describe('postTagWrite / fetchWriteTarget（fetch を差し替え）', () => {
 			})
 		);
 		expect(await postTagWrite(1, true, 't')).toMatchObject({ kind: 'network_error' });
+	});
+
+	it.each([200, 409, 502])('本文が読めない %i は unknown（rejected にしない）', async (status) => {
+		const res = new Response('{}', { status });
+		vi.spyOn(res, 'json').mockRejectedValue(new SyntaxError('cut'));
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => res)
+		);
+		expect(await postTagWrite(1, 1, 't')).toMatchObject({ kind: 'unknown' });
+	});
+
+	it('200 で本文が想定外なら unknown', () => {
+		expect(classifyWriteResponse(200, { foo: 1 })).toMatchObject({ kind: 'unknown' });
+		expect(classifyWriteResponse(200, null)).toMatchObject({ kind: 'unknown' });
+	});
+
+	it('送り先・スケールの表示', () => {
+		expect(destinationText(null)).toContain('内部タグ');
+		expect(destinationText('plc')).toBe('実機（PLC）');
+		expect(destinationText('simulator')).toContain('シミュレータ');
+		expect(scalingText(null)).toBe('なし');
+		expect(scalingText({ rawLo: 0, rawHi: 4000, engLo: 0, engHi: 100 })).toBe(
+			'生値 0〜4000 ↔ 工学値 0〜100'
+		);
 	});
 
 	it('GET が 403 なら権限なしの理由、404 なら not_found', async () => {
