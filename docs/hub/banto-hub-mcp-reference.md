@@ -76,6 +76,8 @@ MCP は REST/gRPC と**同じ `execute_write` / `execute_write_batch` を通り�
 1. **試運転モード（commissioning）**: 書き込みツールは実際に `execute_write(_batch)` を呼ぶ。
 2. **ロックダウン後**: 書き込みツール（`write_tag_value` / `write_recipe`）は
    **アドバイザリのみ**（`execute_write` を呼ばず、推奨だけ返す）。読み取りツールは通常どおり。
+   推奨の文言の「管理 UI から人が行う」は、`/tags` の右ペインの「値を書き込む」（#1280、
+   1 タグずつ。管理 UI に一括の書き込みは無いので、`write_recipe` の推奨も 1 件ずつ書く）。
    `get_server_status` の `lockedDown` で現在の状態が分かる。
 3. **write-control**: `write_enabled` は既定で有効。プロセス再起動や収集の
    開始/停止・モード変更では変わらない（2026-09-09 オーナー決定 #340 -
