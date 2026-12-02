@@ -121,6 +121,16 @@
 //! 終わらせる)、表の残りをすべて書き切る(上限 `WRITE_AUDIT_FLUSH_TIMEOUT` = 5 秒)。
 //! 時間切れなら、書けなかった件数を 1 行のログにまとめて先へ進む。
 //!
+//! ## 口と主体 (`channel`・`api_key_*`・`actor_*`、#1280、2026-12-02 オーナー決定)
+//!
+//! 0113(docs/hub/hub-manual-write-design.md §5)で、行の主体は **API キー**
+//! (`channel` = `rest`/`grpc`/`mcp`、`api_key_*` の列)か **管理 UI のセッション**
+//! (`channel = 'admin_ui'`、`actor_username`・`actor_id`・`actor_kind` の列。要求の
+//! `AuditActor` をそのまま写す)のどちらかになった([`AuditPrincipal`])。`channel = 'api'` は
+//! 口を区別できない API キーの行: 0113 より前の行と、拒否の**あふれの行**(どのキー・
+//! どの口の拒否かを数えない)。拒否の表の組は口も鍵に入れる(同じキーでも口が違えば
+//! 別の行)。管理 UI の拒否は表を通さず、1 件ごとに行を入れる(`crate::write_path`)。
+//!
 //! ## スナップショット列 (`api_key_name_snapshot`/`api_key_prefix_snapshot`/`external_name_snapshot`)
 //!
 //! API キーは失効(`revoked_at`)されても行として残るが、失効後に削除
@@ -198,15 +208,84 @@ impl WriteAuditResult {
     }
 }
 
+/// #1280: API キーで書く外部の口(`hub_write_audit.channel` の `rest`/`grpc`/`mcp`)。
+/// 管理 UI(`admin_ui`)は [`AuditPrincipal::AdminUi`] で表す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExternalChannel {
+    Rest,
+    Grpc,
+    Mcp,
+}
+
+impl ExternalChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExternalChannel::Rest => "rest",
+            ExternalChannel::Grpc => "grpc",
+            ExternalChannel::Mcp => "mcp",
+        }
+    }
+}
+
+/// #1280: 管理 UI の書き込みの `channel`。
+pub const CHANNEL_ADMIN_UI: &str = "admin_ui";
+
+/// #1280(§8 の Q4): 口を区別できない API キーの行の `channel`。0113 より前の行と、
+/// 拒否のあふれの行(どのキー・どの口の拒否かを数えない)に入る。
+pub const CHANNEL_API: &str = "api";
+
+/// #1280(docs/hub/hub-manual-write-design.md §5): 監査の行の主体。API キーか、
+/// 管理 UI のセッションのどちらか(0113 の CHECK と対応)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditPrincipal {
+    /// 外部の口の API キー。名前とプレフィックスは認証のときの値
+    /// (`ApiKeyContext`。書込みの途中でキーが削除されても `NULL` にならない)。
+    ApiKey {
+        channel: ExternalChannel,
+        id: i64,
+        name: String,
+        prefix: String,
+    },
+    /// 管理 UI のセッション。要求の `AuditActor` の `username`・`id`・`kind` を
+    /// そのまま写す(`kind` が認証の方式: `account` か `grant:commissioning`)。
+    AdminUi {
+        username: String,
+        id: Option<i64>,
+        kind: String,
+    },
+}
+
+impl AuditPrincipal {
+    /// API キーの主体。
+    pub fn api_key(
+        channel: ExternalChannel,
+        id: i64,
+        name: impl Into<String>,
+        prefix: impl Into<String>,
+    ) -> Self {
+        AuditPrincipal::ApiKey {
+            channel,
+            id,
+            name: name.into(),
+            prefix: prefix.into(),
+        }
+    }
+
+    /// `hub_write_audit.channel` の値。
+    pub fn channel(&self) -> &'static str {
+        match self {
+            AuditPrincipal::ApiKey { channel, .. } => channel.as_str(),
+            AuditPrincipal::AdminUi { .. } => CHANNEL_ADMIN_UI,
+        }
+    }
+}
+
 /// 1行分のフィールド(自動採番の `id`/`ts` を除く)。
 /// [`WriteAuditRow::new`] + `with_*` で組み立てる。
 #[derive(Debug, Clone)]
 pub struct WriteAuditRow {
-    pub api_key_id: i64,
-    pub api_key_name_snapshot: String,
-    /// 認証のときのキーのプレフィックス（`ApiKeyContext::prefix`）。名前と
-    /// 同じ出どころで、書込みの途中でキーが削除されても `NULL` にならない。
-    pub api_key_prefix_snapshot: String,
+    /// #1280: 主体(API キーの列か `actor_*` の列のどちらかに入る)と `channel`。
+    pub principal: AuditPrincipal,
     pub tag_id: i64,
     pub external_name_snapshot: String,
     pub value_requested: Option<f64>,
@@ -233,18 +312,14 @@ pub struct AuditClaim {
 
 impl WriteAuditRow {
     pub fn new(
-        api_key_id: i64,
-        api_key_name_snapshot: impl Into<String>,
-        api_key_prefix_snapshot: impl Into<String>,
+        principal: AuditPrincipal,
         tag_id: i64,
         external_name_snapshot: impl Into<String>,
         action: WriteAuditAction,
         result: WriteAuditResult,
     ) -> Self {
         Self {
-            api_key_id,
-            api_key_name_snapshot: api_key_name_snapshot.into(),
-            api_key_prefix_snapshot: api_key_prefix_snapshot.into(),
+            principal,
             tag_id,
             external_name_snapshot: external_name_snapshot.into(),
             value_requested: None,
@@ -303,8 +378,12 @@ impl WriteAuditRow {
 pub struct WriteAuditEntry {
     pub id: i64,
     pub ts: String,
-    pub api_key_id: i64,
-    pub api_key_name_snapshot: String,
+    /// #1280: 書き込みの口(`rest`/`grpc`/`mcp`/`admin_ui`。0113 より前の行は `api`)。
+    pub channel: String,
+    /// #1280: 管理 UI の行(`channel = 'admin_ui'`)は `NULL`。
+    pub api_key_id: Option<i64>,
+    /// #1280: 管理 UI の行は `NULL`。
+    pub api_key_name_snapshot: Option<String>,
     /// #713（2026-10-29 オーナー決定）: 書込み時点のキーのプレフィックス
     /// （失効したキーを削除した後も記録から読めるようにする。0108 より前の
     /// 行は `NULL`）。
@@ -321,12 +400,21 @@ pub struct WriteAuditEntry {
     /// #1201: 要求の `on_behalf_of`。**呼び出し側の自己申告で、Hub は確かめていない**
     /// (認証された主体は `api_key_*`)。
     pub operator_claim: Option<String>,
+    /// #1280: 管理 UI の操作者(ログインなしは組み込みの `admin`)。API キーの行は `NULL`。
+    pub actor_username: Option<String>,
+    /// #1280: 操作者の `users.id`。
+    pub actor_id: Option<i64>,
+    /// #1280: 認証の方式(`account` か `grant:commissioning`)。
+    pub actor_kind: Option<String>,
 }
 
 fn column_map() -> ColumnMap {
     ColumnMap::new()
         .column("id", "id")
         .column("ts", "ts")
+        .column("channel", "channel")
+        .column("actorUsername", "actor_username")
+        .column("actorKind", "actor_kind")
         .column("apiKeyId", "api_key_id")
         .column("apiKeyNameSnapshot", "api_key_name_snapshot")
         .column("apiKeyPrefixSnapshot", "api_key_prefix_snapshot")
@@ -422,7 +510,9 @@ enum RejectionTarget {
     OtherTags,
 }
 
-type PairKey = (i64, RejectionTarget, WriteRejectionReason);
+/// (キーの id, 相手, 理由, 口)。#1280: 口も組に入れる(同じキーでも口が違えば別の行。
+/// 行の `channel` を正しく残すため)。
+type PairKey = (i64, RejectionTarget, WriteRejectionReason, ExternalChannel);
 
 /// #945 の総点検: 組の 1 つの窓(表の 1 行ぶん)。
 #[derive(Debug, Clone)]
@@ -685,10 +775,12 @@ impl RejectionTable {
         claim: &AuditClaim,
     ) {
         let key_id = names.key.id;
+        let channel = names.key.channel;
         let tag_key: PairKey = (
             key_id,
             RejectionTarget::Tag(truncate_name(external_name).into_owned()),
             reason,
+            channel,
         );
         if self.bump(&tag_key, now, n) {
             return;
@@ -698,7 +790,7 @@ impl RejectionTable {
             self.spend_budget(key_id, now);
             return;
         }
-        let summary_key: PairKey = (key_id, RejectionTarget::OtherTags, reason);
+        let summary_key: PairKey = (key_id, RejectionTarget::OtherTags, reason, channel);
         if self.bump(&summary_key, now, n) {
             return;
         }
@@ -884,29 +976,48 @@ fn unix_seconds(t: SystemTime) -> i64 {
 
 /// 完結した 1 行を挿入して新しい `id` を返す。
 async fn insert_row_in(pool: &SqlitePool, row: &WriteAuditRow) -> Result<i64, BantoError> {
-    let id: i64 = sqlx::query_scalar(
+    let query = sqlx::query_scalar(
         "INSERT INTO hub_write_audit (\
-            api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, \
+            channel, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, \
+            actor_username, actor_id, actor_kind, tag_id, \
             external_name_snapshot, value_requested, value_requested_text, action, \
             result, detail, correlation_id, operator_claim\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          RETURNING id",
     )
-    .bind(row.api_key_id)
-    .bind(&row.api_key_name_snapshot)
-    .bind(&row.api_key_prefix_snapshot)
-    .bind(row.tag_id)
-    .bind(&row.external_name_snapshot)
-    .bind(row.value_requested)
-    .bind(&row.value_requested_text)
-    .bind(row.action.as_str())
-    .bind(row.result.as_str())
-    .bind(&row.detail)
-    .bind(&row.correlation_id)
-    .bind(&row.operator_claim)
-    .fetch_one(pool)
-    .await
-    .map_err(banto_storage::storage_error)?;
+    .bind(row.principal.channel());
+    // #1280: 主体の列は API キーか `actor_*` のどちらか一方だけ(0113 の CHECK)。
+    let query = match &row.principal {
+        AuditPrincipal::ApiKey {
+            id, name, prefix, ..
+        } => query
+            .bind(Some(*id))
+            .bind(Some(name.as_str()))
+            .bind(Some(prefix.as_str()))
+            .bind(None::<&str>)
+            .bind(None::<i64>)
+            .bind(None::<&str>),
+        AuditPrincipal::AdminUi { username, id, kind } => query
+            .bind(None::<i64>)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(Some(username.as_str()))
+            .bind(*id)
+            .bind(Some(kind.as_str())),
+    };
+    let id: i64 = query
+        .bind(row.tag_id)
+        .bind(&row.external_name_snapshot)
+        .bind(row.value_requested)
+        .bind(&row.value_requested_text)
+        .bind(row.action.as_str())
+        .bind(row.result.as_str())
+        .bind(&row.detail)
+        .bind(&row.correlation_id)
+        .bind(&row.operator_claim)
+        .fetch_one(pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
     Ok(id)
 }
 
@@ -918,12 +1029,13 @@ async fn insert_rejected_row(
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO hub_write_audit (\
-            ts, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, \
+            ts, channel, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, \
             external_name_snapshot, action, result, detail, correlation_id, operator_claim\
-         ) VALUES (datetime(?, 'unixepoch'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ) VALUES (datetime(?, 'unixepoch'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          RETURNING id",
     )
     .bind(unix_seconds(job.first_at))
+    .bind(job.key.3.as_str())
     .bind(job.key.0)
     .bind(&*job.key_name)
     .bind(&*job.key_prefix)
@@ -983,10 +1095,11 @@ async fn write_jobs(
     if overflow > 0 {
         sqlx::query(
             "INSERT INTO hub_write_audit (\
-                api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, \
+                channel, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, \
                 external_name_snapshot, action, result, detail\
-             ) VALUES (0, '', '', 0, ?, ?, ?, ?)",
+             ) VALUES (?, 0, '', '', 0, ?, ?, ?, ?)",
         )
+        .bind(CHANNEL_API)
         .bind(REJECTION_SUMMARY_NAME)
         .bind(WriteAuditAction::Write.as_str())
         .bind(WriteAuditResult::Rejected.as_str())
@@ -1057,6 +1170,8 @@ pub struct RejectingKey<'a> {
     pub id: i64,
     pub name: &'a str,
     pub prefix: &'a str,
+    /// #1280: 拒否を受けた口(行の `channel`)。
+    pub channel: ExternalChannel,
 }
 
 /// #945 の総点検: 周期の書き手のタスク([`WriteAuditService::spawn_rejection_writer`])。
@@ -1413,8 +1528,9 @@ impl WriteAuditService {
         let columns = column_map();
 
         let mut rows_builder: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "SELECT id, ts, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, external_name_snapshot, \
-             value_requested, value_requested_text, action, result, detail, correlation_id, operator_claim FROM hub_write_audit",
+            "SELECT id, ts, channel, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, external_name_snapshot, \
+             value_requested, value_requested_text, action, result, detail, correlation_id, operator_claim, \
+             actor_username, actor_id, actor_kind FROM hub_write_audit",
         );
         banto_storage::list_query::sqlite::apply_list_params(&mut rows_builder, &columns, &params)?;
         let rows: Vec<WriteAuditEntry> = rows_builder
@@ -1455,9 +1571,7 @@ mod tests {
 
     fn sample_row() -> WriteAuditRow {
         WriteAuditRow::new(
-            1,
-            "mes-gateway",
-            "bk_abc123",
+            AuditPrincipal::api_key(ExternalChannel::Rest, 1, "mes-gateway", "bk_abc123"),
             10,
             "line1.fast.temp01",
             WriteAuditAction::Write,
@@ -1474,13 +1588,66 @@ mod tests {
         let result = svc.list(ListParams::default()).await.unwrap();
         assert_eq!(result.total_count, 1);
         let row = &result.rows[0];
-        assert_eq!(row.api_key_id, 1);
-        assert_eq!(row.api_key_name_snapshot, "mes-gateway");
+        assert_eq!(row.channel, "rest");
+        assert_eq!(row.api_key_id, Some(1));
+        assert_eq!(row.api_key_name_snapshot.as_deref(), Some("mes-gateway"));
         assert_eq!(row.tag_id, 10);
         assert_eq!(row.external_name_snapshot, "line1.fast.temp01");
         assert_eq!(row.value_requested, Some(42.5));
         assert_eq!(row.action, "write");
         assert_eq!(row.result, "ok");
+        assert_eq!(
+            (&row.actor_username, row.actor_id, &row.actor_kind),
+            (&None, None, &None)
+        );
+    }
+
+    /// #1280: 管理 UI の行は API キーの列が `NULL` で、操作者の列が入る。一覧は
+    /// `api_key_id` の `NULL` で壊れず、`channel` で絞れる。
+    #[tokio::test]
+    async fn an_admin_ui_row_round_trips_without_an_api_key() {
+        let svc = service().await;
+        svc.insert_row(&sample_row()).await.unwrap();
+        let admin_ui = WriteAuditRow::new(
+            AuditPrincipal::AdminUi {
+                username: "admin".to_string(),
+                id: Some(1),
+                kind: "grant:commissioning".to_string(),
+            },
+            10,
+            "line1.fast.temp01",
+            WriteAuditAction::Write,
+            WriteAuditResult::SuppressedRateLimited,
+        );
+        let id = svc.insert_row(&admin_ui).await.unwrap();
+
+        let listed = svc
+            .list(ListParams {
+                filters: vec![banto_core::FilterState {
+                    field: "channel".to_string(),
+                    op: banto_core::FilterOp::Eq,
+                    value: serde_json::json!("admin_ui"),
+                }],
+                ..ListParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.total_count, 1);
+        let row = &listed.rows[0];
+        assert_eq!(row.id, id);
+        assert_eq!(row.channel, "admin_ui");
+        assert_eq!(
+            (
+                row.api_key_id,
+                row.api_key_name_snapshot.as_deref(),
+                row.api_key_prefix_snapshot.as_deref()
+            ),
+            (None, None, None)
+        );
+        assert_eq!(row.actor_username.as_deref(), Some("admin"));
+        assert_eq!(row.actor_id, Some(1));
+        assert_eq!(row.actor_kind.as_deref(), Some("grant:commissioning"));
+        assert_eq!(row.result, "suppressed_rate_limited");
     }
 
     #[tokio::test]
@@ -1550,9 +1717,12 @@ mod tests {
         ));
 
         let row = WriteAuditRow::new(
-            issued.id,
-            "gone-soon",
-            issued.prefix.clone(),
+            AuditPrincipal::api_key(
+                ExternalChannel::Rest,
+                issued.id,
+                "gone-soon",
+                issued.prefix.clone(),
+            ),
             10,
             "line1.fast.temp01",
             WriteAuditAction::Write,
@@ -1561,7 +1731,10 @@ mod tests {
         svc.insert_row(&row).await.unwrap();
 
         let listed = svc.list(ListParams::default()).await.unwrap();
-        assert_eq!(listed.rows[0].api_key_name_snapshot, "gone-soon");
+        assert_eq!(
+            listed.rows[0].api_key_name_snapshot.as_deref(),
+            Some("gone-soon")
+        );
         assert_eq!(
             listed.rows[0].api_key_prefix_snapshot.as_deref(),
             Some(issued.prefix.as_str())
@@ -1672,9 +1845,7 @@ mod tests {
     async fn suppressed_rows_do_not_go_through_pending() {
         let svc = service().await;
         let row = WriteAuditRow::new(
-            2,
-            "writer-only",
-            "bk_def456",
+            AuditPrincipal::api_key(ExternalChannel::Grpc, 2, "writer-only", "bk_def456"),
             10,
             "line1.fast.temp01",
             WriteAuditAction::RateLimitTripped,
@@ -1702,9 +1873,7 @@ mod tests {
     async fn string_write_leaves_value_requested_null_but_records_text() {
         let svc = service().await;
         let row = WriteAuditRow::new(
-            1,
-            "mes-gateway",
-            "bk_abc123",
+            AuditPrincipal::api_key(ExternalChannel::Mcp, 1, "mes-gateway", "bk_abc123"),
             10,
             "line1.recipe_name",
             WriteAuditAction::Write,
@@ -1755,6 +1924,7 @@ mod rejection_tests {
         id: 1,
         name: "mes",
         prefix: "bk_abc",
+        channel: ExternalChannel::Rest,
     };
 
     async fn service() -> WriteAuditService {
@@ -1836,7 +2006,8 @@ mod rejection_tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].result, "rejected");
         assert_eq!(got[0].action, "write");
-        assert_eq!(got[0].api_key_name_snapshot, "mes");
+        assert_eq!(got[0].channel, "rest");
+        assert_eq!(got[0].api_key_name_snapshot.as_deref(), Some("mes"));
         assert_eq!(got[0].api_key_prefix_snapshot.as_deref(), Some("bk_abc"));
         assert_eq!(got[0].tag_id, 7);
         assert_eq!(
@@ -1844,6 +2015,28 @@ mod rejection_tests {
             Some("not_writable（60 秒の窓で計 100000 件）")
         );
         assert_eq!(svc.unwritten_rejections(), 0);
+    }
+
+    /// #1280: 同じキー・タグ・理由でも、口が違えば別の行(行の `channel` が口を残す)。
+    #[tokio::test]
+    async fn the_same_key_on_two_channels_is_two_rows() {
+        let svc = service().await;
+        let r = WriteRejectionReason::NotWritable;
+        let grpc = RejectingKey {
+            channel: ExternalChannel::Grpc,
+            ..KEY
+        };
+        svc.record_rejection(KEY, 7, "line.t", r);
+        svc.record_rejection(grpc, 7, "line.t", r);
+        svc.record_rejection(grpc, 7, "line.t", r);
+        svc.write_pending().await.unwrap();
+        let mut got: Vec<(String, u64)> = rows(&svc)
+            .await
+            .into_iter()
+            .map(|row| (row.channel, count_of(row.detail.as_deref().unwrap())))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![("grpc".to_string(), 2), ("rest".to_string(), 1)]);
     }
 
     #[tokio::test]
@@ -1884,6 +2077,7 @@ mod rejection_tests {
                 id: 100 + k,
                 name: "k",
                 prefix: "p",
+                channel: ExternalChannel::Rest,
             };
             svc.record_rejection(key, 0, "x", WriteRejectionReason::NotFound);
         }
@@ -1904,6 +2098,7 @@ mod rejection_tests {
                 id: 100 + k,
                 name: "k",
                 prefix: "p",
+                channel: ExternalChannel::Rest,
             })
             .collect();
         let mut written = std::collections::HashSet::new();
@@ -1913,7 +2108,7 @@ mod rejection_tests {
             }
             svc.write_pending().await.unwrap();
             for row in rows(&svc).await {
-                written.insert(row.api_key_id);
+                written.insert(row.api_key_id.unwrap());
             }
         }
         assert_eq!(written.len(), 300);
@@ -2083,6 +2278,7 @@ mod rejection_tests {
                 id: 1000 + k as i64,
                 name: "k",
                 prefix: "p",
+                channel: ExternalChannel::Rest,
             };
             svc.record_rejections_at(
                 t0,
@@ -2134,6 +2330,7 @@ mod rejection_tests {
                 id: 1000 + k as i64,
                 name: "k",
                 prefix: "p",
+                channel: ExternalChannel::Rest,
             };
             svc.record_rejections_at(
                 t0,
@@ -2154,13 +2351,15 @@ mod rejection_tests {
         let overflow: Vec<_> = rows(&svc)
             .await
             .into_iter()
-            .filter(|row| row.api_key_id == 0)
+            .filter(|row| row.api_key_id == Some(0))
             .collect();
         assert_eq!(overflow.len(), 1);
         assert_eq!(
             overflow[0].detail.as_deref(),
             Some("overflow（5 件を記録できなかった）")
         );
+        // #1280: あふれの行はどの口の拒否かを数えないので `api`。
+        assert_eq!(overflow[0].channel, CHANNEL_API);
         assert_eq!(overflow[0].external_name_snapshot, REJECTION_SUMMARY_NAME);
         assert_eq!(svc.unwritten_rejections(), 0);
     }
@@ -2189,6 +2388,7 @@ mod rejection_tests {
                 5000 + i as i64,
                 RejectionTarget::Tag("x".into()),
                 WriteRejectionReason::NotFound,
+                ExternalChannel::Rest,
             );
             table.closed.push((key, w));
         }
@@ -2200,7 +2400,7 @@ mod rejection_tests {
         let mut overflow = 0;
         for row in rows(svc).await {
             let detail = row.detail.as_deref().unwrap();
-            if row.api_key_id == 0 {
+            if row.api_key_id == Some(0) {
                 let n = detail
                     .strip_prefix("overflow（")
                     .and_then(|r| r.split(' ').next())
@@ -2329,6 +2529,7 @@ mod rejection_tests {
             id: 2,
             name: "other",
             prefix: "bk_x",
+            channel: ExternalChannel::Rest,
         };
         svc.record_rejection(KEY, 7, "a", WriteRejectionReason::NotWritable);
         svc.record_rejection(KEY, 7, "a", WriteRejectionReason::TagDisabled);

@@ -1736,13 +1736,42 @@
             "description": "`write`・`rate_limit_tripped`。",
             "type": "string"
           },
-          "api_key_id": {
+          "actor_id": {
+            "description": "操作者の `users.id`。",
             "format": "int64",
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "actor_kind": {
+            "description": "認証の方式（`account`・`grant:commissioning`）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_username": {
+            "description": "管理 UI の書き込みの操作者（認証されたセッション。ログインなしは組み込みの\n`admin`）。API キーの書き込みは `null`。#1280。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_key_id": {
+            "description": "管理 UI の書き込み（`channel: \"admin_ui\"`）は `null`。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "api_key_name": {
-            "description": "書き込みの時点の API キーの名前。",
-            "type": "string"
+            "description": "書き込みの時点の API キーの名前。管理 UI の書き込みは `null`。",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "api_key_prefix": {
             "type": [
@@ -1754,6 +1783,10 @@
             "description": "変更の番号（続きの位置。大きいほど新しい版）。",
             "format": "int64",
             "type": "integer"
+          },
+          "channel": {
+            "description": "書き込みの口（`rest`・`grpc`・`mcp`・`admin_ui`。0113 より前の行と拒否のあふれの\n行は `api`）。#1280。",
+            "type": "string"
           },
           "correlation_id": {
             "type": [
@@ -1825,8 +1858,7 @@
           "result",
           "tag_id",
           "tag_name",
-          "api_key_id",
-          "api_key_name"
+          "channel"
         ],
         "type": "object"
       },

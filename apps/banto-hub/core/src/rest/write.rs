@@ -287,6 +287,7 @@ pub(super) async fn v1_write_value(
             state.manager.as_ref(),
             &state.write_audit,
             &ctx,
+            crate::write_path::ExternalChannel::Rest,
             &tag,
             &meta,
         );
@@ -315,7 +316,17 @@ pub(super) async fn v1_write_value(
         events: &state.events,
     };
 
-    let outcome = crate::write_path::execute_write(&deps, &ctx, &tag, requested, &meta).await;
+    let outcome = crate::write_path::execute_write(
+        &deps,
+        crate::write_path::WritePrincipal::ApiKey {
+            ctx: &ctx,
+            channel: crate::write_path::ExternalChannel::Rest,
+        },
+        &tag,
+        requested,
+        &meta,
+    )
+    .await;
     match outcome.result {
         Ok(ok) => Json(WriteValueResponse {
             tag: ok.tag,
@@ -476,6 +487,7 @@ pub(super) async fn v1_write_values_batch(
         state.manager.as_ref(),
         &state.write_audit,
         &ctx,
+        crate::write_path::ExternalChannel::Rest,
         &missing,
     );
     if scope_missing {
@@ -498,7 +510,15 @@ pub(super) async fn v1_write_values_batch(
         events: &state.events,
     };
 
-    let outcomes = crate::write_path::execute_write_batch(&deps, &ctx, entries).await;
+    let outcomes = crate::write_path::execute_write_batch(
+        &deps,
+        crate::write_path::WritePrincipal::ApiKey {
+            ctx: &ctx,
+            channel: crate::write_path::ExternalChannel::Rest,
+        },
+        entries,
+    )
+    .await;
     Json(BatchWriteValuesResponse {
         writes: outcomes.into_iter().map(Into::into).collect(),
     })

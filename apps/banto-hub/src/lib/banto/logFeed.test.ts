@@ -40,11 +40,15 @@ function write(key: string, ts: number, result: string): WriteLogEntry {
 		value: 1,
 		value_text: null,
 		detail: null,
+		channel: 'rest',
 		api_key_id: 1,
 		api_key_name: 'key1',
 		api_key_prefix: null,
 		correlation_id: null,
-		operator_claim: null
+		operator_claim: null,
+		actor_username: null,
+		actor_id: null,
+		actor_kind: null
 	};
 }
 

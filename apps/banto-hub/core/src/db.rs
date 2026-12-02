@@ -64,6 +64,12 @@
 //!   `hub_write_audit` を作り直す migration は、`change_seq` を写してトリガと索引を
 //!   作り直すこと**（テスト `an_existing_audit_row_gets_a_change_seq_from_0112`・
 //!   `the_change_seq_triggers_survive_on_the_latest_schema`）。
+//! - `0113_hub_write_audit_channel_actor.sql`（#1280、2026-12-02）は、`hub_write_audit` に
+//!   書き込みの口 `channel` と管理 UI の操作者の列（`actor_username`・`actor_id`・
+//!   `actor_kind`）を足し、`api_key_id` を NULL 可にしたもの（主体は API キーか管理 UI の
+//!   セッションのどちらか。CHECK を変えるので 0107・0109 と同じ作り直し。既存の行の
+//!   `channel` は `api`）。0112 の `change_seq` を写し、トリガと索引を作り直す（テスト
+//!   `existing_audit_rows_become_api_rows_in_the_0113_rebuild`）。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -501,7 +507,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112
+                110, 111, 112, 113
             ]
         );
     }
@@ -632,7 +638,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112
+                110, 111, 112, 113
             ]
         );
         let pending_id: Option<String> =
@@ -722,6 +728,7 @@ mod tests {
                 || name_text.starts_with("0109_")
                 || name_text.starts_with("0111_")
                 || name_text.starts_with("0112_")
+                || name_text.starts_with("0113_")
             {
                 continue;
             }
@@ -771,6 +778,10 @@ mod tests {
                 (2, "failed".to_string(), Some(7.0), Some("d".to_string())),
             ]
         );
+        // 0113 から `channel` が要る。
+        let insert = "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+             tag_id, external_name_snapshot, value_requested, value_requested_text, action, \
+             result, detail) VALUES ('rest', 1, 'k', 10, 'line.t', 7.0, NULL, 'write', ?, 'd')";
         sqlx::query(insert)
             .bind("uncertain")
             .execute(&pool)
@@ -832,6 +843,7 @@ mod tests {
             if name_text.starts_with("0109_")
                 || name_text.starts_with("0111_")
                 || name_text.starts_with("0112_")
+                || name_text.starts_with("0113_")
             {
                 continue;
             }
@@ -870,6 +882,10 @@ mod tests {
             rows,
             vec![(1, "ok".to_string(), Some("bk_abc".to_string()))]
         );
+        // 0113 から `channel` が要る。
+        let insert = "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+             api_key_prefix_snapshot, tag_id, external_name_snapshot, value_requested, action, \
+             result, detail) VALUES ('rest', 1, 'k', 'bk_abc', 10, 'line.t', 7.0, 'write', ?, 'd')";
         sqlx::query(insert)
             .bind("rejected")
             .execute(&pool)
@@ -911,7 +927,10 @@ mod tests {
             let entry = entry.unwrap();
             let name = entry.file_name();
             let name_text = name.to_string_lossy();
-            if name_text.starts_with("0111_") || name_text.starts_with("0112_") {
+            if name_text.starts_with("0111_")
+                || name_text.starts_with("0112_")
+                || name_text.starts_with("0113_")
+            {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -944,9 +963,9 @@ mod tests {
         .unwrap();
         assert_eq!(old_row, (1, None, None));
         sqlx::query(
-            "INSERT INTO hub_write_audit (api_key_id, api_key_name_snapshot, tag_id, \
+            "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, tag_id, \
              external_name_snapshot, action, result, correlation_id, operator_claim) \
-             VALUES (1, 'k', 10, 'line.t', 'write', 'ok', 'c-1', '山田')",
+             VALUES ('rest', 1, 'k', 10, 'line.t', 'write', 'ok', 'c-1', '山田')",
         )
         .execute(&pool)
         .await
@@ -973,7 +992,8 @@ mod tests {
         for entry in std::fs::read_dir(&source).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0112_") {
+            let name_text = name.to_string_lossy();
+            if name_text.starts_with("0112_") || name_text.starts_with("0113_") {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -1009,6 +1029,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        // 0113 から `channel` が要る。
+        let insert = "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+             tag_id, external_name_snapshot, action, result) \
+             VALUES ('rest', 1, 'k', 10, 'line.t', 'write', ?)";
         sqlx::query(insert).bind("ok").execute(&pool).await.unwrap();
         let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(select).fetch_all(&pool).await.unwrap();
         assert_eq!(
@@ -1047,9 +1071,9 @@ mod tests {
                 .await
                 .unwrap()
         }
-        let insert = "INSERT INTO hub_write_audit (api_key_id, api_key_name_snapshot, tag_id, \
-             external_name_snapshot, action, result) \
-             VALUES (1, 'k', 10, 'line.t', 'write', 'failed') RETURNING id";
+        let insert = "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+             tag_id, external_name_snapshot, action, result) \
+             VALUES ('rest', 1, 'k', 10, 'line.t', 'write', 'failed') RETURNING id";
         let first: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await.unwrap();
         let second: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await.unwrap();
         assert_eq!(
@@ -1081,6 +1105,246 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(max, 4);
+        pool.close().await;
+    }
+
+    /// 0113 より前まで当てた DB で 3 行入れ、`delete_sql` で消してから 0113 を当て、
+    /// 1 行入れたときの `id` を返す（AUTOINCREMENT の上限の引き継ぎの試験用）。
+    async fn next_audit_id_after_0113(delete_sql: &'static str) -> i64 {
+        let dir = tempfile::tempdir().unwrap();
+        let old_set = dir.path().join("migrations-before-0113");
+        std::fs::create_dir(&old_set).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("0113_") {
+                continue;
+            }
+            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
+        }
+        let db_path = dir.path().join("registry.sqlite3");
+        let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
+        let mut old = sqlx::migrate::Migrator::new(old_set.as_path())
+            .await
+            .unwrap();
+        old.dangerous_set_table_name(MIGRATIONS_TABLE);
+        old.run(&pool).await.unwrap();
+        for _ in 0..3 {
+            sqlx::query(
+                "INSERT INTO hub_write_audit (api_key_id, api_key_name_snapshot, tag_id,                  external_name_snapshot, action, result)                  VALUES (7, 'mes', 10, 'line.t', 'write', 'ok')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(delete_sql).execute(&pool).await.unwrap();
+        pool.close().await;
+
+        let pool = init_db(&db_path).await.unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, tag_id,              external_name_snapshot, action, result)              VALUES ('rest', 7, 'mes', 10, 'line.t', 'write', 'ok') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_sequence WHERE name LIKE 'hub_write_audit%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(names, vec!["hub_write_audit".to_string()], "RENAME follows");
+        pool.close().await;
+        id
+    }
+
+    /// 最大 ID の行が消えた DB でも、0113 の作り直しの後に払い出し済みの ID を再利用しない。
+    #[tokio::test]
+    async fn the_0113_rebuild_keeps_the_autoincrement_floor_when_the_max_row_is_gone() {
+        let id = next_audit_id_after_0113("DELETE FROM hub_write_audit WHERE id = 3").await;
+        assert_eq!(id, 4);
+    }
+
+    /// 全部の行が消えた DB（写す行が 0 本）でも、旧い上限から続く。
+    #[tokio::test]
+    async fn the_0113_rebuild_keeps_the_autoincrement_floor_when_every_row_is_gone() {
+        let id = next_audit_id_after_0113("DELETE FROM hub_write_audit").await;
+        assert_eq!(id, 4);
+    }
+
+    /// #1280: `0113` は `hub_write_audit` を作り直して `channel` と `actor_*` を足す。
+    /// 0112 までを適用済みの DB が 0113 を取り、既存の行が `channel = 'api'` で残り
+    /// (`change_seq`・0111 の列も写る)、AUTOINCREMENT と `change_seq` が続き、新しい
+    /// CHECK が効き(主体は API キーか管理 UI のどちらか)、トリガと索引が残ることを確かめる。
+    #[tokio::test]
+    async fn existing_audit_rows_become_api_rows_in_the_0113_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_set = dir.path().join("migrations-before-0113");
+        std::fs::create_dir(&old_set).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("0113_") {
+                continue;
+            }
+            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
+        }
+
+        let db_path = dir.path().join("registry.sqlite3");
+        let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
+        let mut old = sqlx::migrate::Migrator::new(old_set.as_path())
+            .await
+            .unwrap();
+        old.dangerous_set_table_name(MIGRATIONS_TABLE);
+        old.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO hub_write_audit (api_key_id, api_key_name_snapshot, \
+             api_key_prefix_snapshot, tag_id, external_name_snapshot, action, result, \
+             correlation_id, operator_claim) \
+             VALUES (7, 'mes', 'bh_abc', 10, 'line.t', 'write', 'ok', 'c-1', 'yamada')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE hub_write_audit SET detail = 'd' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let pool = init_db(&db_path)
+            .await
+            .expect("an existing DB must take 0113 on the next startup");
+        type Old = (
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        );
+        let row: Old = sqlx::query_as(
+            "SELECT id, channel, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, \
+             correlation_id, change_seq, actor_username FROM hub_write_audit WHERE id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                1,
+                "api".to_string(),
+                Some(7),
+                Some("mes".to_string()),
+                Some("bh_abc".to_string()),
+                Some("c-1".to_string()),
+                Some(2),
+                None
+            )
+        );
+
+        // 管理 UI の行: API キーの列は空、操作者は必須。
+        let admin_ui = "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+             actor_username, actor_id, actor_kind, tag_id, external_name_snapshot, action, \
+             result) VALUES ('admin_ui', ?, ?, ?, 1, ?, 10, 'line.t', 'write', 'failed') \
+             RETURNING id";
+        let id: i64 = sqlx::query_scalar(admin_ui)
+            .bind(None::<i64>)
+            .bind(None::<String>)
+            .bind(Some("admin"))
+            .bind(Some("grant:commissioning"))
+            .fetch_one(&pool)
+            .await
+            .expect("an admin_ui row without an API key is accepted");
+        assert_eq!(id, 2, "AUTOINCREMENT continues after the copied ids");
+        let seq: Option<i64> =
+            sqlx::query_scalar("SELECT change_seq FROM hub_write_audit WHERE id = 2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(seq, Some(3), "the insert trigger survives the rebuild");
+        sqlx::query("UPDATE hub_write_audit SET result = 'ok' WHERE id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let seq: Option<i64> =
+            sqlx::query_scalar("SELECT change_seq FROM hub_write_audit WHERE id = 2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(seq, Some(4), "the update trigger survives the rebuild");
+
+        // CHECK: 管理 UI の行に API キー・操作者の欠け、API キーの行に API キーの欠け。
+        for (key, username, kind) in [
+            (Some(1_i64), Some("admin"), Some("account")),
+            (None, None, Some("account")),
+            (None, Some("admin"), None),
+        ] {
+            assert!(
+                sqlx::query_scalar::<_, i64>(admin_ui)
+                    .bind(key)
+                    .bind(key.map(|_| "k"))
+                    .bind(username)
+                    .bind(kind)
+                    .fetch_one(&pool)
+                    .await
+                    .is_err(),
+                "admin_ui with key={key:?} username={username:?} kind={kind:?} must be refused"
+            );
+        }
+        for (channel, key) in [("rest", None::<i64>), ("bogus", Some(1))] {
+            assert!(
+                sqlx::query(
+                    "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+                     tag_id, external_name_snapshot, action, result) \
+                     VALUES (?, ?, 'k', 10, 'line.t', 'write', 'ok')",
+                )
+                .bind(channel)
+                .bind(key)
+                .execute(&pool)
+                .await
+                .is_err(),
+                "channel={channel} key={key:?} must be refused"
+            );
+        }
+        assert!(
+            sqlx::query(
+                "INSERT INTO hub_write_audit (api_key_id, api_key_name_snapshot, tag_id, \
+                 external_name_snapshot, action, result) VALUES (1, 'k', 10, 'line.t', 'write', 'ok')",
+            )
+            .execute(&pool)
+            .await
+            .is_err(),
+            "channel is NOT NULL"
+        );
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'hub_write_audit' AND name LIKE 'idx_%' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            vec![
+                "idx_hub_write_audit_change_seq",
+                "idx_hub_write_audit_tag",
+                "idx_hub_write_audit_ts"
+            ]
+        );
+        let leftover: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'hub_write_audit_new'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(leftover, 0);
         pool.close().await;
     }
 

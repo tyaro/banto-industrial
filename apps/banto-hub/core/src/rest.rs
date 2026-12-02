@@ -167,8 +167,9 @@ use crate::write_rate::WriteRateLimiter;
 // （`crate::commissioning::commissioning_grant_spec`、identity は
 // `synthetic_identity()` 固定）で行われ、`AuthState` のトークン表に載っている
 // ので、`actor_identity` はロックダウンの前後を問わず同じ 1 本の経路でよい。
-// 監査ログ (`audit_log.actor_username`) に残る値は従来と同じ `commissioning`
-// （設計 §5.6「試運転モード中に行われた操作」だと後から判別できる）。
+// 監査ログ (`audit_log.actor_username`) に残る値は組み込みの `admin`（#1280 の
+// Q1、grant の `audit_as_builtin_admin`）。「試運転モード中に行われた操作」は
+// `actor_kind = 'grant:commissioning'` で判別する。
 
 pub(crate) use banto_server::routes::bearer_token;
 

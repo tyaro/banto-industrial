@@ -258,16 +258,17 @@ async fn commissioning_lock_down_flips_state_and_revokes_the_grant() {
     let settings = crate::settings::SettingsService::new(crate::db::Db::Sqlite(env.pool.clone()));
     assert!(!settings.auth_config().await.unwrap().disabled);
 
-    let (actor, detail): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT actor_username, detail FROM audit_log WHERE action = 'lock_down' ORDER BY id DESC LIMIT 1",
+    // #1280（Q1）: grant の操作は組み込みの `admin` に結びつき、認証の方式は
+    // `actor_kind` に `grant:commissioning` として残る。
+    let (actor, kind, detail): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT actor_username, actor_kind, detail FROM audit_log WHERE action = 'lock_down' \
+         ORDER BY id DESC LIMIT 1",
     )
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    assert_eq!(
-        actor.as_deref(),
-        Some(crate::commissioning::SYNTHETIC_ACTOR_ID)
-    );
+    assert_eq!(actor.as_deref(), Some("admin"));
+    assert_eq!(kind.as_deref(), Some("grant:commissioning"));
     let detail: serde_json::Value = serde_json::from_str(&detail.expect("detail")).unwrap();
     assert_eq!(detail["revokedGrants"], 2, "{detail}");
 }

@@ -198,15 +198,67 @@ use tokio::sync::broadcast;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::api_keys::{ApiKeyContext, ApiKeysService};
+use crate::audit::AuditActor;
 use crate::computed::upsert_retained_value;
 use crate::controller::{CollectionController, CollectionState, RunMode};
 use crate::hub::{CollectorManager, TagMap};
 use crate::write_audit::{
-    AuditClaim, RejectingKey, WriteAuditAction, WriteAuditResult, WriteAuditRow, WriteAuditService,
-    WriteRejectionReason,
+    AuditClaim, AuditPrincipal, RejectingKey, WriteAuditAction, WriteAuditResult, WriteAuditRow,
+    WriteAuditService, WriteRejectionReason,
 };
 use crate::write_control::WriteControl;
 use crate::write_rate::WriteRateLimiter;
+
+pub use crate::write_audit::ExternalChannel;
+
+/// #1280(docs/hub/hub-manual-write-design.md §4.2): 書き込みの呼び手。
+///
+/// 関門 1〜3・5・6(このモジュールの doc の gate 1〜5・7・8)は呼び手で変わらない。
+/// 違うのは 2 つだけ:
+///
+/// - **レート制限**(§6): どちらも同じ `WriteRateLimiter` に数える。超えたとき、
+///   `ApiKey` はキーを止め(`api_keys.trip`)、`rate_limit_tripped` の行を残す(今までと
+///   同じ)。`AdminUi` は止めるキーが無いので `trip` を呼ばず、`action = 'write'`・
+///   `result = 'suppressed_rate_limited'` の行だけを残す。どちらも `RateLimited` を返す。
+/// - **監査の列**(§5): `ApiKey` は `channel` と `api_key_*`、`AdminUi` は
+///   `channel = 'admin_ui'` と `actor_*`(要求の `AuditActor` をそのまま写す)。
+///   定義上の拒否(`rejected`)も、`ApiKey` は拒否の表でまとめ、`AdminUi` は 1 件ごとに
+///   行を入れる(人の操作で、`require_editor` を通った後なので数が限られる)。
+///
+/// `write:{tag}` のスコープの確かめは今のまま口の側(REST・gRPC・MCP)に置き、
+/// `AdminUi` には無い(権限は口の `require_editor` で見る)。
+#[derive(Clone, Copy)]
+pub enum WritePrincipal<'a> {
+    /// 外部の口(REST・gRPC・MCP)。今までの `ApiKeyContext`。
+    ApiKey {
+        ctx: &'a ApiKeyContext,
+        channel: ExternalChannel,
+    },
+    /// 管理 UI(#1280)。認証されたセッションの `AuditActor`。口
+    /// (`POST /api/tags/{id}/write`)は PR1b で足す(今は試験だけが組み立てる)。
+    AdminUi { actor: &'a AuditActor },
+}
+
+/// #1280: 管理 UI の書き込みがレート制限を超えたときの `suppressed_rate_limited` の行の
+/// `detail`(API キーを止めないことを残す)。
+const ADMIN_UI_RATE_LIMITED_DETAIL: &str =
+    "レート制限を超過したため書き込みませんでした(管理画面の書き込みは API キーを止めません)";
+
+impl WritePrincipal<'_> {
+    /// 監査の行の主体。
+    fn audit(&self) -> AuditPrincipal {
+        match self {
+            WritePrincipal::ApiKey { ctx, channel } => {
+                AuditPrincipal::api_key(*channel, ctx.id, ctx.name.clone(), ctx.prefix.clone())
+            }
+            WritePrincipal::AdminUi { actor } => AuditPrincipal::AdminUi {
+                username: actor.username.clone(),
+                id: actor.id,
+                kind: actor.kind.clone(),
+            },
+        }
+    }
+}
 
 /// transport から正規化された、書き込みリクエストの値 - `f64` 1本に
 /// 潰す前の型情報を持たせる(2026-08-06 追加)。REST の JSON `{"v":
@@ -965,22 +1017,52 @@ fn gate_rejection_reason(rejection: &WriteRejection) -> Option<WriteRejectionRea
     }
 }
 
-fn record_gate_rejection(
+async fn record_gate_rejection(
     deps: &WriteDeps<'_>,
-    ctx: &ApiKeyContext,
+    principal: WritePrincipal<'_>,
     tag: &str,
     rejection: &WriteRejection,
     meta: &WriteMeta,
 ) {
     if let Some(reason) = gate_rejection_reason(rejection) {
         let tag_id = rejection_tag_id(&deps.manager.tag_map(), tag);
-        deps.write_audit.record_rejection_claimed(
-            rejecting_key(ctx),
-            tag_id,
-            tag,
-            reason,
-            &meta.claim(),
-        );
+        match principal {
+            WritePrincipal::ApiKey { ctx, channel } => deps.write_audit.record_rejection_claimed(
+                rejecting_key(ctx, channel),
+                tag_id,
+                tag,
+                reason,
+                &meta.claim(),
+            ),
+            WritePrincipal::AdminUi { .. } => {
+                insert_admin_ui_rejection(deps, principal, tag_id, tag, reason, &meta.claim()).await
+            }
+        }
+    }
+}
+
+/// #1280: 管理 UI の定義上の拒否を 1 件の `rejected` 行として残す(拒否の表は API キーで
+/// まとめるので通さない。[`WritePrincipal`] の doc)。`detail` は拒否の表の 1 件の行と
+/// 同じく理由のコードだけ。監査の書込みに失敗しても応答は変えない(ログのみ)。
+async fn insert_admin_ui_rejection(
+    deps: &WriteDeps<'_>,
+    principal: WritePrincipal<'_>,
+    tag_id: i64,
+    tag: &str,
+    reason: WriteRejectionReason,
+    claim: &AuditClaim,
+) {
+    let row = WriteAuditRow::new(
+        principal.audit(),
+        tag_id,
+        tag,
+        WriteAuditAction::Write,
+        WriteAuditResult::Rejected,
+    )
+    .with_claim(claim)
+    .with_detail(reason.as_str());
+    if let Err(err) = deps.write_audit.insert_row(&row).await {
+        eprintln!("banto-hub: 書き込み監査(rejected、管理画面)の記録に失敗しました: {err}");
     }
 }
 
@@ -992,12 +1074,13 @@ pub fn record_missing_write_scope(
     manager: &CollectorManager,
     write_audit: &WriteAuditService,
     ctx: &ApiKeyContext,
+    channel: ExternalChannel,
     tag: &str,
     meta: &WriteMeta,
 ) {
     let map = manager.tag_map();
     write_audit.record_rejection_claimed(
-        rejecting_key(ctx),
+        rejecting_key(ctx, channel),
         rejection_tag_id(&map, tag),
         tag,
         WriteRejectionReason::MissingWriteScope,
@@ -1011,11 +1094,12 @@ pub fn record_missing_write_scopes<S: AsRef<str>>(
     manager: &CollectorManager,
     write_audit: &WriteAuditService,
     ctx: &ApiKeyContext,
+    channel: ExternalChannel,
     tags: &[S],
 ) {
     let map = manager.tag_map();
     write_audit.record_rejections(
-        rejecting_key(ctx),
+        rejecting_key(ctx, channel),
         tags.iter().map(|tag| {
             let tag = tag.as_ref();
             (
@@ -1027,11 +1111,12 @@ pub fn record_missing_write_scopes<S: AsRef<str>>(
     );
 }
 
-fn rejecting_key(ctx: &ApiKeyContext) -> RejectingKey<'_> {
+fn rejecting_key(ctx: &ApiKeyContext, channel: ExternalChannel) -> RejectingKey<'_> {
     RejectingKey {
         id: ctx.id,
         name: &ctx.name,
         prefix: &ctx.prefix,
+        channel,
     }
 }
 
@@ -1059,13 +1144,13 @@ fn rejection_tag_id(map: &TagMap, tag: &str) -> i64 {
 /// [`resolve_write_target`]のdoc comment参照。
 pub async fn execute_write(
     deps: &WriteDeps<'_>,
-    ctx: &ApiKeyContext,
+    principal: WritePrincipal<'_>,
     tag: &str,
     requested: Option<RequestedValue>,
     meta: &WriteMeta,
 ) -> WriteOutcome {
     let mut audit_id = None;
-    let result = execute_write_gated(deps, ctx, tag, requested, meta, &mut audit_id).await;
+    let result = execute_write_gated(deps, principal, tag, requested, meta, &mut audit_id).await;
     WriteOutcome { audit_id, result }
 }
 
@@ -1073,7 +1158,7 @@ pub async fn execute_write(
 /// (失敗で返るときも、呼び出し側が応答へ載せられるように)。
 async fn execute_write_gated(
     deps: &WriteDeps<'_>,
-    ctx: &ApiKeyContext,
+    principal: WritePrincipal<'_>,
     tag: &str,
     requested: Option<RequestedValue>,
     meta: &WriteMeta,
@@ -1094,7 +1179,7 @@ async fn execute_write_gated(
     let resolved = match resolve_write_target(deps, collection_mode, tag, requested).await {
         Ok(resolved) => resolved,
         Err(rejection) => {
-            record_gate_rejection(deps, ctx, tag, &rejection, meta);
+            record_gate_rejection(deps, principal, tag, &rejection, meta).await;
             return Err(rejection);
         }
     };
@@ -1106,9 +1191,7 @@ async fn execute_write_gated(
     // 問題」参照)。
     if !deps.write_control.is_enabled() {
         let row = WriteAuditRow::new(
-            ctx.id,
-            ctx.name.clone(),
-            ctx.prefix.clone(),
+            principal.audit(),
             resolved.tag_id,
             resolved.tag_name.clone(),
             WriteAuditAction::Write,
@@ -1131,6 +1214,27 @@ async fn execute_write_gated(
         limiter.would_exceed(resolved.tag_id, now)
     };
     if would_exceed {
+        // #1280(§6): 管理 UI の書き込みは止める API キーが無い。`trip` を呼ばず、
+        // `rate_limit_tripped` の行も残さない(`suppressed_rate_limited` の行だけ)。
+        let WritePrincipal::ApiKey { ctx, .. } = principal else {
+            let row = WriteAuditRow::new(
+                principal.audit(),
+                resolved.tag_id,
+                resolved.tag_name.clone(),
+                WriteAuditAction::Write,
+                WriteAuditResult::SuppressedRateLimited,
+            )
+            .with_value_requested_opt(resolved.requested.as_audit_value())
+            .with_value_requested_text(resolved.requested.as_audit_text())
+            .with_claim(&claim)
+            .with_detail(ADMIN_UI_RATE_LIMITED_DETAIL);
+            if let Err(err) = deps.write_audit.insert_row(&row).await {
+                eprintln!(
+                    "banto-hub: 書き込み監査(suppressed_rate_limited、管理画面)の記録に失敗しました: {err}"
+                );
+            }
+            return Err(WriteRejection::RateLimited);
+        };
         let trip_result = deps.api_keys.trip(ctx.id).await;
         let detail = match trip_result {
             Ok(_) => "レート制限を超過したため API キーをトリップしました".to_string(),
@@ -1139,9 +1243,7 @@ async fn execute_write_gated(
             }
         };
         let row = WriteAuditRow::new(
-            ctx.id,
-            ctx.name.clone(),
-            ctx.prefix.clone(),
+            principal.audit(),
             resolved.tag_id,
             resolved.tag_name.clone(),
             WriteAuditAction::RateLimitTripped,
@@ -1185,9 +1287,7 @@ async fn execute_write_gated(
     // にする(`ConvertedValue::as_audit_value`のdoc comment参照 - このモジュール
     // の doc comment 「気づいた設計上の問題」にも既知の限界として記載)。
     let pending_row = WriteAuditRow::new(
-        ctx.id,
-        ctx.name.clone(),
-        ctx.prefix.clone(),
+        principal.audit(),
         resolved.tag_id,
         resolved.tag_name.clone(),
         WriteAuditAction::Write,
@@ -1346,7 +1446,7 @@ pub struct BatchEntryOutcome {
 /// 6. **per-entry 結果を入力順で返す**。
 pub async fn execute_write_batch(
     deps: &WriteDeps<'_>,
-    ctx: &ApiKeyContext,
+    principal: WritePrincipal<'_>,
     entries: Vec<(String, Option<RequestedValue>)>,
 ) -> Vec<BatchEntryOutcome> {
     // -1. 件数上限(#954、多層防御)。transport の入口検査(REST/MCP)を通った後は
@@ -1426,12 +1526,28 @@ pub async fn execute_write_batch(
     // (DB を待たない。#945 の総点検)。
     if !rejected.is_empty() {
         let map = deps.manager.tag_map();
-        deps.write_audit.record_rejections(
-            rejecting_key(ctx),
-            rejected
-                .iter()
-                .map(|&(tag, reason)| (rejection_tag_id(&map, tag), tag, reason)),
-        );
+        match principal {
+            WritePrincipal::ApiKey { ctx, channel } => deps.write_audit.record_rejections(
+                rejecting_key(ctx, channel),
+                rejected
+                    .iter()
+                    .map(|&(tag, reason)| (rejection_tag_id(&map, tag), tag, reason)),
+            ),
+            WritePrincipal::AdminUi { .. } => {
+                for &(tag, reason) in &rejected {
+                    let tag_id = rejection_tag_id(&map, tag);
+                    insert_admin_ui_rejection(
+                        deps,
+                        principal,
+                        tag_id,
+                        tag,
+                        reason,
+                        &AuditClaim::default(),
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     if prepare_results.iter().any(Result::is_err) {
@@ -1459,9 +1575,7 @@ pub async fn execute_write_batch(
     if !deps.write_control.is_enabled() {
         for p in &prepared {
             let row = WriteAuditRow::new(
-                ctx.id,
-                ctx.name.clone(),
-                ctx.prefix.clone(),
+                principal.audit(),
                 p.tag_id,
                 p.tag_name.clone(),
                 WriteAuditAction::Write,
@@ -1494,6 +1608,37 @@ pub async fn execute_write_batch(
             .collect()
     };
     if exceeded.iter().any(|&x| x) {
+        // #1280(§6): 管理 UI は `trip` を呼ばず、超えたエントリに
+        // `suppressed_rate_limited` の行だけを残す(単票と同じ)。
+        let WritePrincipal::ApiKey { ctx, .. } = principal else {
+            for (p, &was_exceeded) in prepared.iter().zip(&exceeded) {
+                if !was_exceeded {
+                    continue;
+                }
+                let row = WriteAuditRow::new(
+                    principal.audit(),
+                    p.tag_id,
+                    p.tag_name.clone(),
+                    WriteAuditAction::Write,
+                    WriteAuditResult::SuppressedRateLimited,
+                )
+                .with_value_requested_opt(p.value.as_audit_value())
+                .with_value_requested_text(p.value.as_audit_text())
+                .with_detail(ADMIN_UI_RATE_LIMITED_DETAIL);
+                if let Err(err) = deps.write_audit.insert_row(&row).await {
+                    eprintln!(
+                        "banto-hub: 書き込み監査(suppressed_rate_limited、管理画面のバッチ)の記録に失敗しました: {err}"
+                    );
+                }
+            }
+            return prepared
+                .into_iter()
+                .map(|p| BatchEntryOutcome {
+                    tag: p.tag_name,
+                    result: Err(WriteRejection::RateLimited),
+                })
+                .collect();
+        };
         let trip_result = deps.api_keys.trip(ctx.id).await;
         let detail = match trip_result {
             Ok(_) => "レート制限を超過したため API キーをトリップしました".to_string(),
@@ -1506,9 +1651,7 @@ pub async fn execute_write_batch(
                 continue;
             }
             let row = WriteAuditRow::new(
-                ctx.id,
-                ctx.name.clone(),
-                ctx.prefix.clone(),
+                principal.audit(),
                 p.tag_id,
                 p.tag_name.clone(),
                 WriteAuditAction::RateLimitTripped,
@@ -1594,9 +1737,7 @@ pub async fn execute_write_batch(
             }
         };
         let pending_row = WriteAuditRow::new(
-            ctx.id,
-            ctx.name.clone(),
-            ctx.prefix.clone(),
+            principal.audit(),
             p.tag_id,
             p.tag_name.clone(),
             WriteAuditAction::Write,
@@ -1666,9 +1807,7 @@ pub async fn execute_write_batch(
                 }
             };
             let pending_row = WriteAuditRow::new(
-                ctx.id,
-                ctx.name.clone(),
-                ctx.prefix.clone(),
+                principal.audit(),
                 p.tag_id,
                 p.tag_name.clone(),
                 WriteAuditAction::Write,

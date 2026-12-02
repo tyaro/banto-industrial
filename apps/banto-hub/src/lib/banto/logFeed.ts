@@ -56,11 +56,20 @@ export interface WriteLogEntry {
 	value: number | null;
 	value_text: string | null;
 	detail: string | null;
-	api_key_id: number;
-	api_key_name: string;
+	/** #1280: 書き込みの口（`rest`・`grpc`・`mcp`・`admin_ui`。0113 より前の行と拒否のあふれは `api`）。 */
+	channel: string;
+	/** #1280: 管理 UI の書き込みは null。 */
+	api_key_id: number | null;
+	/** #1280: 管理 UI の書き込みは null。 */
+	api_key_name: string | null;
 	api_key_prefix: string | null;
 	correlation_id: string | null;
 	operator_claim: string | null;
+	/** #1280: 管理 UI の書き込みの操作者（API キーの書き込みは null）。 */
+	actor_username: string | null;
+	actor_id: number | null;
+	/** #1280: 認証の方式（`account`・`grant:commissioning`）。 */
+	actor_kind: string | null;
 }
 
 /** 操作・認証の監査の行（管理者だけ）。 */
@@ -526,7 +535,8 @@ export function logRowView(entry: LogFeedEntry): LogRowView {
 				target: entry.tag_name,
 				result: WRITE_RESULT_LABELS[entry.result] ?? entry.result,
 				tone: WRITE_ALERT_RESULTS.has(entry.result) ? 'alert' : 'normal',
-				who: entry.api_key_name,
+				// #1280: 管理 UI の書き込みは API キーが無い（見せ方は PR2 で整える）。
+				who: entry.api_key_name ?? entry.actor_username ?? '',
 				description: truncate(parts.join(' / '))
 			};
 		}

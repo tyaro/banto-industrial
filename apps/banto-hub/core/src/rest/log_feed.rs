@@ -344,13 +344,48 @@ pub(super) struct WriteLogEntry {
     value_text: Option<String>,
     /// 失敗の理由・拒否の数など。
     detail: Option<String>,
-    api_key_id: i64,
-    /// 書き込みの時点の API キーの名前。
-    api_key_name: String,
+    /// 書き込みの口（`rest`・`grpc`・`mcp`・`admin_ui`。0113 より前の行と拒否のあふれの
+    /// 行は `api`）。#1280。
+    channel: String,
+    /// 管理 UI の書き込み（`channel: "admin_ui"`）は `null`。
+    api_key_id: Option<i64>,
+    /// 書き込みの時点の API キーの名前。管理 UI の書き込みは `null`。
+    api_key_name: Option<String>,
     api_key_prefix: Option<String>,
     correlation_id: Option<String>,
     /// 呼び出し側の自己申告の操作者（Hub は確かめていない）。
     operator_claim: Option<String>,
+    /// 管理 UI の書き込みの操作者（認証されたセッション。ログインなしは組み込みの
+    /// `admin`）。API キーの書き込みは `null`。#1280。
+    actor_username: Option<String>,
+    /// 操作者の `users.id`。
+    actor_id: Option<i64>,
+    /// 認証の方式（`account`・`grant:commissioning`）。
+    actor_kind: Option<String>,
+}
+
+/// `hub_write_audit` の 1 行（[`fetch_writes`] の読み出し。列が多く組では読めないので名前で読む）。
+#[derive(sqlx::FromRow)]
+struct WriteAuditFeedRow {
+    id: i64,
+    change_seq: i64,
+    ts_ms: i64,
+    action: String,
+    result: String,
+    tag_id: i64,
+    external_name_snapshot: String,
+    value_requested: Option<f64>,
+    value_requested_text: Option<String>,
+    detail: Option<String>,
+    channel: String,
+    api_key_id: Option<i64>,
+    api_key_name_snapshot: Option<String>,
+    api_key_prefix_snapshot: Option<String>,
+    correlation_id: Option<String>,
+    operator_claim: Option<String>,
+    actor_username: Option<String>,
+    actor_id: Option<i64>,
+    actor_kind: Option<String>,
 }
 
 /// 操作・認証の監査の行（管理者だけ）。
@@ -713,32 +748,13 @@ async fn fetch_writes(
     let (range, order) = window.clauses("change_seq", "ts", "id");
     let ts_ms = text_ts_ms("ts");
     let sql = format!(
-        "SELECT id, change_seq, {ts_ms}, action, result, tag_id, external_name_snapshot, \
-                value_requested, value_requested_text, detail, api_key_id, \
-                api_key_name_snapshot, api_key_prefix_snapshot, correlation_id, operator_claim \
+        "SELECT id, change_seq, {ts_ms} AS ts_ms, action, result, tag_id, external_name_snapshot, \
+                value_requested, value_requested_text, detail, channel, api_key_id, \
+                api_key_name_snapshot, api_key_prefix_snapshot, correlation_id, operator_claim, \
+                actor_username, actor_id, actor_kind \
          FROM hub_write_audit WHERE {range} {order} LIMIT ?"
     );
-    #[allow(clippy::type_complexity)]
-    let mut query = sqlx::query_as::<
-        _,
-        (
-            i64,
-            i64,
-            i64,
-            String,
-            String,
-            i64,
-            String,
-            Option<f64>,
-            Option<String>,
-            Option<String>,
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(sqlx::AssertSqlSafe(sql));
+    let mut query = sqlx::query_as::<_, WriteAuditFeedRow>(sqlx::AssertSqlSafe(sql));
     if let Window::After(after) = window {
         query = query.bind(after);
     }
@@ -750,47 +766,33 @@ async fn fetch_writes(
         .map_err(storage)?;
     let rows = rows
         .into_iter()
-        .map(
-            |(
-                id,
-                change_seq,
-                ts_ms,
-                action,
-                result,
-                tag_id,
-                tag_name,
-                value,
-                value_text,
-                detail,
-                api_key_id,
-                api_key_name,
-                api_key_prefix,
-                correlation_id,
-                operator_claim,
-            )| {
-                (
-                    change_seq,
-                    LogFeedEntry::Write(WriteLogEntry {
-                        id,
-                        key: format!("w:{id}"),
-                        ts_ms,
-                        change_seq,
-                        action,
-                        result,
-                        tag_id,
-                        tag_name,
-                        value,
-                        value_text,
-                        detail,
-                        api_key_id,
-                        api_key_name,
-                        api_key_prefix,
-                        correlation_id,
-                        operator_claim,
-                    }),
-                )
-            },
-        )
+        .map(|row| {
+            (
+                row.change_seq,
+                LogFeedEntry::Write(WriteLogEntry {
+                    id: row.id,
+                    key: format!("w:{}", row.id),
+                    ts_ms: row.ts_ms,
+                    change_seq: row.change_seq,
+                    action: row.action,
+                    result: row.result,
+                    tag_id: row.tag_id,
+                    tag_name: row.external_name_snapshot,
+                    value: row.value_requested,
+                    value_text: row.value_requested_text,
+                    detail: row.detail,
+                    channel: row.channel,
+                    api_key_id: row.api_key_id,
+                    api_key_name: row.api_key_name_snapshot,
+                    api_key_prefix: row.api_key_prefix_snapshot,
+                    correlation_id: row.correlation_id,
+                    operator_claim: row.operator_claim,
+                    actor_username: row.actor_username,
+                    actor_id: row.actor_id,
+                    actor_kind: row.actor_kind,
+                }),
+            )
+        })
         .collect();
     let (entries, position, more) = window.settle(rows, head, limit);
     Ok(Fetched {
