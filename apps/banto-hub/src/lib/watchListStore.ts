@@ -44,8 +44,16 @@
  *    なら当てず書かない（`base` = サーバーの値）。
  * 4. 結果がサーバーの値と違う（壊れた値に操作で中身ができた場合も）なら、条件付きで書く
  *    （`updateUiSetting`、tyaro/banto#786）。別のタブが間に書いて `conflict` になったら、その
- *    値に当て直す（apply は同期・純粋で、操作が冪等なので何度当ててもよい）。応答だけ失われた
- *    書き込みは送り直さず、読み直して確かめる。セッションが替わったら `unauthorized` で止まる。
+ *    値に当て直す（apply は同期で、何度当ててもよい）。応答だけ失われた書き込みは送り直さず、
+ *    読み直して確かめる（違う値なら当て直す）。セッションが替わったら `unauthorized` で止まる。
+ *    上限があるので、操作の束はそのままでは冪等でない（99 件に「200・201 を足す → 1 を外す」を
+ *    当てると 201 が上限で落ちて 99 件になり、もう一度当てると 201 が入る）。そこで、書く値に
+ *    決めた当て方で上限で落とした id は、その書き込みが入った・入ったか分からないときに、操作ごとに
+ *    覚え（`limitDropped`）、以後の当て直し・再送・次の周回でもその操作から外したまま当てる（上限で
+ *    落ちた件数には数え続ける）。これで束は「自分の結果にもう一度当てても同じ」になり、応答の失われた
+ *    書き込みの後に、一度上限で落とした id を後から足すことがない（PR #1393 のオーナーのレビュー）。
+ *    conflict など確かに書かれていなかった書き込みでは覚えず、当て直しで枠が空いていれば足す。書かない
+ *    当て方（照会のための見送り・同じ値）でも覚えない。
  *    上限で操作を落とす値を書くのは、書く相手の値と操作で足す id のどれもが `dead`・`known` にあるか、
  *    この周回で照会を済ませた（`verifyWithin` に渡した）ものであるときだけ。そうでなければ書かずに
  *    周回をやり直す（次の周回は最初の GET で上限超えになり照会が走る。PR #1393 のレビュー）。
@@ -59,9 +67,9 @@
  *    {@link RETRY_MAX_MS} を上限に待って再送する（ページが隠れている間は待つ）。新しい操作・
  *    `retryNow()`（config_changed・窓の「今すぐ再試行」）は待ちを打ち切ってすぐ周回する。
  *
- * 操作は当て直しても同じ結果になる（足すは重複を足さず、外すは無ければ何もしない）。PUT が
- * 届いて応答だけ失われても、次の周回の GET に入っているので PUT なしで確定する。別のタブが
- * 足した分も、毎回サーバーの値に当てるので消えない。
+ * 操作は当て直しても同じ結果になる（足すは重複を足さず、上限で落とした id は覚えて外したまま、
+ * 外すは無ければ何もしない）。PUT が届いて応答だけ失われても、次の周回の GET に入っているので
+ * PUT なしで確定する。別のタブが足した分も、毎回サーバーの値に当てるので消えない。
  *
  * 写し（localStorage `banto.watch.v1.<持ち主>`）: 最初の描画に使う。書くのは周回の成功の後だけ、
  * かつ持ち主が作った時点と同じときだけ。持ち主が分からなければ読まず書かない。デスクトップ版は
@@ -72,7 +80,12 @@
  *   出して知らせる）。
  * - `clear`（すべて外す）は、書く時点の値の全部を外す。条件付きにしても、別のタブが先に足した分も外す。
  */
-import { getSessionController, updateUiSetting, type UiSettingsProvider } from '@banto/admin-core';
+import {
+	getSessionController,
+	ProviderError,
+	updateUiSetting,
+	type UiSettingsProvider
+} from '@banto/admin-core';
 import { getUiSettings } from './banto/setup';
 import {
 	applyWatchOp,
@@ -205,6 +218,25 @@ function isAuthError(error: unknown): boolean {
 	return kind === 'unauthorized' || kind === 'forbidden';
 }
 
+/**
+ * 書き込みが確かに書かれなかったか（banto の `isDefiniteRefusal` と conflict）。通信の失敗・5xx・
+ * `other`・`storage` は入ったか分からないので false。
+ */
+function isDefiniteNoWrite(error: unknown): boolean {
+	if (!(error instanceof ProviderError) || error.networkFailure !== undefined) return false;
+	switch (error.body.kind) {
+		case 'conflict':
+		case 'validation':
+		case 'bad_request':
+		case 'unauthorized':
+		case 'forbidden':
+		case 'not_found':
+			return true;
+		default:
+			return false;
+	}
+}
+
 export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListStore {
 	const currentOwner = deps.owner ?? defaultOwner;
 	const owner = currentOwner();
@@ -236,6 +268,11 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 	let base: number[] | null = null;
 	let ops: WatchOp[] = [];
 	const dead = new Set<number>();
+	/**
+	 * 足す操作ごとの、上限で落とした id（書こうとした値で落としたもの）。以後の当て直し・再送・
+	 * 次の周回でも、その操作から外したままにする（冒頭の手順 4、PR #1393 のオーナーのレビュー）。
+	 */
+	const limitDropped = new WeakMap<WatchOp, Set<number>>();
 	/** 生きていると分かっている id（`setKnownLiveIds`）。`null` はまだ渡されていない。 */
 	let known: Set<number> | null = null;
 	/** 照会中の id と、その結果（不明は `undefined`）。同じ id の照会を重ねない。 */
@@ -253,7 +290,7 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 
 	function computeList(): number[] {
 		let next = withoutIds(base ?? initial, dead);
-		for (const op of ops) next = applyWatchOp(next, withoutDeadInOp(op, dead)).list;
+		for (const op of ops) next = applyWatchOp(next, opToApply(op)).list;
 		return next;
 	}
 
@@ -328,19 +365,55 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 		}
 	}
 
-	/** サーバーの値から `dead` を除き、操作を順に当てる（上限で落ちた件数も数える）。 */
+	/** 当てる形の操作: 足す `ids` から `dead` と、その操作で前に上限で落とした id を除く。 */
+	function opToApply(op: WatchOp): WatchOp {
+		const withoutDead = withoutDeadInOp(op, dead);
+		const dropped = limitDropped.get(op);
+		if (withoutDead.kind !== 'add' || dropped === undefined || dropped.size === 0)
+			return withoutDead;
+		return { kind: 'add', ids: withoutDead.ids.filter((id) => !dropped.has(id)) };
+	}
+
+	/**
+	 * サーバーの値から `dead` を除き、操作を順に当てる（上限で落ちた件数も数える）。前に上限で
+	 * 落とした id（`limitDropped`）は当てず、当てる値にまだ入っていなければ上限で落ちた件数に
+	 * 数える（入っていれば重複で、上限には関係ない）。`newlyDropped` は、この当て方で新しく上限で
+	 * 落ちた id（書く値に決めたときだけ `limitDropped` に足す）。
+	 */
 	function applyPending(
 		server: readonly number[],
 		pending: readonly WatchOp[]
-	): { list: number[]; overLimit: number } {
+	): { list: number[]; overLimit: number; newlyDropped: Map<WatchOp, number[]> } {
 		let applied = withoutIds(server, dead);
 		let overLimit = 0;
+		const newlyDropped = new Map<WatchOp, number[]>();
 		for (const op of pending) {
-			const result = applyWatchOp(applied, withoutDeadInOp(op, dead));
+			const dropped = limitDropped.get(op);
+			if (dropped !== undefined) {
+				for (const id of dropped) if (!dead.has(id) && !applied.includes(id)) overLimit += 1;
+			}
+			const target = opToApply(op);
+			const result = applyWatchOp(applied, target);
 			applied = result.list;
 			overLimit += result.overLimit;
+			if (target.kind === 'add' && result.overLimit > 0) {
+				const fresh = target.ids.filter((id) => !applied.includes(id));
+				if (fresh.length > 0) newlyDropped.set(op, fresh);
+			}
 		}
-		return { list: applied, overLimit };
+		return { list: applied, overLimit, newlyDropped };
+	}
+
+	/** 書く値に決めた当て方で落とした id を、操作ごとに覚える（以後も落としたまま）。 */
+	function rememberDropped(newlyDropped: ReadonlyMap<WatchOp, readonly number[]>): void {
+		for (const [op, ids] of newlyDropped) {
+			let set = limitDropped.get(op);
+			if (set === undefined) {
+				set = new Set<number>();
+				limitDropped.set(op, set);
+			}
+			for (const id of ids) set.add(id);
+		}
 	}
 
 	function ownerChanged(): boolean {
@@ -441,7 +514,10 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 			const broken = raw !== null && raw !== '' && parsed === undefined;
 			if (!sameWatchList(next, server) || (broken && next.length > 0)) {
 				// 条件付きで書く（tyaro/banto#786）。別のタブが間に書いて conflict になったら、
-				// updateUiSetting がその値で apply をやり直す。apply は同期・純粋・冪等。
+				// updateUiSetting がその値で apply をやり直す。apply は同期で、上限で落とした id は
+				// 書く値に決めたときに控え（staged）、その書き込みが入った・入ったか分からないときだけ
+				// 覚える（覚えた id は当てないので、自分の結果に当て直しても同じ。conflict など確かに
+				// 書かれていなければ覚えず、当て直しで枠が空けば足す）。
 				// 最後に呼ばれた apply の結果を控え、成功後の base・写し・知らせに使う。
 				let written = applied;
 				// 上限で操作を落とす値を書くのは、書く相手の値と、操作で足す id のどれもが、dead・known
@@ -453,9 +529,35 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 				const unchecked = (id: number): boolean =>
 					!verifiedThisCycle.has(id) && !dead.has(id) && !(known?.has(id) ?? false);
 				let needsVerify = false;
+				let staged: ReadonlyMap<WatchOp, readonly number[]> | null = null;
+				// set の結果で staged を覚える・捨てる。get・remove・sessionGuard は元のまま。set は
+				// 同期のうちに元の set を呼ぶ（banto は呼んだ瞬間にセッションを捕まえる。間に await を挟まない）。
+				const rememberingProvider: UiSettingsProvider = {
+					get: (key) => provider.get(key),
+					remove: (key, options) => provider.remove(key, options),
+					set: (key, value, options) => {
+						const mine = staged;
+						staged = null;
+						const result = provider.set(key, value, options);
+						return result.then(
+							(r) => {
+								if (mine !== null) rememberDropped(mine);
+								return r;
+							},
+							(error: unknown) => {
+								if (mine !== null && !isDefiniteNoWrite(error)) rememberDropped(mine);
+								throw error;
+							}
+						);
+					},
+					...(provider.sessionGuard !== undefined
+						? { sessionGuard: () => provider.sessionGuard!() }
+						: {})
+				};
 				try {
-					await updateUiSetting(provider, keys.setting, (current) => {
+					await updateUiSetting(rememberingProvider, keys.setting, (current) => {
 						needsVerify = false;
+						staged = null;
 						const currentParsed = parseWatchList(current);
 						const currentList = currentParsed ?? [];
 						written = applyPending(currentList, pending);
@@ -476,6 +578,9 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 						) {
 							return current;
 						}
+						// 書こうとした値で落とした id は、その書き込みが入った・入ったか分からないときに
+						// 覚える（rememberingProvider）。
+						staged = written.newlyDropped;
 						return serializeWatchList(written.list);
 					});
 				} catch (error) {

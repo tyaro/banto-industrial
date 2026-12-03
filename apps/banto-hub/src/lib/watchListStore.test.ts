@@ -677,6 +677,60 @@ describe('createWatchListStore', () => {
 		store.dispose();
 	});
 
+	it('11b: 上限で落とした id は、応答の失われた書き込みの後の当て直しでも足さない（#1393 のオーナーのレビュー）', async () => {
+		const server = fakeProvider(serializeWatchList(range(1, 99)));
+		const checker = fakeChecker();
+		let shown = false;
+		let wake: (() => void) | null = null;
+		const { store, changes } = setup(server, {
+			checkTagIds: checker.check,
+			visible: () => shown,
+			onVisible: (listener) => {
+				wake = listener;
+				return () => {
+					wake = null;
+				};
+			}
+		});
+		store.setKnownLiveIds([...range(1, 99), 200, 201, 300]);
+		// 2 つの操作を同じ周回で当てる（隠れている間に溜める）。
+		store.apply({ kind: 'add', ids: [200, 201] });
+		store.apply({ kind: 'remove', id: 1 });
+		// PUT（[2..99, 200]、201 は上限で落ちた）は書いたうえで応答を失い、その間に別のタブが
+		// 2 を外して 300 を足す。
+		server.set.mockImplementationOnce(async (key: string, value: string) => {
+			server.write(key, value);
+			server.write(KEY, serializeWatchList([...range(3, 99), 200, 300]));
+			throw new ProviderError({ kind: 'other', message: 'response lost' });
+		});
+		shown = true;
+		(wake as (() => void) | null)?.();
+		await settle();
+		expect(server.saved()).toBe(serializeWatchList([...range(3, 99), 200, 300]));
+		expect(store.list).not.toContain(201);
+		expect(store.status).toBe('saved');
+		expect(changes[changes.length - 1].overLimit).toBe(1);
+		store.dispose();
+	});
+
+	it('11c: conflict（確実に書かれていない）の後に別のタブが枠を空けたら、上限で落としかけた id も足す', async () => {
+		const server = fakeProvider(serializeWatchList(range(1, 99)));
+		const { store, changes } = setup(server);
+		await store.load();
+		store.apply({ kind: 'add', ids: [200, 201] });
+		// 最初の PUT（[1..99, 200]、201 は上限で落ちる）の前に別のタブが 1 を外し、conflict になる。
+		// 書かれていないので落とした id は覚えず、当て直しでは枠が空いていて 200・201 ともに入る。
+		server.set.mockImplementationOnce(async (key: string, value: string, options) => {
+			server.write(key, serializeWatchList(range(2, 99)));
+			return server.setImpl(key, value, options);
+		});
+		await settle();
+		expect(server.saved()).toBe(serializeWatchList([...range(2, 99), 200, 201]));
+		expect(store.list).toEqual([...range(2, 99), 200, 201]);
+		expect(changes.map((c) => c.overLimit).filter((n) => n > 0)).toEqual([]);
+		store.dispose();
+	});
+
 	it('9a: unauthorized は blocked で、再送せず写しも書かない', async () => {
 		const server = fakeProvider();
 		const { store, storage } = setup(server);
