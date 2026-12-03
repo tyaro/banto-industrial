@@ -197,9 +197,10 @@ describe('createHubDockLayoutStore（持ち主の照合）', () => {
 describe('createHubDockLayoutStore（beforeBaseline）', () => {
 	it('既定で始めたときだけ呼び、直した配置は基準になって書かれない', async () => {
 		vi.useFakeTimers();
-		let t!: ReturnType<typeof setup>;
-		const beforeBaseline = vi.fn(() => t.pane.set(saved(0.9)));
-		t = setup({ beforeBaseline });
+		const ref: { t?: ReturnType<typeof setup> } = {};
+		const beforeBaseline = vi.fn(() => ref.t?.pane.set(saved(0.9)));
+		const t = setup({ beforeBaseline });
+		ref.t = t;
 		t.mount('fresh');
 		expect(beforeBaseline).toHaveBeenCalledTimes(1);
 		// 部品が直した配置を報告しても、基準と同じなので書かない。
