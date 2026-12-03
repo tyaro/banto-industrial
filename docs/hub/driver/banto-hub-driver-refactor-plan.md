@@ -156,7 +156,7 @@ external-db-design §9.5 の形で作る。
 | 5   | `pending_changes.rs`                                                         | 5240-6023                                                                                                                                                                                       |
 | 6   | `sink.rs`                                                                    | 6764-7235                                                                                                                                                                                       |
 | 7   | `tag_space.rs`・`admin_status.rs`・`write.rs`                                | `/api/v1` 読み取り（7236-8256）・管理の状態と値（8257-8949）・書き込み（8950-9322）・`/api/v1` 認証と `tag_space_router`（9401-9693）                                                           |
-| 8   | `openapi.rs`・`commissioning.rs`・`expression.rs`                            | 9323-9400・9687-9693・9694-9811。表から漏れていた #342 の式チェック・関数表も `expression.rs` へ移した（2026-10-20）                                                                            |
+| 8   | `openapi.rs`・`local_admin.rs`・`expression.rs`                              | 9323-9400・9687-9693・9694-9811。表から漏れていた #342 の式チェック・関数表も `expression.rs` へ移した（2026-10-20）                                                                            |
 
 - 親（`rest.rs`）に残すもの: モジュール文書（1-85）、`use` とre-export、共通の認証部品（158-604）、ルーターの組み立て（`api_router_with_controller_mode` ほか 9812-10339）。
 - **テスト（10340-18904 の `mod tests`）は最後に別 PR で**、バナーコメント（API keys 11371、store 16046、sink 17579 など）を境に `rest/tests/<名前>.rs` へ分ける。共通の補助関数（`test_env`・`router_with_token`・`session_*` など）は `rest/tests/common.rs` に `pub(super)` で置く。前例: `apps/chronogazer/core/src/rest/local_grant_tests.rs`。

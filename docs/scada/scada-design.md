@@ -1150,7 +1150,7 @@ banto-tagclient-design.md §3.1 / §4.4 は stable ID のみ）。レビュー�
 #### ID を使わない理由（オーナー判断）
 
 - **ID に束縛が引っ張られると変更しにくい。** 削除して同名で作り直す、CSV を再取り込みする、接続を作り直す、
-  といった試運転中の操作で ID は変わる。名前が同じでも ID 束縛は切れる。ChronoGazer の Hub ドライバは
+  といった立ち上げ中の操作で ID は変わる。名前が同じでも ID 束縛は切れる。ChronoGazer の Hub ドライバは
   この回避策（`apps/chronogazer/core/src/hub.rs` の fingerprint）を既に抱えている
 - **環境をまたぐと ID は持ち越せない。** Hub の config package は名前で往復する
 - **Hub の公開契約はすべて名前。** REST の書き込み先、WS の subscribe、write scope のパターン、MQTT トピック、

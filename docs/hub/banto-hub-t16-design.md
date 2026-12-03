@@ -355,7 +355,7 @@ banto-hub-core --lib`（305 passed, 4 ignored）/ 影響する結合テスト
 >    に追加して解消した（`db20794`）。
 > 3. **管理 UI の状態取得が `/api/v1/*` を使っていた**: `hubStatus.ts` が
 >    `/api/v1/status`・`/api/v1/values` を叩いており、これらは
->    `require_tag_space_auth`（API キー認証）固定で試運転モードのバイパス
+>    `require_tag_space_auth`（API キー認証）固定でローカル管理モードのバイパス
 >    対象外（tag-server-design.md §5.6「管理 UI と `/api/v1/*` の境界」
 >    参照）のため 401 になり、`hostSwitchGate.isPreflightOk` が構成
 >    revision の取得失敗で連鎖的に切替ゲートを閉じていた。管理系

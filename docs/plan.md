@@ -4,7 +4,7 @@
 状態: **進行中。2026-11-19: ChronoGazer の初回セットアップ画面の「続き（未着手）」を実装の現状に直した。2026-10-16: #201 の診断用 OPC UA Phase 2 を実装。2026-10-14: #589（Hub と sink のサービスが OS のシャットダウンで最終 flush する）を実装。I系（I0〜I6）実装済み（I6 = banto-broker として抽出済み）、
 W系（relay-wright）は W5 まで実装済みだったが **2026-09-17 に凍結**（構想の練り直し、§4b）、
 **2026-09-24 に main から外してタグ `archive/relay-wright-2026-09-24` に退避した**。T系（タグサーバー、
-§4c）は T0〜T21 実装済み（試運転モード/ロックダウン・収集開始停止 UI・タグ名
+§4c）は T0〜T21 実装済み（ローカル管理モード/ロックダウン・収集開始停止 UI・タグ名
 一意性の収集グループ内一意への緩和・T19 UX 群・T20 文字列/構造体/レシピ/ビット・
 T21 構成補助 MCP 管理面を含む、2026-09-06）。残 T18-5c/d（Windows
 実機往復・72h soak = 実機必須）と実機・需要待ちの #210/#211/#123。2026-10-14: SLMP の CPU 種別を接続ごとに選べるようにした（#605、既定 R。アクセスルートは未露出）。2026-09-24: I3a に記録時刻と
@@ -236,7 +236,7 @@ CollectorManager の外で生存」（tag-server-design.md §6-5）。
 2026-08-09 決定分（T14〜T18、詳細は
 [banto-hub-desktop-plan.md](hub/banto-hub-desktop-plan.md)）: banto-hub を共通 Hub
 ランタイムから「アプリホスト」「サービスホスト」の2ホストで駆動し、初回起動は
-収集を開始せず、タグ登録→全 PLC シミュレーション→実機試運転→サービス常時運転化
+収集を開始せず、タグ登録→全 PLC シミュレーション→実機の立ち上げ→サービス常時運転化
 までを1つの製品 UI で完結させる。**運転中の構成編集は方針改定済み**（2026-08-09
 時点の「一律ロック」から、2026-08-11 追補で「編集はキュー化、反映は手動適用、
 適用前キャンセル可」へ変更）。§4.3 のオンライン部分再構成基盤は内部維持し、
@@ -443,7 +443,7 @@ I1 CRUD の rebuild 失敗握り潰しは全構成 preflight へ置き換える�
     #431 の例外が無い通常の操作で、判断は `require_session` の通常の操作と同じ）。
   - **wire・監査の語彙の変化**: `PUT /api/audit-log/config` の成功は `settings_change` / `settings`
     （以前は `update` / `audit_log_config`）、`/api/audit-log/config` の拒否の resource も `settings`。
-    監査ログ一覧の応答に `deletionEpoch`（#248 の受け皿）、読めない `asOfId` は JSON の 400。試運転の
+    監査ログ一覧の応答に `deletionEpoch`（#248 の受け皿）、読めない `asOfId` は JSON の 400。ローカル管理の
     grant での change-password は 403。詳細は [banto-hub-operations.md](hub/banto-hub-operations.md)
     §1「初回セットアップの運用」・§9「監査ログに残るもの」と `apps/banto-hub/core/src/rest.rs` の
     モジュール doc。版（v0.2.0-alpha.28）は上げていない。
@@ -582,7 +582,7 @@ I1 CRUD の rebuild 失敗握り潰しは全構成 preflight へ置き換える�
       シェル起動の決定は banto-hub の T16-2 と同様、Windows サービス + インストーラ）で R0 §4 を満たす。
     - **H7 UI とエンジンは localhost REST で話す**（banto-hub と同じ。新しい IPC は作らない）。
     - **H8 サービス運用ではデスクトップの自動ログインを loopback grant に置き換える**（banto-hub の
-      試運転 grant と同じ型）。
+      ローカル管理 grant と同じ型）。
     - **H9 データの置き場所は `%APPDATA%` から ProgramData へ移す**。**既存の `%APPDATA%` のデータは移行しない
       （不要、2026-10-12 オーナー決定）**。初回にログと画面で 1 回だけ旧データが使われない旨を案内し、自動では消さない。
     - **H10 サービスは Hub の API キーを machine スコープの DPAPI でファイルに保存する**。

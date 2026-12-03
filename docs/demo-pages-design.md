@@ -46,12 +46,12 @@ banto・temp-scada と同じく、インストールせずにブラウザで画�
 
 模擬の `/api/auth/*` が、いつもログイン済みの admin を返す（`identity` は `{ id, name, role: 'admin' }`）。
 
-- Hub の通常の「ログイン無し」は試運転の grant（`grants.commissioning`）なので、そのまま使うと試運転の表示やロックダウンの操作が画面に出る。デモでは使わず、ログイン済みの利用者として始める。トークンの置き方（起動の前に保存しておくか、grant の応答で渡すか）は、画面に試運転の表示が出ない方を実装の PR で選ぶ。
+- Hub の通常の「ログイン無し」はローカル管理の grant（`grants.localAdmin`）なので、そのまま使うとローカル管理の表示やロックダウンの操作が画面に出る。デモでは使わず、ログイン済みの利用者として始める。トークンの置き方（起動の前に保存しておくか、grant の応答で渡すか）は、画面にローカル管理の表示が出ない方を実装の PR で選ぶ。
 - ChronoGazer は `localDesktop` の grant でもよいが、Hub と揃えてログイン済みの admin にする。
 - ChronoGazer の今の demo（InMemory・admin/admin のログイン・全部断る）は、この作りで置き換えて消す（互換は考えない）。
 - **模擬の利用者・認証はメモリだけに持つ**（2026-11-22 オーナーのレビュー）。Pages は `tyaro.github.io` のオリジンを banto・temp-scada のデモと共有するので、ほかのデモの設定やセッションを拾わない・残さない。
   - 模擬はトークンの中身で何も判断しない（どのトークンでも admin、トークンが無くても admin）。
-  - banto v10.2.0 で入った `createHttpAuthProvider({ storage: 'memory' })`（[tyaro/banto#838](https://github.com/tyaro/banto/issues/838)）を使い、トークンはメモリだけに持つ（storage には書かない。既定のキー `banto.auth.token` も読み書きしない）。メモリには初期のトークンを入れる口が無いので、provider を作った直後・`initBanto` の前に、模擬の `POST /api/auth/login`（固定のトークンを返す）でログインする（`startDemo()` が返す `signIn`、2026-12-03）。ログイン画面や試運転の表示は出さない。ログインが失敗したら、模擬の初期化の失敗と同じく `bantoReady` が reject する。
+  - banto v10.2.0 で入った `createHttpAuthProvider({ storage: 'memory' })`（[tyaro/banto#838](https://github.com/tyaro/banto/issues/838)）を使い、トークンはメモリだけに持つ（storage には書かない。既定のキー `banto.auth.token` も読み書きしない）。メモリには初期のトークンを入れる口が無いので、provider を作った直後・`initBanto` の前に、模擬の `POST /api/auth/login`（固定のトークンを返す）でログインする（`startDemo()` が返す `signIn`、2026-12-03）。ログイン画面やローカル管理の表示は出さない。ログインが失敗したら、模擬の初期化の失敗と同じく `bantoReady` が reject する。
   - テーマなどの保存が要るなら、デモ専用の接頭辞のキーにする（今の範囲では保存しない。§3.3）。
   - **実装の決定（2026-11-23）**: デモのビルドでは `localStorage`・`sessionStorage` の両方をタブの中のメモリの `Storage` に差し替える（`packages/demo-backend` の `installDemoStorage()`、各アプリの `src/hooks.client.ts` の最上位で、アプリのモジュールの読み込みより前に）。テーマ・ドックの配置・見張りの一覧・トークンなど既存の画面のコードが既定のキーで書いても、オリジンの本物の storage には何も残らず、ほかのデモの値も拾わない。`app.html` の FOUC 対策は JS の前に本物の `banto.theme`・`banto.preset` を**読むだけ**（書かない）なので、そのままにしている。
 
@@ -117,7 +117,7 @@ banto・temp-scada と同じく、インストールせずにブラウザで画�
    - 2b-2（#1310 でマージ済み、**公開の関門**）: メニューを対象の画面だけに絞り、対象外へ着いたら案内を出し、ログアウトを「デモを最初から」に替える（§3.4）。組み立てた成果物でメニュー操作も E2E（`public-gate.spec.ts`）で確かめ、`deploy-demo.yml` がそれを名指しで走らせる。
 3. Hub の `/tags`: 登録・編集・削除と WebSocket の値（#1311 でマージ済み）。
    - `apps/banto-hub/src/lib/demo/`: `hubState.ts`（接続 2・グループ 2・タグ 20 をメモリに持つ登録。必須・名前の重複・参照の存在・桁数・`expectedRevision` だけを検証し、変更のたびに `revision` を進めて通知）、`hubSeed.ts`・`hubDrivers.ts`（初期のデータと、本物と同じ種類の SLMP・Modbus/TCP の `/api/drivers`）、`hubRoutes.ts`（口）、`hubStream.ts`（`/api/v1/stream`）。
-   - 拾った口（`/tags` を開く・追加・編集・削除・接続の作成で要るもの）: `GET` の `/api/drivers`・`/api/plc-connections`・`/api/collection-groups`・`/api/tags`・`/api/tags/:id`・`/api/tags/group-counts`・`/api/tag-catalog`・`/api/log-feed`（下のログのパネル。記録は無いので空を返す）・`/api/status`・`/api/pending-changes`・`/api/commissioning/status`、`POST` の `/api/tags`・`/api/tags/list`・`/api/tags/parse-addresses`・`/api/tags/batch`・`/api/tags/batch-update`・`/api/tags/batch-delete`・`/api/plc-connections`・`/api/plc-connections/test`・`/api/collection-groups`、`PUT`・`DELETE` の `/api/tags/:id`・`/api/plc-connections/:id`・`/api/collection-groups/:id`。ここに無い口（診断・時計・設定パッケージなど）は 501。
+   - 拾った口（`/tags` を開く・追加・編集・削除・接続の作成で要るもの）: `GET` の `/api/drivers`・`/api/plc-connections`・`/api/collection-groups`・`/api/tags`・`/api/tags/:id`・`/api/tags/group-counts`・`/api/tag-catalog`・`/api/log-feed`（下のログのパネル。記録は無いので空を返す）・`/api/status`・`/api/pending-changes`・`/api/local-admin/status`、`POST` の `/api/tags`・`/api/tags/list`・`/api/tags/parse-addresses`・`/api/tags/batch`・`/api/tags/batch-update`・`/api/tags/batch-delete`・`/api/plc-connections`・`/api/plc-connections/test`・`/api/collection-groups`、`PUT`・`DELETE` の `/api/tags/:id`・`/api/plc-connections/:id`・`/api/collection-groups/:id`。ここに無い口（診断・時計・設定パッケージなど）は 501。
    - WebSocket は `stream.rs` と同じ形: `subscribe`（`tags` のパターン・`ids`）の直後に 1 回のスナップショット、以後は 250ms の評価でグループの周期（下限 500ms）ごとに**変わった値だけ**。登録が変わるたび `config_changed`。値は `packages/demo-backend/src/tagValues.ts` の純関数（単体の試験あり）。文字列のタグは本物と同じく数値の値を持たない（`v: null`）。接続が閉じたらタイマーを止める。
    - E2E: `e2e/tests-demo-pages/hub-tags.spec.ts`（初期のタグ・値が出て変わる・「再接続中…」が出ない・追加・編集・削除・送信 0 件・口の警告 0 件）。
 4. ChronoGazer: 今の demo を置き換え、`/tags` の登録（2026-11-23 に 4a・4b に分けた）。

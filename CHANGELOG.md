@@ -8,6 +8,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - banto を v10.2.0 に上げました（v9.1.1 から。Rust クレートと npm `@banto/*` とも。API・DB の migration の変更なし）。モーダル（Modal・Drawer・ConfirmDialog・コマンドパレット）が開いている間は外側が操作できなくなります（banto#1055）。
 - Hub の `/tags` のタグ削除の取り消し: モーダル（コマンドパレット・ドロワー・確認など）を開いている間は猶予（6 秒）が止まり、閉じたら残りの時間から数え直します（banto#1059。取り消しのトーストは実行・取り消しまで残ります）。
 - グリッドの列の絞り込みボタンの名前は、列によらず「絞り込み」になりました（banto#1035）。開いた後の絞り込みの dialog の名前は今までどおり「<列名>の絞り込み」です。
+- **破壊的変更**: Hub の「試運転モード」を「ローカル管理モード」へ改名しました（#1389、互換の別名は残していません）。外部のクライアントは新しい名前に直してください。REST は `/api/commissioning/status`・`/api/commissioning/lock-down` が `/api/local-admin/status`・`/api/local-admin/lock-down` に、grant は `POST /api/auth/grant/commissioning`（`grants.commissioning`）が `POST /api/auth/grant/localAdmin`（`grants.localAdmin`）に、`/api/auth/identity` の `kind` と監査の `actor_kind` は `commissioning` / `grant:commissioning` が `localAdmin` / `grant:localAdmin` に、合成の actor id も `localAdmin` になりました。elev のアクションは `revert-to-commissioning` が `revert-to-local-admin` に、監査の action は `commissioning_revert` が `local_admin_revert`、resource は `commissioning` が `local_admin` になりました。MCP の書き込みツールの説明も「ローカル管理モード」の言い方に変わりました。設定の鍵 `commissioning.locked_down` は変えていないので、ロックダウンの状態は引き継がれます（ロックダウン済みの Hub がローカル管理モードへ戻ることはありません）。ローカル管理のセッションで開いていた `/tags` の dock の配置は既定に戻ります。旧い Bootstrap SDK（temp-scada の固定版など）と混ぜると、初回接続・無効なキーの再発行が止まります（有効な保存済みキーは使えます）。組み合わせと更新の順は `docs/hub/banto-hub-client-bootstrap.md` の「7.1 #1389 をまたぐ版の組み合わせ」。
 
 ## v0.3.0-alpha.5 — 2026-11-30（参照用のタグ）
 

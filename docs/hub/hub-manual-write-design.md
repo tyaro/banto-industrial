@@ -69,8 +69,8 @@ REST:
 管理画面の認証:
 
 - `require_session` が `AuditActor`（`username`・`id`・`role`・`kind`）を要求に載せる。
-- `kind` は、ログインなら `account`、grant（同じ PC の試運転）なら `grant:commissioning`。**これが認証の方式の区別になる**。
-- Hub の grant は `audit_as_builtin_admin` を立てていない。そのため今のログインなしの操作は、banto の `audit_log` に `actor_username='commissioning'`・`actor_id=NULL` で残る。組み込みの `admin` には結びついていない。
+- `kind` は、ログインなら `account`、grant（同じ PC のローカル管理）なら `grant:localAdmin`。**これが認証の方式の区別になる**。
+- Hub の grant は `audit_as_builtin_admin` を立てていない。そのため今のログインなしの操作は、banto の `audit_log` に `actor_username='localAdmin'`・`actor_id=NULL` で残る。組み込みの `admin` には結びついていない。
 - タグの定義の編集は `require_editor`（Editor 以上）。
 - ロックダウンで grant は使えなくなり、ログインが要る。
 
@@ -141,13 +141,13 @@ pub enum ExternalChannel { Rest, Grpc, Mcp }
 
 `hub_write_audit` に migration（0113）で列を足し、主体を API キーかセッションのどちらかにする。表は作り直す（CHECK を変えるため。0107・0109 と同じやり方）。
 
-| 列               | 内容                                                 |
-| ---------------- | ---------------------------------------------------- |
-| `channel`        | `rest` / `grpc` / `mcp` / `admin_ui`。NOT NULL       |
-| `api_key_id`     | NULL を許す。`channel <> 'admin_ui'` のときだけ入る  |
-| `actor_username` | 管理 UI の操作者。ログインなしは `admin`（§5.1）     |
-| `actor_id`       | `users.id`。組み込みの `admin` もその行の ID         |
-| `actor_kind`     | `account` か `grant:commissioning`。認証の方式の区別 |
+| 列               | 内容                                                |
+| ---------------- | --------------------------------------------------- |
+| `channel`        | `rest` / `grpc` / `mcp` / `admin_ui`。NOT NULL      |
+| `api_key_id`     | NULL を許す。`channel <> 'admin_ui'` のときだけ入る |
+| `actor_username` | 管理 UI の操作者。ログインなしは `admin`（§5.1）    |
+| `actor_id`       | `users.id`。組み込みの `admin` もその行の ID        |
+| `actor_kind`     | `account` か `grant:localAdmin`。認証の方式の区別   |
 
 - CHECK: `(channel = 'admin_ui') = (api_key_id IS NULL)`。さらに `channel = 'admin_ui'` なら `actor_username` と `actor_kind` が NOT NULL。
 - `api_key_name_snapshot` は NOT NULL を外す（管理 UI の行には無い）。
@@ -158,9 +158,9 @@ pub enum ExternalChannel { Rest, Grpc, Mcp }
 
 ### 5.1 ログインなしを組み込みの `admin` に結びつける
 
-Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true` を立てる。すると banto の `AuditActor::attribute` が、grant の操作を組み込みの `admin`（`actor_id` は組み込みの行の ID）として残す。認証の方式は `actor_kind = 'grant:commissioning'` のまま残るので、ログインした `admin`（`account`）と区別できる。
+Hub の grant（`local_admin_grant_spec`）に `audit_as_builtin_admin = true` を立てる。すると banto の `AuditActor::attribute` が、grant の操作を組み込みの `admin`（`actor_id` は組み込みの行の ID）として残す。認証の方式は `actor_kind = 'grant:localAdmin'` のまま残るので、ログインした `admin`（`account`）と区別できる。
 
-- これは手動書き込みだけでなく、**banto の `audit_log` に残る grant の操作全部**（タグの編集など）の操作者を `commissioning` から `admin` に変える。§8 の Q1（立てると決定）。
+- これは手動書き込みだけでなく、**banto の `audit_log` に残る grant の操作全部**（タグの編集など）の操作者を `localAdmin` から `admin` に変える。§8 の Q1（立てると決定）。
 - 手動書き込みの行の `actor_*` は、要求に載った `AuditActor` をそのまま写す。
 
 ## 6. レート制限
@@ -251,7 +251,7 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
      - 関門ごとの断り。
      - API キーで呼ぶと 403。
      - Viewer は 403。
-     - grant の行は `admin`・`grant:commissioning`、ログインの行は `account`。
+     - grant の行は `admin`・`grant:localAdmin`、ログインの行は `account`。
      - レート制限で API キーを止めない。
      - `uncertain` で送り直さない。
      - §4.3 の境界ごとの試験（どれも実機ではなく模擬で。照合と送信の間は試験の差し込み口で変更を挟む）:
@@ -279,9 +279,9 @@ Hub の grant（`commissioning_grant_spec`）に `audit_as_builtin_admin = true`
 
 **2026-12-03 に実機で確かめたこと**: 手元でビルドした `banto-hub`（main の `f7fd4dae` から、`embed-ui`、一時の `BANTO_HUB_ROOT`、loopback の 8722）を試験機 R08 の SLMP の接続につなぎ、管理画面（ブラウザ）の右ペインから書き込んだ。
 
-- 試運転の grant で D3100（i16）に 1234、M1100（bit）にオンを書き、どちらも成功（現在値は実機の読み取りで 1234・1 に変わった）。確認のモーダルに接続・機器の設定（cpu_type・host・port・word_order）・番地と型・「現在値 → 新しい値」・送り先「実機（PLC）」が出た。
+- ローカル管理の grant で D3100（i16）に 1234、M1100（bit）にオンを書き、どちらも成功（現在値は実機の読み取りで 1234・1 に変わった）。確認のモーダルに接続・機器の設定（cpu_type・host・port・word_order）・番地と型・「現在値 → 新しい値」・送り先「実機（PLC）」が出た。
 - `create-admin` の後（ログイン必須）にログインして、D3100 に 0、M1100 にオフを書き、どちらも成功（元に戻した。書いた後の実機の読み取りは D3100 が 0、M1100 が 0、品質は良好）。
-- 監査画面の 4 行: 口はすべて「管理画面」、操作者は grant の 2 行が「admin（grant（commissioning））」、ログインの 2 行が「owner（ログイン）」。
+- 監査画面の 4 行: 口はすべて「管理画面」、操作者は grant の 2 行が「admin（grant（localAdmin））」、ログインの 2 行が「owner（ログイン）」。
 - i16 に 40000 を入れると欄の下に範囲（-32768〜32767）を出し、確認のモーダルは開かない。
 - 収集が止まっている間は欄の代わりに「収集が止まっているので書き込めません」を出す。**気づいた点**: 行を選んだまま収集を始めても、この案内は消えない（行を選び直すと欄が出る）。PR #1387 で、一時的な理由で書けない間は書き込み先を数秒おきに読み直すように直す。
 

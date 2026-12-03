@@ -36,8 +36,8 @@ banto-hub は 2026-10-09 のオーナー決定で 8799 から 8805 に移した�
 積まれる」契約は #341 以降ロックダウン済みのときだけ成り立つ）。
 **banto v8 追従**: 初回セットアップは無くなり、どちらの Hub も起動の前に
 `banto-hub create-admin`（`e2e/serve-with-first-admin.mjs`）で管理者を作る。create-admin は
-ロックダウンも同時に行うので、**どちらも最初からロックダウン済み**（試運転モードの Hub は
-E2E に無い。試運転の即時反映・試運転の grant の経路は E2E では通らない）。ChronoGazer の
+ロックダウンも同時に行うので、**どちらも最初からロックダウン済み**（ローカル管理モードの Hub は
+E2E に無い。ローカル管理の即時反映・ローカル管理の grant の経路は E2E では通らない）。ChronoGazer の
 `pnpm e2e`・`pnpm e2e:public-viewer` も同じ形で、`banto-serve create-admin` が管理者を作る。
 プロジェクト名は `chromium`（8805）と `chromium-locked-down`（8802）で、
 片方だけ走らせたいときは `pnpm e2e:banto-hub --project=chromium-locked-down`

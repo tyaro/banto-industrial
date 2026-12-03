@@ -1,8 +1,8 @@
 # タグサーバーアプリ 設計ドキュメント（草案）
 
 作成日: 2026-08-04
-状態: **実装追従中（2026-12-03 更新: §6 に管理 UI の手動書き込みの口 `POST /api/tags/{id}/write`（セッション専用・Editor 以上、#1280）を、外部の受付経路とは別の口として足した。2026-11-26 更新: §6.6 の結果の表で、502 `write_failed` を「成立しなかったと確定（送ったかは区別しない）」とし、tagclient の `WriteFailed` に対応させた（#1293）。2026-11-22 更新: §4 に収集グループのタグの上限（記録するのは 1 グループ 1999 本まで、登録の時点で断る）を足した（#1303、オーナー決定）。同日更新: §5.2 の WS の `subscribe` に任意の `ids`（タグ ID の一覧で購読）を足し、`data` の値に `id`（タグ ID）を常に載せた（#1254、オーナー決定）。2026-11-19 更新: §6.6 の banto-tagclient 側（#1202）を実装した。2026-11-19 更新: §6.6 の 2 の管理画面の表示（監査の一覧 API と write-audit 画面に `operator_claim` を「申告」として、`correlation_id` とともに出す）と 3 の運用の手引きを入れた（#1201 PR2b）。2026-11-18 更新: §6.6 の 4（監査が `uncertain` の書込みを 502 `write_uncertain` で返す）を Hub に実装した（#1201 PR2a）。2026-11-18 更新: §6.6 の 1・2（`correlation_id`・`on_behalf_of`）と応答の `audit_id` を Hub に実装した（#1201 PR1、migration `0111`）。2026-11-18 更新: §6.6 に SCADA の運転操作の書込み契約を記録した（#1177、オーナー決定。実装は別の Issue）。2026-11-18 更新: §5.2 の WS の値に「未確認」`unverified` を足し、記録を Hub のプロセスの間、無効化・構成の適用・収集の停止と開始をまたいで保つことを記録した（#1179 PR3c）。2026-11-03 更新: #1011 のオーナー決定により PostgreSQL の DB Source タグで f64 を許可する例外を §6.3 に追記。2026-10-30 更新: §3.4.1 に、KEYENCE（#438）を WASM のドライバで進めるオーナー決定を注記した。同日更新: §6 の 3 項の拒否の記録を、メモリの表と周期の書き手に作り直した（#945）。2026-10-29 更新: §6 の 3 項に、定義上の拒否（書込み不可・存在しない・スコープ外・タグ無効）を結果 `rejected` で残すことを追記（#711、migration `0109`。キーごとの行の上限・あふれの行・名前の切り詰めも同項。2026-10-30 の #945 の総点検で、記録をキューの形からメモリの表と 2 秒ごとの書き手に作り直した）。2026-10-29 更新: §5.5 で banto-opcua の `with_pki_dir`（banto-opcua#23、rev `42328ea`）を採用し、OPC UA の鍵と証明書を profile の `data\opcua\pki` に保存して再利用するようにした。鍵を作る前の ACL の確かめ（固定の一覧・親の `opcua`・許可リスト。#943 の総点検。profile の利用者は確かめ済みの記録か、記録が無ければアカウントの種類で絞る。2026-10-30 の #943 のレビュー）・`Error::Pki` の表示と再試行・起動の直列化も記録した（#634、オーナー決定「採用する」）。2026-10-28 更新: §6 の 3 項（log-before-write）に、監査の結果 `uncertain`（送ったあとで結果が分からなくなった書込み、#898、migration `0107`）を足した。2026-10-23 更新: §3.4・§3.4.1 に R2b-3（I/O の一本化）後のドライバの層構造を注記した（Modbus TCP・SLMP は `FrameDriver`、通信は公開 crate `banto-driver-engine`、シリアル接続は #803 へ後回し）。2026-10-21 更新: §5.1 の表に DB ブリッジの設定の取得口 `GET /api/ingest/bridge-config`（R2a-3b）を足した。同日更新: §5.1 の表に取り込み口の WebSocket の送信口 `GET /api/v1/ingest/{id}/stream`（R2a-2d）を足した。同日更新: §5.1 の表に取り込み口の REST の送信口 `POST /api/v1/ingest/{id}/values`（R2a-2c）を足した。2026-10-19 更新: §4 に収集グループ名の一意性を接続内へ緩めたこと（migration 0022）と設定パッケージの版 2（版 1 は読まない）をオーナー決定として足した。同日更新: §3.4.1 に受け側（アダプター）を別リポジトリで先行して作り後から取り込む方針（オーナー決定）を足した。同日更新: §3.4.1 に OPC UA クライアントのドライバは async-opcua をサーバーとそろえる決まり（4）を足した。2026-10-18 更新: §3.4.1 に新しい PLC ドライバの置き場所（ワイヤ層は別リポジトリ、つなぎ部分は本リポジトリ）のオーナー決定を足した（#438）。2026-10-17 更新: §4 にドットを含む名前による外部名の重なりの扱い（作成・改名で断る、既存の重なりは起動時に警告）を足した（#635）。§5.5 の OPC UA の有効化 PUT を、保存して起動を始めたらすぐ返す形にし、listener の状態を `GET /api/opcua-status` に出した（#634）。§5.5 の banto-opcua ADR へのリンクを、固定先と同じ banto-opcua main のコミット `d6e0291` に揃えた（#633）。2026-10-16 更新: #201 の診断用 OPC UA Phase 2 を追加。#615 の現在値の不正値を全 IF で欠測・Bad に統一。2026-10-14 更新: §9 P3-b の SLMP CPU 種別を接続ごとに選べるようにした（#605、migration `0021`、既定 R。Q は QJ71E71 の 4E フレーム。アクセスルートは未露出）。2026-10-10 更新: §7 の「ChronoGazer の banto-hub 経由ドライバ」の行に、#383 段階3 の P2（レジストリの接続の種別 `hub`。banto-hub 自身は `hub` 接続を作らず、REST・MCP・未適用キューの適用で断る）を足した。2026-10-09 更新: しきい値を Hub から外した（#533）。§4 のメタデータと §5 の `/api/v1/events` の行を実装に合わせた。2026-10-08 更新: §4 のメタデータに、しきい値を Hub から外す予定（#533）の注記を足した。2026-10-07 更新: §5.6 制約1 の応答の CSP の運用条件を、banto v5.1.0 の `request_is_loopback_local`（接続元と宛先の `Host` の両方が loopback）に合わせて書き換えた。2026-10-06 更新: §5.6 制約1 の同一ホストのリバースプロキシの運用条件に、応答の CSP（loopback の接続元にだけ Tauri IPC を足す、#505・banto v5.0.0）も同じ前提に立つことを追記。2026-10-04 更新: §5.6「試運転モードとロックダウン」を banto v3.0.0（ADR-0017）の grant 方式に書き換えた - 試運転中も管理 REST/WS は bearer が必須で、loopback の接続元だけが `POST /api/auth/grant/commissioning` で合成 admin の grant を受け取る。ロックダウンは「保存 → 失効」。リバースプロキシ配下の運用条件 2 点を追記。banto-hub v0.2.0-alpha.28。2026-10-02 更新: §5.6「試運転モードとロックダウン」の実装状況に、管理 UI の
-セッションの確定は banto v2.0.0 の SessionController に寄せ、試運転は policy runner の `adopt`/`end` で
+状態: **2026-12-03 試運転モード→ローカル管理モードの改名を反映（#1389）。実装追従中（2026-12-03 更新: §6 に管理 UI の手動書き込みの口 `POST /api/tags/{id}/write`（セッション専用・Editor 以上、#1280）を、外部の受付経路とは別の口として足した。2026-11-26 更新: §6.6 の結果の表で、502 `write_failed` を「成立しなかったと確定（送ったかは区別しない）」とし、tagclient の `WriteFailed` に対応させた（#1293）。2026-11-22 更新: §4 に収集グループのタグの上限（記録するのは 1 グループ 1999 本まで、登録の時点で断る）を足した（#1303、オーナー決定）。同日更新: §5.2 の WS の `subscribe` に任意の `ids`（タグ ID の一覧で購読）を足し、`data` の値に `id`（タグ ID）を常に載せた（#1254、オーナー決定）。2026-11-19 更新: §6.6 の banto-tagclient 側（#1202）を実装した。2026-11-19 更新: §6.6 の 2 の管理画面の表示（監査の一覧 API と write-audit 画面に `operator_claim` を「申告」として、`correlation_id` とともに出す）と 3 の運用の手引きを入れた（#1201 PR2b）。2026-11-18 更新: §6.6 の 4（監査が `uncertain` の書込みを 502 `write_uncertain` で返す）を Hub に実装した（#1201 PR2a）。2026-11-18 更新: §6.6 の 1・2（`correlation_id`・`on_behalf_of`）と応答の `audit_id` を Hub に実装した（#1201 PR1、migration `0111`）。2026-11-18 更新: §6.6 に SCADA の運転操作の書込み契約を記録した（#1177、オーナー決定。実装は別の Issue）。2026-11-18 更新: §5.2 の WS の値に「未確認」`unverified` を足し、記録を Hub のプロセスの間、無効化・構成の適用・収集の停止と開始をまたいで保つことを記録した（#1179 PR3c）。2026-11-03 更新: #1011 のオーナー決定により PostgreSQL の DB Source タグで f64 を許可する例外を §6.3 に追記。2026-10-30 更新: §3.4.1 に、KEYENCE（#438）を WASM のドライバで進めるオーナー決定を注記した。同日更新: §6 の 3 項の拒否の記録を、メモリの表と周期の書き手に作り直した（#945）。2026-10-29 更新: §6 の 3 項に、定義上の拒否（書込み不可・存在しない・スコープ外・タグ無効）を結果 `rejected` で残すことを追記（#711、migration `0109`。キーごとの行の上限・あふれの行・名前の切り詰めも同項。2026-10-30 の #945 の総点検で、記録をキューの形からメモリの表と 2 秒ごとの書き手に作り直した）。2026-10-29 更新: §5.5 で banto-opcua の `with_pki_dir`（banto-opcua#23、rev `42328ea`）を採用し、OPC UA の鍵と証明書を profile の `data\opcua\pki` に保存して再利用するようにした。鍵を作る前の ACL の確かめ（固定の一覧・親の `opcua`・許可リスト。#943 の総点検。profile の利用者は確かめ済みの記録か、記録が無ければアカウントの種類で絞る。2026-10-30 の #943 のレビュー）・`Error::Pki` の表示と再試行・起動の直列化も記録した（#634、オーナー決定「採用する」）。2026-10-28 更新: §6 の 3 項（log-before-write）に、監査の結果 `uncertain`（送ったあとで結果が分からなくなった書込み、#898、migration `0107`）を足した。2026-10-23 更新: §3.4・§3.4.1 に R2b-3（I/O の一本化）後のドライバの層構造を注記した（Modbus TCP・SLMP は `FrameDriver`、通信は公開 crate `banto-driver-engine`、シリアル接続は #803 へ後回し）。2026-10-21 更新: §5.1 の表に DB ブリッジの設定の取得口 `GET /api/ingest/bridge-config`（R2a-3b）を足した。同日更新: §5.1 の表に取り込み口の WebSocket の送信口 `GET /api/v1/ingest/{id}/stream`（R2a-2d）を足した。同日更新: §5.1 の表に取り込み口の REST の送信口 `POST /api/v1/ingest/{id}/values`（R2a-2c）を足した。2026-10-19 更新: §4 に収集グループ名の一意性を接続内へ緩めたこと（migration 0022）と設定パッケージの版 2（版 1 は読まない）をオーナー決定として足した。同日更新: §3.4.1 に受け側（アダプター）を別リポジトリで先行して作り後から取り込む方針（オーナー決定）を足した。同日更新: §3.4.1 に OPC UA クライアントのドライバは async-opcua をサーバーとそろえる決まり（4）を足した。2026-10-18 更新: §3.4.1 に新しい PLC ドライバの置き場所（ワイヤ層は別リポジトリ、つなぎ部分は本リポジトリ）のオーナー決定を足した（#438）。2026-10-17 更新: §4 にドットを含む名前による外部名の重なりの扱い（作成・改名で断る、既存の重なりは起動時に警告）を足した（#635）。§5.5 の OPC UA の有効化 PUT を、保存して起動を始めたらすぐ返す形にし、listener の状態を `GET /api/opcua-status` に出した（#634）。§5.5 の banto-opcua ADR へのリンクを、固定先と同じ banto-opcua main のコミット `d6e0291` に揃えた（#633）。2026-10-16 更新: #201 の診断用 OPC UA Phase 2 を追加。#615 の現在値の不正値を全 IF で欠測・Bad に統一。2026-10-14 更新: §9 P3-b の SLMP CPU 種別を接続ごとに選べるようにした（#605、migration `0021`、既定 R。Q は QJ71E71 の 4E フレーム。アクセスルートは未露出）。2026-10-10 更新: §7 の「ChronoGazer の banto-hub 経由ドライバ」の行に、#383 段階3 の P2（レジストリの接続の種別 `hub`。banto-hub 自身は `hub` 接続を作らず、REST・MCP・未適用キューの適用で断る）を足した。2026-10-09 更新: しきい値を Hub から外した（#533）。§4 のメタデータと §5 の `/api/v1/events` の行を実装に合わせた。2026-10-08 更新: §4 のメタデータに、しきい値を Hub から外す予定（#533）の注記を足した。2026-10-07 更新: §5.6 制約1 の応答の CSP の運用条件を、banto v5.1.0 の `request_is_loopback_local`（接続元と宛先の `Host` の両方が loopback）に合わせて書き換えた。2026-10-06 更新: §5.6 制約1 の同一ホストのリバースプロキシの運用条件に、応答の CSP（loopback の接続元にだけ Tauri IPC を足す、#505・banto v5.0.0）も同じ前提に立つことを追記。2026-10-04 更新: §5.6「ローカル管理モードとロックダウン」を banto v3.0.0（ADR-0017）の grant 方式に書き換えた - ローカル管理中も管理 REST/WS は bearer が必須で、loopback の接続元だけが `POST /api/auth/grant/localAdmin` で合成 admin の grant を受け取る。ロックダウンは「保存 → 失効」。リバースプロキシ配下の運用条件 2 点を追記。banto-hub v0.2.0-alpha.28。2026-10-02 更新: §5.6「ローカル管理モードとロックダウン」の実装状況に、管理 UI の
+セッションの確定は banto v2.0.0 の SessionController に寄せ、ローカル管理は policy runner の `adopt`/`end` で
 確定・終了することを追記（v2 移行 PR1d、banto-hub v0.2.0-alpha.26。サーバー側の設計・wire は変更なし）。
 2026-09-30 更新: §4.1 のバインディングキーを外部名のみに改め、安定 ID によるリネーム検出を撤回（オーナー決定、scada-design.md §9.6）。2026-09-24 更新: §6 の 6 項に、書き込み受付の停止を DB と状態ファイルの
 2 か所に記録するようにしたこと（#433）と運用ガイド §4 への参照を追記。同日: relay-wright は main から外してタグ
@@ -44,7 +44,7 @@ CPU 種別は #605 で接続ごとに選べる。word order 自体は #127 で�
 オーナー判断待ちの未決事項は §10。T14 以降の運転計画・UI/UX 決定台帳は
 [banto-hub-desktop-plan.md](banto-hub-desktop-plan.md)、docs 全体の地図は
 [README.md](../README.md)。UX 改善（T9〜T13）の経緯は [ux-plan.md](../archive/ux-plan.md)（アーカイブ）。
-**2026-08-31 追記**: §5.6「試運転モードとロックダウン」のバックエンド・
+**2026-08-31 追記**: §5.6「ローカル管理モードとロックダウン」のバックエンド・
 UI 実装が完了（起動時ガード・認証バイパス・ロックダウン API・ルートガード
 迂回・消せない警告バナー）。同節に管理 UI と `/api/v1/*` の認証境界（案A）
 を追記。§4 のタグ名一意性を全体一意→収集グループ内一意へ緩和
@@ -828,17 +828,17 @@ T7-1）を `apps/banto-hub/core/src/hub.rs`（`CollectorManager::apply_run`、T7
 > [banto-hub-desktop-plan.md](banto-hub-desktop-plan.md) §9.3 を正とする。
 >
 > **2026-09-09 オーナー決定 / 2026-09-14 実装（#341、v0.2.0-alpha.9）**:
-> 2026-08-09 / 08-11 の運用規律を**試運転モードとロックダウンで分ける**。
+> 2026-08-09 / 08-11 の運用規律を**ローカル管理モードとロックダウンで分ける**。
 > 「適用には収集停止が必要」という要求（`execute_pending_apply` の 409）は
 > 撤廃する（2026-09-14 オーナー回答）— T7 が二重接続窓を解消して以降、
 > 停止しなければならない技術的根拠は無い。
 >
 > | 状態                                      | CRUD の受付                  | 実行構成への反映                                                                   |
 > | ----------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------- |
-> | 試運転（`locked_down == false`）          | 収集中でもそのまま受け付ける | preflight 合格後に**即時・無停止**反映。pending queue を経由しない                 |
+> | ローカル管理（`locked_down == false`）    | 収集中でもそのまま受け付ける | preflight 合格後に**即時・無停止**反映。pending queue を経由しない                 |
 > | ロックダウン済み（`locked_down == true`） | pending queue へ保存         | 人が明示 `POST /api/pending-changes/{id}/apply` したときのみ反映。**適用も無停止** |
 >
-> 試運転は配線の誤りを直しながらタグを足す工程なので、変更のたびに収集停止・
+> ローカル管理は配線の誤りを直しながらタグを足す工程なので、変更のたびに収集停止・
 > 適用・再開を挟む契約は工程と噛み合わない。ロックダウン後は「構成凍結」の
 > 意図どおり queue + 明示適用のワンクッションを必ず挟む。
 >
@@ -899,7 +899,7 @@ T7-1）を `apps/banto-hub/core/src/hub.rs`（`CollectorManager::apply_run`、T7
 > なった経路で、回帰テストは
 > `apps/banto-hub/core/tests/live_reconfig.rs`。
 >
-> **実機確認（2026-09-14、R08ENCPU、SLMP、試運転モード、alpha.9）**: 収集中（1s 周期）に
+> **実機確認（2026-09-14、R08ENCPU、SLMP、ローカル管理モード、alpha.9）**: 収集中（1s 周期）に
 > タグの削除・作成・作成（writable）を行い、いずれも 200 で即時反映・`runId` 不変・
 > 既存タグ good 維持・pending 0 件・新タグは数秒で good/real。`POST /api/collection/reapply`
 > は 200・`runId` 不変。ロックダウン後の queue + 無停止適用は CI の E2E
@@ -1269,44 +1269,46 @@ async-opcua の固定の根拠は [banto-opcua ADR-0001](https://github.com/tyar
   or 証明書を設定で渡すのみ）
 - TLS: v1 では平文 + 「閉域 LAN 前提」を明記（ChronoGazer の LAN モードと
   同じ前提）。リバースプロキシ（Caddy 等）での終端を運用ガイドに記載
-- **Banto アプリ側の自動接続（#332）**: chronogazer は試運転中に
+- **Banto アプリ側の自動接続（#332）**: chronogazer はローカル管理中に
   自分用の `read` キーを自己発行して OS キーリングへ保存する。Hub 側は変更ゼロで、
-  下記「試運転モードとロックダウン」の性質（status は未認証で読める／未ロック
+  下記「ローカル管理モードとロックダウン」の性質（status は未認証で読める／未ロック
   ダウン中は管理 REST の bearer 認証をバイパスする／ロックダウン中は loopback
   バインド必須）にそのまま乗っている。設計は
   [banto-hub-client-bootstrap.md](banto-hub-client-bootstrap.md)。
 
-#### 試運転モードとロックダウン（2026-08-30 オーナー決定）
+#### ローカル管理モードとロックダウン（2026-08-30 オーナー決定）
 
-**背景**: 開発時・試運転時はタグ定義や収集設定の変更が頻繁で、そのたびに
-ログインを求められるのは煩わしい。一方で試運転完了後は、現場の第三者が
+2026-12-03 オーナー決定: 試運転モードをローカル管理モードへ改名（#1389）。設定の鍵 `commissioning.locked_down` は、変えるとロックダウン済みの Hub が更新後にローカル管理モードへ戻るため旧名のまま。
+
+**背景**: 開発時・立ち上げ時はタグ定義や収集設定の変更が頻繁で、そのたびに
+ログインを求められるのは煩わしい。一方で立ち上げの完了後は、現場の第三者が
 設定を触れないよう施錠したい。恒久的な「認証なしモード」ではなく、
-**ライフサイクルの状態**として設計する（産業機器の「試運転 → 施錠」の型）。
+**ライフサイクルの状態**として設計する（産業機器の「立ち上げ → 施錠」の型）。
 
 **状態は2つだけ**:
 
-- **試運転モード（初期状態）**: 管理 UI / 管理 REST は、Hub と同じ PC からなら
+- **ローカル管理モード（初期状態）**: 管理 UI / 管理 REST は、Hub と同じ PC からなら
   ログインなしで操作できる。**2026-10-04（banto v3.0.0 ADR-0017 追従、
   v0.2.0-alpha.28）からは「認証を迂回する」のではなく、資格情報なしで発行される
-  合成 admin の grant セッション**（kind `commissioning`、
-  `POST /api/auth/grant/commissioning`。条件 = 未ロックダウン かつ 接続元が
+  合成 admin の grant セッション**（kind `localAdmin`、
+  `POST /api/auth/grant/localAdmin`。条件 = 未ロックダウン かつ 接続元が
   loopback、上限 16、寿命は既定の 8h / idle 1h）で操作する。発行後は通常の
   bearer として認証ゲート・`RoleGuard`・監査・ストリームの再検証に乗る。
-  2026-08-30〜10-04 の実装（`require_auth_or_commissioning` 等 34 か所が
+  2026-08-30〜10-04 の実装（`require_auth_or_local_admin` 等 34 か所が
   未ロックダウン中の要求を無認証で通し、要求ごとに合成 identity を返す）は
   廃止した。
 - **ロックダウン済み**: 従来どおり bearer セッションのログインが必要。grant の
   条件が閉じ、発行済みの grant トークンはロックダウンの操作が**フラグの保存の
-  直後に同じ関数内で**失効させる（`CommissioningService::lock_down` →
+  直後に同じ関数内で**失効させる（`LocalAdminService::lock_down` →
   `AuthState::revoke_grant_tokens`、ADR-0017 §2・§5「保存 → revoke」の順。
   並行する発行との競合は `AuthState` の世代が閉じる。監査の detail に
   `revokedGrants: n`）。
 
-**遷移**: 「ロックダウン」操作でのみ試運転モード → ロックダウン済みへ移る。
-アカウント作成そのものは遷移条件にしない（試運転中に運用者アカウントを
+**遷移**: 「ロックダウン」操作でのみローカル管理モード → ロックダウン済みへ移る。
+アカウント作成そのものは遷移条件にしない（ローカル管理中に運用者アカウントを
 準備しておき、完了時にまとめて締められる）。**逆方向（ロックダウン済み →
-試運転モード）は `banto-hub-elev.exe` 経由でのみ可能**とし、UI・REST からは
-解除できない。改造や再試運転の場面で必要になるため経路自体は残すが、
+ローカル管理モード）は `banto-hub-elev.exe` 経由でのみ可能**とし、UI・REST からは
+解除できない。改造や再設定の場面で必要になるため経路自体は残すが、
 **ローカルの管理者権限を持つ人（＝機械の前に立てる人）に限定**する。
 
 **2026-09-06 追記（T21 構成補助 MCP）**: MCP に管理面ツール（接続/グループ/タグ CRUD・
@@ -1320,18 +1322,18 @@ async-opcua の固定の根拠は [banto-opcua ADR-0001](https://github.com/tyar
 
 **安全側の制約（いずれも必須）**:
 
-1. **試運転モードは loopback バインド時のみ許可する。** `BANTO_BIND` が
+1. **ローカル管理モードは loopback バインド時のみ許可する。** `BANTO_BIND` が
    `0.0.0.0` 等の非 loopback で、かつ未ロックダウンの構成は**起動時に拒否**
    する。認証なしの状態がネットワークへ露出する経路を原理的に塞ぐ
-   （試運転は Hub が動いている機械の前で行う前提）。grant 化後は加えて、
-   **試運転の grant は loopback の接続元にしか発行しない**
-   （`require_loopback_peer: true`。peer 不明も 403）ので、elev で試運転へ
+   （ローカル管理は Hub が動いている機械の前で行う前提）。grant 化後は加えて、
+   **ローカル管理の grant は loopback の接続元にしか発行しない**
+   （`require_loopback_peer: true`。peer 不明も 403）ので、elev でローカル管理へ
    戻した LAN バインドの構成でも LAN の第三者は admin 相当のトークンを得られ
    ない。**同一ホストのリバースプロキシ配下では接続元が常にプロキシ**なので
    この判定は守りにならず、運用条件で補う（ADR-0017 §6、オーナー決定
    2026-10-04）: (a) **外部公開（プロキシから外へ出す）の前にロックダウンする**、
-   (b) **再試運転の間も `/api/auth/grant/{kind}` をプロキシから外部へ公開しない**
-   （プロキシでそのパスを遮断するか、試運転中はプロキシを止める）。技術的に
+   (b) **再設定の間も `/api/auth/grant/{kind}` をプロキシから外部へ公開しない**
+   （プロキシでそのパスを遮断するか、ローカル管理中はプロキシを止める）。技術的に
    防げるものではなく、運用に委ねる判断であることを明記する
    （banto-hub-operations.md §6・§19）。
    **応答の CSP は、同じ前提に立たない形にした**（2026-10-06 #505・banto v5.0.0、
@@ -1344,72 +1346,72 @@ async-opcua の固定の根拠は [banto-opcua ADR-0001](https://github.com/tyar
    保つ（Caddy の既定のまま、nginx は `proxy_set_header Host $host`）、共有キャッシュを前段に
    置かないか `$host` ごとに分ける（banto-hub-operations.md §6「CSP とリバースプロキシ」）。
 2. **未ロックダウンの間は画面に消せない警告を常時表示する。** 最大のリスクは
-   「試運転モードのまま出荷される」ことなので、状態が一目で分かるようにする。
+   「ローカル管理モードのまま出荷される」ことなので、状態が一目で分かるようにする。
    起動ログにも出す。
 3. **`banto-hub-elev.exe` に2つのアクションを追加する**: パスワード再設定
-   （紛失時の回復）と、試運転モードへの復帰（改造・再試運転向け）。いずれも
+   （紛失時の回復）と、ローカル管理モードへの復帰（改造・再設定向け）。いずれも
    UAC 昇格が要るため、ネットワーク越しには実行できない。**復帰させた場合は
    制約1が再び効く**ので、LAN バインドのままでは起動しなくなる点に注意する
    （復帰の副作用として意図した挙動）。
-4. **試運転モードへの復帰は監査ログに記録する。** 認証を外す操作なので、
+4. **ローカル管理モードへの復帰は監査ログに記録する。** 認証を外す操作なので、
    いつ誰が（ローカル OS ユーザー）実行したかを残す。
 
 **追跡性への影響は限定的**: PLC 書き込みの監査（`hub_write_audit`）は
 `api_key_id` NOT NULL で **API キーに紐づいており、ログインユーザーとは独立**
-している。したがって試運転モードでも「誰が PLC を書いたか」は失われない。
+している。したがってローカル管理モードでも「誰が PLC を書いたか」は失われない。
 失われるのは管理操作（タグ定義変更・収集開始停止）の主体記録のみで、
-試運転中は許容する。
+ローカル管理中は許容する。
 
 **実装状況（2026-08-30〜31、2026-10-04 に grant 方式へ）**: バックエンド
-（`crate::commissioning` の `CommissioningService`・`commissioning_grant_spec`、
+（`crate::local_admin` の `LocalAdminService`・`local_admin_grant_spec`、
 起動時ガード、`crate::rest` の `require_session`（旧
-`require_auth_or_commissioning`。試運転の分岐は無い）/`RoleGuard`、
-`GET /api/commissioning/status`（未認証で読める）、
-`POST /api/auth/grant/commissioning`（banto の `grant_router`）、
-`GET /api/auth/status` の `grants.commissioning`、
-`POST /api/commissioning/lock-down`（保存 → 失効））・UI（ルートガードの
-`grantFallback(..., { kind: 'commissioning' })`、設定画面のロックダウン操作）とも
+`require_auth_or_local_admin`。ローカル管理の分岐は無い）/`RoleGuard`、
+`GET /api/local-admin/status`（未認証で読める）、
+`POST /api/auth/grant/localAdmin`（banto の `grant_router`）、
+`GET /api/auth/status` の `grants.localAdmin`、
+`POST /api/local-admin/lock-down`（保存 → 失効））・UI（ルートガードの
+`grantFallback(..., { kind: 'localAdmin' })`、設定画面のロックダウン操作）とも
 実装済み。bootstrap（`crates/banto-hub-bootstrap`）の自己発行は
 「status → grant → bearer で `POST /api/api-keys` → logout」。
 
 **管理 UI のセッションの確定（2026-10-02、banto v2.0.0 #260 追従、v2 移行 PR1d・
-banto-hub v0.2.0-alpha.26。2026-10-04 に banto v3.0.0 の grant へ、v0.2.0-alpha.28）**:
+banto-hub v0.2.0-alpha.26。2026-10-04 に banto v3.0.0 の grant へ、v0.2.0-alpha.28。以下の URL・名前は現行＝#1389 以降のもので、alpha.28 当時は `commissioning` / `/api/commissioning/*` だった）**:
 フロントの「誰がログインしているか」の確定は `@banto/admin-core` の
 **SessionController** だけが行う（ADR-0016、banto の `docs/design/session-controller-design.md`
-§6.1）。v2 では `/api/auth/identity` が試運転の合成 identity を返さなかったので、アプリ層の
+§6.1）。v2 では `/api/auth/identity` がローカル管理の合成 identity を返さなかったので、アプリ層の
 policy runner が controller に `adopt`/`end` で確定・終了していたが、v3.0.0 で `adopt`/`end` は
-削除され、試運転は閲覧公開と同じ経路になった: ルートガード（`(app)/+layout.ts`）は
-`resolveSettled` で確定した `none` のあと **`grantFallback(..., { kind: 'commissioning' })`**
-を呼び、`GET /api/auth/status` の `grants.commissioning` が true なら
-`POST /api/auth/grant/commissioning` でトークンを受け取って `sessionStorage` に保存し、
-provider の確認（`GET /api/auth/identity` → `kind: "commissioning"`）で確定する。
-ロックダウンの後は「`POST /api/commissioning/lock-down` → 自分の grant トークンもサーバーで
-失効 → 確認が 401 → `none` → ログイン画面」（`commissioningLockDown.ts`）。試運転中の
+削除され、ローカル管理は閲覧公開と同じ経路になった: ルートガード（`(app)/+layout.ts`）は
+`resolveSettled` で確定した `none` のあと **`grantFallback(..., { kind: 'localAdmin' })`**
+を呼び、`GET /api/auth/status` の `grants.localAdmin` が true なら
+`POST /api/auth/grant/localAdmin` でトークンを受け取って `sessionStorage` に保存し、
+provider の確認（`GET /api/auth/identity` → `kind: "localAdmin"`）で確定する。
+ロックダウンの後は「`POST /api/local-admin/lock-down` → 自分の grant トークンもサーバーで
+失効 → 確認が 401 → `none` → ログイン画面」（`localAdminLockDown.ts`）。ローカル管理中の
 ログアウトはトークンを捨てるだけで、次の保護画面への遷移でガードが grant を無言で取り直す
-（試運転はロックダウンでしか終わらない、2026-10-02 オーナー決定）。
-「サーバーが試運転中か」と「このタブが試運転の grant で操作しているか」は別の軸
-（2026-10-04 オーナー指示）: ロックダウンの欄（設定の「セキュリティ」カテゴリ）と試運転の
-表示は**サーバーの状態**（`GET /api/commissioning/status`、`commissioningState.svelte.ts`）で
+（ローカル管理はロックダウンでしか終わらない、2026-10-02 オーナー決定）。
+「サーバーがローカル管理中か」と「このタブがローカル管理の grant で操作しているか」は別の軸
+（2026-10-04 オーナー指示）: ロックダウンの欄（設定の「セキュリティ」カテゴリ）とローカル管理の
+表示は**サーバーの状態**（`GET /api/local-admin/status`、`localAdminState.svelte.ts`）で
 出し分け、アカウントでログインしたままでもロックダウンできる（本人のトークンは残り、
-画面は「ログイン中のアカウントで続けます」）。`sessionStore.commissioningGrant`（snapshot の
-`kind === 'commissioning'`）は「誰として操作しているか」だけ。タグモニタの WS は試運転中も
+画面は「ログイン中のアカウントで続けます」）。`sessionStore.localAdminGrant`（snapshot の
+`kind === 'localAdmin'`）は「誰として操作しているか」だけ。タグモニタの WS はローカル管理中も
 `Sec-WebSocket-Protocol: bearer, <token>` でトークンを運ぶ（トークン無しの分岐は無い）。
 
 #### 管理 UI と `/api/v1/*` の境界（2026-08-31 オーナー決定・案A）
 
-試運転モードの実装を通す過程で、「管理 UI が読みに行くエンドポイントと
-`/api/v1/*` を混同すると試運転モードが壊れる」という境界が明確になった。
+ローカル管理モードの実装を通す過程で、「管理 UI が読みに行くエンドポイントと
+`/api/v1/*` を混同するとローカル管理モードが壊れる」という境界が明確になった。
 
 - **管理 UI（ブラウザ）は `/api/status`・`/api/values`・
   `/api/tag-catalog`・`/api/tag-stream`（WS）を使う。** 認可は
   `require_session`（`RoleGuard` を掛けない = role 不問、読み取り専用）のみで、
-  セッション bearer（試運転中は grant のトークン、ロックダウン後はアカウント）を
+  セッション bearer（ローカル管理中は grant のトークン、ロックダウン後はアカウント）を
   要求する（2026-10-04 までは未ロックダウン中は無条件に通していた）。
 - **`/api/v1/*`（`GET /api/v1/tags`・`/api/v1/values`・`/api/v1/status`、
   WS の `/api/v1/stream` 等）は機械クライアント専用のまま**
   `require_tag_space_auth`（API キー or セッション bearer）固定とし、
-  **試運転モードのバイパス対象にしない**。書き込み経路（§6）と同じ
-  認証境界を守るため、機械クライアントの認証要件を試運転モードで緩めない
+  **ローカル管理モードのバイパス対象にしない**。書き込み経路（§6）と同じ
+  認証境界を守るため、機械クライアントの認証要件をローカル管理モードで緩めない
   という判断（案A）。
 - ロジックは共通関数で共有し、二重実装にはしない: `compute_status`/
   `resolve_value_names`/`build_values_response`/`v1_tags` と
@@ -1418,10 +1420,10 @@ provider の確認（`GET /api/auth/identity` → `kind: "commissioning"`）で�
   （`GET /api/tag-stream`）はハンドラ本体（`crate::stream::ws_upgrade`）
   自体を `/api/v1/stream` と共有する。
 
-**この区別が失われると試運転モードが壊れる**（実装中に発覚した2件）:
+**この区別が失われるとローカル管理モードが壊れる**（実装中に発覚した2件）:
 
 1. 管理 UI（`hubStatus.ts`）が `GET /api/v1/status`・`GET /api/v1/values`
-   を直接叩いていたため、試運転モード中（未ログイン・API キーなし）は
+   を直接叩いていたため、ローカル管理モード中（未ログイン・API キーなし）は
    401 になり、状態ページの「サーバー状態」「タグ現在値」が空になった。
    `hostSwitchGate.isPreflightOk` も構成 revision の取得失敗で連鎖的に
    T16 切替ウィザードのゲートを閉じていた。管理系 `GET /api/status`・

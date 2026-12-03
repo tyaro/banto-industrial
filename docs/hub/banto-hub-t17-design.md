@@ -147,7 +147,7 @@ Desktop Hub 起動までのフル E2E は任意の追加確認として残す。
 - **相手が 0 人のとき**: ChronoGazer と同じく、何も変えずに終了コード 4（運用モードにできない）で断り、`grant-profile-acl` を案内する。
 - **終了コード**: ChronoGazer と同じく 4 = 運用モードにできなかった、5 = 締めたまま残った、を足す。`relax-only`（開始の引数）で緩めるだけの起動を受ける。
 - **STOP の順序**: エンジン（収集・HTTP など）を止める → 設定 DB の接続を閉じる → tokio ランタイムを終える（Stopped の報告の前に。`hold_until_stopped` はやめる）→ 最後の行「緩め始めます」→ ログを閉じる → 緩める（`relax_tree`）→ Stopped（0／5）。PRESHUTDOWN では緩めない。
-- **昇格ヘルパー**: `grant-profile-acl` は上から（`reset_acl`）ではなく下から（`relax_tree`、profile 自身を最後）で書く（「profile が緩んでいる ⇔ 全体が緩み終わった」を保つ）。`reset-password`・`revert-to-commissioning` も、稼働中の DB を開かないよう排他（mutex）を取る。
+- **昇格ヘルパー**: `grant-profile-acl` は上から（`reset_acl`）ではなく下から（`relax_tree`、profile 自身を最後）で書く（「profile が緩んでいる ⇔ 全体が緩み終わった」を保つ）。`reset-password`・`revert-to-local-admin` も、稼働中の DB を開かないよう排他（mutex）を取る。
 - **デスクトップのログ**: `logs\banto-hub-desktop-YYYY-MM-DD.log` を新設し、設定モードへの切り替えの開始・完了を書く。
 - **画面**: 既存の `/status` の切り替えに足す（設定画面にカテゴリは作らない）。締まったまま残ったときの案内・終了コード 4／5 の窓・「切り替えの間は収集が止まります」を出す。
 - **共有化**: SCM の進み具合（checkpoint）が進む間は待ちを延ばす部品を、ChronoGazer から `banto-service-control` に移して共有する。STOP の 1052／1061 は「切り替え中」として待つ。
@@ -173,8 +173,8 @@ Desktop Hub 起動までのフル E2E は任意の追加確認として残す。
 - **修復（profile が運用モードの形のまま残っている）**: DACL から「変更」の利用者は採れないので `repair_plan` を使う。記録が使えれば（`check_stored_owners` の `Valid`）記録の組 + 指定の利用者。**記録が無い・空・読めないときは、指定の利用者 + 今の DACL で「読み取りと実行」を持つ利用者のアカウント（締めたときの組）**で緩め、記録が使えない旨を警告する（締まった DACL の所有者は Administrators で、利用者には書き換えられないので、締めたときの組として信じてよい）。利用者のアカウントかを確かめられない SID は戻さずに警告する。
 - **記録の利用者の確かめ（#704 レビュー）**: 記録の SID は形しか確かめていない（`check_stored_owners`）ので、`repair_plan` は 1 つずつ `account_kind` で確かめる。削除済み（`ERROR_NONE_MAPPED`）・グループは警告して外し、外した後の組（+ 指定の利用者）で `Owners` を書いて緩める（外した結果が指定の利用者だけになっても、今の DACL の「読み取りと実行」の利用者には頼らない）。確かめられない SID（ドメインに届かないなど）があれば、削除済みと区別できないので緩めず・記録も書き換えずに断る。
 - **名前を解けないドメインの利用者（#704 レビュー P2）**: `LookupAccountSidW` の `ERROR_NONE_MAPPED` はネットワークのタイムアウトでも返る（Microsoft の仕様の Remarks）ので、それだけで削除済みと決めない。`repair_plan` は Hub 側の `owner_lookup`（`OwnerLookup`。共有の `AccountKind`・`account_kind` は ChronoGazer にも効くので変えない）で、照会に成功して利用者でない（グループなど）→ 警告して外す、名前を解けずに SID がこの PC のローカルのアカウントのドメイン（マシンの SID、`LsaQueryInformationPolicy(PolicyAccountDomainInformation)`）に属する → 削除済みとして警告して外す、名前を解けずにローカルでない（ドメイン）→ 記録も ACL も変えずに断る（ドメインに届くようになってから再実行、と案内。記録を消しても DACL から採り直す経路が同じ SID で断るので、記録を消す案内はしない）。記録が無いときの DACL からの採り直しでも、解けないドメインの利用者がいれば同じく断る（外して進むと、ネットワークが戻っても「変更」が戻らないため）。
-- **排他**: `reset-password`・`revert-to-commissioning` は、対象を開く前（`open_target_profile` の最初）に profile の mutex（`Global\BantoHub.<id>`、`grant-profile-acl` と同じ `hold_profile`）を取り、DB を閉じるまで持つ。持たれていれば何も開かずに `ElevatedError::ProfileInUse`（文言は `grant-profile-acl` の使用中と同じ形、終了コード 1）。確かめられなければ開かずに断る。
-- **実機確認で見る点**（661-5 と合わせて）: 運用モードのまま止めたサービスの profile に `grant-profile-acl` をかけて設定モードの形に戻ること（記録あり・記録を消した場合）、HKLM の `Owners` が書き換わること、稼働中に `reset-password`・`revert-to-commissioning` が「使用中」で断ること。
+- **排他**: `reset-password`・`revert-to-local-admin` は、対象を開く前（`open_target_profile` の最初）に profile の mutex（`Global\BantoHub.<id>`、`grant-profile-acl` と同じ `hold_profile`）を取り、DB を閉じるまで持つ。持たれていれば何も開かずに `ElevatedError::ProfileInUse`（文言は `grant-profile-acl` の使用中と同じ形、終了コード 1）。確かめられなければ開かずに断る。
+- **実機確認で見る点**（661-5 と合わせて）: 運用モードのまま止めたサービスの profile に `grant-profile-acl` をかけて設定モードの形に戻ること（記録あり・記録を消した場合）、HKLM の `Owners` が書き換わること、稼働中に `reset-password`・`revert-to-local-admin` が「使用中」で断ること。
 
 **#661 661-5 実装メモ**（2026-10-20。判定と文言の純関数は `apps/banto-hub/src-tauri/src/launch_gate.rs`、配線は同じ crate の `lib.rs`（`decide_startup`・`run_host_switch`・`run_restore_setting`・`spawn_service_watch`）、デスクトップのログは `apps/banto-hub/core/src/desktop_log.rs`。手本は ChronoGazer の #623 PR-4・#686〜#690）
 
@@ -198,7 +198,7 @@ Desktop Hub 起動までのフル E2E は任意の追加確認として残す。
 - **2 万件の木**: 締める 4.3 秒（確かめた物 20415 件・書いた物 20415 件）、緩める 2.8 秒。締めている間（START_PENDING）の STOP は **1052** で断られ、断られた後はそのまま Running になり、続けて STOP すれば止まる。半端な状態は残らず、終了コード 0。
 - **強制終了の後**: `taskkill /f` の後は締まったまま・Owners も残る。`sc start BantoHub relax-only` が Running を経ずに STOPPED・0 で緩める。Owners が無いと、開始も relax-only も何も変えずに 5。
 - **修復**: `grant-profile-acl` が Owners の無い場合も、削除済みのアカウントを含む場合も修復する（警告が出て、削除済みの SID は外れる。検索が一時的に失敗する場合は何も変えずに断る）。
-- **使用中の断り**: 稼働中の `reset-password`・`revert-to-commissioning`・`grant-profile-acl` は「使用中」で断る。
+- **使用中の断り**: 稼働中の `reset-password`・`revert-to-local-admin`・`grant-profile-acl` は「使用中」で断る。
 - **見張り**: 稼働中に DACL を書き戻すと、見張りが 0.1 秒で鳴って締めたまま 5 で止まる。
 - **GUI（#706 の e7bf3478 + ddd788ad のシェル）**: (1) 締めたまま止めた後にシェルを起動すると、Desktop にならず「運用モード（停止中）」の窓と [サービスを開始]・[設定モードに戻す]・[再試行]（トレイも同じ）。(2) [設定モードに戻す] は relax-only 0 で UAC なしに Desktop、`icacls` は (M)・STOPPED/0。Owners を消した状態では relax-only 5 → UAC → 承認で修復して Desktop、Owners にシェルの利用者の SID が入る（既定でない profile でも）。(4) 外から `sc stop` すると即座に Fallback の画面（「サービスが止まりました」、[サービスを開始]・[再試行]）、`sc start` で再試行を押さずにサービスの画面へ戻る。(5) `/status` は新しい文言（サービスの状態・モード・[運用モードに切り替える]・[設定モードに戻す]）と「切り替えの間は収集が止まります」。(6) デスクトップのログに、修復・切り替えの開始と完了・見張りの停止と復帰が起きた時刻で並ぶ。
 - **見つかって直した不具合**:
@@ -894,7 +894,7 @@ T16-2 実機検証（§3・本書 §10 参照）で発見した既知ギャッ�
   `profile_paths::resolve_hub_root`（env `BANTO_HUB_ROOT`/`ProgramData`/
   `XDG_DATA_HOME`/`HOME`）で解決する。固定アクションは6→**7種類**に
   増えた（`ElevatedAction::ALL_NAMES`）。**2026-08-31 追記**: ロックダウン
-  回復用に `reset-password`・`revert-to-commissioning` が追加され、
+  回復用に `reset-password`・`revert-to-local-admin` が追加され、
   現在は**9種類**（`apps/banto-hub/core/src/service_elevated.rs:199-209`）。
 - **`service-install`への配線**: `setup-operators`→`grant-service-acl`に
   続けて`grant-profile-acl(None, None)`（対話ユーザー・既定 profile）を
@@ -975,7 +975,7 @@ profile-id に`C:`・`x:y`を渡すと Windows の`Path::join`がドライブ相
    英数字、予約名を除く）。全体の`validate_profile_id`にも`:`・予約名・末尾の`.`と
    空白を断る処理を足した（既存の id を使えなくしないよう、全体は許可リストに
    しない）。
-8. `reset-password`・`revert-to-commissioning`の対象も同じ「マシンのルート＋
+8. `reset-password`・`revert-to-local-admin`の対象も同じ「マシンのルート＋
    許可リストの profile-id」（`profile_grant::resolve_target_profile`）。
 9. その場のすり替え（FSCTL）は CI（管理者）の反証テストで確かめる（実機では
    タイミングを合わせられない）。
@@ -1066,7 +1066,7 @@ Administrators・指定の利用者・この昇格した利用者だけ（`data_
   指定どおり付け、拒否が消える旨の警告を出す。
 - **B-3**: 管理者でしか走らないテストは、`CI`の環境変数があるのに管理者でなければ
   panic する（hub・banto-secret-store・chronogazer-elev のゲート）。手元では skip。
-- **B-5（オーナー決定: この PR で直す）**: `reset-password`・`revert-to-commissioning`は、
+- **B-5（オーナー決定: この PR で直す）**: `reset-password`・`revert-to-local-admin`は、
   DB を開く前にルート → `profiles\` → profile → `config\` を`pin_dir`で辿らずに開き
   （本当のパスを「1 つ上の本当のパス + 名前」と比べ、reparse point でないこと）、DB の
   ファイルも辿らずに開いて（`FILE_FLAG_OPEN_REPARSE_POINT`・共有の削除なし）、reparse
