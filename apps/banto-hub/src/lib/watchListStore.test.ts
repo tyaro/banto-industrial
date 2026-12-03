@@ -301,6 +301,28 @@ describe('createWatchListStore', () => {
 		store.dispose();
 	});
 
+	it('6c2: 最初の GET では収まり、PUT 前の読み直しで初めて見えた消えた id は、書かずに周回をやり直して照会する', async () => {
+		const server = fakeProvider(serializeWatchList(range(1, 99)));
+		const checker = fakeChecker([150]);
+		const { store, changes } = setup(server, { checkTagIds: checker.check });
+		await store.load();
+		store.setKnownLiveIds([...range(1, 99), 200]);
+		await settle();
+		store.apply({ kind: 'add', ids: [200] });
+		// 周回の最初の GET の後、updateUiSetting の読みの前に別のタブが 150 を足す（実は消えている）。
+		server.get.mockImplementationOnce(async (key: string) => {
+			const snap = server.snapshot(key);
+			server.write(KEY, serializeWatchList([...range(1, 99), 150]));
+			return snap;
+		});
+		await settle();
+		expect(checker.checked()).toContain(150);
+		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 200]));
+		expect(store.list).toEqual([...range(1, 99), 200]);
+		expect(changes.every((c) => c.overLimit === 0)).toBe(true);
+		store.dispose();
+	});
+
 	it('6d: 照会に失敗した id は残り、上限に数え、外すと保存から消える', async () => {
 		const server = fakeProvider(serializeWatchList([...range(1, 99), 500]));
 		const checker = fakeChecker([], [500]);
