@@ -6,7 +6,7 @@
 「構成補助」ツール群。AI エージェントや MES セットアップツールが**会話的に banto-hub を
 構成**できるようにする。
 関連: [banto-hub-mcp-reference.md](banto-hub-mcp-reference.md)（既存 MCP データ面）、
-[tag-server-design.md](tag-server-design.md) §5.6（試運転モードとロックダウン）、
+[tag-server-design.md](tag-server-design.md) §5.6（ローカル管理モードとロックダウン）、
 [banto-hub-t20-design.md](banto-hub-t20-design.md) §3.7（MCP は抜け道を作らない）。
 
 ---
@@ -14,7 +14,7 @@
 ## 1. 背景と狙い
 
 現状 MCP は**データ面**（値の read/write）＋状態参照に限定し、**構成変更（管理面）は
-commissioning のバイパスか管理者 Bearer トークンでしか触れない**という境界を意図的に
+ローカル管理のバイパスか管理者 Bearer トークンでしか触れない**という境界を意図的に
 引いている。一方 2026-09-05 の T20 実機検証では、接続/グループ/タグ作成・収集開始・
 write 有効化・API キー発行を admin REST で手作業した — これを MCP クライアント（AI
 エージェント、MES 設定ツール）から会話的に行えると、セットアップと保全が大幅に楽になる。
@@ -27,7 +27,7 @@ write 有効化・API キー発行を admin REST で手作業した — これ�
 
 - **対象範囲 = フル**: 接続/グループ/タグの CRUD ＋ 設定（gRPC/MQTT/retention）＋
   収集 start/stop・write-control ＋ **API キー発行/失効** まで。理由: **開発補助目的**。
-- **安全境界 = 常時可 ＋ admin スコープ ＋ 監査**: commissioning 限定にはせず、
+- **安全境界 = 常時可 ＋ admin スコープ ＋ 監査**: ローカル管理限定にはせず、
   ロックダウン後も `admin` スコープの API キーなら構成変更を許可する。全操作を監査する。
 - 進め方 = **設計文書を先に作る**（本文書）→ 決定 → 実装。
 - **有効化ガードは設けない（無条件常時可）**: §3.2 の `mcp_admin_enabled` は**不採用**。
@@ -104,7 +104,7 @@ write 有効化・API キー発行を admin REST で手作業した — これ�
 | `get_mqtt_settings`/`set_mqtt_settings`           | GET/PUT /api/mqtt-settings               |                                                                  |
 | `get_retention`/`set_retention`                   | 設定（T20-d）                            |                                                                  |
 | `create_api_key`/`list_api_keys`/`revoke_api_key` | POST/GET /api/api-keys, revoke           | **任意スコープ発行可（admin 含む・自己増殖許容＝オーナー決定）** |
-| `lock_down`                                       | POST /api/commissioning/lock-down        | 不可逆。`{"confirm":true}` 必須（§8）                            |
+| `lock_down`                                       | POST /api/local-admin/lock-down          | 不可逆。`{"confirm":true}` 必須（§8）                            |
 
 （`users`（アカウント作成）・`reset-password` は**対象外**＝パスワード/アカウント操作は
 MCP に載せない。既存の安全規約と一致。）
@@ -116,7 +116,7 @@ MCP に載せない。既存の安全規約と一致。）
   薄いラッパーにする（`crate::mcp` に追加）。REST と二重実装しない。
 - **ロックダウン済みで**収集中の登録変更は REST と同じく **pending queue（202 相当）**に
   なる。MCP 応答でも「pending に入った」ことを明示する（判定は REST と共有の
-  `rest::registry_change_should_queue`）。試運転中（未ロックダウン）は収集中でも queue を
+  `rest::registry_change_should_queue`）。ローカル管理中（未ロックダウン）は収集中でも queue を
   経由せずその場で commit され、収集を止めずに実行構成へ反映される
   （2026-09-09 オーナー決定・#341、2026-09-14 実装。**旧記述**は「収集中の登録変更は
   常に pending queue」だった）。

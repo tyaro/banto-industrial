@@ -60,7 +60,7 @@
 ## 6. PR1 でほかに確かめること
 
 - 認証モードの読み取りが `auth.disabled` の行を必須にするか（0015 を写すかは §5 の 3 と合わせて決める）。
-- Hub の試運転の grant・`DisabledNoRevocation`（`commissioning.rs`・`service_elevated.rs`）が本番の経路で ui-settings を読み書きできるか。
+- Hub のローカル管理の grant・`DisabledNoRevocation`（`local_admin.rs`・`service_elevated.rs`）が本番の経路で ui-settings を読み書きできるか。
 - 2 MiB を超える本文を受ける口が無いか（Hub の ingest は 1 MiB の上限、CG のバックアップのリストア）。
 - #1260 は上流（C3）で片付いた。`acct:` の形に追従した時点で閉じるかはオーナー。
 
@@ -69,13 +69,13 @@
 ### オーナー決定（2026-11-25）
 
 - ChronoGazer は未リリースなので、旧い DB からの移行は作らない。CG の migration の記録の表を既定の `_sqlx_migrations` に戻し、banto v8 の復元の検査（表の名前が固定）を通す。旧い表名 `_sqlx_migrations_chronogazer` の DB は v8 より前として断る。
-- Hub の `create-admin` は、管理者の作成・ログイン必須（`auth.disabled=false`）・試運転の口のロックダウン（`commissioning.locked_down=true`）を 1 度に行う。
+- Hub の `create-admin` は、管理者の作成・ログイン必須（`auth.disabled=false`）・ローカル管理の口のロックダウン（`commissioning.locked_down=true`）を 1 度に行う。
 
 ### §5 の結果
 
 1. **旧い履歴の分離**: 保存先に世代 id（設定 `data.store_generation`）を持たせ、保存先に印 `.chronogazer-store-generation` を置く。既定の保存先は `./data/history`（旧い `data.dir` は消さず残し、新版は使わない）。印の無い中身のある保存先・別の世代の保存先は、何も書かずに止まる（起動時の窓 `StoreDirRefused`）。DB を作り直すと世代が替わるので保存先を選び直す。別のインストールの DB のバックアップを戻したときも、保存先で止まる。印は「無ければ作る（`create_new`）、あれば読み直して比べる」で置き、空・書きかけ（改行で終わらない）の印は自動では書き直さずに止まる（オーナーのレビュー P2、2026-11-25。別々の DB のプロセスは profile の排他を共有しないので、書き直すと 2 つが同じ保存先で収集を始めうる。ほかに ChronoGazer が使っていないことを確かめてから印のファイルを消すか、空の保存先を選ぶ）。試験: `a_leftover_empty_marker_is_never_claimed`（空の印に 2 つの世代が同時に当たってもどちらも通さない）、`a_recreated_db_does_not_mix_the_previous_history_into_reused_ids`（id を使い回しても旧い値が混ざらない）、`a_pre_v8_store_is_refused_and_the_new_default_leaves_it_alone`、`choosing_another_generations_store_in_the_recovery_window_writes_nothing`、`a_new_folder_is_claimed_and_another_generation_is_refused`、`an_unmarked_folder_with_content_is_refused_untouched`。
 2. **旧い形式の拒否とリストアの順序**: 予約の適用より前に、今の DB と予約のファイルを読み取り専用（immutable）で確かめ、旧形式なら予約を当てず・消さずに止まる（`refuse_legacy_profile`）。試験: `a_banto_v7_database_is_refused_without_being_touched`、`a_backup_that_could_not_start_is_refused_at_staging`、新版のバックアップの往復 `a_backup_taken_by_this_version_is_restored_on_the_next_start`（ignore にしていた復元の試験 7 本も戻した）。`immutable` は `-wal` を読まない（WAL を読むには `-shm` を作る・書くことがある）ので、予約があるときは今の DB を「無い／v8／旧形式／確かめられない」に分け、確かめられない（開けない・読めない・空でない `-wal` か `-journal` が残っている）なら、DB・`-wal`・予約を変えずに止まる（`InitDbError::Undetermined`、起動時の窓は終了だけ。オーナーのレビュー P2、2026-11-25）。DB の本体が無いのに空でない `-wal`・`-journal` が残っているときも「無い」とせずに同じく止まる（banto の予約の適用は本体が無くても `-wal`・`-shm` を消し、`-journal` は見ないため。オーナーのレビュー P2、2026-11-25）。本体も空でない `-wal`・`-journal` も無ければ、初めての戻しとして当たる。予約のファイルも、空でない `-wal`・`-journal` があれば同じく止まる（SQLite のファイルでない予約は今までどおり banto の検査が当てずに消す）。予約が無いときは今までどおり後の `init_db` が判定する。試験: `a_reservation_over_a_db_with_a_leftover_wal_is_not_applied`、`a_reservation_over_an_unreadable_db_is_not_applied`、`a_reservation_over_a_missing_db_with_leftover_side_files_is_not_applied`、`a_reservation_without_a_db_is_applied`。
-3. **新しい DB の認証の初期値**: 新しい DB の Hub は試運転モードで、LAN の bind を断り loopback だけで起動する。上流の 0015 の `auth.disabled=true` は Hub の認証には読まない（AuthState は既定のログイン必須のまま）。`create-admin` と起動は同じ root の解き方（`profile_paths::resolve_hub_root_from_env`）。試験は `apps/banto-hub/host/tests/first_admin_service.rs`（作る前は資格情報なしで 401、試運転の grant は loopback だけ、動いている間の `create-admin` は何も書かない、作った後はログイン必須で grant は閉じる）。ChronoGazer の localDesktop は、LAN にログインなしでも管理者の権限を広げない（`no_login_gives_a_lan_peer_no_admin_rights`）。
+3. **新しい DB の認証の初期値**: 新しい DB の Hub はローカル管理モードで、LAN の bind を断り loopback だけで起動する。上流の 0015 の `auth.disabled=true` は Hub の認証には読まない（AuthState は既定のログイン必須のまま）。`create-admin` と起動は同じ root の解き方（`profile_paths::resolve_hub_root_from_env`）。試験は `apps/banto-hub/host/tests/first_admin_service.rs`（作る前は資格情報なしで 401、ローカル管理の grant は loopback だけ、動いている間の `create-admin` は何も書かない、作った後はログイン必須で grant は閉じる）。ChronoGazer の localDesktop は、LAN にログインなしでも管理者の権限を広げない（`no_login_gives_a_lan_peer_no_admin_rights`）。
 
 - **Hub の時系列ファイルは世代の対象外**（独立レビュー P3、2026-11-25）: Hub の記録（`profiles/<id>/data`）は ChronoGazer の `data.store_generation` のような印を持たず、DB を作り直すと同じ鍵 `grp:<id>`・`tag:<id>` で追記が続く。今は Hub に履歴を読む口が無いので画面には混ざらない。運用の手順（DB を作り直すときはデータディレクトリも退ける）は `docs/hub/banto-hub-operations.md` §1 に書いた。**#1306（ヒストリアン）で Hub の記録を読む前に、ChronoGazer と同じ世代の印を入れる。**
 - **ChronoGazer のサービスの最初の管理者**（独立レビュー P1、2026-11-25）: 新しい DB はログインなしで始まり、サービスにはログイン必須へ切り替える画面・REST の口が無い（`PUT /api/settings/auth` はログインなしの間 400）ので、loopback の peer と Host なら誰でも admin の `localDesktop` を受け取れたままになっていた。Hub と同じ形の `chronogazer-server create-admin --username <名前> [--display-name <表示名>]` を足した（`apps/chronogazer/core/src/first_admin.rs`。起動と同じ A1 の排他・同じ DB の開き方、予約されたリストアがあれば止める、管理者の作成と `auth.disabled=false` と監査を 1 つのトランザクション。パスワードの入力は Hub の `password_input.rs` を共有）。開発用の `banto-serve create-admin` も同じ関数に寄せた（前は `create_user` の後に別の文で `auth.disabled=false`）。作った後の起動では `localDesktop` は設定 `auth.local_grant`（既定 off）どおり。試験: `first_admin::tests::the_local_grant_follows_the_setting_after_create_admin`、`tests/chronogazer_server.rs` の `create_admin_closes_the_no_login_grant_of_the_service`。
@@ -83,11 +83,11 @@
 ### §6 の結果
 
 - `auth.disabled` の行は上流の認証モードの読み取りで必須。0015 を両アプリの migrations-sqlite に写した（上流と byte 等価）。
-- 試運転の grant は、本番の経路で ui-settings を読み書きできる（`first_admin_service.rs`）。
+- ローカル管理の grant は、本番の経路で ui-settings を読み書きできる（`first_admin_service.rs`）。
 - 2 MiB を超える本文を受ける口は無い。
 - ADR-0035 の書き込みの切り離しは、v8 では Hub の TLS の経路（loopback の 8723）に掛からなかった（上流が `detach_writes` を公開していないため。[tyaro/banto#947](https://github.com/tyaro/banto/issues/947) で提案、2026-11-25）。**banto v9.0.0（#947、ADR-0035 §9）で掛けた**（2026-11-26）: TLS の listener を `BoundServer::from_listener(..).serve(router)` に通し、平文の 8722 と書き込みの枠（`WriteBudget`）を共有する。失効は接続をすぐ切ってポートを閉じるが、受理済みの書き込みは止めない。証明書の作り直し・失効で止めた世代に残った書き込みは Hub が持ち続け、終了で全部の門を先に閉じてから平文・TLS と並べて待つ。shell の HTTPS の口も同じ `serve` を通る（枠は自分だけ）。設計は `apps/banto-hub/core/src/tls_listener.rs` のモジュール doc「書き込みの切り離し」。残った回り道は banto へ提案し（2026-11-26）、**banto v9.1.0 で置き換えた**（2026-11-26）: 作り直しの世代をまたぐ書き込みの台帳は、自前の `ListenerWrites` をやめて banto の `WriteLedger`（[tyaro/banto#981](https://github.com/tyaro/banto/issues/981)）にした。平文・TLS・作り直しの世代を `BoundServer::with_write_ledger` で同じ台帳に入れ、Hub の終了は `WriteLedger::stop_all_until` で全部の門を閉じてから（終了の後に入った世代は停止が要求された状態で始まる）、止めた世代の残りも含めて同じ上限で待つ。停止で接続を待つ上限は `RunningServer::stop_within`（[tyaro/banto#980](https://github.com/tyaro/banto/issues/980)）で選び、TLS の口は v9.0.0 で 5 秒になったのを 3 秒に戻した（平文の 8722 は banto の既定の 5 秒のまま）。
 
 ### E2E
 
 - 起動の前に `e2e/serve-with-first-admin.mjs` で `create-admin` を行う（上流と同じ形）。
-- Hub の E2E では、試運転の grant の経路と `lockdown-by-account` の 1 本が通らなくなったので skip にした（単体試験には残っている）。
+- Hub の E2E では、ローカル管理の grant の経路と `lockdown-by-account` の 1 本が通らなくなったので skip にした（単体試験には残っている）。

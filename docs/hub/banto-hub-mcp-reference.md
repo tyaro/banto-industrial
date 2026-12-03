@@ -73,7 +73,7 @@ API キーは発行時に**スコープの明示列挙**を持つ（`banto_hub_c
 MCP は REST/gRPC と**同じ `execute_write` / `execute_write_batch` を通り、抜け道を作らない**
 （tag-server-design.md §5.6、banto-hub-t20-design.md §3.7）。書き込みが実機へ届くには次を満たす:
 
-1. **試運転モード（commissioning）**: 書き込みツールは実際に `execute_write(_batch)` を呼ぶ。
+1. **ローカル管理モード（local-admin）**: 書き込みツールは実際に `execute_write(_batch)` を呼ぶ。
 2. **ロックダウン後**: 書き込みツール（`write_tag_value` / `write_recipe`）は
    **アドバイザリのみ**（`execute_write` を呼ばず、推奨だけ返す）。読み取りツールは通常どおり。
    推奨の文言の「管理 UI から人が行う」は、`/tags` の右ペインの「値を書き込む」（#1280、
@@ -249,7 +249,7 @@ MCP から banto-hub を**構成**するツール群（T21、docs/hub/banto-hub-
   依頼者も同じ表記）。
 - **不可逆操作は `confirm:true` 必須**（`delete_*`・`revoke_api_key`・`lock_down`）。
 - 接続/グループ/タグの変更は、**ロックダウン済みで収集中のときだけ** pending queue に
-  投入される（REST と同じ）。**試運転中（未ロックダウン）は収集中でもその場で
+  投入される（REST と同じ）。**ローカル管理中（未ロックダウン）は収集中でもその場で
   commit され、収集を止めずに実行構成へ反映される**（2026-09-09 オーナー決定・#341、
   2026-09-14 実装。[tag-server-design.md](tag-server-design.md) §4.3）。収集停止中は
   どちらの状態でも即時 commit。既存 REST の検証・commit・監査経路を共有し、抜け道を

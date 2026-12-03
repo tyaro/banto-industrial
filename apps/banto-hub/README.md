@@ -53,7 +53,7 @@ gRPC は API キー認証が必須だが TLS が無いため、既定では起�
 ## 初回セットアップ
 
 banto v8 から、初回セットアップの画面・`POST /api/auth/setup`・
-`BANTO_ALLOW_SETUP` は無い。新しい DB の Hub は試運転モードで、loopback の
+`BANTO_ALLOW_SETUP` は無い。新しい DB の Hub はローカル管理モードで、loopback の
 bind（既定の `127.0.0.1`）でしか起動しない（LAN の bind では起動を断る）。
 最初の管理者は、**Hub・サービスを止めてから** `banto-hub create-admin` で作る。
 管理者の作成とロックダウン（ログイン必須）を 1 つのトランザクションで行い、

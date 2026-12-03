@@ -1,6 +1,6 @@
 # Banto クライアントの Hub 自動接続（#332）
 
-状態: **2026-11-16（#1121 PR4a・PR4b、docs は PR5）: ChronoGazer のデスクトップ版は loopback の https で、サービスの置き場と利用者の置き場（Hub のデスクトップ版）の 2 枚の証明書を pin にする（chronogazer-server はサービスの置き場だけ）。「無い」と「あるが通らない」を分け、後者は警告（`tlsWarnings`）を出す。実機確認は未完了（§6.1）。2026-11-13（#644 PR3b）: ChronoGazer は同じ PC の Hub（loopback）へは、Hub のサービスの証明書を pin した https（`https://127.0.0.1:8723`）でだけ接続し、loopback の http は断る。保存済みの http は書き換えず案内を出す。LAN の http は今までどおり（§6.1）。実機未確認。2026-11-03（#682 PR-4）: ChronoGazer は SDK の部分 Binding 解決と同一世代 snapshot を使う（§10）。2026-10-11: #383 段階3 の P5 で、Hub の `value_source` を解釈しないことにした（simulation 系・未知の出所も品質が Good なら記録。§10）。同日: P4 で、購読するタグが「登録済みの hub タグ ∪ 収集の需要」になり、設定画面の選択は購読から外した（§10。選択の保存の口は無くなり、読むだけ残る）。同日: P3 で、購読するタグが「選択 ∪ 収集の需要」になり、購読の最新値を収集が読む口ができた（§10）。2026-10-10: 「SLMP / Modbus TCP 直結は未実装」の記述を実装済みに直し、段階3 の方針決定を反映（§8・§10）。2026-10-04: banto v3.0.0（ADR-0017）追従で、自己発行は「status → 試運転の grant → grant の bearer で発行 → logout」の 4 手順になった（§1・§3・§4・§8）。banto-hub 側は `POST /api/auth/grant/commissioning` が増え、試運転中の `POST /api/api-keys` に bearer が要るようになった（実機未確認、Rust の単体・統合テストで固定）。** chronogazer 分のみ実装済み・実機確認済み（2026-09-17、§11）（共有 crate `crates/banto-hub-bootstrap` + chronogazer の
+状態: **2026-12-03 試運転モード→ローカル管理モードの改名を反映（#1389）。2026-11-16（#1121 PR4a・PR4b、docs は PR5）: ChronoGazer のデスクトップ版は loopback の https で、サービスの置き場と利用者の置き場（Hub のデスクトップ版）の 2 枚の証明書を pin にする（chronogazer-server はサービスの置き場だけ）。「無い」と「あるが通らない」を分け、後者は警告（`tlsWarnings`）を出す。実機確認は未完了（§6.1）。2026-11-13（#644 PR3b）: ChronoGazer は同じ PC の Hub（loopback）へは、Hub のサービスの証明書を pin した https（`https://127.0.0.1:8723`）でだけ接続し、loopback の http は断る。保存済みの http は書き換えず案内を出す。LAN の http は今までどおり（§6.1）。実機未確認。2026-11-03（#682 PR-4）: ChronoGazer は SDK の部分 Binding 解決と同一世代 snapshot を使う（§10）。2026-10-11: #383 段階3 の P5 で、Hub の `value_source` を解釈しないことにした（simulation 系・未知の出所も品質が Good なら記録。§10）。同日: P4 で、購読するタグが「登録済みの hub タグ ∪ 収集の需要」になり、設定画面の選択は購読から外した（§10。選択の保存の口は無くなり、読むだけ残る）。同日: P3 で、購読するタグが「選択 ∪ 収集の需要」になり、購読の最新値を収集が読む口ができた（§10）。2026-10-10: 「SLMP / Modbus TCP 直結は未実装」の記述を実装済みに直し、段階3 の方針決定を反映（§8・§10）。2026-10-04: banto v3.0.0（ADR-0017）追従で、自己発行は「status → ローカル管理の grant → grant の bearer で発行 → logout」の 4 手順になった（§1・§3・§4・§8）。banto-hub 側は `POST /api/auth/grant/localAdmin` が増え、ローカル管理中の `POST /api/api-keys` に bearer が要るようになった（実機未確認、Rust の単体・統合テストで固定）。** chronogazer 分のみ実装済み・実機確認済み（2026-09-17、§11）（共有 crate `crates/banto-hub-bootstrap` + chronogazer の
 設定カテゴリ「Hub 接続」）。**選んだタグの購読（#383 段階1）まで実装済み** — §10 参照（2026-09-30: 購読の鍵は stable ID から external name に変わった、§10.1）。
 **Hub がキーを使えないと言って購読を打ち切ったときの理由ごとの案内（#446）まで実装済み** — §10.6 参照。
 **relay-wright への配線は保留**（relay-wright 自体を 2026-09-17 の
@@ -17,14 +17,14 @@
 
 Banto アプリ（chronogazer / relay-wright）が banto-hub のタグを読むには API キーが要る。従来は
 運用者が Hub の管理画面でキーを発行し、アプリ側へコピー＆ペーストする必要があった。#332 は
-この手作業を、**試運転（commissioning）中に限りアプリが自分用のキーを自己発行する**ことで
+この手作業を、**ローカル管理（local-admin）中に限りアプリが自分用のキーを自己発行する**ことで
 なくす。
 
 ```text
 アプリ                                        banto-hub
-  │  GET /api/commissioning/status        ──▶  未認証で読める（設計 §5.6）
+  │  GET /api/local-admin/status        ──▶  未認証で読める（設計 §5.6）
   │  ◀── { "lockedDown": false }
-  │  POST /api/auth/grant/commissioning   ──▶  試運転中・loopback の接続元にだけ
+  │  POST /api/auth/grant/localAdmin   ──▶  ローカル管理中・loopback の接続元にだけ
   │  ◀── { "success": true, "token" }          合成 admin の grant（banto v3.0.0 ADR-0017）
   │  POST /api/api-keys  (Bearer <grant>) ──▶  grant の bearer で発行
   │      { name, scopes: ["read"] }
@@ -35,9 +35,9 @@ Banto アプリ（chronogazer / relay-wright）が banto-hub のタグを読む�
   │  ◀── 200 { "tags": [...] }                 タグ 0 件でも 200 + []
 ```
 
-2026-10-04 までは試運転中の `POST /api/api-keys` に bearer が要らなかった（Hub が未ロック
+2026-10-04 まではローカル管理中の `POST /api/api-keys` に bearer が要らなかった（Hub が未ロック
 ダウン中の管理 REST を無認証で通していた）。banto v3.0.0 追従でその迂回は無くなり、
-代わりに試運転の grant を先に取る。grant の 403（ロックダウン済み・loopback でない・
+代わりにローカル管理の grant を先に取る。grant の 403（ロックダウン済み・loopback でない・
 Hub に無い = 404）は `NeedsPairing`。
 
 ## 2. issue の採用方針との対応
@@ -99,7 +99,7 @@ pub struct HubRecord {                     // ← キー欄が無いことが「
 
 HTTP の内訳:
 
-- 管理 API（`/api/commissioning/status`、`/api/auth/grant/commissioning`、
+- 管理 API（`/api/local-admin/status`、`/api/auth/grant/localAdmin`、
   `/api/api-keys[/{id}/revoke]`、`/api/auth/logout`）だけを crate 内の薄い `reqwest` 層で
   叩く。どれにも `X-Banto-Client: banto` を付ける（管理ルーター全体に掛かる CSRF マーカー。
   `/api/v1/*` には付けない）。grant のトークンは `issue`/`revoke`/`logout` に `Authorization`
@@ -117,7 +117,7 @@ HTTP の内訳:
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | スコープ             | `["read"]` 固定。`ISSUABLE_SCOPES` のホワイトリストに無いものはネットワーク呼び出し前に `Err`。`admin` / `write:*` は将来も追加しない（`admin` キーは MCP 経由でロックダウンを恒久的に迂回できるため）。                                                                                                                                                                                                                                                                                                                                          |
 | 再利用               | `connect` はまず keyring を見る。使えるキーがあれば `POST /api/api-keys` を一切呼ばない（起動ごとの発行をしない）。                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| 発行の条件           | キーが無い（または無効）かつ `lockedDown: false` かつ試運転の grant が取れた（`POST /api/auth/grant/commissioning` が 200）ときだけ。`lockedDown: true`・grant が 403/404 なら発行せず `NeedsPairing`。状態が取れないとき（通信障害）も発行しない。                                                                                                                                                                                                                                                                                               |
+| 発行の条件           | キーが無い（または無効）かつ `lockedDown: false` かつローカル管理の grant が取れた（`POST /api/auth/grant/localAdmin` が 200）ときだけ。`lockedDown: true`・grant が 403/404 なら発行せず `NeedsPairing`。状態が取れないとき（通信障害）も発行しない。                                                                                                                                                                                                                                                                                            |
 | grant の後始末       | 発行（と旧キーの失効、keyring 失敗時の失効）が終わったら、成否に関わらず `POST /api/auth/logout` で grant を捨てる（best effort）。admin 相当のトークンを bootstrap の数要求より長く持たない。                                                                                                                                                                                                                                                                                                                                                    |
 | キー名               | `{app_id}-{installation_id}-{発行時刻(unix秒)}`。時刻を含むので keyring 喪失後の再発行で同名衝突しない。                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | 名前重複             | Hub は 409 ではなく `Validation { field: "name" }` を返す。時刻を 1 秒進めて **1 回だけ**再試行する。                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -189,7 +189,7 @@ HTTP の内訳:
 ### 6.1 TLS とピン（#644 PR3b、2026-11-13 オーナー決定）
 
 Hub が止まっている間に、その loopback のポートを別のプロセスが先に取ると、平文の http では
-その相手に試運転の要求や API キーが届く。これを塞ぐため、ChronoGazer は**接続先が loopback の
+その相手にローカル管理の要求や API キーが届く。これを塞ぐため、ChronoGazer は**接続先が loopback の
 ときは Hub の証明書を pin した https でだけ話す**（Hub のサービスと、同じ利用者の Hub のデスクトップ版の
 証明書。#1121）。決まりは
 `apps/chronogazer/core/src/hub_tls.rs` の `HubTlsPolicy`（`banto_hub_bootstrap::HubTlsSource` の実装）に
@@ -242,9 +242,9 @@ Hub が止まっている間に、その loopback のポートを別のプロセ
 ## 7. 同一 PC 限定である理由
 
 banto-hub は**未ロックダウンのまま非 loopback バインドで起動することを拒否する**
-（`commissioning::enforce_loopback_when_commissioning`、[tag-server-design.md](tag-server-design.md) §5.6 制約1）。
+（`local_admin::enforce_loopback_when_local_admin`、[tag-server-design.md](tag-server-design.md) §5.6 制約1）。
 したがって自己発行の窓が開いている間、Hub はネットワークに露出していない。加えて
-試運転の grant は **loopback の接続元にしか発行されない**（banto v3.0.0 ADR-0017、
+ローカル管理の grant は **loopback の接続元にしか発行されない**（banto v3.0.0 ADR-0017、
 `require_loopback_peer`）。
 
 - 利点: 「LAN 越しに第三者が勝手にキーを取る」は起動時点で構造的に不可能。
@@ -254,7 +254,7 @@ banto-hub は**未ロックダウンのまま非 loopback バインドで起動�
 ロックダウンは**この機能のためにも、解除も無認証化もしない**。ロックダウン済み Hub に対しては
 自己発行を試みることすらせず `NeedsPairing` を返す。
 
-監査: 試運転中の発行は actor が synthetic の `試運転モード` として記録されるため、どのアプリが
+監査: ローカル管理中の発行は actor が synthetic の `localAdmin` として記録されるため、どのアプリが
 発行したかは actor からは判別できない。キー名は監査 detail に入るので、`{app_id}-{installation_id}-{時刻}`
 という命名がそのまま追跡手段になる。
 
@@ -273,9 +273,9 @@ banto-hub は**未ロックダウンのまま非 loopback バインドで起動�
   `archive/relay-wright-332-wip` に WIP として残してある（未 push・未完成）。
 - Named Pipe / 実行ファイル署名検証 / mTLS / LAN pairing / 独自 Trusted Client 認証。
 - **banto-hub 側の変更**（2026-10-04 までは変更ゼロ。banto v3.0.0 追従で Hub に
-  `POST /api/auth/grant/commissioning` が増えた）。前提は
-  `apps/banto-hub/core/tests/client_bootstrap.rs` が固定している（試運転中の status は未認証で
-  読める / `X-Banto-Client` は必須 / 試運転中でも `POST /api/api-keys` は未認証なら 401 /
+  `POST /api/auth/grant/localAdmin` が増えた）。前提は
+  `apps/banto-hub/core/tests/client_bootstrap.rs` が固定している（ローカル管理中の status は未認証で
+  読める / `X-Banto-Client` は必須 / ローカル管理中でも `POST /api/api-keys` は未認証なら 401 /
   grant は loopback にだけ 200、LAN・peer 不明は 403 / grant の bearer で `read` キーを発行できる /
   logout で grant は無効になる / タグ 0 件でも `/api/v1/tags` は 200 + `[]` / 重複名は
   `validation` の `name` エラー / ロックダウン後は grant が 403、以前の grant も 401）。
@@ -630,7 +630,7 @@ Hub に届いたとは限らない。確認し直しがこれを「済んだ」�
 
 ## 11. 実機確認（2026-09-17）
 
-**構成**: 使い捨ての banto-hub（`127.0.0.1:8722`、試運転モード = 未ロックダウン、loopback バインド）＋
+**構成**: 使い捨ての banto-hub（`127.0.0.1:8722`、ローカル管理モード = 未ロックダウン、loopback バインド）＋
 実機 PLC **R08ENCPU**（`192.168.11.200:5200`、SLMP、安全番地 D3000-4999 / M1000-2000）。
 chronogazer 側は **Tauri のウィンドウを自動操作できない**ため、同じサービス層
 （[`HubService`](../../apps/chronogazer/core/src/hub.rs)）を直接叩く
@@ -638,7 +638,7 @@ chronogazer 側は **Tauri のウィンドウを自動操作できない**ため
 
 | 確認したこと                                                  | 結果                                                                                             |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| 試運転中の Hub へ `read` キーを自己発行（手入力なし）         | OK                                                                                               |
+| ローカル管理中の Hub へ `read` キーを自己発行（手入力なし）   | OK                                                                                               |
 | **タグ 0 件の Hub でも接続設定を完了できる**（#332 受入条件） | OK（`connected` / `tag_count: 0`）                                                               |
 | 実 PLC 値の購読                                               | OK（`q: good` / `value_source: real`、live 到達 1.0 秒）                                         |
 | 値の変化への追従                                              | OK（**変化したタグの `t` だけ進む** = 変化駆動の配信）                                           |
