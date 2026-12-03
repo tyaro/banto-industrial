@@ -46,8 +46,9 @@
  *    （`updateUiSetting`、tyaro/banto#786）。別のタブが間に書いて `conflict` になったら、その
  *    値に当て直す（apply は同期・純粋で、操作が冪等なので何度当ててもよい）。応答だけ失われた
  *    書き込みは送り直さず、読み直して確かめる。セッションが替わったら `unauthorized` で止まる。
- *    当て直しで上限で落ちる操作があり、まだ確かめていない id が今の値に新しく出てきたら、書かずに
- *    周回をやり直す（その id の在否を確かめるため。件数が同じでも。Codex の指摘・PR #1393）。
+ *    上限で操作を落とす値を書くのは、書く相手の値と操作で足す id のどれもが `dead`・`known` にあるか、
+ *    この周回で照会を済ませた（`verifyWithin` に渡した）ものであるときだけ。そうでなければ書かずに
+ *    周回をやり直す（次の周回は最初の GET で上限超えになり照会が走る。PR #1393 のレビュー）。
  * 5. 成功したら `base` を結果にし、先頭 `n` 件の操作を捨て、写しを書く。`known` があれば、一覧に
  *    新しく見えた id の表示のための照会を待たずに走らせる（保存はしない）。周回の間に来た操作が
  *    残っていれば、すぐ次の周回。サーバーの値に当てて上限で落ちた件数は `onChange` で渡す
@@ -420,6 +421,8 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 		const server = parsed ?? [];
 		let next = server;
 		let overLimit = 0;
+		// この周回で照会を済ませた（verifyWithin に渡した）id。呼ばなかった周回は空のまま。
+		const verifiedThisCycle = new Set<number>();
 		if (n > 0) {
 			const candidates = [...server];
 			for (const op of pending) if (op.kind === 'add') candidates.push(...op.ids);
@@ -427,6 +430,7 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 			// 上限で落ちる操作があるときだけ、消えたかの確定を待つ（冒頭の手順 2）。落ちないなら
 			// 照会を待たない（「すべて外す」・外す・枠に収まる追加が、照会の無応答に足止めされない）。
 			if (applied.overLimit > 0 && deps.checkTagIds !== undefined) {
+				for (const id of candidates) verifiedThisCycle.add(id);
 				await verifyWithin(candidates, VERIFY_BUDGET_MS);
 				if (disposed) return false;
 				if (ownerChanged()) return fail(null, 'read');
@@ -440,10 +444,14 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 				// updateUiSetting がその値で apply をやり直す。apply は同期・純粋・冪等。
 				// 最後に呼ばれた apply の結果を控え、成功後の base・写し・知らせに使う。
 				let written = applied;
-				// 上限で落ちる操作があり、まだ確かめていない id（照会の対象でも、消えたと分かった
-				// ものでも、既知の生きたものでもない）が当て直しの値に新しく出てきたときは、書かずに
-				// 周回をやり直す（別のタブが足した id が消えていた等。件数が同じでも確かめる）。
-				const checkedCandidates = new Set(candidates);
+				// 上限で操作を落とす値を書くのは、書く相手の値と、操作で足す id のどれもが、dead・known
+				// にあるか、この周回で照会を済ませた（verifiedThisCycle）ものであるときだけ。そうでなければ
+				// 書かずに周回をやり直す（やり直した周回は最初の GET で上限超えになり verifyWithin が走って
+				// その id が入るので、繰り返し続けない）。
+				const addedIds = new Set<number>();
+				for (const op of pending) if (op.kind === 'add') for (const id of op.ids) addedIds.add(id);
+				const unchecked = (id: number): boolean =>
+					!verifiedThisCycle.has(id) && !dead.has(id) && !(known?.has(id) ?? false);
 				let needsVerify = false;
 				try {
 					await updateUiSetting(provider, keys.setting, (current) => {
@@ -455,9 +463,7 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 							current !== null &&
 							deps.checkTagIds !== undefined &&
 							written.overLimit > 0 &&
-							currentList.some(
-								(id) => !checkedCandidates.has(id) && !dead.has(id) && !(known?.has(id) ?? false)
-							)
+							(currentList.some(unchecked) || [...addedIds].some(unchecked))
 						) {
 							needsVerify = true;
 							return current;
