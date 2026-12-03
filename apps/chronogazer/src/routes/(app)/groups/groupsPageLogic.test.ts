@@ -144,8 +144,8 @@ describe('ペンの操作', () => {
 		expect(effectiveColorSlot({ colorSlot: null }, 2)).toBe(3);
 		expect(effectiveColorSlot({ colorSlot: 6 }, 2)).toBe(6);
 		expect(colorSlotVar(4)).toBe('var(--banto-chart-4)');
-		expect(colorSlotVar(9)).toBe('var(--bi-chart-9, var(--banto-chart-1))');
-		expect(colorSlotVar(16)).toBe('var(--bi-chart-16, var(--banto-chart-8))');
+		expect(colorSlotVar(9)).toBe('var(--banto-chart-9, var(--banto-chart-8))');
+		expect(colorSlotVar(16)).toBe('var(--banto-chart-16, var(--banto-chart-8))');
 	});
 });
 

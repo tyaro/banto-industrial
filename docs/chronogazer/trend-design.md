@@ -126,7 +126,7 @@ ChronoGazer のトレンドを、記録計としての使い方（時刻の軸�
 - **Q1 自由トレンドを新しく作れる人**: viewer 以上（ログインしている全員）。運転員が使うものなので。認証を無効にした端末は開けるだけで、作れない（だれが作ったかを残せないため）。
 - **Q2 自由トレンドの保存の数**: 全体で 200 まで。名前は重ならないようにする。
 - **Q3 パッケージの名前**: `packages/trend`（npm の名前は `@banto-industrial/trend`）。
-- **Q4 9 本目以降の色**: banto の系列色は 8 枠（`--banto-chart-1`〜`8`、`MAX_CHART_SERIES = 8`）。industrial のテーマに `--bi-chart-9`〜`16` をライト・ダークの両方で足す。線種の違いと合わせて見分ける。
+- **Q4 9 本目以降の色**: banto の系列色は 8 枠（`--banto-chart-1`〜`8`、`MAX_CHART_SERIES = 8`）。industrial のテーマに `--bi-chart-9`〜`16` をライト・ダークの両方で足す。線種の違いと合わせて見分ける。（2026-12-03: banto v10 の `--banto-chart-9〜16`（tyaro/banto#851、同じ値）へ置き換え、`--bi-chart-N` は消した。）
 - **Q5 グループの束**: 表示グループに「束」（名前だけの 1 階層の入れ物）を足し、監視の画面で束 → グループの順に切り替える。束は任意で、無ければ今の 1 列の並び。**2026-11-20 オーナー決定**: 束は別のテーブルを持たず、表示グループの名前の列（`bundle`）とする（同じ名前のグループが 1 つの束になる）。
 - **Q6 自由トレンドから表示グループを作る口**: 後回し（editor が表示グループのページでペンを足し直す）。
 - **Q1 の補い（2026-11-20 オーナー決定）**: ログインなしのセッションのうち、この PC からの接続（localDesktop）は作成・変更できる（作った人は `localDesktop`）。ログイン不要モードと閲覧公開は開くだけ。
@@ -148,7 +148,7 @@ ChronoGazer のトレンドを、記録計としての使い方（時刻の軸�
      - **追従の解除と再開**: 拡大・縮小・パンの結果の右端が今から 1 秒より離れたら追従をやめる。右端を今へ戻したら、その幅で追従を再開する。「最新へ」（追従をやめているときだけ出す）と時間窓の選び直しは、時間窓の幅で追従に戻す。
      - 境界の区間の読み直しは、幅が 2 ms 未満ならサーバーを呼ばずに欠測にする（両端を含む形で `fromMs == toMs` になり 422 で断られるため）。履歴の過去の部分は区間の最小・最大の包絡で描く（以前の「中点 1 本」はやめた）。
 5. 上限の引き上げ。2 つに分ける。
-   - **5a**（実装済み）: 1 グループのペン 16・表示グループ 36・履歴の口の 16 タグ・32000 点・色の枠 16（Rust の `MAX_PENS_PER_GROUP`・`MAX_DISPLAY_GROUPS`・`COLOR_SLOTS`・`HISTORY_MAX_TAGS`・`HISTORY_MAX_POINTS`、画面の `groupsPageLogic.ts`・`collectAdmin.ts`）。表示グループのペンの表に migration `0104_display_group_pen_limits.sql`（position 0..15・color_slot 1..16 の CHECK）。期間 CSV と日報の定数を分けた（`EXPORT_MAX_TAGS = 8`・`DAILY_REPORT_MAX_TAGS = 8`）。9 本以上のペンを持つグループを CSV・日報に出すときは、ペンのチェックの一覧（`lib/penSelection`、既定は先頭から 8 本、8 本を超えては選べない、選んだ状態は画面の中だけ）から選ばせる。9〜16 本目の色は `app.css` の `--bi-chart-9`〜`16`（ライト・ダーク）。
+   - **5a**（実装済み）: 1 グループのペン 16・表示グループ 36・履歴の口の 16 タグ・32000 点・色の枠 16（Rust の `MAX_PENS_PER_GROUP`・`MAX_DISPLAY_GROUPS`・`COLOR_SLOTS`・`HISTORY_MAX_TAGS`・`HISTORY_MAX_POINTS`、画面の `groupsPageLogic.ts`・`collectAdmin.ts`）。表示グループのペンの表に migration `0104_display_group_pen_limits.sql`（position 0..15・color_slot 1..16 の CHECK）。期間 CSV と日報の定数を分けた（`EXPORT_MAX_TAGS = 8`・`DAILY_REPORT_MAX_TAGS = 8`）。9 本以上のペンを持つグループを CSV・日報に出すときは、ペンのチェックの一覧（`lib/penSelection`、既定は先頭から 8 本、8 本を超えては選べない、選んだ状態は画面の中だけ）から選ばせる。9〜16 本目の色は banto v10 の `--banto-chart-9`〜`16`（ライト・ダーク。当初は `app.css` の `--bi-chart-N` で、2026-12-03 に置き換えた）。
    - **5b**（実装済み）: グループの束。`display_groups.bundle`（migration `0105_display_group_bundle.sql`、任意・50 文字以内・空は束なし、更新の PUT が書いて版を進める。**更新では `bundle` のキーを必須**とし、無い本文は拒否する（古い本文が束を黙って外さない。外すときは `null`）。作成は省略可。「束なし」は束に入れないグループの表示名なので束の名前に使えない）。表示グループのページに「束（任意）」の入力（既存の束を `datalist` の候補に）。監視画面は、束が 1 つも無ければ今までどおり 1 列で、あれば束のタブ → 選んだ束のグループのタブの 2 段（束は最初のグループの現れる順、束なしは「束なし」の 1 つにまとめる。選んだ束は選択中のグループから求めるので `?group=` と前回の記憶はそのまま効く）。ヒストリカル・日報・期間 CSV のグループの選択は平らなまま。
 6. ペンの属性の語彙（§5）を表示グループに足す。2 つに分ける（2026-11-20 オーナー了承）。管理線と bit の表しは、保存だけ先に作って使われないままにしないよう、描画と一緒に 7 で足す。
    - **6a**（実装済み）: 保存の層と往復。`display_group_pens` に `label`・`unit`・`decimals`・`line_style`・`line_width`・`marker`・`marker_size`・`axis`・`y_min`・`y_max` を足す（migration `0106_display_group_pen_style.sql`、範囲の CHECK 付き）。すべて任意で `null` = 既定、本文にキーが無いのも `null`（`colorSlot` と同じ。ペンの並びは丸ごと置き換え）、応答は全部のキーを出す。検証は `validate_shape` の 1 か所（`pens[i].<項目>` の `field_errors`）で、REST・Tauri・MCP・OpenAPI が同じ形を通す。種別を問わず保存し、効くのはトレンドだけ。表示グループのページは読んだ属性をそのまま保存し直す（編集欄はまだ無い）。タグを置き換えたペンは属性を既定に戻す（色は保つ）。監視・ヒストリカルのトレンドは、凡例の名前・単位・小数の桁・縦軸の側・最小・最大を当てはめる（bit のタグは 0〜1 固定で、最小・最大・桁は使わない）。
@@ -219,7 +219,7 @@ ChronoGazer のトレンドを、記録計としての使い方（時刻の軸�
      - 未確認: 実画面・Tauri・E2E。
 9. SCADA から使うためのタグを打ち、temp-scada へ知らせる。決めたこと（2026-11-20 オーナー決定）:
    - タグは部品だけの版の `trend-v0.1.0`（アプリのリリースの `v0.3.0-alpha.N` と分け、`packages/trend/package.json` の `version` と揃える。このリポジトリにタグで動くワークフローは無い）。参照は `github:tyaro/banto-industrial#trend-v0.1.0&path:packages/trend`。
-   - temp-scada は svelte 5.57.2 に固定しているので、部品の `peerDependencies` を `^5.57.2` に緩めてからタグを打つ。部品は `@banto/charts` を v7.8.0 で引く（依存の無い単独のパッケージなので、temp-scada の banto v7.9.0 の他のパッケージとは重ならない。#1230 で main は v7.9.0 に上げた。`trend-v0.1.0` は v7.8.0 のままで、temp-scada に v7.9.0 の版を渡すときは次のタグを打つ）。9〜16 色の `--bi-chart-N` が無いテーマでは banto の 1〜8 色に戻る。
+   - temp-scada は svelte 5.57.2 に固定しているので、部品の `peerDependencies` を `^5.57.2` に緩めてからタグを打つ。部品は `@banto/charts` を v7.8.0 で引く（依存の無い単独のパッケージなので、temp-scada の banto v7.9.0 の他のパッケージとは重ならない。#1230 で main は v7.9.0 に上げた。`trend-v0.1.0` は v7.8.0 のままで、temp-scada に v7.9.0 の版を渡すときは次のタグを打つ）。9〜16 色の `--banto-chart-N` が無い古いテーマでは 8 色目に戻る。
    - temp-scada への知らせは Issue で行う。
    - 済み（2026-11-20）: #1263（`68170bc0`）のマージ後に `trend-v0.1.0` を打ち、temp-scada#359 で知らせた。
 

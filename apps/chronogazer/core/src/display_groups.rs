@@ -31,7 +31,7 @@
 //! - `pens`: 最大 [`MAX_PENS_PER_GROUP`]（16）。各ペンはタグへの参照（ID）と表示属性。
 //!   表示属性は色（`colorSlot`）と、#1207・#1231 PR 6a で足したトレンドの語彙（下の「ペンの属性」）。
 //!   `colorSlot` = banto チャートの系列色の枠
-//!   （1..=16。1..=8 は `--banto-chart-N`、9..=16 は `--bi-chart-N`）。`null` は既定（ペンの位置 + 1 の枠、
+//!   （1..=16。1..=8 は `--banto-chart-N`、9..=16 は banto v10 で入った `--banto-chart-N`（tyaro/banto#851））。`null` は既定（ペンの位置 + 1 の枠、
 //!   `@banto/charts` の `seriesColorVar(index)` と同じ割り当て）。任意の色コード
 //!   にしないのは、テーマ（ライト / ダーク）に追従させるため。
 //!   - ペンの属性（すべて任意、`null`・キー無し = 既定。応答は全部のキーを出す）:
@@ -152,7 +152,7 @@ pub const NO_BUNDLE_LABEL: &str = "束なし";
 pub const MAX_SORT_ORDER: i64 = 9999;
 
 /// 色の枠の数。1〜8 は banto の系列色（`--banto-chart-N`、`MAX_CHART_SERIES`）、
-/// 9〜16 は industrial のテーマの `--bi-chart-N`（trend-design.md §9 Q4）。
+/// 9〜16 は banto v10 の `--banto-chart-N`（tyaro/banto#851）。
 pub const COLOR_SLOTS: i64 = 16;
 
 /// トレンドの既定時間窓の選択肢（秒）。1 分・5 分・10 分・30 分・1 時間。
