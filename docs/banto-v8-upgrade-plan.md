@@ -43,7 +43,7 @@
 1. **PR0a（v7.9 のまま、機械的。#1336 で済み。ユーザー名だけを `testadmin` に替え、`setup_first_user` は PR1 で替える）**: 試験・E2E で作るユーザーの名前を `admin` から替える。v7.9 でもできるなら、試験の `setup_first_user` を `create_user(.., Role::Admin)` に替える。
 2. **PR0c**: `libsqlite3-sys` 0.40 と `deny.toml` の除外の削除（済み。sqlx-sqlite 0.9.1 は `>=0.30.1, <0.41.0` を受けるので v7.9 のまま出せた。Cargo.lock は libsqlite3-sys の項だけを手で書き換えた）。
 3. **PR1（必須・大）**: Cargo と npm のタグを同時に v8.0.0 へ。§3 の必須の行を全部と、§5 の受け入れ条件。Hub と CG は別の worktree ではなく 1 本の worktree（`deps/banto-v8`）で順に作った（cargo のビルドが重なって PC が重くなるため）。1 つの PR に集める。上位モデルが監査する。
-4. 以降は任意（回り道の置き換え）: `isOnScreen`（`dockPanelOnScreen.ts` を消す）、`onRowContextMenu`（`/tags` の `rowClass`）、系列色 16（`--bi-chart-9〜16`）、`narrowViewport`（`mobileNav*`・`viewportWatch` の写し）、CG の `run_detached` を外す、`createDockLayoutStore`・`onLayoutCommit`、`@banto/charts/testing` で描画の回帰試験、デモの `storage: 'memory'`、Node 26。
+4. 以降は任意（回り道の置き換え）: `isOnScreen`（`dockPanelOnScreen.ts` を消す。**済み（2026-12-03）**）、`onRowContextMenu`（`/tags` の `rowClass`）、系列色 16（`--bi-chart-9〜16`）、`narrowViewport`（`mobileNav*`・`viewportWatch` の写し）、CG の `run_detached` を外す、`createDockLayoutStore`・`onLayoutCommit`、`@banto/charts/testing` で描画の回帰試験、デモの `storage: 'memory'`、Node 26。
 
 ## 5. PR1 の受け入れ条件（2026-11-24 オーナーのレビュー、#1331）
 
