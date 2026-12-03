@@ -113,7 +113,6 @@
 	import { createWatchListStore, type WatchSaveStatus } from '#lib/watchListStore.js';
 	import { WATCH_LIMIT, checkIdsConcurrently, type WatchOp } from '#lib/watchList.js';
 	import { createLogFeedState } from '#lib/banto/logFeedState.svelte.js';
-	import { isDockPanelOnScreen } from '#lib/dockPanelOnScreen.js';
 	import { persistThreePaneLayout } from '#lib/dockLayoutPersist.svelte.js';
 	import { lowScreenLogBand } from '#lib/dockLogBand.svelte.js';
 	import { canWriteResources, isAdmin } from '#lib/permissions.js';
@@ -2242,11 +2241,11 @@
 
 	/**
 	 * #1253: 下のログのパネル（追加パネル `log`、既定は下の外周。タグモニタと同じ部品と配線）。
-	 * 取得と保持はページが持ち、実際に画面に出ている間だけ読む（`isDockPanelOnScreen`）。
+	 * 取得と保持はページが持ち、実際に画面に出ている間だけ読む（`dock.isOnScreen`、banto#792）。
 	 */
 	const logFeed = createLogFeedState();
 	onDestroy(() => logFeed.dispose());
-	const logPanelOnScreen = $derived(isDockPanelOnScreen(dock.layout, 'log', dock.flyoutPanel));
+	const logPanelOnScreen = $derived(dock.isOnScreen('log'));
 	$effect(() => logFeed.setVisible(logPanelOnScreen));
 	// 値を見張る窓（#1254）。`initial` は部品の既定（閉じた浮動）。保存値に無い追加パネルは
 	// 部品が閉じた浮動で足すので、配置の保存キーの版は上げない。
@@ -3523,7 +3522,7 @@
 			return tag === undefined ? [] : [tag];
 		})
 	);
-	const watchPanelOnScreen = $derived(isDockPanelOnScreen(dock.layout, 'watch', dock.flyoutPanel));
+	const watchPanelOnScreen = $derived(dock.isOnScreen('watch'));
 	/** 購読するタグ ID（ページの一覧にあるものだけ。一覧に無い ID は行も出さない）。 */
 	const watchSubscribeIds = $derived(watchedTags.map((t) => t.id));
 	const watchStream = createTagValueStream({
