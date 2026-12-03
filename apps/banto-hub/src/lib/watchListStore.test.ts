@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UiSettingsProvider } from '@banto/admin-core';
+import { ProviderError, type UiSettingsProvider } from '@banto/admin-core';
 import { MemoryStorage } from './banto/testing/hubHttp';
 
 vi.mock('./banto/setup', () => ({ getUiSettings: () => undefined }));
@@ -23,15 +23,31 @@ type UiSnapshot = { value: string | null; revision: string };
 /** サーバーの代わり。既定は即答。場面ごとに `get`・`set` の振る舞いを `mock...Once` で替える。 */
 function fakeProvider(initial?: string) {
 	const values = new Map<string, string>();
-	if (initial !== undefined) values.set(KEY, initial);
-	const get = vi.fn(async (key: string): Promise<UiSnapshot> => ({
-		value: values.get(key) ?? null,
-		revision: '0'
-	}));
-	const set = vi.fn(async (key: string, value: string): Promise<{ revision: string }> => {
+	const revisions = new Map<string, number>();
+	const revisionOf = (key: string): string => String(revisions.get(key) ?? 0);
+	/** 別のタブが書いたときの書き換え（revision も進む）。 */
+	function write(key: string, value: string): void {
 		values.set(key, value);
-		return { revision: '1' };
+		revisions.set(key, (revisions.get(key) ?? 0) + 1);
+	}
+	if (initial !== undefined) write(KEY, initial);
+	const snapshot = (key: string): UiSnapshot => ({
+		value: values.get(key) ?? null,
+		revision: revisionOf(key)
 	});
+	const get = vi.fn(async (key: string): Promise<UiSnapshot> => snapshot(key));
+	const setImpl = async (
+		key: string,
+		value: string,
+		options?: { ifRevision?: string }
+	): Promise<{ revision: string }> => {
+		if (options?.ifRevision !== undefined && options.ifRevision !== revisionOf(key)) {
+			throw new ProviderError({ kind: 'conflict', message: 'conflict', current: snapshot(key) });
+		}
+		write(key, value);
+		return { revision: revisionOf(key) };
+	};
+	const set = vi.fn(setImpl);
 	const provider = { get, set } as unknown as UiSettingsProvider;
 	/** 次の GET を `release()` まで返さない。 */
 	function deferNextGet(): { release: () => void } {
@@ -39,7 +55,7 @@ function fakeProvider(initial?: string) {
 		get.mockImplementationOnce(
 			(key: string) =>
 				new Promise<UiSnapshot>((resolve) => {
-					release = () => resolve({ value: values.get(key) ?? null, revision: '0' });
+					release = () => resolve(snapshot(key));
 				})
 		);
 		return { release: () => release() };
@@ -47,6 +63,9 @@ function fakeProvider(initial?: string) {
 	return {
 		provider,
 		values,
+		write,
+		snapshot,
+		setImpl,
 		get,
 		set,
 		deferNextGet,
@@ -55,7 +74,7 @@ function fakeProvider(initial?: string) {
 }
 
 function authError(kind: 'unauthorized' | 'forbidden' = 'unauthorized'): Error {
-	return Object.assign(new Error(kind), { body: { kind } });
+	return new ProviderError({ kind });
 }
 
 async function settle(): Promise<void> {
@@ -147,13 +166,14 @@ describe('createWatchListStore', () => {
 		const server = fakeProvider(serializeWatchList([1]));
 		const { store } = setup(server);
 		await store.load();
-		server.set.mockRejectedValueOnce(new Error('offline'));
+		server.set.mockRejectedValue(new ProviderError({ kind: 'other', message: 'offline' }));
 		store.apply({ kind: 'add', ids: [2] });
 		expect(store.status).toBe('saving');
 		await settle();
 		expect(store.status).toBe('retrying');
 		expect(store.list).toEqual([1, 2]);
 		expect(server.saved()).toBe(serializeWatchList([1]));
+		server.set.mockImplementation(server.setImpl);
 		await vi.advanceTimersByTimeAsync(RETRY_BASE_MS);
 		expect(store.status).toBe('saved');
 		expect(server.saved()).toBe(serializeWatchList([1, 2]));
@@ -170,13 +190,12 @@ describe('createWatchListStore', () => {
 		const { store } = setup(server);
 		await store.load();
 		server.set.mockImplementationOnce(async (key: string, value: string) => {
-			server.values.set(key, value);
-			throw new Error('response lost');
+			server.write(key, value);
+			throw new ProviderError({ kind: 'other', message: 'response lost' });
 		});
 		store.apply({ kind: 'add', ids: [2] });
 		await settle();
-		expect(store.status).toBe('retrying');
-		await vi.advanceTimersByTimeAsync(RETRY_BASE_MS);
+		// 応答が失われても、updateUiSetting が読み直して確かめ、送り直さずに成功にする。
 		expect(store.status).toBe('saved');
 		expect(server.set).toHaveBeenCalledTimes(1);
 		expect(store.list).toEqual([1, 2]);
@@ -187,7 +206,7 @@ describe('createWatchListStore', () => {
 		const server = fakeProvider(serializeWatchList([1]));
 		const { store } = setup(server);
 		await store.load();
-		server.values.set(KEY, serializeWatchList([1, 2]));
+		server.write(KEY, serializeWatchList([1, 2]));
 		expect(store.list).toEqual([1]);
 		store.apply({ kind: 'add', ids: [3] });
 		await settle();
@@ -271,7 +290,7 @@ describe('createWatchListStore', () => {
 		store.setKnownLiveIds([...range(1, 99), 200]);
 		await settle();
 		// 別のタブが 150 を足し、その後 150 は消された（こちらのタグ一覧には無い）。
-		server.values.set(KEY, serializeWatchList([...range(1, 99), 150]));
+		server.write(KEY, serializeWatchList([...range(1, 99), 150]));
 		const result = store.apply({ kind: 'add', ids: [200] });
 		expect(result.overLimit).toBe(0);
 		await settle();
@@ -491,7 +510,7 @@ describe('createWatchListStore', () => {
 
 	it('8: GET の失敗が続けば待ちは倍々で上限まで、隠れている間は止まり、retryNow と新しい操作で打ち切る', async () => {
 		const server = fakeProvider();
-		server.get.mockRejectedValue(new Error('offline'));
+		server.get.mockRejectedValue(new ProviderError({ kind: 'other', message: 'offline' }));
 		let shown = true;
 		let wake: (() => void) | null = null;
 		const { store } = setup(server, {
@@ -537,16 +556,54 @@ describe('createWatchListStore', () => {
 		expect(server.get.mock.calls.length).toBe(calls + 1);
 		expect(wake).not.toBeNull();
 		server.get.mockReset();
-		server.get.mockImplementation(async () => ({
-			value: server.values.get(KEY) ?? null,
-			revision: '0'
-		}));
+		server.get.mockImplementation(async () => server.snapshot(KEY));
 		shown = true;
 		wake!();
 		await settle();
-		expect(server.get).toHaveBeenCalledTimes(1);
+		// 周回の読み 1 回と、updateUiSetting の読み 1 回。
+		expect(server.get).toHaveBeenCalledTimes(2);
 		expect(store.status).toBe('saved');
 		expect(server.saved()).toBe(serializeWatchList([1, 2]));
+		store.dispose();
+	});
+
+	it('10: GET と PUT の間に別のタブが足した id は消えず、書き込みは ifRevision つき', async () => {
+		const server = fakeProvider(serializeWatchList([1]));
+		const { store } = setup(server);
+		await store.load();
+		store.apply({ kind: 'add', ids: [3] });
+		// 周回の GET の後、updateUiSetting の GET の前に別のタブが 2 を足す。
+		server.get.mockImplementationOnce(async (key: string) => {
+			const snap = server.snapshot(key);
+			server.write(KEY, serializeWatchList([1, 2]));
+			return snap;
+		});
+		await settle();
+		expect(server.saved()).toBe(serializeWatchList([1, 2, 3]));
+		expect(store.list).toEqual([1, 2, 3]);
+		expect(store.status).toBe('saved');
+		// 最初の GET で古い revision を持つ updateUiSetting の PUT は conflict になり、当て直す。
+		expect(server.set.mock.calls.length).toBeGreaterThanOrEqual(1);
+		for (const call of server.set.mock.calls) {
+			expect(call[2]).toEqual({ ifRevision: expect.any(String) });
+		}
+		store.dispose();
+	});
+
+	it('11: conflict の後に当て直した値で上限超えを知らせる', async () => {
+		const server = fakeProvider(serializeWatchList(range(1, 98)));
+		const { store, changes } = setup(server);
+		await store.load();
+		store.apply({ kind: 'add', ids: [200, 201] });
+		// 周回の GET の後、PUT の前に別のタブが 99 を足し、枠が 1 つ減る。
+		server.set.mockImplementationOnce(async (key: string, value: string, options) => {
+			server.write(key, serializeWatchList(range(1, 99)));
+			return server.setImpl(key, value, options);
+		});
+		await settle();
+		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 200]));
+		expect(store.list).toEqual([...range(1, 99), 200]);
+		expect(changes.map((c) => c.overLimit).filter((n) => n > 0)).toEqual([1]);
 		store.dispose();
 	});
 

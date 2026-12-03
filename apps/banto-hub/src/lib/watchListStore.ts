@@ -42,7 +42,10 @@
  *    確定）の後に、その時点の `dead` で当て直す。期限の後に届いた結果は表示だけ更新する。
  * 3. サーバーの値（壊れていれば空）から `dead` を除き、先頭 `n` 件の操作を当てる。`n === 0`
  *    なら当てず書かない（`base` = サーバーの値）。
- * 4. 結果がサーバーの値と違う（壊れた値に操作で中身ができた場合も）なら `provider.set` で書く。
+ * 4. 結果がサーバーの値と違う（壊れた値に操作で中身ができた場合も）なら、条件付きで書く
+ *    （`updateUiSetting`、tyaro/banto#786）。別のタブが間に書いて `conflict` になったら、その
+ *    値に当て直す（apply は同期・純粋で、操作が冪等なので何度当ててもよい）。応答だけ失われた
+ *    書き込みは送り直さず、読み直して確かめる。セッションが替わったら `unauthorized` で止まる。
  * 5. 成功したら `base` を結果にし、先頭 `n` 件の操作を捨て、写しを書く。`known` があれば、一覧に
  *    新しく見えた id の表示のための照会を待たずに走らせる（保存はしない）。周回の間に来た操作が
  *    残っていれば、すぐ次の周回。サーバーの値に当てて上限で落ちた件数は `onChange` で渡す
@@ -62,15 +65,11 @@
  * 起動ごとに origin が変わり localStorage が消えるので、本体はサーバー（`hub.watch.v1`）。
  *
  * 受け入れる残りの穴（制約）:
- * - GET と PUT の間に同じ利用者の別のタブが書くと、その書き込みを上書きし得る。ui-settings に
- *   条件付きの PUT が無いため。tyaro/banto#786（ui-settings の条件付き PUT と、
- *   `createSavedSetting` の失敗の再送）を提案した。入ったら手順 4 を条件付きにし、合わなければ
- *   1 からやり直す。
  * - 保存が成功する前にページを離れた操作は失われる（窓に「保存中」「保存できていません」を
  *   出して知らせる）。
- * - `clear` の再送は、間に別のタブが足した分も消す。
+ * - `clear`（すべて外す）は、書く時点の値の全部を外す。条件付きにしても、別のタブが先に足した分も外す。
  */
-import { getSessionController, type UiSettingsProvider } from '@banto/admin-core';
+import { getSessionController, updateUiSetting, type UiSettingsProvider } from '@banto/admin-core';
 import { getUiSettings } from './banto/setup';
 import {
 	applyWatchOp,
@@ -435,12 +434,31 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 			next = applied.list;
 			const broken = raw !== null && raw !== '' && parsed === undefined;
 			if (!sameWatchList(next, server) || (broken && next.length > 0)) {
+				// 条件付きで書く（tyaro/banto#786）。別のタブが間に書いて conflict になったら、
+				// updateUiSetting がその値で apply をやり直す。apply は同期・純粋・冪等。
+				// 最後に呼ばれた apply の結果を控え、成功後の base・写し・知らせに使う。
+				let written = applied;
 				try {
-					await provider.set(keys.setting, serializeWatchList(next));
+					await updateUiSetting(provider, keys.setting, (current) => {
+						const currentParsed = parseWatchList(current);
+						const currentList = currentParsed ?? [];
+						written = applyPending(currentList, pending);
+						const currentBroken = current !== null && current !== '' && currentParsed === undefined;
+						if (
+							current !== null &&
+							sameWatchList(written.list, currentList) &&
+							!(currentBroken && written.list.length > 0)
+						) {
+							return current;
+						}
+						return serializeWatchList(written.list);
+					});
 				} catch (error) {
 					return fail(error, 'write');
 				}
 				if (disposed) return false;
+				overLimit = written.overLimit;
+				next = written.list;
 			}
 		}
 		base = [...next];
