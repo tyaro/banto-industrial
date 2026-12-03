@@ -323,6 +323,29 @@ describe('createWatchListStore', () => {
 		store.dispose();
 	});
 
+	it('6c3: 上限超えの件数が同じでも、PUT 前の読み直しで新しく見えた消えた id は、書かずに周回をやり直して照会する', async () => {
+		const server = fakeProvider(serializeWatchList(range(1, 99)));
+		const checker = fakeChecker([150]);
+		const { store, changes } = setup(server, { checkTagIds: checker.check });
+		await store.load();
+		store.setKnownLiveIds([...range(1, 99), 200, 201]);
+		await settle();
+		store.apply({ kind: 'add', ids: [200, 201] });
+		// 周回の最初の GET の後・PUT の前に、別のタブが 99 を 150 に置き換える（150 は実は消えている）。
+		// 最初の判定でも当て直しでも 1 件が上限で落ちる（件数は同じ）。
+		server.get.mockImplementationOnce(async (key: string) => {
+			const snap = server.snapshot(key);
+			server.write(KEY, serializeWatchList([...range(1, 98), 150]));
+			return snap;
+		});
+		await settle();
+		expect(checker.checked()).toContain(150);
+		expect(server.saved()).toBe(serializeWatchList([...range(1, 98), 200, 201]));
+		expect(store.list).toEqual([...range(1, 98), 200, 201]);
+		expect(changes[changes.length - 1].overLimit).toBe(0);
+		store.dispose();
+	});
+
 	it('6d: 照会に失敗した id は残り、上限に数え、外すと保存から消える', async () => {
 		const server = fakeProvider(serializeWatchList([...range(1, 99), 500]));
 		const checker = fakeChecker([], [500]);

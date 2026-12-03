@@ -46,8 +46,8 @@
  *    （`updateUiSetting`、tyaro/banto#786）。別のタブが間に書いて `conflict` になったら、その
  *    値に当て直す（apply は同期・純粋で、操作が冪等なので何度当ててもよい）。応答だけ失われた
  *    書き込みは送り直さず、読み直して確かめる。セッションが替わったら `unauthorized` で止まる。
- *    当て直しで上限超えが増えたら（最初の GET では収まり照会を飛ばしていた）、書かずに周回を
- *    やり直す（増えた id の在否を確かめるため。Codex の指摘・PR #1393）。
+ *    当て直しで上限で落ちる操作があり、まだ確かめていない id が今の値に新しく出てきたら、書かずに
+ *    周回をやり直す（その id の在否を確かめるため。件数が同じでも。Codex の指摘・PR #1393）。
  * 5. 成功したら `base` を結果にし、先頭 `n` 件の操作を捨て、写しを書く。`known` があれば、一覧に
  *    新しく見えた id の表示のための照会を待たずに走らせる（保存はしない）。周回の間に来た操作が
  *    残っていれば、すぐ次の周回。サーバーの値に当てて上限で落ちた件数は `onChange` で渡す
@@ -440,9 +440,10 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 				// updateUiSetting がその値で apply をやり直す。apply は同期・純粋・冪等。
 				// 最後に呼ばれた apply の結果を控え、成功後の base・写し・知らせに使う。
 				let written = applied;
-				// 当て直しで上限超えが増えたとき（別のタブが足した id が消えていた等）は、書かずに
-				// 周回をやり直す。最初の GET で上限に収まり照会を飛ばしていたので、増えた id の
-				// 在否をまだ確かめていない。
+				// 上限で落ちる操作があり、まだ確かめていない id（照会の対象でも、消えたと分かった
+				// ものでも、既知の生きたものでもない）が当て直しの値に新しく出てきたときは、書かずに
+				// 周回をやり直す（別のタブが足した id が消えていた等。件数が同じでも確かめる）。
+				const checkedCandidates = new Set(candidates);
 				let needsVerify = false;
 				try {
 					await updateUiSetting(provider, keys.setting, (current) => {
@@ -453,7 +454,10 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 						if (
 							current !== null &&
 							deps.checkTagIds !== undefined &&
-							written.overLimit > applied.overLimit
+							written.overLimit > 0 &&
+							currentList.some(
+								(id) => !checkedCandidates.has(id) && !dead.has(id) && !(known?.has(id) ?? false)
+							)
 						) {
 							needsVerify = true;
 							return current;
