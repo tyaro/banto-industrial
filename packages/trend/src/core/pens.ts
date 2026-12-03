@@ -5,7 +5,7 @@
  * 区間は欠測で、線をつながない。片方だけ有限なら、その値 1 つの区間として扱う。
  */
 
-import { niceTicks } from '@banto/charts';
+import { niceTicks, seriesColorVar } from '@banto/charts';
 import type { TrendLimit } from './limits';
 
 /** 区間 1 つの値。`tMs` は区間の始まり（UTC ミリ秒）。 */
@@ -20,7 +20,7 @@ export interface TrendPen {
 	/** ペンの組の中で一意であること（`binsByPen` の鍵と、描画・凡例の each の鍵に使う）。 */
 	id: string;
 	label: string;
-	/** 色の枠 1〜16（1〜8 は banto の `--banto-chart-N`、9〜16 は `--bi-chart-N`）。 */
+	/** 色の枠 1〜16（1〜8 は banto の `--banto-chart-N`、9〜16 は banto v10 の `--banto-chart-N`）。 */
 	colorSlot: number;
 	/**
 	 * 色の直接指定（CSS の色）。あれば `colorSlot` より優先して線・マーカー・bit の帯・凡例の見本に使う。
@@ -155,14 +155,13 @@ export function axisOwners(pens: readonly TrendPen[]): {
 export const MAX_COLOR_SLOTS = 16;
 
 /**
- * 色の枠の CSS 値。1〜8 は `var(--banto-chart-N)`、9〜16 は
- * `var(--bi-chart-N, var(--banto-chart-M))`（M = (N-1)%8+1。industrial のテーマが
- * `--bi-chart-N` を持たなくても色が出る）。範囲外は 1〜16 に丸め、非有限は 1。
+ * 色の枠の CSS 値。`@banto/charts` の `seriesColorVar` に任せる（1〜8 は `var(--banto-chart-N)`、
+ * 9〜16 は banto v10 の `var(--banto-chart-N, var(--banto-chart-8))`。9〜16 を持たない古いテーマでは
+ * 8 色目に戻る）。範囲外は 1〜16 に丸め、非有限は 1。
  */
 export function penColorVar(slot: number): string {
 	const n = Number.isFinite(slot) ? Math.min(MAX_COLOR_SLOTS, Math.max(1, Math.round(slot))) : 1;
-	if (n <= 8) return `var(--banto-chart-${n})`;
-	return `var(--bi-chart-${n}, var(--banto-chart-${((n - 1) % 8) + 1}))`;
+	return seriesColorVar(n - 1);
 }
 
 /**

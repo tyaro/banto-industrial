@@ -50,8 +50,8 @@ export const MAX_PENS = 16;
 /** 束の名前の最大文字数（`chronogazer_core::display_groups::MAX_BUNDLE_CHARS`）。 */
 export const MAX_BUNDLE_CHARS = 50;
 /**
- * 色の枠の数。1〜8 は banto チャートの系列色（`--banto-chart-N`）、9〜16 は industrial の
- * テーマの `--bi-chart-N`（trend-design.md §9 Q4）。
+ * 色の枠の数。1〜8 は banto チャートの系列色（`--banto-chart-N`）、9〜16 は banto v10 の
+ * `--banto-chart-N`（tyaro/banto#851）。
  */
 export const COLOR_SLOTS = 16;
 /** トレンドの既定時間窓の既定値（秒、R1-D「既定窓 10 分」）。 */

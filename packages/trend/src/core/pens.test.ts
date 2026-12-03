@@ -140,15 +140,15 @@ describe('formatBitValue', () => {
 });
 
 describe('penColorVar', () => {
-	it('1〜8 は banto、9〜16 は --bi-chart-N に banto の色の予備', () => {
+	it('1〜8 は banto、9〜16 は --banto-chart-N（無ければ 8 色目）', () => {
 		expect(penColorVar(1)).toBe('var(--banto-chart-1)');
 		expect(penColorVar(8)).toBe('var(--banto-chart-8)');
-		expect(penColorVar(9)).toBe('var(--bi-chart-9, var(--banto-chart-1))');
-		expect(penColorVar(16)).toBe('var(--bi-chart-16, var(--banto-chart-8))');
+		expect(penColorVar(9)).toBe('var(--banto-chart-9, var(--banto-chart-8))');
+		expect(penColorVar(16)).toBe('var(--banto-chart-16, var(--banto-chart-8))');
 	});
 	it('範囲外は丸め、非有限は 1', () => {
 		expect(penColorVar(0)).toBe('var(--banto-chart-1)');
-		expect(penColorVar(99)).toBe('var(--bi-chart-16, var(--banto-chart-8))');
+		expect(penColorVar(99)).toBe('var(--banto-chart-16, var(--banto-chart-8))');
 		expect(penColorVar(NaN)).toBe('var(--banto-chart-1)');
 		expect(penColorVar(2.4)).toBe('var(--banto-chart-2)');
 	});
