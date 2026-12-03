@@ -100,7 +100,7 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 		expect(res.ok(), await res.text()).toBe(true);
 		await page.evaluate(() => {
 			for (const key of Object.keys(localStorage)) {
-				if (key.startsWith('banto.dock.v2.tags.')) localStorage.removeItem(key);
+				if (key.startsWith('banto.dock.v2.tags:')) localStorage.removeItem(key);
 			}
 		});
 	}
@@ -280,7 +280,7 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 		const localCopies = () =>
 			page.evaluate(() =>
 				Object.keys(localStorage)
-					.filter((k) => k.startsWith('banto.dock.v2.tags.'))
+					.filter((k) => k.startsWith('banto.dock.v2.tags:'))
 					.sort()
 					.map((k) => [k, localStorage.getItem(k)])
 			);
@@ -545,7 +545,7 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 	const localCopies = () =>
 		page.evaluate(() =>
 			Object.keys(localStorage)
-				.filter((k) => k.startsWith('banto.dock.v2.tags.'))
+				.filter((k) => k.startsWith('banto.dock.v2.tags:'))
 				.sort()
 				.map((k) => [k, localStorage.getItem(k)])
 		);
@@ -627,7 +627,7 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 	test('15. サーバーの保存値が外形だけ正しく中身が使えない（部品が既定へ戻す）ときも、低い画面ではログを帯にし、配置を書かない（PR #1270 再レビュー P2）', async () => {
 		const broken = JSON.stringify({ schema: 1, panels: [], layout: {} });
 		for (const target of [
-			{ path: '/tags', setting: DOCK_SETTING, localPrefix: 'banto.dock.v2.tags.' }
+			{ path: '/tags', setting: DOCK_SETTING, localPrefix: 'banto.dock.v2.tags:' }
 		]) {
 			const put = await page.request.put(target.setting, {
 				headers: authedHeaders,
