@@ -41,7 +41,7 @@
 //! して再起動した場合、ユーザーの有無によらずフラグは未設定＝ローカル管理
 //! モードだが、非 loopback バインドのままなら**起動そのものが明確な
 //! エラーで拒否される** - 「黙って無防備になる」のではなく「起動時に
-//! 気づく」形の安全網になる。loopback バインド（開発機・現場でのローカル管理）
+//! 気づく」形の安全網になる。loopback バインド（開発機・現場での立ち上げ）
 //! のみ、フラグ未設定＝ローカル管理モードのまま起動できる。
 //!
 //! ## 遷移
@@ -132,7 +132,7 @@ pub const LOCAL_ADMIN_GRANT_MAX_SESSIONS: usize = 16;
 
 /// [`LOCAL_ADMIN_GRANT_KIND`] を `GrantKind` として返す。
 pub fn local_admin_grant_kind() -> GrantKind {
-    GrantKind::new(LOCAL_ADMIN_GRANT_KIND).expect("`local_admin` は grant kind の文法に合う")
+    GrantKind::new(LOCAL_ADMIN_GRANT_KIND).expect("`localAdmin` は grant kind の文法に合う")
 }
 
 /// ローカル管理モードの grant（ADR-0017 の 2 種類目）の仕様。レビューはまずここを見る:

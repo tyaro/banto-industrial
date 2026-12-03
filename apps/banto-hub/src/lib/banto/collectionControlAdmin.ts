@@ -4,7 +4,7 @@
  * `POST /api/collection/start|start-all-simulation|stop` に対応する -
  * `writeControlAdmin.ts` と同じ httpPost 雛形（レスポンス型が違うだけ）。
  *
- * **なぜこのファイルが要る（実装指示の背景）**: 実機でのローカル管理の最後の一歩
+ * **なぜこのファイルが要る（実装指示の背景）**: 実機での立ち上げの最後の一歩
  * 「PLC に接続開始し、タグにアクセスできているか確認する」を UI から行う
  * 導線が1つも無かった（`POST /api/collection/start` は元々 API にしか
  * 無かった）。このファイルはその導線用クライアント

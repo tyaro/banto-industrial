@@ -36,13 +36,13 @@ use super::{
 // `banto-hub-elev.exe`経由限定）。
 
 #[derive(Clone)]
-struct LocalAdminAdminState {
+struct LocalAdminRouteState {
     local_admin: LocalAdminService,
     audit: AuditLogService,
 }
 
 async fn local_admin_status(
-    State(state): State<LocalAdminAdminState>,
+    State(state): State<LocalAdminRouteState>,
 ) -> Json<crate::local_admin::LocalAdminStatus> {
     Json(crate::local_admin::LocalAdminStatus {
         locked_down: state.local_admin.is_locked_down(),
@@ -57,7 +57,7 @@ async fn local_admin_status(
 /// `Extension<AuditActor>` を使うので、失効の後でも残る）。監査の detail には失効させた
 /// 件数を `revokedGrants` として残す（発行は監査しないので、閉じた側に件数を残す）。
 async fn local_admin_lock_down(
-    State(state): State<LocalAdminAdminState>,
+    State(state): State<LocalAdminRouteState>,
     Extension(actor): Extension<AuditActor>,
 ) -> Result<Json<crate::local_admin::LocalAdminStatus>, ApiError> {
     let revoked = state.local_admin.lock_down().await?;
@@ -80,7 +80,7 @@ pub(super) fn local_admin_router(
     audit: AuditLogService,
     auth: AuthState,
 ) -> Router {
-    let state = LocalAdminAdminState {
+    let state = LocalAdminRouteState {
         local_admin: local_admin.clone(),
         audit: audit.clone(),
     };
