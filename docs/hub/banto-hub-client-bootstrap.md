@@ -289,6 +289,12 @@ status が通ったあとの grant の 403・404 と `lockedDown: true` のと�
   手動キーの入力欄を出さない**（`apps/chronogazer/src/lib/banto/hubAdmin.ts` の `needsManualKey` は
   `needsPairing`・`forbidden` だけ）ので、混在で自己発行が止まった端末では画面からは入れられない。
   混在の期間は有効なキーを持つ端末に任せ、キーが無い端末は先に更新する。
+- **混在中は、接続できている ChronoGazer で［切断］を押さない**: ChronoGazer の［切断］は一時停止ではなく、
+  保存済みの接続と端末側の API キーを消す（`bootstrap.rs` の `Bootstrapper::disconnect`。Hub 側のキーは
+  失効しない）。続けて接続し直すと上の食い違いで `unreachable` になり、画面から手動キーを入れ直せない。
+  temp-scada の同じ名前の操作は読み取りを止めるだけで保存情報を残すので、これは ChronoGazer だけの注意。
+- **受入の確かめ方**: 既存キーの再利用は、切断せずに同じ接続先・同じ Windows ユーザーでアプリを再起動して
+  確かめる。切断後・無効なキー・初回接続は、別の使い捨てのプロファイルで確かめる。
 
 ## 8. この PR に含まれないもの
 
