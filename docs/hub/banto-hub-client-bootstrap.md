@@ -258,6 +258,38 @@ banto-hub は**未ロックダウンのまま非 loopback バインドで起動�
 発行したかは actor からは判別できない。キー名は監査 detail に入るので、`{app_id}-{installation_id}-{時刻}`
 という命名がそのまま追跡手段になる。
 
+## 7.1 #1389 をまたぐ版の組み合わせ
+
+#1389 で Hub の管理 API の URL が変わった（`/api/commissioning/status` → `/api/local-admin/status`、
+`POST /api/auth/grant/commissioning` → `POST /api/auth/grant/localAdmin`。別名は残していない）。
+grant 方式そのものの導入は v0.2.0-alpha.28 で、URL の改名とは別の時期（導入の履歴は
+[banto-hub-operations.md §3・§19](banto-hub-operations.md)）。`Bootstrapper::connect` は
+**保存済みキーが有効ならそれを再利用して終わり**（`bootstrap.rs` の「1. Reuse」）で、
+新規・キーが無効のときだけ status → grant → キーの自己発行へ進むため、影響は次のとおり。
+
+| 場面                       | 旧 SDK × 新 Hub（`/api/commissioning/*` を呼ぶ）                             | 新 SDK × 旧 Hub（`/api/local-admin/*` を呼ぶ）                |
+| -------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| 有効な保存済みキーの再利用 | 動く（status を呼ばない）                                                    | 動く（同左）                                                  |
+| 初回接続（キーが無い）     | 止まる。status が 404 → `ServerError`（`unreachable`）で、自己発行に進まない | 止まる。同じく status が 404 → `ServerError`（`unreachable`） |
+| 無効になったキーの再発行   | 止まる（同上）                                                               | 止まる（同上）                                                |
+
+根拠: `crates/banto-hub-bootstrap/src/admin.rs` の `locked_down()` は 2xx 以外を
+`UnreachableCause::ServerError` にする（404 を要ペアリングにしない）。`bootstrap.rs` は
+`Err(cause)` を `HubStatus::unreachable(cause)` にして終える。`NeedsPairing` になるのは
+status が通ったあとの grant の 403・404 と `lockedDown: true` のときだけ。
+旧い SDK の例: temp-scada の scada-host が固定している banto-industrial の `99b0b9c3`。
+
+- **推奨の更新の順**: Hub と、それにつなぐ SDK の利用側（ChronoGazer・temp-scada）を**合わせて**更新する。
+  temp-scada は SDK の固定を #1389 以降へ上げてから配る。ChronoGazer のインストーラは Hub と別なので、
+  同じ作業の中で両方を入れ替える。
+- **混在中の回避**: キーを手で発行して入れる手順（Hub の管理画面または `POST /api/api-keys` で発行する:
+  [banto-hub-operations.md §3「管理 REST」](banto-hub-operations.md)。クライアントへの入れ方は
+  `adopt_manual_key`＝§3 の表）。`adopt_manual_key` は status を呼ばずカタログだけで確かめるので、
+  URL の食い違いに影響されない。**ただし ChronoGazer の画面は、接続が `unreachable` のときは
+  手動キーの入力欄を出さない**（`apps/chronogazer/src/lib/banto/hubAdmin.ts` の `needsManualKey` は
+  `needsPairing`・`forbidden` だけ）ので、混在で自己発行が止まった端末では画面からは入れられない。
+  混在の期間は有効なキーを持つ端末に任せ、キーが無い端末は先に更新する。
+
 ## 8. この PR に含まれないもの
 
 - ~~**購読**（`banto_tagclient::RestClient::start` / `TagClientHandle`）~~ → **#383 段階1 で実装済み**

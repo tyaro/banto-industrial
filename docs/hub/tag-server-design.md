@@ -1375,7 +1375,7 @@ async-opcua の固定の根拠は [banto-opcua ADR-0001](https://github.com/tyar
 「status → grant → bearer で `POST /api/api-keys` → logout」。
 
 **管理 UI のセッションの確定（2026-10-02、banto v2.0.0 #260 追従、v2 移行 PR1d・
-banto-hub v0.2.0-alpha.26。2026-10-04 に banto v3.0.0 の grant へ、v0.2.0-alpha.28）**:
+banto-hub v0.2.0-alpha.26。2026-10-04 に banto v3.0.0 の grant へ、v0.2.0-alpha.28。以下の URL・名前は現行＝#1389 以降のもので、alpha.28 当時は `commissioning` / `/api/commissioning/*` だった）**:
 フロントの「誰がログインしているか」の確定は `@banto/admin-core` の
 **SessionController** だけが行う（ADR-0016、banto の `docs/design/session-controller-design.md`
 §6.1）。v2 では `/api/auth/identity` がローカル管理の合成 identity を返さなかったので、アプリ層の

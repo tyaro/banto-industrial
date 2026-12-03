@@ -300,6 +300,10 @@ postgres 接続のパスワードを別の表 `plc_connection_secrets` へ移す
 banto-hub では、一度起動した DB を開けません。** 詳細な設計は
 [banto-hub-connection-settings-design.md](banto-hub-connection-settings-design.md)。
 
+**Hub を #1389（ローカル管理への改名）をまたいで更新するとき**は、Hub につなぐ Banto アプリ
+（ChronoGazer・temp-scada）も合わせて更新してください。版の組み合わせと更新の順は
+[banto-hub-client-bootstrap.md の「7.1 #1389 をまたぐ版の組み合わせ」](banto-hub-client-bootstrap.md#71-1389-をまたぐ版の組み合わせ)。
+
 #### 更新の前に
 
 1. banto-hub を止め（サービスなら `Stop-Service BantoHub`）、DB を**自分でもコピー**する
@@ -673,10 +677,16 @@ SCADA の端末ごとに、**購読用**と**書込み用**の 2 本の API キ�
 chronogazer は、**Hub がローカル管理モード（ロック
 ダウン前）のあいだに限り**、設定画面の「Hub接続」から自分用の API キーを
 自動発行します。運用者がキーをコピー＆ペーストする必要はありません。
-v0.2.0-alpha.28（banto v3.0.0）からは「`GET /api/local-admin/status` →
-`POST /api/auth/grant/localAdmin`（ローカル管理の grant、§19）→ その bearer で
-`POST /api/api-keys` → `POST /api/auth/logout`」の 4 手順です（それまでは
-ローカル管理中の `POST /api/api-keys` に認証が要りませんでした）。
+v0.2.0-alpha.28（banto v3.0.0）から grant 方式になり、「status → grant →
+その bearer で `POST /api/api-keys` → `POST /api/auth/logout`」の 4 手順です
+（それまではローカル管理中の `POST /api/api-keys` に認証が要りませんでした）。
+**URL は版で違います**。現行（#1389 以降）は `GET /api/local-admin/status` →
+`POST /api/auth/grant/localAdmin`、#1389 より前の版（alpha.28 を含む）は
+`GET /api/commissioning/status` → `POST /api/auth/grant/commissioning` です
+（#1389 で「試運転モード」をローカル管理へ改名し、旧い URL の別名は残していません）。
+旧版の Hub を保守するときは旧 URL で読み替えてください。旧い SDK と新しい Hub
+（またはその逆）を混ぜたときの挙動は
+[banto-hub-client-bootstrap.md の「7.1 #1389 をまたぐ版の組み合わせ」](banto-hub-client-bootstrap.md#71-1389-をまたぐ版の組み合わせ)。
 （relay-wright も同じ crate で配線する予定でしたが、2026-09-17 のオーナー決定で
 relay-wright 自体が凍結され、2026-09-24 に main から外してタグ
 `archive/relay-wright-2026-09-24` に退避したため保留のままです — docs/plan.md §4b）
@@ -3323,6 +3333,13 @@ v0.2.0-alpha.27 までのローカル管理モードは「未ロックダウン�
 通す」仕組みでした。v0.2.0-alpha.28 からは banto v3.0.0 の **grant**
 （資格情報なしで発行する、条件つきのセッション）に切り替わり、**認証を迂回する
 経路はありません**。
+
+**導入の履歴と現行の URL（混同しないこと）**: grant 方式の導入は v0.2.0-alpha.28
+（当時の名前は「試運転モード」で、発行口は `POST /api/auth/grant/commissioning`、状態は
+`GET /api/commissioning/status`）。ローカル管理への改名は #1389 で、以降の版の URL は
+下の `/api/local-admin/*`・`/api/auth/grant/localAdmin` です。**#1389 より前の版では旧 URL**
+（`grants.commissioning`、identity の `kind` は `commissioning`）で、新旧に別名はありません。
+以下の本文は現行（#1389 以降）の名前で書いています。
 
 - 発行口は `POST /api/auth/grant/localAdmin`（`X-Banto-Client` ヘッダ必要、
   本文なし）。応答は `{ "success": true, "token": "..." }` で、トークンは通常の
