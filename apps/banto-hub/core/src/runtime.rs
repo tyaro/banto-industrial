@@ -199,7 +199,6 @@ use crate::api_keys::ApiKeysService;
 use crate::assets::FrontendAssets;
 use crate::audit::AuditLogService;
 use crate::broker_glue::{BrokerSimRegistry, HubSessions};
-use crate::commissioning::CommissioningService;
 use crate::computed::{load_retained_values, ComputedEngine, ServerTagStore};
 use crate::controller::CollectionController;
 use crate::db::{init_db_pinned, init_db_with_registry, Db, InitDbError, LegacyDatabase};
@@ -209,6 +208,7 @@ use crate::grpc::{GrpcServer, GrpcService};
 use crate::hub::CollectorManager;
 use crate::hub_log::{log_err_line, log_line};
 use crate::hub_tls_prepare::load::{bind_failure_lines, DefaultHubTls};
+use crate::local_admin::LocalAdminService;
 use crate::mqtt::MqttPublisher;
 use crate::profile_lock::{
     try_acquire_profile_lock, try_acquire_profile_lock_in, HubHostKind, ProfileDirs,
@@ -372,17 +372,17 @@ pub enum HubStartError {
     /// する（設計 §1 P2「失敗時は安全側で起動拒否」）。
     #[error(transparent)]
     ProfileLock(#[from] ProfileLockError),
-    /// 試運転モードとロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
-    /// `CommissioningService::load`失敗（DB からロックダウン状態を読めない
+    /// ローカル管理モードとロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
+    /// `LocalAdminService::load`失敗（DB からロックダウン状態を読めない
     /// - `settings`テーブルへのアクセス自体が壊れているのと同種の異常）。
-    #[error("banto-hub: 試運転モード/ロックダウン状態の読み取りに失敗しました: {0}")]
-    Commissioning(BantoError),
-    /// 試運転モードとロックダウン（設計 §5.6 制約1）:
-    /// `crate::commissioning::enforce_loopback_when_commissioning`が非
+    #[error("banto-hub: ローカル管理モード/ロックダウン状態の読み取りに失敗しました: {0}")]
+    LocalAdmin(BantoError),
+    /// ローカル管理モードとロックダウン（設計 §5.6 制約1）:
+    /// `crate::local_admin::enforce_loopback_when_local_admin`が非
     /// loopback バインド + 未ロックダウンを検出した - 起動そのものを
     /// 拒否する（メッセージ自体に対処法を含む、同関数の doc comment参照）。
     #[error("{0}")]
-    UnsafeCommissioningBind(String),
+    UnsafeLocalAdminBind(String),
     /// #623 PR2a のレビュー（P1）: 設定 DB を開いた後に起動が失敗し（中身は元の失敗）、続く
     /// pool の close も [`DB_CLOSE_TIMEOUT`] のうちに終わらなかった（返らない接続が残って
     /// いる）。停止の [`HubShutdownReport::db_closed`] が `false` のときと同じで、設定 DB の
@@ -691,7 +691,7 @@ impl HubRuntime {
 
         let events = event_channel();
         let users = UsersService::new(Db::Sqlite(pool.clone()))
-            .with_reserved_usernames(crate::commissioning::reserved_usernames());
+            .with_reserved_usernames(crate::local_admin::reserved_usernames());
         let settings = SettingsService::new(Db::Sqlite(pool.clone()));
         // banto v8（ADR-0034 §2・§4・§9）: 組み込みの `admin` の行がちょうど 1 つ、予約名と
         // 同じ名前のアカウントが無いことを確かめ、組み込みの行の id を読む（名前では引かない）。
@@ -799,26 +799,25 @@ impl HubRuntime {
             )),
         }
         // 定期の流し込み（`spawn_spool_flusher`）は、ここでは起こさない。以降にも
-        // 失敗しうる起動手順（試運転モードの読み込み・bind 検査・サーバー起動）が
+        // 失敗しうる起動手順（ローカル管理モードの読み込み・bind 検査・サーバー起動）が
         // あり、そこで失敗して戻ると `JoinHandle` が捨てられて「止まらないまま
         // 残る」ため（デスクトップのトレイ再試行で起動のたびに積み上がる。#557 の
         // レビュー指摘）。最後に失敗しうる手順（サーバー起動）の後で起こす。
         let auth = user_auth_state(users.clone(), audit.clone())
             .with_builtin_admin_id(startup_users.builtin_admin_id);
 
-        // 試運転モードとロックダウン（docs/hub/tag-server-design.md §5.6・
+        // ローカル管理モードとロックダウン（docs/hub/tag-server-design.md §5.6・
         // 2026-08-30 オーナー決定）: DB の永続状態からロックダウン済みかを
-        // 解決する（`CommissioningService::load`・`crate::commissioning`の
-        // モジュール doc 参照 - フラグ未設定は常に試運転モード、ユーザーの
+        // 解決する（`LocalAdminService::load`・`crate::local_admin`の
+        // モジュール doc 参照 - フラグ未設定は常にローカル管理モード、ユーザーの
         // 有無は判定に関与しない）。
-        let commissioning =
-            CommissioningService::load(settings.clone(), users.clone(), auth.clone())
-                .await
-                .map_err(HubStartError::Commissioning)?;
+        let local_admin = LocalAdminService::load(settings.clone(), users.clone(), auth.clone())
+            .await
+            .map_err(HubStartError::LocalAdmin)?;
 
         // 制約1（設計 §5.6）: 非 loopback バインド（`bind`が`0.0.0.0`等）
         // かつ未ロックダウンの構成は起動そのものを拒否する -
-        // `crate::commissioning::enforce_loopback_when_commissioning`の
+        // `crate::local_admin::enforce_loopback_when_local_admin`の
         // doc comment参照。**`HubRuntime::start`はコンソール
         // （`bin/banto-hub.rs`）・Windows サービス（`win_service.rs`）・
         // デスクトップシェル（`apps/banto-hub/src-tauri`）の全ホストが
@@ -828,21 +827,18 @@ impl HubRuntime {
         // 確実に効く - ホスト側の env 読み取り（`build_hub_config_from_env`
         // 等）にこのチェックを置いてしまうと、ホストを追加・変更するたびに
         // 個別にガードし直す必要が生まれ、抜け道になり得る。
-        crate::commissioning::enforce_loopback_when_commissioning(
-            &bind,
-            commissioning.is_locked_down(),
-        )
-        .map_err(HubStartError::UnsafeCommissioningBind)?;
+        crate::local_admin::enforce_loopback_when_local_admin(&bind, local_admin.is_locked_down())
+            .map_err(HubStartError::UnsafeLocalAdminBind)?;
 
         // 起動ログへの警告（実装指示5・設計 §5.6「未ロックダウンの間は…
-        // 起動ログにも出す」）: 未ロックダウンで起動したときは、試運転
+        // 起動ログにも出す」）: 未ロックダウンで起動したときは、ローカル管理
         // モードで動いていることを一目で分かるように警告を出す。
-        if !commissioning.is_locked_down() {
+        if !local_admin.is_locked_down() {
             log_line(
-                "banto-hub: [WARN] 試運転モード: この PC からはログインなしで（試運転の grant で）\
+                "banto-hub: [WARN] ローカル管理モード: この PC からはログインなしで（ローカル管理の grant で）\
                  管理 UI / 管理 REST を操作できます。運用に入る前に管理 UI からロックダウンを\
                  実行してください\
-                 （docs/hub/tag-server-design.md §5.6「試運転モードとロックダウン」）。",
+                 （docs/hub/tag-server-design.md §5.6「ローカル管理モードとロックダウン」）。",
             );
         }
 
@@ -1121,7 +1117,7 @@ impl HubRuntime {
                 manager.clone(),
                 controller.clone(),
                 auth,
-                commissioning,
+                local_admin,
                 events,
                 write_control,
                 write_audit.clone(),
@@ -2311,8 +2307,8 @@ mod tests {
     /// #623 PR2a のレビュー（P2）: Guarded の profile で、設定 DB を開いた後に起動が失敗した
     /// ら、`Err` が返った時点で接続も握りも残っていない（本体・`-wal`・`-shm` を消せる。
     /// PERSIST_WAL の接続が開いたままなら `-wal` は消せない）。`legacy` なら DB の初期化の
-    /// 中（旧形式の DB → `LegacyDatabase`）、でなければ初期化の後（試運転モードのまま
-    /// 非 loopback に bind → `UnsafeCommissioningBind`）で失敗させる。
+    /// 中（旧形式の DB → `LegacyDatabase`）、でなければ初期化の後（ローカル管理モードのまま
+    /// 非 loopback に bind → `UnsafeLocalAdminBind`）で失敗させる。
     #[cfg(windows)]
     async fn guarded_start_failure_releases_the_db(id: &str, legacy: bool) -> HubStartError {
         let (err, files, _dir) = guarded_start_failure(id, legacy, false).await;
@@ -2397,7 +2393,7 @@ mod tests {
         assert!(err.db_left_open(), "{err:?}");
         match &err {
             HubStartError::DbLeftOpen(inner) => assert!(
-                matches!(**inner, HubStartError::UnsafeCommissioningBind(_)),
+                matches!(**inner, HubStartError::UnsafeLocalAdminBind(_)),
                 "{inner:?}"
             ),
             other => panic!("DbLeftOpen のはず: {other:?}"),
@@ -2499,7 +2495,7 @@ mod tests {
     async fn guarded_start_failure_after_db_init_releases_the_db() {
         let err = guarded_start_failure_releases_the_db("fail-after", false).await;
         assert!(
-            matches!(err, HubStartError::UnsafeCommissioningBind(_)),
+            matches!(err, HubStartError::UnsafeLocalAdminBind(_)),
             "{err:?}"
         );
     }
@@ -4613,16 +4609,16 @@ Host: {addr}
         }
     }
 
-    /// 試運転モードとロックダウン（設計 §5.6 制約1・2026-08-30 オーナー決定）:
+    /// ローカル管理モードとロックダウン（設計 §5.6 制約1・2026-08-30 オーナー決定）:
     /// 非 loopback バインド（`0.0.0.0`）+ 未ロックダウン（フラグ未設定の
     /// フレッシュ DB）は`HubRuntime::start`が起動そのものを拒否する -
-    /// `HubStartError::UnsafeCommissioningBind`で、DB を開いた後に検出
+    /// `HubStartError::UnsafeLocalAdminBind`で、DB を開いた後に検出
     /// されるが、`banto_server::start`（実バインド）より前に短絡する
     /// （このテストは`local_addr`を一切呼ばずに`Err`を確認することで、
     /// 実際にソケットを bind していないことを間接的に裏付ける）。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_rejects_non_loopback_bind_when_not_locked_down() {
-        let dir = crate::test_support::TempDir::new("hub-runtime-commissioning-reject");
+        let dir = crate::test_support::TempDir::new("hub-runtime-local-admin-reject");
         let db_path = dir
             .path()
             .join("registry.sqlite3")
@@ -4636,17 +4632,17 @@ Host: {addr}
             port_override: Some(0),
             bind_override: Some("0.0.0.0".to_string()),
             data_dir_override: Some(data_dir),
-            profile_id: "test-commissioning-reject".to_string(),
+            profile_id: "test-local-admin-reject".to_string(),
             host_kind: HubHostKind::Console,
             skip_profile_lock: true,
             default_tls: None,
         };
 
         match HubRuntime::start(config).await {
-            Err(HubStartError::UnsafeCommissioningBind(message)) => {
+            Err(HubStartError::UnsafeLocalAdminBind(message)) => {
                 assert!(message.contains("loopback"));
             }
-            Err(other) => panic!("expected UnsafeCommissioningBind, got: {other}"),
+            Err(other) => panic!("expected UnsafeLocalAdminBind, got: {other}"),
             Ok(hub) => {
                 hub.shutdown().await;
                 panic!(
@@ -4657,16 +4653,16 @@ Host: {addr}
         }
     }
 
-    /// 試運転モードとロックダウン（設計 §5.6 制約1）: loopback バインド
+    /// ローカル管理モードとロックダウン（設計 §5.6 制約1）: loopback バインド
     /// （`127.0.0.1`）+ 未ロックダウン（フレッシュ DB）は制約1に抵触しない
-    /// ため、通常どおり起動できる - 試運転は「Hub が動いている機械の前」
+    /// ため、通常どおり起動できる - ローカル管理は「Hub が動いている機械の前」
     /// （loopback）で行う前提なので、これが許可される唯一の未ロックダウン
     /// 構成。`start_local_addr_then_shutdown_round_trip`と実質同じ前提
     /// （フレッシュ DB = 未ロックダウン）だが、このテストは名前と doc
     /// comment でこの安全制約の「許可される側」を明示的に固定する。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_succeeds_with_loopback_bind_when_not_locked_down() {
-        let dir = crate::test_support::TempDir::new("hub-runtime-commissioning-allow");
+        let dir = crate::test_support::TempDir::new("hub-runtime-local-admin-allow");
         let db_path = dir
             .path()
             .join("registry.sqlite3")
@@ -4680,7 +4676,7 @@ Host: {addr}
             port_override: Some(0),
             bind_override: Some("127.0.0.1".to_string()),
             data_dir_override: Some(data_dir),
-            profile_id: "test-commissioning-allow".to_string(),
+            profile_id: "test-local-admin-allow".to_string(),
             host_kind: HubHostKind::Console,
             skip_profile_lock: true,
             default_tls: None,

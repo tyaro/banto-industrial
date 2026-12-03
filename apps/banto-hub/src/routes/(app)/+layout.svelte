@@ -2,10 +2,10 @@
 	// relay-wright の同名ファイルから複製（banto v2.0.0 の配線①②と世代ゲートは
 	// admin-template から写した。下の「3 本の配線」）。
 	// T19 S1-d（UX-45、docs/hub/banto-hub-t19-design.md §3.6、2026-09-03）:
-	// `CommissioningBanner`（試運転モードの常時表示バナー）を撤去した
+	// `LocalAdminBanner`（ローカル管理モードの常時表示バナー）を撤去した
 	// （2026-09-02 オーナー決定「常時表示しない」）。安全性は損なわれない -
-	// 試運転モード中は非 loopback バインドが構造的に拒否される
-	// （`enforce_loopback_when_commissioning`）ため、試運転の grant を出す
+	// ローカル管理モード中は非 loopback バインドが構造的に拒否される
+	// （`enforce_loopback_when_local_admin`）ため、ローカル管理の grant を出す
 	// 接続元は loopback に限られる（banto v3.0.0）。状態を知る手段は
 	// `status/+page.svelte` の「サーバー状態」に事実として残した。
 	import { untrack } from 'svelte';
@@ -101,8 +101,8 @@
 	// 次のセッションの load が終わったら作り直す（`{#key}`）。前のユーザーの
 	// 画面（メモリ上の状態・未保存の入力）を次のセッションへ持ち越さない。
 	// 同じセッションを確認し直しただけなら generation は変わらないので、普通の
-	// `refreshAll()` で画面が作り直されることはない。**試運転モード中**も、
-	// grant のトークンによる通常のセッション（kind `commissioning`、banto v3.0.0）
+	// `refreshAll()` で画面が作り直されることはない。**ローカル管理モード中**も、
+	// grant のトークンによる通常のセッション（kind `localAdmin`、banto v3.0.0）
 	// なので、同じトークンを確認し直しただけなら generation は据え置きで、タグ
 	// 画面などが作り直されることはない。
 	//
@@ -114,8 +114,8 @@
 	// v1 の `onSessionEnded` の役目）、このレイアウトの mount 前に確定した終了
 	// （S-34/S-74）、`none` を経ない別タブのログイン（S-79/S-80、Remember me の
 	// `localStorage` の `storage` イベント）、タグストリームの確認
-	// （`sessionRecheck.ts`）が確定した `none`、試運転の grant の失効（ロックダウン）。`requestedFor` で
-	// 1 つの generation につき 1 回。ログアウト中（・/login へ移る途中、試運転の
+	// （`sessionRecheck.ts`）が確定した `none`、ローカル管理の grant の失効（ロックダウン）。`requestedFor` で
+	// 1 つの generation につき 1 回。ログアウト中（・/login へ移る途中、ローカル管理の
 	// ロックダウンの後を含む）は走らせない: その手順が自分で /login へ移り、
 	// ここで始めた invalidation は遷移に勝ってしまう（`#lib/banto/logout.svelte.ts`）。
 	// `isLeavingForLogin()` はリアクティブなので、その間に飛ばした変化は終わった

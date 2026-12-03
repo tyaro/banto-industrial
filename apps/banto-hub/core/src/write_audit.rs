@@ -247,7 +247,7 @@ pub enum AuditPrincipal {
         prefix: String,
     },
     /// 管理 UI のセッション。要求の `AuditActor` の `username`・`id`・`kind` を
-    /// そのまま写す(`kind` が認証の方式: `account` か `grant:commissioning`)。
+    /// そのまま写す(`kind` が認証の方式: `account` か `grant:localAdmin`)。
     AdminUi {
         username: String,
         id: Option<i64>,
@@ -404,7 +404,7 @@ pub struct WriteAuditEntry {
     pub actor_username: Option<String>,
     /// #1280: 操作者の `users.id`。
     pub actor_id: Option<i64>,
-    /// #1280: 認証の方式(`account` か `grant:commissioning`)。
+    /// #1280: 認証の方式(`account` か `grant:localAdmin`)。
     pub actor_kind: Option<String>,
 }
 
@@ -1616,7 +1616,7 @@ mod tests {
             AuditPrincipal::AdminUi {
                 username: "admin".to_string(),
                 id: Some(1),
-                kind: "grant:commissioning".to_string(),
+                kind: "grant:localAdmin".to_string(),
             },
             10,
             "line1.fast.temp01",
@@ -1650,7 +1650,7 @@ mod tests {
         );
         assert_eq!(row.actor_username.as_deref(), Some("admin"));
         assert_eq!(row.actor_id, Some(1));
-        assert_eq!(row.actor_kind.as_deref(), Some("grant:commissioning"));
+        assert_eq!(row.actor_kind.as_deref(), Some("grant:localAdmin"));
         assert_eq!(row.result, "suppressed_rate_limited");
     }
 

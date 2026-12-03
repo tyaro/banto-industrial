@@ -29,7 +29,7 @@
  * {@link RECONNECT_FAILURES_BEFORE_SESSION_PROBE} 回失敗したらログイン状態を
  * 確かめる（{@link shouldProbeSession}）。確かめるのは `sessionRecheck.ts` の
  * `probeSessionAfterReconnectFailures`（banto v2.0.0 #260 からは SessionController
- * の確認、`GET /api/auth/identity` の 1 往復。試運転の grant も同じ）で、その結果を {@link sessionProbeResultOf} で 3 値に写す。
+ * の確認、`GET /api/auth/identity` の 1 往復。ローカル管理の grant も同じ）で、その結果を {@link sessionProbeResultOf} で 3 値に写す。
  * 3 値の扱いは {@link decideAfterSessionProbe}:
  *
  * | 確認の結果 | 扱い | 続けて失敗した回数 |
@@ -61,7 +61,7 @@ export const REVOKED_CLOSE_CODE = 1008;
 
 /**
  * ログイン状態を確かめ直す理由。`session_revoked` はサーバーの close の理由文
- * （試運転の grant の失効も同じ。banto v3.0.0 で `commissioning_ended` は無くなった）。`reconnect_rejected` / `token_cleared`（#445）は
+ * （ローカル管理の grant の失効も同じ。banto v3.0.0 で `local_admin_ended` は無くなった）。`reconnect_rejected` / `token_cleared`（#445）は
  * クライアントが付ける: 再接続が続けて拒否され、確かめたら失効していた／
  * 再接続の最中に保存しているトークンが消えた。サーバーがこれらの理由文で
  * 閉じることは無い（{@link classifyStreamClose} は受け付けない）。
@@ -118,7 +118,7 @@ export const RECONNECT_FAILURES_BEFORE_SESSION_PROBE = 2;
 /**
  * 再接続が失敗したときの、ログイン状態の確認の結果（3 値）。
  *
- * - `session`: まだ有効（確定した `active`。試運転の grant のセッションを含む）
+ * - `session`: まだ有効（確定した `active`。ローカル管理の grant のセッションを含む）
  * - `login`: 失効を確認できた（確定した `none`）
  * - `unverified`: 照合できない（到達不能・`500`・期限切れ）。確定状態は変わっていない
  */

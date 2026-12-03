@@ -1745,7 +1745,7 @@
             ]
           },
           "actor_kind": {
-            "description": "認証の方式（`account`・`grant:commissioning`）。",
+            "description": "認証の方式（`account`・`grant:localAdmin`）。",
             "type": [
               "string",
               "null"

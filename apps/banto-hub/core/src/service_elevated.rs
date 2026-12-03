@@ -13,7 +13,7 @@
 //! フリーフォームのコマンド文字列は一切受け付けない（UAC 昇格した管理者
 //! プロセスに任意コマンドを渡させないためのセキュリティ境界、実装指示の
 //! 「固定アクション」要求そのもの）。**2026-08-31 追加の2種類
-//! （`reset-password`/`revert-to-commissioning`）も同じ境界を維持したまま
+//! （`reset-password`/`revert-to-local-admin`）も同じ境界を維持したまま
 //! 追加した** - 引数は個数・意味を固定した位置引数のみで、パスワード本体は
 //! 引数に一切含めない（下記「ロックダウン回復アクション」節参照）。
 //!
@@ -27,16 +27,16 @@
 //! | `autostart-enable`           | `WindowsServiceManager::set_auto_start(true)`                          |
 //! | `autostart-disable`          | `WindowsServiceManager::set_auto_start(false)`                         |
 //! | `reset-password`             | `<username> [profile-id]` - 対象 profile の DB を開き、指定ユーザーのパスワードを標準入力から読んだ新パスワードへ再設定する（下記「ロックダウン回復アクション」節） |
-//! | `revert-to-commissioning`    | `[profile-id]` - 対象 profile をロックダウン済み→試運転モードへ戻す（[`crate::commissioning::revert_to_commissioning`]、下記「ロックダウン回復アクション」節） |
+//! | `revert-to-local-admin`    | `[profile-id]` - 対象 profile をロックダウン済み→ローカル管理モードへ戻す（[`crate::local_admin::revert_to_local_admin`]、下記「ロックダウン回復アクション」節） |
 //! | `prepare-sink-config`        | 引数なし - banto-hub-sink の設定ファイルの置き場 `%ProgramData%\BantoHub\sink\` を確かめ終えてから SYSTEM・Administrators だけに整え、中の設定ファイルの所有者・ACL を整え直し、`.example` を差し替える（[`crate::sink_config_prepare`]、#630 PR-2） |
 //! | `prepare-hub-tls`            | `[--renew]` - Hub の loopback TLS の鍵と証明書を `%ProgramData%\BantoHub\tls\` に、作るのと同時に保護された DACL を付けて作る。既にあれば確かめて保つ（壊れている・期限切れ・片方だけ・露出していれば断る）。`--renew` で作り直す（[`crate::hub_tls_prepare`]、#644 PR1a） |
 //!
-//! ## ロックダウン回復アクション（`reset-password`/`revert-to-commissioning`、
+//! ## ロックダウン回復アクション（`reset-password`/`revert-to-local-admin`、
 //! 2026-08-31 オーナー決定・docs/hub/tag-server-design.md §5.6 制約3/4）
 //!
 //! **背景**: §5.6 の「ロックダウンは UI・REST からは後戻りできない」設計は、
 //! 裏を返すと「管理者パスワードを紛失した」「ロックダウンしたまま改造・
-//! 再試運転が必要になった」場面で詰む経路が必要ということでもある。
+//! 再ローカル管理が必要になった」場面で詰む経路が必要ということでもある。
 //! この2アクションは、その回復経路を「ローカルの管理者権限を持つ人
 //! （＝機械の前に立てる人）」に限定して提供する（UAC 昇格必須 = ネットワーク
 //! 越しには実行できない、既存7種類と同じ前提）。
@@ -53,17 +53,17 @@
 //! ユーザー名（`username`）は秘密ではないため、他アクション同様に通常の
 //! 位置引数で受け取る。
 //!
-//! **`revert_to_commissioning`を elev 限定にする理由**: 認証を一切要求しない
+//! **`revert_to_local_admin`を elev 限定にする理由**: 認証を一切要求しない
 //! 状態へ戻す操作であり、UI・REST から実行できてしまうと「ロックダウンは
 //! 後戻りできない」という§5.6の安全設計そのものが崩れる。UAC 昇格
 //! （ローカル管理者トークンの同意）を要求する`banto-hub-elev.exe`だけに
-//! 経路を閉じることで、「ネットワーク越しに試運転モードへ戻される」
-//! 攻撃を構造的に排除する。[`crate::commissioning::revert_to_commissioning`]
+//! 経路を閉じることで、「ネットワーク越しにローカル管理モードへ戻される」
+//! 攻撃を構造的に排除する。[`crate::local_admin::revert_to_local_admin`]
 //! （実行中の Hub プロセスを持たない呼び出し元向けの自由関数版 - doc comment
 //! 参照）を、対象 profile の DB パスへ直接開いた `SqlitePool` で呼ぶ。
 //!
-//! **監査ログ**（§5.6 制約4「試運転モードへの復帰は監査ログに記録する」）:
-//! [`revert_to_commissioning_with_audit`]が、復帰の実行直後に
+//! **監査ログ**（§5.6 制約4「ローカル管理モードへの復帰は監査ログに記録する」）:
+//! [`revert_to_local_admin_with_audit`]が、復帰の実行直後に
 //! `crate::audit::AuditLogService`へ1行書き込む -
 //! `actor_username`には**ローカル OS ユーザー名**
 //! （[`windows_impl::current_user_name`]、UAC 昇格前後で実行アカウントは
@@ -80,7 +80,7 @@
 //! 2アクションは実行前に何が起きるかを表示し、y/N の確認を求める
 //! （[`windows_impl::confirm`]）- 既存の慣習からは外れるが、「パスワード
 //! 再設定」「認証を外す」という取り返しにくい操作の性質上、実装指示が
-//! 明示的に要求している。`revert-to-commissioning`はさらに「復帰後は
+//! 明示的に要求している。`revert-to-local-admin`はさらに「復帰後は
 //! loopback バインドでないと次回起動できなくなる」（制約1が再び効く）
 //! ことも確認プロンプトの前に警告表示する。
 //!
@@ -95,7 +95,7 @@
 //! 避けるために、開く前に存在確認する（[`ElevatedError::ProfileDbNotFound`]）。
 //!
 //! **中核処理の分離**: [`reset_user_password`]・
-//! [`revert_to_commissioning_with_audit`]は`SqlitePool`を直接受け取る
+//! [`revert_to_local_admin_with_audit`]は`SqlitePool`を直接受け取る
 //! 純粋な非同期関数で、`#[cfg(windows)]`を掛けていない -
 //! Win32 コンソール入出力（パスワード入力・確認プロンプト）を一切含まない
 //! ため、`crate::db::migrate_memory`を使って非 Windows でも
@@ -249,7 +249,7 @@ pub enum ElevatedAction {
     /// 2026-08-31 追加（モジュール doc「ロックダウン回復アクション」節）。
     ResetPassword,
     /// 2026-08-31 追加（同上）。
-    RevertToCommissioning,
+    RevertToLocalAdmin,
     /// #630 PR-2（2026-10-17）: banto-hub-sink の設定ファイルの置き場を整える
     /// （[`crate::sink_config_prepare`]）。引数なし。
     PrepareSinkConfig,
@@ -267,7 +267,7 @@ impl ElevatedAction {
     pub const AUTOSTART_ENABLE: &'static str = "autostart-enable";
     pub const AUTOSTART_DISABLE: &'static str = "autostart-disable";
     pub const RESET_PASSWORD: &'static str = "reset-password";
-    pub const REVERT_TO_COMMISSIONING: &'static str = "revert-to-commissioning";
+    pub const REVERT_TO_LOCAL_ADMIN: &'static str = "revert-to-local-admin";
     pub const PREPARE_SINK_CONFIG: &'static str = "prepare-sink-config";
     pub const PREPARE_HUB_TLS: &'static str = "prepare-hub-tls";
 
@@ -282,7 +282,7 @@ impl ElevatedAction {
         Self::AUTOSTART_ENABLE,
         Self::AUTOSTART_DISABLE,
         Self::RESET_PASSWORD,
-        Self::REVERT_TO_COMMISSIONING,
+        Self::REVERT_TO_LOCAL_ADMIN,
         Self::PREPARE_SINK_CONFIG,
         Self::PREPARE_HUB_TLS,
     ];
@@ -300,7 +300,7 @@ impl ElevatedAction {
             Self::AUTOSTART_ENABLE => Some(Self::AutostartEnable),
             Self::AUTOSTART_DISABLE => Some(Self::AutostartDisable),
             Self::RESET_PASSWORD => Some(Self::ResetPassword),
-            Self::REVERT_TO_COMMISSIONING => Some(Self::RevertToCommissioning),
+            Self::REVERT_TO_LOCAL_ADMIN => Some(Self::RevertToLocalAdmin),
             Self::PREPARE_SINK_CONFIG => Some(Self::PrepareSinkConfig),
             Self::PREPARE_HUB_TLS => Some(Self::PrepareHubTls),
             _ => None,
@@ -317,7 +317,7 @@ impl ElevatedAction {
             Self::AutostartEnable => Self::AUTOSTART_ENABLE,
             Self::AutostartDisable => Self::AUTOSTART_DISABLE,
             Self::ResetPassword => Self::RESET_PASSWORD,
-            Self::RevertToCommissioning => Self::REVERT_TO_COMMISSIONING,
+            Self::RevertToLocalAdmin => Self::REVERT_TO_LOCAL_ADMIN,
             Self::PrepareSinkConfig => Self::PREPARE_SINK_CONFIG,
             Self::PrepareHubTls => Self::PREPARE_HUB_TLS,
         }
@@ -475,7 +475,7 @@ pub enum ElevatedError {
         ElevatedAction::PREPARE_HUB_TLS
     )]
     HubTlsRefused,
-    /// `reset-password`・`revert-to-commissioning`の対象の profile を決められない
+    /// `reset-password`・`revert-to-local-admin`の対象の profile を決められない
     /// （profile-id の許可リスト・マシンの環境のルート。#626 の論点 8）。
     #[error(transparent)]
     ProfileTarget(#[from] crate::profile_grant::TargetError),
@@ -483,7 +483,7 @@ pub enum ElevatedError {
     /// パスの不一致などで使えない（#626 PR-B の監査 B-5。DB を開かない）。
     #[error("banto-hub-elev: {0}")]
     ProfileTargetUnsafe(String),
-    /// `reset-password`・`revert-to-commissioning`の対象の profile が使用中（Hub のサービスか
+    /// `reset-password`・`revert-to-local-admin`の対象の profile が使用中（Hub のサービスか
     /// アプリが profile の mutex を持っている。#661 661-3。稼働中の DB を開かない）。文言は
     /// `grant-profile-acl`の使用中と同じ形。
     #[error(
@@ -491,9 +491,9 @@ pub enum ElevatedError {
         mutex = crate::profile_paths::mutex_name(.id)
     )]
     ProfileInUse { id: String },
-    /// `reset-password`/`revert-to-commissioning`対象 profile の DB
+    /// `reset-password`/`revert-to-local-admin`対象 profile の DB
     /// （`crate::db::init_db`）・アプリ層サービス（`UsersService`/
-    /// `CommissioningService`/`AuditLogService`）から返るエラーをそのまま
+    /// `LocalAdminService`/`AuditLogService`）から返るエラーをそのまま
     /// 透過する（モジュール doc「ロックダウン回復アクション」節参照）。
     #[error(transparent)]
     Db(#[from] banto_core::BantoError),
@@ -522,7 +522,7 @@ pub enum ElevatedError {
     )]
     ProfileDbNotFound(std::path::PathBuf),
     /// 確認プロンプト（[`windows_impl::confirm`]）でユーザーが承諾しなかった
-    /// （`y`/`yes`以外を入力した）- パスワード再設定・試運転モード復帰は
+    /// （`y`/`yes`以外を入力した）- パスワード再設定・ローカル管理モード復帰は
     /// 取り返しにくい操作のため、実装指示により確認必須にしている
     /// （モジュール doc「確認プロンプト」節参照）。
     #[error("banto-hub-elev: 確認が得られなかったため中止しました")]
@@ -711,11 +711,11 @@ pub async fn reset_user_password(
     Ok(())
 }
 
-/// [`ElevatedAction::RevertToCommissioning`]の中核処理。
-/// [`crate::commissioning::revert_to_commissioning`]（実行中の Hub
-/// プロセスを持たない呼び出し元向けの自由関数版、`commissioning.rs`の
+/// [`ElevatedAction::RevertToLocalAdmin`]の中核処理。
+/// [`crate::local_admin::revert_to_local_admin`]（実行中の Hub
+/// プロセスを持たない呼び出し元向けの自由関数版、`local_admin.rs`の
 /// doc comment参照）を呼んだ直後に、監査ログへ1行記録する（§5.6 制約4
-/// 「試運転モードへの復帰は監査ログに記録する」・モジュール doc
+/// 「ローカル管理モードへの復帰は監査ログに記録する」・モジュール doc
 /// 「監査ログ」節）。
 ///
 /// `actor`には呼び出し元が解決した**ローカル OS ユーザー名**を渡す
@@ -729,11 +729,11 @@ pub async fn reset_user_password(
 ///
 /// コンソール入出力を含まないため`#[cfg(windows)]`を掛けていない -
 /// [`reset_user_password`]と同じ理由（モジュール doc「中核処理の分離」節）。
-pub async fn revert_to_commissioning_with_audit(
+pub async fn revert_to_local_admin_with_audit(
     pool: &sqlx::SqlitePool,
     actor: &str,
 ) -> Result<(), ElevatedError> {
-    crate::commissioning::revert_to_commissioning(pool).await?;
+    crate::local_admin::revert_to_local_admin(pool).await?;
 
     let audit = crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone()));
     audit
@@ -747,12 +747,12 @@ pub async fn revert_to_commissioning_with_audit(
             // （`crate::audit`は`actor_role: None`を「未認証イベント」で
             // 許容済み、`login_failed`の既存例と同じ扱い）。
             actor_role: None,
-            action: "commissioning_revert",
-            resource: "commissioning",
+            action: "local_admin_revert",
+            resource: "local_admin",
             entity_id: None,
             detail: Some(serde_json::json!({
                 "via": "banto-hub-elev.exe",
-                "note": "ロックダウン済み→試運転モードへ復帰（要 loopback バインド）",
+                "note": "ロックダウン済み→ローカル管理モードへ復帰（要 loopback バインド）",
             })),
             // REST 経由の操作は`crate::rest`が一律`"rest"`を使うが、これは
             // 別プロセス・UAC 昇格経由の操作なので区別できる値にする
@@ -921,7 +921,7 @@ fn set_autostart(enabled: bool) -> Result<(), ElevatedError> {
 
 /// `[profile-id]`（省略時は既定 profile）から対象 profile の
 /// [`crate::profile_paths::ProfilePaths`]を解決する（`reset-password`/
-/// `revert-to-commissioning`共通。#626 の論点 8: `grant-profile-acl`と同じく、
+/// `revert-to-local-admin`共通。#626 の論点 8: `grant-profile-acl`と同じく、
 /// profile-id は許可リスト、ルートは**マシンの環境だけ**で、このプロセスの環境変数は
 /// 読まない。判断は [`crate::profile_grant::resolve_target_profile`]）。
 ///
@@ -990,24 +990,24 @@ fn reset_password_action(username: &str, profile_id: Option<&str>) -> Result<(),
     })
 }
 
-/// [`ElevatedAction::RevertToCommissioning`]の本体。実行前に「認証が不要に
+/// [`ElevatedAction::RevertToLocalAdmin`]の本体。実行前に「認証が不要に
 /// なる」「loopback バインドでないと次回起動できなくなる」（§5.6 制約1が
 /// 再び効く）ことを警告表示して確認を求め、承諾されたら
-/// [`revert_to_commissioning_with_audit`]を呼ぶ（`actor`は
+/// [`revert_to_local_admin_with_audit`]を呼ぶ（`actor`は
 /// [`windows_impl::current_user_name`]で解決したローカル OS ユーザー名 -
 /// モジュール doc「監査ログ」節参照）。
 #[cfg(windows)]
-fn revert_to_commissioning_action(profile_id: Option<&str>) -> Result<(), ElevatedError> {
+fn revert_to_local_admin_action(profile_id: Option<&str>) -> Result<(), ElevatedError> {
     // `_held`は DB を閉じるまで（この関数の終わりまで）持つ。
     let (paths, _held) = resolve_target_profile_paths(profile_id)?;
 
     println!(
-        "banto-hub-elev: profile '{}' を試運転モード（未ロックダウン・認証なし）へ戻します。",
+        "banto-hub-elev: profile '{}' をローカル管理モード（未ロックダウン・認証なし）へ戻します。",
         paths.profile_id
     );
     println!(
         "banto-hub-elev: 警告: 復帰後は管理 UI / 管理 REST のログインが不要になります。\
-         改造・再試運転以外の目的では実行しないでください。"
+         改造・再ローカル管理以外の目的では実行しないでください。"
     );
     println!(
         "banto-hub-elev: 警告: 復帰後も server.bind / BANTO_BIND が loopback（127.0.0.1 等）\
@@ -1015,7 +1015,7 @@ fn revert_to_commissioning_action(profile_id: Option<&str>) -> Result<(), Elevat
          （docs/hub/tag-server-design.md §5.6 制約1）。先に loopback へ変更するか、\
          復帰直後に変更してください。"
     );
-    if !windows_impl::confirm("本当に試運転モードへ戻しますか？")? {
+    if !windows_impl::confirm("本当にローカル管理モードへ戻しますか？")? {
         return Err(ElevatedError::ConfirmationDeclined);
     }
 
@@ -1023,7 +1023,7 @@ fn revert_to_commissioning_action(profile_id: Option<&str>) -> Result<(), Elevat
 
     block_on_db(async move {
         let pool = crate::db::init_db(&paths.db_path).await?;
-        revert_to_commissioning_with_audit(&pool, &actor).await
+        revert_to_local_admin_with_audit(&pool, &actor).await
     })
 }
 
@@ -1037,7 +1037,7 @@ fn revert_to_commissioning_action(profile_id: Option<&str>) -> Result<(), Elevat
 /// できない）、`reset-password`は1〜2個の`<username> [profile-id]`
 /// （`username`は省略不可 - モジュール doc「ロックダウン回復アクション」
 /// 節参照。新パスワードは引数ではなく標準入力から読む）、
-/// `revert-to-commissioning`は0〜1個の`[profile-id]`、`prepare-hub-tls`は無しか
+/// `revert-to-local-admin`は0〜1個の`[profile-id]`、`prepare-hub-tls`は無しか
 /// `--renew`だけ（[`crate::hub_tls_prepare::parse_args`]）を受け付け、他のアクションは
 /// 追加引数を受け付けない - モジュール doc の action 表参照）。
 #[cfg(windows)]
@@ -1093,12 +1093,12 @@ pub fn run(action: ElevatedAction, args: &[String]) -> Result<(), ElevatedError>
             let profile_id = args.get(1).map(String::as_str);
             reset_password_action(username, profile_id)
         }
-        ElevatedAction::RevertToCommissioning => {
+        ElevatedAction::RevertToLocalAdmin => {
             if args.len() > 1 {
                 return Err(too_many_args(action, args.len(), "0〜1"));
             }
             let profile_id = args.first().map(String::as_str);
-            revert_to_commissioning_action(profile_id)
+            revert_to_local_admin_action(profile_id)
         }
         ElevatedAction::PrepareSinkConfig => {
             reject_extra_args(action, args)?;
@@ -1218,7 +1218,7 @@ mod windows_impl {
         }
     }
 
-    /// `reset-password`/`revert-to-commissioning`共通の確認プロンプト
+    /// `reset-password`/`revert-to-local-admin`共通の確認プロンプト
     /// （モジュール doc「確認プロンプト」節参照）。`y`/`yes`（大文字小文字
     /// 不問）のみ承諾とみなし、それ以外の入力・空入力は全て拒否
     /// （既定 No - 取り返しにくい操作なので、曖昧な入力を承諾扱いにしない）。
@@ -1391,8 +1391,8 @@ mod tests {
             Some(ElevatedAction::ResetPassword)
         );
         assert_eq!(
-            ElevatedAction::parse("revert-to-commissioning"),
-            Some(ElevatedAction::RevertToCommissioning)
+            ElevatedAction::parse("revert-to-local-admin"),
+            Some(ElevatedAction::RevertToLocalAdmin)
         );
         assert_eq!(
             ElevatedAction::parse("prepare-sink-config"),
@@ -1730,14 +1730,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn run_rejects_too_many_args_for_revert_to_commissioning() {
+    fn run_rejects_too_many_args_for_revert_to_local_admin() {
         let extra = vec!["profile-a".to_string(), "unexpected-second".to_string()];
-        let err = run(ElevatedAction::RevertToCommissioning, &extra)
-            .expect_err("revert-to-commissioning only accepts 0-1 args");
+        let err = run(ElevatedAction::RevertToLocalAdmin, &extra)
+            .expect_err("revert-to-local-admin only accepts 0-1 args");
         assert!(matches!(err, ElevatedError::InvalidArgs(_)));
     }
 
-    // --- reset_user_password / revert_to_commissioning_with_audit -------
+    // --- reset_user_password / revert_to_local_admin_with_audit -------
     // Win32 コンソール入出力を含まない中核処理（このファイル冒頭「中核処理の
     // 分離」節参照）なので `#[cfg(windows)]` を掛けず、非 Windows でも
     // `cargo test` で検証できる。
@@ -1794,7 +1794,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revert_to_commissioning_with_audit_flips_locked_down_state_back() {
+    async fn revert_to_local_admin_with_audit_flips_locked_down_state_back() {
         let pool = crate::db::migrate_memory().await.expect("migrate_memory");
         let settings = crate::settings::SettingsService::new(crate::db::Db::Sqlite(pool.clone()));
         let users = crate::users::UsersService::new(crate::db::Db::Sqlite(pool.clone()));
@@ -1811,41 +1811,41 @@ mod tests {
             |_u: String, _p: String| Box::pin(async { None }),
             banto_server::SessionValidation::DisabledNoRevocation,
         );
-        let commissioning =
-            crate::commissioning::CommissioningService::load(settings.clone(), users.clone(), auth)
+        let local_admin =
+            crate::local_admin::LocalAdminService::load(settings.clone(), users.clone(), auth)
                 .await
                 .expect("load");
-        commissioning.lock_down().await.expect("lock_down");
+        local_admin.lock_down().await.expect("lock_down");
         assert!(
-            crate::commissioning::resolve_locked_down(&settings)
+            crate::local_admin::resolve_locked_down(&settings)
                 .await
                 .expect("resolve_locked_down"),
             "precondition: must be locked down before reverting"
         );
 
-        revert_to_commissioning_with_audit(&pool, "DESKTOP\\owner")
+        revert_to_local_admin_with_audit(&pool, "DESKTOP\\owner")
             .await
-            .expect("revert_to_commissioning_with_audit should succeed");
+            .expect("revert_to_local_admin_with_audit should succeed");
 
         assert!(
-            !crate::commissioning::resolve_locked_down(&settings)
+            !crate::local_admin::resolve_locked_down(&settings)
                 .await
                 .expect("resolve_locked_down"),
-            "revert must flip the persisted flag back to commissioning mode"
+            "revert must flip the persisted flag back to local_admin mode"
         );
     }
 
-    /// 設計 §5.6 制約4「試運転モードへの復帰は監査ログに記録する」の
+    /// 設計 §5.6 制約4「ローカル管理モードへの復帰は監査ログに記録する」の
     /// 回帰テスト - `actor_username`にはローカル OS ユーザー名がそのまま
     /// 入り、`origin`は REST 経由の`"rest"`とは区別できる`"elev"`になる
     /// ことを確認する（モジュール doc「監査ログ」節参照）。
     #[tokio::test]
-    async fn revert_to_commissioning_with_audit_records_an_audit_entry() {
+    async fn revert_to_local_admin_with_audit_records_an_audit_entry() {
         let pool = crate::db::migrate_memory().await.expect("migrate_memory");
 
-        revert_to_commissioning_with_audit(&pool, "DESKTOP\\owner")
+        revert_to_local_admin_with_audit(&pool, "DESKTOP\\owner")
             .await
-            .expect("revert_to_commissioning_with_audit should succeed");
+            .expect("revert_to_local_admin_with_audit should succeed");
 
         let audit = crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone()));
         let result = audit
@@ -1854,31 +1854,33 @@ mod tests {
             .expect("list");
         assert_eq!(result.total_count, 1);
         let entry = &result.rows[0];
-        assert_eq!(entry.action, "commissioning_revert");
-        assert_eq!(entry.resource, "commissioning");
+        assert_eq!(entry.action, "local_admin_revert");
+        assert_eq!(entry.resource, "local_admin");
         assert_eq!(entry.actor_username.as_deref(), Some("DESKTOP\\owner"));
         assert_eq!(entry.origin, "elev");
         assert_eq!(entry.result, "ok");
     }
 
     #[tokio::test]
-    async fn revert_to_commissioning_with_audit_works_even_when_already_commissioning() {
-        // すでに試運転モード（未ロックダウン）の profile へ誤って
-        // 実行しても、`CommissioningService::revert_to_commissioning`と
+    async fn revert_to_local_admin_with_audit_works_even_when_already_local_admin() {
+        // すでにローカル管理モード（未ロックダウン）の profile へ誤って
+        // 実行しても、`LocalAdminService::revert_to_local_admin`と
         // 同じく冪等に成功する（settings への書き込み自体は無条件更新の
         // ため失敗しない）ことを確認する - 復帰操作は「何度実行しても
         // 安全側」であるべきという §5.6 の設計思想に沿う。
         let pool = crate::db::migrate_memory().await.expect("migrate_memory");
 
-        revert_to_commissioning_with_audit(&pool, "DESKTOP\\owner")
+        revert_to_local_admin_with_audit(&pool, "DESKTOP\\owner")
             .await
-            .expect("revert should be a harmless no-op when already commissioning");
+            .expect("revert should be a harmless no-op when already local_admin");
 
-        assert!(!crate::commissioning::resolve_locked_down(
-            &crate::settings::SettingsService::new(crate::db::Db::Sqlite(pool.clone()))
-        )
-        .await
-        .expect("resolve_locked_down"));
+        assert!(
+            !crate::local_admin::resolve_locked_down(&crate::settings::SettingsService::new(
+                crate::db::Db::Sqlite(pool.clone())
+            ))
+            .await
+            .expect("resolve_locked_down")
+        );
     }
 
     /// 実際に対話コンソールへ確認プロンプトとパスワード入力を要求し、
@@ -1893,12 +1895,12 @@ mod tests {
         reset_password_action("owner", None).expect("manual verification only");
     }
 
-    /// 同上（`revert-to-commissioning`版）。
+    /// 同上（`revert-to-local-admin`版）。
     #[cfg(windows)]
     #[test]
     #[ignore = "管理者権限・実プロファイル DB・対話コンソールが必要 - Windows 実機で手動実行"]
-    fn revert_to_commissioning_action_runs_end_to_end() {
-        revert_to_commissioning_action(None).expect("manual verification only");
+    fn revert_to_local_admin_action_runs_end_to_end() {
+        revert_to_local_admin_action(None).expect("manual verification only");
     }
 
     /// 実際に`BantoHub Operators`グループを作成・メンバー追加する -

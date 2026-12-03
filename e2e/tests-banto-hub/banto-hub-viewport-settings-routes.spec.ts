@@ -4,11 +4,11 @@
  * ファイル名について: `banto-hub-viewport-offcanvas.spec.ts` と同じ `viewport-` prefix の
  * まま残している（レール/タブの viewport 切替を検証する spec としての名前）。
  *
- * **ログインして開く（banto v8 追従）**: 以前はこのメイン E2E サーバーが試運転モード
+ * **ログインして開く（banto v8 追従）**: 以前はこのメイン E2E サーバーがローカル管理モード
  * （ロックダウンを一度も呼ばない）で、トークンを注入せずに保護画面へ `page.goto` して
- * ガードの `grantFallback`（`POST /api/auth/grant/commissioning`）で試運転の grant に入って
+ * ガードの `grantFallback`（`POST /api/auth/grant/localAdmin`）でローカル管理の grant に入って
  * いた。v8 では E2E の Hub は `banto-hub create-admin` で作る管理者を持ち（ロックダウンも
- * 同時に行われる）、どのサーバーも最初からロックダウン済みなので、試運転の grant の経路は
+ * 同時に行われる）、どのサーバーも最初からロックダウン済みなので、ローカル管理の grant の経路は
  * E2E では通らない。ここは管理者でログインして開き、`セキュリティ`（ロックダウンの欄）は
  * ロックダウン済みなので**出ない**ことを見る（`guardCategory` の弾きは
  * `banto-hub-settings-guard.spec.ts` がロックダウン済み専用サーバーで固定する）。

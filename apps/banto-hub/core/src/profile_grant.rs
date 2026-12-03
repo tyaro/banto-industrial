@@ -1,4 +1,4 @@
-//! `banto-hub-elev grant-profile-acl`（と`reset-password`・`revert-to-commissioning`の
+//! `banto-hub-elev grant-profile-acl`（と`reset-password`・`revert-to-local-admin`の
 //! 対象の profile の決め方）の中身（#626 PR-B、2026-10-16。計画のオーナー決定は
 //! 論点 1〜11 すべておすすめどおり - docs/hub/banto-hub-t17-design.md §12 の #626 の節）。
 //!
@@ -216,7 +216,7 @@ pub fn machine_root_text(error: &MachineRootError) -> String {
     }
 }
 
-// --- reset-password・revert-to-commissioning の対象 ----------------------------------
+// --- reset-password・revert-to-local-admin の対象 ----------------------------------
 
 /// [`resolve_target_profile`] の失敗（`banto-hub-elev`がそのまま行に出す）。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -234,7 +234,7 @@ pub enum TargetError {
     Path(crate::profile_paths::ProfileIdError),
 }
 
-/// `reset-password`・`revert-to-commissioning`の対象の profile（論点 8）: profile-id は
+/// `reset-password`・`revert-to-local-admin`の対象の profile（論点 8）: profile-id は
 /// 許可リスト、ルートはマシンの環境だけ（`grant-profile-acl`と同じ。純関数 - 環境は
 /// 引数）。省いた profile-id は`default`。
 pub fn resolve_target_profile(
@@ -293,7 +293,7 @@ pub enum OpenTargetError {
     InUse(String),
 }
 
-/// `reset-password`・`revert-to-commissioning`の対象の DB を、**開く前に**辿らずに開いて
+/// `reset-password`・`revert-to-local-admin`の対象の DB を、**開く前に**辿らずに開いて
 /// 確かめ、持ったままにする（#626 PR-B の監査 B-5、2026-10-16 オーナー決定）。
 ///
 /// 1. [`resolve_target_profile`]（許可リストの profile-id・マシンの環境のルート）。
@@ -540,7 +540,7 @@ pub trait HubElevOps {
     type HeldFile;
     /// ファイルを**辿らずに**開いて持つ（Windows は`FILE_FLAG_OPEN_REPARSE_POINT`、共有の
     /// 削除なし - 持っている間は名前の変更・削除・すり替えができない）。無ければ`Ok(None)`。
-    /// `reset-password`・`revert-to-commissioning`が DB を開く前に使う（#626 PR-B の監査 B-5）。
+    /// `reset-password`・`revert-to-local-admin`が DB を開く前に使う（#626 PR-B の監査 B-5）。
     fn pin_file(&self, path: &Path) -> Result<Option<(Self::HeldFile, FileFacts)>, String>;
     /// HKLM の戻す相手の記録（`crate::profile_owners::read_owners`）を読む。無ければ
     /// `Ok(None)`。

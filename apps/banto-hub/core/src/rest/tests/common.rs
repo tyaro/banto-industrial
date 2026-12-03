@@ -88,9 +88,9 @@ pub(super) async fn test_env() -> TestEnv {
     test_env_with_clock(Arc::new(SystemClock)).await
 }
 
-/// 試運転モード（設計 §5.6・2026-08-30 オーナー決定）のテスト用: [`test_env`]
-/// と同じ環境を、明示的に**ロックダウンしないまま**（＝試運転モードの
-/// まま）返す - `commissioning_mode_tests`（このモジュール下部）専用。
+/// ローカル管理モード（設計 §5.6・2026-08-30 オーナー決定）のテスト用: [`test_env`]
+/// と同じ環境を、明示的に**ロックダウンしないまま**（＝ローカル管理モードの
+/// まま）返す - `local_admin_mode_tests`（このモジュール下部）専用。
 pub(super) async fn test_env_unlocked() -> TestEnv {
     test_env_with_clock_and_lock(Arc::new(SystemClock), false).await
 }
@@ -106,7 +106,7 @@ pub(super) async fn test_env_with_clock(clock: Arc<dyn Clock>) -> TestEnv {
 }
 
 /// [`test_env_with_clock`]で共有している実体。`locked_down: false`は
-/// [`test_env_unlocked`]専用（試運転モードのテスト） - このファイルの
+/// [`test_env_unlocked`]専用（ローカル管理モードのテスト） - このファイルの
 /// 大半の既存テストは「ロックダウン済み」の挙動そのものを検証している
 /// ため、`test_env_with_clock`自体は常に`true`を渡して既存の意味論を
 /// 一切変えない（実装指示「既存の認証・監査の挙動を、ロックダウン済み
@@ -201,22 +201,22 @@ async fn test_env_on_pool(
     );
     let grpc_server = Arc::new(crate::grpc::GrpcServer::new(grpc_service));
 
-    // 試運転モードとロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
+    // ローカル管理モードとロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
     // このファイルの大半の既存テストは「ロックダウン済み（従来どおり
     // bearer セッションのログイン必須）」の挙動そのものを検証している
     // ため、共有テスト環境は明示的にロックダウンしてから router を
-    // 組み立てる - こうしないと未ロックダウン（試運転モード）の
+    // 組み立てる - こうしないと未ロックダウン（ローカル管理モード）の
     // バイパスが効いてしまい、`admin_token`/`viewer_token`を使わない
     // リクエストまで通ってしまう（実装指示「既存の認証・監査の挙動を、
-    // ロックダウン済み状態では一切変えないこと」）。試運転モード側の
-    // 挙動は`commissioning_mode_tests`（このモジュール下部）で別途
+    // ロックダウン済み状態では一切変えないこと」）。ローカル管理モード側の
+    // 挙動は`local_admin_mode_tests`（このモジュール下部）で別途
     // 専用のテスト環境を組んで検証する。
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
+        .expect("LocalAdminService::load");
     if locked_down {
-        commissioning
+        local_admin
             .lock_down()
             .await
             .expect("lock_down the shared test environment");
@@ -231,7 +231,7 @@ async fn test_env_on_pool(
         api_keys.clone(),
         manager.clone(),
         auth,
-        commissioning,
+        local_admin,
         tx,
         write_control,
         write_audit,

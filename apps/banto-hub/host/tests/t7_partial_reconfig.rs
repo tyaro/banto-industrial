@@ -18,7 +18,7 @@
 //! 以前は `legacy_live_reconfigure`（互換ルーター専用の pre-T14-3 挙動）が
 //! 担っていた。#341 でそのフラグごと撤去し、`CollectionController` が
 //! `Running` のときだけ走る `commit_catalog_and_apply_live` に一本化した
-//! ので、各テストは (a) `test_app` をロックダウンしない（試運転中 =
+//! ので、各テストは (a) `test_app` をロックダウンしない（ローカル管理中 =
 //! 収集中でも即時反映）、(b) catalog を commit したうえで
 //! `start_collection` で controller を `Running` にする、という形に
 //! 揃えてある。ロックダウン済み（queue + 明示適用、こちらも無停止）の
@@ -52,12 +52,12 @@ use banto_collect::{BackoffConfig, CollectorOptions};
 use banto_hub_core::api_keys::ApiKeysService;
 use banto_hub_core::audit::AuditLogService;
 use banto_hub_core::broker_glue::{BrokerSimRegistry, HubSessions};
-use banto_hub_core::commissioning::CommissioningService;
 use banto_hub_core::computed::{ComputedEngine, ServerTagStore};
 use banto_hub_core::controller::{CollectionController, CollectionState, RunMode};
 use banto_hub_core::db::init_db;
 use banto_hub_core::grpc::{GrpcServer, GrpcService};
 use banto_hub_core::hub::CollectorManager;
+use banto_hub_core::local_admin::LocalAdminService;
 use banto_hub_core::rest::api_router_with_controller;
 use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::UsersService;
@@ -331,17 +331,17 @@ async fn test_app(label: &str) -> TestApp {
     );
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    // #341（2026-09-14）: **意図的にロックダウンしない**（試運転モードの
+    // #341（2026-09-14）: **意図的にロックダウンしない**（ローカル管理モードの
     // まま）。このファイルの1〜3番は「REST の CRUD が走行中の収集へ
     // そのまま反映される」ことを見るテストで、ロックダウン済みだと
     // `registry_change_should_queue` が pending queue へ回してしまい、
     // そもそも apply_config が走らない。ロックダウン済み側の契約
     // （queue + 明示適用、こちらも無停止）は `tests/live_reconfig.rs` が
     // 受け持つ。認証そのものは各リクエストが `token` を送るので、
-    // 試運転モードのバイパスがあっても従来どおり通る。
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    // ローカル管理モードのバイパスがあっても従来どおり通る。
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
+        .expect("LocalAdminService::load");
 
     // REST の `/api/collection/start` と試験の `commit_and_start` が同じ
     // controller を使う。
@@ -356,7 +356,7 @@ async fn test_app(label: &str) -> TestApp {
         manager.clone(),
         controller.clone(),
         auth,
-        commissioning,
+        local_admin,
         events_tx,
         write_control,
         write_audit,

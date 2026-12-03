@@ -26,9 +26,9 @@ use super::{
     remove_tag_from_all_sink_groups, require_editor, require_session, storage_api_error,
     tags_expression_check, tags_expression_functions, ApiError, Arc, AuditActor, AuditLogService,
     AuthGate, AuthState, BantoError, BatchTagDeleteOutcome, BatchTagOutcome, BatchTagUpdateOutcome,
-    CollectionController, CollectionGroupService, CollectorManager, CommissioningState,
-    Deserialize, Extension, FieldError, GroupTagCount, HeaderMap, IntoResponse, Json, ListParams,
-    ListResult, OperationKind, Path, PendingChangesService, PlcConnectionService,
+    CollectionController, CollectionGroupService, CollectorManager, Deserialize, Extension,
+    FieldError, GroupTagCount, HeaderMap, IntoResponse, Json, ListParams, ListResult,
+    LocalAdminState, OperationKind, Path, PendingChangesService, PlcConnectionService,
     RegistryMutationError, RegistryMutationResult, Response, Router, Serialize, ServerEvent, State,
     StatusCode, Tag, TagInput, TagRegistryState, TagService,
 };
@@ -486,7 +486,7 @@ async fn tags_create(
     )
     .await?;
     input.reject_thresholds().map_err(ApiError)?;
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
@@ -590,7 +590,7 @@ async fn tags_update(
     )
     .await?;
     input.reject_thresholds().map_err(ApiError)?;
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
@@ -671,7 +671,7 @@ async fn tags_delete(
         "/api/tags/{id}",
     )
     .await?;
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
@@ -858,8 +858,7 @@ async fn tags_batch(
     }
 
     if !body.dry_run {
-        if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning)
-        {
+        if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
             return queue_pending_registry_change(
                 &state,
                 &headers,
@@ -1081,8 +1080,7 @@ async fn tags_batch_update(
     }
 
     if !body.dry_run {
-        if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning)
-        {
+        if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
             return queue_pending_registry_change(
                 &state,
                 &headers,
@@ -1257,7 +1255,7 @@ async fn tags_batch_delete(
     )
     .await?;
 
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
@@ -1366,7 +1364,7 @@ pub(super) fn tag_registry_router(
     pending_changes: PendingChangesService,
     audit: AuditLogService,
     auth: AuthState,
-    commissioning: CommissioningState,
+    local_admin: LocalAdminState,
     manager: Arc<CollectorManager>,
     controller: Arc<CollectionController>,
     events: broadcast::Sender<ServerEvent>,
@@ -1376,7 +1374,7 @@ pub(super) fn tag_registry_router(
         collection_groups,
         tags,
         auth: auth.clone(),
-        commissioning: commissioning.clone(),
+        local_admin: local_admin.clone(),
         audit,
         manager,
         controller: controller.clone(),

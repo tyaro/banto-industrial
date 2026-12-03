@@ -21,11 +21,11 @@ use axum::Router;
 use banto_collect::{BackoffConfig, CollectorOptions};
 use banto_hub_core::api_keys::ApiKeysService;
 use banto_hub_core::audit::AuditLogService;
-use banto_hub_core::commissioning::CommissioningService;
 use banto_hub_core::computed::{ComputedEngine, ServerTagStore};
 use banto_hub_core::controller::{CollectionController, CollectionState, RunMode};
 use banto_hub_core::db::init_db;
 use banto_hub_core::hub::CollectorManager;
+use banto_hub_core::local_admin::LocalAdminService;
 use banto_hub_core::rest::api_router_with_controller;
 use banto_hub_core::settings::SettingsService;
 use banto_hub_core::stream::{
@@ -185,9 +185,9 @@ async fn test_app(label: &str) -> TestApp {
     test_app_with_lock(label, true).await
 }
 
-/// [`test_app`]だが試運転モード（未ロックダウン）のまま返す - 管理系WS
+/// [`test_app`]だがローカル管理モード（未ロックダウン）のまま返す - 管理系WS
 /// `/api/tag-stream`（`admin_tag_stream_router`、設計 §5.6・2026-08-31
-/// オーナー決定）の試運転モード側の挙動を確認するテスト専用。`tests/rest.rs`
+/// オーナー決定）のローカル管理モード側の挙動を確認するテスト専用。`tests/rest.rs`
 /// 相当が無いこのファイルでは、`apps/banto-hub/core/src/rest.rs`の
 /// `test_env_unlocked`と同じ役割をこの関数が担う。
 async fn test_app_unlocked(label: &str) -> TestApp {
@@ -204,7 +204,7 @@ async fn test_app_with_revalidation(label: &str, timing: StreamRevalidationTimin
     test_app_with(label, true, Some(timing)).await
 }
 
-/// #440: [`test_app_with_revalidation`] だが試運転モード（未ロックダウン）のまま。
+/// #440: [`test_app_with_revalidation`] だがローカル管理モード（未ロックダウン）のまま。
 async fn test_app_unlocked_with_revalidation(
     label: &str,
     timing: StreamRevalidationTiming,
@@ -316,11 +316,11 @@ async fn test_app_with(
     );
     let grpc_server = std::sync::Arc::new(banto_hub_core::grpc::GrpcServer::new(grpc_service));
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
+        .expect("LocalAdminService::load");
     if locked_down {
-        commissioning
+        local_admin
             .lock_down()
             .await
             .expect("lock_down the test environment");
@@ -336,7 +336,7 @@ async fn test_app_with(
         manager.clone(),
         controller.clone(),
         auth,
-        commissioning,
+        local_admin,
         events_tx,
         write_control,
         write_audit,
@@ -1687,20 +1687,20 @@ async fn group_wildcard_subscription_only_receives_its_own_group_tag() {
 // ---------------------------------------------------------------------------
 // 12. 管理系 WS `/api/tag-stream`（`admin_tag_stream_router`、設計 §5.6・
 //     2026-08-31 オーナー決定「案A」の見落とし是正）: ライブタグモニタ
-//     （`tagMonitorAdmin.ts`）が試運転モード中も繋がるようにするための追加。
+//     （`tagMonitorAdmin.ts`）がローカル管理モード中も繋がるようにするための追加。
 //     ハンドラ本体は`/api/v1/stream`と共有（`crate::stream::ws_upgrade`）
 //     なので、購読プロトコル自体（`on_change`・ワイルドカード等）はテスト
 //     1〜11 で既に確認済み - ここでは認証境界だけを確認する。
 // ---------------------------------------------------------------------------
 
-/// 試運転モード中の `/api/tag-stream`（banto v3.0.0 ADR-0017、2026-10-04）:
-/// トークン無しの接続は **401**（迂回は無い）。試運転の grant トークン
-/// （`POST /api/auth/grant/commissioning`、loopback の peer）を
+/// ローカル管理モード中の `/api/tag-stream`（banto v3.0.0 ADR-0017、2026-10-04）:
+/// トークン無しの接続は **401**（迂回は無い）。ローカル管理の grant トークン
+/// （`POST /api/auth/grant/localAdmin`、loopback の peer）を
 /// `Sec-WebSocket-Protocol: bearer, <token>` で運べば接続でき、購読・データ受信
 /// まで通しで動く - `tagMonitorAdmin.ts` がブラウザから行う接続と同型。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_tag_stream_accepts_the_commissioning_grant_via_subprotocol() {
-    let app = test_app_unlocked("admin-stream-commissioning").await;
+async fn admin_tag_stream_accepts_the_local_admin_grant_via_subprotocol() {
+    let app = test_app_unlocked("admin-stream-local-admin").await;
     let sim = Simulator::start().await;
     sim.set_holding_register(0, 7); // 40001
 
@@ -1733,10 +1733,10 @@ async fn admin_tag_stream_accepts_the_commissioning_grant_via_subprotocol() {
         "collector should observe the initial simulator value"
     );
 
-    // No credential at all is refused even while commissioning (the bypass is gone).
+    // No credential at all is refused even while local_admin (the bypass is gone).
     let err = connect_ws(&app.ws_url("/api/tag-stream"), None)
         .await
-        .expect_err("no auth at all must be rejected during commissioning too");
+        .expect_err("no auth at all must be rejected during local_admin too");
     match err {
         tokio_tungstenite::tungstenite::Error::Http(response) => {
             assert_eq!(response.status().as_u16(), 401, "{response:?}");
@@ -1746,10 +1746,10 @@ async fn admin_tag_stream_accepts_the_commissioning_grant_via_subprotocol() {
 
     // Exactly what `tagMonitorAdmin.ts::connectOnce` sends: the grant token the
     // route guard obtained through `grantFallback`, as the subprotocol.
-    let token = commissioning_grant(&app).await;
+    let token = local_admin_grant(&app).await;
     let mut ws = connect_ws_via_subprotocol(&app.ws_url("/api/tag-stream"), &token)
         .await
-        .expect("the commissioning grant should open the admin stream");
+        .expect("the local_admin grant should open the admin stream");
 
     send_json(
         &mut ws,
@@ -2298,19 +2298,19 @@ async fn session_streams_keep_delivering_while_the_account_check_does_not_return
 }
 
 // ---------------------------------------------------------------------------
-// #440 → banto v3.0.0 ADR-0017: 試運転の grant セッションで開いたストリームの
+// #440 → banto v3.0.0 ADR-0017: ローカル管理の grant セッションで開いたストリームの
 // 接続中の再検証（ロックダウンで `revoke_grant_tokens` → `session_revoked`）
 // ---------------------------------------------------------------------------
 
-/// `POST /api/auth/grant/commissioning` を loopback の peer として叩き、試運転の
+/// `POST /api/auth/grant/localAdmin` を loopback の peer として叩き、ローカル管理の
 /// grant トークンを受け取る（`tower::oneshot` には `ConnectInfo` が無いので、
 /// 本番の `banto_server::start` の経路と同じ `ConnectInfo<SocketAddr>` を extensions
 /// に明示する - banto の `rest/tests.rs` と同じ手筋）。
-async fn commissioning_grant(app: &TestApp) -> String {
+async fn local_admin_grant(app: &TestApp) -> String {
     use tower::ServiceExt;
     let mut request = axum::http::Request::builder()
         .method("POST")
-        .uri("/api/auth/grant/commissioning")
+        .uri("/api/auth/grant/localAdmin")
         .header("X-Banto-Client", "banto")
         .body(axum::body::Body::empty())
         .unwrap();
@@ -2324,7 +2324,7 @@ async fn commissioning_grant(app: &TestApp) -> String {
     assert_eq!(
         response.status(),
         axum::http::StatusCode::OK,
-        "the commissioning grant is issued to a loopback peer while commissioning"
+        "the local_admin grant is issued to a loopback peer while local_admin"
     );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -2368,29 +2368,29 @@ async fn identity_of(app: &TestApp, token: &str) -> (axum::http::StatusCode, Val
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-/// 試運転の grant トークンで開いた `/api/tag-stream`（ブラウザ相当の
-/// `Sec-WebSocket-Protocol`）は、試運転モードのあいだは配信が続き（照合は
-/// 何度も「使える」）、`POST /api/commissioning/lock-down`（保存 → 失効）の
+/// ローカル管理の grant トークンで開いた `/api/tag-stream`（ブラウザ相当の
+/// `Sec-WebSocket-Protocol`）は、ローカル管理モードのあいだは配信が続き（照合は
+/// 何度も「使える」）、`POST /api/local-admin/lock-down`（保存 → 失効）の
 /// あと 1 周期以内に 1008 / `session_revoked` で閉じる。ロックダウンの直後、
 /// 同じトークンでの管理 REST は 401、`GET /api/auth/identity` は `200 null`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commissioning_grant_stream_closes_within_an_interval_after_lock_down() {
+async fn a_local_admin_grant_stream_closes_within_an_interval_after_lock_down() {
     use tower::ServiceExt;
     let app =
-        test_app_unlocked_with_revalidation("revalidate-commissioning", TEST_REVALIDATION).await;
+        test_app_unlocked_with_revalidation("revalidate-local-admin", TEST_REVALIDATION).await;
     let sim = Simulator::start().await;
     seed_one_tag(&app, &sim, 21).await;
 
-    let token = commissioning_grant(&app).await;
+    let token = local_admin_grant(&app).await;
     let (status, identity) = identity_of(&app, &token).await;
     assert_eq!(status, axum::http::StatusCode::OK);
-    assert_eq!(identity["kind"], "commissioning", "{identity}");
-    assert_eq!(identity["id"], "commissioning", "{identity}");
+    assert_eq!(identity["kind"], "localAdmin", "{identity}");
+    assert_eq!(identity["id"], "localAdmin", "{identity}");
     assert_eq!(identity["role"], "admin", "{identity}");
 
     let mut ws = connect_ws_via_subprotocol(&app.ws_url("/api/tag-stream"), &token)
         .await
-        .expect("the commissioning grant should open the admin stream");
+        .expect("the local_admin grant should open the admin stream");
     send_json(
         &mut ws,
         json!({ "op": "subscribe", "id": 1, "tags": ["line1.fast.temp01"], "mode": "interval", "interval_ms": 250 }),
@@ -2400,11 +2400,11 @@ async fn a_commissioning_grant_stream_closes_within_an_interval_after_lock_down(
     // 10 個 = 2.5 秒以上。そのあいだに照合（300ms ごと）は何度も「使える」。
     receive_values(&mut ws, 10).await;
 
-    // ロックダウンは本番と同じ REST 経路（試運転の grant 自身で叩く。
-    // `CommissioningService::lock_down` が保存の直後に失効させる）。
+    // ロックダウンは本番と同じ REST 経路（ローカル管理の grant 自身で叩く。
+    // `LocalAdminService::lock_down` が保存の直後に失効させる）。
     let request = axum::http::Request::builder()
         .method("POST")
-        .uri("/api/commissioning/lock-down")
+        .uri("/api/local-admin/lock-down")
         .header("Authorization", format!("Bearer {token}"))
         .header("X-Banto-Client", "banto")
         .body(axum::body::Body::empty())
@@ -2427,7 +2427,7 @@ async fn a_commissioning_grant_stream_closes_within_an_interval_after_lock_down(
         (code, reason.as_str()),
         (REVOKED_CLOSE_CODE, SESSION_REVOKED_REASON)
     );
-    eprintln!("commissioning grant: closed after {:?}", started.elapsed());
+    eprintln!("local_admin grant: closed after {:?}", started.elapsed());
 
     sim.stop();
 }

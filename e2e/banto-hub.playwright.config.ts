@@ -54,7 +54,7 @@ const repoRoot = path.resolve(dirname, '..');
 const PORT = 8805;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
-// #341（2026-09-14）: **ロックダウン済み専用の2台目**。試運転中（未ロック
+// #341（2026-09-14）: **ロックダウン済み専用の2台目**。ローカル管理中（未ロック
 // ダウン）は収集中の構成 CRUD が即時・無停止で反映されるようになったため、
 // 「収集中の CRUD は未適用キューへ積まれる」ことを見る
 // `banto-hub-status-pending-apply-cancel.spec.ts` だけは**ロックダウン済み**の
@@ -62,7 +62,7 @@ const BASE_URL = `http://127.0.0.1:${PORT}`;
 // ロックダウン済みになった（下の firstAdminEnv）ので、台を分ける理由は薄れたが、
 // 専用サーバー・専用 spec の構成（`LOCKED_DOWN_SPECS`）はそのまま残している
 // （ロックダウン専用の spec が他の spec の状態に触れない分離として）。
-// 試運転モードのサーバーは 3 台目（`COMMISSIONING_PORT`）だけが受け持つ。
+// ローカル管理モードのサーバーは 3 台目（`LOCAL_ADMIN_PORT`）だけが受け持つ。
 //
 // ポートは 8802 - 8798 chronogazer / 8805 banto-hub 本体（2026-10-09 に 8799 から移した） /
 // 8800 relay-wright / 8801 banto-hub perf（`banto-hub-perf.playwright.config.ts`）
@@ -70,31 +70,31 @@ const BASE_URL = `http://127.0.0.1:${PORT}`;
 const LOCKED_DOWN_PORT = 8802;
 const LOCKED_DOWN_BASE_URL = `http://127.0.0.1:${LOCKED_DOWN_PORT}`;
 
-// banto v8 追従: **試運転モード専用の 3 台目**。`create-admin` を通さずに起動した
-// 新しい DB の Hub は試運転モード（loopback だけ・ログインなしの admin の grant）で
+// banto v8 追従: **ローカル管理モード専用の 3 台目**。`create-admin` を通さずに起動した
+// 新しい DB の Hub はローカル管理モード（loopback だけ・ログインなしの admin の grant）で
 // 始まる。`banto-hub-lockdown-by-grant.spec.ts` が「grant で UI からアカウントを作る →
 // UI でロックダウン → ログイン画面へ」の流れを見るのに使う。8798〜8808 のどれとも
 // 衝突しない 8809。
-const COMMISSIONING_PORT = 8809;
-const COMMISSIONING_BASE_URL = `http://127.0.0.1:${COMMISSIONING_PORT}`;
+const LOCAL_ADMIN_PORT = 8809;
+const LOCAL_ADMIN_BASE_URL = `http://127.0.0.1:${LOCAL_ADMIN_PORT}`;
 
-// **試運転モード専用の 4 台目**。ロックダウンは 1 つの Hub につき一方向なので、grant 側の
+// **ローカル管理モード専用の 4 台目**。ロックダウンは 1 つの Hub につき一方向なので、grant 側の
 // 流れ（3 台目）とアカウント側の流れ（`banto-hub-lockdown-by-account.spec.ts`）は別の Hub で
 // 走らせる。8798〜8809 のどれとも衝突しない 8810。
-const COMMISSIONING_ACCOUNT_PORT = 8810;
-const COMMISSIONING_ACCOUNT_BASE_URL = `http://127.0.0.1:${COMMISSIONING_ACCOUNT_PORT}`;
+const LOCAL_ADMIN_ACCOUNT_PORT = 8810;
+const LOCAL_ADMIN_ACCOUNT_BASE_URL = `http://127.0.0.1:${LOCAL_ADMIN_ACCOUNT_PORT}`;
 
 /**
- * 試運転モードのサーバー（3 台目）で走らせる spec 一覧。この spec は 1 本で
+ * ローカル管理モードのサーバー（3 台目）で走らせる spec 一覧。この spec は 1 本で
  * サーバーをロックダウンまで進めるので、1 台を 1 本の spec が使い切る。
  */
-const COMMISSIONING_SPECS = ['**/banto-hub-lockdown-by-grant.spec.ts'];
+const LOCAL_ADMIN_SPECS = ['**/banto-hub-lockdown-by-grant.spec.ts'];
 
 /**
- * 試運転モードのサーバー（4 台目）で走らせる spec 一覧。アカウントでログインしたままの
+ * ローカル管理モードのサーバー（4 台目）で走らせる spec 一覧。アカウントでログインしたままの
  * ロックダウン。3 台目とは別の Hub（ロックダウンは一方向のため）。
  */
-const COMMISSIONING_ACCOUNT_SPECS = ['**/banto-hub-lockdown-by-account.spec.ts'];
+const LOCAL_ADMIN_ACCOUNT_SPECS = ['**/banto-hub-lockdown-by-account.spec.ts'];
 
 /**
  * ロックダウン済みサーバーで走らせる spec 一覧（下記 `projects` 参照）。
@@ -134,8 +134,8 @@ process.env.BANTO_HUB_E2E_DB_DIR = dbDir;
 // 2台目の DB も**同じ**一時ディレクトリ配下に置く - `global-teardown-banto-hub.ts`
 // は `BANTO_HUB_E2E_DB_DIR` を丸ごと消すので、これだけで両方が片付く。
 const lockedDownDbPath = path.join(dbDir, 'banto-hub-e2e-locked-down.sqlite3');
-// 3 台目（試運転モード専用）も同じ一時ディレクトリ配下。
-const commissioningDbPath = path.join(dbDir, 'banto-hub-e2e-commissioning.sqlite3');
+// 3 台目（ローカル管理モード専用）も同じ一時ディレクトリ配下。
+const localAdminDbPath = path.join(dbDir, 'banto-hub-e2e-local-admin.sqlite3');
 
 // 2台目は **profile を分ける**必要がある: `HubRuntime::start` は
 // `BANTO_HUB_PROFILE`（既定 `default`）ごとに profile 排他ロックを取るので
@@ -148,12 +148,12 @@ const commissioningDbPath = path.join(dbDir, 'banto-hub-e2e-commissioning.sqlite
 const lockedDownRoot = path.join(dbDir, 'locked-down-root');
 fs.mkdirSync(lockedDownRoot, { recursive: true });
 // 3 台目も profile・root を分ける（理由は上記と同じ）。
-const commissioningRoot = path.join(dbDir, 'commissioning-root');
-fs.mkdirSync(commissioningRoot, { recursive: true });
-// 4 台目（試運転モード専用・アカウント側）も同じ。
-const commissioningAccountDbPath = path.join(dbDir, 'banto-hub-e2e-commissioning-account.sqlite3');
-const commissioningAccountRoot = path.join(dbDir, 'commissioning-account-root');
-fs.mkdirSync(commissioningAccountRoot, { recursive: true });
+const localAdminRoot = path.join(dbDir, 'local-admin-root');
+fs.mkdirSync(localAdminRoot, { recursive: true });
+// 4 台目（ローカル管理モード専用・アカウント側）も同じ。
+const localAdminAccountDbPath = path.join(dbDir, 'banto-hub-e2e-local-admin-account.sqlite3');
+const localAdminAccountRoot = path.join(dbDir, 'local-admin-account-root');
+fs.mkdirSync(localAdminAccountRoot, { recursive: true });
 
 // 1台目も profile・root を一時の値にする（banto v8 追従）。`banto-hub create-admin` は
 // 起動と同じ profile の排他を取る（Hub が動いていれば取れず止まる）ので、この PC で
@@ -163,9 +163,9 @@ fs.mkdirSync(mainRoot, { recursive: true });
 
 // banto v8（ADR-0034 §5/§7）: 初回セットアップ（`POST /api/auth/setup`・`BANTO_ALLOW_SETUP`）は
 // 無い。新しい DB は管理者を作るまでログインなしで、`banto-hub create-admin` が管理者の作成・
-// ログイン必須・試運転の口のロックダウンを 1 度に行う。`serve-with-first-admin.mjs` が起動の
+// ログイン必須・ローカル管理の口のロックダウンを 1 度に行う。`serve-with-first-admin.mjs` が起動の
 // 前にそれを実行する（パスワードは標準入力で渡す）。**create-admin はロックダウンもするので、
-// 起動する Hub はどちらも最初からロックダウン済み**（試運転モードの Hub は E2E に無い）。
+// 起動する Hub はどちらも最初からロックダウン済み**（ローカル管理モードの Hub は E2E に無い）。
 const serveWithFirstAdmin = path.join(dirname, 'serve-with-first-admin.mjs');
 const firstAdminEnv = {
 	BANTO_E2E_ADMIN_USERNAME: HUB_ADMIN_USERNAME,
@@ -210,9 +210,9 @@ export default defineConfig({
 		screenshot: 'only-on-failure'
 	},
 	// #341: 既定のサーバー（`create-admin` 済み）・ロックダウン済み専用サーバー・
-	// 試運転モード専用サーバー 2 台（banto v8 追従で追加。grant 側・アカウント側）の 5 プロジェクト。
-	// `LOCKED_DOWN_SPECS` の spec はロックダウン済み専用、`COMMISSIONING_SPECS` の
-	// spec は試運転モード専用で走り、他の spec は既定のサーバーで走る
+	// ローカル管理モード専用サーバー 2 台（banto v8 追従で追加。grant 側・アカウント側）の 5 プロジェクト。
+	// `LOCKED_DOWN_SPECS` の spec はロックダウン済み専用、`LOCAL_ADMIN_SPECS` の
+	// spec はローカル管理モード専用で走り、他の spec は既定のサーバーで走る
 	// （`testIgnore`/`testMatch` で厳密に排他にしてあるので、二重に走る spec は無い）。
 	// `workers: 1` / `fullyParallel: false` は維持しているため、3つの
 	// プロジェクトも順番に実行される（同時に3つのサーバーが**起動**しては
@@ -220,7 +220,7 @@ export default defineConfig({
 	projects: [
 		{
 			name: 'chromium',
-			testIgnore: [...LOCKED_DOWN_SPECS, ...COMMISSIONING_SPECS, ...COMMISSIONING_ACCOUNT_SPECS],
+			testIgnore: [...LOCKED_DOWN_SPECS, ...LOCAL_ADMIN_SPECS, ...LOCAL_ADMIN_ACCOUNT_SPECS],
 			use: { ...devices['Desktop Chrome'] }
 		},
 		{
@@ -229,19 +229,19 @@ export default defineConfig({
 			use: { ...devices['Desktop Chrome'], baseURL: LOCKED_DOWN_BASE_URL }
 		},
 		{
-			name: 'chromium-commissioning',
-			testMatch: COMMISSIONING_SPECS,
+			name: 'chromium-local-admin',
+			testMatch: LOCAL_ADMIN_SPECS,
 			// CI のリトライは Hub・DB を作り直さない。途中まで進んだ（アカウント作成・ロックダウン
 			// 済みの）状態から直列の流れをやり直すと別の理由で落ちるので、リトライしない。
 			retries: 0,
-			use: { ...devices['Desktop Chrome'], baseURL: COMMISSIONING_BASE_URL }
+			use: { ...devices['Desktop Chrome'], baseURL: LOCAL_ADMIN_BASE_URL }
 		},
 		{
-			name: 'chromium-commissioning-account',
-			testMatch: COMMISSIONING_ACCOUNT_SPECS,
-			// 上の `chromium-commissioning` と同じ理由でリトライしない。
+			name: 'chromium-local-admin-account',
+			testMatch: LOCAL_ADMIN_ACCOUNT_SPECS,
+			// 上の `chromium-local-admin` と同じ理由でリトライしない。
 			retries: 0,
-			use: { ...devices['Desktop Chrome'], baseURL: COMMISSIONING_ACCOUNT_BASE_URL }
+			use: { ...devices['Desktop Chrome'], baseURL: LOCAL_ADMIN_ACCOUNT_BASE_URL }
 		}
 	],
 	webServer: [
@@ -264,7 +264,7 @@ export default defineConfig({
 		{
 			// #341: ロックダウン済み専用（`chromium-locked-down` プロジェクト）。
 			// 起動の前に `create-admin` がロックダウンまで済ませる（spec の
-			// `beforeAll` の `POST /api/commissioning/lock-down` は冪等で、何もしない）。
+			// `beforeAll` の `POST /api/local-admin/lock-down` は冪等で、何もしない）。
 			command: `node "${serveWithFirstAdmin}" "${bantoHubBin}"`,
 			url: LOCKED_DOWN_BASE_URL,
 			reuseExistingServer: false,
@@ -272,7 +272,7 @@ export default defineConfig({
 			env: {
 				PORT: String(LOCKED_DOWN_PORT),
 				// create-admin でロックダウン済みだが、loopback のままでよい
-				// （試運転モードの 3 台目は loopback 必須。`enforce_loopback_when_commissioning`、設計 §5.6）。
+				// （ローカル管理モードの 3 台目は loopback 必須。`enforce_loopback_when_local_admin`、設計 §5.6）。
 				BANTO_BIND: '127.0.0.1',
 				BANTO_DB: lockedDownDbPath,
 				// 上記 `lockedDownRoot` のコメント参照（profile 排他ロックを
@@ -283,35 +283,35 @@ export default defineConfig({
 			}
 		},
 		{
-			// banto v8 追従: 試運転モード専用（`chromium-commissioning` プロジェクト）。
+			// banto v8 追従: ローカル管理モード専用（`chromium-local-admin` プロジェクト）。
 			// `create-admin` を通さず banto-hub を直接起動する（新しい DB の Hub は
-			// 試運転モードで始まり、loopback だけ・ログインなしの admin の grant）。
+			// ローカル管理モードで始まり、loopback だけ・ログインなしの admin の grant）。
 			command: `"${bantoHubBin}"`,
-			url: COMMISSIONING_BASE_URL,
+			url: LOCAL_ADMIN_BASE_URL,
 			reuseExistingServer: false,
 			timeout: 30_000,
 			env: {
-				PORT: String(COMMISSIONING_PORT),
-				// 試運転モードなので loopback 必須。
+				PORT: String(LOCAL_ADMIN_PORT),
+				// ローカル管理モードなので loopback 必須。
 				BANTO_BIND: '127.0.0.1',
-				BANTO_DB: commissioningDbPath,
-				BANTO_HUB_ROOT: commissioningRoot,
-				BANTO_HUB_PROFILE: 'e2e-commissioning'
+				BANTO_DB: localAdminDbPath,
+				BANTO_HUB_ROOT: localAdminRoot,
+				BANTO_HUB_PROFILE: 'e2e-local-admin'
 			}
 		},
 		{
-			// 試運転モード専用・アカウント側（`chromium-commissioning-account` プロジェクト）。
+			// ローカル管理モード専用・アカウント側（`chromium-local-admin-account` プロジェクト）。
 			// 3 台目と同じ作りで、DB・root・profile だけ別。
 			command: `"${bantoHubBin}"`,
-			url: COMMISSIONING_ACCOUNT_BASE_URL,
+			url: LOCAL_ADMIN_ACCOUNT_BASE_URL,
 			reuseExistingServer: false,
 			timeout: 30_000,
 			env: {
-				PORT: String(COMMISSIONING_ACCOUNT_PORT),
+				PORT: String(LOCAL_ADMIN_ACCOUNT_PORT),
 				BANTO_BIND: '127.0.0.1',
-				BANTO_DB: commissioningAccountDbPath,
-				BANTO_HUB_ROOT: commissioningAccountRoot,
-				BANTO_HUB_PROFILE: 'e2e-commissioning-account'
+				BANTO_DB: localAdminAccountDbPath,
+				BANTO_HUB_ROOT: localAdminAccountRoot,
+				BANTO_HUB_PROFILE: 'e2e-local-admin-account'
 			}
 		}
 	]

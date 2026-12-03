@@ -495,7 +495,7 @@ fn spawn_guarded_stream<T: Send + 'static>(
 /// `PERMISSION_DENIED`（`key_tripped`）。
 ///
 /// gRPC は API キーでしか開けない（[`GrpcService::authenticate`]）ので、
-/// セッション・試運転モードの理由はここへは届かない。型の上で網羅するために
+/// セッション・ローカル管理モードの理由はここへは届かない。型の上で網羅するために
 /// `UNAUTHENTICATED` を当てておく。
 pub(crate) fn revoked_stream_status(reason: RevokedReason) -> Status {
     use UnauthenticatedReason as U;

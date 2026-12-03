@@ -1,17 +1,17 @@
 /**
- * 試運転中に**アカウントでログインした admin** がロックダウンしても、そのアカウントの
+ * ローカル管理中に**アカウントでログインした admin** がロックダウンしても、そのアカウントの
  * まま続く、の固定（banto v3.0.0 追従の監査で出た後退の固定、2026-10-04 オーナー指示。
- * banto v8 追従で、create-admin を通さない試運転モード専用の Hub 上へ組み直した）。
- * `chromium-commissioning-account` プロジェクト専用（1 台を 1 本の spec が使い切る）。
+ * banto v8 追従で、create-admin を通さないローカル管理モード専用の Hub 上へ組み直した）。
+ * `chromium-local-admin-account` プロジェクト専用（1 台を 1 本の spec が使い切る）。
  *
  * ロックダウンは 1 つの Hub につき一方向なので、ログインなしの grant 側の流れ
  * （`banto-hub-lockdown-by-grant.spec.ts`）とは別の Hub で走らせる。
  *
  * 守りたいこと:
- * - 試運転中はアカウントの admin にも、設定の「セキュリティ」カテゴリ（ロックダウンの欄）
+ * - ローカル管理中はアカウントの admin にも、設定の「セキュリティ」カテゴリ（ロックダウンの欄）
  *   が見える（可視判定はセッションの種別ではなくサーバーの
- *   `GET /api/commissioning/status`、`commissioningState.svelte.ts`）。
- * - ロックダウンを実行すると、サーバーは試運転の grant を失効させるが本人のアカウントの
+ *   `GET /api/local-admin/status`、`localAdminState.svelte.ts`）。
+ * - ロックダウンを実行すると、サーバーはローカル管理の grant を失効させるが本人のアカウントの
  *   トークンは有効なまま → 画面は `lockDownAndLeave` の `'stayed'`（「ログイン中の
  *   アカウントで続けます」）で、ログイン画面へは行かず、そのアカウントで `/users` も開ける。
  * - grant 側のセッション（別のブラウザコンテキスト）は失効して、次の遷移で `/login` へ行く。
@@ -25,14 +25,14 @@ const PASSWORD = 'AcctAdminPass1';
 const DISPLAY_NAME = 'アカウント管理者';
 
 test.describe
-	.serial('banto-hub アカウントでログインしたままのロックダウン（試運転モード専用サーバー）', () => {
+	.serial('banto-hub アカウントでログインしたままのロックダウン（ローカル管理モード専用サーバー）', () => {
 	let grantContext: BrowserContext;
 	let grantPage: Page;
 	let accountContext: BrowserContext;
 	let accountPage: Page;
 
 	test.beforeAll(async ({ browser }) => {
-		// 1 つ目: ログインなしの試運転の grant（アカウントを作る役）。
+		// 1 つ目: ログインなしのローカル管理の grant（アカウントを作る役）。
 		grantContext = await browser.newContext();
 		grantPage = await grantContext.newPage();
 		// 2 つ目: 作ったアカウントでログインする別のコンテキスト（セッションを混ぜない）。
@@ -45,8 +45,8 @@ test.describe
 		await accountContext.close();
 	});
 
-	test('1. 試運転の grant で、管理者のアカウントを作る', async () => {
-		const status = await grantPage.request.get('/api/commissioning/status', {
+	test('1. ローカル管理の grant で、管理者のアカウントを作る', async () => {
+		const status = await grantPage.request.get('/api/local-admin/status', {
 			headers: CSRF_HEADERS
 		});
 		expect(((await status.json()) as { lockedDown?: boolean }).lockedDown).toBe(false);
@@ -64,7 +64,7 @@ test.describe
 		await expect(grantPage.getByText('作成しました')).toBeVisible();
 	});
 
-	test('2. 試運転中はアカウントの admin にもロックダウンの欄が見え、実行するとそのアカウントのまま続く', async () => {
+	test('2. ローカル管理中はアカウントの admin にもロックダウンの欄が見え、実行するとそのアカウントのまま続く', async () => {
 		await accountPage.goto('/login');
 		await accountPage.getByLabel('ユーザー名').fill(USERNAME);
 		await accountPage.getByLabel('パスワード').fill(PASSWORD);
@@ -72,11 +72,11 @@ test.describe
 		await expect(accountPage).not.toHaveURL(/\/login$/);
 
 		// アカウントのセッション（`kind: 'account'`）で設定へ。セキュリティカテゴリは
-		// サーバーが試運転中なので出る。
+		// サーバーがローカル管理中なので出る。
 		await accountPage.goto('/settings/security');
 		await expect(accountPage).toHaveURL(/\/settings\/security$/);
 		await expect(
-			accountPage.getByRole('heading', { level: 2, name: '試運転モードのロックダウン' })
+			accountPage.getByRole('heading', { level: 2, name: 'ローカル管理モードのロックダウン' })
 		).toBeVisible();
 		await expect(accountPage.getByRole('link', { name: 'セキュリティ' })).toBeVisible();
 		const identity = await accountPage.evaluate(async () => {
@@ -100,12 +100,12 @@ test.describe
 		await expect(accountPage).toHaveURL(/\/settings\/appearance$/);
 		await expect(accountPage.getByRole('link', { name: 'セキュリティ' })).toHaveCount(0);
 
-		const after = await accountPage.request.get('/api/commissioning/status', {
+		const after = await accountPage.request.get('/api/local-admin/status', {
 			headers: CSRF_HEADERS
 		});
 		expect(((await after.json()) as { lockedDown?: boolean }).lockedDown).toBe(true);
 
-		// アカウントのトークンは生きている（ロックダウンが失効させるのは試運転の grant だけ）。
+		// アカウントのトークンは生きている（ロックダウンが失効させるのはローカル管理の grant だけ）。
 		await accountPage.goto('/users');
 		await expect(accountPage).toHaveURL(/\/users$/);
 		await expect(

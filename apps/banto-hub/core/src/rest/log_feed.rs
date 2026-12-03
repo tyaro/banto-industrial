@@ -360,7 +360,7 @@ pub(super) struct WriteLogEntry {
     actor_username: Option<String>,
     /// 操作者の `users.id`。
     actor_id: Option<i64>,
-    /// 認証の方式（`account`・`grant:commissioning`）。
+    /// 認証の方式（`account`・`grant:localAdmin`）。
     actor_kind: Option<String>,
 }
 

@@ -168,7 +168,7 @@ async fn run() {
         username: "admin".to_string(),
         id: Some(1),
         role: "admin".to_string(),
-        kind: "grant:commissioning".to_string(),
+        kind: "grant:localAdmin".to_string(),
     };
     // PR1b: 確認のモーダルが読む書き込み先の識別子。
     let view = admin_write_target(&deps, tag_row.id).await.unwrap();
@@ -213,7 +213,7 @@ async fn run() {
         api_key_id: None,
         actor_username: Some("admin".into()),
         actor_id: Some(1),
-        actor_kind: Some("grant:commissioning".into()),
+        actor_kind: Some("grant:localAdmin".into()),
         detail: detail.map(str::to_string),
     };
 

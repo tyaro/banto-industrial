@@ -15,7 +15,7 @@ use tokio::sync::broadcast as tokio_broadcast;
 // （`crate::users`・`crate::rest` の自前のルーター）ではどれも落ちる。
 
 /// 本番と同じ `user_auth_state` で組んだ router。アカウントは作らない
-/// （banto v8 では初回セットアップは無い）。試運転のまま（ロックダウンしない）。
+/// （banto v8 では初回セットアップは無い）。ローカル管理のまま（ロックダウンしない）。
 async fn banto_wiring_env() -> (Router, sqlx::SqlitePool, UsersService, tempfile::TempDir) {
     let pool = migrate_memory().await.expect("migrate_memory");
     let (tx, _rx) = tokio_broadcast::channel(16);
@@ -40,13 +40,13 @@ async fn banto_wiring_env() -> (Router, sqlx::SqlitePool, UsersService, tempfile
         tx.clone(),
     );
     let grpc_server = Arc::new(crate::grpc::GrpcServer::new(grpc_service));
-    let commissioning = CommissioningService::load(
+    let local_admin = LocalAdminService::load(
         SettingsService::new(Db::Sqlite(pool.clone())),
         users.clone(),
         auth.clone(),
     )
     .await
-    .expect("CommissioningService::load");
+    .expect("LocalAdminService::load");
     let router = api_router(
         users.clone(),
         audit,
@@ -56,7 +56,7 @@ async fn banto_wiring_env() -> (Router, sqlx::SqlitePool, UsersService, tempfile
         api_keys,
         manager,
         auth,
-        commissioning,
+        local_admin,
         tx,
         write_control,
         write_audit,

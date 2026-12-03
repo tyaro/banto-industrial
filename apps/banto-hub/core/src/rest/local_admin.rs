@@ -1,5 +1,5 @@
-//! 試運転モード/ロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
-//! `GET /api/commissioning/status` と `POST /api/commissioning/lock-down`。
+//! ローカル管理モード/ロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
+//! `GET /api/local-admin/status` と `POST /api/local-admin/lock-down`。
 //!
 //! `rest.rs` から中身を変えずに移したもの（docs/hub/driver/banto-hub-driver-refactor-plan.md §8.1、
 //! P0-1 の手順 8）。認証・ガード・監査の補助は親の `rest.rs` にあり、`use super::{...}` で
@@ -7,13 +7,13 @@
 
 use super::{
     get, json, middleware, post, record_write, require_session, require_session_role, ApiError,
-    AuditActor, AuditLogService, AuthGate, AuthState, CommissioningService, Extension, Json,
+    AuditActor, AuditLogService, AuthGate, AuthState, Extension, Json, LocalAdminService,
     OperationKind, Role, Router, SessionRoleGuard, State,
 };
 
-// --- 試運転モード/ロックダウン (設計 §5.6・2026-08-30 オーナー決定) --------
+// --- ローカル管理モード/ロックダウン (設計 §5.6・2026-08-30 オーナー決定) --------
 //
-// `GET /api/commissioning/status`: 現在ロックダウン済みかどうか。試運転
+// `GET /api/local-admin/status`: 現在ロックダウン済みかどうか。ローカル管理
 // モード中は管理 UI がまだログインできない（ログインという概念自体が
 // バイパスされている）ため、**この読み取りだけは`require_session`
 // の対象外にして常に未認証で叩けるようにする** - 実装指示「未認証でも
@@ -21,67 +21,67 @@ use super::{
 // 記録しない（`crate::audit`のモジュール doc「read routes are never
 // audited」と同じ規約）。
 //
-// `POST /api/commissioning/lock-down`: 試運転モード → ロックダウン済みへの
-// 唯一の正方向遷移（`CommissioningService::lock_down`）。他の admin
+// `POST /api/local-admin/lock-down`: ローカル管理モード → ロックダウン済みへの
+// 唯一の正方向遷移（`LocalAdminService::lock_down`）。他の admin
 // エンドポイントと同じ`SessionRoleGuard`（admin ちょうど）+
-// `require_session`を掛ける - 試運転モード中はその
+// `require_session`を掛ける - ローカル管理モード中はその
 // ガード自体が素通しになるので実質誰でも叩けるが、ロックダウン済みに
 // なった後は admin セッションが無いと叩けなくなる（＝ロックダウン後に
 // 再度ロックダウンし直すことはできるが admin 権限が要る、という自然な
 // 挙動）。
 //
-// 試運転モードへ戻す REST エンドポイントは意図的に存在しない
-// （`crate::commissioning`のモジュール doc「REST では絶対に公開しない
+// ローカル管理モードへ戻す REST エンドポイントは意図的に存在しない
+// （`crate::local_admin`のモジュール doc「REST では絶対に公開しない
 // こと」参照 - 設計 §5.6「UI・REST からは解除できない」・
 // `banto-hub-elev.exe`経由限定）。
 
 #[derive(Clone)]
-struct CommissioningAdminState {
-    commissioning: CommissioningService,
+struct LocalAdminAdminState {
+    local_admin: LocalAdminService,
     audit: AuditLogService,
 }
 
-async fn commissioning_status(
-    State(state): State<CommissioningAdminState>,
-) -> Json<crate::commissioning::CommissioningStatus> {
-    Json(crate::commissioning::CommissioningStatus {
-        locked_down: state.commissioning.is_locked_down(),
+async fn local_admin_status(
+    State(state): State<LocalAdminAdminState>,
+) -> Json<crate::local_admin::LocalAdminStatus> {
+    Json(crate::local_admin::LocalAdminStatus {
+        locked_down: state.local_admin.is_locked_down(),
     })
 }
 
-/// `POST /api/commissioning/lock-down`。`CommissioningService::lock_down` が
-/// 「フラグの保存 → 同じ関数内で試運転 grant の失効」を行う（ADR-0017 §5）。
-/// 呼び出し元の actor は**ロックダウンの前に**確定する: 試運転の grant
+/// `POST /api/local-admin/lock-down`。`LocalAdminService::lock_down` が
+/// 「フラグの保存 → 同じ関数内でローカル管理 grant の失効」を行う（ADR-0017 §5）。
+/// 呼び出し元の actor は**ロックダウンの前に**確定する: ローカル管理の grant
 /// セッションからの操作なら、ロックダウンの中で自分のトークンも失効するので、
 /// 後から引くと `None` になる（banto v8 ではゲートが認可の時点で作った写し
 /// `Extension<AuditActor>` を使うので、失効の後でも残る）。監査の detail には失効させた
 /// 件数を `revokedGrants` として残す（発行は監査しないので、閉じた側に件数を残す）。
-async fn commissioning_lock_down(
-    State(state): State<CommissioningAdminState>,
+async fn local_admin_lock_down(
+    State(state): State<LocalAdminAdminState>,
     Extension(actor): Extension<AuditActor>,
-) -> Result<Json<crate::commissioning::CommissioningStatus>, ApiError> {
-    let revoked = state.commissioning.lock_down().await?;
+) -> Result<Json<crate::local_admin::LocalAdminStatus>, ApiError> {
+    let revoked = state.local_admin.lock_down().await?;
     record_write(
         &state.audit,
         &actor,
         "lock_down",
-        "commissioning",
+        "local_admin",
         Some("1"),
         Some(json!({ "revokedGrants": revoked })),
     )
     .await;
-    Ok(Json(crate::commissioning::CommissioningStatus {
+    Ok(Json(crate::local_admin::LocalAdminStatus {
         locked_down: true,
     }))
 }
 
-pub(super) fn commissioning_router(
-    commissioning: CommissioningService,
+pub(super) fn local_admin_router(
+    local_admin: LocalAdminService,
     audit: AuditLogService,
     auth: AuthState,
 ) -> Router {
-    let state = CommissioningAdminState {
-        commissioning: commissioning.clone(),
+    let state = LocalAdminAdminState {
+        local_admin: local_admin.clone(),
         audit: audit.clone(),
     };
 
@@ -94,20 +94,17 @@ pub(super) fn commissioning_router(
     // /api/auth/status`等と同じく問題ない - このファイル冒頭の
     // 「二系統に分かれたルーター」節参照）。
     let status_route = Router::new()
-        .route("/api/commissioning/status", get(commissioning_status))
+        .route("/api/local-admin/status", get(local_admin_status))
         .with_state(state.clone());
 
     let lock_down_route = Router::new()
-        .route(
-            "/api/commissioning/lock-down",
-            post(commissioning_lock_down),
-        )
+        .route("/api/local-admin/lock-down", post(local_admin_lock_down))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             SessionRoleGuard {
                 auth: auth.clone(),
                 min: Role::Admin,
-                resource: "commissioning",
+                resource: "local_admin",
                 audit,
             },
             require_session_role,

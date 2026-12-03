@@ -2,7 +2,7 @@
  * `streamClose.ts` のユニットテスト（#441）。
  *
  * 守りたいこと: close `1008` は再接続しない（`session_revoked` は
- * ログイン状態の確認、それ以外は理由の表示。banto v3.0.0 で `commissioning_ended` は
+ * ログイン状態の確認、それ以外は理由の表示。banto v3.0.0 で `local_admin_ended` は
  * 無くなり、来ても未知の理由文として表示する）。
  * `1008` 以外は理由文が何であっても従来どおり再接続する。
  * #445: 再接続が続けて失敗したときの確認（いつ確かめるか・結果の扱い）。
@@ -28,7 +28,7 @@ describe('classifyStreamClose', () => {
 	const cases: Array<[number, string, StreamCloseAction['kind'], string?]> = [
 		// [close コード, 理由文, 扱い, halt のときの理由文]
 		[1008, 'session_revoked', 'recheckSession'],
-		[1008, 'commissioning_ended', 'halt', 'commissioning_ended'],
+		[1008, 'local_admin_ended', 'halt', 'local_admin_ended'],
 		[1008, 'api_key_revoked', 'halt', 'api_key_revoked'],
 		[1008, 'api_key_expired', 'halt', 'api_key_expired'],
 		[1008, 'api_key_tripped', 'halt', 'api_key_tripped'],
@@ -168,8 +168,8 @@ describe('sessionProbeResultOf（controller の確定の結果 → 3 値。設�
 			'session'
 		],
 		[
-			'confirmed / active（試運転の grant のセッション）',
-			{ outcome: 'confirmed', snapshot: snapshot('active', 'commissioning'), ticket },
+			'confirmed / active（ローカル管理の grant のセッション）',
+			{ outcome: 'confirmed', snapshot: snapshot('active', 'localAdmin'), ticket },
 			'session'
 		],
 		['confirmed / none', { outcome: 'confirmed', snapshot: snapshot('none'), ticket }, 'login'],

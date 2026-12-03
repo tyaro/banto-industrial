@@ -6,8 +6,8 @@
 //! automates exactly that, and nothing more:
 //!
 //! ```text
-//! GET /api/commissioning/status          -> still in commissioning?
-//!   yes -> POST /api/auth/grant/commissioning     -> admin grant bearer (loopback only)
+//! GET /api/local-admin/status          -> still in local_admin?
+//!   yes -> POST /api/auth/grant/localAdmin     -> admin grant bearer (loopback only)
 //!          POST /api/api-keys  (scopes: ["read"], under the grant) -> plaintext key, once
 //!          POST /api/auth/logout (the grant)       -> the grant is dropped
 //!          KeyStore::set                           -> OS keyring
@@ -17,10 +17,10 @@
 //!
 //! Every endpoint above is banto-hub's own, with exactly these semantics
 //! (pinned by `apps/banto-hub/core/tests/client_bootstrap.rs`): the
-//! commissioning status route is deliberately unauthenticated; since banto
+//! local_admin status route is deliberately unauthenticated; since banto
 //! v3.0.0 (ADR-0017, 2026-10-04) the admin router no longer bypasses bearer
-//! auth while commissioning is open - instead the Hub hands a **loopback**
-//! caller the commissioning grant (a short-lived bearer of the synthetic
+//! auth while local_admin is open - instead the Hub hands a **loopback**
+//! caller the local_admin grant (a short-lived bearer of the synthetic
 //! `admin` identity), which this crate takes for the issue and logs out right
 //! after; `GET /api/v1/tags` answers `200 {"tags": []}` on a Hub with no tags
 //! yet.
@@ -70,7 +70,7 @@
 //! network call: a pin with an `http` endpoint, and an `https` endpoint
 //! without a pin, are both [`ErrorKind::InvalidEndpoint`]. Nothing falls back
 //! from https to http or from pinned to unpinned, so a process that took the
-//! Hub's loopback port while it was stopped never sees the commissioning
+//! Hub's loopback port while it was stopped never sees the local_admin
 //! request or an API key; a pin mismatch is [`UnreachableCause::Transport`].
 //!
 //! Where the pin comes from is the app's call, made **per endpoint and per
@@ -87,9 +87,9 @@
 //!
 //! # 同一 PC 限定
 //!
-//! banto-hub refuses to start on a non-loopback bind while commissioning is
-//! open (`enforce_loopback_when_commissioning`, tag-server-design.md §5.6),
-//! and the commissioning grant is issued only to a loopback peer
+//! banto-hub refuses to start on a non-loopback bind while local_admin is
+//! open (`enforce_loopback_when_local_admin`, tag-server-design.md §5.6),
+//! and the local_admin grant is issued only to a loopback peer
 //! (`require_loopback_peer`, ADR-0017). Self-issuing is therefore limited to
 //! an app running on the same machine as the Hub - a third party on the LAN
 //! cannot reach the open window at all. An app on another machine uses

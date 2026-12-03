@@ -70,7 +70,7 @@
 //!
 //! ## 発行したAPIキーの後始末（2026-09-17 Copilotレビュー対応）
 //!
-//! `MemoryKeyStore` は実行のたびに空から始まるので、試運転中の Hub に
+//! `MemoryKeyStore` は実行のたびに空から始まるので、ローカル管理中の Hub に
 //! 対して実行するたびに**新しい `read` キーが Hub 側に発行される**。
 //! [`Bootstrapper::disconnect`](banto_hub_bootstrap::Bootstrapper::disconnect)
 //! はローカルの設定を消すだけで Hub 側のキーは失効させない契約
@@ -978,10 +978,10 @@ fn classify_revoke_response(status: reqwest::StatusCode) -> Result<(), String> {
         // （2026-09-18 Copilotレビュー指摘）。この example は資格情報を
         // 扱わない方針（管理者トークンを受け取る環境変数・引数は作らない）
         // なので、代替経路は提供せず理由を名指しして手動対処を案内する
-        // だけにする。自己発行キーの発行そのものが試運転モード限定
+        // だけにする。自己発行キーの発行そのものがローカル管理モード限定
         // （banto-hub-bootstrapのdoc参照）なのと同じ制約。
         Err(format!(
-            "HTTPステータス={status}(認証/権限エラー)。Hubがロックダウン済みのため自動失効できません - この失効APIは試運転モード中のみ動作します。ロックダウン済みのHubで失効させるにはHubの管理画面か管理者のBearerトークンが必要です(このハーネスは資格情報を扱いません)。"
+            "HTTPステータス={status}(認証/権限エラー)。Hubがロックダウン済みのため自動失効できません - この失効APIはローカル管理モード中のみ動作します。ロックダウン済みのHubで失効させるにはHubの管理画面か管理者のBearerトークンが必要です(このハーネスは資格情報を扱いません)。"
         ))
     } else {
         Err(format!("HTTPステータス={status}"))
@@ -1004,7 +1004,7 @@ async fn revoke_api_key(hub_url: &str, key_id: i64) -> Result<(), String> {
 /// リクエスト形だが、そちらは `pub(crate)` でこの crate の外から呼べない
 /// ため、`crates/banto-tagclient/examples/real_hub_smoke.rs` の
 /// `set_write_control` と同じ作法（直接 reqwest で管理 REST を叩く）で
-/// ここに複製する。試運転中の Hub は認証不要で、CSRFマーカー
+/// ここに複製する。ローカル管理中の Hub は認証不要で、CSRFマーカー
 /// `X-Banto-Client: banto`（資格情報ではない）だけで通る
 /// （`admin.rs` のモジュール doc 参照）。
 ///
@@ -1696,13 +1696,13 @@ async fn main() {
                     "  このキーはHubに残ります(disconnectはHub側を失効させない契約)。不要なら失効させてください:"
                 );
                 println!("    {hint}");
-                // この形（X-Banto-Clientのみ）で失効できるのは試運転
+                // この形（X-Banto-Clientのみ）で失効できるのはローカル管理
                 // モード中だけ - ロックダウン済みのHubではHubの管理画面か
                 // 管理者のBearerトークンが必要（このハーネスは資格情報を
                 // 扱わないため、その入力は作らない）（2026-09-18
                 // Copilotレビュー指摘）。
                 println!(
-                    "  (上記のcurlで失効できるのは試運転モード中のみです。ロックダウン済みのHubではHubの管理画面か管理者のBearerトークンで失効させてください)"
+                    "  (上記のcurlで失効できるのはローカル管理モード中のみです。ロックダウン済みのHubではHubの管理画面か管理者のBearerトークンで失効させてください)"
                 );
                 if auto_revoke {
                     println!("  CG_SMOKE_REVOKE=1: 上記のキーを失効させます...");

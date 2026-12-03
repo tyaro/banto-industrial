@@ -19,7 +19,7 @@
 //! する固定の11種類のみ（`setup-operators`/`grant-service-acl`/
 //! `grant-profile-acl`/`service-install`/`service-uninstall`/
 //! `autostart-enable`/`autostart-disable`/`reset-password`/
-//! `revert-to-commissioning`/`prepare-sink-config`（#630 PR-2、引数なし）/
+//! `revert-to-local-admin`/`prepare-sink-config`（#630 PR-2、引数なし）/
 //! `prepare-hub-tls`（#644 PR1a、無しか`--renew`だけ））- フリーフォームなコマンド文字列は
 //! 一切受け付けない（昇格プロセスへ任意コマンドを渡させないための
 //! セキュリティ境界）。`setup-operators`は追加ユーザー名を1個まで、
@@ -28,7 +28,7 @@
 //! follow-up」節参照。`apps/banto-hub-sink`が`grant-service-acl
 //! BantoHubSink`として呼ぶ）、`grant-profile-acl`は`[username] [profile-id]`
 //! を2個まで、`reset-password`は`<username> [profile-id]`を1〜2個
-//! （`username`は省略不可）、`revert-to-commissioning`は`[profile-id]`を
+//! （`username`は省略不可）、`revert-to-local-admin`は`[profile-id]`を
 //! 1個まで、それぞれ引数として受け付ける（省略時は現在の対話ユーザー／
 //! 既定 profile - `service_elevated`のモジュール doc参照）。
 //! **`reset-password`の新パスワード自体は引数に含めない** - プロセス
@@ -109,7 +109,7 @@ fn print_usage() {
         "banto-hub-elev:   例: banto-hub-elev.exe reset-password <ユーザー名> [profile-id]（新パスワードは実行後に標準入力から入力、profile-id省略時は既定 profile）"
     );
     eprintln!(
-        "banto-hub-elev:   例: banto-hub-elev.exe revert-to-commissioning [profile-id]（ロックダウン済み→試運転モードへ復帰、profile-id省略時は既定 profile）"
+        "banto-hub-elev:   例: banto-hub-elev.exe revert-to-local-admin [profile-id]（ロックダウン済み→ローカル管理モードへ復帰、profile-id省略時は既定 profile）"
     );
     eprintln!(
         "banto-hub-elev:   例: banto-hub-elev.exe prepare-sink-config（banto-hub-sink の設定ファイルの置き場 %ProgramData%\\BantoHub\\sink\\ を整える。設定ファイルを編集した後にも実行）"

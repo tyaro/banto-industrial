@@ -2317,7 +2317,7 @@ pub fn api_router(
     // が `grants.publicViewer` で可否を返し、`POST
     // /api/auth/grant/publicViewer` が固定の `{id:"public",role:"viewer"}` の
     // セッションを発行する。読み書きの境界は各ルーターの RBAC（viewer）で、
-    // 発行はそれを緩めない。試運転モードは ChronoGazer に無いので登録しない。
+    // 発行はそれを緩めない。ローカル管理モードは ChronoGazer に無いので登録しない。
     let mut grants = GrantRegistry::new();
     grants
         .register(GrantSpec::public_viewer(settings.clone()))
@@ -7102,7 +7102,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let response = router
             .clone()
-            .oneshot(post_json("/api/auth/grant/commissioning", json!({})))
+            .oneshot(post_json("/api/auth/grant/localAdmin", json!({})))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);

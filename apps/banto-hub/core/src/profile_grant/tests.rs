@@ -1129,7 +1129,7 @@ fn user_argument_forms() {
     assert_eq!(pre.root, custom);
 }
 
-// --- reset-password・revert-to-commissioning の対象 ----------------------------------
+// --- reset-password・revert-to-local-admin の対象 ----------------------------------
 
 #[test]
 fn target_profile_uses_the_machine_root_and_the_strict_id() {
@@ -1312,7 +1312,7 @@ fn foreign_owner_guidance_depends_on_the_level() {
     }
 }
 
-// --- B-5: reset-password・revert-to-commissioning の対象 ------------------------------
+// --- B-5: reset-password・revert-to-local-admin の対象 ------------------------------
 
 fn config() -> PathBuf {
     profile().join("config")
@@ -1372,7 +1372,7 @@ fn open_target_profile_pins_every_level_and_holds_until_dropped() {
     );
 }
 
-/// #661 661-3: `reset-password`・`revert-to-commissioning`は、profile が使用中（Hub の
+/// #661 661-3: `reset-password`・`revert-to-local-admin`は、profile が使用中（Hub の
 /// サービスかアプリが mutex を持っている）なら何も開かずに断る（稼働中の DB を開かない）。
 /// 確かめられないときも開かずに断る。
 #[test]

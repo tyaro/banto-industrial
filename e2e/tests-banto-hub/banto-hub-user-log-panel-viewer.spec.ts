@@ -4,7 +4,7 @@
  * 管理者でない利用者（閲覧者）には、口（`GET /api/log-feed`）が接続の行しか返さない
  * （サーバーが絞る。画面で隠すのではない）。画面は届いた種類に合わせてトグルを出すので、
  * 操作・書き込みのトグルも行も出ない。同じサーバーの管理者には操作の監査の行が出る
- * （比べるため）。試運転中は閲覧者でも権限の差が出ないので、ロックダウン済みで見る
+ * （比べるため）。ローカル管理中は閲覧者でも権限の差が出ないので、ロックダウン済みで見る
  * （`banto-hub-user-session-ended.spec.ts` と同じ手順。lock_down() は冪等）。
  */
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
@@ -40,7 +40,7 @@ test.describe
 		adminPage = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
 		await adminPage.goto('/login');
 		let token = await fetchAuthToken(adminPage.request);
-		const lockDownRes = await adminPage.request.post('/api/commissioning/lock-down', {
+		const lockDownRes = await adminPage.request.post('/api/local-admin/lock-down', {
 			headers: { ...CSRF_HEADERS, Authorization: `Bearer ${token}` }
 		});
 		expect(lockDownRes.ok(), await lockDownRes.text()).toBe(true);

@@ -1,18 +1,18 @@
 <script lang="ts">
 	/**
-	 * セキュリティカテゴリ（試運転モードのロックダウン、設計 §5.6・
+	 * セキュリティカテゴリ（ローカル管理モードのロックダウン、設計 §5.6・
 	 * 2026-08-30 オーナー決定）（#359 段階1）。元 `+page.svelte` の該当
 	 * セクションから markup・state・関数を無改変で移した。
 	 *
-	 * 表示条件は **サーバーが試運転モード（未ロックダウン）か**
-	 * （`commissioningState.serverCommissioning`）の1つ（ロックダウン済みなら
+	 * 表示条件は **サーバーがローカル管理モード（未ロックダウン）か**
+	 * （`localAdminState.serverLocalAdmin`）の1つ（ロックダウン済みなら
 	 * false なのでセクションごと非表示になる - 実装指示「ロックダウン済みのときは
 	 * この操作を表示しないこと」）。セッションの種別では決めない: アカウントで
 	 * ログインしたままでもロックダウンできる（操作の権限は admin、アカウントでも
-	 * 試運転の grant でも可。2026-10-04 オーナー指示）。
+	 * ローカル管理の grant でも可。2026-10-04 オーナー指示）。
 	 *
 	 * admin アカウントが1件も無いとサーバーが拒否する（詰み防止、
-	 * `apps/banto-hub/core/src/commissioning.rs` の `no_admin_account_error`）。
+	 * `apps/banto-hub/core/src/local_admin.rs` の `no_admin_account_error`）。
 	 * 実行してから失敗を見せるより「そもそも押せない」方が親切なので、
 	 * `listUsers()`（既存の管理 API、バックエンド変更なしで流用できる）で
 	 * 事前に admin の有無を確認し、無ければボタンを無効化して理由を出す。
@@ -24,9 +24,9 @@
 	import { goto, refreshAll } from '$app/navigation';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { resolveAppPath } from '#lib/navigation.js';
-	import { commissioningState } from '#lib/banto/commissioningState.svelte.js';
-	import { lockDown } from '#lib/banto/commissioning.js';
-	import { lockDownAndLeave } from '#lib/banto/commissioningLockDown.js';
+	import { localAdminState } from '#lib/banto/localAdminState.svelte.js';
+	import { lockDown } from '#lib/banto/localAdmin.js';
+	import { lockDownAndLeave } from '#lib/banto/localAdminLockDown.js';
 	import { listUsers } from '#lib/banto/usersAdmin.js';
 	import { errorMessage } from './shared';
 
@@ -42,7 +42,7 @@
 	let lockDownError: string | null = $state(null);
 
 	$effect(() => {
-		if (!commissioningState.serverCommissioning) return;
+		if (!localAdminState.serverLocalAdmin) return;
 		let cancelled = false;
 		(async () => {
 			try {
@@ -71,7 +71,7 @@
 		if (
 			!window.confirm(
 				'ロックダウンを実行すると元に戻せません。' +
-					'以後、管理操作にはログインが必須になります（試運転モードへは UI から戻せません）。' +
+					'以後、管理操作にはログインが必須になります（ローカル管理モードへは UI から戻せません）。' +
 					'実行しますか？'
 			)
 		) {
@@ -84,9 +84,9 @@
 			// ロックダウン後は以後の全リクエストで認証が必須になる - この画面に
 			// 留まらせると後続の管理 API 呼び出しが軒並み 401 になって壊れて
 			// 見えるため、ログイン画面へ誘導する（実装指示のとおり）。
-			// banto v3.0.0（ADR-0017）: 試運転の grant のセッションなら、ロックダウンの
+			// banto v3.0.0（ADR-0017）: ローカル管理の grant のセッションなら、ロックダウンの
 			// 保存の直後にサーバーがそのトークンを全部失効させるので、確認 → 確定した
-			// `none` なら /login、の順序は `commissioningLockDown.ts` の doc。アカウントで
+			// `none` なら /login、の順序は `localAdminLockDown.ts` の doc。アカウントで
 			// ログインしたままなら本人のトークンは有効なままで 'stayed'。
 			const outcome = await lockDownAndLeave({
 				lockDown,
@@ -100,7 +100,7 @@
 				// 設定グループの load を走らせ直し、`guardCategory` が先頭の可視
 				// カテゴリへ送る。
 				toastStore.push('success', 'ロックダウンしました。ログイン中のアカウントで続けます。');
-				commissioningState.markLockedDown();
+				localAdminState.markLockedDown();
 				await refreshAll();
 			} else {
 				toastStore.push(
@@ -116,15 +116,15 @@
 	}
 </script>
 
-{#if commissioningState.serverCommissioning}
-	<section class="commissioning">
-		<h2>試運転モードのロックダウン</h2>
+{#if localAdminState.serverLocalAdmin}
+	<section class="local-admin">
+		<h2>ローカル管理モードのロックダウン</h2>
 		<p class="note">
-			現在この環境は試運転モードです。この PC からは試運転の
-			grant（ログイン不要の管理者相当のセッション）で管理操作ができる状態のため、現場での試運転が
+			現在この環境はローカル管理モードです。この PC からはローカル管理の
+			grant（ログイン不要の管理者相当のセッション）で管理操作ができる状態のため、現場でのローカル管理が
 			終わったら運用開始前に必ずロックダウンしてください。<strong>
 				ロックダウンは元に戻せません
-			</strong>（UI からは試運転モードへ戻せません）。
+			</strong>（UI からはローカル管理モードへ戻せません）。
 		</p>
 
 		{#if hasAdminAccount === false}
@@ -150,7 +150,7 @@
 {/if}
 
 <style>
-	section.commissioning {
+	section.local-admin {
 		border-color: var(--banto-warning, #8a5a00);
 	}
 </style>

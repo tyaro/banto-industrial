@@ -1,8 +1,8 @@
 /**
- * `commissioning.ts` のユニットテスト。
+ * `localAdmin.ts` のユニットテスト。
  *
  * **vitest 制約の回避について**（`tagRegistryAdmin.test.ts` の doc comment
- * 参照）: `commissioning.ts` は `@banto/admin-core`（Svelte 5 rune を使う
+ * 参照）: `localAdmin.ts` は `@banto/admin-core`（Svelte 5 rune を使う
  * `.svelte.ts` を推移的に import する）と `./setup`（`$lib/toast.svelte` を
  * import する）をトップレベルで import しており、そのままではこのリポジトリ
  * の最小 vitest 構成では読み込めない。値としての利用箇所は
@@ -32,12 +32,12 @@ vi.mock('./setup', () => ({
 }));
 
 import {
-	COMMISSIONING_KIND,
-	fetchCommissioningStatusOrNull,
-	getCommissioningStatus,
+	LOCAL_ADMIN_KIND,
+	fetchLocalAdminStatusOrNull,
+	getLocalAdminStatus,
 	lockDown,
-	isCommissioningSession
-} from './commissioning';
+	isLocalAdminSession
+} from './localAdmin';
 
 function mockFetchOnce(response: { status: number; ok: boolean; body: unknown }): void {
 	vi.stubGlobal(
@@ -55,51 +55,51 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-describe('getCommissioningStatus / fetchCommissioningStatusOrNull', () => {
-	it('200 で CommissioningStatus をそのまま resolve する', async () => {
+describe('getLocalAdminStatus / fetchLocalAdminStatusOrNull', () => {
+	it('200 で LocalAdminStatus をそのまま resolve する', async () => {
 		mockFetchOnce({ status: 200, ok: true, body: { lockedDown: false } });
-		const result = await getCommissioningStatus();
+		const result = await getLocalAdminStatus();
 		expect(result).toEqual({ lockedDown: false });
 
 		const mockedFetch = fetch as unknown as ReturnType<typeof vi.fn>;
 		const [url, init] = mockedFetch.mock.calls[0] as [string, RequestInit];
-		expect(url).toBe('/api/commissioning/status');
+		expect(url).toBe('/api/local-admin/status');
 		expect(init.method).toBe('GET');
 		expect((init.headers as Record<string, string>)['X-Banto-Client']).toBe('banto');
 	});
 
-	it('fetch が例外を投げても fetchCommissioningStatusOrNull は throw せず null を返す', async () => {
+	it('fetch が例外を投げても fetchLocalAdminStatusOrNull は throw せず null を返す', async () => {
 		vi.stubGlobal(
 			'fetch',
 			vi.fn(async () => {
 				throw new Error('network down');
 			})
 		);
-		const result = await fetchCommissioningStatusOrNull();
+		const result = await fetchLocalAdminStatusOrNull();
 		expect(result).toBeNull();
 	});
 
-	it('非2xx応答でも fetchCommissioningStatusOrNull は throw せず null を返す（安全側）', async () => {
+	it('非2xx応答でも fetchLocalAdminStatusOrNull は throw せず null を返す（安全側）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: { kind: 'other', message: 'boom' } });
-		const result = await fetchCommissioningStatusOrNull();
+		const result = await fetchLocalAdminStatusOrNull();
 		expect(result).toBeNull();
 	});
 
-	it('getCommissioningStatus は非2xxで reject する（fetchCommissioningStatusOrNull との違い）', async () => {
+	it('getLocalAdminStatus は非2xxで reject する（fetchLocalAdminStatusOrNull との違い）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: { kind: 'other', message: 'boom' } });
-		await expect(getCommissioningStatus()).rejects.toThrow();
+		await expect(getLocalAdminStatus()).rejects.toThrow();
 	});
 });
 
 describe('lockDown', () => {
-	it('POST /api/commissioning/lock-down を叩き応答をそのまま resolve する', async () => {
+	it('POST /api/local-admin/lock-down を叩き応答をそのまま resolve する', async () => {
 		mockFetchOnce({ status: 200, ok: true, body: { lockedDown: true } });
 		const result = await lockDown();
 		expect(result).toEqual({ lockedDown: true });
 
 		const mockedFetch = fetch as unknown as ReturnType<typeof vi.fn>;
 		const [url, init] = mockedFetch.mock.calls[0] as [string, RequestInit];
-		expect(url).toBe('/api/commissioning/lock-down');
+		expect(url).toBe('/api/local-admin/lock-down');
 		expect(init.method).toBe('POST');
 	});
 
@@ -117,19 +117,19 @@ describe('lockDown', () => {
 	});
 });
 
-describe('isCommissioningSession', () => {
-	const identity = { id: 'commissioning', name: '試運転モード', role: 'admin' };
-	it('active かつ kind が commissioning のときだけ true', () => {
+describe('isLocalAdminSession', () => {
+	const identity = { id: 'localAdmin', name: 'ローカル管理モード', role: 'admin' };
+	it('active かつ kind が localAdmin のときだけ true', () => {
 		expect(
-			isCommissioningSession({
+			isLocalAdminSession({
 				status: 'active',
-				kind: COMMISSIONING_KIND,
+				kind: LOCAL_ADMIN_KIND,
 				identity
 			} as never)
 		).toBe(true);
-		expect(isCommissioningSession({ status: 'active', kind: 'account', identity } as never)).toBe(
+		expect(isLocalAdminSession({ status: 'active', kind: 'account', identity } as never)).toBe(
 			false
 		);
-		expect(isCommissioningSession({ status: 'none', kind: null } as never)).toBe(false);
+		expect(isLocalAdminSession({ status: 'none', kind: null } as never)).toBe(false);
 	});
 });

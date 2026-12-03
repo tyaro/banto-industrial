@@ -347,8 +347,8 @@ impl Fixture {
         self.program_binding("127.0.0.1")
     }
 
-    /// `bind` で待ち受ける Hub の本体（`0.0.0.0` なら、試運転モードのままの新しい設定 DB を
-    /// 開いた後に `UnsafeCommissioningBind` で起動が失敗する）。
+    /// `bind` で待ち受ける Hub の本体（`0.0.0.0` なら、ローカル管理モードのままの新しい設定 DB を
+    /// 開いた後に `UnsafeLocalAdminBind` で起動が失敗する）。
     fn program_binding(&self, bind: &str) -> HubProgram {
         let bind = bind.to_string();
         let paths = self.paths.clone();
@@ -913,7 +913,7 @@ fn describe_start_failure_reports_profile_lock_with_unknown_owner() {
 
 #[test]
 fn describe_start_failure_reports_generic_code_for_other_start_errors() {
-    let err = HubStartError::UnsafeCommissioningBind("test diagnostic message".to_string());
+    let err = HubStartError::UnsafeLocalAdminBind("test diagnostic message".to_string());
 
     let (exit_code, message) = describe_start_failure(&err);
 

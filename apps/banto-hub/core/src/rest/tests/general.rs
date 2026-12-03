@@ -989,7 +989,7 @@ pub(super) fn modbus_flat_input(name: &str, port: i64) -> banto_tags::PlcConnect
 /// ONE function every registry-mutation handler and
 /// `execute_pending_apply` funnel through, this fn's own doc comment)
 /// directly while the controller is `Running`, without going through a
-/// router whose `registry_change_should_queue` policy (試運転か
+/// router whose `registry_change_should_queue` policy (ローカル管理か
 /// ロックダウン済みか) would decide for them. What these tests pin down
 /// is the layer underneath that policy:
 /// `CollectionController::commit_catalog_and_apply_live` must sync

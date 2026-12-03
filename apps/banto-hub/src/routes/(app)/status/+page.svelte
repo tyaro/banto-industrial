@@ -4,7 +4,7 @@
 	 * `GET /api/status`（connections/revision/last_config_error/
 	 * サービス状態/CPU・メモリ）を3秒ポーリングで表示する（2026-08-31
 	 * オーナー決定「案A」で `/api/v1/status` から管理系エンドポイントへ
-	 * 切替 - 試運転モード中は `/api/v1/*` が 401 になるため、
+	 * 切替 - ローカル管理モード中は `/api/v1/*` が 401 になるため、
 	 * `hubStatus.ts`冒頭のdoc comment参照）。
 	 *
 	 * **T19 S3-b（UX-47、docs/hub/banto-hub-t19-design.md §3.9、2026-09-04）**:
@@ -33,19 +33,19 @@
 	 * 作成の経路は撤去していない -「ロックダウンしたい」「ユーザーを分けたい」
 	 * ときだけユーザー管理画面（`/users`、admin限定ナビ）から作る形にした
 	 * （ロックダウンには admin アカウントが必須 - 設定画面のロックダウン
-	 * セクション・`commissioning_lock_down_fails_without_any_admin_account`
+	 * セクション・`local_admin_lock_down_fails_without_any_admin_account`
 	 * 参照）。
 	 *
 	 * **2026-08-31 オーナー指摘（収集の開始/停止 UI の追加）**: 当時は
 	 * PLC接続/収集グループ/タグの登録・変更が configured revision を
 	 * 進めるだけで、動いている（あるいはまだ一度も開始していない）収集機
 	 * には反映されなかった。`POST /api/collection/start|stop` 自体は元々 API
-	 * にしか無く、UI から叩く導線が1つも無かった - 実機での試運転の最後の
+	 * にしか無く、UI から叩く導線が1つも無かった - 実機でのローカル管理の最後の
 	 * 一歩「PLC に接続開始し、タグにアクセスできているか確認する」を画面
 	 * から行えなかった。**#341（2026-09-14）でその前提は変わった**:
 	 * `rest.rs` の `commit_catalog_and_notify` は
 	 * `CollectionController::commit_catalog_and_apply_live` を通し、収集が
-	 * 稼働中なら**止めずに**実行構成まで反映する（試運転中は CRUD が
+	 * 稼働中なら**止めずに**実行構成まで反映する（ローカル管理中は CRUD が
 	 * そのまま、ロックダウン後は未適用キューの明示適用が契機）。したがって
 	 * このセクションの start/stop は「変更を反映させるための再起動」では
 	 * なく純粋な収集ライフサイクル操作である。「収集の開始・停止」セクション（`#collection-control`、
@@ -65,7 +65,7 @@
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import { sessionStore } from '#lib/session.svelte.js';
-	import { commissioningState } from '#lib/banto/commissioningState.svelte.js';
+	import { localAdminState } from '#lib/banto/localAdminState.svelte.js';
 	import { isAdmin } from '#lib/permissions.js';
 	import { getHubStatus, type StatusResponse } from '#lib/banto/hubStatus.js';
 	import { formatBytes, formatPercent } from '#lib/banto/systemInfoFormat.js';
@@ -110,10 +110,10 @@
 	} from '#lib/banto/sinkServiceShell.js';
 
 	const canManageWriteControl = $derived(isAdmin(sessionStore.role));
-	// 「試運転モード」の表示はサーバーの状態（`GET /api/commissioning/status`）から。
-	// このタブのセッションの種別（試運転の grant か、アカウントか）では決めない。
+	// 「ローカル管理モード」の表示はサーバーの状態（`GET /api/local-admin/status`）から。
+	// このタブのセッションの種別（ローカル管理の grant か、アカウントか）では決めない。
 	$effect(() => {
-		void commissioningState.refresh();
+		void localAdminState.refresh();
 	});
 	const localShell = isLocalShell();
 	const hubAdmin = $derived(isAdmin(sessionStore.role));
@@ -741,20 +741,21 @@
 				<dd>{status.revision}</dd>
 				<!--
 					T19 S1-d（UX-45、docs/hub/banto-hub-t19-design.md §3.6、2026-09-03）:
-					`CommissioningBanner.svelte` の常時表示（全画面共通の警告バナー）を
+					`LocalAdminBanner.svelte` の常時表示（全画面共通の警告バナー）を
 					やめた代わりに、事実として状態を確認できる場所をここに残す -
 					警告ではなく「サーバー状態」の一項目として並べる。安全性は
-					損なわれない: 試運転モード中は非 loopback バインドが構造的に
-					拒否される（`enforce_loopback_when_commissioning`）ため、外部
+					損なわれない: ローカル管理モード中は非 loopback バインドが構造的に
+					拒否される（`enforce_loopback_when_local_admin`）ため、外部
 					ネットワークへ露出することはない（設計 §3.6。banto v3.0.0 以降は
-					試運転中も bearer が必須で、grant は loopback の接続元にだけ出る）。
+					ローカル管理中も bearer が必須で、grant は loopback の接続元にだけ出る）。
 				-->
 				<dt>サーバーの管理アクセス</dt>
 				<dd>
-					{#if commissioningState.lockedDown === null}
+					{#if localAdminState.lockedDown === null}
 						確認中…
-					{:else if commissioningState.serverCommissioning}
-						試運転モード（未ロックダウン・この PC からは試運転の grant で管理操作が可能）
+					{:else if localAdminState.serverLocalAdmin}
+						ローカル管理モード（未ロックダウン・この PC からはローカル管理の grant
+						で管理操作が可能）
 					{:else}
 						ロックダウン済み（ログイン必須）
 					{/if}
@@ -763,13 +764,13 @@
 			<!--
 				#341（オーナー決定 2026-09-09 / 2026-09-14、docs/hub/tag-server-design.md
 				§4.3）: 構成変更（接続・グループ・タグ）がいつ実行構成へ届くかの契約を、
-				試運転モードの表示のすぐ近くに事実として置く。issue 本文は
-				`CommissioningBanner` に添えることを想定していたが、そのバナーは
+				ローカル管理モードの表示のすぐ近くに事実として置く。issue 本文は
+				`LocalAdminBanner` に添えることを想定していたが、そのバナーは
 				T19 S1-d（UX-45）で撤去済みなので、状態が読めるこの場所に置く。
 			-->
 			<p class="note" data-testid="registry-change-contract-note">
-				{#if commissioningState.serverCommissioning}
-					試運転中は構成変更（接続・グループ・タグ）が収集中でも即時反映されます。ロックダウン後は未適用の変更として保存され、明示的に適用するまで反映されません（適用時も収集は止まりません）。
+				{#if localAdminState.serverLocalAdmin}
+					ローカル管理中は構成変更（接続・グループ・タグ）が収集中でも即時反映されます。ロックダウン後は未適用の変更として保存され、明示的に適用するまで反映されません（適用時も収集は止まりません）。
 				{:else}
 					ロックダウン済みのため、収集中の構成変更（接続・グループ・タグ）は未適用の変更として保存され、下の「未適用の変更」から明示的に適用するまで反映されません（適用時も収集は止まりません）。
 				{/if}

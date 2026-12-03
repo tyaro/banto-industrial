@@ -5,7 +5,7 @@
  * 元 `+page.svelte` の単一 `<style>` ブロックから「複数 section で使われて
  * いるルール」だけをここに出した - 1つの section にしか要らないルール
  * （`.status-pill` 系・`.note code`・`.package-actions` 系・
- * `.note.warning`/`.note.success`・`section.commissioning`）はその section
+ * `.note.warning`/`.note.success`・`section.local-admin`）はその section
  * 自身の `<style>` に残している。ファイル名・役割は上流テンプレート v1.6.0
  * の settings/settings.css と同じだが、中身はテンプレートの UI キット
  * （SurfaceCard 等）ではなく banto-hub 独自の既存デザイン（DOM構造・見た目を

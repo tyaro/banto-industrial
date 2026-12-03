@@ -9,7 +9,7 @@
 use super::{
     actor_for_token, broadcast, json, ApiError, Arc, AuditLogService, AuthState, BantoError,
     CollectionController, CollectionGroupService, CollectionState, CollectionStatus,
-    CollectionStatusResponse, CollectorManager, CommissioningState, HeaderMap, IntoResponse, Json,
+    CollectionStatusResponse, CollectorManager, HeaderMap, IntoResponse, Json, LocalAdminState,
     PendingChange, PendingChangesService, PlcConnectionResponse, PlcConnectionService, Response,
     Serialize, ServerEvent, StatusCode, Tag, TagService, TagUpdateError,
 };
@@ -84,7 +84,7 @@ pub(super) struct TagRegistryState {
     pub(super) collection_groups: CollectionGroupService,
     pub(super) tags: TagService,
     pub(super) auth: AuthState,
-    pub(super) commissioning: CommissioningState,
+    pub(super) local_admin: LocalAdminState,
     pub(super) audit: AuditLogService,
     pub(super) manager: Arc<CollectorManager>,
     pub(super) controller: Arc<CollectionController>,
@@ -100,7 +100,7 @@ pub(super) struct TagRegistryState {
 ///
 /// 条件は「**収集中 かつ ロックダウン済み**」の1つだけ:
 ///
-/// - 試運転中（`locked_down == false`）は配線の誤りを直しながらタグを足す
+/// - ローカル管理中（`locked_down == false`）は配線の誤りを直しながらタグを足す
 ///   工程なので、収集中でも queue を挟まず即時・無停止で反映する。護りは
 ///   トランザクション内 preflight・`revision` 楽観ロック・監査ログで足りる
 ///   （queue のフィンガープリントガードは queue を経由しない経路では不要）。
@@ -121,10 +121,10 @@ pub(super) struct TagRegistryState {
 /// それぞれの応答形式に合わせて別実装のままである。
 pub(crate) fn registry_change_should_queue(
     controller: &CollectionController,
-    commissioning: &CommissioningState,
+    local_admin: &LocalAdminState,
 ) -> Option<CollectionStatus> {
     let status = controller.status();
-    (status.state != CollectionState::Stopped && commissioning.is_locked_down()).then_some(status)
+    (status.state != CollectionState::Stopped && local_admin.is_locked_down()).then_some(status)
 }
 
 #[derive(Debug, Serialize)]
@@ -341,5 +341,5 @@ pub(super) type RegistryMutationResult<T> = Result<T, RegistryMutationError>;
 // #341（2026-09-14）: `require_collection_stopped`（収集中なら一律 409
 // `collection_edit_locked`）はここにあったが撤去した。従来は queue 分岐の
 // 直後にあって到達不能だったところ、[`registry_change_should_queue`] の
-// 新しい条件では「試運転中 + 収集中」がここへ到達してしまい、即時反映の
+// 新しい条件では「ローカル管理中 + 収集中」がここへ到達してしまい、即時反映の
 // 決定と真っ向から矛盾するため残せない。

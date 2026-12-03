@@ -4,7 +4,7 @@
  *
  * - 認証: いつもログイン済みの admin。`login` はどの引数でも固定のトークンを返し、
  *   トークンの中身では何も判断しない（どのトークンでも、トークンが無くても admin）。
- *   初回の管理者作成・試運転の grant は出さない
+ *   初回の管理者作成・ローカル管理の grant は出さない
  *   （`status` は `grants: {}` だけ。banto v8 に `initialized` は無い）。identity は `accountId` つき。
  * - UI 設定: このタブのメモリだけ（読み直すと消える）。v8 の形（revision つき・DELETE あり、
  *   `createUiSettingsRoutes`）。

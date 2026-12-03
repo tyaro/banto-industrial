@@ -3,20 +3,20 @@
 //!
 //! bootstrap（クライアント側）はモックサーバー相手に自分のロジックを固定して
 //! いるが、**モックが本物と同じ形である**ことまでは保証できない。banto v3.0.0
-//! 追従（ADR-0017、2026-10-04）で「試運転中は管理 REST を未認証で叩ける」は
-//! 無くなり、bootstrap の自己発行は「status → `POST /api/auth/grant/commissioning`
+//! 追従（ADR-0017、2026-10-04）で「ローカル管理中は管理 REST を未認証で叩ける」は
+//! 無くなり、bootstrap の自己発行は「status → `POST /api/auth/grant/localAdmin`
 //! → grant の bearer で `POST /api/api-keys` → `POST /api/auth/logout`」の 4 手順に
 //! なった。ここで確認する性質:
 //!
-//! 1. 試運転中（未ロックダウン）は `GET /api/commissioning/status` が
+//! 1. ローカル管理中（未ロックダウン）は `GET /api/local-admin/status` が
 //!    **未認証で** `{"lockedDown": false}` を返す。
 //! 2. その status も `X-Banto-Client` ヘッダ無しでは通らない（CSRF ガードは
 //!    管理ルーター全体に掛かる - bootstrap が全部の管理 API にこのヘッダを
 //!    付けている根拠）。
-//! 3. 試運転中でも `POST /api/api-keys` は **未認証なら 401**。
-//!    `POST /api/auth/grant/commissioning` は **loopback の peer にだけ**
+//! 3. ローカル管理中でも `POST /api/api-keys` は **未認証なら 401**。
+//!    `POST /api/auth/grant/localAdmin` は **loopback の peer にだけ**
 //!    `{ success, token }` を返し（LAN の peer・peer 不明は 403）、
-//!    `GET /api/auth/status` の `grants.commissioning` も同じ判定。
+//!    `GET /api/auth/status` の `grants.localAdmin` も同じ判定。
 //! 4. grant の bearer で `POST /api/api-keys` が `read` スコープのキーを発行し、
 //!    平文 `key` を一度だけ返す。同名は `validation`（409 ではない）。
 //!    `POST /api/auth/logout` で grant は無効になる（以後 401）。
@@ -42,12 +42,12 @@ use banto_collect::{BackoffConfig, CollectorOptions};
 use banto_hub_core::api_keys::ApiKeysService;
 use banto_hub_core::audit::AuditLogService;
 use banto_hub_core::broker_glue::{BrokerSimRegistry, HubSessions};
-use banto_hub_core::commissioning::CommissioningService;
 use banto_hub_core::computed::{ComputedEngine, ServerTagStore};
 use banto_hub_core::db::init_db;
 use banto_hub_core::db::Db;
 use banto_hub_core::grpc::{GrpcServer, GrpcService};
 use banto_hub_core::hub::CollectorManager;
+use banto_hub_core::local_admin::LocalAdminService;
 use banto_hub_core::rest::api_router;
 use banto_hub_core::rest::user_session_lookup;
 use banto_hub_core::settings::SettingsService;
@@ -89,11 +89,11 @@ fn fast_options() -> CollectorOptions {
 
 struct TestApp {
     router: Router,
-    /// Clone of the `CommissioningService` the router was built with. It is
-    /// `Clone` and both clones share one `CommissioningState` handle, so
+    /// Clone of the `LocalAdminService` the router was built with. It is
+    /// `Clone` and both clones share one `LocalAdminState` handle, so
     /// locking down through this clone is immediately visible to the
     /// router's middleware (that is exactly what scenario 5 needs).
-    commissioning: CommissioningService,
+    local_admin: LocalAdminService,
     pool: SqlitePool,
     manager: Arc<CollectorManager>,
     _env: TempEnv,
@@ -107,7 +107,7 @@ impl Drop for TestApp {
     }
 }
 
-/// Like `rbac.rs::test_app`, but **still in commissioning mode** (no
+/// Like `rbac.rs::test_app`, but **still in local_admin mode** (no
 /// `lock_down()` call): that is the window #332's self-issuing depends on.
 async fn test_app(label: &str) -> TestApp {
     let env = TempEnv::new(TEMP_ENV_PREFIX, label);
@@ -116,7 +116,7 @@ async fn test_app(label: &str) -> TestApp {
     let users = UsersService::new(Db::Sqlite(pool.clone()));
     let audit = AuditLogService::new(Db::Sqlite(pool.clone()));
     // An admin account has to exist for `lock_down()` to be allowed at all
-    // (`CommissioningService::lock_down`'s `has_admin` guard), which
+    // (`LocalAdminService::lock_down`'s `has_admin` guard), which
     // scenario 5 needs.
     users
         .create_user(
@@ -190,10 +190,10 @@ async fn test_app(label: &str) -> TestApp {
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
 
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
-    let commissioning_for_test = commissioning.clone();
+        .expect("LocalAdminService::load");
+    let local_admin_for_test = local_admin.clone();
 
     let router = api_router(
         users.clone(),
@@ -204,7 +204,7 @@ async fn test_app(label: &str) -> TestApp {
         api_keys,
         manager.clone(),
         auth,
-        commissioning,
+        local_admin,
         events_tx,
         write_control,
         write_audit,
@@ -216,7 +216,7 @@ async fn test_app(label: &str) -> TestApp {
 
     TestApp {
         router,
-        commissioning: commissioning_for_test,
+        local_admin: local_admin_for_test,
         pool,
         manager,
         _env: env,
@@ -231,7 +231,7 @@ const LAN_PEER: SocketAddr = SocketAddr::new(
 );
 
 /// An admin-API request as `banto-hub-bootstrap` sends it: `X-Banto-Client`
-/// always; `Authorization` only when `bearer` is given (the commissioning
+/// always; `Authorization` only when `bearer` is given (the local_admin
 /// grant); `peer` is the connection's `ConnectInfo` (absent under `oneshot`).
 async fn admin_request(
     router: &Router,
@@ -273,12 +273,12 @@ async fn admin_unauthenticated(
     admin_request(router, method, path, body, None, None).await
 }
 
-/// `POST /api/auth/grant/commissioning` from `peer`.
-async fn commissioning_grant(router: &Router, peer: Option<SocketAddr>) -> (StatusCode, Value) {
+/// `POST /api/auth/grant/localAdmin` from `peer`.
+async fn local_admin_grant(router: &Router, peer: Option<SocketAddr>) -> (StatusCode, Value) {
     admin_request(
         router,
         "POST",
-        "/api/auth/grant/commissioning",
+        "/api/auth/grant/localAdmin",
         None,
         None,
         peer,
@@ -286,9 +286,9 @@ async fn commissioning_grant(router: &Router, peer: Option<SocketAddr>) -> (Stat
     .await
 }
 
-/// The commissioning grant a loopback caller gets while commissioning.
+/// The local_admin grant a loopback caller gets while local_admin.
 async fn loopback_grant(router: &Router) -> String {
-    let (status, body) = commissioning_grant(router, Some(LOOPBACK_PEER)).await;
+    let (status, body) = local_admin_grant(router, Some(LOOPBACK_PEER)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["success"], json!(true));
     body["token"].as_str().expect("grant token").to_owned()
@@ -317,11 +317,11 @@ async fn read_response(router: &Router, request: HttpRequest<Body>) -> (StatusCo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commissioning_status_is_readable_without_auth_but_needs_the_client_header() {
+async fn local_admin_status_is_readable_without_auth_but_needs_the_client_header() {
     let app = test_app("status").await;
 
     let (status, body) =
-        admin_unauthenticated(&app.router, "GET", "/api/commissioning/status", None).await;
+        admin_unauthenticated(&app.router, "GET", "/api/local-admin/status", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["lockedDown"], json!(false));
 
@@ -333,7 +333,7 @@ async fn commissioning_status_is_readable_without_auth_but_needs_the_client_head
         .oneshot(
             HttpRequest::builder()
                 .method("GET")
-                .uri("/api/commissioning/status")
+                .uri("/api/local-admin/status")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -348,10 +348,10 @@ async fn commissioning_status_is_readable_without_auth_but_needs_the_client_head
 
 /// 3.: the grant is the only credential-less entry, and only for loopback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_commissioning_grant_is_issued_to_loopback_only() {
+async fn the_local_admin_grant_is_issued_to_loopback_only() {
     let app = test_app("grant").await;
 
-    // No bearer at all: the admin router refuses even while commissioning.
+    // No bearer at all: the admin router refuses even while local_admin.
     let (status, _) = admin_unauthenticated(
         &app.router,
         "POST",
@@ -362,7 +362,7 @@ async fn the_commissioning_grant_is_issued_to_loopback_only() {
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
-        "banto v3.0.0: no unauthenticated admin request passes while commissioning"
+        "banto v3.0.0: no unauthenticated admin request passes while local_admin"
     );
 
     // `status` and the issuing route share one judgment.
@@ -376,23 +376,23 @@ async fn the_commissioning_grant_is_issued_to_loopback_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["grants"]["commissioning"], json!(true), "{body}");
+    assert_eq!(body["grants"]["localAdmin"], json!(true), "{body}");
     let (status, body) =
         admin_request(&app.router, "GET", "/api/auth/status", None, None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body["grants"]["commissioning"],
+        body["grants"]["localAdmin"],
         json!(false),
         "an unknown peer is never offered the grant: {body}"
     );
 
-    let (status, _) = commissioning_grant(&app.router, Some(LAN_PEER)).await;
+    let (status, _) = local_admin_grant(&app.router, Some(LAN_PEER)).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
         "a LAN peer gets no admin grant"
     );
-    let (status, _) = commissioning_grant(&app.router, None).await;
+    let (status, _) = local_admin_grant(&app.router, None).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -410,8 +410,8 @@ async fn the_commissioning_grant_is_issued_to_loopback_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(identity["kind"], json!("commissioning"), "{identity}");
-    assert_eq!(identity["id"], json!("commissioning"), "{identity}");
+    assert_eq!(identity["kind"], json!("localAdmin"), "{identity}");
+    assert_eq!(identity["id"], json!("localAdmin"), "{identity}");
     assert_eq!(identity["role"], json!("admin"), "{identity}");
 }
 
@@ -496,14 +496,14 @@ async fn a_self_issued_read_key_reads_an_empty_catalog_as_200_with_no_tags() {
 async fn locking_down_closes_the_self_issuing_window() {
     let app = test_app("lockdown").await;
     let earlier_grant = loopback_grant(&app.router).await;
-    let revoked = app.commissioning.lock_down().await.expect("lock_down");
+    let revoked = app.local_admin.lock_down().await.expect("lock_down");
     assert_eq!(
         revoked, 1,
         "the grant taken before lock-down is revoked by it"
     );
 
     let (status, body) =
-        admin_unauthenticated(&app.router, "GET", "/api/commissioning/status", None).await;
+        admin_unauthenticated(&app.router, "GET", "/api/local-admin/status", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["lockedDown"],
@@ -526,7 +526,7 @@ async fn locking_down_closes_the_self_issuing_window() {
 
     // The grant is refused even to loopback once locked down, `status` says
     // so too, and the grant taken before lock-down is already dead.
-    let (status, _) = commissioning_grant(&app.router, Some(LOOPBACK_PEER)).await;
+    let (status, _) = local_admin_grant(&app.router, Some(LOOPBACK_PEER)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, body) = admin_request(
         &app.router,
@@ -538,7 +538,7 @@ async fn locking_down_closes_the_self_issuing_window() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["grants"]["commissioning"], json!(false), "{body}");
+    assert_eq!(body["grants"]["localAdmin"], json!(false), "{body}");
     let (status, _) = admin_request(
         &app.router,
         "POST",

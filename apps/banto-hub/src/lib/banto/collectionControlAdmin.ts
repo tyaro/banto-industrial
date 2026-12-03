@@ -4,7 +4,7 @@
  * `POST /api/collection/start|start-all-simulation|stop` に対応する -
  * `writeControlAdmin.ts` と同じ httpPost 雛形（レスポンス型が違うだけ）。
  *
- * **なぜこのファイルが要る（実装指示の背景）**: 実機での試運転の最後の一歩
+ * **なぜこのファイルが要る（実装指示の背景）**: 実機でのローカル管理の最後の一歩
  * 「PLC に接続開始し、タグにアクセスできているか確認する」を UI から行う
  * 導線が1つも無かった（`POST /api/collection/start` は元々 API にしか
  * 無かった）。このファイルはその導線用クライアント
@@ -16,7 +16,7 @@
  * 開始/再開始するしかない」と書いてあったが、これは撤回された。現在は
  * `rest.rs` の `commit_catalog_and_notify` が
  * `CollectionController::commit_catalog_and_apply_live` を通し、収集が
- * `Running` なら**収集を止めずに**実行構成まで反映する（試運転中は CRUD が
+ * `Running` なら**収集を止めずに**実行構成まで反映する（ローカル管理中は CRUD が
  * そのまま、ロックダウン後は未適用キューの明示適用が契機）。したがって
  * このファイルの start/stop は「変更を反映させるための再起動」ではなく、
  * 純粋な収集ライフサイクル操作である。
@@ -112,7 +112,7 @@ export async function startCollection(): Promise<CollectionStatusResponse> {
  * Drawer にあるチェックボックス）とは別物 - こちらは「実 PLC へ一切接続せず
  * 全タグをシミュレータ値にする」運転モード全体の切替。実機が手元に無い
  * 環境での確認には引き続き価値があるためボタン自体は残すが、初回
- * チェックリストの必須ステップからは外した（実機がある試運転では SIM を
+ * チェックリストの必須ステップからは外した（実機があるローカル管理では SIM を
  * 挟む必然性が無いため - `tagOnboarding.ts` 冒頭のdoc comment参照）。
  */
 export async function startAllSimulationCollection(): Promise<CollectionStatusResponse> {

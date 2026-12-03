@@ -68,7 +68,7 @@ export interface WriteLogEntry {
 	/** #1280: 管理 UI の書き込みの操作者（API キーの書き込みは null）。 */
 	actor_username: string | null;
 	actor_id: number | null;
-	/** #1280: 認証の方式（`account`・`grant:commissioning`）。 */
+	/** #1280: 認証の方式（`account`・`grant:localAdmin`）。 */
 	actor_kind: string | null;
 }
 

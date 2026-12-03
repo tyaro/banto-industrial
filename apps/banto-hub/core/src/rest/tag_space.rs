@@ -133,7 +133,7 @@ pub(super) fn effective_simulation_for_connection(
 }
 
 /// `GET /api/v1/tags`・管理系 `GET /api/tag-catalog`（[`admin_tag_catalog`]、
-/// 試運転モード対応・設計 §5.6・2026-08-31 オーナー決定「案A」の続き）が
+/// ローカル管理モード対応・設計 §5.6・2026-08-31 オーナー決定「案A」の続き）が
 /// 共有する本体。**API キー・セッション token のいずれでも、収集状態を
 /// 問わず常に全タグを返す**（2026-09-14/15 オーナー決定 #335 - 接続単位の
 /// simulation 設定済み PLC タグも computed タグも、catalog からは一切

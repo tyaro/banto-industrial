@@ -188,7 +188,7 @@
 		type TagCellEditInput
 	} from '#lib/banto/tagCellEdit.js';
 	import { getHubStatus, type StatusResponse } from '#lib/banto/hubStatus.js';
-	import { getCommissioningStatus, type CommissioningStatus } from '#lib/banto/commissioning.js';
+	import { getLocalAdminStatus, type LocalAdminStatus } from '#lib/banto/localAdmin.js';
 	import {
 		buildContinuousParams,
 		computeContinuousTags,
@@ -700,7 +700,7 @@
 	 * ある。取得に失敗した場合は `hubStatus` を `null` のままにし、
 	 * `collectionStopped` は安全側（`false` = 編集不可）にフォールバックする。
 	 * #341 レビュー対応2（2026-09-14）: 同じタイミングでロックダウン状態
-	 * （`commissioningStatus`）も取り直す - こちらも失敗時は `null` ＝
+	 * （`localAdminStatus`）も取り直す - こちらも失敗時は `null` ＝
 	 * ロックダウン済み扱い（編集不可）へ倒す。
 	 */
 	let hubStatus: StatusResponse | null = $state(null);
@@ -709,40 +709,40 @@
 		return s !== null && s.collection_state === 'stopped';
 	});
 	/**
-	 * #341 レビュー対応2（2026-09-14）: 試運転中かどうかを
-	 * `commissioningState.serverCommissioning`（設定グループの load のたびに読み直す値）ではなく
+	 * #341 レビュー対応2（2026-09-14）: ローカル管理中かどうかを
+	 * `localAdminState.serverLocalAdmin`（設定グループの load のたびに読み直す値）ではなく
 	 * **サーバーから読み直した値**で判断するための保持先。ロックダウンは
 	 * 別のタブ・別の端末からも実行でき、そのときセッション側の値は古い
 	 * ままになる。`hubStatus` と同じタイミング（初期ロード時と保存直前）で
 	 * 取り直す。`/api/status` には `lockedDown` が無いので
-	 * `GET /api/commissioning/status`（未認証で呼べる軽い1本）を使う。
+	 * `GET /api/local-admin/status`（未認証で呼べる軽い1本）を使う。
 	 * 取得に失敗したら `null` のままにし、`hubStatus` と同じく安全側
 	 * （＝ロックダウン済み扱い＝編集不可）へ倒す。
 	 */
-	let commissioningStatus = $state<CommissioningStatus | null>(null);
+	let localAdminStatus = $state<LocalAdminStatus | null>(null);
 
 	/**
 	 * #341（オーナー決定 2026-09-09、`docs/hub/tag-server-design.md` §4.3）:
-	 * 表編集を許すかどうか。**停止中、または試運転中（未ロックダウン）**。
-	 * 試運転中はサーバー側が収集中の CRUD をそのまま受け付けて無停止で
+	 * 表編集を許すかどうか。**停止中、またはローカル管理中（未ロックダウン）**。
+	 * ローカル管理中はサーバー側が収集中の CRUD をそのまま受け付けて無停止で
 	 * 反映する（`registry_change_should_queue` は「収集中 かつ ロック
 	 * ダウン済み」のときだけ queue する）ので、ここで停止を強いる理由が
-	 * 無くなった - 試運転は配線を直しながらタグを足す工程そのもの。
+	 * 無くなった - ローカル管理は配線を直しながらタグを足す工程そのもの。
 	 * ロックダウン後は従来どおり「停止中のみ」に戻る（収集中の保存は 202
 	 * で未適用キューに積まれ、`QueuedWhileRunningError` になる）。
 	 */
 	const gridEditAllowed = $derived(
-		collectionStopped || (commissioningStatus !== null && !commissioningStatus.lockedDown)
+		collectionStopped || (localAdminStatus !== null && !localAdminStatus.lockedDown)
 	);
 
 	async function loadHubStatus(): Promise<void> {
 		// #341 レビュー対応2: ロックダウン状態も同じタイミングで取り直す
-		// （`commissioningStatus` の doc comment 参照）。失敗時は安全側
+		// （`localAdminStatus` の doc comment 参照）。失敗時は安全側
 		// （編集不可）へ倒すため `null` のままにする。
 		try {
-			commissioningStatus = await getCommissioningStatus();
+			localAdminStatus = await getLocalAdminStatus();
 		} catch {
-			commissioningStatus = null;
+			localAdminStatus = null;
 		}
 		try {
 			hubStatus = await getHubStatus();
@@ -1697,7 +1697,7 @@
 
 	/**
 	 * 表編集モードのトグル。ONにするには収集停止中である必要がある
-	 * （実装指示「停止中ロック」。#341 以降は「停止中または試運転中」-
+	 * （実装指示「停止中ロック」。#341 以降は「停止中またはローカル管理中」-
 	 * `gridEditAllowed` 参照。ボタン自体も `!gridEditAllowed` で
 	 * disabled にする - これは二重ガード）。ONにする前に選択モードが
 	 * 立っていれば終了する（相互排他、`toggleSelectionMode` と対称）。
@@ -4129,7 +4129,7 @@
 	 * のみ）を切り替える判断自体は `resolveTreeContextMenuItemsForRole`
 	 * （`tagTreeContextMenu.ts`、依存ゼロの純関数）へ切り出し済み - ここでは
 	 * `canWrite` を渡すだけにして、分岐そのものを単体テストで固定できる
-	 * ようにする（コードレビュー指摘、2026-09-02: E2E は試運転モードでは
+	 * ようにする（コードレビュー指摘、2026-09-02: E2E はローカル管理モードでは
 	 * role 差を検証できないため、この分岐は単体テストが最終防衛線になる）。
 	 * 書き込み権限がある利用者の挙動（メニュー内容・実行結果）は一切
 	 * 変えていない。
@@ -5948,7 +5948,7 @@
 	 * 重く、単票 Drawer に誘導する設計判断、実装指示 T18-3e 参照）。
 	 *
 	 * 各 editable 列の `editable` は関数形 `() => gridEditMode &&
-	 * gridEditAllowed` - 「表編集モードON」かつ「収集停止中または試運転中」
+	 * gridEditAllowed` - 「表編集モードON」かつ「収集停止中またはローカル管理中」
 	 * （#341、`gridEditAllowed` の doc comment 参照）の両方を満たす間だけ
 	 * 実際に編集できる。
 	 */
@@ -7790,7 +7790,7 @@
 												{selectionMode ? '複数選択を終了' : '複数選択'}
 											</button>
 											<!-- T18-3e: セル編集/TSV貼付の表編集モード。収集停止中、または
-												試運転中（#341）のみ ON にできる（`gridEditAllowed` /
+												ローカル管理中（#341）のみ ON にできる（`gridEditAllowed` /
 												`toggleGridEditMode` の doc comment 参照）。ON中は
 												selectionMode と相互排他。 -->
 											<button
@@ -7835,7 +7835,7 @@
 										<!-- T18-3e: ロックの説明バナー - `hubStatus` 取得前
 											（`null`）は誤って「稼働中」と表示しないよう、取得済みの
 											ときだけ出す（実装指示「稼働中は編集不可で…バナー/無効表示」）。
-											#341: 試運転中は収集中でも表編集できるので、このバナーは
+											#341: ローカル管理中は収集中でも表編集できるので、このバナーは
 											ロックダウン済み + 稼働中のときだけ出る。 -->
 										<p class="note" data-testid="tag-grid-edit-locked-note">
 											ロックダウン後は収集稼働中に表編集はできません（収集を停止すると表編集を有効にできます）。

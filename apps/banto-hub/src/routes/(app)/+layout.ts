@@ -1,7 +1,7 @@
 // banto v3.0.0（タグ v3.0.0）の admin-template
 // `apps/admin-template/src/routes/(app)/+layout.ts` を写した（v3 移行）。
 // banto-hub 固有の差:
-// - 確定した `none` のあとの grant の kind が `commissioning`（試運転モード、
+// - 確定した `none` のあとの grant の kind が `localAdmin`（ローカル管理モード、
 //   サーバーが未ロックダウンかつ loopback のときだけ発行する、ADR-0017）。
 // - 閲覧公開（viewer-public）が無いので、閲覧公開のナビ制限も無い。
 // - エラー画面の本文は i18n ではなく `SESSION_CHECK_FAILED_MESSAGE`（日本語）。
@@ -19,7 +19,7 @@ import {
 } from '@banto/admin-core';
 import { bantoReady } from '#lib/banto/setup.js';
 import { SESSION_CHECK_FAILED_MESSAGE } from '#lib/banto/sessionGuard.js';
-import { COMMISSIONING_KIND } from '#lib/banto/commissioning.js';
+import { LOCAL_ADMIN_KIND } from '#lib/banto/localAdmin.js';
 import { settings } from '#lib/settings.svelte.js';
 import { resolveAppPath } from '#lib/navigation.js';
 
@@ -29,17 +29,17 @@ import { resolveAppPath } from '#lib/navigation.js';
 // `none` に対する grant の発行（ADR-0017）だけで、ストアには書かない
 // （`sessionStore` は `controller.snapshot` からの導出）。
 //
-// 試運転モード（設計 §5.6・2026-08-30 オーナー決定）は v3.0.0 から、サーバーが
-// 発行する grant で入る通常のセッション（kind `commissioning`）になった。
-// 管理 REST・管理 WS は試運転中でも bearer が必須で、認証を迂回する経路は
-// 無い。確定した `none` のとき `grantFallback(..., { kind: 'commissioning' })`
-// が `GET /api/auth/status` の `grants.commissioning` を読み、true（未ロック
-// ダウン かつ 接続元が loopback）なら `POST /api/auth/grant/commissioning` で
+// ローカル管理モード（設計 §5.6・2026-08-30 オーナー決定）は v3.0.0 から、サーバーが
+// 発行する grant で入る通常のセッション（kind `localAdmin`）になった。
+// 管理 REST・管理 WS はローカル管理中でも bearer が必須で、認証を迂回する経路は
+// 無い。確定した `none` のとき `grantFallback(..., { kind: 'localAdmin' })`
+// が `GET /api/auth/status` の `grants.localAdmin` を読み、true（未ロック
+// ダウン かつ 接続元が loopback）なら `POST /api/auth/grant/localAdmin` で
 // トークンを受け取って確定する。ロックダウン済み・loopback でない・状態が読め
 // ない・発行に失敗、のときは `none` のまま（`grantFallback` は何も足さない）
 // なので /login へ送る。ロックダウンではサーバーが grant のトークンを全部失効
 // させ、次の要求は 401 → `none` → ここで再び grant を試みて、今度は
-// `grants.commissioning` が false なので /login になる。
+// `grants.localAdmin` が false なので /login になる。
 //
 // banto v1.7.0 #204 から: セッションが無効だと**確認できたとき**（確定した
 // `none`）だけ `/login` へ送る。確認できなかったとき（照合の 500・到達不能・
@@ -54,7 +54,7 @@ export async function load() {
 	if (result.outcome === 'unverified') sessionCheckFailed();
 	if (result.snapshot.status === 'none') {
 		result = await grantFallback(controller, getAuthProvider(), result.ticket, {
-			kind: COMMISSIONING_KIND
+			kind: LOCAL_ADMIN_KIND
 		});
 		if (result.outcome === 'unverified') sessionCheckFailed();
 		if (result.snapshot.status !== 'active') redirect(307, resolveAppPath('/login'));

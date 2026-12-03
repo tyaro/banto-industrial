@@ -407,7 +407,7 @@ pub(super) async fn plc_connections_create(
         return Err(ApiError(err).into());
     }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         // R2b-6b: secret values are sealed before they reach the queue.
         input
             .check_before_queue(&state.plc_connections, &secret_keys)
@@ -501,7 +501,7 @@ pub(super) async fn plc_connections_update(
         return Err(ApiError(err).into());
     }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         // R2b-6b: secret values are sealed before they reach the queue.
         input
             .check_update_before_queue(&state.plc_connections, id, &secret_keys)
@@ -590,7 +590,7 @@ pub(super) async fn plc_connections_delete(
         "/api/plc-connections/{id}",
     )
     .await?;
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,

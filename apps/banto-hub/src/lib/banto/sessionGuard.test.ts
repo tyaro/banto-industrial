@@ -4,7 +4,7 @@
  *
  * v1 は `resolveProtectedSession` を包んだ `decideProtectedRoute` を、その
  * モックの上でテストしていた。v2 で確定は SessionController の役目になり、v3.0.0
- * でガードは確定した `none` に `grantFallback(..., { kind: 'commissioning' })` を
+ * でガードは確定した `none` に `grantFallback(..., { kind: 'localAdmin' })` を
  * 掛ける形になったので、**本物の** `@banto/admin-core`（HTTP 認証プロバイダーと
  * 既定の controller、`initBanto`）の上で、ガードの `load()` そのものを呼ぶ。
  * 差し替えるのは `fetch`（偽のサーバー、`testing/hubHttp.ts`）・`bantoReady`・
@@ -17,8 +17,8 @@
  *   消さない。grant（`/api/auth/status`）も試みない。
  * - 確認は `GET /api/auth/identity` の 1 往復。確定した `none`（`401`・トークン
  *   無し）は、grant が出せなければ /login。
- * - 試運転モード（`GET /api/auth/status` の `grants.commissioning` が true）: grant
- *   を受け取って確定する（kind `commissioning`、role admin）。ロックダウン済み・
+ * - ローカル管理モード（`GET /api/auth/status` の `grants.localAdmin` が true）: grant
+ *   を受け取って確定する（kind `localAdmin`、role admin）。ロックダウン済み・
  *   状態の取得の失敗では grant を試みず /login（安全側）。
  * - 返す generation は、この load が確認したもの。
  * - Remember me で別タブがユーザーを切り替えたら、このタブも確定し直して
@@ -38,10 +38,10 @@ vi.mock('#lib/settings.svelte.js', () => ({ settings: { syncFromProvider: async 
 
 import { load } from '../../routes/(app)/+layout';
 import { SESSION_CHECK_FAILED_MESSAGE } from './sessionGuard';
-import { COMMISSIONING_KIND } from './commissioning';
+import { LOCAL_ADMIN_KIND } from './localAdmin';
 import {
-	commissioningHub,
-	COMMISSIONING_GRANT_IDENTITY,
+	localAdminHub,
+	LOCAL_ADMIN_GRANT_IDENTITY,
 	identityByToken,
 	identityOf,
 	installHub,
@@ -166,21 +166,21 @@ describe('ガード: 確定したときだけ判断する', () => {
 	});
 });
 
-describe('ガード: 試運転モード（grantFallback の commissioning）', () => {
-	it('試運転モードなら grant を取って確定して進む（kind commissioning、role admin）', async () => {
-		commissioningHub(hub);
+describe('ガード: ローカル管理モード（grantFallback の localAdmin）', () => {
+	it('ローカル管理モードなら grant を取って確定して進む（kind localAdmin、role admin）', async () => {
+		localAdminHub(hub);
 
 		const data = (await runGuard()) as { sessionGeneration: number };
 		const snapshot = getSessionController().snapshot;
 		expect(snapshot.status).toBe('active');
-		expect(snapshot.kind).toBe(COMMISSIONING_KIND);
-		expect(snapshot.identity).toMatchObject({ id: 'commissioning', role: 'admin' });
+		expect(snapshot.kind).toBe(LOCAL_ADMIN_KIND);
+		expect(snapshot.identity).toMatchObject({ id: 'localAdmin', role: 'admin' });
 		expect(data.sessionGeneration).toBe(snapshot.generation);
 		expect(hub.session.getItem(TOKEN_KEY)).toBe('grant-token');
 		// トークンが無い最初の load: status → grant → grant のトークンで identity。
 		expect(hub.paths()).toEqual([
 			'/api/auth/status',
-			'/api/auth/grant/commissioning',
+			'/api/auth/grant/localAdmin',
 			'/api/auth/identity'
 		]);
 		expect(hub.sent[2].headers.Authorization).toBe('Bearer grant-token');
@@ -188,7 +188,7 @@ describe('ガード: 試運転モード（grantFallback の commissioning）', (
 	});
 
 	it('2 回目の load は identity の 1 往復だけで、同じ generation', async () => {
-		commissioningHub(hub);
+		localAdminHub(hub);
 		const first = (await runGuard()) as { sessionGeneration: number };
 		hub.sent.length = 0;
 
@@ -197,12 +197,12 @@ describe('ガード: 試運転モード（grantFallback の commissioning）', (
 		expect(hub.paths()).toEqual(['/api/auth/identity']);
 	});
 
-	it('ロックダウン後（grant のトークンが 401、grants.commissioning が false）→ トークンが消え /login', async () => {
-		commissioningHub(hub);
+	it('ロックダウン後（grant のトークンが 401、grants.localAdmin が false）→ トークンが消え /login', async () => {
+		localAdminHub(hub);
 		await runGuard();
 
 		hub.routes.identity = async () => jsonResponse(401, { kind: 'unauthorized' });
-		hub.routes.authStatus = async () => jsonResponse(200, { grants: { commissioning: false } });
+		hub.routes.authStatus = async () => jsonResponse(200, { grants: { localAdmin: false } });
 		hub.routes.grant = async () => jsonResponse(403, { kind: 'forbidden' });
 
 		expectLogin(await runGuard());
@@ -210,8 +210,8 @@ describe('ガード: 試運転モード（grantFallback の commissioning）', (
 		expect(hub.session.getItem(TOKEN_KEY)).toBeNull();
 	});
 
-	it('grants.commissioning が false（ロックダウン済み・loopback でない）なら grant を試みず /login', async () => {
-		hub.routes.authStatus = async () => jsonResponse(200, { grants: { commissioning: false } });
+	it('grants.localAdmin が false（ロックダウン済み・loopback でない）なら grant を試みず /login', async () => {
+		hub.routes.authStatus = async () => jsonResponse(200, { grants: { localAdmin: false } });
 		expectLogin(await runGuard());
 		expect(hub.paths()).toEqual(['/api/auth/status']);
 		expect(hub.session.getItem(TOKEN_KEY)).toBeNull();
@@ -228,7 +228,7 @@ describe('ガード: 試運転モード（grantFallback の commissioning）', (
 	];
 	for (const [label, authStatus] of statusFailures) {
 		it(`状態を読めなかった（${label}）ときは grant を試みず /login（トークン無し）`, async () => {
-			commissioningHub(hub);
+			localAdminHub(hub);
 			hub.routes.authStatus = authStatus;
 			expectLogin(await runGuard());
 			expect(hub.paths()).toEqual(['/api/auth/status']);
@@ -237,14 +237,14 @@ describe('ガード: 試運転モード（grantFallback の commissioning）', (
 	}
 
 	it('grant の発行が 403 なら /login（status が true でも、none のまま）', async () => {
-		commissioningHub(hub);
+		localAdminHub(hub);
 		hub.routes.grant = async () => jsonResponse(403, { kind: 'forbidden' });
 		expectLogin(await runGuard());
 		expect(hub.session.getItem(TOKEN_KEY)).toBeNull();
 	});
 
-	it('アカウントのトークンで確定していれば kind は account（試運転の grant は取らない）', async () => {
-		commissioningHub(hub, 'grant-token', {
+	it('アカウントのトークンで確定していれば kind は account（ローカル管理の grant は取らない）', async () => {
+		localAdminHub(hub, 'grant-token', {
 			'alice-token': identityOf('alice', 'admin', 'account')
 		});
 		hub.session.setItem(TOKEN_KEY, 'alice-token');
@@ -255,9 +255,9 @@ describe('ガード: 試運転モード（grantFallback の commissioning）', (
 	});
 
 	it('grant の identity はサーバー由来（kind はトークンの種別）', async () => {
-		commissioningHub(hub);
+		localAdminHub(hub);
 		await runGuard();
-		expect(getSessionController().snapshot.identity).toMatchObject(COMMISSIONING_GRANT_IDENTITY);
+		expect(getSessionController().snapshot.identity).toMatchObject(LOCAL_ADMIN_GRANT_IDENTITY);
 	});
 });
 
@@ -298,7 +298,7 @@ describe('Remember me: 別タブのユーザーの切り替え（完了条件 8�
 		expect(getSessionController().snapshot.status).toBe('none');
 	});
 
-	// S-46（試運転中は別タブのログインで保留にしない）は無くなった: 試運転も grant の
+	// S-46（ローカル管理中は別タブのログインで保留にしない）は無くなった: ローカル管理も grant の
 	// トークンを持つ通常のセッションなので、別タブが別のトークンを書けば上と同じ
 	// 規則（保留 → 再 load で新しいセッション）に従う。
 });

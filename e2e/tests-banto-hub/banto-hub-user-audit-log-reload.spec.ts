@@ -16,7 +16,7 @@
  *
  * ファイル名について: `banto-hub-smoke.spec.ts` の最初のテストが初回セット
  * アップを行うので、それより後の名前でなければならない（`workers: 1`/
- * `fullyParallel: false` でファイル名の辞書順に実行する）。試運転モードの
+ * `fullyParallel: false` でファイル名の辞書順に実行する）。ローカル管理モードの
  * 1 台目（`chromium` プロジェクト）で走る。
  */
 import { expect, test, type Page } from '@playwright/test';

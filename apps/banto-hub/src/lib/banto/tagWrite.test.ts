@@ -207,10 +207,10 @@ describe('書き込みの口・操作者の表示名', () => {
 		expect(
 			operatorLabel({
 				actorUsername: 'admin',
-				actorKind: 'grant:commissioning',
+				actorKind: 'grant:localAdmin',
 				apiKeyNameSnapshot: null
 			})
-		).toBe('admin（grant（commissioning））');
+		).toBe('admin（grant（localAdmin））');
 		expect(
 			operatorLabel({ actorUsername: 'alice', actorKind: 'account', apiKeyNameSnapshot: null })
 		).toBe('alice（ログイン）');

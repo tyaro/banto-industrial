@@ -1,16 +1,16 @@
 /**
- * 試運転モードのロックダウンの後、ログイン画面へ移る順序（banto v3.0.0、
+ * ローカル管理モードのロックダウンの後、ログイン画面へ移る順序（banto v3.0.0、
  * ADR-0017）。設定画面のセキュリティカテゴリ（`SecuritySection.svelte`）が使う。
  *
- * v3.0.0 から試運転のセッションは `adopt` ではなく、サーバーが発行した grant の
- * トークンで確定する通常のセッション（kind `commissioning`）。サーバーは
- * `POST /api/commissioning/lock-down` の保存の直後に、`commissioning` の grant の
+ * v3.0.0 からローカル管理のセッションは `adopt` ではなく、サーバーが発行した grant の
+ * トークンで確定する通常のセッション（kind `localAdmin`）。サーバーは
+ * `POST /api/local-admin/lock-down` の保存の直後に、`localAdmin` の grant の
  * トークンを**全部失効**させる。だからロックダウンの後の確認は、通常のログアウトと
  * 同じ形で足りる（`end()` も ticket の事前取得も無い）。
  *
  * 順序:
  *
- * 1. `lockDown()`（`POST /api/commissioning/lock-down`）。失敗したら投げ直す
+ * 1. `lockDown()`（`POST /api/local-admin/lock-down`）。失敗したら投げ直す
  *    （何も変えない。呼び出し側がエラーを表示する）。
  * 2. ここから /login への遷移が終わるまで、保護レイアウトの配線①の
  *    `refreshAll()` を止める（`leaveForLogin`）。確定で generation が動くので、
@@ -25,7 +25,7 @@
  *    503 の再試行画面にする）。
  *
  * /login へ移った後に保護画面へ戻ると、ガードの `grantFallback` は
- * `grants.commissioning` が false なので何も発行せず、`none` のまま /login になる。
+ * `grants.localAdmin` が false なので何も発行せず、`none` のまま /login になる。
  */
 import { getSessionController, resolveSettled, type SessionController } from '@banto/admin-core';
 import { leaveForLogin } from './logout.svelte';
@@ -34,7 +34,7 @@ import { leaveForLogin } from './logout.svelte';
 export type LockDownOutcome = 'left' | 'stayed' | 'unverified';
 
 export interface LockDownAndLeaveOptions {
-	/** `POST /api/commissioning/lock-down`。reject はそのまま投げ直す。 */
+	/** `POST /api/local-admin/lock-down`。reject はそのまま投げ直す。 */
 	lockDown: () => Promise<unknown>;
 	/** /login へ移る（`() => goto(resolveAppPath('/login'))`）。 */
 	goToLogin: () => Promise<void>;

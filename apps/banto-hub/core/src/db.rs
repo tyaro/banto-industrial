@@ -1257,7 +1257,7 @@ mod tests {
             .bind(None::<i64>)
             .bind(None::<String>)
             .bind(Some("admin"))
-            .bind(Some("grant:commissioning"))
+            .bind(Some("grant:localAdmin"))
             .fetch_one(&pool)
             .await
             .expect("an admin_ui row without an API key is accepted");

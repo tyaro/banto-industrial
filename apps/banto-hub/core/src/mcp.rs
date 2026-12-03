@@ -40,10 +40,10 @@
 //!
 //! ## ロックダウン連動の安全ポリシー（オーナー決定 2026-09-04、最重要）
 //!
-//! `crate::commissioning::CommissioningState::is_locked_down()` が唯一の
+//! `crate::local_admin::LocalAdminState::is_locked_down()` が唯一の
 //! 分岐点:
 //!
-//! - **ロックダウン前**（試運転モード、`false`）: MCP はフル機能。
+//! - **ロックダウン前**（ローカル管理モード、`false`）: MCP はフル機能。
 //!   `write_tag_value`/`write_recipe` は書き込み対象タグそれぞれの
 //!   `ctx.has_write_scope(tag)` を検査した後、通常どおり
 //!   `execute_write`/`execute_write_batch` を実行する（REST と同じゲート・
@@ -96,10 +96,10 @@ use crate::api_keys::{
     api_key_verdict, parse_ingest_scope, ApiKeyContext, ApiKeysService, HubScopeChecks,
 };
 use crate::audit::{AuditEntry, AuditLogService};
-use crate::commissioning::{CommissioningService, CommissioningState};
 use crate::controller::{CollectionController, RunMode};
 use crate::db::Db;
 use crate::hub::CollectorManager;
+use crate::local_admin::{LocalAdminService, LocalAdminState};
 use crate::mqtt::MqttPublisher;
 use crate::pending_changes::PendingChangesService;
 use crate::rest::{
@@ -160,7 +160,7 @@ struct McpState {
     write_control: Arc<WriteControl>,
     rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     events: broadcast::Sender<ServerEvent>,
-    commissioning: CommissioningState,
+    local_admin: LocalAdminState,
     /// `get_server_status`専用 - `crate::rest::compute_status`をそのまま
     /// 呼ぶための借用一式（このモジュールの doc comment参照）。`status.controller`
     /// は構成ツール（[`tool_create_connection`]等）の収集状態判定にも使う -
@@ -205,16 +205,16 @@ struct McpState {
     /// **同じ** `Arc`を渡す。
     grpc_server: Arc<crate::grpc::GrpcServer>,
     // T21 S3（docs/hub/banto-hub-t21-design.md、構成補助 MCP の最終スライス）:
-    // `lock_down`ツール用。`commissioning`（`CommissioningState`、上記）は
+    // `lock_down`ツール用。`local_admin`（`LocalAdminState`、上記）は
     // write 系ツールの`is_locked_down()`判定専用のまま触らない - `lock_down`
-    // 自体を呼ぶにはフルの`CommissioningService`（`CommissioningState`より
+    // 自体を呼ぶにはフルの`LocalAdminService`（`LocalAdminState`より
     // 広い、`settings`/`users`も内包する）が要るため、別フィールドとして
     // 追加する。
     /// 呼び出し元（`crate::rest::api_router_with_controller_mode`）が
-    /// `commissioning_router`に渡すものと**同じ** `CommissioningService`
+    /// `local_admin_router`に渡すものと**同じ** `LocalAdminService`
     /// （`.clone()`）を渡す（このモジュールの doc comment「呼び出し元は
     /// ...同じインスタンスを渡すこと」と同じ規律）。
-    commissioning_service: CommissioningService,
+    local_admin_service: LocalAdminService,
     // 外部 DB 連携 S4（docs/hub/banto-hub-external-db-design.md §5.2）:
     // `list_sink_groups`等5ツール用。`SinkGroupService::new(manager.pool())`
     // で構築（REST の `crate::rest::sink_groups_router`と同じ生成方法）。
@@ -239,7 +239,7 @@ pub(crate) fn mcp_router(
     write_control: Arc<WriteControl>,
     rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     events: broadcast::Sender<ServerEvent>,
-    commissioning: CommissioningState,
+    local_admin: LocalAdminState,
     mqtt: Arc<MqttPublisher>,
     system_info: Arc<SystemInfoSampler>,
     // T14-4 由来: `crate::rest::tag_space_router`の`enforce_collection_state`
@@ -257,13 +257,13 @@ pub(crate) fn mcp_router(
     // インスタンスを渡すこと」と同じ規律）。MQTT publisher は既存の
     // `status.mqtt`（`TagSpaceState`）をそのまま使うので新規引数は追加しない。
     grpc_server: Arc<crate::grpc::GrpcServer>,
-    // T21 S3: `lock_down`ツールが`CommissioningService::lock_down`を呼ぶために
-    // 必要 - 呼び出し元は`crate::rest::commissioning_router`へ渡すものと
-    // **同じ** `CommissioningService`を渡すこと（このモジュールの doc comment
+    // T21 S3: `lock_down`ツールが`LocalAdminService::lock_down`を呼ぶために
+    // 必要 - 呼び出し元は`crate::rest::local_admin_router`へ渡すものと
+    // **同じ** `LocalAdminService`を渡すこと（このモジュールの doc comment
     // 「呼び出し元は...同じインスタンスを渡すこと」と同じ規律）。既存の
-    // `commissioning`引数（`CommissioningState`）は write 系ツールの
+    // `local_admin`引数（`LocalAdminState`）は write 系ツールの
     // `is_locked_down()`判定専用のまま残す。
-    commissioning_service: CommissioningService,
+    local_admin_service: LocalAdminService,
     // 外部 DB 連携 S4: `list_sink_groups`等5ツール用 - 呼び出し元
     // （`crate::rest::api_router_with_controller_mode`）が
     // `crate::rest::sink_groups_router`/`sink_admin_router`へ渡すものと
@@ -301,7 +301,7 @@ pub(crate) fn mcp_router(
         write_control,
         rate_limiter,
         events,
-        commissioning,
+        local_admin,
         status,
         plc_connections,
         collection_groups,
@@ -310,7 +310,7 @@ pub(crate) fn mcp_router(
         audit,
         settings,
         grpc_server,
-        commissioning_service,
+        local_admin_service,
         sink_groups,
     };
     let auth_state = McpAuthState { api_keys, manager };
@@ -595,7 +595,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "create_connection",
-                "description": "PLC 接続を新規作成する(admin スコープ必須)。入力は { name, protocol, enabled, simulation, settings }(REST の POST /api/plc-connections と同じ形。平らな host・port・unitId などは受けない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "PLC 接続を新規作成する(admin スコープ必須)。入力は { name, protocol, enabled, simulation, settings }(REST の POST /api/plc-connections と同じ形。平らな host・port・unitId などは受けない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -623,7 +623,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "delete_connection",
-                "description": "PLC 接続を削除する(admin スコープ必須)。配下のグループ・タグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "PLC 接続を削除する(admin スコープ必須)。配下のグループ・タグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -645,7 +645,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "update_connection",
-                "description": "既存の PLC 接続を更新する(admin スコープ必須)。入力は { id, name, protocol, enabled, simulation, settings }(REST の PUT /api/plc-connections/{id} と同じ形)で全項目指定が必須(PUT 置換)。settings は丸ごと置き換え(省いたキーはスキーマの既定値)で、省略が「保つ」になるのは秘密のキーだけ。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "既存の PLC 接続を更新する(admin スコープ必須)。入力は { id, name, protocol, enabled, simulation, settings }(REST の PUT /api/plc-connections/{id} と同じ形)で全項目指定が必須(PUT 置換)。settings は丸ごと置き換え(省いたキーはスキーマの既定値)で、省略が「保つ」になるのは秘密のキーだけ。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -734,7 +734,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "create_group",
-                "description": "収集グループを新規作成する(admin スコープ必須)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "収集グループを新規作成する(admin スコープ必須)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -760,7 +760,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "update_group",
-                "description": "既存の収集グループを更新する(admin スコープ必須)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "既存の収集グループを更新する(admin スコープ必須)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -795,7 +795,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "delete_group",
-                "description": "収集グループを削除する(admin スコープ必須)。配下のタグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "収集グループを削除する(admin スコープ必須)。配下のタグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -834,7 +834,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "create_tag",
-                "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -875,7 +875,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "update_tag",
-                "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない) - get_tag で現在値を取得してから全項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない) - get_tag で現在値を取得してから全項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -958,7 +958,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "delete_tag",
-                "description": "タグを削除する(admin スコープ必須)。タグは末端リソースのため配下は無い(cascade ではない)が、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+                "description": "タグを削除する(admin スコープ必須)。タグは末端リソースのため配下は無い(cascade ではない)が、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1202,7 +1202,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "lock_down",
-                "description": "試運転モードから本番(ロックダウン済み)へ切り替える(admin スコープ必須・不可逆)。confirm:true が必須。ロックダウン後は write_tag_value/write_recipe が実際の書き込みを行わずアドバイザリのみを返すようになる - 構成補助ツール自体は admin スコープさえあれば引き続き利用できる。",
+                "description": "ローカル管理モードから本番(ロックダウン済み)へ切り替える(admin スコープ必須・不可逆)。confirm:true が必須。ロックダウン後は write_tag_value/write_recipe が実際の書き込みを行わずアドバイザリのみを返すようになる - 構成補助ツール自体は admin スコープさえあれば引き続き利用できる。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1518,7 +1518,7 @@ async fn tool_get_server_status(state: &McpState, ctx: &ApiKeyContext) -> Value 
                 // 判断できるよう、コンパクトな状態にも必ず含める。
                 map.insert(
                     "lockedDown".to_string(),
-                    json!(state.commissioning.is_locked_down()),
+                    json!(state.local_admin.is_locked_down()),
                 );
             }
             tool_ok(value)
@@ -1560,7 +1560,7 @@ async fn tool_write_tag_value(
     // 「本番なので書けない、代わりにこう伝えてください」という助言自体は
     // 見せてよい - 助言は呼び出し元が渡した`tag`/`value`をそのまま読み
     // 上げるだけで、新たな情報を漏らさない)。
-    if state.commissioning.is_locked_down() {
+    if state.local_admin.is_locked_down() {
         return Ok(tool_error(write_tag_value_advisory(&tag, &value)));
     }
 
@@ -1717,7 +1717,7 @@ async fn tool_write_recipe(
     // より**先**に行う - `execute_write_batch`を一切呼ばないという安全側の
     // 性質は呼び出し元のスコープに関わらず成立させる。助言は呼び出し元が
     // 渡した`tag`/`value`をそのまま読み上げるだけで、新たな情報を漏らさない。
-    if state.commissioning.is_locked_down() {
+    if state.local_admin.is_locked_down() {
         return Ok(tool_error(write_recipe_advisory(&parsed)));
     }
 
@@ -1992,7 +1992,7 @@ async fn tool_create_connection(
     }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         if let Err(err) = input.check_before_queue(&state.plc_connections, &secret_keys) {
@@ -2142,7 +2142,7 @@ async fn tool_delete_connection(
         ));
     }
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         let payload = json!({ "id": id });
@@ -2348,7 +2348,7 @@ async fn tool_update_connection(
     }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         if let Err(err) = input
@@ -2571,7 +2571,7 @@ async fn tool_create_group(
     let input: CollectionGroupPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("グループの入力が不正です: {err}")))?;
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         let payload = json!({ "input": input });
@@ -2699,7 +2699,7 @@ async fn tool_update_group(
     let input: CollectionGroupPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("グループの入力が不正です: {err}")))?;
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         let payload = json!({ "id": id, "input": input });
@@ -2830,7 +2830,7 @@ async fn tool_delete_group(
         ));
     }
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         let payload = json!({ "id": id });
@@ -2998,7 +2998,7 @@ async fn tool_create_tag(
         return Ok(banto_error_tool_error(&err));
     }
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         let payload = json!({ "input": input });
@@ -3128,7 +3128,7 @@ async fn tool_update_tag(
         return Ok(banto_error_tool_error(&err));
     }
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         let payload = json!({ "id": id, "input": input });
@@ -3301,7 +3301,7 @@ async fn tool_delete_tag(
         ));
     }
 
-    if crate::rest::registry_change_should_queue(&state.status.controller, &state.commissioning)
+    if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
         let payload = json!({ "id": id });
@@ -3788,7 +3788,7 @@ async fn tool_set_retention(
 // API キー発行/一覧/失効・ロックダウン。ここまでの構成 CRUD/設定ツールと
 // 同じ `admin` スコープ必須＋監査規律（[`audit_config_action`]）だが、
 // mutation 本体は `crate::api_keys::ApiKeysService`/
-// `crate::commissioning::CommissioningService` を直接叩くランタイム制御
+// `crate::local_admin::LocalAdminService` を直接叩くランタイム制御
 // （[`tool_set_collection`]/[`tool_set_grpc_settings`]等と同じ「レジストリ
 // mutation ではないので pending queue/preflight/commit_catalog は通らない」
 // 性質）。`create_api_key`は無制限 - admin を含む任意スコープの発行を
@@ -4003,8 +4003,8 @@ async fn tool_revoke_api_key(
 
 // --- 31. lock_down -------------------------------------------------------------
 
-/// `crate::rest::commissioning_lock_down`（admin REST）と同じ遷移
-/// （`CommissioningService::lock_down`、既にロックダウン済みなら何もせず
+/// `crate::rest::local_admin_lock_down`（admin REST）と同じ遷移
+/// （`LocalAdminService::lock_down`、既にロックダウン済みなら何もせず
 /// 成功する冪等な操作）。不可逆操作のため`arguments.confirm == true`を
 /// 要求する（設計「delete 系は confirm 必須」と同じ規律、
 /// [`tool_delete_connection`]参照）。ロックダウン後は`write_tag_value`/
@@ -4028,9 +4028,9 @@ async fn tool_lock_down(
         ));
     }
 
-    // ADR-0017 §5: `lock_down` は保存の直後に試運転 grant のトークンを失効させる。
-    // 件数は REST（`commissioning_lock_down`）と同じく監査の detail に残す。
-    let revoked = match state.commissioning_service.lock_down().await {
+    // ADR-0017 §5: `lock_down` は保存の直後にローカル管理 grant のトークンを失効させる。
+    // 件数は REST（`local_admin_lock_down`）と同じく監査の detail に残す。
+    let revoked = match state.local_admin_service.lock_down().await {
         Ok(revoked) => revoked,
         Err(err) => return Ok(banto_error_tool_error(&err)),
     };
@@ -4038,7 +4038,7 @@ async fn tool_lock_down(
         state,
         ctx,
         "lock_down",
-        "commissioning",
+        "local_admin",
         Some("1"),
         Some(json!({ "revokedGrants": revoked })),
     )

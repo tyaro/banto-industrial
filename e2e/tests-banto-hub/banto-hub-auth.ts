@@ -26,7 +26,7 @@ export const TOKEN_STORAGE_KEY = 'banto.auth.token';
  * 全 spec が共有する唯一の管理者アカウント。banto v8（ADR-0034 §7）で初回セットアップ
  * （`POST /api/auth/setup`）は無くなり、このアカウントは**サーバーの起動の前に**
  * `banto-hub create-admin` が作る（`e2e/serve-with-first-admin.mjs`。両方の config の
- * `webServer`）。create-admin は管理者の作成・ログイン必須・試運転の口のロックダウンを
+ * `webServer`）。create-admin は管理者の作成・ログイン必須・ローカル管理の口のロックダウンを
  * 1 度に行うので、E2E の Hub は最初からロックダウン済みで、どの spec も同じ資格情報で
  * ログインする（実行の順序に依らない）。ユーザー名 `admin` は組み込みの管理者が使う
  * 予約名なので作れない。

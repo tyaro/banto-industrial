@@ -1,13 +1,13 @@
 //! The thin banto-hub admin layer: exactly the requests this crate needs
 //! that `banto-tagclient` does not expose, and nothing else.
 //!
-//! * `GET /api/commissioning/status` - readable without authentication by
+//! * `GET /api/local-admin/status` - readable without authentication by
 //!   design (tag-server-design.md §5.6).
-//! * `POST /api/auth/grant/commissioning` - banto v3.0.0 (ADR-0017): while
-//!   the Hub is in commissioning mode it issues, to a **loopback** caller and
+//! * `POST /api/auth/grant/localAdmin` - banto v3.0.0 (ADR-0017): while
+//!   the Hub is in local_admin mode it issues, to a **loopback** caller and
 //!   without credentials, a short-lived bearer of the synthetic `admin`
 //!   identity. Nothing on the admin router is reachable without a bearer
-//!   any more (the pre-v3 "authentication is bypassed while commissioning"
+//!   any more (the pre-v3 "authentication is bypassed while local_admin"
 //!   is gone), so this is the first request of every self-issue. `403`
 //!   (locked down, not loopback, or the condition closed meanwhile) and
 //!   `404` (a Hub without the grant) both end in
@@ -68,14 +68,14 @@ pub(crate) fn is_key_tripped_body(body: &[u8]) -> bool {
 /// front end", exactly as the Hub's own UI sends it.
 const BANTO_CLIENT_HEADER: (&str, &str) = ("X-Banto-Client", "banto");
 
-/// `GET /api/commissioning/status`'s body.
+/// `GET /api/local-admin/status`'s body.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CommissioningStatusBody {
+struct LocalAdminStatusBody {
     locked_down: bool,
 }
 
-/// `POST /api/auth/grant/commissioning`'s success body (banto v3.0.0
+/// `POST /api/auth/grant/localAdmin`'s success body (banto v3.0.0
 /// `grant_router`): `{ success: true, token }`.
 #[derive(Debug, Deserialize)]
 struct GrantBody {
@@ -116,13 +116,13 @@ pub(crate) struct IssuedKey {
     pub(crate) key: Zeroizing<String>,
 }
 
-/// What `POST /api/auth/grant/commissioning` did.
+/// What `POST /api/auth/grant/localAdmin` did.
 pub(crate) enum GrantOutcome {
-    /// The commissioning grant's bearer. Lives only for the issue/revoke
+    /// The local_admin grant's bearer. Lives only for the issue/revoke
     /// requests of one bootstrap and is logged out afterwards.
     Granted(Zeroizing<String>),
-    /// `403`/`404`: the Hub will not hand out the commissioning grant to this
-    /// caller (locked down, not loopback, no such grant). Commissioning is -
+    /// `403`/`404`: the Hub will not hand out the local_admin grant to this
+    /// caller (locked down, not loopback, no such grant). LocalAdmin is -
     /// for this installation - over: "needs pairing".
     Refused,
     Failed(UnreachableCause),
@@ -136,7 +136,7 @@ pub(crate) enum IssueOutcome {
     /// timestamp in the name.
     DuplicateName,
     /// `401`/`403`: the Hub will not mint a key for an unauthenticated
-    /// caller, i.e. commissioning is over. Reported as "needs pairing", not
+    /// caller, i.e. local_admin is over. Reported as "needs pairing", not
     /// as an error, and never worked around.
     Unauthenticated,
     Failed(UnreachableCause),
@@ -272,45 +272,45 @@ impl AdminClient {
         self.pins.as_ref()
     }
 
-    /// `GET /api/commissioning/status`. `Err(cause)` means the answer is
+    /// `GET /api/local-admin/status`. `Err(cause)` means the answer is
     /// unknown - the caller must NOT assume "not locked down" and issue a
     /// key on a guess.
     pub(crate) async fn locked_down(&self) -> std::result::Result<bool, UnreachableCause> {
-        let url = join(&self.base, &["api", "commissioning", "status"]);
+        let url = join(&self.base, &["api", "local-admin", "status"]);
         let response = self
             .http
             .get(url)
             .header(BANTO_CLIENT_HEADER.0, BANTO_CLIENT_HEADER.1)
             .send()
             .await
-            .map_err(|error| self.classify_send_failure("commissioning_status", &error))?;
+            .map_err(|error| self.classify_send_failure("local_admin_status", &error))?;
         let status = response.status();
         if status.is_redirection() {
-            self.warn_status("commissioning_status", status);
+            self.warn_status("local_admin_status", status);
             return Err(UnreachableCause::InvalidEndpoint);
         }
         if !status.is_success() {
-            self.warn_status("commissioning_status", status);
+            self.warn_status("local_admin_status", status);
             return Err(UnreachableCause::ServerError);
         }
         let body = response
             .bytes()
             .await
-            .map_err(|error| self.classify_send_failure("commissioning_status_body", &error))?;
-        serde_json::from_slice::<CommissioningStatusBody>(&body)
+            .map_err(|error| self.classify_send_failure("local_admin_status_body", &error))?;
+        serde_json::from_slice::<LocalAdminStatusBody>(&body)
             .map(|body| body.locked_down)
             .map_err(|_| {
-                self.warn_body("commissioning_status", body.len());
+                self.warn_body("local_admin_status", body.len());
                 UnreachableCause::Protocol
             })
     }
 
-    /// `POST /api/auth/grant/commissioning` (banto v3.0.0 ADR-0017). No body,
-    /// no bearer; the Hub judges "still commissioning" and "peer is loopback"
+    /// `POST /api/auth/grant/localAdmin` (banto v3.0.0 ADR-0017). No body,
+    /// no bearer; the Hub judges "still local_admin" and "peer is loopback"
     /// itself. The token is the only credential this crate ever holds that is
     /// not an API key, and only between this call and [`Self::logout`].
     pub(crate) async fn grant(&self) -> GrantOutcome {
-        let url = join(&self.base, &["api", "auth", "grant", "commissioning"]);
+        let url = join(&self.base, &["api", "auth", "grant", "localAdmin"]);
         let response = match self
             .http
             .post(url)
@@ -321,28 +321,28 @@ impl AdminClient {
             Ok(response) => response,
             Err(error) => {
                 return GrantOutcome::Failed(
-                    self.classify_send_failure("commissioning_grant", &error),
+                    self.classify_send_failure("local_admin_grant", &error),
                 )
             }
         };
         let status = response.status();
         if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
-            self.warn_status("commissioning_grant", status);
+            self.warn_status("local_admin_grant", status);
             return GrantOutcome::Refused;
         }
         if status.is_redirection() {
-            self.warn_status("commissioning_grant", status);
+            self.warn_status("local_admin_grant", status);
             return GrantOutcome::Failed(UnreachableCause::InvalidEndpoint);
         }
         if !status.is_success() {
-            self.warn_status("commissioning_grant", status);
+            self.warn_status("local_admin_grant", status);
             return GrantOutcome::Failed(UnreachableCause::ServerError);
         }
         let bytes = match response.bytes().await {
             Ok(bytes) => bytes,
             Err(error) => {
                 return GrantOutcome::Failed(
-                    self.classify_send_failure("commissioning_grant_body", &error),
+                    self.classify_send_failure("local_admin_grant_body", &error),
                 )
             }
         };
@@ -353,13 +353,13 @@ impl AdminClient {
             }) => GrantOutcome::Granted(Zeroizing::new(token)),
             Ok(_) => GrantOutcome::Refused,
             Err(_) => {
-                self.warn_body("commissioning_grant", bytes.len());
+                self.warn_body("local_admin_grant", bytes.len());
                 GrantOutcome::Failed(UnreachableCause::Protocol)
             }
         }
     }
 
-    /// `POST /api/auth/logout` with the commissioning grant, best effort: the
+    /// `POST /api/auth/logout` with the local_admin grant, best effort: the
     /// Hub answers `200` whether or not the token was still live, and a
     /// failure here changes nothing for the caller (the token expires on its
     /// own, and lock-down revokes it).
@@ -381,7 +381,7 @@ impl AdminClient {
         }
     }
 
-    /// `POST /api/api-keys` under the commissioning `grant`. The caller has
+    /// `POST /api/api-keys` under the local_admin `grant`. The caller has
     /// already run the scope whitelist
     /// ([`validate_issue_scopes`](crate::validate_issue_scopes)); this
     /// function performs no policy of its own.
@@ -444,7 +444,7 @@ impl AdminClient {
         }
     }
 
-    /// `POST /api/api-keys/{id}/revoke` under the commissioning `grant`, best
+    /// `POST /api/api-keys/{id}/revoke` under the local_admin `grant`, best
     /// effort.
     ///
     /// Only ever called with an id read back from this installation's own
@@ -618,12 +618,12 @@ mod tests {
     fn admin_and_tag_routes_are_built_under_the_prefix() {
         let base = base_url("http://example.test/hub").unwrap();
         assert_eq!(
-            join(&base, &["api", "commissioning", "status"]).as_str(),
-            "http://example.test/hub/api/commissioning/status"
+            join(&base, &["api", "local-admin", "status"]).as_str(),
+            "http://example.test/hub/api/local-admin/status"
         );
         assert_eq!(
-            join(&base, &["api", "auth", "grant", "commissioning"]).as_str(),
-            "http://example.test/hub/api/auth/grant/commissioning"
+            join(&base, &["api", "auth", "grant", "localAdmin"]).as_str(),
+            "http://example.test/hub/api/auth/grant/localAdmin"
         );
         assert_eq!(
             join(&base, &["api", "auth", "logout"]).as_str(),

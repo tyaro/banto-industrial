@@ -1,8 +1,8 @@
 //! [`Bootstrapper`]: the whole "zero-config" flow, app-independent.
 //!
 //! Reuse an already-issued key if there is one; otherwise ask the Hub
-//! whether it is still in commissioning mode and, only then, take the
-//! commissioning grant (`POST /api/auth/grant/commissioning`, banto v3.0.0
+//! whether it is still in local_admin mode and, only then, take the
+//! local_admin grant (`POST /api/auth/grant/localAdmin`, banto v3.0.0
 //! ADR-0017), mint exactly one `read` key for this installation under it,
 //! log the grant out, hand the plaintext straight to the [`KeyStore`], and
 //! prove the result by reading the catalog through `banto-tagclient`.
@@ -108,7 +108,7 @@ impl Bootstrapper {
     /// its own to keep it in, and the app already owns the settings store
     /// where it belongs. It appears in both the issued key's name (so the
     /// Hub's audit trail can tell two installations apart - the actor is
-    /// always the synthetic `試運転モード` identity) and the keyring
+    /// always the synthetic `ローカル管理モード` identity) and the keyring
     /// account.
     pub fn new(
         app_id: impl Into<String>,
@@ -215,7 +215,7 @@ impl Bootstrapper {
     ///
     /// Reusing an existing key is the first thing tried, so restarting the
     /// app does not mint a key per launch. A key is only ever issued when
-    /// the Hub reports it is still in commissioning mode; a locked-down Hub
+    /// the Hub reports it is still in local_admin mode; a locked-down Hub
     /// yields [`HubStatus::NeedsPairing`] and nothing else is attempted.
     ///
     /// Pointing this at a different `endpoint` than the saved one starts from
@@ -273,7 +273,7 @@ impl Bootstrapper {
             }
         }
 
-        // 2. Commissioning gate. An unknown answer is never treated as
+        // 2. LocalAdmin gate. An unknown answer is never treated as
         //    "not locked down".
         match admin.locked_down().await {
             Ok(true) => return Ok(HubConnection::failed(HubStatus::NeedsPairing)),
@@ -281,7 +281,7 @@ impl Bootstrapper {
             Err(cause) => return Ok(HubConnection::failed(HubStatus::unreachable(cause))),
         }
 
-        // 3. The commissioning grant (banto v3.0.0 ADR-0017): the admin
+        // 3. The local_admin grant (banto v3.0.0 ADR-0017): the admin
         //    router takes no request without a bearer, and this is the one
         //    bearer a credential-less, same-machine caller can get. Refused
         //    (locked down meanwhile, not loopback, no such grant) is "needs
@@ -320,7 +320,7 @@ impl Bootstrapper {
     }
 
     /// Steps 4-7 of [`connect_with_scopes`](Self::connect_with_scopes) - the
-    /// part that runs under the commissioning grant. Returns the plaintext
+    /// part that runs under the local_admin grant. Returns the plaintext
     /// of the new key (already in the keyring, record saved) or the failed
     /// connection to report; `Err` only for a keyring failure (the key is
     /// revoked again first). Split out so the caller can log the grant out
@@ -412,7 +412,7 @@ impl Bootstrapper {
         let Some(stored) = self.stored_key(&record.keyring_account)? else {
             // The record survived but the keyring entry did not (a new
             // Windows user, a cleared store, a reinstall). Reconnecting
-            // re-issues while the Hub is still in commissioning mode, which
+            // re-issues while the Hub is still in local_admin mode, which
             // is exactly what `AuthFailed` tells the operator to do.
             return Ok(HubStatus::AuthFailed);
         };
@@ -724,25 +724,25 @@ mod tests {
     use super::*;
     use crate::state::memory::{MemoryKeyStore, MemoryState};
     use crate::test_support::{
-        catalog_body, commissioning_body, duplicate_name_body, grant_body, issued_body, MockHub,
+        catalog_body, duplicate_name_body, grant_body, issued_body, local_admin_body, MockHub,
         Reply, TestCertificate,
     };
 
     const APP_ID: &str = "chronogazer";
     const INSTALLATION: &str = "11111111-2222-4333-8444-555555555555";
-    const STATUS_ROUTE: &str = "GET /api/commissioning/status";
-    const GRANT_ROUTE: &str = "POST /api/auth/grant/commissioning";
+    const STATUS_ROUTE: &str = "GET /api/local-admin/status";
+    const GRANT_ROUTE: &str = "POST /api/auth/grant/localAdmin";
     const LOGOUT_ROUTE: &str = "POST /api/auth/logout";
     const ISSUE_ROUTE: &str = "POST /api/api-keys";
     const TAGS_ROUTE: &str = "GET /api/v1/tags";
-    /// The commissioning grant the scripted Hub hands out (see [`routes`]).
+    /// The local_admin grant the scripted Hub hands out (see [`routes`]).
     const GRANT_TOKEN: &str = "grant-token-0001";
 
     fn key() -> String {
         ["bh", "_", "abcd1234", "_", "opaque-secret"].concat()
     }
 
-    /// A route table. Unless a test scripts them itself, the commissioning
+    /// A route table. Unless a test scripts them itself, the local_admin
     /// grant (banto v3.0.0) is handed out and the logout is accepted, so the
     /// pre-v3 tests keep describing the issue/revoke/catalog turns they are
     /// about; the grant turns themselves are pinned by
@@ -816,7 +816,7 @@ mod tests {
 
     fn tls_routes() -> HashMap<String, Vec<Reply>> {
         routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(42, "n", &key()))]),
             (TAGS_ROUTE, vec![(200, catalog_body(1))]),
         ])
@@ -1074,7 +1074,7 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_install_issues_one_read_key_and_zero_tags_is_connected() {
         let hub = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(42, "n", &key()))]),
             (TAGS_ROUTE, vec![(200, catalog_body(0))]),
         ]));
@@ -1103,7 +1103,7 @@ mod tests {
         );
         assert!(issue.body.contains(&format!("{APP_ID}-{INSTALLATION}-")));
         assert_eq!(issue.banto_client.as_deref(), Some("banto"));
-        // banto v3.0.0: the issue runs under the commissioning grant's bearer
+        // banto v3.0.0: the issue runs under the local_admin grant's bearer
         // (status -> grant -> issue -> logout), and the grant is logged out
         // exactly once, after the issue.
         assert_eq!(
@@ -1156,7 +1156,7 @@ mod tests {
         );
     }
 
-    /// banto v3.0.0: the Hub reports commissioning but refuses the grant to
+    /// banto v3.0.0: the Hub reports local_admin but refuses the grant to
     /// this caller (`403` - locked down meanwhile, or the app is not on the
     /// Hub's machine; `404` - a Hub without the grant). That is "needs
     /// pairing": nothing is issued, nothing is logged out, nothing is stored.
@@ -1164,7 +1164,7 @@ mod tests {
     async fn a_refused_grant_is_needs_pairing_and_nothing_is_issued() {
         for status in [403_u16, 404] {
             let hub = MockHub::start(routes(vec![
-                (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+                (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
                 (
                     GRANT_ROUTE,
                     vec![(status, String::from(r#"{"kind":"forbidden"}"#))],
@@ -1189,7 +1189,7 @@ mod tests {
     async fn a_locked_down_hub_is_never_self_issued_against() {
         let hub = MockHub::start(routes(vec![(
             STATUS_ROUTE,
-            vec![(200, commissioning_body(true))],
+            vec![(200, local_admin_body(true))],
         )]));
         let keys = Arc::new(MemoryKeyStore::new());
         let state = Arc::new(MemoryState::new());
@@ -1258,7 +1258,7 @@ mod tests {
         // The stored key: `refresh_catalog` judges exactly it.
         let hub = MockHub::start(routes(vec![
             (TAGS_ROUTE, vec![(401, String::from("{}"))]),
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (
                 ISSUE_ROUTE,
                 vec![(201, issued_body(43, "n2", "bh_second0_other-secret"))],
@@ -1315,7 +1315,7 @@ mod tests {
 
     /// #446: a stored key the Hub reports as tripped (`403 key_tripped`) is
     /// `KeyTripped` for `status`, and `connect` keeps it - no revoke, no
-    /// issue, no commissioning check.
+    /// issue, no local_admin check.
     #[tokio::test]
     async fn a_tripped_stored_key_is_key_tripped_and_connect_keeps_it() {
         let hub = MockHub::start(routes(vec![(
@@ -1397,7 +1397,7 @@ mod tests {
     #[tokio::test]
     async fn a_lost_keyring_revokes_the_old_id_and_re_issues_under_a_new_name() {
         let hub = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(99, "n", &key()))]),
             (TAGS_ROUTE, vec![(200, catalog_body(1))]),
             (
@@ -1444,7 +1444,7 @@ mod tests {
         // Hub B: no key for it in the keyring, so it has to issue - and it
         // happens to hand out the same id 7 (row ids are per-Hub).
         let hub_b = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(7, "n", &key()))]),
             (TAGS_ROUTE, vec![(200, catalog_body(0))]),
             (
@@ -1480,7 +1480,7 @@ mod tests {
     async fn returning_to_the_first_endpoint_reuses_its_key_but_has_forgotten_its_id() {
         let hub_a = MockHub::start(routes(vec![(TAGS_ROUTE, vec![(200, catalog_body(1))])]));
         let hub_b = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(5, "n", &key()))]),
             (TAGS_ROUTE, vec![(200, catalog_body(0))]),
         ]));
@@ -1514,7 +1514,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_keyring_account_is_reused_even_when_its_spelling_is_older() {
         let hub = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(1, "n", &key()))]),
             (TAGS_ROUTE, vec![(200, catalog_body(1))]),
         ]));
@@ -1558,7 +1558,7 @@ mod tests {
     #[tokio::test]
     async fn a_differently_spelled_equal_endpoint_is_the_same_hub() {
         let hub = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(99, "n", &key()))]),
             (TAGS_ROUTE, vec![(200, catalog_body(1))]),
             (
@@ -1593,7 +1593,7 @@ mod tests {
     #[tokio::test]
     async fn a_duplicate_name_is_retried_once_with_a_later_timestamp() {
         let hub = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (
                 ISSUE_ROUTE,
                 vec![
@@ -1623,7 +1623,7 @@ mod tests {
     #[tokio::test]
     async fn issuing_is_refused_for_admin_and_write_scopes_before_any_request() {
         let hub = MockHub::start(routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(1, "n", &key()))]),
         ]));
         let bootstrapper = harness(
@@ -1798,7 +1798,7 @@ mod tests {
 
     fn squat_routes() -> HashMap<String, Vec<Reply>> {
         routes(vec![
-            (STATUS_ROUTE, vec![(200, commissioning_body(false))]),
+            (STATUS_ROUTE, vec![(200, local_admin_body(false))]),
             (ISSUE_ROUTE, vec![(201, issued_body(42, "n", SQUAT_KEY))]),
             (TAGS_ROUTE, vec![(200, catalog_body(1))]),
         ])
