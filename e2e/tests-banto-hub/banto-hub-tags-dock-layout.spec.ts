@@ -569,7 +569,10 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 			await expect(logPanel()).toBeHidden();
 			await page.waitForTimeout(800);
 			expect(puts).toEqual([]);
-			expect(await localCopies()).toEqual([]);
+			// banto の保存の口（#791）は、部品が入れた配置（帯に直した既定）を最初の描画の写しに
+			// 控える。サーバーへは書かない。写しがあるなら帯の配置であること（次の最初の描画で
+			// 直していない既定を出さない）。
+			for (const [, value] of await localCopies()) expect(logIsBanded(value)).toBe(true);
 			expect(await savedLayout()).toBeNull();
 		} finally {
 			page.off('request', onRequest);
