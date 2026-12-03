@@ -2,7 +2,7 @@
  * 値を見張る窓（追加パネル `watch`、#1254。docs/hub/banto-hub-ui-improvement-proposal.md
  * §値を見張る窓）が持つ「見張っているタグの一覧」の純粋なロジックと保存値の形。
  * runes を使わないので単体テストできる（`watchListStore.ts` が localStorage と
- * `UiSettingsProvider` への配線を持つ。`dockLayout.ts` と `dockLayoutStore.ts` の分け方と同じ）。
+ * `UiSettingsProvider` への配線を持つ。純粋なキー・形を配線から分けるのは `dockLayout.ts` と同じ）。
  *
  * - 一覧はタグの id の配列（順序つき・重複なし・最大 {@link WATCH_LIMIT} 件）。窓は 1 つだけ。
  * - 保存は利用者ごと（サーバーは `hub.watch.v1`、localStorage の写しは持ち主ごと）。ドックの

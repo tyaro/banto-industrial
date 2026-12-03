@@ -1,320 +1,219 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { UiSettingsProvider } from '@banto/admin-core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SessionScope, UiSettingsProvider } from '@banto/admin-core';
+import { createDockState, createThreePaneLayoutTarget } from '@banto/dock-svelte';
 import { MemoryStorage } from './banto/testing/hubHttp';
 
 // 既定の provider（`getUiSettings()`）は使わない（各テストが代役を渡す）。
 vi.mock('./banto/setup', () => ({ getUiSettings: () => undefined }));
 
-import { createDockLayoutStore } from './dockLayoutStore';
-import { serializeDockLayout, type StoredDockLayout } from './dockLayout';
+import { createHubDockLayoutStore } from './dockLayoutStore';
 
-function layout(share: number): StoredDockLayout {
-	return {
+/**
+ * ここで試すのは Hub の決めごと（キー・持ち主・セッションの照合・外形の検証・beforeBaseline の配線）。
+ * 保存の口そのもの（debounce・順序・読み込みの勝ち負け）は banto の試験に任せる。
+ */
+
+const SETTING_KEY = 'hub.dock.v2.tags';
+const LOCAL_KEY = 'banto.dock.v2.tags:acct:1';
+const LEGACY_KEY = 'banto.dock.v2.tags.acct%3A1';
+
+function saved(share: number): string {
+	return JSON.stringify({
 		schema: 1,
 		panels: ['left', 'center'],
 		layout: { version: 4, floating: [], docked: { share } }
-	};
+	});
 }
 
-/** サーバーの代役。`get` は手で返せる（読み込みの前後の操作を作るため）。 */
 function fakeProvider(initial?: string) {
 	const values = new Map<string, string>();
-	if (initial !== undefined) values.set('hub.dock.v2.monitor', initial);
-	let gate: Promise<void> | null = null;
-	let failSet = false;
+	if (initial !== undefined) values.set(SETTING_KEY, initial);
 	const set = vi.fn(async (key: string, value: string) => {
-		if (failSet) throw new Error('offline');
 		values.set(key, value);
 		return { revision: '1' };
 	});
 	const provider = {
-		get: vi.fn(async (key: string) => {
-			if (gate) await gate;
-			return { value: values.get(key) ?? null, revision: '0' };
-		}),
-		set
-	} as unknown as UiSettingsProvider;
-	return {
-		provider,
-		values,
+		get: vi.fn(async (key: string) => ({ value: values.get(key) ?? null, revision: '0' })),
 		set,
-		hold() {
-			let release!: () => void;
-			gate = new Promise<void>((resolve) => (release = resolve));
-			return () => {
-				gate = null;
-				release();
-			};
-		},
-		failWrites(fail: boolean) {
-			failSet = fail;
+		remove: vi.fn(async () => ({ revision: '0' }))
+	} as unknown as UiSettingsProvider;
+	return { provider, values, set };
+}
+
+/** 部品（`ThreePaneDock`）の代役。復元は `status` を返す（`undefined` は既定）。 */
+function fakePane(start: string) {
+	let snapshot: unknown = JSON.parse(start);
+	return {
+		layoutSnapshot: () => snapshot,
+		restoreLayout: vi.fn(async (value: unknown) => {
+			if (value === undefined) {
+				snapshot = JSON.parse(start);
+				return { status: 'default', outcome: 'applied' };
+			}
+			snapshot = typeof value === 'string' ? JSON.parse(value) : value;
+			return { status: 'restored', outcome: 'applied' };
+		}),
+		set(next: string) {
+			snapshot = JSON.parse(next);
+		}
+	};
+}
+
+function setup(options: {
+	owner?: string | null;
+	storage?: MemoryStorage;
+	remote?: string;
+	session?: () => boolean;
+	beforeBaseline?: () => void;
+}) {
+	const storage = options.storage ?? new MemoryStorage();
+	const remote = fakeProvider(options.remote);
+	const pane = fakePane(saved(0.2));
+	let mounted: ReturnType<typeof fakePane> | undefined;
+	const target = createThreePaneLayoutTarget(createDockState(), () => mounted);
+	const store = createHubDockLayoutStore('tags', {
+		target,
+		provider: () => remote.provider,
+		storage: storage as unknown as Storage,
+		scope: {
+			owner: options.owner === undefined ? 'acct:1' : options.owner
+		} as unknown as SessionScope,
+		isCurrent: () => (options.session ?? (() => true))(),
+		...(options.beforeBaseline ? { beforeBaseline: options.beforeBaseline } : {})
+	});
+	return {
+		storage,
+		remote,
+		pane,
+		target,
+		store,
+		mount(status: string) {
+			mounted = pane;
+			target.attach(status);
 		}
 	};
 }
 
 async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await Promise.resolve();
+	for (let i = 0; i < 10; i++) await Promise.resolve();
 }
 
-describe('createDockLayoutStore', () => {
-	it('最初の描画には localStorage の写しを使う（壊れていれば使わない）', () => {
+afterEach(() => {
+	vi.useRealTimers();
+});
+
+describe('createHubDockLayoutStore（キー）', () => {
+	it('最初の描画には持ち主ごとの写し（banto.dock.v2.<page>:<持ち主>）を使う', () => {
 		const storage = new MemoryStorage();
-		storage.setItem('banto.dock.v2.monitor.account%3A1', serializeDockLayout(layout(0.3)));
-		const server = fakeProvider();
-		expect(
-			createDockLayoutStore('monitor', {
-				provider: server.provider,
-				storage: () => storage,
-				owner: () => 'account:1'
-			}).initial
-		).toEqual(layout(0.3));
-		storage.setItem('banto.dock.v2.monitor.account%3A1', '{broken');
-		expect(
-			createDockLayoutStore('monitor', {
-				provider: server.provider,
-				storage: () => storage,
-				owner: () => 'account:1'
-			}).initial
-		).toBeUndefined();
+		storage.setItem(LOCAL_KEY, saved(0.3));
+		const t = setup({ storage });
+		expect(t.target.initialLayout).toBe(saved(0.3));
 	});
 
-	it('マウント時の配置（最初の save）は書かずに基準にする', async () => {
+	it('旧い形の写し（banto.dock.v2.<page>.<持ち主>）は読まない', () => {
 		const storage = new MemoryStorage();
-		const server = fakeProvider();
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => storage,
-			owner: () => 'account:1'
-		});
-		store.save(layout(0.2));
-		expect(await store.loadSaved()).toBeUndefined();
-		await settle();
-		expect(storage.getItem('banto.dock.v2.monitor.account%3A1')).toBeNull();
-		expect(server.set).not.toHaveBeenCalled();
+		storage.setItem(LEGACY_KEY, saved(0.3));
+		const t = setup({ storage });
+		expect(t.target.initialLayout).toBeUndefined();
 	});
 
-	it('サーバーの保存値を返し（当てるのは呼び出し側）、当てた後の save は送り直さない', async () => {
+	it('外形の違う写しは使わない（既定で始める）', () => {
 		const storage = new MemoryStorage();
-		const server = fakeProvider(serializeDockLayout(layout(0.4)));
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => storage,
-			owner: () => 'account:1'
-		});
-		store.save(layout(0.2));
-		expect(await store.loadSaved()).toEqual(layout(0.4));
-		// 呼び出し側が restoreLayout した結果の save。写しは更新し、サーバーへは送らない。
-		store.save(layout(0.4));
-		await settle();
-		expect(storage.getItem('banto.dock.v2.monitor.account%3A1')).toBe(
-			serializeDockLayout(layout(0.4))
-		);
-		expect(server.set).not.toHaveBeenCalled();
+		storage.setItem(LOCAL_KEY, '{"schema":2}');
+		const t = setup({ storage });
+		expect(t.target.initialLayout).toBeUndefined();
 	});
 
-	it('サーバーの値が今の配置と同じなら返さない', async () => {
-		const server = fakeProvider(serializeDockLayout(layout(0.2)));
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => new MemoryStorage(),
-			owner: () => 'account:1'
-		});
-		store.save(layout(0.2));
-		expect(await store.loadSaved()).toBeUndefined();
-	});
-
-	it('読み終わる前に利用者が変えたら、サーバーの値は返さずに最新の変更を送る', async () => {
+	it('持ち主が分からなければ写しを読まず、書きもしない', async () => {
+		vi.useFakeTimers();
 		const storage = new MemoryStorage();
-		const server = fakeProvider(serializeDockLayout(layout(0.4)));
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => storage,
-			owner: () => 'account:1'
-		});
-		const release = server.hold();
-		store.save(layout(0.2));
-		const loading = store.loadSaved();
-		store.save(layout(0.25));
-		store.save(layout(0.3));
-		// 写しは同期で書く。サーバーへは読み終わるまで送らない。
-		expect(storage.getItem('banto.dock.v2.monitor.account%3A1')).toBe(
-			serializeDockLayout(layout(0.3))
-		);
-		expect(server.set).not.toHaveBeenCalled();
-		release();
-		expect(await loading).toBeUndefined();
-		await settle();
-		expect(server.set).toHaveBeenCalledTimes(1);
-		expect(server.values.get('hub.dock.v2.monitor')).toBe(serializeDockLayout(layout(0.3)));
-	});
-
-	it('読み終えた後の変更は送る。同じ配置は送らない', async () => {
-		const server = fakeProvider();
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => new MemoryStorage(),
-			owner: () => 'account:1'
-		});
-		store.save(layout(0.2));
-		await store.loadSaved();
-		store.save(layout(0.3));
-		await settle();
-		store.save(layout(0.3));
-		await settle();
-		expect(server.set).toHaveBeenCalledTimes(1);
-		expect(server.values.get('hub.dock.v2.monitor')).toBe(serializeDockLayout(layout(0.3)));
-	});
-
-	it('rebase は送らずに基準を置き直す（その後の同じ配置は送らず、違う配置は送る）', async () => {
-		const server = fakeProvider();
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => new MemoryStorage(),
-			owner: () => 'account:1'
-		});
-		store.save(layout(0.2));
-		await store.loadSaved();
-		store.rebase(layout(0.4));
-		store.save(layout(0.4));
-		await settle();
-		expect(server.set).not.toHaveBeenCalled();
-		store.save(layout(0.5));
-		await settle();
-		expect(server.set).toHaveBeenCalledTimes(1);
-	});
-
-	it('送信に失敗した値は保存済みにせず、次の変更で最新を送り直す', async () => {
-		const server = fakeProvider();
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => new MemoryStorage(),
-			owner: () => 'account:1'
-		});
-		store.save(layout(0.2));
-		await store.loadSaved();
-		server.failWrites(true);
-		store.save(layout(0.3));
-		await settle();
-		expect(server.values.has('hub.dock.v2.monitor')).toBe(false);
-		server.failWrites(false);
-		store.save(layout(0.35));
-		await settle();
-		expect(server.values.get('hub.dock.v2.monitor')).toBe(serializeDockLayout(layout(0.35)));
-	});
-
-	it('localStorage が書けなくても続ける', async () => {
-		const broken = {
-			getItem: () => null,
-			setItem: () => {
-				throw new Error('quota');
-			}
-		} as Pick<Storage, 'getItem' | 'setItem'>;
-		const server = fakeProvider();
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => broken,
-			owner: () => 'account:1'
-		});
-		store.save(layout(0.2));
-		await store.loadSaved();
-		expect(() => store.save(layout(0.3))).not.toThrow();
-		await settle();
-		expect(server.values.get('hub.dock.v2.monitor')).toBe(serializeDockLayout(layout(0.3)));
-	});
-
-	it('dispose の後は読み込みの結果を返さず、保存もしない', async () => {
-		const storage = new MemoryStorage();
-		const server = fakeProvider(serializeDockLayout(layout(0.4)));
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => storage,
-			owner: () => 'account:1'
-		});
-		const release = server.hold();
-		store.save(layout(0.2));
-		const loading = store.loadSaved();
-		store.dispose();
-		release();
-		expect(await loading).toBeUndefined();
-		store.save(layout(0.3));
-		await settle();
-		expect(storage.getItem('banto.dock.v2.monitor.account%3A1')).toBeNull();
-		expect(server.set).not.toHaveBeenCalled();
-	});
-	it('写しはログインの利用者ごと: A の配置を B の最初の描画に使わない', () => {
-		const storage = new MemoryStorage();
-		const server = fakeProvider();
-		const make = (owner: string | null) =>
-			createDockLayoutStore('monitor', {
-				provider: server.provider,
-				storage: () => storage,
-				owner: () => owner
-			});
-		const a = make('account:1');
-		a.save(layout(0.5));
-		a.save(layout(0.2));
-		expect(storage.getItem('banto.dock.v2.monitor.account%3A1')).toBe(
-			serializeDockLayout(layout(0.2))
-		);
-		expect(make('account:2').initial).toBeUndefined();
-		expect(make('account:1').initial).toEqual(layout(0.2));
-	});
-
-	it('前のページ名だけのキーは読まない', () => {
-		const storage = new MemoryStorage();
-		storage.setItem('banto.dock.monitor', serializeDockLayout(layout(0.3)));
-		const store = createDockLayoutStore('monitor', {
-			provider: fakeProvider().provider,
-			storage: () => storage,
-			owner: () => 'account:1'
-		});
-		expect(store.initial).toBeUndefined();
-	});
-
-	it('前の版のキー（ログのパネルを足す前、#1253）は読まない', async () => {
-		const storage = new MemoryStorage();
-		storage.setItem('banto.dock.monitor.account%3A1', serializeDockLayout(layout(0.3)));
-		const server = fakeProvider();
-		server.values.set('hub.dock.monitor', serializeDockLayout(layout(0.3)));
-		const store = createDockLayoutStore('monitor', {
-			provider: server.provider,
-			storage: () => storage,
-			owner: () => 'account:1'
-		});
-		expect(store.initial).toBeUndefined();
-		store.save(layout(0.2));
-		expect(await store.loadSaved()).toBeUndefined();
-	});
-
-	it('利用者が分からないときは写しを読まず、書きもしない', () => {
-		const storage = new MemoryStorage();
-		storage.setItem('banto.dock.monitor', serializeDockLayout(layout(0.3)));
+		storage.setItem('banto.dock.v2.tags', saved(0.3));
+		storage.setItem('banto.dock.v2.tags:null', saved(0.3));
 		const setItem = vi.spyOn(storage, 'setItem');
-		const getItem = vi.spyOn(storage, 'getItem');
-		const store = createDockLayoutStore('monitor', {
-			provider: fakeProvider().provider,
-			storage: () => storage,
-			owner: () => null
-		});
-		expect(store.initial).toBeUndefined();
-		store.save(layout(0.5));
-		store.save(layout(0.2));
-		expect(getItem).not.toHaveBeenCalled();
+		const t = setup({ owner: null, storage });
+		expect(t.target.initialLayout).toBeUndefined();
+		t.mount('fresh');
+		void t.store.commit(JSON.parse(saved(0.4)), 'user');
+		await vi.advanceTimersByTimeAsync(600);
 		expect(setItem).not.toHaveBeenCalled();
+		// 本体（provider）へは書く。
+		expect(t.remote.set).toHaveBeenCalledWith(SETTING_KEY, saved(0.4));
 	});
 
-	it('作った後に持ち主が替わったら写しを書かない', () => {
+	it('利用者の変更は hub.dock.v2.<page> と写しへ書く', async () => {
+		vi.useFakeTimers();
+		const t = setup({});
+		t.mount('fresh');
+		await t.store.load();
+		const outcome = t.store.commit(JSON.parse(saved(0.4)), 'user');
+		await vi.advanceTimersByTimeAsync(600);
+		expect(await outcome).toBe('saved');
+		expect(t.remote.values.get(SETTING_KEY)).toBe(saved(0.4));
+		expect(t.storage.getItem(LOCAL_KEY)).toBe(saved(0.4));
+	});
+
+	it('provider の保存値を当てる（外形の違う値は使わず既定へ）', async () => {
+		const t = setup({ remote: saved(0.35) });
+		t.mount('fresh');
+		await t.store.load();
+		await settle();
+		expect(t.pane.restoreLayout).toHaveBeenCalledWith(saved(0.35));
+
+		const bad = setup({ remote: '{"schema":1,"panels":"x"}' });
+		bad.mount('fresh');
+		await bad.store.load();
+		await settle();
+		expect(bad.pane.restoreLayout).not.toHaveBeenCalledWith('{"schema":1,"panels":"x"}');
+	});
+});
+
+describe('createHubDockLayoutStore（持ち主の照合）', () => {
+	it('セッションが替わった後の変更は、provider にも写しにも書かない', async () => {
+		vi.useFakeTimers();
+		let same = true;
+		const t = setup({ session: () => same });
+		t.mount('fresh');
+		await t.store.load();
+		same = false;
+		expect(await t.store.commit(JSON.parse(saved(0.4)), 'user')).toBe('dropped');
+		await vi.advanceTimersByTimeAsync(600);
+		expect(t.remote.set).not.toHaveBeenCalled();
+		// 写しはマウント時の既定のまま（替わった後の変更は書かない）。
+		expect(t.storage.getItem(LOCAL_KEY)).toBe(saved(0.2));
+	});
+
+	it('読んでいる間にセッションが替わったら、読んだ値を当てない', async () => {
+		let same = true;
+		const t = setup({ remote: saved(0.35), session: () => same });
+		t.mount('fresh');
+		const loading = t.store.load();
+		same = false;
+		await loading;
+		await settle();
+		expect(t.pane.restoreLayout).not.toHaveBeenCalled();
+	});
+});
+
+describe('createHubDockLayoutStore（beforeBaseline）', () => {
+	it('既定で始めたときだけ呼び、直した配置は基準になって書かれない', async () => {
+		vi.useFakeTimers();
+		let t!: ReturnType<typeof setup>;
+		const beforeBaseline = vi.fn(() => t.pane.set(saved(0.9)));
+		t = setup({ beforeBaseline });
+		t.mount('fresh');
+		expect(beforeBaseline).toHaveBeenCalledTimes(1);
+		// 部品が直した配置を報告しても、基準と同じなので書かない。
+		expect(await t.store.commit(JSON.parse(saved(0.9)), 'user')).toBe('unchanged');
+		await vi.advanceTimersByTimeAsync(600);
+		expect(t.remote.set).not.toHaveBeenCalled();
+	});
+
+	it('写し（保存値）から始めたときは呼ばない', () => {
 		const storage = new MemoryStorage();
-		let owner: string | null = 'account:1';
-		const store = createDockLayoutStore('monitor', {
-			provider: fakeProvider().provider,
-			storage: () => storage,
-			owner: () => owner
-		});
-		store.save(layout(0.5));
-		owner = 'account:2';
-		store.save(layout(0.2));
-		expect(storage.getItem('banto.dock.v2.monitor.account%3A1')).toBeNull();
-		expect(storage.getItem('banto.dock.v2.monitor.account%3A2')).toBeNull();
+		storage.setItem(LOCAL_KEY, saved(0.3));
+		const beforeBaseline = vi.fn();
+		const t = setup({ storage, beforeBaseline });
+		t.mount('restored');
+		expect(beforeBaseline).not.toHaveBeenCalled();
 	});
 });

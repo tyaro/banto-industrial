@@ -71,15 +71,18 @@ describe('lowScreenDefaultLayout', () => {
 	});
 });
 
-describe('lowScreenLogBand（狭い表示: 控えた広い配置を置き換える、PR #1270 のレビュー）', () => {
-	function setup(options: { narrow: boolean; height?: number }) {
+describe('lowScreenLogBand（banto の保存の口の beforeBaseline と「既定に戻す」、banto#791）', () => {
+	function setup(options: { narrow: boolean; height?: number; resetOutcome?: string }) {
 		let kept = defaultLayout(800);
 		const restored: unknown[] = [];
+		const hydrated: string[] = [];
+		const committed: unknown[] = [];
+		let banded = 0;
 		let finishRestore: (() => void) | null = null;
 		const pane: LogBandPane = {
 			resetLayout: async () => {
 				kept = defaultLayout(800);
-				return 'applied';
+				return options.resetOutcome ?? 'applied';
 			},
 			layoutSnapshot: () => ({ schema: 1, panels: [], layout: kept }),
 			restoreLayout: (saved) =>
@@ -91,86 +94,10 @@ describe('lowScreenLogBand（狭い表示: 控えた広い配置を置き換え�
 					};
 				})
 		};
+		let current: LogBandPane | undefined = pane;
 		const band = lowScreenLogBand({
-			pane: () => pane,
+			pane: () => current,
 			// 狭い表示ではログが木に無い（部品の口は動かせない）。
-			dock: { autoHideRegion: () => !options.narrow },
-			narrow: () => options.narrow,
-			viewportHeight: () => options.height ?? 800
-		});
-		return {
-			band,
-			restored,
-			finish: async () => {
-				finishRestore?.();
-				await new Promise((r) => setTimeout(r, 0));
-			},
-			kept: () => kept
-		};
-	}
-
-	it('狭い表示で既定から始めたら、控えをログを帯にした配置で置き換え、済むまで保存を止める', async () => {
-		const t = setup({ narrow: true });
-		t.band.onRestore('fresh');
-		t.band.beforeBaseline();
-		expect(t.band.holding()).toBe(true);
-		expect(t.restored).toHaveLength(1);
-		const layout = (t.restored[0] as { layout: DockLayout }).layout;
-		expect(dockedIds(layout.autoHidden?.[0]?.node ?? null)).toEqual(['log']);
-		await t.finish();
-		expect(t.band.holding()).toBe(false);
-	});
-
-	it('保存値から始めた・高い画面なら置き換えない', async () => {
-		const saved = setup({ narrow: true });
-		saved.band.onRestore('restored');
-		saved.band.beforeBaseline();
-		expect(saved.restored).toEqual([]);
-		expect(saved.band.holding()).toBe(false);
-		const tall = setup({ narrow: true, height: 1080 });
-		tall.band.onRestore('fresh');
-		tall.band.beforeBaseline();
-		await new Promise((r) => setTimeout(r, 0));
-		expect(tall.restored).toEqual([]);
-		expect(tall.band.holding()).toBe(false);
-	});
-
-	it('狭い表示の「既定に戻す」は、戻した既定を帯にして控えを置き換える（済むまで保存を止める）', async () => {
-		const t = setup({ narrow: true });
-		t.band.onRestore('restored');
-		const reset = t.band
-			.viewItems([{ kind: 'action', id: 'reset-layout', label: '戻す', onSelect: () => {} }])
-			.find((item) => item.kind === 'action');
-		(reset as { onSelect: () => void }).onSelect();
-		expect(t.band.holding()).toBe(true);
-		await new Promise((r) => setTimeout(r, 0));
-		expect(t.restored).toHaveLength(1);
-		await t.finish();
-		expect(t.band.holding()).toBe(false);
-		expect(dockedIds(t.kept().autoHidden?.[0]?.node ?? null)).toEqual(['log']);
-	});
-});
-
-describe('lowScreenLogBand.restoreSaved（サーバーの保存値、PR #1270 再レビュー P2）', () => {
-	function setup(options: { status: string; narrow?: boolean; height?: number }) {
-		let kept = defaultLayout(800);
-		const restored: unknown[] = [];
-		let banded = 0;
-		const pane: LogBandPane = {
-			resetLayout: async () => 'applied',
-			layoutSnapshot: () => ({ schema: 1, panels: [], layout: kept }),
-			restoreLayout: async (saved) => {
-				restored.push(saved);
-				// 部品は保存値を採らなければ開いた既定を当てる。
-				kept =
-					options.status === 'default'
-						? defaultLayout(800)
-						: (saved as { layout: DockLayout }).layout;
-				return { status: options.status, outcome: 'applied' };
-			}
-		};
-		const band = lowScreenLogBand({
-			pane: () => pane,
 			dock: {
 				autoHideRegion: () => {
 					if (options.narrow) return false;
@@ -178,64 +105,104 @@ describe('lowScreenLogBand.restoreSaved（サーバーの保存値、PR #1270 �
 					return true;
 				}
 			},
-			narrow: () => options.narrow ?? false,
-			viewportHeight: () => options.height ?? 720
+			narrow: () => options.narrow,
+			target: () => ({
+				hydrate: (json: string) => {
+					hydrated.push(json);
+					return true;
+				}
+			}),
+			commit: (saved, reason) => committed.push({ saved, reason }),
+			viewportHeight: () => options.height ?? 800
 		});
-		return { band, pane, restored, banded: () => banded };
+		const resetItem = () =>
+			band
+				.viewItems([{ kind: 'action', id: 'reset-layout', label: '戻す', onSelect: () => {} }])
+				.find((item) => item.kind === 'action') as { onSelect: () => void };
+		return {
+			band,
+			restored,
+			hydrated,
+			committed,
+			banded: () => banded,
+			resetItem,
+			detach: () => (current = undefined),
+			finish: async () => {
+				finishRestore?.();
+				await flush();
+			},
+			kept: () => kept
+		};
 	}
 	const flush = () => new Promise((r) => setTimeout(r, 0));
 
-	it('部品が既定へ戻した（default）なら、低い画面では帯にし、済むまで保存を止め、基準に置き直す', async () => {
-		const t = setup({ status: 'default' });
-		t.band.onRestore('fresh');
+	it('広い表示の既定は、dock で同期に帯にする（控えは置き換えない）', () => {
+		const t = setup({ narrow: false });
 		t.band.beforeBaseline();
 		expect(t.banded()).toBe(1);
-		t.band.restoreSaved(t.pane, { schema: 1, panels: [], layout: {} });
-		expect(t.band.holding()).toBe(true);
-		await flush();
-		expect(t.banded()).toBe(2);
-		expect(t.band.holding()).toBe(false);
-		expect(t.band.rebaseline()).toBe(true);
-		expect(t.band.rebaseline()).toBe(false);
+		expect(t.hydrated).toEqual([]);
 	});
 
-	it('狭い表示で default なら、控えを帯にした配置で置き換える', async () => {
-		const t = setup({ status: 'default', narrow: true });
-		t.band.restoreSaved(t.pane, { schema: 1, panels: [], layout: {} });
-		await flush();
-		expect(t.restored).toHaveLength(2);
-		const layout = (t.restored[1] as { layout: DockLayout }).layout;
+	it('狭い表示の既定は、控えをログを帯にした配置で置き換える（保存の口の対象の hydrate）', () => {
+		const t = setup({ narrow: true });
+		t.band.beforeBaseline();
+		expect(t.hydrated).toHaveLength(1);
+		const layout = (JSON.parse(t.hydrated[0]!) as { layout: DockLayout }).layout;
 		expect(dockedIds(layout.autoHidden?.[0]?.node ?? null)).toEqual(['log']);
-		expect(t.band.holding()).toBe(false);
-		expect(t.band.rebaseline()).toBe(true);
+		expect(dockedIds(layout.docked)).not.toContain('log');
+		expect(t.restored).toEqual([]);
+		expect(t.committed).toEqual([]);
 	});
 
-	it('高い画面で default なら帯にしないが、保存もしない（基準に置き直す）', async () => {
-		const t = setup({ status: 'default', height: 1080 });
-		t.band.restoreSaved(t.pane, { schema: 1, panels: [], layout: {} });
-		await flush();
-		expect(t.banded()).toBe(0);
-		expect(t.band.rebaseline()).toBe(true);
-	});
-
-	it('保存値を採った（restored・repaired）なら補正せず、基準にも置き直さない（利用者の配置に従う）', async () => {
-		for (const status of ['restored', 'repaired']) {
-			const t = setup({ status });
-			t.band.restoreSaved(t.pane, { schema: 1, panels: [], layout: defaultLayout(800) });
-			await flush();
+	it('高い画面では何もしない', () => {
+		for (const narrow of [false, true]) {
+			const t = setup({ narrow, height: 1080 });
+			t.band.beforeBaseline();
 			expect(t.banded()).toBe(0);
-			expect(t.restored).toHaveLength(1);
-			expect(t.band.holding()).toBe(false);
-			expect(t.band.rebaseline()).toBe(false);
+			expect(t.hydrated).toEqual([]);
 		}
 	});
 
-	it('保存値を当て始めた後の最初の基準では補正しない（復元の側が補正する）', async () => {
-		const t = setup({ status: 'restored' });
-		t.band.onRestore('fresh');
-		t.band.restoreSaved(t.pane, { schema: 1, panels: [], layout: defaultLayout(800) });
-		t.band.beforeBaseline();
+	it('広い表示の「既定に戻す」は、戻した後に dock で帯にする（保存は部品の知らせに任せる）', async () => {
+		const t = setup({ narrow: false });
+		t.resetItem().onSelect();
 		await flush();
-		expect(t.banded()).toBe(0);
+		expect(t.banded()).toBe(1);
+		expect(t.committed).toEqual([]);
+	});
+
+	it('狭い表示の「既定に戻す」は、戻した既定を帯にして控えを置き換え、済んだ配置を利用者の変更として保存する', async () => {
+		const t = setup({ narrow: true });
+		t.resetItem().onSelect();
+		await flush();
+		expect(t.restored).toHaveLength(1);
+		expect(t.committed).toEqual([]);
+		await t.finish();
+		expect(dockedIds(t.kept().autoHidden?.[0]?.node ?? null)).toEqual(['log']);
+		expect(t.committed).toEqual([
+			{ saved: { schema: 1, panels: [], layout: t.kept() }, reason: 'user' }
+		]);
+		expect(t.hydrated).toEqual([]);
+	});
+
+	it('「既定に戻す」が断られた・枠が外れた・後から新しい既定が来たら補正しない', async () => {
+		const refused = setup({ narrow: false, resetOutcome: 'refused' });
+		refused.resetItem().onSelect();
+		await flush();
+		expect(refused.banded()).toBe(0);
+
+		const gone = setup({ narrow: true });
+		gone.resetItem().onSelect();
+		await flush();
+		gone.detach();
+		await gone.finish();
+		expect(gone.committed).toEqual([]);
+
+		const superseded = setup({ narrow: true });
+		superseded.resetItem().onSelect();
+		await flush();
+		superseded.band.beforeBaseline();
+		await superseded.finish();
+		expect(superseded.committed).toEqual([]);
 	});
 });
