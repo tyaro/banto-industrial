@@ -6,9 +6,9 @@
  * （`createSavedSetting` は PUT の失敗を再送せず、読みの成功の時点で操作を捨てていた: P2-1）。
  *
  * 正は「サーバーの値 + まだ確かめられていない操作」:
- * - `base`: 最後に確かめたサーバーの一覧（`null` は一度も読めていない）。
- * - `ops`: まだ確かめられていない利用者の操作（足す・外す・すべて外す）。**PUT が成功する
- *   まで捨てない**。
+ * - `base`: 最後に確かめたサーバーの一覧と、その値の控え `applied`（`null` は一度も読めていない）。
+ * - `ops`: まだ確かめられていない利用者の操作（足す・外す・すべて外す）。操作ごとに一意の id を
+ *   持つ（下の「操作の束を冪等にする」）。**PUT が成功するまで捨てない**。
  * - `dead`: 消えたと確かめたタグの id。操作の列には入れない。表示から外し、利用者の操作で
  *   PUT するついでにだけ保存の一覧から落とす（古いタグ一覧を根拠に、自動で消すための PUT は
  *   しない: P2-2）。上限（`WATCH_LIMIT`）は `dead` を除いた件数で数える。
@@ -27,12 +27,29 @@
  *   してよい）。それ以外の失敗は「不明」で、`dead` に入れず上限にも数える（確かめられない物を
  *   勝手に消さない）。窓は不明の id を「確かめられないタグ」の行として出し、外せるようにする。
  * - 照会の途中で dispose されたら結果を当てない。
- * - 表示（`list`）= `base`（無ければ写し）から `dead` を除き、`ops` を当てたもの。
+ * - 表示（`list`）= `base`（無ければ写し）から `dead` を除き、`ops` のうち `base` の控えに無い
+ *   ものを当てたもの。
+ *
+ * 操作の束を冪等にする（2026-12-03 オーナー決定、PR #1393 のオーナーのレビュー）: 上限があるので、
+ * 操作の束はそのままでは冪等でない。たとえば 100 件の `[1…98, 150, 151]` に「151 を外す → 150・151
+ * を順に足す → 150 を外す → 200 を足す」を当てると `[1…98, 151, 200]` になる。これを書いて応答だけ
+ * 失われ、その間に別のタブが 1 を外して 300 を足すと、読み直した値に同じ束を当て直したときに 151 が
+ * 上限で落ち、保存済みの 151 が消えて 99 件になる。そこで、操作ごとに一意の id（`newOpId`）を持たせ、
+ * 保存する値に、その値に当て済みの操作の id の控え `applied`（新しい順、`watchList.ts` の
+ * `WATCH_APPLIED_LOG` = 128 件まで。`{ schema: 1, tags, applied }`）を残す。当てるときは、
+ * 控えに id のある操作を飛ばし（もう入っている）、残りだけを当てる。これで自分の結果にもう一度
+ * 当てても同じになり、入った操作を二度当てない。別のタブ（同じ版）も、読んだ控えに自分の id を
+ * 足して書くので、控えは引き継がれる。
+ * 控えが無い・壊れている旧い値は、空の控えとして読む。
+ * 上限で落ちた件数の知らせ: 書き込みが入った・入ったか分からないときに、その書き込みで操作ごとに
+ * 上限で落とした件数を覚え（`limitCounts`）、飛ばした操作はその件数を数える。conflict など確かに
+ * 書かれなかった書き込みでは覚えない（当て直しで数え直す）。
  *
  * 周回（1 本だけ）:
  * 1. その時点の操作の数 `n` を控え、`provider.get` で読む（provider は同じキーの書き込みを
  *    待ってから読む）。
- * 2. 先頭 `n` 件の操作を、いま分かっている `dead` だけで当てる。**上限で落ちる件数が 0 なら
+ * 2. 先頭 `n` 件の操作のうち、読んだ値の控えに無いものを、いま分かっている `dead` だけで当てる
+ *    （控えにある操作は飛ばし、上限で落ちる件数にも数えない）。**上限で落ちる件数が 0 なら
  *    照会を待たずに 3 へ進む**（「すべて外す」・外す・枠に収まる追加は、在否の API が無応答でも
  *    止まらない。消えたと確定した id を落とすのは「ついで」で、急がない。表示のための照会
  *    （`setKnownLiveIds`）は別に走る）。落ちる件数が 1 以上のときだけ、サーバーの値と操作で足す
@@ -40,48 +57,68 @@
  *    {@link VERIFY_BUDGET_MS} まで**待つ。期限で打ち切った id は不明のまま上限に数える。結果は 1 件ずつ届き次第
  *    `dead` に入れる（ほかの id が遅くても、確定した分は期限の判定に使う）。期限（または全件の
  *    確定）の後に、その時点の `dead` で当て直す。期限の後に届いた結果は表示だけ更新する。
- * 3. サーバーの値（壊れていれば空）から `dead` を除き、先頭 `n` 件の操作を当てる。`n === 0`
- *    なら当てず書かない（`base` = サーバーの値）。
- * 4. 結果がサーバーの値と違う（壊れた値に操作で中身ができた場合も）なら `provider.set` で書く。
- * 5. 成功したら `base` を結果にし、先頭 `n` 件の操作を捨て、写しを書く。`known` があれば、一覧に
- *    新しく見えた id の表示のための照会を待たずに走らせる（保存はしない）。周回の間に来た操作が
- *    残っていれば、すぐ次の周回。サーバーの値に当てて上限で落ちた件数は `onChange` で渡す
- *    （上限の最終の判定はここだけ。`apply` の手元の判定は仮で、知らせない。操作は成功の
- *    ときだけ捨てるので、同じ操作の上限超えを二度知らせない）。
+ * 3. サーバーの値（壊れていれば一覧も控えも空）から `dead` を除き、先頭 `n` 件の操作のうち控えに
+ *    無いものを当てる。`n === 0` なら当てず書かない（`base` = サーバーの値）。
+ * 4. 新しく当てる操作があり、一覧が変わる（壊れた値に操作で中身ができた場合も）なら、条件付きで
+ *    書く（`updateUiSetting`、tyaro/banto#786）。書く値は、一覧に操作を当てた結果と、控えに当てた
+ *    操作の id を足したもの。一覧が変わらない（重複の追加・上限で全部落ちる追加など）なら書かない
+ *    （何も保存しないので、その操作は成功で捨てて当て直すことが無く、控えに残さなくてよい）。
+ *    別のタブが間に書いて `conflict` になったら、その値に当て直す（apply は同期で、控えで当て済みの
+ *    操作を飛ばすので何度当ててもよい。新しく当てる操作が無ければ書かない）。応答だけ
+ *    失われた書き込みは送り直さず、読み直して確かめる（違う値なら当て直す）。セッションが替わったら
+ *    `unauthorized` で止まる。
+ *    上限で操作を落とす値を書くのは、書く相手の値と、新しく当てる操作で足す id のどれもが `dead`・
+ *    `known` にあるか、この周回で照会を済ませた（`verifyWithin` に渡した）ものであるときだけ。
+ *    そうでなければ書かずに周回をやり直す（次の周回は最初の GET で上限超えになり照会が走る。
+ *    PR #1393 のレビュー）。
+ * 5. 成功したら `base` を書いた値（一覧と控え）にし、先頭 `n` 件の操作を捨て、写しを書く。`known`
+ *    があれば、一覧に新しく見えた id の表示のための照会を待たずに走らせる（保存はしない）。周回の間に
+ *    来た操作が残っていれば、すぐ次の周回。上限で落ちた件数（今回当てた操作の分と、飛ばした操作の
+ *    覚えた分）は `onChange` で渡す（上限の最終の判定はここだけ。`apply` の手元の判定は仮で、
+ *    知らせない。操作は成功のときだけ捨てるので、同じ操作の上限超えを二度知らせない）。
  * 6. 失敗したら操作は残す。`unauthorized`・`forbidden`、または持ち主が替わったら `blocked` で
  *    止める（自動で再送しない、写しも書かない）。それ以外は {@link RETRY_BASE_MS} から倍々に
  *    {@link RETRY_MAX_MS} を上限に待って再送する（ページが隠れている間は待つ）。新しい操作・
  *    `retryNow()`（config_changed・窓の「今すぐ再試行」）は待ちを打ち切ってすぐ周回する。
  *
- * 操作は当て直しても同じ結果になる（足すは重複を足さず、外すは無ければ何もしない）。PUT が
- * 届いて応答だけ失われても、次の周回の GET に入っているので PUT なしで確定する。別のタブが
- * 足した分も、毎回サーバーの値に当てるので消えない。
+ * 操作は当て直しても同じ結果になる（控えにある操作は飛ばす。足すは重複を足さず、外すは無ければ
+ * 何もしない）。PUT が届いて応答だけ失われても、次の周回の GET の控えに入っているので PUT なしで
+ * 確定する。別のタブが足した分も、毎回サーバーの値に当てるので消えない。
  *
  * 写し（localStorage `banto.watch.v1.<持ち主>`）: 最初の描画に使う。書くのは周回の成功の後だけ、
  * かつ持ち主が作った時点と同じときだけ。持ち主が分からなければ読まず書かない。デスクトップ版は
  * 起動ごとに origin が変わり localStorage が消えるので、本体はサーバー（`hub.watch.v1`）。
  *
  * 受け入れる残りの穴（制約）:
- * - GET と PUT の間に同じ利用者の別のタブが書くと、その書き込みを上書きし得る。ui-settings に
- *   条件付きの PUT が無いため。tyaro/banto#786（ui-settings の条件付き PUT と、
- *   `createSavedSetting` の失敗の再送）を提案した。入ったら手順 4 を条件付きにし、合わなければ
- *   1 からやり直す。
  * - 保存が成功する前にページを離れた操作は失われる（窓に「保存中」「保存できていません」を
  *   出して知らせる）。
- * - `clear` の再送は、間に別のタブが足した分も消す。
+ * - `clear`（すべて外す）は、書く時点の値の全部を外す。条件付きにしても、別のタブが先に足した分も外す。
+ * - 控えは `WATCH_APPLIED_LOG`（128）件まで。応答の失われた書き込みを確かめる前に、他のタブの操作が
+ *   それを超えて積まれると、古い id が控えから消え、その操作をもう一度当て得る（1 回の束がその件数を
+ *   超えたときも、古い操作の id は残らない）。
+ * - 旧い版（控えを知らない）のタブが書くと控えが消え、その値への当て直しは前と同じく冪等でない。
  */
-import { getSessionController, type UiSettingsProvider } from '@banto/admin-core';
+import {
+	getSessionController,
+	ProviderError,
+	updateUiSetting,
+	type UiSettingsProvider
+} from '@banto/admin-core';
 import { getUiSettings } from './banto/setup';
 import {
 	applyWatchOp,
 	parseWatchList,
+	parseWatchValue,
+	recordApplied,
 	sameWatchList,
 	serializeWatchList,
+	serializeWatchValue,
 	watchListKeys,
 	withoutDeadInOp,
 	withoutIds,
 	type AddResult,
-	type WatchOp
+	type WatchOp,
+	type WatchValue
 } from './watchList';
 
 /** 周回に失敗したときの最初の待ち（倍々に延ばす）。 */
@@ -160,6 +197,42 @@ export interface WatchListStoreDeps {
 		ids: readonly number[],
 		onResult?: (id: number, presence: TagPresence) => void
 	) => Promise<Map<number, TagPresence>>;
+	/** 操作の一意の id を作る（既定は `crypto.randomUUID()`）。テスト用。 */
+	newOpId?: () => string;
+}
+
+/** 溜めている操作と、その一意の id（保存する値の控え `applied` に残す）。 */
+interface PendingOp {
+	op: WatchOp;
+	id: string;
+}
+
+/** 操作の束をある値に当てた結果。 */
+interface AppliedBatch {
+	/** 当てた後の一覧（`dead` を除く）。 */
+	list: number[];
+	/** 上限で落ちた件数（今回当てた操作の分 + 飛ばした操作の覚えた分）。知らせに使う。 */
+	overLimit: number;
+	/** 今回当てた操作だけの上限で落ちた件数（照会するか・書かずにやり直すかの判定に使う）。 */
+	freshOverLimit: number;
+	/** 今回当てた操作の id（当てた順）。空なら書かない。 */
+	appliedIds: string[];
+	/** 今回当てた操作ごとの、上限で落ちた件数（0 も入れる）。 */
+	counts: Map<string, number>;
+	/** 今回当てた足す操作の id。 */
+	addedIds: Set<number>;
+}
+
+const EMPTY_VALUE: WatchValue = { tags: [], applied: [] };
+
+function defaultNewOpId(): string {
+	const c = globalThis.crypto;
+	if (typeof c?.randomUUID === 'function') return c.randomUUID();
+	// randomUUID は安全な文脈（HTTPS・localhost）だけ。getRandomValues はそれ以外でも使える。
+	const bytes = new Uint8Array(16);
+	if (typeof c?.getRandomValues === 'function') c.getRandomValues(bytes);
+	else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+	return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function defaultVisible(): boolean {
@@ -203,6 +276,25 @@ function isAuthError(error: unknown): boolean {
 	return kind === 'unauthorized' || kind === 'forbidden';
 }
 
+/**
+ * 書き込みが確かに書かれなかったか（banto の `isDefiniteRefusal` と conflict）。通信の失敗・5xx・
+ * `other`・`storage` は入ったか分からないので false。
+ */
+function isDefiniteNoWrite(error: unknown): boolean {
+	if (!(error instanceof ProviderError) || error.networkFailure !== undefined) return false;
+	switch (error.body.kind) {
+		case 'conflict':
+		case 'validation':
+		case 'bad_request':
+		case 'unauthorized':
+		case 'forbidden':
+		case 'not_found':
+			return true;
+		default:
+			return false;
+	}
+}
+
 export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListStore {
 	const currentOwner = deps.owner ?? defaultOwner;
 	const owner = currentOwner();
@@ -211,6 +303,7 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 	const provider = deps.provider ?? getUiSettings();
 	const visible = deps.visible ?? defaultVisible;
 	const onVisible = deps.onVisible ?? defaultOnVisible;
+	const newOpId = deps.newOpId ?? defaultNewOpId;
 
 	function readLocal(): number[] {
 		if (keys.local === undefined) return [];
@@ -231,9 +324,14 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 	}
 
 	const initial = readLocal();
-	let base: number[] | null = null;
-	let ops: WatchOp[] = [];
+	let base: WatchValue | null = null;
+	let ops: PendingOp[] = [];
 	const dead = new Set<number>();
+	/**
+	 * 操作の id ごとの、入った・入ったか分からない書き込みで上限で落とした件数。控えにあって
+	 * 飛ばした操作の上限超えを知らせるのに使う（冒頭「操作の束を冪等にする」）。
+	 */
+	const limitCounts = new Map<string, number>();
 	/** 生きていると分かっている id（`setKnownLiveIds`）。`null` はまだ渡されていない。 */
 	let known: Set<number> | null = null;
 	/** 照会中の id と、その結果（不明は `undefined`）。同じ id の照会を重ねない。 */
@@ -250,8 +348,11 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 	let stopWaitingVisible: (() => void) | null = null;
 
 	function computeList(): number[] {
-		let next = withoutIds(base ?? initial, dead);
-		for (const op of ops) next = applyWatchOp(next, withoutDeadInOp(op, dead)).list;
+		let next = withoutIds(base?.tags ?? initial, dead);
+		const done = new Set(base?.applied ?? []);
+		for (const { op, id } of ops) {
+			if (!done.has(id)) next = applyWatchOp(next, withoutDeadInOp(op, dead)).list;
+		}
 		return next;
 	}
 
@@ -326,19 +427,54 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 		}
 	}
 
-	/** サーバーの値から `dead` を除き、操作を順に当てる（上限で落ちた件数も数える）。 */
-	function applyPending(
-		server: readonly number[],
-		pending: readonly WatchOp[]
-	): { list: number[]; overLimit: number } {
-		let applied = withoutIds(server, dead);
-		let overLimit = 0;
-		for (const op of pending) {
-			const result = applyWatchOp(applied, withoutDeadInOp(op, dead));
-			applied = result.list;
-			overLimit += result.overLimit;
+	/**
+	 * 値の一覧から `dead` を除き、操作のうち値の控えに id の無いものを順に当てる（控えにある操作は
+	 * もう入っているので飛ばし、上限で落ちた件数は覚えた分を数える）。
+	 */
+	function applyPending(server: WatchValue, pending: readonly PendingOp[]): AppliedBatch {
+		const done = new Set(server.applied);
+		let list = withoutIds(server.tags, dead);
+		let skippedOverLimit = 0;
+		let freshOverLimit = 0;
+		const appliedIds: string[] = [];
+		const counts = new Map<string, number>();
+		const addedIds = new Set<number>();
+		for (const { op, id } of pending) {
+			if (done.has(id)) {
+				skippedOverLimit += limitCounts.get(id) ?? 0;
+				continue;
+			}
+			const result = applyWatchOp(list, withoutDeadInOp(op, dead));
+			list = result.list;
+			freshOverLimit += result.overLimit;
+			appliedIds.push(id);
+			counts.set(id, result.overLimit);
+			if (op.kind === 'add') for (const tagId of op.ids) addedIds.add(tagId);
 		}
-		return { list: applied, overLimit };
+		return {
+			list,
+			overLimit: skippedOverLimit + freshOverLimit,
+			freshOverLimit,
+			appliedIds,
+			counts,
+			addedIds
+		};
+	}
+
+	/**
+	 * 当てた結果を書くか: 新しく当てた操作があり、一覧が値と違う（壊れた値に操作で中身ができた
+	 * 場合も）とき。一覧が変わらないなら書かない（何も保存しないので、その操作は成功で捨てて
+	 * 当て直すことが無く、控えに残さなくても冪等さは崩れない）。
+	 */
+	function changesValue(applied: AppliedBatch, value: WatchValue, raw: string | null): boolean {
+		if (applied.appliedIds.length === 0) return false;
+		const broken = raw !== null && raw !== '' && parseWatchValue(raw) === undefined;
+		return !sameWatchList(applied.list, value.tags) || (broken && applied.list.length > 0);
+	}
+
+	/** 入った・入ったか分からない書き込みで、操作ごとに上限で落とした件数を覚える。 */
+	function rememberCounts(counts: ReadonlyMap<string, number>): void {
+		for (const [id, count] of counts) limitCounts.set(id, count);
 	}
 
 	function ownerChanged(): boolean {
@@ -415,43 +551,113 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 		}
 		if (disposed) return false;
 		if (ownerChanged()) return fail(null, 'read');
-		const parsed = parseWatchList(raw);
-		const server = parsed ?? [];
-		let next = server;
+		const server = parseWatchValue(raw) ?? EMPTY_VALUE;
+		let next: WatchValue = server;
 		let overLimit = 0;
+		// この周回で照会を済ませた（verifyWithin に渡した）id。呼ばなかった周回は空のまま。
+		const verifiedThisCycle = new Set<number>();
 		if (n > 0) {
-			const candidates = [...server];
-			for (const op of pending) if (op.kind === 'add') candidates.push(...op.ids);
 			let applied = applyPending(server, pending);
-			// 上限で落ちる操作があるときだけ、消えたかの確定を待つ（冒頭の手順 2）。落ちないなら
-			// 照会を待たない（「すべて外す」・外す・枠に収まる追加が、照会の無応答に足止めされない）。
-			if (applied.overLimit > 0 && deps.checkTagIds !== undefined) {
+			// 新しく当てる操作に上限で落ちるものがあるときだけ、消えたかの確定を待つ（冒頭の手順 2）。
+			// 落ちないなら照会を待たない（「すべて外す」・外す・枠に収まる追加が、照会の無応答に
+			// 足止めされない）。
+			if (applied.freshOverLimit > 0 && deps.checkTagIds !== undefined) {
+				const candidates = [...server.tags, ...applied.addedIds];
+				for (const id of candidates) verifiedThisCycle.add(id);
 				await verifyWithin(candidates, VERIFY_BUDGET_MS);
 				if (disposed) return false;
 				if (ownerChanged()) return fail(null, 'read');
 				applied = applyPending(server, pending);
 			}
 			overLimit = applied.overLimit;
-			next = applied.list;
-			const broken = raw !== null && raw !== '' && parsed === undefined;
-			if (!sameWatchList(next, server) || (broken && next.length > 0)) {
+			next = { tags: applied.list, applied: server.applied };
+			if (changesValue(applied, server, raw)) {
+				// 条件付きで書く（tyaro/banto#786）。別のタブが間に書いて conflict になったら、
+				// updateUiSetting がその値で apply をやり直す。apply は同期で、値の控えにある操作は
+				// 飛ばすので、自分の結果に当て直しても同じ（冒頭「操作の束を冪等にする」）。
+				// 最後に呼ばれた apply の結果を控え、成功後の base・写し・知らせに使う。
+				let written = applied;
+				let writtenValue = next;
+				// 上限で操作を落とす値を書くのは、書く相手の値と、新しく当てる操作で足す id のどれもが、
+				// dead・known にあるか、この周回で照会を済ませた（verifiedThisCycle）ものであるときだけ。
+				// そうでなければ書かずに周回をやり直す（やり直した周回は最初の GET で上限超えになり
+				// verifyWithin が走ってその id が入るので、繰り返し続けない）。
+				const unchecked = (id: number): boolean =>
+					!verifiedThisCycle.has(id) && !dead.has(id) && !(known?.has(id) ?? false);
+				let needsVerify = false;
+				let staged: ReadonlyMap<string, number> | null = null;
+				// set の結果で、書こうとした値の操作ごとの上限の件数（staged）を覚える・捨てる。
+				// get・remove・sessionGuard は元のまま。set は同期のうちに元の set を呼ぶ（banto は
+				// 呼んだ瞬間にセッションを捕まえる。間に await を挟まない）。
+				const rememberingProvider: UiSettingsProvider = {
+					get: (key) => provider.get(key),
+					remove: (key, options) => provider.remove(key, options),
+					set: (key, value, options) => {
+						const mine = staged;
+						staged = null;
+						const result = provider.set(key, value, options);
+						return result.then(
+							(r) => {
+								if (mine !== null) rememberCounts(mine);
+								return r;
+							},
+							(error: unknown) => {
+								if (mine !== null && !isDefiniteNoWrite(error)) rememberCounts(mine);
+								throw error;
+							}
+						);
+					},
+					...(provider.sessionGuard !== undefined
+						? { sessionGuard: () => provider.sessionGuard!() }
+						: {})
+				};
 				try {
-					await provider.set(keys.setting, serializeWatchList(next));
+					await updateUiSetting(rememberingProvider, keys.setting, (current) => {
+						needsVerify = false;
+						staged = null;
+						const currentValue = parseWatchValue(current) ?? EMPTY_VALUE;
+						written = applyPending(currentValue, pending);
+						writtenValue = { tags: written.list, applied: currentValue.applied };
+						if (
+							current !== null &&
+							deps.checkTagIds !== undefined &&
+							written.freshOverLimit > 0 &&
+							(currentValue.tags.some(unchecked) || [...written.addedIds].some(unchecked))
+						) {
+							needsVerify = true;
+							return current;
+						}
+						// 新しく当てる操作が無い（もう全部入っている）・一覧が変わらないなら書かない。
+						if (current !== null && !changesValue(written, currentValue, current)) return current;
+						// 書こうとした値の操作ごとの上限の件数は、その書き込みが入った・入ったか分から
+						// ないときに覚える（rememberingProvider）。
+						staged = written.counts;
+						writtenValue = {
+							tags: written.list,
+							applied: recordApplied(currentValue.applied, written.appliedIds)
+						};
+						return serializeWatchValue(writtenValue);
+					});
 				} catch (error) {
 					return fail(error, 'write');
 				}
 				if (disposed) return false;
+				// base・ops・写し・知らせは変えない。次の周回の最初の GET で上限超えを見て照会を通る。
+				if (needsVerify) return true;
+				overLimit = written.overLimit;
+				next = writtenValue;
 			}
 		}
-		base = [...next];
+		base = { tags: [...next.tags], applied: [...next.applied] };
+		for (const { id } of pending) limitCounts.delete(id);
 		ops = ops.slice(n);
 		lastError = null;
 		retryDelay = RETRY_BASE_MS;
-		writeLocal(next);
+		writeLocal(next.tags);
 		notify(overLimit);
 		// 周回で一覧が替わった後、手がかりがあれば、新しく見えた id の表示のための照会を待たずに
 		// 走らせる（自動の PUT はしない。5 回目のレビュー P3）。
-		if (known !== null) void verify(base);
+		if (known !== null) void verify(base.tags);
 		return true;
 	}
 
@@ -471,7 +677,7 @@ export function createWatchListStore(deps: WatchListStoreDeps = {}): WatchListSt
 			const result = applyWatchOp(list, withoutDeadInOp(op, dead));
 			// 操作の無い間の失敗（読み直しの失敗）を、新しい操作の「保存できていません」にしない。
 			if (ops.length === 0 && lastError !== 'auth') lastError = null;
-			ops.push(op);
+			ops.push({ op, id: newOpId() });
 			notify();
 			kick();
 			return { ...result, list };

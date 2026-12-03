@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+	WATCH_APPLIED_LOG,
 	WATCH_LIMIT,
 	addToWatch,
 	applyWatchOps,
 	parseWatchList,
+	parseWatchValue,
+	recordApplied,
+	serializeWatchValue,
 	checkIdsConcurrently,
 	withoutIds,
 	withoutDeadInOp,
@@ -87,6 +91,50 @@ describe('parseWatchList / serializeWatchList', () => {
 		expect(parseWatchList('{"schema":1,"tags":[1,"2",1.5,null,1,3]}')).toEqual([1, 3]);
 		const many = JSON.stringify({ schema: 1, tags: Array.from({ length: 150 }, (_, i) => i) });
 		expect(parseWatchList(many)).toHaveLength(WATCH_LIMIT);
+	});
+});
+
+describe('parseWatchValue / serializeWatchValue / recordApplied', () => {
+	it('一覧と控えを往復でき、控えが空なら serializeWatchList と同じ文字列', () => {
+		const value = { tags: [3, 1], applied: ['b', 'a'] };
+		expect(parseWatchValue(serializeWatchValue(value))).toEqual(value);
+		expect(serializeWatchValue({ tags: [3, 1], applied: [] })).toBe(serializeWatchList([3, 1]));
+	});
+
+	it('控えの無い旧い値は空の控えとして読み、壊れた値・知らない形は undefined', () => {
+		expect(parseWatchValue(serializeWatchList([5, 6]))).toEqual({ tags: [5, 6], applied: [] });
+		expect(parseWatchValue(null)).toBeUndefined();
+		expect(parseWatchValue('')).toBeUndefined();
+		expect(parseWatchValue('{')).toBeUndefined();
+		expect(parseWatchValue('{"schema":2,"tags":[],"applied":["a"]}')).toBeUndefined();
+	});
+
+	it('壊れた控えは空、文字列でない・空・重複の要素は落とし、一覧は今と同じに扱う', () => {
+		expect(parseWatchValue('{"schema":1,"tags":[1],"applied":"a"}')).toEqual({
+			tags: [1],
+			applied: []
+		});
+		expect(
+			parseWatchValue('{"schema":1,"tags":[1,1,"2"],"applied":["a",1,"",null,"b","a"]}')
+		).toEqual({ tags: [1], applied: ['a', 'b'] });
+	});
+
+	it(`控えは ${WATCH_APPLIED_LOG} 件まで（読むときも足すときも古いものから捨てる）`, () => {
+		const many = Array.from({ length: WATCH_APPLIED_LOG + 5 }, (_, i) => `op-${i}`);
+		const parsed = parseWatchValue(JSON.stringify({ schema: 1, tags: [], applied: many }));
+		expect(parsed?.applied).toEqual(many.slice(0, WATCH_APPLIED_LOG));
+
+		const full = Array.from({ length: WATCH_APPLIED_LOG }, (_, i) => `old-${i}`);
+		const next = recordApplied(full, ['x', 'y']);
+		expect(next).toHaveLength(WATCH_APPLIED_LOG);
+		// 新しい順: 後に当てた y が先頭。末尾の古い 2 件が捨てられる。
+		expect(next.slice(0, 3)).toEqual(['y', 'x', 'old-0']);
+		expect(next).not.toContain(`old-${WATCH_APPLIED_LOG - 1}`);
+		expect(next).not.toContain(`old-${WATCH_APPLIED_LOG - 2}`);
+	});
+
+	it('recordApplied は同じ id を新しい位置だけに残す', () => {
+		expect(recordApplied(['a', 'b'], ['b', 'c'])).toEqual(['c', 'b', 'a']);
 	});
 });
 
