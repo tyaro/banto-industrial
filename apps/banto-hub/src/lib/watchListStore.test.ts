@@ -73,6 +73,37 @@ function fakeProvider(initial?: string) {
 	};
 }
 
+/** 保存値の文字列の一覧だけ（控え `applied` は比べない）。 */
+function tagsOf(raw: string | undefined): number[] | undefined {
+	if (raw === undefined) return undefined;
+	return (JSON.parse(raw) as { tags: number[] }).tags;
+}
+
+/** サーバーの保存値の一覧だけ。 */
+function savedTags(server: ReturnType<typeof fakeProvider>): number[] | undefined {
+	return tagsOf(server.saved());
+}
+
+let otherTabSeq = 0;
+
+/**
+ * 別のタブ（同じ版のコード）の書き込み: 読んだ値の一覧を `edit` で変え、控え `applied` は
+ * 引き継いで自分の操作の id を先頭に足す（revision も進む）。
+ */
+function otherTab(
+	server: ReturnType<typeof fakeProvider>,
+	edit: (tags: number[]) => number[]
+): void {
+	const raw = server.saved();
+	const value = (raw === undefined ? {} : JSON.parse(raw)) as {
+		tags?: number[];
+		applied?: string[];
+	};
+	otherTabSeq += 1;
+	const applied = [`other-${otherTabSeq}`, ...(value.applied ?? [])];
+	server.write(KEY, JSON.stringify({ schema: 1, tags: edit(value.tags ?? []), applied }));
+}
+
 function authError(kind: 'unauthorized' | 'forbidden' = 'unauthorized'): Error {
 	return new ProviderError({ kind });
 }
@@ -172,11 +203,11 @@ describe('createWatchListStore', () => {
 		await settle();
 		expect(store.status).toBe('retrying');
 		expect(store.list).toEqual([1, 2]);
-		expect(server.saved()).toBe(serializeWatchList([1]));
+		expect(savedTags(server)).toEqual([1]);
 		server.set.mockImplementation(server.setImpl);
 		await vi.advanceTimersByTimeAsync(RETRY_BASE_MS);
 		expect(store.status).toBe('saved');
-		expect(server.saved()).toBe(serializeWatchList([1, 2]));
+		expect(savedTags(server)).toEqual([1, 2]);
 		store.dispose();
 
 		const next = setup(server);
@@ -210,7 +241,7 @@ describe('createWatchListStore', () => {
 		expect(store.list).toEqual([1]);
 		store.apply({ kind: 'add', ids: [3] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1, 2, 3]));
+		expect(savedTags(server)).toEqual([1, 2, 3]);
 		expect(store.list).toEqual([1, 2, 3]);
 		expect(store.status).toBe('saved');
 		store.dispose();
@@ -227,7 +258,7 @@ describe('createWatchListStore', () => {
 		expect(store.list).toEqual([1, 2]);
 		store.apply({ kind: 'add', ids: [5] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1, 2, 5]));
+		expect(savedTags(server)).toEqual([1, 2, 5]);
 		store.dispose();
 	});
 
@@ -242,7 +273,7 @@ describe('createWatchListStore', () => {
 		expect(server.set).not.toHaveBeenCalled();
 		store.apply({ kind: 'add', ids: [4] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1, 3, 4]));
+		expect(savedTags(server)).toEqual([1, 3, 4]);
 		expect(store.list).toEqual([1, 3, 4]);
 		store.dispose();
 	});
@@ -259,7 +290,7 @@ describe('createWatchListStore', () => {
 		const result = store.apply({ kind: 'add', ids: [1] });
 		expect(result.added).toBe(1);
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(2, 100), 1]));
+		expect(savedTags(server)).toEqual([...range(2, 100), 1]);
 		expect(store.list).toEqual([...range(2, 100), 1]);
 		expect(changes.every((c) => c.overLimit === 0)).toBe(true);
 		store.dispose();
@@ -275,7 +306,7 @@ describe('createWatchListStore', () => {
 		expect(store.list).toEqual([]);
 		store.apply({ kind: 'add', ids: [1] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1]));
+		expect(savedTags(server)).toEqual([1]);
 		expect(store.list).toEqual([1]);
 		// 消えた id は周回でも照会し直さない。
 		expect(checker.checked().filter((id) => id === 50)).toEqual([50]);
@@ -295,7 +326,7 @@ describe('createWatchListStore', () => {
 		expect(result.overLimit).toBe(0);
 		await settle();
 		expect(checker.checked()).toEqual([150]);
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 200]));
+		expect(savedTags(server)).toEqual([...range(1, 99), 200]);
 		expect(store.list).toEqual([...range(1, 99), 200]);
 		expect(changes.every((c) => c.overLimit === 0)).toBe(true);
 		store.dispose();
@@ -317,7 +348,7 @@ describe('createWatchListStore', () => {
 		});
 		await settle();
 		expect(checker.checked()).toContain(150);
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 200]));
+		expect(savedTags(server)).toEqual([...range(1, 99), 200]);
 		expect(store.list).toEqual([...range(1, 99), 200]);
 		expect(changes.every((c) => c.overLimit === 0)).toBe(true);
 		store.dispose();
@@ -340,7 +371,7 @@ describe('createWatchListStore', () => {
 		});
 		await settle();
 		expect(checker.checked()).toContain(150);
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 98), 200, 201]));
+		expect(savedTags(server)).toEqual([...range(1, 98), 200, 201]);
 		expect(store.list).toEqual([...range(1, 98), 200, 201]);
 		expect(changes[changes.length - 1].overLimit).toBe(0);
 		store.dispose();
@@ -365,7 +396,7 @@ describe('createWatchListStore', () => {
 		});
 		await settle();
 		expect(checker.checked()).toContain(150);
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 98), 199, 200]));
+		expect(savedTags(server)).toEqual([...range(1, 98), 199, 200]);
 		expect(store.list).toEqual([...range(1, 98), 199, 200]);
 		expect(changes[changes.length - 1].overLimit).toBe(0);
 		store.dispose();
@@ -386,10 +417,10 @@ describe('createWatchListStore', () => {
 		expect(server.set).not.toHaveBeenCalled();
 		store.apply({ kind: 'remove', id: 500 });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList(range(1, 99)));
+		expect(savedTags(server)).toEqual(range(1, 99));
 		store.apply({ kind: 'add', ids: [600] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 600]));
+		expect(savedTags(server)).toEqual([...range(1, 99), 600]);
 		store.dispose();
 	});
 
@@ -407,7 +438,7 @@ describe('createWatchListStore', () => {
 		expect(store.list).toEqual([...range(1, 99), 102]);
 		gate.release();
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 102]));
+		expect(savedTags(server)).toEqual([...range(1, 99), 102]);
 		expect(store.list).toHaveLength(100);
 		expect(store.list).toEqual([...range(1, 99), 102]);
 		expect(changes.every((c) => c.overLimit === 0)).toBe(true);
@@ -429,11 +460,11 @@ describe('createWatchListStore', () => {
 		expect(checker.calls).toEqual([[2, 3]]);
 		expect(store.list).toEqual([1, 3]);
 		// 上限で落ちない操作は照会を待たないので、消えた 2 を落とすのは次の保存のついで。
-		expect(server.saved()).toBe(serializeWatchList([1, 2, 3]));
+		expect(savedTags(server)).toEqual([1, 2, 3]);
 		// 次の周回: 1 は手がかり、2 は dead。上限で落ちないので、3 も照会し直さない。
 		store.apply({ kind: 'add', ids: [1] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1, 3]));
+		expect(savedTags(server)).toEqual([1, 3]);
 		// 3 は「生きている」と覚えないので周回の後の表示の確かめで照会し直されるが、1（手がかり）と
 		// 消えた 2 は二度と照会しない。
 		expect(checker.checked().filter((id) => id === 2)).toHaveLength(1);
@@ -475,7 +506,7 @@ describe('createWatchListStore', () => {
 		expect(store.list).toEqual([7, 8]);
 		store.apply({ kind: 'clear' });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([]));
+		expect(savedTags(server)).toEqual([]);
 		expect(store.list).toEqual([]);
 		store.dispose();
 	});
@@ -497,7 +528,7 @@ describe('createWatchListStore', () => {
 		expect(check).toHaveBeenCalled();
 		store.apply({ kind: 'clear' });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([]));
+		expect(savedTags(server)).toEqual([]);
 		expect(store.list).toEqual([]);
 		expect(store.status).toBe('saved');
 		store.dispose();
@@ -510,7 +541,7 @@ describe('createWatchListStore', () => {
 		await store.load();
 		store.apply({ kind: 'add', ids: [200] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 50), 200]));
+		expect(savedTags(server)).toEqual([...range(1, 50), 200]);
 		store.dispose();
 	});
 
@@ -539,7 +570,7 @@ describe('createWatchListStore', () => {
 		await store.load();
 		store.apply({ kind: 'add', ids: [101] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 101]));
+		expect(savedTags(server)).toEqual([...range(1, 99), 101]);
 		expect(changes.every((c) => c.overLimit === 0)).toBe(true);
 		store.dispose();
 	});
@@ -554,7 +585,7 @@ describe('createWatchListStore', () => {
 		expect(store.list).toEqual([7, 8]);
 		store.apply({ kind: 'clear' });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([]));
+		expect(savedTags(server)).toEqual([]);
 		expect(store.list).toEqual([]);
 		store.dispose();
 	});
@@ -571,8 +602,8 @@ describe('createWatchListStore', () => {
 		gate.release();
 		await settle();
 		expect(server.set).toHaveBeenCalledTimes(2);
-		expect(server.set.mock.calls[0][1]).toBe(serializeWatchList([1]));
-		expect(server.set.mock.calls[1][1]).toBe(serializeWatchList([1, 2]));
+		expect(tagsOf(server.set.mock.calls[0][1])).toEqual([1]);
+		expect(tagsOf(server.set.mock.calls[1][1])).toEqual([1, 2]);
 		expect(store.status).toBe('saved');
 		expect(store.list).toEqual([1, 2]);
 		store.dispose();
@@ -633,7 +664,7 @@ describe('createWatchListStore', () => {
 		// 周回の読み 1 回と、updateUiSetting の読み 1 回。
 		expect(server.get).toHaveBeenCalledTimes(2);
 		expect(store.status).toBe('saved');
-		expect(server.saved()).toBe(serializeWatchList([1, 2]));
+		expect(savedTags(server)).toEqual([1, 2]);
 		store.dispose();
 	});
 
@@ -649,7 +680,7 @@ describe('createWatchListStore', () => {
 			return snap;
 		});
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1, 2, 3]));
+		expect(savedTags(server)).toEqual([1, 2, 3]);
 		expect(store.list).toEqual([1, 2, 3]);
 		expect(store.status).toBe('saved');
 		// 最初の GET で古い revision を持つ updateUiSetting の PUT は conflict になり、当て直す。
@@ -671,7 +702,7 @@ describe('createWatchListStore', () => {
 			return server.setImpl(key, value, options);
 		});
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(1, 99), 200]));
+		expect(savedTags(server)).toEqual([...range(1, 99), 200]);
 		expect(store.list).toEqual([...range(1, 99), 200]);
 		expect(changes.map((c) => c.overLimit).filter((n) => n > 0)).toEqual([1]);
 		store.dispose();
@@ -697,16 +728,16 @@ describe('createWatchListStore', () => {
 		store.apply({ kind: 'add', ids: [200, 201] });
 		store.apply({ kind: 'remove', id: 1 });
 		// PUT（[2..99, 200]、201 は上限で落ちた）は書いたうえで応答を失い、その間に別のタブが
-		// 2 を外して 300 を足す。
+		// （同じ版で、読んだ値の控えを引き継ぐ）2 を外して 300 を足す。
 		server.set.mockImplementationOnce(async (key: string, value: string) => {
 			server.write(key, value);
-			server.write(KEY, serializeWatchList([...range(3, 99), 200, 300]));
+			otherTab(server, (tags) => [...tags.filter((id) => id !== 2), 300]);
 			throw new ProviderError({ kind: 'other', message: 'response lost' });
 		});
 		shown = true;
 		(wake as (() => void) | null)?.();
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(3, 99), 200, 300]));
+		expect(savedTags(server)).toEqual([...range(3, 99), 200, 300]);
 		expect(store.list).not.toContain(201);
 		expect(store.status).toBe('saved');
 		expect(changes[changes.length - 1].overLimit).toBe(1);
@@ -725,9 +756,95 @@ describe('createWatchListStore', () => {
 			return server.setImpl(key, value, options);
 		});
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([...range(2, 99), 200, 201]));
+		expect(savedTags(server)).toEqual([...range(2, 99), 200, 201]);
 		expect(store.list).toEqual([...range(2, 99), 200, 201]);
 		expect(changes.map((c) => c.overLimit).filter((n) => n > 0)).toEqual([]);
+		store.dispose();
+	});
+
+	/** オーナーの例の束（#1393 のレビュー）。151 を外す → 150・151 を順に足す → 150 を外す → 200 を足す。 */
+	function applyOwnerBatch(store: ReturnType<typeof setup>['store']): void {
+		store.apply({ kind: 'remove', id: 151 });
+		store.apply({ kind: 'add', ids: [150] });
+		store.apply({ kind: 'add', ids: [151] });
+		store.apply({ kind: 'remove', id: 150 });
+		store.apply({ kind: 'add', ids: [200] });
+	}
+
+	/** 隠れている間に操作を溜め、見えるようにして 1 つの周回で当てる。 */
+	function hiddenSetup(server: ReturnType<typeof fakeProvider>) {
+		let shown = false;
+		let wake: (() => void) | null = null;
+		const ctx = setup(server, {
+			visible: () => shown,
+			onVisible: (listener) => {
+				wake = listener;
+				return () => {
+					wake = null;
+				};
+			}
+		});
+		const show = (): void => {
+			shown = true;
+			(wake as (() => void) | null)?.();
+		};
+		return { ...ctx, show };
+	}
+
+	it('11d: 応答の失われた書き込みの後に別のタブが書いても、当て直しで保存済みの id を上限で落とさない（#1393 のオーナーの例）', async () => {
+		const server = fakeProvider(serializeWatchList([...range(1, 98), 150, 151]));
+		const { store, changes, show } = hiddenSetup(server);
+		applyOwnerBatch(store);
+		// PUT（[1..98, 151, 200]）は書いたうえで応答を失い、その間に別のタブ（同じ版）が 1 を外して
+		// 300 を足す（読んだ値の控えを引き継ぐ）。
+		server.set.mockImplementationOnce(async (key: string, value: string) => {
+			server.write(key, value);
+			otherTab(server, (tags) => [...tags.filter((id) => id !== 1), 300]);
+			throw new ProviderError({ kind: 'other', message: 'response lost' });
+		});
+		show();
+		await settle();
+		expect(savedTags(server)).toEqual([...range(2, 98), 151, 200, 300]);
+		expect(store.list).toEqual([...range(2, 98), 151, 200, 300]);
+		expect(server.set).toHaveBeenCalledTimes(1);
+		expect(store.status).toBe('saved');
+		expect(changes.map((c) => c.overLimit).filter((n) => n > 0)).toEqual([]);
+		store.dispose();
+	});
+
+	it('11e: 自分の結果に当て直しても書かない（応答の失われた後、別のタブが中身を変えずに書いても PUT は 1 回）', async () => {
+		const server = fakeProvider(serializeWatchList([...range(1, 98), 150, 151]));
+		const { store, show } = hiddenSetup(server);
+		applyOwnerBatch(store);
+		server.set.mockImplementationOnce(async (key: string, value: string) => {
+			server.write(key, value);
+			// 一覧は同じまま、控えだけ変わる（revision も進む）ので、自分の結果に当て直しになる。
+			otherTab(server, (tags) => tags);
+			throw new ProviderError({ kind: 'other', message: 'response lost' });
+		});
+		show();
+		await settle();
+		expect(server.set).toHaveBeenCalledTimes(1);
+		expect(savedTags(server)).toEqual([...range(1, 98), 151, 200]);
+		expect(store.list).toEqual([...range(1, 98), 151, 200]);
+		expect(store.status).toBe('saved');
+		store.dispose();
+	});
+
+	it('11f: 書く値の控えには、読んだ控えに当てた操作の id を新しい順に足す', async () => {
+		const server = fakeProvider(JSON.stringify({ schema: 1, tags: [1], applied: ['earlier'] }));
+		let seq = 0;
+		const { store } = setup(server, { newOpId: () => `op-${++seq}` });
+		await store.load();
+		store.apply({ kind: 'add', ids: [2] });
+		await settle();
+		store.apply({ kind: 'add', ids: [3] });
+		await settle();
+		expect(JSON.parse(server.saved() as string)).toEqual({
+			schema: 1,
+			tags: [1, 2, 3],
+			applied: ['op-2', 'op-1', 'earlier']
+		});
 		store.dispose();
 	});
 
@@ -801,7 +918,7 @@ describe('createWatchListStore', () => {
 		expect(server.set).not.toHaveBeenCalled();
 		store.apply({ kind: 'add', ids: [1] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1]));
+		expect(savedTags(server)).toEqual([1]);
 		store.dispose();
 	});
 
@@ -855,7 +972,7 @@ describe('createWatchListStore', () => {
 		await settle();
 		// 読むだけの周回（操作の数 0）の後に、足すの周回でサーバーの値に当てる。
 		expect(store.list).toEqual([7, 6]);
-		expect(server.saved()).toBe(serializeWatchList([7, 6]));
+		expect(savedTags(server)).toEqual([7, 6]);
 		expect(storage.getItem(LOCAL_KEY)).toBe(serializeWatchList([7, 6]));
 		expect(store.status).toBe('saved');
 		store.dispose();
@@ -874,7 +991,7 @@ describe('createWatchListStore', () => {
 		await store.load();
 		store.apply({ kind: 'add', ids: [2] });
 		await settle();
-		expect(server.saved()).toBe(serializeWatchList([1, 2]));
+		expect(savedTags(server)).toEqual([1, 2]);
 		expect(getItem).not.toHaveBeenCalled();
 		expect(setItem).not.toHaveBeenCalled();
 		store.dispose();
@@ -902,7 +1019,7 @@ describe('createWatchListStore', () => {
 		await vi.advanceTimersByTimeAsync(VERIFY_BUDGET_MS);
 		await settle();
 		const expected = [...range(2, 100), C];
-		expect(server.saved()).toBe(serializeWatchList(expected));
+		expect(savedTags(server)).toEqual(expected);
 		expect(store.list).toEqual(expected);
 		expect(changes.filter((c) => c.overLimit > 0)).toEqual([]);
 		store.dispose();

@@ -200,7 +200,52 @@ export function parseWatchList(raw: string | null | undefined): number[] | undef
 	return addToWatch([], ids).list;
 }
 
-/** 一覧 -> 保存する文字列（同じ一覧なら同じ文字列）。 */
+/** 一覧 -> 保存する文字列（同じ一覧なら同じ文字列）。写し（localStorage）に使う。 */
 export function serializeWatchList(list: readonly number[]): string {
 	return JSON.stringify({ schema: 1, tags: list });
+}
+
+/**
+ * 保存値に残す、当て済みの操作の id の控えの上限（新しい順に持ち、古いものから捨てる）。
+ * 操作の束を冪等にするため（`watchListStore.ts` の冒頭、PR #1393 のオーナーのレビュー）。
+ */
+export const WATCH_APPLIED_LOG = 128;
+
+/** サーバーに保存する値の中身: 一覧と、その値に当て済みの操作の id（新しい順）。 */
+export interface WatchValue {
+	tags: number[];
+	applied: string[];
+}
+
+/**
+ * 保存値（JSON の文字列）-> 一覧と控え。未保存・壊れた値・知らない形は `undefined`（一覧の
+ * 扱いは {@link parseWatchList} と同じ）。控えが無い・配列でない旧い値は空の控えとして読み、
+ * 文字列でない・空の・重複する要素は落とし、{@link WATCH_APPLIED_LOG} を超える古い分は切る。
+ */
+export function parseWatchValue(raw: string | null | undefined): WatchValue | undefined {
+	const tags = parseWatchList(raw);
+	if (tags === undefined) return undefined;
+	const { applied } = JSON.parse(raw as string) as { applied?: unknown };
+	if (!Array.isArray(applied)) return { tags, applied: [] };
+	const ids = applied.filter((id): id is string => typeof id === 'string' && id !== '');
+	return { tags, applied: [...new Set(ids)].slice(0, WATCH_APPLIED_LOG) };
+}
+
+/**
+ * 一覧と控え -> 保存する文字列。控えが空なら {@link serializeWatchList} と同じ文字列
+ * （`applied` を書かない）。
+ */
+export function serializeWatchValue(value: WatchValue): string {
+	if (value.applied.length === 0) return serializeWatchList(value.tags);
+	return JSON.stringify({ schema: 1, tags: value.tags, applied: value.applied });
+}
+
+/**
+ * 控えに、当てた順の操作の id を足す（新しい順に先頭へ。重複は新しい位置だけ残す）。
+ * {@link WATCH_APPLIED_LOG} を超えた古い分は捨てる。
+ */
+export function recordApplied(applied: readonly string[], ids: readonly string[]): string[] {
+	const fresh = [...ids].reverse();
+	const seen = new Set(fresh);
+	return [...fresh, ...applied.filter((id) => !seen.has(id))].slice(0, WATCH_APPLIED_LOG);
 }
