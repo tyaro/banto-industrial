@@ -1,5 +1,5 @@
 /**
- * `sessionRecheck.ts` のユニットテスト（#441・#445、banto v2.0.0 #260 で書き直し、v3.0.0 で試運転の policy runner を削除）。
+ * `sessionRecheck.ts` のユニットテスト（#441・#445、banto v2.0.0 #260 で書き直し、v3.0.0 でローカル管理の policy runner を削除）。
  *
  * v2 で確認そのものは SessionController の役目（`GET /api/auth/identity` の
  * 1 往復・期限・同時の確認の合流・開始時の資格情報との照合・背景の確認）。
@@ -15,9 +15,9 @@
  *   判断する（失効なら /login）。
  * - 再接続が続けて失敗した（#445）: 画面を動かさず（`refreshAll()` を
  *   呼ばない）、`session` / `login` / `unverified` を返す。
- *   - 試運転の grant（kind `commissioning`）も通常のセッションと同じ確認
+ *   - ローカル管理の grant（kind `localAdmin`）も通常のセッションと同じ確認
  *     （identity の 1 往復）。失効が確定すれば `login`、照合できなければ
- *     `unverified`（試運転のセッションのまま、画面は動かさない）。
+ *     `unverified`（ローカル管理のセッションのまま、画面は動かさない）。
  *   - 照合できない・返ってこない（10 秒）は `unverified`。トークンは消さない。
  *     その後も controller が背景で確認を続ける（E2E の「切断後ちょうど 1 回」は
  *     成り立たない）。
@@ -42,13 +42,13 @@ vi.mock('./setup', () => ({
 vi.mock('#lib/settings.svelte.js', () => ({ settings: { syncFromProvider: async () => {} } }));
 
 import { load } from '../../routes/(app)/+layout';
-import { COMMISSIONING_KIND } from './commissioning';
+import { LOCAL_ADMIN_KIND } from './localAdmin';
 import {
 	probeSessionAfterReconnectFailures,
 	recheckSessionAfterStreamClose
 } from './sessionRecheck';
 import {
-	commissioningHub,
+	localAdminHub,
 	identityByToken,
 	identityOf,
 	installHub,
@@ -89,18 +89,18 @@ async function signedInAsAlice(): Promise<void> {
 	expect(getSessionController().snapshot.identity?.id).toBe('alice');
 }
 
-/** 試運転の grant で確定した状態にする（ガードの `grantFallback` が grant のトークンを受け取る）。 */
-async function commissioning(): Promise<void> {
-	commissioningHub(hub, 'grant-token');
+/** ローカル管理の grant で確定した状態にする（ガードの `grantFallback` が grant のトークンを受け取る）。 */
+async function localAdmin(): Promise<void> {
+	localAdminHub(hub, 'grant-token');
 	await runGuard();
-	expect(getSessionController().snapshot.kind).toBe(COMMISSIONING_KIND);
+	expect(getSessionController().snapshot.kind).toBe(LOCAL_ADMIN_KIND);
 	expect(hub.session.getItem(TOKEN_KEY)).toBe('grant-token');
 }
 
 /** ロックダウン: サーバーが grant のトークンを全部失効させ、grant ももう出さない。 */
 function lockedDown(): void {
 	hub.routes.identity = async () => jsonResponse(401, { kind: 'unauthorized' });
-	hub.routes.authStatus = async () => jsonResponse(200, { grants: { commissioning: false } });
+	hub.routes.authStatus = async () => jsonResponse(200, { grants: { localAdmin: false } });
 	hub.routes.grant = async () => jsonResponse(403, { kind: 'forbidden' });
 }
 
@@ -147,8 +147,8 @@ describe('recheckSessionAfterStreamClose（#441: 1008 で閉じられた）', ()
 		expect(data.sessionGeneration).toBe(generation);
 	});
 
-	it('試運転の grant: signal の後の確認が通常のセッションと同じに走り、まだ有効ならガードはそのまま進む', async () => {
-		await commissioning();
+	it('ローカル管理の grant: signal の後の確認が通常のセッションと同じに走り、まだ有効ならガードはそのまま進む', async () => {
+		await localAdmin();
 		const generation = getSessionController().snapshot.generation;
 		const before = identityRequests().length;
 
@@ -157,11 +157,11 @@ describe('recheckSessionAfterStreamClose（#441: 1008 で閉じられた）', ()
 
 		expect(identityRequests().length).toBeGreaterThan(before);
 		expect(data.sessionGeneration).toBe(generation);
-		expect(getSessionController().snapshot.kind).toBe(COMMISSIONING_KIND);
+		expect(getSessionController().snapshot.kind).toBe(LOCAL_ADMIN_KIND);
 	});
 
-	it('試運転の grant が失効し（ロックダウン）、grant ももう出ないなら、ガードは /login へ', async () => {
-		await commissioning();
+	it('ローカル管理の grant が失効し（ロックダウン）、grant ももう出ないなら、ガードは /login へ', async () => {
+		await localAdmin();
 		lockedDown();
 
 		await recheckSessionAfterStreamClose();
@@ -173,14 +173,14 @@ describe('recheckSessionAfterStreamClose（#441: 1008 で閉じられた）', ()
 		expect(hub.session.getItem(TOKEN_KEY)).toBeNull();
 	});
 
-	it('試運転の grant だけが失効して grant はまだ出るなら、ガードは新しい grant で続ける', async () => {
-		await commissioning();
+	it('ローカル管理の grant だけが失効して grant はまだ出るなら、ガードは新しい grant で続ける', async () => {
+		await localAdmin();
 		hub.routes.identity = identityByToken({
 			'grant-token-2': {
-				id: 'commissioning',
-				name: '試運転モード',
+				id: 'localAdmin',
+				name: 'ローカル管理モード',
 				role: 'admin',
-				kind: 'commissioning'
+				kind: 'localAdmin'
 			}
 		});
 		hub.routes.grant = async () => jsonResponse(200, { success: true, token: 'grant-token-2' });
@@ -188,7 +188,7 @@ describe('recheckSessionAfterStreamClose（#441: 1008 で閉じられた）', ()
 		await recheckSessionAfterStreamClose();
 		const data = (await runGuard()) as { sessionGeneration: number };
 
-		expect(getSessionController().snapshot.kind).toBe(COMMISSIONING_KIND);
+		expect(getSessionController().snapshot.kind).toBe(LOCAL_ADMIN_KIND);
 		expect(hub.session.getItem(TOKEN_KEY)).toBe('grant-token-2');
 		expect(data.sessionGeneration).toBe(getSessionController().snapshot.generation);
 	});
@@ -340,28 +340,28 @@ describe('probeSessionAfterReconnectFailures（#445: 再接続が続けて失敗
 	});
 });
 
-describe('probeSessionAfterReconnectFailures: 試運転の grant（通常のセッションと同じ確認）', () => {
+describe('probeSessionAfterReconnectFailures: ローカル管理の grant（通常のセッションと同じ確認）', () => {
 	it('grant のトークンが有効 → session（generation 据え置き）', async () => {
-		await commissioning();
+		await localAdmin();
 		const generation = getSessionController().snapshot.generation;
 		expect(await probeSessionAfterReconnectFailures()).toBe('session');
 		expect(identityRequests().length).toBeGreaterThan(0);
 		expect(getSessionController().snapshot.generation).toBe(generation);
 	});
 
-	it('照合できなかった（ネットワーク断など）→ unverified。試運転のセッションのまま、トークンも消さない', async () => {
-		await commissioning();
+	it('照合できなかった（ネットワーク断など）→ unverified。ローカル管理のセッションのまま、トークンも消さない', async () => {
+		await localAdmin();
 		hub.routes.identity = async () => {
 			throw new TypeError('Failed to fetch');
 		};
 		expect(await probeSessionAfterReconnectFailures()).toBe('unverified');
-		expect(getSessionController().snapshot.kind).toBe(COMMISSIONING_KIND);
+		expect(getSessionController().snapshot.kind).toBe(LOCAL_ADMIN_KIND);
 		expect(hub.session.getItem(TOKEN_KEY)).toBe('grant-token');
 		expect(nav.refreshAll).not.toHaveBeenCalled();
 	});
 
 	it('ロックダウンで grant のトークンが失効していた（401）→ login。トークンは消える', async () => {
-		await commissioning();
+		await localAdmin();
 		lockedDown();
 		expect(await probeSessionAfterReconnectFailures()).toBe('login');
 		expect(getSessionController().snapshot.status).toBe('none');

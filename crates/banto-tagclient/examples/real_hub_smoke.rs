@@ -21,7 +21,7 @@
 //!   環境変数で受け取る。API キーはソースに埋め込まない。
 //! - `HUB_ADMIN_TOKEN`（任意）を設定すると、項目6が叩く
 //!   `/api/write-control/{enable,disable}` に管理セッションの
-//!   `Authorization: Bearer` ヘッダを付ける。試運転モードの Hub では
+//!   `Authorization: Bearer` ヘッダを付ける。ローカル管理モードの Hub では
 //!   この認証は不要だが、**ロックダウン済みの Hub（＝本番の実態）では
 //!   このヘッダが無いと 401/403 になり項目6を実行できない**ため、その
 //!   場合はこの環境変数に管理者の Bearer トークンを設定すること。
@@ -506,7 +506,7 @@ async fn step5_forbidden(
 
 /// `POST /api/write-control/{enable|disable}` を叩く。
 ///
-/// 試運転モードの Hub では管理セッションの Bearer 認証は不要で、CSRF
+/// ローカル管理モードの Hub では管理セッションの Bearer 認証は不要で、CSRF
 /// ガード用の `X-Banto-Client` ヘッダのみで通る。ただし**ロックダウン済み
 /// の Hub（＝本番の実態）ではこれだけでは 401/403 になる**ため、
 /// `admin_token`（環境変数 `HUB_ADMIN_TOKEN` 由来。未設定なら `None`）が
@@ -537,7 +537,7 @@ async fn set_write_control(
         let hint = if admin_token.is_some() {
             "HUB_ADMIN_TOKEN の値が無効か、権限が不足している可能性があります。"
         } else {
-            "ロックダウン済みの Hub では管理セッションの認証が必要です。環境変数 HUB_ADMIN_TOKEN に管理者の Bearer トークンを設定してください（試運転モードでは不要）。"
+            "ロックダウン済みの Hub では管理セッションの認証が必要です。環境変数 HUB_ADMIN_TOKEN に管理者の Bearer トークンを設定してください（ローカル管理モードでは不要）。"
         };
         Err(format!(
             "HTTPステータス={status}（認証/権限エラー）。{hint}"
@@ -682,7 +682,7 @@ async fn main() {
         }
     };
     // ロックダウン済みの Hub（本番の実態）で項目6の write-control 切り替えに
-    // 管理セッションの認証が要る場合のみ設定する。試運転モードでは不要。
+    // 管理セッションの認証が要る場合のみ設定する。ローカル管理モードでは不要。
     let admin_token = env::var("HUB_ADMIN_TOKEN").ok();
     println!("Hub URL: {hub_url}\n");
 

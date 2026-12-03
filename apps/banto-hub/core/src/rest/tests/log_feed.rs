@@ -450,7 +450,7 @@ async fn an_admin_ui_write_comes_with_its_channel_and_actor() {
         AuditPrincipal::AdminUi {
             username: "admin".to_string(),
             id: Some(1),
-            kind: "grant:commissioning".to_string(),
+            kind: "grant:localAdmin".to_string(),
         },
         10,
         "line1.temp",
@@ -471,7 +471,7 @@ async fn an_admin_ui_write_comes_with_its_channel_and_actor() {
     assert_eq!(entry["api_key_name"], Value::Null);
     assert_eq!(entry["actor_username"], "admin");
     assert_eq!(entry["actor_id"], 1);
-    assert_eq!(entry["actor_kind"], "grant:commissioning");
+    assert_eq!(entry["actor_kind"], "grant:localAdmin");
 }
 
 /// 保留から元の古い時刻のまま後で入った `audit_log` の行も、続きの位置から取る。

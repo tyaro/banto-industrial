@@ -1,6 +1,6 @@
 import { isAdmin } from '#lib/permissions.js';
 import { sessionStore } from '#lib/session.svelte.js';
-import { commissioningState } from '#lib/banto/commissioningState.svelte.js';
+import { localAdminState } from '#lib/banto/localAdminState.svelte.js';
 import { SETTINGS_CATEGORIES, type SettingsCategoryId } from './categories';
 
 /**
@@ -18,17 +18,17 @@ import { SETTINGS_CATEGORIES, type SettingsCategoryId } from './categories';
  * - `data`: 元の `canManageStore || (canManageMqtt || canManageGrpc)`
  *   （DataSection.svelte、データ保持と構成パッケージの両ガード。全て
  *   `isAdmin(sessionStore.role)` と同値）。
- * - `security`: **サーバーが試運転モード（未ロックダウン）か**
- *   （`commissioningState.serverCommissioning`、`GET /api/commissioning/status` を
- *   この load のたびに読み直す）。セッションの種別（試運転の grant か、アカウントか）
+ * - `security`: **サーバーがローカル管理モード（未ロックダウン）か**
+ *   （`localAdminState.serverLocalAdmin`、`GET /api/local-admin/status` を
+ *   この load のたびに読み直す）。セッションの種別（ローカル管理の grant か、アカウントか）
  *   では決めない: 初回セットアップで作った admin はアカウントのセッションのままで、
  *   ロックダウンにはまさにその admin が要る（2026-10-04 オーナー指示。v3.0.0 追従の
- *   最初の実装が `kind === 'commissioning'` で出し分けていたのを戻した）。
+ *   最初の実装が `kind === 'localAdmin'` で出し分けていたのを戻した）。
  *   取得に失敗したら欄を出さない側（安全側）。
  */
 export async function load({ parent }) {
 	await parent();
-	await commissioningState.refresh();
+	await localAdminState.refresh();
 
 	const admin = isAdmin(sessionStore.role);
 
@@ -37,7 +37,7 @@ export async function load({ parent }) {
 		account: true,
 		connectivity: admin,
 		data: admin,
-		security: commissioningState.serverCommissioning
+		security: localAdminState.serverLocalAdmin
 	};
 
 	return { categories: SETTINGS_CATEGORIES.filter((category) => visible[category.id]) };

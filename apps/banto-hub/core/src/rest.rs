@@ -28,8 +28,8 @@
 //!
 //! ## banto のルーターをそのまま使う（I3'、2026-10-04）
 //!
-//! 管理系のうち `/api/auth/{status,setup,change-password}`（+ 試運転の
-//! `POST /api/auth/grant/commissioning`）・`/api/users/*`・`/api/audit-log/*`
+//! 管理系のうち `/api/auth/{status,setup,change-password}`（+ ローカル管理の
+//! `POST /api/auth/grant/localAdmin`）・`/api/users/*`・`/api/audit-log/*`
 //! と、ログイン/ログアウトの監査・成功の監査（`record_write`）・監査の actor の
 //! 解決（`actor_identity`）は `banto_server::routes` のものを使う（以前は
 //! chronogazer/relay-wright からのコピーを持っていた。独自実装は banto に
@@ -66,7 +66,7 @@
 //!   `resource: "settings"`・`entityId: null`（以前は `update` /
 //!   `audit_log_config` / `"1"`）。`/api/audit-log/config` の権限拒否の
 //!   `resource` も `settings`（一覧の拒否は従来どおり `audit_log`）。
-//! - `POST /api/auth/change-password` を grant のセッション（試運転）で
+//! - `POST /api/auth/change-password` を grant のセッション（ローカル管理）で
 //!   呼ぶと `403` と `password_change` の `denied` の監査（ADR-0017: grant は
 //!   資格情報の持ち主ではない）。
 //!
@@ -132,13 +132,13 @@ use crate::api_keys::{
     api_key_verdict, ApiKeyContext, ApiKeyRejection, ApiKeysService, IssuedApiKey,
 };
 use crate::audit::{AuditEntry, AuditLogService};
-use crate::commissioning::{CommissioningService, CommissioningState};
 use crate::computed::ComputedEngine;
 use crate::controller::{
     CollectionController, CollectionState, CollectionStatus, QuitInProgress, RunMode,
 };
 use crate::db::Db;
 use crate::hub::{CollectorManager, TagEntry, TagMap};
+use crate::local_admin::{LocalAdminService, LocalAdminState};
 use crate::mqtt::MqttPublisher;
 use crate::pending_changes::{PendingChange, PendingChangesService};
 use crate::settings::{HubSettingsExt, MqttSettings, SettingsService, StoreSettings};
@@ -161,15 +161,15 @@ use crate::write_rate::WriteRateLimiter;
 // `crate::mcp`・`crate::stream` などが `crate::rest::bearer_token` のパスで
 // 使うので re-export する。
 //
-// 試運転モード（未ロックダウン）でも **合成 identity を要求ごとに返す分岐は
-// 無い**（banto v3.0.0 追従、2026-10-04、ADR-0017）。試運転中の操作は
-// `POST /api/auth/grant/commissioning` で発行された grant トークン
-// （`crate::commissioning::commissioning_grant_spec`、identity は
+// ローカル管理モード（未ロックダウン）でも **合成 identity を要求ごとに返す分岐は
+// 無い**（banto v3.0.0 追従、2026-10-04、ADR-0017）。ローカル管理中の操作は
+// `POST /api/auth/grant/localAdmin` で発行された grant トークン
+// （`crate::local_admin::local_admin_grant_spec`、identity は
 // `synthetic_identity()` 固定）で行われ、`AuthState` のトークン表に載っている
 // ので、`actor_identity` はロックダウンの前後を問わず同じ 1 本の経路でよい。
 // 監査ログ (`audit_log.actor_username`) に残る値は組み込みの `admin`（#1280 の
-// Q1、grant の `audit_as_builtin_admin`）。「試運転モード中に行われた操作」は
-// `actor_kind = 'grant:commissioning'` で判別する。
+// Q1、grant の `audit_as_builtin_admin`）。「ローカル管理モード中に行われた操作」は
+// `actor_kind = 'grant:localAdmin'` で判別する。
 
 pub(crate) use banto_server::routes::bearer_token;
 
@@ -299,15 +299,15 @@ use write::{
     BatchWriteValuesResponse, WriteState, WriteValueRequest, WriteValueResponse,
 };
 
-// 式チェック・関数表（#342）、OpenAPI（`ApiDoc`）、試運転モード/ロックダウンは
-// `rest/{expression,openapi,commissioning}.rs` へ移した（docs/hub/driver/banto-hub-driver-refactor-plan.md §8.1）。
+// 式チェック・関数表（#342）、OpenAPI（`ApiDoc`）、ローカル管理モード/ロックダウンは
+// `rest/{expression,openapi,local_admin}.rs` へ移した（docs/hub/driver/banto-hub-driver-refactor-plan.md §8.1）。
 // composition・`tag_registry_router`・`crate::mcp` が使う名前はここで取り込む。
-mod commissioning;
 mod expression;
+mod local_admin;
 mod openapi;
-use commissioning::commissioning_router;
 pub(crate) use expression::evaluate_expression_check;
 use expression::{tags_expression_check, tags_expression_functions};
+use local_admin::local_admin_router;
 use openapi::openapi_router;
 #[cfg(test)]
 use openapi::ApiDoc;
@@ -410,18 +410,18 @@ pub(crate) struct UnverifiedStopException;
 /// ラッパー。`unauthorized_response`は`banto_server::require_auth`の401ボディを
 /// そのまま再現したもの、このファイル冒頭のdoc comment参照）。
 ///
-/// **試運転モードの分岐は無い**（banto v3.0.0 追従、2026-10-04、ADR-0017）。
+/// **ローカル管理モードの分岐は無い**（banto v3.0.0 追従、2026-10-04、ADR-0017）。
 /// 2026-08-30〜10-04 の `require_session` は未ロックダウン中の要求を
 /// 無条件で素通しし、後段が合成 admin identity を使っていた（34 か所の迂回）。
-/// 今は試運転中も bearer が要る: 管理 UI・bootstrap は
-/// `POST /api/auth/grant/commissioning`（`extra_auth_router` が merge する banto の
+/// 今はローカル管理中も bearer が要る: 管理 UI・bootstrap は
+/// `POST /api/auth/grant/localAdmin`（`extra_auth_router` が merge する banto の
 /// `grant_router`、条件は未ロックダウン・loopback の peer）で合成 admin の grant
-/// トークンを受け取り、それをここに通す。ロックダウンは `CommissioningService::
+/// トークンを受け取り、それをここに通す。ロックダウンは `LocalAdminService::
 /// lock_down` が保存の直後に `revoke_grant_tokens` するので、次の要求から 401。
 /// `require_auth` をそのまま使わない理由は下の #431 と、`/api/tag-stream` の
 /// `Sec-WebSocket-Protocol` からの bearer の取り出し（[`extract_ws_protocol_token`]）。
 ///
-/// `admin_tag_stream_router`（`/api/tag-stream`、試運転モード対応・
+/// `admin_tag_stream_router`（`/api/tag-stream`、ローカル管理モード対応・
 /// 2026-08-31 オーナー決定）用に、ロックダウン済み時の bearer 取得へ
 /// [`extract_ws_protocol_token`]によるフォールバックを追加した -
 /// ブラウザの`WebSocket`は`Authorization`ヘッダを送れないため、
@@ -440,7 +440,7 @@ pub(crate) struct UnverifiedStopException;
 /// 残したままこの要求だけ失敗させる（`ApiError` の 500）。通過した要求には
 /// `require_auth` と同じく `AuthenticatedSession` を載せる。
 ///
-/// 試運転の grant トークンも `authenticate` に通す（grant セッションは
+/// ローカル管理の grant トークンも `authenticate` に通す（grant セッションは
 /// アカウント照合を飛ばすので、DB 障害時でも `Valid`。#431 の例外は
 /// アカウントのセッションにだけ意味がある）。
 async fn require_session(
@@ -485,7 +485,7 @@ async fn require_session(
                 req.extensions_mut().insert(session);
                 // #430: `/api/tag-stream` をセッションで開いたときも、接続中に
                 // 同じトークンを照合し直せるよう材料を載せる
-                // （`crate::stream::SessionStreamCredential`）。試運転の grant
+                // （`crate::stream::SessionStreamCredential`）。ローカル管理の grant
                 // トークンも同じ（ロックダウンの `revoke_grant_tokens` の後の
                 // 次の照合で `session_revoked` として閉じる、ADR-0017）。
                 req.extensions_mut()
@@ -540,7 +540,7 @@ async fn require_session(
 /// auth behavior changes - every other machine client (Rust tests, API-key
 /// clients) can and does set `Authorization` directly.
 ///
-/// 2026-08-31 オーナー決定（試運転モード対応の続き）: 管理系 WS
+/// 2026-08-31 オーナー決定（ローカル管理モード対応の続き）: 管理系 WS
 /// `admin_tag_stream_router`（`/api/tag-stream`）も同じブラウザ制約
 /// （`Authorization`を送れない）を抱えるため、許可パスに
 /// [`ADMIN_TAG_STREAM_PATH`]を追加した。`/api/v1/stream`自身の挙動は
@@ -663,7 +663,7 @@ async fn require_session_role(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    // 手前の [`require_session`] が照合した `AuthenticatedSession`（試運転の
+    // 手前の [`require_session`] が照合した `AuthenticatedSession`（ローカル管理の
     // grant セッションを含む）を使う。無いのは #431 の例外（照合できなかった
     // 止める操作）だけで、そのときはメモリ上のトークンから引く（`/api/tag-stream`
     // の `Sec-WebSocket-Protocol` 経路も extension から取れる）。
@@ -761,13 +761,13 @@ fn api_router_with_controller_mode(
     manager: Arc<CollectorManager>,
     controller: Arc<CollectionController>,
     auth: AuthState,
-    // 試運転モードとロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
-    // `crate::runtime::HubRuntime::start`が起動時に一度だけ`CommissioningService::load`
+    // ローカル管理モードとロックダウン（設計 §5.6・2026-08-30 オーナー決定）:
+    // `crate::runtime::HubRuntime::start`が起動時に一度だけ`LocalAdminService::load`
     // した結果をここへ注入する（`ApiKeysService`等、他サービスと同じ規約）。
-    // ここではフル `CommissioningService`（`commissioning_router`の
+    // ここではフル `LocalAdminService`（`local_admin_router`の
     // `lock_down`が使う）を受け取り、他の全 admin ルーターへは軽量な
-    // `CommissioningState`ハンドル（`.state()`）だけを配る。
-    commissioning: CommissioningService,
+    // `LocalAdminState`ハンドル（`.state()`）だけを配る。
+    local_admin: LocalAdminService,
     events: broadcast::Sender<ServerEvent>,
     // T2-4（設計 §6）: 書き込み受付フラグ（既定 enabled、起動時に永続値を
     // 復元。2026-09-09 オーナー決定 #340）と書き込み監査サービス - どちらも
@@ -806,7 +806,7 @@ fn api_router_with_controller_mode(
     // （`crate::runtime`）が`HubConfig::profile_id`をそのまま渡す。
     profile_id: String,
 ) -> Router {
-    let commissioning_state = commissioning.state();
+    let local_admin_state = local_admin.state();
     // T19 S3-b（docs/hub/banto-hub-t19-design.md §3.9、UX-46）: 1プロセスにつき
     // 1個だけ構築し、`admin_status_router`・`admin_tag_stream_router`・
     // `tag_space_router`の3者へ同じ `Arc` を配る - `mqtt`/`write_control`
@@ -832,14 +832,14 @@ fn api_router_with_controller_mode(
         audit_logout_middleware,
     ));
 
-    // ADR-0017: この Hub が資格情報なしで発行する grant は試運転の
-    // `commissioning` だけ（`CommissioningService::grant_spec`: 合成 admin 固定、
+    // ADR-0017: この Hub が資格情報なしで発行する grant はローカル管理の
+    // `local_admin` だけ（`LocalAdminService::grant_spec`: 合成 admin 固定、
     // 条件 = 未ロックダウン、loopback の peer のみ、上限
-    // `COMMISSIONING_GRANT_MAX_SESSIONS`）。閲覧公開（`publicViewer`）は無い。
+    // `LOCAL_ADMIN_GRANT_MAX_SESSIONS`）。閲覧公開（`publicViewer`）は無い。
     let mut grants = GrantRegistry::new();
     grants
-        .register(commissioning.grant_spec())
-        .expect("the commissioning grant registers on an empty registry");
+        .register(local_admin.grant_spec())
+        .expect("the local_admin grant registers on an empty registry");
     let grants = Arc::new(grants);
 
     let admin = Router::new()
@@ -855,12 +855,12 @@ fn api_router_with_controller_mode(
             None,
         ))
         .merge(sse_route(auth.clone(), events.clone()))
-        .merge(commissioning_router(
+        .merge(local_admin_router(
             // T21 S3: `crate::mcp`の`lock_down`ツール用にフル
-            // `CommissioningService`を後段の`mcp_router`呼び出しへも渡す
+            // `LocalAdminService`を後段の`mcp_router`呼び出しへも渡す
             // 必要があるため、ここでは`.clone()`する（このファイルの
-            // `Arc`/サービス共有規律と同じ - `commissioning`自体は`Clone`）。
-            commissioning.clone(),
+            // `Arc`/サービス共有規律と同じ - `local_admin`自体は`Clone`）。
+            local_admin.clone(),
             audit.clone(),
             auth.clone(),
         ))
@@ -889,7 +889,7 @@ fn api_router_with_controller_mode(
             pending_changes.clone(),
             audit.clone(),
             auth.clone(),
-            commissioning_state.clone(),
+            local_admin_state.clone(),
             manager.clone(),
             controller.clone(),
             events.clone(),
@@ -979,10 +979,10 @@ fn api_router_with_controller_mode(
             auth.clone(),
             events.clone(),
         ))
-        // 試運転モード対応（設計 §5.6・2026-08-31 オーナー決定「案A」）:
+        // ローカル管理モード対応（設計 §5.6・2026-08-31 オーナー決定「案A」）:
         // `GET /api/status`・`GET /api/values`・`GET /api/tag-catalog` -
         // `/api/v1/status`・`/api/v1/values`・`/api/v1/tags`と同じ情報を
-        // 管理系（試運転モードのバイパスが効く側）から読めるようにする。
+        // 管理系（ローカル管理モードのバイパスが効く側）から読めるようにする。
         // `admin_status_router`のdoc comment参照。ここで渡す
         // `manager`/`controller`/`write_control`/`mqtt`/
         // `system_info`の各`Arc`は、下の`tag_space_router`/
@@ -1037,7 +1037,7 @@ fn api_router_with_controller_mode(
             // 外部 DB 連携 S4: `sink_admin_router`（下）でも使うため
             // `.clone()`にする（従来は最後の使用箇所だったので bare move
             // だった）。
-            commissioning_state.clone(),
+            local_admin_state.clone(),
             mqtt.clone(),
             system_info.clone(),
             !legacy_compat_router,
@@ -1049,10 +1049,10 @@ fn api_router_with_controller_mode(
             // 同じ `Arc<GrpcServer>`（`grpc_server.clone()`）を共有する
             // （このファイルの `Arc` 共有規律と同じ）。
             grpc_server,
-            // T21 S3: `lock_down`ツール用 - `commissioning_router`に渡した
-            // ものと同じフル `CommissioningService`（上の`.clone()`参照）。
+            // T21 S3: `lock_down`ツール用 - `local_admin_router`に渡した
+            // ものと同じフル `LocalAdminService`（上の`.clone()`参照）。
             // ここが最後の使用箇所なので`.clone()`しない。
-            commissioning,
+            local_admin,
             // 外部 DB 連携 S4: `list_sink_groups`等 T21 系 MCP ツール用。
             // `sink_admin_router`（下）でも使うため`.clone()`する。
             sink_groups.clone(),
@@ -1253,9 +1253,9 @@ pub fn api_router_with_controller(
     manager: Arc<CollectorManager>,
     controller: Arc<CollectionController>,
     auth: AuthState,
-    // 試運転モードとロックダウン（設計 §5.6）: `api_router_with_controller_mode`
+    // ローカル管理モードとロックダウン（設計 §5.6）: `api_router_with_controller_mode`
     // のフィールド doc comment参照。
-    commissioning: CommissioningService,
+    local_admin: LocalAdminService,
     events: broadcast::Sender<ServerEvent>,
     write_control: Arc<WriteControl>,
     write_audit: WriteAuditService,
@@ -1278,7 +1278,7 @@ pub fn api_router_with_controller(
         manager,
         controller,
         auth,
-        commissioning,
+        local_admin,
         events,
         write_control,
         write_audit,
@@ -1303,9 +1303,9 @@ pub fn api_router(
     api_keys: ApiKeysService,
     manager: Arc<CollectorManager>,
     auth: AuthState,
-    // 試運転モードとロックダウン（設計 §5.6）: `api_router_with_controller_mode`
+    // ローカル管理モードとロックダウン（設計 §5.6）: `api_router_with_controller_mode`
     // のフィールド doc comment参照。
-    commissioning: CommissioningService,
+    local_admin: LocalAdminService,
     events: broadcast::Sender<ServerEvent>,
     write_control: Arc<WriteControl>,
     write_audit: WriteAuditService,
@@ -1331,7 +1331,7 @@ pub fn api_router(
         manager,
         controller,
         auth,
-        commissioning,
+        local_admin,
         events,
         write_control,
         write_audit,

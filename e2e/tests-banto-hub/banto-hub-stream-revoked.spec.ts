@@ -49,7 +49,7 @@ test.describe.serial('banto-hub ストリームの失効（ロックダウン済
 
 		let token = await fetchAuthToken(adminPage.request);
 		// ほかのロックダウン専用 spec と同じ手順（lock_down() は冪等）。
-		const lockDownRes = await adminPage.request.post('/api/commissioning/lock-down', {
+		const lockDownRes = await adminPage.request.post('/api/local-admin/lock-down', {
 			headers: { ...CSRF_HEADERS, Authorization: `Bearer ${token}` }
 		});
 		expect(lockDownRes.ok(), await lockDownRes.text()).toBe(true);

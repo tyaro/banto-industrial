@@ -749,12 +749,12 @@ async fn tags_batch_non_dry_run_while_running_is_accepted_and_queued() {
 }
 
 /// #341（オーナー決定 2026-09-09、docs/hub/tag-server-design.md §4.3）: 上の
-/// `*_while_running_is_accepted_and_queued` 3本の**試運転中の兄弟** -
+/// `*_while_running_is_accepted_and_queued` 3本の**ローカル管理中の兄弟** -
 /// 同じ「収集中」でも、ロックダウン前（`test_env_unlocked`）なら pending
 /// queue を経由せずその場で反映される。202 ではなく 200、
 /// `pending_changes` 行は増えず、`configured_revision` が進む。
 #[tokio::test]
-async fn tags_create_while_running_and_commissioning_is_applied_immediately() {
+async fn tags_create_while_running_and_local_admin_is_applied_immediately() {
     let env = test_env_unlocked().await;
 
     let (status, conn) = admin_post(
@@ -813,7 +813,10 @@ async fn tags_create_while_running_and_commissioning_is_applied_immediately() {
         .fetch_one(&env.pool)
         .await
         .unwrap();
-    assert_eq!(queued_count, 0, "試運転中は pending queue を経由しない");
+    assert_eq!(
+        queued_count, 0,
+        "ローカル管理中は pending queue を経由しない"
+    );
 
     let (_, after) = admin_get(&env.router, "/api/status", &env.admin_token).await;
     assert!(
@@ -824,10 +827,10 @@ async fn tags_create_while_running_and_commissioning_is_applied_immediately() {
     assert_eq!(after["collectionState"], "running", "{after:?}");
 }
 
-/// #341: 接続の作成版（[`tags_create_while_running_and_commissioning_is_applied_immediately`]
+/// #341: 接続の作成版（[`tags_create_while_running_and_local_admin_is_applied_immediately`]
 /// と同じ契約）。
 #[tokio::test]
-async fn plc_connections_create_while_running_and_commissioning_is_applied_immediately() {
+async fn plc_connections_create_while_running_and_local_admin_is_applied_immediately() {
     let env = test_env_unlocked().await;
 
     let start = env
@@ -848,11 +851,11 @@ async fn plc_connections_create_while_running_and_commissioning_is_applied_immed
         &env.router,
         "/api/plc-connections",
         &env.admin_token,
-        json!({ "protocol": "modbus-tcp", "name": "line-commissioning", "settings": { "host": "127.0.0.1", "port": 15123 } }),
+        json!({ "protocol": "modbus-tcp", "name": "line-local-admin", "settings": { "host": "127.0.0.1", "port": 15123 } }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{created:?}");
-    assert_eq!(created["name"], "line-commissioning", "{created:?}");
+    assert_eq!(created["name"], "line-local-admin", "{created:?}");
 
     let queued_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_changes")
         .fetch_one(&env.pool)
@@ -863,7 +866,7 @@ async fn plc_connections_create_while_running_and_commissioning_is_applied_immed
 
 /// #341: 一括作成版（`tags.batch_create`）。
 #[tokio::test]
-async fn tags_batch_non_dry_run_while_running_and_commissioning_is_applied_immediately() {
+async fn tags_batch_non_dry_run_while_running_and_local_admin_is_applied_immediately() {
     let env = test_env_unlocked().await;
 
     let (status, conn) = admin_post(

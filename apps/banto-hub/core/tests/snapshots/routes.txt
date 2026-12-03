@@ -12,11 +12,11 @@ GET /api/auth/identity
 GET /api/auth/status
 GET /api/collection-groups
 GET /api/collection-groups/{id}
-GET /api/commissioning/status
 GET /api/drivers
 GET /api/events
 GET /api/grpc-settings
 GET /api/ingest/bridge-config
+GET /api/local-admin/status
 GET /api/log-feed
 GET /api/mqtt-settings
 GET /api/opcua-settings
@@ -71,7 +71,7 @@ POST /api/collection/reapply
 POST /api/collection/start
 POST /api/collection/start-all-simulation
 POST /api/collection/stop
-POST /api/commissioning/lock-down
+POST /api/local-admin/lock-down
 POST /api/pending-changes/{id}/apply
 POST /api/pending-changes/{id}/cancel
 POST /api/pending-changes/{id}/requeue

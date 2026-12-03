@@ -1,6 +1,6 @@
 [package]
 name = "banto-hub-bootstrap"
-description = "Zero-config banto-hub client bootstrap: commissioning probe, self-issued API key, keyring hand-off"
+description = "Zero-config banto-hub client bootstrap: local_admin probe, self-issued API key, keyring hand-off"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ publish.workspace = true
 # `RestClient::fetch_catalog` rather than re-implemented here - see the
 # `lib.rs` module doc's "境界" section.
 banto-tagclient = { path = "../banto-tagclient" }
-# The two admin endpoints (`GET /api/commissioning/status`,
+# The two admin endpoints (`GET /api/local-admin/status`,
 # `POST /api/api-keys[/{id}/revoke]`) plus the 401/403 disambiguation probe.
 # Same `default-features = false` choice as `banto-tagclient`. A plain-HTTP
 # Hub on a closed LAN stays the default (tag-server-design.md §5.6); the

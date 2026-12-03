@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::http::Request as HttpRequest;
 use tower::ServiceExt;
 
-// --- 試運転モードとロックダウン (設計 §5.6・2026-08-30 オーナー決定、
+// --- ローカル管理モードとロックダウン (設計 §5.6・2026-08-30 オーナー決定、
 // banto v3.0.0 ADR-0017 で grant 方式に、2026-10-04) --------------------
 
 /// loopback の peer。`tower::oneshot` には `ConnectInfo` が無いので、本番の
@@ -21,12 +21,12 @@ const LAN_PEER: std::net::SocketAddr = std::net::SocketAddr::new(
     40000,
 );
 
-/// `POST /api/auth/grant/commissioning` を `peer` から叩く。
+/// `POST /api/auth/grant/localAdmin` を `peer` から叩く。
 async fn grant_request(
     router: &Router,
     peer: Option<std::net::SocketAddr>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut request = HttpRequest::post("/api/auth/grant/commissioning")
+    let mut request = HttpRequest::post("/api/auth/grant/localAdmin")
         .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
         .body(Body::empty())
         .unwrap();
@@ -44,16 +44,16 @@ async fn grant_request(
     (status, json)
 }
 
-/// 試運転モードの loopback の呼び出しが受け取る grant トークン。
-async fn commissioning_grant(router: &Router) -> String {
+/// ローカル管理モードの loopback の呼び出しが受け取る grant トークン。
+async fn local_admin_grant(router: &Router) -> String {
     let (status, body) = grant_request(router, Some(LOOPBACK_PEER)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["success"], true, "{body}");
     body["token"].as_str().expect("grant token").to_string()
 }
 
-/// `GET /api/auth/status` を `peer` から叩いたときの `grants.commissioning`。
-async fn commissioning_availability(
+/// `GET /api/auth/status` を `peer` から叩いたときの `grants.localAdmin`。
+async fn local_admin_availability(
     router: &Router,
     peer: Option<std::net::SocketAddr>,
 ) -> serde_json::Value {
@@ -72,7 +72,7 @@ async fn commissioning_availability(
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    body["grants"]["commissioning"].clone()
+    body["grants"]["localAdmin"].clone()
 }
 
 /// `Authorization` 無しで管理 REST を叩いたときの status。
@@ -90,48 +90,48 @@ async fn unauthenticated_status(router: &Router, path: &str) -> StatusCode {
         .status()
 }
 
-/// 試運転モード（未ロックダウン）でも、管理 REST は `Authorization` 無しでは
+/// ローカル管理モード（未ロックダウン）でも、管理 REST は `Authorization` 無しでは
 /// 401（banto v3.0.0 追従で「無認証で通す」分岐は無くなった）。代わりに
-/// loopback の peer は `POST /api/auth/grant/commissioning` で合成 admin の
+/// loopback の peer は `POST /api/auth/grant/localAdmin` で合成 admin の
 /// grant を受け取り、それで `GET /api/users`（`RoleGuard` で admin 限定）が
-/// 通る。`GET /api/auth/identity` はその identity を `kind: "commissioning"`
+/// 通る。`GET /api/auth/identity` はその identity を `kind: "localAdmin"`
 /// 付きで返す（画面の `SessionKind` の由来）。
 #[tokio::test]
-async fn commissioning_mode_requires_the_grant_instead_of_passing_everyone() {
+async fn local_admin_mode_requires_the_grant_instead_of_passing_everyone() {
     let env = test_env_unlocked().await;
     assert_eq!(
         unauthenticated_status(&env.router, "/api/users").await,
         StatusCode::UNAUTHORIZED,
-        "no unauthenticated admin request passes, even while commissioning"
+        "no unauthenticated admin request passes, even while local_admin"
     );
 
-    let token = commissioning_grant(&env.router).await;
+    let token = local_admin_grant(&env.router).await;
     let (status, users) = admin_get(&env.router, "/api/users", &token).await;
     assert_eq!(status, StatusCode::OK, "{users:?}");
 
     let (status, identity) = admin_get(&env.router, "/api/auth/identity", &token).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(identity["kind"], "commissioning", "{identity}");
-    assert_eq!(identity["id"], crate::commissioning::SYNTHETIC_ACTOR_ID);
+    assert_eq!(identity["kind"], "localAdmin", "{identity}");
+    assert_eq!(identity["id"], crate::local_admin::SYNTHETIC_ACTOR_ID);
     assert_eq!(identity["role"], "admin");
 }
 
-/// 発行の条件（ADR-0017 §2、`commissioning_grant_spec`）: loopback の peer
+/// 発行の条件（ADR-0017 §2、`local_admin_grant_spec`）: loopback の peer
 /// だけ。LAN の peer・peer 不明は 403（fail closed）。`GET /api/auth/status`
-/// の `grants.commissioning` も同じ判定。ロックダウン済みなら loopback でも
+/// の `grants.localAdmin` も同じ判定。ロックダウン済みなら loopback でも
 /// 403 で、status も false。
 #[tokio::test]
-async fn the_commissioning_grant_is_loopback_only_and_closed_once_locked_down() {
+async fn the_local_admin_grant_is_loopback_only_and_closed_once_locked_down() {
     let env = test_env_unlocked().await;
     assert_eq!(
-        commissioning_availability(&env.router, Some(LOOPBACK_PEER)).await,
+        local_admin_availability(&env.router, Some(LOOPBACK_PEER)).await,
         true
     );
     assert_eq!(
-        commissioning_availability(&env.router, Some(LAN_PEER)).await,
+        local_admin_availability(&env.router, Some(LAN_PEER)).await,
         false
     );
-    assert_eq!(commissioning_availability(&env.router, None).await, false);
+    assert_eq!(local_admin_availability(&env.router, None).await, false);
     let (status, _) = grant_request(&env.router, Some(LAN_PEER)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = grant_request(&env.router, None).await;
@@ -152,7 +152,7 @@ async fn the_commissioning_grant_is_loopback_only_and_closed_once_locked_down() 
 
     let locked = test_env().await;
     assert_eq!(
-        commissioning_availability(&locked.router, Some(LOOPBACK_PEER)).await,
+        local_admin_availability(&locked.router, Some(LOOPBACK_PEER)).await,
         false
     );
     let (status, _) = grant_request(&locked.router, Some(LOOPBACK_PEER)).await;
@@ -171,16 +171,16 @@ async fn locked_down_admin_api_requires_a_token() {
     );
 }
 
-/// `GET /api/commissioning/status` は試運転モード中でも
+/// `GET /api/local-admin/status` はローカル管理モード中でも
 /// `Authorization` ヘッダ無しで読める必要がある（bootstrap と画面が、
 /// grant を取る前に状態を知るため）。
 #[tokio::test]
-async fn unlocked_commissioning_status_is_readable_without_any_token() {
+async fn unlocked_local_admin_status_is_readable_without_any_token() {
     let env = test_env_unlocked().await;
     let response = env
         .router
         .oneshot(
-            HttpRequest::get("/api/commissioning/status")
+            HttpRequest::get("/api/local-admin/status")
                 .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
                 .body(Body::empty())
                 .unwrap(),
@@ -198,12 +198,12 @@ async fn unlocked_commissioning_status_is_readable_without_any_token() {
 /// 同じ読み取り専用ステータスは、ロックダウン済みでも同様に
 /// `Authorization` ヘッダ無しで読める。
 #[tokio::test]
-async fn locked_down_commissioning_status_is_still_readable_without_a_token() {
+async fn locked_down_local_admin_status_is_still_readable_without_a_token() {
     let env = test_env().await;
     let response = env
         .router
         .oneshot(
-            HttpRequest::get("/api/commissioning/status")
+            HttpRequest::get("/api/local-admin/status")
                 .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
                 .body(Body::empty())
                 .unwrap(),
@@ -218,25 +218,20 @@ async fn locked_down_commissioning_status_is_still_readable_without_a_token() {
     assert_eq!(body["lockedDown"], true);
 }
 
-/// `POST /api/commissioning/lock-down`（設計 §5.6「遷移」の唯一の正方向
-/// 経路）を試運転の grant 自身で叩く。成功すると状態がロックダウン済みへ
-/// 切り替わり、`CommissioningService::lock_down` が保存の直後に試運転 grant
+/// `POST /api/local-admin/lock-down`（設計 §5.6「遷移」の唯一の正方向
+/// 経路）をローカル管理の grant 自身で叩く。成功すると状態がロックダウン済みへ
+/// 切り替わり、`LocalAdminService::lock_down` が保存の直後にローカル管理 grant
 /// のトークンを失効させる（ADR-0017 §5）ので、**同じ grant での次の要求は
 /// 401**、`GET /api/auth/identity` は `200 null`。監査には actor
-/// `commissioning`（ロックダウンの前に確定した）と `revokedGrants` が残る。
+/// `local_admin`（ロックダウンの前に確定した）と `revokedGrants` が残る。
 #[tokio::test]
-async fn commissioning_lock_down_flips_state_and_revokes_the_grant() {
+async fn local_admin_lock_down_flips_state_and_revokes_the_grant() {
     let env = test_env_unlocked().await;
-    let token = commissioning_grant(&env.router).await;
-    let other = commissioning_grant(&env.router).await;
+    let token = local_admin_grant(&env.router).await;
+    let other = local_admin_grant(&env.router).await;
 
-    let (status, body) = admin_post(
-        &env.router,
-        "/api/commissioning/lock-down",
-        &token,
-        json!({}),
-    )
-    .await;
+    let (status, body) =
+        admin_post(&env.router, "/api/local-admin/lock-down", &token, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["lockedDown"], true);
 
@@ -259,7 +254,7 @@ async fn commissioning_lock_down_flips_state_and_revokes_the_grant() {
     assert!(!settings.auth_config().await.unwrap().disabled);
 
     // #1280（Q1）: grant の操作は組み込みの `admin` に結びつき、認証の方式は
-    // `actor_kind` に `grant:commissioning` として残る。
+    // `actor_kind` に `grant:localAdmin` として残る。
     let (actor, kind, detail): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT actor_username, actor_kind, detail FROM audit_log WHERE action = 'lock_down' \
          ORDER BY id DESC LIMIT 1",
@@ -268,7 +263,7 @@ async fn commissioning_lock_down_flips_state_and_revokes_the_grant() {
     .await
     .unwrap();
     assert_eq!(actor.as_deref(), Some("admin"));
-    assert_eq!(kind.as_deref(), Some("grant:commissioning"));
+    assert_eq!(kind.as_deref(), Some("grant:localAdmin"));
     let detail: serde_json::Value = serde_json::from_str(&detail.expect("detail")).unwrap();
     assert_eq!(detail["revokedGrants"], 2, "{detail}");
 }
@@ -277,25 +272,20 @@ async fn commissioning_lock_down_flips_state_and_revokes_the_grant() {
 /// 経由での確認。既存の唯一の admin アカウントを editor へ降格させた
 /// 上で（生の SQL 経由 - `UsersService::update_user`自身の「最後の
 /// admin を降格できない」ガードを迂回する必要がある）、ロックダウンを
-/// 試みると明確なエラー（4xx、`ApiError` 形）になり、状態も試運転モードの
+/// 試みると明確なエラー（4xx、`ApiError` 形）になり、状態もローカル管理モードの
 /// まま変わらず、**grant も失効しない**（失敗の経路でフラグも失効も
 /// 動かさない）ことを確認する。
 #[tokio::test]
-async fn commissioning_lock_down_fails_without_any_admin_account() {
+async fn local_admin_lock_down_fails_without_any_admin_account() {
     let env = test_env_unlocked().await;
     sqlx::query("UPDATE users SET role = 'editor' WHERE username = 'testadmin'")
         .execute(&env.pool)
         .await
         .expect("downgrade the only admin via raw SQL");
-    let token = commissioning_grant(&env.router).await;
+    let token = local_admin_grant(&env.router).await;
 
-    let (status, _) = admin_post(
-        &env.router,
-        "/api/commissioning/lock-down",
-        &token,
-        json!({}),
-    )
-    .await;
+    let (status, _) =
+        admin_post(&env.router, "/api/local-admin/lock-down", &token, json!({})).await;
     assert!(
         status.is_client_error(),
         "expected a 4xx error, got {status}"
@@ -305,7 +295,7 @@ async fn commissioning_lock_down_fails_without_any_admin_account() {
         .router
         .clone()
         .oneshot(
-            HttpRequest::get("/api/commissioning/status")
+            HttpRequest::get("/api/local-admin/status")
                 .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
                 .body(Body::empty())
                 .unwrap(),
@@ -325,13 +315,13 @@ async fn commissioning_lock_down_fails_without_any_admin_account() {
     );
 }
 
-/// ADR-0017 §3: 試運転の grant セッション（行を持たない）でもユーザーを削除
+/// ADR-0017 §3: ローカル管理の grant セッション（行を持たない）でもユーザーを削除
 /// できる（自己削除ガードの行 id 照合だけが外れる）。admin の床と「最後の
 /// admin は消せない」はそのまま。
 #[tokio::test]
-async fn the_commissioning_grant_can_delete_users_but_not_the_last_admin() {
+async fn the_local_admin_grant_can_delete_users_but_not_the_last_admin() {
     let env = test_env_unlocked().await;
-    let token = commissioning_grant(&env.router).await;
+    let token = local_admin_grant(&env.router).await;
     let (status, users) = admin_get(&env.router, "/api/users", &token).await;
     assert_eq!(status, StatusCode::OK);
     let id_of = |name: &str| {
@@ -371,11 +361,11 @@ async fn the_commissioning_grant_can_delete_users_but_not_the_last_admin() {
 /// `enabled()` が true を返した発行要求を**挿入の直前で保留** → ロックダウン
 /// （保存 → `revoke_grant_tokens`）が完了 → 発行要求を再開 → **403**。直後の
 /// `GET /api/auth/identity`（先に発行されていたトークン）は `200 null`、
-/// 認証が必要な `GET /api/users` は 401、status の `grants.commissioning` は
+/// 認証が必要な `GET /api/users` は 401、status の `grants.localAdmin` は
 /// false。保留は `GrantSpec.enabled` を包んで「判定の結果を返す前に待つ」
 /// ことで作る（判定と挿入のあいだに失効が割り込む形）。開いていたストリームが
 /// 再検証で閉じることは `apps/banto-hub/host/tests/stream.rs` の
-/// `a_commissioning_grant_stream_closes_within_an_interval_after_lock_down`
+/// `a_local_admin_grant_stream_closes_within_an_interval_after_lock_down`
 /// （実 TCP が要る）が同じ失効で固定する。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_issuance_parked_before_the_insert_loses_to_a_lock_down_that_completed_meanwhile() {
@@ -394,16 +384,16 @@ async fn an_issuance_parked_before_the_insert_loses_to_a_lock_down_that_complete
         .expect("setup_first_user");
     let auth = user_auth_state(users.clone(), audit.clone());
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
+        .expect("LocalAdminService::load");
 
-    // 本物の試運転 grant の仕様を包む: `park` が立っている間、判定（true）を
+    // 本物のローカル管理 grant の仕様を包む: `park` が立っている間、判定（true）を
     // 返す前に `judged` を鳴らして `release` を待つ。
     let park = Arc::new(AtomicBool::new(false));
     let judged = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let mut spec = commissioning.grant_spec();
+    let mut spec = local_admin.grant_spec();
     let inner = spec.enabled.clone();
     spec.enabled = {
         let park = park.clone();
@@ -437,8 +427,8 @@ async fn an_issuance_parked_before_the_insert_loses_to_a_lock_down_that_complete
     .merge(users_router(users, audit, auth.clone()));
 
     // 先に 1 つ発行しておく（ロックダウンで失効する対象）。
-    let earlier = commissioning_grant(&router).await;
-    assert!((spec_enabled_probe(&router).await), "still commissioning");
+    let earlier = local_admin_grant(&router).await;
+    assert!((spec_enabled_probe(&router).await), "still local_admin");
 
     // 保留する発行要求 B。
     park.store(true, Ordering::SeqCst);
@@ -448,7 +438,7 @@ async fn an_issuance_parked_before_the_insert_loses_to_a_lock_down_that_complete
     judged.notified().await; // B は true を取得し、挿入の直前で止まっている。
 
     // ロックダウン完了（保存 → 失効）。
-    let revoked = commissioning.lock_down().await.expect("lock_down");
+    let revoked = local_admin.lock_down().await.expect("lock_down");
     assert_eq!(revoked, 1);
     park.store(false, Ordering::SeqCst);
     release.notify_one();
@@ -468,30 +458,30 @@ async fn an_issuance_parked_before_the_insert_loses_to_a_lock_down_that_complete
     let (status, _) = admin_get(&router, "/api/users", &earlier).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        commissioning_availability(&router, Some(LOOPBACK_PEER)).await,
+        local_admin_availability(&router, Some(LOOPBACK_PEER)).await,
         false
     );
 }
 
-/// `GET /api/auth/status` の `grants.commissioning`（loopback）を bool で。
+/// `GET /api/auth/status` の `grants.localAdmin`（loopback）を bool で。
 async fn spec_enabled_probe(router: &Router) -> bool {
-    commissioning_availability(router, Some(LOOPBACK_PEER)).await == true
+    local_admin_availability(router, Some(LOOPBACK_PEER)).await == true
 }
 
-// --- 試運転モード対応: 管理系 `/api/status`・`/api/values`・`/api/tag-catalog`
+// --- ローカル管理モード対応: 管理系 `/api/status`・`/api/values`・`/api/tag-catalog`
 // (設計 §5.6・2026-08-31 オーナー決定「案A」) -----------------------------
 //
 // 管理 UI（ブラウザ）が読む `/api/status`・`/api/values`・`/api/tag-catalog`
 // は管理系ルーター（`admin_status_router`）にあり、`/api/v1/*`
 // （`require_tag_space_auth`、API キー or セッション）とは別。banto v3.0.0
-// 追従で、試運転中もこれらは grant トークンで読む（トークン無しは 401）。
+// 追従で、ローカル管理中もこれらは grant トークンで読む（トークン無しは 401）。
 
-/// 試運転モード中: grant トークンで `/api/status`・`/api/values`・
+/// ローカル管理モード中: grant トークンで `/api/status`・`/api/values`・
 /// `/api/tag-catalog` が読め、トークン無しは 401。
 #[tokio::test]
-async fn commissioning_grant_reads_admin_status_values_and_catalog() {
+async fn local_admin_grant_reads_admin_status_values_and_catalog() {
     let env = test_env_unlocked().await;
-    let token = commissioning_grant(&env.router).await;
+    let token = local_admin_grant(&env.router).await;
     for path in ["/api/status", "/api/values", "/api/tag-catalog"] {
         assert_eq!(
             unauthenticated_status(&env.router, path).await,

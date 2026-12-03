@@ -4,7 +4,7 @@
  * banto v2.0.0（#260）でセッションの確定は SessionController の役目になり、
  * v1 の `resolveProtectedSession` を包んでいた `decideProtectedRoute` は
  * 削除した。ガード本体は `routes/(app)/+layout.ts`（`resolveSettled` →
- * 確定した `none` なら試運転の grant（`grantFallback`、banto v3.0.0）→ `unverified`
+ * 確定した `none` ならローカル管理の grant（`grantFallback`、banto v3.0.0）→ `unverified`
  * は 503、`none` のままなら /login）。ここに残るのは、照合できなかったとき
  * （`unverified`: 照合の `500`・到達不能・10 秒の期限切れ・セッションが
  * 動き続けた）のエラー画面の本文だけ。トークン（Remember me を含む）は

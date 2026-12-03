@@ -3,11 +3,11 @@
  * 待っている HTTP 要求が止まること（PR #447 の再レビュー、実装チェックリスト §5
  * 「時間切れで見捨てた非同期処理の副作用」）。
  *
- * banto v3.0.0（ADR-0017）で試運転の policy runner（`commissioningPolicy.ts`、
- * 試運転の状態の取得を自前の signal で止めていた）は無くなり、確認は常に
+ * banto v3.0.0（ADR-0017）でローカル管理の policy runner（`localAdminPolicy.ts`、
+ * ローカル管理の状態の取得を自前の signal で止めていた）は無くなり、確認は常に
  * controller の `resolveSettled(controller, { cause: 'signal' })`（`GET
  * /api/auth/identity` の 1 往復、期限 10 秒は controller が持つ）になった。
- * 試運転の grant のトークンも通常のトークンと同じ経路なので、ここで守るのは
+ * ローカル管理の grant のトークンも通常のトークンと同じ経路なので、ここで守るのは
  * その 1 往復が止まること。本物の `@banto/admin-core`（HTTP 認証プロバイダーと
  * 既定の controller）を通し、偽の `fetch`（本物と同じく、中断されたら
  * `AbortError` で reject する）で要求ごとに `signal` を見る。
@@ -61,7 +61,7 @@ describe('確認の時間切れで、確認の中の要求をすべて止める'
 			// 背景の確認（1 秒から倍々）も同じ規則で止まるので、生きている要求は高々 1 本。
 			expect(pending('/api/auth/identity').length).toBeLessThanOrEqual(1);
 		}
-		expect(hub.paths()).not.toContain('/api/commissioning/status');
+		expect(hub.paths()).not.toContain('/api/local-admin/status');
 		expect(hub.paths()).not.toContain('/api/auth/check');
 		expect(hub.session.getItem(TOKEN_KEY)).toBe('tok');
 	});

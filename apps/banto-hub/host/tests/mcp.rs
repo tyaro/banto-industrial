@@ -8,9 +8,9 @@
 //! シミュレータへ値が届くかどうかで直接検証できる（`write.rs`の
 //! E2E ハッピーパスと同じ考え方）。
 //!
-//! `write.rs`と違い、この`test_app`は**ロックダウンしない**（試運転モードの
+//! `write.rs`と違い、この`test_app`は**ロックダウンしない**（ローカル管理モードの
 //! まま）で返す - ロックダウン前後の両方の挙動を1ファイルでテストしたい
-//! ため、各テストが必要なときだけ`app.commissioning.lock_down()`を呼ぶ。
+//! ため、各テストが必要なときだけ`app.local_admin.lock_down()`を呼ぶ。
 
 use banto_hub_core::db::Db;
 use banto_hub_core::rest::user_session_lookup;
@@ -26,12 +26,12 @@ use banto_core::ListParams;
 use banto_hub_core::api_keys::ApiKeysService;
 use banto_hub_core::audit::AuditLogService;
 use banto_hub_core::broker_glue::{BrokerSimRegistry, HubSessions};
-use banto_hub_core::commissioning::CommissioningService;
 use banto_hub_core::computed::{ComputedEngine, ServerTagStore};
 use banto_hub_core::controller::{CollectionController, CollectionState, RunMode};
 use banto_hub_core::db::init_db;
 use banto_hub_core::grpc::{GrpcServer, GrpcService};
 use banto_hub_core::hub::CollectorManager;
+use banto_hub_core::local_admin::LocalAdminService;
 use banto_hub_core::rest::api_router_with_controller;
 use banto_hub_core::settings::{HubSettingsExt, SettingsService};
 use banto_hub_core::users::UsersService;
@@ -160,11 +160,11 @@ struct TestApp {
     write_control: Arc<WriteControl>,
     write_audit: WriteAuditService,
     /// テストごとに任意のタイミングでロックダウンできるよう、router 構築に
-    /// 使った `CommissioningService` と同じインスタンスのハンドルを持つ
-    /// （`CommissioningService::state()`が返す`CommissioningState`は
+    /// 使った `LocalAdminService` と同じインスタンスのハンドルを持つ
+    /// （`LocalAdminService::state()`が返す`LocalAdminState`は
     /// `Arc<AtomicBool>`共有なので、ここから`lock_down()`すれば router 側の
     /// `crate::mcp`が見る状態も即座に変わる）。
-    commissioning: CommissioningService,
+    local_admin: LocalAdminService,
     /// 製品と同じ入口で収集を起こす（router には渡さない）。
     controller: Arc<CollectionController>,
     _env: TempEnv,
@@ -178,9 +178,9 @@ impl Drop for TestApp {
     }
 }
 
-/// `locked_down = false`（試運転モードのまま）で返す - `write.rs`の
+/// `locked_down = false`（ローカル管理モードのまま）で返す - `write.rs`の
 /// `test_app`と違い、ここでは呼び出し元が必要なときだけ
-/// `app.commissioning.lock_down().await`する。
+/// `app.local_admin.lock_down().await`する。
 impl TestApp {
     /// 登録の後に catalog を commit して、通常運転（`Configured`）で収集を
     /// 起こす（製品の「設定を保存 → 収集開始」と同じ順。収集中なら live apply）。
@@ -279,9 +279,9 @@ async fn test_app(label: &str) -> TestApp {
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
 
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
+        .expect("LocalAdminService::load");
 
     // REST の `/api/collection/start`・`stop` と試験の `commit_and_start` が同じ
     // controller を使う。
@@ -296,7 +296,7 @@ async fn test_app(label: &str) -> TestApp {
         manager.clone(),
         controller.clone(),
         auth,
-        commissioning.clone(),
+        local_admin.clone(),
         events_tx,
         write_control.clone(),
         write_audit.clone(),
@@ -313,7 +313,7 @@ async fn test_app(label: &str) -> TestApp {
         manager,
         write_control,
         write_audit,
-        commissioning,
+        local_admin,
         controller,
         _env: env,
     }
@@ -1530,11 +1530,11 @@ async fn write_after_lockdown_is_advisory_only_and_never_calls_execute_write() {
     )
     .await;
 
-    app.commissioning
+    app.local_admin
         .lock_down()
         .await
         .expect("lock_down (an admin account already exists)");
-    assert!(app.commissioning.is_locked_down());
+    assert!(app.local_admin.is_locked_down());
 
     let audit_rows_before = write_audit_row_count(&app).await;
     let wire_value_before = sim.get_word(SlmpDevice::D, 100);
@@ -1598,7 +1598,7 @@ async fn get_server_status_reports_locked_down() {
     // #1295: `compute_status` をそのまま使うので `hub_id` も載る。
     assert!(status["hub_id"].as_str().is_some_and(|id| id.len() == 36));
 
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
 
     let (_status, body) = mcp_post(
         &app.router,
@@ -1729,11 +1729,11 @@ async fn write_recipe_after_lockdown_is_advisory_only_and_never_calls_execute_wr
     )
     .await;
 
-    app.commissioning
+    app.local_admin
         .lock_down()
         .await
         .expect("lock_down (an admin account already exists)");
-    assert!(app.commissioning.is_locked_down());
+    assert!(app.local_admin.is_locked_down());
 
     let audit_rows_before = write_audit_row_count(&app).await;
     let wire_value_before = sim.get_word(SlmpDevice::D, 100);
@@ -2343,14 +2343,14 @@ async fn delete_connection_with_confirm_deletes_and_audits() {
 
 /// #341（オーナー決定 2026-09-09、docs/hub/tag-server-design.md §4.3）:
 /// **ロックダウン済み**のときだけ pending queue を経由する - `test_app` は
-/// 試運転モード（未ロックダウン）が既定なので、このテストは明示的に
-/// `lock_down()` してからでないと queue の挙動を検証できない（試運転中の
-/// 即時反映版は下の `*_while_running_and_commissioning_is_applied_immediately`）。
+/// ローカル管理モード（未ロックダウン）が既定なので、このテストは明示的に
+/// `lock_down()` してからでないと queue の挙動を検証できない（ローカル管理中の
+/// 即時反映版は下の `*_while_running_and_local_admin_is_applied_immediately`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_connection_while_collection_running_is_queued_not_applied() {
     let app = test_app("config-create-running").await;
     let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = plc_connections_row_count(&app).await;
     let audit_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
@@ -3339,15 +3339,15 @@ async fn delete_group_with_confirm_cascades_and_audits() {
 
 /// #341（オーナー決定 2026-09-09、docs/hub/tag-server-design.md §4.3）:
 /// **ロックダウン済み**のときだけ pending queue を経由する - `test_app` は
-/// 試運転モード（未ロックダウン）が既定なので、このテストは明示的に
-/// `lock_down()` してからでないと queue の挙動を検証できない（試運転中の
-/// 即時反映版は下の `*_while_running_and_commissioning_is_applied_immediately`）。
+/// ローカル管理モード（未ロックダウン）が既定なので、このテストは明示的に
+/// `lock_down()` してからでないと queue の挙動を検証できない（ローカル管理中の
+/// 即時反映版は下の `*_while_running_and_local_admin_is_applied_immediately`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_while_collection_running_is_queued_not_applied() {
     let app = test_app("s1c-create-group-running").await;
     let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = collection_groups_row_count(&app).await;
     let audit_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
@@ -3789,7 +3789,7 @@ async fn a_queued_update_connection_carries_the_settings_and_replaces_on_apply()
         serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let id = created["created"]["id"].as_i64().unwrap();
 
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
     let (status, body) = mcp_post(
         &app.router,
@@ -3872,7 +3872,7 @@ async fn queued_connection_tools_reject_bad_protocol_and_stray_secrets_without_q
         serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let id = created["created"]["id"].as_i64().unwrap();
 
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
 
     let bad_inputs = [
@@ -4562,9 +4562,9 @@ async fn delete_tag_with_confirm_deletes_and_audits() {
 
 /// #341（オーナー決定 2026-09-09、docs/hub/tag-server-design.md §4.3）:
 /// **ロックダウン済み**のときだけ pending queue を経由する - `test_app` は
-/// 試運転モード（未ロックダウン）が既定なので、このテストは明示的に
-/// `lock_down()` してからでないと queue の挙動を検証できない（試運転中の
-/// 即時反映版は下の `*_while_running_and_commissioning_is_applied_immediately`）。
+/// ローカル管理モード（未ロックダウン）が既定なので、このテストは明示的に
+/// `lock_down()` してからでないと queue の挙動を検証できない（ローカル管理中の
+/// 即時反映版は下の `*_while_running_and_local_admin_is_applied_immediately`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_tag_while_collection_running_is_queued_not_applied() {
     let app = test_app("s1d-create-tag-running").await;
@@ -4574,7 +4574,7 @@ async fn create_tag_while_collection_running_is_queued_not_applied() {
         .create(group_input("fast", conn_id, 100))
         .await
         .unwrap();
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = tags_row_count(&app).await;
     let audit_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
@@ -4633,12 +4633,12 @@ async fn create_tag_while_collection_running_is_queued_not_applied() {
     );
 }
 
-/// #341: 上の queue 版の**試運転中の兄弟** - `test_app` の既定（未ロック
+/// #341: 上の queue 版の**ローカル管理中の兄弟** - `test_app` の既定（未ロック
 /// ダウン）のまま収集中に `create_connection` を呼ぶと、queue を経由せず
 /// その場で作成される。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_connection_while_running_and_commissioning_is_applied_immediately() {
-    let app = test_app("config-create-running-commissioning").await;
+async fn create_connection_while_running_and_local_admin_is_applied_immediately() {
+    let app = test_app("config-create-running-local-admin").await;
     let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = plc_connections_row_count(&app).await;
@@ -4648,7 +4648,7 @@ async fn create_connection_while_running_and_commissioning_is_applied_immediatel
         Some(&admin_key),
         tools_call(
             "create_connection",
-            json!({ "name": "line-commissioning", "protocol": "modbus-tcp",
+            json!({ "name": "line-local-admin", "protocol": "modbus-tcp",
                     "settings": { "host": "127.0.0.1", "port": 15022 } }),
         ),
     )
@@ -4659,7 +4659,7 @@ async fn create_connection_while_running_and_commissioning_is_applied_immediatel
     let payload: Value = serde_json::from_str(text).unwrap();
     assert!(payload["queued"].is_null(), "{payload:?}");
     assert_eq!(
-        payload["created"]["name"], "line-commissioning",
+        payload["created"]["name"], "line-local-admin",
         "{payload:?}"
     );
 
@@ -4668,14 +4668,17 @@ async fn create_connection_while_running_and_commissioning_is_applied_immediatel
         .fetch_one(&app.pool)
         .await
         .unwrap();
-    assert_eq!(pending_count, 0, "試運転中は pending queue を経由しない");
+    assert_eq!(
+        pending_count, 0,
+        "ローカル管理中は pending queue を経由しない"
+    );
 }
 
-/// #341: グループ版（[`create_connection_while_running_and_commissioning_is_applied_immediately`]
+/// #341: グループ版（[`create_connection_while_running_and_local_admin_is_applied_immediately`]
 /// と同じ契約）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_group_while_running_and_commissioning_is_applied_immediately() {
-    let app = test_app("s1c-create-group-running-commissioning").await;
+async fn create_group_while_running_and_local_admin_is_applied_immediately() {
+    let app = test_app("s1c-create-group-running-local-admin").await;
     let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     start_collection(&app.router, &app.admin_token).await;
@@ -4686,7 +4689,7 @@ async fn create_group_while_running_and_commissioning_is_applied_immediately() {
         Some(&admin_key),
         tools_call(
             "create_group",
-            json!({ "name": "fast-commissioning", "plcConnectionId": conn_id, "periodMs": 100 }),
+            json!({ "name": "fast-local-admin", "plcConnectionId": conn_id, "periodMs": 100 }),
         ),
     )
     .await;
@@ -4706,8 +4709,8 @@ async fn create_group_while_running_and_commissioning_is_applied_immediately() {
 
 /// #341: タグ版（同上）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_tag_while_running_and_commissioning_is_applied_immediately() {
-    let app = test_app("s1d-create-tag-running-commissioning").await;
+async fn create_tag_while_running_and_local_admin_is_applied_immediately() {
+    let app = test_app("s1d-create-tag-running-local-admin").await;
     let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
@@ -4723,7 +4726,7 @@ async fn create_tag_while_running_and_commissioning_is_applied_immediately() {
         tools_call(
             "create_tag",
             json!({
-                "name": "temp-commissioning",
+                "name": "temp-local-admin",
                 "collectionGroupId": group.id,
                 "address": "D100",
                 "dataType": "u16",
@@ -5638,7 +5641,7 @@ async fn api_key_and_lockdown_tools_without_admin_scope_are_rejected_and_change_
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("missing_admin_scope"), "{text}");
     assert!(
-        !app.commissioning.is_locked_down(),
+        !app.local_admin.is_locked_down(),
         "a rejected lock_down must not lock the server down"
     );
 }
@@ -6044,7 +6047,7 @@ async fn revoke_api_key_with_confirm_revokes_the_key_and_audits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lock_down_without_confirm_is_rejected_and_stays_in_commissioning_mode() {
+async fn lock_down_without_confirm_is_rejected_and_stays_in_local_admin_mode() {
     let app = test_app("lockdown-no-confirm").await;
     let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
 
@@ -6058,7 +6061,7 @@ async fn lock_down_without_confirm_is_rejected_and_stays_in_commissioning_mode()
     assert_eq!(body["result"]["isError"], true, "{body:?}");
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("confirm_required"), "{text}");
-    assert!(!app.commissioning.is_locked_down());
+    assert!(!app.local_admin.is_locked_down());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6077,7 +6080,7 @@ async fn lock_down_with_confirm_locks_the_server_down_and_audits() {
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
     let payload: Value = serde_json::from_str(text).unwrap();
     assert_eq!(payload["lockedDown"], true, "{payload:?}");
-    assert!(app.commissioning.is_locked_down());
+    assert!(app.local_admin.is_locked_down());
 
     assert_eq!(
         latest_audit_column(&app, "action").await.as_deref(),
@@ -6085,7 +6088,7 @@ async fn lock_down_with_confirm_locks_the_server_down_and_audits() {
     );
     assert_eq!(
         latest_audit_column(&app, "resource").await.as_deref(),
-        Some("commissioning")
+        Some("local_admin")
     );
     assert_eq!(
         latest_audit_column(&app, "origin").await.as_deref(),
@@ -6148,7 +6151,7 @@ async fn after_lock_down_config_tools_still_work_but_writes_become_advisory() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     assert_eq!(body["result"]["isError"], false, "{body:?}");
-    assert!(app.commissioning.is_locked_down());
+    assert!(app.local_admin.is_locked_down());
 
     // ロックダウン後も admin 構成ツールは引き続き使える(有効化ガードは
     // 元々不採用 - このモジュールの[`require_admin_scope`]周辺のdoc comment
@@ -6493,7 +6496,7 @@ async fn create_and_update_connection_reject_the_hub_protocol_before_queueing() 
     assert!(text.contains("Hub 経由の接続"), "{text}");
 
     // ロックダウン済み + 収集中（キューへ積まれる経路）。
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = plc_connections_row_count(&app).await;
     let (status, body) = mcp_post(
@@ -7053,7 +7056,7 @@ async fn mcp_connection_passwords_leave_no_plaintext_after_the_upkeep() {
     );
 
     // Queued (locked down + running): a create and an update.
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
     let mut update = pg_args("pg-mcp", MCP_P_QUEUED_UPDATE);
     for (key, value) in [

@@ -20,8 +20,8 @@ use super::{
 // --- 管理系 `GET /api/status`・`GET /api/values`・`GET /api/tag-catalog`・
 // `GET /api/tag-stream`（設計 §5.6・2026-08-31 オーナー決定「案A」） --------
 //
-// 実機の試運転モードで判明した問題: 管理 UI（`hubStatus.ts`）が
-// `GET /api/v1/status`・`GET /api/v1/values` を使っていたため、試運転モード
+// 実機のローカル管理モードで判明した問題: 管理 UI（`hubStatus.ts`）が
+// `GET /api/v1/status`・`GET /api/v1/values` を使っていたため、ローカル管理モード
 // （未ロックダウン・未ログイン・API キー未発行）中はどちらも401になり、
 // 状態ページの「サーバー状態」「タグ現在値」が空になっていた
 // （`hostSwitchGate.isPreflightOk`が`status.revision`を要求するため、
@@ -29,18 +29,18 @@ use super::{
 // `/api/status`・`/api/values`の新設だけで解消したつもりだったが、
 // **ライブタグモニタ（`tagMonitorAdmin.ts`）が別に`/api/v1/tags`（catalog）と
 // `/api/v1/stream`（WS）を直接叩いている経路を見落としていた** -
-// 同じ理由（`require_tag_space_auth`固定・試運転モードのバイパス対象外）で
+// 同じ理由（`require_tag_space_auth`固定・ローカル管理モードのバイパス対象外）で
 // モニタの行が1つも出ない不具合が残っていた。`/api/tag-catalog`・
 // `/api/tag-stream`はこの見落としの是正として同日に追加した。
 //
-// なぜ `/api/v1/*` 側を試運転モード対応にしないか: `/api/v1/*` は機械
+// なぜ `/api/v1/*` 側をローカル管理モード対応にしないか: `/api/v1/*` は機械
 // クライアント向けタグ空間 API で、認証は`require_tag_space_auth`
-// （API キー or セッション bearer）固定 - 設計 §5.6 の決定で試運転モードの
+// （API キー or セッション bearer）固定 - 設計 §5.6 の決定でローカル管理モードの
 // バイパス対象**外**（PLC 書き込み経路 `/api/v1/values/{tag}` と同じ境界を
-// 守るため、機械クライアントの認証要件を試運転モードで緩めない）。
+// 守るため、機械クライアントの認証要件をローカル管理モードで緩めない）。
 //
 // 採用した方針: `/api/v1/*` のルート・認証・レスポンス形状は一切変えず、
-// 管理系ルーター（試運転モードのバイパスが効き、ロックダウン後はセッション
+// 管理系ルーター（ローカル管理モードのバイパスが効き、ロックダウン後はセッション
 // bearer が要る側）に別口のエンドポイントを追加する。ロジックは
 // `compute_status`/`resolve_value_names`/`build_values_response`/
 // `build_catalog_response`（上の`/api/v1/status`・`/api/v1/values`・
@@ -447,7 +447,7 @@ impl AdminStatusResponse {
     }
 }
 
-/// `GET /api/status` - 管理 UI 向け（試運転モードのバイパス対象、
+/// `GET /api/status` - 管理 UI 向け（ローカル管理モードのバイパス対象、
 /// このセクション冒頭のdoc comment参照）。[`compute_status`]を
 /// `/api/v1/status`と共有し、camelCaseへ包み直す。R2b-1e: 管理系だけの
 /// `secretStorage`（[`AdminSecretStorageEntry`]）を足す。
@@ -484,9 +484,9 @@ impl From<ValuesResponse> for AdminValuesResponse {
     }
 }
 
-/// `GET /api/values` - 管理 UI 向け（試運転モードのバイパス対象、
+/// `GET /api/values` - 管理 UI 向け（ローカル管理モードのバイパス対象、
 /// このセクション冒頭のdoc comment参照）。`/api/v1/values`と違い API キー
-/// の概念が無い（管理系ルーターにはセッション bearer/試運転の合成
+/// の概念が無い（管理系ルーターにはセッション bearer/ローカル管理の合成
 /// identity しか来ない）ので、`ctx`によるper-tagスコープ絞り込みは行わず
 /// 常に全件（`?tags=`指定時はその集合）を返す - `resolve_value_names`/
 /// `build_values_response`は`v1_values`と共有する。
@@ -596,10 +596,10 @@ impl From<CatalogResponse> for AdminCatalogResponse {
     }
 }
 
-/// `GET /api/tag-catalog` - 管理 UI 向け（試運転モードのバイパス対象、
+/// `GET /api/tag-catalog` - 管理 UI 向け（ローカル管理モードのバイパス対象、
 /// このセクション冒頭のdoc comment参照）。ライブタグモニタ
 /// （`tagMonitorAdmin.ts`）が本来必要としていたのはこれ - 元々は
-/// `/api/v1/tags`を直接叩いていたため、試運転モード中は行が1つも表示され
+/// `/api/v1/tags`を直接叩いていたため、ローカル管理モード中は行が1つも表示され
 /// ない不具合の原因だった。[`build_catalog_response`]を`/api/v1/tags`
 /// （[`v1_tags`]）と共有する - 2026-09-14 オーナー決定（#335）で
 /// `build_catalog_response`は API キー・セッションの別を判定しなくなった
@@ -614,7 +614,7 @@ async fn admin_tag_catalog(
 }
 
 /// [`admin_status`]・[`admin_values`]・[`admin_tag_catalog`]用ルーター -
-/// 管理系（試運転モードのバイパスが効く側）に配置する。`SessionRoleGuard`は
+/// 管理系（ローカル管理モードのバイパスが効く側）に配置する。`SessionRoleGuard`は
 /// 掛けない理由はこのセクション冒頭のdoc comment参照（読み取り専用・
 /// ロール不問、`tag_registry_router`の`GET`系と同じ扱い）。状態は
 /// [`TagSpaceState`]を[`tag_space_router`]とは別に組み立てる - こちらは
@@ -670,9 +670,9 @@ pub(super) fn admin_status_router(
 pub(super) const ADMIN_TAG_STREAM_PATH: &str = "/api/tag-stream";
 
 /// [`crate::stream::ws_upgrade`]（`/api/v1/stream`と全く同じハンドラ関数）
-/// 用の管理系ルーター - 試運転モード対応（設計 §5.6・2026-08-31 オーナー
+/// 用の管理系ルーター - ローカル管理モード対応（設計 §5.6・2026-08-31 オーナー
 /// 決定）で新設。ライブタグモニタ（`tagMonitorAdmin.ts`）の購読先を
-/// 試運転モードでも繋がるようにするための追加（このセクション冒頭の
+/// ローカル管理モードでも繋がるようにするための追加（このセクション冒頭の
 /// doc comment参照 - `/api/tag-catalog`と対になる存在）。
 ///
 /// ## なぜ`admin_status_router`に同居させないか（CSRF とブラウザ WS の制約）
@@ -706,7 +706,7 @@ pub(super) const ADMIN_TAG_STREAM_PATH: &str = "/api/tag-stream";
 /// 参照）を[`require_session`]側にも追加した - パスの許可
 /// リストに[`ADMIN_TAG_STREAM_PATH`]を足しただけで、`/api/v1/stream`の
 /// 認証・ルート・レスポンス形状は一切変えていない（`require_tag_space_auth`
-/// は無変更）。試運転モード中（未ロックダウン）は
+/// は無変更）。ローカル管理モード中（未ロックダウン）は
 /// [`require_session`]がヘッダの中身を見る前に無条件で
 /// 素通しするので、トークン（Sec-WebSocket-Protocolオファーそのもの）が
 /// 無くても接続できる。

@@ -17,7 +17,7 @@
  *   打ち消さない。
  *
  * ブラウザの `WebSocket` は偽物に差し替える。`@banto/admin-core` のパッケージ入口は
- * この最小 vitest 構成では読めない（`commissioning.test.ts` の doc comment 参照）ので、使う部分だけ
+ * この最小 vitest 構成では読めない（`localAdmin.test.ts` の doc comment 参照）ので、使う部分だけ
  * 差し替える。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -146,7 +146,7 @@ describe('connectTagStream: close 1008 で再接続しない（#441）', () => {
 		}
 	);
 
-	it('試運転の grant のトークンでも /api/v1/stream に bearer で繋ぎ、1008 + session_revoked で止まる', () => {
+	it('ローカル管理の grant のトークンでも /api/v1/stream に bearer で繋ぎ、1008 + session_revoked で止まる', () => {
 		auth.token = 'grant-token';
 		const { onHalt } = start();
 		expect(latest().url).toBe('ws://hub.test/api/v1/stream');
@@ -573,7 +573,7 @@ describe('connectTagStream: #447 のレビュー対応（トークンの消失�
 		expect(FakeWebSocket.instances).toHaveLength(1);
 	});
 
-	it('試運転の grant のトークンも同じ運び方で付ける（トークン無しの接続は無い）', () => {
+	it('ローカル管理の grant のトークンも同じ運び方で付ける（トークン無しの接続は無い）', () => {
 		auth.token = 'grant-token';
 		startWithProbe(async () => 'session');
 		expect(latest().url).toBe('ws://hub.test/api/v1/stream');

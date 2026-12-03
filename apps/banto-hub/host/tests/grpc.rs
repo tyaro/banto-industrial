@@ -45,7 +45,6 @@ use banto_collect::{BackoffConfig, CollectorOptions};
 use banto_hub_core::api_keys::ApiKeysService;
 use banto_hub_core::audit::AuditLogService;
 use banto_hub_core::broker_glue::{BrokerSimRegistry, HubSessions};
-use banto_hub_core::commissioning::CommissioningService;
 use banto_hub_core::computed::{ComputedEngine, ServerTagStore};
 use banto_hub_core::controller::{CollectionController, CollectionState, RunMode};
 use banto_hub_core::db::init_db;
@@ -57,6 +56,7 @@ use banto_hub_core::grpc::tagserver_v1::{
 };
 use banto_hub_core::grpc::{GrpcServer, GrpcService};
 use banto_hub_core::hub::CollectorManager;
+use banto_hub_core::local_admin::LocalAdminService;
 use banto_hub_core::rest::api_router;
 use banto_hub_core::settings::GrpcSettings;
 use banto_hub_core::settings::SettingsService;
@@ -314,10 +314,10 @@ async fn test_app_with(label: &str, revalidation: Option<StreamRevalidationTimin
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
 
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
-    commissioning
+        .expect("LocalAdminService::load");
+    local_admin
         .lock_down()
         .await
         .expect("lock_down the test environment");
@@ -331,7 +331,7 @@ async fn test_app_with(label: &str, revalidation: Option<StreamRevalidationTimin
         api_keys,
         manager.clone(),
         auth,
-        commissioning,
+        local_admin,
         events_tx,
         write_control.clone(),
         write_audit,

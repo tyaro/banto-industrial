@@ -322,15 +322,15 @@ async fn the_rate_limit_is_shared_but_never_trips_an_api_key() {
     assert_eq!(tripped, None);
 }
 
-/// grant(同じ PC の試運転)の書き込みは、組み込みの `admin` に結びつき、認証の方式は
-/// `grant:commissioning`(§5.1)。
+/// grant(同じ PC のローカル管理)の書き込みは、組み込みの `admin` に結びつき、認証の方式は
+/// `grant:localAdmin`(§5.1)。
 #[tokio::test]
-async fn a_commissioning_grant_writes_as_the_builtin_admin() {
+async fn a_local_admin_grant_writes_as_the_builtin_admin() {
     let env = test_env_unlocked().await;
     let (a, _) = seed(&env.pool, &env.manager).await;
     let loopback =
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40000);
-    let mut request = HttpRequest::post("/api/auth/grant/commissioning")
+    let mut request = HttpRequest::post("/api/auth/grant/localAdmin")
         .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
         .body(Body::empty())
         .unwrap();
@@ -360,6 +360,6 @@ async fn a_commissioning_grant_writes_as_the_builtin_admin() {
     let row = last_row(&env.pool).await;
     assert_eq!(
         (row.0.as_str(), row.2.as_deref(), row.3.as_deref(), row.4),
-        ("admin_ui", Some("admin"), Some("grant:commissioning"), None)
+        ("admin_ui", Some("admin"), Some("grant:localAdmin"), None)
     );
 }

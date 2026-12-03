@@ -1,10 +1,10 @@
 /**
- * 試運転モードのロックダウンの後の順序（`commissioningLockDown.ts`、banto
+ * ローカル管理モードのロックダウンの後の順序（`localAdminLockDown.ts`、banto
  * v3.0.0、ADR-0017）のテスト。本物の `@banto/admin-core`（HTTP 認証プロバイダーと
  * 既定の controller）の上で、偽のサーバー（`testing/hubHttp.ts`）に答えさせる。
  *
  * 守りたいこと:
- * - 試運転の grant のトークンで確定している状態から、ロックダウンの後にサーバーが
+ * - ローカル管理の grant のトークンで確定している状態から、ロックダウンの後にサーバーが
  *   そのトークンを失効させる（identity が 401）→ 確定した `none` → /login（`'left'`）。
  *   遷移の間は保護レイアウトの配線①を止める（`isLeavingForLogin()` が真）
  * - 保存していたアカウントのトークンが有効なら、そのアカウントで続ける（`'stayed'`、
@@ -17,11 +17,11 @@ import { getSessionController, resolveSettled } from '@banto/admin-core';
 
 vi.mock('./setup', () => ({ CSRF_HEADER: { 'X-Banto-Client': 'banto' } }));
 
-import { isCommissioningSession } from './commissioning';
-import { lockDownAndLeave } from './commissioningLockDown';
+import { isLocalAdminSession } from './localAdmin';
+import { lockDownAndLeave } from './localAdminLockDown';
 import { isLeavingForLogin } from './logout.svelte';
 import {
-	commissioningHub,
+	localAdminHub,
 	identityByToken,
 	identityOf,
 	installHub,
@@ -39,23 +39,23 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-/** 試運転の grant のトークンを保存して確定させる（ガードの `grantFallback` の結果と同じ状態）。 */
-async function enterCommissioning(): Promise<void> {
-	commissioningHub(hub, 'grant-token');
+/** ローカル管理の grant のトークンを保存して確定させる（ガードの `grantFallback` の結果と同じ状態）。 */
+async function enterLocalAdmin(): Promise<void> {
+	localAdminHub(hub, 'grant-token');
 	hub.session.setItem(TOKEN_KEY, 'grant-token');
 	await resolveSettled(getSessionController());
-	expect(isCommissioningSession(getSessionController().snapshot)).toBe(true);
+	expect(isLocalAdminSession(getSessionController().snapshot)).toBe(true);
 }
 
 describe('lockDownAndLeave', () => {
 	it('ロックダウン → grant のトークンが失効 → 確定した none → /login。遷移の間は配線①を止める', async () => {
-		await enterCommissioning();
+		await enterLocalAdmin();
 		const controller = getSessionController();
 		const generation = controller.snapshot.generation;
 		const lockDown = vi.fn(async () => {
 			// ロックダウンの要求の間は、まだ遷移の手順に入っていない。
 			expect(isLeavingForLogin()).toBe(false);
-			// サーバーは保存の直後に commissioning の grant を全部失効させる。
+			// サーバーは保存の直後に localAdmin の grant を全部失効させる。
 			hub.routes.identity = async () => jsonResponse(401, { kind: 'unauthorized' });
 		});
 		let leavingWhileGoing = false;
@@ -93,7 +93,7 @@ describe('lockDownAndLeave', () => {
 	});
 
 	it('確認できなければ unverified（/login へは行かず、トークンは残る）', async () => {
-		await enterCommissioning();
+		await enterLocalAdmin();
 		const goToLogin = vi.fn(async () => {});
 
 		const outcome = await lockDownAndLeave({
@@ -111,7 +111,7 @@ describe('lockDownAndLeave', () => {
 	});
 
 	it('ロックダウンが失敗したら、何も変えずに投げ直す（確認も /login も無い）', async () => {
-		await enterCommissioning();
+		await enterLocalAdmin();
 		const goToLogin = vi.fn(async () => {});
 		const before = hub.paths().length;
 
@@ -124,7 +124,7 @@ describe('lockDownAndLeave', () => {
 			})
 		).rejects.toThrow('validation');
 
-		expect(isCommissioningSession(getSessionController().snapshot)).toBe(true);
+		expect(isLocalAdminSession(getSessionController().snapshot)).toBe(true);
 		expect(hub.paths().length).toBe(before);
 		expect(goToLogin).not.toHaveBeenCalled();
 		expect(isLeavingForLogin()).toBe(false);

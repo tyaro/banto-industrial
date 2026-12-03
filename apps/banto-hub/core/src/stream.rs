@@ -105,8 +105,8 @@
 //! **確認できたら** close フレーム（[`REVOKED_CLOSE_CODE`] = 1008 Policy
 //! Violation）で閉じる。理由文は API キーなら `api_key_revoked` /
 //! `api_key_expired` / `api_key_tripped` / `api_key_not_found`、セッションなら
-//! [`SESSION_REVOKED_REASON`]（`session_revoked`。試運転の grant セッションも
-//! 同じ - banto v3.0.0 追従で #440 の `commissioning_ended` は無くなった）。
+//! [`SESSION_REVOKED_REASON`]（`session_revoked`。ローカル管理の grant セッションも
+//! 同じ - banto v3.0.0 追従で #440 の `local_admin_ended` は無くなった）。
 //!
 //! 同じ仕組み（[`StreamCredential`] と [`Revalidator`]）を gRPC のストリーミング
 //! （`crate::grpc` の `StreamValues` / `StreamEvents`、#442）も使う。そちらは
@@ -129,14 +129,14 @@
 //!   ため）。したがって、ほかの操作が無いままアイドルの期限（通常 1 時間）が
 //!   来たセッションのストリームも、次の照合で閉じる（管理 UI はどの画面でも
 //!   REST を定期的に呼ぶので、画面を開いている間は期限が来ない）。
-//! - **試運転モードの grant セッションで開いたストリーム**（ロックダウン前の
+//! - **ローカル管理モードの grant セッションで開いたストリーム**（ロックダウン前の
 //!   `/api/tag-stream`。banto v3.0.0 ADR-0017、2026-10-04）: 上のセッションと
 //!   同じ経路（[`SessionStreamCredential`]）。grant セッションはアカウント照合を
-//!   飛ばすので照合は期限だけを見るが、ロックダウン（`CommissioningService::
+//!   飛ばすので照合は期限だけを見るが、ロックダウン（`LocalAdminService::
 //!   lock_down`）が `revoke_grant_tokens` でトークンを消すので、その後の最初の
 //!   照合（1 周期以内）で `session_revoked` として閉じる。#440 で持っていた
-//!   トークン無しのストリーム用の `CommissioningStreamCredential`
-//!   （`commissioning_ended`）は、トークン無しの経路が無くなったので削除した。
+//!   トークン無しのストリーム用の `LocalAdminStreamCredential`
+//!   （`local_admin_ended`）は、トークン無しの経路が無くなったので削除した。
 //!   ロックダウンの操作から即座に閉じる通知は持たない（周期の照合だけ。
 //!   運用ガイド docs/hub/banto-hub-operations.md「開いているストリームの再検証」）。
 //! - **照合できない（DB エラー・タイムアウト）ときは閉じない**。次の期限で
@@ -148,7 +148,7 @@
 //!   「照合できない」扱い。打ち切った照合の future は捨てるだけで、API キーの
 //!   照合は読み取りのみ（`touch_last_used` も呼ばない）、セッションの照合も
 //!   `users` を読むだけ（トークンの失効・識別情報の更新はメモリ上で、照合の
-//!   結果が出た時点でしか行わない）、試運転モードの照合はフラグを読むだけ
+//!   結果が出た時点でしか行わない）、ローカル管理モードの照合はフラグを読むだけ
 //!   （待たずに終わる）なので、あとから状態を変えることはない。
 //! - **次の期限は照合が終わった時点から 1 周期後**。照合がどれだけ遅くても、
 //!   2 回の照合の間には必ず 1 周期ぶんの配信の時間がある。さらに banto の SSE
@@ -251,7 +251,7 @@ pub enum RecheckVerdict {
 /// | 理由 | 経路 |
 /// | --- | --- |
 /// | `ApiKeyRevoked` / `ApiKeyExpired` / `ApiKeyNotFound` / `ApiKeyTripped` | [`ApiKeyStreamCredential`] → [`api_key_recheck_verdict`]（#434 / #435 と同じ分類） |
-/// | `SessionRevoked` | [`SessionStreamCredential`] → [`session_recheck_verdict`]（試運転の grant セッションを含む） |
+/// | `SessionRevoked` | [`SessionStreamCredential`] → [`session_recheck_verdict`]（ローカル管理の grant セッションを含む） |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokedReason {
     ApiKeyRevoked,
@@ -360,7 +360,7 @@ pub fn api_key_recheck_verdict(check: ApiKeyCheck) -> RecheckVerdict {
 /// ので、理由文も 1 つ。
 pub const SESSION_REVOKED_REASON: &str = "session_revoked";
 
-/// セッション（管理 UI のログイン、または試運転の grant）で開いたストリームの
+/// セッション（管理 UI のログイン、またはローカル管理の grant）で開いたストリームの
 /// 資格情報（#430、tyaro/banto#239）。`crate::rest` の認証層 -
 /// `require_tag_space_auth` のセッション経路と `require_session` - が、
 /// 照合に通った要求の extensions に載せる（[`Self::new`]）。
@@ -469,7 +469,7 @@ impl Revalidator {
 }
 
 /// [`Revalidator`] が無いストリームでは永久に来ない分岐にする。本番の経路は
-/// どれも資格情報を載せる（API キー・セッション・試運転モード、#440）ので、
+/// どれも資格情報を載せる（API キー・セッション・ローカル管理モード、#440）ので、
 /// `None` になるのは認証層を通さずに [`handle_socket`] を呼ぶテストだけ。
 async fn next_revalidation(revalidator: &mut Option<Revalidator>) -> RecheckVerdict {
     match revalidator {
@@ -507,7 +507,7 @@ pub(crate) async fn ws_upgrade(
 ) -> Response {
     let manager = state.manager;
     let scope = ctx.map(|Extension(ctx)| ctx);
-    // #430: API キー・セッション（試運転の grant を含む）のどちらで開いた
+    // #430: API キー・セッション（ローカル管理の grant を含む）のどちらで開いた
     // ストリームも、接続中に再検証する（このモジュールの doc comment「接続中の
     // 再検証」）。1 つの要求に載るのはどちらか 1 つだけ（認証層が API キー・
     // セッションのどちらか 1 つで通す）。
@@ -1376,7 +1376,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// 資格情報の無いストリーム（試運転モードでトークン無しに開いたもの）では
+    /// 資格情報の無いストリーム（ローカル管理モードでトークン無しに開いたもの）では
     /// 再検証の分岐は来ない。
     #[tokio::test(start_paused = true)]
     async fn a_stream_without_a_credential_never_rechecks() {

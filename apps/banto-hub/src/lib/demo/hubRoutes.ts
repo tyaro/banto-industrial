@@ -15,7 +15,7 @@ import {
 	type DemoRequest
 } from '@banto-industrial/demo-backend';
 import type { ListParams, ListResult } from '@banto/admin-core';
-import type { CommissioningStatus } from '#lib/banto/commissioning.js';
+import type { LocalAdminStatus } from '#lib/banto/localAdmin.js';
 import type { RawStatusResponse } from '#lib/banto/hubStatus.js';
 import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
 import type { PendingChange } from '#lib/banto/pendingChangesAdmin.js';
@@ -212,12 +212,12 @@ function writeTargetOf(registry: HubRegistry, tagId: number): AdminWriteTarget {
 
 export function createHubRoutes(registry: HubRegistry = new HubRegistry()): DemoHttpRoute[] {
 	const pendingChanges: PendingChange[] = [];
-	// ログイン済みの利用者として入るので、試運転（ロックダウン前）の表示は出さない。
-	const commissioning: CommissioningStatus = { lockedDown: true };
+	// ログイン済みの利用者として入るので、ローカル管理（ロックダウン前）の表示は出さない。
+	const localAdmin: LocalAdminStatus = { lockedDown: true };
 	return [
 		{ method: 'GET', path: '/api/drivers', handle: () => json(registry.drivers) },
 		{ method: 'GET', path: '/api/pending-changes', handle: () => json(pendingChanges) },
-		{ method: 'GET', path: '/api/commissioning/status', handle: () => json(commissioning) },
+		{ method: 'GET', path: '/api/local-admin/status', handle: () => json(localAdmin) },
 		{ method: 'GET', path: '/api/status', handle: () => json(statusOf(registry)) },
 		{ method: 'GET', path: '/api/tag-catalog', handle: () => json(registry.catalog()) },
 		// 下のログのパネルの取得。デモには記録が無いので空を返す（cursor 等は受け流す）。

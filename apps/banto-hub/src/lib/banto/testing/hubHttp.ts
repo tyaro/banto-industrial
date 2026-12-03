@@ -7,12 +7,12 @@
  * - `window` を `storage` イベントを配れる最小の偽物に差し替える（HTTP
  *   provider は作るときに `window.addEventListener('storage', ...)` で別タブの
  *   Remember me の変化を聞く。#257）。
- * - `fetch` を差し替え、`/api/commissioning/status`・`/api/auth/identity`・
- *   `/api/auth/status`・`/api/auth/grant/commissioning`・`/api/auth/logout` に
- *   答える（`commissioning.ts` の本物の HTTP ヘルパーも、provider の
+ * - `fetch` を差し替え、`/api/local-admin/status`・`/api/auth/identity`・
+ *   `/api/auth/status`・`/api/auth/grant/localAdmin`・`/api/auth/logout` に
+ *   答える（`localAdmin.ts` の本物の HTTP ヘルパーも、provider の
  *   `resolve()`/`enterGrant()`/`status()` も同じ `fetch` を通る）。送った要求
- *   （パス・ヘッダ・signal）を記録する。試運転モードの偽サーバーは
- *   {@link commissioningHub}。
+ *   （パス・ヘッダ・signal）を記録する。ローカル管理モードの偽サーバーは
+ *   {@link localAdminHub}。
  * - 既定の controller を作り直し（`resetDefaultSessionController`）、新しい
  *   provider で `initBanto` する（テストごとに独立）。
  */
@@ -70,13 +70,13 @@ export function installHub() {
 
 	const sent: SentRequest[] = [];
 	const routes = {
-		/** `GET /api/commissioning/status`。既定はロックダウン済み。 */
+		/** `GET /api/local-admin/status`。既定はロックダウン済み。 */
 		status: (async () => jsonResponse(200, { lockedDown: true })) as Route,
 		/** `GET /api/auth/identity`。既定は「セッション無し」（`200 null`）。 */
 		identity: (async () => jsonResponse(200, null)) as Route,
-		/** `GET /api/auth/status`。既定は「初期化済み・試運転の grant は出せない」。 */
-		authStatus: (async () => jsonResponse(200, { grants: { commissioning: false } })) as Route,
-		/** `POST /api/auth/grant/commissioning`。既定は `403`（ロックダウン済み／loopback でない）。 */
+		/** `GET /api/auth/status`。既定は「初期化済み・ローカル管理の grant は出せない」。 */
+		authStatus: (async () => jsonResponse(200, { grants: { localAdmin: false } })) as Route,
+		/** `POST /api/auth/grant/localAdmin`。既定は `403`（ロックダウン済み／loopback でない）。 */
 		grant: (async () => jsonResponse(403, { kind: 'forbidden' })) as Route,
 		/** `POST /api/auth/logout`。 */
 		logout: (async () => jsonResponse(200, { success: true })) as Route
@@ -88,10 +88,10 @@ export function installHub() {
 			signal: init?.signal
 		};
 		sent.push(request);
-		if (request.path.endsWith('/api/commissioning/status')) return routes.status(request);
+		if (request.path.endsWith('/api/local-admin/status')) return routes.status(request);
 		if (request.path.endsWith('/api/auth/identity')) return routes.identity(request);
 		if (request.path.endsWith('/api/auth/status')) return routes.authStatus(request);
-		if (request.path.endsWith('/api/auth/grant/commissioning')) return routes.grant(request);
+		if (request.path.endsWith('/api/auth/grant/localAdmin')) return routes.grant(request);
 		if (request.path.endsWith('/api/auth/logout')) return routes.logout(request);
 		return jsonResponse(404, { kind: 'not_found', message: request.path });
 	});
@@ -138,26 +138,26 @@ export function identityByToken(table: Record<string, ReturnType<typeof identity
 	};
 }
 
-/** 試運転の grant のトークンに対する identity（サーバーの `kind: 'commissioning'`）。 */
-export const COMMISSIONING_GRANT_IDENTITY = {
-	id: 'commissioning',
-	name: '試運転モード',
+/** ローカル管理の grant のトークンに対する identity（サーバーの `kind: 'localAdmin'`）。 */
+export const LOCAL_ADMIN_GRANT_IDENTITY = {
+	id: 'localAdmin',
+	name: 'ローカル管理モード',
 	role: 'admin',
-	kind: 'commissioning'
+	kind: 'localAdmin'
 };
 
 /**
- * 試運転モード（未ロックダウン・loopback）の偽サーバー: `status` が
- * `grants.commissioning: true`、`grant` が `{ success: true, token }`、
- * `identity` は grant のトークンだけを試運転の identity にし、他のトークンは `401`。
+ * ローカル管理モード（未ロックダウン・loopback）の偽サーバー: `status` が
+ * `grants.localAdmin: true`、`grant` が `{ success: true, token }`、
+ * `identity` は grant のトークンだけをローカル管理の identity にし、他のトークンは `401`。
  * `extra` でアカウントのトークンなど、ほかのトークンの答えを足せる。
  */
-export function commissioningHub(
+export function localAdminHub(
 	hub: ReturnType<typeof installHub>,
 	token = 'grant-token',
 	extra: Record<string, ReturnType<typeof identityOf>> = {}
 ): void {
-	hub.routes.authStatus = async () => jsonResponse(200, { grants: { commissioning: true } });
+	hub.routes.authStatus = async () => jsonResponse(200, { grants: { localAdmin: true } });
 	hub.routes.grant = async () => jsonResponse(200, { success: true, token });
-	hub.routes.identity = identityByToken({ ...extra, [token]: COMMISSIONING_GRANT_IDENTITY });
+	hub.routes.identity = identityByToken({ ...extra, [token]: LOCAL_ADMIN_GRANT_IDENTITY });
 }

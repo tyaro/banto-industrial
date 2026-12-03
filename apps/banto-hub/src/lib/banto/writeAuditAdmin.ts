@@ -47,7 +47,7 @@ export interface WriteAuditEntry {
 	actorUsername: string | null;
 	/** #1280: 操作者の `users.id`。 */
 	actorId: number | null;
-	/** #1280: 認証の方式（`account`・`grant:commissioning`）。 */
+	/** #1280: 認証の方式（`account`・`grant:localAdmin`）。 */
 	actorKind: string | null;
 }
 

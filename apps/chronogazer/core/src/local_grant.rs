@@ -4,7 +4,7 @@
 //! サービス（B3）では画面（シェル）とエンジンが別のプロセスになり、シェルはエンジンの
 //! loopback の listener へ HTTP で入る。そのときにログイン画面を挟まずに入れる口が
 //! この grant（banto ADR-0017 の 3 種類目。前例は閲覧公開 `publicViewer` と banto-hub の
-//! 試運転 `commissioning`）。
+//! ローカル管理 `local_admin`）。
 //!
 //! # 発行の条件（レビューはここから）
 //!
@@ -82,7 +82,7 @@
 //! デスクトップの自動ログインの `detail: { via: "autologin" }` と同じ作法。admin 相当になりうる口なので、発行の数は
 //! `max_sessions`（[`LOCAL_GRANT_MAX_SESSIONS`]）で小さく抑え、発行のたびに記録する。
 //! その後の操作は普通のセッションと同じく `actor_username: "localDesktop"` で記録される
-//! （identity の名前は kind と同じ。banto-hub の試運転の `commissioning` と同じ綴りの
+//! （identity の名前は kind と同じ。banto-hub のローカル管理の `local_admin` と同じ綴りの
 //! 作法。ログイン不要モードの合成のセッション `local` と監査で取り違えないよう、
 //! 2026-10-14 オーナー決定で `local` から変えた）。
 //!
@@ -128,7 +128,7 @@ pub const LOCAL_GRANT_ACTOR_ID: &str = "localDesktop";
 pub const LOCAL_GRANT_SETTING_KEY: &str = "auth.local_grant";
 
 /// 種別ごとの発行の上限（ADR-0017 §5「admin 相当のトークンの数は少ないほどよい」。
-/// banto-hub の試運転と同じ 16）。シェルの窓・タブの数として十分に大きく、超えたら
+/// banto-hub のローカル管理と同じ 16）。シェルの窓・タブの数として十分に大きく、超えたら
 /// 最古が失効する。
 pub const LOCAL_GRANT_MAX_SESSIONS: usize = 16;
 

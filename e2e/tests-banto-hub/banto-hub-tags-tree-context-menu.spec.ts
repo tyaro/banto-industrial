@@ -15,15 +15,15 @@
  * `CollectionGroupDrawer` の `readOnly` モード、`resolveReadOnlyTreeContextMenuItems`/
  * `resolveTreeContextMenuItemsForRole`）は、この E2E スイートでは検証
  * できない。** 理由: このスイートの `banto-hub.exe` は新規 DB で起動した
- * ままロックダウン（`docs/hub/tag-server-design.md` §5.6「試運転モードと
- * ロックダウン」の `POST /api/commissioning/lock-down`）を一度も行わない
- * ため、常に**試運転モード**で動く。試運転モード中は
- * banto v2 まで `commissioning.rs::synthetic_identity` がどんなリクエスト
+ * ままロックダウン（`docs/hub/tag-server-design.md` §5.6「ローカル管理モードと
+ * ロックダウン」の `POST /api/local-admin/lock-down`）を一度も行わない
+ * ため、常に**ローカル管理モード**で動く。ローカル管理モード中は
+ * banto v2 まで `local_admin.rs::synthetic_identity` がどんなリクエスト
  * （viewer でログインしたものも含む）も合成 admin identity として扱い、viewer
  * ユーザーでログインしても `canWrite` が常に true で role による差が現れな
  * かった（実機で確認済み - viewer ログイン後も「収集グループを追加」の常設
  * ボタンが表示され続けた）。banto v3.0.0（ADR-0017）で合成 identity は無くなり、
- * 試運転も grant のトークン（identity は admin 相当、kind `commissioning`）に
+ * ローカル管理も grant のトークン（identity は admin 相当、kind `localAdmin`）に
  * なったが、この spec の前提（常に未ロックダウンのサーバーで admin として動く）
  * は変わらず、viewer の権限差はやはりここでは検証できない。**このスイート全体が
  * 未ロックダウンのサーバーで動いている**（このファイル以外の全 spec も実ログイン

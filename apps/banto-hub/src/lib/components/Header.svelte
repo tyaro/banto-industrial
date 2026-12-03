@@ -108,7 +108,7 @@
 		// /login only when it is confirmed `none` (another tab's login
 		// confirmed meanwhile stays). `'stayed'`/`'unverified'` are told with a
 		// toast - see `#lib/banto/logout.svelte.ts` for the full sequence.
-		// 試運転の grant のセッションも同じ流れ（`#lib/banto/hubLogout.ts`）。
+		// ローカル管理の grant のセッションも同じ流れ（`#lib/banto/hubLogout.ts`）。
 		await hubLogout(() => goto(resolveAppPath('/login')));
 	}
 </script>

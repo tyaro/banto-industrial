@@ -2559,7 +2559,7 @@ impl HubService {
         saved
     }
 
-    /// 接続（保存済みキーがあれば再利用、無ければ試運転中のみ自己発行）。
+    /// 接続（保存済みキーがあれば再利用、無ければローカル管理中のみ自己発行）。
     ///
     /// キーが増えた／差し替わった可能性があるので、購読は
     /// [`Trigger::CredentialsChanged`] で**必ず張り直す**。
@@ -5443,13 +5443,14 @@ mod tests {
                     });
                     continue;
                 }
-                // `connect` の再発行経路（試運転中の Hub）。banto v3.0.0
-                // （ADR-0017）から bootstrap は status → 試運転の grant →
+                // `connect` の再発行経路（ローカル管理中の Hub）。banto v3.0.0
+                // （ADR-0017）から bootstrap は status → ローカル管理の grant →
                 // grant の bearer で発行 → logout の 4 手順
                 // （`crates/banto-hub-bootstrap`）。
-                let admin_reply = if head.contains("/api/commissioning/status") {
+                let admin_reply = if head.contains("/api/local-admin/status") {
                     Some(r#"{"lockedDown":false}"#.to_owned())
-                } else if head.starts_with("post /api/auth/grant/commissioning") {
+                } else if head.starts_with("post /api/auth/grant/localadmin") {
+                    // head は小文字化されている
                     Some(r#"{"success":true,"token":"grant-token-for-test"}"#.to_owned())
                 } else if head.starts_with("post /api/auth/logout") {
                     Some(r#"{"success":true}"#.to_owned())
@@ -6022,7 +6023,7 @@ mod tests {
             let k1 = hub.inner.bootstrapper.stored_credential().unwrap();
             assert!(!takes_tick(&hub).await, "失効した K1 では撃たない");
 
-            // `connect`: K1 の検証（401）→ 状態確認（401）→ 試運転中なので
+            // `connect`: K1 の検証（401）→ 状態確認（401）→ ローカル管理中なので
             // K2 を発行・保存 → K2 の検証だけ 503。
             mock.set_rest_status(200);
             mock.script_rest(&[401, 401, 503]);

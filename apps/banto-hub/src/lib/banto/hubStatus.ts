@@ -1,15 +1,15 @@
 /**
  * 管理系状態 API（`GET /api/status`・`GET /api/values`）のクライアント。
  *
- * （banto v3.0.0 以降: 試運転中も管理系ルーターは bearer が必須で、画面は
- * 試運転の grant のトークン（`(app)/+layout.ts` の `grantFallback`）で呼ぶ。
+ * （banto v3.0.0 以降: ローカル管理中も管理系ルーターは bearer が必須で、画面は
+ * ローカル管理の grant のトークン（`(app)/+layout.ts` の `grantFallback`）で呼ぶ。
  * 下の「未ログイン」の記述は v2 までの、認証を迂回していた時代のもの。）
  *
  * **2026-08-31 オーナー決定（案A）: `/api/v1/*` から管理系エンドポイントへ
  * 切り替えた。** 元々は `GET /api/v1/status`・`GET /api/v1/values`（タグ
  * 空間 API）を叩いていたが、`/api/v1/*` は `require_tag_space_auth`（API
- * キー or セッション bearer）固定で、設計 §5.6 の判断により試運転モードの
- * バイパス対象**外**（PLC 書き込み経路と同じ境界を守るため）。試運転モード
+ * キー or セッション bearer）固定で、設計 §5.6 の判断によりローカル管理モードの
+ * バイパス対象**外**（PLC 書き込み経路と同じ境界を守るため）。ローカル管理モード
  * 中（未ロックダウン・未ログイン・API キー未発行）に管理 UI からこれを
  * 直接叩くと 401 になり、状態ページの「サーバー状態」「タグ現在値」が
  * 空になっていた（`hostSwitchGate.isPreflightOk` が `status.revision` を

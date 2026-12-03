@@ -95,7 +95,7 @@ pub enum HubStatus {
     /// be `0`.
     Connected { tag_count: usize },
     /// The stored key was rejected (HTTP 401). Reconnecting re-issues one
-    /// while the Hub is still in commissioning mode.
+    /// while the Hub is still in local_admin mode.
     AuthFailed,
     /// The stored key authenticated but carries no usable `read` scope
     /// (HTTP 403 without `key_tripped`).
@@ -153,7 +153,7 @@ pub struct HubConnection {
     pub catalog: Option<CatalogSnapshot>,
     /// #446: which credential `status` is a verdict about - the key that was
     /// actually checked against `GET /api/v1/tags`. `None` when no key was
-    /// checked (not configured, no stored key, the commissioning check or
+    /// checked (not configured, no stored key, the local_admin check or
     /// issuing failed, or the app gave up waiting).
     ///
     /// **It is not necessarily the stored key**: a rejected

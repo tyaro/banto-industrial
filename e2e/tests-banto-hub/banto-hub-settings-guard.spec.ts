@@ -8,8 +8,8 @@
  *    経路は「非可視カテゴリが実際に存在する」状態でないと固定できない -
  *    メイン E2E サーバー（`banto-hub-viewport-settings-routes.spec.ts` が
  *    使う既定サーバー）はロックダウンしないため、`security` カテゴリ（可視は
- *    サーバーの `GET /api/commissioning/status` の `lockedDown` で決まる、
- *    `commissioningState.svelte.ts`）が常に可視になり、検証できない（同 spec の
+ *    サーバーの `GET /api/local-admin/status` の `lockedDown` で決まる、
+ *    `localAdminState.svelte.ts`）が常に可視になり、検証できない（同 spec の
  *    doc comment 参照）。ロックダウン済みサーバーなら `lockedDown: true` で
  *    `security` が非可視になり、redirect を再現できる。
  *
@@ -66,22 +66,22 @@ test.describe.serial('banto-hub 設定ルートのガード（ロックダウン
 		// `banto-hub-status-pending-apply-cancel.spec.ts` と同じロックダウン
 		// 手順。lock_down() は冪等なので、同じロックダウン済みサーバーで
 		// あちらの spec が先に走っていても失敗しない。
-		const lockDownRes = await page.request.post('/api/commissioning/lock-down', {
+		const lockDownRes = await page.request.post('/api/local-admin/lock-down', {
 			headers: authedHeaders
 		});
 		expect(lockDownRes.ok(), await lockDownRes.text()).toBe(true);
-		const commissioningRes = await page.request.get('/api/commissioning/status', {
+		const localAdminRes = await page.request.get('/api/local-admin/status', {
 			headers: CSRF_HEADERS
 		});
-		expect(commissioningRes.ok()).toBe(true);
-		const commissioning = (await commissioningRes.json()) as { lockedDown?: boolean };
+		expect(localAdminRes.ok()).toBe(true);
+		const localAdmin = (await localAdminRes.json()) as { lockedDown?: boolean };
 		expect(
-			commissioning.lockedDown,
+			localAdmin.lockedDown,
 			'この spec はロックダウン済み専用サーバーで走る前提（#341 と同じ）'
 		).toBe(true);
 
-		// ロックダウン後はサーバーが試運転の grant のトークンを全部失効させ、
-		// grant ももう出さない（`grants.commissioning` が false）ので通常
+		// ロックダウン後はサーバーがローカル管理の grant のトークンを全部失効させ、
+		// grant ももう出さない（`grants.localAdmin` が false）ので通常
 		// ログインが必須になる（`(app)/+layout.ts` 参照）。以降の
 		// ナビゲーションで /login へ弾かれないよう、ロックダウン後の状態で
 		// 改めてトークンを取得し直す。

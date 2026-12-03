@@ -4,7 +4,7 @@
 //! （`RunMode::AllSimulation`）にした状態で確認する。
 //!
 //! ここが押さえるのは、単体テスト（`crate::rest` の
-//! `*_while_running_and_commissioning_is_applied_immediately`、pending
+//! `*_while_running_and_local_admin_is_applied_immediately`、pending
 //! change の適用）では踏めない次の3点:
 //!
 //! 1. 追加したタグが**収集を再起動せずに**実際に値を取り始める
@@ -20,7 +20,7 @@
 //!    （`CollectionController::commit_catalog_and_apply_live` の doc
 //!    comment「なぜ `commit_catalog` + `apply_run` なのか」）。
 //!
-//! 試運転中（即時反映）とロックダウン済み（pending queue + 明示適用）の
+//! ローカル管理中（即時反映）とロックダウン済み（pending queue + 明示適用）の
 //! 両方で同じ結果になることを、同じ検証で2本並べて確認する。
 //!
 //! `tests/t9_simulation.rs`と同じ理由（各 `tests/*.rs`は独立したクレートと
@@ -41,11 +41,11 @@ use banto_collect::{BackoffConfig, CollectorOptions};
 use banto_hub_core::api_keys::ApiKeysService;
 use banto_hub_core::audit::AuditLogService;
 use banto_hub_core::broker_glue::{BrokerSimRegistry, HubSessions};
-use banto_hub_core::commissioning::CommissioningService;
 use banto_hub_core::computed::{ComputedEngine, ServerTagStore};
 use banto_hub_core::db::init_db;
 use banto_hub_core::grpc::{GrpcServer, GrpcService};
 use banto_hub_core::hub::CollectorManager;
+use banto_hub_core::local_admin::LocalAdminService;
 use banto_hub_core::rest::api_router;
 use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::UsersService;
@@ -111,10 +111,10 @@ struct TestApp {
     pool: SqlitePool,
     manager: Arc<CollectorManager>,
     /// ロックダウン済みの挙動を見るテストが、router 構築後に
-    /// `lock_down()` するためのハンドル（`CommissioningState` は
+    /// `lock_down()` するためのハンドル（`LocalAdminState` は
     /// `Arc<AtomicBool>`共有なので router 側にも即座に伝わる -
     /// `tests/mcp.rs`と同じ使い方）。
-    commissioning: CommissioningService,
+    local_admin: LocalAdminService,
     _env: TempEnv,
 }
 
@@ -202,11 +202,11 @@ async fn test_app(label: &str) -> TestApp {
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
 
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    // 既定は**試運転モードのまま**（`tests/mcp.rs`と同じ方針）- ロックダウン
-    // 済みの挙動を見るテストだけが `app.commissioning.lock_down()` を呼ぶ。
-    let commissioning = CommissioningService::load(settings, users.clone(), auth.clone())
+    // 既定は**ローカル管理モードのまま**（`tests/mcp.rs`と同じ方針）- ロックダウン
+    // 済みの挙動を見るテストだけが `app.local_admin.lock_down()` を呼ぶ。
+    let local_admin = LocalAdminService::load(settings, users.clone(), auth.clone())
         .await
-        .expect("CommissioningService::load");
+        .expect("LocalAdminService::load");
 
     let router = api_router(
         users,
@@ -217,7 +217,7 @@ async fn test_app(label: &str) -> TestApp {
         api_keys,
         manager.clone(),
         auth,
-        commissioning.clone(),
+        local_admin.clone(),
         events_tx,
         write_control.clone(),
         write_audit,
@@ -232,7 +232,7 @@ async fn test_app(label: &str) -> TestApp {
         admin_token,
         pool,
         manager,
-        commissioning,
+        local_admin,
         _env: env,
     }
 }
@@ -455,11 +455,11 @@ async fn assert_applied_live_without_stopping(app: &TestApp, run_id_before: u64)
     );
 }
 
-/// 試運転中（未ロックダウン）: 収集中の `POST /api/tags` が queue を経由せず
+/// ローカル管理中（未ロックダウン）: 収集中の `POST /api/tags` が queue を経由せず
 /// その場で走行中の収集へ反映される。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn commissioning_tag_added_while_running_is_collected_without_stopping() {
-    let app = test_app("commissioning-live").await;
+async fn local_admin_tag_added_while_running_is_collected_without_stopping() {
+    let app = test_app("local-admin-live").await;
     let (group_id, run_id) = seed_and_start_all_simulation(&app).await;
 
     let (status, created) = admin_write(
@@ -479,7 +479,7 @@ async fn commissioning_tag_added_while_running_is_collected_without_stopping() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "試運転中は 202（queue）ではなく即時反映: {created:?}"
+        "ローカル管理中は 202（queue）ではなく即時反映: {created:?}"
     );
     assert_eq!(created["name"], "t2", "{created:?}");
 
@@ -487,7 +487,10 @@ async fn commissioning_tag_added_while_running_is_collected_without_stopping() {
         .fetch_one(&app.pool)
         .await
         .unwrap();
-    assert_eq!(pending_count, 0, "試運転中は pending queue を経由しない");
+    assert_eq!(
+        pending_count, 0,
+        "ローカル管理中は pending queue を経由しない"
+    );
 
     assert_applied_live_without_stopping(&app, run_id).await;
 }
@@ -498,11 +501,11 @@ async fn commissioning_tag_added_while_running_is_collected_without_stopping() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locked_down_pending_apply_while_running_reaches_the_same_state_without_stopping() {
     let app = test_app("locked-down-live").await;
-    // 試運転中に配線を仕込んでから**ロックダウンする**（実運用の順序その
-    // もの）。`CommissioningState` は `Arc<AtomicBool>` 共有なので、router
+    // ローカル管理中に配線を仕込んでから**ロックダウンする**（実運用の順序その
+    // もの）。`LocalAdminState` は `Arc<AtomicBool>` 共有なので、router
     // 構築後のロックダウンもそのまま効く。
     let (group_id, run_id) = seed_and_start_all_simulation(&app).await;
-    app.commissioning.lock_down().await.expect("lock_down");
+    app.local_admin.lock_down().await.expect("lock_down");
 
     let (status, queued) = admin_write(
         &app.router,

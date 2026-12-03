@@ -94,7 +94,7 @@
 //!   （自前の最小 JSON-RPC 2.0、新規クレート依存なし）として統合する。
 //!   認証は既存の `bh_` API キー機構を流用し、書き込みツールは
 //!   `crate::write_path::execute_write` をそのまま呼んでゲートを一切
-//!   迂回しない。`crate::commissioning::CommissioningState::is_locked_down`
+//!   迂回しない。`crate::local_admin::LocalAdminState::is_locked_down`
 //!   と連動し、ロックダウン後は書き込みを実行せずアドバイザリのみを返す
 //!   （[`mcp`]のモジュール doc comment参照）
 //! - [`hub_log`]: T14-1 でバイナリクレートからこの lib へ移設した出力
@@ -233,7 +233,6 @@ mod bind_exclusive;
 pub mod broker_glue;
 pub mod clock_read;
 pub mod clock_sync;
-pub mod commissioning;
 pub mod computed;
 pub mod controller;
 pub mod db;
@@ -253,6 +252,7 @@ pub mod hub_id;
 pub mod hub_log;
 pub mod hub_tls_prepare;
 pub mod ingest;
+pub mod local_admin;
 pub mod mcp;
 pub mod mqtt;
 pub mod opcua;

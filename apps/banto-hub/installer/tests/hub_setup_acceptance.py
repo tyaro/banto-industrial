@@ -89,8 +89,8 @@ STOP_TIMEOUT_ABORT_SECONDS = 90.0
 STOP_TIMEOUT_MIN_ELAPSED_SECONDS = 88.0
 EXES = ("banto-hub.exe", "banto-hub-shell.exe", "banto-hub-elev.exe", "banto-hub-sink.exe")
 # banto v8: `/api/auth/status` に `initialized` は無い。最初の管理者を作った（= ロックダウン済み）かは
-# 認証なしで読める試運転の状態で見る。
-STATUS_URL = "http://127.0.0.1:8722/api/commissioning/status"
+# 認証なしで読めるローカル管理の状態で見る。
+STATUS_URL = "http://127.0.0.1:8722/api/local-admin/status"
 LOGIN_URL = "http://127.0.0.1:8722/api/auth/login"
 USERS_SID = "*S-1-5-32-545"
 
@@ -838,7 +838,7 @@ def _create_admin(p: str, c: Ctx) -> None:
 
 def phase_start_seed(c: Ctx) -> None:
     p = "3_start_seed"
-    # 新しい DB で一度起動して（試運転モード・loopback）、止めてから create-admin。
+    # 新しい DB で一度起動して（ローカル管理モード・loopback）、止めてから create-admin。
     run(["sc", "start", HUB_SVC])
     obs(p, "running", wait_state(HUB_SVC, "RUNNING"))
     st = wait_status()

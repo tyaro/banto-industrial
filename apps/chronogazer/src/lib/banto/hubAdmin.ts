@@ -282,7 +282,7 @@ export async function getHubSubscription(signal?: AbortSignal): Promise<HubSubsc
 }
 
 /**
- * `admin`-only: 接続（試運転中の Hub にのみ `read` キーを自己発行）。
+ * `admin`-only: 接続（ローカル管理中の Hub にのみ `read` キーを自己発行）。
  *
  * **`signal` で打ち切っても Hub 側の処理は止まらない**（[`HUB_UI_TIMEOUT_MS`]）。
  * この操作は非冪等なので、打ち切った側は「失敗した」と言ってはいけない。

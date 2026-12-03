@@ -1,23 +1,23 @@
 /**
- * 試運転モードの Hub で、**ログインなしの試運転の grant** のままアカウントを作り、
+ * ローカル管理モードの Hub で、**ログインなしのローカル管理の grant** のままアカウントを作り、
  * ロックダウンして、そのアカウントでログインし直す流れの固定（banto v8 追従で書き直し。
  * 元は banto v3.0.0 追従の監査で出た後退の固定、2026-10-04 オーナー指示）。
- * `chromium-commissioning` プロジェクト専用。アカウントでログインしたままロックダウン
+ * `chromium-local-admin` プロジェクト専用。アカウントでログインしたままロックダウン
  * する側は `banto-hub-lockdown-by-account.spec.ts`（別の Hub）が受け持つ。
  *
  * banto v8 では初回セットアップ（`POST /api/auth/setup`）が無く、最初の管理者は
  * `banto-hub create-admin` が作る（作ると同時にロックダウンする）。ほかの E2E の Hub は
  * どれも create-admin 済みでロックダウン済みなので、この spec は **create-admin を通さず
- * に起動した試運転モード専用の Hub**（試運転モード・loopback だけ・ログインなしの admin の grant）で走る。
+ * に起動したローカル管理モード専用の Hub**（ローカル管理モード・loopback だけ・ログインなしの admin の grant）で走る。
  *
  * 守りたいこと:
- * - 試運転モードでは、ログインなし（試運転の grant）で管理画面に入れ、`/users` から
+ * - ローカル管理モードでは、ログインなし（ローカル管理の grant）で管理画面に入れ、`/users` から
  *   管理者のアカウントを作れる。
- * - 設定の「セキュリティ」カテゴリのロックダウンを実行すると、サーバーは試運転の grant
+ * - 設定の「セキュリティ」カテゴリのロックダウンを実行すると、サーバーはローカル管理の grant
  *   を失効させる。grant のセッションだったブラウザは `/login` へ行く
- *   （`commissioningLockDown.ts` の `lockDownAndLeave`）。
+ *   （`localAdminLockDown.ts` の `lockDownAndLeave`）。
  * - いま作ったアカウントでログインでき、admin として `/users` を開ける。
- * - ロックダウンしたあとは試運転の口が閉じている（`/api/commissioning/status` が
+ * - ロックダウンしたあとはローカル管理の口が閉じている（`/api/local-admin/status` が
  *   `lockedDown: true`、設定の「セキュリティ」カテゴリも出ない）。
  */
 import { expect, test, type Page } from '@playwright/test';
@@ -29,7 +29,7 @@ const PASSWORD = 'LockAdminPass1';
 const DISPLAY_NAME = 'ロックダウン管理者';
 
 test.describe
-	.serial('banto-hub 試運転の grant でアカウントを作ってロックダウンする（試運転モード専用サーバー）', () => {
+	.serial('banto-hub ローカル管理の grant でアカウントを作ってロックダウンする（ローカル管理モード専用サーバー）', () => {
 	let page: Page;
 
 	test.beforeAll(async ({ browser }) => {
@@ -40,8 +40,8 @@ test.describe
 		await page.close();
 	});
 
-	test('1. ログインなしの試運転の grant で、/users から管理者のアカウントを作れる', async () => {
-		const status = await page.request.get('/api/commissioning/status', { headers: CSRF_HEADERS });
+	test('1. ログインなしのローカル管理の grant で、/users から管理者のアカウントを作れる', async () => {
+		const status = await page.request.get('/api/local-admin/status', { headers: CSRF_HEADERS });
 		expect(((await status.json()) as { lockedDown?: boolean }).lockedDown).toBe(false);
 
 		await page.goto('/users');
@@ -59,11 +59,11 @@ test.describe
 		await expect(page.getByText(USERNAME, { exact: true })).toBeVisible();
 	});
 
-	test('2. 設定のセキュリティからロックダウンすると、試運転の grant が失効してログイン画面へ行く', async () => {
+	test('2. 設定のセキュリティからロックダウンすると、ローカル管理の grant が失効してログイン画面へ行く', async () => {
 		await page.goto('/settings/security');
 		await expect(page).toHaveURL(/\/settings\/security$/);
 		await expect(
-			page.getByRole('heading', { level: 2, name: '試運転モードのロックダウン' })
+			page.getByRole('heading', { level: 2, name: 'ローカル管理モードのロックダウン' })
 		).toBeVisible();
 
 		page.once('dialog', (dialog) => void dialog.accept());
@@ -73,7 +73,7 @@ test.describe
 
 		await expect(page).toHaveURL(/\/login$/);
 
-		const after = await page.request.get('/api/commissioning/status', { headers: CSRF_HEADERS });
+		const after = await page.request.get('/api/local-admin/status', { headers: CSRF_HEADERS });
 		expect(((await after.json()) as { lockedDown?: boolean }).lockedDown).toBe(true);
 	});
 
@@ -87,7 +87,7 @@ test.describe
 		await expect(page).toHaveURL(/\/users$/);
 		await expect(page.getByRole('heading', { level: 2, name: 'ユーザー管理' })).toBeVisible();
 
-		// ロックダウンしたので、設定の「セキュリティ」カテゴリ（試運転中だけ出る）は無い。
+		// ロックダウンしたので、設定の「セキュリティ」カテゴリ（ローカル管理中だけ出る）は無い。
 		await page.goto('/settings');
 		await expect(page.getByRole('link', { name: 'セキュリティ' })).toHaveCount(0);
 	});

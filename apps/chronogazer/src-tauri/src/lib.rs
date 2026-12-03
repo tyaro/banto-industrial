@@ -3511,7 +3511,7 @@ async fn hub_status(state: State<'_, AppState>) -> Result<HubView, BantoError> {
     state.services.hub.status().await
 }
 
-/// 接続（保存済みキーがあれば再利用、無ければ試運転中の Hub にのみ `read`
+/// 接続（保存済みキーがあれば再利用、無ければローカル管理中の Hub にのみ `read`
 /// スコープのキーを自己発行）。`admin` 限定。
 #[tauri::command]
 async fn hub_connect(state: State<'_, AppState>, endpoint: String) -> Result<HubView, BantoError> {

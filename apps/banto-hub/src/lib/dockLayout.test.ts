@@ -13,7 +13,7 @@ describe('dockLayoutKeys', () => {
 			local: 'banto.dock.v2.monitor.account%3A1',
 			setting: 'hub.dock.v2.monitor'
 		});
-		expect(dockLayoutKeys('tags', 'commissioning').local).toBe('banto.dock.v2.tags.commissioning');
+		expect(dockLayoutKeys('tags', 'localAdmin').local).toBe('banto.dock.v2.tags.localAdmin');
 		expect(dockLayoutKeys('tags', 'account:1').setting).toBe('hub.dock.v2.tags');
 	});
 

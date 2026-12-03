@@ -10,7 +10,7 @@
  * 3. パネルを隠すと読みに行かない。見せ直すと続き（`cursor` 付き）から読む。
  *
  * 管理者でない利用者に操作・書き込みの行が出ないことは、ロックダウン済みの専用サーバーの
- * `banto-hub-user-log-panel-viewer.spec.ts`（試運転中は閲覧者を作っても権限の差が出ない）。
+ * `banto-hub-user-log-panel-viewer.spec.ts`（ローカル管理中は閲覧者を作っても権限の差が出ない）。
  * 最初に `/tags` の保存した配置を消し（既定から始める）、最後は既定の配置へ戻す（後の spec のため）。ファイル名は smoke より後（`t` > `s`）。
  */
 import { expect, test, type Page, type Request } from '@playwright/test';

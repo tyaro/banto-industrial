@@ -20,12 +20,12 @@
 //! ```
 //!
 //! * banto-hub は**このハーネスが子プロセスとして起動し、終わりに止める**
-//!   （一時 DB・データ・profile の root は `P6_WORK_DIR` の下）。素の banto-hub は試運転モード
+//!   （一時 DB・データ・profile の root は `P6_WORK_DIR` の下）。素の banto-hub はローカル管理モード
 //!   （未ロックダウン）で起動するので、**管理者アカウントは作らない**:
 //!   構成（接続・グループ・タグ・収集の開始）は loopback の
-//!   `POST /api/auth/grant/commissioning`（資格情報なしの合成 admin の grant。
-//!   `apps/banto-hub/core/src/commissioning.rs`）で行い、ChronoGazer の API
-//!   キーは [`HubService::connect`] が試運転中の Hub に自己発行させる
+//!   `POST /api/auth/grant/localAdmin`（資格情報なしの合成 admin の grant。
+//!   `apps/banto-hub/core/src/local_admin.rs`）で行い、ChronoGazer の API
+//!   キーは [`HubService::connect`] がローカル管理中の Hub に自己発行させる
 //!   （デスクトップの「Hub 接続」と同じ経路）。
 //! * **PLC へは書き込まない**。Hub のタグは `writable: false`、ChronoGazer の
 //!   タグも書き込み不可。ハーネスは書き込みの API を一切呼ばない。
@@ -346,7 +346,7 @@ impl HubProcess {
             // ディレクトリを共有しない。この型の doc）。
             .env("BANTO_HUB_ROOT", &self.root)
             .env("BANTO_HUB_PROFILE", &self.profile_id)
-            // 管理者のセットアップは使わない（試運転モードの grant で構成する）。
+            // 管理者のセットアップは使わない（ローカル管理モードの grant で構成する）。
             .env_remove("BANTO_ALLOW_SETUP")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
@@ -372,7 +372,7 @@ impl Drop for HubProcess {
     }
 }
 
-// --- 一時 Hub の管理 REST（試運転モードの grant） --------------------------
+// --- 一時 Hub の管理 REST（ローカル管理モードの grant） --------------------------
 
 struct HubAdmin {
     base: String,
@@ -446,7 +446,7 @@ impl HubAdmin {
     async fn grant(&mut self) -> Result<(), String> {
         self.token = None;
         let body = self
-            .ok(reqwest::Method::POST, "/api/auth/grant/commissioning", None)
+            .ok(reqwest::Method::POST, "/api/auth/grant/localAdmin", None)
             .await?;
         match body["token"].as_str() {
             Some(token) if body["success"] == true => {
@@ -1173,7 +1173,7 @@ async fn main() {
 
     // 1. 一時 Hub の起動・構成 -------------------------------------------
     println!(
-        "\n[1] 一時 banto-hub の起動と構成（試運転モードの grant。管理者アカウントは作らない）"
+        "\n[1] 一時 banto-hub の起動と構成（ローカル管理モードの grant。管理者アカウントは作らない）"
     );
     let step1 = async {
         // ポートの空き確認 → 起動 → 応答元の照合（子の終了・別の Hub は即中止）。

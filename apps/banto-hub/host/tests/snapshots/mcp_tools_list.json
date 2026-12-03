@@ -169,7 +169,7 @@
       "name": "list_drivers"
     },
     {
-      "description": "PLC 接続を新規作成する(admin スコープ必須)。入力は { name, protocol, enabled, simulation, settings }(REST の POST /api/plc-connections と同じ形。平らな host・port・unitId などは受けない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "PLC 接続を新規作成する(admin スコープ必須)。入力は { name, protocol, enabled, simulation, settings }(REST の POST /api/plc-connections と同じ形。平らな host・port・unitId などは受けない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -204,7 +204,7 @@
       "name": "create_connection"
     },
     {
-      "description": "PLC 接続を削除する(admin スコープ必須)。配下のグループ・タグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "PLC 接続を削除する(admin スコープ必須)。配下のグループ・タグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -226,7 +226,7 @@
       "name": "delete_connection"
     },
     {
-      "description": "既存の PLC 接続を更新する(admin スコープ必須)。入力は { id, name, protocol, enabled, simulation, settings }(REST の PUT /api/plc-connections/{id} と同じ形)で全項目指定が必須(PUT 置換)。settings は丸ごと置き換え(省いたキーはスキーマの既定値)で、省略が「保つ」になるのは秘密のキーだけ。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "既存の PLC 接続を更新する(admin スコープ必須)。入力は { id, name, protocol, enabled, simulation, settings }(REST の PUT /api/plc-connections/{id} と同じ形)で全項目指定が必須(PUT 置換)。settings は丸ごと置き換え(省いたキーはスキーマの既定値)で、省略が「保つ」になるのは秘密のキーだけ。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -324,7 +324,7 @@
       "name": "list_groups"
     },
     {
-      "description": "収集グループを新規作成する(admin スコープ必須)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "収集グループを新規作成する(admin スコープ必須)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -366,7 +366,7 @@
       "name": "create_group"
     },
     {
-      "description": "既存の収集グループを更新する(admin スコープ必須)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "既存の収集グループを更新する(admin スコープ必須)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -416,7 +416,7 @@
       "name": "update_group"
     },
     {
-      "description": "収集グループを削除する(admin スコープ必須)。配下のタグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "収集グループを削除する(admin スコープ必須)。配下のタグも一括削除するが、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -455,7 +455,7 @@
       "name": "get_tag"
     },
     {
-      "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -565,7 +565,7 @@
       "name": "create_tag"
     },
     {
-      "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない) - get_tag で現在値を取得してから全項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない) - get_tag で現在値を取得してから全項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -724,7 +724,7 @@
       "name": "check_expression"
     },
     {
-      "description": "タグを削除する(admin スコープ必須)。タグは末端リソースのため配下は無い(cascade ではない)が、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(試運転中は収集中でも即時・無停止で反映する)。",
+      "description": "タグを削除する(admin スコープ必須)。タグは末端リソースのため配下は無い(cascade ではない)が、収集済み履歴データは残る。不可逆操作のため confirm:true が必須。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -964,7 +964,7 @@
       "name": "revoke_api_key"
     },
     {
-      "description": "試運転モードから本番(ロックダウン済み)へ切り替える(admin スコープ必須・不可逆)。confirm:true が必須。ロックダウン後は write_tag_value/write_recipe が実際の書き込みを行わずアドバイザリのみを返すようになる - 構成補助ツール自体は admin スコープさえあれば引き続き利用できる。",
+      "description": "ローカル管理モードから本番(ロックダウン済み)へ切り替える(admin スコープ必須・不可逆)。confirm:true が必須。ロックダウン後は write_tag_value/write_recipe が実際の書き込みを行わずアドバイザリのみを返すようになる - 構成補助ツール自体は admin スコープさえあれば引き続き利用できる。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

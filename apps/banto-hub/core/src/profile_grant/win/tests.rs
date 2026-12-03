@@ -632,7 +632,7 @@ fn set_reparse_to(dir: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-// --- B-5: reset-password・revert-to-commissioning の対象（読むだけ。管理者でなくても走る） --
+// --- B-5: reset-password・revert-to-local-admin の対象（読むだけ。管理者でなくても走る） --
 
 /// 対象の profile の木（ルート・profiles・default・config と DB のファイル）を作る。
 fn make_target(base: &Path) -> PathBuf {

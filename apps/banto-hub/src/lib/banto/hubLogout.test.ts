@@ -5,8 +5,8 @@
  * 守りたいこと:
  * - 通常: admin-template の `logoutAndLeave` と同じ（確定した `none` のときだけ /login、
  *   別のセッションが確定していれば留まる）。
- * - 試運転の grant のセッション（kind `commissioning`）の間も同じ: `logout()` が
- *   トークンを捨て、確定した `none` → /login。試運転のセッションは残らない
+ * - ローカル管理の grant のセッション（kind `localAdmin`）の間も同じ: `logout()` が
+ *   トークンを捨て、確定した `none` → /login。ローカル管理のセッションは残らない
  *   （次の保護画面への遷移でガードの `grantFallback` が無言で再発行する）。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,7 +20,7 @@ import { resetDefaultSessionController } from '../../../node_modules/@banto/admi
 
 vi.mock('./setup', () => ({ CSRF_HEADER: { 'X-Banto-Client': 'banto' } }));
 
-import { isCommissioningSession } from './commissioning';
+import { isLocalAdminSession } from './localAdmin';
 import { hubLogout } from './hubLogout';
 import { isLeavingForLogin } from './logout.svelte';
 import {
@@ -75,11 +75,11 @@ describe('hubLogout', () => {
 		expect(controller.snapshot.identity?.id).toBe('bob');
 	});
 
-	it('試運転の grant のセッションの間: logout → none → /login。試運転のセッションは残らない', async () => {
+	it('ローカル管理の grant のセッションの間: logout → none → /login。ローカル管理のセッションは残らない', async () => {
 		setup(grantAnswer());
 		const controller = getSessionController();
 		await resolveSettled(controller);
-		expect(isCommissioningSession(controller.snapshot)).toBe(true);
+		expect(isLocalAdminSession(controller.snapshot)).toBe(true);
 		let leavingWhileGoing = false;
 		const goToLogin = vi.fn(async () => {
 			leavingWhileGoing = isLeavingForLogin();
@@ -89,11 +89,11 @@ describe('hubLogout', () => {
 		expect(logout).toHaveBeenCalledTimes(1);
 		expect(goToLogin).toHaveBeenCalledTimes(1);
 		expect(leavingWhileGoing).toBe(true);
-		expect(isCommissioningSession(controller.snapshot)).toBe(false);
+		expect(isLocalAdminSession(controller.snapshot)).toBe(false);
 		expect(controller.snapshot.status).toBe('none');
 	});
 
-	it('試運転の間はトークンの破棄（logout）が失敗しても、確認が none なら /login へ移る', async () => {
+	it('ローカル管理の間はトークンの破棄（logout）が失敗しても、確認が none なら /login へ移る', async () => {
 		setup(grantAnswer());
 		const controller = getSessionController();
 		await resolveSettled(controller);

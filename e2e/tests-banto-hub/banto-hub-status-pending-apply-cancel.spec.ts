@@ -5,12 +5,12 @@
  * - status 画面の Pending changes からキャンセル/適用できる
  *
  * **この spec だけ「ロックダウン済み専用サーバー」で走る（#341、2026-09-14）**:
- * 2026-09-09 オーナー決定により、**試運転モード（未ロックダウン）では収集中の
+ * 2026-09-09 オーナー決定により、**ローカル管理モード（未ロックダウン）では収集中の
  * 構成 CRUD が未適用キューを経由せず即時・無停止で反映される**ようになった
  * （`docs/hub/tag-server-design.md` §4.3）。このスイートの webServer は一度も
  * ロックダウンしないので、そのままだと `queueTagWhileRunning` が 202 ではなく
  * 200 を受け取って成立しない。かといって共有サーバーを途中でロックダウンすると
- * 後続の spec（初回セットアップ前提の smoke、未ロックダウン（試運転の grant）前提のもの）が壊れる。
+ * 後続の spec（初回セットアップ前提の smoke、未ロックダウン（ローカル管理の grant）前提のもの）が壊れる。
  * そこで `banto-hub.playwright.config.ts` に**別ポート・別 profile の2台目**と
  * `chromium-locked-down` プロジェクトを用意し、この spec だけをそこで実行する
  * （upstream banto の e2e `public-viewer` プロジェクトと同じ型）。下の
@@ -48,17 +48,17 @@ test.describe.serial('banto-hub pending apply/cancel', () => {
 		// 専用サーバー（`chromium-locked-down` プロジェクトの baseURL）
 		// なので、ここで不可逆のロックダウンを実行してよい。冪等なので
 		// Playwright の retry で2回目に入っても失敗しない。
-		const lockDownRes = await page.request.post('/api/commissioning/lock-down', {
+		const lockDownRes = await page.request.post('/api/local-admin/lock-down', {
 			headers: authedHeaders
 		});
 		expect(lockDownRes.ok(), await lockDownRes.text()).toBe(true);
-		const commissioningRes = await page.request.get('/api/commissioning/status', {
+		const localAdminRes = await page.request.get('/api/local-admin/status', {
 			headers: CSRF_HEADERS
 		});
-		expect(commissioningRes.ok()).toBe(true);
-		const commissioning = (await commissioningRes.json()) as { lockedDown?: boolean };
+		expect(localAdminRes.ok()).toBe(true);
+		const localAdmin = (await localAdminRes.json()) as { lockedDown?: boolean };
 		expect(
-			commissioning.lockedDown,
+			localAdmin.lockedDown,
 			'この spec はロックダウン済み専用サーバーで走る前提（#341）'
 		).toBe(true);
 

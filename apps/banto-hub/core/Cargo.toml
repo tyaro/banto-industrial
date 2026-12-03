@@ -322,12 +322,12 @@ socket2 = "0.6"
 # `Win32_Storage_FileSystem`は、#626（2026-10-16）でその実装を消して
 # `banto-safe-root`に寄せたので外した（`src/profile_grant/win.rs`が使うのは
 # `OpenMutexW`の`Win32_System_Threading`だけ）。同 PR の監査 B-5 で、
-# `reset-password`・`revert-to-commissioning`が DB のファイルを辿らずに開いて
+# `reset-password`・`revert-to-local-admin`が DB のファイルを辿らずに開いて
 # 持つ（`CreateFileW`・`GetFileInformationByHandle`・`GetFinalPathNameByHandleW`）
 # ために`Win32_Storage_FileSystem`を戻した。
 #
 # ロックダウン回復アクション追加（docs/hub/tag-server-design.md §5.6、
-# `service_elevated.rs`の`reset-password`/`revert-to-commissioning`）:
+# `service_elevated.rs`の`reset-password`/`revert-to-local-admin`）:
 # `Win32_System_Console`を追加した - `GetStdHandle`/`GetConsoleMode`/
 # `SetConsoleMode`/`ENABLE_ECHO_INPUT`（`reset-password`が新しいパスワードを
 # 標準入力から読む際、コンソールのエコーを一時的に止めるため。新しい

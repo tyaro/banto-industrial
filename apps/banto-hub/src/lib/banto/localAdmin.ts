@@ -1,19 +1,19 @@
 /**
- * 試運転モード/ロックダウン（設計 §5.6・2026-08-30 オーナー決定）の管理
- * REST クライアント（`GET /api/commissioning/status`・
- * `POST /api/commissioning/lock-down`、`apps/banto-hub/core/src/rest.rs` の
- * `commissioning_router`/`apps/banto-hub/core/src/commissioning.rs` 参照）。
+ * ローカル管理モード/ロックダウン（設計 §5.6・2026-08-30 オーナー決定）の管理
+ * REST クライアント（`GET /api/local-admin/status`・
+ * `POST /api/local-admin/lock-down`、`apps/banto-hub/core/src/rest.rs` の
+ * `local_admin_router`/`apps/banto-hub/core/src/local_admin.rs` 参照）。
  *
- * banto v3.0.0（ADR-0017）から、試運転モードはサーバーが発行する grant
- * （`POST /api/auth/grant/commissioning`）で入る通常のセッションになった
- * （kind は `'commissioning'`）。ルートガード（`(app)/+layout.ts`）は
+ * banto v3.0.0（ADR-0017）から、ローカル管理モードはサーバーが発行する grant
+ * （`POST /api/auth/grant/localAdmin`）で入る通常のセッションになった
+ * （kind は `'localAdmin'`）。ルートガード（`(app)/+layout.ts`）は
  * `grantFallback` で grant を取るだけで、この `status` は読まない。ここの
  * `status` を読むのはタグ画面の「即時反映」の表示だけ。
  *
  * `usersAdmin.ts` と同じ規約（CSRF ヘッダ + Bearer 併用の `httpRequest`）。
- * `status` は未認証でも読める（`commissioning_router` の doc 参照）が、
+ * `status` は未認証でも読める（`local_admin_router` の doc 参照）が、
  * CSRF ヘッダ（`X-Banto-Client`）は admin ルーター全体に掛かるので付ける。
- * `lock-down` は admin の bearer（試運転の grant でも可）が要る。
+ * `lock-down` は admin の bearer（ローカル管理の grant でも可）が要る。
  */
 import {
 	getAuthProvider,
@@ -24,20 +24,20 @@ import {
 import { CSRF_HEADER } from './setup';
 
 /**
- * `GET /api/commissioning/status`/`POST /api/commissioning/lock-down` の
- * 応答（`crate::commissioning::CommissioningStatus`、`serde(rename_all =
+ * `GET /api/local-admin/status`/`POST /api/local-admin/lock-down` の
+ * 応答（`crate::local_admin::LocalAdminStatus`、`serde(rename_all =
  * "camelCase")` により wire は `{ lockedDown: boolean }`）。
  */
-export interface CommissioningStatus {
+export interface LocalAdminStatus {
 	lockedDown: boolean;
 }
 
-/** 試運転の grant のセッションの kind（サーバーの `GET /api/auth/identity` の `kind`、grant の種別）。 */
-export const COMMISSIONING_KIND = 'commissioning';
+/** ローカル管理の grant のセッションの kind（サーバーの `GET /api/auth/identity` の `kind`、grant の種別）。 */
+export const LOCAL_ADMIN_KIND = 'localAdmin';
 
-/** 試運転の grant のセッションが確定しているか（`active` かつ kind が `commissioning`）。 */
-export function isCommissioningSession(snapshot: SessionSnapshot): boolean {
-	return snapshot.status === 'active' && snapshot.kind === COMMISSIONING_KIND;
+/** ローカル管理の grant のセッションが確定しているか（`active` かつ kind が `localAdmin`）。 */
+export function isLocalAdminSession(snapshot: SessionSnapshot): boolean {
+	return snapshot.status === 'active' && snapshot.kind === LOCAL_ADMIN_KIND;
 }
 
 const NETWORK_ERROR_MESSAGE = 'サーバーに接続できません';
@@ -105,39 +105,39 @@ async function httpRequest<T>(
 }
 
 /**
- * 現在の試運転モード/ロックダウン状態を取得する（未認証で呼べる）。
+ * 現在のローカル管理モード/ロックダウン状態を取得する（未認証で呼べる）。
  * `signal` を渡すと、中断で要求そのものを止める（省略可）。
  */
-export async function getCommissioningStatus(signal?: AbortSignal): Promise<CommissioningStatus> {
-	return httpRequest<CommissioningStatus>('/api/commissioning/status', 'GET', signal);
+export async function getLocalAdminStatus(signal?: AbortSignal): Promise<LocalAdminStatus> {
+	return httpRequest<LocalAdminStatus>('/api/local-admin/status', 'GET', signal);
 }
 
 /**
- * `getCommissioningStatus` の例外（ネットワーク断・非2xx・応答形状不正 等、
+ * `getLocalAdminStatus` の例外（ネットワーク断・非2xx・応答形状不正 等、
  * 原因を問わない全て）を握りつぶして `null`（＝取得失敗）にする。表示用の
  * 読み取りで、取得できなくても画面を止めたくない呼び出し側のための薄い
  * ラッパー（ルートガードは使わない。認証の判断は grant の経路）。
  */
-export async function fetchCommissioningStatusOrNull(
+export async function fetchLocalAdminStatusOrNull(
 	signal?: AbortSignal
-): Promise<CommissioningStatus | null> {
+): Promise<LocalAdminStatus | null> {
 	try {
-		return await getCommissioningStatus(signal);
+		return await getLocalAdminStatus(signal);
 	} catch {
 		return null;
 	}
 }
 
 /**
- * 試運転モード → ロックダウン済みへの唯一の正方向遷移（設計 §5.6）。
+ * ローカル管理モード → ロックダウン済みへの唯一の正方向遷移（設計 §5.6）。
  * admin アカウントが1件も無いとサーバーが `validation` エラーで拒否する
- * （`no_admin_account_error`、`apps/banto-hub/core/src/commissioning.rs`）
+ * （`no_admin_account_error`、`apps/banto-hub/core/src/local_admin.rs`）
  * - 呼び出し側（設定画面）でそのエラーメッセージをそのまま表示する。
  *
- * **試運転モードを解除する方向のエンドポイントは存在しない**
+ * **ローカル管理モードを解除する方向のエンドポイントは存在しない**
  * （`banto-hub-elev.exe` 経由限定、REST 非公開）。このクライアントにも
  * 意図的に実装しない。
  */
-export async function lockDown(): Promise<CommissioningStatus> {
-	return httpRequest<CommissioningStatus>('/api/commissioning/lock-down', 'POST');
+export async function lockDown(): Promise<LocalAdminStatus> {
+	return httpRequest<LocalAdminStatus>('/api/local-admin/lock-down', 'POST');
 }

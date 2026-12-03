@@ -7,12 +7,12 @@
 //!
 //! 1 回の実行で、次を**1 つのトランザクション**で書く（どれかが失敗したら何も残らない）:
 //!
-//! 1. 管理者のアカウント（ユーザー管理と同じ検査。予約名 `admin`・[`crate::commissioning::reserved_usernames`] は作れない）。
+//! 1. 管理者のアカウント（ユーザー管理と同じ検査。予約名 `admin`・[`crate::local_admin::reserved_usernames`] は作れない）。
 //! 2. ログイン必須（banto の `auth.disabled = false`。`0015_auth_mode_defaults.sql` が新しい DB に
 //!    `true` を入れるため。Hub の REST は `auth.disabled` を読まないが、banto の設定と食い違わせない）。
-//! 3. 試運転モードの終わり（ロックダウン、`commissioning.locked_down = true`）。Hub で
+//! 3. ローカル管理モードの終わり（ロックダウン、`commissioning.locked_down = true`）。Hub で
 //!    「ログイン必須」に当たるのはロックダウンで、管理者を作った後に loopback の合成 admin の
-//!    grant（試運転）を残さない。
+//!    grant（ローカル管理）を残さない。
 //! 4. 監査の行（組み込みの `admin` が CLI（`actor_kind = cli`）で行った操作として）。
 //!
 //! サービス・コンソールの Hub を止めてから実行する（動いている Hub はセッションと
@@ -54,7 +54,7 @@ pub async fn create_admin_and_lock_down_on(
     admin: NewAdmin<'_>,
 ) -> Result<CreatedAdmin, BantoError> {
     let users = UsersService::new(crate::db::Db::Sqlite(pool.clone()))
-        .with_reserved_usernames(crate::commissioning::reserved_usernames());
+        .with_reserved_usernames(crate::local_admin::reserved_usernames());
     // BEGIN IMMEDIATE: 最初の文から書き込みのロックを取る。
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
@@ -71,7 +71,7 @@ pub async fn create_admin_and_lock_down_on(
         .await?;
     banto_admin_services::settings::require_login_on_sqlite(&mut tx).await?;
     sqlx::query(UPSERT_SETTING)
-        .bind(crate::commissioning::KEY_LOCKED_DOWN)
+        .bind(crate::local_admin::KEY_LOCKED_DOWN)
         .bind("true")
         .execute(&mut *tx)
         .await
@@ -110,7 +110,7 @@ pub async fn create_admin_and_lock_down_on(
         &AuditEntry {
             entity_id: Some("1"),
             detail: Some(serde_json::json!({ "authDisabled": false, "via": "create-admin" })),
-            ..entry("lock_down", "commissioning")
+            ..entry("lock_down", "local_admin")
         },
     )
     .await?;
@@ -185,15 +185,15 @@ mod tests {
     async fn creates_the_admin_locks_down_and_requires_login_at_once() {
         let pool = crate::db::init_db_memory().await.unwrap();
         let settings = crate::settings::SettingsService::new(crate::db::Db::Sqlite(pool.clone()));
-        // 新しい DB は試運転モード（フラグ未設定）・`auth.disabled = true`（0015）。
-        assert!(!crate::commissioning::resolve_locked_down(&settings)
+        // 新しい DB はローカル管理モード（フラグ未設定）・`auth.disabled = true`（0015）。
+        assert!(!crate::local_admin::resolve_locked_down(&settings)
             .await
             .unwrap());
         assert!(settings.auth_config().await.unwrap().disabled);
 
         let created = create_admin_and_lock_down_on(&pool, OWNER).await.unwrap();
         assert_eq!(created.user.username, "owner");
-        assert!(crate::commissioning::resolve_locked_down(&settings)
+        assert!(crate::local_admin::resolve_locked_down(&settings)
             .await
             .unwrap());
         assert!(!settings.auth_config().await.unwrap().disabled);
@@ -212,7 +212,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_account_writes_nothing() {
         let pool = crate::db::init_db_memory().await.unwrap();
-        for username in ["admin", "Admin", crate::commissioning::SYNTHETIC_ACTOR_ID] {
+        for username in ["admin", "Admin", crate::local_admin::SYNTHETIC_ACTOR_ID] {
             let err = create_admin_and_lock_down_on(&pool, NewAdmin { username, ..OWNER })
                 .await
                 .unwrap_err();
@@ -222,7 +222,7 @@ mod tests {
             );
         }
         let settings = crate::settings::SettingsService::new(crate::db::Db::Sqlite(pool.clone()));
-        assert!(!crate::commissioning::resolve_locked_down(&settings)
+        assert!(!crate::local_admin::resolve_locked_down(&settings)
             .await
             .unwrap());
         assert!(settings.auth_config().await.unwrap().disabled);

@@ -4,27 +4,27 @@
 //!
 //! 上流の `0015_auth_mode_defaults.sql` は、新しい DB に `auth.disabled = true`
 //! （ログインなし・`admin`）を入れる。Hub はこの設定を読まない（`AuthState` は banto の
-//! 既定のログイン必須のまま）。新しい DB は試運転モード（`commissioning.locked_down` が
-//! 未設定）で、試運転は loopback の bind でしか起動できない（`enforce_loopback_when_commissioning`）。
+//! 既定のログイン必須のまま）。新しい DB はローカル管理モード（`commissioning.locked_down` が
+//! 未設定）で、ローカル管理は loopback の bind でしか起動できない（`enforce_loopback_when_local_admin`）。
 //! ここで確かめること:
 //!
 //! 1. `create-admin` の前: LAN の bind（`0.0.0.0`）では起動を断り、文言が `create-admin` を
 //!    案内する。loopback の bind では起動し、資格情報なしの要求（管理 REST・`/mcp`・
 //!    WebSocket の `/api/v1/stream`）は 401、組み込みの `admin` でもログインできない。
-//!    loopback の peer だけが試運転の grant を受け取れ、その grant は本番の `AuthState` の
+//!    loopback の peer だけがローカル管理の grant を受け取れ、その grant は本番の `AuthState` の
 //!    経路で ui-settings を読み書きできる（§6 の 2）。
 //! 2. サービスが動いている間（profile の排他を持つ間）の `create-admin`（CLI と同じ
 //!    `build_hub_config_from_env(HubHostKind::Console, ..)` → `run_create_admin`）は、
 //!    何も書かずに失敗する。
-//! 3. 止めてからの `create-admin` の後: 起動すると試運転の grant は閉じ（loopback からも
+//! 3. 止めてからの `create-admin` の後: 起動するとローカル管理の grant は閉じ（loopback からも
 //!    403）、資格情報なしの要求は 401、作った管理者ではログインできる。LAN の bind の
 //!    起動も断られなくなる（ロックダウン済み）。
 //!
 //! 実際の待ち受けは 127.0.0.1 だけ（LAN の bind で待ち受けると Windows のファイアウォールの
 //! 確認が出うるので、LAN の bind は「断られる」側だけを本当に起動し、ロックダウン後の LAN の
 //! bind は起動の検査の関数で確かめる）。loopback の peer でさえ通らないものは、LAN の peer
-//! でも通らない（試運転の grant の LAN の peer の拒否は `banto-hub-core` の
-//! `rest::tests::commissioning` が確かめる）。
+//! でも通らない（ローカル管理の grant の LAN の peer の拒否は `banto-hub-core` の
+//! `rest::tests::local_admin` が確かめる）。
 //!
 //! env（`BANTO_HUB_ROOT` など）を書き換えるので、このファイルの試験は 1 本にまとめる
 //! （同じプロセスの別の試験と env が重ならない）。
@@ -162,7 +162,7 @@ async fn assert_closed_without_credentials(addr: SocketAddr, when: &str) {
         ("GET", "/api/users"),
         ("GET", "/api/api-keys"),
         ("POST", "/api/plc-connections"),
-        ("POST", "/api/commissioning/lock-down"),
+        ("POST", "/api/local-admin/lock-down"),
         ("POST", "/mcp"),
         ("GET", "/api/v1/stream"),
         ("GET", "/api/tag-stream"),
@@ -182,10 +182,10 @@ async fn assert_closed_without_credentials(addr: SocketAddr, when: &str) {
     assert!(reply["token"].is_null(), "{when}: {reply}");
 }
 
-async fn commissioning_available(addr: SocketAddr) -> Value {
+async fn local_admin_available(addr: SocketAddr) -> Value {
     let (status, body) = http(addr, "GET", "/api/auth/status", None, None).await;
     assert_eq!(status, 200, "{body}");
-    body["grants"]["commissioning"].clone()
+    body["grants"]["localAdmin"].clone()
 }
 
 async fn settings_row(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
@@ -223,17 +223,17 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
         "the service DB lives in the profile: {db_path}"
     );
     match HubRuntime::start(config).await {
-        Err(HubStartError::UnsafeCommissioningBind(message)) => {
+        Err(HubStartError::UnsafeLocalAdminBind(message)) => {
             assert!(message.contains("create-admin"), "{message}");
         }
-        Err(other) => panic!("expected UnsafeCommissioningBind, got: {other}"),
+        Err(other) => panic!("expected UnsafeLocalAdminBind, got: {other}"),
         Ok(hub) => {
             hub.shutdown().await;
             panic!("a new DB must not start on a LAN bind");
         }
     }
 
-    // 新しい DB は 0015 で `auth.disabled = true`（ログインなし）・試運転モード。
+    // 新しい DB は 0015 で `auth.disabled = true`（ログインなし）・ローカル管理モード。
     let pool = open_db(&db_path).await;
     assert_eq!(
         settings_row(&pool, "auth.disabled").await.as_deref(),
@@ -251,16 +251,16 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
     assert!(addr.ip().is_loopback(), "{addr}");
     assert_closed_without_credentials(addr, "before create-admin").await;
 
-    // loopback の peer だけが試運転の grant を受け取る（本番の `AuthState`）。
-    assert_eq!(commissioning_available(addr).await, true);
-    let (status, body) = http(addr, "POST", "/api/auth/grant/commissioning", None, None).await;
+    // loopback の peer だけがローカル管理の grant を受け取る（本番の `AuthState`）。
+    assert_eq!(local_admin_available(addr).await, true);
+    let (status, body) = http(addr, "POST", "/api/auth/grant/localAdmin", None, None).await;
     assert_eq!(status, 200, "{body}");
     let grant = body["token"].as_str().expect("grant token").to_string();
     let (status, me) = http(addr, "GET", "/api/auth/identity", Some(&grant), None).await;
     assert_eq!(status, 200, "{me}");
     assert_eq!(me["role"], "admin", "{me}");
-    // §6 の 2: 試運転の grant は本番の経路で ui-settings を読み書きできる（持ち主は
-    // `grant:commissioning`）。
+    // §6 の 2: ローカル管理の grant は本番の経路で ui-settings を読み書きできる（持ち主は
+    // `grant:localAdmin`）。
     let (status, body) = http(
         addr,
         "PUT",
@@ -318,7 +318,7 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
     pool.close().await;
     // ロックダウン済みなので、LAN の bind も起動の検査を通る（実際には待ち受けない。
     // モジュール doc）。
-    banto_hub_core::commissioning::enforce_loopback_when_commissioning("0.0.0.0", true)
+    banto_hub_core::local_admin::enforce_loopback_when_local_admin("0.0.0.0", true)
         .expect("a locked-down DB may start on a LAN bind");
 
     let hub = HubRuntime::start(service_config())
@@ -326,9 +326,9 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
         .expect("the service starts after create-admin");
     let addr = hub.local_addr();
     assert_closed_without_credentials(addr, "after create-admin").await;
-    // 試運転の grant は loopback からも閉じている。
-    assert_eq!(commissioning_available(addr).await, false);
-    let (status, body) = http(addr, "POST", "/api/auth/grant/commissioning", None, None).await;
+    // ローカル管理の grant は loopback からも閉じている。
+    assert_eq!(local_admin_available(addr).await, false);
+    let (status, body) = http(addr, "POST", "/api/auth/grant/localAdmin", None, None).await;
     assert_eq!(status, 403, "{body}");
     // 作った管理者でログインできる。
     let (status, body) = login(addr, ADMIN, PASSWORD).await;
@@ -337,7 +337,7 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
     let (status, me) = http(addr, "GET", "/api/auth/identity", Some(&token), None).await;
     assert_eq!(status, 200, "{me}");
     assert_eq!(me["role"], "admin", "{me}");
-    assert_ne!(me["kind"], "commissioning", "{me}");
+    assert_ne!(me["kind"], "localAdmin", "{me}");
     let (status, body) = http(addr, "GET", "/api/users", Some(&token), None).await;
     assert_eq!(status, 200, "{body}");
     // 管理者のセッションの ui-settings は自分の行（`acct:<id>`）で、grant の値は見えない。

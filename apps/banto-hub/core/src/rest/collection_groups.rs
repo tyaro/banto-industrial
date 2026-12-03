@@ -169,7 +169,7 @@ pub(super) async fn collection_groups_create(
         "/api/collection-groups",
     )
     .await?;
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
@@ -248,7 +248,7 @@ pub(super) async fn collection_groups_update(
         "/api/collection-groups/{id}",
     )
     .await?;
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
@@ -326,7 +326,7 @@ pub(super) async fn collection_groups_delete(
         "/api/collection-groups/{id}",
     )
     .await?;
-    if let Some(status) = registry_change_should_queue(&state.controller, &state.commissioning) {
+    if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,

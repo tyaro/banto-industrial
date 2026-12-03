@@ -11,7 +11,7 @@
  * ルートガードを走らせ直す（v1 は `onSessionEnded(() => void invalidateAll())`）。
  * この配線が無いと、トークンは消えても画面は次の遷移まで残る。
  *
- * `chromium-locked-down` プロジェクト専用（試運転モードの grant は
+ * `chromium-locked-down` プロジェクト専用（ローカル管理モードの grant は
  * ロックダウンでしか失効しないので、ユーザーの失効を SSE は知らせない）。
  *
  * 流れ: 管理者が閲覧者を作る → 閲覧者の別のブラウザコンテキストで
@@ -57,7 +57,7 @@ test.describe
 
 		let token = await fetchAuthToken(adminPage.request);
 		// ほかのロックダウン専用 spec と同じ手順（lock_down() は冪等）。
-		const lockDownRes = await adminPage.request.post('/api/commissioning/lock-down', {
+		const lockDownRes = await adminPage.request.post('/api/local-admin/lock-down', {
 			headers: { ...CSRF_HEADERS, Authorization: `Bearer ${token}` }
 		});
 		expect(lockDownRes.ok(), await lockDownRes.text()).toBe(true);
