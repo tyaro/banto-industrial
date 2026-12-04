@@ -14,7 +14,8 @@
  *   Double）の作成（`/tags`）、平文・匿名の注意書きの表示、収集の開始・停止と接続状態
  *   （`/settings/collect`）。
  * - **REST**: 現在値（`GET /api/collect/values`。`user-simulator-roundtrip.spec.ts` の
- *   テスト 7 と同じく、値は REST で読む）、後始末、**string の記録項目の拒否**。画面の
+ *   テスト 7 と同じく、値は REST で読む）、履歴（`GET /api/collect/history`。現在値だけ
+ *   更新されて保存行が残らない回帰を捕まえる）、後始末、**string の記録項目の拒否**。画面の
  *   「データ型」には string の選択肢が無い（`TagDataType` に含まれない）ので、
  *   画面では選べないことを確かめ、拒否そのもの（422・`field_errors`・理由の文言）は
  *   `POST /api/tags` で確かめる。
@@ -183,6 +184,36 @@ async function readValue(
 	return body.data[`tag:${tagId}`] ?? null;
 }
 
+type HistoryReadout =
+	| { state: string }
+	| {
+			state: 'ready';
+			data: {
+				series: {
+					tagId: number;
+					points: { tMs: number; min: number | null; max: number | null }[];
+				}[];
+			};
+	  };
+
+/** 履歴の値の入った点（時刻の昇順）を読む（読めなければ空）。 */
+async function readHistoryPoints(
+	request: APIRequestContext,
+	headers: ApiHeaders,
+	tagId: number,
+	fromMs: number
+): Promise<{ min: number; max: number }[]> {
+	const url = `/api/collect/history?tagIds=${tagId}&fromMs=${fromMs}&toMs=${Date.now()}&bins=100`;
+	const res = await request.get(url, { headers });
+	if (!res.ok()) return [];
+	const body = (await res.json()) as HistoryReadout;
+	if (body.state !== 'ready' || !('data' in body)) return [];
+	const points = body.data.series.find((s) => s.tagId === tagId)?.points ?? [];
+	return points.flatMap((p) =>
+		p.min !== null && p.max !== null ? [{ min: p.min, max: p.max }] : []
+	);
+}
+
 test.describe.serial('chronogazer OPC UA 模擬サーバー相手の収集の一巡（#1324 段 4）', () => {
 	let page: Page;
 	let apiHeaders: ApiHeaders;
@@ -299,6 +330,7 @@ test.describe.serial('chronogazer OPC UA 模擬サーバー相手の収集の一
 	test('4. 収集を開始すると OPC UA の接続が「接続中」になり、値が good で時間とともに変わる', async () => {
 		await page.goto('/settings/collect');
 		await expect(page.locator('p.status')).toHaveText(/^状態: (収集対象がありません|停止)$/);
+		const startedAtMs = Date.now();
 		await page.getByRole('button', { name: '収集を開始' }).click();
 		await expect(page.locator('p.status')).toHaveText('状態: 収集中（グループ1件 / タグ1件）');
 		const row = page
@@ -321,6 +353,13 @@ test.describe.serial('chronogazer OPC UA 模擬サーバー相手の収集の一
 			const sample = await readValue(page.request, apiHeaders, tagId);
 			expect(sample?.quality).toBe('good');
 			expect(sample?.value ?? Number.NaN).toBeGreaterThan(first ?? Number.POSITIVE_INFINITY);
+		}).toPass({ timeout: 20_000 });
+
+		// 現在値だけでなく履歴にも残る: 収集開始以降の値の入った点が 2 つ以上あり、増えている。
+		await expect(async () => {
+			const points = await readHistoryPoints(page.request, apiHeaders, tagId, startedAtMs);
+			expect(points.length, '履歴の値の入った点の数').toBeGreaterThanOrEqual(2);
+			expect(points[points.length - 1].max).toBeGreaterThan(points[0].min);
 		}).toPass({ timeout: 20_000 });
 	});
 

@@ -596,6 +596,14 @@ Hub と ChronoGazer の両方が同じ PLC へ SLMP・Modbus で直に読みに�
 **PLC は Hub だけが読み、ChronoGazer は同じ PC の Hub の OPC UA サーバー（`opc.tcp://127.0.0.1:4840/`）から読む**
 構成を勧める。
 
+**Hub の OPC UA サーバーは既定で無効**なので、ChronoGazer に登録する前に Hub の側を整える。
+
+1. Hub の管理画面の「設定 > 接続」の「OPC UA」で「OPC UA サーバーを有効にする」を入れて保存する（admin のみ）。
+   同じ PC から読むなら Bind アドレスは既定の `127.0.0.1` のままにする（ループバックだけで待ち受ける）。
+2. 見出しの横の状態が「待受中」になり、「エンドポイント:」に実際の URL が出るのを待つ（初回は 10 秒ほどかかることが
+   ある）。ポートを既定の 4840 から変えていれば、その番号になる。
+3. ChronoGazer の OPC UA の接続には、2 で出たエンドポイントをそのまま入れる。
+
 - NodeId は Hub の管理画面の `/tags` の行のメニュー「OPC UA の NodeId をコピー」で写せる（admin のみ）。
   形は `nsu=urn:banto:opcua:tags;s=<接続名>.<グループ名>.<タグ名>`。Hub の設定で名前空間の URI を変えると、
   全部のタグが読めなくなる（`BadNodeIdUnknown`）。
