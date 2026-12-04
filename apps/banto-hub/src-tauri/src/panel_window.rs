@@ -253,7 +253,7 @@ fn apply_first_load(state: &mut FirstLoad, event: NavEvent<'_>) -> bool {
 /// 残る競合: plugin の `open` は `navigate(target)` の後に `track` する。navigate と track の間に
 /// UI スレッドがイベントを処理し、ここで壊すのが `track` より先になると、Destroyed で登録が
 /// 外れず `list` に古い id が残りうる。根本は banto の `open` の順（`track` を navigate の前に
-/// する、または最初の読み込みを確かめてから成功を返す）で、banto に提案（#1281 PR1 のレビュー）。
+/// する、または最初の読み込みを確かめてから成功を返す）で、banto に提案した（tyaro/banto#1122、#1281 PR1 のレビュー）。
 #[cfg(windows)]
 fn destroy_later(app: &AppHandle, label: String, reason: &str) {
     banto_hub_core::hub_log::log_err_line(&format!(
