@@ -391,9 +391,12 @@ async fn assert_interval_rows_are_null(
         .find(|r| r.temp == Some(marker))
         .expect("合図の行")
         .ptime_ms;
+    // 周期の `ptime_ms` は通信の前に決まるので、合図の行の時刻は `since_ms` と同じ
+    // ミリ秒か、それより前にもなりうる。品質の変化を観測した後に読まれた行はどれも
+    // 対象の区間なので、合図の行はいつも含め、境目は `>=` にする（#1403 のレビュー P3）。
     let interval: Vec<&StoredRow> = rows
         .iter()
-        .filter(|r| r.ptime_ms > since_ms && r.ptime_ms <= end_ms)
+        .filter(|r| r.ptime_ms == end_ms || (r.ptime_ms >= since_ms && r.ptime_ms <= end_ms))
         .collect();
     assert!(
         !interval.is_empty(),
