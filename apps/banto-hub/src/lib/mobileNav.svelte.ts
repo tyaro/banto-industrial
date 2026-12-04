@@ -43,7 +43,8 @@ class MobileNavStore {
 	// 順**に配られ、配るたびにマイクロタスク（Svelte の flush）が走る。banto の `narrowViewport` の
 	// ものが先だと、その flush で ☰ が DOM から消えた後にこちらへ届き、控えられない。そのため
 	// 下の `$effect.root`（`narrowViewport.current` を読んで banto 側の MediaQueryList が作られる）
-	// より前に、コンストラクタの先頭で作っておく。
+	// より前に、コンストラクタの先頭で作っておく（控えるのはこの先に作った change＝DOM 更新前。
+	// 戻すのは `watchViewport` の setTimeout＝すべての change とその後の flush が済んだ後）。
 	#narrowQuery: MediaQueryList | null;
 
 	constructor() {
@@ -120,6 +121,9 @@ class MobileNavStore {
 	 * 見えている側の ☰ へ移す（☰ 以外にフォーカスがあるときは奪わない）。MediaQueryList は
 	 * コンストラクタの先頭で作ってある（`change` は作られた順に配られ、配るたびに Svelte の flush
 	 * が走るので、banto の `narrowViewport` のものより先に作っておくと DOM の更新前に控えられる）。
+	 * 戻すのは `tick()` ではなく `setTimeout(0)`: `tick()` の続きはこのコールバックの直後のマイクロ
+	 * タスクで走り、banto 側の change とその flush（DOM 更新）より前になってしまう。マクロタスクなら
+	 * すべての MediaQueryList の change と、それぞれの後の flush が済んでから走る。
 	 * 状態を書かないので、effect の依存の罠（2026-09-04 の `effect_update_depth_exceeded`）とは
 	 * 無縁。SSR・`matchMedia` 未実装では何もしない。
 	 */
@@ -130,12 +134,12 @@ class MobileNavStore {
 			const active = document.activeElement;
 			const hadToggleFocus = active instanceof HTMLElement && active.hasAttribute(NAV_TOGGLE_ATTR);
 			if (!hadToggleFocus) return;
-			void tick().then(() => {
+			setTimeout(() => {
 				const now = document.activeElement;
 				const stillOnToggle =
 					now instanceof HTMLElement && now.isConnected && now.hasAttribute(NAV_TOGGLE_ATTR);
 				if (!stillOnToggle) findVisibleNavToggle()?.focus();
-			});
+			}, 0);
 		};
 		query.addEventListener('change', onChange);
 		return () => query.removeEventListener('change', onChange);
