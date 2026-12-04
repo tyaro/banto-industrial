@@ -123,8 +123,8 @@
 		}
 	}
 
-	// ビューポート幅の監視を開始する（`watchViewport` の中の `untrack` が必須な理由は
-	// `mobileNav.svelte.ts` のコメント参照）。
+	// ビューポート幅の変化の監視を開始する（幅で ☰ が消えるときのフォーカスの移し。`matchMedia` の
+	// `change` を直接購読する理由は `mobileNav.svelte.ts` のコメント参照）。
 	$effect(() => {
 		return mobileNavStore.watchViewport();
 	});

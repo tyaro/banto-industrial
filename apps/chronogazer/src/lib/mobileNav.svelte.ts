@@ -1,44 +1,49 @@
 /**
  * メニューバーが戻るサイドバーのドロワー（≤900px、または入りきらないとき）の開閉状態と
  * 現在のビューポート判定を集約するシングルトンストア（#1159、banto-hub の
- * `mobileNav.svelte.ts` と同じ形）。Svelte 5 runes のクラス。状態遷移の純粋ロジックは
- * `mobileNav.ts`（vitest 対象）に切り出し、ここでは runes への配線と `window.matchMedia` の
- * 購読（`viewportWatch.ts`）だけを行う。☰・サイドバーのトグルの印と探索は
- * `sidebarToggle.ts`（ChronoGazer の既存）。
+ * `mobileNav.svelte.ts` と同じ形）。Svelte 5 runes のクラス。
+ *
+ * banto#850（banto v10.2.0 の `@banto/ui`）の部品に寄せた窓口: 幅は `narrowViewport`、
+ * シェルの表示は `resolveShellNav`（**`narrowSidebar: 'column'`**＝サイドバー表示は狭幅でも
+ * 列のままでドロワーにしない）、開閉は `createShellDrawer`（ドロワーでなくなると自分で
+ * 閉じる）を使う。呼び出し側のために窓口の形は変えていない。アプリに残したのは、☰ の振り分け
+ * （`mobileNav.ts`）、バックドロップで閉じたときのフォーカス、幅が変わったときに ☰ から
+ * 逃げたフォーカスの移し。☰・サイドバーのトグルの印と探索は `sidebarToggle.ts`。
  */
-import { tick, untrack } from 'svelte';
-import { settings } from './settings.svelte';
+import { tick } from 'svelte';
 import {
-	applyNarrowChange,
-	initialMobileNavState,
-	resolveHamburgerTarget,
+	createShellDrawer,
+	NARROW_QUERY,
+	narrowViewport,
 	resolveShellNav,
-	type MobileNavState,
+	type ShellDrawer,
 	type ShellNavView
-} from './mobileNav';
+} from '@banto/ui';
+import { settings } from './settings.svelte';
+import { resolveHamburgerTarget } from './mobileNav';
 import { findVisibleNavToggle, NAV_TOGGLE_ATTR, toggleSidebarWithFocus } from './sidebarToggle';
-import { watchMediaQuery } from './viewportWatch';
 
 /** `(app)/+layout.svelte` のバックドロップ `<button>` のクラス名。 */
 export const NAV_BACKDROP_CLASS = 'nav-backdrop';
 
-/** admin-template のブレークポイントに合わせる。 */
-export const NARROW_BREAKPOINT_QUERY = '(max-width: 900px)';
-
 class MobileNavStore {
-	// ドロワーの条件が CSS のメディアクエリから `drawerMode`（JS）に移ったので、最初の
-	// 描画から正しい幅で始める（`watchViewport` の購読を待つと、狭幅で開いた瞬間にサイド
-	// バーが列のまま 1 フレーム出る）。matchMedia が無い環境は広幅の既定。
-	#state: MobileNavState = $state(
-		applyNarrowChange(
-			initialMobileNavState(),
-			typeof window !== 'undefined' &&
-				typeof window.matchMedia === 'function' &&
-				window.matchMedia(NARROW_BREAKPOINT_QUERY).matches
-		)
-	);
 	/** メニューバーが「その他」にまとめても入りきらない（`Header` が `HeaderNav` から受けて渡す）。 */
 	#menubarInsufficient = $state(false);
+
+	// `createShellDrawer` はコンストラクタで `$effect` を登録するので、コンポーネントの外
+	// （モジュールの読み込み時のシングルトン）では `$effect.root` で包む。読み込み時に作る
+	// のは、`open` / `closeNav` が `watchViewport()` より前に呼ばれても動くようにするため
+	// （アプリは SPA で `ssr = false` なので常にクライアントの runtime。vitest（node）はサーバー用の
+	// runtime に解決され `$effect.root` の中身が走らない＝import しても壊れないが、このストアの
+	// ドロワーの配線はそこでは試験できない。純粋ロジックは `mobileNav.ts` で試験している。
+	// 幅は `narrowViewport` が毎回 matchMedia を読むので、最初の描画から正しい幅で始まる）。
+	#drawer!: ShellDrawer;
+
+	constructor() {
+		$effect.root(() => {
+			this.#drawer = createShellDrawer({ isDrawer: () => this.view.drawerMode });
+		});
+	}
 
 	get menubarInsufficient(): boolean {
 		return this.#menubarInsufficient;
@@ -48,9 +53,11 @@ class MobileNavStore {
 		this.#menubarInsufficient = insufficient;
 	}
 
-	/** ナビの置き場所・幅・入りきらないかから決めるシェルの表示（`resolveShellNav`）。 */
+	/** ナビの置き場所・幅・入りきらないかから決めるシェルの表示（banto の `resolveShellNav`）。 */
 	get view(): ShellNavView {
-		return resolveShellNav(settings.navLayout, this.#state.isNarrow, this.#menubarInsufficient);
+		return resolveShellNav(settings.navLayout, this.isNarrow, this.#menubarInsufficient, {
+			narrowSidebar: 'column'
+		});
 	}
 
 	/** サイドバーがドロワー（オフキャンバス）になっているか（メニューバーの戻り先のとき）。 */
@@ -59,21 +66,15 @@ class MobileNavStore {
 	}
 
 	get open(): boolean {
-		return this.#state.open;
+		return this.#drawer.open;
 	}
 
 	get isNarrow(): boolean {
-		return this.#state.isNarrow;
-	}
-
-	openNav(): void {
-		if (this.#state.open) return;
-		this.#state = { ...this.#state, open: true };
+		return narrowViewport.current;
 	}
 
 	closeNav(): void {
-		if (!this.#state.open) return;
-		this.#state = { ...this.#state, open: false };
+		this.#drawer.close();
 	}
 
 	/**
@@ -93,36 +94,37 @@ class MobileNavStore {
 	}
 
 	toggleNav(): void {
-		this.#state = { ...this.#state, open: !this.#state.open };
+		this.#drawer.toggle();
 	}
 
 	/**
 	 * `(app)/+layout.svelte` の `$effect` から一度だけ呼ぶ。返り値の関数を `$effect` の
-	 * クリーンアップとして呼ぶこと。**`untrack` が必須**: `watchMediaQuery` は購読直後に
-	 * `onChange` を同期的に 1 回呼ぶので、`untrack` 無しで `this.#state` を読んでから書くと、
-	 * その読み取りが呼び出し元の `$effect` の依存になり、書き込みのたびに再実行されて
-	 * `effect_update_depth_exceeded` になる（banto-hub の実機で踏んだ罠、2026-09-04）。
+	 * クリーンアップとして呼ぶこと。
+	 *
+	 * 幅の切り替えで、フォーカスのあった ☰ が消えることがある（#714）。消えるとフォーカスが
+	 * `<body>` に落ちるので、**DOM 更新前**に「☰ にフォーカスがあったか」を控え、更新後に
+	 * 見えている側の ☰ へ移す（☰ 以外にフォーカスがあるときは奪わない）。`matchMedia` の
+	 * `change` イベントのハンドラは Svelte の flush（マイクロタスク）より前に同期で走るので、
+	 * レイアウトの DOM 更新（☰ の差し替え）の前に控えられる（`$effect` で幅を見る形だと、別の根の
+	 * effect が DOM 更新より先に走る保証が無い）。状態を書かないので、effect の依存の罠
+	 * （2026-09-04 の `effect_update_depth_exceeded`）とは無縁。SSR・`matchMedia` 未実装では何もしない。
 	 */
 	watchViewport(): () => void {
-		return watchMediaQuery(NARROW_BREAKPOINT_QUERY, (matches) => {
-			untrack(() => {
-				// 幅の切り替えで、フォーカスのあった ☰ が消えることがある。消えるとフォーカスが
-				// `<body>` に落ちるので、**状態を変える前（DOM 更新前）**に「☰ にフォーカスが
-				// あったか」を控え、更新後に見えている側の ☰ へ移す。☰ 以外にフォーカスが
-				// あるときは何もしない（奪わない）。
-				const active = document.activeElement;
-				const hadToggleFocus =
-					active instanceof HTMLElement && active.hasAttribute(NAV_TOGGLE_ATTR);
-				this.#state = applyNarrowChange(this.#state, matches);
-				if (!hadToggleFocus) return;
-				void tick().then(() => {
-					const now = document.activeElement;
-					const stillOnToggle =
-						now instanceof HTMLElement && now.isConnected && now.hasAttribute(NAV_TOGGLE_ATTR);
-					if (!stillOnToggle) findVisibleNavToggle()?.focus();
-				});
+		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
+		const query = window.matchMedia(NARROW_QUERY);
+		const onChange = (): void => {
+			const active = document.activeElement;
+			const hadToggleFocus = active instanceof HTMLElement && active.hasAttribute(NAV_TOGGLE_ATTR);
+			if (!hadToggleFocus) return;
+			void tick().then(() => {
+				const now = document.activeElement;
+				const stillOnToggle =
+					now instanceof HTMLElement && now.isConnected && now.hasAttribute(NAV_TOGGLE_ATTR);
+				if (!stillOnToggle) findVisibleNavToggle()?.focus();
 			});
-		});
+		};
+		query.addEventListener('change', onChange);
+		return () => query.removeEventListener('change', onChange);
 	}
 
 	/**
