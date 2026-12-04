@@ -13,10 +13,12 @@
 //!
 //! * (a) 登録 → 開始で `Running`、
 //! * (b) 現在値が good で、サーバー側で値を変えると現在値と履歴（`history`）に届く、
-//! * (c) i16 の記録項目にサーバーが小数（1.5）を返すと、**そのタグだけ** bad で履歴は
-//!   null、ほかのタグは good のまま記録が続く、
-//! * (d) サーバーが Uncertain（値つき）を返すと、そのタグは stale（値を保たず、
-//!   履歴は値なし）、
+//! * (c) i16 の記録項目にサーバーが小数（1.5）を返すと、**そのタグだけ** bad で、
+//!   **保存行（集約前）の値は null**、ほかのタグは good のまま記録が続く、
+//! * (d) サーバーが Uncertain（値つき）を返すと、そのタグは stale。設計 §3.6 のとおり
+//!   契約は 2 つに分かれる: 収集内部の現在値は値を保持する（現在値 API は stale でも
+//!   `Some(7.5)` を返す。表示側が `QualityView::Stale` で値を出さない）。一方 **履歴の
+//!   保存行（集約前）は値なし（null）**、
 //! * (e) サーバーを止めると bad、**同じポートで立て直す**と自動で good に戻る
 //!   （broker の再接続）、
 //! * (f) 同じ構成で `simulation = true` の `opcua` 接続にすると、SimDevice の値で現在値が
@@ -36,6 +38,7 @@ use banto_tags::{
     CollectionGroupInput, CollectionGroupService, ConnectionSettingsInput, PlcConnectionService,
     TagInput, TagService,
 };
+use banto_tstore::{list_data_files, TsReader};
 use chronogazer_core::collect::{
     resolve_data_dir, validate_history_request, CollectorService, CollectorState, QualityView,
     Readout,
@@ -171,6 +174,7 @@ fn set_flag(server: &RunningServer, value: bool) {
 
 /// 登録したタグの id。
 struct Ids {
+    group: i64,
     temp: i64,
     flag: i64,
     frac: i64,
@@ -235,6 +239,7 @@ async fn register(pool: &SqlitePool, endpoint: &str, simulation: bool) -> Ids {
         async move { tags.create(input).await.expect("記録項目を登録できる").id }
     };
     Ids {
+        group: group.id,
         temp: add("温度", "Temp", "f64").await,
         flag: add("運転", "Flag", "bit").await,
         frac: add("小数", "Frac", "i16").await,
@@ -295,14 +300,110 @@ async fn history_points(
         .ok_or_else(|| "系列が無い".to_string())
 }
 
-/// 直近 10 分の履歴で、`tag_id` の値の入った点の値（`max`）だけを返す。
-async fn recorded_values(svc: &CollectorService, tag_id: i64) -> Vec<f64> {
-    history_points(svc, tag_id)
-        .await
-        .expect("履歴")
-        .into_iter()
-        .filter_map(|(_, max)| max)
-        .collect()
+/// 保存行（集約前）の 1 行。`ptime_ms` と、温度・対象タグの値。
+struct StoredRow {
+    ptime_ms: i64,
+    temp: Option<f64>,
+    target: Option<f64>,
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_millis(),
+    )
+    .expect("fits i64")
+}
+
+/// `data.dir` の全ファイルから、収集グループの**保存行（集約前）**を `ptime` 昇順で読む
+/// （型は `collect_roundtrip.rs` の `count_samples_with_value`、`TsReader` で読み戻す）。
+/// 各行に温度と `target` のタグの値を添える。
+async fn stored_rows(
+    data_dir: &Path,
+    group: i64,
+    temp: i64,
+    target: i64,
+) -> Result<Vec<StoredRow>, String> {
+    let group_key = format!("grp:{group}");
+    let files = list_data_files(data_dir).map_err(|err| format!("列挙に失敗: {err}"))?;
+    if files.is_empty() {
+        return Err("データファイルがまだ無い".to_string());
+    }
+    let mut rows = Vec::new();
+    for file in &files {
+        // 作った直後でスキーマがまだ無いことがある - それも「まだ」として待つ。
+        let reader = TsReader::open(&file.path)
+            .await
+            .map_err(|err| format!("{} を開けない: {err}", file.path.display()))?;
+        let Some(meta) = reader.group(&group_key) else {
+            continue;
+        };
+        let column = |id: i64| {
+            let key = format!("tag:{id}");
+            meta.columns
+                .iter()
+                .position(|c| c.tag_key == key)
+                .ok_or_else(|| format!("{key} の列が無い"))
+        };
+        let (temp_col, target_col) = (column(temp)?, column(target)?);
+        let samples = reader
+            .read_range(&group_key, i64::MIN, i64::MAX)
+            .await
+            .map_err(|err| format!("{} を読めない: {err}", file.path.display()))?;
+        rows.extend(samples.iter().map(|s| StoredRow {
+            ptime_ms: s.ptime_ms,
+            temp: s.values.get(temp_col).copied().flatten(),
+            target: s.values.get(target_col).copied().flatten(),
+        }));
+    }
+    rows.sort_by_key(|r| r.ptime_ms);
+    Ok(rows)
+}
+
+/// 区間の保存行を確かめる。`since_ms`（対象が bad / stale になったのを現在値で観測した
+/// 時刻）より後から、`marker`（区間の中で変えた温度の値）が保存された行まで。
+/// 良好な区間は混ざらない（`marker` の行の時点で対象はまだ戻していない）。
+/// 区間に行が在り、対象の値がすべて null であることを見る。
+async fn assert_interval_rows_are_null(
+    data_dir: &Path,
+    ids: &Ids,
+    target: i64,
+    since_ms: i64,
+    marker: f64,
+    what: &str,
+) {
+    let rows = wait_until(
+        &format!("{what}: 温度の合図 {marker} が保存される"),
+        || async {
+            let rows = stored_rows(data_dir, ids.group, ids.temp, target).await?;
+            if rows.iter().any(|r| r.temp == Some(marker)) {
+                Ok(rows)
+            } else {
+                Err(format!("{} 行、合図はまだ無い", rows.len()))
+            }
+        },
+    )
+    .await;
+    let end_ms = rows
+        .iter()
+        .find(|r| r.temp == Some(marker))
+        .expect("合図の行")
+        .ptime_ms;
+    let interval: Vec<&StoredRow> = rows
+        .iter()
+        .filter(|r| r.ptime_ms > since_ms && r.ptime_ms <= end_ms)
+        .collect();
+    assert!(
+        !interval.is_empty(),
+        "{what}: 区間（{since_ms}..={end_ms}）の保存行が無い"
+    );
+    let values: Vec<Option<f64>> = interval.iter().map(|r| r.target).collect();
+    assert!(
+        values.iter().all(Option::is_none),
+        "{what}: 区間の保存行に値が入っている: {values:?}"
+    );
 }
 
 /// 履歴に「`pred` を満たす値の入った点」が現れるまで待つ。
@@ -338,7 +439,11 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
     let port = server.local_addr().port();
     let endpoint = server.endpoint().to_owned();
     let ids = register(&pool, &endpoint, false).await;
-    let svc = CollectorService::new(pool.clone(), data_dir, EngineConfig::builtin_drivers());
+    let svc = CollectorService::new(
+        pool.clone(),
+        data_dir.clone(),
+        EngineConfig::builtin_drivers(),
+    );
 
     // (a) 開始して Running。
     let outcome = svc.start().await.expect("収集を開始できる");
@@ -401,7 +506,7 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
     })
     .await;
 
-    // (c) i16 に小数（1.5）: そのタグだけ bad、履歴は null、ほかは good のまま。
+    // (c) i16 に小数（1.5）: そのタグだけ bad、保存行は null、ほかは good のまま。
     set_double(&server, "Frac", 1.5, Quality::Good);
     wait_current(
         &svc,
@@ -416,6 +521,10 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
         Ok(QualityView::Good),
         "ほかのタグは good のまま"
     );
+    // 画面側（現在値の品質）は上で見た。履歴は別の契約: bad の区間の保存行（集約前）は
+    // 値なし。bad を観測した後から、区間の中で変えた温度（26.5）の保存行までを見る
+    // （集約した `max` では、同じバケットの 3 に 1.5 が隠れる回帰を見逃す）。
+    let bad_since = now_ms();
     set_double(&server, "Temp", 26.5, Quality::Good);
     wait_current(
         &svc,
@@ -425,20 +534,7 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
         |v| v == Some(26.5),
     )
     .await;
-    wait_history(
-        &svc,
-        "温度の履歴に 26.5 が入る",
-        ids.temp,
-        |_, hi| hi == 26.5,
-    )
-    .await;
-    // bad の間（小数 1.5）の点は値を持たない（good の間の 3.0 の点は残りうるので、
-    // 1.5 が無いことを見る。系列は全区間の null 点を含むので、値の入った点だけ出す）。
-    let frac_values = recorded_values(&svc, ids.frac).await;
-    assert!(
-        frac_values.iter().all(|v| *v != 1.5),
-        "bad のタグの履歴に値が入っている: {frac_values:?}"
-    );
+    assert_interval_rows_are_null(&data_dir, &ids, ids.frac, bad_since, 26.5, "bad（小数）").await;
     // 戻すと good に戻る。
     set_double(&server, "Frac", 2.0, Quality::Good);
     wait_current(
@@ -450,7 +546,7 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
     )
     .await;
 
-    // (d) Uncertain（値つき）: stale、値を保たず、履歴は値なし。
+    // (d) Uncertain（値つき）: 現在値は stale（値は保持）、履歴の保存行は値なし。
     wait_current(
         &svc,
         "古いが good で 5",
@@ -465,24 +561,22 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
         "古いが stale になる",
         ids.aging,
         QualityView::Stale,
-        |_| true,
+        |v| v == Some(7.5),
     )
     .await;
-    // stale の周期が履歴に書き出された後で確かめる（同じグループの後の点が見えれば、
-    // それより前の周期は書き出し済み）。
+    // 履歴は別の契約: stale の区間の保存行（集約前）は値なし。stale を観測した後から、
+    // 区間の中で変えた温度（27.0）の保存行までを見る。
+    let stale_since = now_ms();
     set_double(&server, "Temp", 27.0, Quality::Good);
-    wait_history(
-        &svc,
-        "温度の履歴に 27.0 が入る",
-        ids.temp,
-        |_, hi| hi == 27.0,
+    assert_interval_rows_are_null(
+        &data_dir,
+        &ids,
+        ids.aging,
+        stale_since,
+        27.0,
+        "stale（古い）",
     )
     .await;
-    let aging_values = recorded_values(&svc, ids.aging).await;
-    assert!(
-        aging_values.iter().all(|v| *v != 7.5),
-        "stale の値が履歴に入っている: {aging_values:?}"
-    );
 
     // (e) サーバーを止める → bad。同じポートで立て直す → 自動で good。
     server.shutdown().await.expect("server stops");
