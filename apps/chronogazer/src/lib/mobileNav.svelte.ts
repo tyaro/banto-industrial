@@ -39,7 +39,18 @@ class MobileNavStore {
 	// 幅は `narrowViewport` が毎回 matchMedia を読むので、最初の描画から正しい幅で始まる）。
 	#drawer!: ShellDrawer;
 
+	// ☰ のフォーカスを控える `change` 用の MediaQueryList。`change` は MediaQueryList の**作られた
+	// 順**に配られ、配るたびにマイクロタスク（Svelte の flush）が走る。banto の `narrowViewport` の
+	// ものが先だと、その flush で ☰ が DOM から消えた後にこちらへ届き、控えられない。そのため
+	// 下の `$effect.root`（`narrowViewport.current` を読んで banto 側の MediaQueryList が作られる）
+	// より前に、コンストラクタの先頭で作っておく。
+	#narrowQuery: MediaQueryList | null;
+
 	constructor() {
+		this.#narrowQuery =
+			typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+				? window.matchMedia(NARROW_QUERY)
+				: null;
 		$effect.root(() => {
 			this.#drawer = createShellDrawer({ isDrawer: () => this.view.drawerMode });
 		});
@@ -103,15 +114,15 @@ class MobileNavStore {
 	 *
 	 * 幅の切り替えで、フォーカスのあった ☰ が消えることがある（#714）。消えるとフォーカスが
 	 * `<body>` に落ちるので、**DOM 更新前**に「☰ にフォーカスがあったか」を控え、更新後に
-	 * 見えている側の ☰ へ移す（☰ 以外にフォーカスがあるときは奪わない）。`matchMedia` の
-	 * `change` イベントのハンドラは Svelte の flush（マイクロタスク）より前に同期で走るので、
-	 * レイアウトの DOM 更新（☰ の差し替え）の前に控えられる（`$effect` で幅を見る形だと、別の根の
-	 * effect が DOM 更新より先に走る保証が無い）。状態を書かないので、effect の依存の罠
-	 * （2026-09-04 の `effect_update_depth_exceeded`）とは無縁。SSR・`matchMedia` 未実装では何もしない。
+	 * 見えている側の ☰ へ移す（☰ 以外にフォーカスがあるときは奪わない）。MediaQueryList は
+	 * コンストラクタの先頭で作ってある（`change` は作られた順に配られ、配るたびに Svelte の flush
+	 * が走るので、banto の `narrowViewport` のものより先に作っておくと DOM の更新前に控えられる）。
+	 * 状態を書かないので、effect の依存の罠（2026-09-04 の `effect_update_depth_exceeded`）とは
+	 * 無縁。SSR・`matchMedia` 未実装では何もしない。
 	 */
 	watchViewport(): () => void {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
-		const query = window.matchMedia(NARROW_QUERY);
+		const query = this.#narrowQuery;
+		if (!query) return () => {};
 		const onChange = (): void => {
 			const active = document.activeElement;
 			const hadToggleFocus = active instanceof HTMLElement && active.hasAttribute(NAV_TOGGLE_ATTR);
