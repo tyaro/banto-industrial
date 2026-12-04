@@ -1631,6 +1631,43 @@ pub struct RunningEngine {
     _instance_lock: Arc<InstanceGuard>,
 }
 
+/// 終了の停止タスクの本体（[`RunningEngine::shutdown`] が slot ごとに裏で走らせる）。
+///
+/// #1402 のオーナーのレビュー P2: slot の lock を **取り出しから残りの待ちの終わりまで
+/// 持ち続ける**。取り出し（`live.take()`）の後に lock を離すと、親が上限で先へ進んだ後に
+/// 終了をもう一度呼んだとき、次の呼び出しには `live` も残り（`leftover_writes`）も無いように
+/// 見えて、待たずにプールを閉じに進んでしまう。lock を持ち続ければ、次の終了の停止タスクは
+/// 前のタスクが終わる（残りを登録し終える）まで lock で待ち、その後に slot の残りを見て
+/// 自身の上限の範囲で待つ。lock の取得の待ちは親の上限の区間に含まれる（上限を超えれば
+/// 親は `listener_stop_abandoned` を立てて進む）。状態の表示（`server_admin::current_status`）は `try_lock`
+/// で待たず、適用は lock を待つだけなので、長く持っても止まらない。
+async fn stop_slot_until(
+    slot: Arc<ServerSlot>,
+    deadline: tokio::time::Instant,
+    label: &'static str,
+    which: &'static str,
+) {
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let mut state = slot.inner.lock().await;
+    let remaining = match state.live.take() {
+        Some(running) => running.stop_waiting_writes_for(left()).await.remaining(),
+        None => None,
+    };
+    // 残りは slot（`leftover_writes`）に保ったまま待つ。上限を過ぎても手放さないので、
+    // 終了をもう一度呼んでも次の呼び出しがまだ処理中の書き込みを参照でき、プールを
+    // 閉じる前に待てる。
+    if let Some(remaining) = remaining {
+        state.leftover_writes.add(remaining);
+    }
+    if !state.leftover_writes.wait(left()).await {
+        eprintln!(
+            "{label}: {which}の待ち受けを止めましたが、処理中の書き込みが{}件残ったまま終了へ進みます: {}",
+            state.leftover_writes.count(),
+            state.leftover_writes.audit_detail()["operations"]
+        );
+    }
+}
+
 impl RunningEngine {
     /// 各サービスのハンドル。
     pub fn services(&self) -> &EngineServices {
@@ -1717,28 +1754,7 @@ impl RunningEngine {
             let deadline = tokio::time::Instant::now() + cap;
             for (slot, which) in [(&self.server, "LAN"), (&self.loopback, "常時")] {
                 let slot = Arc::clone(slot);
-                stops.push(tokio::spawn(async move {
-                    let running = slot.inner.lock().await.live.take();
-                    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let remaining = match running {
-                        Some(running) => running.stop_waiting_writes_for(left()).await.remaining(),
-                        None => None,
-                    };
-                    // 残りは slot（`leftover_writes`）に保ったまま待つ。上限を過ぎても手放さ
-                    // ないので、終了をもう一度呼んでも次の呼び出しがまだ処理中の書き込みを
-                    // 参照でき、プールを閉じる前に待てる。
-                    let mut state = slot.inner.lock().await;
-                    if let Some(remaining) = remaining {
-                        state.leftover_writes.add(remaining);
-                    }
-                    if !state.leftover_writes.wait(left()).await {
-                        eprintln!(
-                            "{label}: {which}の待ち受けを止めましたが、処理中の書き込みが{}件残ったまま終了へ進みます: {}",
-                            state.leftover_writes.count(),
-                            state.leftover_writes.audit_detail()["operations"]
-                        );
-                    }
-                }));
+                stops.push(tokio::spawn(stop_slot_until(slot, deadline, label, which)));
             }
             let waited =
                 tokio::time::timeout(cap, futures_util::future::join_all(stops.iter_mut())).await;
@@ -3847,6 +3863,46 @@ mod tests {
         drop(held);
         assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
         assert_eq!(count().await, 0);
+    }
+
+    /// #1402 のオーナーのレビュー P2: 前の終了の停止タスクがまだ走っている（lock を持ち、
+    /// `live` は取り出し済み）うちに終了をもう一度呼んでも、「何も無い」として待たずに
+    /// プールを閉じに進まない。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_shutdown_waits_for_the_previous_stop_task_that_still_runs() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .expect("A");
+        let held = hold_lan_write(&engine).await;
+        let slot = engine.server_slot();
+
+        // 前の終了の停止タスク: 遠い締め切りで走り続ける（lock を持ち、live は取り出し済み）。
+        let previous = tokio::spawn(stop_slot_until(
+            Arc::clone(slot),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            "engine-test",
+            "LAN",
+        ));
+        // タスクが lock を取るまで待つ。
+        while slot.inner.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        // 2 回目の終了は、前のタスクの lock を自身の上限（予算の 4 分の 1）まで待ち、
+        // 引き継げなければ「待ち切れなかった」と報告して進む（何も無いとして素通りしない）。
+        let report = engine.shutdown(Duration::from_millis(800)).await;
+        assert!(
+            report.listener_stop_abandoned,
+            "前の停止タスクを待たずに進んだ"
+        );
+
+        // 握りを放せば前のタスクが終わり、次の終了は時間切れにならず残りも無い。
+        drop(held);
+        previous.await.expect("前の停止タスク");
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+        assert_eq!(slot.lock().await.leftover_writes.count(), 0);
     }
 
     /// ADR-0035 §7: 適用で起こした LAN の listener は、起動時の listener と同じ書き込みの
