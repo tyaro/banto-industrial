@@ -198,3 +198,8 @@ export function unknownIdsToReload(input: {
 export function shouldReloadOnResubscribe(prevActive: boolean | null, active: boolean): boolean {
 	return prevActive === false && active;
 }
+
+/** 再開時の読み直しがまだ成功していなければ（`stale`）、走っていない（`inFlight` でない）ときに再試行する。 */
+export function shouldRetryStaleReload(stale: boolean, inFlight: boolean): boolean {
+	return stale && !inFlight;
+}

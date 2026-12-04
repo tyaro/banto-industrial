@@ -21,6 +21,7 @@
 	import {
 		PANEL_WATCH_REFRESH_MS,
 		shouldReloadOnResubscribe,
+		shouldRetryStaleReload,
 		unknownIdsToReload
 	} from '#lib/watchPopOut.js';
 	import { createTagValueStream } from '#lib/banto/tagValueStream.svelte.js';
@@ -39,6 +40,8 @@
 	let tags = $state<Tag[]>([]);
 	let registryLoaded = $state(false);
 	let registryError = $state(false);
+	// 購読の再開で読み直しが要るのに、まだ成功していない間 true（名前・単位が古いかもしれない）。成功で下ろす。
+	let registryStale = $state(false);
 
 	let reloadSeq = 0;
 	async function reloadRegistry(): Promise<boolean> {
@@ -55,6 +58,7 @@
 			tags = nextTags;
 			registryLoaded = true;
 			registryError = false;
+			registryStale = false;
 			return true;
 		} catch {
 			// 前の一覧を残す（読めていなければ行は出ない）。
@@ -128,6 +132,7 @@
 			if (document.visibilityState !== 'hidden') {
 				watchStore.retryNow();
 				reloadForUnknownIds();
+				retryStaleReload();
 			}
 		}, PANEL_WATCH_REFRESH_MS);
 		return () => clearInterval(timer);
@@ -157,8 +162,20 @@
 		const active = subscribeIds.length > 0;
 		const prev = prevSubscribed;
 		prevSubscribed = active;
-		if (shouldReloadOnResubscribe(prev, active)) void reloadRegistry();
+		if (shouldReloadOnResubscribe(prev, active)) {
+			registryStale = true;
+			retryStaleReload();
+		}
 	});
+	// 再開時の読み直しが失敗したら、成功するまで周期のタイマーで再試行する（二重に走らせない）。
+	let staleReloading = false;
+	function retryStaleReload(): void {
+		if (!shouldRetryStaleReload(registryStale, staleReloading)) return;
+		staleReloading = true;
+		void reloadRegistry().finally(() => {
+			staleReloading = false;
+		});
+	}
 	const rows = $derived.by((): WatchRowView[] =>
 		buildWatchRowViews({
 			ids: watchIds,
@@ -178,6 +195,11 @@
 			タグの一覧を読み込めませんでした。しばらくしてからこの窓を開き直してください。
 		</p>
 	{:else}
+		{#if registryStale}
+			<p class="note" role="status" data-testid="watch-window-registry-stale">
+				タグの情報を読み直せていません。名前・単位が古いことがあります。
+			</p>
+		{/if}
 		<WatchPanel
 			{rows}
 			status={stream.status}

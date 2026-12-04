@@ -10,6 +10,7 @@ import {
 	panelWindowTitle,
 	popOutStorageKey,
 	shouldReloadOnResubscribe,
+	shouldRetryStaleReload,
 	unknownIdsToReload
 } from './watchPopOut';
 
@@ -195,5 +196,16 @@ describe('購読の再開でタグ一覧を読み直すか', () => {
 		expect(shouldReloadOnResubscribe(true, true)).toBe(false);
 		expect(shouldReloadOnResubscribe(true, false)).toBe(false);
 		expect(shouldReloadOnResubscribe(false, false)).toBe(false);
+	});
+});
+
+describe('再開時の読み直しの再試行', () => {
+	it('未成功で走っていなければ再試行する', () => {
+		expect(shouldRetryStaleReload(true, false)).toBe(true);
+	});
+	it('成功済み・走っている最中は再試行しない', () => {
+		expect(shouldRetryStaleReload(false, false)).toBe(false);
+		expect(shouldRetryStaleReload(true, true)).toBe(false);
+		expect(shouldRetryStaleReload(false, true)).toBe(false);
 	});
 });

@@ -1,7 +1,7 @@
 /**
  * #1281 PR2: 見張りの窓を OS の別ウィンドウへ出す画面の受け入れテスト（ブラウザ版）。
  *
- * Tauri のシェルは動かさない（実機の確認は別）。ブラウザで確かめられるのは次の 6 つ:
+ * Tauri のシェルは動かさない（実機の確認は別）。ブラウザで確かめられるのは次の 7 つ:
  * 1. `/tags` では別ウィンドウへ出す ⧉ のボタンが出ない（`onPopOut` は Tauri のときだけ渡す）。
  * 2. `/panel/watch` を未ログインで開くと、ログイン画面へ遷移せず「メインの窓でログイン」の案内だけが出る。
  * 3. `/panel/log` のような知らない id は「この窓は使えません」だけ（ログイン済みでも）。
@@ -11,6 +11,8 @@
  *    答えて務める（banto の受け渡しの形 `{ banto: 'panel-session', v: 1, ... }`）。
  * 5. 開いた窓がセッションを手放すと「ログインが必要」になって見張りの行を残さず、また渡すと戻る。
  * 6. 切符の無い `/panel/watch` は、同じブラウザがログイン済みでも「ログインが必要」（web storage を読まない）。
+ *
+ * 7. 見張りが空の間に変わったタグの名前は、再開時の読み直しが 1 回失敗しても、注記を出したまま次の周期で追いつく。
  *
  * 最初と最後に保存した見張りの一覧を消す（後の spec のため）。
  */
@@ -216,6 +218,72 @@ test.describe.serial('banto-hub 見張りの別ウィンドウ (#1281 PR2)', () 
 		} finally {
 			// 同じ context のメインの窓が読み込むと loopback の掃除で失効させるので、残さない。
 			await panel.evaluate((key) => window.localStorage.removeItem(key), TOKEN_STORAGE_KEY);
+			await panel.close();
+		}
+	});
+
+	test('7. 空の間のタグの変更は、再開時の読み直しが失敗しても注記つきで次の周期に追いつく', async () => {
+		const token = authedHeaders.Authorization.replace(/^Bearer /, '');
+		await clearWatch();
+		await page.goto('/tags');
+		await actAsOpener(token);
+		const panel = await page.context().newPage();
+		try {
+			await panel.goto(`/panel/watch#panel-session=${TICKET}`);
+			await expect(panel.getByTestId('watch-window')).toBeVisible();
+			await expect(panel.getByTestId('watch-row')).toHaveCount(0);
+
+			// 空の間にタグの名前を変える（窓は購読が止まっていて config_changed を取り逃す）。
+			const current = await page.request.get(`/api/tags/${tagId}`, { headers: authedHeaders });
+			expect(current.ok()).toBe(true);
+			const revision = ((await current.json()) as { revision: number }).revision;
+			const renamed = `${TAG_A}-renamed`;
+			const put = await page.request.put(`/api/tags/${tagId}`, {
+				headers: authedHeaders,
+				data: {
+					name: renamed,
+					collectionGroupId: groupId,
+					address: '40001',
+					dataType: 'i16',
+					decimals: 0,
+					unit: null,
+					enabled: true,
+					writable: false,
+					tagKind: 'plc',
+					expectedRevision: revision
+				}
+			});
+			expect(put.ok(), await put.text()).toBe(true);
+
+			// タグ一覧の GET を 1 回だけ失敗させてから、同じタグを見張りに足す。
+			let failed = 0;
+			await panel.route(
+				(url) => url.pathname === '/api/tags',
+				async (route) => {
+					if (route.request().method() === 'GET' && failed === 0) {
+						failed += 1;
+						await route.fulfill({ status: 500, body: 'boom' });
+					} else {
+						await route.continue();
+					}
+				}
+			);
+			const saved = await page.request.put(WATCH_SETTING, {
+				headers: authedHeaders,
+				data: { value: JSON.stringify({ schema: 1, tags: [tagId], applied: [] }) }
+			});
+			expect(saved.ok(), await saved.text()).toBe(true);
+
+			// 窓を閉じずに、古い名前のまま注記が出る → 次の周期の再試行で新しい名前に戻り、注記が消える。
+			await expect(panel.getByTestId('watch-window-registry-stale')).toBeVisible({
+				timeout: 20_000
+			});
+			await expect(panel.getByTestId('watch-row').first()).toContainText(renamed, {
+				timeout: 20_000
+			});
+			await expect(panel.getByTestId('watch-window-registry-stale')).toHaveCount(0);
+			expect(failed).toBe(1);
+		} finally {
 			await panel.close();
 		}
 	});
