@@ -20,7 +20,7 @@ export const POP_OUT_PANEL_IDS: readonly string[] = ['watch'];
 /** 見張りの窓の題名（dock のタブ・窓のタイトル・`<title>` で同じ文字にする）。 */
 export const WATCH_PANEL_TITLE = '見張り';
 
-/** 別窓に出せるパネルか。 */
+/** 別窓に出せるパネルか。dock の ⧉ はパネルごとに出し分けられないので、他のパネルはトーストだけ（回り道、tyaro/banto#1127 に提案）。 */
 export function canPopOutPanel(id: string): boolean {
 	return POP_OUT_PANEL_IDS.includes(id);
 }
