@@ -34,6 +34,42 @@ async fn connect(endpoint: &str) -> Box<dyn Session> {
         .expect("connects")
 }
 
+/// A connection in subscribe mode with a short publishing interval.
+async fn connect_subscribed(endpoint: &str) -> Box<dyn Session> {
+    let settings = banto_driver_api::Settings::from_pairs([
+        ("endpointUrl", endpoint),
+        ("readMode", "subscribe"),
+        ("publishingIntervalMs", "100"),
+        ("samplingIntervalMs", "50"),
+    ])
+    .unwrap();
+    OpcUaDriver
+        .connect(&settings, cx())
+        .await
+        .expect("connects")
+}
+
+/// `read_batch_detailed` until every item is `Ok` (the first notification
+/// may not have arrived yet), within 5 s.
+async fn detailed_until_good(
+    s: &mut Box<dyn Session>,
+    specs: &[TagSpec],
+) -> Vec<banto_driver_api::Reading> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = s.read_batch_detailed(specs).await.expect("read");
+        if got.iter().all(|r| r.is_ok()) {
+            return got.into_iter().map(Result::unwrap).collect();
+        }
+        assert!(std::time::Instant::now() < deadline, "not Good: {got:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn values(readings: &[banto_driver_api::Reading]) -> Vec<Value> {
+    readings.iter().map(|r| r.value.clone()).collect()
+}
+
 fn sampled_ms() -> i64 {
     sampled_at()
         .duration_since(std::time::UNIX_EPOCH)
@@ -343,9 +379,158 @@ async fn a_stopped_server_is_fatal_and_a_new_connect_recovers() {
 async fn invalid_settings_are_fatal_invalid_config_without_io() {
     let s = banto_driver_api::Settings::from_pairs([
         ("endpointUrl", "opc.tcp://127.0.0.1:1/"),
-        ("readMode", "subscribe"),
+        ("readMode", "poll"),
     ])
     .unwrap();
     let r = OpcUaDriver.connect(&s, cx()).await;
     assert!(matches!(r, Err(FatalError::InvalidConfig(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_gives_good_values_and_follows_a_change() {
+    let server = TestServer::start(LOCALHOST, 0).await;
+    let mut s = connect_subscribed(&server.endpoint()).await;
+    let specs = [
+        spec(&tag("Count"), DataType::I16),
+        spec(&tag("Ratio"), DataType::F64),
+    ];
+    // Before the first notification a node may be Bad (waiting); then Good.
+    let got = detailed_until_good(&mut s, &specs).await;
+    assert_eq!(values(&got), vec![Value::F64(-2.0), Value::F64(0.1)]);
+    assert!(got.iter().all(|r| r.quality == ReadQuality::Good));
+    server.set_double("Ratio", 2.5, Quality::Good);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = detailed_until_good(&mut s, &specs).await;
+        if got[1].value == Value::F64(2.5) {
+            assert_eq!(got[0].value, Value::F64(-2.0));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no change: {got:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    s.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_keeps_each_calls_order_across_different_specs() {
+    let server = TestServer::start(LOCALHOST, 0).await;
+    let mut s = connect_subscribed(&server.endpoint()).await;
+    let count = || spec(&tag("Count"), DataType::I16);
+    let ratio = || spec(&tag("Ratio"), DataType::F64);
+    let big = || spec(&tag("Big"), DataType::U32);
+    let wide = || spec(&tag("Wide"), DataType::I64);
+    let (c, r, b, w) = (
+        Value::F64(-2.0),
+        Value::F64(0.1),
+        Value::F64(4e9),
+        Value::F64(-5.0),
+    );
+    // A, then B (overlapping, other order), A again, then all four reversed.
+    // The same node twice in one call (Ratio as F64 and F32) is fine too.
+    let a = [count(), ratio()];
+    assert_eq!(
+        values(&detailed_until_good(&mut s, &a).await),
+        vec![c.clone(), r.clone()]
+    );
+    let bs = [big(), count(), wide()];
+    assert_eq!(
+        values(&detailed_until_good(&mut s, &bs).await),
+        vec![b.clone(), c.clone(), w.clone()]
+    );
+    assert_eq!(
+        values(&detailed_until_good(&mut s, &a).await),
+        vec![c.clone(), r.clone()]
+    );
+    let all = [
+        wide(),
+        ratio(),
+        count(),
+        big(),
+        spec(&tag("Ratio"), DataType::F32),
+    ];
+    assert_eq!(
+        values(&detailed_until_good(&mut s, &all).await),
+        vec![w, r.clone(), c, b, Value::F64(f64::from(0.1_f32))]
+    );
+    s.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_a_missing_node_is_bad_on_its_own() {
+    let server = TestServer::start(LOCALHOST, 0).await;
+    let mut s = connect_subscribed(&server.endpoint()).await;
+    let specs = [
+        spec(&tag("Count"), DataType::I16),
+        spec(&tag("Missing"), DataType::F64),
+        spec(&tag("Name"), DataType::F64),
+        spec(&tag("Ratio"), DataType::F64),
+    ];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let got = loop {
+        let got = s.read_batch_detailed(&specs).await.expect("read");
+        if got[0].is_ok() && got[3].is_ok() {
+            break got;
+        }
+        assert!(std::time::Instant::now() < deadline, "not Good: {got:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(got[0].as_ref().unwrap().value, Value::F64(-2.0));
+    assert!(matches!(&got[1], Err(ItemError::Device(_))), "{:?}", got[1]);
+    // A String node is that tag's own error, never coerced.
+    assert!(got[2].is_err(), "{:?}", got[2]);
+    assert_eq!(got[3].as_ref().unwrap().value, Value::F64(0.1));
+    s.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_plain_read_batch_is_still_one_read() {
+    let server = TestServer::start(LOCALHOST, 0).await;
+    let mut s = connect_subscribed(&server.endpoint()).await;
+    // Right after connecting, with nothing monitored: a fresh value at once,
+    // for the probe node too.
+    let (text, kind) = OpcUaDriver.probe().unwrap();
+    let probe = TagSpec::new(OpcUaDriver.parse_address(&text, &kind).unwrap(), kind);
+    let specs = [spec(&tag("Count"), DataType::I16), probe];
+    let got = s.read_batch(&specs).await.expect("read");
+    assert_eq!(got, vec![Ok(Value::F64(-2.0)), Ok(Value::F64(0.0))]);
+    server.set_double("Ratio", 9.5, Quality::Good);
+    let got = s
+        .read_batch(&[spec(&tag("Ratio"), DataType::F64)])
+        .await
+        .expect("read");
+    assert_eq!(got, vec![Ok(Value::F64(9.5))]);
+    s.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_a_stopped_server_is_fatal() {
+    let server = TestServer::start(LOCALHOST, 0).await;
+    let mut s = connect_subscribed(&server.endpoint()).await;
+    let specs = [spec(&tag("Count"), DataType::I16)];
+    detailed_until_good(&mut s, &specs).await;
+    server.stop().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let r = tokio::time::timeout(Duration::from_secs(10), s.read_batch_detailed(&specs))
+            .await
+            .expect("bounded");
+        match r {
+            Err(FatalError::Io(_) | FatalError::Timeout) => break,
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => {
+                assert!(std::time::Instant::now() < deadline, "stays Ok");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    // A new node (a new `monitor`) on the dead session is fatal as well.
+    let r = s
+        .read_batch_detailed(&[spec(&tag("Ratio"), DataType::F64)])
+        .await;
+    assert!(r.is_err(), "{r:?}");
 }

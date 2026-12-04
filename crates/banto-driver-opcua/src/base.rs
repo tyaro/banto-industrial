@@ -25,9 +25,14 @@ use crate::PROTOCOL;
 pub mod keys {
     /// The endpoint URL, `opc.tcp://host:port/path`. Required.
     pub const ENDPOINT_URL: &str = "endpointUrl";
-    /// How to read: `read` (cyclic Read). `subscribe` (design §3.7) is not
-    /// supported yet and is refused by `validate_config`.
+    /// How to read: `read` (cyclic Read) or `subscribe` (design §3.7).
     pub const READ_MODE: &str = "readMode";
+    /// The subscription's publishing interval, in milliseconds (only used
+    /// when `readMode` is `subscribe`).
+    pub const PUBLISHING_INTERVAL_MS: &str = "publishingIntervalMs";
+    /// The monitored items' sampling interval, in milliseconds (only used
+    /// when `readMode` is `subscribe`).
+    pub const SAMPLING_INTERVAL_MS: &str = "samplingIntervalMs";
     /// The keep-alive Read's interval, in milliseconds.
     pub const KEEP_ALIVE_INTERVAL_MS: &str = "keepAliveIntervalMs";
     /// How many keep-alives in a row may fail before the component closes
@@ -35,10 +40,20 @@ pub mod keys {
     pub const MAX_FAILED_KEEP_ALIVE_COUNT: &str = "maxFailedKeepAliveCount";
 }
 
-/// `readMode`'s only accepted value.
+/// `readMode`'s default: one Read per collection cycle.
 pub(crate) const READ_MODE_READ: &str = "read";
-/// `readMode`'s value for subscriptions (design §3.7), refused for now.
+/// `readMode`'s value for subscriptions (design §3.7).
 pub(crate) const READ_MODE_SUBSCRIBE: &str = "subscribe";
+
+/// `SubscriptionSettings::default()`'s publishing interval (1 s). A test
+/// pins the two together.
+pub(crate) const DEFAULT_PUBLISHING_INTERVAL_MS: u32 = 1_000;
+/// `SubscriptionSettings::default()`'s sampling interval (500 ms).
+pub(crate) const DEFAULT_SAMPLING_INTERVAL_MS: u32 = 500;
+/// The publishing interval's range (the component refuses 0).
+const PUBLISHING_INTERVAL_MS_RANGE: (u32, u32) = (50, 60_000);
+/// The sampling interval's range (0 = the server's fastest rate).
+const SAMPLING_INTERVAL_MS_RANGE: (u32, u32) = (0, 60_000);
 
 /// `ClientConfig::new`'s `keep_alive_interval` (5 s). A test pins the two
 /// together.
@@ -86,6 +101,10 @@ pub(crate) struct ClientSettings {
     pub(crate) endpoint_url: String,
     pub(crate) keep_alive_interval: Duration,
     pub(crate) max_failed_keep_alive_count: NonZeroU64,
+    /// `readMode` is `subscribe`.
+    pub(crate) subscribe: bool,
+    pub(crate) publishing_interval: Duration,
+    pub(crate) sampling_interval: Duration,
 }
 
 impl ClientSettings {
@@ -107,17 +126,31 @@ impl ClientSettings {
                 url.to_owned()
             }
         };
-        match settings.get(keys::READ_MODE).map(str::trim) {
-            None | Some(READ_MODE_READ) => {}
-            Some(READ_MODE_SUBSCRIBE) => errors.push(FieldError::new(
-                keys::READ_MODE,
-                "購読（subscribe）にはまだ対応していません。read（周期 Read）を指定してください",
-            )),
-            Some(_) => errors.push(FieldError::new(
-                keys::READ_MODE,
-                "readMode は read を指定してください",
-            )),
-        }
+        let subscribe = match settings.get(keys::READ_MODE).map(str::trim) {
+            None | Some(READ_MODE_READ) => false,
+            Some(READ_MODE_SUBSCRIBE) => true,
+            Some(_) => {
+                errors.push(FieldError::new(
+                    keys::READ_MODE,
+                    "readMode は read か subscribe を指定してください",
+                ));
+                false
+            }
+        };
+        let publishing = int(
+            settings,
+            keys::PUBLISHING_INTERVAL_MS,
+            DEFAULT_PUBLISHING_INTERVAL_MS,
+            PUBLISHING_INTERVAL_MS_RANGE,
+            &mut errors,
+        );
+        let sampling = int(
+            settings,
+            keys::SAMPLING_INTERVAL_MS,
+            DEFAULT_SAMPLING_INTERVAL_MS,
+            SAMPLING_INTERVAL_MS_RANGE,
+            &mut errors,
+        );
         let keep_alive = int(
             settings,
             keys::KEEP_ALIVE_INTERVAL_MS,
@@ -140,6 +173,9 @@ impl ClientSettings {
             keep_alive_interval: Duration::from_millis(u64::from(keep_alive)),
             max_failed_keep_alive_count: NonZeroU64::new(u64::from(failures))
                 .expect("the range starts at 1"),
+            subscribe,
+            publishing_interval: Duration::from_millis(u64::from(publishing)),
+            sampling_interval: Duration::from_millis(u64::from(sampling)),
         })
     }
 }
@@ -242,7 +278,7 @@ impl DriverBase for OpcUaDriver {
         descriptor()
     }
 
-    /// `endpointUrl` is required; `readMode` (only `read`) and the two
+    /// `endpointUrl` is required; `readMode` (`read` or `subscribe`) and the two
     /// keep-alive settings are checked when present. Unknown keys are not an
     /// error.
     fn validate_config(&self, settings: &Settings) -> Vec<FieldError> {
@@ -299,6 +335,8 @@ impl DriverBase for OpcUaDriver {
     fn settings_schema(&self) -> SettingsSchema {
         let (ka_min, ka_max) = KEEP_ALIVE_INTERVAL_MS_RANGE;
         let (fail_min, fail_max) = MAX_FAILED_KEEP_ALIVE_COUNT_RANGE;
+        let (pub_min, pub_max) = PUBLISHING_INTERVAL_MS_RANGE;
+        let (samp_min, samp_max) = SAMPLING_INTERVAL_MS_RANGE;
         SettingsSchema::new(vec![
             SettingField::new(keys::ENDPOINT_URL, "エンドポイント URL", FieldKind::text())
                 .required()
@@ -308,10 +346,15 @@ impl DriverBase for OpcUaDriver {
             SettingField::new(
                 keys::READ_MODE,
                 "読み方",
-                FieldKind::choice(vec![ChoiceOption::new(READ_MODE_READ, "周期 Read")]),
+                FieldKind::choice(vec![
+                    ChoiceOption::new(READ_MODE_READ, "周期 Read"),
+                    ChoiceOption::new(READ_MODE_SUBSCRIBE, "購読"),
+                ]),
             )
             .default(READ_MODE_READ)
-            .help("収集の周期ごとに Read します。購読（subscribe）は後で足します。"),
+            .help(
+                "周期 Read は、収集の周期ごとにサーバーへ読みに行きます。購読は、値が変わったときだけサーバーから届くので相手の負荷が小さく、Hub の OPC UA につなぐときは購読を勧めます。どちらでも記録は収集の周期のままで、周期の間に変わっても記録するのは周期の時点の最後の値です。購読できる本数には相手のサーバーの上限があり（Hub の OPC UA は 1 つの接続で 1000 本まで）、超えた分はそのタグだけ Bad（BadTooManyMonitoredItems）になります。超えるなら接続を分けてください。購読では、最初の値が届くまで（publish の間隔ほど）そのタグは Bad です。",
+            ),
             SettingField::new(
                 keys::KEEP_ALIVE_INTERVAL_MS,
                 "keep-alive の間隔（ミリ秒）",
@@ -327,6 +370,22 @@ impl DriverBase for OpcUaDriver {
             )
             .default(i64::from(DEFAULT_MAX_FAILED_KEEP_ALIVE_COUNT))
             .help("keep-alive が続けてこの回数失敗したら、接続を切って張り直します。")
+            .advanced(),
+            SettingField::new(
+                keys::PUBLISHING_INTERVAL_MS,
+                "購読の publish の間隔（ミリ秒）",
+                FieldKind::integer(i64::from(pub_min), i64::from(pub_max)),
+            )
+            .default(i64::from(DEFAULT_PUBLISHING_INTERVAL_MS))
+            .help("サーバーが変化をまとめて送る間隔。readMode が subscribe のときだけ使います。")
+            .advanced(),
+            SettingField::new(
+                keys::SAMPLING_INTERVAL_MS,
+                "購読の採取の間隔（ミリ秒）",
+                FieldKind::integer(i64::from(samp_min), i64::from(samp_max)),
+            )
+            .default(i64::from(DEFAULT_SAMPLING_INTERVAL_MS))
+            .help("サーバーが各タグの値を採取する間隔（0 はサーバーの最速）。readMode が subscribe のときだけ使います。")
             .advanced(),
         ])
     }
@@ -371,6 +430,15 @@ mod tests {
         assert_eq!(
             config.max_failed_keep_alive_count.get(),
             u64::from(DEFAULT_MAX_FAILED_KEEP_ALIVE_COUNT)
+        );
+        let sub = banto_opcua_client::SubscriptionSettings::default();
+        assert_eq!(
+            sub.publishing_interval,
+            Duration::from_millis(u64::from(DEFAULT_PUBLISHING_INTERVAL_MS))
+        );
+        assert_eq!(
+            sub.sampling_interval,
+            Duration::from_millis(u64::from(DEFAULT_SAMPLING_INTERVAL_MS))
         );
     }
 
@@ -425,25 +493,56 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_is_refused_as_not_supported_yet() {
+    fn subscribe_is_accepted_and_other_modes_are_refused() {
         let s = settings(&[
             (keys::ENDPOINT_URL, "opc.tcp://127.0.0.1:4840/"),
             (keys::READ_MODE, "subscribe"),
         ]);
-        let errors = OpcUaDriver.validate_config(&s);
-        assert_eq!(keys_of(&errors), vec![keys::READ_MODE]);
-        assert!(
-            errors[0].message.contains("まだ対応していません"),
-            "{errors:?}"
-        );
+        assert_eq!(OpcUaDriver.validate_config(&s), vec![]);
+        let parsed = ClientSettings::from_settings(&s).unwrap();
+        assert!(parsed.subscribe);
+        assert_eq!(parsed.publishing_interval, Duration::from_secs(1));
+        assert_eq!(parsed.sampling_interval, Duration::from_millis(500));
+        let s = settings(&[(keys::ENDPOINT_URL, "opc.tcp://127.0.0.1:4840/")]);
+        assert!(!ClientSettings::from_settings(&s).unwrap().subscribe);
         let s = settings(&[
             (keys::ENDPOINT_URL, "opc.tcp://127.0.0.1:4840/"),
             (keys::READ_MODE, "poll"),
         ]);
-        assert_eq!(
-            keys_of(&OpcUaDriver.validate_config(&s)),
-            vec![keys::READ_MODE]
+        let errors = OpcUaDriver.validate_config(&s);
+        assert_eq!(keys_of(&errors), vec![keys::READ_MODE]);
+        assert!(
+            errors[0].message.contains("read か subscribe"),
+            "{errors:?}"
         );
+    }
+
+    #[test]
+    fn subscription_intervals_are_range_checked() {
+        for (key, bad) in [
+            (keys::PUBLISHING_INTERVAL_MS, "0"),
+            (keys::PUBLISHING_INTERVAL_MS, "49"),
+            (keys::PUBLISHING_INTERVAL_MS, "60001"),
+            (keys::PUBLISHING_INTERVAL_MS, "1s"),
+            (keys::SAMPLING_INTERVAL_MS, "60001"),
+            (keys::SAMPLING_INTERVAL_MS, "-1"),
+        ] {
+            let s = settings(&[(keys::ENDPOINT_URL, "opc.tcp://h:4840/"), (key, bad)]);
+            assert_eq!(
+                keys_of(&OpcUaDriver.validate_config(&s)),
+                vec![key],
+                "{key}={bad}"
+            );
+        }
+        let s = settings(&[
+            (keys::ENDPOINT_URL, "opc.tcp://h:4840/"),
+            (keys::READ_MODE, "subscribe"),
+            (keys::PUBLISHING_INTERVAL_MS, "50"),
+            (keys::SAMPLING_INTERVAL_MS, "0"),
+        ]);
+        let parsed = ClientSettings::from_settings(&s).unwrap();
+        assert_eq!(parsed.publishing_interval, Duration::from_millis(50));
+        assert_eq!(parsed.sampling_interval, Duration::ZERO);
     }
 
     #[test]
@@ -476,7 +575,9 @@ mod tests {
                 keys::ENDPOINT_URL,
                 keys::READ_MODE,
                 keys::KEEP_ALIVE_INTERVAL_MS,
-                keys::MAX_FAILED_KEEP_ALIVE_COUNT
+                keys::MAX_FAILED_KEEP_ALIVE_COUNT,
+                keys::PUBLISHING_INTERVAL_MS,
+                keys::SAMPLING_INTERVAL_MS
             ]
         );
         assert!(schema.field(keys::ENDPOINT_URL).unwrap().required);
@@ -487,6 +588,14 @@ mod tests {
         assert_eq!(
             schema.field(keys::KEEP_ALIVE_INTERVAL_MS).unwrap().default,
             Some(SettingValue::Integer(5_000))
+        );
+        assert_eq!(
+            schema.field(keys::PUBLISHING_INTERVAL_MS).unwrap().default,
+            Some(SettingValue::Integer(1_000))
+        );
+        assert_eq!(
+            schema.field(keys::SAMPLING_INTERVAL_MS).unwrap().default,
+            Some(SettingValue::Integer(500))
         );
         assert!(OpcUaDriver.secret_keys().is_empty());
     }

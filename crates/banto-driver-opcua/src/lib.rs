@@ -19,7 +19,8 @@
 //! ## Decisions (design §3, §7)
 //!
 //! - **Settings** ([`keys`]): `endpointUrl` (required, `opc.tcp://`),
-//!   `readMode` (`read` only; `subscribe` is refused as "not supported yet"),
+//!   `readMode` (`read`, or `subscribe` with `publishingIntervalMs` /
+//!   `samplingIntervalMs`; see `session.rs`'s "Subscriptions"),
 //!   `keepAliveIntervalMs` / `maxFailedKeepAliveCount` (the component's
 //!   defaults, 5000 ms and 3; ADR-0005 wants them always set to find a
 //!   silent loss). The two timeouts come from the host's
@@ -50,6 +51,11 @@
 //!   quality: Good items and their order are the same, and an Uncertain item
 //!   with a value is `Ok(Reading)` in the detailed read but that tag's
 //!   `ItemError::Device` (its StatusCode) in the plain one.
+//! - **Subscriptions** (`readMode = subscribe`, design §3.7): the collection
+//!   read returns the subscription's latest values; the session monitors the
+//!   union of every node any collection group asked for (never shrunk until
+//!   a reconnect), and the plain `read_batch` (read-now, connection test,
+//!   probe) stays one Read. Details in `session.rs`.
 //! - **Writes** (`session.rs`, #678): the value is sent as the tag's type (a
 //!   node of another type answers `BadTypeMismatch`, that tag's
 //!   `ItemError::Device`), and the component's per-node outcomes - also of a
