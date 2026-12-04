@@ -1392,7 +1392,28 @@ pub struct TagPayload {
 pub const TAG_THRESHOLDS_MOVED_MESSAGE: &str =
     "しきい値はタグの定義ではなく、記録計のしきい値の設定で保存します（/api/tag-thresholds/{tagId}）";
 
+/// [`TagPayload::reject_string_type`] の案内（画面・MCP の応答にそのまま出る）。
+/// 設計 `docs/chronogazer/opcua-client-design.md` §3.4: 記録は数値の時系列で、
+/// トレンド・統計・帳票は数値を前提にする。
+pub const TAG_STRING_TYPE_REJECTED_MESSAGE: &str = "文字列の記録項目は登録できません。記録は数値の時系列で、トレンド・統計・帳票は数値を前提にしています（数値か bit の型を選んでください）";
+
 impl TagPayload {
+    /// OPC UA の導入（設計 §3.4）で string の NodeId も指せるようになったが、
+    /// 記録項目には文字列を持たせない。`string_length` を渡さないため banto-tags の
+    /// 検証でも落ちるが、理由が分からないので先に理由つきで断る。
+    /// [`Self::reject_thresholds`] と同じ入口（REST・MCP・Tauri）で呼ぶ。
+    pub fn reject_string_type(&self) -> Result<(), BantoError> {
+        if self.data_type == banto_tags::STRING_DATA_TYPE {
+            return Err(BantoError::Validation {
+                field_errors: vec![FieldError {
+                    field: "dataType".to_string(),
+                    message: TAG_STRING_TYPE_REJECTED_MESSAGE.to_string(),
+                }],
+            });
+        }
+        Ok(())
+    }
+
     /// #532: しきい値を値付きで送ってきたら断る（黙って捨てると、送った側は
     /// 設定できたと思い込む）。REST・Tauri のタグの作成・更新の最初に呼ぶ。
     pub fn reject_thresholds(&self) -> Result<(), BantoError> {
@@ -1427,9 +1448,8 @@ impl From<TagPayload> for TagInput {
             data_type: payload.data_type,
             // 文字列タグ（"string"）は本 PR のスコープ外（この payload の
             // doc comment参照） - chronogazer は常に非文字列タグとして
-            // 列の既定値を渡す。`data_type == "string"` を誰かが直接送って
-            // きた場合は banto-tags 側の検証（string_length 必須）が人間
-            // 可読なエラーで弾く。
+            // 列の既定値を渡す。`data_type == "string"` は入口で
+            // `reject_string_type` が理由つきで断る（banto-tags の検証は保険）。
             string_length: None,
             string_encoding: "utf8".to_string(),
             raw_lo: payload.raw_lo,
@@ -5869,6 +5889,62 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    /// 設計 `opcua-client-design.md` §3.4: 文字列の記録項目は理由つきで断る。
+    /// `dataType: "string"` の作成・更新は 422（`field_errors` は `dataType`、案内は
+    /// [`TAG_STRING_TYPE_REJECTED_MESSAGE`]）で、タグは作られない。
+    ///
+    /// 反証: `TagPayload::reject_string_type` を常に `Ok(())` にすると、案内が
+    /// banto-tags の「string_length 必須」に変わって文言の確認が落ちる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tag_routes_refuse_a_string_tag_with_a_reason() {
+        let (router, _admin, editor, _viewer) = router_with_role_tokens().await;
+        let send = |request: HttpRequest<Body>| {
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                (status, body_json(response).await)
+            }
+        };
+        let (_, conn) = send(post_json_auth(
+            "/api/plc-connections",
+            &editor,
+            plc_connection_payload("p"),
+        ))
+        .await;
+        let (_, group) = send(post_json_auth(
+            "/api/collection-groups",
+            &editor,
+            json!({"name": "g", "plcConnectionId": conn["id"], "periodMs": 1000, "enabled": true}),
+        ))
+        .await;
+        let body = |data_type: &str| {
+            json!({
+                "name": "t", "collectionGroupId": group["id"], "address": "40001",
+                "dataType": data_type, "decimals": 0, "enabled": true
+            })
+        };
+        let (status, err) = send(post_json_auth("/api/tags", &editor, body("string"))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert_eq!(err["field_errors"][0]["field"], "dataType", "{err}");
+        assert_eq!(
+            err["field_errors"][0]["message"], TAG_STRING_TYPE_REJECTED_MESSAGE,
+            "{err}"
+        );
+        let (_, list) = send(get_auth("/api/tags", &editor)).await;
+        assert!(list.as_array().unwrap().is_empty(), "{list}");
+
+        // 更新で string に変えるのも断られ、タグは i16 のまま。
+        let (status, created) = send(post_json_auth("/api/tags", &editor, body("i16"))).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let path = format!("/api/tags/{}", created["id"]);
+        let (status, err) = send(put_json_auth(&path, &editor, body("string"))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert_eq!(err["field_errors"][0]["field"], "dataType", "{err}");
+        let (_, reread) = send(get_auth(&path, &editor)).await;
+        assert_eq!(reread["dataType"], "i16", "{reread}");
     }
 
     /// **作成で送らない = `false`**（既存クライアントの挙動は #413 の前と同じ）。
