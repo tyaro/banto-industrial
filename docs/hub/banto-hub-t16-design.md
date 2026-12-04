@@ -30,6 +30,7 @@ invoke・実`ShellDesktopControl`・自動起動 UAC）実装済み（下記 §3
 同日（#392 A2 レビュー）: 「アプリを終了」の同意から終了の確定までを、収集の開始（REST・MCP）と `CollectionController` の「終了の受付」の印で直列化した（印が立った後の開始は 409 で断る。docs/plan.md §5 #392）。
 同日（#586、実装済み・Windows 実機の OS 終了は未確認）: `RunEvent::Exit`（OS のサインアウト・シャットダウンを含む）でも `RunningHub::shutdown` を通すようにした（§4.1・§4.3 の #586 追記）。
 2026-10-16（#626 PR-B）: §5「LocalSystem 作成 profile の ACL」の`grant-profile-acl`を、保護された DACL に書き直す作り直しに合わせて更新した。
+2026-12-04（#1281 PR1、実装済み・Tauri の実機は未確認）: 見張りの窓を OS の別ウィンドウへ出すパネルの窓の plugin（banto-tauri-panel）をシェルに足した（§3 切替ウィザード実装メモの後の追記）。
 最終検証日(コード照合): 2026-08-11
 最終検証日(Windows 実機): 2026-09-01（切替ウィザード UI の全経路 - Desktop→Service/Service→Desktop・自動起動 UAC・UAC キャンセル。2026-08-31 は Desktop→Service
 経路、下記 §3 切替ウィザード実機検証メモ）。T16-2 シェル第一・第二スライス
@@ -331,6 +332,11 @@ banto-hub-core --lib`（305 passed, 4 ignored）/ 影響する結合テスト
 >
 > 検証: コード照合時点では単体（ゲート vitest）・`cargo`/型チェックを実施。
 > **Windows 実機での Desktop→Service UI 経路・自動起動 UAC は未検証**。
+
+> **#1281 PR1（2026-12-04）**: シェルの invoke に banto の `banto-tauri-panel` の plugin（`open`・`list`・`close`）を
+> 足した（`src/panel_window.rs`）。許すのはメインの窓だけ（静的・実行時の両方の capability。パネルの窓 `panel-*` には
+> IPC を渡さない）。窓は Hub の今の origin を読み、作った直後に証明書の pin とナビゲーションの制限を付ける（付けられ
+> なければ窓を壊す）。メインの窓を navigate する前にパネルの窓を閉じる。
 
 > **切替ウィザード実機検証メモ（2026-08-31）**: Windows 実機で `/status`
 > の Windows サービスカードから Desktop→Service 切替を検証したところ、

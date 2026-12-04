@@ -68,6 +68,9 @@ banto-safe-root = { path = "../../../crates/banto-safe-root" }
 # （`load_pinned_hub_cert`、読み取り専用で一般利用者でも動く）は Hub・ChronoGazer と同じ共有 crate。
 # core が既に使う crate で、パッケージは増えない。
 banto-hub-tls-trust = { path = "../../../crates/banto-hub-tls-trust" }
+# #1281 PR1: 見張りの窓を OS の別ウィンドウへ出す（`src/panel_window.rs`）。窓の URL は Hub の
+# 今の origin、窓を作った直後・読み込みの前に証明書の pin とナビゲーションの制限を掛ける。
+banto-tauri-panel = { workspace = true }
 
 # #644 PR4: webview の pin（`src/service_tls.rs`）。WebView2 の `ServerCertificateErrorDetected`
 # （`ICoreWebView2_14`）に、`%ProgramData%\BantoHub\tls\` の証明書と DER で完全一致するときだけ

@@ -1047,6 +1047,7 @@ dependencies = [
  "banto-safe-root",
  "banto-server",
  "banto-service-elev",
+ "banto-tauri-panel",
  "serde",
  "serde_json",
  "tauri",
@@ -1363,6 +1364,17 @@ dependencies = [
  "tokio",
  "utoipa",
  "zeroize",
+]
+
+[[package]]
+name = "banto-tauri-panel"
+version = "11.0.0"
+source = "git+https://github.com/tyaro/banto.git?tag=v11.0.0#4cc3c8bc0e37db633a59804586f94364d87c3934"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

@@ -79,6 +79,9 @@ fn capability(origin: &str) -> tauri::ipc::CapabilityBuilder {
     // The management UI uses @tauri-apps/api/core invoke for the app commands
     // below and @tauri-apps/api/event listen (whose returned disposer unlistens).
     // No window/webview/app/plugin core APIs are used, so core:default is unnecessary.
+    // #1281 PR1: the pop-out panel windows (banto-tauri-panel's open/list/close) are
+    // opened from this main window only; the panel windows themselves get no
+    // capability (no IPC), so `windows` stays `main` alone.
     let mut capability = tauri::ipc::CapabilityBuilder::new("desktop-shell")
         .local(false)
         .window(crate::MAIN_WINDOW_LABEL)
@@ -95,6 +98,9 @@ fn capability(origin: &str) -> tauri::ipc::CapabilityBuilder {
         "allow-sink-service-status",
         "allow-sink-service-start",
         "allow-sink-service-stop",
+        "banto-tauri-panel:allow-open",
+        "banto-tauri-panel:allow-list",
+        "banto-tauri-panel:allow-close",
     ] {
         capability = capability.permission(permission);
     }
@@ -241,6 +247,52 @@ mod tests {
             );
         }
     }
+    /// #1281 PR1: 静的（Service の 8723）と実行時（Desktop の origin）の capability は、core 以外の
+    /// 許可（アプリのコマンドと panel の plugin）が同じで、どちらもメインの窓だけに効く
+    /// （パネルの窓 `panel-*` には IPC を渡さない）。
+    #[test]
+    fn static_and_runtime_capabilities_allow_the_same_commands_on_the_main_window_only() {
+        use tauri::ipc::RuntimeCapability;
+        let static_capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let non_core = |permissions: &serde_json::Value| -> Vec<String> {
+            let mut list: Vec<String> = permissions
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|permission| permission.as_str())
+                .filter(|permission| !permission.starts_with("core:"))
+                .map(str::to_string)
+                .collect();
+            list.sort();
+            list
+        };
+        let static_permissions = non_core(&static_capability["permissions"]);
+        assert_eq!(
+            static_capability["windows"],
+            serde_json::json!([crate::MAIN_WINDOW_LABEL])
+        );
+        let tauri::utils::acl::capability::CapabilityFile::Capability(runtime) =
+            capability("https://127.0.0.1:49152/").build()
+        else {
+            panic!("single capability expected")
+        };
+        assert_eq!(runtime.windows, vec![crate::MAIN_WINDOW_LABEL]);
+        assert!(runtime.webviews.is_empty());
+        let runtime_permissions = non_core(&serde_json::to_value(&runtime.permissions).unwrap());
+        assert_eq!(static_permissions, runtime_permissions);
+        for permission in [
+            "banto-tauri-panel:allow-open",
+            "banto-tauri-panel:allow-list",
+            "banto-tauri-panel:allow-close",
+        ] {
+            assert!(
+                static_permissions.iter().any(|p| p == permission),
+                "{permission}"
+            );
+        }
+    }
+
     #[test]
     fn origin_comparison_rejects_ports_schemes_hosts_and_credentials() {
         let origin = Url::parse("https://127.0.0.1:49152/").unwrap();
