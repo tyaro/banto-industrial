@@ -31,6 +31,7 @@ invoke・実`ShellDesktopControl`・自動起動 UAC）実装済み（下記 §3
 同日（#586、実装済み・Windows 実機の OS 終了は未確認）: `RunEvent::Exit`（OS のサインアウト・シャットダウンを含む）でも `RunningHub::shutdown` を通すようにした（§4.1・§4.3 の #586 追記）。
 2026-10-16（#626 PR-B）: §5「LocalSystem 作成 profile の ACL」の`grant-profile-acl`を、保護された DACL に書き直す作り直しに合わせて更新した。
 2026-12-04（#1281 PR1、実装済み・Tauri の実機は未確認）: 見張りの窓を OS の別ウィンドウへ出すパネルの窓の plugin（banto-tauri-panel）をシェルに足した（§3 切替ウィザード実装メモの後の追記）。
+2026-12-04（#1281 PR2、実装済み・Tauri の実機は未確認）: banto v11.1.0 で、パネルの窓へのセッションの切符を URL の fragment で渡し（tyaro/banto#1128）、最初の読み込みで壊した窓が `list` に残る競合が無くなった（tyaro/banto#1122）（同じ追記）。
 最終検証日(コード照合): 2026-08-11
 最終検証日(Windows 実機): 2026-09-01（切替ウィザード UI の全経路 - Desktop→Service/Service→Desktop・自動起動 UAC・UAC キャンセル。2026-08-31 は Desktop→Service
 経路、下記 §3 切替ウィザード実機検証メモ）。T16-2 シェル第一・第二スライス
@@ -337,6 +338,12 @@ banto-hub-core --lib`（305 passed, 4 ignored）/ 影響する結合テスト
 > 足した（`src/panel_window.rs`）。許すのはメインの窓だけ（静的・実行時の両方の capability。パネルの窓 `panel-*` には
 > IPC を渡さない）。窓は Hub の今の origin を読み、作った直後に証明書の pin とナビゲーションの制限を付ける（付けられ
 > なければ窓を壊す）。メインの窓を navigate する前にパネルの窓を閉じる。
+>
+> **#1281 PR2（2026-12-04、banto v11.1.0）**: plugin の `open` はメインの窓が渡すセッションの切符を URL の fragment
+> （`#panel-session=<切符>`、tyaro/banto#1128）に載せる。ナビゲーションの制限（`panel_navigation_allowed`）は origin だけを
+> 見るので fragment 付きの URL も許し、ログには fragment を落とした URL だけを出す（`uri_for_log`）。plugin は窓を
+> hook と navigate の前に登録する（tyaro/banto#1122）ので、最初の読み込みで Hub の画面に着かずに壊した窓は `list` に
+> 残らず、`banto://panel-closed` で dock に戻る。`list` には準備中の窓も載るので、「着いた」とはみなさない。
 
 > **切替ウィザード実機検証メモ（2026-08-31）**: Windows 実機で `/status`
 > の Windows サービスカードから Desktop→Service 切替を検証したところ、
