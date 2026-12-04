@@ -18,7 +18,11 @@
 	import { createWatchListStore, type WatchSaveStatus } from '#lib/watchListStore.js';
 	import { checkIdsConcurrently, type WatchOp } from '#lib/watchList.js';
 	import { buildWatchRowViews, externalNameResolver } from '#lib/watchRows.js';
-	import { PANEL_WATCH_REFRESH_MS, unknownIdsToReload } from '#lib/watchPopOut.js';
+	import {
+		PANEL_WATCH_REFRESH_MS,
+		shouldReloadOnResubscribe,
+		unknownIdsToReload
+	} from '#lib/watchPopOut.js';
 	import { createTagValueStream } from '#lib/banto/tagValueStream.svelte.js';
 	import {
 		getTagPresence,
@@ -144,6 +148,16 @@
 			void reloadRegistry();
 			watchStore.retryNow();
 		}
+	});
+	// 購読が止まっている間（見張りが空など）はソケットも閉じていて、その間の config_changed（タグの名前・単位の変更）
+	// を取り逃す。開き直しで来るのは値のスナップショットだけなので、動き出したときにタグ一覧を読み直す。
+	// 前の状態は $state にしない（reload で tags が変わっても effect が回り続けないように）。起動直後は読み済み。
+	let prevSubscribed: boolean | null = null;
+	$effect(() => {
+		const active = subscribeIds.length > 0;
+		const prev = prevSubscribed;
+		prevSubscribed = active;
+		if (shouldReloadOnResubscribe(prev, active)) void reloadRegistry();
 	});
 	const rows = $derived.by((): WatchRowView[] =>
 		buildWatchRowViews({

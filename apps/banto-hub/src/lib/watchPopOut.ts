@@ -188,3 +188,13 @@ export function unknownIdsToReload(input: {
 	if (input.lastReloadAt !== null && input.now - input.lastReloadAt < min) return null;
 	return unknown;
 }
+
+/**
+ * 購読が「止まっていた → 動き出した」ときだけ true。購読を止めている間（見張りが空・タグが未知）は
+ * ソケットも閉じていて `config_changed`（タグの名前・単位の変更）を取り逃す。開き直しで来るのは値の
+ * スナップショットだけなので、そのときタグ一覧を読み直す。最初の評価（`prevActive === null`）は
+ * 起動時に読んでいるので false。
+ */
+export function shouldReloadOnResubscribe(prevActive: boolean | null, active: boolean): boolean {
+	return prevActive === false && active;
+}

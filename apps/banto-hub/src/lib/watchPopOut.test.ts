@@ -9,6 +9,7 @@ import {
 	panelWindowKind,
 	panelWindowTitle,
 	popOutStorageKey,
+	shouldReloadOnResubscribe,
 	unknownIdsToReload
 } from './watchPopOut';
 
@@ -181,5 +182,18 @@ describe('確かめたセッションの世代が動いたか', () => {
 	it('世代が動いたら中身を外して確かめ直す（失効・別の持ち主）', () => {
 		expect(panelSessionAction(3, 4)).toBe('recheck');
 		expect(panelSessionAction(0, 1)).toBe('recheck');
+	});
+});
+
+describe('購読の再開でタグ一覧を読み直すか', () => {
+	it('止まっていた → 動き出したときだけ読み直す', () => {
+		expect(shouldReloadOnResubscribe(false, true)).toBe(true);
+	});
+	it('最初の評価・動き続け・止まる・止まり続けるは読み直さない', () => {
+		expect(shouldReloadOnResubscribe(null, true)).toBe(false);
+		expect(shouldReloadOnResubscribe(null, false)).toBe(false);
+		expect(shouldReloadOnResubscribe(true, true)).toBe(false);
+		expect(shouldReloadOnResubscribe(true, false)).toBe(false);
+		expect(shouldReloadOnResubscribe(false, false)).toBe(false);
 	});
 });
