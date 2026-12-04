@@ -2683,6 +2683,7 @@ async fn tags_create_body(state: &AppState, input: TagPayload) -> Result<Tag, Ba
     let actor = require_role(state, Role::Editor, "tags").await?;
     // #532: しきい値は記録計の側の設定。値付きで送られたら断る（REST と同じ）。
     input.reject_thresholds()?;
+    input.reject_string_type()?;
     let created = state.services.tags.create(input.into()).await?;
     state
         .services
@@ -2721,6 +2722,7 @@ async fn tags_update_body(state: &AppState, id: i64, input: TagPayload) -> Resul
     let actor = require_role(state, Role::Editor, "tags").await?;
     // #532: しきい値は記録計の側の設定。値付きで送られたら断る（REST と同じ）。
     input.reject_thresholds()?;
+    input.reject_string_type()?;
     let updated = update_tag_checked(&state.services.tags, id, input.into()).await?;
     state
         .services

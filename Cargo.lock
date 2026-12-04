@@ -1789,6 +1789,7 @@ dependencies = [
  "banto-hub-tls-trust",
  "banto-instance-lock",
  "banto-mcp",
+ "banto-opcua-server",
  "banto-plc",
  "banto-safe-root",
  "banto-secret-store",

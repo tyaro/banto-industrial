@@ -338,6 +338,7 @@ impl RegistryOps {
     ) -> Result<Tag, BantoError> {
         require_configure(actor, &self.audit, via, TAGS_RESOURCE).await?;
         input.reject_thresholds()?;
+        input.reject_string_type()?;
         let created = self.tags.create(input.into()).await?;
         actor
             .record(
@@ -365,6 +366,7 @@ impl RegistryOps {
     ) -> Result<Tag, BantoError> {
         require_configure(actor, &self.audit, via, TAGS_RESOURCE).await?;
         input.reject_thresholds()?;
+        input.reject_string_type()?;
         let updated = update_tag_checked(&self.tags, id, input.into()).await?;
         actor
             .record(

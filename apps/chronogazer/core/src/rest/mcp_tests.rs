@@ -1198,3 +1198,48 @@ async fn a_read_key_cannot_register_hub_tags_through_create_display_group() {
         .unwrap();
     assert_eq!(tags, 0, "nothing was registered");
 }
+
+/// 設計 `opcua-client-design.md` §3.4: MCP の `create_tag`・`update_tag` も、文字列の
+/// 記録項目を理由つき（`dataType` のフィールドのエラー）で断る。
+#[tokio::test]
+async fn string_tags_are_refused_with_a_reason() {
+    let fx = fixture().await;
+    let (key, _) = fx.issue("agent", &["config"]).await;
+    let conn = fx
+        .call_ok(&key, "create_connection", slmp_connection("c1"))
+        .await;
+    let group = fx
+        .call_ok(
+            &key,
+            "create_group",
+            json!({ "name": "g1", "plcConnectionId": conn["created"]["id"], "periodMs": 1000 }),
+        )
+        .await;
+    let tag_args = |data_type: &str| {
+        json!({ "name": "t1", "collectionGroupId": group["created"]["id"], "address": "D100",
+                "dataType": data_type, "decimals": 0 })
+    };
+    let result = fx.call(&key, "create_tag", tag_args("string")).await;
+    assert_eq!(result["isError"], true, "{result}");
+    let text = result_text(&result);
+    assert!(text.contains("dataType"), "{text}");
+    assert!(
+        text.contains(crate::rest::TAG_STRING_TYPE_REJECTED_MESSAGE),
+        "{text}"
+    );
+
+    let tag = fx.call_ok(&key, "create_tag", tag_args("i16")).await;
+    let mut update = tag_args("string");
+    update["id"] = tag["created"]["id"].clone();
+    // 更新は全項目が必須（欠けると `missing_fields` が先に返る）。
+    for field in ["rawLo", "rawHi", "engLo", "engHi", "unit"] {
+        update[field] = Value::Null;
+    }
+    update["enabled"] = json!(true);
+    let result = fx.call(&key, "update_tag", update).await;
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result_text(&result).contains(crate::rest::TAG_STRING_TYPE_REJECTED_MESSAGE),
+        "{result}"
+    );
+}
