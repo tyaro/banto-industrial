@@ -234,7 +234,7 @@ use banto_core::BantoError;
 use banto_hub_bootstrap::KeyStore;
 use banto_server::{
     bind as bind_listener, static_router, with_security_headers, AuthState, BoundServer,
-    RunningServer, ServerConfig, ServerEvent,
+    RunningServer, ServerConfig, ServerEvent, WriteBudget,
 };
 use tokio::sync::{broadcast, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tokio::task::JoinHandle;
@@ -250,10 +250,13 @@ use crate::events::event_channel;
 use crate::host_info::{host_router, HostInfo};
 use crate::hub::HubService;
 use crate::instance_lock::{acquire_for_db, ChronoGazerHost, InstanceGuard, InstanceLockFailure};
+use crate::leftover_writes::LeftoverWrites;
 use crate::local_grant::{LocalAccess, LocalGrantStart};
 use crate::rest::{api_router, user_auth_state, HostAccess};
 use crate::retention::RetentionTask;
-use crate::server_admin::{AlwaysOnListener, LanControl, LanRouterFactory, LanStatusCache};
+use crate::server_admin::{
+    lan_listener_router, AlwaysOnListener, LanControl, LanRouterFactory, LanStatusCache,
+};
 use crate::service_data_dir::{check_service_writable_dir, open_service_data_dir};
 use crate::settings::{data_dir_value_unreadable, store_config, ServerSettings, SettingsService};
 use crate::startup_recovery::{check_writable_dir, RecoveryLock, RecoveryNote};
@@ -541,20 +544,63 @@ impl std::error::Error for EngineStartError {
 /// （B1-2）は [`ServerSlot::lock`] を今の `AppState::server` と同じく使う
 /// （止めて、新しいものを置く）。終了は [`RunningEngine::shutdown`] が
 /// 取り出して止める。
+///
+/// #1401（banto の ADR-0035 §5・§7）: 中身は listener だけでなく、止めた listener に
+/// 残った書き込み（[`ServerSlotState::leftover_writes`]）と、この slot のすべての世代が
+/// 共有する書き込みの枠（[`ServerSlotState::write_budget`]）を同じ lock の下に持つ。
 #[derive(Default)]
 pub struct ServerSlot {
-    inner: AsyncMutex<Option<RunningServer>>,
+    inner: AsyncMutex<ServerSlotState>,
+    /// 終了の停止タスク（[`stop_slot_until`]）だけが使う。停止タスク同士を直列にし、
+    /// やり直した終了が前の停止タスクの終わりを自身の上限の中で待てるようにする。
+    /// `inner` と分けてあるので、停止の待ちの間も状態の表示・適用は `inner` を待たない。
+    stop_gate: AsyncMutex<()>,
+}
+
+/// [`ServerSlot`] の中身（lock の下）。
+#[derive(Default)]
+pub struct ServerSlotState {
+    /// 走っている listener（無効・bind の失敗・巻き戻せなかった・書き込みが残って
+    /// 閉じたままのときは `None`）。
+    pub live: Option<RunningServer>,
+    /// これまでの適用で止めた listener が受け付け、停止の待ちを過ぎても走っていた
+    /// 書き込み（#1401、ADR-0035 §5）。どれかが走っている間は、新しい構成の listener を
+    /// 起こさない（[`crate::server_admin::apply_server_settings`]）。
+    pub leftover_writes: LeftoverWrites,
+    /// 新しい書き込みの枠（ADR-0035 §7）。この slot が serve するすべての listener
+    /// （起動時・適用で新しく起こす・巻き戻しで戻す）が共有する: 止めた listener に残った
+    /// 書き込みは、置き換えた listener の枠も使い続ける。
+    pub write_budget: WriteBudget,
+}
+
+impl ServerSlotState {
+    /// `bound` をこの slot の書き込みの枠で serve する（ADR-0035 §7）。
+    pub fn serve(&self, bound: BoundServer, router: Router) -> RunningServer {
+        bound
+            .with_write_budget(self.write_budget.clone())
+            .serve(router)
+    }
 }
 
 impl ServerSlot {
     pub fn new(server: Option<RunningServer>) -> Self {
+        // 起動時の listener（あれば）はもう枠を持っている。それを引き継ぐ。
+        let write_budget = server
+            .as_ref()
+            .map(RunningServer::write_budget)
+            .unwrap_or_default();
         Self {
-            inner: AsyncMutex::new(server),
+            inner: AsyncMutex::new(ServerSlotState {
+                live: server,
+                leftover_writes: LeftoverWrites::default(),
+                write_budget,
+            }),
+            stop_gate: AsyncMutex::new(()),
         }
     }
 
     /// 中身を直接扱う（入れ替え・状態の表示）。
-    pub async fn lock(&self) -> AsyncMutexGuard<'_, Option<RunningServer>> {
+    pub async fn lock(&self) -> AsyncMutexGuard<'_, ServerSlotState> {
         self.inner.lock().await
     }
 
@@ -562,7 +608,7 @@ impl ServerSlot {
     /// （`crate::server_admin::current_status`）。
     pub fn try_lock(
         &self,
-    ) -> Result<AsyncMutexGuard<'_, Option<RunningServer>>, tokio::sync::TryLockError> {
+    ) -> Result<AsyncMutexGuard<'_, ServerSlotState>, tokio::sync::TryLockError> {
         self.inner.try_lock()
     }
 
@@ -571,14 +617,16 @@ impl ServerSlot {
         self.inner
             .lock()
             .await
+            .live
             .as_ref()
             .map(RunningServer::local_addr)
     }
 
-    /// 取り出して止める。走っていれば `true`。
+    /// 取り出して止める。走っていれば `true`。停止の結果（残った書き込み）は見ない
+    /// （試験・後片付け用。適用と終了は自分で `StopOutcome` を見る）。
     pub async fn stop(&self) -> bool {
         // ロックは取り出すまで。停止（最長 5 秒の graceful）を待つ間は握らない。
-        let running = self.inner.lock().await.take();
+        let running = self.inner.lock().await.live.take();
         match running {
             Some(running) => {
                 running.stop().await;
@@ -1454,11 +1502,20 @@ impl OpenedEngine {
         // 9. serve を始める。この PC からの接続の grant（#392 B2-1）は、
         // `loopback_local_access` なら常時の listener の、この PC からの要求（peer と
         // Host の両方が loopback）だけ（LAN の listener と後の入れ替えは閉じる）。
-        let server = bound.map(|bound: BoundServer| bound.serve(services.router(false)));
+        // LAN の slot の listener は、その slot の書き込みの枠で serve し（ADR-0035 §7。
+        // 後の適用で起こす世代と共有する）、「LAN の listener を通った」印を付ける
+        // （#1401。`PUT /api/settings/server` はこの印があれば断る - `server_admin` の
+        // モジュール doc「LAN の入れ替え」）。
+        {
+            let mut lan = lan_slot.lock().await;
+            let server = bound.map(|bound: BoundServer| {
+                lan.serve(bound, lan_listener_router(services.router(false)))
+            });
+            lan.live = server;
+        }
         let loopback_server = bound_loopback
             .map(|bound: BoundServer| bound.serve(services.router(always_on_local_access)));
-        *lan_slot.lock().await = server;
-        *loopback_slot.lock().await = loopback_server;
+        loopback_slot.lock().await.live = loopback_server;
 
         // 10. 監査の保留の定期の流し込み（失敗しうる手順がすべて済んだ後）。
         let spool_flusher = services.audit.spawn_spool_flusher();
@@ -1579,6 +1636,46 @@ pub struct RunningEngine {
     _instance_lock: Arc<InstanceGuard>,
 }
 
+/// 終了の停止タスクの本体（[`RunningEngine::shutdown`] が slot ごとに裏で走らせる）。
+///
+/// slot の lock（`inner`）は await を挟んで持たない。常時の listener の上の処理が状態の
+/// 表示（`server_admin::current_status`）などで slot の lock を待つので、停止がそれを
+/// 持ったまま処理の終わりを待つと、終われる処理が上限まで残る。停止の進み具合の追跡は
+/// `stop_gate`（停止タスクだけが使う）で行う: 終了をもう一度呼んだとき、次の停止タスクは
+/// 前のタスクが残りを登録し終えるまで `stop_gate` で待ち（この待ちは親の上限の区間に
+/// 含まれる）、その後に slot の残りを見て自身の上限の範囲で待つ。
+async fn stop_slot_until(
+    slot: Arc<ServerSlot>,
+    deadline: tokio::time::Instant,
+    label: &'static str,
+    which: &'static str,
+) {
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let _gate = slot.stop_gate.lock().await;
+    let live = slot.inner.lock().await.live.take();
+    let remaining = match live {
+        Some(running) => running.stop_waiting_writes_for(left()).await.remaining(),
+        None => None,
+    };
+    let mut pending = {
+        let mut state = slot.inner.lock().await;
+        if let Some(remaining) = remaining {
+            state.leftover_writes.add(remaining);
+        }
+        state.leftover_writes.clone()
+    };
+    pending.wait(left()).await;
+    let mut state = slot.inner.lock().await;
+    state.leftover_writes.prune();
+    if state.leftover_writes.count() > 0 {
+        eprintln!(
+            "{label}: {which}の待ち受けを止めましたが、処理中の書き込みが{}件残ったまま終了へ進みます: {}",
+            state.leftover_writes.count(),
+            state.leftover_writes.audit_detail()["operations"]
+        );
+    }
+}
+
 impl RunningEngine {
     /// 各サービスのハンドル。
     pub fn services(&self) -> &EngineServices {
@@ -1657,16 +1754,16 @@ impl RunningEngine {
             // 予算を使い切って最終 flush を飛ばしうる。上限で待つのをやめたタスクは、
             // lock が空き次第そのとき slot にあるもの（適用が置いた新しい listener を
             // 含む）を取り出して止める - 終了の後に listener を残さない。
-            for slot in [&self.server, &self.loopback] {
-                let slot = Arc::clone(slot);
-                stops.push(tokio::spawn(async move {
-                    let running = slot.inner.lock().await.take();
-                    if let Some(running) = running {
-                        running.stop().await;
-                    }
-                }));
-            }
+            //
+            // #1401（ADR-0035 §8 のヘッドレスの扱い）: 止めた listener に残った書き込みと、
+            // 前の適用が残した書き込み（`leftover_writes`）を、プールを閉じる前に同じ上限の
+            // 中で待つ。上限を過ぎても残っていれば打ち切らず、ログに残して先へ進む。
             let cap = listener_stop_cap(budget);
+            let deadline = tokio::time::Instant::now() + cap;
+            for (slot, which) in [(&self.server, "LAN"), (&self.loopback, "常時")] {
+                let slot = Arc::clone(slot);
+                stops.push(tokio::spawn(stop_slot_until(slot, deadline, label, which)));
+            }
             let waited =
                 tokio::time::timeout(cap, futures_util::future::join_all(stops.iter_mut())).await;
             if waited.is_err() {
@@ -1747,7 +1844,7 @@ impl RunningEngine {
                 listener_open: [&self.server, &self.loopback].iter().any(|slot| {
                     slot.inner
                         .try_lock()
-                        .map(|server| server.is_some())
+                        .map(|server| server.live.is_some())
                         .unwrap_or(true)
                 }),
                 collecting: self.services.collect.state().is_collecting(),
@@ -2062,7 +2159,10 @@ mod tests {
         let _ = release_tx.send(());
         applier.await.unwrap();
         wait_until("裏の停止で LAN の slot が空になること", || {
-            lan.inner.try_lock().map(|s| s.is_none()).unwrap_or(false)
+            lan.inner
+                .try_lock()
+                .map(|s| s.live.is_none())
+                .unwrap_or(false)
         })
         .await;
 
@@ -3523,5 +3623,423 @@ mod tests {
         for file in &files {
             std::fs::remove_file(file).unwrap_or_else(|e| panic!("{file:?} を消せない: {e}"));
         }
+    }
+
+    // --- #1401: 止めた LAN の listener に書き込みが残ったときの適用（ADR-0035 §5） ------
+
+    /// 握る書き込みのラベル（監査の `operations` に出る）。
+    const HELD_WRITE: &str = "PUT /api/tags/1";
+
+    /// デスクトップの形（常時の listener なし）のエンジン（ログイン必須）。
+    async fn desktop_engine(dir: &TempDir) -> RunningEngine {
+        let opened = EngineRuntime::open(config(dir.path(), EngineListen::Disabled))
+            .await
+            .expect("open");
+        require_login_with_admin(&opened, None).await;
+        opened.start().await.expect("start")
+    }
+
+    /// デスクトップの `server_apply` と同じ形で [`crate::server_admin::apply_server_settings`]
+    /// を呼ぶ（監査の `origin` は `rest_settings_changes` で読めるよう `rest`）。
+    async fn apply_lan(
+        engine: &RunningEngine,
+        bind: &str,
+        port: u16,
+        enabled: bool,
+        viewer_public: bool,
+    ) -> Result<crate::server_admin::ServerStatusView, BantoError> {
+        let services = engine.services();
+        let lan = LanControl {
+            slot: services.lan_slot.clone(),
+            always_on: None,
+            router: None,
+            published: services.lan_status.clone(),
+        };
+        let router = || services.router(false);
+        let lock = AsyncMutex::new(());
+        let ctx = crate::server_admin::ApplyContext {
+            settings: &services.settings,
+            audit: &services.audit,
+            rest_auth: &services.rest_auth,
+            lan: &lan,
+            router: &router,
+            auth_config_lock: &lock,
+            origin: "rest",
+            log_label: "engine-test",
+            recheck_token: None,
+        };
+        crate::server_admin::apply_server_settings(
+            &ctx,
+            crate::settings::ServerSettings {
+                enabled,
+                bind: bind.to_string(),
+                port,
+                viewer_public,
+            },
+            None,
+        )
+        .await
+    }
+
+    /// いまの LAN の listener の上で、書き込みを 1 件走っている扱いにする（手放すまで）。
+    async fn hold_lan_write(engine: &RunningEngine) -> impl Send + 'static {
+        engine
+            .server_slot()
+            .lock()
+            .await
+            .live
+            .as_ref()
+            .expect("LAN の listener")
+            .hold_write_for_test(HELD_WRITE)
+            .expect("書き込みを受け付ける")
+    }
+
+    fn one_held_write() -> serde_json::Value {
+        serde_json::json!({ "count": 1, "operations": [HELD_WRITE] })
+    }
+
+    async fn answers(addr: SocketAddr) -> bool {
+        tokio::net::TcpStream::connect(addr).await.is_ok()
+    }
+
+    async fn last_change(engine: &RunningEngine) -> (String, serde_json::Value) {
+        // 既定の一覧は古い順なので、最後の行が直前の適用。
+        rest_settings_changes(engine)
+            .await
+            .into_iter()
+            .last()
+            .expect("settings_change の行")
+    }
+
+    /// ① 広げる・同等の変更（ポートだけ変える・閲覧公開を始める）で書き込みが残る:
+    /// 失敗し、保存せず、前の listener が同じアドレスで戻る。監査は `failed` で残りを載せる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_widening_change_with_remaining_writes_fails_and_restores_the_previous_listener() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        let port_a = free_port();
+        apply_lan(&engine, "127.0.0.1", port_a, true, false)
+            .await
+            .expect("A");
+        let addr_a = engine.server_slot().local_addr().await.expect("A");
+        let held = hold_lan_write(&engine).await;
+
+        for (port, viewer_public) in [(free_port(), false), (port_a, true)] {
+            let err = apply_lan(&engine, "127.0.0.1", port, true, viewer_public)
+                .await
+                .expect_err("書き込みが残っているのに切り替えた");
+            assert!(err.to_string().contains("書き込みが残っている"), "{err}");
+            let saved = engine.services().settings.server_config().await.unwrap();
+            assert_eq!((saved.port, saved.viewer_public), (port_a, false));
+            assert_eq!(engine.server_slot().local_addr().await, Some(addr_a));
+            assert!(answers(addr_a).await, "前の listener が戻っていない");
+            let (result, detail) = last_change(&engine).await;
+            assert_eq!(result, "failed", "{detail}");
+            assert_eq!(detail["saved"], false, "{detail}");
+            assert_eq!(detail["restoredPrevious"], true, "{detail}");
+            assert_eq!(detail["remainingWrites"], one_held_write(), "{detail}");
+            assert!(detail.get("listening").is_none(), "{detail}");
+        }
+        drop(held);
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
+    /// ② 無効化（LAN の listener が要らない）で書き込みが残る: 保存し、成功で返し、閉じた
+    /// まま。監査は `ok` で残りを載せる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabling_with_remaining_writes_saves_and_stays_closed() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        let port = free_port();
+        apply_lan(&engine, "127.0.0.1", port, true, false)
+            .await
+            .expect("A");
+        let addr = engine.server_slot().local_addr().await.expect("A");
+        let held = hold_lan_write(&engine).await;
+
+        let view = apply_lan(&engine, "127.0.0.1", port, false, false)
+            .await
+            .expect("無効化は成功で返す");
+        assert!(!view.running);
+        assert!(
+            !engine
+                .services()
+                .settings
+                .server_config()
+                .await
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(engine.server_slot().local_addr().await, None);
+        assert!(!answers(addr).await, "閉じたはずの listener が答えた");
+        let (result, detail) = last_change(&engine).await;
+        assert_eq!(result, "ok", "{detail}");
+        assert_eq!(detail["remainingWrites"], one_held_write(), "{detail}");
+        assert!(detail.get("listening").is_none(), "{detail}");
+        drop(held);
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
+    /// ③ 狭める変更（閲覧公開をやめる、LAN は要る）で書き込みが残る: 保存し、前を戻さず
+    /// 閉じたまま、エラーで返す。監査は `ok` で `listening: false` と残りを載せる。
+    /// ④ 残りは次の適用へ持ち越され、まだ残っていれば（閉じた状態から開く = 広げる）断り、
+    /// 終わっていれば通常どおり起動する。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_narrowing_change_saves_and_stays_closed_until_the_writes_finish() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        let port = free_port();
+        apply_lan(&engine, "127.0.0.1", port, true, true)
+            .await
+            .expect("A（閲覧公開）");
+        let addr = engine.server_slot().local_addr().await.expect("A");
+        let held = hold_lan_write(&engine).await;
+
+        // ③
+        let err = apply_lan(&engine, "127.0.0.1", port, true, false)
+            .await
+            .expect_err("閉じたままなのに成功で返した");
+        assert!(err.to_string().contains("設定を保存し"), "{err}");
+        let saved = engine.services().settings.server_config().await.unwrap();
+        assert!(saved.enabled && !saved.viewer_public, "{saved:?}");
+        assert_eq!(engine.server_slot().local_addr().await, None);
+        assert!(!answers(addr).await, "前の listener を戻した");
+        let published = engine
+            .services()
+            .lan_status
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("公開された状態");
+        assert!(
+            !published.running && !published.viewer_public,
+            "{published:?}"
+        );
+        let (result, detail) = last_change(&engine).await;
+        assert_eq!(result, "ok", "{detail}");
+        assert_eq!(detail["listening"], false, "{detail}");
+        assert_eq!(detail["remainingWrites"], one_held_write(), "{detail}");
+
+        // ④ まだ残っている: 閉じた状態から開くのは広げる変更なので断る（戻すものは無い）。
+        let err = apply_lan(&engine, "127.0.0.1", port, true, false)
+            .await
+            .expect_err("前の適用の残りを見落とした");
+        assert!(err.to_string().contains("書き込みが残っている"), "{err}");
+        assert_eq!(engine.server_slot().local_addr().await, None);
+        let (result, detail) = last_change(&engine).await;
+        assert_eq!(result, "failed", "{detail}");
+        assert_eq!(detail["remainingWrites"], one_held_write(), "{detail}");
+
+        // 終わった後の適用は通常どおり起動する。
+        drop(held);
+        let view = apply_lan(&engine, "127.0.0.1", port, true, false)
+            .await
+            .expect("書き込みが終わった後の適用");
+        assert!(view.running);
+        assert!(answers(engine.server_slot().local_addr().await.expect("起動")).await);
+        let (result, detail) = last_change(&engine).await;
+        assert_eq!(result, "ok", "{detail}");
+        assert!(detail.get("remainingWrites").is_none(), "{detail}");
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
+    /// #1401（オーナーのレビュー P2）: 終了が上限で待ち切れなかった書き込みは slot に
+    /// 保持され、終了をもう一度呼んでも参照できる（握りを放すまで残りとして扱い、放した
+    /// 後の終了で消える）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_keeps_writes_that_outlived_the_cap_for_the_next_shutdown() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .expect("A");
+        let held = hold_lan_write(&engine).await;
+        let count = || async { engine.server_slot().lock().await.leftover_writes.count() };
+        // 上限は予算の 4 分の 1（200 ミリ秒）。握ったままなので待ち切れない。
+        let budget = Duration::from_millis(800);
+
+        // ① 1 回目: 待ち切れず、残りを slot に保持する（listener は取り出して止めた）。
+        engine.shutdown(budget).await;
+        assert_eq!(count().await, 1, "残りを slot に保持していない");
+        assert!(engine.server_slot().lock().await.live.is_none());
+
+        // ② 2 回目: 握ったままなら再び残りとして扱い、手放さない。
+        engine.shutdown(budget).await;
+        assert_eq!(count().await, 1, "2 回目の終了が残りを手放した");
+
+        // 握りを放せば次の終了で待ちが終わり、残りは消える。
+        drop(held);
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+        assert_eq!(count().await, 0);
+    }
+
+    /// #1402 のオーナーのレビュー P2: 前の終了の停止タスクがまだ走っている（lock を持ち、
+    /// `live` は取り出し済み）うちに終了をもう一度呼んでも、「何も無い」として待たずに
+    /// プールを閉じに進まない。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_shutdown_waits_for_the_previous_stop_task_that_still_runs() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .expect("A");
+        let held = hold_lan_write(&engine).await;
+        let slot = engine.server_slot();
+
+        // 前の終了の停止タスク: 遠い締め切りで走り続ける（stop_gate を持ち、live は取り出し済み）。
+        let previous = tokio::spawn(stop_slot_until(
+            Arc::clone(slot),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            "engine-test",
+            "LAN",
+        ));
+        // タスクが停止の握り（stop_gate）を取るまで待つ。
+        while slot.stop_gate.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        // 2 回目の終了は、前のタスクの stop_gate を自身の上限（予算の 4 分の 1）まで待ち、
+        // 引き継げなければ「待ち切れなかった」と報告して進む（何も無いとして素通りしない）。
+        let report = engine.shutdown(Duration::from_millis(800)).await;
+        assert!(
+            report.listener_stop_abandoned,
+            "前の停止タスクを待たずに進んだ"
+        );
+
+        // 握りを放せば前のタスクが終わり、次の終了は時間切れにならず残りも無い。
+        drop(held);
+        previous.await.expect("前の停止タスク");
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+        assert_eq!(slot.lock().await.leftover_writes.count(), 0);
+    }
+
+    /// #1402 のオーナーのレビュー P2（3 回目）: 停止タスクが書き込みの終わりを待っている間も、
+    /// slot の lock（状態の表示・適用が使う）と `local_addr` は待たされない。
+    /// （サービスの形の `LanControl` を組む helper は無いので、slot の試験で確かめる。）
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_stop_task_does_not_hold_the_slot_lock() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .expect("A");
+        let held = hold_lan_write(&engine).await;
+        let slot = engine.server_slot();
+        let task = tokio::spawn(stop_slot_until(
+            Arc::clone(slot),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            "engine-test",
+            "LAN",
+        ));
+        while slot.stop_gate.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        // live を取り出して待ちに入るまで少し待つ。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let one = Duration::from_secs(1);
+        tokio::time::timeout(one, slot.local_addr())
+            .await
+            .expect("local_addr が停止タスクに待たされた");
+        let _ = tokio::time::timeout(one, slot.lock())
+            .await
+            .expect("slot の lock が停止タスクに待たされた");
+
+        drop(held);
+        task.await.expect("停止タスク");
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
+    /// ADR-0035 §7: 適用で起こした LAN の listener は、起動時の listener と同じ書き込みの
+    /// 枠を使う（止めた listener に残った書き込みも枠を使い続ける）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_lan_listener_generation_shares_one_write_budget() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .expect("A");
+        let old_write = hold_lan_write(&engine).await;
+        // 同等の変更: 断られて A が戻る（戻した listener も同じ枠）。
+        assert!(apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .is_err());
+        let try_hold = || async {
+            engine
+                .server_slot()
+                .lock()
+                .await
+                .live
+                .as_ref()
+                .expect("LAN の listener")
+                .hold_write_for_test("POST /api/tags")
+        };
+        let mut new_writes = Vec::new();
+        for _ in 0..banto_server::MAX_DETACHED_WRITES - 1 {
+            new_writes.push(try_hold().await.expect("枠が残っている"));
+        }
+        assert!(
+            try_hold().await.is_none(),
+            "古い世代の書き込みが枠を使っていない"
+        );
+        drop(old_write);
+        new_writes.push(try_hold().await.expect("枠が戻った"));
+        drop(new_writes);
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
+    /// ⑤ LAN の slot の listener を通った `PUT /api/settings/server` は、peer と Host が
+    /// loopback でも `403`（IPv6 の bind `::1` などで `[::1]` から届く場合の代わりに、
+    /// loopback に置いた LAN の listener で確かめる）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rest_put_through_the_lan_listener_is_forbidden() {
+        let dir = TempDir::new();
+        let opened = EngineRuntime::open(config(dir.path(), EngineListen::Disabled))
+            .await
+            .expect("open");
+        require_login_with_admin(&opened, None).await;
+        let engine = opened
+            .with_loopback(loopback_any_port())
+            .with_listen(EngineListen::BestEffort(loopback_any_port()))
+            .with_loopback_local_access()
+            .start()
+            .await
+            .expect("start");
+        let lan = engine.server_slot().local_addr().await.expect("lan");
+        let (status, body) = http(
+            lan,
+            "POST",
+            "/api/auth/login",
+            &lan.to_string(),
+            None,
+            Some(serde_json::json!({ "username": "testadmin", "password": "admin-pass-1" })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let token = body["token"].as_str().expect("token").to_string();
+        let saved = engine.services().settings.server_config().await.unwrap();
+        let (status, body) = http(
+            lan,
+            "PUT",
+            "/api/settings/server",
+            &lan.to_string(),
+            Some(&token),
+            Some(serde_json::json!({
+                "enabled": false,
+                "bind": "127.0.0.1",
+                "port": saved.port,
+                "viewerPublic": false,
+            })),
+        )
+        .await;
+        assert_eq!(status, 403, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("常時の口")),
+            "{body}"
+        );
+        assert_eq!(engine.server_slot().local_addr().await, Some(lan));
+        assert!(rest_settings_changes(&engine).await.is_empty());
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
     }
 }

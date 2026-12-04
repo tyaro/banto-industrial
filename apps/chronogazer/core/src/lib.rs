@@ -57,6 +57,9 @@ pub mod mode_switch;
 pub mod paths;
 // #1161 PR5a: 設定を変える操作の本体（REST と MCP が同じ関数を呼ぶ、§5.4）。
 // #1161 PR5b: `POST /mcp`（MCP のツール）。
+// #1401: 止めた LAN の listener に残った書き込み（ADR-0035 §5。banto の
+// admin-template の `leftover_writes.rs` の写し）。
+pub mod leftover_writes;
 mod mcp;
 mod ops;
 pub mod rest;
