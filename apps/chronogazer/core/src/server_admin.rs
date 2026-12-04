@@ -87,8 +87,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::audit::{AuditEntry, AuditLogService};
 use crate::engine::ServerSlot;
 use crate::local_grant::{
-    local_desktop_grant_kind, read_setting, run_detached, write_setting, LocalGrantSetting,
-    LocalGrantStart,
+    local_desktop_grant_kind, read_setting, write_setting, LocalGrantSetting, LocalGrantStart,
 };
 use crate::server_host::listen_plan_from_settings;
 use crate::settings::{AuthSettings, ServerSettings, SettingsService};
@@ -725,7 +724,7 @@ async fn server_settings_put(State(state): State<SettingsAdminState>, req: Reque
     // 失効させると、後から引いた操作者は空になるのに、認可済みの変更は適用されて操作者
     // なしで監査に残る）。
     let actor = req.extensions().get::<AuditActor>().cloned();
-    // lock を取った後の再確認に使う（所有値にして切り離したタスクへ渡す）。
+    // lock を取った後の再確認に使う。
     let token = bearer_token(req.headers()).map(str::to_owned);
     let Json(payload) = match Json::<ServerSettingsPayload>::from_request(req, &()).await {
         Ok(payload) => payload,
@@ -738,31 +737,27 @@ async fn server_settings_put(State(state): State<SettingsAdminState>, req: Reque
         viewer_public: payload.viewer_public,
     };
     // 適用（古い listener の停止・bind・保存・巻き戻し・監査）は応答の future から
-    // 切り離す（#600 の監査 F2・F4、`crate::local_grant::run_detached`）: handler の中で
-    // 待つと、要求を送った側が接続を切ったときに hyper が future を捨て、slot が空のまま
-    // （保存値は「公開」なのに LAN は止まったまま）・監査の行が無いまま終わる。
-    let label = state.log_label;
-    let applied = run_detached(label, async move {
-        let factory = state.lan.router.clone().expect("rest_apply_supported");
-        let router = move || factory();
-        let ctx = ApplyContext {
-            settings: &state.settings,
-            audit: &state.audit,
-            rest_auth: &state.auth,
-            lan: &state.lan,
-            router: &router,
-            auth_config_lock: &state.auth_config_lock,
-            origin: "rest",
-            log_label: state.log_label,
-            recheck_token: token.as_deref(),
-        };
-        apply_server_settings(&ctx, config, actor.as_ref()).await
-    })
-    .await;
-    match applied {
-        Ok(Ok(status)) => Json(status).into_response(),
-        Ok(Err(err)) => ApiError(err).into_response(),
-        Err(failed) => failed.into_response(),
+    // 切り離されて最後まで走る（#600 の監査 F2・F4）: handler の future が捨てられると、
+    // 要求を送った側が接続を切ったときに slot が空のまま（保存値は「公開」なのに LAN は
+    // 止まったまま）・監査の行が無いまま終わる。切り離しは banto v11.1.0 の
+    // `BoundServer::serve` の一番外の層（`detach_writes`、ADR-0035）が PUT ごと受け持つ
+    // （tyaro/banto#793）ので、ここは直接 `.await` する。
+    let factory = state.lan.router.clone().expect("rest_apply_supported");
+    let router = move || factory();
+    let ctx = ApplyContext {
+        settings: &state.settings,
+        audit: &state.audit,
+        rest_auth: &state.auth,
+        lan: &state.lan,
+        router: &router,
+        auth_config_lock: &state.auth_config_lock,
+        origin: "rest",
+        log_label: state.log_label,
+        recheck_token: token.as_deref(),
+    };
+    match apply_server_settings(&ctx, config, actor.as_ref()).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => ApiError(err).into_response(),
     }
 }
 
@@ -837,17 +832,12 @@ async fn auth_settings_put(State(state): State<SettingsAdminState>, req: Request
         Ok(value) => value,
         Err(err) => return ApiError(err).into_response(),
     };
-    // 保存・失効・監査は応答の future から切り離す（#600 の監査 F4。保存と失効の間に
-    // await は無いが、その後の監査の行が接続の切断で落ちうる）。
-    let label = state.log_label;
-    let applied = run_detached(label, async move {
-        auth_settings_apply(&state, actor, value, token).await
-    })
-    .await;
-    match applied {
-        Ok(Ok(view)) => Json(view).into_response(),
-        Ok(Err(err)) => err.into_response(),
-        Err(failed) => failed.into_response(),
+    // 保存・失効・監査は応答の future から切り離されて最後まで走る（#600 の監査 F4。
+    // 保存と失効の間に await は無いが、その後の監査の行が接続の切断で落ちうる）。切り離しは
+    // banto の `serve` の層（`detach_writes`、ADR-0035）が受け持つ。
+    match auth_settings_apply(&state, actor, value, token).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
