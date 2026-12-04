@@ -15,17 +15,18 @@
 
 ## ポート割り当て
 
-| アプリ                        | ポート |
-| ----------------------------- | ------ |
-| chronogazer                   | 8798   |
-| banto-hub-perf                | 8801   |
-| banto-hub（ロックダウン済み） | 8802   |
-| chronogazer 用の開発用 PLC    | 8803   |
-| chronogazer 閲覧公開          | 8804   |
-| banto-hub                     | 8805   |
-| chronogazer 断線 E2E の PLC   | 8806   |
-| chronogazer サービス接続      | 8807   |
-| GitHub Pages のデモ           | 8808   |
+| アプリ                         | ポート |
+| ------------------------------ | ------ |
+| chronogazer                    | 8798   |
+| banto-hub-perf                 | 8801   |
+| banto-hub（ロックダウン済み）  | 8802   |
+| chronogazer 用の開発用 PLC     | 8803   |
+| chronogazer 閲覧公開           | 8804   |
+| banto-hub                      | 8805   |
+| chronogazer 断線 E2E の PLC    | 8806   |
+| chronogazer サービス接続       | 8807   |
+| GitHub Pages のデモ            | 8808   |
+| chronogazer の OPC UA 模擬 PLC | 8809   |
 
 banto-hub は 2026-10-09 のオーナー決定で 8799 から 8805 に移した（オーナーが 8799 を
 別の作業で使うため。banto 本体の E2E は今も 8799 を使う）。
@@ -51,6 +52,15 @@ E2E に無い。ローカル管理の即時反映・ローカル管理の grant 
 （設定 → 開始 → データファイル生成 → イベント記録 → 停止）を画面から通す。
 手で画面を触るときは `pnpm dev:plc`（既定 Modbus `127.0.0.1:15020`。
 `pnpm dev:plc --protocol slmp` で SLMP `127.0.0.1:15000`、`--port` で変更）。
+
+8809 は `pnpm e2e`（chronogazer）の 3 つ目の `webServer` で、同じ開発用 PLC の
+バイナリを `--protocol opcua` で起動した OPC UA の模擬サーバー（`banto-opcua-server`、
+暗号化なし・匿名、`127.0.0.1` のみ）が待ち受ける。NodeId
+`nsu=urn:banto:opcua:tags;s=PLC2.Cell1.Ramp`（Double）が 1 秒ごとに +1 される。
+`user-opcua-roundtrip.spec.ts`（#1324 段 4）がこれを普通の `opcua` 接続として
+登録し、収集の一巡（接続・記録項目の登録 → 収集 → 値が変わる）と、string の
+記録項目の拒否を通す。手で触るときは `pnpm dev:plc --protocol opcua`
+（既定 `127.0.0.1:14840`）。
 
 8804 は `pnpm e2e:public-viewer`（#507）の `banto-serve`。`BANTO_VIEWER_PUBLIC=1`
 （閲覧公開 ON）で起動する 2 台目で、`pnpm e2e` のスモークスイート（8798）とは

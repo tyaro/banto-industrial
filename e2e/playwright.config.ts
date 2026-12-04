@@ -105,6 +105,13 @@ const devPlcBin = path.join(
 	process.platform === 'win32' ? 'dev_plc.exe' : 'dev_plc'
 );
 
+// #1324 段 4: 同じ dev_plc バイナリを `--protocol opcua` で起動した OPC UA の
+// 模擬サーバー（`banto-opcua-server`、None のエンドポイントのみ、NodeId
+// `nsu=urn:banto:opcua:tags;s=PLC2.Cell1.Ramp` が 1 秒ごとに +1）。
+// `user-opcua-roundtrip.spec.ts` が普通の `opcua` 接続として登録する。
+// **Port 8809**: 8808（GitHub Pages のデモ）の次の空き番号（e2e/README.md）。
+const DEV_PLC_OPCUA_PORT = 8809;
+
 const serveWithFirstAdmin = path.join(dirname, 'serve-with-first-admin.mjs');
 
 const bantoServeBin = path.join(
@@ -184,6 +191,15 @@ export default defineConfig({
 			// in use" if the port is taken). Playwright kills it with the run.
 			command: `"${devPlcBin}" --protocol modbus --port ${DEV_PLC_PORT}`,
 			port: DEV_PLC_PORT,
+			reuseExistingServer: false,
+			timeout: 30_000,
+			stdout: 'pipe'
+		},
+		{
+			// Same binary as above, speaking OPC UA (#1324 stage 4). Same rules:
+			// not reused, killed with the run.
+			command: `"${devPlcBin}" --protocol opcua --port ${DEV_PLC_OPCUA_PORT}`,
+			port: DEV_PLC_OPCUA_PORT,
 			reuseExistingServer: false,
 			timeout: 30_000,
 			stdout: 'pipe'
