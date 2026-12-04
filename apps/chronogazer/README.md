@@ -14,8 +14,8 @@ URL にするときは `resolveAppPath()`（`src/lib/navigation.ts`）を通す�
 ## 現状
 
 R1 の各画面（監視・ヒストリカル・日報・期間 CSV・表示グループ・自由トレンド）
-が実データで動く。データの源は Hub 経由・SLMP・Modbus の 3 ドライバで、Hub
-なしの単体でも動く。トレンドの設計は
+が実データで動く。データの源は Hub 経由・SLMP・Modbus・OPC UA の 4 ドライバで、Hub
+なしの単体でも動く（Hub 経由のつなぎは OPC UA に置き換えて消す予定、#1324）。トレンドの設計は
 [../../docs/chronogazer/trend-design.md](../../docs/chronogazer/trend-design.md)、
 経緯と実機で確かめていない点は GitHub の Issue を参照。過去の実施計画は
 [../../docs/archive/r1-plan.md](../../docs/archive/r1-plan.md)。
@@ -574,6 +574,45 @@ Hub 経由のタグを banto-hub から購読しているとき、Hub が
 
 トリップ中は接続の状態も「キーがトリップ中」になり、キーの入力欄は出さない（キーを捨てさせない）。
 詳しくは [../../docs/hub/banto-hub-client-bootstrap.md](../../docs/hub/banto-hub-client-bootstrap.md) §5 / §10.6。
+
+## OPC UA でつなぐ（#1324 段 4）
+
+接続の種類に **OPC UA**（`opcua`）を選び、エンドポイント（例 `opc.tcp://127.0.0.1:4840/`）を入れる。
+記録項目のアドレスには NodeId を入れる（`ns=2;s=...` か `nsu=<名前空間の URI>;s=...`）。`ns=` の番号は
+相手のサーバーの再起動で変わることがあるので、`nsu=` を勧める。
+
+- **平文・匿名だけ**（SecurityPolicy None・Anonymous）。値は暗号化されずに流れ、相手のサーバーが本物かも
+  確かめない。接続の画面にもそう出る。暗号化・UserName は banto-opcua#54 の後（設計書 §5・§6 の段 7）。
+- 記録できるのは**数値と bit だけ**。文字列の記録項目は理由つきで断る（トレンド・統計・帳票は数値が前提）。
+- 品質: 相手が Uncertain を返すと「古い値（Stale）」として扱い、記録の行は値なし（null）にする。整数の型の
+  記録項目に小数・範囲外の値が来たら、そのタグだけ不良（Bad）にする（黙って丸めない）。
+- 記録の時刻は周期の時刻（この PC の時計）。相手の SourceTimestamp は記録に使わない。
+- 相手のサーバーが止まるとタグは不良になり、戻ると自動でつなぎ直す。
+
+### 小さな現場の推奨の構成：PLC は Hub だけが読む
+
+Hub と ChronoGazer の両方が同じ PLC へ SLMP・Modbus で直に読みに行くと、PLC の接続の数と負荷を食う
+（同時接続の数には機種ごとの上限がある。下の「PLC 側の設定」の専用ポートの方針も参照）。Hub を置く現場では、
+**PLC は Hub だけが読み、ChronoGazer は同じ PC の Hub の OPC UA サーバー（`opc.tcp://127.0.0.1:4840/`）から読む**
+構成を勧める。
+
+**Hub の OPC UA サーバーは既定で無効**なので、ChronoGazer に登録する前に Hub の側を整える。
+
+1. Hub の管理画面の「設定 > 接続」の「OPC UA」で「OPC UA サーバーを有効にする」を入れて保存する（admin のみ）。
+   同じ PC から読むなら Bind アドレスは既定の `127.0.0.1` のままにする（ループバックだけで待ち受ける）。
+2. 見出しの横の状態が「待受中」になり、「エンドポイント:」に実際の URL が出るのを待つ（初回は 10 秒ほどかかることが
+   ある）。ポートを既定の 4840 から変えていれば、その番号になる。
+3. ChronoGazer の OPC UA の接続には、2 で出たエンドポイントをそのまま入れる。
+
+- NodeId は Hub の管理画面の `/tags` の行のメニュー「OPC UA の NodeId をコピー」で写せる（admin のみ）。
+  形は `nsu=urn:banto:opcua:tags;s=<接続名>.<グループ名>.<タグ名>`。Hub の設定で名前空間の URI を変えると、
+  全部のタグが読めなくなる（`BadNodeIdUnknown`）。
+- 記録項目の型は `f64` を勧める（Hub の値は工学値で、整数の型だと小数が来たときに不良になる）。
+- Hub の OPC UA を LAN へ出して別の機械の ChronoGazer から読むのは、平文で流れることを受け入れた閉じた制御 LAN
+  の中だけにする（暗号化は banto-opcua#54 の後）。
+- Hub を置かない現場では、今までどおり ChronoGazer が SLMP・Modbus で直に読む。
+
+設計は [../../docs/chronogazer/opcua-client-design.md](../../docs/chronogazer/opcua-client-design.md)（§4・§5・§8）。
 
 ## PLC 側の設定（SLMP、三菱 iQ-R）
 

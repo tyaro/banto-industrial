@@ -1,7 +1,7 @@
 # ChronoGazer の OPC UA のクライアント（共有のドライバ）の設計
 
 作成日: 2026-11-24
-状態: **設計確定（2026-11-24 のオーナー決定を記録。§7 の 11 項目も同日に決めた。2026-11-26: §6 の段 1 の banto-opcua 側は v0.3.3 で済み、Hub の固定も v0.3.3 に上げた（#1332。None・Anonymous の公開は `with_none_endpoint(true)` で保つ）。段 2 のうち Hub のサーバーの側（型・説明・単位・レンジ）は 2026-11-27 に済んだ。管理画面の LAN への公開の注意は設定画面（ConnectivitySection.svelte「LAN への公開に注意」）に既にある。NodeId を写す口は `/tags` の行のメニュー「OPC UA の NodeId をコピー」で済んだ（admin のみ。Namespace URI が admin 限定の設定 API にあるため）。段 2 は完了。段 3 に着手: 最初の PR で `banto-driver-api` に品質と時刻の口を足した。2 本目で `crates/banto-driver-opcua`（周期 Read・Write、None・Anonymous、購読なし）を作った。`banto-drivers` への登録（2026-11-28、slmp・modbus-tcp の後ろ）と、接続の画面の「平文・匿名」の注意書き（Hub・ChronoGazer の両方）も済んだ。収集（`banto-collect`）は `read_batch_detailed` で読み、Uncertain は値つきの保存された Stale（値は現在値に保持・Hub の通常の画面では出さない、記録は値なし、しきい値は判定しない）にする（Good に見せない）。SourceTimestamp は現在値に載せ、Hub は機器の時刻（無ければ採取の時刻）を `source_time_ms` に出す。記録は周期の時刻のまま。素の `read_batch`（いま読む・接続の試験）は品質を持たないので Uncertain を Bad（`ItemError::Device`）にする）**
+状態: **設計確定（2026-11-24 のオーナー決定を記録。§7 の 11 項目も同日に決めた。2026-11-26: §6 の段 1 の banto-opcua 側は v0.3.3 で済み、Hub の固定も v0.3.3 に上げた（#1332。None・Anonymous の公開は `with_none_endpoint(true)` で保つ）。段 2 のうち Hub のサーバーの側（型・説明・単位・レンジ）は 2026-11-27 に済んだ。管理画面の LAN への公開の注意は設定画面（ConnectivitySection.svelte「LAN への公開に注意」）に既にある。NodeId を写す口は `/tags` の行のメニュー「OPC UA の NodeId をコピー」で済んだ（admin のみ。Namespace URI が admin 限定の設定 API にあるため）。段 2 は完了。段 3 に着手: 最初の PR で `banto-driver-api` に品質と時刻の口を足した。2 本目で `crates/banto-driver-opcua`（周期 Read・Write、None・Anonymous、購読なし）を作った。`banto-drivers` への登録（2026-11-28、slmp・modbus-tcp の後ろ）と、接続の画面の「平文・匿名」の注意書き（Hub・ChronoGazer の両方）も済んだ。収集（`banto-collect`）は `read_batch_detailed` で読み、Uncertain は値つきの保存された Stale（値は現在値に保持・Hub の通常の画面では出さない、記録は値なし、しきい値は判定しない）にする（Good に見せない）。SourceTimestamp は現在値に載せ、Hub は機器の時刻（無ければ採取の時刻）を `source_time_ms` に出す。記録は周期の時刻のまま。素の `read_batch`（いま読む・接続の試験）は品質を持たないので Uncertain を Bad（`ItemError::Device`）にする。段 4: ChronoGazer で string の記録項目を理由つきで断り、本物のサーバー相手の記録の一巡（nsu=・小数で Bad・Uncertain→Stale・停止と再接続・simulation）を試験にした（#1403、2026-12-05）。2 本目で Playwright の E2E（開発用 PLC の `--protocol opcua`）と §8 の案内（README）を足した。段 4 の残り: 購読、Windows の配布版・UaExpert・UaAnsiCServer での実機の確認）**
 関連: [#1324](https://github.com/tyaro/banto-industrial/issues/1324)（Hub 経由の専用のつなぎをやめ、OPC UA でつなぐ）、[#678](https://github.com/tyaro/banto-industrial/issues/678)（OPC UA のクライアントのドライバ）、[#383](https://github.com/tyaro/banto-industrial/issues/383)（3 ドライバの決定。この設計で改める）、[#700](https://github.com/tyaro/banto-industrial/pull/700)（OPC UA のクライアントは WASM の対象外）、[#1306](https://github.com/tyaro/banto-industrial/issues/1306)（記録の持ち主は ChronoGazer）、tyaro/banto-opcua の [ADR-0005](https://github.com/tyaro/banto-opcua/blob/v0.2.0/docs/adr/0005-client-as-hub-driver.md)・[ADR-0006](https://github.com/tyaro/banto-opcua/blob/v0.2.0/docs/adr/0006-client-subscription-latest-values.md)、提案 [banto-opcua#54](https://github.com/tyaro/banto-opcua/issues/54)（セキュリティ）・[#55](https://github.com/tyaro/banto-opcua/issues/55)（属性）・[#56](https://github.com/tyaro/banto-opcua/issues/56)（型）、[記録計要件](recorder-requirements.md) §7、[画面改善案](chronogazer-ui-improvement-proposal.md) §5、[タグサーバーの設計](../hub/tag-server-design.md) §3.4.1・§5.5、[Driver API の設計](../hub/driver/banto-driver-api-design.md)
 
 ## 1. 目的と範囲・決まったこと
@@ -225,7 +225,7 @@ Uncertain（Stale）と SourceTimestamp をドライバから渡すために、`
 - 接続の種類に OPC UA（`opcua`）が増える。登録簿に入れれば、`GET /api/drivers`・汎用のフォーム・MCP の `list_drivers`・`create_connection` にそのまま出る（§2.1）。画面に専用のコードはほぼ要らない。
 - 接続の画面に「平文・匿名でつないでいます」を出す（§5）。汎用のフォームにドライバが注意書きを出す口は無いので、`opcua` のときだけの表示を足した（2026-11-28。Hub は `ConnectionDrawer.svelte`、ChronoGazer は `tags/+page.svelte` の作成・編集のフォーム。文言と判定は各アプリの `driverNotices.ts`）。
 - 接続試験は `probe`（§3.2）で読む。
-- シミュレーションの接続（`simulation = true`）は、セッション型も `SimDevice` に差し替わる（§2.1）。OPC UA の接続でも使えるかは段 4 で確かめる。
+- シミュレーションの接続（`simulation = true`）は、セッション型も `SimDevice` に差し替わる（§2.1）。OPC UA の接続でも使えることを段 4 で確かめた（#1403 の `tests/opcua_collect_roundtrip.rs`、2026-12-05）。
 
 ### 4.2 記録項目の登録
 
@@ -295,4 +295,4 @@ Uncertain（Stale）と SourceTimestamp をドライバから渡すために、`
 - 小さな現場で Hub と ChronoGazer の両方が同じ PLC へ直に読みに行くと、PLC の接続の数と負荷を食う（SLMP・Modbus の同時接続の数には機種ごとの上限がある）。
 - そういう現場では **「PLC は Hub だけが読み、ChronoGazer は Hub の OPC UA から読む」** を推奨の構成として案内する（#1324）。読み方は購読（§3.7）にすると Hub の負荷も小さい。
 - Hub を置かない現場では、今までどおり ChronoGazer が SLMP・Modbus で直に読む。
-- 案内の置き場所（ChronoGazer の README・利用者の手引き・接続の画面の説明）は段 4 で決める。
+- 案内の置き場所は **ChronoGazer の README の「OPC UA でつなぐ」の節**にした（2026-12-05、段 4 の 2 本目）。接続の画面には平文・匿名の注意書きだけを出し、構成の推奨は README に寄せる。利用者の手引きを作るときはそこへ移す。
