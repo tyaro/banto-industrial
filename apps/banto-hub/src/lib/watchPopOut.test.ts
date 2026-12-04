@@ -1,0 +1,95 @@
+import { describe, expect, it } from 'vitest';
+import {
+	canPopOutPanel,
+	createLayoutSaveWatch,
+	panelPopOutLocalStorage,
+	panelWindowGate,
+	panelWindowKind,
+	panelWindowTitle,
+	popOutStorageKey
+} from './watchPopOut';
+
+describe('どのパネルを別窓に出せるか', () => {
+	it('watch だけ出せる', () => {
+		expect(canPopOutPanel('watch')).toBe(true);
+		for (const id of ['log', 'left', 'right', 'center', '', 'Watch']) {
+			expect(canPopOutPanel(id)).toBe(false);
+		}
+	});
+});
+
+describe('パネルの窓が描くもの', () => {
+	it('watch 以外は unknown で、題名は id のまま', () => {
+		expect(panelWindowKind('watch')).toBe('watch');
+		expect(panelWindowKind('log')).toBe('unknown');
+		expect(panelWindowTitle('watch')).toBe('見張り');
+		expect(panelWindowTitle('log')).toBe('log');
+	});
+
+	it('セッションの状態に応じて本文を決める（未ログインでもログイン画面へは送らない）', () => {
+		expect(panelWindowGate('watch', 'checking')).toBe('checking');
+		expect(panelWindowGate('watch', 'unauthenticated')).toBe('login-required');
+		expect(panelWindowGate('watch', 'unverified')).toBe('unverified');
+		expect(panelWindowGate('watch', 'ok')).toBe('watch');
+	});
+
+	it('知らない id はセッションに関わらず使えない', () => {
+		for (const auth of ['checking', 'ok', 'unauthenticated', 'unverified'] as const) {
+			expect(panelWindowGate('log', auth)).toBe('unknown-panel');
+		}
+	});
+});
+
+describe('出した id の記憶', () => {
+	function fakeStorage(initial: Record<string, string> = {}) {
+		const map = new Map(Object.entries(initial));
+		return {
+			map,
+			getItem: (k: string) => map.get(k) ?? null,
+			setItem: (k: string, v: string) => void map.set(k, v),
+			removeItem: (k: string) => void map.delete(k)
+		};
+	}
+
+	it('保存した id を読み、空にすると項目を消す', () => {
+		const s = fakeStorage();
+		const mem = panelPopOutLocalStorage('k', s);
+		expect(mem.load()).toEqual([]);
+		mem.save(['watch']);
+		expect(s.map.get('k')).toBe('["watch"]');
+		expect(mem.load()).toEqual(['watch']);
+		mem.save([]);
+		expect(s.map.has('k')).toBe(false);
+	});
+
+	it('配列でない・文字列でない要素は読まない', () => {
+		expect(panelPopOutLocalStorage('k', fakeStorage({ k: '{"a":1}' })).load()).toEqual([]);
+		expect(panelPopOutLocalStorage('k', fakeStorage({ k: '["watch",1,null]' })).load()).toEqual([
+			'watch'
+		]);
+	});
+
+	it('持ち主が分からないときは覚えない', () => {
+		expect(popOutStorageKey(null)).toBeNull();
+		expect(popOutStorageKey('acct:1')).toBe('banto.popout.v1.tags:acct:1');
+	});
+});
+
+describe('createLayoutSaveWatch', () => {
+	it('next() の後に保存された報告で true になる', async () => {
+		const w = createLayoutSaveWatch();
+		w.track(Promise.resolve('saved'));
+		let resolved = false;
+		const p = w.next().then((v) => {
+			resolved = v;
+		});
+		await Promise.resolve();
+		expect(resolved).toBe(false); // 呼ぶ前の報告では解けない
+		w.track(Promise.resolve('failed'));
+		await Promise.resolve();
+		expect(resolved).toBe(false); // 保存されなかった報告でも解けない
+		w.track(Promise.resolve('saved'));
+		await p;
+		expect(resolved).toBe(true);
+	});
+});

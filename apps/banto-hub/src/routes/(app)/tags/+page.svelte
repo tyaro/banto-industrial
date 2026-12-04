@@ -61,14 +61,21 @@
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { BantoGrid, type CellEdit, type GridColumn } from '@banto/grid-svelte';
-	import { isProviderError } from '@banto/admin-core';
+	import { currentSessionScope, isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { deferredDelete } from '#lib/banto/deferredDelete.svelte.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { mobileNavStore } from '#lib/mobileNav.svelte.js';
 	import { sharedTreeTarget } from '#lib/treeSelection.svelte.js';
 	import { createTagValueStream } from '#lib/banto/tagValueStream.svelte.js';
-	import { tagIdValueKey } from '#lib/banto/monitorValues.js';
+	import { buildWatchRowViews } from '#lib/watchRows.js';
+	import {
+		WATCH_PANEL_TITLE,
+		canPopOutPanel,
+		createLayoutSaveWatch,
+		popOutStorageKey
+	} from '#lib/watchPopOut.js';
+	import { createAppPanelPopOut } from '#lib/banto/popOut.js';
 	import {
 		tagValueCell,
 		tagValueSortKey,
@@ -2176,6 +2183,62 @@
 			toastStore.push('error', '配置を読み込めませんでした。今の配置のまま使えます。')
 	});
 	onDestroy(() => dockLayoutStore.dispose());
+	// 配置の保存の報告（`commit`）の答えを `saves` に渡す。別ウィンドウから戻した見張りが「保存された配置に
+	// 入った」と分かるまで、出した id の記憶を残すため（banto の `restore` の約束、#1019）。
+	const saves = createLayoutSaveWatch();
+	const reportLayout: typeof dockLayoutStore.commit = (layout, reason) => {
+		const outcome = dockLayoutStore.commit(layout, reason);
+		saves.track(outcome);
+		return outcome;
+	};
+
+	/**
+	 * #1281 PR2: 見張りの窓を OS の別ウィンドウへ（Tauri のシェルだけ。ブラウザでは `onPopOut` が
+	 * `undefined` で ⧉ は出ない）。別窓に出せるのは `watch` だけ（`canPopOutPanel`）。出すと dock からは
+	 * 隠し（`setVisible(false)`）、窓が閉じたら（`banto://panel-closed`、または起動時の `list` で窓が無い）
+	 * 既定の場所へ戻す（`dock.show`）。窓にいる間は dock の見張りは画面に出ていないので、`dock.isOnScreen`
+	 * に従う購読（`watchStream`）は自然に止まり、二重に購読しない。窓の中の画面は `/panel/watch`。
+	 * `connect()` は配置を読み込んだ後（下の `$effect`）。docs/hub/banto-hub-ui-improvement-proposal.md。
+	 */
+	const watchPopOutContent = { id: 'watch', title: WATCH_PANEL_TITLE };
+	const popOut = createAppPanelPopOut<{ id: string; title: string }>({
+		storageKey: popOutStorageKey(currentSessionScope().owner),
+		detach: async (c) => (await threePane?.setVisible(c.id, false)) === 'applied',
+		restore: (id) => {
+			const saved = saves.next();
+			dock.show(id);
+			// 窓にいる間にメインの窓で足した・外した分も、窓で外した分も、戻したときに読み直す。
+			if (id === 'watch') void watchStore.load();
+			return saved;
+		},
+		onError: () => toastStore.push('error', '別のウィンドウを開けませんでした。'),
+		onListError: () =>
+			toastStore.push(
+				'error',
+				'ウィンドウの状態を確かめられませんでした。見張りは「表示」から開けます。'
+			)
+	});
+	const watchPoppedOut = $derived(popOut.isPoppedOut('watch'));
+	const onPopOutPanel = popOut.onPopOut
+		? (content: { id: string; title: string }) => {
+				if (!canPopOutPanel(content.id)) {
+					toastStore.push('info', 'このパネルは別のウィンドウには出せません。');
+					return;
+				}
+				void popOut.onPopOut?.(content);
+			}
+		: undefined;
+	function focusWatchWindow(): void {
+		popOut.focus(watchPopOutContent).catch(() => {
+			toastStore.push('error', '見張りのウィンドウを前に出せませんでした。');
+		});
+	}
+	let popOutDisconnect: (() => void) | undefined;
+	let destroyed = false;
+	onDestroy(() => {
+		destroyed = true;
+		popOutDisconnect?.();
+	});
 	/** 部品の `onRestore` が知らせた最初の配置の作り方（`fresh`・`default` = 既定で始めた）。 */
 	let dockRestoreStatus: string | undefined;
 	let treeShown = $state(true);
@@ -2279,11 +2342,19 @@
 		dock,
 		narrow: () => layoutNarrow,
 		target: () => dockLayoutTarget,
-		commit: (saved, reason) => dockLayoutStore.commit(saved, reason)
+		commit: (saved, reason) => reportLayout(saved, reason)
 	});
 	/** 「表示」メニューの項目（左・右・区切り・レイアウトを既定に戻す）。 */
 	const viewItems = $derived(
-		logBand.viewItems(threePane?.viewMenuItems({ resetLayout: 'レイアウトを既定に戻す' }) ?? [])
+		logBand
+			.viewItems(threePane?.viewMenuItems({ resetLayout: 'レイアウトを既定に戻す' }) ?? [])
+			// 別ウィンドウへ出した見張りは、dock では隠れていても画面には出ている（チェックを付ける。選ぶと
+			// dock には出さず、窓を前に出す。`selectViewItem`）。
+			.map((item) =>
+				item.id === 'panel:watch' && item.kind === 'checkbox' && watchPoppedOut
+					? { ...item, checked: true }
+					: item
+			)
 	);
 
 	// 枠のマウント後に 1 回: 最初に出した配置を保存の口の基準にし（既定で始めたなら、その前に
@@ -2295,7 +2366,12 @@
 		dockLayoutAttached = true;
 		untrack(() => {
 			dockLayoutTarget.attach(dockRestoreStatus);
-			void dockLayoutStore.load();
+			// 別ウィンドウの見張りを dock へ戻す口は、配置を読み込んだ後に繋ぐ（先に戻すと、後から
+			// 当たる保存値に上書きされる。読み込みの失敗でも繋ぐ。`load()` は今の配置を残すだけ）。
+			const connectPopOut = (): void => {
+				if (!destroyed) popOutDisconnect = popOut.connect();
+			};
+			void dockLayoutStore.load().then(connectPopOut, connectPopOut);
 		});
 	});
 
@@ -2306,6 +2382,10 @@
 	 * チェックではなく「開く」操作として出す（タグモニタと同じ）。
 	 */
 	function selectViewItem(item: { id: string; onSelect: () => void }): void {
+		if (item.id === 'panel:watch' && watchPoppedOut) {
+			focusWatchWindow();
+			return;
+		}
 		item.onSelect();
 		if (!layoutNarrow) return;
 		const id = item.id === 'panel:left' ? 'left' : item.id === 'panel:right' ? 'right' : null;
@@ -3540,27 +3620,19 @@
 			watchStore.retryNow();
 		}
 	});
-	const watchRows = $derived.by((): WatchRowView[] => {
-		// タグ一覧を読む前は、全部が「確かめられない」に見えるので出さない。
-		if (!registryLoaded) return [];
-		return watchIds.map((id): WatchRowView => {
-			const t = watchTagById.get(id);
-			// タグ一覧に無い id: 確かめられない保存の項目（値は出さない。「外す」で外せる）。
-			if (t === undefined) return { id, unverified: true };
-			// 値は ID で引く。名前の列はページのタグ一覧の名前（改名は一覧の読み直しで反映）。
-			const key = tagIdValueKey(t.id);
-			const cell = tagValueCell(watchStream.values, key, t.unit, watchStream.mode);
-			return {
-				id: t.id,
-				name: externalNameForTag(t),
-				value: cell.value,
-				qualityClass: cell.qualityClass,
-				qualityLabel: cell.qualityLabel,
-				time: tagValueTime(watchStream.values, key, watchStream.mode),
-				flashing: watchStream.isFlashing(key)
-			};
-		});
-	});
+	// 行の組み立て（一覧を読む前は出さない・一覧に無い id は「確かめられない」の行・値は ID で引く）は
+	// `buildWatchRowViews`（別ウィンドウの `/panel/watch` と共有）。名前は一覧の名前（改名は読み直しで反映）。
+	const watchRows = $derived.by((): WatchRowView[] =>
+		buildWatchRowViews({
+			ids: watchIds,
+			loaded: registryLoaded,
+			tagById: watchTagById,
+			nameOf: externalNameForTag,
+			values: watchStream.values,
+			mode: watchStream.mode,
+			isFlashing: (key) => watchStream.isFlashing(key)
+		})
+	);
 
 	/** 見張りに足す対象: 選択モードなら選んだ行、そうでなければ属性に出している行。 */
 	const watchAddTargets = $derived.by((): number[] => {
@@ -3572,7 +3644,11 @@
 		if (ids.length === 0) return;
 		const result = applyWatchOp({ kind: 'add', ids });
 		// 上限の判定はここでは仮（口の周回で確かめた後に `onChange` で知らせる）。
-		if ((result.added > 0 || result.overLimit > 0) && !dock.isVisible('watch')) dock.show('watch');
+		// 別ウィンドウに出している間は dock には出さず（二重に出さない）、窓を前に出す。
+		if (result.added > 0 || result.overLimit > 0) {
+			if (watchPoppedOut) focusWatchWindow();
+			else if (!dock.isVisible('watch')) dock.show('watch');
+		}
 		if (result.added === 0 && result.overLimit === 0) {
 			toastStore.push('info', '選んだタグはすでに見張りにあります。');
 		}
@@ -7549,7 +7625,8 @@
 			{dock}
 			initialLayout={dockLayoutTarget.initialLayout}
 			onRestore={(status) => (dockRestoreStatus = status)}
-			onLayoutCommit={dockLayoutStore.commit}
+			onLayoutCommit={reportLayout}
+			onPopOut={onPopOutPanel}
 			bind:leftOpen={treeShown}
 			bind:rightOpen={rightShown}
 			bind:narrow={layoutNarrow}

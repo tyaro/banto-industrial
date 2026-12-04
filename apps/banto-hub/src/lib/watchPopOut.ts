@@ -1,0 +1,117 @@
+/**
+ * 見張りの窓を OS の別ウィンドウへ出す（#1281 PR2）の、DOM・Tauri に触れない部分。
+ *
+ * 経路: `/tags` の dock の ⧉ → banto の `createPanelPopOut`（`#lib/banto/popOut.ts`）→ シェルの
+ * `banto-tauri-panel` plugin が Hub の今の origin の `/panel/{id}` を新しい窓で開く。窓の中の
+ * 画面は `routes/panel/[id]/+page.svelte`。窓には IPC が無く、Tauri の API は呼ばない。
+ *
+ * ここに置くのは（試験できるように）:
+ * - どのパネルを別窓に出せるか（今は `watch` だけ。他のパネルの ⧉ は何もしない）。
+ * - パネルの窓がどの画面を描くか（`panelWindowKind`）と、窓の題名。
+ * - セッションの状態から、窓が描くものを決める（`panelWindowGate`。ログイン画面へは飛ばさず案内だけ）。
+ * - 出した id の記憶（localStorage。メインの窓が先に閉じても、次の起動で dock に戻すため、#1013）。
+ * - dock の配置の保存の結果を、`restore` が返す「保存済み」の約束にする（`createLayoutSaveWatch`、#1019）。
+ *   banto の admin-template の同名の部品と同じ働き（admin-core は import しない決まりなので、各アプリが持つ）。
+ */
+
+/** 別窓に出せるパネルの id（plugin が受ける文字は ASCII の英数・`-`・`_`、64 文字まで）。 */
+export const POP_OUT_PANEL_IDS: readonly string[] = ['watch'];
+
+/** 見張りの窓の題名（dock のタブ・窓のタイトル・`<title>` で同じ文字にする）。 */
+export const WATCH_PANEL_TITLE = '見張り';
+
+/** 別窓に出せるパネルか。 */
+export function canPopOutPanel(id: string): boolean {
+	return POP_OUT_PANEL_IDS.includes(id);
+}
+
+/** パネルの窓が描くもの。 */
+export type PanelWindowKind = 'watch' | 'unknown';
+
+export function panelWindowKind(id: string): PanelWindowKind {
+	return id === 'watch' ? 'watch' : 'unknown';
+}
+
+/** 窓の題名（`<title>`）。知らない id は id をそのまま出す。 */
+export function panelWindowTitle(id: string): string {
+	return panelWindowKind(id) === 'watch' ? WATCH_PANEL_TITLE : id;
+}
+
+/** パネルの窓のセッションの確かめの結果。 */
+export type PanelAuthState = 'checking' | 'ok' | 'unauthenticated' | 'unverified';
+
+/** 窓の本文の決め。`unknown` の id はセッションに関わらず「使えません」だけ出す。 */
+export type PanelWindowGate =
+	'checking' | 'login-required' | 'unverified' | 'unknown-panel' | 'watch';
+
+export function panelWindowGate(id: string, auth: PanelAuthState): PanelWindowGate {
+	if (panelWindowKind(id) === 'unknown') return 'unknown-panel';
+	if (auth === 'checking') return 'checking';
+	if (auth === 'unauthenticated') return 'login-required';
+	if (auth === 'unverified') return 'unverified';
+	return 'watch';
+}
+
+/** 出した id の記憶（`createPanelPopOut` の `storage`）。 */
+export interface PanelPopOutStorage {
+	load: () => string[];
+	save: (ids: string[]) => void;
+}
+
+/** 出した id を 1 つの localStorage の項目（id の JSON 配列、空なら消す）に記憶する。 */
+export function panelPopOutLocalStorage(
+	key: string,
+	storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = localStorage
+): PanelPopOutStorage {
+	return {
+		load: () => {
+			const raw = storage.getItem(key);
+			if (raw === null) return [];
+			const value: unknown = JSON.parse(raw);
+			return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+		},
+		save: (ids) => {
+			if (ids.length === 0) storage.removeItem(key);
+			else storage.setItem(key, JSON.stringify(ids));
+		}
+	};
+}
+
+/** 出した id を覚える項目のキー（持ち主ごと。dock の配置の保存の持ち主と同じ）。 */
+export function popOutStorageKey(owner: string | null): string | null {
+	return owner === null ? null : `banto.popout.v1.tags:${owner}`;
+}
+
+/** `createLayoutSaveWatch()`: 「今からの配置が保存された」を待つ口。 */
+export interface LayoutSaveWatch {
+	/** dock の `commit` の答え（`'saved'` だけが保存済み）を、報告のたびに順に渡す。 */
+	track: (outcome: Promise<string>) => void;
+	/** 呼んだ後の報告が保存されたら `true` で解ける。保存されない間は保留のまま。 */
+	next: () => Promise<boolean>;
+}
+
+export function createLayoutSaveWatch(): LayoutSaveWatch {
+	let reports = 0;
+	let waiting: { after: number; resolve: (saved: boolean) => void }[] = [];
+	return {
+		track: (outcome) => {
+			const report = ++reports;
+			void outcome.then(
+				(result) => {
+					if (result !== 'saved') return;
+					const answered = waiting.filter((w) => w.after < report);
+					waiting = waiting.filter((w) => w.after >= report);
+					for (const w of answered) w.resolve(true);
+				},
+				() => {}
+			);
+		},
+		next: () => {
+			const after = reports;
+			return new Promise<boolean>((resolve) => waiting.push({ after, resolve }));
+		}
+	};
+}
+
+/** 窓の中で、メインの窓での一覧の変更を取り込む間隔（ms）。窓が見えている間だけ。 */
+export const PANEL_WATCH_REFRESH_MS = 5000;
