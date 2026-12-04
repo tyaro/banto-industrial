@@ -1,16 +1,21 @@
 /**
  * #1281 PR2: 見張りの窓を OS の別ウィンドウへ出す画面の受け入れテスト（ブラウザ版）。
  *
- * Tauri のシェルは動かさない（実機の確認は別）。ブラウザで確かめられるのは次の 4 つ:
+ * Tauri のシェルは動かさない（実機の確認は別）。ブラウザで確かめられるのは次の 6 つ:
  * 1. `/tags` では別ウィンドウへ出す ⧉ のボタンが出ない（`onPopOut` は Tauri のときだけ渡す）。
  * 2. `/panel/watch` を未ログインで開くと、ログイン画面へ遷移せず「メインの窓でログイン」の案内だけが出る。
  * 3. `/panel/log` のような知らない id は「この窓は使えません」だけ（ログイン済みでも）。
- * 4. ログイン済みで `/panel/watch` を開くと、保存した見張りの一覧が外部名で描かれ、`<title>` は「見張り」。
+ * 4. 切符（`#panel-session=<切符>`）を持つ `/panel/watch` は、開いた窓から受け取ったセッションで、保存した
+ *    見張りの一覧を外部名で描き、`<title>` は「見張り」（tyaro/banto#1128）。ブラウザには pop-out が無いので、
+ *    開いた窓（メインの窓の `sharePanelSession`）の役は試験が同じ context のページで `BroadcastChannel` に
+ *    答えて務める（banto の受け渡しの形 `{ banto: 'panel-session', v: 1, ... }`）。
+ * 5. 開いた窓がセッションを手放すと「ログインが必要」になって見張りの行を残さず、また渡すと戻る。
+ * 6. 切符の無い `/panel/watch` は、同じブラウザがログイン済みでも「ログインが必要」（web storage を読まない）。
  *
  * 最初と最後に保存した見張りの一覧を消す（後の spec のため）。
  */
 import { expect, test, type Page } from '@playwright/test';
-import { CSRF_HEADERS, fetchAuthToken, injectAuthToken } from './banto-hub-auth';
+import { CSRF_HEADERS, TOKEN_STORAGE_KEY, fetchAuthToken, injectAuthToken } from './banto-hub-auth';
 
 const RUN_ID = Date.now();
 const CONNECTION_NAME = `e2e-popout-plc-${RUN_ID}`;
@@ -36,7 +41,8 @@ test.describe.serial('banto-hub 見張りの別ウィンドウ (#1281 PR2)', () 
 	}
 
 	test.beforeAll(async ({ browser }) => {
-		page = await browser.newPage({ viewport: WIDE });
+		// 同じ context のページの間で `BroadcastChannel` が届くよう、context から作る（4〜6）。
+		page = await (await browser.newContext({ viewport: WIDE })).newPage();
 		await page.goto('/login');
 		const token = await fetchAuthToken(page.request);
 		await injectAuthToken(page, token);
@@ -89,7 +95,7 @@ test.describe.serial('banto-hub 見張りの別ウィンドウ (#1281 PR2)', () 
 		await page.request.delete(`/api/tags/${tagId}`, { headers: authedHeaders });
 		await page.request.delete(`/api/collection-groups/${groupId}`, { headers: authedHeaders });
 		await page.request.delete(`/api/plc-connections/${connectionId}`, { headers: authedHeaders });
-		await page.close();
+		await page.context().close();
 	});
 
 	test('1. ブラウザの /tags には別ウィンドウへ出すボタンが出ない', async () => {
@@ -125,12 +131,92 @@ test.describe.serial('banto-hub 見張りの別ウィンドウ (#1281 PR2)', () 
 		await expect(page.getByTestId('watch-window')).toHaveCount(0);
 	});
 
-	test('4. ログイン済みの /panel/watch は見張りの一覧を描き、題名は「見張り」', async () => {
-		await page.goto('/panel/watch');
-		await expect(page).toHaveTitle('見張り');
-		await expect(page.getByTestId('watch-window')).toBeVisible();
-		const rows = page.getByTestId('watch-row');
-		await expect(rows).toHaveCount(1);
-		await expect(rows.first()).toContainText(NAME_A);
+	const TICKET = '0123456789abcdef0123456789abcdef';
+
+	/** 開いた窓（メインの窓）の役: 切符 `TICKET` の `watch` の問いにだけ、今のトークンで答える。 */
+	async function actAsOpener(token: string | null): Promise<void> {
+		await page.evaluate(
+			({ ticket, token }) => {
+				const w = window as unknown as {
+					__e2eOpener?: { channel: BroadcastChannel; token: string | null };
+				};
+				if (!w.__e2eOpener) {
+					const channel = new BroadcastChannel('banto.auth.panel-session');
+					const opener = { channel, token: null as string | null };
+					channel.onmessage = (event) => {
+						const m = event.data as Record<string, unknown> | null;
+						if (
+							m?.banto === 'panel-session' &&
+							m.v === 1 &&
+							m.type === 'request' &&
+							m.panel === 'watch' &&
+							m.ticket === ticket
+						) {
+							channel.postMessage({
+								banto: 'panel-session',
+								v: 1,
+								type: 'session',
+								ticket,
+								token: opener.token
+							});
+						}
+					};
+					w.__e2eOpener = opener;
+				}
+				w.__e2eOpener.token = token;
+				w.__e2eOpener.channel.postMessage({
+					banto: 'panel-session',
+					v: 1,
+					type: 'session',
+					ticket,
+					token
+				});
+			},
+			{ ticket: TICKET, token }
+		);
+	}
+
+	test('4. 切符を持つ /panel/watch は受け取ったセッションで見張りの一覧を描き、題名は「見張り」', async () => {
+		await page.goto('/tags');
+		await actAsOpener(authedHeaders.Authorization.replace(/^Bearer /, ''));
+		const panel = await page.context().newPage();
+		try {
+			await panel.goto(`/panel/watch#panel-session=${TICKET}`);
+			await expect(panel).toHaveTitle('見張り');
+			await expect(panel.getByTestId('watch-window')).toBeVisible();
+			const rows = panel.getByTestId('watch-row');
+			await expect(rows).toHaveCount(1);
+			await expect(rows.first()).toContainText(NAME_A);
+
+			// 5. 開いた窓が手放す → ログインが必要（行を残さない）→ また渡す → 戻る。
+			await actAsOpener(null);
+			await expect(panel.getByTestId('panel-status-login-required')).toBeVisible();
+			await expect(panel.getByTestId('watch-row')).toHaveCount(0);
+			await actAsOpener(authedHeaders.Authorization.replace(/^Bearer /, ''));
+			await expect(panel.getByTestId('watch-row')).toHaveCount(1);
+		} finally {
+			await panel.close();
+		}
+	});
+
+	test('6. 切符の無い /panel/watch は、web storage にトークンがあってもログインが必要', async () => {
+		const panel = await page.context().newPage();
+		try {
+			// メインの窓の provider が読む置き場（sessionStorage・localStorage）にトークンを置いても読まない。
+			await panel.addInitScript(
+				([key, token]) => {
+					window.sessionStorage.setItem(key, token);
+					window.localStorage.setItem(key, token);
+				},
+				[TOKEN_STORAGE_KEY, authedHeaders.Authorization.replace(/^Bearer /, '')]
+			);
+			await panel.goto('/panel/watch');
+			await expect(panel.getByTestId('panel-status-login-required')).toBeVisible();
+			await expect(panel.getByTestId('watch-window')).toHaveCount(0);
+		} finally {
+			// 同じ context のメインの窓が読み込むと loopback の掃除で失効させるので、残さない。
+			await panel.evaluate((key) => window.localStorage.removeItem(key), TOKEN_STORAGE_KEY);
+			await panel.close();
+		}
 	});
 });

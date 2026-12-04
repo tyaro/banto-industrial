@@ -36,6 +36,16 @@ describe('パネルの窓が描くもの', () => {
 		expect(panelWindowGate('watch', 'ok')).toBe('watch');
 	});
 
+	it('確かめた世代と今の世代が違えば、ok でも見張りを描かない（別の利用者に前の行を見せない）', () => {
+		expect(panelWindowGate('watch', 'ok', { checked: 3, current: 3 })).toBe('watch');
+		expect(panelWindowGate('watch', 'ok', { checked: 3, current: 4 })).toBe('checking');
+		expect(panelWindowGate('watch', 'ok', { checked: null, current: 4 })).toBe('checking');
+		// ログインが要る・確かめられない、はそのまま出す。
+		expect(panelWindowGate('watch', 'unauthenticated', { checked: 3, current: 4 })).toBe(
+			'login-required'
+		);
+	});
+
 	it('知らない id はセッションに関わらず使えない', () => {
 		for (const auth of ['checking', 'ok', 'unauthenticated', 'unverified'] as const) {
 			expect(panelWindowGate('log', auth)).toBe('unknown-panel');

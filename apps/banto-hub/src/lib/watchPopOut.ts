@@ -6,7 +6,7 @@
  * 画面は `routes/panel/[id]/+page.svelte`。窓には IPC が無く、Tauri の API は呼ばない。
  *
  * ここに置くのは（試験できるように）:
- * - どのパネルを別窓に出せるか（今は `watch` だけ。他のパネルの ⧉ は何もしない）。
+ * - どのパネルを別窓に出せるか（今は `watch` だけ。他のパネルには ⧉ を出さない）。
  * - パネルの窓がどの画面を描くか（`panelWindowKind`）と、窓の題名。
  * - セッションの状態から、窓が描くものを決める（`panelWindowGate`。ログイン画面へは飛ばさず案内だけ）。
  * - 出した id の記憶（localStorage。メインの窓が先に閉じても、次の起動で dock に戻すため、#1013）。
@@ -20,7 +20,7 @@ export const POP_OUT_PANEL_IDS: readonly string[] = ['watch'];
 /** 見張りの窓の題名（dock のタブ・窓のタイトル・`<title>` で同じ文字にする）。 */
 export const WATCH_PANEL_TITLE = '見張り';
 
-/** 別窓に出せるパネルか。dock の ⧉ はパネルごとに出し分けられないので、他のパネルはトーストだけ（回り道、tyaro/banto#1127 に提案）。 */
+/** 別窓に出せるパネルか。他のパネルは dock の caps の `popOut: false` で ⧉ を出さない（banto v11.1.0、tyaro/banto#1127）。 */
 export function canPopOutPanel(id: string): boolean {
 	return POP_OUT_PANEL_IDS.includes(id);
 }
@@ -44,11 +44,22 @@ export type PanelAuthState = 'checking' | 'ok' | 'unauthenticated' | 'unverified
 export type PanelWindowGate =
 	'checking' | 'login-required' | 'unverified' | 'unknown-panel' | 'watch';
 
-export function panelWindowGate(id: string, auth: PanelAuthState): PanelWindowGate {
+/**
+ * `session`: 確かめたセッションの世代（`checked`、確かめ中は `null`）と controller の今の世代
+ * （`current`）。違えば `ok` でも見張りを描かない（`checking`）: 世代が動いた（開いたメインの窓の
+ * ログアウト・別の利用者のログイン、tyaro/banto#1128）その描画から、前の世代で読んだ行を出さない。
+ * 確かめ直し（`panelSessionAction`）が済むと、新しい世代の `WatchWindow` を空から作る。
+ */
+export function panelWindowGate(
+	id: string,
+	auth: PanelAuthState,
+	session?: { checked: number | null; current: number }
+): PanelWindowGate {
 	if (panelWindowKind(id) === 'unknown') return 'unknown-panel';
 	if (auth === 'checking') return 'checking';
 	if (auth === 'unauthenticated') return 'login-required';
 	if (auth === 'unverified') return 'unverified';
+	if (session && session.checked !== session.current) return 'checking';
 	return 'watch';
 }
 

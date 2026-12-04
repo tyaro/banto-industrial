@@ -111,6 +111,7 @@
 		defaultDockMessages,
 		createThreePaneLayoutTarget,
 		ThreePaneDock,
+		type DockCapabilities,
 		type DockLayout,
 		type DockNode
 	} from '@banto/dock-svelte';
@@ -2194,7 +2195,8 @@
 
 	/**
 	 * #1281 PR2: 見張りの窓を OS の別ウィンドウへ（Tauri のシェルだけ。ブラウザでは `onPopOut` が
-	 * `undefined` で ⧉ は出ない）。別窓に出せるのは `watch` だけ（`canPopOutPanel`）。出すと dock からは
+	 * `undefined` で ⧉ は出ない）。別窓に出せるのは `watch` だけ（`canPopOutPanel`。ほかのパネルは
+	 * caps の `popOut: false` で ⧉ を出さない＝`dockCapabilities`、banto v11.1.0）。出すと dock からは
 	 * 隠し（`setVisible(false)`）、窓が閉じたら（`banto://panel-closed`、または起動時の `list` で窓が無い）
 	 * 既定の場所へ戻す（`dock.show`）。窓にいる間は dock の見張りは画面に出ていないので、`dock.isOnScreen`
 	 * に従う購読（`watchStream`）は自然に止まり、二重に購読しない。窓の中の画面は `/panel/watch`。
@@ -2219,15 +2221,9 @@
 			)
 	});
 	const watchPoppedOut = $derived(popOut.isPoppedOut('watch'));
-	const onPopOutPanel = popOut.onPopOut
-		? (content: { id: string; title: string }) => {
-				if (!canPopOutPanel(content.id)) {
-					toastStore.push('info', 'このパネルは別のウィンドウには出せません。');
-					return;
-				}
-				void popOut.onPopOut?.(content);
-			}
-		: undefined;
+	/** 別窓に出せないパネルは ⧉ を出さない（`undock` は変えないので、画面の中で浮かせるのは従来どおり）。 */
+	const dockCapabilities = (id: string): DockCapabilities | undefined =>
+		canPopOutPanel(id) ? undefined : { popOut: false };
 	function focusWatchWindow(): void {
 		popOut.focus(watchPopOutContent).catch(() => {
 			toastStore.push('error', '見張りのウィンドウを前に出せませんでした。');
@@ -7639,7 +7635,8 @@
 			initialLayout={dockLayoutTarget.initialLayout}
 			onRestore={(status) => (dockRestoreStatus = status)}
 			onLayoutCommit={reportLayout}
-			onPopOut={onPopOutPanel}
+			onPopOut={popOut.onPopOut}
+			capabilities={dockCapabilities}
 			bind:leftOpen={treeShown}
 			bind:rightOpen={rightShown}
 			bind:narrow={layoutNarrow}

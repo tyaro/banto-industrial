@@ -6,8 +6,15 @@
 	 * 窓だけが持つので、未ログインでもここから `/login` へは遷移せず、案内だけ出す。
 	 *
 	 * - 描くのは `id` が `watch` のときだけ（`panelWindowGate`）。ほかの id は「この窓は使えません」。
-	 * - セッションは `resolveSettled(getSessionController())`（ログイン済みの token は同じ origin の
-	 *   localStorage から読む）。確かめられなかった（500・到達不能）ときは、ログアウトとは別の文言。
+	 * - セッションは、この窓を開いたメインの窓から受け取る（banto v11.1.0 の
+	 *   `createPanelSessionAuthProvider`、tyaro/banto#1128。`#lib/banto/setup.ts`・`panelSession.ts`）。
+	 *   切符は URL の fragment、トークンはメモリだけ（web storage を読まず・書かない）。確かめは
+	 *   `resolveSettled(getSessionController())`。引き継げない（切符が無い＝手で開いた・開いたメインの窓が
+	 *   ログアウトした・閉じた・黙った）ときだけ「ログインが必要」で、開いた窓がログインし直せば戻る。
+	 *   確かめられなかった（500・到達不能）ときは、ログアウトとは別の文言。
+	 * - 描く中身はセッションの世代ごと: 世代が動いたら（ログアウト・別の利用者のログイン）その描画から
+	 *   見張りを外し（`panelWindowGate` の `session`）、確かめ直してから新しい `WatchWindow` を空から作る。
+	 *   別の利用者に変わっても、前の利用者の行は描かない。
 	 * - `<title>` はシェルが窓に付ける題名と同じ（読み込み中に変わらないように）。
 	 * - 窓には IPC が無い。この画面は Tauri の API を呼ばない（`WatchWindow` も同じ）。
 	 * ブラウザのタブでも同じコードで開ける（E2E はそれで確かめる）。
@@ -26,13 +33,18 @@
 
 	const id = $derived(page.params.id ?? '');
 	let auth: PanelAuthState = $state('checking');
-	const gate = $derived(panelWindowGate(id, auth));
 
-	// 確かめたセッションの世代。controller の世代が動いたら（失効・別の持ち主・別タブのログイン／
-	// ログアウト）、前の利用者の中身を残さないよう `WatchWindow` を外して確かめ直す
+	// 確かめたセッションの世代。controller の世代が動いたら（失効・開いたメインの窓のログアウト・
+	// 別の利用者のログイン）、前の利用者の中身を残さないよう `WatchWindow` を外して確かめ直す
 	// （`(app)/+layout.svelte` の配線①と同じ口。`panelSessionAction`）。
 	const controller = getSessionController();
 	let checkedGeneration: number | null = $state(null);
+	const gate = $derived(
+		panelWindowGate(id, auth, {
+			checked: checkedGeneration,
+			current: controller.snapshot.generation
+		})
+	);
 
 	async function check(): Promise<void> {
 		await bantoReady;
@@ -68,7 +80,8 @@
 	<p class="status" data-testid="panel-status-checking">確認しています…</p>
 {:else if gate === 'login-required'}
 	<p class="status" data-testid="panel-status-login-required">
-		ログインが必要です。メインの窓でログインしてから、この窓を開き直してください。
+		ログインが必要です。この窓を開いたメインの窓でログインすると、ここにも表示されます。表示されない
+		ときは、メインの窓の見張りの ⧉ から開き直してください。
 	</p>
 {:else if gate === 'unverified'}
 	<p class="status" data-testid="panel-status-unverified">{SESSION_CHECK_FAILED_MESSAGE}</p>
