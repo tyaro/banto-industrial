@@ -65,9 +65,13 @@ function setup(options: {
 	remote?: string;
 	session?: () => boolean;
 	beforeBaseline?: () => void;
+	onLoadError?: (error: unknown) => void;
+	/** provider の `get` の差し替え（失敗・遅延の試験用）。 */
+	get?: (key: string) => Promise<{ value: string | null; revision: string }>;
 }) {
 	const storage = options.storage ?? new MemoryStorage();
 	const remote = fakeProvider(options.remote);
+	if (options.get) remote.provider.get = options.get as never;
 	const pane = fakePane(saved(0.2));
 	let mounted: ReturnType<typeof fakePane> | undefined;
 	const target = createThreePaneLayoutTarget(createDockState(), () => mounted);
@@ -79,7 +83,8 @@ function setup(options: {
 			owner: options.owner === undefined ? 'acct:1' : options.owner
 		} as unknown as SessionScope,
 		isCurrent: () => (options.session ?? (() => true))(),
-		...(options.beforeBaseline ? { beforeBaseline: options.beforeBaseline } : {})
+		...(options.beforeBaseline ? { beforeBaseline: options.beforeBaseline } : {}),
+		...(options.onLoadError ? { onLoadError: options.onLoadError } : {})
 	});
 	return {
 		storage,
@@ -191,6 +196,54 @@ describe('createHubDockLayoutStore（持ち主の照合）', () => {
 		await loading;
 		await settle();
 		expect(t.pane.restoreLayout).not.toHaveBeenCalled();
+	});
+});
+
+describe('createHubDockLayoutStore（banto v11 の読み込み）', () => {
+	it('有効な写しがあり GET だけ失敗しても、表示と写しは写しのまま残り、onLoadError は 1 回', async () => {
+		const storage = new MemoryStorage();
+		storage.setItem(LOCAL_KEY, saved(0.3));
+		const onLoadError = vi.fn();
+		const t = setup({
+			storage,
+			onLoadError,
+			get: async () => {
+				throw new Error('offline');
+			}
+		});
+		expect(t.target.initialLayout).toBe(saved(0.3));
+		// 部品は写しから描いた（代役の配置を写しと同じにする）。
+		t.pane.set(saved(0.3));
+		t.mount('restored');
+		await t.store.load();
+		await settle();
+		// 既定へ上書きしない（表示も写しも写しの値のまま）。
+		expect(t.pane.restoreLayout).not.toHaveBeenCalled();
+		expect(t.storage.getItem(LOCAL_KEY)).toBe(saved(0.3));
+		expect(t.remote.set).not.toHaveBeenCalled();
+		expect(onLoadError).toHaveBeenCalledTimes(1);
+	});
+
+	it('GET が遅い間の利用者の変更は、遅れて届いた答えで巻き戻らず書かれる', async () => {
+		vi.useFakeTimers();
+		let release: (v: { value: string | null; revision: string }) => void = () => {};
+		const t = setup({
+			get: () =>
+				new Promise((resolve) => {
+					release = resolve;
+				})
+		});
+		t.mount('fresh');
+		const loading = t.store.load();
+		const outcome = t.store.commit(JSON.parse(saved(0.4)), 'user');
+		release({ value: saved(0.35), revision: '0' });
+		await loading;
+		await vi.advanceTimersByTimeAsync(600);
+		expect(await outcome).toBe('saved');
+		// 答え（0.35）は当てない。利用者の配置が書かれる。
+		expect(t.pane.restoreLayout).not.toHaveBeenCalledWith(saved(0.35));
+		expect(t.remote.set).toHaveBeenCalledWith(SETTING_KEY, saved(0.4));
+		expect(t.storage.getItem(LOCAL_KEY)).toBe(saved(0.4));
 	});
 });
 

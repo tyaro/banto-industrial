@@ -24,6 +24,11 @@
  * `initialLayout={target.initialLayout}`・`onLayoutCommit={store.commit}`、枠のマウント後に
  * `target.attach(onRestore の status)` → `store.load()`、ページを離れるときに `store.dispose()`。
  * 低い画面でログを帯で始める補正は `beforeBaseline`（`dockLogBand.svelte.ts`）。
+ *
+ * banto v11（tyaro/banto#1118）: 読み込みの失敗（provider が投げる・get が reject）のとき `load()` は表示・写し・
+ * 基準・待っている書き込みに触らない（今の表示を残す）。ここでも**既定に戻さない**。`onLoadError` で知らせるだけ。
+ * `userWinsOverLoad: true` は、`/tags` が読み込み中も配置を操作できる画面なので、答えが届く前の利用者の変更を
+ * 遅れて来た答えで巻き戻さず、利用者の配置を残して書くため。
  */
 import {
 	currentSessionScope,
@@ -52,6 +57,8 @@ export interface HubDockLayoutStoreOptions {
 	scope?: SessionScope;
 	/** `scope` がまだ今のセッションか。既定は `isCurrentSessionScope`（試験で差し替える）。 */
 	isCurrent?: (scope: SessionScope) => boolean;
+	/** 読み込みの失敗を 1 回だけ知らせる（今の表示は残る。既定に戻さない）。 */
+	onLoadError?: (error: unknown) => void;
 }
 
 /** `/tags` などのページの配置の保存（上の doc）。コンポーネントの初期化中に作る。 */
@@ -69,6 +76,8 @@ export function createHubDockLayoutStore(
 		scope: options.scope ?? currentSessionScope(),
 		isCurrent: options.isCurrent ?? isCurrentSessionScope,
 		...(options.storage !== undefined ? { storage: options.storage } : {}),
+		userWinsOverLoad: true,
+		...(options.onLoadError ? { onLoadError: options.onLoadError } : {}),
 		validate: (json) => (parseStoredDockLayout(json) === undefined ? null : json),
 		...(options.beforeBaseline ? { beforeBaseline: options.beforeBaseline } : {})
 	});

@@ -2171,7 +2171,9 @@
 	// （`logBand` は下で作る。呼ばれるのは枠のマウントの後）。
 	const dockLayoutStore = createHubDockLayoutStore('tags', {
 		target: dockLayoutTarget,
-		beforeBaseline: () => logBand.beforeBaseline()
+		beforeBaseline: () => logBand.beforeBaseline(),
+		onLoadError: () =>
+			toastStore.push('error', '配置を読み込めませんでした。今の配置のまま使えます。')
 	});
 	onDestroy(() => dockLayoutStore.dispose());
 	/** 部品の `onRestore` が知らせた最初の配置の作り方（`fresh`・`default` = 既定で始めた）。 */
