@@ -2342,7 +2342,20 @@
 		dock,
 		narrow: () => layoutNarrow,
 		target: () => dockLayoutTarget,
-		commit: (saved, reason) => reportLayout(saved, reason)
+		commit: (saved, reason) => reportLayout(saved, reason),
+		// 「レイアウトを既定に戻す」で dock が自分で見張りを取り戻すので、別ウィンドウの見張りは閉じる
+		// （banto の `closeWindows`。閉じられなかった窓は別ウィンドウのまま）。
+		onResetStart: () => {
+			const saved = saves.next();
+			return (outcome) => {
+				if (outcome !== 'applied') return;
+				void popOut.closeWindows(['watch'], { saved }).then(({ failed }) => {
+					if (failed.length > 0) {
+						toastStore.push('error', '見張りのウィンドウを閉じられませんでした。');
+					}
+				});
+			};
+		}
 	});
 	/** 「表示」メニューの項目（左・右・区切り・レイアウトを既定に戻す）。 */
 	const viewItems = $derived(

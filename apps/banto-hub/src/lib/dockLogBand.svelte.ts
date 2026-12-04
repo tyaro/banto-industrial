@@ -90,6 +90,11 @@ export interface LowScreenLogBandOptions {
 	commit: (saved: unknown, reason: 'user') => unknown;
 	/** 既定は `window.innerHeight`（試験で差し替える）。 */
 	viewportHeight?: () => number;
+	/**
+	 * 「既定に戻す」を始める直前に呼ぶ。返した関数には、部品の `resetLayout` の答えを渡す
+	 * （別ウィンドウの見張りを閉じるのに使う。保存の報告より前に「保存済み」の約束を取る）。
+	 */
+	onResetStart?: () => (outcome: string) => void;
 }
 
 export interface LowScreenLogBand {
@@ -123,7 +128,9 @@ export function lowScreenLogBand(options: LowScreenLogBandOptions): LowScreenLog
 		const gen = ++generation;
 		const current = () => gen === generation && options.pane() === pane;
 		void (async () => {
+			const finish = options.onResetStart?.();
 			const outcome = await pane.resetLayout();
+			finish?.(outcome);
 			if (outcome !== 'applied' || !current() || !startsLogInBand(height())) return;
 			// 広い表示: 部品が `dock` の変更を `'user'` として知らせ、保存の口が書く。
 			if (bandLogPanel(options.dock) || !options.narrow()) return;

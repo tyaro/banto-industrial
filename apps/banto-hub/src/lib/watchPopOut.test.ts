@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	canPopOutPanel,
+	cssColorToHex,
 	createLayoutSaveWatch,
 	panelPopOutLocalStorage,
 	panelWindowGate,
@@ -91,5 +92,26 @@ describe('createLayoutSaveWatch', () => {
 		w.track(Promise.resolve('saved'));
 		await p;
 		expect(resolved).toBe(true);
+	});
+});
+
+describe('cssColorToHex', () => {
+	it('#rrggbb・#rgb・rgb() を #rrggbb にする', () => {
+		expect(cssColorToHex('#1A2b3C')).toBe('#1a2b3c');
+		expect(cssColorToHex(' #abc ')).toBe('#aabbcc');
+		expect(cssColorToHex('rgb(255, 0, 16)')).toBe('#ff0010');
+		expect(cssColorToHex('rgb(1 2 3)')).toBe('#010203');
+		expect(cssColorToHex('rgba(1, 2, 3, 1)')).toBe('#010203');
+		expect(cssColorToHex('rgb(1 2 3 / 100%)')).toBe('#010203');
+	});
+	it('読めない・透けている・範囲外は undefined', () => {
+		expect(cssColorToHex('')).toBeUndefined();
+		expect(cssColorToHex(null)).toBeUndefined();
+		expect(cssColorToHex('var(--x)')).toBeUndefined();
+		expect(cssColorToHex('#12345')).toBeUndefined();
+		expect(cssColorToHex('#12345678')).toBeUndefined();
+		expect(cssColorToHex('rgb(256, 0, 0)')).toBeUndefined();
+		expect(cssColorToHex('rgba(1, 2, 3, 0.5)')).toBeUndefined();
+		expect(cssColorToHex('hsl(0 0% 0%)')).toBeUndefined();
 	});
 });

@@ -17,7 +17,7 @@ import {
 	type PanelWindowContent
 } from '@banto/admin-core';
 import { isLocalShell } from './hostSwitchShell';
-import { panelPopOutLocalStorage } from '../watchPopOut';
+import { panelPopOutLocalStorage, themeBackgroundHex } from '../watchPopOut';
 
 export interface AppPanelPopOutOptions<C extends PanelWindowContent> extends Pick<
 	PanelPopOutOptions<C>,
@@ -34,6 +34,8 @@ export function createAppPanelPopOut<C extends PanelWindowContent>(
 	const popOut = createPanelPopOut<C>({
 		isTauri: isLocalShell,
 		invoke,
+		// 窓の最初の色（ダークテーマで白く光らないように）。開くたびに今のテーマから読む。
+		background: themeBackgroundHex,
 		listen: async (event, cb) => (await import('@tauri-apps/api/event')).listen(event, cb),
 		storage: storageKey === null ? undefined : panelPopOutLocalStorage(storageKey),
 		...rest

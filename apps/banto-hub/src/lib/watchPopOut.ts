@@ -115,3 +115,33 @@ export function createLayoutSaveWatch(): LayoutSaveWatch {
 
 /** 窓の中で、メインの窓での一覧の変更を取り込む間隔（ms）。窓が見えている間だけ。 */
 export const PANEL_WATCH_REFRESH_MS = 5000;
+
+/**
+ * CSS の色の文字（`#rgb`・`#rrggbb`・`rgb(r, g, b)`・`rgb(r g b / a)`）を `#rrggbb` にする。窓の背景
+ * （`createPanelPopOut` の `background`）用。読めない・不透明でない・範囲外は `undefined`（渡さない）。
+ */
+export function cssColorToHex(value: string | null | undefined): string | undefined {
+	const text = (value ?? '').trim().toLowerCase();
+	let m = /^#([0-9a-f]{3})$/.exec(text);
+	if (m) return `#${[...m[1]].map((c) => c + c).join('')}`;
+	m = /^#([0-9a-f]{6})$/.exec(text);
+	if (m) return text;
+	const rgb =
+		/^rgba?\(\s*(\d{1,3})\s*[ ,]\s*(\d{1,3})\s*[ ,]\s*(\d{1,3})\s*(?:[,/]\s*([0-9.]+%?)\s*)?\)$/.exec(
+			text
+		);
+	if (!rgb) return undefined;
+	if (rgb[4] !== undefined) {
+		const a = rgb[4].endsWith('%') ? parseFloat(rgb[4]) / 100 : parseFloat(rgb[4]);
+		if (!(a >= 1)) return undefined;
+	}
+	const channels = [rgb[1], rgb[2], rgb[3]].map(Number);
+	if (channels.some((c) => c > 255)) return undefined;
+	return `#${channels.map((c) => c.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** 今のテーマの背景色（`--banto-bg`）を `#rrggbb` で。読めなければ `undefined`。 */
+export function themeBackgroundHex(): string | undefined {
+	if (typeof document === 'undefined') return undefined;
+	return cssColorToHex(getComputedStyle(document.documentElement).getPropertyValue('--banto-bg'));
+}
