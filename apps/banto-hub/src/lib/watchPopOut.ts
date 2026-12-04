@@ -145,3 +145,27 @@ export function themeBackgroundHex(): string | undefined {
 	if (typeof document === 'undefined') return undefined;
 	return cssColorToHex(getComputedStyle(document.documentElement).getPropertyValue('--banto-bg'));
 }
+
+/** 未知の id を理由にタグ一覧を読み直す最短の間隔（ミリ秒）。 */
+export const UNKNOWN_RELOAD_MIN_MS = 5000;
+
+/**
+ * 見張りの一覧にタグ一覧（registry）に無い id がある。別の窓で作られたタグかもしれないので、タグ一覧を
+ * 読み直すか決める。読み直しても無い id（消されたタグ）で毎回全件を読まないよう、前に読み直したときの
+ * 未知の集合に無い id が増えたときだけ、かつ最短の間隔を空けて読む。
+ * 読み直すなら今の未知の集合（覚えておく分）を、要らなければ `null` を返す。
+ */
+export function unknownIdsToReload(input: {
+	watchIds: readonly number[];
+	knownIds: ReadonlySet<number>;
+	lastUnknown: ReadonlySet<number>;
+	lastReloadAt: number | null;
+	now: number;
+	minIntervalMs?: number;
+}): Set<number> | null {
+	const unknown = new Set(input.watchIds.filter((id) => !input.knownIds.has(id)));
+	if (![...unknown].some((id) => !input.lastUnknown.has(id))) return null;
+	const min = input.minIntervalMs ?? UNKNOWN_RELOAD_MIN_MS;
+	if (input.lastReloadAt !== null && input.now - input.lastReloadAt < min) return null;
+	return unknown;
+}

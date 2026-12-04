@@ -18,7 +18,7 @@
 	import { createWatchListStore, type WatchSaveStatus } from '#lib/watchListStore.js';
 	import { checkIdsConcurrently, type WatchOp } from '#lib/watchList.js';
 	import { buildWatchRowViews, externalNameResolver } from '#lib/watchRows.js';
-	import { PANEL_WATCH_REFRESH_MS } from '#lib/watchPopOut.js';
+	import { PANEL_WATCH_REFRESH_MS, unknownIdsToReload } from '#lib/watchPopOut.js';
 	import { createTagValueStream } from '#lib/banto/tagValueStream.svelte.js';
 	import {
 		getTagPresence,
@@ -81,10 +81,42 @@
 		watchStore.setKnownLiveIds(ids);
 	});
 
+	// 見張りの一覧にタグ一覧に無い id が現れたら（メインの窓で作って足した）、タグ一覧を読み直す。
+	// 同じ未知の集合では読まない・最短の間隔・二重に走らせない（判定は unknownIdsToReload）。
+	let lastUnknown = new Set<number>();
+	let lastUnknownReloadAt: number | null = null;
+	let unknownReloading = false;
+	function reloadForUnknownIds(): void {
+		if (!registryLoaded || unknownReloading) return;
+		const next = unknownIdsToReload({
+			watchIds,
+			knownIds: new Set(tags.map((t) => t.id)),
+			lastUnknown,
+			lastReloadAt: lastUnknownReloadAt,
+			now: Date.now()
+		});
+		if (!next) return;
+		lastUnknown = next;
+		lastUnknownReloadAt = Date.now();
+		unknownReloading = true;
+		void reloadRegistry().finally(() => {
+			unknownReloading = false;
+		});
+	}
+	$effect(() => {
+		void watchIds;
+		void tags;
+		void registryLoaded;
+		reloadForUnknownIds();
+	});
+
 	// メインの窓での変更を取り込む（上の doc）。
 	$effect(() => {
 		const timer = setInterval(() => {
-			if (document.visibilityState !== 'hidden') watchStore.retryNow();
+			if (document.visibilityState !== 'hidden') {
+				watchStore.retryNow();
+				reloadForUnknownIds();
+			}
 		}, PANEL_WATCH_REFRESH_MS);
 		return () => clearInterval(timer);
 	});

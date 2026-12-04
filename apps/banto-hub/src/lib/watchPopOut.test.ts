@@ -7,7 +7,8 @@ import {
 	panelWindowGate,
 	panelWindowKind,
 	panelWindowTitle,
-	popOutStorageKey
+	popOutStorageKey,
+	unknownIdsToReload
 } from './watchPopOut';
 
 describe('どのパネルを別窓に出せるか', () => {
@@ -113,5 +114,38 @@ describe('cssColorToHex', () => {
 		expect(cssColorToHex('rgb(256, 0, 0)')).toBeUndefined();
 		expect(cssColorToHex('rgba(1, 2, 3, 0.5)')).toBeUndefined();
 		expect(cssColorToHex('hsl(0 0% 0%)')).toBeUndefined();
+	});
+});
+
+describe('未知の id でタグ一覧を読み直すか', () => {
+	const base = { lastUnknown: new Set<number>(), lastReloadAt: null, now: 100_000 };
+	it('未知の id が無ければ読まない', () => {
+		expect(unknownIdsToReload({ ...base, watchIds: [1, 2], knownIds: new Set([1, 2]) })).toBeNull();
+	});
+	it('新しい未知の id があれば読み、その集合を返す', () => {
+		const r = unknownIdsToReload({ ...base, watchIds: [1, 9], knownIds: new Set([1]) });
+		expect([...(r ?? [])]).toEqual([9]);
+	});
+	it('同じ未知の集合では読まない（消されたタグ）', () => {
+		expect(
+			unknownIdsToReload({
+				...base,
+				watchIds: [1, 9],
+				knownIds: new Set([1]),
+				lastUnknown: new Set([9]),
+				lastReloadAt: 0
+			})
+		).toBeNull();
+	});
+	it('新しい id が増えても最短の間隔の中なら読まない', () => {
+		const input = {
+			...base,
+			watchIds: [9, 10],
+			knownIds: new Set<number>(),
+			lastUnknown: new Set([9]),
+			lastReloadAt: 98_000
+		};
+		expect(unknownIdsToReload(input)).toBeNull();
+		expect(unknownIdsToReload({ ...input, now: 103_500 })).not.toBeNull();
 	});
 });
