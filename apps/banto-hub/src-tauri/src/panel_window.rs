@@ -68,14 +68,43 @@ pub(crate) fn is_panel_label(label: &str) -> bool {
 }
 
 /// Hub の今の origin（シェルの画面の状態から）。Fallback の窓の間・Desktop の待ち受けが無いときは
-/// `None`。COM のハンドラからも呼ぶので panic しない（ロックの毒は中身を使う）。
+/// `None`。ロックは**待つ**（ロックの毒は中身を使う）。plugin の `url(...)` の closure（async の
+/// コマンドのスレッド）用。WebView2 の UI スレッドのハンドラからは
+/// [`current_hub_origin_nonblocking`] を使う。
 pub(crate) fn hub_origin(app: &AppHandle) -> Option<Url> {
     let state = app.try_state::<crate::AppState>()?;
     let view = state
         .view
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match &*view {
+    origin_of_view(&view)
+}
+
+/// [`hub_origin`] の待たない版。UI スレッドのハンドラ（`NavigationStarting`）用。
+///
+/// lib.rs の `clear_certificate_allowances` の完了の callback（UI スレッド）は `view` のロックを
+/// 持ったまま `navigate_to_hub` → [`close_panel_windows`] → `destroy()` へ進む。ハンドラが同じ
+/// スレッドで再入のできない Mutex を待てばデッドロックし、別の経路でも UI スレッドが固まりうる。
+/// そのためロックが取れなければ `None`（ナビゲーションを断る、fail-closed）。
+pub(crate) fn current_hub_origin_nonblocking(app: &AppHandle) -> Option<Url> {
+    let state = app.try_state::<crate::AppState>()?;
+    let view = try_lock_ignoring_poison(&state.view)?;
+    origin_of_view(&view)
+}
+
+/// 待たずにロックを取る（純関数）。取れなければ `None`、毒は中身を使う。
+fn try_lock_ignoring_poison<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn origin_of_view(view: &crate::ShellView) -> Option<Url> {
+    match view {
         crate::ShellView::Desktop => crate::shell_tls::transport()
             .ok()
             .and_then(|transport| Url::parse(&transport.url()).ok()),
@@ -163,8 +192,9 @@ unsafe fn register_navigation_guard(
             Ok(()) => webview2_com::take_pwstr(uri),
             Err(_) => String::new(),
         };
-        let allowed = Url::parse(&uri)
-            .is_ok_and(|url| panel_navigation_allowed(&url, hub_origin(&app).as_ref()));
+        let allowed = Url::parse(&uri).is_ok_and(|url| {
+            panel_navigation_allowed(&url, current_hub_origin_nonblocking(&app).as_ref())
+        });
         if !allowed {
             log_err_line(&format!(
                 "banto-hub-shell: 見張りの窓のナビゲーションを断りました: {uri}"
@@ -204,6 +234,24 @@ mod tests {
             "plugin の validate はメインのラベルが接頭辞で始まると起動を止める"
         );
         assert!(!is_panel_label(crate::MAIN_WINDOW_LABEL));
+    }
+
+    #[test]
+    fn nonblocking_lock_gives_up_while_held_and_survives_poison() {
+        let m = std::sync::Mutex::new(1);
+        {
+            let _held = m.lock().unwrap();
+            assert!(try_lock_ignoring_poison(&m).is_none());
+        }
+        assert_eq!(*try_lock_ignoring_poison(&m).unwrap(), 1);
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = m.lock().unwrap();
+                panic!("poison");
+            })
+            .join()
+        });
+        assert_eq!(*try_lock_ignoring_poison(&m).unwrap(), 1);
     }
 
     #[test]
