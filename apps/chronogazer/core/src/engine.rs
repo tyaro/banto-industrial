@@ -1718,26 +1718,24 @@ impl RunningEngine {
             for (slot, which) in [(&self.server, "LAN"), (&self.loopback, "常時")] {
                 let slot = Arc::clone(slot);
                 stops.push(tokio::spawn(async move {
-                    let (running, mut leftover) = {
-                        let mut state = slot.inner.lock().await;
-                        (
-                            state.live.take(),
-                            std::mem::take(&mut state.leftover_writes),
-                        )
-                    };
+                    let running = slot.inner.lock().await.live.take();
                     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if let Some(running) = running {
-                        if let Some(remaining) =
-                            running.stop_waiting_writes_for(left()).await.remaining()
-                        {
-                            leftover.add(remaining);
-                        }
+                    let remaining = match running {
+                        Some(running) => running.stop_waiting_writes_for(left()).await.remaining(),
+                        None => None,
+                    };
+                    // 残りは slot（`leftover_writes`）に保ったまま待つ。上限を過ぎても手放さ
+                    // ないので、終了をもう一度呼んでも次の呼び出しがまだ処理中の書き込みを
+                    // 参照でき、プールを閉じる前に待てる。
+                    let mut state = slot.inner.lock().await;
+                    if let Some(remaining) = remaining {
+                        state.leftover_writes.add(remaining);
                     }
-                    if !leftover.wait(left()).await {
+                    if !state.leftover_writes.wait(left()).await {
                         eprintln!(
                             "{label}: {which}の待ち受けを止めましたが、処理中の書き込みが{}件残ったまま終了へ進みます: {}",
-                            leftover.count(),
-                            leftover.audit_detail()["operations"]
+                            state.leftover_writes.count(),
+                            state.leftover_writes.audit_detail()["operations"]
                         );
                     }
                 }));
@@ -3819,6 +3817,36 @@ mod tests {
         assert_eq!(result, "ok", "{detail}");
         assert!(detail.get("remainingWrites").is_none(), "{detail}");
         assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
+    /// #1401（オーナーのレビュー P2）: 終了が上限で待ち切れなかった書き込みは slot に
+    /// 保持され、終了をもう一度呼んでも参照できる（握りを放すまで残りとして扱い、放した
+    /// 後の終了で消える）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_keeps_writes_that_outlived_the_cap_for_the_next_shutdown() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .expect("A");
+        let held = hold_lan_write(&engine).await;
+        let count = || async { engine.server_slot().lock().await.leftover_writes.count() };
+        // 上限は予算の 4 分の 1（200 ミリ秒）。握ったままなので待ち切れない。
+        let budget = Duration::from_millis(800);
+
+        // ① 1 回目: 待ち切れず、残りを slot に保持する（listener は取り出して止めた）。
+        engine.shutdown(budget).await;
+        assert_eq!(count().await, 1, "残りを slot に保持していない");
+        assert!(engine.server_slot().lock().await.live.is_none());
+
+        // ② 2 回目: 握ったままなら再び残りとして扱い、手放さない。
+        engine.shutdown(budget).await;
+        assert_eq!(count().await, 1, "2 回目の終了が残りを手放した");
+
+        // 握りを放せば次の終了で待ちが終わり、残りは消える。
+        drop(held);
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+        assert_eq!(count().await, 0);
     }
 
     /// ADR-0035 §7: 適用で起こした LAN の listener は、起動時の listener と同じ書き込みの
