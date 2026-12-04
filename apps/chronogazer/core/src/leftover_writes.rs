@@ -16,7 +16,7 @@ use banto_server::RemainingWrites;
 const AUDIT_OPERATIONS_MAX: usize = 8;
 
 /// これまでに止めた listener の、終わっていない書き込み。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LeftoverWrites(Vec<RemainingWrites>);
 
 impl LeftoverWrites {
@@ -33,8 +33,13 @@ impl LeftoverWrites {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             remaining.wait(left).await;
         }
-        self.0.retain(|remaining| !remaining.is_finished());
+        self.prune();
         self.0.is_empty()
+    }
+
+    /// 終わった listener の分を忘れる（`wait` は待った後にこれを呼ぶ）。
+    pub fn prune(&mut self) {
+        self.0.retain(|remaining| !remaining.is_finished());
     }
 
     /// いま走っている書き込みの数。

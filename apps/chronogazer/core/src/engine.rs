@@ -551,6 +551,10 @@ impl std::error::Error for EngineStartError {
 #[derive(Default)]
 pub struct ServerSlot {
     inner: AsyncMutex<ServerSlotState>,
+    /// 終了の停止タスク（[`stop_slot_until`]）だけが使う。停止タスク同士を直列にし、
+    /// やり直した終了が前の停止タスクの終わりを自身の上限の中で待てるようにする。
+    /// `inner` と分けてあるので、停止の待ちの間も状態の表示・適用は `inner` を待たない。
+    stop_gate: AsyncMutex<()>,
 }
 
 /// [`ServerSlot`] の中身（lock の下）。
@@ -591,6 +595,7 @@ impl ServerSlot {
                 leftover_writes: LeftoverWrites::default(),
                 write_budget,
             }),
+            stop_gate: AsyncMutex::new(()),
         }
     }
 
@@ -1633,14 +1638,12 @@ pub struct RunningEngine {
 
 /// 終了の停止タスクの本体（[`RunningEngine::shutdown`] が slot ごとに裏で走らせる）。
 ///
-/// #1402 のオーナーのレビュー P2: slot の lock を **取り出しから残りの待ちの終わりまで
-/// 持ち続ける**。取り出し（`live.take()`）の後に lock を離すと、親が上限で先へ進んだ後に
-/// 終了をもう一度呼んだとき、次の呼び出しには `live` も残り（`leftover_writes`）も無いように
-/// 見えて、待たずにプールを閉じに進んでしまう。lock を持ち続ければ、次の終了の停止タスクは
-/// 前のタスクが終わる（残りを登録し終える）まで lock で待ち、その後に slot の残りを見て
-/// 自身の上限の範囲で待つ。lock の取得の待ちは親の上限の区間に含まれる（上限を超えれば
-/// 親は `listener_stop_abandoned` を立てて進む）。状態の表示（`server_admin::current_status`）は `try_lock`
-/// で待たず、適用は lock を待つだけなので、長く持っても止まらない。
+/// slot の lock（`inner`）は await を挟んで持たない。常時の listener の上の処理が状態の
+/// 表示（`server_admin::current_status`）などで slot の lock を待つので、停止がそれを
+/// 持ったまま処理の終わりを待つと、終われる処理が上限まで残る。停止の進み具合の追跡は
+/// `stop_gate`（停止タスクだけが使う）で行う: 終了をもう一度呼んだとき、次の停止タスクは
+/// 前のタスクが残りを登録し終えるまで `stop_gate` で待ち（この待ちは親の上限の区間に
+/// 含まれる）、その後に slot の残りを見て自身の上限の範囲で待つ。
 async fn stop_slot_until(
     slot: Arc<ServerSlot>,
     deadline: tokio::time::Instant,
@@ -1648,18 +1651,23 @@ async fn stop_slot_until(
     which: &'static str,
 ) {
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-    let mut state = slot.inner.lock().await;
-    let remaining = match state.live.take() {
+    let _gate = slot.stop_gate.lock().await;
+    let live = slot.inner.lock().await.live.take();
+    let remaining = match live {
         Some(running) => running.stop_waiting_writes_for(left()).await.remaining(),
         None => None,
     };
-    // 残りは slot（`leftover_writes`）に保ったまま待つ。上限を過ぎても手放さないので、
-    // 終了をもう一度呼んでも次の呼び出しがまだ処理中の書き込みを参照でき、プールを
-    // 閉じる前に待てる。
-    if let Some(remaining) = remaining {
-        state.leftover_writes.add(remaining);
-    }
-    if !state.leftover_writes.wait(left()).await {
+    let mut pending = {
+        let mut state = slot.inner.lock().await;
+        if let Some(remaining) = remaining {
+            state.leftover_writes.add(remaining);
+        }
+        state.leftover_writes.clone()
+    };
+    pending.wait(left()).await;
+    let mut state = slot.inner.lock().await;
+    state.leftover_writes.prune();
+    if state.leftover_writes.count() > 0 {
         eprintln!(
             "{label}: {which}の待ち受けを止めましたが、処理中の書き込みが{}件残ったまま終了へ進みます: {}",
             state.leftover_writes.count(),
@@ -3878,19 +3886,19 @@ mod tests {
         let held = hold_lan_write(&engine).await;
         let slot = engine.server_slot();
 
-        // 前の終了の停止タスク: 遠い締め切りで走り続ける（lock を持ち、live は取り出し済み）。
+        // 前の終了の停止タスク: 遠い締め切りで走り続ける（stop_gate を持ち、live は取り出し済み）。
         let previous = tokio::spawn(stop_slot_until(
             Arc::clone(slot),
             tokio::time::Instant::now() + Duration::from_secs(60),
             "engine-test",
             "LAN",
         ));
-        // タスクが lock を取るまで待つ。
-        while slot.inner.try_lock().is_ok() {
+        // タスクが停止の握り（stop_gate）を取るまで待つ。
+        while slot.stop_gate.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
 
-        // 2 回目の終了は、前のタスクの lock を自身の上限（予算の 4 分の 1）まで待ち、
+        // 2 回目の終了は、前のタスクの stop_gate を自身の上限（予算の 4 分の 1）まで待ち、
         // 引き継げなければ「待ち切れなかった」と報告して進む（何も無いとして素通りしない）。
         let report = engine.shutdown(Duration::from_millis(800)).await;
         assert!(
@@ -3903,6 +3911,42 @@ mod tests {
         previous.await.expect("前の停止タスク");
         assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
         assert_eq!(slot.lock().await.leftover_writes.count(), 0);
+    }
+
+    /// #1402 のオーナーのレビュー P2（3 回目）: 停止タスクが書き込みの終わりを待っている間も、
+    /// slot の lock（状態の表示・適用が使う）と `local_addr` は待たされない。
+    /// （サービスの形の `LanControl` を組む helper は無いので、slot の試験で確かめる。）
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_stop_task_does_not_hold_the_slot_lock() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        apply_lan(&engine, "127.0.0.1", free_port(), true, false)
+            .await
+            .expect("A");
+        let held = hold_lan_write(&engine).await;
+        let slot = engine.server_slot();
+        let task = tokio::spawn(stop_slot_until(
+            Arc::clone(slot),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            "engine-test",
+            "LAN",
+        ));
+        while slot.stop_gate.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        // live を取り出して待ちに入るまで少し待つ。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let one = Duration::from_secs(1);
+        tokio::time::timeout(one, slot.local_addr())
+            .await
+            .expect("local_addr が停止タスクに待たされた");
+        let _ = tokio::time::timeout(one, slot.lock())
+            .await
+            .expect("slot の lock が停止タスクに待たされた");
+
+        drop(held);
+        task.await.expect("停止タスク");
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
     }
 
     /// ADR-0035 §7: 適用で起こした LAN の listener は、起動時の listener と同じ書き込みの
