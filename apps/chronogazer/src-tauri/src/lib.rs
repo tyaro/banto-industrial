@@ -1740,6 +1740,7 @@ async fn server_status(state: State<'_, AppState>) -> Result<ServerStatusResult,
         .server
         .lock()
         .await
+        .live
         .as_ref()
         .map(|server| server.local_addr());
     Ok(build_status(&config, running))
@@ -10490,7 +10491,7 @@ mod tests {
 
     /// Stop the server `server_apply_body` left running (if any).
     async fn stop_running_server(state: &AppState) {
-        if let Some(running) = state.server.lock().await.take() {
+        if let Some(running) = state.server.lock().await.live.take() {
             running.stop().await;
         }
     }
@@ -10546,7 +10547,7 @@ mod tests {
             ),
             (true, "127.0.0.1", port, true)
         );
-        assert!(state.server.lock().await.is_some());
+        assert!(state.server.lock().await.live.is_some());
         assert!(answers_http(port).await);
         let entries = settings_change_entries(&state).await;
         assert_eq!(entries.len(), 1);
@@ -10577,12 +10578,13 @@ mod tests {
         let saved = state.services.settings.server_config().await.unwrap();
         assert_eq!(saved.port, port_a);
         assert!(!saved.viewer_public, "閲覧公開も保存されていない");
-        assert!(state.server.lock().await.is_some());
+        assert!(state.server.lock().await.live.is_some());
         assert!(answers_http(port_a).await, "old server must be restored");
         let running = state
             .server
             .lock()
             .await
+            .live
             .as_ref()
             .map(|server| server.local_addr());
         let shown = build_status(&saved, running);
@@ -10616,7 +10618,7 @@ mod tests {
             state.services.settings.server_config().await.unwrap(),
             before
         );
-        assert!(state.server.lock().await.is_none());
+        assert!(state.server.lock().await.live.is_none());
         let entries = settings_change_entries(&state).await;
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].0, "failed");
@@ -10646,7 +10648,10 @@ mod tests {
         let result = apply(&state, true, free_port(), false).await;
 
         assert!(result.is_err(), "{result:?}");
-        assert!(state.server.lock().await.is_some(), "nothing was stopped");
+        assert!(
+            state.server.lock().await.live.is_some(),
+            "nothing was stopped"
+        );
         assert!(answers_http(port_a).await);
         assert_eq!(
             state.services.settings.server_config().await.unwrap(),
@@ -10728,7 +10733,7 @@ mod tests {
             state.services.settings.server_config().await.unwrap(),
             before
         );
-        assert!(state.server.lock().await.is_none());
+        assert!(state.server.lock().await.live.is_none());
         assert!(port_is_free(port), "the new listener must be released");
     }
 
@@ -10829,7 +10834,7 @@ mod tests {
         let status = apply(&state, false, port, false).await.expect("stop");
 
         assert!(!status.running);
-        assert!(state.server.lock().await.is_none());
+        assert!(state.server.lock().await.live.is_none());
         let saved = state.services.settings.server_config().await.unwrap();
         assert!(!saved.enabled && !saved.viewer_public);
         assert!(
@@ -10851,7 +10856,7 @@ mod tests {
         let status = apply(&state, false, port, false).await.expect("stop");
 
         assert!(!status.running);
-        assert!(state.server.lock().await.is_none());
+        assert!(state.server.lock().await.live.is_none());
         assert!(
             !state
                 .services
@@ -10885,7 +10890,7 @@ mod tests {
             state.services.settings.server_config().await.unwrap(),
             before
         );
-        assert!(state.server.lock().await.is_none());
+        assert!(state.server.lock().await.live.is_none());
         assert!(port_is_free(port));
         assert!(settings_change_entries(&state).await.is_empty());
     }

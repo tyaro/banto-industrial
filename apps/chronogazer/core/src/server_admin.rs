@@ -34,6 +34,21 @@
 //!   から来た要求でその listener を入れ替えると、同じ待ち合いが起きる（banto の停止は
 //!   5 秒で要求を打ち切る）。LAN の公開を LAN の向こうから変えられないのは安全の面でも
 //!   よい（公開をやめた瞬間に自分が締め出される）。
+//! - **LAN の listener を通った要求の `PUT` も断る**（`403`、#1401・2026-12-04 オーナー
+//!   決定）: IPv6 の bind（`::`・`::1`）では `[::1]` からの要求が LAN の listener に届き、
+//!   peer と Host の検査を通ってしまう。LAN の slot に載せるルーターには、起動時・適用で
+//!   新しく起こす・巻き戻しで戻すのどれも [`lan_listener_router`] で印
+//!   （[`ViaLanListener`]）を付け、`PUT` はその印で断る。IPv6 の bind 自体は今までどおり
+//!   受ける。
+//! - **止めた listener に書き込みが残ったら、求めの構成の listener を起こさない**（#1401、
+//!   banto の ADR-0035 §5）: 古い listener の停止は受け付けた書き込みを打ち切らず、上限
+//!   （10 秒）まで待って残りを返す。残りは LAN の slot が追い続け（[`ServerSlotState`] の
+//!   `leftover_writes`）、次の適用も同じ上限の中で待つ。残っている間の扱いは向き
+//!   （`restoring_previous_stays_within`）で分ける: 広げる・同等は失敗にして前を戻し、
+//!   狭める（LAN は要る）は保存して閉じたまま、もう一度の適用を求める。求めに LAN の
+//!   listener が無い（無効化・loopback にする）ことは無効化として扱い、保存して成功で返す。
+//!   どれも監査の `detail.remainingWrites`（`{count, operations}`）に残りを載せる。
+//!   slot のすべての世代は同じ書き込みの枠（`WriteBudget`、ADR-0035 §7）で serve する。
 //! - **デスクトップ・`banto-serve` の REST では `PUT` を断る**（`403`）。デスクトップの LAN の
 //!   listener は画面（Tauri の `server_apply`）が入れ替えるもので、REST から入れ替えると
 //!   その listener 自身の上の要求になりうる。`GET` はどの host でも答える。
@@ -72,12 +87,13 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use banto_core::{BantoError, ErrorBody};
 use banto_server::routes::{bearer_token, require_role_at_least, AuditActor, RoleGuard};
 use banto_server::{
-    bind as bind_listener, lan_urls_for_bind, request_is_loopback_local, require_auth, ApiError,
-    AuthState, GrantKind, RunningServer, ServerConfig,
+    bind as bind_listener, lan_urls_for_bind, request_is_loopback_local, require_auth,
+    restoring_previous_stays_within, ApiError, AuthState, BoundServer, GrantKind, RunningServer,
+    ServerConfig, ServerExposure,
 };
 use qrcode::render::svg;
 use qrcode::QrCode;
@@ -85,7 +101,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::audit::{AuditEntry, AuditLogService};
-use crate::engine::ServerSlot;
+use crate::engine::{ServerSlot, ServerSlotState};
 use crate::local_grant::{
     local_desktop_grant_kind, read_setting, write_setting, LocalGrantSetting, LocalGrantStart,
 };
@@ -164,6 +180,36 @@ pub fn build_status(
 
 /// LAN 用のルーターを組む関数（入れ替えで新しい listener に載せる）。
 pub type LanRouterFactory = Arc<dyn Fn() -> Router + Send + Sync>;
+
+/// 「LAN の slot の listener を通った」印（#1401。要求の Extension）。
+/// [`lan_listener_router`] が LAN の slot に載せるすべてのルーター（起動時・適用で新しく
+/// 起こす・巻き戻しで戻す）に付ける。`PUT /api/settings/server` はこの印があれば断る
+/// （モジュール doc「LAN の入れ替え」）。
+#[derive(Debug, Clone, Copy)]
+pub struct ViaLanListener;
+
+/// LAN の slot の listener に載せるルーターに [`ViaLanListener`] の印を付ける。
+pub fn lan_listener_router(router: Router) -> Router {
+    router.layer(Extension(ViaLanListener))
+}
+
+/// 古い listener の停止で、受け付けた書き込みの終わりを待つ上限（ADR-0035 §4）。前の
+/// 適用が残した書き込みも、同じ待ちの残りで待つ。試験は書き込みを握ったまま（または
+/// 手放してから）適用するので、待ちを短くしても結果は時間に左右されない。
+#[cfg(not(test))]
+const WRITES_STOP_WAIT: std::time::Duration = banto_server::DETACHED_WRITES_STOP_TIMEOUT;
+#[cfg(test)]
+const WRITES_STOP_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// 古い listener の書き込みが残っていて、求めの構成が LAN の listener を要るときの扱い
+/// （#1401、ADR-0035 §5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WritesBlock {
+    /// 広げる・同等: 失敗にし、保存せず、前の listener を戻す。
+    RefuseAndRestore,
+    /// 狭める: 保存し、LAN の listener は閉じたまま（前は戻さない）。
+    SaveAndStayClosed,
+}
 
 /// `chronogazer-server` の常時の listener（起動時に決まり、入れ替えない）。
 #[derive(Clone)]
@@ -285,7 +331,7 @@ pub async fn current_status(
     } else {
         false
     };
-    let running = match slot.as_ref().map(RunningServer::local_addr) {
+    let running = match slot.live.as_ref().map(RunningServer::local_addr) {
         Some(addr) => Some(addr),
         // 常時の listener は入れ替えないので、slot を持たずに読んでよい。
         None => lan.always_on_lan_addr().await,
@@ -360,6 +406,18 @@ pub(crate) async fn recheck_token(auth: &AuthState, token: Option<&str>) -> Resu
 /// 返す（モジュール doc「LAN の入れ替え」）。ポートを変えるときは、保存の前に新しい
 /// `127.0.0.1:<port>` を一度 bind できるか確かめる。
 ///
+/// **止めた listener に書き込みが残ったとき**（#1401、banto の ADR-0035 §5）: 古い
+/// listener は `stop_waiting_writes_for` で止め、残りを LAN の slot に足す。前の適用の
+/// 残りも同じ待ちの残りで待つ。まだ残っていれば、求めの構成の listener は起こさず、向き
+/// （前の露出 = 動いていた listener の bind と保存済みの閲覧公開、求め = LAN の listener の
+/// bind と求めの閲覧公開、LAN の listener が要らなければ閉じた形）で分ける:
+/// 広げる・同等は保存せず失敗で前を戻す（監査 `failed`、`restoredPrevious`）。狭める
+/// （LAN は要る）は前を戻さず、保存し、閉じたままエラーを返す（監査 `ok`、
+/// `listening: false`）。LAN の listener が要らない変更は無効化として保存し成功で返す。
+/// 書き込みが残っている間の狭める変更は、保存が失敗しても前を戻さない（監査 `failed`、
+/// `saved: false`・`restoredPrevious: false`・`listening: false`）。どれも監査に
+/// `remainingWrites`（`{count, operations}`）を載せる。
+///
 /// lock の順序: LAN の slot（適用の間ずっと。並行する適用の直列化と、状態の表示が
 /// 止めて開き直す間の隙間を見ないため）→ `auth_config_lock`（トークンの再確認・検証・
 /// 保存・失効の間だけ。古い listener の停止と bind の間は持たない）。`auth_config_lock` を
@@ -405,7 +463,7 @@ pub async fn apply_server_settings(
                 save_server_config_locked(ctx, &config).await
             }
             .await;
-            let running = match slot.as_ref().map(RunningServer::local_addr) {
+            let running = match slot.live.as_ref().map(RunningServer::local_addr) {
                 Some(addr) => Some(addr),
                 None => ctx.lan.always_on_lan_addr().await,
             };
@@ -467,28 +525,105 @@ pub async fn apply_server_settings(
     recheck_token(ctx.rest_auth, ctx.recheck_token).await?;
 
     // 巻き戻しは「動いていたもの」を、そのときのアドレスで開き直す。
-    let was_running = slot.take();
+    //
+    // #1401（ADR-0035 §4・§5）: 停止は新しい書き込みを断り、受け付けた書き込みの終わりを
+    // 上限まで待ち、残っていればそう言う。打ち切れないので `leftover_writes` で追う。
+    let stop_started = std::time::Instant::now();
+    let was_running = slot.live.take();
     let previous_addr = was_running.as_ref().map(RunningServer::local_addr);
     if let Some(running) = was_running {
-        running.stop().await;
+        if let Some(remaining) = running
+            .stop_waiting_writes_for(WRITES_STOP_WAIT)
+            .await
+            .remaining()
+        {
+            slot.leftover_writes.add(remaining);
+        }
     }
+    // 前の適用が残した書き込みは、同じ待ちの残りで待つ（いま止めるものが無ければ全部）。
+    let writes_done = slot
+        .leftover_writes
+        .wait(WRITES_STOP_WAIT.saturating_sub(stop_started.elapsed()))
+        .await;
+    let remaining_writes = (!writes_done).then(|| slot.leftover_writes.audit_detail());
+    // 書き込みが残っている間は、求めの構成の LAN の listener を起こさない（古い世代の
+    // 書き込みが新しい構成の後に状態を書き換えうる）。抜け方は向きで決める:
+    // - 求めに LAN の listener が無い（無効化・loopback にする・`0.0.0.0` にまとめた
+    //   ままなど）: もともと何も起こさないので続ける（保存し、閉じたまま、監査に残りを
+    //   載せる）。ChronoGazer ではこれを ADR §5 の「無効化」として扱う;
+    // - 広げる・同等: 切り替えを失敗にし、保存せず、前の listener を戻す（下の巻き戻し）;
+    // - 狭める: 前の listener を戻さない（閉じたはずの口が開いたまま残る）。保存し、
+    //   閉じたまま、もう一度の適用を求める。
+    //
+    // `may_restore` は断るときだけでなく、下のすべての失敗に効く: 書き込みが残っている
+    // 間の狭める変更（無効化を含む）は、保存が失敗しても前を戻さない（ADR §5、banto
+    // PR #829 のレビュー）。残っていなければ今までどおり戻す。
+    let may_restore = writes_done || {
+        let previous_exposure = match previous_addr {
+            Some(addr) => ServerExposure {
+                listening: true,
+                bind: addr.ip().to_string(),
+                viewer_public: previous.viewer_public,
+            },
+            None => ServerExposure::closed(),
+        };
+        let requested_exposure = match &desired {
+            Some(lan) => ServerExposure {
+                listening: true,
+                bind: lan.bind.clone(),
+                viewer_public: config.viewer_public,
+            },
+            None => ServerExposure::closed(),
+        };
+        restoring_previous_stays_within(&previous_exposure, &requested_exposure)
+    };
+    let writes_block = if writes_done || desired.is_none() {
+        None
+    } else if may_restore {
+        Some(WritesBlock::RefuseAndRestore)
+    } else {
+        Some(WritesBlock::SaveAndStayClosed)
+    };
+
+    // この slot の listener（新しいもの、戻す前のもの）はみな同じ書き込みの枠で数え
+    // （ADR-0035 §7）、「LAN の listener を通った」印を付ける（#1401）。
+    let launch = |state: &ServerSlotState, bound: BoundServer| {
+        state.serve(bound, lan_listener_router((ctx.router)()))
+    };
 
     // banto #287 / #294 review: bind -> save -> serve。
-    let outcome: Result<Option<RunningServer>, BantoError> = async {
+    let outcome: Result<Option<BoundServer>, BantoError> = async {
+        match writes_block {
+            None => {}
+            Some(WritesBlock::RefuseAndRestore) => {
+                return Err(BantoError::Other(
+                    "処理中の書き込みが残っているため、LAN の設定を切り替えられませんでした。\
+                     設定は変更していません。少し待ってから、もう一度適用してください。"
+                        .to_string(),
+                ));
+            }
+            Some(WritesBlock::SaveAndStayClosed) => {
+                save_server_config_locked(ctx, &config).await?;
+                return Ok(None);
+            }
+        }
         let bound = match &desired {
             Some(config) => Some(bind_listener(config.clone()).await?),
             None => None,
         };
         // 失敗したら `bound` はここで捨てられ、ポートを返す。
         save_server_config_locked(ctx, &config).await?;
-        Ok(bound.map(|bound| bound.serve((ctx.router)())))
+        Ok(bound)
     }
     .await;
 
     match outcome {
-        Ok(started) => {
+        Ok(bound) => {
+            let started = bound.map(|bound| launch(&slot, bound));
+            // 保存したが、LAN の listener が要るのに無い: 書き込みが残った狭める変更（上）。
+            let left_closed = desired.is_some() && started.is_none();
             let started_addr = started.as_ref().map(RunningServer::local_addr);
-            *slot = started;
+            slot.live = started;
             let running = match started_addr {
                 Some(addr) => Some(addr),
                 None => ctx.lan.always_on_lan_addr().await,
@@ -496,25 +631,37 @@ pub async fn apply_server_settings(
             let view = build_status(&config, running, false);
             publish(&ctx.lan.published, &view);
             drop(slot);
-            record(
-                ctx,
-                actor,
-                "ok",
-                serde_json::json!({
-                    "serverEnabled": config.enabled,
-                    "bind": config.bind,
-                    "port": config.port,
-                    "viewerPublic": config.viewer_public,
-                }),
-            )
-            .await;
+            let mut detail = serde_json::json!({
+                "serverEnabled": config.enabled,
+                "bind": config.bind,
+                "port": config.port,
+                "viewerPublic": config.viewer_public,
+            });
+            // #1401: 保存したときに走っていた、止めた listener の書き込み（数と、分かる
+            // 範囲でどれ）。
+            if let Some(remaining) = &remaining_writes {
+                detail["remainingWrites"] = remaining.clone();
+            }
+            if left_closed {
+                detail["listening"] = serde_json::json!(false);
+            }
+            record(ctx, actor, "ok", detail).await;
+            if left_closed {
+                return Err(BantoError::Other(
+                    "設定を保存し、LAN の待ち受けを停止しました。処理中の書き込みが残っているため、\
+                     新しい設定ではまだ待ち受けていません。少し待ってから、もう一度適用してください。"
+                        .to_string(),
+                ));
+            }
             Ok(view)
         }
         Err(err) => {
             // 何も保存していない。動いていた listener を開き直し、いまの状態を（変わって
-            // いない）保存値に揃える。
+            // いない）保存値に揃える。ただし書き込みが残っている間の狭める変更
+            // （`may_restore` が偽）は戻さず、閉じたまま（「閉じたまま・保存していない」）。
+            let left_closed = previous_addr.is_some() && !may_restore;
             let mut restored = previous_addr.is_none();
-            if let Some(addr) = previous_addr {
+            if let Some(addr) = previous_addr.filter(|_| may_restore) {
                 match bind_listener(ServerConfig {
                     bind: addr.ip().to_string(),
                     port: addr.port(),
@@ -522,7 +669,8 @@ pub async fn apply_server_settings(
                 .await
                 {
                     Ok(bound) => {
-                        *slot = Some(bound.serve((ctx.router)()));
+                        let server = launch(&slot, bound);
+                        slot.live = Some(server);
                         restored = true;
                     }
                     Err(restore_err) => eprintln!(
@@ -531,7 +679,7 @@ pub async fn apply_server_settings(
                     ),
                 }
             }
-            let running = match slot.as_ref().map(RunningServer::local_addr) {
+            let running = match slot.live.as_ref().map(RunningServer::local_addr) {
                 Some(addr) => Some(addr),
                 None => ctx.lan.always_on_lan_addr().await,
             };
@@ -540,21 +688,33 @@ pub async fn apply_server_settings(
                 &build_status(&previous, running, restart_required_for(&previous)),
             );
             drop(slot);
-            record(
-                ctx,
-                actor,
-                "failed",
-                serde_json::json!({
-                    "serverEnabled": config.enabled,
-                    "bind": config.bind,
-                    "port": config.port,
-                    "viewerPublic": config.viewer_public,
-                    "saved": false,
-                    "restoredPrevious": restored,
-                    "error": err.to_string(),
-                }),
-            )
-            .await;
+            // 利用者に見せる文: 設定は狭めたものになっておらず、LAN は待ち受けていない。
+            // 失効したトークン（`401`、#941）はそのままの種類で返す。
+            let err = if left_closed && !matches!(err, BantoError::Unauthorized) {
+                BantoError::Other(format!(
+                    "設定を保存できませんでした（{err}）。処理中の書き込みが残っているため、\
+                     前の設定の LAN の待ち受けは開き直していません（停止したままです）。\
+                     少し待ってから、もう一度適用してください。"
+                ))
+            } else {
+                err
+            };
+            let mut detail = serde_json::json!({
+                "serverEnabled": config.enabled,
+                "bind": config.bind,
+                "port": config.port,
+                "viewerPublic": config.viewer_public,
+                "saved": false,
+                "restoredPrevious": restored,
+                "error": err.to_string(),
+            });
+            if let Some(remaining) = &remaining_writes {
+                detail["remainingWrites"] = remaining.clone();
+            }
+            if left_closed {
+                detail["listening"] = serde_json::json!(false);
+            }
+            record(ctx, actor, "failed", detail).await;
             Err(err)
         }
     }
@@ -716,6 +876,15 @@ async fn server_settings_put(State(state): State<SettingsAdminState>, req: Reque
     if !request_is_loopback_local(&req) {
         return forbidden_with(
             "LAN の公開設定は、この PC からの接続（127.0.0.1）でだけ変更できます",
+        );
+    }
+    // #1401（2026-12-04 オーナー決定）: LAN の slot の listener を通った要求は、peer と Host が
+    // loopback でも断る（IPv6 の bind `::`・`::1` では `[::1]` からの要求が LAN の listener に
+    // 届く）。その listener の上で適用すると、止める listener の停止が自分の要求の終わりを
+    // 待ち合う。
+    if req.extensions().get::<ViaLanListener>().is_some() {
+        return forbidden_with(
+            "LAN の公開設定は、常時の口（127.0.0.1）からだけ変更できます（LAN の待ち受けを通った接続からは変更できません）",
         );
     }
     // 操作者は、ゲート（`require_auth`・`require_role_at_least`）が認可の時点で要求に載せた
