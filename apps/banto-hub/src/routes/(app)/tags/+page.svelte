@@ -26,7 +26,7 @@
 	 * 載せ替えた（左 = 接続とグループのツリー、中央 = タグ一覧・設定のタブ、右 = 属性 =
 	 * 今までの非モーダルの編集ペイン。タグモニタと同じ配線）。選択中の対象とタブは
 	 * 今までどおり URL（`?target=`・`&tab=`）、パネルの配置は利用者ごとの保存
-	 * （`#lib/dockLayoutStore.ts`、キー `tags`）で URL には載せない。
+	 * （`#lib/dockLayoutStore.ts`＝banto の `createDockLayoutStore`、キー `tags`）で URL には載せない。
 	 *
 	 * - 保たれる物は 2 つに分かれる（PR #1269 のレビュー）:
 	 *   - **バインドした値**（`editForm`・`createForm` など）はページの状態にあるので、
@@ -102,18 +102,18 @@
 	import {
 		createDockState,
 		defaultDockMessages,
+		createThreePaneLayoutTarget,
 		ThreePaneDock,
 		type DockLayout,
 		type DockNode
 	} from '@banto/dock-svelte';
-	import { createDockLayoutStore } from '#lib/dockLayoutStore.js';
+	import { createHubDockLayoutStore } from '#lib/dockLayoutStore.js';
 	import LogPanel from '#lib/components/LogPanel.svelte';
 	import TagWritePanel from '#lib/components/TagWritePanel.svelte';
 	import WatchPanel, { type WatchRowView } from '#lib/components/WatchPanel.svelte';
 	import { createWatchListStore, type WatchSaveStatus } from '#lib/watchListStore.js';
 	import { WATCH_LIMIT, checkIdsConcurrently, type WatchOp } from '#lib/watchList.js';
 	import { createLogFeedState } from '#lib/banto/logFeedState.svelte.js';
-	import { persistThreePaneLayout } from '#lib/dockLayoutPersist.svelte.js';
 	import { lowScreenLogBand } from '#lib/dockLogBand.svelte.js';
 	import { canWriteResources, isAdmin } from '#lib/permissions.js';
 	import { getOpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
@@ -2151,9 +2151,10 @@
 	const createInModal = $derived(drawerMode === 'create' && layoutNarrow);
 
 	/**
-	 * #1253: ドックの枠（`ThreePaneDock`）。`dock` を自分で持ち、`layoutSnapshot()` の変化で
-	 * 配置を保存する（タグモニタと同じ配線。狭い表示の間は控えた広い配置を返すので、
-	 * 狭い表示の一時の配置は保存しない）。
+	 * #1253: ドックの枠（`ThreePaneDock`）。`dock` を自分で持ち、部品が「保存してよい配置が
+	 * 確定した」と知らせたとき（`onLayoutCommit`、tyaro/banto#791）だけ配置を保存する（banto の
+	 * `createDockLayoutStore` を `#lib/dockLayoutStore.ts` が Hub のキーと持ち主で包む。ドラッグの
+	 * 途中・広い ⇄ 狭いの切り替えの途中・狭い表示の一時の配置は保存しない）。
 	 *
 	 * - `treeShown`・`rightShown` は広い表示での左右の表示・非表示（「表示」メニューの
 	 *   チェックと同じ 1 か所の状態、部品の `leftOpen`・`rightOpen`）。
@@ -2164,9 +2165,17 @@
 	 *   編集は、広い表示へ戻ったときに出し直す（その下の `$effect`）。
 	 */
 	const dock = createDockState();
-	const dockLayoutStore = createDockLayoutStore('tags');
-	onDestroy(() => dockLayoutStore.dispose());
 	let threePane: ReturnType<typeof ThreePaneDock> | undefined = $state();
+	const dockLayoutTarget = createThreePaneLayoutTarget(dock, () => threePane);
+	// 低い画面でログを帯で始める補正は、保存の口が既定を入れた直後・基準を取る直前に当てる
+	// （`logBand` は下で作る。呼ばれるのは枠のマウントの後）。
+	const dockLayoutStore = createHubDockLayoutStore('tags', {
+		target: dockLayoutTarget,
+		beforeBaseline: () => logBand.beforeBaseline()
+	});
+	onDestroy(() => dockLayoutStore.dispose());
+	/** 部品の `onRestore` が知らせた最初の配置の作り方（`fresh`・`default` = 既定で始めた）。 */
+	let dockRestoreStatus: string | undefined;
 	let treeShown = $state(true);
 	let rightShown = $state(true);
 
@@ -2266,37 +2275,25 @@
 	const logBand = lowScreenLogBand({
 		pane: () => threePane,
 		dock,
-		narrow: () => layoutNarrow
+		narrow: () => layoutNarrow,
+		target: () => dockLayoutTarget,
+		commit: (saved, reason) => dockLayoutStore.commit(saved, reason)
 	});
 	/** 「表示」メニューの項目（左・右・区切り・レイアウトを既定に戻す）。 */
 	const viewItems = $derived(
 		logBand.viewItems(threePane?.viewMenuItems({ resetLayout: 'レイアウトを既定に戻す' }) ?? [])
 	);
 
-	// 配置の保存。最初の 1 回（マウントした時点の配置）は保存の口が基準として受け取るだけ。
-	// 広い ⇄ 狭いの切り替えの途中（求める表示と出している表示が食い違う間）は保存しない
-	// （`persistThreePaneLayout` の doc。PR #1268 のレビューで詰めた形をそのまま使う）。
-	persistThreePaneLayout(
-		() => threePane,
-		dockLayoutStore,
-		{
-			wanted: () => mobileNavStore.isNarrow,
-			shown: () => layoutNarrow
-		},
-		logBand
-	);
-
-	// サーバーの保存値（利用者ごと）を、枠のマウント後に 1 回だけ読んで当てる。
-	let savedLayoutRequested = false;
+	// 枠のマウント後に 1 回: 最初に出した配置を保存の口の基準にし（既定で始めたなら、その前に
+	// `beforeBaseline` でログを帯にする）、サーバーの保存値（利用者ごと）を読んで当てる。
+	// 保存値が無い・使えなければ、口が部品の既定へ戻し、また `beforeBaseline` を通す。
+	let dockLayoutAttached = false;
 	$effect(() => {
-		const pane = threePane;
-		if (!pane || savedLayoutRequested) return;
-		savedLayoutRequested = true;
-		void dockLayoutStore.loadSaved().then((saved) => {
-			if (saved === undefined || threePane !== pane) return;
-			// 部品が保存値を採らず既定へ戻したら、その既定にも低い画面の補正を当てて保存しない
-			// （PR #1270 再レビュー P2、`dockLogBand.svelte.ts`）。
-			logBand.restoreSaved(pane, saved);
+		if (!threePane || dockLayoutAttached) return;
+		dockLayoutAttached = true;
+		untrack(() => {
+			dockLayoutTarget.attach(dockRestoreStatus);
+			void dockLayoutStore.load();
 		});
 	});
 
@@ -7548,8 +7545,9 @@
 		<ThreePaneDock
 			bind:this={threePane}
 			{dock}
-			initialLayout={dockLayoutStore.initial}
-			onRestore={logBand.onRestore}
+			initialLayout={dockLayoutTarget.initialLayout}
+			onRestore={(status) => (dockRestoreStatus = status)}
+			onLayoutCommit={dockLayoutStore.commit}
 			bind:leftOpen={treeShown}
 			bind:rightOpen={rightShown}
 			bind:narrow={layoutNarrow}
