@@ -267,6 +267,10 @@ banto-server = { git = "https://github.com/tyaro/banto.git", tag = "v11.0.0" }
 # Cargo.lock にパッケージは増えない。`apps/chronogazer/core` と、I3'
 # （2026-10-04）で同じく置き換えた `apps/banto-hub/core` が使う。
 banto-admin-services = { git = "https://github.com/tyaro/banto.git", tag = "v11.0.0" }
+# #1281 PR1（2026-12-04）: Hub の見張りの窓を OS の別ウィンドウへ出す、パネルの窓の Tauri plugin
+# （ADR-0037、banto v10.3.0 の `Builder::url`・`on_window_created`）。`apps/banto-hub/src-tauri`
+# だけが使う。
+banto-tauri-panel = { git = "https://github.com/tyaro/banto.git", tag = "v11.0.0" }
 # T3（docs/hub/tag-server-design.md §5.3）: banto-hub の MQTT publish（外部ブロー
 # カーへ接続するクライアントモードのみ - 組み込みブローカーは §10-4 の判断
 # 待ち）。plan.md §3 で保留になっていた「MQTT クライアント（rumqttc +

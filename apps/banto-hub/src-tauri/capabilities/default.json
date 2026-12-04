@@ -13,7 +13,10 @@
     "allow-sink-service-start",
     "allow-sink-service-stop",
     "allow-restore-setting-mode",
-    "allow-retry-startup"
+    "allow-retry-startup",
+    "banto-tauri-panel:allow-open",
+    "banto-tauri-panel:allow-list",
+    "banto-tauri-panel:allow-close"
   ],
   "remote": {
     "urls": ["https://127.0.0.1:8723/*"]

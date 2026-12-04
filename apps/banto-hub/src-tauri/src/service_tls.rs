@@ -269,6 +269,46 @@ pub(crate) fn install_certificate_pin(window: &tauri::WebviewWindow) {
     });
 }
 
+/// [`with_webview_blocking`] が UI スレッドの処理を待つ上限。
+#[cfg(windows)]
+const WEBVIEW_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `f` を窓の UI スレッドで webview に対して走らせ、その結果を待って返す（#1281 PR1）。
+/// `with_webview` に渡せない・UI スレッドで走らずに捨てられた（窓が壊れた）・上限を過ぎたときも
+/// `Err`（呼ぶ側は fail-closed に倒す）。UI スレッドから呼んだときは `with_webview` がその場で
+/// 走らせる（tauri-runtime-wry の `send_user_message`）ので、待ちが自分を塞ぐことはない。
+#[cfg(windows)]
+pub(crate) fn with_webview_blocking(
+    window: &tauri::WebviewWindow,
+    f: impl FnOnce(&tauri::webview::PlatformWebview) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    window
+        .with_webview(move |webview| {
+            let _ = tx.send(f(&webview));
+        })
+        .map_err(|err| format!("webview を UI スレッドで扱えません: {err}"))?;
+    rx.recv_timeout(WEBVIEW_SETUP_TIMEOUT).unwrap_or_else(|_| {
+        Err(
+            "webview の準備が UI スレッドで終わりませんでした（窓が閉じたか、時間切れ）"
+                .to_string(),
+        )
+    })
+}
+
+/// パネルの窓（#1281 PR1、`crate::panel_window`）に [`install_certificate_pin`] と同じハンドラを
+/// 付け、付け終えたかを返す（fail-closed: `Err` なら呼ぶ側が窓を壊す）。メインの窓の
+/// [`install_certificate_pin`] と違い、WebView2 の許可の記憶は消さない（同じプロファイルの全
+/// webview に効き、メインの窓の許可まで消すため。理由は `panel_window` のモジュール doc）。
+#[cfg(windows)]
+pub(crate) fn try_install_certificate_pin(window: &tauri::WebviewWindow) -> Result<(), String> {
+    with_webview_blocking(window, |webview| {
+        // SAFETY: WebView2 の COM の呼び出し。`with_webview` は窓の UI スレッドで呼ぶ。
+        unsafe { register_handler(webview) }
+            .map_err(|err| format!("Hub の証明書の pin を webview に付けられませんでした: {err}"))
+    })
+}
+
 /// 続きの型（[`clear_certificate_allowances`]）。
 type AfterClear = Box<dyn FnOnce(Result<(), String>) + Send + 'static>;
 

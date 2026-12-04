@@ -315,6 +315,8 @@ mod hub_slot;
 mod desktop_tls_status;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod launch_gate;
+// #1281 PR1: 見張りの窓を OS の別ウィンドウへ出す（banto-tauri-panel の配線）。
+mod panel_window;
 mod service_tls;
 mod shell_tls;
 mod sink_service_ipc;
@@ -710,6 +712,8 @@ fn navigate_to_hub(window: &WebviewWindow, url: &str) {
             .lock()
             .expect("status_text mutex poisoned") = None;
     }
+    // #1281 PR1: 見張りの窓に古い origin・古い証明書の文書と接続を残さない（[`panel_window`]）。
+    panel_window::close_panel_windows(window.app_handle());
     if let Err(err) = window.navigate(url) {
         show_startup_error(
             window,
@@ -1603,6 +1607,8 @@ fn navigate_to_placeholder(app: &AppHandle, window: &WebviewWindow) {
         .clone();
     match url {
         Some(url) => {
+            // #1281 PR1: Hub の画面から離れるので、見張りの窓も閉じる（[`panel_window`]）。
+            panel_window::close_panel_windows(app);
             if let Err(err) = window.navigate(url.clone()) {
                 report_shell_error(
                     app,
@@ -3024,6 +3030,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         // T16-1: `×` でトレイ格納した初回だけの継続通知用（実装指示 4.、UX-7）。
         .plugin(tauri_plugin_notification::init())
+        // #1281 PR1: 見張りの窓（dock のパネル）を OS の別ウィンドウへ出す（banto-tauri-panel）。
+        // URL は Hub の今の origin、作った直後に証明書の pin とナビゲーションの制限を付ける
+        // （[`panel_window`]）。コマンドを許すのはメインの窓だけ（capability）。
+        .plugin(panel_window::plugin())
         // #514: プレースホルダの読み込みが終わったら、起動判定が先に書いた
         // 文言（`AppState::status_text`）を書き直す（[`reapply_status_text`]）。
         .on_page_load(|webview, payload| {
@@ -3099,6 +3109,9 @@ pub fn run() {
             // するだけ（実装指示「CloseRequested -> prevent_close + hide」）。
             // T16-1 で初回だけの継続通知を追加（UX-7）。#392 A2 で
             // ChronoGazer と共有の `banto-desktop-tray` へ移した。
+            // #1281（2026-12-04 オーナー決定）: × で隠すときは見張りの窓（パネルの窓）を閉じない。
+            // 窓を壊さないので plugin の「メインと一緒に閉じる」（Destroyed）も走らない。アプリの
+            // 終了（メインの窓の Destroyed）では plugin の既定どおり一緒に閉じる（[`panel_window`]）。
             banto_desktop_tray::hide_to_tray_on_close(&window, TRAY_HINT);
 
             // #644 PR4: Service の画面（https://127.0.0.1:8723）の証明書を pin する WebView2 の
