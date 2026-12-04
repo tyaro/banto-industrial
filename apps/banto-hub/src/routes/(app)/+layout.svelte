@@ -79,12 +79,9 @@
 		}
 	}
 
-	// T19 S3-a（UX-43）: ビューポート幅の監視を開始する。$effect のクリーン
-	// アップで購読解除する（`viewportWatch.ts` は SSR/matchMedia 未実装
-	// 環境でもガードされている）。`mobileNavStore.watchViewport()` 内部で
-	// `untrack` している理由は mobileNav.svelte.ts のコメント参照
-	// （untrack 無しだと effect_update_depth_exceeded で描画が壊れる罠を
-	// 実機で踏んだ）。
+	// T19 S3-a（UX-43）: ビューポート幅の変化の監視を開始する（幅で ☰ が消えるときの
+	// フォーカスの移し、#714）。$effect のクリーンアップで購読解除する。`matchMedia` の
+	// `change` を直接購読する理由は mobileNav.svelte.ts のコメント参照。
 	$effect(() => {
 		return mobileNavStore.watchViewport();
 	});
