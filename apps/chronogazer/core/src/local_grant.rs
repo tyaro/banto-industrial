@@ -69,8 +69,11 @@
 //! # 後処理は応答から切り離す（#600 の監査 F1・F2・F4）
 //!
 //! hyper 1.x は応答を待つ間に相手の FIN を読むと service の future を捨てる。発行とその
-//! 監査、設定の REST の適用（`crate::server_admin`）は
-//! [`run_detached`] で別のタスクにして、接続を切られても最後まで完結させる。
+//! 監査、設定の REST の適用（`crate::server_admin`）を含む書き込み（POST・PUT・PATCH・
+//! DELETE）は、banto v11.1.0 の `BoundServer::serve` の一番外の層（`detach_writes`、
+//! ADR-0035）が別のタスクにするので、接続を切られても最後まで完結する。handler は本体を
+//! 直接 `.await` する（以前の自前の `run_detached` は tyaro/banto#793 で banto に移した）。
+//! 書き込みの口は必ず banto の `serve` を通す（`axum::serve` に直に渡すと層が掛からない）。
 //!
 //! # 監査
 //!
@@ -551,23 +554,16 @@ pub async fn local_access_middleware(
     if !is_grant_issue {
         return next.run(req).await;
     }
-    // 発行（とその監査）は、応答の future から切り離して最後まで
-    // 走らせる（#600 の監査 F1・F4。[`run_detached`]）: hyper 1.x は応答を待つ間に
-    // 相手の FIN を読むと service の future を捨てるので、`.await` をまたぐ後処理は
-    // 接続を切られると飛ぶ（発行したのに監査が無い）。上流の処理（発行）ごと切り離すので、
-    // どの await 点で
-    // 切られても、上流の副作用と後処理は揃って完結する。
-    let detached = async move {
-        let response = next.run(req).await;
-        if let Some(role) = issued_role.filter(|_| response.status().is_success()) {
-            record_grant_login(&state, role.as_str()).await;
-        }
-        response
-    };
-    match run_detached("localDesktop の発行", detached).await {
-        Ok(response) => response,
-        Err(failed) => failed.into_response(),
+    // 発行（とその監査）は、応答の future から切り離されて最後まで走る（#600 の監査
+    // F1・F4）: hyper 1.x は応答を待つ間に相手の FIN を読むと service の future を捨てる
+    // ので、`.await` をまたぐ後処理は接続を切られると飛ぶ（発行したのに監査が無い）。
+    // banto v11.1.0 の `BoundServer::serve` の一番外の層（`detach_writes`、ADR-0035）が
+    // POST をまるごと別のタスクにするので、ここは本体を直接 `.await` する。
+    let response = next.run(req).await;
+    if let Some(role) = issued_role.filter(|_| response.status().is_success()) {
+        record_grant_login(&state, role.as_str()).await;
     }
+    response
 }
 
 /// パスの 1 区間の percent decode（banto の発行口の `Path<String>` と同じ読み方の
@@ -587,51 +583,6 @@ fn percent_decode(segment: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
-}
-
-/// `work` を応答の future から切り離して最後まで走らせ、その結果を待つ（#600 の監査
-/// F1・F2・F4）。
-///
-/// hyper 1.x（`half_close: false`）は応答を待っている間に相手の FIN を読むと接続を閉じ、
-/// service の future（= handler）を捨てる。handler の中で `.await` をまたぐ副作用
-/// （listener の入れ替え・保存・失効・監査）は、そこで途中のまま捨てられる。`work` は
-/// `tokio::spawn` した別のタスクで走るので、呼び出し側（handler）が捨てられても
-/// `JoinHandle` の drop はタスクを止めず、最後まで完結する。応答の外形は変えない
-/// （handler は結果をそのまま返す）。
-///
-/// タスクが panic したら（`JoinError`）[`DetachedTaskFailed`]（応答は `500`）を返す:
-/// 副作用がどこまで済んだかは分からないので、呼び出し側には「状態を読み直す」ように
-/// 伝え、理由はログに残す。
-///
-/// banto 自身の書き込みの handler にも同じ形の処理（`.await` をまたぐ書き込み → 監査）があり、
-/// 切断で途中で止まる可能性がある（banto 側では再現を確かめていない）ので、共通の口を
-/// tyaro/banto#793 で提案した。入ったら置き換える。
-pub(crate) async fn run_detached<F>(label: &str, work: F) -> Result<F::Output, DetachedTaskFailed>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    tokio::spawn(work).await.map_err(|err| {
-        eprintln!("{label}: 処理のタスクが途中で終わりました: {err}");
-        DetachedTaskFailed
-    })
-}
-
-/// [`run_detached`] のタスクが最後まで走らなかった（panic）。応答は `500`。
-#[derive(Debug)]
-pub(crate) struct DetachedTaskFailed;
-
-impl IntoResponse for DetachedTaskFailed {
-    fn into_response(self) -> Response {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody::Other {
-                message: "処理が途中で止まりました。状態を読み直してから、もう一度試してください"
-                    .to_string(),
-            }),
-        )
-            .into_response()
-    }
 }
 
 /// `POST /api/auth/grant/<segment>` が `localDesktop` の発行なら、発行するセッションの
@@ -725,22 +676,6 @@ mod tests {
         assert_eq!(
             reserved_accounts(["admin", "Local", "op", "localDesktop"]),
             vec!["Local".to_string(), "localDesktop".to_string()]
-        );
-    }
-
-    /// #600 の監査: 切り離したタスクが panic したら `500` を返す（呼び出し側は panic
-    /// しない）。終わればその結果を返す。
-    #[tokio::test]
-    async fn run_detached_turns_a_panic_into_500() {
-        assert_eq!(run_detached("test", async { 7 }).await.ok(), Some(7));
-        let failed = run_detached("test", async {
-            panic!("boom");
-        })
-        .await
-        .expect_err("panic を結果として返した");
-        assert_eq!(
-            failed.into_response().status(),
-            StatusCode::INTERNAL_SERVER_ERROR
         );
     }
 

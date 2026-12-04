@@ -14,8 +14,9 @@
 //!
 //! スコープは `read` と `config` だけ（`crate::api_keys::CgScopes`）。期限は任意で、
 //! 指定するなら今より後（HUB と同じ検証と文言）。発行・失効・削除は監査に残す
-//! （主体は操作した管理者。キーの平文とハッシュは載せない）。変更と監査は
-//! [`run_detached`] で切り離す（接続が切れても変更だけが確定して監査が欠けないように。
+//! （主体は操作した管理者。キーの平文とハッシュは載せない）。変更と監査は、banto の
+//! `BoundServer::serve` の一番外の層（`detach_writes`、ADR-0035）が応答の future から
+//! 切り離す（接続が切れても変更だけが確定して監査が欠けないように。
 //! `docs/implementation-checklist.md` の「handler の中で `await` をまたぐ副作用」）。
 //!
 //! 一時停止（`tripped_at`）は ChronoGazer では付けないので、解除の口
@@ -35,7 +36,6 @@ use serde_json::json;
 
 use crate::api_keys::{ApiKeyDeleteOutcome, ApiKeySummary, ApiKeysService, IssuedApiKey};
 use crate::audit::AuditLogService;
-use crate::local_grant::{run_detached, DetachedTaskFailed};
 use crate::users::Role;
 
 /// 監査の `resource`（HUB と同じ）。
@@ -81,33 +81,6 @@ impl From<IssuedApiKey> for IssuedApiKeyResponse {
     }
 }
 
-/// 変更の口の失敗（サービスの誤り、または切り離したタスクが最後まで走らなかった）。
-enum RouteError {
-    Api(ApiError),
-    Detached(DetachedTaskFailed),
-}
-
-impl From<BantoError> for RouteError {
-    fn from(err: BantoError) -> Self {
-        Self::Api(ApiError(err))
-    }
-}
-
-impl From<DetachedTaskFailed> for RouteError {
-    fn from(err: DetachedTaskFailed) -> Self {
-        Self::Detached(err)
-    }
-}
-
-impl IntoResponse for RouteError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Api(err) => err.into_response(),
-            Self::Detached(err) => err.into_response(),
-        }
-    }
-}
-
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -138,30 +111,26 @@ async fn api_keys_create(
     State(state): State<ApiKeysAdminState>,
     axum::Extension(actor): axum::Extension<AuditActor>,
     Json(body): Json<CreateApiKeyRequest>,
-) -> Result<Response, RouteError> {
+) -> Result<Response, ApiError> {
     validate_expires_at(body.expires_at, now_ms())?;
-    let issued = run_detached("chronogazer: API キーの発行", async move {
-        let issued = state
-            .api_keys
-            .issue(&body.name, body.scopes, body.expires_at)
-            .await?;
-        record_write(
-            &state.audit,
-            &actor,
-            "create",
-            AUDIT_RESOURCE,
-            Some(&issued.id.to_string()),
-            Some(json!({
-                "name": issued.name,
-                "prefix": issued.prefix,
-                "scopes": issued.scopes,
-                "expiresAt": body.expires_at,
-            })),
-        )
-        .await;
-        Ok::<_, BantoError>(issued)
-    })
-    .await??;
+    let issued = state
+        .api_keys
+        .issue(&body.name, body.scopes, body.expires_at)
+        .await?;
+    record_write(
+        &state.audit,
+        &actor,
+        "create",
+        AUDIT_RESOURCE,
+        Some(&issued.id.to_string()),
+        Some(json!({
+            "name": issued.name,
+            "prefix": issued.prefix,
+            "scopes": issued.scopes,
+            "expiresAt": body.expires_at,
+        })),
+    )
+    .await;
     Ok((
         StatusCode::CREATED,
         Json(IssuedApiKeyResponse::from(issued)),
@@ -173,21 +142,17 @@ async fn api_keys_revoke(
     State(state): State<ApiKeysAdminState>,
     axum::Extension(actor): axum::Extension<AuditActor>,
     Path(id): Path<i64>,
-) -> Result<Json<ApiKeySummary>, RouteError> {
-    let summary = run_detached("chronogazer: API キーの失効", async move {
-        let summary = state.api_keys.revoke(id).await?;
-        record_write(
-            &state.audit,
-            &actor,
-            "revoke",
-            AUDIT_RESOURCE,
-            Some(&id.to_string()),
-            Some(json!({ "name": summary.name, "prefix": summary.prefix })),
-        )
-        .await;
-        Ok::<_, BantoError>(summary)
-    })
-    .await??;
+) -> Result<Json<ApiKeySummary>, ApiError> {
+    let summary = state.api_keys.revoke(id).await?;
+    record_write(
+        &state.audit,
+        &actor,
+        "revoke",
+        AUDIT_RESOURCE,
+        Some(&id.to_string()),
+        Some(json!({ "name": summary.name, "prefix": summary.prefix })),
+    )
+    .await;
     Ok(Json(summary))
 }
 
@@ -195,23 +160,19 @@ async fn api_keys_delete(
     State(state): State<ApiKeysAdminState>,
     axum::Extension(actor): axum::Extension<AuditActor>,
     Path(id): Path<i64>,
-) -> Result<Response, RouteError> {
-    let outcome = run_detached("chronogazer: API キーの削除", async move {
-        let outcome = state.api_keys.delete(id).await?;
-        if let ApiKeyDeleteOutcome::Deleted(summary) = &outcome {
-            record_write(
-                &state.audit,
-                &actor,
-                "delete",
-                AUDIT_RESOURCE,
-                Some(&id.to_string()),
-                Some(json!({ "name": summary.name, "prefix": summary.prefix })),
-            )
-            .await;
-        }
-        Ok::<_, BantoError>(outcome)
-    })
-    .await??;
+) -> Result<Response, ApiError> {
+    let outcome = state.api_keys.delete(id).await?;
+    if let ApiKeyDeleteOutcome::Deleted(summary) = &outcome {
+        record_write(
+            &state.audit,
+            &actor,
+            "delete",
+            AUDIT_RESOURCE,
+            Some(&id.to_string()),
+            Some(json!({ "name": summary.name, "prefix": summary.prefix })),
+        )
+        .await;
+    }
     Ok(match outcome {
         ApiKeyDeleteOutcome::Deleted(_) => StatusCode::NO_CONTENT.into_response(),
         ApiKeyDeleteOutcome::StillActive => (

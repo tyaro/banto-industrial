@@ -3053,9 +3053,13 @@ mod tests {
     /// listener が食い違わない。適用の途中は「設定の lock を外から持つ」ことで作る
     /// （古い listener を止めた後、保存の手前で決定的に止まる。時間に頼らない）。
     ///
-    /// 反証: `server_settings_put` の `run_detached` をやめて handler の中で
-    /// `apply_server_settings` を待つと、切断で future が捨てられ、保存値は `enabled: true`
-    /// のまま LAN は止まり、監査の行も出ない（この上限つきの待ちが落ちる）。
+    /// 切り離しは banto v11.1.0 の `BoundServer::serve` の一番外の層（`detach_writes`、
+    /// ADR-0035、tyaro/banto#793）が受け持ち、handler は本体を直接 `.await` する。
+    ///
+    /// 反証（2026-12-04 に実際に試した）: 同じ `services().router(true)` を banto の層の無い
+    /// `axum::serve`（`into_make_service_with_connect_info`）の listener に載せ、`PUT` を
+    /// そちらへ送ると、切断で future が捨てられ、監査の行が出ずにこの上限つきの待ち
+    /// （20 秒）で落ちる。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rest_put_completes_even_if_the_client_disconnects() {
         let dir = TempDir::new();
