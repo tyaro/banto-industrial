@@ -4,6 +4,7 @@ import {
 	cssColorToHex,
 	createLayoutSaveWatch,
 	panelPopOutLocalStorage,
+	panelSessionAction,
 	panelWindowGate,
 	panelWindowKind,
 	panelWindowTitle,
@@ -159,5 +160,16 @@ describe('未知の id でタグ一覧を読み直すか', () => {
 		expect(unknownIdsToReload({ ...input, now: 102_000 })).toBeNull();
 		const r = unknownIdsToReload({ ...input, now: 106_000 });
 		expect([...(r ?? [])]).toEqual([9]);
+	});
+});
+
+describe('確かめたセッションの世代が動いたか', () => {
+	it('確かめ中（null）・同じ世代は触らない', () => {
+		expect(panelSessionAction(null, 3)).toBe('keep');
+		expect(panelSessionAction(3, 3)).toBe('keep');
+	});
+	it('世代が動いたら中身を外して確かめ直す（失効・別の持ち主）', () => {
+		expect(panelSessionAction(3, 4)).toBe('recheck');
+		expect(panelSessionAction(0, 1)).toBe('recheck');
 	});
 });

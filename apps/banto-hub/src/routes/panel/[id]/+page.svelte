@@ -17,19 +17,46 @@
 	import { bantoReady } from '#lib/banto/setup.js';
 	import { SESSION_CHECK_FAILED_MESSAGE } from '#lib/banto/sessionGuard.js';
 	import WatchWindow from '#lib/components/WatchWindow.svelte';
-	import { panelWindowGate, panelWindowTitle, type PanelAuthState } from '#lib/watchPopOut.js';
+	import {
+		panelWindowGate,
+		panelSessionAction,
+		panelWindowTitle,
+		type PanelAuthState
+	} from '#lib/watchPopOut.js';
 
 	const id = $derived(page.params.id ?? '');
 	let auth: PanelAuthState = $state('checking');
 	const gate = $derived(panelWindowGate(id, auth));
 
+	// 確かめたセッションの世代。controller の世代が動いたら（失効・別の持ち主・別タブのログイン／
+	// ログアウト）、前の利用者の中身を残さないよう `WatchWindow` を外して確かめ直す
+	// （`(app)/+layout.svelte` の配線①と同じ口。`panelSessionAction`）。
+	const controller = getSessionController();
+	let checkedGeneration: number | null = $state(null);
+
+	async function check(): Promise<void> {
+		await bantoReady;
+		const result = await resolveSettled(controller);
+		if (result.outcome === 'unverified') {
+			auth = 'unverified';
+			checkedGeneration = controller.snapshot.generation;
+			return;
+		}
+		checkedGeneration = result.snapshot.generation;
+		auth = result.snapshot.status === 'active' ? 'ok' : 'unauthenticated';
+	}
+
 	$effect(() => {
-		void (async () => {
-			await bantoReady;
-			const result = await resolveSettled(getSessionController());
-			if (result.outcome === 'unverified') auth = 'unverified';
-			else auth = result.snapshot.status === 'active' ? 'ok' : 'unauthenticated';
-		})();
+		void check();
+	});
+
+	$effect(() => {
+		const current = controller.snapshot.generation;
+		if (panelSessionAction(checkedGeneration, current) === 'recheck') {
+			checkedGeneration = null;
+			auth = 'checking';
+			void check();
+		}
 	});
 </script>
 
@@ -48,7 +75,9 @@
 {:else if gate === 'unknown-panel'}
 	<p class="status" data-testid="panel-status-unknown">この窓は使えません。</p>
 {:else}
-	<WatchWindow />
+	{#key checkedGeneration}
+		<WatchWindow />
+	{/key}
 {/if}
 
 <style>

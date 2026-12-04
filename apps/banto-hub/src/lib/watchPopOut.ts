@@ -52,6 +52,14 @@ export function panelWindowGate(id: string, auth: PanelAuthState): PanelWindowGa
 	return 'watch';
 }
 
+/**
+ * 確かめたセッションの世代と今の世代から、窓がすることを決める。確かめ中（`null`）は触らない。
+ * 世代が動いたら（失効・別の持ち主・別タブのログイン／ログアウト）、中身を外して確かめ直す。
+ */
+export function panelSessionAction(checked: number | null, current: number): 'keep' | 'recheck' {
+	return checked !== null && checked !== current ? 'recheck' : 'keep';
+}
+
 /** 出した id の記憶（`createPanelPopOut` の `storage`）。 */
 export interface PanelPopOutStorage {
 	load: () => string[];
