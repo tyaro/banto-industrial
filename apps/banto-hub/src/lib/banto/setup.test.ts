@@ -16,7 +16,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const core = vi.hoisted(() => ({
 	initBanto: vi.fn(),
 	connectEvents: vi.fn(),
-	createHttpAuthProvider: vi.fn()
+	createHttpAuthProvider: vi.fn(),
+	createPanelSessionAuthProvider: vi.fn(),
+	sharePanelSession: vi.fn(),
+	getSessionController: vi.fn()
 }));
 const purge = vi.hoisted(() => ({ purgeLoopbackRememberedToken: vi.fn() }));
 const demo = vi.hoisted(() => ({ startDemo: vi.fn() }));
@@ -26,7 +29,10 @@ vi.mock('@banto/admin-core', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@banto/admin-core')>()),
 	initBanto: core.initBanto,
 	connectEvents: core.connectEvents,
-	createHttpAuthProvider: core.createHttpAuthProvider
+	createHttpAuthProvider: core.createHttpAuthProvider,
+	createPanelSessionAuthProvider: core.createPanelSessionAuthProvider,
+	sharePanelSession: core.sharePanelSession,
+	getSessionController: core.getSessionController
 }));
 vi.mock('./loopbackTokenPurge', () => purge);
 vi.mock('#lib/demo/index.js', () => demo);
@@ -44,6 +50,10 @@ beforeEach(() => {
 	core.connectEvents.mockReset();
 	core.createHttpAuthProvider.mockReset();
 	core.createHttpAuthProvider.mockImplementation(() => ({ getToken: () => null }));
+	core.createPanelSessionAuthProvider.mockReset();
+	core.createPanelSessionAuthProvider.mockImplementation(() => ({ getToken: () => null }));
+	core.sharePanelSession.mockReset();
+	core.getSessionController.mockReset();
 	signIn.mockReset();
 	purge.purgeLoopbackRememberedToken.mockReset();
 	purge.purgeLoopbackRememberedToken.mockResolvedValue(undefined);
@@ -52,6 +62,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.unstubAllEnvs();
+	vi.unstubAllGlobals();
 });
 
 describe('bantoReady: デモのビルド', () => {
@@ -119,5 +130,60 @@ describe('bantoReady: フラグの無いビルド', () => {
 		expect(core.createHttpAuthProvider).toHaveBeenCalledWith({});
 		expect(demo.startDemo).not.toHaveBeenCalled();
 		expect(core.initBanto).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe('bantoReady: 見張りの窓へのセッションの引き継ぎ（#1281 PR2、tyaro/banto#1128）', () => {
+	const TICKET = '0123456789abcdef0123456789abcdef';
+
+	it('パネルの窓は切符でセッションを受け取る provider を作り、掃除も共有もしない', async () => {
+		vi.stubGlobal('location', { pathname: '/panel/watch', hash: `#panel-session=${TICKET}` });
+		const setup = await loadSetup();
+		await setup.bantoReady;
+		expect(core.createPanelSessionAuthProvider).toHaveBeenCalledWith({
+			panelId: 'watch',
+			ticket: TICKET
+		});
+		expect(core.createHttpAuthProvider).not.toHaveBeenCalled();
+		expect(purge.purgeLoopbackRememberedToken).not.toHaveBeenCalled();
+		expect(core.sharePanelSession).not.toHaveBeenCalled();
+		expect(setup.getPanelSessionShare()).toBeUndefined();
+	});
+
+	it('切符の無いパネルの窓は ticket: null（誰にも尋ねない＝ログインが必要）', async () => {
+		vi.stubGlobal('location', { pathname: '/panel/watch', hash: '' });
+		const setup = await loadSetup();
+		await setup.bantoReady;
+		expect(core.createPanelSessionAuthProvider).toHaveBeenCalledWith({
+			panelId: 'watch',
+			ticket: null
+		});
+	});
+
+	it('シェルのメインの窓だけが共有を作り、切符を sessionStorage に覚える', async () => {
+		vi.stubGlobal('location', { pathname: '/tags', hash: '' });
+		vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+		const auth = { getToken: () => 'tok' };
+		const controller = { subscribe: () => () => {} };
+		const share = { admit: vi.fn(), revoke: vi.fn(), stop: vi.fn() };
+		core.createHttpAuthProvider.mockImplementation(() => auth);
+		core.getSessionController.mockReturnValue(controller);
+		core.sharePanelSession.mockReturnValue(share);
+		const setup = await loadSetup();
+		await setup.bantoReady;
+		expect(core.sharePanelSession).toHaveBeenCalledTimes(1);
+		const options = core.sharePanelSession.mock.calls[0][0];
+		expect(options.authProvider).toBe(auth);
+		expect(options.sessionController).toBe(controller);
+		expect(options.ticketStorage).toBeDefined();
+		expect(setup.getPanelSessionShare()).toBe(share);
+	});
+
+	it('ブラウザのメインの窓（シェルでない）は共有を作らない', async () => {
+		vi.stubGlobal('location', { pathname: '/tags', hash: '' });
+		const setup = await loadSetup();
+		await setup.bantoReady;
+		expect(core.sharePanelSession).not.toHaveBeenCalled();
+		expect(setup.getPanelSessionShare()).toBeUndefined();
 	});
 });

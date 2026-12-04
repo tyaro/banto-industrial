@@ -701,8 +701,8 @@ dependencies = [
 
 [[package]]
 name = "banto-admin-services"
-version = "11.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v11.0.0#4cc3c8bc0e37db633a59804586f94364d87c3934"
+version = "11.1.0"
+source = "git+https://github.com/tyaro/banto.git?tag=v11.1.0#8943a02035d4d92d98607eb0367e60cbd56f660f"
 dependencies = [
  "argon2",
  "banto-core",
@@ -771,8 +771,8 @@ dependencies = [
 
 [[package]]
 name = "banto-core"
-version = "11.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v11.0.0#4cc3c8bc0e37db633a59804586f94364d87c3934"
+version = "11.1.0"
+source = "git+https://github.com/tyaro/banto.git?tag=v11.1.0#8943a02035d4d92d98607eb0367e60cbd56f660f"
 dependencies = [
  "chrono",
  "serde",
@@ -1281,8 +1281,8 @@ dependencies = [
 
 [[package]]
 name = "banto-server"
-version = "11.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v11.0.0#4cc3c8bc0e37db633a59804586f94364d87c3934"
+version = "11.1.0"
+source = "git+https://github.com/tyaro/banto.git?tag=v11.1.0#8943a02035d4d92d98607eb0367e60cbd56f660f"
 dependencies = [
  "async-stream",
  "axum 0.8.9",
@@ -1320,8 +1320,8 @@ dependencies = [
 
 [[package]]
 name = "banto-storage"
-version = "11.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v11.0.0#4cc3c8bc0e37db633a59804586f94364d87c3934"
+version = "11.1.0"
+source = "git+https://github.com/tyaro/banto.git?tag=v11.1.0#8943a02035d4d92d98607eb0367e60cbd56f660f"
 dependencies = [
  "banto-core",
  "serde_json",
@@ -1368,8 +1368,8 @@ dependencies = [
 
 [[package]]
 name = "banto-tauri-panel"
-version = "11.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v11.0.0#4cc3c8bc0e37db633a59804586f94364d87c3934"
+version = "11.1.0"
+source = "git+https://github.com/tyaro/banto.git?tag=v11.1.0#8943a02035d4d92d98607eb0367e60cbd56f660f"
 dependencies = [
  "serde",
  "serde_json",

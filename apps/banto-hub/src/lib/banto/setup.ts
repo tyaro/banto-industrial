@@ -27,13 +27,19 @@ import {
 	createHttpDataProvider,
 	createHttpUiSettings,
 	createLocalUiSettings,
+	createPanelSessionAuthProvider,
 	createSseEventProvider,
-	initBanto
+	getSessionController,
+	initBanto,
+	panelSessionTicketFromFragment,
+	sharePanelSession
 } from '@banto/admin-core';
-import type { Notifier, UiSettingsProvider } from '@banto/admin-core';
+import type { Notifier, PanelSessionShare, UiSettingsProvider } from '@banto/admin-core';
 import type { DemoStart } from '#lib/demo/index.js';
 import { toastStore } from '#lib/toast.svelte.js';
+import { isLocalShell } from './hostSwitchShell';
 import { purgeLoopbackRememberedToken } from './loopbackTokenPurge';
+import { authProviderKind, panelSessionTicketStorage, panelWindowIdFromPath } from './panelSession';
 
 /** usersAdmin.ts 等の CSRF ヘッダー（管理系 REST 全体で共通）。 */
 export const CSRF_HEADER = { 'X-Banto-Client': 'banto' } as const;
@@ -60,6 +66,16 @@ export function getUiSettings(): UiSettingsProvider {
 	return uiSettings;
 }
 
+/**
+ * 見張りの窓へセッションを渡す口（#1281 PR2、tyaro/banto#1128。`#lib/banto/panelSession.ts`）。
+ * シェルのメインの窓だけで作る（ブラウザには pop-out が無く、パネルの窓は渡す側にならない）。
+ * `bantoReady` の後に読む（`/tags` の `createAppPanelPopOut` が `session` に渡す）。
+ */
+let panelSessionShare: PanelSessionShare | undefined;
+export function getPanelSessionShare(): PanelSessionShare | undefined {
+	return panelSessionShare;
+}
+
 const notifier: Notifier = { notify: (kind, message) => toastStore.push(kind, message) };
 
 /**
@@ -78,14 +94,29 @@ export const bantoReady: Promise<void> = (async () => {
 	// 失敗したら、ここで reject して通常の provider を作らない（root layout が止まった画面を
 	// 出す）。デモのトークンはメモリだけの provider（`storage: 'memory'`）で、loopback の掃除
 	// （実在のサーバーへの失効の要求）はしない。
+	//
+	// パネルの窓（`/panel/{id}`、#1281 PR2）は、開いたメインの窓からセッションを受け取る provider
+	// （トークンはメモリだけ、web storage を読まず・書かない）。loopback の掃除もしない（localStorage の
+	// トークンはメインの窓が掃除する。パネルの窓は触らない）。
+	const here = typeof location === 'undefined' ? { pathname: '/', hash: '' } : location;
+	const kind = authProviderKind({
+		demo: import.meta.env.VITE_BANTO_DEMO === '1',
+		pathname: here.pathname
+	});
 	let demoStart: DemoStart | undefined;
-	if (import.meta.env.VITE_BANTO_DEMO === '1') {
+	if (kind === 'demo') {
 		const demo = await import('#lib/demo/index.js');
 		demoStart = await demo.startDemo();
-	} else {
+	} else if (kind === 'main') {
 		await purgeLoopbackRememberedToken();
 	}
-	const authProvider = createHttpAuthProvider(demoStart ? { storage: 'memory' } : {});
+	const authProvider =
+		kind === 'panel'
+			? createPanelSessionAuthProvider({
+					panelId: panelWindowIdFromPath(here.pathname) ?? '',
+					ticket: panelSessionTicketFromFragment(here.hash)
+				})
+			: createHttpAuthProvider(demoStart ? { storage: 'memory' } : {});
 	// デモのトークンはメモリだけ（banto#838）。模擬の `login` で得てから `initBanto` へ進む。
 	await demoStart?.signIn(authProvider);
 	const dataProvider = createHttpDataProvider({ getToken: authProvider.getToken });
@@ -93,5 +124,12 @@ export const bantoReady: Promise<void> = (async () => {
 	// （`createHttpUiSettings`、banto#707）が持つ。
 	uiSettings = createHttpUiSettings({ getToken: authProvider.getToken });
 	initBanto({ dataProvider, authProvider, notifier, resources: [] });
+	if (kind === 'main' && isLocalShell()) {
+		panelSessionShare = sharePanelSession({
+			authProvider,
+			sessionController: getSessionController(),
+			ticketStorage: panelSessionTicketStorage()
+		});
+	}
 	connectEvents(createSseEventProvider({ getToken: authProvider.getToken }));
 })();

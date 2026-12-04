@@ -26,11 +26,19 @@
 //!     走るので、断るときだけ `SetCancel(true)` し、許すときは何もしない（wry の判断を上書きしない）。
 //!     ポップアップ（`window.open`・`target=_blank`）は wry の既定（`on_new_window` 未設定）で断られる。
 //!   - **最初の読み込みで Hub の画面に着かなければ窓を壊す**（[`first_load_action`]、#1281 PR1 の
-//!     レビュー）: plugin は `navigate(target)` の呼び出しが成功した時点で窓を登録するので、後から
-//!     発火する `NavigationStarting` で断った・`NavigationCompleted` が失敗（pin で弾かれた・
-//!     つながらない・キャンセル）だと、空の窓が `list` に残り dock へ戻せない。着く前の拒否・失敗では
-//!     窓を後から（`run_on_main_thread`）壊し、plugin の Destroyed が `banto://panel-closed` を出す。
+//!     レビュー）: plugin の `open` は `navigate(target)` の呼び出しが成功した時点で `Ok` を返すので、
+//!     後から発火する `NavigationStarting` で断った・`NavigationCompleted` が失敗（pin で弾かれた・
+//!     つながらない・キャンセル）だと、空の窓が残り dock へ戻せない。着く前の拒否・失敗では窓を後から
+//!     （`run_on_main_thread`）壊し、plugin の Destroyed が登録を外して `banto://panel-closed` を出す。
 //!     作った直後の `about:blank` の読み込みは数えない。着いた後の拒否・失敗では壊さない。
+//!     banto v11.1.0（tyaro/banto#1122）から plugin は窓を hook と navigate の**前**に登録するので、
+//!     ここで壊すのが登録より先になって `list` に id が残る競合は無い。`list` には準備中（hook と
+//!     navigate の途中）の窓も載るので、`list` に載ったことを「Hub の画面に着いた」とはみなさない
+//!     （Hub は `list` を窓が残っているかの確かめにだけ使う＝banto の `connect()`）。
+//!   - **URL の fragment**（banto v11.1.0、tyaro/banto#1128）: メインの窓は pop-out のたびに
+//!     セッションの切符を plugin の `open` の `fragment`（`#panel-session=<切符>`）で渡し、plugin が
+//!     [`panel_url`] の URL に載せる。[`panel_navigation_allowed`] は origin だけを見るので fragment
+//!     付きの URL も許す。切符はログに出さない（[`uri_for_log`] で fragment を落とす）。
 //!   - 非 Windows は pin も制限も付けず `Ok`（メインの窓の pin も Windows だけ。非 Windows の
 //!     Desktop は HTTP の origin で、Service の画面は無い）。
 //! - **IPC は渡さない**: capability（静的な `capabilities/default.json`・実行時の
@@ -135,6 +143,13 @@ pub(crate) fn panel_url(hub_origin: Option<&Url>, route: &str) -> Result<Url, St
 /// 資格情報を含まないときだけ（[`crate::shell_tls::is_origin`]）。origin が無ければ何も許さない。
 pub(crate) fn panel_navigation_allowed(url: &Url, hub_origin: Option<&Url>) -> bool {
     hub_origin.is_some_and(|origin| crate::shell_tls::is_origin(url, origin))
+}
+
+/// ログに出す URL（純関数）: fragment（セッションの切符 `#panel-session=…`、tyaro/banto#1128）を
+/// 落とす。切符は認証情報ではないが、窓とその窓を開いた文書を結ぶ物なので、ログに残さない。
+#[cfg_attr(not(windows), allow(dead_code))] // 使うのは Windows のハンドラだけ（試験は全 OS）。
+pub(crate) fn uri_for_log(uri: &str) -> &str {
+    uri.split('#').next().unwrap_or_default()
 }
 
 /// `on_window_created`: 窓を作った直後・最初の読み込みの前（モジュール doc）。`Err` なら plugin が
@@ -250,10 +265,8 @@ fn apply_first_load(state: &mut FirstLoad, event: NavEvent<'_>) -> bool {
 /// 最初の読み込みが断られた・失敗した窓を後で壊す（COM のハンドラの中で同期に壊さない）。
 /// plugin は Destroyed で登録を外し、`banto://panel-closed` を出す（パネルは dock に戻る）。
 ///
-/// 残る競合: plugin の `open` は `navigate(target)` の後に `track` する。navigate と track の間に
-/// UI スレッドがイベントを処理し、ここで壊すのが `track` より先になると、Destroyed で登録が
-/// 外れず `list` に古い id が残りうる。根本は banto の `open` の順（`track` を navigate の前に
-/// する、または最初の読み込みを確かめてから成功を返す）で、banto に提案した（tyaro/banto#1122、#1281 PR1 のレビュー）。
+/// banto v11.1.0 から plugin は窓を hook と navigate の前に登録する（tyaro/banto#1122、#1281 PR1 の
+/// レビューで提案）ので、ここで壊すのがいつでも Destroyed で登録が外れ、`list` に古い id は残らない。
 #[cfg(windows)]
 fn destroy_later(app: &AppHandle, label: String, reason: &str) {
     banto_hub_core::hub_log::log_err_line(&format!(
@@ -340,7 +353,8 @@ unsafe fn register_navigation_guard(
         });
         if !allowed {
             log_err_line(&format!(
-                "banto-hub-shell: 見張りの窓のナビゲーションを断りました: {uri}"
+                "banto-hub-shell: 見張りの窓のナビゲーションを断りました: {}",
+                uri_for_log(&uri)
             ));
             // 断るときだけ書く（許すときに `false` を書くと、先に走った wry の判断を上書きする）。
             // SAFETY: 同上。
@@ -406,7 +420,7 @@ unsafe fn register_navigation_guard(
             destroy_later(
                 &app,
                 label.clone(),
-                &format!("最初の読み込みが失敗した（{source}）"),
+                &format!("最初の読み込みが失敗した（{}）", uri_for_log(&source)),
             );
         }
         Ok(())
@@ -488,6 +502,19 @@ mod tests {
     }
 
     #[test]
+    fn the_session_ticket_in_the_fragment_is_not_logged() {
+        assert_eq!(
+            uri_for_log("https://127.0.0.1:49152/panel/watch#panel-session=0123456789abcdef"),
+            "https://127.0.0.1:49152/panel/watch"
+        );
+        assert_eq!(
+            uri_for_log("https://127.0.0.1:49152/panel/watch?x=1"),
+            "https://127.0.0.1:49152/panel/watch?x=1"
+        );
+        assert_eq!(uri_for_log(""), "");
+    }
+
+    #[test]
     fn no_hub_origin_opens_no_panel_window() {
         assert!(panel_url(None, "panel/watch").is_err());
     }
@@ -519,6 +546,17 @@ mod tests {
                 "{target}"
             );
         }
+        // plugin の `open` が載せるセッションの切符の fragment（tyaro/banto#1128）は許す（origin だけを見る）。
+        assert!(panel_navigation_allowed(
+            &url("https://127.0.0.1:49152/panel/watch#panel-session=0123456789abcdef0123456789abcdef"),
+            Some(&desktop)
+        ));
+        assert!(!panel_navigation_allowed(
+            &url(
+                "https://127.0.0.1:8723/panel/watch#panel-session=0123456789abcdef0123456789abcdef"
+            ),
+            Some(&desktop)
+        ));
         // Fallback の窓の間（origin が無い）は何も許さない。
         assert!(!panel_navigation_allowed(
             &url("https://127.0.0.1:49152/panel/watch"),
