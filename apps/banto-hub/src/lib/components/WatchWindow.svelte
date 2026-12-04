@@ -37,7 +37,7 @@
 	let registryError = $state(false);
 
 	let reloadSeq = 0;
-	async function reloadRegistry(): Promise<void> {
+	async function reloadRegistry(): Promise<boolean> {
 		const seq = ++reloadSeq;
 		try {
 			const [nextGroups, nextConnections, nextTags] = await Promise.all([
@@ -45,15 +45,17 @@
 				listPlcConnections(),
 				listTags()
 			]);
-			if (seq !== reloadSeq) return;
+			if (seq !== reloadSeq) return false;
 			groups = nextGroups;
 			connections = nextConnections;
 			tags = nextTags;
 			registryLoaded = true;
 			registryError = false;
+			return true;
 		} catch {
 			// 前の一覧を残す（読めていなければ行は出ない）。
 			if (seq === reloadSeq) registryError = true;
+			return false;
 		}
 	}
 	void reloadRegistry();
@@ -96,12 +98,18 @@
 			now: Date.now()
 		});
 		if (!next) return;
+		const prev = lastUnknown;
 		lastUnknown = next;
 		lastUnknownReloadAt = Date.now();
 		unknownReloading = true;
-		void reloadRegistry().finally(() => {
-			unknownReloading = false;
-		});
+		void reloadRegistry()
+			.then((ok) => {
+				// 失敗したら前の集合へ戻す（最短の間隔の後に同じ id で再試行される）。
+				if (!ok && lastUnknown === next) lastUnknown = prev;
+			})
+			.finally(() => {
+				unknownReloading = false;
+			});
 	}
 	$effect(() => {
 		void watchIds;

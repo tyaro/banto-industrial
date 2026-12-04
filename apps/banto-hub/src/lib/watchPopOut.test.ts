@@ -148,4 +148,16 @@ describe('未知の id でタグ一覧を読み直すか', () => {
 		expect(unknownIdsToReload(input)).toBeNull();
 		expect(unknownIdsToReload({ ...input, now: 103_500 })).not.toBeNull();
 	});
+	it('読み直しが失敗して前の集合に戻したら、間隔の後に同じ id で再び読む', () => {
+		const input = {
+			...base,
+			watchIds: [1, 9],
+			knownIds: new Set([1]),
+			lastUnknown: new Set<number>(),
+			lastReloadAt: 100_000
+		};
+		expect(unknownIdsToReload({ ...input, now: 102_000 })).toBeNull();
+		const r = unknownIdsToReload({ ...input, now: 106_000 });
+		expect([...(r ?? [])]).toEqual([9]);
+	});
 });
