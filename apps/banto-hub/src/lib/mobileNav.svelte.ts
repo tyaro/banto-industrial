@@ -121,6 +121,9 @@ class MobileNavStore {
 	 * 見えている側の ☰ へ移す（☰ 以外にフォーカスがあるときは奪わない）。MediaQueryList は
 	 * コンストラクタの先頭で作ってある（`change` は作られた順に配られ、配るたびに Svelte の flush
 	 * が走るので、banto の `narrowViewport` のものより先に作っておくと DOM の更新前に控えられる）。
+	 * 戻すのは、そのときフォーカスが落ちている（null・`<body>`・DOM から外れた要素）ときだけ
+	 * （入力欄など別の要素に移っていれば奪わない）。`change` が続けて来たら前のタイマーを
+	 * 消して予約し直し、後始末でもタイマーを消す。
 	 * 戻すのは `tick()` ではなく `setTimeout(0)`: `tick()` の続きはこのコールバックの直後のマイクロ
 	 * タスクで走り、banto 側の change とその flush（DOM 更新）より前になってしまう。マクロタスクなら
 	 * すべての MediaQueryList の change と、それぞれの後の flush が済んでから走る。
@@ -130,19 +133,25 @@ class MobileNavStore {
 	watchViewport(): () => void {
 		const query = this.#narrowQuery;
 		if (!query) return () => {};
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		const onChange = (): void => {
 			const active = document.activeElement;
 			const hadToggleFocus = active instanceof HTMLElement && active.hasAttribute(NAV_TOGGLE_ATTR);
 			if (!hadToggleFocus) return;
-			setTimeout(() => {
+			clearTimeout(timer);
+			timer = setTimeout(() => {
+				timer = undefined;
 				const now = document.activeElement;
-				const stillOnToggle =
-					now instanceof HTMLElement && now.isConnected && now.hasAttribute(NAV_TOGGLE_ATTR);
-				if (!stillOnToggle) findVisibleNavToggle()?.focus();
+				const focusLost =
+					now === null || now === document.body || (now instanceof Node && !now.isConnected);
+				if (focusLost) findVisibleNavToggle()?.focus();
 			}, 0);
 		};
 		query.addEventListener('change', onChange);
-		return () => query.removeEventListener('change', onChange);
+		return () => {
+			query.removeEventListener('change', onChange);
+			clearTimeout(timer);
+		};
 	}
 
 	/**
