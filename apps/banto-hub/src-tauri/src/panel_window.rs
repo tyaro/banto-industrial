@@ -25,6 +25,12 @@
 //!     許すのは Hub の今の origin だけ（プレースホルダも許さない）。wry の既定のハンドラの後に
 //!     走るので、断るときだけ `SetCancel(true)` し、許すときは何もしない（wry の判断を上書きしない）。
 //!     ポップアップ（`window.open`・`target=_blank`）は wry の既定（`on_new_window` 未設定）で断られる。
+//!   - **最初の読み込みで Hub の画面に着かなければ窓を壊す**（[`first_load_action`]、#1281 PR1 の
+//!     レビュー）: plugin は `navigate(target)` の呼び出しが成功した時点で窓を登録するので、後から
+//!     発火する `NavigationStarting` で断った・`NavigationCompleted` が失敗（pin で弾かれた・
+//!     つながらない・キャンセル）だと、空の窓が `list` に残り dock へ戻せない。着く前の拒否・失敗では
+//!     窓を後から（`run_on_main_thread`）壊し、plugin の Destroyed が `banto://panel-closed` を出す。
+//!     作った直後の `about:blank` の読み込みは数えない。着いた後の拒否・失敗では壊さない。
 //!   - 非 Windows は pin も制限も付けず `Ok`（メインの窓の pin も Windows だけ。非 Windows の
 //!     Desktop は HTTP の origin で、Service の画面は無い）。
 //! - **IPC は渡さない**: capability（静的な `capabilities/default.json`・実行時の
@@ -144,6 +150,132 @@ fn prepare_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+/// パネルの窓の最初の読み込みの見張りの状態（窓ごと。UI スレッドのハンドラ 2 つが共有する）。
+#[cfg_attr(not(windows), allow(dead_code))] // 使うのは Windows のハンドラだけ（試験は全 OS）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct FirstLoad {
+    /// 最初の Hub の画面へのナビゲーションの id（`NavigationStarting` で許したもの）。
+    target_id: Option<u64>,
+    /// Hub の画面に着いた（以後は壊さない）。
+    arrived: bool,
+    /// 壊すと決めた（二度は壊さない）。
+    abandoned: bool,
+}
+
+/// 見張る WebView2 のイベント（判定に要るところだけ）。
+#[cfg_attr(not(windows), allow(dead_code))] // 使うのは Windows のハンドラだけ（試験は全 OS）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavEvent<'a> {
+    /// `NavigationStarting`: `allowed` はナビゲーションの制限の判定（断ったなら `false`）。
+    Starting {
+        id: u64,
+        uri: &'a str,
+        allowed: bool,
+    },
+    /// `NavigationCompleted`: `source_is_hub` は完了時の `Source` が Hub の今の origin か。
+    Completed {
+        id: u64,
+        success: bool,
+        source_is_hub: bool,
+    },
+}
+
+/// [`first_load_action`] の答え。
+#[cfg_attr(not(windows), allow(dead_code))] // 使うのは Windows のハンドラだけ（試験は全 OS）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirstLoadAction {
+    Keep,
+    /// 最初の Hub の画面へのナビゲーションとして id を控える。
+    TrackTarget(u64),
+    MarkArrived,
+    /// 窓を壊す（最初の読み込みが断られたか失敗した）。
+    Destroy,
+}
+
+/// 最初の読み込みの判定（純関数、モジュール doc）。
+///
+/// - 着いた後・壊すと決めた後は何もしない（中のリンクを断っただけで窓を消さない）。
+/// - `about:blank`（plugin が作った直後の読み込み）の開始は数えない。完了は id が控えたものと
+///   違うので数えない（控える前の完了も同じ）。
+/// - 着く前に断ったら壊す（ロックが取れずに断った場合も含む）。
+/// - 控えた id の完了が成功で、`Source` が Hub の今の origin なら着いた。それ以外の完了は壊す。
+#[cfg_attr(not(windows), allow(dead_code))] // 使うのは Windows のハンドラだけ（試験は全 OS）。
+pub(crate) fn first_load_action(state: &FirstLoad, event: NavEvent<'_>) -> FirstLoadAction {
+    if state.arrived || state.abandoned {
+        return FirstLoadAction::Keep;
+    }
+    match event {
+        NavEvent::Starting { uri, .. } if is_about_blank(uri) => FirstLoadAction::Keep,
+        NavEvent::Starting { allowed: false, .. } => FirstLoadAction::Destroy,
+        NavEvent::Starting { id, .. } => match state.target_id {
+            None => FirstLoadAction::TrackTarget(id),
+            // 同じ id はリダイレクト。別の id は Hub の画面が自分で移った（同じ origin）。
+            Some(_) => FirstLoadAction::Keep,
+        },
+        NavEvent::Completed { id, .. } if state.target_id != Some(id) => FirstLoadAction::Keep,
+        NavEvent::Completed {
+            success: true,
+            source_is_hub: true,
+            ..
+        } => FirstLoadAction::MarkArrived,
+        NavEvent::Completed { .. } => FirstLoadAction::Destroy,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))] // 使うのは Windows のハンドラだけ（試験は全 OS）。
+fn is_about_blank(uri: &str) -> bool {
+    uri.eq_ignore_ascii_case("about:blank")
+}
+
+/// [`first_load_action`] の答えを状態に当てる。壊すべきなら `true`。
+#[cfg_attr(not(windows), allow(dead_code))] // 使うのは Windows のハンドラだけ（試験は全 OS）。
+fn apply_first_load(state: &mut FirstLoad, event: NavEvent<'_>) -> bool {
+    match first_load_action(state, event) {
+        FirstLoadAction::Keep => false,
+        FirstLoadAction::TrackTarget(id) => {
+            state.target_id = Some(id);
+            false
+        }
+        FirstLoadAction::MarkArrived => {
+            state.arrived = true;
+            false
+        }
+        FirstLoadAction::Destroy => {
+            state.abandoned = true;
+            true
+        }
+    }
+}
+
+/// 最初の読み込みが断られた・失敗した窓を後で壊す（COM のハンドラの中で同期に壊さない）。
+/// plugin は Destroyed で登録を外し、`banto://panel-closed` を出す（パネルは dock に戻る）。
+///
+/// 残る競合: plugin の `open` は `navigate(target)` の後に `track` する。navigate と track の間に
+/// UI スレッドがイベントを処理し、ここで壊すのが `track` より先になると、Destroyed で登録が
+/// 外れず `list` に古い id が残りうる。根本は banto の `open` の順（`track` を navigate の前に
+/// する、または最初の読み込みを確かめてから成功を返す）で、banto に提案（#1281 PR1 のレビュー）。
+#[cfg(windows)]
+fn destroy_later(app: &AppHandle, label: String, reason: &str) {
+    banto_hub_core::hub_log::log_err_line(&format!(
+        "banto-hub-shell: 見張りの窓（{label}）は Hub の画面に着かなかったので閉じます: {reason}"
+    ));
+    let handle = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window(&label) {
+            if let Err(err) = window.destroy() {
+                banto_hub_core::hub_log::log_err_line(&format!(
+                    "banto-hub-shell: 見張りの窓（{label}）を閉じられませんでした: {err}"
+                ));
+            }
+        }
+    });
+    if let Err(err) = queued {
+        banto_hub_core::hub_log::log_err_line(&format!(
+            "banto-hub-shell: 見張りの窓を閉じる処理を積めませんでした: {err}"
+        ));
+    }
+}
+
 /// パネルの窓をすべて壊す（モジュール doc「origin が変わる前に閉じる」）。メインの窓を navigate
 /// する前に呼ぶ。`destroy` は plugin の `close` と同じ（パネルの画面が拒めない）。
 pub(crate) fn close_panel_windows(app: &AppHandle) {
@@ -164,25 +296,33 @@ pub(crate) fn close_panel_windows(app: &AppHandle) {
 #[cfg(windows)]
 fn install_navigation_guard(window: &WebviewWindow) -> Result<(), String> {
     let app = window.app_handle().clone();
+    let label = window.label().to_string();
     crate::service_tls::with_webview_blocking(window, move |webview| {
         // SAFETY: WebView2 の COM の呼び出し。`with_webview` は窓の UI スレッドで呼ぶ。
-        unsafe { register_navigation_guard(webview, app) }
+        unsafe { register_navigation_guard(webview, app, label) }
             .map_err(|err| format!("見張りの窓のナビゲーションの制限を付けられませんでした: {err}"))
     })
 }
 
-/// ハンドラの登録（COM）。トークンは捨てる（窓と同じ寿命で、外さない）。
+/// ハンドラの登録（COM）: `NavigationStarting`（制限と最初の読み込み）と `NavigationCompleted`
+/// （最初の読み込み）。トークンは捨てる（窓と同じ寿命で、外さない）。
 #[cfg(windows)]
 unsafe fn register_navigation_guard(
     webview: &tauri::webview::PlatformWebview,
     app: AppHandle,
+    label: String,
 ) -> windows_core::Result<()> {
     use banto_hub_core::hub_log::log_err_line;
-    use webview2_com::NavigationStartingEventHandler;
-    use windows_core::PWSTR;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use webview2_com::{NavigationCompletedEventHandler, NavigationStartingEventHandler};
+    use windows_core::{BOOL, PWSTR};
 
+    let first_load = Arc::new(Mutex::new(FirstLoad::default()));
     let core = unsafe { webview.controller().CoreWebView2() }?;
-    let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+
+    let (starting_app, starting_label, starting_state) =
+        (app.clone(), label.clone(), first_load.clone());
+    let starting = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
         let Some(args) = args else {
             return Ok(());
         };
@@ -192,8 +332,11 @@ unsafe fn register_navigation_guard(
             Ok(()) => webview2_com::take_pwstr(uri),
             Err(_) => String::new(),
         };
+        let mut id = 0u64;
+        // SAFETY: 同上。
+        let _ = unsafe { args.NavigationId(&mut id) };
         let allowed = Url::parse(&uri).is_ok_and(|url| {
-            panel_navigation_allowed(&url, current_hub_origin_nonblocking(&app).as_ref())
+            panel_navigation_allowed(&url, current_hub_origin_nonblocking(&starting_app).as_ref())
         });
         if !allowed {
             log_err_line(&format!(
@@ -207,10 +350,69 @@ unsafe fn register_navigation_guard(
                 ));
             }
         }
+        let destroy = apply_first_load(
+            &mut starting_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            NavEvent::Starting {
+                id,
+                uri: &uri,
+                allowed,
+            },
+        );
+        if destroy {
+            destroy_later(
+                &starting_app,
+                starting_label.clone(),
+                "ナビゲーションを断った",
+            );
+        }
         Ok(())
     }));
     let mut token = 0i64;
-    unsafe { core.add_NavigationStarting(&handler, &mut token) }
+    unsafe { core.add_NavigationStarting(&starting, &mut token) }?;
+
+    let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut id = 0u64;
+        let mut success = BOOL::default();
+        // SAFETY: WebView2 がこのイベントの間だけ有効な引数を渡す（UI スレッド）。
+        let _ = unsafe { args.NavigationId(&mut id) };
+        // SAFETY: 同上。読めなければ失敗として扱う。
+        let success = unsafe { args.IsSuccess(&mut success) }.is_ok() && success.as_bool();
+        let source = sender
+            .and_then(|core| {
+                let mut source = PWSTR::null();
+                // SAFETY: 同上（sender は UI スレッドの CoreWebView2）。
+                unsafe { core.Source(&mut source) }
+                    .ok()
+                    .map(|()| webview2_com::take_pwstr(source))
+            })
+            .unwrap_or_default();
+        let source_is_hub = Url::parse(&source).is_ok_and(|url| {
+            panel_navigation_allowed(&url, current_hub_origin_nonblocking(&app).as_ref())
+        });
+        let destroy = apply_first_load(
+            &mut first_load.lock().unwrap_or_else(PoisonError::into_inner),
+            NavEvent::Completed {
+                id,
+                success,
+                source_is_hub,
+            },
+        );
+        if destroy {
+            destroy_later(
+                &app,
+                label.clone(),
+                &format!("最初の読み込みが失敗した（{source}）"),
+            );
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { core.add_NavigationCompleted(&completed, &mut token) }
 }
 
 #[cfg(test)]
@@ -322,5 +524,102 @@ mod tests {
             &url("https://127.0.0.1:49152/panel/watch"),
             None
         ));
+    }
+
+    const HUB: &str = "https://127.0.0.1:49152/panel/watch";
+
+    fn starting(id: u64, uri: &str, allowed: bool) -> NavEvent<'_> {
+        NavEvent::Starting { id, uri, allowed }
+    }
+
+    fn completed(id: u64, success: bool, source_is_hub: bool) -> NavEvent<'static> {
+        NavEvent::Completed {
+            id,
+            success,
+            source_is_hub,
+        }
+    }
+
+    fn run(events: &[NavEvent<'_>]) -> (FirstLoad, Vec<bool>) {
+        let mut state = FirstLoad::default();
+        let destroys = events
+            .iter()
+            .map(|e| apply_first_load(&mut state, *e))
+            .collect();
+        (state, destroys)
+    }
+
+    #[test]
+    fn first_load_that_reaches_the_hub_keeps_the_window() {
+        // about:blank の開始・完了（作った直後）は数えない。リダイレクトは同じ id。
+        let (state, destroys) = run(&[
+            starting(1, "about:blank", false),
+            completed(1, false, false),
+            starting(2, HUB, true),
+            starting(2, "https://127.0.0.1:49152/login", true),
+            completed(2, true, true),
+        ]);
+        assert_eq!(destroys, [false; 5]);
+        assert!(state.arrived);
+        // 着いた後の拒否・失敗では壊さない。
+        assert_eq!(
+            first_load_action(&state, starting(3, "https://example.com/", false)),
+            FirstLoadAction::Keep
+        );
+        assert_eq!(
+            first_load_action(&state, completed(3, false, false)),
+            FirstLoadAction::Keep
+        );
+    }
+
+    #[test]
+    fn about_blank_completion_before_the_target_starts_is_ignored() {
+        let (state, destroys) = run(&[completed(1, true, false), completed(1, false, false)]);
+        assert_eq!(destroys, [false, false]);
+        assert_eq!(state, FirstLoad::default());
+        assert_eq!(
+            first_load_action(&state, starting(1, "ABOUT:BLANK", false)),
+            FirstLoadAction::Keep
+        );
+    }
+
+    #[test]
+    fn first_load_refused_by_the_guard_destroys_once() {
+        // ロックが取れずに断った場合も同じ（`allowed: false`）。
+        let (state, destroys) = run(&[
+            starting(2, HUB, false),
+            completed(2, false, false),
+            starting(3, HUB, false),
+        ]);
+        assert_eq!(destroys, [true, false, false]);
+        assert!(state.abandoned && !state.arrived);
+    }
+
+    #[test]
+    fn first_load_redirected_off_the_hub_destroys() {
+        let (_, destroys) = run(&[
+            starting(2, HUB, true),
+            starting(2, "https://example.com/", false),
+        ]);
+        assert_eq!(destroys, [false, true]);
+    }
+
+    #[test]
+    fn first_load_that_fails_or_lands_elsewhere_destroys() {
+        // pin で弾かれた・つながらない・キャンセル（IsSuccess が false）。
+        let (_, destroys) = run(&[starting(2, HUB, true), completed(2, false, true)]);
+        assert_eq!(destroys, [false, true]);
+        // 成功でも Source が Hub の今の origin でない（origin が途中で切り替わった）。
+        let (state, destroys) = run(&[starting(2, HUB, true), completed(2, true, false)]);
+        assert_eq!(destroys, [false, true]);
+        assert!(!state.arrived);
+    }
+
+    #[test]
+    fn completion_of_another_navigation_does_not_decide_the_first_load() {
+        let (state, destroys) = run(&[starting(2, HUB, true), completed(1, false, false)]);
+        assert_eq!(destroys, [false, false]);
+        assert_eq!(state.target_id, Some(2));
+        assert!(!state.arrived);
     }
 }
