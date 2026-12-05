@@ -1,7 +1,7 @@
 # ヒストリアンの 2 段目の保存（締めた日の Parquet と集計）の設計
 
 作成日: 2026-11-24
-状態: **設計（2026-11-24 のオーナー決定を記録。実装は banto v8 の後で、未着手）**
+状態: **実装中（2026-11-24 のオーナー決定を記録。§12 の段 1 のうち tstore のファイルの id と元の版を実装済み〔2026-12-06〕。共通の crate の骨組みから先は未着手）**
 関連: [#1306](https://github.com/tyaro/banto-industrial/issues/1306)（この設計の検討と測った数字）、[#1232](https://github.com/tyaro/banto-industrial/issues/1232)（帳票）、[#725](https://github.com/tyaro/banto-industrial/issues/725)（警報の置き場）、[#1323](https://github.com/tyaro/banto-industrial/issues/1323)（記録計のメモ）、[#1324](https://github.com/tyaro/banto-industrial/issues/1324)（Hub との接続を OPC UA に）、[#1253](https://github.com/tyaro/banto-industrial/issues/1253)（Hub の記録の保持の期限）、[記録計要件](recorder-requirements.md) §3.4・§3.5、[トレンドの設計](trend-design.md)
 
 ## 1. 目的と範囲
@@ -165,7 +165,7 @@ tstore は時計が戻ると、過去の時刻を上書きする（壁時計を�
 
 ## 12. 段取り（banto v8 の後）
 
-1. tstore にファイルの id（作るときの乱数）と元の版（書き込みのたびに同じトランザクションで進める数）を足す（§4.3）。共通の crate の骨組み: Parquet の書き出し（横持ち・メタデータ）・完了の印・世代・読み分けの判断（純関数と単体の試験）。
+1. tstore にファイルの id（作るときの乱数）と元の版（書き込みのたびに同じトランザクションで進める数）を足す（§4.3。**済**、2026-12-06。`tstore_meta` の `file_id`・`data_version`、`TsReader::file_id`・`TsReader::data_version`。鍵の無い古いファイルは `None` で、鍵を後から足さない）。共通の crate の骨組み: Parquet の書き出し（横持ち・メタデータ）・完了の印・世代・読み分けの判断（純関数と単体の試験）。
 2. 集計（1 分・1 時間）の作成と読み出し。積算の属性。
 3. ChronoGazer の締める処理（翌日 1 時・起動時の拾い直し・元の版の見直し）と、tstore の保持の削除が、今の元の版と一致する印の無いファイルを書き手のロックの下で残すこと。
 4. 長い期間のトレンドの読み先の切り替え（§6）と、日報の口の裏づけ（§5）。
