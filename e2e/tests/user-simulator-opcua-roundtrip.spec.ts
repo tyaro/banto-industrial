@@ -20,6 +20,9 @@
  *   画面では選べないことを確かめ、拒否そのもの（422・`field_errors`・理由の文言）は
  *   `POST /api/tags` で確かめる。
  *
+ * テスト 6（2026-12-06）は同じ接続を画面で `readMode = subscribe`（購読）に変えて
+ * 保存し、収集を開始して、値が good で増え履歴にも入ることを確かめる（購読の一巡）。
+ *
  * ## ファイル名（実行順）
  *
  * `workers: 1` でファイル名の辞書順に実行する。このスペックは収集を開始・停止する
@@ -39,7 +42,10 @@ import {
 	openCreateConnection,
 	openCreateGroup,
 	openCreateRecord,
+	openSettingsTab,
 	recordList,
+	selectTreeNode,
+	settingsPane,
 	treeNode
 } from './records-page';
 
@@ -366,6 +372,60 @@ test.describe.serial('chronogazer OPC UA 模擬サーバー相手の収集の一
 	test('5. 停止すると「停止」になる', async () => {
 		await page.goto('/settings/collect');
 		await expect(page.locator('p.status')).toHaveText(/^状態: 収集中/);
+		await page.getByRole('button', { name: '収集を停止' }).click();
+		await expect(page.locator('p.status')).toHaveText('状態: 停止');
+	});
+
+	test('6. 接続の読み方を「購読」に変えて保存し、開始すると値が good で増え、履歴にも入る', async () => {
+		// 接続の編集（`/tags` の「設定」タブ）。`readMode` は選択肢（周期 Read / 購読）。
+		await page.goto('/tags');
+		await selectTreeNode(page, CONNECTION_NAME);
+		await openSettingsTab(page);
+		const detail = settingsPane(page);
+		await expect(
+			detail.getByRole('heading', { level: 3, name: `${CONNECTION_NAME} を編集` })
+		).toBeVisible();
+		await detail.getByTestId('driver-field-readMode').locator('select').selectOption('subscribe');
+		const putDone = page.waitForResponse(
+			(res) => res.request().method() === 'PUT' && /\/api\/plc-connections\/\d+$/.test(res.url())
+		);
+		await detail.getByRole('button', { name: '保存' }).click();
+		expect((await putDone).ok()).toBe(true);
+		const saved = (
+			await getList<ConnectionRow>(page.request, apiHeaders, '/api/plc-connections')
+		).find((c) => c.name === CONNECTION_NAME);
+		expect(saved?.settings['readMode']).toBe('subscribe');
+
+		await page.goto('/settings/collect');
+		await expect(page.locator('p.status')).toHaveText(/^状態: 停止$/);
+		const startedAtMs = Date.now();
+		await page.getByRole('button', { name: '収集を開始' }).click();
+		await expect(page.locator('p.status')).toHaveText('状態: 収集中（グループ1件 / タグ1件）');
+		const row = page
+			.locator('table.collect-connections tbody tr')
+			.filter({ hasText: CONNECTION_NAME });
+		await expect(row).toContainText('接続中', { timeout: 20_000 });
+
+		// 購読でも模擬サーバーの 1 秒ごとの +1 が good で届く。
+		let first: number | undefined;
+		await expect(async () => {
+			const sample = await readValue(page.request, apiHeaders, tagId);
+			expect(sample?.quality).toBe('good');
+			expect(sample?.value).not.toBeNull();
+			first = sample?.value ?? undefined;
+		}).toPass({ timeout: 20_000 });
+		expect(first, '最初の値').toBeDefined();
+		await expect(async () => {
+			const sample = await readValue(page.request, apiHeaders, tagId);
+			expect(sample?.quality).toBe('good');
+			expect(sample?.value ?? Number.NaN).toBeGreaterThan(first ?? Number.POSITIVE_INFINITY);
+		}).toPass({ timeout: 20_000 });
+		await expect(async () => {
+			const points = await readHistoryPoints(page.request, apiHeaders, tagId, startedAtMs);
+			expect(points.length, '履歴の値の入った点の数').toBeGreaterThanOrEqual(2);
+			expect(points[points.length - 1].max).toBeGreaterThan(points[0].min);
+		}).toPass({ timeout: 20_000 });
+
 		await page.getByRole('button', { name: '収集を停止' }).click();
 		await expect(page.locator('p.status')).toHaveText('状態: 停止');
 	});
