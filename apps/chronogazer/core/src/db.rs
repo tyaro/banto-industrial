@@ -384,9 +384,10 @@ async fn init_db_on(
 }
 
 /// 0028（`hub` 接続の削除、#1324 段 5）の前処理。`hub` の接続が残る 0028 未適用の DB
-/// （alpha.6 以前からの更新）だけ、アプリの migration より前に DB 全体のバックアップ
-/// （`<DB>.before-0028-<UTC>.bak`）を作り、パスを標準エラーに出す。新規の DB・適用済みの DB・
-/// `hub` の行が無い DB には作らない。作れなければ起動を止める（バックアップ無しで消さない）。
+/// （alpha.6 以前からの更新）、または app migration 0110 が `hub.record`（設定の KV）を消す
+/// 前の DB（alpha.6 は接続の行より先に `hub.record` だけ保存できた）に、アプリの migration より
+/// 前に DB 全体のバックアップ（`<DB>.before-0028-<UTC>.bak`）を 1 つ作り、パスを標準エラーに出す。
+/// 新規の DB・適用済みの DB・どちらの行も無い DB には作らない。作れなければ起動を止める（バックアップ無しで消さない）。
 /// 前回の作りかけ（`.bak.partial`）もここで消す。
 async fn prepare_0028(
     pool: &SqlitePool,
@@ -400,7 +401,9 @@ async fn prepare_0028(
             leftover.display()
         );
     }
-    if upgrade::pending_0028_hub(pool).await.map_err(to_err)? {
+    if upgrade::pending_0028_hub(pool).await.map_err(to_err)?
+        || pending_0110_hub_record(pool).await?
+    {
         let backup = upgrade::backup_before_0028(pool, place)
             .await
             .map_err(to_err)?;
@@ -410,6 +413,38 @@ async fn prepare_0028(
         );
     }
     Ok(())
+}
+
+/// app migration 0110（`hub.record` の削除）が未適用で、`settings` に `hub.record` が残るか。
+/// 記録の表・`settings` が無い（新規の DB）なら false。
+async fn pending_0110_hub_record(pool: &SqlitePool) -> Result<bool, BantoError> {
+    let storage = |err: sqlx::Error| BantoError::Storage(err.to_string());
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, 'settings')",
+    )
+    .bind(MIGRATIONS_TABLE)
+    .fetch_all(pool)
+    .await
+    .map_err(storage)?;
+    if !tables.iter().any(|name| name == MIGRATIONS_TABLE)
+        || !tables.iter().any(|name| name == "settings")
+    {
+        return Ok(false);
+    }
+    let applied: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {MIGRATIONS_TABLE} WHERE version = 110 AND success = 1"
+    )))
+    .fetch_one(pool)
+    .await
+    .map_err(storage)?;
+    if applied > 0 {
+        return Ok(false);
+    }
+    let record: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'")
+        .fetch_one(pool)
+        .await
+        .map_err(storage)?;
+    Ok(record > 0)
 }
 
 /// 0025 の前処理（設計 §6.7）。ChronoGazer の行は `modbus-tcp` / `slmp` / `hub` だけで 0025 が
@@ -1701,6 +1736,25 @@ mod tests {
         pool.close().await;
     }
 
+    /// An alpha.6 database that saved only `hub.record` (no `hub` connection row).
+    async fn db_alpha6_record_only(path: &Path) {
+        let pool = banto_storage::connect_sqlite(path).await.unwrap();
+        let mut app = sqlx::migrate!("./migrations-sqlite");
+        app.dangerous_set_table_name(MIGRATIONS_TABLE);
+        app.run_to(109, &pool).await.unwrap();
+        banto_tags::migrate_to(&pool, 27).await.unwrap();
+        for sql in [
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (1, 'PLC1', 'slmp', '{\"host\":\"10.0.0.1\",\"port\":5007,\"word_order\":\"low_high\",\"cpu_type\":\"R\"}')",
+            "INSERT INTO settings (key, value) VALUES ('hub.record', '{}')",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        pool.close().await;
+    }
+
     fn backups_0028(dir: &Path) -> Vec<String> {
         file_names(dir)
             .into_iter()
@@ -1767,6 +1821,38 @@ mod tests {
             "{:?}",
             file_names(dir.path())
         );
+    }
+
+    /// A DB with only `hub.record` (no `hub` connection) is backed up once before app
+    /// migration 0110 deletes the record; a second start makes no new backup.
+    #[tokio::test]
+    async fn an_alpha6_db_with_only_the_hub_record_is_backed_up_before_0110() {
+        let dir = crate::test_support::TempDir::new();
+        let db_path = dir.path().join("chronogazer.sqlite3");
+        db_alpha6_record_only(&db_path).await;
+
+        init_db(&db_path).await.expect("upgrade").close().await;
+
+        let backups = backups_0028(dir.path());
+        assert_eq!(backups.len(), 1, "{:?}", file_names(dir.path()));
+        let opened = banto_storage::connect_sqlite(dir.path().join(&backups[0]))
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'")
+            .fetch_one(&opened)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        opened.close().await;
+
+        let live = init_db(&db_path).await.expect("second start");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'")
+            .fetch_one(&live)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        live.close().await;
+        assert_eq!(backups_0028(dir.path()).len(), 1, "no second backup");
     }
 
     /// #623 PR3b: 握った組で開く経路（[`init_db_pinned`]）を試す握り方（Plain はどの OS でも、
