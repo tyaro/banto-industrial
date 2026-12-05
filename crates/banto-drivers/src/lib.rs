@@ -42,9 +42,12 @@
 //!   injects.
 
 use banto_driver_api::{DriverEntry, DriverRegistry};
+#[cfg(feature = "wasm")]
 use banto_driver_wasm::{LoadError, WasmDriver};
+#[cfg(feature = "wasm")]
 use std::sync::Arc;
 
+#[cfg(feature = "wasm")]
 /// An explicitly supplied WASM component could not be registered.
 #[derive(Debug)]
 pub enum WasmRegistrationError {
@@ -52,6 +55,7 @@ pub enum WasmRegistrationError {
     Registry(banto_driver_api::RegistryError),
 }
 
+#[cfg(feature = "wasm")]
 impl std::fmt::Display for WasmRegistrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -61,8 +65,10 @@ impl std::fmt::Display for WasmRegistrationError {
     }
 }
 
+#[cfg(feature = "wasm")]
 impl std::error::Error for WasmRegistrationError {}
 
+#[cfg(feature = "wasm")]
 /// Load and register a verified, read-only component supplied by the host.
 /// Package signature and artifact provenance checks belong before this call.
 /// The returned handle exposes structured runtime diagnostics.
@@ -78,6 +84,7 @@ pub fn register_wasm(
     Ok(driver)
 }
 
+#[cfg(feature = "wasm")]
 /// Register an explicitly selected write component after the caller verifies
 /// its signature.
 /// Each connection still needs its own enabled D/u16 allowlist. The ordinary

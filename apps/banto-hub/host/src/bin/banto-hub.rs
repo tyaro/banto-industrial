@@ -84,7 +84,13 @@
 // ため、直下ではなくサブディレクトリ + `#[path]`で読み込む。
 #[path = "banto_hub/password_input.rs"]
 mod password_input;
+// #1409: WASM ドライバ（wasmtime）は feature `wasm`（既定で無効）。無効のビルドでは、
+// 同じ名前の小さなモジュールが「この版は対応していない」と知らせるだけ。
+#[cfg(feature = "wasm")]
 #[path = "banto_hub/wasm_plugins.rs"]
+mod wasm_plugins;
+#[cfg(not(feature = "wasm"))]
+#[path = "banto_hub/wasm_plugins_disabled.rs"]
 mod wasm_plugins;
 #[cfg(windows)]
 #[path = "banto_hub/win_service.rs"]

@@ -1,6 +1,8 @@
 //! Explicitly ignored, separate four-word R test PLC fixture. Never run in CI.
 //! Production registration and the single-word live fixture remain unchanged.
 
+#![cfg(feature = "wasm-test-fixtures")]
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

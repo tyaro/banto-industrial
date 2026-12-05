@@ -11,6 +11,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# #1409: `register_wasm*`（WASM ドライバの登録）。既定で無効。
+wasm = ["dep:banto-driver-wasm"]
+
 [dependencies]
 banto-driver-api = { path = "../banto-driver-api", version = "0.3.0" }
 # `builtin().registry` の frame 型 2 つ（R2b-3c / 3d から `DriverEntry::frame`。broker の表は無くなった）。
@@ -18,7 +23,8 @@ banto-driver-slmp = { path = "../banto-driver-slmp" }
 banto-driver-modbus = { path = "../banto-driver-modbus" }
 # #1324: OPC UA クライアント（session 型。`DriverEntry::session`）。
 banto-driver-opcua = { path = "../banto-driver-opcua" }
-banto-driver-wasm = { path = "../banto-driver-wasm" }
+# #1409: wasmtime は重いので、既定では依存に入れない（feature `wasm`）。製品はまだ WASM ドライバを読み込まない。
+banto-driver-wasm = { path = "../banto-driver-wasm", optional = true }
 # R1-4b: トリップワイヤ（`ALLOWED_PROTOCOLS`）。R2b-1c: `settings_to_api(settings_from_flat(..))`
 # （R1 の `settings_from_connection` の後継）のテスト。
 banto-tags = { path = "../banto-tags" }

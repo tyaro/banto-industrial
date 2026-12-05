@@ -8,9 +8,9 @@
 #             ├─ rust-doctest           （条件付き。並列で `cargo test --doc`。対象は rust と同じ）
 #             ├─ rust-test-build        （条件付き。テストを 1 回だけビルドして nextest archive にする。対象は rust と同じ）
 #             │    ├─ rust-test         （rust-test-build の後。アーカイブを 3 台にシャーディングして実行）
-#             │    └─ rust-wasm         （条件付き。WASM Hub components の ignored テスト。workspace 全体・WASM に関わる host のソース/試験・
-#             │                           banto-driver-wasm / banto-drivers に届く crate の変更のとき。main への push は docs だけでなければ走る（2026-11-22）。
-#             │                           rust-test-build の後で、アーカイブを再利用しテストはビルドしない。ゲストの wasm だけビルドする）
+#             │    └─ rust-wasm         （条件付き。WASM Hub components の ignored テスト。凍結中（2026-12-06）は WASM に関わる host のソース/試験・
+#             │                           crates/banto-driver-wasm/ の変更と手動の実行（workflow_dispatch）のときだけ。push・タグ・workspace 全体・
+#             │                           依存グラフで届くだけの変更では走らない。rust-test-build の後で、アーカイブを再利用しテストはビルドしない。ゲストの wasm だけビルドする）
 #             ├─ rust-db-source         （条件付き。PostgreSQL）
 #             ├─ linux-clippy           （条件付き。昇格まわりの 2 crate を ubuntu で）
 #             ├─ driver-api             （条件付き。公開する banto-driver-api・conformance の MSRV・features・semver）
@@ -48,10 +48,13 @@
 #   Rust 系のジョブ（rust・rust-test-build・rust-doctest・rust-test・rust-wasm・rust-db-source・linux-clippy・
 #   driver-api）は走らせない（2026-11-22 オーナー決定）。Rust が読む `static/`・`src-tauri/`・
 #   `core/`・`host/`・`installer/` と、Rust の試験が読む `bridgeLoad.fixtures.json` は今までどおり。
-# - rust-wasm は、host の WASM に関わるソース/試験（`wasm_plugins.rs`・`banto-hub.rs`・`win_service.rs`・tests/t12_*・*wasm*・
-#   tests/common・host の Cargo.toml）と、依存グラフで banto-driver-wasm / banto-drivers に届く
-#   共有 crate の変更のときだけ（PR）。host のほかの場所を壊した変更は PR では気づかず、main の
-#   push で初めて落ちうる。オーナーが受け入れた（2026-11-22）。
+# - rust-wasm は、凍結中（2026-12-06 オーナー決定「WASM ドライバへの移行はしばらく行わないので、
+#   凍結中は CI でも止める」、#1409）は、host の WASM に関わるソース/試験（`wasm_plugins.rs`・`banto-hub.rs`・
+#   `win_service.rs`・tests/t12_*・*wasm*・tests/common・host の Cargo.toml）・crates/banto-driver-wasm/**
+#   の変更と、手動の実行（workflow_dispatch）のときだけ。main への push・タグ・workspace 全体・依存グラフで
+#   banto-driver-wasm / banto-drivers に届くだけの変更では走らない。走らないとき rust_args は
+#   `--workspace --exclude banto-driver-wasm`（-p の列は banto-driver-wasm を入れない）で、wasmtime をビルドしない。
+#   凍結を解くときは ci-changes.mjs の `derive()` の条件を 2026-11-22 のものに戻す。
 # - `packages/**`（共通のフロントの部品。いまは packages/trend）は frontend-chronogazer
 #   （その中で部品の check・test も回す）。`packages/demo-backend`（デモの模擬）は両アプリが
 #   import するので frontend-hub も走る。
@@ -390,8 +393,17 @@ jobs:
       # it stays in scope rather than being excluded for build-time reasons:
       # this job runs on windows-latest with Swatinem/rust-cache, where the
       # Tauri/WebView2 dependency build time is acceptable.
+      # Exception (#1409, 2026-12-06): while the WASM driver is frozen,
+      # ci-changes.mjs adds --exclude banto-driver-wasm unless run_wasm is true,
+      # so wasmtime is not built.
       - name: clippy
         run: cargo clippy ${{ needs.changes.outputs.rust_args }} --all-targets --timings -- -D warnings
+      # #1409: run_wasm のときは上の clippy が `--features banto-hub-host/wasm-test-fixtures` で
+      # 走るので、配布物と同じ feature なしの banto-hub（`wasm_plugins_disabled.rs` を含む）を
+      # Windows でもう一度確かめる。run_wasm でないときは上の clippy が feature なしで見ている。
+      - name: clippy (feature なしの banto-hub、run_wasm のとき)
+        if: needs.changes.outputs.run_wasm == 'true'
+        run: cargo clippy -p banto-hub-host --bins -- -D warnings
       # crate ごとのビルド時間（clippy の check ビルド）。`--timings` は追加のビルドを
       # しない（ビルドの二重化なし）。失敗しても残す。
       - name: Upload cargo timings
@@ -487,14 +499,16 @@ jobs:
   # `rust-test-build` から別ジョブに切り出した。rust-test-build の末尾に直列で付けると、
   # シャード（rust-test）が WASM の分だけ待たされてクリティカルパスに乗る。別ジョブなら
   # archive → シャードの流れと並列に走る。
-  # - 実行条件は旧ステップの `if:` と同じ（workspace 全体か `-p banto-hub-host` を含む）。
-  #   ci-changes.mjs の `run_wasm` に移した。
+  # - 実行条件は ci-changes.mjs の `run_wasm`（凍結中は WASM の周りのファイルの変更と手動の実行だけ。
+  #   2026-12-06）。旧ステップの `if:` は workspace 全体か `-p banto-hub-host` を含むときだった。
   # - #ci-speed（2026-11-20）: テストは自分でビルドせず、rust-test-build の nextest
   #   archive（artifact `nextest-archive`）を展開して走らせる。それまでは rust-cache が
   #   workspace の crate を戻さないので、毎回 `cargo test` でテストのバイナリを
   #   ビルドし直していた（t12_connection_test で約 7 分、--bin banto-hub で約 3.7 分）。
   #   `#[ignore]` のテストも archive のバイナリには入っている。ci-changes.mjs は
   #   run_wasm のとき rust_args に banto-driver-wasm も足すので、両パッケージが入る。
+  #   さらに `--features banto-hub-host/wasm-test-fixtures` も足す（#1409。WASM ドライバは
+  #   既定で無効の feature なので、run_wasm のときだけ archive に WASM の試験が入る）。
   # - rust-cache は使わない: ここでビルドするのは RUNNER_TEMP に clone したゲストと
   #   fixture（いずれも別 workspace で、rust-cache の対象の target の外）だけで、
   #   workspace のキャッシュを戻しても使わない（archive の展開で target を上書きする）。
@@ -1306,7 +1320,7 @@ jobs:
       # ジョブは windows-latest なので、ここで走らせないと一度もコンパイル・実行されない。
       # Rust の対象（`rust_args`）にこの crate が入るとき（workspace 全体を含む）だけ。
       - name: clippy + test (banto-instance-lock、非 Windows の実装)
-        if: needs.changes.outputs.rust_args == '--workspace' || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-instance-lock ')
+        if: startsWith(needs.changes.outputs.rust_args, '--workspace') || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-instance-lock ')
         run: |
           cargo clippy -p banto-instance-lock --all-targets -- -D warnings
           cargo test -p banto-instance-lock
@@ -1316,7 +1330,7 @@ jobs:
       # dev-dependency の `banto-service-elev` は Windows 専用の依存を `cfg(windows)` に
       # 閉じていて、Linux でもビルドできる（上の `chronogazer-elev` の clippy が既に通している）。
       - name: clippy + test (banto-safe-root、非 Windows の実装)
-        if: needs.changes.outputs.rust_args == '--workspace' || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-safe-root ')
+        if: startsWith(needs.changes.outputs.rust_args, '--workspace') || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-safe-root ')
         run: |
           cargo clippy -p banto-safe-root --all-targets -- -D warnings
           cargo test -p banto-safe-root

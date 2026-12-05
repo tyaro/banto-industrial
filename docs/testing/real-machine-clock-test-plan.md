@@ -151,6 +151,8 @@ P6 と同じく、インストール済みのサービスを使わず、作業�
    | `BANTO_WASM_PLUGIN`       | `<id>@<version>`（P-0b。t12 の manifest なら `slmp-wasm-operational-write@0.1.0`）                  |
    | `BANTO_WASM_WRITE_PLUGIN` | `BANTO_WASM_PLUGIN` と同じ文字列（運用書込みの loader。時計合わせはこの loader のゲストだけが出す） |
 
+※ `BANTO_WASM_PLUGIN` を使うには、`banto-hub` を feature `wasm` 付きでビルドする（既定で無効、#1409: `cargo build -p banto-hub-host --bin banto-hub --features wasm`）。
+
 5. ログ（`hub.log`）に `WASM plugin registered: <id>@<version>` が出ることを確かめる。`WASM plugin rejected` なら理由を記録して止める。
 6. 管理の操作はローカル管理モードの grant（`POST /api/auth/grant/localAdmin`、loopback だけ）で得たトークンで行う。トークンは記録に書かない。応答の形は要確認（P6 のハーネスを参照）。
 

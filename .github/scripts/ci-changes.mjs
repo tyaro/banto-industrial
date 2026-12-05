@@ -93,6 +93,12 @@ export const RULES = [
 	{ re: /^\.gitattributes$/, areas: ['full'], why: '改行・属性（全ファイルに効く）' },
 
 	// --- 共有 crate（依存グラフで、そのパッケージと逆依存に絞る。`classify()` 参照）
+	// banto-driver-wasm は WASM の領域でもある（凍結中の rust-wasm の発火条件。2026-12-06 オーナー決定）。
+	{
+		re: /^crates\/banto-driver-wasm\//,
+		areas: ['crates', 'wasm'],
+		why: '共有 crate（banto-driver-wasm。WASM の領域）'
+	},
 	{ re: new RegExp('^' + escapeRegExp(CRATES_PREFIX)), areas: ['crates'], why: '共有 crate' },
 
 	// --- Rust workspace 全体
@@ -462,13 +468,17 @@ function resolveCrates(areas, matches, graph) {
 	return { changed: [...changed].sort(), affected: [...affected].sort(), fallback };
 }
 
+/** #1409: run_wasm のとき rust_args の末尾に足す feature（host の `wasm-test-fixtures`）。 */
+const WASM_FEATURES_ARG = '--features banto-hub-host/wasm-test-fixtures';
+
 /**
  * 領域フラグと、共有 crate の変更が届くパッケージから、各ジョブを走らせるか・
  * Rust の対象を決める。
  * @param {Record<string, boolean>} a
  * @param {string[]} [crateAffected] 共有 crate の変更が届くパッケージ
+ * @param {{ manual?: boolean }} [opts] `manual`: 手動の実行（workflow_dispatch）
  */
-export function derive(a, crateAffected = []) {
+export function derive(a, crateAffected = [], opts = {}) {
 	const full = a.full;
 	const rustWorkspace = full || a.rust_all;
 	const packages = new Set(crateAffected);
@@ -477,23 +487,18 @@ export function derive(a, crateAffected = []) {
 	}
 	const hits = (/** @type {keyof typeof JOB_PACKAGES} */ job) =>
 		JOB_PACKAGES[job].some((p) => packages.has(p));
-	// WASM Hub components（ci.yml の rust-wasm ジョブ）を走らせるのは、
-	// - workspace 全体（push・`.github/`・Cargo.lock・toolchain など。push は classify() が
-	//   必ず full にするので、main では常に走る）、
-	// - WASM に関わる host のソース・試験の変更（RULES の `wasm`）、
-	// - 共有 crate の変更が依存グラフで banto-driver-wasm に届くとき、
-	// だけ（2026-11-22 オーナー決定。それまでは `-p banto-hub-host` が入る変更ならすべて
-	// 走り、host のほかの場所の変更でも約 17 分かかっていた）。host の WASM と関係ない
-	// 場所を壊した変更は PR では rust-wasm が走らず、main の push で初めて落ちうる。
-	// オーナーはそれを受け入れた。
-	// 「届く」は banto-driver-wasm 自身か、それを host の registry に組み込む banto-drivers
-	// のどちらかが入ること（banto-drivers の変更は banto-driver-wasm には届かないが、
-	// WASM ドライバの組み込みを壊しうるので足す。ドライバ crate の変更も banto-drivers 経由で届く）。
-	const runWasm =
-		rustWorkspace ||
-		a.wasm ||
-		crateAffected.includes('banto-driver-wasm') ||
-		crateAffected.includes('banto-drivers');
+	// WASM Hub components（ci.yml の rust-wasm ジョブ）を走らせるのは、凍結中は次の 2 つだけ
+	// （2026-12-06 オーナー決定「WASM ドライバへの移行はしばらく行わないので、凍結中は CI でも
+	// 止める」。#1409。2026-11-22 の決定は「workspace 全体・依存グラフで届く変更でも走らせる」だった）:
+	// - WASM の周りのファイルの変更（RULES の `wasm`。host のソース・試験と
+	//   `crates/banto-driver-wasm/**`。依存グラフで届くだけの変更は数えない）、
+	// - 手動の実行（workflow_dispatch）。
+	// workspace 全体（push・タグ・`.github/`・Cargo.lock など）でも、banto-drivers に届く変更でも
+	// 走らせない（製品は WASM を含まない）。偽のときは wasmtime をビルドしないよう、rust_args から
+	// banto-driver-wasm を外す（`--workspace --exclude banto-driver-wasm`、-p の列なら列に入れない）。
+	// **凍結を解くときは、ここを 2026-11-22 の条件（workspace 全体・banto-driver-wasm / banto-drivers
+	// に届く変更でも真）に戻す。**
+	const runWasm = Boolean(a.wasm || opts.manual);
 	// rust-wasm は rust-test-build の nextest archive のテストを走らせる（自前でビルド
 	// しない）。banto-driver-wasm と banto-hub-host のテストが archive に入るよう、
 	// -p に両方を足す（WASM に関わる変更が host の外の crate だけのとき、host は
@@ -503,6 +508,8 @@ export function derive(a, crateAffected = []) {
 		argPackages.add('banto-driver-wasm');
 		argPackages.add('banto-hub-host');
 	}
+	// 凍結中（runWasm が偽）は、共有 crate の変更が依存グラフで届いても -p に入れない。
+	if (!runWasm) argPackages.delete('banto-driver-wasm');
 	const runRust = rustWorkspace || packages.size > 0;
 	return {
 		// 判定したら必ず走る（repo 全体の ESLint + Prettier。docs の整形もここ）。
@@ -512,14 +519,22 @@ export function derive(a, crateAffected = []) {
 		run_frontend_chronogazer:
 			full || a.frontend_all || a.chronogazer || a.frontend_chronogazer || a.frontend_packages,
 		run_rust: runRust,
+		// #1409: WASM ドライバ（wasmtime）は既定で無効の feature。run_wasm のときだけ、
+		// WASM の試験（フィクスチャつき）を archive・clippy・doctest に入れるため末尾に足す。
+		// 偽のときは足さない（wasmtime をビルドしない）。
 		rust_args: !runRust
 			? ''
-			: rustWorkspace
-				? '--workspace'
-				: [...argPackages]
-						.sort()
-						.map((p) => `-p ${p}`)
-						.join(' '),
+			: [
+					rustWorkspace
+						? runWasm
+							? '--workspace'
+							: '--workspace --exclude banto-driver-wasm'
+						: [...argPackages]
+								.sort()
+								.map((p) => `-p ${p}`)
+								.join(' '),
+					...(runWasm ? [WASM_FEATURES_ARG] : [])
+				].join(' '),
 		run_wasm: runWasm,
 		run_driver_api: rustWorkspace || hits('run_driver_api'),
 		run_rust_db_source: rustWorkspace || a.hub || a.hub_sink || hits('run_rust_db_source'),
@@ -567,7 +582,13 @@ export function classify({ event, files, graph = null }) {
 				: `${event} イベント（PR 以外）はフル CI`;
 	if (forced) areas.full = true;
 	const crates = resolveCrates(areas, matches, graph);
-	return { areas, matches, forced, crates, jobs: derive(areas, crates.affected) };
+	return {
+		areas,
+		matches,
+		forced,
+		crates,
+		jobs: derive(areas, crates.affected, { manual: event === 'workflow_dispatch' })
+	};
 }
 
 /**
