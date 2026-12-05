@@ -2724,6 +2724,224 @@ mod tests {
         writer.close().await.unwrap();
     }
 
+    // --- #1306: 版と行を同じスナップショットで読む ---------------------------
+
+    /// `group_key` の行を `limit` 行ずつ最後まで読む。
+    async fn read_all_in_chunks(
+        snapshot: &mut crate::reader::TsSnapshot<'_>,
+        group_key: &str,
+        limit: usize,
+    ) -> Vec<crate::reader::Sample> {
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let chunk = snapshot
+                .next_rows(group_key, after, limit)
+                .await
+                .expect("next_rows");
+            let done = chunk.len() < limit;
+            after = chunk.last().map(|s| s.ptime_ms).or(after);
+            out.extend(chunk);
+            if done {
+                return out;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_reads_every_group_in_chunks_in_order_with_nulls() {
+        let dir = TempDir::new("snapshot-chunks");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        for i in 0..5_i64 {
+            let c2 = if i % 2 == 0 {
+                None
+            } else {
+                Some(i as f64 * 10.0)
+            };
+            writer
+                .append("g1", DAY1_START_MS + i * 1_000, &[Some(i as f64), c2])
+                .await
+                .unwrap();
+        }
+        for i in 0..3_i64 {
+            let v = if i == 1 { None } else { Some(i as f64 + 0.5) };
+            writer
+                .append("g2", DAY1_START_MS + i * 100, &[v])
+                .await
+                .unwrap();
+        }
+        writer.flush().await.unwrap();
+
+        let reader = open_reader(&dir).await;
+        let expected_g1 = reader.read_range("g1", i64::MIN, i64::MAX).await.unwrap();
+        let expected_g2 = reader.read_range("g2", i64::MIN, i64::MAX).await.unwrap();
+        assert_eq!(expected_g1.len(), 5);
+        assert_eq!(expected_g2.len(), 3);
+        assert_eq!(expected_g1[0].values, vec![Some(0.0), None]);
+        assert_eq!(expected_g2[1].values, vec![None]);
+
+        let version = reader.data_version().await.unwrap();
+        assert!(version.unwrap() > 0);
+        let mut snapshot = reader.begin_snapshot().await.expect("begin_snapshot");
+        assert_eq!(snapshot.data_version(), version);
+        assert_eq!(
+            read_all_in_chunks(&mut snapshot, "g1", 2).await,
+            expected_g1
+        );
+        assert_eq!(
+            read_all_in_chunks(&mut snapshot, "g2", 2).await,
+            expected_g2
+        );
+        // 割り切れる大きさでも最後に空の 1 回で終わる。
+        assert_eq!(
+            read_all_in_chunks(&mut snapshot, "g2", 3).await,
+            expected_g2
+        );
+        snapshot.finish().await.expect("finish");
+
+        assert_eq!(reader.created_at_ms(), DAY1_START_MS);
+        reader.close().await;
+        writer.close().await.unwrap();
+    }
+
+    /// 開いた後に確定した書き込み（書き手の追記・上書き、書き手を通さない直接の書き込み）は
+    /// 続きの読み取りにも版にも出ない。開き直せば見える。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_does_not_see_writes_committed_after_it_began() {
+        let dir = TempDir::new("snapshot-isolation");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        for i in 0..4_i64 {
+            writer
+                .append("g1", DAY1_START_MS + i * 1_000, &[Some(i as f64), None])
+                .await
+                .unwrap();
+        }
+        writer
+            .append("g2", DAY1_START_MS, &[Some(1.0)])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let reader = open_reader(&dir).await;
+        let before_g1 = reader.read_range("g1", i64::MIN, i64::MAX).await.unwrap();
+        let before_g2 = reader.read_range("g2", i64::MIN, i64::MAX).await.unwrap();
+
+        let mut snapshot = reader.begin_snapshot().await.expect("begin_snapshot");
+        let v0 = snapshot.data_version().expect("version");
+        let first = snapshot.next_rows("g1", None, 2).await.unwrap();
+        assert_eq!(first, before_g1[..2].to_vec());
+
+        // 書き手で: 後ろの行の上書きと追記。
+        writer
+            .append("g1", DAY1_START_MS + 3_000, &[Some(99.0), Some(1.0)])
+            .await
+            .unwrap();
+        writer
+            .append("g1", DAY1_START_MS + 10_000, &[Some(10.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // 書き手を通さずに: 後ろの行の書き換えと g2 への追記。
+        let path = list_data_files(dir.path()).expect("list")[0].path.clone();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let direct = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("direct open");
+        sqlx::query("UPDATE samples_1 SET c2 = 5.0 WHERE ptime = ?")
+            .bind(DAY1_START_MS + 2_000)
+            .execute(&direct)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO samples_2 (ptime, c1) VALUES (?, 2.0)")
+            .bind(DAY1_START_MS + 100)
+            .execute(&direct)
+            .await
+            .unwrap();
+        direct.close().await;
+
+        // 同じ reader の別の接続からは新しい版が見える。
+        let latest = reader.data_version().await.unwrap().unwrap();
+        assert!(latest > v0, "{latest} > {v0}");
+
+        let after = first.last().map(|s| s.ptime_ms);
+        let rest = snapshot.next_rows("g1", after, 100).await.unwrap();
+        assert_eq!(rest, before_g1[2..].to_vec());
+        assert_eq!(
+            snapshot.next_rows("g2", None, 100).await.unwrap(),
+            before_g2
+        );
+        assert_eq!(snapshot.data_version(), Some(v0));
+        snapshot.finish().await.expect("finish");
+
+        let mut fresh = reader.begin_snapshot().await.expect("begin_snapshot");
+        assert_eq!(fresh.data_version(), Some(latest));
+        let g1 = read_all_in_chunks(&mut fresh, "g1", 2).await;
+        assert_eq!(g1.len(), 5);
+        assert_eq!(g1[2].values, vec![Some(2.0), Some(5.0)]);
+        assert_eq!(g1[3].values, vec![Some(99.0), Some(1.0)]);
+        assert_eq!(g1[4].ptime_ms, DAY1_START_MS + 10_000);
+        assert_eq!(fresh.next_rows("g2", None, 100).await.unwrap().len(), 2);
+        fresh.finish().await.expect("finish");
+
+        reader.close().await;
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_of_a_file_without_data_version_has_none_and_reads_rows() {
+        let dir = TempDir::new("snapshot-legacy");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        {
+            let inner = writer.inner.lock().await;
+            sqlx::query("DELETE FROM tstore_meta WHERE key IN ('file_id', 'data_version')")
+                .execute(&inner.pool)
+                .await
+                .unwrap();
+        }
+        writer
+            .append("g1", DAY1_START_MS, &[Some(1.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let reader = open_reader(&dir).await;
+        let mut snapshot = reader.begin_snapshot().await.expect("begin_snapshot");
+        assert_eq!(snapshot.data_version(), None);
+        let rows = snapshot.next_rows("g1", None, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, vec![Some(1.0), None]);
+        snapshot.finish().await.expect("finish");
+        reader.close().await;
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_rejects_an_unknown_group() {
+        let dir = TempDir::new("snapshot-unknown");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        let reader = open_reader(&dir).await;
+        let mut snapshot = reader.begin_snapshot().await.expect("begin_snapshot");
+        let err = snapshot.next_rows("nope", None, 10).await.unwrap_err();
+        assert!(
+            matches!(err, TstoreError::UnknownGroup(ref k) if k == "nope"),
+            "{err:?}"
+        );
+        snapshot.finish().await.expect("finish");
+        reader.close().await;
+        writer.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn overflowing_the_retention_cap_drops_the_oldest_rows_and_counts_them() {
         let dir = TempDir::new("flush-failure-cap");
