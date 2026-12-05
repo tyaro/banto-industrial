@@ -5,8 +5,10 @@
 //!
 //! 1. 成果物を**一時の名前**（[`naming::temp_file_name`]）で書き終える（書き出しの側の仕事。
 //!    ディスクへの書き込みの確定〔`sync_all`〕まで済ませてから [`publish_generation`] を呼ぶ）。
-//! 2. 成果物を 1 つずつ最終の名前へ**改名**する（同じフォルダの中）。
-//! 3. 印を一時の名前で書いて確定し、**最後に**最終の名前へ改名する。
+//! 2. 成果物を 1 つずつ最終の名前へ**改名**する（同じフォルダの中）。全部を改名したら、
+//!    フォルダの項目を確定する（unix は `fsync`。[`sync_dir`]）。
+//! 3. 印を一時の名前で書いて確定し、**最後に**最終の名前へ改名して、もう一度フォルダの項目を
+//!    確定してから成功を返す。
 //!
 //! 印の最終の名前が現れるのは全部が済んだ後なので、途中で落ちても読み手は半端な世代を使わない
 //! （印が無い成果物は使わない）。
@@ -127,10 +129,16 @@ pub fn publish_generation(dir: &Path, manifest: &Manifest) -> Result<(), Publish
     }
     for step in publish_steps(manifest) {
         match step {
-            PublishStep::RenameArtifact { from, to } | PublishStep::RenameManifest { from, to } => {
+            PublishStep::RenameArtifact { from, to } => {
                 fs::rename(dir.join(&from), dir.join(&to)).map_err(io_error(&to))?;
             }
+            PublishStep::RenameManifest { from, to } => {
+                fs::rename(dir.join(&from), dir.join(&to)).map_err(io_error(&to))?;
+                sync_dir(dir).map_err(io_error(&to))?;
+            }
             PublishStep::WriteManifestTemp { name } => {
+                // 成果物の改名を確定してから印を書く（印が先に残って成果物の改名が失われない）。
+                sync_dir(dir).map_err(io_error(&dir.display().to_string()))?;
                 let write = || -> io::Result<()> {
                     let mut file = fs::File::create(dir.join(&name))?;
                     file.write_all(&bytes)?;
@@ -140,6 +148,23 @@ pub fn publish_generation(dir: &Path, manifest: &Manifest) -> Result<(), Publish
             }
         }
     }
+    Ok(())
+}
+
+/// フォルダの項目（改名の結果）をディスクへ確定する。
+///
+/// unix は `fsync` でフォルダを確定する。Windows では std でフォルダを開いて fsync できず、
+/// NTFS は名前の変更をメタデータのジャーナルで扱うので何もしない。印の改名から tstore の削除
+/// （`may_delete_tstore_file`）までは保持期間（既定 90 日）の隔たりがあるので、この差は
+/// 実害になりにくい。
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// 上の `unix` 版の対（Windows では何もしない）。
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
