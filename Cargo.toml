@@ -129,11 +129,11 @@ publish = false
 # distribution method decided in banto's docs/publishing.md; see
 # crates/banto-tags/Cargo.toml for the feature set actually used.
 [workspace.dependencies]
-banto-opcua-server = { git = "https://github.com/tyaro/banto-opcua", tag = "v0.3.4" }
+banto-opcua-server = { git = "https://github.com/tyaro/banto-opcua", tag = "v0.3.5" }
 # #1324 段 3: OPC UA のクライアントのドライバ（crates/banto-driver-opcua）の部品。サーバーと
 # 同じ tag に固定する（async-opcua の rev も banto-opcua の固定に従ってそろう）。
-banto-opcua-client = { git = "https://github.com/tyaro/banto-opcua", tag = "v0.3.4" }
-banto-opcua-core = { git = "https://github.com/tyaro/banto-opcua", tag = "v0.3.4" }
+banto-opcua-client = { git = "https://github.com/tyaro/banto-opcua", tag = "v0.3.5" }
+banto-opcua-core = { git = "https://github.com/tyaro/banto-opcua", tag = "v0.3.5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

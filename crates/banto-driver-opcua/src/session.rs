@@ -14,6 +14,41 @@
 //! NamespaceArray read) is additionally bounded by `connect_timeout + 2 x
 //! response_timeout`, so a host never waits on it unboundedly.
 //!
+//! ## Subscriptions (`readMode = subscribe`, design §3.7)
+//!
+//! With `readMode = subscribe` the connect also hands the component
+//! [`SubscriptionSettings`] (`publishingIntervalMs`, `samplingIntervalMs`),
+//! and the **collection read** (`read_batch_detailed`) returns the
+//! subscription's latest values instead of sending a Read. The collection
+//! cycle is unchanged (a value is recorded per cycle; a change between two
+//! cycles is not recorded), but the server is not asked every cycle.
+//!
+//! One connection's session is called by several collection groups with
+//! different cycles and **different specs**, while the component's
+//! `monitor` takes one list. So the session keeps the **union** of every node
+//! it has been asked for (in the order first seen, with a node -> position
+//! map). A call with an unseen node adds it to the current subscription with
+//! `monitor_more` (the values it already had are kept and the subscription
+//! stays one, so a call with a new node never turns the other nodes Bad);
+//! then `latest` returns the union's values in that order and each spec takes
+//! its node's position, so the order of one call's specs never matters. The union is
+//! never shrunk: a node whose tag was removed stays monitored until the
+//! session is reconnected (the cost is one monitored item).
+//!
+//! If `monitor_more` fails the union is left as it was (the component undoes
+//! what it added),
+//! and the failure is the connection's (`FatalError`, the broker reconnects
+//! and the new session starts with an empty union). A node the server could
+//! not monitor (unknown, past its limit of monitored items, 1000 per
+//! connection by the driver's help text) stays in `latest` with its Bad
+//! StatusCode, so it is that tag's `ItemError` only. Before the first
+//! notification a node is `BadWaitingForInitialData`, also that tag only.
+//!
+//! The plain `read_batch` (read-now, the connection test, the probe) stays a
+//! single Read even in subscribe mode: read-now must return a fresh value
+//! rather than the last notification, and a test or probe must not add its
+//! node to the subscription.
+//!
 //! ## Writes (#678)
 //!
 //! A value is sent as the type the **tag** is registered with (`bit` =
@@ -56,13 +91,15 @@
 //! `Err` is `Timeout` when a chunk timed out, else the failure's class,
 //! normally `Io`).
 
+use std::collections::HashMap;
+
 use banto_driver_api::{
     BoxFuture, ConnectContext, DeviceError, FatalError, ItemError, Reading, Session, SessionDriver,
     Settings, TagKind, TagSpec, Value, WriteItem,
 };
 use banto_opcua_client::{
-    ClientConfig, ConnectedClient, NodeReading, OpcUaClient, ReconnectPolicy, WriteFailure,
-    WriteOutcome,
+    ClientConfig, ConnectedClient, NodeReading, OpcUaClient, ReconnectPolicy, SubscriptionSettings,
+    WriteFailure, WriteOutcome,
 };
 use banto_opcua_core::{NodeAddress, ScalarValue};
 
@@ -94,12 +131,19 @@ impl SessionDriver for OpcUaDriver {
             let floor = std::time::Duration::from_millis(1);
             let connect_timeout = cx.connect_timeout.max(floor);
             let request_timeout = cx.response_timeout.max(floor);
-            let config = ClientConfig::new(parsed.endpoint_url)
+            let mut config = ClientConfig::new(parsed.endpoint_url)
                 .with_connect_timeout(connect_timeout)
                 .with_request_timeout(request_timeout)
                 .with_keep_alive_interval(parsed.keep_alive_interval)
                 .with_max_failed_keep_alive_count(parsed.max_failed_keep_alive_count)
                 .with_reconnect(ReconnectPolicy::Disabled);
+            if parsed.subscribe {
+                config = config.with_subscription(
+                    SubscriptionSettings::default()
+                        .with_publishing_interval(parsed.publishing_interval)
+                        .with_sampling_interval(parsed.sampling_interval),
+                );
+            }
             let bound = connect_timeout + request_timeout * 2;
             let client = match tokio::time::timeout(bound, OpcUaClient::connect_with(config)).await
             {
@@ -110,6 +154,9 @@ impl SessionDriver for OpcUaDriver {
             Ok(Box::new(OpcUaSession {
                 client: Some(client),
                 broken: None,
+                subscribe: parsed.subscribe,
+                monitored: Vec::new(),
+                monitored_at: HashMap::new(),
             }) as Box<dyn Session>)
         })
     }
@@ -122,6 +169,14 @@ struct OpcUaSession {
     /// Set by a Write the component failed (the module doc's table): every
     /// later call returns this without sending, so the host reconnects.
     broken: Option<FatalError>,
+    /// `readMode = subscribe`: the collection read uses the subscription.
+    subscribe: bool,
+    /// The union of the nodes registered with `monitor`, in the order the
+    /// component returns them from `latest` (the module doc's
+    /// "Subscriptions").
+    monitored: Vec<NodeAddress>,
+    /// `monitored`'s positions.
+    monitored_at: HashMap<NodeAddress, usize>,
 }
 
 /// A spec's NodeId, or the tag's own error (an address the driver never
@@ -148,15 +203,58 @@ impl OpcUaSession {
         &mut self,
         specs: &[TagSpec],
     ) -> Result<Vec<Result<Reading, ItemError>>, FatalError> {
-        self.read_with(specs, reading_of).await
+        let subscribed = self.subscribe;
+        self.read_with(specs, reading_of, subscribed).await
     }
 
-    /// One Read for `specs`, each node mapped by `map` (`reading_of` for the
-    /// detailed read, `plain_value_of` for the plain one).
+    /// The latest values of `nodes` from the subscription: the union grows
+    /// by the unseen nodes (one `monitor_more` of just those), then `latest`
+    /// is read once and each node takes its union position.
+    async fn subscribed_readings(
+        &mut self,
+        nodes: &[NodeAddress],
+    ) -> Result<Vec<NodeReading>, FatalError> {
+        let mut grown: Vec<NodeAddress> = Vec::new();
+        for node in nodes {
+            if !self.monitored_at.contains_key(node) && !grown.contains(node) {
+                grown.push(node.clone());
+            }
+        }
+        if !grown.is_empty() {
+            // The per-node creation StatusCodes are not needed: `latest`
+            // keeps returning a failed node's StatusCode. A failure leaves
+            // the union as it was (the component undoes what it added).
+            self.client()?
+                .monitor_more(&grown)
+                .await
+                .map_err(|e| fatal_of(&e))?;
+            for node in grown {
+                self.monitored_at.insert(node.clone(), self.monitored.len());
+                self.monitored.push(node);
+            }
+        }
+        let latest = self.client()?.latest().await.map_err(|e| fatal_of(&e))?;
+        if latest.len() != self.monitored.len() {
+            return Err(FatalError::Protocol(format!(
+                "購読の最新値が {} 件の登録に {} 件でした",
+                self.monitored.len(),
+                latest.len()
+            )));
+        }
+        Ok(nodes
+            .iter()
+            .map(|node| latest[self.monitored_at[node]].clone())
+            .collect())
+    }
+
+    /// One Read for `specs` (or, when `subscribed`, the subscription's latest
+    /// values), each node mapped by `map` (`reading_of` for the detailed
+    /// read, `plain_value_of` for the plain one).
     async fn read_with<T: Clone>(
         &mut self,
         specs: &[TagSpec],
         map: fn(&NodeReading, &TagKind) -> Result<T, ItemError>,
+        subscribed: bool,
     ) -> Result<Vec<Result<T, ItemError>>, FatalError> {
         self.client()?;
         let mut results: Vec<Option<Result<T, ItemError>>> = vec![None; specs.len()];
@@ -172,11 +270,14 @@ impl OpcUaSession {
             }
         }
         if !nodes.is_empty() {
-            let readings = self
-                .client()?
-                .read_batch(&nodes)
-                .await
-                .map_err(|e| fatal_of(&e))?;
+            let readings = if subscribed {
+                self.subscribed_readings(&nodes).await?
+            } else {
+                self.client()?
+                    .read_batch(&nodes)
+                    .await
+                    .map_err(|e| fatal_of(&e))?
+            };
             if readings.len() != nodes.len() {
                 return Err(FatalError::Protocol(format!(
                     "Read の結果が {} 件の要求に {} 件でした",
@@ -355,7 +456,7 @@ impl Session for OpcUaSession {
         &'a mut self,
         specs: &'a [TagSpec],
     ) -> BoxFuture<'a, Result<Vec<Result<Value, ItemError>>, FatalError>> {
-        Box::pin(self.read_with(specs, plain_value_of))
+        Box::pin(self.read_with(specs, plain_value_of, false))
     }
 
     fn read_batch_detailed<'a>(
@@ -519,6 +620,9 @@ mod tests {
         let mut s = OpcUaSession {
             client: None,
             broken: Some(FatalError::Timeout),
+            subscribe: true,
+            monitored: Vec::new(),
+            monitored_at: HashMap::new(),
         };
         let specs = [spec(banto_driver_api::DataType::I16)];
         assert_eq!(s.read_batch(&specs).await, Err(FatalError::Timeout));
