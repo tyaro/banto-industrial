@@ -363,8 +363,13 @@ async fn init_db_on(
     }
     // R2b-1d（docs/hub/banto-hub-connection-settings-design.md §6.7）: 戻せない migration 0025
     // （`banto_tags::migrate` に入っている）の前に、残り物の掃除とバックアップ。
-    let prepared = match run_app_migrations(&pool).await {
-        Ok(()) => prepare_0025(&pool, place).await,
+    // 0028（`hub` 接続の削除）のバックアップは、アプリの migration（`hub` の設定・ペンの削除）
+    // より前に取る（0028 が失敗しても、先に確定した削除を戻せるように）。
+    let prepared = match prepare_0028(&pool, place).await {
+        Ok(()) => match run_app_migrations(&pool).await {
+            Ok(()) => prepare_0025(&pool, place).await,
+            Err(err) => Err(err),
+        },
         Err(err) => Err(err),
     };
     if let Err(err) = prepared {
@@ -376,6 +381,35 @@ async fn init_db_on(
         return Err(err.into());
     }
     Ok(pool)
+}
+
+/// 0028（`hub` 接続の削除、#1324 段 5）の前処理。`hub` の接続が残る 0028 未適用の DB
+/// （alpha.6 以前からの更新）だけ、アプリの migration より前に DB 全体のバックアップ
+/// （`<DB>.before-0028-<UTC>.bak`）を作り、パスを標準エラーに出す。新規の DB・適用済みの DB・
+/// `hub` の行が無い DB には作らない。作れなければ起動を止める（バックアップ無しで消さない）。
+/// 前回の作りかけ（`.bak.partial`）もここで消す。
+async fn prepare_0028(
+    pool: &SqlitePool,
+    place: banto_tags::upgrade::Place<'_>,
+) -> Result<(), BantoError> {
+    use banto_tags::upgrade;
+    let to_err = |err: upgrade::UpgradeError| BantoError::Storage(err.to_string());
+    for leftover in upgrade::remove_leftovers(place).map_err(to_err)? {
+        eprintln!(
+            "banto: 前回の起動で残った移行の一時ファイルを消しました: {}",
+            leftover.display()
+        );
+    }
+    if upgrade::pending_0028_hub(pool).await.map_err(to_err)? {
+        let backup = upgrade::backup_before_0028(pool, place)
+            .await
+            .map_err(to_err)?;
+        eprintln!(
+            "banto: Hub 経由の接続を消す移行（migration 0028）の前に、DB のバックアップを作りました: {}",
+            backup.display()
+        );
+    }
+    Ok(())
 }
 
 /// 0025 の前処理（設計 §6.7）。ChronoGazer の行は `modbus-tcp` / `slmp` / `hub` だけで 0025 が
@@ -1635,6 +1669,104 @@ mod tests {
 
         let names = file_names(dir.path());
         assert!(!names.iter().any(|name| name.contains(".bak")), "{names:?}");
+    }
+
+    /// An alpha.6-shaped file database (app 0109, banto-tags 0027). With `hub` set it holds a
+    /// Hub connection, a tag, a display-group pen on it, and the `hub.record` KV.
+    async fn db_alpha6(path: &Path, hub: bool) {
+        let pool = banto_storage::connect_sqlite(path).await.unwrap();
+        let mut app = sqlx::migrate!("./migrations-sqlite");
+        app.dangerous_set_table_name(MIGRATIONS_TABLE);
+        app.run_to(109, &pool).await.unwrap();
+        banto_tags::migrate_to(&pool, 27).await.unwrap();
+        let mut sqls = vec![
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (1, 'PLC1', 'slmp',              '{\"host\":\"10.0.0.1\",\"port\":5007,\"word_order\":\"low_high\",\"cpu_type\":\"R\"}')",
+        ];
+        if hub {
+            sqls.extend([
+                "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (2, 'Hub', 'hub', '{}')",
+                "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) VALUES (11, 'HubG', 2, 1000)",
+                "INSERT INTO tags (id, name, collection_group_id, address, data_type)                  VALUES (101, 'H1', 11, 'PLC1.G1.T1', 'f32')",
+                "INSERT INTO display_groups (id, name, kind) VALUES (1, 'trend', 'trend')",
+                "INSERT INTO display_group_pens (group_id, position, tag_id) VALUES (1, 0, 101)",
+                "INSERT INTO settings (key, value) VALUES ('hub.record', '{}')",
+            ]);
+        }
+        for sql in sqls {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        pool.close().await;
+    }
+
+    fn backups_0028(dir: &Path) -> Vec<String> {
+        file_names(dir)
+            .into_iter()
+            .filter(|name| name.contains(".before-0028-") && name.ends_with(".bak"))
+            .collect()
+    }
+
+    /// #1324 段 5: an alpha.6 database with a `hub` connection gets a whole-DB backup
+    /// before any hub deletion (the app's migration 0110 included); the backup still holds
+    /// the hub rows. A second start, a fresh DB and a DB without `hub` rows get none; a
+    /// leftover `.before-0028-*.bak.partial` is removed.
+    #[tokio::test]
+    async fn an_alpha6_db_with_hub_rows_is_backed_up_before_0028() {
+        let dir = crate::test_support::TempDir::new();
+        let db_path = dir.path().join("chronogazer.sqlite3");
+        db_alpha6(&db_path, true).await;
+        let partial = "chronogazer.sqlite3.before-0028-20261021T000000Z.bak.partial";
+        std::fs::write(dir.path().join(partial), b"x").unwrap();
+
+        init_db(&db_path).await.expect("upgrade").close().await;
+
+        let names = file_names(dir.path());
+        assert!(!names.iter().any(|name| name == partial), "{names:?}");
+        let backups = backups_0028(dir.path());
+        assert_eq!(backups.len(), 1, "{names:?}");
+        let opened = banto_storage::connect_sqlite(dir.path().join(&backups[0]))
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM plc_connections WHERE protocol = 'hub'",
+                1,
+            ),
+            ("SELECT COUNT(*) FROM tags WHERE id = 101", 1),
+            (
+                "SELECT COUNT(*) FROM display_group_pens WHERE tag_id = 101",
+                1,
+            ),
+            ("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'", 1),
+        ] {
+            let n: i64 = sqlx::query_scalar(sql).fetch_one(&opened).await.unwrap();
+            assert_eq!(n, expected, "{sql}");
+        }
+        opened.close().await;
+        // The live DB lost the hub rows.
+        let live = init_db(&db_path).await.expect("second start");
+        let hub: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM plc_connections WHERE protocol = 'hub'")
+                .fetch_one(&live)
+                .await
+                .unwrap();
+        assert_eq!(hub, 0);
+        live.close().await;
+        assert_eq!(backups_0028(dir.path()).len(), 1, "no second backup");
+
+        let no_hub = dir.path().join("nohub.sqlite3");
+        db_alpha6(&no_hub, false).await;
+        init_db(&no_hub).await.expect("no hub").close().await;
+        let fresh = dir.path().join("fresh.sqlite3");
+        init_db(&fresh).await.expect("fresh").close().await;
+        assert_eq!(
+            backups_0028(dir.path()).len(),
+            1,
+            "{:?}",
+            file_names(dir.path())
+        );
     }
 
     /// #623 PR3b: 握った組で開く経路（[`init_db_pinned`]）を試す握り方（Plain はどの OS でも、

@@ -10,6 +10,14 @@
 //! 2. [`pending_0025`]: 0025 が未適用か（`_sqlx_migrations_banto_tags`）。
 //! 3. [`backup_before_0025`]: パスワードを除いた `.bak` を作る（§6.4）。
 //!
+//! # 0028 の前（#1324 段 5）
+//!
+//! migration `0028`（`hub` 接続・そのグループ・タグを消す）も戻せず、アプリの migration（ChronoGazer
+//! の `hub.*` 設定・`hub` のタグを指すペン等の削除）が先に確定する。0028 が失敗して起動が止まる
+//! と前の削除は戻せないので、アプリは migration の前に [`pending_0028_hub`] が真なら
+//! [`backup_before_0028`]（`<DB>.before-0028-<UTC>.bak`）を作る。[`remove_leftovers`] は
+//! この名前の作りかけも消す。
+//!
 //! # 置き場（[`Place`]、#623 PR3b）
 //!
 //! DB の横（profile の `config/`・ChronoGazer のサービスのルートの直下）に作る一時ファイルは、
@@ -57,6 +65,8 @@ use sqlx::{Connection, SqliteConnection, SqlitePool};
 
 /// 戻せない移行の版（`migrations/0025_plc_connections_settings_json.sql`）。
 pub const MIGRATION_0025_VERSION: i64 = 25;
+/// `hub` の接続・グループ・タグを消す移行の版（`migrations/0028_plc_connections_drop_hub.sql`）。
+pub const MIGRATION_0028_VERSION: i64 = 28;
 
 /// Hub の予行の写しの名前の頭（config/ の中、`{prefix}{nonce}.sqlite3`）。写しを作るのは Hub
 /// だけだが、残り物の掃除はこの名前の型も消す（どのアプリの config/ にあっても平文を含みうる）。
@@ -64,6 +74,9 @@ pub const DRYRUN_PREFIX: &str = ".banto-hub-0025-dryrun-";
 
 /// バックアップの名前の中ほど（`<DB のファイル名>.before-0025-<UTC>.bak`）。
 pub const BACKUP_INFIX: &str = ".before-0025-";
+/// migration `0028`（`hub` 接続の削除）の前のバックアップの名前の中ほど
+/// （`<DB のファイル名>.before-0028-<UTC>.bak`）。作るのは ChronoGazer だけ（[`pending_0028_hub`]）。
+pub const BACKUP_INFIX_0028: &str = ".before-0028-";
 /// 完成したバックアップの末尾。
 pub const BACKUP_SUFFIX: &str = ".bak";
 /// 作りかけのバックアップの末尾（平文を含みうる。毎回の起動で消す）。
@@ -212,8 +225,10 @@ pub fn is_leftover(name: &str, db_name: &str) -> bool {
     if name.starts_with(DRYRUN_PREFIX) {
         return true;
     }
-    let backup_prefix = format!("{db_name}{BACKUP_INFIX}");
-    if !name.starts_with(&backup_prefix) {
+    let is_backup = [BACKUP_INFIX, BACKUP_INFIX_0028]
+        .iter()
+        .any(|infix| name.starts_with(&format!("{db_name}{infix}")));
+    if !is_backup {
         return false;
     }
     name.ends_with(PARTIAL_SUFFIX)
@@ -313,6 +328,40 @@ pub async fn pending_0025(pool: &SqlitePool) -> Result<bool, UpgradeError> {
     .await
     .map_err(storage)?;
     Ok(applied == 0)
+}
+
+/// 0028（`hub` 接続の削除）が未適用で、消される `hub` の接続が 1 行でもあるか。記録表か
+/// `plc_connections` が無い（新規の DB）・0028 適用済み・`hub` の行が無い DB は `false`。
+/// アプリ側の migration（`hub` を指す行の削除）より前に呼ぶ: 0028 が失敗して起動が止まっても、
+/// それまでの削除は戻せないので、その前にバックアップを取る（[`backup_before_0028`]）。
+pub async fn pending_0028_hub(pool: &SqlitePool) -> Result<bool, UpgradeError> {
+    if !table_exists(pool, crate::MIGRATIONS_TABLE)
+        .await
+        .map_err(storage)?
+        || !table_exists(pool, "plc_connections")
+            .await
+            .map_err(storage)?
+    {
+        return Ok(false);
+    }
+    // AssertSqlSafe: 補間するのはこの crate の定数の表の名前だけ。
+    let applied: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {} WHERE version = ?",
+        crate::MIGRATIONS_TABLE
+    )))
+    .bind(MIGRATION_0028_VERSION)
+    .fetch_one(pool)
+    .await
+    .map_err(storage)?;
+    if applied != 0 {
+        return Ok(false);
+    }
+    let any: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM plc_connections WHERE protocol = 'hub' LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .map_err(storage)?;
+    Ok(any.is_some())
 }
 
 /// 0025 の直前（0024）までの未適用の migration だけを当てる（Hub の予行の写しに、0025 の前の
@@ -602,12 +651,32 @@ pub async fn backup_before_0025<'a>(
     backup_with(pool, place, None).await
 }
 
+/// 0028（`hub` 接続の削除）の直前のバックアップ（`<DB>.before-0028-<UTC>.bak`）。作り方・
+/// 名前の衝突・作りかけの扱いは [`backup_before_0025`] と同じ（`plc_connections.password` と
+/// `pending_changes` の秘密も同じく除く。ChronoGazer にはどちらも実質無いので、除いても
+/// バックアップの中身は変わらない）。完成した `.bak` のパスを返す。
+pub async fn backup_before_0028<'a>(
+    pool: &SqlitePool,
+    place: impl Into<Place<'a>>,
+) -> Result<PathBuf, UpgradeError> {
+    backup_with_infix(pool, place, BACKUP_INFIX_0028, None).await
+}
+
 /// [`backup_before_0025`] の本体。`crash_after` の工程に来たら、作りかけを**残したまま**
 /// 失敗で返る（プロセスが落ちたのと同じ。[`Place::Managed`] では握りは離す。テストだけが使う）。
 #[doc(hidden)]
 pub async fn backup_with<'a>(
     pool: &SqlitePool,
     place: impl Into<Place<'a>>,
+    crash_after: Option<BackupStep>,
+) -> Result<PathBuf, UpgradeError> {
+    backup_with_infix(pool, place, BACKUP_INFIX, crash_after).await
+}
+
+async fn backup_with_infix<'a>(
+    pool: &SqlitePool,
+    place: impl Into<Place<'a>>,
+    infix: &str,
     crash_after: Option<BackupStep>,
 ) -> Result<PathBuf, UpgradeError> {
     let place = place.into();
@@ -632,11 +701,11 @@ pub async fn backup_with<'a>(
         Some(names) => names.contains(name),
         None => place.child(name).exists(),
     };
-    let mut base = format!("{db_name}{BACKUP_INFIX}{stamp}");
+    let mut base = format!("{db_name}{infix}{stamp}");
     let mut n = 1;
     while taken(&format!("{base}{BACKUP_SUFFIX}")) || taken(&format!("{base}{PARTIAL_SUFFIX}")) {
         n += 1;
-        base = format!("{db_name}{BACKUP_INFIX}{stamp}-{n}");
+        base = format!("{db_name}{infix}{stamp}-{n}");
     }
     let partial_name = format!("{base}{PARTIAL_SUFFIX}");
     let final_name = format!("{base}{BACKUP_SUFFIX}");
