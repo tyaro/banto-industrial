@@ -84,16 +84,16 @@ function formatTick(tMs: number, stepMs: number, withDate: boolean): string {
 	return withDate ? `${date} ${time}` : time;
 }
 
-/** 刻み `step` に揃えた時刻（範囲の中。ローカルの区切り、数は MAX_TICKS まで）。 */
-function alignedTimes(range: TimeRange, step: number): number[] {
+/** 刻み `step` に揃えた時刻（範囲の中。ローカルの区切り、数は `limit` まで、既定は MAX_TICKS）。 */
+function alignedTimes(range: TimeRange, step: number, limit = MAX_TICKS): number[] {
 	const { startMs, endMs } = range;
 	const out: number[] = [];
 	if (step < DAY) {
 		let day = localMidnight(startMs);
-		while (day <= endMs && out.length < MAX_TICKS) {
+		while (day <= endMs && out.length < limit) {
 			const next = nextLocalMidnight(day);
 			const first = Math.max(day, day + Math.ceil((startMs - day) / step) * step);
-			for (let t = first; t < next && t <= endMs && out.length < MAX_TICKS; t += step) {
+			for (let t = first; t < next && t <= endMs && out.length < limit; t += step) {
 				if (t >= startMs) out.push(t);
 			}
 			day = next;
@@ -107,7 +107,7 @@ function alignedTimes(range: TimeRange, step: number): number[] {
 			t = nextLocalMidnight(t, -((dow + 6) % 7));
 		}
 		while (t < startMs) t = nextLocalMidnight(t, days);
-		while (t <= endMs && out.length < MAX_TICKS) {
+		while (t <= endMs && out.length < limit) {
 			out.push(t);
 			t = nextLocalMidnight(t, days);
 		}
@@ -187,16 +187,19 @@ export function timeGrid(
 
 	if (requested === null) return auto(null);
 	if (!TIME_TICK_STEPS_MS.includes(requested)) return auto('unsupported-step');
-	if ((requested * plotWidthPx) / width < MIN_GRID_PX || width / requested + 2 > MAX_TICKS) {
-		return auto('too-dense');
-	}
+	// 数と間隔は、実際に並べた罫線で判る（夏時間の日の 23 時間刻みも実際の間隔で見る）。
+	const lines = alignedTimes(range, requested, MAX_TICKS + 1);
+	if (lines.length > MAX_TICKS) return auto('too-dense');
+	let minGap = Infinity;
+	for (let i = 0; i + 1 < lines.length; i++) minGap = Math.min(minGap, lines[i + 1] - lines[i]);
+	if (lines.length >= 2 && (minGap * plotWidthPx) / width < MIN_GRID_PX) return auto('too-dense');
 
 	const candidates = TIME_TICK_STEPS_MS.filter((c) => c >= requested && c % requested === 0);
 	const labelStep =
 		candidates.find((c) => (c * plotWidthPx) / width >= minPx) ?? candidates[candidates.length - 1];
 	const withDate = localMidnight(startMs) !== localMidnight(endMs - 1);
 	return {
-		lines: alignedTimes(range, requested),
+		lines,
 		ticks: alignedTimes(range, labelStep).map((tMs) => ({
 			tMs,
 			label: formatTick(tMs, labelStep, withDate)

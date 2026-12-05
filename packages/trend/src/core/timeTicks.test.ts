@@ -205,6 +205,26 @@ describe('timeGrid', () => {
 		expect(g.stepMs).toBe(pickTimeStep(10 * MIN, 4000));
 	});
 
+	it('ちょうど 500 本なら使える（1 分刻み・08:19 まで）、501 本なら too-dense', () => {
+		const ok = timeGrid(
+			{ startMs: jst(2026, 11, 20, 0, 0), endMs: jst(2026, 11, 20, 8, 19) },
+			3000,
+			{
+				stepMs: MIN
+			}
+		);
+		expect(ok.fallback).toBeNull();
+		expect(ok.lines.length).toBe(500);
+		const over = timeGrid(
+			{ startMs: jst(2026, 11, 20, 0, 0), endMs: jst(2026, 11, 20, 8, 20) },
+			3000,
+			{
+				stepMs: MIN
+			}
+		);
+		expect(over.fallback).toBe('too-dense');
+	});
+
 	it('候補に無い刻みは unsupported-step で自動と同じ', () => {
 		for (const bad of [7 * MIN, 0, -60_000, NaN, Infinity]) {
 			const g = timeGrid(hour, 800, { stepMs: bad });
