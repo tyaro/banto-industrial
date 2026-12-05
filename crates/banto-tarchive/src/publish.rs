@@ -236,14 +236,23 @@ pub fn read_manifest(path: &Path) -> Result<Manifest, ReadManifestError> {
 
 /// `source` を次に書き出すときの世代。その元の印（有効かどうかを問わない）の一番大きい世代の
 /// 次で、印が 1 つも無ければ 1。一覧の欠けた印の世代も使い直さない。
+/// `unreadable` は読めなかった最終の名前の印（[`naming::parse_manifest_file_name`] でほどいた
+/// もの。経路の関数と同じ）。中身が読めなくても名前の世代は数え、同じ名前を選び直さない。
 pub fn next_generation<'a>(
     source: &SourceRef,
     manifests: impl IntoIterator<Item = &'a Manifest>,
+    unreadable: &[naming::ManifestName],
 ) -> u32 {
-    manifests
+    let readable = manifests
         .into_iter()
         .filter(|manifest| manifest.source.same_source(source))
-        .map(|manifest| manifest.generation)
+        .map(|manifest| manifest.generation);
+    let named = unreadable
+        .iter()
+        .filter(|name| name.names(source))
+        .map(|name| name.generation);
+    readable
+        .chain(named)
         .max()
         .map_or(1, |latest| latest.saturating_add(1))
 }
@@ -475,12 +484,28 @@ mod tests {
         let recreated = source("20261205-001.sqlite3", Some("bb"), 0);
         let at =
             |s: &SourceRef, generation| manifest(s, generation, SourceVersion::DataVersion(0), &[]);
-        assert_eq!(next_generation(&src, []), 1);
+        assert_eq!(next_generation(&src, [], &[]), 1);
         let manifests = [at(&src, 1), at(&src, 3), at(&recreated, 7)];
-        assert_eq!(next_generation(&src, &manifests), 4);
+        assert_eq!(next_generation(&src, &manifests, &[]), 4);
         // 同じ名前でも id が違えば別の元: 世代は元ごとに数える。
-        assert_eq!(next_generation(&recreated, &manifests), 8);
+        assert_eq!(next_generation(&recreated, &manifests, &[]), 8);
         let other = source("20261205-002.sqlite3", Some("aa"), 0);
-        assert_eq!(next_generation(&other, &manifests), 1);
+        assert_eq!(next_generation(&other, &manifests, &[]), 1);
+    }
+
+    #[test]
+    fn next_generation_counts_an_unreadable_marker_by_its_name() {
+        let src = source("20261205-001.sqlite3", Some("aa"), 0);
+        let recreated = source("20261205-001.sqlite3", Some("bb"), 0);
+        let at =
+            |s: &SourceRef, generation| manifest(s, generation, SourceVersion::DataVersion(0), &[]);
+        let name = |s: &SourceRef, generation| {
+            naming::parse_manifest_file_name(&at(s, generation).file_name()).unwrap()
+        };
+        // 世代 1 は読めて、世代 2 は壊れている: 3 になる。
+        let readable = [at(&src, 1)];
+        assert_eq!(next_generation(&src, &readable, &[name(&src, 2)]), 3);
+        // 別の id の壊れた印は数えない。
+        assert_eq!(next_generation(&src, &readable, &[name(&recreated, 9)]), 2);
     }
 }
