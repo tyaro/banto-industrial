@@ -1368,6 +1368,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "banto-tarchive"
+version = "0.3.0-alpha.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "banto-tauri-panel"
 version = "11.4.0"
 source = "git+https://github.com/tyaro/banto.git?tag=v11.4.0#20051314c2d68cc9f26033674019635f498edbf5"

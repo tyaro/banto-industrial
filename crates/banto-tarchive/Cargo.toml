@@ -1,0 +1,17 @@
+[package]
+name = "banto-tarchive"
+description = "ヒストリアンの 2 段目（締めた日の書き出し）の共通部品: 完了の印・世代・読み分け・重なり・保持の判断 (docs/chronogazer/historian-archive-design.md、#1306)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 型と純関数と、世代を公開する最小の `std::fs` だけ。banto-tstore（sqlx・tokio）には依存しない:
+# 呼ぶ側が tstore から読んだ名前・id・版を渡す（lib.rs 冒頭）。Parquet・arrow は次の PR で足す。
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
