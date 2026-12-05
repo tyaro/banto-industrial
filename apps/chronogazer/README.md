@@ -253,6 +253,8 @@ Copy-Item target\release\chronogazer-elev.exe 'C:\Program Files\ChronoGazer\'
 サービスの ACL・データの ACL。登録は手動開始）まで行う。作り方は `scripts/build-release-chronogazer.ps1`
 （フロントエンド → 3 つの release ビルド → `apps/chronogazer/installer`（Hub と同じ xtask）→ `dist/chronogazer/<version>/`。
 `SHA256SUMS.txt` はその実行で置いたファイルだけを載せ、残っているほかのファイルは警告する）。
+Hub と同じリリースに載せるときは、一覧を `SHA256SUMS-chronogazer.txt` の名前で添付する（Hub の一覧は `SHA256SUMS-hub.txt`。
+[docs/hub/banto-hub-operations.md](../../docs/hub/banto-hub-operations.md) §12）。
 設計は [docs/chronogazer/chronogazer-service-design.md](../../docs/chronogazer/chronogazer-service-design.md) §3.3 と §4 の B3-4 の実装メモ。
 
 - **上書きインストール**: 動いているシェルには `chronogazer.exe --quit-for-update` で正常終了を頼み（確認なしで
