@@ -20,10 +20,8 @@
 	 *   どちらのタブでも見えるよう中央の上に置く。
 	 * - 右 = 編集者以上のときだけ開く。2 つのモードを持つ（#1179 PR6b）:
 	 *   「ペンの設定」（今のタグと「タグを選び直す」、色）と「タグ選択」
-	 *   （`PenTagPicker.svelte`。接続先 → 収集グループのツリーか検索から選ぶ。
-	 *   出どころは Hub 以外の接続先の記録項目と Hub のカタログ。未登録の Hub タグは
-	 *   `hubTag` のペンになり、保存で記録項目に登録される。登録先は「ペン」タブの
-	 *   ペン一覧の下）。中央の「タグを追加」で追加モード、「タグを選び直す」で
+	 *   （`PenTagPicker.svelte`。接続先 → 収集グループのツリーか検索から、登録済みの
+	 *   記録項目を選ぶ）。中央の「タグを追加」で追加モード、「タグを選び直す」で
 	 *   置き換えモードになる。
 	 * - **下書き（`draft`）はグループ単位で一つ**。ペンの編集（右ペイン）も
 	 *   名前などの編集（「設定」タブ）も同じ下書きを書き換え、保存も一回。
@@ -64,12 +62,10 @@
 		listTags,
 		listCollectionGroups,
 		listPlcConnections,
-		ALLOWED_PERIOD_MS,
 		type Tag,
 		type CollectionGroup,
 		type PlcConnection
 	} from '#lib/banto/tagRegistryAdmin.js';
-	import { getHubCatalog } from '#lib/banto/hubAdmin.js';
 	import {
 		collectOperationDisplay,
 		collectTimeLabel,
@@ -94,15 +90,9 @@
 	import { MONITOR_POLL_DEFAULT_MS } from '#lib/monitor/monitorLogic.js';
 	import { ValuesPoller } from '#lib/monitor/valuesPoller.svelte.js';
 	import { valueCell, valuesNote } from '#lib/monitor/valueColumn.js';
-	import { hubGroupsOf } from '#lib/banto/hubRegistration.js';
 	import PenTagPicker from '#lib/components/PenTagPicker.svelte';
 	import PenStyleEditor from '#lib/components/PenStyleEditor.svelte';
-	import {
-		describePenTag,
-		penFromRow,
-		type PickerHubCatalog,
-		type PickerRow
-	} from '#lib/components/penTagPicker.js';
+	import { describePenTag, penFromRow, type PickerRow } from '#lib/components/penTagPicker.js';
 	import { errorText } from '../settings/modeSwitch';
 	import { listTagThresholds, type TagThresholds } from '#lib/banto/tagThresholdsAdmin.js';
 	import {
@@ -132,13 +122,10 @@
 		MAX_DISPLAY_GROUPS,
 		MAX_BUNDLE_CHARS,
 		MAX_PENS,
-		DEFAULT_HUB_GROUP_NAME,
 		TIME_WINDOW_OPTIONS,
 		appendPens,
 		colorSlotVar,
 		defaultColorSlot,
-		defaultHubTarget,
-		hasHubPens,
 		remainingPens,
 		replacePenTag,
 		draftFromGroup,
@@ -160,12 +147,6 @@
 		type GroupDraft
 	} from './groupsPageLogic';
 
-	/** 新しい収集グループの周期の既定（`DEFAULT_HUB_GROUP_PERIOD_MS` と同じ 1 秒）。 */
-	const DEFAULT_PERIOD = 1000;
-	const periodOptions = ALLOWED_PERIOD_MS.map((ms) => ({
-		value: ms,
-		label: ms >= 1000 ? `${ms / 1000}s` : `${ms}ms`
-	}));
 	const canWrite = $derived(canWriteResources(sessionStore.role));
 
 	// --- 一覧（「読めていない」と「0 件」を分ける - チェックリスト §5） --------
@@ -237,42 +218,10 @@
 
 	const tagsById = $derived(new Map((tags ?? []).map((tag) => [tag.id, tag])));
 
-	// --- Hub のカタログ（タグ選択を最初に開いたときに読み、「一覧を更新」で読み直す）---
-
-	let hubCatalog = $state<PickerHubCatalog | null>(null);
-	let hubLoading = $state(false);
-	let hubError = $state<string | null>(null);
-	let hubRequested = false;
-	let hubSeq = 0;
-
-	async function reloadHubCatalog(): Promise<void> {
-		const seq = ++hubSeq;
-		hubLoading = true;
-		try {
-			const catalog = await getHubCatalog();
-			if (seq !== hubSeq) return;
-			hubCatalog = { status: catalog.status, tags: catalog.tags, registered: catalog.registered };
-			hubError = null;
-		} catch (err) {
-			if (seq !== hubSeq) return;
-			hubCatalog = null;
-			hubError = errorMessage(err);
-		} finally {
-			if (seq === hubSeq) hubLoading = false;
-		}
-	}
-
-	async function refreshPicker(): Promise<void> {
-		await Promise.all([reloadTags(), reloadHubCatalog()]);
-	}
-
-	/** Hub 接続の下の収集グループ（`hubTag` の登録先の候補）と、登録先の既定。 */
 	/** 既存の束の名前（入力欄の候補。重複なし、並びは一覧の順）。 */
 	const bundleNames = $derived([
 		...new Set((groups ?? []).flatMap((group) => (group.bundle === null ? [] : [group.bundle])))
 	]);
-	const hubGroups = $derived(hubGroupsOf(connections, collectionGroups));
-	const fallbackTarget = $derived(defaultHubTarget(hubGroups));
 
 	function tagLabel(tagId: number): string {
 		return tagsById.get(tagId)?.name ?? `（見つからないタグ ID ${tagId}）`;
@@ -423,32 +372,6 @@
 		draft.kind = kind;
 	}
 
-	// `hubTag` のペンの登録先（下書きの一部）。
-	function setTargetKind(kind: 'existing' | 'new'): void {
-		draft.hubTarget =
-			kind === 'existing'
-				? { kind: 'existing', collectionGroupId: hubGroups[0]?.id ?? null }
-				: { kind: 'new', name: DEFAULT_HUB_GROUP_NAME, periodMs: DEFAULT_PERIOD };
-	}
-
-	function setTargetGroup(value: string): void {
-		const id = Number(value);
-		draft.hubTarget = {
-			kind: 'existing',
-			collectionGroupId: value !== '' && Number.isFinite(id) ? id : null
-		};
-	}
-
-	function setTargetName(name: string): void {
-		const target = draft.hubTarget;
-		if (target?.kind === 'new') draft.hubTarget = { ...target, name };
-	}
-
-	function setTargetPeriod(value: string): void {
-		const target = draft.hubTarget;
-		if (target?.kind === 'new') draft.hubTarget = { ...target, periodMs: Number(value) };
-	}
-
 	function setPenColor(index: number, value: string): void {
 		draft.pens[index].colorSlot = value === '' ? null : Number(value);
 	}
@@ -479,25 +402,11 @@
 				target === 'new'
 					? await createDisplayGroup(draftToInput(draft))
 					: await updateDisplayGroup(target, draftToInput(draft, editingRevision));
-			const registered = saved.registeredTags ?? [];
-			// 登録があれば収集の状態を取り直す（保存済み・未反映の判定のため）。
-			if (registered.length > 0) void refreshCollectState();
 			toastStore.push(
 				'success',
-				(target === 'new' ? `${saved.name} を作成しました` : `${saved.name} を更新しました`) +
-					(registered.length > 0
-						? `。${registered.length} 件を記録項目に登録しました。上の「記録へ反映」で記録が始まります。`
-						: '')
+				target === 'new' ? `${saved.name} を作成しました` : `${saved.name} を更新しました`
 			);
 			await reloadGroups();
-			if (registered.length > 0) {
-				// 登録された記録項目・収集グループを読み直す（ペンの名前を引けるように）。
-				await reloadTags();
-				if (hubCatalog !== null) {
-					const names = new Set([...hubCatalog.registered, ...registered.map((t) => t.address)]);
-					hubCatalog = { ...hubCatalog, registered: [...names] };
-				}
-			}
 			openGroup(saved);
 			// 作成したら、新規作成中の URL を作ったグループへ置き換える（右ペインは閉じない）。
 			if (target === 'new') forceView({ group: saved.id, tab: view.tab }, { replace: true });
@@ -577,7 +486,7 @@
 	//
 	// 監視画面と同じポーラーを、このページを開いている間 1 本だけ回す。止める条件:
 	// 離れたとき（`onDestroy`）・タブが隠れたとき・値を並べる場面が無いとき（「ペン」タブ
-	// 以外、または登録済みのペンもタグ選択も無い）。Hub にしか無いタグは取りに行かない。
+	// 以外、または登録済みのペンもタグ選択も無い）。
 	const valuesPoller = new ValuesPoller({ fetch: (signal) => getCollectValues(signal) });
 	let pageVisible = $state(true);
 	const POLL_KEY = 0;
@@ -842,10 +751,6 @@
 	function openTagPicker(): void {
 		if (!canWrite) return;
 		pickMode = 'add';
-		if (!hubRequested) {
-			hubRequested = true;
-			void reloadHubCatalog();
-		}
 		openRightDrawerIfNarrow();
 	}
 
@@ -853,10 +758,6 @@
 	function startReplace(): void {
 		if (selectedPen === null) return;
 		pickMode = 'replace';
-		if (!hubRequested) {
-			hubRequested = true;
-			void reloadHubCatalog();
-		}
 	}
 
 	/** 「戻る」: ペンを選んでいたらそのペンの設定へ、無ければ右ペインを閉じる。 */
@@ -868,9 +769,9 @@
 	function handlePick(rows: PickerRow[]): void {
 		const picks = rows.map(penFromRow);
 		if (pickMode === 'add') {
-			draft = appendPens(draft, picks, fallbackTarget);
+			draft = appendPens(draft, picks);
 		} else if (pickMode === 'replace' && selectedPen !== null && picks.length === 1) {
-			draft = replacePenTag(draft, selectedPen, picks[0], fallbackTarget);
+			draft = replacePenTag(draft, selectedPen, picks[0]);
 			pickMode = null;
 		}
 	}
@@ -1108,9 +1009,6 @@
 						{connections}
 						{collectionGroups}
 						tags={tags ?? []}
-						hub={hubCatalog}
-						{hubLoading}
-						{hubError}
 						used={tagsUsedByOtherPens(draft, pickMode === 'replace' ? selectedPen : null)}
 						remaining={remainingPens(draft)}
 						max={MAX_PENS}
@@ -1119,7 +1017,7 @@
 						disabled={busy}
 						onpick={handlePick}
 						onback={backFromPicker}
-						onrefresh={() => void refreshPicker()}
+						onrefresh={() => void reloadTags()}
 					/>
 				{:else if selectedPen !== null && selectedPen < draft.pens.length}
 					{@const index = selectedPen}
@@ -1133,9 +1031,6 @@
 								<span class="meta">
 									{[summary?.connection, summary?.group].filter(Boolean).join(' / ')}
 								</span>
-							{/if}
-							{#if summary?.unregistered}
-								<span class="unreg-badge">未登録（保存で記録に追加）</span>
 							{/if}
 							<button type="button" class="secondary" onclick={startReplace}>
 								タグを選び直す
@@ -1154,7 +1049,7 @@
 							</select>
 						</label>
 					</fieldset>
-					{@const penTag = pen.tagId !== null ? tagsById.get(pen.tagId) : pen.hubTag}
+					{@const penTag = pen.tagId !== null ? tagsById.get(pen.tagId) : undefined}
 					<PenStyleEditor
 						{index}
 						{pen}
@@ -1429,14 +1324,7 @@
 														></span>
 														<span class="pen-number">ペン {index + 1}</span>
 														<span class="pen-tag">
-															{pen.hubTag !== null
-																? pen.hubTag.name
-																: pen.tagId === null
-																	? 'タグ未選択'
-																	: tagLabel(pen.tagId)}
-															{#if pen.hubTag !== null}
-																<span class="unreg-badge">未登録（保存で記録に追加）</span>
-															{/if}
+															{pen.tagId === null ? 'タグ未選択' : tagLabel(pen.tagId)}
 															{#if penApplyStates[index]?.label}
 																<span
 																	class="apply-badge"
@@ -1448,8 +1336,7 @@
 															{/if}
 														</span>
 														{@const cell = valueCell(
-															// 未登録の Hub のタグは隣のバッジが「未登録」を示すので、品質には重ねない。
-															pen.hubTag === null && pen.tagId !== null
+															pen.tagId !== null
 																? { kind: 'tag', tagId: pen.tagId }
 																: { kind: 'none' },
 															tagsById,
@@ -1524,74 +1411,6 @@
 													</li>
 												{/each}
 											</ol>
-										{/if}
-										{#if canWrite && hasHubPens(draft)}
-											{@const target = draft.hubTarget ?? fallbackTarget}
-											<fieldset class="hub-target" disabled={busy} data-testid="hub-target">
-												<legend>Hub から新しく記録するタグの登録先</legend>
-												{#if hubGroups.length > 0}
-													<label class="choice">
-														<input
-															type="radio"
-															name="display-group-hub-target"
-															checked={target.kind === 'existing'}
-															onchange={() => setTargetKind('existing')}
-														/>
-														既存の Hub の収集グループ
-													</label>
-													{#if target.kind === 'existing'}
-														<select
-															aria-label="登録先の収集グループ"
-															value={target.collectionGroupId === null
-																? ''
-																: String(target.collectionGroupId)}
-															onchange={(e) => setTargetGroup(e.currentTarget.value)}
-														>
-															{#each hubGroups as hubGroup (hubGroup.id)}
-																<option value={String(hubGroup.id)}>{hubGroup.name}</option>
-															{/each}
-														</select>
-													{/if}
-												{/if}
-												<label class="choice">
-													<input
-														type="radio"
-														name="display-group-hub-target"
-														checked={target.kind === 'new'}
-														onchange={() => setTargetKind('new')}
-													/>
-													新しい収集グループを作る{hubGroups.length === 0
-														? '（Hub 接続も作成します）'
-														: ''}
-												</label>
-												{#if target.kind === 'new'}
-													<div class="new-group">
-														<label class="field">
-															<span>名前</span>
-															<input
-																type="text"
-																maxlength="100"
-																value={target.name}
-																oninput={(e) => setTargetName(e.currentTarget.value)}
-															/>
-														</label>
-														<label class="field">
-															<span>収集周期</span>
-															<select
-																value={target.periodMs}
-																onchange={(e) => setTargetPeriod(e.currentTarget.value)}
-															>
-																{#each periodOptions as option (option.value)}
-																	<option value={option.value}>{option.label}</option>
-																{/each}
-															</select>
-														</label>
-													</div>
-												{/if}
-												{#each fieldErrors.hubTagGroup as message, i (i)}
-													<p class="field-error">{message}</p>
-												{/each}
-											</fieldset>
 										{/if}
 										<p class="note">しきい値はタグの設定で、ここでは確認だけできます。</p>
 									</div>
@@ -1950,35 +1769,6 @@
 		font-size: 0.8rem;
 	}
 
-	.unreg-badge {
-		color: var(--banto-warning);
-		font-size: 0.75rem;
-		font-weight: 600;
-	}
-
-	.hub-target {
-		display: flex;
-		flex-direction: column;
-		gap: 0.4rem;
-		margin: 0;
-		padding: 0.5rem 0.75rem;
-		border: 1px solid var(--banto-border);
-		border-radius: var(--banto-radius);
-		font-size: 0.85rem;
-	}
-
-	.hub-target .choice {
-		display: flex;
-		align-items: center;
-		gap: 0.4rem;
-	}
-
-	.hub-target .new-group {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.75rem;
-	}
-
 	.pens {
 		display: flex;
 		flex-direction: column;
@@ -2099,8 +1889,7 @@
 
 	.pen-value[data-state='bad'] .pen-quality,
 	.pen-value[data-state='stale'] .pen-quality,
-	.pen-value[data-state='invalid'] .pen-quality,
-	.pen-value[data-state='unregistered'] .pen-quality {
+	.pen-value[data-state='invalid'] .pen-quality {
 		color: var(--banto-warning);
 	}
 

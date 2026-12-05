@@ -6,7 +6,7 @@
  *
  * - ノードの id は `all` / `conn:<id>` / `group:<id>`（{@link recordTargetNodeId}）。
  * - 行のアクセシブル名（`TreeNode.label`）は、見た目の行頭アイコンを除いた名前と
- *   印（「Hub 経由」「無効」「シミュレーション」・件数・周期）。E2E と支援技術は
+ *   印（「PLC 直結」「無効」「シミュレーション」・件数・周期）。E2E と支援技術は
  *   この名前で行を探す。
  * - 収集グループが 0 件の接続先にも `children: []` を渡す（BantoTree の
  *   `emptyChildren` で「収集グループ未登録」が出る）。
@@ -20,11 +20,6 @@ export type RecordTreeNodeData =
 	| { kind: 'connection'; connection: PlcConnection }
 	| { kind: 'group'; group: CollectionGroup; connection: PlcConnection };
 
-/** Hub 経由の接続か（`protocol: 'hub'`、「Hub から追加」が作る接続）。 */
-export function isHubConnection(connection: Pick<PlcConnection, 'protocol'>): boolean {
-	return connection.protocol === 'hub';
-}
-
 /** 周期の表示（`1s` / `100ms`）。グループのフォームの選択肢と同じ書き方。 */
 export function formatPeriodMs(periodMs: number): string {
 	return periodMs >= 1000 ? `${periodMs / 1000}s` : `${periodMs}ms`;
@@ -32,9 +27,9 @@ export function formatPeriodMs(periodMs: number): string {
 
 /** 接続先の行に付ける印（表示順）。 */
 export function connectionMarks(connection: PlcConnection): string[] {
-	const marks = [isHubConnection(connection) ? 'Hub 経由' : 'PLC 直結'];
+	const marks = ['PLC 直結'];
 	if (!connection.enabled) marks.push('無効');
-	if (connection.simulation && !isHubConnection(connection)) marks.push('シミュレーション');
+	if (connection.simulation) marks.push('シミュレーション');
 	return marks;
 }
 

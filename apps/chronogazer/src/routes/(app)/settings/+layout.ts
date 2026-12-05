@@ -30,21 +30,13 @@ import { SETTINGS_CATEGORIES, type SettingsCategoryId } from './categories';
  *   だけ `true`。`banto-serve`・LAN の画面のデスクトップは出さない）。その読み取りは
  *   ここで `authSettingsStore` に入れる（`server` モードの初回ロード。Tauri は従来
  *   どおり `+layout.svelte`）。読めなければ出さない。
- * - `hub`（#332、新設）: `connectivity` と同じ `isAdmin(sessionStore.role)`。
- *   Hub への接続は `connectivity`（自アプリの LAN 公開）と同じ「サーバ
- *   制御系 = admin」の範囲。実行形態による可用性（プレーンな `vite dev`
- *   では backend が無い）はカテゴリの可視性ではなく `HubSection.svelte`
- *   側の注記で扱う - `connectivity` が Tauri 以外で注記を出すのと同じ
- *   作法。
  * - `collect`（#383 段階2b / R1-C の C-3b、新設）: **常に表示**。収集の状態の
  *   読み取りは `chronogazer_core::collect::COLLECT_READ_ROLE` = viewer 以上で、
  *   「収集が動いているか」は閲覧者にも要る基本情報だから（R0 §3.6 の viewer は
  *   「閲覧のみ」であって「何も見えない」ではない）。**editor 以上に限るのは
  *   操作（開始・停止・再起動）だけ**で、それは `CollectSection.svelte` 側が
  *   ボタンを出さないことで表す - カテゴリごと隠すと viewer が状態を見る手段を
- *   失う。`hub` を admin 限定にしているのは接続先とキーを扱うからで、収集の
- *   稼働状態はそれとは性質が違う（`COLLECT_READ_ROLE` の Rust doc と同じ
- *   考え方）。
+ *   失う。
  *
  * - `mode`（#623 PR-4、新設）: `tauri && admin`。設定モード ⇔ 運用モードの切り替えは
  *   この PC の中で記録している Tauri の窓からだけ行う（サービスの画面（運用モード）には
@@ -85,7 +77,6 @@ export async function load({ parent }) {
 		connectivity: admin,
 		data: admin,
 		security: (tauri && canManageAuthMode()) || (server && admin && localGrantSupported),
-		hub: admin,
 		collect: true,
 		mode: tauri && admin
 	};

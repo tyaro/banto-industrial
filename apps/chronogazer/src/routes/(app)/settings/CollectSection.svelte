@@ -19,8 +19,7 @@
 	 *    なく**出さない** - `routes/(app)/tags/+page.svelte` が viewer に新規
 	 *    作成・削除を出さないのと同じ「見せない」方針に合わせる。
 	 *
-	 * ポーリングの規律は `HubSection.svelte`（#332/#383 段階1 のレビューで
-	 * 作り込んだもの）にそのまま倣う。発明はしていない:
+	 * ポーリングの規律は #332/#383 段階1 のレビューで作り込んだもの。発明はしていない:
 	 *
 	 * - **恒久的に失敗したら、そう言う**。連続失敗を数え（成功で 0 に戻す）、
 	 *   `COLLECT_POLL_FAILURE_LIMIT` 回で「状態を取得できていません」に切り替える。
@@ -202,7 +201,7 @@
 		}
 	}
 
-	// --- ポーリング（`HubSection.svelte` と同じ作法） --------------------------
+	// --- ポーリング--------------------------
 
 	let pollTimer: ReturnType<typeof setTimeout> | null = null;
 	let polling = false;
@@ -215,8 +214,8 @@
 
 	/**
 	 * 1 周期ぶんの読み取り。状態 → 接続ごとの状態の順に、**それぞれ上限付きで**
-	 * 直列に読む。直列なのは `HubSection.svelte` と同じ理由（並べて投げると、
-	 * 遅れた古い応答が新しい応答の後に着いて表示を巻き戻せる）。
+	 * 直列に読む。直列なのは、並べて投げると、
+	 * 遅れた古い応答が新しい応答の後に着いて表示を巻き戻せるから。
 	 *
 	 * 失敗も打ち切りも**トーストにしない**。どちらも「今の状態を取得できて
 	 * いない」で、数える以上のことをしない（明示操作のエラー表示を上書きしない）。
@@ -333,14 +332,6 @@
 						<a href={resolveAppPath('/tags')}>記録</a>{exclusionsNote.fix}
 					{/if}
 				</p>
-				{#each exclusionsNote.guides as guide (guide.reason)}
-					<p class="note exclusion-guide" data-reason={guide.reason}>
-						{guide.text}
-						{#if guide.link}
-							<a href={resolveAppPath(guide.link.path)}>{guide.link.label}</a>
-						{/if}
-					</p>
-				{/each}
 			{/if}
 			<table class="collect-exclusion-list">
 				<thead>
@@ -442,7 +433,7 @@
 	/*
 		「今の表示が正しくない」「操作はまだ終わっていない」という注意喚起は、
 		既存の `.note`（薄いグレー）より目に入る色にする。エラー（`.error`）
-		ではないので `--banto-danger` は使わない（HubSection.svelte と同じ）。
+		ではないので `--banto-danger` は使わない。
 	*/
 	.poll-stale,
 	.operation-notice {

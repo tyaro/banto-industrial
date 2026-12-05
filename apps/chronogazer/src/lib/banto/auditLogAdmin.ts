@@ -156,7 +156,7 @@ export type AuditLogList = SnapshotListResult<AuditLogEntry>;
  * の失敗になり、文言は [`AUDIT_LIST_MESSAGES`] の日本語になる（banto v5.0.0
  * の `messages`。以前は英語の固定文を避けるため、取得関数の側でも同じ上限を
  * 二重に掛けていた）。Tauri の `invoke` は取り消せないので、
- * 上限に当たってもこちらが待つのをやめるだけ（`hubAdmin.ts` の
+ * 上限に当たってもこちらが待つのをやめるだけ（`pollLimits.ts` の
  * `runWithLimit` と同じ非対称）。
  */
 export const AUDIT_LIST_TIMEOUT_MS = 15000;
@@ -197,8 +197,7 @@ export const AUDIT_LIST_MESSAGES: SnapshotListMessages = {
  * サーバーが**その時点の最大 `id`** を境界にして、使った境界を
  * [`AuditLogList.asOfId`] で返す。画面の `SnapshotListResource` が 1 つの
  * 「世代」の最初の応答でそれを固定し、同じ世代の後続ブロックにすべて渡す。
- * `signal` は REST でだけ効く（Tauri の `invoke` は取り消せない -
- * `hubAdmin.ts` と同じ非対称）。
+ * `signal` は REST でだけ効く（Tauri の `invoke` は取り消せない）。
  */
 export async function listAuditLog(
 	params: ListParams,

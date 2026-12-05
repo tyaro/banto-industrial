@@ -13,7 +13,6 @@
  * と 1:1（camelCase）。**しきい値は持たない** - タグ定義の属性で、画面は
  * タグの値を読み取り専用で見せるだけ（recorder-requirements.md §3.7.1）。
  */
-import type { HubTagRow, Tag } from './tagRegistryAdmin';
 import { httpRequest, invokeCommand } from './tagRegistryAdmin';
 import { getBantoMode } from './setup';
 
@@ -103,18 +102,8 @@ export interface Pen extends PenStyle {
 	colorSlot: number | null;
 }
 
-/**
- * 保存で送るペン（Mirrors `PenPayload`、#1179 PR5）。`tagId`（登録済みの記録項目）か
- * `hubTag`（Hub のカタログの行。保存で記録項目に登録される）の**どちらか一つ**。
- */
-export type PenInput = (
-	{ tagId: number; colorSlot: number | null } | { hubTag: HubTagRow; colorSlot: number | null }
-) &
-	PenStyle;
-
-/** `hubTag` のペンの登録先（Mirrors `HubTagGroupPayload`）。どちらか一つ。 */
-export type HubTagGroupInput =
-	{ collectionGroupId: number } | { newGroup: { name: string; periodMs: number } };
+/** 保存で送るペン（Mirrors `PenPayload`）。登録済みの記録項目（`tagId`）だけを指す。 */
+export type PenInput = { tagId: number; colorSlot: number | null } & PenStyle;
 
 /** Mirrors `chronogazer_core::display_groups::DisplayGroup`. */
 export interface DisplayGroup {
@@ -129,12 +118,6 @@ export interface DisplayGroup {
 	revision: number;
 }
 
-/**
- * 作成・更新の応答（Mirrors `DisplayGroupSaveResponse`）。`registeredTags` は今回 Hub の
- * タグから記録項目に登録したときだけ付く。`pens` は全部 `tagId`。
- */
-export type DisplayGroupSaveResponse = DisplayGroup & { registeredTags?: Tag[] };
-
 /** Mirrors `chronogazer_core::display_groups::DisplayGroupPayload`. */
 export interface DisplayGroupInput {
 	name: string;
@@ -148,8 +131,6 @@ export interface DisplayGroupInput {
 	kind: DisplayKind;
 	attributes: DisplayAttributes;
 	pens: PenInput[];
-	/** `hubTag` のペンがあるときだけ付ける登録先。 */
-	hubTagGroup?: HubTagGroupInput;
 	/** 楽観ロック（更新のみ）。編集を始めたときの `revision`。 */
 	expectedRevision?: number;
 }
@@ -159,13 +140,11 @@ export async function listDisplayGroups(): Promise<DisplayGroup[]> {
 	return httpRequest<DisplayGroup[]>('/api/display-groups', { method: 'GET' });
 }
 
-export async function createDisplayGroup(
-	input: DisplayGroupInput
-): Promise<DisplayGroupSaveResponse> {
+export async function createDisplayGroup(input: DisplayGroupInput): Promise<DisplayGroup> {
 	if (getBantoMode() === 'tauri') {
-		return invokeCommand<DisplayGroupSaveResponse>('display_groups_create', { input });
+		return invokeCommand<DisplayGroup>('display_groups_create', { input });
 	}
-	return httpRequest<DisplayGroupSaveResponse>('/api/display-groups', {
+	return httpRequest<DisplayGroup>('/api/display-groups', {
 		method: 'POST',
 		body: input
 	});
@@ -174,11 +153,11 @@ export async function createDisplayGroup(
 export async function updateDisplayGroup(
 	id: number,
 	input: DisplayGroupInput
-): Promise<DisplayGroupSaveResponse> {
+): Promise<DisplayGroup> {
 	if (getBantoMode() === 'tauri') {
-		return invokeCommand<DisplayGroupSaveResponse>('display_groups_update', { id, input });
+		return invokeCommand<DisplayGroup>('display_groups_update', { id, input });
 	}
-	return httpRequest<DisplayGroupSaveResponse>(`/api/display-groups/${id}`, {
+	return httpRequest<DisplayGroup>(`/api/display-groups/${id}`, {
 		method: 'PUT',
 		body: input
 	});

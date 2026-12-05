@@ -34,7 +34,7 @@ function group(overrides: Partial<CollectionGroup> & { id: number }): Collection
 describe('buildRecordTreeNodes', () => {
 	it('「すべて」の下に接続先、その下に収集グループ（件数と周期）を並べる', () => {
 		const nodes = buildRecordTreeNodes(
-			[connection({ id: 1 }), connection({ id: 2, name: 'HubA', protocol: 'hub' })],
+			[connection({ id: 1 }), connection({ id: 2, name: 'PLC-B' })],
 			[group({ id: 10 }), group({ id: 11, periodMs: 100 }), group({ id: 20, plcConnectionId: 2 })],
 			[{ collectionGroupId: 10 }, { collectionGroupId: 10 }, { collectionGroupId: 20 }]
 		);
@@ -46,7 +46,7 @@ describe('buildRecordTreeNodes', () => {
 			['group:10', 'G10 (2) 1s'],
 			['group:11', 'G11 (0) 100ms']
 		]);
-		expect(nodes[2]!.label).toBe('HubA Hub 経由');
+		expect(nodes[2]!.label).toBe('PLC-B PLC 直結');
 		expect(nodes[2]!.children!.map((n) => n.label)).toEqual(['G20 (1) 1s']);
 		expect(nodes[1]!.children![0]!.data).toMatchObject({
 			kind: 'group',
@@ -62,12 +62,9 @@ describe('buildRecordTreeNodes', () => {
 });
 
 describe('行の名前と印', () => {
-	it('無効・シミュレーションの印を付ける（Hub 経由にシミュレーションは付けない）', () => {
+	it('無効・シミュレーションの印を付ける', () => {
 		expect(connectionAccessibleName(connection({ id: 1, enabled: false, simulation: true }))).toBe(
 			'PLC1 PLC 直結 無効 シミュレーション'
-		);
-		expect(connectionAccessibleName(connection({ id: 2, protocol: 'hub', simulation: true }))).toBe(
-			'PLC2 Hub 経由'
 		);
 		expect(groupAccessibleName(group({ id: 5, enabled: false, periodMs: 500 }), 3)).toBe(
 			'G5 (3) 500ms 無効'

@@ -12,8 +12,7 @@
 	 * - 選択はホスト主導（`selectedId`）。このコンポーネントは選択状態を持たず、
 	 *   選んだことを `onselect` で知らせるだけ（未保存の確認でキャンセルされたら、
 	 *   ページの `selectedId` が変わらず、BantoTree が元の行へ戻す）。
-	 * - 行頭のアイコンで Hub 経由（🔗）か PLC 直結（🔌）かを分け、無効・
-	 *   シミュレーションの印を付ける。グループには周期と記録項目の件数。
+	 * - 行頭のアイコン（🔌）に続けて、無効・シミュレーションの印を付ける。グループには周期と記録項目の件数。
 	 * - グループが 0 件の接続先は `emptyChildren` で「収集グループ未登録」。
 	 * - 右クリックメニューはまだ無い（PR4b では作らない）。
 	 * - 狭幅（左ツリーがドロワー）では `selectionFollowsFocus=false`（HUB と同じ
@@ -28,7 +27,6 @@
 		countRecordsByGroup,
 		formatPeriodMs,
 		groupMarks,
-		isHubConnection,
 		isNavigationKey,
 		type RecordTreeNodeData
 	} from './recordTree.js';
@@ -108,13 +106,7 @@
 		<span class="label">すべて</span>
 	{:else if node.data?.kind === 'connection'}
 		{@const connection = node.data.connection}
-		<span
-			class="icon"
-			aria-hidden="true"
-			title={isHubConnection(connection) ? 'Hub 経由' : 'PLC 直結'}
-		>
-			{isHubConnection(connection) ? '🔗' : '🔌'}
-		</span>
+		<span class="icon" aria-hidden="true" title="PLC 直結">🔌</span>
 		<span class="label">{connection.name}</span>
 		{#each connectionMarks(connection).slice(1) as mark (mark)}
 			<span class="badge" class:sim={mark === 'シミュレーション'}>{mark}</span>

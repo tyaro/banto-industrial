@@ -32,13 +32,7 @@ export type { ExclusionView };
 /** 利用可能な機器プロトコルは `listDrivers()` の応答で決める。 */
 export type PlcProtocol = string;
 
-/**
- * #383 段階3 P2（2026-10-10 オーナー決定 H1）: レジストリには Hub 経由の接続
- * （`protocol: 'hub'`、`banto_tags::HUB_PROTOCOL`）も入りうるので、**読み取った**
- * 接続の型はこちら。Hub 接続は画面の作成フォームでは作らず、P4 の
- * 「Hub から追加」（{@link registerTagsFromHub}）がサーバー側で暗黙に作る
- * （REST・Tauri は P4 から `hub` の作成も受け付ける）。一覧では読み取り専用で出す。
- */
+/** 読み取った接続の型（`PlcProtocol` と同じ）。 */
 export type RegistryProtocol = PlcProtocol;
 
 export interface DriverSettingField {
@@ -94,8 +88,7 @@ export interface PlcConnection {
 export interface PlcConnectionInput {
 	name: string;
 	/**
-	 * 作成フォームが出すのは `listDrivers()` にあるプロトコルだけ。`'hub'` は Hub 接続の「有効」の
-	 * 切り替え（#383 段階3 P4）の更新でだけ送る。
+	 * 作成フォームが出すのは `listDrivers()` にあるプロトコルだけ。
 	 */
 	protocol: RegistryProtocol;
 	enabled: boolean;
@@ -389,71 +382,4 @@ export async function deleteTag(id: number): Promise<void> {
 		return;
 	}
 	await httpRequest<void>(`/api/tags/${id}`, { method: 'DELETE', expectNoContent: true });
-}
-
-// --- #383 段階3 P4: Hub から追加 ---------------------------------------------
-
-/** Mirrors `chronogazer_core::hub_tags::HubTagRow`（ダイアログが読んだ catalog の 1 行）。 */
-export interface HubTagRow {
-	externalName: string;
-	name: string;
-	dataType: string;
-	unit: string | null;
-	decimals: number | null;
-}
-
-/**
- * Mirrors `chronogazer_core::hub_tags::HubTagRegistration`。登録先は
- * `collectionGroupId`（Hub 接続の下の既存グループ）か `newGroup` の**どちらか 1 つ**。
- */
-export interface HubTagRegistration {
-	collectionGroupId: number | null;
-	newGroup: { name: string; periodMs: number } | null;
-	tags: HubTagRow[];
-}
-
-/** 1 行分のエラー（`index` = リクエストの `tags` の位置）。 */
-export interface HubRowError {
-	index: number;
-	externalName: string;
-	fieldErrors: { field: string; message: string }[];
-}
-
-/**
- * Mirrors `chronogazer_core::hub_tags::HubRegistrationResult`。**検証の不合格は
- * 例外ではなく `ok: false`**（banto-hub の `POST /api/tags/batch` と同じ）で、
- * そのときは何も書かれていない。`fieldErrors` は行に属さないエラー（登録先・
- * 新しいグループの `newGroupName` / `newGroupPeriodMs`）。
- */
-export interface HubRegistrationResult {
-	ok: boolean;
-	fieldErrors: { field: string; message: string }[];
-	rowErrors: HubRowError[];
-	connectionId: number | null;
-	connectionCreated: boolean;
-	collectionGroup: CollectionGroup | null;
-	groupCreated: boolean;
-	tags: Tag[];
-	/**
-	 * 移行前の選択の消去を**予約した**か（消すべき選択があった）。消去はサーバーが
-	 * 応答を待たせずに裏で行い、予約した時点から {@link getHubCatalog} の
-	 * `legacySelection` は空になる。
-	 */
-	legacySelectionClearScheduled: boolean;
-}
-
-/**
- * `editor`-floor: Hub のカタログから選んだタグを登録する（#383 段階3 P4）。
- * Hub 接続がまだ無ければサーバーが暗黙に作る（新しいグループを作る登録のとき）。
- */
-export async function registerTagsFromHub(
-	input: HubTagRegistration
-): Promise<HubRegistrationResult> {
-	if (getBantoMode() === 'tauri') {
-		return invokeCommand<HubRegistrationResult>('tags_register_from_hub', { input });
-	}
-	return httpRequest<HubRegistrationResult>('/api/tags/from-hub', {
-		method: 'POST',
-		body: input
-	});
 }

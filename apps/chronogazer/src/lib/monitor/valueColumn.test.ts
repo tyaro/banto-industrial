@@ -1,13 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tag } from '../banto/tagRegistryAdmin';
 import type { CurrentSampleView } from '../banto/collectAdmin';
-import {
-	UNREGISTERED_VALUE_LABEL,
-	VALUES_NOT_RUNNING_NOTE,
-	valueCell,
-	valuesNote,
-	type ValueTarget
-} from './valueColumn';
+import { VALUES_NOT_RUNNING_NOTE, valueCell, valuesNote, type ValueTarget } from './valueColumn';
 
 const tags = new Map<number, Pick<Tag, 'name' | 'unit' | 'decimals' | 'dataType'>>([
 	[1, { name: '温度', unit: '℃', decimals: 1, dataType: 'f32' }],
@@ -42,8 +36,6 @@ describe('valueCell', () => {
 		],
 		['表にキーが無ければ「—」だけ', { kind: 'tag', tagId: 9 }, values, '—', null],
 		['値の表が無ければ「—」だけ', { kind: 'tag', tagId: 1 }, null, '—', null],
-		['未登録の Hub のタグは「未登録」', { kind: 'hub' }, values, '—', UNREGISTERED_VALUE_LABEL],
-		['未登録は値の表が無くても「未登録」', { kind: 'hub' }, null, '—', UNREGISTERED_VALUE_LABEL],
 		['タグ未選択・登録できない行は空', { kind: 'none' }, values, '—', null]
 	];
 	it.each(cases)('%s', (_name, target, vals, text, quality) => {
@@ -53,7 +45,6 @@ describe('valueCell', () => {
 	});
 
 	it('状態の区別（色分け用）', () => {
-		expect(valueCell({ kind: 'hub' }, tags, values).state).toBe('unregistered');
 		expect(valueCell({ kind: 'tag', tagId: 1 }, tags, values).state).toBe('good');
 		expect(valueCell({ kind: 'tag', tagId: 3 }, tags, values).state).toBe('bad');
 		expect(valueCell({ kind: 'tag', tagId: 9 }, tags, values).state).toBe('none');

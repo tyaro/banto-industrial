@@ -2,7 +2,7 @@
  * #1198 PR3: 「表示グループ」ページの「操作の状態」（編集中 → 保存済み・未反映 → 記録中）の
  * 判断（純関数。`applyState.test.ts` が表で固定する）。
  *
- * 材料は 3 つだけ: ペン（`tagId` / `hubTag`）、タグの登録情報（`enabled`）、収集の状態
+ * 材料は 3 つだけ: ペン（`tagId`）、タグの登録情報（`enabled`）、収集の状態
  * （`GET /api/collect` = `CollectorStateView`）。収集の状態の `running.tagKeys`（PR1）は
  * 「走っている収集が実際に読んでいるタグのキー（`tag:<id>`）」で、開始で採用した設定から
  * 作られる。除外されたタグは `tagKeys` に入らず `exclusions` 側にある。
@@ -77,12 +77,10 @@ export function notRunningLabel(state: CollectorStateView): string {
 
 export interface ApplyPenInput {
 	tagId: number | null;
-	hubTag: unknown | null;
 }
 
-/** 保存前のペンか（`hubTag`、または保存済みの下書きの基準に無いタグ）。 */
+/** 保存前のペンか（保存済みの下書きの基準に無いタグ）。 */
 export function isPenUnsaved(pen: ApplyPenInput, baselineTagIds: ReadonlySet<number>): boolean {
-	if (pen.hubTag !== null) return true;
 	return pen.tagId !== null && !baselineTagIds.has(pen.tagId);
 }
 

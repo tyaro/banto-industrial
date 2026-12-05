@@ -67,8 +67,7 @@
  * ファイル名について: `smoke.spec.ts` が初回セットアップ（管理者アカウント
  * 作成）を実 DOM で行うため、このファイルは辞書順でそれより後でなければ
  * ならない（`playwright.config.ts` は `workers: 1`/`fullyParallel: false` で
- * `testDir` 配下をファイル名の辞書順に実行する - `user-settings-hub.spec.ts`
- * の doc comment にある罠と同じ）。`tags` は `smoke` より後、`user-*` より
+ * `testDir` 配下をファイル名の辞書順に実行する）。`tags` は `smoke` より後、`user-*` より
  * 前に入る（`s` < `t` < `u`）。
  *
  * 10.（#1179 PR4b）3 ペイン（左ツリー・中央タブ・右の詳細）: ツリーで選ぶと
@@ -510,7 +509,6 @@ test.describe.serial('chronogazer 「記録」ページ（#383 段階2a / R1-B�
 			await expect(viewerPage.getByRole('button', { name: '接続先を追加' })).toHaveCount(0);
 			await expect(viewerPage.getByRole('button', { name: '収集グループを追加' })).toHaveCount(0);
 			await expect(viewerPage.getByRole('button', { name: '記録項目を追加' })).toHaveCount(0);
-			await expect(viewerPage.getByRole('button', { name: 'Hub から追加' })).toHaveCount(0);
 			await expect(viewerPage.getByRole('tab', { name: '設定' })).toHaveCount(0);
 			await recordList(viewerPage).getByRole('gridcell', { name: TAG_NAME, exact: true }).click();
 			await expect(detailPane(viewerPage)).toHaveCount(0);

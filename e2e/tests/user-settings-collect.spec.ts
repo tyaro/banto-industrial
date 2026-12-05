@@ -27,9 +27,7 @@
  * ファイル名について: `smoke.spec.ts` の最初のテストが初回セットアップ
  * （管理者アカウント作成）を実 DOM で行う（`playwright.config.ts` は
  * `workers: 1`/`fullyParallel: false` でファイル名の辞書順に実行する）ため、
- * このファイルはそれより後に来る名前でなければならない（`user-settings-hub
- * .spec.ts` の doc comment にある罠と同じ）。`user-settings-collect` は
- * `smoke`/`tags` より後、`user-settings-hub` より前（`c` < `h`）。閲覧者
+ * このファイルはそれより後に来る名前でなければならない。閲覧者
  * アカウントは**このスペック自身で作る**ので、他のスペックが作るアカウントに
  * 依存しない。
  */
@@ -114,9 +112,6 @@ test.describe.serial('chronogazer 収集の設定カテゴリ（R1-C の C-3b）
 			await viewerPage.goto('/settings');
 			const nav = viewerPage.getByRole('navigation', { name: '設定のカテゴリ' });
 			await expect(nav.getByRole('link', { name: '収集' })).toBeVisible();
-			// Hub接続（admin 限定）は見えない - 可視性が「全部見える」に倒れて
-			// いないことの対照。
-			await expect(nav.getByRole('link', { name: 'Hub接続' })).toHaveCount(0);
 
 			await viewerPage.goto('/settings/collect');
 			await expect(viewerPage).toHaveURL(/\/settings\/collect$/);
