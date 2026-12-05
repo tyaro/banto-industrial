@@ -1,7 +1,8 @@
 //! 世代を書き出す順序と、印の読み書き（設計書 §4.3）。この crate の I/O はここと
 //! [`crate::verify::DirProbe`] だけ。
 //!
-//! 1 つの世代は次の順で公開する（[`publish_steps`]）:
+//! 置き場のフォルダ（`<YYYY>/<MM>`）は先に [`ensure_archive_dir`] で作る（新しい項目は親の
+//! フォルダも確定する）。1 つの世代は次の順で公開する（[`publish_steps`]）:
 //!
 //! 1. 成果物を**一時の名前**（[`naming::temp_file_name`]）で書き終える（書き出しの側の仕事。
 //!    ディスクへの書き込みの確定〔`sync_all`〕まで済ませてから [`publish_generation`] を呼ぶ）。
@@ -22,7 +23,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::manifest::{Manifest, ManifestError};
 use crate::naming;
@@ -86,6 +87,27 @@ pub enum PublishError {
         #[source]
         source: io::Error,
     },
+}
+
+/// 置き場の根 `root`（もうあること）の下に、元の `<YYYY>/<MM>` のフォルダを作って返す
+/// （あれば何もしない）。新しく作ったフォルダは、親のフォルダの項目も確定する（unix。電源断で
+/// 新しい項目が消えないように）。
+pub fn ensure_archive_dir(root: &Path, source: &SourceRef) -> Result<PathBuf, PublishError> {
+    let mut dir = root.to_path_buf();
+    for part in naming::archive_subdir(source).components() {
+        let parent = dir.clone();
+        dir.push(part);
+        let io_error = |source| PublishError::Io {
+            name: dir.display().to_string(),
+            source,
+        };
+        match fs::create_dir(&dir) {
+            Ok(()) => sync_dir(&parent).map_err(io_error)?,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(io_error(err)),
+        }
+    }
+    Ok(dir)
 }
 
 /// 一時の名前で書き終えた成果物を公開し、最後に印を置く（モジュール冒頭の 2〜3）。
@@ -154,9 +176,8 @@ pub fn publish_generation(dir: &Path, manifest: &Manifest) -> Result<(), Publish
 /// フォルダの項目（改名の結果）をディスクへ確定する。
 ///
 /// unix は `fsync` でフォルダを確定する。Windows では std でフォルダを開いて fsync できず、
-/// NTFS は名前の変更をメタデータのジャーナルで扱うので何もしない。印の改名から tstore の削除
-/// （`may_delete_tstore_file`）までは保持期間（既定 90 日）の隔たりがあるので、この差は
-/// 実害になりにくい。
+/// 何もしない。これは**確定の保証ではない**。tstore のファイルの削除（3 段目）は時間の
+/// 隔たりに頼らず、成果物の永続を確かめられないときは元を残すこと（設計書 §8）。
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
@@ -250,6 +271,19 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn ensure_archive_dir_creates_year_month_and_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let m = sample(1);
+        let dir = ensure_archive_dir(root.path(), &m.source).unwrap();
+        assert_eq!(dir, root.path().join("2026").join("12"));
+        assert!(dir.is_dir());
+        assert_eq!(ensure_archive_dir(root.path(), &m.source).unwrap(), dir);
+        write_temps(&dir, &m);
+        publish_generation(&dir, &m).unwrap();
+        assert!(dir.join(m.file_name()).is_file());
     }
 
     #[test]

@@ -6,7 +6,13 @@
 //! 1. 同じ元の印（ファイル名と id が同じ。[`SourceRef::same_source`]）で、
 //! 2. 一覧のファイルがそろっていて（[`CheckedManifest::is_complete`]）、
 //! 3. tstore のファイルが残っていれば、印の元の版が**今の版と一致**する
-//!    （[`TstoreFile::is_at`]）。tstore のファイルが消えた後は Parquet が正なので、2 まで。
+//!    （[`TstoreFile::is_at`]）。
+//!
+//! tstore のファイルが消えた後は Parquet が正で、3 の代わりに次の決まりにする。その元の
+//! **一番新しい世代の印**（そろっていなくても）の元の版が正しい版で、使えるのは、その版と
+//! 同じ版の、そろった世代だけ。版の違う古い世代へは黙って戻らず、欠測（[`Tier::Missing`]）に
+//! する（新しい世代が置き換えた補正前の値を返さないため）。読めなかった印は `manifests` に
+//! 入らないので、ここでは考えられない（呼ぶ側の限界）。
 //!
 //! 有効な印が複数の世代にあれば、世代の一番大きいものを使う。
 //!
@@ -52,14 +58,24 @@ pub fn valid_manifest<'a>(
     manifests: &'a [CheckedManifest],
 ) -> Option<&'a CheckedManifest> {
     debug_assert!(tstore.is_none_or(|file| file.source.same_source(source)));
-    manifests
-        .iter()
-        .filter(|checked| {
-            let manifest = checked.manifest();
-            manifest.source.same_source(source)
-                && checked.is_complete()
-                && tstore.is_none_or(|file| file.is_at(&manifest.source_version))
-        })
+    let same_source = || {
+        manifests
+            .iter()
+            .filter(|checked| checked.manifest().source.same_source(source))
+    };
+    let current = |checked: &&CheckedManifest| match tstore {
+        Some(file) => file.is_at(&checked.manifest().source_version),
+        None => {
+            // tstore が消えた後: 一番新しい世代（そろっていなくても）の版だけが正しい版。
+            same_source()
+                .max_by_key(|newest| newest.manifest().generation)
+                .is_some_and(|newest| {
+                    newest.manifest().source_version == checked.manifest().source_version
+                })
+        }
+    };
+    same_source()
+        .filter(|checked| checked.is_complete() && current(checked))
         .max_by_key(|checked| checked.manifest().generation)
 }
 
@@ -110,8 +126,9 @@ impl SourceRoute<'_> {
 /// 後ろに来る順（[`cmp_write_order`]）なので、同じ時刻の値は後ろの元のものを使えばよい。
 ///
 /// `tstore_files` に同じ元を 2 度入れない（入れたら最初の 1 つを使う）。日付では絞らない
-/// （渡した全部の元について答える。読む日の値は前後の日のファイルにもありうるので、呼ぶ側は
-/// その日だけでなく `ptime` が入りうる前後の日のファイルも渡す）。
+/// （渡した全部の元について答える。読む日 D の値は前後の日のファイルにもありうるので、呼ぶ側は
+/// D の `ptime` が入りうる窓のファイル、つまり名前の日付 ±1 日に限らず、ファイルの `ptime` の
+/// 範囲が D に届くものを渡す）。
 pub fn route_sources<'a>(
     tstore_files: &'a [TstoreFile],
     manifests: &'a [CheckedManifest],
@@ -367,7 +384,16 @@ mod tests {
         let files = [file(&src, Some(9))];
         assert_eq!(tiers(&route_sources(&files, &manifests)), [Tier::Tstore]);
         assert!(!may_delete_tstore_file(&files[0], &manifests));
-        // tstore が消えた後: そろっている一番新しい世代（1）を使う。
+        // tstore が消えた後: 一番新しい世代（2、版 9）がそろっていない。版 7 の世代 1 へは
+        // 黙って戻らず、欠測。
+        assert_eq!(tiers(&route_sources(&[], &manifests)), [Tier::Missing]);
+    }
+
+    #[test]
+    fn a_broken_newer_generation_falls_back_only_to_the_same_version() {
+        let src = source(NAME, Some("aa"), 0);
+        // 世代 2 は欠けるが、世代 1 と同じ版 9。tstore が消えた後は世代 1 を使ってよい。
+        let manifests = [complete(at(&src, 1, 9)), incomplete(at(&src, 2, 9))];
         assert_eq!(
             tiers(&route_sources(&[], &manifests)),
             [Tier::Archive(&manifests[0])]
