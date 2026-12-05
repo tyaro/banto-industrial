@@ -54,7 +54,16 @@ export {
 	type TimeRange,
 	type RangePreset
 } from './core/range';
-export { timeTicks, pickTimeStep, TIME_TICK_STEPS_MS, type TimeTick } from './core/timeTicks';
+export {
+	timeTicks,
+	timeGrid,
+	pickTimeStep,
+	MIN_GRID_PX,
+	TIME_TICK_STEPS_MS,
+	type TimeTick,
+	type TimeGrid,
+	type TimeGridFallback
+} from './core/timeTicks';
 export { MAX_BINS, binCount, binMs } from './core/bins';
 export {
 	MAX_COLOR_SLOTS,
