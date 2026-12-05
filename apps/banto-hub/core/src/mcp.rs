@@ -1987,9 +1987,6 @@ async fn tool_create_connection(
     // R2b-7a: REST と同じ `settings` の形（平らな欄は `deny_unknown_fields` で断る）。
     let input: PlcConnectionPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("接続の入力が不正です: {err}")))?;
-    if let Err(err) = crate::rest::reject_hub_connection_protocol(&input.protocol) {
-        return Ok(banto_error_tool_error(&err));
-    }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
 
     if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
@@ -2343,9 +2340,6 @@ async fn tool_update_connection(
     }
     let input: PlcConnectionPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("接続の入力が不正です: {err}")))?;
-    if let Err(err) = crate::rest::reject_hub_connection_protocol(&input.protocol) {
-        return Ok(banto_error_tool_error(&err));
-    }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
 
     if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)

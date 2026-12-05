@@ -50,14 +50,15 @@
 //!   banto-hub) and the broker sessions of a host without a broker of its own
 //!   ([`BrokerSessions`], ChronoGazer).
 //! - [`external`] (#383 段階3 P3, 2026-10-10 オーナー決定 H2/H4): the
-//!   [`ExternalSource`] seam for a `"hub"` connection - values banto-hub
-//!   already collected, sampled-and-held into the **same** daily tstore file,
-//!   single writer, events, quality and group cycle as the PLC connections.
-//!   This crate defines the trait and the quality/record mapping; the app
-//!   (ChronoGazer's `hub.rs`, on `banto-tagclient`) implements it and passes
-//!   it to [`Collector::start_with_sources`]. Whether a hub connection is
-//!   collected at all is decided at build time by [`HubSource`] (banto-hub's
-//!   strict build passes none and still refuses a hub connection).
+//!   [`ExternalSource`] seam for a connection whose values arrive from outside
+//!   (today banto-hub's push ingest, `"push"`), sampled-and-held into the
+//!   **same** daily tstore file, single writer, events, quality and group
+//!   cycle as the PLC connections. This crate defines the trait and the
+//!   quality/record mapping; the app implements it and passes it to
+//!   [`Collector::start_with_sources`]. Whether a push connection is
+//!   collected at all is decided at build time by [`PushSource`]. (The
+//!   former `"hub"` connections that used this seam for ChronoGazer were
+//!   removed in #1324 段 5.)
 //!
 //! ## Why `migrate` is not `sqlx::migrate!`
 //!
@@ -101,8 +102,8 @@ pub use collector::{ApplyReport, Collector, CollectorOptions};
 pub use config::{
     build_config, build_config_from, build_config_from_with_registry, build_config_lenient_from,
     build_config_lenient_with_thresholds, config_exclusions, connections_with_collected_groups,
-    driver_exclusion, CollectorConfig, ConfigExclusion, ExclusionReason, ExclusionUnit, HubCatalog,
-    HubSource, PushSource, RegistrySnapshot, TagExclusionCause, Thresholds,
+    driver_exclusion, CollectorConfig, ConfigExclusion, ExclusionReason, ExclusionUnit, PushSource,
+    RegistrySnapshot, TagExclusionCause, Thresholds,
 };
 pub use current::{
     CurrentReading, CurrentSample, CurrentValuesHandle, GoodHistory, Quality, STALE_PERIOD_FACTOR,

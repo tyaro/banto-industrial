@@ -115,7 +115,7 @@ use std::time::{Duration, Instant};
 use banto_core::{BantoError, ListParams};
 use banto_driver_api::DriverRegistry;
 use banto_tags::upgrade::{copy_options, vacuum_into, TempFile};
-use banto_tags::{PlcConnection, PlcConnectionService, HUB_PROTOCOL};
+use banto_tags::{PlcConnection, PlcConnectionService};
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
 
@@ -489,16 +489,9 @@ async fn preflight_copy(
 
     let old_by_id: HashMap<i64, &OldRow> = old_rows.iter().map(|row| (row.id, row)).collect();
     for conn in &connections {
-        if conn.protocol == HUB_PROTOCOL {
-            report.notes.push(row_of(
-                conn,
-                vec![
-                    "hub 接続（ChronoGazer が使う種別）は banto-hub では収集しません。移行後は\
-                     「ドライバがありません」で外れます（今も収集できません）"
-                        .to_string(),
-                ],
-            ));
-        } else if let Some(reason) = banto_collect::driver_exclusion(conn, registry) {
+        // #1324 段 5: `hub` 接続（ChronoGazer の旧い種別）は、写しに当てる banto-tags の
+        // migration 0028 が配下ごと消すので、ここには来ない。
+        if let Some(reason) = banto_collect::driver_exclusion(conn, registry) {
             let errors = match reason {
                 banto_collect::ExclusionReason::InvalidSettings { errors } => errors,
                 other => vec![other.message()],

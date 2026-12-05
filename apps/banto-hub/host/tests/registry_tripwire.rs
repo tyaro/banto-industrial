@@ -3,9 +3,8 @@
 //!
 //! Hub の収集が計画できるのは、broker が管理するセッション型（`modbus-tcp`・`slmp`。
 //! R2b-3a-2 までは `HostBound`）と、
-//! host が I/O を持つ `HostProvided`（`push`・`postgres`・`virtual`）。`hub` は
-//! ChronoGazer の接続で、Hub は作らない（`reject_hub_connection_protocol`）のでレジストリに
-//! 載せない。どれかを足し忘れる・余計に載せると、R2b-1d で検証の正がレジストリになった
+//! host が I/O を持つ `HostProvided`（`push`・`postgres`・`virtual`）。（ChronoGazer の
+//! 接続の種別だった `hub` は #1324 段 5 で消えた。）どれかを足し忘れる・余計に載せると、R2b-1d で検証の正がレジストリになった
 //! ときに「保存できるのに計画で外れる」「計画できるのに保存で断る」が起きる。
 //!
 //! 既存のトリップワイヤ（`crates/banto-drivers/src/lib.rs`）: 1 は
@@ -20,9 +19,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use banto_driver_api::DriverKind;
-use banto_tags::{
-    ALLOWED_PROTOCOLS, HUB_PROTOCOL, POSTGRES_PROTOCOL, PUSH_PROTOCOL, VIRTUAL_PROTOCOL,
-};
+use banto_tags::{ALLOWED_PROTOCOLS, POSTGRES_PROTOCOL, PUSH_PROTOCOL, VIRTUAL_PROTOCOL};
 
 fn ids_of_kind(
     registry: &banto_driver_api::DriverRegistry,
@@ -44,12 +41,8 @@ async fn the_hub_registry_is_exactly_what_the_hub_collection_can_plan() {
     let drivers = common::hub_drivers();
     let registry = &drivers.registry;
 
-    // 収集が計画できる集合: 旧い規則の一覧から、Hub が作らない `hub` を除いたもの。
-    let plannable: BTreeSet<String> = ALLOWED_PROTOCOLS
-        .iter()
-        .filter(|p| **p != HUB_PROTOCOL)
-        .map(|p| p.to_string())
-        .collect();
+    // 収集が計画できる集合: 旧い規則の一覧そのもの。
+    let plannable: BTreeSet<String> = ALLOWED_PROTOCOLS.iter().map(|p| p.to_string()).collect();
     assert_eq!(
         plannable,
         set(&["modbus-tcp", "slmp", "postgres", "push", "virtual"]),
@@ -62,7 +55,10 @@ async fn the_hub_registry_is_exactly_what_the_hub_collection_can_plan() {
     let mut expected = plannable.clone();
     expected.insert("opcua".to_string());
     assert_eq!(registered, expected);
-    assert!(!registry.contains(HUB_PROTOCOL), "hub は Hub に載せない");
+    assert!(
+        !registry.contains("hub"),
+        "hub は Hub に載せない（#1324 段 5 で種別ごと消えた）"
+    );
 
     // 種類: broker 管理の 3 つ（SLMP・Modbus TCP は Frame、OPC UA は Session）、host が
     // I/O を持つ 3 つが HostProvided。

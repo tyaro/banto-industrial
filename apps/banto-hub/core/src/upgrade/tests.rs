@@ -193,12 +193,9 @@ async fn the_dry_run_passes_reports_notes_and_leaves_no_copy() {
         .iter()
         .map(|row| (row.id, row.errors[0].as_str()))
         .collect();
-    assert!(
-        notes
-            .iter()
-            .any(|(id, text)| *id == 4 && text.contains("hub 接続")),
-        "{notes:?}"
-    );
+    // #1324 段 5: the `hub` row (id 4) is deleted by banto-tags 0028 on the copy -
+    // neither refused nor noted.
+    assert!(notes.iter().all(|(id, _)| *id != 4), "{notes:?}");
     assert!(
         notes
             .iter()

@@ -62,14 +62,6 @@
 //!   接続を待ち直すだけで自分の再試行の間隔を重ねない。理由の文言（`detail`、
 //!   画面には出さない）は broker のもの。
 //!
-//! # Hub 経由の接続の残り（#1324 段 5）
-//!
-//! ChronoGazer は Hub の値を OPC UA で読む（段 4）。Hub の REST・WebSocket から受ける
-//! 経路は消したが、接続の種別 `hub` は `banto-tags` にまだあり（次の PR の migration で
-//! 消す）、DB に `hub` の接続が残っていることがある。その接続は常に
-//! `banto_collect::HubSource::Unavailable` で組み立てるので、`hubSourceUnavailable` で
-//! 配下ごと外れ、ほかの接続はそのまま動く（開始は失敗しない）。
-//!
 //! # 状態の表現 — 「収集対象 0 件」は異常ではない
 //!
 //! [`banto_collect::Collector::start`] は接続 0 件の構成を
@@ -643,8 +635,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use banto_collect::{
     build_config_lenient_with_thresholds, config_exclusions, BrokerSessions, ClientFactory,
     CollectError, CollectEvent, Collector, CollectorOptions, ConfigExclusion, ConnectionStatus,
-    CurrentReading, CurrentValuesHandle, EventSink, ExclusionUnit, HubSource, Quality,
-    RegistrySnapshot,
+    CurrentReading, CurrentValuesHandle, EventSink, ExclusionUnit, Quality, RegistrySnapshot,
 };
 use banto_core::{BantoError, ListParams};
 use banto_tags::{CollectionGroupService, PlcConnectionService, TagService};
@@ -2948,14 +2939,8 @@ impl Lifecycle {
         // `exclusions` に入る）。banto-hub が使う厳格版 `build_config_from`
         // は変えていない。除外の判定はしきい値に依らない
         // （`build_config_lenient_from` と同じ解釈器）。
-        // #1324 段 5: Hub 経由の接続はもう収集しない。DB に残った `hub` の接続は
-        // `hubSourceUnavailable` で配下ごと外れる（モジュール doc「Hub 経由の接続の残り」）。
-        let (mut config, exclusions) = build_config_lenient_with_thresholds(
-            &snapshot,
-            &thresholds,
-            HubSource::Unavailable,
-            &self.ctx.drivers,
-        );
+        let (mut config, exclusions) =
+            build_config_lenient_with_thresholds(&snapshot, &thresholds, &self.ctx.drivers);
         let exclusions = exclusion_views(&exclusions);
 
         // 「収集対象なし」は **`Collector::start` に渡す前に**分岐する。
@@ -4185,102 +4170,6 @@ mod tests {
 
         match settled(svc.start().await.expect("start")) {
             CollectorState::Running { exclusions, .. } => assert_eq!(exclusions, marks),
-            other => panic!("Running を期待したが {other:?}"),
-        }
-        svc.stop().await.expect("stop");
-    }
-
-    /// #1324 段 5: Hub 経由の接続の経路は消した。DB に Hub 経由の接続
-    /// （`protocol: "hub"`）と、その下のグループ・タグが残っていても、収集の開始は
-    /// 失敗しない - Hub 接続は `hubSourceUnavailable` で外れ、グループと
-    /// タグは連鎖で外れ、PLC 直結の側はそのまま `Running`（#414 の
-    /// 「外して残りを動かす」）。`/tags` の印はレジストリの中身だけで判定する
-    /// ので、Hub 接続は印に出ない（実行形態の事情は走っている収集の除外一覧に
-    /// 出る）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hub_connection_is_left_out_where_there_is_no_hub_and_the_plc_side_keeps_running() {
-        let dir = TempDir::new();
-        let (pool, svc) = service(&dir).await;
-        let group_id = seed_enabled_group(&pool).await;
-        seed_named_tag(&pool, group_id, "good", "40001").await;
-
-        let hub = PlcConnectionService::new(pool.clone())
-            .create(PlcConnectionInput {
-                name: "Hub".to_string(),
-                protocol: banto_tags::HUB_PROTOCOL.to_string(),
-                host: String::new(),
-                port: 0,
-                unit_id: 1,
-                enabled: true,
-                simulation: false,
-                word_order: String::new(),
-                cpu_type: None,
-                database: None,
-                username: None,
-                secrets: Default::default(),
-                settings: None,
-            })
-            .await
-            .expect("create hub connection");
-        let hub_group = CollectionGroupService::new(pool.clone())
-            .create(CollectionGroupInput {
-                name: "HubG".to_string(),
-                plc_connection_id: hub.id,
-                period_ms: 1_000,
-                enabled: true,
-                default_writable: false,
-                query_sql: None,
-            })
-            .await
-            .expect("create hub group");
-        let hub_tag = seed_named_tag(&pool, hub_group.id, "remote", "PLC9.G.Temp").await;
-
-        let expected = vec![
-            ExclusionView {
-                unit: ExclusionUnitView::Connection,
-                id: hub.id,
-                key: format!("conn:{}", hub.id),
-                name: "Hub".to_string(),
-                reason: "hubSourceUnavailable",
-                message: "この実行形態では Hub 経由の接続から収集できません".to_string(),
-            },
-            ExclusionView {
-                unit: ExclusionUnitView::Group,
-                id: hub_group.id,
-                key: format!("grp:{}", hub_group.id),
-                name: "HubG".to_string(),
-                reason: "connectionExcluded",
-                message: "所属する接続「Hub」が除外されたため、収集しません".to_string(),
-            },
-            ExclusionView {
-                unit: ExclusionUnitView::Tag,
-                id: hub_tag,
-                key: format!("tag:{hub_tag}"),
-                name: "remote".to_string(),
-                reason: "connectionExcluded",
-                message: "所属する接続「Hub」が除外されたため、収集しません".to_string(),
-            },
-        ];
-        let marks = registry_exclusions(
-            &PlcConnectionService::new(pool.clone()),
-            &CollectionGroupService::new(pool.clone()),
-            &TagService::new(pool.clone()),
-            &crate::test_support::drivers(),
-        )
-        .await
-        .expect("registry_exclusions");
-        assert_eq!(marks, Vec::new(), "印はレジストリの中身だけで判定する");
-
-        match settled(svc.start().await.expect("start")) {
-            CollectorState::Running {
-                groups,
-                tags,
-                exclusions,
-                ..
-            } => {
-                assert_eq!((groups, tags), (1, 1), "PLC 直結の側は動く");
-                assert_eq!(exclusions, expected);
-            }
             other => panic!("Running を期待したが {other:?}"),
         }
         svc.stop().await.expect("stop");

@@ -755,14 +755,13 @@ fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
             continue;
         };
         // 収集がスケーリングを掛ける・値が機器の生の値になるのは、PLC の接続（ブローカー
-        // 管理のドライバ）の PLC タグだけ。push・hub は送り手が工学値を送り、virtual・
+        // 管理のドライバ）の PLC タグだけ。push は送り手が工学値を送り、virtual・
         // postgres は式・SQL の結果（`banto_collect::config` の `ResolvedConnection::Plc`）。
         // シミュレーションの接続も値層の `SimDevice` がワードを返すので整数は整数のまま
         // （`banto_plc::ramp`）で、実機と同じ扱い。
         let on_plc_connection = tag.tag_kind == banto_tags::PLC_TAG_KIND
             && ![
                 banto_tags::PUSH_PROTOCOL,
-                banto_tags::HUB_PROTOCOL,
                 banto_tags::VIRTUAL_PROTOCOL,
                 banto_tags::POSTGRES_PROTOCOL,
             ]

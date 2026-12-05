@@ -330,7 +330,6 @@ pub mod legacy {
     /// | `slmp`       | `host`・`port`・`word_order`・`cpu_type`              |
     /// | `postgres`   | `host`・`port`・`database`・`username`（`password` は下）|
     /// | `virtual`    | `{}`                                                  |
-    /// | `hub`        | `{}`                                                  |
     /// | `push`       | `input.settings` をそのまま（`None`・`null` は `{}`） |
     /// | その他       | `{}`（レジストリが断る）                              |
     ///
@@ -371,7 +370,7 @@ pub mod legacy {
                 map = settings.clone();
             }
         }
-        // `virtual`・`hub`・知らないプロトコルは `{}`。
+        // `virtual`・知らないプロトコルは `{}`。
         map
     }
 
@@ -556,9 +555,8 @@ mod tests {
                 json!({"host": "10.0.0.5", "port": 5000, "database": "appdb", "username": "alice"})
             )
         );
-        // virtual・hub: {}。
+        // virtual: {}。
         assert_eq!(settings_from_flat(&input("virtual")), Map::new());
-        assert_eq!(settings_from_flat(&input("hub")), Map::new());
         // push: 今の settings をそのまま。
         assert_eq!(
             settings_from_flat(&input("push")),
@@ -575,7 +573,7 @@ mod tests {
 
     #[test]
     fn settings_from_flat_never_carries_the_plaintext_password() {
-        for protocol in ["modbus-tcp", "slmp", "postgres", "virtual", "hub", "push"] {
+        for protocol in ["modbus-tcp", "slmp", "postgres", "virtual", "push"] {
             let text = Value::Object(settings_from_flat(&input(protocol))).to_string();
             assert!(!text.contains("secret-plaintext"), "{protocol}: {text}");
             assert!(!text.contains("password"), "{protocol}: {text}");

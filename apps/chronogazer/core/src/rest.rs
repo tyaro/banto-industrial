@@ -4260,7 +4260,8 @@ mod tests {
     /// [`reject_disallowed_connection_protocol`]: chronogazer は
     /// `"virtual"`/`"postgres"` 接続の作成を拒否する（banto-hub 固有の
     /// プロトコル）。人間可読な `field_errors` として返ることを固定する。
-    /// `"hub"`（#383 段階3 で許可していた）も #1324 段 5 で拒否に戻した。
+    /// `"hub"`（#383 段階3 で許可していた。#1324 段 5 で種別ごと消した）も、知らない
+    /// プロトコルと同じく断る。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plc_connection_create_rejects_virtual_and_postgres_protocol_readably() {
         let (router, _admin, editor, _viewer) = router_with_role_tokens().await;

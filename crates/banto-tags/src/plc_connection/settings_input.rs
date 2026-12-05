@@ -9,11 +9,11 @@
 //!   トランザクションの中で秘密の参照を合わせる → [`crate::settings_to_api`] →
 //!   `validate_config`。平らな形の旧い検証 (1) は通らない。項目エラーの名前は
 //!   `settings.<key>`（`settings.unit_id`。平らな形の `unitId` ではない）。
-//! - **ホストの接続**（`postgres`・`push`・`virtual`・`hub`。スキーマは空）: `settings` を
+//! - **ホストの接続**（`postgres`・`push`・`virtual`。スキーマは空）: `settings` を
 //!   今の平らな入力（[`PlcConnectionInput`]）に写して、今の書き込み（専用の検証と
 //!   「省略は保つ」）をそのまま通す。`postgres` は `host`・`port`・`database`・`username`
-//!   だけを受け（型も確かめる）、`push` は `settings` のオブジェクトをそのまま、`virtual`・
-//!   `hub` は空だけを受ける。
+//!   だけを受け（型も確かめる）、`push` は `settings` のオブジェクトをそのまま、`virtual`
+//!   は空だけを受ける。
 //!
 //! **秘密値は `settings` に載らない**: 呼び手（Hub）が秘密のキーを `settings` から外して
 //! 封印し、[`ConnectionSettingsInput::secrets`] に写す（オーナー決定 2026-10-24: 省略 = 保つ、
@@ -29,8 +29,8 @@ use serde_json::{Map, Value};
 use sqlx::SqliteConnection;
 
 use super::{
-    PlcConnection, PlcConnectionInput, PlcConnectionService, ALLOWED_PROTOCOLS, HUB_PROTOCOL,
-    MAX_NAME_LEN, POSTGRES_PROTOCOL, PUSH_PROTOCOL, VIRTUAL_PROTOCOL,
+    PlcConnection, PlcConnectionInput, PlcConnectionService, ALLOWED_PROTOCOLS, MAX_NAME_LEN,
+    POSTGRES_PROTOCOL, PUSH_PROTOCOL, VIRTUAL_PROTOCOL,
 };
 use crate::connection_secret::{SecretChange, SecretChanges};
 use crate::support::{max_length_message, required_message};
@@ -364,9 +364,7 @@ fn host_route(input: ConnectionSettingsInput) -> Result<PlcConnectionInput, Bant
         }
     } else if protocol == PUSH_PROTOCOL {
         flat.settings = Some(Value::Object(input.settings.clone()));
-    } else if (protocol == VIRTUAL_PROTOCOL || protocol == HUB_PROTOCOL)
-        && !input.settings.is_empty()
-    {
+    } else if protocol == VIRTUAL_PROTOCOL && !input.settings.is_empty() {
         errors.push(FieldError {
             field: "settings".to_string(),
             message: format!("{protocol} 接続は設定を持ちません"),

@@ -22,7 +22,7 @@ use std::time::Duration;
 use banto_collect::{
     build_config, build_config_lenient_with_thresholds, ApplyReport, BackoffConfig, BrokerSessions,
     CollectError, Collector, CollectorConfig, CollectorOptions, ConnectionStatus, EventSink,
-    HubSource, Quality, RegistrySnapshot, Thresholds,
+    Quality, RegistrySnapshot, Thresholds,
 };
 use banto_driver_api::DriverRegistry;
 use banto_plc::modbus::simulator::Simulator;
@@ -1201,7 +1201,6 @@ async fn config_with_thresholds(
     let (config, exclusions) = build_config_lenient_with_thresholds(
         &snapshot,
         &std::collections::HashMap::from([(tag_id, limits)]),
-        HubSource::Unavailable,
         drivers(),
     );
     assert!(exclusions.is_empty(), "{exclusions:?}");

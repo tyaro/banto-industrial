@@ -215,30 +215,6 @@ impl PlcConnectionPayload {
     }
 }
 
-/// #383 段階3 P2（2026-10-10 オーナー決定 H1）: banto-tags のレジストリは
-/// `protocol: "hub"`（banto-hub をデータ源とする接続、ChronoGazer が Hub 経由の
-/// タグを記録するための種別）を受け付けるが、**banto-hub 自身はそれを作らない**。
-/// Hub が自分自身を購読することは無く、Hub の収集（`banto_collect::build_config_from`
-/// の厳格版）も `hub` 接続を「未対応」として全体を止める。接続を作る・変える
-/// すべての入口 - REST の作成/更新（[`plc_connections_create`]/
-/// [`plc_connections_update`]）、MCP の `create_connection`/`update_connection`、
-/// 未適用キューの適用（`execute_pending_apply` の `plc_connections.*`）- が
-/// キューへ積む**前に**これを呼び、`protocol` の項目エラーとして拒否する
-/// （キューに積んでから適用時に落ちるのでは、どの変更が悪いかが遅れて分かる）。
-pub(crate) fn reject_hub_connection_protocol(protocol: &str) -> Result<(), BantoError> {
-    if protocol != banto_tags::HUB_PROTOCOL {
-        return Ok(());
-    }
-    Err(BantoError::Validation {
-        field_errors: vec![FieldError {
-            field: "protocol".to_string(),
-            message: "banto-hub では Hub 経由の接続（hub）は作成できません\
-                      （Hub 経由の接続は記録計などの Hub を使う側の設定です）"
-                .to_string(),
-        }],
-    })
-}
-
 /// R2b-6b（設計 §5）: `/api/plc-connections` の読み取りの形
 /// `{ id, name, protocol, enabled, simulation, settings }`。`settings` は保存した JSON の
 /// まま（`push` の既定は `{}`）で、**秘密のキーの値は `{"$secret": "set" | "unreadable"}`**
@@ -402,10 +378,6 @@ pub(super) async fn plc_connections_create(
         "/api/plc-connections",
     )
     .await?;
-    // #383 段階3 P2: キューへ積む前に拒否する（`reject_hub_connection_protocol`）。
-    if let Err(err) = reject_hub_connection_protocol(&input.protocol) {
-        return Err(ApiError(err).into());
-    }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
     if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         // R2b-6b: secret values are sealed before they reach the queue.
@@ -496,10 +468,6 @@ pub(super) async fn plc_connections_update(
         "/api/plc-connections/{id}",
     )
     .await?;
-    // #383 段階3 P2: キューへ積む前に拒否する（`reject_hub_connection_protocol`）。
-    if let Err(err) = reject_hub_connection_protocol(&input.protocol) {
-        return Err(ApiError(err).into());
-    }
     let secret_keys = state.plc_connections.secret_keys(&input.protocol);
     if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         // R2b-6b: secret values are sealed before they reach the queue.
