@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
 use crate::error::TstoreError;
 use crate::meta::GroupMeta;
@@ -34,6 +34,7 @@ pub struct TsReader {
     pool: SqlitePool,
     groups: Vec<GroupMeta>,
     file_id: Option<String>,
+    created_at_ms: i64,
     /// [`TsReader::open_in`] の Managed の握り（[`ReadOnlyFile`]。`pool` と同じ pool を持つ）。
     /// フィールドの順で `pool` より後に捨てる。
     file: Option<ReadOnlyFile>,
@@ -55,6 +56,7 @@ impl TsReader {
             pool,
             groups: file_meta.groups,
             file_id: file_meta.file_id,
+            created_at_ms: file_meta.created_at_ms,
             file: None,
         })
     }
@@ -75,6 +77,7 @@ impl TsReader {
             pool: file.pool().clone(),
             groups: file_meta.groups,
             file_id: file_meta.file_id,
+            created_at_ms: file_meta.created_at_ms,
             file: Some(file),
         })
     }
@@ -94,11 +97,17 @@ impl TsReader {
         self.file_id.as_deref()
     }
 
+    /// ファイルを作ったときの時刻（UTC の epoch ms、`tstore_meta` の `created_at_ms`）。
+    /// 同じ名前で作り直されたファイルのどちらが後かを決めるのに使う（#1306 の完了の印）。
+    pub fn created_at_ms(&self) -> i64 {
+        self.created_at_ms
+    }
+
     /// 行の変更 1 件ごとに 1 以上進む単調な「元の版」を、呼ぶたびに読み直す。
     /// ファイルの中のトリガで進むので、旧版の書き手や外からの書き込みでも進む（PR #1416 のレビュー）。
     /// 鍵の無い古いファイルは `Ok(None)`、数でなければ [`TstoreError::IncompatibleFile`]。
-    /// Parquet の書き出しは生の値と版を同じ読み取りのトランザクションで読む必要があり、
-    /// その口は後の PR（banto-tarchive）で足す。
+    /// 行とは別の読み取りなので、行と揃った版が要るとき（Parquet の書き出し）は
+    /// [`TsReader::begin_snapshot`] の [`TsSnapshot::data_version`] を使う。
     pub async fn data_version(&self) -> Result<Option<i64>, TstoreError> {
         let row = sqlx::query("SELECT value FROM tstore_meta WHERE key = 'data_version'")
             .fetch_optional(&self.pool)
@@ -109,6 +118,57 @@ impl TsReader {
         let value: String = row.get("value");
         value.parse().map(Some).map_err(|_| {
             TstoreError::IncompatibleFile("tstore_meta.data_version が不正です".to_string())
+        })
+    }
+
+    /// 1 つの読み取りのトランザクション（同じ SQLite のスナップショット）で、版と全グループの
+    /// 生の行を読む口を開く（#1306。Parquet の書き出しが印に残す版を、書き出した行と揃える）。
+    ///
+    /// pool から接続を 1 本取り、`BEGIN`（deferred）してから最初の文で `tstore_meta` の
+    /// `file_id`・`data_version` を読む。WAL では最初の読み取りでスナップショットが決まるので、
+    /// 以後の [`TsSnapshot::next_rows`] は同じ接続の上で、開いた後に確定した書き込み（書き手を
+    /// 通さないものも）を見ない。
+    ///
+    /// 開いている間は WAL のチェックポイントがこの読み手より先へ進めない。1 ファイルの
+    /// 書き出し（数秒）の間だけ持ち、終わったら [`TsSnapshot::finish`] で閉じる。drop でも
+    /// 巻き戻して接続を pool へ返す。
+    ///
+    /// 開いた後に同じ名前のファイルが作り直されていて `file_id` が違えば
+    /// [`TstoreError::IncompatibleFile`]（`file_id` の無い古いファイルは比べられない）。
+    pub async fn begin_snapshot(&self) -> Result<TsSnapshot<'_>, TstoreError> {
+        let mut tx = self.pool.begin().await?;
+        // スナップショットを決める最初の文。版と id を同じ文で読む。
+        let rows = sqlx::query(
+            "SELECT key, value FROM tstore_meta WHERE key IN ('file_id', 'data_version')",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut file_id: Option<String> = None;
+        let mut data_version: Option<i64> = None;
+        for row in rows {
+            let key: String = row.get("key");
+            let value: String = row.get("value");
+            match key.as_str() {
+                "file_id" => file_id = Some(value),
+                "data_version" => {
+                    data_version = Some(value.parse().map_err(|_| {
+                        TstoreError::IncompatibleFile(
+                            "tstore_meta.data_version が不正です".to_string(),
+                        )
+                    })?);
+                }
+                _ => {}
+            }
+        }
+        if file_id != self.file_id {
+            return Err(TstoreError::IncompatibleFile(
+                "開いた後にファイルが作り直されました（file_id が違います）".to_string(),
+            ));
+        }
+        Ok(TsSnapshot {
+            reader: self,
+            tx,
+            data_version,
         })
     }
 
@@ -238,6 +298,86 @@ impl TsReader {
             })
             .collect();
         Ok(samples)
+    }
+}
+
+/// [`TsReader::begin_snapshot`] で開いた 1 つの読み取りのトランザクション。
+/// 版と行はどれも同じスナップショットから読む。
+///
+/// 行は [`TsSnapshot::next_rows`] で `ptime` の昇順に少しずつ読む（1 日のファイルは
+/// 300 タグ × 86,400 行になりうるので、グループを丸ごと 1 つの `Vec` にしない）。
+#[derive(Debug)]
+pub struct TsSnapshot<'a> {
+    reader: &'a TsReader,
+    tx: Transaction<'static, Sqlite>,
+    data_version: Option<i64>,
+}
+
+impl TsSnapshot<'_> {
+    /// このスナップショットの元の版。鍵の無い古いファイルは `None`。
+    pub fn data_version(&self) -> Option<i64> {
+        self.data_version
+    }
+
+    /// `group_key` の行を、`after_ptime`（含まない。`None` なら最初から）より後ろから
+    /// `ptime` の昇順に最大 `limit` 行読む。各行の `values` は `GroupMeta::columns` の順。
+    /// 返った最後の行の `ptime_ms` を次の `after_ptime` に渡し、返った行数が `limit` より
+    /// 少なければ終わり。未知のグループは [`TstoreError::UnknownGroup`]。
+    pub async fn next_rows(
+        &mut self,
+        group_key: &str,
+        after_ptime: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Sample>, TstoreError> {
+        let group = self
+            .reader
+            .group(group_key)
+            .ok_or_else(|| TstoreError::UnknownGroup(group_key.to_string()))?;
+
+        let mut column_list = String::from("ptime");
+        for column in &group.columns {
+            column_list.push_str(", ");
+            // GroupMeta 由来の "c1".."cN" のみ（`read_range` と同じ）。
+            column_list.push_str(&column.column_name);
+        }
+        let where_clause = if after_ptime.is_some() {
+            "WHERE ptime > ? "
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT {column_list} FROM {} {where_clause}ORDER BY ptime ASC LIMIT ?",
+            group.table_name
+        );
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        // AssertSqlSafe: `column_list`/`group.table_name` は `read_range` と同じく
+        // `samples_<n>`/`c<i>` 形式の生成済み識別子のみ（GroupMeta から取る）。
+        // バインド値は after_ptime/limit のみ。
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(after) = after_ptime {
+            query = query.bind(after);
+        }
+        let rows = query.bind(limit).fetch_all(&mut *self.tx).await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let ptime_ms: i64 = row.get("ptime");
+                let values = group
+                    .columns
+                    .iter()
+                    .map(|column| row.get::<Option<f64>, _>(column.column_name.as_str()))
+                    .collect();
+                Sample { ptime_ms, values }
+            })
+            .collect())
+    }
+
+    /// 読み取りのトランザクションを閉じ（読むだけなので巻き戻す）、接続を pool へ返す。
+    pub async fn finish(self) -> Result<(), TstoreError> {
+        self.tx.rollback().await?;
+        Ok(())
     }
 }
 
