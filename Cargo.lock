@@ -1151,7 +1151,7 @@ dependencies = [
 [[package]]
 name = "banto-opcua-client"
 version = "0.3.5"
-source = "git+https://github.com/tyaro/banto-opcua?rev=7d1269a9e9e57746712cf2b46f6a1c6fa31669a3#7d1269a9e9e57746712cf2b46f6a1c6fa31669a3"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.3.5#7b231e98d11efa884c748c5a5765f0ac55403d35"
 dependencies = [
  "async-opcua",
  "banto-opcua-core",
@@ -1165,12 +1165,12 @@ dependencies = [
 [[package]]
 name = "banto-opcua-core"
 version = "0.3.5"
-source = "git+https://github.com/tyaro/banto-opcua?rev=7d1269a9e9e57746712cf2b46f6a1c6fa31669a3#7d1269a9e9e57746712cf2b46f6a1c6fa31669a3"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.3.5#7b231e98d11efa884c748c5a5765f0ac55403d35"
 
 [[package]]
 name = "banto-opcua-pki"
 version = "0.3.5"
-source = "git+https://github.com/tyaro/banto-opcua?rev=7d1269a9e9e57746712cf2b46f6a1c6fa31669a3#7d1269a9e9e57746712cf2b46f6a1c6fa31669a3"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.3.5#7b231e98d11efa884c748c5a5765f0ac55403d35"
 dependencies = [
  "async-opcua",
  "banto-opcua-core",
@@ -1180,7 +1180,7 @@ dependencies = [
 [[package]]
 name = "banto-opcua-server"
 version = "0.3.5"
-source = "git+https://github.com/tyaro/banto-opcua?rev=7d1269a9e9e57746712cf2b46f6a1c6fa31669a3#7d1269a9e9e57746712cf2b46f6a1c6fa31669a3"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.3.5#7b231e98d11efa884c748c5a5765f0ac55403d35"
 dependencies = [
  "async-opcua",
  "async-trait",
