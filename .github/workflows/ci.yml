@@ -389,12 +389,21 @@ jobs:
       # (`chronogazer`) has real tests of its own - PR #39 fixed a compile
       # error in relay-wright's src-tauri tests (relay-wright has since been
       # archived, see docs/plan.md) that a prior narrower CI scope had let
-      # through undetected (a stale field reference left behind by T2-3). So
-      # it stays in scope rather than being excluded for build-time reasons:
+      # through undetected (a stale field reference left behind by T2-3).
+      # Exception (#1409, 2026-12-06): while the WASM driver is frozen,
+      # ci-changes.mjs adds --exclude banto-driver-wasm unless run_wasm is true,
+      # so wasmtime is not built.
+      # So it stays in scope rather than being excluded for build-time reasons:
       # this job runs on windows-latest with Swatinem/rust-cache, where the
       # Tauri/WebView2 dependency build time is acceptable.
       - name: clippy
         run: cargo clippy ${{ needs.changes.outputs.rust_args }} --all-targets --timings -- -D warnings
+      # #1409: run_wasm のときは上の clippy が `--features banto-hub-host/wasm-test-fixtures` で
+      # 走るので、配布物と同じ feature なしの banto-hub（`wasm_plugins_disabled.rs` を含む）を
+      # Windows でもう一度確かめる。run_wasm でないときは上の clippy が feature なしで見ている。
+      - name: clippy (feature なしの banto-hub、run_wasm のとき)
+        if: needs.changes.outputs.run_wasm == 'true'
+        run: cargo clippy -p banto-hub-host --bins -- -D warnings
       # crate ごとのビルド時間（clippy の check ビルド）。`--timings` は追加のビルドを
       # しない（ビルドの二重化なし）。失敗しても残す。
       - name: Upload cargo timings

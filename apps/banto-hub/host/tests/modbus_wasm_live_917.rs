@@ -13,7 +13,8 @@
 //! When a read back disagrees the case stops without retry or restoration.
 //!
 //! Run one case at a time:
-//! `cargo test -p banto-hub-host --test modbus_wasm_live_917 b2 -- --ignored --nocapture --test-threads=1`
+//! `cargo test -p banto-hub-host --features wasm-test-fixtures --test modbus_wasm_live_917 b2 -- --ignored --nocapture --test-threads=1`
+//! feature を付けないと試験が 0 件で成功に見える（#1409）。走らせる前に同じコマンドの `--` の後ろを `--ignored --list` にして、対象の試験が並ぶことを確かめる。
 
 #![cfg(feature = "wasm-test-fixtures")]
 

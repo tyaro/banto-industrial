@@ -88,7 +88,7 @@ cargo +1.98.1 test -p banto-hub-host --test t12_connection_test --locked wasm_li
 #   hub_modbus_c1_holding_string_write_readback_restore
 ```
 
-opt-in 無しの確認: `BANTO_WASM_LIVE_917` を消して同じコマンドを走らせると、どのケースも `require_opt_in` の assert で止まり、ソケットを開かない。opt-in 無しで走る検査（`WireGate`・宛先の検査・opt-in の検査）は `cargo test -p banto-hub-host --test slmp_wasm_live_917` などで通る。
+opt-in 無しの確認: `BANTO_WASM_LIVE_917` を消して同じコマンドを走らせると、どのケースも `require_opt_in` の assert で止まり、ソケットを開かない。opt-in 無しで走る検査（`WireGate`・宛先の検査・opt-in の検査）は `cargo test -p banto-hub-host --features wasm-test-fixtures --test slmp_wasm_live_917` などで通る。feature を付けないと試験が 0 件で成功に見えるので（#1409）、走らせる前に同じコマンドの `--` の後ろを `--ignored --list` にして、対象の試験が並ぶことを確かめる。
 
 ## 結果（2026-10-29 UTC 09:36〜09:55）
 

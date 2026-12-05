@@ -13,7 +13,8 @@
 //! automatic restoration. API key plaintext is never printed.
 //!
 //! Run one case at a time:
-//! `cargo test -p banto-hub-host --test t12_connection_test wasm_live_917_test::hub_r_write -- --ignored --nocapture --test-threads=1`
+//! `cargo test -p banto-hub-host --features wasm-test-fixtures --test t12_connection_test wasm_live_917_test::hub_r_write -- --ignored --nocapture --test-threads=1`
+//! feature を付けないと試験が 0 件で成功に見える（#1409）。走らせる前に同じコマンドの `--` の後ろを `--ignored --list` にして、対象の試験が並ぶことを確かめる。
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
