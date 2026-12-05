@@ -69,8 +69,8 @@ importers:
         specifier: github:tyaro/banto#v11.4.0&path:packages/ui
         version: https://codeload.github.com/tyaro/banto/tar.gz/20051314c2d68cc9f26033674019635f498edbf5#path:packages/ui
       '@tauri-apps/api':
-        specifier: ^2.12.5
-        version: 2.12.5
+        specifier: ^2.13.0
+        version: 2.13.0
     devDependencies:
       '@sveltejs/adapter-static':
         specifier: ^4.0.1
@@ -136,8 +136,8 @@ importers:
         specifier: github:tyaro/banto#v11.4.0&path:packages/ui
         version: https://codeload.github.com/tyaro/banto/tar.gz/20051314c2d68cc9f26033674019635f498edbf5#path:packages/ui
       '@tauri-apps/api':
-        specifier: ^2.12.5
-        version: 2.12.5
+        specifier: ^2.13.0
+        version: 2.13.0
     devDependencies:
       '@sveltejs/adapter-static':
         specifier: ^4.0.1
@@ -602,8 +602,8 @@ packages:
     peerDependencies:
       vite: ^5.2.0 || ^6 || ^7 || ^8
 
-  '@tauri-apps/api@2.12.5':
-    resolution: {integrity: sha512-G9QIMt5fzED+aS4QhVK3w1HWLKpLIwH/MnpCr9z1ugGEHnS2ORmqrLkc0uALOjRK4qXJy+4Yiw8LDl/KicC1Hg==}
+  '@tauri-apps/api@2.13.0':
+    resolution: {integrity: sha512-O0uLpOZcFxbHMtkSv8sE6WNTuoUu4pOHtKQn0R6GPAFNJaOgaFa+LrR3emw1jRWA9ebVC8PZUS3Q2p881yFNrA==}
 
   '@tauri-apps/cli-darwin-arm64@2.12.6':
     resolution: {integrity: sha512-Uokwk1hFfJoG54+kD8iU0St33jAIkNvojnjEfBZ6UbL5rnM10AiFwUS/2DHTJ9R4/Kba4U44v7djfMuWFTQgeg==}
@@ -1806,7 +1806,7 @@ snapshots:
       tailwindcss: 4.3.5
       vite: 8.3.8(jiti@2.7.0)
 
-  '@tauri-apps/api@2.12.5': {}
+  '@tauri-apps/api@2.13.0': {}
 
   '@tauri-apps/cli-darwin-arm64@2.12.6':
     optional: true
