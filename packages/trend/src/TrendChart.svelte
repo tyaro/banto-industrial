@@ -27,6 +27,8 @@
     全高（帯の下の層）、penId 付きは bit の帯の中かアナログの域の上端の列（線の後）。印は縦の破線と上端の名前。
   - 凡例は `onPenSelect` を渡すとペンを選ぶボタンになる（押した印は `selectedPenId`、
     利用側の印は `legendBadge`）。どのペンを選ぶと何が変わるかは利用側が決める。
+  - 時刻の軸の罫線の刻みは `timeStepMs`（null は自動）で固定でき、実際に使った刻みは `onTimeGrid` で
+    返す（`core/timeTicks.ts` の `timeGrid`。ラベルは刻みの倍数に間引き、使えない指定は自動に戻す）。
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
@@ -79,7 +81,7 @@
 	} from './core/pens';
 	import type { TrendPen, YDomain } from './core/pens';
 	import { isValidRange, panRange, zoomRange, type TimeRange } from './core/range';
-	import { timeTicks } from './core/timeTicks';
+	import { timeGrid, type TimeGridFallback } from './core/timeTicks';
 
 	interface Props {
 		range: TimeRange;
@@ -113,6 +115,19 @@
 		legendLabel?: string;
 		/** 凡例の項目の末尾に足す、利用側の印。 */
 		legendBadge?: Snippet<[TrendPen]>;
+		/**
+		 * 時刻の軸の罫線の刻み（ms）。null は自動。`TIME_TICK_STEPS_MS` の値だけ受け、細かすぎて
+		 * 罫線が `MIN_GRID_PX` 未満で並ぶとき・候補に無い値は自動に戻す。ラベルは `minLabelPx`（80）
+		 * 未満にならないよう、刻みの倍数に間引く。
+		 */
+		timeStepMs?: number | null;
+		/** 実際に使った刻みを知らせる。値が変わったときだけ呼ぶ（範囲・幅が無いときは呼ばない）。 */
+		onTimeGrid?: (grid: {
+			stepMs: number;
+			labelStepMs: number;
+			requestedStepMs: number | null;
+			fallback: TimeGridFallback | null;
+		}) => void;
 	}
 
 	let {
@@ -132,7 +147,9 @@
 		onPenSelect,
 		selectedPenId = null,
 		legendLabel = '凡例',
-		legendBadge
+		legendBadge,
+		timeStepMs = null,
+		onTimeGrid
 	}: Props = $props();
 
 	const uid = $props.id();
@@ -273,7 +290,25 @@
 				})
 			: []
 	);
-	const xTicks = $derived(valid ? timeTicks(range, plotWidth) : []);
+	const xGrid = $derived(valid ? timeGrid(range, plotWidth, { stepMs: timeStepMs }) : null);
+
+	let lastGridKey = '';
+	$effect(() => {
+		const g = xGrid;
+		if (!g) {
+			lastGridKey = '';
+			return;
+		}
+		const key = `${g.stepMs}|${g.labelStepMs}|${g.requestedStepMs}|${g.fallback}`;
+		if (key === lastGridKey) return;
+		lastGridKey = key;
+		onTimeGrid?.({
+			stepMs: g.stepMs,
+			labelStepMs: g.labelStepMs,
+			requestedStepMs: g.requestedStepMs,
+			fallback: g.fallback
+		});
+	});
 	const yTickCount = $derived(Math.max(2, Math.floor(analogHeight / 40)));
 
 	function axisTicks(index: number | null): { v: number; y: number }[] {
@@ -536,14 +571,10 @@
 				{#each gridTicks as t (t.v)}
 					<line class="bi-trend__grid" x1="0" x2={plotWidth} y1={t.y} y2={t.y} />
 				{/each}
-				{#each xTicks as t (t.tMs)}
-					<line
-						class="bi-trend__grid"
-						x1={xScale(t.tMs)}
-						x2={xScale(t.tMs)}
-						y1="0"
-						y2={plotHeight}
-					/>
+				{#each xGrid?.lines ?? [] as tMs (tMs)}
+					<line class="bi-trend__grid" x1={xScale(tMs)} x2={xScale(tMs)} y1="0" y2={plotHeight} />
+				{/each}
+				{#each xGrid?.ticks ?? [] as t (t.tMs)}
 					<text class="bi-trend__tick" x={xScale(t.tMs)} y={plotHeight + 16} text-anchor="middle">
 						{t.label}
 					</text>

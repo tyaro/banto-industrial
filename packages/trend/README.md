@@ -65,15 +65,17 @@
 
 ## 帯と凡例の選択（任意の props）
 
-| props           | 型                                                  | 動き                                                                                                                                                                                                                              |
-| --------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bands`         | `{ penId, items: { from, to, colorVar, label }[] }` | `penId` のペンの縦軸で、横の帯を線の下に描く。`from`・`to` が `null` の側は縦軸の端まで（しきい値の帯など）                                                                                                                       |
-| `timeBands`     | `{ fromMs, toMs, colorVar, label, penId? }[]`       | 時刻の区間の帯。`[fromMs, toMs)` を表示範囲で切り、1px 未満は 1px に広げる。`penId` 無しは描画域の全高、bit のペンなら帯の中、アナログのペンなら上端の高さ 4px の列（ペンの並びの順）。ペンの組に無い `penId` は出さない          |
-| `timeMarks`     | `{ tMs, label, penId?, colorVar? }[]`               | 時刻の印。縦の破線（色は `colorVar` → ペンの色 → 控えめな文字色）。名前は前の名前から 48px 未満なら省く（線と `<title>` は残す）。右端から 48px 以内の印は名前を左に寄せる。同じ時刻の印は 1 本にまとめる（名前は「・」でつなぐ） |
-| `onPenSelect`   | `(penId) => void`                                   | 渡すと凡例の各項目がボタンになる（押した結果は利用側が決める）                                                                                                                                                                    |
-| `selectedPenId` | `string \| null`                                    | 凡例で押した印（`aria-pressed`）を付けるペン                                                                                                                                                                                      |
-| `legendLabel`   | `string`                                            | 凡例の一覧の名前（aria-label）                                                                                                                                                                                                    |
-| `legendBadge`   | `Snippet<[TrendPen]>`                               | 凡例の項目の末尾に足す利用側の印                                                                                                                                                                                                  |
+| props           | 型                                                             | 動き                                                                                                                                                                                                                              |
+| --------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bands`         | `{ penId, items: { from, to, colorVar, label }[] }`            | `penId` のペンの縦軸で、横の帯を線の下に描く。`from`・`to` が `null` の側は縦軸の端まで（しきい値の帯など）                                                                                                                       |
+| `timeBands`     | `{ fromMs, toMs, colorVar, label, penId? }[]`                  | 時刻の区間の帯。`[fromMs, toMs)` を表示範囲で切り、1px 未満は 1px に広げる。`penId` 無しは描画域の全高、bit のペンなら帯の中、アナログのペンなら上端の高さ 4px の列（ペンの並びの順）。ペンの組に無い `penId` は出さない          |
+| `timeMarks`     | `{ tMs, label, penId?, colorVar? }[]`                          | 時刻の印。縦の破線（色は `colorVar` → ペンの色 → 控えめな文字色）。名前は前の名前から 48px 未満なら省く（線と `<title>` は残す）。右端から 48px 以内の印は名前を左に寄せる。同じ時刻の印は 1 本にまとめる（名前は「・」でつなぐ） |
+| `onPenSelect`   | `(penId) => void`                                              | 渡すと凡例の各項目がボタンになる（押した結果は利用側が決める）                                                                                                                                                                    |
+| `selectedPenId` | `string \| null`                                               | 凡例で押した印（`aria-pressed`）を付けるペン                                                                                                                                                                                      |
+| `legendLabel`   | `string`                                                       | 凡例の一覧の名前（aria-label）                                                                                                                                                                                                    |
+| `legendBadge`   | `Snippet<[TrendPen]>`                                          | 凡例の項目の末尾に足す利用側の印                                                                                                                                                                                                  |
+| `timeStepMs`    | `number \| null`                                               | 時刻の軸の罫線の刻み（ms）。null は自動。`TIME_TICK_STEPS_MS` の値だけ受け、候補に無い値・罫線が 4px（`MIN_GRID_PX`）未満で並ぶ値は自動に戻す。ラベルは 80px 未満にならないよう、刻みの倍数に間引く                               |
+| `onTimeGrid`    | `({ stepMs, labelStepMs, requestedStepMs, fallback }) => void` | 実際に使った刻みを知らせる（値が変わったときだけ）。`fallback` は `'unsupported-step'`・`'too-dense'`・null                                                                                                                       |
 
 帯の型は汎用の形で、利用側の型（ChronoGazer のしきい値など）は利用側で変換して渡す。管理線（設計書 §10 の 7）に置き換えるときに見直す。
 
@@ -114,3 +116,7 @@
 pnpm --filter @banto-industrial/trend test   # vitest（TZ=Asia/Tokyo に固定）
 pnpm --filter @banto-industrial/trend check  # svelte-check
 ```
+
+## 時刻の軸の罫線の刻み
+
+`timeGrid(range, plotWidthPx, { minLabelPx?, stepMs? })`（`core/timeTicks.ts`）は、罫線（`lines`）とラベル付きの目盛り（`ticks`、`lines` の部分集合）を返す。`stepMs` を省く・null なら自動で、`timeTicks` と同じ結果。`timeTicks`・`pickTimeStep`・`TIME_TICK_STEPS_MS`・`MIN_GRID_PX` も公開している。
