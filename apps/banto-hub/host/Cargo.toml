@@ -12,6 +12,13 @@ default = []
 # `assets.rs` にあり、ここは転送するだけ（R1-7a で bin と一緒にこの package へ
 # 移した入口。`cargo build -p banto-hub-host --bin banto-hub --features embed-ui`）。
 embed-ui = ["banto-hub-core/embed-ui"]
+# #1409: WASM ドライバ（wasmtime）。既定で無効（製品はまだ WASM ドライバを読み込まず、
+# `TRUSTED_PUBLIC_KEYS` も空）。有効にすると `BANTO_WASM_PLUGIN` の署名つきプラグインの
+# 読み込み口（`wasm_plugins.rs`）が入る。
+wasm = ["dep:banto-driver-wasm", "banto-drivers/wasm"]
+# WASM の試験（`tests/t12_*`・`tests/*wasm*.rs`）が使うフィクスチャ。配布物に入れないため
+# `wasm` と分ける。CI の `run_wasm` のときだけ付ける（.github/scripts/ci-changes.mjs）。
+wasm-test-fixtures = ["wasm", "banto-driver-wasm/controlled-write-fixture", "banto-driver-wasm/controlled-live-write-fixture"]
 
 [dependencies]
 banto-hub-core = { path = "../core" }
@@ -21,7 +28,7 @@ banto-hub-core = { path = "../core" }
 # 持っていた（2026-10-20 オーナー決定）。R1-7a でこの package へ移し、core は dev のみ。
 banto-drivers = { path = "../../../crates/banto-drivers" }
 banto-driver-api = { path = "../../../crates/banto-driver-api", version = "0.3.0" }
-banto-driver-wasm = { path = "../../../crates/banto-driver-wasm" }
+banto-driver-wasm = { path = "../../../crates/banto-driver-wasm", optional = true }
 ring = "0.17"
 semver = "1"
 # `bin/banto_hub/win_service.rs`（Windows 専用）が profile のルートの締める・緩める・
@@ -71,7 +78,6 @@ windows-sys = { version = "0.61", features = [
 # `tests/common/mod.rs` は core の `tests/common/mod.rs` を `#[path]` で読み、
 # `hub_drivers()`（`builtin()`）だけを足す。
 [dev-dependencies]
-banto-driver-wasm = { path = "../../../crates/banto-driver-wasm", features = ["controlled-write-fixture", "controlled-live-write-fixture"] }
 sha2 = { workspace = true }
 tempfile = "3"
 # H2: `tests/t12_slmp_wasm_clock` が時計合わせに渡す現地時刻を差し替える（core と

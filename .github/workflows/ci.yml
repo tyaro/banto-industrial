@@ -495,6 +495,8 @@ jobs:
   #   ビルドし直していた（t12_connection_test で約 7 分、--bin banto-hub で約 3.7 分）。
   #   `#[ignore]` のテストも archive のバイナリには入っている。ci-changes.mjs は
   #   run_wasm のとき rust_args に banto-driver-wasm も足すので、両パッケージが入る。
+  #   さらに `--features banto-hub-host/wasm-test-fixtures` も足す（#1409。WASM ドライバは
+  #   既定で無効の feature なので、run_wasm のときだけ archive に WASM の試験が入る）。
   # - rust-cache は使わない: ここでビルドするのは RUNNER_TEMP に clone したゲストと
   #   fixture（いずれも別 workspace で、rust-cache の対象の target の外）だけで、
   #   workspace のキャッシュを戻しても使わない（archive の展開で target を上書きする）。
@@ -1306,7 +1308,7 @@ jobs:
       # ジョブは windows-latest なので、ここで走らせないと一度もコンパイル・実行されない。
       # Rust の対象（`rust_args`）にこの crate が入るとき（workspace 全体を含む）だけ。
       - name: clippy + test (banto-instance-lock、非 Windows の実装)
-        if: needs.changes.outputs.rust_args == '--workspace' || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-instance-lock ')
+        if: startsWith(needs.changes.outputs.rust_args, '--workspace') || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-instance-lock ')
         run: |
           cargo clippy -p banto-instance-lock --all-targets -- -D warnings
           cargo test -p banto-instance-lock
@@ -1316,7 +1318,7 @@ jobs:
       # dev-dependency の `banto-service-elev` は Windows 専用の依存を `cfg(windows)` に
       # 閉じていて、Linux でもビルドできる（上の `chronogazer-elev` の clippy が既に通している）。
       - name: clippy + test (banto-safe-root、非 Windows の実装)
-        if: needs.changes.outputs.rust_args == '--workspace' || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-safe-root ')
+        if: startsWith(needs.changes.outputs.rust_args, '--workspace') || contains(format(' {0} ', needs.changes.outputs.rust_args), ' -p banto-safe-root ')
         run: |
           cargo clippy -p banto-safe-root --all-targets -- -D warnings
           cargo test -p banto-safe-root

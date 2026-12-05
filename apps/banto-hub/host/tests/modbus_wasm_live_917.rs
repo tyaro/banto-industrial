@@ -15,6 +15,8 @@
 //! Run one case at a time:
 //! `cargo test -p banto-hub-host --test modbus_wasm_live_917 b2 -- --ignored --nocapture --test-threads=1`
 
+#![cfg(feature = "wasm-test-fixtures")]
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

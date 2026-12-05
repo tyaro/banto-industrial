@@ -15,6 +15,8 @@
 //! Run one case at a time (one TCP connection per PLC port):
 //! `cargo test -p banto-hub-host --test slmp_wasm_live_917 r_s1 -- --ignored --nocapture --test-threads=1`
 
+#![cfg(feature = "wasm-test-fixtures")]
+
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

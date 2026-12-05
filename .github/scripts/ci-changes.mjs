@@ -462,6 +462,9 @@ function resolveCrates(areas, matches, graph) {
 	return { changed: [...changed].sort(), affected: [...affected].sort(), fallback };
 }
 
+/** #1409: run_wasm のとき rust_args の末尾に足す feature（host の `wasm-test-fixtures`）。 */
+const WASM_FEATURES_ARG = '--features banto-hub-host/wasm-test-fixtures';
+
 /**
  * 領域フラグと、共有 crate の変更が届くパッケージから、各ジョブを走らせるか・
  * Rust の対象を決める。
@@ -512,14 +515,20 @@ export function derive(a, crateAffected = []) {
 		run_frontend_chronogazer:
 			full || a.frontend_all || a.chronogazer || a.frontend_chronogazer || a.frontend_packages,
 		run_rust: runRust,
+		// #1409: WASM ドライバ（wasmtime）は既定で無効の feature。run_wasm のときだけ、
+		// WASM の試験（フィクスチャつき）を archive・clippy・doctest に入れるため末尾に足す。
+		// 偽のときは足さない（wasmtime をビルドしない）。
 		rust_args: !runRust
 			? ''
-			: rustWorkspace
-				? '--workspace'
-				: [...argPackages]
-						.sort()
-						.map((p) => `-p ${p}`)
-						.join(' '),
+			: [
+					rustWorkspace
+						? '--workspace'
+						: [...argPackages]
+								.sort()
+								.map((p) => `-p ${p}`)
+								.join(' '),
+					...(runWasm ? [WASM_FEATURES_ARG] : [])
+				].join(' '),
 		run_wasm: runWasm,
 		run_driver_api: rustWorkspace || hits('run_driver_api'),
 		run_rust_db_source: rustWorkspace || a.hub || a.hub_sink || hits('run_rust_db_source'),

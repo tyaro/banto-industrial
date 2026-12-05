@@ -25,6 +25,9 @@
 //! 9. R2b-6b: `GET /api/drivers`(機器のドライバだけがレジストリの順に載る・JSON の形・
 //!    未認証は 401・viewer は読める)
 
+// #1409: WASM の試験（feature `wasm-test-fixtures`）だけが使う補助は、feature なしでは未使用になる。
+#![cfg_attr(not(feature = "wasm-test-fixtures"), allow(dead_code, unused_imports))]
+
 use banto_hub_core::db::Db;
 use banto_hub_core::rest::user_session_lookup;
 use banto_server::SessionValidation;
@@ -37,8 +40,8 @@ use axum::Router;
 use banto_collect::{BackoffConfig, CollectorOptions};
 use banto_driver_api::{
     AddressError, Capabilities, DriverAddress, DriverBase, DriverDescriptor, DriverEntry, DriverId,
-    FatalError, FieldError, FieldKind, FrameConnection, FrameDriver, SettingField, Settings,
-    SettingsSchema, TagKind,
+    DriverRegistry, FatalError, FieldError, FieldKind, FrameConnection, FrameDriver, SettingField,
+    Settings, SettingsSchema, TagKind,
 };
 use banto_hub_core::api_keys::ApiKeysService;
 use banto_hub_core::audit::AuditLogService;
@@ -284,6 +287,7 @@ async fn test_app_with_secret_driver(label: &str, with_secret_driver: bool) -> T
     test_app_with_drivers(label, with_secret_driver, None).await
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 async fn test_app_with_wasm(label: &str, component: &[u8]) -> TestApp {
     test_app_with_manifest(
         label,
@@ -293,6 +297,7 @@ async fn test_app_with_wasm(label: &str, component: &[u8]) -> TestApp {
     .await
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 async fn test_app_with_manifest(label: &str, manifest: &[u8], component: &[u8]) -> TestApp {
     test_app_with_drivers(
         label,
@@ -305,6 +310,7 @@ async fn test_app_with_manifest(label: &str, manifest: &[u8], component: &[u8]) 
     .await
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 async fn test_app_with_controlled_write_manifest(
     label: &str,
     manifest: &[u8],
@@ -321,6 +327,7 @@ async fn test_app_with_controlled_write_manifest(
     .await
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 async fn test_app_with_controlled_q_write_manifest(
     label: &str,
     manifest: &[u8],
@@ -337,6 +344,7 @@ async fn test_app_with_controlled_q_write_manifest(
     .await
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 async fn test_app_with_operational_write_manifest(
     label: &str,
     manifest: &[u8],
@@ -356,6 +364,7 @@ async fn test_app_with_operational_write_manifest(
 /// [test_app_with_operational_write_manifest] と同じ WASM の登録で、ルーターを
 /// 本番構成（`api_router_with_controller`）にして収集コントローラーを返す。
 /// 全シミュレーション運転（#695）の試験用。
+#[cfg(feature = "wasm-test-fixtures")]
 async fn test_app_with_sim_controller(label: &str, manifest: &[u8], component: &[u8]) -> TestApp {
     test_app_with_drivers_and_options(
         label,
@@ -369,6 +378,7 @@ async fn test_app_with_sim_controller(label: &str, manifest: &[u8], component: &
     .await
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 async fn test_app_with_controlled_r_test_manifest(
     label: &str,
     manifest: &[u8],
@@ -389,6 +399,7 @@ async fn test_app_with_controlled_r_test_manifest(
     .await
 }
 
+#[cfg_attr(not(feature = "wasm-test-fixtures"), allow(dead_code))]
 enum WasmFixture<'a> {
     ReadOnly {
         manifest: &'a [u8],
@@ -415,6 +426,62 @@ enum WasmFixture<'a> {
         manifest: &'a [u8],
         component: &'a [u8],
     },
+}
+
+#[cfg(feature = "wasm-test-fixtures")]
+fn register_wasm_fixture(registry: &mut DriverRegistry, wasm_component: WasmFixture<'_>) {
+    match wasm_component {
+        WasmFixture::ReadOnly {
+            manifest,
+            component,
+        } => {
+            banto_drivers::register_wasm(registry, manifest, component)
+                .expect("register WASM frame driver");
+        }
+        WasmFixture::ControlledWrite {
+            manifest,
+            component,
+        } => {
+            let driver =
+                banto_driver_wasm::WasmDriver::load_controlled_write_fixture(manifest, component)
+                    .expect("load controlled WASM write fixture");
+            registry.register(DriverEntry::frame(driver)).unwrap();
+        }
+        WasmFixture::ControlledQWrite {
+            manifest,
+            component,
+        } => {
+            let driver =
+                banto_driver_wasm::WasmDriver::load_controlled_q_test_fixture(manifest, component)
+                    .expect("load isolated Q25PRH loopback write fixture");
+            registry.register(DriverEntry::frame(driver)).unwrap();
+        }
+        WasmFixture::OperationalWrite {
+            manifest,
+            component,
+        }
+        | WasmFixture::OperationalWriteSimController {
+            manifest,
+            component,
+        } => {
+            banto_drivers::register_wasm_operational_write(registry, manifest, component)
+                .expect("load isolated operational write guest");
+        }
+        WasmFixture::ControlledRTest {
+            manifest,
+            component,
+        } => {
+            let driver =
+                banto_driver_wasm::WasmDriver::load_controlled_r_test_fixture(manifest, component)
+                    .expect("load the isolated R test WASM write fixture");
+            registry.register(DriverEntry::frame(driver)).unwrap();
+        }
+    }
+}
+
+#[cfg(not(feature = "wasm-test-fixtures"))]
+fn register_wasm_fixture(_registry: &mut DriverRegistry, _wasm_component: WasmFixture<'_>) {
+    unreachable!("WASM fixtures need --features wasm-test-fixtures");
 }
 
 async fn test_app_with_drivers(
@@ -479,57 +546,7 @@ async fn test_app_with_drivers_and_options(
 
     let mut drivers = common::hub_drivers();
     if let Some(wasm_component) = wasm_component {
-        let registry = Arc::get_mut(&mut drivers.registry).unwrap();
-        match wasm_component {
-            WasmFixture::ReadOnly {
-                manifest,
-                component,
-            } => {
-                banto_drivers::register_wasm(registry, manifest, component)
-                    .expect("register WASM frame driver");
-            }
-            WasmFixture::ControlledWrite {
-                manifest,
-                component,
-            } => {
-                let driver = banto_driver_wasm::WasmDriver::load_controlled_write_fixture(
-                    manifest, component,
-                )
-                .expect("load controlled WASM write fixture");
-                registry.register(DriverEntry::frame(driver)).unwrap();
-            }
-            WasmFixture::ControlledQWrite {
-                manifest,
-                component,
-            } => {
-                let driver = banto_driver_wasm::WasmDriver::load_controlled_q_test_fixture(
-                    manifest, component,
-                )
-                .expect("load isolated Q25PRH loopback write fixture");
-                registry.register(DriverEntry::frame(driver)).unwrap();
-            }
-            WasmFixture::OperationalWrite {
-                manifest,
-                component,
-            }
-            | WasmFixture::OperationalWriteSimController {
-                manifest,
-                component,
-            } => {
-                banto_drivers::register_wasm_operational_write(registry, manifest, component)
-                    .expect("load isolated operational write guest");
-            }
-            WasmFixture::ControlledRTest {
-                manifest,
-                component,
-            } => {
-                let driver = banto_driver_wasm::WasmDriver::load_controlled_r_test_fixture(
-                    manifest, component,
-                )
-                .expect("load the isolated R test WASM write fixture");
-                registry.register(DriverEntry::frame(driver)).unwrap();
-            }
-        }
+        register_wasm_fixture(Arc::get_mut(&mut drivers.registry).unwrap(), wasm_component);
     }
     let secret_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
     if with_secret_driver {
@@ -1254,6 +1271,7 @@ async fn modbus_test_reuses_existing_broker_session_without_dialing_a_second_soc
 /// it. This runs the ordinary REST connection test through the broker's
 /// FrameSession and controlled local Modbus TCP, without a second socket for
 /// an active connection.
+#[cfg(feature = "wasm-test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_COMPONENT_WASM to a built canonical component"]
 async fn wasm_fc3_connection_test_direct_reuse_and_changed_settings() {
@@ -1414,6 +1432,7 @@ async fn wasm_fc3_connection_test_direct_reuse_and_changed_settings() {
 /// The stage-2 guest must pass through saved tag validation, collection, and
 /// REST using the same numeric projection as native drivers. The component is
 /// supplied explicitly; this test never registers a startup plugin.
+#[cfg(feature = "wasm-test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_STAGE2_MODBUS_WASM and BANTO_STAGE2_MODBUS_MANIFEST"]
 async fn wasm_fc3_eight_numeric_kinds_collect_and_serve_rest() {
@@ -1422,6 +1441,7 @@ async fn wasm_fc3_eight_numeric_kinds_collect_and_serve_rest() {
     modbus_numeric_hub_case(&manifest, &component, false).await;
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_LOCAL_FC4_WASM and BANTO_LOCAL_FC4_MANIFEST"]
 async fn wasm_fc4_eight_numeric_kinds_collect_and_serve_rest() {
@@ -1430,6 +1450,7 @@ async fn wasm_fc4_eight_numeric_kinds_collect_and_serve_rest() {
     modbus_numeric_hub_case(&manifest, &component, true).await;
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 async fn modbus_numeric_hub_case(manifest: &[u8], component: &[u8], input_register: bool) {
     let app = test_app_with_manifest("t12-wasm-numeric", manifest, component).await;
     let sim = ModbusSimulator::start().await;
@@ -2246,33 +2267,43 @@ async fn drivers_list_needs_a_session_and_a_viewer_may_read_it() {
     assert_eq!(body.as_array().map(Vec::len), Some(3), "{body:?}");
 }
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_device_address/mod.rs"]
 mod device_address_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_modbus_wasm_join/mod.rs"]
 mod modbus_wasm_join_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_wasm_all_simulation/mod.rs"]
 mod wasm_all_simulation_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_slmp_wasm/mod.rs"]
 mod slmp_wasm_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_slmp_wasm_write/mod.rs"]
 mod slmp_wasm_write_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_slmp_wasm_q_write/mod.rs"]
 mod slmp_wasm_q_write_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_slmp_wasm_operational_write/mod.rs"]
 mod slmp_wasm_operational_write_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_slmp_wasm_clock/mod.rs"]
 mod slmp_wasm_clock_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_slmp_wasm_hub_live/mod.rs"]
 mod slmp_wasm_hub_live_test;
 
+#[cfg(feature = "wasm-test-fixtures")]
 #[path = "t12_wasm_live_917/mod.rs"]
 mod wasm_live_917_test;
 

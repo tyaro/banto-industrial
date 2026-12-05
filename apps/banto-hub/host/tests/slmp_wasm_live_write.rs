@@ -1,6 +1,8 @@
 //! Explicitly ignored WASM write check for one R test PLC endpoint.
 //! No production registration or ordinary test command can run the live case.
 
+#![cfg(feature = "wasm-test-fixtures")]
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

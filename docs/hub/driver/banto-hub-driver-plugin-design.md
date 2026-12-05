@@ -357,6 +357,8 @@ LocalSystem のサービスが利用者由来のファイルを展開する経�
 
 P1 の先行範囲として、`banto-hub` ホストの起動時に `BANTO_WASM_PLUGIN=<id>@<version>` が明示された場合だけ `%ProgramData%\BantoHub\plugins\<id>\<version>\` を読む。未指定なら何も走査しない。指定ディレクトリは管理者とサービスだけが書き込める状態で事前配置する想定で、この実装は配置・ACL 変更・アップロードを行わない。信頼できる自社の公開検証鍵はまだ未設定であり、実運用での登録はその出所と配布方法の確認まで拒否する。隔離テストだけが一時鍵を注入する。
 
+**ビルドの feature `wasm` が要る（既定で無効、#1409）**: feature なしの `banto-hub`（配布版を含む）は WASM ドライバ（wasmtime）を含まず、`BANTO_WASM_PLUGIN` / `BANTO_WASM_WRITE_PLUGIN` が設定されていると「この版は対応していない」と記録して何も登録しない。有効にするビルドは `cargo build -p banto-hub-host --bin banto-hub --features wasm`。
+
 この限定形式ではディレクトリ内を `manifest.json`・`component.wasm`・`signature.ed25519` の 3 ファイルに固定する。署名ファイルは生の Ed25519 署名 64 バイト。署名対象は `SHA-256("banto-hub-wasm-directory-v1\0" || entry...)` の 32 バイトで、`entry` は `component.wasm`、`manifest.json` の順に、それぞれファイル名の UTF-8 バイト長（u16 big-endian）・ファイル名・内容長（u64 big-endian）・内容の生バイトを連結する。署名ファイル自体を含めない。上限は manifest 64 KiB、component 64 MiB。検証済みの同一バイト列を WASM ローダーへ渡し、署名、`hubApi`、選択した id/version、既存 ID との衝突のいずれかが不正なら登録せず理由を記録し、組み込みドライバを残す。再起動時も検証し直す。P2 のパッケージ形式・失効・更新方式をここで確定するものではない。
 
 案（通常 D/u16 書込みの限定追加）: 読取り専用 guest の登録は従来どおりとし、書込み宣言を持つ guest は `BANTO_WASM_WRITE_PLUGIN` が `BANTO_WASM_PLUGIN` と同じ `id@version` を明示した場合だけ、上記の署名検証後に登録する。接続設定の `d_u16_write_mode` は既定 `disabled`、`d_u16_write_allowlist` は既定で空とし、通常書込みには両方の明示設定を要する。許可リストは昇順・非重複の `D3010-D3013,D4000-D4009` 形式、最大 16 区間・各区間 960 語まで。Hub は全項目と全 span を送信前に検査し、D3000/D3001 に重なる書込みを拒否する。guest は同一接続の機種・SD 範囲を別に確認する。既存の認可・書込み制御・監査・broker は維持する。信頼鍵と保護配置が未設定の間は実運用での登録を開始しない。

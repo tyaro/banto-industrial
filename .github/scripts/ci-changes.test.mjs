@@ -178,8 +178,14 @@ function real() {
 	return realGraph;
 }
 
+/** #1409: run_wasm のとき rust_args の末尾に付く feature。 */
+const WASM_FEATURES = ' --features banto-hub-host/wasm-test-fixtures';
+const WS = `--workspace${WASM_FEATURES}`;
+
 /** `-p a -p b` → ['a', 'b']。`--workspace` は実グラフの全パッケージ。 */
 function rustPackages(rustArgs, graph) {
+	// #1409: run_wasm のときの `--features ...` は対象のパッケージではない。
+	rustArgs = rustArgs.replace(WASM_FEATURES, '').trim();
 	if (rustArgs === '--workspace') return graph.packages.map((p) => p.name);
 	return rustArgs === '' ? [] : rustArgs.split(' ').filter((w) => w !== '-p');
 }
@@ -189,7 +195,7 @@ const ALL = {
 	run_frontend_hub: true,
 	run_frontend_chronogazer: true,
 	run_rust: true,
-	rust_args: '--workspace',
+	rust_args: WS,
 	run_wasm: true,
 	run_driver_api: true,
 	run_rust_db_source: true,
@@ -527,7 +533,8 @@ const TABLE = [
 			...NONE,
 			run_rust: true,
 			rust_args:
-				'-p banto-driver-api -p banto-driver-conformance -p banto-driver-engine -p banto-driver-modbus -p banto-driver-slmp -p banto-driver-wasm -p banto-drivers -p banto-hub-core -p banto-hub-host -p banto-hub-shell -p banto-hub-sink -p banto-plc -p banto-tags -p chronogazer -p chronogazer-core -p chronogazer-elev',
+				'-p banto-driver-api -p banto-driver-conformance -p banto-driver-engine -p banto-driver-modbus -p banto-driver-slmp -p banto-driver-wasm -p banto-drivers -p banto-hub-core -p banto-hub-host -p banto-hub-shell -p banto-hub-sink -p banto-plc -p banto-tags -p chronogazer -p chronogazer-core -p chronogazer-elev' +
+				WASM_FEATURES,
 			run_wasm: true,
 			run_rust_db_source: true,
 			run_linux_clippy: true,
@@ -546,7 +553,8 @@ const TABLE = [
 			...NONE,
 			run_rust: true,
 			rust_args:
-				'-p banto-driver-conformance -p banto-driver-modbus -p banto-driver-slmp -p banto-driver-wasm -p banto-drivers -p banto-hub-core -p banto-hub-host -p banto-hub-shell -p banto-hub-sink',
+				'-p banto-driver-conformance -p banto-driver-modbus -p banto-driver-slmp -p banto-driver-wasm -p banto-drivers -p banto-hub-core -p banto-hub-host -p banto-hub-shell -p banto-hub-sink' +
+				WASM_FEATURES,
 			run_wasm: true,
 			run_rust_db_source: true,
 			run_linux_clippy: true,
@@ -561,7 +569,8 @@ const TABLE = [
 			...NONE,
 			run_rust: true,
 			rust_args:
-				'-p banto-driver-wasm -p banto-drivers -p banto-hub-host -p banto-hub-shell -p banto-hub-sink',
+				'-p banto-driver-wasm -p banto-drivers -p banto-hub-host -p banto-hub-shell -p banto-hub-sink' +
+				WASM_FEATURES,
 			run_wasm: true,
 			run_rust_db_source: true,
 			run_linux_clippy: true,
@@ -575,7 +584,8 @@ const TABLE = [
 			...NONE,
 			run_rust: true,
 			rust_args:
-				'-p banto-driver-modbus -p banto-driver-wasm -p banto-drivers -p banto-hub-host -p banto-hub-shell -p banto-hub-sink',
+				'-p banto-driver-modbus -p banto-driver-wasm -p banto-drivers -p banto-hub-host -p banto-hub-shell -p banto-hub-sink' +
+				WASM_FEATURES,
 			run_wasm: true,
 			run_rust_db_source: true,
 			run_linux_clippy: true,
@@ -589,7 +599,8 @@ const TABLE = [
 			...NONE,
 			run_rust: true,
 			rust_args:
-				'-p banto-driver-wasm -p banto-drivers -p banto-hub-host -p banto-hub-shell -p banto-hub-sink',
+				'-p banto-driver-wasm -p banto-drivers -p banto-hub-host -p banto-hub-shell -p banto-hub-sink' +
+				WASM_FEATURES,
 			run_wasm: true,
 			run_rust_db_source: true,
 			run_linux_clippy: true,
@@ -877,7 +888,7 @@ test(`逆依存が workspace の ${RDEPS_FULL_RATIO * 100}% 以上に届くな�
 		]
 	};
 	const r = classify({ event: 'pull_request', files: ['crates/base/src/lib.rs'], graph: g });
-	assert.equal(r.jobs.rust_args, '--workspace');
+	assert.equal(r.jobs.rust_args, WS);
 	assert.equal(r.jobs.run_e2e_hub, true);
 	assert.match(r.crates.fallback ?? '', /4\/5/);
 	// 2/5 = 40% なら -p のまま。
@@ -958,7 +969,7 @@ test('ルートがパッケージでも、crates/ の下の非パッケージパ
 	assert.equal(owningPackage(g, 'src/main.rs'), 'rootpkg');
 	// 判定全体でも rust_all に倒れる。
 	const r = classify({ event: 'pull_request', files: ['crates/README.md'], graph: g });
-	assert.equal(r.jobs.rust_args, '--workspace');
+	assert.equal(r.jobs.rust_args, WS);
 	assert.equal(r.areas.rust_all, true);
 });
 
@@ -1571,8 +1582,27 @@ test('run_wasm: main への push は常に true（PR で省いた分は push で
 	for (const f of ['apps/banto-hub/host/src/lib.rs', 'apps/banto-hub/src/app.css']) {
 		const r = classify({ event: 'push', files: [f], graph: G });
 		assert.equal(r.jobs.run_wasm, true, f);
-		assert.equal(r.jobs.rust_args, '--workspace', f);
+		assert.equal(r.jobs.rust_args, WS, f);
 	}
+});
+
+test('#1409: run_wasm のときだけ rust_args の末尾に WASM の feature が付く', () => {
+	// 真: workspace 全体でも -p の列でも付く（host は run_wasm のとき -p に入っている）。
+	assert.equal(derive({ full: true }).rust_args, WS);
+	const wasm = derive({ wasm: true, hub: true });
+	assert.equal(wasm.run_wasm, true);
+	assert.ok(wasm.rust_args.includes('-p banto-hub-host'));
+	assert.ok(wasm.rust_args.endsWith(WASM_FEATURES));
+	const viaDriver = derive({}, ['banto-drivers']);
+	assert.equal(viaDriver.run_wasm, true);
+	assert.ok(viaDriver.rust_args.includes('-p banto-hub-host'));
+	assert.ok(viaDriver.rust_args.endsWith(WASM_FEATURES));
+	// 偽: 付かない（wasmtime をビルドしない）。
+	const plain = derive({}, ['banto-plc']);
+	assert.equal(plain.run_wasm, false);
+	assert.ok(!plain.rust_args.includes('--features'), plain.rust_args);
+	// rust_args を空白で区切って見る ci.yml の条件（-p banto-instance-lock など）が壊れない。
+	assert.equal(derive({}, ['banto-instance-lock']).rust_args, '-p banto-instance-lock');
 });
 
 // --- 画面だけの変更は Rust 系のジョブを走らせない（2026-11-22 オーナー決定）
