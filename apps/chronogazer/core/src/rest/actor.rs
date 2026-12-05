@@ -33,10 +33,10 @@
 //!   しきい値・ドライバ）: 子ルーターの認証は [`require_session_or_api_key`]
 //!   （キーの主体はそのまま通し、それ以外は banto の `require_auth`）。床は
 //!   [`require_actor_at_least`]（セッションは banto の `require_role_at_least`
-//!   と同じ、キーはスコープ）と、ハンドラの中の `require_editor`（[`Actor`] を
+//!   と同じ、キーはスコープ）と、ハンドラの中の `require_configure`（[`Actor`] を
 //!   受ける）。自由トレンド（#1207・#1231 PR 8a）は読み取りのためにこの集まりに
 //!   入れ、書き込みはハンドラがキーを断る（[`Actor::free_trend_actor`]）。
-//! - **キーを通さない集まり**（ユーザー管理・サーバー設定・HUB 連携・
+//! - **キーを通さない集まり**（ユーザー管理・サーバー設定・
 //!   バックアップ・監査ログ・API キー・認証・UI 設定・SSE）: 集まり全体に
 //!   [`reject_api_key`] を掛け、キーの主体は 403（`denied` を記録）。
 //!

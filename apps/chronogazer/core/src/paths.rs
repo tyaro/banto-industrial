@@ -31,7 +31,7 @@
 //!   backups\chronogazer.sqlite3\                             （DB の隣、banto の規約）
 //!   audit-spool\chronogazer.sqlite3\                         （DB の隣、`audit_spool`）
 //!   logs\
-//!   secrets\hub-keys\                                        （`banto-secret-store`）
+//!   secrets\
 //!   run\endpoint.json                                        （[`crate::endpoint`]）
 //! ```
 //!
@@ -49,8 +49,7 @@
 //! 保存先と同じ記述子・SID の検証を使い、unsafe なコードを複製しない）。
 //! `%ProgramData%` の既定の継承（Users に読み取りと作成）のまま作ると、同じ PC の
 //! 一般の利用者が DB・ログを読めてしまうため。利用者の欄は
-//! [`current_process_dir_access`]（LocalSystem で動いていれば付けない。`crate::key_store`
-//! と同じ判断）。**既にあるルートの ACL には触らない**（読まない・確かめない・
+//! [`current_process_dir_access`]（LocalSystem で動いていれば付けない）。**既にあるルートの ACL には触らない**（読まない・確かめない・
 //! 直さない。前の版・管理者・インストーラが作ったものはそのまま使う）。
 //! 利用者の欄を呼び出し側が決める形は [`create_root_dir_with`]（#392 B3-2a。
 //! サービスはインストール利用者の SID を渡す）。
@@ -193,7 +192,8 @@ impl DataLayout {
         self.root.join("secrets")
     }
 
-    /// Hub の API キー（`banto-secret-store` の `FileSecretStore` のディレクトリ）。
+    /// 前の版が Hub の API キーを置いた場所（#1324 段 5 で使わなくなった。今は作らない。
+    /// 残ったフォルダは `secrets\` の木の一部として扱われるだけ - 試験で使う）。
     pub fn hub_keys_dir(&self) -> PathBuf {
         self.secrets_dir().join("hub-keys")
     }
@@ -268,7 +268,7 @@ fn create_root_dir_impl(root: &Path, _access: &banto_safe_root::DirAccess) -> Re
     Ok(true)
 }
 
-/// 作るディレクトリ（データのルート・Hub の API キーの保存先）の ACL の利用者の欄の
+/// 作るディレクトリ（データのルート・`secrets\`）の ACL の利用者の欄の
 /// 決め方（#392 B3-2a）。`chronogazer-server` の起動の順序（コンソールとサービスで
 /// 共有）が受け取る。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,8 +295,7 @@ impl DirAccessSource {
 
 /// このプロセスが作るディレクトリの ACL の指定（Windows）: 利用者のアカウントで
 /// 動いていればその SID に「変更」、LocalSystem など利用者のアカウントでなければ
-/// SYSTEM・Administrators だけ。データのルート（[`create_root_dir`]）と Hub の
-/// API キーの保存先（`crate::key_store::open_key_store`）が同じ判断を使う。
+/// SYSTEM・Administrators だけ。データのルート（[`create_root_dir`]）が使う。
 #[cfg(windows)]
 pub fn current_process_dir_access(
 ) -> Result<banto_safe_root::DirAccess, banto_safe_root::SafeRootError> {

@@ -5,7 +5,6 @@ use super::*;
 use crate::db::Db;
 use crate::settings::SettingsService;
 use crate::test_support::TempDir;
-use banto_hub_bootstrap::state::memory::MemoryKeyStore;
 use banto_safe_root::guard::KnownFolders;
 use banto_safe_root::{open_root, ManagedSpec, Mode, RootSpec};
 use banto_tstore::ManualClock;
@@ -590,7 +589,6 @@ async fn post_local_grant(url: &str) -> u16 {
 fn options(root: &Path) -> ServerOptions {
     ServerOptions {
         layout: DataLayout::new(root),
-        key_store: Arc::new(MemoryKeyStore::new()),
         host: ChronoGazerHost::Server,
     }
 }
@@ -775,10 +773,7 @@ async fn the_given_host_kind_reaches_the_lock_the_host_api_and_the_endpoint() {
     }
 
     let opened = locked.open().await.expect("open");
-    let started = opened
-        .start(Arc::new(MemoryKeyStore::new()))
-        .await
-        .expect("start");
+    let started = opened.start().await.expect("start");
     let addr = started.engine().loopback_addr().await.expect("loopback");
     let endpoint = crate::endpoint::read_endpoint(started.endpoint_file()).expect("endpoint.json");
     assert_eq!(endpoint.host_kind, "service");
@@ -1078,7 +1073,7 @@ async fn a_pinned_service_db_is_released_when_the_start_fails_after_opening_it()
     let opened = lock_pinned(&layout).open().await.expect("open");
     assert_db_held(&files);
     let failure = opened
-        .start(Arc::new(MemoryKeyStore::new()))
+        .start()
         .await
         .err()
         .expect("ルートの外の data.dir で起動できた");

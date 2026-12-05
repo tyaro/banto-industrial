@@ -163,7 +163,7 @@ async fn a_read_key_reads_config_and_collect_state_without_the_csrf_header() {
 }
 
 /// §8: `read` のキーでは変えられない（403 と、キーの主体での `denied` の監査）。
-/// レジストリの書き込み（ハンドラの `require_editor`）と収集の操作（ルーターの床）の
+/// レジストリの書き込み（ハンドラの `require_configure`）と収集の操作（ルーターの床）の
 /// 両方を確かめる。
 #[tokio::test]
 async fn a_read_key_cannot_change_anything_and_the_denial_is_audited() {
@@ -271,8 +271,7 @@ async fn a_config_key_changes_config_and_the_audit_names_the_key() {
 }
 
 /// §3.3・オーナーの注意 2: キーでは管理系（キーを通さない集まり）に入れない。
-/// `config` のキーでも 403 で、`denied` を記録する。HUB 連携の専用の URL
-/// （`/api/hub*`・`/api/tags/from-hub`）もここで止まる。
+/// `config` のキーでも 403 で、`denied` を記録する。
 #[tokio::test]
 async fn a_key_cannot_enter_the_routes_that_do_not_take_keys() {
     let fx = fixture().await;
@@ -286,11 +285,6 @@ async fn a_key_cannot_enter_the_routes_that_do_not_take_keys() {
         ),
         ("GET", "/api/settings/server", None),
         ("GET", "/api/settings/auth", None),
-        ("GET", "/api/hub", None),
-        ("POST", "/api/hub/connect", Some(json!({}))),
-        ("GET", "/api/hub/catalog", None),
-        ("POST", "/api/hub/legacy-selection/dismiss", None),
-        ("POST", "/api/tags/from-hub", Some(json!({}))),
         ("GET", "/api/backups", None),
         ("POST", "/api/backups", None),
         ("POST", "/api/audit-log/list", Some(json!({}))),
@@ -320,63 +314,6 @@ async fn a_key_cannot_enter_the_routes_that_do_not_take_keys() {
     }
     // 1 件もキーは増えていない（`POST /api/api-keys` が通っていない）。
     assert_eq!(fx.keys.list().await.unwrap().len(), 1);
-}
-
-/// オーナーの注意 2: 汎用の CRUD が扱う「Hub 由来の登録データ」（`protocol: "hub"`
-/// の接続先）はキーで作成・読み取り・更新・削除できる。専用の URL を拒否することと
-/// 混ぜない。
-#[tokio::test]
-async fn a_config_key_handles_hub_origin_rows_through_the_generic_crud() {
-    let fx = fixture().await;
-    let (key, _) = fx.issue("agent", &["config"], None).await;
-    let (status, created) = fx
-        .send(key_req(
-            "POST",
-            "/api/plc-connections",
-            &key,
-            Some(json!({ "name": "Hub", "protocol": "hub", "enabled": false, "settings": {} })),
-        ))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    assert_eq!(created["protocol"], "hub");
-    let id = created["id"].as_i64().unwrap();
-
-    let (status, listed) = fx
-        .send(key_req("GET", "/api/plc-connections", &key, None))
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(listed
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| row["id"] == id && row["protocol"] == "hub"));
-
-    let (status, updated) = fx
-        .send(key_req(
-            "PUT",
-            &format!("/api/plc-connections/{id}"),
-            &key,
-            Some(json!({ "name": "Hub2", "protocol": "hub", "enabled": false, "settings": {} })),
-        ))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{updated}");
-    assert_eq!(updated["name"], "Hub2");
-
-    // 同じキーでも専用の URL は 403。
-    let (status, _) = fx
-        .send(key_req("POST", "/api/tags/from-hub", &key, Some(json!({}))))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (status, _) = fx
-        .send(key_req(
-            "DELETE",
-            &format!("/api/plc-connections/{id}"),
-            &key,
-            None,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 /// §8: セッションの要求には今どおり CSRF のヘッダーが要る（キーを通す集まりでも、
@@ -621,63 +558,5 @@ async fn an_admin_issues_lists_revokes_and_deletes_keys_and_each_is_audited() {
         assert_eq!(detail["prefix"], prefix);
         // 平文のキーは監査に載せない。
         assert!(!detail.to_string().contains(&key));
-    }
-}
-
-/// #1179 PR5: 表示グループの保存でペンの Hub のタグを登録できる（汎用の
-/// `POST /api/tags` で Hub 接続のグループにタグを作れるのと同じ扱い）。`config` の
-/// キーでは通り、記録項目の `create` もキーの主体で監査される。`read` のキーでは
-/// 403（`denied`）で、何も登録しない。
-#[tokio::test]
-async fn a_config_key_saves_a_display_group_with_hub_tags_and_a_read_key_cannot() {
-    let fx = fixture().await;
-    let body = json!({
-        "name": "L1", "kind": "trend",
-        "pens": [{ "hubTag": { "externalName": "L.G.a", "name": "a", "dataType": "f32" } }],
-        "hubTagGroup": { "newGroup": { "name": "hub-g", "periodMs": 1000 } },
-    });
-
-    let (reader, reader_label) = fx.issue("reader", &["read"], None).await;
-    let (status, _) = fx
-        .send(key_req(
-            "POST",
-            "/api/display-groups",
-            &reader,
-            Some(body.clone()),
-        ))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let rows = fx.audit_rows().await;
-    let denied = rows
-        .iter()
-        .find(|r| r.resource == "display_groups" && r.action == "denied")
-        .unwrap_or_else(|| panic!("no denied entry: {rows:?}"));
-    assert_eq!(
-        denied.actor_username.as_deref(),
-        Some(reader_label.as_str())
-    );
-    let (status, tags) = fx.send(key_req("GET", "/api/tags", &reader, None)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(tags, json!([]), "nothing was registered");
-
-    let (key, label) = fx.issue("agent", &["config"], None).await;
-    let (status, created) = fx
-        .send(key_req("POST", "/api/display-groups", &key, Some(body)))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    assert_eq!(created["registeredTags"][0]["address"], "L.G.a");
-    assert_eq!(
-        created["pens"][0]["tagId"],
-        created["registeredTags"][0]["id"]
-    );
-    let rows = fx.audit_rows().await;
-    for resource in ["tags", "display_groups"] {
-        let entry = rows
-            .iter()
-            .find(|r| r.resource == resource && r.action == "create")
-            .unwrap_or_else(|| panic!("no create entry for {resource}: {rows:?}"));
-        assert_eq!(entry.actor_username.as_deref(), Some(label.as_str()));
-        assert_eq!(entry.actor_role.as_deref(), Some("api_key"));
-        assert_eq!(entry.origin, "rest");
     }
 }

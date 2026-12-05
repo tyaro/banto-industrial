@@ -3,7 +3,6 @@ DELETE /api/backups/pending-restore
 DELETE /api/collection-groups/{id}
 DELETE /api/display-groups/{id}
 DELETE /api/free-trends/{id}
-DELETE /api/hub
 DELETE /api/plc-connections/{id}
 DELETE /api/tags/{id}
 DELETE /api/ui-settings/{key}
@@ -33,9 +32,6 @@ GET /api/drivers
 GET /api/events
 GET /api/free-trends
 GET /api/free-trends/{id}
-GET /api/hub
-GET /api/hub/catalog
-GET /api/hub/subscription
 GET /api/openapi.json
 GET /api/permissions
 GET /api/plc-connections
@@ -64,13 +60,8 @@ POST /api/collect/stop
 POST /api/collection-groups
 POST /api/display-groups
 POST /api/free-trends
-POST /api/hub/adopt-key
-POST /api/hub/connect
-POST /api/hub/legacy-selection/dismiss
-POST /api/hub/refresh
 POST /api/plc-connections
 POST /api/tags
-POST /api/tags/from-hub
 POST /api/users
 POST /api/users/{id}/reset-password
 POST /mcp

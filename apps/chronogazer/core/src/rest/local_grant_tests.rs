@@ -97,13 +97,6 @@ async fn fixture_with(
     if matches!(start, LocalGrantStart::Initialized(_)) {
         require_login(&settings).await;
     }
-    let hub = crate::hub::HubService::new(
-        settings.clone(),
-        Arc::new(crate::hub::UnavailableKeyStore),
-        crate::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev(),
-    )
-    .await
-    .expect("HubService::new");
     let auth = super::user_auth_state(users.clone(), audit.clone());
     let (tx, _rx) = broadcast::channel(16);
     let settings_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -121,7 +114,6 @@ async fn fixture_with(
         settings.clone(),
         audit.clone(),
         BackupService::new(PathBuf::from("unused-in-tests").join("db.sqlite3"), db),
-        hub,
         PlcConnectionService::new(pool.clone()),
         CollectionGroupService::new(pool.clone()),
         TagService::new(pool.clone()),

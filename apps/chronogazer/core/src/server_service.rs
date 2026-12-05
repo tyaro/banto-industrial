@@ -22,7 +22,7 @@
 //! - インストール利用者の SID（2026-10-15 オーナー決定 D1〜D4）: 登録のときに
 //!   `HKLM\SYSTEM\CurrentControlSet\Services\ChronoGazer\Parameters\InstallUserSid`
 //!   （[`INSTALL_USER_SID_VALUE`]）に記録し、サービスは起動のたびに読んで、データの
-//!   ルートと Hub の API キーの保存先を作る・開くときの ACL の利用者の欄にする
+//!   ルートと配下のフォルダを作る・開くときの ACL の利用者の欄にする
 //!   （[`access_from_parameter`]。LocalSystem のサービスには利用者がいないため）。
 //!   記録が無い・不正・読めないときは `service_only` で起動を続け、理由と対処を
 //!   ログに出す（D4）。登録し直したときの扱いは [`plan_sid_record`]（D2: 違う SID なら
@@ -512,7 +512,7 @@ pub fn service_stopped_line(exit: ServiceExit) -> String {
 }
 
 /// 記録したインストール利用者の SID（`Parameters` の読み取りの結果）から、データの
-/// ルートと Hub の API キーの保存先の ACL の指定を決める（D1・D4）。`read` は
+/// ルートと配下のフォルダの ACL の指定を決める（D1・D4）。`read` は
 /// 値が無ければ `Ok(None)`、読めなければ `Err(理由)`。記録が使えなければ
 /// `service_only` と、ログに出す 1 行（理由と対処）を返す。
 pub fn access_from_parameter(read: Result<Option<&str>, &str>) -> (DirAccess, Option<String>) {
@@ -529,7 +529,7 @@ pub fn access_from_parameter(read: Result<Option<&str>, &str>) -> (DirAccess, Op
     (
         DirAccess::service_only(),
         Some(format!(
-            "{SERVER_LABEL}: warn: {problem}。SYSTEM・Administrators だけの ACL で続けます（これから作るデータのルートと Hub の API キーの保存先に利用者の ACE を付けないため、デスクトップと Hub の API キーを共有できません）。直すには、管理者の PowerShell で `chronogazer-server.exe install` をやり直してください（記録が無い・不正なら書きます）"
+            "{SERVER_LABEL}: warn: {problem}。SYSTEM・Administrators だけの ACL で続けます（これから作るデータのルートと配下のフォルダに利用者の ACE を付けません）。直すには、管理者の PowerShell で `chronogazer-server.exe install` をやり直してください（記録が無い・不正なら書きます）"
         )),
     )
 }
@@ -813,7 +813,7 @@ pub fn install_lines(report: &InstallReport) -> Vec<ConsoleLine> {
 
 fn record_failure_hint() -> ConsoleLine {
     ConsoleLine::Stderr(format!(
-        "{SERVER_LABEL}:   サービスの登録は済んでいます。記録が無い間、サービスは SYSTEM・Administrators だけの ACL で動きます（デスクトップと Hub の API キーを共有できません）。{ELEVATION_HINT}（install をやり直します）"
+        "{SERVER_LABEL}:   サービスの登録は済んでいます。記録が無い間、サービスは SYSTEM・Administrators だけの ACL で動きます。{ELEVATION_HINT}（install をやり直します）"
     ))
 }
 
@@ -1628,7 +1628,7 @@ mod tests {
         );
         assert_eq!(install_exit_code(&create), 1);
 
-        let hint = err("chronogazer-server:   サービスの登録は済んでいます。記録が無い間、サービスは SYSTEM・Administrators だけの ACL で動きます（デスクトップと Hub の API キーを共有できません）。管理者として実行した PowerShell から実行するか、同じフォルダの chronogazer-elev.exe（UAC で昇格します）を使ってください（install をやり直します）");
+        let hint = err("chronogazer-server:   サービスの登録は済んでいます。記録が無い間、サービスは SYSTEM・Administrators だけの ACL で動きます。管理者として実行した PowerShell から実行するか、同じフォルダの chronogazer-elev.exe（UAC で昇格します）を使ってください（install をやり直します）");
         let write = report(
             created(None),
             Some(SidRecordResult::WriteFailed {

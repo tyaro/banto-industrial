@@ -10,10 +10,8 @@
 //! 2. 前検査（接続のプロトコルの制限、タグのしきい値の拒否など）。
 //! 3. サービスの呼び出し。
 //! 4. 成功の監査（[`Actor::record`]）。
-//! 5. 接続・収集グループ・記録項目を変えたら `HubService::registry_changed`。
 //!
-//! これで「REST だけ前検査がある」「MCP だけ `registry_changed` を忘れる」と
-//! いったずれが起きない。順序・監査の値（action・resource・entity_id・
+//! これで「REST だけ前検査がある」といったずれが起きない。順序・監査の値（action・resource・entity_id・
 //! detail・result）は PR5a より前の REST のハンドラと同じで、違うのは呼び出し元が
 //! 渡す [`Via`] から来る `origin` と、`denied` の `detail` だけ。
 //!
@@ -56,15 +54,12 @@ use crate::audit::AuditLogService;
 use crate::collect::{CollectOutcome, CollectorService, COLLECT_AUDIT_RESOURCE};
 use crate::display_groups::{
     audit_detail as display_group_audit_detail, DisplayGroup, DisplayGroupPayload,
-    DisplayGroupSaveResponse, DisplayGroupSaved, DisplayGroupService,
-    AUDIT_RESOURCE as DISPLAY_GROUPS_RESOURCE,
+    DisplayGroupService, AUDIT_RESOURCE as DISPLAY_GROUPS_RESOURCE,
 };
 use crate::free_trends::{
     audit_detail as free_trend_audit_detail, FreeTrend, FreeTrendPayload, FreeTrendService,
     AUDIT_RESOURCE as FREE_TRENDS_RESOURCE,
 };
-use crate::hub::HubService;
-use crate::hub_tags::{registration_audit_detail, HubTagRegistrar};
 use crate::rest::actor::Actor;
 use crate::rest::{
     plc_connection_audit_detail, reject_disallowed_connection_protocol, update_plc_connection,
@@ -152,9 +147,6 @@ pub(crate) struct RegistryOps {
     pub(crate) tags: TagService,
     /// #393: タグの削除の前に、表示グループのペンからの参照を確かめる。
     pub(crate) display_groups: DisplayGroupService,
-    /// #383 段階3 P4: 書き込みの後に `HubService::registry_changed` を呼ぶ
-    /// （登録済みの hub タグの集合が変わったら購読に反映する）。
-    pub(crate) hub: HubService,
     pub(crate) audit: AuditLogService,
     /// R2b-3a-3: 接続のプロトコルの制限と `/api/config-exclusions` の判定。
     pub(crate) drivers: Arc<banto_driver_api::DriverRegistry>,
@@ -206,7 +198,6 @@ impl RegistryOps {
                 Some(plc_connection_audit_detail(&created)),
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(PlcConnectionResponse::from(created))
     }
 
@@ -231,7 +222,6 @@ impl RegistryOps {
                 Some(plc_connection_audit_detail(&updated)),
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(PlcConnectionResponse::from(updated))
     }
 
@@ -254,7 +244,6 @@ impl RegistryOps {
                 None,
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(())
     }
 
@@ -277,7 +266,6 @@ impl RegistryOps {
                 Some(json!({ "name": created.name, "enabled": created.enabled })),
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(created)
     }
 
@@ -301,7 +289,6 @@ impl RegistryOps {
                 Some(json!({ "name": updated.name, "enabled": updated.enabled })),
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(updated)
     }
 
@@ -324,7 +311,6 @@ impl RegistryOps {
                 None,
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(())
     }
 
@@ -350,7 +336,6 @@ impl RegistryOps {
                 Some(json!({ "name": created.name, "enabled": created.enabled })),
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(created)
     }
 
@@ -378,7 +363,6 @@ impl RegistryOps {
                 Some(json!({ "name": updated.name, "enabled": updated.enabled })),
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(updated)
     }
 
@@ -404,23 +388,14 @@ impl RegistryOps {
                 None,
             )
             .await;
-        self.hub.registry_changed().await;
         Ok(())
     }
 }
 
-/// 表示グループの操作（REST `/api/display-groups/*`）。表示グループ自体は収集の
-/// 対象ではないので `registry_changed` は呼ばない（PR5a より前の REST と同じ）。
-/// ただし作成・更新でペンの Hub のタグを記録項目として登録したとき（#1179 PR5、
-/// `crate::display_groups` のモジュール doc）は、`POST /api/tags/from-hub` と同じく
-/// 呼ぶ。
+/// 表示グループの操作（REST `/api/display-groups/*`）。
 #[derive(Clone)]
 pub(crate) struct DisplayGroupOps {
     pub(crate) display_groups: DisplayGroupService,
-    /// #1179 PR5: ペンの Hub のタグを同じトランザクションで登録するサービス一式。
-    pub(crate) registrar: HubTagRegistrar,
-    /// #1179 PR5: 登録したら購読に反映し、移行前の選択の消去を予約する。
-    pub(crate) hub: HubService,
     pub(crate) audit: AuditLogService,
 }
 
@@ -431,14 +406,11 @@ impl DisplayGroupOps {
         actor: &Actor,
         via: &Via<'_>,
         payload: &DisplayGroupPayload,
-    ) -> Result<DisplayGroupSaveResponse, BantoError> {
+    ) -> Result<DisplayGroup, BantoError> {
         require_configure(actor, &self.audit, via, DISPLAY_GROUPS_RESOURCE).await?;
-        let saved = self
-            .display_groups
-            .create_with_hub_tags(&self.registrar, payload)
-            .await?;
+        let saved = self.display_groups.create(payload).await?;
         self.after_save(actor, via, "create", &saved).await;
-        Ok(saved.into_response())
+        Ok(saved)
     }
 
     /// 更新（REST `PUT /api/display-groups/{id}`、MCP `update_display_group`）。
@@ -448,53 +420,26 @@ impl DisplayGroupOps {
         via: &Via<'_>,
         id: i64,
         payload: &DisplayGroupPayload,
-    ) -> Result<DisplayGroupSaveResponse, BantoError> {
+    ) -> Result<DisplayGroup, BantoError> {
         require_configure(actor, &self.audit, via, DISPLAY_GROUPS_RESOURCE).await?;
-        let saved = self
-            .display_groups
-            .update_with_hub_tags(&self.registrar, id, payload)
-            .await?;
+        let saved = self.display_groups.update(id, payload).await?;
         self.after_save(actor, via, "update", &saved).await;
-        Ok(saved.into_response())
+        Ok(saved)
     }
 
-    /// 作成・更新の後処理（Tauri の `display_groups_save_after` と同じ順）: 登録が
-    /// あれば先に記録項目の `create` の監査（`POST /api/tags/from-hub` と同じ
-    /// `detail`）→ 表示グループの監査 → 登録があれば `registry_changed` と移行前の
-    /// 選択の消去の予約（待たない）。
-    async fn after_save(
-        &self,
-        actor: &Actor,
-        via: &Via<'_>,
-        action: &str,
-        saved: &DisplayGroupSaved,
-    ) {
-        if let Some(registration) = &saved.registration {
-            actor
-                .record(
-                    &self.audit,
-                    via.origin(),
-                    "create",
-                    TAGS_RESOURCE,
-                    None,
-                    Some(registration_audit_detail(registration)),
-                )
-                .await;
-        }
+    /// 作成・更新の後処理（Tauri の `display_groups_save_after` と同じ）: 表示グループの
+    /// 監査。
+    async fn after_save(&self, actor: &Actor, via: &Via<'_>, action: &str, saved: &DisplayGroup) {
         actor
             .record(
                 &self.audit,
                 via.origin(),
                 action,
                 DISPLAY_GROUPS_RESOURCE,
-                Some(&saved.group.id.to_string()),
-                Some(display_group_audit_detail(&saved.group)),
+                Some(&saved.id.to_string()),
+                Some(display_group_audit_detail(saved)),
             )
             .await;
-        if saved.registration.is_some() {
-            self.hub.registry_changed().await;
-            self.hub.schedule_legacy_selection_clear();
-        }
     }
 
     /// 削除（REST `DELETE /api/display-groups/{id}`、MCP `delete_display_group`）。

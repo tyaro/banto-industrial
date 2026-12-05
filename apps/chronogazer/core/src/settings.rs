@@ -17,7 +17,6 @@
 //! - [`StoreSettings`]（`data.dir`・`retention.days`）- [`store_config`] /
 //!   [`set_store_config`]。banto の汎用 [`SettingsService::get`] /
 //!   [`SettingsService::set_many`] の上に乗る。
-//! - `hub.*` は `crate::hub` が同じく汎用の `get`/`set` で読み書きする。
 //!
 //! ## 閲覧公開（`server.viewer_public`）を使う（2026-10-04 オーナー決定）
 //!

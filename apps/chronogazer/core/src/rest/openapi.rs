@@ -3,7 +3,7 @@
 //! ChronoGazer の REST のうち、**API キーを通すルートの集まり**
 //! （`rest::api_key_routes` が合成する 5 つ: 収集 `collect_router`・表示グループ・
 //! 自由トレンド（キーは読むだけ）・しきい値・レジストリ `tag_registry_router`）だけを utoipa で文書にする。管理系
-//! （ユーザー・サーバー設定・HUB 連携 `/api/hub*`・`/api/tags/from-hub`・API キー・
+//! （ユーザー・サーバー設定・API キー・
 //! 認証・バックアップ・監査ログ・UI 設定・SSE）はキーを通さない（キーで呼ぶと 403）
 //! ので載せない。`/mcp` は JSON-RPC で OpenAPI の対象外。Swagger UI は載せない
 //! （文書は機械が読むもの。HUB の `rest/openapi.rs` が手本で、違いは UI の有無と、
@@ -57,11 +57,10 @@ use crate::collect::{
     QualityView, Readout, ValuesResponse,
 };
 use crate::display_groups::{
-    Axis, DisplayAttributes, DisplayGroup, DisplayGroupPayload, DisplayGroupSaveResponse,
-    DisplayKind, HubTagGroupPayload, LineStyle, Marker, Pen, PenPayload, ReorderPayload,
+    Axis, DisplayAttributes, DisplayGroup, DisplayGroupPayload, DisplayKind, LineStyle, Marker,
+    Pen, PenPayload, ReorderPayload,
 };
 use crate::free_trends::{FreeTrend, FreeTrendPayload, FreeTrendPenPayload};
-use crate::hub_tags::{HubTagRow, NewHubGroup};
 use crate::tag_thresholds::{TagThresholds, TagThresholdsPayload};
 
 /// `security(("api_key" = []))` が指す HTTP bearer の定義を足し（`components` は
@@ -155,7 +154,7 @@ impl Modify for SecurityAddon {
         title = "ChronoGazer REST API（API キーで呼べる範囲）",
         version = "v1",
         description = "ChronoGazer の REST のうち、API キー（`Authorization: Bearer cg_…`）で呼べる操作だけを載せる（docs/chronogazer/chronogazer-agent-api-design.md §6）。\
-管理系（ユーザー・サーバー設定・HUB 連携・API キーの管理・認証・バックアップ・監査ログ・UI 設定）はキーでは呼べないので載せない。\
+管理系（ユーザー・サーバー設定・API キーの管理・認証・バックアップ・監査ログ・UI 設定）はキーでは呼べないので載せない。\
 \n\n**認証**: API キーで通った要求には CSRF のヘッダー（`X-Banto-Client`）は要らない。ログインのセッション（Cookie）で呼ぶときは、今までどおり `X-Banto-Client` が要る。\
 \n\n**スコープ**: キーのスコープは `read`（読み取り）と `config`（`read` に加えて、作成・更新・削除と、収集の開始・停止・再起動）。書き込みに `read` のキーで来ると 403。失効・期限切れ・存在しないキーは 401（セッションには落ちない）。\
 \n\n**エラー**: 失敗の本文は `kind` で種類を表す JSON（例: `{ \"kind\": \"validation\", \"field_errors\": [{ \"field\": ..., \"message\": ... }] }`、`{ \"kind\": \"not_found\", \"resource\": ..., \"id\": ... }`、`{ \"kind\": \"bad_request\", \"message\": ... }`）。入力の検証エラーは 422、対象が無ければ 404、楽観ロックの `expectedRevision` が古ければ 409。\
@@ -246,11 +245,7 @@ impl Modify for SecurityAddon {
         DisplayAttributes,
         Pen,
         PenPayload,
-        HubTagRow,
-        NewHubGroup,
-        HubTagGroupPayload,
         DisplayGroup,
-        DisplayGroupSaveResponse,
         DisplayGroupPayload,
         ReorderPayload,
         FreeTrend,

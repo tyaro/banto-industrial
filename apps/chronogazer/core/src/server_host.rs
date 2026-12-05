@@ -62,18 +62,6 @@
 //! （[`console_guidance`]）。終了コードは A1 の使用中 = 2、それ以外 = 3
 //! （B3 のサービスの終了コードと同じ。[`EXIT_ALREADY_RUNNING`]）。
 //!
-//! # KeyStore（決定 4・H10）
-//!
-//! Hub の API キーは `banto_secret_store::FileSecretStore<DpapiMachine>` で
-//! `<root>\secrets\hub-keys\` に置く（[`open_key_store`]）。ディレクトリの ACL は
-//! SYSTEM・Administrators にフル、加えて**このプロセスを動かしている利用者**
-//! （コンソールを開いた人）に「変更」。LocalSystem で動いている（`psexec -s` など。
-//! B3 のサービスと同じ）ときは利用者の ACE を付けない。理由は [`open_key_store`]。
-//! 開けない（ACL が違う・別の利用者が先に作った）ときは起動を止めず、Hub の
-//! 操作のたびにその理由で失敗する KeyStore を渡す（[`FailedKeyStore`] - PLC の
-//! 収集を止めない。保存先の中身には触れないので fail closed のまま）。
-//! `attach_hub` は常に。`BANTO_HUB_MEMORY_KEYS` は読まない（`banto-serve` 専用）。
-//!
 //! # ログ（[`ServerLog`]）
 //!
 //! `<root>\logs\chronogazer-server-YYYY-MM-DD.log`（ローカルの日付）。各行の先頭に
@@ -100,7 +88,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use banto_hub_bootstrap::KeyStore;
 use banto_safe_root::{ManagedDir, SafeRoot};
 use banto_server::ServerConfig;
 use banto_tstore::{Clock, LocalDate};
@@ -386,20 +373,11 @@ fn failure_from_engine(err: &EngineStartError, layout: &DataLayout) -> StartFail
     }
 }
 
-// --- KeyStore -----------------------------------------------------------------
-
-// #392 B2-4a: Hub の API キーの保存先を開く関数と、開けなかったときの代わりは
-// デスクトップ（B2-4b）と共有するため `crate::key_store` へ移した。挙動は同じ。
-pub use crate::key_store::{
-    open_key_store, open_key_store_from, open_key_store_with, FailedKeyStore,
-};
-
 // --- 起動と終了 ---------------------------------------------------------------
 
 /// [`start`] に渡すもの。
 pub struct ServerOptions {
     pub layout: DataLayout,
-    pub key_store: Arc<dyn KeyStore>,
     /// A1 の診断ファイル・`GET /api/host`・`run\endpoint.json` に出す host の種類
     /// （コンソールは [`ChronoGazerHost::Server`]、サービスは
     /// [`ChronoGazerHost::Service`]。#392 B3-2a）。
@@ -469,19 +447,15 @@ pub fn parse_log_retention(raw: Option<&str>) -> Option<u32> {
 
 /// 起動（[`open`] → [`OpenedServer::start`]。間に何も挟まないテスト用）。
 pub async fn start(options: ServerOptions) -> Result<StartedServer, StartFailure> {
-    let ServerOptions {
-        layout,
-        key_store,
-        host,
-    } = options;
-    open(layout, host).await?.start(key_store).await
+    let ServerOptions { layout, host } = options;
+    open(layout, host).await?.start().await
 }
 
 /// A1 の排他を取って DB を開いた `chronogazer-server`（[`open`]）。ルートの下に
-/// 何かを作る処理（ログ・Hub のキーの保存先・`run\endpoint.json`）は、これを得た後
+/// 何かを作る処理（ログ・`run\endpoint.json`）は、これを得た後
 /// （= 排他を持っている間）に行う（#598 の Copilot の指摘: 先に作ると、同じルートで
-/// 2 人目が起動したときに、排他で弾かれる側が `secrets\hub-keys\` を自分の ACL で
-/// 作ってしまい、動いている側の Hub のキーの保存先が使えなくなりうる）。drop すると
+/// 2 人目が起動したときに、排他で弾かれる側が自分の ACL でフォルダを作ってしまい、
+/// 動いている側が使えなくなりうる）。drop すると
 /// 排他と pool を返す。
 pub struct OpenedServer {
     opened: OpenedEngine,
@@ -563,30 +537,6 @@ pub fn lock_held_with_root(
     }
 }
 
-/// #644・#1121 PR4a: Hub と話すときの TLS の決まり。製品は `service_only()`（loopback は、Hub の
-/// サービスの置き場の証明書を pin した https だけ。LocalSystem には「今の利用者の Hub の
-/// デスクトップ版」が無いので、利用者の置き場と利用者の失効の記録は読まず、書かない）。
-#[cfg(not(debug_assertions))]
-fn hub_tls_policy() -> crate::hub_tls::HubTlsPolicy {
-    crate::hub_tls::HubTlsPolicy::service_only()
-}
-
-/// デバッグビルドだけ、`BANTO_HUB_LOOPBACK_HTTP=1` で loopback の http を pin なしで受ける
-/// 決まりを選べる。配布物はリリースビルドなので製品には入らない（この分岐はコードごと
-/// 消える）。結合テストの模擬 Hub は loopback の http（Hub の発行は loopback の相手にしか
-/// 出さないので LAN にできない）。デスクトップ（src-tauri）には足さない。
-#[cfg(debug_assertions)]
-fn hub_tls_policy() -> crate::hub_tls::HubTlsPolicy {
-    if std::env::var("BANTO_HUB_LOOPBACK_HTTP").is_ok_and(|v| v == "1") {
-        eprintln!(
-            "chronogazer-server: BANTO_HUB_LOOPBACK_HTTP=1: loopback の Hub へ http で接続します（開発・E2E 用）"
-        );
-        crate::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev()
-    } else {
-        crate::hub_tls::HubTlsPolicy::service_only()
-    }
-}
-
 /// `chronogazer-server` のエンジンの設定（[`lock`]・[`lock_held`] で同じ）。
 fn engine_config(data_base: PathBuf, db_path: PathBuf, host: ChronoGazerHost) -> EngineConfig {
     EngineConfig {
@@ -595,12 +545,6 @@ fn engine_config(data_base: PathBuf, db_path: PathBuf, host: ChronoGazerHost) ->
         service_data_root: None,
         db_pin: crate::engine::DbPin::Off,
         db_path,
-        // 本物は排他を取った後に `OpenedServer::start` が渡す（`with_key_store`）。
-        key_store: Arc::new(FailedKeyStore::new(
-            "Hub の API キーの保存先をまだ開いていません",
-        )),
-        hub_tls: hub_tls_policy(),
-        attach_hub: true,
         host,
         listen: EngineListen::Disabled,
         seed_viewer_public: false,
@@ -697,16 +641,15 @@ impl OpenedServer {
         self.opened.settings()
     }
 
-    /// 起動の後半: 設定から待ち受けの形 → エンジン（`key_store` を使う）→
+    /// 起動の後半: 設定から待ち受けの形 → エンジン →
     /// `run\endpoint.json`。失敗は分類して [`StartFailure`]。
-    pub async fn start(self, key_store: Arc<dyn KeyStore>) -> Result<StartedServer, StartFailure> {
+    pub async fn start(self) -> Result<StartedServer, StartFailure> {
         let OpenedServer {
             opened,
             layout,
             host,
             run_dir,
         } = self;
-        let opened = opened.with_key_store(key_store);
         start_opened(opened, layout, host, run_dir).await
     }
 }

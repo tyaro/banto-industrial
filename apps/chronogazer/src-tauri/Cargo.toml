@@ -57,14 +57,8 @@ tokio = { workspace = true, features = ["sync", "time"] }
 futures-util = { workspace = true }
 # OS keyring storage for the auto-login credential (spec M11). See the
 # workspace `Cargo.toml`'s comment on this dependency for why it lives only
-# here and not on `chronogazer-core`. #392 B2-4b: the self-issued banto-hub API
-# key no longer lives here (#332 put it in the keyring) - it moved to the DPAPI
-# file store under the data root (`chronogazer_core::key_store`, decision 4).
+# here and not on `chronogazer-core`.
 keyring = { workspace = true }
-# #332 / #392 B2-4b: names the `KeyStore` trait object the desktop hands the
-# engine (`desktop_key_store` in `src/lib.rs`, opened by
-# `chronogazer_core::key_store::open_key_store`).
-banto-hub-bootstrap = { path = "../../../crates/banto-hub-bootstrap" }
 # #392 B2-4c: シェルの起動判定・見張りで SCM を照会する（`shell::observe_scm` が
 # `WindowsServiceManager` を作る）。`chronogazer-core` が既に使っている同じ path crate
 # で、Cargo.lock にパッケージは増えない。

@@ -45,7 +45,7 @@
 //!   **既存の DACL に** `(A;;CCLCRPWP;;;<Operators>)` を 1 つ足す（照会・開始・停止
 //!   だけ。`DC`・`WD`・`WO`・`SD` は渡さない - `banto_service_elev` のモジュール doc）。
 //! - **データの ACL**（`grant-data-acl`、O2。#623 PR-3 で**設定モードへの修復**に位置づけを
-//!   変えた - 設計 §3.5）: ルート → `secrets\` → `secrets\hub-keys\` の順に、
+//!   変えた - 設計 §3.5）: ルート → `secrets\` の順に、
 //!   [`data_acl_plan`] のとおり開く・作る・断るを**先に全部済ませ**、それから
 //!   `PinnedDir::relax_tree`（`banto-safe-root`。設定モードの形 = SYSTEM・Administrators に
 //!   フル、インストール利用者に「変更」、所有者 Administrators、保護された DACL）を
@@ -169,7 +169,7 @@ pub enum Action {
     SetupOperators,
     /// サービスの DACL に Operators の ACE（`CCLCRPWP`）を足す。
     GrantServiceAcl,
-    /// データのルート・`secrets\`・`secrets\hub-keys\` の ACL。
+    /// データのルート・`secrets\` の ACL。
     GrantDataAcl,
     /// 自動開始（遅延）。
     AutostartEnable,
@@ -783,7 +783,7 @@ enum Parent<'a, P> {
     /// ルート: 親はパスで辿らずに開いて [`guard::check_root_parent`] で確かめる（無ければ
     /// 何も作らずに断る）。開いた親は `slot` に入れて、呼ぶ側が最後まで持つ。
     RootParent(&'a mut Option<P>),
-    /// `secrets\`・`secrets\hub-keys\`: 確かめ済みの 1 つ上のフォルダのハンドル。
+    /// `secrets\`: 確かめ済みの 1 つ上のフォルダのハンドル。
     Pinned(&'a P),
 }
 
@@ -1248,7 +1248,6 @@ fn grant_service_acl<O: ElevOps>(ops: &O, out: Out<'_>) -> i32 {
 enum DataDir {
     Root,
     Secrets,
-    HubKeys,
 }
 
 impl DataDir {
@@ -1256,7 +1255,6 @@ impl DataDir {
         match self {
             Self::Root => "データのルート",
             Self::Secrets => "秘密の置き場（secrets）",
-            Self::HubKeys => "Hub の API キーの保存先（secrets\\hub-keys）",
         }
     }
 }
@@ -1358,7 +1356,7 @@ fn grant_data_acl_with<O: ElevOps>(ops: &O, in_use: InUsePolicy, out: Out<'_>) -
     let elevated_user = ops.current_user_sid().ok();
     let elevated_user = elevated_user.as_ref().map(InstallUserSid::as_str);
     let layout = DataLayout::new(root);
-    // 開いたフォルダは最後まで持つ（ルート → secrets → hub-keys の順）。ルートを開いた
+    // 開いたフォルダは最後まで持つ（ルート → secrets の順）。ルートを開いた
     // ら、下の期待のパスは**ルートの本当のパス**から組み立てる（ルートの祖先がジャンク
     // ションでも、下を「本当のルート\secrets」と比べれば、別の場所を開かされていたら
     // 気づく。監査 Must 1）。無いフォルダは、確かめ済みの 1 つ上のハンドルを基準に作る
@@ -1420,21 +1418,6 @@ fn grant_data_acl_with<O: ElevOps>(ops: &O, in_use: InUsePolicy, out: Out<'_>) -
         Ok(None) => unreachable!("secrets は作る"),
         Err(code) => return code,
     };
-    let hub_keys = match prepare_dir(
-        ops,
-        DataDir::HubKeys,
-        &layout.hub_keys_dir(),
-        &real_root.join("secrets").join("hub-keys"),
-        Parent::Pinned(&secrets.0),
-        &known,
-        &sid,
-        elevated_user,
-        false,
-        out,
-    ) {
-        Ok(found) => found,
-        Err(code) => return code,
-    };
     // 書く（1 回。ルートの木の全体、下から順にルートを最後に）。
     let report = match root_pinned.relax_tree(&mode_for(&sid)) {
         Ok(report) => report,
@@ -1462,17 +1445,13 @@ fn grant_data_acl_with<O: ElevOps>(ops: &O, in_use: InUsePolicy, out: Out<'_>) -
     };
     out(describe(DataDir::Root, layout.root(), root_created));
     out(describe(DataDir::Secrets, &layout.secrets_dir(), secrets.1));
-    if let Some((_, created)) = &hub_keys {
-        out(describe(DataDir::HubKeys, &layout.hub_keys_dir(), *created));
-    }
     out(out_line(&format!(
         "{}: 下のフォルダ・ファイル {} 件を書き直しました（ルートは最後。印のファイルはそのまま）",
         DataDir::Root.label(),
         report.written
     )));
     emit_skips(DataDir::Root, &report.skipped, out);
-    // 開いた順の逆に閉じる（hub-keys → secrets → ルート → ルートの親）。A1 はその後。
-    drop(hub_keys);
+    // 開いた順の逆に閉じる（secrets → ルート → ルートの親）。A1 はその後。
     drop(secrets);
     drop(root_pinned);
     drop(root_parent);

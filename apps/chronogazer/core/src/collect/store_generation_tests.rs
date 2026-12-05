@@ -18,7 +18,6 @@ use crate::collect::{
     CollectorService, Readout,
 };
 use crate::engine::{EngineConfig, EngineListen, EngineRuntime, EngineStartError, RunningEngine};
-use crate::hub::UnavailableKeyStore;
 use crate::instance_lock::ChronoGazerHost;
 use crate::store_generation::{ClaimError, StoreRefusal, MARKER_FILE_NAME};
 use crate::test_support::TempDir;
@@ -33,9 +32,6 @@ fn config(dir: &Path) -> EngineConfig {
         service_data_root: None,
         db_pin: crate::engine::DbPin::Off,
         db_path: dir.join("chronogazer.sqlite3"),
-        key_store: Arc::new(UnavailableKeyStore),
-        hub_tls: crate::hub_tls::HubTlsPolicy::production(),
-        attach_hub: false,
         host: ChronoGazerHost::Desktop,
         listen: EngineListen::Disabled,
         seed_viewer_public: false,

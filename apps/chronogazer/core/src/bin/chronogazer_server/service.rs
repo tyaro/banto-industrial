@@ -41,12 +41,12 @@
 //!     （改ざんを見つけたら緩め直して 5、I/O なら緩め直して 3）。
 //! 11. セキュリティの変化の見張り（`SecurityWatch`）と定期の確かめ直し（`recheck`、60 秒）を
 //!     始める。どちらかが落ちたら、エンジンを止め・DB を閉じ・**締めたまま**終了コード 5。
-//! 12. 今の起動（`start::start_server`: DB → Hub のキー → エンジン）。DB のパスは
+//! 12. 今の起動（`start::start_server`: DB → エンジン）。DB のパスは
 //!     `reopen_path_checked` で確かめてからリストア予約の適用に渡し、適用の後・`init_db` の
 //!     前に本体・`-wal`・`-shm` を握ったルートで運用モードの形のまま握って（`pin_sqlite_checked`。
 //!     `-journal` は握らず、在ればリンクでないかを確かめる）その組で開き、pool を閉じ終えるまで
 //!     握る（#623 PR2b、`engine::DbPin::InRoot`）。`run\endpoint.json` は握った `run\` に
-//!     ハンドル基準、Hub のキーは `FileSecretStore::open_in`。動き始めたら Running を報告し、完了の行（件数・所要時間）。
+//!     ハンドル基準。動き始めたら Running を報告し、完了の行（件数・所要時間）。
 //! 13. 4〜12 の間は START_PENDING の checkpoint を進める（`report_start_progress`、1 秒ごと）。
 //!     この間 SCM は STOP を 1061／1052 で断る。
 //!
@@ -88,7 +88,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use banto_hub_bootstrap::KeyStore;
 use banto_safe_root::guard::KnownFolders;
 use banto_safe_root::mode::{
     AbortReason, CloseAbort, MarkerError, MarkerOutcome, Progress, RecheckFailure, RelaxReport,
@@ -103,7 +102,6 @@ use banto_service_control::{
     uninstall_service, ServiceContext, ServiceExit, ServiceProgram, StopSignal,
 };
 use chronogazer_core::instance_lock::{acquire_for_db_in, ChronoGazerHost, InstanceLockFailure};
-use chronogazer_core::key_store::open_key_store_in;
 use chronogazer_core::paths::{resolve_data_root_from_env, DataLayout, DB_FILE_NAME};
 use chronogazer_core::server_host::{
     self, LockedServer, StartFailure, StartedServer, EXIT_ALREADY_RUNNING, EXIT_LEFT_TIGHT,
@@ -169,7 +167,6 @@ const BACKUP_WAIT_LOG: Duration = Duration::from_secs(60);
 /// 管理するフォルダの key（`open_managed` の spec）。
 const LOGS_KEY: &str = "logs";
 const RUN_KEY: &str = "run";
-const HUB_KEYS_KEY: &str = "hub-keys";
 
 /// 日次ログの置き場（締める前に開く。設計 §3.1 の 6）。
 const LOGS_SPEC: ManagedSpec = ManagedSpec {
@@ -181,7 +178,7 @@ const LOGS_SPEC: ManagedSpec = ManagedSpec {
 
 /// 締めた後に開く残りの管理するフォルダ（設計 §6.1。`data.dir` が外部でも `data` は握る -
 /// 無ければ作って締めた形で置くだけで、外部の置き場には触れない）。
-const MANAGED_SPECS: [ManagedSpec; 9] = [
+const MANAGED_SPECS: [ManagedSpec; 8] = [
     ManagedSpec {
         key: "data",
         parent: None,
@@ -232,12 +229,6 @@ const MANAGED_SPECS: [ManagedSpec; 9] = [
         key: "secrets",
         parent: None,
         name: "secrets",
-        create: true,
-    },
-    ManagedSpec {
-        key: HUB_KEYS_KEY,
-        parent: Some("secrets"),
-        name: "hub-keys",
         create: true,
     },
 ];
@@ -767,14 +758,10 @@ impl ServerProgram {
             }
         };
         let run = Arc::new(rest.take(RUN_KEY).expect("spec にある"));
-        let hub_keys = rest.take(HUB_KEYS_KEY).expect("spec にある");
         let rest = Arc::new(rest);
         {
-            let mut marked: Vec<(&str, &ManagedDir)> = vec![
-                (LOGS_KEY, logs.as_ref()),
-                (RUN_KEY, run.as_ref()),
-                (HUB_KEYS_KEY, &hub_keys),
-            ];
+            let mut marked: Vec<(&str, &ManagedDir)> =
+                vec![(LOGS_KEY, logs.as_ref()), (RUN_KEY, run.as_ref())];
             for key in rest.keys() {
                 marked.push((key, rest.get(key).expect("keys から")));
             }
@@ -826,7 +813,6 @@ impl ServerProgram {
             run.clone(),
             Some(mode.operation().clone()),
         );
-        let key_store = open_key_store_in(hub_keys, mode.operation().clone());
         let held = Held {
             root: root.clone(),
             logs: logs.clone(),
@@ -848,13 +834,12 @@ impl ServerProgram {
             }
         };
 
-        // 12. 今の起動（DB → Hub のキー → エンジン）。
+        // 12. 今の起動（DB → エンジン）。
         let hooks = ServiceHooks {
             program: self,
             ctx,
             aborted: AtomicBool::new(false),
             locked: Mutex::new(Some(locked)),
-            key_store: Mutex::new(Some(key_store)),
             opened_log: Mutex::new(Some((log.clone(), Box::new(|_| {}), None))),
         };
         let started = runtime.with(|runtime| {
@@ -1257,7 +1242,7 @@ impl ServerProgram {
                 .map_err(|err| err.to_string())?;
             watchers.threads.push(thread);
         }
-        // 定期の確かめ直し（握ったフォルダとルート）。`hub-keys` は保存先が使うたびに確かめる。
+        // 定期の確かめ直し（握ったフォルダとルート）。
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         watchers.stop_recheck = Some(stop_tx);
         let interval = self.recheck_interval;
@@ -1462,8 +1447,6 @@ struct ServiceHooks<'a> {
     aborted: AtomicBool,
     /// 既に A1 を取って組んだ `LockedServer`。
     locked: Mutex<Option<LockedServer>>,
-    /// 握った `hub-keys` で開いた Hub のキーの保存先（開けなければ起動を止める）。
-    key_store: Mutex<Option<Result<Arc<dyn KeyStore>, String>>>,
     /// 既に開いた日次ログ（向け直しも済み）。
     opened_log: Mutex<Option<OpenedLog>>,
 }
@@ -1502,19 +1485,6 @@ impl StartHooks for ServiceHooks<'_> {
     fn log_opened(&self, _flush: Flush, _record: Option<LineSink>) {
         // 本体が既に登録している（`attach_log`）。
         self.ctx.report_start_progress(START_WAIT_HINT);
-    }
-
-    fn key_store(
-        &self,
-        _layout: &DataLayout,
-        _access: &chronogazer_core::paths::DirAccessSource,
-    ) -> Result<(Arc<dyn KeyStore>, Option<String>), String> {
-        self.key_store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .expect("start_server は 1 回だけ")
-            .map(|store| (store, None))
     }
 
     fn finish_start_failure(&self, code: i32) -> i32 {

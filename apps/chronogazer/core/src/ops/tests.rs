@@ -2,7 +2,6 @@
 //! 挙動は `crate::rest` のテストが確かめる（PR5a で変えていない）。
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use banto_tags::{CollectionGroupService, PlcConnectionService, TagService};
 use serde_json::{json, Value};
@@ -10,7 +9,6 @@ use serde_json::{json, Value};
 use super::*;
 use crate::api_keys::KeyScopes;
 use crate::db::{migrate_memory, Db};
-use crate::settings::SettingsService;
 
 struct Fixture {
     pool: sqlx::SqlitePool,
@@ -24,42 +22,18 @@ async fn fixture() -> Fixture {
     let pool = migrate_memory().await.expect("migrate_memory");
     let drivers = crate::test_support::drivers();
     let audit = AuditLogService::new(Db::Sqlite(pool.clone()));
-    let hub = HubService::new(
-        SettingsService::new(Db::Sqlite(pool.clone())),
-        Arc::new(crate::hub::UnavailableKeyStore),
-        crate::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev(),
-    )
-    .await
-    .expect("HubService::new");
-    // `registry_changed` が登録済みの hub タグを読み直せるように（本番と同じ）。
-    hub.attach_registry(pool.clone());
     let display_groups = DisplayGroupService::new(pool.clone());
     Fixture {
         registry: RegistryOps {
-            plc_connections: PlcConnectionService::with_registry(pool.clone(), drivers.clone())
-                .accept_hub_connections(),
-            collection_groups: CollectionGroupService::with_registry(pool.clone(), drivers.clone())
-                .accept_hub_connections(),
-            tags: TagService::with_registry(pool.clone(), drivers.clone()).accept_hub_connections(),
+            plc_connections: PlcConnectionService::with_registry(pool.clone(), drivers.clone()),
+            collection_groups: CollectionGroupService::with_registry(pool.clone(), drivers.clone()),
+            tags: TagService::with_registry(pool.clone(), drivers.clone()),
             display_groups: display_groups.clone(),
-            hub: hub.clone(),
             audit: audit.clone(),
             drivers: drivers.clone(),
         },
         display_groups: DisplayGroupOps {
             display_groups,
-            registrar: crate::hub_tags::HubTagRegistrar {
-                plc_connections: PlcConnectionService::with_registry(pool.clone(), drivers.clone())
-                    .accept_hub_connections(),
-                collection_groups: CollectionGroupService::with_registry(
-                    pool.clone(),
-                    drivers.clone(),
-                )
-                .accept_hub_connections(),
-                tags: TagService::with_registry(pool.clone(), drivers.clone())
-                    .accept_hub_connections(),
-            },
-            hub,
             audit: audit.clone(),
         },
         thresholds: ThresholdOps {
@@ -326,63 +300,6 @@ async fn config_key_operates_collection_through_the_shared_function() {
     assert_eq!(
         detail(raw),
         json!({ "collectState": outcome.status.as_str(), "pending": outcome.pending })
-    );
-}
-
-/// 記録項目を消すと `registry_changed` が呼ばれ、Hub の購読の登録から外れる
-/// （MCP だけ `registry_changed` を忘れる、が起きないこと）。
-///
-/// 反証: `RegistryOps::delete_tag` の `self.hub.registry_changed()` を消すと、
-/// 購読に `L.G.a` が残ってここで落ちる。
-#[tokio::test]
-async fn deleting_a_tag_calls_registry_changed() {
-    let f = fixture().await;
-    let row = |external_name: &str, name: &str| crate::hub_tags::HubTagRow {
-        external_name: external_name.to_owned(),
-        name: name.to_owned(),
-        data_type: "f32".to_owned(),
-        unit: None,
-        decimals: None,
-    };
-    let registered = crate::hub_tags::register_from_hub(
-        &f.pool,
-        &f.registry.plc_connections,
-        &f.registry.collection_groups,
-        &f.registry.tags,
-        crate::hub_tags::HubTagRegistration {
-            collection_group_id: None,
-            new_group: Some(crate::hub_tags::NewHubGroup {
-                name: "g".to_owned(),
-                period_ms: 1000,
-            }),
-            tags: vec![row("L.G.a", "a"), row("L.G.b", "b")],
-        },
-    )
-    .await
-    .unwrap();
-    assert!(registered.ok);
-    // 登録を購読に反映しておく（`register_from_hub` 自体は呼ばない）。
-    f.registry.hub.registry_changed().await;
-    assert_eq!(f.registry.hub.subscription().await.registered.len(), 2);
-
-    let a = registered
-        .tags
-        .iter()
-        .find(|tag| tag.name == "a")
-        .expect("tag a");
-    f.registry
-        .delete_tag(&key("config"), &Via::Mcp { tool: "delete_tag" }, a.id)
-        .await
-        .expect("delete_tag");
-    assert_eq!(
-        f.registry.hub.subscription().await.registered,
-        vec!["L.G.b".to_owned()]
-    );
-    let rows = audit_rows(&f.pool).await;
-    let last = rows.last().expect("audit");
-    assert_eq!(
-        (last.0.as_str(), last.1.as_str(), last.4.as_str()),
-        ("delete", "tags", "mcp")
     );
 }
 
