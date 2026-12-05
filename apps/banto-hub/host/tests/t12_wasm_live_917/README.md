@@ -62,7 +62,7 @@ $env:BANTO_MODBUS_LIVE_917_MANIFEST='<path>/modbus-917-manifest.json'
 # 任意: $env:BANTO_WASM_LIVE_917_UDP_PORT='5000'; $env:BANTO_WASM_LIVE_917_E4='1'; $env:BANTO_WASM_LIVE_917_HUB_FRAME='3e'
 
 # 直接経路（1 ポート 1 接続なので 1 本ずつ、--test-threads=1）
-cargo +1.98.1 test -p banto-hub-host --test slmp_wasm_live_917 --locked r_s0 -- --ignored --nocapture --test-threads=1
+cargo +1.98.1 test -p banto-hub-host --features wasm-test-fixtures --test slmp_wasm_live_917 --locked r_s0 -- --ignored --nocapture --test-threads=1
 #   r_s0_udp_discovery / q_s0_udp_discovery
 #   r_s1_e1_e2_frame_3e_and_own_route / q_s1_…
 #   r_s2_a2_w_word_bit_read / q_s2_…
@@ -71,7 +71,7 @@ cargo +1.98.1 test -p banto-hub-host --test slmp_wasm_live_917 --locked r_s0 -- 
 #   r_s5_f_word_bit_write_readback_restore / q_s5_…
 #   r_s6_c1_string_write_readback_restore / q_s6_…
 #   r_s7_e4_udp_word_write_readback_restore / q_s7_…（BANTO_WASM_LIVE_917_E4=1 のときだけ送る）
-cargo +1.98.1 test -p banto-hub-host --test modbus_wasm_live_917 --locked modbus_a1 -- --ignored --nocapture --test-threads=1
+cargo +1.98.1 test -p banto-hub-host --features wasm-test-fixtures --test modbus_wasm_live_917 --locked modbus_a1 -- --ignored --nocapture --test-threads=1
 #   modbus_a1_coil_only_probe_connects_with_one_fc1_read
 #   modbus_b1_register_bit_write_without_fc22_is_refused_before_send
 #   modbus_b2_fc15_coils_and_fc6_register_write_readback_restore
@@ -79,7 +79,7 @@ cargo +1.98.1 test -p banto-hub-host --test modbus_wasm_live_917 --locked modbus
 #   modbus_udp_probe_records_whether_the_slave_answers
 
 # Hub REST 経路
-cargo +1.98.1 test -p banto-hub-host --test t12_connection_test --locked wasm_live_917_test::hub_r_read -- --ignored --nocapture --test-threads=1
+cargo +1.98.1 test -p banto-hub-host --features wasm-test-fixtures --test t12_connection_test --locked wasm_live_917_test::hub_r_read -- --ignored --nocapture --test-threads=1
 #   hub_r_read_stages_e1_e2_a2_d1_d3_g1_c1 / hub_q_read_…
 #   hub_r_write_stages_f_c1_readback_restore / hub_q_write_…
 #   hub_modbus_a1_coil_only_connection_test
