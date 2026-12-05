@@ -18,9 +18,12 @@
 //! - [`route`][]: 元ごとの読み分け「2 段目 / 1 段目 / 欠測」（§6）と、tstore のファイルを
 //!   消してよいかの判定（§8）。
 //! - [`overlap`][]: 同じ日の元どうしの時刻の重なりの検出（§7。範囲は閉区間）。
+//! - [`raw_parquet`][]: 生の値の Parquet の書き出し（横持ち・zstd・自分で意味を語る key-value の
+//!   メタデータ。§4.2）と、ハッシュの作り方（成果物はファイルのバイト列の SHA-256、古い元の中身の
+//!   ハッシュは読んだ行から作る。§4.3）。
 //!
-//! Parquet の書き出し（横持ち・メタデータ）は次の PR、集計は段 2、締める処理と保持の削除への
-//! 配線は段 3。
+//! 生の値と版を同じトランザクションで読む tstore の口は次の PR、集計は段 2、締める処理と保持の
+//! 削除への配線は段 3。
 //!
 //! ## 決めた約束
 //!
@@ -45,13 +48,18 @@
 //! 形（`YYYYMMDD-NNN.sqlite3`）だけは [`source::parse_source_file_name`] が同じ規則で読む
 //! （tstore の `schema.rs` の `parse_data_file_name` と合わせる）。
 //!
-//! **ハッシュの作り方**: 印のハッシュ（成果物・古い元の中身）は文字列として運ぶだけ。計算と
-//! 作り方の決定は書き出しの側（次の PR）で、検査は [`verify::ArtifactHasher`] で外から渡す。
+//! 行の読み出しも呼ぶ側の仕事: tstore の `ColumnMeta`・`GroupMeta`・`Sample` を
+//! [`RawColumn`]・[`RawGroup`]・[`RawRow`] に写して [`RawParquetWriter`]・[`ContentHasher`] に渡す。
+//!
+//! **ハッシュの作り方**: 印（[`manifest`]）はハッシュを文字列として運ぶだけで、作り方は
+//! [`raw_parquet`] が決める。検査は [`verify::ArtifactHasher`] で外から渡す（同じ作り方の
+//! [`FileSha256`]）。
 
 pub mod manifest;
 pub mod naming;
 pub mod overlap;
 pub mod publish;
+pub mod raw_parquet;
 pub mod route;
 pub mod source;
 pub mod verify;
@@ -64,6 +72,11 @@ pub use overlap::{find_overlaps, Overlap, SourceSpans};
 pub use publish::{
     next_generation, publish_generation, publish_steps, read_manifest, PublishError, PublishStep,
     ReadManifestError,
+};
+pub use raw_parquet::{
+    file_column_names, ContentHasher, FileSha256, RawColumn, RawColumnMetadata, RawFileMetadata,
+    RawGroup, RawGroupMetadata, RawParquetError, RawParquetWriter, RawRow, WrittenArtifact,
+    RAW_FORMAT_VERSION, RAW_METADATA_KEY,
 };
 pub use route::{
     may_delete_tstore_file, route_sources, valid_manifest, ExcludedTagTier, SourceRoute, Tier,

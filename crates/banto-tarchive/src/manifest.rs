@@ -59,7 +59,7 @@ pub enum SourceVersion {
     /// トランザクションで読んだ値。
     DataVersion(i64),
     /// 版の数を持たない古いファイルのための、書き出しのときに読んだ行から作った中身のハッシュ。
-    /// 作り方は書き出しの側（次の PR）が決め、ここでは文字列として比べるだけ。
+    /// 作り方は [`crate::raw_parquet::ContentHasher`]。ここでは文字列として比べるだけ。
     ContentHash(String),
 }
 
@@ -86,7 +86,8 @@ pub struct ArtifactEntry {
     pub path: String,
     /// バイト数。
     pub size: u64,
-    /// 中身のハッシュ。作り方は書き出しの側（次の PR）が決め、ここでは空でない文字列として運ぶ。
+    /// 中身のハッシュ（ファイルのバイト列の SHA-256 の小文字の 16 進。[`crate::raw_parquet`]）。
+    /// ここでは空でない文字列として運ぶ。
     pub hash: String,
     /// どのグループか（[`GroupSpan::key`]）。
     pub group_key: String,
