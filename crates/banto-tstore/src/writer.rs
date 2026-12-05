@@ -692,16 +692,7 @@ impl Inner {
                 query_builder.build().execute(&mut *tx).await?;
             }
         }
-        // 元の版を同じトランザクションで進める（設計書 historian-archive-design §4.3）。
-        // WAL・upsert（`ON CONFLICT DO UPDATE`）では、上書きしてもファイルの大きさ・
-        // 行数が変わらないので、別のトランザクションや外から見える量では変更を
-        // 見逃す。鍵の無い古いファイルは 0 行の UPDATE で何もしない（途中から
-        // 数え始めた版は誤解のもとなので、鍵を後から足さない）。
-        sqlx::query(
-            "UPDATE tstore_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'data_version'",
-        )
-        .execute(&mut *tx)
-        .await?;
+        // 元の版（`data_version`）は `samples_<n>` のトリガが同じトランザクションで進める。
         tx.commit().await?;
 
         if let Some(flushed) = self.buffers.remove(&date) {
@@ -2590,7 +2581,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn data_version_advances_once_per_writing_flush_including_upserts() {
+    async fn data_version_advances_on_writing_flushes_including_upserts() {
         let dir = TempDir::new("data-version");
         let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
             .await
@@ -2602,19 +2593,21 @@ mod tests {
             .await
             .unwrap();
         writer.flush().await.unwrap();
-        assert_eq!(version_of(&dir).await, Some(1));
+        let v1 = version_of(&dir).await.unwrap();
+        assert!(v1 > 0, "行を書いたら増える: {v1}");
 
-        // 空の flush では進まない。
+        // 空の flush では変わらない。
         writer.flush().await.unwrap();
-        assert_eq!(version_of(&dir).await, Some(1));
+        assert_eq!(version_of(&dir).await, Some(v1));
 
-        // 同じ ptime の上書き（行数は変わらない）でも進む。
+        // 同じ ptime の上書き（行数は変わらない）でも増える。
         writer
             .append("g1", DAY1_START_MS, &[Some(9.0), None])
             .await
             .unwrap();
         writer.flush().await.unwrap();
-        assert_eq!(version_of(&dir).await, Some(2));
+        let v2 = version_of(&dir).await.unwrap();
+        assert!(v2 > v1, "{v2} > {v1}");
         assert_eq!(read_g1(&dir).await.len(), 1);
 
         writer
@@ -2622,8 +2615,50 @@ mod tests {
             .await
             .unwrap();
         writer.flush().await.unwrap();
-        assert_eq!(version_of(&dir).await, Some(3));
+        assert!(version_of(&dir).await.unwrap() > v2);
         writer.close().await.unwrap();
+    }
+
+    /// 書き手を通さない直接の書き込み（旧版の書き手や手での編集のふり）でも、
+    /// ファイルのトリガで版が進む（PR #1416 のレビュー）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn data_version_advances_on_direct_writes_that_bypass_the_writer() {
+        let dir = TempDir::new("data-version-direct");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        writer
+            .append("g1", DAY1_START_MS, &[Some(1.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        writer.close().await.unwrap();
+
+        let path = list_data_files(dir.path()).expect("list")[0].path.clone();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("direct open");
+
+        let before = version_of(&dir).await.unwrap();
+        sqlx::query(
+            "INSERT INTO samples_1 (ptime, c1, c2) VALUES (?, 7.0, NULL)              ON CONFLICT(ptime) DO UPDATE SET c1 = excluded.c1, c2 = excluded.c2",
+        )
+        .bind(DAY1_START_MS)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let after_upsert = version_of(&dir).await.unwrap();
+        assert!(after_upsert > before, "{after_upsert} > {before}");
+
+        sqlx::query("DELETE FROM samples_1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(version_of(&dir).await.unwrap() > after_upsert);
+        pool.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2637,7 +2672,7 @@ mod tests {
             .await
             .unwrap();
         writer.flush().await.unwrap();
-        assert_eq!(version_of(&dir).await, Some(1));
+        let v1 = version_of(&dir).await.unwrap();
 
         break_inserts(&writer).await;
         writer
@@ -2645,11 +2680,11 @@ mod tests {
             .await
             .unwrap();
         writer.flush().await.expect_err("flush must fail");
-        assert_eq!(version_of(&dir).await, Some(1), "巻き戻ったら進まない");
+        assert_eq!(version_of(&dir).await, Some(v1), "巻き戻ったら進まない");
 
         repair_inserts(&writer).await;
         writer.flush().await.unwrap();
-        assert_eq!(version_of(&dir).await, Some(2));
+        assert!(version_of(&dir).await.unwrap() > v1);
         writer.close().await.unwrap();
     }
 
@@ -2665,6 +2700,15 @@ mod tests {
                 .execute(&inner.pool)
                 .await
                 .unwrap();
+            for suffix in ["ins", "upd", "del"] {
+                // AssertSqlSafe: 固定の識別子だけ。
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP TRIGGER samples_1_dv_{suffix}"
+                )))
+                .execute(&inner.pool)
+                .await
+                .unwrap();
+            }
         }
         writer
             .append("g1", DAY1_START_MS, &[Some(1.0), None])
