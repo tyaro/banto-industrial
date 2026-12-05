@@ -2,7 +2,9 @@
 
 banto-industrial のリリースノート。日付は JST。バージョンは [SemVer](https://semver.org/lang/ja/) 準拠（`publish = false` のワークスペースで、タグはリポジトリ状態の目印）。
 
-## 未リリース
+## v0.3.0-alpha.7 — 2026-12-05（アルファ）
+
+alpha.6 の次の配布物で、変更は ChronoGazer の Hub 経由のつなぎの削除（#1324 段 5）だけです。DB マイグレーションは banto-tags の `0028`（Hub と ChronoGazer の両方）と ChronoGazer の `0110` が加わります。配布物と検査和の一覧（`SHA256SUMS-hub.txt`・`SHA256SUMS-chronogazer.txt`）の形は alpha.6 と同じです。この版全体の実機確認は済んでいません。
 
 ChronoGazer の Hub 経由の専用のつなぎを消しました（#1324 段 5）。**v0.3.0-alpha.6 で配布済みの機能の削除で、互換はありません**（オーナー決定 2026-12-05）。Hub の値は、Hub の OPC UA サーバー（`opc.tcp://127.0.0.1:4840/`。既定で無効なので Hub の設定で有効にする）から OPC UA のドライバで読みます。手順は ChronoGazer の README の「OPC UA でつなぐ」と「alpha.6 から上げるとき」。
 
