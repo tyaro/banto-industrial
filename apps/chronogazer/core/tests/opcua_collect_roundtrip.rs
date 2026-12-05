@@ -26,6 +26,12 @@
 //!   購読が張り直される、
 //! * (g) 購読で、同じ接続の収集グループ 2 つ（2 つ目は 1 つ目と同じノードと別のノード）が
 //!   和集合の購読から値を受ける、
+//! * サーバー側で MonitoredItem の登録を数え（banto-opcua v0.3.6 の
+//!   `RunningServer::monitored_items`）、購読の試験が周期 Read に戻っても通ってしまうのを
+//!   防ぐ: 周期 Read は 4 タグとも `created == 0`、購読は 1。値の変化の後も増えず、
+//!   再接続（新しいサーバーは 0 から数える）の後は購読で再登録されて 1。2 グループで
+//!   共有するノードも `created == 1`・`live == 1`（二重登録なし）。再接続の確認に `live` は
+//!   使わない（突然の切断ではセッションの期限切れまで減らない）、
 //! * (f) 同じ構成で `simulation = true` の `opcua` 接続にすると、SimDevice の値で現在値が
 //!   good になる（記録されない規則は `simulation_not_recorded.rs`）。
 //!
@@ -460,20 +466,76 @@ fn subscribe_settings() -> serde_json::Value {
     })
 }
 
+/// 値の読み方。サーバー側の MonitoredItem の登録数（`created`）で、ドライバが
+/// どちらの経路を通ったかを区別する。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadPath {
+    /// 周期 Read（既定）。MonitoredItem は作られない（`created == 0`）。
+    Read,
+    /// 購読。タグごとに 1 つ作られる（`created == 1`）。
+    Subscribe,
+}
+
+impl ReadPath {
+    fn settings(self) -> serde_json::Value {
+        match self {
+            Self::Read => json!({}),
+            Self::Subscribe => subscribe_settings(),
+        }
+    }
+    /// 1 つのサーバー（立てて 0 から数える）で、1 つのタグが持つはずの `created`。
+    fn expected_created(self) -> u64 {
+        match self {
+            Self::Read => 0,
+            Self::Subscribe => 1,
+        }
+    }
+}
+
+/// サーバー側が数えた、タグの Value の MonitoredItem の作成の累計（banto-opcua v0.3.6）。
+fn created_of(server: &RunningServer, name: &str) -> u64 {
+    server
+        .monitored_items(CONNECTION, GROUP, name)
+        .expect("monitored_items")
+        .created
+}
+
+/// 4 タグ（Temp・Flag・Frac・Aging）の `created` が `expect` になるまで待つ。
+async fn wait_created(server: &RunningServer, what: &str, expect: u64) {
+    wait_until(what, || async {
+        let all = ["Temp", "Flag", "Frac", "Aging"]
+            .iter()
+            .all(|n| created_of(server, n) == expect);
+        if all {
+            Ok(())
+        } else {
+            Err("まだ".to_string())
+        }
+    })
+    .await;
+}
+
+/// 4 タグの `created` が `expect` のまま（増減していない）。
+fn assert_created(server: &RunningServer, what: &str, expect: u64) {
+    for n in ["Temp", "Flag", "Frac", "Aging"] {
+        assert_eq!(created_of(server, n), expect, "{what}: {n} の created");
+    }
+}
+
 /// 周期 Read（既定）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() {
-    roundtrip_body(json!({})).await;
+    roundtrip_body(ReadPath::Read).await;
 }
 
 /// 同じ (a)〜(e) を購読（`readMode = subscribe`）でも固定する。再接続後はセッションが
 /// 作り直され、購読が張り直されて値が届くこと。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opcua_subscribe_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() {
-    roundtrip_body(subscribe_settings()).await;
+    roundtrip_body(ReadPath::Subscribe).await;
 }
 
-async fn roundtrip_body(extra_settings: serde_json::Value) {
+async fn roundtrip_body(path: ReadPath) {
     let dir = TempDir::new();
     let pool = init_db(&dir.path().join("chronogazer.sqlite3"))
         .await
@@ -483,7 +545,7 @@ async fn roundtrip_body(extra_settings: serde_json::Value) {
     let server = start_server(0).await;
     let port = server.local_addr().port();
     let endpoint = server.endpoint().to_owned();
-    let ids = register_with(&pool, &endpoint, false, extra_settings).await;
+    let ids = register_with(&pool, &endpoint, false, path.settings()).await;
     let svc = CollectorService::new(
         pool.clone(),
         data_dir.clone(),
@@ -550,6 +612,8 @@ async fn roundtrip_body(extra_settings: serde_json::Value) {
         hi == 25.5
     })
     .await;
+    // 経路の区別: 購読ならサーバーで 4 タグとも登録が 1 つ、周期 Read なら 0。
+    wait_created(&server, "経路ごとの登録数になる", path.expected_created()).await;
 
     // (c) i16 に小数（1.5）: そのタグだけ bad、保存行は null、ほかは good のまま。
     set_double(&server, "Frac", 1.5, Quality::Good);
@@ -623,6 +687,9 @@ async fn roundtrip_body(extra_settings: serde_json::Value) {
     )
     .await;
 
+    // 値の変化を確かめた後も登録は増えない（毎周期の読みで作り直さない）。
+    assert_created(&server, "値の変化の後", path.expected_created());
+
     // (e) サーバーを止める → bad。同じポートで立て直す → 自動で good。
     server.shutdown().await.expect("server stops");
     wait_current(
@@ -651,6 +718,16 @@ async fn roundtrip_body(extra_settings: serde_json::Value) {
         QualityView::Good,
         |v| v == Some(30.0),
     )
+    .await;
+    // 新しいサーバーは 0 から数える。購読は再接続で張り直されて 1、周期 Read は 0 のまま。
+    wait_until("再接続後の温度の登録数", || async {
+        let n = created_of(&server, "Temp");
+        if n == path.expected_created() {
+            Ok(())
+        } else {
+            Err(format!("Temp の created = {n}"))
+        }
+    })
     .await;
     wait_history(
         &svc,
@@ -792,6 +869,13 @@ async fn opcua_subscribe_serves_two_groups_on_one_connection() {
         |_, hi| hi == 44.5,
     )
     .await;
+    // 共有ノード（Temp）も別ノード（Extra）も登録は 1 つだけ（二重登録なし）。
+    for n in ["Temp", "Extra"] {
+        let c = server
+            .monitored_items(CONNECTION, GROUP, n)
+            .expect("monitored_items");
+        assert_eq!((c.created, c.live), (1, 1), "{n} の登録（二重登録なし）");
+    }
     svc.stop().await.expect("収集を停止できる");
     server.shutdown().await.expect("server stops");
     pool.close().await;
