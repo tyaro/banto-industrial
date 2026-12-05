@@ -1,12 +1,18 @@
 //! 時刻の重なりの検出（設計書 §7「時刻の重なり」、§5）。
 //!
-//! 同じ日の元どうしで、**同じグループ（鍵が同じ）**の `ptime` の範囲が重なるものを列挙する。
+//! 渡された元どうしで、**同じグループ（鍵が同じ）**の `ptime` の範囲が重なるものを列挙する。
 //! 重なりがあると、元ごとの集計をそのまま合わせられない（上書きされた古い値も数えてしまう）
 //! ので、重なる区間だけの補正の集計を作る（集計そのものは段 2）。
 //!
 //! **範囲は閉区間**: `ptime_min_ms`・`ptime_max_ms` はどちらも実際にある行の時刻なので、
 //! 一方の最大ともう一方の最小が**ちょうど同じ**なら、同じ時刻の行が両方にあり、重なりとする
 //! （重なる区間は 1 点）。1 ms でも離れていれば重ならない。
+//!
+//! **日付では絞らない**: `TsWriter::append` は書き先の日付を `ptime` ではなく書く時の時計で選び、
+//! 読む側（`banto-tstore` の `findable.rs`）は「ファイルの日の 0 時 − 24 時間 ≦ `ptime` <
+//! 日の 0 時 + 48 時間」の `ptime` を許すので、同じ `ptime` が日付の違うファイルに入りうる
+//! （真夜中をまたぐ・時計の変化）。呼ぶ側は、その日のファイルだけでなく、`ptime` が入りうる
+//! 前後の日のファイルも渡す（上の窓から、D 日の `ptime` が入りうるのは D−1・D・D+1 日のファイル）。
 //!
 //! 範囲の重なりは「同じ時刻の行がある」ことの必要条件で、十分条件ではない（範囲が重なっても
 //! 同じ時刻の行が 1 つも無いことはある）。突き合わせて確かめるのは補正の集計の側。
@@ -37,10 +43,10 @@ pub struct Overlap<'a> {
     pub end_ms: i64,
 }
 
-/// 同じ日（元のファイル名の日付）の元どうしの重なりを全部返す。
+/// 渡された元どうしの重なりを全部返す。
 ///
-/// 日付の違う元どうしは比べない（tstore は行を `ptime` のローカルの暦日のファイルへ入れるので、
-/// 日をまたいで重ならない）。同じ元（[`SourceRef::same_source`]）を 2 度渡しても、自分自身
+/// 日付（元のファイル名の日付）の違う元どうしも比べる（日をまたいで同じ `ptime` が入りうる。
+/// モジュールの doc）。渡す範囲は呼ぶ側の責任。同じ元（[`SourceRef::same_source`]）を 2 度渡しても、自分自身
 /// とは比べない。結果は、先に書かれた方 → 後から書かれた方 → グループの鍵、の順。
 pub fn find_overlaps<'a>(sources: &[SourceSpans<'a>]) -> Vec<Overlap<'a>> {
     let mut ordered: Vec<SourceSpans<'a>> = sources.to_vec();
@@ -48,9 +54,7 @@ pub fn find_overlaps<'a>(sources: &[SourceSpans<'a>]) -> Vec<Overlap<'a>> {
     let mut overlaps = Vec::new();
     for (i, earlier) in ordered.iter().enumerate() {
         for later in &ordered[i + 1..] {
-            if earlier.source.date() != later.source.date()
-                || earlier.source.same_source(later.source)
-            {
+            if earlier.source.same_source(later.source) {
                 continue;
             }
             let mut found: Vec<Overlap<'a>> = earlier
@@ -167,21 +171,36 @@ mod tests {
     }
 
     #[test]
-    fn sources_of_different_dates_are_not_compared() {
+    fn sources_of_different_dates_are_compared_by_range() {
         let today = source("20261205-001.sqlite3", Some("a1"), 10);
         let next = source("20261206-001.sqlite3", Some("a2"), 20);
-        let groups = [span("g", 0, 100)];
-        let sources = [
-            SourceSpans {
-                source: &today,
-                groups: &groups,
-            },
-            SourceSpans {
-                source: &next,
-                groups: &groups,
-            },
-        ];
-        assert_eq!(find_overlaps(&sources), []);
+        let run = |a: GroupSpan, b: GroupSpan| {
+            let (ga, gb) = ([a], [b]);
+            let sources = [
+                SourceSpans {
+                    source: &next,
+                    groups: &gb,
+                },
+                SourceSpans {
+                    source: &today,
+                    groups: &ga,
+                },
+            ];
+            find_overlaps(&sources)
+                .into_iter()
+                .map(|o| {
+                    assert_eq!((o.earlier, o.later), (&today, &next));
+                    (o.group_key.to_string(), o.start_ms, o.end_ms)
+                })
+                .collect::<Vec<_>>()
+        };
+        // 日付が違っても範囲が重なれば重なり（真夜中をまたいだ同じ ptime）。
+        assert_eq!(
+            run(span("g", 0, 100), span("g", 50, 200)),
+            [("g".to_string(), 50, 100)]
+        );
+        // 範囲が離れていれば返らない。
+        assert_eq!(run(span("g", 0, 100), span("g", 101, 200)), []);
     }
 
     #[test]

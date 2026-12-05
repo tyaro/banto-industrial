@@ -225,6 +225,23 @@ impl Manifest {
                 return invalid(format!("ファイル {} が一覧に 2 度あります", file.path));
             }
         }
+        // 行のあったグループは、生の値の成果物をちょうど 1 つ持つ。`groups` を残して `files` を
+        // 空にした印が「そろった」扱いになり、tstore のファイルを消してよいと判断されるのを防ぐ。
+        // 集計（1 分・1 時間）の成果物は段 2 で入るので、いまは要求しない。`groups` も `files` も
+        // 空の印（行の無い元）はそのまま通る。
+        for group in &self.groups {
+            let raw = self
+                .files
+                .iter()
+                .filter(|file| file.group_key == group.key && file.kind == ArtifactKind::Raw)
+                .count();
+            if raw != 1 {
+                return invalid(format!(
+                    "グループ {} の生の値のファイルが {raw} 個です（ちょうど 1 つ必要）",
+                    group.key
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -456,6 +473,24 @@ mod tests {
         let mut value = full;
         value["source"]["file_name"] = serde_json::json!("../20261205-001.sqlite3");
         assert!(matches!(read(&value), Err(ManifestError::Json(_))));
+    }
+
+    #[test]
+    fn every_group_needs_exactly_one_raw_file() {
+        // groups が 1 つで files が空 → 断る。
+        let mut m = sample();
+        m.groups.truncate(1);
+        m.files.clear();
+        assert!(matches!(m.validate(), Err(ManifestError::Invalid(_))));
+        // groups が 2 つで raw が 1 つだけ（集計だけが残るグループ）→ 断る。
+        let mut m = sample();
+        m.files.remove(1);
+        assert!(matches!(m.validate(), Err(ManifestError::Invalid(_))));
+        // 両方空（行の無い元）→ 通る。
+        let mut m = sample();
+        m.groups.clear();
+        m.files.clear();
+        assert!(m.validate().is_ok());
     }
 
     #[test]

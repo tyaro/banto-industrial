@@ -110,7 +110,8 @@ impl SourceRoute<'_> {
 /// 後ろに来る順（[`cmp_write_order`]）なので、同じ時刻の値は後ろの元のものを使えばよい。
 ///
 /// `tstore_files` に同じ元を 2 度入れない（入れたら最初の 1 つを使う）。日付では絞らない
-/// （渡した全部の元について答える）。
+/// （渡した全部の元について答える。読む日の値は前後の日のファイルにもありうるので、呼ぶ側は
+/// その日だけでなく `ptime` が入りうる前後の日のファイルも渡す）。
 pub fn route_sources<'a>(
     tstore_files: &'a [TstoreFile],
     manifests: &'a [CheckedManifest],
