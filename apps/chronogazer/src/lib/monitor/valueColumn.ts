@@ -6,8 +6,7 @@
  * `tag:<id>` で引くだけで、書式・品質の文言は `penView`（`monitorLogic.ts`）と
  * `qualityLabel` をそのまま使う（新しい言い回しを増やさない）。
  *
- * - 登録済みのタグ（`tagId`）だけ引く。ChronoGazer に未登録の Hub のタグ（`hubTag`）は
- *   値を取りに行かず「未登録」の印を出す。
+ * - 登録済みのタグ（`tagId`）だけ引く。
  * - 表にキーが無い（収集を始めた後に足した・まだ一度も読めていない）ときは「—」だけ。
  *   「未収集」などの状態表示は PR3 で行う。
  * - 取得できない理由（収集が動いていない・読めない）は行ごとに出さず、
@@ -18,9 +17,6 @@ import { penView, NO_VALUE, valuesStaleNote, type PenState } from './monitorLogi
 import type { CurrentSampleView } from '../banto/collectAdmin';
 import type { ValuesState } from './valuesPoller.svelte';
 
-/** 「未登録」の印（値の列は「—」）。 */
-export const UNREGISTERED_VALUE_LABEL = '未登録';
-
 /** 収集が動いていないときの一文（列の近くに一度だけ出す）。 */
 export const VALUES_NOT_RUNNING_NOTE = '収集が動いていないため、現在値は表示できません。';
 
@@ -28,10 +24,10 @@ export const VALUES_NOT_RUNNING_NOTE = '収集が動いていないため、現�
 export interface ValueCell {
 	/** 値（単位つき）。出せなければ「—」。 */
 	text: string;
-	/** 品質の文言（`qualityLabel` 由来か「未登録」）。無ければ `null`。 */
+	/** 品質の文言（`qualityLabel` 由来）。無ければ `null`。 */
 	quality: string | null;
-	/** 色分け用。`unregistered` = Hub にだけあるタグ。`none` = 品質を出さない。 */
-	state: PenState | 'unregistered' | 'none';
+	/** 色分け用。`none` = 品質を出さない。 */
+	state: PenState | 'none';
 }
 
 const NO_THRESHOLDS = {
@@ -46,8 +42,6 @@ const EMPTY_CELL: ValueCell = { text: NO_VALUE, quality: null, state: 'none' };
 export type ValueTarget =
 	/** 登録済みのタグ。 */
 	| { kind: 'tag'; tagId: number }
-	/** ChronoGazer に未登録の Hub のタグ。 */
-	| { kind: 'hub' }
 	/** タグ未選択・登録できない行。 */
 	| { kind: 'none' };
 
@@ -63,8 +57,6 @@ export function valueCell(
 	>,
 	values: Readonly<Record<string, CurrentSampleView>> | null
 ): ValueCell {
-	if (target.kind === 'hub')
-		return { text: NO_VALUE, quality: UNREGISTERED_VALUE_LABEL, state: 'unregistered' };
 	if (target.kind === 'none' || values === null) return EMPTY_CELL;
 	const sample = values[`tag:${target.tagId}`];
 	if (sample === undefined) return EMPTY_CELL;

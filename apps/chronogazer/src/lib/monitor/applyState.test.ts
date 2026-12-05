@@ -25,21 +25,20 @@ function running(tagKeys: string[], exclusions: ExclusionView[] = []): Collector
 	return { state: 'running', groups: 1, tags: tagKeys.length, tagKeys, exclusions };
 }
 const on = { enabled: true, collectionGroupId: 5 };
-const pen = { tagId: 1, hubTag: null };
+const pen = { tagId: 1 };
 
 describe('isPenUnsaved', () => {
-	it('hubTag のペンと、基準に無い tagId のペンは未保存', () => {
-		expect(isPenUnsaved({ tagId: null, hubTag: {} }, new Set([1]))).toBe(true);
-		expect(isPenUnsaved({ tagId: 2, hubTag: null }, new Set([1]))).toBe(true);
-		expect(isPenUnsaved({ tagId: 1, hubTag: null }, new Set([1]))).toBe(false);
-		expect(isPenUnsaved({ tagId: null, hubTag: null }, new Set([1]))).toBe(false);
+	it('基準に無い tagId のペンは未保存', () => {
+		expect(isPenUnsaved({ tagId: 2 }, new Set([1]))).toBe(true);
+		expect(isPenUnsaved({ tagId: 1 }, new Set([1]))).toBe(false);
+		expect(isPenUnsaved({ tagId: null }, new Set([1]))).toBe(false);
 	});
 });
 
 describe('penApplyState', () => {
 	const cases: [string, Parameters<typeof penApplyState>, string, string][] = [
 		['未保存は他より優先', [pen, true, on, running(['tag:1'])], 'unsaved', '未保存'],
-		['タグ未選択', [{ tagId: null, hubTag: null }, false, undefined, null], 'none', ''],
+		['タグ未選択', [{ tagId: null }, false, undefined, null], 'none', ''],
 		['登録情報が無い', [pen, false, undefined, running([])], 'unknown', '不明'],
 		[
 			'無効（収集が止まっていても）',

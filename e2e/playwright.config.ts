@@ -170,16 +170,7 @@ export default defineConfig({
 				// The account `create-admin` makes (e2e/first-admin.ts).
 				BANTO_E2E_ADMIN_USERNAME: E2E_ADMIN.username,
 				BANTO_E2E_ADMIN_PASSWORD: E2E_ADMIN.password,
-				BANTO_E2E_ADMIN_DISPLAY_NAME: E2E_ADMIN.displayName,
-				// #383 段階3 P5: Hub の API キーをプロセス内メモリに置き、収集にも
-				// Hub を繋ぐ（`user-simulator-monitor-hub.spec.ts` がモック Hub 相手に
-				// Hub 経由のタグの収集を通す）。既定の banto-serve は OS キーリングが無く、
-				// Hub 経由の接続を収集しない。
-				BANTO_HUB_MEMORY_KEYS: '1',
-				// #644: モック Hub は 127.0.0.1 の http。banto-serve の既定（製品と同じ、
-				// loopback は証明書を pin した https だけ）では断られるので、開発・E2E 用に
-				// loopback の http を受ける決まりを選ぶ（`chronogazer_core::hub_tls`）。
-				BANTO_HUB_LOOPBACK_HTTP: '1'
+				BANTO_E2E_ADMIN_DISPLAY_NAME: E2E_ADMIN.displayName
 			}
 		},
 		{

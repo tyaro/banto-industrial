@@ -116,8 +116,7 @@ export class ChronoGazerRegistry {
 		if (errors.length === 0 && this.connections.some((c) => c.name === name && c.id !== selfId)) {
 			errors.push({ field: 'name', message: '同じ名前の接続があります' });
 		}
-		// `hub` は Hub 接続の「有効」の切り替えの更新でだけ送られる（ドライバの一覧には出ない）。
-		if (input.protocol !== 'hub' && !this.drivers.some((d) => d.id === input.protocol)) {
+		if (!this.drivers.some((d) => d.id === input.protocol)) {
 			errors.push({ field: 'protocol', message: 'このデモで使えるドライバではありません' });
 		}
 		if (errors.length > 0) throw new DemoValidationError(errors);
