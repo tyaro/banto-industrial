@@ -49,5 +49,7 @@ pub(crate) struct FileMeta {
     pub created_at_ms: i64,
     pub local_date: LocalDate,
     pub config_hash: String,
+    /// 作成時の乱数の id。古いファイルには無い。
+    pub file_id: Option<String>,
     pub groups: Vec<GroupMeta>,
 }

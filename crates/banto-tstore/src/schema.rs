@@ -18,7 +18,12 @@
 //! ## Table layout (format_version 1)
 //!
 //! - `tstore_meta(key TEXT PRIMARY KEY, value TEXT)`: `format_version`,
-//!   `created_at_ms`, `local_date` (`YYYYMMDD`), `config_hash`
+//!   `created_at_ms`, `local_date` (`YYYYMMDD`), `config_hash`, `file_id`,
+//!   `data_version`. `file_id` は作成時の乱数（32 桁の 16 進）で、同じ名前で作り直された
+//!   ファイルを見分ける。`data_version` は各 `samples_<n>` の行の変更 1 件ごとに
+//!   1 以上進む単調な数（0 から。`samples_<n>` の AFTER INSERT/UPDATE/DELETE トリガで進めるので、
+//!   トリガのある旧版の書き手や外からの書き込みでも進む。PR #1416 のレビュー）。
+//!   `file_id`・`data_version` は任意の鍵で、無い古いファイルも開ける。
 //! - `tstore_groups(group_key TEXT PRIMARY KEY, group_name, period_ms, table_name)`
 //! - `tstore_columns(group_key, column_name, column_index, tag_key, tag_name,
 //!   data_type, unit, decimals)`, `PRIMARY KEY (group_key, column_name)`
@@ -213,6 +218,16 @@ pub(crate) async fn create_schema(
             .execute(&mut *tx)
             .await?;
     }
+    // `file_id`: 乱数は SQLite に作らせる（依存を増やさない）。`data_version` は 0 から。
+    // 進めるのは writer の flush（同じトランザクション）。
+    sqlx::query(
+        "INSERT INTO tstore_meta (key, value) VALUES ('file_id', lower(hex(randomblob(16))))",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO tstore_meta (key, value) VALUES ('data_version', '0')")
+        .execute(&mut *tx)
+        .await?;
 
     for (group_index, group) in config.groups.iter().enumerate() {
         let table_name = table_name_for_index(group_index);
@@ -240,6 +255,23 @@ pub(crate) async fn create_schema(
         sqlx::query(sqlx::AssertSqlSafe(create_table))
             .execute(&mut *tx)
             .await?;
+
+        // `data_version` はトリガで進める（PR #1416 のレビュー）。トリガはファイルに
+        // 残るので、この版を知らない旧版の書き手や外からの書き込みでも、書き込みと
+        // 同じトランザクションで版が進む。`ON CONFLICT DO UPDATE` の上書きは UPDATE の
+        // トリガを起こす。鍵の無い古いファイルは 0 行の UPDATE で何もしない。
+        for (suffix, event) in [("ins", "INSERT"), ("upd", "UPDATE"), ("del", "DELETE")] {
+            // AssertSqlSafe: 識別子は `table_name_for_index` が作る `samples_<n>` と
+            // 固定の接尾辞だけで、呼び出し元の key は含まれない。
+            let trigger = format!(
+                "CREATE TRIGGER {table_name}_dv_{suffix} AFTER {event} ON {table_name} BEGIN \
+                 UPDATE tstore_meta SET value = CAST(value AS INTEGER) + 1 \
+                 WHERE key = 'data_version'; END"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(trigger))
+                .execute(&mut *tx)
+                .await?;
+        }
 
         for (tag_index, tag) in group.tags.iter().enumerate() {
             let column_name = column_name_for_index(tag_index);
@@ -304,6 +336,7 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
     let mut created_at_ms: Option<i64> = None;
     let mut local_date: Option<LocalDate> = None;
     let mut config_hash: Option<String> = None;
+    let mut file_id: Option<String> = None;
     for row in meta_rows {
         let key: String = row.get("key");
         let value: String = row.get("value");
@@ -312,6 +345,7 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
             "created_at_ms" => created_at_ms = value.parse().ok(),
             "local_date" => local_date = LocalDate::parse_yyyymmdd(&value),
             "config_hash" => config_hash = Some(value),
+            "file_id" => file_id = Some(value),
             _ => {}
         }
     }
@@ -383,6 +417,7 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
         created_at_ms,
         local_date,
         config_hash,
+        file_id,
         groups,
     })
 }
