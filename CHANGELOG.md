@@ -6,7 +6,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ChronoGazer の Hub 経由の専用のつなぎを消しました（#1324 段 5）。**v0.3.0-alpha.6 で配布済みの機能の削除で、互換はありません**（オーナー決定 2026-12-05）。Hub の値は、Hub の OPC UA サーバー（`opc.tcp://127.0.0.1:4840/`。既定で無効なので Hub の設定で有効にする）から OPC UA のドライバで読みます。手順は ChronoGazer の README の「OPC UA でつなぐ」と「alpha.6 から上げるとき」。
 
-アルファ版のため、移行の手当（付け替え・手順書）はしません。alpha.6 の ChronoGazer のために Hub で発行された API キーは Hub に残るので、要らなければ Hub の管理画面で失効してください。
+アルファ版のため、移行の手当（付け替え・手順書）はしません。旧い設定が要るなら、**新しい版のセットアップの前に** ChronoGazer を止めて DB と履歴の保存先を退避してください（インストーラは上書きの前に動いていたサービスを再開するので、セットアップの途中で移行が始まります）。alpha.6 の ChronoGazer のために Hub で発行された API キーは Hub に残ります。失効するのは **ChronoGazer 専用で、ほかで使っていないと確かめられたキーだけ**にしてください。共有のキー・手で採用したキーもあり、名前だけでは判別できないので、**判別できなければ失効しないでください**。
 
 - ChronoGazer の画面から Hub 経由のつなぎを消しました（#1407）。「設定 > Hub接続」、記録のタグの「Hub から追加」、ペンの選択の Hub のカタログがなくなり、ペンは登録済みのタグ（`tagId`）だけで指します。
 - ChronoGazer の Rust から Hub 経由のつなぎを消しました（#1408）。REST の `/api/hub*` と `POST /api/tags/from-hub`、Tauri の Hub のコマンド、MCP と表示グループの `hubTag`・`hubTagGroup`、Hub の API キーの保存（`secrets\hub-keys\`。サービスと elev も作りません）がなくなります。ChronoGazer は `banto-hub-bootstrap`・`banto-tagclient`・`banto-hub-tls-trust`・`banto-secret-store` に依存しなくなりました（crate は Hub・Sink・temp-scada などが使うので残します）。

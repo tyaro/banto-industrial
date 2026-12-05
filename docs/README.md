@@ -156,7 +156,7 @@ v0.2.0-alpha.20: 狭幅（≤900px）でタグ登録・タグモニタの左ツ�
   **banto-hub 側は変更ゼロ**。`admin`/`write:` はコードでホワイトリスト拒否、失効は自分が発行した
   id だけ。**relay-wright への配線は保留**（relay-wright は 2026-09-17 のオーナー決定で凍結、
   2026-09-24 に main から退避、plan.md §4b）。選んだタグの購読は #383 段階1 で実装済み。詳細は
-  [banto-hub-client-bootstrap.md](hub/banto-hub-client-bootstrap.md)。**【2026-12-05】ChronoGazer の Hub 自動接続は #1324 段 5 で消した（OPC UA に替えた）。`banto-hub-bootstrap` は temp-scada が使うので残る。alpha.6 の ChronoGazer が発行させた Hub のキーは Hub に残るので、要らなければ Hub の管理画面で失効する（ChronoGazer の README の「alpha.6 から上げるとき」）。**
+  [banto-hub-client-bootstrap.md](hub/banto-hub-client-bootstrap.md)。**【2026-12-05】ChronoGazer の Hub 自動接続は #1324 段 5 で消した（OPC UA に替えた）。`banto-hub-bootstrap` は temp-scada が使うので残る。alpha.6 の ChronoGazer が発行させた Hub のキーは Hub に残るので、ChronoGazer 専用と確かめられたものだけ失効する（判別できなければ失効しない。ChronoGazer の README の「alpha.6 から上げるとき」）。**
 - **ChronoGazer の3ドライバ構成（#383、2026-09-17 オーナー決定）— 段階1・2 完了、段階3 は P4（登録の導線）まで実装**:
   ChronoGazer は単体で動く記録計として **SLMP / Modbus TCP / banto-hub 経由**の3ドライバを持つ、
   という方針を決めた。banto-hub 側も接続ドライバが増えていく想定で前2者は機能が被るが、現場 PC
