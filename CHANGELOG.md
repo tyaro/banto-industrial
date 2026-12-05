@@ -2,6 +2,10 @@
 
 banto-industrial のリリースノート。日付は JST。バージョンは [SemVer](https://semver.org/lang/ja/) 準拠（`publish = false` のワークスペースで、タグはリポジトリ状態の目印）。
 
+## 未リリース
+
+- banto を v11.4.0 に上げました（v11.1.0 から。Rust クレートと npm `@banto/*` とも。migration の追加なし）。画面では、長い値の入った狭い入力欄からキーボードでピッカーを開くとすぐ閉じていたのが直りました（banto#1153）。そのほかの変化は添付・バックアップまわりで、このリポジトリは添付を使わないので影響はありません。
+
 ## v0.3.0-alpha.7 — 2026-12-05（アルファ）
 
 alpha.6 の次の配布物で、変更は ChronoGazer の Hub 経由のつなぎの削除（#1324 段 5）だけです。DB マイグレーションは banto-tags の `0028`（Hub と ChronoGazer の両方）と ChronoGazer の `0110` が加わります。配布物と検査和の一覧（`SHA256SUMS-hub.txt`・`SHA256SUMS-chronogazer.txt`）の形は alpha.6 と同じです。この版全体の実機確認は済んでいません。
