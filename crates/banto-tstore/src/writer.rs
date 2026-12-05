@@ -2644,7 +2644,8 @@ mod tests {
 
         let before = version_of(&dir).await.unwrap();
         sqlx::query(
-            "INSERT INTO samples_1 (ptime, c1, c2) VALUES (?, 7.0, NULL)              ON CONFLICT(ptime) DO UPDATE SET c1 = excluded.c1, c2 = excluded.c2",
+            "INSERT INTO samples_1 (ptime, c1, c2) VALUES (?, 7.0, NULL) \
+             ON CONFLICT(ptime) DO UPDATE SET c1 = excluded.c1, c2 = excluded.c2",
         )
         .bind(DAY1_START_MS)
         .execute(&pool)

@@ -264,7 +264,9 @@ pub(crate) async fn create_schema(
             // AssertSqlSafe: 識別子は `table_name_for_index` が作る `samples_<n>` と
             // 固定の接尾辞だけで、呼び出し元の key は含まれない。
             let trigger = format!(
-                "CREATE TRIGGER {table_name}_dv_{suffix} AFTER {event} ON {table_name} BEGIN                  UPDATE tstore_meta SET value = CAST(value AS INTEGER) + 1                  WHERE key = 'data_version'; END"
+                "CREATE TRIGGER {table_name}_dv_{suffix} AFTER {event} ON {table_name} BEGIN \
+                 UPDATE tstore_meta SET value = CAST(value AS INTEGER) + 1 \
+                 WHERE key = 'data_version'; END"
             );
             sqlx::query(sqlx::AssertSqlSafe(trigger))
                 .execute(&mut *tx)
