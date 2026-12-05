@@ -8,9 +8,9 @@
 #             ├─ rust-doctest           （条件付き。並列で `cargo test --doc`。対象は rust と同じ）
 #             ├─ rust-test-build        （条件付き。テストを 1 回だけビルドして nextest archive にする。対象は rust と同じ）
 #             │    ├─ rust-test         （rust-test-build の後。アーカイブを 3 台にシャーディングして実行）
-#             │    └─ rust-wasm         （条件付き。WASM Hub components の ignored テスト。workspace 全体・WASM に関わる host のソース/試験・
-#             │                           banto-driver-wasm / banto-drivers に届く crate の変更のとき。main への push は docs だけでなければ走る（2026-11-22）。
-#             │                           rust-test-build の後で、アーカイブを再利用しテストはビルドしない。ゲストの wasm だけビルドする）
+#             │    └─ rust-wasm         （条件付き。WASM Hub components の ignored テスト。凍結中（2026-12-06）は WASM に関わる host のソース/試験・
+#             │                           crates/banto-driver-wasm/ の変更と手動の実行（workflow_dispatch）のときだけ。push・タグ・workspace 全体・
+#             │                           依存グラフで届くだけの変更では走らない。rust-test-build の後で、アーカイブを再利用しテストはビルドしない。ゲストの wasm だけビルドする）
 #             ├─ rust-db-source         （条件付き。PostgreSQL）
 #             ├─ linux-clippy           （条件付き。昇格まわりの 2 crate を ubuntu で）
 #             ├─ driver-api             （条件付き。公開する banto-driver-api・conformance の MSRV・features・semver）
@@ -48,10 +48,13 @@
 #   Rust 系のジョブ（rust・rust-test-build・rust-doctest・rust-test・rust-wasm・rust-db-source・linux-clippy・
 #   driver-api）は走らせない（2026-11-22 オーナー決定）。Rust が読む `static/`・`src-tauri/`・
 #   `core/`・`host/`・`installer/` と、Rust の試験が読む `bridgeLoad.fixtures.json` は今までどおり。
-# - rust-wasm は、host の WASM に関わるソース/試験（`wasm_plugins.rs`・`banto-hub.rs`・`win_service.rs`・tests/t12_*・*wasm*・
-#   tests/common・host の Cargo.toml）と、依存グラフで banto-driver-wasm / banto-drivers に届く
-#   共有 crate の変更のときだけ（PR）。host のほかの場所を壊した変更は PR では気づかず、main の
-#   push で初めて落ちうる。オーナーが受け入れた（2026-11-22）。
+# - rust-wasm は、凍結中（2026-12-06 オーナー決定「WASM ドライバへの移行はしばらく行わないので、
+#   凍結中は CI でも止める」、#1409）は、host の WASM に関わるソース/試験（`wasm_plugins.rs`・`banto-hub.rs`・
+#   `win_service.rs`・tests/t12_*・*wasm*・tests/common・host の Cargo.toml）・crates/banto-driver-wasm/**
+#   の変更と、手動の実行（workflow_dispatch）のときだけ。main への push・タグ・workspace 全体・依存グラフで
+#   banto-driver-wasm / banto-drivers に届くだけの変更では走らない。走らないとき rust_args は
+#   `--workspace --exclude banto-driver-wasm`（-p の列は banto-driver-wasm を入れない）で、wasmtime をビルドしない。
+#   凍結を解くときは ci-changes.mjs の `derive()` の条件を 2026-11-22 のものに戻す。
 # - `packages/**`（共通のフロントの部品。いまは packages/trend）は frontend-chronogazer
 #   （その中で部品の check・test も回す）。`packages/demo-backend`（デモの模擬）は両アプリが
 #   import するので frontend-hub も走る。
@@ -487,8 +490,8 @@ jobs:
   # `rust-test-build` から別ジョブに切り出した。rust-test-build の末尾に直列で付けると、
   # シャード（rust-test）が WASM の分だけ待たされてクリティカルパスに乗る。別ジョブなら
   # archive → シャードの流れと並列に走る。
-  # - 実行条件は旧ステップの `if:` と同じ（workspace 全体か `-p banto-hub-host` を含む）。
-  #   ci-changes.mjs の `run_wasm` に移した。
+  # - 実行条件は ci-changes.mjs の `run_wasm`（凍結中は WASM の周りのファイルの変更と手動の実行だけ。
+  #   2026-12-06）。旧ステップの `if:` は workspace 全体か `-p banto-hub-host` を含むときだった。
   # - #ci-speed（2026-11-20）: テストは自分でビルドせず、rust-test-build の nextest
   #   archive（artifact `nextest-archive`）を展開して走らせる。それまでは rust-cache が
   #   workspace の crate を戻さないので、毎回 `cargo test` でテストのバイナリを
