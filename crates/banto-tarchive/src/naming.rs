@@ -81,6 +81,46 @@ pub fn is_manifest_file_name(file_name: &str) -> bool {
     file_name.ends_with(MANIFEST_SUFFIX)
 }
 
+/// 最終の名前の印をほどいた姿（[`parse_manifest_file_name`]）。読めなかった印が、どの元の
+/// 何世代目かを名前だけから言うのに使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestName {
+    /// `YYYYMMDD-NNN`（tstore のファイル名から拡張子を除いた部分）。
+    pub stem: String,
+    /// 元の id。id の無い古い元（名前の中が [`NO_ID`]）は `None`。
+    pub file_id: Option<String>,
+    pub generation: u32,
+}
+
+impl ManifestName {
+    /// `source` の印の名前か（名前の日付・連番と id が同じ。[`SourceRef::same_source`] と同じ見方）。
+    pub fn names(&self, source: &SourceRef) -> bool {
+        self.stem == source.stem() && self.file_id.as_deref() == source.file_id()
+    }
+}
+
+/// 最終の名前の印（`<stem>.<id|noid>.g<NNNN>.manifest.json`）をほどく。一時の名前や、形の
+/// 合わない名前は `None`。[`manifest_file_name`] の逆。
+pub fn parse_manifest_file_name(name: &str) -> Option<ManifestName> {
+    let base = name.strip_suffix(MANIFEST_SUFFIX)?;
+    let mut parts = base.rsplitn(3, '.');
+    let generation = parts.next()?.strip_prefix('g')?;
+    let id = parts.next()?;
+    let stem = parts.next()?;
+    if generation.is_empty()
+        || !generation.bytes().all(|b| b.is_ascii_digit())
+        || id.is_empty()
+        || stem.is_empty()
+    {
+        return None;
+    }
+    Some(ManifestName {
+        stem: stem.to_string(),
+        file_id: (id != NO_ID).then(|| id.to_string()),
+        generation: generation.parse().ok()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +179,36 @@ mod tests {
             ArtifactKind::Raw,
             1
         )));
+    }
+
+    #[test]
+    fn a_final_manifest_name_round_trips() {
+        for id in [Some("aa"), None] {
+            let s = src(id);
+            let parsed = parse_manifest_file_name(&manifest_file_name(&s, 12)).unwrap();
+            assert_eq!(parsed.generation, 12);
+            assert_eq!(parsed.file_id.as_deref(), id);
+            assert!(parsed.names(&s));
+        }
+        let other_id = parse_manifest_file_name(&manifest_file_name(&src(Some("bb")), 1)).unwrap();
+        assert!(!other_id.names(&src(Some("aa"))));
+        assert!(!other_id.names(&src(None)));
+    }
+
+    #[test]
+    fn temp_and_garbage_names_are_not_final_manifest_names() {
+        let name = manifest_file_name(&src(Some("aa")), 1);
+        assert!(parse_manifest_file_name(&temp_file_name(&name)).is_none());
+        for bad in [
+            "",
+            "x.manifest.json",
+            "a.b.manifest.json",
+            "20261205-001.aa.g.manifest.json",
+            "20261205-001.aa.gx1.manifest.json",
+            "20261205-001.aa.1.manifest.json",
+            "20261205-001.aa.g0001.json",
+        ] {
+            assert!(parse_manifest_file_name(bad).is_none(), "{bad}");
+        }
     }
 }

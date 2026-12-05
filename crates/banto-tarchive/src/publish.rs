@@ -90,8 +90,9 @@ pub enum PublishError {
 }
 
 /// 置き場の根 `root`（もうあること）の下に、元の `<YYYY>/<MM>` のフォルダを作って返す
-/// （あれば何もしない）。新しく作ったフォルダは、親のフォルダの項目も確定する（unix。電源断で
-/// 新しい項目が消えないように）。
+/// （あれば何もしない）。作った・あったのどちらでも、親のフォルダの項目を毎回確定する（unix。
+/// 電源断で新しい項目が消えないように。作った後の確定に失敗してやり直したときも、ここで確かめ
+/// 直す）。同じ名前がフォルダでなければ失敗。
 pub fn ensure_archive_dir(root: &Path, source: &SourceRef) -> Result<PathBuf, PublishError> {
     let mut dir = root.to_path_buf();
     for part in naming::archive_subdir(source).components() {
@@ -102,10 +103,18 @@ pub fn ensure_archive_dir(root: &Path, source: &SourceRef) -> Result<PathBuf, Pu
             source,
         };
         match fs::create_dir(&dir) {
-            Ok(()) => sync_dir(&parent).map_err(io_error)?,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(io_error(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "同じ名前がフォルダではない",
+                    )));
+                }
+            }
             Err(err) => return Err(io_error(err)),
         }
+        sync_dir(&parent).map_err(io_error)?;
     }
     Ok(dir)
 }
@@ -271,6 +280,14 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn ensure_archive_dir_fails_when_a_file_is_in_the_way() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("2026"), b"x").unwrap();
+        let err = ensure_archive_dir(root.path(), &sample(1).source).unwrap_err();
+        assert!(matches!(err, PublishError::Io { .. }), "{err:?}");
     }
 
     #[test]
