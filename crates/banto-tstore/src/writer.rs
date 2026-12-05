@@ -692,6 +692,16 @@ impl Inner {
                 query_builder.build().execute(&mut *tx).await?;
             }
         }
+        // 元の版を同じトランザクションで進める（設計書 historian-archive-design §4.3）。
+        // WAL・upsert（`ON CONFLICT DO UPDATE`）では、上書きしてもファイルの大きさ・
+        // 行数が変わらないので、別のトランザクションや外から見える量では変更を
+        // 見逃す。鍵の無い古いファイルは 0 行の UPDATE で何もしない（途中から
+        // 数え始めた版は誤解のもとなので、鍵を後から足さない）。
+        sqlx::query(
+            "UPDATE tstore_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'data_version'",
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
 
         if let Some(flushed) = self.buffers.remove(&date) {
@@ -2534,6 +2544,138 @@ mod tests {
         assert_eq!(rows[0].1, vec![Some(1.0), None]);
         assert_eq!(rows[2].1, vec![Some(3.0), None]);
         assert_eq!(writer.dropped_rows(), 0);
+        writer.close().await.unwrap();
+    }
+
+    // --- #1306: file_id / data_version ---------------------------------------
+
+    async fn open_reader(dir: &TempDir) -> TsReader {
+        let files = list_data_files(dir.path()).expect("list");
+        TsReader::open(&files[0].path).await.expect("reader open")
+    }
+
+    async fn version_of(dir: &TempDir) -> Option<i64> {
+        let reader = open_reader(dir).await;
+        let v = reader.data_version().await.expect("data_version");
+        reader.close().await;
+        v
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_id_is_32_lowercase_hex_digits_and_differs_between_files() {
+        let dir_a = TempDir::new("file-id-a");
+        let dir_b = TempDir::new("file-id-b");
+        let a = TsWriter::open(dir_a.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        let b = TsWriter::open(dir_b.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        let ra = open_reader(&dir_a).await;
+        let rb = open_reader(&dir_b).await;
+        let id_a = ra.file_id().expect("file_id").to_string();
+        let id_b = rb.file_id().expect("file_id").to_string();
+        for id in [&id_a, &id_b] {
+            assert_eq!(id.len(), 32, "{id}");
+            assert!(
+                id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{id}"
+            );
+        }
+        assert_ne!(id_a, id_b);
+        ra.close().await;
+        rb.close().await;
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn data_version_advances_once_per_writing_flush_including_upserts() {
+        let dir = TempDir::new("data-version");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        assert_eq!(version_of(&dir).await, Some(0));
+
+        writer
+            .append("g1", DAY1_START_MS, &[Some(1.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(version_of(&dir).await, Some(1));
+
+        // 空の flush では進まない。
+        writer.flush().await.unwrap();
+        assert_eq!(version_of(&dir).await, Some(1));
+
+        // 同じ ptime の上書き（行数は変わらない）でも進む。
+        writer
+            .append("g1", DAY1_START_MS, &[Some(9.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(version_of(&dir).await, Some(2));
+        assert_eq!(read_g1(&dir).await.len(), 1);
+
+        writer
+            .append("g2", DAY1_START_MS + 1_000, &[Some(5.0)])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(version_of(&dir).await, Some(3));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn data_version_does_not_advance_when_the_flush_rolls_back() {
+        let dir = TempDir::new("data-version-rollback");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        writer
+            .append("g1", DAY1_START_MS, &[Some(1.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(version_of(&dir).await, Some(1));
+
+        break_inserts(&writer).await;
+        writer
+            .append("g1", DAY1_START_MS + 1_000, &[Some(2.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.expect_err("flush must fail");
+        assert_eq!(version_of(&dir).await, Some(1), "巻き戻ったら進まない");
+
+        repair_inserts(&writer).await;
+        writer.flush().await.unwrap();
+        assert_eq!(version_of(&dir).await, Some(2));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_without_file_id_and_data_version_opens_and_stays_without_them() {
+        let dir = TempDir::new("data-version-legacy");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        {
+            let inner = writer.inner.lock().await;
+            sqlx::query("DELETE FROM tstore_meta WHERE key IN ('file_id', 'data_version')")
+                .execute(&inner.pool)
+                .await
+                .unwrap();
+        }
+        writer
+            .append("g1", DAY1_START_MS, &[Some(1.0), None])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let reader = open_reader(&dir).await;
+        assert_eq!(reader.file_id(), None);
+        assert_eq!(reader.data_version().await.unwrap(), None);
+        reader.close().await;
         writer.close().await.unwrap();
     }
 

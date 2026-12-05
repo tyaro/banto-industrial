@@ -18,7 +18,10 @@
 //! ## Table layout (format_version 1)
 //!
 //! - `tstore_meta(key TEXT PRIMARY KEY, value TEXT)`: `format_version`,
-//!   `created_at_ms`, `local_date` (`YYYYMMDD`), `config_hash`
+//!   `created_at_ms`, `local_date` (`YYYYMMDD`), `config_hash`, `file_id`,
+//!   `data_version`. `file_id` は作成時の乱数（32 桁の 16 進）で、同じ名前で作り直された
+//!   ファイルを見分ける。`data_version` は行を書いたトランザクションのたびに 1 進む
+//!   （0 から。`file_id`・`data_version` は任意の鍵で、無い古いファイルも開ける）。
 //! - `tstore_groups(group_key TEXT PRIMARY KEY, group_name, period_ms, table_name)`
 //! - `tstore_columns(group_key, column_name, column_index, tag_key, tag_name,
 //!   data_type, unit, decimals)`, `PRIMARY KEY (group_key, column_name)`
@@ -213,6 +216,16 @@ pub(crate) async fn create_schema(
             .execute(&mut *tx)
             .await?;
     }
+    // `file_id`: 乱数は SQLite に作らせる（依存を増やさない）。`data_version` は 0 から。
+    // 進めるのは writer の flush（同じトランザクション）。
+    sqlx::query(
+        "INSERT INTO tstore_meta (key, value) VALUES ('file_id', lower(hex(randomblob(16))))",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO tstore_meta (key, value) VALUES ('data_version', '0')")
+        .execute(&mut *tx)
+        .await?;
 
     for (group_index, group) in config.groups.iter().enumerate() {
         let table_name = table_name_for_index(group_index);
@@ -304,6 +317,7 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
     let mut created_at_ms: Option<i64> = None;
     let mut local_date: Option<LocalDate> = None;
     let mut config_hash: Option<String> = None;
+    let mut file_id: Option<String> = None;
     for row in meta_rows {
         let key: String = row.get("key");
         let value: String = row.get("value");
@@ -312,6 +326,7 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
             "created_at_ms" => created_at_ms = value.parse().ok(),
             "local_date" => local_date = LocalDate::parse_yyyymmdd(&value),
             "config_hash" => config_hash = Some(value),
+            "file_id" => file_id = Some(value),
             _ => {}
         }
     }
@@ -383,6 +398,7 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
         created_at_ms,
         local_date,
         config_hash,
+        file_id,
         groups,
     })
 }

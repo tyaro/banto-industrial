@@ -33,6 +33,7 @@ pub struct Sample {
 pub struct TsReader {
     pool: SqlitePool,
     groups: Vec<GroupMeta>,
+    file_id: Option<String>,
     /// [`TsReader::open_in`] の Managed の握り（[`ReadOnlyFile`]。`pool` と同じ pool を持つ）。
     /// フィールドの順で `pool` より後に捨てる。
     file: Option<ReadOnlyFile>,
@@ -53,6 +54,7 @@ impl TsReader {
         Ok(Self {
             pool,
             groups: file_meta.groups,
+            file_id: file_meta.file_id,
             file: None,
         })
     }
@@ -72,6 +74,7 @@ impl TsReader {
         Ok(Self {
             pool: file.pool().clone(),
             groups: file_meta.groups,
+            file_id: file_meta.file_id,
             file: Some(file),
         })
     }
@@ -83,6 +86,29 @@ impl TsReader {
             Some(file) => file.close().await,
             None => self.pool.close().await,
         }
+    }
+
+    /// ファイルを作るときの乱数の id（32 桁の 16 進）。同じ名前で作り直されたファイルを
+    /// 見分ける。古いファイルには無い（`None`）。
+    pub fn file_id(&self) -> Option<&str> {
+        self.file_id.as_deref()
+    }
+
+    /// 行を書いたトランザクションのたびに 1 進む「元の版」を、呼ぶたびに読み直す。
+    /// 鍵の無い古いファイルは `Ok(None)`、数でなければ [`TstoreError::IncompatibleFile`]。
+    /// Parquet の書き出しは生の値と版を同じ読み取りのトランザクションで読む必要があり、
+    /// その口は後の PR（banto-tarchive）で足す。
+    pub async fn data_version(&self) -> Result<Option<i64>, TstoreError> {
+        let row = sqlx::query("SELECT value FROM tstore_meta WHERE key = 'data_version'")
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let value: String = row.get("value");
+        value.parse().map(Some).map_err(|_| {
+            TstoreError::IncompatibleFile("tstore_meta.data_version が不正です".to_string())
+        })
     }
 
     /// Every group this file describes, in the same order its `samples_<n>`
