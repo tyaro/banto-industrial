@@ -446,6 +446,10 @@ impl RawParquetWriter {
     /// 行を足す。`ptime` は前の呼び出しも含めて狭義の昇順。約束に合わない行が 1 つでもあれば、
     /// この呼び出しの行はどれも書かずに断る。
     pub fn write_rows(&mut self, rows: &[RawRow]) -> Result<(), RawParquetError> {
+        // 空の呼び出しは何もしない（下の `rows[0]` を読ませない）。
+        if rows.is_empty() {
+            return Ok(());
+        }
         let mut previous = self.last_ms;
         for row in rows {
             if row.values.len() != self.width {
@@ -912,6 +916,41 @@ mod tests {
         let written = writer.finish().unwrap();
         assert_eq!(written.rows, 2);
         assert_eq!((written.ptime_min_ms, written.ptime_max_ms), (10, 11));
+    }
+
+    #[test]
+    fn an_empty_call_in_the_middle_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty_call.parquet");
+        let mut writer = RawParquetWriter::create(&path, &src(), &group("g", 1, &["a"])).unwrap();
+        writer
+            .write_rows(&[row(10, &[Some(1.0)]), row(11, &[None])])
+            .unwrap();
+        // 前の呼び出しがあるとき（last_ms が入っている）の空の呼び出し。
+        writer.write_rows(&[]).unwrap();
+        writer.write_rows(&[row(12, &[Some(2.0)])]).unwrap();
+        let written = writer.finish().unwrap();
+        assert_eq!(written.rows, 3);
+        assert_eq!((written.ptime_min_ms, written.ptime_max_ms), (10, 12));
+        assert_eq!(written.hash, sha256_of(&path));
+    }
+
+    #[test]
+    fn an_empty_add_rows_does_not_change_the_content_hash() {
+        let rows = vec![row(1, &[Some(1.0), None]), row(2, &[Some(0.0), Some(2.5)])];
+        let plain = content_hash(&[("g", 1, 2, rows.clone())]);
+        let mut hasher = ContentHasher::new();
+        hasher.begin_group("g", 1, 2).unwrap();
+        hasher.add_rows(&rows[..1]).unwrap();
+        hasher.add_rows(&[]).unwrap();
+        hasher.add_rows(&rows[1..]).unwrap();
+        assert_eq!(hasher.finish(), plain);
+        // 最初に空を入れても同じ。
+        let mut first_empty = ContentHasher::new();
+        first_empty.begin_group("g", 1, 2).unwrap();
+        first_empty.add_rows(&[]).unwrap();
+        first_empty.add_rows(&rows).unwrap();
+        assert_eq!(first_empty.finish(), plain);
     }
 
     #[test]
