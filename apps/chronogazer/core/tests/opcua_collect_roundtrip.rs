@@ -21,6 +21,11 @@
 //!   保存行（集約前）は値なし（null）**、
 //! * (e) サーバーを止めると bad、**同じポートで立て直す**と自動で good に戻る
 //!   （broker の再接続）、
+//! * (a)〜(e) は周期 Read（既定）と購読（`readMode = subscribe`、発行 100ms・
+//!   サンプリング 50ms）の両方で同じ確認をする。購読では再接続でセッションが作り直され、
+//!   購読が張り直される、
+//! * (g) 購読で、同じ接続の収集グループ 2 つ（2 つ目は 1 つ目と同じノードと別のノード）が
+//!   和集合の購読から値を受ける、
 //! * (f) 同じ構成で `simulation = true` の `opcua` 接続にすると、SimDevice の値で現在値が
 //!   good になる（記録されない規則は `simulation_not_recorded.rs`）。
 //!
@@ -174,6 +179,7 @@ fn set_flag(server: &RunningServer, value: bool) {
 
 /// 登録したタグの id。
 struct Ids {
+    conn: i64,
     group: i64,
     temp: i64,
     flag: i64,
@@ -182,8 +188,25 @@ struct Ids {
 }
 
 /// レジストリ（本番と同じ、ドライバの登録簿つき）に「`opcua` 接続 1 / 収集グループ 1
-/// （100ms）/ 記録項目 4」を入れる。
+/// （100ms）/ 記録項目 4」を入れる（周期 Read）。
 async fn register(pool: &SqlitePool, endpoint: &str, simulation: bool) -> Ids {
+    register_with(pool, endpoint, simulation, json!({})).await
+}
+
+/// [`register`] に、接続の `settings` へ足す欄（`readMode` など）を渡せる版。
+async fn register_with(
+    pool: &SqlitePool,
+    endpoint: &str,
+    simulation: bool,
+    extra_settings: serde_json::Value,
+) -> Ids {
+    let mut settings = json!({ "endpointUrl": endpoint })
+        .as_object()
+        .cloned()
+        .expect("object");
+    if let Some(extra) = extra_settings.as_object() {
+        settings.extend(extra.clone());
+    }
     let drivers = EngineConfig::builtin_drivers();
     // 本番（REST・Tauri）と同じ入口: ドライバの `settings` で作る（平らな欄の
     // `create` は `opcua` を知らない旧い入力の規則）。
@@ -193,10 +216,7 @@ async fn register(pool: &SqlitePool, endpoint: &str, simulation: bool) -> Ids {
             protocol: "opcua".to_string(),
             enabled: true,
             simulation,
-            settings: json!({ "endpointUrl": endpoint })
-                .as_object()
-                .cloned()
-                .expect("object"),
+            settings,
             secrets: Default::default(),
         })
         .await
@@ -239,6 +259,7 @@ async fn register(pool: &SqlitePool, endpoint: &str, simulation: bool) -> Ids {
         async move { tags.create(input).await.expect("記録項目を登録できる").id }
     };
     Ids {
+        conn: conn.id,
         group: group.id,
         temp: add("温度", "Temp", "f64").await,
         flag: add("運転", "Flag", "bit").await,
@@ -430,8 +451,29 @@ async fn wait_history(
     .await;
 }
 
+/// 購読の速い値（確認の待ちを短くする）。
+fn subscribe_settings() -> serde_json::Value {
+    json!({
+        "readMode": "subscribe",
+        "publishingIntervalMs": 100,
+        "samplingIntervalMs": 50
+    })
+}
+
+/// 周期 Read（既定）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() {
+    roundtrip_body(json!({})).await;
+}
+
+/// 同じ (a)〜(e) を購読（`readMode = subscribe`）でも固定する。再接続後はセッションが
+/// 作り直され、購読が張り直されて値が届くこと。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opcua_subscribe_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() {
+    roundtrip_body(subscribe_settings()).await;
+}
+
+async fn roundtrip_body(extra_settings: serde_json::Value) {
     let dir = TempDir::new();
     let pool = init_db(&dir.path().join("chronogazer.sqlite3"))
         .await
@@ -441,7 +483,7 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
     let server = start_server(0).await;
     let port = server.local_addr().port();
     let endpoint = server.endpoint().to_owned();
-    let ids = register(&pool, &endpoint, false).await;
+    let ids = register_with(&pool, &endpoint, false, extra_settings).await;
     let svc = CollectorService::new(
         pool.clone(),
         data_dir.clone(),
@@ -620,6 +662,137 @@ async fn opcua_roundtrip_records_values_isolates_bad_and_stale_and_reconnects() 
 
     svc.stop().await.expect("収集を停止できる");
     assert_eq!(svc.state(), CollectorState::Stopped);
+    server.shutdown().await.expect("server stops");
+    pool.close().await;
+}
+
+/// 購読ならではの確認: **同じ接続に収集グループが 2 つ**あり、2 つ目のグループが
+/// 1 つ目と同じノード（Temp）と別のノード（Extra）を読む。セッションは登録ノードの
+/// 和集合を購読し、`latest` を各グループの read の並びへ写すので、両方のグループの
+/// タグが good で、値の変化が両方に届く。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opcua_subscribe_serves_two_groups_on_one_connection() {
+    let dir = TempDir::new();
+    let pool = init_db(&dir.path().join("chronogazer.sqlite3"))
+        .await
+        .expect("設定 DB を初期化できる");
+    let data_dir = resolve_data_dir(dir.path(), "./data");
+    let server = start_server(0).await;
+    server
+        .add_tag_reading(
+            CONNECTION,
+            GROUP,
+            "Extra",
+            TagReading::typed(
+                DataType::Double,
+                Some(MappedValue::Double(40.0)),
+                Quality::Good,
+                timestamps(),
+            ),
+        )
+        .expect("add tag");
+    let endpoint = server.endpoint().to_owned();
+    let ids = register_with(&pool, &endpoint, false, subscribe_settings()).await;
+    let drivers = EngineConfig::builtin_drivers();
+    let group2 = CollectionGroupService::with_registry(pool.clone(), drivers.clone())
+        .create(CollectionGroupInput {
+            name: "二つ目".to_string(),
+            plc_connection_id: ids.conn,
+            period_ms: 100,
+            enabled: true,
+            default_writable: false,
+            query_sql: None,
+        })
+        .await
+        .expect("2 つ目の収集グループを登録できる");
+    let tags = TagService::with_registry(pool.clone(), drivers);
+    let add2 = |name: &str, node_name: &str| {
+        let tags = tags.clone();
+        let input = TagInput {
+            comment: None,
+            name: name.to_string(),
+            collection_group_id: group2.id,
+            address: node(node_name),
+            data_type: "f64".to_string(),
+            string_length: None,
+            string_encoding: "utf8".to_string(),
+            raw_lo: None,
+            raw_hi: None,
+            eng_lo: None,
+            eng_hi: None,
+            unit: None,
+            decimals: 1,
+            enabled: true,
+            writable: false,
+            tag_kind: "plc".to_string(),
+            expression: None,
+            retain: false,
+            expected_revision: None,
+        };
+        async move { tags.create(input).await.expect("記録項目を登録できる").id }
+    };
+    let temp2 = add2("温度（二つ目）", "Temp").await;
+    let extra2 = add2("追加", "Extra").await;
+    let svc = CollectorService::new(pool.clone(), data_dir, EngineConfig::builtin_drivers());
+    let outcome = svc.start().await.expect("収集を開始できる");
+    assert!(
+        !outcome.pending,
+        "開始が打ち切られた（{:?}）",
+        outcome.status
+    );
+    assert!(
+        matches!(svc.state(), CollectorState::Running { tags: 6, .. }),
+        "開始後の状態: {:?}",
+        svc.state()
+    );
+    for (what, id, expect) in [
+        ("1 つ目の温度", ids.temp, 20.0),
+        ("2 つ目の温度", temp2, 20.0),
+        ("2 つ目の追加", extra2, 40.0),
+    ] {
+        wait_current(
+            &svc,
+            &format!("{what}が good で {expect}"),
+            id,
+            QualityView::Good,
+            |v| v == Some(expect),
+        )
+        .await;
+    }
+    set_double(&server, "Temp", 33.5, Quality::Good);
+    set_double(&server, "Extra", 44.5, Quality::Good);
+    wait_current(
+        &svc,
+        "1 つ目の温度が 33.5 に変わる",
+        ids.temp,
+        QualityView::Good,
+        |v| v == Some(33.5),
+    )
+    .await;
+    wait_current(
+        &svc,
+        "2 つ目の温度（同じノード）も 33.5 に変わる",
+        temp2,
+        QualityView::Good,
+        |v| v == Some(33.5),
+    )
+    .await;
+    wait_current(
+        &svc,
+        "2 つ目の追加が 44.5 に変わる",
+        extra2,
+        QualityView::Good,
+        |v| v == Some(44.5),
+    )
+    .await;
+    wait_history(
+        &svc,
+        "履歴（2 つ目の追加）に 44.5 が入る",
+        extra2,
+        |_, hi| hi == 44.5,
+    )
+    .await;
+    svc.stop().await.expect("収集を停止できる");
     server.shutdown().await.expect("server stops");
     pool.close().await;
 }

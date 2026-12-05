@@ -1440,7 +1440,7 @@ jobs:
       # that user-simulator-roundtrip.spec.ts collects from. Prebuilt for the
       # same reason as banto-serve above. The same binary is also the third
       # webServer (`--protocol opcua --port 8809`, a banto-opcua-server with a
-      # ramping Double node) that user-opcua-roundtrip.spec.ts collects from
+      # ramping Double node) that user-simulator-opcua-roundtrip.spec.ts collects from
       # (#1324 stage 4), so no extra build step.
       - name: Build dev PLC example
         run: cargo build -p chronogazer-core --example dev_plc
