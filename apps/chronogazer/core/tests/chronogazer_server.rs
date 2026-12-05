@@ -7,7 +7,6 @@
 //!   `run\endpoint.json` が消え、（Windows）ログに終了の行が残る。
 //! - （Windows）コンソールのウィンドウを閉じたとき（`CTRL_CLOSE_EVENT`）の
 //!   ハンドラーと同じ関数を通しても同じものが残る。
-//! - （Windows）Hub に接続 → 再起動 → resume が張れる（キーは DPAPI のファイル）。
 //! - デスクトップと同じ DB を指すと A1 で拒否（終了コード 2）。
 //! - `%APPDATA%`・`%LOCALAPPDATA%`・作業ディレクトリに何も作らない。
 //! - 相対パスの `CHRONOGAZER_ROOT` は拒否（終了コード 3、何も作らない）。
@@ -25,7 +24,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(windows)]
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use banto_plc::ramp::{self, RampProtocol};
@@ -147,7 +145,6 @@ impl Server {
             .env("CHRONOGAZER_ROOT", root)
             .env("APPDATA", &sandbox.appdata)
             .env("LOCALAPPDATA", &sandbox.local_appdata)
-            .env_remove("BANTO_HUB_MEMORY_KEYS")
             .env_remove("BANTO_DB")
             .current_dir(&sandbox.cwd)
             .stdin(Stdio::piped())
@@ -264,7 +261,7 @@ async fn login(port: u16) -> String {
 
 /// 一時ルートの DB を作り、管理者 `testadmin` を作り、待ち受けを port 0（OS が選ぶ）にする。`plc_port` が
 /// あれば、シミュレータの Modbus TCP の接続 1・グループ 1（100ms）・タグ 1 を登録する。
-async fn prepare_root(sandbox: &Sandbox, plc_port: Option<u16>, hub: bool) {
+async fn prepare_root(sandbox: &Sandbox, plc_port: Option<u16>) {
     std::fs::create_dir_all(&sandbox.root).unwrap();
     let pool = init_db(sandbox.layout().db_path()).await.expect("init_db");
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
@@ -281,9 +278,6 @@ async fn prepare_root(sandbox: &Sandbox, plc_port: Option<u16>, hub: bool) {
         .expect("create_user");
     if let Some(port) = plc_port {
         register(&pool, "modbus-tcp", "127.0.0.1", port, "40001", "u16").await;
-    }
-    if hub {
-        register(&pool, banto_tags::HUB_PROTOCOL, "", 0, HUB_TAG, "f64").await;
     }
     pool.close().await;
 }
@@ -454,7 +448,7 @@ async fn collect_then_stop_with(
     hold_slow: bool,
 ) -> (ExitStatus, Duration) {
     let sim = ramp::start(RampProtocol::ModbusTcp).await;
-    prepare_root(sandbox, Some(sim.addr().port()), false).await;
+    prepare_root(sandbox, Some(sim.addr().port())).await;
     let mut server = Server::spawn(sandbox, sandbox.root.to_str().unwrap());
     let port = wait_ready(sandbox, &server).await;
 
@@ -653,8 +647,8 @@ async fn refuses_the_db_the_desktop_is_using_with_exit_code_2() {
     assert!(output.contains("デスクトップ"), "{output}");
     assert!(!db_path.exists());
     assert!(!sandbox.layout().endpoint_file().exists());
-    // #598 の Copilot の指摘: 排他を取れない側は、ルートの下に何も作らない（Hub の
-    // キーの保存先を自分の ACL で作って、動いている側の保存先を使えなくしない）。
+    // #598 の Copilot の指摘: 排他を取れない側は、ルートの下に何も作らない（フォルダを
+    // 自分の ACL で作って、動いている側が使えなくしない）。
     let layout = sandbox.layout();
     for dir in [
         layout.secrets_dir(),
@@ -778,7 +772,7 @@ async fn a_start_failure_while_closing_is_still_written_to_the_daily_log() {
 async fn a_stop_during_the_start_aborts_it(stop_line: &str) {
     let sim = ramp::start(RampProtocol::ModbusTcp).await;
     let sandbox = Sandbox::new();
-    prepare_root(&sandbox, Some(sim.addr().port()), false).await;
+    prepare_root(&sandbox, Some(sim.addr().port())).await;
     let mut server = spawn_paused_before_open(&sandbox).await;
     server.send(stop_line);
     let status = server.wait_exit().await;
@@ -824,7 +818,7 @@ async fn closing_during_the_start_aborts_it() {
 async fn a_stop_during_the_log_prune_still_flushes(stop_line: &str, expected_lines: &[&str]) {
     let sim = ramp::start(RampProtocol::ModbusTcp).await;
     let sandbox = Sandbox::new();
-    prepare_root(&sandbox, Some(sim.addr().port()), false).await;
+    prepare_root(&sandbox, Some(sim.addr().port())).await;
     let logs = sandbox.layout().logs_dir();
     std::fs::create_dir_all(&logs).unwrap();
     let old_log = logs.join("chronogazer-server-2020-01-01.log");
@@ -893,7 +887,7 @@ async fn closing_during_the_log_prune_still_flushes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_restore_warning_is_written_to_the_daily_log() {
     let sandbox = Sandbox::new();
-    prepare_root(&sandbox, None, false).await;
+    prepare_root(&sandbox, None).await;
     let pending = sandbox
         .layout()
         .backups_dir()
@@ -960,248 +954,6 @@ fn running_run_service_by_hand_explains_and_creates_nothing() {
     sandbox.assert_profile_untouched();
 }
 
-// --- Hub の接続 → 再起動 → resume（Windows: DPAPI のファイル） --------------------
-
-const HUB_TAG: &str = "PLC9.G.real";
-const HUB_KEY: &str = "bh_abcd1234_opaque-secret";
-
-/// モック Hub: catalog・values・WS（subscribe を待って data を 1 つ送る）。WS の
-/// 接続要求の先頭（`authorization` を含む）を記録する。
-#[cfg(windows)]
-async fn serve_mock_hub(listener: tokio::net::TcpListener, ws_heads: Arc<Mutex<Vec<String>>>) {
-    use banto_tagclient::{
-        CatalogSnapshot, CatalogTag, CollectionMode, StableTagId, ValueEntry, ValueQuality,
-        ValueSource, ValuesSnapshot,
-    };
-    use futures_util::{SinkExt, StreamExt};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
-
-    let tag = CatalogTag {
-        external_name: HUB_TAG.to_owned(),
-        tag_key: "tag:1".into(),
-        ids: StableTagId::new(1, 1, 1),
-        connection: "PLC9".into(),
-        group: "G".into(),
-        name: "real".into(),
-        address: "D100".into(),
-        data_type: "f64".into(),
-        unit: None,
-        decimals: 0,
-        period_ms: 100,
-        enabled: true,
-        writable: false,
-        tag_kind: "plc".into(),
-        expression: None,
-        retain: false,
-        simulation: false,
-        configured_simulation: false,
-        effective_simulation: false,
-        value_source: ValueSource::Real,
-    };
-    let catalog = serde_json::to_string(&CatalogSnapshot {
-        revision: 1,
-        run_id: Some(1),
-        collection_mode: CollectionMode::Configured,
-        tags: vec![tag],
-    })
-    .unwrap();
-    let values = serde_json::to_string(&ValuesSnapshot {
-        revision: 1,
-        t: 1_000,
-        run_id: Some(1),
-        collection_mode: CollectionMode::Configured,
-        values: vec![ValueEntry {
-            tag: HUB_TAG.to_owned(),
-            v: Some(1.0),
-            q: ValueQuality::Good,
-            t: 1_000,
-            value_source: ValueSource::Real,
-        }],
-    })
-    .unwrap();
-    let frame = format!(
-        r#"{{"op":"data","id":1,"t":2000,"values":[{{"tag":"{HUB_TAG}","v":21.5,"q":"good","t":2000}}]}}"#
-    );
-    let mut sockets = tokio::task::JoinSet::new();
-    loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return;
-        };
-        let mut head = [0_u8; 2048];
-        let mut text = String::new();
-        for _ in 0..100 {
-            let count = stream.peek(&mut head).await.unwrap_or(0);
-            text = String::from_utf8_lossy(&head[..count]).to_ascii_lowercase();
-            if text.contains("\r\n\r\n") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        if text.contains("upgrade: websocket") {
-            ws_heads.lock().unwrap().push(text);
-            let frame = frame.clone();
-            sockets.spawn(async move {
-                let Ok(mut socket) = accept_async(stream).await else {
-                    return;
-                };
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(5), socket.next()).await,
-                    Ok(Some(Ok(Message::Text(_))))
-                ) {
-                    return;
-                }
-                if socket.send(Message::Text(frame.into())).await.is_err() {
-                    return;
-                }
-                while let Some(Ok(message)) = socket.next().await {
-                    if matches!(message, Message::Close(_)) {
-                        break;
-                    }
-                }
-            });
-            continue;
-        }
-        let body = if text.contains("/api/v1/values") {
-            values.clone()
-        } else {
-            catalog.clone()
-        };
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        loop {
-            let count = stream.read(&mut buffer).await.unwrap_or(0);
-            if count == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..count]);
-            if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-    }
-}
-
-/// Hub に手動キーで接続（1 回目）→ 止める → 2 回目の起動で、DPAPI のファイルから
-/// キーを読んで購読を張り直す（WS の接続要求にそのキーが載る）。キーのファイルに
-/// 平文は入らない。
-#[cfg(windows)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_hub_key_lives_in_the_dpapi_file_and_resume_works_after_a_restart() {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let hub_endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let ws_heads = Arc::new(Mutex::new(Vec::new()));
-    let hub = tokio::spawn(serve_mock_hub(listener, ws_heads.clone()));
-
-    let sandbox = Sandbox::new();
-    prepare_root(&sandbox, None, true).await;
-
-    // 1 回目: 接続（キーを保存）。模擬 Hub は loopback の http なので、デバッグビルドだけの
-    // 口（#644）で loopback の http を受ける。
-    let mut server = Server::spawn_with_env(
-        &sandbox,
-        sandbox.root.to_str().unwrap(),
-        &[("BANTO_HUB_LOOPBACK_HTTP", "1")],
-    );
-    let port = wait_ready(&sandbox, &server).await;
-    let token = setup_admin(port).await;
-    let (status, body) = request(
-        reqwest::Method::POST,
-        format!("http://127.0.0.1:{port}/api/hub/adopt-key"),
-        Some(&token),
-        Some(serde_json::json!({"endpoint": hub_endpoint, "key": HUB_KEY})),
-    )
-    .await;
-    assert_eq!(status, 200, "{body} / {}", sandbox.output_text());
-    server.send("ctrl-c");
-    assert_eq!(
-        server.wait_exit().await.code(),
-        Some(0),
-        "{}",
-        sandbox.output_text()
-    );
-
-    let keys_dir = sandbox.layout().hub_keys_dir();
-    let key_files: Vec<PathBuf> = std::fs::read_dir(&keys_dir)
-        .expect("secrets\\hub-keys がある")
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(key_files.len(), 1, "{key_files:?}");
-    let raw = std::fs::read(&key_files[0]).unwrap();
-    assert!(
-        !raw.windows(HUB_KEY.len()).any(|w| w == HUB_KEY.as_bytes()),
-        "キーのファイルに平文がある"
-    );
-    // ディレクトリは保護された DACL（banto-safe-root の形）。
-    let dacl = banto_safe_root::acl::read_dir_dacl(&keys_dir).unwrap();
-    assert!(dacl.protected);
-
-    // 2 回目: 何もしなくても、保存したキーで購読を張り直す。
-    ws_heads.lock().unwrap().clear();
-    let mut server = Server::spawn_with_env(
-        &sandbox,
-        sandbox.root.to_str().unwrap(),
-        &[("BANTO_HUB_LOOPBACK_HTTP", "1")],
-    );
-    let port = wait_ready(&sandbox, &server).await;
-    let expected = format!("authorization: bearer {HUB_KEY}");
-    wait_for(
-        "再起動後の Hub の購読（保存したキーで）",
-        async || {
-            ws_heads
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|head| head.contains(&expected))
-                .then_some(())
-        },
-    )
-    .await;
-    // Hub 経由のタグの値が収集に届く。
-    let token = login(port).await;
-    wait_collecting(port, &token).await;
-    server.send("ctrl-c");
-    assert_eq!(server.wait_exit().await.code(), Some(0));
-    assert_eq!(
-        latest_event(&sandbox).await.as_deref(),
-        Some("collection_stopped")
-    );
-    sandbox.assert_profile_untouched();
-    hub.abort();
-}
-
-/// 環境変数なし（製品と同じ決まり）では、loopback の Hub へ http では接続せず、
-/// endpoint の validation で断る（#644）。
-#[cfg(windows)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_server_without_the_dev_switch_refuses_loopback_http_hub() {
-    let sandbox = Sandbox::new();
-    prepare_root(&sandbox, None, true).await;
-    let mut server = Server::spawn(&sandbox, sandbox.root.to_str().unwrap());
-    let port = wait_ready(&sandbox, &server).await;
-    let token = setup_admin(port).await;
-    let (status, body) = request(
-        reqwest::Method::POST,
-        format!("http://127.0.0.1:{port}/api/hub/adopt-key"),
-        Some(&token),
-        Some(serde_json::json!({"endpoint": "http://127.0.0.1:9", "key": HUB_KEY})),
-    )
-    .await;
-    assert_eq!(status, 422, "{body} / {}", sandbox.output_text());
-    let text = body.to_string();
-    assert!(text.contains("\"validation\""), "{body}");
-    assert!(text.contains("endpoint"), "{body}");
-    server.send("ctrl-c");
-    assert_eq!(server.wait_exit().await.code(), Some(0));
-}
-
 // --- create-admin（banto v8） ----------------------------------------------------
 
 /// `chronogazer-server create-admin --username owner`（パスワードはパイプの 1 行目）。
@@ -1247,7 +999,7 @@ async fn local_desktop_open(port: u16) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_admin_closes_the_no_login_grant_of_the_service() {
     let sandbox = Sandbox::new();
-    prepare_root(&sandbox, None, false).await;
+    prepare_root(&sandbox, None).await;
 
     let mut server = Server::spawn(&sandbox, sandbox.root.to_str().unwrap());
     let port = wait_ready(&sandbox, &server).await;

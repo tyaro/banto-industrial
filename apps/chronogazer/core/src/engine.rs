@@ -1,11 +1,11 @@
 //! 収集エンジンの起動と終了（#392 段階 B の B1-1、2026-10-12。B1-2 でデスクトップも
 //! 乗り換えた）。
 //!
-//! ChronoGazer の「DB を開き、サービスを組み、Hub と収集を動かし、REST を
+//! ChronoGazer の「DB を開き、サービスを組み、収集を動かし、REST を
 //! 待ち受ける」組み立ては、これまでデスクトップ（`src-tauri` の `setup()` と
 //! `shutdown_app_state`）と開発用の `banto-serve`（`bin/banto-serve.rs` の
 //! `main`）に**別々に**書かれていた（約 300 行の重複。順序の違い・失敗の
-//! 扱いの違い・`banto-serve` が `HubService::shutdown` と `pool.close` を
+//! 扱いの違い・`banto-serve` が `pool.close` を
 //! 呼ばない、という食い違いがあった）。段階 B では host が 3 つ
 //! （デスクトップ／headless の `chronogazer-server`／Windows サービス）に増える
 //! ので、組み立てをこのモジュールの [`EngineRuntime`] 1 か所に寄せる
@@ -40,25 +40,21 @@
 //! 4. サービス（users・settings・backup・レジストリ 3 つ・表示グループ・監査）、
 //!    監査の保留の起動時の流し込み、`restore_applied` の記録、監査ログの剪定、
 //!    （`banto-serve` だけ）閲覧公開の種まき。
-//! 5. **Hub**: `HubService::new`（失敗は [`EngineStartError::Hub`]）→
-//!    `attach_registry`（デスクトップと同じく常に。REST のルーターも同じ pool を
-//!    差し込むが 2 回目は無視される）。
+//! 5. （欠番。#1324 段 5 で Hub 経由のつなぎ（`HubService`）を消した。番号は保つ）
 //! 6. 収集サービスを組み（保存設定 `data.dir` を読めないとき、
-//!    [`EngineConfig::store_config_required`] なら Hub を止めて pool を閉じてから
+//!    [`EngineConfig::store_config_required`] なら pool を閉じてから
 //!    [`EngineStartError::StoreConfig`]、そうでなければ既定値で続行。保存先がこの DB の
 //!    世代のものでなければ、どの host でも保存先に書かずに
-//!    [`EngineStartError::StoreGeneration`]。[`crate::store_generation`]）、
-//!    [`EngineConfig::attach_hub`] なら `attach_hub`
-//!    （**自動開始より前**。後から繋いでも走り出した収集には効かない）。
+//!    [`EngineStartError::StoreGeneration`]。[`crate::store_generation`]）。
 //! 7. **listener の bind**（ポートの確保だけ。まだ要求を受けない）。先に
 //!    常時の loopback の listener（[`OpenedEngine::with_loopback`]、
 //!    `chronogazer-server` だけ。#392 B1-5）を必須で、次に LAN の listener。
-//!    loopback か [`EngineListen::Required`] で bind できなければ、ここで Hub を止めて
+//!    loopback か [`EngineListen::Required`] で bind できなければ、ここで
 //!    pool を閉じてから [`EngineStartError::Listen`] を返す - **収集を始める前に
-//!    失敗する**ので、失敗して戻る経路に収集・Hub の張り直し・保持期間の掃除の
+//!    失敗する**ので、失敗して戻る経路に収集・保持期間の掃除の
 //!    タスクが残らない（計画書の順序「resume/autostart/retention → listener」
 //!    から、bind だけを前に出した。serve は下の 9.）。
-//! 8. `hub.resume()`・`collect.autostart()`（どちらも spawn して投げっぱなし。
+//! 8. `collect.autostart()`（spawn して投げっぱなし。
 //!    失敗しても起動は止めず、理由は状態に残る）、保持期間の掃除
 //!    （[`crate::retention`]）。
 //! 9. bind 済みの listener で serve を始め、[`ServerSlot`] に置く（loopback は
@@ -98,9 +94,8 @@
 //!    `server_apply` の側を「停止の間 lock を持たない」形に変えなかったのは、適用の間
 //!    lock を持つことが、並行する適用の直列化と、状態の表示が停止〜再起動の隙間を
 //!    見ないための約束（banto #287・#294 の形）で、崩すと途中の状態が見えるため。
-//! 4. **収集の停止**（最終 flush）。消費者（LAN）の後・Hub と DB の前。
-//! 5. **Hub の購読の停止**（`HubService::shutdown`）。Hub は Hub 経由の接続の
-//!    値の出どころ（収集にとっての生産者）なので、収集より後（#383 段階3 P3）。
+//! 4. **収集の停止**（最終 flush）。消費者（LAN）の後・DB の前。
+//! 5. （欠番。#1324 段 5 で Hub の購読の停止を外した。番号は保つ）
 //! 6. **保持期間の掃除の終わりを待つ**（#597、2026-10-13。#598 で収集の停止の後へ
 //!    移した）。掃除の途中なら、その掃除が終わってから止まる。掃除は設定 DB を
 //!    読むので pool より前で、abort はしない（接続の確立の途中で落とすと、その
@@ -149,12 +144,6 @@
 //!
 //! # host ごとの差（[`EngineConfig`]）
 //!
-//! - KeyStore（デスクトップ = B2-4b から `chronogazer-server` と同じ DPAPI のファイル
-//!   （`crate::key_store::open_key_store`。A1 の排他の後に `with_key_store` で渡す。
-//!   それまでは OS キーリング）、`banto-serve` =
-//!   `UnavailableKeyStore` か `BANTO_HUB_MEMORY_KEYS=1` の `MemoryKeyStore`、
-//!   `chronogazer-server` = DPAPI のファイル（`crate::server_host::open_key_store`））と
-//!   `attach_hub` の有無。
 //! - 待ち受け（[`EngineListen`]、`chronogazer-server` は加えて常時の loopback）と、
 //!   この PC からの接続の grant `localDesktop` を開けるか（`chronogazer-server` の常時の
 //!   listener への**この PC からの要求だけ**（peer と Host。2026-10-14 オーナー決定で
@@ -179,8 +168,7 @@
 //!
 //! ```text
 //! setup() → launch_desktop(prelude なし)（対処の窓で対処を選んだ後も同じ関数でやり直す）:
-//!   opened = EngineRuntime::open(cfg{ host: Desktop, key_store: Keyring,
-//!                                     attach_hub: true, listen: Disabled,
+//!   opened = EngineRuntime::open(cfg{ host: Desktop, listen: Disabled,
 //!                                     store_config_required: true, .. })
 //!   prelude: 保存先の書き換え（startup_recovery::apply_store_dir、失敗は opened.close()）
 //!            または対処の監査の予約（opened.with_recovery_note）
@@ -207,8 +195,8 @@
 //!
 //! B1-1 より前のデスクトップとの差（どれも観測できる挙動を変えないと判断した。
 //! 理由は docs/chronogazer/chronogazer-service-design.md §4 の B1-2 の実装メモ）:
-//! (a) 自動ログイン（監査に `login` を書く）が Hub と収集の組み立ての後になる
-//! （どちらも spawn して投げっぱなしで、Tauri のコマンドはまだ受けない）、
+//! (a) 自動ログイン（監査に `login` を書く）が収集の組み立ての後になる
+//! （spawn して投げっぱなしで、Tauri のコマンドはまだ受けない）、
 //! (b) LAN の listener の bind が自動開始の spawn より前になる（serve は後。上の 7.）、
 //! (c) 起動時にリストアを適用したときに標準出力へ 1 行出す（リリースビルドの
 //! デスクトップは標準出力が見えない）、(d) 保持期間の掃除を終了で止める
@@ -220,7 +208,7 @@
 //!
 //! 起動の失敗が `Result` で返ること（排他の競合では DB に触れない・DB を開けない・
 //! 待ち受けを開けない）と、終了の順序。順序は各手順の**直前の実際の状態**
-//! （印・listener・収集・Hub・pool）をテスト専用の記録点で採り、シミュレータ
+//! （印・listener・収集・pool）をテスト専用の記録点で採り、シミュレータ
 //! 相手に本当に収集している状態から確かめる（手順を入れ替えると落ちる）。
 
 use std::net::SocketAddr;
@@ -231,7 +219,6 @@ use std::time::Duration;
 
 use axum::Router;
 use banto_core::BantoError;
-use banto_hub_bootstrap::KeyStore;
 use banto_server::{
     bind as bind_listener, static_router, with_security_headers, AuthState, BoundServer,
     RunningServer, ServerConfig, ServerEvent, WriteBudget,
@@ -248,7 +235,6 @@ use crate::db::{init_db, Db, DbPool, InitDbError};
 use crate::display_groups::DisplayGroupService;
 use crate::events::event_channel;
 use crate::host_info::{host_router, HostInfo};
-use crate::hub::HubService;
 use crate::instance_lock::{acquire_for_db, ChronoGazerHost, InstanceGuard, InstanceLockFailure};
 use crate::leftover_writes::LeftoverWrites;
 use crate::local_grant::{LocalAccess, LocalGrantStart};
@@ -292,15 +278,6 @@ pub struct EngineConfig {
     /// `data.dir` before any probe or collector is created. Other hosts leave
     /// this unset and keep their existing path behavior.
     pub service_data_root: Option<Arc<banto_safe_root::SafeRoot>>,
-    /// Hub の API キーの置き場（`HubService::new` に渡す）。
-    pub key_store: Arc<dyn KeyStore>,
-    /// Hub と話すときの TLS の決まり（#644、`HubService::new` に渡す）。製品の host
-    /// は固定の決まりを渡す（デスクトップは `HubTlsPolicy::production()`、`chronogazer-server` は
-    /// `HubTlsPolicy::service_only()`。#1121 PR4a）。
-    pub hub_tls: crate::hub_tls::HubTlsPolicy,
-    /// 収集に Hub を繋ぐか（`CollectorService::attach_hub`）。キーを保存できる
-    /// host だけ `true`（繋いでもキーが無ければ hub 接続は購読できない）。
-    pub attach_hub: bool,
     /// A1 の診断ファイルに書く host の種別。
     pub host: ChronoGazerHost,
     /// LAN の待ち受け。
@@ -314,14 +291,14 @@ pub struct EngineConfig {
     pub audit_origin: &'static str,
     /// 時系列データの保存設定（`data.dir` など、[`store_config`]）を読めなかった
     /// ときに起動を止めるか（B1-2、2026-10-12）。`false`（`banto-serve`）は既定値で
-    /// 続行する。`true`（デスクトップ）は Hub を止めて pool を閉じてから
+    /// 続行する。`true`（デスクトップ）は pool を閉じてから
     /// [`EngineStartError::StoreConfig`] を返す - 利用者が `data.dir` を別の場所に
     /// 設定していると、既定値で続けたときに時系列データを**違う場所へ**書き始めて
     /// しまうため（デスクトップは B1-1 より前から、ここで起動を止めていた）。
     pub store_config_required: bool,
     /// 起動時に、解決済みの保存先（`data.dir`）に書き込めるかを確かめ、書けなければ
     /// 起動を止めるか（#392、2026-10-12 オーナー決定）。`true`（デスクトップ）は
-    /// Hub を止めて pool を閉じてから [`EngineStartError::StoreDirUnwritable`] を返す
+    /// pool を閉じてから [`EngineStartError::StoreDirUnwritable`] を返す
     /// （USB の取り外し・権限・ドライブが無いなどで、収集の開始で初めてエラーに
     /// なるのを起動時の対処の窓に前倒しする）。確かめ方は
     /// [`crate::startup_recovery::check_writable_dir`]（無ければフォルダを作る - 収集の
@@ -470,8 +447,6 @@ pub enum EngineStartError {
     InstanceLock(InstanceLockFailure),
     /// DB を開けない・旧形式の DB（`InitDbError::Legacy`）。
     Database(InitDbError),
-    /// `HubService::new`（`installation_id` の読み書き）の失敗。
-    Hub(BantoError),
     /// 時系列データの保存設定を読めなかった（[`EngineConfig::store_config_required`]
     /// のときだけ）。`data_dir_unreadable` は、読めなかったのが保存先
     /// （`data.dir`）そのものか（起動時の対処の窓の分類に使う。
@@ -507,7 +482,6 @@ impl std::fmt::Display for EngineStartError {
             // 書いた文言をそのまま出す。
             Self::Database(InitDbError::Undetermined(undetermined)) => undetermined.fmt(f),
             Self::Database(err) => write!(f, "DB の初期化に失敗しました: {err}"),
-            Self::Hub(err) => write!(f, "Hub 接続の初期化に失敗しました: {err}"),
             Self::StoreConfig { source, .. } => {
                 write!(
                     f,
@@ -531,9 +505,7 @@ impl std::error::Error for EngineStartError {
         match self {
             Self::InstanceLock(err) => Some(err),
             Self::Database(err) => Some(err),
-            Self::Hub(err)
-            | Self::StoreConfig { source: err, .. }
-            | Self::Listen { source: err, .. } => Some(err),
+            Self::StoreConfig { source: err, .. } | Self::Listen { source: err, .. } => Some(err),
             Self::StoreGeneration(err) => Some(err),
             Self::StoreDirUnwritable { .. } | Self::StoreDirNotAllowed { .. } => None,
         }
@@ -645,7 +617,6 @@ pub struct EngineServices {
     pub settings: SettingsService,
     pub audit: AuditLogService,
     pub backup: BackupService,
-    pub hub: HubService,
     pub plc_connections: PlcConnectionService,
     pub collection_groups: CollectionGroupService,
     pub tags: TagService,
@@ -814,7 +785,6 @@ impl EngineServices {
                 self.settings.clone(),
                 self.audit.clone(),
                 self.backup.clone(),
-                self.hub.clone(),
                 self.plc_connections.clone(),
                 self.collection_groups.clone(),
                 self.tags.clone(),
@@ -1059,14 +1029,6 @@ impl OpenedEngine {
         &self.events
     }
 
-    /// Hub の API キーの置き場を差し替える（#598 の Copilot の指摘、`chronogazer-server`）。
-    /// 保存先（`secrets\hub-keys\`）の作成・ACL の付与は共有のルートの下に物を作るので、
-    /// A1 の排他を取った後（`open` の後）に行い、ここで渡す。`start` が使う。
-    pub fn with_key_store(mut self, key_store: Arc<dyn KeyStore>) -> Self {
-        self.cfg.key_store = key_store;
-        self
-    }
-
     /// 待ち受けを差し替える（`start` の前に設定から決める host 用）。
     pub fn with_listen(mut self, listen: EngineListen) -> Self {
         self.cfg.listen = listen;
@@ -1148,14 +1110,12 @@ impl OpenedEngine {
             .with_migrations(crate::db::sqlite_restore_manifest());
         // #383 段階2a / R1-B: レジストリ 3 サービス（テーブルは `init_db` が呼ぶ
         // `banto_tags::migrate` で作成済み）。#393: 表示グループ。
+        // #1324 段 5: Hub 経由の接続（`hub`）はもう受けない（`accept_hub_connections` を外した）。
         let plc_connections =
-            PlcConnectionService::with_registry(pool.clone(), cfg.drivers.clone())
-                .accept_hub_connections();
+            PlcConnectionService::with_registry(pool.clone(), cfg.drivers.clone());
         let collection_groups =
-            CollectionGroupService::with_registry(pool.clone(), cfg.drivers.clone())
-                .accept_hub_connections();
-        let tags =
-            TagService::with_registry(pool.clone(), cfg.drivers.clone()).accept_hub_connections();
+            CollectionGroupService::with_registry(pool.clone(), cfg.drivers.clone());
+        let tags = TagService::with_registry(pool.clone(), cfg.drivers.clone());
         let display_groups = DisplayGroupService::new(pool.clone());
 
         // #437（banto ADR-0019）: 監査は保留つき（DB に書けない監査は DB の隣の
@@ -1252,32 +1212,16 @@ impl OpenedEngine {
             }
         }
 
-        // #332: Hub 接続。`installation_id` を設定から読む（無ければ作って保存する）。
-        // 失敗は設定 DB が書けない状態なので起動の失敗にする（pool は閉じて返す）。
-        let hub =
-            match HubService::new(settings.clone(), cfg.key_store.clone(), cfg.hub_tls.clone())
-                .await
-            {
-                Ok(hub) => hub,
-                Err(err) => {
-                    close_then_release(&pool, &mut db_pins).await;
-                    return Err(EngineStartError::Hub(err));
-                }
-            };
-        // #383 段階3 P4: 購読の対象（登録済みの hub タグ）をレジストリから読む。
-        hub.attach_registry(pool.clone());
-
         // #383 段階2b / R1-C: 収集。`data.dir` の相対パスは `data_base` 基準
         // （既定 `"./data/history"` をそのまま使うとプロセスの作業ディレクトリに書いて
         // しまう）。設定を読めなければ、`store_config_required` なら起動を止め
-        // （Hub を止めて pool を閉じて返す）、そうでなければ既定値で続行する。
+        // （pool を閉じて返す）、そうでなければ既定値で続行する。
         let store_settings = match store_config(&settings).await {
             Ok(store_settings) => store_settings,
             Err(err) if cfg.store_config_required => {
                 // 読めないのが保存先（`data.dir`）そのものかを、pool を閉じる前に
                 // 確かめる（起動時の対処の窓が「保存先を選び直す」を出すか決める）。
                 let data_dir_unreadable = data_dir_value_unreadable(&pool).await;
-                hub.shutdown().await;
                 close_then_release(&pool, &mut db_pins).await;
                 return Err(EngineStartError::StoreConfig {
                     source: err,
@@ -1300,7 +1244,6 @@ impl OpenedEngine {
             match checked {
                 Ok((dir, held)) => (dir, Some(held)),
                 Err(reason) => {
-                    hub.shutdown().await;
                     close_then_release(&pool, &mut db_pins).await;
                     return Err(EngineStartError::StoreDirNotAllowed {
                         dir: resolve_data_dir(&cfg.data_base, &store_settings.data_dir),
@@ -1320,7 +1263,6 @@ impl OpenedEngine {
         let generation = match crate::store_generation::db_generation(&settings).await {
             Ok(generation) => generation,
             Err(err) => {
-                hub.shutdown().await;
                 close_then_release(&pool, &mut db_pins).await;
                 return Err(EngineStartError::StoreConfig {
                     source: err,
@@ -1335,7 +1277,6 @@ impl OpenedEngine {
             None => crate::store_generation::claim_dir(&collect_data_dir, &generation),
         };
         if let Err(err) = claimed {
-            hub.shutdown().await;
             close_then_release(&pool, &mut db_pins).await;
             return Err(EngineStartError::StoreGeneration(err));
         }
@@ -1348,7 +1289,6 @@ impl OpenedEngine {
                 None => check_writable_dir(&collect_data_dir).await,
             };
             if let Err(err) = check {
-                hub.shutdown().await;
                 close_then_release(&pool, &mut db_pins).await;
                 return Err(EngineStartError::StoreDirUnwritable {
                     dir: collect_data_dir,
@@ -1372,10 +1312,6 @@ impl OpenedEngine {
             ),
             None => CollectorService::new(pool.clone(), collect_data_dir, cfg.drivers.clone()),
         };
-        if cfg.attach_hub {
-            // 自動開始（下）より前に繋ぐ。
-            collect.attach_hub(hub.clone());
-        }
 
         // 7. listener の bind（ポートの確保だけ）。収集を始める前に失敗を決める
         // （モジュール doc の 7.）。常時の loopback（必須）が先。
@@ -1402,7 +1338,6 @@ impl OpenedEngine {
                 match result {
                     Ok(bound) => Some(bound),
                     Err((config, source)) => {
-                        hub.shutdown().await;
                         close_then_release(&pool, &mut db_pins).await;
                         return Err(EngineStartError::Listen { config, source });
                     }
@@ -1414,7 +1349,6 @@ impl OpenedEngine {
             EngineListen::Required(config) => match bind_listener(config.clone()).await {
                 Ok(bound) => (Some(bound), None),
                 Err(source) => {
-                    hub.shutdown().await;
                     close_then_release(&pool, &mut db_pins).await;
                     return Err(EngineStartError::Listen {
                         config: config.clone(),
@@ -1432,13 +1366,9 @@ impl OpenedEngine {
             },
         };
 
-        // 8. 張り直しと自動開始は spawn して投げっぱなし（失敗しても起動は止めず、
+        // 8. 自動開始は spawn して投げっぱなし（失敗しても起動は止めず、
         // 理由は状態に残る）。レジストリを後から編集しても自動では再起動しない
         // （反映は `restart`）。
-        {
-            let hub = hub.clone();
-            tokio::spawn(async move { hub.resume().await });
-        }
         {
             let collect = collect.clone();
             tokio::spawn(async move { collect.autostart().await });
@@ -1478,7 +1408,6 @@ impl OpenedEngine {
             settings,
             audit,
             backup,
-            hub,
             plc_connections,
             collection_groups,
             tags,
@@ -1582,8 +1511,6 @@ pub enum ShutdownStep {
     ListenerStopped,
     /// 収集を止めた（最終 flush。失敗は [`ShutdownReport::collect_stop_error`]）。
     CollectStopped,
-    /// Hub の購読を止めた。
-    HubShutdown,
     /// 保持期間の掃除が終わった（掃除の途中なら終わってから）。収集の停止の後
     /// （モジュール doc の 6.）。
     RetentionStopped,
@@ -1784,11 +1711,6 @@ impl RunningEngine {
             }
             completed.push(ShutdownStep::CollectStopped);
 
-            // 5. 生産者（Hub の購読）。
-            self.observe(ShutdownStep::HubShutdown);
-            services.hub.shutdown().await;
-            completed.push(ShutdownStep::HubShutdown);
-
             // 6. 保持期間の掃除の終わり（abort しない。設定 DB を読むので pool より前。
             // 収集の停止の後に待つ - モジュール doc の 6.）。前回の終了が時間切れで
             // ここを落としていても、まだ走っている掃除を待つ（終わっていなければ
@@ -1848,7 +1770,6 @@ impl RunningEngine {
                         .unwrap_or(true)
                 }),
                 collecting: self.services.collect.state().is_collecting(),
-                hub_shutting_down: self.services.hub.is_shutting_down(),
                 pool_closed: self.services.pool.is_closed(),
             });
         }
@@ -1863,7 +1784,6 @@ struct ShutdownObservation {
     marked: bool,
     listener_open: bool,
     collecting: bool,
-    hub_shutting_down: bool,
     pool_closed: bool,
 }
 
@@ -1871,7 +1791,6 @@ struct ShutdownObservation {
 mod tests {
     use super::*;
     use crate::collect::{CollectEventRow, CollectorState, EventPage, Readout};
-    use crate::hub::UnavailableKeyStore;
     use crate::test_support::TempDir;
     use banto_plc::ramp::{self, RampProtocol};
     use banto_tags::{CollectionGroupInput, PlcConnectionInput, TagInput};
@@ -1885,9 +1804,6 @@ mod tests {
             service_data_root: None,
             db_pin: DbPin::Off,
             db_path,
-            key_store: Arc::new(UnavailableKeyStore),
-            hub_tls: crate::hub_tls::HubTlsPolicy::production(),
-            attach_hub: false,
             host: ChronoGazerHost::Serve,
             listen,
             seed_viewer_public: false,
@@ -2033,7 +1949,7 @@ mod tests {
     }
 
     /// 保存設定 `data.dir` を読めない DB（値を TEXT として読めない BLOB にする。
-    /// Hub の `installation_id` と監査の設定は読める）で、
+    /// 監査の設定は読める）で、
     /// `store_config_required` なら `Err(StoreConfig)` を返して排他と pool を返し、
     /// 収集のデータディレクトリを作らない。`false` なら既定値で起動を続ける
     /// （`banto-serve` の今までの扱い）。
@@ -2390,7 +2306,6 @@ mod tests {
                     ShutdownStep::BackgroundTasksStopRequested,
                     ShutdownStep::ListenerStopped,
                     ShutdownStep::CollectStopped,
-                    ShutdownStep::HubShutdown,
                 ],
                 "{attempt} 回目: 掃除が終わっていないのに先へ進んだ"
             );
@@ -2594,7 +2509,7 @@ mod tests {
     }
 
     /// 終了の順序: 印 → 背景タスク → 保持期間の掃除の終わり → listener → 収集
-    /// → Hub → pool。シミュレータ
+    /// → pool。シミュレータ
     /// 相手に**本当に収集している**エンジンで、各手順の直前の実際の状態を見る。
     /// どの 2 つを入れ替えても、どこかの直前の状態が食い違って落ちる。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2632,7 +2547,6 @@ mod tests {
                 ShutdownStep::BackgroundTasksStopRequested,
                 ShutdownStep::ListenerStopped,
                 ShutdownStep::CollectStopped,
-                ShutdownStep::HubShutdown,
                 ShutdownStep::RetentionStopped,
                 ShutdownStep::PoolClosed,
             ]
@@ -2645,7 +2559,6 @@ mod tests {
             marked: false,
             listener_open: false,
             collecting: false,
-            hub_shutting_down: false,
             pool_closed: false,
         };
         let expected = vec![
@@ -2674,21 +2587,14 @@ mod tests {
                 collecting: true,
                 ..obs(ShutdownStep::CollectStopped)
             },
-            // 収集が止まり、Hub はまだ止めていない。
+            // 収集が止まり、保持期間の掃除の終わりを待つ前。
             ShutdownObservation {
                 marked: true,
-                ..obs(ShutdownStep::HubShutdown)
-            },
-            // Hub が止まり、保持期間の掃除の終わりを待つ前（収集は止まっている）。
-            ShutdownObservation {
-                marked: true,
-                hub_shutting_down: true,
                 ..obs(ShutdownStep::RetentionStopped)
             },
             // 掃除が終わり、pool はまだ開いている。
             ShutdownObservation {
                 marked: true,
-                hub_shutting_down: true,
                 ..obs(ShutdownStep::PoolClosed)
             },
         ];

@@ -84,15 +84,13 @@ pub(crate) fn notice_text(legacy_db: &Path, new_root: &Path) -> NoticeText {
              以前の版のデータ（{legacy_dir}）は使われません。自動では移しも消しもしません。\
              要らなければ、ChronoGazer を終了してから手で削除してください\
              （設定の時系列データの保存先をそのフォルダの中に向けているときは、削除しないでください）。\n\n\
-             アカウント・PLC の接続・タグ・設定と Hub への接続は引き継がれません。\
-             新しいデータはログインなしで始まります。Hub 経由のタグを使うときは「設定 > Hub接続」から\
-             接続し直してください（Hub 側に以前のキーが残っていれば、Hub の管理画面で失効させて\
-             ください）。\n\n\
+             アカウント・PLC の接続・タグ・設定は引き継がれません。\
+             新しいデータはログインなしで始まります。\n\n\
              この案内は 1 回だけ表示します。"
         ),
         log_line: format!(
             "banto: 以前の版のデータ（{legacy_dir}）は使われません。新しいデータの置き場所: {new_root}。\
-             自動では移しも消しもしません（要らなければ手で削除してください）。Hub への接続は登録し直しが必要です。"
+             自動では移しも消しもしません（要らなければ手で削除してください）。"
         ),
     }
 }
@@ -288,8 +286,8 @@ pub(crate) fn show_once(app: &AppHandle, layout: &DataLayout) {
 mod tests {
     use super::*;
 
-    /// 文言は旧データのフォルダ・新しいルート・手で消すこと・Hub の登録し直し・
-    /// 1 回だけ、を含む（決定 3・O10）。
+    /// 文言は旧データのフォルダ・新しいルート・手で消すこと・1 回だけ、を含む
+    /// （決定 3・O10）。
     #[test]
     fn notice_text_names_both_locations_and_what_to_do() {
         let legacy = PathBuf::from(r"C:\Users\a\AppData\Roaming")
@@ -304,11 +302,9 @@ mod tests {
             assert!(part.contains(&root_text), "{part}");
             assert!(part.contains("使われません"), "{part}");
             assert!(part.contains("削除"), "{part}");
-            assert!(part.contains("Hub"), "{part}");
             // 旧 DB のファイル名ではなくフォルダを案内する。
             assert!(!part.contains("chronogazer.sqlite3"), "{part}");
         }
-        assert!(text.body.contains("Hub接続"), "{}", text.body);
         assert!(text.body.contains("1 回だけ"), "{}", text.body);
         assert!(text.body.contains("自動では移しも消しもしません"));
         assert!(text.body.contains("削除しないでください"), "{}", text.body);

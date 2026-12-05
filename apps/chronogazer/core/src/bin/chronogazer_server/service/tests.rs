@@ -534,7 +534,6 @@ fn assert_tightened_before_engine(lines: &[String]) {
     for key in [
         "logs",
         "run",
-        "hub-keys",
         "data",
         "backups",
         "audit-spool",
@@ -658,7 +657,7 @@ async fn runs_as_a_service_tightens_first_and_relaxes_last_on_scm_stop() {
     for path in [
         layout.logs_dir(),
         layout.run_dir(),
-        layout.hub_keys_dir(),
+        layout.secrets_dir(),
         layout.backups_dir(),
         layout.audit_spool_dir(),
     ] {

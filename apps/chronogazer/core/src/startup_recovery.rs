@@ -22,9 +22,8 @@
 //!
 //! # 分類の根拠（[`classify`]）
 //!
-//! - `EngineStartError::Database(InitDbError::Storage)`・`Hub`（`installation_id`
-//!   の読み書き = 設定 DB）・保存設定の読み取りの失敗は、どれも「設定 DB を
-//!   読めない」。SQLite の文言で分ける（[`classify_storage_message`]）:
+//! - `EngineStartError::Database(InitDbError::Storage)`・保存設定の読み取りの失敗は、
+//!   どれも「設定 DB を読めない」。SQLite の文言で分ける（[`classify_storage_message`]）:
 //!   `file is not a database`・`malformed`・`corrupt` → 壊れている、
 //!   `was previously applied but is missing`（sqlx の `VersionMissing` = この版が
 //!   知らない migration が当たっている）→ 新しい版の DB、それ以外（権限・
@@ -234,7 +233,6 @@ pub fn classify(err: &EngineStartError) -> FailureKind {
         EngineStartError::Database(InitDbError::Storage(err)) => {
             classify_storage_message(&err.to_string())
         }
-        EngineStartError::Hub(err) => classify_settings_error(err),
         EngineStartError::StoreConfig {
             source,
             data_dir_unreadable,
@@ -259,7 +257,7 @@ pub fn classify(err: &EngineStartError) -> FailureKind {
     }
 }
 
-/// 設定 DB の読み書きの失敗（Hub の初期化・起動時の設定の読み取り）の分類。
+/// 設定 DB の読み書きの失敗（起動時の設定の読み取り）の分類。
 /// 壊れている文言なら [`FailureKind::DatabaseCorrupt`]、それ以外は
 /// [`FailureKind::DatabaseUnopenable`]（DB はもう開けているので「新しい版」は
 /// ここでは出ない）。

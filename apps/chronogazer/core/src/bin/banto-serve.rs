@@ -30,22 +30,14 @@
 //! without logging in - ADR-0012 / ADR-0017; 2026-10-04 オーナー決定で
 //! ChronoGazer でも閲覧公開を使う).
 //!
-//! `BANTO_HUB_MEMORY_KEYS` (`1` to keep the Hub API key in process memory
-//! instead of the unavailable OS keyring, **and** to let the collector collect
-//! `hub` connections - 開発・E2E 用。#383 段階3 P5): without it this server
-//! cannot save a Hub key (no keyring) and a `hub` connection is left out of
-//! the collection (`hubSourceUnavailable`). With it the key lives only until
-//! the process exits, so the Hub link is never resumed after a restart.
-//!
 //! 起動と終了の組み立ては `chronogazer_core::engine::EngineRuntime`（#392 段階 B の
 //! B1-1、2026-10-12）。このファイルが決めるのは環境変数の読み方と既定値・
 //! 起動時の表示・Ctrl-C だけで、それらは乗り換えの前と変えていない（E2E が
 //! 依存する）。乗り換えで変わったのは終了で、デスクトップと同じ順序
-//! （収集の終了の印 → LAN の listener → 収集の停止（最終 flush）→ Hub の購読の
-//! 停止 → DB の pool を閉じる）を [`SHUTDOWN_BUDGET`] の中で行う（前は Hub と
-//! pool を閉じていなかった）。起動の失敗（同じ DB の使用中・DB を開けない・
-//! Hub の初期化・ポートの使用中）は理由を標準エラー出力に出して終了コード 1 で
-//! 終わる（前は Hub の初期化とポートの使用中が panic だった）。
+//! （収集の終了の印 → LAN の listener → 収集の停止（最終 flush）→ DB の pool を
+//! 閉じる）を [`SHUTDOWN_BUDGET`] の中で行う（前は pool を閉じていなかった）。
+//! 起動の失敗（同じ DB の使用中・DB を開けない・ポートの使用中）は理由を標準エラー
+//! 出力に出して終了コード 1 で終わる（前はポートの使用中が panic だった）。
 //!
 //! ## 最初の管理者: `banto-serve create-admin`（banto v8、ADR-0034 §7）
 //!
@@ -71,14 +63,10 @@
 //! OFF に戻らない（設定画面か新しい DB で戻す）。書くのはこの 1 項目だけで、
 //! `server.enabled`・bind・port はそのまま残す。
 
-use banto_hub_bootstrap::state::memory::MemoryKeyStore;
-use banto_hub_bootstrap::KeyStore;
 use banto_server::ServerConfig;
 use chronogazer_core::engine::{EngineConfig, EngineListen, EngineRuntime};
-use chronogazer_core::hub::UnavailableKeyStore;
 use chronogazer_core::instance_lock::ChronoGazerHost;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_PORT: u16 = 8721;
@@ -174,9 +162,6 @@ async fn create_admin(args: &[String], db_path: &str) -> i32 {
         service_data_root: None,
         db_pin: chronogazer_core::engine::DbPin::Off,
         db_path: db_path_buf,
-        key_store: Arc::new(UnavailableKeyStore),
-        hub_tls: chronogazer_core::hub_tls::HubTlsPolicy::production(),
-        attach_hub: false,
         host: ChronoGazerHost::Serve,
         listen: EngineListen::Disabled,
         seed_viewer_public: false,
@@ -244,37 +229,6 @@ async fn main() {
 
     let db_path_buf = PathBuf::from(&db_path);
 
-    // #332: この開発用サーバーには OS キーリングが無い（keyring は
-    // `src-tauri` だけの依存 - ワークスペース `Cargo.toml` の注記参照）ので、
-    // 書き込みが必ず失敗する `UnavailableKeyStore` を渡す。到達確認・
-    // ロックダウン判定・未設定判定といった「キーを保存しない範囲」は
-    // そのまま動くため、E2E はこのサーバーで実施できる。
-    //
-    // `BANTO_HUB_MEMORY_KEYS=1`（開発・E2E 用、#383 段階3 P5）のときだけ、キーを
-    // プロセス内メモリに置く `MemoryKeyStore` を渡し、収集にも Hub を繋ぐ
-    // （`attach_hub`）。実際の Hub 相手の収集をこのサーバーで通すための入口で、
-    // 既定ではどちらも変わらない。キーは終了で消える（再起動後の `resume` は
-    // 張り直せない）。
-    let hub_memory_keys = std::env::var("BANTO_HUB_MEMORY_KEYS")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    let key_store: Arc<dyn KeyStore> = if hub_memory_keys {
-        Arc::new(MemoryKeyStore::new())
-    } else {
-        Arc::new(UnavailableKeyStore)
-    };
-    // #644: Hub と話すときの TLS の決まり。既定は製品と同じ（loopback は pin した https
-    // だけ）。`BANTO_HUB_LOOPBACK_HTTP=1`（開発・E2E 用。E2E のモック Hub は 127.0.0.1 の
-    // http）のときだけ loopback の http を pin なしで受ける。この開発用サーバーは配布しない。
-    let hub_tls = if std::env::var("BANTO_HUB_LOOPBACK_HTTP").is_ok_and(|v| v == "1") {
-        eprintln!(
-            "banto-serve: BANTO_HUB_LOOPBACK_HTTP=1: loopback の Hub へ http で接続します（開発・E2E 用）"
-        );
-        chronogazer_core::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev()
-    } else {
-        chronogazer_core::hub_tls::HubTlsPolicy::production()
-    };
-
     // #383 段階2b / R1-C（C-2）: `data.dir` の相対パスは **DB ファイルの置き場を
     // 基準**に解決する（デスクトップが「アプリのデータディレクトリ基準」で解決
     // しているのと同じ考え方で、そちらでも DB はそのディレクトリにある）。
@@ -288,9 +242,6 @@ async fn main() {
         service_data_root: None,
         db_pin: chronogazer_core::engine::DbPin::Off,
         db_path: db_path_buf,
-        key_store,
-        hub_tls,
-        attach_hub: hub_memory_keys,
         host: ChronoGazerHost::Serve,
         listen: EngineListen::Required(ServerConfig { bind, port }),
         seed_viewer_public,

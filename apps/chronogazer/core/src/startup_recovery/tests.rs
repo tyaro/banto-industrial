@@ -1,11 +1,9 @@
 use super::*;
 use crate::db::LegacyDatabase;
 use crate::engine::{EngineConfig, EngineListen, EngineRuntime, RunningEngine};
-use crate::hub::UnavailableKeyStore;
 use crate::instance_lock::{acquire_for_db, ChronoGazerHost, InstanceLockFailure};
 use crate::settings::read_data_dir;
 use crate::test_support::TempDir;
-use std::sync::Arc;
 
 fn config(dir: &Path) -> EngineConfig {
     let db_path = dir.join("chronogazer.sqlite3");
@@ -15,9 +13,6 @@ fn config(dir: &Path) -> EngineConfig {
         service_data_root: None,
         db_pin: crate::engine::DbPin::Off,
         db_path,
-        key_store: Arc::new(UnavailableKeyStore),
-        hub_tls: crate::hub_tls::HubTlsPolicy::production(),
-        attach_hub: false,
         host: ChronoGazerHost::Desktop,
         listen: EngineListen::Disabled,
         seed_viewer_public: false,
@@ -76,21 +71,6 @@ fn classify_maps_every_failure() {
         (
             "開けない",
             db_storage("error returned from database: (code: 14) unable to open database file"),
-            FailureKind::DatabaseUnopenable,
-        ),
-        (
-            "Hub・壊れている",
-            EngineStartError::Hub(storage("database disk image is malformed")),
-            FailureKind::DatabaseCorrupt,
-        ),
-        (
-            "Hub・書けない",
-            EngineStartError::Hub(storage("attempt to write a readonly database")),
-            FailureKind::DatabaseUnopenable,
-        ),
-        (
-            "Hub・migration の文言でも新しい版にはしない",
-            EngineStartError::Hub(storage("was previously applied but is missing")),
             FailureKind::DatabaseUnopenable,
         ),
         (

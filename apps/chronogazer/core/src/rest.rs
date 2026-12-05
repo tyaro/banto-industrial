@@ -112,7 +112,7 @@
 //! `viewer`-read / `editor`+-write: unlike the `admin`-only routers above,
 //! their GET routes need only `require_auth` (any role), so read and write
 //! share a path but need different floors - [`tag_registry_router`] uses
-//! [`require_editor`] inline on each write handler rather than a
+//! [`crate::ops::require_configure`] inline on each write handler rather than a
 //! single-floor `RoleGuard` layer. The 表示グループ resource
 //! (`/api/display-groups/*`, #393) follows the same pattern
 //! (`rest/display_groups.rs`).
@@ -130,7 +130,7 @@
 //! itself is only readable via `POST /api/audit-log/list`, `admin`-only.
 //!
 //! `/api/plc-connections/*`/`/api/collection-groups/*`/`/api/tags/*` (#383
-//! 段階2a / R1-B): [`require_editor`] records `action: "denied"` the same
+//! 段階2a / R1-B): [`crate::ops::require_configure`] records `action: "denied"` the same
 //! way [`require_role_at_least`] does above; a successful create/update/
 //! delete records via [`record_write`] with `resource` one of
 //! `"plc_connections"`/`"collection_groups"`/`"tags"` and `entity_id` the
@@ -194,8 +194,8 @@
 //! RBAC の床（[`RoleGuard`] / [`require_role_at_least`]）・成功の監査
 //! （[`record_write`]）は `banto_server::routes` のものを使う（以前は
 //! admin-template からのコピーを持っていた）。この module が自前で持つのは
-//! ChronoGazer 固有の口（Hub・収集・タグレジストリ）と、その `editor` の床
-//! （[`require_editor`]）と、全体を組む [`api_router`] だけ。
+//! ChronoGazer 固有の口（収集・タグレジストリ）と、その `editor` の床
+//! （[`crate::ops::require_configure`]）と、全体を組む [`api_router`] だけ。
 //!
 //! banto のものに替えて変わった振る舞い（wire を含む）:
 //!
@@ -218,12 +218,11 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use banto_core::{BantoError, FieldError, ListParams};
 use banto_server::routes::{
     audit_log_router, audit_logout_middleware, backups_router, extra_auth_router,
-    require_role_at_least, ui_settings_router, users_router, AuditActor, LogoutAuditState,
-    RoleGuard,
+    require_role_at_least, ui_settings_router, users_router, LogoutAuditState, RoleGuard,
 };
 use banto_server::{
     auth_routes, require_auth, sse_route, ApiError, AuthState, GrantRegistry, GrantSpec,
@@ -231,7 +230,7 @@ use banto_server::{
 };
 use banto_tags::{
     CollectionGroup, CollectionGroupInput, CollectionGroupService, ConnectionSettingsInput,
-    PlcConnection, PlcConnectionService, Tag, TagInput, TagService, HUB_PROTOCOL,
+    PlcConnection, PlcConnectionService, Tag, TagInput, TagService,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -291,8 +290,7 @@ use crate::collect::{
     EventPage, ExportRequest, HistoryRequest, Readout, ValuesResponse, COLLECT_AUDIT_RESOURCE,
     COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
 };
-use crate::hub::{HubService, HubSubscriptionView, HubView};
-use crate::ops::{CollectOperation, CollectOps, RegistryOps, Via, ORIGIN_REST};
+use crate::ops::{CollectOperation, CollectOps, RegistryOps, Via};
 use crate::settings::SettingsService;
 use crate::tag_address::is_revision_conflict;
 use crate::users::{Role, UsersService};
@@ -305,180 +303,6 @@ use crate::users::{Role, UsersService};
 // `chronogazer_core::rest::*` のパスのまま呼べるよう re-export する。
 pub use banto_server::routes::{audited_credential_verifier, user_auth_state, user_session_lookup};
 
-/// Require the caller to be able to change the configuration (R0 §3.6:
-/// resources are viewer-read / editor-write; #1161 PR4: an API key needs the
-/// `config` scope - [`Actor::can_configure`]). Records a `denied` audit entry
-/// (mirroring `require_role_at_least`) when the caller is known but not
-/// allowed, and returns `BantoError::Forbidden`. A request without a caller
-/// never reaches here: the [`Actor`] extractor answers `401` first
-/// (deliberately NOT audited, same reasoning as the RBAC middleware: nothing
-/// resembling a real user to attribute a denial to). Used inline by
-/// [`tag_registry_router`]'s write handlers, which - unlike the admin-only
-/// routers above - cannot use a single-floor middleware because their GET
-/// routes are viewer+ (`read` for a key), so read and write share a path but
-/// need different floors. This is the REST twin of `src-tauri`'s
-/// `require_role`.
-///
-/// #1161 PR4: the session case gives the same result and the same audit
-/// entry as before (the actor is the `AuthenticatedSession` that
-/// `require_auth` validated for this request); a key is written as
-/// `名前（prefix）` / `api_key` (`rest/actor.rs`).
-///
-/// #1161 PR5a: 接続先・収集グループ・記録項目・表示グループ・しきい値の書き込みは
-/// `crate::ops` の関数の中で同じ確かめ（`crate::ops::require_configure`）をする。
-/// ここに残るのは `crate::ops` に移していない書き込み（Hub から追加など）。
-async fn require_editor(
-    actor: &Actor,
-    audit: &AuditLogService,
-    resource: &'static str,
-    method: &str,
-    path: &str,
-) -> Result<(), BantoError> {
-    crate::ops::require_configure(actor, audit, &Via::Rest { method, path }, resource).await
-}
-
-// --- #332: Hub 接続 ----------------------------------------------------------
-
-/// `/api/hub/*` のハンドラ用 state: 操作本体の [`HubService`] と監査記録用の
-/// [`AuditLogService`]。監査の主体は、ゲート（`require_auth`・`require_role_at_least`）が
-/// 認可の時点で要求に載せた写し（`Extension<AuditActor>`）を使う（banto v8、ADR-0034 §3）。
-#[derive(Clone)]
-struct HubState {
-    hub: HubService,
-    audit: AuditLogService,
-}
-
-/// `POST /api/hub/connect` の body。
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HubConnectBody {
-    endpoint: String,
-}
-
-/// `POST /api/hub/adopt-key` の body。`key` は**ログにも監査 detail にも
-/// 出さない**（`src-tauri` の `hub_adopt_manual_key` と同じ扱い）。
-/// `Debug` を意図的に derive していない - うっかり `{:?}` で平文キーを
-/// 出せないようにするため。
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HubAdoptBody {
-    endpoint: String,
-    key: String,
-}
-
-/// `settings_change`/`settings` の監査エントリを 1 本記録する（Hub 操作
-/// 共通）。`detail` には接続先とキー名までしか入れない - 平文キーは
-/// どの経路にも出さない。
-async fn record_hub_change(state: &HubState, actor: &AuditActor, detail: serde_json::Value) {
-    // banto v8（ADR-0034 §3）: 主体は認可の時点の写し。トークンから引き直すと、操作の間に
-    // セッションが切れたときに主体が空になる。
-    banto_server::routes::record_write_as(
-        &state.audit,
-        Some(actor),
-        "rest",
-        "settings_change",
-        "settings",
-        None,
-        Some(detail),
-    )
-    .await;
-}
-
-/// `GET /api/hub`（`admin` 限定）: 保存済み設定での現在状態。読み取りなので
-/// 監査しない（他の read ルートと同じ規約）。**発行は行わない。**
-async fn hub_status_handler(State(state): State<HubState>) -> Result<Json<HubView>, ApiError> {
-    Ok(Json(state.hub.status().await?))
-}
-
-/// `POST /api/hub/connect`（`admin` 限定）。
-async fn hub_connect_handler(
-    State(state): State<HubState>,
-    Extension(actor): Extension<AuditActor>,
-    Json(body): Json<HubConnectBody>,
-) -> Result<Json<HubView>, ApiError> {
-    let view = state.hub.connect(&body.endpoint).await?;
-    record_hub_change(
-        &state,
-        &actor,
-        json!({ "hubEndpoint": body.endpoint, "hubStatus": view.status.as_str() }),
-    )
-    .await;
-    Ok(Json(view))
-}
-
-/// `POST /api/hub/adopt-key`（`admin` 限定）: ロックダウン済み Hub 向けの
-/// 手動連携。
-async fn hub_adopt_key_handler(
-    State(state): State<HubState>,
-    Extension(actor): Extension<AuditActor>,
-    Json(body): Json<HubAdoptBody>,
-) -> Result<Json<HubView>, ApiError> {
-    let endpoint = body.endpoint;
-    let view = state.hub.adopt_manual_key(&endpoint, body.key).await?;
-    record_hub_change(
-        &state,
-        &actor,
-        json!({ "hubEndpoint": endpoint, "hubKeyAdopted": true, "hubStatus": view.status.as_str() }),
-    )
-    .await;
-    Ok(Json(view))
-}
-
-/// `POST /api/hub/refresh`（`admin` 限定）: タグ一覧の再取得。
-async fn hub_refresh_handler(State(state): State<HubState>) -> Result<Json<HubView>, ApiError> {
-    Ok(Json(state.hub.refresh_catalog().await?))
-}
-
-/// `GET /api/hub/subscription`（`admin` 限定、#383 段階1）: 購読の状態だけ。
-///
-/// **ネットワークを叩かない**（メモリ上の `watch` を読むだけ）ので、設定
-/// 画面はこれをポーリングしてよい。`GET /api/hub` は catalog を毎回
-/// 取り直すので、ポーリングには使わない。読み取りなので監査しない。
-async fn hub_subscription_handler(State(state): State<HubState>) -> Json<HubSubscriptionView> {
-    Json(state.hub.subscription().await)
-}
-
-/// `DELETE /api/hub`（`admin` 限定）: ローカルの設定とキーリングだけを消す。
-/// Hub 側のキーは失効させない（`banto_hub_bootstrap::Bootstrapper::disconnect`
-/// の doc comment参照）。
-async fn hub_disconnect_handler(
-    State(state): State<HubState>,
-    Extension(actor): Extension<AuditActor>,
-) -> Result<Json<HubView>, ApiError> {
-    let view = state.hub.disconnect().await?;
-    record_hub_change(&state, &actor, json!({ "hubDisconnected": true })).await;
-    Ok(Json(view))
-}
-
-/// `/api/hub/*`（#332）: `admin` 限定、`users_router`/`backups_router` と
-/// 同じ掛け方（`require_auth` → `require_role_at_least`）。
-fn hub_router(hub: HubService, audit: AuditLogService, auth: AuthState) -> Router {
-    let state = HubState {
-        hub,
-        audit: audit.clone(),
-    };
-    Router::new()
-        .route(
-            "/api/hub",
-            get(hub_status_handler).delete(hub_disconnect_handler),
-        )
-        .route("/api/hub/connect", post(hub_connect_handler))
-        .route("/api/hub/adopt-key", post(hub_adopt_key_handler))
-        .route("/api/hub/refresh", post(hub_refresh_handler))
-        .route("/api/hub/subscription", get(hub_subscription_handler))
-        .with_state(state)
-        .layer(middleware::from_fn_with_state(
-            RoleGuard {
-                auth: auth.clone(),
-                min: Role::Admin,
-                resource: "hub",
-                audit,
-            },
-            require_role_at_least,
-        ))
-        .layer(middleware::from_fn_with_state(auth, require_auth))
-}
-
 /// `GET /api/audit-log/spool`（#437、`admin` 限定）: 監査の保留
 /// （`crate::audit_spool`）の状態。DB に書けなかった監査が保留ファイルに
 /// 溜まっていれば件数が 0 でなくなり、監査ログ画面が警告帯を出す。
@@ -488,7 +312,7 @@ async fn audit_spool_status_handler(
     Json(crate::audit_spool::spool_status(&audit))
 }
 
-/// `/api/audit-log/spool`: `admin` 限定、`hub_router` と同じ掛け方
+/// `/api/audit-log/spool`: `admin` 限定、`users_router` と同じ掛け方
 /// （`require_auth` → `require_role_at_least`、拒否は `audit_log` として監査）。
 fn audit_spool_router(audit: AuditLogService, auth: AuthState) -> Router {
     Router::new()
@@ -1053,10 +877,8 @@ async fn collect_restart_handler(
 /// 監視画面（C-3 / R1-D）の基本情報で、公開する [`CollectorStateView`] には
 /// 機微な情報が何も入っていない（接続先もキーもファイルパスも無い。**内部の
 /// `CollectorState` をそのまま載せないのはこのため** - #407 レビュー P2-2）
-/// ので、viewer に見せて困るものが無い。すぐ上の [`hub_router`] が
-/// 読み取りまで `admin` なのは
-/// **Hub の接続先とキーの情報**を扱うからで、**収集の稼働状態はそれとは性質が
-/// 違う** - 先例に引きずられない、という上と同じ考え方。
+/// ので、viewer に見せて困るものが無い。読み取りまで `admin` の口（接続先や
+/// キーの情報を扱うもの）とは性質が違う - 先例に引きずられない、という上と同じ考え方。
 ///
 /// **床は分けても `resource` は分けない**: 読み取りの拒否も変更の拒否も
 /// [`COLLECT_AUDIT_RESOURCE`]（`"collect"`）で記録する。変更側は
@@ -1132,7 +954,7 @@ fn collect_router(collect: CollectorService, audit: AuditLogService, auth: AuthS
 // banto-tags の3サービス（`PlcConnectionService`/`CollectionGroupService`/
 // `TagService`）を REST に配線する。手本は relay-wright の同名セクション
 // （`apps/relay-wright/core/src/rest.rs`）- viewer-read/editor-write
-// （R0 §3.6）を [`require_editor`] で掛け、成功した書き込みだけ
+// （R0 §3.6）を [`crate::ops::require_configure`] で掛け、成功した書き込みだけ
 // [`record_write`] で監査する（`origin: "rest"`）。
 //
 // relay-wright と違い、このアプリはカスケード削除・`/describe`・`/test`・
@@ -1156,21 +978,20 @@ fn default_tag_decimals() -> i64 {
     0
 }
 
-/// ChronoGazer accepts registered device drivers and its single host-provided
-/// `hub` marker. The same check is used by REST and Tauri.
+/// ChronoGazer accepts registered device drivers only (#1324 段 5: the `hub`
+/// marker is no longer accepted). The same check is used by REST and Tauri.
 pub fn reject_disallowed_connection_protocol(
     registry: &banto_driver_api::DriverRegistry,
     protocol: &str,
 ) -> Result<(), BantoError> {
     use banto_driver_api::DriverKind;
-    let allowed = protocol == HUB_PROTOCOL
-        || registry.get(protocol).is_some_and(|entry| {
-            matches!(entry.kind(), DriverKind::Frame(_) | DriverKind::Session(_))
-        });
+    let allowed = registry
+        .get(protocol)
+        .is_some_and(|entry| matches!(entry.kind(), DriverKind::Frame(_) | DriverKind::Session(_)));
     if allowed {
         return Ok(());
     }
-    let mut ids: Vec<String> = registry
+    let ids: Vec<String> = registry
         .ids()
         .filter(|id| {
             registry.get(id.as_str()).is_some_and(|entry| {
@@ -1179,7 +1000,6 @@ pub fn reject_disallowed_connection_protocol(
         })
         .map(ToString::to_string)
         .collect();
-    ids.push(HUB_PROTOCOL.to_owned());
     Err(BantoError::Validation {
         field_errors: vec![FieldError {
             field: "protocol".to_string(),
@@ -2020,119 +1840,10 @@ async fn tags_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// --- #383 段階3 P4: Hub から追加 ---------------------------------------------
-
-/// `/api/hub/catalog`・`/api/hub/legacy-selection/dismiss`・
-/// `/api/tags/from-hub` の state。タグの登録（editor）なので、`admin` 限定の
-/// [`hub_router`] とは別のルーターにする。
-#[derive(Clone)]
-struct HubRegistrationState {
-    hub: HubService,
-    pool: sqlx::SqlitePool,
-    plc_connections: PlcConnectionService,
-    collection_groups: CollectionGroupService,
-    tags: TagService,
-    auth: AuthState,
-    audit: AuditLogService,
-}
-
-/// `GET /api/hub/catalog`（`editor` 以上、#383 段階3 P4）: 「Hub から追加」の
-/// ダイアログ用。catalog・登録済みの外部名・移行前の選択だけを返し、接続先や
-/// キー名は返さない（`GET /api/hub` は `admin` 限定のまま）。catalog を
-/// Hub から読み直す。読み取りなので監査しない。
-async fn hub_catalog_handler(
-    State(state): State<HubRegistrationState>,
-    actor: Actor,
-) -> Result<Json<crate::hub::HubCatalogView>, ApiError> {
-    require_editor(&actor, &state.audit, "tags", "GET", "/api/hub/catalog").await?;
-    Ok(Json(state.hub.catalog_for_registration().await?))
-}
-
-/// `POST /api/hub/legacy-selection/dismiss`（`editor` 以上、#383 段階3 P4）:
-/// P4 より前の設定画面で選んでいたタグを使わずに消す（ダイアログの
-/// 「以前の選択を使わない」）。消したときだけ監査する。
-async fn hub_dismiss_legacy_selection_handler(
-    State(state): State<HubRegistrationState>,
-    actor: Actor,
-) -> Result<StatusCode, ApiError> {
-    require_editor(
-        &actor,
-        &state.audit,
-        "settings",
-        "POST",
-        "/api/hub/legacy-selection/dismiss",
-    )
-    .await?;
-    if state.hub.clear_legacy_selection().await? {
-        actor
-            .record(
-                &state.audit,
-                ORIGIN_REST,
-                "settings_change",
-                "settings",
-                None,
-                Some(json!({ "hubLegacySelectionCleared": true, "reason": "dismissed" })),
-            )
-            .await;
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /api/tags/from-hub`（`editor` 以上、#383 段階3 P4）: Hub のカタログから
-/// 選んだタグを登録する（規則は `crate::hub_tags` のモジュール doc）。**常に
-/// 200**（banto-hub の `POST /api/tags/batch` と同じ）: 検証の不合格は
-/// `ok: false` と行ごとのエラー。成功したら監査し、購読に反映し
-/// （`HubService::registry_changed`）、移行前の選択の消去を予約する（待たない -
-/// `HubService::schedule_legacy_selection_clear`）。
-async fn tags_from_hub_handler(
-    State(state): State<HubRegistrationState>,
-    actor: Actor,
-    Json(body): Json<crate::hub_tags::HubTagRegistration>,
-) -> Result<Json<crate::hub_tags::HubRegistrationResult>, ApiError> {
-    require_editor(&actor, &state.audit, "tags", "POST", "/api/tags/from-hub").await?;
-    let mut result = crate::hub_tags::register_from_hub(
-        &state.pool,
-        &state.plc_connections,
-        &state.collection_groups,
-        &state.tags,
-        body,
-    )
-    .await?;
-    if result.ok {
-        actor
-            .record(
-                &state.audit,
-                ORIGIN_REST,
-                "create",
-                "tags",
-                None,
-                Some(crate::hub_tags::registration_audit_detail(&result)),
-            )
-            .await;
-        state.hub.registry_changed().await;
-        // 待たない（操作ロックを `connect` が握っていても応答を遅らせない）。
-        result.legacy_selection_clear_scheduled = state.hub.schedule_legacy_selection_clear();
-    }
-    Ok(Json(result))
-}
-
-fn hub_registration_router(state: HubRegistrationState) -> Router {
-    let auth = state.auth.clone();
-    Router::new()
-        .route("/api/hub/catalog", get(hub_catalog_handler))
-        .route(
-            "/api/hub/legacy-selection/dismiss",
-            post(hub_dismiss_legacy_selection_handler),
-        )
-        .route("/api/tags/from-hub", post(tags_from_hub_handler))
-        .with_state(state)
-        .layer(middleware::from_fn_with_state(auth, require_auth))
-}
-
 /// `/api/plc-connections/*` + `/api/collection-groups/*` + `/api/tags/*`
 /// (R0 §3.6): viewer-read / editor-write, exactly the same floor split
-/// (router-wide `require_auth` for reads, inline [`require_editor`] per
-/// write handler) as `users_router`/`hub_router` use `RoleGuard` for. The
+/// (router-wide `require_auth` for reads, inline [`crate::ops::require_configure`] per
+/// write handler) as `users_router` uses `RoleGuard` for. The
 /// services are banto-tags' own - all input validation and delete guards
 /// ("まだ N 件の...から参照されています") live there, shared verbatim with
 /// the Tauri commands (`plc_connections_*`/`collection_groups_*`/`tags_*`
@@ -2143,7 +1854,6 @@ fn tag_registry_router(
     collection_groups: CollectionGroupService,
     tags: TagService,
     display_groups: DisplayGroupService,
-    hub: HubService,
     audit: AuditLogService,
     auth: AuthState,
     drivers: Arc<banto_driver_api::DriverRegistry>,
@@ -2153,7 +1863,6 @@ fn tag_registry_router(
         collection_groups,
         tags,
         display_groups,
-        hub,
         audit,
         drivers,
     };
@@ -2187,7 +1896,7 @@ fn tag_registry_router(
         .route("/api/drivers", get(drivers_list))
         .with_state(state)
         // #1161 PR4: キーを通す集まり（`api_router`）。読み取りは `read`・`config`、
-        // 書き込みはハンドラの `require_editor`（`config`）。
+        // 書き込みはハンドラの `require_configure`（`config`）。
         .layer(middleware::from_fn_with_state(
             auth,
             require_session_or_api_key,
@@ -2196,15 +1905,14 @@ fn tag_registry_router(
 
 /// #1161 PR4・PR6: API キーを**通す**ルートの集まり（明示して許す）。子ルーターの
 /// 認証は `require_session_or_api_key`、床は `ActorGuard` とハンドラの
-/// `require_editor`（`rest/actor.rs` のモジュール doc）。ここに入れずに足した
+/// `require_configure`（`rest/actor.rs` のモジュール doc）。ここに入れずに足した
 /// ルーターは、banto の `require_auth` がキーを 401 で断る（既定は通さない）。
 ///
 /// **`api_router` から関数に切り出したのは PR6（OpenAPI）のため**: `GET
 /// /api/openapi.json`（`rest/openapi.rs` の `ApiDoc`）はこの集まりだけを載せる。
 /// テスト（`rest/openapi_tests.rs`）がこの関数の返す Router の「METHOD path」と
 /// `ApiDoc` の paths を完全一致で突き合わせるので、キーを通すルートを足して
-/// 文書を忘れると落ちる。HUB 連携（`/api/hub*`・`/api/tags/from-hub`）は
-/// キーを通さないのでここに入れない。
+/// 文書を忘れると落ちる。
 #[allow(clippy::too_many_arguments)]
 fn api_key_routes(
     collect: CollectorService,
@@ -2212,7 +1920,6 @@ fn api_key_routes(
     collection_groups: CollectionGroupService,
     tags: TagService,
     display_groups: DisplayGroupService,
-    hub: HubService,
     audit: AuditLogService,
     auth: AuthState,
     collect_drivers: Arc<banto_driver_api::DriverRegistry>,
@@ -2221,12 +1928,6 @@ fn api_key_routes(
         .merge(collect_router(collect, audit.clone(), auth.clone()))
         .merge(display_groups::display_groups_router(
             display_groups.clone(),
-            crate::hub_tags::HubTagRegistrar {
-                plc_connections: plc_connections.clone(),
-                collection_groups: collection_groups.clone(),
-                tags: tags.clone(),
-            },
-            hub.clone(),
             audit.clone(),
             auth.clone(),
         ))
@@ -2249,7 +1950,6 @@ fn api_key_routes(
             collection_groups,
             tags,
             display_groups,
-            hub,
             audit,
             auth,
             collect_drivers,
@@ -2273,7 +1973,7 @@ fn api_key_routes(
 /// resource wired up this way; the 表示グループ (display group) resource
 /// (#393, `display_groups::display_groups_router`) is merged in the same
 /// way. [`collect_router`] (#383 段階2b / R1-C: 収集の開始・停止・再起動) is
-/// `editor`-floored router-wide, like `hub_router` is `admin`-floored.
+/// `editor`-floored router-wide.
 // Each parameter is a distinct, already-cloneable service handle threaded
 // through from `main()`/tests (no natural subset to bundle into a struct
 // without adding an indirection layer with a single call site); simpler to
@@ -2284,11 +1984,6 @@ pub fn api_router(
     settings: SettingsService,
     audit: AuditLogService,
     backup: BackupService,
-    // #332: Hub 接続。`KeyStore` の実装ごと呼び出し元が構築して渡す
-    // （デスクトップ = OS キーリング、`banto-serve` =
-    // `crate::hub::UnavailableKeyStore`）。`HubService::new` が非同期
-    // （`installation_id` の読み書き）なのでここでは構築できない。
-    hub: HubService,
     // #383 段階2a / R1-B: banto-tags の3サービス。呼び出し元
     // （`bin/banto-serve.rs`/`src-tauri`）が `*Service::new(pool.clone())`
     // で構築して渡す - このモジュールは `DbPool` を直接持たない。
@@ -2299,7 +1994,7 @@ pub fn api_router(
     // （`bin/banto-serve.rs`/`src-tauri`）が `CollectorService::new` で構築
     // して渡す（`data.dir` の解決基準が呼び出し元ごとに違うため -
     // `crate::collect::resolve_data_dir` 参照）。デスクトップとこの LAN
-    // サーバーが**同じ実体**を共有するのは `hub` と同じ理由。
+    // サーバーが**同じ実体**を共有する。
     collect: CollectorService,
     // #393: 表示グループ。呼び出し元が `DisplayGroupService::new(pool.clone())`
     // で構築して渡す（レジストリ 3 サービスと同じ pool）。
@@ -2379,18 +2074,11 @@ pub fn api_router(
             collection_groups: collection_groups.clone(),
             tags: tags.clone(),
             display_groups: display_groups.clone(),
-            hub: hub.clone(),
             audit: audit.clone(),
             drivers: collect_drivers.clone(),
         },
         display_groups: crate::ops::DisplayGroupOps {
             display_groups: display_groups.clone(),
-            registrar: crate::hub_tags::HubTagRegistrar {
-                plc_connections: plc_connections.clone(),
-                collection_groups: collection_groups.clone(),
-                tags: tags.clone(),
-            },
-            hub: hub.clone(),
             audit: audit.clone(),
         },
         thresholds: crate::ops::ThresholdOps {
@@ -2406,7 +2094,7 @@ pub fn api_router(
     let mcp = crate::mcp::mcp_router(mcp_state, gate.clone());
 
     // #1161 PR4（docs/chronogazer/chronogazer-agent-api-design.md §3.3・§4.1）: キーを
-    // **通さない**集まり。ユーザー管理・サーバー設定・HUB 連携・バックアップ・
+    // **通さない**集まり。ユーザー管理・サーバー設定・バックアップ・
     // 監査ログ・API キー・認証・UI 設定・SSE。集まり全体の `reject_api_key` が
     // キーの主体を 403（`denied` を記録）で止める。
     let session_only = Router::new()
@@ -2428,27 +2116,6 @@ pub fn api_router(
         ))
         .merge(audit_spool_router(audit.clone(), auth.clone()))
         .merge(backups_router(backup, audit.clone(), auth.clone()))
-        .merge({
-            // #383 段階3 P4: 購読の対象（登録済みの hub タグ）をレジストリから
-            // 読む。デスクトップ（`src-tauri`）は起動時にも差し込む（LAN の
-            // サーバーを開かない構成のため）。2 回目は無視される。
-            hub.attach_registry(display_groups.pool().clone());
-            hub_router(hub.clone(), audit.clone(), auth.clone())
-        })
-        // #383 段階3 P4: 「Hub から追加」（editor）。レジストリ 3 サービスと同じ
-        // pool（`DisplayGroupService::pool` の doc）。#1161 PR4: HUB 連携の専用の
-        // URL（`/api/hub/*`・`/api/tags/from-hub`）なのでキーは通さない。汎用の
-        // CRUD（`/api/tags` など）が扱う Hub 由来の登録データは別物で、下の
-        // キーを通す集まりにある。
-        .merge(hub_registration_router(HubRegistrationState {
-            hub: hub.clone(),
-            pool: display_groups.pool().clone(),
-            plc_connections: plc_connections.clone(),
-            collection_groups: collection_groups.clone(),
-            tags: tags.clone(),
-            auth: auth.clone(),
-            audit: audit.clone(),
-        }))
         .merge(api_keys::api_keys_router(
             api_keys,
             audit.clone(),
@@ -2468,7 +2135,6 @@ pub fn api_router(
         collection_groups,
         tags,
         display_groups,
-        hub,
         audit.clone(),
         auth.clone(),
         collect_drivers,
@@ -2594,7 +2260,6 @@ mod tests {
     /// 返す（`rest/openapi_tests.rs` がルートの一覧を取る用。要求は流さない）。
     pub(super) async fn api_key_routes_for_test() -> Router {
         let pool = migrate_memory().await.expect("migrate_memory");
-        let settings = SettingsService::new(Db::Sqlite(pool.clone()));
         let (plc_connections, collection_groups, tags) = tag_registry_services(pool.clone());
         let collect = test_collector_service(pool.clone());
         let drivers = collect.drivers().clone();
@@ -2604,7 +2269,6 @@ mod tests {
             collection_groups,
             tags,
             DisplayGroupService::new(pool.clone()),
-            test_hub_service(settings).await,
             AuditLogService::new(Db::Sqlite(pool)),
             demo_auth(),
             drivers,
@@ -2616,58 +2280,28 @@ mod tests {
     /// (#414 段階2: a tag saved before the save-time address check).
     pub(super) async fn router_with_role_tokens_and_pool(
     ) -> (Router, String, String, String, sqlx::SqlitePool) {
-        let (router, admin, editor, viewer, pool, _hub) =
-            router_with_role_tokens_pool_and_hub().await;
+        let (router, admin, editor, viewer, pool, _auth) =
+            router_with_role_tokens_pool_and_auth().await;
         (router, admin, editor, viewer, pool)
     }
 
-    /// [`router_with_role_tokens_and_pool`] plus the router's `HubService`（#383 段階3
-    /// P4: 操作ロックを外から握るテストのため。`Clone` は同じ実体を指す）。
-    async fn router_with_role_tokens_pool_and_hub() -> (
-        Router,
-        String,
-        String,
-        String,
-        sqlx::SqlitePool,
-        crate::hub::HubService,
-    ) {
-        let (router, admin, editor, viewer, pool, hub, _auth) =
-            router_with_role_tokens_pool_hub_and_auth().await;
-        (router, admin, editor, viewer, pool, hub)
-    }
-
-    /// [`router_with_role_tokens_pool_and_hub`] plus the router's `AuthState`（#1207・#1231
+    /// [`router_with_role_tokens_and_pool`] plus the router's `AuthState`（#1207・#1231
     /// PR 8a: 自由トレンドの権限の表のテストが、grant のセッション（`localDesktop`・閲覧公開）の
     /// トークンと、別のアカウントのログインを同じ `AuthState` で作るため。`Clone` は同じ実体）。
     #[allow(clippy::type_complexity)]
-    pub(super) async fn router_with_role_tokens_pool_hub_and_auth() -> (
-        Router,
-        String,
-        String,
-        String,
-        sqlx::SqlitePool,
-        crate::hub::HubService,
-        AuthState,
-    ) {
-        router_with_role_tokens_pool_hub_and_auth_validated(true).await
+    pub(super) async fn router_with_role_tokens_pool_and_auth(
+    ) -> (Router, String, String, String, sqlx::SqlitePool, AuthState) {
+        router_with_role_tokens_pool_and_auth_validated(true).await
     }
 
-    /// [`router_with_role_tokens_pool_hub_and_auth`] の照合を選べる版。`lookup = false` は
+    /// [`router_with_role_tokens_pool_and_auth`] の照合を選べる版。`lookup = false` は
     /// `SessionValidation::DisabledNoRevocation`（アカウントのセッションに stamp が付かない。
     /// 自由トレンドが stamp の無いアカウントのセッションを書けない主体にすることの試験用、
     /// #1252 のオーナー P2）。
     #[allow(clippy::type_complexity)]
-    pub(super) async fn router_with_role_tokens_pool_hub_and_auth_validated(
+    pub(super) async fn router_with_role_tokens_pool_and_auth_validated(
         lookup: bool,
-    ) -> (
-        Router,
-        String,
-        String,
-        String,
-        sqlx::SqlitePool,
-        crate::hub::HubService,
-        AuthState,
-    ) {
+    ) -> (Router, String, String, String, sqlx::SqlitePool, AuthState) {
         let pool = migrate_memory().await.expect("migrate_memory");
         let (tx, _rx) = broadcast::channel(16);
         let users = UsersService::new(Db::Sqlite(pool.clone()));
@@ -2733,14 +2367,12 @@ mod tests {
             .login("viewer", "password123")
             .await
             .expect("viewer login");
-        let hub = test_hub_service(settings.clone()).await;
         (
             api_router(
                 users,
                 settings,
                 audit,
                 backup,
-                hub.clone(),
                 plc_connections,
                 collection_groups,
                 tags,
@@ -2754,7 +2386,6 @@ mod tests {
             editor_token,
             viewer_token,
             pool,
-            hub,
             auth,
         )
     }
@@ -2774,14 +2405,12 @@ mod tests {
             .login("admin", "admin")
             .await
             .expect("login should succeed");
-        let hub = test_hub_service(settings.clone()).await;
         (
             api_router(
                 users,
                 settings,
                 audit,
                 backup,
-                hub,
                 plc_connections,
                 collection_groups,
                 tags,
@@ -2795,36 +2424,18 @@ mod tests {
         )
     }
 
-    /// #332: a `HubService` for router tests. Backed by
-    /// [`crate::hub::UnavailableKeyStore`], so it can never write a
-    /// plaintext key anywhere during a test - these tests only exercise the
-    /// `/api/hub/*` routes' auth/role gating and the "not configured"
-    /// answer, never a real Hub handshake (that is the `banto-hub-bootstrap`
-    /// crate's own mock-server suite).
-    async fn test_hub_service(settings: SettingsService) -> crate::hub::HubService {
-        crate::hub::HubService::new(
-            settings,
-            std::sync::Arc::new(crate::hub::UnavailableKeyStore),
-            crate::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev(),
-        )
-        .await
-        .expect("HubService::new")
-    }
-
     /// #383 段階2a / R1-B: the three banto-tags registry services, for
     /// `api_router`'s new parameters - every router-building test helper
     /// below needs these, so factored out rather than repeated at each call
-    /// site (mirrors `test_hub_service` just above).
+    /// site.
     fn tag_registry_services(
         pool: sqlx::SqlitePool,
     ) -> (PlcConnectionService, CollectionGroupService, TagService) {
         let drivers = crate::engine::EngineConfig::builtin_drivers();
         (
-            PlcConnectionService::with_registry(pool.clone(), drivers.clone())
-                .accept_hub_connections(),
-            CollectionGroupService::with_registry(pool.clone(), drivers.clone())
-                .accept_hub_connections(),
-            TagService::with_registry(pool, drivers).accept_hub_connections(),
+            PlcConnectionService::with_registry(pool.clone(), drivers.clone()),
+            CollectionGroupService::with_registry(pool.clone(), drivers.clone()),
+            TagService::with_registry(pool, drivers),
         )
     }
 
@@ -2971,13 +2582,11 @@ mod tests {
         let collect = test_collector_service(pool.clone());
         let audit = AuditLogService::new(Db::Sqlite(pool));
         let auth = demo_auth();
-        let hub = test_hub_service(settings.clone()).await;
         api_router(
             users,
             settings,
             audit,
             backup,
-            hub,
             plc_connections,
             collection_groups,
             tags,
@@ -3099,14 +2708,12 @@ mod tests {
         let collect = test_collector_service(pool.clone());
         let audit = AuditLogService::new(Db::Sqlite(pool));
         let auth = user_auth_state(users.clone(), audit.clone());
-        let hub = test_hub_service(settings.clone()).await;
         (
             api_router(
                 users.clone(),
                 settings,
                 audit.clone(),
                 backup,
-                hub,
                 plc_connections,
                 collection_groups,
                 tags,
@@ -3206,110 +2813,6 @@ mod tests {
             .header("Authorization", format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap()
-    }
-
-    /// #332: `/api/hub/*` は `admin` 限定（`users_router` と同じ掛け方）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hub_routes_are_admin_only() {
-        let (router, admin, editor, viewer) = router_with_role_tokens().await;
-
-        for token in [&editor, &viewer] {
-            let response = router
-                .clone()
-                .oneshot(get_auth("/api/hub", token))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            let response = router
-                .clone()
-                .oneshot(post_json_auth(
-                    "/api/hub/connect",
-                    token,
-                    json!({ "endpoint": "http://127.0.0.1:1" }),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        }
-
-        // #383 段階1: 購読状態のポーリング口も同じ admin 限定。
-        for token in [&editor, &viewer] {
-            let response = router
-                .clone()
-                .oneshot(get_auth("/api/hub/subscription", token))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        }
-
-        let response = router
-            .clone()
-            .oneshot(get_auth("/api/hub", &admin))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    /// #383 段階1: 購読状態は未設定でも 200 で「停止（理由付き）」を返す。
-    /// 接続の 6 状態とは別軸なので、Hub が無くても例外にならない。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hub_subscription_is_stopped_with_a_reason_before_any_connect() {
-        let (router, admin, _editor, _viewer) = router_with_role_tokens().await;
-
-        let response = router
-            .oneshot(get_auth("/api/hub/subscription", &admin))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_json(response).await;
-        assert_eq!(body["state"], json!("stopped"));
-        assert_eq!(body["subscribedCount"], json!(0));
-        assert_eq!(body["unresolved"], json!([]));
-        assert_eq!(body["unsupported"], json!([]));
-        assert_eq!(body["values"], json!([]));
-        assert!(
-            body["reason"].as_str().is_some_and(|s| !s.is_empty()),
-            "停止している理由を必ず出す: {body}"
-        );
-    }
-
-    /// #332: 何も設定していないうちは `notConfigured`。`tags` は空配列では
-    /// なく `null`（「読めていない」と「タグ 0 件で接続済み」を取り違え
-    /// させないため - 受入条件）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hub_status_is_not_configured_before_any_connect() {
-        let (router, admin, _editor, _viewer) = router_with_role_tokens().await;
-
-        let response = router
-            .clone()
-            .oneshot(get_auth("/api/hub", &admin))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_json(response).await;
-        assert_eq!(body["status"]["state"], json!("notConfigured"));
-        assert_eq!(body["tags"], json!(null));
-        assert_eq!(body["selectedTags"], json!([]));
-    }
-
-    /// #332: 接続先の形式エラーはフィールド検証として返す（画面が
-    /// `endpoint` 欄にマッピングできるように）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hub_connect_rejects_a_non_http_endpoint_as_a_field_error() {
-        let (router, admin, _editor, _viewer) = router_with_role_tokens().await;
-
-        let response = router
-            .oneshot(post_json_auth(
-                "/api/hub/connect",
-                &admin,
-                json!({ "endpoint": "https://example.test" }),
-            ))
-            .await
-            .unwrap();
-        assert!(response.status().is_client_error());
-        let body = body_json(response).await;
-        assert_eq!(body["kind"], json!("validation"));
-        assert_eq!(body["field_errors"][0]["field"], json!("endpoint"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3649,13 +3152,11 @@ mod tests {
             .await
             .expect("viewer login");
 
-        let hub = test_hub_service(settings.clone()).await;
         let router = api_router(
             users,
             settings,
             audit.clone(),
             backup,
-            hub,
             plc_connections,
             collection_groups,
             tags,
@@ -3752,13 +3253,11 @@ mod tests {
             .await
             .expect("viewer login");
 
-        let hub = test_hub_service(settings.clone()).await;
         let router = api_router(
             users,
             settings,
             audit,
             backup,
-            hub,
             plc_connections,
             collection_groups,
             tags,
@@ -4761,13 +4260,12 @@ mod tests {
     /// [`reject_disallowed_connection_protocol`]: chronogazer は
     /// `"virtual"`/`"postgres"` 接続の作成を拒否する（banto-hub 固有の
     /// プロトコル）。人間可読な `field_errors` として返ることを固定する。
-    /// `"hub"`（#383 段階3 P2）は P4（2026-10-11）で許可した - 下の
-    /// `a_hub_connection_can_be_created_once_and_deleted_only_when_empty`。
+    /// `"hub"`（#383 段階3 で許可していた）も #1324 段 5 で拒否に戻した。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plc_connection_create_rejects_virtual_and_postgres_protocol_readably() {
         let (router, _admin, editor, _viewer) = router_with_role_tokens().await;
 
-        for protocol in ["virtual", "postgres", "push", "unknown-driver"] {
+        for protocol in ["virtual", "postgres", "push", "hub", "unknown-driver"] {
             let mut payload = plc_connection_payload("not-allowed");
             payload["protocol"] = json!(protocol);
             let response = router
@@ -4782,345 +4280,6 @@ mod tests {
             let message = body["field_errors"][0]["message"].as_str().unwrap();
             assert!(!message.is_empty(), "protocol={protocol}: {message}");
         }
-    }
-
-    /// #383 段階3 P4: `"hub"` 接続は REST で作れる（host/port は持たない -
-    /// banto-tags が ""/0 に正規化）。Hub は 1 つまで、グループを持つ間は削除
-    /// できない（どちらも banto-tags の規則がそのまま返る）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hub_connection_can_be_created_once_and_deleted_only_when_empty() {
-        let (router, _admin, editor, _viewer) = router_with_role_tokens().await;
-        let hub_payload = |name: &str| json!({ "name": name, "protocol": "hub", "enabled": true, "settings": {} });
-
-        let created = router
-            .clone()
-            .oneshot(post_json_auth(
-                "/api/plc-connections",
-                &editor,
-                hub_payload("Hub"),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(created.status(), StatusCode::OK);
-        let created = body_json(created).await;
-        assert_eq!(created["protocol"], json!("hub"));
-        assert_eq!(created["settings"], json!({}));
-        let hub_id = created["id"].as_i64().unwrap();
-
-        // 2026-10-11 オーナー決定: Hub 接続の有効・無効は PLC 接続と同じ更新で切り替える。
-        let disabled = router
-            .clone()
-            .oneshot(put_json_auth(
-                &format!("/api/plc-connections/{hub_id}"),
-                &editor,
-                json!({ "name": "Hub", "protocol": "hub", "enabled": false, "settings": {} }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(disabled.status(), StatusCode::OK);
-        let disabled = body_json(disabled).await;
-        assert_eq!(disabled["enabled"], json!(false));
-        assert_eq!(disabled["protocol"], json!("hub"));
-
-        let second = router
-            .clone()
-            .oneshot(post_json_auth(
-                "/api/plc-connections",
-                &editor,
-                hub_payload("Hub 2"),
-            ))
-            .await
-            .unwrap();
-        assert!(second.status().is_client_error());
-        let second = body_json(second).await;
-        assert_eq!(second["field_errors"][0]["field"], json!("protocol"));
-
-        let group = body_json(
-            router
-                .clone()
-                .oneshot(post_json_auth(
-                    "/api/collection-groups",
-                    &editor,
-                    json!({ "name": "hub-g", "plcConnectionId": hub_id, "periodMs": 1000 }),
-                ))
-                .await
-                .unwrap(),
-        )
-        .await;
-        let group_id = group["id"]
-            .as_i64()
-            .expect("group under the hub connection");
-
-        let refused = router
-            .clone()
-            .oneshot(delete_auth(
-                &format!("/api/plc-connections/{hub_id}"),
-                &editor,
-            ))
-            .await
-            .unwrap();
-        assert!(
-            refused.status().is_client_error(),
-            "グループを持つ間は消せない"
-        );
-
-        let removed = router
-            .clone()
-            .oneshot(delete_auth(
-                &format!("/api/collection-groups/{group_id}"),
-                &editor,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
-        let deleted = router
-            .oneshot(delete_auth(
-                &format!("/api/plc-connections/{hub_id}"),
-                &editor,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-    }
-
-    fn hub_row(external_name: &str, name: &str, data_type: &str) -> serde_json::Value {
-        json!({
-            "externalName": external_name,
-            "name": name,
-            "dataType": data_type,
-            "unit": "℃",
-            "decimals": 1
-        })
-    }
-
-    /// #383 段階3 P4: 「Hub から追加」の REST 経路。editor が登録でき（hub 接続と
-    /// グループは暗黙に作る）、名前の衝突・登録済みは行ごとの `ok: false`
-    /// （常に 200）、viewer は拒否。登録したタグは書き込み不可・スケーリング
-    /// なし・アドレスは外部名で、ダイアログの catalog には登録済みとして出る。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn tags_from_hub_registers_rows_and_reports_per_row_errors() {
-        let (router, _admin, editor, viewer) = router_with_role_tokens().await;
-
-        let denied = router
-            .clone()
-            .oneshot(post_json_auth(
-                "/api/tags/from-hub",
-                &viewer,
-                json!({ "newGroup": { "name": "g", "periodMs": 1000 }, "tags": [hub_row("L.G.a", "a", "f32")] }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-
-        let response = router
-            .clone()
-            .oneshot(post_json_auth(
-                "/api/tags/from-hub",
-                &editor,
-                json!({
-                    "newGroup": { "name": "hub-fast", "periodMs": 1000 },
-                    "tags": [hub_row("L.G.a", "a", "f32"), hub_row("L.G.b", "b", "bit")]
-                }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_json(response).await;
-        assert_eq!(body["ok"], json!(true), "{body}");
-        assert_eq!(body["connectionCreated"], json!(true));
-        assert_eq!(body["groupCreated"], json!(true));
-        assert_eq!(body["tags"][0]["address"], json!("L.G.a"));
-        assert_eq!(body["tags"][0]["writable"], json!(false));
-        assert_eq!(body["tags"][0]["rawLo"], json!(null));
-        assert_eq!(body["tags"][0]["decimals"], json!(1));
-        assert_eq!(body["legacySelectionClearScheduled"], json!(false));
-        let group_id = body["collectionGroup"]["id"].as_i64().unwrap();
-
-        let connections = body_json(
-            router
-                .clone()
-                .oneshot(get_auth("/api/plc-connections", &editor))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(connections[0]["protocol"], json!("hub"));
-        assert_eq!(connections[0]["name"], json!("Hub"));
-
-        let rejected = body_json(
-            router
-                .clone()
-                .oneshot(post_json_auth(
-                    "/api/tags/from-hub",
-                    &editor,
-                    json!({
-                        "collectionGroupId": group_id,
-                        "tags": [hub_row("L2.G.a", "a", "f32"), hub_row("L.G.a", "a2", "f32"), hub_row("L.G.s", "s", "string")]
-                    }),
-                ))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(rejected["ok"], json!(false), "{rejected}");
-        let rows: Vec<(i64, String)> = rejected["rowErrors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                (
-                    row["index"].as_i64().unwrap(),
-                    row["fieldErrors"][0]["field"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            vec![
-                (0, "name".to_owned()),
-                (1, "externalName".to_owned()),
-                (2, "dataType".to_owned())
-            ]
-        );
-
-        // 2026-10-11（Codex）: 普通のタグの作成（`POST /api/tags`）でも、Hub 経由のタグの
-        // 外部名は一意（banto-tags の検証）。
-        let duplicate = router
-            .clone()
-            .oneshot(post_json_auth(
-                "/api/tags",
-                &editor,
-                json!({
-                    "name": "a-again",
-                    "collectionGroupId": group_id,
-                    "address": "L.G.a",
-                    "dataType": "f32",
-                    "decimals": 0,
-                    "enabled": true
-                }),
-            ))
-            .await
-            .unwrap();
-        assert!(duplicate.status().is_client_error());
-        let duplicate = body_json(duplicate).await;
-        assert_eq!(
-            duplicate["field_errors"][0]["field"],
-            json!("address"),
-            "{duplicate}"
-        );
-
-        // ダイアログ用の catalog: editor が読め（viewer は不可）、Hub 未接続でも
-        // 登録済みの外部名は返る（catalog は `null` = 読めていない）。
-        let forbidden = router
-            .clone()
-            .oneshot(get_auth("/api/hub/catalog", &viewer))
-            .await
-            .unwrap();
-        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-        let catalog = body_json(
-            router
-                .clone()
-                .oneshot(get_auth("/api/hub/catalog", &editor))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(catalog["status"]["state"], json!("notConfigured"));
-        assert_eq!(catalog["tags"], json!(null));
-        assert_eq!(catalog["registered"], json!(["L.G.a", "L.G.b"]));
-        assert_eq!(catalog["legacySelection"], json!([]));
-        assert!(
-            catalog.get("endpoint").is_none(),
-            "接続先は editor に出さない"
-        );
-
-        let dismissed = router
-            .oneshot(post_json_auth(
-                "/api/hub/legacy-selection/dismiss",
-                &editor,
-                json!({}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(dismissed.status(), StatusCode::NO_CONTENT);
-    }
-
-    /// #383 段階3 P4（監査の追補）: 登録の応答は、移行前の選択の消去を**待たない**。
-    /// Hub の操作ロックを `connect` が握っている（最大 60 秒）状態でも登録はすぐ
-    /// 返り、`legacySelectionClearScheduled: true`。予約の間も catalog は移行前の
-    /// 選択を出さず、ロックが空くと設定から消える。
-    ///
-    /// 反証: ハンドラの予約を `clear_legacy_selection().await` に戻すと、応答が
-    /// 時間切れで落ちる。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn tags_from_hub_does_not_wait_for_the_legacy_clear() {
-        let (router, _admin, editor, _viewer, pool, hub) =
-            router_with_role_tokens_pool_and_hub().await;
-        let settings = SettingsService::new(Db::Sqlite(pool));
-        let record = json!({
-            "endpoint": "http://127.0.0.1:3100",
-            "installationId": "inst",
-            "keyId": null,
-            "keyName": null,
-            "keyringAccount": "hub:127.0.0.1:3100/:inst",
-            "selectedTags": ["L.G.a"]
-        });
-        settings
-            .set("hub.record", &record.to_string())
-            .await
-            .unwrap();
-        let catalog = body_json(
-            router
-                .clone()
-                .oneshot(get_auth("/api/hub/catalog", &editor))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(catalog["legacySelection"], json!(["L.G.a"]), "{catalog}");
-
-        let held = hub.hold_operation_lock_for_test().await;
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            router.clone().oneshot(post_json_auth(
-                "/api/tags/from-hub",
-                &editor,
-                json!({
-                    "newGroup": { "name": "hub-g", "periodMs": 1000 },
-                    "tags": [hub_row("L.G.a", "a", "f32")]
-                }),
-            )),
-        )
-        .await
-        .expect("操作ロックを握られていても登録の応答は待たない")
-        .unwrap();
-        let body = body_json(response).await;
-        assert_eq!(body["ok"], json!(true), "{body}");
-        assert_eq!(body["legacySelectionClearScheduled"], json!(true));
-        assert!(hub.legacy_clear_pending_for_test());
-        drop(held);
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let stored: serde_json::Value =
-                serde_json::from_str(&settings.get("hub.record").await.unwrap().unwrap()).unwrap();
-            if stored["selectedTags"] == json!([]) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "ロックが空いたら裏で消える: {stored}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let catalog = body_json(
-            router
-                .oneshot(get_auth("/api/hub/catalog", &editor))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(catalog["legacySelection"], json!([]));
     }
 
     /// banto-tags 自身の検証（`period_ms` は `ALLOWED_PERIOD_MS` のいずれか）
@@ -6252,8 +5411,7 @@ mod tests {
     /// **床が 2 段**（読み取りは `viewer` 以上・変更は `editor` 以上）である
     /// ことを固定する（2026-09-20 オーナー決定、#407 レビュー。
     /// [`collect_router`] の doc に根拠）。あわせて、**床を分けても拒否は
-    /// `resource: "collect"` のまま**であることも見る（#397 の
-    /// `denied_hub_command_is_recorded_under_the_hub_resource` が手本。
+    /// `resource: "collect"` のまま**であることも見る（
     /// `src-tauri` 側に**同じ床・同じ綴り**を固定する双子のテストがある）。
     ///
     /// 反証（回帰の検出）: 読み取りの `RoleGuard` の `min` を
@@ -7109,13 +6267,11 @@ mod tests {
         let collect = test_collector_service(pool.clone());
         let audit = AuditLogService::new(db);
         let auth = user_auth_state(users.clone(), audit.clone());
-        let hub = test_hub_service(settings.clone()).await;
         let router = api_router(
             users,
             settings.clone(),
             audit.clone(),
             unused_backup_service(pool),
-            hub,
             plc_connections,
             collection_groups,
             tags,

@@ -50,20 +50,9 @@ banto-collect = { path = "../../../crates/banto-collect" }
 banto-driver-api = { path = "../../../crates/banto-driver-api", version = "0.3.0" }
 banto-drivers = { path = "../../../crates/banto-drivers" }
 banto-tsquery = { path = "../../../crates/banto-tsquery" }
-# #332 (Hub 接続): 自己発行 bootstrap 本体と、その接続確認に使う catalog
-# クライアント。keyring は `KeyStore` trait 経由で外から渡す（デスクトップ
-# は src-tauri の OS キーリング、`banto-serve` は
-# `crate::hub::UnavailableKeyStore`）ので、この crate は keyring に依存
-# しない - ワークスペース `Cargo.toml` の keyring への注記と同じ理由。
-banto-hub-bootstrap = { path = "../../../crates/banto-hub-bootstrap" }
 # #392 A1: 同じ DB を 2 プロセスで開かないための単一インスタンス排他
 # （`crate::instance_lock`）。banto-hub の profile_lock と共有の仕組み。
 banto-instance-lock = { path = "../../../crates/banto-instance-lock" }
-banto-tagclient = { path = "../../../crates/banto-tagclient" }
-# #392 B1-5: `chronogazer-server` の Hub の API キーの保存先（DPAPI machine の
-# ファイル、`server_host::open_key_store`）。非 Windows では `UnsupportedPlatform`
-# で fail closed する（コンパイルは通る）。
-banto-secret-store = { path = "../../../crates/banto-secret-store" }
 # `sqlite` feature（#623 PR2b）: サービスが握ったルートの直下の設定 DB の本体・`-wal`・
 # `-shm` を握ったまま開く口（`banto_safe_root::sqlite`。banto-hub と同じ）。sqlx・
 # libsqlite3-sys はこの crate が既に木に持つ版。
@@ -81,8 +70,7 @@ serde_json = { workspace = true }
 axum = { workspace = true }
 # （`fs` は I2a で外した: 使っていたのは `crate::backup` だけで、バックアップ
 # は banto の `BackupService` に移った。）
-# `time` (#394 レビュー P1-1): `crate::hub` の見張りの `sleep` と、Hub への
-# 1 往復を包む `tokio::time::timeout`（`HUB_OPERATION_TIMEOUT`）。他の依存の
+# `time`: 収集・保持期間の掃除などの `sleep`・`tokio::time::timeout`。他の依存の
 # feature 選択に黙って乗らないよう明示する。
 tokio = { workspace = true, features = [
     "rt-multi-thread",
@@ -93,22 +81,13 @@ tokio = { workspace = true, features = [
 ] }
 rust-embed = { workspace = true, optional = true }
 futures-util = { workspace = true }
-# #332: `crate::hub` の `installation_id`（UUID v4 相当の 128 ビット）。
-# `uuid` を新規に足す代わりに、`apps/banto-hub/core::api_keys` が API キー
-# 生成に使っているのと同じワークスペース依存を使う（Cargo.lock に新しい
-# ノードを増やさない）。
+# 乱数（`crate::store_generation` の世代の印・`crate::startup_recovery` の試し書きの名前など）。
+# `apps/banto-hub/core::api_keys` が API キー生成に使っているのと同じワークスペース依存。
 getrandom = { workspace = true }
 # #392 B2-1: LAN の公開設定の状態の表示（アクセス URL の QR コード）を
 # `crate::server_admin` に移した（デスクトップの `src-tauri` と REST で共有）。
 # `src-tauri` が既に使っている workspace 版なので Cargo.lock にノードは増えない。
 qrcode = { workspace = true }
-# #644 PR3b・#1121 PR4a: 同じ PC の Hub の証明書を、置き場（サービスの
-# `%ProgramData%\BantoHub\tls\` と利用者の `%LOCALAPPDATA%\BantoHub\tls\`）の所有者・DACL を
-# 確かめてから読み、失効の記録と照合する（`crate::hub_tls`）。banto-hub と共有の path crate で、
-# 依存はすべて既に木にあり、Cargo.lock に新しい package は増えない。置き場を読む実装
-# （`win`）は Windows だけだが、拇印・手順の結果の型は判定（全 OS で試験する）が使うので、
-# 依存は OS で分けない（banto-hub-core と同じ）。
-banto-hub-tls-trust = { path = "../../../crates/banto-hub-tls-trust" }
 
 # #392 B1-5: `chronogazer-server`（bin）のコンソールの扱い - Ctrl の受け取り
 # （`SetConsoleCtrlHandler`）と、標準出力・標準エラー出力のログファイルへの
@@ -132,41 +111,20 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
-# #644 PR3b: `crate::hub_tls` のテストの証明書を作る（banto-hub-tls-trust・banto-hub-core と
-# 同じ版・feature。新しい package は増えない）。
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 # R2b-5c: ランプ波つきのワイヤのシミュレータ（`banto_plc::ramp`。`dev_plc` とテストの「対照の実機」）。
 banto-plc = { path = "../../../crates/banto-plc", features = ["simulator"] }
 # 段 4（opcua-client-design.md §6）: `opcua` ドライバでの一巡の結合試験が、本物の OPC UA
 # サーバー（in-process）を立てる。`banto-driver-opcua` の dev 依存と同じ物。
 banto-opcua-server = { workspace = true }
-# `test-util` (#394 レビュー P1-1): `HUB_OPERATION_TIMEOUT` のテストを
+# `test-util` (#394 レビュー P1-1): 時間に依るテストを
 # `tokio::time::pause()`（`#[tokio::test(start_paused = true)]`）で
 # **実時間を待たずに**決定的に回すため。tokio 自身の feature なので
 # Cargo.lock にノードは増えない。
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 tempfile = { workspace = true }
-# examples/hub_real_smoke.rs（#383段階1実機確認、#387レビュー対応）専用:
-# 発行したAPIキーの後始末（`POST /api/api-keys/{id}/revoke`、
-# `crates/banto-tagclient/examples/real_hub_smoke.rs` の
-# `set_write_control` と同じ作法で管理RESTを直接叩く）に使う。
-# `banto-hub-bootstrap`/`banto-tagclient` が通常依存として既に使っている
-# workspace版と同じもので、依存ツリーには既に入っているので Cargo.lock に
-# ノードは増えない。
+# テストの HTTP クライアント（`tests/chronogazer_server.rs`・`server_host` のテストなど）。
 reqwest = { workspace = true }
-# #383 段階1 の購読テスト専用。**chronogazer-core 自身は WS を話さない**
-# （WS を張るのは `banto-tagclient` の中で、こちらは `TagClientHandle` を
-# 持つだけ）。これは `crate::hub` のテストが**モック Hub 側**で WebSocket の
-# ハンドシェイクを受け、data フレームを 1 つ送るためだけの dev 依存で、
-# `banto-tagclient` が通常依存として使っている workspace 版と同じもの。
-# 依存ツリーには既に入っているので Cargo.lock にノードは増えない。
-tokio-tungstenite = { workspace = true }
-# #644 受入条件 4 の場面試験（`src/hub/tests/squat_scenarios.rs`）: 1 つのポートが Hub 停止中の
-# 先取り・入れ替え・証明書の作り直しを通す。先取り役・中継・記録の部品で、公開しない dev 専用の crate。
-banto-hub-squat-harness = { path = "../../../crates/banto-hub-squat-harness" }
-# 同じ試験の模擬 Hub が TLS で待ち受けるため（`banto-tagclient`・harness と同じ版・feature）。
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 # R1-D の D-4（2026-10-09）: tests/mini_soak.rs の working set の記録
 # （`GetProcessMemoryInfo`）専用。`apps/banto-hub/core` の tests/soak.rs と
@@ -196,11 +154,4 @@ path = "src/bin/chronogazer-server.rs"
 # `banto-plc`（`simulator`、`banto_plc::ramp`）で足りる。
 [[example]]
 name = "dev_plc"
-test = true
-
-# #383 P6 の実機比較ハーネス（`examples/hub_p6_compare.rs`）。実行には実機が
-# 要るが、`test = true` で表の列順・ポートの空き確認・profile ID の形の単体
-# テストだけを `cargo test -p chronogazer-core` で回す（#584 のレビュー）。
-[[example]]
-name = "hub_p6_compare"
 test = true

@@ -35,8 +35,7 @@
 //!
 //! ## 点の指し方
 //!
-//! 今はタグ ID（`tags.id`）。Hub 経由のタグ（#383）をどう載せるかは migration
-//! `0102` の注記を参照。
+//! タグ ID（`tags.id`）。
 
 use std::collections::HashMap;
 

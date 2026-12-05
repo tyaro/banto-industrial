@@ -392,7 +392,6 @@ impl FreeTrendPenPayload {
     fn as_pen_payload(&self) -> PenPayload {
         PenPayload {
             tag_id: self.tag_id,
-            hub_tag: None,
             color_slot: self.color_slot,
             label: self.label.clone(),
             unit: self.unit.clone(),

@@ -28,7 +28,7 @@
 //! engine's (`chronogazer_core::engine`, shared with `banto-serve` and the
 //! future headless/service hosts). `setup()` runs [`launch_desktop`]: open it
 //! (A1 lock → staged restore → `init_db`), decide the LAN auto-start, start it
-//! (services → Hub → collection → listener), then the desktop-only parts
+//! (services → collection → listener), then the desktop-only parts
 //! (autologin, `AppState`, window, Acrylic, tray; plus webview event
 //! forwarding and the OS keyring). `AppState` holds the engine's service
 //! handles (`EngineServices`) and its LAN listener slot; the exit cleanup is
@@ -44,9 +44,8 @@
 //!
 //! #392 B2-4b (docs/chronogazer/chronogazer-service-design.md §4): the desktop host uses
 //! the same data root as `chronogazer-server` (`%ProgramData%\ChronoGazer`,
-//! overridable with `CHRONOGAZER_ROOT`; [`startup::LaunchPaths`]), keeps the
-//! Hub API key in the DPAPI file store under that root ([`desktop_key_store`],
-//! decision 4 - the auto-login password stays in the OS keyring), and tells
+//! overridable with `CHRONOGAZER_ROOT`; [`startup::LaunchPaths`]; the auto-login
+//! password stays in the OS keyring, decision 4), and tells
 //! each user once that the old `%APPDATA%\dev.tyaro.chronogazer` data is no
 //! longer used ([`legacy_notice`], decision 3 / O10). The old data is never
 //! read, moved or deleted (H9).
@@ -110,8 +109,7 @@ use chronogazer_core::collect::{
 // #393: 表示グループ。検証・保存は REST と同じ `DisplayGroupService`。
 use chronogazer_core::display_groups::{
     audit_detail as display_group_audit_detail, DisplayGroup, DisplayGroupPayload,
-    DisplayGroupSaveResponse, DisplayGroupSaved, DisplayGroupService,
-    AUDIT_RESOURCE as DISPLAY_GROUPS_RESOURCE,
+    DisplayGroupService, AUDIT_RESOURCE as DISPLAY_GROUPS_RESOURCE,
 };
 // #1207・#1231 PR 8a: 自由トレンド（REST と同じサービス・同じ検証・同じ権限の決まり）。
 use chronogazer_core::free_trends::{
@@ -124,11 +122,6 @@ use chronogazer_core::engine::{
 };
 use chronogazer_core::instance_lock::ChronoGazerHost;
 // #532: 記録計の側のタグごとのしきい値。検証・保存は REST と同じ `TagThresholdService`。
-use chronogazer_core::hub::{HubCatalogView, HubSubscriptionView, HubView};
-use chronogazer_core::hub_tags::{
-    register_from_hub, registration_audit_detail, HubRegistrationResult, HubTagRegistrar,
-    HubTagRegistration,
-};
 use chronogazer_core::rest::{
     plc_connection_audit_detail, update_plc_connection, CollectionGroupPayload,
     PlcConnectionPayload, PlcConnectionResponse, TagPayload,
@@ -202,9 +195,7 @@ struct AppState {
     /// pool). The webview's Tauri commands and the embedded LAN server's
     /// `/api/*` (`EngineServices::router`) use the SAME handles, so both see
     /// the same accounts (`users` - the webview session and the REST session
-    /// check the same credential store, spec §8.2), settings, Hub connection
-    /// (#332; since #392 B2-4b the key lives in the DPAPI file store under the
-    /// data root, [`desktop_key_store`]), registry
+    /// check the same credential store, spec §8.2), settings, registry
     /// (#383 R1-B), collection runtime (#383 R1-C, auto-started by the
     /// engine) and audit trail (spec M14: every mutating command below
     /// records its entry with `origin: "tauri"` once it has succeeded, and
@@ -1860,7 +1851,7 @@ async fn server_apply_body(
 /// `admin`-only (banto v2.0.0 移行で admin-template に揃えた): the settings
 /// table holds privileged values (the embedded server's bind/port,
 /// `auth.disabled`/`auth.disabled_role`, `auth.autologin.username`, audit
-/// retention, the Hub connection, and every user's `ui.{username}.*`
+/// retention, and every user's `ui.{username}.*`
 /// namespace), so reading an arbitrary key is as privileged as writing one.
 /// Without this guard an unauthenticated webview (the login screen is a real
 /// webview whose console can `invoke`), or a kiosk's `viewer` synthetic
@@ -2335,7 +2326,7 @@ async fn users_delete_body(state: &AppState, id: i64) -> Result<(), BantoError> 
 // （R0 §3.6: viewer-read / editor-write）・同じ監査内容（`origin: "tauri"`
 // のみ異なる）。手本は relay-wright の `src-tauri/src/lib.rs` 同名セクション。
 
-/// Viewer-readable catalog, using the same registry and shape as REST and Hub.
+/// Viewer-readable catalog, using the same registry and shape as REST.
 async fn drivers_list_body(
     state: &AppState,
 ) -> Result<Vec<chronogazer_core::driver_catalog::DriverListItem>, BantoError> {
@@ -2414,8 +2405,6 @@ async fn plc_connections_create_body(
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(PlcConnectionResponse::from(created))
 }
 
@@ -2460,8 +2449,6 @@ async fn plc_connections_update_body(
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(PlcConnectionResponse::from(updated))
 }
 
@@ -2523,8 +2510,6 @@ async fn plc_connections_delete(state: State<'_, AppState>, id: i64) -> Result<(
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(())
 }
 
@@ -2580,8 +2565,6 @@ async fn collection_groups_create(
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(created)
 }
 
@@ -2624,8 +2607,6 @@ async fn collection_groups_update_body(
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(updated)
 }
 
@@ -2652,8 +2633,6 @@ async fn collection_groups_delete(state: State<'_, AppState>, id: i64) -> Result
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(())
 }
 
@@ -2701,8 +2680,6 @@ async fn tags_create_body(state: &AppState, input: TagPayload) -> Result<Tag, Ba
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(created)
 }
 
@@ -2740,8 +2717,6 @@ async fn tags_update_body(state: &AppState, id: i64, input: TagPayload) -> Resul
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(updated)
 }
 
@@ -2775,8 +2750,6 @@ async fn tags_delete_body(state: &AppState, id: i64) -> Result<(), BantoError> {
             result: "ok",
         })
         .await;
-    // #383 段階3 P4: hub タグの登録が変わったら購読に反映する（REST と同じ）。
-    state.services.hub.registry_changed().await;
     Ok(())
 }
 
@@ -2827,72 +2800,42 @@ async fn display_groups_get(
     display_groups_service(&state).get(id).await
 }
 
-/// #1179 PR5: ペンの Hub のタグを登録するサービス一式（REST の
-/// `DisplayGroupOps::registrar` と同じもの）。
-fn hub_tag_registrar(state: &AppState) -> HubTagRegistrar {
-    HubTagRegistrar {
-        plc_connections: state.services.plc_connections.clone(),
-        collection_groups: state.services.collection_groups.clone(),
-        tags: state.services.tags.clone(),
-    }
-}
-
 /// 表示グループの作成・更新の後処理（REST・MCP の `DisplayGroupOps::after_save` と
-/// 同じ順、#1179 PR5）: 登録があれば先に記録項目の `create` の監査（
-/// `tags_register_from_hub` と同じ `detail`）→ 表示グループの監査 → 登録があれば
-/// `registry_changed` と移行前の選択の消去の予約（待たない）。
+/// 同じ）: 表示グループの監査。
 async fn display_groups_save_after(
     state: &AppState,
     actor: &UserIdentity,
     action: &str,
-    saved: &DisplayGroupSaved,
+    saved: &DisplayGroup,
 ) {
-    if let Some(registration) = &saved.registration {
-        record_ok(
-            &state.services.audit,
-            &desktop_audit_actor(actor, state.services.builtin_admin_id),
-            "create",
-            "tags",
-            None,
-            Some(registration_audit_detail(registration)),
-        )
-        .await;
-    }
     record_display_group_write(
         state,
         actor,
         action,
-        Some(&saved.group.id.to_string()),
-        Some(display_group_audit_detail(&saved.group)),
+        Some(&saved.id.to_string()),
+        Some(display_group_audit_detail(saved)),
     )
     .await;
-    if saved.registration.is_some() {
-        state.services.hub.registry_changed().await;
-        state.services.hub.schedule_legacy_selection_clear();
-    }
 }
 
 /// `editor`+ (R0 §3.6): 表示グループの作成。検証は REST と同じ
-/// `validate_display_group`（サービスの中）。ペンの Hub のタグの登録も REST と
-/// 同じ一括保存（#1179 PR5、`chronogazer_core::display_groups` のモジュール doc）。
+/// `validate_display_group`（サービスの中）。
 #[tauri::command]
 async fn display_groups_create(
     state: State<'_, AppState>,
     input: DisplayGroupPayload,
-) -> Result<DisplayGroupSaveResponse, BantoError> {
+) -> Result<DisplayGroup, BantoError> {
     display_groups_create_body(&state, input).await
 }
 
 async fn display_groups_create_body(
     state: &AppState,
     input: DisplayGroupPayload,
-) -> Result<DisplayGroupSaveResponse, BantoError> {
+) -> Result<DisplayGroup, BantoError> {
     let actor = require_role(state, Role::Editor, DISPLAY_GROUPS_RESOURCE).await?;
-    let saved = display_groups_service(state)
-        .create_with_hub_tags(&hub_tag_registrar(state), &input)
-        .await?;
+    let saved = display_groups_service(state).create(&input).await?;
     display_groups_save_after(state, &actor, "create", &saved).await;
-    Ok(saved.into_response())
+    Ok(saved)
 }
 
 /// `editor`+ (R0 §3.6): 表示グループの更新。版の食い違いは REST の `409` と
@@ -2902,7 +2845,7 @@ async fn display_groups_update(
     state: State<'_, AppState>,
     id: i64,
     input: DisplayGroupPayload,
-) -> Result<DisplayGroupSaveResponse, BantoError> {
+) -> Result<DisplayGroup, BantoError> {
     display_groups_update_body(&state, id, input).await
 }
 
@@ -2910,13 +2853,11 @@ async fn display_groups_update_body(
     state: &AppState,
     id: i64,
     input: DisplayGroupPayload,
-) -> Result<DisplayGroupSaveResponse, BantoError> {
+) -> Result<DisplayGroup, BantoError> {
     let actor = require_role(state, Role::Editor, DISPLAY_GROUPS_RESOURCE).await?;
-    let saved = display_groups_service(state)
-        .update_with_hub_tags(&hub_tag_registrar(state), id, &input)
-        .await?;
+    let saved = display_groups_service(state).update(id, &input).await?;
     display_groups_save_after(state, &actor, "update", &saved).await;
-    Ok(saved.into_response())
+    Ok(saved)
 }
 
 /// `editor`+ (R0 §3.6): 表示グループの削除。
@@ -3479,250 +3420,6 @@ async fn backups_cancel_restore(state: State<'_, AppState>) -> Result<(), BantoE
     backups_cancel_restore_body(&state).await
 }
 
-// --- #332: Hub 接続 ----------------------------------------------------------
-
-/// Role check shared by every `hub_*` command (`admin`-only, same floor as
-/// the other settings/server commands).
-///
-/// The DENIAL audit `resource` is **`"hub"`**, matching the REST side's
-/// `hub_router` (`RoleGuard { resource: "hub", .. }` in
-/// `chronogazer_core::rest`). Before this, the Tauri commands passed
-/// `"settings"`, so the same rejected operation was recorded under two
-/// different resources depending on which transport the caller used, and a
-/// "show me every denial against hub" filter silently missed the Tauri half
-/// (`users`/`backups`/`audit_log` have always agreed across both).
-///
-/// The SUCCESS entries below deliberately stay
-/// `action: "settings_change"` / `resource: "settings"` on BOTH transports:
-/// they already agree with each other, and the Hub endpoint/key/selection
-/// genuinely are part of this app's settings, so re-tagging them would
-/// change how existing audit logs read (a `settings` history would suddenly
-/// lose its Hub entries). The asymmetry - denials under `hub`, successes
-/// under `settings` - is therefore intentional and matches REST exactly.
-async fn require_hub_admin(state: &AppState) -> Result<UserIdentity, BantoError> {
-    require_role(state, Role::Admin, "hub").await
-}
-
-/// `GET`-ish command: 保存済み設定での Hub 接続状態（6 状態）とタグ一覧。
-/// `admin` 限定（他のサーバー/設定系コマンドと同じ下限）。
-///
-/// **キーの発行は行わない** - 設定画面を開いただけで banto-hub にキーが
-/// 増えないようにするため（発行は `hub_connect` だけ）。
-#[tauri::command]
-async fn hub_status(state: State<'_, AppState>) -> Result<HubView, BantoError> {
-    require_hub_admin(&state).await?;
-    state.services.hub.status().await
-}
-
-/// 接続（保存済みキーがあれば再利用、無ければローカル管理中の Hub にのみ `read`
-/// スコープのキーを自己発行）。`admin` 限定。
-#[tauri::command]
-async fn hub_connect(state: State<'_, AppState>, endpoint: String) -> Result<HubView, BantoError> {
-    let actor = require_hub_admin(&state).await?;
-    let view = state.services.hub.connect(&endpoint).await?;
-    // 監査 detail に入れてよいのは接続先と結果の状態まで。平文キーはどの
-    // 経路にも出さない。
-    state
-        .services
-        .audit
-        .record(AuditEntry {
-            actor_username: Some(desktop_audit_username(&actor)),
-            actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
-            actor_role: Some(actor.role.as_str()),
-            actor_kind: Some(desktop_audit_actor_kind(&actor)),
-            action: "settings_change",
-            resource: "settings",
-            entity_id: None,
-            detail: Some(
-                serde_json::json!({ "hubEndpoint": endpoint, "hubStatus": view.status.as_str() }),
-            ),
-            origin: "tauri",
-            result: "ok",
-        })
-        .await;
-    Ok(view)
-}
-
-/// 購読の状態だけ（#383 段階1）。`admin` 限定。
-///
-/// **ネットワークを叩かない**（メモリ上の `watch` を読むだけ）ので、設定
-/// 画面はこれをポーリングしてよい。`hub_status` は catalog を毎回取り直す
-/// のでポーリングには使わない。
-#[tauri::command]
-async fn hub_subscription(state: State<'_, AppState>) -> Result<HubSubscriptionView, BantoError> {
-    require_hub_admin(&state).await?;
-    Ok(state.services.hub.subscription().await)
-}
-
-/// タグ一覧の再取得。`admin` 限定。
-#[tauri::command]
-async fn hub_refresh_catalog(state: State<'_, AppState>) -> Result<HubView, BantoError> {
-    require_hub_admin(&state).await?;
-    state.services.hub.refresh_catalog().await
-}
-
-/// 「Hub から追加」のダイアログ用（#383 段階3 P4）: catalog・登録済みの
-/// 外部名・移行前の選択。**`editor` 以上**（タグの登録と同じ下限。接続先と
-/// キー名は返さない - `hub_status` は `admin` 限定のまま）。REST の
-/// `GET /api/hub/catalog` と同じ。
-#[tauri::command]
-async fn hub_catalog(state: State<'_, AppState>) -> Result<HubCatalogView, BantoError> {
-    hub_catalog_body(&state).await
-}
-
-async fn hub_catalog_body(state: &AppState) -> Result<HubCatalogView, BantoError> {
-    require_role(state, Role::Editor, "tags").await?;
-    state.services.hub.catalog_for_registration().await
-}
-
-/// 移行前の選択を使わずに消す（#383 段階3 P4、ダイアログの「以前の選択を
-/// 使わない」）。`editor` 以上。消したときだけ監査する（REST の
-/// `POST /api/hub/legacy-selection/dismiss` と同じ）。
-#[tauri::command]
-async fn hub_dismiss_legacy_selection(state: State<'_, AppState>) -> Result<(), BantoError> {
-    hub_dismiss_legacy_selection_body(&state).await
-}
-
-async fn hub_dismiss_legacy_selection_body(state: &AppState) -> Result<(), BantoError> {
-    let actor = require_role(state, Role::Editor, "settings").await?;
-    if state.services.hub.clear_legacy_selection().await? {
-        state
-            .services
-            .audit
-            .record(AuditEntry {
-                actor_username: Some(desktop_audit_username(&actor)),
-                actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
-                actor_role: Some(actor.role.as_str()),
-                actor_kind: Some(desktop_audit_actor_kind(&actor)),
-                action: "settings_change",
-                resource: "settings",
-                entity_id: None,
-                detail: Some(serde_json::json!({
-                    "hubLegacySelectionCleared": true,
-                    "reason": "dismissed"
-                })),
-                origin: "tauri",
-                result: "ok",
-            })
-            .await;
-    }
-    Ok(())
-}
-
-/// Hub のカタログから選んだタグを登録する（#383 段階3 P4）。`editor` 以上。
-/// 規則と応答（検証の不合格は `ok: false` の通常の応答）は
-/// `chronogazer_core::hub_tags` のモジュール doc。REST の
-/// `POST /api/tags/from-hub` と同じ関数を呼ぶ。
-#[tauri::command]
-async fn tags_register_from_hub(
-    state: State<'_, AppState>,
-    input: HubTagRegistration,
-) -> Result<HubRegistrationResult, BantoError> {
-    tags_register_from_hub_body(&state, input).await
-}
-
-async fn tags_register_from_hub_body(
-    state: &AppState,
-    input: HubTagRegistration,
-) -> Result<HubRegistrationResult, BantoError> {
-    let actor = require_role(state, Role::Editor, "tags").await?;
-    let mut result = register_from_hub(
-        &state.services.pool,
-        &state.services.plc_connections,
-        &state.services.collection_groups,
-        &state.services.tags,
-        input,
-    )
-    .await?;
-    if result.ok {
-        state
-            .services
-            .audit
-            .record(AuditEntry {
-                actor_username: Some(desktop_audit_username(&actor)),
-                actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
-                actor_role: Some(actor.role.as_str()),
-                actor_kind: Some(desktop_audit_actor_kind(&actor)),
-                action: "create",
-                resource: "tags",
-                entity_id: None,
-                detail: Some(registration_audit_detail(&result)),
-                origin: "tauri",
-                result: "ok",
-            })
-            .await;
-        state.services.hub.registry_changed().await;
-        // 待たない（REST と同じ。`HubService::schedule_legacy_selection_clear`）。
-        result.legacy_selection_clear_scheduled =
-            state.services.hub.schedule_legacy_selection_clear();
-    }
-    Ok(result)
-}
-
-/// ロックダウン済み Hub 向けの手動連携: 管理者が発行した API キーを採用
-/// する。`admin` 限定。
-///
-/// `key` は**ログにも監査 detail にも出さない**（`autologin_enable` が
-/// パスワードを出さないのと同じ扱い）。平文は
-/// Hub の API キーの保存先（#392 B2-4b から `<root>\secrets\hub-keys\` の DPAPI の
-/// ファイル、[`desktop_key_store`]）にだけ入る。
-#[tauri::command]
-async fn hub_adopt_manual_key(
-    state: State<'_, AppState>,
-    endpoint: String,
-    key: String,
-) -> Result<HubView, BantoError> {
-    let actor = require_hub_admin(&state).await?;
-    let view = state.services.hub.adopt_manual_key(&endpoint, key).await?;
-    state
-        .services
-        .audit
-        .record(AuditEntry {
-            actor_username: Some(desktop_audit_username(&actor)),
-            actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
-            actor_role: Some(actor.role.as_str()),
-            actor_kind: Some(desktop_audit_actor_kind(&actor)),
-            action: "settings_change",
-            resource: "settings",
-            entity_id: None,
-            detail: Some(serde_json::json!({
-                "hubEndpoint": endpoint,
-                "hubKeyAdopted": true,
-                "hubStatus": view.status.as_str(),
-            })),
-            origin: "tauri",
-            result: "ok",
-        })
-        .await;
-    Ok(view)
-}
-
-/// 切断: ローカルの設定とキーリングだけを消す。**Hub 側のキーは失効させ
-/// ない**（他のインストールを巻き込まないため - crate 側 `disconnect` の
-/// doc comment参照）。`admin` 限定。
-#[tauri::command]
-async fn hub_disconnect(state: State<'_, AppState>) -> Result<HubView, BantoError> {
-    let actor = require_hub_admin(&state).await?;
-    let view = state.services.hub.disconnect().await?;
-    state
-        .services
-        .audit
-        .record(AuditEntry {
-            actor_username: Some(desktop_audit_username(&actor)),
-            actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
-            actor_role: Some(actor.role.as_str()),
-            actor_kind: Some(desktop_audit_actor_kind(&actor)),
-            action: "settings_change",
-            resource: "settings",
-            entity_id: None,
-            detail: Some(serde_json::json!({ "hubDisconnected": true })),
-            origin: "tauri",
-            result: "ok",
-        })
-        .await;
-    Ok(view)
-}
-
 // --- #383 段階2b / R1-C（C-2）: 収集の操作 -----------------------------------
 
 /// Role check shared by the three **変更**コマンド
@@ -3737,20 +3434,15 @@ async fn hub_disconnect(state: State<'_, AppState>) -> Result<HubView, BantoErro
 /// 以上」と、そこに追記された **2026-09-18 のオーナー決定** - 「banto-hub は
 /// 同種の制御（自動書き込みエンジンの arm/disarm 等）を admin 限定にして
 /// いるが、chronogazer は別プロダクトであり R0 本文のこの決定を継承する。
-/// **banto-hub の先例に引きずられて admin 限定へ変更しない**」。すぐ上の
-/// [`require_hub_admin`] が `admin` なのは **Hub の接続設定**（キーの発行・
-/// 保存）だからで、収集の起動停止とは別の話。
+/// **banto-hub の先例に引きずられて admin 限定へ変更しない**」。
 ///
 /// 拒否の `resource` は [`COLLECT_AUDIT_RESOURCE`]、つまり **REST と同じ
-/// 定数**。`hub_*` では REST=`"hub"` / Tauri=`"settings"` と割れていて
-/// （#397 P2-D）「hub への拒否だけ抽出する」フィルタが片方を取りこぼした
-/// ので、ここは最初から 1 つの定数を両方から参照して割れようがなくして
-/// ある。**成功側の `resource` も同じ `"collect"`** - `hub_*` に残っている
-/// 「拒否は hub・成功は settings」という非対称を新しい資源に持ち込まない。
+/// 定数**。経路ごとに `resource` が割れると（#397 P2-D）、資源ごとに拒否を抽出する
+/// フィルタが片方を取りこぼすので、1 つの定数を両方から参照して割れようがなくして
+/// ある。**成功側の `resource` も同じ `"collect"`**。
 /// **床を 2 段に分けても `resource` は分けない。**
 ///
-/// 7 つの `hub_*` が [`require_hub_admin`] を通るのと同じく、**3 つの変更
-/// コマンドは全部ここを通る** - 「変更操作は editor 以上」が 1 か所で決まり、
+/// **3 つの変更コマンドは全部ここを通る** - 「変更操作は editor 以上」が 1 か所で決まり、
 /// 次に操作を足しても床が散らない。
 async fn require_collect_editor(state: &AppState) -> Result<UserIdentity, BantoError> {
     require_role(state, COLLECT_OPERATION_ROLE, COLLECT_AUDIT_RESOURCE).await
@@ -3767,8 +3459,7 @@ async fn require_collect_editor(state: &AppState) -> Result<UserIdentity, BantoE
 /// **内部の `CollectorState` をそのまま返さないのがその前提**（#407 レビュー
 /// P2-2）- 内部の型は `StartFailed { reason }` を持っていて、その理由には
 /// 接続先や `data.dir` の絶対パスが載りうる。
-/// [`require_hub_admin`] が読み取りまで `admin` なのは **Hub の接続先と
-/// キーの情報**を扱うからで、**収集の稼働状態はそれとは性質が違う** -
+/// 読み取りまで `admin` の口（接続先やキーの情報を扱うもの）とは性質が違う -
 /// 先例に引きずられない、という 2026-09-18 の決定と同じ考え方。
 ///
 /// 拒否の `resource` は変更側と同じ [`COLLECT_AUDIT_RESOURCE`]。
@@ -4304,9 +3995,8 @@ pub(crate) struct ExitCleanupReport {
 /// module's doc (「終了の順序」): 収集の取り消せない終了の印（予算の外）→
 /// 監査の保留の定期の流し込みの abort と保持期間の掃除への止める合図（予算の外）→
 /// LAN サーバー（消費者。停止を待つのは予算の 4 分の 1・最大 1 秒まで）→
-/// 収集（書き手、最終 flush と `collection_stopped`）→ Hub の購読（収集にとっての
-/// 生産者、#383 段階3 P3）→ 保持期間の掃除の終わり（abort しない。収集・Hub の
-/// 後、pool の前 - #598）→ SQLite の pool（みんなが書き込む先）.
+/// 収集（書き手、最終 flush と `collection_stopped`）→ 保持期間の掃除の終わり
+/// （abort しない。収集の後、pool の前 - #598）→ SQLite の pool（みんなが書き込む先）.
 ///
 /// `budget` is what is left of the exit deadline ([`ExitCleanupOnce`] hands
 /// the first caller's deadline to the body). `budget_secs` in the report is
@@ -4788,18 +4478,6 @@ fn desktop_engine_config_for(paths: &startup::LaunchPaths) -> EngineConfig {
         data_base: paths.data_dir.clone(),
         service_data_root: None,
         db_pin: chronogazer_core::engine::DbPin::Off,
-        // #392 B2-4b（決定 4）: Hub の API キーは `<root>\secrets\hub-keys\` の DPAPI の
-        // ファイル。保存先の作成・ACL の付与は共有のルートの下に物を作るので、A1 の
-        // 排他を取った後（`open` の後）に [`desktop_key_store`] で開いて
-        // `with_key_store` で差し替える（`chronogazer-server` と同じ順序）。ここでは
-        // 開く前の置き場所（使われることは無い）。
-        key_store: Arc::new(chronogazer_core::key_store::FailedKeyStore::new(
-            "Hub の API キーの保存先をまだ開いていません",
-        )),
-        // #644: 製品の決まり（loopback は pin した https だけ）。切り替える口は持たない。
-        hub_tls: chronogazer_core::hub_tls::HubTlsPolicy::production(),
-        // #383 段階3 P3: Hub 経由の接続を収集で記録する。
-        attach_hub: true,
         host: ChronoGazerHost::Desktop,
         // LAN の自動起動は DB を開けた後に設定から決める（[`launch_desktop`]）。
         listen: EngineListen::Disabled,
@@ -4817,32 +4495,6 @@ fn desktop_engine_config_for(paths: &startup::LaunchPaths) -> EngineConfig {
     }
 }
 
-/// デスクトップ host の Hub の API キーの保存先（#392 B2-4b、決定 4）。
-///
-/// `chronogazer-server` と同じ `chronogazer_core::key_store::open_key_store`
-/// （`<root>\secrets\hub-keys\`、DPAPI machine、ディレクトリの ACL は SYSTEM・
-/// Administrators にフル + **今の利用者**に「変更」）。開けない（別の利用者が先に
-/// 作った・ACL が違う・Windows でない）ときは起動を止めず、Hub の操作のたびに
-/// その理由で失敗する `FailedKeyStore` を返し、理由を 1 行ログに出す（PLC の収集は
-/// 止めない。fail closed のまま - 保てないキーを発行しない）。
-///
-/// #332 で OS キーリングに入れていた Hub のキーは**移さない**（読まない・消さない。
-/// 旧データの DB と同じく H9 の扱い）。新しいルートの DB には Hub の接続の記録が
-/// 無いので、利用者が接続し直す（旧データの案内 [`legacy_notice`] で知らせる）。
-/// 自動ログインのパスワードは OS キーリングのまま（[`keyring_store`]）。
-fn desktop_key_store(
-    layout: &chronogazer_core::paths::DataLayout,
-) -> Arc<dyn banto_hub_bootstrap::KeyStore> {
-    let (store, reason) = chronogazer_core::key_store::open_key_store(layout);
-    if let Some(reason) = reason {
-        eprintln!(
-            "banto: Hub の API キーの保存先（{}）を開けませんでした。Hub への接続はこの理由で失敗します（PLC の収集は続けます）: {reason}",
-            layout.hub_keys_dir().display()
-        );
-    }
-    store
-}
-
 /// デスクトップの起動の本体（`setup()` の最初の起動と、対処の窓で対処を選んだ後の
 /// やり直しの両方が呼ぶ。#392、2026-10-12）。
 ///
@@ -4853,13 +4505,13 @@ fn desktop_key_store(
 ///    `start` の前）か、済んだ対処の監査の記録の予約。
 /// 3. webview へのイベントの転送（`start` より前に購読して取りこぼさない）。
 /// 4. LAN の自動起動の判定（[`lan_autostart_allowed`]）→ `with_listen`。
-/// 5. `OpenedEngine::start`（サービス → Hub → 収集 → LAN → 監査の流し込み）。
+/// 5. `OpenedEngine::start`（サービス → 収集 → LAN → 監査の流し込み）。
 /// 6. 自動ログイン（[`initial_desktop_session`]）→ `AppState`・エンジンを manage。
 /// 7. **メインの窓**（× で隠す）→ Acrylic → トレイ。
 ///
 /// メインの窓は B1-2 では `open` と `start` の間に作っていたが、**エンジンが
-/// 動き `AppState` を manage した後**に移した（#392）: `start` の失敗（Hub の
-/// 初期化・保存設定の読み取り）でメインの画面を出してから対処の窓に切り替える
+/// 動き `AppState` を manage した後**に移した（#392）: `start` の失敗（保存設定の
+/// 読み取り）でメインの画面を出してから対処の窓に切り替える
 /// ことがないように。旧形式の DB で空の画面を先に出さない、という B1-2 の
 /// 理由もそのまま満たす（画面のコマンドが `AppState` より先に呼ばれることも
 /// 無くなる）。
@@ -4934,8 +4586,6 @@ async fn launch_desktop_inner(
     // られない間）に、標準出力・標準エラー出力を診断のログへ向け直す（[`diag_log`]。失敗しても
     // 起動は続ける）。
     diag_log::global().start(&paths.layout.logs_dir());
-    // #392 B2-4b: A1 の排他を取った後に Hub のキーの保存先を開く（[`desktop_key_store`]）。
-    let opened = opened.with_key_store(desktop_key_store(&paths.layout));
     let mut opened = match recovery_note {
         Some(note) => opened.with_recovery_note(note),
         None => opened,
@@ -5043,13 +4693,11 @@ async fn launch_desktop_inner(
     }
 
     // 後半（`OpenedEngine::start`）: サービス・監査の保留の流し込み・
-    // 監査ログの剪定 → Hub（`attach_registry`）→ 収集（`attach_hub` は
-    // 自動開始より前）→ LAN の bind → Hub の張り直し・収集の自動開始・
+    // 監査ログの剪定 → 収集 → LAN の bind → 収集の自動開始・
     // 保持期間の掃除（どれも spawn して投げっぱなし。失敗しても起動は
     // 止めず、理由は状態に残る）→ LAN の serve → 監査の保留の定期の
     // 流し込み。順序の理由は `chronogazer_core::engine` のモジュール doc。
-    // Hub の初期化（設定 DB が書けない）・保存設定の読み取りの失敗は `Err`
-    // （エンジンが Hub を止め pool を閉じてから返す）。
+    // 保存設定の読み取りの失敗は `Err`（エンジンが pool を閉じてから返す）。
     // #392 B2-4c（PR #608 の全体監査 F2）: `start()` の直後にエンジンを置く（扉と同じ
     // ロックの中、[`start_and_register`]）。`start()` は収集の自動開始を起こすので、
     // ここから先で終了が始まっても後始末がエンジンを見つけて止められる。扉が既に閉じて
@@ -5076,7 +4724,7 @@ async fn launch_desktop_inner(
 
     // M11 bootstrap: decide the webview's starting session (see
     // [`initial_desktop_session`]). #392 B1-2: this now runs after the
-    // engine has started (Hub resume, collection autostart). Both are
+    // engine has started (collection autostart). It is
     // spawned and never awaited, and `AppState` (so every Tauri
     // command) does not exist until below, so nothing observable
     // changes.
@@ -5352,15 +5000,6 @@ pub fn run() {
             backups_stage_restore,
             backups_pending,
             backups_cancel_restore,
-            hub_status,
-            hub_subscription,
-            hub_connect,
-            hub_refresh_catalog,
-            hub_catalog,
-            hub_dismiss_legacy_selection,
-            tags_register_from_hub,
-            hub_adopt_manual_key,
-            hub_disconnect,
             drivers_list,
             plc_connections_list,
             plc_connections_get,
@@ -5410,8 +5049,7 @@ pub fn run() {
             // #383 R1-C の前提: アプリの event loop が終わるときに、この
             // プロセスが持っている外向きの資源を明示的に閉じる。エンジン
             // （`DesktopEngine`）は Tauri の managed state なので**プロセス終了で
-            // Drop が走らない** - ここを通らない限り、Hub の購読 WS は close を
-            // 送らずに切れ、LAN サーバーは graceful shutdown せず、SQLite の
+            // Drop が走らない** - ここを通らない限り、LAN サーバーは graceful shutdown せず、SQLite の
             // `-wal`/`-shm` が残る。収集エンジンを同じプロセスに載せる
             // オーナー決定（2026-09-18、docs/chronogazer/recorder-requirements.md §4）の
             // 下では、**ここが唯一の「止める場所」**になる。
@@ -5473,7 +5111,6 @@ mod tests {
     use chronogazer_core::collect::CollectorService;
     use chronogazer_core::db::Db;
     use chronogazer_core::events::event_channel;
-    use chronogazer_core::hub::HubService;
     use chronogazer_core::{CollectionGroupService, PlcConnectionService, TagService};
 
     /// DB スキーマの整理（2026-10-02）: 旧形式の DB を拒否したときの窓に出す
@@ -5577,57 +5214,6 @@ mod tests {
         assert!(!is_server_host_kind(""));
     }
 
-    /// #392 B2-4b（決定 4）: 保存先を開けないときは起動を止めず、Hub の操作が
-    /// その理由で失敗する KeyStore（`FailedKeyStore`、fail closed）になる。
-    #[test]
-    fn desktop_key_store_falls_back_to_a_failing_store_when_it_cannot_open() {
-        use banto_hub_bootstrap::error::ErrorKind;
-        let dir = tempfile::tempdir().unwrap();
-        let layout = chronogazer_core::paths::DataLayout::new(dir.path());
-        // `secrets` をファイルにしておくと `secrets\hub-keys\` を作れない
-        // （Windows 以外はそもそも DPAPI が無いので開けない）。
-        std::fs::write(layout.secrets_dir(), b"not a directory").unwrap();
-        let store = desktop_key_store(&layout);
-        for err in [
-            store.get("hub:a").unwrap_err(),
-            store.set("hub:a", "secret-value").unwrap_err(),
-            store.delete("hub:a").unwrap_err(),
-        ] {
-            assert_eq!(err.kind(), ErrorKind::KeyStore);
-            assert!(
-                err.to_string()
-                    .contains("Hub の API キーの保存先を使えません"),
-                "{err}"
-            );
-            assert!(!err.to_string().contains("secret-value"));
-        }
-    }
-
-    /// #392 B2-4b（決定 4）: 開ければ `<root>\secrets\hub-keys\` の DPAPI のファイルに
-    /// 書き、同じルートを開き直しても読める（OS キーリングではない）。
-    #[cfg(windows)]
-    #[test]
-    fn desktop_key_store_uses_the_dpapi_files_under_the_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = chronogazer_core::paths::DataLayout::new(dir.path());
-        let store = desktop_key_store(&layout);
-        assert_eq!(store.get("hub:a").expect("get"), None);
-        store.set("hub:a", "secret-value").expect("set");
-        assert!(layout.hub_keys_dir().is_dir());
-        assert_eq!(
-            std::fs::read_dir(layout.hub_keys_dir()).unwrap().count(),
-            1,
-            "1 アカウント 1 ファイル"
-        );
-        let reopened = desktop_key_store(&layout);
-        assert_eq!(
-            reopened.get("hub:a").expect("get").as_deref(),
-            Some("secret-value")
-        );
-        reopened.delete("hub:a").expect("delete");
-        assert_eq!(reopened.get("hub:a").expect("get"), None);
-    }
-
     /// #392 B2-4b: デスクトップのエンジンは `chronogazer-server` と同じ配置
     /// （DB はルートの直下、`data.dir` の基準はルート）を使う。
     #[test]
@@ -5638,8 +5224,6 @@ mod tests {
         assert_eq!(cfg.db_path, layout.db_path());
         assert_eq!(cfg.data_base, layout.root());
         assert_eq!(cfg.host, ChronoGazerHost::Desktop);
-        // A1 の排他の前は Hub のキーの保存先を開かない（`launch_desktop` が後で差し替える）。
-        assert!(cfg.key_store.get("hub:a").is_err());
     }
 
     /// エラー専用のページは Tauri のコマンドを呼ばない（そのとき `AppState`
@@ -5769,8 +5353,6 @@ mod tests {
             pool,
             PathBuf::from("unused-in-tests").join("chronogazer.sqlite3"),
             PathBuf::from("unused-in-tests"),
-            // #383 段階3 P4: 本番の起動（エンジン）と同じくレジストリを差し込む。
-            true,
         )
         .await;
         app_state_from(services)
@@ -5778,29 +5360,15 @@ mod tests {
 
     /// The engine's service handles over `pool`, built the way
     /// `chronogazer_core::engine::OpenedEngine::start` builds them but
-    /// without starting anything (no Hub resume, no collection autostart, no
+    /// without starting anything (no collection autostart, no
     /// listener) - #392 B1-2: `AppState` takes `EngineServices`, and the
     /// command bodies under test only touch the handles.
     async fn services_on(
         pool: chronogazer_core::db::DbPool,
         db_path: PathBuf,
         data_dir: PathBuf,
-        attach_registry: bool,
     ) -> EngineServices {
         let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-        // #332: tests never touch a real OS keyring - `UnavailableKeyStore`
-        // reads as "no entry" and refuses to write, so no test can leave a
-        // plaintext key in the developer's keychain.
-        let hub = HubService::new(
-            settings.clone(),
-            std::sync::Arc::new(chronogazer_core::hub::UnavailableKeyStore),
-            chronogazer_core::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev(),
-        )
-        .await
-        .expect("HubService::new");
-        if attach_registry {
-            hub.attach_registry(pool.clone());
-        }
         let drivers = EngineConfig::builtin_drivers();
         // banto v8: 組み込みの `admin` の行（新しい DB に 1 行ある）。本物は
         // `chronogazer_core::db::startup_check` が返す。
@@ -5823,12 +5391,9 @@ mod tests {
             audit: AuditLogService::new(Db::Sqlite(pool.clone())),
             backup: BackupService::new(db_path, Db::Sqlite(pool.clone()))
                 .with_migrations(chronogazer_core::db::sqlite_restore_manifest()),
-            hub,
-            plc_connections: PlcConnectionService::with_registry(pool.clone(), drivers.clone())
-                .accept_hub_connections(),
-            collection_groups: CollectionGroupService::with_registry(pool.clone(), drivers.clone())
-                .accept_hub_connections(),
-            tags: TagService::with_registry(pool.clone(), drivers.clone()).accept_hub_connections(),
+            plc_connections: PlcConnectionService::with_registry(pool.clone(), drivers.clone()),
+            collection_groups: CollectionGroupService::with_registry(pool.clone(), drivers.clone()),
+            tags: TagService::with_registry(pool.clone(), drivers.clone()),
             display_groups: DisplayGroupService::new(pool.clone()),
             collect: CollectorService::new(pool.clone(), data_dir, drivers),
             // banto v1.7.0 #204: 本番と同じ照合付き（同じ `users`）。REST と
@@ -5888,12 +5453,11 @@ mod tests {
         let pool = chronogazer_core::db::init_db(&db_path)
             .await
             .expect("init_db");
-        let services = services_on(pool, db_path, dir.path().join("data"), false).await;
+        let services = services_on(pool, db_path, dir.path().join("data")).await;
         (dir, app_state_from(services))
     }
 
-    /// The desktop's engine configuration (`setup()`) over a temp directory,
-    /// with `UnavailableKeyStore` instead of the OS keyring.
+    /// The desktop's engine configuration (`setup()`) over a temp directory.
     fn desktop_engine_config(dir: &std::path::Path) -> EngineConfig {
         EngineConfig {
             drivers: EngineConfig::builtin_drivers(),
@@ -5901,9 +5465,6 @@ mod tests {
             data_base: dir.to_path_buf(),
             service_data_root: None,
             db_pin: chronogazer_core::engine::DbPin::Off,
-            key_store: Arc::new(chronogazer_core::hub::UnavailableKeyStore),
-            hub_tls: chronogazer_core::hub_tls::HubTlsPolicy::production(),
-            attach_hub: true,
             host: ChronoGazerHost::Desktop,
             listen: EngineListen::Disabled,
             seed_viewer_public: false,
@@ -5941,11 +5502,6 @@ mod tests {
         assert_eq!(report, ExitCleanupReport::default(), "後始末は全部済んだ");
 
         assert!(services.pool.is_closed(), "DBプールが閉じている");
-        assert_eq!(
-            services.hub.subscription().await.state,
-            "stopped",
-            "購読は止まっている"
-        );
         // #383 段階2b / R1-C: 収集も止まっている（レジストリが空なので、
         // 自動開始は何も起こさない）。
         assert!(
@@ -6479,84 +6035,6 @@ mod tests {
         );
     }
 
-    // --- #332 Hub: denial audit resource ------------------------------------
-
-    /// Review P2-D: a denied `hub_*` command must be recorded with
-    /// `resource: "hub"`, the same tag the REST side's `hub_router`
-    /// (`RoleGuard { resource: "hub", .. }`) uses - otherwise "every denial
-    /// against hub" misses whichever transport disagrees. Every `hub_*`
-    /// command goes through [`require_hub_admin`], so exercising that one
-    /// function covers all seven call sites.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn denied_hub_command_is_recorded_under_the_hub_resource() {
-        let state = app_state().await;
-        let viewer = state
-            .services
-            .users
-            .create_user("viewer", "password123", "閲覧者", Role::Viewer)
-            .await
-            .expect("create_user");
-        state.set_session_for_test(Some(DesktopSession::Account(viewer)));
-
-        let err = require_hub_admin(&state)
-            .await
-            .expect_err("a viewer must not pass the hub admin guard");
-        assert!(matches!(err, BantoError::Forbidden));
-
-        let audit = state
-            .services
-            .audit
-            .list(ListParams::default())
-            .await
-            .expect("audit list");
-        let entry = audit
-            .rows
-            .iter()
-            .find(|r| r.action == "denied")
-            .unwrap_or_else(|| panic!("expected a denied entry, got {:?}", audit.rows));
-        assert_eq!(
-            entry.resource, "hub",
-            "denials must be tagged like REST's hub_router, not \"settings\""
-        );
-        assert_eq!(entry.actor_username.as_deref(), Some("viewer"));
-        assert_eq!(entry.actor_role.as_deref(), Some("viewer"));
-        assert_eq!(entry.origin, "tauri");
-        assert_eq!(entry.result, "denied");
-    }
-
-    /// The other half of the intentional asymmetry (review P2-D): an `admin`
-    /// passes the guard and NOTHING is recorded by it - the success entries
-    /// the `hub_*` commands write themselves stay
-    /// `action: "settings_change"` / `resource: "settings"` (unchanged, and
-    /// already identical on the REST side).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn allowed_hub_command_records_no_denial() {
-        let state = app_state().await;
-        let admin = state
-            .services
-            .users
-            .create_user("testadmin", "password123", "管理者", Role::Admin)
-            .await
-            .expect("create_user");
-        state.set_session_for_test(Some(DesktopSession::Account(admin)));
-
-        require_hub_admin(&state)
-            .await
-            .expect("an admin must pass the hub admin guard");
-
-        let audit = state
-            .services
-            .audit
-            .list(ListParams::default())
-            .await
-            .expect("audit list");
-        assert!(
-            audit.rows.iter().all(|r| r.action != "denied"),
-            "a permitted call must not record a denial: {:?}",
-            audit.rows
-        );
-    }
-
     // --- #383 段階2b / R1-C（C-2）: 収集の操作 -------------------------------
 
     /// 収集の床は **2 段**: 状態の**読み取りは `viewer` 以上**、
@@ -6572,7 +6050,7 @@ mod tests {
     ///
     /// 3 つの変更コマンドは全部 [`require_collect_editor`]、読み取りは
     /// [`require_collect_reader`] を通るので、ここを押さえれば全部の
-    /// 呼び出し口が決まる（`hub_*` と同じ構造）。
+    /// 呼び出し口が決まる。
     ///
     /// 反証（回帰の検出）: `require_collect_reader` を
     /// `require_collect_editor` に戻すと viewer の `collect_status` が
@@ -6661,7 +6139,7 @@ mod tests {
     ///
     /// 反証（回帰の検出）: `collect_start_body` の
     /// `record_collect_operation` を消すと `expect` が落ちる。`resource` を
-    /// `"settings"`（`hub_*` の成功側と同じ非対称）に変えても落ちる。
+    /// `"settings"` に変えても落ちる。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn collect_start_with_no_targets_is_ok_and_audited() {
         let state = app_state().await;
@@ -7102,145 +6580,6 @@ mod tests {
             }))
             .unwrap(),
         }
-    }
-
-    /// #383 段階3 P4（REST の `a_hub_connection_can_be_created_once_and_deleted_only_when_empty`
-    /// と `tags_from_hub_registers_rows_and_reports_per_row_errors` の双子）:
-    /// Tauri 経路でも `hub` 接続を作れ（2 つ目は断る）、「Hub から追加」で
-    /// 登録でき、ダイアログの catalog は editor が読める（viewer は不可）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hub_connections_and_hub_registration_work_over_tauri() {
-        let state = app_state().await;
-        let editor = state
-            .services
-            .users
-            .create_user("editor", "password123", "編集者", Role::Editor)
-            .await
-            .expect("create_user");
-        let viewer = state
-            .services
-            .users
-            .create_user("viewer", "password123", "閲覧者", Role::Viewer)
-            .await
-            .expect("create_user");
-        state.set_session_for_test(Some(DesktopSession::Account(editor)));
-
-        let row = |external_name: &str, name: &str, data_type: &str| {
-            chronogazer_core::hub_tags::HubTagRow {
-                external_name: external_name.to_owned(),
-                name: name.to_owned(),
-                data_type: data_type.to_owned(),
-                unit: None,
-                decimals: None,
-            }
-        };
-        let registered = tags_register_from_hub_body(
-            &state,
-            HubTagRegistration {
-                collection_group_id: None,
-                new_group: Some(chronogazer_core::hub_tags::NewHubGroup {
-                    name: "hub-g".to_owned(),
-                    period_ms: 1000,
-                }),
-                tags: vec![row("L.G.a", "a", "f32")],
-            },
-        )
-        .await
-        .expect("editor は登録できる");
-        assert!(registered.ok, "{registered:?}");
-        assert!(registered.connection_created);
-
-        // 2 つ目の hub 接続は banto-tags の規則で断る（許可リストは開いている）。
-        let mut second = sim_payload("Hub 2", None);
-        second.protocol = "hub".to_owned();
-        second.settings.clear();
-        match plc_connections_create_body(&state, second).await {
-            Err(BantoError::Validation { field_errors }) => {
-                assert_eq!(field_errors[0].field, "protocol");
-                assert!(
-                    field_errors[0].message.contains("1 つまで"),
-                    "許可リストではなく Hub は 1 つの規則で断る: {}",
-                    field_errors[0].message
-                );
-            }
-            other => panic!("expected the at-most-one rule, got {other:?}"),
-        }
-
-        let rejected = tags_register_from_hub_body(
-            &state,
-            HubTagRegistration {
-                collection_group_id: registered.collection_group.as_ref().map(|g| g.id),
-                new_group: None,
-                tags: vec![row("L.G.a", "again", "f32")],
-            },
-        )
-        .await
-        .expect("検証の不合格は Err ではない");
-        assert!(!rejected.ok);
-        assert_eq!(rejected.row_errors[0].field_errors[0].field, "externalName");
-
-        let catalog = hub_catalog_body(&state).await.expect("editor は読める");
-        assert_eq!(catalog.registered, vec!["L.G.a".to_owned()]);
-
-        // 2026-10-11（Codex）: 普通のタグの作成（`tags_create`）でも外部名は一意。
-        match tags_create_body(
-            &state,
-            serde_json::from_value(serde_json::json!({
-                "name": "a-again",
-                "collectionGroupId": registered.collection_group.as_ref().map(|g| g.id),
-                "address": "L.G.a",
-                "dataType": "f32",
-                "decimals": 0,
-                "enabled": true
-            }))
-            .expect("TagPayload"),
-        )
-        .await
-        {
-            Err(BantoError::Validation { field_errors }) => {
-                assert_eq!(field_errors[0].field, "address");
-            }
-            other => panic!("expected an address validation error, got {other:?}"),
-        }
-
-        // 2026-10-11 オーナー決定: Hub 接続の有効・無効を Tauri でも切り替えられる。
-        // 無効にしても「登録済み」は変わらない（ダイアログで 2 本目を作らせない）。
-        let mut toggle = sim_payload("Hub", None);
-        toggle.protocol = "hub".to_owned();
-        toggle.settings.clear();
-        toggle.enabled = false;
-        let updated = plc_connections_update_body(
-            &state,
-            registered.connection_id.expect("hub connection"),
-            toggle,
-        )
-        .await
-        .expect("editor は Hub 接続を無効にできる");
-        assert!(!updated.enabled);
-        assert_eq!(updated.protocol, "hub");
-        let catalog = hub_catalog_body(&state).await.expect("editor は読める");
-        assert_eq!(catalog.registered, vec!["L.G.a".to_owned()]);
-        hub_dismiss_legacy_selection_body(&state)
-            .await
-            .expect("editor は消せる");
-
-        state.set_session_for_test(Some(DesktopSession::Account(viewer)));
-        assert!(matches!(
-            hub_catalog_body(&state).await,
-            Err(BantoError::Forbidden)
-        ));
-        assert!(matches!(
-            tags_register_from_hub_body(
-                &state,
-                HubTagRegistration {
-                    collection_group_id: None,
-                    new_group: None,
-                    tags: Vec::new(),
-                },
-            )
-            .await,
-            Err(BantoError::Forbidden)
-        ));
     }
 
     /// **Tauri 経路**で `simulation: true` が保存・返却され、監査の `detail`
@@ -7875,7 +7214,6 @@ mod tests {
             state.services.settings.clone(),
             state.services.audit.clone(),
             state.services.backup.clone(),
-            state.services.hub.clone(),
             state.services.plc_connections.clone(),
             state.services.collection_groups.clone(),
             state.services.tags.clone(),
@@ -11148,12 +10486,10 @@ mod tests {
         let created =
             display_groups_create_body(&state, display_group_input("L1", "trend", &tag_ids))
                 .await
-                .expect("create")
-                .group;
+                .expect("create");
         let other = display_groups_create_body(&state, display_group_input("L2", "bar", &[]))
             .await
-            .expect("create other")
-            .group;
+            .expect("create other");
         let err = display_groups_create_body(&state, display_group_input("L1", "gauge", &[]))
             .await
             .expect_err("同名");
@@ -11163,8 +10499,7 @@ mod tests {
         edit.expected_revision = Some(created.revision);
         let updated = display_groups_update_body(&state, created.id, edit.clone())
             .await
-            .expect("update")
-            .group;
+            .expect("update");
         assert_eq!(updated.revision, created.revision + 1);
         let err = display_groups_update_body(&state, created.id, edit)
             .await
@@ -11473,87 +10808,6 @@ mod tests {
                 s("denied", "denied", "admin"),
                 s("delete", "ok", "viewer"),
             ]
-        );
-    }
-
-    /// **#1179 PR5（Tauri 経路）**: 表示グループの作成でペンの Hub のタグを登録する
-    /// 一括保存が、REST・MCP と同じ処理・同じ監査の順（記録項目の `create` →
-    /// 表示グループの `create`、origin は `tauri`）で動く。登録先が無ければ
-    /// `hubTagGroup` の検証エラーで、何も書かない。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn display_group_create_registers_hub_tags_over_tauri() {
-        let state = app_state().await;
-        let editor = state
-            .services
-            .users
-            .create_user("editor", "password123", "編集者", Role::Editor)
-            .await
-            .expect("create editor");
-        state.set_session_for_test(Some(DesktopSession::Account(editor)));
-
-        let body = |with_group: bool| -> DisplayGroupPayload {
-            let mut json = serde_json::json!({
-                "name": "L1",
-                "kind": "trend",
-                "pens": [
-                    { "hubTag": { "externalName": "L.G.a", "name": "a", "dataType": "f32" } },
-                ],
-            });
-            if with_group {
-                json["hubTagGroup"] = serde_json::json!({
-                    "newGroup": { "name": "hub-g", "periodMs": 1000 }
-                });
-            }
-            serde_json::from_value(json).expect("DisplayGroupPayload")
-        };
-
-        let err = display_groups_create_body(&state, body(false))
-            .await
-            .expect_err("登録先が無い");
-        assert_eq!(only_field_error(err).field, "hubTagGroup");
-        assert!(display_groups_list_body(&state).await.unwrap().is_empty());
-        assert!(
-            hub_catalog_body(&state)
-                .await
-                .expect("catalog")
-                .registered
-                .is_empty(),
-            "何も登録していない"
-        );
-
-        let saved = display_groups_create_body(&state, body(true))
-            .await
-            .expect("create with hub tag");
-        assert_eq!(saved.registered_tags.len(), 1);
-        assert_eq!(saved.group.pens[0].tag_id, saved.registered_tags[0].id);
-        assert_eq!(
-            hub_catalog_body(&state).await.expect("catalog").registered,
-            vec!["L.G.a".to_owned()]
-        );
-
-        let page = state
-            .services
-            .audit
-            .list(ListParams::default())
-            .await
-            .expect("audit list");
-        let mut rows: Vec<_> = page
-            .rows
-            .into_iter()
-            .filter(|row| row.resource == "tags" || row.resource == "display_groups")
-            .collect();
-        rows.sort_by_key(|row| row.id);
-        let got: Vec<(String, String, String)> = rows
-            .into_iter()
-            .map(|row| (row.resource, row.action, row.origin))
-            .collect();
-        assert_eq!(
-            got,
-            [("tags", "create"), ("display_groups", "create")].map(|(resource, action)| (
-                resource.to_string(),
-                action.to_string(),
-                "tauri".to_string()
-            ))
         );
     }
 

@@ -13,19 +13,10 @@
 //! means a future "switch which account autologs in" never collides with a
 //! previously-configured one still sitting in the OS store.
 //!
-//! # Hub の API キーはここには無い（#392 B2-4b、決定 4）
-//!
-//! #332 から B2-4a までは、自己発行した banto-hub の API キーも同じ service に
-//! `hub:{host}:{port}{path}:{installation_id}` という account で入れていた
-//! （`KeyringKeyStore`）。B2-4b でデスクトップ host もデータのルート
-//! （`%ProgramData%\ChronoGazer`）を使うようになり、Hub のキーは
-//! `chronogazer-server` と同じ `<root>\secrets\hub-keys\` の DPAPI のファイル
-//! （`chronogazer_core::key_store`、`crate::desktop_key_store`）へ移った。
-//! キーリングに残っている `hub:` の項目は**移さない・読まない・消さない**
-//! （旧データの DB と同じく H9 の扱い。新しいルートの DB には Hub の接続の記録が
-//! 無いので使われない）。要らなければ利用者が Windows の資格情報マネージャー
-//! （汎用資格情報のうち、名前に `hub:` と `dev.tyaro.chronogazer` を含むもの）から消せる。自動ログインの
-//! パスワードは利用者ごとの秘密なので、キーリングのまま（決定 4）。
+//! 自動ログインのパスワードは利用者ごとの秘密なので、キーリングに置く（#392 決定 4）。
+//! #332 から B2-4a までは banto-hub の API キーも同じ service に `hub:` の account で
+//! 入れていたが、Hub 経由のつなぎは #1324 段 5 で消した。残っている `hub:` の項目は
+//! 読まない・消さない（要らなければ利用者が Windows の資格情報マネージャーから消せる）。
 
 use banto_core::BantoError;
 

@@ -28,23 +28,11 @@ pub mod engine;
 pub mod events;
 // banto v8: サービスの最初の管理者（`chronogazer-server create-admin`・`banto-serve create-admin`）。
 pub mod first_admin;
-// #332: Hub 接続（`banto-hub-bootstrap` の配線）。keyring は src-tauri、
-// `banto-serve` は `hub::UnavailableKeyStore` を渡す - モジュール doc 参照。
-pub mod hub;
-// #644 PR3b: Hub 接続の TLS の決まり（loopback は pin した https だけ）。
-pub mod hub_tls;
 // #392 B1-4: `GET /api/host`（未認証。シェルの probe が別製品・別 DB を見分ける）。
 pub mod host_info;
-// #383 段階3 P4: 「Hub から追加」（Hub のカタログからタグを登録する）。REST と
-// Tauri の両方が同じ関数を呼ぶ - モジュール doc 参照。
-pub mod hub_tags;
 // #392 A1: 同じ DB を 2 プロセスで開かないための単一インスタンス排他。
 // デスクトップと `banto-serve` が DB を開く前に呼ぶ。
 pub mod instance_lock;
-// #392 B2-4a: Hub の API キーの保存先（DPAPI のファイル、`<root>\secrets\hub-keys\`）と
-// 開けなかったときの代わり。B1-5 で `server_host` に置いたものを、デスクトップ host
-// （B2-4b）と共有するため移した（`server_host` は再公開）。
-pub mod key_store;
 // #392 B2-1: この PC からの接続を通す grant `localDesktop`（peer と Host の両方が
 // loopback、起動時にログインなしならそのモードのロール、ログイン必須なら設定
 // `auth.local_grant`）。

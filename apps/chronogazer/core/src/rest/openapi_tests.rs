@@ -218,9 +218,6 @@ async fn openapi_json_is_public_and_lists_only_key_routes() {
     for admin_only in [
         "/api/users",
         "/api/api-keys",
-        "/api/hub/connect",
-        "/api/hub",
-        "/api/tags/from-hub",
         "/api/backups",
         "/api/audit-log/list",
         "/api/settings/server",

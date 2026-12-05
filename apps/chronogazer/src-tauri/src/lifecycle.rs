@@ -266,8 +266,8 @@ fn call_under_lock<R>(f: impl FnOnce() -> R) -> R {
 /// and the file handles down for us anyway (SQLite recovers a `-wal` on the
 /// next launch by design).
 ///
-/// **Why 5 seconds**: everything here is local (a WS close frame to a Hub on
-/// the same PC/LAN, an in-process axum shutdown, an SQLite close) and
+/// **Why 5 seconds**: everything here is local (an in-process axum shutdown,
+/// an SQLite close) and
 /// normally completes in milliseconds. 5 seconds is far enough above that to
 /// never cut a healthy shutdown short, and short enough that a user who
 /// closed the window does not notice. Windows also gives an app roughly 5

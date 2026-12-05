@@ -31,16 +31,13 @@
 //!
 //! * 画面（収集の状態表示・現在値表示・イベント一覧ページ）は **C-3b**、
 //! * シミュレータハーネスと E2E は **C-4**（`tests/collect_roundtrip.rs` と
-//!   `e2e/tests/user-simulator-roundtrip.spec.ts`）、
-//! * Hub 経由で受けている値の保存・合流は **段階3**（P3 で収集までは入った。
-//!   下の「Hub 経由の接続」）。
+//!   `e2e/tests/user-simulator-roundtrip.spec.ts`）。
 //!
 //! # 扱う対象
 //!
-//! 段階2b は **SLMP / Modbus TCP の直結のみ**だった。#383 段階3 の P3
-//! （2026-10-10 オーナー決定 H2）で、`plc_connections.protocol = hub` の接続
-//! （P2 で `banto-tags` に入った種別。Hub は 1 つ）も**同じ収集エンジン**で
-//! 収集する - 下の「Hub 経由の接続」。
+//! PLC 直結（SLMP / Modbus TCP）と OPC UA の接続（どれも broker のセッション）。
+//! #383 段階3 で入れた Hub 経由の接続（`plc_connections.protocol = hub`、Hub の
+//! REST・WebSocket の購読）は #1324 段 5 で消した - 下の「Hub 経由の接続の残り」。
 //!
 //! # PLC は broker のセッションを通して読む（R2b-3a-3）
 //!
@@ -65,35 +62,13 @@
 //!   接続を待ち直すだけで自分の再試行の間隔を重ねない。理由の文言（`detail`、
 //!   画面には出さない）は broker のもの。
 //!
-//! # Hub 経由の接続（#383 段階3 P3）
+//! # Hub 経由の接続の残り（#1324 段 5）
 //!
-//! * 値は `crate::hub` の購読から取る（[`HubService::collect_source`]、
-//!   `banto_collect::ExternalSource` の実装）。日次の tstore ファイル・
-//!   書き手・イベント・品質・収集グループの周期は PLC 直結のタグと共有で、
-//!   読み出し（現在値・履歴・イベント）も同じ口に出る。
-//! * **開始のたびに**、レジストリの有効な hub 接続 → 有効なグループ →
-//!   有効なタグの `address`（= Hub の外部名、H3）を集めて購読の需要にし
-//!   （[`HubService::prepare_collect`]）、その時点の Hub のタグ一覧と
-//!   突き合わせる - 消えた・データ型が変わったタグは `hubTagNotFound` /
-//!   `hubTagTypeChanged` で**そのタグだけ**外し、残りは動かす（#414 と同じ）。
-//!   Hub が答えなかったら突き合わせずに動かす（そのタグは Hub が Live に
-//!   なっても値が無く Bad のまま。次の開始で外れる）。
-//! * Hub が使えない実行形態（[`CollectorService::attach_hub`] を呼んでいない
-//!   `banto-serve` - OS キーリングが無く購読できない）では `hubSourceUnavailable`、
-//!   Hub への接続が設定されていなければ `hubNotConfigured` で、hub 接続を
-//!   配下ごと外す。PLC 直結の側はそのまま動く。
-//! * 停止で需要を取り下げる（[`HubService::release_collect`]。Hub は叩かない）。
-//! * 品質と記録（H4）は `banto_collect::external` のモジュール doc の表。
-//!   要点: Hub が Live でない間は全タグ Bad で null、Live かつ good の定常値は
-//!   周期ごとに記録して Good のまま（Hub の `t` で鮮度を判定しない）、Hub の
-//!   `stale` は Stale（記録は null）。Hub の `value_source`（`simulation`・
-//!   `derived_simulation`・未知を含む）は解釈せず、Good なら記録する
-//!   （2026-10-11 オーナー決定。シミュレーション値でも動作を確認できる方を
-//!   優先）。イベントは Hub の接続キーの `plc_connected` /
-//!   `plc_disconnected` / `plc_reconnected`。
-//! * `/tags` の印（[`registry_exclusions`]）はレジストリの中身だけで判定する
-//!   ので、hub 接続そのものは印に出ない（実行形態と Hub の今の状態は、走って
-//!   いる収集の除外一覧に出る）。
+//! ChronoGazer は Hub の値を OPC UA で読む（段 4）。Hub の REST・WebSocket から受ける
+//! 経路は消したが、接続の種別 `hub` は `banto-tags` にまだあり（次の PR の migration で
+//! 消す）、DB に `hub` の接続が残っていることがある。その接続は常に
+//! `banto_collect::HubSource::Unavailable` で組み立てるので、`hubSourceUnavailable` で
+//! 配下ごと外れ、ほかの接続はそのまま動く（開始は失敗しない）。
 //!
 //! # 状態の表現 — 「収集対象 0 件」は異常ではない
 //!
@@ -265,8 +240,7 @@
 //! アプリ（`src-tauri` の `setup()`）と LAN サーバー単体（`banto-serve` の
 //! `main()`）は、どちらも起動時に [`CollectorService::autostart`] を spawn
 //! する（docs/archive/r1-plan.md の R1-C「起動時に build_config → start」）。
-//! **失敗しても起動は止めない** - `crate::hub` の `resume()` と同じ流儀で、
-//! 理由は [`CollectorState::StartFailed`] に残るので画面から見える。
+//! **失敗しても起動は止めない** - 理由は [`CollectorState::StartFailed`] に残るので画面から見える。
 //! **収集対象 0 件は失敗ではない**（[`CollectorState::NoTargets`]）。
 //!
 //! **レジストリ（接続・グループ・タグ）の変更では自動再起動しない。** 反映は
@@ -678,7 +652,6 @@ use banto_tstore::{Clock, SystemClock};
 // ロールの下限（`COLLECT_OPERATION_ROLE` / `COLLECT_READ_ROLE`）だけ、この
 // service 層が名前を出す - 両経路の床を 1 か所で決めるため（transport の
 // 知識ではなく「この資源を触ってよいのは誰か」という資源側の性質）。
-use crate::hub::{HubCollectReadiness, HubService};
 use crate::users::Role;
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -740,9 +713,8 @@ pub use daily_report::{
 /// **危険側の嘘**になるので、こちらだけ足した。
 ///
 /// `Serialize` を導出しているのは、**操作の戻り値**
-/// （[`CollectOutcome::status`]）がこの型のままワイヤに載るため -
-/// `crate::hub` が `HubStatus` を判別共用体のまま画面へ渡しているのと同じ
-/// 作法（`{"state":"running","groups":2,"tags":10}`）。
+/// （[`CollectOutcome::status`]）がこの型のままワイヤに載るため - 判別共用体の
+/// まま画面へ渡す（`{"state":"running","groups":2,"tags":10}`）。
 ///
 /// **状態の取得（`viewer` にも開いている経路）はこの型を載せない。**
 /// `reason` を落とした [`CollectorStateView`] を通す - 理由はこのモジュールの
@@ -993,8 +965,7 @@ impl CollectorState {
 
     /// 監査ログ用の短い識別子。**`serde` が付けるタグと同じ綴り**（上の
     /// `#[serde(tag = "state", rename_all = "camelCase")]`）なので、監査で
-    /// 見た値と画面で見た値が一致する。`crate::hub` の `HubStatus::as_str`
-    /// と同じ役割。
+    /// 見た値と画面で見た値が一致する。
     ///
     /// **理由（`StartFailed` の `reason`）も件数も載せない** - 監査の detail に
     /// 入れてよいのは「操作者」と「結果の状態」までで、接続先・ファイルパス
@@ -1055,9 +1026,9 @@ pub const COLLECT_OPERATION_ROLE: Role = Role::Editor;
 /// **公開経路には内部の型を載せない** - 必ず
 /// [`CollectorService::state_view`] を通す。
 ///
-/// `crate::hub` の `hub_status` が `admin` 限定なのは **Hub の接続先と
-/// キーの情報**を扱うからで、**収集の稼働状態はそれとは性質が違う** -
-/// 先例に引きずられない、という 2026-09-18 の決定と同じ考え方をここでも採る。
+/// 接続先やキーの情報を扱う口が `admin` 限定なのとは違い、**収集の稼働状態は
+/// それとは性質が違う** - 先例に引きずられない、という 2026-09-18 の決定と同じ
+/// 考え方をここでも採る。
 ///
 /// **床は分けても [`COLLECT_AUDIT_RESOURCE`] は分けない**: 読み取りの拒否も
 /// 変更の拒否も、同じ `"collect"` で記録する。
@@ -1126,8 +1097,7 @@ impl CollectOutcome {
 ///
 /// ワイヤ形は判別共用体（`{"state":"ready","data":…}` /
 /// `{"state":"notRunning"}` / `{"state":"unavailable"}`）で、
-/// [`CollectorStateView`] と同じ作法（`crate::hub` の `HubStatus` 以来の
-/// このアプリの流儀）。
+/// [`CollectorStateView`] と同じ作法（このアプリの流儀）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 #[derive(utoipa::ToSchema)]
@@ -1298,9 +1268,6 @@ impl From<&CurrentReading> for CurrentSampleView {
 /// 落としたものは**無い**: この型は接続先のホストもポートも資格情報も
 /// 持っていない（持っているのは状態と再接続の試行回数だけ）。`attempt` は
 /// 残す - 「切れてから何回目か」はヘルス表示の実用情報で、機微ではない。
-/// ただし **Hub 経由の接続は 0**（回数を数える再接続の単位が無い - 購読が自分で
-/// 張り直す。`banto_collect::EXTERNAL_RECONNECT_ATTEMPT`）。表示側は 0 のとき
-/// 回数を出さない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 #[derive(utoipa::ToSchema)]
@@ -1737,8 +1704,7 @@ const LIFECYCLE_GONE_MESSAGE: &str =
 /// `await` する - `reject` ではなく**無応答**になりうる層なので、上限が
 /// 無ければ呼び出し側は永久に返ってこない。
 ///
-/// **なぜ 30 秒か（`crate::hub` の 15/60 秒とは根拠が違う）**: Hub の上限は
-/// 「別の機械への HTTP/WS 往復」に対する値だが、こちらが待っているのは
+/// **なぜ 30 秒か**: 別の機械への HTTP/WS 往復の上限とは根拠が違い、こちらが待っているのは
 /// **同じプロセスの中のローカル I/O** だけ -
 ///
 /// * `build_config`: 同居している SQLite（レジストリ）の読み取り、
@@ -1819,10 +1785,6 @@ struct CollectorContext {
     /// `admission` → `published` の一方向。`published` を握ったまま
     /// こちらを取る経路は無い）。
     admission: Mutex<Admission>,
-    /// Hub 経由の接続の値の出どころ（#383 段階3 P3）。**設定された実行形態
-    /// だけ**（デスクトップ。[`CollectorService::attach_hub`]）。無ければ hub
-    /// 接続は `hubSourceUnavailable` で外す。一度入れたら差し替えない。
-    hub: OnceLock<HubService>,
     /// **テスト専用**（製品ビルドにはフィールドごと存在しない）: 起動処理を
     /// 「[`CollectorState::Starting`] を立てた直後・tstore を開く前」で
     /// 止められるゲート。[`COLLECT_OPERATION_TIMEOUT`] の受入条件
@@ -2128,21 +2090,9 @@ impl CollectorService {
             }),
             writer_gate: tokio::sync::Mutex::new(()),
             admission: Mutex::new(Admission::default()),
-            hub: OnceLock::new(),
             #[cfg(test)]
             start_gate: None,
         })
-    }
-
-    /// Hub 経由の接続を収集できるようにする（#383 段階3 P3）。OS キーリングを
-    /// 持つ実行形態（`src-tauri`）が、**自動開始を spawn する前に**呼ぶ。
-    /// `banto-serve` は既定では呼ばない（キーリングが無く購読できないので、hub
-    /// 接続は `hubSourceUnavailable` で外れる）。開発・E2E 用の
-    /// `BANTO_HUB_MEMORY_KEYS=1` のときだけ呼ぶ。2 回目以降は無視する（`false`）。
-    ///
-    /// 反映は次の開始から（走っている収集は作り直さない）。
-    pub fn attach_hub(&self, hub: HubService) -> bool {
-        self.inner.ctx.hub.set(hub).is_ok()
     }
 
     fn from_context(ctx: CollectorContext) -> Self {
@@ -2162,7 +2112,7 @@ impl CollectorService {
     /// 起動時の自動開始（docs/archive/r1-plan.md の R1-C「起動時に build_config →
     /// start」）。`src-tauri` の `setup()` と [`crate::engine::EngineRuntime`]
     /// （`banto-serve`）が**共通で通る唯一の口**で、どちらも `spawn` して投げっぱなしにする
-    /// （`crate::hub` の `resume()` と同じ形 - 起動を待たせない）。
+    /// （起動を待たせない）。
     ///
     /// **失敗しても起動は止めない**。握り潰しているように見えるが理由は
     /// 捨てていない - [`CollectorState::StartFailed`] に残るので
@@ -2616,7 +2566,6 @@ impl CollectorService {
                 ctx: self.inner.ctx.clone(),
                 collector: None,
                 simulated: HashSet::new(),
-                hub_demand: false,
             };
             tokio::spawn(lifecycle.run(rx, read_rx));
             Channels {
@@ -2839,7 +2788,6 @@ impl CollectorService {
             }),
             writer_gate: tokio::sync::Mutex::new(()),
             admission: Mutex::new(Admission::default()),
-            hub: OnceLock::new(),
             start_gate: Some(gate),
         })
     }
@@ -2860,9 +2808,6 @@ struct Lifecycle {
     /// 停止で空にする。`collector` と同じくこのタスクだけが書くので、
     /// 接続状態の応答（[`ConnectionSnapshot`]）と食い違わない。
     simulated: HashSet<String>,
-    /// 今の開始で Hub に購読の需要を出したか（#383 段階3 P3）。停止・開始の
-    /// 失敗で取り下げる（[`Self::release_hub_demand`]）。このタスクだけが書く。
-    hub_demand: bool,
 }
 
 impl Lifecycle {
@@ -3003,47 +2948,15 @@ impl Lifecycle {
         // `exclusions` に入る）。banto-hub が使う厳格版 `build_config_from`
         // は変えていない。除外の判定はしきい値に依らない
         // （`build_config_lenient_from` と同じ解釈器）。
-        // #383 段階3 P3: Hub 経由の接続があれば、Hub に購読の需要を出して
-        // 開始の時点のタグ一覧をもらう（モジュール doc「Hub 経由の接続」）。
-        // 無ければ Hub には何も聞かない。
-        let hub = self.ctx.hub.get().cloned();
-        let readiness = match (hub_external_names(&snapshot), &hub) {
-            (Some(names), Some(hub)) => {
-                self.hub_demand = true;
-                Some(hub.prepare_collect(names).await)
-            }
-            _ => None,
-        };
-        let hub_source = match &readiness {
-            Some(HubCollectReadiness::Ready { catalog }) => HubSource::Available {
-                catalog: catalog.as_ref(),
-            },
-            Some(HubCollectReadiness::NotConfigured) => HubSource::NotConfigured,
-            // hub 接続が無い（どれを渡しても同じ）か、Hub を持たない実行形態。
-            None => HubSource::Unavailable,
-        };
+        // #1324 段 5: Hub 経由の接続はもう収集しない。DB に残った `hub` の接続は
+        // `hubSourceUnavailable` で配下ごと外れる（モジュール doc「Hub 経由の接続の残り」）。
         let (mut config, exclusions) = build_config_lenient_with_thresholds(
             &snapshot,
             &thresholds,
-            hub_source,
+            HubSource::Unavailable,
             &self.ctx.drivers,
         );
         let exclusions = exclusion_views(&exclusions);
-        let external = match (&hub, config.has_external_connections()) {
-            (Some(hub), true) => {
-                // #383 段階3 P4（P3 の持ち越し）: 開始時の突き合わせで外したタグ
-                // （`hubTagNotFound` / `hubTagTypeChanged`）を需要に残さない。
-                // 計画に残った外部名だけに絞る（Hub は叩かない）。
-                hub.narrow_collect(config.external_names()).await;
-                Some(hub.collect_source())
-            }
-            // 収集する hub 接続が残らなかった（未設定・全部外れた）なら、
-            // 出した需要はもう要らない。
-            _ => {
-                self.release_hub_demand().await;
-                None
-            }
-        };
 
         // 「収集対象なし」は **`Collector::start` に渡す前に**分岐する。
         // 渡すと `CollectError::Config` になり、本物の構成エラーと同じ入れ物に
@@ -3056,12 +2969,6 @@ impl Lifecycle {
         // ではなく、動かすものが残らなかった。外した一覧は状態に持たせるので
         // 画面から見える。
         if config.tag_count() == 0 {
-            // #383 段階3 P3（PR #578 レビュー）: **収集が立たずに開始を終える
-            // ときは、必ず Hub への需要を取り下げる**。上の分岐で取り下げ
-            // 済みのはずだが（hub のタグが 1 本も残らなければ外部接続は計画に
-            // 載らない）、ここで重ねて呼ぶ（冪等）- 残すと、収集していない
-            // タグの購読が停止でも外れずに居座る。
-            self.release_hub_demand().await;
             let state = CollectorState::NoTargets { exclusions };
             self.ctx.publish(state.clone(), None);
             return Ok(state);
@@ -3093,7 +3000,7 @@ impl Lifecycle {
             self.ctx.events.clone(),
             self.ctx.options,
             factory,
-            external,
+            None,
         )
         .await
         {
@@ -3103,7 +3010,6 @@ impl Lifecycle {
             // ので、古い一覧が残ることもない。不正な設定そのものは `/tags`
             // の印（[`registry_exclusions`]）で引き続き分かる。
             Err(err) => {
-                self.release_hub_demand().await;
                 // 開いたセッションも閉じる（収集していないのに PLC と繋いだまま
                 // にしない）。
                 self.ctx.stop_sessions().await;
@@ -3142,10 +3048,7 @@ impl Lifecycle {
     async fn stop(&mut self) -> Result<CollectorState, BantoError> {
         let Some(collector) = self.collector.take() else {
             // 走っていない: 状態は触らない（`NoTargets` / `StartFailed` の理由を
-            // 握り潰さないため）。ただし Hub への需要が残っていれば取り下げる
-            // （#383 段階3 P3、PR #578 レビュー: 開始が収集を立てずに終わった
-            // 経路の取りこぼしを、停止が必ず拾う。出していなければ何もしない）。
-            self.release_hub_demand().await;
+            // 握り潰さないため）。
             return Ok(self.ctx.state());
         };
 
@@ -3157,7 +3060,7 @@ impl Lifecycle {
         // （[`Published::writer`] の doc）。逆に、停止の途中（close の最中）に
         // 書き手なしの削除が走ることも無くなる。
         // （ゲートは `ctx` の `Arc` の写し越しに握る - 下で `self` を可変で
-        // 借りる `release_hub_demand` と並べるため。）
+        // 借りる `self.simulated.clear()` と並べるため。）
         let ctx = Arc::clone(&self.ctx);
         let _prune_gate = ctx.writer_gate.lock().await;
         let result = collector.stop().await;
@@ -3166,9 +3069,6 @@ impl Lifecycle {
         // PLC と繋いだままにしない。
         ctx.stop_sessions().await;
         self.simulated.clear();
-        // #383 段階3 P3: 収集が止まったので Hub への需要も取り下げる（Hub は
-        // 叩かない。`HubService::release_collect`）。
-        self.release_hub_demand().await;
         // 止まったことは確定なので、flush の成否に関わらず `Stopped` にする。
         // **現在値ハンドルの取り下げもここ**（C-3a）- 停止が実体まで終わって
         // から降ろすので、停止処理の最中はまだ最後の値が読める（止まったのに
@@ -3189,16 +3089,6 @@ impl Lifecycle {
         self.start().await
     }
 
-    /// 出していた Hub への購読の需要を取り下げる（#383 段階3 P3）。出して
-    /// いなければ何もしない。
-    async fn release_hub_demand(&mut self) {
-        if std::mem::take(&mut self.hub_demand) {
-            if let Some(hub) = self.ctx.hub.get() {
-                hub.release_collect().await;
-            }
-        }
-    }
-
     /// 起動の失敗を状態に焼き付けて、同じ理由を `Err` として返す。
     /// **[`CollectError`] の文言をそのまま捨てない**。
     fn fail_start(&self, err: CollectError) -> BantoError {
@@ -3211,41 +3101,6 @@ impl Lifecycle {
         );
         collect_error_with_reason(err, reason)
     }
-}
-
-/// 収集が Hub に求める外部名（#383 段階3 P3、H3 の同一性）: **有効な** hub
-/// 接続の**有効な**グループの**有効な**タグの `address`（前後の空白を除く）。
-/// 文字列型は収集しない（`banto_collect` の組み立てと同じ）。有効な hub 接続が
-/// 無ければ `None`（= Hub には何も聞かない）。**純関数**。
-fn hub_external_names(snapshot: &RegistrySnapshot) -> Option<Vec<String>> {
-    let hub_connections: HashSet<i64> = snapshot
-        .connections
-        .iter()
-        .filter(|conn| conn.enabled && conn.is_hub_source())
-        .map(|conn| conn.id)
-        .collect();
-    if hub_connections.is_empty() {
-        return None;
-    }
-    let hub_groups: HashSet<i64> = snapshot
-        .groups
-        .iter()
-        .filter(|group| group.enabled && hub_connections.contains(&group.plc_connection_id))
-        .map(|group| group.id)
-        .collect();
-    let mut names: Vec<String> = snapshot
-        .tags
-        .iter()
-        .filter(|tag| {
-            tag.enabled
-                && hub_groups.contains(&tag.collection_group_id)
-                && tag.data_type != banto_tags::STRING_DATA_TYPE
-        })
-        .map(|tag| tag.address.trim().to_string())
-        .collect();
-    names.sort();
-    names.dedup();
-    Some(names)
 }
 
 /// 現在値の「走っていない / 読めて 0 件 / 読めて N 件」の言い分け（**純関数**）。
@@ -4335,9 +4190,8 @@ mod tests {
         svc.stop().await.expect("stop");
     }
 
-    /// #383 段階3 P2/P3: Hub を持たない実行形態（[`CollectorService::attach_hub`]
-    /// を呼んでいない = `banto-serve`）では、レジストリに Hub 経由の接続
-    /// （`protocol: "hub"`）と、その下のグループ・タグがあっても、収集の開始は
+    /// #1324 段 5: Hub 経由の接続の経路は消した。DB に Hub 経由の接続
+    /// （`protocol: "hub"`）と、その下のグループ・タグが残っていても、収集の開始は
     /// 失敗しない - Hub 接続は `hubSourceUnavailable` で外れ、グループと
     /// タグは連鎖で外れ、PLC 直結の側はそのまま `Running`（#414 の
     /// 「外して残りを動かす」）。`/tags` の印はレジストリの中身だけで判定する
@@ -4430,314 +4284,6 @@ mod tests {
             other => panic!("Running を期待したが {other:?}"),
         }
         svc.stop().await.expect("stop");
-    }
-
-    /// レジストリに Hub 経由の接続 1・グループ 1・タグ 1 を足し、
-    /// `(接続 id, グループ id, タグ id)` を返す。
-    async fn seed_hub_connection(pool: &SqlitePool) -> (i64, i64, i64) {
-        let hub = PlcConnectionService::new(pool.clone())
-            .create(PlcConnectionInput {
-                name: "Hub".to_string(),
-                protocol: banto_tags::HUB_PROTOCOL.to_string(),
-                host: String::new(),
-                port: 0,
-                unit_id: 1,
-                enabled: true,
-                simulation: false,
-                word_order: String::new(),
-                cpu_type: None,
-                database: None,
-                username: None,
-                secrets: Default::default(),
-                settings: None,
-            })
-            .await
-            .expect("create hub connection");
-        let group = CollectionGroupService::new(pool.clone())
-            .create(CollectionGroupInput {
-                name: "HubG".to_string(),
-                plc_connection_id: hub.id,
-                period_ms: 1_000,
-                enabled: true,
-                default_writable: false,
-                query_sql: None,
-            })
-            .await
-            .expect("create hub group");
-        let tag = seed_named_tag(pool, group.id, "remote", "PLC9.G.Temp").await;
-        (hub.id, group.id, tag)
-    }
-
-    /// #383 段階3 P3: Hub をつないだ（デスクトップの形の）収集でも、Hub への
-    /// 接続が設定されていなければ Hub 接続は `hubNotConfigured` で配下ごと
-    /// 外れ、PLC 直結の側は `Running`。開始で出した購読の需要は、収集する
-    /// Hub 接続が残らなかったのでその場で取り下げる（停止を待たない）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hub_connection_without_a_configured_hub_is_left_out_with_that_reason() {
-        let dir = TempDir::new();
-        let (pool, svc) = service(&dir).await;
-        let group_id = seed_enabled_group(&pool).await;
-        seed_named_tag(&pool, group_id, "good", "40001").await;
-        let (hub_id, hub_group, hub_tag) = seed_hub_connection(&pool).await;
-
-        let settings = crate::settings::SettingsService::new(crate::db::Db::Sqlite(pool.clone()));
-        let hub = HubService::new(
-            settings,
-            Arc::new(crate::hub::UnavailableKeyStore),
-            crate::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev(),
-        )
-        .await
-        .expect("HubService::new");
-        assert!(svc.attach_hub(hub.clone()));
-        assert!(!svc.attach_hub(hub.clone()), "2 回目は無視する");
-
-        match settled(svc.start().await.expect("start")) {
-            CollectorState::Running {
-                groups,
-                tags,
-                exclusions,
-                ..
-            } => {
-                assert_eq!((groups, tags), (1, 1), "PLC 直結の側は動く");
-                let listed: Vec<(i64, &str)> =
-                    exclusions.iter().map(|e| (e.id, e.reason)).collect();
-                assert_eq!(
-                    listed,
-                    vec![
-                        (hub_id, "hubNotConfigured"),
-                        (hub_group, "connectionExcluded"),
-                        (hub_tag, "connectionExcluded"),
-                    ]
-                );
-            }
-            other => panic!("Running を期待したが {other:?}"),
-        }
-        // 需要は取り下げ済み（外部名が Hub の購読に残っていない）。
-        assert_eq!(hub.collect_demand_for_test().await, Vec::<String>::new());
-        svc.stop().await.expect("stop");
-    }
-
-    /// Hub をつないだ収集サービス（Hub の答えは `answer` に決め打ち）。
-    async fn hub_attached(
-        svc: &CollectorService,
-        pool: &SqlitePool,
-        answer: HubCollectReadiness,
-    ) -> HubService {
-        let settings = crate::settings::SettingsService::new(crate::db::Db::Sqlite(pool.clone()));
-        let hub = HubService::new(
-            settings,
-            Arc::new(crate::hub::UnavailableKeyStore),
-            crate::hub_tls::HubTlsPolicy::plain_loopback_http_for_dev(),
-        )
-        .await
-        .expect("HubService::new");
-        hub.answer_prepare_for_test(answer);
-        assert!(svc.attach_hub(hub.clone()));
-        hub
-    }
-
-    /// #383 段階3 P3（PR #578 レビュー）: Hub のタグが**全部**外れて（ここでは
-    /// データ型が変わった）収集対象が無い開始は `NoTargets` で終わり、出した
-    /// Hub への需要は**その場で**取り下がる - 収集していないタグの購読を残さ
-    /// ない。その後の停止（走っている収集は無い）でも取り下がったまま（冪等）。
-    ///
-    /// 反証: 開始の「収集する hub 接続が残らなかった」分岐と `NoTargets` の
-    /// 分岐の取り下げを両方消すと、開始直後の需要の確認で落ちる。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_start_with_every_hub_tag_excluded_withdraws_the_hub_demand() {
-        let dir = TempDir::new();
-        let (pool, svc) = service(&dir).await;
-        let (_hub_id, _hub_group, hub_tag) = seed_hub_connection(&pool).await;
-        let hub = hub_attached(
-            &svc,
-            &pool,
-            HubCollectReadiness::Ready {
-                catalog: Some(banto_collect::HubCatalog::from([(
-                    "PLC9.G.Temp".to_string(),
-                    "f32".to_string(),
-                )])),
-            },
-        )
-        .await;
-
-        match settled(svc.start().await.expect("start")) {
-            CollectorState::NoTargets { exclusions } => {
-                let listed: Vec<(i64, &str)> =
-                    exclusions.iter().map(|e| (e.id, e.reason)).collect();
-                assert_eq!(listed, vec![(hub_tag, "hubTagTypeChanged")]);
-            }
-            other => panic!("NoTargets を期待したが {other:?}"),
-        }
-        assert_eq!(
-            hub.collect_demand_for_test().await,
-            Vec::<String>::new(),
-            "収集が立たなかったので需要は残さない"
-        );
-
-        // 走っている収集は無いが、停止しても壊れず、需要も空のまま。
-        settled(svc.stop().await.expect("stop"));
-        assert_eq!(hub.collect_demand_for_test().await, Vec::<String>::new());
-    }
-
-    /// #383 段階3 P4（P3 の持ち越し）: 開始時の突き合わせで外したタグ
-    /// （ここでは Hub から消えた `hubTagNotFound`）は需要に残さない - 需要は
-    /// 計画に残った外部名だけに絞る（Hub は叩かない）。
-    ///
-    /// 反証: 開始の `narrow_collect` を消すと、消えたタグの外部名が需要に残って
-    /// 落ちる。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn tags_excluded_at_start_do_not_stay_in_the_hub_demand() {
-        let dir = TempDir::new();
-        let (pool, svc) = service(&dir).await;
-        let (_hub_id, hub_group, _hub_tag) = seed_hub_connection(&pool).await;
-        let gone = seed_named_tag(&pool, hub_group, "gone", "PLC9.G.Gone").await;
-        let hub = hub_attached(
-            &svc,
-            &pool,
-            HubCollectReadiness::Ready {
-                catalog: Some(banto_collect::HubCatalog::from([(
-                    "PLC9.G.Temp".to_string(),
-                    "i16".to_string(),
-                )])),
-            },
-        )
-        .await;
-
-        match settled(svc.start().await.expect("start")) {
-            CollectorState::Running { exclusions, .. } => {
-                let listed: Vec<(i64, &str)> =
-                    exclusions.iter().map(|e| (e.id, e.reason)).collect();
-                assert_eq!(listed, vec![(gone, "hubTagNotFound")]);
-            }
-            other => panic!("Running を期待したが {other:?}"),
-        }
-        assert_eq!(
-            hub.collect_demand_for_test().await,
-            vec!["PLC9.G.Temp".to_string()],
-            "外したタグは需要に残さない"
-        );
-        svc.stop().await.expect("stop");
-        assert_eq!(hub.collect_demand_for_test().await, Vec::<String>::new());
-    }
-
-    /// 普通の開始 → 停止: 走っている間は Hub のタグの外部名が需要に入り、
-    /// 停止で取り下がる。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_running_hub_collection_holds_the_demand_until_stop() {
-        let dir = TempDir::new();
-        let (pool, svc) = service(&dir).await;
-        let group_id = seed_enabled_group(&pool).await;
-        seed_named_tag(&pool, group_id, "good", "40001").await;
-        seed_hub_connection(&pool).await;
-        let hub = hub_attached(
-            &svc,
-            &pool,
-            HubCollectReadiness::Ready {
-                catalog: Some(banto_collect::HubCatalog::from([(
-                    "PLC9.G.Temp".to_string(),
-                    "i16".to_string(),
-                )])),
-            },
-        )
-        .await;
-
-        match settled(svc.start().await.expect("start")) {
-            CollectorState::Running {
-                groups,
-                tags,
-                exclusions,
-                ..
-            } => {
-                assert_eq!((groups, tags), (2, 2));
-                assert!(exclusions.is_empty(), "{exclusions:?}");
-            }
-            other => panic!("Running を期待したが {other:?}"),
-        }
-        assert_eq!(
-            hub.collect_demand_for_test().await,
-            vec!["PLC9.G.Temp".to_string()]
-        );
-        svc.stop().await.expect("stop");
-        assert_eq!(hub.collect_demand_for_test().await, Vec::<String>::new());
-    }
-
-    /// 収集が Hub に求める外部名は、有効な hub 接続の有効なグループの有効な
-    /// タグの `address` だけ（**純関数**）。hub 接続が無ければ `None`（Hub に
-    /// 何も聞かない）。
-    #[test]
-    fn hub_external_names_come_from_enabled_hub_rows_only() {
-        use banto_tags::{CollectionGroup, PlcConnection, Tag};
-        let conn = |id: i64, protocol: &str, enabled: bool| PlcConnection {
-            id,
-            name: format!("c{id}"),
-            protocol: protocol.to_string(),
-            enabled,
-            simulation: false,
-            settings: Default::default(),
-            settings_version: 1,
-        };
-        let group = |id: i64, conn: i64, enabled: bool| CollectionGroup {
-            id,
-            name: format!("g{id}"),
-            plc_connection_id: conn,
-            period_ms: 1_000,
-            enabled,
-            default_writable: false,
-            query_sql: None,
-        };
-        let tag = |id: i64, group: i64, address: &str, enabled: bool| Tag {
-            comment: String::new(),
-            id,
-            name: format!("t{id}"),
-            collection_group_id: group,
-            address: address.to_string(),
-            data_type: "f64".to_string(),
-            string_length: None,
-            string_encoding: "utf8".to_string(),
-            raw_lo: None,
-            raw_hi: None,
-            eng_lo: None,
-            eng_hi: None,
-            unit: None,
-            decimals: 0,
-            enabled,
-            writable: false,
-            tag_kind: "plc".to_string(),
-            expression: None,
-            retain: false,
-            revision: 1,
-        };
-        let plc_only = RegistrySnapshot {
-            connections: vec![conn(1, "modbus-tcp", true)],
-            groups: vec![group(10, 1, true)],
-            tags: vec![tag(100, 10, "40001", true)],
-            secrets: Vec::new(),
-        };
-        assert_eq!(hub_external_names(&plc_only), None);
-
-        let snapshot = RegistrySnapshot {
-            connections: vec![conn(1, "modbus-tcp", true), conn(2, "hub", true)],
-            groups: vec![group(10, 1, true), group(20, 2, true), group(21, 2, false)],
-            tags: vec![
-                tag(100, 10, "40001", true),
-                tag(200, 20, " B.G.b ", true),
-                tag(201, 20, "A.G.a", true),
-                tag(202, 20, "A.G.off", false),
-                tag(203, 21, "A.G.group_off", true),
-                tag(204, 20, "A.G.a", true),
-            ],
-            secrets: Vec::new(),
-        };
-        assert_eq!(
-            hub_external_names(&snapshot),
-            Some(vec!["A.G.a".to_string(), "B.G.b".to_string()])
-        );
-
-        let disabled_hub = RegistrySnapshot {
-            connections: vec![conn(2, "hub", false)],
-            ..snapshot
-        };
-        assert_eq!(hub_external_names(&disabled_hub), None);
     }
 
     /// 収集対象があるときは本当に起動し、読み出しが「走っている」形になる。
@@ -5499,7 +5045,7 @@ mod tests {
     /// 自動開始は「収集対象があれば本当に走り出す」。`src-tauri` の
     /// `setup()` と `banto-serve` の `main()` が呼ぶのはこの 1 本だけなので、
     /// ここを押さえれば両経路の中身が同じであることも同時に決まる
-    /// （呼び出し側の配線そのものは、`crate::hub` の `resume()` と同様に
+    /// （呼び出し側の配線そのものは
     /// 目視確認の範囲 - どちらのエントリポイントも自動テストの外にある）。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn autostart_starts_collecting_when_there_are_targets() {

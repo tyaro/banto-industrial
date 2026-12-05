@@ -177,7 +177,6 @@ mod tests {
     use super::*;
     use crate::collect::CollectorState;
     use crate::engine::{EngineConfig, EngineListen, EngineRuntime, EngineStartError};
-    use crate::hub::UnavailableKeyStore;
     use crate::instance_lock::ChronoGazerHost;
     use banto_safe_root::acl::current_user_sid;
     use banto_safe_root::guard::KnownFolders;
@@ -424,9 +423,6 @@ mod tests {
             data_base: root.final_path().to_path_buf(),
             service_data_root: Some(root),
             db_pin: crate::engine::DbPin::Off,
-            key_store: Arc::new(UnavailableKeyStore),
-            hub_tls: crate::hub_tls::HubTlsPolicy::production(),
-            attach_hub: false,
             host: ChronoGazerHost::Service,
             listen: EngineListen::Disabled,
             seed_viewer_public: false,

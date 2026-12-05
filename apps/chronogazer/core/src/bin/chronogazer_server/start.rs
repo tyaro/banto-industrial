@@ -14,7 +14,7 @@
 //!    **リストア予約の適用と DB の初期化より前**（#598 のオーナーレビュー P2）。
 //!    向け直せなければ起動を止める。
 //! 4. 段の間で止める合図を見る（#598 監査 F3）→ リストア予約の適用と DB の初期化 →
-//!    Hub のキーの保存先 → 止める合図を見る → エンジンの開始。段の途中（DB を開いて
+//!    止める合図を見る → エンジンの開始。段の途中（DB を開いて
 //!    いる最中など）は止めない（checklist §5）。
 //! 5. 失敗・中止は、理由と対処を出して**ログを書き出し終えてから**起動の失敗を知らせる
 //!    （[`StartHooks::finish_start_failure`]。#598 監査 F1）。
@@ -26,7 +26,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use banto_hub_bootstrap::KeyStore;
 use chronogazer_core::instance_lock::ChronoGazerHost;
 use chronogazer_core::paths::{resolve_data_root_from_env, DataLayout, DirAccessSource};
 use chronogazer_core::server_host::{
@@ -64,17 +63,6 @@ pub(crate) trait StartHooks {
     ) -> Result<LockedServer, StartFailure> {
         server_host::lock(layout, host, access)
     }
-
-    /// Hub のキーの保存先。既定はパスで開き、開けなければ `FailedKeyStore` と理由（起動は
-    /// 続ける）。サービス（#623 PR-3）は握った `hub-keys` で開き、開けなければ `Err`（起動を
-    /// 止める）。
-    fn key_store(
-        &self,
-        layout: &DataLayout,
-        access: &DirAccessSource,
-    ) -> Result<(Arc<dyn KeyStore>, Option<String>), String> {
-        Ok(server_host::open_key_store_from(layout, access))
-    }
 }
 
 /// 起動の順序に渡すもの。
@@ -82,7 +70,7 @@ pub(crate) struct StartSpec<'a> {
     pub layout: &'a DataLayout,
     /// A1 の診断ファイル・`GET /api/host`・`run\endpoint.json` に出す種類。
     pub host: ChronoGazerHost,
-    /// データのルートと Hub の API キーの保存先を作るときの ACL の利用者の欄。
+    /// データのルートを作るときの ACL の利用者の欄。
     pub access: &'a DirAccessSource,
 }
 
@@ -179,29 +167,12 @@ pub(crate) fn start_server(
         return Err(hooks.finish_start_failure(EXIT_START_FAILED));
     }
 
-    // Hub のキーの保存先（排他を取った後）とエンジン。
-    let (key_store, key_store_error) = match hooks.key_store(layout, access) {
-        Ok(opened) => opened,
-        Err(reason) => {
-            eprintln!(
-                "{SERVER_LABEL}: Hub の API キーの保存先（{}）を開けません: {reason}",
-                layout.hub_keys_dir().display()
-            );
-            runtime.block_on(opened.close());
-            return Err(hooks.finish_start_failure(EXIT_START_FAILED));
-        }
-    };
-    if let Some(reason) = key_store_error {
-        eprintln!(
-            "{SERVER_LABEL}: Hub の API キーの保存先（{}）を使えません。Hub 経由の収集は動きません（PLC の収集は続けます）: {reason}",
-            layout.hub_keys_dir().display()
-        );
-    }
+    // エンジン。
     if let Some(origin) = hooks.stop_requested() {
         runtime.block_on(opened.close());
         return Err(abort_start(hooks, origin));
     }
-    match runtime.block_on(opened.start(key_store)) {
+    match runtime.block_on(opened.start()) {
         Ok(server) => Ok(Started {
             server: Arc::new(server),
             log,

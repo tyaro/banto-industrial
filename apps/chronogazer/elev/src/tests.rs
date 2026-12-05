@@ -891,7 +891,6 @@ fn service_install_runs_every_step_in_order() {
             format!("pin {}", secrets().display()),
             // 確かめ済みのルートのハンドルを基準に作る（#642）。
             format!("create {} -", secrets().display()),
-            format!("pin {}", hub_keys().display()),
             format!("relax {} {USER}", root.display()),
         ]
     );
@@ -1508,10 +1507,11 @@ fn grant_data_acl_resets_trusted_existing_dirs() {
     let fake = Fake::new()
         .with_dir(root_path(), true, false, "S-1-5-32-544")
         .with_dir(secrets(), true, false, "S-1-5-18")
+        // #1324 段 5: 前の版が作った `secrets\hub-keys\` が残っていても、木の一部として書き直すだけ。
         .with_dir(hub_keys(), true, false, USER);
     let (code, lines) = exec(Action::GrantDataAcl, &fake);
     assert_eq!(code, EXIT_OK, "{lines:#?}");
-    // #623 PR-3: 書くのはルートの木の全体に `relax_tree` 1 回（secrets・hub-keys はその中）。
+    // #623 PR-3: 書くのはルートの木の全体に `relax_tree` 1 回（secrets はその中）。
     assert_eq!(
         resets(&fake),
         vec![format!("relax {} {USER}", root_path().display())]
@@ -1519,35 +1519,24 @@ fn grant_data_acl_resets_trusted_existing_dirs() {
     assert!(!fake.calls().iter().any(|c| c.starts_with("create")));
     assert_eq!(
         lines[2],
-        stdout(&format!(
-            r"chronogazer-elev: Hub の API キーの保存先（secrets\hub-keys）: {}（設定モードの形に書き直しました。SYSTEM・Administrators にフル、インストール利用者 {USER} に変更、所有者 Administrators、親から継承しない）",
-            hub_keys().display()
-        ))
-    );
-    assert_eq!(
-        lines[3],
         stdout("chronogazer-elev: データのルート: 下のフォルダ・ファイル 3 件を書き直しました（ルートは最後。印のファイルはそのまま）")
     );
 }
 
 #[test]
-fn grant_data_acl_creates_root_and_secrets_but_not_hub_keys() {
+fn grant_data_acl_creates_root_and_secrets() {
     let fake = Fake::new();
     let (code, lines) = exec(Action::GrantDataAcl, &fake);
     assert_eq!(code, EXIT_OK, "{lines:#?}");
     assert_eq!(
         lines,
         vec![
-            stdout(&format!(r"chronogazer-elev: Hub の API キーの保存先（secrets\hub-keys）（{}）はまだありません（エンジンが初めて使うときに作ります）", hub_keys().display())),
             stdout(&format!("chronogazer-elev: データのルート: {}（作りました。SYSTEM・Administrators にフル、インストール利用者 {USER} に変更、所有者 Administrators、親から継承しない）", root_path().display())),
             stdout(&format!("chronogazer-elev: 秘密の置き場（secrets）: {}（作りました。SYSTEM・Administrators にフル、インストール利用者 {USER} に変更、所有者 Administrators、親から継承しない）", secrets().display())),
             stdout("chronogazer-elev: データのルート: 下のフォルダ・ファイル 3 件を書き直しました（ルートは最後。印のファイルはそのまま）"),
             stdout("chronogazer-elev: 'grant-data-acl' が完了しました"),
         ]
     );
-    assert!(!fake
-        .calls()
-        .contains(&format!("create {} {USER}", hub_keys().display())));
 }
 
 /// 監査 [C]: 書き直しのときに飛ばした子（reparse・hardlink）が、elev の出力に 1 行ずつ出る。
@@ -1778,7 +1767,6 @@ fn a_missing_root_is_created_under_the_checked_parent() {
             format!("hold-mutex {}", root.display()),
             format!("pin {}", secrets().display()),
             format!("create {} -", secrets().display()),
-            format!("pin {}", hub_keys().display()),
             format!("relax {} {USER}", root.display()),
         ]
     );
@@ -1911,7 +1899,6 @@ fn a_dir_created_by_someone_else_is_reopened_relative_to_the_parent() {
             format!("pin {}", secrets().display()),
             format!("create {} -", secrets().display()),
             format!("open {}", secrets().display()),
-            format!("pin {}", hub_keys().display()),
             format!("relax {} {USER}", root_path().display()),
         ]
     );

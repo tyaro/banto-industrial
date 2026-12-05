@@ -29,7 +29,7 @@ use crate::api_keys::ApiKeysService;
 use crate::db::Db;
 use crate::display_groups::tests::seed_tags;
 use crate::local_grant::local_desktop_grant_kind;
-use crate::rest::tests::router_with_role_tokens_pool_hub_and_auth;
+use crate::rest::tests::router_with_role_tokens_pool_and_auth;
 use crate::users::{Role, UsersService};
 
 /// 要求の主体。セッションは `X-Banto-Client` を付け、キーは付けない（キーは CSRF の確認を
@@ -128,8 +128,8 @@ fn can_edit_by_name(list: &Value) -> Vec<(String, bool)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn free_trend_permissions_follow_the_owner_decision() {
-    let (router, _admin, editor, viewer, pool, _hub, auth) =
-        router_with_role_tokens_pool_hub_and_auth().await;
+    let (router, _admin, editor, viewer, pool, auth) =
+        router_with_role_tokens_pool_and_auth().await;
     let (_tags, ids) = seed_tags(&pool, 2).await;
     UsersService::new(Db::Sqlite(pool.clone()))
         .create_user("viewer2", "password123", "閲覧者 2", Role::Viewer)
@@ -343,8 +343,8 @@ async fn free_trend_permissions_follow_the_owner_decision() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validation_errors_are_422_and_a_session_still_needs_the_csrf_header() {
-    let (router, _admin, _editor, viewer, pool, _hub, _auth) =
-        router_with_role_tokens_pool_hub_and_auth().await;
+    let (router, _admin, _editor, viewer, pool, _auth) =
+        router_with_role_tokens_pool_and_auth().await;
     let (_tags, ids) = seed_tags(&pool, 1).await;
     let who = Who::Session(&viewer);
     let (status, err) = send(
@@ -402,8 +402,8 @@ async fn validation_errors_are_422_and_a_session_still_needs_the_csrf_header() {
 /// false、editor は変えられる（応答の `createdBy` は当時の名前のまま）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recreated_account_with_the_same_name_cannot_change_the_old_free_trend() {
-    let (router, _admin, editor, _viewer, pool, _hub, auth) =
-        router_with_role_tokens_pool_hub_and_auth().await;
+    let (router, _admin, editor, _viewer, pool, auth) =
+        router_with_role_tokens_pool_and_auth().await;
     let (_tags, ids) = seed_tags(&pool, 1).await;
     let users = UsersService::new(Db::Sqlite(pool.clone()));
     let old = users
@@ -466,8 +466,8 @@ async fn a_recreated_account_with_the_same_name_cannot_change_the_old_free_trend
 /// 自分が作った物でも editor でも書けない（作成・変更・削除は 403 で `denied`、`canEdit` は false）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_session_without_a_stamp_cannot_write_free_trends() {
-    let (router, _admin, editor, _viewer, pool, _hub, _auth) =
-        crate::rest::tests::router_with_role_tokens_pool_hub_and_auth_validated(false).await;
+    let (router, _admin, editor, _viewer, pool, _auth) =
+        crate::rest::tests::router_with_role_tokens_pool_and_auth_validated(false).await;
     let (_tags, ids) = seed_tags(&pool, 1).await;
     // editor 本人の ID で作った物（stamp があれば作った人として書ける）。
     let editor_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'editor'")
