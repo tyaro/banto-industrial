@@ -1574,7 +1574,7 @@ ChronoGazer は記録計の単体商品として残す。banto-scada はトレ�
 ```text
 banto-hub（現在値 / catalog）
       |
-      v  Hub 経由購読ドライバ（ChronoGazer #383 段階1 と共有）
+      v  Hub 経由購読ドライバ（ChronoGazer #383 段階1 と共有。ChronoGazer 側は 2026-12-05 に消えた）
    recorder（記録経路）
       |
       v
@@ -1629,7 +1629,7 @@ Historical Trend を成立させる。
    recorder」が正確な言い方になる
 4. **記録対象タグの所有者は SCADA Project。** server core は配布された Project の trend group を読んで購読する。
    Editor から recorder へ selected-tags を同期する仕組みは作らない（§13.2）
-5. **キーの整合。** Hub 経由ドライバは Hub の `external_name` でタグを引く（`core/src/hub.rs`）ので、
+5. **キーの整合。** Hub 経由ドライバは Hub の `external_name` でタグを引く（`core/src/hub.rs`。**2026-12-05: ChronoGazer の側は #1324 段 5 で消えた。`banto-tagclient` は残る**）ので、
    tstore の `tag_key` もこれに揃え、SCADA Binding（§9）と同じ語彙で履歴を引けるようにする。§9.6 の決定どおり
    履歴のキーも名前とする
 

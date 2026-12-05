@@ -2,6 +2,19 @@
 
 banto-industrial のリリースノート。日付は JST。バージョンは [SemVer](https://semver.org/lang/ja/) 準拠（`publish = false` のワークスペースで、タグはリポジトリ状態の目印）。
 
+## 未リリース
+
+ChronoGazer の Hub 経由の専用のつなぎを消しました（#1324 段 5）。**v0.3.0-alpha.6 で配布済みの機能の削除で、互換はありません**（オーナー決定 2026-12-05）。Hub の値は、Hub の OPC UA サーバー（`opc.tcp://127.0.0.1:4840/`。既定で無効なので Hub の設定で有効にする）から OPC UA のドライバで読みます。手順は ChronoGazer の README の「OPC UA でつなぐ」と「alpha.6 から上げるとき」。
+
+**alpha.6 から上げるときの注意（Hub 経由のつなぎを使っていた環境）:**
+
+1. **新しい版を最初に起動する前に**、Hub と ChronoGazer を止め、ChronoGazer の設定 DB を**履歴の保存先と組にして**退避してください（alpha.6 へ戻すため）。起動のときに自動で書く `<DB>.before-0028-<UTC>.bak` は DB だけで、履歴は含みません（Hub 経由の接続の行か `hub.record` が残っている DB のときだけ書き、書けなければ起動を止めます）。
+2. **Hub 側のキーを棚卸ししてください**。alpha.6 の ChronoGazer のために Hub で発行された API キーは、ChronoGazer 側で切断しても Hub に残ります。更新の前に、管理者が接続先と使ったキーの ID を控え、OPC UA へ移った後に、**不要と確かめたキーだけ**を Hub の管理画面で失効してください。共有のキー・手で採用したキーは自動では失効しません。名前だけでキーを突き合わせないでください。
+
+- ChronoGazer の画面から Hub 経由のつなぎを消しました（#1407）。「設定 > Hub接続」、記録のタグの「Hub から追加」、ペンの選択の Hub のカタログがなくなり、ペンは登録済みのタグ（`tagId`）だけで指します。
+- ChronoGazer の Rust から Hub 経由のつなぎを消しました（#1408）。REST の `/api/hub*` と `POST /api/tags/from-hub`、Tauri の Hub のコマンド、MCP と表示グループの `hubTag`・`hubTagGroup`、Hub の API キーの保存（`secrets\hub-keys\`。サービスと elev も作りません）がなくなります。ChronoGazer は `banto-hub-bootstrap`・`banto-tagclient`・`banto-hub-tls-trust`・`banto-secret-store` に依存しなくなりました（crate は Hub・Sink・temp-scada などが使うので残します）。
+- 接続の種別 `hub` を消しました（#1410）。banto-tags の migration `0028` が `idx_plc_connections_single_hub` と外部名のトリガを落とし、残っている `hub` の接続を配下のタグ・収集グループ・秘密ごと消します（Hub と ChronoGazer の DB の両方で走ります。Hub は `hub` を不明な種別として断ります）。ChronoGazer は 0028 の前に、そのタグを指す表示グループのペン・自由トレンドのペン・記録項目の設定を消し、migration `0110` が設定の `hub.record`・`hub.installation_id` を消します。**記録済みの履歴ファイルは消しません**（その系列は画面から辿れなくなります。タグ ID は再利用されません）。`banto-collect` の `HubSource` などは消え、Hub の取り込み口 `push` が使う `ExternalSource` は残ります。
+
 ## v0.3.0-alpha.6 — 2026-12-05（アルファ）
 
 alpha.4 の次の配布物です。タグ `v0.3.0-alpha.5`（`66fa1303`）は配布物（インストーラ）を作らない参照用のタグで、版の表記は alpha.4 のままでした。この版は alpha.5 の節と、下の alpha.6 の節の変更をすべて含みます。**この版から ChronoGazer のインストーラ（`ChronoGazer_0.3.0-alpha.6_x64-setup.exe`）も配布物に入ります。** DB マイグレーションは Hub の 0113（書込み監査の作り直し）が加わります。この版全体の実機確認は済んでいません（Windows の配布版での受け入れ、別ウィンドウの見張り、OPC UA の記録は未確認）。**alpha.4 から上げるときの注意:** 上げる前に Hub と ChronoGazer を止め、**Hub の DB と記録（`profiles/<id>/data`）、ChronoGazer の DB と履歴の保存先を、それぞれ組にして退避してください**。alpha.5 の節のとおり banto v8 で DB が作り直しになり、alpha.4 の DB は起動時に断られます（移行はありません）。Hub の記録を置いたまま新しい DB で収集を始めると、同じ鍵の履歴へ追記が続くので、新しい版は空の置き場と新しい履歴の保存先で始めてください。設定は入れ直し、Hub は止めたまま `banto-hub create-admin` で最初の管理者を作ってから起動します。ChronoGazer の OPC UA の記録（#1324 段 4）を試すときは、README の「OPC UA でつなぐ」のとおり、まず同じ PC の Hub の OPC UA（`opc.tcp://127.0.0.1:4840/`）から読んでください（平文・匿名のため、LAN へは出さない）。**配布物の検査和は Hub と ChronoGazer で別の一覧です**: `SHA256SUMS-hub.txt`（Hub の 6 点）と `SHA256SUMS-chronogazer.txt`（ChronoGazer のインストーラと 3 つの exe）で、それぞれのファイルを照合してください。

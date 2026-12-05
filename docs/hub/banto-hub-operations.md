@@ -674,9 +674,9 @@ SCADA の端末ごとに、**購読用**と**書込み用**の 2 本の API キ�
 
 ### Banto アプリからの自動発行（ローカル管理中・同一 PC、2026-09-17 / #332、2026-10-04 grant 化）
 
-chronogazer は、**Hub がローカル管理モード（ロック
+chronogazer は alpha.6 まで、**Hub がローカル管理モード（ロック
 ダウン前）のあいだに限り**、設定画面の「Hub接続」から自分用の API キーを
-自動発行します。運用者がキーをコピー＆ペーストする必要はありません。
+自動発行していました（2026-12-05 の #1324 段 5 で ChronoGazer のこの口は消えました。同じ仕組みは temp-scada などが使います。**alpha.6 で発行されたキーは Hub に残るので、更新の前に管理者が接続先とキー ID を控え、不要と確かめたものだけを失効してください**。手順は [ChronoGazer の README](../../apps/chronogazer/README.md) の「alpha.6 から上げるとき」）。運用者がキーをコピー＆ペーストする必要はありません。
 v0.2.0-alpha.28（banto v3.0.0）から grant 方式になり、「status → grant →
 その bearer で `POST /api/api-keys` → `POST /api/auth/logout`」の 4 手順です
 （それまではローカル管理中の `POST /api/api-keys` に認証が要りませんでした）。
