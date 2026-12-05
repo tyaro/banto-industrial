@@ -108,15 +108,7 @@ const G = {
 		{
 			name: 'chronogazer-core',
 			dir: 'apps/chronogazer/core',
-			deps: [
-				'banto-hub-bootstrap',
-				'banto-instance-lock',
-				'banto-safe-root',
-				'banto-secret-store',
-				'banto-service-control',
-				'banto-tagclient',
-				'banto-tags'
-			]
+			deps: ['banto-instance-lock', 'banto-safe-root', 'banto-service-control', 'banto-tags']
 		},
 		{
 			name: 'chronogazer-elev',
@@ -126,7 +118,7 @@ const G = {
 		{
 			name: 'chronogazer',
 			dir: 'apps/chronogazer/src-tauri',
-			deps: ['banto-hub-bootstrap', 'banto-safe-root', 'banto-service-control', 'chronogazer-core']
+			deps: ['banto-safe-root', 'banto-service-control', 'chronogazer-core']
 		},
 		{
 			name: 'banto-hub-core',
@@ -426,7 +418,7 @@ const TABLE = [
 		}
 	],
 	[
-		'banto-secret-store だけ（chronogazer と、R2b-1b から banto-hub-core（`src/secrets.rs`）とその逆依存に届く。windows-latest で DPAPI の封印のテストが走る）',
+		'banto-secret-store だけ（R2b-1b から banto-hub-core（`src/secrets.rs`）とその逆依存に届く。windows-latest で DPAPI の封印のテストが走る）',
 		['crates/banto-secret-store/src/acl.rs', 'crates/banto-secret-store/Cargo.toml'],
 		{
 			...NONE,
@@ -436,15 +428,11 @@ const TABLE = [
 				'-p banto-hub-host',
 				'-p banto-hub-shell',
 				'-p banto-hub-sink',
-				'-p banto-secret-store',
-				'-p chronogazer',
-				'-p chronogazer-core',
-				'-p chronogazer-elev'
+				'-p banto-secret-store'
 			].join(' '),
 			run_rust_db_source: true,
 			run_linux_clippy: true,
-			run_e2e_hub: true,
-			run_e2e_chronogazer: true
+			run_e2e_hub: true
 		}
 	],
 	[
@@ -525,15 +513,11 @@ const TABLE = [
 				'-p banto-hub-shell',
 				'-p banto-hub-sink',
 				'-p banto-secret-store',
-				'-p banto-tagclient',
-				'-p chronogazer',
-				'-p chronogazer-core',
-				'-p chronogazer-elev'
+				'-p banto-tagclient'
 			].join(' '),
 			run_rust_db_source: true,
 			run_linux_clippy: true,
-			run_e2e_hub: true,
-			run_e2e_chronogazer: true
+			run_e2e_hub: true
 		}
 	],
 	[
@@ -646,15 +630,11 @@ const TABLE = [
 				'-p banto-hub-shell',
 				'-p banto-hub-sink',
 				'-p banto-secret-store',
-				'-p banto-tagclient',
-				'-p chronogazer',
-				'-p chronogazer-core',
-				'-p chronogazer-elev'
+				'-p banto-tagclient'
 			].join(' '),
 			run_rust_db_source: true,
 			run_linux_clippy: true,
-			run_e2e_hub: true,
-			run_e2e_chronogazer: true
+			run_e2e_hub: true
 		}
 	],
 	[
@@ -1026,8 +1006,8 @@ test('実グラフ: 主な crate の逆依存が期待のパッケージを含�
 			'banto-hub-core',
 			'banto-hub-sink'
 		],
-		// R2b-1b から banto-hub-core（`src/secrets.rs`）も使う。
-		'banto-secret-store': ['chronogazer-core', 'chronogazer', 'banto-hub-core'],
+		// R2b-1b から banto-hub-core（`src/secrets.rs`）が使う。chronogazer は #1324 段 5 で外れた。
+		'banto-secret-store': ['banto-hub-core', 'banto-hub-host', 'banto-hub-shell'],
 		// R2a-3a: db_source（hub-core）が使い、host・shell が hub-core を経由する。sink は
 		// R2a-3b から DB ブリッジが直接使う（hub-core は dev-dependency）。
 		'banto-db-source': ['banto-hub-core', 'banto-hub-host', 'banto-hub-shell', 'banto-hub-sink'],
