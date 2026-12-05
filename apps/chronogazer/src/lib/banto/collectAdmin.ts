@@ -2,7 +2,7 @@
  * Client for the 収集ランタイムの口（#383 段階2b / R1-C。口は C-1〜C-3a =
  * #406/#407/#408 で入っており、**この層は新しい API を足さない**）。
  *
- * `hubAdmin.ts` / `auditLogAdmin.ts` / `tagRegistryAdmin.ts` と同じ Tauri/REST
+ * `auditLogAdmin.ts` / `tagRegistryAdmin.ts` と同じ Tauri/REST
  * 分岐: Tauri webview は `invoke()`（`collect_*` コマンド、
  * `apps/chronogazer/src-tauri/src/lib.rs`）、組み込みサーバー配下の LAN
  * ブラウザは `fetch()`（`/api/collect*`、`apps/chronogazer/core/src/rest.rs`）。
@@ -27,11 +27,8 @@
  * この 2 つを画面へ運ぶのが [`collectOperationDisplay`] で、`reason` を
  * **操作の結果としてだけ**出す。
  *
- * ポーリング・上限まわりの純関数（[`runWithLimit`] ほか）は `hubAdmin.ts` の
- * ものを**そのまま再利用**する（#332/#383 段階1 のレビューで作り込んだもので、
- * 「打ち切ったあとに遅れて解決した応答を採用しない」という**同じ判断**を 2 つ
- * 書き写すと片方だけ直す事故が起きる）。ここでは収集の画面が要る分だけ
- * 再エクスポートして、画面側の import 元を 1 つに保つ。
+ * ポーリング・上限まわりの純関数（[`runWithLimit`] ほか）は `pollLimits.ts` のもの。
+ * 収集の画面が要る分だけ再エクスポートして、画面側の import 元を 1 つに保つ。
  */
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -46,7 +43,6 @@ import {
 	type SnapshotListMessages,
 	type SnapshotListResource
 } from '@banto/admin-core';
-import type { AppPath } from '../navigation';
 import { CSRF_HEADER, getBantoMode } from './setup';
 import {
 	isPollGenerationCurrent,
@@ -54,7 +50,7 @@ import {
 	nextPollFailureCount,
 	runWithLimit,
 	type RunWithLimitOutcome
-} from './hubAdmin';
+} from './pollLimits';
 
 export {
 	isPollGenerationCurrent,
@@ -106,10 +102,7 @@ export type ExclusionUnit = 'connection' | 'group' | 'tag';
  *   `invalidSettings` / `settingsVersionTooNew`（R2b-3a-3 から接続の設定は
  *   ドライバが判定する。`invalidPort` / `invalidUnitId` は無くなった）/
  *   `invalidPeriod` / `connectionExcluded` /
- *   `groupExcluded`、#383 段階3 P3 の Hub 経由の接続の `hubSourceUnavailable`
- *   （Hub を持たない実行形態）/ `hubNotConfigured`（Hub に未接続）/
- *   `hubTagNotFound`（Hub のタグ一覧に無い）/ `hubTagTypeChanged`（データ型が
- *   変わった））。
+ *   `groupExcluded`）。
  * - `message`: 人間向けの文言。タグは保存時の拒否理由（#418）と同じ書き出しで、
  *   理由の部分はドライバの文言（R2b-3a-3 から計画はドライバでアドレスを読む）。
  *
@@ -431,7 +424,7 @@ const ERROR_KINDS = new Set([
 	'other'
 ]);
 
-/** Same type guard as hubAdmin.ts / auditLogAdmin.ts. */
+/** Same type guard as auditLogAdmin.ts. */
 function isErrorBody(value: unknown): value is ErrorBody {
 	if (typeof value !== 'object' || value === null) return false;
 	const kind = (value as { kind?: unknown }).kind;
@@ -455,7 +448,7 @@ async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Pr
 
 const NETWORK_ERROR_MESSAGE = 'サーバーに接続できません';
 
-/** Same token lookup as hubAdmin.ts / auditLogAdmin.ts. */
+/** Same token lookup as auditLogAdmin.ts. */
 function currentToken(): string | null {
 	const auth = getAuthProvider() as { getToken?: () => string | null };
 	return auth.getToken ? auth.getToken() : null;
@@ -483,7 +476,7 @@ async function errorFromResponse(response: Response): Promise<ProviderError> {
 }
 
 /**
- * `signal` の効き方は `hubAdmin.ts` と同じ非対称: REST は実際にソケットを
+ * `signal` の効き方は非対称: REST は実際にソケットを
  * 畳み、Tauri の `invoke` には中断の口が無いので呼び出し側の「打ち切り済み」
  * フラグ（[`runWithLimit`]）でしか守れない。
  */
@@ -702,8 +695,7 @@ const ACTION_COMMAND: Record<CollectAction, string> = {
 /**
  * 収集の開始・停止・再起動（**`editor` 以上**）。
  *
- * **打ち切ってもアプリ側の処理は止まらない**（`hubAdmin.ts` の
- * [`runWithLimit`] と同じ性質）。戻り値の `pending` も「打ち切ったが依頼は
+ * **打ち切ってもアプリ側の処理は止まらない**（[`runWithLimit`] の性質）。戻り値の `pending` も「打ち切ったが依頼は
  * 入っている」であって失敗ではない - 言い分けは [`collectOperationDisplay`]。
  */
 export async function runCollectAction(
@@ -754,10 +746,6 @@ export function collectStateDetail(state: CollectorStateView): string {
 		case 'noTargets':
 			// #414 段階2: 全部が設定の不正で外れた場合は、登録・有効化ではなく
 			// 「直す」が次の一手（一覧は `collectExclusionsHeadline` の下に出る）。
-			if (state.exclusions.length > 0 && !exclusionsNeedSettingFix(state.exclusions)) {
-				// Hub に未接続・Hub を持たない実行形態など、「記録」ページでは直らない理由だけ。
-				return '有効なタグがすべて収集できない設定で外れたため、収集するものがありません（失敗ではありません）。下の「除外あり」の案内に従ってから「収集を開始」を押してください。';
-			}
 			return state.exclusions.length > 0
 				? '有効なタグがすべて設定の不正で外れたため、収集するものがありません（失敗ではありません）。下の「除外あり」の一覧の設定を「記録」ページで直してから「収集を開始」を押してください。'
 				: '有効なタグが1件もないため、収集するものがありません（失敗ではありません）。「記録」ページでタグを登録・有効化してから「収集を再起動」を押してください。';
@@ -808,58 +796,19 @@ export interface CollectExclusionsNote {
 	summary: string;
 	/**
 	 * 「記録」リンクの直後に続ける文。**設定の不正を直す必要がある**ときだけ
-	 * （Hub に未接続・Hub を持たない実行形態のように、「記録」ページでは直らない理由
-	 * だけが原因のときは `null` で、画面はリンクも出さない）。
+	 * （親の除外に続く連鎖の理由だけのときは `null` で、画面はリンクも出さない）。
 	 */
 	fix: string | null;
-	/** Hub 経由の除外の理由ごとの追加の案内（出現した理由だけ。理由の並びは固定）。 */
-	guides: ExclusionGuide[];
 }
-
-/** Hub 経由の除外理由の案内 1 件。`link` があれば画面は文の後ろにリンクを付ける。 */
-export interface ExclusionGuide {
-	reason: HubExclusionReason;
-	text: string;
-	link: { label: string; path: AppPath } | null;
-}
-
-export type HubExclusionReason =
-	'hubNotConfigured' | 'hubSourceUnavailable' | 'hubTagNotFound' | 'hubTagTypeChanged';
-
-/** 案内の並び（原因に近い順）と文言。reason の綴りは Rust の `ExclusionReason::code`。 */
-const HUB_EXCLUSION_GUIDES: readonly ExclusionGuide[] = [
-	{
-		reason: 'hubNotConfigured',
-		text: 'Hub 経由の接続は、Hub に接続されていないため外れています。Hub に接続してから「収集を再起動」してください:',
-		link: { label: '設定 > Hub接続', path: '/settings/hub' }
-	},
-	{
-		reason: 'hubSourceUnavailable',
-		text: 'この実行形態では Hub 経由の接続から収集できません。Hub 経由のタグはデスクトップアプリで収集してください。',
-		link: null
-	},
-	{
-		reason: 'hubTagNotFound',
-		text: 'Hub にタグが見つからないため外れたタグがあります（Hub で削除・改名されたか、使っているキーでは見えません）。まず Hub 側でタグの名前と、使っているキーで見えるかを確認してください。Hub で改名されたなら、記録で該当のタグを編集してアドレス（外部名）を新しい名前に直し、「収集を再起動」してください（削除せず編集すれば、ID・しきい値・表示・履歴が保たれます）。キーで見えないだけなら Hub 側のキー設定を確認してください:',
-		link: { label: '記録', path: '/tags' }
-	},
-	{
-		reason: 'hubTagTypeChanged',
-		text: 'Hub 側でデータ型が変わったため外れたタグがあります。「記録」ページで該当のタグを編集してデータ型を Hub に合わせ、「収集を再起動」してください（削除せず編集すれば、ID・しきい値・表示・履歴が保たれます）:',
-		link: { label: '記録', path: '/tags' }
-	}
-];
 
 /** 「記録」ページでは直らない（環境の）理由。これと連鎖（配下の除外）だけなら「「記録」ページで直して」は案内しない。 */
 const NON_TAG_FIX_REASONS: ReadonlySet<string> = new Set([
-	'hubNotConfigured',
-	'hubSourceUnavailable',
 	// 親（接続・グループ）が外れたことによる連鎖。原因は親の理由の側にある。
 	'connectionExcluded',
 	'groupExcluded'
 ]);
 
-/** 除外のうち、「記録」ページで直すべきもの（設定の不正・Hub のタグの食い違い）が 1 件でもあるか。 */
+/** 除外のうち、「記録」ページで直すべきもの（設定の不正）が 1 件でもあるか。 */
 export function exclusionsNeedSettingFix(exclusions: readonly ExclusionView[]): boolean {
 	return exclusions.some((exclusion) => !NON_TAG_FIX_REASONS.has(exclusion.reason));
 }
@@ -867,9 +816,7 @@ export function exclusionsNeedSettingFix(exclusions: readonly ExclusionView[]): 
 export function collectExclusionsNote(state: CollectorStateView): CollectExclusionsNote | null {
 	const exclusions = collectExclusions(state);
 	if (exclusions.length === 0) return null;
-	const reasons = new Set(exclusions.map((exclusion) => exclusion.reason));
 	const needsSettingFix = exclusionsNeedSettingFix(exclusions);
-	const guides = HUB_EXCLUSION_GUIDES.filter((guide) => reasons.has(guide.reason));
 	// 設定の不正がなく、環境の理由だけなら「不正」とは言わない。
 	const lead = needsSettingFix
 		? '次の設定は不正なため、収集の開始時に外しました。'
@@ -878,14 +825,12 @@ export function collectExclusionsNote(state: CollectorStateView): CollectExclusi
 		case 'running':
 			return {
 				summary: `${lead}残りは収集しています（外したタグの値は記録されず、履歴は空欄になります）。`,
-				fix: needsSettingFix ? 'で直してから「収集を再起動」を押してください。' : null,
-				guides
+				fix: needsSettingFix ? 'で直してから「収集を再起動」を押してください。' : null
 			};
 		case 'noTargets':
 			return {
 				summary: `${lead}収集対象が残らなかったため、現在は収集していません（値は記録されていません）。`,
-				fix: needsSettingFix ? 'で直してから「収集を開始」を押してください。' : null,
-				guides
+				fix: needsSettingFix ? 'で直してから「収集を開始」を押してください。' : null
 			};
 		default:
 			return null;
@@ -896,7 +841,7 @@ export function collectExclusionsNote(state: CollectorStateView): CollectExclusi
 export function exclusionUnitLabel(unit: ExclusionUnit): string {
 	switch (unit) {
 		case 'connection':
-			// PLC 直結も Hub 経由も同じ単位（`/tags` の「接続」節）。
+			// `/tags` の「接続」節と同じ単位。
 			return '接続';
 		case 'group':
 			return '収集グループ';
@@ -943,17 +888,15 @@ export function collectActionLabel(action: CollectAction): string {
 /**
  * 画面→アプリの**明示操作**（開始・停止・再起動）1 回に許す上限（ms）。
  *
- * `hubAdmin.ts` の `HUB_UI_TIMEOUT_MS` と同じ趣旨（上限が無いと、応答しない
- * アプリに当たったとき `busy` が降りず画面が操作不能になる）で、**値の根拠は
- * こちらの backend に合わせて別に置く**:
+ * 上限が無いと、応答しないアプリに当たったとき `busy` が降りず画面が
+ * 操作不能になる。値の根拠は backend に合わせる:
  *
  * - `chronogazer_core::collect` の `COLLECT_ENQUEUE_TIMEOUT` = 5 秒
  *   （キューへの投入）と `COLLECT_OPERATION_TIMEOUT` = 30 秒（投入後の完了
  *   待ち）で、**正当に遅い最長は 5 + 30 = 35 秒**。それを超えたら backend 自身が
  *   エラーか `pending` で必ず戻る。
  * - つまり 60 秒まで何も返らないのは「遅い」ではなく「**アプリが応答して
- *   いない**」。Hub の 90 秒をそのまま使わないのは、待っている相手（ローカル
- *   I/O だけ。PLC への接続は別タスク）が違うため。
+ *   いない**」。待っている相手はローカル I/O だけ（PLC への接続は別タスク）。
  *
  * **打ち切りは失敗ではない**（[`collectOperationDisplay`] の `timedOut`）。
  */
@@ -962,7 +905,6 @@ export const COLLECT_UI_TIMEOUT_MS = 60000;
 /**
  * 読み取り 1 回（状態・接続ごとの状態・イベント一覧）に許す上限（ms）。
  *
- * `hubAdmin.ts` の `SUBSCRIPTION_POLL_TIMEOUT_MS` と同じ理由で必要:
  * **これが無いと連続失敗を数える仕組みも、ポーリングのループごと止まる**
  * （`invoke` にも `fetch` にも上限が無く、TCP は繋がるが応答が返らない相手
  * では `catch` に入らない）。
@@ -976,8 +918,7 @@ export const COLLECT_UI_TIMEOUT_MS = 60000;
 export const COLLECT_READ_TIMEOUT_MS = 4000;
 
 /**
- * 読み取りが「恒久的に失敗している」と見なす連続失敗回数（成功で 0 に戻る。
- * `hubAdmin.ts` の `SUBSCRIPTION_POLL_FAILURE_LIMIT` と同じ 2 で、理由も同じ）。
+ * 読み取りが「恒久的に失敗している」と見なす連続失敗回数（成功で 0 に戻る）。
  *
  * **1 回では切り替えない**（スリープ復帰直後の取りこぼしで表示を揺らさない）。
  * 増やしすぎると、サーバープロセスが落ちたあとも古い状態を出し続ける時間が
@@ -1021,10 +962,7 @@ export function collectStaleNote(subject: CollectPollSubject, lastPolledAt: numb
 /**
  * epoch ミリ秒の表示（純関数）。
  *
- * 表示は閲覧している端末のロケール・タイムゾーンに任せる（`hubAdmin.ts` の
- * `hubTimeLabel` と同じ判断。この画面にも揃えるべき独自の時刻書式は無い）。
- * 別モジュールの Hub 用の関数を収集の画面から呼ぶより、同じ 2 行をここに
- * 置くほうが依存が素直（判断ではなく書式なので、食い違っても害が無い）。
+ * 表示は閲覧している端末のロケール・タイムゾーンに任せる（この画面にも揃えるべき独自の時刻書式は無い）。
  */
 export function collectTimeLabel(epochMs: number): string {
 	const at = new Date(epochMs);
@@ -1058,7 +996,7 @@ export function connectionStatusLabel(status: ConnectionStatusView): string {
 		case 'connected':
 			return '接続中';
 		case 'reconnecting':
-			// 0 = 回数を数えない接続（Hub 経由: 購読が自分で張り直す。
+			// 0 = 回数を数えない接続（外部の取り込み: 購読が自分で張り直す。
 			// `banto_collect::EXTERNAL_RECONNECT_ATTEMPT`）。
 			return status.attempt > 0 ? `再接続中（${status.attempt}回目）` : '再接続中';
 		case 'stopped':
@@ -1291,7 +1229,7 @@ export function eventsView(state: {
  *
  * `errorText` を呼び出し側から受け取るのは、`errorMessage()`（`ProviderError`
  * の文言化）を通した結果をそのまま出しつつ、この関数を純粋に保つため
- * （`hubAdmin.ts` の `reconfirmStatusFailureNotice` と同じ作法）。
+ * 。
  *
  * **`ok` のときだけ理由が出る**: [`CollectOutcome::status`] は内部型なので、
  * 失敗した状態のまま停止・再起動したときに `startFailed` の `reason` が
@@ -1358,7 +1296,7 @@ export function collectOperationDisplay(
 const eventKindLabels: Record<string, string> = {
 	collection_started: '収集開始',
 	collection_stopped: '収集停止',
-	// 種別の綴り（`plc_*`）は変えない。Hub 経由の接続にも同じ種別が出る
+	// 種別の綴り（`plc_*`）は変えない。外部の取り込みの接続にも同じ種別が出る
 	// （`banto-collect` の `external` のモジュール doc）ので、表示は「PLC」を付けない。
 	plc_connected: '接続',
 	plc_disconnected: '切断',

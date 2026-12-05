@@ -53,7 +53,6 @@ describe('SETTINGS_CATEGORIES', () => {
 			'connectivity',
 			'data',
 			'security',
-			'hub',
 			'collect',
 			'mode'
 		]);

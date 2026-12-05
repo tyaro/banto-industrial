@@ -1,7 +1,6 @@
 /**
  * `GET /api/drivers` の模擬（設計 docs/demo-pages-design.md §3.3）。ChronoGazer の接続の作成
- * フォームが出すドライバ（SLMP・Modbus/TCP）を返す。Hub 経由の接続（`protocol: 'hub'`）はドライバの
- * 一覧には出ない（「Hub から追加」が暗黙に作る）。欄・必須・既定値は `banto-driver-slmp`・
+ * フォームが出すドライバ（SLMP・Modbus/TCP）を返す。欄・必須・既定値は `banto-driver-slmp`・
  * `banto-driver-modbus` の `settings_schema` と同じ。アドレスは見た目だけで、どこにもつながない。
  */
 import type { DriverInfo, DriverSettingField } from '#lib/banto/tagRegistryAdmin.js';
