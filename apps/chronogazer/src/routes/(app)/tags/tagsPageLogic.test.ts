@@ -38,11 +38,9 @@ import {
 	type DeleteGuardToken,
 	type ListLoadState,
 	type ListSectionView,
-	type CreateFormGate,
-	hubConnectionInput,
-	hubConnectionSavedMessage
+	type CreateFormGate
 } from './tagsPageLogic';
-import type { PlcConnection, Tag } from '#lib/banto/tagRegistryAdmin.js';
+import type { Tag } from '#lib/banto/tagRegistryAdmin.js';
 
 // --- A: isSaveStillCurrent / runGuardedSave --------------------------------
 
@@ -632,48 +630,8 @@ describe('tagFormValues -> buildTagInput', () => {
 		);
 	});
 
-	it('#383 P5: Hub 経由のタグはフォームにスケーリングの値が残っていても null で送る', () => {
-		const values = {
-			...tagFormValues('tagCreate', SAMPLE_TAG),
-			tagCreateRawLo: 0,
-			tagCreateRawHi: 4095,
-			tagCreateEngLo: 0,
-			tagCreateEngHi: 100
-		};
-		const plc = buildTagInput('tagCreate', values);
-		expect([plc.rawLo, plc.rawHi, plc.engLo, plc.engHi]).toEqual([0, 4095, 0, 100]);
-		const hub = buildTagInput('tagCreate', values, undefined, 'none');
-		expect([hub.rawLo, hub.rawHi, hub.engLo, hub.engHi]).toEqual([null, null, null, null]);
-		// ほかの項目は変わらない。
-		expect(hub.address).toBe(plc.address);
-		expect(hub.decimals).toBe(plc.decimals);
-	});
-
-	it('#383 P5 レビュー: Hub タグの編集は編集前のスケーリング（恒等レンジ）を保つ', () => {
-		const identity = { rawLo: 0, rawHi: 100, engLo: 0, engHi: 100 };
-		const values = {
-			...tagFormValues('tagEdit', SAMPLE_TAG),
-			tagEditName: '改名後',
-			tagEditUnit: '%'
-		};
-		const hub = buildTagInput('tagEdit', values, 5, identity);
-		expect([hub.rawLo, hub.rawHi, hub.engLo, hub.engHi]).toEqual([0, 100, 0, 100]);
-		expect(hub.name).toBe('改名後');
-		expect(hub.unit).toBe('%');
-		expect(hub.expectedRevision).toBe(5);
-		// 編集前に無かった（null）なら null のまま。
-		const none = buildTagInput('tagEdit', values, 5, {
-			rawLo: null,
-			rawHi: null,
-			engLo: null,
-			engHi: null
-		});
-		expect([none.rawLo, none.rawHi, none.engLo, none.engHi]).toEqual([null, null, null, null]);
-	});
-
-	it('#383 P5 レビュー: PLC タグは従来どおりフォームの値を送る', () => {
+	it('スケーリングはフォームの値を送る', () => {
 		const values = { ...tagFormValues('tagEdit', SAMPLE_TAG), tagEditRawHi: 4095 };
-		expect(buildTagInput('tagEdit', values, 1, 'form').rawHi).toBe(4095);
 		expect(buildTagInput('tagEdit', values, 1).rawHi).toBe(4095);
 	});
 
@@ -761,70 +719,33 @@ describe('isRevisionConflict', () => {
 	});
 });
 
-// --- #383 段階3 P4: Hub 接続の「有効」（2026-10-11 オーナー決定） -----------------
-
-describe('hubConnectionInput / hubConnectionSavedMessage', () => {
-	const hub: PlcConnection = {
-		id: 7,
-		name: 'Hub',
-		protocol: 'hub',
-		enabled: true,
-		settings: {},
-		simulation: false
-	};
-
-	it('「有効」だけを変え、今の設定を保って送る', () => {
-		expect(hubConnectionInput(hub, false)).toEqual({
-			name: 'Hub',
-			protocol: 'hub',
-			enabled: false,
-			settings: {},
-			simulation: false
-		});
-		expect(hubConnectionInput({ ...hub, enabled: false }, true).enabled).toBe(true);
-	});
-
-	it('切り替えたときだけ、購読と収集への影響を言う', () => {
-		expect(hubConnectionSavedMessage({ enabled: true }, { enabled: true })).toBe('更新しました');
-		const off = hubConnectionSavedMessage({ enabled: true }, { enabled: false });
-		expect(off).toContain('無効にしました');
-		expect(off).toContain('購読しません');
-		expect(off).toContain('収集を再起動');
-		const on = hubConnectionSavedMessage({ enabled: false }, { enabled: true });
-		expect(on).toContain('有効にしました');
-		expect(on).toContain('購読を再開');
-	});
-});
-
 // --- #383 段階3 P5: 接続の選択肢・データ型の選択肢 -----------------------------------
 
 describe('connectionOptionLabel', () => {
-	it('PLC 直結は protocol を括弧で添え、Hub 経由は生の protocol 名（hub）を出さない', () => {
+	it('protocol を括弧で添える', () => {
 		expect(connectionOptionLabel({ name: 'ライン1', protocol: 'modbus-tcp' })).toBe(
 			'ライン1（modbus-tcp）'
 		);
 		expect(connectionOptionLabel({ name: 'ライン2', protocol: 'slmp' })).toBe('ライン2（slmp）');
-		const hub = connectionOptionLabel({ name: 'Hub', protocol: 'hub' });
-		expect(hub).toBe('Hub（Hub 経由）');
-		expect(hub).not.toContain('（hub）');
 	});
 });
 
 describe('tagDataTypeOptions', () => {
-	const labelOf = (hub: boolean, value: string) =>
-		tagDataTypeOptions(hub).find((o) => o.value === value)?.label;
-
-	it('値の並びは Hub 用でも PLC 用でも同じ（9 種）', () => {
-		const values = (hub: boolean) => tagDataTypeOptions(hub).map((o) => o.value);
-		expect(values(false)).toEqual(['bit', 'i16', 'u16', 'i32', 'u32', 'f32', 'i64', 'u64', 'f64']);
-		expect(values(true)).toEqual(values(false));
-	});
-
-	it('PLC 直結の 64bit は「Modbusのみ」、Hub 経由では言わない', () => {
+	it('値は 9 種で、64bit は「Modbusのみ」と添える', () => {
+		const options = tagDataTypeOptions();
+		expect(options.map((o) => o.value)).toEqual([
+			'bit',
+			'i16',
+			'u16',
+			'i32',
+			'u32',
+			'f32',
+			'i64',
+			'u64',
+			'f64'
+		]);
 		for (const type of ['i64', 'u64', 'f64']) {
-			expect(labelOf(false, type), type).toContain('Modbusのみ');
-			expect(labelOf(true, type), type).not.toContain('Modbus');
+			expect(options.find((o) => o.value === type)?.label, type).toContain('Modbusのみ');
 		}
-		expect(labelOf(true, 'f64')).toBe('64bit実数（倍精度）');
 	});
 });

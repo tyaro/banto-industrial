@@ -64,13 +64,7 @@
  *    タグ」の一覧は無くなった。下記「E」）。
  */
 
-import type {
-	PlcConnection,
-	PlcConnectionInput,
-	Tag,
-	TagDataType,
-	TagInput
-} from '#lib/banto/tagRegistryAdmin.js';
+import type { Tag, TagDataType, TagInput } from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholdsInput, ThresholdFields } from '#lib/banto/tagThresholdsAdmin.js';
 
 export interface FieldError {
@@ -202,13 +196,13 @@ export async function runGuardedDelete(
 // **着順は発行順と一致しない**ので、後から着いた古いスナップショットが
 // 新しい一覧を上書きする（ユーザーは「更新しました」の直後に更新前の一覧を
 // 見る）。#387 で潰した「飛行中の応答が新しい状態を巻き戻す」と同型で、
-// `HubSection.svelte` 側の `isPollGenerationCurrent` に対応するものが
+// ポーリング側の `isPollGenerationCurrent`（`pollLimits.ts`）に対応するものが
 // こちらには無かった。
 //
 // 直し方は同じ: **一覧ごとに世代番号**を持ち、再取得の開始時に控えて、
 // 応答を適用するときに現在の世代と照合する。
 
-/** 再取得の応答を今も適用してよいか（世代照合、純関数）。`isPollGenerationCurrent`（`hubAdmin.ts`）のリスト版。 */
+/** 再取得の応答を今も適用してよいか（世代照合、純関数）。`isPollGenerationCurrent`（`pollLimits.ts`）のリスト版。 */
 export function isListLoadCurrent(startedAtGeneration: number, current: number): boolean {
 	return startedAtGeneration === current;
 }
@@ -332,11 +326,8 @@ export function joinFieldErrorMessages(fieldErrors: readonly FieldError[]): stri
 // になる。さらに作成フォームの分岐が「先にPLC接続を1件以上作成してください」
 // という**誤った指示**まで出し、利用者を重複登録へ誘導していた。
 //
-// 同じアプリのHub側は既にこの規律を持っている（`hubAdmin.ts`の
-// `HubView.tags: HubTag[] | null`で「この往復では読めていない」と「読めた
-// 結果0件」を別物にし、`HubSection.svelte`が表示に反映する）。ここでは
-// その書き方を「記録」ページに持ち込み、判断だけを純関数に出して総当たりで
-// テストする（チェックリスト§5「エラーを『空』に潰さない」「判断は純関数に
+// 「この往復では読めていない」と「読めた結果0件」を別物にして画面に反映する。
+// 判断だけを純関数に出して総当たりでテストする（チェックリスト§5「エラーを『空』に潰さない」「判断は純関数に
 // 出して状態の総当たりを表でテストする」）。
 
 /**
@@ -420,20 +411,14 @@ export function connectionModeLabel(simulation: boolean): string {
 	return simulation ? SIMULATION_CONNECTION_LABEL : REAL_CONNECTION_LABEL;
 }
 
-/** 接続の選択肢（収集グループの「接続」）の表示（純関数）。Hub 経由は生の protocol 名（`hub`）を出さない。 */
+/** 接続の選択肢（収集グループの「接続」）の表示（純関数）。 */
 export function connectionOptionLabel(connection: { name: string; protocol: string }): string {
-	return connection.protocol === 'hub'
-		? `${connection.name}（Hub 経由）`
-		: `${connection.name}（${connection.protocol}）`;
+	return `${connection.name}（${connection.protocol}）`;
 }
 
-/**
- * タグのデータ型の選択肢（純関数）。64bit は PLC 直結では Modbus のみ（SLMP は
- * 扱えない）だが、Hub 経由のタグは Hub が工学値の数値として送るので型の制約は
- * 無い（`REGISTRABLE_DATA_TYPES`）。Hub 用に「Modbusのみ」を出すと不正確。
- */
-export function tagDataTypeOptions(hub: boolean): { value: TagDataType; label: string }[] {
-	const modbusOnly = hub ? '' : '、Modbusのみ';
+/** タグのデータ型の選択肢（純関数）。64bit は Modbus のみ（SLMP は扱えない）。 */
+export function tagDataTypeOptions(): { value: TagDataType; label: string }[] {
+	const modbusOnly = '、Modbusのみ';
 	return [
 		{ value: 'bit', label: 'ビット' },
 		{ value: 'i16', label: '16bit（符号あり）' },
@@ -470,37 +455,6 @@ export function connectionSavedMessage(
 	return after.simulation
 		? '更新しました。シミュレーションに切り替えました（値はデータファイルに記録されません）。収集中の場合は「収集を再起動」で反映されます'
 		: '更新しました。実機に切り替えました。収集中の場合は「収集を再起動」で反映されます';
-}
-
-// --- #383 段階3 P4: Hub 接続の有効・無効（2026-10-11 オーナー決定） -------------
-//
-// Hub 接続（`protocol: 'hub'`）の行は読み取り専用の欄に「有効」だけを出す。保存は
-// PLC 接続と同じ更新（`PUT /api/plc-connections/{id}`・`plc_connections_update`、全項目
-// 置換）なので、変えない設定は今の行の `settings` をそのまま送る。
-
-/** Hub 接続の「有効」だけを変える更新の入力（純関数）。 */
-export function hubConnectionInput(conn: PlcConnection, enabled: boolean): PlcConnectionInput {
-	return {
-		name: conn.name,
-		protocol: 'hub',
-		enabled,
-		settings: conn.settings,
-		simulation: conn.simulation
-	};
-}
-
-/**
- * Hub 接続の保存に成功したときのトースト（純関数）。無効にすると、その接続の Hub の
- * タグは**購読も収集もしない**（購読はすぐ張り直し、収集は「収集を再起動」から）。
- */
-export function hubConnectionSavedMessage(
-	before: { enabled: boolean },
-	after: { enabled: boolean }
-): string {
-	if (before.enabled === after.enabled) return '更新しました';
-	return after.enabled
-		? 'Hub 接続を有効にしました。登録済みの Hub のタグの購読を再開します。収集中の場合は「収集を再起動」で記録が始まります'
-		: 'Hub 接続を無効にしました。この接続の Hub のタグは購読しません。収集中の場合は「収集を再起動」で収集からも外れます';
 }
 
 /**
@@ -558,49 +512,15 @@ function numOrNull(v: unknown): number | null {
 }
 
 /**
- * スケーリング 4 項目の出どころ:
- * - `'form'`（既定）: フォームの欄の値（PLC 直結のタグ）。
- * - `'none'`: 常に `null`（Hub 経由のタグの**作成**。PLC 用のグループを選んで入力した
- *   後に Hub 用へ選び直しても、見えない欄の値を送らない）。
- * - `{ rawLo, rawHi, engLo, engHi }`: その値をそのまま送る（Hub 経由のタグの**編集**。
- *   画面に欄が無いので、編集前のタグが持っていた値を保つ。API で入れた恒等レンジ
- *   rawLo=engLo=0・rawHi=engHi=100 は合法で、消すと計器・バーのレンジが未設定になる）。
- */
-export type TagScalingSource =
-	| 'form'
-	| 'none'
-	| {
-			rawLo: number | null;
-			rawHi: number | null;
-			engLo: number | null;
-			engHi: number | null;
-	  };
-
-function scalingValue(
-	scaling: TagScalingSource,
-	values: Record<string, unknown>,
-	prefix: string,
-	field: 'rawLo' | 'rawHi' | 'engLo' | 'engHi'
-): number | null {
-	if (scaling === 'none') return null;
-	if (scaling === 'form') {
-		return numOrNull(values[`${prefix}${field.charAt(0).toUpperCase()}${field.slice(1)}`]);
-	}
-	return numOrNull(scaling[field]);
-}
-
-/**
  * フォームの値から送信用の `TagInput` を作る。`expectedRevision` を渡すと
  * 更新用（楽観ロック）、渡さないと作成用（版を持たない）。しきい値は載せない
  * （#532。載せるとサーバーが断る）。
  *
- * `scaling` はスケーリング 4 項目の出どころ（`TagScalingSource`）。
  */
 export function buildTagInput(
 	prefix: string,
 	values: Record<string, unknown>,
-	expectedRevision?: number,
-	scaling: TagScalingSource = 'form'
+	expectedRevision?: number
 ): TagInput {
 	const rawUnit = values[`${prefix}Unit`];
 	const unit = typeof rawUnit === 'string' ? rawUnit.trim() : '';
@@ -611,10 +531,10 @@ export function buildTagInput(
 		collectionGroupId: typeof collectionGroupId === 'number' ? collectionGroupId : 0,
 		address: String(values[`${prefix}Address`] ?? ''),
 		dataType: (values[`${prefix}DataType`] as TagDataType) ?? 'i16',
-		rawLo: scalingValue(scaling, values, prefix, 'rawLo'),
-		rawHi: scalingValue(scaling, values, prefix, 'rawHi'),
-		engLo: scalingValue(scaling, values, prefix, 'engLo'),
-		engHi: scalingValue(scaling, values, prefix, 'engHi'),
+		rawLo: numOrNull(values[`${prefix}RawLo`]),
+		rawHi: numOrNull(values[`${prefix}RawHi`]),
+		engLo: numOrNull(values[`${prefix}EngLo`]),
+		engHi: numOrNull(values[`${prefix}EngHi`]),
 		unit: unit === '' ? null : unit,
 		decimals: typeof decimals === 'number' ? decimals : 0,
 		enabled: Boolean(values[`${prefix}Enabled`])

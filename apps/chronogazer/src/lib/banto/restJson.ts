@@ -1,6 +1,6 @@
 /**
  * 設定の REST（`/api/settings/*`・`/api/host`）を呼ぶ小さな fetch の助け（#392 B2-2）。
- * `hubAdmin.ts` の `httpJson` と同じ形: CSRF のヘッダー（`X-Banto-Client`）と、
+ * CSRF のヘッダー（`X-Banto-Client`）と、
  * 保存しているトークンがあれば `Authorization: Bearer`。失敗は Banto の `ErrorBody`
  * （`{ kind, message }`）を `ProviderError` にし、読めない本文は `"<status> <text>"`、
  * 届かないときは「サーバーに接続できません」。`serverAdmin.ts`・`authAdmin.ts`・
@@ -22,7 +22,7 @@ const ERROR_KINDS = new Set([
 	'other'
 ]);
 
-/** Banto の `ErrorBody` の形か（`hubAdmin.ts` などと同じ判定）。 */
+/** Banto の `ErrorBody` の形か（他の `*Admin.ts` と同じ判定）。 */
 export function isErrorBody(value: unknown): value is ErrorBody {
 	if (typeof value !== 'object' || value === null) return false;
 	const kind = (value as { kind?: unknown }).kind;

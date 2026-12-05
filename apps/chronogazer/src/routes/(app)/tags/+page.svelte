@@ -9,7 +9,7 @@
 	 *   「収集グループを追加」。枠は `@banto/ui` の `ThreePaneLayout`（狭幅では左右が
 	 *   ドロワー。狭幅の判定はビューポート = `mobileNavStore.isNarrow`、HUB と同じ）。
 	 * - 中央 = `@banto/ui` の `Tabs`。「記録項目」（ツリーの選択で絞った一覧と
-	 *   「記録項目を追加」「Hub から追加」）と「設定」（接続先・収集グループの
+	 *   「記録項目を追加」）と「設定」（接続先・収集グループの
 	 *   編集と削除。接続先かグループを選んでいて、かつ編集者以上のときだけ）。
 	 * - 右 = 記録項目の詳細（編集・しきい値・削除）か、作成フォーム（記録項目・
 	 *   接続先・収集グループ）のどれか 1 つ。作成フォームを右に出すのは、中央の
@@ -22,17 +22,7 @@
 	 *   行を変える、右ペインを閉じる、戻る・別ページへ移るときに確かめる。
 	 * 以前は接続 / 収集グループ / タグの 3 セクションを縦に並べていた（タブ部品が
 	 * 無かったため）。`@banto/ui` に `ThreePaneLayout`・`Tabs` が入ったので置き換えた。
-	 * 削除は `window.confirm`（users 画面と同じ出し方）。中央モーダルは「Hub から
-	 * 追加」（`HubImportDialog.svelte`）だけ。
-	 *
-	 * **Hub 経由の接続（#383 段階3 P4）**: Hub 接続（`protocol: 'hub'`）は
-	 * 作成フォームでは作らず、「Hub から追加」がサーバー側で暗黙に作る。一覧では
-	 * 読み取り専用（ホスト・ポートを持たない。接続先と API キーは「設定 > Hub接続」）
-	 * で、「設定」タブには「有効」の切り替えと削除だけを出す（配下にグループがあれば削除は
-	 * サーバーが断る）。「有効」は PLC 接続と同じ更新・同じ未保存の確認で、無効にすると
-	 * その接続の Hub のタグは購読も収集もしない（2026-10-11 オーナー決定）。接続の行に
-	 * 版（楽観ロック）は無い - PLC 接続の編集と同じ。Hub 経由のタグの編集フォームはスケーリングの欄を出さない（Hub は
-	 * 工学値を送る。サーバーも断る）。
+	 * 削除は `window.confirm`（users 画面と同じ出し方）。
 	 *
 	 * viewer は閲覧のみ（`canWriteResources` = editor 以上の判定、
 	 * `#lib/permissions.ts` 既存）: 追加のボタン・「設定」タブ・右ペイン（行を
@@ -147,7 +137,6 @@
 		switchDriverState,
 		validateDriverValues
 	} from '#lib/banto/driverSettingsForm.js';
-	import HubImportDialog from './HubImportDialog.svelte';
 	import {
 		getTagThresholds,
 		updateTagThresholds,
@@ -175,8 +164,6 @@
 		connectionOptionLabel,
 		tagDataTypeOptions,
 		connectionSavedMessage,
-		hubConnectionInput,
-		hubConnectionSavedMessage,
 		configExclusionsView,
 		coverageReloadStarted,
 		coverageReloadSettled,
@@ -247,17 +234,15 @@
 	let drivers = $state<DriverInfo[] | null>(null);
 	let driversError: string | null = $state(null);
 	const protocolOptions = $derived(
-		(drivers ?? [])
-			.filter((driver) => driver.id !== 'hub')
-			.map((driver) => ({ value: driver.id, label: driver.displayName }))
+		(drivers ?? []).map((driver) => ({ value: driver.id, label: driver.displayName }))
 	);
 	const driverFor = (protocol: string): DriverInfo | undefined =>
-		(drivers ?? []).find((driver) => driver.id === protocol && driver.id !== 'hub');
+		(drivers ?? []).find((driver) => driver.id === protocol);
 
 	async function reloadDrivers(): Promise<void> {
 		try {
 			const catalog = await listDrivers();
-			drivers = catalog.filter((driver) => driver.id !== 'hub');
+			drivers = catalog;
 			driversError = null;
 			if (!createConnectionStore.isDirty) {
 				createConnectionStore = createFormStore(connectionSchema(PLC_CREATE));
@@ -354,8 +339,7 @@
 	}
 
 	// `null` は「まだ読めていない」。`[]`（読めた結果0件）とは**別物**として
-	// 扱う（#394レビュー P1-3。同じアプリのHub側 `HubView.tags` と同じ規律で、
-	// 判断は `tagsPageLogic.ts` の純関数に出してある）。
+	// 扱う（#394レビュー P1-3。判断は `tagsPageLogic.ts` の純関数に出してある）。
 	let connections: PlcConnection[] | null = $state(null);
 	let connectionsError: string | null = $state(null);
 	let connectionsLoading = $state(false);
@@ -490,21 +474,12 @@
 		editDriverState = driverStateFromSettings(driver?.settingsSchema.fields ?? [], conn.settings);
 		editDriverId = driver ? conn.protocol : '';
 		editDriverErrors = {};
-		editHubConnectionStore = createFormStore(hubConnectionSchema(HUB_EDIT), {
-			[`${HUB_EDIT}Enabled`]: conn.enabled
-		});
 	}
 
 	$effect(() => {
 		const protocol = String(editConnectionStore.values[`${PLC_EDIT}Protocol`] ?? '');
 		const driver = driverFor(protocol);
-		if (
-			!selectedConnection ||
-			selectedConnection.protocol === 'hub' ||
-			!driver ||
-			protocol === editDriverId
-		)
-			return;
+		if (!selectedConnection || !driver || protocol === editDriverId) return;
 		const previous = driverFor(editDriverId);
 		editDriverState =
 			!previous && protocol === selectedConnection.protocol
@@ -516,82 +491,6 @@
 		editDriverId = protocol;
 		editDriverErrors = {};
 	});
-
-	/** #383 段階3 P4: 選んだ接続が Hub 接続か（編集フォームの代わりに読み取り専用の欄を出す）。 */
-	const selectedConnectionIsHub = $derived.by(() => selectedConnection?.protocol === 'hub');
-
-	// --- #383 段階3 P4: Hub 接続の「有効」（2026-10-11 オーナー決定） ---------------
-
-	const HUB_EDIT = 'hubEdit';
-
-	function hubConnectionSchema(prefix: string): FormSchema {
-		return {
-			fields: [
-				{
-					name: `${prefix}Enabled`,
-					label: '有効（無効にすると、この接続の Hub のタグは購読も収集もしません）',
-					type: 'checkbox',
-					default: true
-				}
-			]
-		};
-	}
-
-	const HUB_CONNECTION_WIRE_FIELDS = schemaWireFields(
-		HUB_EDIT,
-		hubConnectionSchema(HUB_EDIT).fields
-	);
-
-	let editHubConnectionStore = $state(
-		untrack(() => createFormStore(hubConnectionSchema(HUB_EDIT)))
-	);
-
-	/** Hub 接続の「有効」の保存（`saveConnection` と同じ取り違え対策）。 */
-	async function saveHubConnection(): Promise<void> {
-		if (!selectedConnection || savingConnection || deletingConnection) return;
-		const pending: SaveGuardToken<typeof editHubConnectionStore> = {
-			id: selectedConnection.id,
-			store: editHubConnectionStore
-		};
-		const before = selectedConnection;
-		savingConnection = true;
-		try {
-			const outcome = await runGuardedSave(
-				pending,
-				updatePlcConnection(
-					selectedConnection.id,
-					hubConnectionInput(
-						selectedConnection,
-						Boolean(editHubConnectionStore.values[`${HUB_EDIT}Enabled`])
-					)
-				),
-				() => ({ id: selectedConnection?.id, store: editHubConnectionStore })
-			);
-			switch (outcome.kind) {
-				case 'applied':
-					toastStore.push('success', hubConnectionSavedMessage(before, outcome.entity));
-					editHubConnectionStore.markClean();
-					selectedConnection = outcome.entity;
-					await reloadConnections();
-					break;
-				case 'stale-success':
-					await reloadConnections();
-					break;
-				case 'error':
-					applyServerErrors(
-						HUB_EDIT,
-						HUB_CONNECTION_WIRE_FIELDS,
-						outcome.err,
-						editHubConnectionStore
-					);
-					break;
-				case 'stale-error':
-					break;
-			}
-		} finally {
-			savingConnection = false;
-		}
-	}
 
 	/**
 	 * #394 レビュー（追補2）: `deletingConnection`が真の間も編集フォーム
@@ -940,21 +839,13 @@
 
 	const groupOptions = $derived(groupRows.map((g) => ({ value: g.id, label: g.name })));
 
-	/**
-	 * `hub` = Hub 経由のタグ（#383 段階3 P4）。アドレスは Hub のタグ名（外部名）で、
-	 * **スケーリングの欄を出さない**（Hub は工学値を送るので、ここで換算すると二重に
-	 * なる。サーバーの `banto-tags` も断る）。作成では `buildTagInput` が
-	 * スケーリングを `null` で送り、編集では編集前のタグの値をそのまま送る。
-	 */
-	function tagSchema(prefix: string, hub = false): FormSchema {
-		const scalingFields: FormSchema['fields'] = hub
-			? []
-			: [
-					{ name: `${prefix}RawLo`, label: 'スケーリング: 生値 下限', type: 'number' },
-					{ name: `${prefix}RawHi`, label: 'スケーリング: 生値 上限', type: 'number' },
-					{ name: `${prefix}EngLo`, label: 'スケーリング: 工学値 下限', type: 'number' },
-					{ name: `${prefix}EngHi`, label: 'スケーリング: 工学値 上限', type: 'number' }
-				];
+	function tagSchema(prefix: string): FormSchema {
+		const scalingFields: FormSchema['fields'] = [
+			{ name: `${prefix}RawLo`, label: 'スケーリング: 生値 下限', type: 'number' },
+			{ name: `${prefix}RawHi`, label: 'スケーリング: 生値 上限', type: 'number' },
+			{ name: `${prefix}EngLo`, label: 'スケーリング: 工学値 下限', type: 'number' },
+			{ name: `${prefix}EngHi`, label: 'スケーリング: 工学値 上限', type: 'number' }
+		];
 		return {
 			fields: [
 				{ name: `${prefix}Name`, label: '名前', type: 'text', required: true, min: 1, max: 100 },
@@ -967,10 +858,10 @@
 				},
 				{
 					name: `${prefix}Address`,
-					label: hub ? 'Hub のタグ名（外部名）' : 'デバイスアドレス',
+					label: 'デバイスアドレス',
 					type: 'text',
 					required: true,
-					placeholder: hub ? '接続名.グループ名.タグ名' : 'D3000 / 40001 など'
+					placeholder: 'D3000 / 40001 など'
 				},
 				{
 					name: `${prefix}DataType`,
@@ -978,7 +869,7 @@
 					type: 'select',
 					required: true,
 					default: 'i16',
-					options: tagDataTypeOptions(hub)
+					options: tagDataTypeOptions()
 				},
 				...scalingFields,
 				{ name: `${prefix}Unit`, label: '単位', type: 'text' },
@@ -1034,20 +925,10 @@
 	let createTagStore = $state(untrack(() => createFormStore(tagSchema(TAG_CREATE))));
 	let creatingTag = $state(false);
 
-	/**
-	 * 作成フォームで選んでいる収集グループが Hub 接続の下か。そうなら編集と同じ
-	 * Hub 用の欄（外部名・スケーリング無し）に切り替える。
-	 */
-	const createTagIsHub = $derived(
-		isHubGroup(Number(createTagStore.values[`${TAG_CREATE}CollectionGroupId`]))
-	);
-
 	async function handleCreateTag(values: Record<string, unknown>): Promise<void> {
 		creatingTag = true;
 		try {
-			await createTag(
-				buildTagInput(TAG_CREATE, values, undefined, createTagIsHub ? 'none' : 'form')
-			);
+			await createTag(buildTagInput(TAG_CREATE, values));
 			toastStore.push('success', '作成しました');
 			createTagStore = createFormStore(tagSchema(TAG_CREATE));
 			// #1179 PR4b: 保存に成功したら右ペインを閉じ、一覧を読み直す。
@@ -1097,13 +978,6 @@
 	let savingTag = $state(false);
 	let deletingTag = $state(false);
 
-	/** #383 段階3 P4: 収集グループが Hub 接続の下にあるか。 */
-	function isHubGroup(groupId: number): boolean {
-		const group = groupRows.find((g) => g.id === groupId);
-		if (!group) return false;
-		return connectionRows.find((c) => c.id === group.plcConnectionId)?.protocol === 'hub';
-	}
-
 	/**
 	 * 同じ行を選んだとき、最新の版で作り直すか。タグの版が違う（版の衝突の後に一覧を
 	 * 読み直した）か、しきい値の保存が版の衝突で断られたあとのときだけ。
@@ -1116,9 +990,6 @@
 		if (current === null || current.id !== clicked.id) return false;
 		return thresholdsConflicted || current.revision !== clicked.revision;
 	}
-
-	/** 編集中のタグが Hub 経由か（スケーリングの欄を出さない）。選んだ時点で決める。 */
-	let selectedTagIsHub = $state(false);
 
 	/**
 	 * 一覧の行を選ぶと、右ペインに記録項目の詳細を出す。#391 レビュー A / #394
@@ -1135,20 +1006,8 @@
 		if (!confirmDiscardRightPane()) return;
 		selectedTag = tag;
 		openRightPane('tag');
-		selectedTagIsHub = isHubGroup(tag.collectionGroupId);
-		editTagStore = createFormStore(
-			tagSchema(TAG_EDIT, selectedTagIsHub),
-			tagFormValues(TAG_EDIT, tag)
-		);
+		editTagStore = createFormStore(tagSchema(TAG_EDIT), tagFormValues(TAG_EDIT, tag));
 		void loadThresholds(tag.id);
-	}
-
-	// --- #383 段階3 P4: Hub から追加 -------------------------------------------
-
-	let hubDialogOpen = $state(false);
-
-	async function afterHubRegistration(): Promise<void> {
-		await Promise.all([reloadConnections(), reloadGroups(), reloadTags()]);
 	}
 
 	// --- #532: 記録計の側のしきい値（タグとは別の保存） -------------------------
@@ -1264,20 +1123,7 @@
 				pending,
 				updateTag(
 					selectedTag.id,
-					buildTagInput(
-						TAG_EDIT,
-						editTagStore.values,
-						selectedTag.revision,
-						// Hub タグは画面に欄が無いので、編集前のタグが持つスケーリングをそのまま送る。
-						selectedTagIsHub
-							? {
-									rawLo: selectedTag.rawLo,
-									rawHi: selectedTag.rawHi,
-									engLo: selectedTag.engLo,
-									engHi: selectedTag.engHi
-								}
-							: 'form'
-					)
+					buildTagInput(TAG_EDIT, editTagStore.values, selectedTag.revision)
 				),
 				() => ({ id: selectedTag?.id, store: editTagStore })
 			);
@@ -1410,9 +1256,7 @@
 	function settingsDirty(): boolean {
 		if (activeTab !== 'settings') return false;
 		if (target.type === 'connection' && selectedConnection !== null) {
-			return selectedConnectionIsHub
-				? editHubConnectionStore.isDirty
-				: editConnectionStore.isDirty || Object.values(editDriverState.touched).some(Boolean);
+			return editConnectionStore.isDirty || Object.values(editDriverState.touched).some(Boolean);
 		}
 		if (target.type === 'group' && selectedGroup !== null) return editGroupStore.isDirty;
 		return false;
@@ -1458,7 +1302,7 @@
 		closeRightPane();
 	}
 
-	/** 「接続先を追加」（PLC 直結。Hub 経由の接続は「Hub から追加」が作る）。 */
+	/** 「接続先を追加」。 */
 	function openCreateConnection(): void {
 		if (!canWrite || rightPane === 'createConnection') return;
 		if (!confirmDiscardRightPane()) return;
@@ -1506,7 +1350,7 @@
 		if (!canWrite || group === null || rightPane === 'createTag') return;
 		if (!confirmDiscardRightPane()) return;
 		closeRightPane();
-		createTagStore = createFormStore(tagSchema(TAG_CREATE, isHubGroup(group.id)), {
+		createTagStore = createFormStore(tagSchema(TAG_CREATE), {
 			[`${TAG_CREATE}CollectionGroupId`]: group.id
 		});
 		openRightPane('createTag');
@@ -1934,14 +1778,8 @@
 			<div class="detail-pane-body">
 				{#if rightPane === 'tag' && selectedTag && canWrite}
 					<UnsavedChangesNotice pending={editTagStore.isDirty} label={UNSAVED_NOTICE} />
-					{#if selectedTagIsHub}
-						<p class="note">
-							Hub 経由のタグです。アドレスは Hub
-							のタグ名（外部名）で、スケーリングは設定できません（Hub は工学値を送ります）。
-						</p>
-					{/if}
 					<BantoForm
-						schema={tagSchema(TAG_EDIT, selectedTagIsHub)}
+						schema={tagSchema(TAG_EDIT)}
 						store={editTagStore}
 						onSubmit={saveTag}
 						submitting={savingTag || deletingTag}
@@ -1984,14 +1822,8 @@
 					</div>
 				{:else if rightPane === 'createTag' && canWrite}
 					<UnsavedChangesNotice pending={createTagStore.isDirty} label={UNSAVED_NOTICE} />
-					{#if createTagIsHub}
-						<p class="note">
-							Hub 経由のグループです。アドレスは Hub
-							のタグ名（外部名）で、スケーリングは設定できません（Hub は工学値を送ります）。
-						</p>
-					{/if}
 					<BantoForm
-						schema={tagSchema(TAG_CREATE, createTagIsHub)}
+						schema={tagSchema(TAG_CREATE)}
 						store={createTagStore}
 						onSubmit={handleCreateTag}
 						submitting={creatingTag}
@@ -2012,10 +1844,7 @@
 					{:else if protocolOptions.length === 0}
 						<p class="load-error" role="alert">利用できるドライバがありません。</p>
 					{:else}
-						<p class="note">
-							PLC に直接つなぐ接続先です。Hub 経由の接続先は「記録項目」の「Hub
-							から追加」で作られます。
-						</p>
+						<p class="note">PLC に直接つなぐ接続先です。</p>
 						<UnsavedChangesNotice
 							pending={createConnectionStore.isDirty ||
 								Object.values(createDriverState.touched).some(Boolean)}
@@ -2052,10 +1881,7 @@
 						**読めて0件**のときだけ。読めていないときにこれを出すと、
 						既にある接続を重複登録させてしまう。 -->
 					{#if groupCreateGate === 'needs-prerequisite'}
-						<p class="note">
-							先に接続先を1件以上作成してください（Hub 経由の接続先は「記録項目」の「Hub
-							から追加」で作られます）。
-						</p>
+						<p class="note">先に接続先を1件以上作成してください。</p>
 					{:else if groupCreateGate === 'dependency-loading'}
 						<p class="note">接続先の一覧を読み込んでいます…</p>
 					{:else if groupCreateGate === 'dependency-failed'}
@@ -2198,14 +2024,6 @@
 											{#if registrationGroup}
 												<button type="button" onclick={openCreateTag}>記録項目を追加</button>
 											{/if}
-											<!-- #383 段階3 P4: Hub のカタログから登録する。 -->
-											<button
-												type="button"
-												class="secondary"
-												onclick={() => (hubDialogOpen = true)}
-											>
-												Hub から追加
-											</button>
 										{/if}
 									</div>
 									{#if canWrite && !registrationGroup}
@@ -2272,90 +2090,60 @@
 							{:else}
 								<div class="settings-pane" data-testid="record-settings">
 									{#if target.type === 'connection' && selectedConnection && canWrite}
-										{#if selectedConnectionIsHub}
-											<!-- #383 段階3 P4: Hub 接続は読み取り専用（ホスト・ポートを持たない）。 -->
-											<h3>{selectedConnection.name}（Hub 経由の接続先）</h3>
-											<p class="note">
-												Hub から受信するタグの入れ物です。接続先と API キーは「設定 &gt;
-												Hub接続」（管理者）で設定します。記録項目は「記録項目」の「Hub
-												から追加」で登録します。配下に収集グループがある間は削除できません。
-											</p>
-											<UnsavedChangesNotice
-												pending={editHubConnectionStore.isDirty}
-												label={UNSAVED_NOTICE}
-											/>
-											<BantoForm
-												schema={hubConnectionSchema(HUB_EDIT)}
-												store={editHubConnectionStore}
-												onSubmit={saveHubConnection}
-												submitting={savingConnection || deletingConnection}
-												submitLabel="保存"
-											>
-												<button
+										<h3>{selectedConnection.name} を編集</h3>
+										<!-- #413: 一覧の「動作」列の代わり（レジストリの値）。 -->
+										<p class="note" data-testid="record-connection-mode">
+											動作: {connectionModeLabel(selectedConnection.simulation)}
+										</p>
+										{#if driversError}
+											<!-- ドライバの欄はドライバ一覧が読めてから出る（保存済みの値は残る）。 -->
+											<p class="load-error" role="alert">
+												ドライバ一覧を読み込めませんでした（{driversError}）。<button
 													type="button"
-													class="danger"
-													onclick={handleDeleteConnection}
-													disabled={savingConnection || deletingConnection}
+													onclick={() => void reloadDrivers()}
 												>
-													削除
+													再試行
 												</button>
-											</BantoForm>
-										{:else}
-											<h3>{selectedConnection.name} を編集</h3>
-											<!-- #413: 一覧の「動作」列の代わり（レジストリの値）。 -->
-											<p class="note" data-testid="record-connection-mode">
-												動作: {connectionModeLabel(selectedConnection.simulation)}
 											</p>
-											{#if driversError}
-												<!-- ドライバの欄はドライバ一覧が読めてから出る（保存済みの値は残る）。 -->
-												<p class="load-error" role="alert">
-													ドライバ一覧を読み込めませんでした（{driversError}）。<button
-														type="button"
-														onclick={() => void reloadDrivers()}
-													>
-														再試行
-													</button>
-												</p>
-											{/if}
-											<UnsavedChangesNotice
-												pending={editConnectionStore.isDirty ||
-													Object.values(editDriverState.touched).some(Boolean)}
-												label={UNSAVED_NOTICE}
-											/>
-											<BantoForm
-												schema={connectionSchema(PLC_EDIT)}
-												store={editConnectionStore}
-												onSubmit={saveConnection}
-												submitting={savingConnection || deletingConnection}
-												submitLabel="保存"
-											>
-												{#if driverFor(String(editConnectionStore.values[`${PLC_EDIT}Protocol`] ?? ''))}
-													{@const driver = driverFor(
-														String(editConnectionStore.values[`${PLC_EDIT}Protocol`] ?? '')
-													)!}
-													<DriverSettingsForm
-														schema={driver.settingsSchema.fields}
-														bind:value={editDriverState}
-														errors={editDriverErrors}
-														readOnly={savingConnection || deletingConnection}
-														idPrefix="plc-edit-driver"
-													/>
-													{#if driverNotice(driver.id)}
-														<p class="note" role="note" data-testid="driver-notice">
-															{driverNotice(driver.id)}
-														</p>
-													{/if}
-												{/if}
-												<button
-													type="button"
-													class="danger"
-													onclick={handleDeleteConnection}
-													disabled={savingConnection || deletingConnection}
-												>
-													削除
-												</button>
-											</BantoForm>
 										{/if}
+										<UnsavedChangesNotice
+											pending={editConnectionStore.isDirty ||
+												Object.values(editDriverState.touched).some(Boolean)}
+											label={UNSAVED_NOTICE}
+										/>
+										<BantoForm
+											schema={connectionSchema(PLC_EDIT)}
+											store={editConnectionStore}
+											onSubmit={saveConnection}
+											submitting={savingConnection || deletingConnection}
+											submitLabel="保存"
+										>
+											{#if driverFor(String(editConnectionStore.values[`${PLC_EDIT}Protocol`] ?? ''))}
+												{@const driver = driverFor(
+													String(editConnectionStore.values[`${PLC_EDIT}Protocol`] ?? '')
+												)!}
+												<DriverSettingsForm
+													schema={driver.settingsSchema.fields}
+													bind:value={editDriverState}
+													errors={editDriverErrors}
+													readOnly={savingConnection || deletingConnection}
+													idPrefix="plc-edit-driver"
+												/>
+												{#if driverNotice(driver.id)}
+													<p class="note" role="note" data-testid="driver-notice">
+														{driverNotice(driver.id)}
+													</p>
+												{/if}
+											{/if}
+											<button
+												type="button"
+												class="danger"
+												onclick={handleDeleteConnection}
+												disabled={savingConnection || deletingConnection}
+											>
+												削除
+											</button>
+										</BantoForm>
 									{:else if target.type === 'group' && selectedGroup && canWrite}
 										<h3>{selectedGroup.name} を編集</h3>
 										<UnsavedChangesNotice pending={editGroupStore.isDirty} label={UNSAVED_NOTICE} />
@@ -2386,16 +2174,6 @@
 			</div>
 		</ThreePaneLayout>
 	</div>
-
-	{#if canWrite}
-		<HubImportDialog
-			open={hubDialogOpen}
-			connections={connectionRows}
-			groups={groupRows}
-			onclose={() => (hubDialogOpen = false)}
-			onregistered={() => void afterHubRegistration()}
-		/>
-	{/if}
 </div>
 
 <style>

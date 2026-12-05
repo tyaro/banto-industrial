@@ -6,8 +6,7 @@
 	 * 検索と打ち切り・上限）は `penTagPicker.ts` の純関数（unit test あり）で、
 	 * このコンポーネントは表示と操作だけを持つ。
 	 *
-	 * - 出どころは 2 つ: ChronoGazer の Hub 以外の接続先の記録項目と、Hub の
-	 *   カタログ（未登録のタグは保存で記録項目に登録される）。詳細は `penTagPicker.ts`。
+	 * - 選べるのは、ChronoGazer に登録済みの記録項目だけ。詳細は `penTagPicker.ts`。
 	 * - **タグをツリーに常時展開しない**。左上の木は「接続先 → 収集グループ」までで、
 	 *   描くのは選んだ収集グループのタグか、検索の結果（200 件まで）だけ。
 	 * - 2 つのモード。`add` = ペンを足す（チェックで複数選べる。追加後もこの画面に留まり、
@@ -26,16 +25,13 @@
 		addableSelection,
 		buildPickerCatalog,
 		hiddenRowsMessage,
-		hubNoteOf,
 		limitRows,
 		rowMark,
 		rowState,
 		searchRows,
-		type PickerHubCatalog,
 		type PickerNodeData,
 		type PickerRow
 	} from './penTagPicker.js';
-	import { hubStatusLabel } from '#lib/banto/hubAdmin.js';
 	import type { ValuesMap } from '#lib/monitor/valuesPoller.svelte.js';
 	import { valueCell, type ValueTarget } from '#lib/monitor/valueColumn.js';
 
@@ -47,9 +43,6 @@
 		connections: readonly PlcConnection[];
 		collectionGroups: readonly CollectionGroup[];
 		tags: readonly Tag[];
-		hub: PickerHubCatalog | null;
-		hubLoading: boolean;
-		hubError: string | null;
 		/** いま下書きのペンが使っているキー（置き換えのときは本人のペンを除く）。 */
 		used: ReadonlySet<string>;
 		/** あと何本足せるか（`add` のみ）。 */
@@ -73,9 +66,6 @@
 		connections,
 		collectionGroups,
 		tags,
-		hub,
-		hubLoading,
-		hubError,
 		used,
 		remaining,
 		max,
@@ -89,19 +79,14 @@
 
 	const tagsById = $derived(new Map(tags.map((tag) => [tag.id, tag])));
 
-	/** 行の値の引き当て先。登録済み = `tag`、未登録の Hub のタグ = `hub`（値は取りに行かない）。 */
+	/** 行の値の引き当て先。 */
 	function targetOf(row: PickerRow): ValueTarget {
-		if (row.pick?.kind === 'tag') return { kind: 'tag', tagId: row.pick.tagId };
-		if (row.pick?.kind === 'hub') return { kind: 'hub' };
-		return { kind: 'none' };
+		return { kind: 'tag', tagId: row.tagId };
 	}
 
 	type NodeData = PickerNodeData;
 
-	const hubNote = $derived(hubNoteOf(hub, hubLoading, hubError, hubStatusLabel));
-	const catalog = $derived(
-		buildPickerCatalog({ connections, collectionGroups, tags, hub, hubNote })
-	);
+	const catalog = $derived(buildPickerCatalog({ connections, collectionGroups, tags }));
 
 	/** id → data（選択の通知は id で来るので引き直す。3 階層なので再帰）。 */
 	const dataById = $derived.by((): Map<string, NodeData> => {
@@ -201,13 +186,9 @@
 </script>
 
 {#snippet nodeLabel(node: TreeNode<NodeData>)}
-	{#if node.data?.kind === 'connection' || node.data?.kind === 'hub-connection'}
+	{#if node.data?.kind === 'connection'}
 		<span class="icon" aria-hidden="true">🔌</span>
 		<span class="label">{node.label}</span>
-	{:else if node.data?.kind === 'hub-root'}
-		<span class="icon" aria-hidden="true">🔗</span>
-		<span class="label">Hub</span>
-		{#if node.data.note}<span class="note-inline">{node.data.note}</span>{/if}
 	{:else}
 		<span class="icon" aria-hidden="true">⏱</span>
 		<span class="label">{node.label}</span>
@@ -233,8 +214,8 @@
 			type="button"
 			class="secondary"
 			onclick={onrefresh}
-			disabled={disabled || hubLoading}
-			title="Hub のカタログと記録項目を読み直します"
+			{disabled}
+			title="記録項目を読み直します"
 		>
 			一覧を更新
 		</button>
@@ -292,7 +273,6 @@
 							{@const cell = valueCell(targetOf(row), tagsById, values)}
 							<tr
 								class:added={state.kind === 'added'}
-								class:blocked={state.kind === 'blocked'}
 								tabindex="0"
 								data-testid="pen-tag-picker-row"
 								data-key={row.key}
@@ -315,12 +295,7 @@
 								<td>{row.unit ?? ''}</td>
 								<td class="value-col" data-testid="pen-tag-picker-value">{cell.text}</td>
 								<td class="quality-col" data-state={cell.state}>{cell.quality ?? ''}</td>
-								<td
-									class="mark"
-									class:unregistered={row.kind === 'unregistered' && state.kind === 'addable'}
-								>
-									{mark}
-								</td>
+								<td class="mark">{mark}</td>
 								<td class="act-col">
 									<button
 										type="button"
@@ -436,8 +411,7 @@
 		outline-offset: -2px;
 	}
 
-	tr.added,
-	tr.blocked {
+	tr.added {
 		color: var(--banto-text-muted);
 	}
 
@@ -468,12 +442,7 @@
 
 	.quality-col[data-state='bad'],
 	.quality-col[data-state='stale'],
-	.quality-col[data-state='invalid'],
-	.quality-col[data-state='unregistered'] {
-		color: var(--banto-warning);
-	}
-
-	.mark.unregistered {
+	.quality-col[data-state='invalid'] {
 		color: var(--banto-warning);
 	}
 
@@ -504,12 +473,6 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-
-	.note-inline {
-		margin-left: 0.4rem;
-		font-size: 0.75rem;
-		color: var(--banto-text-muted);
 	}
 
 	.sr-only {

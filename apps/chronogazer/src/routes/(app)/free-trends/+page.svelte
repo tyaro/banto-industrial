@@ -420,7 +420,7 @@
 
 	function handlePick(rows: PickerRow[]): void {
 		if (!working) return;
-		const tagIds = rows.flatMap((row) => (row.pick?.kind === 'tag' ? [row.pick.tagId] : []));
+		const tagIds = rows.map((row) => row.tagId);
 		applyEdit(addPens(working, tagIds));
 	}
 
@@ -1006,9 +1006,6 @@
 								connections={connections ?? []}
 								{collectionGroups}
 								tags={tagMeta.tags}
-								hub={null}
-								hubLoading={false}
-								hubError={null}
 								used={usedTagKeys(draft, null)}
 								remaining={remainingPens(draft)}
 								max={MAX_PENS_PER_FREE_TREND}
