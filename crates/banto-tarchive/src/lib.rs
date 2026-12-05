@@ -1,0 +1,75 @@
+//! banto-tarchive: ヒストリアンの 2 段目（締めた日の書き出し）の共通部品
+//! （docs/chronogazer/historian-archive-design.md、#1306）。
+//!
+//! 1 段目の banto-tstore（SQLite の 1 日 1 ファイル）は置き換えず、締めた日のファイルを
+//! 変わらないファイル（Parquet と集計）へ書き出して年単位で残す。この crate は、その書き出しを
+//! **安全に使う・作り直す・元を消す**ための約束を型と純関数で持つ。Hub と ChronoGazer の
+//! どちらからも使える形にするが、有効にするのは ChronoGazer だけ（設計書 §3 D6）。
+//!
+//! ## いま入っているもの（設計書 §12 の段 1 の骨組み。2026-12-06）
+//!
+//! - [`source`][]: 元（tstore のファイル 1 つ）の指し方。**ファイル名と id の組**で見分け、
+//!   同じ名前で作り直されたファイルを別の元として扱う（§7）。「後から書かれた方」の順序
+//!   （[`cmp_write_order`]）。
+//! - [`manifest`][]: 完了の印の型と JSON（§4.3）。元 1 つ × 世代 1 つにつき 1 つ。
+//! - [`naming`][]: 置き場と名前の規則（§4.2。世代・元の id が名前に入る）。
+//! - [`verify`][]: 印の妥当性（一覧の全部のファイルがあり大きさが合うか。§4.2）。
+//! - [`publish`][]: 一時の名前 → 改名 → 最後に印、の順序と、印の読み込み（§4.3）。
+//! - [`route`][]: 元ごとの読み分け「2 段目 / 1 段目 / 欠測」（§6）と、tstore のファイルを
+//!   消してよいかの判定（§8）。
+//! - [`overlap`][]: 同じ日の元どうしの時刻の重なりの検出（§7。範囲は閉区間）。
+//!
+//! Parquet の書き出し（横持ち・メタデータ）は次の PR、集計は段 2、締める処理と保持の削除への
+//! 配線は段 3。
+//!
+//! ## 決めた約束
+//!
+//! - **元の見分け**: ファイル名と id が両方同じときだけ同じ元。id の無い古いファイル（`None`）と
+//!   id のあるファイルは、名前が同じでも別の元。
+//! - **有効な印**（[`route::valid_manifest`]）: 同じ元の印で、一覧のファイルがそろっていて、
+//!   tstore のファイルが残っていれば今の版と一致するもの。読み分けと保持の判定は同じ述語を使う。
+//!   複数の世代が有効なら世代の大きい方。
+//! - **世代**: 作り直しは新しい世代として別の名前で書き、書き終えた世代（印のある世代）は
+//!   二度と変えない。印は世代ごとに 1 つ残り、「印が指す世代を替える」は、世代の大きい有効な
+//!   印を使うことで表す（1 つの印を書き換えない）。古い世代を消すのは後の段。
+//! - **時刻**: どれも tstore と同じ UTC の epoch ms（`i64`）。`ptime` の範囲は**閉区間**
+//!   （[`overlap`]）。
+//! - **互換**: 印の形式の版（[`MANIFEST_FORMAT_VERSION`]）が違う印・項目の欠けた印・知らない
+//!   項目のある印は読み込みで断る。旧い形は受けない。
+//!
+//! ## この crate が意図的に依存しないもの
+//!
+//! **`banto-tstore`**: 判断の入力（ファイル名・id・今の版・`created_at_ms`・グループごとの
+//! `ptime` の最小と最大）は、呼ぶ側が tstore から読んで [`TstoreFile`]・[`SourceSpans`] として
+//! 渡す。純関数の部分に sqlx・tokio を持ち込まず、試験も表だけで書ける。tstore のファイル名の
+//! 形（`YYYYMMDD-NNN.sqlite3`）だけは [`source::parse_source_file_name`] が同じ規則で読む
+//! （tstore の `schema.rs` の `parse_data_file_name` と合わせる）。
+//!
+//! **ハッシュの作り方**: 印のハッシュ（成果物・古い元の中身）は文字列として運ぶだけ。計算と
+//! 作り方の決定は書き出しの側（次の PR）で、検査は [`verify::ArtifactHasher`] で外から渡す。
+
+pub mod manifest;
+pub mod naming;
+pub mod overlap;
+pub mod publish;
+pub mod route;
+pub mod source;
+pub mod verify;
+
+pub use manifest::{
+    ArtifactEntry, ArtifactKind, GroupSpan, Manifest, ManifestError, SourceVersion,
+    MANIFEST_FORMAT_VERSION,
+};
+pub use overlap::{find_overlaps, Overlap, SourceSpans};
+pub use publish::{
+    next_generation, publish_generation, publish_steps, read_manifest, PublishError, PublishStep,
+    ReadManifestError,
+};
+pub use route::{
+    may_delete_tstore_file, route_sources, valid_manifest, ExcludedTagTier, SourceRoute, Tier,
+    TstoreFile,
+};
+pub use source::{cmp_write_order, SourceDate, SourceRef, SourceRefError};
+pub use verify::{
+    ArtifactHasher, ArtifactProbe, CheckError, CheckedManifest, DirProbe, FilesState, Incomplete,
+};
