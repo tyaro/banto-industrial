@@ -23,7 +23,7 @@
     "@banto/theme": "github:tyaro/banto#v11.4.0&path:packages/theme",
     "@banto/tree-svelte": "github:tyaro/banto#v11.4.0&path:packages/tree-svelte",
     "@banto/ui": "github:tyaro/banto#v11.4.0&path:packages/ui",
-    "@tauri-apps/api": "^2.12.5"
+    "@tauri-apps/api": "^2.13.0"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^4.0.1",
