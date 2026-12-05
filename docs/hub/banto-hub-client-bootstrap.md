@@ -1,6 +1,6 @@
 # Banto クライアントの Hub 自動接続（#332）
 
-状態: **2026-12-03 試運転モード→ローカル管理モードの改名を反映（#1389）。2026-11-16（#1121 PR4a・PR4b、docs は PR5）: ChronoGazer のデスクトップ版は loopback の https で、サービスの置き場と利用者の置き場（Hub のデスクトップ版）の 2 枚の証明書を pin にする（chronogazer-server はサービスの置き場だけ）。「無い」と「あるが通らない」を分け、後者は警告（`tlsWarnings`）を出す。実機確認は未完了（§6.1）。2026-11-13（#644 PR3b）: ChronoGazer は同じ PC の Hub（loopback）へは、Hub のサービスの証明書を pin した https（`https://127.0.0.1:8723`）でだけ接続し、loopback の http は断る。保存済みの http は書き換えず案内を出す。LAN の http は今までどおり（§6.1）。実機未確認。2026-11-03（#682 PR-4）: ChronoGazer は SDK の部分 Binding 解決と同一世代 snapshot を使う（§10）。2026-10-11: #383 段階3 の P5 で、Hub の `value_source` を解釈しないことにした（simulation 系・未知の出所も品質が Good なら記録。§10）。同日: P4 で、購読するタグが「登録済みの hub タグ ∪ 収集の需要」になり、設定画面の選択は購読から外した（§10。選択の保存の口は無くなり、読むだけ残る）。同日: P3 で、購読するタグが「選択 ∪ 収集の需要」になり、購読の最新値を収集が読む口ができた（§10）。2026-10-10: 「SLMP / Modbus TCP 直結は未実装」の記述を実装済みに直し、段階3 の方針決定を反映（§8・§10）。2026-10-04: banto v3.0.0（ADR-0017）追従で、自己発行は「status → ローカル管理の grant → grant の bearer で発行 → logout」の 4 手順になった（§1・§3・§4・§8）。banto-hub 側は `POST /api/auth/grant/localAdmin` が増え、ローカル管理中の `POST /api/api-keys` に bearer が要るようになった（実機未確認、Rust の単体・統合テストで固定）。** chronogazer 分のみ実装済み・実機確認済み（2026-09-17、§11）（共有 crate `crates/banto-hub-bootstrap` + chronogazer の
+状態: **2026-12-05（#1324 段 5、#1407・#1408・#1410）: ChronoGazer は Hub のクライアントではなくなった（Hub 経由のつなぎを消し、OPC UA で Hub につなぐ）。この文書の ChronoGazer 側（§6・§6.1・§10 の chronogazer の記述、`hub.rs`・`hub_tls.rs`・`key_store.rs`・`hubAdmin.ts`）は alpha.6 までの記録で、コードはもう無い。bootstrap の crate は temp-scada が使うので残る。2026-12-03 試運転モード→ローカル管理モードの改名を反映（#1389）。2026-11-16（#1121 PR4a・PR4b、docs は PR5）: ChronoGazer のデスクトップ版は loopback の https で、サービスの置き場と利用者の置き場（Hub のデスクトップ版）の 2 枚の証明書を pin にする（chronogazer-server はサービスの置き場だけ）。「無い」と「あるが通らない」を分け、後者は警告（`tlsWarnings`）を出す。実機確認は未完了（§6.1）。2026-11-13（#644 PR3b）: ChronoGazer は同じ PC の Hub（loopback）へは、Hub のサービスの証明書を pin した https（`https://127.0.0.1:8723`）でだけ接続し、loopback の http は断る。保存済みの http は書き換えず案内を出す。LAN の http は今までどおり（§6.1）。実機未確認。2026-11-03（#682 PR-4）: ChronoGazer は SDK の部分 Binding 解決と同一世代 snapshot を使う（§10）。2026-10-11: #383 段階3 の P5 で、Hub の `value_source` を解釈しないことにした（simulation 系・未知の出所も品質が Good なら記録。§10）。同日: P4 で、購読するタグが「登録済みの hub タグ ∪ 収集の需要」になり、設定画面の選択は購読から外した（§10。選択の保存の口は無くなり、読むだけ残る）。同日: P3 で、購読するタグが「選択 ∪ 収集の需要」になり、購読の最新値を収集が読む口ができた（§10）。2026-10-10: 「SLMP / Modbus TCP 直結は未実装」の記述を実装済みに直し、段階3 の方針決定を反映（§8・§10）。2026-10-04: banto v3.0.0（ADR-0017）追従で、自己発行は「status → ローカル管理の grant → grant の bearer で発行 → logout」の 4 手順になった（§1・§3・§4・§8）。banto-hub 側は `POST /api/auth/grant/localAdmin` が増え、ローカル管理中の `POST /api/api-keys` に bearer が要るようになった（実機未確認、Rust の単体・統合テストで固定）。** chronogazer 分のみ実装済み・実機確認済み（2026-09-17、§11）（共有 crate `crates/banto-hub-bootstrap` + chronogazer の
 設定カテゴリ「Hub 接続」）。**選んだタグの購読（#383 段階1）まで実装済み** — §10 参照（2026-09-30: 購読の鍵は stable ID から external name に変わった、§10.1）。
 **Hub がキーを使えないと言って購読を打ち切ったときの理由ごとの案内（#446）まで実装済み** — §10.6 参照。
 **relay-wright への配線は保留**（relay-wright 自体を 2026-09-17 の
@@ -15,7 +15,7 @@
 
 ## 1. 目的
 
-Banto アプリ（chronogazer / relay-wright）が banto-hub のタグを読むには API キーが要る。従来は
+Banto アプリ（temp-scada など。chronogazer は alpha.6 まで、2026-12-05 の段 5 で OPC UA に替えて外れた）が banto-hub のタグを読むには API キーが要る。従来は
 運用者が Hub の管理画面でキーを発行し、アプリ側へコピー＆ペーストする必要があった。#332 は
 この手作業を、**ローカル管理（local-admin）中に限りアプリが自分用のキーを自己発行する**ことで
 なくす。
@@ -161,6 +161,8 @@ HTTP の内訳:
 `HubView.tags` も同じ規約で `null` と `[]` を区別する。
 
 ## 6. chronogazer 側の配線
+
+> **2026-12-05（#1324 段 5）: この節以降の chronogazer 側の配線は、v0.3.0-alpha.6 までの記録です。** ChronoGazer の Hub 経由のつなぎ（`hub.rs`・`hub_tls.rs`・`key_store.rs`・REST `/api/hub*`・Tauri の Hub のコマンド）は消した。`banto-hub-bootstrap` は temp-scada が使うので残る。**alpha.6 の ChronoGazer が Hub に発行させたキーは、切断しても（上の「切断」の規則）Hub に残り、段 5 のあとも自動では失効しない。** 更新の前に管理者が接続先とキー ID を控え、OPC UA へ移った後に不要と確かめたキーだけを Hub の管理画面で失効する（共有のキー・手で採用したキーは失効しない。名前だけで突き合わせない。手順は [ChronoGazer の README](../../apps/chronogazer/README.md) の「alpha.6 から上げるとき」）。
 
 | 層          | 実体                                                                                                                                                                                                                                                                            |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
