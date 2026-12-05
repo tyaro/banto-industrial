@@ -459,6 +459,60 @@ async fn subscribe_keeps_each_calls_order_across_different_specs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_a_new_node_keeps_the_other_nodes_values() {
+    let server = TestServer::start(LOCALHOST, 0).await;
+    let mut s = connect_subscribed(&server.endpoint()).await;
+    let a = [spec(&tag("Count"), DataType::I16)];
+    let b = [
+        spec(&tag("Count"), DataType::I16),
+        spec(&tag("Ratio"), DataType::F64),
+    ];
+    detailed_until_good(&mut s, &a).await;
+    // One call with a new node, then A again at once: A's node must not turn
+    // Bad (waiting for initial data) while the new node is being added.
+    let first = s.read_batch_detailed(&b).await.expect("read");
+    assert!(first[0].is_ok(), "existing node dropped: {first:?}");
+    let again = s.read_batch_detailed(&a).await.expect("read");
+    assert_eq!(again.len(), 1);
+    let kept = again[0].as_ref().expect("A's node stays Good");
+    assert_eq!(kept.value, Value::F64(-2.0));
+    assert_eq!(kept.quality, ReadQuality::Good);
+    let got = detailed_until_good(&mut s, &b).await;
+    assert_eq!(values(&got), vec![Value::F64(-2.0), Value::F64(0.1)]);
+    s.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_growing_works_with_one_subscription_per_session() {
+    let server = TestServer::start_configured(LOCALHOST, 0, None, Some(NonZeroUsize::MIN)).await;
+    let mut s = connect_subscribed(&server.endpoint()).await;
+    let a = [spec(&tag("Count"), DataType::I16)];
+    let b = [
+        spec(&tag("Ratio"), DataType::F64),
+        spec(&tag("Count"), DataType::I16),
+    ];
+    let c = [
+        spec(&tag("Big"), DataType::U32),
+        spec(&tag("Wide"), DataType::I64),
+    ];
+    assert_eq!(
+        values(&detailed_until_good(&mut s, &a).await),
+        vec![Value::F64(-2.0)]
+    );
+    assert_eq!(
+        values(&detailed_until_good(&mut s, &b).await),
+        vec![Value::F64(0.1), Value::F64(-2.0)]
+    );
+    assert_eq!(
+        values(&detailed_until_good(&mut s, &c).await),
+        vec![Value::F64(4e9), Value::F64(-5.0)]
+    );
+    s.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_a_missing_node_is_bad_on_its_own() {
     let server = TestServer::start(LOCALHOST, 0).await;
     let mut s = connect_subscribed(&server.endpoint()).await;

@@ -25,17 +25,18 @@
 //!
 //! One connection's session is called by several collection groups with
 //! different cycles and **different specs**, while the component's
-//! `monitor` takes one list and replaces the previous registration. So the
-//! session keeps the **union** of every node it has been asked for (in the
-//! order first seen, with a node -> position map). A call with an unseen node
-//! adds it and calls `monitor` with the whole union again (the component
-//! builds the new subscription before it drops the old one); then `latest`
-//! returns the union's values in that order and each spec takes its node's
-//! position, so the order of one call's specs never matters. The union is
+//! `monitor` takes one list. So the session keeps the **union** of every node
+//! it has been asked for (in the order first seen, with a node -> position
+//! map). A call with an unseen node adds it to the current subscription with
+//! `monitor_more` (the values it already had are kept and the subscription
+//! stays one, so a call with a new node never turns the other nodes Bad);
+//! then `latest` returns the union's values in that order and each spec takes
+//! its node's position, so the order of one call's specs never matters. The union is
 //! never shrunk: a node whose tag was removed stays monitored until the
 //! session is reconnected (the cost is one monitored item).
 //!
-//! If `monitor` fails the union is left as it was (nothing is half-added),
+//! If `monitor_more` fails the union is left as it was (the component undoes
+//! what it added),
 //! and the failure is the connection's (`FatalError`, the broker reconnects
 //! and the new session starts with an empty union). A node the server could
 //! not monitor (unknown, past its limit of monitored items, 1000 per
@@ -207,7 +208,7 @@ impl OpcUaSession {
     }
 
     /// The latest values of `nodes` from the subscription: the union grows
-    /// by the unseen nodes (one `monitor` of the whole union), then `latest`
+    /// by the unseen nodes (one `monitor_more` of just those), then `latest`
     /// is read once and each node takes its union position.
     async fn subscribed_readings(
         &mut self,
@@ -220,21 +221,17 @@ impl OpcUaSession {
             }
         }
         if !grown.is_empty() {
-            let mut union = self.monitored.clone();
-            union.extend(grown);
             // The per-node creation StatusCodes are not needed: `latest`
             // keeps returning a failed node's StatusCode. A failure leaves
-            // the union as it was.
+            // the union as it was (the component undoes what it added).
             self.client()?
-                .monitor(&union)
+                .monitor_more(&grown)
                 .await
                 .map_err(|e| fatal_of(&e))?;
-            self.monitored_at = union
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.clone(), i))
-                .collect();
-            self.monitored = union;
+            for node in grown {
+                self.monitored_at.insert(node.clone(), self.monitored.len());
+                self.monitored.push(node);
+            }
         }
         let latest = self.client()?.latest().await.map_err(|e| fatal_of(&e))?;
         if latest.len() != self.monitored.len() {

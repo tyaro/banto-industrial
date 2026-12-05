@@ -140,6 +140,17 @@ impl TestServer {
         port: u16,
         max_nodes_per_write: Option<NonZeroUsize>,
     ) -> TestServer {
+        Self::start_configured(bind, port, max_nodes_per_write, None).await
+    }
+
+    /// [`start_with`](Self::start_with), also limiting the subscriptions one
+    /// session may hold when `max_subscriptions` is given.
+    pub async fn start_configured(
+        bind: IpAddr,
+        port: u16,
+        max_nodes_per_write: Option<NonZeroUsize>,
+        max_subscriptions: Option<NonZeroUsize>,
+    ) -> TestServer {
         let slot = Arc::new(OnceLock::new());
         let writes = Arc::new(Mutex::new(Vec::new()));
         let hold = Arc::new(Hold::default());
@@ -150,6 +161,9 @@ impl TestServer {
             .with_security_policies(Vec::new());
         if let Some(max) = max_nodes_per_write {
             config = config.with_max_nodes_per_write(max);
+        }
+        if let Some(max) = max_subscriptions {
+            config = config.with_max_subscriptions_per_session(max);
         }
         let server = OpcUaServer::start_with_write_handler(
             config,
