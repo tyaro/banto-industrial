@@ -6465,13 +6465,13 @@ async fn delete_sink_group_requires_confirm() {
     assert_eq!(sink_groups_row_count(&app).await, 1);
 }
 
-/// #383 段階3 P2: banto-hub は `hub` 接続（Hub 経由の接続、記録計の側の種別）を
-/// 作らない - MCP の `create_connection`/`update_connection` も REST と同じく
-/// `protocol` の項目エラーで拒否する。ロックダウン済み + 収集中（= 通常なら
+/// #1324 段 5: 接続の種別 `hub`（#383 段階3 の Hub 経由の接続）は消えた。知らない
+/// プロトコルとして、MCP の `create_connection`/`update_connection` も REST と同じく
+/// `protocol` の項目エラーで拒否する（レジストリに `hub` のドライバが無い）。ロックダウン済み + 収集中（= 通常なら
 /// 未適用キューへ積まれる状態）でも、**キューへ積む前に**拒否することを
 /// 確かめる（積んでから適用時に落ちるのでは、どの変更が悪いかが遅れて分かる）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_and_update_connection_reject_the_hub_protocol_before_queueing() {
+async fn create_and_update_connection_reject_the_removed_hub_protocol_before_queueing() {
     let app = test_app("config-hub-protocol").await;
     let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
     let existing = PlcConnectionService::new(app.pool.clone())
@@ -6493,7 +6493,6 @@ async fn create_and_update_connection_reject_the_hub_protocol_before_queueing() 
     assert_eq!(body["result"]["isError"], true, "{body:?}");
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("protocol"), "{text}");
-    assert!(text.contains("Hub 経由の接続"), "{text}");
 
     // ロックダウン済み + 収集中（キューへ積まれる経路）。
     app.local_admin.lock_down().await.expect("lock_down");
@@ -6511,7 +6510,7 @@ async fn create_and_update_connection_reject_the_hub_protocol_before_queueing() 
     assert_eq!(status, StatusCode::OK, "{body:?}");
     assert_eq!(body["result"]["isError"], true, "{body:?}");
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Hub 経由の接続"), "{text}");
+    assert!(text.contains("protocol"), "{text}");
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
@@ -6531,7 +6530,7 @@ async fn create_and_update_connection_reject_the_hub_protocol_before_queueing() 
     assert_eq!(status, StatusCode::OK, "{body:?}");
     assert_eq!(body["result"]["isError"], true, "{body:?}");
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Hub 経由の接続"), "{text}");
+    assert!(text.contains("protocol"), "{text}");
 
     assert_eq!(plc_connections_row_count(&app).await, before_rows);
     let pending_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_changes")

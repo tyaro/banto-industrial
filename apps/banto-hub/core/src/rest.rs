@@ -225,8 +225,7 @@ use crud::{
 };
 pub(crate) use drivers::driver_list;
 pub(crate) use plc_connections::{
-    connection_response, connection_responses, reject_hub_connection_protocol,
-    run_plc_connection_test,
+    connection_response, connection_responses, run_plc_connection_test,
 };
 pub use plc_connections::{
     PlcConnectionPayload, PlcConnectionResponse, PlcConnectionTestError, PlcConnectionTestPayload,

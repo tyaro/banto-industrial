@@ -179,7 +179,7 @@ async fn the_startup_is_refused_for_rows_the_real_drivers_reject_and_the_db_is_u
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hub_row_is_reported_only_and_the_migration_proceeds() {
+async fn a_hub_row_does_not_refuse_the_start_and_is_deleted() {
     let env = common::TempEnv::new("banto-hub-upgrade-0025", "hub-row");
     let config_dir = env.registry_path().parent().unwrap().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -218,8 +218,8 @@ async fn a_hub_row_is_reported_only_and_the_migration_proceeds() {
         names(&config_dir)
     );
 
-    // Migrated: the hub row is kept (with `{}` settings), the postgres password is a
-    // reference to a sealed row.
+    // Migrated: the hub row is gone (banto-tags 0028, #1324 段 5), the postgres password
+    // is a reference to a sealed row.
     let pool =
         SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path))
             .await
@@ -232,11 +232,11 @@ async fn a_hub_row_is_reported_only_and_the_migration_proceeds() {
     .await
     .unwrap();
     assert_eq!(applied, 1);
-    let hub: String = sqlx::query_scalar("SELECT settings FROM plc_connections WHERE id = 5")
+    let hub: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plc_connections WHERE id = 5")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(hub, "{}");
+    assert_eq!(hub, 0);
     let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plc_connection_secrets")
         .fetch_one(&pool)
         .await

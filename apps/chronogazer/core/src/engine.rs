@@ -1110,7 +1110,7 @@ impl OpenedEngine {
             .with_migrations(crate::db::sqlite_restore_manifest());
         // #383 段階2a / R1-B: レジストリ 3 サービス（テーブルは `init_db` が呼ぶ
         // `banto_tags::migrate` で作成済み）。#393: 表示グループ。
-        // #1324 段 5: Hub 経由の接続（`hub`）はもう受けない（`accept_hub_connections` を外した）。
+        // #1324 段 5: 接続の種別 `hub`（Hub 経由の接続）は消えた（banto-tags の migration 0028）。
         let plc_connections =
             PlcConnectionService::with_registry(pool.clone(), cfg.drivers.clone());
         let collection_groups =

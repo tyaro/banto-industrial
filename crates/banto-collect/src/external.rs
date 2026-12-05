@@ -1,55 +1,53 @@
-//! External value sources (#383 段階3 P3, 2026-10-10 オーナー決定 H2/H4):
-//! a connection whose values come from **another process that already
-//! collected them** (banto-hub, `banto_tags::HUB_PROTOCOL`) instead of from a
-//! PLC socket this crate dials itself.
+//! External value sources (#383 段階3 P3, 2026-10-10 オーナー決定 H2/H4): a
+//! connection whose values come from **outside this crate's own PLC
+//! sockets** - today banto-hub's push ingest (`banto_tags::PUSH_PROTOCOL`,
+//! R2a-1b, `apps/banto-hub/core/src/ingest/mod.rs`). The seam was introduced
+//! for ChronoGazer's via-Hub connections (`"hub"`), which #1324 段 5 removed
+//! (ChronoGazer reads the Hub through OPC UA); the mechanism stays for push.
 //!
 //! ## Why a trait here, implemented elsewhere
 //!
-//! H2: Hub-sourced tags share *this* crate's daily tstore file, single
+//! H2: externally sourced tags share *this* crate's daily tstore file, single
 //! writer, events, quality and collection-group cycle - so the sampling loop
-//! lives here (`crate::task::run_external_connection`). But the subscription
-//! (WebSocket, API key, catalog, reconnect supervisor) is ChronoGazer's
-//! (`apps/chronogazer/core/src/hub.rs`, on top of `banto-tagclient`). To keep
-//! the layering one-way, this crate only **defines** [`ExternalSource`]; the
-//! app implements it and hands it to
-//! [`crate::Collector::start_with_sources`]. This crate depends on neither
-//! `banto-tagclient` nor ChronoGazer, and banto-hub (which never has a hub
-//! connection - its strict build rejects one) passes no source at all.
+//! lives here (`crate::task::run_external_connection`). But where the values
+//! come from is the app's business. To keep the layering one-way, this crate
+//! only **defines** [`ExternalSource`]; the app implements it and hands it to
+//! [`crate::Collector::start_with_sources`].
 //!
 //! ## Sample and hold, never the network
 //!
-//! The Hub subscription is **on-change**: the Hub sends a value only when it
-//! or its quality changes. So the loop does not wait for messages; on every
-//! group tick it takes [`ExternalSource::snapshot`] - the latest value the
-//! source *holds* for every external name - and records that. A value that
-//! has not changed for an hour is still recorded every cycle with Good
-//! quality (H4: the Hub's `t` is **not** used to judge freshness; Stale and
-//! Bad come only from the Hub's own quality label and from the Hub link not
-//! being Live). `snapshot` is synchronous and must be lock-light: it never
-//! awaits, never touches the network, and so can never stall a tick.
+//! A source delivers values **on change**. So the loop does not wait for
+//! messages; on every group tick it takes [`ExternalSource::snapshot`] - the
+//! latest value the source *holds* for every external name - and records
+//! that. A value that has not changed for an hour is still recorded every
+//! cycle with Good quality (H4: the source's own timestamp is **not** used to
+//! judge freshness; Stale and Bad come only from the source's quality label
+//! and from the link not being Live). `snapshot` is synchronous and must be
+//! lock-light: it never awaits, never touches the network, and so can never
+//! stall a tick.
 //!
 //! ## The quality / record mapping (one pure function, [`classify_external`])
 //!
-//! | Link | Hub quality | current value / quality | recorded (tstore) |
+//! | Link | source quality | current value / quality | recorded (tstore) |
 //! | --- | --- | --- | --- |
 //! | not Live | - | `null` / Bad | `null` |
 //! | Live, name absent (not subscribed / no value yet) | - | `null` / Bad | `null` |
 //! | Live | good, value present | value / Good | **value** |
 //! | Live | good, no value | `null` / Bad | `null` |
-//! | Live | stale | Hub's last value / Stale | `null` |
+//! | Live | stale | the source's last value / Stale | `null` |
 //! | Live | bad, or an unknown label | `null` / Bad | `null` |
 //!
-//! - **The Hub's `value_source` is not interpreted** (owner decision
+//! - **Where a value came from is not interpreted** (owner decision
 //!   2026-10-11, replacing the P3-era rule that did not record `simulation` /
-//!   `derived_simulation` / unknown labels): the Hub and this app have
+//!   `derived_simulation` / unknown labels): the source and this crate have
 //!   separate responsibilities, and being able to check that the whole path
 //!   works with simulated values is worth more than keeping them out of the
-//!   file. A Good value is recorded whatever the Hub says produced it. (This
+//!   file. A Good value is recorded whatever produced it. (This
 //!   crate's *own* per-connection simulation, `simulation = true` on a PLC
 //!   connection, is a different thing and still records nothing, #413.)
-//! - **Hub `stale` records `null`**, consistent with this crate's own Stale:
+//! - **A `stale` reading records `null`**, consistent with this crate's own Stale:
 //!   a PLC tag goes Stale only when its updates stop, and a stopped update
-//!   leaves nothing in the data file. The Hub's stale value is the last one
+//!   leaves nothing in the data file. A stale value is the last one
 //!   it had, not a fresh measurement, so writing it again each cycle would
 //!   put a repeated old value into the history as if it were new. The
 //!   current-value cache keeps showing it, labelled Stale.
@@ -57,7 +55,7 @@
 //!
 //! ## Link events
 //!
-//! The Hub link reuses the PLC connection events under the hub connection's
+//! The source's link reuses the PLC connection events under the connection's
 //! key (H4: no new `EventKind`) with exactly the PLC tasks' meaning
 //! ([`LinkTracker`]): `plc_connected` the first time the link is Live,
 //! `plc_disconnected` when a Live link drops, `plc_reconnected` when it comes
@@ -70,8 +68,7 @@ use std::collections::HashMap;
 /// The external source's link as a whole, at one instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalLink {
-    /// The source is delivering values (banto-hub: the subscription is
-    /// `Live`).
+    /// The source is delivering values.
     Live,
     /// The source is not delivering values right now. `detail` is a short
     /// operator-facing reason recorded on `plc_disconnected` - it must not
@@ -153,8 +150,7 @@ pub trait ExternalSource: Send + Sync {
     /// (`"conn:{id}"`): one source serves every external connection of a
     /// collector, and each connection task asks with its own key (and keeps
     /// its own [`LinkTracker`]), so the connections' link states are
-    /// independent. A source with a single link (ChronoGazer's Hub
-    /// subscription) may ignore it.
+    /// independent. A source with a single link may ignore it.
     fn snapshot(&self, connection_key: &str) -> ExternalSnapshot;
 }
 
@@ -253,7 +249,7 @@ mod tests {
         let rows: Vec<Row> = vec![
             // not Live / absent
             (None, None, Quality::Bad, None),
-            // good: shown and recorded (whatever the Hub's value_source was -
+            // good: shown and recorded (whatever the source's value_source was -
             // the source is not part of a reading any more, 2026-10-11)
             (
                 Some(reading(Some(1.5), Q::Good)),

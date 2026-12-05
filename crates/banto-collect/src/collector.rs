@@ -119,7 +119,7 @@
 //!
 //! ### #383 段階3 P3 addendum: external connections
 //!
-//! A `"hub"` connection's plan ([`crate::config::ProtocolConfig::External`])
+//! A `"push"` connection's plan ([`crate::config::ProtocolConfig::External`])
 //! gets `crate::task::run_external_connection` instead of `run_connection`,
 //! sampling the [`ExternalSource`] handed to
 //! [`Collector::start_with_sources`] - the one place a source enters the
@@ -317,7 +317,7 @@ pub struct Collector {
     /// diff base. "Pristine" matters: see this module's doc comment point 3.
     config: CollectorConfig,
     tasks: HashMap<String, ConnectionTask>,
-    /// #383 段階3 P3: the source external (`"hub"`) connections sample, if
+    /// #383 段階3 P3: the source external (`"push"`) connections sample, if
     /// the caller supplied one (this module's doc, "external connections").
     external: Option<Arc<dyn ExternalSource>>,
 }
@@ -350,7 +350,7 @@ impl Collector {
     }
 
     /// #383 段階3 P3: [`Self::start_with_client_factory`] plus the
-    /// [`ExternalSource`] that external (`"hub"`) connections sample. A
+    /// [`ExternalSource`] that external (`"push"`) connections sample. A
     /// config with external connections
     /// ([`CollectorConfig::has_external_connections`]) and `external = None`
     /// is refused with [`CollectError::Config`] before anything is opened.
@@ -512,7 +512,7 @@ impl Collector {
     ///
     /// **もう 1 つの `Err`（#383 段階3 P3、PR #578 レビュー）**: 外部ソース無しで
     /// 起動した collector（[`Self::start_with_client_factory`]）に、
-    /// 外部（`"hub"`）接続を含む構成を渡すと [`CollectError::Config`] を返す。
+    /// 外部（`"push"`）接続を含む構成を渡すと [`CollectError::Config`] を返す。
     /// 判定は**何よりも先に**行う（差分も writer も触る前）ので、この `Err` の
     /// ときも collector は呼び出し前のまま（`self.config`・全タスク・writer とも
     /// 不変）。受け入れると、その接続は値の出どころが無いまま「Live でない」
@@ -777,7 +777,7 @@ async fn stop_tasks(tasks: impl IntoIterator<Item = ConnectionTask>) {
     }
 }
 
-/// The [`CollectError::Config`] text for a config with external (`"hub"`)
+/// The [`CollectError::Config`] text for a config with external (`"push"`)
 /// connections handed to a collector that has no [`ExternalSource`] - shared
 /// by [`Collector::start_with_sources`] and [`Collector::apply_config`].
 const MISSING_EXTERNAL_SOURCE: &str = "外部の接続を収集するための値の取得元が渡されていません";
@@ -1266,16 +1266,16 @@ mod tests {
         );
     }
 
-    // --- #383 段階3 P3: external (`"hub"`) connections -----------------------
+    // --- #383 段階3 P3: external (R2a-1b `"push"`) connections ----------------
     //
     // These drive `crate::task::run_external_connection` end to end through a
     // real `Collector` built from a real registry (one PLC connection on the
-    // `FakeClient` + one `"hub"` connection), with a hand-set
+    // `FakeClient` + one `"push"` connection), with a hand-set
     // `ExternalSource`. Waits are "poll a counter until it reaches N, with a
     // deadline" - no fixed sleeps decide the outcome.
     mod external_sources {
         use super::*;
-        use crate::config::{build_config_lenient_with_thresholds, HubSource, RegistrySnapshot};
+        use crate::config::{build_config_from_with_registry, PushSource, RegistrySnapshot};
         use crate::current::Quality;
         use crate::event::EventKind;
         use crate::external::{ExternalQuality, ExternalReading, ExternalSnapshot, ExternalSource};
@@ -1286,9 +1286,9 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::Mutex;
 
-        /// The external names registered on the hub connection, in tag order.
+        /// The external keys registered on the push connection, in tag order.
         const MEASURED: &str = "PLC9.G.measured";
-        /// Labelled `simulation` by the Hub in real life; the label is not
+        /// Labelled `simulation` by a source in real life; the label is not
         /// interpreted any more (2026-10-11), so it is just another Good value.
         const SIMULATED: &str = "PLC9.G.simulated";
         const STALE: &str = "PLC9.G.stale";
@@ -1296,10 +1296,11 @@ mod tests {
         const UNKNOWN_QUALITY: &str = "PLC9.G.unknown";
         /// Registered but never present in the source's snapshot.
         const ABSENT: &str = "PLC9.G.absent";
-        const HUB_NAMES: [&str; 6] = [MEASURED, SIMULATED, STALE, BAD, UNKNOWN_QUALITY, ABSENT];
+        const EXTERNAL_NAMES: [&str; 6] =
+            [MEASURED, SIMULATED, STALE, BAD, UNKNOWN_QUALITY, ABSENT];
 
         /// A hand-set source: whatever `set` last stored, counting how many
-        /// times the task sampled it (= tick-wakes of the hub connection).
+        /// times the task sampled it (= tick-wakes of the push connection).
         struct MockSource {
             snapshot: Mutex<ExternalSnapshot>,
             samples: AtomicUsize,
@@ -1324,7 +1325,7 @@ mod tests {
                 while self.samples.load(Ordering::SeqCst) < target {
                     assert!(
                         tokio::time::Instant::now() < deadline,
-                        "the hub task sampled only {} of {target} times",
+                        "the external task sampled only {} of {target} times",
                         self.samples.load(Ordering::SeqCst)
                     );
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1363,21 +1364,21 @@ mod tests {
         struct Keys {
             plc_tag: String,
             plc_group: String,
-            hub_conn: String,
-            hub_group: String,
-            /// In [`HUB_NAMES`] order.
-            hub_tags: Vec<String>,
+            ext_conn: String,
+            ext_group: String,
+            /// In [`EXTERNAL_NAMES`] order.
+            ext_tags: Vec<String>,
         }
 
         impl Keys {
-            fn hub_tag(&self, name: &str) -> &str {
-                let idx = HUB_NAMES.iter().position(|n| *n == name).unwrap();
-                &self.hub_tags[idx]
+            fn ext_tag(&self, name: &str) -> &str {
+                let idx = EXTERNAL_NAMES.iter().position(|n| *n == name).unwrap();
+                &self.ext_tags[idx]
             }
         }
 
-        /// Register a PLC connection (FakeClient, value 42) and a `"hub"`
-        /// connection with [`HUB_NAMES`], both on 100 ms groups, and start a
+        /// Register a PLC connection (FakeClient, value 42) and a `"push"`
+        /// connection with [`EXTERNAL_NAMES`], both on 100 ms groups, and start a
         /// collector on them with `source`.
         async fn start(
             dir: &TempDir,
@@ -1446,28 +1447,27 @@ mod tests {
                 .create(tag_input("plc", plc_group.id, "40001", "i16"))
                 .await
                 .unwrap();
-            let hub = conns
-                .create(conn_input("Hub", banto_tags::HUB_PROTOCOL))
+            let ext = conns
+                .create(conn_input("Bridge", banto_tags::PUSH_PROTOCOL))
                 .await
                 .unwrap();
-            let hub_group = groups.create(group_input(hub.id)).await.unwrap();
-            let mut hub_tags = Vec::new();
-            for (i, name) in HUB_NAMES.iter().enumerate() {
+            let ext_group = groups.create(group_input(ext.id)).await.unwrap();
+            let mut ext_tags = Vec::new();
+            for (i, name) in EXTERNAL_NAMES.iter().enumerate() {
                 let tag = tags
-                    .create(tag_input(&format!("h{i}"), hub_group.id, name, "f64"))
+                    .create(tag_input(&format!("h{i}"), ext_group.id, name, "f64"))
                     .await
                     .unwrap();
-                hub_tags.push(format!("tag:{}", tag.id));
+                ext_tags.push(format!("tag:{}", tag.id));
             }
 
             let snapshot = RegistrySnapshot::load(&pool).await.unwrap();
-            let (config, exclusions) = build_config_lenient_with_thresholds(
+            let config = build_config_from_with_registry(
                 &snapshot,
-                &HashMap::new(),
-                HubSource::Available { catalog: None },
-                &banto_drivers::builtin().registry,
-            );
-            assert!(exclusions.is_empty(), "{exclusions:?}");
+                PushSource::Available,
+                crate::config::tests::push_drivers(),
+            )
+            .expect("the PLC and the push connection are both planned");
 
             let events_pool = banto_storage::connect_sqlite_memory().await.unwrap();
             let events = EventSink::new(events_pool);
@@ -1492,9 +1492,9 @@ mod tests {
             let keys = Keys {
                 plc_tag: format!("tag:{}", plc_tag.id),
                 plc_group: format!("grp:{}", plc_group.id),
-                hub_conn: format!("conn:{}", hub.id),
-                hub_group: format!("grp:{}", hub_group.id),
-                hub_tags,
+                ext_conn: format!("conn:{}", ext.id),
+                ext_group: format!("grp:{}", ext_group.id),
+                ext_tags,
             };
             (collector, rx, keys)
         }
@@ -1519,7 +1519,7 @@ mod tests {
         /// The PLC connection's rows: after the first tick that read (the
         /// first tick fires while its fake client is still connecting, an
         /// all-NULL row like any PLC connection's), every row carries the
-        /// fake client's 42 - the hub connection beside it changes nothing.
+        /// fake client's 42 - the push connection beside it changes nothing.
         fn assert_plc_rows_unaffected(plc_rows: &[Vec<Option<f64>>]) {
             let read: Vec<&Vec<Option<f64>>> = plc_rows
                 .iter()
@@ -1568,7 +1568,7 @@ mod tests {
             source.wait_samples(12).await;
 
             let current = collector.current_values();
-            let get = |name: &str| current.get(keys.hub_tag(name)).expect("cached");
+            let get = |name: &str| current.get(keys.ext_tag(name)).expect("cached");
             assert_eq!(
                 (get(MEASURED).value, get(MEASURED).quality),
                 (Some(7.0), Quality::Good)
@@ -1576,7 +1576,7 @@ mod tests {
             assert_eq!(
                 (get(SIMULATED).value, get(SIMULATED).quality),
                 (Some(8.0), Quality::Good),
-                "a Good value is shown whatever the Hub labelled it (2026-10-11)"
+                "a Good value is shown whatever the source labelled it (2026-10-11)"
             );
             assert_eq!(
                 (get(STALE).value, get(STALE).quality),
@@ -1586,7 +1586,7 @@ mod tests {
                 assert_eq!((get(name).value, get(name).quality), (None, Quality::Bad));
             }
             assert_eq!(
-                collector.status().get(&keys.hub_conn),
+                collector.status().get(&keys.ext_conn),
                 Some(&ConnectionStatus::Connected)
             );
             assert_eq!(
@@ -1596,9 +1596,9 @@ mod tests {
 
             collector.stop().await.expect("stop");
 
-            let hub_rows = rows(&dir, &keys.hub_group).await;
-            assert!(hub_rows.len() >= 10, "{} rows", hub_rows.len());
-            for row in &hub_rows {
+            let ext_rows = rows(&dir, &keys.ext_group).await;
+            assert!(ext_rows.len() >= 10, "{} rows", ext_rows.len());
+            for row in &ext_rows {
                 assert_eq!(
                     row,
                     &vec![Some(7.0), Some(8.0), None, None, None, None],
@@ -1612,24 +1612,24 @@ mod tests {
                 events.push(event);
             }
             assert_eq!(
-                connection_kinds(&events, &keys.hub_conn),
+                connection_kinds(&events, &keys.ext_conn),
                 vec![EventKind::PlcConnected]
             );
         }
 
-        /// H4: while the Hub link is not Live **every** hub tag is Bad and
+        /// H4: while the source link is not Live **every** external tag is Bad and
         /// recorded as null - even though the source still holds the last
         /// values - and the link's drop and return are exactly one
-        /// `plc_disconnected` and one `plc_reconnected` under the hub
+        /// `plc_disconnected` and one `plc_reconnected` under the push
         /// connection's key, however many cycles the outage lasts. The PLC
         /// connection keeps recording through it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_hub_outage_is_bad_and_null_with_one_disconnect_and_one_reconnect() {
+        async fn a_source_outage_is_bad_and_null_with_one_disconnect_and_one_reconnect() {
             let dir = TempDir::new();
             let source = MockSource::new(ExternalSnapshot::live(held_values()));
             let (collector, mut rx, keys) = start(&dir, source.clone()).await;
             let current = collector.current_values();
-            let measured = || current.get(keys.hub_tag(MEASURED)).expect("cached");
+            let measured = || current.get(keys.ext_tag(MEASURED)).expect("cached");
 
             source.wait_samples(3).await;
             assert_eq!(measured().quality, Quality::Good);
@@ -1638,23 +1638,23 @@ mod tests {
             // never let them through.
             source.set(ExternalSnapshot {
                 link: crate::external::ExternalLink::Down {
-                    detail: Some("Hub の購読: reconnecting".to_string()),
+                    detail: Some("source: reconnecting".to_string()),
                 },
                 values: held_values(),
             });
             source.wait_samples(6).await;
             assert_eq!((measured().value, measured().quality), (None, Quality::Bad));
-            for name in HUB_NAMES {
+            for name in EXTERNAL_NAMES {
                 assert_eq!(
                     current
-                        .get(keys.hub_tag(name))
+                        .get(keys.ext_tag(name))
                         .map(|s| (s.value, s.quality)),
                     Some((None, Quality::Bad)),
                     "{name}"
                 );
             }
             assert_eq!(
-                collector.status().get(&keys.hub_conn),
+                collector.status().get(&keys.ext_conn),
                 Some(&ConnectionStatus::Reconnecting {
                     attempt: crate::task::EXTERNAL_RECONNECT_ATTEMPT
                 })
@@ -1679,7 +1679,7 @@ mod tests {
                 events.push(event);
             }
             assert_eq!(
-                connection_kinds(&events, &keys.hub_conn),
+                connection_kinds(&events, &keys.ext_conn),
                 vec![
                     EventKind::PlcConnected,
                     EventKind::PlcDisconnected,
@@ -1691,13 +1691,10 @@ mod tests {
                 .iter()
                 .find(|e| e.kind == EventKind::PlcDisconnected)
                 .unwrap();
-            assert_eq!(
-                disconnect.detail.as_deref(),
-                Some("Hub の購読: reconnecting")
-            );
+            assert_eq!(disconnect.detail.as_deref(), Some("source: reconnecting"));
 
-            let hub_rows = rows(&dir, &keys.hub_group).await;
-            let measured_column: Vec<Option<f64>> = hub_rows.iter().map(|row| row[0]).collect();
+            let ext_rows = rows(&dir, &keys.ext_group).await;
+            let measured_column: Vec<Option<f64>> = ext_rows.iter().map(|row| row[0]).collect();
             let nulls = measured_column.iter().filter(|v| v.is_none()).count();
             assert!(
                 nulls >= 5,
@@ -1714,25 +1711,25 @@ mod tests {
         }
 
         /// PR #578 review: a collector started **without** a source refuses
-        /// an `apply_config` that brings in a hub connection - before
+        /// an `apply_config` that brings in a push connection - before
         /// touching anything. Its config is unchanged, the PLC task keeps
-        /// running and recording, and no hub task appears.
+        /// running and recording, and no external task appears.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn apply_config_refuses_a_hub_connection_without_a_source() {
-            // Build the PLC-only and the PLC + hub configs from one registry.
+        async fn apply_config_refuses_an_external_connection_without_a_source() {
+            // Build the PLC-only and the PLC + push configs from one registry.
             let src_dir = TempDir::new();
             let source = MockSource::new(ExternalSnapshot::down(None));
-            let (with_hub, _rx, keys) = start(&src_dir, source).await;
-            let hub_config = with_hub.config.clone();
-            with_hub.stop().await.expect("stop");
-            let mut plc_only = hub_config.clone();
+            let (with_ext, _rx, keys) = start(&src_dir, source).await;
+            let ext_config = with_ext.config.clone();
+            with_ext.stop().await.expect("stop");
+            let mut plc_only = ext_config.clone();
             plc_only
                 .connections
                 .retain(|c| c.config != ProtocolConfig::External);
             plc_only
                 .store_config
                 .groups
-                .retain(|g| g.key != keys.hub_group);
+                .retain(|g| g.key != keys.ext_group);
             assert!(!plc_only.has_external_connections());
 
             let dir = TempDir::new();
@@ -1757,15 +1754,15 @@ mod tests {
             .await
             .expect("start without sources");
 
-            let result = collector.apply_config(hub_config, factory).await;
+            let result = collector.apply_config(ext_config, factory).await;
             assert!(
                 matches!(&result, Err(CollectError::Config(m)) if m == MISSING_EXTERNAL_SOURCE),
                 "{:?}",
                 result.map(|r| r.added)
             );
             assert_eq!(collector.config, plc_only, "config unchanged");
-            assert!(!collector.tasks.contains_key(&keys.hub_conn));
-            assert_eq!(collector.status().get(&keys.hub_conn), None);
+            assert!(!collector.tasks.contains_key(&keys.ext_conn));
+            assert_eq!(collector.status().get(&keys.ext_conn), None);
 
             // The PLC task is still running: its reads keep climbing.
             let before = reads.load(Ordering::SeqCst);
@@ -1781,10 +1778,10 @@ mod tests {
             assert_plc_rows_unaffected(&rows(&dir, &keys.plc_group).await);
         }
 
-        /// A config with a hub connection is refused without a source (it
+        /// A config with a push connection is refused without a source (it
         /// could only ever read "not Live").
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_hub_config_without_a_source_is_refused() {
+        async fn an_external_config_without_a_source_is_refused() {
             let dir = TempDir::new();
             let source = MockSource::new(ExternalSnapshot::down(None));
             let (collector, _rx, _keys) = start(&dir, source).await;
@@ -1814,8 +1811,7 @@ mod tests {
         /// exactly `conn:2` emits `plc_disconnected` (and goes Bad + null),
         /// `conn:1` stays Good, and each connection's values are the ones
         /// held under its own key (the same external name carries 1.0 for
-        /// `conn:1` and 2.0 for `conn:2`). A hand-built config, because the
-        /// registry allows a single `hub` row (migration 0019).
+        /// `conn:1` and 2.0 for `conn:2`). A hand-built config.
         struct KeyedSource {
             by_key: Mutex<HashMap<String, ExternalSnapshot>>,
             samples: Mutex<HashMap<String, usize>>,

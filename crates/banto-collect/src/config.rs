@@ -77,8 +77,7 @@ fn tag_key(id: i64) -> String {
 /// [`crate::collector::Collector::apply_config`] uses to tell "this
 /// connection's settings changed" from "identical, leave its task alone".
 ///
-/// #383 段階3 P3: [`Self::External`] is a `"hub"` (or R2a-1b `"push"`)
-/// connection - nothing to dial; its task samples a
+/// R2a-1b: [`Self::External`] is a `"push"` connection - nothing to dial; its task samples a
 /// [`crate::external::ExternalSource`] instead
 /// (`crate::task::run_external_connection`).
 #[derive(Debug, Clone, PartialEq)]
@@ -201,10 +200,10 @@ pub(crate) struct GroupPlan {
     /// Reads in tag order (`requests[i]` <-> `tags[i]` <-> tstore column
     /// `c{i+1}`), each the connection driver's own `parse_address` result
     /// with the tag's kind (R2b-3a-3). Passed straight to
-    /// `crate::CollectClient::read_batch`. Empty for an external (`"hub"`)
+    /// `crate::CollectClient::read_batch`. Empty for an external (`"push"`)
     /// group.
     pub requests: Vec<TagSpec>,
-    /// #383 段階3 P3: for an external (`"hub"`) group, the external name of
+    /// For an external (`"push"`) group, the external key of
     /// each tag in tag order (`external_names[i]` <-> `tags[i]`) - what the
     /// task looks up in the source's snapshot. Empty for a PLC group.
     pub external_names: Vec<String>,
@@ -349,12 +348,10 @@ impl CollectorConfig {
             .collect()
     }
 
-    /// #383 段階3 P3: does this config collect any external (`"hub"` or,
-    /// R2a-1b, `"push"`)
-    /// connection? [`crate::Collector::start_with_sources`] refuses such a
-    /// config without an [`crate::external::ExternalSource`]. For a config
-    /// from the lenient build this means "at least one hub tag is
-    /// collected": an external group with no collectable tag is never
+    /// Does this config collect any external (R2a-1b `"push"`) connection?
+    /// [`crate::Collector::start_with_sources`] refuses such a config without an
+    /// [`crate::external::ExternalSource`]. For a config from the lenient build
+    /// this means "at least one external tag is collected": an external group with no collectable tag is never
     /// planned (`build_config_lenient_inner`), so neither is a connection
     /// left without groups.
     pub fn has_external_connections(&self) -> bool {
@@ -363,13 +360,9 @@ impl CollectorConfig {
             .any(|conn| conn.config == ProtocolConfig::External)
     }
 
-    /// #383 段階3 P4: every external name this config actually samples from
-    /// an external (`"hub"`) connection, sorted and without duplicates. For a
-    /// config from the lenient build this is the post-reconciliation set - a
-    /// tag left out against the Hub catalog (`hubTagNotFound` /
-    /// `hubTagTypeChanged`) is not in it - so a caller can narrow the demand
-    /// it raised before the build to what is really collected, without
-    /// another round-trip to the Hub. Empty for a PLC-only config.
+    /// Every external key this config actually samples from an external
+    /// (`"push"`) connection, sorted and without duplicates. A tag the build
+    /// left out is not in it. Empty for a PLC-only config.
     pub fn external_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .connections
@@ -382,33 +375,6 @@ impl CollectorConfig {
         names.dedup();
         names
     }
-}
-
-/// #383 段階3 P3: the Hub catalog the lenient build reconciles hub tags
-/// against - external name -> the Hub's `data_type` for that tag (H3:
-/// identity is the external name).
-pub type HubCatalog = HashMap<String, String>;
-
-/// #383 段階3 P3: whether the calling runtime can collect `"hub"`
-/// connections, passed to [`build_config_lenient_with_thresholds`].
-///
-/// | value | a `"hub"` connection is |
-/// | --- | --- |
-/// | [`Self::Unavailable`] | excluded ([`ExclusionReason::HubSourceUnavailable`]) with its groups and tags |
-/// | [`Self::NotConfigured`] | excluded ([`ExclusionReason::HubNotConfigured`]) with its groups and tags |
-/// | [`Self::Available`] with a catalog | collected; a tag missing from the catalog or whose data type differs is excluded alone ([`ExclusionReason::HubTagNotFound`] / [`ExclusionReason::HubTagTypeChanged`], #414's "外して残りを動かす") |
-/// | [`Self::Available`] without a catalog | collected, nothing reconciled (the Hub could not be asked at start; a tag it does not have reads Bad until the next start) |
-#[derive(Debug, Clone, Copy)]
-pub enum HubSource<'a> {
-    /// This runtime has no Hub subscription at all (banto-hub, ChronoGazer's
-    /// `banto-serve` which has no OS keyring).
-    Unavailable,
-    /// The runtime could subscribe, but no Hub connection is set up
-    /// (ChronoGazer's `hub.record` is absent).
-    NotConfigured,
-    /// The runtime subscribes; `catalog` is the Hub's tag list read at
-    /// start, if it could be read.
-    Available { catalog: Option<&'a HubCatalog> },
 }
 
 /// One logical, point-in-time registry input used by both catalog and
@@ -616,7 +582,7 @@ pub fn build_config_from_with_registry(
     registry: &DriverRegistry,
 ) -> Result<CollectorConfig, CollectError> {
     let (config, exclusions) =
-        build_config_lenient_inner(snapshot, ThresholdSource::None, None, push, registry);
+        build_config_lenient_inner(snapshot, ThresholdSource::None, push, registry);
     match exclusions.iter().find_map(ConfigExclusion::strict_error) {
         Some(err) => Err(err),
         None => Ok(config),
@@ -731,36 +697,12 @@ pub enum ExclusionReason {
     /// is no reason to exclude (R2b-5b: its session is the value layer's
     /// `SimDevice`, for any broker-managed protocol).
     UnsupportedProtocol { protocol: String },
-    /// #383 段階3 P3: a `"hub"` connection (banto-hub as a source,
-    /// `banto_tags::HUB_PROTOCOL`) in a runtime that cannot subscribe to the
-    /// Hub ([`HubSource::Unavailable`]: banto-hub itself, ChronoGazer's
-    /// `banto-serve`). The connection - and its groups and tags as cascades -
-    /// is left out, and the rest keeps running (#414). (P2 called this
-    /// `hubSourceNotYetCollected`; P3 added the sampler, so the reason is now
-    /// about the runtime, not the crate.)
-    HubSourceUnavailable,
     /// R2a-1b (docs/hub/banto-hub-ingest-design.md §4.1): a `"push"` connection
     /// (`banto_tags::PUSH_PROTOCOL`) in a runtime that cannot receive pushed
     /// values ([`PushSource::Unavailable`]: ChronoGazer, and every build that
-    /// is not banto-hub's ingest-enabled one). Cascades like
-    /// [`Self::HubSourceUnavailable`]: the connection is left out with its
-    /// groups and tags, the rest keeps running.
+    /// is not banto-hub's ingest-enabled one). The connection is left out with
+    /// its groups and tags as cascades, the rest keeps running (#414).
     PushSourceUnavailable,
-    /// #383 段階3 P3: a `"hub"` connection while no Hub connection is set up
-    /// ([`HubSource::NotConfigured`]). Cascades like the one above.
-    HubNotConfigured,
-    /// #383 段階3 P3 (H3): a hub tag whose external name is not in the Hub's
-    /// catalog at collection start (deleted / renamed on the Hub, or not
-    /// visible to this key). The tag alone is left out.
-    HubTagNotFound { external_name: String },
-    /// #383 段階3 P3 (H3): a hub tag whose registered data type no longer
-    /// matches the Hub's. The tag alone is left out (its column type would
-    /// lie).
-    HubTagTypeChanged {
-        external_name: String,
-        registered: String,
-        catalog: String,
-    },
     /// `collection_groups.period_ms` does not fit `u32`.
     InvalidPeriod { period_ms: i64 },
     /// The stored tag's address/data type cannot be read by its driver.
@@ -770,8 +712,8 @@ pub enum ExclusionReason {
         issue: TagExclusionCause,
     },
     /// R2b-1d (docs/hub/banto-hub-connection-settings-design.md §4.4): the connection's
-    /// `protocol` is not in the caller's driver registry - a `"hub"` row in banto-hub
-    /// (the Hub registers no `hub` driver), or a plugin that was removed. The row is
+    /// `protocol` is not in the caller's driver registry - a plugin that was removed,
+    /// or an unknown protocol written by hand. The row is
     /// kept (never deleted or reinterpreted as another protocol, plugin-design §7.5);
     /// only this connection is left out. Only a build given a registry
     /// ([`build_config_from_with_registry`]) raises it.
@@ -797,11 +739,7 @@ impl ExclusionReason {
     pub fn code(&self) -> &'static str {
         match self {
             ExclusionReason::UnsupportedProtocol { .. } => "unsupportedProtocol",
-            ExclusionReason::HubSourceUnavailable => "hubSourceUnavailable",
             ExclusionReason::PushSourceUnavailable => "pushSourceUnavailable",
-            ExclusionReason::HubNotConfigured => "hubNotConfigured",
-            ExclusionReason::HubTagNotFound { .. } => "hubTagNotFound",
-            ExclusionReason::HubTagTypeChanged { .. } => "hubTagTypeChanged",
             ExclusionReason::InvalidPeriod { .. } => "invalidPeriod",
             ExclusionReason::InvalidTag { issue, .. } => issue.code(),
             ExclusionReason::DriverUnavailable { .. } => "driverUnavailable",
@@ -819,29 +757,12 @@ impl ExclusionReason {
         match self {
             ExclusionReason::UnsupportedProtocol { protocol } => {
                 format!(
-                    "プロトコル {protocol} は収集に未対応です（broker が読むドライバと hub のみ。シミュレーションは modbus-tcp / slmp のみ）"
+                    "プロトコル {protocol} は収集に未対応です（broker が読むドライバのみ。シミュレーションは modbus-tcp / slmp のみ）"
                 )
-            }
-            ExclusionReason::HubSourceUnavailable => {
-                "この実行形態では Hub 経由の接続から収集できません".to_string()
             }
             ExclusionReason::PushSourceUnavailable => {
                 "この実行形態では push 接続から収集できません".to_string()
             }
-            ExclusionReason::HubNotConfigured => {
-                "Hub への接続が設定されていないため収集しません（Hub に接続してから収集を再起動してください）"
-                    .to_string()
-            }
-            ExclusionReason::HubTagNotFound { external_name } => format!(
-                "Hub のタグ一覧に {external_name} が見つからないため収集しません（Hub で削除・改名されたか、このキーでは見えません）"
-            ),
-            ExclusionReason::HubTagTypeChanged {
-                external_name,
-                registered,
-                catalog,
-            } => format!(
-                "Hub のタグ {external_name} のデータ型が変わったため収集しません（登録: {registered} / Hub: {catalog}）"
-            ),
             ExclusionReason::InvalidPeriod { period_ms } => {
                 format!("収集周期（period_ms）が不正です: {period_ms}")
             }
@@ -925,26 +846,10 @@ impl ConfigExclusion {
         let name = &self.name;
         let message = match &self.reason {
             ExclusionReason::UnsupportedProtocol { protocol } => format!(
-                "接続 {name} のプロトコル {protocol} は収集に未対応です（broker が読むドライバと hub のみ。シミュレーションは modbus-tcp / slmp のみ）"
-            ),
-            ExclusionReason::HubSourceUnavailable => format!(
-                "接続 {name} は Hub 経由の接続です。この実行形態では Hub 経由の接続から収集できません"
+                "接続 {name} のプロトコル {protocol} は収集に未対応です（broker が読むドライバのみ。シミュレーションは modbus-tcp / slmp のみ）"
             ),
             ExclusionReason::PushSourceUnavailable => format!(
                 "接続 {name} は push 接続です。この実行形態では push 接続から収集できません"
-            ),
-            ExclusionReason::HubNotConfigured => format!(
-                "接続 {name} は Hub 経由の接続ですが、Hub への接続が設定されていません"
-            ),
-            ExclusionReason::HubTagNotFound { external_name } => {
-                format!("タグ {name} の Hub のタグ {external_name} が Hub に見つかりません")
-            }
-            ExclusionReason::HubTagTypeChanged {
-                external_name,
-                registered,
-                catalog,
-            } => format!(
-                "タグ {name} の Hub のタグ {external_name} のデータ型が変わりました（登録: {registered} / Hub: {catalog}）"
             ),
             ExclusionReason::InvalidPeriod { period_ms } => {
                 format!("グループ {name} の period_ms が不正です: {period_ms}")
@@ -1005,13 +910,6 @@ impl ConfigExclusion {
 /// #533: every tag gets **no** limits (the registry has no threshold
 /// columns any more), so a collector built from this raises no
 /// `threshold_*` event.
-///
-/// #383 段階3 P3: a `"hub"` connection is excluded - this is the builder
-/// banto-hub's strict path shares, and banto-hub never subscribes to a Hub.
-/// Since R2b-3a-3 the reason is the driver check's
-/// [`ExclusionReason::DriverUnavailable`] (banto-hub registers no `hub`
-/// driver), as in the strict build; ChronoGazer's builders say
-/// [`ExclusionReason::HubSourceUnavailable`] ([`HubSource::Unavailable`]).
 pub fn build_config_lenient_from(
     snapshot: &RegistrySnapshot,
     drivers: &DriverRegistry,
@@ -1019,9 +917,6 @@ pub fn build_config_lenient_from(
     build_config_lenient_inner(
         snapshot,
         ThresholdSource::None,
-        // The strict build's twin (banto-hub): a `hub` row is the driver
-        // check's, like the strict build's (`resolve_connection`'s doc).
-        None,
         PushSource::Unavailable,
         drivers,
     )
@@ -1038,22 +933,17 @@ pub fn build_config_lenient_from(
 /// Hub は警報を判定しない). The caller is responsible for the
 /// `ll <= l <= h <= hh` ordering of what it supplies (see [`Thresholds`]).
 ///
-/// #383 段階3 P3: `hub` says whether the caller can collect `"hub"`
-/// connections and, if so, which Hub catalog to reconcile their tags
-/// against ([`HubSource`]'s table). Only an [`HubSource::Available`] build
-/// produces external connection plans, which then need an
-/// [`crate::external::ExternalSource`] at
-/// [`crate::Collector::start_with_sources`].
+/// #1324 段 5: the `"hub"` protocol is gone (migration `0028` of `banto-tags`
+/// deletes such rows); a row that still says `hub` is the driver check's
+/// [`ExclusionReason::DriverUnavailable`] like any unknown protocol.
 pub fn build_config_lenient_with_thresholds(
     snapshot: &RegistrySnapshot,
     thresholds: &HashMap<i64, Thresholds>,
-    hub: HubSource<'_>,
     drivers: &DriverRegistry,
 ) -> (CollectorConfig, Vec<ConfigExclusion>) {
     build_config_lenient_inner(
         snapshot,
         ThresholdSource::Supplied(thresholds),
-        Some(hub),
         PushSource::Unavailable,
         drivers,
     )
@@ -1066,7 +956,7 @@ pub fn build_config_lenient_with_thresholds(
 /// | value | a `"push"` connection is |
 /// | --- | --- |
 /// | [`Self::Unavailable`] | excluded ([`ExclusionReason::PushSourceUnavailable`]) with its groups and tags - ChronoGazer, and every existing entry point |
-/// | [`Self::Available`] | collected as [`ProtocolConfig::External`] (key = trimmed address, no scaling), like a `"hub"` connection; a group without a collectable tag is not planned |
+/// | [`Self::Available`] | collected as [`ProtocolConfig::External`] (key = trimmed address, no scaling); a group without a collectable tag is not planned |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushSource {
     Unavailable,
@@ -1074,21 +964,18 @@ pub enum PushSource {
 }
 
 /// How one enabled connection is collected, once its row is understood.
-enum ResolvedConnection<'a> {
+enum ResolvedConnection {
     /// Read through its broker session.
     Plc(ProtocolConfig),
-    /// Sampled from an [`crate::external::ExternalSource`] (#383 段階3 P3).
-    Hub { catalog: Option<&'a HubCatalog> },
-    /// Received from pushed values (R2a-1b): same [`ProtocolConfig::External`]
-    /// plan as `Hub`, but the key is the sender's own name and nothing is
-    /// reconciled against a catalog.
+    /// Received from pushed values (R2a-1b), read through an
+    /// [`crate::external::ExternalSource`] ([`ProtocolConfig::External`]); the
+    /// key is the sender's own name.
     Push,
 }
 
 fn build_config_lenient_inner(
     snapshot: &RegistrySnapshot,
     threshold_source: ThresholdSource<'_>,
-    hub: Option<HubSource<'_>>,
     push: PushSource,
     drivers: &DriverRegistry,
 ) -> (CollectorConfig, Vec<ConfigExclusion>) {
@@ -1147,15 +1034,6 @@ fn build_config_lenient_inner(
     //
     // (Neither of these is a `ConfigExclusion`: they are not collected by
     // design, not "left out because broken".)
-    //
-    // #383 段階3 P2/P3: a `"hub"` connection ([`PlcConnection::is_hub_source`])
-    // is deliberately NOT filtered here. It is collected through an external
-    // source when the caller can ([`HubSource::Available`]); otherwise
-    // `resolve_connection` below turns it into an explicit
-    // [`ExclusionReason::HubSourceUnavailable`] / [`ExclusionReason::HubNotConfigured`],
-    // which takes its groups and tags with it as cascades and leaves every
-    // other connection running (#414's "外して残りを動かす") - silently
-    // contributing nothing would hide its tags' missing history.
     let mut enabled_connections: Vec<&PlcConnection> = connections
         .iter()
         .filter(|c| c.enabled && c.protocol != "virtual" && !c.is_db_source())
@@ -1170,7 +1048,7 @@ fn build_config_lenient_inner(
         let mut conn_groups = groups_by_connection.remove(&conn.id).unwrap_or_default();
         conn_groups.sort_by_key(|g| g.id);
 
-        let resolved = match resolve_connection(conn, hub, push, drivers) {
+        let resolved = match resolve_connection(conn, push, drivers) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 // The connection first (it is what needs fixing), then
@@ -1267,21 +1145,6 @@ fn build_config_lenient_inner(
                             continue;
                         }
                     },
-                    ResolvedConnection::Hub { catalog } => match hub_external_name(tag, *catalog) {
-                        Ok(name) => {
-                            external_names.push(name);
-                            // The Hub delivers engineering values (its own
-                            // scaling is already applied), so a scaling on
-                            // the registry row is never applied again here.
-                            None
-                        }
-                        Err(reason) => {
-                            // #383 段階3 P3 (H3, #414): this tag alone is
-                            // left out; the rest of the group collects.
-                            exclusions.push(ConfigExclusion::tag(tag, reason));
-                            continue;
-                        }
-                    },
                 };
                 readable_tags.push(tag);
                 tag_plans.push(TagPlan {
@@ -1321,22 +1184,14 @@ fn build_config_lenient_inner(
                 continue;
             };
 
-            // #383 段階3 P3（PR #578 レビュー）: an external (`"hub"`) group
+            // #383 段階3 P3（PR #578 レビュー）: an external (`"push"`) group
             // with no collectable tag left (none registered, or every one
-            // excluded - vanished from / retyped on the Hub) is not planned
-            // at all - no task, no store group. A PLC group keeps the old
-            // behaviour (an empty group still gets a store group). So an
-            // external connection is in the plan **iff it collects at least
-            // one tag**, which is exactly what
-            // [`CollectorConfig::has_external_connections`] answers: a caller
-            // deciding "do I still need the Hub subscription for this run"
-            // (ChronoGazer's demand) cannot be told "yes" for a connection
-            // that records nothing.
-            if matches!(
-                resolved,
-                ResolvedConnection::Hub { .. } | ResolvedConnection::Push
-            ) && tag_plans.is_empty()
-            {
+            // excluded) is not planned at all - no task, no store group. A
+            // PLC group keeps the old behaviour (an empty group still gets a
+            // store group). So an external connection is in the plan **iff it
+            // collects at least one tag**, which is exactly what
+            // [`CollectorConfig::has_external_connections`] answers.
+            if matches!(resolved, ResolvedConnection::Push) && tag_plans.is_empty() {
                 continue;
             }
 
@@ -1367,12 +1222,9 @@ fn build_config_lenient_inner(
         store_groups.extend(conn_store_groups);
         let (config, simulation) = match resolved {
             ResolvedConnection::Plc(client_config) => (client_config, conn.simulation),
-            // Connection-level simulation does not apply to a Hub connection
-            // (banto-tags stores it as `false`; the Hub labels its own
-            // simulated values, `crate::external`).
-            ResolvedConnection::Hub { .. } | ResolvedConnection::Push => {
-                (ProtocolConfig::External, false)
-            }
+            // Connection-level simulation does not apply to a push connection
+            // (banto-tags stores it as `false`).
+            ResolvedConnection::Push => (ProtocolConfig::External, false),
         };
         connection_plans.push(ConnectionPlan {
             key: connection_key(conn.id),
@@ -1397,13 +1249,6 @@ fn build_config_lenient_inner(
 /// `snapshot` - "which registry items would be left out if collection were
 /// started now". For a registry editor's marks (chronogazer's `/tags`), so
 /// the verdict comes from the one builder instead of a re-implementation.
-///
-/// #383 段階3 P3: these marks are about **the registry's own content**, so
-/// a `"hub"` connection is judged as collectable without a catalog
-/// ([`HubSource::Available`] with `catalog: None`). Whether this runtime can
-/// reach a Hub, and whether a hub tag still exists on the Hub, are facts of
-/// a running collection, not of the registry - they show up in the running
-/// collector's own exclusion list (the build at collection start), not here.
 pub fn config_exclusions(
     snapshot: &RegistrySnapshot,
     drivers: &DriverRegistry,
@@ -1411,7 +1256,6 @@ pub fn config_exclusions(
     build_config_lenient_inner(
         snapshot,
         ThresholdSource::None,
-        Some(HubSource::Available { catalog: None }),
         PushSource::Unavailable,
         drivers,
     )
@@ -1419,19 +1263,12 @@ pub fn config_exclusions(
 }
 
 /// Understand one enabled connection row: read through the broker
-/// (a session-type driver), sampled from the Hub (`hub`, when `hub` allows it),
-/// received from pushed values (`push`, when `push` allows it), or excluded
-/// with the reason.
+/// (a session-type driver), received from pushed values (`push`, when `push`
+/// allows it), or excluded with the reason.
 ///
-/// Order (R2b-3a-3): a `push` row in a runtime without a push source, and a
-/// `hub` row in a build that says how this runtime samples the Hub
-/// (`hub = Some(..)`: ChronoGazer's builders and the registry-editor marks),
-/// are decided by the runtime ([`PushSource`] / [`HubSource`]) before the
-/// driver check - neither is a driver of ChronoGazer's registry, and neither
-/// has a session to dial. The strict builds (`hub = None`, banto-hub's) keep
-/// the R2b-1d order: a hand-written `hub` row is the driver check's
-/// [`ExclusionReason::DriverUnavailable`] (banto-hub registers no `hub`
-/// driver; its migration report says so).
+/// Order (R2b-3a-3): a `push` row in a runtime without a push source is
+/// decided by the runtime ([`PushSource`]) before the driver check - it is not
+/// a driver of ChronoGazer's registry and has no session to dial.
 /// Every other row is checked against the registry first (R2b-1d,
 /// docs/hub/banto-hub-connection-settings-design.md §4.4・§7: a row the registry
 /// does not know - an unknown protocol, a removed plugin -, whose settings the
@@ -1440,31 +1277,19 @@ pub fn config_exclusions(
 /// the broker reads its driver (`banto_broker::is_broker_managed`, the same
 /// predicate as the session sync), `simulation = true` rows included (R2b-5b:
 /// a simulated session is the value layer's `SimDevice`, never the wire).
-fn resolve_connection<'a>(
+fn resolve_connection(
     conn: &PlcConnection,
-    hub: Option<HubSource<'a>>,
     push: PushSource,
     drivers: &DriverRegistry,
-) -> Result<ResolvedConnection<'a>, ExclusionReason> {
+) -> Result<ResolvedConnection, ExclusionReason> {
     if conn.protocol == PUSH_PROTOCOL && push == PushSource::Unavailable {
         return Err(ExclusionReason::PushSourceUnavailable);
-    }
-    if let (true, Some(hub)) = (conn.is_hub_source(), hub) {
-        return match hub {
-            HubSource::Unavailable => Err(ExclusionReason::HubSourceUnavailable),
-            HubSource::NotConfigured => Err(ExclusionReason::HubNotConfigured),
-            HubSource::Available { catalog } => Ok(ResolvedConnection::Hub { catalog }),
-        };
     }
     if let Some(reason) = driver_exclusion(conn, drivers) {
         return Err(reason);
     }
     if conn.protocol == PUSH_PROTOCOL {
         return Ok(ResolvedConnection::Push);
-    }
-    if conn.is_hub_source() {
-        // A registry with a `hub` driver and no hub runtime: still not ours.
-        return Err(ExclusionReason::HubSourceUnavailable);
     }
     // R2b-3a-3 (design §4.3): planned exactly when the broker reads the
     // driver - the same predicate the session sync filters on
@@ -1487,41 +1312,6 @@ fn resolve_connection<'a>(
             dial: None,
         },
     )))
-}
-
-/// #383 段階3 P3: a hub tag's external name, if the tag can be collected -
-/// its data type must be one the store knows, and (when the Hub's catalog
-/// could be read at start, H3) the external name must still be on the Hub
-/// with the same data type. The registry already enforced the external-name
-/// shape and "not string, not writable" on save
-/// (`banto_tags::validate_hub_tag_address`).
-fn hub_external_name(tag: &Tag, catalog: Option<&HubCatalog>) -> Result<String, ExclusionReason> {
-    if banto_tags::tag_kind(&tag.data_type, tag.string_length, &tag.string_encoding).is_none() {
-        return Err(ExclusionReason::InvalidTag {
-            address: tag.address.clone(),
-            data_type: tag.data_type.clone(),
-            issue: TagExclusionCause::UnknownDataType,
-        });
-    }
-    let name = tag.address.trim().to_string();
-    if let Some(catalog) = catalog {
-        match catalog.get(&name) {
-            None => {
-                return Err(ExclusionReason::HubTagNotFound {
-                    external_name: name,
-                })
-            }
-            Some(hub_type) if *hub_type != tag.data_type => {
-                return Err(ExclusionReason::HubTagTypeChanged {
-                    external_name: name,
-                    registered: tag.data_type.clone(),
-                    catalog: hub_type.clone(),
-                })
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(name)
 }
 
 /// R2a-1b: a push tag's external key - the trimmed `address` (the registry
@@ -1565,7 +1355,7 @@ fn build_spec(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use banto_driver_api::DataType;
     use banto_plc::Address;
@@ -1948,12 +1738,8 @@ mod tests {
                 ll: Some(5.0),
             },
         )]);
-        let (config, exclusions) = build_config_lenient_with_thresholds(
-            &snapshot,
-            &supplied,
-            HubSource::Unavailable,
-            drivers(),
-        );
+        let (config, exclusions) =
+            build_config_lenient_with_thresholds(&snapshot, &supplied, drivers());
         assert!(exclusions.is_empty());
         let tags = &config.connections[0].groups[0].tags;
         assert_eq!(tags[0].key, format!("tag:{}", unlisted.id));
@@ -2506,298 +2292,6 @@ mod tests {
             "only the PLC connection should be collected - the postgres one is not a PLC pipeline participant"
         );
         assert_eq!(config.connections[0].key, format!("conn:{}", real_conn.id));
-    }
-
-    /// A registry with one PLC connection (`T1` at `40001`) and one `"hub"`
-    /// connection whose group holds `HT` (`PLC9.G.Temp`, `f64`), `Gone`
-    /// (`PLC9.G.Gone`, `f64`) and `Retyped` (`PLC9.G.Retyped`, `i16`).
-    /// Returns `(pool, plc conn id, plc group id, hub conn id, hub group id,
-    /// [HT, Gone, Retyped] tag ids)`.
-    async fn registry_with_a_hub_connection() -> (SqlitePool, i64, i64, i64, i64, [i64; 3]) {
-        let pool = registry().await;
-        let plc_svc = PlcConnectionService::new(pool.clone());
-        let real_conn = plc_svc.create(conn_input("PLC1", 502)).await.unwrap();
-        let group = CollectionGroupService::new(pool.clone())
-            .create(group_input("G1", real_conn.id, 1_000))
-            .await
-            .unwrap();
-        let tag_svc = TagService::new(pool.clone());
-        tag_svc
-            .create(tag_input("T1", group.id, "40001"))
-            .await
-            .unwrap();
-
-        let mut hub_input = conn_input("Hub", 0);
-        hub_input.protocol = banto_tags::HUB_PROTOCOL.to_string();
-        let hub = plc_svc.create(hub_input).await.unwrap();
-        let mut hub_group_input = group_input("HG", hub.id, 1_000);
-        hub_group_input.default_writable = false;
-        let hub_group = CollectionGroupService::new(pool.clone())
-            .create(hub_group_input)
-            .await
-            .unwrap();
-        let mut ids = [0_i64; 3];
-        for (slot, (name, address, data_type)) in [
-            ("HT", "PLC9.G.Temp", "f64"),
-            ("Gone", "PLC9.G.Gone", "f64"),
-            ("Retyped", "PLC9.G.Retyped", "i16"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut input = tag_input(name, hub_group.id, address);
-            input.data_type = data_type.to_string();
-            ids[slot] = tag_svc.create(input).await.unwrap().id;
-        }
-        (pool, real_conn.id, group.id, hub.id, hub_group.id, ids)
-    }
-
-    /// #383 段階3 P4 (2026-10-11 owner decision): a **disabled** `"hub"`
-    /// connection is left out of collection exactly like a disabled PLC
-    /// connection - not planned, no exclusion listed (disabling is a choice,
-    /// not an error), its tags' external names not sampled - even where the
-    /// runtime can collect hub connections and the catalog has every tag.
-    #[tokio::test]
-    async fn a_disabled_hub_connection_is_not_collected() {
-        let (pool, plc_id, _plc_group, hub_id, _hub_group, _ids) =
-            registry_with_a_hub_connection().await;
-        let plc_svc = PlcConnectionService::new(pool.clone());
-        let mut hub_input = conn_input("Hub", 0);
-        hub_input.protocol = banto_tags::HUB_PROTOCOL.to_string();
-        hub_input.enabled = false;
-        plc_svc.update(hub_id, hub_input).await.unwrap();
-        let snapshot = RegistrySnapshot::load(&pool).await.unwrap();
-        let catalog: HubCatalog = HashMap::from([
-            ("PLC9.G.Temp".to_string(), "f64".to_string()),
-            ("PLC9.G.Gone".to_string(), "f64".to_string()),
-            ("PLC9.G.Retyped".to_string(), "i16".to_string()),
-        ]);
-        let (config, exclusions) = build_config_lenient_with_thresholds(
-            &snapshot,
-            &HashMap::new(),
-            HubSource::Available {
-                catalog: Some(&catalog),
-            },
-            drivers(),
-        );
-        assert!(!config.has_external_connections());
-        assert!(config.external_names().is_empty());
-        assert!(exclusions.is_empty(), "{exclusions:?}");
-        let keys: Vec<&str> = config.connections.iter().map(|c| c.key.as_str()).collect();
-        assert_eq!(keys, vec![format!("conn:{plc_id}").as_str()]);
-    }
-
-    /// #383 段階3 P3: where the runtime cannot collect a `"hub"` connection
-    /// (banto-hub, `banto-serve`) it is left out with an explicit reason -
-    /// the connection as [`ExclusionReason::HubSourceUnavailable`] (or
-    /// [`ExclusionReason::HubNotConfigured`] when no Hub is set up), its
-    /// group and tags as cascades - while the PLC connection next to it is
-    /// still collected (#414: 外して残りを動かす). The strict build
-    /// (banto-hub) fails on it, and the hub tags' external-name addresses
-    /// are never handed to the PLC address interpreter.
-    #[tokio::test]
-    async fn a_hub_connection_is_excluded_where_the_runtime_cannot_collect_it() {
-        let (pool, plc_id, plc_group, hub_id, hub_group, ids) =
-            registry_with_a_hub_connection().await;
-        let snapshot = RegistrySnapshot::load(&pool).await.unwrap();
-
-        for (source, code, message) in [
-            (
-                HubSource::Unavailable,
-                "hubSourceUnavailable",
-                "この実行形態では Hub 経由の接続から収集できません",
-            ),
-            (
-                HubSource::NotConfigured,
-                "hubNotConfigured",
-                "Hub への接続が設定されていないため収集しません（Hub に接続してから収集を再起動してください）",
-            ),
-        ] {
-            let (config, exclusions) =
-                build_config_lenient_with_thresholds(&snapshot, &HashMap::new(), source, drivers());
-            assert_eq!(config.connections.len(), 1);
-            assert_eq!(config.connections[0].key, format!("conn:{plc_id}"));
-            assert!(!config.has_external_connections());
-            assert_eq!(config.store_config.groups.len(), 1);
-            assert_eq!(
-                config.store_config.groups[0].key,
-                format!("grp:{plc_group}")
-            );
-            let listed: Vec<(ExclusionUnit, i64, &str)> = exclusions
-                .iter()
-                .map(|e| (e.unit, e.id, e.reason.code()))
-                .collect();
-            assert_eq!(
-                listed,
-                vec![
-                    (ExclusionUnit::Connection, hub_id, code),
-                    (ExclusionUnit::Group, hub_group, "connectionExcluded"),
-                    (ExclusionUnit::Tag, ids[0], "connectionExcluded"),
-                    (ExclusionUnit::Tag, ids[1], "connectionExcluded"),
-                    (ExclusionUnit::Tag, ids[2], "connectionExcluded"),
-                ]
-            );
-            assert_eq!(exclusions[0].reason.message(), message);
-        }
-
-        // banto-hub's builds (strict and its lenient twin): R2b-3a-3 - a `hub`
-        // row is the driver check's there (banto-hub registers no `hub` driver).
-        let (_, exclusions) = build_config_lenient_from(&snapshot, drivers());
-        assert_eq!(
-            exclusions[0].reason,
-            ExclusionReason::DriverUnavailable {
-                protocol: "hub".to_string()
-            }
-        );
-        match build_config_from(&snapshot, drivers()) {
-            Err(CollectError::Config(message)) => {
-                assert_eq!(
-                    message,
-                    "接続 Hub のプロトコル hub のドライバがありません（接続は残しています）"
-                );
-            }
-            other => panic!("the strict build must refuse a hub connection, got {other:?}"),
-        }
-    }
-
-    /// #383 段階3 P3: where the runtime can collect it, a `"hub"` connection
-    /// becomes an external plan sampling each tag's external name, in tag
-    /// order, with no scaling and no simulation. Against the Hub catalog
-    /// (H3), a tag that vanished and one whose data type changed are left
-    /// out **alone** with their reasons, the rest of the group and the PLC
-    /// connection keep running (#414). Without a catalog nothing is
-    /// reconciled. The registry marks (`config_exclusions`) judge only the
-    /// registry, so they list nothing for a well-formed hub connection.
-    #[tokio::test]
-    async fn an_available_hub_is_collected_and_reconciled_against_its_catalog() {
-        let (pool, plc_id, _plc_group, hub_id, hub_group, ids) =
-            registry_with_a_hub_connection().await;
-        let snapshot = RegistrySnapshot::load(&pool).await.unwrap();
-
-        let catalog: HubCatalog = HashMap::from([
-            ("PLC9.G.Temp".to_string(), "f64".to_string()),
-            ("PLC9.G.Retyped".to_string(), "f32".to_string()),
-            ("PLC9.G.Other".to_string(), "bit".to_string()),
-        ]);
-        let (config, exclusions) = build_config_lenient_with_thresholds(
-            &snapshot,
-            &HashMap::new(),
-            HubSource::Available {
-                catalog: Some(&catalog),
-            },
-            drivers(),
-        );
-        assert!(config.has_external_connections());
-        // P4: the post-reconciliation set - the vanished and retyped tags are
-        // not sampled, so they are not in it.
-        assert_eq!(config.external_names(), vec!["PLC9.G.Temp".to_string()]);
-        let keys: Vec<&str> = config.connections.iter().map(|c| c.key.as_str()).collect();
-        let (plc_key, hub_key) = (format!("conn:{plc_id}"), format!("conn:{hub_id}"));
-        assert_eq!(keys, vec![plc_key.as_str(), hub_key.as_str()]);
-        let hub_plan = &config.connections[1];
-        assert_eq!(hub_plan.config, ProtocolConfig::External);
-        assert!(!hub_plan.simulation);
-        assert_eq!(hub_plan.groups.len(), 1);
-        assert_eq!(hub_plan.groups[0].key, format!("grp:{hub_group}"));
-        assert!(hub_plan.groups[0].requests.is_empty());
-        assert_eq!(hub_plan.groups[0].external_names, vec!["PLC9.G.Temp"]);
-        let tag_keys: Vec<&str> = hub_plan.groups[0]
-            .tags
-            .iter()
-            .map(|t| t.key.as_str())
-            .collect();
-        assert_eq!(tag_keys, vec![format!("tag:{}", ids[0]).as_str()]);
-        assert_eq!(hub_plan.groups[0].tags[0].scaling, None);
-        // The hub group gets a store group with only the surviving column.
-        let hub_store = config
-            .store_config
-            .groups
-            .iter()
-            .find(|g| g.key == format!("grp:{hub_group}"))
-            .expect("hub store group");
-        assert_eq!(hub_store.tags.len(), 1);
-        assert_eq!(hub_store.tags[0].data_type, "f64");
-
-        assert_eq!(
-            exclusions,
-            vec![
-                ConfigExclusion {
-                    unit: ExclusionUnit::Tag,
-                    id: ids[1],
-                    key: format!("tag:{}", ids[1]),
-                    name: "Gone".to_string(),
-                    reason: ExclusionReason::HubTagNotFound {
-                        external_name: "PLC9.G.Gone".to_string(),
-                    },
-                },
-                ConfigExclusion {
-                    unit: ExclusionUnit::Tag,
-                    id: ids[2],
-                    key: format!("tag:{}", ids[2]),
-                    name: "Retyped".to_string(),
-                    reason: ExclusionReason::HubTagTypeChanged {
-                        external_name: "PLC9.G.Retyped".to_string(),
-                        registered: "i16".to_string(),
-                        catalog: "f32".to_string(),
-                    },
-                },
-            ]
-        );
-        assert_eq!(exclusions[0].reason.code(), "hubTagNotFound");
-        assert_eq!(exclusions[1].reason.code(), "hubTagTypeChanged");
-        assert_eq!(
-            exclusions[1].reason.message(),
-            "Hub のタグ PLC9.G.Retyped のデータ型が変わったため収集しません（登録: i16 / Hub: f32）"
-        );
-
-        // Without a catalog: every hub tag is collected, nothing reconciled.
-        let (config, exclusions) = build_config_lenient_with_thresholds(
-            &snapshot,
-            &HashMap::new(),
-            HubSource::Available { catalog: None },
-            drivers(),
-        );
-        assert!(exclusions.is_empty(), "{exclusions:?}");
-        assert_eq!(
-            config.connections[1].groups[0].external_names,
-            vec!["PLC9.G.Temp", "PLC9.G.Gone", "PLC9.G.Retyped"]
-        );
-        assert!(config_exclusions(&snapshot, drivers()).is_empty());
-
-        // PR #578 review: when **every** hub tag is excluded, the hub group and
-        // connection are not planned at all (nothing to collect through
-        // them), so `has_external_connections` is false and the caller can
-        // drop its Hub demand. The exclusions still list each tag.
-        let retyped_everything: HubCatalog = HashMap::from([
-            ("PLC9.G.Temp".to_string(), "i32".to_string()),
-            ("PLC9.G.Retyped".to_string(), "f32".to_string()),
-        ]);
-        let (config, exclusions) = build_config_lenient_with_thresholds(
-            &snapshot,
-            &HashMap::new(),
-            HubSource::Available {
-                catalog: Some(&retyped_everything),
-            },
-            drivers(),
-        );
-        assert!(!config.has_external_connections());
-        assert!(config.external_names().is_empty());
-        let keys: Vec<&str> = config.connections.iter().map(|c| c.key.as_str()).collect();
-        assert_eq!(keys, vec![plc_key.as_str()]);
-        assert!(config
-            .store_config
-            .groups
-            .iter()
-            .all(|g| g.key != format!("grp:{hub_group}")));
-        let codes: Vec<(i64, &str)> = exclusions.iter().map(|e| (e.id, e.reason.code())).collect();
-        assert_eq!(
-            codes,
-            vec![
-                (ids[0], "hubTagTypeChanged"),
-                (ids[1], "hubTagNotFound"),
-                (ids[2], "hubTagTypeChanged"),
-            ]
-        );
     }
 
     #[tokio::test]
@@ -3630,7 +3124,6 @@ mod tests {
         let (config, exclusions) = build_config_lenient_inner(
             &snapshot,
             ThresholdSource::None,
-            None,
             PushSource::Available,
             push_drivers(),
         );
@@ -3662,7 +3155,6 @@ mod tests {
             let (config, _) = build_config_lenient_inner(
                 &snapshot,
                 ThresholdSource::None,
-                None,
                 PushSource::Available,
                 push_drivers(),
             );
@@ -3717,7 +3209,7 @@ mod tests {
     #[test]
     fn existing_entry_points_never_plan_a_push_connection() {
         let mut snapshot = push_snapshot();
-        // A hub-less PLC next to it, to show the rest still runs.
+        // A PLC next to it, to show the rest still runs.
         snapshot.connections.push(PlcConnection {
             protocol: "modbus-tcp".to_string(),
             // R2b-3a-3: the plan reads `settings` (what the broker dials with).
@@ -3732,27 +3224,7 @@ mod tests {
 
         let mut configs = vec![
             build_config_lenient_from(&snapshot, drivers()).0,
-            build_config_lenient_with_thresholds(
-                &snapshot,
-                &HashMap::new(),
-                HubSource::Unavailable,
-                drivers(),
-            )
-            .0,
-            build_config_lenient_with_thresholds(
-                &snapshot,
-                &HashMap::new(),
-                HubSource::Available { catalog: None },
-                drivers(),
-            )
-            .0,
-            build_config_lenient_with_thresholds(
-                &snapshot,
-                &HashMap::new(),
-                HubSource::NotConfigured,
-                drivers(),
-            )
-            .0,
+            build_config_lenient_with_thresholds(&snapshot, &HashMap::new(), drivers()).0,
         ];
         configs.push(
             build_config_from_with_registry(&snapshot, PushSource::Available, push_drivers())
@@ -3893,7 +3365,7 @@ mod tests {
 
     /// The built-in drivers plus a host-provided `push` (banto-hub's
     /// registry has one; the built-ins do not), for the push plans.
-    fn push_drivers() -> &'static DriverRegistry {
+    pub(crate) fn push_drivers() -> &'static DriverRegistry {
         static DRIVERS: std::sync::LazyLock<DriverRegistry> = std::sync::LazyLock::new(|| {
             let mut registry = banto_drivers::builtin().registry;
             registry
@@ -3941,7 +3413,6 @@ mod tests {
         let (config, exclusions) = build_config_lenient_inner(
             &snapshot,
             ThresholdSource::None,
-            None,
             PushSource::Available,
             &registry,
         );
@@ -3986,8 +3457,9 @@ mod tests {
         too_new.settings_version = 2;
         let mut no_driver = modbus_conn(5, "no-driver", serde_json::json!({}));
         no_driver.protocol = "slmp".to_string();
+        // #1324 段 5: a leftover `hub` row is just a protocol without a driver.
         let mut hub = modbus_conn(6, "hub", serde_json::json!({}));
-        hub.protocol = banto_tags::HUB_PROTOCOL.to_string();
+        hub.protocol = "hub".to_string();
         let connections = vec![good, refused, wrong_type, too_new, no_driver, hub];
         let groups: Vec<CollectionGroup> = (1..=6).map(|id| group_of(id * 10, id, 1000)).collect();
         let tags: Vec<Tag> = (1..=6)
@@ -4003,7 +3475,6 @@ mod tests {
         let (config, exclusions) = build_config_lenient_inner(
             &snapshot,
             ThresholdSource::None,
-            None,
             PushSource::Available,
             &registry,
         );
@@ -4109,7 +3580,6 @@ mod tests {
         let (config, exclusions) = build_config_lenient_inner(
             &snapshot,
             ThresholdSource::None,
-            None,
             PushSource::Unavailable,
             &registry,
         );

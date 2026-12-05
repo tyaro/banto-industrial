@@ -48,7 +48,7 @@ use serde_json::{Map, Value};
 use sqlx::{Sqlite, SqliteConnection};
 use zeroize::Zeroizing;
 
-use crate::plc_connection::{HUB_PROTOCOL, MODBUS_PROTOCOL, POSTGRES_PROTOCOL, VIRTUAL_PROTOCOL};
+use crate::plc_connection::{MODBUS_PROTOCOL, POSTGRES_PROTOCOL, VIRTUAL_PROTOCOL};
 use crate::settings_json::{is_secret_ref, SECRET_REF_KEY};
 
 /// 秘密値の参照の文字数（128 ビットの乱数の小文字 16 進。migration `0025` の
@@ -272,7 +272,7 @@ fn builtin_key_kinds(protocol: &str) -> &'static [(&'static str, JsonKind)] {
 ///    （`{"$secret": "<32 文字の小文字 16 進>"}`）でなければ断る。エラーの文言に値を載せない。
 /// 2. **組み込みのプロトコルのキーの型**（§3.2）: `modbus-tcp`・`slmp`・`postgres` の
 ///    `host`・`word_order`・`cpu_type`・`database`・`username` は文字列、`port`・`unit_id` は
-///    整数。`virtual`・`hub` は `{}` だけ。これで「検証に通った JSON は
+///    整数。`virtual` は `{}` だけ。これで「検証に通った JSON は
 ///    the JSON keys have the types that production readers expect. `push` uses
 ///    `validate_push_settings`; plugin protocols use their driver validation.
 ///    `validate_push_settings` が、プラグインのプロトコルはドライバが見る。
@@ -318,7 +318,7 @@ pub fn check_settings_shape(
             });
         }
     }
-    if (protocol == VIRTUAL_PROTOCOL || protocol == HUB_PROTOCOL) && !settings.is_empty() {
+    if protocol == VIRTUAL_PROTOCOL && !settings.is_empty() {
         errors.push(FieldError {
             field: "settings".to_string(),
             message: format!("{protocol} 接続は設定を持ちません"),
@@ -514,7 +514,6 @@ mod tests {
                 json!({"host": "h", "port": 5432, "database": "d", "username": "u"}),
             ),
             ("virtual", json!({})),
-            ("hub", json!({})),
             ("push", json!({"stale_timeout_ms": 1000})),
         ];
         for (protocol, settings) in good {
@@ -533,7 +532,6 @@ mod tests {
             ("postgres", json!({"database": 123}), "database"),
             ("postgres", json!({"username": true}), "username"),
             ("virtual", json!({"host": "h"}), "settings"),
-            ("hub", json!({"x": 1}), "settings"),
         ];
         for (protocol, settings, field) in bad {
             let errors = check_settings_shape(protocol, &object(settings.clone()), &[]);

@@ -176,59 +176,22 @@
 //! and `tag_kind = "db"` exist to give such a group somewhere to put its
 //! results).
 //!
-//! ## `"hub"` (#383 段階3 P2, 2026-10-10 オーナー決定 H1/H5)
+//! ## `"hub"` (removed, #1324 段 5)
 //!
-//! A fifth protocol joins in migration `0019_plc_connections_allow_hub.sql`:
-//! `"hub"` ([`HUB_PROTOCOL`]) names the banto-hub tag server as a *source* -
-//! ChronoGazer records tags it receives from the Hub alongside the ones it
-//! reads from PLCs directly. Hub-sourced tags are ordinary `tags` rows under
-//! groups under this connection, so pens, history and exclusions all key off
-//! the same tag ID; a hub tag's `address` is the Hub tag's **external name**
-//! (`接続名.グループ名.タグ名` - identity by name, scada-design.md §9.6), see
-//! [`crate::tag::validate_hub_tag_address`] for the exact rule.
-//!
-//! What this connection row does **not** carry is the Hub's endpoint or key:
-//! there is exactly one Hub, and ChronoGazer's `hub.record` setting already
-//! owns both (H1). So, like `"postgres"`, a `"hub"` [`PlcConnectionInput`] has
-//! every wire/PLC field **silently normalized** ([`normalize_hub_input`]):
-//! `host` → `""`, `port` → `0`, `unit_id`/`word_order` → column defaults,
-//! `simulation` → `false`. Normalizing rather than rejecting is the
-//! `"postgres"` reasoning above - a generic caller that always sends its own
-//! defaults should not need hub-specific branching - and storing `""`/`0`
-//! (rather than whatever was sent) keeps a stale-looking host from sitting in
-//! the row while the real endpoint lives elsewhere. `database`/`username`/
-//! `password` stay forbidden, same as every non-`"postgres"` protocol.
-//!
-//! **At most one `"hub"` row per registry.** There is one Hub, so a second
-//! `"hub"` connection could only ever be a duplicate source for the same
-//! external names. Migration `0019` enforces this with a partial unique index
-//! (`idx_plc_connections_single_hub`), which is race-free without a
-//! read-then-write transaction; [`map_connection_write_error`] turns the
-//! violation into a `FieldError` on `protocol`.
-//!
-//! **Switching a connection's protocol to or from `"hub"` is refused while it
-//! still has collection groups** (`update`/`update_tx`). A hub tag's address
-//! is an external name and a PLC tag's is a device address; flipping the
-//! protocol underneath existing tags would leave every one of them with an
-//! address its new connection cannot interpret. The same boundary applies to
-//! moving a group that has tags between a `"hub"` and a non-`"hub"`
-//! connection (`crate::collection_group::CollectionGroupService`).
-//!
-//! **Writes through the Hub are out of scope (H5)** - a hub tag can never be
-//! `writable` ([`crate::tag::TagService`]'s placement check rejects it).
-//!
-//! The collection side does not sample `"hub"` connections yet (P3 adds the
-//! Hub sampler to `banto-collect`); until then `banto_collect`'s lenient
-//! build leaves them out with an explicit reason. banto-hub itself never
-//! accepts a `"hub"` connection (a Hub does not subscribe to itself) -
-//! `apps/banto-hub/core/src/rest.rs::reject_hub_connection_protocol`.
+//! Migration `0019` once allowed a `"hub"` protocol (banto-hub as a source for
+//! ChronoGazer, #383 段階3); ChronoGazer now reads the Hub through OPC UA instead.
+//! Migration `0028_plc_connections_drop_hub.sql` deletes any `"hub"` connection
+//! with its groups and tags and drops the partial unique index and the
+//! external-name triggers that served it. `"hub"` is no longer in
+//! [`ALLOWED_PROTOCOLS`], and a registry-backed service refuses it like any
+//! protocol without a driver.
 //!
 //! ## `"push"` (R2a-2a, docs/hub/banto-hub-ingest-design.md §3, 2026-10-21 オーナー決定)
 //!
 //! A sixth protocol joins in migration `0023_plc_connections_allow_push.sql`:
 //! `"push"` ([`PUSH_PROTOCOL`]) names a connection whose values an external
 //! sender (a DB bridge, a script) **pushes into** banto-hub - nothing is
-//! dialed or subscribed to. Like `"hub"`, it has no endpoint of its own, so
+//! dialed or subscribed to. It has no endpoint of its own, so
 //! [`normalize_push_input`] silently normalizes every wire/PLC field (`host`
 //! → `""`, `port` → `0`, `unit_id`/`word_order` → column defaults,
 //! `simulation` → `false`; `cpu_type` is left to the create/update rule and
@@ -303,9 +266,8 @@ use settings_input::TypedSettings;
 /// and later ones); `every_allowed_protocol_is_accepted_by_the_sql_check`
 /// still inserts every entry through the service.
 ///
-/// The six entries are, in order, [`MODBUS_PROTOCOL`], `"slmp"`,
-/// [`VIRTUAL_PROTOCOL`], [`POSTGRES_PROTOCOL`], [`HUB_PROTOCOL`] (widened by
-/// `migrations/0019_plc_connections_allow_hub.sql`) and [`PUSH_PROTOCOL`]
+/// The five entries are, in order, [`MODBUS_PROTOCOL`], `"slmp"`,
+/// [`VIRTUAL_PROTOCOL`], [`POSTGRES_PROTOCOL`] and [`PUSH_PROTOCOL`]
 /// (widened by `migrations/0023_plc_connections_allow_push.sql`) - spelled out
 /// as literals here (rather than built from those constants) so this list
 /// still reads as the vocabulary itself, exactly like the SQL `CHECK` it
@@ -313,10 +275,10 @@ use settings_input::TypedSettings;
 /// tripwire that keeps the two spellings from drifting.
 ///
 /// This is the *registry's* vocabulary, not "what every app accepts": an app
-/// narrows it at its own boundary (ChronoGazer accepts registered drivers and
-/// `"hub"`; banto-hub refuses `"hub"`).
-pub const ALLOWED_PROTOCOLS: &[&str] =
-    &["modbus-tcp", "slmp", "virtual", "postgres", "hub", "push"];
+/// narrows it at its own boundary (both banto-hub and ChronoGazer accept only
+/// their registered drivers). `"hub"` (migration `0019`) was removed in
+/// #1324 段 5 (this module's doc comment, "`\"hub\"`" section).
+pub const ALLOWED_PROTOCOLS: &[&str] = &["modbus-tcp", "slmp", "virtual", "postgres", "push"];
 
 /// Values accepted in `plc_connections.word_order` (P3-b, 監査指摘
 /// 2026-08-12). Mirrors the SQL `CHECK` added by
@@ -392,13 +354,6 @@ pub const VIRTUAL_PROTOCOL: &str = "virtual";
 /// `crate::collection_group::CollectionGroupService`'s group-placement guard.
 pub const POSTGRES_PROTOCOL: &str = "postgres";
 
-/// The banto-hub-as-a-source protocol (#383 段階3 P2, this module's doc
-/// comment "`\"hub\"`" section). Used by [`validate_plc_connection_input`]/
-/// [`normalize_hub_input`] (no host/port of its own), [`PlcConnection::is_hub_source`],
-/// the at-most-one / protocol-switch guards in [`PlcConnectionService`], and
-/// [`crate::tag::TagService`]'s hub-tag placement rules.
-pub const HUB_PROTOCOL: &str = "hub";
-
 /// The push-ingest protocol (docs/hub/banto-hub-ingest-design.md §3, this
 /// module's doc comment "`\"push\"`" section): a connection whose values are
 /// pushed *into* banto-hub by an external sender rather than dialed or
@@ -408,10 +363,6 @@ pub const HUB_PROTOCOL: &str = "hub";
 /// [`validate_plc_connection_input`] (no endpoint, `settings` allowed), and
 /// `crate::tag`'s push-tag placement rules.
 pub const PUSH_PROTOCOL: &str = "push";
-
-/// Field-error message for a second `"hub"` connection (this module's doc
-/// comment, "`\"hub\"`" section - at most one per registry).
-const SECOND_HUB_MESSAGE: &str = "Hub 接続は 1 つまでです（既に登録されています）";
 
 /// The reserved connection name for computed tags (design §4.2's `calc`
 /// external-name segment). `banto-hub` auto-provisions a `"virtual"`-protocol
@@ -534,28 +485,11 @@ fn normalize_postgres_input(mut input: PlcConnectionInput) -> PlcConnectionInput
     input
 }
 
-/// #383 段階3 P2 (this module's doc comment, "`\"hub\"`" section): a `"hub"`
-/// connection has no endpoint of its own (ChronoGazer's `hub.record` owns
-/// it) and no wire/PLC settings, so `host`/`port`/`unit_id`/`word_order`/
-/// `simulation` are silently replaced - `host` with `""`, `port` with `0`,
-/// the rest with their column defaults - the same "ignore, don't reject"
-/// treatment [`normalize_postgres_input`] gives a `"postgres"` row.
-///
-/// A no-op for every other protocol (returns `input` unchanged).
-fn normalize_hub_input(mut input: PlcConnectionInput) -> PlcConnectionInput {
-    if input.protocol == HUB_PROTOCOL {
-        input.host = String::new();
-        input.port = 0;
-        input.unit_id = default_unit_id();
-        input.word_order = default_word_order();
-        input.simulation = false;
-    }
-    input
-}
-
 /// R2a-2a (this module's doc comment, "`\"push\"`" section): a `"push"`
 /// connection is dialed by nobody - the sender connects to banto-hub - so its
-/// wire/PLC fields get exactly [`normalize_hub_input`]'s treatment.
+/// wire/PLC fields are silently replaced - `host` with `""`, `port` with `0`,
+/// the rest with their column defaults - the same "ignore, don't reject"
+/// treatment [`normalize_postgres_input`] gives a `"postgres"` row.
 ///
 /// A no-op for every other protocol (returns `input` unchanged).
 fn normalize_push_input(mut input: PlcConnectionInput) -> PlcConnectionInput {
@@ -574,81 +508,26 @@ fn normalize_push_input(mut input: PlcConnectionInput) -> PlcConnectionInput {
 ///
 /// Order matters: [`normalize_word_order_input`] first (it only fills in an
 /// *unspecified* `word_order`), then [`normalize_postgres_input`] /
-/// [`normalize_hub_input`] / [`normalize_push_input`] (which override
-/// `word_order` unconditionally for their protocol), so a
-/// `"postgres"`/`"hub"`/`"push"` row still ends up carrying the plain column
-/// default no matter what - or whether - the caller sent.
+/// [`normalize_push_input`] (which override `word_order` unconditionally for
+/// their protocol), so a `"postgres"`/`"push"` row still ends up carrying the
+/// plain column default no matter what - or whether - the caller sent.
 pub(crate) fn normalize_plc_connection_input(input: PlcConnectionInput) -> PlcConnectionInput {
-    normalize_push_input(normalize_hub_input(normalize_postgres_input(
-        normalize_word_order_input(input),
-    )))
+    normalize_push_input(normalize_postgres_input(normalize_word_order_input(input)))
 }
 
 /// Whether `protocol` has no simulation of its own, i.e. its `simulation`
 /// column is always normalized to `false` (`"virtual"` is rejected instead,
-/// `"postgres"`/`"hub"`/`"push"` are normalized - this module's doc comment). Used by
+/// `"postgres"`/`"push"` are normalized - this module's doc comment). Used by
 /// [`PlcConnectionService::update_preserving_simulation`] so a "keep the
 /// stored value" update still stores `false` for these.
 fn has_no_simulation(protocol: &str) -> bool {
-    protocol == POSTGRES_PROTOCOL
-        || protocol == VIRTUAL_PROTOCOL
-        || protocol == HUB_PROTOCOL
-        || protocol == PUSH_PROTOCOL
+    protocol == POSTGRES_PROTOCOL || protocol == VIRTUAL_PROTOCOL || protocol == PUSH_PROTOCOL
 }
 
-/// [`map_write_error`] for `plc_connections`, plus the one constraint only
-/// this table has: the partial unique index `idx_plc_connections_single_hub`
-/// (migration `0019`, at most one `"hub"` row). SQLite reports a partial
-/// unique index on `protocol` as `UNIQUE constraint failed:
-/// plc_connections.protocol`, which is told apart from the `name` UNIQUE by
-/// that column name; anything else falls through to the shared mapping.
+/// [`map_write_error`] for `plc_connections`: the `name` UNIQUE becomes a
+/// field error on `name`.
 fn map_connection_write_error(err: sqlx::Error) -> BantoError {
-    if let Some(db_err) = err.as_database_error() {
-        if db_err.is_unique_violation() && db_err.message().contains("plc_connections.protocol") {
-            return BantoError::Validation {
-                field_errors: vec![FieldError {
-                    field: "protocol".to_string(),
-                    message: SECOND_HUB_MESSAGE.to_string(),
-                }],
-            };
-        }
-    }
     map_write_error(err, "name", NAME_ALREADY_USED, "", "")
-}
-
-/// #383 段階3 P2 (this module's doc comment, "`\"hub\"`" section): refuse
-/// switching a connection's protocol across the `"hub"` boundary while it
-/// still has collection groups. `existing_protocol` is the row's current
-/// protocol (`None` = no such row - the `UPDATE` reports that as not-found).
-/// `group_count` is only consulted when the boundary is actually crossed.
-fn hub_protocol_switch_error(
-    existing_protocol: Option<&str>,
-    new_protocol: &str,
-    group_count: i64,
-) -> Option<BantoError> {
-    if !crosses_hub_boundary(existing_protocol, new_protocol) || group_count == 0 {
-        return None;
-    }
-    Some(BantoError::Validation {
-        field_errors: vec![FieldError {
-            field: "protocol".to_string(),
-            message: format!(
-                "この接続には収集グループが{group_count}件あるため、Hub 接続と他のプロトコルの間で\
-                 変更できません（Hub 経由のタグのアドレスは外部名で、PLC のアドレスとは\
-                 互換がありません）"
-            ),
-        }],
-    })
-}
-
-/// `SELECT COUNT(*)` of the groups under connection `id` - the input
-/// [`hub_protocol_switch_error`] needs, only queried when the protocol
-/// boundary is crossed.
-const GROUP_COUNT_SQL: &str = "SELECT COUNT(*) FROM collection_groups WHERE plc_connection_id = ?";
-
-fn crosses_hub_boundary(existing_protocol: Option<&str>, new_protocol: &str) -> bool {
-    existing_protocol
-        .is_some_and(|existing| (existing == HUB_PROTOCOL) != (new_protocol == HUB_PROTOCOL))
 }
 
 /// R2a-2a (PR #753 review P2): whether an update switches a connection's
@@ -672,9 +551,7 @@ const TAG_COUNT_SQL: &str = "SELECT COUNT(*) FROM tags t \
 /// `address` is a device address with none of those rules. Flipping the
 /// protocol under existing tags would carry them across without the tag-level
 /// checks (duplicate keys, a writable or string tag under `"push"`), so the
-/// switch is refused outright - the same stance [`hub_protocol_switch_error`]
-/// takes, counted in tags rather than groups (an empty group carries nothing
-/// across). Migration `0024`'s `plc_connections_push_key_unique_protocol`
+/// switch is refused outright (an empty connection carries nothing across). Migration `0024`'s `plc_connections_push_key_unique_protocol`
 /// trigger is the database-side backstop for the uniqueness half.
 fn push_protocol_switch_error(
     existing_protocol: Option<&str>,
@@ -936,15 +813,6 @@ impl PlcConnection {
     pub fn is_db_source(&self) -> bool {
         self.protocol == POSTGRES_PROTOCOL
     }
-
-    /// #383 段階3 P2 (this module's doc comment, "`\"hub\"`" section):
-    /// whether this row is the banto-hub source connection
-    /// (`protocol == `[`HUB_PROTOCOL`]) rather than a wire-protocol PLC
-    /// connection - the `"hub"` sibling of [`Self::is_db_source`], used by
-    /// `banto_collect::config` to keep it out of the PLC tasks.
-    pub fn is_hub_source(&self) -> bool {
-        self.protocol == HUB_PROTOCOL
-    }
 }
 
 /// Create/update payload. `protocol`/`unit_id`/`enabled` default (spec:
@@ -1133,16 +1001,10 @@ fn validate_plc_connection_input(
     // it (host may be empty, port may be 0/anything), while every other
     // protocol keeps the original required-host / 1..=65535-port rules.
     //
-    // #383 段階3 P2: a "hub" connection has no endpoint of its own either
-    // (this module's doc comment, "`\"hub\"`" section) - its host/port are
-    // normalized to ""/0 before validation, so the same two checks are
-    // skipped for it.
-    //
     // R2a-2a: likewise "push" (this module's doc comment, "`\"push\"`"
     // section) - the sender dials banto-hub, not the other way round.
     let is_virtual = input.protocol == VIRTUAL_PROTOCOL;
-    let has_no_endpoint =
-        is_virtual || input.protocol == HUB_PROTOCOL || input.protocol == PUSH_PROTOCOL;
+    let has_no_endpoint = is_virtual || input.protocol == PUSH_PROTOCOL;
 
     if !has_no_endpoint && input.host.trim().is_empty() {
         errors.push(FieldError {
@@ -1402,7 +1264,6 @@ pub struct PlcConnectionService {
     /// `settings` → `registry.get` → `validate_config`）を走らせ、秘密のキーと
     /// `settings_version` をドライバから引く。
     registry: Option<Arc<DriverRegistry>>,
-    accept_hub_connections: bool,
 }
 
 impl PlcConnectionService {
@@ -1413,7 +1274,6 @@ impl PlcConnectionService {
         Self {
             pool,
             registry: None,
-            accept_hub_connections: false,
         }
     }
 
@@ -1426,15 +1286,7 @@ impl PlcConnectionService {
         Self {
             pool,
             registry: Some(registry),
-            accept_hub_connections: false,
         }
-    }
-
-    /// Allow ChronoGazer's built-in Hub connection alongside registered drivers.
-    /// Other unregistered protocols remain rejected.
-    pub fn accept_hub_connections(mut self) -> Self {
-        self.accept_hub_connections = true;
-        self
     }
 
     /// [`Self::with_registry`] で渡されたレジストリ。[`Self::new`] では `None`。
@@ -1484,11 +1336,9 @@ impl PlcConnectionService {
         secret_keys: &[String],
     ) -> Result<(), BantoError> {
         if let Some(registry) = &self.registry {
-            if !(self.accept_hub_connections && protocol == HUB_PROTOCOL) {
-                validation(validate_settings_with_registry(
-                    registry, protocol, settings,
-                ))?;
-            }
+            validation(validate_settings_with_registry(
+                registry, protocol, settings,
+            ))?;
         }
         validation(check_settings_shape(protocol, settings, secret_keys))
     }
@@ -1769,7 +1619,7 @@ impl PlcConnectionService {
     /// the `UPDATE` statement itself (`simulation = COALESCE(NULL,
     /// simulation)`) - there is no separate read of `simulation` at all.
     ///
-    /// The protocol normalizations still win: a `"postgres"`/`"hub"` (or
+    /// The protocol normalizations still win: a `"postgres"`/`"push"` (or
     /// `"virtual"`) payload stores `simulation = false` exactly as
     /// [`Self::update`] would, because those protocols have no meaningful
     /// simulation (this module's doc comment). Added as a separate method so
@@ -1859,18 +1709,6 @@ impl PlcConnectionService {
         if existing_protocol == Some(VIRTUAL_PROTOCOL) {
             return Err(reserved_edit_error());
         }
-        if crosses_hub_boundary(existing_protocol, &input.protocol) {
-            let group_count: i64 = sqlx::query_scalar(GROUP_COUNT_SQL)
-                .bind(id)
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(banto_storage::storage_error)?;
-            if let Some(err) =
-                hub_protocol_switch_error(existing_protocol, &input.protocol, group_count)
-            {
-                return Err(err);
-            }
-        }
         if crosses_push_boundary(existing_protocol, &input.protocol) {
             let tag_count: i64 = sqlx::query_scalar(TAG_COUNT_SQL)
                 .bind(id)
@@ -1895,7 +1733,6 @@ impl PlcConnectionService {
                 address_rewrites = reparse_tags(
                     &mut *connection,
                     registry,
-                    self.accept_hub_connections,
                     ReparseScope::Connection(id),
                     input.name.trim(),
                     new_protocol,
@@ -2606,7 +2443,6 @@ mod tests {
             MODBUS_PROTOCOL,
             VIRTUAL_PROTOCOL,
             POSTGRES_PROTOCOL,
-            HUB_PROTOCOL,
             PUSH_PROTOCOL,
         ] {
             assert!(
@@ -4906,12 +4742,105 @@ mod tests {
         assert_eq!(searched.rows[0].name, "B");
     }
 
-    // --- #383 段階3 P2: "hub" (this module's doc comment, "`\"hub\"`" section).
+    /// #1324 段 5: migration 0028 deletes every `hub` connection with its groups and
+    /// tags (children first, under the FOREIGN KEY RESTRICTs), drops 0019's partial
+    /// unique index and 0020's external-name triggers, and leaves every other row -
+    /// ids included - as it was. Run on an alpha.6-shaped database (migrated to
+    /// 0027 with a `hub` connection like ChronoGazer's), through the real migrator.
+    #[tokio::test]
+    async fn migration_0028_deletes_hub_connections_and_drops_their_index_and_triggers() {
+        let pool = banto_storage::connect_sqlite_memory()
+            .await
+            .expect("connect_sqlite_memory");
+        crate::migrate_to(&pool, 27)
+            .await
+            .expect("migrate up to 0027");
+        for sql in [
+            "INSERT INTO plc_connections (id, name, protocol, settings) \
+             VALUES (1, 'PLC1', 'slmp', \
+             '{\"host\":\"10.0.0.1\",\"port\":5007,\"word_order\":\"low_high\",\"cpu_type\":\"R\"}')",
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (2, 'Hub', 'hub', '{}')",
+            "INSERT INTO plc_connections (id, name, protocol, settings) \
+             VALUES (3, 'UA', 'opcua', '{\"endpoint_url\":\"opc.tcp://127.0.0.1:4840\"}')",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) \
+             VALUES (10, 'G1', 1, 1000)",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) \
+             VALUES (11, 'HubG', 2, 1000)",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) \
+             VALUES (12, 'UAG', 3, 1000)",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (100, 'T1', 10, 'D100', 'i16')",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (101, 'H1', 11, 'PLC1.G1.T1', 'f32')",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (102, 'H2', 11, 'PLC1.G1.T2', 'f32')",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (103, 'U1', 12, 'ns=2;s=Temp', 'f32')",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
 
-    fn hub_input(name: &str) -> PlcConnectionInput {
-        let mut input = sample_input(name);
-        input.protocol = HUB_PROTOCOL.to_string();
-        input
+        crate::migrate(&pool).await.expect("0028 should apply");
+
+        let ids = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            ids("SELECT id FROM plc_connections ORDER BY id").await,
+            [1, 3]
+        );
+        assert_eq!(
+            ids("SELECT id FROM collection_groups ORDER BY id").await,
+            [10, 12]
+        );
+        assert_eq!(ids("SELECT id FROM tags ORDER BY id").await, [100, 103]);
+        let objects: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE name IN (\
+             'idx_plc_connections_single_hub', \
+             'tags_hub_external_name_unique_insert', \
+             'tags_hub_external_name_unique_update')",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(objects.is_empty(), "{objects:?}");
+        // 0024's push triggers stay.
+        let push_triggers: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%push_key%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(push_triggers, 4);
+
+        // `hub` is no longer a protocol: refused without a registry (not in
+        // ALLOWED_PROTOCOLS) and with one (no driver).
+        let mut hub = sample_input("Hub");
+        hub.protocol = "hub".to_string();
+        let svc = PlcConnectionService::new(pool.clone());
+        assert_eq!(
+            only_field_error(svc.create(hub.clone()).await.unwrap_err()).field,
+            "protocol"
+        );
+        let registry = Arc::new(DriverRegistry::new());
+        let svc = PlcConnectionService::with_registry(pool.clone(), registry);
+        let err = svc.create(hub).await.unwrap_err();
+        let BantoError::Validation { field_errors } = err else {
+            panic!("expected Validation");
+        };
+        assert!(
+            field_errors.iter().any(|e| e.field == "protocol"),
+            "{field_errors:?}"
+        );
     }
 
     fn only_field_error(err: BantoError) -> FieldError {
@@ -4921,225 +4850,6 @@ mod tests {
                 field_errors.remove(0)
             }
             other => panic!("expected Validation, got {other:?}"),
-        }
-    }
-
-    async fn add_group(svc: &PlcConnectionService, connection_id: i64, name: &str) {
-        sqlx::query(
-            "INSERT INTO collection_groups (name, plc_connection_id, period_ms, enabled) \
-             VALUES (?, ?, 1000, 1)",
-        )
-        .bind(name)
-        .bind(connection_id)
-        .execute(&svc.pool)
-        .await
-        .unwrap();
-    }
-
-    /// A hub connection has no endpoint or wire settings of its own: whatever
-    /// the caller sent for host/port/unitId/wordOrder/simulation is replaced
-    /// by ""/0/the column defaults/false, on create and on update.
-    #[tokio::test]
-    async fn a_hub_connection_normalizes_every_wire_field() {
-        let svc = service().await;
-        let mut input = hub_input("Hub");
-        input.host = "10.0.0.5".to_string();
-        input.port = 8722;
-        input.unit_id = 9;
-        input.word_order = WORD_ORDER_HIGH_LOW.to_string();
-        input.simulation = true;
-        let created = svc.create(input.clone()).await.expect("hub create");
-        assert_eq!(created.protocol, HUB_PROTOCOL);
-        assert_eq!(created.setting_str("host").unwrap_or(""), "");
-        assert_eq!(created.setting_i64("port").unwrap_or(0), 0);
-        assert_eq!(created.setting_i64("unit_id").unwrap_or(1), 1);
-        assert_eq!(
-            created
-                .setting_str("word_order")
-                .unwrap_or(WORD_ORDER_LOW_HIGH),
-            WORD_ORDER_LOW_HIGH
-        );
-        assert!(!created.simulation);
-        assert!(created.is_hub_source());
-        assert!(!created.is_db_source());
-
-        let updated = svc.update(created.id, input.clone()).await.expect("update");
-        assert_eq!(
-            (
-                updated.setting_str("host").unwrap_or(""),
-                updated.setting_i64("port").unwrap_or(0)
-            ),
-            ("", 0)
-        );
-        assert!(!updated.simulation);
-
-        let preserved = svc
-            .update_preserving_simulation(created.id, input)
-            .await
-            .expect("update_preserving_simulation");
-        assert!(!preserved.simulation);
-    }
-
-    /// Unlike every PLC protocol, a hub connection is valid with an empty host
-    /// and port 0 (it dials nothing itself).
-    #[tokio::test]
-    async fn a_hub_connection_accepts_empty_host_and_zero_port() {
-        let svc = service().await;
-        let mut input = hub_input("Hub");
-        input.host = String::new();
-        input.port = 0;
-        svc.create(input).await.expect("hub needs no host/port");
-    }
-
-    #[tokio::test]
-    async fn a_hub_connection_rejects_database_credentials() {
-        let svc = service().await;
-        let mut input = hub_input("Hub");
-        input.database = Some("db".to_string());
-        input.username = Some("user".to_string());
-        let input = with_password(input, REF_A, "pw");
-        match svc.create(input).await.unwrap_err() {
-            BantoError::Validation { field_errors } => {
-                let fields: Vec<&str> = field_errors.iter().map(|e| e.field.as_str()).collect();
-                assert_eq!(fields, vec!["database", "username", "password"]);
-            }
-            other => panic!("expected Validation, got {other:?}"),
-        }
-    }
-
-    /// At most one hub connection per registry (one Hub, H1): a second one is
-    /// a `protocol` field error, whether it arrives as a create or as an
-    /// update that switches another connection to "hub" - on both the pool
-    /// and the transaction paths.
-    #[tokio::test]
-    async fn only_one_hub_connection_is_allowed() {
-        let svc = service().await;
-        svc.create(hub_input("Hub")).await.expect("first hub");
-
-        let err = only_field_error(svc.create(hub_input("Hub2")).await.unwrap_err());
-        assert_eq!(err.field, "protocol");
-        assert_eq!(err.message, SECOND_HUB_MESSAGE);
-
-        let mut tx = svc.pool.begin().await.unwrap();
-        let err = only_field_error(svc.create_tx(&mut tx, hub_input("Hub3")).await.unwrap_err());
-        assert_eq!(err.field, "protocol");
-        drop(tx);
-
-        let plc = svc.create(sample_input("PLC")).await.unwrap();
-        let err = only_field_error(svc.update(plc.id, hub_input("PLC")).await.unwrap_err());
-        assert_eq!(err.field, "protocol");
-        assert_eq!(err.message, SECOND_HUB_MESSAGE);
-        let mut tx = svc.pool.begin().await.unwrap();
-        let err = only_field_error(
-            svc.update_tx(&mut tx, plc.id, hub_input("PLC"))
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(err.field, "protocol");
-        drop(tx);
-
-        // Other protocols are unaffected by the partial index, and a name
-        // clash is still reported on `name`, not mistaken for the hub limit.
-        svc.create(sample_input("PLC2"))
-            .await
-            .expect("second modbus");
-        let err = only_field_error(svc.create(sample_input("PLC2")).await.unwrap_err());
-        assert_eq!(err.field, "name");
-    }
-
-    /// Once the only hub connection is gone, a new one can be created.
-    #[tokio::test]
-    async fn a_hub_connection_can_be_recreated_after_delete() {
-        let svc = service().await;
-        let hub = svc.create(hub_input("Hub")).await.unwrap();
-        svc.delete(hub.id).await.unwrap();
-        svc.create(hub_input("Hub")).await.expect("recreate");
-    }
-
-    /// Switching a connection across the "hub" boundary is refused while it
-    /// has collection groups (their tags' addresses would stop making sense),
-    /// and allowed while it has none - in both directions, on both paths.
-    #[tokio::test]
-    async fn switching_to_or_from_hub_is_refused_while_groups_exist() {
-        let svc = service().await;
-        let plc = svc.create(sample_input("PLC")).await.unwrap();
-        add_group(&svc, plc.id, "G-plc").await;
-
-        let err = only_field_error(svc.update(plc.id, hub_input("PLC")).await.unwrap_err());
-        assert_eq!(err.field, "protocol");
-        assert!(err.message.contains("1件"), "{}", err.message);
-        let mut tx = svc.pool.begin().await.unwrap();
-        let err = only_field_error(
-            svc.update_tx(&mut tx, plc.id, hub_input("PLC"))
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(err.field, "protocol");
-        drop(tx);
-
-        let hub = svc.create(hub_input("Hub")).await.unwrap();
-        add_group(&svc, hub.id, "G-hub").await;
-        let mut to_slmp = sample_input("Hub");
-        to_slmp.protocol = "slmp".to_string();
-        let err = only_field_error(svc.update(hub.id, to_slmp.clone()).await.unwrap_err());
-        assert_eq!(err.field, "protocol");
-        let mut tx = svc.pool.begin().await.unwrap();
-        let err = only_field_error(
-            svc.update_tx(&mut tx, hub.id, to_slmp.clone())
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(err.field, "protocol");
-        drop(tx);
-
-        // Edits that stay on the same side of the boundary are unaffected.
-        let mut renamed = hub_input("Hub renamed");
-        renamed.enabled = false;
-        svc.update(hub.id, renamed).await.expect("rename hub");
-        let mut to_slmp_plc = sample_input("PLC");
-        to_slmp_plc.protocol = "slmp".to_string();
-        svc.update(plc.id, to_slmp_plc)
-            .await
-            .expect("modbus -> slmp");
-
-        // With no groups, the switch is allowed.
-        sqlx::query("DELETE FROM collection_groups WHERE plc_connection_id = ?")
-            .bind(hub.id)
-            .execute(&svc.pool)
-            .await
-            .unwrap();
-        svc.delete(hub.id).await.unwrap();
-        let empty = svc.create(sample_input("Empty")).await.unwrap();
-        let switched = svc
-            .update(empty.id, hub_input("Empty"))
-            .await
-            .expect("an empty connection may become the hub");
-        assert_eq!(switched.protocol, HUB_PROTOCOL);
-        assert_eq!(
-            (
-                switched.setting_str("host").unwrap_or(""),
-                switched.setting_i64("port").unwrap_or(0)
-            ),
-            ("", 0)
-        );
-    }
-
-    #[test]
-    fn hub_protocol_switch_error_table() {
-        let cases: &[(Option<&str>, &str, i64, bool)] = &[
-            (Some("modbus-tcp"), "hub", 1, true),
-            (Some("hub"), "slmp", 2, true),
-            (Some("modbus-tcp"), "hub", 0, false),
-            (Some("hub"), "hub", 5, false),
-            (Some("modbus-tcp"), "slmp", 5, false),
-            (None, "hub", 5, false),
-        ];
-        for &(existing, new, groups, refused) in cases {
-            assert_eq!(
-                hub_protocol_switch_error(existing, new, groups).is_some(),
-                refused,
-                "{existing:?} -> {new} with {groups} groups"
-            );
         }
     }
 
@@ -5540,7 +5250,7 @@ mod tests {
         })
     }
 
-    /// Like `"hub"`: every wire/PLC field is normalized (not rejected), and
+    /// Like `"postgres"`: every wire/PLC field is normalized (not rejected), and
     /// there is no per-registry limit.
     #[tokio::test]
     async fn a_push_connection_normalizes_every_wire_field() {
@@ -5618,7 +5328,7 @@ mod tests {
         );
 
         // Non-push: refused, even an empty object.
-        for protocol in ["modbus-tcp", "slmp", "hub"] {
+        for protocol in ["modbus-tcp", "slmp"] {
             let mut input = sample_input(&format!("x-{protocol}"));
             input.protocol = protocol.to_string();
             input.settings = Some(json!({}));
@@ -5820,7 +5530,7 @@ mod tests {
     #[test]
     fn bridge_db_connection_error_table() {
         assert!(bridge_db_connection_error(3, Some(POSTGRES_PROTOCOL)).is_none());
-        for protocol in [None, Some("modbus-tcp"), Some("push"), Some("hub")] {
+        for protocol in [None, Some("modbus-tcp"), Some("push")] {
             let err = bridge_db_connection_error(3, protocol).expect("refused");
             assert_eq!(only_fields(err), ["settings.bridge.db_connection_id"]);
         }

@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 use crate::plc_connection::{
-    CALC_CONNECTION_NAME, HUB_PROTOCOL, MEM_CONNECTION_NAME, MODBUS_PROTOCOL, POSTGRES_PROTOCOL,
-    PUSH_PROTOCOL, VIRTUAL_PROTOCOL,
+    CALC_CONNECTION_NAME, MEM_CONNECTION_NAME, MODBUS_PROTOCOL, POSTGRES_PROTOCOL, PUSH_PROTOCOL,
+    VIRTUAL_PROTOCOL,
 };
 use crate::push::validate_push_key;
 use crate::scaling::Scaling;
@@ -90,8 +90,8 @@ pub const NUMERIC_DATA_TYPES: &[&str] = &[
 ///    loses low-order bits. The owner accepted this rather than widening the
 ///    whole value pipeline to a 64-bit integer variant.
 ///
-/// PostgreSQL DB Source tags support `f64` (#1011). Hub and push tags
-/// have their own placement rules.
+/// PostgreSQL DB Source tags support `f64` (#1011). Push tags have their own
+/// placement rules.
 ///
 /// **Registry-less services only** ([`TagService::new`], ChronoGazer until
 /// R2b-7). With a registry (the Hub) the connection's driver decides through
@@ -247,56 +247,6 @@ pub const DB_TAG_KIND: &str = "db";
 /// own identifiers at this length - so accepting one would only ever produce
 /// a tag that can never match a column.
 pub const MAX_DB_COLUMN_NAME_LEN: usize = 63;
-
-/// Upper bound on a hub tag's `address` (#383 段階3 P2): a banto-hub external
-/// name is `接続名.グループ名.タグ名`, and each of the three names is capped at
-/// 100 characters by this crate's own validation (`plc_connections.name`,
-/// `collection_groups.name`, `tags.name` - the Hub stores its registry in the
-/// same tables), so no real external name is longer than `3 * 100 + 2`.
-pub const MAX_HUB_EXTERNAL_NAME_LEN: usize = 3 * MAX_NAME_LEN + 2;
-
-/// #383 段階3 P2 (2026-10-10 オーナー決定 H1、`crate::plc_connection` の
-/// "`\"hub\"`" 節): the shape a tag's `address` must have when its group sits
-/// under a [`crate::plc_connection::HUB_PROTOCOL`] connection - there it is
-/// not a PLC device address but **the Hub tag's external name** (identity by
-/// name, scada-design.md §9.6). `address` is expected already trimmed (as
-/// [`validate_tag_input`] stores it). `Err` carries the field message.
-///
-/// The rule is "could this be a banto-hub external name that a client can
-/// actually subscribe to", and no more - banto-hub's own names are free text
-/// (trimmed, non-empty, at most 100 characters each), so this does not invent
-/// a stricter grammar than the Hub's:
-///
-/// - non-empty, at most [`MAX_HUB_EXTERNAL_NAME_LEN`] characters;
-/// - at least two `.` - every external name the Hub publishes is
-///   `{connection}.{group}.{tag}` (`apps/banto-hub/core/src/hub.rs`'s catalog
-///   builder, the DB Source's likewise; `calc`/`mem` are connections too), so
-///   an address with fewer dots cannot name any Hub tag (and catches a PLC
-///   device address such as `D100` pasted by mistake);
-/// - no `,` - `banto-tagclient` refuses a comma in a name it is asked to read
-///   or subscribe (`RestClient::fetch_values`' single `tags=` query makes it
-///   ambiguous), so such a tag could never be collected;
-/// - no control characters - none can come from a trimmed Hub name typed
-///   into a form, and one here would only ever be a copy/paste accident.
-pub fn validate_hub_tag_address(address: &str) -> Result<(), String> {
-    if address.is_empty() {
-        return Err(required_message());
-    }
-    if address.chars().count() > MAX_HUB_EXTERNAL_NAME_LEN {
-        return Err(max_length_message(MAX_HUB_EXTERNAL_NAME_LEN));
-    }
-    if address.contains(',') || address.chars().any(char::is_control) {
-        return Err("Hub のタグ名（外部名）にカンマや制御文字は使えません".to_string());
-    }
-    if address.matches('.').count() < 2 {
-        return Err(
-            "Hub 経由のタグのアドレスは Hub のタグ名（外部名「接続名.グループ名.タグ名」）で\
-             指定してください"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
 
 /// A row of the `tags` table, wire-shaped (camelCase) for a future settings
 /// grid (recorder-requirements.md §6 "タグ設定" screen).
@@ -1139,24 +1089,15 @@ fn tag_kind_placement_error(conn_name: &str, protocol: &str, tag_kind: &str) -> 
 /// foremost, and the caller's field-error list stays as short as the existing
 /// twins' did.
 ///
-/// A third family (#383 段階3 P2, 2026-10-10 オーナー決定 H1/H3/H5) applies
-/// to a `plc` tag under a [`HUB_PROTOCOL`] connection - see [`hub_tag_errors`]:
-/// `address` is the Hub tag's external name ([`validate_hub_tag_address`]),
-/// `data_type` is numeric or `bit` (no `string`; the 64-bit types *are*
-/// allowed - the Hub serves whatever its own connections carry, and the
-/// value travels as `f64` exactly as it does from a direct Modbus read, the
-/// precision trade-off [`MODBUS_ONLY_DATA_TYPES`] already accepts), and
-/// `writable` must be `false` (no writes through the Hub). Every violation
-/// of this family is reported together.
-///
-/// A fourth family (R2a-2a, docs/hub/banto-hub-ingest-design.md §3.3) applies to
+/// A third family (R2a-2a, docs/hub/banto-hub-ingest-design.md §3.3) applies to
 /// a `plc` tag under a [`PUSH_PROTOCOL`] connection - see [`push_tag_errors`]:
-/// the same shape as the hub family, with the sender's opaque key
-/// ([`crate::push::validate_push_key`]) in place of the external name.
+/// `address` is the sender's opaque key ([`crate::push::validate_push_key`]),
+/// `data_type` is numeric or `bit` (no `string`; the 64-bit types *are*
+/// allowed), `writable` must be `false` and scaling must be the identity.
+/// Every violation of this family is reported together.
 fn placement_verdict(conn_name: &str, protocol: &str, input: &TagInput) -> Result<(), BantoError> {
     let tag_kind = input.tag_kind.as_str();
     let data_type = input.data_type.as_str();
-    let is_hub = protocol == HUB_PROTOCOL;
     let is_push = protocol == PUSH_PROTOCOL;
 
     let placement_error = |field: &str, message: String| -> Result<(), BantoError> {
@@ -1174,20 +1115,7 @@ fn placement_verdict(conn_name: &str, protocol: &str, input: &TagInput) -> Resul
         });
     }
 
-    // #383 段階3 P2: Hub 経由のタグ（`hub` 接続配下の `plc` タグ）の規則。
-    // 上の match を抜けた時点で `tag_kind` は `plc`（computed/internal/db は
-    // `hub` 配下だと上で拒否済み）か未知の値（validate_tag_input が拒否済み）。
-    if is_hub && tag_kind == PLC_TAG_KIND {
-        let errors = hub_tag_errors(input);
-        if !errors.is_empty() {
-            return Err(BantoError::Validation {
-                field_errors: errors,
-            });
-        }
-        return Ok(());
-    }
-
-    // R2a-2a: `push` 接続配下の `plc` タグの規則（hub と同じ並び。64bit 型も可）。
+    // R2a-2a: `push` 接続配下の `plc` タグの規則（64bit 型も可）。
     if is_push && tag_kind == PLC_TAG_KIND {
         let errors = push_tag_errors(input);
         if !errors.is_empty() {
@@ -1214,64 +1142,15 @@ fn placement_verdict(conn_name: &str, protocol: &str, input: &TagInput) -> Resul
     Ok(())
 }
 
-/// The hub-tag family of [`placement_verdict`] (#383 段階3 P2), every
-/// violation at once: `address` must be an external name
-/// ([`validate_hub_tag_address`]), `data_type` must not be `string` (H3: the
-/// recorder pipeline is numeric-only - the Hub's own string tags are not
-/// recordable), and `writable` must be `false` (H5: no writes through the
-/// Hub). `writable` is **rejected** rather than normalized (contrast `db`
-/// tags in [`validate_tag_input`]): the only registry editor that will create
-/// hub tags is ChronoGazer, which always sends `writable: false`, so a `true`
-/// here can only be a caller that believes it can write - and it cannot.
-///
-/// #383 段階3 P4 (2026-10-11 オーナー決定): **scaling is refused too**. The
-/// Hub already publishes engineering values (its own tags carry their own
-/// scaling), so a second linear conversion here would silently double-scale
-/// every recorded sample. An identity mapping (`raw_lo == eng_lo` and
-/// `raw_hi == eng_hi`) changes nothing and is let through; a partial set of
-/// the four bounds is already reported by [`Scaling::from_parts`] in
-/// [`validate_tag_input`], so this only looks at a complete set.
-fn hub_tag_errors(input: &TagInput) -> Vec<FieldError> {
-    let mut errors = Vec::new();
-    if let Err(message) = validate_hub_tag_address(input.address.trim()) {
-        errors.push(FieldError {
-            field: "address".to_string(),
-            message,
-        });
-    }
-    if input.data_type == STRING_DATA_TYPE {
-        errors.push(FieldError {
-            field: "dataType".to_string(),
-            message: "string 型は Hub 経由のタグに設定できません（数値・bit のみ）".to_string(),
-        });
-    }
-    if input.writable {
-        errors.push(FieldError {
-            field: "writable".to_string(),
-            message: "Hub 経由のタグは書き込み可にできません（Hub 経由の書き込みは行いません）"
-                .to_string(),
-        });
-    }
-    if hub_scaling_is_not_identity(input) {
-        errors.push(FieldError {
-            field: "scaling".to_string(),
-            message: "Hub 経由のタグにはスケーリングを設定できません（Hub は工学値を送るため、                      ここで変換すると二重に換算されます）"
-                .to_string(),
-        });
-    }
-    errors
-}
-
 /// The push-tag family of [`placement_verdict`] (R2a-2a,
-/// docs/hub/banto-hub-ingest-design.md §3.3), every violation at once - the
-/// [`hub_tag_errors`] rules with the key grammar swapped in: `address` is the
-/// sender's opaque key ([`crate::push::validate_push_key`]: 1..=256
-/// characters after trimming, no control characters, case-sensitive), no
-/// `string` (the recorder pipeline is numeric-only, §9.5-5), `writable`
-/// refused (no write direction, §9.5-8 - refused rather than normalized, as
-/// for hub tags), and no non-identity scaling (the sender sends engineering
-/// values; `db_source` applies none either, so the bridge parity of §10.4
-/// holds). The 64-bit types are allowed.
+/// docs/hub/banto-hub-ingest-design.md §3.3), every violation at once:
+/// `address` is the sender's opaque key ([`crate::push::validate_push_key`]:
+/// 1..=256 characters after trimming, no control characters, case-sensitive),
+/// no `string` (the recorder pipeline is numeric-only, §9.5-5), `writable`
+/// refused (no write direction, §9.5-8 - refused rather than normalized), and
+/// no non-identity scaling (the sender sends engineering values; `db_source`
+/// applies none either, so the bridge parity of §10.4 holds). The 64-bit
+/// types are allowed.
 fn push_tag_errors(input: &TagInput) -> Vec<FieldError> {
     let mut errors = Vec::new();
     if let Err(message) = validate_push_key(&input.address) {
@@ -1303,7 +1182,7 @@ fn push_tag_rest_errors(input: &TagInput) -> Vec<FieldError> {
                 .to_string(),
         });
     }
-    if hub_scaling_is_not_identity(input) {
+    if scaling_is_not_identity(input) {
         errors.push(FieldError {
             field: "scaling".to_string(),
             message: "push 接続のタグにはスケーリングを設定できません（送り手は工学値を送ります）"
@@ -1313,10 +1192,11 @@ fn push_tag_rest_errors(input: &TagInput) -> Vec<FieldError> {
     errors
 }
 
-/// Whether a hub (or push) tag carries a real (non-identity) linear scaling - the
-/// #383 段階3 P4 rule in [`hub_tag_errors`] (and [`push_tag_errors`]). Only a complete set of the four
-/// bounds is judged (a partial set is [`Scaling::from_parts`]' error).
-fn hub_scaling_is_not_identity(input: &TagInput) -> bool {
+/// Whether a push tag carries a real (non-identity) linear scaling - the rule in
+/// [`push_tag_errors`]. An identity mapping (`raw_lo == eng_lo` and
+/// `raw_hi == eng_hi`) changes nothing and is let through. Only a complete set of
+/// the four bounds is judged (a partial set is [`Scaling::from_parts`]' error).
+fn scaling_is_not_identity(input: &TagInput) -> bool {
     match (input.raw_lo, input.raw_hi, input.eng_lo, input.eng_hi) {
         (Some(raw_lo), Some(raw_hi), Some(eng_lo), Some(eng_hi)) => {
             raw_lo != eng_lo || raw_hi != eng_hi
@@ -1380,7 +1260,7 @@ async fn validate_tag_kind_placement(
     let Some((conn_id, conn_name, protocol)) = row else {
         return Ok(Placement::unchecked(input));
     };
-    let placement = decide_placement(None, false, conn_id, &conn_name, &protocol, input)?;
+    let placement = decide_placement(None, conn_id, &conn_name, &protocol, input)?;
     let Some(unique) = &placement.unique else {
         return Ok(placement);
     };
@@ -1393,43 +1273,12 @@ async fn validate_tag_kind_placement(
     Ok(placement)
 }
 
-/// #383 段階3 P4（2026-10-11、Codex の指摘）: Hub 経由のタグの外部名は
-/// **レジストリ全体で一意**（同じ Hub のタグを 2 本のタグにしない - 記録・
-/// しきい値・ペンが別々のタグ ID に割れる）。`tags` は接続ではなくグループを
-/// 参照するので、UNIQUE 索引では「hub 接続の下だけで一意」を表せない。そこで
-/// 書き込みの前に**同じ実行者（プール、または呼び出し側のトランザクション）で**
-/// 調べ、加えて migration `0020_tags_hub_external_name_unique.sql` のトリガで
-/// 書き込みの文そのものでも断る（調べてから書くまでに割り込まれても重複を
-/// 作らない - 素のプールの `create`/`update` は検査と書き込みが別の文のため）。
-/// `exclude_tag_id` は更新するタグ自身（自分の今のアドレスとは衝突しない）。
-const HUB_EXTERNAL_NAME_TAKEN_SQL: &str = "SELECT t.id FROM tags t \
-     JOIN collection_groups g ON g.id = t.collection_group_id \
-     JOIN plc_connections c ON c.id = g.plc_connection_id \
-     WHERE c.protocol = ? AND t.address = ? AND (? IS NULL OR t.id <> ?) LIMIT 1";
-
-/// 外部名が重複したときのメッセージ。トリガ（migration 0020）の `RAISE` の
-/// 文言（[`HUB_EXTERNAL_NAME_TRIGGER_MESSAGE`]）を拾ったときも同じ文言にする。
-fn hub_external_name_taken_message(address: &str) -> String {
-    format!(
-        "Hub のタグ {address} は既に登録されています（同じ Hub のタグを 2 本のタグにはできません）"
-    )
-}
-
-/// トリガで断ったとき（検査と書き込みの間に割り込まれた）の文言。どの外部名かは
-/// トリガの文言から取れないので、名指しはしない。
-const HUB_EXTERNAL_NAME_TAKEN_RACE_MESSAGE: &str =
-    "この Hub のタグ（外部名）は既に登録されています（同じ Hub のタグを 2 本のタグにはできません）";
-
-/// migration 0020 のトリガが `RAISE(ABORT, ...)` で返す文言（[`map_tag_write_error`]
-/// が `address` の検証エラーに載せ替える）。
-pub(crate) const HUB_EXTERNAL_NAME_TRIGGER_MESSAGE: &str =
-    "banto_tags: hub external name already registered";
-
 /// R2a-2a（docs/hub/banto-hub-ingest-design.md §3.3）: `push` 接続の下の `plc` タグの
 /// キーは**接続ごとに**一意（1 つのキーが 2 本のタグに割れると、送られた値が
-/// どちらに入ったか分からない）。Hub の外部名と同じく、書き込みの前の照会と
-/// migration `0024_tags_push_key_unique.sql` のトリガの二重。`exclude_tag_id` の
-/// 意味も [`HUB_EXTERNAL_NAME_TAKEN_SQL`] と同じ。
+/// どちらに入ったか分からない）。`tags` は接続ではなくグループを参照するので
+/// UNIQUE 索引では表せず、書き込みの前の照会と migration
+/// `0024_tags_push_key_unique.sql` のトリガの二重。`exclude_tag_id` は更新するタグ
+/// 自身（自分の今のアドレスとは衝突しない）。
 const PUSH_KEY_TAKEN_SQL: &str = "SELECT t.id FROM tags t \
      JOIN collection_groups g ON g.id = t.collection_group_id \
      WHERE g.plc_connection_id = ? AND t.tag_kind = 'plc' AND t.address = ? \
@@ -1451,11 +1300,9 @@ pub(crate) const PUSH_KEY_TRIGGER_MESSAGE: &str = "banto_tags: push key already 
 const DUPLICATE_PUSH_KEY_IN_BATCH: &str = "リクエスト内の他の行と同じ接続・同じキーを指しています";
 
 /// 一意でなければならないタグの `address`（[`unique_address`]）。同じ値どうしが
-/// 衝突する: Hub の外部名はレジストリ全体、`push` のキーは接続の中。
+/// 衝突する: `push` のキーは接続の中。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum UniqueAddress {
-    /// `hub` 接続の下の `plc` タグの外部名（#383 段階3 P4）。
-    Hub(String),
     /// `push` 接続の下の `plc` タグのキー（R2a-2a）。
     Push { connection_id: i64, key: String },
 }
@@ -1473,7 +1320,6 @@ fn unique_address(
     }
     let address = address.to_string();
     match protocol {
-        HUB_PROTOCOL => Some(UniqueAddress::Hub(address)),
         PUSH_PROTOCOL => Some(UniqueAddress::Push {
             connection_id: conn_id,
             key: address,
@@ -1489,11 +1335,6 @@ impl UniqueAddress {
         exclude_tag_id: Option<i64>,
     ) -> sqlx::query::QueryScalar<'_, Sqlite, i64, sqlx::sqlite::SqliteArguments> {
         match self {
-            UniqueAddress::Hub(address) => sqlx::query_scalar(HUB_EXTERNAL_NAME_TAKEN_SQL)
-                .bind(HUB_PROTOCOL)
-                .bind(address.as_str())
-                .bind(exclude_tag_id)
-                .bind(exclude_tag_id),
             UniqueAddress::Push { connection_id, key } => sqlx::query_scalar(PUSH_KEY_TAKEN_SQL)
                 .bind(*connection_id)
                 .bind(key.as_str())
@@ -1507,7 +1348,6 @@ impl UniqueAddress {
             return Ok(());
         }
         let message = match self {
-            UniqueAddress::Hub(address) => hub_external_name_taken_message(address),
             UniqueAddress::Push { key, .. } => push_key_taken_message(key),
         };
         Err(BantoError::Validation {
@@ -1521,20 +1361,16 @@ impl UniqueAddress {
     /// バッチの中で同じ値の行が重なったときの文言。
     fn duplicate_in_batch_message(&self) -> &'static str {
         match self {
-            UniqueAddress::Hub(_) => DUPLICATE_HUB_ADDRESS_IN_BATCH,
             UniqueAddress::Push { .. } => DUPLICATE_PUSH_KEY_IN_BATCH,
         }
     }
 }
 
-/// [`map_write_error`] に、migration 0020 のトリガ（Hub の外部名の一意性）と
-/// 0024 のトリガ（`push` のキーの接続内の一意性）の拒否を `address` の検証エラー
-/// として足したもの。タグの書き込みはすべてこれを使う。
+/// [`map_write_error`] に、migration 0024 のトリガ（`push` のキーの接続内の
+/// 一意性）の拒否を `address` の検証エラーとして足したもの。タグの書き込みはすべてこれを使う。
 fn map_tag_write_error(err: sqlx::Error) -> BantoError {
     if let Some(db_err) = err.as_database_error() {
-        let race_message = if db_err.message().contains(HUB_EXTERNAL_NAME_TRIGGER_MESSAGE) {
-            Some(HUB_EXTERNAL_NAME_TAKEN_RACE_MESSAGE)
-        } else if db_err.message().contains(PUSH_KEY_TRIGGER_MESSAGE) {
+        let race_message = if db_err.message().contains(PUSH_KEY_TRIGGER_MESSAGE) {
             Some(PUSH_KEY_TAKEN_RACE_MESSAGE)
         } else {
             None
@@ -1557,7 +1393,7 @@ fn map_tag_write_error(err: sqlx::Error) -> BantoError {
     )
 }
 
-/// バッチの中で、一意でなければならない `address`（Hub の外部名・`push` の
+/// バッチの中で、一意でなければならない `address`（`push` の
 /// 接続ごとのキー、[`UniqueAddress`]）が重なっている行（**純関数**）。
 /// `unique_rows[i]` が `Some` の行だけを比べ、重なった行の位置を全部返す。
 fn duplicate_unique_addresses(unique_rows: &[Option<UniqueAddress>]) -> Vec<usize> {
@@ -1580,9 +1416,6 @@ fn duplicate_unique_addresses(unique_rows: &[Option<UniqueAddress>]) -> Vec<usiz
     dupes
 }
 
-const DUPLICATE_HUB_ADDRESS_IN_BATCH: &str =
-    "リクエスト内の他の行と同じ Hub のタグ（外部名）を指しています";
-
 /// Transaction-taking twin of [`validate_tag_kind_placement`] - identical
 /// rules (both delegate to [`placement_verdict`]), differing only in reading
 /// the connection row through the caller's `connection` so it sees that
@@ -1590,7 +1423,6 @@ const DUPLICATE_HUB_ADDRESS_IN_BATCH: &str =
 async fn validate_tag_kind_placement_tx(
     connection: &mut SqliteConnection,
     registry: Option<&DriverRegistry>,
-    accept_hub_connections: bool,
     input: &TagInput,
     exclude_tag_id: Option<i64>,
 ) -> Result<Placement, BantoError> {
@@ -1602,14 +1434,7 @@ async fn validate_tag_kind_placement_tx(
     let Some((conn_id, conn_name, protocol)) = row else {
         return Ok(Placement::unchecked(input));
     };
-    let placement = decide_placement(
-        registry,
-        accept_hub_connections,
-        conn_id,
-        &conn_name,
-        &protocol,
-        input,
-    )?;
+    let placement = decide_placement(registry, conn_id, &conn_name, &protocol, input)?;
     let Some(unique) = &placement.unique else {
         return Ok(placement);
     };
@@ -1623,14 +1448,13 @@ async fn validate_tag_kind_placement_tx(
 }
 
 /// A disabled update at the same PLC read location may keep an old invalid
-/// address. Only the address parse may be waived: kind placement, Hub/push
+/// address. Only the address parse may be waived: kind placement, push
 /// rules, driver kind/write restrictions and uniqueness still apply.
 /// Read both rows through the caller's transaction so this decision cannot
 /// race a concurrent change of placement.
 async fn placement_for_update_tx(
     connection: &mut SqliteConnection,
     registry: Option<&DriverRegistry>,
-    accept_hub_connections: bool,
     id: i64,
     input: &TagInput,
 ) -> Result<Placement, BantoError> {
@@ -1659,13 +1483,9 @@ async fn placement_for_update_tx(
                     .await
                     .map_err(banto_storage::storage_error)?;
                 if let Some((_, conn_name, protocol)) = row {
-                    if let Err(errors) = normalize_tag_address_with_hub(
-                        &conn_name,
-                        &protocol,
-                        input,
-                        registry,
-                        accept_hub_connections,
-                    ) {
+                    if let Err(errors) =
+                        normalize_tag_address(&conn_name, &protocol, input, registry)
+                    {
                         if errors.iter().all(|error| error.field == "address") {
                             return Ok(Placement {
                                 unique: None,
@@ -1680,14 +1500,7 @@ async fn placement_for_update_tx(
             }
         }
     }
-    validate_tag_kind_placement_tx(
-        connection,
-        registry,
-        accept_hub_connections,
-        input,
-        Some(id),
-    )
-    .await
+    validate_tag_kind_placement_tx(connection, registry, input, Some(id)).await
 }
 
 /// What the cross-table placement step decides for one tag (R2b-2b): the
@@ -1718,7 +1531,6 @@ impl Placement {
 /// text) without a registry, [`normalize_tag_address`] with one.
 fn decide_placement(
     registry: Option<&DriverRegistry>,
-    accept_hub_connections: bool,
     conn_id: i64,
     conn_name: &str,
     protocol: &str,
@@ -1730,15 +1542,9 @@ fn decide_placement(
             input.address.trim().to_string()
         }
         Some(registry) => {
-            normalize_tag_address_with_hub(
-                conn_name,
-                protocol,
-                input,
-                registry,
-                accept_hub_connections,
-            )
-            .map_err(|field_errors| BantoError::Validation { field_errors })?
-            .canonical
+            normalize_tag_address(conn_name, protocol, input, registry)
+                .map_err(|field_errors| BantoError::Validation { field_errors })?
+                .canonical
         }
     };
     let unique = unique_address(conn_id, protocol, input, &address);
@@ -1773,8 +1579,7 @@ pub struct NormalizedAddress {
 ///    returned alone.
 /// 2. Per kind:
 ///    - `plc`: the connection's driver (`registry.get(protocol)`; a protocol
-///      without one - `hub` is not in the Hub's registry - is an `address`
-///      error) parses the address with [`tag_kind`] as the `kind`; its
+///      without one is an `address` error) parses the address with [`tag_kind`] as the `kind`; its
 ///      `canonical` is the result, its message the `address` error, and a
 ///      `writable` tag on a `!writable_area` is a `writable` error. A kind the
 ///      driver's `supported_kinds` does not list (SLMP's 64-bit, Modbus's
@@ -1798,16 +1603,6 @@ pub fn normalize_tag_address(
     input: &TagInput,
     registry: &DriverRegistry,
 ) -> Result<NormalizedAddress, Vec<FieldError>> {
-    normalize_tag_address_with_hub(conn_name, protocol, input, registry, false)
-}
-
-fn normalize_tag_address_with_hub(
-    conn_name: &str,
-    protocol: &str,
-    input: &TagInput,
-    registry: &DriverRegistry,
-    accept_hub_connections: bool,
-) -> Result<NormalizedAddress, Vec<FieldError>> {
     if let Some(error) = tag_kind_placement_error(conn_name, protocol, &input.tag_kind) {
         return Err(vec![error]);
     }
@@ -1817,14 +1612,6 @@ fn normalize_tag_address_with_hub(
         parsed: None,
     };
     match input.tag_kind.as_str() {
-        PLC_TAG_KIND if accept_hub_connections && protocol == HUB_PROTOCOL => {
-            let errors = hub_tag_errors(input);
-            if errors.is_empty() {
-                Ok(plain(trimmed))
-            } else {
-                Err(errors)
-            }
-        }
         PLC_TAG_KIND => normalize_plc_address(protocol, input, trimmed, registry),
         DB_TAG_KIND => match db_column_address_error(trimmed) {
             Some(error) => Err(vec![error]),
@@ -2240,7 +2027,6 @@ pub(crate) struct AddressRewrite {
 pub(crate) async fn reparse_tags(
     connection: &mut SqliteConnection,
     registry: &DriverRegistry,
-    accept_hub_connections: bool,
     scope: ReparseScope,
     conn_name: &str,
     protocol: &str,
@@ -2268,13 +2054,7 @@ pub(crate) async fn reparse_tags(
     let mut failures: Vec<(&Tag, String)> = Vec::new();
     let mut rewrites = Vec::new();
     for tag in &tags {
-        match normalize_tag_address_with_hub(
-            conn_name,
-            protocol,
-            &tag.to_input(),
-            registry,
-            accept_hub_connections,
-        ) {
+        match normalize_tag_address(conn_name, protocol, &tag.to_input(), registry) {
             Ok(normalized) => {
                 if normalized.canonical != tag.address {
                     rewrites.push(AddressRewrite {
@@ -2492,7 +2272,6 @@ pub struct TagService {
     pool: SqlitePool,
     /// [`Self::with_registry`]'s registry; `None` = the old rules.
     registry: Option<Arc<DriverRegistry>>,
-    accept_hub_connections: bool,
 }
 
 impl TagService {
@@ -2502,7 +2281,6 @@ impl TagService {
         Self {
             pool,
             registry: None,
-            accept_hub_connections: false,
         }
     }
 
@@ -2513,14 +2291,7 @@ impl TagService {
         Self {
             pool,
             registry: Some(registry),
-            accept_hub_connections: false,
         }
-    }
-
-    /// Allow ChronoGazer's Hub external-name tags in registry mode.
-    pub fn accept_hub_connections(mut self) -> Self {
-        self.accept_hub_connections = true;
-        self
     }
 
     /// The registry passed to [`Self::with_registry`]; `None` for [`Self::new`].
@@ -2725,14 +2496,9 @@ impl TagService {
         input: TagInput,
     ) -> Result<Tag, BantoError> {
         let mut validated = validate_tag_input(&input, self.rules())?;
-        let placement = validate_tag_kind_placement_tx(
-            connection,
-            self.registry.as_deref(),
-            self.accept_hub_connections,
-            &input,
-            None,
-        )
-        .await?;
+        let placement =
+            validate_tag_kind_placement_tx(connection, self.registry.as_deref(), &input, None)
+                .await?;
         validated.address = placement.address;
         // #1303: 収集グループの列の上限（書き込みと同じトランザクションの中で数える）。
         ensure_group_capacity_tx(connection, &input, None, MAX_COLLECTED_TAGS_PER_GROUP).await?;
@@ -2892,14 +2658,8 @@ impl TagService {
         input: TagInput,
     ) -> Result<Tag, TagUpdateError> {
         let mut validated = validate_tag_input(&input, self.rules())?;
-        let placement = placement_for_update_tx(
-            connection,
-            self.registry.as_deref(),
-            self.accept_hub_connections,
-            id,
-            &input,
-        )
-        .await?;
+        let placement =
+            placement_for_update_tx(connection, self.registry.as_deref(), id, &input).await?;
         validated.address = placement.address;
         // #1303: 収集グループの列の上限。同じグループの中の更新は自分を除いて数えるので増えない。
         ensure_group_capacity_tx(connection, &input, Some(id), MAX_COLLECTED_TAGS_PER_GROUP)
@@ -3064,8 +2824,8 @@ impl TagService {
         let mut row_errors: Vec<Vec<FieldError>> = vec![Vec::new(); updates.len()];
         let mut validated: Vec<Option<ValidatedTag>> = Vec::with_capacity(updates.len());
 
-        // #383 段階3 P4 / R2a-2a: Hub の外部名・push のキー（行ごと。バッチ内の重複を下で調べる）。
-        let mut hub_rows: Vec<Option<UniqueAddress>> = vec![None; updates.len()];
+        // R2a-2a: push のキー（行ごと。バッチ内の重複を下で調べる）。
+        let mut unique_rows: Vec<Option<UniqueAddress>> = vec![None; updates.len()];
         let rules = self.rules();
         for (index, (id, input)) in updates.iter().enumerate() {
             match validate_tag_input(input, rules) {
@@ -3082,17 +2842,9 @@ impl TagService {
             if rules == AddressRules::Registry && validated[index].is_none() {
                 continue;
             }
-            match placement_for_update_tx(
-                connection,
-                self.registry.as_deref(),
-                self.accept_hub_connections,
-                *id,
-                input,
-            )
-            .await
-            {
+            match placement_for_update_tx(connection, self.registry.as_deref(), *id, input).await {
                 Ok(placement) => {
-                    hub_rows[index] = placement.unique;
+                    unique_rows[index] = placement.unique;
                     if let Some(value) = validated[index].as_mut() {
                         value.address = placement.address;
                     }
@@ -3104,9 +2856,9 @@ impl TagService {
             }
         }
 
-        for index in duplicate_unique_addresses(&hub_rows) {
-            let message = hub_rows[index].as_ref().map_or(
-                DUPLICATE_HUB_ADDRESS_IN_BATCH,
+        for index in duplicate_unique_addresses(&unique_rows) {
+            let message = unique_rows[index].as_ref().map_or(
+                DUPLICATE_PUSH_KEY_IN_BATCH,
                 UniqueAddress::duplicate_in_batch_message,
             );
             row_errors[index].push(FieldError {
@@ -3512,8 +3264,8 @@ impl TagService {
     ) -> Result<BatchTagOutcome, BantoError> {
         let mut row_errors: Vec<Vec<FieldError>> = vec![Vec::new(); inputs.len()];
         let mut validated: Vec<Option<ValidatedTag>> = Vec::with_capacity(inputs.len());
-        // #383 段階3 P4 / R2a-2a: Hub の外部名・push のキー（行ごと。バッチ内の重複を下で調べる）。
-        let mut hub_rows: Vec<Option<UniqueAddress>> = vec![None; inputs.len()];
+        // R2a-2a: push のキー（行ごと。バッチ内の重複を下で調べる）。
+        let mut unique_rows: Vec<Option<UniqueAddress>> = vec![None; inputs.len()];
 
         let rules = self.rules();
         for (index, input) in inputs.iter().enumerate() {
@@ -3529,17 +3281,11 @@ impl TagService {
             if rules == AddressRules::Registry && validated[index].is_none() {
                 continue;
             }
-            match validate_tag_kind_placement_tx(
-                connection,
-                self.registry.as_deref(),
-                self.accept_hub_connections,
-                input,
-                None,
-            )
-            .await
+            match validate_tag_kind_placement_tx(connection, self.registry.as_deref(), input, None)
+                .await
             {
                 Ok(placement) => {
-                    hub_rows[index] = placement.unique;
+                    unique_rows[index] = placement.unique;
                     if let Some(value) = validated[index].as_mut() {
                         value.address = placement.address;
                     }
@@ -3551,9 +3297,9 @@ impl TagService {
             }
         }
 
-        for index in duplicate_unique_addresses(&hub_rows) {
-            let message = hub_rows[index].as_ref().map_or(
-                DUPLICATE_HUB_ADDRESS_IN_BATCH,
+        for index in duplicate_unique_addresses(&unique_rows) {
+            let message = unique_rows[index].as_ref().map_or(
+                DUPLICATE_PUSH_KEY_IN_BATCH,
                 UniqueAddress::duplicate_in_batch_message,
             );
             row_errors[index].push(FieldError {
@@ -3788,8 +3534,8 @@ impl TagService {
         }
         let mut row_errors: Vec<Vec<FieldError>> = vec![Vec::new(); inputs.len()];
         let mut validated: Vec<Option<ValidatedTag>> = Vec::with_capacity(inputs.len());
-        // #383 段階3 P4 / R2a-2a: Hub の外部名・push のキー（行ごと。バッチ内の重複を下で調べる）。
-        let mut hub_rows: Vec<Option<UniqueAddress>> = vec![None; inputs.len()];
+        // R2a-2a: push のキー（行ごと。バッチ内の重複を下で調べる）。
+        let mut unique_rows: Vec<Option<UniqueAddress>> = vec![None; inputs.len()];
 
         let rules = self.rules();
         for (index, input) in inputs.iter().enumerate() {
@@ -3807,7 +3553,7 @@ impl TagService {
             }
             match validate_tag_kind_placement(&self.pool, input, None).await {
                 Ok(placement) => {
-                    hub_rows[index] = placement.unique;
+                    unique_rows[index] = placement.unique;
                     if let Some(value) = validated[index].as_mut() {
                         value.address = placement.address;
                     }
@@ -3819,9 +3565,9 @@ impl TagService {
             }
         }
 
-        for index in duplicate_unique_addresses(&hub_rows) {
-            let message = hub_rows[index].as_ref().map_or(
-                DUPLICATE_HUB_ADDRESS_IN_BATCH,
+        for index in duplicate_unique_addresses(&unique_rows) {
+            let message = unique_rows[index].as_ref().map_or(
+                DUPLICATE_PUSH_KEY_IN_BATCH,
                 UniqueAddress::duplicate_in_batch_message,
             );
             row_errors[index].push(FieldError {
@@ -8473,43 +8219,7 @@ mod tests {
         assert!(svc.get(a.id).await.is_err());
     }
 
-    // --- #383 段階3 P2: tags under a "hub" connection --------------------
-
-    /// A group under the registry's (only) hub connection.
-    async fn hub_group(pool: &SqlitePool) -> i64 {
-        let conn = PlcConnectionService::new(pool.clone())
-            .create(PlcConnectionInput {
-                name: "Hub".to_string(),
-                protocol: HUB_PROTOCOL.to_string(),
-                host: String::new(),
-                port: 0,
-                unit_id: 1,
-                enabled: true,
-                simulation: false,
-                word_order: String::new(),
-                cpu_type: None,
-                database: None,
-                username: None,
-                secrets: Default::default(),
-                settings: None,
-            })
-            .await
-            .expect("hub connection should be creatable");
-        CollectionGroupService::new(pool.clone())
-            .create(CollectionGroupInput {
-                name: "HubGroup".to_string(),
-                plc_connection_id: conn.id,
-                period_ms: 1_000,
-                enabled: true,
-                default_writable: false,
-                query_sql: None,
-            })
-            .await
-            .expect("group under the hub connection should be creatable")
-            .id
-    }
-
-    fn hub_tag(name: &str, group_id: i64, address: &str) -> TagInput {
+    fn tag_with_address(name: &str, group_id: i64, address: &str) -> TagInput {
         let mut input = sample_input(name, group_id);
         input.address = address.to_string();
         input
@@ -8522,395 +8232,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validate_hub_tag_address_table() {
-        let longest = format!(
-            "{}.{}.{}",
-            "a".repeat(100),
-            "b".repeat(100),
-            "c".repeat(100)
-        );
-        assert_eq!(longest.chars().count(), MAX_HUB_EXTERNAL_NAME_LEN);
-        let too_long = format!("{longest}d");
-        let cases: &[(&str, bool)] = &[
-            ("PLC1.Group1.Temp", true),
-            ("calc.g.t", true),
-            ("ライン1.グループ.温度", true),
-            ("a.b.c.d", true), // a Hub name may itself contain a dot
-            ("a b.c d.e f", true),
-            (&longest, true),
-            ("", false),
-            ("D100", false),
-            ("40001", false),
-            ("conn.tag", false),
-            ("a,b.c.d", false),
-            ("a.b.c\u{7}", false),
-            ("a.b\tc.d", false),
-            (&too_long, false),
-        ];
-        for &(address, ok) in cases {
-            assert_eq!(validate_hub_tag_address(address).is_ok(), ok, "{address:?}");
-        }
-    }
-
-    /// A hub tag is an ordinary `plc` tag whose address is an external name.
-    /// Every numeric type and `bit` are accepted - including the 64-bit types,
-    /// which are otherwise Modbus-only (the Hub serves whatever its own
-    /// connections carry).
-    #[tokio::test]
-    async fn a_hub_tag_with_an_external_name_and_a_numeric_type_is_accepted() {
-        let (svc, _) = setup().await;
-        let group = hub_group(&svc.pool).await;
-        for (i, data_type) in NUMERIC_DATA_TYPES.iter().enumerate() {
-            let mut input = hub_tag(&format!("T{i}"), group, &format!("PLC1.G.T{i}"));
-            input.data_type = (*data_type).to_string();
-            let tag = svc
-                .create(input)
-                .await
-                .unwrap_or_else(|e| panic!("{data_type} hub tag should be accepted: {e:?}"));
-            assert_eq!(tag.address, format!("PLC1.G.T{i}"));
-            assert!(!tag.writable);
-        }
-    }
-
-    /// A PLC device address, a string type and `writable` are all refused for
-    /// a hub tag, and reported together.
-    #[tokio::test]
-    async fn a_hub_tag_rejects_device_addresses_strings_and_writable() {
-        let (svc, _) = setup().await;
-        let group = hub_group(&svc.pool).await;
-
-        let mut input = hub_tag("Bad", group, "D100");
-        input.data_type = STRING_DATA_TYPE.to_string();
-        input.string_length = Some(4);
-        input.writable = true;
-        let errors = field_errors_of(svc.create(input).await.unwrap_err());
-        let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
-        assert_eq!(
-            fields,
-            vec!["address", "dataType", "writable"],
-            "{errors:?}"
-        );
-
-        let mut writable_only = hub_tag("W", group, "PLC1.G.W");
-        writable_only.writable = true;
-        let errors = field_errors_of(svc.create(writable_only).await.unwrap_err());
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].field, "writable");
-        assert!(errors[0].message.contains("Hub"), "{}", errors[0].message);
-    }
-
-    /// The same rules hold on the transaction path, on update, and in a batch.
-    #[tokio::test]
-    async fn hub_tag_rules_apply_to_update_tx_and_batch() {
-        let (svc, plc_group) = setup().await;
-        let group = hub_group(&svc.pool).await;
-        let tag = svc.create(hub_tag("T", group, "PLC1.G.T")).await.unwrap();
-
-        let mut tx = svc.pool.begin().await.unwrap();
-        let err = svc
-            .update_tx(&mut tx, tag.id, hub_tag("T", group, "D200"))
-            .await
-            .unwrap_err();
-        match err {
-            TagUpdateError::Banto(BantoError::Validation { field_errors }) => {
-                assert_eq!(field_errors[0].field, "address");
-            }
-            other => panic!("expected a Validation error, got {other:?}"),
-        }
-        drop(tx);
-
-        // Moving an existing PLC tag into the hub group re-checks its address.
-        let plc_tag = svc.create(sample_input("P", plc_group)).await.unwrap();
-        let errors = field_errors_of(
-            svc.update(plc_tag.id, sample_input("P", group))
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(errors[0].field, "address");
-
-        match svc
-            .create_batch(
-                vec![
-                    hub_tag("B1", group, "PLC1.G.B1"),
-                    hub_tag("B2", group, "PLC1"),
-                ],
-                true,
-            )
-            .await
-            .unwrap()
-        {
-            BatchTagOutcome::Invalid(errors) => {
-                assert_eq!(errors.len(), 1);
-                assert_eq!(errors[0].index, 1);
-                assert_eq!(errors[0].field_errors[0].field, "address");
-            }
-            other => panic!("expected Invalid, got {other:?}"),
-        }
-    }
-
-    /// The existing species rules still apply under a hub connection:
-    /// computed/internal/db tags cannot live there.
-    #[tokio::test]
-    async fn only_plc_tags_can_live_under_a_hub_connection() {
-        let (svc, _) = setup().await;
-        let group = hub_group(&svc.pool).await;
-        let mut computed = hub_tag("C", group, "");
-        computed.tag_kind = COMPUTED_TAG_KIND.to_string();
-        computed.expression = Some("1".to_string());
-        let errors = field_errors_of(svc.create(computed).await.unwrap_err());
-        assert_eq!(errors[0].field, "tagKind");
-
-        let mut db = hub_tag("D", group, "col");
-        db.tag_kind = DB_TAG_KIND.to_string();
-        let errors = field_errors_of(svc.create(db).await.unwrap_err());
-        assert_eq!(errors[0].field, "tagKind");
-    }
-
-    /// A second group under the (single) hub connection.
-    async fn second_hub_group(pool: &SqlitePool) -> i64 {
-        let conn_id: i64 =
-            sqlx::query_scalar("SELECT id FROM plc_connections WHERE protocol = 'hub'")
-                .fetch_one(pool)
-                .await
-                .unwrap();
-        CollectionGroupService::new(pool.clone())
-            .create(CollectionGroupInput {
-                name: "HubGroup2".to_string(),
-                plc_connection_id: conn_id,
-                period_ms: 1_000,
-                enabled: true,
-                default_writable: false,
-                query_sql: None,
-            })
-            .await
-            .unwrap()
-            .id
-    }
-
-    fn expect_address_taken(err: BantoError) {
-        let errors = field_errors_of(err);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].field, "address");
-        assert!(
-            errors[0].message.contains("既に登録"),
-            "{}",
-            errors[0].message
-        );
-    }
-
-    /// #383 段階3 P4 (2026-10-11, Codex): a Hub tag's external name is unique
-    /// across the registry on **every** write path - create, create_tx,
-    /// update, update_tx - not only in ChronoGazer's "Hub から追加". The same
-    /// address under a PLC connection is unaffected, and a tag keeps its own
-    /// address on update.
-    #[tokio::test]
-    async fn a_hub_external_name_is_unique_on_single_writes() {
-        let (svc, plc_group) = setup().await;
-        let group = hub_group(&svc.pool).await;
-        let other_group = second_hub_group(&svc.pool).await;
-        let first = svc.create(hub_tag("A", group, "PLC1.G.A")).await.unwrap();
-
-        expect_address_taken(
-            svc.create(hub_tag("A2", other_group, "PLC1.G.A"))
-                .await
-                .unwrap_err(),
-        );
-        let mut tx = svc.pool.begin().await.unwrap();
-        expect_address_taken(
-            svc.create_tx(&mut tx, hub_tag("A3", other_group, " PLC1.G.A "))
-                .await
-                .unwrap_err(),
-        );
-        drop(tx);
-
-        // Updating a tag without changing its address is not a conflict.
-        svc.update(first.id, hub_tag("A-renamed", group, "PLC1.G.A"))
-            .await
-            .expect("own address");
-        let second = svc.create(hub_tag("B", group, "PLC1.G.B")).await.unwrap();
-        expect_address_taken(
-            svc.update(second.id, hub_tag("B", group, "PLC1.G.A"))
-                .await
-                .unwrap_err(),
-        );
-        let mut tx = svc.pool.begin().await.unwrap();
-        match svc
-            .update_tx(&mut tx, second.id, hub_tag("B", group, "PLC1.G.A"))
-            .await
-            .unwrap_err()
-        {
-            TagUpdateError::Banto(err) => expect_address_taken(err),
-            other => panic!("expected Banto(Validation), got {other:?}"),
-        }
-        drop(tx);
-
-        // The same string as a PLC address elsewhere is not a Hub tag.
-        let mut plc = sample_input("P", plc_group);
-        plc.address = "40001".to_string();
-        svc.create(plc).await.unwrap();
-    }
-
-    /// The batch paths report duplicates per row: against existing tags and
-    /// within the request itself, for create_batch, create_batch_tx and
-    /// update_batch_tx.
-    #[tokio::test]
-    async fn a_hub_external_name_is_unique_in_batches() {
-        let (svc, _) = setup().await;
-        let group = hub_group(&svc.pool).await;
-        svc.create(hub_tag("A", group, "PLC1.G.A")).await.unwrap();
-        let fields_by_index = |errors: Vec<BatchTagError>| -> Vec<(usize, Vec<String>)> {
-            errors
-                .into_iter()
-                .map(|e| {
-                    (
-                        e.index,
-                        e.field_errors.into_iter().map(|f| f.field).collect(),
-                    )
-                })
-                .collect()
-        };
-
-        let rows = vec![
-            hub_tag("X", group, "PLC1.G.A"),
-            hub_tag("Y", group, "PLC1.G.Y"),
-            hub_tag("Z", group, "PLC1.G.Y"),
-            hub_tag("OK", group, "PLC1.G.OK"),
-        ];
-        let expected = vec![
-            (0, vec!["address".to_string()]),
-            (1, vec!["address".to_string()]),
-            (2, vec!["address".to_string()]),
-        ];
-        match svc.create_batch(rows.clone(), true).await.unwrap() {
-            BatchTagOutcome::Invalid(errors) => assert_eq!(fields_by_index(errors), expected),
-            other => panic!("expected Invalid, got {other:?}"),
-        }
-        let mut tx = svc.pool.begin().await.unwrap();
-        match svc.create_batch_tx(&mut tx, &rows).await.unwrap() {
-            BatchTagOutcome::Invalid(errors) => assert_eq!(fields_by_index(errors), expected),
-            other => panic!("expected Invalid, got {other:?}"),
-        }
-        drop(tx);
-
-        let other = svc.create(hub_tag("B", group, "PLC1.G.B")).await.unwrap();
-        let mut tx = svc.pool.begin().await.unwrap();
-        match svc
-            .update_batch_tx(&mut tx, &[(other.id, hub_tag("B", group, "PLC1.G.A"))])
-            .await
-            .unwrap()
-        {
-            BatchTagUpdateOutcome::Invalid(errors) => {
-                assert_eq!(errors[0].id, other.id);
-                assert_eq!(errors[0].field_errors[0].field, "address");
-            }
-            other => panic!("expected Invalid, got {other:?}"),
-        }
-        drop(tx);
-    }
-
-    /// The migration-0020 triggers refuse a duplicate even when the
-    /// application check is bypassed (a write racing past the check), and
-    /// the error maps to the same `address` field.
-    #[tokio::test]
-    async fn the_trigger_refuses_a_duplicate_that_bypasses_the_check() {
-        let (svc, _) = setup().await;
-        let group = hub_group(&svc.pool).await;
-        let a = svc.create(hub_tag("A", group, "PLC1.G.A")).await.unwrap();
-        let b = svc.create(hub_tag("B", group, "PLC1.G.B")).await.unwrap();
-
-        let insert = sqlx::query(
-            "INSERT INTO tags (name, collection_group_id, address, data_type, string_encoding,              decimals, enabled, writable, tag_kind, retain)              VALUES ('A2', ?, 'PLC1.G.A', 'f32', 'utf8', 0, 1, 0, 'plc', 0)",
-        )
-        .bind(group)
-        .execute(&svc.pool)
-        .await
-        .unwrap_err();
-        expect_address_taken(map_tag_write_error(insert));
-
-        let update = sqlx::query("UPDATE tags SET address = 'PLC1.G.A' WHERE id = ?")
-            .bind(b.id)
-            .execute(&svc.pool)
-            .await
-            .unwrap_err();
-        assert!(
-            update
-                .as_database_error()
-                .is_some_and(|e| e.message().contains(HUB_EXTERNAL_NAME_TRIGGER_MESSAGE)),
-            "{update:?}"
-        );
-        // A tag may keep (rewrite) its own address.
-        sqlx::query("UPDATE tags SET address = 'PLC1.G.A' WHERE id = ?")
-            .bind(a.id)
-            .execute(&svc.pool)
-            .await
-            .expect("own address is not a duplicate");
-    }
-
-    /// #383 段階3 P4: a hub tag refuses a real scaling (the Hub sends
-    /// engineering values - converting again would double-scale), on create,
-    /// on update and in a batch, while an identity mapping and no scaling at
-    /// all are accepted.
-    #[tokio::test]
-    async fn a_hub_tag_refuses_a_non_identity_scaling() {
-        let (svc, _) = setup().await;
-        let group = hub_group(&svc.pool).await;
-
-        let scaled = |name: &str, raw: (f64, f64), eng: (f64, f64)| {
-            let mut input = hub_tag(name, group, &format!("PLC1.G.{name}"));
-            input.raw_lo = Some(raw.0);
-            input.raw_hi = Some(raw.1);
-            input.eng_lo = Some(eng.0);
-            input.eng_hi = Some(eng.1);
-            input
-        };
-
-        let errors = field_errors_of(
-            svc.create(scaled("S", (0.0, 4000.0), (0.0, 100.0)))
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].field, "scaling");
-        assert!(errors[0].message.contains("Hub"), "{}", errors[0].message);
-
-        // An offset alone (same span) is still a conversion.
-        let errors = field_errors_of(
-            svc.create(scaled("O", (0.0, 100.0), (10.0, 110.0)))
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(errors[0].field, "scaling");
-
-        // Identity and no scaling at all are accepted.
-        svc.create(scaled("I", (0.0, 100.0), (0.0, 100.0)))
-            .await
-            .expect("an identity scaling changes nothing");
-        let plain = svc
-            .create(hub_tag("P", group, "PLC1.G.P"))
-            .await
-            .expect("a hub tag without scaling is accepted");
-
-        // Update and batch hold the same rule.
-        let errors = field_errors_of(
-            svc.update(plain.id, scaled("P", (0.0, 1.0), (0.0, 2.0)))
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(errors[0].field, "scaling");
-        match svc
-            .create_batch(vec![scaled("B", (0.0, 1.0), (0.0, 2.0))], true)
-            .await
-            .unwrap()
-        {
-            BatchTagOutcome::Invalid(errors) => {
-                assert_eq!(errors[0].field_errors[0].field, "scaling");
-            }
-            other => panic!("expected Invalid, got {other:?}"),
-        }
-    }
-
-    /// The scaling rule is hub-only: a PLC tag keeps its scaling.
+    /// The scaling rule is push-only: a PLC tag keeps its scaling.
     #[tokio::test]
     async fn a_plc_tag_still_accepts_scaling() {
         let (svc, plc_group) = setup().await;
@@ -8921,14 +8243,14 @@ mod tests {
         input.eng_hi = Some(100.0);
         svc.create(input)
             .await
-            .expect("scaling outside the hub is unchanged");
+            .expect("scaling outside push is unchanged");
     }
 
-    /// Outside a hub connection nothing changes: the 64-bit types are still
-    /// Modbus-only (SLMP rejects them) - the hub exemption is not a general
+    /// Outside a push connection nothing changes: the 64-bit types are still
+    /// Modbus-only (SLMP rejects them) - the push exemption is not a general
     /// relaxation.
     #[tokio::test]
-    async fn the_64bit_rule_is_unchanged_outside_the_hub() {
+    async fn the_64bit_rule_is_unchanged_outside_push() {
         let (svc, _) = setup().await;
         let slmp = slmp_group(&svc.pool).await;
         let mut input = sample_input("Wide", slmp);
@@ -8996,7 +8318,7 @@ mod tests {
         let (svc, _) = setup().await;
         let group = push_group(&svc.pool, "Bridge1").await;
 
-        let mut bad = hub_tag("Bad", group, &"k".repeat(257));
+        let mut bad = tag_with_address("Bad", group, &"k".repeat(257));
         bad.writable = true;
         bad.raw_lo = Some(0.0);
         bad.raw_hi = Some(100.0);
@@ -9008,7 +8330,7 @@ mod tests {
             .collect();
         assert_eq!(fields, ["address", "writable", "scaling"]);
 
-        let mut text = hub_tag("Text", group, "k.text");
+        let mut text = tag_with_address("Text", group, "k.text");
         text.data_type = STRING_DATA_TYPE.to_string();
         text.string_length = Some(4);
         let errors = field_errors_of(svc.create(text).await.unwrap_err());
@@ -9016,7 +8338,7 @@ mod tests {
         assert_eq!(errors[0].field, "dataType");
 
         let errors = field_errors_of(
-            svc.create(hub_tag("Ctl", group, "a\u{7}b"))
+            svc.create(tag_with_address("Ctl", group, "a\u{7}b"))
                 .await
                 .unwrap_err(),
         );
@@ -9024,7 +8346,7 @@ mod tests {
 
         // 64bit 型も可（Modbus 限定の規則の外）、恒等のスケーリングは通る、キーは
         // 前後の空白を除いて保存、大文字小文字はそのまま。
-        let mut wide = hub_tag("Wide", group, "  Line1/Temp ");
+        let mut wide = tag_with_address("Wide", group, "  Line1/Temp ");
         wide.data_type = "f64".to_string();
         wide.raw_lo = Some(0.0);
         wide.raw_hi = Some(1.0);
@@ -9032,12 +8354,12 @@ mod tests {
         wide.eng_hi = Some(1.0);
         let created = svc.create(wide).await.expect("f64 push tag");
         assert_eq!(created.address, "Line1/Temp");
-        let mut bit = hub_tag("Run", group, "line1/temp");
+        let mut bit = tag_with_address("Run", group, "line1/temp");
         bit.data_type = "bit".to_string();
         svc.create(bit).await.expect("case differs -> another key");
 
         // computed / internal / db は push 接続の下に置けない（既存の種別の規則）。
-        let mut db = hub_tag("Db", group, "v");
+        let mut db = tag_with_address("Db", group, "v");
         db.tag_kind = DB_TAG_KIND.to_string();
         let errors = field_errors_of(svc.create(db).await.unwrap_err());
         assert_eq!(errors[0].field, "tagKind");
@@ -9058,38 +8380,45 @@ mod tests {
         let sibling = push_group_under(&svc.pool, conn_id, "Bridge1-g2").await;
         let other = push_group(&svc.pool, "Bridge2").await;
 
-        let first = svc.create(hub_tag("A", group, "line1.temp")).await.unwrap();
+        let first = svc
+            .create(tag_with_address("A", group, "line1.temp"))
+            .await
+            .unwrap();
         expect_key_taken(
-            svc.create(hub_tag("A2", sibling, "line1.temp"))
+            svc.create(tag_with_address("A2", sibling, "line1.temp"))
                 .await
                 .unwrap_err(),
         );
         let mut tx = svc.pool.begin().await.unwrap();
         expect_key_taken(
-            svc.create_tx(&mut tx, hub_tag("A3", sibling, " line1.temp "))
+            svc.create_tx(&mut tx, tag_with_address("A3", sibling, " line1.temp "))
                 .await
                 .unwrap_err(),
         );
         drop(tx);
-        svc.create(hub_tag("A", other, "line1.temp"))
+        svc.create(tag_with_address("A", other, "line1.temp"))
             .await
             .expect("another push connection may reuse the key");
 
-        svc.update(first.id, hub_tag("A-renamed", group, "line1.temp"))
+        svc.update(first.id, tag_with_address("A-renamed", group, "line1.temp"))
             .await
             .expect("own key");
         let second = svc
-            .create(hub_tag("B", sibling, "line1.run"))
+            .create(tag_with_address("B", sibling, "line1.run"))
             .await
             .unwrap();
         expect_key_taken(
-            svc.update(second.id, hub_tag("B", sibling, "line1.temp"))
+            svc.update(second.id, tag_with_address("B", sibling, "line1.temp"))
                 .await
                 .unwrap_err(),
         );
         let mut tx = svc.pool.begin().await.unwrap();
         match svc
-            .update_tx(&mut tx, second.id, hub_tag("B", sibling, "line1.temp"))
+            .update_tx(
+                &mut tx,
+                second.id,
+                tag_with_address("B", sibling, "line1.temp"),
+            )
             .await
             .unwrap_err()
         {
@@ -9112,7 +8441,9 @@ mod tests {
         let (svc, _) = setup().await;
         let group = push_group(&svc.pool, "Bridge1").await;
         let other = push_group(&svc.pool, "Bridge2").await;
-        svc.create(hub_tag("A", group, "k.a")).await.unwrap();
+        svc.create(tag_with_address("A", group, "k.a"))
+            .await
+            .unwrap();
         let by_index = |errors: Vec<BatchTagError>| -> Vec<(usize, Vec<String>)> {
             errors
                 .into_iter()
@@ -9125,11 +8456,11 @@ mod tests {
                 .collect()
         };
         let rows = vec![
-            hub_tag("X", group, "k.a"),
-            hub_tag("Y", group, "k.y"),
-            hub_tag("Z", group, "k.y"),
-            hub_tag("Y", other, "k.y"),
-            hub_tag("OK", group, "k.ok"),
+            tag_with_address("X", group, "k.a"),
+            tag_with_address("Y", group, "k.y"),
+            tag_with_address("Z", group, "k.y"),
+            tag_with_address("Y", other, "k.y"),
+            tag_with_address("OK", group, "k.ok"),
         ];
         let check = |errors: Vec<BatchTagError>| {
             let got = by_index(errors);
@@ -9153,10 +8484,13 @@ mod tests {
         }
         drop(tx);
 
-        let b = svc.create(hub_tag("B", group, "k.b")).await.unwrap();
+        let b = svc
+            .create(tag_with_address("B", group, "k.b"))
+            .await
+            .unwrap();
         let mut tx = svc.pool.begin().await.unwrap();
         match svc
-            .update_batch_tx(&mut tx, &[(b.id, hub_tag("B", group, "k.a"))])
+            .update_batch_tx(&mut tx, &[(b.id, tag_with_address("B", group, "k.a"))])
             .await
             .unwrap()
         {
@@ -9177,8 +8511,14 @@ mod tests {
         let (svc, _) = setup().await;
         let group = push_group(&svc.pool, "Bridge1").await;
         let other = push_group(&svc.pool, "Bridge2").await;
-        let a = svc.create(hub_tag("A", group, "k.a")).await.unwrap();
-        let b = svc.create(hub_tag("B", group, "k.b")).await.unwrap();
+        let a = svc
+            .create(tag_with_address("A", group, "k.a"))
+            .await
+            .unwrap();
+        let b = svc
+            .create(tag_with_address("B", group, "k.b"))
+            .await
+            .unwrap();
         let insert_sql = "INSERT INTO tags (name, collection_group_id, address, data_type, \
              string_encoding, decimals, enabled, writable, tag_kind, retain) \
              VALUES (?, ?, 'k.a', 'f32', 'utf8', 0, 1, 0, 'plc', 0)";
@@ -9217,7 +8557,6 @@ mod tests {
 
     #[test]
     fn duplicate_unique_addresses_scopes_push_keys_by_connection() {
-        let hub = |a: &str| Some(UniqueAddress::Hub(a.to_string()));
         let push = |c: i64, k: &str| {
             Some(UniqueAddress::Push {
                 connection_id: c,
@@ -9225,12 +8564,12 @@ mod tests {
             })
         };
         let rows = vec![
-            hub("x"),
+            push(2, "y"),
             push(1, "x"),
             push(2, "x"),
             None,
             push(1, "x"),
-            hub("x"),
+            push(2, "y"),
         ];
         assert_eq!(duplicate_unique_addresses(&rows), vec![1, 4, 0, 5]);
     }
@@ -9247,8 +8586,12 @@ mod tests {
         let groups = CollectionGroupService::new(svc.pool.clone());
         let ga = push_group(&svc.pool, "A").await;
         let gb = push_group(&svc.pool, "B").await;
-        svc.create(hub_tag("t", ga, "temperature")).await.unwrap();
-        svc.create(hub_tag("t", gb, "temperature")).await.unwrap();
+        svc.create(tag_with_address("t", ga, "temperature"))
+            .await
+            .unwrap();
+        svc.create(tag_with_address("t", gb, "temperature"))
+            .await
+            .unwrap();
         let conn_of = |group: i64| {
             let pool = svc.pool.clone();
             async move {
@@ -9947,20 +9290,30 @@ mod tests {
         async fn push_keys_are_trimmed_unique_and_reported_once() {
             let (_, svc, _) = reg_setup().await;
             let group = push_group(&svc.pool, "Bridge1").await;
-            let created = svc.create(hub_tag("k1", group, " a.b ")).await.unwrap();
+            let created = svc
+                .create(tag_with_address("k1", group, " a.b "))
+                .await
+                .unwrap();
             assert_eq!(created.address, "a.b");
             // Uniqueness is on the canonical form.
-            let err = svc.create(hub_tag("k2", group, "a.b  ")).await.unwrap_err();
+            let err = svc
+                .create(tag_with_address("k2", group, "a.b  "))
+                .await
+                .unwrap_err();
             expect_key_taken(err);
             // A bad key: exactly one `address` error (no duplicate from the key + rules).
-            let errors = field_errors_of(svc.create(hub_tag("k3", group, "  ")).await.unwrap_err());
+            let errors = field_errors_of(
+                svc.create(tag_with_address("k3", group, "  "))
+                    .await
+                    .unwrap_err(),
+            );
             assert_eq!(
                 errors.iter().filter(|e| e.field == "address").count(),
                 1,
                 "{errors:?}"
             );
             // `writable` is refused once, with the push wording, and so are string / scaling.
-            let mut bad = hub_tag("k4", group, "k4");
+            let mut bad = tag_with_address("k4", group, "k4");
             bad.writable = true;
             bad.data_type = "string".to_string();
             bad.string_length = Some(2);
@@ -9975,7 +9328,10 @@ mod tests {
             // In a batch, two rows with the same canonical key collide.
             let outcome = svc
                 .create_batch(
-                    vec![hub_tag("b1", group, "x"), hub_tag("b2", group, " x ")],
+                    vec![
+                        tag_with_address("b1", group, "x"),
+                        tag_with_address("b2", group, " x "),
+                    ],
                     true,
                 )
                 .await
@@ -10036,11 +9392,14 @@ mod tests {
             assert_eq!(ok.canonical, "ABC");
             let parsed = ok.parsed.unwrap();
             assert_eq!((parsed.area.as_str(), parsed.writable_area), ("area", true));
-            // A protocol without a driver (`hub` is not in the Hub's registry).
-            let errors = n("hub", &tag_at("t", 1, "a.b.c")).unwrap_err();
+            // A protocol without a driver.
+            let errors = n("unknown-driver", &tag_at("t", 1, "a.b.c")).unwrap_err();
             assert_eq!(
                 fields(&errors),
-                [("address", "この接続のドライバ hub が見つかりません")]
+                [(
+                    "address",
+                    "この接続のドライバ unknown-driver が見つかりません"
+                )]
             );
             // No kind to parse with: the dataType error is validate_tag_input's.
             let mut input = tag_at("t", 1, "abc");
@@ -10058,79 +9417,16 @@ mod tests {
             assert_eq!(n("modbus-tcp", &input).unwrap().canonical, "z");
         }
 
+        /// #1324 段 5: `hub` is no longer a protocol anywhere - a registry service
+        /// refuses it like any protocol without a driver.
         #[tokio::test]
-        async fn only_an_explicit_host_can_save_hub_connections_and_external_names() {
+        async fn a_registry_service_refuses_the_removed_hub_protocol() {
             let (legacy, _, _) = reg_setup().await;
-            let pool = legacy.pool.clone();
-            let drivers = registry();
-            let ordinary = PlcConnectionService::with_registry(pool.clone(), drivers.clone());
+            let ordinary = PlcConnectionService::with_registry(legacy.pool.clone(), registry());
             assert_eq!(
                 field_errors_of(ordinary.create(conn_input("Hub", "hub")).await.unwrap_err())[0]
                     .field,
                 "protocol"
-            );
-            let connections = ordinary.accept_hub_connections();
-            let hub = connections.create(conn_input("Hub", "hub")).await.unwrap();
-            let mut changed = conn_input("Hub", "hub");
-            changed.enabled = false;
-            assert!(!connections.update(hub.id, changed).await.unwrap().enabled);
-            assert!(
-                connections
-                    .update(hub.id, conn_input("Hub", "hub"))
-                    .await
-                    .unwrap()
-                    .enabled
-            );
-            let mut with_settings = conn_input("Bad Hub", "hub");
-            with_settings.settings = Some(serde_json::json!({ "unexpected": 1 }));
-            assert_eq!(
-                field_errors_of(connections.create(with_settings).await.unwrap_err())[0].field,
-                "settings"
-            );
-            assert_eq!(
-                field_errors_of(
-                    connections
-                        .create(conn_input("Other", "foo"))
-                        .await
-                        .unwrap_err()
-                )[0]
-                .field,
-                "protocol"
-            );
-            let group = CollectionGroupService::with_registry(pool.clone(), drivers.clone())
-                .accept_hub_connections()
-                .create(CollectionGroupInput {
-                    name: "Hub group".to_string(),
-                    plc_connection_id: hub.id,
-                    period_ms: 1_000,
-                    enabled: true,
-                    default_writable: false,
-                    query_sql: None,
-                })
-                .await
-                .unwrap();
-            let ordinary_tags = TagService::with_registry(pool.clone(), drivers.clone());
-            let input = tag_at("Temperature", group.id, " PLC.G.T ");
-            assert_eq!(
-                field_errors_of(ordinary_tags.create(input.clone()).await.unwrap_err())[0].field,
-                "address"
-            );
-            let tags = ordinary_tags.accept_hub_connections();
-            let created = tags.create(input).await.unwrap();
-            assert_eq!(created.address, "PLC.G.T");
-            let updated = tags
-                .update(created.id, tag_at("Temperature", group.id, " PLC.G.U "))
-                .await
-                .unwrap();
-            assert_eq!(updated.address, "PLC.G.U");
-            assert_eq!(
-                field_errors_of(
-                    tags.create(tag_at("Empty", group.id, "  "))
-                        .await
-                        .unwrap_err()
-                )[0]
-                .field,
-                "address"
             );
         }
 
@@ -10201,12 +9497,10 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn disabled_update_still_checks_hub_and_push_write_and_scaling() {
+        async fn disabled_update_still_checks_push_write_and_scaling() {
             let (legacy, tags, _) = reg_setup().await;
-            let hub = hub_group(&legacy.pool).await;
             let push = push_group(&legacy.pool, "Bridge").await;
-            let tags = tags.accept_hub_connections();
-            for (name, group, address) in [("Hub", hub, "PLC.G.T"), ("Push", push, "temperature")] {
+            for (name, group, address) in [("Push", push, "temperature")] {
                 let created = tags.create(tag_at(name, group, address)).await.unwrap();
                 let mut disabled = tag_at(name, group, address);
                 disabled.enabled = false;
@@ -10233,13 +9527,10 @@ mod tests {
         #[tokio::test]
         async fn disabled_batch_checks_placement_and_keeps_legacy_address_exception() {
             let (legacy, tags, group) = reg_setup().await;
-            let hub = hub_group(&legacy.pool).await;
             let push = push_group(&legacy.pool, "Bridge").await;
-            let tags = tags.accept_hub_connections();
             let placed = tags.create(tag_at("Placed", group, "D100")).await.unwrap();
             let old = legacy.create(tag_at("Old", group, "bad!")).await.unwrap();
             let read_only = tags.create(tag_at("Read", group, "r100")).await.unwrap();
-            let hub_tag = tags.create(tag_at("Hub", hub, "PLC.G.T")).await.unwrap();
             let push_tag = tags
                 .create(tag_at("Push", push, "temperature"))
                 .await
@@ -10252,9 +9543,6 @@ mod tests {
             let mut driver_write = tag_at("Read", group, "R100");
             driver_write.enabled = false;
             driver_write.writable = true;
-            let mut hub_write = tag_at("Hub", hub, "PLC.G.T");
-            hub_write.enabled = false;
-            hub_write.writable = true;
             let mut push_scaling = tag_at("Push", push, "temperature");
             push_scaling.enabled = false;
             push_scaling.raw_lo = Some(0.0);
@@ -10270,7 +9558,6 @@ mod tests {
                         (old.id, disabled.clone()),
                         (placed.id, misplaced),
                         (read_only.id, driver_write),
-                        (hub_tag.id, hub_write),
                         (push_tag.id, push_scaling),
                     ],
                 )
@@ -10279,13 +9566,12 @@ mod tests {
             let BatchTagUpdateOutcome::Invalid(errors) = outcome else {
                 panic!("expected invalid placement");
             };
-            assert_eq!(errors.len(), 4, "{errors:?}");
-            for (error, (index, field)) in errors.iter().zip([
-                (1, "tagKind"),
-                (2, "writable"),
-                (3, "writable"),
-                (4, "scaling"),
-            ]) {
+            assert_eq!(errors.len(), 3, "{errors:?}");
+            for (error, (index, field)) in
+                errors
+                    .iter()
+                    .zip([(1, "tagKind"), (2, "writable"), (3, "scaling")])
+            {
                 assert_eq!(error.index, index);
                 assert_eq!(error.field_errors[0].field, field);
             }
@@ -10293,7 +9579,6 @@ mod tests {
             assert!(tags.get(old.id).await.unwrap().enabled);
             assert!(tags.get(placed.id).await.unwrap().enabled);
             assert!(tags.get(read_only.id).await.unwrap().enabled);
-            assert!(tags.get(hub_tag.id).await.unwrap().enabled);
             assert!(tags.get(push_tag.id).await.unwrap().enabled);
 
             let mut tx = tags.pool.begin().await.unwrap();

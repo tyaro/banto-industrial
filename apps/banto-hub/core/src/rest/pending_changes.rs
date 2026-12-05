@@ -10,15 +10,14 @@ use super::{
     broadcast, commit_catalog_and_notify, default_payload_enabled, get, json, middleware, post,
     preflight_api_error, preflight_transaction, record_as, record_write,
     redact_pending_change_for_response, registry_before, reject_delete_if_referenced_by_sink_group,
-    reject_hub_connection_protocol, remove_tag_from_all_sink_groups, require_session,
-    require_session_role, storage_api_error, ApiError, Arc, AsyncMutex, AuditActor,
-    AuditLogService, AuthGate, AuthState, BantoError, BatchTagDeleteOutcome, BatchTagOutcome,
-    BatchTagUpdateOutcome, CollectionController, CollectionGroupPayload, CollectionGroupService,
-    CollectorManager, Deserialize, Extension, FieldError, IntoResponse, Json, OperationKind, Path,
-    PendingChange, PendingChangesService, PlcConnectionPayload, PlcConnectionResponse,
-    PlcConnectionService, Query, Response, Role, Router, Serialize, ServerEvent, SessionRoleGuard,
-    State, StatusCode, TagBatchUpdatePayload, TagInput, TagPayload, TagService, TagUpdateError,
-    LIVE_APPLY_RECOVERY_HINT,
+    remove_tag_from_all_sink_groups, require_session, require_session_role, storage_api_error,
+    ApiError, Arc, AsyncMutex, AuditActor, AuditLogService, AuthGate, AuthState, BantoError,
+    BatchTagDeleteOutcome, BatchTagOutcome, BatchTagUpdateOutcome, CollectionController,
+    CollectionGroupPayload, CollectionGroupService, CollectorManager, Deserialize, Extension,
+    FieldError, IntoResponse, Json, OperationKind, Path, PendingChange, PendingChangesService,
+    PlcConnectionPayload, PlcConnectionResponse, PlcConnectionService, Query, Response, Role,
+    Router, Serialize, ServerEvent, SessionRoleGuard, State, StatusCode, TagBatchUpdatePayload,
+    TagInput, TagPayload, TagService, TagUpdateError, LIVE_APPLY_RECOVERY_HINT,
 };
 
 #[derive(Clone)]
@@ -335,9 +334,6 @@ async fn execute_pending_apply(
             let body: PendingChangeWithInput<QueuedPlcConnectionPayload> =
                 decode_pending_payload(pending)?;
             let (input, sealed) = body.input.into_parts()?;
-            reject_hub_connection_protocol(&input.protocol)
-                .map_err(ApiError)
-                .map_err(PendingApplyError::Api)?;
             let secret_keys = state.plc_connections.secret_keys(&input.protocol);
             // R2b-1e: the password sealed at enqueue time is passed on sealed (never
             // opened back to plaintext here); an old row's plaintext is sealed now.
@@ -359,9 +355,6 @@ async fn execute_pending_apply(
             let body: PendingChangeWithIdAndInput<QueuedPlcConnectionPayload> =
                 decode_pending_payload(pending)?;
             let (input, sealed) = body.input.into_parts()?;
-            reject_hub_connection_protocol(&input.protocol)
-                .map_err(ApiError)
-                .map_err(PendingApplyError::Api)?;
             let secret_keys = state.plc_connections.secret_keys(&input.protocol);
             if let Some(expected) = &pending.base_fingerprint {
                 // Plain pool read (not part of `tx` above) — same source as

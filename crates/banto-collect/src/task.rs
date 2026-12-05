@@ -116,7 +116,7 @@
 //!
 //! ## External connections (#383 段階3 P3)
 //!
-//! A `"hub"` connection has no socket: [`run_external_connection`] runs the
+//! A `"push"` connection has no socket: [`run_external_connection`] runs the
 //! **same** scheduler (per-group phase-aligned deadlines, skip on a missed
 //! period), the same clock-regression and append-failure trackers, and the
 //! same row/cache/threshold step (`record_ticks`) as [`run_connection`] -
@@ -126,8 +126,8 @@
 //! `plc_connected` / `plc_disconnected` / `plc_reconnected` edges
 //! ([`crate::external::LinkTracker`], the #344 rule) and the per-tag
 //! readings into cache + row values ([`crate::external::classify_external`]).
-//! A Live + good value is recorded on **every** tick however long the Hub has
-//! been silent about it (on-change subscription, H4). See `crate::external`'s
+//! A Live + good value is recorded on **every** tick however long the source
+//! has been silent about it (on-change delivery, H4). See `crate::external`'s
 //! module doc for the mapping table.
 
 use std::collections::{HashMap, HashSet};
@@ -185,7 +185,7 @@ pub(crate) fn backoff_delay(attempt: u32, cfg: BackoffConfig) -> Duration {
 /// number of the connect attempt currently in flight or scheduled (starts at
 /// 1 for the initial connect).
 ///
-/// An **external** (`"hub"`) connection has no connect attempts of its own to
+/// An **external** (`"push"`) connection has no connect attempts of its own to
 /// count - the subscription behind it reconnects itself and the loop only
 /// samples its state each tick - so it reports
 /// `Reconnecting { attempt: `[`EXTERNAL_RECONNECT_ATTEMPT`]` }` (= 0, "no
@@ -872,8 +872,8 @@ async fn record_ticks(
     // drive threshold/event processing above, but they are not a record of
     // the physical PLC and must never be appended to the real tstore. Keep
     // append-health untouched so suppression cannot create a false failure or
-    // recovery edge. (An external connection is never `simulation`; the
-    // Hub's own `value_source` is not interpreted, so its simulated values
+    // recovery edge. (An external connection is never `simulation`; where a
+    // source's value came from is not interpreted, so its simulated values
     // are recorded like any Good value - 2026-10-11.)
     if ctx.simulation {
         return;
@@ -948,7 +948,7 @@ async fn record_ticks(
     }
 }
 
-/// #383 段階3 P3: run one external (`"hub"`) connection until `stop_rx` flips
+/// #383 段階3 P3: run one external (`"push"`) connection until `stop_rx` flips
 /// to `true` - see this module's doc ("External connections"). Same
 /// scheduler, trackers and row step as [`run_connection`]; the values come
 /// from `source` instead of a socket, so there is no connect / backoff state

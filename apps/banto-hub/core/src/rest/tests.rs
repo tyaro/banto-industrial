@@ -7,7 +7,6 @@ mod clock_read;
 mod clock_sync;
 mod common;
 mod general;
-mod hub_connection;
 mod i3_router;
 mod ingest;
 mod ingest_status;

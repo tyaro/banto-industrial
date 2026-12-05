@@ -363,8 +363,13 @@ async fn init_db_on(
     }
     // R2b-1d（docs/hub/banto-hub-connection-settings-design.md §6.7）: 戻せない migration 0025
     // （`banto_tags::migrate` に入っている）の前に、残り物の掃除とバックアップ。
-    let prepared = match run_app_migrations(&pool).await {
-        Ok(()) => prepare_0025(&pool, place).await,
+    // 0028（`hub` 接続の削除）のバックアップは、アプリの migration（`hub` の設定・ペンの削除）
+    // より前に取る（0028 が失敗しても、先に確定した削除を戻せるように）。
+    let prepared = match prepare_0028(&pool, place).await {
+        Ok(()) => match run_app_migrations(&pool).await {
+            Ok(()) => prepare_0025(&pool, place).await,
+            Err(err) => Err(err),
+        },
         Err(err) => Err(err),
     };
     if let Err(err) = prepared {
@@ -376,6 +381,70 @@ async fn init_db_on(
         return Err(err.into());
     }
     Ok(pool)
+}
+
+/// 0028（`hub` 接続の削除、#1324 段 5）の前処理。`hub` の接続が残る 0028 未適用の DB
+/// （alpha.6 以前からの更新）、または app migration 0110 が `hub.record`（設定の KV）を消す
+/// 前の DB（alpha.6 は接続の行より先に `hub.record` だけ保存できた）に、アプリの migration より
+/// 前に DB 全体のバックアップ（`<DB>.before-0028-<UTC>.bak`）を 1 つ作り、パスを標準エラーに出す。
+/// 新規の DB・適用済みの DB・どちらの行も無い DB には作らない。作れなければ起動を止める（バックアップ無しで消さない）。
+/// 前回の作りかけ（`.bak.partial`）もここで消す。
+async fn prepare_0028(
+    pool: &SqlitePool,
+    place: banto_tags::upgrade::Place<'_>,
+) -> Result<(), BantoError> {
+    use banto_tags::upgrade;
+    let to_err = |err: upgrade::UpgradeError| BantoError::Storage(err.to_string());
+    for leftover in upgrade::remove_leftovers(place).map_err(to_err)? {
+        eprintln!(
+            "banto: 前回の起動で残った移行の一時ファイルを消しました: {}",
+            leftover.display()
+        );
+    }
+    if upgrade::pending_0028_hub(pool).await.map_err(to_err)?
+        || pending_0110_hub_record(pool).await?
+    {
+        let backup = upgrade::backup_before_0028(pool, place)
+            .await
+            .map_err(to_err)?;
+        eprintln!(
+            "banto: Hub 経由の接続を消す移行（migration 0028）の前に、DB のバックアップを作りました: {}",
+            backup.display()
+        );
+    }
+    Ok(())
+}
+
+/// app migration 0110（`hub.record` の削除）が未適用で、`settings` に `hub.record` が残るか。
+/// 記録の表・`settings` が無い（新規の DB）なら false。
+async fn pending_0110_hub_record(pool: &SqlitePool) -> Result<bool, BantoError> {
+    let storage = |err: sqlx::Error| BantoError::Storage(err.to_string());
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, 'settings')",
+    )
+    .bind(MIGRATIONS_TABLE)
+    .fetch_all(pool)
+    .await
+    .map_err(storage)?;
+    if !tables.iter().any(|name| name == MIGRATIONS_TABLE)
+        || !tables.iter().any(|name| name == "settings")
+    {
+        return Ok(false);
+    }
+    let applied: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {MIGRATIONS_TABLE} WHERE version = 110 AND success = 1"
+    )))
+    .fetch_one(pool)
+    .await
+    .map_err(storage)?;
+    if applied > 0 {
+        return Ok(false);
+    }
+    let record: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'")
+        .fetch_one(pool)
+        .await
+        .map_err(storage)?;
+    Ok(record > 0)
 }
 
 /// 0025 の前処理（設計 §6.7）。ChronoGazer の行は `modbus-tcp` / `slmp` / `hub` だけで 0025 が
@@ -783,6 +852,10 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     // of init_db/init_db_memory gets the full schema in one call. It records
     // into its own `_sqlx_migrations_banto_tags`, so it no longer collides
     // with this app's migrator.
+    //
+    // #1324 段 5: banto-tags 0028 が `hub` の接続を配下のタグごと消す前に、そのタグを
+    // 指すこの app の行を消す（[`drop_hub_tag_references`]）。
+    drop_hub_tag_references(pool).await?;
     banto_tags::migrate(pool).await?;
     // I3b / #383 段階2b（R1-C）: `banto-collect` の `collect_events` テーブル。
     // `crate::collect::CollectorService` が持つ `EventSink` の**永続側**の
@@ -795,6 +868,73 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     banto_collect::migrate(pool)
         .await
         .map_err(|err| BantoError::Other(err.to_string()))?;
+    Ok(())
+}
+
+/// banto-tags の migration `0028_plc_connections_drop_hub.sql` の版。
+const BANTO_TAGS_DROP_HUB_VERSION: i64 = 28;
+
+/// `hub` の接続（Hub 経由のつなぎ、#383 段階3）の配下のタグの id。
+const HUB_TAG_IDS_SQL: &str = "SELECT t.id FROM tags t \
+     JOIN collection_groups g ON g.id = t.collection_group_id \
+     JOIN plc_connections c ON c.id = g.plc_connection_id \
+     WHERE c.protocol = 'hub'";
+
+/// #1324 段 5（2026-12-05 オーナー決定）: banto-tags の migration 0028 が `hub` の接続を
+/// 配下の収集グループ・タグごと消す**前に**、そのタグを指すこの app の行を消す:
+/// 表示グループのペン（`display_group_pens`）、自由トレンドのペン（`free_trend_pens`）、
+/// 記録計の側のしきい値（`recorder_tag_settings`）。どれも `tags(id)` に FK を張って
+/// いない（0101 の header）ので、0028 は消せず、残すと消えたタグを指すペンになる。
+/// 記録済みの履歴のファイルには触れない（その系列は画面から辿れなくなるだけ）。
+///
+/// SQL の migration（`migrations-sqlite/`）に書かないのは、この app の migration が
+/// `banto_tags::migrate` より**前**に流れ、新しい DB ではその時点で `tags` が無い
+/// （文が準備の段で落ちる）ため - 0102 の header と同じ事情。代わりに
+/// `banto_tags::migrate` の直前で、0028 が未適用で banto-tags の表がある DB にだけ、
+/// 1 つのトランザクションで当てる。0028 の後に呼ばれても何もしない（`hub` の行は
+/// もう無く、版も記録済み）。ここと 0028 の間で止まっても、次の起動でもう一度当たる
+/// （消す物はもう無い）。設定の KV（`hub.record`・`hub.installation_id`）は
+/// `0110_drop_hub_settings.sql` が消す。
+async fn drop_hub_tag_references(pool: &SqlitePool) -> Result<(), BantoError> {
+    let storage = |err: sqlx::Error| BantoError::Storage(err.to_string());
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (?, 'tags')",
+    )
+    .bind(banto_tags::MIGRATIONS_TABLE)
+    .fetch_one(pool)
+    .await
+    .map_err(storage)?;
+    if tables < 2 {
+        // 新しい DB（banto-tags の表がまだ無い）: 消す物が無い。
+        return Ok(());
+    }
+    // AssertSqlSafe: 補間するのは banto-tags の定数の表の名前だけ。
+    let applied: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {} WHERE version = ?",
+        banto_tags::MIGRATIONS_TABLE
+    )))
+    .bind(BANTO_TAGS_DROP_HUB_VERSION)
+    .fetch_one(pool)
+    .await
+    .map_err(storage)?;
+    if applied > 0 {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await.map_err(storage)?;
+    for table in [
+        "display_group_pens",
+        "free_trend_pens",
+        "recorder_tag_settings",
+    ] {
+        // AssertSqlSafe: 表の名前は上の固定の 3 つ、副問い合わせは定数。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE tag_id IN ({HUB_TAG_IDS_SQL})"
+        )))
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+    }
+    tx.commit().await.map_err(storage)?;
     Ok(())
 }
 
@@ -838,6 +978,146 @@ pub(crate) async fn write_banto_v7_db(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1324 段 5: an alpha.6-shaped database (this app's migrations up to 0109,
+    /// banto-tags' up to 0027) with a Hub connection (`hub`) and its group and two
+    /// tags next to an SLMP and an OPC UA connection, display-group and free-trend
+    /// pens and thresholds on a hub tag and on normal tags, and the Hub settings KV.
+    /// [`run_migrations`] (the one every start goes through) removes the hub rows and
+    /// everything of this app that points at them, and leaves the rest - ids
+    /// included - untouched; `hub` cannot be created again.
+    #[tokio::test]
+    async fn the_hub_connection_and_everything_pointing_at_it_is_removed_on_upgrade() {
+        let pool = banto_storage::connect_sqlite_memory().await.unwrap();
+        let mut app = sqlx::migrate!("./migrations-sqlite");
+        app.dangerous_set_table_name(MIGRATIONS_TABLE);
+        app.run_to(109, &pool)
+            .await
+            .expect("app migrations up to 0109");
+        banto_tags::migrate_to(&pool, 27)
+            .await
+            .expect("banto-tags up to 0027");
+        for sql in [
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (1, 'PLC1', 'slmp', \
+             '{\"host\":\"10.0.0.1\",\"port\":5007,\"word_order\":\"low_high\",\"cpu_type\":\"R\"}')",
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (2, 'Hub', 'hub', '{}')",
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (3, 'UA', 'opcua', \
+             '{\"endpoint_url\":\"opc.tcp://127.0.0.1:4840\"}')",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) VALUES (10, 'G1', 1, 1000)",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) VALUES (11, 'HubG', 2, 1000)",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) VALUES (12, 'UAG', 3, 1000)",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (100, 'T1', 10, 'D100', 'i16')",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (101, 'H1', 11, 'PLC1.G1.T1', 'f32')",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (102, 'H2', 11, 'PLC1.G1.T2', 'f32')",
+            "INSERT INTO tags (id, name, collection_group_id, address, data_type) \
+             VALUES (103, 'U1', 12, 'ns=2;s=Temp', 'f32')",
+            "INSERT INTO display_groups (id, name, kind) VALUES (1, 'trend', 'trend')",
+            "INSERT INTO display_group_pens (group_id, position, tag_id) VALUES (1, 0, 101)",
+            "INSERT INTO display_group_pens (group_id, position, tag_id) VALUES (1, 1, 100)",
+            "INSERT INTO display_group_pens (group_id, position, tag_id) VALUES (1, 2, 103)",
+            "INSERT INTO free_trends (id, name, created_by_kind, created_by, updated_by) \
+             VALUES (1, 'free', 'localDesktop', 'localDesktop', 'localDesktop')",
+            "INSERT INTO free_trend_pens (free_trend_id, position, tag_id) VALUES (1, 0, 100)",
+            "INSERT INTO free_trend_pens (free_trend_id, position, tag_id) VALUES (1, 1, 102)",
+            "INSERT INTO recorder_tag_settings (tag_id, threshold_h) VALUES (100, 10.0)",
+            "INSERT INTO recorder_tag_settings (tag_id, threshold_h) VALUES (102, 20.0)",
+            "INSERT INTO settings (key, value) VALUES ('hub.record', '{}')",
+            "INSERT INTO settings (key, value) VALUES ('hub.installation_id', 'abc')",
+            "INSERT INTO settings (key, value) VALUES ('data.dir', 'D:/x')",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+
+        run_migrations(&pool).await.expect("upgrade");
+
+        let ints = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            ints("SELECT id FROM plc_connections ORDER BY id").await,
+            [1, 3]
+        );
+        assert_eq!(
+            ints("SELECT id FROM collection_groups ORDER BY id").await,
+            [10, 12]
+        );
+        assert_eq!(ints("SELECT id FROM tags ORDER BY id").await, [100, 103]);
+        assert_eq!(
+            ints("SELECT tag_id FROM display_group_pens ORDER BY position").await,
+            [100, 103]
+        );
+        assert_eq!(
+            ints("SELECT tag_id FROM free_trend_pens ORDER BY position").await,
+            [100]
+        );
+        assert_eq!(
+            ints("SELECT tag_id FROM recorder_tag_settings ORDER BY tag_id").await,
+            [100]
+        );
+        let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM settings ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(!keys.iter().any(|key| key.starts_with("hub.")), "{keys:?}");
+        assert!(keys.iter().any(|key| key == "data.dir"), "{keys:?}");
+        let hub_objects: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN (\
+             'idx_plc_connections_single_hub', \
+             'tags_hub_external_name_unique_insert', \
+             'tags_hub_external_name_unique_update')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(hub_objects, 0);
+
+        // `hub` is no longer a protocol for ChronoGazer's registry-backed service.
+        let connections = banto_tags::PlcConnectionService::with_registry(
+            pool.clone(),
+            std::sync::Arc::new(banto_drivers::builtin().registry),
+        );
+        let err = connections
+            .create(banto_tags::PlcConnectionInput {
+                name: "Hub".to_string(),
+                protocol: "hub".to_string(),
+                host: String::new(),
+                port: 0,
+                unit_id: 1,
+                enabled: true,
+                simulation: false,
+                word_order: String::new(),
+                cpu_type: None,
+                database: None,
+                username: None,
+                secrets: Default::default(),
+                settings: None,
+            })
+            .await
+            .unwrap_err();
+        let BantoError::Validation { field_errors } = err else {
+            panic!("expected Validation, got {err:?}");
+        };
+        assert!(
+            field_errors.iter().any(|e| e.field == "protocol"),
+            "{field_errors:?}"
+        );
+
+        // Idempotent: a second start changes nothing.
+        run_migrations(&pool).await.expect("second run");
+        assert_eq!(ints("SELECT id FROM tags ORDER BY id").await, [100, 103]);
+    }
 
     /// End-to-end proof that `init_db_memory` applies BOTH this app's own
     /// schema (`settings`/`users`/`audit_log`, including the `role` column)
@@ -927,7 +1207,10 @@ mod tests {
         // #532 の記録計の側のタグごとの設定、#1161 PR4 の API キー）。
         assert_eq!(
             versions,
-            vec![2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109]
+            vec![
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+                110
+            ]
         );
         let has_auth_epoch: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'auth_epoch'",
@@ -1009,7 +1292,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             versions,
-            vec![2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109]
+            vec![
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+                110
+            ]
         );
         let after: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('audit_log') WHERE name = 'pending_id'",
@@ -1418,6 +1704,155 @@ mod tests {
 
         let names = file_names(dir.path());
         assert!(!names.iter().any(|name| name.contains(".bak")), "{names:?}");
+    }
+
+    /// An alpha.6-shaped file database (app 0109, banto-tags 0027). With `hub` set it holds a
+    /// Hub connection, a tag, a display-group pen on it, and the `hub.record` KV.
+    async fn db_alpha6(path: &Path, hub: bool) {
+        let pool = banto_storage::connect_sqlite(path).await.unwrap();
+        let mut app = sqlx::migrate!("./migrations-sqlite");
+        app.dangerous_set_table_name(MIGRATIONS_TABLE);
+        app.run_to(109, &pool).await.unwrap();
+        banto_tags::migrate_to(&pool, 27).await.unwrap();
+        let mut sqls = vec![
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (1, 'PLC1', 'slmp',              '{\"host\":\"10.0.0.1\",\"port\":5007,\"word_order\":\"low_high\",\"cpu_type\":\"R\"}')",
+        ];
+        if hub {
+            sqls.extend([
+                "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (2, 'Hub', 'hub', '{}')",
+                "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms) VALUES (11, 'HubG', 2, 1000)",
+                "INSERT INTO tags (id, name, collection_group_id, address, data_type)                  VALUES (101, 'H1', 11, 'PLC1.G1.T1', 'f32')",
+                "INSERT INTO display_groups (id, name, kind) VALUES (1, 'trend', 'trend')",
+                "INSERT INTO display_group_pens (group_id, position, tag_id) VALUES (1, 0, 101)",
+                "INSERT INTO settings (key, value) VALUES ('hub.record', '{}')",
+            ]);
+        }
+        for sql in sqls {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        pool.close().await;
+    }
+
+    /// An alpha.6 database that saved only `hub.record` (no `hub` connection row).
+    async fn db_alpha6_record_only(path: &Path) {
+        let pool = banto_storage::connect_sqlite(path).await.unwrap();
+        let mut app = sqlx::migrate!("./migrations-sqlite");
+        app.dangerous_set_table_name(MIGRATIONS_TABLE);
+        app.run_to(109, &pool).await.unwrap();
+        banto_tags::migrate_to(&pool, 27).await.unwrap();
+        for sql in [
+            "INSERT INTO plc_connections (id, name, protocol, settings) VALUES (1, 'PLC1', 'slmp', '{\"host\":\"10.0.0.1\",\"port\":5007,\"word_order\":\"low_high\",\"cpu_type\":\"R\"}')",
+            "INSERT INTO settings (key, value) VALUES ('hub.record', '{}')",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        pool.close().await;
+    }
+
+    fn backups_0028(dir: &Path) -> Vec<String> {
+        file_names(dir)
+            .into_iter()
+            .filter(|name| name.contains(".before-0028-") && name.ends_with(".bak"))
+            .collect()
+    }
+
+    /// #1324 段 5: an alpha.6 database with a `hub` connection gets a whole-DB backup
+    /// before any hub deletion (the app's migration 0110 included); the backup still holds
+    /// the hub rows. A second start, a fresh DB and a DB without `hub` rows get none; a
+    /// leftover `.before-0028-*.bak.partial` is removed.
+    #[tokio::test]
+    async fn an_alpha6_db_with_hub_rows_is_backed_up_before_0028() {
+        let dir = crate::test_support::TempDir::new();
+        let db_path = dir.path().join("chronogazer.sqlite3");
+        db_alpha6(&db_path, true).await;
+        let partial = "chronogazer.sqlite3.before-0028-20261021T000000Z.bak.partial";
+        std::fs::write(dir.path().join(partial), b"x").unwrap();
+
+        init_db(&db_path).await.expect("upgrade").close().await;
+
+        let names = file_names(dir.path());
+        assert!(!names.iter().any(|name| name == partial), "{names:?}");
+        let backups = backups_0028(dir.path());
+        assert_eq!(backups.len(), 1, "{names:?}");
+        let opened = banto_storage::connect_sqlite(dir.path().join(&backups[0]))
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM plc_connections WHERE protocol = 'hub'",
+                1,
+            ),
+            ("SELECT COUNT(*) FROM tags WHERE id = 101", 1),
+            (
+                "SELECT COUNT(*) FROM display_group_pens WHERE tag_id = 101",
+                1,
+            ),
+            ("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'", 1),
+        ] {
+            let n: i64 = sqlx::query_scalar(sql).fetch_one(&opened).await.unwrap();
+            assert_eq!(n, expected, "{sql}");
+        }
+        opened.close().await;
+        // The live DB lost the hub rows.
+        let live = init_db(&db_path).await.expect("second start");
+        let hub: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM plc_connections WHERE protocol = 'hub'")
+                .fetch_one(&live)
+                .await
+                .unwrap();
+        assert_eq!(hub, 0);
+        live.close().await;
+        assert_eq!(backups_0028(dir.path()).len(), 1, "no second backup");
+
+        let no_hub = dir.path().join("nohub.sqlite3");
+        db_alpha6(&no_hub, false).await;
+        init_db(&no_hub).await.expect("no hub").close().await;
+        let fresh = dir.path().join("fresh.sqlite3");
+        init_db(&fresh).await.expect("fresh").close().await;
+        assert_eq!(
+            backups_0028(dir.path()).len(),
+            1,
+            "{:?}",
+            file_names(dir.path())
+        );
+    }
+
+    /// A DB with only `hub.record` (no `hub` connection) is backed up once before app
+    /// migration 0110 deletes the record; a second start makes no new backup.
+    #[tokio::test]
+    async fn an_alpha6_db_with_only_the_hub_record_is_backed_up_before_0110() {
+        let dir = crate::test_support::TempDir::new();
+        let db_path = dir.path().join("chronogazer.sqlite3");
+        db_alpha6_record_only(&db_path).await;
+
+        init_db(&db_path).await.expect("upgrade").close().await;
+
+        let backups = backups_0028(dir.path());
+        assert_eq!(backups.len(), 1, "{:?}", file_names(dir.path()));
+        let opened = banto_storage::connect_sqlite(dir.path().join(&backups[0]))
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'")
+            .fetch_one(&opened)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        opened.close().await;
+
+        let live = init_db(&db_path).await.expect("second start");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'hub.record'")
+            .fetch_one(&live)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        live.close().await;
+        assert_eq!(backups_0028(dir.path()).len(), 1, "no second backup");
     }
 
     /// #623 PR3b: 握った組で開く経路（[`init_db_pinned`]）を試す握り方（Plain はどの OS でも、

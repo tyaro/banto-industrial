@@ -8,11 +8,10 @@
 //! - [`PlcConnection`]: one data source. Started as one PLC endpoint
 //!   (`"modbus-tcp"` first for debuggability, plan.md §3's I2 decision, then
 //!   `"slmp"`); the vocabulary is now `"modbus-tcp"`/`"slmp"`/`"virtual"`/
-//!   `"postgres"`/`"hub"`/`"push"` ([`ALLOWED_PROTOCOLS`]). `"hub"` (#383 段階3 P2,
-//!   2026-10-10 オーナー決定 H1) is banto-hub as a source: at most one per
-//!   registry, no endpoint of its own (ChronoGazer's `hub.record` owns it),
-//!   and its tags' `address` is the Hub tag's external name - see
-//!   [`plc_connection`]'s "`\"hub\"`" section. `"push"` (R2a-2a,
+//!   `"postgres"`/`"push"` ([`ALLOWED_PROTOCOLS`]). The former `"hub"`
+//!   protocol (banto-hub as a source for ChronoGazer, #383 段階3) was removed
+//!   in #1324 段 5: migration `0028` deletes its rows with their groups and
+//!   tags - see [`plc_connection`]'s "`\"hub\"`" section. `"push"` (R2a-2a,
 //!   docs/hub/banto-hub-ingest-design.md §3) is a connection banto-hub *receives*
 //!   values on: no endpoint either, a JSON `settings` column of its own, and
 //!   tags whose `address` is an opaque sender-chosen key - the pure rules
@@ -90,9 +89,8 @@ pub use connection_secret::{
 pub use plc_connection::{
     ConnectionSettingsInput, PlcConnection, PlcConnectionCascadeOutcome, PlcConnectionInput,
     PlcConnectionService, ALLOWED_CPU_TYPES, ALLOWED_PROTOCOLS, ALLOWED_WORD_ORDERS,
-    CALC_CONNECTION_NAME, CPU_TYPE_Q, CPU_TYPE_R, HUB_PROTOCOL, MEM_CONNECTION_NAME,
-    MODBUS_PROTOCOL, POSTGRES_PROTOCOL, PUSH_PROTOCOL, VIRTUAL_PROTOCOL, WORD_ORDER_HIGH_LOW,
-    WORD_ORDER_LOW_HIGH,
+    CALC_CONNECTION_NAME, CPU_TYPE_Q, CPU_TYPE_R, MEM_CONNECTION_NAME, MODBUS_PROTOCOL,
+    POSTGRES_PROTOCOL, PUSH_PROTOCOL, VIRTUAL_PROTOCOL, WORD_ORDER_HIGH_LOW, WORD_ORDER_LOW_HIGH,
 };
 pub use push::{
     bridge_load, validate_push_key, validate_push_settings, BridgeColumn, BridgeLoad, BridgeQuery,
@@ -102,13 +100,13 @@ pub use push::{
 pub use scaling::{scale_raw, unscale, Scaling};
 pub use settings_json::{settings_from_schema, settings_to_api, validate_settings_with_registry};
 pub use tag::{
-    normalize_tag_address, offset_tag_address, parse_tag_address, tag_kind,
-    validate_hub_tag_address, AddressProbe, BatchTagDeleteError, BatchTagDeleteOutcome,
-    BatchTagError, BatchTagOutcome, BatchTagUpdateError, BatchTagUpdateOutcome, GroupTagCount,
-    NormalizedAddress, OffsetUnit, Tag, TagInput, TagService, TagUpdateError, ALLOWED_DATA_TYPES,
-    ALLOWED_STRING_ENCODINGS, ALLOWED_TAG_KINDS, COMPUTED_TAG_KIND, DB_TAG_KIND, INTERNAL_TAG_KIND,
-    MAX_COLLECTED_TAGS_PER_GROUP, MAX_DB_COLUMN_NAME_LEN, MAX_HUB_EXTERNAL_NAME_LEN,
-    MODBUS_ONLY_DATA_TYPES, NUMERIC_DATA_TYPES, PLC_TAG_KIND, STRING_DATA_TYPE,
+    normalize_tag_address, offset_tag_address, parse_tag_address, tag_kind, AddressProbe,
+    BatchTagDeleteError, BatchTagDeleteOutcome, BatchTagError, BatchTagOutcome,
+    BatchTagUpdateError, BatchTagUpdateOutcome, GroupTagCount, NormalizedAddress, OffsetUnit, Tag,
+    TagInput, TagService, TagUpdateError, ALLOWED_DATA_TYPES, ALLOWED_STRING_ENCODINGS,
+    ALLOWED_TAG_KINDS, COMPUTED_TAG_KIND, DB_TAG_KIND, INTERNAL_TAG_KIND,
+    MAX_COLLECTED_TAGS_PER_GROUP, MAX_DB_COLUMN_NAME_LEN, MODBUS_ONLY_DATA_TYPES,
+    NUMERIC_DATA_TYPES, PLC_TAG_KIND, STRING_DATA_TYPE,
 };
 
 use banto_core::BantoError;
