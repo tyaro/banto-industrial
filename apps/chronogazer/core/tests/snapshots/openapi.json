@@ -2293,6 +2293,71 @@
         ],
         "type": "object"
       },
+      "TagIntegration": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "rateUnit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ringSize": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "tagId": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tagId",
+          "kind",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "TagIntegrationPayload": {
+        "properties": {
+          "expectedRevision": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rateUnit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ringSize": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "TagPayload": {
         "properties": {
           "address": {
@@ -4025,6 +4090,152 @@
         "summary": "PLC 接続の更新",
         "tags": [
           "plc-connections"
+        ]
+      }
+    },
+    "/api/tag-integration": {
+      "get": {
+        "description": "積算の設定を保存したタグの一覧。読み取り（`read` キーで足りる）。",
+        "operationId": "tag_integration_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TagIntegration"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "積算の設定の一覧"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "積算の設定の一覧",
+        "tags": [
+          "tag-integration"
+        ]
+      }
+    },
+    "/api/tag-integration/{tag_id}": {
+      "get": {
+        "description": "タグ 1 件の積算の設定（未設定なら kind none・revision 0）。読み取り（`read` キーで足りる）。",
+        "operationId": "tag_integration_get",
+        "parameters": [
+          {
+            "description": "対象のタグの id",
+            "in": "path",
+            "name": "tag_id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagIntegration"
+                }
+              }
+            },
+            "description": "積算の設定"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "積算の設定の取得",
+        "tags": [
+          "tag-integration"
+        ]
+      },
+      "put": {
+        "description": "タグ 1 件の積算の設定を更新する（全項目を送る）。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
+        "operationId": "tag_integration_update",
+        "parameters": [
+          {
+            "description": "対象のタグの id",
+            "in": "path",
+            "name": "tag_id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagIntegrationPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagIntegration"
+                }
+              }
+            },
+            "description": "更新後の積算の設定"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "`read` キー（`config` スコープが無い）、または editor 未満のロール"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          },
+          "409": {
+            "description": "`expectedRevision` が古い（他で先に更新された。本文は `kind: validation`、`field_errors` の `expectedRevision`）"
+          },
+          "422": {
+            "description": "入力の検証エラー（`field_errors` に項目ごとの理由）"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "積算の設定の更新",
+        "tags": [
+          "tag-integration"
         ]
       }
     },
