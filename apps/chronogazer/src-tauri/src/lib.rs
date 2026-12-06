@@ -2704,7 +2704,8 @@ async fn tags_update_body(state: &AppState, id: i64, input: TagPayload) -> Resul
     // #532: しきい値は記録計の側の設定。値付きで送られたら断る（REST と同じ）。
     input.reject_thresholds()?;
     input.reject_string_type()?;
-    let updated = update_tag_checked(&state.services.tags, id, input.into()).await?;
+    let updated =
+        update_tag_checked(&state.services.pool, &state.services.tags, id, input.into()).await?;
     state
         .services
         .audit

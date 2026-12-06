@@ -172,3 +172,73 @@ async fn tag_integration_routes_rbac_audit_conflict_and_cascade() {
         json!({ "name": "tag0", "kind": "rate", "ringSize": null, "rateUnit": "perHour" })
     );
 }
+
+/// 契約（owner review P2）: 積算の設定のあるタグを `PUT /api/tags/{id}` で bool へ
+/// 変えると 422（`dataType`）で、型は変わらない。設定を `none` にすれば変えられる。
+/// 設定を保ったまま数値型のまま他の項目を変えるのは通る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tag_update_to_bool_is_refused_while_an_integration_is_set() {
+    let (router, _admin, editor, _viewer, pool) = router_with_role_tokens_and_pool().await;
+    let (_tags, ids) = seed_tags(&pool, 1).await;
+    let tag_path = format!("/api/tags/{}", ids[0]);
+    let int_path = format!("/api/tag-integration/{}", ids[0]);
+
+    let (status, saved) = send(
+        &router,
+        "PUT",
+        &int_path,
+        &editor,
+        Some(json!({ "kind": "ringCounter", "ringSize": 1000.0, "expectedRevision": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let (_, tag) = send(&router, "GET", &tag_path, &editor, None).await;
+    let body_with = |data_type: &str, decimals: i64| {
+        json!({
+            "name": tag["name"], "collectionGroupId": tag["collectionGroupId"],
+            "address": tag["address"], "dataType": data_type,
+            "decimals": decimals, "enabled": true
+        })
+    };
+    // 数値型のまま他の項目を変えるのは通る。
+    let (status, ok) = send(
+        &router,
+        "PUT",
+        &tag_path,
+        &editor,
+        Some(body_with("u16", 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok}");
+
+    for dt in ["bit", "bool"] {
+        let (status, err) = send(&router, "PUT", &tag_path, &editor, Some(body_with(dt, 1))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{dt}: {err}");
+        assert_eq!(err["field_errors"][0]["field"], "dataType", "{err}");
+    }
+    let (_, reread) = send(&router, "GET", &tag_path, &editor, None).await;
+    assert_eq!(reread["dataType"], "u16", "{reread}");
+
+    // 積算を「なし」にすれば型を変えられる（アドレスの検証は banto-tags 側）。
+    let (status, _) = send(
+        &router,
+        "PUT",
+        &int_path,
+        &editor,
+        Some(json!({ "kind": "none", "expectedRevision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, changed) = send(
+        &router,
+        "PUT",
+        &tag_path,
+        &editor,
+        Some(body_with("bit", 0)),
+    )
+    .await;
+    // 通るか（OK）、banto-tags の別の検証（アドレスなど）で断られるかで、
+    // 積算のガードの文言ではない。
+    assert!(!changed.to_string().contains("積算"), "{status} {changed}");
+}

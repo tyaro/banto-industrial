@@ -27,6 +27,12 @@
 //! - タグの削除と一緒に消す（[`delete_for_tag_on`]。呼ぶのは
 //!   `DisplayGroupService::delete_tag_unless_referenced` のトランザクション）。
 //!
+//! - **型の変更との整合**（owner review P2）: 積算の設定のあるタグの型を string・bool へ
+//!   変える更新は [`ensure_type_change_allowed`] で断る（REST・MCP・Tauri 共通の
+//!   `update_tag_checked` が呼ぶ）。ただしこれは banto-tags の更新と**同じ
+//!   トランザクションではない**ので、すり抜けや旧い行が残りうる。**集計の読み手は
+//!   必ず [`effective_for`] を通し、型に合わない設定は当てない**（段 2b ③）。
+//!
 //! ## 点の指し方
 //!
 //! タグ ID（`tags.id`）。FK は張らない（0111 の注記）。
@@ -214,6 +220,69 @@ pub fn validate_integration_for(
         Err(BantoError::Validation {
             field_errors: errors,
         })
+    }
+}
+
+/// 集計の読み手が実際に当てる積算の見方（[`effective_for`] の結果）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum EffectiveIntegration {
+    /// 率を時間で積算する。
+    Rate { unit: String },
+    /// リングカウンタ（減ったら 1 周したとみなす）。
+    RingCounter { ring_size: f64 },
+}
+
+/// 保存されている設定を、**今のタグの型**に当てられるときだけ返す（純関数）。
+/// 集計の読み出し（段 2b ③）は設定をこの関数越しにだけ使い、string・bool の型や、
+/// 値が `kind` に合わない行（型の変更のすり抜け・手編集）は積算しない（`None`）。
+/// `kind: "none"` も `None`。検証は [`validate_integration_for`] と同じ規則。
+pub fn effective_for(
+    data_type: &str,
+    integration: &TagIntegration,
+) -> Option<EffectiveIntegration> {
+    let payload = TagIntegrationPayload {
+        kind: Some(integration.kind.clone()),
+        ring_size: integration.ring_size,
+        rate_unit: integration.rate_unit.clone(),
+        ..Default::default()
+    };
+    validate_integration_for(data_type, &payload).ok()?;
+    match integration.kind.as_str() {
+        KIND_RATE => Some(EffectiveIntegration::Rate {
+            unit: integration.rate_unit.clone()?,
+        }),
+        KIND_RING_COUNTER => Some(EffectiveIntegration::RingCounter {
+            ring_size: integration.ring_size?,
+        }),
+        _ => None,
+    }
+}
+
+/// タグの型の変更の前の確認: 積算の設定（`none` 以外）があるタグを string・bool へ
+/// 変える更新は、`dataType` の誤りで断る。**best-effort**（banto-tags の更新と同じ
+/// トランザクションではない）なので、読み手側の [`effective_for`] が最後の守り。
+pub async fn ensure_type_change_allowed(
+    pool: &SqlitePool,
+    tag_id: i64,
+    new_data_type: &str,
+) -> Result<(), BantoError> {
+    if new_data_type != banto_tags::STRING_DATA_TYPE && !is_bool_data_type(new_data_type) {
+        return Ok(());
+    }
+    let kind: Option<(String,)> =
+        sqlx::query_as("SELECT kind FROM recorder_tag_integration WHERE tag_id = ?")
+            .bind(tag_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(storage)?;
+    match kind {
+        Some((kind,)) if kind != KIND_NONE => Err(BantoError::Validation {
+            field_errors: vec![field_error(
+                "dataType",
+                "このタグには積算の設定があります。積算を「なし」にしてから型を変えてください",
+            )],
+        }),
+        _ => Ok(()),
     }
 }
 

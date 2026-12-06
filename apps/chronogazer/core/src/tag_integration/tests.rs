@@ -273,3 +273,83 @@ async fn deleting_a_tag_deletes_its_integration_in_the_same_transaction() {
         .unwrap();
     assert_eq!(remaining, vec![ids[1]], "消したタグの行だけが消える");
 }
+
+/// 型の変更の前の確認（best-effort のガード）: 設定（`none` 以外）のあるタグを
+/// string・bool へ変える更新は `dataType` で断る。設定なし・`none`・数値への変更は通る。
+#[tokio::test]
+async fn type_change_to_string_or_bool_is_refused_only_while_an_integration_is_set() {
+    let (svc, _tags, ids, pool) = service_with_tags(2).await;
+    // 行なし・数値への変更・数値のままは通る。
+    for dt in ["bit", "bool", "string", "i16", "u16"] {
+        ensure_type_change_allowed(&pool, ids[0], dt)
+            .await
+            .expect(dt);
+    }
+    svc.update(
+        ids[0],
+        &payload(Some("ringCounter"), Some(1000.0), None, Some(0)),
+    )
+    .await
+    .unwrap();
+    for dt in ["bit", "bool", "string"] {
+        let err = ensure_type_change_allowed(&pool, ids[0], dt)
+            .await
+            .expect_err(dt);
+        assert_eq!(fields(&err), ["dataType"], "{dt}");
+    }
+    ensure_type_change_allowed(&pool, ids[0], "i16")
+        .await
+        .unwrap();
+    // 別のタグは巻き込まない。
+    ensure_type_change_allowed(&pool, ids[1], "bit")
+        .await
+        .unwrap();
+    // kind = none に戻せば通る。
+    svc.update(ids[0], &payload(Some("none"), None, None, Some(1)))
+        .await
+        .unwrap();
+    ensure_type_change_allowed(&pool, ids[0], "bit")
+        .await
+        .unwrap();
+}
+
+/// 読み手の規則: string・bool の型や、値が kind に合わない行には当てない。
+#[test]
+fn effective_for_applies_only_settings_that_fit_the_type() {
+    let row = |kind: &str, ring: Option<f64>, unit: Option<&str>| TagIntegration {
+        tag_id: 1,
+        kind: kind.to_string(),
+        ring_size: ring,
+        rate_unit: unit.map(str::to_string),
+        revision: 1,
+    };
+    let ring = row("ringCounter", Some(1000.0), None);
+    let rate = row("rate", None, Some("perHour"));
+    assert_eq!(
+        effective_for("u16", &ring),
+        Some(EffectiveIntegration::RingCounter { ring_size: 1000.0 })
+    );
+    assert_eq!(
+        effective_for("f32", &rate),
+        Some(EffectiveIntegration::Rate {
+            unit: "perHour".to_string()
+        })
+    );
+    for dt in ["bit", "bool", "string"] {
+        assert_eq!(effective_for(dt, &ring), None, "{dt}");
+        assert_eq!(effective_for(dt, &rate), None, "{dt}");
+    }
+    assert_eq!(effective_for("u16", &row("none", None, None)), None);
+    // 値が kind に合わない（手編集・旧い行）。
+    assert_eq!(effective_for("u16", &row("ringCounter", None, None)), None);
+    assert_eq!(
+        effective_for("u16", &row("ringCounter", Some(0.0), None)),
+        None
+    );
+    assert_eq!(effective_for("u16", &row("rate", None, None)), None);
+    assert_eq!(
+        effective_for("u16", &row("rate", None, Some("perDay"))),
+        None
+    );
+    assert_eq!(effective_for("u16", &row("bogus", None, None)), None);
+}
