@@ -319,6 +319,14 @@ tokio-stream = "0.1"
 # 0.39 系へ移行した。
 # 0.40 で `System` の生成が失敗しうる形になった（#1078 の置き換え）。
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+# #1306（docs/chronogazer/historian-archive-design.md §4.2）: ヒストリアンの 2 段目の
+# 生の値を横持ちの zstd の Parquet に書く。`default-features = false` で、使う
+# `arrow`（RecordBatch で書く）と `zstd` だけを有効にする（既定の snap・brotli・lz4・
+# flate2 は使わない）。arrow-array・arrow-schema は parquet と同じ版にそろえる。
+# `crates/banto-tarchive` のみが使う。
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "60"
+arrow-schema = "60"
 
 # #ci-speed（2026-10-19）: 暗号まわりの第三者 crate だけ、開発・テストのビルド（dev / test
 # プロファイル）でも最適化する。最適化なし（opt-level 0）だと、パスワードのハッシュ

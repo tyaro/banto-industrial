@@ -6,9 +6,15 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# 型と純関数と、世代を公開する最小の `std::fs` だけ。banto-tstore（sqlx・tokio）には依存しない:
-# 呼ぶ側が tstore から読んだ名前・id・版を渡す（lib.rs 冒頭）。Parquet・arrow は次の PR で足す。
+# 型と純関数と、世代を公開する最小の `std::fs`、生の値の Parquet の書き出し（parquet・arrow・
+# ハッシュの sha2・hex）だけ。banto-tstore（sqlx・tokio）には依存しない: 呼ぶ側が tstore から
+# 読んだ名前・id・版・行を渡す（lib.rs 冒頭）。
 [dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+hex = { workspace = true }
+parquet = { workspace = true }
+sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
