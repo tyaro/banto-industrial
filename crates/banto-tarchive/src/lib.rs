@@ -34,10 +34,17 @@
 //! - [`agg_read`][]: 集計の Parquet の読み込み（段 2b ③b、§5）。1 つのタグ（`tag_key`）の行を
 //!   ファイルのメタデータの周期・型付きで読み、読む範囲の前の値をファイルをさかのぼって探し、
 //!   [`roll_up`] に渡す（[`read_rollup`]）。
+//! - [`correction`][]: 時刻の重なる区間の補正の集計（段 3 ③a、§7）。重なりでつながった元の組と
+//!   重なる区間（[`plan_corrections`]）、生の値の突き合わせ（[`merge_rows`]。同じ時刻は後から
+//!   書かれた元の行）、桶の単位に広げた補正の集計の書き出し（[`write_correction`]）。
+//! - [`correction_manifest`][]: 補正の印（[`CorrectionManifest`]。組の全部の元の id・版・範囲と
+//!   重なる区間）と、有効の判定（[`correction_validity`]。版の変化・元の消失・新しく加わった元で
+//!   無効）。
 //!
 //! 集計にはカウンタ用の列（`rise`・`falls`・`fall_sum`）がある。時間で重み付けした平均は持たず
 //! （オーナー決定）、有効な時間・オンの時間・積分は読む側が `count`・`ones`・`sum` と周期から出す。
-//! 締める処理と保持の削除・ChronoGazer の読み出しへの配線は段 3・4。
+//! 締める処理と保持の削除・ChronoGazer の読み出しへの配線は段 3・4（補正の集計を締める処理から
+//! 作る配線は段 3 ③b）。
 //!
 //! ## 決めた約束
 //!
@@ -76,6 +83,8 @@
 
 pub mod agg_read;
 pub mod aggregate;
+pub mod correction;
+pub mod correction_manifest;
 pub mod dir;
 pub mod manifest;
 pub mod naming;
@@ -96,6 +105,14 @@ pub use aggregate::{
     AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter, AGG_FORMAT_VERSION,
     AGG_METADATA_KEY, BOOL_DATA_TYPES, HOUR_MS, MINUTE_MS,
 };
+pub use correction::{
+    covered_buckets, merge_rows, plan_corrections, write_correction, CorrectionError,
+    CorrectionInput, CorrectionPlan, MergedRows, SourceRows,
+};
+pub use correction_manifest::{
+    correction_validity, CorrectionInvalid, CorrectionManifest, CorrectionSource, CurrentVersion,
+    KnownSource, TimeInterval, CORRECTION_FORMAT_VERSION,
+};
 pub use dir::{is_plain_name, ArchiveDir, ArchiveFile, PathDir};
 pub use manifest::{
     ArtifactEntry, ArtifactKind, GroupSpan, Manifest, ManifestError, SourceVersion,
@@ -103,8 +120,9 @@ pub use manifest::{
 };
 pub use overlap::{find_overlaps, Overlap, SourceSpans};
 pub use publish::{
-    ensure_archive_dir, next_generation, open_archive_dir, publish_generation, publish_steps,
-    read_manifest, resync_archive_dir, PublishError, PublishStep, ReadManifestError,
+    ensure_archive_dir, next_correction_generation, next_generation, open_archive_dir,
+    publish_correction, publish_generation, publish_steps, read_correction, read_manifest,
+    resync_archive_dir, PublishError, PublishStep, ReadManifestError,
 };
 pub use raw_parquet::{
     file_column_names, ContentHasher, FileSha256, RawColumn, RawColumnMetadata, RawFileMetadata,
@@ -121,5 +139,6 @@ pub use route::{
 };
 pub use source::{cmp_write_order, SourceDate, SourceRef, SourceRefError};
 pub use verify::{
-    ArtifactHasher, ArtifactProbe, CheckError, CheckedManifest, DirProbe, FilesState, Incomplete,
+    ArtifactHasher, ArtifactProbe, CheckError, CheckedCorrection, CheckedManifest, DirProbe,
+    FilesState, Incomplete,
 };
