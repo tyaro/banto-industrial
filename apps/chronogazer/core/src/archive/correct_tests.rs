@@ -1,0 +1,333 @@
+//! [`super`]（締める巡回からの補正の集計）の試験。tstore のファイルは試験がパスで書き、同じ日付の
+//! 連番違い（構成の変更）や同じ名前の作り直しで時刻の重なる元を作る。
+
+use super::super::tests::{
+    config, month_dir, place, places, stop_rx, valid_for, DAY1_MS, DAY_MS, HOUR_MS,
+    NEXT_MIDNIGHT_MS, OFFSET_MS,
+};
+use super::super::{close_pass, PassReport};
+use super::*;
+use banto_tarchive::{ArtifactKind, PathDir};
+use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
+use std::path::Path;
+
+const FILE_1: &str = "20260712-001.sqlite3";
+const FILE_2: &str = "20260712-002.sqlite3";
+const FILE_3: &str = "20260712-003.sqlite3";
+
+/// 構成の変種 `n`（g2 にタグを足して構成のハッシュを変え、同じ日付の次の連番のファイルにする。
+/// g1 は同じ鍵・周期・タグのまま）。`n == 0` は元の構成。
+fn variant(n: usize) -> StoreConfig {
+    let mut config = config();
+    for i in 0..n {
+        config.groups[1].tags.push(TagColumn {
+            key: format!("x{i}"),
+            name: format!("extra{i}"),
+            data_type: "f32".to_string(),
+            unit: None,
+            decimals: 1,
+        });
+    }
+    config
+}
+
+/// g1 の周期を `period_ms` に変えた構成（g2 にもタグを足してハッシュを変える）。
+fn with_period(period_ms: u32) -> StoreConfig {
+    let mut config = variant(1);
+    let g1: &mut GroupConfig = &mut config.groups[0];
+    g1.period_ms = period_ms;
+    config
+}
+
+/// 時計 `clock_ms` の書き手（構成 `config`）で、g1 に `ptimes`（`DAY1_MS` からの秒）の行を値
+/// `base + 秒` で書いて閉じる。
+async fn write_rows(dir: &Path, config: StoreConfig, clock_ms: i64, seconds: &[i64], base: f64) {
+    let clock = Arc::new(ManualClock::new(clock_ms, OFFSET_MS));
+    let writer = TsWriter::open(dir, config, clock).await.expect("open");
+    for &s in seconds {
+        writer
+            .append(
+                "g1",
+                DAY1_MS + s * 1000,
+                &[Some(base + s as f64), Some((s % 2) as f64)],
+            )
+            .await
+            .expect("append");
+    }
+    writer.close().await.expect("close");
+}
+
+fn closing_clock() -> ManualClock {
+    ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS)
+}
+
+/// 年月のフォルダの補正の印の名前（昇順）。
+fn correction_names(data: &Path) -> Vec<String> {
+    let mut names: Vec<String> = match std::fs::read_dir(month_dir(data)) {
+        Ok(entries) => entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| naming::is_correction_file_name(n))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    names
+}
+
+fn read_marker(data: &Path, name: &str) -> CorrectionManifest {
+    read_correction(&PathDir::new(month_dir(data)), name).expect("補正の印")
+}
+
+fn file_names(m: &CorrectionManifest) -> Vec<&str> {
+    m.sources.iter().map(|s| s.source.file_name()).collect()
+}
+
+fn assert_no_failure(report: &PassReport) {
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(!report.stopped, "{report:?}");
+}
+
+/// A（0〜9 秒）と B（5〜14 秒、構成の変更で連番 2）。同じ g1 で 5〜9 秒が重なる。
+async fn write_overlapping_pair(data: &Path) {
+    write_rows(data, variant(0), DAY1_MS, &(0..10).collect::<Vec<_>>(), 0.0).await;
+    write_rows(
+        data,
+        variant(1),
+        DAY1_MS + HOUR_MS,
+        &(5..15).collect::<Vec<_>>(),
+        100.0,
+    )
+    .await;
+}
+
+/// 補正の印が組の元の今の版を記録し、1 分・1 時間の成果物がそろっていること。
+async fn assert_marker_matches(data: &Path, marker: &CorrectionManifest, sources: &[&str]) {
+    assert_eq!(file_names(marker), sources);
+    assert_eq!(marker.group_key, "g1");
+    for recorded in &marker.sources {
+        let manifest = valid_for(data, recorded.source.file_name())
+            .await
+            .expect("元ごとの有効な印");
+        assert_eq!(recorded.source_version, manifest.source_version);
+        assert!(recorded.source.same_source(&manifest.source));
+    }
+    let kinds: Vec<ArtifactKind> = marker.files.iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, vec![ArtifactKind::Agg1m, ArtifactKind::Agg1h]);
+    for file in &marker.files {
+        let size = std::fs::metadata(month_dir(data).join(&file.path))
+            .expect("補正の集計のファイル")
+            .len();
+        assert_eq!(size, file.size);
+    }
+    let temps: Vec<_> = std::fs::read_dir(month_dir(data))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(naming::TEMP_SUFFIX))
+        .collect();
+    assert!(temps.is_empty(), "{temps:?}");
+}
+
+#[tokio::test]
+async fn overlapping_files_get_a_correction_once_and_a_second_pass_keeps_generation_1() {
+    let data = tempfile::tempdir().unwrap();
+    write_overlapping_pair(data.path()).await;
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
+    assert_no_failure(&report);
+    assert_eq!(report.exported.len(), 2, "{report:?}");
+    assert_eq!(report.corrections.len(), 1, "{report:?}");
+    let names = correction_names(data.path());
+    assert_eq!(names, report.corrections);
+    let marker = read_marker(data.path(), &names[0]);
+    assert_eq!(marker.generation, 1);
+    assert_eq!(marker.written_at_ms, NEXT_MIDNIGHT_MS + HOUR_MS);
+    assert_marker_matches(data.path(), &marker, &[FILE_1, FILE_2]).await;
+    // 名前の元は後から書かれた B。
+    assert!(names[0].starts_with("20260712-002."), "{names:?}");
+
+    clock.advance_ms(DAY_MS);
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
+    assert_no_failure(&report);
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert_eq!(report.corrections_up_to_date, 1, "{report:?}");
+    assert_eq!(correction_names(data.path()), names);
+}
+
+#[tokio::test]
+async fn a_changed_source_gets_a_new_generation_and_a_new_correction() {
+    let data = tempfile::tempdir().unwrap();
+    write_overlapping_pair(data.path()).await;
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    close_pass(&place(data.path()), &clock, &[], &stop).await;
+    let first = correction_names(data.path());
+    assert_eq!(first.len(), 1);
+
+    // B に書き足す（同じ構成なので同じ連番 2 のファイルへ。版が進む）。
+    write_rows(data.path(), variant(1), DAY1_MS + 2 * HOUR_MS, &[20], 100.0).await;
+    clock.advance_ms(HOUR_MS);
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
+    assert_no_failure(&report);
+    assert_eq!(report.exported, vec![(FILE_2.to_string(), 2)]);
+    assert_eq!(report.corrections.len(), 1, "{report:?}");
+    let names = correction_names(data.path());
+    assert_eq!(names.len(), 2);
+    let second = read_marker(data.path(), &report.corrections[0]);
+    assert_eq!(second.generation, 2);
+    assert_marker_matches(data.path(), &second, &[FILE_1, FILE_2]).await;
+    // 前の補正の印は書き換えない。
+    let old = read_marker(data.path(), &first[0]);
+    assert_eq!(old.generation, 1);
+    assert_ne!(
+        old.sources[1].source_version,
+        second.sources[1].source_version
+    );
+}
+
+#[tokio::test]
+async fn files_that_do_not_overlap_get_no_correction() {
+    let data = tempfile::tempdir().unwrap();
+    write_rows(data.path(), variant(0), DAY1_MS, &[0, 1, 2, 3, 4], 0.0).await;
+    write_rows(
+        data.path(),
+        variant(1),
+        DAY1_MS + HOUR_MS,
+        &[3600, 3601, 3602],
+        100.0,
+    )
+    .await;
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(&place(data.path()), &closing_clock(), &[], &stop).await;
+    assert_no_failure(&report);
+    assert_eq!(report.exported.len(), 2);
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert!(report.corrections_skipped.is_empty(), "{report:?}");
+    assert_eq!(report.corrections_up_to_date, 0);
+    assert!(correction_names(data.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_group_with_mixed_periods_is_skipped_without_failing_the_pass() {
+    let data = tempfile::tempdir().unwrap();
+    write_rows(
+        data.path(),
+        variant(0),
+        DAY1_MS,
+        &(0..10).collect::<Vec<_>>(),
+        0.0,
+    )
+    .await;
+    write_rows(
+        data.path(),
+        with_period(2000),
+        DAY1_MS + HOUR_MS,
+        &[6, 8, 10, 12],
+        100.0,
+    )
+    .await;
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(&place(data.path()), &closing_clock(), &[], &stop).await;
+    assert_no_failure(&report);
+    assert_eq!(report.exported.len(), 2);
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert_eq!(report.corrections_skipped.len(), 1, "{report:?}");
+    let (label, reason) = &report.corrections_skipped[0];
+    assert!(label.contains(FILE_1) && label.contains(FILE_2), "{label}");
+    assert!(reason.contains("周期"), "{reason}");
+    assert!(correction_names(data.path()).is_empty());
+}
+
+#[tokio::test]
+async fn only_the_overlapping_sources_are_recorded_when_a_third_is_apart() {
+    let data = tempfile::tempdir().unwrap();
+    write_overlapping_pair(data.path()).await;
+    // C（30〜34 秒、連番 3）は同じ g1・同じ 1 時間の桶だが、A・B のどちらとも重ならない。
+    write_rows(
+        data.path(),
+        variant(2),
+        DAY1_MS + 2 * HOUR_MS,
+        &[30, 31, 32, 33, 34],
+        200.0,
+    )
+    .await;
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(&place(data.path()), &closing_clock(), &[], &stop).await;
+    assert_no_failure(&report);
+    assert_eq!(report.exported.len(), 3);
+    assert_eq!(report.corrections.len(), 1, "{report:?}");
+    let marker = read_marker(data.path(), &report.corrections[0]);
+    assert_marker_matches(data.path(), &marker, &[FILE_1, FILE_2]).await;
+    assert!(marker
+        .records(&valid_for(data.path(), FILE_3).await.unwrap().source)
+        .is_none());
+}
+
+/// 締めた日の tstore が消えた後に、同じ名前のファイルが作り直されて同じ時間帯を持つ（時計の
+/// 大きな巻き戻り）。補正は ③b-2 まで作らず、確定した日への書き込みとして見送る（失敗にしない）。
+#[tokio::test]
+async fn a_group_with_a_gone_source_is_reported_as_a_late_write_and_skipped() {
+    let data = tempfile::tempdir().unwrap();
+    write_rows(
+        data.path(),
+        variant(0),
+        DAY1_MS,
+        &(0..10).collect::<Vec<_>>(),
+        0.0,
+    )
+    .await;
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
+    assert_eq!(report.exported, vec![(FILE_1.to_string(), 1)]);
+    let gone = valid_for(data.path(), FILE_1).await.unwrap().source;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(data.path().join(format!("{FILE_1}{suffix}")));
+    }
+    write_rows(
+        data.path(),
+        variant(0),
+        DAY1_MS + HOUR_MS,
+        &(5..15).collect::<Vec<_>>(),
+        100.0,
+    )
+    .await;
+    let recreated = valid_for(data.path(), FILE_1).await;
+    assert!(recreated.is_none(), "作り直したファイルはまだ締めていない");
+
+    clock.advance_ms(HOUR_MS);
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
+    assert_no_failure(&report);
+    assert_eq!(report.exported, vec![(FILE_1.to_string(), 1)]);
+    let fresh = valid_for(data.path(), FILE_1).await.unwrap().source;
+    assert!(!fresh.same_source(&gone));
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert_eq!(report.corrections_skipped.len(), 1, "{report:?}");
+    let (_, reason) = &report.corrections_skipped[0];
+    assert!(reason.contains("確定した日への書き込み"), "{reason}");
+    assert!(correction_names(data.path()).is_empty());
+}
+
+/// パスの置き場と握ったフォルダの置き場（Plain、Windows は Guarded も）で同じに作る。
+#[tokio::test]
+async fn every_place_writes_the_same_correction() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        write_overlapping_pair(&data).await;
+        let clock = closing_clock();
+        let (_tx, stop) = stop_rx();
+        let report = close_pass(&place, &clock, &[], &stop).await;
+        assert!(report.failed.is_empty(), "{label}: {report:?}");
+        assert_eq!(report.corrections.len(), 1, "{label}: {report:?}");
+        let marker = read_marker(&data, &report.corrections[0]);
+        assert_marker_matches(&data, &marker, &[FILE_1, FILE_2]).await;
+
+        clock.advance_ms(DAY_MS);
+        let report = close_pass(&place, &clock, &[], &stop).await;
+        assert!(report.failed.is_empty(), "{label}: {report:?}");
+        assert_eq!(report.corrections_up_to_date, 1, "{label}: {report:?}");
+        assert_eq!(correction_names(&data).len(), 1, "{label}");
+    }
+}

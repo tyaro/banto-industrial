@@ -70,7 +70,8 @@
 //! * 失敗はログ（標準エラー出力）に出すだけで、収集を止めない。失敗したファイルは次の巡回で
 //!   やり直す（同じ世代の番号で、印の無い一時のファイルは置き換えられる）。
 //! * 保持の削除の条件（§12 の 3 の ②）は [`prune`]（「2 段目に書き出して 24 時間たち、読み
-//!   直して有効な日だけ消す」）。古い世代の掃除（④）・時刻の重なりの補正の集計（③）はまだ無い。
+//!   直して有効な日だけ消す」）。時刻の重なりの補正の集計（③b-1）は `correct` モジュール
+//!   （全部のファイルを締めた後の補正の巡回）。古い世代の掃除（④）はまだ無い。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -89,6 +90,7 @@ use tokio::sync::watch;
 
 use crate::collect::CollectorService;
 
+mod correct;
 pub mod managed_dir;
 pub mod prune;
 
@@ -163,6 +165,13 @@ pub struct PassReport {
     pub stopped: bool,
     /// 締める対象の日付（`date < cutoff`）なのに、書き手が開いていて見送ったファイルの日付。
     pub deferred: Vec<LocalDate>,
+    /// 補正の集計を作って公開した組（補正の印のファイル名。`correct` モジュール）。
+    pub corrections: Vec<String>,
+    /// 有効な補正の印がもうあって何もしなかった組の数。
+    pub corrections_up_to_date: usize,
+    /// 補正の集計を作らなかった組（組の説明, 理由）。失敗ではない（周期・型・単位の混ざり、
+    /// tstore の無い元を含む、締め直しが要る、など。`correct` モジュール）。
+    pub corrections_skipped: Vec<(String, String)>,
 }
 
 /// 止める合図が立ったか（`Sender` が drop されたのも止める）。
@@ -231,6 +240,8 @@ async fn close_pass_in(
             }
         }
     };
+    let listed: Vec<String> = files.iter().map(file_name_of).collect();
+    let mut closed: Vec<correct::ClosedSource> = Vec::new();
     let targets = files
         .into_iter()
         .filter(|info| only.is_none_or(|only| only.contains(&info.date)))
@@ -248,11 +259,18 @@ async fn close_pass_in(
         }
         let name = file_name_of(&info);
         match close_file(place, &data_root, &name, clock, stop).await {
-            Ok(FileOutcome::UpToDate) => report.up_to_date += 1,
-            Ok(FileOutcome::Exported {
-                generation,
-                rewritten,
-            }) => {
+            Ok((FileOutcome::UpToDate, done)) => {
+                closed.extend(done);
+                report.up_to_date += 1;
+            }
+            Ok((
+                FileOutcome::Exported {
+                    generation,
+                    rewritten,
+                },
+                done,
+            )) => {
+                closed.extend(done);
                 if rewritten {
                     eprintln!(
                         "banto: 締めた日の時系列データファイル {name} が書き出しの後に変わっていました（確定した日への書き込み。時計の異常のしるし）。世代 {generation} として書き出し直しました"
@@ -264,7 +282,7 @@ async fn close_pass_in(
                 }
                 report.exported.push((name, generation));
             }
-            Ok(FileOutcome::Stopped) => {
+            Ok((FileOutcome::Stopped, _)) => {
                 report.stopped = true;
                 break;
             }
@@ -275,6 +293,21 @@ async fn close_pass_in(
                 report.failed.push((name, err));
             }
         }
+    }
+    // 全部のファイルを締めた後に、時刻の重なる組の補正の集計（`correct`）。見送った日付だけの
+    // やり直し（`only`）では、ほかの日付の元を見ていないので組を正しく決められず、行わない
+    // （次の全体の巡回で）。
+    if !report.stopped && only.is_none() {
+        correct::correction_pass(
+            place,
+            &data_root,
+            clock,
+            &closed,
+            &listed,
+            stop,
+            &mut report,
+        )
+        .await;
     }
     report
 }
@@ -322,6 +355,14 @@ fn read_markers(
     source: &SourceRef,
 ) -> Result<(Vec<CheckedManifest>, Vec<ManifestName>), String> {
     let stem = source.stem();
+    read_markers_where(dir, &|parsed| parsed.stem == stem)
+}
+
+/// 開いた印の置き場 `dir` から、名前をほどいた姿が `wanted` に当たる印を読む（[`read_markers`]）。
+fn read_markers_where(
+    dir: &dyn ArchiveDir,
+    wanted: &dyn Fn(&ManifestName) -> bool,
+) -> Result<(Vec<CheckedManifest>, Vec<ManifestName>), String> {
     let names = dir
         .list_names()
         .map_err(|err| format!("{} を読めません: {err}", dir.display_path().display()))?;
@@ -337,7 +378,7 @@ fn read_markers(
         let Some(parsed) = naming::parse_manifest_file_name(file_name) else {
             continue;
         };
-        if parsed.stem != stem {
+        if !wanted(&parsed) {
             continue;
         }
         let manifest = match read_manifest(dir, file_name) {
@@ -426,7 +467,7 @@ async fn close_file(
     name: &str,
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
-) -> Result<FileOutcome, String> {
+) -> Result<(FileOutcome, Option<correct::ClosedSource>), String> {
     let reader = TsReader::open_in(place, name)
         .await
         .map_err(|err| err.to_string())?;
@@ -441,7 +482,7 @@ async fn close_open_file(
     name: &str,
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
-) -> Result<FileOutcome, String> {
+) -> Result<(FileOutcome, Option<correct::ClosedSource>), String> {
     let source = source_of(reader, name)?;
     let groups = raw_groups(reader)?;
     let (checked, unreadable) = {
@@ -455,7 +496,7 @@ async fn close_open_file(
         Some(_) => None,
         None => match hash_contents(reader, &groups, stop).await? {
             Some(hash) => Some(hash),
-            None => return Ok(FileOutcome::Stopped),
+            None => return Ok((FileOutcome::Stopped, None)),
         },
     };
     let current = TstoreFile {
@@ -463,12 +504,13 @@ async fn close_open_file(
         data_version,
         content_hash,
     };
-    if valid_manifest(&source, Some(&current), &checked, &unreadable).is_some() {
+    if let Some(valid) = valid_manifest(&source, Some(&current), &checked, &unreadable) {
+        let done = correct::ClosedSource::new(name, valid.manifest().clone());
         // 有効な印が読めても、改名の後のフォルダの確定に失敗した回の残りかもしれない。
         // 確定をやり直し、失敗したら UpToDate にしない（次のやり直しの対象）。
         let (data_root, source) = (Arc::clone(data_root), source.clone());
         blocking(move || resync_marker_dirs(&*data_root, &source)).await??;
-        return Ok(FileOutcome::UpToDate);
+        return Ok((FileOutcome::UpToDate, Some(done)));
     }
     let rewritten = checked
         .iter()
@@ -479,11 +521,14 @@ async fn close_open_file(
         &unreadable,
     );
     match export(reader, data_root, &source, generation, &groups, clock, stop).await? {
-        true => Ok(FileOutcome::Exported {
-            generation,
-            rewritten,
-        }),
-        false => Ok(FileOutcome::Stopped),
+        Some(manifest) => Ok((
+            FileOutcome::Exported {
+                generation,
+                rewritten,
+            },
+            Some(correct::ClosedSource::new(name, manifest)),
+        )),
+        None => Ok((FileOutcome::Stopped, None)),
     }
 }
 
@@ -568,8 +613,8 @@ fn discard_temps(dir: &dyn ArchiveDir, source: &SourceRef, generation: u32, grou
     }
 }
 
-/// 1 つの読み取りのトランザクションで版と全部のグループの行を読み、新しい世代を書いて公開する。
-/// 止める合図でやめたら `Ok(false)`（一時のファイルは消す）。合図は公開の直前にも見るが、
+/// 1 つの読み取りのトランザクションで版と全部のグループの行を読み、新しい世代を書いて公開し、
+/// 公開した印を返す。止める合図でやめたら `Ok(None)`（一時のファイルは消す）。合図は公開の直前にも見るが、
 /// **公開を始めたら中断せず最後まで終える**。
 async fn export(
     reader: &TsReader,
@@ -579,19 +624,10 @@ async fn export(
     groups: &[RawGroup],
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
-) -> Result<bool, String> {
-    // `archive`・年・月のフォルダを作る（あれば開く）。作った項目は親を確定する。
+) -> Result<Option<Manifest>, String> {
     let dir = {
         let (data_root, source) = (Arc::clone(data_root), source.clone());
-        blocking(move || -> Result<Arc<dyn ArchiveDir>, String> {
-            let archive_path = data_root.display_path().join(ARCHIVE_DIR);
-            let archive = data_root
-                .ensure_dir(ARCHIVE_DIR)
-                .and_then(|archive| data_root.sync().map(|()| archive))
-                .map_err(|err| format!("{} を作れません: {err}", archive_path.display()))?;
-            ensure_archive_dir(&*archive, &source).map_err(|err| err.to_string())
-        })
-        .await??
+        blocking(move || ensure_marker_dir(&*data_root, &source)).await??
     };
     let mut snapshot = reader
         .begin_snapshot()
@@ -665,7 +701,7 @@ async fn export(
         Ok(false) => {
             let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
             let _ = blocking(move || discard_temps(&*dir, &source, generation, &groups)).await;
-            return Ok(false);
+            return Ok(None);
         }
         Err(err) => {
             let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
@@ -685,7 +721,7 @@ async fn export(
     if stop_requested(stop) {
         let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
         let _ = blocking(move || discard_temps(&*dir, &source, generation, &groups)).await;
-        return Ok(false);
+        return Ok(None);
     }
     let source_version = match (data_version, hasher) {
         (Some(version), _) => SourceVersion::DataVersion(version),
@@ -702,7 +738,7 @@ async fn export(
         written_at_ms: clock.now_ms(),
     };
     let published = {
-        let dir = dir.clone();
+        let (dir, manifest) = (dir.clone(), manifest.clone());
         blocking(move || publish_generation(&*dir, &manifest)).await?
     };
     if let Err(err) = published {
@@ -710,7 +746,21 @@ async fn export(
         let _ = blocking(move || discard_temps(&*dir, &source, generation, &groups)).await;
         return Err(err.to_string());
     }
-    Ok(true)
+    Ok(Some(manifest))
+}
+
+/// `source` の印の置き場（`archive`・年・月のフォルダ）を作る（あれば開く）。作った項目は親を
+/// 確定する。
+fn ensure_marker_dir(
+    data_root: &dyn ArchiveDir,
+    source: &SourceRef,
+) -> Result<Arc<dyn ArchiveDir>, String> {
+    let archive_path = data_root.display_path().join(ARCHIVE_DIR);
+    let archive = data_root
+        .ensure_dir(ARCHIVE_DIR)
+        .and_then(|archive| data_root.sync().map(|()| archive))
+        .map_err(|err| format!("{} を作れません: {err}", archive_path.display()))?;
+    ensure_archive_dir(&*archive, source).map_err(|err| err.to_string())
 }
 
 /// 巡回をやり直すか（モジュール doc「いつ・どれを締めるか」）。境が前回と違う（起動直後・
