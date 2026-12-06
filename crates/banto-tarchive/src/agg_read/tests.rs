@@ -417,6 +417,63 @@ fn a_tag_absent_from_the_file_reads_as_empty() {
     assert_eq!(last_value_before(&f.hour, "nope", T11).unwrap(), None);
 }
 
+#[test]
+fn coarse_file_for_a_finer_range_is_refused_before_filtering() {
+    let dir = TempDir::new().unwrap();
+    let half = T10 + 30 * 60_000;
+    let f = write(
+        dir.path(),
+        "f",
+        &grp("g", 1, 1000, vec![col("c1", "a", "f64")]),
+        &[row(half, &[Some(1.0)])],
+    );
+    let min = 60_000;
+    // 1 時間の行（bucket = 10:00）が範囲 [10:30, 10:31) から外れても、空の成功にしない。
+    let mut s = spec(half, half + min, Integration::None);
+    s.width_ms = min;
+    assert!(matches!(
+        read_rollup(&[f.hour.clone()], &[], "a", &s, None),
+        Err(AggReadError::RangeNotAligned { .. })
+    ));
+    assert!(matches!(
+        read_agg_pieces(&f.hour, "a", half, half + min),
+        Err(AggReadError::RangeNotAligned { .. })
+    ));
+    // 幅が 1 時間の倍数でない（90 分）。
+    let mut s = spec(T10, T10 + 90 * min, Integration::None);
+    s.width_ms = 90 * min;
+    assert!(matches!(
+        read_rollup(&[f.hour.clone()], &[], "a", &s, None),
+        Err(AggReadError::RangeNotAligned { .. })
+    ));
+    // ずらしがそろわない。
+    let mut s = spec(T10, T12, Integration::None);
+    s.offset_ms = 30 * min;
+    assert!(matches!(
+        read_rollup(&[f.hour.clone()], &[], "a", &s, None),
+        Err(AggReadError::RangeNotAligned { .. })
+    ));
+    // タグの列が無いファイルは、そろっていなくても行の無い結果。
+    let mut s = spec(half, half + min, Integration::None);
+    s.width_ms = min;
+    assert!(read_rollup(&[f.hour.clone()], &[], "nope", &s, None)
+        .unwrap()
+        .is_empty());
+    assert!(read_agg_pieces(&f.hour, "nope", half, half + min)
+        .unwrap()
+        .pieces
+        .is_empty());
+    // 1 分の集計を 1 時間の幅で読むのは今までどおり通る。
+    assert!(read_rollup(
+        &[f.minute.clone()],
+        &[],
+        "a",
+        &spec(T10, T11, Integration::None),
+        None
+    )
+    .is_ok());
+}
+
 // ---- 作った（壊した）ファイル ----
 
 fn good_metadata(columns: Vec<RawColumn>) -> AggFileMetadata {

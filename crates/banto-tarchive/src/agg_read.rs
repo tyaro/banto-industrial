@@ -26,6 +26,13 @@
 //!   `falls`・`fall_sum` があり、`bucket` が幅にそろっていなければ [`AggReadError::InvalidRow`]。
 //!   件数 0・最初が最後より後などの中身の約束は [`crate::roll_up`] が確かめる。
 //!
+//! - **幅・範囲・ずらしの相性**: タグの列があるファイルは、求める範囲の始め・終わりがファイルの幅に
+//!   そろっていなければ、[`read_rollup`] ではさらに区間の幅がファイルの幅の正の倍数・ずらしが
+//!   ファイルの幅にそろっていなければ、行があるかどうかに関係なく [`AggReadError::RangeNotAligned`]
+//!   で断る（行を絞る前に確かめる。粗い集計で細かい区間を求めて、行が範囲から外れて空の成功に
+//!   なるのを防ぐ）。1 時間の集計で 1 分の区間を求めたら、1 分の集計か生の値へ切り替えるのは
+//!   呼ぶ側。タグの列が無いファイルは相性に関係なく行の無い結果。
+//!
 //! ## 前の値（[`last_value_before`]・[`find_prev_value`]）
 //!
 //! - 1 つのファイルの中では、区間の終わりが `before` 以下（`bucket + bucket_ms ≦ before`）の行の
@@ -132,6 +139,19 @@ pub enum AggReadError {
         path: PathBuf,
         bucket_ms: i64,
         before_ms: i64,
+    },
+    /// 求める範囲・幅・ずらしがファイルの幅にそろっていない（粗い集計では細かい区間を出せない。
+    /// 呼ぶ側が細かい集計か生の値へ切り替える）。
+    #[error(
+        "{path} の幅 {bucket_ms} に、求める範囲 [{from_ms}, {to_ms})・区間の幅 {width_ms}・ずらし {offset_ms} がそろっていません（もっと細かい集計か生の値が要ります）"
+    )]
+    RangeNotAligned {
+        path: PathBuf,
+        bucket_ms: i64,
+        from_ms: i64,
+        to_ms: i64,
+        width_ms: i64,
+        offset_ms: i64,
     },
     /// 合わせられない（[`crate::roll_up`]）。
     #[error(transparent)]
@@ -314,6 +334,7 @@ fn piece_at(
 fn read_filtered(
     path: &Path,
     tag_key: &str,
+    check: impl FnOnce(i64) -> Result<(), AggReadError>,
     keep: impl Fn(i64, i64) -> bool,
 ) -> Result<AggFileRead, AggReadError> {
     let Opened {
@@ -328,6 +349,8 @@ fn read_filtered(
             pieces: Vec::new(),
         });
     };
+    // タグの列があるファイルだけ、行を絞る前に幅との相性を確かめる。
+    check(metadata.bucket_ms)?;
     let reader = builder.build().map_err(|source| AggReadError::Parquet {
         path: path.to_path_buf(),
         source,
@@ -378,9 +401,45 @@ pub fn read_agg_pieces(
     from_ms: i64,
     to_ms: i64,
 ) -> Result<AggFileRead, AggReadError> {
-    read_filtered(path, tag_key, |bucket, _| {
-        bucket >= from_ms && bucket < to_ms
-    })
+    read_agg_pieces_checked(path, tag_key, from_ms, to_ms, None)
+}
+
+/// [`read_agg_pieces`] と同じで、`width_offset`（区間の幅・ずらし）があればそれもファイルの幅に
+/// そろうことを、行を絞る前に確かめる。
+fn read_agg_pieces_checked(
+    path: &Path,
+    tag_key: &str,
+    from_ms: i64,
+    to_ms: i64,
+    width_offset: Option<(i64, i64)>,
+) -> Result<AggFileRead, AggReadError> {
+    let (width_ms, offset_ms) = width_offset.unwrap_or((0, 0));
+    read_filtered(
+        path,
+        tag_key,
+        |bucket_ms| {
+            let aligned = bucket_ms > 0
+                && from_ms.rem_euclid(bucket_ms) == 0
+                && to_ms.rem_euclid(bucket_ms) == 0
+                && (width_offset.is_none()
+                    || (width_ms > 0
+                        && width_ms.rem_euclid(bucket_ms) == 0
+                        && offset_ms.rem_euclid(bucket_ms) == 0));
+            if aligned {
+                Ok(())
+            } else {
+                Err(AggReadError::RangeNotAligned {
+                    path: path.to_path_buf(),
+                    bucket_ms,
+                    from_ms,
+                    to_ms,
+                    width_ms,
+                    offset_ms,
+                })
+            }
+        },
+        |bucket, _| bucket >= from_ms && bucket < to_ms,
+    )
 }
 
 /// 1 つの集計のファイルの、`before_ms` より前に終わる区間の中のタグの最後の値（モジュール冒頭の
@@ -390,9 +449,12 @@ pub fn last_value_before(
     tag_key: &str,
     before_ms: i64,
 ) -> Result<Option<PrevValue>, AggReadError> {
-    let read = read_filtered(path, tag_key, |bucket, bucket_ms| {
-        bucket.saturating_add(bucket_ms) <= before_ms
-    })?;
+    let read = read_filtered(
+        path,
+        tag_key,
+        |_| Ok(()),
+        |bucket, bucket_ms| bucket.saturating_add(bucket_ms) <= before_ms,
+    )?;
     if before_ms.rem_euclid(read.metadata.bucket_ms) != 0 {
         return Err(AggReadError::Misaligned {
             path: path.to_path_buf(),
@@ -460,7 +522,16 @@ pub fn read_rollup(
 ) -> Result<Vec<RolledBucket>, AggReadError> {
     let mut pieces = Vec::new();
     for path in range_files {
-        pieces.extend(read_agg_pieces(path, tag_key, spec.from_ms, spec.to_ms)?.pieces);
+        pieces.extend(
+            read_agg_pieces_checked(
+                path,
+                tag_key,
+                spec.from_ms,
+                spec.to_ms,
+                Some((spec.width_ms, spec.offset_ms)),
+            )?
+            .pieces,
+        );
     }
     let prev = find_prev_value(prev_files, tag_key, spec.from_ms, lookback_limit_ms)?;
     Ok(roll_up(&pieces, prev.as_ref(), spec)?)
