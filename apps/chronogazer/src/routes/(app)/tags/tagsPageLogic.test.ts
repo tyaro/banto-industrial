@@ -31,6 +31,10 @@ import {
 	buildThresholdsInput,
 	thresholdFormValues,
 	THRESHOLD_WIRE_FIELDS,
+	buildIntegrationInput,
+	integrationFormValues,
+	integrationUnsupported,
+	integrationVisibleFields,
 	isRevisionConflict,
 	SIMULATION_CONNECTION_LABEL,
 	type ConfigExclusionsView,
@@ -747,5 +751,61 @@ describe('tagDataTypeOptions', () => {
 		for (const type of ['i64', 'u64', 'f64']) {
 			expect(options.find((o) => o.value === type)?.label, type).toContain('Modbusのみ');
 		}
+	});
+});
+
+// --- H: 積算の設定のフォーム（#1306 段 2b ②） ---------------------------------
+
+describe('積算の設定のフォーム', () => {
+	const unset = { tagId: 1, kind: 'none' as const, ringSize: null, rateUnit: null, revision: 0 };
+
+	it('読んだ値が往復で保たれ、版を expectedRevision に載せる', () => {
+		const ring = { ...unset, kind: 'ringCounter' as const, ringSize: 65536, revision: 2 };
+		expect(buildIntegrationInput('i', integrationFormValues('i', ring), 2)).toEqual({
+			kind: 'ringCounter',
+			ringSize: 65536,
+			rateUnit: null,
+			expectedRevision: 2
+		});
+		const rate = { ...unset, kind: 'rate' as const, rateUnit: 'perHour' as const };
+		expect(buildIntegrationInput('i', integrationFormValues('i', rate), 0)).toEqual({
+			kind: 'rate',
+			ringSize: null,
+			rateUnit: 'perHour',
+			expectedRevision: 0
+		});
+		expect(buildIntegrationInput('i', integrationFormValues('i', unset), 0)).toEqual({
+			kind: 'none',
+			ringSize: null,
+			rateUnit: null,
+			expectedRevision: 0
+		});
+	});
+
+	it('種類に関係の無い属性は送らない（隠した欄の前の値が残らない）', () => {
+		const values = { iKind: 'rate', iRingSize: 100, iRateUnit: 'perMinute' };
+		expect(buildIntegrationInput('i', values, 1)).toMatchObject({ ringSize: null });
+		const ring = { iKind: 'ringCounter', iRingSize: 100, iRateUnit: 'perMinute' };
+		expect(buildIntegrationInput('i', ring, 1)).toMatchObject({ ringSize: 100, rateUnit: null });
+		const none = { iKind: 'none', iRingSize: 100, iRateUnit: 'perMinute' };
+		expect(buildIntegrationInput('i', none, 1)).toMatchObject({ ringSize: null, rateUnit: null });
+	});
+
+	it('未入力の一周の大きさは null（サーバーが必須で断る）', () => {
+		const values = { iKind: 'ringCounter', iRingSize: '', iRateUnit: '' };
+		expect(buildIntegrationInput('i', values, 0).ringSize).toBeNull();
+	});
+
+	it('種類ごとに出す欄が決まる', () => {
+		expect(integrationVisibleFields('none')).toEqual([]);
+		expect(integrationVisibleFields('rate')).toEqual(['rateUnit']);
+		expect(integrationVisibleFields('ringCounter')).toEqual(['ringSize']);
+	});
+
+	it('bool・文字列のタグには付けられない', () => {
+		expect(integrationUnsupported('bit')).toBe(true);
+		expect(integrationUnsupported('bool')).toBe(true);
+		expect(integrationUnsupported('string')).toBe(true);
+		expect(integrationUnsupported('f32')).toBe(false);
 	});
 });

@@ -66,6 +66,12 @@
 
 import type { Tag, TagDataType, TagInput } from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholdsInput, ThresholdFields } from '#lib/banto/tagThresholdsAdmin.js';
+import type {
+	IntegrationKind,
+	RateUnit,
+	TagIntegration,
+	TagIntegrationInput
+} from '#lib/banto/tagIntegrationAdmin.js';
 
 export interface FieldError {
 	field: string;
@@ -611,6 +617,77 @@ export function thresholdFormValues(
 /** しきい値を保存したときの案内（収集への反映は再起動、タグの保存と同じ約束）。 */
 export const THRESHOLDS_SAVED_MESSAGE =
 	'しきい値を保存しました。収集中なら「収集を再起動」で反映されます';
+
+// --- H: 積算の設定のフォーム値 <-> 送受信の形（#1306 段 2b ②） ----------------------
+//
+// 積算（率・リングカウンタ）も記録計の側のタグごとの設定で、しきい値と同じく
+// タグとは別の保存・別の版を持つ。保存は全項目置換なので種類と 2 つの属性を必ず載せ、
+// 種類に関係の無い属性は `null` にする（サーバーが断るので、画面で欄を隠したとき
+// 前の値が残らないようにする）。bool・文字列のタグには付けられない。
+
+/** 積算のフォームの欄（wire の名前）。 */
+export const INTEGRATION_WIRE_FIELDS = ['kind', 'ringSize', 'rateUnit'] as const;
+
+export const INTEGRATION_KIND_OPTIONS: ReadonlyArray<{ value: IntegrationKind; label: string }> = [
+	{ value: 'none', label: 'なし' },
+	{ value: 'rate', label: '率で積算' },
+	{ value: 'ringCounter', label: 'リングカウンタ' }
+];
+
+export const RATE_UNIT_OPTIONS: ReadonlyArray<{ value: RateUnit; label: string }> = [
+	{ value: 'perSecond', label: '毎秒' },
+	{ value: 'perMinute', label: '毎分' },
+	{ value: 'perHour', label: '毎時' }
+];
+
+/** 積算を付けられないタグ（bool・文字列）か。 */
+export function integrationUnsupported(dataType: string): boolean {
+	return dataType === 'bit' || dataType === 'bool' || dataType === 'string';
+}
+
+/** 種類に応じて出す欄。 */
+export function integrationVisibleFields(kind: unknown): ReadonlyArray<'ringSize' | 'rateUnit'> {
+	if (kind === 'ringCounter') return ['ringSize'];
+	if (kind === 'rate') return ['rateUnit'];
+	return [];
+}
+
+/** 読んだ積算の設定からフォームの初期値を作る。 */
+export function integrationFormValues(
+	prefix: string,
+	integration: TagIntegration
+): Record<string, unknown> {
+	return {
+		[`${prefix}Kind`]: integration.kind,
+		[`${prefix}RingSize`]: integration.ringSize,
+		[`${prefix}RateUnit`]: integration.rateUnit ?? ''
+	};
+}
+
+/** フォームの値から保存の本文を作る（種類に関係の無い属性は `null`）。 */
+export function buildIntegrationInput(
+	prefix: string,
+	values: Record<string, unknown>,
+	expectedRevision: number
+): TagIntegrationInput {
+	const kind: IntegrationKind =
+		values[`${prefix}Kind`] === 'rate' || values[`${prefix}Kind`] === 'ringCounter'
+			? (values[`${prefix}Kind`] as IntegrationKind)
+			: 'none';
+	const unit = values[`${prefix}RateUnit`];
+	const rateUnit: RateUnit | null =
+		kind === 'rate' && (unit === 'perSecond' || unit === 'perMinute' || unit === 'perHour')
+			? unit
+			: null;
+	return {
+		kind,
+		ringSize: kind === 'ringCounter' ? numOrNull(values[`${prefix}RingSize`]) : null,
+		rateUnit,
+		expectedRevision
+	};
+}
+
+export const INTEGRATION_SAVED_MESSAGE = '積算の設定を保存しました';
 
 // 保存の失敗が「版の食い違い（他者が先に更新した）」か。判定は表示グループと共通
 // （`#lib/banto/revisionConflict.ts`）。既存の呼び出し元のためにここからも引ける。

@@ -149,6 +149,32 @@
       "name": "get_threshold"
     },
     {
+      "description": "積算の設定がある記録項目の積算の設定（率・リングカウンタ）を返す。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_integrations"
+    },
+    {
+      "description": "記録項目 1 つの積算の設定を返す（設定が無ければ kind は none・revision 0）。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "tagId": {
+            "description": "記録項目の id。",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tagId"
+        ],
+        "type": "object"
+      },
+      "name": "get_integration"
+    },
+    {
       "description": "記録項目ごとの現在値を返す（REST の GET /api/collect/values と同じ。品質と時刻つき）。",
       "inputSchema": {
         "additionalProperties": false,
@@ -1059,6 +1085,59 @@
         "type": "object"
       },
       "name": "set_threshold"
+    },
+    {
+      "description": "記録項目 1 つの積算の設定を全項目置き換える（config スコープ。kind・ringSize・rateUnit は省略できず、使わない欄は null を送る）。bool・文字列の記録項目には付けられない。集計の読み出しだけが使い、収集には影響しない。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "description": "楽観ロック: get_integration で読んだ revision。省略すると版を確かめない。",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "none（積算しない）・rate（値×周期を時間の単位で割って足す）・ringCounter（減ったら一周したとみなし一周の大きさを足す）。省略できない。",
+            "enum": [
+              "none",
+              "rate",
+              "ringCounter"
+            ],
+            "type": "string"
+          },
+          "rateUnit": {
+            "description": "率の時間の単位（rate のとき必須、ほかは null）。省略できない。",
+            "enum": [
+              "perSecond",
+              "perMinute",
+              "perHour",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ringSize": {
+            "description": "リングカウンタの一周の大きさ（0 より大きい有限の数。ringCounter のとき必須、ほかは null）。省略できない。",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "tagId": {
+            "description": "記録項目の id。",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tagId",
+          "kind",
+          "ringSize",
+          "rateUnit"
+        ],
+        "type": "object"
+      },
+      "name": "set_integration"
     },
     {
       "description": "収集を開始する（config スコープ）。",

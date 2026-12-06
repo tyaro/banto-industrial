@@ -274,6 +274,24 @@ async fn a_config_key_calls_every_tool_and_changes_are_audited_as_mcp() {
     let listed = ok!("list_thresholds", json!({}));
     assert_eq!(listed["thresholds"].as_array().unwrap().len(), 1);
 
+    // 積算の設定（収集は読まないので restartRequired は付かない）。
+    let before = ok!("get_integration", json!({ "tagId": tag_id }));
+    assert_eq!(before["integration"]["kind"], "none");
+    assert_eq!(before["integration"]["revision"], 0);
+    let set = ok!(
+        "set_integration",
+        json!({
+            "tagId": tag_id, "kind": "ringCounter", "ringSize": 65536.0, "rateUnit": null,
+            "expectedRevision": 0
+        })
+    );
+    assert_eq!(set["updated"]["ringSize"], 65536.0);
+    assert!(set.get("restartRequired").is_none(), "{set}");
+    let got = ok!("get_integration", json!({ "tagId": tag_id }));
+    assert_eq!(got["integration"]["kind"], "ringCounter");
+    let listed = ok!("list_integrations", json!({}));
+    assert_eq!(listed["integrations"].as_array().unwrap().len(), 1);
+
     // 表示グループ。
     let dg = ok!(
         "create_display_group",
@@ -356,6 +374,7 @@ async fn a_config_key_calls_every_tool_and_changes_are_audited_as_mcp() {
         ("update", "tags"),
         ("delete", "tags"),
         ("update", "tag_thresholds"),
+        ("update", "tag_integration"),
         ("create", "display_groups"),
         ("update", "display_groups"),
         ("delete", "display_groups"),
@@ -396,6 +415,7 @@ async fn a_read_key_cannot_change_anything_and_the_denial_names_the_tool() {
             "display_groups",
         ),
         ("set_threshold", json!({ "tagId": 1 }), "tag_thresholds"),
+        ("set_integration", json!({ "tagId": 1 }), "tag_integration"),
         ("stop_collection", json!({}), "collect"),
     ] {
         let result = fx.call(&key, tool, args).await;
@@ -616,6 +636,8 @@ async fn a_key_without_scopes_is_refused_by_every_tool() {
         "get_display_group",
         "list_thresholds",
         "get_threshold",
+        "list_integrations",
+        "get_integration",
         "read_values",
     ] {
         assert!(
@@ -960,6 +982,9 @@ impl ValidArgs {
                 "tagId": self.tag_id, "thresholdLl": null, "thresholdL": null,
                 "thresholdH": 80.0, "thresholdHh": 90.0
             }),
+            "set_integration" => json!({
+                "tagId": self.tag_id, "kind": "rate", "ringSize": null, "rateUnit": "perHour"
+            }),
             "create_display_group" => json!({ "name": "new-dg", "kind": "gauge" }),
             "update_display_group" => json!({
                 "id": self.dg_id, "name": "dg-renamed", "bundle": null, "kind": "digital",
@@ -973,7 +998,7 @@ impl ValidArgs {
 }
 
 /// 読み取りのツール（スコープ `read` で呼べる物）。
-const READ_TOOLS: [&str; 13] = [
+const READ_TOOLS: [&str; 15] = [
     "get_status",
     "list_connections",
     "get_connection",
@@ -986,6 +1011,8 @@ const READ_TOOLS: [&str; 13] = [
     "get_display_group",
     "list_thresholds",
     "get_threshold",
+    "list_integrations",
+    "get_integration",
     "read_values",
 ];
 

@@ -70,7 +70,9 @@ use crate::collect::COLLECT_AUDIT_RESOURCE;
 use crate::display_groups::{DisplayGroupPayload, AUDIT_RESOURCE as DISPLAY_GROUPS_RESOURCE};
 use crate::ops::{CollectOperation, CollectOps, DisplayGroupOps, RegistryOps, ThresholdOps, Via};
 use crate::rest::actor::{require_mcp_api_key, Actor, ApiKeyGate};
+use crate::rest::TagIntegrationOps;
 use crate::rest::{CollectionGroupPayload, PlcConnectionPayload, TagPayload};
+use crate::tag_integration::{TagIntegrationPayload, AUDIT_RESOURCE as TAG_INTEGRATION_RESOURCE};
 use crate::tag_thresholds::{TagThresholdsPayload, AUDIT_RESOURCE as TAG_THRESHOLDS_RESOURCE};
 
 /// `initialize` の `serverInfo.name`。
@@ -90,6 +92,7 @@ pub(crate) struct McpState {
     pub(crate) registry: RegistryOps,
     pub(crate) display_groups: DisplayGroupOps,
     pub(crate) thresholds: ThresholdOps,
+    pub(crate) integration: TagIntegrationOps,
     pub(crate) collect: CollectOps,
     pub(crate) audit: AuditLogService,
 }
@@ -234,6 +237,7 @@ const SET_THRESHOLD_FIELDS: [&str; 5] = [
     "thresholdH",
     "thresholdHh",
 ];
+const SET_INTEGRATION_FIELDS: [&str; 4] = ["tagId", "kind", "ringSize", "rateUnit"];
 
 /// 更新のツールの入力に全項目があるか。足りなければ `missing_fields` のツールの
 /// エラー（ops に触れない・監査しない）。スコープ不足の主体には確かめず素通りさせ、
@@ -505,6 +509,32 @@ fn threshold_schema() -> Value {
     })
 }
 
+fn integration_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "tagId": { "type": "integer", "description": "記録項目の id。" },
+            "kind": {
+                "type": "string",
+                "enum": ["none", "rate", "ringCounter"],
+                "description": "none（積算しない）・rate（値×周期を時間の単位で割って足す）・ringCounter（減ったら一周したとみなし一周の大きさを足す）。省略できない。",
+            },
+            "ringSize": { "type": ["number", "null"], "description": "リングカウンタの一周の大きさ（0 より大きい有限の数。ringCounter のとき必須、ほかは null）。省略できない。" },
+            "rateUnit": {
+                "type": ["string", "null"],
+                "enum": ["perSecond", "perMinute", "perHour", null],
+                "description": "率の時間の単位（rate のとき必須、ほかは null）。省略できない。",
+            },
+            "expectedRevision": {
+                "type": "integer",
+                "description": "楽観ロック: get_integration で読んだ revision。省略すると版を確かめない。",
+            },
+        },
+        "required": SET_INTEGRATION_FIELDS,
+        "additionalProperties": false,
+    })
+}
+
 // --- ツール表 ---------------------------------------------------------------
 
 /// ツール表。並びが `tools/list` の順になる
@@ -613,6 +643,27 @@ fn tool_registry() -> ToolRegistry<McpState, Actor> {
             "additionalProperties": false,
         }),
         tool_get_threshold
+    );
+    let r = read_tool!(
+        r,
+        "list_integrations",
+        TAG_INTEGRATION_RESOURCE,
+        "積算の設定がある記録項目の積算の設定（率・リングカウンタ）を返す。",
+        no_args(),
+        tool_list_integrations
+    );
+    let r = read_tool!(
+        r,
+        "get_integration",
+        TAG_INTEGRATION_RESOURCE,
+        "記録項目 1 つの積算の設定を返す（設定が無ければ kind は none・revision 0）。",
+        json!({
+            "type": "object",
+            "properties": { "tagId": { "type": "integer", "description": "記録項目の id。" } },
+            "required": ["tagId"],
+            "additionalProperties": false,
+        }),
+        tool_get_integration
     );
     let r = read_tool!(
         r,
@@ -733,6 +784,13 @@ fn tool_registry() -> ToolRegistry<McpState, Actor> {
         "記録項目 1 つのしきい値を全項目置き換える（config スコープ。4 つのしきい値は省略できず、設定しない欄は null を送る）。収集へは restart_collection で反映する。",
         threshold_schema(),
         tool_set_threshold
+    );
+    let r = config_tool!(
+        r,
+        "set_integration",
+        "記録項目 1 つの積算の設定を全項目置き換える（config スコープ。kind・ringSize・rateUnit は省略できず、使わない欄は null を送る）。bool・文字列の記録項目には付けられない。集計の読み出しだけが使い、収集には影響しない。",
+        integration_schema(),
+        tool_set_integration
     );
 
     // 収集の操作（config）。restartRequired は付けない。
@@ -1128,6 +1186,40 @@ async fn tool_reorder_display_groups(
     Ok(reply(
         state.display_groups.reorder(actor, via, &input.ids).await,
         |groups| json!({ "displayGroups": groups }),
+    ))
+}
+
+async fn tool_list_integrations(state: &McpState, _args: Option<Value>) -> Result<Value, RpcError> {
+    Ok(reply(
+        state.integration.tag_integration.list().await,
+        |rows| json!({ "integrations": rows }),
+    ))
+}
+
+async fn tool_get_integration(state: &McpState, args: Option<Value>) -> Result<Value, RpcError> {
+    let tag_id = int_arg(&arguments(args)?, "tagId")?;
+    Ok(reply(
+        state.integration.tag_integration.get(tag_id).await,
+        |row| json!({ "integration": row }),
+    ))
+}
+
+async fn tool_set_integration(
+    state: &McpState,
+    actor: &Actor,
+    via: &Via<'_>,
+    args: Option<Value>,
+) -> Result<Value, RpcError> {
+    let args = arguments(args)?;
+    if let Some(err) = require_update_fields(actor, &args, &SET_INTEGRATION_FIELDS) {
+        return Ok(err);
+    }
+    let tag_id = int_arg(&args, "tagId")?;
+    let input: TagIntegrationPayload = payload_without(args, "tagId", "積算の設定")?;
+    Ok(reply(
+        state.integration.update(actor, via, tag_id, &input).await,
+        // 集計の読み出しだけが使う設定で、収集は読まない: restartRequired は付けない。
+        |updated| json!({ "updated": updated }),
     ))
 }
 

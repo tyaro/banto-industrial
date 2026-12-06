@@ -22,6 +22,7 @@ import {
 	type TagInput
 } from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholds, TagThresholdsInput } from '#lib/banto/tagThresholdsAdmin.js';
+import type { TagIntegration, TagIntegrationInput } from '#lib/banto/tagIntegrationAdmin.js';
 import { demoDrivers } from './chronogazerDrivers';
 import { seedConnections, seedDisplayGroups, seedGroups, seedTags } from './chronogazerSeed';
 
@@ -90,6 +91,7 @@ export class ChronoGazerRegistry {
 	groups: CollectionGroup[] = seedGroups();
 	tags: Tag[] = seedTags();
 	thresholds: TagThresholds[] = [];
+	integrations: TagIntegration[] = [];
 	displayGroups: DisplayGroup[] = seedDisplayGroups();
 	readonly drivers: DriverInfo[] = demoDrivers();
 	#nextConnectionId = 1 + Math.max(0, ...this.connections.map((c) => c.id));
@@ -313,6 +315,7 @@ export class ChronoGazerRegistry {
 		}
 		this.tags = this.tags.filter((t) => t.id !== id);
 		this.thresholds = this.thresholds.filter((t) => t.tagId !== id);
+		this.integrations = this.integrations.filter((t) => t.tagId !== id);
 	}
 
 	// --- しきい値 ---------------------------------------------------------
@@ -362,6 +365,60 @@ export class ChronoGazerRegistry {
 			revision: current.revision + 1
 		};
 		this.thresholds = [...this.thresholds.filter((t) => t.tagId !== tagId), updated];
+		return updated;
+	}
+
+	// --- 積算の設定（#1306 段 2b ②） -----------------------------------------
+
+	/** 保存の無いタグは `kind: 'none'`・`revision: 0`。 */
+	integrationOf(tagId: number): TagIntegration {
+		if (!this.tag(tagId)) throw new DemoNotFoundError('tags', tagId);
+		return (
+			this.integrations.find((t) => t.tagId === tagId) ?? {
+				tagId,
+				kind: 'none',
+				ringSize: null,
+				rateUnit: null,
+				revision: 0
+			}
+		);
+	}
+
+	updateIntegration(tagId: number, input: TagIntegrationInput): TagIntegration {
+		const tag = this.tag(tagId);
+		const current = this.integrationOf(tagId);
+		if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
+			throw revisionConflict();
+		}
+		// 本物（`apps/chronogazer/core/src/tag_integration.rs` の `validate_integration_for`）の要点:
+		// 文字列・bool には付けられない、リングカウンタは一周の大きさ（有限で 0 より大きい）が必須、率は単位が必須。
+		const kind = input.kind ?? 'none';
+		const errors: { field: string; message: string }[] = [];
+		const dataType = String(tag?.dataType ?? '');
+		if (kind !== 'none' && ['bit', 'bool', 'string'].includes(dataType)) {
+			errors.push({ field: 'kind', message: 'bool・文字列のタグには積算を設定できません' });
+		}
+		if (kind === 'ringCounter') {
+			const size = input.ringSize;
+			if (size === null || size === undefined || !Number.isFinite(size) || size <= 0) {
+				errors.push({
+					field: 'ringSize',
+					message: '一周の大きさは 0 より大きい数で入れてください'
+				});
+			}
+		}
+		if (kind === 'rate' && !input.rateUnit) {
+			errors.push({ field: 'rateUnit', message: '率の時間の単位を選んでください' });
+		}
+		if (errors.length > 0) throw new DemoValidationError(errors);
+		const updated: TagIntegration = {
+			tagId,
+			kind,
+			ringSize: kind === 'ringCounter' ? (input.ringSize ?? null) : null,
+			rateUnit: kind === 'rate' ? (input.rateUnit ?? null) : null,
+			revision: current.revision + 1
+		};
+		this.integrations = [...this.integrations.filter((t) => t.tagId !== tagId), updated];
 		return updated;
 	}
 }
