@@ -63,7 +63,8 @@
 //!
 //! # 止め方
 //!
-//! 組の間・行の塊の読み込みの間・公開の直前で止める合図を見て、公開の前なら一時のファイルを
+//! 組の間・行の塊の読み込みの間・2 段目の生の値の読み込み（ハッシュの照合を含む）の途中・公開の直前で
+//! 止める合図を見て、公開の前なら一時のファイルを
 //! 消して抜ける。**公開を始めたら最後まで終える**（①a と同じ）。
 //!
 //! # メモリ
@@ -672,7 +673,15 @@ async fn correct_group(
                 if stop_requested(stop) {
                     return Ok(GroupOutcome::Stopped);
                 }
-                read_archived(data_root, member.manifest, key, &hours, &mut values_left).await?
+                read_archived(
+                    data_root,
+                    member.manifest,
+                    key,
+                    &hours,
+                    stop,
+                    &mut values_left,
+                )
+                .await?
             }
         };
         match read {
@@ -854,6 +863,7 @@ async fn read_archived(
     manifest: &Manifest,
     key: &str,
     hours: &[(i64, i64)],
+    stop: &watch::Receiver<bool>,
     values_left: &mut usize,
 ) -> Result<Read, String> {
     let source = &manifest.source;
@@ -871,7 +881,9 @@ async fn read_archived(
         let data_root = Arc::clone(data_root);
         let (source, entry, hours) = (source.clone(), entry.clone(), hours.to_vec());
         let budget = *values_left;
-        blocking(move || read_archived_rows(&*data_root, &source, &entry, &hours, budget)).await??
+        let stop = stop.clone();
+        blocking(move || read_archived_rows(&*data_root, &source, &entry, &hours, budget, &stop))
+            .await??
     };
     match read {
         RawRead::Rows { group, rows } => {
@@ -880,6 +892,7 @@ async fn read_archived(
             Ok(Read::Rows(group, manifest.source_version.clone(), rows))
         }
         RawRead::OverBudget => Ok(Read::OverBudget),
+        RawRead::Stopped => Ok(Read::Stopped),
     }
 }
 
@@ -890,6 +903,7 @@ fn read_archived_rows(
     entry: &ArtifactEntry,
     hours: &[(i64, i64)],
     budget: usize,
+    stop: &watch::Receiver<bool>,
 ) -> Result<RawRead, String> {
     let label = source_label(source);
     let Some(dir) = open_marker_dir(data_root, source)? else {
@@ -898,7 +912,7 @@ fn read_archived_rows(
             entry.path
         ));
     };
-    read_raw_rows(&*dir, source, entry, hours, budget).map_err(|err| match err {
+    read_raw_rows(&*dir, source, entry, hours, budget, &|| stop_requested(stop)).map_err(|err| match err {
         RawReadError::SizeMismatch { .. } | RawReadError::HashMismatch { .. } => format!(
             "2 段目の成果物が印と合いません（壊れたか差し替わった）: tstore の消えた元 {label} の生の値: {err}"
         ),
