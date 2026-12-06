@@ -702,6 +702,8 @@ pub async fn run_with(
             deferred = report.deferred;
             deferred_at_ms = (!deferred.is_empty())
                 .then(|| clock.now_ms().saturating_add(after_ms(deferred_retry)));
+            #[cfg(test)]
+            tests::after_pass_hook();
         } else if !deferred.is_empty() && retry_due(deferred_at_ms, clock.now_ms(), deferred_retry)
         {
             // 見送った日付だけ（書き手が解放したかもしれない）。
@@ -718,12 +720,16 @@ pub async fn run_with(
                 return;
             }
             if !report.failed.is_empty() {
-                // 失敗は失敗のやり直し（全体を 1 時間後）の条件で拾う。
-                retry_at_ms = Some(clock.now_ms().saturating_add(after_ms(retry_after)));
+                // 失敗は失敗のやり直し（全体を 1 時間後）の条件で拾う。先に予定した全体の
+                // 再巡回より後ろへずらさない（早い方を残す）。
+                let new_at = clock.now_ms().saturating_add(after_ms(retry_after));
+                retry_at_ms = Some(retry_at_ms.map_or(new_at, |at| at.min(new_at)));
             }
             deferred = report.deferred;
             deferred_at_ms = (!deferred.is_empty())
                 .then(|| clock.now_ms().saturating_add(after_ms(deferred_retry)));
+            #[cfg(test)]
+            tests::after_pass_hook();
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}

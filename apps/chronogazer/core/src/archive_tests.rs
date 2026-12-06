@@ -14,6 +14,19 @@ thread_local! {
     static BEFORE_PUBLISH: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// `run_with` が巡回を終え、次の期限を設定した回数（試験ごとのスレッドだけに数える）。
+    static PASSES_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn after_pass_hook() {
+    PASSES_DONE.with(|n| n.set(n.get() + 1));
+}
+
+fn passes_done() -> usize {
+    PASSES_DONE.with(|n| n.get())
+}
+
 pub(super) fn before_publish_hook() {
     BEFORE_PUBLISH.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
@@ -510,14 +523,9 @@ async fn a_deferred_date_is_picked_up_within_the_same_day_without_a_duplicate() 
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    {
-        let calls = calls.clone();
-        wait(
-            "01:00 の巡回が終わらない",
-            Box::new(move || calls.load(Ordering::SeqCst) >= 1),
-        )
-        .await;
-    }
+    // 巡回が終わり、再巡回の期限が設定された後に進める（pinned の呼び出しは巡回の途中）。
+    wait("01:00 の巡回が終わらない", Box::new(|| passes_done() >= 1)).await;
+    assert!(calls.load(Ordering::SeqCst) >= 1);
     assert!(manifest_names(data.path()).is_empty());
     // 書き手が解放し、5 分後（同じ日）になる。
     held.lock().unwrap().clear();
@@ -534,6 +542,58 @@ async fn a_deferred_date_is_picked_up_within_the_same_day_without_a_duplicate() 
     clock.set_now_ms(NEXT_MIDNIGHT_MS + 3 * HOUR_MS);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(manifest_names(data.path()).len(), 1);
+    tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("止まる")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_partial_pass_does_not_push_back_the_full_retry() {
+    let data = tempfile::tempdir().unwrap();
+    // A（07-12）は失敗させ、B（07-13）は書き手が保持して見送る。
+    write_day(data.path(), DAY1_MS, 2).await;
+    write_day(data.path(), DAY1_MS + DAY_MS, 2).await;
+    // 2 段目の置き場の位置にファイルを置き、書き出しを失敗させる。
+    std::fs::write(data.path().join(ARCHIVE_DIR), b"not a directory").unwrap();
+    let t0 = NEXT_MIDNIGHT_MS + DAY_MS + HOUR_MS; // 07-14 01:00（日本時間）
+    let d2 = LocalDate::new(2026, 7, 13);
+    let clock = Arc::new(ManualClock::new(t0, OFFSET_MS));
+    let held = Arc::new(Mutex::new(vec![d2]));
+    let pinned: PinnedDates = {
+        let held = held.clone();
+        Arc::new(move || {
+            let held = held.clone();
+            Box::pin(async move { held.lock().unwrap().clone() })
+        })
+    };
+    let (tx, stop) = stop_rx();
+    let task = tokio::spawn(run_with(
+        data.path().to_path_buf(),
+        pinned,
+        clock.clone(),
+        Duration::from_millis(10),
+        RETRY_AFTER,
+        DEFERRED_RETRY,
+        stop,
+    ));
+    let wait = |what: &'static str, n: usize| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while passes_done() < n {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    // 01:00 の全体の巡回（A が失敗、全体の再巡回は 02:00）。
+    wait("01:00 の巡回が終わらない", 1).await;
+    // B を解放して 01:05 に部分巡回（B も失敗するが、再巡回は 02:05 へずらさない）。
+    held.lock().unwrap().clear();
+    clock.set_now_ms(t0 + 5 * 60_000);
+    wait("見送った日付の巡回が走らない", 2).await;
+    // 02:00 ちょうどに全体の再巡回が走る（02:05 まで待たない）。
+    clock.set_now_ms(t0 + HOUR_MS);
+    wait("02:00 の全体の再巡回が走らない", 3).await;
     tx.send_replace(true);
     tokio::time::timeout(Duration::from_secs(30), task)
         .await
