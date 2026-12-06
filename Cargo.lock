@@ -1882,6 +1882,7 @@ dependencies = [
 name = "chronogazer-core"
 version = "0.3.0-alpha.7"
 dependencies = [
+ "arrow-array",
  "axum 0.8.9",
  "banto-admin-services",
  "banto-api-keys",
@@ -1899,11 +1900,13 @@ dependencies = [
  "banto-service-control",
  "banto-storage",
  "banto-tags",
+ "banto-tarchive",
  "banto-tsquery",
  "banto-tstore",
  "futures-util",
  "getrandom 0.4.3",
  "libc",
+ "parquet",
  "qrcode",
  "reqwest",
  "rust-embed",

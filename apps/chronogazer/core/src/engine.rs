@@ -56,7 +56,8 @@
 //!    から、bind だけを前に出した。serve は下の 9.）。
 //! 8. `collect.autostart()`（spawn して投げっぱなし。
 //!    失敗しても起動は止めず、理由は状態に残る）、保持期間の掃除
-//!    （[`crate::retention`]）。
+//!    （[`crate::retention`]）、置き場がパスなら 2 段目への書き出し（[`crate::archive`]、
+//!    #1306 段 3。止め方と終わりを待つ位置〔下の 6.〕は保持の掃除と同じ）。
 //! 9. bind 済みの listener で serve を始め、[`ServerSlot`] に置く（loopback は
 //!    入れ替えない別の slot、LAN は入れ替えられる slot）。
 //! 10. **監査の保留の定期の流し込み**。起動の失敗しうる手順がすべて済んでから
@@ -1383,6 +1384,19 @@ impl OpenedEngine {
                 crate::retention::run(settings, collect, stop)
             })
         };
+        // #1306 段 3 の ①a: 締めた日の tstore のファイルを 2 段目へ書き出す（起動時 + 翌日の
+        // 1 時）。保持の掃除と同じ止め方で、A1 の排他も持たせる。**置き場がパスのときだけ**:
+        // サービスの握ったフォルダ（`DataPlace::Managed`）は、握った根の下に `archive` を作る・
+        // 改名する口が要るので ①b で扱う（ここでは起こさない）。
+        let archive = match collect.data_place() {
+            banto_tstore::DataPlace::Path(data_dir) => {
+                let collect = collect.clone();
+                Some(Arc::new(spawn_retention(&instance_lock, move |stop| {
+                    crate::archive::run(collect, data_dir, stop)
+                })))
+            }
+            banto_tstore::DataPlace::Managed { .. } => None,
+        };
 
         // #392 B2-1: この PC からの接続（`localDesktop`）の発行の形。常時の listener を
         // 開けた host（`chronogazer-server`）だけ、起動時に 1 回決める（ロールの変更は
@@ -1466,6 +1480,7 @@ impl OpenedEngine {
             background: std::sync::Mutex::new(BackgroundTasks {
                 spool_flusher,
                 retention: Arc::new(retention),
+                archive,
             }),
             #[cfg(test)]
             observations: std::sync::Mutex::new(None),
@@ -1495,6 +1510,9 @@ where
 struct BackgroundTasks {
     spool_flusher: Option<JoinHandle<()>>,
     retention: Arc<RetentionTask>,
+    /// 2 段目への書き出し（#1306 段 3。置き場がパスのときだけ）。止め方は保持の掃除と同じで、
+    /// 終わりを待つのも同じ手順 6.（[`crate::archive`]）。
+    archive: Option<Arc<RetentionTask>>,
 }
 
 /// [`RunningEngine::shutdown`] の手順（[`ShutdownReport::completed`] に、
@@ -1653,7 +1671,7 @@ impl RunningEngine {
 
         // 2. 背景タスク（流し込みは abort、掃除は合図だけ。どちらも待たない）。
         self.observe(ShutdownStep::BackgroundTasksStopRequested);
-        let retention = {
+        let (retention, archive) = {
             let mut background = self
                 .background
                 .lock()
@@ -1662,7 +1680,10 @@ impl RunningEngine {
                 handle.abort();
             }
             background.retention.request_stop();
-            background.retention.clone()
+            if let Some(archive) = &background.archive {
+                archive.request_stop();
+            }
+            (background.retention.clone(), background.archive.clone())
         };
         completed.push(ShutdownStep::BackgroundTasksStopRequested);
 
@@ -1716,6 +1737,11 @@ impl RunningEngine {
             // ここを落としていても、まだ走っている掃除を待つ（終わっていなければ
             // `RetentionStopped` を報告せず、pool も閉じない）。
             self.observe(ShutdownStep::RetentionStopped);
+            // #1306 段 3: 2 段目への書き出しも同じ位置で終わりを待つ（tstore のファイルを
+            // 読むので収集の停止の後。行の塊の間で合図を見て、公開せずに抜ける）。
+            if let Some(archive) = &archive {
+                archive.stop().await;
+            }
             retention.stop().await;
             completed.push(ShutdownStep::RetentionStopped);
 

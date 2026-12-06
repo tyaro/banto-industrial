@@ -2367,6 +2367,23 @@ impl CollectorService {
         }
     }
 
+    /// tstore の置き場（#1306 段 3 の締める処理が、パスの置き場か・どのフォルダかを見る）。
+    /// 起動時に解決した値で、実行中に設定を変えても再起動まで変わらない。
+    pub fn data_place(&self) -> banto_tstore::DataPlace {
+        self.inner.ctx.data_place()
+    }
+
+    /// 書き手が今開いている日付と未書き込みの行がある日付（#1306 段 3: 締めない日付）。
+    /// 走っていなければ空。停止と直列にするため [`Self::prune_data_files`] と同じゲートを取る。
+    /// 返った後は古くなりうるので目安にだけ使う（[`banto_tstore::TsWriter::pinned_dates`]）。
+    pub async fn pinned_data_dates(&self) -> Vec<banto_tstore::LocalDate> {
+        let _gate = self.inner.ctx.writer_gate.lock().await;
+        match self.inner.ctx.writer().and_then(|weak| weak.upgrade()) {
+            Some(writer) => writer.pinned_dates().await,
+            None => Vec::new(),
+        }
+    }
+
     // --- C-3a: 外向きの 3 つの読み出し口 ---------------------------------
 
     /// **現在値**（`GET /api/collect/values` / `collect_values`）。

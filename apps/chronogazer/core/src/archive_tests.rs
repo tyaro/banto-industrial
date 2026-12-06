@@ -1,0 +1,423 @@
+//! [`super`]（2 段目への書き出し）の試験。偽の時計で過去の日付の tstore のファイルを書き、
+//! 巡回の結果を印と Parquet から確かめる。
+
+use super::*;
+use banto_tarchive::CheckedManifest;
+use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
+use std::fs::File;
+
+const OFFSET_MS: i64 = 9 * 3_600_000;
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+/// 2026-07-12T00:00:00Z（= 日本時間 07-12 09:00）。
+const DAY1_MS: i64 = 20_646 * DAY_MS;
+/// 日本時間 07-13 00:00（D1 の翌日の 0 時）。
+const NEXT_MIDNIGHT_MS: i64 = DAY1_MS + 15 * HOUR_MS;
+
+fn tag(key: &str, name: &str, data_type: &str) -> TagColumn {
+    TagColumn {
+        key: key.to_string(),
+        name: name.to_string(),
+        data_type: data_type.to_string(),
+        unit: None,
+        decimals: 1,
+    }
+}
+
+/// g1（値のあるグループ）と g2（行の無いグループ）。
+fn config() -> StoreConfig {
+    StoreConfig {
+        groups: vec![
+            GroupConfig {
+                key: "g1".to_string(),
+                name: "グループ1".to_string(),
+                period_ms: 1000,
+                tags: vec![tag("t1", "temp", "f32"), tag("t2", "run", "bit")],
+            },
+            GroupConfig {
+                key: "g2".to_string(),
+                name: "グループ2".to_string(),
+                period_ms: 1000,
+                tags: vec![tag("t3", "flow", "f32")],
+            },
+        ],
+    }
+}
+
+/// 時計 `at_ms` の日付のファイルへ、g1 に `rows` 行（ptime = `at_ms` + i 秒、値 i と i%2）を書いて閉じる。
+async fn write_day(dir: &Path, at_ms: i64, rows: i64) {
+    let clock = Arc::new(ManualClock::new(at_ms, OFFSET_MS));
+    let writer = TsWriter::open(dir, config(), clock).await.expect("open");
+    for i in 0..rows {
+        writer
+            .append(
+                "g1",
+                at_ms + i * 1000,
+                &[Some(i as f64), Some((i % 2) as f64)],
+            )
+            .await
+            .expect("append");
+    }
+    writer.close().await.expect("close");
+}
+
+fn stop_rx() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+    watch::channel(false)
+}
+
+fn month_dir(data: &Path) -> PathBuf {
+    data.join(ARCHIVE_DIR).join("2026").join("07")
+}
+
+fn manifest_names(data: &Path) -> Vec<String> {
+    let mut names: Vec<String> = match std::fs::read_dir(month_dir(data)) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| naming::is_manifest_file_name(name))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    names
+}
+
+/// 元のファイルを開いて、今の版で有効な印を返す。
+async fn valid_for(data: &Path, name: &str) -> Option<Manifest> {
+    let reader = TsReader::open(&data.join(name)).await.expect("reader");
+    let source = SourceRef::new(
+        name,
+        reader.file_id().map(str::to_string),
+        reader.created_at_ms(),
+    )
+    .unwrap();
+    let file = TstoreFile {
+        source: source.clone(),
+        data_version: reader.data_version().await.unwrap(),
+        content_hash: None,
+    };
+    reader.close().await;
+    let dir = month_dir(data);
+    let (checked, unreadable) = load_manifests(&dir, source.stem()).unwrap();
+    valid_manifest(&source, Some(&file), &checked, &unreadable)
+        .map(|checked: &CheckedManifest| checked.manifest().clone())
+}
+
+/// 生の値の Parquet の `column` 列を読む。
+fn read_raw_column(path: &Path, column: &str) -> Vec<Option<f64>> {
+    use arrow_array::{Array, Float64Array};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut out = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let values = batch
+            .column_by_name(column)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .clone();
+        for i in 0..values.len() {
+            out.push(values.is_valid(i).then(|| values.value(i)));
+        }
+    }
+    out
+}
+
+fn raw_path(data: &Path, manifest: &Manifest, group_key: &str) -> PathBuf {
+    let entry = manifest
+        .files
+        .iter()
+        .find(|f| f.group_key == group_key && f.kind == ArtifactKind::Raw)
+        .expect("生の値の成果物");
+    month_dir(data).join(&entry.path)
+}
+
+const D1_FILE: &str = "20260712-001.sqlite3";
+
+#[tokio::test]
+async fn a_closed_day_is_exported_with_a_valid_manifest_and_readable_values() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 5).await;
+
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
+    assert!(report.failed.is_empty(), "{report:?}");
+
+    let manifest = valid_for(data.path(), D1_FILE).await.expect("有効な印");
+    assert_eq!(manifest.generation, 1);
+    // 行の無い g2 は載らない。g1 は生の値・1 分・1 時間の 3 つ。
+    assert_eq!(manifest.groups.len(), 1);
+    assert_eq!(manifest.groups[0].key, "g1");
+    assert_eq!(manifest.files.len(), 3);
+    assert_eq!(manifest.written_at_ms, NEXT_MIDNIGHT_MS + HOUR_MS);
+    let raw = raw_path(data.path(), &manifest, "g1");
+    assert_eq!(
+        read_raw_column(&raw, "temp"),
+        vec![Some(0.0), Some(1.0), Some(2.0), Some(3.0), Some(4.0)]
+    );
+    assert_eq!(
+        read_raw_column(&raw, "run"),
+        vec![Some(0.0), Some(1.0), Some(0.0), Some(1.0), Some(0.0)]
+    );
+    // 一時のファイルは残らない。
+    let leftovers: Vec<_> = std::fs::read_dir(month_dir(data.path()))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(naming::TEMP_SUFFIX))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[tokio::test]
+async fn a_second_pass_does_not_write_a_new_generation() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    close_pass(data.path(), &clock, &[], &stop).await;
+
+    clock.advance_ms(DAY_MS);
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert!(report.exported.is_empty(), "{report:?}");
+    assert_eq!(report.up_to_date, 1);
+    assert_eq!(manifest_names(data.path()).len(), 1);
+}
+
+/// 設計書 §12 の 3 の受入の例: 書き出した後に、書き手を通さず（旧版の書き手のふり）同じ時刻の
+/// 値を書き換える → トリガで版が進み、次の巡回で世代 2 が作られて新しい値が載る。
+#[tokio::test]
+async fn a_rewrite_behind_the_writer_produces_generation_2_with_the_new_value() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    close_pass(data.path(), &clock, &[], &stop).await;
+    let first = valid_for(data.path(), D1_FILE).await.expect("世代 1");
+
+    {
+        use sqlx::Connection;
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(data.path().join(D1_FILE));
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let done = sqlx::query("UPDATE samples_1 SET c1 = 99 WHERE ptime = ?")
+            .bind(DAY1_MS + 1000)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        conn.close().await.unwrap();
+    }
+    // 版が進んだので世代 1 はもう有効でない。
+    assert!(valid_for(data.path(), D1_FILE).await.is_none());
+
+    clock.advance_ms(HOUR_MS);
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 2)]);
+    let second = valid_for(data.path(), D1_FILE).await.expect("世代 2");
+    assert_eq!(second.generation, 2);
+    assert_ne!(second.source_version, first.source_version);
+    assert_eq!(
+        read_raw_column(&raw_path(data.path(), &second, "g1"), "temp"),
+        vec![Some(0.0), Some(99.0), Some(2.0)]
+    );
+    // 世代 1 の成果物は書き換えない。
+    assert_eq!(
+        read_raw_column(&raw_path(data.path(), &first, "g1"), "temp"),
+        vec![Some(0.0), Some(1.0), Some(2.0)]
+    );
+    assert_eq!(manifest_names(data.path()).len(), 2);
+}
+
+#[tokio::test]
+async fn today_and_yesterday_before_1am_are_not_closed() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 2).await;
+    write_day(data.path(), NEXT_MIDNIGHT_MS + 10 * 60_000, 2).await;
+    let (_tx, stop) = stop_rx();
+
+    // 07-13 00:59: 昨日（07-12）はまだ 1 時前、今日（07-13）は締めない。
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS - 60_000, OFFSET_MS);
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert_eq!(report, PassReport::default());
+    assert!(manifest_names(data.path()).is_empty());
+
+    // 07-13 01:00: 昨日だけ締める。
+    clock.set_now_ms(NEXT_MIDNIGHT_MS + HOUR_MS);
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
+}
+
+#[tokio::test]
+async fn a_date_the_writer_holds_is_not_closed() {
+    let data = tempfile::tempdir().unwrap();
+    // 書き手が 07-12 のファイルを開いたまま（時計が進んでも、まだ切り替えていない）。
+    let writer_clock = Arc::new(ManualClock::new(DAY1_MS, OFFSET_MS));
+    let writer = TsWriter::open(data.path(), config(), writer_clock)
+        .await
+        .unwrap();
+    writer
+        .append("g1", DAY1_MS, &[Some(1.0), Some(0.0)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let pinned = writer.pinned_dates().await;
+    assert_eq!(pinned, vec![LocalDate::new(2026, 7, 12)]);
+
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + 2 * HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(data.path(), &clock, &pinned, &stop).await;
+    assert_eq!(report, PassReport::default());
+    assert!(manifest_names(data.path()).is_empty());
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_file_without_rows_gets_a_manifest_with_an_empty_list() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 0).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
+    let manifest = valid_for(data.path(), D1_FILE).await.expect("有効な印");
+    assert!(manifest.groups.is_empty());
+    assert!(manifest.files.is_empty());
+}
+
+#[tokio::test]
+async fn an_unreadable_manifest_still_counts_for_the_next_generation() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 2).await;
+    let reader = TsReader::open(&data.path().join(D1_FILE)).await.unwrap();
+    let source = SourceRef::new(
+        D1_FILE,
+        reader.file_id().map(str::to_string),
+        reader.created_at_ms(),
+    )
+    .unwrap();
+    reader.close().await;
+    std::fs::create_dir_all(month_dir(data.path())).unwrap();
+    std::fs::write(
+        month_dir(data.path()).join(naming::manifest_file_name(&source, 1)),
+        b"{broken",
+    )
+    .unwrap();
+
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 2)]);
+}
+
+#[tokio::test]
+async fn a_pass_stops_before_exporting_when_asked() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 2).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (tx, stop) = stop_rx();
+    tx.send_replace(true);
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    assert!(report.stopped);
+    assert!(manifest_names(data.path()).is_empty());
+}
+
+#[test]
+fn needs_pass_follows_the_cutoff_and_the_retry_time() {
+    let d = LocalDate::new(2026, 7, 12);
+    let e = LocalDate::new(2026, 7, 13);
+    let hour = Duration::from_secs(3_600);
+    assert!(needs_pass(None, d, None, 0, hour));
+    assert!(!needs_pass(Some(d), d, None, 0, hour));
+    assert!(needs_pass(Some(d), e, None, 0, hour));
+    // 失敗のやり直し: 時刻を過ぎたら。
+    assert!(!needs_pass(Some(d), d, Some(10_000), 9_999, hour));
+    assert!(needs_pass(Some(d), d, Some(10_000), 10_000, hour));
+    // 時計がやり直しの時刻より 1 時間以上前へ戻ったら、待たずにやり直す。
+    assert!(needs_pass(
+        Some(d),
+        d,
+        Some(10 * HOUR_MS),
+        8 * HOUR_MS,
+        hour
+    ));
+}
+
+#[test]
+fn closing_cutoff_is_the_local_date_one_hour_ago() {
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS - 1, OFFSET_MS);
+    assert_eq!(closing_cutoff(&clock), LocalDate::new(2026, 7, 12));
+    clock.set_now_ms(NEXT_MIDNIGHT_MS + HOUR_MS);
+    assert_eq!(closing_cutoff(&clock), LocalDate::new(2026, 7, 13));
+}
+
+fn no_pinned() -> PinnedDates {
+    Arc::new(|| Box::pin(async { Vec::new() }))
+}
+
+#[tokio::test]
+async fn the_task_closes_at_startup_and_stops_on_the_signal() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 2).await;
+    let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
+    let (tx, stop) = stop_rx();
+    let task = tokio::spawn(run_with(
+        data.path().to_path_buf(),
+        no_pinned(),
+        clock,
+        Duration::from_millis(10),
+        RETRY_AFTER,
+        stop,
+    ));
+    // 起動時の巡回で印ができるまで待つ（上限つき）。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while manifest_names(data.path()).is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "起動時の巡回が終わらない"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("止める合図で止まる")
+        .unwrap();
+    assert_eq!(manifest_names(data.path()).len(), 1);
+}
+
+#[tokio::test]
+async fn the_task_stops_when_the_sender_is_dropped() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
+    let (tx, stop) = stop_rx();
+    let task = tokio::spawn(run_with(
+        data.path().to_path_buf(),
+        no_pinned(),
+        clock,
+        Duration::from_secs(3_600),
+        RETRY_AFTER,
+        stop,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("持ち主がいなくなったら止まる")
+        .unwrap();
+}
+
+#[test]
+fn closable_dates_skip_pinned_and_the_cutoff_day() {
+    let cutoff = LocalDate::new(2026, 7, 13);
+    let d = LocalDate::new(2026, 7, 12);
+    assert!(is_closable(d, cutoff, &[]));
+    assert!(!is_closable(d, cutoff, &[d]));
+    assert!(!is_closable(cutoff, cutoff, &[]));
+}

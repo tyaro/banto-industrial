@@ -7,6 +7,9 @@
 // #1161 PR4: ChronoGazer の API キー（接頭辞 `cg`、スコープ `read`・`config`）。
 // 仕組みは共有 crate `banto-api-keys`、ここはスコープの書式と意味だけ。
 pub mod api_keys;
+// #1306 段 3: 締めた日の tstore のファイルを 2 段目（Parquet・集計・完了の印）へ書き出す
+// （置き場がパスのときだけ。起動時 + 翌日の 1 時）。
+pub mod archive;
 pub mod assets;
 // #437: 監査の保留（banto ADR-0019）の配線。`banto-serve` と Tauri の両方が通る。
 pub mod audit_spool;

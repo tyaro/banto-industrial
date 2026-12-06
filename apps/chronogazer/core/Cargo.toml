@@ -41,6 +41,7 @@ banto-tags = { path = "../../../crates/banto-tags", features = ["openapi"] }
 utoipa = { workspace = true }
 banto-plc = { path = "../../../crates/banto-plc" }
 banto-tstore = { path = "../../../crates/banto-tstore" }
+banto-tarchive = { path = "../../../crates/banto-tarchive" }
 banto-collect = { path = "../../../crates/banto-collect" }
 # R2b-3a-3（docs/hub/driver/banto-hub-driver-io-design.md §8）: 収集も broker を通す。計画と
 # セッションのダイヤルに使うドライバの登録簿（`EngineConfig::drivers`）の型と、
@@ -123,6 +124,9 @@ banto-opcua-server = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 tempfile = { workspace = true }
+# #1306 段 3（archive の試験）: 書き出した生の値の Parquet を読み戻す（banto-tarchive と同じ版）。
+parquet = { workspace = true }
+arrow-array = { workspace = true }
 # テストの HTTP クライアント（`tests/chronogazer_server.rs`・`server_host` のテストなど）。
 reqwest = { workspace = true }
 
