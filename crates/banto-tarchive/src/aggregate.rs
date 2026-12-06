@@ -18,7 +18,7 @@
 //! - tstore のファイルの境目（日の変わり目・構成の変更）をまたぐ区間は、両方のファイルの集計に
 //!   半分ずつ載る。読む側が合わせる（下の「合わせ方」）。
 //!
-//! ## 区間 × 列ごとに持つ値（形式の版 [`AGG_FORMAT_VERSION`] = 1）
+//! ## 区間 × 列ごとに持つ値（形式の版 [`AGG_FORMAT_VERSION`] = 2）
 //!
 //! NULL（欠測）は除く。区間の中に NULL でない値が 1 つも無い列は行を作らない。
 //!
@@ -28,14 +28,25 @@
 //!   `ones`（値が 0 でない数。0 でない値は 1 とみなす）と `transitions`（区間の**中の**、続いた
 //!   2 つの NULL でない値の間の 0 ↔ 1 の切り替わりの数）。bool でない列では NULL。区間の境目の
 //!   切り替わりは、前の区間の `last_value` と次の区間の `first_value` で分かる。
+//! - bool でない列だけ、カウンタ用の `rise`・`falls`・`fall_sum`（bool の列では NULL）。区間の
+//!   **中の**、続いた 2 つの NULL でない値（間の NULL は飛ばす。`transitions` と同じ組の取り方）の
+//!   差について、`rise` は増えた分の和、`falls` は減った回数、`fall_sum` は減った分の大きさ
+//!   （前 − 今、正の値）の和。等しい組は何も足さない。値が 1 つだけの区間は 3 つとも 0。区間の
+//!   境目をまたぐ組はどちらの区間にも数えない（前の区間の `last_value` と次の区間の `first_value`
+//!   で読む側が足す）。リングカウンタの増分は、読む側が記録計の設定の一周の大きさ R で
+//!   `rise + falls × R − fall_sum` と計算する（書き手は設定を使わない）。
+//! - 有効な時間・オンの時間・率の積分は、**サンプルから**読む側が出す（新しい列は無い）:
+//!   有効な時間 = `count × period_ms`、オンの時間 = `ones × period_ms`、積分 =
+//!   `sum × period_ms ÷ 単位`（`period_ms` はグループの収集の周期、メタデータの `group`）。
 //!
 //! **合わせ方**（同じタグが複数のファイル・グループに現れるとき。設計書 §5）: `count`・`sum`・
-//! `ones`・`transitions` は足す、`min`・`max` は最小・最大、平均は `Σsum / Σcount`（件数の平均。
+//! `ones`・`transitions`・`rise`・`falls`・`fall_sum` は足す、`min`・`max` は最小・最大、平均は `Σsum / Σcount`（件数の平均。
 //! 今の日報と同じ）、`first`・`last` は時刻で選ぶ。区間をまたいだ切り替わりは、時刻の順に並べた
 //! 隣どうしの `last_value` と `first_value` を比べて足す。
 //!
-//! **段 2b で決める（ここでは作らない）**: 時間で重み付けした平均、bool の有効な時間と 1 だった
-//! 時間、流量の積分（積算）、カウンタの一周とリセット、欠測を埋める規則（設計書 §13）。
+//! **持たないもの**: 時間で重み付けした平均（オーナー決定 2026-12-06）。欠測は埋めない（`count` が
+//! 欠測を除いた数）。積算の属性（率・一周の大きさ）は記録計の設定にあり、書き手は使わない。
+//! 集計を読む側は段 2b の残り（設計書 §13）。
 //!
 //! ## ファイルの形
 //!
@@ -44,7 +55,8 @@
 //!   （tstore の列名 `c1`, `c2`, …。null なし。タグとの対応はメタデータ）、`count`（UInt64）、
 //!   `min`・`max`・`sum`（Float64）、`first_ptime`（Timestamp）・`first_value`（Float64）、
 //!   `last_ptime`（Timestamp）・`last_value`（Float64）、`ones`・`transitions`（UInt64、
-//!   bool でない列では null）。`ones`・`transitions` のほかは null なし。
+//!   bool でない列では null）、`rise`（Float64）・`falls`（UInt64）・`fall_sum`（Float64）
+//!   （bool の列では null）。この 5 つのほかは null なし。
 //! - 圧縮・行グループ・バッチは生の値と同じ（zstd のレベル 3、[`crate::raw_parquet::ROW_GROUP_ROWS`]・
 //!   [`crate::raw_parquet::BATCH_ROWS`]）。持つのは今の区間の集計（列の数だけ）と 1 つのバッチだけ。
 //! - **メタデータ**: 鍵 [`AGG_METADATA_KEY`]（`banto.tarchive.agg`）に 1 つの JSON
@@ -52,7 +64,7 @@
 //!
 //!   ```json
 //!   {
-//!     "format_version": 1, "kind": "agg_1m", "bucket_ms": 60000,
+//!     "format_version": 2, "kind": "agg_1m", "bucket_ms": 60000,
 //!     "source": { "file_name": "20261205-001.sqlite3", "file_id": "…", "created_at_ms": 0 },
 //!     "group": { "key": "fast", "name": "速い", "period_ms": 1000, "table_index": 1 },
 //!     "columns": [
@@ -100,7 +112,7 @@ use crate::raw_parquet::{
 use crate::source::SourceRef;
 
 /// 集計の Parquet のメタデータの形式の版。列の形・区間・JSON の項目を変えたら上げる。
-pub const AGG_FORMAT_VERSION: u32 = 1;
+pub const AGG_FORMAT_VERSION: u32 = 2;
 /// Parquet の key-value のメタデータの鍵。
 pub const AGG_METADATA_KEY: &str = "banto.tarchive.agg";
 /// 1 分の区間の幅（ms）。
@@ -208,6 +220,9 @@ fn agg_schema() -> SchemaRef {
         Field::new("last_value", DataType::Float64, false),
         Field::new("ones", DataType::UInt64, true),
         Field::new("transitions", DataType::UInt64, true),
+        Field::new("rise", DataType::Float64, true),
+        Field::new("falls", DataType::UInt64, true),
+        Field::new("fall_sum", DataType::Float64, true),
     ]))
 }
 
@@ -224,6 +239,9 @@ struct Acc {
     last_value: f64,
     ones: u64,
     transitions: u64,
+    rise: f64,
+    falls: u64,
+    fall_sum: f64,
 }
 
 impl Acc {
@@ -239,6 +257,9 @@ impl Acc {
             last_value: value,
             ones: u64::from(value != 0.0),
             transitions: 0,
+            rise: 0.0,
+            falls: 0,
+            fall_sum: 0.0,
         }
     }
 
@@ -249,6 +270,14 @@ impl Acc {
         self.sum += value;
         if (self.last_value != 0.0) != (value != 0.0) {
             self.transitions += 1;
+        }
+        // 区間の中の続いた 2 つの値の差（NULL は飛ばす）。等しければ何も足さない。
+        let diff = value - self.last_value;
+        if diff > 0.0 {
+            self.rise += diff;
+        } else if diff < 0.0 {
+            self.falls += 1;
+            self.fall_sum -= diff;
         }
         self.ones += u64::from(value != 0.0);
         self.last_ptime = ptime_ms;
@@ -280,6 +309,9 @@ struct AggSink {
     last_values: Float64Builder,
     ones: UInt64Builder,
     transitions: UInt64Builder,
+    rises: Float64Builder,
+    falls: UInt64Builder,
+    fall_sums: Float64Builder,
     rows: u64,
 }
 
@@ -313,6 +345,9 @@ impl AggSink {
             last_values: Float64Builder::with_capacity(BATCH_ROWS),
             ones: UInt64Builder::with_capacity(BATCH_ROWS),
             transitions: UInt64Builder::with_capacity(BATCH_ROWS),
+            rises: Float64Builder::with_capacity(BATCH_ROWS),
+            falls: UInt64Builder::with_capacity(BATCH_ROWS),
+            fall_sums: Float64Builder::with_capacity(BATCH_ROWS),
             rows: 0,
         })
     }
@@ -346,9 +381,17 @@ impl AggSink {
             };
             let is_bool = meta.bools[i];
             // 和のあふれ・無限大の入力は、普通の集計として出さず失敗にする。
-            let finite = [acc.min, acc.max, acc.sum, acc.first_value, acc.last_value]
-                .iter()
-                .all(|v| v.is_finite());
+            let finite = [
+                acc.min,
+                acc.max,
+                acc.sum,
+                acc.first_value,
+                acc.last_value,
+                acc.rise,
+                acc.fall_sum,
+            ]
+            .iter()
+            .all(|v| v.is_finite());
             if !finite {
                 return Err(RawParquetError::NonFiniteAggregate {
                     column: meta.names[i].clone(),
@@ -368,6 +411,10 @@ impl AggSink {
             self.ones.append_option(is_bool.then_some(acc.ones));
             self.transitions
                 .append_option(is_bool.then_some(acc.transitions));
+            self.rises.append_option((!is_bool).then_some(acc.rise));
+            self.falls.append_option((!is_bool).then_some(acc.falls));
+            self.fall_sums
+                .append_option((!is_bool).then_some(acc.fall_sum));
             self.rows += 1;
         }
         if self.buckets.len() >= BATCH_ROWS {
@@ -400,6 +447,9 @@ impl AggSink {
             Arc::new(self.last_values.finish()),
             Arc::new(self.ones.finish()),
             Arc::new(self.transitions.finish()),
+            Arc::new(self.rises.finish()),
+            Arc::new(self.falls.finish()),
+            Arc::new(self.fall_sums.finish()),
         ];
         let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
         self.writer.write(&batch)?;
@@ -817,6 +867,9 @@ mod tests {
         last_value: f64,
         ones: Option<u64>,
         transitions: Option<u64>,
+        rise: Option<f64>,
+        falls: Option<u64>,
+        fall_sum: Option<f64>,
     }
 
     fn read_back(path: &Path) -> (SchemaRef, Vec<Out>, AggFileMetadata) {
@@ -867,6 +920,8 @@ mod tests {
             let opt = |a: &UInt64Array, j: usize| (!a.is_null(j)).then(|| a.value(j));
             let (bucket, count, min, max, sum) = (ts(0), u(2), f(3), f(4), f(5));
             let (fp, fv, lp, lv, ones, tr) = (ts(6), f(7), ts(8), f(9), u(10), u(11));
+            let (rise, falls, fall_sum) = (f(12), u(13), f(14));
+            let optf = |a: &Float64Array, j: usize| (!a.is_null(j)).then(|| a.value(j));
             for j in 0..batch.num_rows() {
                 out.push(Out {
                     bucket: bucket.value(j),
@@ -881,6 +936,9 @@ mod tests {
                     last_value: lv.value(j),
                     ones: opt(&ones, j),
                     transitions: opt(&tr, j),
+                    rise: optf(&rise, j),
+                    falls: opt(&falls, j),
+                    fall_sum: optf(&fall_sum, j),
                 });
             }
         }
@@ -913,6 +971,15 @@ mod tests {
                     .windows(2)
                     .filter(|w| (w[0] != 0.0) != (w[1] != 0.0))
                     .count() as u64;
+                let (mut rise, mut falls, mut fall_sum) = (0.0, 0u64, 0.0);
+                for w in values.windows(2) {
+                    if w[1] > w[0] {
+                        rise += w[1] - w[0];
+                    } else if w[1] < w[0] {
+                        falls += 1;
+                        fall_sum += w[0] - w[1];
+                    }
+                }
                 out.push(Out {
                     bucket,
                     column: c.tstore_column.clone(),
@@ -926,6 +993,9 @@ mod tests {
                     last_value: samples[samples.len() - 1].1,
                     ones: is_bool.then_some(ones),
                     transitions: is_bool.then_some(transitions),
+                    rise: (!is_bool).then_some(rise),
+                    falls: (!is_bool).then_some(falls),
+                    fall_sum: (!is_bool).then_some(fall_sum),
                 });
             }
         }
@@ -994,7 +1064,8 @@ mod tests {
                    (min, max, sum): (f64, f64, f64),
                    first: (i64, f64),
                    last: (i64, f64),
-                   bools: Option<(u64, u64)>| Out {
+                   bools: Option<(u64, u64)>,
+                   counter: Option<(f64, u64, f64)>| Out {
             bucket,
             column: column.to_string(),
             count,
@@ -1007,6 +1078,9 @@ mod tests {
             last_value: last.1,
             ones: bools.map(|(o, _)| o),
             transitions: bools.map(|(_, t)| t),
+            rise: counter.map(|c| c.0),
+            falls: counter.map(|c| c.1),
+            fall_sum: counter.map(|c| c.2),
         };
         let expected = vec![
             out(
@@ -1017,6 +1091,7 @@ mod tests {
                 (1_000, 2.0),
                 (4_000, 5.0),
                 None,
+                Some((6.0, 1, 3.0)),
             ),
             // 0,1,1,0: 1 は 2 つ、切り替わりは 2。
             out(
@@ -1027,6 +1102,7 @@ mod tests {
                 (1_000, 0.0),
                 (4_000, 0.0),
                 Some((2, 2)),
+                None,
             ),
             // 区間の中は 1 つだけ: 切り替わり 0（境目の 0 → 1 は前の last と比べて分かる）。
             out(
@@ -1037,6 +1113,7 @@ mod tests {
                 (60_000, 1.0),
                 (60_000, 1.0),
                 Some((1, 0)),
+                None,
             ),
             out(
                 180_000,
@@ -1046,6 +1123,7 @@ mod tests {
                 (180_500, 7.5),
                 (180_500, 7.5),
                 None,
+                Some((0.0, 0, 0.0)),
             ),
             // 0 でない値は 1 とみなす。
             out(
@@ -1056,6 +1134,7 @@ mod tests {
                 (180_500, 2.0),
                 (180_500, 2.0),
                 Some((1, 0)),
+                None,
             ),
         ];
         assert_eq!(minute, expected);
@@ -1082,7 +1161,8 @@ mod tests {
                     (-1.0, 7.5, 13.5),
                     (1_000, 2.0),
                     (180_500, 7.5),
-                    None
+                    None,
+                    Some((8.5, 1, 3.0))
                 ),
                 // 0,1,1,0,1,2: 1 は 4 つ、切り替わり 3（1 → 2 は切り替わりでない）。
                 out(
@@ -1092,7 +1172,8 @@ mod tests {
                     (0.0, 2.0, 5.0),
                     (1_000, 0.0),
                     (180_500, 2.0),
-                    Some((4, 3))
+                    Some((4, 3)),
+                    None
                 ),
             ]
         );
@@ -1166,7 +1247,10 @@ mod tests {
                 "last_ptime",
                 "last_value",
                 "ones",
-                "transitions"
+                "transitions",
+                "rise",
+                "falls",
+                "fall_sum"
             ]
         );
         let utc = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
@@ -1176,8 +1260,16 @@ mod tests {
         let nullable: Vec<bool> = schema.fields().iter().map(|f| f.is_nullable()).collect();
         assert_eq!(
             nullable,
-            [false, false, false, false, false, false, false, false, false, false, true, true]
+            [
+                false, false, false, false, false, false, false, false, false, false, true, true,
+                true, true, true
+            ]
         );
+    }
+
+    #[test]
+    fn metadata_format_version_is_2() {
+        assert_eq!(AGG_FORMAT_VERSION, 2);
     }
 
     #[test]
@@ -1187,7 +1279,7 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({
-                "format_version": 1,
+                "format_version": 2,
                 "kind": "agg_1h",
                 "bucket_ms": 3_600_000,
                 "source": {
@@ -1211,7 +1303,7 @@ mod tests {
             edit(&mut v);
             AggFileMetadata::from_json(&v.to_string()).is_err()
         };
-        assert!(refused(&|v| v["format_version"] = serde_json::json!(2)));
+        assert!(refused(&|v| v["format_version"] = serde_json::json!(1)));
         assert!(refused(&|v| {
             v.as_object_mut().unwrap().remove("format_version");
         }));
@@ -1241,7 +1333,7 @@ mod tests {
             let path = dir.path().join(name);
             let (schema, out, meta) = read_back(&path);
             assert!(out.is_empty());
-            assert_eq!(schema.fields().len(), 12);
+            assert_eq!(schema.fields().len(), 15);
             assert_eq!(meta.columns, g.columns);
             assert_eq!(w.rows, 0);
             assert_eq!((w.ptime_min_ms, w.ptime_max_ms), (10, 70_000));
@@ -1424,6 +1516,152 @@ mod tests {
         ));
         assert!(matches!(writer.finish(), Err(RawParquetError::Failed)));
         assert!(temps().iter().all(|p| !p.exists()));
+    }
+
+    #[test]
+    fn counter_wrap_rise_falls_and_fall_sum() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = group("g", 1, &["u16"]);
+        let rows = [
+            row(1_000, &[Some(9990.0)]),
+            row(2_000, &[Some(9995.0)]),
+            row(3_000, &[Some(3.0)]),
+            row(4_000, &[Some(8.0)]),
+        ];
+        write_agg(dir.path(), &g, &[&rows]);
+        let (_, minute, _) = read_back(&dir.path().join("m.parquet"));
+        assert_eq!(minute.len(), 1);
+        let o = &minute[0];
+        assert_eq!(
+            (o.rise, o.falls, o.fall_sum),
+            (Some(10.0), Some(1), Some(9992.0))
+        );
+        assert_eq!(o.ones, None);
+        assert_eq!(o.transitions, None);
+        // 一周 R = 10000 のとき、読む側の増分 = rise + falls × R − fall_sum。
+        let delta = o.rise.unwrap() + o.falls.unwrap() as f64 * 10_000.0 - o.fall_sum.unwrap();
+        assert_eq!(delta, 18.0);
+        assert_eq!(minute, reference(&g, &rows, MINUTE_MS));
+    }
+
+    #[test]
+    fn nulls_are_skipped_for_counter_pairs_and_not_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = group("g", 1, &["u16"]);
+        let mut rows = vec![row(0, &[Some(100.0)])];
+        // 長い NULL の連なり（埋めない）。
+        for i in 1..50 {
+            rows.push(row(i * 1_000, &[None]));
+        }
+        rows.push(row(50_000, &[Some(130.0)]));
+        rows.push(row(51_000, &[Some(130.0)]));
+        rows.push(row(52_000, &[None]));
+        rows.push(row(53_000, &[Some(120.0)]));
+        write_agg(dir.path(), &g, &[&rows]);
+        let (_, minute, _) = read_back(&dir.path().join("m.parquet"));
+        assert_eq!(minute.len(), 1);
+        let o = &minute[0];
+        // 100 → 130（NULL をまたぐ）、130 → 130（等しい）、130 → 120（NULL をまたぐ）。
+        assert_eq!(o.count, 4);
+        assert_eq!(
+            (o.rise, o.falls, o.fall_sum),
+            (Some(30.0), Some(1), Some(10.0))
+        );
+        assert_eq!(minute, reference(&g, &rows, MINUTE_MS));
+    }
+
+    #[test]
+    fn single_value_bucket_has_zero_counter_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = group("g", 1, &["f64"]);
+        write_agg(dir.path(), &g, &[&[row(5_000, &[Some(42.0)])]]);
+        let (_, minute, _) = read_back(&dir.path().join("m.parquet"));
+        assert_eq!(
+            (minute[0].rise, minute[0].falls, minute[0].fall_sum),
+            (Some(0.0), Some(0), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn boundary_pair_counts_in_neither_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        // c1: カウンタ、c2: bit。
+        let g = group("g", 1, &["u16", "bit"]);
+        let rows = [
+            row(58_000, &[Some(10.0), Some(0.0)]),
+            row(59_999, &[Some(20.0), Some(1.0)]),
+            // ちょうど区間の頭は新しい区間に入る。
+            row(60_000, &[Some(5.0), Some(0.0)]),
+            row(61_000, &[Some(8.0), Some(1.0)]),
+        ];
+        write_agg(dir.path(), &g, &[&rows]);
+        let (_, minute, _) = read_back(&dir.path().join("m.parquet"));
+        let get = |bucket: i64, col: &str| {
+            minute
+                .iter()
+                .find(|o| o.bucket == bucket && o.column == col)
+                .unwrap()
+                .clone()
+        };
+        let a = get(0, "c1");
+        assert_eq!((a.count, a.last_value), (2, 20.0));
+        assert_eq!(
+            (a.rise, a.falls, a.fall_sum),
+            (Some(10.0), Some(0), Some(0.0))
+        );
+        let b = get(60_000, "c1");
+        assert_eq!((b.count, b.first_ptime, b.first_value), (2, 60_000, 5.0));
+        // 20 → 5 の組は新しい区間にも前の区間にも数えない。
+        assert_eq!(
+            (b.rise, b.falls, b.fall_sum),
+            (Some(3.0), Some(0), Some(0.0))
+        );
+        // bool: 区間の中の切り替わりだけ（境目の 1 → 0 は数えない）。
+        assert_eq!(get(0, "c2").transitions, Some(1));
+        assert_eq!(get(60_000, "c2").transitions, Some(1));
+        assert_eq!(minute, reference(&g, &rows, MINUTE_MS));
+    }
+
+    #[test]
+    fn counter_columns_are_null_for_bool_and_bool_columns_for_numeric() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = group("g", 1, &["f64", "bit", "bool"]);
+        let rows = [
+            row(1_000, &[Some(1.0), Some(0.0), Some(1.0)]),
+            row(2_000, &[Some(2.0), Some(1.0), Some(0.0)]),
+        ];
+        write_agg(dir.path(), &g, &[&rows]);
+        let (_, minute, _) = read_back(&dir.path().join("m.parquet"));
+        for o in &minute {
+            if o.column == "c1" {
+                assert!(o.ones.is_none() && o.transitions.is_none());
+                assert!(o.rise.is_some() && o.falls.is_some() && o.fall_sum.is_some());
+            } else {
+                assert!(o.ones.is_some() && o.transitions.is_some());
+                assert!(o.rise.is_none() && o.falls.is_none() && o.fall_sum.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_difference_fails_without_leaving_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = group("g", 1, &["f64"]);
+        // 1e308 → -1e308 の落ち幅は 2e308 であふれる（和は 0 で有限、min・max も有限）。
+        for rows in [
+            [row(0, &[Some(1e308)]), row(1_000, &[Some(-1e308)])],
+            // 逆向きの増え幅のあふれ。
+            [row(0, &[Some(-1e308)]), row(1_000, &[Some(1e308)])],
+        ] {
+            let (m, h) = (dir.path().join("m"), dir.path().join("h"));
+            let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+            writer.write_rows(&rows).unwrap();
+            assert!(matches!(
+                writer.finish(),
+                Err(RawParquetError::NonFiniteAggregate { .. })
+            ));
+            assert!(!m.exists() && !h.exists());
+        }
     }
 
     #[test]
