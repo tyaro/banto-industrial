@@ -15,6 +15,9 @@
 //! 3. [`WrittenArtifact::group_span`]・[`WrittenArtifact::entry`] で印の `groups`・`files` を
 //!    組み、[`crate::publish::publish_generation`] で公開する。
 //!
+//! ふつうは生の値と集計（[`crate::aggregate`]）を [`crate::GroupWriter`] でまとめて書く（一時の
+//! 名前も決める）。印に載るグループは生の値・1 分・1 時間の 3 つのファイルを持つ。
+//!
 //! 行の無いグループは印に載せず成果物も作らない（[`crate::manifest`]）。行を 1 つも書かずに
 //! `finish` すると [`RawParquetError::Empty`] で断り、一時のファイルを消す。途中で失敗して
 //! 残った一時のファイルは、やり直しの `create` が上書きする。
@@ -272,6 +275,9 @@ pub enum RawParquetError {
     /// 前の書き出しで失敗したので、この書き手は使えない（作り直す）。
     #[error("前の書き出しで失敗したので、作り直す必要があります")]
     Failed,
+    /// 集計の値が有限でない（無限大の入力、または和のあふれ）。書き出しは失敗し、元は残す。
+    #[error("集計の和が有限でない（あふれ・無限大の値）: 列 {column}、区間 {bucket_ms}")]
+    NonFiniteAggregate { column: String, bucket_ms: i64 },
     /// グループ・元・メタデータが約束に合わない。
     #[error("{0}")]
     Invalid(String),
@@ -316,8 +322,8 @@ pub fn file_column_names(columns: &[RawColumn]) -> Vec<String> {
         .collect()
 }
 
-/// 書きながら大きさと SHA-256 を数える。
-struct HashingFile {
+/// 書きながら大きさと SHA-256 を数える（生の値と集計で共有する）。
+pub(crate) struct HashingFile {
     file: File,
     hasher: Sha256,
     size: u64,
@@ -336,6 +342,58 @@ impl Write for HashingFile {
     }
 }
 
+/// `path` を作り直して、zstd・行グループの上限・key-value のメタデータ 1 つを付けた書き手を
+/// 開く（生の値と集計で共有する）。
+pub(crate) fn create_parquet(
+    path: &Path,
+    schema: SchemaRef,
+    metadata_key: &str,
+    metadata_json: String,
+) -> Result<ArrowWriter<HashingFile>, RawParquetError> {
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(ZSTD_LEVEL)?))
+        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
+        .set_key_value_metadata(Some(vec![KeyValue::new(
+            metadata_key.to_string(),
+            metadata_json,
+        )]))
+        .build();
+    let file = File::create(path).map_err(|source| RawParquetError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let sink = HashingFile {
+        file,
+        hasher: Sha256::new(),
+        size: 0,
+    };
+    Ok(ArrowWriter::try_new(sink, schema, Some(props))?)
+}
+
+/// 閉じて、ディスクへ確定（`sync_all`）し、（大きさ, SHA-256 の 16 進）を返す。失敗したら
+/// `path` を（できれば）消す。
+pub(crate) fn finish_parquet(
+    writer: ArrowWriter<HashingFile>,
+    path: &Path,
+) -> Result<(u64, String), RawParquetError> {
+    let mut sink = match writer.into_inner() {
+        Ok(sink) => sink,
+        Err(error) => {
+            let _ = fs::remove_file(path);
+            return Err(error.into());
+        }
+    };
+    if let Err(source) = sink.flush().and_then(|()| sink.file.sync_all()) {
+        drop(sink);
+        let _ = fs::remove_file(path);
+        return Err(RawParquetError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok((sink.size, hex::encode(sink.hasher.finalize())))
+}
+
 /// 書き終えた成果物 1 つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenArtifact {
@@ -343,11 +401,13 @@ pub struct WrittenArtifact {
     pub size: u64,
     /// ファイルのバイト列の SHA-256（小文字の 16 進）。
     pub hash: String,
-    /// 書いた行の数。
+    /// 成果物の種類。
+    pub kind: ArtifactKind,
+    /// 書いた行の数（集計では集計の行の数。0 もありうる: [`crate::aggregate`]）。
     pub rows: u64,
-    /// 最初の行の `ptime`。
+    /// 元の最初の行の `ptime`（集計でも生の値の行の範囲）。
     pub ptime_min_ms: i64,
-    /// 最後の行の `ptime`（含む）。
+    /// 元の最後の行の `ptime`（含む）。
     pub ptime_max_ms: i64,
 }
 
@@ -362,19 +422,14 @@ impl WrittenArtifact {
         }
     }
 
-    /// 印の `files` の 1 つ（最終の名前）。
+    /// 印の `files` の 1 つ（最終の名前。種類は [`WrittenArtifact::kind`]）。
     pub fn entry(&self, source: &SourceRef, generation: u32, group: &RawGroup) -> ArtifactEntry {
         ArtifactEntry {
-            path: naming::artifact_file_name(
-                source,
-                generation,
-                ArtifactKind::Raw,
-                group.table_index,
-            ),
+            path: naming::artifact_file_name(source, generation, self.kind, group.table_index),
             size: self.size,
             hash: self.hash.clone(),
             group_key: group.key.clone(),
-            kind: ArtifactKind::Raw,
+            kind: self.kind,
         }
     }
 }
@@ -422,24 +477,7 @@ impl RawParquetWriter {
                 .map(|column| Field::new(&column.name, DataType::Float64, true)),
         );
         let schema: SchemaRef = Arc::new(Schema::new(fields));
-        let props = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::try_new(ZSTD_LEVEL)?))
-            .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
-            .set_key_value_metadata(Some(vec![KeyValue::new(
-                RAW_METADATA_KEY.to_string(),
-                metadata.to_json()?,
-            )]))
-            .build();
-        let file = File::create(path).map_err(|source| RawParquetError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let sink = HashingFile {
-            file,
-            hasher: Sha256::new(),
-            size: 0,
-        };
-        let writer = ArrowWriter::try_new(sink, schema.clone(), Some(props))?;
+        let writer = create_parquet(path, schema.clone(), RAW_METADATA_KEY, metadata.to_json()?)?;
         let width = group.columns.len();
         Ok(Self {
             path: path.to_path_buf(),
@@ -551,25 +589,11 @@ impl RawParquetWriter {
             return discard(self, error);
         }
         let rows = self.rows;
-        let mut sink = match self.writer.into_inner() {
-            Ok(sink) => sink,
-            Err(error) => {
-                let _ = fs::remove_file(&path);
-                return Err(error.into());
-            }
-        };
-        let io_error = |source| RawParquetError::Io {
-            path: path.clone(),
-            source,
-        };
-        if let Err(source) = sink.flush().and_then(|()| sink.file.sync_all()) {
-            drop(sink);
-            let _ = fs::remove_file(&path);
-            return Err(io_error(source));
-        }
+        let (size, hash) = finish_parquet(self.writer, &path)?;
         Ok(WrittenArtifact {
-            size: sink.size,
-            hash: hex::encode(sink.hasher.finalize()),
+            size,
+            hash,
+            kind: ArtifactKind::Raw,
             rows,
             ptime_min_ms,
             ptime_max_ms,
@@ -747,9 +771,6 @@ impl ContentHasher {
 mod tests {
     use super::*;
     use crate::manifest::testing::source;
-    use crate::manifest::{Manifest, MANIFEST_FORMAT_VERSION};
-    use crate::publish::{ensure_archive_dir, publish_generation};
-    use crate::verify::{CheckedManifest, DirProbe};
     use arrow_array::{Array, Float64Array};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -1227,54 +1248,5 @@ mod tests {
         // 次のグループでは時刻がまた最初から。
         hasher.begin_group(&group_of("b", 3, 1)).unwrap();
         hasher.add_rows(&[row(1, &[None])]).unwrap();
-    }
-
-    #[test]
-    fn writes_publishes_and_checks_a_generation() {
-        let root = tempfile::tempdir().unwrap();
-        let source = src();
-        let generation = 1;
-        let dir = ensure_archive_dir(root.path(), &source).unwrap();
-        let groups = [
-            group("fast", 1, &["温度", "圧力"]),
-            group("slow", 2, &["流量"]),
-        ];
-        let mut spans = Vec::new();
-        let mut files = Vec::new();
-        for (i, g) in groups.iter().enumerate() {
-            let final_name =
-                naming::artifact_file_name(&source, generation, ArtifactKind::Raw, g.table_index);
-            let temp = dir.join(naming::temp_file_name(&final_name));
-            let mut writer = RawParquetWriter::create(&temp, &source, g).unwrap();
-            let width = g.columns.len();
-            writer
-                .write_rows(&[
-                    row(100 + i as i64, &vec![Some(1.0); width]),
-                    row(200, &vec![None; width]),
-                ])
-                .unwrap();
-            let written = writer.finish().unwrap();
-            spans.push(written.group_span(g));
-            files.push(written.entry(&source, generation, g));
-        }
-        let manifest = Manifest {
-            format_version: MANIFEST_FORMAT_VERSION,
-            source: source.clone(),
-            source_version: SourceVersion::DataVersion(7),
-            generation,
-            groups: spans,
-            files,
-            written_at_ms: 2_000,
-        };
-        publish_generation(&dir, &manifest).unwrap();
-        let hasher = FileSha256::new(&dir);
-        let checked =
-            CheckedManifest::check(manifest.clone(), &DirProbe::new(&dir), Some(&hasher)).unwrap();
-        assert!(checked.is_complete());
-        assert_eq!(checked.manifest().group("fast").unwrap().ptime_min_ms, 100);
-        assert_eq!(checked.manifest().group("slow").unwrap().ptime_min_ms, 101);
-        // 公開した名前のファイルが読める。
-        let (_, _, meta) = read_back(&dir.join(&manifest.files[1].path));
-        assert_eq!(meta.group.key, "slow");
     }
 }
