@@ -90,6 +90,8 @@ pub mod tag_address;
 // #532: 記録計の側のタグごとのしきい値（タグ定義の外の設定）。検証・保存は
 // REST と Tauri の両方が同じサービスを使い、収集の開始がここから判定値を読む。
 pub mod tag_thresholds;
+// #1306 段 2b ②: 積算の設定（率・リングカウンタ）。集計の読み出しだけが使う。
+pub mod tag_integration;
 #[cfg(test)]
 pub(crate) mod test_support;
 

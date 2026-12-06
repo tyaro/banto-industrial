@@ -1408,6 +1408,7 @@ impl DisplayGroupService {
         // #532: 記録計の側のしきい値の行も同じトランザクションで消す（FK は
         // 張っていない - `0102_recorder_tag_settings.sql` の注記）。
         crate::tag_thresholds::delete_for_tag_on(&mut tx, tag_id).await?;
+        crate::tag_integration::delete_for_tag_on(&mut tx, tag_id).await?;
         tx.commit().await.map_err(storage)?;
         Ok(())
     }

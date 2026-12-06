@@ -54,6 +54,7 @@
 //! | DELETE | `/api/tags/{id}` | -                        | 204 (editor+)           |
 //! | GET    | `/api/config-exclusions` | -                | `ExclusionView[]` (viewer+, #414 段階2) |
 //! | *      | `/api/display-groups[/order\|/{id}]` | `DisplayGroupPayload` | 表示グループ（viewer+ 読み取り / editor+ 書き込み、#393。表は `rest::display_groups` の doc） |
+//! | *      | `/api/tag-integration[/{tagId}]` | `TagIntegrationPayload` | 記録計の側の積算の設定（viewer+ 読み取り / editor+ 書き込み、#1306。表は `rest::tag_integration` の doc） |
 //! | *      | `/api/tag-thresholds[/{tagId}]` | `TagThresholdsPayload` | 記録計の側のしきい値（viewer+ 読み取り / editor+ 書き込み、#532。表は `rest::tag_thresholds` の doc） |
 //! | GET    | `/api/collect`   | -                        | `CollectorStateView` (viewer+, #383 段階2b/R1-C) |
 //! | POST   | `/api/collect/start\|stop\|restart` | -     | `CollectOutcome` (editor+) |
@@ -268,7 +269,9 @@ use crate::display_groups::DisplayGroupService;
 mod display_groups;
 // #532: 記録計の側のタグごとのしきい値。ルーターは子モジュール
 // （`rest/tag_thresholds.rs`）に置く。
+use crate::tag_integration::TagIntegrationService;
 use crate::tag_thresholds::TagThresholdService;
+mod tag_integration;
 mod tag_thresholds;
 // #1207・#1231 PR 8a: 自由トレンド。ルーターは子モジュール（`rest/free_trends.rs`）に置き、
 // 権限の表のテストは `rest/free_trends_tests.rs`。
@@ -1935,6 +1938,12 @@ fn api_key_routes(
         // `DisplayGroupService::pool` の doc）。
         .merge(tag_thresholds::tag_thresholds_router(
             TagThresholdService::new(display_groups.pool().clone()),
+            audit.clone(),
+            auth.clone(),
+        ))
+        // #1306 段 2b ②: 積算の設定も同じ pool。
+        .merge(tag_integration::tag_integration_router(
+            TagIntegrationService::new(display_groups.pool().clone()),
             audit.clone(),
             auth.clone(),
         ))

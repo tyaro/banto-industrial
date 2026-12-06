@@ -38,6 +38,8 @@ GET /api/plc-connections
 GET /api/plc-connections/{id}
 GET /api/settings/auth
 GET /api/settings/server
+GET /api/tag-integration
+GET /api/tag-integration/{tag_id}
 GET /api/tag-thresholds
 GET /api/tag-thresholds/{tag_id}
 GET /api/tags
@@ -73,6 +75,7 @@ PUT /api/free-trends/{id}
 PUT /api/plc-connections/{id}
 PUT /api/settings/auth
 PUT /api/settings/server
+PUT /api/tag-integration/{tag_id}
 PUT /api/tag-thresholds/{tag_id}
 PUT /api/tags/{id}
 PUT /api/ui-settings/{key}

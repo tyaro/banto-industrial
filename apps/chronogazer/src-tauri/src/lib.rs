@@ -130,6 +130,10 @@ use chronogazer_core::settings::{
     lan_autostart_allowed, AuditSettings, AuthSettings, ServerSettings, SettingsService,
 };
 use chronogazer_core::tag_address::update_tag_checked;
+use chronogazer_core::tag_integration::{
+    audit_detail as tag_integration_audit_detail, TagIntegration, TagIntegrationPayload,
+    TagIntegrationService, AUDIT_RESOURCE as TAG_INTEGRATION_RESOURCE,
+};
 use chronogazer_core::tag_thresholds::{
     audit_detail as tag_thresholds_audit_detail, TagThresholdService, TagThresholds,
     TagThresholdsPayload, AUDIT_RESOURCE as TAG_THRESHOLDS_RESOURCE,
@@ -2700,7 +2704,8 @@ async fn tags_update_body(state: &AppState, id: i64, input: TagPayload) -> Resul
     // #532: しきい値は記録計の側の設定。値付きで送られたら断る（REST と同じ）。
     input.reject_thresholds()?;
     input.reject_string_type()?;
-    let updated = update_tag_checked(&state.services.tags, id, input.into()).await?;
+    let updated =
+        update_tag_checked(&state.services.pool, &state.services.tags, id, input.into()).await?;
     state
         .services
         .audit
@@ -3135,6 +3140,68 @@ async fn tag_thresholds_update_body(
     )
     .await;
     Ok(updated.thresholds)
+}
+
+// --- #1306 段 2b ②: 記録計の側のタグごとの積算の設定 -----------------------------
+
+/// 積算の設定のサービス（`tag_thresholds_service` と同じく `AppState` の pool から都度組む）。
+fn tag_integration_service(state: &AppState) -> TagIntegrationService {
+    TagIntegrationService::new(state.services.pool.clone())
+}
+
+/// `viewer`+: 設定のあるタグの積算の設定の一覧（タグ ID 順）。
+#[tauri::command]
+async fn tag_integration_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<TagIntegration>, BantoError> {
+    tag_integration_list_body(&state).await
+}
+
+async fn tag_integration_list_body(state: &AppState) -> Result<Vec<TagIntegration>, BantoError> {
+    require_role(state, Role::Viewer, TAG_INTEGRATION_RESOURCE).await?;
+    tag_integration_service(state).list().await
+}
+
+/// `viewer`+: 1 つのタグの積算の設定（設定が無ければ版 0 の `none`）。
+#[tauri::command]
+async fn tag_integration_get(
+    state: State<'_, AppState>,
+    tag_id: i64,
+) -> Result<TagIntegration, BantoError> {
+    require_role(&state, Role::Viewer, TAG_INTEGRATION_RESOURCE).await?;
+    tag_integration_service(&state).get(tag_id).await
+}
+
+/// `editor`+: 積算の設定の保存（全項目置換）。版の食い違いは REST の `409` と同じ本文の
+/// 検証エラー（`field_errors` の `expectedRevision`）。
+#[tauri::command]
+async fn tag_integration_update(
+    state: State<'_, AppState>,
+    tag_id: i64,
+    input: TagIntegrationPayload,
+) -> Result<TagIntegration, BantoError> {
+    tag_integration_update_body(&state, tag_id, input).await
+}
+
+async fn tag_integration_update_body(
+    state: &AppState,
+    tag_id: i64,
+    input: TagIntegrationPayload,
+) -> Result<TagIntegration, BantoError> {
+    let actor = require_role(state, Role::Editor, TAG_INTEGRATION_RESOURCE).await?;
+    let updated = tag_integration_service(state)
+        .update(tag_id, &input)
+        .await?;
+    record_ok(
+        &state.services.audit,
+        &desktop_audit_actor(&actor, state.services.builtin_admin_id),
+        "update",
+        TAG_INTEGRATION_RESOURCE,
+        Some(&tag_id.to_string()),
+        Some(tag_integration_audit_detail(&updated)),
+    )
+    .await;
+    Ok(updated.integration)
 }
 
 /// Body of [`audit_log_list`], split out so the `asOfId`-gated prune
@@ -5030,6 +5097,9 @@ pub fn run() {
             tag_thresholds_list,
             tag_thresholds_get,
             tag_thresholds_update,
+            tag_integration_list,
+            tag_integration_get,
+            tag_integration_update,
             config_exclusions_list,
             collect_status,
             collect_start,

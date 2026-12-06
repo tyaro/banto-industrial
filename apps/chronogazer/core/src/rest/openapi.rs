@@ -48,7 +48,7 @@ use super::{
     __path_tags_delete, __path_tags_get, __path_tags_list, __path_tags_update,
     CollectionGroupPayload, PlcConnectionPayload, PlcConnectionResponse, TagPayload,
 };
-use super::{display_groups, free_trends, tag_thresholds};
+use super::{display_groups, free_trends, tag_integration, tag_thresholds};
 use crate::collect::{
     CollectDailyReport, CollectEventList, CollectEventRow, CollectExport, CollectHistory,
     CollectOutcome, CollectorState, CollectorStateView, ConnectionStatusView, ConnectionView,
@@ -61,6 +61,7 @@ use crate::display_groups::{
     Pen, PenPayload, ReorderPayload,
 };
 use crate::free_trends::{FreeTrend, FreeTrendPayload, FreeTrendPenPayload};
+use crate::tag_integration::{TagIntegration, TagIntegrationPayload};
 use crate::tag_thresholds::{TagThresholds, TagThresholdsPayload};
 
 /// `security(("api_key" = []))` が指す HTTP bearer の定義を足し（`components` は
@@ -184,6 +185,9 @@ impl Modify for SecurityAddon {
         free_trends::create,
         free_trends::update,
         free_trends::delete,
+        tag_integration::list,
+        tag_integration::get_one,
+        tag_integration::update,
         tag_thresholds::list,
         tag_thresholds::get_one,
         tag_thresholds::update,
@@ -251,6 +255,8 @@ impl Modify for SecurityAddon {
         FreeTrend,
         FreeTrendPayload,
         FreeTrendPenPayload,
+        TagIntegration,
+        TagIntegrationPayload,
         TagThresholds,
         TagThresholdsPayload,
         banto_tags::Tag,
