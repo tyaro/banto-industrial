@@ -57,9 +57,12 @@
 //! # メモリ
 //!
 //! `write_correction` の口が 1 組の全部の元の行を受けるので、1 組の補正の 1 時間の桶の行を
-//! まとめて持つ。重なりが短ければ数時間分だが、**大きな巻き戻り**（何日分も同じ時間帯を
-//! 書き直した）では組の範囲が長くなり、その分だけ大きくなる。上限は設けていない（③b-2 以降の
-//! 宿題。設計書 §12 の 3）。
+//! まとめて持ち、`write_correction` がさらに複製する。重なりが短ければ数時間分だが、**大きな
+//! 巻き戻り**（何日分も同じ時間帯を書き直した）では組の範囲が長くなる。そこで 1 組の全部の元の
+//! 「読んだ行数 × そのグループの列の数」の合計（値の数）に [`CORRECTION_VALUE_BUDGET`] の予算を
+//! 設け、行の塊ごとに数えて超えたらその組の読み込みを打ち切り、補正を書かず公開もせずに
+//! `Skipped` として次の組へ進む（巡回の失敗にしない。読む側は生の値から集計し直す）。
+//! ストリーミングで書く形は後の段。
 //!
 //! # 入れていないもの
 //!
@@ -192,8 +195,14 @@ fn describe(plan: &CorrectionPlan<'_>) -> String {
     format!("{}（グループ {}）", names.join("・"), plan.group_key)
 }
 
-/// 補正の巡回（モジュール冒頭）。`closed` はこの巡回で締め終わった元、`listed` は巡回で見た
+/// 1 組の補正の読み込みの予算（値の数。組の全部の元の「読んだ行数 × そのグループの列の数」の
+/// 合計）。1 値 8 バイトで約 128 MB、`write_correction` の複製を含めても数百 MB に収まる見込み。
+pub const CORRECTION_VALUE_BUDGET: usize = 16_000_000;
+
+/// 補正の巡回（モジュール冒頭）。`value_budget` は 1 組あたりの読み込みの予算
+/// （[`CORRECTION_VALUE_BUDGET`]。試験は小さな値を渡す）。`closed` はこの巡回で締め終わった元、`listed` は巡回で見た
 /// 全部の tstore のファイル名。
+#[allow(clippy::too_many_arguments)] // 巡回の文脈（置き場・時計・止める合図・予算）を束ねるだけ
 pub(super) async fn correction_pass(
     place: &DataPlace,
     data_root: &Arc<dyn ArchiveDir>,
@@ -201,6 +210,7 @@ pub(super) async fn correction_pass(
     closed: &[ClosedSource],
     listed: &[String],
     stop: &watch::Receiver<bool>,
+    value_budget: usize,
     report: &mut PassReport,
 ) {
     if closed.is_empty() {
@@ -255,7 +265,18 @@ pub(super) async fn correction_pass(
             return;
         }
         let label = describe(&plan);
-        match correct_group(place, data_root, clock, &plan, &members, &known, stop).await {
+        match correct_group(
+            place,
+            data_root,
+            clock,
+            &plan,
+            &members,
+            &known,
+            stop,
+            value_budget,
+        )
+        .await
+        {
             Ok(GroupOutcome::UpToDate) => report.corrections_up_to_date += 1,
             Ok(GroupOutcome::Written { file_name, rewrite }) => {
                 match &rewrite {
@@ -508,6 +529,7 @@ fn rewrite_of(previous: &CorrectionManifest, members: &[Known<'_>]) -> Rewrite {
 }
 
 /// 1 組を扱う（モジュール冒頭の「組ごとの扱い」）。
+#[allow(clippy::too_many_arguments)] // 巡回の文脈（置き場・時計・止める合図・予算）を束ねるだけ
 async fn correct_group(
     place: &DataPlace,
     data_root: &Arc<dyn ArchiveDir>,
@@ -516,6 +538,7 @@ async fn correct_group(
     members: &[Known<'_>],
     known: &[Known<'_>],
     stop: &watch::Receiver<bool>,
+    value_budget: usize,
 ) -> Result<GroupOutcome, String> {
     let key = plan.group_key;
     let name_source = plan.name_source();
@@ -596,6 +619,7 @@ async fn correct_group(
     let hours = plan.covered(HOUR_MS);
     let mut inputs: Vec<(SourceRef, SourceVersion, RawGroup, GroupSpan, Vec<RawRow>)> =
         Vec::with_capacity(members.len());
+    let mut values_left = value_budget;
     for member in members {
         let closed = member.closed.expect("tstore の無い元は上で除いた");
         let span = closed
@@ -603,12 +627,17 @@ async fn correct_group(
             .group(key)
             .expect("組の元はそのグループの範囲を持つ")
             .clone();
-        match read_member(place, closed, key, &hours, stop).await? {
+        match read_member(place, closed, key, &hours, stop, &mut values_left).await? {
             Read::Rows(group, version, rows) => {
                 inputs.push((closed.manifest.source.clone(), version, group, span, rows));
             }
             Read::Changed(reason) => return Ok(GroupOutcome::Skipped(reason)),
             Read::Stopped => return Ok(GroupOutcome::Stopped),
+            Read::OverBudget => {
+                return Ok(GroupOutcome::Skipped(format!(
+                    "組の補正の読み込みが値の数の予算 {value_budget} を超えました（大きな時計の巻き戻りのしるし）。補正の集計は作りません（読む側は生の値から集計し直します）"
+                )));
+            }
         }
     }
     let table_index = inputs
@@ -694,6 +723,8 @@ enum Read {
     /// 締めた後に元が変わった（理由）。次の巡回で締め直してから作る。
     Changed(String),
     Stopped,
+    /// 組の値の数が予算を超えた（読み込みを打ち切った）。
+    OverBudget,
 }
 
 /// 元 `closed` を開き直し、1 つのスナップショットで版を確かめて `key` のグループの `hours` の行を読む。
@@ -703,11 +734,12 @@ async fn read_member(
     key: &str,
     hours: &[(i64, i64)],
     stop: &watch::Receiver<bool>,
+    values_left: &mut usize,
 ) -> Result<Read, String> {
     let reader = TsReader::open_in(place, &closed.name)
         .await
         .map_err(|err| err.to_string())?;
-    let result = read_open_member(&reader, closed, key, hours, stop).await;
+    let result = read_open_member(&reader, closed, key, hours, stop, values_left).await;
     reader.close().await;
     result
 }
@@ -718,6 +750,7 @@ async fn read_open_member(
     key: &str,
     hours: &[(i64, i64)],
     stop: &watch::Receiver<bool>,
+    values_left: &mut usize,
 ) -> Result<Read, String> {
     let changed = || {
         Read::Changed(format!(
@@ -741,30 +774,43 @@ async fn read_open_member(
         let _ = snapshot.finish().await;
         return Ok(changed());
     }
-    let read = read_bucket_rows(&mut snapshot, key, hours, stop).await;
+    let columns = group.columns.len().max(1);
+    let read = read_bucket_rows(&mut snapshot, key, hours, stop, columns, values_left).await;
     let finished = snapshot.finish().await;
-    let Some(rows) = read? else {
-        return Ok(Read::Stopped);
+    let rows = match read? {
+        BucketRead::Rows(rows) => rows,
+        BucketRead::Stopped => return Ok(Read::Stopped),
+        BucketRead::OverBudget => return Ok(Read::OverBudget),
     };
     finished.map_err(|err| err.to_string())?;
     let version = version.expect("上で確かめた");
     Ok(Read::Rows(group, version, rows))
 }
 
-/// `hours`（昇順の半開区間）に入る `key` の行を読む。止める合図でやめたら `None`。
+/// [`read_bucket_rows`] の結果。
+enum BucketRead {
+    Rows(Vec<RawRow>),
+    Stopped,
+    OverBudget,
+}
+
+/// `hours`（昇順の半開区間）に入る `key` の行を読む。止める合図でやめたら `Stopped`。行の塊ごとに
+/// 「行数 × `columns`」を `values_left` から引き、足りなくなったら `OverBudget` で打ち切る。
 async fn read_bucket_rows(
     snapshot: &mut TsSnapshot<'_>,
     key: &str,
     hours: &[(i64, i64)],
     stop: &watch::Receiver<bool>,
-) -> Result<Option<Vec<RawRow>>, String> {
+    columns: usize,
+    values_left: &mut usize,
+) -> Result<BucketRead, String> {
     let mut out = Vec::new();
     for &(start, end) in hours {
         // `after_ptime` は含まないので、桶の始まりの直前から。
         let mut after = start.checked_sub(1);
         loop {
             if stop_requested(stop) {
-                return Ok(None);
+                return Ok(BucketRead::Stopped);
             }
             let rows = snapshot
                 .next_rows(key, after, ROWS_PER_CHUNK)
@@ -775,13 +821,18 @@ async fn read_bucket_rows(
             let before = rows.len();
             let kept: Vec<_> = rows.into_iter().take_while(|r| r.ptime_ms < end).collect();
             let past_end = kept.len() < before;
+            let cost = kept.len().saturating_mul(columns);
+            if cost > *values_left {
+                return Ok(BucketRead::OverBudget);
+            }
+            *values_left -= cost;
             out.extend(to_raw_rows(kept));
             if done || past_end {
                 break;
             }
         }
     }
-    Ok(Some(out))
+    Ok(BucketRead::Rows(out))
 }
 
 #[cfg(test)]

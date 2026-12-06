@@ -5,9 +5,9 @@ use super::super::tests::{
     config, month_dir, place, places, stop_rx, valid_for, DAY1_MS, DAY_MS, HOUR_MS,
     NEXT_MIDNIGHT_MS, OFFSET_MS,
 };
-use super::super::{close_pass, PassReport};
+use super::super::{archive_root, close_pass, close_pass_with_budget, PassReport};
 use super::*;
-use banto_tarchive::{ArtifactKind, PathDir};
+use banto_tarchive::{read_agg_pieces, ArtifactKind, PathDir};
 use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
 use std::path::Path;
 
@@ -146,6 +146,26 @@ async fn overlapping_files_get_a_correction_once_and_a_second_pass_keeps_generat
     assert_marker_matches(data.path(), &marker, &[FILE_1, FILE_2]).await;
     // 名前の元は後から書かれた B。
     assert!(names[0].starts_with("20260712-002."), "{names:?}");
+    // 公開した 1 分・1 時間の集計を読み戻す。重なる 5〜9 秒は後から書かれた B の値（105〜109）が
+    // 勝つので、A の 0〜4（合計 10）と B の 105〜114（合計 1095）の 15 点、合計 1105。
+    let first_hour = DAY1_MS.div_euclid(HOUR_MS) * HOUR_MS;
+    for file in &marker.files {
+        let archive = PathDir::file(&month_dir(data.path()).join(&file.path)).expect("ファイル");
+        let read = read_agg_pieces(&archive, "t1", first_hour, first_hour + HOUR_MS * 2)
+            .expect("補正の集計を読める");
+        assert_eq!(
+            read.pieces.iter().map(|p| p.count).sum::<u64>(),
+            15,
+            "{:?}",
+            file.kind
+        );
+        assert_eq!(
+            read.pieces.iter().map(|p| p.sum).sum::<f64>(),
+            1105.0,
+            "{:?}",
+            file.kind
+        );
+    }
 
     clock.advance_ms(DAY_MS);
     let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
@@ -330,4 +350,90 @@ async fn every_place_writes_the_same_correction() {
         assert_eq!(report.corrections_up_to_date, 1, "{label}: {report:?}");
         assert_eq!(correction_names(&data).len(), 1, "{label}");
     }
+}
+
+/// g1 と g2 の両方に行を書く。g1 は `g1_seconds`（値 `base + 秒`）、g2 は `g2_seconds`。
+async fn write_both(
+    dir: &Path,
+    config: StoreConfig,
+    clock_ms: i64,
+    g1_seconds: &[i64],
+    g2_seconds: &[i64],
+    base: f64,
+) {
+    let g2_columns = config.groups[1].tags.len();
+    let clock = Arc::new(ManualClock::new(clock_ms, OFFSET_MS));
+    let writer = TsWriter::open(dir, config, clock).await.expect("open");
+    for &s in g1_seconds {
+        writer
+            .append(
+                "g1",
+                DAY1_MS + s * 1000,
+                &[Some(base + s as f64), Some((s % 2) as f64)],
+            )
+            .await
+            .expect("append");
+    }
+    for &s in g2_seconds {
+        writer
+            .append(
+                "g2",
+                DAY1_MS + s * 1000,
+                &vec![Some(base + s as f64); g2_columns],
+            )
+            .await
+            .expect("append");
+    }
+    writer.close().await.expect("close");
+}
+
+/// 1 組の読み込みが値の数の予算を超えたら、その組だけ補正を作らず（失敗にもしない）、
+/// 別の小さい組は同じ巡回で作る。
+#[tokio::test]
+async fn a_group_over_the_value_budget_is_skipped_and_the_next_group_is_still_corrected() {
+    let data = tempfile::tempdir().unwrap();
+    // g1: A 10 行 + B 10 行（各 2 列）= 40 値。g2: A 3 行（1 列）+ B 3 行（2 列）= 9 値。
+    write_both(
+        data.path(),
+        variant(0),
+        DAY1_MS,
+        &(0..10).collect::<Vec<_>>(),
+        &[0, 1, 2],
+        0.0,
+    )
+    .await;
+    write_both(
+        data.path(),
+        variant(1),
+        DAY1_MS + HOUR_MS,
+        &(5..15).collect::<Vec<_>>(),
+        &[2, 3, 4],
+        100.0,
+    )
+    .await;
+    let (_tx, stop) = stop_rx();
+    let report = close_pass_with_budget(
+        &place(data.path()),
+        archive_root(&place(data.path())),
+        &closing_clock(),
+        &[],
+        &stop,
+        None,
+        30,
+    )
+    .await;
+    assert_no_failure(&report);
+    assert_eq!(report.exported.len(), 2, "{report:?}");
+    assert_eq!(report.corrections.len(), 1, "{report:?}");
+    assert_eq!(report.corrections_skipped.len(), 1, "{report:?}");
+    let (label, reason) = &report.corrections_skipped[0];
+    assert!(label.contains("g1"), "{label}");
+    assert!(
+        reason.contains("予算") && reason.contains("生の値"),
+        "{reason}"
+    );
+    let names = correction_names(data.path());
+    assert_eq!(names, report.corrections);
+    let marker = read_marker(data.path(), &names[0]);
+    assert_eq!(marker.group_key, "g2");
 }

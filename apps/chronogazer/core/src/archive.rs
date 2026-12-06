@@ -221,6 +221,29 @@ async fn close_pass_in(
     stop: &watch::Receiver<bool>,
     only: Option<&[LocalDate]>,
 ) -> PassReport {
+    close_pass_with_budget(
+        place,
+        data_root,
+        clock,
+        pinned,
+        stop,
+        only,
+        correct::CORRECTION_VALUE_BUDGET,
+    )
+    .await
+}
+
+/// [`close_pass_in`] の、補正の 1 組の読み込みの予算 `correction_budget`（値の数）を差し込める版
+/// （本番は [`correct::CORRECTION_VALUE_BUDGET`]。試験が小さな値を渡す）。
+async fn close_pass_with_budget(
+    place: &DataPlace,
+    data_root: Arc<dyn ArchiveDir>,
+    clock: &dyn Clock,
+    pinned: &[LocalDate],
+    stop: &watch::Receiver<bool>,
+    only: Option<&[LocalDate]>,
+    correction_budget: usize,
+) -> PassReport {
     let mut report = PassReport::default();
     let cutoff = closing_cutoff(clock);
     let place_name = place.path().display().to_string();
@@ -305,6 +328,7 @@ async fn close_pass_in(
             &closed,
             &listed,
             stop,
+            correction_budget,
             &mut report,
         )
         .await;
