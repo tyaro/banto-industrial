@@ -163,7 +163,7 @@ mod nsis_template;
 use nsis_template::{patch_template, TemplatePatch, VENDORED_TEMPLATE};
 
 /// インストーラの識別子。**シェルの `tauri.conf.json` の `identifier`
-/// （`dev.tyaro.chronogazer`）とは意図的に変えてある**（2026-10-31 オーナー決定 O-8）。
+/// （`com.bantoworks.chronogazer`）とは意図的に変えてある**（2026-10-31 オーナー決定 O-8）。
 ///
 /// tauri-bundler 2.9.4 の NSIS テンプレート（`installer.nsi` の Section Uninstall、
 /// 「Delete app data if the checkbox is selected」）は、アンインストーラの「アプリの
@@ -171,14 +171,13 @@ use nsis_template::{patch_template, TemplatePatch, VENDORED_TEMPLATE};
 /// `RmDir /r "$APPDATA\${BUNDLEID}"` と `RmDir /r "$LOCALAPPDATA\${BUNDLEID}"` を
 /// 行う（ソース確認済み。ほかに `BUNDLEID` を使うのは URL スキームの登録と
 /// ジャンプリストの AppID だけで、どちらもこのインストーラでは使わない）。
-/// 識別子を `dev.tyaro.chronogazer` にすると、以前の版のデスクトップ版が
-/// `%APPDATA%\dev.tyaro.chronogazer\` に残している旧い DB（`chronogazer.sqlite3`、
-/// `chronogazer_core::paths::LEGACY_DESKTOP_DIR_NAME`）がそのチェック 1 つで消える。
-/// 今の版のデータは `%ProgramData%\ChronoGazer\` にあり、そもそも `%APPDATA%` は
-/// 読まない・移さないので、識別子を別にして旧い置き場に触らないようにする。
-/// Hub も同じ形（シェルの `dev.tyaro.banto-hub-shell` に対してインストーラは
-/// `dev.tyaro.banto-hub`）。
-const BUNDLE_IDENTIFIER: &str = "dev.tyaro.chronogazer-setup";
+/// O-8 の当時はシェルの識別子が以前の版のデスクトップ版と同じ `dev.tyaro.chronogazer`
+/// で、同じにすると `%APPDATA%\dev.tyaro.chronogazer\` の旧い DB
+/// （`chronogazer_core::paths::LEGACY_DESKTOP_DIR_NAME`）がそのチェック 1 つで消えた。
+/// 2026-12-06 に識別子を `com.bantoworks.*` へ変えたので今はその衝突は無いが、
+/// 旧い置き場に触らない形と Hub とそろえた形（シェルの `com.bantoworks.banto-hub-shell`
+/// に対してインストーラは `com.bantoworks.banto-hub`）を保つため、別のままにしている。
+const BUNDLE_IDENTIFIER: &str = "com.bantoworks.chronogazer-setup";
 /// `tauri.conf.json` の `productName` と同じ。NSIS テンプレートの
 /// アンインストールのレジストリキー（`...\Uninstall\ChronoGazer`）・既定の
 /// `$INSTDIR`（`C:\Program Files\ChronoGazer`、`chronogazer-elev` が前提にする
@@ -629,7 +628,8 @@ mod tests {
 
     /// O-8: 識別子はシェルの `tauri.conf.json` の `identifier` と違っていなければ
     /// ならない（同じだと、アンインストーラの「アプリのデータを削除する」が
-    /// `%APPDATA%\dev.tyaro.chronogazer` の旧い DB を消す）。
+    /// シェルの `%APPDATA%`・`%LOCALAPPDATA%` のフォルダを消す）。以前の版の旧い置き場
+    /// （`LEGACY_DESKTOP_DIR_NAME`）とも違うこと。
     #[test]
     fn bundle_identifier_differs_from_the_shell_identifier() {
         let conf = std::fs::read_to_string(
@@ -640,9 +640,12 @@ mod tests {
         )
         .expect("tauri.conf.json");
         assert!(
-            conf.contains("\"identifier\": \"dev.tyaro.chronogazer\""),
+            conf.contains("\"identifier\": \"com.bantoworks.chronogazer\""),
             "シェルの identifier が変わった - この試験と BUNDLE_IDENTIFIER の説明を見直す"
         );
+        assert_ne!(BUNDLE_IDENTIFIER, "com.bantoworks.chronogazer");
+        // 以前の版の旧い置き場（`chronogazer_core::paths::LEGACY_DESKTOP_DIR_NAME`。
+        // このクレートは core に依存しないので値を直接書く）。
         assert_ne!(BUNDLE_IDENTIFIER, "dev.tyaro.chronogazer");
     }
 

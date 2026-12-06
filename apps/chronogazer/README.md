@@ -55,9 +55,9 @@ Git Bash: `CHRONOGAZER_ROOT=/d/scratch/cg-dev pnpm --filter chronogazer tauri de
 - 同じルートを `chronogazer-server`（コンソール・サービス）が使っていると、デスクトップ版は起動せず
   「この PC で ChronoGazer のサービス（またはコンソール版）が同じデータを使っています」の窓を出す。
 - 利用者ごとに残るもの: 自動ログインのパスワード（OS キーリング）、画面の状態（WebView のデータ、
-  `%LOCALAPPDATA%\dev.tyaro.chronogazer\`）、トレイの初回の通知の既読の印
-  （`%APPDATA%\dev.tyaro.chronogazer\tray-hint-shown`）、旧データの案内の既読の印
-  （`%LOCALAPPDATA%\dev.tyaro.chronogazer\legacy-data-notice-shown`）。
+  `%LOCALAPPDATA%\com.bantoworks.chronogazer\`）、トレイの初回の通知の既読の印
+  （`%APPDATA%\com.bantoworks.chronogazer\tray-hint-shown`）、旧データの案内の既読の印
+  （`%LOCALAPPDATA%\com.bantoworks.chronogazer\legacy-data-notice-shown`）。
 - **以前の版のデータ**（`%APPDATA%\dev.tyaro.chronogazer\` の DB・時系列データ・バックアップ）は
   **使われない**。読まない・移さない・消さない。旧 DB が残っていれば、起動に成功した後に 1 回だけ
   （利用者ごと）「使われません。要らなければ手で削除してください」と案内する。アカウント・接続・タグ・
@@ -288,8 +288,9 @@ Hub と同じリリースに載せるときは、一覧を `SHA256SUMS-chronogaz
   どちらかで壊れてはいない。もう一度インストーラを実行して揃える）。
 - **アンインストール**: 同じ手順でシェルを終え、サービスを止め、3 つの exe が使用中でない（書込みで開ける）ことを確かめてから、ファイルを消す前に登録を解除する（使用中なら、または解除に失敗したら、サービスを再開してアンインストールを中止し、ファイルは消さない）。exe を消した後に残っているものがあれば、`uninstall.exe` と「アプリ」の登録を消す前に止め、`chronogazer-elev.exe` が残っていればサービスの登録を `service-install` で戻す（起動種別は手動に戻る）。戻せなければインストーラをもう一度実行して入れ直す（#972 のオーナーレビュー 5 回目）。**`%ProgramData%\ChronoGazer\`
   （DB・時系列データ・Hub のキー・ログ）は残す**。全部消すときは手で削除する。アンインストーラの「アプリの
-  データを削除する」はこのフォルダに触らない（インストーラの識別子を `dev.tyaro.chronogazer-setup` にしてあるので、
-  以前の版の `%APPDATA%\dev.tyaro.chronogazer\` にも触らない）。
+  データを削除する」はこのフォルダに触らない（インストーラの識別子を `com.bantoworks.chronogazer-setup` にしてあるので、
+  シェルの `%APPDATA%\com.bantoworks.chronogazer\` にも、以前の版の
+  `%APPDATA%\dev.tyaro.chronogazer\` にも触らない）。
 - **以前の版（利用者単位のインストール）が残っているとき**: インストーラの最初に案内が出る（消しはしない）。
   設定の「アプリ」から ChronoGazer のうち利用者単位の版をアンインストールする。その版のアンインストーラで
   「アプリのデータを削除する」にチェックを付けると `%APPDATA%\dev.tyaro.chronogazer\` の旧い DB も消える。
@@ -369,7 +370,7 @@ DB ごとに専用のフォルダか `data.dir` を割り当てること。DB �
 
 デスクトップ版のウィンドウの × は**アプリを終了せずにウィンドウを隠す**（#392 A2）。収集・
 LAN アクセスはそのまま動き続け、アプリはタスクトレイに残る（初回だけ OS の通知で知らせる。既読の印は
-`%APPDATA%\dev.tyaro.chronogazer\tray-hint-shown`。データのルートが変わった後もここのまま）。
+`%APPDATA%\com.bantoworks.chronogazer\tray-hint-shown`。データのルートが変わった後もここのまま）。
 
 - トレイのアイコンの**左クリック**か、右クリックのメニューの「開く」でウィンドウを戻す。メニューの 1 行目は
   収集の状態（2 秒ごとに読み直す）。

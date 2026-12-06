@@ -23,7 +23,10 @@ use banto_core::BantoError;
 /// Fixed keyring service name for every credential this app stores. Not
 /// derived from `CARGO_PKG_NAME` on purpose: renaming the crate must not
 /// silently orphan credentials users already saved in their OS keyring.
-const SERVICE_NAME: &str = "dev.tyaro.chronogazer";
+/// Changed once from `dev.tyaro.chronogazer` on purpose (bundle-id rename,
+/// 2026-12-06): not yet deployed in the field (only alpha test machines), so
+/// saved credentials do not carry over and must be entered again.
+const SERVICE_NAME: &str = "com.bantoworks.chronogazer";
 
 /// Turns any `keyring::Error` (backend missing, permission denied, no entry
 /// found, ...) into a `BantoError::Other` with a Japanese message, so callers

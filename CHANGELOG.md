@@ -4,6 +4,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+- Tauri のバンドル識別子を `dev.tyaro.*` から `com.bantoworks.*` に変えました（ChronoGazer のシェル `com.bantoworks.chronogazer`・そのインストーラ `com.bantoworks.chronogazer-setup`、Hub のシェル `com.bantoworks.banto-hub-shell`・インストーラ `com.bantoworks.banto-hub`、OS キーリングのサービス名 `com.bantoworks.chronogazer`）。現場には未導入（アルファの試験版は導入済みの試験機あり）のため、旧い識別子のフォルダ（WebView のデータ・既読の印）と保存済みの資格情報は引き継ぎません。アルファを入れた試験機では、上書き更新の後に ChronoGazer の自動ログインの資格情報を登録し直してください（インストール先・アンインストールの登録は製品名で決まるので上書き更新になり、`%ProgramData%` のデータはそのまま）。以前の版の旧データの場所（`%APPDATA%\dev.tyaro.chronogazer\`）の判定は変えていません。
 - banto を v11.4.0 に上げました（v11.1.0 から。Rust クレートと npm `@banto/*` とも。migration の追加なし）。画面では、長い値の入った狭い入力欄からキーボードでピッカーを開くとすぐ閉じていたのが直りました（banto#1153）。バックアップは添付の置き場を渡していないので添付込みにはならず、従来どおり DB だけです（起動時の復元の共通の経路は上流で変わったため、配布前に旧版の DB の復元を確かめます）。
 
 ## v0.3.0-alpha.7 — 2026-12-05（アルファ）

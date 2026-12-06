@@ -10,10 +10,11 @@
 //!
 //! - 旧 DB（`chronogazer_core::paths::legacy_desktop_db_path`、
 //!   `<APPDATA>\dev.tyaro.chronogazer\chronogazer.sqlite3`）が**ファイルとして**ある。
-//!   見るのは有無だけで、中身は開かない。フォルダだけ（トレイの初回の通知の印
-//!   `tray-hint-shown` は今もそこに作られる - 共有 crate の `banto-desktop-tray` が
-//!   `app_data_dir()` に置くため）では出さない。
-//! - 利用者ごとの既読の印（`%LOCALAPPDATA%\dev.tyaro.chronogazer\legacy-data-notice-shown`、
+//!   見るのは有無だけで、中身は開かない。フォルダだけ（以前の版が
+//!   トレイの初回の通知の印 `tray-hint-shown` をそこに作っていた - 共有 crate の
+//!   `banto-desktop-tray` が `app_data_dir()` に置くため。今は識別子が変わったので別の
+//!   フォルダ）では出さない。
+//! - 利用者ごとの既読の印（`%LOCALAPPDATA%\com.bantoworks.chronogazer\legacy-data-notice-shown`、
 //!   [`MARKER_FILE_NAME`]）がまだ無い。印をデータのルートではなく利用者の
 //!   `%LOCALAPPDATA%` に置くのは、旧データが利用者ごと（`%APPDATA%`）で、ルートは
 //!   PC に 1 つだから（O10）。
@@ -205,7 +206,7 @@ fn probe_write(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_file(&probe)
 }
 
-/// 既読の印の場所（`%LOCALAPPDATA%\dev.tyaro.chronogazer\legacy-data-notice-shown`）。
+/// 既読の印の場所（`%LOCALAPPDATA%\com.bantoworks.chronogazer\legacy-data-notice-shown`）。
 fn marker_path(app: &AppHandle) -> Option<PathBuf> {
     match app.path().app_local_data_dir() {
         Ok(dir) => Some(dir.join(MARKER_FILE_NAME)),
@@ -322,7 +323,7 @@ mod tests {
             chronogazer_core::paths::legacy_desktop_db_path_in(appdata.path().to_str()).unwrap();
         let marker = local
             .path()
-            .join("dev.tyaro.chronogazer")
+            .join("com.bantoworks.chronogazer")
             .join(MARKER_FILE_NAME);
 
         // 旧データが無い・場所が求められない。
@@ -350,7 +351,7 @@ mod tests {
     #[test]
     fn not_shown_when_the_marker_cannot_be_written() {
         let local = tempfile::tempdir().unwrap();
-        let blocked = local.path().join("dev.tyaro.chronogazer");
+        let blocked = local.path().join("com.bantoworks.chronogazer");
         std::fs::write(&blocked, b"a file where the folder should be").unwrap();
         let marker = blocked.join(MARKER_FILE_NAME);
         assert!(!marker_dir_ready(&marker));
@@ -362,7 +363,7 @@ mod tests {
     #[test]
     fn readiness_requires_an_actual_write_into_the_marker_folder() {
         let local = tempfile::tempdir().unwrap();
-        let dir = local.path().join("dev.tyaro.chronogazer");
+        let dir = local.path().join("com.bantoworks.chronogazer");
         let marker = dir.join(MARKER_FILE_NAME);
         // 書けるフォルダ: 本物の確かめ方で通り、何も残さない。
         assert!(marker_dir_ready(&marker));
