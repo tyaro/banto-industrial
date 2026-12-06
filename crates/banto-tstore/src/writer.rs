@@ -152,7 +152,7 @@ use crate::clock::Clock;
 use crate::config::{compute_config_hash, StoreConfig};
 use crate::date::LocalDate;
 use crate::error::TstoreError;
-use crate::files::PruneReport;
+use crate::files::{DataFileInfo, PruneReport};
 use crate::findable::ptime_is_findable_in;
 use crate::place::{DataPlace, WritableFile};
 use crate::schema::{self, column_name_for_index, table_name_for_index};
@@ -486,6 +486,31 @@ impl TsWriter {
     ) -> Result<PruneReport, TstoreError> {
         let inner = self.inner.lock().await;
         prune(retention_days, today, &inner.pinned_dates())
+    }
+
+    /// [`Self::prune_files`] の、消す候補 1 つずつに `may_delete` を呼び、真のものだけを消す版
+    /// （#1306 段 3 の ②。[`DataPlace::prune_files_checked`]）。**書き手のロックを持ったまま**
+    /// 候補の判定と削除を続けて行うので、判定と削除の間に書き手が日付を切り替えて候補へ
+    /// 書くことは無い。書き手が開いている日付・未書き込みの行がある日付は候補にならない。
+    ///
+    /// `may_delete` の間もロックを持ち、その間の `append` は待たされる。重い確かめ（大きな
+    /// ファイルのハッシュなど）はロックの外で先に済ませ、ここでは軽い読み直しだけにすること。
+    pub async fn prune_files_checked<F, Fut>(
+        &self,
+        retention_days: u32,
+        today: LocalDate,
+        may_delete: F,
+    ) -> Result<PruneReport, TstoreError>
+    where
+        F: FnMut(DataFileInfo) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let inner = self.inner.lock().await;
+        let pinned = inner.pinned_dates();
+        inner
+            .place
+            .prune_files_checked(retention_days, today, &pinned, may_delete)
+            .await
     }
 
     /// [`Self::prune_files`] の予行（何も消さない）。同じロックの下で、同じ

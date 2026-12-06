@@ -69,8 +69,8 @@
 //!   やめると印の無い成果物や半端な改名が残るため）。sqlx の文の途中で future を落とすことはしない（保持の掃除と同じ理由）。
 //! * 失敗はログ（標準エラー出力）に出すだけで、収集を止めない。失敗したファイルは次の巡回で
 //!   やり直す（同じ世代の番号で、印の無い一時のファイルは置き換えられる）。
-//! * 保持の削除（`retention`）は**変えない**（§12 の 3 の ②）。古い世代の掃除（④）・時刻の
-//!   重なりの補正の集計（③）もここではしない。
+//! * 保持の削除の条件（§12 の 3 の ②）は [`prune`]（「2 段目に書き出して 24 時間たち、読み
+//!   直して有効な日だけ消す」）。古い世代の掃除（④）・時刻の重なりの補正の集計（③）はまだ無い。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -90,6 +90,7 @@ use tokio::sync::watch;
 use crate::collect::CollectorService;
 
 pub mod managed_dir;
+pub mod prune;
 
 pub use managed_dir::ManagedArchiveDir;
 
@@ -292,6 +293,17 @@ fn load_manifests(
     data_root: &dyn ArchiveDir,
     source: &SourceRef,
 ) -> Result<(Vec<CheckedManifest>, Vec<ManifestName>), String> {
+    match open_marker_dir(data_root, source)? {
+        Some(dir) => read_markers(&*dir, source),
+        None => Ok((Vec::new(), Vec::new())),
+    }
+}
+
+/// `source` の印の置き場（`archive/<YYYY>/<MM>`）を開く（作らない。無ければ `None`）。
+fn open_marker_dir(
+    data_root: &dyn ArchiveDir,
+    source: &SourceRef,
+) -> Result<Option<Arc<dyn ArchiveDir>>, String> {
     let Some(archive) = data_root.open_dir(ARCHIVE_DIR).map_err(|err| {
         format!(
             "{} を開けません: {err}",
@@ -299,16 +311,21 @@ fn load_manifests(
         )
     })?
     else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(None);
     };
-    let Some(dir) = open_archive_dir(&*archive, source).map_err(|err| err.to_string())? else {
-        return Ok((Vec::new(), Vec::new()));
-    };
+    open_archive_dir(&*archive, source).map_err(|err| err.to_string())
+}
+
+/// 開いた印の置き場 `dir` から `source` の印を読む（[`load_manifests`]）。
+fn read_markers(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+) -> Result<(Vec<CheckedManifest>, Vec<ManifestName>), String> {
     let stem = source.stem();
     let names = dir
         .list_names()
         .map_err(|err| format!("{} を読めません: {err}", dir.display_path().display()))?;
-    let probe = DirProbe::new(&*dir);
+    let probe = DirProbe::new(dir);
     let mut checked = Vec::new();
     let mut unreadable = Vec::new();
     for file_name in &names {
@@ -323,7 +340,7 @@ fn load_manifests(
         if parsed.stem != stem {
             continue;
         }
-        let manifest = match read_manifest(&*dir, file_name) {
+        let manifest = match read_manifest(dir, file_name) {
             Ok(manifest) => manifest,
             Err(err) => {
                 eprintln!(
@@ -425,12 +442,7 @@ async fn close_open_file(
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
 ) -> Result<FileOutcome, String> {
-    let source = SourceRef::new(
-        name,
-        reader.file_id().map(str::to_string),
-        reader.created_at_ms(),
-    )
-    .map_err(|err| err.to_string())?;
+    let source = source_of(reader, name)?;
     let groups = raw_groups(reader)?;
     let (checked, unreadable) = {
         let (data_root, source) = (Arc::clone(data_root), source.clone());
@@ -473,6 +485,16 @@ async fn close_open_file(
         }),
         false => Ok(FileOutcome::Stopped),
     }
+}
+
+/// 開いた元 `reader`（名前 `name`）の [`SourceRef`]。
+fn source_of(reader: &TsReader, name: &str) -> Result<SourceRef, String> {
+    SourceRef::new(
+        name,
+        reader.file_id().map(str::to_string),
+        reader.created_at_ms(),
+    )
+    .map_err(|err| err.to_string())
 }
 
 /// 有効な印のある年月のフォルダ（と親の `archive`・置き場の根）の項目の確定をやり直す

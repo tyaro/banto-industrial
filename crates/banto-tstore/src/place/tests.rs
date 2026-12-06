@@ -379,6 +379,92 @@ async fn prune_removes_the_body_and_its_sidecars_but_keeps_the_open_day() {
     }
 }
 
+/// 判定つきの削除（#1306 段 3 の ②）: 書き手のロックの下で、保持期間を過ぎて書き手が開いて
+/// いない候補だけを判定に渡し、真のものだけを付随ごと消す。偽のもの・今の日付は残る。
+/// パス（Path）でも付随を消す。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checked_prune_asks_for_each_aged_out_file_and_deletes_only_the_approved_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let path_data = temp.path().join("path-data");
+    std::fs::create_dir_all(&path_data).unwrap();
+    let mut cases: Vec<(String, DataPlace, std::path::PathBuf, Option<Held>)> = vec![(
+        "Path".to_string(),
+        DataPlace::Path(path_data.clone()),
+        path_data,
+        None,
+    )];
+    for mode in modes() {
+        let held = held(mode);
+        cases.push((
+            format!("{mode:?}"),
+            held.place(),
+            held.data_path.clone(),
+            Some(held),
+        ));
+    }
+    for (label, place, data_path, _held) in cases {
+        let clock = clock_at(DAY1_START_MS);
+        let writer = open(place.clone(), clock.clone()).await;
+        for day in 0..3 {
+            writer
+                .append("g1", DAY1_START_MS + day * DAY_MS, &[Some(1.0)])
+                .await
+                .unwrap();
+            clock.advance_ms(DAY_MS);
+        }
+        writer.flush().await.unwrap();
+        let day = |n: i64| {
+            crate::schema::data_file_name(
+                LocalDate::from_epoch_ms(DAY1_START_MS + n * DAY_MS, OFFSET_MS),
+                1,
+            )
+        };
+        let (day1, day2, day3) = (day(0), day(1), day(2));
+        for name in [&day1, &day2] {
+            for suffix in ["-wal", "-shm"] {
+                let path = data_path.join(format!("{name}{suffix}"));
+                if !path.exists() {
+                    std::fs::write(&path, b"").unwrap();
+                }
+            }
+        }
+        let today = LocalDate::from_epoch_ms(DAY1_START_MS + 2 * DAY_MS, OFFSET_MS);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let report = writer
+            .prune_files_checked(0, today, |info| {
+                let name = info
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                asked.lock().unwrap().push(name.clone());
+                let approve = name == day1;
+                async move { approve }
+            })
+            .await
+            .unwrap();
+        // 今日（書き手が開いている日付）は判定に渡さない。
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![day1.clone(), day2.clone()],
+            "{label}"
+        );
+        assert_eq!(report.deleted, vec![data_path.join(&day1)], "{label}");
+        let names: Vec<String> = std::fs::read_dir(&data_path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(&day1)),
+            "{label}: {names:?}"
+        );
+        assert!(names.contains(&day2), "{label}: {names:?}");
+        assert!(names.contains(&day3), "{label}: {names:?}");
+        writer.close().await.unwrap();
+    }
+}
+
 /// 付随が消せなければ本体を残して `Err`（次の削除でやり直せる）。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

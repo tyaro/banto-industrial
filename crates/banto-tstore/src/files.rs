@@ -134,11 +134,9 @@ pub fn plan_prune_candidates(
     pinned: &[LocalDate],
 ) -> PruneReport {
     let mut report = PruneReport::default();
-    let today_days = today.to_days_since_epoch();
 
     for file in files {
-        let age_days = today_days - file.date.to_days_since_epoch();
-        if age_days > retention_days as i64 && !pinned.contains(&file.date) {
+        if is_past_retention(&file, retention_days, today, pinned) {
             report.deleted.push(file.path);
         } else {
             report.kept.push(file.path);
@@ -146,6 +144,19 @@ pub fn plan_prune_candidates(
     }
 
     report
+}
+
+/// The single age rule shared by [`plan_prune_candidates`] and
+/// [`crate::DataPlace::prune_files_checked`]: `file` is older than
+/// `retention_days` relative to `today` and its date is not `pinned`.
+pub(crate) fn is_past_retention(
+    file: &DataFileInfo,
+    retention_days: u32,
+    today: LocalDate,
+    pinned: &[LocalDate],
+) -> bool {
+    let age_days = today.to_days_since_epoch() - file.date.to_days_since_epoch();
+    age_days > retention_days as i64 && !pinned.contains(&file.date)
 }
 
 /// Delete every recognized data file older than `retention_days` relative to

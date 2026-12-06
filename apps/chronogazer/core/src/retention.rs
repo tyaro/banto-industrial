@@ -14,8 +14,8 @@
 //! * 保持日数は**掃除のたびに設定から読み直す**ので、設定を変えたら次の掃除
 //!   （次の日付の変わり目、または再起動）から効く。変更の保存では消さない
 //!   （保存で不可逆な削除を起こさない。banto-hub と同じ約束）。
-//! * 削除は [`Pruner`]（本番は [`pruner_for`] = [`CollectorService::prune_data_files`]）
-//!   を通す。収集が走っていれば**書き手（`TsWriter`）のロックの下で**消し、
+//! * 削除は [`Pruner`]（本番は [`pruner_for`] = [`crate::archive::prune::prune_archived`] →
+//!   [`CollectorService::prune_data_files_checked`]）を通す。収集が走っていれば**書き手（`TsWriter`）のロックの下で**消し、
 //!   書き手が今開いている日付のファイルは古くても消さない（flush の失敗で
 //!   日付の切り替えができず、古い日付のファイルと未書き込みの行を抱えたままの
 //!   間に、保持日数が小さい設定で消すと行き先が無くなる。#538 レビュー）。
@@ -24,7 +24,11 @@
 //!
 //! # 何を消さないか
 //!
-//! * 消す判定は [`banto_tstore::prune_files`]。ファイル名の日付だけで決め、
+//! * **2 段目に書き出していない日は消さない**（#1306 段 3 の ②、2026-12-06）。保持期間を
+//!   過ぎても、2 段目の完了の印が今の元と一致し、印の `written_at_ms` から 24 時間たち、削除の
+//!   巡回で読み直して有効なときだけ消す。残した件数は理由ごとにログに出す
+//!   （[`crate::archive::prune`]）。
+//! * 保持期間の判定は [`banto_tstore::prune_files`] と同じ。ファイル名の日付だけで決め、
 //!   **今日の日付のファイルは `retention.days` に関わらず残す**。書き込み中の
 //!   ファイルは今日のファイル（日付の変わり目の直後、書き込み側がまだ
 //!   切り替えていない前日のファイルも、保持日数は 1 以上なので残る）。
@@ -98,16 +102,17 @@ pub type Pruner = Arc<
         + Sync,
 >;
 
-/// 収集サービス経由で消す [`Pruner`]（書き手が走っていればそのロックの下で）。
-pub fn pruner_for(collect: CollectorService) -> Pruner {
+/// 収集サービス経由で消す [`Pruner`]（書き手が走っていればそのロックの下で）。保持期間を
+/// 過ぎても、2 段目に書き出して 24 時間たち、読み直して有効な日だけを消す
+/// （[`crate::archive::prune::prune_archived`]、#1306 段 3 の ②）。印の経過時間は `clock` の今で
+/// 測る。
+pub fn pruner_for(collect: CollectorService, clock: Arc<dyn Clock>) -> Pruner {
     Arc::new(move |days, today| {
-        let collect = collect.clone();
+        let (collect, clock) = (collect.clone(), Arc::clone(&clock));
         Box::pin(async move {
-            collect
-                .prune_data_files(days, today)
+            crate::archive::prune::prune_archived(&collect, days, today, clock.now_ms())
                 .await
                 .map(|report| report.deleted.len())
-                .map_err(|err| err.to_string())
         })
     })
 }
@@ -229,10 +234,11 @@ pub async fn run(
     collect: CollectorService,
     stop: watch::Receiver<bool>,
 ) {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     run_with(
         settings,
-        pruner_for(collect),
-        Arc::new(SystemClock),
+        pruner_for(collect, Arc::clone(&clock)),
+        clock,
         CHECK_INTERVAL,
         stop,
     )
@@ -454,7 +460,10 @@ mod tests {
             dir.path().to_path_buf(),
             crate::test_support::drivers(),
         );
-        let report = collect.prune_data_files(7, date(100)).await.unwrap();
+        let report = collect
+            .prune_data_files_checked(7, date(100), |_| async { true })
+            .await
+            .unwrap();
         assert_eq!(report.deleted, vec![old.clone()]);
         assert!(!old.exists());
         assert!(today_file.exists());

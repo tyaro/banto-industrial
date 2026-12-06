@@ -1,0 +1,329 @@
+//! 保持の削除の条件（#1306 段 3 の ②）の試験。書き出しは本物の締める巡回（`close_pass`）で
+//! 作り、削除は `prune_archived_with` に書き手の無い `DataPlace::prune_files_checked`（または
+//! 書き手の `prune_files_checked`）を渡して回す。
+
+use super::*;
+use crate::archive::close_pass;
+use crate::archive::tests::{
+    config, manifest_names, month_dir, place, places, raw_path, read_raw_column, stop_rx,
+    valid_for, write_day, D1_FILE, DAY1_MS, DAY_MS, HOUR_MS, NEXT_MIDNIGHT_MS, OFFSET_MS,
+};
+use banto_tstore::{ManualClock, TsWriter};
+use std::path::Path;
+
+/// 締める巡回の時刻（D1 の翌日の 1 時）= 世代 1 の `written_at_ms`。
+const T0: i64 = NEXT_MIDNIGHT_MS + HOUR_MS;
+
+fn today_at(now_ms: i64) -> LocalDate {
+    LocalDate::from_epoch_ms(now_ms, OFFSET_MS)
+}
+
+/// `now_ms` の時刻に締める巡回を 1 回回す。
+async fn close_at(place: &DataPlace, now_ms: i64) {
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(place, &ManualClock::new(now_ms, OFFSET_MS), &[], &stop).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+}
+
+/// 書き手の無い削除を `now_ms` で回す（保持期間 0 日）。`before_lock` はロックの下の判定の前に呼ぶ。
+async fn prune_at_with(
+    place: &DataPlace,
+    now_ms: i64,
+    before_lock: impl std::future::Future<Output = ()>,
+) -> ArchivedPrune {
+    let today = today_at(now_ms);
+    prune_archived_with(
+        place,
+        archive_root(place),
+        &[],
+        0,
+        today,
+        now_ms,
+        |checker| async move {
+            before_lock.await;
+            place
+                .prune_files_checked(0, today, &[], move |info| checker.check(info))
+                .await
+        },
+    )
+    .await
+    .expect("prune")
+}
+
+async fn prune_at(place: &DataPlace, now_ms: i64) -> ArchivedPrune {
+    prune_at_with(place, now_ms, async {}).await
+}
+
+fn held(name: &str, hold: Hold) -> Vec<(String, Hold)> {
+    vec![(name.to_string(), hold)]
+}
+
+/// `data` に `name` で始まる項目（本体・`-wal`・`-shm`）が残っていないか。
+fn gone(data: &Path, name: &str) -> bool {
+    !std::fs::read_dir(data).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(name)
+    })
+}
+
+/// 書き手を通さずに（旧版の書き手のふり）D1 の値を 1 つ書き換える。
+async fn rewrite_behind_the_writer(data: &Path, value: f64) {
+    use sqlx::Connection;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join(D1_FILE));
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    let done = sqlx::query("UPDATE samples_1 SET c1 = ? WHERE ptime = ?")
+        .bind(value)
+        .bind(DAY1_MS + 1000)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    conn.close().await.unwrap();
+}
+
+/// D1 を版の数を持たない古いファイル（#1416 より前の形）にする。
+async fn make_legacy(data: &Path) {
+    use sqlx::Connection;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join(D1_FILE));
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tstore_meta WHERE key IN ('file_id', 'data_version')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for table in ["samples_1", "samples_2"] {
+        for suffix in ["ins", "upd", "del"] {
+            // AssertSqlSafe: 固定の識別子だけ。
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TRIGGER {table}_dv_{suffix}"
+            )))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+    }
+    conn.close().await.unwrap();
+}
+
+/// 書き出しが無ければ残し、書き出してから 24 時間未満（初回の書き出しと同じ巡回を含む）も
+/// 残し、24 時間たてば付随ごと消す。時計が戻って印が未来なら残す。パスと握ったフォルダの両方。
+#[tokio::test]
+async fn an_aged_out_file_is_deleted_only_24_hours_after_a_valid_export() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        write_day(&data, DAY1_MS, 3).await;
+        let report = prune_at(&place, T0).await;
+        assert_eq!(report.held, held(D1_FILE, Hold::NotExported), "{label}");
+        assert!(data.join(D1_FILE).exists(), "{label}");
+
+        close_at(&place, T0).await;
+        // 書き出しと同じ巡回の時刻・24 時間の直前は残す。
+        for now in [T0, T0 + DELETE_AFTER_MS - 1] {
+            let report = prune_at(&place, now).await;
+            assert_eq!(report.held, held(D1_FILE, Hold::TooRecent), "{label}");
+        }
+        // 時計が巻き戻って印が未来に見えるときも残す。
+        let report = prune_at(&place, T0 - HOUR_MS).await;
+        assert_eq!(report.held, held(D1_FILE, Hold::WrittenInFuture), "{label}");
+        assert!(data.join(D1_FILE).exists(), "{label}");
+
+        for suffix in ["-wal", "-shm"] {
+            let path = data.join(format!("{D1_FILE}{suffix}"));
+            if !path.exists() {
+                std::fs::write(&path, b"").unwrap();
+            }
+        }
+        let report = prune_at(&place, T0 + DELETE_AFTER_MS).await;
+        assert!(report.held.is_empty(), "{label}: {:?}", report.held);
+        assert_eq!(report.deleted, vec![data.join(D1_FILE)], "{label}");
+        assert!(gone(&data, D1_FILE), "{label}");
+        // 2 段目は残る。
+        assert_eq!(manifest_names(&data).len(), 1, "{label}");
+    }
+}
+
+/// 設計書の受入の例（PR #1416 のレビュー）: 書き出した後に書き手を通さず同じ時刻の値を書き換える
+/// → 作り直すまで SQLite を消さない → 見直しで作り直した世代 2 に新しい値が載り、その印から
+/// 24 時間たってから消す。
+#[tokio::test]
+async fn a_rewrite_after_export_keeps_the_file_until_the_new_generation_is_24_hours_old() {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    write_day(data.path(), DAY1_MS, 3).await;
+    close_at(&place, T0).await;
+    rewrite_behind_the_writer(data.path(), 99.0).await;
+
+    let report = prune_at(&place, T0 + 2 * DAY_MS).await;
+    assert_eq!(report.held, held(D1_FILE, Hold::NotValid));
+    assert!(data.path().join(D1_FILE).exists());
+
+    let t1 = T0 + 2 * DAY_MS;
+    close_at(&place, t1).await;
+    let second = valid_for(data.path(), D1_FILE).await.expect("世代 2");
+    assert_eq!(second.generation, 2);
+    assert_eq!(
+        read_raw_column(&raw_path(data.path(), &second, "g1"), "temp"),
+        vec![Some(0.0), Some(99.0), Some(2.0)]
+    );
+    let report = prune_at(&place, t1 + HOUR_MS).await;
+    assert_eq!(report.held, held(D1_FILE, Hold::TooRecent));
+    let report = prune_at(&place, t1 + DELETE_AFTER_MS).await;
+    assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+}
+
+/// 成果物が 1 つ欠けた・大きさが違う・同じ大きさで中身が違う、のどれでも残す。
+#[tokio::test]
+async fn a_missing_resized_or_corrupted_artifact_keeps_the_file() {
+    for damage in ["missing", "resized", "corrupted"] {
+        let data = tempfile::tempdir().unwrap();
+        let place = place(data.path());
+        write_day(data.path(), DAY1_MS, 3).await;
+        close_at(&place, T0).await;
+        let manifest = valid_for(data.path(), D1_FILE).await.expect("世代 1");
+        let raw = raw_path(data.path(), &manifest, "g1");
+        let expected = match damage {
+            "missing" => {
+                std::fs::remove_file(&raw).unwrap();
+                Hold::NotValid
+            }
+            "resized" => {
+                let mut bytes = std::fs::read(&raw).unwrap();
+                bytes.push(0);
+                std::fs::write(&raw, bytes).unwrap();
+                Hold::NotValid
+            }
+            _ => {
+                let mut bytes = std::fs::read(&raw).unwrap();
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 0xff;
+                std::fs::write(&raw, bytes).unwrap();
+                Hold::HashMismatch
+            }
+        };
+        let report = prune_at(&place, T0 + 2 * DAY_MS).await;
+        assert_eq!(report.held, held(D1_FILE, expected), "{damage}");
+        assert!(data.path().join(D1_FILE).exists(), "{damage}");
+        assert!(month_dir(data.path()).exists());
+    }
+}
+
+/// 版の数を持たない古いファイル（`noid`）: 中身のハッシュが印と合えば消し、合わなければ残す。
+#[tokio::test]
+async fn a_legacy_file_is_deleted_only_when_its_content_hash_matches() {
+    for rewritten in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let place = place(data.path());
+        write_day(data.path(), DAY1_MS, 3).await;
+        make_legacy(data.path()).await;
+        close_at(&place, T0).await;
+        assert!(
+            manifest_names(data.path())[0].contains("noid"),
+            "{:?}",
+            manifest_names(data.path())
+        );
+        if rewritten {
+            rewrite_behind_the_writer(data.path(), 99.0).await;
+        }
+        let report = prune_at(&place, T0 + 2 * DAY_MS).await;
+        if rewritten {
+            assert_eq!(report.held, held(D1_FILE, Hold::NotValid));
+            assert!(data.path().join(D1_FILE).exists());
+        } else {
+            assert!(report.held.is_empty(), "{:?}", report.held);
+            assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+        }
+    }
+}
+
+/// 外の確かめの後・ロックの下の判定の前に元が書き換わったら、ロックの下の版の読み直しで断る。
+#[tokio::test]
+async fn a_write_between_the_precheck_and_the_lock_keeps_the_file() {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    write_day(data.path(), DAY1_MS, 3).await;
+    close_at(&place, T0).await;
+    let report = prune_at_with(
+        &place,
+        T0 + 2 * DAY_MS,
+        rewrite_behind_the_writer(data.path(), 42.0),
+    )
+    .await;
+    assert_eq!(report.held, held(D1_FILE, Hold::ChangedSinceCheck));
+    assert!(report.deleted.is_empty());
+    assert!(data.path().join(D1_FILE).exists());
+}
+
+/// 書き手が居るときも同じ条件（書き手のロックの下）。今日のファイル（書き手が開いている日付）は
+/// 候補にならず、書き出していない古い日付も残る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_a_running_writer_only_the_exported_aged_out_file_is_deleted() {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    write_day(data.path(), DAY1_MS, 3).await;
+    close_at(&place, T0).await;
+    // 書き出していない前日（D0）。
+    write_day(data.path(), DAY1_MS - DAY_MS, 2).await;
+    let d0 = format!("{}-001.sqlite3", today_at(DAY1_MS - DAY_MS).to_yyyymmdd());
+    let now = T0 + 2 * DAY_MS;
+    let writer = TsWriter::open(
+        data.path(),
+        config(),
+        Arc::new(ManualClock::new(now, OFFSET_MS)),
+    )
+    .await
+    .unwrap();
+    writer
+        .append("g1", now, &[Some(1.0), Some(0.0)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let today = today_at(now);
+    let report = prune_archived_with(
+        &place,
+        archive_root(&place),
+        &[],
+        0,
+        today,
+        now,
+        |checker| writer.prune_files_checked(0, today, move |info| checker.check(info)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+    assert_eq!(report.held, held(&d0, Hold::NotExported));
+    let today_file = format!("{}-001.sqlite3", today.to_yyyymmdd());
+    assert!(data.path().join(&today_file).exists());
+    assert!(data.path().join(&d0).exists());
+    writer.close().await.unwrap();
+}
+
+/// 本番の口（収集サービス経由、収集は止まっている）も同じ条件: 書き出していない日は消さない。
+#[tokio::test]
+async fn the_collector_path_without_a_writer_keeps_unexported_files() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let pool = crate::db::migrate_memory().await.expect("migrate_memory");
+    let collect = CollectorService::new(
+        pool,
+        data.path().to_path_buf(),
+        crate::test_support::drivers(),
+    );
+    let now = T0 + 2 * DAY_MS;
+    let report = prune_archived(&collect, 0, today_at(now), now)
+        .await
+        .unwrap();
+    assert_eq!(report.held, held(D1_FILE, Hold::NotExported));
+    assert!(data.path().join(D1_FILE).exists());
+
+    close_at(&place(data.path()), T0).await;
+    let report = prune_archived(&collect, 0, today_at(now), now)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+}
