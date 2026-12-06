@@ -844,6 +844,76 @@ impl ManagedDir {
         self.rename_no_replace(from, to)
     }
 
+    /// 名前 1 要素の項目が（ファイル・フォルダ・reparse point のどれでも）あるか（#1306 段 3
+    /// ①b-2。2 段目の置き場の「印がもうあるか」）。Guarded は握ったハンドルを基準に、**属性だけ**
+    /// （中身の権利なし・共有はすべて許す。相手の邪魔をしない）で辿らずに開いて確かめる。Plain は
+    /// リンクを辿らずに `symlink_metadata`。
+    pub fn exists(&self, name: &str) -> Result<bool> {
+        if !guard::is_plain_child_name(name) {
+            return Err(invalid_name());
+        }
+        match &self.inner {
+            #[cfg(windows)]
+            Inner::Guarded(pinned) => win::exists(pinned, name),
+            Inner::Plain => plain::exists(&self.final_path, name),
+        }
+    }
+
+    /// 名前 1 要素の子のフォルダを、**このハンドルを基準に辿らずに**開いて、管理するフォルダとして
+    /// 返す（無ければ `Ok(None)`。#1306 段 3 ①b-2。2 段目の置き場 `archive\YYYY\MM`）。
+    ///
+    /// Guarded は [`crate::acl::PinnedDir::open_child_dir`] で開き、**開いた後のハンドルで**
+    /// reparse point・フォルダでないを確かめて [`SafeRootError::Refused`] で断り、本当のパスが
+    /// このフォルダの直下であることも確かめる（[`SafeRoot::open_managed`] の子と同じ確かめ。
+    /// 所有者は確かめない - 確かめの相手の利用者の一覧を持たないため。運用モードの木では
+    /// 利用者は名前を作れない）。Plain は `std::fs`（リンクを辿る）。
+    pub fn open_child_dir(&self, name: &str) -> Result<Option<ManagedDir>> {
+        self.child_dir(name, None)
+    }
+
+    /// [`ManagedDir::open_child_dir`] の、無ければ作る形（作ろうとしたら既にあったときは、
+    /// このハンドルを基準に開き直す）。Guarded は `access` が `Some` なら作るのと同時にその保護
+    /// された DACL を付け、`None` なら親から継承する（[`crate::acl::PinnedDir::create_child_dir`]）。
+    /// Plain は `access` を使わない。作った項目の確定（unix の `fsync`）は呼ぶ側がする。
+    pub fn ensure_child_dir(&self, name: &str, access: Option<&DirAccess>) -> Result<ManagedDir> {
+        self.child_dir(name, Some(access))?.ok_or_else(|| {
+            SafeRootError::io(
+                IoOp::CreateDir,
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+            )
+        })
+    }
+
+    /// `create` が `Some` なら無ければ作る（中身はそのときの記述子）。
+    fn child_dir(
+        &self,
+        name: &str,
+        create: Option<Option<&DirAccess>>,
+    ) -> Result<Option<ManagedDir>> {
+        if !guard::is_plain_child_name(name) {
+            return Err(invalid_name());
+        }
+        match &self.inner {
+            #[cfg(windows)]
+            Inner::Guarded(pinned) => win::child_dir(pinned, &self.display, name, create),
+            Inner::Plain => {
+                match plain::open_managed_child(self, name, create.is_some()) {
+                    Ok(dir) => Ok(Some(dir)),
+                    Err(ManagedRefusal::Absent) => Ok(None),
+                    Err(ManagedRefusal::Refused(refusal)) => Err(SafeRootError::Refused {
+                        path: self.display.join(name),
+                        refusal,
+                    }),
+                    Err(ManagedRefusal::Io(error)) => Err(error),
+                    // 名前は上で確かめた。所有者は Plain では見ない。
+                    Err(ManagedRefusal::Spec(_) | ManagedRefusal::ForeignOwner(_)) => {
+                        Err(invalid_name())
+                    }
+                }
+            }
+        }
+    }
+
     /// [`ManagedDir::recheck`] の失敗を [`SafeRootError`] にする（reparse・フォルダでないは
     /// [`SafeRootError::Refused`]、形は [`SafeRootError::AclMismatch`]）。
     fn recheck_as_error(&self, expected: &DirAccess) -> Result<()> {

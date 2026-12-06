@@ -1892,3 +1892,58 @@ fn open_managed_under_holds_the_tree_below_a_held_dir() {
     );
     assert_eq!(snapshot(outside.path()), before);
 }
+
+/// 子のフォルダの口と `exists` の Guarded（#1306 段 3 ①b-2）: 握ったハンドルを基準に開く・作る、
+/// ジャンクション・ファイルは開いた後の属性で断る（外は変わらない）、`exists` はジャンクションも
+/// 「ある」と答える。
+#[test]
+fn guarded_child_dirs_refuse_junctions_and_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (outside, _victim) = outside_with_victim();
+    let root = open_root(&guarded(dir.path().join("root"))).unwrap();
+    let d = root.as_dir();
+    assert!(d.open_child_dir("y").unwrap().is_none());
+    assert!(!d.exists("y").unwrap());
+    let y = d.ensure_child_dir("y", None).unwrap();
+    assert!(y.is_guarded());
+    assert!(guard::paths_match(
+        y.final_path(),
+        &d.final_path().join("y")
+    ));
+    let m = y.ensure_child_dir("m", None).unwrap();
+    let mut file = m.create_new("a").unwrap().expect("作れる");
+    std::io::Write::write_all(&mut file, b"x").unwrap();
+    drop(file);
+    assert!(m.exists("a").unwrap());
+    let reopened = d.open_child_dir("y").unwrap().expect("ある");
+    assert!(reopened
+        .open_child_dir("m")
+        .unwrap()
+        .expect("ある")
+        .exists("a")
+        .unwrap());
+    assert!(d.ensure_child_dir("y", None).is_ok(), "あれば開く");
+
+    junction(&d.final_path().join("j"), outside.path());
+    std::fs::write(d.final_path().join("f"), b"x").unwrap();
+    let before = snapshot(outside.path());
+    assert!(d.exists("j").unwrap());
+    for result in [
+        d.open_child_dir("j"),
+        d.ensure_child_dir("j", None).map(Some),
+    ] {
+        assert_eq!(
+            refusal_of(&result.unwrap_err()),
+            &Refusal::ReparsePoint {
+                tag: TAG_MOUNT_POINT
+            }
+        );
+    }
+    for result in [
+        d.open_child_dir("f"),
+        d.ensure_child_dir("f", None).map(Some),
+    ] {
+        assert_eq!(refusal_of(&result.unwrap_err()), &Refusal::NotADirectory);
+    }
+    assert_eq!(snapshot(outside.path()), before, "外が変わった");
+}

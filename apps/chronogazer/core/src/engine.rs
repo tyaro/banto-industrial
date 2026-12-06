@@ -56,8 +56,8 @@
 //!    から、bind だけを前に出した。serve は下の 9.）。
 //! 8. `collect.autostart()`（spawn して投げっぱなし。
 //!    失敗しても起動は止めず、理由は状態に残る）、保持期間の掃除
-//!    （[`crate::retention`]）、置き場がパスなら 2 段目への書き出し（[`crate::archive`]、
-//!    #1306 段 3。止め方と終わりを待つ位置〔下の 6.〕は保持の掃除と同じ）。
+//!    （[`crate::retention`]）、2 段目への書き出し（[`crate::archive`]、#1306 段 3。置き場が
+//!    パスでも握ったフォルダでも。止め方と終わりを待つ位置〔下の 6.〕は保持の掃除と同じ）。
 //! 9. bind 済みの listener で serve を始め、[`ServerSlot`] に置く（loopback は
 //!    入れ替えない別の slot、LAN は入れ替えられる slot）。
 //! 10. **監査の保留の定期の流し込み**。起動の失敗しうる手順がすべて済んでから
@@ -1385,17 +1385,14 @@ impl OpenedEngine {
             })
         };
         // #1306 段 3 の ①a: 締めた日の tstore のファイルを 2 段目へ書き出す（起動時 + 翌日の
-        // 1 時）。保持の掃除と同じ止め方で、A1 の排他も持たせる。**置き場がパスのときだけ**:
-        // サービスの握ったフォルダ（`DataPlace::Managed`）は、握った根の下に `archive` を作る・
-        // 改名する口が要るので ①b で扱う（ここでは起こさない）。
-        let archive = match collect.data_place() {
-            banto_tstore::DataPlace::Path(data_dir) => {
-                let collect = collect.clone();
-                Some(Arc::new(spawn_retention(&instance_lock, move |stop| {
-                    crate::archive::run(collect, data_dir, stop)
-                })))
-            }
-            banto_tstore::DataPlace::Managed { .. } => None,
+        // 1 時）。保持の掃除と同じ止め方で、A1 の排他も持たせる。置き場がパス（デスクトップ）でも
+        // サービスの握ったフォルダ（`DataPlace::Managed`、①b-2。握った根の下に辿らずに
+        // `archive` を作る）でも同じに起こす（`crate::archive::archive_root`）。
+        let archive = {
+            let (collect, place) = (collect.clone(), collect.data_place());
+            Some(Arc::new(spawn_retention(&instance_lock, move |stop| {
+                crate::archive::run(collect, place, stop)
+            })))
         };
 
         // #392 B2-1: この PC からの接続（`localDesktop`）の発行の形。常時の listener を
@@ -1510,7 +1507,7 @@ where
 struct BackgroundTasks {
     spool_flusher: Option<JoinHandle<()>>,
     retention: Arc<RetentionTask>,
-    /// 2 段目への書き出し（#1306 段 3。置き場がパスのときだけ）。止め方は保持の掃除と同じで、
+    /// 2 段目への書き出し（#1306 段 3。置き場がパスでも握ったフォルダでも起こす）。止め方は保持の掃除と同じで、
     /// 終わりを待つのも同じ手順 6.（[`crate::archive`]）。
     archive: Option<Arc<RetentionTask>>,
 }

@@ -308,6 +308,53 @@ pub(super) fn rename_no_replace(
     Ok(true)
 }
 
+/// [`ManagedDir::exists`] の Guarded（属性だけで辿らずに開く。共有はすべて許す）。
+pub(super) fn exists(dir: &PinnedDir, name: &str) -> Result<bool> {
+    Ok(child_relative(dir, name, ChildHow::OpenAttributes)?.is_some())
+}
+
+/// [`ManagedDir::open_child_dir`]・[`ManagedDir::ensure_child_dir`] の Guarded。`create` が
+/// `Some` なら無ければその記述子で作る。開いた後のハンドルで reparse point・フォルダでないを断り、
+/// 本当のパスが親の直下であることを確かめる（[`open_managed_child`] と同じ。所有者は見ない）。
+pub(super) fn child_dir(
+    dir: &PinnedDir,
+    display: &Path,
+    name: &str,
+    create: Option<Option<&DirAccess>>,
+) -> Result<Option<ManagedDir>> {
+    let opened = match dir.open_child_dir(name)? {
+        Some(opened) => opened,
+        None => {
+            let Some(access) = create else {
+                return Ok(None);
+            };
+            match dir.create_child_dir(name, access)? {
+                Some(created) => created,
+                // 確かめてから作るまでの間に誰かが作った。親のハンドルを基準に開き直す。
+                None => match dir.open_child_dir(name)? {
+                    Some(opened) => opened,
+                    None => return Ok(None),
+                },
+            }
+        }
+    };
+    let child_display = display.join(name);
+    let facts = handle_io::facts(opened.raw_handle())?;
+    if let Some(refusal) = dir_refusal(&facts) {
+        return Err(refused(&child_display, refusal));
+    }
+    let expected = dir.final_path().join(name);
+    if !guard::paths_match(opened.final_path(), &expected) {
+        return Err(refused(
+            &child_display,
+            Refusal::Elsewhere {
+                actual: opened.final_path().to_path_buf(),
+            },
+        ));
+    }
+    Ok(Some(ManagedDir::guarded(opened, child_display)))
+}
+
 pub(super) fn list(dir: &PinnedDir) -> Result<Vec<Entry>> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
