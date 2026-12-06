@@ -2545,3 +2545,83 @@ fn the_security_watch_reports_a_path_acl_change_and_stops_on_signal() {
     drop(watch);
     reset_dir_acl(&child, &DirAccess::with_install_user(me())).unwrap();
 }
+
+/// 運用中のサービスが `archive\YYYY\MM` を継承（`ensure_child_dir(name, None)`）で作り、その中の
+/// ファイルを作る・付け替える・消す操作が、`FILE_NOTIFY_CHANGE_SECURITY` の見張り（部分木）の
+/// 通知を起こさないことを測る（#1306 段 3 ①b-2）。最後に、同じ見張りが子の DACL の書き直しを
+/// 拾えること（試験が空振りでないこと）を確かめる。`root` は握った `data` を持つ木。
+fn archive_operations_are_quiet_for_the_security_watch(root: &Path) {
+    use crate::root::ManagedDir;
+    use std::time::Duration;
+    let data = ManagedDir::from_pinned(pinned(&root.join("data")));
+    let held = pinned(root);
+    let mut watch = held.watch_security().unwrap();
+    // 直前の操作の通知を吸い取る。
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match watch.wait(Duration::from_millis(500)).unwrap() {
+            WatchEvent::Timeout => break,
+            _ if std::time::Instant::now() > deadline => panic!("通知が止まらない"),
+            _ => continue,
+        }
+    }
+    let quiet = |watch: &mut crate::mode::SecurityWatch, what: &str| {
+        let event = watch.wait(Duration::from_millis(1500)).unwrap();
+        eprintln!("実測: {what}: {event:?}");
+        assert_eq!(
+            event,
+            WatchEvent::Timeout,
+            "{what} で SECURITY の通知が来た"
+        );
+    };
+    let archive = data.ensure_child_dir("archive", None).unwrap();
+    quiet(&mut watch, "ensure_child_dir(archive, None)");
+    let year = archive.ensure_child_dir("2026", None).unwrap();
+    quiet(&mut watch, "ensure_child_dir(年, None)");
+    let month = year.ensure_child_dir("12", None).unwrap();
+    quiet(&mut watch, "ensure_child_dir(月, None)");
+    {
+        use std::io::Write;
+        let mut file = month.create_new("a.tmp").unwrap().unwrap();
+        file.write_all(b"parquet").unwrap();
+        file.sync_all().unwrap();
+    }
+    quiet(&mut watch, "create_new + 書き込み + 閉じる");
+    assert!(month.rename_no_replace("a.tmp", "a.parquet").unwrap());
+    quiet(&mut watch, "rename_no_replace");
+    assert!(month.remove("a.parquet").unwrap());
+    quiet(&mut watch, "remove");
+    // 比較: 子の DACL を明示に書けば通知が来る（見張りが本当に拾える）。
+    reset_dir_acl(
+        &root.join("data").join("archive"),
+        &DirAccess::with_readers([me()]),
+    )
+    .unwrap();
+    match watch.wait(Duration::from_secs(5)).unwrap() {
+        WatchEvent::Changed(_) | WatchEvent::Overflow => {}
+        other => panic!("DACL の明示の書き直しが見張りに来ない: {other:?}"),
+    }
+}
+
+#[test]
+fn archive_dir_and_file_operations_do_not_raise_the_security_watch_on_a_loose_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    make_tree(&root);
+    archive_operations_are_quiet_for_the_security_watch(&root);
+}
+
+#[test]
+fn archive_dir_and_file_operations_do_not_raise_the_security_watch_on_a_closed_tree() {
+    if !is_elevated_admin() {
+        eprintln!("skip: 所有者を移して締めるのは管理者だけ（CI で確かめる）");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    make_tree(&root);
+    pinned(&root)
+        .close_tree(&mode(), &no_stop, &mut |_| {})
+        .unwrap();
+    archive_operations_are_quiet_for_the_security_watch(&root);
+}
