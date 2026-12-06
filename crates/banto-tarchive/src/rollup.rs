@@ -12,7 +12,7 @@
 //!   切り捨ては `div_euclid`）。日本の日で切るなら `offset_ms = −9 h`（UTC の 15:00 が頭）。
 //! - `width_ms` は正で、どの集計の行の幅 `bucket_ms` の倍数でなければならず、集計の行の区間は
 //!   出す区間の 1 つにまるごと入らなければならない（`offset` も行の幅にそろう）。合わなければ
-//!   [`RollupError::Misaligned`]。
+//!   [`RollupError::Misaligned`]（確かめるのは使う行だけ。範囲の外の行は使わず確かめもしない）。
 //! - `from_ms`・`to_ms` も出す区間の頭にそろっていなければならない（`from ≦ to`）。使うのは
 //!   `bucket_start_ms` が `[from, to)` に入る行だけで、ほかの行は無視する（境目の差は前の値
 //!   [`PrevValue`] で受ける）。
@@ -373,13 +373,14 @@ pub fn roll_up(
     spec: &RollupSpec,
 ) -> Result<Vec<RolledBucket>, RollupError> {
     validate_spec(spec)?;
-    for piece in pieces {
-        validate_piece(piece, spec)?;
-    }
+    // 範囲の外の行は使わず、確かめもしない（幅の合わない行があっても正しい問い合わせを断らない）。
     let mut used: Vec<&AggPiece> = pieces
         .iter()
         .filter(|p| p.bucket_start_ms >= spec.from_ms && p.bucket_start_ms < spec.to_ms)
         .collect();
+    for piece in &used {
+        validate_piece(piece, spec)?;
+    }
     used.sort_by_key(|p| (p.first_ptime_ms, p.last_ptime_ms));
     for pair in used.windows(2) {
         if pair[1].first_ptime_ms <= pair[0].last_ptime_ms {

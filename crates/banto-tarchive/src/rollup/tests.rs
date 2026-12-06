@@ -452,6 +452,23 @@ fn f_invalid_integration_is_an_error() {
     }
 }
 
+/// 範囲の外の行は使わず確かめもしない（幅の合わない行・壊れた行があっても断らない）。
+#[test]
+fn out_of_range_rows_are_not_validated() {
+    let hourly = piece_of(0, HOUR_MS, 1000, "f64", &[(0, 1.0)]);
+    let minute = piece_of(3_600_000, MINUTE_MS, 1000, "f64", &[(3_600_000, 2.0)]);
+    let mut broken = piece_of(7_200_000, MINUTE_MS, 1000, "f64", &[(7_200_000, 3.0)]);
+    broken.count = 0;
+    let out = roll_up(
+        &[hourly, minute, broken],
+        None,
+        &spec(MINUTE_MS, 0, 3_600_000, 3_660_000, Integration::None),
+    )
+    .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].bucket_start_ms, 3_600_000);
+}
+
 #[test]
 fn f_empty_buckets_produce_no_row_and_out_of_range_pieces_are_ignored() {
     let a = piece_of(T10, HOUR_MS, 1000, "f64", &[(T10, 1.0)]);
