@@ -3,9 +3,11 @@
 //!
 //! 部品（印・名前・世代・書き出し・読み分けの述語）は共通の crate `banto-tarchive` にあり、
 //! ここはそれを ChronoGazer の置き場と時計につなぐだけ。2 段目のフォルダの操作は
-//! `banto_tarchive::ArchiveDir` を通す（①b-1）。今は**置き場がパス（[`DataPlace::Path`]、
-//! デスクトップ版）のときだけ**動かし、`PathDir` を使う。サービスの握ったフォルダ
-//! （[`DataPlace::Managed`]）の `ArchiveDir` の実装と配線は ①b-2（エンジンの配線で起こさない）。
+//! `banto_tarchive::ArchiveDir` を通す（①b-1）。置き場の根は [`archive_root`] が置き場の形で選ぶ:
+//! パス（[`DataPlace::Path`]、デスクトップ版）は `PathDir`、サービスの握ったフォルダ
+//! （[`DataPlace::Managed`]）は [`ManagedArchiveDir`]（①b-2。握ったハンドルの下に 1 段ずつ辿らずに
+//! 開いて・作る。記述子・付け替えとの関係は [`managed_dir`] のモジュール doc）。どちらも同じ
+//! 巡回・止め方・A1 の排他で動く。
 //!
 //! **永続の保証の限界**: Windows の `ArchiveDir::sync` は何もせず、印を読み戻せたことは永続の
 //! 証明ではない。有効な印を見つけた巡回は年月のフォルダの確定をやり直す（`resync_archive_dir`。
@@ -71,7 +73,6 @@
 //!   重なりの補正の集計（③）もここではしない。
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,6 +88,10 @@ use banto_tstore::{Clock, DataFileInfo, DataPlace, LocalDate, SystemClock, TsRea
 use tokio::sync::watch;
 
 use crate::collect::CollectorService;
+
+pub mod managed_dir;
+
+pub use managed_dir::ManagedArchiveDir;
 
 /// 締める猶予: D 日を締めるのは翌日の 1 時（§4.1。定数）。
 pub const CLOSE_GRACE_MS: i64 = 3_600_000;
@@ -164,35 +169,42 @@ fn stop_requested(stop: &watch::Receiver<bool>) -> bool {
     stop.has_changed().is_err() || *stop.borrow()
 }
 
-/// 締める巡回を 1 回行う（モジュール doc「1 ファイルの扱い」）。`data_dir` は tstore の置き場
-/// （パス）で、2 段目はその下の [`ARCHIVE_DIR`] に書く。ファイルは 1 つずつ順に扱う。
+/// 置き場の根（tstore の置き場と同じ場所）の [`ArchiveDir`]。パスは `PathDir`、握ったフォルダは
+/// [`ManagedArchiveDir`]（同じ握ったハンドルを共有する）。
+pub fn archive_root(place: &DataPlace) -> Arc<dyn ArchiveDir> {
+    match place {
+        DataPlace::Path(path) => PathDir::shared(path.clone()),
+        DataPlace::Managed { dir, .. } => ManagedArchiveDir::shared(Arc::clone(dir)),
+    }
+}
+
+/// 締める巡回を 1 回行う（モジュール doc「1 ファイルの扱い」）。`place` は tstore の置き場
+/// で、2 段目はその下の [`ARCHIVE_DIR`] に書く。ファイルは 1 つずつ順に扱う。
 pub async fn close_pass(
-    data_dir: &Path,
+    place: &DataPlace,
     clock: &dyn Clock,
     pinned: &[LocalDate],
     stop: &watch::Receiver<bool>,
 ) -> PassReport {
-    close_pass_for(data_dir, clock, pinned, stop, None).await
+    close_pass_for(place, clock, pinned, stop, None).await
 }
 
 /// [`close_pass`] の、`only` があればその日付のファイルだけを対象にする版（見送った日付の
 /// やり直し。ほかのファイルは開き直さない）。
 pub async fn close_pass_for(
-    data_dir: &Path,
+    place: &DataPlace,
     clock: &dyn Clock,
     pinned: &[LocalDate],
     stop: &watch::Receiver<bool>,
     only: Option<&[LocalDate]>,
 ) -> PassReport {
-    // ①b-2 でサービスの握ったフォルダの実装に替える（ここはパスの置き場だけ）。
-    let data_root: Arc<dyn ArchiveDir> = PathDir::shared(data_dir);
-    close_pass_in(data_dir, data_root, clock, pinned, stop, only).await
+    close_pass_in(place, archive_root(place), clock, pinned, stop, only).await
 }
 
-/// [`close_pass_for`] の、置き場の根の `ArchiveDir`（`data_dir` と同じ場所）を差し込める版
+/// [`close_pass_for`] の、置き場の根の `ArchiveDir`（`place` と同じ場所）を差し込める版
 /// （試験で故障を注入する）。
 async fn close_pass_in(
-    data_dir: &Path,
+    place: &DataPlace,
     data_root: Arc<dyn ArchiveDir>,
     clock: &dyn Clock,
     pinned: &[LocalDate],
@@ -201,22 +213,19 @@ async fn close_pass_in(
 ) -> PassReport {
     let mut report = PassReport::default();
     let cutoff = closing_cutoff(clock);
-    let place = DataPlace::Path(data_dir.to_path_buf());
+    let place_name = place.path().display().to_string();
     let files = {
         let place = place.clone();
         match tokio::task::spawn_blocking(move || place.list_data_files()).await {
             Ok(Ok(files)) => files,
             Ok(Err(err)) => {
-                report
-                    .failed
-                    .push((data_dir.display().to_string(), err.to_string()));
+                report.failed.push((place_name, err.to_string()));
                 return report;
             }
             Err(err) => {
-                report.failed.push((
-                    data_dir.display().to_string(),
-                    format!("一覧の処理が異常終了しました: {err}"),
-                ));
+                report
+                    .failed
+                    .push((place_name, format!("一覧の処理が異常終了しました: {err}")));
                 return report;
             }
         }
@@ -237,7 +246,7 @@ async fn close_pass_in(
             break;
         }
         let name = file_name_of(&info);
-        match close_file(&place, &data_root, &name, clock, stop).await {
+        match close_file(place, &data_root, &name, clock, stop).await {
             Ok(FileOutcome::UpToDate) => report.up_to_date += 1,
             Ok(FileOutcome::Exported {
                 generation,
@@ -705,9 +714,9 @@ fn retry_due(at_ms: Option<i64>, now_ms: i64, retry: Duration) -> bool {
 
 /// 起動時 + 締める日付の境が変わるたびに巡回し続ける（止め方はモジュール doc）。呼び出し側が
 /// spawn する（[`crate::retention::spawn_holding`]）。
-pub async fn run(collect: CollectorService, data_dir: PathBuf, stop: watch::Receiver<bool>) {
+pub async fn run(collect: CollectorService, place: DataPlace, stop: watch::Receiver<bool>) {
     run_with(
-        data_dir,
+        place,
         pinned_for(collect),
         Arc::new(SystemClock),
         CHECK_INTERVAL,
@@ -720,7 +729,7 @@ pub async fn run(collect: CollectorService, data_dir: PathBuf, stop: watch::Rece
 
 /// [`run`] の締めない日付の口・時計・間隔を差し替えられる版（試験用に公開）。
 pub async fn run_with(
-    data_dir: PathBuf,
+    place: DataPlace,
     pinned: PinnedDates,
     clock: Arc<dyn Clock>,
     interval: Duration,
@@ -746,7 +755,7 @@ pub async fn run_with(
             retry_after,
         ) {
             let pinned_dates = pinned().await;
-            let report = close_pass(&data_dir, clock.as_ref(), &pinned_dates, &stop).await;
+            let report = close_pass(&place, clock.as_ref(), &pinned_dates, &stop).await;
             if report.stopped {
                 return;
             }
@@ -764,7 +773,7 @@ pub async fn run_with(
             // 見送った日付だけ（書き手が解放したかもしれない）。
             let pinned_dates = pinned().await;
             let report = close_pass_for(
-                &data_dir,
+                &place,
                 clock.as_ref(),
                 &pinned_dates,
                 &stop,

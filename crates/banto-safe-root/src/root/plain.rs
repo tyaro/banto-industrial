@@ -234,6 +234,16 @@ pub(super) fn rename_no_replace(dir: &Path, from: &str, to: &str) -> Result<bool
     Ok(true)
 }
 
+/// [`ManagedDir::exists`] の Plain（リンクを辿らずに見る）。
+pub(super) fn exists(dir: &Path, name: &str) -> Result<bool> {
+    check_name(name)?;
+    match std::fs::symlink_metadata(dir.join(name)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io(IoOp::OpenFile)(e)),
+    }
+}
+
 pub(super) fn list(dir: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(dir).map_err(io(IoOp::ListDir))? {

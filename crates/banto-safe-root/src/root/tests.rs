@@ -547,3 +547,52 @@ fn plain_rename_no_replace_moves_but_never_replaces() {
         assert!(d.rename_no_replace(from, to).is_err(), "{from} {to}");
     }
 }
+
+/// 子のフォルダの口と `exists` の Plain（#1306 段 3 ①b-2）: 無ければ `None`・作る・開き直す・
+/// ファイルが塞いでいれば断る・名前でないものは断る。
+#[test]
+fn plain_child_dirs_and_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = open_root(&plain_spec(dir.path().join("root"))).unwrap();
+    let d = root.as_dir();
+    assert!(d.open_child_dir("y").unwrap().is_none());
+    assert!(!d.exists("y").unwrap());
+    let y = d.ensure_child_dir("y", None).unwrap();
+    assert!(d.final_path().join("y").is_dir());
+    assert_eq!(y.path(), d.path().join("y"));
+    assert!(d.exists("y").unwrap());
+    let m = y.ensure_child_dir("m", None).unwrap();
+    m.write_atomic("f", b"x").unwrap();
+    assert!(m.exists("f").unwrap());
+    let reopened = d.open_child_dir("y").unwrap().expect("ある");
+    assert!(reopened
+        .open_child_dir("m")
+        .unwrap()
+        .expect("ある")
+        .exists("f")
+        .unwrap());
+    assert!(d.ensure_child_dir("y", None).is_ok(), "あれば開く");
+
+    std::fs::write(d.final_path().join("file"), b"x").unwrap();
+    assert!(d.exists("file").unwrap());
+    for result in [
+        d.open_child_dir("file"),
+        d.ensure_child_dir("file", None).map(Some),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(SafeRootError::Refused {
+                    refusal: Refusal::NotADirectory,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+    for bad in ["", "..", "a/b", "a\\b", "x."] {
+        assert!(d.open_child_dir(bad).is_err(), "{bad}");
+        assert!(d.ensure_child_dir(bad, None).is_err(), "{bad}");
+        assert!(d.exists(bad).is_err(), "{bad}");
+    }
+}

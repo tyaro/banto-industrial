@@ -6,6 +6,7 @@ use banto_tarchive::CheckedManifest;
 use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
 use std::cell::RefCell;
 use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -94,6 +95,46 @@ fn stop_rx() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     watch::channel(false)
 }
 
+/// パスの置き場（デスクトップ版）。
+fn place(data: &Path) -> DataPlace {
+    DataPlace::Path(data.to_path_buf())
+}
+
+/// 同じ巡回を、パスの置き場と握ったフォルダの置き場（Plain、Windows は Guarded も）で回すための
+/// 置き場の一覧。`parent` の下の `root\data` を置き場にし、tstore のファイルは試験がパスで書く。
+/// 返す `SafeRoot` は握りを保つために持ち続ける。
+fn places(
+    parent: &Path,
+) -> Vec<(
+    String,
+    PathBuf,
+    DataPlace,
+    Option<banto_safe_root::SafeRoot>,
+)> {
+    let path_data = parent.join("path").join("data");
+    std::fs::create_dir_all(&path_data).unwrap();
+    let mut out = vec![(
+        "Path".to_string(),
+        path_data.clone(),
+        place(&path_data),
+        None,
+    )];
+    for mode in super::managed_dir::tests::modes() {
+        let (root, data) =
+            super::managed_dir::tests::held_data(&parent.join(format!("{mode:?}")), mode);
+        out.push((
+            format!("Managed {mode:?}"),
+            data.final_path().to_path_buf(),
+            DataPlace::Managed {
+                dir: data,
+                expected: None,
+            },
+            Some(root),
+        ));
+    }
+    out
+}
+
 fn month_dir(data: &Path) -> PathBuf {
     data.join(ARCHIVE_DIR).join("2026").join("07")
 }
@@ -174,7 +215,7 @@ async fn a_closed_day_is_exported_with_a_valid_manifest_and_readable_values() {
 
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
     assert!(report.failed.is_empty(), "{report:?}");
 
@@ -209,10 +250,10 @@ async fn a_second_pass_does_not_write_a_new_generation() {
     write_day(data.path(), DAY1_MS, 3).await;
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
-    close_pass(data.path(), &clock, &[], &stop).await;
+    close_pass(&place(data.path()), &clock, &[], &stop).await;
 
     clock.advance_ms(DAY_MS);
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert!(report.exported.is_empty(), "{report:?}");
     assert_eq!(report.up_to_date, 1);
     assert_eq!(manifest_names(data.path()).len(), 1);
@@ -226,7 +267,7 @@ async fn a_rewrite_behind_the_writer_produces_generation_2_with_the_new_value() 
     write_day(data.path(), DAY1_MS, 3).await;
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
-    close_pass(data.path(), &clock, &[], &stop).await;
+    close_pass(&place(data.path()), &clock, &[], &stop).await;
     let first = valid_for(data.path(), D1_FILE).await.expect("世代 1");
 
     {
@@ -247,7 +288,7 @@ async fn a_rewrite_behind_the_writer_produces_generation_2_with_the_new_value() 
     assert!(valid_for(data.path(), D1_FILE).await.is_none());
 
     clock.advance_ms(HOUR_MS);
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert_eq!(report.exported, vec![(D1_FILE.to_string(), 2)]);
     let second = valid_for(data.path(), D1_FILE).await.expect("世代 2");
     assert_eq!(second.generation, 2);
@@ -273,13 +314,13 @@ async fn today_and_yesterday_before_1am_are_not_closed() {
 
     // 07-13 00:59: 昨日（07-12）はまだ 1 時前、今日（07-13）は締めない。
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS - 60_000, OFFSET_MS);
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert_eq!(report, PassReport::default());
     assert!(manifest_names(data.path()).is_empty());
 
     // 07-13 01:00: 昨日だけ締める。
     clock.set_now_ms(NEXT_MIDNIGHT_MS + HOUR_MS);
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
 }
 
@@ -301,7 +342,7 @@ async fn a_date_the_writer_holds_is_not_closed() {
 
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + 2 * HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
-    let report = close_pass(data.path(), &clock, &pinned, &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &pinned, &stop).await;
     assert_eq!(
         report,
         PassReport {
@@ -319,7 +360,7 @@ async fn a_file_without_rows_gets_a_manifest_with_an_empty_list() {
     write_day(data.path(), DAY1_MS, 0).await;
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
     let manifest = valid_for(data.path(), D1_FILE).await.expect("有効な印");
     assert!(manifest.groups.is_empty());
@@ -347,7 +388,7 @@ async fn an_unreadable_manifest_still_counts_for_the_next_generation() {
 
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert_eq!(report.exported, vec![(D1_FILE.to_string(), 2)]);
 }
 
@@ -358,7 +399,7 @@ async fn a_pass_stops_before_exporting_when_asked() {
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
     let (tx, stop) = stop_rx();
     tx.send_replace(true);
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     assert!(report.stopped);
     assert!(manifest_names(data.path()).is_empty());
 }
@@ -403,7 +444,7 @@ async fn the_task_closes_at_startup_and_stops_on_the_signal() {
     let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
     let (tx, stop) = stop_rx();
     let task = tokio::spawn(run_with(
-        data.path().to_path_buf(),
+        place(data.path()),
         no_pinned(),
         clock,
         Duration::from_millis(10),
@@ -434,7 +475,7 @@ async fn the_task_stops_when_the_sender_is_dropped() {
     let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
     let (tx, stop) = stop_rx();
     let task = tokio::spawn(run_with(
-        data.path().to_path_buf(),
+        place(data.path()),
         no_pinned(),
         clock,
         Duration::from_secs(3_600),
@@ -470,7 +511,7 @@ async fn a_stop_after_the_last_chunk_does_not_publish_and_the_next_pass_writes_g
             tx.send_replace(true);
         }));
     });
-    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
     BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
     assert!(report.stopped);
     assert!(report.exported.is_empty());
@@ -484,7 +525,7 @@ async fn a_stop_after_the_last_chunk_does_not_publish_and_the_next_pass_writes_g
     );
 
     let (_tx2, stop2) = stop_rx();
-    let report = close_pass(data.path(), &clock, &[], &stop2).await;
+    let report = close_pass(&place(data.path()), &clock, &[], &stop2).await;
     assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
 }
 
@@ -508,7 +549,7 @@ async fn a_deferred_date_is_picked_up_within_the_same_day_without_a_duplicate() 
     };
     let (tx, stop) = stop_rx();
     let task = tokio::spawn(run_with(
-        data.path().to_path_buf(),
+        place(data.path()),
         pinned,
         clock.clone(),
         Duration::from_millis(10),
@@ -570,7 +611,7 @@ async fn a_failed_partial_pass_does_not_push_back_the_full_retry() {
     };
     let (tx, stop) = stop_rx();
     let task = tokio::spawn(run_with(
-        data.path().to_path_buf(),
+        place(data.path()),
         pinned,
         clock.clone(),
         Duration::from_millis(10),
@@ -708,7 +749,7 @@ async fn a_sync_failure_after_the_manifest_rename_is_retried_by_the_next_pass() 
 
     // 1 回目: 印の改名の後の確定だけ失敗 → failed（印は読める）。
     let (root, _faults) = faulty_root(data.path(), 1);
-    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    let report = close_pass_in(&place(data.path()), root, &clock, &[], &stop, None).await;
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert_eq!(report.up_to_date, 0);
     assert!(valid_for(data.path(), D1_FILE).await.is_some());
@@ -718,7 +759,7 @@ async fn a_sync_failure_after_the_manifest_rename_is_retried_by_the_next_pass() 
     faults2
         .manifest_renamed
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    let report = close_pass_in(&place(data.path()), root, &clock, &[], &stop, None).await;
     assert!(report.failed.is_empty(), "{report:?}");
     assert_eq!(report.up_to_date, 1);
     assert!(report.exported.is_empty());
@@ -732,7 +773,7 @@ async fn a_sync_failure_on_the_resync_keeps_the_file_failed() {
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
     let (root, _faults) = faulty_root(data.path(), 1);
-    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    let report = close_pass_in(&place(data.path()), root, &clock, &[], &stop, None).await;
     assert_eq!(report.failed.len(), 1, "{report:?}");
 
     // 2 回目も確定が失敗 → UpToDate にならず failed。
@@ -740,7 +781,218 @@ async fn a_sync_failure_on_the_resync_keeps_the_file_failed() {
     faults2
         .manifest_renamed
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    let report = close_pass_in(&place(data.path()), root, &clock, &[], &stop, None).await;
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert_eq!(report.up_to_date, 0);
+}
+
+// --- #1306 段 3 ①b-2: 握ったフォルダの置き場でも同じ結果 ------------------------------------
+
+/// 書き出し・2 回目の巡回・元の書き換え（世代 2）を、パスの置き場と握ったフォルダの置き場で
+/// 回し、同じ結果（世代・成果物の名前と種類・値）になる。`close_tree` が年月のフォルダに置く
+/// 印のファイル（`MARKER_NAME`）があっても、印の一覧・世代の数えに混ざらない。
+#[tokio::test]
+async fn every_place_exports_rewrites_and_skips_the_same_way() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut layouts = Vec::new();
+    for (label, data, place, _root) in places(temp.path()) {
+        write_day(&data, DAY1_MS, 3).await;
+        let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+        let (_tx, stop) = stop_rx();
+        let report = close_pass(&place, &clock, &[], &stop).await;
+        assert_eq!(
+            report.exported,
+            vec![(D1_FILE.to_string(), 1)],
+            "{label}: {report:?}"
+        );
+        assert!(report.failed.is_empty(), "{label}: {report:?}");
+        let first = valid_for(&data, D1_FILE).await.expect("世代 1");
+        assert_eq!(
+            read_raw_column(&raw_path(&data, &first, "g1"), "temp"),
+            vec![Some(0.0), Some(1.0), Some(2.0)],
+            "{label}"
+        );
+
+        // 付け替えの印のファイルが年月のフォルダにあっても、2 回目は何も書かない。
+        std::fs::write(month_dir(&data).join(banto_safe_root::MARKER_NAME), b"").unwrap();
+        clock.advance_ms(HOUR_MS);
+        let report = close_pass(&place, &clock, &[], &stop).await;
+        assert!(report.exported.is_empty(), "{label}: {report:?}");
+        assert!(report.failed.is_empty(), "{label}: {report:?}");
+        assert_eq!(report.up_to_date, 1, "{label}");
+
+        // 書き手を通さず書き換える → 世代 2。
+        {
+            use sqlx::Connection;
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join(D1_FILE));
+            let mut conn = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE samples_1 SET c1 = 99 WHERE ptime = ?")
+                .bind(DAY1_MS + 1000)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+        }
+        clock.advance_ms(HOUR_MS);
+        let report = close_pass(&place, &clock, &[], &stop).await;
+        assert_eq!(
+            report.exported,
+            vec![(D1_FILE.to_string(), 2)],
+            "{label}: {report:?}"
+        );
+        let second = valid_for(&data, D1_FILE).await.expect("世代 2");
+        assert_eq!(
+            read_raw_column(&raw_path(&data, &second, "g1"), "temp"),
+            vec![Some(0.0), Some(99.0), Some(2.0)],
+            "{label}"
+        );
+        assert_eq!(manifest_names(&data).len(), 2, "{label}");
+        // 一時のファイルは残らない。
+        let leftovers: Vec<_> = std::fs::read_dir(month_dir(&data))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{label}: {leftovers:?}");
+
+        let layout = |m: &Manifest| -> Vec<(String, ArtifactKind, String)> {
+            let mut files: Vec<_> = m
+                .files
+                .iter()
+                .map(|f| {
+                    // 2 つ目の要素は元のファイルの ID から決まる（tstore のファイルごとに違う）。
+                    let mut parts: Vec<&str> = f.path.split('.').collect();
+                    parts.remove(1);
+                    (parts.join("."), f.kind, f.group_key.clone())
+                })
+                .collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            files
+        };
+        layouts.push((label, layout(&first), layout(&second)));
+    }
+    let (first_label, first, second) = &layouts[0];
+    for (label, a, b) in &layouts[1..] {
+        assert_eq!(a, first, "{label} と {first_label} で世代 1 が違う");
+        assert_eq!(b, second, "{label} と {first_label} で世代 2 が違う");
+    }
+}
+
+/// 2 段目の置き場の位置にファイルがあれば、どの置き場でも失敗として数え（後でやり直す）、
+/// 何も公開しない。
+#[tokio::test]
+async fn every_place_fails_when_a_file_blocks_the_archive_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(temp.path()) {
+        write_day(&data, DAY1_MS, 2).await;
+        std::fs::write(data.join(ARCHIVE_DIR), b"not a directory").unwrap();
+        let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+        let (_tx, stop) = stop_rx();
+        let report = close_pass(&place, &clock, &[], &stop).await;
+        assert_eq!(report.failed.len(), 1, "{label}: {report:?}");
+        assert!(report.exported.is_empty(), "{label}");
+        assert_eq!(
+            std::fs::read(data.join(ARCHIVE_DIR)).unwrap(),
+            b"not a directory",
+            "{label}"
+        );
+    }
+}
+
+/// 常駐の処理（`run_with`）も握ったフォルダの置き場で起動時に書き出し、止める合図で止まる。
+#[tokio::test]
+async fn the_task_runs_on_a_managed_place() {
+    let temp = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(temp.path()).into_iter().skip(1) {
+        write_day(&data, DAY1_MS, 2).await;
+        let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
+        let (tx, stop) = stop_rx();
+        let task = tokio::spawn(run_with(
+            place,
+            no_pinned(),
+            clock,
+            Duration::from_millis(10),
+            RETRY_AFTER,
+            DEFERRED_RETRY,
+            stop,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while manifest_names(&data).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: 起動時の巡回が終わらない"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("止める合図で止まる")
+            .unwrap();
+        assert_eq!(manifest_names(&data).len(), 1, "{label}");
+    }
+}
+
+/// 設定モード ⇔ 運用モードの付け替えが 2 段目の木（`archive\YYYY\MM\*.parquet`・印）を扱える
+/// （Windows の Guarded）。1 周目（`scan_tree`、読むだけ・昇格は要らない）は問題なしで通る。
+/// 締める・緩める（所有者を Administrators へ移すので昇格した管理者だけ。CI で確かめる）は
+/// 止まらず・飛ばさず、締めた後に `close_tree` が年月のフォルダに置いた印のファイルがあっても
+/// 巡回は有効な印を見つけ、書き換えれば新しい世代を書ける（`data` は握ったまま。サービスと同じ）。
+#[cfg(windows)]
+#[tokio::test]
+async fn the_archive_tree_passes_scan_and_survives_close_and_relax() {
+    use banto_safe_root::{AbortReason, Mode, ModeAccess, StopSignal};
+    let temp = tempfile::tempdir().unwrap();
+    let (root, data) = super::managed_dir::tests::held_data(temp.path(), Mode::Guarded);
+    let data_path = data.final_path().to_path_buf();
+    let place = DataPlace::Managed {
+        dir: data.clone(),
+        expected: None,
+    };
+    write_day(&data_path, DAY1_MS, 3).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_eq!(
+        report.exported,
+        vec![(D1_FILE.to_string(), 1)],
+        "{report:?}"
+    );
+
+    let pinned = root.pinned().expect("Guarded");
+    let no_stop = || StopSignal::None;
+    let scanned = pinned.scan_tree(&no_stop, &mut |_| {});
+    assert!(scanned.is_ok(), "1 周目で問題になった: {scanned:?}");
+
+    let me = banto_safe_root::acl::current_user_sid().unwrap();
+    let mode = ModeAccess::for_users([me]).expect("相手");
+    match pinned.close_tree(&mode, &no_stop, &mut |_| {}) {
+        Ok(_) => {}
+        Err(abort)
+            if abort.written == 0
+                && matches!(abort.reason, AbortReason::Io(_))
+                && std::env::var_os("CI").is_none() =>
+        {
+            eprintln!("skip: 締めるのは昇格した管理者だけ（{abort:?}）- CI で確かめる");
+            return;
+        }
+        Err(abort) => panic!("2 周目が止まった: {abort:?}"),
+    }
+    assert!(
+        month_dir(&data_path)
+            .join(banto_safe_root::MARKER_NAME)
+            .is_file(),
+        "年月のフォルダに印が無い"
+    );
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_eq!(report.up_to_date, 1, "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+
+    let relaxed = pinned.relax_tree(&mode, &mut |_| {}).expect("緩める");
+    assert!(relaxed.skipped.is_empty(), "{relaxed:?}");
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_eq!(report.up_to_date, 1, "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
 }
