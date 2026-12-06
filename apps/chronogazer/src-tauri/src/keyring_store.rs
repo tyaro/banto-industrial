@@ -24,7 +24,8 @@ use banto_core::BantoError;
 /// derived from `CARGO_PKG_NAME` on purpose: renaming the crate must not
 /// silently orphan credentials users already saved in their OS keyring.
 /// Changed once from `dev.tyaro.chronogazer` on purpose (bundle-id rename,
-/// 2026-12-06): nothing was distributed yet, so no saved credentials carry over.
+/// 2026-12-06): not yet deployed in the field (only alpha test machines), so
+/// saved credentials do not carry over and must be entered again.
 const SERVICE_NAME: &str = "com.bantoworks.chronogazer";
 
 /// Turns any `keyring::Error` (backend missing, permission denied, no entry
