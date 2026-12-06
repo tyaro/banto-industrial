@@ -4,7 +4,23 @@
 use super::*;
 use banto_tarchive::CheckedManifest;
 use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
+use std::cell::RefCell;
 use std::fs::File;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+thread_local! {
+    /// `export` の公開の直前に呼ぶ試験用の口（試験ごとのスレッドだけに効く）。
+    static BEFORE_PUBLISH: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn before_publish_hook() {
+    BEFORE_PUBLISH.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+}
 
 const OFFSET_MS: i64 = 9 * 3_600_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -273,7 +289,13 @@ async fn a_date_the_writer_holds_is_not_closed() {
     let clock = ManualClock::new(NEXT_MIDNIGHT_MS + 2 * HOUR_MS, OFFSET_MS);
     let (_tx, stop) = stop_rx();
     let report = close_pass(data.path(), &clock, &pinned, &stop).await;
-    assert_eq!(report, PassReport::default());
+    assert_eq!(
+        report,
+        PassReport {
+            deferred: vec![LocalDate::new(2026, 7, 12)],
+            ..PassReport::default()
+        }
+    );
     assert!(manifest_names(data.path()).is_empty());
     writer.close().await.unwrap();
 }
@@ -373,6 +395,7 @@ async fn the_task_closes_at_startup_and_stops_on_the_signal() {
         clock,
         Duration::from_millis(10),
         RETRY_AFTER,
+        DEFERRED_RETRY,
         stop,
     ));
     // 起動時の巡回で印ができるまで待つ（上限つき）。
@@ -403,6 +426,7 @@ async fn the_task_stops_when_the_sender_is_dropped() {
         clock,
         Duration::from_secs(3_600),
         RETRY_AFTER,
+        DEFERRED_RETRY,
         stop,
     ));
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -420,4 +444,99 @@ fn closable_dates_skip_pinned_and_the_cutoff_day() {
     assert!(is_closable(d, cutoff, &[]));
     assert!(!is_closable(d, cutoff, &[d]));
     assert!(!is_closable(cutoff, cutoff, &[]));
+}
+
+#[tokio::test]
+async fn a_stop_after_the_last_chunk_does_not_publish_and_the_next_pass_writes_generation_1() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (tx, stop) = stop_rx();
+    BEFORE_PUBLISH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            tx.send_replace(true);
+        }));
+    });
+    let report = close_pass(data.path(), &clock, &[], &stop).await;
+    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+    assert!(report.stopped);
+    assert!(report.exported.is_empty());
+    assert!(manifest_names(data.path()).is_empty());
+    let leftovers: Vec<_> = std::fs::read_dir(month_dir(data.path()))
+        .map(|dir| dir.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "一時のファイルが残った: {leftovers:?}"
+    );
+
+    let (_tx2, stop2) = stop_rx();
+    let report = close_pass(data.path(), &clock, &[], &stop2).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
+}
+
+#[tokio::test]
+async fn a_deferred_date_is_picked_up_within_the_same_day_without_a_duplicate() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 2).await;
+    let d1 = LocalDate::new(2026, 7, 12);
+    let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
+    let held = Arc::new(Mutex::new(vec![d1]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pinned: PinnedDates = {
+        let (held, calls) = (held.clone(), calls.clone());
+        Arc::new(move || {
+            let (held, calls) = (held.clone(), calls.clone());
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                held.lock().unwrap().clone()
+            })
+        })
+    };
+    let (tx, stop) = stop_rx();
+    let task = tokio::spawn(run_with(
+        data.path().to_path_buf(),
+        pinned,
+        clock.clone(),
+        Duration::from_millis(10),
+        RETRY_AFTER,
+        DEFERRED_RETRY,
+        stop,
+    ));
+    let wait = |what: &'static str, cond: Box<dyn Fn() -> bool>| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    {
+        let calls = calls.clone();
+        wait(
+            "01:00 の巡回が終わらない",
+            Box::new(move || calls.load(Ordering::SeqCst) >= 1),
+        )
+        .await;
+    }
+    assert!(manifest_names(data.path()).is_empty());
+    // 書き手が解放し、5 分後（同じ日）になる。
+    held.lock().unwrap().clear();
+    clock.set_now_ms(NEXT_MIDNIGHT_MS + HOUR_MS + 5 * 60_000);
+    {
+        let path = data.path().to_path_buf();
+        wait(
+            "見送った日付を拾わない",
+            Box::new(move || manifest_names(&path).len() == 1),
+        )
+        .await;
+    }
+    // さらに巡回しても重複（世代 2）は作らない。
+    clock.set_now_ms(NEXT_MIDNIGHT_MS + 3 * HOUR_MS);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(manifest_names(data.path()).len(), 1);
+    tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("止まる")
+        .unwrap();
 }

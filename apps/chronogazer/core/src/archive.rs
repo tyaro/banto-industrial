@@ -18,6 +18,10 @@
 //!   （保持の掃除 [`crate::retention`] と同じく、時計は [`CHECK_INTERVAL`] ごとに見るだけ）。
 //!   巡回で失敗したファイルがあれば、次の日を待たず [`RETRY_AFTER`] 後にもう一度巡回する
 //!   （毎分やり直してログをあふれさせない）。
+//! * 締める対象の日付なのに書き手が開いていて見送った日付（[`PassReport::deferred`]）は、
+//!   翌日の 1 時を待たず [`DEFERRED_RETRY`] 後に**その日付だけ**もう一度巡回する（書き手が
+//!   解放した日付を同じ日のうちに拾う。失敗のやり直しとは別に数え、両方あれば両方守る。
+//!   境が変わった全体の巡回は両方を含むので、見送りの状態はその結果で置き換える）。
 //!
 //! # 1 ファイルの扱い（[`close_pass`]）
 //!
@@ -52,7 +56,9 @@
 //!   A1 の排他を持つ。[`crate::retention::spawn_holding`] を共用する）。ただし 1 ファイルの
 //!   書き出しは数秒かかりうるので、**ファイルの間と行の塊の間でも合図を見て**、途中なら
 //!   その世代を公開せず一時のファイルを消して抜ける（印を置く前なので、途中で止めても読み手には
-//!   何も見えない）。sqlx の文の途中で future を落とすことはしない（保持の掃除と同じ理由）。
+//!   何も見えない）。最後の塊の後も、`publish_generation` を呼ぶ**直前**にもう一度見る。
+//!   **公開（一時の名前 → 改名 → 印）を始めたら合図が来ても中断せず最後まで終える**（途中で
+//!   やめると印の無い成果物や半端な改名が残るため）。sqlx の文の途中で future を落とすことはしない（保持の掃除と同じ理由）。
 //! * 失敗はログ（標準エラー出力）に出すだけで、収集を止めない。失敗したファイルは次の巡回で
 //!   やり直す（同じ世代の番号で、印の無い一時のファイルは置き換えられる）。
 //! * 保持の削除（`retention`）は**変えない**（§12 の 3 の ②）。古い世代の掃除（④）・時刻の
@@ -85,6 +91,9 @@ pub const CHECK_INTERVAL: Duration = crate::retention::CHECK_INTERVAL;
 
 /// 巡回で失敗したファイルがあったときに、もう一度巡回するまでの間。
 pub const RETRY_AFTER: Duration = Duration::from_secs(3_600);
+
+/// 書き手が開いていて見送った日付を、その日付だけもう一度巡回するまでの間。
+pub const DEFERRED_RETRY: Duration = Duration::from_secs(300);
 
 /// 1 回に読む行の数（`GroupWriter` が 1 つのバッチにまとめる数と同じ）。
 pub const ROWS_PER_CHUNK: usize = 8_192;
@@ -141,6 +150,8 @@ pub struct PassReport {
     pub failed: Vec<(String, String)>,
     /// 止める合図で途中でやめた。
     pub stopped: bool,
+    /// 締める対象の日付（`date < cutoff`）なのに、書き手が開いていて見送ったファイルの日付。
+    pub deferred: Vec<LocalDate>,
 }
 
 /// 止める合図が立ったか（`Sender` が drop されたのも止める）。
@@ -155,6 +166,18 @@ pub async fn close_pass(
     clock: &dyn Clock,
     pinned: &[LocalDate],
     stop: &watch::Receiver<bool>,
+) -> PassReport {
+    close_pass_for(data_dir, clock, pinned, stop, None).await
+}
+
+/// [`close_pass`] の、`only` があればその日付のファイルだけを対象にする版（見送った日付の
+/// やり直し。ほかのファイルは開き直さない）。
+pub async fn close_pass_for(
+    data_dir: &Path,
+    clock: &dyn Clock,
+    pinned: &[LocalDate],
+    stop: &watch::Receiver<bool>,
+    only: Option<&[LocalDate]>,
 ) -> PassReport {
     let mut report = PassReport::default();
     let cutoff = closing_cutoff(clock);
@@ -179,10 +202,17 @@ pub async fn close_pass(
         }
     };
     let root = data_dir.join(ARCHIVE_DIR);
-    for info in files
+    let targets = files
         .into_iter()
-        .filter(|info| is_closable(info.date, cutoff, pinned))
-    {
+        .filter(|info| only.is_none_or(|only| only.contains(&info.date)))
+        .filter(|info| info.date < cutoff);
+    for info in targets {
+        if !is_closable(info.date, cutoff, pinned) {
+            if !report.deferred.contains(&info.date) {
+                report.deferred.push(info.date);
+            }
+            continue;
+        }
         if stop_requested(stop) {
             report.stopped = true;
             break;
@@ -457,7 +487,8 @@ fn discard_temps(dir: &Path, source: &SourceRef, generation: u32, groups: &[RawG
 }
 
 /// 1 つの読み取りのトランザクションで版と全部のグループの行を読み、新しい世代を書いて公開する。
-/// 止める合図でやめたら `Ok(false)`（一時のファイルは消す）。
+/// 止める合図でやめたら `Ok(false)`（一時のファイルは消す）。合図は公開の直前にも見るが、
+/// **公開を始めたら中断せず最後まで終える**。
 async fn export(
     reader: &TsReader,
     root: &Path,
@@ -561,6 +592,15 @@ async fn export(
         let _ = blocking(move || discard_temps(&dir, &source, generation, &groups)).await;
         return Err(err.to_string());
     }
+    // 公開を始めたら止めない。始める前の最後の確かめ（最後の塊の後・圧縮の間に合図が来ていた
+    // 場合）。
+    #[cfg(test)]
+    tests::before_publish_hook();
+    if stop_requested(stop) {
+        let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
+        let _ = blocking(move || discard_temps(&dir, &source, generation, &groups)).await;
+        return Ok(false);
+    }
     let source_version = match (data_version, hasher) {
         (Some(version), _) => SourceVersion::DataVersion(version),
         (None, Some(hasher)) => hasher.finish_version(),
@@ -602,6 +642,12 @@ pub fn needs_pass(
         || retry_at_ms.is_some_and(|at| now_ms >= at || now_ms < at.saturating_sub(retry_ms))
 }
 
+/// 見送りのやり直しの時刻を過ぎたか（時計が時刻より `retry` 以上前へ戻ったときも）。
+fn retry_due(at_ms: Option<i64>, now_ms: i64, retry: Duration) -> bool {
+    let retry_ms = i64::try_from(retry.as_millis()).unwrap_or(i64::MAX);
+    at_ms.is_some_and(|at| now_ms >= at || now_ms < at.saturating_sub(retry_ms))
+}
+
 /// 起動時 + 締める日付の境が変わるたびに巡回し続ける（止め方はモジュール doc）。呼び出し側が
 /// spawn する（[`crate::retention::spawn_holding`]）。
 pub async fn run(collect: CollectorService, data_dir: PathBuf, stop: watch::Receiver<bool>) {
@@ -611,6 +657,7 @@ pub async fn run(collect: CollectorService, data_dir: PathBuf, stop: watch::Rece
         Arc::new(SystemClock),
         CHECK_INTERVAL,
         RETRY_AFTER,
+        DEFERRED_RETRY,
         stop,
     )
     .await
@@ -623,10 +670,14 @@ pub async fn run_with(
     clock: Arc<dyn Clock>,
     interval: Duration,
     retry_after: Duration,
+    deferred_retry: Duration,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut last_cutoff: Option<LocalDate> = None;
     let mut retry_at_ms: Option<i64> = None;
+    let mut deferred: Vec<LocalDate> = Vec::new();
+    let mut deferred_at_ms: Option<i64> = None;
+    let after_ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
     loop {
         if stop.has_changed().is_err() || *stop.borrow_and_update() {
             return;
@@ -645,11 +696,34 @@ pub async fn run_with(
                 return;
             }
             last_cutoff = Some(cutoff);
-            retry_at_ms = (!report.failed.is_empty()).then(|| {
-                clock
-                    .now_ms()
-                    .saturating_add(i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX))
-            });
+            retry_at_ms = (!report.failed.is_empty())
+                .then(|| clock.now_ms().saturating_add(after_ms(retry_after)));
+            // 全体の巡回は見送りも含むので、その結果で置き換える。
+            deferred = report.deferred;
+            deferred_at_ms = (!deferred.is_empty())
+                .then(|| clock.now_ms().saturating_add(after_ms(deferred_retry)));
+        } else if !deferred.is_empty() && retry_due(deferred_at_ms, clock.now_ms(), deferred_retry)
+        {
+            // 見送った日付だけ（書き手が解放したかもしれない）。
+            let pinned_dates = pinned().await;
+            let report = close_pass_for(
+                &data_dir,
+                clock.as_ref(),
+                &pinned_dates,
+                &stop,
+                Some(&deferred),
+            )
+            .await;
+            if report.stopped {
+                return;
+            }
+            if !report.failed.is_empty() {
+                // 失敗は失敗のやり直し（全体を 1 時間後）の条件で拾う。
+                retry_at_ms = Some(clock.now_ms().saturating_add(after_ms(retry_after)));
+            }
+            deferred = report.deferred;
+            deferred_at_ms = (!deferred.is_empty())
+                .then(|| clock.now_ms().saturating_add(after_ms(deferred_retry)));
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
