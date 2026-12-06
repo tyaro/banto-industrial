@@ -447,7 +447,9 @@ pub fn roll_up(
             match spec.integration {
                 Integration::None => {}
                 Integration::Rate { unit_ms } => {
-                    let v = piece.sum * f64::from(piece.period_ms) / unit_ms as f64;
+                    // 途中の掛け算であふれないよう、周期 ÷ 単位を先に求める。
+                    let factor = f64::from(piece.period_ms) / unit_ms as f64;
+                    let v = piece.sum * factor;
                     acc.integral = Some(acc.integral.unwrap_or(0.0) + v);
                 }
                 Integration::RingCounter { ring_size } => {

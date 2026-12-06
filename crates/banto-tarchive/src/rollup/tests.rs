@@ -436,6 +436,35 @@ fn f_overflow_across_pieces_is_non_finite() {
 }
 
 #[test]
+fn rate_conversion_does_not_overflow_in_the_middle() {
+    // 和 1e308 × 周期 1000 は途中で inf になるが、周期 ÷ 単位 = 1 なので結果は有限。
+    let p = piece_of(T10, HOUR_MS, 1000, "f64", &[(T10, 1e308)]);
+    let out = roll_up(
+        &[p],
+        None,
+        &spec(HOUR_MS, 0, T10, T11, Integration::Rate { unit_ms: 1000 }),
+    )
+    .unwrap();
+    assert_eq!(out[0].integral, Some(1e308));
+}
+
+#[test]
+fn rate_result_that_really_overflows_is_rejected() {
+    // 周期 ÷ 単位 = 3600 なので、結果そのものが有限でなくなる。
+    let p = piece_of(T10, HOUR_MS, 3_600_000, "f64", &[(T10, 1e308)]);
+    assert_eq!(
+        roll_up(
+            &[p],
+            None,
+            &spec(HOUR_MS, 0, T10, T11, Integration::Rate { unit_ms: 1000 })
+        ),
+        Err(RollupError::NonFinite {
+            bucket_start_ms: T10
+        })
+    );
+}
+
+#[test]
 fn f_invalid_integration_is_an_error() {
     for integration in [
         Integration::Rate { unit_ms: 0 },
