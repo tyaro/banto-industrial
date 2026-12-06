@@ -20,6 +20,12 @@
 //! ので、消してから改名する。[`publish_generation`]）。やり直すときは、一時の名前から全部を
 //! 書き直してから呼ぶ。
 //!
+//! **永続の保証の限界**: Windows の [`ArchiveDir::sync`] は何もしない。印を読み戻せたことは
+//! 永続の証明ではなく、改名の後の確定だけに失敗した回も次の巡回では印が読める。そこで有効な印を
+//! 見つけた巡回が [`resync_archive_dir`] で確定をやり直す（unix で確定を強めるだけ）。元（tstore）を
+//! 消す判断は、印の `written_at_ms` から 24 時間以上たち、削除の巡回で読み直して有効なとき
+//! （オーナー決定 2026-12-06、設計書 §8）に頼る。
+//!
 //! 同じ元の書き出しを同時に 2 つ走らせない（呼ぶ側の約束。締める処理は 1 つのタスク）。
 
 use std::io::{self, Read, Write};
@@ -141,6 +147,41 @@ pub fn open_archive_dir(
     year_dir
         .open_dir(&month)
         .map_err(io_error(year_dir.display_path().join(&month)))
+}
+
+/// 印のある `<YYYY>/<MM>` のフォルダの項目の確定をやり直す（根 `root`・年・月の順に
+/// [`ArchiveDir::sync`]。フォルダが無ければ何もしない）。[`publish_generation`] が印を最終の名前へ
+/// 改名した後の確定だけに失敗した回は誤りを返すが、次の巡回では印も成果物も読めるので、
+/// 「有効な印がある」だけでは確定が済んだ証拠にならない。有効な印を見つけた巡回が毎回これを呼び、
+/// 確定に失敗したらそのファイルを失敗として扱う（呼ぶ側の仕事）。unix の `sync` は `fsync` 1 回で
+/// 軽いので、毎回やってよい。
+///
+/// **Windows の `sync` は何もしない**ので、これは unix で確定を強めるだけで、印を読み戻せた
+/// ことは永続の証明ではない。元を消す判断は印の `written_at_ms` から 24 時間以上たち、削除の巡回で
+/// 読み直して有効なとき（設計書 §8）に頼る。
+pub fn resync_archive_dir(root: &dyn ArchiveDir, source: &SourceRef) -> Result<(), PublishError> {
+    let [year, month] = naming::archive_subdir(source);
+    let io_error = |name: PathBuf| {
+        move |source| PublishError::Io {
+            name: name.display().to_string(),
+            source,
+        }
+    };
+    root.sync().map_err(io_error(root.display_path()))?;
+    let Some(year_dir) = root
+        .open_dir(&year)
+        .map_err(io_error(root.display_path().join(&year)))?
+    else {
+        return Ok(());
+    };
+    year_dir.sync().map_err(io_error(year_dir.display_path()))?;
+    let Some(month_dir) = year_dir
+        .open_dir(&month)
+        .map_err(io_error(year_dir.display_path().join(&month)))?
+    else {
+        return Ok(());
+    };
+    month_dir.sync().map_err(io_error(month_dir.display_path()))
 }
 
 /// 一時の名前で書き終えた成果物を公開し、最後に印を置く（モジュール冒頭の 2〜3）。
@@ -328,6 +369,130 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// 故障注入: 印の最終名への改名の後、`fail_syncs` 回だけ `sync` を失敗させる。
+    #[derive(Debug, Default)]
+    struct Faults {
+        manifest_renamed: std::sync::atomic::AtomicBool,
+        fail_syncs: std::sync::atomic::AtomicUsize,
+        syncs: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    #[derive(Debug)]
+    struct FaultDir {
+        inner: Arc<dyn ArchiveDir>,
+        faults: Arc<Faults>,
+    }
+
+    impl FaultDir {
+        fn wrap(inner: Arc<dyn ArchiveDir>, faults: &Arc<Faults>) -> Arc<dyn ArchiveDir> {
+            Arc::new(Self {
+                inner,
+                faults: Arc::clone(faults),
+            })
+        }
+    }
+
+    impl ArchiveDir for FaultDir {
+        fn create_new(&self, name: &str) -> io::Result<Option<fs::File>> {
+            self.inner.create_new(name)
+        }
+        fn open_read(&self, name: &str) -> io::Result<Option<fs::File>> {
+            self.inner.open_read(name)
+        }
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn remove(&self, name: &str) -> io::Result<bool> {
+            self.inner.remove(name)
+        }
+        fn rename_no_replace(&self, from: &str, to: &str) -> io::Result<bool> {
+            let done = self.inner.rename_no_replace(from, to)?;
+            if done && naming::is_manifest_file_name(to) {
+                self.faults
+                    .manifest_renamed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(done)
+        }
+        fn list_names(&self) -> io::Result<Vec<String>> {
+            self.inner.list_names()
+        }
+        fn open_dir(&self, name: &str) -> io::Result<Option<Arc<dyn ArchiveDir>>> {
+            Ok(self
+                .inner
+                .open_dir(name)?
+                .map(|dir| FaultDir::wrap(dir, &self.faults)))
+        }
+        fn ensure_dir(&self, name: &str) -> io::Result<Arc<dyn ArchiveDir>> {
+            Ok(FaultDir::wrap(self.inner.ensure_dir(name)?, &self.faults))
+        }
+        fn sync(&self) -> io::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.faults
+                .syncs
+                .lock()
+                .unwrap()
+                .push(self.inner.display_path());
+            if self.faults.manifest_renamed.load(SeqCst) {
+                let left = self.faults.fail_syncs.load(SeqCst);
+                if left > 0 {
+                    self.faults.fail_syncs.store(left - 1, SeqCst);
+                    return Err(io::Error::other("注入した sync の失敗"));
+                }
+            }
+            self.inner.sync()
+        }
+        fn display_path(&self) -> PathBuf {
+            self.inner.display_path()
+        }
+    }
+
+    #[test]
+    fn a_failed_sync_after_the_manifest_rename_is_retried_by_resync() {
+        let root = tempfile::tempdir().unwrap();
+        let faults = Arc::new(Faults::default());
+        faults
+            .fail_syncs
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let root_dir = FaultDir::wrap(PathDir::shared(root.path()), &faults);
+        let m = sample(1);
+        let dir = ensure_archive_dir(&*root_dir, &m.source).unwrap();
+        write_temps(&dir.display_path(), &m);
+
+        let err = publish_generation(&*dir, &m).unwrap_err();
+        assert!(matches!(err, PublishError::Io { .. }), "{err:?}");
+        // 印は最終の名前で残り、読める（これだけでは確定した証拠にならない）。
+        assert!(read_manifest(&*dir, &m.file_name()).is_ok());
+        assert!(dir.exists(&m.file_name()).unwrap());
+
+        let before = faults.syncs.lock().unwrap().len();
+        resync_archive_dir(&*root_dir, &m.source).unwrap();
+        let after = faults.syncs.lock().unwrap().clone();
+        // 根・年・月の順に 3 回。
+        assert_eq!(after.len() - before, 3, "{after:?}");
+        assert_eq!(after.last().unwrap(), &dir.display_path());
+    }
+
+    #[test]
+    fn resync_fails_when_the_sync_fails_again_and_is_a_noop_without_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let faults = Arc::new(Faults::default());
+        let root_dir = FaultDir::wrap(PathDir::shared(root.path()), &faults);
+        let m = sample(1);
+        // フォルダが無ければ根の確定だけ。
+        resync_archive_dir(&*root_dir, &m.source).unwrap();
+        assert_eq!(faults.syncs.lock().unwrap().len(), 1);
+        ensure_archive_dir(&*root_dir, &m.source).unwrap();
+        faults
+            .manifest_renamed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        faults
+            .fail_syncs
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(resync_archive_dir(&*root_dir, &m.source).is_err());
+        resync_archive_dir(&*root_dir, &m.source).unwrap();
     }
 
     #[test]

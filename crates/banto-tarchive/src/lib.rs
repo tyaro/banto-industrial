@@ -104,7 +104,7 @@ pub use manifest::{
 pub use overlap::{find_overlaps, Overlap, SourceSpans};
 pub use publish::{
     ensure_archive_dir, next_generation, open_archive_dir, publish_generation, publish_steps,
-    read_manifest, PublishError, PublishStep, ReadManifestError,
+    read_manifest, resync_archive_dir, PublishError, PublishStep, ReadManifestError,
 };
 pub use raw_parquet::{
     file_column_names, ContentHasher, FileSha256, RawColumn, RawColumnMetadata, RawFileMetadata,

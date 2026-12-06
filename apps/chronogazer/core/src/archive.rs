@@ -7,6 +7,12 @@
 //! デスクトップ版）のときだけ**動かし、`PathDir` を使う。サービスの握ったフォルダ
 //! （[`DataPlace::Managed`]）の `ArchiveDir` の実装と配線は ①b-2（エンジンの配線で起こさない）。
 //!
+//! **永続の保証の限界**: Windows の `ArchiveDir::sync` は何もせず、印を読み戻せたことは永続の
+//! 証明ではない。有効な印を見つけた巡回は年月のフォルダの確定をやり直す（`resync_archive_dir`。
+//! 改名の後の確定だけに失敗した回を次の巡回で拾う。unix で前提を強めるだけ）。元（tstore）を消す
+//! 判断（段 3 の ②）は、印の `written_at_ms` から 24 時間以上たち、削除の巡回で読み直して有効な
+//! とき（オーナー決定 2026-12-06、設計書 §8）に頼る。
+//!
 //! # いつ・どれを締めるか
 //!
 //! * D 日のファイルを締めるのは**翌日の 1 時**（猶予 [`CLOSE_GRACE_MS`]、§4.1）。判定は
@@ -73,9 +79,9 @@ use std::time::Duration;
 use banto_tarchive::naming::{self, ManifestName};
 use banto_tarchive::{
     ensure_archive_dir, next_generation, open_archive_dir, publish_generation, read_manifest,
-    temp_artifact_name, valid_manifest, ArchiveDir, ArtifactKind, CheckError, CheckedManifest,
-    ContentHasher, DirProbe, GroupWriter, Manifest, PathDir, RawColumn, RawGroup, RawParquetError,
-    RawRow, SourceRef, SourceVersion, TstoreFile, MANIFEST_FORMAT_VERSION,
+    resync_archive_dir, temp_artifact_name, valid_manifest, ArchiveDir, ArtifactKind, CheckError,
+    CheckedManifest, ContentHasher, DirProbe, GroupWriter, Manifest, PathDir, RawColumn, RawGroup,
+    RawParquetError, RawRow, SourceRef, SourceVersion, TstoreFile, MANIFEST_FORMAT_VERSION,
 };
 use banto_tstore::{Clock, DataFileInfo, DataPlace, LocalDate, SystemClock, TsReader};
 use tokio::sync::watch;
@@ -178,6 +184,21 @@ pub async fn close_pass_for(
     stop: &watch::Receiver<bool>,
     only: Option<&[LocalDate]>,
 ) -> PassReport {
+    // ①b-2 でサービスの握ったフォルダの実装に替える（ここはパスの置き場だけ）。
+    let data_root: Arc<dyn ArchiveDir> = PathDir::shared(data_dir);
+    close_pass_in(data_dir, data_root, clock, pinned, stop, only).await
+}
+
+/// [`close_pass_for`] の、置き場の根の `ArchiveDir`（`data_dir` と同じ場所）を差し込める版
+/// （試験で故障を注入する）。
+async fn close_pass_in(
+    data_dir: &Path,
+    data_root: Arc<dyn ArchiveDir>,
+    clock: &dyn Clock,
+    pinned: &[LocalDate],
+    stop: &watch::Receiver<bool>,
+    only: Option<&[LocalDate]>,
+) -> PassReport {
     let mut report = PassReport::default();
     let cutoff = closing_cutoff(clock);
     let place = DataPlace::Path(data_dir.to_path_buf());
@@ -200,8 +221,6 @@ pub async fn close_pass_for(
             }
         }
     };
-    // ①b-2 でサービスの握ったフォルダの実装に替える（ここはパスの置き場だけ）。
-    let data_root: Arc<dyn ArchiveDir> = PathDir::shared(data_dir);
     let targets = files
         .into_iter()
         .filter(|info| only.is_none_or(|only| only.contains(&info.date)))
@@ -424,6 +443,10 @@ async fn close_open_file(
         content_hash,
     };
     if valid_manifest(&source, Some(&current), &checked, &unreadable).is_some() {
+        // 有効な印が読めても、改名の後のフォルダの確定に失敗した回の残りかもしれない。
+        // 確定をやり直し、失敗したら UpToDate にしない（次のやり直しの対象）。
+        let (data_root, source) = (Arc::clone(data_root), source.clone());
+        blocking(move || resync_marker_dirs(&*data_root, &source)).await??;
         return Ok(FileOutcome::UpToDate);
     }
     let rewritten = checked
@@ -441,6 +464,25 @@ async fn close_open_file(
         }),
         false => Ok(FileOutcome::Stopped),
     }
+}
+
+/// 有効な印のある年月のフォルダ（と親の `archive`・置き場の根）の項目の確定をやり直す
+/// （[`resync_archive_dir`]）。`sync` は unix では `fsync` 1 回で軽いので毎回行う。
+fn resync_marker_dirs(data_root: &dyn ArchiveDir, source: &SourceRef) -> Result<(), String> {
+    let archive_path = data_root.display_path().join(ARCHIVE_DIR);
+    data_root.sync().map_err(|err| {
+        format!(
+            "{} を確定できません: {err}",
+            data_root.display_path().display()
+        )
+    })?;
+    let Some(archive) = data_root
+        .open_dir(ARCHIVE_DIR)
+        .map_err(|err| format!("{} を開けません: {err}", archive_path.display()))?
+    else {
+        return Ok(());
+    };
+    resync_archive_dir(&*archive, source).map_err(|err| err.to_string())
 }
 
 /// 版の数を持たない古いファイルの今の中身のハッシュ（書き出しと同じ作り方）。止める合図で
