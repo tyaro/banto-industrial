@@ -143,6 +143,11 @@
 		type TagThresholds
 	} from '#lib/banto/tagThresholdsAdmin.js';
 	import {
+		getTagIntegration,
+		updateTagIntegration,
+		type TagIntegration
+	} from '#lib/banto/tagIntegrationAdmin.js';
+	import {
 		runGuardedSave,
 		runGuardedDelete,
 		schemaWireFields,
@@ -159,6 +164,14 @@
 		thresholdFormValues,
 		THRESHOLD_WIRE_FIELDS,
 		THRESHOLDS_SAVED_MESSAGE,
+		INTEGRATION_WIRE_FIELDS,
+		INTEGRATION_KIND_OPTIONS,
+		INTEGRATION_SAVED_MESSAGE,
+		RATE_UNIT_OPTIONS,
+		buildIntegrationInput,
+		integrationFormValues,
+		integrationUnsupported,
+		integrationVisibleFields,
 		isRevisionConflict,
 		connectionModeLabel,
 		connectionOptionLabel,
@@ -988,7 +1001,7 @@
 		thresholdsConflicted: boolean
 	): boolean {
 		if (current === null || current.id !== clicked.id) return false;
-		return thresholdsConflicted || current.revision !== clicked.revision;
+		return thresholdsConflicted || integrationConflict || current.revision !== clicked.revision;
 	}
 
 	/**
@@ -1008,6 +1021,7 @@
 		openRightPane('tag');
 		editTagStore = createFormStore(tagSchema(TAG_EDIT), tagFormValues(TAG_EDIT, tag));
 		void loadThresholds(tag.id);
+		void loadIntegration(tag.id);
 	}
 
 	// --- #532: 記録計の側のしきい値（タグとは別の保存） -------------------------
@@ -1109,9 +1123,121 @@
 		}
 	}
 
+	// --- #1306 段 2b ②: 記録計の側の積算の設定（しきい値と同じ作り） -------------
+	//
+	// 率で積算・リングカウンタは、集計の読み出し（帳票など）だけが使う記録計の設定で、
+	// 収集には影響しない。しきい値と同じく、タグとは別のフォーム・別の保存・別の版。
+	// 読めなかったときは空のフォームを出さず、理由と「再読み込み」を出す。bool・文字列の
+	// タグには付けられないので、フォームを出さずに理由だけ出す。
+
+	const TAG_INT = 'tagInt';
+
+	/** 保存・検証用のスキーマ（全欄。種類に合わない欄は保存の本文から落ちる）。 */
+	function integrationSchema(prefix: string): FormSchema {
+		return {
+			fields: [
+				{
+					name: `${prefix}Kind`,
+					label: '種類',
+					type: 'select',
+					default: 'none',
+					options: INTEGRATION_KIND_OPTIONS.map((o) => ({ ...o }))
+				},
+				{ name: `${prefix}RingSize`, label: '一周の大きさ', type: 'number' },
+				{
+					name: `${prefix}RateUnit`,
+					label: '率の時間の単位',
+					type: 'select',
+					default: 'perHour',
+					options: RATE_UNIT_OPTIONS.map((o) => ({ ...o }))
+				}
+			]
+		};
+	}
+
+	/** 画面に出す欄だけに絞ったスキーマ（種類で欄が変わる）。 */
+	function integrationShownSchema(prefix: string, kind: unknown): FormSchema {
+		const shown = integrationVisibleFields(kind);
+		return {
+			fields: integrationSchema(prefix).fields.filter(
+				(f) =>
+					f.name === `${prefix}Kind` ||
+					(f.name === `${prefix}RingSize` && shown.includes('ringSize')) ||
+					(f.name === `${prefix}RateUnit` && shown.includes('rateUnit'))
+			)
+		};
+	}
+
+	let selectedIntegration: TagIntegration | null = $state(null);
+	let integrationError: string | null = $state(null);
+	let integrationGeneration = 0;
+	let integrationConflict = false;
+	let editIntegrationStore = $state(untrack(() => createFormStore(integrationSchema(TAG_INT))));
+	let savingIntegration = $state(false);
+
+	async function loadIntegration(tagId: number): Promise<void> {
+		integrationGeneration += 1;
+		const generation = integrationGeneration;
+		selectedIntegration = null;
+		integrationError = null;
+		integrationConflict = false;
+		// bool・文字列のタグでも読んでおく（欄を出すかはテンプレートが今の型で決める。型を数値へ変えて保存した後に読み込み中のまま残らないように）。
+		try {
+			const loaded = await getTagIntegration(tagId);
+			if (generation !== integrationGeneration || selectedTag?.id !== tagId) return;
+			selectedIntegration = loaded;
+			editIntegrationStore = createFormStore(
+				integrationSchema(TAG_INT),
+				integrationFormValues(TAG_INT, loaded)
+			);
+		} catch (err) {
+			if (generation !== integrationGeneration || selectedTag?.id !== tagId) return;
+			integrationError = errorMessage(err);
+		}
+	}
+
+	// 版の食い違いはしきい値と同じ: トーストで案内し、同じ行の選び直しで読み直す。
+	async function saveIntegration(): Promise<void> {
+		if (!selectedTag || !selectedIntegration || savingIntegration || savingTag || deletingTag) {
+			return;
+		}
+		if (!editIntegrationStore.validateAll()) return;
+		const pending: SaveGuardToken<typeof editIntegrationStore> = {
+			id: selectedTag.id,
+			store: editIntegrationStore
+		};
+		savingIntegration = true;
+		try {
+			const outcome = await runGuardedSave(
+				pending,
+				updateTagIntegration(
+					selectedTag.id,
+					buildIntegrationInput(TAG_INT, editIntegrationStore.values, selectedIntegration.revision)
+				),
+				() => ({ id: selectedTag?.id, store: editIntegrationStore })
+			);
+			switch (outcome.kind) {
+				case 'applied':
+					toastStore.push('success', INTEGRATION_SAVED_MESSAGE);
+					editIntegrationStore.markClean();
+					selectedIntegration = outcome.entity;
+					break;
+				case 'error':
+					applyServerErrors(TAG_INT, INTEGRATION_WIRE_FIELDS, outcome.err, editIntegrationStore);
+					if (isRevisionConflict(outcome.err)) integrationConflict = true;
+					break;
+				case 'stale-success':
+				case 'stale-error':
+					break;
+			}
+		} finally {
+			savingIntegration = false;
+		}
+	}
+
 	/** #394 レビュー（追補2）: 削除中も保存を素通しさせない（理由は `saveConnection` 参照）。 */
 	async function saveTag(): Promise<void> {
-		if (!selectedTag || savingTag || deletingTag || savingThresholds) return;
+		if (!selectedTag || savingTag || deletingTag || savingThresholds || savingIntegration) return;
 		if (!editTagStore.validateAll()) return;
 		const pending: SaveGuardToken<typeof editTagStore> = {
 			id: selectedTag.id,
@@ -1154,7 +1280,7 @@
 
 	/** #394 追補: 削除中の応答取り違え対策（理由は `handleDeleteConnection` 参照）。 */
 	async function handleDeleteTag(): Promise<void> {
-		if (!selectedTag || savingTag || deletingTag || savingThresholds) return;
+		if (!selectedTag || savingTag || deletingTag || savingThresholds || savingIntegration) return;
 		if (!window.confirm(`${selectedTag.name} を削除しますか？`)) return;
 		const pending: DeleteGuardToken = { id: selectedTag.id };
 		deletingTag = true;
@@ -1222,7 +1348,8 @@
 				return (
 					editTagStore.isDirty ||
 					// #532: しきい値のフォームは読めたときだけ出るので、そのときだけ数える。
-					(selectedThresholds !== null && editThresholdsStore.isDirty)
+					(selectedThresholds !== null && editThresholdsStore.isDirty) ||
+					(selectedIntegration !== null && editIntegrationStore.isDirty)
 				);
 			case 'createTag':
 				return createTagStore.isDirty;
@@ -1240,7 +1367,7 @@
 	function rightPaneBusy(): boolean {
 		switch (rightPane) {
 			case 'tag':
-				return savingTag || deletingTag || savingThresholds;
+				return savingTag || deletingTag || savingThresholds || savingIntegration;
 			case 'createTag':
 				return creatingTag;
 			case 'createConnection':
@@ -1295,6 +1422,9 @@
 		thresholdsGeneration += 1;
 		selectedThresholds = null;
 		thresholdsError = null;
+		integrationGeneration += 1;
+		selectedIntegration = null;
+		integrationError = null;
 	}
 
 	function requestCloseRightPane(): void {
@@ -1789,7 +1919,7 @@
 							type="button"
 							class="danger"
 							onclick={handleDeleteTag}
-							disabled={savingTag || deletingTag || savingThresholds}
+							disabled={savingTag || deletingTag || savingThresholds || savingIntegration}
 						>
 							削除
 						</button>
@@ -1817,6 +1947,42 @@
 								onSubmit={saveThresholds}
 								submitting={savingThresholds || savingTag || deletingTag}
 								submitLabel="しきい値を保存"
+							/>
+						{/if}
+					</div>
+
+					<div class="thresholds-pane">
+						<h4>積算（記録計の設定）</h4>
+						<p class="note">
+							集計の読み出し（帳票など）だけが使う設定で、収集には影響しません。「率で積算」は値×周期を時間の単位で割って足します（例:
+							m³/h
+							の流量なら毎時）。「リングカウンタ」は値が減ったら一周したとみなし、一周の大きさを足します。
+						</p>
+						{#if integrationUnsupported(selectedTag.dataType)}
+							<p class="note">bool・文字列のタグには積算を設定できません。</p>
+						{:else if integrationError !== null}
+							<p class="load-error" role="alert">
+								積算の設定を読めませんでした（{integrationError}）。
+								<button
+									type="button"
+									onclick={() => selectedTag && loadIntegration(selectedTag.id)}
+								>
+									再読み込み
+								</button>
+							</p>
+						{:else if selectedIntegration === null}
+							<p class="loading">積算の設定を読み込んでいます…</p>
+						{:else}
+							<UnsavedChangesNotice pending={editIntegrationStore.isDirty} label={UNSAVED_NOTICE} />
+							<BantoForm
+								schema={integrationShownSchema(
+									TAG_INT,
+									editIntegrationStore.values[`${TAG_INT}Kind`]
+								)}
+								store={editIntegrationStore}
+								onSubmit={saveIntegration}
+								submitting={savingIntegration || savingTag || deletingTag}
+								submitLabel="積算を保存"
 							/>
 						{/if}
 					</div>

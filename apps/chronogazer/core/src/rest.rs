@@ -272,6 +272,7 @@ mod display_groups;
 use crate::tag_integration::TagIntegrationService;
 use crate::tag_thresholds::TagThresholdService;
 mod tag_integration;
+pub(crate) use tag_integration::TagIntegrationOps;
 mod tag_thresholds;
 // #1207・#1231 PR 8a: 自由トレンド。ルーターは子モジュール（`rest/free_trends.rs`）に置き、
 // 権限の表のテストは `rest/free_trends_tests.rs`。
@@ -2092,6 +2093,12 @@ pub fn api_router(
         },
         thresholds: crate::ops::ThresholdOps {
             tag_thresholds: TagThresholdService::new(display_groups.pool().clone()),
+            audit: audit.clone(),
+        },
+        integration: TagIntegrationOps {
+            tag_integration: crate::tag_integration::TagIntegrationService::new(
+                display_groups.pool().clone(),
+            ),
             audit: audit.clone(),
         },
         collect: CollectOps {

@@ -145,12 +145,14 @@ HUB の `apps/banto-hub/core/src/mcp.rs` から骨組みを移す。
 | `list_tags` / `get_tag`                                                                             | read     | 記録項目                                   |
 | `list_display_groups` / `get_display_group`                                                         | read     | 表示グループ                               |
 | `list_thresholds` / `get_threshold`                                                                 | read     | しきい値                                   |
+| `list_integrations` / `get_integration`                                                             | read     | 積算の設定（#1306 段 2b ②）                |
 | `read_values`                                                                                       | read     | 現在値（`GET /api/collect/values` と同じ） |
 | `create_connection` / `update_connection` / `delete_connection`                                     | config   | 接続先                                     |
 | `create_group` / `update_group` / `delete_group`                                                    | config   | 収集グループ                               |
 | `create_tag` / `update_tag` / `delete_tag`                                                          | config   | 記録項目                                   |
 | `create_display_group` / `update_display_group` / `delete_display_group` / `reorder_display_groups` | config   | 表示グループ                               |
 | `set_threshold`                                                                                     | config   | しきい値                                   |
+| `set_integration`                                                                                   | config   | 積算の設定（#1306 段 2b ②）                |
 | `start_collection` / `stop_collection` / `restart_collection`                                       | config   | 収集の操作                                 |
 
 - 削除は `confirm: true` を要する（HUB の T21 と同じ）。
@@ -164,8 +166,8 @@ HUB の `apps/banto-hub/core/src/mcp.rs` から骨組みを移す。
 - ツールは上の表の 30 個（読み取り 13・設定の変更 14・収集の操作 3）。
 - `/mcp` は `api_router` の層（キーとセッションの振り分け・CSRF・この PC からの接続の確認）の外に merge し、`api_router` を載せる listener すべてに出る（REST の `/api/*` と同じ公開範囲）。キーの照合は `/api/*` と同じ関数を通る。失効・期限切れの `denied`（`resource: "api_keys"`）の `origin` は `mcp`。
 - 読み取りのツールは §5.4 の関数を通らないので、表に載せる口（`read_tool!`）で `Actor::can_read` を確かめる。読み取りの処理の関数は主体を受け取らない形にし、確かめずに中身を呼ぶ道を無くした。足りなければ `denied`（`{tool}`・`mcp`）を記録してツールのエラーにする。
-- 結果の形は HUB に倣う: 一覧は `{connections}`・`{groups}`・`{tags}`・`{displayGroups}`・`{thresholds}`、1 件は `{connection}`・`{group}`・`{tag}`・`{displayGroup}`・`{threshold}`、作成は `{created}`、更新は `{updated}`、削除は `{deleted: true, id}`、並べ替えは `{displayGroups}`。`get_status`・`read_values`・収集の操作は REST の応答そのまま。`restartRequired: true` は収集が読む設定を変えるツール（接続先・収集グループ・記録項目・しきい値）の結果すべてに付け、表示グループと収集の操作には付けない。
-- 入力は REST の payload と同じ型で読む。作成の必須・既定値は REST と同じ。**更新（`update_connection`・`update_group`・`update_tag`・`update_display_group`）としきい値の `set_threshold` は、HUB と同じく共有 crate の `require_all_fields` で入力の全項目を必須にし**、スキーマの `required` にも全項目を載せる（書き忘れた項目が既定値で黙って消えるのを防ぐ。`expectedRevision` だけは省略できる）。欠けていれば `missing_fields` のツールのエラーで、何も変えず監査もしない。スコープ不足の主体には項目の確かめより先に ops の `denied` を返す。`set_threshold` は `tagId` と 4 つのしきい値（設定しない欄は null）が必須。
+- 結果の形は HUB に倣う: 一覧は `{connections}`・`{groups}`・`{tags}`・`{displayGroups}`・`{thresholds}`・`{integrations}`、1 件は `{connection}`・`{group}`・`{tag}`・`{displayGroup}`・`{threshold}`・`{integration}`、作成は `{created}`、更新は `{updated}`、削除は `{deleted: true, id}`、並べ替えは `{displayGroups}`。`get_status`・`read_values`・収集の操作は REST の応答そのまま。`restartRequired: true` は収集が読む設定を変えるツール（接続先・収集グループ・記録項目・しきい値）の結果すべてに付け、表示グループと収集の操作には付けない。
+- 入力は REST の payload と同じ型で読む。作成の必須・既定値は REST と同じ。**更新（`update_connection`・`update_group`・`update_tag`・`update_display_group`）としきい値の `set_threshold` は、HUB と同じく共有 crate の `require_all_fields` で入力の全項目を必須にし**、スキーマの `required` にも全項目を載せる（書き忘れた項目が既定値で黙って消えるのを防ぐ。`expectedRevision` だけは省略できる）。欠けていれば `missing_fields` のツールのエラーで、何も変えず監査もしない。スコープ不足の主体には項目の確かめより先に ops の `denied` を返す。`set_threshold` は `tagId` と 4 つのしきい値（設定しない欄は null）が必須。積算の設定の `set_integration`（#1306 段 2b ②、2026-12-06）も同じく全項目必須で、`tagId`・`kind`・`ringSize`・`rateUnit`（種類に関係の無い欄は null）。収集は積算の設定を読まないので、結果に `restartRequired` は付けない。
 
 ### 5.4 処理を一つにする
 

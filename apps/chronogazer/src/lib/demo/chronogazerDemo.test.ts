@@ -142,6 +142,22 @@ describe('ChronoGazerRegistry（模擬の登録）', () => {
 		);
 	});
 
+	it('積算: 保存の無いタグは none・revision 0。必須の欠けと古い版を断り、タグを消すと消える', () => {
+		const r = new ChronoGazerRegistry();
+		expect(r.integrationOf(2)).toMatchObject({ kind: 'none', revision: 0 });
+		const ring = { kind: 'ringCounter' as const, ringSize: null, rateUnit: null };
+		expect(validation(() => r.updateIntegration(2, ring)).fieldErrors[0].field).toBe('ringSize');
+		const rate = { kind: 'rate' as const, ringSize: null, rateUnit: 'perHour' as const };
+		expect(r.updateIntegration(2, rate)).toMatchObject({ kind: 'rate', revision: 1 });
+		expect(validation(() => r.updateIntegration(2, { ...rate, expectedRevision: 0 })).status).toBe(
+			409
+		);
+		const created = r.createTag(NEW_TAG);
+		r.updateIntegration(created.id, rate);
+		r.deleteTag(created.id);
+		expect(r.integrations.map((i) => i.tagId)).toEqual([2]);
+	});
+
 	it('登録は読み直す（新しい registry）と初期に戻る', () => {
 		const a = new ChronoGazerRegistry();
 		a.createTag(NEW_TAG);

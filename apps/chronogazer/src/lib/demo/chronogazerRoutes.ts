@@ -34,6 +34,7 @@ import type {
 	TagInput
 } from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholdsInput } from '#lib/banto/tagThresholdsAdmin.js';
+import type { TagIntegrationInput } from '#lib/banto/tagIntegrationAdmin.js';
 import { ChronoGazerRegistry, DemoNotFoundError, DemoValidationError } from './chronogazerState';
 
 /** 登録の失敗を本物と同じ形の応答にする。 */
@@ -307,6 +308,26 @@ export function createChronoGazerRoutes(
 			handle: guarded(async (req) =>
 				json(
 					registry.updateThresholds(Number(req.params.tagId), await req.json<TagThresholdsInput>())
+				)
+			)
+		},
+
+		// --- 積算の設定 ---
+		{ method: 'GET', path: '/api/tag-integration', handle: () => json(registry.integrations) },
+		{
+			method: 'GET',
+			path: '/api/tag-integration/:tagId',
+			handle: guarded((req) => json(registry.integrationOf(Number(req.params.tagId))))
+		},
+		{
+			method: 'PUT',
+			path: '/api/tag-integration/:tagId',
+			handle: guarded(async (req) =>
+				json(
+					registry.updateIntegration(
+						Number(req.params.tagId),
+						await req.json<TagIntegrationInput>()
+					)
 				)
 			)
 		}
