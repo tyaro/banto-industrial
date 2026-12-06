@@ -40,6 +40,8 @@
 //! - [`correction_manifest`][]: 補正の印（[`CorrectionManifest`]。組の全部の元の id・版・範囲と
 //!   重なる区間）と、有効の判定（[`correction_validity`]。版の変化・元の消失・新しく加わった元で
 //!   無効）。
+//! - [`agg_route`][]: 集計の読み分け（[`route_aggregate`]。桶ごとに元ごとの集計・補正の集計・
+//!   生の値から集計し直す、のどれか）。
 //!
 //! 集計にはカウンタ用の列（`rise`・`falls`・`fall_sum`）がある。時間で重み付けした平均は持たず
 //! （オーナー決定）、有効な時間・オンの時間・積分は読む側が `count`・`ones`・`sum` と周期から出す。
@@ -82,6 +84,7 @@
 //! [`FileSha256`]）。
 
 pub mod agg_read;
+pub mod agg_route;
 pub mod aggregate;
 pub mod correction;
 pub mod correction_manifest;
@@ -100,6 +103,7 @@ pub use agg_read::{
     find_prev_value, last_value_before, read_agg_pieces, read_rollup, AggFileRead, AggFileRef,
     AggReadError,
 };
+pub use agg_route::{route_aggregate, AggRouteError, AggSegment, AggTier};
 pub use aggregate::{
     bucket_ms_of, bucket_start, is_bool_data_type, temp_artifact_name, AggFileMetadata,
     AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter, AGG_FORMAT_VERSION,

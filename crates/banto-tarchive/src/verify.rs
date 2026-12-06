@@ -126,7 +126,7 @@ impl CheckedManifest {
 }
 
 /// 一覧のファイルを確かめ終えた補正の印（[`CheckedManifest`] と同じ確かめ方）。
-/// 集計の読み分けはこの型だけを受ける。
+/// [`crate::route_aggregate`] はこの型だけを受ける。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedCorrection {
     manifest: CorrectionManifest,
