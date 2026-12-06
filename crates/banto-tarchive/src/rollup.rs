@@ -453,9 +453,15 @@ pub fn roll_up(
                     acc.integral = Some(acc.integral.unwrap_or(0.0) + v);
                 }
                 Integration::RingCounter { ring_size } => {
-                    let mut v = piece.rise.unwrap_or_default()
-                        + piece.falls.unwrap_or_default() as f64 * ring_size
-                        - piece.fall_sum.unwrap_or_default();
+                    // 途中の掛け算であふれないよう、減った分の平均で一周の残りを求めてから回数を掛ける。
+                    let falls = piece.falls.unwrap_or_default();
+                    let wrap = if falls == 0 {
+                        0.0
+                    } else {
+                        let n = falls as f64;
+                        n * (ring_size - piece.fall_sum.unwrap_or_default() / n)
+                    };
+                    let mut v = piece.rise.unwrap_or_default() + wrap;
                     if let Some((a, ty)) = before {
                         if is_numeric_data_type(ty) {
                             let d = piece.first_value - a;

@@ -436,6 +436,24 @@ fn f_overflow_across_pieces_is_non_finite() {
 }
 
 #[test]
+fn ring_counter_reconstruction_does_not_overflow_in_the_middle() {
+    // falls × R = 2e308 は途中で inf になるが、真の差 1.2e308 は有限。
+    let mut p = piece_of(T10, HOUR_MS, 1000, "f64", &[(T10, 0.0)]);
+    p.min = 0.0;
+    p.max = 8e307;
+    p.sum = 1.6e308;
+    p.count = 4;
+    p.first_value = 8e307;
+    p.last_value = 0.0;
+    p.rise = Some(8e307);
+    p.falls = Some(2);
+    p.fall_sum = Some(1.6e308);
+    let out = roll_up(&[p], None, &spec(HOUR_MS, 0, T10, T11, ring(1e308))).unwrap();
+    let got = out[0].counter_delta.unwrap();
+    assert!((got - 1.2e308).abs() <= 1.2e308 * 1e-12, "{got}");
+}
+
+#[test]
 fn rate_conversion_does_not_overflow_in_the_middle() {
     // 和 1e308 × 周期 1000 は途中で inf になるが、周期 ÷ 単位 = 1 なので結果は有限。
     let p = piece_of(T10, HOUR_MS, 1000, "f64", &[(T10, 1e308)]);
