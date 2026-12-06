@@ -437,3 +437,85 @@ async fn a_group_over_the_value_budget_is_skipped_and_the_next_group_is_still_co
     let marker = read_marker(data.path(), &names[0]);
     assert_eq!(marker.group_key, "g2");
 }
+
+fn raw_column(tag_key: &str) -> banto_tarchive::RawColumn {
+    banto_tarchive::RawColumn {
+        tstore_column: "c1".to_string(),
+        tag_key: tag_key.to_string(),
+        tag_name: tag_key.to_string(),
+        data_type: "f32".to_string(),
+        unit: None,
+        decimals: 1,
+    }
+}
+
+fn raw_group(tags: &[&str]) -> RawGroup {
+    RawGroup {
+        key: "g".to_string(),
+        name: "g".to_string(),
+        period_ms: 1000,
+        table_index: 1,
+        columns: tags.iter().map(|t| raw_column(t)).collect(),
+    }
+}
+
+fn raw_rows(times: &[i64], columns: usize) -> Vec<RawRow> {
+    times
+        .iter()
+        .map(|&ptime_ms| RawRow {
+            ptime_ms,
+            values: vec![Some(0.0); columns],
+        })
+        .collect()
+}
+
+/// 突き合わせの後の大きさは、異なる時刻の数 × `tag_key` の和集合の数。
+#[test]
+fn merged_cells_is_distinct_times_times_union_of_tag_keys() {
+    let (a, b) = (raw_group(&["x"]), raw_group(&["x", "y"]));
+    let (ra, rb) = (raw_rows(&[0, 1, 2], 1), raw_rows(&[2, 3, 4], 2));
+    // 時刻 {0..4} = 5、列 {x, y} = 2。
+    assert_eq!(merged_cells([(&a, ra.as_slice()), (&b, rb.as_slice())]), 10);
+    assert_eq!(merged_cells([(&a, ra.as_slice())]), 3);
+    assert_eq!(merged_cells(std::iter::empty()), 0);
+}
+
+/// 読み込みの予算（元ごとの行 × 列の合計 = 3×1 + 3×2 = 9）には収まるが、突き合わせの後の
+/// 大きさ（異なる時刻 5 × 列 2 = 10）が予算 9 を超える組は、補正を作らず（失敗にもしない）
+/// `corrections_skipped` に入る。
+#[tokio::test]
+async fn a_group_whose_merged_size_exceeds_the_budget_is_skipped() {
+    let data = tempfile::tempdir().unwrap();
+    // g2: A は列 t3 だけの 0〜2 秒、B は列 t3・x0 の 2〜4 秒（2 秒だけ重なる）。g1 は書かない。
+    write_both(data.path(), variant(0), DAY1_MS, &[], &[0, 1, 2], 0.0).await;
+    write_both(
+        data.path(),
+        variant(1),
+        DAY1_MS + HOUR_MS,
+        &[],
+        &[2, 3, 4],
+        100.0,
+    )
+    .await;
+    let (_tx, stop) = stop_rx();
+    let report = close_pass_with_budget(
+        &place(data.path()),
+        archive_root(&place(data.path())),
+        &closing_clock(),
+        &[],
+        &stop,
+        None,
+        9,
+    )
+    .await;
+    assert_no_failure(&report);
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert_eq!(report.corrections_skipped.len(), 1, "{report:?}");
+    let (label, reason) = &report.corrections_skipped[0];
+    assert!(label.contains("g2"), "{label}");
+    assert!(
+        reason.contains("突き合わせ") && reason.contains("予算 9") && reason.contains("10"),
+        "{reason}"
+    );
+    assert!(correction_names(data.path()).is_empty());
+}

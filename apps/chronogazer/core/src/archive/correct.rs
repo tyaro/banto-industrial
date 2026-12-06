@@ -62,6 +62,8 @@
 //! 「読んだ行数 × そのグループの列の数」の合計（値の数）に [`CORRECTION_VALUE_BUDGET`] の予算を
 //! 設け、行の塊ごとに数えて超えたらその組の読み込みを打ち切り、補正を書かず公開もせずに
 //! `Skipped` として次の組へ進む（巡回の失敗にしない。読む側は生の値から集計し直す）。
+//! 読み終えた後、書く前にも、突き合わせの後の大きさ（異なる時刻の数 × `tag_key` で合わせた
+//! 列の数）を同じ予算で確かめ、超えたら同じく `Skipped` にする。
 //! ストリーミングで書く形は後の段。
 //!
 //! # 入れていないもの
@@ -197,7 +199,21 @@ fn describe(plan: &CorrectionPlan<'_>) -> String {
 
 /// 1 組の補正の読み込みの予算（値の数。組の全部の元の「読んだ行数 × そのグループの列の数」の
 /// 合計）。1 値 8 バイトで約 128 MB、`write_correction` の複製を含めても数百 MB に収まる見込み。
+/// 読み込みの途中の数えに加え、書く前に突き合わせの後の大きさ（異なる時刻の数 × `tag_key` で
+/// 合わせた列の数。[`merged_cells`]）も同じ予算で確かめる。
 pub const CORRECTION_VALUE_BUDGET: usize = 16_000_000;
+
+/// `write_correction` の突き合わせの後の大きさ: 全部の元の行の異なる `ptime_ms` の数 ×
+/// 全部の元の列を `tag_key` で合わせた数（`saturating_mul`）。
+fn merged_cells<'a>(inputs: impl IntoIterator<Item = (&'a RawGroup, &'a [RawRow])>) -> usize {
+    let mut times = std::collections::BTreeSet::new();
+    let mut tags = std::collections::HashSet::new();
+    for (group, rows) in inputs {
+        tags.extend(group.columns.iter().map(|c| c.tag_key.as_str()));
+        times.extend(rows.iter().map(|r| r.ptime_ms));
+    }
+    times.len().saturating_mul(tags.len())
+}
 
 /// 補正の巡回（モジュール冒頭）。`value_budget` は 1 組あたりの読み込みの予算
 /// （[`CORRECTION_VALUE_BUDGET`]。試験は小さな値を渡す）。`closed` はこの巡回で締め終わった元、`listed` は巡回で見た
@@ -639,6 +655,18 @@ async fn correct_group(
                 )));
             }
         }
+    }
+    // 読み込みの予算は元ごとの「行 × 列」の合計。`write_correction` は列を `tag_key` で合わせ、
+    // 異なる時刻ごとに 1 行を作るので、書く前に突き合わせの後の大きさも同じ予算で確かめる。
+    let merged = merged_cells(
+        inputs
+            .iter()
+            .map(|(_, _, group, _, rows)| (group, rows.as_slice())),
+    );
+    if merged > value_budget {
+        return Ok(GroupOutcome::Skipped(format!(
+            "突き合わせの後の値の数（異なる時刻の数 × 合わせた列の数 = {merged}）が予算 {value_budget} を超えました。補正の集計は作りません（読む側は生の値から集計し直します）"
+        )));
     }
     let table_index = inputs
         .iter()
