@@ -1181,7 +1181,7 @@
 		selectedIntegration = null;
 		integrationError = null;
 		integrationConflict = false;
-		if (selectedTag && integrationUnsupported(selectedTag.dataType)) return;
+		// bool・文字列のタグでも読んでおく（欄を出すかはテンプレートが今の型で決める。型を数値へ変えて保存した後に読み込み中のまま残らないように）。
 		try {
 			const loaded = await getTagIntegration(tagId);
 			if (generation !== integrationGeneration || selectedTag?.id !== tagId) return;
