@@ -24,10 +24,13 @@
 //! - [`aggregate`][]: 1 分と 1 時間の集計の書き出し（段 2a、§5。UTC の epoch にそろえた区間 ×
 //!   列ごとの件数・最小・最大・和・最初・最後、bool は 1 の数と区間の中の切り替わり。縦持ち）と、
 //!   生の値と集計を同じ行の流れから書く [`GroupWriter`]。
+//! - [`rollup`][]: 集計の読み出しの合わせ方（段 2b ③a、§5）。1 つのタグの集計の行を区間・
+//!   ファイル・グループをまたいで合わせ、継ぎ目（前の行の最後 → 次の行の最初）を後の区間に載せ、
+//!   記録計の設定の積算（率・リングカウンタ）を数値の行にだけ当てる純関数 [`roll_up`]。
 //!
 //! 集計にはカウンタ用の列（`rise`・`falls`・`fall_sum`）がある。時間で重み付けした平均は持たず
 //! （オーナー決定）、有効な時間・オンの時間・積分は読む側が `count`・`ones`・`sum` と周期から出す。
-//! 集計の読み出しは段 2b の残り、締める処理と保持の削除への配線は段 3。
+//! 集計の Parquet の読み込みと前の値の探し方は段 2b ③b、締める処理と保持の削除への配線は段 3。
 //!
 //! ## 決めた約束
 //!
@@ -66,6 +69,7 @@ pub mod naming;
 pub mod overlap;
 pub mod publish;
 pub mod raw_parquet;
+pub mod rollup;
 pub mod route;
 pub mod source;
 pub mod verify;
@@ -88,6 +92,10 @@ pub use raw_parquet::{
     file_column_names, ContentHasher, FileSha256, RawColumn, RawColumnMetadata, RawFileMetadata,
     RawGroup, RawGroupMetadata, RawParquetError, RawParquetWriter, RawRow, WrittenArtifact,
     RAW_FORMAT_VERSION, RAW_METADATA_KEY,
+};
+pub use rollup::{
+    is_numeric_data_type, roll_up, rollup_bucket_start, AggPiece, Integration, PrevValue,
+    RolledBucket, RollupError, RollupSpec, STRING_DATA_TYPE,
 };
 pub use route::{
     may_delete_tstore_file, route_sources, valid_manifest, ExcludedTagTier, SourceRoute, Tier,
