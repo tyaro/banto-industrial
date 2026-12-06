@@ -171,12 +171,12 @@ use nsis_template::{patch_template, TemplatePatch, VENDORED_TEMPLATE};
 /// `RmDir /r "$APPDATA\${BUNDLEID}"` と `RmDir /r "$LOCALAPPDATA\${BUNDLEID}"` を
 /// 行う（ソース確認済み。ほかに `BUNDLEID` を使うのは URL スキームの登録と
 /// ジャンプリストの AppID だけで、どちらもこのインストーラでは使わない）。
-/// 識別子をシェルと同じにすると、シェルの `%APPDATA%\<シェルの識別子>` と
-/// `%LOCALAPPDATA%\<シェルの識別子>`（WebView のデータ・既読の印）がそのチェック 1 つで
-/// 消える。そこで識別子を別にして、シェルのフォルダに触らないようにする。
-/// Hub も同じ形（シェルの `com.bantoworks.banto-hub-shell` に対してインストーラは
-/// `com.bantoworks.banto-hub`）。以前の版の旧い置き場（`%APPDATA%\dev.tyaro.chronogazer\`、
-/// `chronogazer_core::paths::LEGACY_DESKTOP_DIR_NAME`）とは、どちらも名前が違う。
+/// O-8 の当時はシェルの識別子が以前の版のデスクトップ版と同じ `dev.tyaro.chronogazer`
+/// で、同じにすると `%APPDATA%\dev.tyaro.chronogazer\` の旧い DB
+/// （`chronogazer_core::paths::LEGACY_DESKTOP_DIR_NAME`）がそのチェック 1 つで消えた。
+/// 2026-12-06 に識別子を `com.bantoworks.*` へ変えたので今はその衝突は無いが、
+/// 旧い置き場に触らない形と Hub とそろえた形（シェルの `com.bantoworks.banto-hub-shell`
+/// に対してインストーラは `com.bantoworks.banto-hub`）を保つため、別のままにしている。
 const BUNDLE_IDENTIFIER: &str = "com.bantoworks.chronogazer-setup";
 /// `tauri.conf.json` の `productName` と同じ。NSIS テンプレートの
 /// アンインストールのレジストリキー（`...\Uninstall\ChronoGazer`）・既定の
