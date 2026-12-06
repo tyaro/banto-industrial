@@ -36,13 +36,13 @@ pub(super) fn before_publish_hook() {
     });
 }
 
-const OFFSET_MS: i64 = 9 * 3_600_000;
-const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 86_400_000;
+pub(super) const OFFSET_MS: i64 = 9 * 3_600_000;
+pub(super) const HOUR_MS: i64 = 3_600_000;
+pub(super) const DAY_MS: i64 = 86_400_000;
 /// 2026-07-12T00:00:00Z（= 日本時間 07-12 09:00）。
-const DAY1_MS: i64 = 20_646 * DAY_MS;
+pub(super) const DAY1_MS: i64 = 20_646 * DAY_MS;
 /// 日本時間 07-13 00:00（D1 の翌日の 0 時）。
-const NEXT_MIDNIGHT_MS: i64 = DAY1_MS + 15 * HOUR_MS;
+pub(super) const NEXT_MIDNIGHT_MS: i64 = DAY1_MS + 15 * HOUR_MS;
 
 fn tag(key: &str, name: &str, data_type: &str) -> TagColumn {
     TagColumn {
@@ -55,7 +55,7 @@ fn tag(key: &str, name: &str, data_type: &str) -> TagColumn {
 }
 
 /// g1（値のあるグループ）と g2（行の無いグループ）。
-fn config() -> StoreConfig {
+pub(super) fn config() -> StoreConfig {
     StoreConfig {
         groups: vec![
             GroupConfig {
@@ -75,7 +75,7 @@ fn config() -> StoreConfig {
 }
 
 /// 時計 `at_ms` の日付のファイルへ、g1 に `rows` 行（ptime = `at_ms` + i 秒、値 i と i%2）を書いて閉じる。
-async fn write_day(dir: &Path, at_ms: i64, rows: i64) {
+pub(super) async fn write_day(dir: &Path, at_ms: i64, rows: i64) {
     let clock = Arc::new(ManualClock::new(at_ms, OFFSET_MS));
     let writer = TsWriter::open(dir, config(), clock).await.expect("open");
     for i in 0..rows {
@@ -91,19 +91,19 @@ async fn write_day(dir: &Path, at_ms: i64, rows: i64) {
     writer.close().await.expect("close");
 }
 
-fn stop_rx() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+pub(super) fn stop_rx() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     watch::channel(false)
 }
 
 /// パスの置き場（デスクトップ版）。
-fn place(data: &Path) -> DataPlace {
+pub(super) fn place(data: &Path) -> DataPlace {
     DataPlace::Path(data.to_path_buf())
 }
 
 /// 同じ巡回を、パスの置き場と握ったフォルダの置き場（Plain、Windows は Guarded も）で回すための
 /// 置き場の一覧。`parent` の下の `root\data` を置き場にし、tstore のファイルは試験がパスで書く。
 /// 返す `SafeRoot` は握りを保つために持ち続ける。
-fn places(
+pub(super) fn places(
     parent: &Path,
 ) -> Vec<(
     String,
@@ -135,11 +135,11 @@ fn places(
     out
 }
 
-fn month_dir(data: &Path) -> PathBuf {
+pub(super) fn month_dir(data: &Path) -> PathBuf {
     data.join(ARCHIVE_DIR).join("2026").join("07")
 }
 
-fn manifest_names(data: &Path) -> Vec<String> {
+pub(super) fn manifest_names(data: &Path) -> Vec<String> {
     let mut names: Vec<String> = match std::fs::read_dir(month_dir(data)) {
         Ok(entries) => entries
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -152,7 +152,7 @@ fn manifest_names(data: &Path) -> Vec<String> {
 }
 
 /// 元のファイルを開いて、今の版で有効な印を返す。
-async fn valid_for(data: &Path, name: &str) -> Option<Manifest> {
+pub(super) async fn valid_for(data: &Path, name: &str) -> Option<Manifest> {
     let reader = TsReader::open(&data.join(name)).await.expect("reader");
     let source = SourceRef::new(
         name,
@@ -173,7 +173,7 @@ async fn valid_for(data: &Path, name: &str) -> Option<Manifest> {
 }
 
 /// 生の値の Parquet の `column` 列を読む。
-fn read_raw_column(path: &Path, column: &str) -> Vec<Option<f64>> {
+pub(super) fn read_raw_column(path: &Path, column: &str) -> Vec<Option<f64>> {
     use arrow_array::{Array, Float64Array};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
@@ -197,7 +197,7 @@ fn read_raw_column(path: &Path, column: &str) -> Vec<Option<f64>> {
     out
 }
 
-fn raw_path(data: &Path, manifest: &Manifest, group_key: &str) -> PathBuf {
+pub(super) fn raw_path(data: &Path, manifest: &Manifest, group_key: &str) -> PathBuf {
     let entry = manifest
         .files
         .iter()
@@ -206,7 +206,7 @@ fn raw_path(data: &Path, manifest: &Manifest, group_key: &str) -> PathBuf {
     month_dir(data).join(&entry.path)
 }
 
-const D1_FILE: &str = "20260712-001.sqlite3";
+pub(super) const D1_FILE: &str = "20260712-001.sqlite3";
 
 #[tokio::test]
 async fn a_closed_day_is_exported_with_a_valid_manifest_and_readable_values() {

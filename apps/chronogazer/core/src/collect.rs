@@ -1728,7 +1728,7 @@ struct CollectorContext {
     /// [`banto_collect::build_config`] の読み取り元であり、[`EventSink`] の書き込み先でもある。
     pool: SqlitePool,
     /// 保持期間の削除と停止を直列にするゲート（[`Published::writer`] の doc、
-    /// [`CollectorService::prune_data_files`]）。
+    /// [`CollectorService::prune_data_files_checked`]）。
     writer_gate: tokio::sync::Mutex<()>,
     /// 時系列ファイル（`banto-tstore`）の置き場。設定 `data.dir` を
     /// [`resolve_data_dir`] で解決したもの。
@@ -1819,7 +1819,7 @@ struct Published {
     current: Option<CurrentValuesHandle>,
     /// 走っているときだけ `Some`。いま使っている `TsWriter` への**弱い**参照。
     /// 保持期間の削除が、**書き手が今開いている日付のファイルを消さない**ために
-    /// 書き手のロックの下で削除する（#538、[`CollectorService::prune_data_files`]）。
+    /// 書き手のロックの下で削除する（#538、[`CollectorService::prune_data_files_checked`]）。
     /// `current` と同じく状態と一緒に書く（[`CollectorContext::publish`]）。
     ///
     /// **強い参照（`Arc` や `watch::Receiver`）を持ってはいけない**:
@@ -2336,35 +2336,39 @@ impl CollectorService {
         self.inner.ctx.current()
     }
 
-    /// 保持期間を過ぎたデータファイルを消す（[`crate::retention`] 用、#538）。
-    /// 収集が走っていれば、**書き手のロックの下で**消す
-    /// （[`banto_tstore::TsWriter::prune_files`]。書き手が今開いている日付の
-    /// ファイルは、flush の失敗で日付の切り替えができていない間も消さない）。
-    /// 走っていなければ書き手が無いので、そのまま `prune_files`（`std::fs` なので
-    /// `spawn_blocking`）。
-    pub async fn prune_data_files(
+    /// 保持期間を過ぎたデータファイルのうち、`may_delete` が真を返したものだけを消す
+    /// （[`crate::retention`] 用、#538。#1306 段 3 の ② で判定つきに変えた。判定は
+    /// [`crate::archive::prune`] が組み立てる「2 段目に書き出して 24 時間たった日だけ」）。
+    /// 収集が走っていれば、**書き手のロックの下で**判定と削除を続けて行う
+    /// （[`banto_tstore::TsWriter::prune_files_checked`]。書き手が今開いている日付・未書き込みの
+    /// 行がある日付のファイルは候補にもならない）。走っていなければ書き手が無いので、置き場で
+    /// 直に（[`banto_tstore::DataPlace::prune_files_checked`]。ゲートを持つので、その間に収集が
+    /// 始まって書き手ができることは無い）。どちらも同じ条件を `may_delete` に問う。
+    pub async fn prune_data_files_checked<F, Fut>(
         &self,
         retention_days: u32,
         today: banto_tstore::LocalDate,
-    ) -> Result<banto_tstore::PruneReport, banto_tstore::TstoreError> {
+        may_delete: F,
+    ) -> Result<banto_tstore::PruneReport, banto_tstore::TstoreError>
+    where
+        F: FnMut(banto_tstore::DataFileInfo) -> Fut + Send,
+        Fut: std::future::Future<Output = bool> + Send,
+    {
         // 停止と直列（`stop` が同じゲートを先に取る）。ゲートの下で書き手を
         // 掴む間は停止の close が待つ。書き手が既に無ければ（停止済み・
-        // 起動前）、ファイルを開いている者は居ないので素の削除でよい。
+        // 起動前）、書き手としてファイルを開いている者は居ない。
         let _gate = self.inner.ctx.writer_gate.lock().await;
         // 書き手は自分の置き場（サービスは握った `data.dir`。#623 PR4）で消す
-        // （[`banto_tstore::DataPlace::prune_files`]。握った版は付随の `-wal`・`-shm` も消す）。
+        // （握った版は付随の `-wal`・`-shm` も消す）。
         if let Some(writer) = self.inner.ctx.writer().and_then(|weak| weak.upgrade()) {
-            return writer.prune_files(retention_days, today).await;
+            return writer
+                .prune_files_checked(retention_days, today, may_delete)
+                .await;
         }
         let place = self.inner.ctx.data_place();
-        match tokio::task::spawn_blocking(move || place.prune_files(retention_days, today, &[]))
+        place
+            .prune_files_checked(retention_days, today, &[], may_delete)
             .await
-        {
-            Ok(result) => result,
-            Err(err) => Err(banto_tstore::TstoreError::Storage(format!(
-                "削除の処理が異常終了しました: {err}"
-            ))),
-        }
     }
 
     /// tstore の置き場（#1306 段 3 の締める処理が、パスの置き場か・どのフォルダかを見る）。
@@ -2374,7 +2378,7 @@ impl CollectorService {
     }
 
     /// 書き手が今開いている日付と未書き込みの行がある日付（#1306 段 3: 締めない日付）。
-    /// 走っていなければ空。停止と直列にするため [`Self::prune_data_files`] と同じゲートを取る。
+    /// 走っていなければ空。停止と直列にするため [`Self::prune_data_files_checked`] と同じゲートを取る。
     /// 返った後は古くなりうるので目安にだけ使う（[`banto_tstore::TsWriter::pinned_dates`]）。
     pub async fn pinned_data_dates(&self) -> Vec<banto_tstore::LocalDate> {
         let _gate = self.inner.ctx.writer_gate.lock().await;
@@ -4032,7 +4036,10 @@ mod tests {
         let clock = SystemClock;
         let today = banto_tstore::LocalDate::from_epoch_ms(clock.now_ms(), clock.utc_offset_ms());
 
-        let report = svc.prune_data_files(7, today).await.expect("prune");
+        let report = svc
+            .prune_data_files_checked(7, today, |_| async { true })
+            .await
+            .expect("prune");
         assert_eq!(report.deleted, vec![old.clone()]);
         assert!(!old.exists());
         assert_eq!(

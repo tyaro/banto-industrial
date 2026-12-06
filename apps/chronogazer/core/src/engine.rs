@@ -107,7 +107,7 @@
 //!    次の確認までの待ちを含む）が最終 flush の予算を食わないようにするため
 //!    （#598 のオーナーレビュー P1 の方針。コンソールを閉じたときは約 3.5 秒しか
 //!    無い）。**掃除と収集の停止が重なっても壊れない**: 削除
-//!    （[`CollectorService::prune_data_files`]）と停止はどちらも収集の
+//!    （[`CollectorService::prune_data_files_checked`]）と停止はどちらも収集の
 //!    `writer_gate` を取ってから書き手に触れるので直列になる（削除が書き手を
 //!    掴んだまま停止が close に進むことも、close の途中で書き手なしの削除が走る
 //!    ことも無い。`collect` の `Published::writer` の doc）。ただし**削除の最中に

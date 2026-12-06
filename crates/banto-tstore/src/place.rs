@@ -188,6 +188,68 @@ impl DataPlace {
         }
     }
 
+    /// 保持期間を過ぎた候補（`pinned` の日付は除く。[`Self::plan_prune`] と同じ判定）を
+    /// `(date, seq)` の昇順に 1 つずつ `may_delete` に渡し、**真を返したものだけ**を消す
+    /// （#1306 段 3 の ②。ChronoGazer は「2 段目に書き出して十分にたった日だけ消す」をここで
+    /// 判定する。判定の中身は呼ぶ側が持ち、この crate は 2 段目を知らない）。偽のものは
+    /// `kept` に入る。
+    ///
+    /// 消すときは Path も Managed も「`-wal` → `-shm` → `-journal` → 本体」の順に消す（付随は
+    /// 無ければ飛ばす。Managed の順と失敗の扱いはモジュール doc の「削除の途中の失敗」。Path も
+    /// 同じにして、判定のために開き直した後に残りうる付随を取り残さない）。`may_delete` が開いた
+    /// 接続は、返る前に閉じておくこと（Windows では開いたままだと消せない）。
+    ///
+    /// 書き手が居るときは [`crate::TsWriter::prune_files_checked`] から書き手のロックの下で
+    /// 呼ばれ、判定と削除の間に書き手が日付を切り替えない。`may_delete` の間もロックを持つので、
+    /// 判定は軽く（元の版の読み直し程度に）すること。
+    pub async fn prune_files_checked<F, Fut>(
+        &self,
+        retention_days: u32,
+        today: LocalDate,
+        pinned: &[LocalDate],
+        mut may_delete: F,
+    ) -> Result<PruneReport, TstoreError>
+    where
+        F: FnMut(DataFileInfo) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let mut report = PruneReport::default();
+        for file in self.list_data_files()? {
+            if !crate::files::is_past_retention(&file, retention_days, today, pinned)
+                || !may_delete(file.clone()).await
+            {
+                report.kept.push(file.path);
+                continue;
+            }
+            let name = file
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("一覧から選んだ名前は UTF-8")
+                .to_string();
+            self.remove_data_file(&name, &file.path)?;
+            report.deleted.push(file.path);
+        }
+        Ok(report)
+    }
+
+    /// 日付のファイル 1 つを付随ごと消す（[`Self::prune_files_checked`]）。
+    fn remove_data_file(&self, name: &str, path: &Path) -> Result<(), TstoreError> {
+        match self {
+            DataPlace::Path(dir) => {
+                for suffix in [WAL_SUFFIX, SHM_SUFFIX, JOURNAL_SUFFIX] {
+                    match std::fs::remove_file(dir.join(format!("{name}{suffix}"))) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Ok(std::fs::remove_file(dir.join(name))?)
+            }
+            DataPlace::Managed { dir, .. } => remove_managed_data_file(dir, name, path, &|_| {}),
+        }
+    }
+
     /// 書き込みで開く（無ければ作る）。Managed は 3 つの名前を握ってから開く。
     pub(crate) async fn open_writable(&self, name: &str) -> Result<WritableFile, TstoreError> {
         match self {
@@ -339,6 +401,24 @@ pub fn prune_managed_files_with(
     before_remove: &dyn Fn(&str),
 ) -> Result<PruneReport, TstoreError> {
     let plan = plan_prune_candidates(list_managed(dir)?, retention_days, today, pinned);
+    for path in &plan.deleted {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("一覧から選んだ名前は UTF-8");
+        remove_managed_data_file(dir, name, path, before_remove)?;
+    }
+    Ok(plan)
+}
+
+/// 握ったフォルダの日付のファイル 1 つを「`-wal` → `-shm` → `-journal` → 本体」の順に消す
+/// （モジュール doc の「削除の途中の失敗」）。`before_remove` は本体を消す直前に呼ぶ。
+fn remove_managed_data_file(
+    dir: &ManagedDir,
+    name: &str,
+    path: &Path,
+    before_remove: &dyn Fn(&str),
+) -> Result<(), TstoreError> {
     let remove = |name: &str| {
         dir.remove(name).map_err(|error| {
             TstoreError::Storage(format!(
@@ -347,23 +427,17 @@ pub fn prune_managed_files_with(
             ))
         })
     };
-    for path in &plan.deleted {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("一覧から選んだ名前は UTF-8");
-        for suffix in [WAL_SUFFIX, SHM_SUFFIX, JOURNAL_SUFFIX] {
-            remove(&format!("{name}{suffix}"))?;
-        }
-        before_remove(name);
-        if !remove(name)? {
-            return Err(TstoreError::Storage(format!(
-                "保持期間の削除対象が消えました: {}",
-                path.display()
-            )));
-        }
+    for suffix in [WAL_SUFFIX, SHM_SUFFIX, JOURNAL_SUFFIX] {
+        remove(&format!("{name}{suffix}"))?;
     }
-    Ok(plan)
+    before_remove(name);
+    if !remove(name)? {
+        return Err(TstoreError::Storage(format!(
+            "保持期間の削除対象が消えました: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
