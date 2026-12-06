@@ -502,6 +502,17 @@ impl TsWriter {
             .plan_prune(retention_days, today, &inner.pinned_dates())
     }
 
+    /// 書き手が今開いている日付と、未書き込みの行がある日付（[`Self::prune_files`] が消さない
+    /// 日付と同じ）を、書き手のロックの下で読んだ写し（#1306 段 3: 2 段目の書き出しはこれらの
+    /// 日付を締めない）。
+    ///
+    /// ロックを離した後は古くなりうる（時計が戻って書き手がその日付へ戻るなど）。呼ぶ側は
+    /// これを「今は締めない」の目安にだけ使い、正しさは元の版（`data_version`）の見直しで
+    /// 守ること（書き出しの後に書かれたら、次の見直しで版が合わず作り直す）。
+    pub async fn pinned_dates(&self) -> Vec<LocalDate> {
+        self.inner.lock().await.pinned_dates()
+    }
+
     /// 失敗中に溜めてよい量の上限（値のセル数）を変える。主にテスト用。
     /// 既定は 8,000,000 セル。0 は 1 に切り上げる。
     pub async fn set_max_retained_cells(&self, cells: usize) {

@@ -1,0 +1,747 @@
+//! 締めた日の tstore のファイルを 2 段目（Parquet・集計・完了の印）へ書き出す（#1306 段 3 の ①a。
+//! 設計書 `docs/chronogazer/historian-archive-design.md` の §4.1・§4.3・§6・§7・§12 の 3）。
+//!
+//! 部品（印・名前・世代・書き出し・読み分けの述語）は共通の crate `banto-tarchive` にあり、
+//! ここはそれを ChronoGazer の置き場と時計につなぐだけ。**置き場がパス（[`DataPlace::Path`]、
+//! デスクトップ版）のときだけ**動かす。サービスの握ったフォルダ（[`DataPlace::Managed`]）は、
+//! 置き場の根を握ったまま `archive` の下を作る・改名する口が要るので ①b で扱う（エンジンの配線で
+//! 起こさない）。
+//!
+//! # いつ・どれを締めるか
+//!
+//! * D 日のファイルを締めるのは**翌日の 1 時**（猶予 [`CLOSE_GRACE_MS`]、§4.1）。判定は
+//!   [`closing_cutoff`]: 「今 − 1 時間」のローカル日付より前の日付のファイルだけを対象にする。
+//! * 書き手が今開いている日付・未書き込みの行がある日付（`TsWriter::pinned_dates`、保持の削除が
+//!   消さない日付と同じ）は締めない。この写しはロックを離すと古くなりうるが、正しさは元の版で
+//!   守る（下）。
+//! * 巡回は**起動時に 1 回**、その後は締める日付の境（[`closing_cutoff`]）が変わったときに 1 回
+//!   （保持の掃除 [`crate::retention`] と同じく、時計は [`CHECK_INTERVAL`] ごとに見るだけ）。
+//!   巡回で失敗したファイルがあれば、次の日を待たず [`RETRY_AFTER`] 後にもう一度巡回する
+//!   （毎分やり直してログをあふれさせない）。
+//! * 締める対象の日付なのに書き手が開いていて見送った日付（[`PassReport::deferred`]）は、
+//!   翌日の 1 時を待たず [`DEFERRED_RETRY`] 後に**その日付だけ**もう一度巡回する（書き手が
+//!   解放した日付を同じ日のうちに拾う。失敗のやり直しとは別に数え、両方あれば両方守る。
+//!   境が変わった全体の巡回は両方を含むので、見送りの状態はその結果で置き換える）。
+//!
+//! # 1 ファイルの扱い（[`close_pass`]）
+//!
+//! 1. 元を開き直して（前から開いている pool に頼らない。§8）`file_id`・`created_at_ms`・今の
+//!    版を読み、その年月のフォルダの印を読む。読めない最終の名前の印は名前だけ
+//!    （[`ManifestName`]）を集める（世代の番号を使い直さないため）。一時の名前は数えない。
+//! 2. 今の版で [`TstoreFile`] を作り、[`valid_manifest`] が有効な印を返せば何もしない。版の数を
+//!    持たない古いファイルは、先に中身のハッシュを読み直して渡す（重いが古いファイルだけ）。
+//! 3. 無ければ新しい世代（[`next_generation`]。読めない印も数える）を書く。同じ元にそろった
+//!    印があるのに版が合わないときは、「確定した日へ書き込みが起きた（時計の異常のしるし）」と
+//!    ログに出す（§7）。
+//! 4. 書き出しは `begin_snapshot` の**1 回の読み取りのトランザクション**で版と行を読み、
+//!    グループごとに `GroupWriter`（生の値・1 分・1 時間）へ流して、`publish_generation` で
+//!    一時の名前 → 改名 → 最後に印、の順に公開する。
+//!
+//! 書き出しの後に元が書き換わっても（旧版の書き手・時計の巻き戻り）、トリガで版が進むので、
+//! 次の巡回で版が合わず新しい世代を作る。書き終えた世代は変えない。
+//!
+//! # 重い処理とランタイム
+//!
+//! * **1 度に 1 ファイルだけ**書き出す。スナップショットを開いている間は WAL のチェックポイントが
+//!   その読み手より先へ進めないので、複数を並べて長く持たない。
+//! * 行は sqlx（非同期）で [`ROWS_PER_CHUNK`] 行ずつ読み、Parquet と集計の書き込み・ファイルの
+//!   作成・公開（同期の `std::fs` と zstd の圧縮）は**塊ごとに `spawn_blocking`** へ書き手を渡して
+//!   行う。1 日分で数秒かかる圧縮を非同期のワーカーで回すと、同じランタイムの収集・REST を
+//!   塞ぐため。専用のスレッドと通信路を持たないのは、書き手を塊ごとに出し入れすれば足り、
+//!   止める合図の確かめも同じ非同期の流れで書けるから。
+//!
+//! # 止め方・失敗
+//!
+//! * 止め方は [`crate::retention`] と同じ約束（abort しない・止める合図は `watch`・タスクは
+//!   A1 の排他を持つ。[`crate::retention::spawn_holding`] を共用する）。ただし 1 ファイルの
+//!   書き出しは数秒かかりうるので、**ファイルの間と行の塊の間でも合図を見て**、途中なら
+//!   その世代を公開せず一時のファイルを消して抜ける（印を置く前なので、途中で止めても読み手には
+//!   何も見えない）。最後の塊の後も、`publish_generation` を呼ぶ**直前**にもう一度見る。
+//!   **公開（一時の名前 → 改名 → 印）を始めたら合図が来ても中断せず最後まで終える**（途中で
+//!   やめると印の無い成果物や半端な改名が残るため）。sqlx の文の途中で future を落とすことはしない（保持の掃除と同じ理由）。
+//! * 失敗はログ（標準エラー出力）に出すだけで、収集を止めない。失敗したファイルは次の巡回で
+//!   やり直す（同じ世代の番号で、印の無い一時のファイルは置き換えられる）。
+//! * 保持の削除（`retention`）は**変えない**（§12 の 3 の ②）。古い世代の掃除（④）・時刻の
+//!   重なりの補正の集計（③）もここではしない。
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use banto_tarchive::naming::{self, ManifestName};
+use banto_tarchive::publish::ensure_archive_dir;
+use banto_tarchive::{
+    next_generation, publish_generation, read_manifest, temp_artifact_path, valid_manifest,
+    ArtifactKind, CheckError, CheckedManifest, ContentHasher, DirProbe, GroupWriter, Manifest,
+    RawColumn, RawGroup, RawParquetError, RawRow, SourceRef, SourceVersion, TstoreFile,
+    MANIFEST_FORMAT_VERSION,
+};
+use banto_tstore::{Clock, DataFileInfo, DataPlace, LocalDate, SystemClock, TsReader};
+use tokio::sync::watch;
+
+use crate::collect::CollectorService;
+
+/// 締める猶予: D 日を締めるのは翌日の 1 時（§4.1。定数）。
+pub const CLOSE_GRACE_MS: i64 = 3_600_000;
+
+/// 締める日付の境が変わったかを見る間隔（[`crate::retention::CHECK_INTERVAL`] と同じ）。
+pub const CHECK_INTERVAL: Duration = crate::retention::CHECK_INTERVAL;
+
+/// 巡回で失敗したファイルがあったときに、もう一度巡回するまでの間。
+pub const RETRY_AFTER: Duration = Duration::from_secs(3_600);
+
+/// 書き手が開いていて見送った日付を、その日付だけもう一度巡回するまでの間。
+pub const DEFERRED_RETRY: Duration = Duration::from_secs(300);
+
+/// 1 回に読む行の数（`GroupWriter` が 1 つのバッチにまとめる数と同じ）。
+pub const ROWS_PER_CHUNK: usize = 8_192;
+
+/// 置き場の根の下の 2 段目のフォルダ名（`<data.dir>/archive`）。
+pub const ARCHIVE_DIR: &str = naming::ARCHIVE_DIR;
+
+/// 書き手が締めさせない日付を返す口。本番は [`pinned_for`]、試験は差し替える。
+pub type PinnedDates =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Vec<LocalDate>> + Send>> + Send + Sync>;
+
+/// 収集の書き手から締めない日付を読む [`PinnedDates`]（走っていなければ空）。
+pub fn pinned_for(collect: CollectorService) -> PinnedDates {
+    Arc::new(move || {
+        let collect = collect.clone();
+        Box::pin(async move { collect.pinned_data_dates().await })
+    })
+}
+
+/// 締める日付の境: 「今 − [`CLOSE_GRACE_MS`]」のローカル日付。これ**より前**の日付のファイルを
+/// 締める（今日のファイルと、1 時より前の昨日のファイルは締めない）。
+pub fn closing_cutoff(clock: &dyn Clock) -> LocalDate {
+    LocalDate::from_epoch_ms(
+        clock.now_ms().saturating_sub(CLOSE_GRACE_MS),
+        clock.utc_offset_ms(),
+    )
+}
+
+/// `date` のファイルを今締めてよいか。
+pub fn is_closable(date: LocalDate, cutoff: LocalDate, pinned: &[LocalDate]) -> bool {
+    date < cutoff && !pinned.contains(&date)
+}
+
+/// 1 ファイルの結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOutcome {
+    /// 今の版と一致する有効な印がもうある。
+    UpToDate,
+    /// 新しい世代を書いた。`rewritten` は、同じ元にそろった印があったのに版が合わなかった
+    /// （確定した日へ書き込みが起きた）とき。
+    Exported { generation: u32, rewritten: bool },
+    /// 止める合図で途中でやめた（公開していない）。
+    Stopped,
+}
+
+/// 1 回の巡回の結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PassReport {
+    /// 新しい世代を書いたファイル（ファイル名, 世代）。
+    pub exported: Vec<(String, u32)>,
+    /// 有効な印があって何もしなかったファイルの数。
+    pub up_to_date: usize,
+    /// 失敗したファイル（ファイル名, 理由）。
+    pub failed: Vec<(String, String)>,
+    /// 止める合図で途中でやめた。
+    pub stopped: bool,
+    /// 締める対象の日付（`date < cutoff`）なのに、書き手が開いていて見送ったファイルの日付。
+    pub deferred: Vec<LocalDate>,
+}
+
+/// 止める合図が立ったか（`Sender` が drop されたのも止める）。
+fn stop_requested(stop: &watch::Receiver<bool>) -> bool {
+    stop.has_changed().is_err() || *stop.borrow()
+}
+
+/// 締める巡回を 1 回行う（モジュール doc「1 ファイルの扱い」）。`data_dir` は tstore の置き場
+/// （パス）で、2 段目はその下の [`ARCHIVE_DIR`] に書く。ファイルは 1 つずつ順に扱う。
+pub async fn close_pass(
+    data_dir: &Path,
+    clock: &dyn Clock,
+    pinned: &[LocalDate],
+    stop: &watch::Receiver<bool>,
+) -> PassReport {
+    close_pass_for(data_dir, clock, pinned, stop, None).await
+}
+
+/// [`close_pass`] の、`only` があればその日付のファイルだけを対象にする版（見送った日付の
+/// やり直し。ほかのファイルは開き直さない）。
+pub async fn close_pass_for(
+    data_dir: &Path,
+    clock: &dyn Clock,
+    pinned: &[LocalDate],
+    stop: &watch::Receiver<bool>,
+    only: Option<&[LocalDate]>,
+) -> PassReport {
+    let mut report = PassReport::default();
+    let cutoff = closing_cutoff(clock);
+    let place = DataPlace::Path(data_dir.to_path_buf());
+    let files = {
+        let place = place.clone();
+        match tokio::task::spawn_blocking(move || place.list_data_files()).await {
+            Ok(Ok(files)) => files,
+            Ok(Err(err)) => {
+                report
+                    .failed
+                    .push((data_dir.display().to_string(), err.to_string()));
+                return report;
+            }
+            Err(err) => {
+                report.failed.push((
+                    data_dir.display().to_string(),
+                    format!("一覧の処理が異常終了しました: {err}"),
+                ));
+                return report;
+            }
+        }
+    };
+    let root = data_dir.join(ARCHIVE_DIR);
+    let targets = files
+        .into_iter()
+        .filter(|info| only.is_none_or(|only| only.contains(&info.date)))
+        .filter(|info| info.date < cutoff);
+    for info in targets {
+        if !is_closable(info.date, cutoff, pinned) {
+            if !report.deferred.contains(&info.date) {
+                report.deferred.push(info.date);
+            }
+            continue;
+        }
+        if stop_requested(stop) {
+            report.stopped = true;
+            break;
+        }
+        let name = file_name_of(&info);
+        match close_file(&place, &root, &name, clock, stop).await {
+            Ok(FileOutcome::UpToDate) => report.up_to_date += 1,
+            Ok(FileOutcome::Exported {
+                generation,
+                rewritten,
+            }) => {
+                if rewritten {
+                    eprintln!(
+                        "banto: 締めた日の時系列データファイル {name} が書き出しの後に変わっていました（確定した日への書き込み。時計の異常のしるし）。世代 {generation} として書き出し直しました"
+                    );
+                } else {
+                    eprintln!(
+                        "banto: 時系列データファイル {name} を 2 段目へ書き出しました（世代 {generation}）"
+                    );
+                }
+                report.exported.push((name, generation));
+            }
+            Ok(FileOutcome::Stopped) => {
+                report.stopped = true;
+                break;
+            }
+            Err(err) => {
+                eprintln!(
+                    "banto: 時系列データファイル {name} の 2 段目への書き出しに失敗しました（後でやり直します）: {err}"
+                );
+                report.failed.push((name, err));
+            }
+        }
+    }
+    report
+}
+
+fn file_name_of(info: &DataFileInfo) -> String {
+    info.path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// 年月のフォルダにある `source` の名前の頭（`YYYYMMDD-NNN`）を持つ印を読む。
+/// 読めた印は一覧を確かめて返し、読めない最終の名前の印は名前だけ返す。一時の名前は数えない。
+fn load_manifests(
+    dir: &Path,
+    stem: &str,
+) -> Result<(Vec<CheckedManifest>, Vec<ManifestName>), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()))
+        }
+        Err(err) => return Err(format!("{} を読めません: {err}", dir.display())),
+    };
+    let probe = DirProbe::new(dir);
+    let mut checked = Vec::new();
+    let mut unreadable = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("{} を読めません: {err}", dir.display()))?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        // 一時の名前（`.tmp` で終わる）は `is_manifest_file_name` に当たらない。
+        if !naming::is_manifest_file_name(file_name) {
+            continue;
+        }
+        let Some(parsed) = naming::parse_manifest_file_name(file_name) else {
+            continue;
+        };
+        if parsed.stem != stem {
+            continue;
+        }
+        let manifest = match read_manifest(&entry.path()) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                eprintln!(
+                    "banto: 完了の印 {file_name} を読めません（読めない印として数えます）: {err}"
+                );
+                unreadable.push(parsed);
+                continue;
+            }
+        };
+        match CheckedManifest::check(manifest, &probe, None) {
+            Ok(manifest) => checked.push(manifest),
+            Err(CheckError::Manifest(err)) => {
+                eprintln!("banto: 完了の印 {file_name} を受け付けません（読めない印として数えます）: {err}");
+                unreadable.push(parsed);
+            }
+            // 成果物を見られなかった: 無効と決めつけて作り直さない（後でやり直す）。
+            Err(err @ CheckError::Io { .. }) => return Err(err.to_string()),
+        }
+    }
+    Ok((checked, unreadable))
+}
+
+/// tstore の `samples_<n>` の番号。
+fn table_index(table_name: &str) -> Result<u32, String> {
+    table_name
+        .strip_prefix("samples_")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("表の名前 {table_name} が想定外です"))
+}
+
+/// tstore のグループの写し（表の番号の昇順）。
+fn raw_groups(reader: &TsReader) -> Result<Vec<RawGroup>, String> {
+    let mut groups = reader
+        .groups()
+        .iter()
+        .map(|group| {
+            Ok(RawGroup {
+                key: group.key.clone(),
+                name: group.name.clone(),
+                period_ms: group.period_ms,
+                table_index: table_index(&group.table_name)?,
+                columns: group
+                    .columns
+                    .iter()
+                    .map(|column| RawColumn {
+                        tstore_column: column.column_name.clone(),
+                        tag_key: column.tag_key.clone(),
+                        tag_name: column.tag_name.clone(),
+                        data_type: column.data_type.clone(),
+                        unit: column.unit.clone(),
+                        decimals: column.decimals,
+                    })
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    groups.sort_by_key(|group| group.table_index);
+    Ok(groups)
+}
+
+fn to_raw_rows(samples: Vec<banto_tstore::Sample>) -> Vec<RawRow> {
+    samples
+        .into_iter()
+        .map(|sample| RawRow {
+            ptime_ms: sample.ptime_ms,
+            values: sample.values,
+        })
+        .collect()
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| format!("書き出しの処理が異常終了しました: {err}"))
+}
+
+/// 1 ファイルを締める（モジュール doc「1 ファイルの扱い」）。
+async fn close_file(
+    place: &DataPlace,
+    root: &Path,
+    name: &str,
+    clock: &dyn Clock,
+    stop: &watch::Receiver<bool>,
+) -> Result<FileOutcome, String> {
+    let reader = TsReader::open_in(place, name)
+        .await
+        .map_err(|err| err.to_string())?;
+    let result = close_open_file(&reader, root, name, clock, stop).await;
+    reader.close().await;
+    result
+}
+
+async fn close_open_file(
+    reader: &TsReader,
+    root: &Path,
+    name: &str,
+    clock: &dyn Clock,
+    stop: &watch::Receiver<bool>,
+) -> Result<FileOutcome, String> {
+    let source = SourceRef::new(
+        name,
+        reader.file_id().map(str::to_string),
+        reader.created_at_ms(),
+    )
+    .map_err(|err| err.to_string())?;
+    let groups = raw_groups(reader)?;
+    let dir = root.join(naming::archive_subdir(&source));
+    let (checked, unreadable) = {
+        let (dir, stem) = (dir.clone(), source.stem().to_string());
+        blocking(move || load_manifests(&dir, &stem)).await??
+    };
+
+    // 今の版（版の数を持たない古いファイルは今の中身のハッシュ）。
+    let data_version = reader.data_version().await.map_err(|err| err.to_string())?;
+    let content_hash = match data_version {
+        Some(_) => None,
+        None => match hash_contents(reader, &groups, stop).await? {
+            Some(hash) => Some(hash),
+            None => return Ok(FileOutcome::Stopped),
+        },
+    };
+    let current = TstoreFile {
+        source: source.clone(),
+        data_version,
+        content_hash,
+    };
+    if valid_manifest(&source, Some(&current), &checked, &unreadable).is_some() {
+        return Ok(FileOutcome::UpToDate);
+    }
+    let rewritten = checked
+        .iter()
+        .any(|c| c.manifest().source.same_source(&source) && c.is_complete());
+    let generation = next_generation(
+        &source,
+        checked.iter().map(CheckedManifest::manifest),
+        &unreadable,
+    );
+    match export(reader, root, &source, generation, &groups, clock, stop).await? {
+        true => Ok(FileOutcome::Exported {
+            generation,
+            rewritten,
+        }),
+        false => Ok(FileOutcome::Stopped),
+    }
+}
+
+/// 版の数を持たない古いファイルの今の中身のハッシュ（書き出しと同じ作り方）。止める合図で
+/// やめたら `None`。
+async fn hash_contents(
+    reader: &TsReader,
+    groups: &[RawGroup],
+    stop: &watch::Receiver<bool>,
+) -> Result<Option<String>, String> {
+    let mut snapshot = reader
+        .begin_snapshot()
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut hasher = ContentHasher::new();
+    for group in groups {
+        hasher.begin_group(group).map_err(|err| err.to_string())?;
+        let mut after = None;
+        loop {
+            if stop_requested(stop) {
+                let _ = snapshot.finish().await;
+                return Ok(None);
+            }
+            let rows = snapshot
+                .next_rows(&group.key, after, ROWS_PER_CHUNK)
+                .await
+                .map_err(|err| err.to_string())?;
+            let done = rows.len() < ROWS_PER_CHUNK;
+            after = rows.last().map(|row| row.ptime_ms).or(after);
+            hasher
+                .add_rows(&to_raw_rows(rows))
+                .map_err(|err| err.to_string())?;
+            if done {
+                break;
+            }
+        }
+    }
+    snapshot.finish().await.map_err(|err| err.to_string())?;
+    Ok(Some(hasher.finish()))
+}
+
+/// 書きかけのグループの一時のファイル 3 つを消す（印を置く前なので読み手には見えない）。
+fn discard_temps(dir: &Path, source: &SourceRef, generation: u32, groups: &[RawGroup]) {
+    for group in groups {
+        for kind in [ArtifactKind::Raw, ArtifactKind::Agg1m, ArtifactKind::Agg1h] {
+            let path = temp_artifact_path(dir, source, generation, kind, group.table_index);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 1 つの読み取りのトランザクションで版と全部のグループの行を読み、新しい世代を書いて公開する。
+/// 止める合図でやめたら `Ok(false)`（一時のファイルは消す）。合図は公開の直前にも見るが、
+/// **公開を始めたら中断せず最後まで終える**。
+async fn export(
+    reader: &TsReader,
+    root: &Path,
+    source: &SourceRef,
+    generation: u32,
+    groups: &[RawGroup],
+    clock: &dyn Clock,
+    stop: &watch::Receiver<bool>,
+) -> Result<bool, String> {
+    let dir = {
+        let (root, source) = (root.to_path_buf(), source.clone());
+        blocking(move || -> Result<PathBuf, String> {
+            std::fs::create_dir_all(&root)
+                .map_err(|err| format!("{} を作れません: {err}", root.display()))?;
+            ensure_archive_dir(&root, &source).map_err(|err| err.to_string())
+        })
+        .await??
+    };
+    let mut snapshot = reader
+        .begin_snapshot()
+        .await
+        .map_err(|err| err.to_string())?;
+    let data_version = snapshot.data_version();
+    // 版の数を持たない古いファイルは、書き出す行から中身のハッシュを作って版にする。
+    let mut hasher = data_version.is_none().then(ContentHasher::new);
+    let mut spans = Vec::new();
+    let mut files = Vec::new();
+    let result: Result<bool, String> = async {
+        for group in groups {
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.begin_group(group).map_err(|err| err.to_string())?;
+            }
+            let writer = {
+                let (dir, source, group) = (dir.clone(), source.clone(), group.clone());
+                blocking(move || GroupWriter::create(&dir, &source, generation, &group))
+                    .await?
+                    .map_err(|err| err.to_string())?
+            };
+            let mut writer = Some(writer);
+            let mut after = None;
+            loop {
+                if stop_requested(stop) {
+                    drop(writer.take());
+                    return Ok(false);
+                }
+                let rows = snapshot
+                    .next_rows(&group.key, after, ROWS_PER_CHUNK)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let done = rows.len() < ROWS_PER_CHUNK;
+                after = rows.last().map(|row| row.ptime_ms).or(after);
+                let rows = to_raw_rows(rows);
+                if let Some(hasher) = hasher.as_mut() {
+                    hasher.add_rows(&rows).map_err(|err| err.to_string())?;
+                }
+                if !rows.is_empty() {
+                    let mut moved = writer.take().expect("書き手は塊の間だけ外へ出す");
+                    let (moved, written) = blocking(move || {
+                        let written = moved.write_rows(&rows);
+                        (moved, written)
+                    })
+                    .await?;
+                    writer = Some(moved);
+                    written.map_err(|err| err.to_string())?;
+                }
+                if done {
+                    break;
+                }
+            }
+            let writer = writer.take().expect("書き手は塊の間だけ外へ出す");
+            match blocking(move || writer.finish()).await? {
+                Ok(artifacts) => {
+                    spans.push(artifacts.group_span(group));
+                    files.extend(artifacts.entries(source, generation, group));
+                }
+                // 行の無いグループは載せない（成果物も作らない。§4.3）。
+                Err(RawParquetError::Empty) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Ok(true)
+    }
+    .await;
+    // 読み終えた（または失敗・中断した）ので、すぐスナップショットを閉じる。
+    let finished = snapshot.finish().await;
+    match result {
+        Ok(true) => {}
+        Ok(false) => {
+            let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
+            let _ = blocking(move || discard_temps(&dir, &source, generation, &groups)).await;
+            return Ok(false);
+        }
+        Err(err) => {
+            let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
+            let _ = blocking(move || discard_temps(&dir, &source, generation, &groups)).await;
+            return Err(err);
+        }
+    }
+    if let Err(err) = finished {
+        let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
+        let _ = blocking(move || discard_temps(&dir, &source, generation, &groups)).await;
+        return Err(err.to_string());
+    }
+    // 公開を始めたら止めない。始める前の最後の確かめ（最後の塊の後・圧縮の間に合図が来ていた
+    // 場合）。
+    #[cfg(test)]
+    tests::before_publish_hook();
+    if stop_requested(stop) {
+        let (dir, source, groups) = (dir.clone(), source.clone(), groups.to_vec());
+        let _ = blocking(move || discard_temps(&dir, &source, generation, &groups)).await;
+        return Ok(false);
+    }
+    let source_version = match (data_version, hasher) {
+        (Some(version), _) => SourceVersion::DataVersion(version),
+        (None, Some(hasher)) => hasher.finish_version(),
+        (None, None) => unreachable!("版の数が無ければハッシュを作っている"),
+    };
+    let manifest = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        source: source.clone(),
+        source_version,
+        generation,
+        groups: spans,
+        files,
+        written_at_ms: clock.now_ms(),
+    };
+    let published = {
+        let dir = dir.clone();
+        blocking(move || publish_generation(&dir, &manifest)).await?
+    };
+    if let Err(err) = published {
+        let (source, groups) = (source.clone(), groups.to_vec());
+        let _ = blocking(move || discard_temps(&dir, &source, generation, &groups)).await;
+        return Err(err.to_string());
+    }
+    Ok(true)
+}
+
+/// 巡回をやり直すか（モジュール doc「いつ・どれを締めるか」）。境が前回と違う（起動直後・
+/// 日付が進んだ・時計が戻った）か、失敗のやり直しの時刻を過ぎた（時計が戻ってやり直しの
+/// 時刻より `retry_after` 以上前になったときも）とき。
+pub fn needs_pass(
+    last_cutoff: Option<LocalDate>,
+    cutoff: LocalDate,
+    retry_at_ms: Option<i64>,
+    now_ms: i64,
+    retry_after: Duration,
+) -> bool {
+    let retry_ms = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
+    last_cutoff != Some(cutoff)
+        || retry_at_ms.is_some_and(|at| now_ms >= at || now_ms < at.saturating_sub(retry_ms))
+}
+
+/// 見送りのやり直しの時刻を過ぎたか（時計が時刻より `retry` 以上前へ戻ったときも）。
+fn retry_due(at_ms: Option<i64>, now_ms: i64, retry: Duration) -> bool {
+    let retry_ms = i64::try_from(retry.as_millis()).unwrap_or(i64::MAX);
+    at_ms.is_some_and(|at| now_ms >= at || now_ms < at.saturating_sub(retry_ms))
+}
+
+/// 起動時 + 締める日付の境が変わるたびに巡回し続ける（止め方はモジュール doc）。呼び出し側が
+/// spawn する（[`crate::retention::spawn_holding`]）。
+pub async fn run(collect: CollectorService, data_dir: PathBuf, stop: watch::Receiver<bool>) {
+    run_with(
+        data_dir,
+        pinned_for(collect),
+        Arc::new(SystemClock),
+        CHECK_INTERVAL,
+        RETRY_AFTER,
+        DEFERRED_RETRY,
+        stop,
+    )
+    .await
+}
+
+/// [`run`] の締めない日付の口・時計・間隔を差し替えられる版（試験用に公開）。
+pub async fn run_with(
+    data_dir: PathBuf,
+    pinned: PinnedDates,
+    clock: Arc<dyn Clock>,
+    interval: Duration,
+    retry_after: Duration,
+    deferred_retry: Duration,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut last_cutoff: Option<LocalDate> = None;
+    let mut retry_at_ms: Option<i64> = None;
+    let mut deferred: Vec<LocalDate> = Vec::new();
+    let mut deferred_at_ms: Option<i64> = None;
+    let after_ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+    loop {
+        if stop.has_changed().is_err() || *stop.borrow_and_update() {
+            return;
+        }
+        let cutoff = closing_cutoff(clock.as_ref());
+        if needs_pass(
+            last_cutoff,
+            cutoff,
+            retry_at_ms,
+            clock.now_ms(),
+            retry_after,
+        ) {
+            let pinned_dates = pinned().await;
+            let report = close_pass(&data_dir, clock.as_ref(), &pinned_dates, &stop).await;
+            if report.stopped {
+                return;
+            }
+            last_cutoff = Some(cutoff);
+            retry_at_ms = (!report.failed.is_empty())
+                .then(|| clock.now_ms().saturating_add(after_ms(retry_after)));
+            // 全体の巡回は見送りも含むので、その結果で置き換える。
+            deferred = report.deferred;
+            deferred_at_ms = (!deferred.is_empty())
+                .then(|| clock.now_ms().saturating_add(after_ms(deferred_retry)));
+            #[cfg(test)]
+            tests::after_pass_hook();
+        } else if !deferred.is_empty() && retry_due(deferred_at_ms, clock.now_ms(), deferred_retry)
+        {
+            // 見送った日付だけ（書き手が解放したかもしれない）。
+            let pinned_dates = pinned().await;
+            let report = close_pass_for(
+                &data_dir,
+                clock.as_ref(),
+                &pinned_dates,
+                &stop,
+                Some(&deferred),
+            )
+            .await;
+            if report.stopped {
+                return;
+            }
+            if !report.failed.is_empty() {
+                // 失敗は失敗のやり直し（全体を 1 時間後）の条件で拾う。先に予定した全体の
+                // 再巡回より後ろへずらさない（早い方を残す）。
+                let new_at = clock.now_ms().saturating_add(after_ms(retry_after));
+                retry_at_ms = Some(retry_at_ms.map_or(new_at, |at| at.min(new_at)));
+            }
+            deferred = report.deferred;
+            deferred_at_ms = (!deferred.is_empty())
+                .then(|| clock.now_ms().saturating_add(after_ms(deferred_retry)));
+            #[cfg(test)]
+            tests::after_pass_hook();
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            changed = stop.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "archive_tests.rs"]
+mod tests;
