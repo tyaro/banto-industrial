@@ -71,12 +71,15 @@
 //!   "banto-tarchive-content-v1\n"
 //!   グループごと（表の番号の昇順。行の無いグループも含めて、ファイルの全部のグループ）:
 //!     b'G' ‖ table_index: u32 LE ‖ 鍵のバイト数: u64 LE ‖ 鍵（UTF-8）‖ 列の数: u64 LE
+//!       ‖ 名前（バイト数: u64 LE ‖ UTF-8）‖ period_ms: u32 LE
+//!       ‖ 列ごと（列の順）: tstore_column・tag_key・tag_name・data_type（それぞれ バイト数: u64 LE ‖ UTF-8）
+//!           ‖ unit（無ければ 0x00、あれば 0x01 ‖ バイト数: u64 LE ‖ UTF-8）‖ decimals: u8
 //!     行ごと（ptime の昇順）:
 //!       b'R' ‖ ptime: i64 LE ‖ 値ごと: NULL は 0x00、値は 0x01 ‖ f64::to_bits: u64 LE
 //!   最後に: b'E' ‖ グループの数: u64 LE
 //!   ```
 //!
-//!   NULL と 0.0、グループの鍵・表の番号・行の順の違いはどれも別の値になる。作り方を変える
+//!   NULL と 0.0、グループの鍵・表の番号・列のメタデータ（どのタグの列か）・行の順の違いはどれも別の値になる。作り方を変える
 //!   ときは頭の版（`-v1`）を上げる（古い印のハッシュとは合わなくなり、作り直しになる）。
 
 use std::fs::{self, File};
@@ -266,6 +269,9 @@ pub enum RawParquetError {
     /// 行を 1 つも書かずに閉じようとした（行の無いグループは成果物を作らない）。
     #[error("行が 1 つもありません（行の無いグループは書き出しません）")]
     Empty,
+    /// 前の書き出しで失敗したので、この書き手は使えない（作り直す）。
+    #[error("前の書き出しで失敗したので、作り直す必要があります")]
+    Failed,
     /// グループ・元・メタデータが約束に合わない。
     #[error("{0}")]
     Invalid(String),
@@ -374,6 +380,11 @@ impl WrittenArtifact {
 }
 
 /// 1 つのグループの生の値を 1 つの Parquet へ書く（モジュール冒頭の「書く流れ」）。
+///
+/// 行の約束違反（値の数・昇順）は何も変えずに断るので、直して呼び直してよい。**書き出し（Arrow・
+/// Parquet・ファイル）の失敗の後は、数えた行とファイルの中身が食い違いうるので、書き手は使えない**
+/// （以後の `write_rows`・`finish` は [`RawParquetError::Failed`]。`finish` は一時のファイルを消す）。
+/// 一時のファイルを捨てて、新しい書き手で最初からやり直す。
 pub struct RawParquetWriter {
     path: PathBuf,
     schema: SchemaRef,
@@ -384,6 +395,8 @@ pub struct RawParquetWriter {
     rows: u64,
     first_ms: Option<i64>,
     last_ms: Option<i64>,
+    /// 書き出しが失敗した（上の説明）。
+    failed: bool,
 }
 
 impl RawParquetWriter {
@@ -440,12 +453,16 @@ impl RawParquetWriter {
             rows: 0,
             first_ms: None,
             last_ms: None,
+            failed: false,
         })
     }
 
     /// 行を足す。`ptime` は前の呼び出しも含めて狭義の昇順。約束に合わない行が 1 つでもあれば、
     /// この呼び出しの行はどれも書かずに断る。
     pub fn write_rows(&mut self, rows: &[RawRow]) -> Result<(), RawParquetError> {
+        if self.failed {
+            return Err(RawParquetError::Failed);
+        }
         // 空の呼び出しは何もしない（下の `rows[0]` を読ませない）。
         if rows.is_empty() {
             return Ok(());
@@ -486,7 +503,16 @@ impl RawParquetWriter {
         Ok(())
     }
 
+    /// 溜めた行を書く。失敗したら書き手を使えなくする（`failed`）。
     fn flush_batch(&mut self) -> Result<(), RawParquetError> {
+        let result = self.try_flush_batch();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn try_flush_batch(&mut self) -> Result<(), RawParquetError> {
         if self.ptimes.is_empty() {
             return Ok(());
         }
@@ -506,26 +532,45 @@ impl RawParquetWriter {
     }
 
     /// 閉じて、ディスクへ確定（`sync_all`）し、大きさとハッシュを返す。行が 1 つも無ければ
-    /// ファイルを消して [`RawParquetError::Empty`]。
+    /// ファイルを消して [`RawParquetError::Empty`]。失敗した書き手（[`RawParquetError::Failed`]）
+    /// や、閉じる途中で書き出しに失敗したときも、一時のファイルを（できれば）消す。
     pub fn finish(mut self) -> Result<WrittenArtifact, RawParquetError> {
-        let (Some(ptime_min_ms), Some(ptime_max_ms)) = (self.first_ms, self.last_ms) else {
-            let path = self.path.clone();
-            drop(self);
+        let path = self.path.clone();
+        let discard = |writer: Self, error: RawParquetError| {
+            drop(writer);
             let _ = fs::remove_file(&path);
-            return Err(RawParquetError::Empty);
+            Err(error)
         };
-        self.flush_batch()?;
-        let mut sink = self.writer.into_inner()?;
+        if self.failed {
+            return discard(self, RawParquetError::Failed);
+        }
+        let (Some(ptime_min_ms), Some(ptime_max_ms)) = (self.first_ms, self.last_ms) else {
+            return discard(self, RawParquetError::Empty);
+        };
+        if let Err(error) = self.flush_batch() {
+            return discard(self, error);
+        }
+        let rows = self.rows;
+        let mut sink = match self.writer.into_inner() {
+            Ok(sink) => sink,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error.into());
+            }
+        };
         let io_error = |source| RawParquetError::Io {
-            path: self.path.clone(),
+            path: path.clone(),
             source,
         };
-        sink.flush().map_err(io_error)?;
-        sink.file.sync_all().map_err(io_error)?;
+        if let Err(source) = sink.flush().and_then(|()| sink.file.sync_all()) {
+            drop(sink);
+            let _ = fs::remove_file(&path);
+            return Err(io_error(source));
+        }
         Ok(WrittenArtifact {
             size: sink.size,
             hash: hex::encode(sink.hasher.finalize()),
-            rows: self.rows,
+            rows,
             ptime_min_ms,
             ptime_max_ms,
         })
@@ -591,13 +636,17 @@ impl ContentHasher {
         }
     }
 
-    /// 次のグループを始める。表の番号は前のグループより大きいこと。
-    pub fn begin_group(
-        &mut self,
-        key: &str,
-        table_index: u32,
-        column_count: usize,
-    ) -> Result<(), RawParquetError> {
+    fn put_str(&mut self, text: &str) {
+        self.hasher.update((text.len() as u64).to_le_bytes());
+        self.hasher.update(text.as_bytes());
+    }
+
+    /// 次のグループを始める。表の番号は前のグループより大きいこと。列のメタデータ（どのタグの
+    /// 列か）も中身に含める（同じ値でも列の意味が違えば別のハッシュ）。
+    pub fn begin_group(&mut self, group: &RawGroup) -> Result<(), RawParquetError> {
+        let key = group.key.as_str();
+        let table_index = group.table_index;
+        let column_count = group.columns.len();
         if key.is_empty() {
             return Err(RawParquetError::Invalid("グループの鍵が空です".to_string()));
         }
@@ -614,6 +663,22 @@ impl ContentHasher {
         self.hasher.update((key.len() as u64).to_le_bytes());
         self.hasher.update(key.as_bytes());
         self.hasher.update((column_count as u64).to_le_bytes());
+        self.put_str(&group.name);
+        self.hasher.update(group.period_ms.to_le_bytes());
+        for column in &group.columns {
+            self.put_str(&column.tstore_column);
+            self.put_str(&column.tag_key);
+            self.put_str(&column.tag_name);
+            self.put_str(&column.data_type);
+            match &column.unit {
+                None => self.hasher.update([0u8]),
+                Some(unit) => {
+                    self.hasher.update([1u8]);
+                    self.put_str(unit);
+                }
+            }
+            self.hasher.update([column.decimals]);
+        }
         self.groups += 1;
         self.table_index = Some(table_index);
         self.width = column_count;
@@ -940,14 +1005,14 @@ mod tests {
         let rows = vec![row(1, &[Some(1.0), None]), row(2, &[Some(0.0), Some(2.5)])];
         let plain = content_hash(&[("g", 1, 2, rows.clone())]);
         let mut hasher = ContentHasher::new();
-        hasher.begin_group("g", 1, 2).unwrap();
+        hasher.begin_group(&group_of("g", 1, 2)).unwrap();
         hasher.add_rows(&rows[..1]).unwrap();
         hasher.add_rows(&[]).unwrap();
         hasher.add_rows(&rows[1..]).unwrap();
         assert_eq!(hasher.finish(), plain);
         // 最初に空を入れても同じ。
         let mut first_empty = ContentHasher::new();
-        first_empty.begin_group("g", 1, 2).unwrap();
+        first_empty.begin_group(&group_of("g", 1, 2)).unwrap();
         first_empty.add_rows(&[]).unwrap();
         first_empty.add_rows(&rows).unwrap();
         assert_eq!(first_empty.finish(), plain);
@@ -962,10 +1027,18 @@ mod tests {
         assert!(!path.exists());
     }
 
+    fn group_of(key: &str, table_index: u32, width: usize) -> RawGroup {
+        let names: Vec<String> = (0..width).map(|i| format!("t{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        group(key, table_index, &names)
+    }
+
     fn content_hash(groups: &[(&str, u32, usize, Vec<RawRow>)]) -> String {
         let mut hasher = ContentHasher::new();
         for (key, table_index, width, rows) in groups {
-            hasher.begin_group(key, *table_index, *width).unwrap();
+            hasher
+                .begin_group(&group_of(key, *table_index, *width))
+                .unwrap();
             hasher.add_rows(rows).unwrap();
         }
         hasher.finish()
@@ -982,10 +1055,10 @@ mod tests {
         );
         // 分けて渡しても同じ。
         let mut split = ContentHasher::new();
-        split.begin_group("a", 1, 2).unwrap();
+        split.begin_group(&group_of("a", 1, 2)).unwrap();
         split.add_rows(&rows()[..1]).unwrap();
         split.add_rows(&rows()[1..]).unwrap();
-        split.begin_group("b", 2, 2).unwrap();
+        split.begin_group(&group_of("b", 2, 2)).unwrap();
         assert_eq!(split.finish(), base);
 
         let others = [
@@ -1034,6 +1107,25 @@ mod tests {
                 bytes.extend(1u64.to_le_bytes());
                 bytes.extend(b"g");
                 bytes.extend(1u64.to_le_bytes());
+                let put = |bytes: &mut Vec<u8>, text: &str| {
+                    bytes.extend((text.len() as u64).to_le_bytes());
+                    bytes.extend(text.as_bytes());
+                };
+                put(&mut bytes, "g の名前");
+                bytes.extend(1000u32.to_le_bytes());
+                let column = column(1, "t0");
+                put(&mut bytes, &column.tstore_column);
+                put(&mut bytes, &column.tag_key);
+                put(&mut bytes, &column.tag_name);
+                put(&mut bytes, &column.data_type);
+                match &column.unit {
+                    None => bytes.push(0),
+                    Some(unit) => {
+                        bytes.push(1);
+                        put(&mut bytes, unit);
+                    }
+                }
+                bytes.push(column.decimals);
                 bytes.extend(b"R");
                 bytes.extend(0i64.to_le_bytes());
                 bytes.push(0);
@@ -1049,12 +1141,80 @@ mod tests {
     }
 
     #[test]
+    fn content_hash_includes_the_column_metadata() {
+        let hash = |edit: &dyn Fn(&mut RawGroup)| {
+            let mut g = group("g", 1, &["a", "b"]);
+            edit(&mut g);
+            let mut hasher = ContentHasher::new();
+            hasher.begin_group(&g).unwrap();
+            hasher
+                .add_rows(&[row(1, &[Some(1.0), None]), row(2, &[Some(2.0), Some(3.0)])])
+                .unwrap();
+            hasher.finish()
+        };
+        let base = hash(&|_| {});
+        assert_eq!(base, hash(&|_| {}));
+        // 同じ時刻・値でも、列の意味（タグ）が違えば別のハッシュ。
+        assert_ne!(
+            base,
+            hash(&|g| g.columns[0].tag_key = "tag-other".to_string())
+        );
+        assert_ne!(base, hash(&|g| g.columns[1].tag_name = "other".to_string()));
+        assert_ne!(base, hash(&|g| g.columns[0].unit = None));
+        assert_ne!(base, hash(&|g| g.columns[0].unit = Some("K".to_string())));
+        assert_ne!(base, hash(&|g| g.columns[0].decimals = 2));
+        assert_ne!(base, hash(&|g| g.columns[0].data_type = "i32".to_string()));
+        assert_ne!(
+            base,
+            hash(&|g| g.columns[1].tstore_column = "c9".to_string())
+        );
+        assert_ne!(base, hash(&|g| g.name = "別の名前".to_string()));
+        assert_ne!(base, hash(&|g| g.period_ms = 500));
+    }
+
+    #[test]
+    fn a_validation_error_does_not_poison_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.parquet");
+        let mut writer = RawParquetWriter::create(&path, &src(), &group("g", 1, &["a"])).unwrap();
+        writer.write_rows(&[row(10, &[Some(1.0)])]).unwrap();
+        assert!(matches!(
+            writer.write_rows(&[row(10, &[Some(2.0)])]),
+            Err(RawParquetError::NotAscending { .. })
+        ));
+        assert!(matches!(
+            writer.write_rows(&[row(11, &[])]),
+            Err(RawParquetError::RowLength { .. })
+        ));
+        writer.write_rows(&[row(11, &[Some(2.0)])]).unwrap();
+        let written = writer.finish().unwrap();
+        assert_eq!(written.rows, 2);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_writer_that_failed_refuses_more_rows_and_removes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.parquet");
+        let mut writer = RawParquetWriter::create(&path, &src(), &group("g", 1, &["a"])).unwrap();
+        writer.write_rows(&[row(10, &[Some(1.0)])]).unwrap();
+        // 書き出しの失敗を起こしたことにする（本物の失敗は flush_batch が同じ印を立てる）。
+        writer.failed = true;
+        assert!(matches!(
+            writer.write_rows(&[row(11, &[Some(2.0)])]),
+            Err(RawParquetError::Failed)
+        ));
+        assert!(matches!(writer.finish(), Err(RawParquetError::Failed)));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn content_hasher_refuses_out_of_order_input() {
         let mut hasher = ContentHasher::new();
         assert!(hasher.add_rows(&[]).is_err());
-        hasher.begin_group("a", 2, 1).unwrap();
-        assert!(hasher.begin_group("b", 2, 1).is_err());
-        assert!(hasher.begin_group("b", 1, 1).is_err());
+        hasher.begin_group(&group_of("a", 2, 1)).unwrap();
+        assert!(hasher.begin_group(&group_of("b", 2, 1)).is_err());
+        assert!(hasher.begin_group(&group_of("b", 1, 1)).is_err());
         assert!(matches!(
             hasher.add_rows(&[row(1, &[None, None])]),
             Err(RawParquetError::RowLength { .. })
@@ -1065,7 +1225,7 @@ mod tests {
             Err(RawParquetError::NotAscending { .. })
         ));
         // 次のグループでは時刻がまた最初から。
-        hasher.begin_group("b", 3, 1).unwrap();
+        hasher.begin_group(&group_of("b", 3, 1)).unwrap();
         hasher.add_rows(&[row(1, &[None])]).unwrap();
     }
 
