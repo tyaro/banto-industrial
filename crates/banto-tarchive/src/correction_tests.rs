@@ -847,3 +847,155 @@ fn route_switches_by_bucket_between_per_source_correction_and_raw() {
         })
     );
 }
+
+/// 元ごとの集計（1 分・1 時間）を書いて、タグ `t` の行を読む。
+fn per_source_pieces(dir: &Arc<dyn ArchiveDir>, case: &Case, kind: ArtifactKind) -> Vec<AggPiece> {
+    let name = |suffix: &str| format!("per-source-{}-{suffix}.parquet", case.source.seq());
+    let (minute, hour) = (name("m"), name("h"));
+    let mut writer =
+        crate::aggregate::AggregateWriter::create(dir, &minute, &hour, &case.source, &case.group)
+            .unwrap();
+    writer.write_rows(&case.rows).unwrap();
+    writer.finish().unwrap();
+    let file = match kind {
+        ArtifactKind::Agg1m => minute,
+        _ => hour,
+    };
+    read_agg_pieces(
+        &ArchiveFile::new(Arc::clone(dir), file),
+        "t",
+        T0 - 10 * HOUR_MS,
+        T0 + 10 * HOUR_MS,
+    )
+    .unwrap()
+    .pieces
+}
+
+/// 区間 `[from_ms, to_ms)` を 1 区間に合わせる。
+fn roll_one(pieces: &[AggPiece], from_ms: i64, to_ms: i64) -> crate::rollup::RolledBucket {
+    let spec = crate::rollup::RollupSpec {
+        width_ms: to_ms - from_ms,
+        offset_ms: 0,
+        from_ms,
+        to_ms,
+        integration: crate::rollup::Integration::None,
+    };
+    let mut rolled = crate::rollup::roll_up(pieces, None, &spec).unwrap();
+    assert_eq!(rolled.len(), 1);
+    rolled.remove(0)
+}
+
+#[test]
+fn a_source_outside_the_group_keeps_its_rows_in_a_corrected_bucket() {
+    // A 00:00〜00:10、B 00:05〜00:15 が重なり、C 00:20〜00:30 は組の外（同じ鍵）。
+    // 1 時間の桶 00:00〜01:00 は補正の側だが、補正の集計は A・B の行だけ。
+    let g = || group(1000, 1, &[("t", "f64")]);
+    let a = Case::new(
+        1,
+        g(),
+        vec![
+            row(T0, &[Some(1.0)]),
+            row(T0 + 10 * MINUTE_MS, &[Some(2.0)]),
+        ],
+    );
+    let b = Case::new(
+        2,
+        g(),
+        vec![
+            row(T0 + 5 * MINUTE_MS, &[Some(3.0)]),
+            row(T0 + 15 * MINUTE_MS, &[Some(4.0)]),
+        ],
+    );
+    let c = Case::new(
+        3,
+        g(),
+        vec![
+            row(T0 + 20 * MINUTE_MS, &[Some(5.0)]),
+            row(T0 + 30 * MINUTE_MS, &[Some(6.0)]),
+        ],
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, m) = write_and_publish(tmp.path(), &[&a, &b]);
+    let checked = [CheckedCorrection::check(m.clone(), &DirProbe::new(&*dir), None).unwrap()];
+    let (va, vb, vc) = (a.version.clone(), b.version.clone(), c.version.clone());
+    let all = [known(&a, &va), known(&b, &vb), known(&c, &vc)];
+    let (from, to) = (T0, T0 + HOUR_MS);
+    let route = |s: &SourceRef, corrections: &[CheckedCorrection]| {
+        route_aggregate(s, "g", HOUR_MS, from, to, &all, corrections)
+            .unwrap()
+            .into_iter()
+            .map(|seg| (seg.from_ms, seg.to_ms, describe(&seg.tier)))
+            .collect::<Vec<_>>()
+    };
+    let whole = |tier: &str| vec![(from, to, tier.to_string())];
+    assert_eq!(route(&a.source, &checked), whole("correction 1"));
+    assert_eq!(route(&b.source, &checked), whole("correction 1"));
+    // C は組に入らないので、同じ桶でも元ごとの集計（補正にも生の値の組にも入らない）。
+    assert_eq!(route(&c.source, &checked), whole("per-source"));
+    assert_eq!(route(&a.source, &[]), whole("raw 1,2"));
+    assert_eq!(route(&c.source, &[]), whole("per-source"));
+    // 補正（A・B）と C の元ごとの集計は同じ桶でも時刻が重ならず、合わせても落ちず二重にもならない。
+    let mut used = pieces(&dir, &m, ArtifactKind::Agg1h, "t");
+    used.extend(per_source_pieces(&dir, &c, ArtifactKind::Agg1h));
+    let rolled = roll_one(&used, from, to);
+    assert_eq!((rolled.count, rolled.min, rolled.max), (6, 1.0, 6.0));
+    assert_eq!(rolled.mean, 21.0 / 6.0);
+    assert_eq!(
+        (rolled.first_ptime_ms, rolled.last_ptime_ms),
+        (T0, T0 + 30 * MINUTE_MS)
+    );
+}
+
+#[test]
+fn a_source_outside_the_group_keeps_its_rows_in_a_corrected_minute_bucket() {
+    // A 00:00:00〜00:10:00 と B 00:10:00 の 1 点の重なり → 1 分の桶 00:10 が補正の側。
+    // C 00:10:30〜00:20:00 は B の最大より後で組の外だが、同じ 1 分の桶に行がある。
+    let g = || group(1000, 1, &[("t", "f64")]);
+    let m10 = T0 + 10 * MINUTE_MS;
+    let a = Case::new(1, g(), vec![row(T0, &[Some(1.0)]), row(m10, &[Some(2.0)])]);
+    let b = Case::new(2, g(), vec![row(m10, &[Some(9.0)])]);
+    let c = Case::new(
+        3,
+        g(),
+        vec![
+            row(m10 + 30 * S, &[Some(5.0)]),
+            row(T0 + 20 * MINUTE_MS, &[Some(6.0)]),
+        ],
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, m) = write_and_publish(tmp.path(), &[&a, &b]);
+    let checked = [CheckedCorrection::check(m.clone(), &DirProbe::new(&*dir), None).unwrap()];
+    let (va, vb, vc) = (a.version.clone(), b.version.clone(), c.version.clone());
+    let all = [known(&a, &va), known(&b, &vb), known(&c, &vc)];
+    let route = |s: &SourceRef| {
+        route_aggregate(s, "g", MINUTE_MS, T0, T0 + HOUR_MS, &all, &checked)
+            .unwrap()
+            .into_iter()
+            .map(|seg| (seg.from_ms, seg.to_ms, describe(&seg.tier)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        route(&a.source),
+        [
+            (T0, m10, "per-source".to_string()),
+            (m10, m10 + MINUTE_MS, "correction 1".to_string()),
+            (m10 + MINUTE_MS, T0 + HOUR_MS, "per-source".to_string()),
+        ]
+    );
+    assert_eq!(
+        route(&c.source),
+        [(T0, T0 + HOUR_MS, "per-source".to_string())]
+    );
+    // 桶 00:10: 補正（後から書かれた B の 9）と C の 00:10:30 の 5。
+    let mut used = pieces(&dir, &m, ArtifactKind::Agg1m, "t");
+    used.extend(per_source_pieces(&dir, &c, ArtifactKind::Agg1m));
+    let rolled = roll_one(&used, m10, m10 + MINUTE_MS);
+    assert_eq!(
+        (rolled.count, rolled.first_value, rolled.last_value),
+        (2, 9.0, 5.0)
+    );
+    assert_eq!(
+        (rolled.first_ptime_ms, rolled.last_ptime_ms),
+        (m10, m10 + 30 * S)
+    );
+}
