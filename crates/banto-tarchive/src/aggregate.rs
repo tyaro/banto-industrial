@@ -93,8 +93,6 @@
 //! 書き出しの失敗・約束違反の扱い（値の数・昇順は何も変えずに断る、書き出しの失敗の後は使えない）
 //! は [`crate::RawParquetWriter`] と同じ。
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::builder::{Float64Builder, StringBuilder, UInt64Builder};
@@ -103,6 +101,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::arrow::ArrowWriter;
 use serde::{Deserialize, Serialize};
 
+use crate::dir::ArchiveDir;
 use crate::manifest::{ArtifactEntry, ArtifactKind, GroupSpan};
 use crate::naming;
 use crate::raw_parquet::{
@@ -289,7 +288,8 @@ impl Acc {
 struct AggSink {
     kind: ArtifactKind,
     bucket_ms: i64,
-    path: PathBuf,
+    dir: Arc<dyn ArchiveDir>,
+    name: String,
     schema: SchemaRef,
     writer: ArrowWriter<HashingFile>,
     /// 今の区間の頭。
@@ -318,17 +318,25 @@ struct AggSink {
 impl AggSink {
     fn create(
         kind: ArtifactKind,
-        path: &Path,
+        dir: &Arc<dyn ArchiveDir>,
+        name: &str,
         source: &SourceRef,
         group: &RawGroup,
     ) -> Result<Self, RawParquetError> {
         let metadata = AggFileMetadata::new(kind, source, group);
         let schema = agg_schema();
-        let writer = create_parquet(path, schema.clone(), AGG_METADATA_KEY, metadata.to_json()?)?;
+        let writer = create_parquet(
+            &**dir,
+            name,
+            schema.clone(),
+            AGG_METADATA_KEY,
+            metadata.to_json()?,
+        )?;
         Ok(Self {
             kind,
             bucket_ms: metadata.bucket_ms,
-            path: path.to_path_buf(),
+            dir: Arc::clone(dir),
+            name: name.to_string(),
             schema,
             writer,
             current: None,
@@ -464,12 +472,10 @@ impl AggSink {
         ptime_max_ms: i64,
     ) -> Result<WrittenArtifact, RawParquetError> {
         if let Err(error) = self.close_bucket(meta).and_then(|()| self.flush_batch()) {
-            let path = self.path.clone();
-            drop(self);
-            let _ = fs::remove_file(&path);
+            self.abandon();
             return Err(error);
         }
-        let (size, hash) = finish_parquet(self.writer, &self.path)?;
+        let (size, hash) = finish_parquet(self.writer, &*self.dir, &self.name)?;
         Ok(WrittenArtifact {
             size,
             hash,
@@ -482,9 +488,9 @@ impl AggSink {
 
     /// 書き手を捨ててファイルを消す。
     fn abandon(self) {
-        let path = self.path.clone();
+        let (dir, name) = (Arc::clone(&self.dir), self.name.clone());
         drop(self);
-        let _ = fs::remove_file(&path);
+        let _ = dir.remove(&name);
     }
 }
 
@@ -517,23 +523,24 @@ pub struct AggregateWriter {
 }
 
 impl AggregateWriter {
-    /// `minute_path`・`hour_path`（ふつうは一時の名前）を作り直して書き始める。
+    /// フォルダ `dir` の `minute_name`・`hour_name`（ふつうは一時の名前）を作り直して書き始める。
     pub fn create(
-        minute_path: &Path,
-        hour_path: &Path,
+        dir: &Arc<dyn ArchiveDir>,
+        minute_name: &str,
+        hour_name: &str,
         source: &SourceRef,
         group: &RawGroup,
     ) -> Result<Self, RawParquetError> {
         if group.key.is_empty() {
             return Err(RawParquetError::Invalid("グループの鍵が空です".to_string()));
         }
-        if minute_path == hour_path {
+        if minute_name == hour_name {
             return Err(RawParquetError::Invalid(
                 "1 分と 1 時間の集計に同じファイルは使えません".to_string(),
             ));
         }
-        let minute = AggSink::create(ArtifactKind::Agg1m, minute_path, source, group)?;
-        let hour = match AggSink::create(ArtifactKind::Agg1h, hour_path, source, group) {
+        let minute = AggSink::create(ArtifactKind::Agg1m, dir, minute_name, source, group)?;
+        let hour = match AggSink::create(ArtifactKind::Agg1h, dir, hour_name, source, group) {
             Ok(hour) => hour,
             Err(error) => {
                 minute.abandon();
@@ -626,7 +633,7 @@ impl AggregateWriter {
             hour.abandon();
             return Err(RawParquetError::Empty);
         };
-        let minute_path = minute.path.clone();
+        let (minute_dir, minute_name) = (Arc::clone(&minute.dir), minute.name.clone());
         let agg_1m = match minute.finish(&info, min_ms, max_ms) {
             Ok(written) => written,
             Err(error) => {
@@ -637,7 +644,7 @@ impl AggregateWriter {
         let agg_1h = match hour.finish(&info, min_ms, max_ms) {
             Ok(written) => written,
             Err(error) => {
-                let _ = fs::remove_file(&minute_path);
+                let _ = minute_dir.remove(&minute_name);
                 return Err(error);
             }
         };
@@ -680,60 +687,63 @@ impl GroupArtifacts {
     }
 }
 
-/// 置き場のフォルダ `dir` の中の、`kind` の成果物の一時の名前。
-pub fn temp_artifact_path(
-    dir: &Path,
+/// 置き場のフォルダの中の、`kind` の成果物の一時の名前（1 要素）。
+pub fn temp_artifact_name(
     source: &SourceRef,
     generation: u32,
     kind: ArtifactKind,
     table_index: u32,
-) -> PathBuf {
-    dir.join(naming::temp_file_name(&naming::artifact_file_name(
+) -> String {
+    naming::temp_file_name(&naming::artifact_file_name(
         source,
         generation,
         kind,
         table_index,
-    )))
+    ))
 }
 
 /// 1 つのグループの生の値と集計（1 分・1 時間）を、同じ行の流れから 3 つの一時のファイルへ書く。
 ///
-/// 名前は [`temp_artifact_path`]（置き場のフォルダ・元・世代・表の番号から決まる）。行の約束違反は
+/// 名前は [`temp_artifact_name`]（元・世代・表の番号から決まる）。行の約束違反は
 /// 何も変えずに断る。書き出しの失敗の後は使えず、`finish` は 3 つとも消す。行の無いグループは
 /// [`RawParquetError::Empty`]（3 つとも消す）。
 pub struct GroupWriter {
     raw: RawParquetWriter,
-    raw_path: PathBuf,
+    dir: Arc<dyn ArchiveDir>,
+    raw_name: String,
     agg: AggregateWriter,
     failed: bool,
 }
 
 impl GroupWriter {
+    /// 置き場のフォルダ `dir`（[`crate::publish::ensure_archive_dir`]）に書き始める。
     pub fn create(
-        dir: &Path,
+        dir: &Arc<dyn ArchiveDir>,
         source: &SourceRef,
         generation: u32,
         group: &RawGroup,
     ) -> Result<Self, RawParquetError> {
-        let path = |kind| temp_artifact_path(dir, source, generation, kind, group.table_index);
-        let raw_path = path(ArtifactKind::Raw);
-        let raw = RawParquetWriter::create(&raw_path, source, group)?;
+        let name = |kind| temp_artifact_name(source, generation, kind, group.table_index);
+        let raw_name = name(ArtifactKind::Raw);
+        let raw = RawParquetWriter::create(dir, &raw_name, source, group)?;
         let agg = match AggregateWriter::create(
-            &path(ArtifactKind::Agg1m),
-            &path(ArtifactKind::Agg1h),
+            dir,
+            &name(ArtifactKind::Agg1m),
+            &name(ArtifactKind::Agg1h),
             source,
             group,
         ) {
             Ok(agg) => agg,
             Err(error) => {
                 drop(raw);
-                let _ = fs::remove_file(&raw_path);
+                let _ = dir.remove(&raw_name);
                 return Err(error);
             }
         };
         Ok(Self {
             raw,
-            raw_path,
+            dir: Arc::clone(dir),
+            raw_name,
             agg,
             failed: false,
         })
@@ -769,13 +779,14 @@ impl GroupWriter {
     pub fn finish(self) -> Result<GroupArtifacts, RawParquetError> {
         let Self {
             raw,
-            raw_path,
+            dir,
+            raw_name,
             agg,
             failed,
         } = self;
         if failed {
             drop(raw);
-            let _ = fs::remove_file(&raw_path);
+            let _ = dir.remove(&raw_name);
             agg.abandon();
             return Err(RawParquetError::Failed);
         }
@@ -789,7 +800,7 @@ impl GroupWriter {
         let aggs = match agg.finish() {
             Ok(aggs) => aggs,
             Err(error) => {
-                let _ = fs::remove_file(&raw_path);
+                let _ = dir.remove(&raw_name);
                 return Err(error);
             }
         };
@@ -804,6 +815,7 @@ impl GroupWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dir::PathDir;
     use crate::manifest::testing::source;
     use crate::manifest::{Manifest, MANIFEST_FORMAT_VERSION};
     use crate::publish::{ensure_archive_dir, publish_generation};
@@ -813,7 +825,9 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
+    use std::fs;
     use std::fs::File;
+    use std::path::{Path, PathBuf};
 
     fn column(i: usize, name: &str, data_type: &str) -> RawColumn {
         RawColumn {
@@ -1002,14 +1016,36 @@ mod tests {
         out
     }
 
+    /// 同じフォルダの 2 つのパスへ書く [`AggregateWriter`]。
+    fn agg_at(
+        minute: &Path,
+        hour: &Path,
+        source: &SourceRef,
+        g: &RawGroup,
+    ) -> Result<AggregateWriter, RawParquetError> {
+        assert_eq!(minute.parent(), hour.parent());
+        let dir = PathDir::shared(minute.parent().unwrap());
+        let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_string();
+        AggregateWriter::create(&dir, &name(minute), &name(hour), source, g)
+    }
+
+    /// `dir` の中の一時の名前のパス。
+    fn temp_artifact_path(
+        dir: &Path,
+        source: &SourceRef,
+        generation: u32,
+        kind: ArtifactKind,
+        table_index: u32,
+    ) -> PathBuf {
+        dir.join(temp_artifact_name(source, generation, kind, table_index))
+    }
+
     fn sha256_of(path: &Path) -> String {
         hex::encode(Sha256::digest(fs::read(path).unwrap()))
     }
 
     fn write_agg(dir: &Path, g: &RawGroup, batches: &[&[RawRow]]) -> AggregateArtifacts {
-        let mut writer =
-            AggregateWriter::create(&dir.join("m.parquet"), &dir.join("h.parquet"), &src(), g)
-                .unwrap();
+        let mut writer = agg_at(&dir.join("m.parquet"), &dir.join("h.parquet"), &src(), g).unwrap();
         for batch in batches {
             writer.write_rows(batch).unwrap();
         }
@@ -1345,9 +1381,7 @@ mod tests {
     fn bad_rows_are_refused_without_changing_anything() {
         let dir = tempfile::tempdir().unwrap();
         let g = group("g", 1, &["f64"]);
-        let mut writer =
-            AggregateWriter::create(&dir.path().join("m"), &dir.path().join("h"), &src(), &g)
-                .unwrap();
+        let mut writer = agg_at(&dir.path().join("m"), &dir.path().join("h"), &src(), &g).unwrap();
         writer.write_rows(&[row(10, &[Some(1.0)])]).unwrap();
         assert!(matches!(
             writer.write_rows(&[row(11, &[Some(5.0)]), row(12, &[])]),
@@ -1373,11 +1407,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let g = group("g", 1, &["f64"]);
         let (m, h) = (dir.path().join("m"), dir.path().join("h"));
-        let writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        let writer = agg_at(&m, &h, &src(), &g).unwrap();
         assert!(matches!(writer.finish(), Err(RawParquetError::Empty)));
         assert!(!m.exists() && !h.exists());
 
-        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        let mut writer = agg_at(&m, &h, &src(), &g).unwrap();
         writer.write_rows(&[row(1, &[Some(1.0)])]).unwrap();
         // 書き出しの失敗を起こしたことにする（本物の失敗は write_rows が同じ印を立てる）。
         writer.failed = true;
@@ -1389,11 +1423,11 @@ mod tests {
         assert!(!m.exists() && !h.exists());
 
         assert!(matches!(
-            AggregateWriter::create(&m, &m, &src(), &g),
+            agg_at(&m, &m, &src(), &g),
             Err(RawParquetError::Invalid(_))
         ));
         assert!(matches!(
-            AggregateWriter::create(&m, &h, &src(), &group("", 1, &["f64"])),
+            agg_at(&m, &h, &src(), &group("", 1, &["f64"])),
             Err(RawParquetError::Invalid(_))
         ));
     }
@@ -1408,12 +1442,12 @@ mod tests {
                 .map(|k| temp_artifact_path(dir.path(), &source, 1, k, 1))
         };
         // 行の無いグループ。
-        let writer = GroupWriter::create(dir.path(), &source, 1, &g).unwrap();
+        let writer = GroupWriter::create(&PathDir::shared(dir.path()), &source, 1, &g).unwrap();
         assert!(temps().iter().all(|p| p.exists()));
         assert!(matches!(writer.finish(), Err(RawParquetError::Empty)));
         assert!(temps().iter().all(|p| !p.exists()));
         // 約束違反は使い続けられる、書き出しの失敗の後は使えない。
-        let mut writer = GroupWriter::create(dir.path(), &source, 1, &g).unwrap();
+        let mut writer = GroupWriter::create(&PathDir::shared(dir.path()), &source, 1, &g).unwrap();
         writer.write_rows(&[row(5, &[Some(1.0)])]).unwrap();
         assert!(matches!(
             writer.write_rows(&[row(5, &[Some(1.0)])]),
@@ -1436,7 +1470,7 @@ mod tests {
         let (m, h) = (dir.path().join("m"), dir.path().join("h"));
         let big = Some(1e308);
         // 途中で区間が閉じるとき（3 つ目の行が次の 1 分の区間を開く）。
-        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        let mut writer = agg_at(&m, &h, &src(), &g).unwrap();
         assert!(matches!(
             writer.write_rows(&[
                 row(0, &[big]),
@@ -1452,7 +1486,7 @@ mod tests {
         assert!(matches!(writer.finish(), Err(RawParquetError::Failed)));
         assert!(!m.exists() && !h.exists());
         // 最後の区間が finish で閉じるとき。
-        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        let mut writer = agg_at(&m, &h, &src(), &g).unwrap();
         writer
             .write_rows(&[row(0, &[big]), row(1_000, &[big])])
             .unwrap();
@@ -1462,7 +1496,7 @@ mod tests {
         ));
         assert!(!m.exists() && !h.exists());
         // 1 分ごとは有限でも、1 時間の和があふれる。
-        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        let mut writer = agg_at(&m, &h, &src(), &g).unwrap();
         writer
             .write_rows(&[row(0, &[big]), row(60_000, &[big])])
             .unwrap();
@@ -1472,7 +1506,7 @@ mod tests {
         ));
         assert!(!m.exists() && !h.exists());
         // 無限大の入力。
-        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        let mut writer = agg_at(&m, &h, &src(), &g).unwrap();
         writer
             .write_rows(&[row(0, &[Some(f64::INFINITY)])])
             .unwrap();
@@ -1492,7 +1526,7 @@ mod tests {
             [ArtifactKind::Raw, ArtifactKind::Agg1m, ArtifactKind::Agg1h]
                 .map(|k| temp_artifact_path(dir.path(), &source, 1, k, 1))
         };
-        let mut writer = GroupWriter::create(dir.path(), &source, 1, &g).unwrap();
+        let mut writer = GroupWriter::create(&PathDir::shared(dir.path()), &source, 1, &g).unwrap();
         writer
             .write_rows(&[row(0, &[Some(1e308)]), row(1_000, &[Some(1e308)])])
             .unwrap();
@@ -1502,7 +1536,7 @@ mod tests {
         ));
         assert!(temps().iter().all(|p| !p.exists()));
         // 途中で閉じる場合は書き手が使えなくなる。
-        let mut writer = GroupWriter::create(dir.path(), &source, 1, &g).unwrap();
+        let mut writer = GroupWriter::create(&PathDir::shared(dir.path()), &source, 1, &g).unwrap();
         assert!(matches!(
             writer.write_rows(&[
                 row(0, &[Some(f64::NEG_INFINITY)]),
@@ -1654,7 +1688,7 @@ mod tests {
             [row(0, &[Some(-1e308)]), row(1_000, &[Some(1e308)])],
         ] {
             let (m, h) = (dir.path().join("m"), dir.path().join("h"));
-            let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+            let mut writer = agg_at(&m, &h, &src(), &g).unwrap();
             writer.write_rows(&rows).unwrap();
             assert!(matches!(
                 writer.finish(),
@@ -1669,7 +1703,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = src();
         let generation = 1;
-        let dir = ensure_archive_dir(root.path(), &source).unwrap();
+        let dir = ensure_archive_dir(&PathDir::new(root.path()), &source).unwrap();
         let groups = [
             group("fast", 1, &["f64", "bit"]),
             group("slow", 2, &["f32"]),
@@ -1708,10 +1742,11 @@ mod tests {
             files,
             written_at_ms: 2_000,
         };
-        publish_generation(&dir, &manifest).unwrap();
-        let hasher = FileSha256::new(&dir);
+        publish_generation(&*dir, &manifest).unwrap();
+        let hasher = FileSha256::new(&*dir);
         let checked =
-            CheckedManifest::check(manifest.clone(), &DirProbe::new(&dir), Some(&hasher)).unwrap();
+            CheckedManifest::check(manifest.clone(), &DirProbe::new(&*dir), Some(&hasher)).unwrap();
+        let dir = dir.display_path();
         assert!(checked.is_complete());
         assert_eq!(checked.manifest().group("slow").unwrap().ptime_min_ms, 101);
         assert_eq!(manifest.files.len(), 6);

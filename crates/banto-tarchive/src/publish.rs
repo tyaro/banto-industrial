@@ -1,5 +1,5 @@
-//! 世代を書き出す順序と、印の読み書き（設計書 §4.3）。この crate の I/O はここと
-//! [`crate::verify::DirProbe`] だけ。
+//! 世代を書き出す順序と、印の読み書き（設計書 §4.3）。フォルダの操作はどれも
+//! [`ArchiveDir`] を通す（パスの置き場は [`crate::PathDir`]、握ったフォルダは呼ぶ側の実装）。
 //!
 //! 置き場のフォルダ（`<YYYY>/<MM>`）は先に [`ensure_archive_dir`] で作る（新しい項目は親の
 //! フォルダも確定する）。1 つの世代は次の順で公開する（[`publish_steps`]）:
@@ -7,7 +7,7 @@
 //! 1. 成果物を**一時の名前**（[`naming::temp_file_name`]）で書き終える（書き出しの側の仕事。
 //!    ディスクへの書き込みの確定〔`sync_all`〕まで済ませてから [`publish_generation`] を呼ぶ）。
 //! 2. 成果物を 1 つずつ最終の名前へ**改名**する（同じフォルダの中）。全部を改名したら、
-//!    フォルダの項目を確定する（unix は `fsync`。`sync_dir`）。
+//!    フォルダの項目を確定する（unix は `fsync`。[`ArchiveDir::sync`]）。
 //! 3. 印を一時の名前で書いて確定し、**最後に**最終の名前へ改名して、もう一度フォルダの項目を
 //!    確定してから成功を返す。
 //!
@@ -16,15 +16,17 @@
 //!
 //! **書き終えた世代は二度と変えない**: 印のある世代へは書かない（[`PublishError::GenerationExists`]）。
 //! 作り直しは [`next_generation`] の新しい世代として別の名前で書く。印が無いまま残った成果物
-//! （途中で落ちた残り）は誰も使っていないので、同じ世代のやり直しが改名で置き換える。やり直す
-//! ときは、一時の名前から全部を書き直してから呼ぶ。
+//! （途中で落ちた残り）は誰も使っていないので、同じ世代のやり直しが置き換える（改名は置き換えない
+//! ので、消してから改名する。[`publish_generation`]）。やり直すときは、一時の名前から全部を
+//! 書き直してから呼ぶ。
 //!
 //! 同じ元の書き出しを同時に 2 つ走らせない（呼ぶ側の約束。締める処理は 1 つのタスク）。
 
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::dir::ArchiveDir;
 use crate::manifest::{Manifest, ManifestError};
 use crate::naming;
 use crate::source::SourceRef;
@@ -93,38 +95,66 @@ pub enum PublishError {
 /// （あれば何もしない）。作った・あったのどちらでも、親のフォルダの項目を毎回確定する（unix。
 /// 電源断で新しい項目が消えないように。作った後の確定に失敗してやり直したときも、ここで確かめ
 /// 直す）。同じ名前がフォルダでなければ失敗。
-pub fn ensure_archive_dir(root: &Path, source: &SourceRef) -> Result<PathBuf, PublishError> {
-    let mut dir = root.to_path_buf();
-    for part in naming::archive_subdir(source).components() {
-        let parent = dir.clone();
-        dir.push(part);
-        let io_error = |source| PublishError::Io {
-            name: dir.display().to_string(),
+pub fn ensure_archive_dir(
+    root: &dyn ArchiveDir,
+    source: &SourceRef,
+) -> Result<Arc<dyn ArchiveDir>, PublishError> {
+    let [year, month] = naming::archive_subdir(source);
+    let io_error = |name: PathBuf| {
+        move |source| PublishError::Io {
+            name: name.display().to_string(),
             source,
-        };
-        match fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-                    return Err(io_error(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "同じ名前がフォルダではない",
-                    )));
-                }
-            }
-            Err(err) => return Err(io_error(err)),
         }
-        sync_dir(&parent).map_err(io_error)?;
-    }
-    Ok(dir)
+    };
+    let year_dir = root
+        .ensure_dir(&year)
+        .map_err(io_error(root.display_path().join(&year)))?;
+    root.sync().map_err(io_error(year_dir.display_path()))?;
+    let month_dir = year_dir
+        .ensure_dir(&month)
+        .map_err(io_error(year_dir.display_path().join(&month)))?;
+    year_dir
+        .sync()
+        .map_err(io_error(month_dir.display_path()))?;
+    Ok(month_dir)
+}
+
+/// 置き場の根 `root` の下の、元の `<YYYY>/<MM>` のフォルダを開く（作らない）。無ければ `Ok(None)`、
+/// 同じ名前がフォルダでなければ失敗。印を読むだけのとき（[`ensure_archive_dir`] で作らない）。
+pub fn open_archive_dir(
+    root: &dyn ArchiveDir,
+    source: &SourceRef,
+) -> Result<Option<Arc<dyn ArchiveDir>>, PublishError> {
+    let [year, month] = naming::archive_subdir(source);
+    let io_error = |name: PathBuf| {
+        move |source| PublishError::Io {
+            name: name.display().to_string(),
+            source,
+        }
+    };
+    let Some(year_dir) = root
+        .open_dir(&year)
+        .map_err(io_error(root.display_path().join(&year)))?
+    else {
+        return Ok(None);
+    };
+    year_dir
+        .open_dir(&month)
+        .map_err(io_error(year_dir.display_path().join(&month)))
 }
 
 /// 一時の名前で書き終えた成果物を公開し、最後に印を置く（モジュール冒頭の 2〜3）。
 ///
-/// `dir` は成果物と印を置くフォルダ（`archive/<YYYY>/<MM>`。[`naming::archive_subdir`]）で、
-/// もうあること。改名の前に、一覧の全部の一時のファイルがあり大きさが印と合うことを確かめる
-/// （合わなければ何も変えない）。途中で失敗したら印は置かれず、世代は見えないまま。
-pub fn publish_generation(dir: &Path, manifest: &Manifest) -> Result<(), PublishError> {
+/// `dir` は成果物と印を置くフォルダ（`archive/<YYYY>/<MM>`。[`ensure_archive_dir`]）。改名の前に、
+/// 一覧の全部の一時のファイルがあり大きさが印と合うことを確かめる（合わなければ何も変えない）。
+/// 途中で失敗したら印は置かれず、世代は見えないまま。
+///
+/// 改名は置き換えない（[`ArchiveDir::rename_no_replace`]）。最終の名前に印の無い残り（途中で
+/// 落ちた前のやり直しの成果物）があれば、**先に消してから**改名する。この世代の印が無いことを
+/// 先に確かめているので、その残りは読み手に見えておらず（印の無い成果物は使わない）、消してから
+/// 改名しても読み手の見るものは変わらない（名前に世代が入るので、ほかの世代の成果物でもない）。
+/// 一時の名前の印の残りも同じく消してから作り直す。
+pub fn publish_generation(dir: &dyn ArchiveDir, manifest: &Manifest) -> Result<(), PublishError> {
     let bytes = manifest.to_json()?;
     let io_error = |name: &str| {
         let name = name.to_string();
@@ -132,8 +162,7 @@ pub fn publish_generation(dir: &Path, manifest: &Manifest) -> Result<(), Publish
     };
     let manifest_name = manifest.file_name();
     if dir
-        .join(&manifest_name)
-        .try_exists()
+        .exists(&manifest_name)
         .map_err(io_error(&manifest_name))?
     {
         return Err(PublishError::GenerationExists {
@@ -142,36 +171,53 @@ pub fn publish_generation(dir: &Path, manifest: &Manifest) -> Result<(), Publish
     }
     for file in &manifest.files {
         let name = naming::temp_file_name(&file.path);
-        match fs::metadata(dir.join(&name)) {
-            Ok(meta) if meta.is_file() && meta.len() == file.size => {}
-            Ok(meta) if meta.is_file() => {
+        match dir.file_size(&name) {
+            Ok(Some(size)) if size == file.size => {}
+            Ok(Some(actual)) => {
                 return Err(PublishError::TempSizeMismatch {
                     name,
                     expected: file.size,
-                    actual: meta.len(),
+                    actual,
                 });
             }
-            Ok(_) => return Err(PublishError::TempMissing { name }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(PublishError::TempMissing { name });
-            }
+            Ok(None) => return Err(PublishError::TempMissing { name }),
             Err(err) => return Err(io_error(&name)(err)),
         }
     }
+    let rename = |from: &str, to: &str| -> io::Result<()> {
+        if dir.rename_no_replace(from, to)? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{from} がありません"),
+            ))
+        }
+    };
     for step in publish_steps(manifest) {
         match step {
             PublishStep::RenameArtifact { from, to } => {
-                fs::rename(dir.join(&from), dir.join(&to)).map_err(io_error(&to))?;
+                // 印の無い残り（上の説明）を消してから、置き換えない改名。
+                dir.remove(&to)
+                    .and_then(|_| rename(&from, &to))
+                    .map_err(io_error(&to))?;
             }
             PublishStep::RenameManifest { from, to } => {
-                fs::rename(dir.join(&from), dir.join(&to)).map_err(io_error(&to))?;
-                sync_dir(dir).map_err(io_error(&to))?;
+                rename(&from, &to).map_err(io_error(&to))?;
+                dir.sync().map_err(io_error(&to))?;
             }
             PublishStep::WriteManifestTemp { name } => {
                 // 成果物の改名を確定してから印を書く（印が先に残って成果物の改名が失われない）。
-                sync_dir(dir).map_err(io_error(&dir.display().to_string()))?;
+                dir.sync()
+                    .map_err(io_error(&dir.display_path().display().to_string()))?;
                 let write = || -> io::Result<()> {
-                    let mut file = fs::File::create(dir.join(&name))?;
+                    dir.remove(&name)?;
+                    let mut file = dir.create_new(&name)?.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("{name} がもうあります"),
+                        )
+                    })?;
                     file.write_all(&bytes)?;
                     file.sync_all()
                 };
@@ -179,22 +225,6 @@ pub fn publish_generation(dir: &Path, manifest: &Manifest) -> Result<(), Publish
             }
         }
     }
-    Ok(())
-}
-
-/// フォルダの項目（改名の結果）をディスクへ確定する。
-///
-/// unix は `fsync` でフォルダを確定する。Windows では std でフォルダを開いて fsync できず、
-/// 何もしない。これは**確定の保証ではない**。tstore のファイルの削除（3 段目）は時間の
-/// 隔たりに頼らず、成果物の永続を確かめられないときは元を残すこと（設計書 §8）。
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    fs::File::open(dir)?.sync_all()
-}
-
-/// 上の `unix` 版の対（Windows では何もしない）。
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -215,21 +245,27 @@ pub enum ReadManifestError {
     NameMismatch { found: String, expected: String },
 }
 
-/// 印のファイルを読む。中身の約束（[`Manifest::from_json`]）に加えて、ファイルの名前が中身と
-/// 合うことを確かめる。一覧のファイルの確かめは [`crate::verify::CheckedManifest::check`]。
-pub fn read_manifest(path: &Path) -> Result<Manifest, ReadManifestError> {
-    let bytes = fs::read(path).map_err(|source| ReadManifestError::Io {
-        path: path.display().to_string(),
+/// フォルダ `dir` の印のファイル `name` を読む。中身の約束（[`Manifest::from_json`]）に加えて、
+/// ファイルの名前が中身と合うことを確かめる。一覧のファイルの確かめは
+/// [`crate::verify::CheckedManifest::check`]。
+pub fn read_manifest(dir: &dyn ArchiveDir, name: &str) -> Result<Manifest, ReadManifestError> {
+    let io_error = |source| ReadManifestError::Io {
+        path: dir.display_path().join(name).display().to_string(),
         source,
-    })?;
+    };
+    let mut file = dir
+        .open_read(name)
+        .map_err(io_error)?
+        .ok_or_else(|| io_error(io::Error::from(io::ErrorKind::NotFound)))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_error)?;
     let manifest = Manifest::from_json(&bytes)?;
     let expected = manifest.file_name();
-    let found = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if found != expected {
-        return Err(ReadManifestError::NameMismatch { found, expected });
+    if name != expected {
+        return Err(ReadManifestError::NameMismatch {
+            found: name.to_string(),
+            expected,
+        });
     }
     Ok(manifest)
 }
@@ -260,9 +296,12 @@ pub fn next_generation<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dir::PathDir;
     use crate::manifest::testing::{manifest, source};
     use crate::manifest::SourceVersion;
     use crate::verify::{CheckedManifest, DirProbe};
+    use std::fs;
+    use std::path::Path;
 
     fn sample(generation: u32) -> Manifest {
         let src = source("20261205-001.sqlite3", Some("aa"), 0);
@@ -295,7 +334,7 @@ mod tests {
     fn ensure_archive_dir_fails_when_a_file_is_in_the_way() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("2026"), b"x").unwrap();
-        let err = ensure_archive_dir(root.path(), &sample(1).source).unwrap_err();
+        let err = ensure_archive_dir(&PathDir::new(root.path()), &sample(1).source).unwrap_err();
         assert!(matches!(err, PublishError::Io { .. }), "{err:?}");
     }
 
@@ -303,13 +342,28 @@ mod tests {
     fn ensure_archive_dir_creates_year_month_and_is_idempotent() {
         let root = tempfile::tempdir().unwrap();
         let m = sample(1);
-        let dir = ensure_archive_dir(root.path(), &m.source).unwrap();
-        assert_eq!(dir, root.path().join("2026").join("12"));
-        assert!(dir.is_dir());
-        assert_eq!(ensure_archive_dir(root.path(), &m.source).unwrap(), dir);
-        write_temps(&dir, &m);
-        publish_generation(&dir, &m).unwrap();
-        assert!(dir.join(m.file_name()).is_file());
+        let root_dir = PathDir::new(root.path());
+        assert!(open_archive_dir(&root_dir, &m.source).unwrap().is_none());
+        let dir = ensure_archive_dir(&root_dir, &m.source).unwrap();
+        let path = root.path().join("2026").join("12");
+        assert_eq!(dir.display_path(), path);
+        assert!(path.is_dir());
+        assert_eq!(
+            ensure_archive_dir(&root_dir, &m.source)
+                .unwrap()
+                .display_path(),
+            path
+        );
+        assert_eq!(
+            open_archive_dir(&root_dir, &m.source)
+                .unwrap()
+                .unwrap()
+                .display_path(),
+            path
+        );
+        write_temps(&path, &m);
+        publish_generation(&*dir, &m).unwrap();
+        assert!(path.join(m.file_name()).is_file());
     }
 
     #[test]
@@ -369,7 +423,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = sample(1);
         write_temps(dir.path(), &m);
-        publish_generation(dir.path(), &m).unwrap();
+        publish_generation(&PathDir::new(dir.path()), &m).unwrap();
         assert_eq!(
             names_in(dir.path()),
             [
@@ -382,9 +436,10 @@ mod tests {
                 "20261205-001.aa.g0001.raw.s2.parquet",
             ]
         );
-        let read = read_manifest(&dir.path().join(m.file_name())).unwrap();
+        let read = read_manifest(&PathDir::new(dir.path()), &m.file_name()).unwrap();
         assert_eq!(read, m);
-        let checked = CheckedManifest::check(read, &DirProbe::new(dir.path()), None).unwrap();
+        let pd = PathDir::new(dir.path());
+        let checked = CheckedManifest::check(read, &DirProbe::new(&pd), None).unwrap();
         assert!(checked.is_complete());
     }
 
@@ -396,7 +451,7 @@ mod tests {
         let second = naming::temp_file_name(&m.files[1].path);
         fs::remove_file(dir.path().join(&second)).unwrap();
         assert!(matches!(
-            publish_generation(dir.path(), &m),
+            publish_generation(&PathDir::new(dir.path()), &m),
             Err(PublishError::TempMissing { name }) if name == second
         ));
         // 1 つ目も改名されていない・印も無い（残りの 5 つの一時のファイルだけ）。
@@ -409,7 +464,7 @@ mod tests {
         );
         fs::write(dir.path().join(&second), b"short").unwrap();
         assert!(matches!(
-            publish_generation(dir.path(), &m),
+            publish_generation(&PathDir::new(dir.path()), &m),
             Err(PublishError::TempSizeMismatch {
                 expected: 102,
                 actual: 5,
@@ -427,7 +482,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = sample(1);
         write_temps(dir.path(), &m);
-        publish_generation(dir.path(), &m).unwrap();
+        publish_generation(&PathDir::new(dir.path()), &m).unwrap();
         let before = fs::read(dir.path().join(&m.files[0].path)).unwrap();
         // 同じ世代をもう一度（中身の違う一時のファイルで）。
         for file in &m.files {
@@ -435,14 +490,14 @@ mod tests {
             fs::write(dir.path().join(naming::temp_file_name(&file.path)), bytes).unwrap();
         }
         assert!(matches!(
-            publish_generation(dir.path(), &m),
+            publish_generation(&PathDir::new(dir.path()), &m),
             Err(PublishError::GenerationExists { .. })
         ));
         assert_eq!(fs::read(dir.path().join(&m.files[0].path)).unwrap(), before);
         // 新しい世代は別の名前で並ぶ。
         let m2 = sample(2);
         write_temps(dir.path(), &m2);
-        publish_generation(dir.path(), &m2).unwrap();
+        publish_generation(&PathDir::new(dir.path()), &m2).unwrap();
         assert!(dir.path().join(m.file_name()).exists());
         assert!(dir.path().join(m2.file_name()).exists());
         assert_eq!(fs::read(dir.path().join(&m.files[0].path)).unwrap(), before);
@@ -454,14 +509,22 @@ mod tests {
         let m = sample(1);
         // 途中で落ちた残り: 1 つ目だけ最終の名前になっていて、印は無い。
         fs::write(dir.path().join(&m.files[0].path), b"stale").unwrap();
+        // 印の一時の名前の残りもある（印を書く途中で落ちた）。
+        fs::write(
+            dir.path().join(naming::temp_file_name(&m.file_name())),
+            b"stale",
+        )
+        .unwrap();
         write_temps(dir.path(), &m);
-        publish_generation(dir.path(), &m).unwrap();
-        let checked = CheckedManifest::check(m.clone(), &DirProbe::new(dir.path()), None).unwrap();
+        publish_generation(&PathDir::new(dir.path()), &m).unwrap();
+        let pd = PathDir::new(dir.path());
+        let checked = CheckedManifest::check(m.clone(), &DirProbe::new(&pd), None).unwrap();
         assert!(checked.is_complete());
         assert_eq!(
             fs::read(dir.path().join(&m.files[0].path)).unwrap(),
             vec![b'x'; 101]
         );
+        assert_eq!(read_manifest(&pd, &m.file_name()).unwrap(), m);
     }
 
     #[test]
@@ -471,7 +534,7 @@ mod tests {
         write_temps(dir.path(), &m);
         m.files[0].hash = String::new();
         assert!(matches!(
-            publish_generation(dir.path(), &m),
+            publish_generation(&PathDir::new(dir.path()), &m),
             Err(PublishError::Manifest(_))
         ));
         assert!(names_in(dir.path())
@@ -484,19 +547,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = sample(1);
         // 世代 1 の印を、世代 2 の名前で置く。
-        let wrong = dir.path().join(sample(2).file_name());
-        fs::write(&wrong, m.to_json().unwrap()).unwrap();
+        let pd = PathDir::new(dir.path());
+        let wrong = sample(2).file_name();
+        fs::write(dir.path().join(&wrong), m.to_json().unwrap()).unwrap();
         assert!(matches!(
-            read_manifest(&wrong),
+            read_manifest(&pd, &wrong),
             Err(ReadManifestError::NameMismatch { expected, .. }) if expected == m.file_name()
         ));
         assert!(matches!(
-            read_manifest(&dir.path().join(m.file_name())),
+            read_manifest(&pd, &m.file_name()),
             Err(ReadManifestError::Io { .. })
         ));
         fs::write(dir.path().join(m.file_name()), b"{").unwrap();
         assert!(matches!(
-            read_manifest(&dir.path().join(m.file_name())),
+            read_manifest(&pd, &m.file_name()),
             Err(ReadManifestError::Manifest(ManifestError::Json(_)))
         ));
     }

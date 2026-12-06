@@ -1,5 +1,6 @@
 use super::*;
 use crate::aggregate::{AggregateWriter, AGG_FORMAT_VERSION, HOUR_MS};
+use crate::dir::PathDir;
 use crate::manifest::testing::source;
 use crate::manifest::ArtifactKind;
 use crate::raw_parquet::{RawGroup, RawGroupMetadata, RawRow};
@@ -48,8 +49,8 @@ fn row(ptime_ms: i64, values: &[Option<f64>]) -> RawRow {
 
 /// 書いた 1 つのファイル・グループの 1 分と 1 時間の集計。
 struct Written {
-    minute: PathBuf,
-    hour: PathBuf,
+    minute: ArchiveFile,
+    hour: ArchiveFile,
     ptime_min_ms: i64,
     ptime_max_ms: i64,
 }
@@ -57,14 +58,14 @@ struct Written {
 impl Written {
     fn hour_ref(&self) -> AggFileRef {
         AggFileRef {
-            path: self.hour.clone(),
+            file: self.hour.clone(),
             ptime_min_ms: self.ptime_min_ms,
             ptime_max_ms: self.ptime_max_ms,
         }
     }
     fn minute_ref(&self) -> AggFileRef {
         AggFileRef {
-            path: self.minute.clone(),
+            file: self.minute.clone(),
             ..self.hour_ref()
         }
     }
@@ -72,10 +73,11 @@ impl Written {
 
 /// crate の書き手で `dir/<name>-m.parquet`・`dir/<name>-h.parquet` を書く。
 fn write(dir: &Path, name: &str, g: &RawGroup, rows: &[RawRow]) -> Written {
-    let minute = dir.join(format!("{name}-m.parquet"));
-    let hour = dir.join(format!("{name}-h.parquet"));
+    let shared = PathDir::shared(dir);
+    let minute = ArchiveFile::new(shared.clone(), format!("{name}-m.parquet"));
+    let hour = ArchiveFile::new(shared.clone(), format!("{name}-h.parquet"));
     let src = source("20251206-001.sqlite3", Some("0123456789abcdef"), 0);
-    let mut writer = AggregateWriter::create(&minute, &hour, &src, g).unwrap();
+    let mut writer = AggregateWriter::create(&shared, &minute.name, &hour.name, &src, g).unwrap();
     writer.write_rows(rows).unwrap();
     writer.finish().unwrap();
     Written {
@@ -286,7 +288,7 @@ fn find_prev_value_walks_back_over_days_and_stops_early() {
         ],
     );
     let missing = |name: &str, min: i64, max: i64| AggFileRef {
-        path: dir.path().join(format!("{name}-does-not-exist.parquet")),
+        file: af(&dir.path().join(format!("{name}-does-not-exist.parquet"))),
         ptime_min_ms: min,
         ptime_max_ms: max,
     };
@@ -495,6 +497,11 @@ fn good_metadata(columns: Vec<RawColumn>) -> AggFileMetadata {
 }
 
 /// 1 列（Int64 の `x`）だけのファイル。メタデータは `kv` のとおり。
+/// パスのファイルを [`ArchiveFile`] に。
+fn af(path: &Path) -> ArchiveFile {
+    PathDir::file(path).unwrap()
+}
+
 fn write_plain(path: &Path, kv: Option<String>) {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
@@ -609,20 +616,20 @@ fn missing_garbled_wrong_version_and_raw_kind_metadata_are_refused() {
 
     write_plain(&path, None);
     assert!(matches!(
-        read_agg_pieces(&path, "a", T10, T12),
+        read_agg_pieces(&af(&path), "a", T10, T12),
         Err(AggReadError::MissingMetadata { .. })
     ));
 
     write_plain(&path, Some("{not json".to_string()));
     assert!(matches!(
-        read_agg_pieces(&path, "a", T10, T12),
+        read_agg_pieces(&af(&path), "a", T10, T12),
         Err(AggReadError::Metadata { .. })
     ));
 
     let mut value = serde_json::to_value(good_metadata(vec![col("c1", "a", "f64")])).unwrap();
     value["format_version"] = serde_json::json!(AGG_FORMAT_VERSION - 1);
     write_plain(&path, Some(value.to_string()));
-    let error = read_agg_pieces(&path, "a", T10, T12).unwrap_err();
+    let error = read_agg_pieces(&af(&path), "a", T10, T12).unwrap_err();
     assert!(
         matches!(&error, AggReadError::Metadata { reason, .. } if reason.contains("形式の版")),
         "{error}"
@@ -632,14 +639,14 @@ fn missing_garbled_wrong_version_and_raw_kind_metadata_are_refused() {
     raw.kind = ArtifactKind::Raw;
     write_plain(&path, Some(raw.to_json().unwrap()));
     assert!(matches!(
-        read_agg_pieces(&path, "a", T10, T12),
+        read_agg_pieces(&af(&path), "a", T10, T12),
         Err(AggReadError::Metadata { .. })
     ));
 
     let dup = good_metadata(vec![col("c1", "a", "f64"), col("c2", "a", "f64")]);
     write_plain(&path, Some(dup.to_json().unwrap()));
     assert!(matches!(
-        read_agg_pieces(&path, "a", T10, T12),
+        read_agg_pieces(&af(&path), "a", T10, T12),
         Err(AggReadError::Metadata { .. })
     ));
 
@@ -653,7 +660,7 @@ fn missing_garbled_wrong_version_and_raw_kind_metadata_are_refused() {
         ),
     );
     assert!(matches!(
-        read_agg_pieces(&path, "a", T10, T12),
+        read_agg_pieces(&af(&path), "a", T10, T12),
         Err(AggReadError::Schema { .. })
     ));
 }
@@ -667,7 +674,7 @@ fn malformed_rows_in_range_are_refused_and_out_of_range_rows_ignored() {
     let refused = |metadata: &AggFileMetadata, rows: &[Crafted]| {
         write_crafted(&path, metadata, rows);
         matches!(
-            read_agg_pieces(&path, "a", T10, T12),
+            read_agg_pieces(&af(&path), "a", T10, T12),
             Err(AggReadError::InvalidRow { .. })
         )
     };
@@ -675,7 +682,10 @@ fn malformed_rows_in_range_are_refused_and_out_of_range_rows_ignored() {
     // 正しい行は読める（作った形が正しいことの確かめ）。
     write_crafted(&path, &num, &[numeric(T10)]);
     assert_eq!(
-        read_agg_pieces(&path, "a", T10, T12).unwrap().pieces.len(),
+        read_agg_pieces(&af(&path), "a", T10, T12)
+            .unwrap()
+            .pieces
+            .len(),
         1
     );
 
@@ -712,7 +722,7 @@ fn malformed_rows_in_range_are_refused_and_out_of_range_rows_ignored() {
         ..numeric(T10)
     };
     write_crafted(&path, &bool_meta, std::slice::from_ref(&bool_row));
-    let read = read_agg_pieces(&path, "a", T10, T12).unwrap();
+    let read = read_agg_pieces(&af(&path), "a", T10, T12).unwrap();
     assert_eq!(read.pieces[0].ones, Some(1));
     assert!(refused(
         &bool_meta,
@@ -740,7 +750,10 @@ fn malformed_rows_in_range_are_refused_and_out_of_range_rows_ignored() {
         ],
     );
     assert_eq!(
-        read_agg_pieces(&path, "a", T10, T12).unwrap().pieces.len(),
+        read_agg_pieces(&af(&path), "a", T10, T12)
+            .unwrap()
+            .pieces
+            .len(),
         1
     );
 }

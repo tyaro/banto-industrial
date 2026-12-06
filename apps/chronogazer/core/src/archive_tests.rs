@@ -125,8 +125,8 @@ async fn valid_for(data: &Path, name: &str) -> Option<Manifest> {
         content_hash: None,
     };
     reader.close().await;
-    let dir = month_dir(data);
-    let (checked, unreadable) = load_manifests(&dir, source.stem()).unwrap();
+    let (checked, unreadable) =
+        load_manifests(&banto_tarchive::PathDir::new(data), &source).unwrap();
     valid_manifest(&source, Some(&file), &checked, &unreadable)
         .map(|checked: &CheckedManifest| checked.manifest().clone())
 }
