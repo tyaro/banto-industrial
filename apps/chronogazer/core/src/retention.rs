@@ -24,6 +24,8 @@
 //!
 //! # 何を消さないか
 //!
+//! * **本番では 2 段目の読み出しへの配線まで何も消さない**（[`crate::archive::prune::ARCHIVE_PRUNE_ENABLED`]。
+//!   製品の読み出しがまだ Parquet を読まず、消すと画面から日が消える。#1442 のレビュー）。
 //! * **2 段目に書き出していない日は消さない**（#1306 段 3 の ②、2026-12-06）。保持期間を
 //!   過ぎても、2 段目の完了の印が今の元と一致し、印の `written_at_ms` から 24 時間たち、削除の
 //!   巡回で読み直して有効なときだけ消す。残した件数は理由ごとにログに出す
@@ -102,15 +104,15 @@ pub type Pruner = Arc<
         + Sync,
 >;
 
-/// 収集サービス経由で消す [`Pruner`]（書き手が走っていればそのロックの下で）。保持期間を
-/// 過ぎても、2 段目に書き出して 24 時間たち、読み直して有効な日だけを消す
-/// （[`crate::archive::prune::prune_archived`]、#1306 段 3 の ②）。印の経過時間は `clock` の今で
-/// 測る。
+/// 収集サービス経由の [`Pruner`]。判定つきの削除（2 段目に書き出して 24 時間たち、読み直して有効な
+/// 日だけを消す。[`crate::archive::prune::prune_archived`]、#1306 段 3 の ②）は、2 段目の読み出しへの
+/// 配線まで**本番では無効**で、何も消さない（[`crate::archive::prune::ARCHIVE_PRUNE_ENABLED`]。
+/// オーナーのレビュー #1442）。印の経過時間は `clock` の今で測る。
 pub fn pruner_for(collect: CollectorService, clock: Arc<dyn Clock>) -> Pruner {
     Arc::new(move |days, today| {
         let (collect, clock) = (collect.clone(), Arc::clone(&clock));
         Box::pin(async move {
-            crate::archive::prune::prune_archived(&collect, days, today, clock.now_ms())
+            crate::archive::prune::prune_for_production(&collect, days, today, clock.now_ms())
                 .await
                 .map(|report| report.deleted.len())
         })

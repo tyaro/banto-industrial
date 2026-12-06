@@ -18,7 +18,7 @@
 //!
 //! 1. **ロックの外（[`precheck`]）**: 候補ごとに元を開き直し、`file_id`・`created_at_ms`・今の
 //!    版を読む。版の数を持たない古いファイル（#1416 より前、成果物の名前が `noid`）は、ここで
-//!    今の中身のハッシュを書き出しと同じ作り方（[`super::hash_contents`]）で計算する。印を読み、
+//!    [`Hold::NoVersion`] として**消さずに残す**（オーナーのレビュー #1442）。印を読み、
 //!    [`judge`] を通ったら、その有効な印の**成果物の SHA-256 を読み直して**印と比べる
 //!    （`FileSha256`。消すと戻せないので、大きさだけでなく中身まで確かめる）。通ったものを
 //!    「承認」として控える（版・ハッシュ・世代・`written_at_ms`）。
@@ -28,13 +28,9 @@
 //!    見る。印と一覧（有無と大きさ）も読み直して [`judge`] をもう一度通し、同じ世代・同じ
 //!    `written_at_ms` の印が有効なままのときだけ真を返す。開いた接続は返る前に閉じる。
 //!
-//! 版の数を持つファイルは、版がトリガで書き込みのたびに進むので、ロックの下の版の読み直しで
-//! 「外の確かめの後に書かれた」を必ず拾う。**版の数を持たない古いファイルは、ロックの下では
-//! ハッシュを計算し直さない**（1 日分で数秒かかり、その間収集が止まるため）。ロックの下では
-//! 鍵が無いままかだけを見て、内容はロックの外のハッシュに頼る。外の確かめからロックまでの間に
-//! それが書き換わるのは、A1 の排他で他のプロセスが同じ置き場に書けない以上、この書き手が
-//! 保持期間より前の日付へ時計ごと戻って書き、また戻ってきた場合だけで、書き手が開いている・
-//! 未書き込みの行がある日付はロックの下で候補から外れる。
+//! 版を持つファイルは、版がトリガで書き込みのたびに進むので、ロックの下の版の読み直しで
+//! 「外の確かめの後に書かれた」を必ず拾う。版の数を持たない古いファイルは、ロックの下で
+//! `None` 同士を比べても外の確かめの後の書き換えを検知できないので、消さない。
 //!
 //! # 残したファイルの知らせ
 //!
@@ -53,11 +49,9 @@ use banto_tarchive::{
     TstoreFile,
 };
 use banto_tstore::{DataFileInfo, DataPlace, LocalDate, PruneReport, TsReader, TstoreError};
-use tokio::sync::watch;
 
 use super::{
-    archive_root, blocking, file_name_of, hash_contents, load_manifests, open_marker_dir,
-    raw_groups, read_markers, source_of,
+    archive_root, blocking, file_name_of, load_manifests, open_marker_dir, read_markers, source_of,
 };
 use crate::collect::CollectorService;
 
@@ -78,6 +72,9 @@ pub enum Hold {
     WrittenInFuture,
     /// 成果物の SHA-256 が印と合わない。
     HashMismatch,
+    /// 版の数を持たない古いファイル（#1416 より前、`noid`）。ロックの下で外の確かめの後の書き換えを
+    /// 見つけられないので消さない。
+    NoVersion,
     /// 確かめの途中で読めなかった（ログに理由。次の巡回でやり直す）。
     Unchecked,
     /// ロックの下の読み直しで、外の確かめの後に元か印が変わっていた（次の巡回でやり直す）。
@@ -92,6 +89,7 @@ impl Hold {
             Hold::TooRecent => "書き出しから 24 時間たっていない",
             Hold::WrittenInFuture => "印の書き出しの時刻が今より先",
             Hold::HashMismatch => "成果物のハッシュが印と合わない",
+            Hold::NoVersion => "版の数を持たない古いファイル（#1416 より前）なので残した",
             Hold::Unchecked => "確かめられなかった",
             Hold::ChangedSinceCheck => "確かめの後に元か印が変わった",
         }
@@ -133,8 +131,6 @@ pub fn judge<'a>(
 struct Approved {
     file_id: Option<String>,
     data_version: Option<i64>,
-    /// 版の数を持たない古いファイルの、外で計算した中身のハッシュ。
-    content_hash: Option<String>,
     generation: u32,
     written_at_ms: i64,
 }
@@ -181,21 +177,13 @@ async fn precheck_open(
         .data_version()
         .await
         .map_err(|err| unchecked(name, err))?;
-    let content_hash = match data_version {
-        Some(_) => None,
-        None => {
-            let groups = raw_groups(reader).map_err(|err| unchecked(name, err))?;
-            // 削除の巡回は途中で止めない（`retention` の約束）ので、止める合図は立たない。
-            let (_keep, stop) = watch::channel(false);
-            hash_contents(reader, &groups, &stop)
-                .await
-                .map_err(|err| unchecked(name, err))?
-        }
-    };
+    if data_version.is_none() || source.file_id().is_none() {
+        return Err(Hold::NoVersion);
+    }
     let file = TstoreFile {
         source: source.clone(),
         data_version,
-        content_hash: content_hash.clone(),
+        content_hash: None,
     };
     let root = Arc::clone(root);
     let verdict = blocking(move || -> Result<Result<(u32, i64), Hold>, String> {
@@ -230,7 +218,6 @@ async fn precheck_open(
     Ok(Approved {
         file_id: reader.file_id().map(str::to_string),
         data_version,
-        content_hash,
         generation,
         written_at_ms,
     })
@@ -297,7 +284,7 @@ async fn recheck(inner: &CheckerInner, name: &str, approved: &Approved) -> Resul
     let file = TstoreFile {
         source: source.clone(),
         data_version,
-        content_hash: approved.content_hash.clone(),
+        content_hash: None,
     };
     let root = Arc::clone(&inner.root);
     let (checked, unreadable) = blocking(move || load_manifests(&*root, &source))
@@ -313,8 +300,50 @@ async fn recheck(inner: &CheckerInner, name: &str, approved: &Approved) -> Resul
     Ok(())
 }
 
-/// 収集サービスを通して、保持期間を過ぎて 2 段目の条件を満たす元だけを消す（本番。
-/// [`crate::retention::pruner_for`]）。`now_ms` は判定の今（印の経過時間）。
+/// 本番の削除を有効にするか。**2 段目の読み出しへの配線（製品の読み出しが SQLite の有無に
+/// かかわらず同じ結果になる受入）まで false**（#1442 のオーナーのレビュー）。製品の読み出し
+/// （トレンド・日報・期間 CSV）はまだ Parquet を読まないので、SQLite を消すとその日が画面から
+/// 見えなくなる。false の間は何も消さず、残した件数をログに出すだけ（[`hold_all`]）。
+pub const ARCHIVE_PRUNE_ENABLED: bool = false;
+
+/// 本番の削除の口（[`crate::retention::pruner_for`]）。[`ARCHIVE_PRUNE_ENABLED`] が false の間は
+/// 何も消さない。
+pub async fn prune_for_production(
+    collect: &CollectorService,
+    retention_days: u32,
+    today: LocalDate,
+    now_ms: i64,
+) -> Result<ArchivedPrune, String> {
+    if ARCHIVE_PRUNE_ENABLED {
+        prune_archived(collect, retention_days, today, now_ms).await
+    } else {
+        hold_all(collect, retention_days, today).await
+    }
+}
+
+/// 保持期間を過ぎた元を数えてログに 1 行出すだけで、何も消さない（書き手のロックも取らない）。
+async fn hold_all(
+    collect: &CollectorService,
+    retention_days: u32,
+    today: LocalDate,
+) -> Result<ArchivedPrune, String> {
+    let place = collect.data_place();
+    let pinned = collect.pinned_data_dates().await;
+    let count = blocking(move || place.plan_prune(retention_days, today, &pinned))
+        .await?
+        .map_err(|err| err.to_string())?
+        .deleted
+        .len();
+    if count > 0 {
+        eprintln!(
+            "banto: 保持期間を過ぎた時系列データファイル {count} 件を、2 段目の読み出しへの配線まで消さずに残しました"
+        );
+    }
+    Ok(ArchivedPrune::default())
+}
+
+/// 収集サービスを通して、保持期間を過ぎて 2 段目の条件を満たす元だけを消す
+/// （[`prune_for_production`] が有効のとき）。`now_ms` は判定の今（印の経過時間）。
 pub async fn prune_archived(
     collect: &CollectorService,
     retention_days: u32,

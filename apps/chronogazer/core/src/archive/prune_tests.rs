@@ -213,32 +213,23 @@ async fn a_missing_resized_or_corrupted_artifact_keeps_the_file() {
     }
 }
 
-/// 版の数を持たない古いファイル（`noid`）: 中身のハッシュが印と合えば消し、合わなければ残す。
+/// 版の数を持たない古いファイル（`noid`）は、印が有効でも消さない（書き換えを検知できない）。
 #[tokio::test]
-async fn a_legacy_file_is_deleted_only_when_its_content_hash_matches() {
-    for rewritten in [false, true] {
-        let data = tempfile::tempdir().unwrap();
-        let place = place(data.path());
-        write_day(data.path(), DAY1_MS, 3).await;
-        make_legacy(data.path()).await;
-        close_at(&place, T0).await;
-        assert!(
-            manifest_names(data.path())[0].contains("noid"),
-            "{:?}",
-            manifest_names(data.path())
-        );
-        if rewritten {
-            rewrite_behind_the_writer(data.path(), 99.0).await;
-        }
-        let report = prune_at(&place, T0 + 2 * DAY_MS).await;
-        if rewritten {
-            assert_eq!(report.held, held(D1_FILE, Hold::NotValid));
-            assert!(data.path().join(D1_FILE).exists());
-        } else {
-            assert!(report.held.is_empty(), "{:?}", report.held);
-            assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
-        }
-    }
+async fn a_legacy_file_without_a_version_is_always_kept() {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    write_day(data.path(), DAY1_MS, 3).await;
+    make_legacy(data.path()).await;
+    close_at(&place, T0).await;
+    assert!(
+        manifest_names(data.path())[0].contains("noid"),
+        "{:?}",
+        manifest_names(data.path())
+    );
+    let report = prune_at(&place, T0 + 2 * DAY_MS).await;
+    assert_eq!(report.held, held(D1_FILE, Hold::NoVersion));
+    assert!(report.deleted.is_empty());
+    assert!(data.path().join(D1_FILE).exists());
 }
 
 /// 外の確かめの後・ロックの下の判定の前に元が書き換わったら、ロックの下の版の読み直しで断る。
@@ -326,4 +317,23 @@ async fn the_collector_path_without_a_writer_keeps_unexported_files() {
         .await
         .unwrap();
     assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+}
+
+/// 本番の口（`pruner_for`）は、2 段目の読み出しへの配線まで、有効な印が 24 時間たっていても消さない。
+#[tokio::test]
+async fn the_production_pruner_deletes_nothing_until_the_read_path_is_wired() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    close_at(&place(data.path()), T0).await;
+    let pool = crate::db::migrate_memory().await.expect("migrate_memory");
+    let collect = CollectorService::new(
+        pool,
+        data.path().to_path_buf(),
+        crate::test_support::drivers(),
+    );
+    let now = T0 + 2 * DAY_MS;
+    let clock = Arc::new(ManualClock::new(now, OFFSET_MS));
+    let pruner = crate::retention::pruner_for(collect, clock);
+    assert_eq!(pruner(0, today_at(now)).await, Ok(0));
+    assert!(data.path().join(D1_FILE).exists());
 }
