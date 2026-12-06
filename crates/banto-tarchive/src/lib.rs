@@ -34,6 +34,8 @@
 //! - [`agg_read`][]: 集計の Parquet の読み込み（段 2b ③b、§5）。1 つのタグ（`tag_key`）の行を
 //!   ファイルのメタデータの周期・型付きで読み、読む範囲の前の値をファイルをさかのぼって探し、
 //!   [`roll_up`] に渡す（[`read_rollup`]）。
+//! - [`raw_read`][]: 生の値の Parquet の読み込み（段 3 ③b-2。大きさ・ハッシュを確かめてから、時刻の区間に
+//!   入る行を予算の範囲で [`RawRow`] に読む）。
 //! - [`correction`][]: 時刻の重なる区間の補正の集計（段 3 ③a、§7）。重なりでつながった元の組と
 //!   重なる区間（[`plan_corrections`]）、生の値の突き合わせ（[`merge_rows`]。同じ時刻は後から
 //!   書かれた元の行）、桶の単位に広げた補正の集計の書き出し（[`write_correction`]）。
@@ -94,6 +96,7 @@ pub mod naming;
 pub mod overlap;
 pub mod publish;
 pub mod raw_parquet;
+pub mod raw_read;
 pub mod rollup;
 pub mod route;
 pub mod source;
@@ -133,6 +136,7 @@ pub use raw_parquet::{
     RawGroup, RawGroupMetadata, RawParquetError, RawParquetWriter, RawRow, WrittenArtifact,
     RAW_FORMAT_VERSION, RAW_METADATA_KEY,
 };
+pub use raw_read::{read_raw_rows, RawRead, RawReadError};
 pub use rollup::{
     is_numeric_data_type, roll_up, rollup_bucket_start, AggPiece, Integration, PrevValue,
     RolledBucket, RollupError, RollupSpec, STRING_DATA_TYPE,

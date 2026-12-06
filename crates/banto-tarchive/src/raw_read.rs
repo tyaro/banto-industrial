@@ -1,0 +1,560 @@
+//! 生の値の Parquet の読み込み（設計書 §12 の段 3 ③b-2、#1306）。
+//!
+//! [`crate::raw_parquet`] が書いた生の値のファイル 1 つ（tstore のファイル 1 つ × グループ 1 つ）
+//! から、指定した時刻の区間に入る行を [`RawRow`] で読む。時刻の重なる組の補正
+//! （[`crate::correction`]）で、**tstore のファイルが消えて 2 段目の Parquet だけが残る元**の
+//! 行を読むための口。
+//!
+//! ## 約束
+//!
+//! - **読む前に確かめる**: 印の項目（[`ArtifactEntry`]）の種類が生の値で、`group_key` がメタデータの
+//!   グループの鍵と同じ、メタデータの元が呼ぶ側の元と同じ（[`SourceRef::same_source`]）、形式の版が
+//!   [`RAW_FORMAT_VERSION`] であること。**さらにファイルの大きさと SHA-256 が印の項目と同じ**
+//!   であること（tstore が消えた後は Parquet が唯一の正なので、壊れた・差し替わった中身から補正を
+//!   作らない）。ハッシュを数えた同じファイルの記述子を巻き戻して読むので、確かめた後に名前が
+//!   差し替わっても読むのは確かめた中身。
+//! - **区間**: `ranges` は昇順で重ならない半開区間 `[start, end)`（補正の 1 時間の桶）。空の区間
+//!   （`start >= end`）・昇順でない・重なる列は [`RawReadError::InvalidRanges`]。区間に入る行だけを
+//!   `ptime_ms` の昇順で返す。行グループの `ptime` の統計が全部の区間の外なら、その行グループは
+//!   読まずに飛ばす（統計が無ければ読む。正しさは行ごとの判定が決める）。
+//! - **予算**: 行の塊（Arrow のバッチ）ごとに「残した行数 × 列の数」を足し、`value_budget` を
+//!   超えたら読むのをやめて [`RawRead::OverBudget`] を返す（誤りではなく結果の 1 つ。補正の側は
+//!   メモリを守るために見送る）。
+//! - **値**: ファイルの値の列は全部 `Float64`（NULL は欠測 = `None`）。型の名前は
+//!   [`RawColumn::data_type`] が持ち、ここでは変換しない。
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+use arrow_array::{Array, Float64Array, RecordBatch, TimestampMillisecondArray};
+use arrow_schema::{DataType, TimeUnit};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::errors::ParquetError;
+use parquet::file::statistics::Statistics;
+use sha2::{Digest, Sha256};
+
+use crate::dir::ArchiveDir;
+use crate::manifest::{ArtifactEntry, ArtifactKind};
+use crate::raw_parquet::{
+    RawFileMetadata, RawGroup, RawParquetError, RawRow, RAW_FORMAT_VERSION, RAW_METADATA_KEY,
+    TIME_COLUMN,
+};
+use crate::source::SourceRef;
+
+/// 読んだ結果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawRead {
+    /// 区間に入る行（`ptime_ms` の昇順。区間に行が無ければ空）。
+    Rows { group: RawGroup, rows: Vec<RawRow> },
+    /// 残した値（行 × 列）が予算を超えたので、途中でやめた。
+    OverBudget,
+}
+
+/// 生の値を読めない。
+#[derive(Debug, thiserror::Error)]
+pub enum RawReadError {
+    #[error("{path} を読めません: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{path} の Parquet を読めません: {source}")]
+    Parquet {
+        path: PathBuf,
+        #[source]
+        source: ParquetError,
+    },
+    #[error("{path} の Arrow のバッチを読めません: {source}")]
+    Arrow {
+        path: PathBuf,
+        #[source]
+        source: arrow_schema::ArrowError,
+    },
+    /// 印の項目の大きさが実際のファイルと違う。
+    #[error("{path} の大きさが印と違います（印 {expected} バイト、実際 {actual} バイト）")]
+    SizeMismatch {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+    /// 印の項目のハッシュが実際のファイルと違う。
+    #[error("{path} のハッシュが印と違います（印 {expected}、実際 {actual}）")]
+    HashMismatch {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+    /// 生の値のメタデータの鍵が無い。
+    #[error("{path} に生の値のメタデータ（{RAW_METADATA_KEY}）がありません")]
+    MissingMetadata { path: PathBuf },
+    /// メタデータの JSON が壊れている・形式の版が違う。
+    #[error("{path} の生の値のメタデータを扱えません: {reason}")]
+    Metadata { path: PathBuf, reason: String },
+    /// 印の項目・呼ぶ側の元とメタデータが合わない（種類・グループの鍵・元）。
+    #[error("{path} が印の項目と合いません: {reason}")]
+    Mismatch { path: PathBuf, reason: String },
+    /// 列の名前・型がメタデータと合わない。
+    #[error("{path} の列がメタデータと合いません: {reason}")]
+    Schema { path: PathBuf, reason: String },
+    /// `ranges` が昇順で重ならない空でない半開区間でない。
+    #[error("区間が昇順で重ならない空でない半開区間ではありません: {reason}")]
+    InvalidRanges { reason: String },
+}
+
+/// `entry`（生の値の成果物）のファイルを `dir` から読み、`ranges` に入る行を返す
+/// （モジュール冒頭の約束）。`value_budget` は残す値（行 × 列）の上限。
+pub fn read_raw_rows(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    ranges: &[(i64, i64)],
+    value_budget: usize,
+) -> Result<RawRead, RawReadError> {
+    let path = dir.display_path().join(&entry.path);
+    let io_error = |source| RawReadError::Io {
+        path: path.clone(),
+        source,
+    };
+    check_ranges(ranges)?;
+    if entry.kind != ArtifactKind::Raw {
+        return Err(RawReadError::Mismatch {
+            path,
+            reason: format!("種類が生の値ではありません（{:?}）", entry.kind),
+        });
+    }
+
+    // 大きさとハッシュ（同じ記述子を巻き戻して読む）。
+    let mut file = dir
+        .open_read(&entry.path)
+        .map_err(io_error)?
+        .ok_or_else(|| io_error(io::Error::from(io::ErrorKind::NotFound)))?;
+    let (size, hash) = size_and_hash(&mut file).map_err(io_error)?;
+    if size != entry.size {
+        return Err(RawReadError::SizeMismatch {
+            path,
+            expected: entry.size,
+            actual: size,
+        });
+    }
+    if !hash.eq_ignore_ascii_case(&entry.hash) {
+        return Err(RawReadError::HashMismatch {
+            path,
+            expected: entry.hash.clone(),
+            actual: hash,
+        });
+    }
+    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|source| RawReadError::Parquet {
+            path: path.clone(),
+            source,
+        })?;
+    let json = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|kvs| kvs.iter().find(|kv| kv.key == RAW_METADATA_KEY))
+        .and_then(|kv| kv.value.clone())
+        .ok_or_else(|| RawReadError::MissingMetadata { path: path.clone() })?;
+    let meta = RawFileMetadata::from_json(&json).map_err(|error: RawParquetError| {
+        RawReadError::Metadata {
+            path: path.clone(),
+            reason: error.to_string(),
+        }
+    })?;
+    let mismatch = |reason: String| RawReadError::Mismatch {
+        path: path.clone(),
+        reason,
+    };
+    if meta.format_version != RAW_FORMAT_VERSION {
+        return Err(mismatch(format!(
+            "形式の版 {} は扱えません",
+            meta.format_version
+        )));
+    }
+    if meta.kind != ArtifactKind::Raw {
+        return Err(mismatch(format!(
+            "メタデータの種類が生の値ではありません（{:?}）",
+            meta.kind
+        )));
+    }
+    if meta.group.key != entry.group_key {
+        return Err(mismatch(format!(
+            "グループの鍵が違います（印 {}、ファイル {}）",
+            entry.group_key, meta.group.key
+        )));
+    }
+    if !meta.source.same_source(source) {
+        return Err(mismatch("別の元のファイルです".to_string()));
+    }
+    if meta.time_column != TIME_COLUMN {
+        return Err(mismatch(format!(
+            "時刻の列の名前が {TIME_COLUMN} ではありません（{}）",
+            meta.time_column
+        )));
+    }
+
+    // 列の名前と型。
+    let schema_error = |reason: String| RawReadError::Schema {
+        path: path.clone(),
+        reason,
+    };
+    let schema = builder.schema().clone();
+    let fields = schema.fields();
+    if fields.len() != meta.columns.len() + 1 {
+        return Err(schema_error(format!(
+            "列が {} 個です（メタデータは時刻と {} 個）",
+            fields.len(),
+            meta.columns.len()
+        )));
+    }
+    if fields[0].name() != TIME_COLUMN
+        || fields[0].data_type() != &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+    {
+        return Err(schema_error(
+            "最初の列が UTC のミリ秒の時刻 ptime ではありません".to_string(),
+        ));
+    }
+    for (field, column) in fields[1..].iter().zip(&meta.columns) {
+        if field.name() != &column.name || field.data_type() != &DataType::Float64 {
+            return Err(schema_error(format!(
+                "列 {} が Float64 の {} ではありません",
+                field.name(),
+                column.name
+            )));
+        }
+    }
+
+    let group = RawGroup {
+        key: meta.group.key.clone(),
+        name: meta.group.name.clone(),
+        period_ms: meta.group.period_ms,
+        table_index: meta.group.table_index,
+        columns: meta.columns.iter().map(|c| c.column.clone()).collect(),
+    };
+    let width = group.columns.len();
+
+    // 統計で全部の区間の外の行グループを飛ばす。
+    let selected: Vec<usize> = builder
+        .metadata()
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter(|(_, rg)| {
+            let stats = (rg.num_columns() > 0)
+                .then(|| rg.column(0).statistics())
+                .flatten();
+            match stats {
+                Some(Statistics::Int64(s)) => match (s.min_opt(), s.max_opt()) {
+                    (Some(&min), Some(&max)) => ranges.iter().any(|&(a, b)| min < b && max >= a),
+                    _ => true,
+                },
+                _ => true,
+            }
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if selected.is_empty() {
+        return Ok(RawRead::Rows {
+            group,
+            rows: Vec::new(),
+        });
+    }
+    let reader = builder
+        .with_row_groups(selected)
+        .build()
+        .map_err(|source| RawReadError::Parquet {
+            path: path.clone(),
+            source,
+        })?;
+
+    let mut rows = Vec::new();
+    let mut values_used = 0usize;
+    for batch in reader {
+        let batch = batch.map_err(|source| RawReadError::Arrow {
+            path: path.clone(),
+            source,
+        })?;
+        let times = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .ok_or_else(|| schema_error("ptime を読めません".to_string()))?;
+        let value_columns = float_columns(&batch, width)
+            .ok_or_else(|| schema_error("値の列を Float64 として読めません".to_string()))?;
+        let kept: Vec<usize> = (0..batch.num_rows())
+            .filter(|&i| in_ranges(ranges, times.value(i)))
+            .collect();
+        values_used = values_used.saturating_add(kept.len().saturating_mul(width));
+        if values_used > value_budget {
+            return Ok(RawRead::OverBudget);
+        }
+        for i in kept {
+            rows.push(RawRow {
+                ptime_ms: times.value(i),
+                values: value_columns
+                    .iter()
+                    .map(|c| (!c.is_null(i)).then(|| c.value(i)))
+                    .collect(),
+            });
+        }
+    }
+    Ok(RawRead::Rows { group, rows })
+}
+
+fn float_columns(batch: &RecordBatch, width: usize) -> Option<Vec<&Float64Array>> {
+    (0..width)
+        .map(|c| batch.column(c + 1).as_any().downcast_ref::<Float64Array>())
+        .collect()
+}
+
+fn check_ranges(ranges: &[(i64, i64)]) -> Result<(), RawReadError> {
+    let invalid = |reason: String| RawReadError::InvalidRanges { reason };
+    let mut previous_end: Option<i64> = None;
+    for &(start, end) in ranges {
+        if start >= end {
+            return Err(invalid(format!("[{start}, {end}) が空です")));
+        }
+        if previous_end.is_some_and(|p| start < p) {
+            return Err(invalid(format!(
+                "[{start}, {end}) が前の区間と重なる・前にあります"
+            )));
+        }
+        previous_end = Some(end);
+    }
+    Ok(())
+}
+
+/// `t` が区間のどれかに入るか（`ranges` は昇順で重ならない）。
+fn in_ranges(ranges: &[(i64, i64)], t: i64) -> bool {
+    let i = ranges.partition_point(|&(_, end)| end <= t);
+    ranges.get(i).is_some_and(|&(start, _)| start <= t)
+}
+
+fn size_and_hash(file: &mut File) -> io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        hasher.update(&buf[..read]);
+    }
+    Ok((size, hex::encode(hasher.finalize())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dir::PathDir;
+    use crate::manifest::testing::source;
+    use crate::raw_parquet::{RawColumn, RawParquetWriter, BATCH_ROWS};
+    use std::fs;
+    use std::path::Path;
+
+    fn column(i: usize, name: &str, data_type: &str) -> RawColumn {
+        RawColumn {
+            tstore_column: format!("c{i}"),
+            tag_key: format!("tag-{i}"),
+            tag_name: name.to_string(),
+            data_type: data_type.to_string(),
+            unit: (i % 2 == 1).then(|| "℃".to_string()),
+            decimals: 1,
+        }
+    }
+
+    fn group() -> RawGroup {
+        let types = ["f64", "f32", "i16", "u32", "bool", "i64"];
+        RawGroup {
+            key: "fast".into(),
+            name: "速い".into(),
+            period_ms: 1000,
+            table_index: 1,
+            columns: types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| column(i + 1, &format!("タグ{i}"), t))
+                .collect(),
+        }
+    }
+
+    fn src() -> SourceRef {
+        source("20261205-001.sqlite3", Some("0123456789abcdef"), 1_000)
+    }
+
+    fn rows(n: usize) -> Vec<RawRow> {
+        (0..n)
+            .map(|i| RawRow {
+                ptime_ms: 1_000_000 + i as i64 * 1000,
+                values: vec![
+                    Some(i as f64 * 0.25),
+                    (i % 3 != 0).then_some(i as f64),
+                    Some(-(i as f64)),
+                    None,
+                    Some((i % 2) as f64),
+                    Some(1.0e15 + i as f64),
+                ],
+            })
+            .collect()
+    }
+
+    /// 書いて、印の項目を作る。
+    fn write(dir: &Path, rows: &[RawRow]) -> ArtifactEntry {
+        let src = src();
+        let g = group();
+        let name = "raw.parquet";
+        let file = PathDir::file(&dir.join(name)).unwrap();
+        let mut writer = RawParquetWriter::create(&file.dir, &file.name, &src, &g).unwrap();
+        writer.write_rows(rows).unwrap();
+        let written = writer.finish().unwrap();
+        let mut entry = written.entry(&src, 1, &g);
+        entry.path = name.to_string();
+        entry
+    }
+
+    fn rows_of(read: RawRead) -> (RawGroup, Vec<RawRow>) {
+        match read {
+            RawRead::Rows { group, rows } => (group, rows),
+            RawRead::OverBudget => panic!("予算を超えた"),
+        }
+    }
+
+    #[test]
+    fn round_trips_all_types_and_nulls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all = rows(BATCH_ROWS + 10);
+        let entry = write(tmp.path(), &all);
+        let dir = PathDir::new(tmp.path());
+        let read =
+            read_raw_rows(&dir, &src(), &entry, &[(i64::MIN, i64::MAX)], usize::MAX).unwrap();
+        let (got_group, got_rows) = rows_of(read);
+        assert_eq!(got_group, group());
+        assert_eq!(got_rows, all);
+    }
+
+    #[test]
+    fn range_start_is_inclusive_end_is_exclusive_and_gaps_are_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all = rows(20);
+        let entry = write(tmp.path(), &all);
+        let dir = PathDir::new(tmp.path());
+        let t = |i: i64| 1_000_000 + i * 1000;
+        // [t(2), t(5)) と [t(10), t(12)): 3,4 と 2 行。間の 5〜9 は落ちる。
+        let read = read_raw_rows(
+            &dir,
+            &src(),
+            &entry,
+            &[(t(2), t(5)), (t(10), t(12))],
+            usize::MAX,
+        )
+        .unwrap();
+        let (_, got) = rows_of(read);
+        let times: Vec<i64> = got.iter().map(|r| r.ptime_ms).collect();
+        assert_eq!(times, [t(2), t(3), t(4), t(10), t(11)]);
+        assert_eq!(got[0], all[2]);
+        // 全部の区間の外は空。
+        let read = read_raw_rows(&dir, &src(), &entry, &[(0, 10)], usize::MAX).unwrap();
+        assert!(rows_of(read).1.is_empty());
+    }
+
+    #[test]
+    fn invalid_ranges_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &rows(3));
+        let dir = PathDir::new(tmp.path());
+        for bad in [
+            vec![(5, 5)],
+            vec![(6, 5)],
+            vec![(0, 10), (5, 20)],
+            vec![(10, 20), (0, 5)],
+        ] {
+            let err = read_raw_rows(&dir, &src(), &entry, &bad, usize::MAX).unwrap_err();
+            assert!(matches!(err, RawReadError::InvalidRanges { .. }), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn size_hash_source_group_and_kind_mismatches_are_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &rows(5));
+        let dir = PathDir::new(tmp.path());
+        let all = [(i64::MIN, i64::MAX)];
+        let run = |source: &SourceRef, entry: &ArtifactEntry| {
+            read_raw_rows(&dir, source, entry, &all, usize::MAX).unwrap_err()
+        };
+
+        let mut bad = entry.clone();
+        bad.size += 1;
+        assert!(matches!(
+            run(&src(), &bad),
+            RawReadError::SizeMismatch { .. }
+        ));
+
+        let mut bad = entry.clone();
+        bad.hash = "0".repeat(64);
+        assert!(matches!(
+            run(&src(), &bad),
+            RawReadError::HashMismatch { .. }
+        ));
+
+        let other = source("20261206-001.sqlite3", Some("0123456789abcdef"), 1_000);
+        assert!(matches!(run(&other, &entry), RawReadError::Mismatch { .. }));
+
+        let mut bad = entry.clone();
+        bad.group_key = "slow".into();
+        assert!(matches!(run(&src(), &bad), RawReadError::Mismatch { .. }));
+
+        let mut bad = entry.clone();
+        bad.kind = ArtifactKind::Agg1m;
+        assert!(matches!(run(&src(), &bad), RawReadError::Mismatch { .. }));
+    }
+
+    #[test]
+    fn a_corrupted_file_is_rejected_by_the_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &rows(5));
+        let path = tmp.path().join(&entry.path);
+        let mut bytes = fs::read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+        let dir = PathDir::new(tmp.path());
+        let err =
+            read_raw_rows(&dir, &src(), &entry, &[(i64::MIN, i64::MAX)], usize::MAX).unwrap_err();
+        assert!(matches!(err, RawReadError::HashMismatch { .. }));
+    }
+
+    #[test]
+    fn a_missing_file_is_an_io_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut entry = write(tmp.path(), &rows(2));
+        entry.path = "nothing.parquet".into();
+        let dir = PathDir::new(tmp.path());
+        let err =
+            read_raw_rows(&dir, &src(), &entry, &[(i64::MIN, i64::MAX)], usize::MAX).unwrap_err();
+        assert!(matches!(err, RawReadError::Io { .. }));
+    }
+
+    #[test]
+    fn value_budget_stops_the_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &rows(10));
+        let dir = PathDir::new(tmp.path());
+        let all = [(i64::MIN, i64::MAX)];
+        // 10 行 × 6 列 = 60 値。
+        let over = read_raw_rows(&dir, &src(), &entry, &all, 59).unwrap();
+        assert_eq!(over, RawRead::OverBudget);
+        let exact = read_raw_rows(&dir, &src(), &entry, &all, 60).unwrap();
+        assert_eq!(rows_of(exact).1.len(), 10);
+        // 残した行だけを数える: 区間で 2 行に絞れば 12 値で足りる。
+        let t = |i: i64| 1_000_000 + i * 1000;
+        let few = read_raw_rows(&dir, &src(), &entry, &[(t(0), t(2))], 12).unwrap();
+        assert_eq!(rows_of(few).1.len(), 2);
+    }
+}
