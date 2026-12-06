@@ -284,50 +284,191 @@ async fn only_the_overlapping_sources_are_recorded_when_a_third_is_apart() {
         .is_none());
 }
 
+/// 締めた日の tstore（`FILE_1`、g1 に `gone_seconds`、値 `秒`）を締めてから消し、同じ名前の
+/// ファイルを作り直して `fresh_seconds`（値 `100 + 秒`）を書く（時計の大きな巻き戻り）。消えた元の
+/// 有効な印を返す。作り直したファイルはまだ締めていない。
+async fn close_then_recreate(
+    data: &Path,
+    place: &DataPlace,
+    clock: &ManualClock,
+    stop: &watch::Receiver<bool>,
+    gone_seconds: &[i64],
+    fresh_seconds: &[i64],
+) -> Manifest {
+    write_rows(data, variant(0), DAY1_MS, gone_seconds, 0.0).await;
+    let report = close_pass(place, clock, &[], stop).await;
+    assert_eq!(report.exported, vec![(FILE_1.to_string(), 1)], "{report:?}");
+    let gone = valid_for(data, FILE_1).await.expect("消える前の印");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(data.join(format!("{FILE_1}{suffix}")));
+    }
+    write_rows(data, variant(0), DAY1_MS + HOUR_MS, fresh_seconds, 100.0).await;
+    assert!(
+        valid_for(data, FILE_1).await.is_none(),
+        "作り直したファイルはまだ締めていない"
+    );
+    clock.advance_ms(HOUR_MS);
+    gone
+}
+
+/// 補正の印が消えた元（版は印の版）と作り直した元の両方を記録し、1 分・1 時間の集計の読み戻しが
+/// 「後から書かれた方が勝つ」値（`write_overlapping_pair` と同じ 15 点・合計 1105）になること。
+async fn assert_gone_and_fresh_corrected(
+    data: &Path,
+    marker: &CorrectionManifest,
+    gone: &Manifest,
+) {
+    assert_eq!(file_names(marker), [FILE_1, FILE_1]);
+    assert_eq!(marker.group_key, "g1");
+    let recorded_gone = marker
+        .records(&gone.source)
+        .expect("消えた元を記録している");
+    assert_eq!(recorded_gone.source_version, gone.source_version);
+    let fresh = valid_for(data, FILE_1).await.expect("作り直した元の印");
+    assert!(!fresh.source.same_source(&gone.source));
+    let recorded_fresh = marker
+        .records(&fresh.source)
+        .expect("新しい元を記録している");
+    assert_eq!(recorded_fresh.source_version, fresh.source_version);
+    let kinds: Vec<ArtifactKind> = marker.files.iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, vec![ArtifactKind::Agg1m, ArtifactKind::Agg1h]);
+    let first_hour = DAY1_MS.div_euclid(HOUR_MS) * HOUR_MS;
+    for file in &marker.files {
+        let archive = PathDir::file(&month_dir(data).join(&file.path)).expect("ファイル");
+        let read = read_agg_pieces(&archive, "t1", first_hour, first_hour + HOUR_MS * 2)
+            .expect("補正の集計を読める");
+        let count: u64 = read.pieces.iter().map(|p| p.count).sum();
+        let sum: f64 = read.pieces.iter().map(|p| p.sum).sum();
+        assert_eq!((count, sum), (15, 1105.0), "{:?}", file.kind);
+    }
+}
+
 /// 締めた日の tstore が消えた後に、同じ名前のファイルが作り直されて同じ時間帯を持つ（時計の
-/// 大きな巻き戻り）。補正は ③b-2 まで作らず、確定した日への書き込みとして見送る（失敗にしない）。
+/// 大きな巻き戻り）。消えた元の行は 2 段目の生の値の Parquet から読み、補正の集計を作る。
+/// もう 1 巡回では作り直さない。
 #[tokio::test]
-async fn a_group_with_a_gone_source_is_reported_as_a_late_write_and_skipped() {
+async fn a_group_with_a_gone_source_is_corrected_from_the_archived_raw_values() {
     let data = tempfile::tempdir().unwrap();
-    write_rows(
-        data.path(),
-        variant(0),
-        DAY1_MS,
-        &(0..10).collect::<Vec<_>>(),
-        0.0,
-    )
-    .await;
     let clock = closing_clock();
     let (_tx, stop) = stop_rx();
-    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
-    assert_eq!(report.exported, vec![(FILE_1.to_string(), 1)]);
-    let gone = valid_for(data.path(), FILE_1).await.unwrap().source;
-
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(data.path().join(format!("{FILE_1}{suffix}")));
-    }
-    write_rows(
+    let place = place(data.path());
+    let gone = close_then_recreate(
         data.path(),
-        variant(0),
-        DAY1_MS + HOUR_MS,
+        &place,
+        &clock,
+        &stop,
+        &(0..10).collect::<Vec<_>>(),
         &(5..15).collect::<Vec<_>>(),
-        100.0,
     )
     .await;
-    let recreated = valid_for(data.path(), FILE_1).await;
-    assert!(recreated.is_none(), "作り直したファイルはまだ締めていない");
 
-    clock.advance_ms(HOUR_MS);
-    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
+    let report = close_pass(&place, &clock, &[], &stop).await;
     assert_no_failure(&report);
     assert_eq!(report.exported, vec![(FILE_1.to_string(), 1)]);
-    let fresh = valid_for(data.path(), FILE_1).await.unwrap().source;
-    assert!(!fresh.same_source(&gone));
+    assert!(report.corrections_skipped.is_empty(), "{report:?}");
+    assert_eq!(report.corrections.len(), 1, "{report:?}");
+    let names = correction_names(data.path());
+    assert_eq!(names, report.corrections);
+    let marker = read_marker(data.path(), &names[0]);
+    assert_eq!(marker.generation, 1);
+    assert_gone_and_fresh_corrected(data.path(), &marker, &gone).await;
+
+    clock.advance_ms(DAY_MS);
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_no_failure(&report);
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert_eq!(report.corrections_up_to_date, 1, "{report:?}");
+    assert_eq!(correction_names(data.path()), names);
+}
+
+/// 消えた元の生の値の Parquet が印と合わない（大きさは同じで中身が 1 バイト違う）ときは補正を
+/// 作らず、巡回の失敗（壊れたか差し替わったと分かる文言）にする。
+#[tokio::test]
+async fn a_corrupted_archived_raw_file_fails_the_pass_without_a_correction() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    let gone = close_then_recreate(
+        data.path(),
+        &place,
+        &clock,
+        &stop,
+        &(0..10).collect::<Vec<_>>(),
+        &(5..15).collect::<Vec<_>>(),
+    )
+    .await;
+    let entry = gone
+        .files
+        .iter()
+        .find(|f| f.kind == ArtifactKind::Raw && f.group_key == "g1")
+        .expect("g1 の生の値");
+    let path = month_dir(data.path()).join(&entry.path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), entry.size);
+
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert!(report.corrections_skipped.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let (label, reason) = &report.failed[0];
+    assert!(label.contains(FILE_1), "{label}");
+    assert!(reason.contains("壊れたか差し替わった"), "{reason}");
+    assert!(correction_names(data.path()).is_empty());
+}
+
+/// 消えた元の行が予算を超える組は見送り、巡回は失敗にしない。
+#[tokio::test]
+async fn a_gone_source_over_the_value_budget_is_skipped_without_failing_the_pass() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    // 消えた元は 20 行 × 2 列 = 40 値（単独で予算 30 を超える）、作り直した元は 3 行 × 2 列。
+    close_then_recreate(
+        data.path(),
+        &place,
+        &clock,
+        &stop,
+        &(0..20).collect::<Vec<_>>(),
+        &[5, 6, 7],
+    )
+    .await;
+    let report =
+        close_pass_with_budget(&place, archive_root(&place), &clock, &[], &stop, None, 30).await;
+    assert_no_failure(&report);
     assert!(report.corrections.is_empty(), "{report:?}");
     assert_eq!(report.corrections_skipped.len(), 1, "{report:?}");
     let (_, reason) = &report.corrections_skipped[0];
-    assert!(reason.contains("確定した日への書き込み"), "{reason}");
+    assert!(reason.contains("予算"), "{reason}");
     assert!(correction_names(data.path()).is_empty());
+}
+
+/// 握ったフォルダの置き場（Plain、Windows は Guarded も）でも、消えた元を含む組の補正を作る。
+#[tokio::test]
+async fn every_place_corrects_a_group_with_a_gone_source() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        let clock = closing_clock();
+        let (_tx, stop) = stop_rx();
+        let gone = close_then_recreate(
+            &data,
+            &place,
+            &clock,
+            &stop,
+            &(0..10).collect::<Vec<_>>(),
+            &(5..15).collect::<Vec<_>>(),
+        )
+        .await;
+        let report = close_pass(&place, &clock, &[], &stop).await;
+        assert!(report.failed.is_empty(), "{label}: {report:?}");
+        assert_eq!(report.corrections.len(), 1, "{label}: {report:?}");
+        let marker = read_marker(&data, &report.corrections[0]);
+        assert_gone_and_fresh_corrected(&data, &marker, &gone).await;
+    }
 }
 
 /// パスの置き場と握ったフォルダの置き場（Plain、Windows は Guarded も）で同じに作る。
