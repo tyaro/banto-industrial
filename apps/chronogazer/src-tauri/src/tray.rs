@@ -138,8 +138,8 @@ use crate::{AppState, ExitCleanupReport, ExitTrigger, LEGACY_DB_WINDOW_LABEL, MA
 /// #392 B2-4b でエンジンのデータはデータのルート（`%ProgramData%\ChronoGazer`）へ
 /// 移ったが、この印は利用者ごとの画面の状態なので、共有 crate
 /// （`banto_desktop_tray::notify_first_hide_once`）が置く `app_data_dir()`
-/// （`%APPDATA%\dev.tyaro.chronogazer`）のまま。旧 DB が無ければ、フォルダが
-/// あっても旧データの案内（`crate::legacy_notice`）は出ない。
+/// （`%APPDATA%\com.bantoworks.chronogazer`）のまま。旧 DB の場所（`dev.tyaro.chronogazer`）
+/// とは別のフォルダなので、この印があっても旧データの案内（`crate::legacy_notice`）は出ない。
 pub(crate) const TRAY_HINT: TrayHint = TrayHint {
     flag_file_name: "tray-hint-shown",
     title: "ChronoGazer",

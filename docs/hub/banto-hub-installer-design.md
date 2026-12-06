@@ -84,7 +84,7 @@ v0.2.0-alpha.2 の配布物は、NSIS インストーラ（**Hub 本体のみ**�
 - 同梱: `banto-hub-shell.exe`（main）、`banto-hub.exe`、`banto-hub-elev.exe`、`banto-hub-sink.exe`、`banto-hub-sink.toml.example`、ライセンス・README 抜粋。
 - スタートメニューに **BantoHub（シェル）** のショートカット。デスクトップショートカットは既定では作らない（§7-3）。**補足（2026-09-07、I4 追従）**: tauri-bundler のテンプレートは silent / passive ではセクション内で無条件に作り、対話モードでは完了ページの「デスクトップにショートカットを作成」チェック（既定 ON、フックより後に実行）で作る。前者は POSTINSTALL で削除し、後者は利用者の選択に委ねる（フックからは介入できない）。
 - 完了ページの「インストール後に BantoHub を実行する」は、main がシェルになることで**意味のある動作**になる（現状の Hub 単体では消せない既知の制約だったもの）。
-- 製品名 `BantoHub`、ファイル名 `BantoHub_<version>_x64-setup.exe`、識別子 `dev.tyaro.banto-hub`（現状どおり）。
+- 製品名 `BantoHub`、ファイル名 `BantoHub_<version>_x64-setup.exe`、識別子 `com.bantoworks.banto-hub`（2026-12-06 に `dev.tyaro.banto-hub` から変更）。
 
 ### 4.2 WebView2
 

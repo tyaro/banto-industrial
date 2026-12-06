@@ -160,9 +160,8 @@ use tauri_utils::config::{NSISInstallerMode, WebviewInstallMode};
 mod nsis_template;
 use nsis_template::{patch_template, TemplatePatch, VENDORED_TEMPLATE};
 
-/// 既存2アプリの `dev.tyaro.{name}` 命名規則を踏襲
-/// （apps/relay-wright/src-tauri/tauri.conf.json の `identifier` 参照）。
-const BUNDLE_IDENTIFIER: &str = "dev.tyaro.banto-hub";
+/// 識別子は `com.bantoworks.{name}` 命名規則（シェルは `com.bantoworks.banto-hub-shell`）。
+const BUNDLE_IDENTIFIER: &str = "com.bantoworks.banto-hub";
 /// docs/hub/banto-hub-operations.md 全体で使われている表記に合わせる。
 const PRODUCT_NAME: &str = "BantoHub";
 
