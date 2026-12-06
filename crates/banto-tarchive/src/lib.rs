@@ -21,8 +21,11 @@
 //! - [`raw_parquet`][]: 生の値の Parquet の書き出し（横持ち・zstd・自分で意味を語る key-value の
 //!   メタデータ。§4.2）と、ハッシュの作り方（成果物はファイルのバイト列の SHA-256、古い元の中身の
 //!   ハッシュは読んだ行から作る。§4.3）。
+//! - [`aggregate`][]: 1 分と 1 時間の集計の書き出し（段 2a、§5。UTC の epoch にそろえた区間 ×
+//!   列ごとの件数・最小・最大・和・最初・最後、bool は 1 の数と区間の中の切り替わり。縦持ち）と、
+//!   生の値と集計を同じ行の流れから書く [`GroupWriter`]。
 //!
-//! 生の値と版を同じトランザクションで読む tstore の口は次の PR、集計は段 2、締める処理と保持の
+//! 時間で重み付けした平均・積算・カウンタの一周・欠測を埋める規則は段 2b、締める処理と保持の
 //! 削除への配線は段 3。
 //!
 //! ## 決めた約束
@@ -49,12 +52,14 @@
 //! （tstore の `schema.rs` の `parse_data_file_name` と合わせる）。
 //!
 //! 行の読み出しも呼ぶ側の仕事: tstore の `ColumnMeta`・`GroupMeta`・`Sample` を
-//! [`RawColumn`]・[`RawGroup`]・[`RawRow`] に写して [`RawParquetWriter`]・[`ContentHasher`] に渡す。
+//! [`RawColumn`]・[`RawGroup`]・[`RawRow`] に写して、同じ行の塊を [`GroupWriter`]（生の値と
+//! 集計）と [`ContentHasher`] に渡す（スナップショットを 1 回読むだけ）。
 //!
 //! **ハッシュの作り方**: 印（[`manifest`]）はハッシュを文字列として運ぶだけで、作り方は
 //! [`raw_parquet`] が決める。検査は [`verify::ArtifactHasher`] で外から渡す（同じ作り方の
 //! [`FileSha256`]）。
 
+pub mod aggregate;
 pub mod manifest;
 pub mod naming;
 pub mod overlap;
@@ -64,6 +69,11 @@ pub mod route;
 pub mod source;
 pub mod verify;
 
+pub use aggregate::{
+    bucket_ms_of, bucket_start, is_bool_data_type, temp_artifact_path, AggFileMetadata,
+    AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter, AGG_FORMAT_VERSION,
+    AGG_METADATA_KEY, BOOL_DATA_TYPES, HOUR_MS, MINUTE_MS,
+};
 pub use manifest::{
     ArtifactEntry, ArtifactKind, GroupSpan, Manifest, ManifestError, SourceVersion,
     MANIFEST_FORMAT_VERSION,

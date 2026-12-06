@@ -226,21 +226,24 @@ impl Manifest {
                 return invalid(format!("ファイル {} が一覧に 2 度あります", file.path));
             }
         }
-        // 行のあったグループは、生の値の成果物をちょうど 1 つ持つ。`groups` を残して `files` を
-        // 空にした印が「そろった」扱いになり、tstore のファイルを消してよいと判断されるのを防ぐ。
-        // 集計（1 分・1 時間）の成果物は段 2 で入るので、いまは要求しない。`groups` も `files` も
-        // 空の印（行の無い元）はそのまま通る。
+        // 行のあったグループは、生の値・1 分の集計・1 時間の集計の成果物をちょうど 1 つずつ持つ
+        // （値が全部 NULL のグループも、集計は 0 行のファイルを作る。`crate::aggregate`）。
+        // `groups` を残して `files` を欠いた印が「そろった」扱いになり、tstore のファイルを消して
+        // よいと判断されるのを防ぐ。`groups` も `files` も空の印（行の無い元）はそのまま通る。
         for group in &self.groups {
-            let raw = self
-                .files
-                .iter()
-                .filter(|file| file.group_key == group.key && file.kind == ArtifactKind::Raw)
-                .count();
-            if raw != 1 {
-                return invalid(format!(
-                    "グループ {} の生の値のファイルが {raw} 個です（ちょうど 1 つ必要）",
-                    group.key
-                ));
+            for kind in [ArtifactKind::Raw, ArtifactKind::Agg1m, ArtifactKind::Agg1h] {
+                let count = self
+                    .files
+                    .iter()
+                    .filter(|file| file.group_key == group.key && file.kind == kind)
+                    .count();
+                if count != 1 {
+                    return invalid(format!(
+                        "グループ {} の {} のファイルが {count} 個です（ちょうど 1 つ必要）",
+                        group.key,
+                        kind.file_token()
+                    ));
+                }
             }
         }
         Ok(())
@@ -256,7 +259,9 @@ pub(crate) mod testing {
         SourceRef::new(name, id.map(str::to_string), created_at_ms).unwrap()
     }
 
-    /// `groups` は（鍵・表の番号・最小・最大）。グループごとに生の値のファイルを 1 つ持つ印。
+    /// `groups` は（鍵・表の番号・最小・最大）。グループごとに生の値・1 分・1 時間のファイルを
+    /// 1 つずつ持つ印。`files` は先に全部のグループの生の値（大きさ `100 + 表の番号`、ハッシュ
+    /// `h<表の番号>`）、続いて 1 分（`200 +`・`m`）、1 時間（`300 +`・`hh`）の順。
     pub(crate) fn manifest(
         source: &SourceRef,
         generation: u32,
@@ -277,21 +282,24 @@ pub(crate) mod testing {
                     ptime_max_ms: max,
                 })
                 .collect(),
-            files: groups
-                .iter()
-                .map(|&(key, table_index, _, _)| ArtifactEntry {
-                    path: naming::artifact_file_name(
-                        source,
-                        generation,
-                        ArtifactKind::Raw,
-                        table_index,
-                    ),
-                    size: 100 + u64::from(table_index),
-                    hash: format!("h{table_index}"),
-                    group_key: key.to_string(),
-                    kind: ArtifactKind::Raw,
-                })
-                .collect(),
+            files: [
+                (ArtifactKind::Raw, 100, "h"),
+                (ArtifactKind::Agg1m, 200, "m"),
+                (ArtifactKind::Agg1h, 300, "hh"),
+            ]
+            .into_iter()
+            .flat_map(|(kind, size, hash)| {
+                groups
+                    .iter()
+                    .map(move |&(key, table_index, _, _)| ArtifactEntry {
+                        path: naming::artifact_file_name(source, generation, kind, table_index),
+                        size: size + u64::from(table_index),
+                        hash: format!("{hash}{table_index}"),
+                        group_key: key.to_string(),
+                        kind,
+                    })
+            })
+            .collect(),
             written_at_ms: 1_800_000_000_000,
         }
     }
@@ -304,20 +312,12 @@ mod tests {
 
     fn sample() -> Manifest {
         let src = source("20261205-001.sqlite3", Some("0123456789abcdef"), 1_000);
-        let mut m = manifest(
+        manifest(
             &src,
             2,
             SourceVersion::DataVersion(42),
             &[("fast", 1, 10, 20), ("slow", 2, 15, 15)],
-        );
-        m.files.push(ArtifactEntry {
-            path: naming::artifact_file_name(&src, 2, ArtifactKind::Agg1h, 1),
-            size: 7,
-            hash: "hh".to_string(),
-            group_key: "fast".to_string(),
-            kind: ArtifactKind::Agg1h,
-        });
-        m
+        )
     }
 
     fn json_of(m: &Manifest) -> serde_json::Value {
@@ -357,8 +357,14 @@ mod tests {
                       "size": 101, "hash": "h1", "group_key": "fast", "kind": "raw" },
                     { "path": "20261205-001.0123456789abcdef.g0002.raw.s2.parquet",
                       "size": 102, "hash": "h2", "group_key": "slow", "kind": "raw" },
+                    { "path": "20261205-001.0123456789abcdef.g0002.agg1m.s1.parquet",
+                      "size": 201, "hash": "m1", "group_key": "fast", "kind": "agg_1m" },
+                    { "path": "20261205-001.0123456789abcdef.g0002.agg1m.s2.parquet",
+                      "size": 202, "hash": "m2", "group_key": "slow", "kind": "agg_1m" },
                     { "path": "20261205-001.0123456789abcdef.g0002.agg1h.s1.parquet",
-                      "size": 7, "hash": "hh", "group_key": "fast", "kind": "agg_1h" }
+                      "size": 301, "hash": "hh1", "group_key": "fast", "kind": "agg_1h" },
+                    { "path": "20261205-001.0123456789abcdef.g0002.agg1h.s2.parquet",
+                      "size": 302, "hash": "hh2", "group_key": "slow", "kind": "agg_1h" }
                 ],
                 "written_at_ms": 1_800_000_000_000_i64
             })
@@ -477,16 +483,27 @@ mod tests {
     }
 
     #[test]
-    fn every_group_needs_exactly_one_raw_file() {
+    fn every_group_needs_exactly_one_file_of_each_kind() {
+        assert!(sample().validate().is_ok());
         // groups が 1 つで files が空 → 断る。
         let mut m = sample();
         m.groups.truncate(1);
         m.files.clear();
         assert!(matches!(m.validate(), Err(ManifestError::Invalid(_))));
-        // groups が 2 つで raw が 1 つだけ（集計だけが残るグループ）→ 断る。
-        let mut m = sample();
-        m.files.remove(1);
-        assert!(matches!(m.validate(), Err(ManifestError::Invalid(_))));
+        // どれか 1 つの種類が欠けたグループ（集計だけが残る・生の値だけが残る）→ 断る。
+        for kind in [ArtifactKind::Raw, ArtifactKind::Agg1m, ArtifactKind::Agg1h] {
+            let mut m = sample();
+            let i = m
+                .files
+                .iter()
+                .position(|f| f.group_key == "slow" && f.kind == kind)
+                .unwrap();
+            m.files.remove(i);
+            assert!(
+                matches!(m.validate(), Err(ManifestError::Invalid(_))),
+                "{kind:?}"
+            );
+        }
         // 両方空（行の無い元）→ 通る。
         let mut m = sample();
         m.groups.clear();

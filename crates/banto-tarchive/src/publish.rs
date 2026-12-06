@@ -327,6 +327,22 @@ mod tests {
                     from: "20261205-001.aa.g0001.raw.s2.parquet.tmp".into(),
                     to: "20261205-001.aa.g0001.raw.s2.parquet".into(),
                 },
+                PublishStep::RenameArtifact {
+                    from: "20261205-001.aa.g0001.agg1m.s1.parquet.tmp".into(),
+                    to: "20261205-001.aa.g0001.agg1m.s1.parquet".into(),
+                },
+                PublishStep::RenameArtifact {
+                    from: "20261205-001.aa.g0001.agg1m.s2.parquet.tmp".into(),
+                    to: "20261205-001.aa.g0001.agg1m.s2.parquet".into(),
+                },
+                PublishStep::RenameArtifact {
+                    from: "20261205-001.aa.g0001.agg1h.s1.parquet.tmp".into(),
+                    to: "20261205-001.aa.g0001.agg1h.s1.parquet".into(),
+                },
+                PublishStep::RenameArtifact {
+                    from: "20261205-001.aa.g0001.agg1h.s2.parquet.tmp".into(),
+                    to: "20261205-001.aa.g0001.agg1h.s2.parquet".into(),
+                },
                 PublishStep::WriteManifestTemp {
                     name: "20261205-001.aa.g0001.manifest.json.tmp".into(),
                 },
@@ -357,6 +373,10 @@ mod tests {
         assert_eq!(
             names_in(dir.path()),
             [
+                "20261205-001.aa.g0001.agg1h.s1.parquet",
+                "20261205-001.aa.g0001.agg1h.s2.parquet",
+                "20261205-001.aa.g0001.agg1m.s1.parquet",
+                "20261205-001.aa.g0001.agg1m.s2.parquet",
                 "20261205-001.aa.g0001.manifest.json",
                 "20261205-001.aa.g0001.raw.s1.parquet",
                 "20261205-001.aa.g0001.raw.s2.parquet",
@@ -379,10 +399,13 @@ mod tests {
             publish_generation(dir.path(), &m),
             Err(PublishError::TempMissing { name }) if name == second
         ));
-        // 1 つ目も改名されていない・印も無い。
-        assert_eq!(
-            names_in(dir.path()),
-            ["20261205-001.aa.g0001.raw.s1.parquet.tmp"]
+        // 1 つ目も改名されていない・印も無い（残りの 5 つの一時のファイルだけ）。
+        assert_eq!(names_in(dir.path()).len(), 5);
+        assert!(names_in(dir.path())
+            .iter()
+            .all(|name| name.ends_with(".tmp")));
+        assert!(
+            names_in(dir.path()).contains(&"20261205-001.aa.g0001.raw.s1.parquet.tmp".to_string())
         );
         fs::write(dir.path().join(&second), b"short").unwrap();
         assert!(matches!(
@@ -393,7 +416,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(names_in(dir.path()).len(), 2);
+        assert_eq!(names_in(dir.path()).len(), 6);
         assert!(names_in(dir.path())
             .iter()
             .all(|name| name.ends_with(".tmp")));
