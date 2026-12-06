@@ -53,7 +53,8 @@
 //!   または同じタグの型が違うときは、1 つのファイルのメタデータ（周期 1 つ・列ごとの型 1 つ）で
 //!   表せないので [`CorrectionError::MixedPeriod`]・[`CorrectionError::MixedDataType`] で断る。
 //!   同じタグの**単位**が違う組も、値を換算せずに集計すると別の単位の値が混ざるので
-//!   [`CorrectionError::MixedUnit`] で断る（読む側は生の値から集計し直す）。
+//!   [`CorrectionError::MixedUnit`] で断る（読む側は生の値から集計し直す）。出力の列の単位は
+//!   寄与した元の単位（名前の元の単位ではない）。
 //!   補正の集計が無い区間は、読む側が生の値から集計し直す（§6。[`MergedRows::from`] で行ごとの
 //!   元の周期・型を使う）。構成の変更（連番が替わる）で周期や型が替わり、その後に時計が戻ると
 //!   起きうる。
@@ -270,6 +271,7 @@ pub enum CorrectionError {
     #[error("タグ {tag_key} の型が元によって違うので補正の集計を作りません")]
     MixedDataType { tag_key: String },
     /// 行の残った元どうしで同じタグの単位が違う（値を換算せず混ぜないので、生の値から集計し直す）。
+    /// 揃っているときの出力の列の単位は、寄与した元の単位（名前の元の単位ではない）。
     #[error("タグ {tag_key} の単位が元によって違うので補正の集計を作りません")]
     MixedUnit { tag_key: String },
     #[error(transparent)]
@@ -516,6 +518,7 @@ pub fn write_correction(
                     tag_key: column.tag_key.clone(),
                 });
             }
+            column.unit = unit.clone();
         }
     }
     let name_index = (0..inputs.len())

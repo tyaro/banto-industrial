@@ -492,6 +492,43 @@ fn mixed_periods_or_types_among_contributing_sources_are_not_corrected() {
     assert_eq!((p.count, p.sum, p.period_ms), (1, 7.0, 1000));
 }
 
+#[test]
+fn the_output_column_unit_is_that_of_the_contributing_source() {
+    // 古い元 MPa は 01:00 の 1 件だけ、新しい元 kPa は 00:00 と 02:00。
+    // 補正の桶（01:00〜02:00）に寄与するのは古い元だけなので、単位は MPa（kPa ではない）。
+    let with_unit = |unit: &str| {
+        let mut g = group(1000, 1, &[("t", "f64")]);
+        g.columns[0].unit = Some(unit.to_string());
+        g
+    };
+    let old_mpa = Case::new(1, with_unit("MPa"), vec![row(T0 + HOUR_MS, &[Some(5.0)])]);
+    let new_kpa = Case::new(
+        2,
+        with_unit("kPa"),
+        vec![row(T0, &[Some(1.0)]), row(T0 + 2 * HOUR_MS, &[Some(2.0)])],
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, m) = write_and_publish(tmp.path(), &[&old_mpa, &new_kpa]);
+    let file = ArchiveFile::new(
+        Arc::clone(&dir),
+        m.file(ArtifactKind::Agg1h).unwrap().path.clone(),
+    );
+    let reader = file.dir.open_read(&file.name).unwrap().unwrap();
+    let builder =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(reader).unwrap();
+    let json = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .iter()
+        .find(|kv| kv.key == crate::aggregate::AGG_METADATA_KEY)
+        .and_then(|kv| kv.value.clone())
+        .unwrap();
+    let metadata = crate::aggregate::AggFileMetadata::from_json(&json).unwrap();
+    assert_eq!(metadata.columns[0].unit.as_deref(), Some("MPa"));
+}
+
 fn known<'a>(case: &'a Case, current: &'a SourceVersion) -> KnownSource<'a> {
     KnownSource {
         source: &case.source,
