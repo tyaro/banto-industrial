@@ -571,6 +571,17 @@ impl AggregateWriter {
 
     /// 行を足す。約束は [`RawParquetWriter::write_rows`] と同じ。
     pub fn write_rows(&mut self, rows: &[RawRow]) -> Result<(), RawParquetError> {
+        self.write_rows_where(rows, &|_| true)
+    }
+
+    /// [`AggregateWriter::write_rows`] と同じで、1 分の集計には `to_minute(ptime)` が真の行だけを
+    /// 足す（1 時間の集計には全部の行）。補正の集計（[`crate::correction`]）が、1 時間の区間に広げた
+    /// 行の中から、1 分の区間に広げた範囲の行だけを 1 分の集計に入れるために使う。
+    pub(crate) fn write_rows_where(
+        &mut self,
+        rows: &[RawRow],
+        to_minute: &dyn Fn(i64) -> bool,
+    ) -> Result<(), RawParquetError> {
         if self.failed {
             return Err(RawParquetError::Failed);
         }
@@ -597,10 +608,12 @@ impl AggregateWriter {
             previous = Some(row.ptime_ms);
         }
         for row in rows {
-            let result = self
-                .minute
-                .push(row, &self.info)
-                .and_then(|()| self.hour.push(row, &self.info));
+            let minute = if to_minute(row.ptime_ms) {
+                self.minute.push(row, &self.info)
+            } else {
+                Ok(())
+            };
+            let result = minute.and_then(|()| self.hour.push(row, &self.info));
             if let Err(error) = result {
                 self.failed = true;
                 return Err(error);

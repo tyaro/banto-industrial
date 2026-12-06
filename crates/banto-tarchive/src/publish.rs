@@ -32,8 +32,9 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::correction_manifest::CorrectionManifest;
 use crate::dir::ArchiveDir;
-use crate::manifest::{Manifest, ManifestError};
+use crate::manifest::{ArtifactEntry, Manifest, ManifestError};
 use crate::naming;
 use crate::source::SourceRef;
 
@@ -50,10 +51,13 @@ pub enum PublishStep {
 
 /// 印の一覧から、公開の手順を順に並べる（純関数）。成果物の改名が全部先で、印が最後。
 pub fn publish_steps(manifest: &Manifest) -> Vec<PublishStep> {
-    let manifest_name = manifest.file_name();
+    steps_for(manifest.file_name(), &manifest.files)
+}
+
+/// 印の名前 `manifest_name` と一覧 `files` の公開の手順（元の印と補正の印で共有する）。
+fn steps_for(manifest_name: String, files: &[ArtifactEntry]) -> Vec<PublishStep> {
     let manifest_temp = naming::temp_file_name(&manifest_name);
-    manifest
-        .files
+    files
         .iter()
         .map(|file| PublishStep::RenameArtifact {
             from: naming::temp_file_name(&file.path),
@@ -197,11 +201,31 @@ pub fn resync_archive_dir(root: &dyn ArchiveDir, source: &SourceRef) -> Result<(
 /// 一時の名前の印の残りも同じく消してから作り直す。
 pub fn publish_generation(dir: &dyn ArchiveDir, manifest: &Manifest) -> Result<(), PublishError> {
     let bytes = manifest.to_json()?;
+    publish_entries(dir, manifest.file_name(), &bytes, &manifest.files)
+}
+
+/// 補正の印の世代を公開する（[`publish_generation`] と同じ順序・同じ約束。補正の集計を一時の名前で
+/// 書き終えてから呼ぶ。[`crate::write_correction`]）。`dir` は名前の元のフォルダ
+/// （[`ensure_archive_dir`] に名前の元を渡す）。
+pub fn publish_correction(
+    dir: &dyn ArchiveDir,
+    manifest: &CorrectionManifest,
+) -> Result<(), PublishError> {
+    let bytes = manifest.to_json()?;
+    publish_entries(dir, manifest.file_name(), &bytes, &manifest.files)
+}
+
+/// [`publish_generation`]・[`publish_correction`] の中身。
+fn publish_entries(
+    dir: &dyn ArchiveDir,
+    manifest_name: String,
+    bytes: &[u8],
+    files: &[ArtifactEntry],
+) -> Result<(), PublishError> {
     let io_error = |name: &str| {
         let name = name.to_string();
         move |source| PublishError::Io { name, source }
     };
-    let manifest_name = manifest.file_name();
     if dir
         .exists(&manifest_name)
         .map_err(io_error(&manifest_name))?
@@ -210,7 +234,7 @@ pub fn publish_generation(dir: &dyn ArchiveDir, manifest: &Manifest) -> Result<(
             name: manifest_name,
         });
     }
-    for file in &manifest.files {
+    for file in files {
         let name = naming::temp_file_name(&file.path);
         match dir.file_size(&name) {
             Ok(Some(size)) if size == file.size => {}
@@ -235,7 +259,7 @@ pub fn publish_generation(dir: &dyn ArchiveDir, manifest: &Manifest) -> Result<(
             ))
         }
     };
-    for step in publish_steps(manifest) {
+    for step in steps_for(manifest_name, files) {
         match step {
             PublishStep::RenameArtifact { from, to } => {
                 // 印の無い残り（上の説明）を消してから、置き換えない改名。
@@ -259,7 +283,7 @@ pub fn publish_generation(dir: &dyn ArchiveDir, manifest: &Manifest) -> Result<(
                             format!("{name} がもうあります"),
                         )
                     })?;
-                    file.write_all(&bytes)?;
+                    file.write_all(bytes)?;
                     file.sync_all()
                 };
                 write().map_err(io_error(&name))?;
@@ -290,6 +314,37 @@ pub enum ReadManifestError {
 /// ファイルの名前が中身と合うことを確かめる。一覧のファイルの確かめは
 /// [`crate::verify::CheckedManifest::check`]。
 pub fn read_manifest(dir: &dyn ArchiveDir, name: &str) -> Result<Manifest, ReadManifestError> {
+    let bytes = read_all(dir, name)?;
+    let manifest = Manifest::from_json(&bytes)?;
+    let expected = manifest.file_name();
+    if name != expected {
+        return Err(ReadManifestError::NameMismatch {
+            found: name.to_string(),
+            expected,
+        });
+    }
+    Ok(manifest)
+}
+
+/// フォルダ `dir` の補正の印 `name` を読む（[`read_manifest`] と同じく、名前が中身と合うことも
+/// 確かめる）。
+pub fn read_correction(
+    dir: &dyn ArchiveDir,
+    name: &str,
+) -> Result<CorrectionManifest, ReadManifestError> {
+    let bytes = read_all(dir, name)?;
+    let manifest = CorrectionManifest::from_json(&bytes)?;
+    let expected = manifest.file_name();
+    if name != expected {
+        return Err(ReadManifestError::NameMismatch {
+            found: name.to_string(),
+            expected,
+        });
+    }
+    Ok(manifest)
+}
+
+fn read_all(dir: &dyn ArchiveDir, name: &str) -> Result<Vec<u8>, ReadManifestError> {
     let io_error = |source| ReadManifestError::Io {
         path: dir.display_path().join(name).display().to_string(),
         source,
@@ -300,15 +355,29 @@ pub fn read_manifest(dir: &dyn ArchiveDir, name: &str) -> Result<Manifest, ReadM
         .ok_or_else(|| io_error(io::Error::from(io::ErrorKind::NotFound)))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(io_error)?;
-    let manifest = Manifest::from_json(&bytes)?;
-    let expected = manifest.file_name();
-    if name != expected {
-        return Err(ReadManifestError::NameMismatch {
-            found: name.to_string(),
-            expected,
-        });
-    }
-    Ok(manifest)
+    Ok(bytes)
+}
+
+/// 名前の元 `name_source`・表の番号 `table_index` の組の、次の補正の世代（[`next_generation`] と
+/// 同じ考え方: 読めた印・読めなかった印の名前の世代の一番大きいものの次、無ければ 1）。
+pub fn next_correction_generation<'a>(
+    name_source: &SourceRef,
+    table_index: u32,
+    manifests: impl IntoIterator<Item = &'a CorrectionManifest>,
+    unreadable: &[naming::CorrectionName],
+) -> u32 {
+    let readable = manifests
+        .into_iter()
+        .filter(|m| m.name_source().same_source(name_source) && m.table_index == table_index)
+        .map(|m| m.generation);
+    let named = unreadable
+        .iter()
+        .filter(|name| name.names(name_source, table_index))
+        .map(|name| name.generation);
+    readable
+        .chain(named)
+        .max()
+        .map_or(1, |latest| latest.saturating_add(1))
 }
 
 /// `source` を次に書き出すときの世代。その元の印（有効かどうかを問わない）の一番大きい世代の

@@ -13,8 +13,9 @@
 
 use std::io;
 
+use crate::correction_manifest::CorrectionManifest;
 use crate::dir::ArchiveDir;
-use crate::manifest::{Manifest, ManifestError};
+use crate::manifest::{ArtifactEntry, Manifest, ManifestError};
 
 /// 成果物の有無と大きさを答える口。`path` は印と同じフォルダからの相対パス。
 pub trait ArtifactProbe {
@@ -102,7 +103,7 @@ impl CheckedManifest {
         hasher: Option<&dyn ArtifactHasher>,
     ) -> Result<Self, CheckError> {
         manifest.validate()?;
-        let files = check_files(&manifest, probe, hasher)?;
+        let files = check_files(&manifest.files, probe, hasher)?;
         Ok(Self { manifest, files })
     }
 
@@ -124,8 +125,43 @@ impl CheckedManifest {
     }
 }
 
+/// 一覧のファイルを確かめ終えた補正の印（[`CheckedManifest`] と同じ確かめ方）。
+/// 集計の読み分けはこの型だけを受ける。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedCorrection {
+    manifest: CorrectionManifest,
+    files: FilesState,
+}
+
+impl CheckedCorrection {
+    /// 一覧の全部のファイルについて、あること・大きさが合うこと（`hasher` を渡したらハッシュも）を
+    /// 確かめる。
+    pub fn check(
+        manifest: CorrectionManifest,
+        probe: &dyn ArtifactProbe,
+        hasher: Option<&dyn ArtifactHasher>,
+    ) -> Result<Self, CheckError> {
+        manifest.validate()?;
+        let files = check_files(&manifest.files, probe, hasher)?;
+        Ok(Self { manifest, files })
+    }
+
+    pub fn manifest(&self) -> &CorrectionManifest {
+        &self.manifest
+    }
+
+    pub fn files(&self) -> &FilesState {
+        &self.files
+    }
+
+    /// 一覧がそろっているか。そろっていない補正の印は使わない。
+    pub fn is_complete(&self) -> bool {
+        self.files == FilesState::Complete
+    }
+}
+
 fn check_files(
-    manifest: &Manifest,
+    entries: &[ArtifactEntry],
     probe: &dyn ArtifactProbe,
     hasher: Option<&dyn ArtifactHasher>,
 ) -> Result<FilesState, CheckError> {
@@ -134,7 +170,7 @@ fn check_files(
         move |source| CheckError::Io { path, source }
     };
     // 大きさを全部見てからハッシュ（重い方）を見る。
-    for file in &manifest.files {
+    for file in entries {
         let path = file.path.clone();
         match probe.size(&file.path).map_err(io_error(&file.path))? {
             None => return Ok(FilesState::Incomplete(Incomplete::Missing { path })),
@@ -149,7 +185,7 @@ fn check_files(
         }
     }
     if let Some(hasher) = hasher {
-        for file in &manifest.files {
+        for file in entries {
             if hasher.hash(&file.path).map_err(io_error(&file.path))? != file.hash {
                 return Ok(FilesState::Incomplete(Incomplete::HashMismatch {
                     path: file.path.clone(),
