@@ -27,10 +27,13 @@
 //! - [`rollup`][]: 集計の読み出しの合わせ方（段 2b ③a、§5）。1 つのタグの集計の行を区間・
 //!   ファイル・グループをまたいで合わせ、継ぎ目（前の行の最後 → 次の行の最初）を後の区間に載せ、
 //!   記録計の設定の積算（率・リングカウンタ）を数値の行にだけ当てる純関数 [`roll_up`]。
+//! - [`agg_read`][]: 集計の Parquet の読み込み（段 2b ③b、§5）。1 つのタグ（`tag_key`）の行を
+//!   ファイルのメタデータの周期・型付きで読み、読む範囲の前の値をファイルをさかのぼって探し、
+//!   [`roll_up`] に渡す（[`read_rollup`]）。
 //!
 //! 集計にはカウンタ用の列（`rise`・`falls`・`fall_sum`）がある。時間で重み付けした平均は持たず
 //! （オーナー決定）、有効な時間・オンの時間・積分は読む側が `count`・`ones`・`sum` と周期から出す。
-//! 集計の Parquet の読み込みと前の値の探し方は段 2b ③b、締める処理と保持の削除への配線は段 3。
+//! 締める処理と保持の削除・ChronoGazer の読み出しへの配線は段 3・4。
 //!
 //! ## 決めた約束
 //!
@@ -63,6 +66,7 @@
 //! [`raw_parquet`] が決める。検査は [`verify::ArtifactHasher`] で外から渡す（同じ作り方の
 //! [`FileSha256`]）。
 
+pub mod agg_read;
 pub mod aggregate;
 pub mod manifest;
 pub mod naming;
@@ -74,6 +78,10 @@ pub mod route;
 pub mod source;
 pub mod verify;
 
+pub use agg_read::{
+    find_prev_value, last_value_before, read_agg_pieces, read_rollup, AggFileRead, AggFileRef,
+    AggReadError,
+};
 pub use aggregate::{
     bucket_ms_of, bucket_start, is_bool_data_type, temp_artifact_path, AggFileMetadata,
     AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter, AGG_FORMAT_VERSION,
