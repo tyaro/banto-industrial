@@ -62,6 +62,14 @@
 //!   }
 //!   ```
 //!
+//! ## 有限でない集計は失敗にする
+//!
+//! 無限大の入力値（SQLite の REAL は ±Inf を持てる。NaN は NULL になる）や、有限な値の和のあふれ
+//! （1e308 を 2 つ足すなど）で `min`・`max`・`sum`・`first`・`last` のどれかが有限でなくなったら、
+//! 区間を閉じるときに [`RawParquetError::NonFiniteAggregate`] で断る。読む側が `Σsum / Σcount` を
+//! 無限大にしないため。書き手は使えなくなり、`finish` は一時のファイルを全部消す。呼ぶ側は元の
+//! SQLite を tstore に残す。
+//!
 //! ## 行の無いグループ・値の全部が NULL のグループ
 //!
 //! - 行が 1 つも無いグループは、生の値と同じく成果物を作らない（`finish` は
@@ -337,6 +345,16 @@ impl AggSink {
                 continue;
             };
             let is_bool = meta.bools[i];
+            // 和のあふれ・無限大の入力は、普通の集計として出さず失敗にする。
+            let finite = [acc.min, acc.max, acc.sum, acc.first_value, acc.last_value]
+                .iter()
+                .all(|v| v.is_finite());
+            if !finite {
+                return Err(RawParquetError::NonFiniteAggregate {
+                    column: meta.names[i].clone(),
+                    bucket_ms: bucket,
+                });
+            }
             self.buckets.push(bucket);
             self.columns.append_value(&meta.names[i]);
             self.counts.append_value(acc.count);
@@ -1313,6 +1331,95 @@ mod tests {
         writer.failed = true;
         assert!(matches!(
             writer.write_rows(&[row(7, &[Some(1.0)])]),
+            Err(RawParquetError::Failed)
+        ));
+        assert!(matches!(writer.finish(), Err(RawParquetError::Failed)));
+        assert!(temps().iter().all(|p| !p.exists()));
+    }
+
+    #[test]
+    fn non_finite_aggregates_fail_and_remove_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = group("g", 1, &["f64"]);
+        let (m, h) = (dir.path().join("m"), dir.path().join("h"));
+        let big = Some(1e308);
+        // 途中で区間が閉じるとき（3 つ目の行が次の 1 分の区間を開く）。
+        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        assert!(matches!(
+            writer.write_rows(&[
+                row(0, &[big]),
+                row(1_000, &[big]),
+                row(61_000, &[Some(1.0)])
+            ]),
+            Err(RawParquetError::NonFiniteAggregate { bucket_ms: 0, .. })
+        ));
+        assert!(matches!(
+            writer.write_rows(&[row(70_000, &[Some(1.0)])]),
+            Err(RawParquetError::Failed)
+        ));
+        assert!(matches!(writer.finish(), Err(RawParquetError::Failed)));
+        assert!(!m.exists() && !h.exists());
+        // 最後の区間が finish で閉じるとき。
+        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        writer
+            .write_rows(&[row(0, &[big]), row(1_000, &[big])])
+            .unwrap();
+        assert!(matches!(
+            writer.finish(),
+            Err(RawParquetError::NonFiniteAggregate { .. })
+        ));
+        assert!(!m.exists() && !h.exists());
+        // 1 分ごとは有限でも、1 時間の和があふれる。
+        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        writer
+            .write_rows(&[row(0, &[big]), row(60_000, &[big])])
+            .unwrap();
+        assert!(matches!(
+            writer.finish(),
+            Err(RawParquetError::NonFiniteAggregate { .. })
+        ));
+        assert!(!m.exists() && !h.exists());
+        // 無限大の入力。
+        let mut writer = AggregateWriter::create(&m, &h, &src(), &g).unwrap();
+        writer
+            .write_rows(&[row(0, &[Some(f64::INFINITY)])])
+            .unwrap();
+        assert!(matches!(
+            writer.finish(),
+            Err(RawParquetError::NonFiniteAggregate { .. })
+        ));
+        assert!(!m.exists() && !h.exists());
+    }
+
+    #[test]
+    fn group_writer_with_non_finite_input_removes_all_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = src();
+        let g = group("g", 1, &["f64"]);
+        let temps = || {
+            [ArtifactKind::Raw, ArtifactKind::Agg1m, ArtifactKind::Agg1h]
+                .map(|k| temp_artifact_path(dir.path(), &source, 1, k, 1))
+        };
+        let mut writer = GroupWriter::create(dir.path(), &source, 1, &g).unwrap();
+        writer
+            .write_rows(&[row(0, &[Some(1e308)]), row(1_000, &[Some(1e308)])])
+            .unwrap();
+        assert!(matches!(
+            writer.finish(),
+            Err(RawParquetError::NonFiniteAggregate { .. })
+        ));
+        assert!(temps().iter().all(|p| !p.exists()));
+        // 途中で閉じる場合は書き手が使えなくなる。
+        let mut writer = GroupWriter::create(dir.path(), &source, 1, &g).unwrap();
+        assert!(matches!(
+            writer.write_rows(&[
+                row(0, &[Some(f64::NEG_INFINITY)]),
+                row(61_000, &[Some(1.0)])
+            ]),
+            Err(RawParquetError::NonFiniteAggregate { .. })
+        ));
+        assert!(matches!(
+            writer.write_rows(&[row(70_000, &[Some(1.0)])]),
             Err(RawParquetError::Failed)
         ));
         assert!(matches!(writer.finish(), Err(RawParquetError::Failed)));

@@ -275,6 +275,9 @@ pub enum RawParquetError {
     /// 前の書き出しで失敗したので、この書き手は使えない（作り直す）。
     #[error("前の書き出しで失敗したので、作り直す必要があります")]
     Failed,
+    /// 集計の値が有限でない（無限大の入力、または和のあふれ）。書き出しは失敗し、元は残す。
+    #[error("集計の和が有限でない（あふれ・無限大の値）: 列 {column}、区間 {bucket_ms}")]
+    NonFiniteAggregate { column: String, bucket_ms: i64 },
     /// グループ・元・メタデータが約束に合わない。
     #[error("{0}")]
     Invalid(String),

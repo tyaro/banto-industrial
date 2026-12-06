@@ -104,6 +104,7 @@ ChronoGazer（記録計）が、収集した値を**年単位で**残し、長�
   - **区間 × 列ごとの値**（NULL は欠測として除く。NULL でない値が無い列は行を作らない）: `count`（件数）・`min`・`max`・`sum`（平均は読む側が `Σsum / Σcount`。件数の平均で、今の日報と同じ）・`first_ptime`・`first_value`・`last_ptime`・`last_value`（合わせるときは時刻で選び、区間の境目の切り替わりも見える）。
   - **bool**: `data_type` が `bit`（banto-tags の語）か `bool` の列。値は 0/1 の `f64` で、0 でない値は 1 とみなす。足して `ones`（1 の件数）と `transitions`（区間の**中の**、続いた 2 つの NULL でない値の間の切り替わりの数。区間の境目の切り替わりは前の区間の `last_value` と次の `first_value` で分かる）。bool でない列では両方 null。
   - **ファイルの形**: 縦持ち（1 行 = 区間 × 列）・zstd の Parquet を、tstore のファイル × グループ × 種類（`agg1m`・`agg1h`）ごとに 1 つ。列は `bucket`（区間の頭、`TIMESTAMP(MILLIS, UTC)`）・`column`（tstore の列名 `c1`…）・`count`（UInt64）・`min`・`max`・`sum`・`first_value`・`last_value`（Float64）・`first_ptime`・`last_ptime`（`TIMESTAMP(MILLIS, UTC)`）・`ones`・`transitions`（UInt64、bool でない列は null）。並びは（区間、列の順）。key-value のメタデータ `banto.tarchive.agg`（形式の版 1）に種類・区間の幅・元・グループ・列（生の値と同じ列の情報）を置き、ファイルが自分で意味を語る。
+  - **有限でない集計は失敗**: 無限大の入力値（SQLite の REAL は ±Inf を持てる。NaN は NULL）や、有限な値の和のあふれ（1e308 を 2 つなど）で `min`・`max`・`sum`・`first`・`last` が有限でなくなったら、区間を閉じるときに `NonFiniteAggregate` で断る。書き手は使えなくなり、一時のファイルを全部消し、元の SQLite は tstore に残す（読む側の `Σsum / Σcount` を無限大にしないため）。
   - **行の無いグループ**は生の値と同じく作らない。行はあるが値が全部 NULL のグループは、集計を **0 行の正しいファイル**として作る（印の「グループごとに 3 つ」の約束をいつも守るため。§4.3）。
   - 書き手は生の値と同じ行の塊を受け、今の区間の集計だけを持つ（昇順なので区間を出たら閉じて書く）。生の値・集計・元の中身のハッシュを、スナップショットの 1 回の読みで作れる（生の値と集計をまとめて書く `GroupWriter`）。
   - **段 2b で作る（2a では作らない）**: bool の有効な時間と 1 だった時間、流量の積分（積算）、カウンタの差分（一周とリセット）、欠測を埋める規則（§13 の最初の項）。
