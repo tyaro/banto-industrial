@@ -19,7 +19,10 @@
 //!   読まずに飛ばす（統計が無ければ読む。正しさは行ごとの判定が決める）。
 //! - **予算**: 行の塊（Arrow のバッチ）ごとに「残した行数 × 列の数」を足し、`value_budget` を
 //!   超えたら読むのをやめて [`RawRead::OverBudget`] を返す（誤りではなく結果の 1 つ。補正の側は
-//!   メモリを守るために見送る）。
+//!   メモリを守るために見送る）。列が 0 個（時刻だけ）のファイルでも行は数える（1 行 = 1 値。
+//!   `width.max(1)`）。
+//! - **止める合図**: `should_stop` をハッシュの照合（64 KiB の読み込みごと）と Arrow のバッチごとに
+//!   見て、立っていたら [`RawRead::Stopped`] を返す（誤りではない。呼ぶ側は止めて捨てる）。
 //! - **値**: ファイルの値の列は全部 `Float64`（NULL は欠測 = `None`）。型の名前は
 //!   [`RawColumn::data_type`] が持ち、ここでは変換しない。
 
@@ -49,6 +52,8 @@ pub enum RawRead {
     Rows { group: RawGroup, rows: Vec<RawRow> },
     /// 残した値（行 × 列）が予算を超えたので、途中でやめた。
     OverBudget,
+    /// 止める合図が立ったので、途中でやめた（誤りではない）。
+    Stopped,
 }
 
 /// 生の値を読めない。
@@ -104,13 +109,15 @@ pub enum RawReadError {
 }
 
 /// `entry`（生の値の成果物）のファイルを `dir` から読み、`ranges` に入る行を返す
-/// （モジュール冒頭の約束）。`value_budget` は残す値（行 × 列）の上限。
+/// （モジュール冒頭の約束）。`value_budget` は残す値（行 × 列）の上限。`should_stop` は
+/// ハッシュの 64 KiB の読み込みごととバッチごとに見て、立っていたら [`RawRead::Stopped`]。
 pub fn read_raw_rows(
     dir: &dyn ArchiveDir,
     source: &SourceRef,
     entry: &ArtifactEntry,
     ranges: &[(i64, i64)],
     value_budget: usize,
+    should_stop: &dyn Fn() -> bool,
 ) -> Result<RawRead, RawReadError> {
     let path = dir.display_path().join(&entry.path);
     let io_error = |source| RawReadError::Io {
@@ -130,7 +137,9 @@ pub fn read_raw_rows(
         .open_read(&entry.path)
         .map_err(io_error)?
         .ok_or_else(|| io_error(io::Error::from(io::ErrorKind::NotFound)))?;
-    let (size, hash) = size_and_hash(&mut file).map_err(io_error)?;
+    let Some((size, hash)) = size_and_hash(&mut file, should_stop).map_err(io_error)? else {
+        return Ok(RawRead::Stopped);
+    };
     if size != entry.size {
         return Err(RawReadError::SizeMismatch {
             path,
@@ -274,6 +283,9 @@ pub fn read_raw_rows(
     let mut rows = Vec::new();
     let mut values_used = 0usize;
     for batch in reader {
+        if should_stop() {
+            return Ok(RawRead::Stopped);
+        }
         let batch = batch.map_err(|source| RawReadError::Arrow {
             path: path.clone(),
             source,
@@ -288,7 +300,7 @@ pub fn read_raw_rows(
         let kept: Vec<usize> = (0..batch.num_rows())
             .filter(|&i| in_ranges(ranges, times.value(i)))
             .collect();
-        values_used = values_used.saturating_add(kept.len().saturating_mul(width));
+        values_used = values_used.saturating_add(kept.len().saturating_mul(width.max(1)));
         if values_used > value_budget {
             return Ok(RawRead::OverBudget);
         }
@@ -334,11 +346,18 @@ fn in_ranges(ranges: &[(i64, i64)], t: i64) -> bool {
     ranges.get(i).is_some_and(|&(start, _)| start <= t)
 }
 
-fn size_and_hash(file: &mut File) -> io::Result<(u64, String)> {
+/// 大きさとハッシュ。止める合図が立ったら `None`。
+fn size_and_hash(
+    file: &mut File,
+    should_stop: &dyn Fn() -> bool,
+) -> io::Result<Option<(u64, String)>> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
+        if should_stop() {
+            return Ok(None);
+        }
         let read = file.read(&mut buf)?;
         if read == 0 {
             break;
@@ -346,7 +365,7 @@ fn size_and_hash(file: &mut File) -> io::Result<(u64, String)> {
         size += read as u64;
         hasher.update(&buf[..read]);
     }
-    Ok((size, hex::encode(hasher.finalize())))
+    Ok(Some((size, hex::encode(hasher.finalize()))))
 }
 
 #[cfg(test)]
@@ -422,6 +441,7 @@ mod tests {
         match read {
             RawRead::Rows { group, rows } => (group, rows),
             RawRead::OverBudget => panic!("予算を超えた"),
+            RawRead::Stopped => panic!("止まった"),
         }
     }
 
@@ -431,8 +451,15 @@ mod tests {
         let all = rows(BATCH_ROWS + 10);
         let entry = write(tmp.path(), &all);
         let dir = PathDir::new(tmp.path());
-        let read =
-            read_raw_rows(&dir, &src(), &entry, &[(i64::MIN, i64::MAX)], usize::MAX).unwrap();
+        let read = read_raw_rows(
+            &dir,
+            &src(),
+            &entry,
+            &[(i64::MIN, i64::MAX)],
+            usize::MAX,
+            &|| false,
+        )
+        .unwrap();
         let (got_group, got_rows) = rows_of(read);
         assert_eq!(got_group, group());
         assert_eq!(got_rows, all);
@@ -452,6 +479,7 @@ mod tests {
             &entry,
             &[(t(2), t(5)), (t(10), t(12))],
             usize::MAX,
+            &|| false,
         )
         .unwrap();
         let (_, got) = rows_of(read);
@@ -459,7 +487,7 @@ mod tests {
         assert_eq!(times, [t(2), t(3), t(4), t(10), t(11)]);
         assert_eq!(got[0], all[2]);
         // 全部の区間の外は空。
-        let read = read_raw_rows(&dir, &src(), &entry, &[(0, 10)], usize::MAX).unwrap();
+        let read = read_raw_rows(&dir, &src(), &entry, &[(0, 10)], usize::MAX, &|| false).unwrap();
         assert!(rows_of(read).1.is_empty());
     }
 
@@ -474,7 +502,7 @@ mod tests {
             vec![(0, 10), (5, 20)],
             vec![(10, 20), (0, 5)],
         ] {
-            let err = read_raw_rows(&dir, &src(), &entry, &bad, usize::MAX).unwrap_err();
+            let err = read_raw_rows(&dir, &src(), &entry, &bad, usize::MAX, &|| false).unwrap_err();
             assert!(matches!(err, RawReadError::InvalidRanges { .. }), "{bad:?}");
         }
     }
@@ -486,7 +514,7 @@ mod tests {
         let dir = PathDir::new(tmp.path());
         let all = [(i64::MIN, i64::MAX)];
         let run = |source: &SourceRef, entry: &ArtifactEntry| {
-            read_raw_rows(&dir, source, entry, &all, usize::MAX).unwrap_err()
+            read_raw_rows(&dir, source, entry, &all, usize::MAX, &|| false).unwrap_err()
         };
 
         let mut bad = entry.clone();
@@ -525,8 +553,15 @@ mod tests {
         bytes[mid] ^= 0xff;
         fs::write(&path, bytes).unwrap();
         let dir = PathDir::new(tmp.path());
-        let err =
-            read_raw_rows(&dir, &src(), &entry, &[(i64::MIN, i64::MAX)], usize::MAX).unwrap_err();
+        let err = read_raw_rows(
+            &dir,
+            &src(),
+            &entry,
+            &[(i64::MIN, i64::MAX)],
+            usize::MAX,
+            &|| false,
+        )
+        .unwrap_err();
         assert!(matches!(err, RawReadError::HashMismatch { .. }));
     }
 
@@ -536,8 +571,15 @@ mod tests {
         let mut entry = write(tmp.path(), &rows(2));
         entry.path = "nothing.parquet".into();
         let dir = PathDir::new(tmp.path());
-        let err =
-            read_raw_rows(&dir, &src(), &entry, &[(i64::MIN, i64::MAX)], usize::MAX).unwrap_err();
+        let err = read_raw_rows(
+            &dir,
+            &src(),
+            &entry,
+            &[(i64::MIN, i64::MAX)],
+            usize::MAX,
+            &|| false,
+        )
+        .unwrap_err();
         assert!(matches!(err, RawReadError::Io { .. }));
     }
 
@@ -548,13 +590,65 @@ mod tests {
         let dir = PathDir::new(tmp.path());
         let all = [(i64::MIN, i64::MAX)];
         // 10 行 × 6 列 = 60 値。
-        let over = read_raw_rows(&dir, &src(), &entry, &all, 59).unwrap();
+        let over = read_raw_rows(&dir, &src(), &entry, &all, 59, &|| false).unwrap();
         assert_eq!(over, RawRead::OverBudget);
-        let exact = read_raw_rows(&dir, &src(), &entry, &all, 60).unwrap();
+        let exact = read_raw_rows(&dir, &src(), &entry, &all, 60, &|| false).unwrap();
         assert_eq!(rows_of(exact).1.len(), 10);
         // 残した行だけを数える: 区間で 2 行に絞れば 12 値で足りる。
         let t = |i: i64| 1_000_000 + i * 1000;
-        let few = read_raw_rows(&dir, &src(), &entry, &[(t(0), t(2))], 12).unwrap();
+        let few = read_raw_rows(&dir, &src(), &entry, &[(t(0), t(2))], 12, &|| false).unwrap();
         assert_eq!(rows_of(few).1.len(), 2);
+    }
+
+    #[test]
+    fn a_file_without_value_columns_still_counts_rows_against_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = src();
+        let mut g = group();
+        g.columns.clear();
+        let name = "empty-cols.parquet";
+        let file = PathDir::file(&tmp.path().join(name)).unwrap();
+        let mut writer = RawParquetWriter::create(&file.dir, &file.name, &src, &g).unwrap();
+        writer
+            .write_rows(&[
+                RawRow {
+                    ptime_ms: 1_000_000,
+                    values: vec![],
+                },
+                RawRow {
+                    ptime_ms: 1_001_000,
+                    values: vec![],
+                },
+            ])
+            .unwrap();
+        let written = writer.finish().unwrap();
+        let mut entry = written.entry(&src, 1, &g);
+        entry.path = name.to_string();
+        let dir = PathDir::new(tmp.path());
+        let all = [(i64::MIN, i64::MAX)];
+        let over = read_raw_rows(&dir, &src, &entry, &all, 1, &|| false).unwrap();
+        assert_eq!(over, RawRead::OverBudget);
+        let ok = read_raw_rows(&dir, &src, &entry, &all, 2, &|| false).unwrap();
+        assert_eq!(rows_of(ok).1.len(), 2);
+    }
+
+    #[test]
+    fn the_stop_signal_ends_the_read_early() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &rows(10));
+        let dir = PathDir::new(tmp.path());
+        let all = [(i64::MIN, i64::MAX)];
+        let first = read_raw_rows(&dir, &src(), &entry, &all, usize::MAX, &|| true).unwrap();
+        assert_eq!(first, RawRead::Stopped);
+        // 数回目に立つ（2 回目 = ハッシュの読み込み、3 回目 = 最初のバッチの前）。
+        for stop_at in [2, 3] {
+            let calls = std::cell::Cell::new(0);
+            let stop = || {
+                calls.set(calls.get() + 1);
+                calls.get() >= stop_at
+            };
+            let read = read_raw_rows(&dir, &src(), &entry, &all, usize::MAX, &stop).unwrap();
+            assert_eq!(read, RawRead::Stopped, "stop_at={stop_at}");
+        }
     }
 }
