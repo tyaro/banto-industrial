@@ -18,8 +18,6 @@
 //! 名前に世代が入るので、作り直しは前の世代のファイルに触らない（§4.3）。日付ごとのフォルダは
 //! 作らない（月のフォルダの中で、名前の頭の日付で並ぶ）。
 
-use std::path::PathBuf;
-
 use crate::manifest::ArtifactKind;
 use crate::source::SourceRef;
 
@@ -32,10 +30,11 @@ pub const TEMP_SUFFIX: &str = ".tmp";
 /// id の無い古い元の、名前の中の印。16 進でない字を含むので、本物の id とぶつからない。
 pub const NO_ID: &str = "noid";
 
-/// 置き場の根（`archive/`）からの、その元の成果物と印を置くフォルダ（`<YYYY>/<MM>`）。
-pub fn archive_subdir(source: &SourceRef) -> PathBuf {
+/// 置き場の根（`archive/`）からの、その元の成果物と印を置くフォルダ（`<YYYY>/<MM>`）の名前を
+/// 上から順に（年・月。どれも 1 要素の名前）。
+pub fn archive_subdir(source: &SourceRef) -> [String; 2] {
     let date = source.date();
-    PathBuf::from(format!("{:04}", date.year)).join(format!("{:02}", date.month))
+    [format!("{:04}", date.year), format!("{:02}", date.month)]
 }
 
 fn generation_prefix(source: &SourceRef, generation: u32) -> String {
@@ -165,7 +164,7 @@ mod tests {
 
     #[test]
     fn subdir_is_year_then_month_of_the_source_date() {
-        assert_eq!(archive_subdir(&src(None)), PathBuf::from("2026").join("12"));
+        assert_eq!(archive_subdir(&src(None)), ["2026", "12"]);
     }
 
     #[test]

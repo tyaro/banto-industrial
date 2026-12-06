@@ -125,8 +125,8 @@ async fn valid_for(data: &Path, name: &str) -> Option<Manifest> {
         content_hash: None,
     };
     reader.close().await;
-    let dir = month_dir(data);
-    let (checked, unreadable) = load_manifests(&dir, source.stem()).unwrap();
+    let (checked, unreadable) =
+        load_manifests(&banto_tarchive::PathDir::new(data), &source).unwrap();
     valid_manifest(&source, Some(&file), &checked, &unreadable)
         .map(|checked: &CheckedManifest| checked.manifest().clone())
 }
@@ -599,4 +599,148 @@ async fn a_failed_partial_pass_does_not_push_back_the_full_retry() {
         .await
         .expect("止まる")
         .unwrap();
+}
+
+/// 故障注入: 印の最終名への改名の後、`fail_syncs` 回だけ `sync` を失敗させる。
+#[derive(Debug, Default)]
+struct Faults {
+    manifest_renamed: std::sync::atomic::AtomicBool,
+    fail_syncs: std::sync::atomic::AtomicUsize,
+    syncs: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+#[derive(Debug)]
+struct FaultDir {
+    inner: Arc<dyn ArchiveDir>,
+    faults: Arc<Faults>,
+}
+
+impl FaultDir {
+    fn wrap(inner: Arc<dyn ArchiveDir>, faults: &Arc<Faults>) -> Arc<dyn ArchiveDir> {
+        Arc::new(Self {
+            inner,
+            faults: Arc::clone(faults),
+        })
+    }
+}
+
+impl ArchiveDir for FaultDir {
+    fn create_new(&self, name: &str) -> std::io::Result<Option<std::fs::File>> {
+        self.inner.create_new(name)
+    }
+    fn open_read(&self, name: &str) -> std::io::Result<Option<std::fs::File>> {
+        self.inner.open_read(name)
+    }
+    fn exists(&self, name: &str) -> std::io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn remove(&self, name: &str) -> std::io::Result<bool> {
+        self.inner.remove(name)
+    }
+    fn rename_no_replace(&self, from: &str, to: &str) -> std::io::Result<bool> {
+        let done = self.inner.rename_no_replace(from, to)?;
+        if done && naming::is_manifest_file_name(to) {
+            self.faults
+                .manifest_renamed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(done)
+    }
+    fn list_names(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_names()
+    }
+    fn open_dir(&self, name: &str) -> std::io::Result<Option<Arc<dyn ArchiveDir>>> {
+        Ok(self
+            .inner
+            .open_dir(name)?
+            .map(|dir| FaultDir::wrap(dir, &self.faults)))
+    }
+    fn ensure_dir(&self, name: &str) -> std::io::Result<Arc<dyn ArchiveDir>> {
+        Ok(FaultDir::wrap(self.inner.ensure_dir(name)?, &self.faults))
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.faults
+            .syncs
+            .lock()
+            .unwrap()
+            .push(self.inner.display_path());
+        if self.faults.manifest_renamed.load(SeqCst) {
+            let left = self.faults.fail_syncs.load(SeqCst);
+            if left > 0 {
+                self.faults.fail_syncs.store(left - 1, SeqCst);
+                return Err(std::io::Error::other("注入した sync の失敗"));
+            }
+        }
+        self.inner.sync()
+    }
+    fn display_path(&self) -> PathBuf {
+        self.inner.display_path()
+    }
+}
+
+/// 故障注入の根（`data_dir`）を作る。
+fn faulty_root(data: &Path, fail_syncs: usize) -> (Arc<dyn ArchiveDir>, Arc<Faults>) {
+    let faults = Arc::new(Faults::default());
+    faults
+        .fail_syncs
+        .store(fail_syncs, std::sync::atomic::Ordering::SeqCst);
+    (FaultDir::wrap(PathDir::shared(data), &faults), faults)
+}
+
+fn month_syncs(faults: &Faults, data: &Path) -> usize {
+    let month = month_dir(data);
+    faults
+        .syncs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| **p == month)
+        .count()
+}
+
+#[tokio::test]
+async fn a_sync_failure_after_the_manifest_rename_is_retried_by_the_next_pass() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+
+    // 1 回目: 印の改名の後の確定だけ失敗 → failed（印は読める）。
+    let (root, _faults) = faulty_root(data.path(), 1);
+    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.up_to_date, 0);
+    assert!(valid_for(data.path(), D1_FILE).await.is_some());
+
+    // 2 回目: 確定が成功して UpToDate。その間に月のフォルダの確定が呼ばれる。
+    let (root, faults2) = faulty_root(data.path(), 0);
+    faults2
+        .manifest_renamed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.up_to_date, 1);
+    assert!(report.exported.is_empty());
+    assert!(month_syncs(&faults2, data.path()) > 0);
+}
+
+#[tokio::test]
+async fn a_sync_failure_on_the_resync_keeps_the_file_failed() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let clock = ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    let (root, _faults) = faulty_root(data.path(), 1);
+    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+
+    // 2 回目も確定が失敗 → UpToDate にならず failed。
+    let (root, faults2) = faulty_root(data.path(), 1);
+    faults2
+        .manifest_renamed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = close_pass_in(data.path(), root, &clock, &[], &stop, None).await;
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.up_to_date, 0);
 }

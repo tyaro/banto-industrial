@@ -72,6 +72,7 @@ use parquet::errors::ParquetError;
 use crate::aggregate::{
     bucket_ms_of, bucket_start, is_bool_data_type, AggFileMetadata, AGG_METADATA_KEY,
 };
+use crate::dir::ArchiveFile;
 use crate::raw_parquet::{RawColumn, RawParquetError};
 use crate::rollup::{roll_up, AggPiece, PrevValue, RolledBucket, RollupError, RollupSpec};
 
@@ -87,9 +88,9 @@ pub struct AggFileRead {
 }
 
 /// 前の値を探すファイル 1 つ（印の [`crate::GroupSpan`] の `ptime` の範囲を付ける）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AggFileRef {
-    pub path: PathBuf,
+    pub file: ArchiveFile,
     /// グループの `ptime` の最小（含む）。
     pub ptime_min_ms: i64,
     /// グループの `ptime` の最大（含む）。
@@ -165,11 +166,16 @@ struct Opened {
     builder: Option<ParquetRecordBatchReaderBuilder<File>>,
 }
 
-fn open(path: &Path, tag_key: &str) -> Result<Opened, AggReadError> {
-    let file = File::open(path).map_err(|source| AggReadError::Io {
+fn open(at: &ArchiveFile, path: &Path, tag_key: &str) -> Result<Opened, AggReadError> {
+    let io_error = |source| AggReadError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let file = at
+        .dir
+        .open_read(&at.name)
+        .map_err(io_error)?
+        .ok_or_else(|| io_error(io::Error::from(io::ErrorKind::NotFound)))?;
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(file).map_err(|source| AggReadError::Parquet {
             path: path.to_path_buf(),
@@ -332,16 +338,18 @@ fn piece_at(
 
 /// タグの列の、`keep(bucket, bucket_ms)` が真の行を読む。
 fn read_filtered(
-    path: &Path,
+    at: &ArchiveFile,
     tag_key: &str,
     check: impl FnOnce(i64) -> Result<(), AggReadError>,
     keep: impl Fn(i64, i64) -> bool,
 ) -> Result<AggFileRead, AggReadError> {
+    let path_buf = at.display_path();
+    let path = path_buf.as_path();
     let Opened {
         metadata,
         column,
         builder,
-    } = open(path, tag_key)?;
+    } = open(at, path, tag_key)?;
     let (Some(column), Some(builder)) = (column, builder) else {
         return Ok(AggFileRead {
             metadata,
@@ -396,18 +404,18 @@ fn read_filtered(
 /// 1 つの集計のファイルから、タグ `tag_key` の行のうち `bucket` が `[from_ms, to_ms)` に入るものを
 /// 読む（モジュール冒頭の「読み込み」）。タグの列が無ければ行の無い結果。
 pub fn read_agg_pieces(
-    path: &Path,
+    file: &ArchiveFile,
     tag_key: &str,
     from_ms: i64,
     to_ms: i64,
 ) -> Result<AggFileRead, AggReadError> {
-    read_agg_pieces_checked(path, tag_key, from_ms, to_ms, None)
+    read_agg_pieces_checked(file, tag_key, from_ms, to_ms, None)
 }
 
 /// [`read_agg_pieces`] と同じで、`width_offset`（区間の幅・ずらし）があればそれもファイルの幅に
 /// そろうことを、行を絞る前に確かめる。
 fn read_agg_pieces_checked(
-    path: &Path,
+    file: &ArchiveFile,
     tag_key: &str,
     from_ms: i64,
     to_ms: i64,
@@ -415,7 +423,7 @@ fn read_agg_pieces_checked(
 ) -> Result<AggFileRead, AggReadError> {
     let (width_ms, offset_ms) = width_offset.unwrap_or((0, 0));
     read_filtered(
-        path,
+        file,
         tag_key,
         |bucket_ms| {
             let aligned = bucket_ms > 0
@@ -429,7 +437,7 @@ fn read_agg_pieces_checked(
                 Ok(())
             } else {
                 Err(AggReadError::RangeNotAligned {
-                    path: path.to_path_buf(),
+                    path: file.display_path(),
                     bucket_ms,
                     from_ms,
                     to_ms,
@@ -445,19 +453,19 @@ fn read_agg_pieces_checked(
 /// 1 つの集計のファイルの、`before_ms` より前に終わる区間の中のタグの最後の値（モジュール冒頭の
 /// 「前の値」）。`before_ms` はファイルの幅にそろえる。
 pub fn last_value_before(
-    path: &Path,
+    file: &ArchiveFile,
     tag_key: &str,
     before_ms: i64,
 ) -> Result<Option<PrevValue>, AggReadError> {
     let read = read_filtered(
-        path,
+        file,
         tag_key,
         |_| Ok(()),
         |bucket, bucket_ms| bucket.saturating_add(bucket_ms) <= before_ms,
     )?;
     if before_ms.rem_euclid(read.metadata.bucket_ms) != 0 {
         return Err(AggReadError::Misaligned {
-            path: path.to_path_buf(),
+            path: file.display_path(),
             bucket_ms: read.metadata.bucket_ms,
             before_ms,
         });
@@ -499,7 +507,7 @@ pub fn find_prev_value(
         {
             break;
         }
-        if let Some(found) = last_value_before(&file.path, tag_key, before_ms)? {
+        if let Some(found) = last_value_before(&file.file, tag_key, before_ms)? {
             if floor_ms.is_some_and(|floor| found.ptime_ms < floor) {
                 continue;
             }
@@ -514,17 +522,17 @@ pub fn find_prev_value(
 /// `range_files` から `[spec.from_ms, spec.to_ms)` の行を読み、`spec.from_ms` の前の値を
 /// `prev_files` から探して [`crate::roll_up`] で合わせる（モジュール冒頭の「呼ぶ側の約束」）。
 pub fn read_rollup(
-    range_files: &[PathBuf],
+    range_files: &[ArchiveFile],
     prev_files: &[AggFileRef],
     tag_key: &str,
     spec: &RollupSpec,
     lookback_limit_ms: Option<i64>,
 ) -> Result<Vec<RolledBucket>, AggReadError> {
     let mut pieces = Vec::new();
-    for path in range_files {
+    for file in range_files {
         pieces.extend(
             read_agg_pieces_checked(
-                path,
+                file,
                 tag_key,
                 spec.from_ms,
                 spec.to_ms,

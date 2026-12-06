@@ -12,8 +12,8 @@
 //! `Err(io::Error)`。読めなかった印を無効と決めつけて作り直しや欠測に倒さない。
 
 use std::io;
-use std::path::{Path, PathBuf};
 
+use crate::dir::ArchiveDir;
 use crate::manifest::{Manifest, ManifestError};
 
 /// 成果物の有無と大きさを答える口。`path` は印と同じフォルダからの相対パス。
@@ -27,30 +27,25 @@ pub trait ArtifactHasher {
     fn hash(&self, path: &str) -> io::Result<String>;
 }
 
-/// 印のあるフォルダを `std::fs` で見る [`ArtifactProbe`]。
-#[derive(Debug, Clone)]
-pub struct DirProbe {
-    dir: PathBuf,
+/// 印のあるフォルダ（[`ArchiveDir`]）を見る [`ArtifactProbe`]（[`ArchiveDir::file_size`]）。
+#[derive(Debug, Clone, Copy)]
+pub struct DirProbe<'a> {
+    dir: &'a dyn ArchiveDir,
 }
 
-impl DirProbe {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+impl<'a> DirProbe<'a> {
+    pub fn new(dir: &'a dyn ArchiveDir) -> Self {
+        Self { dir }
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    pub fn dir(&self) -> &'a dyn ArchiveDir {
+        self.dir
     }
 }
 
-impl ArtifactProbe for DirProbe {
+impl ArtifactProbe for DirProbe<'_> {
     fn size(&self, path: &str) -> io::Result<Option<u64>> {
-        match std::fs::metadata(self.dir.join(path)) {
-            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
-            Ok(_) => Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
+        self.dir.file_size(path)
     }
 }
 
@@ -327,7 +322,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.parquet"), b"12345").unwrap();
         std::fs::create_dir(dir.path().join("d.parquet")).unwrap();
-        let probe = DirProbe::new(dir.path());
+        let pd = crate::dir::PathDir::new(dir.path());
+        let probe = DirProbe::new(&pd);
         assert_eq!(probe.size("a.parquet").unwrap(), Some(5));
         assert_eq!(probe.size("none.parquet").unwrap(), None);
         // 同じ名前のフォルダは「ファイルがある」に数えない。

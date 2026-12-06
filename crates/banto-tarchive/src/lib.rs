@@ -14,6 +14,10 @@
 //! - [`manifest`][]: 完了の印の型と JSON（§4.3）。元 1 つ × 世代 1 つにつき 1 つ。
 //! - [`naming`][]: 置き場と名前の規則（§4.2。世代・元の id が名前に入る）。
 //! - [`verify`][]: 印の妥当性（一覧の全部のファイルがあり大きさが合うか。§4.2）。
+//! - [`dir`][]: 置き場のフォルダの抽象 [`ArchiveDir`]（段 3 ①b-1、§12 の 3）。この crate の
+//!   ファイルの操作は全部これを通す。名前は 1 要素だけ・改名は置き換えない。パスの実装
+//!   [`PathDir`]（デスクトップ版）。サービスの握ったフォルダ（`banto-safe-root` の `ManagedDir`）の
+//!   実装は呼ぶ側（chronogazer-core）が足す。
 //! - [`publish`][]: 一時の名前 → 改名 → 最後に印、の順序と、印の読み込み（§4.3）。
 //! - [`route`][]: 元ごとの読み分け「2 段目 / 1 段目 / 欠測」（§6）と、tstore のファイルを
 //!   消してよいかの判定（§8）。
@@ -62,12 +66,17 @@
 //! [`RawColumn`]・[`RawGroup`]・[`RawRow`] に写して、同じ行の塊を [`GroupWriter`]（生の値と
 //! 集計）と [`ContentHasher`] に渡す（スナップショットを 1 回読むだけ）。
 //!
+//! **`banto-safe-root`**: サービス版の置き場は握ったハンドルでしか触れないが、この crate は
+//! [`ArchiveDir`] だけを知り、握ったフォルダの実装は呼ぶ側が持つ（Windows の API と ACL の判断を
+//! 持ち込まず、試験もパスの実装で書ける）。
+//!
 //! **ハッシュの作り方**: 印（[`manifest`]）はハッシュを文字列として運ぶだけで、作り方は
 //! [`raw_parquet`] が決める。検査は [`verify::ArtifactHasher`] で外から渡す（同じ作り方の
 //! [`FileSha256`]）。
 
 pub mod agg_read;
 pub mod aggregate;
+pub mod dir;
 pub mod manifest;
 pub mod naming;
 pub mod overlap;
@@ -83,18 +92,19 @@ pub use agg_read::{
     AggReadError,
 };
 pub use aggregate::{
-    bucket_ms_of, bucket_start, is_bool_data_type, temp_artifact_path, AggFileMetadata,
+    bucket_ms_of, bucket_start, is_bool_data_type, temp_artifact_name, AggFileMetadata,
     AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter, AGG_FORMAT_VERSION,
     AGG_METADATA_KEY, BOOL_DATA_TYPES, HOUR_MS, MINUTE_MS,
 };
+pub use dir::{is_plain_name, ArchiveDir, ArchiveFile, PathDir};
 pub use manifest::{
     ArtifactEntry, ArtifactKind, GroupSpan, Manifest, ManifestError, SourceVersion,
     MANIFEST_FORMAT_VERSION,
 };
 pub use overlap::{find_overlaps, Overlap, SourceSpans};
 pub use publish::{
-    next_generation, publish_generation, publish_steps, read_manifest, PublishError, PublishStep,
-    ReadManifestError,
+    ensure_archive_dir, next_generation, open_archive_dir, publish_generation, publish_steps,
+    read_manifest, resync_archive_dir, PublishError, PublishStep, ReadManifestError,
 };
 pub use raw_parquet::{
     file_column_names, ContentHasher, FileSha256, RawColumn, RawColumnMetadata, RawFileMetadata,

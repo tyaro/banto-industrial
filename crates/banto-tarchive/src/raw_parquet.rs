@@ -20,7 +20,8 @@
 //!
 //! 行の無いグループは印に載せず成果物も作らない（[`crate::manifest`]）。行を 1 つも書かずに
 //! `finish` すると [`RawParquetError::Empty`] で断り、一時のファイルを消す。途中で失敗して
-//! 残った一時のファイルは、やり直しの `create` が上書きする。
+//! 残った一時のファイルは、やり直しの `create` が消してから作り直す（[`crate::ArchiveDir`] は
+//! 既にあるファイルを作らないため）。
 //!
 //! ## ファイルの形（形式の版 [`RAW_FORMAT_VERSION`] = 1。2026-12-06 に決めた）
 //!
@@ -85,9 +86,9 @@
 //!   NULL と 0.0、グループの鍵・表の番号・列のメタデータ（どのタグの列か）・行の順の違いはどれも別の値になる。作り方を変える
 //!   ときは頭の版（`-v1`）を上げる（古い印のハッシュとは合わなくなり、作り直しになる）。
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::builder::Float64Builder;
@@ -101,6 +102,7 @@ use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::dir::ArchiveDir;
 use crate::manifest::{required_option, ArtifactEntry, ArtifactKind, GroupSpan, SourceVersion};
 use crate::naming;
 use crate::source::SourceRef;
@@ -342,10 +344,14 @@ impl Write for HashingFile {
     }
 }
 
-/// `path` を作り直して、zstd・行グループの上限・key-value のメタデータ 1 つを付けた書き手を
-/// 開く（生の値と集計で共有する）。
+/// フォルダ `dir` のファイル `name` を作り直して、zstd・行グループの上限・key-value の
+/// メタデータ 1 つを付けた書き手を開く（生の値と集計で共有する）。
+///
+/// 作り直し: [`ArchiveDir::create_new`] は既にあると作らないので、残り（途中で失敗した前の
+/// 一時のファイル）があれば消してから作る。一時の名前は読み手が使わないので、消してよい。
 pub(crate) fn create_parquet(
-    path: &Path,
+    dir: &dyn ArchiveDir,
+    name: &str,
     schema: SchemaRef,
     metadata_key: &str,
     metadata_json: String,
@@ -358,8 +364,20 @@ pub(crate) fn create_parquet(
             metadata_json,
         )]))
         .build();
-    let file = File::create(path).map_err(|source| RawParquetError::Io {
-        path: path.to_path_buf(),
+    let create = || -> io::Result<File> {
+        if let Some(file) = dir.create_new(name)? {
+            return Ok(file);
+        }
+        dir.remove(name)?;
+        dir.create_new(name)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{name} がもうあります"),
+            )
+        })
+    };
+    let file = create().map_err(|source| RawParquetError::Io {
+        path: dir.display_path().join(name),
         source,
     })?;
     let sink = HashingFile {
@@ -371,23 +389,24 @@ pub(crate) fn create_parquet(
 }
 
 /// 閉じて、ディスクへ確定（`sync_all`）し、（大きさ, SHA-256 の 16 進）を返す。失敗したら
-/// `path` を（できれば）消す。
+/// `dir` の `name` を（できれば）消す。
 pub(crate) fn finish_parquet(
     writer: ArrowWriter<HashingFile>,
-    path: &Path,
+    dir: &dyn ArchiveDir,
+    name: &str,
 ) -> Result<(u64, String), RawParquetError> {
     let mut sink = match writer.into_inner() {
         Ok(sink) => sink,
         Err(error) => {
-            let _ = fs::remove_file(path);
+            let _ = dir.remove(name);
             return Err(error.into());
         }
     };
     if let Err(source) = sink.flush().and_then(|()| sink.file.sync_all()) {
         drop(sink);
-        let _ = fs::remove_file(path);
+        let _ = dir.remove(name);
         return Err(RawParquetError::Io {
-            path: path.to_path_buf(),
+            path: dir.display_path().join(name),
             source,
         });
     }
@@ -441,7 +460,8 @@ impl WrittenArtifact {
 /// （以後の `write_rows`・`finish` は [`RawParquetError::Failed`]。`finish` は一時のファイルを消す）。
 /// 一時のファイルを捨てて、新しい書き手で最初からやり直す。
 pub struct RawParquetWriter {
-    path: PathBuf,
+    dir: Arc<dyn ArchiveDir>,
+    name: String,
     schema: SchemaRef,
     writer: ArrowWriter<HashingFile>,
     width: usize,
@@ -455,9 +475,10 @@ pub struct RawParquetWriter {
 }
 
 impl RawParquetWriter {
-    /// `path`（ふつうは一時の名前）を作り直して書き始める。
+    /// フォルダ `dir` の `name`（ふつうは一時の名前）を作り直して書き始める。
     pub fn create(
-        path: &Path,
+        dir: &Arc<dyn ArchiveDir>,
+        name: &str,
         source: &SourceRef,
         group: &RawGroup,
     ) -> Result<Self, RawParquetError> {
@@ -477,10 +498,17 @@ impl RawParquetWriter {
                 .map(|column| Field::new(&column.name, DataType::Float64, true)),
         );
         let schema: SchemaRef = Arc::new(Schema::new(fields));
-        let writer = create_parquet(path, schema.clone(), RAW_METADATA_KEY, metadata.to_json()?)?;
+        let writer = create_parquet(
+            &**dir,
+            name,
+            schema.clone(),
+            RAW_METADATA_KEY,
+            metadata.to_json()?,
+        )?;
         let width = group.columns.len();
         Ok(Self {
-            path: path.to_path_buf(),
+            dir: Arc::clone(dir),
+            name: name.to_string(),
             schema,
             writer,
             width,
@@ -573,10 +601,10 @@ impl RawParquetWriter {
     /// ファイルを消して [`RawParquetError::Empty`]。失敗した書き手（[`RawParquetError::Failed`]）
     /// や、閉じる途中で書き出しに失敗したときも、一時のファイルを（できれば）消す。
     pub fn finish(mut self) -> Result<WrittenArtifact, RawParquetError> {
-        let path = self.path.clone();
+        let (dir, name) = (Arc::clone(&self.dir), self.name.clone());
         let discard = |writer: Self, error: RawParquetError| {
             drop(writer);
-            let _ = fs::remove_file(&path);
+            let _ = dir.remove(&name);
             Err(error)
         };
         if self.failed {
@@ -589,7 +617,7 @@ impl RawParquetWriter {
             return discard(self, error);
         }
         let rows = self.rows;
-        let (size, hash) = finish_parquet(self.writer, &path)?;
+        let (size, hash) = finish_parquet(self.writer, &*dir, &name)?;
         Ok(WrittenArtifact {
             size,
             hash,
@@ -603,20 +631,22 @@ impl RawParquetWriter {
 
 /// 成果物のハッシュ（ファイルのバイト列の SHA-256）を、印のあるフォルダのファイルから作る
 /// [`crate::ArtifactHasher`]（控えの検査など。普段の確かめには使わない）。
-#[derive(Debug, Clone)]
-pub struct FileSha256 {
-    dir: PathBuf,
+#[derive(Debug, Clone, Copy)]
+pub struct FileSha256<'a> {
+    dir: &'a dyn ArchiveDir,
 }
 
-impl FileSha256 {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+impl<'a> FileSha256<'a> {
+    pub fn new(dir: &'a dyn ArchiveDir) -> Self {
+        Self { dir }
     }
 }
 
-impl crate::verify::ArtifactHasher for FileSha256 {
+impl crate::verify::ArtifactHasher for FileSha256<'_> {
     fn hash(&self, path: &str) -> io::Result<String> {
-        let mut file = File::open(self.dir.join(path))?;
+        let mut file = self.dir.open_read(path)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{path} がありません"))
+        })?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -770,9 +800,12 @@ impl ContentHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dir::PathDir;
     use crate::manifest::testing::source;
     use arrow_array::{Array, Float64Array};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::fs;
+    use std::path::Path;
 
     fn column(i: usize, name: &str) -> RawColumn {
         RawColumn {
@@ -808,6 +841,16 @@ mod tests {
 
     fn src() -> SourceRef {
         source("20261205-001.sqlite3", Some("0123456789abcdef"), 1_000)
+    }
+
+    /// パス `path` へ書く [`RawParquetWriter`]。
+    fn create_at(
+        path: &Path,
+        source: &SourceRef,
+        group: &RawGroup,
+    ) -> Result<RawParquetWriter, RawParquetError> {
+        let file = PathDir::file(path).unwrap();
+        RawParquetWriter::create(&file.dir, &file.name, source, group)
     }
 
     fn read_back(path: &Path) -> (SchemaRef, Vec<RecordBatch>, RawFileMetadata) {
@@ -862,7 +905,7 @@ mod tests {
             })
             .collect();
         let path = dir.path().join("fast.parquet");
-        let mut writer = RawParquetWriter::create(&path, &source, &fast).unwrap();
+        let mut writer = create_at(&path, &source, &fast).unwrap();
         // 何回かに分けて渡す。
         for chunk in rows.chunks(1000) {
             writer.write_rows(chunk).unwrap();
@@ -923,7 +966,7 @@ mod tests {
         // 2 つ目: 小さなグループ。
         let slow = group("slow", 2, &["流量"]);
         let path2 = dir.path().join("slow.parquet");
-        let mut writer = RawParquetWriter::create(&path2, &source, &slow).unwrap();
+        let mut writer = create_at(&path2, &source, &slow).unwrap();
         writer
             .write_rows(&[row(5, &[None]), row(6, &[Some(0.0)])])
             .unwrap();
@@ -975,8 +1018,7 @@ mod tests {
     fn bad_rows_are_refused_and_nothing_of_the_call_is_written() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.parquet");
-        let mut writer =
-            RawParquetWriter::create(&path, &src(), &group("g", 1, &["a", "b"])).unwrap();
+        let mut writer = create_at(&path, &src(), &group("g", 1, &["a", "b"])).unwrap();
         writer.write_rows(&[row(10, &[None, None])]).unwrap();
         assert!(matches!(
             writer.write_rows(&[row(11, &[None, None]), row(12, &[None])]),
@@ -1008,7 +1050,7 @@ mod tests {
     fn an_empty_call_in_the_middle_is_a_no_op() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty_call.parquet");
-        let mut writer = RawParquetWriter::create(&path, &src(), &group("g", 1, &["a"])).unwrap();
+        let mut writer = create_at(&path, &src(), &group("g", 1, &["a"])).unwrap();
         writer
             .write_rows(&[row(10, &[Some(1.0)]), row(11, &[None])])
             .unwrap();
@@ -1043,7 +1085,7 @@ mod tests {
     fn an_empty_writer_is_refused_and_its_file_removed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.parquet");
-        let writer = RawParquetWriter::create(&path, &src(), &group("g", 1, &["a"])).unwrap();
+        let writer = create_at(&path, &src(), &group("g", 1, &["a"])).unwrap();
         assert!(matches!(writer.finish(), Err(RawParquetError::Empty)));
         assert!(!path.exists());
     }
@@ -1197,7 +1239,7 @@ mod tests {
     fn a_validation_error_does_not_poison_the_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v.parquet");
-        let mut writer = RawParquetWriter::create(&path, &src(), &group("g", 1, &["a"])).unwrap();
+        let mut writer = create_at(&path, &src(), &group("g", 1, &["a"])).unwrap();
         writer.write_rows(&[row(10, &[Some(1.0)])]).unwrap();
         assert!(matches!(
             writer.write_rows(&[row(10, &[Some(2.0)])]),
@@ -1217,7 +1259,7 @@ mod tests {
     fn a_writer_that_failed_refuses_more_rows_and_removes_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.parquet");
-        let mut writer = RawParquetWriter::create(&path, &src(), &group("g", 1, &["a"])).unwrap();
+        let mut writer = create_at(&path, &src(), &group("g", 1, &["a"])).unwrap();
         writer.write_rows(&[row(10, &[Some(1.0)])]).unwrap();
         // 書き出しの失敗を起こしたことにする（本物の失敗は flush_batch が同じ印を立てる）。
         writer.failed = true;
