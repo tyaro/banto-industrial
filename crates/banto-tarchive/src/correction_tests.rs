@@ -446,8 +446,33 @@ fn mixed_periods_or_types_among_contributing_sources_are_not_corrected() {
         write_correction(&dir, &[old.input(), retyped.input()], 1, 0),
         Err(CorrectionError::MixedDataType { tag_key }) if tag_key == "t"
     ));
+    // 単位の違うタグも作らない（値を換算しない）。
+    let with_unit = |unit: &str| {
+        let mut g = group(1000, 1, &[("t", "f64")]);
+        g.columns[0].unit = Some(unit.to_string());
+        g
+    };
+    let mpa = Case::new(
+        1,
+        with_unit("MPa"),
+        vec![row(T0, &[Some(1.0)]), row(T0 + S, &[Some(2.0)])],
+    );
+    let kpa = Case::new(2, with_unit("kPa"), vec![row(T0 + S, &[Some(2000.0)])]);
+    assert!(matches!(
+        write_correction(&dir, &[mpa.input(), kpa.input()], 1, 0),
+        Err(CorrectionError::MixedUnit { tag_key }) if tag_key == "t"
+    ));
     // 書きかけの一時のファイルは残さない。
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    // 単位の違う元でも、その行が全部上書きされて残らなければ作る。
+    let older_mpa = Case {
+        source: source("20261204-009.sqlite3", Some("b1"), 1),
+        ..Case::new(9, with_unit("MPa"), vec![row(T0 + S, &[Some(9.0)])])
+    };
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (dir2, m2) = write_and_publish(tmp2.path(), &[&older_mpa, &kpa]);
+    let p = &pieces(&dir2, &m2, ArtifactKind::Agg1m, "t")[0];
+    assert_eq!((p.count, p.sum), (1, 2000.0));
     // 周期の違う元でも、その行が全部上書きされて残らなければ作る（行の残った元だけを比べる）。
     let earlier_slow = Case {
         source: source("20261204-009.sqlite3", Some("b1"), 1),
@@ -619,4 +644,38 @@ fn the_manifest_rejects_intervals_that_do_not_follow_from_the_sources() {
     assert_eq!(next_correction_generation(&new.source, 1, [&m], &[]), 2);
     assert_eq!(next_correction_generation(&new.source, 2, [&m], &[]), 1);
     assert_eq!(next_correction_generation(&old.source, 1, [&m], &[]), 1);
+}
+
+#[test]
+fn a_manifest_with_times_whose_bucket_edges_overflow_is_rejected() {
+    let old = Case::new(
+        1,
+        group(1000, 1, &[("t", "f64")]),
+        vec![row(T0, &[Some(1.0)]), row(T0 + 10 * S, &[Some(2.0)])],
+    );
+    let new = Case::new(
+        2,
+        group(1000, 1, &[("t", "f64")]),
+        vec![row(T0 + 5 * S, &[Some(3.0)])],
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, m) = write_and_publish(tmp.path(), &[&old, &new]);
+    for (start, end) in [
+        (i64::MIN, i64::MIN + 5),
+        (i64::MIN + 1, T0),
+        (T0, i64::MAX),
+        (i64::MAX - 5, i64::MAX),
+    ] {
+        let mut bad = m.clone();
+        bad.intervals = vec![TimeInterval {
+            start_ms: start,
+            end_ms: end,
+        }];
+        assert!(bad.validate().is_err(), "{start}..{end}");
+        // 飛ばすだけで panic しない。
+        let buckets = covered_buckets(&bad.intervals, HOUR_MS);
+        assert!(buckets.is_empty(), "{start}..{end}");
+        let _ = bad.covered(MINUTE_MS);
+    }
+    assert!(covered_buckets(&m.intervals, HOUR_MS).len() == 1);
 }

@@ -52,6 +52,8 @@
 //! - **周期・型が混ざる組は作らない**: 突き合わせの後に行が残った元どうしで、グループの周期が違う、
 //!   または同じタグの型が違うときは、1 つのファイルのメタデータ（周期 1 つ・列ごとの型 1 つ）で
 //!   表せないので [`CorrectionError::MixedPeriod`]・[`CorrectionError::MixedDataType`] で断る。
+//!   同じタグの**単位**が違う組も、値を換算せずに集計すると別の単位の値が混ざるので
+//!   [`CorrectionError::MixedUnit`] で断る（読む側は生の値から集計し直す）。
 //!   補正の集計が無い区間は、読む側が生の値から集計し直す（§6。[`MergedRows::from`] で行ごとの
 //!   元の周期・型を使う）。構成の変更（連番が替わる）で周期や型が替わり、その後に時計が戻ると
 //!   起きうる。
@@ -66,7 +68,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::aggregate::{bucket_start, AggregateWriter, HOUR_MS, MINUTE_MS};
+use crate::aggregate::{AggregateWriter, HOUR_MS, MINUTE_MS};
 use crate::correction_manifest::{
     CorrectionManifest, CorrectionSource, TimeInterval, CORRECTION_FORMAT_VERSION,
 };
@@ -190,17 +192,31 @@ fn merge_intervals(mut intervals: Vec<TimeInterval>) -> Vec<TimeInterval> {
     merged
 }
 
+/// 区間 `i` が覆う桶の半開区間 `[頭, 終わり)`。境目の計算が `i64` に収まらない（`bucket_ms` が 0 以下を
+/// 含む）ときは `None`。[`crate::bucket_start`] と同じ切り捨てを checked な算術で行う。
+pub fn checked_bucket_range(i: &TimeInterval, bucket_ms: i64) -> Option<(i64, i64)> {
+    if bucket_ms <= 0 {
+        return None;
+    }
+    let start = i.start_ms.div_euclid(bucket_ms).checked_mul(bucket_ms)?;
+    let end = i
+        .end_ms
+        .div_euclid(bucket_ms)
+        .checked_mul(bucket_ms)?
+        .checked_add(bucket_ms)?;
+    Some((start, end))
+}
+
 /// 重なる区間に掛かる桶を、半開区間 `[頭, 終わり)` の昇順の列で返す（続く桶は 1 つにまとめる）。
 /// 区間 `[s, e]`（閉区間）は `[bucket_start(s), bucket_start(e) + bucket_ms)` を覆う。
+///
+/// 桶の境目が `i64` で表せない区間（[`checked_bucket_range`] が `None`）は**飛ばす**（panic も
+/// あふれた値も返さない）。そういう区間を持つ補正の印は [`CorrectionManifest::validate`] が断るので、
+/// 有効な印の桶は飛ばされない。
 pub fn covered_buckets(intervals: &[TimeInterval], bucket_ms: i64) -> Vec<(i64, i64)> {
     let mut ranges: Vec<(i64, i64)> = intervals
         .iter()
-        .map(|i| {
-            (
-                bucket_start(i.start_ms, bucket_ms),
-                bucket_start(i.end_ms, bucket_ms).saturating_add(bucket_ms),
-            )
-        })
+        .filter_map(|i| checked_bucket_range(i, bucket_ms))
         .collect();
     ranges.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
@@ -253,6 +269,9 @@ pub enum CorrectionError {
     /// 行の残った元どうしで同じタグの型が違う（生の値から集計し直す）。
     #[error("タグ {tag_key} の型が元によって違うので補正の集計を作りません")]
     MixedDataType { tag_key: String },
+    /// 行の残った元どうしで同じタグの単位が違う（値を換算せず混ぜないので、生の値から集計し直す）。
+    #[error("タグ {tag_key} の単位が元によって違うので補正の集計を作りません")]
+    MixedUnit { tag_key: String },
     #[error(transparent)]
     Write(#[from] RawParquetError),
     #[error(transparent)]
@@ -482,6 +501,21 @@ pub fn write_correction(
                 });
             }
             column.data_type = data_type.to_string();
+        }
+        let mut units = contributing.iter().filter_map(|&i| {
+            inputs[i]
+                .group
+                .columns
+                .iter()
+                .find(|c| c.tag_key == column.tag_key)
+                .map(|c| &c.unit)
+        });
+        if let Some(unit) = units.next() {
+            if units.any(|u| u != unit) {
+                return Err(CorrectionError::MixedUnit {
+                    tag_key: column.tag_key.clone(),
+                });
+            }
         }
     }
     let name_index = (0..inputs.len())

@@ -193,6 +193,14 @@ impl CorrectionManifest {
                 return invalid("元が書かれた順に並んでいません");
             }
         }
+        // 集計の桶（1 分・1 時間）の境目を `i64` で計算できない区間は、表せないので断る。
+        for interval in &self.intervals {
+            for bucket_ms in [crate::aggregate::MINUTE_MS, crate::aggregate::HOUR_MS] {
+                if crate::correction::checked_bucket_range(interval, bucket_ms).is_none() {
+                    return invalid("重なる区間が桶の境目を計算できない時刻を含みます");
+                }
+            }
+        }
         // 区間は元の範囲から決まるものと同じで、元は 1 つの組。
         let spans: Vec<GroupSpan> = self
             .sources
