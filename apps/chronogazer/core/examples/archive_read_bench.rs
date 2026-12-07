@@ -17,7 +17,7 @@
 //! シナリオ: `s16x31`（16 タグ・1 秒周期・31 日）、`w500x1`（500 タグ・1 秒周期・1 日）。
 //! 値は決まった種の正弦＋小さなノイズ（再現できる）。
 //!
-//! ケース: `<scenario>:<kind>:<span>:<param>[:noarchive]`。`kind` は `decimated`（param =
+//! ケース: `<scenario>:<kind>:<span>:<param>[:noarchive][:tags=N]`（`tags=N` は先頭 N タグだけ読む）。`kind` は `decimated`（param =
 //! 目標の本数）・`stats`（和あり。param = 幅 `1h`/`1m`/`1s`）・`minmax`（同）・`range`（param は
 //! `cap`＝期間 CSV の 10 万行の上限、`nocap`＝上限なし）。`span` は `1d`・`7d`・`31d`・`1h`・`6h`。
 //! 1 プロセス 1 ケース（ピークが混ざらない）。読む前のピークも出す。
@@ -202,11 +202,16 @@ async fn read(dir: PathBuf, case: &str) {
     let parts: Vec<&str> = case.split(':').collect();
     assert!(
         parts.len() >= 4,
-        "case = <scenario>:<kind>:<span>:<param>[:noarchive]"
+        "case = <scenario>:<kind>:<span>:<param>[:noarchive][:tags=N]"
     );
     let sc = scenario(parts[0]);
     let (kind, span_s, param) = (parts[1], parts[2], parts[3]);
-    let no_archive = parts.get(4) == Some(&"noarchive");
+    let extras = &parts[4.min(parts.len())..];
+    let no_archive = extras.contains(&"noarchive");
+    let tag_count = extras
+        .iter()
+        .find_map(|e| e.strip_prefix("tags="))
+        .map_or(sc.tags, |n| n.parse().unwrap());
     let span = parse_span(span_s);
     // 31 日は先頭から。それ以外は 10 日目（w500x1 は 1 日だけなので先頭）。時間の幅は 3 時から。
     let mut from = if sc.days == 1 || span == 31 * DAY_MS {
@@ -223,7 +228,7 @@ async fn read(dir: PathBuf, case: &str) {
     if !no_archive {
         q = q.with_archive(archive_root(&place));
     }
-    let keys = tag_keys(sc.tags);
+    let keys = tag_keys(tag_count);
     let (peak_ws0, peak_pf0) = mem();
     let started = Instant::now();
     let outcome: Result<String, String> = match kind {
