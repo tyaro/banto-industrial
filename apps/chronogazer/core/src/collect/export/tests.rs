@@ -373,3 +373,210 @@ async fn no_data_is_ready_and_unknown_only_has_no_rows() {
     assert_eq!(data.unknown_tag_ids, vec![424_242]);
     pool.close().await;
 }
+
+// --- 2 段目（#1306 読み出し ②）-------------------------------------------------
+
+/// 締める巡回の時刻（BASE_MS の日の翌日 1 時）。
+const CLOSE_AT_MS: i64 = BASE_MS + 13 * 3_600_000;
+
+/// 2 段目へ書き出した日の置き場。`svc` は置き場の種類に合わせて作る。
+struct Archived {
+    pool: SqlitePool,
+    svc: CollectorService,
+    data: std::path::PathBuf,
+    tag_id: i64,
+    _keep: (TempDir, Option<banto_safe_root::SafeRoot>),
+}
+
+/// BASE_MS の日に 1 グループ（1s 周期）へ 5 行を書き、翌日に締めて 2 段目へ書き出す。
+/// `managed` が `Some` ならサービスの置き場（握ったフォルダ）。
+async fn archived(managed: Option<banto_safe_root::Mode>) -> Archived {
+    let dir = TempDir::new();
+    let pool = init_db_memory().await.expect("init_db_memory");
+    let conn = connection(&pool, "real", false).await;
+    let grp = group(&pool, "A", conn, 1000).await;
+    let tag_id = tag(&pool, "a1", grp).await;
+    let (data, place, root) = match managed {
+        None => {
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let place = banto_tstore::DataPlace::Path(data.clone());
+            (data, place, None)
+        }
+        Some(mode) => {
+            let (root, held) = crate::archive::managed_dir::tests::held_data(dir.path(), mode);
+            let data = held.final_path().to_path_buf();
+            let place = banto_tstore::DataPlace::Managed {
+                dir: held,
+                expected: None,
+            };
+            (data, place, Some(root))
+        }
+    };
+    let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
+    let writer = TsWriter::open(
+        &data,
+        StoreConfig {
+            groups: vec![group_config(grp, 1000, &[tag_id])],
+        },
+        clock,
+    )
+    .await
+    .expect("writer を開ける");
+    for k in 0..5_i64 {
+        writer
+            .append(&format!("grp:{grp}"), BASE_MS + k * 1000, &[Some(k as f64)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let report = crate::archive::close_pass(
+        &place,
+        &ManualClock::new(CLOSE_AT_MS, OFFSET_MS),
+        &[],
+        &stop,
+    )
+    .await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.exported.len(), 1, "締めた日が 2 段目へ出る");
+
+    let drivers = crate::test_support::drivers();
+    let svc = match &place {
+        banto_tstore::DataPlace::Path(_) => {
+            CollectorService::new(pool.clone(), data.clone(), drivers)
+        }
+        banto_tstore::DataPlace::Managed { dir, .. } => CollectorService::new_for_service(
+            pool.clone(),
+            data.clone(),
+            drivers,
+            dir.clone(),
+            None,
+        ),
+    };
+    Archived {
+        pool,
+        svc,
+        data,
+        tag_id,
+        _keep: (dir, root),
+    }
+}
+
+impl Archived {
+    fn raw_request(&self) -> ExportRequest {
+        validate_export_request(&[self.tag_id], BASE_MS, BASE_MS + 9_999, "raw", None, None)
+            .unwrap()
+    }
+
+    /// tstore の日付ファイル（SQLite 本体・`-wal`・`-shm`）を消す。2 段目（`archive/`）は残す。
+    fn delete_sqlite(&self) {
+        for entry in std::fs::read_dir(&self.data).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    /// 2 段目の生の値の成果物を、同じ大きさのまま壊す。
+    fn corrupt_artifacts(&self) -> usize {
+        let mut count = 0;
+        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "parquet") {
+                    let mut bytes = std::fs::read(&p).unwrap();
+                    let mid = bytes.len() / 2;
+                    for b in &mut bytes[mid..mid + 16] {
+                        *b ^= 0xFF;
+                    }
+                    std::fs::write(&p, bytes).unwrap();
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+}
+
+fn rows_of(data: &CollectExport) -> Vec<(i64, Vec<Option<f64>>)> {
+    data.rows
+        .iter()
+        .map(|r| (r.t_ms, r.values.clone()))
+        .collect()
+}
+
+/// 締めて 2 段目へ書き出した日の `raw` は、書き出す前（SQLite がある間）と同じ行で、
+/// SQLite を消した後も同じ行（2 段目から読めている裏づけ）。`interval` は SQLite だけを読む
+/// （消せば空の行になるが、SQLite が残っている間は今までどおり）。パスと握ったフォルダの両方。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_reads_a_closed_day_from_the_second_tier_after_sqlite_is_gone() {
+    let mut cases = vec![("Path", None)];
+    for mode in crate::archive::managed_dir::tests::modes() {
+        cases.push(("Managed", Some(mode)));
+    }
+    for (label, managed) in cases {
+        let a = archived(managed).await;
+        let request = a.raw_request();
+        let before = ready(&a.svc, &request).await;
+        let expected: Vec<_> = (0..5_i64)
+            .map(|k| (BASE_MS + k * 1000, vec![Some(k as f64)]))
+            .collect();
+        assert_eq!(rows_of(&before), expected, "{label}");
+
+        let interval = validate_export_request(
+            &[a.tag_id],
+            BASE_MS,
+            BASE_MS + 4_000,
+            "interval",
+            Some(1000),
+            Some("avg"),
+        )
+        .unwrap();
+        let binned = ready(&a.svc, &interval).await;
+        assert_eq!(binned.rows[0].values, vec![Some(0.0)], "{label}");
+
+        a.delete_sqlite();
+        let after = ready(&a.svc, &request).await;
+        assert_eq!(
+            rows_of(&after),
+            expected,
+            "{label}: SQLite が無くても 2 段目から同じ行"
+        );
+        a.pool.close().await;
+    }
+}
+
+/// 2 段目の成果物が壊れていて SQLite も無いときは、空でも `Unavailable` でもなく
+/// 422（`toMs`）で区別する。
+///
+/// 反証: `Archive` を `Store` と同じ扱い（`Unavailable`）にすると落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_second_tier_is_a_422_not_empty_or_unavailable() {
+    let a = archived(None).await;
+    assert!(a.corrupt_artifacts() >= 1, "壊す成果物がある");
+    a.delete_sqlite();
+    let err = a
+        .svc
+        .export(&a.raw_request())
+        .await
+        .expect_err("読めない元は誤りにする");
+    match err {
+        BantoError::Validation { field_errors } => {
+            assert_eq!(field_errors.len(), 1);
+            assert_eq!(field_errors[0].field, "toMs");
+            assert_eq!(field_errors[0].message, ARCHIVE_UNREADABLE_MESSAGE);
+        }
+        other => panic!("Validation を期待したが {other:?}"),
+    }
+    assert!(matches!(
+        map_read_error(ExportReadError::Registry(sqlx::Error::RowNotFound)),
+        Ok(Readout::Unavailable)
+    ));
+    a.pool.close().await;
+}
