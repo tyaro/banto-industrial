@@ -23,7 +23,11 @@
 //! module's [`read_file`] is that path's tstore tier.
 //!
 //! Units ([`RawRange::unit_spans`], `crate::units`): each row's value of a
-//! tag is put in a span of that file's stored unit of the tag. A unit that
+//! tag is put in a span of that file's stored unit of the tag. The spans are
+//! built from every returned value sorted by time (`PointUnits`), not in file
+//! order: a clock correction or overlapping seq files can put an earlier
+//! `ptime` in a later file, and every returned value's time must still fall
+//! in a span of its unit (#1306, owner review 2026-12-07). A unit that
 //! changes inside the range is not an error (#1306, owner decision
 //! 2026-12-07: a unit change is usually a relabel, the values are returned as
 //! stored and the caller notes the differing spans).
@@ -41,7 +45,7 @@ use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::file_name;
 use crate::types::{RawRange, RawRow};
-use crate::units::SpanBuilder;
+use crate::units::PointUnits;
 
 /// Default cap on [`crate::TsQuery::read_range`]'s total row count when the
 /// caller passes `None` for `max_rows`.
@@ -64,7 +68,7 @@ pub(crate) async fn read_range(
 
     let files = candidate_files(place, from_ms, to_ms)?;
     let mut rows: Vec<RawRow> = Vec::new();
-    let mut units = SpanBuilder::new(tag_keys.len());
+    let mut units = PointUnits::new(tag_keys.len());
 
     for file in &files {
         // Pinned on a `DataPlace::Managed` (#623 PR7 - `TsReader::open_in`).

@@ -106,7 +106,7 @@ use crate::files::candidate_files;
 use crate::plan::{close_plans, plan_files, FilePlan};
 use crate::raw::visit_file_rows;
 use crate::types::{Bin, BinValue, DecimatedRange, UnitSpan};
-use crate::units::{BinUnits, SpanBuilder};
+use crate::units::{BinUnits, PointUnits};
 
 /// Upper bound on `target_bins`, guarding the `Vec` allocation in
 /// `fetch_binned`/`build_gap_bins` (`num_bins x tag_keys.len()`) against a
@@ -718,7 +718,8 @@ async fn fetch_raw_passthrough(
     to_ms: i64,
 ) -> Result<(Vec<Bin>, Vec<Vec<UnitSpan>>), TsQueryError> {
     let mut bins = Vec::new();
-    let mut spans = SpanBuilder::new(tag_count);
+    // 単位の区間は時刻で並べ直して作る（ファイルの順の連結は時刻が戻ることがある、`PointUnits`）。
+    let mut spans = PointUnits::new(tag_count);
 
     for plan in plans {
         let present: Vec<(usize, &str)> = plan

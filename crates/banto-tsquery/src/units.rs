@@ -129,6 +129,50 @@ impl SpanBuilder {
     }
 }
 
+/// 値の点の時刻と単位を**どの順でも**受けて、時刻の昇順に並べ直してから単位の区間にまとめる
+/// （置き場の無い `read_range`・間引きの素通し。ファイルの順に並べた行は時計の補正や連番の
+/// ファイルの重なりで時刻が戻ることがあり、[`SpanBuilder`] にそのまま渡すと区間の外の値が
+/// 出る。#1306 のオーナーのレビュー 2026-12-07）。返したすべての値の時刻が、その値の単位の
+/// 区間に入る。同じ時刻の点は受けた順（ファイルの順）に並ぶ。
+pub(crate) struct PointUnits {
+    /// `[tag]`: (時刻, `names` の位置)。
+    points: Vec<Vec<(i64, u32)>>,
+    names: Vec<Option<String>>,
+}
+
+impl PointUnits {
+    pub(crate) fn new(tag_count: usize) -> Self {
+        Self {
+            points: vec![Vec::new(); tag_count],
+            names: Vec::new(),
+        }
+    }
+
+    /// タグ `tag` の時刻 `t_ms` の値の点が単位 `unit` から。
+    pub(crate) fn push(&mut self, tag: usize, t_ms: i64, unit: &Option<String>) {
+        let id = match self.names.iter().position(|u| u == unit) {
+            Some(i) => i as u32,
+            None => {
+                self.names.push(unit.clone());
+                self.names.len() as u32 - 1
+            }
+        };
+        self.points[tag].push((t_ms, id));
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<Vec<UnitSpan>> {
+        let mut spans = SpanBuilder::new(self.points.len());
+        for (tag, points) in self.points.iter_mut().enumerate() {
+            // 安定の並べ替え（ふつうは並んでいるので速い）。
+            points.sort_by_key(|&(t_ms, _)| t_ms);
+            for &(t_ms, id) in points.iter() {
+                spans.push(tag, t_ms, &self.names[id as usize]);
+            }
+        }
+        spans.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +210,31 @@ mod tests {
                 },
             ]]
         );
+    }
+
+    /// 返したすべての点の時刻が、その点の単位の区間に入るか。
+    fn covered(spans: &[UnitSpan], t_ms: i64, unit: &Option<String>) -> bool {
+        spans
+            .iter()
+            .any(|s| s.unit == *unit && s.from_ms <= t_ms && t_ms <= s.to_ms)
+    }
+
+    #[test]
+    fn point_units_cover_points_given_out_of_order_and_overlapping() {
+        let mpa = Some("MPa".to_string());
+        let kpa = Some("kPa".to_string());
+        // ファイルの順: 先のファイルが 20・30（MPa）、次が 10・20（kPa、20 は重なり）。
+        let points = [(20, &mpa), (30, &mpa), (10, &kpa), (20, &kpa), (5, &None)];
+        let mut units = PointUnits::new(1);
+        for &(t_ms, unit) in &points {
+            units.push(0, t_ms, unit);
+        }
+        let spans = units.finish();
+        for &(t_ms, unit) in &points {
+            assert!(covered(&spans[0], t_ms, unit), "{t_ms} {unit:?}: {spans:?}");
+        }
+        assert!(spans[0].windows(2).all(|w| w[0].from_ms <= w[1].from_ms));
+        assert!(spans[0].iter().all(|s| s.from_ms <= s.to_ms));
     }
 
     #[test]
