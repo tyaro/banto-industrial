@@ -79,7 +79,10 @@ function series(tagId: number, binMs: number, points: [number, number | null][])
 		tagId,
 		simulation: false,
 		binMs,
-		points: points.map(([tMs, v]) => ({ tMs, min: v, max: v }))
+		points: points.map(([tMs, v]) => ({ tMs, min: v, max: v })),
+		unreadable: false,
+		gaps: [],
+		unitSpans: []
 	};
 }
 

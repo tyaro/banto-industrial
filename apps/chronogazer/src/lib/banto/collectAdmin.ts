@@ -279,6 +279,32 @@ export interface HistorySeries {
 	simulation: boolean;
 	binMs: number;
 	points: HistoryPoint[];
+	/**
+	 * このタグのグループの 2 段目（Parquet）の元が読めない（#1306 読み出し ③c-2a）。
+	 * `true` のときは `points`・`gaps`・`unitSpans` が空で `binMs` は 0。ほかのグループの
+	 * 系列はふつうに返る（理由はサーバーのログだけ）。
+	 */
+	unreadable: boolean;
+	/** 隠さない欠測（2 段目の印はあるのに読めない元の範囲。両端を含む、昇順で重ならない）。 */
+	gaps: HistoryGap[];
+	/** 値のある点を出した元の保存時の単位の区間（点の時刻 `tMs` で両端を含む、昇順）。 */
+	unitSpans: HistoryUnitSpan[];
+}
+
+/** `chronogazer_core::collect::HistoryGap`: 系列の隠さない欠測（両端を含む）。 */
+export interface HistoryGap {
+	fromMs: number;
+	toMs: number;
+}
+
+/**
+ * `chronogazer_core::collect::HistoryUnitSpan`: 系列の単位の区間（点の時刻で両端を含む）。
+ * `unit` は保存時の単位（単位なしは `null`）。
+ */
+export interface HistoryUnitSpan {
+	fromMs: number;
+	toMs: number;
+	unit: string | null;
 }
 
 /**

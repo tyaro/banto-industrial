@@ -61,7 +61,7 @@
 //! | GET    | `/api/collect/values` | -                   | `Readout<{[tagKey]: CurrentSampleView}>` + `serverNowMs` (viewer+, C-3a / D-3b) |
 //! | GET    | `/api/collect/connections` | -              | `Readout<{[connKey]: ConnectionView}>` (viewer+, C-3a / `simulation` = #413) |
 //! | GET    | `/api/collect/events?offset=&limit=&asOfId=` | -    | `Readout<CollectEventList>` (viewer+, C-3a / `asOfId` = #409) |
-//! | GET    | `/api/collect/history?tagIds=&fromMs=&toMs=&bins=` | - | `Readout<CollectHistory>` (viewer+, R1-D の D-3a) |
+//! | GET    | `/api/collect/history?tagIds=&fromMs=&toMs=&bins=` | - | `Readout<CollectHistory>` (viewer+, R1-D の D-3a。締めた日は 2 段目からも読み、系列ごとに `unreadable`・`gaps`・`unitSpans`、#1306 読み出し ③c-2a) |
 //! | GET    | `/api/collect/daily-report?tagIds=&fromMs=&toMs=` | - | `Readout<CollectDailyReport>` (viewer+, #1207 R3。日報: 1 時間ごと・1 日全体の最小/最大/平均/件数。日は `[fromMs, toMs)`、期間 1〜25 時間) |
 //! | GET    | `/api/collect/export?tagIds=&fromMs=&toMs=&mode=&intervalMs=` | - | `Readout<CollectExport>` (viewer+, #1207 R3。期間指定 CSV 出力の値。行数超過は 422) |
 //! | GET    | `/api/settings/server` | -                  | `ServerStatusView` (admin, #392 B2-1。表は `crate::server_admin` の doc) |

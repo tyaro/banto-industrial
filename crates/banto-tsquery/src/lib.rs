@@ -82,7 +82,7 @@ pub use raw::DEFAULT_MAX_RAW_ROWS;
 pub use stats::{MAX_STAT_BINS, MAX_STAT_CELLS};
 pub use types::{
     Bin, BinValue, BinnedStats, Catalog, DecimatedRange, GroupCatalogEntry, RawGap, RawRange,
-    RawRow, StatBin, TagAggregate, TagCatalogEntry, TagStat,
+    RawRow, StatBin, TagAggregate, TagCatalogEntry, TagStat, UnitSpan,
 };
 
 use std::path::{Path, PathBuf};
@@ -184,7 +184,10 @@ impl TsQuery {
     ///
     /// Any `from_ms <= to_ms` is accepted, up to `i64::MIN..=i64::MAX`. The
     /// returned range is always the requested one, the aligned bins start at
-    /// `from_ms` and the last one contains `to_ms`. The binned result has at
+    /// `from_ms` (without the archive) and the last one contains `to_ms`.
+    /// [`DecimatedRange::unit_spans`] gives each tag's stored units by time on
+    /// either path; a bin where one tag has two units is a gap for that tag,
+    /// never an error (#1306 読み出し ③c-2a). The binned result has at
     /// most `target_bins` bins, with one exception: when `target_bins <= 2`
     /// and the range is so wide that `ceil(width / target_bins)` does not fit
     /// `DecimatedRange::bin_ms` (`i64`), `bin_ms` is held at `i64::MAX` and
@@ -194,8 +197,10 @@ impl TsQuery {
     /// tier with the same grid and passthrough, the bin width rounded up to a
     /// multiple of 1 minute (or 1 hour) once it is at least that wide, so long
     /// ranges come from the 1-minute / 1-hour aggregates
-    /// ([`mod@archive_decimate`]); one tag with different units in one bin is
-    /// [`TsQueryError::MixedUnit`]; a source that cannot be read is
+    /// ([`mod@archive_decimate`]) - and, once the width is at least 1 minute,
+    /// the grid starts at `from_ms` floored to that grid (the first bin may
+    /// start before `from_ms`; at most one wider grid step keeps the count at
+    /// `target_bins`); a source that cannot be read is
     /// [`DecimatedRange::gaps`] (or [`TsQueryError::Archive`] when it would
     /// hide an older value), and too many values in one Parquet read or one
     /// merge of overlapping sources is [`TsQueryError::TooManyValues`].

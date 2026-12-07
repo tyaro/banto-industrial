@@ -264,7 +264,10 @@ describe('createHistoryFetch', () => {
 						points: [
 							{ tMs: 1500, min: 2, max: 3 },
 							{ tMs: 1000, min: 1, max: 1 }
-						]
+						],
+						unreadable: false,
+						gaps: [],
+						unitSpans: []
 					}
 				],
 				unknownTagIds: [9]

@@ -90,8 +90,8 @@
 //!
 //! - **幅を格子に丸める**: この経路だけ、上の `bin_ms`（`raw_bin_ms` と周期の下げ止め）が 1 時間
 //!   以上なら 1 時間の倍数へ、1 分以上なら 1 分の倍数へ**切り上げる**（区間の数は `target_bins`
-//!   以下のまま。置き場の無い [`crate::decimate`] の経路は変えない）。区間の頭は今どおり
-//!   `from_ms + i * bin_ms`（契約は変えない）。素通しの判定も今どおり（丸めた幅が周期と同じとき
+//!   以下のまま。置き場の無い [`crate::decimate`] の経路は変えない）。区間の頭は
+//!   `origin + i * bin_ms`（`origin` は下の「任意の開始時刻」で `from_ms` を格子へ切り下げた時刻）。素通しの判定も今どおり（丸めた幅が周期と同じとき
 //!   だけ）。
 //! - **使う条件**: 時刻の範囲がほかの元と交わらない（1 つずつ寄せる）Archive の元で、`bin_ms` が
 //!   1 時間の倍数かつ `from_ms` が 1 時間の格子（UTC の epoch から）にそろえば 1 時間の集計、
@@ -123,10 +123,26 @@
 //! 確かめて合わせる（`Grid::merge`）。重なる元を突き合わせた行は、その行を出した元の単位で
 //! 確かめる。素通しの区間は生の行 1 つなので比べるものが無い。
 //!
-//! 間引き（[`Fold::Envelope`]）は今どおり区間の中だけで比べる。統計（[`Fold::MinMax`]・
+//! 間引き（[`Fold::Envelope`]）は区間の中だけで比べ、**断らない**（#1306 読み出し ③c-2a、
+//! 2026-12-07 オーナー決定）: 1 つの区間の中で同じタグの単位が違えば、そのタグのその区間を
+//! 値なし（[`BinValue::Gap`]）にする（違う単位の値を 1 つの min/max にしない。画面ではそこで
+//! 線が切れる）。区間ごとの単位から、タグごとの単位の区間（[`DecimatedRange::unit_spans`]、点の
+//! 時刻で両端を含む）を返す。素通しは行を出した元の単位から作る。統計（[`Fold::MinMax`]・
 //! [`Fold::Sums`]）は同じ比べ方を範囲全体で行い（区間が違っても 2 つの単位は
 //! [`TsQueryError::MixedUnit`]）、列ごとの単位を返す（`crate::units`、#1306 読み出し ③b-3 の
-//! オーナーのレビュー）。範囲全体で間引きを断るかは ③c でオーナーと決める。
+//! オーナーのレビュー。変えない）。
+//!
+//! ## 任意の開始時刻（読み出し ③c-2a、2026-12-07 オーナー決定）
+//!
+//! 集計は `from_ms` が格子にそろうときだけ使える（`agg_kind`）ので、トレンドの任意の開始時刻
+//! では生の値に戻ってしまう（PR #1452 のオーナーの確認待ちだった点）。そこで間引きのこの経路
+//! だけ、区間の幅（`raw_bin_ms` を上の格子に切り上げた幅）が 1 時間以上なら `from_ms` を 1 時間の
+//! 格子（UTC の epoch から）へ、1 分以上なら 1 分の格子へ**切り下げ**、区間の格子と読む範囲を
+//! そこから始める（最初の区間は `from_ms` より前から始まりうる。返す `DecimatedRange::from_ms`
+//! は要求のまま）。切り下げた分で区間が `target_bins` を 1 つ超えるときは、幅を格子の 1 単位
+//! だけ広げる（`fit_width`）。素通しは要求の `[from_ms, to_ms]` の行だけ。周期の下げ止めで
+//! 幅が広がり 1 時間の倍数になっても始まりが 1 分にしかそろわないときは 1 分の集計を使う。
+//! 置き場の無い [`crate::decimate`] の経路と、統計（`read_binned_stats`）は変えない。
 //!
 //! ## 間隔で揃える統計も（読み出し ③b-3、2026-12-07）
 //!
@@ -149,7 +165,8 @@
 //! (and twice when the passthrough is tried and the range has too many rows
 //! for it). On the aggregate grid only the (much smaller) aggregate file is
 //! hashed, plus the raw file of a source with an edge bucket or a hidden
-//! bucket. The trend screen is not wired to this path yet (③c).
+//! bucket. The trend history API reads this path (③c-2a); the screen shows
+//! its gaps and units in ③c-2b.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -170,8 +187,8 @@ use crate::decimate::{
 };
 use crate::error::TsQueryError;
 use crate::plan::{plan_routed_file, FilePlan};
-use crate::types::{Bin, BinValue, DecimatedRange, RawGap};
-use crate::units::units_of;
+use crate::types::{Bin, BinValue, DecimatedRange, RawGap, UnitSpan};
+use crate::units::{units_of, BinUnits, SpanBuilder};
 
 /// Values (rows x requested tags) one Parquet read may visit while binning
 /// (module doc). No row is kept, so this bounds the work, not the memory.
@@ -267,19 +284,25 @@ async fn read_decimated_between(
     between: Option<Between<'_>>,
 ) -> Result<DecimatedRange, TsQueryError> {
     check_input(from_ms, to_ms, target_bins)?;
+    // 区間の格子の始まりを集計の格子へ切り下げ、読む範囲もそこから（モジュール冒頭の
+    // 「任意の開始時刻」）。幅は要求の範囲から決める。
+    let raw_bin_ms = raw_bin_ms(from_ms, to_ms, target_bins);
+    let origin_ms = floor_to_agg_grid(from_ms, round_to_agg_grid(raw_bin_ms));
     with_query(
         place,
         root,
         group_key,
         tag_keys,
-        (from_ms, to_ms),
+        (origin_ms, to_ms),
         budgets,
         async |query: &Query<'_>| {
             let pieces = query.collect_pieces().await?;
             if let Some(between) = between {
                 between.await;
             }
-            query.decimate(&pieces, target_bins).await
+            query
+                .decimate(&pieces, target_bins, raw_bin_ms, from_ms)
+                .await
         },
     )
     .await
@@ -313,7 +336,7 @@ pub(crate) async fn read_binned_stats(
         async |query: &Query<'_>| {
             let pieces = query.collect_pieces().await?;
             let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-            let (acc, units) = query
+            let (acc, units, _) = query
                 .bin_pieces(&pieces, bin_ms, starts.len(), fold)
                 .await?;
             Ok(BinnedAcc {
@@ -512,7 +535,17 @@ impl<'a> Query<'a> {
                 message: "周期が読み分けの後で変わりました".to_string(),
             })
         } else {
-            match accumulate_plan(&plan, window.origin_ms, span, bin_ms, &mut acc).await {
+            // 区間ごとの単位は件数の増えた区間で確かめる（`Grid::put_window`）。
+            match accumulate_plan(
+                &plan,
+                window.origin_ms,
+                span,
+                bin_ms,
+                &mut acc,
+                &mut |_, _| {},
+            )
+            .await
+            {
                 Ok(_) => self.check_tstore_gaps(piece.order, span, &plan).await,
                 Err(err) => Err(err),
             }
@@ -643,33 +676,43 @@ impl<'a> Query<'a> {
         }))
     }
 
-    /// `decimate_plans` over the pieces (module doc).
+    /// `decimate_plans` over the pieces (module doc). `self.from_ms` is the
+    /// grid's origin (the caller's `asked_from_ms` floored to the aggregate
+    /// grid, module doc "任意の開始時刻"); `raw_bin_ms` is from the asked range.
     async fn decimate(
         &self,
         pieces: &[Piece<'a>],
         target_bins: usize,
+        raw_bin_ms: i64,
+        asked_from_ms: i64,
     ) -> Result<DecimatedRange, TsQueryError> {
         let (from_ms, to_ms) = (self.from_ms, self.to_ms);
-        let raw_bin_ms = raw_bin_ms(from_ms, to_ms, target_bins);
         let tag_count = self.tag_keys.len();
-        let result = |bins: Vec<Bin>, bin_ms: i64| DecimatedRange {
+        let result = |bins: Vec<Bin>, bin_ms: i64, unit_spans: Vec<Vec<UnitSpan>>| DecimatedRange {
             tag_keys: self.tag_keys.to_vec(),
             bins,
             bin_ms,
-            from_ms,
+            from_ms: asked_from_ms,
             to_ms,
             gaps: raw_gaps(self.gaps),
+            unit_spans,
         };
+        let no_spans = || vec![Vec::new(); tag_count];
 
         let Some(period_ms_used) = pieces.iter().map(|p| p.period_ms).max() else {
-            let bin_ms = round_to_agg_grid(raw_bin_ms);
+            let bin_ms = fit_width(from_ms, to_ms, round_to_agg_grid(raw_bin_ms), target_bins);
             let bins = build_gap_bins(from_ms, to_ms, bin_ms, tag_count)?;
-            return Ok(result(bins, bin_ms));
+            return Ok(result(bins, bin_ms, no_spans()));
         };
         // 1 分・1 時間の集計の格子へ切り上げる（モジュール冒頭の「集計から寄せる」）。
         let bin_ms = round_to_agg_grid(raw_bin_ms.max(period_ms_used));
         if self.tag_keys.is_empty() {
-            return Ok(result(build_gap_bins(from_ms, to_ms, bin_ms, 0)?, bin_ms));
+            let bin_ms = fit_width(from_ms, to_ms, bin_ms, target_bins);
+            return Ok(result(
+                build_gap_bins(from_ms, to_ms, bin_ms, 0)?,
+                bin_ms,
+                Vec::new(),
+            ));
         }
 
         // Each source read only inside the span fixed when planning.
@@ -681,40 +724,49 @@ impl<'a> Query<'a> {
             let max_rows = target_bins
                 .saturating_mul(2)
                 .min(self.budgets.overlap / tag_count.max(1));
+            // 素通しは要求の範囲の生の行だけ（格子を切り下げても、その前の行は返さない）。
             match self
-                .merge(0..self.routes.len(), from_ms, to_ms, max_rows, &spans)
+                .merge(0..self.routes.len(), asked_from_ms, to_ms, max_rows, &spans)
                 .await
             {
                 Ok(merged) => {
                     check_gaps(self.gaps, &merged)?;
-                    let has_columns =
-                        |order: usize| pieces.iter().any(|p| p.order == order && p.has_columns);
-                    let bins = merged
-                        .into_iter()
-                        .filter(|(_, (order, _))| has_columns(*order))
-                        .map(|(ptime_ms, (_, values))| Bin {
-                            ptime_ms,
-                            tags: values
-                                .into_iter()
-                                .map(|value| match value {
-                                    Some(v) => BinValue::Range { min: v, max: v },
-                                    None => BinValue::Gap,
-                                })
-                                .collect(),
-                        })
-                        .collect();
-                    return Ok(result(bins, bin_ms));
+                    let piece_of = |order: usize| pieces.iter().find(|p| p.order == order);
+                    let mut unit_spans = SpanBuilder::new(tag_count);
+                    let mut bins = Vec::new();
+                    for (ptime_ms, (order, values)) in merged {
+                        let Some(piece) = piece_of(order).filter(|p| p.has_columns) else {
+                            continue;
+                        };
+                        let mut tags = Vec::with_capacity(tag_count);
+                        for (tag, value) in values.into_iter().enumerate() {
+                            match value {
+                                Some(v) => {
+                                    // 行は後から書かれた元のまるごと: その元の単位。
+                                    let unit = piece.units.get(tag).cloned().flatten();
+                                    unit_spans.push(tag, ptime_ms, &unit);
+                                    tags.push(BinValue::Range { min: v, max: v });
+                                }
+                                None => tags.push(BinValue::Gap),
+                            }
+                        }
+                        bins.push(Bin { ptime_ms, tags });
+                    }
+                    return Ok(result(bins, bin_ms, unit_spans.finish()));
                 }
                 Err(TsQueryError::TooManyRows { .. }) => {}
                 Err(err) => return Err(err),
             }
         }
 
+        let bin_ms = fit_width(from_ms, to_ms, bin_ms, target_bins);
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-        let (acc, _) = self
+        let (mut acc, _, units) = self
             .bin_pieces(pieces, bin_ms, starts.len(), Fold::Envelope)
             .await?;
-        Ok(result(envelope_bins(starts, acc), bin_ms))
+        // 単位の混ざった区間・タグは値なし（`DecimatedRange::unit_spans`）。
+        let unit_spans = units.finish(&starts, &mut acc);
+        Ok(result(envelope_bins(starts, acc), bin_ms, unit_spans))
     }
 
     /// 元ごとの、計画の時点で固定した範囲（`routes` の順）。
@@ -737,7 +789,7 @@ impl<'a> Query<'a> {
         bin_ms: i64,
         num_bins: usize,
         fold: Fold,
-    ) -> Result<(Vec<Vec<SumAccumulator>>, Vec<Option<String>>), TsQueryError> {
+    ) -> Result<(Vec<Vec<SumAccumulator>>, Vec<Option<String>>, BinUnits), TsQueryError> {
         let from_ms = self.from_ms;
         let tag_count = self.tag_keys.len();
         let spans = self.spans(pieces);
@@ -1111,6 +1163,40 @@ fn round_to_agg_grid(bin_ms: i64) -> i64 {
     }
 }
 
+/// 区間の格子の始まり: 幅 `bin_ms`（[`round_to_agg_grid`] の後）が 1 時間以上なら `from_ms` を
+/// 1 時間の格子（UTC の epoch から）へ、1 分以上なら 1 分の格子へ切り下げる（それより狭い幅、
+/// 切り下げると `i64` に収まらないときは `from_ms` のまま）。モジュール冒頭の「任意の開始時刻」。
+fn floor_to_agg_grid(from_ms: i64, bin_ms: i64) -> i64 {
+    let unit = if bin_ms >= HOUR_MS {
+        HOUR_MS
+    } else if bin_ms >= MINUTE_MS {
+        MINUTE_MS
+    } else {
+        return from_ms;
+    };
+    from_ms
+        .checked_sub(from_ms.rem_euclid(unit))
+        .unwrap_or(from_ms)
+}
+
+/// 切り下げた始まり `origin_ms` からの区間の数が `target_bins` を超えるなら（切り下げた分だけ
+/// 1 つ増えうる）、幅を格子の 1 単位だけ広げる（格子にそろったまま、数は `target_bins` 以下に
+/// 戻る）。切り下げていなければ幅はそのまま。
+fn fit_width(origin_ms: i64, to_ms: i64, bin_ms: i64, target_bins: usize) -> i64 {
+    let count = (i128::from(to_ms) - i128::from(origin_ms)) / i128::from(bin_ms) + 1;
+    if count <= target_bins as i128 {
+        return bin_ms;
+    }
+    let unit = if bin_ms >= HOUR_MS && bin_ms % HOUR_MS == 0 {
+        HOUR_MS
+    } else if bin_ms >= MINUTE_MS && bin_ms % MINUTE_MS == 0 {
+        MINUTE_MS
+    } else {
+        return bin_ms;
+    };
+    bin_ms.checked_add(unit).unwrap_or(bin_ms)
+}
+
 /// 区間が集計の格子にそろうなら、使う集計の種類と幅（1 時間を先に）。
 fn agg_kind(from_ms: i64, bin_ms: i64) -> Option<(ArtifactKind, i64)> {
     [
@@ -1253,9 +1339,8 @@ impl BinWindow {
 struct Grid {
     acc: Vec<Vec<SumAccumulator>>,
     /// 区間ごとの確かめ（間引き）では `acc` と同じ形。範囲全体の確かめ（統計）では区間 1 つ分
-    /// （`[tag]` だけ）。0 = まだ値が無い、`k` = `unit_names[k - 1]`。
-    units: Vec<Vec<u32>>,
-    unit_names: Vec<Option<String>>,
+    /// （`[0][tag]` だけ）。
+    units: BinUnits,
     range_wide: bool,
 }
 
@@ -1263,31 +1348,26 @@ impl Grid {
     fn new(num_bins: usize, tag_count: usize, range_wide: bool) -> Self {
         Self {
             acc: vec![vec![None; tag_count]; num_bins],
-            units: vec![vec![0; tag_count]; if range_wide { 1 } else { num_bins }],
-            unit_names: Vec::new(),
+            units: BinUnits::new(if range_wide { 1 } else { num_bins }, tag_count),
             range_wide,
         }
     }
 
     /// 寄せた値と、タグごとの単位（範囲全体で確かめたときだけ意味を持つ。値の無いタグは
-    /// `None`）。
-    fn finish(self) -> (Vec<Vec<SumAccumulator>>, Vec<Option<String>>) {
+    /// `None`）と、区間ごとの単位（間引きの単位の区間を作る。[`BinUnits::finish`]）。
+    fn finish(self) -> (Vec<Vec<SumAccumulator>>, Vec<Option<String>>, BinUnits) {
         let units = if self.range_wide {
-            self.units[0]
-                .iter()
-                .map(|&id| match id {
-                    0 => None,
-                    id => self.unit_names[id as usize - 1].clone(),
-                })
-                .collect()
+            self.units.units_of_bin(0)
         } else {
             vec![None; self.acc.first().map_or(0, Vec::len)]
         };
-        (self.acc, units)
+        (self.acc, units, self.units)
     }
 
-    /// 区間 `bin` のタグ `tag` に単位 `unit` の値を寄せてよいか（先に寄せた値と同じ単位か。
-    /// 範囲全体で確かめるなら、区間によらず先に寄せた値と比べる）。比べ方は `crate::units` と同じ。
+    /// 区間 `bin` のタグ `tag` に単位 `unit` の値を寄せる前の確かめ（先に寄せた値と同じ単位か）。
+    /// 範囲全体で確かめるなら、区間によらず先に寄せた値と比べ、違えば
+    /// [`TsQueryError::MixedUnit`]。間引き（区間ごと）は断らず、その区間・タグを「混ざった」に
+    /// する（値は最後に `None`。#1306 読み出し ③c-2a）。比べ方は `crate::units` と同じ。
     fn check_unit(
         &mut self,
         bin: usize,
@@ -1296,24 +1376,13 @@ impl Grid {
         tag_keys: &[String],
     ) -> Result<(), TsQueryError> {
         let bin = if self.range_wide { 0 } else { bin };
-        let unit = unit.cloned().flatten();
-        let id = match self.unit_names.iter().position(|u| *u == unit) {
-            Some(i) => i as u32 + 1,
-            None => {
-                self.unit_names.push(unit.clone());
-                self.unit_names.len() as u32
-            }
-        };
-        let have = &mut self.units[bin][tag];
-        if *have == 0 {
-            *have = id;
-        } else if *have != id {
-            return Err(TsQueryError::MixedUnit {
+        match self.units.observe(bin, tag, unit) {
+            Some(units) if self.range_wide => Err(TsQueryError::MixedUnit {
                 tag_key: tag_keys[tag].clone(),
-                units: vec![self.unit_names[*have as usize - 1].clone(), unit],
-            });
+                units: units.into(),
+            }),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// 1 つの元の下書き: `window` の区間の、それまでに寄せた値の写し。元の値はこれに足す
@@ -1503,8 +1572,10 @@ mod tests {
     }
 
     /// Day 1 from Parquet (5 rows x 1 tag = 5 values visited): a stream budget
-    /// of 5 reads it, 4 is [`TsQueryError::TooManyValues`]. The range starts
-    /// 1 ms before the hour so the bins are off the aggregate grid (raw values).
+    /// of 5 reads it, 4 is [`TsQueryError::TooManyValues`]. A range starting
+    /// 1 ms before the hour with bins under 1 minute is off the aggregate grid
+    /// (raw values); with 1-hour-wide bins its start is floored to the hour
+    /// (#1306 読み出し ③c-2a), so the aggregate is read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parquet_read_over_the_stream_budget_is_an_error() {
         let dir = TempDir::new("archive-decimate-stream-budget");
@@ -1531,7 +1602,10 @@ mod tests {
             "{err}"
         );
 
-        let ok = read(dir.path(), from_ms, to_ms, budgets(5)).await.unwrap();
+        // 格子にそろわない始めも、幅が 1 時間以上なら始まりを 1 時間に切り下げて集計を読む。
+        let ok = read(dir.path(), from_ms, to_ms, budgets(1)).await.unwrap();
+        assert_eq!(ok.bins[0].ptime_ms, DAY1_START_MS - HOUR_MS);
+        assert_eq!(ok.from_ms, from_ms, "要求の始まりを返す");
         assert_eq!(
             ok.bins[0].tags,
             vec![BinValue::Range {
@@ -1539,7 +1613,16 @@ mod tests {
                 max: 104.0
             }]
         );
-        let err = read(dir.path(), from_ms, to_ms, budgets(4))
+
+        // 1 分より狭い区間は格子に乗らない: 1 日目の 5 行を生の値から読む。
+        let raw_to = DAY1_START_MS + 4_000;
+        let ok = read(dir.path(), from_ms, raw_to, budgets(5)).await.unwrap();
+        assert_eq!(ok.bins[0].ptime_ms, from_ms);
+        assert_eq!(
+            ok.bins[0].tags,
+            vec![BinValue::Range { min: 0.0, max: 4.0 }]
+        );
+        let err = read(dir.path(), from_ms, raw_to, budgets(4))
             .await
             .unwrap_err();
         assert!(

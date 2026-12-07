@@ -12,7 +12,7 @@ mod common;
 use std::path::Path;
 
 use banto_tarchive::{ArtifactKind, Manifest, PathDir};
-use banto_tsquery::{BinValue, DecimatedRange, TsQuery, TsQueryError};
+use banto_tsquery::{BinValue, DecimatedRange, TsQuery, TsQueryError, UnitSpan};
 use common::archive::*;
 use common::*;
 
@@ -67,7 +67,7 @@ fn cases() -> Vec<(i64, i64, usize, i64, &'static str)> {
             S + DAY_MS + HOUR_MS,
             7,
             4 * HOUR_MS,
-            "格子にそろわない始め（生の値の経路）",
+            "格子にそろわない始め（区間の始まりを 1 時間に切り下げる）",
         ),
     ]
 }
@@ -120,12 +120,20 @@ async fn long_ranges_from_the_aggregates_match_the_raw_values() {
     for (range, (from_ms, to_ms, target_bins, bin_ms, label)) in baseline.iter().zip(cases()) {
         assert_eq!(range.bin_ms, bin_ms, "{label}");
         assert!(range.bins.len() <= target_bins, "{label}");
+        assert_eq!(range.from_ms, from_ms, "{label}: 要求の始まりを返す");
         let times: Vec<i64> = range.bins.iter().map(|b| b.ptime_ms).collect();
+        // 区間の頭は from_ms を集計の格子へ切り下げたところから（#1306 読み出し ③c-2a）。
+        let grid = if bin_ms >= HOUR_MS {
+            HOUR_MS
+        } else {
+            MINUTE_MS
+        };
+        let origin = from_ms - from_ms.rem_euclid(grid);
         let want: Vec<i64> = (0..)
-            .map(|i| from_ms + i * bin_ms)
+            .map(|i| origin + i * bin_ms)
             .take_while(|t| *t <= to_ms)
             .collect();
-        assert_eq!(times, want, "{label}: 区間の頭は from_ms から");
+        assert_eq!(times, want, "{label}: 区間の頭は格子にそろう");
         assert!(
             range
                 .bins
@@ -185,6 +193,15 @@ async fn long_ranges_from_the_aggregates_match_the_raw_values() {
         .await
         .unwrap();
     assert_eq!(whole, baseline[0], "生の値を読まない");
+    // 格子にそろわない始め（S + 1.234 秒）も、始まりを 1 時間へ切り下げるので 1 日目は集計だけ
+    // から読む（#1306 読み出し ③c-2a）。
+    let (from_ms, to_ms, target_bins, _, label) = cases()[5];
+    let off_grid = query
+        .read_decimated("g1", &keys, from_ms, to_ms, target_bins)
+        .await
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+    assert_eq!(off_grid, baseline[5], "{label}: 生の値を読まない");
+    assert_eq!(off_grid.bins[0].ptime_ms, S, "{label}");
     let edge = query
         .read_decimated("g1", &keys, S, S + 2 * HOUR_MS + 30 * MINUTE_MS, 2)
         .await
@@ -215,11 +232,12 @@ async fn long_ranges_from_the_aggregates_match_the_raw_values() {
     assert_eq!(day1_only.bin_ms, 3 * HOUR_MS);
 }
 
-/// Day 1's t1 in MPa, day 2's in kPa: one bin over both days is
-/// [`TsQueryError::MixedUnit`] (from SQLite, from the aggregates and from the
-/// raw values); a bin per day is not.
+/// Day 1's t1 in MPa, day 2's in kPa: one bin over both days is no error but
+/// t1's value there is a gap (#1306 読み出し ③c-2a: never one min/max of two
+/// units), from SQLite, from the aggregates and from the raw values; a bin per
+/// day keeps both values and gives two unit spans.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mixed_units_in_one_bin_are_refused() {
+async fn mixed_units_in_one_bin_are_a_gap_and_split_the_unit_spans() {
     let dir = TempDir::new("archive-agg-decimate-units");
     let clock = clock_at(S);
     for (day, unit) in [(0, "MPa"), (1, "kPa")] {
@@ -251,24 +269,35 @@ async fn mixed_units_in_one_bin_are_refused() {
         let keys = keys.clone();
         async move {
             let query = with_archive(&dir);
-            // 1 hour-aligned bin over both days (aggregates), and one starting
-            // off the grid (raw values).
-            for from_ms in [S, S + 1_234] {
-                let err = query
-                    .read_decimated("g1", &keys, from_ms, S + DAY_MS + HOUR_MS - 1, 1)
+            // 1 hour-aligned bin over both days (aggregates), one ending inside
+            // an hour (day 2's edge bucket from the raw values) and one starting
+            // off the grid (floored to the hour).
+            for (from_ms, to_ms) in [
+                (S, S + DAY_MS + HOUR_MS - 1),
+                (S, S + DAY_MS + 20 * 60_000 + 30_000),
+                (S + 1_234, S + DAY_MS + HOUR_MS - 1),
+            ] {
+                let range = query
+                    .read_decimated("g1", &keys, from_ms, to_ms, 1)
                     .await
-                    .unwrap_err();
-                match err {
-                    TsQueryError::MixedUnit { tag_key, units } => {
-                        assert_eq!(tag_key, "t1", "{label}");
-                        assert_eq!(
-                            units,
-                            vec![Some("MPa".to_string()), Some("kPa".to_string())],
-                            "{label}"
-                        );
-                    }
-                    other => panic!("{label}: {other}"),
-                }
+                    .unwrap_or_else(|err| panic!("{label}: {err}"));
+                assert_eq!(range.bins.len(), 1, "{label}");
+                assert_eq!(range.bins[0].tags[1], BinValue::Gap, "{label}: t1");
+                assert_eq!(
+                    range.bins[0].tags[0],
+                    BinValue::Range { min: 1.0, max: 1.0 },
+                    "{label}: t2"
+                );
+                assert!(range.unit_spans[1].is_empty(), "{label}");
+                assert_eq!(
+                    range.unit_spans[0],
+                    vec![UnitSpan {
+                        from_ms: S,
+                        to_ms: S,
+                        unit: None
+                    }],
+                    "{label}"
+                );
             }
             // A bin per day: no error; t2 (no unit on both days) never was one.
             let split = query
@@ -284,6 +313,24 @@ async fn mixed_units_in_one_bin_are_refused() {
                 },
                 "{label}"
             );
+            // 単位が日の境で変わる: t1 は 2 つの区間、t2 は単位なしの 1 つ。
+            assert_eq!(
+                split.unit_spans[1],
+                vec![
+                    UnitSpan {
+                        from_ms: S,
+                        to_ms: S,
+                        unit: Some("MPa".to_string())
+                    },
+                    UnitSpan {
+                        from_ms: S + DAY_MS,
+                        to_ms: S + DAY_MS,
+                        unit: Some("kPa".to_string())
+                    },
+                ],
+                "{label}"
+            );
+            assert_eq!(split.unit_spans[0].len(), 1, "{label}");
             let t2_only = query
                 .read_decimated("g1", &tag_keys(&["t2"]), S, S + DAY_MS + HOUR_MS - 1, 1)
                 .await
@@ -297,6 +344,51 @@ async fn mixed_units_in_one_bin_are_refused() {
     };
 
     check("tstore だけ").await;
+
+    // 置き場の無い読みも単位の区間を返し、1 つの区間の中の違う単位は値なし（断らない）。
+    let plain = TsQuery::new(dir.path());
+    let one = plain
+        .read_decimated("g1", &keys, S + 1_234, S + DAY_MS + HOUR_MS - 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        one.bins[0].ptime_ms,
+        S + 1_234,
+        "置き場の無い読みは切り下げない"
+    );
+    assert_eq!(one.bins[0].tags[1], BinValue::Gap);
+    assert!(one.unit_spans[1].is_empty());
+    let split = plain
+        .read_decimated("g1", &keys, S, S + 2 * DAY_MS - 1, 2)
+        .await
+        .unwrap();
+    let units: Vec<Option<String>> = split.unit_spans[1].iter().map(|s| s.unit.clone()).collect();
+    assert_eq!(
+        units,
+        vec![Some("MPa".to_string()), Some("kPa".to_string())]
+    );
+    // 素通し（1 区間 1 行）: 点の時刻で区間を作る。
+    for (label, query) in [
+        ("置き場なし", plain),
+        ("置き場あり", with_archive(dir.path())),
+    ] {
+        let passthrough = query
+            .read_decimated("g1", &keys, S, S + 5 * 60_000, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(passthrough.bin_ms, 10_000, "{label}");
+        assert_eq!(passthrough.bins.len(), 6, "{label}: 素通し");
+        assert_eq!(
+            passthrough.unit_spans[1],
+            vec![UnitSpan {
+                from_ms: S,
+                to_ms: S + 5 * 60_000,
+                unit: Some("MPa".to_string())
+            }],
+            "{label}"
+        );
+    }
+
     for name in &names {
         export(dir.path(), name, 1).await;
         remove_tstore_file(dir.path(), name);

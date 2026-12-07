@@ -657,9 +657,9 @@ mod store_generation_tests;
 // `collect_history`）。操作キューを通らない読み出しで、本体は子モジュール。
 mod history;
 pub use history::{
-    parse_tag_ids, validate_history_request, CollectHistory, HistoryPoint, HistoryRequest,
-    HistorySeries, HISTORY_MAX_BINS, HISTORY_MAX_POINTS, HISTORY_MAX_TAGS, HISTORY_MAX_WINDOW_MS,
-    HISTORY_READ_TIMEOUT,
+    parse_tag_ids, validate_history_request, CollectHistory, HistoryGap, HistoryPoint,
+    HistoryRequest, HistorySeries, HistoryUnitSpan, HISTORY_MAX_BINS, HISTORY_MAX_POINTS,
+    HISTORY_MAX_TAGS, HISTORY_MAX_WINDOW_MS, HISTORY_READ_TIMEOUT,
 };
 
 // #1207 R3: 期間指定 CSV 出力のための読み出し（`GET /api/collect/export` /

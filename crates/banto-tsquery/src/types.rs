@@ -102,6 +102,26 @@ pub struct DecimatedRange {
     /// 隠さなかった欠測（[`RawRange::gaps`] と同じ約束）。その時刻の区間は行が無いので
     /// [`BinValue::Gap`] のまま。置き場を渡さない読みでは常に空。
     pub gaps: Vec<RawGap>,
+    /// `tag_keys` の順に、値を出した元の**保存時の単位**の区間の並び（時刻の昇順。#1306
+    /// 読み出し ③c-2a、2026-12-07 オーナー決定）。区間は点の時刻（[`Bin::ptime_ms`]）で
+    /// 表し、両端を含む: その区間に時刻のある値の点は、その単位で保存された値から作った。
+    /// 単位が 1 つなら区間も 1 つ、値の無いタグは空。間引きは範囲の中で単位が変わっても
+    /// 断らない（[`crate::TsQuery::read_range`]・`read_binned_stats` の範囲全体の
+    /// [`crate::TsQueryError::MixedUnit`] とは違う）: 1 つの区間（bin）の中で同じタグの単位が
+    /// 違えば、そのタグのその区間を [`BinValue::Gap`] にする（違う単位の値を 1 つの
+    /// `min`・`max` にしない）。置き場を渡さない読みでも埋める。
+    pub unit_spans: Vec<Vec<UnitSpan>>,
+}
+
+/// 単位の区間（[`DecimatedRange::unit_spans`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitSpan {
+    /// 区間の最初の点の時刻（含む）。
+    pub from_ms: i64,
+    /// 区間の最後の点の時刻（含む）。
+    pub to_ms: i64,
+    /// 保存時の単位（単位なしは `None`）。
+    pub unit: Option<String>,
 }
 
 /// One tag's summary within [`crate::TsQuery::aggregate`]'s result.
