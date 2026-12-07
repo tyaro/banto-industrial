@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { ProviderError } from '@banto/admin-core';
+import { boundaryValuesFrom, hybridData } from '@banto-industrial/trend';
 import {
 	HISTORY_MAX_BINS,
 	HISTORY_MAX_POINTS,
@@ -497,6 +498,73 @@ describe('2 段目の読み（#1306 読み出し ③c-2b）', () => {
 		expect(archiveNotes(extra, () => '圧力')).toEqual([
 			'圧力: 記録の無い期間があります（12/01 00:00〜12/01 23:59）。締めた日のファイルが読めない期間です。'
 		]);
+	});
+
+	it('境目の読み直し: 欠測の掛かる区間は有効な区間で置き換えず、欠測をまたいで線をつながない', async () => {
+		const MIN = 60_000;
+		const t0 = 1_800_000_000_000;
+		const gaps = [{ fromMs: t0 + MIN, toMs: t0 + 2 * MIN }];
+		const points = [
+			{ tMs: t0, min: 1, max: 1 },
+			{ tMs: t0 + 5 * MIN, min: 5, max: 5 }
+		];
+		const series = (pts: typeof points, g: typeof gaps) => ({
+			tagId: 4,
+			simulation: false,
+			binMs: MIN,
+			points: pts,
+			unreadable: false,
+			gaps: g,
+			unitSpans: []
+		});
+		const read = async (params: { fromMs: number }) => ({
+			state: 'ready' as const,
+			data: {
+				fromMs: params.fromMs,
+				toMs: t0 + 10 * MIN,
+				// 区間 [00:01, 00:03) の読み直し: 欠測は一部しか掛からず、有効な包絡が返る。
+				series: [
+					params.fromMs === t0
+						? series(points, gaps)
+						: series([{ tMs: t0 + MIN, min: 3, max: 3 }], gaps)
+				],
+				unknownTagIds: []
+			}
+		});
+		const id = trendPenId(0, 4);
+		const signal = new AbortController().signal;
+		const history = await createHistoryFetch(
+			read,
+			new WeakMap()
+		)({
+			range: { startMs: t0, endMs: t0 + 10 * MIN },
+			penIds: [id],
+			bins: 10,
+			signal
+		});
+		// 履歴の区切り（00:01 の null）が、生の値の始まり 00:03 をまたぐ区間になる。
+		const req = { range: { startMs: t0 + MIN, endMs: t0 + 3 * MIN }, penIds: [id] };
+		const call = (dropGappedSeries: boolean) =>
+			createHistoryFetch(read, new WeakMap(), () => undefined, { dropGappedSeries })({
+				...req,
+				bins: 2,
+				signal
+			});
+		const kept = boundaryValuesFrom(req, await call(false));
+		expect(Object.values(kept)[0]).toMatchObject({ min: 3, max: 3 });
+		const dropped = boundaryValuesFrom(req, await call(true));
+		expect(Object.values(dropped)[0]).toEqual({ tMs: t0 + MIN, min: null, max: null });
+		expect(history[id]?.bins.some((b) => b.min === null && b.tMs === t0 + MIN)).toBe(true);
+		// hybridData で、区切りが null のまま 00:03 からの生の値とつながらない。
+		const data = hybridData({
+			history: { range: { startMs: t0, endMs: t0 + 10 * MIN }, series: history },
+			live: { [id]: { liveFrom: t0 + 3 * MIN, samples: [{ tMs: t0 + 3 * MIN, value: 9 }] } },
+			penIds: [id],
+			boundary: dropped,
+			binMs: MIN
+		} as never);
+		const at = (ms: number) => data?.series[id]?.bins.find((b) => b.tMs === ms);
+		expect(at(t0 + MIN)).toEqual({ tMs: t0 + MIN, min: null, max: null });
 	});
 
 	it('createHistoryFetch: 同じ区間に単位が混ざった点も値を残し、今と違う単位を注記する', async () => {

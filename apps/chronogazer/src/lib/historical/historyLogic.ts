@@ -350,6 +350,8 @@ export function shapeHistorySeries(
  * - 点は [`shapeHistorySeries`] で、読めない系列を描かず、欠測で線を切る形にする（#1306 読み出し
  *   ③c-2b）。保存時の単位が今の単位（`unitOf(tagId)`、`undefined` = 判らない・比べない）と違う
  *   期間は値をそのまま描き、`extras.unitMismatches` で注記の元だけ返す。
+ * - `options.dropGappedSeries`: 要求の範囲に `gaps` が掛かる系列は点を返さない（境目の読み直し用。
+ *   読み直しの値で欠測の区切りを置き換えて線がつながるのを防ぐ）。
  * - `Readout` が `ready` でなければ `HistoryUnavailableError` を投げる（空に潰さない）。
  * - `unknownTagIds` などは返すオブジェクトを鍵にして `extras` に置く（ローダーの `onResult` は
  *   このオブジェクトそのものを `data.series` で渡すので、画面はそこから引ける）。
@@ -357,7 +359,8 @@ export function shapeHistorySeries(
 export function createHistoryFetch(
 	read: (params: CollectHistoryParams, signal: AbortSignal) => Promise<Readout<CollectHistory>>,
 	extras: WeakMap<object, HistoryExtras>,
-	unitOf: (tagId: number) => string | null | undefined = () => undefined
+	unitOf: (tagId: number) => string | null | undefined = () => undefined,
+	options: { dropGappedSeries?: boolean } = {}
 ): TrendFetch {
 	return async ({ range, penIds, bins, signal }) => {
 		const tagOf = new Map<string, number>();
@@ -374,7 +377,13 @@ export function createHistoryFetch(
 		for (const s of readout.data.series) {
 			const expected = unitOf(s.tagId);
 			const shaped = shapeHistorySeries(s, expected);
-			byTag.set(s.tagId, { bins: shaped.bins, binMs: s.binMs });
+			// 境目の読み直し（`dropGappedSeries`）: 要求の範囲に欠測が掛かる系列は値を使わない。
+			// 1 区間だけの読みは欠測が一部しか掛からず有効な包絡を返し、置き換えた区切りの null が
+			// 欠測をまたいで線をつなげてしまう（PR #1457 の Codex の指摘）。欠測は両端を含む。
+			const gapped =
+				options.dropGappedSeries === true &&
+				s.gaps.some((g) => g.fromMs <= hr.toMs && hr.fromMs <= g.toMs);
+			byTag.set(s.tagId, { bins: gapped ? [] : shaped.bins, binMs: s.binMs });
 			if (shaped.storedUnits.length > 0) {
 				unitMismatches.push({
 					tagId: s.tagId,

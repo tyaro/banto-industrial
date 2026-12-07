@@ -409,7 +409,9 @@ export class TrendFeed {
 			}
 		});
 		this.#boundaryLoader = createBoundaryLoader({
-			fetch: skipTinyRanges(createHistoryFetch(this.#fetch, new WeakMap(), unitOf)),
+			fetch: skipTinyRanges(
+				createHistoryFetch(this.#fetch, new WeakMap(), unitOf, { dropGappedSeries: true })
+			),
 			debounceMs: this.#debounceMs,
 			onResult: (values) => {
 				if (!current()) return;
