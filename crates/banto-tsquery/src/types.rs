@@ -23,6 +23,23 @@ pub struct RawRange {
     /// this same length/order.
     pub tag_keys: Vec<String>,
     pub rows: Vec<RawRow>,
+    /// 2 段目（アーカイブ）の印が範囲内の記録を持つと示すのに、Parquet も
+    /// SQLite も読めない元の範囲（要求の範囲と交わるものだけ）。古い行を
+    /// 隠すときは [`crate::TsQueryError::Archive`] になるので、ここに入るのは
+    /// 「読めないが誤りにはならなかった」欠測。完全な出力を約束する呼び手は
+    /// 空でなければ断ること。「そもそも記録が無い」期間は空のまま。
+    pub gaps: Vec<RawGap>,
+}
+
+/// 読めなかった元の欠測（[`RawRange::gaps`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawGap {
+    /// 欠測が掛かりうる `ptime` の範囲の始まり（含む）。
+    pub start_ms: i64,
+    /// 同じく終わり（含まない。半開）。
+    pub end_ms: i64,
+    /// 元の名前（ログ用）。
+    pub source: String,
 }
 
 /// One tag's value within one [`Bin`]: either the envelope of every sample

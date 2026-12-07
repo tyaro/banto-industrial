@@ -429,6 +429,54 @@ async fn a_marker_missing_a_file_with_no_tstore_file_is_a_gap() {
         .all(|r| r.ptime_ms >= DAY1_START_MS + DAY_MS));
 }
 
+/// #1450 owner's review: a Missing source that hides no row is no error, but
+/// is reported in `RawRange::gaps` (a caller promising complete output
+/// refuses it). A range it cannot touch has no gaps; a period with no record
+/// at all has none either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_source_that_hides_nothing_is_returned_in_gaps() {
+    let dir = TempDir::new("archive-gap-report");
+    let names = write_two_days(dir.path()).await;
+    make_missing(dir.path(), &names[0]).await;
+    let query = with_archive(dir.path());
+
+    // 欠損日だけ・欠損日を含む範囲: Ok で gaps にその元の範囲。
+    let only = read_t1(&query, DAY1_START_MS, DAY1_START_MS + 4_000)
+        .await
+        .unwrap();
+    assert!(only.rows.is_empty());
+    assert_eq!(only.gaps.len(), 1, "{:?}", only.gaps);
+    assert_eq!(only.gaps[0].start_ms, DAY1_START_MS);
+    assert_eq!(only.gaps[0].end_ms, DAY1_START_MS + 4_000 + 1);
+    assert!(only.gaps[0]
+        .source
+        .contains(names[0].trim_end_matches(".sqlite3")));
+    let both = read_all(&query, &["t1"], None).await;
+    assert_eq!(both.rows.len(), 5);
+    assert_eq!(both.gaps.len(), 1, "{:?}", both.gaps);
+
+    // 欠損日と交わらない範囲は gaps が空。
+    let day2 = read_t1(
+        &query,
+        DAY1_START_MS + DAY_MS,
+        DAY1_START_MS + DAY_MS + 4_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(day2.rows.len(), 5);
+    assert!(day2.gaps.is_empty(), "{:?}", day2.gaps);
+
+    // 元から何も無い期間は Ok・行 0・gaps 空。
+    let none = read_t1(
+        &query,
+        DAY1_START_MS + 10 * DAY_MS,
+        DAY1_START_MS + 11 * DAY_MS,
+    )
+    .await
+    .unwrap();
+    assert!(none.rows.is_empty() && none.gaps.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_rows_counts_sqlite_and_parquet_rows_together() {
     let dir = TempDir::new("archive-max-rows");

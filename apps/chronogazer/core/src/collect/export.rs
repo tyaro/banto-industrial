@@ -44,6 +44,16 @@
 //! 合計は**グループごとの行数の和**で、時刻をマージした後の行数（和以下）より
 //! 保守的に数える（マージ後の数を知るには全部読む必要がある）。
 //!
+//! # 2 段目（#1306 読み出し ②）
+//!
+//! **`raw` だけ**が 2 段目（締めた日の Parquet、[`crate::archive`]）も読む
+//! （`TsQuery::with_archive(archive_root(..))`。デスクトップはパス、サービスは握ったフォルダ）。
+//! `interval`（SQL の集計）は今のまま SQLite だけを読む（2 段目からの集計の読み出しは
+//! 集計の読み出し ③ と一緒に。保持の削除は ⑤ まで無効なので締めた日の SQLite は残っている）。
+//! 2 段目の元が読めない・欠けている・印と合わないときは、空や `Unavailable` にせず
+//! **422（`toMs`、[`ARCHIVE_UNREADABLE_MESSAGE`]）**で区別する（欠けた CSV を完全なものと
+//! 取り違えさせない）。パスや理由はログだけ。
+//!
 //! # 長い読み出しの絞り
 //!
 //! 読む量は期間と行数に比例して重いので、幅に関わらず**常に**履歴の
@@ -75,6 +85,8 @@ use banto_tsquery::{TsQuery, TsQueryError};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
+use crate::archive::archive_root;
+
 use super::history::{
     field_error, run_long_read, tag_placements, LongReadStop, TagPlacement,
     HISTORY_LONG_READ_TIMEOUT, HISTORY_MAX_WINDOW_MS,
@@ -91,6 +103,11 @@ pub const EXPORT_MAX_ROWS: usize = 100_000;
 
 /// `interval` の区間の幅の下限（ミリ秒）。
 pub const EXPORT_MIN_INTERVAL_MS: i64 = 1000;
+
+/// 2 段目の元が読めない誤りの文言（`toMs` に付ける。#1306 読み出し ②）。空や
+/// `Unavailable` にすると「記録が無い」「一時的に読めない」と区別できず、欠けた CSV を
+/// 完全なものと取り違えるので、利用者が見分けられる 422 にする。
+const ARCHIVE_UNREADABLE_MESSAGE: &str = "この期間の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため出力できません。期間を変えるか、管理者に確認してください";
 
 /// 行数超過の誤りの文言（`toMs` に付ける）。
 const TOO_MANY_ROWS_MESSAGE: &str =
@@ -307,6 +324,16 @@ pub fn validate_export_request(
 enum ExportReadError {
     Registry(sqlx::Error),
     Store(TsQueryError),
+    /// 2 段目（締めた日の Parquet）の元が読めない・欠けている・印と合わない
+    /// （[`TsQueryError::Archive`]。パスや理由はログだけ。利用者には出力できないことを 422 で返す）。
+    Archive(TsQueryError),
+    /// 誤りにはならなかったが、2 段目の印が示す範囲の元が読めなかった
+    /// （[`banto_tsquery::RawRange::gaps`]。完全な出力を約束する `raw` は断る。
+    /// 「そもそも記録が無い」期間は欠測ではない）。グループと欠測をログに残す。
+    ArchiveGap {
+        group_key: String,
+        gaps: Vec<banto_tsquery::RawGap>,
+    },
     /// 行数が上限を超えた（利用者が直せる誤りなので 422 にする）。
     TooManyRows,
 }
@@ -316,6 +343,14 @@ impl std::fmt::Display for ExportReadError {
         match self {
             Self::Registry(err) => write!(f, "レジストリ: {err}"),
             Self::Store(err) => write!(f, "データファイル: {err}"),
+            Self::Archive(err) => write!(f, "2 段目: {err}"),
+            Self::ArchiveGap { group_key, gaps } => {
+                write!(f, "2 段目: {group_key} の読めない元")?;
+                for gap in gaps {
+                    write!(f, " {}[{}, {})", gap.source, gap.start_ms, gap.end_ms)?;
+                }
+                Ok(())
+            }
             Self::TooManyRows => write!(f, "行数が上限を超えました"),
         }
     }
@@ -333,11 +368,26 @@ fn too_many_rows_error() -> BantoError {
     }
 }
 
-/// 読み出しの失敗を `export` の結果に写す。`TooManyRows` だけが利用者の誤り
-/// （`Err`）で、あとはログに残して `Unavailable`。
+/// 2 段目の元が読めない誤りを利用者向けの検証エラー（`toMs`）にする。
+fn archive_unreadable_error() -> BantoError {
+    BantoError::Validation {
+        field_errors: vec![field_error("toMs", ARCHIVE_UNREADABLE_MESSAGE)],
+    }
+}
+
+/// 読み出しの失敗を `export` の結果に写す。`TooManyRows`（行数超過）と `Archive`（2 段目の
+/// 元が読めない）が利用者に見せる誤り（`Err`、422）で、あとはログに残して `Unavailable`。
 fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoError> {
     match err {
         ExportReadError::TooManyRows => Err(too_many_rows_error()),
+        ExportReadError::Archive(inner) => {
+            eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {inner}");
+            Err(archive_unreadable_error())
+        }
+        err @ ExportReadError::ArchiveGap { .. } => {
+            eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {err}");
+            Err(archive_unreadable_error())
+        }
         err => {
             eprintln!("banto: 出力の読み出しに失敗しました: {err}");
             Ok(Readout::Unavailable)
@@ -409,8 +459,17 @@ async fn read_export(
                     Err(TsQueryError::TooManyRows { .. }) => {
                         return Err(ExportReadError::TooManyRows)
                     }
+                    Err(err @ TsQueryError::Archive { .. }) => {
+                        return Err(ExportReadError::Archive(err))
+                    }
                     Err(err) => return Err(ExportReadError::Store(err)),
                 };
+                if !range.gaps.is_empty() {
+                    return Err(ExportReadError::ArchiveGap {
+                        group_key,
+                        gaps: range.gaps,
+                    });
+                }
                 rows_read += range.rows.len();
                 if rows_read > max_rows {
                     return Err(ExportReadError::TooManyRows);
@@ -481,6 +540,8 @@ impl CollectorService {
     /// * 読めた → `Ok(Readout::Ready)`、
     /// * 行数が上限を超えた → `Err(BantoError::Validation)`（`toMs`。`interval` の
     ///   区間の数は検証の段階で `intervalMs` に付く）、
+    /// * `raw` で 2 段目の元が読めない・欠けている → 同じく `Err(Validation)`（`toMs`、
+    ///   [`ARCHIVE_UNREADABLE_MESSAGE`]）、
     /// * レジストリかデータファイルを読めなかった・時間切れ → `Ok(Readout::Unavailable)`
     ///   （理由はログだけ）。
     ///
@@ -490,7 +551,9 @@ impl CollectorService {
         request: &ExportRequest,
     ) -> Result<Readout<CollectExport>, BantoError> {
         let ctx = &self.inner.ctx;
-        let query = TsQuery::with_place(ctx.data_place());
+        let place = ctx.data_place();
+        // `raw` だけが 2 段目も読む（モジュール doc「2 段目」）。
+        let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
         let pool = ctx.pool.clone();
         let request = request.clone();
         let outcome = run_long_read(
