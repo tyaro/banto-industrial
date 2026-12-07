@@ -106,7 +106,28 @@ fn has_values(range: &DecimatedRange) -> bool {
 async fn a_closed_day_decimates_the_same_from_sqlite_and_from_parquet() {
     let dir = TempDir::new("archive-decimate-same");
     let names = write_dense_two_days(dir.path()).await;
-    let baseline = read_cases(&TsQuery::new(dir.path())).await;
+    // 置き場ありの経路は 1 分以上の幅を 1 分・1 時間の倍数へ切り上げる（読み出し ③b-1）ので、
+    // 比べる基準は置き場ありで印が無い（tstore だけ）読み。置き場なしの経路は幅を変えず、丸めの
+    // 要らない読みは同じ結果。
+    let plain = read_cases(&TsQuery::new(dir.path())).await;
+    let baseline = read_cases(&with_archive(dir.path())).await;
+    for ((p, b), (_, _, target_bins, label)) in plain.iter().zip(&baseline).zip(dense_cases()) {
+        if p.bin_ms < 60_000 {
+            assert_eq!(p, b, "{label}");
+        } else {
+            let unit = if p.bin_ms >= 3_600_000 {
+                3_600_000
+            } else {
+                60_000
+            };
+            assert_eq!(b.bin_ms % unit, 0, "{label}: {}", b.bin_ms);
+            assert!(
+                b.bin_ms >= p.bin_ms && b.bin_ms - p.bin_ms < unit,
+                "{label}"
+            );
+            assert!(b.bins.len() <= target_bins, "{label}");
+        }
+    }
 
     // The baseline exercises what it claims to.
     let labels: Vec<&str> = dense_cases().iter().map(|c| c.3).collect();
@@ -132,11 +153,6 @@ async fn a_closed_day_decimates_the_same_from_sqlite_and_from_parquet() {
     assert_eq!(clamped.bins.len(), 200, "素通しでない区間の並び");
     assert_eq!(baseline[2].bins.len(), 7);
 
-    assert_eq!(
-        read_cases(&with_archive(dir.path())).await,
-        baseline,
-        "印が無い（tstore だけ）"
-    );
     export(dir.path(), &names[0], 1).await;
     export(dir.path(), &names[1], 1).await;
     assert_eq!(

@@ -1,4 +1,4 @@
-//! [`crate::TsQuery::read_decimated`]'s second-tier path (#1306 読み出し ③a,
+//! [`crate::TsQuery::read_decimated`]'s second-tier path (#1306 読み出し ③a・③b-1,
 //! docs/chronogazer/historian-archive-design.md §12): used only when the
 //! handle was given an archive root ([`crate::TsQuery::with_archive`]);
 //! without one, `read_decimated` stays the plain tstore path in
@@ -15,7 +15,8 @@
 //!
 //! ## Bin width, grid and passthrough: as in `decimate`
 //!
-//! `bin_ms = max(raw_bin_ms, period)` with `period` the largest collection
+//! `bin_ms = max(raw_bin_ms, period)`, rounded up to the aggregate grid (see
+//! "From the aggregates" below), with `period` the largest collection
 //! period of every source that describes the group: a Tstore source's
 //! `tstore_groups.period_ms`, an Archive source's raw Parquet metadata
 //! (`banto_tarchive::peek_raw_group` - read before the values, without the
@@ -81,19 +82,57 @@
 //! for a merged group it is [`crate::archive_raw::check_gaps`] on the merged
 //! rows.
 //!
+//! ## 集計から寄せる（読み出し ③b-1、2026-12-07）
+//!
+//! - **幅を格子に丸める**: この経路だけ、上の `bin_ms`（`raw_bin_ms` と周期の下げ止め）が 1 時間
+//!   以上なら 1 時間の倍数へ、1 分以上なら 1 分の倍数へ**切り上げる**（区間の数は `target_bins`
+//!   以下のまま。置き場の無い [`crate::decimate`] の経路は変えない）。区間の頭は今どおり
+//!   `from_ms + i * bin_ms`（契約は変えない）。素通しの判定も今どおり（丸めた幅が周期と同じとき
+//!   だけ）。
+//! - **使う条件**: 時刻の範囲がほかの元と交わらない（1 つずつ寄せる）Archive の元で、`bin_ms` が
+//!   1 時間の倍数かつ `from_ms` が 1 時間の格子（UTC の epoch から）にそろえば 1 時間の集計、
+//!   1 分の倍数かつ 1 分にそろえば 1 分の集計（`agg_kind`）。どちらでもなければ上の生の値の読み。
+//!   重なる元のつながりは今どおり生の値を突き合わせる（補正の集計を使うのは ③b-2）。
+//!   SQLite の元は今どおり SQL の `GROUP BY`。
+//! - 区間は集計の桶の倍数で `from_ms` も桶にそろうので、桶は 1 つの区間にまるごと入る。集計の
+//!   桶を使うのは、桶がまるごと `[from_ms, to_ms]` に入り、欠測が隠しうる時刻（`hiding_ranges`）を
+//!   含まない桶だけ（`AggPlan`）。範囲の終わりの端の桶（`to_ms` は桶の端と限らない）と、欠測が
+//!   隠しうる桶は**その桶だけ**生の値で読む（隠される行の確かめは生の値の読みで今どおり）。
+//!   同じ元の別の時刻なので、1 つの区間で桶と生の値を混ぜても二重に数えない。集計の行の
+//!   `min`・`max`・`count`（0 なら値なし）を区間の min/max と `Gap` に使う。
+//! - 集計は印の項目から `banto_tarchive::visit_agg_tags` で読む: 大きさと SHA-256 をファイルごとに
+//!   1 回確かめ、求めた全部のタグの行をその 1 回の読みで受ける（行を持たない）。渡された行の数
+//!   （桶 × タグ）が [`STREAM_VALUE_BUDGET`] を超えたら [`TsQueryError::TooManyValues`]。確かめて
+//!   読んだメタデータの周期・単位が読む前の見込み（`peek_raw_group`）と違えば
+//!   [`TsQueryError::Archive`]（生の値の読みも同じ）。生の値で読む桶が無ければ、生の値の
+//!   ファイルは開かない（ハッシュも数えない）。逆に、その元の範囲に使える集計の桶が 1 つも
+//!   無いとき（行が終わりの端の桶・欠測の桶にしか無い）も集計は開かず、生の値と欠測の判定だけ
+//!   に進む（PR #1452 のオーナーのレビュー、2026-12-07。使わない集計の壊れで全体を失敗させない）。
+//!
+//! ## 単位の確かめ（どの経路でも）
+//!
+//! 区間ごとに、寄せる各片（SQLite の元の列〔`tstore_columns` の `unit`〕、Parquet の生の値・
+//! 集計の列〔メタデータの `unit`〕）の同じタグの単位を比べ、違えば合わせずに
+//! [`TsQueryError::MixedUnit`]（`banto_tarchive::agg_route` の約束。1 MPa と 2000 kPa を
+//! 合わせない）。単位が `None` どうしは同じ、`None` と `Some` は違う。値の無い元・別の区間の元は
+//! 比べない。1 つずつ寄せる元は、元の範囲の区間だけの下書き（`BinWindow`）に寄せてから単位を
+//! 確かめて合わせる（`Grid::merge`）。重なる元を突き合わせた行は、その行を出した元の単位で
+//! 確かめる。素通しの区間は生の行 1 つなので比べるものが無い。
+//!
 //! ## Cost
 //!
-//! Every Archive source is hashed in full on every read (and twice when the
-//! passthrough is tried and the range has too many rows for it), so a long
-//! range is slow: the trend screen is not wired to this path yet (③c), and
-//! long ranges will come from the 1-minute / 1-hour aggregates (③b).
+//! An Archive source read from the raw values is hashed in full on every read
+//! (and twice when the passthrough is tried and the range has too many rows
+//! for it). On the aggregate grid only the (much smaller) aggregate file is
+//! hashed, plus the raw file of a source with an edge bucket or a hidden
+//! bucket. The trend screen is not wired to this path yet (③c).
 
 use std::cell::Cell;
 use std::sync::Arc;
 
 use banto_tarchive::{
-    peek_raw_group, visit_raw_tags, ArchiveDir, ArtifactEntry, ArtifactKind, RawVisit, SourceRoute,
-    Tier,
+    peek_raw_group, visit_agg_tags, visit_raw_tags, AggVisit, ArchiveDir, ArtifactEntry,
+    ArtifactKind, RawColumn, RawVisit, SourceRoute, Tier, HOUR_MS, MINUTE_MS,
 };
 use banto_tstore::DataPlace;
 
@@ -239,6 +278,9 @@ struct Piece<'a> {
     /// Whether it has any requested tag (a source without one gives no
     /// passthrough bin, as in `decimate`).
     has_columns: bool,
+    /// 求めたタグごとの単位（`tag_keys` の順。元に無いタグは `None`。値が無いので比べない）。
+    /// SQLite は `tstore_columns` の `unit`、Parquet はメタデータの列の `unit`。
+    units: Vec<Option<String>>,
     kind: PieceKind<'a>,
 }
 
@@ -280,15 +322,21 @@ impl<'a> Query<'a> {
                     let Some(plan) = self.open_plan(index).await? else {
                         continue;
                     };
-                    let span = self.tstore_span(&plan).await;
+                    let parts = async {
+                        let span = self.tstore_span(&plan).await?;
+                        Ok::<_, TsQueryError>((span, self.tstore_units(&plan).await?))
+                    }
+                    .await;
                     let has_columns = plan.columns.iter().any(Option::is_some);
                     let period_ms = plan.period_ms;
                     plan.file.close().await;
+                    let (span, units) = parts?;
                     pieces.push(Piece {
                         order,
                         period_ms,
-                        span: span?,
+                        span,
                         has_columns,
+                        units,
                         kind: PieceKind::Tstore(index),
                     });
                 }
@@ -317,22 +365,21 @@ impl<'a> Query<'a> {
         .await
     }
 
-    /// Bin the Tstore source at `index` alone into `acc` and check its gaps,
-    /// holding its file only for this call.
+    /// Bin the Tstore source at `index` alone into a scratch accumulator of
+    /// `window`'s bins and check its gaps, holding its file only for this call.
     async fn bin_tstore(
         &self,
-        piece: &Piece<'a>,
         index: usize,
+        piece: &Piece<'a>,
+        span: (i64, i64),
         bin_ms: i64,
-        acc: &mut [Vec<SumAccumulator>],
-    ) -> Result<(), TsQueryError> {
+        window: BinWindow,
+    ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
         // The span fixed when planning: rows written since then outside it
         // are left to the next read (module doc).
-        let Some(span) = piece.span else {
-            return Ok(());
-        };
+        let mut acc = window.scratch(self.tag_keys.len());
         let Some(plan) = self.open_plan(index).await? else {
-            return Ok(());
+            return Ok(acc);
         };
         let result = if plan.period_ms != piece.period_ms {
             Err(TsQueryError::IncompatibleFile {
@@ -340,13 +387,31 @@ impl<'a> Query<'a> {
                 message: "周期が読み分けの後で変わりました".to_string(),
             })
         } else {
-            match accumulate_plan(&plan, self.from_ms, span, bin_ms, false, acc).await {
+            match accumulate_plan(&plan, window.origin_ms, span, bin_ms, false, &mut acc).await {
                 Ok(()) => self.check_tstore_gaps(piece.order, span, &plan).await,
                 Err(err) => Err(err),
             }
         };
         plan.file.close().await;
-        result
+        result.map(|()| acc)
+    }
+
+    /// 求めたタグの単位（`tag_keys` の順。`tstore_columns` の `unit`、無いタグは `None`）。
+    async fn tstore_units(&self, plan: &FilePlan) -> Result<Vec<Option<String>>, TsQueryError> {
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT tag_key, unit FROM tstore_columns WHERE group_key = ?")
+                .bind(self.group_key)
+                .fetch_all(plan.pool())
+                .await?;
+        Ok(self
+            .tag_keys
+            .iter()
+            .map(|key| {
+                rows.iter()
+                    .find(|(k, _)| k == key)
+                    .and_then(|(_, unit)| unit.clone())
+            })
+            .collect())
     }
 
     /// `MIN`/`MAX(ptime)` of the plan's rows in range.
@@ -410,6 +475,7 @@ impl<'a> Query<'a> {
                 .columns
                 .iter()
                 .any(|c| self.tag_keys.contains(&c.tag_key)),
+            units: units_of(self.tag_keys, &group.columns),
             kind: PieceKind::Archive { found, entry },
         }))
     }
@@ -433,10 +499,12 @@ impl<'a> Query<'a> {
         };
 
         let Some(period_ms_used) = pieces.iter().map(|p| p.period_ms).max() else {
-            let bins = build_gap_bins(from_ms, to_ms, raw_bin_ms, tag_count)?;
-            return Ok(result(bins, raw_bin_ms));
+            let bin_ms = round_to_agg_grid(raw_bin_ms);
+            let bins = build_gap_bins(from_ms, to_ms, bin_ms, tag_count)?;
+            return Ok(result(bins, bin_ms));
         };
-        let bin_ms = raw_bin_ms.max(period_ms_used);
+        // 1 分・1 時間の集計の格子へ切り上げる（モジュール冒頭の「集計から寄せる」）。
+        let bin_ms = round_to_agg_grid(raw_bin_ms.max(period_ms_used));
         if self.tag_keys.is_empty() {
             return Ok(result(build_gap_bins(from_ms, to_ms, bin_ms, 0)?, bin_ms));
         }
@@ -483,19 +551,25 @@ impl<'a> Query<'a> {
         }
 
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-        let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_count]; starts.len()];
+        let mut grid = Grid::new(starts.len(), tag_count);
         for group in overlap_groups(pieces) {
             match group.as_slice() {
-                [piece] => match &piece.kind {
-                    PieceKind::Tstore(index) => {
-                        self.bin_tstore(piece, *index, bin_ms, &mut acc).await?;
-                    }
-                    PieceKind::Archive { found, entry } => {
-                        acc = self
-                            .stream_archive(piece, found, entry, bin_ms, acc)
-                            .await?;
-                    }
-                },
+                [piece] => {
+                    let Some(span) = piece.span else {
+                        continue;
+                    };
+                    let window = BinWindow::of(span, from_ms, bin_ms, starts.len());
+                    let scratch = match &piece.kind {
+                        PieceKind::Tstore(index) => {
+                            self.bin_tstore(*index, piece, span, bin_ms, window).await?
+                        }
+                        PieceKind::Archive { found, entry } => {
+                            self.bin_archive(piece, span, found, entry, bin_ms, window)
+                                .await?
+                        }
+                    };
+                    grid.merge(window.first, scratch, &piece.units, self.tag_keys)?;
+                }
                 _ => {
                     let lo = group.iter().filter_map(|p| p.span).map(|s| s.0).min();
                     let hi = group.iter().filter_map(|p| p.span).map(|s| s.1).max();
@@ -514,20 +588,27 @@ impl<'a> Query<'a> {
                         other => other?,
                     };
                     check_gaps(self.gaps, &merged)?;
-                    for (ptime_ms, (_, values)) in merged {
-                        let Some(index) = bin_index(ptime_ms, from_ms, bin_ms, acc.len()) else {
+                    let num_bins = starts.len();
+                    for (ptime_ms, (order, values)) in merged {
+                        let Some(index) = bin_index(ptime_ms, from_ms, bin_ms, num_bins) else {
                             continue;
                         };
-                        for (slot, value) in acc[index].iter_mut().zip(values) {
+                        // 行は後から書かれた元のまるごと: その元の単位で確かめる。
+                        let units = group
+                            .iter()
+                            .find(|p| p.order == order)
+                            .map(|p| p.units.as_slice())
+                            .unwrap_or_default();
+                        for (tag, value) in values.into_iter().enumerate() {
                             if let Some(value) = value {
-                                add_sample(slot, value);
+                                grid.add(index, tag, value, units.get(tag), self.tag_keys)?;
                             }
                         }
                     }
                 }
             }
         }
-        Ok(result(envelope_bins(starts, acc), bin_ms))
+        Ok(result(envelope_bins(starts, grid.acc), bin_ms))
     }
 
     /// [`merge_routes`] of the routes at `orders` over `[from_ms, to_ms]`,
@@ -605,35 +686,106 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
-    /// Fold an Archive source binned alone into `acc` (moved to the blocking
-    /// read and back), checking its gaps and its period on the way.
-    async fn stream_archive(
+    /// Fold an Archive source binned alone into a scratch accumulator of
+    /// `window`'s bins (on the blocking pool), checking its gaps, its period
+    /// and its units on the way. When the bins line up with the 1-hour or
+    /// 1-minute aggregate (module doc), the whole buckets come from the
+    /// aggregate and only the edge bucket and the buckets a gap may hide from
+    /// the raw values; otherwise every row from the raw values.
+    async fn bin_archive(
         &self,
         piece: &Piece<'a>,
+        (start, last): (i64, i64),
         found: &FoundManifest,
         entry: &ArtifactEntry,
         bin_ms: i64,
-        mut acc: Vec<Vec<SumAccumulator>>,
+        window: BinWindow,
     ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
-        let Some((start, last)) = piece.span else {
-            return Ok(acc);
+        let manifest = found.checked.manifest();
+        let end = i128::from(last) + 1;
+        let hiding = self.hiding_ranges(piece.order);
+        let marker_path = || found.dir.display_path().join(manifest.file_name());
+
+        // 集計を使うなら、その項目と、生の値で読む区間（端の桶・欠測が隠しうる桶）。
+        let agg = match agg_kind(self.from_ms, bin_ms) {
+            None => None,
+            Some((kind, bucket_ms)) => {
+                let Some(agg_entry) = manifest
+                    .files
+                    .iter()
+                    .find(|e| e.kind == kind && e.group_key == self.group_key)
+                    .cloned()
+                else {
+                    return Err(TsQueryError::Archive {
+                        path: marker_path(),
+                        message: format!(
+                            "グループ {} の集計（{kind:?}）の項目が印にありません",
+                            self.group_key
+                        ),
+                    });
+                };
+                Some((agg_entry, bucket_ms))
+            }
         };
-        let path = found.dir.display_path().join(&entry.path);
+        let (raw_ranges, agg_plan) = match &agg {
+            None => (vec![(start, clamp_i64(end))], None),
+            Some((agg_entry, bucket_ms)) => {
+                let plan = AggPlan::new(self.from_ms, self.to_ms, *bucket_ms, &hiding);
+                let raw = plan.raw_ranges(start, end);
+                // この元の範囲に使える集計の桶が 1 つも無ければ、集計のファイルは開かない
+                // （大きさ・SHA-256 の照合も走らせない）。
+                let agg = plan
+                    .uses_any(start, last)
+                    .then(|| (agg_entry.clone(), plan));
+                (raw, agg)
+            }
+        };
+
+        let raw_path = found.dir.display_path().join(&entry.path);
         let dir = Arc::clone(&found.dir);
-        let source = found.checked.manifest().source.clone();
+        let source = manifest.source.clone();
         let entry = entry.clone();
         let tags = self.tag_keys.to_vec();
-        let hiding = self.hiding_ranges(piece.order);
-        let from_ms = self.from_ms;
         let budget = self.budgets.stream;
-        let (visit, acc, hidden) = tokio::task::spawn_blocking(move || {
-            let hidden: Cell<Option<(usize, i64)>> = Cell::new(None);
+        let mut acc = window.scratch(tags.len());
+        let (agg_visit, raw_visit, acc, hidden) = tokio::task::spawn_blocking(move || {
             let num_bins = acc.len();
-            let visit = visit_raw_tags(
+            let agg_visit = agg_plan.map(|(agg_entry, plan)| {
+                let visit = visit_agg_tags(
+                    &*dir,
+                    &source,
+                    &agg_entry,
+                    &tags,
+                    &|bucket| plan.uses(bucket),
+                    budget,
+                    &|| false,
+                    &mut |tag, piece| {
+                        if piece.count == 0 {
+                            return;
+                        }
+                        let Some(index) =
+                            bin_index(piece.bucket_start_ms, window.origin_ms, bin_ms, num_bins)
+                        else {
+                            return;
+                        };
+                        let count = i64::try_from(piece.count).unwrap_or(i64::MAX);
+                        add_range(&mut acc[index][tag], piece.min, piece.max, count);
+                    },
+                );
+                (agg_entry, visit)
+            });
+            let agg_done = agg_visit
+                .as_ref()
+                .is_none_or(|(_, v)| matches!(v, Ok(AggVisit::Done { .. })));
+            if !agg_done || raw_ranges.is_empty() {
+                return (agg_visit, None, acc, None);
+            }
+            let hidden: Cell<Option<(usize, i64)>> = Cell::new(None);
+            let raw_visit = visit_raw_tags(
                 &*dir,
                 &source,
                 &entry,
-                &[(start, last.saturating_add(1))],
+                &raw_ranges,
                 &tags,
                 budget,
                 &|| hidden.get().is_some(),
@@ -645,7 +797,8 @@ impl<'a> Query<'a> {
                         hidden.set(Some((gap, ptime_ms)));
                         return;
                     }
-                    let Some(index) = bin_index(ptime_ms, from_ms, bin_ms, num_bins) else {
+                    let Some(index) = bin_index(ptime_ms, window.origin_ms, bin_ms, num_bins)
+                    else {
                         return;
                     };
                     for (slot, value) in acc[index].iter_mut().zip(values) {
@@ -655,28 +808,343 @@ impl<'a> Query<'a> {
                     }
                 },
             );
-            (visit, acc, hidden.get())
+            (agg_visit, Some(raw_visit), acc, hidden.get())
         })
         .await
         .map_err(|err| TsQueryError::Storage(err.to_string()))?;
+
+        if let Some((agg_entry, visit)) = agg_visit {
+            let path = found.dir.display_path().join(&agg_entry.path);
+            let archive_error = |message: String| TsQueryError::Archive {
+                path: path.clone(),
+                message,
+            };
+            match visit.map_err(|err| archive_error(err.to_string()))? {
+                AggVisit::Done { metadata } => {
+                    self.check_verified(
+                        piece,
+                        i64::from(metadata.group.period_ms),
+                        &metadata.columns,
+                    )
+                    .map_err(archive_error)?;
+                }
+                AggVisit::OverBudget => return Err(TsQueryError::TooManyValues { max: budget }),
+                // 止める合図は渡していない。
+                AggVisit::Stopped => {
+                    return Err(archive_error("読み込みが止まりました".to_string()))
+                }
+            }
+        }
         if let Some((gap, ptime_ms)) = hidden {
             return Err(self.gaps[gap].error(ptime_ms));
         }
+        let Some(raw_visit) = raw_visit else {
+            return Ok(acc);
+        };
         let archive_error = |message: String| TsQueryError::Archive {
-            path: path.clone(),
+            path: raw_path.clone(),
             message,
         };
-        match visit.map_err(|err| archive_error(err.to_string()))? {
-            RawVisit::Done { group } if i64::from(group.period_ms) == piece.period_ms => Ok(acc),
-            RawVisit::Done { group } => Err(archive_error(format!(
-                "読む前に見込んだ周期 {} ms と、確かめて読んだ周期 {} ms が違います",
-                piece.period_ms, group.period_ms
-            ))),
+        match raw_visit.map_err(|err| archive_error(err.to_string()))? {
+            RawVisit::Done { group } => {
+                self.check_verified(piece, i64::from(group.period_ms), &group.columns)
+                    .map_err(archive_error)?;
+                Ok(acc)
+            }
             RawVisit::OverBudget => Err(TsQueryError::TooManyValues { max: budget }),
             // Only the gap above stops the read.
             RawVisit::Stopped => Err(archive_error("読み込みが止まりました".to_string())),
         }
     }
+
+    /// 確かめて読んだメタデータの周期と求めたタグの単位が、読む前の見込み（`peek_raw_group`）と
+    /// 同じか。違えば誤りの文言。
+    fn check_verified(
+        &self,
+        piece: &Piece<'a>,
+        period_ms: i64,
+        columns: &[RawColumn],
+    ) -> Result<(), String> {
+        if period_ms != piece.period_ms {
+            return Err(format!(
+                "読む前に見込んだ周期 {} ms と、確かめて読んだ周期 {period_ms} ms が違います",
+                piece.period_ms
+            ));
+        }
+        let units = units_of(self.tag_keys, columns);
+        if units != piece.units {
+            return Err(format!(
+                "読む前に見込んだ単位 {:?} と、確かめて読んだ単位 {units:?} が違います",
+                piece.units
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 求めたタグ（`tag_keys` の順）の単位（`tag_key` の最初の列。無いタグは `None`）。
+fn units_of(tag_keys: &[String], columns: &[RawColumn]) -> Vec<Option<String>> {
+    tag_keys
+        .iter()
+        .map(|key| {
+            columns
+                .iter()
+                .find(|c| &c.tag_key == key)
+                .and_then(|c| c.unit.clone())
+        })
+        .collect()
+}
+
+/// 区間の幅を 1 分・1 時間の集計の格子へ切り上げる（1 時間以上なら 1 時間の倍数、1 分以上なら
+/// 1 分の倍数。それより狭い幅はそのまま）。幅が広がるだけなので区間の数は増えない。
+fn round_to_agg_grid(bin_ms: i64) -> i64 {
+    let unit = if bin_ms >= HOUR_MS {
+        HOUR_MS
+    } else if bin_ms >= MINUTE_MS {
+        MINUTE_MS
+    } else {
+        return bin_ms;
+    };
+    match bin_ms.checked_add(unit - 1) {
+        Some(up) => up / unit * unit,
+        None => bin_ms,
+    }
+}
+
+/// 区間が集計の格子にそろうなら、使う集計の種類と幅（1 時間を先に）。
+fn agg_kind(from_ms: i64, bin_ms: i64) -> Option<(ArtifactKind, i64)> {
+    [
+        (ArtifactKind::Agg1h, HOUR_MS),
+        (ArtifactKind::Agg1m, MINUTE_MS),
+    ]
+    .into_iter()
+    .find(|(_, bucket_ms)| bin_ms % bucket_ms == 0 && from_ms.rem_euclid(*bucket_ms) == 0)
+}
+
+fn clamp_i64(v: i128) -> i64 {
+    i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// 1 つの元を集計から寄せるときの、集計を使う桶と生の値で読む区間（モジュール冒頭）。
+#[derive(Debug, Clone)]
+struct AggPlan {
+    from_ms: i64,
+    bucket_ms: i64,
+    /// 集計を使える桶の頭の上限（含まない）: 桶がまるごと `[from_ms, to_ms]` に入るのは
+    /// `bucket + bucket_ms <= to_ms + 1` の桶だけ。
+    full_end: i128,
+    /// 欠測が隠しうる時刻を含む桶（桶の幅にそろえた半開区間。昇順で重ならない）。
+    skipped: Vec<(i128, i128)>,
+}
+
+impl AggPlan {
+    fn new(from_ms: i64, to_ms: i64, bucket_ms: i64, hiding: &[(i64, i64, usize)]) -> Self {
+        let b = i128::from(bucket_ms);
+        let full_end = (i128::from(to_ms) + 1).div_euclid(b) * b;
+        let mut skipped: Vec<(i128, i128)> = hiding
+            .iter()
+            .map(|&(s, e, _)| {
+                let lo = i128::from(s).div_euclid(b) * b;
+                let hi = (i128::from(e) + b - 1).div_euclid(b) * b;
+                (lo, hi)
+            })
+            .collect();
+        skipped.sort_unstable();
+        let mut merged: Vec<(i128, i128)> = Vec::new();
+        for (lo, hi) in skipped {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        Self {
+            from_ms,
+            bucket_ms,
+            full_end,
+            skipped: merged,
+        }
+    }
+
+    /// 頭が `bucket` の集計の桶を使うか: まるごと範囲の中で、欠測が隠しうる桶でない。
+    fn uses(&self, bucket: i64) -> bool {
+        let bucket = i128::from(bucket);
+        bucket >= i128::from(self.from_ms)
+            && bucket + i128::from(self.bucket_ms) <= self.full_end
+            && !self
+                .skipped
+                .iter()
+                .any(|&(lo, hi)| lo <= bucket && bucket < hi)
+    }
+
+    /// 元の範囲 `[start, last]` に掛かる桶のうち、使える桶が 1 つでもあるか（桶の数を数えず、
+    /// 桶にそろえた区間の引き算で判る）。
+    fn uses_any(&self, start: i64, last: i64) -> bool {
+        let b = i128::from(self.bucket_ms);
+        let lo = (i128::from(start).div_euclid(b) * b).max(i128::from(self.from_ms));
+        let hi = (i128::from(last).div_euclid(b) * b).min(self.full_end - b);
+        let mut cursor = lo;
+        for &(sl, sh) in &self.skipped {
+            if sh <= cursor {
+                continue;
+            }
+            if sl > hi {
+                break;
+            }
+            if sl > cursor {
+                return true;
+            }
+            cursor = sh;
+        }
+        cursor <= hi
+    }
+
+    /// 生の値で読む区間（`[start, end)` に切る。昇順で重ならない、空でない半開区間）:
+    /// 範囲の終わりの端の桶と、欠測が隠しうる桶。
+    fn raw_ranges(&self, start: i64, end: i128) -> Vec<(i64, i64)> {
+        let start = i128::from(start);
+        let mut ranges: Vec<(i128, i128)> = self.skipped.clone();
+        ranges.push((self.full_end, end));
+        ranges.sort_unstable();
+        let mut out: Vec<(i64, i64)> = Vec::new();
+        for (lo, hi) in ranges {
+            let (lo, hi) = (lo.max(start), hi.min(end));
+            if lo >= hi {
+                continue;
+            }
+            let (lo, hi) = (clamp_i64(lo), clamp_i64(hi));
+            match out.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => out.push((lo, hi)),
+            }
+        }
+        out
+    }
+}
+
+/// 1 つの元が値を寄せうる区間の並び（元の範囲の最初と最後の区間の間）。元はまずここだけの
+/// 下書き（`scratch`）に寄せ、単位を確かめてから全体へ合わせる（[`Grid::merge`]）。
+#[derive(Debug, Clone, Copy)]
+struct BinWindow {
+    /// 最初の区間の番号。
+    first: usize,
+    /// 区間の数。
+    len: usize,
+    /// 最初の区間の頭（`from_ms + first * bin_ms`）。下書きの区間の番号はここから数える。
+    origin_ms: i64,
+}
+
+impl BinWindow {
+    fn of(span: (i64, i64), from_ms: i64, bin_ms: i64, num_bins: usize) -> Self {
+        let first = bin_index(span.0, from_ms, bin_ms, num_bins).unwrap_or(0);
+        let last = bin_index(span.1, from_ms, bin_ms, num_bins)
+            .unwrap_or(num_bins.saturating_sub(1))
+            .max(first);
+        let origin = i128::from(from_ms) + first as i128 * i128::from(bin_ms);
+        Self {
+            first,
+            len: last - first + 1,
+            // 区間の頭は from_ms..=to_ms の中なので i64 に収まる。
+            origin_ms: clamp_i64(origin),
+        }
+    }
+
+    fn scratch(&self, tag_count: usize) -> Vec<Vec<SumAccumulator>> {
+        vec![vec![None; tag_count]; self.len]
+    }
+}
+
+/// 区間ごと・タグごとの寄せた値と、その値を出した元の単位（モジュール冒頭の「単位の確かめ」）。
+struct Grid {
+    acc: Vec<Vec<SumAccumulator>>,
+    /// `acc` と同じ形。0 = まだ値が無い、`k` = `unit_names[k - 1]`。
+    units: Vec<Vec<u32>>,
+    unit_names: Vec<Option<String>>,
+}
+
+impl Grid {
+    fn new(num_bins: usize, tag_count: usize) -> Self {
+        Self {
+            acc: vec![vec![None; tag_count]; num_bins],
+            units: vec![vec![0; tag_count]; num_bins],
+            unit_names: Vec::new(),
+        }
+    }
+
+    /// 区間 `bin` のタグ `tag` に単位 `unit` の値を寄せてよいか（先に寄せた値と同じ単位か）。
+    fn check_unit(
+        &mut self,
+        bin: usize,
+        tag: usize,
+        unit: Option<&Option<String>>,
+        tag_keys: &[String],
+    ) -> Result<(), TsQueryError> {
+        let unit = unit.cloned().flatten();
+        let id = match self.unit_names.iter().position(|u| *u == unit) {
+            Some(i) => i as u32 + 1,
+            None => {
+                self.unit_names.push(unit.clone());
+                self.unit_names.len() as u32
+            }
+        };
+        let have = &mut self.units[bin][tag];
+        if *have == 0 {
+            *have = id;
+        } else if *have != id {
+            return Err(TsQueryError::MixedUnit {
+                tag_key: tag_keys[tag].clone(),
+                units: vec![self.unit_names[*have as usize - 1].clone(), unit],
+            });
+        }
+        Ok(())
+    }
+
+    /// 1 つの元の下書き（`first` 番目の区間から）を、単位を確かめて合わせる。
+    fn merge(
+        &mut self,
+        first: usize,
+        scratch: Vec<Vec<SumAccumulator>>,
+        units: &[Option<String>],
+        tag_keys: &[String],
+    ) -> Result<(), TsQueryError> {
+        for (offset, slots) in scratch.into_iter().enumerate() {
+            let bin = first + offset;
+            for (tag, slot) in slots.into_iter().enumerate() {
+                let Some((min, max, count, _)) = slot else {
+                    continue;
+                };
+                self.check_unit(bin, tag, units.get(tag), tag_keys)?;
+                add_range(&mut self.acc[bin][tag], min, max, count);
+            }
+        }
+        Ok(())
+    }
+
+    /// 重なる元を突き合わせた行の 1 つの値を、その行の元の単位で確かめて寄せる。
+    fn add(
+        &mut self,
+        bin: usize,
+        tag: usize,
+        value: f64,
+        unit: Option<&Option<String>>,
+        tag_keys: &[String],
+    ) -> Result<(), TsQueryError> {
+        self.check_unit(bin, tag, unit, tag_keys)?;
+        add_sample(&mut self.acc[bin][tag], value);
+        Ok(())
+    }
+}
+
+/// 区間の値（`min`・`max`・件数）を寄せる（集計の行と、元ごとの下書きを合わせるとき）。
+fn add_range(slot: &mut SumAccumulator, min: f64, max: f64, count: i64) {
+    *slot = Some(match *slot {
+        Some((emin, emax, ecount, sum)) => (
+            emin.min(min),
+            emax.max(max),
+            ecount.saturating_add(count),
+            sum,
+        ),
+        None => (min, max, count, 0.0),
+    });
 }
 
 /// The pieces with a row in range, grouped so that pieces whose spans
@@ -752,19 +1220,84 @@ mod tests {
         vec![BinValue::Range { min, max }]
     }
 
+    /// 1 分以上の幅は 1 分・1 時間の倍数へ切り上げ、狭い幅・倍数はそのまま。
+    #[test]
+    fn bin_widths_are_rounded_up_to_the_aggregate_grid() {
+        for (bin_ms, want) in [
+            (1, 1),
+            (59_999, 59_999),
+            (60_000, 60_000),
+            (60_001, 120_000),
+            (3_599_999, 3_600_000),
+            (3_600_001, 7_200_000),
+            (i64::MAX, i64::MAX),
+        ] {
+            assert_eq!(round_to_agg_grid(bin_ms), want, "{bin_ms}");
+        }
+        assert_eq!(
+            agg_kind(HOUR_MS * 5, HOUR_MS * 2),
+            Some((ArtifactKind::Agg1h, HOUR_MS))
+        );
+        assert_eq!(
+            agg_kind(MINUTE_MS * 5, HOUR_MS * 2),
+            Some((ArtifactKind::Agg1m, MINUTE_MS))
+        );
+        assert_eq!(
+            agg_kind(HOUR_MS, MINUTE_MS * 3),
+            Some((ArtifactKind::Agg1m, MINUTE_MS))
+        );
+        assert_eq!(agg_kind(HOUR_MS + 1, HOUR_MS), None);
+        assert_eq!(agg_kind(HOUR_MS, 90_000), None);
+    }
+
+    /// 端の桶と、欠測が隠しうる時刻を含む桶は生の値で読み、集計は使わない。
+    #[test]
+    fn edge_and_hidden_buckets_are_read_from_the_raw_values() {
+        let m = MINUTE_MS;
+        // 範囲 [0, 10m + 30s]、欠測が隠しうる [3m + 10s, 4m + 5s)。
+        let plan = AggPlan::new(0, 10 * m + 30_000, m, &[(3 * m + 10_000, 4 * m + 5_000, 0)]);
+        let used: Vec<i64> = (0..12).map(|i| i * m).filter(|b| plan.uses(*b)).collect();
+        assert_eq!(used, vec![0, m, 2 * m, 5 * m, 6 * m, 7 * m, 8 * m, 9 * m]);
+        // 元の範囲 [30s, 10m + 30s] に切る。
+        assert_eq!(
+            plan.raw_ranges(30_000, i128::from(10 * m + 30_001)),
+            vec![(3 * m, 5 * m), (10 * m, 10 * m + 30_001)]
+        );
+        // 元が端の前で終われば、端の桶は読まない。
+        assert_eq!(
+            plan.raw_ranges(0, i128::from(2 * m)),
+            Vec::<(i64, i64)>::new()
+        );
+    }
+
     /// Day 1 from Parquet (5 rows x 1 tag = 5 values visited): a stream budget
-    /// of 5 reads it, 4 is [`TsQueryError::TooManyValues`].
+    /// of 5 reads it, 4 is [`TsQueryError::TooManyValues`]. The range starts
+    /// 1 ms before the hour so the bins are off the aggregate grid (raw values).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parquet_read_over_the_stream_budget_is_an_error() {
         let dir = TempDir::new("archive-decimate-stream-budget");
         let names = write_two_days(dir.path()).await;
         export(dir.path(), &names[0], 1).await;
         remove_tstore_file(dir.path(), &names[0]);
-        let (from_ms, to_ms) = (DAY1_START_MS, DAY1_START_MS + DAY_MS + 4_000);
+        let (from_ms, to_ms) = (DAY1_START_MS - 1, DAY1_START_MS + DAY_MS + 4_000);
         let budgets = |stream| Budgets {
             stream,
             overlap: OVERLAP_VALUE_BUDGET,
         };
+
+        // 格子にそろう始め: 1 日目は 1 時間の集計の 1 行（1 タグ）だけを読む。予算 1 で読め、
+        // 0 なら [`TsQueryError::TooManyValues`]。
+        let aligned = DAY1_START_MS;
+        let ok = read(dir.path(), aligned, to_ms, budgets(1)).await.unwrap();
+        assert_eq!(ok.bin_ms, 25 * HOUR_MS);
+        assert_eq!(ok.bins[0].tags, range(0.0, 104.0));
+        let err = read(dir.path(), aligned, to_ms, budgets(0))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TsQueryError::TooManyValues { max: 0 }),
+            "{err}"
+        );
 
         let ok = read(dir.path(), from_ms, to_ms, budgets(5)).await.unwrap();
         assert_eq!(
