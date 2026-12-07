@@ -71,7 +71,8 @@
 //!   やり直す（同じ世代の番号で、印の無い一時のファイルは置き換えられる）。
 //! * 保持の削除の条件（§12 の 3 の ②）は [`prune`]（「2 段目に書き出して 24 時間たち、読み
 //!   直して有効な日だけ消す」）。時刻の重なりの補正の集計（③b-1）は `correct` モジュール
-//!   （全部のファイルを締めた後の補正の巡回）。古い世代の掃除（④）はまだ無い。
+//!   （全部のファイルを締めた後の補正の巡回）。古い世代の掃除（④）は `cleanup` モジュール
+//!   （補正の巡回の後。そろった新しい世代ができて 30 日たった古い世代を消す）。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -90,6 +91,7 @@ use tokio::sync::watch;
 
 use crate::collect::CollectorService;
 
+mod cleanup;
 mod correct;
 pub mod managed_dir;
 pub mod prune;
@@ -172,6 +174,11 @@ pub struct PassReport {
     /// 補正の集計を作らなかった組（組の説明, 理由）。失敗ではない（周期・型・単位の混ざり、
     /// tstore の無い元を含む、締め直しが要る、など。`correct` モジュール）。
     pub corrections_skipped: Vec<(String, String)>,
+    /// 古い世代の掃除（`cleanup` モジュール）で消したファイル（`YYYY/MM/<名前>`）。
+    pub old_generations_removed: Vec<String>,
+    /// 古い世代の掃除で消せなかった・読めなかったもの（対象, 理由）。巡回の失敗ではない
+    /// （[`PassReport::failed`] に載せず、1 時間後のやり直しも起こさない）。
+    pub cleanup_warnings: Vec<(String, String)>,
 }
 
 /// 止める合図が立ったか（`Sender` が drop されたのも止める）。
@@ -332,6 +339,10 @@ async fn close_pass_with_budget(
             &mut report,
         )
         .await;
+    }
+    // 補正の巡回の後に古い世代の掃除（`cleanup`）。全体の巡回だけ（毎日 1 回で足りる）。
+    if !report.stopped && only.is_none() {
+        cleanup::cleanup_pass(&data_root, clock, stop, &mut report).await;
     }
     report
 }
