@@ -100,7 +100,9 @@ use banto_tarchive::{
     read_manifest, read_raw_tags, route_sources, ArchiveDir, ArtifactKind, CheckError,
     CheckedManifest, DirProbe, RawRead, SourceRef, SourceRoute, Tier, TstoreFile,
 };
-use banto_tstore::{candidate_date_range, DataPlace, LocalDate, TsReader, TstoreError};
+use banto_tstore::{
+    candidate_date_range, DataFileInfo, DataPlace, LocalDate, TsReader, TstoreError,
+};
 
 use crate::error::TsQueryError;
 use crate::files::candidate_files;
@@ -110,17 +112,17 @@ use crate::types::{RawGap, RawRange, RawRow};
 
 /// A readable marker and the `<YYYY>/<MM>` folder it was found in (its
 /// artifacts are read from the same folder).
-struct FoundManifest {
-    checked: CheckedManifest,
-    dir: Arc<dyn ArchiveDir>,
+pub(crate) struct FoundManifest {
+    pub(crate) checked: CheckedManifest,
+    pub(crate) dir: Arc<dyn ArchiveDir>,
 }
 
 /// Every marker in the date window: readable ones, and final-named ones that
 /// could not be read/accepted (by name only).
 #[derive(Default)]
-struct FoundManifests {
-    found: Vec<FoundManifest>,
-    unreadable: Vec<ManifestName>,
+pub(crate) struct FoundManifests {
+    pub(crate) found: Vec<FoundManifest>,
+    pub(crate) unreadable: Vec<ManifestName>,
     /// The path of each `unreadable` marker (same order), for error messages.
     unreadable_paths: Vec<PathBuf>,
 }
@@ -141,6 +143,21 @@ pub(crate) async fn read_range(
     }
     let max_rows = max_rows.unwrap_or(DEFAULT_MAX_RAW_ROWS);
 
+    let (sources, markers) = load(place, root, from_ms, to_ms).await?;
+    read_routed(
+        place, &sources, &markers, group_key, tag_keys, from_ms, to_ms, max_rows,
+    )
+    .await
+}
+
+/// The sources of `[from_ms, to_ms]`: the candidate tstore files and the
+/// markers of the same date window (module doc "Sources").
+pub(crate) async fn load(
+    place: &DataPlace,
+    root: &Arc<dyn ArchiveDir>,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<(Vec<TstoreSource>, FoundManifests), TsQueryError> {
     let sources = list_tstore_files(place, from_ms, to_ms).await?;
     let (from_date, to_date) = candidate_date_range(from_ms, to_ms);
     let markers = {
@@ -149,18 +166,59 @@ pub(crate) async fn read_range(
             .await
             .map_err(|err| TsQueryError::Storage(err.to_string()))??
     };
-    read_routed(
-        place, &sources, &markers, group_key, tag_keys, from_ms, to_ms, max_rows,
-    )
-    .await
+    Ok((sources, markers))
 }
+
+/// What `route_sources` routes over: every tstore file and readable marker
+/// (the routes borrow from it - [`Self::routes`]).
+pub(crate) struct Routing {
+    tstore_files: Vec<TstoreFile>,
+    checked: Vec<CheckedManifest>,
+}
+
+impl Routing {
+    pub(crate) fn new(sources: &[TstoreSource], markers: &FoundManifests) -> Self {
+        Self {
+            tstore_files: sources.iter().map(|s| s.file.clone()).collect(),
+            checked: markers.found.iter().map(|f| f.checked.clone()).collect(),
+        }
+    }
+
+    /// `route_sources`' order: later-written sources come later.
+    pub(crate) fn routes<'a>(&'a self, markers: &'a FoundManifests) -> Vec<SourceRoute<'a>> {
+        route_sources(&self.tstore_files, &self.checked, &markers.unreadable)
+    }
+
+    /// The index (in the `sources` passed to [`Self::new`]) of a Tstore route.
+    pub(crate) fn tstore_index(&self, route: &SourceRoute<'_>) -> usize {
+        self.tstore_files
+            .iter()
+            .position(|f| route.tstore.is_some_and(|t| std::ptr::eq(f, t)))
+            .expect("a Tstore route points at one of the passed files")
+    }
+
+    /// The index (in `markers.found`) of an Archive route's marker.
+    pub(crate) fn archive_index(&self, manifest: &CheckedManifest) -> usize {
+        self.checked
+            .iter()
+            .position(|c| std::ptr::eq(c, manifest))
+            .expect("an Archive route points at one of the passed markers")
+    }
+}
+
+/// Merged result rows: per `ptime`, the index (in `routes`) of the source the
+/// row came from and its values.
+pub(crate) type Merged = BTreeMap<i64, (usize, Vec<Option<f64>>)>;
 
 /// A candidate tstore file as seen when routing. It is **not** kept open: the
 /// file is re-opened only when its own turn to be read comes.
-struct TstoreSource {
-    name: String,
-    path: PathBuf,
-    file: TstoreFile,
+pub(crate) struct TstoreSource {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    /// As listed (the second tier's decimation re-opens it with
+    /// [`crate::plan::plan_routed_file`]).
+    pub(crate) info: DataFileInfo,
+    pub(crate) file: TstoreFile,
 }
 
 /// Look at every candidate tstore file one at a time (open, take its id and
@@ -198,6 +256,7 @@ async fn list_tstore_files(
         sources.push(TstoreSource {
             name,
             path: file.path.clone(),
+            info: file.clone(),
             file: TstoreFile {
                 source,
                 data_version,
@@ -212,7 +271,7 @@ async fn list_tstore_files(
 
 /// Re-open one tstore file for its turn, read it, and close it again (also on
 /// an error). A different file id than when routing = replaced in between.
-async fn read_tstore_source(
+pub(crate) async fn read_tstore_source(
     place: &DataPlace,
     source: &TstoreSource,
     group_key: &str,
@@ -265,22 +324,74 @@ async fn read_routed(
     to_ms: i64,
     max_rows: usize,
 ) -> Result<RawRange, TsQueryError> {
-    let tstore_files: Vec<TstoreFile> = sources.iter().map(|s| s.file.clone()).collect();
-    let checked: Vec<CheckedManifest> = markers.found.iter().map(|f| f.checked.clone()).collect();
-    let routes = route_sources(&tstore_files, &checked, &markers.unreadable);
-
+    let routing = Routing::new(sources, markers);
+    let routes = routing.routes(markers);
     let gaps = find_gaps(&routes, markers, group_key, from_ms, to_ms);
+    let merged = merge_routes(
+        place,
+        sources,
+        markers,
+        &routing,
+        &routes,
+        0..routes.len(),
+        group_key,
+        tag_keys,
+        from_ms,
+        to_ms,
+        max_rows,
+        None,
+    )
+    .await?;
+    check_gaps(&gaps, &merged)?;
 
-    // Each row with the index (in `routes`) of the source it came from.
-    let mut merged: BTreeMap<i64, (usize, Vec<Option<f64>>)> = BTreeMap::new();
-    for (order, route) in routes.iter().enumerate() {
+    Ok(RawRange {
+        tag_keys: tag_keys.to_vec(),
+        rows: merged
+            .into_iter()
+            .map(|(ptime_ms, (_, values))| RawRow { ptime_ms, values })
+            .collect(),
+        gaps: raw_gaps(&gaps),
+    })
+}
+
+/// The rows of the routes at `orders` (ascending - a later source's whole
+/// row replaces an earlier one's) in `[from_ms, to_ms]`, at most `max_rows`
+/// merged rows (more is [`TsQueryError::TooManyRows`]). Missing routes add
+/// nothing; gaps are the caller's ([`check_gaps`]).
+///
+/// `spans` (by order; `read_range` gives `None`): each source is read only
+/// inside its `[first, last]` fixed when planning, a `None` entry = not read
+/// (`crate::archive_decimate`'s fixed spans).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn merge_routes(
+    place: &DataPlace,
+    sources: &[TstoreSource],
+    markers: &FoundManifests,
+    routing: &Routing,
+    routes: &[SourceRoute<'_>],
+    orders: impl IntoIterator<Item = usize>,
+    group_key: &str,
+    tag_keys: &[String],
+    from_ms: i64,
+    to_ms: i64,
+    max_rows: usize,
+    spans: Option<&[Option<(i64, i64)>]>,
+) -> Result<Merged, TsQueryError> {
+    let mut merged = Merged::new();
+    for order in orders {
+        let route = &routes[order];
+        let (from_ms, to_ms) = match spans.map(|spans| spans[order]) {
+            None => (from_ms, to_ms),
+            Some(None) => continue,
+            Some(Some((first, last))) => (from_ms.max(first), to_ms.min(last)),
+        };
+        if from_ms > to_ms {
+            continue;
+        }
         let rows = match route.tier {
             Tier::Missing => continue,
             Tier::Tstore => {
-                let index = tstore_files
-                    .iter()
-                    .position(|f| route.tstore.is_some_and(|t| std::ptr::eq(f, t)))
-                    .expect("a Tstore route points at one of the passed files");
+                let index = routing.tstore_index(route);
                 read_tstore_source(
                     place,
                     &sources[index],
@@ -293,10 +404,7 @@ async fn read_routed(
                 .await?
             }
             Tier::Archive(manifest) => {
-                let index = checked
-                    .iter()
-                    .position(|c| std::ptr::eq(c, manifest))
-                    .expect("an Archive route points at one of the passed markers");
+                let index = routing.archive_index(manifest);
                 read_archived(
                     &markers.found[index],
                     group_key,
@@ -320,34 +428,29 @@ async fn read_routed(
         }
     }
 
-    check_gaps(&gaps, &merged)?;
+    Ok(merged)
+}
 
-    Ok(RawRange {
-        tag_keys: tag_keys.to_vec(),
-        rows: merged
-            .into_iter()
-            .map(|(ptime_ms, (_, values))| RawRow { ptime_ms, values })
-            .collect(),
-        gaps: gaps
-            .iter()
-            .map(|gap| RawGap {
-                start_ms: gap.start_ms,
-                end_ms: gap.end_ms,
-                source: gap.label.clone(),
-            })
-            .collect(),
-    })
+/// The public form of `gaps` ([`RawRange::gaps`]).
+pub(crate) fn raw_gaps(gaps: &[Gap]) -> Vec<RawGap> {
+    gaps.iter()
+        .map(|gap| RawGap {
+            start_ms: gap.start_ms,
+            end_ms: gap.end_ms,
+            source: gap.label.clone(),
+        })
+        .collect()
 }
 
 /// A source with nothing readable (module doc "Gaps that would hide a newer
 /// value").
-struct Gap {
+pub(crate) struct Gap {
     /// Its index in `route_sources`' order; `None` = write order unknown (only
     /// unreadable markers), so every source's row in the span is affected.
-    order: Option<usize>,
+    pub(crate) order: Option<usize>,
     /// The `ptime` span it may hold, half-open `[start_ms, end_ms)`.
-    start_ms: i64,
-    end_ms: i64,
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
     /// `<stem>`(id) for the message.
     label: String,
     /// The marker that decided the span (for the error's path).
@@ -357,7 +460,7 @@ struct Gap {
 impl Gap {
     /// Whether a result row at `ptime_ms` from the source at `order` should
     /// have been this source's value.
-    fn hides(&self, ptime_ms: i64, order: usize) -> bool {
+    pub(crate) fn hides(&self, ptime_ms: i64, order: usize) -> bool {
         self.start_ms <= ptime_ms
             && ptime_ms < self.end_ms
             && self.order.is_none_or(|gap| order < gap)
@@ -369,7 +472,7 @@ fn source_label(stem: &str, file_id: Option<&str>) -> String {
 }
 
 /// Every gap that may touch `[from_ms, to_ms]` for `group_key`.
-fn find_gaps(
+pub(crate) fn find_gaps(
     routes: &[SourceRoute<'_>],
     markers: &FoundManifests,
     group_key: &str,
@@ -459,25 +562,29 @@ fn find_gaps(
 }
 
 /// [`TsQueryError::Archive`] if a result row should have been a gap's value.
-fn check_gaps(
-    gaps: &[Gap],
-    merged: &BTreeMap<i64, (usize, Vec<Option<f64>>)>,
-) -> Result<(), TsQueryError> {
+pub(crate) fn check_gaps(gaps: &[Gap], merged: &Merged) -> Result<(), TsQueryError> {
     for gap in gaps {
         if let Some((ptime_ms, _)) = merged
             .range(gap.start_ms..gap.end_ms)
             .find(|(ptime_ms, (order, _))| gap.hides(**ptime_ms, *order))
         {
-            return Err(TsQueryError::Archive {
-                path: gap.path.clone(),
-                message: format!(
-                    "2 段目の元 {} を読めず、その範囲の値を確かめられません（ptime {ptime_ms} に前に書かれた元の値があります）",
-                    gap.label
-                ),
-            });
+            return Err(gap.error(*ptime_ms));
         }
     }
     Ok(())
+}
+
+impl Gap {
+    /// The error for a row at `ptime_ms` this gap should have replaced.
+    pub(crate) fn error(&self, ptime_ms: i64) -> TsQueryError {
+        TsQueryError::Archive {
+            path: self.path.clone(),
+            message: format!(
+                "2 段目の元 {} を読めず、その範囲の値を確かめられません（ptime {ptime_ms} に前に書かれた元の値があります）",
+                self.label
+            ),
+        }
+    }
 }
 
 /// Width of the estimated span before the name date's UTC midnight: tstore's
@@ -516,7 +623,7 @@ fn estimated_span(stem: &str) -> (i64, i64) {
 
 /// One archived source's rows for `group_key` in `[from_ms, to_ms]`, at most
 /// `max_rows` (more is [`TsQueryError::TooManyRows`]).
-async fn read_archived(
+pub(crate) async fn read_archived(
     marker: &FoundManifest,
     group_key: &str,
     tag_keys: &[String],

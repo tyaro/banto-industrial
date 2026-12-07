@@ -164,6 +164,60 @@ pub(crate) async fn plan_file(
     }
 }
 
+/// [`plan_file`] for a tstore source the second tier routed to tstore
+/// ([`crate::archive_decimate`]): the file must still be initialized and carry
+/// the `file_id` seen when routing (`expected_file_id`, `None` = an old file
+/// without one), else it was replaced in between ([`TsQueryError::IncompatibleFile`],
+/// the same rule as `archive_raw`'s re-open). `Ok(None)` = no `group_key` here.
+pub(crate) async fn plan_routed_file(
+    place: &DataPlace,
+    info: &DataFileInfo,
+    group_key: &str,
+    tag_keys: &[String],
+    expected_file_id: Option<&str>,
+) -> Result<Option<FilePlan>, TsQueryError> {
+    let path = info.path.as_path();
+    let file = open_file(place, info).await?;
+    let replaced = || TsQueryError::IncompatibleFile {
+        path: path.to_path_buf(),
+        message: "ファイルが読み分けの後で差し替えられました".to_string(),
+    };
+    let checked = async {
+        if is_uninitialized(file.pool())
+            .await
+            .map_err(|e| incompatible(path, e))?
+        {
+            return Err(replaced());
+        }
+        let file_id: Option<String> =
+            sqlx::query_scalar("SELECT value FROM tstore_meta WHERE key = 'file_id'")
+                .fetch_optional(file.pool())
+                .await
+                .map_err(|e| incompatible(path, e))?;
+        if file_id.as_deref() != expected_file_id {
+            return Err(replaced());
+        }
+        plan_opened(&file, path, group_key, tag_keys).await
+    }
+    .await;
+    match checked {
+        Ok(Some((table_name, period_ms, columns))) => Ok(Some(FilePlan {
+            file,
+            table_name,
+            period_ms,
+            columns,
+        })),
+        Ok(None) => {
+            file.close().await;
+            Ok(None)
+        }
+        Err(error) => {
+            file.close().await;
+            Err(error)
+        }
+    }
+}
+
 type PlanParts = (String, i64, Vec<Option<String>>);
 
 async fn plan_opened(

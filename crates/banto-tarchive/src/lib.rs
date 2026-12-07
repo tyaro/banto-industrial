@@ -143,7 +143,9 @@ pub use raw_parquet::{
     RawGroup, RawGroupMetadata, RawParquetError, RawParquetWriter, RawRow, WrittenArtifact,
     RAW_FORMAT_VERSION, RAW_METADATA_KEY,
 };
-pub use raw_read::{read_raw_rows, read_raw_tags, RawRead, RawReadError};
+pub use raw_read::{
+    peek_raw_group, read_raw_rows, read_raw_tags, visit_raw_tags, RawRead, RawReadError, RawVisit,
+};
 pub use rollup::{
     is_numeric_data_type, roll_up, rollup_bucket_start, AggPiece, Integration, PrevValue,
     RolledBucket, RollupError, RollupSpec, STRING_DATA_TYPE,

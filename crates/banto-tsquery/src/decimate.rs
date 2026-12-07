@@ -63,6 +63,21 @@
 //! acceptable here because a near-native-resolution zoom is close enough to
 //! "show me the raw data" that missing points already read visually as a
 //! wider gap between plotted points, without needing an explicit marker.
+//!
+//! ## Second tier (#1306 読み出し ③a)
+//!
+//! With [`crate::TsQuery::with_archive`], [`crate::archive_decimate`] runs
+//! instead of [`read_decimated`] here, reusing this module's pieces (input
+//! checks, bin width, grid, per-file `GROUP BY`, envelope bins) so a closed
+//! day decimates the same from SQLite and from Parquet. Per source: a tstore
+//! source is still binned by SQLite's `GROUP BY` ([`accumulate_plan`]); a
+//! Parquet source is read row by row and folded into the same bins in Rust
+//! ([`bin_index`]/[`add_sample`] - the same `floor((ptime - from_ms) /
+//! bin_ms)`), never holding its rows. Sources whose time spans intersect are
+//! first merged row by row (the later-written source's whole row, as
+//! `read_range`), then binned. `period_ms` comes from each source's own
+//! metadata (`tstore_groups` or the Parquet's), and the passthrough is built
+//! from the merged raw rows. See that module's doc.
 
 use banto_tstore::DataPlace;
 
@@ -89,6 +104,30 @@ pub(crate) async fn read_decimated(
     to_ms: i64,
     target_bins: usize,
 ) -> Result<DecimatedRange, TsQueryError> {
+    check_input(from_ms, to_ms, target_bins)?;
+
+    // `from_ms`/`to_ms` are used as-is from here on - both for choosing
+    // files and for every SQL comparison - so a stored row whose `ptime_ms`
+    // lies in the requested range is always a candidate, however extreme the
+    // range (`TsWriter::append` does not restrict `ptime_ms`, so such rows
+    // can exist). The only arithmetic that could overflow `i64` - the width
+    // of the range, the bin width/count and each row's bin index - is done
+    // in `i128` on the Rust side (`raw_bin_ms`/`bin_starts`) or with an
+    // overflow-free decomposition inside SQLite (`binned_sql`).
+    let files = candidate_files(place, from_ms, to_ms)?;
+    let plans = plan_files(place, &files, group_key, tag_keys).await?;
+    let result = decimate_plans(&plans, tag_keys, from_ms, to_ms, target_bins).await;
+    close_plans(plans).await;
+    result
+}
+
+/// The argument checks shared with the second-tier path
+/// ([`crate::archive_decimate`]), done before any file is touched.
+pub(crate) fn check_input(
+    from_ms: i64,
+    to_ms: i64,
+    target_bins: usize,
+) -> Result<(), TsQueryError> {
     if from_ms > to_ms {
         return Err(TsQueryError::InvalidInput(format!(
             "from_ms ({from_ms}) は to_ms ({to_ms}) 以下である必要があります"
@@ -104,20 +143,7 @@ pub(crate) async fn read_decimated(
             "target_bins が上限を超えています: {target_bins}（上限 {MAX_TARGET_BINS}）"
         )));
     }
-
-    // `from_ms`/`to_ms` are used as-is from here on - both for choosing
-    // files and for every SQL comparison - so a stored row whose `ptime_ms`
-    // lies in the requested range is always a candidate, however extreme the
-    // range (`TsWriter::append` does not restrict `ptime_ms`, so such rows
-    // can exist). The only arithmetic that could overflow `i64` - the width
-    // of the range, the bin width/count and each row's bin index - is done
-    // in `i128` on the Rust side (`raw_bin_ms`/`bin_starts`) or with an
-    // overflow-free decomposition inside SQLite (`binned_sql`).
-    let files = candidate_files(place, from_ms, to_ms)?;
-    let plans = plan_files(place, &files, group_key, tag_keys).await?;
-    let result = decimate_plans(&plans, tag_keys, from_ms, to_ms, target_bins).await;
-    close_plans(plans).await;
-    result
+    Ok(())
 }
 
 /// The query over already-opened `plans` (closed by the caller afterwards -
@@ -142,6 +168,7 @@ async fn decimate_plans(
             bin_ms: raw_bin_ms,
             from_ms,
             to_ms,
+            gaps: Vec::new(),
         });
     }
 
@@ -156,6 +183,7 @@ async fn decimate_plans(
             bin_ms,
             from_ms,
             to_ms,
+            gaps: Vec::new(),
         });
     }
 
@@ -191,6 +219,7 @@ async fn decimate_plans(
         bin_ms,
         from_ms,
         to_ms,
+        gaps: Vec::new(),
     })
 }
 
@@ -212,14 +241,14 @@ async fn decimate_plans(
 /// result has more than `target_bins` bins (documented on
 /// [`crate::TsQuery::read_decimated`]). That count is the fewest `i64`-wide
 /// bins that can cover the whole requested range.
-fn raw_bin_ms(from_ms: i64, to_ms: i64, target_bins: usize) -> i64 {
+pub(crate) fn raw_bin_ms(from_ms: i64, to_ms: i64, target_bins: usize) -> i64 {
     let width = i128::from(to_ms) - i128::from(from_ms) + 1;
     let target_bins = target_bins as i128;
     let ceil = (width + target_bins - 1) / target_bins;
     i64::try_from(ceil).unwrap_or(i64::MAX).max(1)
 }
 
-fn build_gap_bins(
+pub(crate) fn build_gap_bins(
     from_ms: i64,
     to_ms: i64,
     bin_ms: i64,
@@ -344,13 +373,15 @@ fn binned_sql(table_name: &str, present: &[(usize, &str)], with_sum: bool) -> St
 
 /// Run [`binned_sql`] against one file. Bind order follows the `?`s in
 /// [`binned_sql`]'s text: `qf`, `b`, `rf` (outer select), then `b`, `b`,
-/// `from_ms`, `to_ms` (inner select).
+/// and the rows read, `read_ms` (inner select). The grid stays
+/// `from_ms + i * bin_ms` whatever `read_ms` is.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_bin_rows(
     pool: &sqlx::SqlitePool,
     table_name: &str,
     present: &[(usize, &str)],
     from_ms: i64,
-    to_ms: i64,
+    read_ms: (i64, i64),
     bin_ms: i64,
     with_sum: bool,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> {
@@ -367,8 +398,8 @@ async fn fetch_bin_rows(
     .bind(from_r)
     .bind(bin_ms)
     .bind(bin_ms)
-    .bind(from_ms)
-    .bind(to_ms)
+    .bind(read_ms.0)
+    .bind(read_ms.1)
     .fetch_all(pool)
     .await
 }
@@ -381,7 +412,13 @@ async fn fetch_binned(
     bin_ms: i64,
 ) -> Result<Vec<Bin>, TsQueryError> {
     let (starts, acc) = fetch_accumulated(plans, tag_count, from_ms, to_ms, bin_ms, false).await?;
-    Ok(starts
+    Ok(envelope_bins(starts, acc))
+}
+
+/// Every bin of the aligned grid from the merged per-bin accumulators
+/// (`None` = [`BinValue::Gap`]).
+pub(crate) fn envelope_bins(starts: Vec<i64>, acc: Vec<Vec<SumAccumulator>>) -> Vec<Bin> {
+    starts
         .into_iter()
         .zip(acc)
         .map(|(ptime_ms, slots)| Bin {
@@ -397,7 +434,30 @@ async fn fetch_binned(
                 })
                 .collect(),
         })
-        .collect())
+        .collect()
+}
+
+/// The bin index of `ptime_ms` in the grid `from_ms + i * bin_ms` (the same
+/// `floor((ptime - from_ms) / bin_ms)` as [`binned_sql`], in `i128`), or
+/// `None` outside `[0, num_bins)` - for rows binned in Rust (the second
+/// tier's Parquet sources, [`crate::archive_decimate`]).
+pub(crate) fn bin_index(
+    ptime_ms: i64,
+    from_ms: i64,
+    bin_ms: i64,
+    num_bins: usize,
+) -> Option<usize> {
+    let index = (i128::from(ptime_ms) - i128::from(from_ms)).div_euclid(i128::from(bin_ms));
+    usize::try_from(index).ok().filter(|&i| i < num_bins)
+}
+
+/// Add one sample to a bin's accumulator (count 1, `sum` left `0.0` - the
+/// envelope path only).
+pub(crate) fn add_sample(slot: &mut SumAccumulator, value: f64) {
+    *slot = Some(match *slot {
+        Some((min, max, count, sum)) => (min.min(value), max.max(value), count + 1, sum),
+        None => (value, value, 1, 0.0),
+    });
 }
 
 /// The shared per-file `GROUP BY` + cross-file merge: returns every bin start
@@ -415,9 +475,28 @@ pub(crate) async fn fetch_accumulated(
     let starts = bin_starts(from_ms, to_ms, bin_ms)?;
     let num_bins = starts.len();
     let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_count]; num_bins];
-    let stride = if with_sum { 4 } else { 3 };
-
     for plan in plans {
+        accumulate_plan(plan, from_ms, (from_ms, to_ms), bin_ms, with_sum, &mut acc).await?;
+    }
+    Ok((starts, acc))
+}
+
+/// One file's `GROUP BY` merged into `acc` (one entry per bin of the grid
+/// `from_ms + i * bin_ms`, each `tag_count` long) - [`fetch_accumulated`]'s
+/// per-file step, also used per tstore source by the second-tier path, which
+/// reads only the rows in `read_ms` (inclusive, inside the grid's range; the
+/// span fixed when it planned, `archive_decimate`).
+pub(crate) async fn accumulate_plan(
+    plan: &FilePlan,
+    from_ms: i64,
+    read_ms: (i64, i64),
+    bin_ms: i64,
+    with_sum: bool,
+    acc: &mut [Vec<SumAccumulator>],
+) -> Result<(), TsQueryError> {
+    let num_bins = acc.len();
+    let stride = if with_sum { 4 } else { 3 };
+    {
         let present: Vec<(usize, &str)> = plan
             .columns
             .iter()
@@ -425,7 +504,7 @@ pub(crate) async fn fetch_accumulated(
             .filter_map(|(tag_index, column)| column.as_deref().map(|c| (tag_index, c)))
             .collect();
         if present.is_empty() {
-            continue;
+            return Ok(());
         }
 
         let rows = fetch_bin_rows(
@@ -433,7 +512,7 @@ pub(crate) async fn fetch_accumulated(
             &plan.table_name,
             &present,
             from_ms,
-            to_ms,
+            read_ms,
             bin_ms,
             with_sum,
         )
@@ -476,7 +555,7 @@ pub(crate) async fn fetch_accumulated(
         }
     }
 
-    Ok((starts, acc))
+    Ok(())
 }
 
 async fn fetch_raw_passthrough(
@@ -720,7 +799,7 @@ mod tests {
                     "samples_1",
                     &[(0, "c0")],
                     from_ms,
-                    i64::MAX,
+                    (from_ms, i64::MAX),
                     bin_ms,
                     false,
                 )
