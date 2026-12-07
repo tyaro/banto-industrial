@@ -14,10 +14,13 @@
 //! archive_read_bench read     <dir> <case>       # 1 ケースを 1 回読み、1 行の JSON を出す
 //! ```
 //!
-//! シナリオ: `s16x31`（16 タグ・1 秒周期・31 日）、`w500x1`（500 タグ・1 秒周期・1 日）。
+//! シナリオ: `s16x31`（16 タグ・1 秒周期・31 日）、`w500x1`（500 タグ・1 秒周期・1 日・1 グループ `g1`）、
+//! `w500s100`（`w500x1` と同じ値・タグ・種で、100 タグのグループ `g0`〜`g4` に分けて書く）。
 //! 値は決まった種の正弦＋小さなノイズ（再現できる）。
 //!
-//! ケース: `<scenario>:<kind>:<span>:<param>[:noarchive][:tags=N]`（`tags=N` は先頭 N タグだけ読む）。`kind` は `decimated`（param =
+//! ケース: `<scenario>:<kind>:<span>:<param>[:noarchive][:tags=N | :sel=...]`（`tags=N` は先頭 N タグだけ読む。
+//! 複数グループのシナリオは `sel=g0.16`＝g0 の先頭 16、`sel=spread.16`＝全グループへ均等に計 16、`sel=all`＝全タグ。
+//! グループごとに読みを呼び、時間は合計、ピークはプロセス全体）。`kind` は `decimated`（param =
 //! 目標の本数）・`stats`（和あり。param = 幅 `1h`/`1m`/`1s`）・`minmax`（同）・`range`（param は
 //! `cap`＝期間 CSV の 10 万行の上限、`nocap`＝上限なし）。`span` は `1d`・`7d`・`31d`・`1h`・`6h`。
 //! 1 プロセス 1 ケース（ピークが混ざらない）。読む前のピークも出す。
@@ -38,10 +41,11 @@ use tokio::sync::watch;
 const DAY_MS: i64 = 86_400_000;
 /// 2026-07-12T00:00:00Z（UTC オフセット 0 で書くので現地日付もこの日）。
 const BASE_MS: i64 = 20_646 * DAY_MS;
-const GROUP: &str = "g1";
 
 struct Scenario {
     tags: usize,
+    /// 1 グループあたりのタグ数（`tags` を割り切る）。グループのキーは 1 つなら `g1`、複数なら `g0`〜。
+    group_size: usize,
     days: i64,
     max_buffered_rows: usize,
 }
@@ -50,15 +54,36 @@ fn scenario(name: &str) -> Scenario {
     match name {
         "s16x31" => Scenario {
             tags: 16,
+            group_size: 16,
             days: 31,
             max_buffered_rows: 5_000,
         },
         "w500x1" => Scenario {
             tags: 500,
+            group_size: 500,
+            days: 1,
+            max_buffered_rows: 200,
+        },
+        "w500s100" => Scenario {
+            tags: 500,
+            group_size: 100,
             days: 1,
             max_buffered_rows: 200,
         },
         other => panic!("未知のシナリオ: {other}"),
+    }
+}
+
+impl Scenario {
+    fn group_count(&self) -> usize {
+        self.tags / self.group_size
+    }
+    fn group_key(&self, g: usize) -> String {
+        if self.group_count() == 1 {
+            "g1".into()
+        } else {
+            format!("g{g}")
+        }
     }
 }
 
@@ -100,21 +125,23 @@ async fn generate(dir: PathBuf, name: &str) {
     let sc = scenario(name);
     std::fs::create_dir_all(&dir).unwrap();
     let config = StoreConfig {
-        groups: vec![GroupConfig {
-            key: GROUP.into(),
-            name: "G1".into(),
-            period_ms: 1_000,
-            tags: tag_keys(sc.tags)
-                .into_iter()
-                .map(|k| TagColumn {
-                    name: format!("Tag {k}"),
-                    key: k,
-                    data_type: "f32".into(),
-                    unit: Some("MPa".into()),
-                    decimals: 2,
-                })
-                .collect(),
-        }],
+        groups: (0..sc.group_count())
+            .map(|g| GroupConfig {
+                key: sc.group_key(g),
+                name: format!("G{g}"),
+                period_ms: 1_000,
+                tags: tag_keys(sc.tags)[g * sc.group_size..(g + 1) * sc.group_size]
+                    .iter()
+                    .map(|k| TagColumn {
+                        name: format!("Tag {k}"),
+                        key: k.clone(),
+                        data_type: "f32".into(),
+                        unit: Some("MPa".into()),
+                        decimals: 2,
+                    })
+                    .collect(),
+            })
+            .collect(),
     };
     let clock = Arc::new(ManualClock::new(BASE_MS, 0));
     let options = WriterOptions {
@@ -137,7 +164,13 @@ async fn generate(dir: PathBuf, name: &str) {
                     Some((v * 100.0).round() / 100.0)
                 })
                 .collect();
-            writer.append(GROUP, t, &values).await.expect("append");
+            for g in 0..sc.group_count() {
+                let vs = &values[g * sc.group_size..(g + 1) * sc.group_size];
+                writer
+                    .append(&sc.group_key(g), t, vs)
+                    .await
+                    .expect("append");
+            }
         }
         eprintln!("day {day} done ({:.0}s)", started.elapsed().as_secs_f64());
     }
@@ -198,6 +231,43 @@ fn parse_bin(s: &str) -> i64 {
     }
 }
 
+/// `sel=g0.16`（グループ g0 の先頭 16 タグ）・`sel=spread.16`（全グループから均等に合計 16。
+/// 各グループの先頭から取る）・`sel=all`（全タグ）。なければ `tags=N`（先頭 N タグ、1 グループだけのシナリオ用）。
+fn read_targets(sc: &Scenario, extras: &[&str]) -> Vec<(String, Vec<String>)> {
+    let all = tag_keys(sc.tags);
+    let group_keys = |g: usize, n: usize| -> Vec<String> {
+        all[g * sc.group_size..g * sc.group_size + n].to_vec()
+    };
+    if let Some(sel) = extras.iter().find_map(|e| e.strip_prefix("sel=")) {
+        if sel == "all" {
+            return (0..sc.group_count())
+                .map(|g| (sc.group_key(g), group_keys(g, sc.group_size)))
+                .collect();
+        }
+        let (name, n) = sel.split_once('.').expect("sel=<g?|spread>.<N>");
+        let n: usize = n.parse().unwrap();
+        if name == "spread" {
+            let gc = sc.group_count();
+            return (0..gc)
+                .map(|g| (g, n / gc + usize::from(g < n % gc)))
+                .filter(|(_, c)| *c > 0)
+                .map(|(g, c)| (sc.group_key(g), group_keys(g, c)))
+                .collect();
+        }
+        let g: usize = name.strip_prefix('g').expect("g<N>").parse().unwrap();
+        return vec![(sc.group_key(g), group_keys(g, n))];
+    }
+    let n = extras
+        .iter()
+        .find_map(|e| e.strip_prefix("tags="))
+        .map_or(sc.tags, |n| n.parse().unwrap());
+    assert!(
+        sc.group_count() == 1,
+        "複数グループのシナリオは sel= を指定"
+    );
+    vec![(sc.group_key(0), tag_keys(n))]
+}
+
 async fn read(dir: PathBuf, case: &str) {
     let parts: Vec<&str> = case.split(':').collect();
     assert!(
@@ -208,10 +278,8 @@ async fn read(dir: PathBuf, case: &str) {
     let (kind, span_s, param) = (parts[1], parts[2], parts[3]);
     let extras = &parts[4.min(parts.len())..];
     let no_archive = extras.contains(&"noarchive");
-    let tag_count = extras
-        .iter()
-        .find_map(|e| e.strip_prefix("tags="))
-        .map_or(sc.tags, |n| n.parse().unwrap());
+    // 読む組（グループのキー, タグ）。`sel=` がなければ先頭の `tags=N` を 1 グループ（g1）で読む。
+    let targets = read_targets(&sc, extras);
     let span = parse_span(span_s);
     // 31 日は先頭から。それ以外は 10 日目（w500x1 は 1 日だけなので先頭）。時間の幅は 3 時から。
     let mut from = if sc.days == 1 || span == 31 * DAY_MS {
@@ -228,39 +296,60 @@ async fn read(dir: PathBuf, case: &str) {
     if !no_archive {
         q = q.with_archive(archive_root(&place));
     }
-    let keys = tag_keys(tag_count);
     let (peak_ws0, peak_pf0) = mem();
     let started = Instant::now();
-    let outcome: Result<String, String> = match kind {
-        "decimated" => q
-            .read_decimated(GROUP, &keys, from, to, param.parse().unwrap())
-            .await
-            .map(|r| format!("bins={}", r.bins.len()))
-            .map_err(|e| e.to_string()),
-        "stats" | "minmax" => {
-            let bin = parse_bin(param);
-            let r = if kind == "stats" {
-                q.read_binned_stats(GROUP, &keys, from, to, bin).await
-            } else {
-                q.read_binned_min_max(GROUP, &keys, from, to, bin).await
-            };
-            r.map(|r| format!("bins={} gaps={}", r.bins.len(), r.gaps.len()))
-                .map_err(|e| e.to_string())
-        }
-        "range" => {
-            // `None` は tsquery の既定の上限（10 万行）になるので、`nocap` は上限を外す大きな値を渡す。
-            let cap = if param == "cap" {
-                Some(100_000)
-            } else {
-                Some(usize::MAX)
-            };
-            q.read_range(GROUP, &keys, from, to, cap)
+    // グループごとに 1 回ずつ読む（画面・期間 CSV の読みもグループごと）。時間は合計、詳細は合算。
+    let mut outcome: Result<String, String> = Ok(String::new());
+    let (mut a_total, mut b_total) = (0usize, 0usize);
+    for (group, keys) in &targets {
+        let r: Result<(usize, usize), String> = match kind {
+            "decimated" => q
+                .read_decimated(group, keys, from, to, param.parse().unwrap())
                 .await
-                .map(|r| format!("rows={} gaps={}", r.rows.len(), r.gaps.len()))
-                .map_err(|e| e.to_string())
+                .map(|r| (r.bins.len(), 0))
+                .map_err(|e| e.to_string()),
+            "stats" | "minmax" => {
+                let bin = parse_bin(param);
+                let r = if kind == "stats" {
+                    q.read_binned_stats(group, keys, from, to, bin).await
+                } else {
+                    q.read_binned_min_max(group, keys, from, to, bin).await
+                };
+                r.map(|r| (r.bins.len(), r.gaps.len()))
+                    .map_err(|e| e.to_string())
+            }
+            "range" => {
+                // `None` は tsquery の既定の上限（10 万行）になるので、`nocap` は上限を外す大きな値を渡す。
+                let cap = if param == "cap" {
+                    Some(100_000)
+                } else {
+                    Some(usize::MAX)
+                };
+                q.read_range(group, keys, from, to, cap)
+                    .await
+                    .map(|r| (r.rows.len(), r.gaps.len()))
+                    .map_err(|e| e.to_string())
+            }
+            other => panic!("未知の kind: {other}"),
+        };
+        match r {
+            Ok((x, y)) => {
+                a_total += x;
+                b_total += y;
+            }
+            Err(e) => {
+                outcome = Err(format!("{group}: {e}"));
+                break;
+            }
         }
-        other => panic!("未知の kind: {other}"),
-    };
+    }
+    if outcome.is_ok() {
+        let label = if kind == "range" { "rows" } else { "bins" };
+        outcome = Ok(format!(
+            "groups={} {label}={a_total} gaps={b_total}",
+            targets.len()
+        ));
+    }
     let secs = started.elapsed().as_secs_f64();
     let (peak_ws1, peak_pf1) = mem();
     let (ok, detail) = match &outcome {
