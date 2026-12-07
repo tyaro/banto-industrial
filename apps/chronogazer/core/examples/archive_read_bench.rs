@@ -25,9 +25,16 @@
 //! `cap`＝期間 CSV の 10 万行の上限、`nocap`＝上限なし）。`span` は `1d`・`7d`・`31d`・`1h`・`6h`。
 //! 1 プロセス 1 ケース（ピークが混ざらない）。読む前のピークも出す。
 //!
+//! 安全: `generate` は空のフォルダにだけ作り、目印 `.archive-read-bench`（シナリオ・日数・作ったデータファイルの
+//! 一覧の JSON）を置く。`close` は目印へ巡回の結果（書き出した日の数・失敗の数）を追記する。`prune` は目印が無い・
+//! close の記録が無い・失敗がある・書き出した日の数が作った日の数と合わないときは 1 件も消さずに止まり、
+//! 消すのは目印に載ったデータファイルとその `-wal`・`-shm` だけ（レジストリ・設定の DB などは消さない）。
+//! 各日の 2 段目の印が読めることまでは確かめない（公開の口が無いので、close の記録で足りるとする）。
+//! メモリの計測は Windows だけ（ほかは `null`）。
+//!
 //! 実行は release で: `cargo build --release -p chronogazer-core --example archive_read_bench`。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -103,7 +110,9 @@ impl Rng {
     }
 }
 
-fn mem() -> (u64, u64) {
+/// プロセスのピークの（ワーキングセット, ページファイル）バイト。Windows 以外は測れない（`None`）。
+#[cfg(windows)]
+fn mem() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -114,16 +123,75 @@ fn mem() -> (u64, u64) {
         let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         if GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 {
-            (c.PeakWorkingSetSize as u64, c.PeakPagefileUsage as u64)
+            Some((c.PeakWorkingSetSize as u64, c.PeakPagefileUsage as u64))
         } else {
-            (0, 0)
+            None
         }
     }
+}
+
+#[cfg(not(windows))]
+fn mem() -> Option<(u64, u64)> {
+    None
+}
+
+/// 目印のファイル名。`generate` が作り、`close` が追記し、`prune` が読む。
+const MARKER: &str = ".archive-read-bench";
+
+fn marker_path(dir: &Path) -> PathBuf {
+    dir.join(MARKER)
+}
+
+/// 目印と今ある名前から、`prune` が消してよいファイル名を決める（純関数）。
+/// 目印が無い・`close` の記録が無い・失敗がある・書き出した日の数が作った日の数と合わない、は誤り。
+/// 消すのは目印に載ったデータファイルとその `-wal`・`-shm` だけ。
+fn prune_plan(
+    marker: Option<&serde_json::Value>,
+    present: &[String],
+) -> Result<Vec<String>, String> {
+    let m = marker.ok_or("目印（.archive-read-bench）が無い: この道具が作ったデータではない")?;
+    let closed = m.get("closed").ok_or("close の記録が無い")?;
+    let failed = closed
+        .get("failed")
+        .and_then(|v| v.as_u64())
+        .ok_or("close の失敗の数が読めない")?;
+    if failed != 0 {
+        return Err(format!("close に失敗が {failed} 件ある"));
+    }
+    let exported = closed.get("exported").and_then(|v| v.as_u64());
+    let days = m.get("days").and_then(|v| v.as_u64());
+    if exported.is_none() || exported != days {
+        return Err(format!(
+            "書き出した日の数 {exported:?} が作った日の数 {days:?} と合わない"
+        ));
+    }
+    let files = m
+        .get("files")
+        .and_then(|v| v.as_array())
+        .ok_or("目印にファイルの一覧が無い")?;
+    let mut out = Vec::new();
+    for f in files {
+        let f = f.as_str().ok_or("目印のファイル名が文字列でない")?;
+        if f.contains(['/', '\\']) || !f.ends_with(".sqlite3") {
+            return Err(format!("目印のファイル名が不正: {f}"));
+        }
+        for cand in [f.to_string(), format!("{f}-wal"), format!("{f}-shm")] {
+            if present.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn generate(dir: PathBuf, name: &str) {
     let sc = scenario(name);
     std::fs::create_dir_all(&dir).unwrap();
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "generate は空のフォルダにだけ作る: {}",
+        dir.display()
+    );
     let config = StoreConfig {
         groups: (0..sc.group_count())
             .map(|g| GroupConfig {
@@ -175,6 +243,14 @@ async fn generate(dir: PathBuf, name: &str) {
         eprintln!("day {day} done ({:.0}s)", started.elapsed().as_secs_f64());
     }
     writer.close().await.expect("close");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".sqlite3"))
+        .collect();
+    files.sort();
+    let marker = serde_json::json!({"scenario": name, "days": sc.days, "files": files});
+    std::fs::write(marker_path(&dir), marker.to_string()).unwrap();
     println!(
         "{{\"cmd\":\"generate\",\"scenario\":\"{name}\",\"secs\":{:.1}}}",
         started.elapsed().as_secs_f64()
@@ -182,12 +258,17 @@ async fn generate(dir: PathBuf, name: &str) {
 }
 
 async fn close(dir: PathBuf) {
-    let place = DataPlace::Path(dir);
+    let place = DataPlace::Path(dir.clone());
     // 最後の日の 2 日後の昼（UTC）: 全部の日が「締めてよい」になる。
     let clock = ManualClock::new(BASE_MS + 40 * DAY_MS + 12 * 3_600_000, 0);
     let (_tx, rx) = watch::channel(false);
     let started = Instant::now();
     let report = close_pass(&place, &clock, &[], &rx).await;
+    let mut marker = read_marker(&dir).expect("目印が無い: generate で作ったフォルダだけ締める");
+    marker["closed"] = serde_json::json!({
+        "exported": report.exported.len(), "failed": report.failed.len(),
+    });
+    std::fs::write(marker_path(&dir), marker.to_string()).unwrap();
     println!(
         "{{\"cmd\":\"close\",\"secs\":{:.1},\"exported\":{},\"failed\":{:?},\"corrections\":{},\"skipped\":{:?}}}",
         started.elapsed().as_secs_f64(),
@@ -198,17 +279,23 @@ async fn close(dir: PathBuf) {
     );
 }
 
+fn read_marker(dir: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(marker_path(dir)).ok()?).ok()
+}
+
 fn prune(dir: PathBuf) {
-    let mut n = 0;
-    for e in std::fs::read_dir(&dir).unwrap() {
-        let p = e.unwrap().path();
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        if name.contains(".sqlite3") {
-            std::fs::remove_file(&p).unwrap();
-            n += 1;
-        }
+    let present: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    let victims = match prune_plan(read_marker(&dir).as_ref(), &present) {
+        Ok(v) => v,
+        Err(e) => panic!("prune を断る（1 件も消さない）: {e}"),
+    };
+    for n in &victims {
+        std::fs::remove_file(dir.join(n)).unwrap();
     }
-    println!("{{\"cmd\":\"prune\",\"removed\":{n}}}");
+    println!("{{\"cmd\":\"prune\",\"removed\":{}}}", victims.len());
 }
 
 fn parse_span(s: &str) -> i64 {
@@ -296,7 +383,7 @@ async fn read(dir: PathBuf, case: &str) {
     if !no_archive {
         q = q.with_archive(archive_root(&place));
     }
-    let (peak_ws0, peak_pf0) = mem();
+    let m0 = mem();
     let started = Instant::now();
     // グループごとに 1 回ずつ読む（画面・期間 CSV の読みもグループごと）。時間は合計、詳細は合算。
     let mut outcome: Result<String, String> = Ok(String::new());
@@ -351,7 +438,8 @@ async fn read(dir: PathBuf, case: &str) {
         ));
     }
     let secs = started.elapsed().as_secs_f64();
-    let (peak_ws1, peak_pf1) = mem();
+    let m1 = mem();
+    let mb = |v: Option<u64>| v.map(|b| b as f64 / 1048576.0);
     let (ok, detail) = match &outcome {
         Ok(s) => (true, s.clone()),
         Err(e) => (false, e.clone()),
@@ -360,10 +448,10 @@ async fn read(dir: PathBuf, case: &str) {
         "{}",
         serde_json::json!({
             "cmd": "read", "case": case, "ok": ok, "detail": detail, "secs": secs,
-            "peak_ws_before_mb": peak_ws0 as f64 / 1048576.0,
-            "peak_ws_after_mb": peak_ws1 as f64 / 1048576.0,
-            "peak_pf_before_mb": peak_pf0 as f64 / 1048576.0,
-            "peak_pf_after_mb": peak_pf1 as f64 / 1048576.0,
+            "peak_ws_before_mb": mb(m0.map(|m| m.0)),
+            "peak_ws_after_mb": mb(m1.map(|m| m.0)),
+            "peak_pf_before_mb": mb(m0.map(|m| m.1)),
+            "peak_pf_after_mb": mb(m1.map(|m| m.1)),
         })
     );
 }
@@ -377,5 +465,62 @@ async fn main() {
         Some("prune") => prune(PathBuf::from(&args[2])),
         Some("read") => read(PathBuf::from(&args[2]), &args[3]).await,
         _ => eprintln!("usage: archive_read_bench generate|close|prune|read ..."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn present() -> Vec<String> {
+        [
+            "20260712-001.sqlite3",
+            "20260712-001.sqlite3-wal",
+            "20260712-001.sqlite3-shm",
+            "registry.sqlite3",
+            "settings.db",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    fn ok_marker() -> serde_json::Value {
+        json!({"scenario": "w500x1", "days": 1, "files": ["20260712-001.sqlite3"],
+               "closed": {"exported": 1, "failed": 0}})
+    }
+
+    #[test]
+    fn refuses_without_marker_or_close_record_or_with_failures_or_day_mismatch() {
+        assert!(prune_plan(None, &present()).is_err());
+        let mut m = ok_marker();
+        m.as_object_mut().unwrap().remove("closed");
+        assert!(prune_plan(Some(&m), &present()).is_err());
+        let mut m = ok_marker();
+        m["closed"]["failed"] = json!(1);
+        assert!(prune_plan(Some(&m), &present()).is_err());
+        let mut m = ok_marker();
+        m["closed"]["exported"] = json!(0);
+        assert!(prune_plan(Some(&m), &present()).is_err());
+    }
+
+    #[test]
+    fn deletes_only_listed_data_files_and_their_wal_shm() {
+        let v = prune_plan(Some(&ok_marker()), &present()).unwrap();
+        assert_eq!(
+            v,
+            [
+                "20260712-001.sqlite3",
+                "20260712-001.sqlite3-wal",
+                "20260712-001.sqlite3-shm"
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_path_like_names_in_marker() {
+        let mut m = ok_marker();
+        m["files"] = json!(["../x.sqlite3"]);
+        assert!(prune_plan(Some(&m), &present()).is_err());
     }
 }
