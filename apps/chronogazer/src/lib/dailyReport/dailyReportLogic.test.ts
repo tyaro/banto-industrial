@@ -11,6 +11,7 @@ import {
 	buildReportTemplate,
 	canShiftNextDay,
 	columnHeader,
+	DAILY_REPORT_DAY_FIELD,
 	dailyReportErrorMessage,
 	dailyReportQuery,
 	dailyReportRequestFor,
@@ -224,6 +225,20 @@ describe('注記・エラー', () => {
 		const v = new ProviderError({ kind: 'validation', field_errors: [] });
 		expect(dailyReportErrorMessage(v)).toBe(DAILY_REPORT_LIMIT_MESSAGE);
 		expect(dailyReportErrorMessage(new Error('boom'))).toContain('boom');
+		const limit = new ProviderError({
+			kind: 'validation',
+			field_errors: [{ field: 'toMs', message: '期間は 25 時間以内にしてください' }]
+		});
+		expect(dailyReportErrorMessage(limit)).toBe(DAILY_REPORT_LIMIT_MESSAGE);
+	});
+
+	it('単位を変えた日（fromMs の 422）はサーバーの文言をそのまま', () => {
+		const message = 'この日の途中でタグ（タグ ID 3）の単位が変わっているため日報を作れません';
+		const v = new ProviderError({
+			kind: 'validation',
+			field_errors: [{ field: DAILY_REPORT_DAY_FIELD, message }]
+		});
+		expect(dailyReportErrorMessage(v)).toBe(message);
 	});
 
 	it('unknownTagsNote・simulationNote', () => {

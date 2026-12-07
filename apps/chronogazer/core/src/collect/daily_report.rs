@@ -48,6 +48,16 @@
 //!
 //! シミュレーション接続の値は記録されない（`null`）。タグを別グループへ移す前の値は
 //! 読めない（履歴と同じ割り切り）。
+//!
+//! # 単位を変えた日（#1306 読み出し ③b-3 の再レビュー、2026-12-07）
+//!
+//! 日の途中でタグの単位を変えた日は、1 つの列に違う単位の値を並べないよう日報を作らない
+//! （`read_binned_stats` の `TsQueryError::MixedUnit`）。一時的に読めない
+//! （[`Readout::Unavailable`]）とは区別して、期間 CSV と同じく `BantoError::Validation`
+//! （REST は 422）で [`DAILY_REPORT_DAY_FIELD`]（`fromMs`、日を決める要求のフィールド）に
+//! 文言（どのタグかはタグの ID で）を付ける。変わる前と後の単位はログだけ。画面は
+//! `fromMs` の誤りの文言をそのまま出す（ほかの検証の誤りは上限の案内）。2 段目が読めない
+//! （`TsQueryError::Archive`）ときの扱いは ④ の日報の PR で決める（今は `Unavailable`）。
 
 use banto_core::{BantoError, FieldError};
 use banto_tsquery::{TagStat, TsQuery, TsQueryError};
@@ -196,11 +206,18 @@ pub fn validate_daily_report_request(
     }
 }
 
-/// 読み出しが失敗した理由（ログ用。公開する形には載せない）。
+/// 単位を変えた日の誤りを付けるフィールド（日を決める要求のフィールド。ワイヤの綴り）。
+/// 上限の検証の誤り（`tagIds`・`toMs`）とはフィールドで分かれるので、画面はこのフィールドの
+/// 文言だけをそのまま出す。
+pub const DAILY_REPORT_DAY_FIELD: &str = "fromMs";
+
+/// 読み出しが失敗した理由。`MixedUnit` だけ利用者に見せ（422）、ほかはログだけ。
 #[derive(Debug)]
 enum DailyReportReadError {
     Registry(sqlx::Error),
     Store(TsQueryError),
+    /// 日の途中で同じタグの単位が元によって違う（[`TsQueryError::MixedUnit`]）。
+    MixedUnit(TsQueryError),
 }
 
 impl std::fmt::Display for DailyReportReadError {
@@ -208,7 +225,35 @@ impl std::fmt::Display for DailyReportReadError {
         match self {
             Self::Registry(err) => write!(f, "レジストリ: {err}"),
             Self::Store(err) => write!(f, "データファイル: {err}"),
+            Self::MixedUnit(err) => write!(f, "単位: {err}"),
         }
+    }
+}
+
+/// `banto_tsquery` の誤りを日報の誤りに写す。
+fn store_error(err: TsQueryError) -> DailyReportReadError {
+    match err {
+        err @ TsQueryError::MixedUnit { .. } => DailyReportReadError::MixedUnit(err),
+        err => DailyReportReadError::Store(err),
+    }
+}
+
+/// 単位を変えた日の誤り（422、[`DAILY_REPORT_DAY_FIELD`]）。`tag_key` は `tag:<id>`。
+fn mixed_unit_error(err: &TsQueryError) -> BantoError {
+    let tag = match err {
+        TsQueryError::MixedUnit { tag_key, .. } => tag_key
+            .strip_prefix("tag:")
+            .map(|id| format!("（タグ ID {id}）"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    BantoError::Validation {
+        field_errors: vec![field_error(
+            DAILY_REPORT_DAY_FIELD,
+            format!(
+                "この日の途中でタグ{tag}の単位が変わっているため日報を作れません（変わる前と後の単位は管理者がログで確認できます）"
+            ),
+        )],
     }
 }
 
@@ -308,7 +353,7 @@ async fn read_daily_report(
                 DAILY_REPORT_BIN_MS,
             )
             .await
-            .map_err(DailyReportReadError::Store)?;
+            .map_err(store_error)?;
         for (index, bin) in stats.bins.iter().enumerate() {
             let Some(hour) = hours.get_mut(index) else {
                 continue;
@@ -351,6 +396,8 @@ impl CollectorService {
     /// 形・上限・割り切りはこのモジュールの doc。
     ///
     /// * 読めた → `Ok(Readout::Ready)`、
+    /// * 日の途中でタグの単位が変わっている → `Err(BantoError::Validation)`（422、
+    ///   [`DAILY_REPORT_DAY_FIELD`]。単位はログ）、
     /// * レジストリかデータファイルを読めなかった・時間切れ → `Ok(Readout::Unavailable)`
     ///   （理由はログだけ）。
     ///
@@ -371,6 +418,10 @@ impl CollectorService {
         .await;
         match outcome {
             Ok(Ok(report)) => Ok(Readout::Ready { data: report }),
+            Ok(Err(DailyReportReadError::MixedUnit(inner))) => {
+                eprintln!("banto: 日報の日の中でタグの単位が元によって違います: {inner}");
+                Err(mixed_unit_error(&inner))
+            }
             Ok(Err(err)) => {
                 eprintln!("banto: 日報の読み出しに失敗しました: {err}");
                 Ok(Readout::Unavailable)

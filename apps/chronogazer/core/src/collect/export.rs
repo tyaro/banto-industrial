@@ -44,15 +44,28 @@
 //! 合計は**グループごとの行数の和**で、時刻をマージした後の行数（和以下）より
 //! 保守的に数える（マージ後の数を知るには全部読む必要がある）。
 //!
-//! # 2 段目（#1306 読み出し ②）
+//! # 2 段目（#1306 読み出し ②・③b-3）
 //!
-//! **`raw` だけ**が 2 段目（締めた日の Parquet、[`crate::archive`]）も読む
+//! `raw`・`interval` のどちらも 2 段目（締めた日の Parquet、[`crate::archive`]）も読む
 //! （`TsQuery::with_archive(archive_root(..))`。デスクトップはパス、サービスは握ったフォルダ）。
-//! `interval`（SQL の集計）は今のまま SQLite だけを読む（2 段目からの集計の読み出しは
-//! 集計の読み出し ③ と一緒に。保持の削除は ⑤ まで無効なので締めた日の SQLite は残っている）。
-//! 2 段目の元が読めない・欠けている・印と合わないときは、空や `Unavailable` にせず
+//! `raw` は `read_range`（読み出し ②）、`interval` は `read_binned_stats`（読み出し ③b-3: 同じ
+//! 元・読み分けで、区間の幅は `intervalMs` のまま）。`interval` の `avg` は和を生の値から補償付きで
+//! 作る `read_binned_stats`、`min`・`max` は和を求めない `read_binned_min_max`（1 分・1 時間の
+//! 格子にそろう区間は集計から。集計の `sum` は桶ごとに丸めた和で、打ち消しのある値で生の値の
+//! 平均と違うので `avg` には使わない。#1306 読み出し ③b-3 のオーナーのレビュー）。
+//! 2 段目の元が読めない・欠けている・印と合わない（`TsQueryError::Archive`、または誤りに
+//! ならなかった欠測 `gaps` が空でない）ときは、空や `Unavailable` にせず
 //! **422（`toMs`、[`ARCHIVE_UNREADABLE_MESSAGE`]）**で区別する（欠けた CSV を完全なものと
 //! 取り違えさせない）。パスや理由はログだけ。
+//!
+//! # 単位（#1306 読み出し ③b-3 のオーナーのレビュー、2026-12-07）
+//!
+//! [`ExportTag::unit`] は、その列に値を出した元の**保存時の単位**（tsquery の
+//! `RawRange::units`・`BinnedStats::units`）。画面は CSV の見出しの単位を今のタグ情報でなく
+//! これから付ける（`1 MPa → 2000 kPa` と変えた後に、変える前だけの期間を出しても見出しは
+//! `[MPa]`）。`raw`・`interval` とも、期間の中で同じタグに値を出した元の単位が 2 つ以上ある
+//! （`TsQueryError::MixedUnit`。期間の途中でタグの単位を変えた）ときは、1 つの見出しの下に
+//! 違う単位の数を並べないよう **422（`toMs`、[`MIXED_UNIT_MESSAGE`]）**にする（理由はログ）。
 //!
 //! # 長い読み出しの絞り
 //!
@@ -108,6 +121,11 @@ pub const EXPORT_MIN_INTERVAL_MS: i64 = 1000;
 /// `Unavailable` にすると「記録が無い」「一時的に読めない」と区別できず、欠けた CSV を
 /// 完全なものと取り違えるので、利用者が見分けられる 422 にする。
 const ARCHIVE_UNREADABLE_MESSAGE: &str = "この期間の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため出力できません。期間を変えるか、管理者に確認してください";
+
+/// 期間の中で同じタグの単位が元によって違う誤りの文言（`toMs` に付ける。#1306 読み出し
+/// ③b-3 とそのレビュー）。`raw`・`interval` のどちらも、1 つの見出しの下に 1 MPa と 2000 kPa を
+/// 並べない（合わせた平均も意味が無い）ので出力しない。
+const MIXED_UNIT_MESSAGE: &str = "この期間の途中でタグの単位が変わっているため出力できません。単位が変わる前と後に期間を分けてください";
 
 /// 行数超過の誤りの文言（`toMs` に付ける）。
 const TOO_MANY_ROWS_MESSAGE: &str =
@@ -173,6 +191,9 @@ pub struct ExportTag {
     pub tag_id: i64,
     /// レジストリ上シミュレーション接続か（値は記録されない）。
     pub simulation: bool,
+    /// この列に値を出した元の**保存時の単位**（期間の中で 1 つ。2 つ以上なら出力が 422）。
+    /// 列に値が無い・単位なしは `null`（モジュール doc「単位」）。
+    pub unit: Option<String>,
 }
 
 /// 出力の読み出し結果（[`Readout::Ready`] の中身）。
@@ -328,7 +349,8 @@ enum ExportReadError {
     /// （[`TsQueryError::Archive`]。パスや理由はログだけ。利用者には出力できないことを 422 で返す）。
     Archive(TsQueryError),
     /// 誤りにはならなかったが、2 段目の印が示す範囲の元が読めなかった
-    /// （[`banto_tsquery::RawRange::gaps`]。完全な出力を約束する `raw` は断る。
+    /// （[`banto_tsquery::RawRange::gaps`]・[`banto_tsquery::BinnedStats::gaps`]。完全な出力を
+    /// 約束する `raw`・`interval` は断る。
     /// 「そもそも記録が無い」期間は欠測ではない）。グループと欠測をログに残す。
     ArchiveGap {
         group_key: String,
@@ -336,6 +358,8 @@ enum ExportReadError {
     },
     /// 行数が上限を超えた（利用者が直せる誤りなので 422 にする）。
     TooManyRows,
+    /// 期間の中で同じタグの単位が元によって違う（[`TsQueryError::MixedUnit`]。`raw`・`interval`、422）。
+    MixedUnit(TsQueryError),
 }
 
 impl std::fmt::Display for ExportReadError {
@@ -352,6 +376,7 @@ impl std::fmt::Display for ExportReadError {
                 Ok(())
             }
             Self::TooManyRows => write!(f, "行数が上限を超えました"),
+            Self::MixedUnit(err) => write!(f, "単位: {err}"),
         }
     }
 }
@@ -375,8 +400,26 @@ fn archive_unreadable_error() -> BantoError {
     }
 }
 
-/// 読み出しの失敗を `export` の結果に写す。`TooManyRows`（行数超過）と `Archive`（2 段目の
-/// 元が読めない）が利用者に見せる誤り（`Err`、422）で、あとはログに残して `Unavailable`。
+/// 単位の混ざりを利用者向けの検証エラー（`toMs`）にする。
+fn mixed_unit_error() -> BantoError {
+    BantoError::Validation {
+        field_errors: vec![field_error("toMs", MIXED_UNIT_MESSAGE)],
+    }
+}
+
+/// `banto_tsquery` の誤りを出力の誤りに写す（`raw`・`interval` で共通）。
+fn store_error(err: TsQueryError) -> ExportReadError {
+    match err {
+        TsQueryError::TooManyRows { .. } => ExportReadError::TooManyRows,
+        err @ TsQueryError::Archive { .. } => ExportReadError::Archive(err),
+        err @ TsQueryError::MixedUnit { .. } => ExportReadError::MixedUnit(err),
+        err => ExportReadError::Store(err),
+    }
+}
+
+/// 読み出しの失敗を `export` の結果に写す。`TooManyRows`（行数超過）・`Archive`・`ArchiveGap`
+/// （2 段目の元が読めない）・`MixedUnit`（単位の混ざり）が利用者に見せる誤り（`Err`、422）で、
+/// あとはログに残して `Unavailable`。
 fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoError> {
     match err {
         ExportReadError::TooManyRows => Err(too_many_rows_error()),
@@ -388,10 +431,26 @@ fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoE
             eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {err}");
             Err(archive_unreadable_error())
         }
+        ExportReadError::MixedUnit(inner) => {
+            eprintln!("banto: 出力の期間の中でタグの単位が元によって違います: {inner}");
+            Err(mixed_unit_error())
+        }
         err => {
             eprintln!("banto: 出力の読み出しに失敗しました: {err}");
             Ok(Readout::Unavailable)
         }
+    }
+}
+
+/// 1 つのグループの読みの単位（`keys` の順 = `ids` の順）を列に写す。
+fn set_units(
+    tags: &mut [ExportTag],
+    column_of: &BTreeMap<i64, usize>,
+    ids: &[i64],
+    units: &[Option<String>],
+) {
+    for (offset, id) in ids.iter().enumerate() {
+        tags[column_of[id]].unit = units.get(offset).cloned().flatten();
     }
 }
 
@@ -418,6 +477,7 @@ async fn read_export(
                 tags.push(ExportTag {
                     tag_id: *id,
                     simulation: *simulation,
+                    unit: None,
                 });
             }
             None => unknown_tag_ids.push(*id),
@@ -445,7 +505,7 @@ async fn read_export(
         match request.mode {
             ExportMode::Raw => {
                 let budget = max_rows.saturating_sub(rows_read);
-                let range = match query
+                let range = query
                     .read_range(
                         &group_key,
                         &keys,
@@ -454,16 +514,7 @@ async fn read_export(
                         Some(budget),
                     )
                     .await
-                {
-                    Ok(range) => range,
-                    Err(TsQueryError::TooManyRows { .. }) => {
-                        return Err(ExportReadError::TooManyRows)
-                    }
-                    Err(err @ TsQueryError::Archive { .. }) => {
-                        return Err(ExportReadError::Archive(err))
-                    }
-                    Err(err) => return Err(ExportReadError::Store(err)),
-                };
+                    .map_err(store_error)?;
                 if !range.gaps.is_empty() {
                     return Err(ExportReadError::ArchiveGap {
                         group_key,
@@ -474,6 +525,7 @@ async fn read_export(
                 if rows_read > max_rows {
                     return Err(ExportReadError::TooManyRows);
                 }
+                set_units(&mut tags, &column_of, ids, &range.units);
                 for row in range.rows {
                     let cells = table
                         .entry(row.ptime_ms)
@@ -489,16 +541,39 @@ async fn read_export(
                     .interval_ms
                     .expect("interval では検証が intervalMs を保証する");
                 let stat = request.stat.expect("interval では検証が stat を保証する");
-                let stats = query
-                    .read_binned_stats(
-                        &group_key,
-                        &keys,
-                        request.from_ms,
-                        request.to_ms,
-                        interval_ms,
-                    )
-                    .await
-                    .map_err(ExportReadError::Store)?;
+                // `avg` は和が要るので生の値から（集計の和を使わない）、`min`・`max` は集計も使う。
+                let stats = match stat {
+                    ExportStat::Avg => {
+                        query
+                            .read_binned_stats(
+                                &group_key,
+                                &keys,
+                                request.from_ms,
+                                request.to_ms,
+                                interval_ms,
+                            )
+                            .await
+                    }
+                    ExportStat::Min | ExportStat::Max => {
+                        query
+                            .read_binned_min_max(
+                                &group_key,
+                                &keys,
+                                request.from_ms,
+                                request.to_ms,
+                                interval_ms,
+                            )
+                            .await
+                    }
+                }
+                .map_err(store_error)?;
+                if !stats.gaps.is_empty() {
+                    return Err(ExportReadError::ArchiveGap {
+                        group_key,
+                        gaps: stats.gaps,
+                    });
+                }
+                set_units(&mut tags, &column_of, ids, &stats.units);
                 for bin in stats.bins {
                     let cells = table
                         .entry(bin.ptime_ms)
@@ -540,8 +615,10 @@ impl CollectorService {
     /// * 読めた → `Ok(Readout::Ready)`、
     /// * 行数が上限を超えた → `Err(BantoError::Validation)`（`toMs`。`interval` の
     ///   区間の数は検証の段階で `intervalMs` に付く）、
-    /// * `raw` で 2 段目の元が読めない・欠けている → 同じく `Err(Validation)`（`toMs`、
+    /// * 2 段目の元が読めない・欠けている → 同じく `Err(Validation)`（`toMs`、
     ///   [`ARCHIVE_UNREADABLE_MESSAGE`]）、
+    /// * 期間の中で同じタグの単位が元によって違う（`raw`・`interval`）→ 同じく
+    ///   `Err(Validation)`（`toMs`、[`MIXED_UNIT_MESSAGE`]）、
     /// * レジストリかデータファイルを読めなかった・時間切れ → `Ok(Readout::Unavailable)`
     ///   （理由はログだけ）。
     ///
@@ -552,7 +629,7 @@ impl CollectorService {
     ) -> Result<Readout<CollectExport>, BantoError> {
         let ctx = &self.inner.ctx;
         let place = ctx.data_place();
-        // `raw` だけが 2 段目も読む（モジュール doc「2 段目」）。
+        // `raw`・`interval` とも 2 段目も読む（モジュール doc「2 段目」）。
         let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
         let pool = ctx.pool.clone();
         let request = request.clone();

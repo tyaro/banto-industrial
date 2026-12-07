@@ -22,6 +22,11 @@
 //! later-written source's whole row wins) rather than concatenated. This
 //! module's [`read_file`] is that path's tstore tier.
 //!
+//! Units ([`RawRange::units`], `crate::units`): each file's stored unit of a
+//! tag counts only if that file gave the tag a value; two different units of
+//! one tag in the range are [`TsQueryError::MixedUnit`] (the period CSV must
+//! not list `1` MPa and `2000` kPa under one header).
+//!
 //! A candidate file whose `TsReader::open` fails with
 //! `banto_tstore::TstoreError::Uninitialized` (writer created the file but
 //! has not yet committed its schema - see that variant's doc comment) is
@@ -35,6 +40,7 @@ use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::file_name;
 use crate::types::{RawRange, RawRow};
+use crate::units::UnitTally;
 
 /// Default cap on [`crate::TsQuery::read_range`]'s total row count when the
 /// caller passes `None` for `max_rows`.
@@ -57,6 +63,7 @@ pub(crate) async fn read_range(
 
     let files = candidate_files(place, from_ms, to_ms)?;
     let mut rows: Vec<RawRow> = Vec::new();
+    let mut units = UnitTally::new(tag_keys.len());
 
     for file in &files {
         // Pinned on a `DataPlace::Managed` (#623 PR7 - `TsReader::open_in`).
@@ -75,24 +82,27 @@ pub(crate) async fn read_range(
                 })
             }
         };
+        let start = rows.len();
         let result = read_file(
             &reader, group_key, tag_keys, from_ms, to_ms, max_rows, &mut rows,
         )
         .await;
         reader.close().await;
-        result?;
+        units.observe_rows(&rows[start..], &result?, tag_keys)?;
     }
 
     Ok(RawRange {
         tag_keys: tag_keys.to_vec(),
         rows,
         gaps: Vec::new(),
+        units: units.into_units(),
     })
 }
 
 /// One opened file's rows appended to `rows` (nothing if this file never
-/// described `group_key`). Also the tstore tier of the second-tier path
-/// ([`crate::archive_raw`]).
+/// described `group_key`), returning each requested tag's stored unit in this
+/// file (`tag_keys` order; `None` = no unit or no such column - `crate::units`).
+/// Also the tstore tier of the second-tier path ([`crate::archive_raw`]).
 pub(crate) async fn read_file(
     reader: &TsReader,
     group_key: &str,
@@ -101,26 +111,126 @@ pub(crate) async fn read_file(
     to_ms: i64,
     max_rows: usize,
     rows: &mut Vec<RawRow>,
-) -> Result<(), TsQueryError> {
-    {
-        let Some(group) = reader.group(group_key) else {
-            return Ok(()); // this file's schema never included this group - not an error.
-        };
+) -> Result<Vec<Option<String>>, TsQueryError> {
+    let Some(columns) = Columns::of(reader, group_key, tag_keys) else {
+        // this file's schema never included this group - not an error.
+        return Ok(vec![None; tag_keys.len()]);
+    };
 
-        // tag_keys[i] -> index into this file's GroupMeta::columns, or None
-        // if this file's frozen schema never had that tag (config-change
-        // gap - "ファイル跨ぎは tag_key マッチ").
+    // Bounded fetch: at most one row past the remaining budget, so an
+    // oversized range is detected without materializing it.
+    let remaining = max_rows.saturating_sub(rows.len());
+    let samples = reader
+        .read_range_columns(
+            group_key,
+            &columns.selected,
+            from_ms,
+            to_ms,
+            remaining.saturating_add(1),
+        )
+        .await?;
+    if samples.len() > remaining {
+        return Err(TsQueryError::TooManyRows {
+            count: rows.len() + samples.len(),
+            max: max_rows,
+        });
+    }
+
+    for (ptime_ms, fetched) in samples {
+        let values = columns
+            .slots
+            .iter()
+            .map(|slot| slot.and_then(|s| fetched[s]))
+            .collect();
+        rows.push(RawRow { ptime_ms, values });
+    }
+    Ok(columns.units)
+}
+
+/// What [`visit_file_rows`] calls for each row (`ptime_ms`, values in
+/// `tag_keys` order); an error stops the read.
+pub(crate) type RowVisitor<'v> =
+    dyn FnMut(i64, &[Option<f64>]) -> Result<(), TsQueryError> + Send + 'v;
+
+/// Rows one page of [`visit_file_rows`] reads (bounded memory).
+const VISIT_PAGE_ROWS: usize = 4_096;
+
+/// [`read_file`]'s rows of one opened file, *streamed*: `visit(ptime_ms,
+/// values)` (values in `tag_keys` order) for every row in `[from_ms, to_ms]`
+/// in `ptime` order, read [`VISIT_PAGE_ROWS`] rows at a time with the same
+/// `TsReader::read_range_columns` (no row is kept). At most `max_values`
+/// values (rows x `tag_keys.len()`) are visited, else
+/// [`TsQueryError::TooManyValues`] (as a Parquet read,
+/// `crate::archive_decimate`). An error from `visit` stops the read. Returns
+/// the units as [`read_file`] (`None` = the file never described `group_key`;
+/// nothing visited).
+///
+/// The sums of `read_binned_stats` (#1306 読み出し ③b-3 の再レビュー): the
+/// tstore tier adds the raw values in Rust exactly as the Parquet tier does.
+pub(crate) async fn visit_file_rows(
+    reader: &TsReader,
+    group_key: &str,
+    tag_keys: &[String],
+    (from_ms, to_ms): (i64, i64),
+    max_values: usize,
+    visit: &mut RowVisitor<'_>,
+) -> Result<Option<Vec<Option<String>>>, TsQueryError> {
+    let Some(columns) = Columns::of(reader, group_key, tag_keys) else {
+        return Ok(None);
+    };
+    let per_row = tag_keys.len().max(1);
+    let mut visited: usize = 0;
+    let mut values: Vec<Option<f64>> = vec![None; tag_keys.len()];
+    let mut from = from_ms;
+    while from <= to_ms {
+        let page = reader
+            .read_range_columns(group_key, &columns.selected, from, to_ms, VISIT_PAGE_ROWS)
+            .await?;
+        visited = visited.saturating_add(page.len().saturating_mul(per_row));
+        if visited > max_values {
+            return Err(TsQueryError::TooManyValues { max: max_values });
+        }
+        let full = page.len() >= VISIT_PAGE_ROWS;
+        let mut last = None;
+        for (ptime_ms, fetched) in page {
+            for (value, slot) in values.iter_mut().zip(&columns.slots) {
+                *value = slot.and_then(|s| fetched[s]);
+            }
+            visit(ptime_ms, &values)?;
+            last = Some(ptime_ms);
+        }
+        match last {
+            Some(last) if full && last < to_ms => from = last + 1,
+            _ => break,
+        }
+    }
+    Ok(Some(columns.units))
+}
+
+/// Which of one file's columns hold the requested tags.
+struct Columns {
+    /// The file's column indices to select (each once; an empty selection
+    /// still reads `ptime`, so a group present without any requested tag
+    /// keeps emitting all-None rows).
+    selected: Vec<usize>,
+    /// `tag_keys[i]` -> its position in `selected`, or `None` if this file's
+    /// frozen schema never had that tag (config-change gap - "ファイル跨ぎは
+    /// tag_key マッチ").
+    slots: Vec<Option<usize>>,
+    /// Each requested tag's stored unit in this file (`crate::units`).
+    units: Vec<Option<String>>,
+}
+
+impl Columns {
+    /// `None` = this file never described `group_key`.
+    fn of(reader: &TsReader, group_key: &str, tag_keys: &[String]) -> Option<Self> {
+        let group = reader.group(group_key)?;
         let column_indices: Vec<Option<usize>> = tag_keys
             .iter()
             .map(|tag_key| group.columns.iter().position(|c| &c.tag_key == tag_key))
             .collect();
-
-        // Only the columns this file actually has are selected (an empty
-        // selection still reads `ptime`, so a group present without any
-        // requested tag keeps emitting all-None rows). `slots[i]` maps
-        // tag_keys[i] to its position in the selected list.
         let mut selected: Vec<usize> = Vec::new();
-        let slots: Vec<Option<usize>> = column_indices
+        let slots = column_indices
             .iter()
             .map(|idx| {
                 idx.map(|i| {
@@ -131,33 +241,14 @@ pub(crate) async fn read_file(
                 })
             })
             .collect();
-
-        // Bounded fetch: at most one row past the remaining budget, so an
-        // oversized range is detected without materializing it.
-        let remaining = max_rows.saturating_sub(rows.len());
-        let samples = reader
-            .read_range_columns(
-                group_key,
-                &selected,
-                from_ms,
-                to_ms,
-                remaining.saturating_add(1),
-            )
-            .await?;
-        if samples.len() > remaining {
-            return Err(TsQueryError::TooManyRows {
-                count: rows.len() + samples.len(),
-                max: max_rows,
-            });
-        }
-
-        for (ptime_ms, fetched) in samples {
-            let values = slots
-                .iter()
-                .map(|slot| slot.and_then(|s| fetched[s]))
-                .collect();
-            rows.push(RawRow { ptime_ms, values });
-        }
+        let units = column_indices
+            .iter()
+            .map(|idx| idx.and_then(|i| group.columns[i].unit.clone()))
+            .collect();
+        Some(Self {
+            selected,
+            slots,
+            units,
+        })
     }
-    Ok(())
 }

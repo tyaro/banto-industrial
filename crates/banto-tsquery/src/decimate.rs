@@ -80,15 +80,22 @@
 //! from the merged raw rows. That path alone rounds `bin_ms` up to the
 //! 1-minute / 1-hour aggregate grid and bins a lone Parquet source from those
 //! aggregates when the grid lines up (③b-1). See that module's doc.
+//!
+//! `read_binned_stats` (with sums, `crate::stats`) uses neither this module's
+//! `GROUP BY` nor any `SUM`: on either path it streams a tstore source's raw
+//! rows ([`sum_file_rows`]) and adds every value in Rust, the same as a
+//! Parquet source's (#1306 読み出し ③b-3 の再レビュー).
 
-use banto_tstore::DataPlace;
+use banto_tstore::{DataPlace, TsReader};
 
 use sqlx::Row;
 
 use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::{close_plans, plan_files, FilePlan};
+use crate::raw::visit_file_rows;
 use crate::types::{Bin, BinValue, DecimatedRange};
+use crate::units::UnitTally;
 
 /// Upper bound on `target_bins`, guarding the `Vec` allocation in
 /// `fetch_binned`/`build_gap_bins` (`num_bins x tag_keys.len()`) against a
@@ -212,7 +219,7 @@ async fn decimate_plans(
     let bins = if use_raw_passthrough {
         fetch_raw_passthrough(plans, tag_keys.len(), from_ms, to_ms).await?
     } else {
-        fetch_binned(plans, tag_keys.len(), from_ms, to_ms, bin_ms).await?
+        fetch_binned(plans, tag_keys, from_ms, to_ms, bin_ms).await?
     };
 
     Ok(DecimatedRange {
@@ -299,13 +306,63 @@ pub(crate) fn bin_starts(from_ms: i64, to_ms: i64, bin_ms: i64) -> Result<Vec<i6
 /// One tag's accumulated stats across every file's contribution to one bin:
 /// `(min, max, valid_sample_count, sum)`. Merged additively across files
 /// because a bin can straddle a file boundary (local-midnight rotation) -
-/// see this module's doc comment. `sum` is only meaningful when fetched
-/// (`with_sum`; the envelope path leaves it `0.0`).
-pub(crate) type SumAccumulator = Option<(f64, f64, i64, f64)>;
+/// see this module's doc comment. `sum` is only meaningful where the raw
+/// values were added one by one ([`add_sample`] - `read_binned_stats`); the
+/// `GROUP BY` leaves it `0`.
+pub(crate) type SumAccumulator = Option<(f64, f64, i64, KbnSum)>;
+
+/// 補償付きの和（Kahan–Babuška–Neumaier。#1306 読み出し ③b-3 のオーナーのレビュー、
+/// 2026-12-07）。`read_binned_stats` の和は、どの元（tstore の SQLite・Parquet・重なる元を
+/// 突き合わせた行）も生の値を時刻の順に 1 本の和へ [`Self::add`] で 1 つずつ足す（SQL の
+/// `SUM` は使わない。元ごとの和は 1 つの `f64` に丸めて返り補償項が外へ出ないので、
+/// ファイルの境で値が打ち消し合うと SQLite と Parquet で違った。同じレビューの再レビュー）。
+/// 同じ区間に同じ値が同じ順で来るので、SQLite の有無で和は同じビットになる。
+/// [`Self::merge`] は和を求めない読み（集計の桶の `sum` は使われない）でだけ使う。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct KbnSum {
+    sum: f64,
+    compensation: f64,
+}
+
+impl KbnSum {
+    pub(crate) fn of(value: f64) -> Self {
+        Self {
+            sum: value,
+            compensation: 0.0,
+        }
+    }
+
+    /// 値を 1 つ足す（Neumaier の手順）。
+    pub(crate) fn add(&mut self, value: f64) {
+        let t = self.sum + value;
+        if self.sum.abs() >= value.abs() {
+            self.compensation += (self.sum - t) + value;
+        } else {
+            self.compensation += (value - t) + self.sum;
+        }
+        self.sum = t;
+    }
+
+    /// 別の和を合わせる（和を足し、補償項も持ち越す）。
+    pub(crate) fn merge(&mut self, other: KbnSum) {
+        self.add(other.sum);
+        self.compensation += other.compensation;
+    }
+
+    /// 和。補償項が有限でない（和があふれた）ときは SQLite と同じく補償項を足さない。
+    pub(crate) fn value(&self) -> f64 {
+        if self.compensation.is_finite() {
+            self.sum + self.compensation
+        } else {
+            self.sum
+        }
+    }
+}
 
 /// The per-file `GROUP BY` query: one row per non-empty bin, `bin_idx` first,
-/// then `MIN`/`MAX`/`COUNT` (plus `SUM` when `with_sum`) for every `present`
-/// column, in that order (so the per-column stride is 3, or 4 with `SUM`).
+/// then `MIN`/`MAX`/`COUNT` for every `present` column, in that order (so the
+/// per-column stride is 3). No `SUM`: the sums of `read_binned_stats` are added
+/// from the raw rows in Rust ([`sum_file_rows`]).
 ///
 /// ## Bin index without overflow
 ///
@@ -344,16 +401,13 @@ pub(crate) type SumAccumulator = Option<(f64, f64, i64, f64)>;
 /// `tests::sql_bin_index_matches_i128_reference` checks this against the
 /// `i128` reference for negative/positive times, `from_ms < 0 <= ptime`,
 /// both ends of the range, `b = 1`, huge `b` and `i64::MIN..=i64::MAX`.
-fn binned_sql(table_name: &str, present: &[(usize, &str)], with_sum: bool) -> String {
+fn binned_sql(table_name: &str, present: &[(usize, &str)]) -> String {
     let mut sql = String::from(
         "SELECT (bin_q - (bin_r < 0)) - ? \
          - ((bin_r + CASE WHEN bin_r < 0 THEN ? ELSE 0 END) < ?) AS bin_idx",
     );
     for (_, column) in present {
         sql.push_str(&format!(", MIN({column}), MAX({column}), COUNT({column})"));
-        if with_sum {
-            sql.push_str(&format!(", SUM({column})"));
-        }
     }
     // 内側は要求された物理列だけを返す（#1303）。`*` だと 1999 本のグループで
     // 結果の列が SQLite の上限 2000 を超え、1 タグの集約も失敗する。
@@ -385,35 +439,33 @@ async fn fetch_bin_rows(
     from_ms: i64,
     read_ms: (i64, i64),
     bin_ms: i64,
-    with_sum: bool,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> {
     let from_q = from_ms.div_euclid(bin_ms);
     let from_r = from_ms.rem_euclid(bin_ms);
     // AssertSqlSafe: `column`/`table_name` は is_safe_table_name/
     // is_safe_column_name で検証済みの samples_<n>/c<i> のみで構成される
     // （plan.rs の「SQL-identifier safety」）。バインド値のみ可変。
-    sqlx::query(sqlx::AssertSqlSafe(binned_sql(
-        table_name, present, with_sum,
-    )))
-    .bind(from_q)
-    .bind(bin_ms)
-    .bind(from_r)
-    .bind(bin_ms)
-    .bind(bin_ms)
-    .bind(read_ms.0)
-    .bind(read_ms.1)
-    .fetch_all(pool)
-    .await
+    sqlx::query(sqlx::AssertSqlSafe(binned_sql(table_name, present)))
+        .bind(from_q)
+        .bind(bin_ms)
+        .bind(from_r)
+        .bind(bin_ms)
+        .bind(bin_ms)
+        .bind(read_ms.0)
+        .bind(read_ms.1)
+        .fetch_all(pool)
+        .await
 }
 
 async fn fetch_binned(
     plans: &[FilePlan],
-    tag_count: usize,
+    tag_keys: &[String],
     from_ms: i64,
     to_ms: i64,
     bin_ms: i64,
 ) -> Result<Vec<Bin>, TsQueryError> {
-    let (starts, acc) = fetch_accumulated(plans, tag_count, from_ms, to_ms, bin_ms, false).await?;
+    // 間引きは単位を確かめない（範囲全体の単位で断るかは ③c でオーナーと決める）。
+    let (starts, acc) = fetch_accumulated(plans, tag_keys, from_ms, to_ms, bin_ms, None).await?;
     Ok(envelope_bins(starts, acc))
 }
 
@@ -453,32 +505,92 @@ pub(crate) fn bin_index(
     usize::try_from(index).ok().filter(|&i| i < num_bins)
 }
 
-/// Add one sample to a bin's accumulator (count 1, `sum` left `0.0` - the
-/// envelope path only).
+/// Add one sample to a bin's accumulator (count 1; `sum` always added - the
+/// envelope ignores it, the second tier's binned stats use it).
 pub(crate) fn add_sample(slot: &mut SumAccumulator, value: f64) {
     *slot = Some(match *slot {
-        Some((min, max, count, sum)) => (min.min(value), max.max(value), count + 1, sum),
-        None => (value, value, 1, 0.0),
+        Some((min, max, count, mut sum)) => {
+            sum.add(value);
+            (min.min(value), max.max(value), count + 1, sum)
+        }
+        None => (value, value, 1, KbnSum::of(value)),
     });
 }
 
+/// The sums of `read_binned_stats` from one opened tstore file (#1306 読み出し
+/// ③b-3 の再レビュー): its raw rows in `read_ms` (inclusive), streamed in
+/// `ptime` order ([`crate::raw::visit_file_rows`], at most `max_values`
+/// values), each value added with [`add_sample`] to its bin of the grid
+/// `origin_ms + i * bin_ms` (`acc.len()` bins) - exactly as a Parquet source's
+/// raw values (`crate::archive_decimate`), so a bin's sum is the same
+/// compensated sum of the same values in the same order on either tier.
+/// `check(ptime_ms)` runs on every row first (the second tier's gap check; an
+/// error stops the read). Returns which tags got a value and the file's units
+/// of them, or `None` if the file never described `group_key`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sum_file_rows(
+    reader: &TsReader,
+    group_key: &str,
+    tag_keys: &[String],
+    read_ms: (i64, i64),
+    origin_ms: i64,
+    bin_ms: i64,
+    acc: &mut [Vec<SumAccumulator>],
+    max_values: usize,
+    check: &(dyn Fn(i64) -> Result<(), TsQueryError> + Sync),
+) -> Result<Option<(Vec<bool>, Vec<Option<String>>)>, TsQueryError> {
+    let num_bins = acc.len();
+    let mut contributed = vec![false; tag_keys.len()];
+    let units = visit_file_rows(
+        reader,
+        group_key,
+        tag_keys,
+        read_ms,
+        max_values,
+        &mut |ptime_ms, values| {
+            check(ptime_ms)?;
+            let Some(index) = bin_index(ptime_ms, origin_ms, bin_ms, num_bins) else {
+                return Ok(());
+            };
+            for (tag, (slot, value)) in acc[index].iter_mut().zip(values).enumerate() {
+                if let Some(value) = *value {
+                    add_sample(slot, value);
+                    contributed[tag] = true;
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(units.map(|units| (contributed, units)))
+}
+
 /// The shared per-file `GROUP BY` + cross-file merge: returns every bin start
-/// plus, per bin and tag, the merged `(min, max, count, sum)` (`None` = no
-/// non-NULL sample). `sum` is only fetched (else `0.0`) when `with_sum`.
-/// Used by [`fetch_binned`] (envelope) and [`crate::stats`] (min/max/avg/count).
+/// plus, per bin and tag, the merged `(min, max, count, _)` (`None` = no
+/// non-NULL sample; the sum is not fetched and left `0`). Used by
+/// [`fetch_binned`] (envelope) and [`crate::stats`]'s `read_binned_min_max`.
+///
+/// `units` (統計の経路だけ渡す): ファイルごとに、値を出したタグをそのファイルの単位
+/// （`FilePlan::units`）で数える（範囲全体の [`TsQueryError::MixedUnit`]、`crate::units`）。
 pub(crate) async fn fetch_accumulated(
     plans: &[FilePlan],
-    tag_count: usize,
+    tag_keys: &[String],
     from_ms: i64,
     to_ms: i64,
     bin_ms: i64,
-    with_sum: bool,
+    mut units: Option<&mut UnitTally>,
 ) -> Result<(Vec<i64>, Vec<Vec<SumAccumulator>>), TsQueryError> {
     let starts = bin_starts(from_ms, to_ms, bin_ms)?;
     let num_bins = starts.len();
-    let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_count]; num_bins];
+    let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_keys.len()]; num_bins];
     for plan in plans {
-        accumulate_plan(plan, from_ms, (from_ms, to_ms), bin_ms, with_sum, &mut acc).await?;
+        let contributed =
+            accumulate_plan(plan, from_ms, (from_ms, to_ms), bin_ms, &mut acc).await?;
+        if let Some(units) = units.as_deref_mut() {
+            for (tag, _) in contributed.iter().enumerate().filter(|(_, c)| **c) {
+                units.observe(tag, plan.units.get(tag), tag_keys)?;
+            }
+        }
     }
     Ok((starts, acc))
 }
@@ -493,11 +605,11 @@ pub(crate) async fn accumulate_plan(
     from_ms: i64,
     read_ms: (i64, i64),
     bin_ms: i64,
-    with_sum: bool,
     acc: &mut [Vec<SumAccumulator>],
-) -> Result<(), TsQueryError> {
+) -> Result<Vec<bool>, TsQueryError> {
     let num_bins = acc.len();
-    let stride = if with_sum { 4 } else { 3 };
+    let stride = 3;
+    let mut contributed = vec![false; plan.columns.len()];
     {
         let present: Vec<(usize, &str)> = plan
             .columns
@@ -506,7 +618,7 @@ pub(crate) async fn accumulate_plan(
             .filter_map(|(tag_index, column)| column.as_deref().map(|c| (tag_index, c)))
             .collect();
         if present.is_empty() {
-            return Ok(());
+            return Ok(contributed);
         }
 
         let rows = fetch_bin_rows(
@@ -516,7 +628,6 @@ pub(crate) async fn accumulate_plan(
             from_ms,
             read_ms,
             bin_ms,
-            with_sum,
         )
         .await?;
 
@@ -538,26 +649,22 @@ pub(crate) async fn accumulate_plan(
                 if count == 0 {
                     continue; // every row in this bin was NULL for this tag - stays Gap.
                 }
-                // SQLite stores NaN as NULL, so a SUM that overflows to
-                // inf + -inf (NaN) comes back NULL: surface it as NaN.
-                let sum: f64 = if with_sum {
-                    row.try_get::<Option<f64>, _>(base + 3)?.unwrap_or(f64::NAN)
-                } else {
-                    0.0
-                };
+                let sum = KbnSum::default();
                 let (min, max) = (min.unwrap(), max.unwrap());
                 let slot = &mut acc[bin_idx][*tag_index];
-                *slot = Some(match slot {
-                    Some((emin, emax, ecount, esum)) => {
-                        (emin.min(min), emax.max(max), *ecount + count, *esum + sum)
+                *slot = Some(match *slot {
+                    Some((emin, emax, ecount, mut esum)) => {
+                        esum.merge(sum);
+                        (emin.min(min), emax.max(max), ecount + count, esum)
                     }
                     None => (min, max, count, sum),
                 });
+                contributed[*tag_index] = true;
             }
         }
     }
 
-    Ok(())
+    Ok(contributed)
 }
 
 async fn fetch_raw_passthrough(
@@ -627,6 +734,28 @@ async fn fetch_raw_passthrough(
 mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    #[test]
+    fn the_compensated_sum_keeps_what_cancels_also_across_merges() {
+        let mut sum = KbnSum::of(1e16);
+        sum.add(-1e16);
+        sum.add(1.0);
+        assert_eq!(sum.value(), 1.0);
+        // Merging partial sums keeps each one's compensation.
+        let mut a = KbnSum::of(1.0);
+        a.add(1e16);
+        let mut b = KbnSum::of(-1e16);
+        b.add(1.0);
+        a.merge(b);
+        assert_eq!(a.value(), 2.0);
+        assert_eq!(1.0 + 1e16 - 1e16 + 1.0, 1.0, "the plain sum loses one");
+        // Overflow: as SQLite, the sum without a non-finite compensation.
+        let mut inf = KbnSum::of(f64::INFINITY);
+        inf.add(1.0);
+        assert_eq!(inf.value(), f64::INFINITY);
+        inf.add(f64::NEG_INFINITY);
+        assert!(inf.value().is_nan());
+    }
 
     /// The bin index this module must produce, computed where nothing can
     /// overflow (`i128`, floor division).
@@ -803,7 +932,6 @@ mod tests {
                     from_ms,
                     (from_ms, i64::MAX),
                     bin_ms,
-                    false,
                 )
                 .await
                 .unwrap_or_else(|e| panic!("from={from_ms} b={bin_ms}: {e}"));

@@ -1006,6 +1006,12 @@
           "tagId": {
             "format": "int64",
             "type": "integer"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

@@ -24,45 +24,6 @@ fn with_archive(dir: &Path) -> TsQuery {
     TsQuery::new(dir).with_archive(PathDir::shared(dir))
 }
 
-/// Day 1: 3 hours every 10 s from `S`; day 2: 2 hours every 10 s from `S +
-/// DAY_MS`. `t1` has a value everywhere, `t2` is NULL on every 7th row and
-/// for the whole of day 1's second hour. Returns the file names.
-async fn write_hours(dir: &Path) -> Vec<String> {
-    let clock = clock_at(S);
-    let config = store_config(vec![group(
-        "g1",
-        10_000,
-        vec![tag("t1", Some("MPa"), 1), tag("t2", None, 1)],
-    )]);
-    let writer = open_writer_with_large_buffer(dir, config, clock.clone()).await;
-    let value = |i: i64| ((i * 37) % 101) as f64 - 50.0;
-    for i in 0..1_080 {
-        let ptime_ms = S + i * 10_000;
-        let second_hour = (HOUR_MS..2 * HOUR_MS).contains(&(ptime_ms - S));
-        let t2 = (i % 7 != 0 && !second_hour).then_some(value(i) * 2.0);
-        writer
-            .append("g1", ptime_ms, &[Some(value(i)), t2])
-            .await
-            .unwrap();
-    }
-    writer.flush().await.unwrap();
-    clock.advance_ms(DAY_MS);
-    for i in 0..720 {
-        writer
-            .append(
-                "g1",
-                S + DAY_MS + i * 10_000,
-                &[Some(500.0 + value(i)), (i % 7 != 0).then_some(-value(i))],
-            )
-            .await
-            .unwrap();
-    }
-    writer.close().await.unwrap();
-    let names = tstore_names(dir);
-    assert_eq!(names.len(), 2, "{names:?}");
-    names
-}
-
 /// `(from_ms, to_ms, target_bins, expected bin_ms, label)`.
 fn cases() -> Vec<(i64, i64, usize, i64, &'static str)> {
     vec![
