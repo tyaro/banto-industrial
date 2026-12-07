@@ -323,7 +323,7 @@ async fn raw_row_budget_is_shared_across_groups() {
         validate_export_request(&[f.a1, f.b1], BASE_MS, BASE_MS + 9_999, "raw", None, None)
             .unwrap();
     for limit in [4, 12] {
-        let err = read_export(&f.pool, &query, &request, limit)
+        let err = read_export(&f.pool, &query, &request, limit, usize::MAX)
             .await
             .expect_err("上限を超えるのに通っている");
         assert!(
@@ -332,7 +332,9 @@ async fn raw_row_budget_is_shared_across_groups() {
         );
     }
     // 合計ちょうど（10 + 5）なら通る。
-    let ok = read_export(&f.pool, &query, &request, 15).await.unwrap();
+    let ok = read_export(&f.pool, &query, &request, 15, usize::MAX)
+        .await
+        .unwrap();
     assert_eq!(ok.rows.len(), 10);
     assert!(TOO_MANY_ROWS_MESSAGE.contains("10 万行"));
     // `export` が使う写し: 行数超過だけが利用者向けの検証エラー（`toMs`）、
@@ -346,6 +348,84 @@ async fn raw_row_budget_is_shared_across_groups() {
         Ok(Readout::Unavailable)
     ));
     f.pool.close().await;
+}
+
+/// 値の数（行 × 列）の上限: 行数の上限の内でも値の数で止まり、文言が値の数のものになる。
+/// 値の予算で `read_range` の行の予算を絞る（全行を読んでから断らない）ので、
+/// A 10 行 + B 5 行 × 2 列 = 30 値がちょうどで通り、29 で断られる。行数の上限は今どおり行数の誤り。
+///
+/// 反証: 行数だけで数える（値の予算を掛けない）と 29 でも通って落ちる。列数を掛けずに行数で
+/// 数えると 15 を境に断られて 30 が通らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_value_budget_is_rows_times_columns_and_has_its_own_message() {
+    let f = fixture().await;
+    let query = TsQuery::with_place(f.svc.inner.ctx.data_place());
+    let request =
+        validate_export_request(&[f.a1, f.b1], BASE_MS, BASE_MS + 9_999, "raw", None, None)
+            .unwrap();
+    // 先頭のグループで止まる（A の行の予算が 19 / 2 = 9 に絞られる）。
+    for max_values in [19, 29] {
+        let err = read_export(&f.pool, &query, &request, 1_000, max_values)
+            .await
+            .expect_err("値の数の上限を超えるのに通っている");
+        assert!(
+            matches!(err, ExportReadError::TooManyValues),
+            "{max_values}: {err}"
+        );
+    }
+    // 上限ちょうど（10 × 2 + 5 × 2）なら通る。
+    let ok = read_export(&f.pool, &query, &request, 1_000, 30)
+        .await
+        .unwrap();
+    assert_eq!(ok.rows.len(), 10);
+    // 行数の上限で止まるときは今どおり行数の誤り（値の数が広くても）。
+    let err = read_export(&f.pool, &query, &request, 12, usize::MAX)
+        .await
+        .expect_err("行数の上限を超えるのに通っている");
+    assert!(matches!(err, ExportReadError::TooManyRows), "{err}");
+    // 値の数が先に尽きる設定では値の数の誤り。
+    let err = read_export(&f.pool, &query, &request, 12, 21)
+        .await
+        .expect_err("上限を超えるのに通っている");
+    assert!(matches!(err, ExportReadError::TooManyValues), "{err}");
+    // 両方の内なら通る。
+    read_export(&f.pool, &query, &request, 15, 30)
+        .await
+        .unwrap();
+    // 写し: 利用者向けの検証エラー（`toMs`）で、文言は値の数のもの。
+    match map_read_error(ExportReadError::TooManyValues).expect_err("検証エラー") {
+        BantoError::Validation { field_errors } => {
+            assert_eq!(field_errors.len(), 1);
+            assert_eq!(field_errors[0].field, "toMs");
+            assert_eq!(field_errors[0].message, TOO_MANY_VALUES_MESSAGE);
+            assert_ne!(TOO_MANY_VALUES_MESSAGE, TOO_MANY_ROWS_MESSAGE);
+        }
+        other => panic!("検証エラーを期待したが {other:?}"),
+    }
+    f.pool.close().await;
+}
+
+/// `interval` は区間の数 × 列の数を検証で見る（読む前に 422、`toMs`）。
+#[test]
+fn interval_value_count_is_checked_before_reading() {
+    // 0..=9000 ms を 1000 ms 刻み = 10 区間 × 2 列 = 20 値。
+    let check = |max_values: usize| {
+        validate_export_request_with(
+            &[1, 2],
+            0,
+            9_000,
+            "interval",
+            Some(1000),
+            Some("avg"),
+            max_values,
+        )
+    };
+    check(20).expect("ちょうどなら通る");
+    let err = check(19).expect_err("上限を超える");
+    assert_eq!(field_names(err), vec!["toMs"]);
+    // 列を重複して数えない（同じタグは 1 列）。
+    validate_export_request_with(&[1, 1], 0, 9_000, "interval", Some(1000), Some("avg"), 10)
+        .expect("1 列 × 10 区間");
 }
 
 /// データファイルが無い・タグが全部居ない: `ready`（interval は全区間の行）。

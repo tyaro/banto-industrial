@@ -36,6 +36,12 @@
 //!   `(toMs - fromMs) / intervalMs + 1` が上限以内**かを検証で見る
 //!   （ファイルに触る前に 422）。`raw` は読んでみないと分からないので、
 //!   **グループごとに読んだ行の合計**が上限を超えたら打ち切る。
+//! * 値の数（行 × 出力の列の数）は [`EXPORT_MAX_VALUES`]（500 万。1 値 16 バイトで
+//!   読み出しの行だけで約 80MB。#1306 読み出し 3c-1）まで。`raw` は各グループの
+//!   `read_range` に渡す行の予算を `min(残りの行, 残りの値 / 列の数)` に絞り、**全行を確保する前**に
+//!   止める。`interval` は `区間の数 × 列の数` を検証で見る（ファイルに触る前に 422）。
+//!   列の数は要求した列（出力の表 `table` の大きさ）で、グループごとの読みの行は表の行以下なので保守的。
+//!   行数・値の数のどちらの上限かは文言で区別する（値の数: [`TOO_MANY_VALUES_MESSAGE`]）。
 //!
 //! **行数超過の扱い（割り切り）**: 超えたときは [`Readout::Unavailable`] でも
 //! 部分結果でもなく、`BantoError::Validation`（REST は 422）で `toMs` に
@@ -114,6 +120,12 @@ pub const EXPORT_MAX_TAGS: usize = 8;
 /// `DEFAULT_MAX_RAW_ROWS` / `MAX_STAT_BINS` と同じ値。
 pub const EXPORT_MAX_ROWS: usize = 100_000;
 
+/// 1 回の出力の値の数（行 × 列）の上限（500 万値。#1306 読み出し 3c-1）。`RawRow` の値は
+/// `Option<f64>` で 1 値 16 バイトなので、読み出しの行だけで約 80MB。16 タグ × 10 万行 =
+/// 160 万値なので今の普通の使い方は当たらない。幅の広いグループ（500 タグ × 1 日 = 4,300 万値）で
+/// 約 760MB を使って通っていたのを止める。
+pub const EXPORT_MAX_VALUES: usize = 5_000_000;
+
 /// `interval` の区間の幅の下限（ミリ秒）。
 pub const EXPORT_MIN_INTERVAL_MS: i64 = 1000;
 
@@ -130,6 +142,9 @@ const MIXED_UNIT_MESSAGE: &str = "この期間の途中でタグの単位が変�
 /// 行数超過の誤りの文言（`toMs` に付ける）。
 const TOO_MANY_ROWS_MESSAGE: &str =
     "行数が上限（10 万行）を超えます。期間を狭めるか、間隔で揃えて出力してください";
+
+/// 値の数超過の誤りの文言（`toMs` に付ける。#1306 読み出し 3c-1）。
+const TOO_MANY_VALUES_MESSAGE: &str = "出力する値の数（行 × 列）が上限（500 万）を超えます。期間を狭めるか、出力するタグを分けてください";
 
 /// 出力の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -225,6 +240,27 @@ pub fn validate_export_request(
     interval_ms: Option<i64>,
     stat: Option<&str>,
 ) -> Result<ExportRequest, BantoError> {
+    validate_export_request_with(
+        tag_ids,
+        from_ms,
+        to_ms,
+        mode,
+        interval_ms,
+        stat,
+        EXPORT_MAX_VALUES,
+    )
+}
+
+/// [`validate_export_request`] の本体（値の数の上限を引数にして試験で小さくできる）。
+fn validate_export_request_with(
+    tag_ids: &[i64],
+    from_ms: i64,
+    to_ms: i64,
+    mode: &str,
+    interval_ms: Option<i64>,
+    stat: Option<&str>,
+    max_values: usize,
+) -> Result<ExportRequest, BantoError> {
     let mut errors: Vec<FieldError> = Vec::new();
 
     let mut unique: Vec<i64> = Vec::with_capacity(tag_ids.len());
@@ -298,6 +334,10 @@ pub fn validate_export_request(
                     "intervalMs",
                     "区間の数が上限（10 万）を超えます。間隔を広げるか、期間を狭めてください",
                 ));
+            } else if window_ok
+                && (width / i128::from(ms) + 1) * unique.len() as i128 > max_values as i128
+            {
+                errors.push(field_error("toMs", TOO_MANY_VALUES_MESSAGE));
             } else {
                 kept_interval = Some(ms);
             }
@@ -358,6 +398,8 @@ enum ExportReadError {
     },
     /// 行数が上限を超えた（利用者が直せる誤りなので 422 にする）。
     TooManyRows,
+    /// 値の数（行 × 列）が上限を超えた（422。期間かタグを分ける案内）。
+    TooManyValues,
     /// 期間の中で同じタグの単位が元によって違う（[`TsQueryError::MixedUnit`]。`raw`・`interval`、422）。
     MixedUnit(TsQueryError),
 }
@@ -376,6 +418,7 @@ impl std::fmt::Display for ExportReadError {
                 Ok(())
             }
             Self::TooManyRows => write!(f, "行数が上限を超えました"),
+            Self::TooManyValues => write!(f, "値の数が上限を超えました"),
             Self::MixedUnit(err) => write!(f, "単位: {err}"),
         }
     }
@@ -390,6 +433,13 @@ fn finite(value: Option<f64>) -> Option<f64> {
 fn too_many_rows_error() -> BantoError {
     BantoError::Validation {
         field_errors: vec![field_error("toMs", TOO_MANY_ROWS_MESSAGE)],
+    }
+}
+
+/// 値の数超過を利用者向けの検証エラー（`toMs`）にする。
+fn too_many_values_error() -> BantoError {
+    BantoError::Validation {
+        field_errors: vec![field_error("toMs", TOO_MANY_VALUES_MESSAGE)],
     }
 }
 
@@ -423,6 +473,7 @@ fn store_error(err: TsQueryError) -> ExportReadError {
 fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoError> {
     match err {
         ExportReadError::TooManyRows => Err(too_many_rows_error()),
+        ExportReadError::TooManyValues => Err(too_many_values_error()),
         ExportReadError::Archive(inner) => {
             eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {inner}");
             Err(archive_unreadable_error())
@@ -460,6 +511,7 @@ async fn read_export(
     query: &TsQuery,
     request: &ExportRequest,
     max_rows: usize,
+    max_values: usize,
 ) -> Result<CollectExport, ExportReadError> {
     let placements = tag_placements(pool, &request.tag_ids)
         .await
@@ -504,7 +556,12 @@ async fn read_export(
         let keys: Vec<String> = ids.iter().map(|id| format!("tag:{id}")).collect();
         match request.mode {
             ExportMode::Raw => {
-                let budget = max_rows.saturating_sub(rows_read);
+                let rows_left = max_rows.saturating_sub(rows_read);
+                // 値の予算（行 × 列）で行の予算を絞り、全行を確保する前に止める。
+                let values_left = max_values.saturating_sub(rows_read.saturating_mul(width));
+                let value_rows_left = values_left.checked_div(width).unwrap_or(usize::MAX);
+                let by_values = value_rows_left < rows_left;
+                let budget = rows_left.min(value_rows_left);
                 let range = query
                     .read_range(
                         &group_key,
@@ -514,7 +571,11 @@ async fn read_export(
                         Some(budget),
                     )
                     .await
-                    .map_err(store_error)?;
+                    .map_err(|err| match store_error(err) {
+                        // 値の予算で絞った読みの `TooManyRows` は値の数の誤り。
+                        ExportReadError::TooManyRows if by_values => ExportReadError::TooManyValues,
+                        other => other,
+                    })?;
                 if !range.gaps.is_empty() {
                     return Err(ExportReadError::ArchiveGap {
                         group_key,
@@ -524,6 +585,9 @@ async fn read_export(
                 rows_read += range.rows.len();
                 if rows_read > max_rows {
                     return Err(ExportReadError::TooManyRows);
+                }
+                if rows_read.saturating_mul(width) > max_values {
+                    return Err(ExportReadError::TooManyValues);
                 }
                 set_units(&mut tags, &column_of, ids, &range.units);
                 for row in range.rows {
@@ -614,7 +678,8 @@ impl CollectorService {
     ///
     /// * 読めた → `Ok(Readout::Ready)`、
     /// * 行数が上限を超えた → `Err(BantoError::Validation)`（`toMs`。`interval` の
-    ///   区間の数は検証の段階で `intervalMs` に付く）、
+    ///   区間の数は検証の段階で `intervalMs` に付く）、値の数（行 × 列）が上限を超えた → 同じく
+    ///   `Err(Validation)`（`toMs`、[`TOO_MANY_VALUES_MESSAGE`]）、
     /// * 2 段目の元が読めない・欠けている → 同じく `Err(Validation)`（`toMs`、
     ///   [`ARCHIVE_UNREADABLE_MESSAGE`]）、
     /// * 期間の中で同じタグの単位が元によって違う（`raw`・`interval`）→ 同じく
@@ -636,7 +701,9 @@ impl CollectorService {
         let outcome = run_long_read(
             &self.inner.history_long_reads,
             HISTORY_LONG_READ_TIMEOUT,
-            async move { read_export(&pool, &query, &request, EXPORT_MAX_ROWS).await },
+            async move {
+                read_export(&pool, &query, &request, EXPORT_MAX_ROWS, EXPORT_MAX_VALUES).await
+            },
         )
         .await;
         match outcome {
