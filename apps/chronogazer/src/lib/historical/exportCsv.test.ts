@@ -7,6 +7,7 @@ import {
 	exportKey,
 	exportRequestFor,
 	exportTimeLabel,
+	exportUnitNotes,
 	runExport,
 	snapshotTagInfo
 } from './exportCsv';
@@ -146,7 +147,8 @@ describe('exportTimeLabel', () => {
 });
 
 describe('buildExportCsv', () => {
-	// 今のタグ情報（単位も持つ）。見出しの単位はこれでなく読み出しの `tags[].unit` から。
+	// 画面のタグ情報（単位も持つ）。見出しの単位はこれでなく読み出しの `tags[].unit`（読んだ時点の
+	// 今の単位）から。
 	const info = (tagId: number) =>
 		(
 			({
@@ -157,7 +159,12 @@ describe('buildExportCsv', () => {
 			}) as Record<number, { name: string; unit?: string | null }>
 		)[tagId] ?? { name: `タグ ${tagId}` };
 	const units: Record<number, string | null> = { 1: '℃', 2: null, 3: '℃', 4: null };
-	const tag = (tagId: number) => ({ tagId, simulation: false, unit: units[tagId] ?? null });
+	const tag = (tagId: number) => ({
+		tagId,
+		simulation: false,
+		unit: units[tagId] ?? null,
+		unitSpans: []
+	});
 
 	it('見出し: 時刻・名前 [単位]・重複は区別・数式風は無害化。BOM 付き', () => {
 		const csv = buildExportCsv(result({ tags: [1, 2, 3, 4].map(tag) }), info);
@@ -165,33 +172,38 @@ describe('buildExportCsv', () => {
 		expect(csv.slice(1)).toBe("時刻,温度 [℃],圧力,温度 [℃] (#3),'=SUM(A1)");
 	});
 
-	it('見出しの単位は保存時の単位（今のタグ情報の単位ではない）。値の無い列は単位なし', () => {
-		// 今は kPa だが、出した期間の値は単位を変える前の MPa で保存されていた。
-		const before = buildExportCsv(
-			result({
-				tags: [{ tagId: 2, simulation: false, unit: 'MPa' }],
-				rows: [{ tMs: 0, values: [1] }]
-			}),
-			info
-		);
-		expect(before.slice(1).split('\r\n')[0]).toBe('時刻,圧力 [MPa]');
-		const after = buildExportCsv(
-			result({
-				tags: [{ tagId: 2, simulation: false, unit: 'kPa' }],
-				rows: [{ tMs: 0, values: [2000] }]
-			}),
-			info
-		);
-		expect(after.slice(1).split('\r\n')[0]).toBe('時刻,圧力 [kPa]');
-		// 値の無い列: 読み出しは単位を返さない。今の単位（kPa）も付けない。
-		const empty = buildExportCsv(
-			result({
-				tags: [{ tagId: 2, simulation: false, unit: null }],
-				rows: [{ tMs: 0, values: [null] }]
-			}),
-			info
-		);
-		expect(empty.slice(1).split('\r\n')[0]).toBe('時刻,圧力');
+	it('見出しの単位は今の単位（保存時の単位が違っても）。値はそのまま、列・行の形も同じ', () => {
+		// 今は kPa、出した期間の前半は単位を変える前の MPa で保存されていた（#1306、2026-12-07
+		// オーナー決定: 後から付けた単位が正しい）。
+		const mixed = result({
+			tags: [
+				{
+					tagId: 2,
+					simulation: false,
+					unit: 'kPa',
+					unitSpans: [
+						{ fromMs: 0, toMs: 0, unit: 'MPa' },
+						{ fromMs: 1, toMs: 1, unit: 'kPa' }
+					]
+				}
+			],
+			rows: [
+				{ tMs: 0, values: [1] },
+				{ tMs: 1, values: [2000] }
+			]
+		});
+		const lines = buildExportCsv(mixed, info).slice(1).split('\r\n');
+		expect(lines[0]).toBe('時刻,圧力 [kPa]');
+		expect(lines.slice(1).map((line) => line.split(',')[1])).toEqual(['1', '2000']);
+		expect(lines).toHaveLength(3);
+		// 単位なし（`null`・空文字）は付けない。
+		for (const unit of [null, '']) {
+			const none = buildExportCsv(
+				result({ tags: [{ tagId: 2, simulation: false, unit, unitSpans: [] }] }),
+				info
+			);
+			expect(none.slice(1)).toBe('時刻,圧力');
+		}
 	});
 
 	it('raw はミリ秒付きの時刻、null は空欄、数値はそのまま', () => {
@@ -274,9 +286,52 @@ describe('exportKey / snapshotTagInfo', () => {
 		const snap = snapshotTagInfo([1], (id) => live(id));
 		live = (id) => ({ name: String(id) });
 		const csv = buildExportCsv(
-			result({ tags: [{ tagId: 1, simulation: false, unit: '℃' }] }),
+			result({ tags: [{ tagId: 1, simulation: false, unit: '℃', unitSpans: [] }] }),
 			snap
 		);
 		expect(csv.slice(1)).toBe('時刻,温度1 [℃]');
+	});
+});
+
+describe('exportUnitNotes（保存時の単位が今と違う期間の注記、#1306）', () => {
+	const info = (tagId: number) => ({ name: tagId === 1 ? '圧力' : `タグ ${tagId}` });
+	const span = (unit: string | null) => ({ fromMs: 0, toMs: 0, unit });
+
+	it('今の単位と違う保存時の単位があるタグだけ。文面はトレンドと同じで「出力しています」', () => {
+		const notes = exportUnitNotes(
+			{
+				tags: [
+					{
+						tagId: 1,
+						simulation: false,
+						unit: 'kPa',
+						unitSpans: [span('MPa'), span('kPa'), span('MPa')]
+					},
+					{ tagId: 2, simulation: false, unit: 'kPa', unitSpans: [span('kPa')] },
+					{ tagId: 3, simulation: false, unit: null, unitSpans: [] }
+				]
+			},
+			info
+		);
+		expect(notes).toEqual([
+			'圧力: この期間の一部は保存時の単位が今の設定と違います（保存時: MPa、今: kPa）。値はそのまま出力しています。'
+		]);
+	});
+
+	it('空文字と null は同じ「単位なし」。単位なしと単位ありの違いは注記する', () => {
+		expect(
+			exportUnitNotes(
+				{ tags: [{ tagId: 1, simulation: false, unit: null, unitSpans: [span('')] }] },
+				info
+			)
+		).toEqual([]);
+		expect(
+			exportUnitNotes(
+				{ tags: [{ tagId: 1, simulation: false, unit: 'kPa', unitSpans: [span(null)] }] },
+				info
+			)
+		).toEqual([
+			'圧力: この期間の一部は保存時の単位が今の設定と違います（保存時: 単位なし、今: kPa）。値はそのまま出力しています。'
+		]);
 	});
 });

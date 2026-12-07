@@ -12,6 +12,8 @@
 	 *   （ヒストリカル画面と同じ作法）。
 	 * - 印刷は ReportView の「印刷」ボタン（`window.print()`）。シェルは `app.css` の
 	 *   `@media print` が隠し、この画面の操作部は下のスタイルで隠す。
+	 * - 保存時の単位が今の単位と違うタグ（#1306）は、画面の注記に加えて帳票の「注記」の節にも
+	 *   出す（印刷に残る。`buildReportData` の `notes`）。値は換算せずに集計している。
 	 */
 	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
@@ -48,6 +50,7 @@
 		dailyReportErrorMessage,
 		dailyReportQuery,
 		dailyReportRequestFor,
+		dailyReportUnitNotes,
 		isEmptyReport,
 		resolveDate,
 		shiftDate,
@@ -259,6 +262,9 @@
 	const unknownNote = $derived(
 		outcome?.state === 'ready' ? unknownTagsNote(outcome.data.unknownTagIds, nameOf) : null
 	);
+	const unitNotes = $derived(
+		outcome?.state === 'ready' ? dailyReportUnitNotes(outcome.data, nameOf) : []
+	);
 	const simNote = $derived(
 		outcome?.state === 'ready' ? simulationNote(outcome.data, nameOf) : null
 	);
@@ -409,6 +415,9 @@
 					{#if simNote !== null}
 						<p class="note warn no-print" role="status">{simNote}</p>
 					{/if}
+					{#each unitNotes as note (note)}
+						<p class="note warn no-print" role="status">{note}</p>
+					{/each}
 					{#if outcome?.state === 'unavailable'}
 						<p class="note warn no-print" role="alert">
 							{DAILY_REPORT_UNAVAILABLE_MESSAGE}

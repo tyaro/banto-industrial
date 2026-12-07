@@ -58,14 +58,15 @@
 //! **422（`toMs`、[`ARCHIVE_UNREADABLE_MESSAGE`]）**で区別する（欠けた CSV を完全なものと
 //! 取り違えさせない）。パスや理由はログだけ。
 //!
-//! # 単位（#1306 読み出し ③b-3 のオーナーのレビュー、2026-12-07）
+//! # 単位（#1306、2026-12-07 オーナー決定）
 //!
-//! [`ExportTag::unit`] は、その列に値を出した元の**保存時の単位**（tsquery の
-//! `RawRange::units`・`BinnedStats::units`）。画面は CSV の見出しの単位を今のタグ情報でなく
-//! これから付ける（`1 MPa → 2000 kPa` と変えた後に、変える前だけの期間を出しても見出しは
-//! `[MPa]`）。`raw`・`interval` とも、期間の中で同じタグに値を出した元の単位が 2 つ以上ある
-//! （`TsQueryError::MixedUnit`。期間の途中でタグの単位を変えた）ときは、1 つの見出しの下に
-//! 違う単位の数を並べないよう **422（`toMs`、[`MIXED_UNIT_MESSAGE`]）**にする（理由はログ）。
+//! 単位の変更はたいてい表示の付け直しで、後から付けた**今のタグの単位が正しい**。
+//! [`ExportTag::unit`] はタグの**今の単位**（レジストリの `tags.unit`。空・未設定は `null`）で、
+//! 画面は CSV の見出しの単位をこれから付ける。値は換算せず保存したまま出し、期間の途中で単位を
+//! 変えても断らない（`raw`・`interval` とも）。保存時の単位は [`ExportTag::unit_spans`]
+//! （tsquery の `RawRange::unit_spans`・`BinnedStats::unit_spans`、`raw` は値の時刻、`interval` は
+//! 区間の頭の時刻で両端を含む）で返し、画面は今の単位と違う区間があるタグを出力の後に注記する。
+//! CSV の列と行の形は変えない（取り込む側を壊さない。注記の行は足さない）。
 //!
 //! # 長い読み出しの絞り
 //!
@@ -95,6 +96,8 @@ use std::collections::BTreeMap;
 
 use banto_core::{BantoError, FieldError};
 use banto_tsquery::{TsQuery, TsQueryError};
+
+use super::history::{public_unit_spans, HistoryUnitSpan};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -121,11 +124,6 @@ pub const EXPORT_MIN_INTERVAL_MS: i64 = 1000;
 /// `Unavailable` にすると「記録が無い」「一時的に読めない」と区別できず、欠けた CSV を
 /// 完全なものと取り違えるので、利用者が見分けられる 422 にする。
 const ARCHIVE_UNREADABLE_MESSAGE: &str = "この期間の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため出力できません。期間を変えるか、管理者に確認してください";
-
-/// 期間の中で同じタグの単位が元によって違う誤りの文言（`toMs` に付ける。#1306 読み出し
-/// ③b-3 とそのレビュー）。`raw`・`interval` のどちらも、1 つの見出しの下に 1 MPa と 2000 kPa を
-/// 並べない（合わせた平均も意味が無い）ので出力しない。
-const MIXED_UNIT_MESSAGE: &str = "この期間の途中でタグの単位が変わっているため出力できません。単位が変わる前と後に期間を分けてください";
 
 /// 行数超過の誤りの文言（`toMs` に付ける）。
 const TOO_MANY_ROWS_MESSAGE: &str =
@@ -191,9 +189,11 @@ pub struct ExportTag {
     pub tag_id: i64,
     /// レジストリ上シミュレーション接続か（値は記録されない）。
     pub simulation: bool,
-    /// この列に値を出した元の**保存時の単位**（期間の中で 1 つ。2 つ以上なら出力が 422）。
-    /// 列に値が無い・単位なしは `null`（モジュール doc「単位」）。
+    /// タグの**今の単位**（見出しに付ける。空・未設定は `null`。モジュール doc「単位」）。
     pub unit: Option<String>,
+    /// この列に値を出した元の**保存時の単位**の区間（時刻の昇順。値の無い列は空）。今の単位と
+    /// 違う区間があれば画面が注記する（値はそのまま）。
+    pub unit_spans: Vec<HistoryUnitSpan>,
 }
 
 /// 出力の読み出し結果（[`Readout::Ready`] の中身）。
@@ -358,8 +358,6 @@ enum ExportReadError {
     },
     /// 行数が上限を超えた（利用者が直せる誤りなので 422 にする）。
     TooManyRows,
-    /// 期間の中で同じタグの単位が元によって違う（[`TsQueryError::MixedUnit`]。`raw`・`interval`、422）。
-    MixedUnit(TsQueryError),
 }
 
 impl std::fmt::Display for ExportReadError {
@@ -376,7 +374,6 @@ impl std::fmt::Display for ExportReadError {
                 Ok(())
             }
             Self::TooManyRows => write!(f, "行数が上限を超えました"),
-            Self::MixedUnit(err) => write!(f, "単位: {err}"),
         }
     }
 }
@@ -400,25 +397,17 @@ fn archive_unreadable_error() -> BantoError {
     }
 }
 
-/// 単位の混ざりを利用者向けの検証エラー（`toMs`）にする。
-fn mixed_unit_error() -> BantoError {
-    BantoError::Validation {
-        field_errors: vec![field_error("toMs", MIXED_UNIT_MESSAGE)],
-    }
-}
-
 /// `banto_tsquery` の誤りを出力の誤りに写す（`raw`・`interval` で共通）。
 fn store_error(err: TsQueryError) -> ExportReadError {
     match err {
         TsQueryError::TooManyRows { .. } => ExportReadError::TooManyRows,
         err @ TsQueryError::Archive { .. } => ExportReadError::Archive(err),
-        err @ TsQueryError::MixedUnit { .. } => ExportReadError::MixedUnit(err),
         err => ExportReadError::Store(err),
     }
 }
 
 /// 読み出しの失敗を `export` の結果に写す。`TooManyRows`（行数超過）・`Archive`・`ArchiveGap`
-/// （2 段目の元が読めない）・`MixedUnit`（単位の混ざり）が利用者に見せる誤り（`Err`、422）で、
+/// （2 段目の元が読めない）が利用者に見せる誤り（`Err`、422）で、
 /// あとはログに残して `Unavailable`。
 fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoError> {
     match err {
@@ -431,10 +420,6 @@ fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoE
             eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {err}");
             Err(archive_unreadable_error())
         }
-        ExportReadError::MixedUnit(inner) => {
-            eprintln!("banto: 出力の期間の中でタグの単位が元によって違います: {inner}");
-            Err(mixed_unit_error())
-        }
         err => {
             eprintln!("banto: 出力の読み出しに失敗しました: {err}");
             Ok(Readout::Unavailable)
@@ -442,15 +427,15 @@ fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoE
     }
 }
 
-/// 1 つのグループの読みの単位（`keys` の順 = `ids` の順）を列に写す。
-fn set_units(
+/// 1 つのグループの読みの保存時の単位の区間（`keys` の順 = `ids` の順）を列に写す。
+fn set_unit_spans(
     tags: &mut [ExportTag],
     column_of: &BTreeMap<i64, usize>,
     ids: &[i64],
-    units: &[Option<String>],
+    spans: &[Vec<banto_tsquery::UnitSpan>],
 ) {
     for (offset, id) in ids.iter().enumerate() {
-        tags[column_of[id]].unit = units.get(offset).cloned().flatten();
+        tags[column_of[id]].unit_spans = public_unit_spans(spans.get(offset));
     }
 }
 
@@ -472,12 +457,15 @@ async fn read_export(
     let mut column_of: BTreeMap<i64, usize> = BTreeMap::new();
     for id in &request.tag_ids {
         match placements.get(id) {
-            Some(TagPlacement { simulation, .. }) => {
+            Some(TagPlacement {
+                simulation, unit, ..
+            }) => {
                 column_of.insert(*id, tags.len());
                 tags.push(ExportTag {
                     tag_id: *id,
                     simulation: *simulation,
-                    unit: None,
+                    unit: unit.clone(),
+                    unit_spans: Vec::new(),
                 });
             }
             None => unknown_tag_ids.push(*id),
@@ -525,7 +513,7 @@ async fn read_export(
                 if rows_read > max_rows {
                     return Err(ExportReadError::TooManyRows);
                 }
-                set_units(&mut tags, &column_of, ids, &range.units);
+                set_unit_spans(&mut tags, &column_of, ids, &range.unit_spans);
                 for row in range.rows {
                     let cells = table
                         .entry(row.ptime_ms)
@@ -573,7 +561,7 @@ async fn read_export(
                         gaps: stats.gaps,
                     });
                 }
-                set_units(&mut tags, &column_of, ids, &stats.units);
+                set_unit_spans(&mut tags, &column_of, ids, &stats.unit_spans);
                 for bin in stats.bins {
                     let cells = table
                         .entry(bin.ptime_ms)
@@ -617,8 +605,6 @@ impl CollectorService {
     ///   区間の数は検証の段階で `intervalMs` に付く）、
     /// * 2 段目の元が読めない・欠けている → 同じく `Err(Validation)`（`toMs`、
     ///   [`ARCHIVE_UNREADABLE_MESSAGE`]）、
-    /// * 期間の中で同じタグの単位が元によって違う（`raw`・`interval`）→ 同じく
-    ///   `Err(Validation)`（`toMs`、[`MIXED_UNIT_MESSAGE`]）、
     /// * レジストリかデータファイルを読めなかった・時間切れ → `Ok(Readout::Unavailable)`
     ///   （理由はログだけ）。
     ///

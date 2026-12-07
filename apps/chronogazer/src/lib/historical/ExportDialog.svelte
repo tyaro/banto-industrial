@@ -10,6 +10,10 @@
 	 * CSV は 8 本まで（`EXPORT_MAX_TAGS`）。グループが 9 本以上のペンを持つときは、黙って先頭の
 	 * 8 本に絞らず、ペンのチェックの一覧（`PenSelectList`）から選ばせる（trend-design.md §6）。
 	 * 選んだ状態はダイアログの中だけで持ち、開き直すと既定（先頭から 8 本）に戻る。
+	 *
+	 * 保存時の単位が今の単位と違う期間があるタグ（`exportUnitNotes`、#1306）は、保存した後に
+	 * ダイアログを閉じずに注記を出す（CSV の中には注記の行を足さない。見出しは今の単位、値は
+	 * 保存したまま）。注記は閉じるか次の出力で消える。
 	 */
 	import { onDestroy, untrack } from 'svelte';
 	import { Modal } from '@banto/ui';
@@ -35,6 +39,7 @@
 		exportRequestFor,
 		snapshotTagInfo,
 		exportTimeLabel,
+		exportUnitNotes,
 		type ExportChoice,
 		type ExportTagInfo
 	} from '#lib/historical/exportCsv.js';
@@ -65,6 +70,8 @@
 	const selectedTagIds = $derived(effectivePenSelection(tagIds, chosen, EXPORT_MAX_TAGS));
 	let busy = $state(false);
 	let errorText = $state<string | null>(null);
+	// 保存した CSV の、保存時の単位が今と違う期間の注記（空 = 無い）。
+	let unitNotes = $state<string[]>([]);
 	let controller: AbortController | null = null;
 
 	const choice = $derived<ExportChoice>(
@@ -86,6 +93,7 @@
 		} else if (openKey === null) {
 			openKey = key;
 			errorText = null;
+			unitNotes = [];
 			chosen = null;
 		} else if (openKey !== key) {
 			openKey = null;
@@ -117,6 +125,7 @@
 		if (busy || selectedTagIds.length === 0) return;
 		busy = true;
 		errorText = null;
+		unitNotes = [];
 		const mine = new AbortController();
 		controller = mine;
 		// 始めた時点の値で組む（途中で画面側が変わっても、応答に合う名前・見出しにする）。
@@ -135,7 +144,8 @@
 					const csv = buildExportCsv(readout.data, snapInfo);
 					return {
 						kind: 'saved' as const,
-						saved: await saveCsvFile(exportFileName(snapGroup, snapChoice), csv)
+						saved: await saveCsvFile(exportFileName(snapGroup, snapChoice), csv),
+						notes: exportUnitNotes(readout.data, snapInfo)
 					};
 				}
 			});
@@ -153,6 +163,10 @@
 				'success',
 				saved.fileName ? `${saved.fileName} に保存しました` : 'CSV を出力しました'
 			);
+			if (outcome.result.notes.length > 0) {
+				unitNotes = outcome.result.notes;
+				return;
+			}
 			onclose();
 		} catch (err) {
 			errorText = messageOf(err);
@@ -228,9 +242,19 @@
 		{#if errorText !== null}
 			<p class="error" role="alert">{errorText}</p>
 		{/if}
+		{#if unitNotes.length > 0}
+			<div class="unit-notes" role="status">
+				<p>CSV を保存しました。次の点に注意してください。</p>
+				{#each unitNotes as note (note)}
+					<p>{note}</p>
+				{/each}
+			</div>
+		{/if}
 
 		<div class="actions">
-			<button type="button" onclick={onclose}>キャンセル</button>
+			<button type="button" onclick={onclose}>
+				{unitNotes.length > 0 ? '閉じる' : 'キャンセル'}
+			</button>
 			<button type="submit" class="primary" disabled={busy || selectedTagIds.length === 0}>
 				{busy ? '出力しています…' : '出力'}
 			</button>
@@ -310,6 +334,21 @@
 		margin: 0;
 		color: var(--banto-danger);
 		font-size: 0.85rem;
+	}
+
+	.unit-notes {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		padding: 0.35rem 0.6rem;
+		color: var(--banto-warning-tint-text);
+		background: var(--banto-warning-tint);
+		border-radius: var(--banto-radius);
+		font-size: 0.85rem;
+	}
+
+	.unit-notes p {
+		margin: 0;
 	}
 
 	.actions {

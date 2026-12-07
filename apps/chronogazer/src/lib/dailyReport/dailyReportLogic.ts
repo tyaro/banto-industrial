@@ -19,8 +19,10 @@ import {
 	DAILY_REPORT_MAX_TAGS as SERVER_DAILY_REPORT_MAX_TAGS,
 	type CollectDailyReport,
 	type CollectDailyReportParams,
-	type DailyReportStat
+	type DailyReportStat,
+	type ReportColumnTag
 } from '../banto/collectAdmin';
+import { unitMismatchesOf, unitMismatchNotes } from '../historical/historyLogic';
 import { formatValue } from '../monitor/monitorLogic';
 
 /**
@@ -194,20 +196,33 @@ export function buildReportTemplate(tagCount: number): string {
 		'{{#each summary}}',
 		`| {{ label }} | ${cells} |`,
 		'{{/each}}',
-		''
+		'',
+		'{{#if notes}}',
+		'## 注記',
+		'',
+		'{{#each notes}}',
+		'- {{ . }}',
+		'{{/each}}',
+		'',
+		'{{/if}}'
 	].join('\n');
 }
 
 /** 行 1 つ: `time`（時間別）か `label`（集計）と、値 `v0`…`v{n-1}`（整形済みの文字列）。 */
 export type ReportRow = Record<string, string>;
 
-/** 帳票に渡すデータ（`buildReportTemplate` のテンプレートと対）。列の見出しは `h0`…`h{n-1}`。 */
+/**
+ * 帳票に渡すデータ（`buildReportTemplate` のテンプレートと対）。列の見出しは `h0`…`h{n-1}`。
+ * `notes` は印刷にも出す注記（保存時の単位が今と違うタグ、[`dailyReportUnitNotes`]。空なら
+ * 「注記」の節ごと出さない）。
+ */
 export type ReportData = {
 	date: string;
 	group: string;
 	hours: ReportRow[];
 	summary: ReportRow[];
-} & Record<string, string | ReportRow[]>;
+	notes: string[];
+} & Record<string, string | string[] | ReportRow[]>;
 
 function statValues(
 	stats: readonly (DailyReportStat | null)[],
@@ -224,7 +239,8 @@ function statValues(
 
 /**
  * 読み出しの応答 → 帳票のテンプレートとデータ（純関数）。列は応答の `tags` の並び（削除された
- * タグは応答に入らない）。時間別は平均、1 日の集計は平均・最大・最小。
+ * タグは応答に入らない）。時間別は平均、1 日の集計は平均・最大・最小。名前・桁は `tagInfo`、
+ * 単位は応答の `tags[].unit`（タグの今の単位、#1306）。
  */
 export function buildReportData(
 	report: CollectDailyReport,
@@ -232,7 +248,10 @@ export function buildReportData(
 	date: string,
 	tagInfo: (tagId: number) => ReportTagInfo
 ): { template: string; data: ReportData; tagCount: number } {
-	const infos = report.tags.slice(0, DAILY_REPORT_MAX_TAGS).map((tag) => tagInfo(tag.tagId));
+	// 見出しの単位は応答の今の単位（読んだ時点のレジストリ。注記の「今:」と同じ）。
+	const infos = report.tags
+		.slice(0, DAILY_REPORT_MAX_TAGS)
+		.map((tag) => ({ ...tagInfo(tag.tagId), unit: tag.unit ? tag.unit : null }));
 	const data: ReportData = {
 		date: dateLabel(date),
 		group: groupName,
@@ -244,7 +263,11 @@ export function buildReportData(
 			{ label: '平均', ...statValues(report.day, (s) => s.avg, infos) },
 			{ label: '最大', ...statValues(report.day, (s) => s.max, infos) },
 			{ label: '最小', ...statValues(report.day, (s) => s.min, infos) }
-		]
+		],
+		notes: dailyReportUnitNotes(
+			{ tags: report.tags.slice(0, DAILY_REPORT_MAX_TAGS) },
+			(tagId) => tagInfo(tagId).name
+		)
 	};
 	infos.forEach((info, i) => {
 		data[`h${i}`] = columnHeader(info);
@@ -268,23 +291,25 @@ export const DAILY_REPORT_EMPTY_MESSAGE = 'この日に記録された値はあ�
 export const DAILY_REPORT_LIMIT_MESSAGE =
 	'日報の対象がサーバーの上限（タグ 8 本・窓 25 時間）を超えています。表示グループを見直してください。';
 
-/**
- * 単位を変えた日の 422 が付くフィールド（Rust の `DAILY_REPORT_DAY_FIELD`）。上限の検証の
- * 誤り（`tagIds`・`toMs`）と分かれるので、このフィールドの文言だけはそのまま出す
- * （#1306 読み出し ③b-3 の再レビュー）。
- */
-export const DAILY_REPORT_DAY_FIELD = 'fromMs';
-
-/** 読み出しが投げたもの → 日本語の文言（422 も日本語にする）。 */
+/** 読み出しが投げたもの → 日本語の文言（422 は上限の案内にする）。 */
 export function dailyReportErrorMessage(err: unknown): string {
 	if (isProviderError(err)) {
-		if (err.body.kind === 'validation') {
-			const day = err.body.field_errors.find((e) => e.field === DAILY_REPORT_DAY_FIELD);
-			return day?.message || DAILY_REPORT_LIMIT_MESSAGE;
-		}
+		if (err.body.kind === 'validation') return DAILY_REPORT_LIMIT_MESSAGE;
 		return `日報の材料を読み出せませんでした（${err.message}）。`;
 	}
 	return `日報の材料を読み出せませんでした（${err instanceof Error ? err.message : String(err)}）。`;
+}
+
+/**
+ * 保存時の単位が今の単位（応答の `tags[].unit`）と違う期間があるタグの注記（#1306、2026-12-07
+ * オーナー決定: 日の途中で単位を変えても日報は断らず、値は換算せずに集計して注記だけ出す）。
+ * 文面はトレンドの注記と同じで、最後だけ「値はそのまま集計しています。」。無ければ空。
+ */
+export function dailyReportUnitNotes(
+	report: { tags: readonly Pick<ReportColumnTag, 'tagId' | 'unit' | 'unitSpans'>[] },
+	nameOf: (tagId: number) => string
+): string[] {
+	return unitMismatchNotes(unitMismatchesOf(report.tags), nameOf, '値はそのまま集計しています。');
 }
 
 /** 不明なタグ（削除された）の注記。無ければ `null`。 */
@@ -302,7 +327,7 @@ export function unknownTagsNote(
  * その時間帯は欠測（「—」）になるが、切り替える前に記録した値は日報に出る。
  */
 export function simulationNote(
-	report: Pick<CollectDailyReport, 'tags'>,
+	report: { tags: readonly Pick<ReportColumnTag, 'tagId' | 'simulation'>[] },
 	nameOf: (tagId: number) => string
 ): string | null {
 	const names = report.tags.filter((tag) => tag.simulation).map((tag) => nameOf(tag.tagId));

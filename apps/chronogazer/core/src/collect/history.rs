@@ -439,14 +439,31 @@ pub fn parse_tag_ids(raw: &str) -> Result<Vec<i64>, BantoError> {
         })
 }
 
-/// レジストリから引いた、タグ 1 本の今の置き場。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// レジストリから引いた、タグ 1 本の今の置き場と今の単位。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TagPlacement {
     pub(super) group_id: i64,
     pub(super) simulation: bool,
+    /// タグの今の単位（空文字・未設定は `None`。期間 CSV の見出しと日報の単位、#1306 の
+    /// 2026-12-07 オーナー決定: 後から付けた今の単位が正しい）。
+    pub(super) unit: Option<String>,
 }
 
-/// 要求したタグの今の所属グループと、接続がシミュレーションかを引く。
+/// `banto-tsquery` の単位の区間（`RawRange::unit_spans`・`BinnedStats::unit_spans` の 1 タグ分）を
+/// 公開する形にする（期間 CSV・日報の注記の材料。時刻・単位はそのまま）。
+pub(super) fn public_unit_spans(spans: Option<&Vec<UnitSpan>>) -> Vec<HistoryUnitSpan> {
+    spans
+        .into_iter()
+        .flatten()
+        .map(|span| HistoryUnitSpan {
+            from_ms: span.from_ms,
+            to_ms: span.to_ms,
+            unit: span.unit.clone(),
+        })
+        .collect()
+}
+
+/// 要求したタグの今の所属グループと、接続がシミュレーションかと、今の単位を引く。
 /// 居ないタグはマップに入らない。
 pub(super) async fn tag_placements(
     pool: &SqlitePool,
@@ -460,20 +477,21 @@ pub(super) async fn tag_placements(
     // `LEFT JOIN`: グループ・接続の行は外部キーで必ずあるはずだが、無くても
     // タグを「居ない」側へ落とさない（シミュレーションでない扱いで読む）。
     let ids_json = serde_json::to_string(tag_ids).expect("i64 の配列は必ず JSON にできる");
-    let query = sqlx::query_as::<_, (i64, i64, bool)>(
-        "SELECT t.id, t.collection_group_id, COALESCE(c.simulation, 0)          FROM tags t          LEFT JOIN collection_groups g ON g.id = t.collection_group_id          LEFT JOIN plc_connections c ON c.id = g.plc_connection_id          WHERE t.id IN (SELECT value FROM json_each(?))",
+    let query = sqlx::query_as::<_, (i64, i64, bool, Option<String>)>(
+        "SELECT t.id, t.collection_group_id, COALESCE(c.simulation, 0), t.unit          FROM tags t          LEFT JOIN collection_groups g ON g.id = t.collection_group_id          LEFT JOIN plc_connections c ON c.id = g.plc_connection_id          WHERE t.id IN (SELECT value FROM json_each(?))",
     )
     .bind(ids_json);
     Ok(query
         .fetch_all(pool)
         .await?
         .into_iter()
-        .map(|(id, group_id, simulation)| {
+        .map(|(id, group_id, simulation, unit)| {
             (
                 id,
                 TagPlacement {
                     group_id,
                     simulation,
+                    unit: unit.filter(|u| !u.is_empty()),
                 },
             )
         })

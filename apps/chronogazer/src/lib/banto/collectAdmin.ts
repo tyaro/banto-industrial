@@ -371,6 +371,17 @@ export type ExportMode = 'raw' | 'interval';
 /** 間隔で揃えるときの統計。 */
 export type ExportStat = 'avg' | 'min' | 'max';
 
+/**
+ * 期間 CSV・日報の列（`chronogazer_core::collect::ExportTag`・`DailyReportTag`）。`unit` はタグの
+ * 今の単位（空・未設定は `null`）、`unitSpans` は値を出した元の保存時の単位の区間。
+ */
+export interface ReportColumnTag {
+	tagId: number;
+	simulation: boolean;
+	unit: string | null;
+	unitSpans: HistoryUnitSpan[];
+}
+
 /** 期間 CSV の読み出しの結果（横持ち: 1 行 = 1 時刻、`values` は `tags` と同じ並び）。 */
 export interface CollectExport {
 	fromMs: number;
@@ -379,10 +390,12 @@ export interface CollectExport {
 	intervalMs: number | null;
 	stat: ExportStat | null;
 	/**
-	 * 列。`unit` はその列に値を出した元の保存時の単位（期間の中で 1 つ。値が無い・単位なしは
-	 * `null`。期間の途中で単位を変えたタグがあると出力は 422）。
+	 * 列。`unit` はタグの**今の単位**（見出しに付ける。空・未設定は `null`）。`unitSpans` は
+	 * その列に値を出した元の保存時の単位の区間（`raw` は値の時刻、`interval` は区間の頭の時刻で
+	 * 両端を含む。値の無い列は空）。期間の途中で単位を変えても断らず、値は保存したまま
+	 * （#1306、2026-12-07 オーナー決定）。今の単位と違う区間は画面が注記する。
 	 */
-	tags: { tagId: number; simulation: boolean; unit: string | null }[];
+	tags: ReportColumnTag[];
 	unknownTagIds: number[];
 	rows: { tMs: number; values: (number | null)[] }[];
 }
@@ -425,7 +438,11 @@ export interface CollectDailyReport {
 	fromMs: number;
 	toMs: number;
 	intervalMs: number;
-	tags: { tagId: number; simulation: boolean }[];
+	/**
+	 * 列。`unit`・`unitSpans` は期間 CSV と同じ（`unitSpans` は時間の区間の頭の時刻）。日の途中で
+	 * 単位を変えても日報は断らない。
+	 */
+	tags: ReportColumnTag[];
 	unknownTagIds: number[];
 	hours: { tMs: number; values: (DailyReportStat | null)[] }[];
 	day: (DailyReportStat | null)[];

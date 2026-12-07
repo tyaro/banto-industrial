@@ -82,6 +82,12 @@ fn wire_shape() {
             tags: vec![DailyReportTag {
                 tag_id: 7,
                 simulation: true,
+                unit: Some("kPa".to_string()),
+                unit_spans: vec![HistoryUnitSpan {
+                    from_ms: 1,
+                    to_ms: 1,
+                    unit: None,
+                }],
             }],
             unknown_tag_ids: vec![9],
             hours: vec![DailyReportHour {
@@ -97,7 +103,8 @@ fn wire_shape() {
             "state": "ready",
             "data": {
                 "fromMs": 1, "toMs": 2, "intervalMs": 3_600_000,
-                "tags": [{ "tagId": 7, "simulation": true }],
+                "tags": [{ "tagId": 7, "simulation": true, "unit": "kPa",
+                           "unitSpans": [{ "fromMs": 1, "toMs": 1, "unit": null }] }],
                 "unknownTagIds": [9],
                 "hours": [{ "tMs": 1, "values": [
                     { "min": 1.0, "max": 3.0, "avg": 2.0, "count": 3 }, null
@@ -345,13 +352,14 @@ async fn no_data_is_ready_with_null_rows() {
     pool.close().await;
 }
 
-/// 日の途中でタグの単位を変えた日（`MPa` の後に設定を変えて `kPa`、同じ日の 2 つのファイル）
-/// の日報は、`Unavailable` でなく 422（[`DAILY_REPORT_DAY_FIELD`]、単位を変えた旨とタグ ID の
-/// 文言）。変える前だけの窓は今どおり読める（#1306 読み出し ③b-3 の再レビュー）。
+/// 日の途中でタグの単位を変えた日（`MPa` の後に設定を変えて `kPa`、同じ日の 2 つのファイル。
+/// 今のタグの単位は `kPa`）の日報は断らず（200）、値は保存したまま（1 と 1000 を換算せずに
+/// 集計）、`tags[].unit` は今の単位、`unitSpans` に `MPa`（0 時の区間）・`kPa`（2 時の区間）が
+/// 出る（画面の注記の材料。#1306、2026-12-07 オーナー決定）。変える前だけの窓は `MPa` だけ。
 ///
-/// 反証: `MixedUnit` を `Store` に写すと `Ok(Readout::Unavailable)` になって落ちる。
+/// 反証: 範囲全体で単位を確かめて断る（前の約束）と、422 になって落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_unit_changed_within_the_day_is_a_422_not_unavailable() {
+async fn a_unit_changed_within_the_day_is_reported_with_unit_spans() {
     let dir = TempDir::new();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -359,6 +367,11 @@ async fn a_unit_changed_within_the_day_is_a_422_not_unavailable() {
     let conn = connection(&pool, "real", false).await;
     let grp = group(&pool, "A", conn, 1000).await;
     let tag_id = tag(&pool, "a1", grp).await;
+    sqlx::query("UPDATE tags SET unit = 'kPa' WHERE id = ?")
+        .bind(tag_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
     for (start, unit, value) in [(0_i64, "MPa", 1.0), (2 * H, "kPa", 1000.0)] {
         let mut config = group_config(grp, 1000, &[tag_id]);
@@ -386,21 +399,35 @@ async fn a_unit_changed_within_the_day_is_a_422_not_unavailable() {
         clock.advance_ms(2 * H);
     }
     let svc = CollectorService::new(pool.clone(), data, crate::test_support::drivers());
+    let kpa = Some("kPa".to_string());
 
     let day = validate_daily_report_request(&[tag_id], BASE_MS, BASE_MS + 3 * H).unwrap();
-    match svc.daily_report(&day).await {
-        Err(BantoError::Validation { field_errors }) => {
-            assert_eq!(field_errors.len(), 1);
-            assert_eq!(field_errors[0].field, DAILY_REPORT_DAY_FIELD);
-            let message = &field_errors[0].message;
-            assert!(message.contains("単位が変わっている"), "{message}");
-            assert!(message.contains(&format!("タグ ID {tag_id}")), "{message}");
-        }
-        other => panic!("422 を期待したが {other:?}"),
-    }
+    let report = ready(&svc, &day).await;
+    assert_eq!(report.tags[0].unit, kpa);
+    assert_eq!(
+        report.tags[0].unit_spans,
+        vec![
+            HistoryUnitSpan {
+                from_ms: BASE_MS,
+                to_ms: BASE_MS,
+                unit: Some("MPa".to_string()),
+            },
+            HistoryUnitSpan {
+                from_ms: BASE_MS + 2 * H,
+                to_ms: BASE_MS + 2 * H,
+                unit: kpa.clone(),
+            },
+        ]
+    );
+    assert_eq!(report.hours[0].values, vec![st(1.0, 1.0, 1.0, 3)]);
+    assert_eq!(report.hours[2].values, vec![st(1000.0, 1000.0, 1000.0, 3)]);
+    assert_eq!(report.day, vec![st(1.0, 1000.0, 500.5, 6)]);
 
     let before = validate_daily_report_request(&[tag_id], BASE_MS, BASE_MS + H).unwrap();
     let report = ready(&svc, &before).await;
     assert_eq!(report.day, vec![st(1.0, 1.0, 1.0, 3)]);
+    assert_eq!(report.tags[0].unit, kpa);
+    assert_eq!(report.tags[0].unit_spans.len(), 1);
+    assert_eq!(report.tags[0].unit_spans[0].unit.as_deref(), Some("MPa"));
     pool.close().await;
 }

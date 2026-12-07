@@ -4,14 +4,15 @@
  * - 出力は表示中の表示グループ・期間（2026-11-19 オーナー決定）。生の値か、間隔ごとの
  *   統計（平均・最大・最小）。横持ち（1 行 = 1 時刻、列 = タグ）。
  * - 先頭列は「時刻」（端末のローカル時刻）。タグの列の見出しは `名前` か `名前 [単位]`。
- *   単位は今のタグ情報でなく、読み出しが返す**保存時の単位**（`tags[].unit`。期間の途中で
- *   単位を変えたタグは読み出しが 422 で断る）。値の無い列は単位を付けない（#1306 読み出し
- *   ③b-3 のオーナーのレビュー）。
+ *   単位は読み出しが返す**タグの今の単位**（`tags[].unit`）。単位の変更はたいてい表示の付け
+ *   直しで、後から付けた今の単位が正しい（#1306、2026-12-07 オーナー決定）。値は保存したまま
+ *   出し、保存時の単位が今と違う期間があるタグは出力の後に注記する（[`exportUnitNotes`]。
+ *   CSV の列・行の形は変えない: 取り込む側を壊さないよう注記の行は足さない）。
  * - Excel で開く前提: 数式として読まれる見出しは先頭に `'` を付け（`formulaSafe`）、BOM を付ける。
  */
 import { csvFilename, csvForExcel, toCsv, type GridColumn } from '@banto/grid-svelte';
 import type { CollectExport, CollectExportParams, ExportStat } from '../banto/collectAdmin';
-import type { HistoryRange } from './historyLogic';
+import { unitMismatchesOf, unitMismatchNotes, type HistoryRange } from './historyLogic';
 
 export const EXPORT_INTERVALS: readonly { ms: number; label: string }[] = [
 	{ ms: 60_000, label: '1 分' },
@@ -117,7 +118,7 @@ export function exportTimeLabel(epochMs: number, withMillis: boolean): string {
 	return withMillis ? `${base}.${pad(d.getMilliseconds(), 3)}` : base;
 }
 
-/** 見出しの名前（単位は読み出しの `tags[].unit` から付ける）。 */
+/** 見出しの名前（単位は読み出しの `tags[].unit`〔今の単位〕から付ける）。 */
 export interface ExportTagInfo {
 	name: string;
 }
@@ -136,10 +137,8 @@ interface ExportRow {
 /**
  * 列の見出し（重複は ` (#タグID)` を足して区別する。見出しが列の ID になるため）。
  *
- * 単位は `tags[].unit`（その列に値を出した元の保存時の単位）。今のタグ情報の単位は使わない:
- * 単位を `MPa → kPa` と変えた後に、変える前だけの期間を出すと値は MPa なので。値の無い列
- * （`unit` が `null`）は単位を付けない（値が無いので、その期間の単位を言える根拠が無い。今の
- * 単位を付けると、変える前の期間に今の単位を名乗らせてしまう）。
+ * 単位は `tags[].unit`（読み出しの時点のタグの今の単位。`null`・空文字は付けない）。保存時の
+ * 単位が違う期間があっても見出しは今の単位（[`exportUnitNotes`] で注記する）。
  */
 export function exportHeaders(
 	tags: readonly { tagId: number; unit: string | null }[],
@@ -181,6 +180,21 @@ export function buildExportCsv(
 		}))
 	];
 	return csvForExcel(toCsv(columns, result.rows, { headers: true, formulaSafe: true }));
+}
+
+/**
+ * 保存時の単位が今の単位と違う期間があるタグの注記（出力の後に画面に出す。無ければ空）。
+ * 文面はトレンドの注記と同じで、最後だけ「値はそのまま出力しています。」。
+ */
+export function exportUnitNotes(
+	result: Pick<CollectExport, 'tags'>,
+	tagInfo: (tagId: number) => ExportTagInfo
+): string[] {
+	return unitMismatchNotes(
+		unitMismatchesOf(result.tags),
+		(tagId) => tagInfo(tagId).name,
+		'値はそのまま出力しています。'
+	);
 }
 
 /** ファイル名に使えない文字・制御文字を `_` にする。 */
