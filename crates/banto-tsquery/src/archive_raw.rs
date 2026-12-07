@@ -11,7 +11,7 @@
 //! same date window - [`banto_tstore::candidate_date_range`], the definition
 //! `candidate_files` already uses (never a separately computed window):
 //!
-//! - the candidate tstore files (opened; `file_id`/`created_at_ms`/current
+//! - the candidate tstore files (opened briefly; `file_id`/`created_at_ms`/current
 //!   `data_version` become a `banto_tarchive::TstoreFile`; an `Uninitialized`
 //!   file is skipped exactly as in [`crate::raw`]). An old file without a
 //!   version counter gets no `content_hash`, so a manifest for it is never
@@ -45,12 +45,17 @@
 //! the result holds every distinct `ptime`), and the merged map is checked
 //! after each source, so memory stays within about twice the limit.
 //!
-//! ## Versions are read once
+//! ## Versions are read once, files are not kept open
 //!
-//! The tstore file's `data_version` is read once when routing, not in the same
-//! transaction as its rows: a file edited between the two is read from
-//! whichever tier the version at routing time selected (closed days are not
-//! normally written to).
+//! Each candidate tstore file is opened one at a time to take its id and
+//! `data_version`, and closed at once; a source routed to **Tstore** is
+//! re-opened only for its own turn and closed right after reading (never more
+//! than one open, however many files the range covers). Its `data_version` is
+//! thus read once when routing, not in the same transaction as its rows, and
+//! the gap is wider than if the files were kept open: a file edited between
+//! the two is read from whichever tier the version at routing time selected
+//! (closed days are not normally written to - accepted). A file whose id
+//! changed in between (replaced) is an `IncompatibleFile` error.
 //!
 //! ## Range ends
 //!
@@ -109,36 +114,36 @@ pub(crate) async fn read_range(
     }
     let max_rows = max_rows.unwrap_or(DEFAULT_MAX_RAW_ROWS);
 
-    let mut opened: Vec<(TsReader, TstoreFile)> = Vec::new();
-    let result = async {
-        open_tstore_files(place, from_ms, to_ms, &mut opened).await?;
-        let (from_date, to_date) = candidate_date_range(from_ms, to_ms);
-        let markers = {
-            let root = Arc::clone(root);
-            tokio::task::spawn_blocking(move || find_manifests(&*root, from_date, to_date))
-                .await
-                .map_err(|err| TsQueryError::Storage(err.to_string()))??
-        };
-        read_routed(
-            &opened, &markers, group_key, tag_keys, from_ms, to_ms, max_rows,
-        )
-        .await
-    }
-    .await;
-    for (reader, _) in opened {
-        reader.close().await;
-    }
-    result
+    let sources = list_tstore_files(place, from_ms, to_ms).await?;
+    let (from_date, to_date) = candidate_date_range(from_ms, to_ms);
+    let markers = {
+        let root = Arc::clone(root);
+        tokio::task::spawn_blocking(move || find_manifests(&*root, from_date, to_date))
+            .await
+            .map_err(|err| TsQueryError::Storage(err.to_string()))??
+    };
+    read_routed(
+        place, &sources, &markers, group_key, tag_keys, from_ms, to_ms, max_rows,
+    )
+    .await
 }
 
-/// Open every candidate tstore file (pushed to `opened` as they open, so the
-/// caller closes them even on an error part-way).
-async fn open_tstore_files(
+/// A candidate tstore file as seen when routing. It is **not** kept open: the
+/// file is re-opened only when its own turn to be read comes.
+struct TstoreSource {
+    name: String,
+    path: PathBuf,
+    file: TstoreFile,
+}
+
+/// Look at every candidate tstore file one at a time (open, take its id and
+/// version, close at once - also on an error), so at most one is open.
+async fn list_tstore_files(
     place: &DataPlace,
     from_ms: i64,
     to_ms: i64,
-    opened: &mut Vec<(TsReader, TstoreFile)>,
-) -> Result<(), TsQueryError> {
+) -> Result<Vec<TstoreSource>, TsQueryError> {
+    let mut sources = Vec::new();
     for file in candidate_files(place, from_ms, to_ms)? {
         let name = file_name(&file)?;
         let incompatible = |message: String| TsQueryError::IncompatibleFile {
@@ -157,34 +162,69 @@ async fn open_tstore_files(
             reader.created_at_ms(),
         );
         let version = reader.data_version().await;
+        reader.close().await;
         let (source, data_version) = match (identity, version) {
             (Ok(source), Ok(version)) => (source, version),
-            (Err(err), _) => {
-                reader.close().await;
-                return Err(incompatible(err.to_string()));
-            }
-            (_, Err(err)) => {
-                reader.close().await;
-                return Err(incompatible(err.to_string()));
-            }
+            (Err(err), _) => return Err(incompatible(err.to_string())),
+            (_, Err(err)) => return Err(incompatible(err.to_string())),
         };
-        opened.push((
-            reader,
-            TstoreFile {
+        sources.push(TstoreSource {
+            name,
+            path: file.path.clone(),
+            file: TstoreFile {
                 source,
                 data_version,
                 // An old file without a version counter is read from tstore
                 // (module doc): its current content hash is not computed.
                 content_hash: None,
             },
-        ));
+        });
     }
-    Ok(())
+    Ok(sources)
+}
+
+/// Re-open one tstore file for its turn, read it, and close it again (also on
+/// an error). A different file id than when routing = replaced in between.
+async fn read_tstore_source(
+    place: &DataPlace,
+    source: &TstoreSource,
+    group_key: &str,
+    tag_keys: &[String],
+    from_ms: i64,
+    to_ms: i64,
+    max_rows: usize,
+) -> Result<Vec<RawRow>, TsQueryError> {
+    let incompatible = |message: String| TsQueryError::IncompatibleFile {
+        path: source.path.clone(),
+        message,
+    };
+    let reader = match TsReader::open_in(place, &source.name).await {
+        Ok(reader) => reader,
+        // Not expected (it was initialized when routing): no rows.
+        Err(TstoreError::Uninitialized(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(incompatible(err.to_string())),
+    };
+    let result = if reader.file_id() != source.file.source.file_id() {
+        Err(incompatible(
+            "ファイルが読み分けの後で差し替えられました".to_string(),
+        ))
+    } else {
+        let mut rows = Vec::new();
+        read_file(
+            &reader, group_key, tag_keys, from_ms, to_ms, max_rows, &mut rows,
+        )
+        .await
+        .map(|()| rows)
+    };
+    reader.close().await;
+    result
 }
 
 /// Route every source and merge their rows (module doc).
+#[allow(clippy::too_many_arguments)]
 async fn read_routed(
-    opened: &[(TsReader, TstoreFile)],
+    place: &DataPlace,
+    sources: &[TstoreSource],
     markers: &FoundManifests,
     group_key: &str,
     tag_keys: &[String],
@@ -192,7 +232,7 @@ async fn read_routed(
     to_ms: i64,
     max_rows: usize,
 ) -> Result<RawRange, TsQueryError> {
-    let tstore_files: Vec<TstoreFile> = opened.iter().map(|(_, file)| file.clone()).collect();
+    let tstore_files: Vec<TstoreFile> = sources.iter().map(|s| s.file.clone()).collect();
     let checked: Vec<CheckedManifest> = markers.found.iter().map(|f| f.checked.clone()).collect();
     let routes = route_sources(&tstore_files, &checked, &markers.unreadable);
 
@@ -205,18 +245,16 @@ async fn read_routed(
                     .iter()
                     .position(|f| route.tstore.is_some_and(|t| std::ptr::eq(f, t)))
                     .expect("a Tstore route points at one of the passed files");
-                let mut rows = Vec::new();
-                read_file(
-                    &opened[index].0,
+                read_tstore_source(
+                    place,
+                    &sources[index],
                     group_key,
                     tag_keys,
                     from_ms,
                     to_ms,
                     max_rows,
-                    &mut rows,
                 )
-                .await?;
-                rows
+                .await?
             }
             Tier::Archive(manifest) => {
                 let index = checked
