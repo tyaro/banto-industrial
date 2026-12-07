@@ -38,7 +38,7 @@ export interface LiveTrendInput {
 	/** タグの収集周期（ms。分からなければ `null`）。 */
 	collectPeriodOf: (tagId: number) => number | null;
 	/**
-	 * タグの今の単位（`penUnitOf`。`undefined` = 判らない）。履歴の保存時の単位と違う期間を
+	 * タグの今の単位（`tagUnitOf`。`undefined` = 判らない）。履歴の保存時の単位と違う期間を
 	 * 注記する（値はそのまま描く。#1306 読み出し ③c-2b）。無ければ比べない。
 	 */
 	unitOf?: (tagId: number) => string | null | undefined;

@@ -105,7 +105,7 @@ export interface TrendConfig {
 	/** ペンの並びどおりのサンプル間隔（ms。収集周期とポーリングの周期の長い方）。 */
 	sampleIntervalMs: readonly (number | null)[];
 	/**
-	 * ペンの並びどおりのタグの今の単位（`trendLogic.ts` の `penUnitOf`。`undefined` = 判らない）。
+	 * ペンの並びどおりのタグの今の単位（`trendLogic.ts` の `tagUnitOf`。`undefined` = 判らない）。
 	 * 履歴の保存時の単位と違う期間を注記する（値はそのまま描く。#1306 読み出し ③c-2b）。変わったら作り直す。
 	 */
 	penUnits?: readonly (string | null | undefined)[];

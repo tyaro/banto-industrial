@@ -50,7 +50,7 @@
 		tagsForDisplay,
 		type LoadResult
 	} from '#lib/monitor/monitorLogic.js';
-	import { penLegendLabel, penUnitOf, trendPenInfos } from '#lib/monitor/trendLogic.js';
+	import { penLegendLabel, tagUnitOf, trendPenInfos } from '#lib/monitor/trendLogic.js';
 	import ExportDialog from '#lib/historical/ExportDialog.svelte';
 	import {
 		HISTORY_DEBOUNCE_MS,
@@ -295,11 +295,11 @@
 	/** 要求のときのグループとペンの並び（結果を受けたときに `Loaded.key` にする）。 */
 	let pendingKey: string | null = null;
 	const loader = createRangeLoader({
-		// 今の単位はペンの単位（タグの読み込み・単位の変更は `dataKey` に入れて読み直す）。
+		// 今の単位はタグの単位（タグの読み込み・単位の変更は `dataKey` に入れて読み直す）。
 		fetch: createHistoryFetch(
 			(params, signal) => getCollectHistory(params, signal),
 			extras,
-			(tagId) => penUnitOf(pens, tags, tagId)
+			(tagId) => tagUnitOf(tags, tagId)
 		),
 		debounceMs: HISTORY_DEBOUNCE_MS,
 		onResult: (data) => {
@@ -328,7 +328,7 @@
 	const unitsKey = $derived(
 		JSON.stringify(
 			penTagIds.map((id) => {
-				const unit = penUnitOf(pens, tags, id);
+				const unit = tagUnitOf(tags, id);
 				return unit === undefined ? '?' : unit;
 			})
 		)

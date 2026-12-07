@@ -348,20 +348,17 @@ export function tagEngRange(
 }
 
 /**
- * 履歴の保存時の単位と比べる今の単位（#1306 読み出し ③c-2b）: そのタグの最初のペンの単位
- * （`trendPenInfos` の `unit`。ペンの属性の単位があればそれ、無ければタグの単位。凡例・カーソルが
- * 出す単位と同じ）。空文字は単位なし（`null`）。タグを読めていなければ `undefined`（比べない。
- * 読めたら読み直す）。
+ * 履歴の保存時の単位と比べる今の単位（#1306 読み出し ③c-2b）: そのタグの単位。保存時の単位は
+ * タグの単位なので、ペンの上書き（タグ `degC`・ペン `℃`）とは比べない（オーナー 2026-12-07）。
+ * 空文字は単位なし（`null`）。タグを読めていなければ `undefined`（比べない。読めたら読み直す）。
  */
-export function penUnitOf(
-	pens: readonly Pick<TrendPenInfo, 'tagId' | 'unit'>[],
-	tags: readonly Pick<TagWithThresholds, 'id'>[],
+export function tagUnitOf(
+	tags: readonly Pick<TagWithThresholds, 'id' | 'unit'>[],
 	tagId: number
 ): string | null | undefined {
-	if (!tags.some((t) => t.id === tagId)) return undefined;
-	const pen = pens.find((p) => p.tagId === tagId);
-	if (!pen) return undefined;
-	return pen.unit ? pen.unit : null;
+	const tag = tags.find((t) => t.id === tagId);
+	if (!tag) return undefined;
+	return tag.unit ? tag.unit : null;
 }
 
 /**

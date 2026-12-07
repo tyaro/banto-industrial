@@ -90,7 +90,7 @@
 		loadTrendWindowOverride,
 		resolveTrendWindowSec,
 		saveTrendWindowOverride,
-		penUnitOf,
+		tagUnitOf,
 		trendNotices,
 		trendPenInfos
 	} from '#lib/monitor/trendLogic.js';
@@ -290,7 +290,7 @@
 				views,
 				visible,
 				collectPeriodOf,
-				unitOf: (tagId) => penUnitOf(penList, tagList, tagId)
+				unitOf: (tagId) => tagUnitOf(tagList, tagId)
 			});
 		});
 	});

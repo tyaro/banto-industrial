@@ -37,7 +37,7 @@ import {
 	tickFollow,
 	type ServerClock,
 	trendDescription,
-	penUnitOf,
+	tagUnitOf,
 	trendNotices,
 	trendPenInfos,
 	isAllBitTrend,
@@ -699,19 +699,25 @@ describe('表示の時計（observeServerClock / serverClockNow、PR #543 のレ
 	});
 });
 
-describe('penUnitOf（履歴の保存時の単位と比べる今の単位、#1306 ③c-2b）', () => {
-	const pens = [
-		{ tagId: 1, unit: 'kPa' },
-		{ tagId: 2, unit: null },
-		{ tagId: 3, unit: '' }
+describe('tagUnitOf（履歴の保存時の単位と比べる今の単位、#1306 ③c-2b）', () => {
+	const tags = [
+		{ id: 1, unit: 'degC' },
+		{ id: 2, unit: null },
+		{ id: 3, unit: '' }
 	];
-	const tags = [{ id: 1 }, { id: 2 }, { id: 3 }];
-	it('ペンの単位（空文字は単位なし）。タグを読めていない・ペンに無いタグは undefined', () => {
-		expect(penUnitOf(pens, tags, 1)).toBe('kPa');
-		expect(penUnitOf(pens, tags, 2)).toBeNull();
-		expect(penUnitOf(pens, tags, 3)).toBeNull();
-		expect(penUnitOf(pens, [], 1)).toBeUndefined();
-		expect(penUnitOf(pens, [{ id: 9 }], 9)).toBeUndefined();
+	it('タグの単位（空文字は単位なし）。タグを読めていないものは undefined', () => {
+		expect(tagUnitOf(tags, 1)).toBe('degC');
+		expect(tagUnitOf(tags, 2)).toBeNull();
+		expect(tagUnitOf(tags, 3)).toBeNull();
+		expect(tagUnitOf([], 1)).toBeUndefined();
+		expect(tagUnitOf(tags, 9)).toBeUndefined();
+	});
+	it('ペンが単位を上書きしてもタグの単位を返す', () => {
+		const pens = trendPenInfos({ pens: [{ tagId: 1, colorSlot: 1, unit: '℃' }] }, [
+			{ id: 1, name: 't', unit: 'degC' } as never
+		]);
+		expect(pens[0].unit).toBe('℃');
+		expect(tagUnitOf([{ id: 1, unit: 'degC' }], 1)).toBe('degC');
 	});
 	it('trendNotices は 2 段目の注記を最後に足す', () => {
 		expect(
