@@ -34,6 +34,10 @@
 //!
 //! ## Where the bins are computed
 //!
+//! A Tstore source's file is open only while it is peeked and while it is
+//! binned (at most one at a time; a merged group opens its own in
+//! [`crate::archive_raw::merge_routes`]).
+//!
 //! Sources whose `ptime` spans inside `[from_ms, to_ms]` do not intersect any
 //! other source's (the normal case) are binned one by one and merged per bin
 //! (as `decimate` merges files across a midnight):
@@ -143,16 +147,10 @@ pub(crate) async fn read_decimated(
         budgets,
     };
 
-    let mut pieces = Vec::new();
-    let result = match query.collect_pieces(&mut pieces).await {
-        Ok(()) => query.decimate(&pieces, target_bins).await,
+    let result = match query.collect_pieces().await {
+        Ok(pieces) => query.decimate(&pieces, target_bins).await,
         Err(err) => Err(err),
     };
-    for piece in pieces {
-        if let PieceKind::Tstore(plan) = piece.kind {
-            plan.file.close().await;
-        }
-    }
     result
 }
 
@@ -171,7 +169,8 @@ struct Piece<'a> {
 }
 
 enum PieceKind<'a> {
-    Tstore(FilePlan),
+    /// The index in `sources`; opened again, alone, when it is binned.
+    Tstore(usize),
     Archive {
         found: &'a FoundManifest,
         entry: ArtifactEntry,
@@ -194,38 +193,30 @@ struct Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    /// Open every Tstore source that describes the group (kept open until the
-    /// end - the caller closes them, also on an error) and peek every Archive
-    /// source's period.
-    async fn collect_pieces(&self, pieces: &mut Vec<Piece<'a>>) -> Result<(), TsQueryError> {
+    /// Peek every source that describes the group: a Tstore source is opened
+    /// for its period, span and columns and closed again (never more than one
+    /// open at a time), an Archive source's period is read from its metadata.
+    async fn collect_pieces(&self) -> Result<Vec<Piece<'a>>, TsQueryError> {
+        let mut pieces = Vec::new();
         for (order, route) in self.routes.iter().enumerate() {
             match route.tier {
                 Tier::Missing => {}
                 Tier::Tstore => {
-                    let source = &self.sources[self.routing.tstore_index(route)];
-                    let Some(plan) = plan_routed_file(
-                        self.place,
-                        &source.info,
-                        self.group_key,
-                        self.tag_keys,
-                        source.file.source.file_id(),
-                    )
-                    .await?
-                    else {
+                    let index = self.routing.tstore_index(route);
+                    let Some(plan) = self.open_plan(index).await? else {
                         continue;
                     };
-                    // Pushed before the span's `?` so the plan is closed on an error too.
                     let span = self.tstore_span(&plan).await;
                     let has_columns = plan.columns.iter().any(Option::is_some);
                     let period_ms = plan.period_ms;
+                    plan.file.close().await;
                     pieces.push(Piece {
                         order,
                         period_ms,
-                        span: None,
+                        span: span?,
                         has_columns,
-                        kind: PieceKind::Tstore(plan),
+                        kind: PieceKind::Tstore(index),
                     });
-                    pieces.last_mut().expect("just pushed").span = span?;
                 }
                 Tier::Archive(manifest) => {
                     let found = &self.markers.found[self.routing.archive_index(manifest)];
@@ -235,7 +226,48 @@ impl<'a> Query<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(pieces)
+    }
+
+    /// Open the Tstore source at `index` (the same file_id and initialised
+    /// checks as the routing, [`plan_routed_file`]); the caller closes it.
+    async fn open_plan(&self, index: usize) -> Result<Option<FilePlan>, TsQueryError> {
+        let source = &self.sources[index];
+        plan_routed_file(
+            self.place,
+            &source.info,
+            self.group_key,
+            self.tag_keys,
+            source.file.source.file_id(),
+        )
+        .await
+    }
+
+    /// Bin the Tstore source at `index` alone into `acc` and check its gaps,
+    /// holding its file only for this call.
+    async fn bin_tstore(
+        &self,
+        piece: &Piece<'a>,
+        index: usize,
+        bin_ms: i64,
+        acc: &mut [Vec<SumAccumulator>],
+    ) -> Result<(), TsQueryError> {
+        let Some(plan) = self.open_plan(index).await? else {
+            return Ok(());
+        };
+        let result = if plan.period_ms != piece.period_ms {
+            Err(TsQueryError::IncompatibleFile {
+                path: self.sources[index].info.path.clone(),
+                message: "周期が読み分けの後で変わりました".to_string(),
+            })
+        } else {
+            match accumulate_plan(&plan, self.from_ms, self.to_ms, bin_ms, false, acc).await {
+                Ok(()) => self.check_tstore_gaps(piece.order, &plan).await,
+                Err(err) => Err(err),
+            }
+        };
+        plan.file.close().await;
+        result
     }
 
     /// `MIN`/`MAX(ptime)` of the plan's rows in range.
@@ -366,9 +398,8 @@ impl<'a> Query<'a> {
         for group in overlap_groups(pieces) {
             match group.as_slice() {
                 [piece] => match &piece.kind {
-                    PieceKind::Tstore(plan) => {
-                        accumulate_plan(plan, from_ms, to_ms, bin_ms, false, &mut acc).await?;
-                        self.check_tstore_gaps(piece.order, plan).await?;
+                    PieceKind::Tstore(index) => {
+                        self.bin_tstore(piece, *index, bin_ms, &mut acc).await?;
                     }
                     PieceKind::Archive { found, entry } => {
                         acc = self
