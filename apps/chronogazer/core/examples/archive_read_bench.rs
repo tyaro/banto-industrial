@@ -258,13 +258,15 @@ async fn generate(dir: PathBuf, name: &str) {
 }
 
 async fn close(dir: PathBuf) {
+    // 目印を先に確かめる（締める巡回は書き出し・補正・古い世代の掃除でフォルダを変えるので、
+    // この道具が作ったフォルダでなければ何もしないで止まる）。
+    let mut marker = read_marker(&dir).expect("目印が無い: generate で作ったフォルダだけ締める");
     let place = DataPlace::Path(dir.clone());
     // 最後の日の 2 日後の昼（UTC）: 全部の日が「締めてよい」になる。
     let clock = ManualClock::new(BASE_MS + 40 * DAY_MS + 12 * 3_600_000, 0);
     let (_tx, rx) = watch::channel(false);
     let started = Instant::now();
     let report = close_pass(&place, &clock, &[], &rx).await;
-    let mut marker = read_marker(&dir).expect("目印が無い: generate で作ったフォルダだけ締める");
     marker["closed"] = serde_json::json!({
         "exported": report.exported.len(), "failed": report.failed.len(),
     });
