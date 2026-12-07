@@ -553,8 +553,8 @@ fn in_ranges(ranges: &[(i64, i64)], t: i64) -> bool {
     ranges.get(i).is_some_and(|&(start, _)| start <= t)
 }
 
-/// 大きさとハッシュ。止める合図が立ったら `None`。
-fn size_and_hash(
+/// 大きさとハッシュ。止める合図が立ったら `None`（集計の読み [`crate::visit_agg_tags`] も使う）。
+pub(crate) fn size_and_hash(
     file: &mut File,
     should_stop: &dyn Fn() -> bool,
 ) -> io::Result<Option<(u64, String)>> {

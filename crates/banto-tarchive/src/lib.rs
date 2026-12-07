@@ -33,7 +33,8 @@
 //!   記録計の設定の積算（率・リングカウンタ）を数値の行にだけ当てる純関数 [`roll_up`]。
 //! - [`agg_read`][]: 集計の Parquet の読み込み（段 2b ③b、§5）。1 つのタグ（`tag_key`）の行を
 //!   ファイルのメタデータの周期・型付きで読み、読む範囲の前の値をファイルをさかのぼって探し、
-//!   [`roll_up`] に渡す（[`read_rollup`]）。
+//!   [`roll_up`] に渡す（[`read_rollup`]）。印の項目から大きさ・ハッシュを確かめて全部のタグを 1 回で
+//!   読む [`visit_agg_tags`] は banto-tsquery のトレンドの間引き（§12 の読み出し ③b-1）が使う。
 //! - [`raw_read`][]: 生の値の Parquet の読み込み（段 3 ③b-2。大きさ・ハッシュを確かめてから、時刻の区間に
 //!   入る行を予算の範囲で [`RawRow`] に読む）。タグを選んで読む [`read_raw_tags`] は banto-tsquery の
 //!   期間の読み出し（§12 の読み出し ①）が使う。
@@ -106,8 +107,8 @@ pub mod source;
 pub mod verify;
 
 pub use agg_read::{
-    find_prev_value, last_value_before, read_agg_pieces, read_rollup, AggFileRead, AggFileRef,
-    AggReadError,
+    find_prev_value, last_value_before, read_agg_pieces, read_rollup, visit_agg_tags, AggFileRead,
+    AggFileRef, AggReadError, AggVisit,
 };
 pub use agg_route::{route_aggregate, AggRouteError, AggSegment, AggTier};
 pub use aggregate::{

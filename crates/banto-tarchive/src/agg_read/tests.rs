@@ -2,9 +2,10 @@ use super::*;
 use crate::aggregate::{AggregateWriter, AGG_FORMAT_VERSION, HOUR_MS};
 use crate::dir::PathDir;
 use crate::manifest::testing::source;
-use crate::manifest::ArtifactKind;
+use crate::manifest::{ArtifactEntry, ArtifactKind};
 use crate::raw_parquet::{RawGroup, RawGroupMetadata, RawRow};
 use crate::rollup::Integration;
+use crate::source::SourceRef;
 use arrow_array::ArrayRef;
 use arrow_array::Int64Array;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -776,4 +777,181 @@ fn rollup_errors_pass_through() {
         error,
         AggReadError::Rollup(RollupError::Overlap { .. })
     ));
+}
+
+/// 印の項目を付けて書いた 1 分・1 時間の集計（[`visit_agg_tags`] の試験）。
+fn write_entries(
+    dir: &Path,
+    g: &RawGroup,
+    rows: &[RawRow],
+) -> (Arc<dyn ArchiveDir>, SourceRef, ArtifactEntry, ArtifactEntry) {
+    let shared = PathDir::shared(dir);
+    let src = source("20251206-001.sqlite3", Some("0123456789abcdef"), 0);
+    let mut writer =
+        AggregateWriter::create(&shared, "v-m.parquet", "v-h.parquet", &src, g).unwrap();
+    writer.write_rows(rows).unwrap();
+    let written = writer.finish().unwrap();
+    let entry = |path: &str, w: &crate::raw_parquet::WrittenArtifact| ArtifactEntry {
+        path: path.to_string(),
+        size: w.size,
+        hash: w.hash.clone(),
+        group_key: g.key.clone(),
+        kind: w.kind,
+    };
+    let minute = entry("v-m.parquet", &written.agg_1m);
+    let hour = entry("v-h.parquet", &written.agg_1h);
+    (shared, src, minute, hour)
+}
+
+#[test]
+fn visit_agg_tags_checks_the_hash_once_and_hands_every_requested_tag() {
+    let dir = TempDir::new().unwrap();
+    let g = grp(
+        "g",
+        1,
+        1000,
+        vec![col("c1", "a", "f64"), col("c2", "b", "f64")],
+    );
+    let rows = [
+        row(T10, &[Some(1.0), Some(10.0)]),
+        row(T10 + 1_000, &[Some(3.0), None]),
+        row(T11, &[Some(2.0), Some(20.0)]),
+        row(T12, &[None, Some(30.0)]),
+    ];
+    let (shared, src, minute, hour) = write_entries(dir.path(), &g, &rows);
+    let keys = vec!["b".to_string(), "nope".to_string(), "a".to_string()];
+
+    let mut got = Vec::new();
+    let visit = visit_agg_tags(
+        &*shared,
+        &src,
+        &hour,
+        &keys,
+        &|bucket| bucket < T12,
+        usize::MAX,
+        &|| false,
+        &mut |i, p| got.push((i, p.bucket_start_ms, p.count, p.min, p.max)),
+    )
+    .unwrap();
+    let AggVisit::Done { metadata } = visit else {
+        panic!("{visit:?}");
+    };
+    assert_eq!(metadata.kind, ArtifactKind::Agg1h);
+    got.sort_by(|x, y| (x.1, x.0).partial_cmp(&(y.1, y.0)).unwrap());
+    assert_eq!(
+        got,
+        vec![
+            (0, T10, 1, 10.0, 10.0),
+            (2, T10, 2, 1.0, 3.0),
+            (0, T11, 1, 20.0, 20.0),
+            (2, T11, 1, 2.0, 2.0),
+        ]
+    );
+
+    // 予算: 1 分の集計の 5 行（T10 の a・b、T11 の a・b、T12 の b）。5 なら読め、4 なら途中でやめる。
+    let count = |budget| {
+        let mut n = 0;
+        let visit = visit_agg_tags(
+            &*shared,
+            &src,
+            &minute,
+            &keys,
+            &|_| true,
+            budget,
+            &|| false,
+            &mut |_, _| n += 1,
+        )
+        .unwrap();
+        (visit, n)
+    };
+    assert!(matches!(count(5), (AggVisit::Done { .. }, 5)));
+    assert_eq!(count(4), (AggVisit::OverBudget, 4));
+
+    // 止める合図。
+    let stopped = visit_agg_tags(
+        &*shared,
+        &src,
+        &minute,
+        &keys,
+        &|_| true,
+        usize::MAX,
+        &|| true,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(stopped, AggVisit::Stopped);
+
+    // 種類・元・グループが印と違う。
+    let mut raw_kind = hour.clone();
+    raw_kind.kind = ArtifactKind::Raw;
+    let mut swapped = hour.clone();
+    swapped.kind = ArtifactKind::Agg1m;
+    let mut other_group = hour.clone();
+    other_group.group_key = "h".to_string();
+    for entry in [raw_kind, swapped, other_group] {
+        let err = visit_agg_tags(
+            &*shared,
+            &src,
+            &entry,
+            &keys,
+            &|_| true,
+            usize::MAX,
+            &|| false,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AggReadError::Mismatch { .. } | AggReadError::HashMismatch { .. }
+            ),
+            "{err}"
+        );
+    }
+    let other = source("20251206-002.sqlite3", Some("0123456789abcdef"), 0);
+    let err = visit_agg_tags(
+        &*shared,
+        &other,
+        &hour,
+        &keys,
+        &|_| true,
+        usize::MAX,
+        &|| false,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, AggReadError::Mismatch { .. }), "{err}");
+
+    // 同じ大きさで壊す → ハッシュが違う。大きさが違う → 大きさの誤り。
+    let path = dir.path().join("v-h.parquet");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let err = visit_agg_tags(
+        &*shared,
+        &src,
+        &hour,
+        &keys,
+        &|_| true,
+        usize::MAX,
+        &|| false,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, AggReadError::HashMismatch { .. }), "{err}");
+    bytes.push(0);
+    std::fs::write(&path, &bytes).unwrap();
+    let err = visit_agg_tags(
+        &*shared,
+        &src,
+        &hour,
+        &keys,
+        &|_| true,
+        usize::MAX,
+        &|| false,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, AggReadError::SizeMismatch { .. }), "{err}");
 }

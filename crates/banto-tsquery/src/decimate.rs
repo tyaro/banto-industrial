@@ -64,7 +64,7 @@
 //! "show me the raw data" that missing points already read visually as a
 //! wider gap between plotted points, without needing an explicit marker.
 //!
-//! ## Second tier (#1306 読み出し ③a)
+//! ## Second tier (#1306 読み出し ③a・③b-1)
 //!
 //! With [`crate::TsQuery::with_archive`], [`crate::archive_decimate`] runs
 //! instead of [`read_decimated`] here, reusing this module's pieces (input
@@ -77,7 +77,9 @@
 //! first merged row by row (the later-written source's whole row, as
 //! `read_range`), then binned. `period_ms` comes from each source's own
 //! metadata (`tstore_groups` or the Parquet's), and the passthrough is built
-//! from the merged raw rows. See that module's doc.
+//! from the merged raw rows. That path alone rounds `bin_ms` up to the
+//! 1-minute / 1-hour aggregate grid and bins a lone Parquet source from those
+//! aggregates when the grid lines up (③b-1). See that module's doc.
 
 use banto_tstore::DataPlace;
 

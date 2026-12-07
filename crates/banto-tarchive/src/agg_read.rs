@@ -33,6 +33,21 @@
 //!   なるのを防ぐ）。1 時間の集計で 1 分の区間を求めたら、1 分の集計か生の値へ切り替えるのは
 //!   呼ぶ側。タグの列が無いファイルは相性に関係なく行の無い結果。
 //!
+//! ## 確かめてから全部のタグを読む（[`visit_agg_tags`]、設計書 §12 の読み出し ③b-1）
+//!
+//! banto-tsquery のトレンドの間引き（2 段目の経路）が、長い期間を 1 分・1 時間の集計から寄せる
+//! ための口。[`crate::visit_raw_tags`] と同じ作法で、印の項目（[`ArtifactEntry`]）から読む:
+//!
+//! - **読む前に確かめる**: 項目の種類が 1 分・1 時間の集計で、ファイルの大きさと SHA-256 が項目と
+//!   同じ（ハッシュを数えた同じ記述子を巻き戻して読む）、メタデータの種類・グループの鍵・元が項目と
+//!   呼ぶ側の元に合う。ハッシュは**ファイルごとに 1 回**で、求めた全部のタグ（`tag_keys`）の行を
+//!   その 1 回の読みで渡す（タグごとに開き直さない）。
+//! - 行は `keep_bucket(bucket)` が真のものだけを、`on_row(タグの番号, 行)` で渡す（行を持たない）。
+//!   行の検査は [`read_agg_pieces`] と同じ。
+//! - **予算**: 渡した行（区間 1 つ × タグ 1 つ）の数が `row_budget` を超えたら、その行を渡す前に
+//!   やめて [`AggVisit::OverBudget`]。止める合図は 64 KiB のハッシュの読みとバッチごとに見る
+//!   （[`AggVisit::Stopped`]）。
+//!
 //! ## 前の値（[`last_value_before`]・[`find_prev_value`]）
 //!
 //! - 1 つのファイルの中では、区間の終わりが `before` 以下（`bucket + bucket_ms ≦ before`）の行の
@@ -60,7 +75,7 @@
 //!   `before = spec.from` の前の値を `prev_files` から探して [`crate::roll_up`] に渡す便利な口。
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use arrow_array::{
@@ -72,9 +87,12 @@ use parquet::errors::ParquetError;
 use crate::aggregate::{
     bucket_ms_of, bucket_start, is_bool_data_type, AggFileMetadata, AGG_METADATA_KEY,
 };
-use crate::dir::ArchiveFile;
+use crate::dir::{ArchiveDir, ArchiveFile};
+use crate::manifest::ArtifactEntry;
 use crate::raw_parquet::{RawColumn, RawParquetError};
+use crate::raw_read::size_and_hash;
 use crate::rollup::{roll_up, AggPiece, PrevValue, RolledBucket, RollupError, RollupSpec};
+use crate::source::SourceRef;
 
 /// 1 つの集計のファイルから読んだ 1 つのタグの行と、そのファイルのメタデータ。
 #[derive(Debug, Clone, PartialEq)]
@@ -157,6 +175,23 @@ pub enum AggReadError {
     /// 合わせられない（[`crate::roll_up`]）。
     #[error(transparent)]
     Rollup(#[from] RollupError),
+    /// 印の項目の大きさが実際のファイルと違う（[`visit_agg_tags`]）。
+    #[error("{path} の大きさが印と違います（印 {expected} バイト、実際 {actual} バイト）")]
+    SizeMismatch {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+    /// 印の項目のハッシュが実際のファイルと違う（[`visit_agg_tags`]）。
+    #[error("{path} のハッシュが印と違います（印 {expected}、実際 {actual}）")]
+    HashMismatch {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+    /// 印の項目・呼ぶ側の元とメタデータが合わない（種類・グループの鍵・元。[`visit_agg_tags`]）。
+    #[error("{path} が印の項目と合いません: {reason}")]
+    Mismatch { path: PathBuf, reason: String },
 }
 
 /// 開いたファイルのメタデータとタグの列。
@@ -448,6 +483,172 @@ fn read_agg_pieces_checked(
         },
         |bucket, _| bucket >= from_ms && bucket < to_ms,
     )
+}
+
+/// [`visit_agg_tags`] の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggVisit {
+    /// 残す行を全部渡した（`metadata` は確かめたファイルのメタデータ。列の単位・周期を持つ）。
+    Done { metadata: AggFileMetadata },
+    /// 渡した行の数が予算を超えたので、途中でやめた。
+    OverBudget,
+    /// 止める合図が立ったので、途中でやめた（誤りではない）。
+    Stopped,
+}
+
+/// `entry`（1 分・1 時間の集計の成果物）のファイルを `dir` から、大きさと SHA-256 を確かめてから
+/// 読み、`tag_keys` のタグの行のうち `keep_bucket(bucket)` が真のものを `on_row(タグの番号, 行)`
+/// で渡す（モジュール冒頭の「確かめてから全部のタグを読む」）。`tag_keys` に同じタグが 2 度あれば
+/// 両方の番号で渡す。ファイルに無いタグの行は無い。
+#[allow(clippy::too_many_arguments)]
+pub fn visit_agg_tags(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    tag_keys: &[String],
+    keep_bucket: &dyn Fn(i64) -> bool,
+    row_budget: usize,
+    should_stop: &dyn Fn() -> bool,
+    on_row: &mut dyn FnMut(usize, &AggPiece),
+) -> Result<AggVisit, AggReadError> {
+    let path_buf = dir.display_path().join(&entry.path);
+    let path = path_buf.as_path();
+    let io_error = |source| AggReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mismatch = |reason: String| AggReadError::Mismatch {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let Some(entry_bucket_ms) = bucket_ms_of(entry.kind) else {
+        return Err(mismatch(format!(
+            "種類が 1 分・1 時間の集計ではありません（{:?}）",
+            entry.kind
+        )));
+    };
+
+    let mut file = dir
+        .open_read(&entry.path)
+        .map_err(io_error)?
+        .ok_or_else(|| io_error(io::Error::from(io::ErrorKind::NotFound)))?;
+    let Some((size, hash)) = size_and_hash(&mut file, should_stop).map_err(io_error)? else {
+        return Ok(AggVisit::Stopped);
+    };
+    if size != entry.size {
+        return Err(AggReadError::SizeMismatch {
+            path: path.to_path_buf(),
+            expected: entry.size,
+            actual: size,
+        });
+    }
+    if !hash.eq_ignore_ascii_case(&entry.hash) {
+        return Err(AggReadError::HashMismatch {
+            path: path.to_path_buf(),
+            expected: entry.hash.clone(),
+            actual: hash,
+        });
+    }
+    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|source| AggReadError::Parquet {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let json = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|kvs| kvs.iter().find(|kv| kv.key == AGG_METADATA_KEY))
+        .and_then(|kv| kv.value.clone())
+        .ok_or_else(|| AggReadError::MissingMetadata {
+            path: path.to_path_buf(),
+        })?;
+    let metadata = AggFileMetadata::from_json(&json).map_err(|error: RawParquetError| {
+        AggReadError::Metadata {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        }
+    })?;
+    if metadata.kind != entry.kind || metadata.bucket_ms != entry_bucket_ms {
+        return Err(mismatch(format!(
+            "メタデータの種類が印と違います（印 {:?}、ファイル {:?}）",
+            entry.kind, metadata.kind
+        )));
+    }
+    if metadata.group.key != entry.group_key {
+        return Err(mismatch(format!(
+            "グループの鍵が違います（印 {}、ファイル {}）",
+            entry.group_key, metadata.group.key
+        )));
+    }
+    if !metadata.source.same_source(source) {
+        return Err(mismatch("別の元のファイルです".to_string()));
+    }
+
+    // tstore の列名 → (タグの番号, 列)。同じ tag_key の列が 2 つあるメタデータは断る（`open` と同じ）。
+    let mut wanted: Vec<(&str, usize, &RawColumn)> = Vec::new();
+    for (index, tag_key) in tag_keys.iter().enumerate() {
+        let mut matching = metadata.columns.iter().filter(|c| &c.tag_key == tag_key);
+        let Some(column) = matching.next() else {
+            continue;
+        };
+        if matching.next().is_some() {
+            return Err(AggReadError::Metadata {
+                path: path.to_path_buf(),
+                reason: format!("タグ {tag_key} の列が 2 つ以上あります"),
+            });
+        }
+        wanted.push((column.tstore_column.as_str(), index, column));
+    }
+    if wanted.is_empty() {
+        return Ok(AggVisit::Done { metadata });
+    }
+
+    let reader = builder.build().map_err(|source| AggReadError::Parquet {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut handed = 0usize;
+    for batch in reader {
+        if should_stop() {
+            return Ok(AggVisit::Stopped);
+        }
+        let batch = batch.map_err(|source| AggReadError::Arrow {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let cols = Cols::of(path, &batch)?;
+        for j in 0..batch.num_rows() {
+            if cols.column.is_null(j) {
+                continue;
+            }
+            let name = cols.column.value(j);
+            if !wanted.iter().any(|(column, _, _)| *column == name) {
+                continue;
+            }
+            let Some(bucket) = opt(cols.bucket, j) else {
+                return Err(AggReadError::InvalidRow {
+                    path: path.to_path_buf(),
+                    bucket_ms: i64::MIN,
+                    reason: "bucket が NULL です".to_string(),
+                });
+            };
+            if !keep_bucket(bucket) {
+                continue;
+            }
+            for (_, index, column) in wanted.iter().filter(|(c, _, _)| *c == name) {
+                handed += 1;
+                if handed > row_budget {
+                    return Ok(AggVisit::OverBudget);
+                }
+                let piece = piece_at(path, &cols, j, bucket, &metadata, &column.data_type)?;
+                on_row(*index, &piece);
+            }
+        }
+    }
+    Ok(AggVisit::Done { metadata })
 }
 
 /// 1 つの集計のファイルの、`before_ms` より前に終わる区間の中のタグの最後の値（モジュール冒頭の

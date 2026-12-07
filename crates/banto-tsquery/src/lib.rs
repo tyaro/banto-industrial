@@ -14,7 +14,7 @@
 //! every method works from a data directory's self-described
 //! `tstore_meta`/`tstore_groups`/`tstore_columns` files alone.
 //!
-//! ## Second tier: closed days read from the archive too (#1306 読み出し ①・③a)
+//! ## Second tier: closed days read from the archive too (#1306 読み出し ①・③a・③b-1)
 //!
 //! Optionally ([`TsQuery::with_archive`] - without it nothing changes),
 //! [`TsQuery::read_range`] and [`TsQuery::read_decimated`] also read the historian's second tier
@@ -27,7 +27,8 @@
 //! pruned. Where sources overlap in time, a `ptime`'s row comes whole from the
 //! source written later. See [`mod@archive_raw`] and [`mod@archive_decimate`]
 //! (the same sources and routing, binned per source: SQL for tstore, Rust for
-//! Parquet). The other query methods do not read the archive yet (later steps
+//! Parquet - from the 1-minute / 1-hour aggregates when the bins line up with
+//! them). The other query methods do not read the archive yet (later steps
 //! of #1306's read wiring).
 //!
 //! ## Why a `min`/`max` envelope, not averaged decimation
@@ -186,8 +187,11 @@ impl TsQuery {
     /// the result has up to 3 bins (`i64::MIN..=i64::MAX` gives exactly 3).
     ///
     /// With [`Self::with_archive`], closed days are also read from the second
-    /// tier with the same bin width, grid and passthrough
-    /// ([`mod@archive_decimate`]); a source that cannot be read is
+    /// tier with the same grid and passthrough, the bin width rounded up to a
+    /// multiple of 1 minute (or 1 hour) once it is at least that wide, so long
+    /// ranges come from the 1-minute / 1-hour aggregates
+    /// ([`mod@archive_decimate`]); one tag with different units in one bin is
+    /// [`TsQueryError::MixedUnit`]; a source that cannot be read is
     /// [`DecimatedRange::gaps`] (or [`TsQueryError::Archive`] when it would
     /// hide an older value), and too many values in one Parquet read or one
     /// merge of overlapping sources is [`TsQueryError::TooManyValues`].
