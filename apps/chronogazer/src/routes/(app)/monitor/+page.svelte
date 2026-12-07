@@ -90,9 +90,11 @@
 		loadTrendWindowOverride,
 		resolveTrendWindowSec,
 		saveTrendWindowOverride,
+		tagUnitOf,
 		trendNotices,
 		trendPenInfos
 	} from '#lib/monitor/trendLogic.js';
+	import { archiveNotes } from '#lib/historical/historyLogic.js';
 
 	const canEdit = $derived(canWriteResources(sessionStore.role) && !sessionStore.publicViewer);
 	/** 閲覧公開のセッションは記録を開けない（ガードが監視へ戻す）ので、リンクを出さない。 */
@@ -251,7 +253,15 @@
 		return trendNotices({
 			historyState: trendFeed.historyState,
 			unknownNames: trendFeed.unknownTagIds.map(nameOf),
-			simulationNames: trendFeed.simulationTagIds.map(nameOf)
+			simulationNames: trendFeed.simulationTagIds.map(nameOf),
+			archiveNotes: archiveNotes(
+				{
+					unreadableTagIds: trendFeed.unreadableTagIds,
+					unitMismatches: trendFeed.unitMismatches,
+					gapTags: trendFeed.gapTags
+				},
+				nameOf
+			)
 		});
 	});
 
@@ -268,6 +278,9 @@
 		const period = periodMs;
 		const views = penViews;
 		const visible = pageVisible;
+		// ペンの今の単位（タグの読み込み・単位の変更で履歴を読み直す。#1306 読み出し ③c-2b）。
+		const tagList = tags;
+		const penList = trendPens;
 		untrack(() => {
 			liveTrend.update({
 				target,
@@ -277,7 +290,8 @@
 				periodMs: period,
 				views,
 				visible,
-				collectPeriodOf
+				collectPeriodOf,
+				unitOf: (tagId) => tagUnitOf(tagList, tagId)
 			});
 		});
 	});

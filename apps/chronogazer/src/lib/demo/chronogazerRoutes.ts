@@ -177,7 +177,21 @@ function historyOf(
 			nowMs
 		);
 		// `simulation` は常に false（本物はシミュレーション接続の値を記録せず null にするが、デモは模擬の値を出す）。
-		series.push({ tagId: id, simulation: false, binMs, points });
+		// 2 段目は模擬しない（読めない元・欠測は無い）。単位の区間は値のある点の全体を今の単位で 1 つ。
+		const valued = points.filter((p) => p.min !== null);
+		const unitSpans =
+			valued.length > 0
+				? [{ fromMs: valued[0].tMs, toMs: valued[valued.length - 1].tMs, unit: tag.unit ?? null }]
+				: [];
+		series.push({
+			tagId: id,
+			simulation: false,
+			binMs,
+			points,
+			unreadable: false,
+			gaps: [],
+			unitSpans
+		});
 	}
 	return { state: 'ready', data: { fromMs, toMs, series, unknownTagIds } };
 }

@@ -746,7 +746,17 @@ test.describe.serial('chronogazer 監視画面（R1-D の D-1・D-2）', () => {
 					data: {
 						fromMs,
 						toMs,
-						series: [{ tagId: bitTagId, simulation: false, binMs, points }],
+						series: [
+							{
+								tagId: bitTagId,
+								simulation: false,
+								binMs,
+								points,
+								unreadable: false,
+								gaps: [],
+								unitSpans: []
+							}
+						],
 						unknownTagIds: []
 					}
 				})

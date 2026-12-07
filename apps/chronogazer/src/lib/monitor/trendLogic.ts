@@ -348,6 +348,20 @@ export function tagEngRange(
 }
 
 /**
+ * 履歴の保存時の単位と比べる今の単位（#1306 読み出し ③c-2b）: そのタグの単位。保存時の単位は
+ * タグの単位なので、ペンの上書き（タグ `degC`・ペン `℃`）とは比べない（オーナー 2026-12-07）。
+ * 空文字は単位なし（`null`）。タグを読めていなければ `undefined`（比べない。読めたら読み直す）。
+ */
+export function tagUnitOf(
+	tags: readonly Pick<TagWithThresholds, 'id' | 'unit'>[],
+	tagId: number
+): string | null | undefined {
+	const tag = tags.find((t) => t.id === tagId);
+	if (!tag) return undefined;
+	return tag.unit ? tag.unit : null;
+}
+
+/**
  * グループのペンをパネルの形にする（純関数）。タグを読めていなければ「タグ ID n」で
  * 単位・小数桁・管理線の値はペンの上書きだけ。
  */
@@ -504,11 +518,13 @@ export const HISTORY_UNAVAILABLE_NOTE =
  *   （「履歴が 0 件」に潰さない）。
  * - 履歴に居ないタグ（消された等）: 名前を挙げる（1 本の誤りで全体を止めない）。
  * - シミュレーション接続のペン: 値が記録されないこと。
+ * - 2 段目の読みの注記（`archiveNotes`。読めない系列・欠測・保存時の単位の違う期間、#1306 ③c-2b）。
  */
 export function trendNotices(input: {
 	historyState: TrendHistoryState;
 	unknownNames: readonly string[];
 	simulationNames: readonly string[];
+	archiveNotes?: readonly string[];
 }): string[] {
 	const notices: string[] = [];
 	if (input.historyState === 'unavailable') notices.push(HISTORY_UNAVAILABLE_NOTE);
@@ -520,5 +536,7 @@ export function trendNotices(input: {
 	if (input.simulationNames.length > 0) {
 		notices.push(`${SIMULATION_NOTE}（${input.simulationNames.join('、')}）。`);
 	}
-	return notices;
+	notices.push(...(input.archiveNotes ?? []));
+	// 同じ文面は 1 つにまとめる（each のキーが文字列のため。順は最初に出た順）。
+	return [...new Set(notices)];
 }

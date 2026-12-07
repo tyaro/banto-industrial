@@ -13,7 +13,8 @@
 //! * 結末は [`Readout`]。**`notRunning` は返さない** - 履歴は過去の記録で、
 //!   収集が止まっていても読める（イベント一覧と同じ考え方）。データファイルか
 //!   レジストリを読めなかったとき、[`HISTORY_READ_TIMEOUT`] で打ち切ったときは
-//!   [`Readout::Unavailable`]。**理由は返さない** - `banto-tsquery` のエラー
+//!   [`Readout::Unavailable`]（2 段目の元が読めないだけなら、そのグループの系列だけ
+//!   `unreadable`。下の「2 段目」）。**理由は返さない** - `banto-tsquery` のエラー
 //!   文言はデータファイルの絶対パスを含みうる（`IncompatibleFile` など）。
 //!   理由はサーバー側のログにだけ出す（C-3a のイベント一覧と同じ判断）。
 //!
@@ -94,6 +95,38 @@
 //!   [`CollectHistory::unknown_tag_ids`] に並べる。**1 本の誤りで全体を
 //!   止めない**（docs/implementation-checklist.md §5）。
 //!
+//! # 2 段目（#1306 読み出し ③c-2a、2026-12-07 オーナー決定）
+//!
+//! 締めた日は 2 段目（Parquet）からも読む（`TsQuery::with_archive(archive_root(..))`。期間 CSV と
+//! 同じ組み立てで、デスクトップはパス、サービスは握ったフォルダ）。SQLite を消した後も同じ点。
+//! 系列（[`HistorySeries`]）には次の 3 つが付く（画面の表示は ③c-2b、`historyLogic.ts` の
+//! `shapeHistorySeries`）。
+//!
+//! * **`unreadable`**: そのグループの読みが `TsQueryError::Archive`（2 段目の元が読めず、古い値を
+//!   隠しうる・成果物が壊れている等）なら、**そのグループの系列だけ** `unreadable: true`
+//!   （点・欠測・単位の区間は空、`binMs` は 0）にし、ほかのグループの系列はふつうに返す。応答
+//!   全体を [`Readout::Unavailable`] にしない。理由とパスはログだけ。ほかの誤り（レジストリ・
+//!   データファイルが読めない・打ち切り）は今どおり `Unavailable`。
+//! * **`gaps`**: 隠さない欠測（`DecimatedRange::gaps`。印はあるのに読めない元の範囲）を、両端を
+//!   含む `{fromMs, toMs}` に直して合わせたもの。**欠測の範囲は `gaps` が正**で、点は読めた分
+//!   （#1306 読み出し ③c-2b、オーナーのレビュー 2026-12-07）: 区間（bin）がまるごと欠測なら点は
+//!   `min`・`max` が `null`、**欠測を一部だけ含む区間は読めた元の値で包絡を返す**（その値は欠測の
+//!   時間を表さない。点の時刻 `tMs` は区間の始まりなので、欠測の中に入りうる。例: 初日が欠測・
+//!   翌日は読める 2 日を `bins=1` で読むと、初日の 0 時の点に翌日の min/max が入る）。画面は
+//!   `gaps` の範囲を欠測として示し、そこで線をつながない（範囲の中の点も、範囲をまたいで隣り合う
+//!   点も結ばない）。
+//! * **`unitSpans`**: 値のある点を出した元の**保存時の単位**の区間（`{fromMs, toMs, unit}`、点の
+//!   時刻で両端を含む、時刻の昇順）。単位が範囲の途中で変わっても断らず、**値も落とさない**
+//!   （#1306 読み出し ③c-2 のオーナーの再レビュー 2026-12-07: 単位の変更はたいてい表示の付け
+//!   直しで、後から付けた今のタグの単位が正しい。値は保存したままで換算しない）。1 つの区間
+//!   （bin）の中で同じタグの単位が違っても、`banto-tsquery` は保存した値のまま包絡を作り、その
+//!   点は両方の単位の区間に入る（前の単位の区間の終わりと、次の単位の区間の始まりが同じ点）。
+//!   素通しを [`fit_to_bins`] で割り直すときも同じ。画面は今のタグの単位と違う区間を注記する。
+//!
+//! 2 段目の間引きは、区間の幅が 1 分・1 時間以上なら区間の格子の始まりを `fromMs` から集計の
+//! 格子へ**切り下げる**ので（任意の開始時刻でも 1 分・1 時間の集計を使うため）、最初の点の
+//! `tMs` は `fromMs` より前になりうる。画面は返った時刻をそのまま描く。
+//!
 //! # 収集グループをまたぐ要求
 //!
 //! データファイルの中のタグは収集グループ（`grp:<id>`）ごとの表にある。
@@ -132,12 +165,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use banto_core::{BantoError, FieldError};
-use banto_tsquery::{BinValue, DecimatedRange, TsQuery};
+use banto_tsquery::{BinValue, DecimatedRange, RawGap, TsQuery, TsQueryError, UnitSpan};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::sync::Semaphore;
 
 use super::{CollectorService, Readout};
+use crate::archive::archive_root;
 
 /// 1 回の要求で読めるタグの本数の上限（重複を除いた数）。トレンドのペンの
 /// 本数の想定（表示グループ 1 つ分、[`crate::display_groups::MAX_PENS_PER_GROUP`]）に
@@ -245,6 +279,43 @@ pub struct HistorySeries {
     pub bin_ms: i64,
     /// 時刻の昇順。
     pub points: Vec<HistoryPoint>,
+    /// このタグのグループの 2 段目の元が読めない（`TsQueryError::Archive`。古い値を隠しうる、
+    /// 成果物が壊れている等）。そのときは `points`・`gaps`・`unitSpans` が空で `binMs` は 0。
+    /// ほかのグループの系列はふつうに返る。理由とパスはサーバーのログだけ（モジュールの doc
+    /// 「2 段目」）。
+    pub unreadable: bool,
+    /// 隠さない欠測: 2 段目の印はあるのに読めない元の範囲（両端を含む UTC epoch ミリ秒、
+    /// 時刻の昇順で重ならない）。欠測の範囲はこれが正。まるごと欠測の区間の点は `min`・`max` が
+    /// `null`、一部だけ欠測の区間の点は読めた元の値の包絡（欠測の時間を表さない。モジュールの冒頭）。
+    pub gaps: Vec<HistoryGap>,
+    /// 値のある点を出した元の**保存時の単位**の区間（時刻の昇順。`fromMs`・`toMs` は点の時刻
+    /// `tMs` で両端を含む）。単位が 1 つなら 1 つ、値の無い系列は空。1 つの区間に単位が
+    /// 混ざった点は値を落とさず、前の単位の区間の終わりと次の単位の区間の始まりの両方に入る。
+    pub unit_spans: Vec<HistoryUnitSpan>,
+}
+
+/// 系列の隠さない欠測（[`HistorySeries::gaps`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+pub struct HistoryGap {
+    /// 始まり（含む）。
+    pub from_ms: i64,
+    /// 終わり（含む）。
+    pub to_ms: i64,
+}
+
+/// 系列の単位の区間（[`HistorySeries::unit_spans`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+pub struct HistoryUnitSpan {
+    /// 区間の最初の点の時刻（含む）。
+    pub from_ms: i64,
+    /// 区間の最後の点の時刻（含む）。
+    pub to_ms: i64,
+    /// 保存時の単位（単位なしは `null`）。
+    pub unit: Option<String>,
 }
 
 /// 履歴の読み出し結果（[`Readout::Ready`] の中身）。
@@ -426,14 +497,41 @@ fn point_from_bin(t_ms: i64, value: BinValue) -> HistoryPoint {
     }
 }
 
-/// 1 グループ分の間引き結果から、`column` 番目のタグの点列を取り出す。
-fn points_for_column(range: &DecimatedRange, column: usize) -> Vec<HistoryPoint> {
+/// 点と、その値を出した元の単位（`banto-tsquery` の単位の区間の番号、時刻の順。値の無い点・
+/// 単位の判らない点は空。1 つの区間に単位が混ざった点は 2 つ以上）。
+type UnitPoint = (HistoryPoint, Vec<usize>);
+
+/// 1 グループ分の間引き結果から、`column` 番目のタグの点列を取り出す（点ごとに単位の区間の
+/// 番号を添える）。
+fn points_for_column(range: &DecimatedRange, column: usize) -> Vec<UnitPoint> {
+    let spans = range
+        .unit_spans
+        .get(column)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut cursor = 0;
     range
         .bins
         .iter()
         .map(|bin| {
             let value = bin.tags.get(column).copied().unwrap_or(BinValue::Gap);
-            point_from_bin(bin.ptime_ms, value)
+            let point = point_from_bin(bin.ptime_ms, value);
+            // 区間は点の時刻の昇順で、単位の混ざった点で端が触れるだけなので、前から 1 度だけ
+            // なめる（混ざった点は前の区間の終わりと次の区間の始まりの両方に入る）。
+            while spans.get(cursor).is_some_and(|s| s.to_ms < bin.ptime_ms) {
+                cursor += 1;
+            }
+            let mut units = Vec::new();
+            if point.min.is_some() {
+                let mut i = cursor;
+                while let Some(s) = spans.get(i).filter(|s| s.from_ms <= bin.ptime_ms) {
+                    if s.to_ms >= bin.ptime_ms {
+                        units.push(i);
+                    }
+                    i += 1;
+                }
+            }
+            (point, units)
         })
         .collect()
 }
@@ -445,39 +543,95 @@ fn points_for_column(range: &DecimatedRange, column: usize) -> Vec<HistoryPoint>
 /// 超えるのは拡大しきったときの素通し（最大 `bins × 2` 行）だけで、そのときは
 /// `[from_ms, to_ms]` を幅 `ceil((to - from + 1) / bins)` の `bins` 個以下の
 /// 区間に割り直し、区間ごとに**最小の最小・最大の最大**へ畳む（値のある点が
-/// 無い区間は `null`。山を落とさない、の原則は保つ）。点の時刻は区間に
-/// 入った最初の点の時刻（サンプルの実際の時刻を残す）。戻り値の 2 つ目は
+/// 無い区間は `null`。山を落とさない、の原則は保つ）。**単位の違う値の点が同じ区間に
+/// 入っても値は落とさない**（保存した値のまま 1 つの包絡にし、点は両方の単位を持つ。単位の
+/// 変更はたいてい表示の付け直し、#1306 読み出し ③c-2 のオーナーの再レビュー 2026-12-07）。
+/// 点の時刻は区間に入った最初の点の時刻（サンプルの実際の時刻を残す）。戻り値の 2 つ目は
 /// 割り直したときの区間の幅（割り直さなければ `None`）。
 fn fit_to_bins(
-    points: Vec<HistoryPoint>,
+    points: Vec<UnitPoint>,
     from_ms: i64,
     to_ms: i64,
     bins: usize,
-) -> (Vec<HistoryPoint>, Option<i64>) {
+) -> (Vec<UnitPoint>, Option<i64>) {
     if points.len() <= bins || bins == 0 {
         return (points, None);
     }
     let width = i128::from(to_ms) - i128::from(from_ms) + 1;
     let bins_i = bins as i128;
     let bucket = (width + bins_i - 1) / bins_i;
-    let mut out: Vec<(i128, HistoryPoint)> = Vec::with_capacity(bins);
-    for point in points {
+    // 区間の番号と、畳んだ点と単位。
+    let mut out: Vec<(i128, UnitPoint)> = Vec::with_capacity(bins);
+    for (point, units) in points {
         // 範囲外の点は来ない（`banto-tsquery` は両端を含む範囲だけ返す）が、
         // 来ても端の区間に寄せて個数の約束を守る。
         let offset = (i128::from(point.t_ms) - i128::from(from_ms)).clamp(0, width - 1);
         let index = offset / bucket;
         match out.last_mut() {
-            Some((last, merged)) if *last == index => {
+            Some((last, (merged, merged_units))) if *last == index => {
                 if let (Some(min), Some(max)) = (point.min, point.max) {
+                    for unit in units {
+                        if !merged_units.contains(&unit) {
+                            merged_units.push(unit);
+                        }
+                    }
                     merged.min = Some(merged.min.map_or(min, |m| m.min(min)));
                     merged.max = Some(merged.max.map_or(max, |m| m.max(max)));
                 }
             }
-            _ => out.push((index, point)),
+            _ => out.push((index, (point, units))),
         }
     }
     let bucket_ms = i64::try_from(bucket).unwrap_or(i64::MAX);
-    (out.into_iter().map(|(_, p)| p).collect(), Some(bucket_ms))
+    let points = out.into_iter().map(|(_, point)| point).collect();
+    (points, Some(bucket_ms))
+}
+
+/// 値のある点の単位から、系列の単位の区間を作る（`spans` は `banto-tsquery` の区間）。
+fn unit_spans_of(points: &[UnitPoint], spans: &[UnitSpan]) -> Vec<HistoryUnitSpan> {
+    let mut out: Vec<HistoryUnitSpan> = Vec::new();
+    for (point, units) in points {
+        if point.min.is_none() {
+            continue;
+        }
+        // 単位の混ざった点は、時刻の順に両方の単位の区間に入る。
+        for index in units {
+            let Some(unit) = spans.get(*index).map(|s| &s.unit) else {
+                continue;
+            };
+            match out.last_mut() {
+                Some(last) if last.unit == *unit => last.to_ms = point.t_ms,
+                _ => out.push(HistoryUnitSpan {
+                    from_ms: point.t_ms,
+                    to_ms: point.t_ms,
+                    unit: unit.clone(),
+                }),
+            }
+        }
+    }
+    out
+}
+
+/// 隠さない欠測（`banto-tsquery` の半開区間）を、両端を含む区間へ直し、`[lo, hi]` に切って、
+/// 重なり・隣り合いを合わせる。
+fn gaps_of(gaps: &[RawGap], lo: i64, hi: i64) -> Vec<HistoryGap> {
+    let mut ranges: Vec<(i64, i64)> = gaps
+        .iter()
+        .filter(|g| g.start_ms < g.end_ms)
+        .map(|g| (g.start_ms.max(lo), (g.end_ms - 1).min(hi)))
+        .filter(|(from, to)| from <= to)
+        .collect();
+    ranges.sort_unstable();
+    let mut out: Vec<HistoryGap> = Vec::new();
+    for (from_ms, to_ms) in ranges {
+        match out.last_mut() {
+            Some(last) if from_ms <= last.to_ms.saturating_add(1) => {
+                last.to_ms = last.to_ms.max(to_ms);
+            }
+            _ => out.push(HistoryGap { from_ms, to_ms }),
+        }
+    }
+    out
 }
 
 /// 読み出しが失敗した理由（ログ用。公開する形には載せない）。
@@ -492,6 +646,27 @@ impl std::fmt::Display for HistoryReadError {
         match self {
             Self::Registry(err) => write!(f, "レジストリ: {err}"),
             Self::Store(err) => write!(f, "データファイル: {err}"),
+        }
+    }
+}
+
+/// 1 本の系列の中身（[`read_history`] の途中）。
+struct GroupSeries {
+    bin_ms: i64,
+    points: Vec<HistoryPoint>,
+    unreadable: bool,
+    gaps: Vec<HistoryGap>,
+    unit_spans: Vec<HistoryUnitSpan>,
+}
+
+impl GroupSeries {
+    fn unreadable() -> Self {
+        Self {
+            bin_ms: 0,
+            points: Vec::new(),
+            unreadable: true,
+            gaps: Vec::new(),
+            unit_spans: Vec::new(),
         }
     }
 }
@@ -518,19 +693,38 @@ async fn read_history(
         }
     }
 
-    let mut by_tag: HashMap<i64, (i64, Vec<HistoryPoint>)> = HashMap::new();
+    let mut by_tag: HashMap<i64, GroupSeries> = HashMap::new();
     for (group_id, ids) in &groups {
         let keys: Vec<String> = ids.iter().map(|id| format!("tag:{id}")).collect();
-        let range = query
+        let group_key = format!("grp:{group_id}");
+        let range = match query
             .read_decimated(
-                &format!("grp:{group_id}"),
+                &group_key,
                 &keys,
                 request.from_ms,
                 request.to_ms,
                 request.bins,
             )
             .await
-            .map_err(HistoryReadError::Store)?;
+        {
+            Ok(range) => range,
+            // 読めない 2 段目の元: このグループの系列だけ「読めない」にして、ほかのグループは
+            // 続ける（モジュールの doc「2 段目」）。理由とパスはログだけ。
+            Err(err @ TsQueryError::Archive { .. }) => {
+                eprintln!("banto: 履歴の 2 段目の元を読めません（{group_key}）: {err}");
+                for id in ids {
+                    by_tag.insert(*id, GroupSeries::unreadable());
+                }
+                continue;
+            }
+            Err(err) => return Err(HistoryReadError::Store(err)),
+        };
+        // 欠測は読んだ範囲（格子を切り下げたら最初の区間から）に切る。
+        let lo = range
+            .bins
+            .first()
+            .map_or(request.from_ms, |b| b.ptime_ms.min(request.from_ms));
+        let gaps = gaps_of(&range.gaps, lo, request.to_ms);
         for (column, id) in ids.iter().enumerate() {
             let (points, refit_ms) = fit_to_bins(
                 points_for_column(&range, column),
@@ -538,8 +732,23 @@ async fn read_history(
                 request.to_ms,
                 request.bins,
             );
+            let spans = range
+                .unit_spans
+                .get(column)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let unit_spans = unit_spans_of(&points, spans);
             let bin_ms = refit_ms.map_or(range.bin_ms, |ms| ms.max(range.bin_ms));
-            by_tag.insert(*id, (bin_ms, points));
+            by_tag.insert(
+                *id,
+                GroupSeries {
+                    bin_ms,
+                    points: points.into_iter().map(|(p, _)| p).collect(),
+                    unreadable: false,
+                    gaps: gaps.clone(),
+                    unit_spans,
+                },
+            );
         }
     }
 
@@ -547,11 +756,14 @@ async fn read_history(
     let mut unknown_tag_ids = Vec::new();
     for id in &request.tag_ids {
         match (placements.get(id), by_tag.remove(id)) {
-            (Some(placement), Some((bin_ms, points))) => series.push(HistorySeries {
+            (Some(placement), Some(found)) => series.push(HistorySeries {
                 tag_id: *id,
                 simulation: placement.simulation,
-                bin_ms,
-                points,
+                bin_ms: found.bin_ms,
+                points: found.points,
+                unreadable: found.unreadable,
+                gaps: found.gaps,
+                unit_spans: found.unit_spans,
             }),
             _ => unknown_tag_ids.push(*id),
         }
@@ -624,7 +836,10 @@ impl CollectorService {
         // 書き手と同じ置き場で読む（#623 PR7）: サービスは握った `data.dir` の中で、日付ファイルの
         // 本体・`-wal`・`-shm` を握ってから読み取り専用で開く（リンクにされた名前は断る）。
         // デスクトップ・`data.dir` が外のときはパス（[`super::CollectorContext::data_place`]）。
-        let query = TsQuery::with_place(ctx.data_place());
+        // 締めた日は 2 段目（Parquet）からも読む（#1306 読み出し ③c-2a。期間 CSV と同じ組み立て:
+        // デスクトップはパス、サービスは握ったフォルダ。`crate::archive::archive_root`）。
+        let place = ctx.data_place();
+        let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
         let (limit, outcome) = if request.is_long() {
             // 長い読み出し: 同時 2 本に絞り、spawn したタスクが札を持つ。
             let pool = ctx.pool.clone();

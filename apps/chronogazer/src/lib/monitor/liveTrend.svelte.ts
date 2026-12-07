@@ -37,6 +37,11 @@ export interface LiveTrendInput {
 	visible: boolean;
 	/** タグの収集周期（ms。分からなければ `null`）。 */
 	collectPeriodOf: (tagId: number) => number | null;
+	/**
+	 * タグの今の単位（`tagUnitOf`。`undefined` = 判らない）。履歴の保存時の単位と違う期間を
+	 * 注記する（値はそのまま描く。#1306 読み出し ③c-2b）。無ければ比べない。
+	 */
+	unitOf?: (tagId: number) => string | null | undefined;
 }
 
 export class LiveTrend {
@@ -84,7 +89,8 @@ export class LiveTrend {
 				// サンプル間隔: タグの収集周期とポーリングの周期の長い方（どちらより短くは届かない）。
 				sampleIntervalMs: penTagIds.map(
 					(tagId) => Math.max(input.collectPeriodOf(tagId) ?? 0, periodMs ?? 0) || null
-				)
+				),
+				...(input.unitOf ? { penUnits: penTagIds.map((tagId) => input.unitOf?.(tagId)) } : {})
 			},
 			now,
 			current.values,

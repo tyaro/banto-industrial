@@ -64,6 +64,17 @@
 //! "show me the raw data" that missing points already read visually as a
 //! wider gap between plotted points, without needing an explicit marker.
 //!
+//! ## Units (#1306 読み出し ③c-2a)
+//!
+//! Each file's `GROUP BY` result is checked per bin and tag against that
+//! file's stored unit (`FilePlan::units`, [`crate::units::BinUnits`]): a bin
+//! where one tag got values of two units keeps its envelope of the values as
+//! stored (no conversion, never an error, never dropped - a unit change is
+//! usually a relabel, #1306 読み出し ③c-2 owner re-review 2026-12-07), and
+//! [`DecimatedRange::unit_spans`] gives each tag's units by point time, such a
+//! bin's point falling in both units' spans (the passthrough from each row's
+//! file).
+//!
 //! ## Second tier (#1306 読み出し ③a・③b-1)
 //!
 //! With [`crate::TsQuery::with_archive`], [`crate::archive_decimate`] runs
@@ -94,8 +105,8 @@ use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::{close_plans, plan_files, FilePlan};
 use crate::raw::visit_file_rows;
-use crate::types::{Bin, BinValue, DecimatedRange};
-use crate::units::UnitTally;
+use crate::types::{Bin, BinValue, DecimatedRange, UnitSpan};
+use crate::units::{BinUnits, SpanBuilder, UnitTally};
 
 /// Upper bound on `target_bins`, guarding the `Vec` allocation in
 /// `fetch_binned`/`build_gap_bins` (`num_bins x tag_keys.len()`) against a
@@ -178,6 +189,7 @@ async fn decimate_plans(
             from_ms,
             to_ms,
             gaps: Vec::new(),
+            unit_spans: vec![Vec::new(); tag_keys.len()],
         });
     }
 
@@ -193,6 +205,7 @@ async fn decimate_plans(
             from_ms,
             to_ms,
             gaps: Vec::new(),
+            unit_spans: Vec::new(),
         });
     }
 
@@ -216,7 +229,7 @@ async fn decimate_plans(
         use_raw_passthrough = total_rows <= target_bins as i64 * 2;
     }
 
-    let bins = if use_raw_passthrough {
+    let (bins, unit_spans) = if use_raw_passthrough {
         fetch_raw_passthrough(plans, tag_keys.len(), from_ms, to_ms).await?
     } else {
         fetch_binned(plans, tag_keys, from_ms, to_ms, bin_ms).await?
@@ -229,6 +242,7 @@ async fn decimate_plans(
         from_ms,
         to_ms,
         gaps: Vec::new(),
+        unit_spans,
     })
 }
 
@@ -463,10 +477,28 @@ async fn fetch_binned(
     from_ms: i64,
     to_ms: i64,
     bin_ms: i64,
-) -> Result<Vec<Bin>, TsQueryError> {
-    // 間引きは単位を確かめない（範囲全体の単位で断るかは ③c でオーナーと決める）。
-    let (starts, acc) = fetch_accumulated(plans, tag_keys, from_ms, to_ms, bin_ms, None).await?;
-    Ok(envelope_bins(starts, acc))
+) -> Result<(Vec<Bin>, Vec<Vec<UnitSpan>>), TsQueryError> {
+    // 間引きは単位では断らず、値も落とさない。1 つの区間の中で同じタグの単位が違っても、その
+    // まま包絡にし、両方の単位の区間を返す（#1306 読み出し ③c-2、`DecimatedRange::unit_spans`）。
+    let starts = bin_starts(from_ms, to_ms, bin_ms)?;
+    let num_bins = starts.len();
+    let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_keys.len()]; num_bins];
+    let mut units = BinUnits::new(num_bins, tag_keys.len());
+    for plan in plans {
+        accumulate_plan(
+            plan,
+            from_ms,
+            (from_ms, to_ms),
+            bin_ms,
+            &mut acc,
+            &mut |bin, tag| {
+                units.observe(bin, tag, plan.units.get(tag));
+            },
+        )
+        .await?;
+    }
+    let spans = units.finish(&starts, &acc);
+    Ok((envelope_bins(starts, acc), spans))
 }
 
 /// Every bin of the aligned grid from the merged per-bin accumulators
@@ -584,8 +616,15 @@ pub(crate) async fn fetch_accumulated(
     let num_bins = starts.len();
     let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_keys.len()]; num_bins];
     for plan in plans {
-        let contributed =
-            accumulate_plan(plan, from_ms, (from_ms, to_ms), bin_ms, &mut acc).await?;
+        let contributed = accumulate_plan(
+            plan,
+            from_ms,
+            (from_ms, to_ms),
+            bin_ms,
+            &mut acc,
+            &mut |_, _| {},
+        )
+        .await?;
         if let Some(units) = units.as_deref_mut() {
             for (tag, _) in contributed.iter().enumerate().filter(|(_, c)| **c) {
                 units.observe(tag, plan.units.get(tag), tag_keys)?;
@@ -599,13 +638,16 @@ pub(crate) async fn fetch_accumulated(
 /// `from_ms + i * bin_ms`, each `tag_count` long) - [`fetch_accumulated`]'s
 /// per-file step, also used per tstore source by the second-tier path, which
 /// reads only the rows in `read_ms` (inclusive, inside the grid's range; the
-/// span fixed when it planned, `archive_decimate`).
+/// span fixed when it planned, `archive_decimate`). `observe(bin, tag)` is
+/// called for every bin and tag this file put a value into (the envelope's
+/// per-bin units, [`crate::units::BinUnits`]).
 pub(crate) async fn accumulate_plan(
     plan: &FilePlan,
     from_ms: i64,
     read_ms: (i64, i64),
     bin_ms: i64,
     acc: &mut [Vec<SumAccumulator>],
+    observe: &mut (dyn FnMut(usize, usize) + Send),
 ) -> Result<Vec<bool>, TsQueryError> {
     let num_bins = acc.len();
     let stride = 3;
@@ -660,6 +702,7 @@ pub(crate) async fn accumulate_plan(
                     None => (min, max, count, sum),
                 });
                 contributed[*tag_index] = true;
+                observe(bin_idx, *tag_index);
             }
         }
     }
@@ -672,8 +715,9 @@ async fn fetch_raw_passthrough(
     tag_count: usize,
     from_ms: i64,
     to_ms: i64,
-) -> Result<Vec<Bin>, TsQueryError> {
+) -> Result<(Vec<Bin>, Vec<Vec<UnitSpan>>), TsQueryError> {
     let mut bins = Vec::new();
+    let mut spans = SpanBuilder::new(tag_count);
 
     for plan in plans {
         let present: Vec<(usize, &str)> = plan
@@ -715,6 +759,8 @@ async fn fetch_raw_passthrough(
                         min: value,
                         max: value,
                     };
+                    let unit = plan.units.get(*tag_index).cloned().flatten();
+                    spans.push(*tag_index, ptime_ms, &unit);
                 }
             }
             bins.push(Bin { ptime_ms, tags });
@@ -727,7 +773,7 @@ async fn fetch_raw_passthrough(
     // file's own rows are already `ORDER BY ptime ASC` - so the
     // concatenation above is already globally time-ordered without an
     // extra sort pass.
-    Ok(bins)
+    Ok((bins, spans.finish()))
 }
 
 #[cfg(test)]

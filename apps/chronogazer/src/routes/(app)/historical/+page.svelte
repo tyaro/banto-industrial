@@ -50,7 +50,7 @@
 		tagsForDisplay,
 		type LoadResult
 	} from '#lib/monitor/monitorLogic.js';
-	import { penLegendLabel, trendPenInfos } from '#lib/monitor/trendLogic.js';
+	import { penLegendLabel, tagUnitOf, trendPenInfos } from '#lib/monitor/trendLogic.js';
 	import ExportDialog from '#lib/historical/ExportDialog.svelte';
 	import {
 		HISTORY_DEBOUNCE_MS,
@@ -62,6 +62,7 @@
 		HistoryUnavailableError,
 		RANGE_INVALID_MESSAGE,
 		activePresetWidth,
+		archiveNotes,
 		canShiftNext,
 		checkRange,
 		createHistoryFetch,
@@ -80,7 +81,9 @@
 		toTimeRange,
 		unknownTagsNote,
 		type HistoryExtras,
-		type HistoryRange
+		type HistoryGapTag,
+		type HistoryRange,
+		type HistoryUnitMismatch
 	} from '#lib/historical/historyLogic.js';
 	import { toTrendPens } from '#lib/monitor/trendPens.js';
 
@@ -279,6 +282,10 @@
 		key: string;
 		data: TrendData;
 		unknownTagIds: number[];
+		/** 2 段目の読みの注記の元（読めない系列・欠測・保存時の単位の違う期間、#1306 読み出し ③c-2b）。 */
+		unreadableTagIds: number[];
+		unitMismatches: HistoryUnitMismatch[];
+		gapTags: HistoryGapTag[];
 	}
 
 	let loaded = $state.raw<Loaded | null>(null);
@@ -290,13 +297,22 @@
 	/** 要求のときのグループとペンの並び（結果を受けたときに `Loaded.key` にする）。 */
 	let pendingKey: string | null = null;
 	const loader = createRangeLoader({
-		fetch: createHistoryFetch((params, signal) => getCollectHistory(params, signal), extras),
+		// 今の単位はタグの単位（タグの読み込み・単位の変更は `dataKey` に入れて読み直す）。
+		fetch: createHistoryFetch(
+			(params, signal) => getCollectHistory(params, signal),
+			extras,
+			(tagId) => tagUnitOf(tags, tagId)
+		),
 		debounceMs: HISTORY_DEBOUNCE_MS,
 		onResult: (data) => {
+			const extra = extras.get(data.series);
 			loaded = {
 				key: pendingKey ?? '',
 				data,
-				unknownTagIds: extras.get(data.series)?.unknownTagIds ?? []
+				unknownTagIds: extra?.unknownTagIds ?? [],
+				unreadableTagIds: extra?.unreadableTagIds ?? [],
+				unitMismatches: extra?.unitMismatches ?? [],
+				gapTags: extra?.gapTags ?? []
 			};
 			status = { state: 'ok' };
 			loading = false;
@@ -311,7 +327,18 @@
 	});
 
 	const request = $derived(historyRequestFor(range, penTagIds, width));
-	const dataKey = $derived(selectedGroup ? `${selectedGroup.id}:${penIds.join(',')}` : null);
+	/** ペンの今の単位（判らないは「?」）。変わったら読み直す（単位の注記が変わる）。 */
+	const unitsKey = $derived(
+		JSON.stringify(
+			penTagIds.map((id) => {
+				const unit = tagUnitOf(tags, id);
+				return unit === undefined ? '?' : unit;
+			})
+		)
+	);
+	const dataKey = $derived(
+		selectedGroup ? `${selectedGroup.id}:${penIds.join(',')}:${unitsKey}` : null
+	);
 	const requestKey = $derived(
 		request && dataKey ? `${dataKey}|${view.startMs}:${view.endMs}|${request.bins}` : null
 	);
@@ -359,6 +386,15 @@
 					return pen ? penLegendLabel(pen) : `タグ ID ${id}`;
 				})
 			: null
+	);
+	/** 2 段目の読みの注記（読めない系列・欠測・保存時の単位の違う期間、#1306 読み出し ③c-2b）。 */
+	const archiveNoteLines = $derived(
+		current
+			? archiveNotes(current, (id) => {
+					const pen = pens.find((p) => p.tagId === id);
+					return pen ? penLegendLabel(pen) : `タグ ID ${id}`;
+				})
+			: []
 	);
 	const description = $derived(
 		historyDescription({
@@ -533,6 +569,9 @@
 					{#if unknownNote !== null}
 						<p class="note warn" role="status">{unknownNote}</p>
 					{/if}
+					{#each archiveNoteLines as notice (notice)}
+						<p class="note warn" role="status">{notice}</p>
+					{/each}
 					{#if status?.state === 'unavailable'}
 						<p class="note warn" role="alert">
 							{HISTORY_UNAVAILABLE_MESSAGE}

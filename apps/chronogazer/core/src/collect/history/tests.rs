@@ -272,10 +272,15 @@ fn the_response_budget_accepts_the_boundary_and_rejects_one_beyond() {
 /// ある点に負ける。区間が全部 null なら null）。
 #[test]
 fn points_beyond_bins_are_folded_into_envelopes() {
-    let p = |t_ms, v: Option<f64>| HistoryPoint {
-        t_ms,
-        min: v,
-        max: v,
+    let p = |t_ms, v: Option<f64>| {
+        (
+            HistoryPoint {
+                t_ms,
+                min: v,
+                max: v,
+            },
+            v.map_or_else(Vec::new, |_| vec![0]),
+        )
     };
     let few = vec![p(0, Some(1.0)), p(5, None)];
     assert_eq!(fit_to_bins(few.clone(), 0, 9, 2), (few, None));
@@ -293,13 +298,68 @@ fn points_beyond_bins_are_folded_into_envelopes() {
     assert_eq!(
         folded,
         vec![
-            HistoryPoint {
-                t_ms: 0,
-                min: Some(-1.0),
-                max: Some(3.0)
-            },
+            (
+                HistoryPoint {
+                    t_ms: 0,
+                    min: Some(-1.0),
+                    max: Some(3.0)
+                },
+                vec![0]
+            ),
             p(5, None),
         ]
+    );
+
+    // 単位の違う値の点が同じ区間に入っても値は落とさず、点は両方の単位を持つ（#1306 読み出し
+    // ③c-2 のオーナーの再レビュー: 単位の変更はたいてい表示の付け直し）。
+    let mixed = vec![
+        p(0, Some(1.0)),
+        (p(1, Some(2.0)).0, vec![1]),
+        (p(5, Some(3.0)).0, vec![1]),
+        p(9, None),
+    ];
+    let (folded, _) = fit_to_bins(mixed, 0, 9, 2);
+    assert_eq!(
+        folded,
+        vec![
+            (
+                HistoryPoint {
+                    t_ms: 0,
+                    min: Some(1.0),
+                    max: Some(2.0)
+                },
+                vec![0, 1]
+            ),
+            (p(5, Some(3.0)).0, vec![1]),
+        ]
+    );
+    let spans = [
+        banto_tsquery::UnitSpan {
+            from_ms: 0,
+            to_ms: 0,
+            unit: Some("MPa".to_string()),
+        },
+        banto_tsquery::UnitSpan {
+            from_ms: 1,
+            to_ms: 5,
+            unit: Some("kPa".to_string()),
+        },
+    ];
+    assert_eq!(
+        unit_spans_of(&folded, &spans),
+        vec![
+            HistoryUnitSpan {
+                from_ms: 0,
+                to_ms: 0,
+                unit: Some("MPa".to_string()),
+            },
+            HistoryUnitSpan {
+                from_ms: 0,
+                to_ms: 5,
+                unit: Some("kPa".to_string()),
+            },
+        ],
+        "同じ点が両方の単位の区間に入る"
     );
 }
 
@@ -389,6 +449,16 @@ fn the_wire_shape_is_camel_case_inside_a_readout() {
                     min: None,
                     max: None,
                 }],
+                unreadable: false,
+                gaps: vec![HistoryGap {
+                    from_ms: 1,
+                    to_ms: 2,
+                }],
+                unit_spans: vec![HistoryUnitSpan {
+                    from_ms: 1,
+                    to_ms: 1,
+                    unit: Some("kPa".to_string()),
+                }],
             }],
             unknown_tag_ids: vec![9],
         },
@@ -404,7 +474,10 @@ fn the_wire_shape_is_camel_case_inside_a_readout() {
                     "tagId": 7,
                     "simulation": true,
                     "binMs": 1000,
-                    "points": [{ "tMs": 1, "min": null, "max": null }]
+                    "points": [{ "tMs": 1, "min": null, "max": null }],
+                    "unreadable": false,
+                    "gaps": [{ "fromMs": 1, "toMs": 2 }],
+                    "unitSpans": [{ "fromMs": 1, "toMs": 1, "unit": "kPa" }]
                 }],
                 "unknownTagIds": [9]
             }
@@ -939,4 +1012,404 @@ async fn history_31d_perf() {
         );
     }
     pool.close().await;
+}
+
+// --- 2 段目（#1306 読み出し ③c-2a）-------------------------------------------------
+
+const DAY_MS: i64 = 86_400_000;
+
+/// 2 段目へ書き出した 2 日。グループ A（`a1`、1 日目 MPa・2 日目 kPa）と B（`b1`、単位なし）に
+/// 各日 5 行（1s 周期）を書き、2 日目の翌日に締める。`managed` が `Some` ならサービスの置き場。
+struct ArchivedHistory {
+    pool: SqlitePool,
+    svc: CollectorService,
+    data: std::path::PathBuf,
+    a1: i64,
+    b1: i64,
+    _keep: (TempDir, Option<banto_safe_root::SafeRoot>),
+}
+
+async fn archived_history(managed: Option<banto_safe_root::Mode>) -> ArchivedHistory {
+    let dir = TempDir::new();
+    let pool = init_db_memory().await.expect("init_db_memory");
+    let conn = connection(&pool, "real", false).await;
+    let grp_a = group(&pool, "A", conn, 1000).await;
+    let grp_b = group(&pool, "B", conn, 1000).await;
+    let a1 = tag(&pool, "a1", grp_a).await;
+    let b1 = tag(&pool, "b1", grp_b).await;
+    let (data, place, root) = match managed {
+        None => {
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let place = banto_tstore::DataPlace::Path(data.clone());
+            (data, place, None)
+        }
+        Some(mode) => {
+            let (root, held) = crate::archive::managed_dir::tests::held_data(dir.path(), mode);
+            let data = held.final_path().to_path_buf();
+            let place = banto_tstore::DataPlace::Managed {
+                dir: held,
+                expected: None,
+            };
+            (data, place, Some(root))
+        }
+    };
+    let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
+    for (day, unit) in [(0_i64, "MPa"), (1, "kPa")] {
+        let mut a = group_config(grp_a, 1000, &[a1]);
+        a.tags[0].unit = Some(unit.to_string());
+        let writer = TsWriter::open(
+            &data,
+            StoreConfig {
+                groups: vec![a, group_config(grp_b, 1000, &[b1])],
+            },
+            clock.clone(),
+        )
+        .await
+        .expect("writer を開ける");
+        for k in 0..5_i64 {
+            let t = BASE_MS + day * DAY_MS + k * 1000;
+            writer
+                .append(&format!("grp:{grp_a}"), t, &[Some(k as f64)])
+                .await
+                .unwrap();
+            writer
+                .append(&format!("grp:{grp_b}"), t, &[Some(100.0 + k as f64)])
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
+        clock.advance_ms(DAY_MS);
+    }
+
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let report = crate::archive::close_pass(
+        &place,
+        &ManualClock::new(BASE_MS + 13 * 3_600_000 + DAY_MS, OFFSET_MS),
+        &[],
+        &stop,
+    )
+    .await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.exported.len(), 2, "締めた 2 日が 2 段目へ出る");
+
+    let drivers = crate::test_support::drivers();
+    let svc = match &place {
+        banto_tstore::DataPlace::Path(_) => {
+            CollectorService::new(pool.clone(), data.clone(), drivers)
+        }
+        banto_tstore::DataPlace::Managed { dir, .. } => CollectorService::new_for_service(
+            pool.clone(),
+            data.clone(),
+            drivers,
+            dir.clone(),
+            None,
+        ),
+    };
+    ArchivedHistory {
+        pool,
+        svc,
+        data,
+        a1,
+        b1,
+        _keep: (dir, root),
+    }
+}
+
+impl ArchivedHistory {
+    async fn ready(&self, from_ms: i64, to_ms: i64, bins: u64) -> CollectHistory {
+        let request = validate_history_request(&[self.a1, self.b1], from_ms, to_ms, bins).unwrap();
+        match self.svc.history(&request).await {
+            Readout::Ready { data } => data,
+            other => panic!("読めるはず: {other:?}"),
+        }
+    }
+
+    /// tstore の日付ファイル（SQLite 本体・`-wal`・`-shm`）を消す。2 段目（`archive/`）は残す。
+    fn delete_sqlite(&self) {
+        for entry in std::fs::read_dir(&self.data).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    /// 2 段目の Parquet（`archive/` 以下の全部）のパス。
+    fn parquets(&self) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "parquet") {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// 締めた日の履歴は、SQLite がある間と消した後で同じ点（2 段目から読めている裏づけ）。単位は
+/// 日の境で変わる `a1` が 2 つの区間、`b1` が単位なしの 1 つ。拡大しきった素通しと、1 日を
+/// 超える間引き（区間 1 分以上なので、格子の始まりを `fromMs` から 1 分へ切り下げる）の両方。
+/// パスと握ったフォルダの両方。
+///
+/// 反証: `history` で置き場を渡さない（`with_archive` を外す）と、SQLite を消した後の点が
+/// 全部 `null` になって落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_day_reads_the_same_points_from_the_second_tier_with_unit_spans() {
+    let mut cases = vec![("Path", None)];
+    for mode in crate::archive::managed_dir::tests::modes() {
+        cases.push(("Managed", Some(mode)));
+    }
+    for (label, managed) in cases {
+        let a = archived_history(managed).await;
+        let day2 = BASE_MS + DAY_MS;
+        // 素通し（1 日目の 5 行がそのまま）、2 日をまたぐ間引き（格子にそろわない始め）。
+        let asks = [
+            (BASE_MS, BASE_MS + 9_999, 10),
+            (BASE_MS + 1_234, day2 + 9_999, 1000),
+            // 2 日を 1 区間に: 単位が混ざっても値を落とさず、両方の単位の区間が同じ点に出る。
+            (BASE_MS, day2 + 9_999, 1),
+        ];
+        let mut before = Vec::new();
+        for (from_ms, to_ms, bins) in asks {
+            before.push(a.ready(from_ms, to_ms, bins).await);
+        }
+
+        let passthrough = &before[0].series[0];
+        assert!(!passthrough.unreadable, "{label}");
+        assert!(passthrough.gaps.is_empty(), "{label}");
+        let values: Vec<_> = passthrough.points.iter().map(|p| (p.t_ms, p.min)).collect();
+        let want: Vec<_> = (0..5_i64)
+            .map(|k| (BASE_MS + k * 1000, Some(k as f64)))
+            .collect();
+        assert_eq!(values, want, "{label}");
+        assert_eq!(
+            passthrough.unit_spans,
+            vec![HistoryUnitSpan {
+                from_ms: BASE_MS,
+                to_ms: BASE_MS + 4_000,
+                unit: Some("MPa".to_string()),
+            }],
+            "{label}"
+        );
+
+        let long = &before[1];
+        let a1 = &long.series[0];
+        assert_eq!(a1.bin_ms % 60_000, 0, "{label}: 1 分の倍数に切り上げ");
+        assert_eq!(
+            a1.points[0].t_ms, BASE_MS,
+            "{label}: 始まりを 1 分の格子へ切り下げる"
+        );
+        let units: Vec<Option<String>> = a1.unit_spans.iter().map(|s| s.unit.clone()).collect();
+        assert_eq!(
+            units,
+            vec![Some("MPa".to_string()), Some("kPa".to_string())],
+            "{label}: 日の境で単位が変わる"
+        );
+        assert_eq!(a1.unit_spans[0].from_ms, BASE_MS, "{label}");
+        assert!(a1.unit_spans[1].from_ms >= day2 - a1.bin_ms, "{label}");
+        let b1 = &long.series[1];
+        assert_eq!(b1.unit_spans.len(), 1, "{label}");
+        assert_eq!(b1.unit_spans[0].unit, None, "{label}");
+
+        let one = &before[2].series[0];
+        assert_eq!(one.points.len(), 1, "{label}");
+        assert!(
+            one.points[0].min.is_some(),
+            "{label}: 単位が混ざっても値は残る"
+        );
+        let t = one.points[0].t_ms;
+        assert_eq!(
+            one.unit_spans,
+            vec![
+                HistoryUnitSpan {
+                    from_ms: t,
+                    to_ms: t,
+                    unit: Some("MPa".to_string()),
+                },
+                HistoryUnitSpan {
+                    from_ms: t,
+                    to_ms: t,
+                    unit: Some("kPa".to_string()),
+                },
+            ],
+            "{label}: 同じ区間に両方の単位"
+        );
+
+        a.delete_sqlite();
+        for ((from_ms, to_ms, bins), before) in asks.into_iter().zip(&before) {
+            assert_eq!(
+                &a.ready(from_ms, to_ms, bins).await,
+                before,
+                "{label}: SQLite が無くても 2 段目から同じ点"
+            );
+        }
+        a.pool.close().await;
+    }
+}
+
+/// 2 段目の元が読めない（成果物を同じ大きさのまま壊す）グループは、その系列だけ
+/// `unreadable`（点は空）で、ほかのグループの系列はふつうに返る。応答全体は `Ready`。
+///
+/// 反証: `TsQueryError::Archive` を今までどおり `Store` にすると、応答全体が `Unavailable` に
+/// なって落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_second_tier_marks_only_that_groups_series() {
+    let a = archived_history(None).await;
+    a.delete_sqlite();
+    // グループ A の成果物だけを壊す（名前の末尾の `.sN.parquet` は日付ファイルの中の表
+    // `samples_N` の番号。書き手に渡した順で A が先）。
+    let parquets = a.parquets();
+    let mut groups: Vec<String> = parquets
+        .iter()
+        .filter_map(|p| {
+            let name = file_name(p);
+            name.rsplit('.').nth(1).map(str::to_string)
+        })
+        .collect();
+    groups.sort();
+    groups.dedup();
+    assert_eq!(groups.len(), 2, "{parquets:?}");
+    let mut damaged = 0;
+    for path in &parquets {
+        if file_name(path).ends_with(&format!(".{}.parquet", groups[0])) {
+            let mut bytes = std::fs::read(path).unwrap();
+            let mid = bytes.len() / 2;
+            for b in &mut bytes[mid..mid + 16] {
+                *b ^= 0xFF;
+            }
+            std::fs::write(path, bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert!(damaged >= 1);
+
+    let data = a.ready(BASE_MS, BASE_MS + 9_999, 10).await;
+    let a1 = &data.series[0];
+    assert_eq!(a1.tag_id, a.a1);
+    assert!(a1.unreadable, "壊したグループは読めない印");
+    assert!(a1.points.is_empty() && a1.gaps.is_empty() && a1.unit_spans.is_empty());
+    assert_eq!(a1.bin_ms, 0);
+    let b1 = &data.series[1];
+    assert_eq!(b1.tag_id, a.b1);
+    assert!(!b1.unreadable, "ほかのグループはふつうに返る");
+    let values: Vec<_> = b1.points.iter().map(|p| p.min).collect();
+    assert_eq!(
+        values,
+        (0..5).map(|k| Some(100.0 + k as f64)).collect::<Vec<_>>()
+    );
+    a.pool.close().await;
+}
+
+/// 印が残っているのに 2 段目の成果物が欠け、SQLite も無い日（古い値を隠さない欠測）は、
+/// 系列の `gaps` に出て、その日の点は `null`。読める日の点はふつうに返る。
+///
+/// 反証: `DecimatedRange::gaps` を系列に載せないと `gaps` が空で落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_second_tier_day_is_a_gap_of_the_series() {
+    let a = archived_history(None).await;
+    a.delete_sqlite();
+    // 2 日目の日付ファイルの成果物（名前の頭が 2 日目の日付ファイル）を全部消す。
+    let parquets = a.parquets();
+    let mut stems: Vec<String> = parquets
+        .iter()
+        .map(|p| file_name(p).split('.').next().unwrap().to_string())
+        .collect();
+    stems.sort();
+    stems.dedup();
+    assert_eq!(stems.len(), 2, "{parquets:?}");
+    for path in &parquets {
+        if file_name(path).starts_with(&format!("{}.", stems[1])) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    let day2 = BASE_MS + DAY_MS;
+    let data = a.ready(BASE_MS, day2 + 9_999, 2000).await;
+    for series in &data.series {
+        assert!(!series.unreadable);
+        assert!(!series.gaps.is_empty(), "{series:?}");
+        // 欠測は読んだ範囲の中で、2 日目の点を覆う。
+        for gap in &series.gaps {
+            assert!(gap.from_ms <= gap.to_ms);
+            assert!(gap.to_ms <= day2 + 9_999);
+        }
+        assert!(series
+            .gaps
+            .iter()
+            .any(|g| g.from_ms <= day2 && day2 + 4_000 <= g.to_ms));
+        for p in &series.points {
+            if p.t_ms >= day2 {
+                assert_eq!(p.min, None, "欠けた日の点は null");
+            }
+        }
+        assert!(
+            series.points.iter().any(|p| p.min.is_some()),
+            "1 日目は読める"
+        );
+    }
+    a.pool.close().await;
+}
+
+/// 欠測が区間（bin）の境にそろわないとき（#1306 読み出し ③c-2b、オーナーのレビュー 2026-12-07）:
+/// 2 日を `bins=1` で読み、初日が欠測（印はあるのに成果物が欠け、SQLite も無い）・翌日は読める。
+/// 区間は読めた元（翌日）の値で包絡を返し（点は欠測の時間を表さない）、欠測の範囲は `gaps` が
+/// 正（初日を覆う）。画面は `gaps` の範囲で線をつながない（`historyLogic.ts` の
+/// `shapeHistorySeries`）。
+///
+/// 反証: 部分欠測の区間を `null` にする形に変えると、点の値の確かめで落ちる。`gaps` を系列に
+/// 載せないと `gaps` の確かめで落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gap_not_aligned_to_the_bin_keeps_the_readable_envelope_and_reports_the_gap() {
+    let a = archived_history(None).await;
+    a.delete_sqlite();
+    let parquets = a.parquets();
+    let mut stems: Vec<String> = parquets
+        .iter()
+        .map(|p| file_name(p).split('.').next().unwrap().to_string())
+        .collect();
+    stems.sort();
+    stems.dedup();
+    assert_eq!(stems.len(), 2, "{parquets:?}");
+    for path in &parquets {
+        if file_name(path).starts_with(&format!("{}.", stems[0])) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    let day2 = BASE_MS + DAY_MS;
+    let data = a.ready(BASE_MS, day2 + 9_999, 1).await;
+    for (series, base) in data.series.iter().zip([0.0, 100.0]) {
+        assert!(!series.unreadable, "{series:?}");
+        // 欠測は初日を覆う（両端を含む）。
+        assert!(
+            series
+                .gaps
+                .iter()
+                .any(|g| g.from_ms <= BASE_MS + 4_000 && BASE_MS + 4_000 <= g.to_ms),
+            "{series:?}"
+        );
+        assert!(
+            series.gaps.iter().all(|g| g.to_ms < day2),
+            "翌日は欠測でない: {series:?}"
+        );
+        // 値のある点は 1 つで、その時刻は欠測の中（初日の側）だが、値は翌日の包絡。
+        let valued: Vec<_> = series.points.iter().filter(|p| p.min.is_some()).collect();
+        assert_eq!(valued.len(), 1, "{series:?}");
+        let p = valued[0];
+        assert!(p.t_ms < day2, "{series:?}");
+        assert_eq!((p.min, p.max), (Some(base), Some(base + 4.0)), "{series:?}");
+    }
+    a.pool.close().await;
 }

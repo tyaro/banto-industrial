@@ -37,6 +37,7 @@ import {
 	tickFollow,
 	type ServerClock,
 	trendDescription,
+	tagUnitOf,
 	trendNotices,
 	trendPenInfos,
 	isAllBitTrend,
@@ -695,5 +696,47 @@ describe('表示の時計（observeServerClock / serverClockNow、PR #543 のレ
 		const bins = data?.series.p?.bins ?? [];
 		expect(bins.length).toBeGreaterThan(1);
 		expect(bins.every((b) => b.min === 42 && b.max === 42)).toBe(true);
+	});
+});
+
+describe('tagUnitOf（履歴の保存時の単位と比べる今の単位、#1306 ③c-2b）', () => {
+	const tags = [
+		{ id: 1, unit: 'degC' },
+		{ id: 2, unit: null },
+		{ id: 3, unit: '' }
+	];
+	it('タグの単位（空文字は単位なし）。タグを読めていないものは undefined', () => {
+		expect(tagUnitOf(tags, 1)).toBe('degC');
+		expect(tagUnitOf(tags, 2)).toBeNull();
+		expect(tagUnitOf(tags, 3)).toBeNull();
+		expect(tagUnitOf([], 1)).toBeUndefined();
+		expect(tagUnitOf(tags, 9)).toBeUndefined();
+	});
+	it('ペンが単位を上書きしてもタグの単位を返す', () => {
+		const pens = trendPenInfos({ pens: [{ tagId: 1, colorSlot: 1, unit: '℃' }] }, [
+			{ id: 1, name: 't', unit: 'degC' } as never
+		]);
+		expect(pens[0].unit).toBe('℃');
+		expect(tagUnitOf([{ id: 1, unit: 'degC' }], 1)).toBe('degC');
+	});
+	it('trendNotices は同じ文面の注記を 1 つにまとめる', () => {
+		expect(
+			trendNotices({
+				historyState: 'ready',
+				unknownNames: [],
+				simulationNames: [],
+				archiveNotes: ['X', 'Y', 'X']
+			})
+		).toEqual(['X', 'Y']);
+	});
+	it('trendNotices は 2 段目の注記を最後に足す', () => {
+		expect(
+			trendNotices({
+				historyState: 'ready',
+				unknownNames: [],
+				simulationNames: [],
+				archiveNotes: ['X']
+			})
+		).toEqual(['X']);
 	});
 });

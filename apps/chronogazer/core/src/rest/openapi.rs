@@ -53,8 +53,8 @@ use crate::collect::{
     CollectDailyReport, CollectEventList, CollectEventRow, CollectExport, CollectHistory,
     CollectOutcome, CollectorState, CollectorStateView, ConnectionStatusView, ConnectionView,
     CurrentSampleView, DailyReportHour, DailyReportStat, DailyReportTag, ExclusionUnitView,
-    ExclusionView, ExportMode, ExportRow, ExportStat, ExportTag, HistoryPoint, HistorySeries,
-    QualityView, Readout, ValuesResponse,
+    ExclusionView, ExportMode, ExportRow, ExportStat, ExportTag, HistoryGap, HistoryPoint,
+    HistorySeries, HistoryUnitSpan, QualityView, Readout, ValuesResponse,
 };
 use crate::display_groups::{
     Axis, DisplayAttributes, DisplayGroup, DisplayGroupPayload, DisplayKind, LineStyle, Marker,
@@ -226,6 +226,8 @@ impl Modify for SecurityAddon {
         Readout<CollectHistory>,
         HistoryPoint,
         HistorySeries,
+        HistoryGap,
+        HistoryUnitSpan,
         CollectHistory,
         CollectExport,
         ExportMode,
