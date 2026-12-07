@@ -296,7 +296,8 @@ describe('createHistoryFetch', () => {
 			unknownTagIds: [9],
 			simulationTagIds: [],
 			unreadableTagIds: [],
-			unitMismatches: []
+			unitMismatches: [],
+			gapTags: []
 		});
 	});
 
@@ -455,13 +456,116 @@ describe('2 段目の読み（#1306 読み出し ③c-2b）', () => {
 		]);
 	});
 
+	it('createHistoryFetch: 点が 1 つで線を切れない欠測も、ペン名と期間を注記する', async () => {
+		const day1 = new Date(2026, 11, 1, 0, 0).getTime();
+		const day2 = new Date(2026, 11, 2, 0, 0).getTime();
+		const extras = new WeakMap<object, HistoryExtras>();
+		const fetch = createHistoryFetch(
+			async () => ({
+				state: 'ready',
+				data: {
+					fromMs: day1,
+					toMs: day2 + DAY - 1,
+					series: [
+						{
+							tagId: 4,
+							simulation: false,
+							binMs: 2 * DAY,
+							// bins=1: 初日が欠測、点は翌日の値の包絡だけ（線を切る場所が無い）。
+							points: [{ tMs: day1, min: 10, max: 20 }],
+							unreadable: false,
+							gaps: [{ fromMs: day1, toMs: day2 - 1 }],
+							unitSpans: [{ fromMs: day1, toMs: day1, unit: 'kPa' }]
+						}
+					],
+					unknownTagIds: []
+				}
+			}),
+			extras,
+			() => 'kPa'
+		);
+		const id = trendPenId(0, 4);
+		const out = await fetch({
+			range: { startMs: day1, endMs: day2 + DAY - 1 },
+			penIds: [id],
+			bins: 1,
+			signal: new AbortController().signal
+		});
+		expect(out[id]?.bins).toEqual([{ tMs: day1, min: 10, max: 20 }]);
+		const extra = extras.get(out)!;
+		expect(extra.gapTags).toEqual([{ tagId: 4, gaps: [{ fromMs: day1, toMs: day2 - 1 }] }]);
+		expect(archiveNotes(extra, () => '圧力')).toEqual([
+			'圧力: 記録の無い期間があります（12/01 00:00〜12/01 23:59）。締めた日のファイルが読めない期間です。'
+		]);
+	});
+
+	it('createHistoryFetch: 同じ区間に単位が混ざった点も値を残し、今と違う単位を注記する', async () => {
+		const extras = new WeakMap<object, HistoryExtras>();
+		const fetch = createHistoryFetch(
+			async () => ({
+				state: 'ready',
+				data: {
+					fromMs: 0,
+					toMs: 2 * DAY - 1,
+					series: [
+						{
+							tagId: 5,
+							simulation: false,
+							binMs: 2 * DAY,
+							// サーバーは保存した値のまま包絡にし、点は両方の単位の区間に入る。
+							points: [{ tMs: 0, min: 0.5, max: 600 }],
+							unreadable: false,
+							gaps: [],
+							unitSpans: [
+								{ fromMs: 0, toMs: 0, unit: 'MPa' },
+								{ fromMs: 0, toMs: 0, unit: 'kPa' }
+							]
+						}
+					],
+					unknownTagIds: []
+				}
+			}),
+			extras,
+			() => 'kPa'
+		);
+		const id = trendPenId(0, 5);
+		const out = await fetch({
+			range: { startMs: 0, endMs: 2 * DAY - 1 },
+			penIds: [id],
+			bins: 1,
+			signal: new AbortController().signal
+		});
+		expect(out[id]?.bins).toEqual([{ tMs: 0, min: 0.5, max: 600 }]);
+		const extra = extras.get(out)!;
+		expect(extra.gapTags).toEqual([]);
+		expect(archiveNotes(extra, () => '圧力')).toEqual([
+			'圧力: この期間の一部は保存時の単位が今の設定と違います（保存時: MPa、今: kPa）。値はそのまま表示しています。'
+		]);
+	});
+
+	it('注記: 欠測の期間は先頭 3 件と残りの件数', () => {
+		const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m).getTime();
+		const gaps = [1, 2, 3, 4, 5].map((d) => ({ fromMs: at(d, 1), toMs: at(d, 2, 30) }));
+		expect(
+			archiveNotes(
+				{ unreadableTagIds: [], unitMismatches: [], gapTags: [{ tagId: 1, gaps }] },
+				() => 'T'
+			)
+		).toEqual([
+			'T: 記録の無い期間があります（12/01 01:00〜12/01 02:30、12/02 01:00〜12/02 02:30、12/03 01:00〜12/03 02:30 ほか 2 件）。締めた日のファイルが読めない期間です。'
+		]);
+	});
+
 	it('注記: 単位なしは「単位なし」と書き、無ければ空', () => {
-		expect(archiveNotes({ unreadableTagIds: [], unitMismatches: [] }, String)).toEqual([]);
+		expect(archiveNotes({ unreadableTagIds: [], unitMismatches: [], gapTags: [] }, String)).toEqual(
+			[]
+		);
 		expect(
 			archiveNotes(
 				{
 					unreadableTagIds: [],
-					unitMismatches: [{ tagId: 3, currentUnit: null, storedUnits: ['℃'] }]
+					unitMismatches: [{ tagId: 3, currentUnit: null, storedUnits: ['℃'] }],
+					gapTags: []
 				},
 				() => 'T'
 			)

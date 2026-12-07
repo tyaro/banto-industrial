@@ -66,6 +66,7 @@ import {
 	createHistoryFetch,
 	historyBins,
 	type HistoryExtras,
+	type HistoryGapTag,
 	type HistoryUnitMismatch
 } from '../historical/historyLogic';
 import {
@@ -197,6 +198,8 @@ export class TrendFeed {
 	unreadableTagIds = $state.raw<number[]>([]);
 	/** 保存時の単位が今の単位と違う期間があったタグ（値はそのまま描く。#1306 読み出し ③c-2b）。 */
 	unitMismatches = $state.raw<HistoryUnitMismatch[]>([]);
+	/** 隠さない欠測のある系列のタグと期間（注記に使う。#1306 読み出し ③c-2b）。 */
+	gapTags = $state.raw<HistoryGapTag[]>([]);
 
 	/** 表示範囲（`null` = 未構成）。 */
 	readonly view = $derived(this.follow?.view ?? null);
@@ -352,6 +355,7 @@ export class TrendFeed {
 		this.simulationTagIds = [];
 		this.unreadableTagIds = [];
 		this.unitMismatches = [];
+		this.gapTags = [];
 	}
 
 	#rebuild(config: TrendConfig, key: string, nowMs: number): void {
@@ -372,6 +376,7 @@ export class TrendFeed {
 		this.simulationTagIds = [];
 		this.unreadableTagIds = [];
 		this.unitMismatches = [];
+		this.gapTags = [];
 		this.historyState = 'loading';
 
 		const current = () => generation === this.#generation;
@@ -392,6 +397,7 @@ export class TrendFeed {
 				this.simulationTagIds = extra?.simulationTagIds ?? [];
 				this.unreadableTagIds = extra?.unreadableTagIds ?? [];
 				this.unitMismatches = extra?.unitMismatches ?? [];
+				this.gapTags = extra?.gapTags ?? [];
 				this.historyState = 'ready';
 				this.#refreshBoundary();
 			},

@@ -518,7 +518,7 @@ export const HISTORY_UNAVAILABLE_NOTE =
  *   （「履歴が 0 件」に潰さない）。
  * - 履歴に居ないタグ（消された等）: 名前を挙げる（1 本の誤りで全体を止めない）。
  * - シミュレーション接続のペン: 値が記録されないこと。
- * - 2 段目の読みの注記（`archiveNotes`。読めない系列・保存時の単位の違う期間、#1306 ③c-2b）。
+ * - 2 段目の読みの注記（`archiveNotes`。読めない系列・欠測・保存時の単位の違う期間、#1306 ③c-2b）。
  */
 export function trendNotices(input: {
 	historyState: TrendHistoryState;

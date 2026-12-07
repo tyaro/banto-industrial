@@ -30,6 +30,7 @@ import {
 	HISTORY_MAX_WINDOW_MS,
 	type CollectHistory,
 	type CollectHistoryParams,
+	type HistoryGap,
 	type HistorySeries,
 	type Readout
 } from '../banto/collectAdmin';
@@ -255,6 +256,18 @@ export interface HistoryExtras {
 	unreadableTagIds: number[];
 	/** 保存時の単位が今の単位と違う期間があったタグ（[`shapeHistorySeries`]。値はそのまま描く）。 */
 	unitMismatches: HistoryUnitMismatch[];
+	/**
+	 * 隠さない欠測（`gaps`）のある系列のタグと、その期間（#1306 読み出し ③c-2b のオーナーの
+	 * 再レビュー）。点が 1 つしか無いなど線を切る場所が無くても、注記で欠測を伝える。
+	 */
+	gapTags: HistoryGapTag[];
+}
+
+/** 隠さない欠測のある系列（[`HistoryExtras.gapTags`]）。 */
+export interface HistoryGapTag {
+	tagId: number;
+	/** 欠測の期間（両端を含む、昇順）。 */
+	gaps: HistoryGap[];
 }
 
 /**
@@ -379,7 +392,10 @@ export function createHistoryFetch(
 			unknownTagIds: [...readout.data.unknownTagIds],
 			simulationTagIds: readout.data.series.filter((s) => s.simulation).map((s) => s.tagId),
 			unreadableTagIds: readout.data.series.filter((s) => s.unreadable).map((s) => s.tagId),
-			unitMismatches
+			unitMismatches,
+			gapTags: readout.data.series
+				.filter((s) => !s.unreadable && s.gaps.length > 0)
+				.map((s) => ({ tagId: s.tagId, gaps: [...s.gaps] }))
 		});
 		return out;
 	};
@@ -394,18 +410,40 @@ function unitText(unit: string | null): string {
 	return unit ?? '単位なし';
 }
 
+/** 注記に並べる欠測の期間の数（超えた分は「ほか N 件」）。 */
+export const GAP_NOTE_MAX_PERIODS = 3;
+
+/** 欠測の期間の表示（「12/01 00:00〜12/01 23:59」。ローカル時刻、両端を含む）。 */
+function gapPeriodText(gap: HistoryGap): string {
+	const text = (ms: number): string => {
+		const at = new Date(ms);
+		return `${pad(at.getMonth() + 1)}/${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+	};
+	return `${text(gap.fromMs)}〜${text(gap.toMs)}`;
+}
+
 /**
- * 2 段目の読みの注記（#1306 読み出し ③c-2b、純関数）。読めない系列のタグと、保存時の単位が
+ * 2 段目の読みの注記（#1306 読み出し ③c-2b、純関数）。読めない系列のタグと、隠さない欠測の
+ * ある系列のタグ（期間は先頭 [`GAP_NOTE_MAX_PERIODS`] 件＋残りの件数。点が 1 つしか無く線を
+ * 切れない系列でも欠測が伝わるように、PR #1457 のオーナーの再レビュー）と、保存時の単位が
  * 今の単位と違う期間があるタグ（値はそのまま描いている）。名前は `nameOf` で引く。無ければ空。
  */
 export function archiveNotes(
-	input: Pick<HistoryExtras, 'unreadableTagIds' | 'unitMismatches'>,
+	input: Pick<HistoryExtras, 'unreadableTagIds' | 'unitMismatches' | 'gapTags'>,
 	nameOf: (tagId: number) => string
 ): string[] {
 	const notes: string[] = [];
 	if (input.unreadableTagIds.length > 0) {
 		notes.push(
 			`次のタグの一部の記録（締めた日のファイル）が読めないため、履歴を表示していません: ${input.unreadableTagIds.map(nameOf).join('、')}`
+		);
+	}
+	for (const g of input.gapTags) {
+		if (g.gaps.length === 0) continue;
+		const shown = g.gaps.slice(0, GAP_NOTE_MAX_PERIODS).map(gapPeriodText).join('、');
+		const rest = g.gaps.length - GAP_NOTE_MAX_PERIODS;
+		notes.push(
+			`${nameOf(g.tagId)}: 記録の無い期間があります（${shown}${rest > 0 ? ` ほか ${rest} 件` : ''}）。締めた日のファイルが読めない期間です。`
 		);
 	}
 	for (const m of input.unitMismatches) {

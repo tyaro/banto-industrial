@@ -257,7 +257,8 @@
 			archiveNotes: archiveNotes(
 				{
 					unreadableTagIds: trendFeed.unreadableTagIds,
-					unitMismatches: trendFeed.unitMismatches
+					unitMismatches: trendFeed.unitMismatches,
+					gapTags: trendFeed.gapTags
 				},
 				nameOf
 			)

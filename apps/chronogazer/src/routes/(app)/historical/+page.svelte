@@ -81,6 +81,7 @@
 		toTimeRange,
 		unknownTagsNote,
 		type HistoryExtras,
+		type HistoryGapTag,
 		type HistoryRange,
 		type HistoryUnitMismatch
 	} from '#lib/historical/historyLogic.js';
@@ -281,9 +282,10 @@
 		key: string;
 		data: TrendData;
 		unknownTagIds: number[];
-		/** 2 段目の読みの注記の元（読めない系列・保存時の単位の違う期間、#1306 読み出し ③c-2b）。 */
+		/** 2 段目の読みの注記の元（読めない系列・欠測・保存時の単位の違う期間、#1306 読み出し ③c-2b）。 */
 		unreadableTagIds: number[];
 		unitMismatches: HistoryUnitMismatch[];
+		gapTags: HistoryGapTag[];
 	}
 
 	let loaded = $state.raw<Loaded | null>(null);
@@ -309,7 +311,8 @@
 				data,
 				unknownTagIds: extra?.unknownTagIds ?? [],
 				unreadableTagIds: extra?.unreadableTagIds ?? [],
-				unitMismatches: extra?.unitMismatches ?? []
+				unitMismatches: extra?.unitMismatches ?? [],
+				gapTags: extra?.gapTags ?? []
 			};
 			status = { state: 'ok' };
 			loading = false;
@@ -384,7 +387,7 @@
 				})
 			: null
 	);
-	/** 2 段目の読みの注記（読めない系列・保存時の単位の違う期間、#1306 読み出し ③c-2b）。 */
+	/** 2 段目の読みの注記（読めない系列・欠測・保存時の単位の違う期間、#1306 読み出し ③c-2b）。 */
 	const archiveNoteLines = $derived(
 		current
 			? archiveNotes(current, (id) => {
