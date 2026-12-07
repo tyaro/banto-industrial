@@ -11,6 +11,9 @@
 //! - 同じ元（名前の `<stem>.<id>` が同じ）の世代 G は、**G より大きい世代 H で、印が読めて一覧が
 //!   そろっている**（[`crate::CheckedManifest::is_complete`]）ものがあり、`H.written_at_ms + 30 日
 //!   <= now` のとき消してよい。`written_at_ms` が now より先の H（時計の巻き戻り）は数えない。
+//! - H は大きさだけで数えてよいが、**消す前に呼ぶ側が根拠の H（[`GenerationRemoval::justified_by`]）
+//!   だけを SHA-256 まで照合**し、合わなければその H を数えずに計画を立て直す（同じ大きさで壊れた
+//!   H を根拠に、復旧用の写しの G まで消さないため。PR #1448 のオーナーのレビュー 2026-12-07）。
 //! - G の側は、印が読める・読めない（壊れている）・印が無い（成果物や一時の名前だけの残り）の
 //!   どれでも同じ規則で、その世代の名前に当たるファイル（印・成果物・それらの `.tmp`）を全部消す。
 //! - 補正の集計（[`crate::correction`]）も、組（名前の元 `<stem>.<id>` と表の番号 `s<n>`）ごとに
@@ -198,6 +201,10 @@ pub struct GenerationRemoval {
     pub marker: Option<String>,
     /// 成果物と一時の名前（名前の昇順）。
     pub files: Vec<String>,
+    /// 消すことを正当化した新しい世代 H の印の最終の名前（同じ元・組で数えてよい H の一番大きい
+    /// もの）。呼ぶ側は消す前にこの H だけを中身のハッシュまで照合し直す（chronogazer-core の
+    /// `archive/cleanup.rs`。PR #1448 のオーナーのレビュー 2026-12-07）。
+    pub justified_by: String,
 }
 
 /// 読む価値のある印の名前: 同じ元・組に 2 つ以上の世代の名前がある（消す候補がありうる）元・組の、
@@ -233,8 +240,9 @@ pub fn plan_generation_cleanup(
     markers: &[MarkerSummary],
     now_ms: i64,
 ) -> Vec<GenerationRemoval> {
-    // 元・組ごとの「これより小さい世代は消してよい」境（数えてよい H の一番大きいもの）。
-    let mut threshold: BTreeMap<GenerationKey, u32> = BTreeMap::new();
+    // 元・組ごとの「これより小さい世代は消してよい」境（数えてよい H の一番大きいもの）と、その H の
+    // 印の名前。
+    let mut threshold: BTreeMap<GenerationKey, (u32, &str)> = BTreeMap::new();
     for marker in markers {
         if !marker.complete
             || !marker.monotone_version
@@ -253,8 +261,12 @@ pub fn plan_generation_cleanup(
         if !parsed.is_marker || parsed.key.file_id.is_none() {
             continue;
         }
-        let entry = threshold.entry(parsed.key).or_insert(0);
-        *entry = (*entry).max(parsed.generation);
+        let entry = threshold
+            .entry(parsed.key)
+            .or_insert((parsed.generation, marker.file_name.as_str()));
+        if parsed.generation > entry.0 {
+            *entry = (parsed.generation, marker.file_name.as_str());
+        }
     }
     let mut removals: BTreeMap<(GenerationKey, u32), GenerationRemoval> = BTreeMap::new();
     for name in names {
@@ -264,7 +276,7 @@ pub fn plan_generation_cleanup(
         if parsed.key.file_id.is_none() {
             continue;
         }
-        let Some(&h) = threshold.get(&parsed.key) else {
+        let Some(&(h, justified_by)) = threshold.get(&parsed.key) else {
             continue;
         };
         if parsed.generation >= h {
@@ -277,6 +289,7 @@ pub fn plan_generation_cleanup(
                 generation: parsed.generation,
                 marker: None,
                 files: Vec::new(),
+                justified_by: justified_by.to_string(),
             });
         if parsed.is_marker {
             removal.marker = Some(name.clone());

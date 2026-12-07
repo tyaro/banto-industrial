@@ -158,6 +158,8 @@ fn the_newest_complete_and_newer_incomplete_generations_stay() {
     ];
     let plan = plan_generation_cleanup(&names, &markers, NOW);
     assert_eq!(removed_names(&plan), sorted(generation(ID, 1)));
+    // 根拠は数えてよい H の一番大きいもの（世代 2）。呼ぶ側はこれだけをハッシュまで照合する。
+    assert!(plan.iter().all(|r| r.justified_by == manifest(ID, 2)));
 }
 
 #[test]
@@ -252,6 +254,7 @@ fn correction_generations_follow_the_same_rule_per_group() {
     let plan = plan_generation_cleanup(&names, &markers, NOW);
     assert_eq!(plan.len(), 1);
     assert_eq!(plan[0].key.correction_table, Some(1));
+    assert_eq!(plan[0].justified_by, correction(ID, 1, 2));
     assert_eq!(
         plan[0].marker.as_deref(),
         Some(correction(ID, 1, 1).as_str())
@@ -285,6 +288,7 @@ fn markers_come_separately_so_they_can_go_first() {
         assert_eq!(removal.marker, Some(manifest(ID, g)));
         assert!(removal.files.iter().all(|f| !f.ends_with(".manifest.json")));
         assert_eq!(removal.files.len(), 2);
+        assert_eq!(removal.justified_by, manifest(ID, 3));
     }
 }
 

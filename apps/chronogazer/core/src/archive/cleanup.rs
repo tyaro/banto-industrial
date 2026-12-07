@@ -14,19 +14,28 @@
 //!   （`banto_tarchive::markers_to_read`）。読めない・受け付けない印は名前だけで扱う（H にならない。
 //!   消される側にはなりうる）。成果物を見られなかった（大きさを読めない）ときは、そのフォルダを
 //!   飛ばす（そろっているか分からない H で消さない）。
+//! * **根拠の H の照合**: 印を読む段は大きさだけで見て、計画に出た根拠の H
+//!   （`GenerationRemoval::justified_by`）だけを読み直して SHA-256 まで照合する（`FileSha256`）。
+//!   合わない・読めない H は数えずに計画を立て直し、警告する（同じ大きさで壊れた H を根拠に復旧用の
+//!   古い世代まで消さない。PR #1448 のオーナーのレビュー 2026-12-07）。ハッシュは重いので、ほかの
+//!   印は大きさだけ。照合で成果物を見られなかったら、そのフォルダを飛ばす。
 //! * **消す順**: そのフォルダの消す世代の印を全部先に消し、フォルダを確定（`sync`）してから成果物と
-//!   一時の名前を消す。印を消せなかった世代のほかのファイルは消さない。確定に失敗したら成果物は
-//!   消さない（どちらも次の巡回で）。
+//!   一時の名前を消す。確定は消す成果物がある巡回では**毎回**（今回は印を消していない、前の巡回で
+//!   印を消した後の確定が失敗した再試行でも。PR #1448 のオーナーのレビュー 2026-12-07）。印を
+//!   消せなかった世代のほかのファイルは消さない。確定に失敗したら成果物は消さない（どちらも次の
+//!   巡回で）。
 //! * **失敗**: 消せない（Windows で外の写しが開いている等）・フォルダの一覧や印を読めないのは
 //!   警告のログと [`PassReport::cleanup_warnings`] だけで、巡回の失敗（[`PassReport::failed`]）に
 //!   しない（1 時間後のやり直しを起こさず、次の日の巡回でまたやる）。
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use banto_tarchive::naming::{self, ARCHIVE_DIR};
 use banto_tarchive::{
     markers_to_read, plan_generation_cleanup, read_correction, read_manifest, ArchiveDir,
-    CheckError, CheckedCorrection, CheckedManifest, DirProbe, MarkerSummary,
+    CheckError, CheckedCorrection, CheckedManifest, DirProbe, FileSha256, FilesState, Incomplete,
+    MarkerSummary,
 };
 use banto_tstore::Clock;
 use tokio::sync::watch;
@@ -164,14 +173,44 @@ fn cleanup_month(dir: &dyn ArchiveDir, label: &str, now_ms: i64) -> MonthOutcome
             return out;
         }
     };
-    let markers = match read_summaries(dir, &markers_to_read(&names)) {
+    let mut markers = match read_summaries(dir, &markers_to_read(&names)) {
         Ok(markers) => markers,
         Err(err) => {
             out.warnings.push((label.to_string(), err));
             return out;
         }
     };
-    let plan = plan_generation_cleanup(&names, &markers, now_ms);
+    // 根拠の H だけを中身のハッシュまで照合し、合わない H は数えずに計画を立て直す（より小さい別の
+    // H が根拠になりうるので、根拠が全部照合済みになるまで。H は有限なので止まる）。
+    let mut verified: BTreeSet<String> = BTreeSet::new();
+    let plan = loop {
+        let plan = plan_generation_cleanup(&names, &markers, now_ms);
+        let pending: BTreeSet<String> = plan
+            .iter()
+            .map(|removal| removal.justified_by.clone())
+            .filter(|name| !verified.contains(name))
+            .collect();
+        if pending.is_empty() {
+            break plan;
+        }
+        for name in pending {
+            match verify_with_hash(dir, &name) {
+                Ok(None) => {
+                    verified.insert(name);
+                }
+                Ok(Some(reason)) => {
+                    out.warnings.push((format!("{label}/{name}"), reason));
+                    for marker in markers.iter_mut().filter(|m| m.file_name == name) {
+                        marker.complete = false;
+                    }
+                }
+                Err(err) => {
+                    out.warnings.push((label.to_string(), err));
+                    return out;
+                }
+            }
+        }
+    };
     if plan.is_empty() {
         return out;
     }
@@ -195,8 +234,14 @@ fn cleanup_month(dir: &dyn ArchiveDir, label: &str, now_ms: i64) -> MonthOutcome
             }
         }
     }
-    // 2. 印の削除を確定してから成果物を消す（確定できなければ次の巡回で）。
-    if any_marker_removed {
+    // 2. 消す成果物がある巡回では、印を今回消したかによらず先にフォルダを確定する（前の巡回で印を
+    //    消した後の確定が失敗した再試行でも、印の削除が確定する前に成果物を消さない）。確定できなければ
+    //    成果物は次の巡回で。
+    let any_file_to_remove = plan
+        .iter()
+        .zip(&markers_gone)
+        .any(|(removal, gone)| *gone && !removal.files.is_empty());
+    if any_marker_removed || any_file_to_remove {
         if let Err(err) = dir.sync() {
             out.warnings.push((
                 label.to_string(),
@@ -273,6 +318,52 @@ fn read_summaries(dir: &dyn ArchiveDir, names: &[String]) -> Result<Vec<MarkerSu
         out.extend(summary);
     }
     Ok(out)
+}
+
+/// 計画の根拠の H の印 `name` を読み直し、一覧の成果物を SHA-256 まで照合する（`FileSha256`）。
+/// そろっていれば `Ok(None)`、読めない・受け付けない・合わないときは `Ok(Some(理由))`（その H を
+/// 数えない）、成果物を見られなかったら `Err`（そのフォルダを飛ばす）。
+fn verify_with_hash(dir: &dyn ArchiveDir, name: &str) -> Result<Option<String>, String> {
+    let probe = DirProbe::new(dir);
+    let hasher = FileSha256::new(dir);
+    let checked = if naming::is_manifest_file_name(name) {
+        read_manifest(dir, name)
+            .map_err(|err| err.to_string())
+            .map(|manifest| CheckedManifest::check(manifest, &probe, Some(&hasher)))
+            .map(|r| r.map(|checked| checked.files().clone()))
+    } else if naming::is_correction_file_name(name) {
+        read_correction(dir, name)
+            .map_err(|err| err.to_string())
+            .map(|manifest| CheckedCorrection::check(manifest, &probe, Some(&hasher)))
+            .map(|r| r.map(|checked| checked.files().clone()))
+    } else {
+        return Ok(Some("印の名前ではありません".to_string()));
+    };
+    let unusable = |reason: String| {
+        format!(
+            "新しい世代の印を照合し直せません（この世代を根拠に古い世代を消しません）: {reason}"
+        )
+    };
+    match checked {
+        Err(reason) => Ok(Some(unusable(reason))),
+        Ok(Err(CheckError::Manifest(err))) => Ok(Some(unusable(err.to_string()))),
+        Ok(Err(err @ CheckError::Io { .. })) => Err(err.to_string()),
+        Ok(Ok(FilesState::Complete)) => Ok(None),
+        Ok(Ok(FilesState::Incomplete(incomplete))) => {
+            let detail = match incomplete {
+                Incomplete::Missing { path } => format!("{path} がありません"),
+                Incomplete::SizeMismatch {
+                    path,
+                    expected,
+                    actual,
+                } => format!("{path} の大きさが {actual} バイト（印は {expected} バイト）"),
+                Incomplete::HashMismatch { path } => format!("{path} の SHA-256 が違います"),
+            };
+            Ok(Some(format!(
+                "2 段目の成果物が印と合いません（壊れたか差し替わった。この世代を根拠に古い世代を消しません）: {detail}"
+            )))
+        }
+    }
 }
 
 fn skipped(name: &str, reason: &str) {
