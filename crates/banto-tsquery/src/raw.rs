@@ -16,6 +16,12 @@
 //! `TsQueryError::TooManyRows::count` means "at least this many" (rows
 //! counted up to the first overshoot), not the true total.
 //!
+//! With an archive root ([`crate::TsQuery::with_archive`]) `read_range` goes
+//! through [`crate::archive_raw`] instead: sources are routed to the second
+//! tier / tstore / a gap, and overlapping sources are merged by `ptime` (the
+//! later-written source's whole row wins) rather than concatenated. This
+//! module's [`read_file`] is that path's tstore tier.
+//!
 //! A candidate file whose `TsReader::open` fails with
 //! `banto_tstore::TstoreError::Uninitialized` (writer created the file but
 //! has not yet committed its schema - see that variant's doc comment) is
@@ -84,8 +90,9 @@ pub(crate) async fn read_range(
 }
 
 /// One opened file's rows appended to `rows` (nothing if this file never
-/// described `group_key`).
-async fn read_file(
+/// described `group_key`). Also the tstore tier of the second-tier path
+/// ([`crate::archive_raw`]).
+pub(crate) async fn read_file(
     reader: &TsReader,
     group_key: &str,
     tag_keys: &[String],

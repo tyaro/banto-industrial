@@ -23,6 +23,9 @@
 //!   `width.max(1)`）。
 //! - **止める合図**: `should_stop` をハッシュの照合（64 KiB の読み込みごと）と Arrow のバッチごとに
 //!   見て、立っていたら [`RawRead::Stopped`] を返す（誤りではない。呼ぶ側は止めて捨てる）。
+//! - **タグを選ぶ読み**（[`read_raw_tags`]。banto-tsquery の期間の読み出し）: Parquet の射影で時刻と
+//!   選んだタグの列だけを読み、`values` を呼ぶ側の `tag_keys` の順に並べる（無いタグは `None`）。
+//!   予算は「行 × `tag_keys` の数」。
 //! - **値**: ファイルの値の列は全部 `Float64`（NULL は欠測 = `None`）。型の名前は
 //!   [`RawColumn::data_type`] が持ち、ここでは変換しない。
 
@@ -33,6 +36,7 @@ use std::path::PathBuf;
 use arrow_array::{Array, Float64Array, RecordBatch, TimestampMillisecondArray};
 use arrow_schema::{DataType, TimeUnit};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::statistics::Statistics;
 use sha2::{Digest, Sha256};
@@ -116,6 +120,46 @@ pub fn read_raw_rows(
     source: &SourceRef,
     entry: &ArtifactEntry,
     ranges: &[(i64, i64)],
+    value_budget: usize,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<RawRead, RawReadError> {
+    read_rows(dir, source, entry, ranges, None, value_budget, should_stop)
+}
+
+/// [`read_raw_rows`] の、タグ（`tag_key`）を選んで読む版（banto-tsquery の期間の読み出し、
+/// 設計書 §12 の読み出し ①）。確かめ・区間・止める合図の約束は同じ。
+///
+/// 返す行の `values` は `tag_keys` の順で、ファイルの列に無いタグは `None`（同じ `tag_key` の列が
+/// 2 つあれば最初の列）。Parquet からは時刻とファイルにあるタグの列だけを読む。返す
+/// [`RawRead::Rows`] の `group` はファイルの全部の列を持つ（行の `values` の順とは違う）。
+/// 予算は「残した行数 × `tag_keys` の数（0 個なら 1）」で数える。
+pub fn read_raw_tags(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    ranges: &[(i64, i64)],
+    tag_keys: &[String],
+    value_budget: usize,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<RawRead, RawReadError> {
+    read_rows(
+        dir,
+        source,
+        entry,
+        ranges,
+        Some(tag_keys),
+        value_budget,
+        should_stop,
+    )
+}
+
+/// [`read_raw_rows`]（`tag_keys` が `None`: 全部の列をファイルの順で）と [`read_raw_tags`] の本体。
+fn read_rows(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    ranges: &[(i64, i64)],
+    tag_keys: Option<&[String]>,
     value_budget: usize,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<RawRead, RawReadError> {
@@ -244,7 +288,29 @@ pub fn read_raw_rows(
         table_index: meta.group.table_index,
         columns: meta.columns.iter().map(|c| c.column.clone()).collect(),
     };
-    let width = group.columns.len();
+    // 読む列（ファイルの列の添字の昇順。Parquet の射影は列をファイルの順で返す）と、返す
+    // `values` の各位置がその何番目か。
+    let (projected, slots): (Vec<usize>, Vec<Option<usize>>) = match tag_keys {
+        None => (
+            (0..group.columns.len()).collect(),
+            (0..group.columns.len()).map(Some).collect(),
+        ),
+        Some(tag_keys) => {
+            let wanted: Vec<Option<usize>> = tag_keys
+                .iter()
+                .map(|key| group.columns.iter().position(|c| &c.tag_key == key))
+                .collect();
+            let mut projected: Vec<usize> = wanted.iter().flatten().copied().collect();
+            projected.sort_unstable();
+            projected.dedup();
+            let slots = wanted
+                .iter()
+                .map(|w| w.and_then(|c| projected.binary_search(&c).ok()))
+                .collect();
+            (projected, slots)
+        }
+    };
+    let width = projected.len();
 
     // 統計で全部の区間の外の行グループを飛ばす。
     let selected: Vec<usize> = builder
@@ -272,6 +338,16 @@ pub fn read_raw_rows(
             rows: Vec::new(),
         });
     }
+    let builder = match tag_keys {
+        None => builder,
+        Some(_) => {
+            let mask = ProjectionMask::roots(
+                builder.parquet_schema(),
+                std::iter::once(0).chain(projected.iter().map(|c| c + 1)),
+            );
+            builder.with_projection(mask)
+        }
+    };
     let reader = builder
         .with_row_groups(selected)
         .build()
@@ -300,16 +376,21 @@ pub fn read_raw_rows(
         let kept: Vec<usize> = (0..batch.num_rows())
             .filter(|&i| in_ranges(ranges, times.value(i)))
             .collect();
-        values_used = values_used.saturating_add(kept.len().saturating_mul(width.max(1)));
+        values_used = values_used.saturating_add(kept.len().saturating_mul(slots.len().max(1)));
         if values_used > value_budget {
             return Ok(RawRead::OverBudget);
         }
         for i in kept {
             rows.push(RawRow {
                 ptime_ms: times.value(i),
-                values: value_columns
+                values: slots
                     .iter()
-                    .map(|c| (!c.is_null(i)).then(|| c.value(i)))
+                    .map(|slot| {
+                        slot.and_then(|j| {
+                            let c = value_columns[j];
+                            (!c.is_null(i)).then(|| c.value(i))
+                        })
+                    })
                     .collect(),
             });
         }
@@ -650,5 +731,75 @@ mod tests {
             let read = read_raw_rows(&dir, &src(), &entry, &all, usize::MAX, &stop).unwrap();
             assert_eq!(read, RawRead::Stopped, "stop_at={stop_at}");
         }
+    }
+
+    #[test]
+    fn read_raw_tags_picks_and_orders_the_requested_tags_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all_rows = rows(BATCH_ROWS + 10);
+        let entry = write(tmp.path(), &all_rows);
+        let dir = PathDir::new(tmp.path());
+        // tag-5 → tag-1、無いタグ、同じタグを 2 度。
+        let wanted: Vec<String> = ["tag-5", "nope", "tag-1", "tag-5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let read = read_raw_tags(
+            &dir,
+            &src(),
+            &entry,
+            &[(i64::MIN, i64::MAX)],
+            &wanted,
+            usize::MAX,
+            &|| false,
+        )
+        .unwrap();
+        let (got_group, got_rows) = rows_of(read);
+        assert_eq!(got_group, group(), "group はファイルの全部の列");
+        let expected: Vec<RawRow> = all_rows
+            .iter()
+            .map(|r| RawRow {
+                ptime_ms: r.ptime_ms,
+                values: vec![r.values[4], None, r.values[0], r.values[4]],
+            })
+            .collect();
+        assert_eq!(got_rows, expected);
+
+        // タグを 1 つも選ばなくても時刻は読む（values は空）。
+        let none = read_raw_tags(
+            &dir,
+            &src(),
+            &entry,
+            &[(i64::MIN, i64::MAX)],
+            &[],
+            usize::MAX,
+            &|| false,
+        )
+        .unwrap();
+        let (_, none_rows) = rows_of(none);
+        assert_eq!(none_rows.len(), all_rows.len());
+        assert!(none_rows.iter().all(|r| r.values.is_empty()));
+    }
+
+    #[test]
+    fn read_raw_tags_counts_the_budget_by_the_requested_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &rows(10));
+        let dir = PathDir::new(tmp.path());
+        let all = [(i64::MIN, i64::MAX)];
+        let two: Vec<String> = vec!["tag-1".into(), "tag-2".into()];
+        // 10 行 × 2 タグ = 20 値（ファイルの 6 列ではない）。
+        let over = read_raw_tags(&dir, &src(), &entry, &all, &two, 19, &|| false).unwrap();
+        assert_eq!(over, RawRead::OverBudget);
+        let exact = read_raw_tags(&dir, &src(), &entry, &all, &two, 20, &|| false).unwrap();
+        assert_eq!(rows_of(exact).1.len(), 10);
+        // 選んだタグの読みでも、壊れた中身はハッシュで断る。
+        let mut bytes = fs::read(tmp.path().join(&entry.path)).unwrap();
+        let last = bytes.len() - 20;
+        bytes[last] ^= 0xff;
+        fs::write(tmp.path().join(&entry.path), &bytes).unwrap();
+        let err =
+            read_raw_tags(&dir, &src(), &entry, &all, &two, usize::MAX, &|| false).unwrap_err();
+        assert!(matches!(err, RawReadError::HashMismatch { .. }), "{err}");
     }
 }

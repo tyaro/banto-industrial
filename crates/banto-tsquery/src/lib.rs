@@ -14,6 +14,20 @@
 //! every method works from a data directory's self-described
 //! `tstore_meta`/`tstore_groups`/`tstore_columns` files alone.
 //!
+//! ## Second tier: closed days read from the archive too (#1306 読み出し ①)
+//!
+//! Optionally ([`TsQuery::with_archive`] - without it nothing changes),
+//! [`TsQuery::read_range`] also reads the historian's second tier
+//! (`banto-tarchive`: closed days exported to Parquet under
+//! `<root>/archive/<YYYY>/<MM>`, docs/chronogazer/historian-archive-design.md
+//! §6). Per source (tstore file name + id) it reads the archive when that
+//! source has a valid marker (current version, every listed file present),
+//! the tstore file otherwise, and nothing (a gap) when only an invalid marker
+//! remains - so a day reads the same before and after its tstore file is
+//! pruned. Where sources overlap in time, a `ptime`'s row comes whole from the
+//! source written later. See [`mod@archive_raw`]. The other query methods do
+//! not read the archive yet (later steps of #1306's read wiring).
+//!
 //! ## Why a `min`/`max` envelope, not averaged decimation
 //!
 //! A recorder's entire value proposition over a fixed-interval chart is
@@ -34,6 +48,8 @@
 //!   SQL on top of.
 //! - [`raw`][]: [`TsQuery::read_range`], delegating the per-file fetch to
 //!   [`banto_tstore::TsReader::read_range`].
+//! - [`archive_raw`][]: [`TsQuery::read_range`]'s second-tier path (only with
+//!   [`TsQuery::with_archive`]).
 //! - [`decimate`][]: [`TsQuery::read_decimated`].
 //! - [`aggregate`][]: [`TsQuery::aggregate`].
 //! - [`stats`][]: [`TsQuery::read_binned_stats`].
@@ -42,6 +58,7 @@
 //! - [`error`][]: [`TsQueryError`].
 
 mod aggregate;
+mod archive_raw;
 mod catalog;
 mod decimate;
 mod files;
@@ -62,7 +79,9 @@ pub use types::{
 };
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use banto_tarchive::ArchiveDir;
 use banto_tstore::DataPlace;
 
 /// A read-only handle on one `banto-tstore` data directory. Cheap to
@@ -72,6 +91,8 @@ use banto_tstore::DataPlace;
 #[derive(Debug, Clone)]
 pub struct TsQuery {
     place: DataPlace,
+    /// The second tier's root ([`TsQuery::with_archive`]); `None` = tstore only.
+    archive: Option<Arc<dyn ArchiveDir>>,
 }
 
 impl TsQuery {
@@ -87,7 +108,20 @@ impl TsQuery {
     /// 開かずに断る。握りは問い合わせごとに、pool を閉じ終えた後に離す。
     /// [`DataPlace::Path`] は [`TsQuery::new`] と同じ。
     pub fn with_place(place: DataPlace) -> Self {
-        Self { place }
+        Self {
+            place,
+            archive: None,
+        }
+    }
+
+    /// 2 段目（締めた日の Parquet）も読む（#1306 読み出し ①）。`root` は置き場の根（ふつうは
+    /// tstore と同じデータの置き場。ChronoGazer の `archive_root`）で、その下の
+    /// `archive/<YYYY>/<MM>` の印と成果物を読む（フォルダは作らない）。今は
+    /// [`TsQuery::read_range`] だけが使い、元ごとに 2 段目 / tstore / 欠測を選び、時刻の重なる元は
+    /// 後から書かれた元の行を使う（[`mod@archive_raw`]）。呼ばなければ今と全く同じ。
+    pub fn with_archive(mut self, root: Arc<dyn ArchiveDir>) -> Self {
+        self.archive = Some(root);
+        self
     }
 
     /// Every sample for `group_key`/`tag_keys` with `from_ms <= ptime_ms <=
@@ -99,6 +133,11 @@ impl TsQuery {
     /// returning a partial result if the total row count would exceed
     /// `max_rows` (`None` = [`DEFAULT_MAX_RAW_ROWS`]). For anything wider,
     /// use [`Self::read_decimated`].
+    ///
+    /// With [`Self::with_archive`], closed days are also read from the second
+    /// tier (see the crate doc); `max_rows` then counts the merged result rows
+    /// across tstore and Parquet sources, and an archived file that does not
+    /// match its marker is [`TsQueryError::Archive`].
     pub async fn read_range(
         &self,
         group_key: &str,
@@ -107,7 +146,23 @@ impl TsQuery {
         to_ms: i64,
         max_rows: Option<usize>,
     ) -> Result<RawRange, TsQueryError> {
-        raw::read_range(&self.place, group_key, tag_keys, from_ms, to_ms, max_rows).await
+        match &self.archive {
+            None => {
+                raw::read_range(&self.place, group_key, tag_keys, from_ms, to_ms, max_rows).await
+            }
+            Some(root) => {
+                archive_raw::read_range(
+                    &self.place,
+                    root,
+                    group_key,
+                    tag_keys,
+                    from_ms,
+                    to_ms,
+                    max_rows,
+                )
+                .await
+            }
+        }
     }
 
     /// Server-side min/max-decimated bins across `[from_ms, to_ms]`, sized

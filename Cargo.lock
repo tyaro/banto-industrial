@@ -1489,6 +1489,7 @@ name = "banto-tsquery"
 version = "0.3.0-alpha.7"
 dependencies = [
  "banto-safe-root",
+ "banto-tarchive",
  "banto-tstore",
  "sqlx",
  "tempfile",
