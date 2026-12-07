@@ -393,7 +393,7 @@ async fn read(dir: PathBuf, case: &str) {
             "decimated" => q
                 .read_decimated(group, keys, from, to, param.parse().unwrap())
                 .await
-                .map(|r| (r.bins.len(), 0))
+                .map(|r| (r.bins.len(), r.gaps.len()))
                 .map_err(|e| e.to_string()),
             "stats" | "minmax" => {
                 let bin = parse_bin(param);
