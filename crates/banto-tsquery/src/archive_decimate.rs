@@ -105,7 +105,9 @@
 //!   （桶 × タグ）が [`STREAM_VALUE_BUDGET`] を超えたら [`TsQueryError::TooManyValues`]。確かめて
 //!   読んだメタデータの周期・単位が読む前の見込み（`peek_raw_group`）と違えば
 //!   [`TsQueryError::Archive`]（生の値の読みも同じ）。生の値で読む桶が無ければ、生の値の
-//!   ファイルは開かない（ハッシュも数えない）。
+//!   ファイルは開かない（ハッシュも数えない）。逆に、その元の範囲に使える集計の桶が 1 つも
+//!   無いとき（行が終わりの端の桶・欠測の桶にしか無い）も集計は開かず、生の値と欠測の判定だけ
+//!   に進む（PR #1452 のオーナーのレビュー、2026-12-07。使わない集計の壊れで全体を失敗させない）。
 //!
 //! ## 単位の確かめ（どの経路でも）
 //!
@@ -729,7 +731,13 @@ impl<'a> Query<'a> {
             None => (vec![(start, clamp_i64(end))], None),
             Some((agg_entry, bucket_ms)) => {
                 let plan = AggPlan::new(self.from_ms, self.to_ms, *bucket_ms, &hiding);
-                (plan.raw_ranges(start, end), Some((agg_entry.clone(), plan)))
+                let raw = plan.raw_ranges(start, end);
+                // この元の範囲に使える集計の桶が 1 つも無ければ、集計のファイルは開かない
+                // （大きさ・SHA-256 の照合も走らせない）。
+                let agg = plan
+                    .uses_any(start, last)
+                    .then(|| (agg_entry.clone(), plan));
+                (raw, agg)
             }
         };
 
@@ -966,6 +974,28 @@ impl AggPlan {
                 .skipped
                 .iter()
                 .any(|&(lo, hi)| lo <= bucket && bucket < hi)
+    }
+
+    /// 元の範囲 `[start, last]` に掛かる桶のうち、使える桶が 1 つでもあるか（桶の数を数えず、
+    /// 桶にそろえた区間の引き算で判る）。
+    fn uses_any(&self, start: i64, last: i64) -> bool {
+        let b = i128::from(self.bucket_ms);
+        let lo = (i128::from(start).div_euclid(b) * b).max(i128::from(self.from_ms));
+        let hi = (i128::from(last).div_euclid(b) * b).min(self.full_end - b);
+        let mut cursor = lo;
+        for &(sl, sh) in &self.skipped {
+            if sh <= cursor {
+                continue;
+            }
+            if sl > hi {
+                break;
+            }
+            if sl > cursor {
+                return true;
+            }
+            cursor = sh;
+        }
+        cursor <= hi
     }
 
     /// 生の値で読む区間（`[start, end)` に切る。昇順で重ならない、空でない半開区間）:

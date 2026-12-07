@@ -342,3 +342,45 @@ async fn mixed_units_in_one_bin_are_refused() {
     }
     check("2 段目").await;
 }
+
+/// A source with no usable aggregate bucket in the range (its rows are only in
+/// the edge bucket) never opens the aggregate: a same-size damage there does
+/// not matter. The same source over a range with whole buckets is still an
+/// error (PR #1452 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_with_no_whole_bucket_does_not_open_its_aggregate() {
+    let dir = TempDir::new("archive-agg-decimate-no-bucket");
+    let names = write_hours(dir.path()).await;
+    let _day1 = export(dir.path(), &names[0], 1).await;
+    let day2 = export(dir.path(), &names[1], 1).await;
+    remove_tstore_file(dir.path(), &names[0]);
+    remove_tstore_file(dir.path(), &names[1]);
+    let query = with_archive(dir.path());
+    let keys = tag_keys(&["t2", "t1"]);
+
+    // From day 1's end to 00:30 of day 2: day 2's rows are only in the edge hour
+    // (to_ms is not its end), so day 2 has no whole bucket to use.
+    let from_ms = S + 3 * HOUR_MS;
+    let to_ms = S + DAY_MS + 30 * MINUTE_MS - 1;
+    let healthy = query
+        .read_decimated("g1", &keys, from_ms, to_ms, 1)
+        .await
+        .unwrap();
+    assert!(!healthy.bins.is_empty());
+
+    let path = artifact_path(dir.path(), &day2, ArtifactKind::Agg1h);
+    let original = damage(&path);
+    let got = query
+        .read_decimated("g1", &keys, from_ms, to_ms, 1)
+        .await
+        .unwrap();
+    assert_eq!(got, healthy, "使う桶が無ければ集計は開かない");
+
+    // The same source over whole hours uses the aggregate: an error.
+    let err = query
+        .read_decimated("g1", &keys, from_ms, S + DAY_MS + 2 * HOUR_MS - 1, 1)
+        .await
+        .unwrap_err();
+    assert!(is_archive_error(&err), "{err}");
+    std::fs::write(&path, original).unwrap();
+}
