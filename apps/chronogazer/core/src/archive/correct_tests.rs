@@ -420,6 +420,149 @@ async fn a_corrupted_archived_raw_file_fails_the_pass_without_a_correction() {
     assert!(correction_names(data.path()).is_empty());
 }
 
+/// 消えた元 `gone` の g1 の生の値の Parquet のパス。
+fn gone_raw_path(data: &Path, gone: &Manifest) -> std::path::PathBuf {
+    let entry = gone
+        .files
+        .iter()
+        .find(|f| f.kind == ArtifactKind::Raw && f.group_key == "g1")
+        .expect("g1 の生の値");
+    month_dir(data).join(&entry.path)
+}
+
+/// 補正を作らず見送りにもせず、2 段目の成果物が欠けた旨の失敗が 1 件だけあること。
+fn assert_failed_as_broken(data: &Path, report: &PassReport) {
+    assert!(report.corrections.is_empty(), "{report:?}");
+    assert!(report.corrections_skipped.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let (label, reason) = &report.failed[0];
+    assert!(label.contains(FILE_1), "{label}");
+    assert!(reason.contains("欠けたか大きさが違う"), "{reason}");
+    assert!(correction_names(data).is_empty());
+}
+
+/// 消えた元の生の値の Parquet が無くなっても、その元を組から落とさず、補正を作らずに巡回の
+/// 失敗にする（落とすと作り直した元だけになり、失敗に気づかず終わる）。
+#[tokio::test]
+async fn a_missing_archived_raw_file_fails_the_pass_without_a_correction() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    let gone = close_then_recreate(
+        data.path(),
+        &place,
+        &clock,
+        &stop,
+        &(0..10).collect::<Vec<_>>(),
+        &(5..15).collect::<Vec<_>>(),
+    )
+    .await;
+    std::fs::remove_file(gone_raw_path(data.path(), &gone)).unwrap();
+
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_failed_as_broken(data.path(), &report);
+}
+
+/// 消えた元の生の値の Parquet の大きさが印と違う（1 バイト足した）ときも同じく失敗にする。
+#[tokio::test]
+async fn a_resized_archived_raw_file_fails_the_pass_without_a_correction() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    let gone = close_then_recreate(
+        data.path(),
+        &place,
+        &clock,
+        &stop,
+        &(0..10).collect::<Vec<_>>(),
+        &(5..15).collect::<Vec<_>>(),
+    )
+    .await;
+    let path = gone_raw_path(data.path(), &gone);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(0);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_failed_as_broken(data.path(), &report);
+}
+
+/// 消えた元 A（Parquet が欠けた）・作り直した B・C で A−B・B−C が重なる。A を落とすと B・C だけの
+/// 組になって A を含めない補正を公開してしまうので、組に A を残して失敗にする。
+#[tokio::test]
+async fn a_broken_gone_source_is_kept_in_the_group_and_no_partial_correction_is_published() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    let gone = close_then_recreate(
+        data.path(),
+        &place,
+        &clock,
+        &stop,
+        &(0..10).collect::<Vec<_>>(),
+        &(5..15).collect::<Vec<_>>(),
+    )
+    .await;
+    // C（12〜19 秒、連番 2）は B とだけ重なる。
+    write_rows(
+        data.path(),
+        variant(1),
+        DAY1_MS + 2 * HOUR_MS,
+        &(12..20).collect::<Vec<_>>(),
+        200.0,
+    )
+    .await;
+    std::fs::remove_file(gone_raw_path(data.path(), &gone)).unwrap();
+
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_eq!(report.exported.len(), 2, "{report:?}");
+    assert_failed_as_broken(data.path(), &report);
+    let (label, _) = &report.failed[0];
+    assert!(label.contains(FILE_2), "{label}");
+}
+
+/// 消えた元の印の JSON が壊れて読める印が無いと範囲が分からないので、その印の名前を巡回の失敗に
+/// 載せる。ほかの組（作り直した元と C）の補正は作る。
+#[tokio::test]
+async fn an_unreadable_gone_marker_is_reported_and_other_groups_are_still_corrected() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    let gone = close_then_recreate(
+        data.path(),
+        &place,
+        &clock,
+        &stop,
+        &(0..10).collect::<Vec<_>>(),
+        &(20..30).collect::<Vec<_>>(),
+    )
+    .await;
+    write_rows(
+        data.path(),
+        variant(1),
+        DAY1_MS + 2 * HOUR_MS,
+        &(25..35).collect::<Vec<_>>(),
+        200.0,
+    )
+    .await;
+    let marker_name = gone.file_name();
+    std::fs::write(month_dir(data.path()).join(&marker_name), b"{ broken").unwrap();
+
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert!(!report.stopped, "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let (name, reason) = &report.failed[0];
+    assert_eq!(name, &marker_name);
+    assert!(reason.contains("範囲が分からず"), "{reason}");
+    assert_eq!(report.corrections.len(), 1, "{report:?}");
+    let marker = read_marker(data.path(), &report.corrections[0]);
+    assert_eq!(file_names(&marker), [FILE_1, FILE_2]);
+}
+
 /// 消えた元の行が予算を超える組は見送り、巡回は失敗にしない。
 #[tokio::test]
 async fn a_gone_source_over_the_value_budget_is_skipped_without_failing_the_pass() {
