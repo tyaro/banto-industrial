@@ -1,4 +1,4 @@
-//! 時刻の重なる組の補正の集計を、締める巡回から作る（#1306 段 3 ③b-1。設計書
+//! 時刻の重なる組の補正の集計を、締める巡回から作る（#1306 段 3 ③b-1・③b-2。設計書
 //! `docs/chronogazer/historian-archive-design.md` の §7「時刻の重なり」・§12 の 3）。
 //!
 //! 部品（組の決め方・突き合わせ・補正の集計の書き出し・補正の印と有効の判定・公開）は
@@ -11,7 +11,20 @@
 //!
 //! * その巡回で締め終わった tstore のファイル（今の版と一致する有効な元ごとの印があるもの。
 //!   [`ClosedSource`]）。範囲は印のグループの `ptime` の範囲（[`GroupSpan`]）。
-//! * tstore のファイルが無くなって印だけがある元（有効な印の `groups` の範囲だけ使う）。探すのは、
+//! * tstore のファイルが無くなって印だけがある元（有効な印の `groups` の範囲だけ使う）。有効な印が
+//!   無い元は落とさない（落とすと、その元を含めない組で補正を公開しうる）:
+//!   * **最新の範囲が確かめられない**元（その元の一番大きい世代の印を読めない。読めない印しか
+//!     無い元も、古い世代の印は読めるが最新の世代を読めない元も）は、読めない最新の世代で範囲が
+//!     伸びたりグループが増えたりしうるので、古い印の範囲は使わず、名前の日付 D から**見積もりの
+//!     範囲** `[D の UTC の 0 時 − 38 時間, D の UTC の 0 時 + 62 時間)`（[`ESTIMATE_BEFORE_MS`]・
+//!     [`ESTIMATE_AFTER_MS`]。tstore の読む側が許す 24 時間・48 時間に時差の最大 14 時間を足す）を
+//!     作る。グループは分からないので**どの鍵の組にも**掛かるものとして扱い（「組ごとの扱い」の
+//!     0. の a）、巡回ごとに 1 回その印の名前を失敗（`PassReport::failed`）に載せる。
+//!   * 最新の世代の印は読めたが成果物が欠けた・大きさが違う元は「元はあるが読めない」として
+//!     組を決め（範囲は最新の世代の印の `groups`。読めたので信頼できる）、その元を含む組は失敗に
+//!     する（「組ごとの扱い」の 0. の b）。
+//!
+//!   探すのは、
 //!   締め終わった元のグループの範囲の前後 [`ARCHIVED_MARGIN_MS`] に掛かる年月のフォルダだけ
 //!   （tstore は書き先の日付を書く時の時計で選び、読む側は日の 0 時 − 24 時間〜+48 時間の `ptime`
 //!   を許す〔`banto-tstore` の `findable.rs`〕ので、重なりうる元の日付はその範囲に入る。時差の分の
@@ -25,22 +38,45 @@
 //!
 //! 締め終わった tstore の元を 1 つ以上含む組（`plan_corrections`）だけを扱う:
 //!
+//! 0. 補正の印を読む前に:
+//!    * a. 組の元のそのグループの範囲の和（閉区間 `[最小, 最大]`）が、最新の範囲が確かめられない
+//!      消えた元の見積もりの範囲（半開区間 `[始め, 終わり)`）のどれかと交われば（`最小 < 終わり`
+//!      かつ `始め ≦ 最大`）、補正を作らず見送る（`PassReport::corrections_skipped`。その元を
+//!      含めない補正を公開しうるため。失敗の一覧にはその元の名前を巡回ごとに 1 回だけ載せ、組ごと
+//!      には重ねない）。1. より前に見るのは、最新の範囲が分からない以上、既存の補正の印が有効か
+//!      （その元を記録すべきか）も確かめられないため。そのため、その元の印が読めるようになるまで
+//!      毎巡回見送りが出る。交わらない組は今までどおり。
+//!    * b. 組に「元はあるが読めない」消えた元があれば、補正を作らず巡回の失敗（7.）にする（2 段目の
+//!      成果物が印と合わない旨。ほかの組は続け、1 時間後にやり直す）。1. より前に見るのは、その元を
+//!      記録した古い補正の印が有効に見えても、置き場の不変条件が崩れているので知らせるため。
 //! 1. 組の元のフォルダの補正の印を読む。名前の元（組の中で一番後から書かれた元）のフォルダに、
 //!    一覧がそろい、`correction_validity` で有効で、組の元をちょうど全部記録している印があれば
 //!    何もしない（年月のフォルダの確定だけやり直す。①a と同じ）。
-//! 2. 組に tstore の無い元が入っていれば、今回は作らない（生の値の Parquet から読む口は ③b-2）。
-//!    tstore の消えた確定した元と範囲が重なる新しい元があるのは「確定した日への書き込み」
-//!    （時計の異常のしるし）なので、それと分かる文言でログに出す（出来事 §10 はまだ無いので
-//!    ログだけ）。失敗にはしない。
-//! 3. 版の数を持たない古い元（印の版が中身のハッシュ）を含む組も作らない（スナップショットの
-//!    中身のハッシュを読み直して確かめる口が要るため。ログだけ）。
-//! 4. 作るとき: 組の元を 1 つずつ開き直して `begin_snapshot` し、スナップショットの版が元ごとの
-//!    印の版と同じかを確かめ（違えば今回は作らない。次の巡回で締め直してから）、補正の 1 時間の
-//!    桶（`CorrectionPlan::covered` に `HOUR_MS`）に入る行だけを読む（`after_ptime` を桶の
-//!    始まりの直前から始め、桶の終わりを越えたら止める。桶の外の行は持たない）。補正の印の元の
-//!    版はスナップショットの版。`write_correction`（`spawn_blocking`）→ `publish_correction` →
-//!    年月のフォルダの確定。世代は名前の元のフォルダの印（読めない印の名前も）から
-//!    `next_correction_generation`。
+//! 2. 組に tstore の無い元（印だけの元）と tstore のある元が両方あるのは「確定した日への
+//!    書き込み」（時計の異常のしるし。tstore の消えた確定した元と範囲が重なる新しい元がある）
+//!    なので、1. で何もしなかったときは、補正を作った・作らなかったにかかわらず、それと分かる
+//!    文言でログに出す（出来事 §10 はまだ無いのでログだけ。1. の有効な印があるときは毎巡回は
+//!    出さない）。組はそのまま作る（4.）。
+//! 3. 版の数を持たない古い元（印の版が中身のハッシュ）を含む組は、tstore の有無にかかわらず
+//!    作らない（スナップショットの中身のハッシュを読み直して確かめる口が要るため。ログだけ。
+//!    オーナー決定 2026-12-07）。
+//! 4. 作るとき: 組の元を 1 つずつ読む。
+//!    * tstore のある元: 開き直して `begin_snapshot` し、スナップショットの版が元ごとの印の版と
+//!      同じかを確かめ（違えば今回は作らない。次の巡回で締め直してから）、補正の 1 時間の桶
+//!      （`CorrectionPlan::covered` に `HOUR_MS`）に入る行だけを読む（`after_ptime` を桶の
+//!      始まりの直前から始め、桶の終わりを越えたら止める。桶の外の行は持たない）。補正の印の
+//!      元の版はスナップショットの版。
+//!    * tstore の無い元: 元ごとの有効な印の `files` から、そのグループの生の値の項目を 1 つ探し、
+//!      印のフォルダで `read_raw_rows`（`spawn_blocking`）で同じ桶の行を読む（大きさ・SHA-256・
+//!      メタデータを確かめてから読む）。補正の印の元の版は印の版、範囲は印のグループの範囲。
+//!      項目が無い・読めない（大きさ・ハッシュ・メタデータの不一致・I/O）ときは巡回の失敗（7.）。
+//!      2 段目の成果物が印と合わないのは置き場の不変条件が崩れたしるしで、「作らないのが正しい
+//!      結果」（5.）とは違うので、見送りにせず失敗の一覧に出して気づけるようにする（一時の I/O は
+//!      やり直しで直る。大きさ・ハッシュの不一致は直らないので、壊れたか差し替わったと分かる
+//!      文言にする）。
+//!
+//!    `write_correction`（`spawn_blocking`）→ `publish_correction` → 年月のフォルダの確定。世代は
+//!    名前の元のフォルダの印（読めない印の名前も）から `next_correction_generation`。
 //! 5. 周期・型・単位の混ざる組（`MixedPeriod`・`MixedDataType`・`MixedUnit`）は作らないのが
 //!    正しい結果（読む側が生の値から集計し直す）なので、ログに組の元と理由を 1 行出し、失敗に
 //!    しない。巡回ごとに 1 組 1 行（組は巡回で 1 度だけ扱う）。
@@ -51,7 +87,8 @@
 //!
 //! # 止め方
 //!
-//! 組の間・行の塊の読み込みの間・公開の直前で止める合図を見て、公開の前なら一時のファイルを
+//! 組の間・行の塊の読み込みの間・2 段目の生の値の読み込み（ハッシュの照合を含む）の途中・公開の直前で
+//! 止める合図を見て、公開の前なら一時のファイルを
 //! 消して抜ける。**公開を始めたら最後まで終える**（①a と同じ）。
 //!
 //! # メモリ
@@ -62,7 +99,9 @@
 //! 「読んだ行数 × そのグループの列の数」の合計（値の数）に [`CORRECTION_VALUE_BUDGET`] の予算を
 //! 設け、行の塊ごとに数えて超えたらその組の読み込みを打ち切り、補正を書かず公開もせずに
 //! `Skipped` として次の組へ進む（巡回の失敗にしない。読む側は生の値から集計し直す）。
-//! 読み終えた後、書く前にも、突き合わせの後の大きさ（異なる時刻の数 × `tag_key` で合わせた
+//! 予算は tstore のある元と tstore の無い元で共有する: tstore の無い元は残りの予算を
+//! `read_raw_rows` に渡し（Arrow のバッチごとに数え、超えたら `RawRead::OverBudget`）、返った
+//! 「行数 × 列の数」を残りから引く。読み終えた後、書く前にも、突き合わせの後の大きさ（異なる時刻の数 × `tag_key` で合わせた
 //! 列の数）を同じ予算で確かめ、超えたら同じく `Skipped` にする。
 //! ストリーミングで書く形は後の段。
 //!
@@ -78,9 +117,10 @@ use banto_tarchive::{
     correction_validity, next_correction_generation, plan_corrections, publish_correction,
     read_correction, valid_manifest, write_correction, ArchiveDir, CheckError, CheckedCorrection,
     CheckedManifest, CorrectionError, CorrectionInput, CorrectionManifest, CorrectionPlan,
-    CurrentVersion, DirProbe, GroupSpan, KnownSource, Manifest, RawGroup, RawRow, SourceRef,
-    SourceSpans, SourceVersion, TstoreFile, HOUR_MS,
+    CurrentVersion, DirProbe, FilesState, GroupSpan, Incomplete, KnownSource, Manifest, RawGroup,
+    RawRow, SourceRef, SourceSpans, SourceVersion, TstoreFile, HOUR_MS,
 };
+use banto_tarchive::{read_raw_rows, ArtifactEntry, ArtifactKind, RawRead, RawReadError};
 use banto_tstore::{Clock, DataPlace, LocalDate, TsReader, TsSnapshot};
 use tokio::sync::watch;
 
@@ -129,6 +169,118 @@ struct Known<'a> {
     manifest: &'a Manifest,
     /// tstore のファイルが残っていれば `Some`。
     closed: Option<&'a ClosedSource>,
+    /// 印だけの元で、使える（一覧のそろった有効な）印が無ければその理由（[`GoneSource::broken`]）。
+    broken: Option<&'a str>,
+}
+
+/// tstore が消えて印だけがある元（モジュール冒頭の「元の一覧」）。
+struct GoneSource {
+    /// 有効な印。有効な印が無ければ、読めた最新の世代の印（範囲だけに使う）。
+    manifest: Manifest,
+    /// 有効な印が無い（最新の世代の印は読めたが、成果物が欠けた・大きさが違う）ときの理由。
+    /// 最新の世代の印を読めない元はここでなく [`UnknownSource`]。この元を含む組は補正を公開せず
+    /// 巡回の失敗にする（[`correct_group`]）。
+    broken: Option<String>,
+}
+
+/// [`archived_sources`] の結果。
+#[derive(Default)]
+struct ArchivedSources {
+    gone: Vec<GoneSource>,
+    /// 最新の範囲が確かめられない消えた元（モジュール冒頭の「元の一覧」）。
+    unknown: Vec<UnknownSource>,
+}
+
+/// 見積もりの範囲の、名前の日付の UTC の 0 時から前への幅。tstore の読む側が許す 24 時間
+/// （`banto-tstore` の `findable.rs`: 日の 0 時 − 24 時間 ≦ `ptime` < 日の 0 時 + 48 時間）に、
+/// 時差の最大 14 時間を足す（tstore は書き先の日付をローカルの時計で選ぶので、念のため時差の分も
+/// 広げる。広げすぎは見送りが増えるだけで、狭すぎると重なる組の補正を公開しうる）。
+pub const ESTIMATE_BEFORE_MS: i64 = (24 + 14) * HOUR_MS;
+
+/// 見積もりの範囲の、名前の日付の UTC の 0 時から後ろへの幅（[`ESTIMATE_BEFORE_MS`] と同じ理由で、
+/// 読む側の 48 時間に時差の最大 14 時間を足す）。
+pub const ESTIMATE_AFTER_MS: i64 = (48 + 14) * HOUR_MS;
+
+/// 最新の範囲が確かめられない（その元の一番大きい世代の印を読めない）消えた元。グループも
+/// 範囲も分からないので、名前の日付から見積もった範囲 `[start_ms, end_ms)`（[`estimated_span`]）に
+/// 掛かる**どの鍵の組にも**掛かるものとして扱う（モジュール冒頭の「組ごとの扱い」の 0.）。
+struct UnknownSource {
+    /// 読めない最新の世代の印のファイル名。
+    name: String,
+    /// 巡回の失敗に載せる理由。
+    reason: String,
+    start_ms: i64,
+    end_ms: i64,
+}
+
+impl UnknownSource {
+    fn new(name: &ManifestName, why: &str) -> Self {
+        let file_name = format!(
+            "{}.{}.g{:04}{}",
+            name.stem,
+            name.file_id.as_deref().unwrap_or(naming::NO_ID),
+            name.generation,
+            naming::MANIFEST_SUFFIX
+        );
+        let (start_ms, end_ms) = estimated_span(&name.stem);
+        let reason = format!(
+            "2 段目の印を読めません: tstore の消えた元 {} の最新の印 {file_name} を読めません（{why}）。最新の範囲が分からないので、見積もりの範囲（{}）に掛かる組の補正を公開しません",
+            name.stem,
+            describe_span(start_ms, end_ms)
+        );
+        Self {
+            name: file_name,
+            reason,
+            start_ms,
+            end_ms,
+        }
+    }
+
+    /// 組の範囲（閉区間 `[min, max]`）と見積もりの範囲（半開区間 `[start, end)`）が交わるか。
+    fn overlaps(&self, (min, max): (i64, i64)) -> bool {
+        min < self.end_ms && self.start_ms <= max
+    }
+}
+
+/// 元の名前（`stem` = `YYYYMMDD-NNN`）の日付 D から見積もった `ptime` の範囲（半開区間）:
+/// `[D の UTC の 0 時 − ESTIMATE_BEFORE_MS, D の UTC の 0 時 + ESTIMATE_AFTER_MS)`。名前の日付を
+/// 読めなければ全部の時刻（`[i64::MIN, i64::MAX)`）。
+fn estimated_span(stem: &str) -> (i64, i64) {
+    let Some((date, _)) =
+        banto_tarchive::source::parse_source_file_name(&format!("{stem}.sqlite3"))
+    else {
+        return (i64::MIN, i64::MAX);
+    };
+    let midnight = LocalDate::new(
+        i32::from(date.year),
+        u32::from(date.month),
+        u32::from(date.day),
+    )
+    .to_days_since_epoch()
+    .saturating_mul(86_400_000);
+    (
+        midnight.saturating_sub(ESTIMATE_BEFORE_MS),
+        midnight.saturating_add(ESTIMATE_AFTER_MS),
+    )
+}
+
+/// 見積もりの範囲の説明（ログ・理由）。
+fn describe_span(start_ms: i64, end_ms: i64) -> String {
+    if (start_ms, end_ms) == (i64::MIN, i64::MAX) {
+        "名前の日付を読めないので全部の時刻".to_string()
+    } else {
+        format!("ptime が {start_ms} 以上 {end_ms} 未満〔UTC の epoch ms〕")
+    }
+}
+
+/// 組の元のそのグループの範囲の和（閉区間 `[最小, 最大]`）。
+fn plan_span(plan: &CorrectionPlan<'_>, members: &[Known<'_>]) -> Option<(i64, i64)> {
+    members
+        .iter()
+        .flat_map(|k| &k.manifest.groups)
+        .filter(|g| g.key == plan.group_key)
+        .map(|g| (g.ptime_min_ms, g.ptime_max_ms))
+        .reduce(|(lo, hi), (min, max)| (lo.min(min), hi.max(max)))
 }
 
 impl<'a> Known<'a> {
@@ -248,15 +400,25 @@ pub(super) async fn correction_pass(
             }
         }
     };
+    // 最新の範囲が確かめられない消えた元は、巡回ごとに 1 回だけ失敗に載せる（見積もりの範囲に
+    // 掛かる組は下で見送り、組ごとには重ねて載せない。ほかの組は続ける）。
+    for unknown in &archived.unknown {
+        eprintln!("banto: {}", unknown.reason);
+        report
+            .failed
+            .push((unknown.name.clone(), unknown.reason.clone()));
+    }
     let known: Vec<Known<'_>> = closed
         .iter()
         .map(|c| Known {
             manifest: &c.manifest,
             closed: Some(c),
+            broken: None,
         })
-        .chain(archived.iter().map(|manifest| Known {
-            manifest,
+        .chain(archived.gone.iter().map(|gone| Known {
+            manifest: &gone.manifest,
             closed: None,
+            broken: gone.broken.as_deref(),
         }))
         .collect();
     let spans: Vec<SourceSpans<'_>> = known
@@ -281,18 +443,52 @@ pub(super) async fn correction_pass(
             return;
         }
         let label = describe(&plan);
-        match correct_group(
-            place,
-            data_root,
-            clock,
-            &plan,
-            &members,
-            &known,
-            stop,
-            value_budget,
-        )
-        .await
-        {
+        let late_write = late_write_note(&members);
+        // 0. の a. 最新の範囲が確かめられない消えた元の見積もりの範囲に掛かる組は見送る（モジュール
+        //    冒頭。有効な補正の印の判定〔1.〕より前）。
+        let unsure: Vec<&UnknownSource> = match plan_span(&plan, &members) {
+            Some(span) => archived
+                .unknown
+                .iter()
+                .filter(|u| u.overlaps(span))
+                .collect(),
+            None => archived.unknown.iter().collect(),
+        };
+        let outcome = if unsure.is_empty() {
+            correct_group(
+                place,
+                data_root,
+                clock,
+                &plan,
+                &members,
+                &known,
+                stop,
+                value_budget,
+            )
+            .await
+        } else {
+            let names: Vec<String> = unsure
+                .iter()
+                .map(|u| {
+                    format!(
+                        "{} の見積もりの範囲（{}）",
+                        u.name,
+                        describe_span(u.start_ms, u.end_ms)
+                    )
+                })
+                .collect();
+            Ok(GroupOutcome::Skipped(format!(
+                "最新の印を読めない tstore の消えた元 {} と重なりうるので、補正を公開しません",
+                names.join("・")
+            )))
+        };
+        // 2. 印だけの元と tstore のある元の組は確定した日への書き込み（有効な印があれば出さない）。
+        if let Some(note) = &late_write {
+            if !matches!(outcome, Ok(GroupOutcome::UpToDate)) {
+                eprintln!("banto: 確定した日への書き込みがありました（時計の異常のしるし）。{label}: {note}");
+            }
+        }
+        match outcome {
             Ok(GroupOutcome::UpToDate) => report.corrections_up_to_date += 1,
             Ok(GroupOutcome::Written { file_name, rewrite }) => {
                 match &rewrite {
@@ -327,6 +523,26 @@ pub(super) async fn correction_pass(
     }
 }
 
+/// 組に tstore の無い元と tstore のある元が両方あれば、確定した日への書き込みの説明
+/// （モジュール冒頭の「組ごとの扱い」の 2.）。
+fn late_write_note(members: &[Known<'_>]) -> Option<String> {
+    let labels = |gone: bool| -> Vec<String> {
+        members
+            .iter()
+            .filter(|k| k.closed.is_none() == gone)
+            .map(|k| source_label(k.source()))
+            .collect()
+    };
+    let (gone, newer) = (labels(true), labels(false));
+    (!gone.is_empty() && !newer.is_empty()).then(|| {
+        format!(
+            "tstore の消えた確定した元 [{}] と時刻の重なる新しい元 [{}] があります",
+            gone.join("・"),
+            newer.join("・"),
+        )
+    })
+}
+
 /// 年と月（比べるための組）。
 type YearMonth = (i32, u32);
 
@@ -348,14 +564,14 @@ fn month_windows(closed: &[ClosedSource]) -> Vec<(YearMonth, YearMonth)> {
         .collect()
 }
 
-/// tstore が消えて印だけがある元の有効な印（モジュール冒頭の「元の一覧」）。`present` は締め
+/// tstore が消えて印だけがある元（モジュール冒頭の「元の一覧」）。`present` は締め
 /// 終わった元、`listed` は一覧にある全部の tstore のファイル名。
 fn archived_sources(
     data_root: &dyn ArchiveDir,
     windows: &[(YearMonth, YearMonth)],
     present: &[SourceRef],
     listed: &[String],
-) -> Result<Vec<Manifest>, String> {
+) -> Result<ArchivedSources, String> {
     let open_error = |dir: &dyn ArchiveDir, name: &str, err: std::io::Error| {
         format!(
             "{} を開けません: {err}",
@@ -369,7 +585,7 @@ fn archived_sources(
         .open_dir(ARCHIVE_DIR)
         .map_err(|err| open_error(data_root, ARCHIVE_DIR, err))?
     else {
-        return Ok(Vec::new());
+        return Ok(ArchivedSources::default());
     };
     let digits = |name: &str, len: usize| {
         (name.len() == len && name.bytes().all(|b| b.is_ascii_digit()))
@@ -377,7 +593,7 @@ fn archived_sources(
             .flatten()
     };
     let in_window = |ym: YearMonth| windows.iter().any(|&(lo, hi)| lo <= ym && ym <= hi);
-    let mut found = Vec::new();
+    let mut found = ArchivedSources::default();
     for year_name in archive
         .list_names()
         .map_err(|err| list_error(&*archive, err))?
@@ -412,19 +628,48 @@ fn archived_sources(
                 continue;
             };
             let (checked, unreadable) = read_markers_where(&*month_dir, &|_| true)?;
-            found.extend(gone_sources(&checked, &unreadable, present, listed));
+            gone_sources(&checked, &unreadable, present, listed, &mut found);
         }
     }
     Ok(found)
 }
 
-/// 1 つのフォルダの印のうち、tstore が消えた元の有効な印（[`archived_sources`]）。
+/// tstore のファイル（名前の日付・連番 `stem`、id `file_id`）が消えたか。一覧に同じ名前のファイルが
+/// あるときは、開いて id が違うと分かったとき（同じ名前で作り直された）だけ消えたとみなす。
+fn tstore_gone(
+    stem: &str,
+    file_id: Option<&str>,
+    present: &[SourceRef],
+    listed: &[String],
+) -> bool {
+    let listed_stem = |name: &str| name.rsplit_once('.').map_or(name, |(stem, _)| stem) == stem;
+    if !listed.iter().any(|name| listed_stem(name)) {
+        return true;
+    }
+    let mut same_name = present.iter().filter(|p| p.stem() == stem).peekable();
+    same_name.peek().is_some() && same_name.all(|p| p.file_id() != file_id)
+}
+
+/// 1 つのフォルダの印のうち、tstore が消えた元を `found` に足す（[`archived_sources`]）。
+///
+/// * 有効な印（`valid_manifest`）があればそれ。
+/// * **最新の範囲が確かめられない**元（その元の一番大きい世代の印が読めない。読めない印しか
+///   無い元も、古い世代の印は読めるが最新の世代を読めない元も）は `unknown` に足し、名前の
+///   日付から見積もった範囲（[`estimated_span`]）を付ける。古い世代の `groups` は使わない: 読めない
+///   最新の世代で範囲が伸びたりグループが増えたりしていると、古い範囲だけでは重なる組を
+///   見落とし、その元を含めない補正を公開しうるため。
+/// * 最新の世代の印は読めたが有効でない（成果物が欠けた・大きさが違う）元も落とさず、`broken` に
+///   理由を付けて足す。範囲は最新の世代の印の `groups`（読めたので信頼できる）。落とすと、その
+///   元と重なっていた組がその元を含めずに決まり（失敗に気づかず終わるか、その元を含めない補正を
+///   公開しうる）、2 段目の成果物の読み込み（[`read_archived_rows`]）の大きさ・ハッシュの確かめにも
+///   届かない。
 fn gone_sources(
     checked: &[CheckedManifest],
     unreadable: &[ManifestName],
     present: &[SourceRef],
     listed: &[String],
-) -> Vec<Manifest> {
+    found: &mut ArchivedSources,
+) {
     let mut sources: Vec<&SourceRef> = Vec::new();
     for c in checked {
         let source = &c.manifest().source;
@@ -432,23 +677,89 @@ fn gone_sources(
             sources.push(source);
         }
     }
-    sources
-        .into_iter()
-        .filter(|source| {
-            if !listed.iter().any(|name| name == source.file_name()) {
-                return true;
+    for source in sources {
+        if !tstore_gone(source.stem(), source.file_id(), present, listed) {
+            continue;
+        }
+        if let Some(valid) = valid_manifest(source, None, checked, unreadable) {
+            found.gone.push(GoneSource {
+                manifest: valid.manifest().clone(),
+                broken: None,
+            });
+            continue;
+        }
+        let newest = checked
+            .iter()
+            .filter(|c| c.manifest().source.same_source(source))
+            .max_by_key(|c| c.manifest().generation)
+            .expect("読めた印のある元");
+        let manifest = newest.manifest();
+        let newest_unreadable = unreadable
+            .iter()
+            .filter(|name| name.names(source))
+            .max_by_key(|name| name.generation);
+        if let Some(name) = newest_unreadable.filter(|name| name.generation >= manifest.generation)
+        {
+            // 最新の世代の印を読めない（`valid_manifest` が使わないのと同じ見方）。
+            found.unknown.push(UnknownSource::new(
+                name,
+                &format!(
+                    "古い世代の印 {} は読めますが、最新の世代の印を読めません",
+                    manifest.file_name()
+                ),
+            ));
+            continue;
+        }
+        let label = source_label(source);
+        let reason = match newest.files() {
+            FilesState::Incomplete(incomplete) => {
+                let detail = match incomplete {
+                    Incomplete::Missing { path } => format!("{path} がありません"),
+                    Incomplete::SizeMismatch {
+                        path,
+                        expected,
+                        actual,
+                    } => format!("{path} の大きさが {actual} バイト（印は {expected} バイト）"),
+                    Incomplete::HashMismatch { path } => format!("{path} のハッシュが違います"),
+                };
+                format!(
+                    "2 段目の成果物が印と合いません（欠けたか大きさが違う）: tstore の消えた元 {label} の印 {} の {detail}",
+                    manifest.file_name()
+                )
             }
-            // 同じ名前のファイルが一覧にある: 開いて id が違うと分かったときだけ消えた元。
-            let mut same_name = present
-                .iter()
-                .filter(|p| p.file_name() == source.file_name())
-                .peekable();
-            same_name.peek().is_some() && same_name.all(|p| !p.same_source(source))
-        })
-        .filter_map(|source| {
-            valid_manifest(source, None, checked, unreadable).map(|c| c.manifest().clone())
-        })
-        .collect()
+            // 最新の世代がそろって読め、それより新しい読めない印も無ければ `valid_manifest` が
+            // 返すので、ここには来ない見込み。来たら落とさず失敗にする。
+            FilesState::Complete => format!(
+                "2 段目の印を確かめられません: tstore の消えた元 {label} の印 {} から有効な印を決められません",
+                manifest.file_name()
+            ),
+        };
+        found.gone.push(GoneSource {
+            manifest: manifest.clone(),
+            broken: Some(reason),
+        });
+    }
+    // 読めない印しか無い元（同じ元に読めた印があれば上で足りる）。
+    let mut names_only: Vec<&ManifestName> = Vec::new();
+    for name in unreadable {
+        let has_checked = checked.iter().any(|c| name.names(&c.manifest().source));
+        if has_checked || !tstore_gone(&name.stem, name.file_id.as_deref(), present, listed) {
+            continue;
+        }
+        match names_only
+            .iter_mut()
+            .find(|n| n.stem == name.stem && n.file_id == name.file_id)
+        {
+            Some(newest) if newest.generation < name.generation => *newest = name,
+            Some(_) => {}
+            None => names_only.push(name),
+        }
+    }
+    for name in names_only {
+        found
+            .unknown
+            .push(UnknownSource::new(name, "読める印がありません"));
+    }
 }
 
 /// 1 つのフォルダの補正の印（読めた印は一覧を確かめたもの、読めない最終の名前の印は名前だけ）。
@@ -556,6 +867,12 @@ async fn correct_group(
     stop: &watch::Receiver<bool>,
     value_budget: usize,
 ) -> Result<GroupOutcome, String> {
+    // 0. の b. 組に 2 段目の成果物が印と合わない消えた元があれば、補正を公開せず失敗にする。有効な
+    //    補正の印の判定（1.）より前に見るのは、その元を記録した古い補正の印が有効に見えても、
+    //    置き場の不変条件（印の一覧の成果物がそろう）が崩れているので、毎巡回知らせるため。
+    if let Some(reason) = members.iter().find_map(|k| k.broken) {
+        return Err(reason.to_string());
+    }
     let key = plan.group_key;
     let name_source = plan.name_source();
     let markers = {
@@ -593,26 +910,8 @@ async fn correct_group(
         return Ok(GroupOutcome::UpToDate);
     }
 
-    // 2. tstore の無い元を含む組は ③b-2 まで作らない。
-    let gone: Vec<String> = members
-        .iter()
-        .filter(|k| k.closed.is_none())
-        .map(|k| source_label(k.source()))
-        .collect();
-    if !gone.is_empty() {
-        let newer: Vec<String> = members
-            .iter()
-            .filter(|k| k.closed.is_some())
-            .map(|k| source_label(k.source()))
-            .collect();
-        return Ok(GroupOutcome::Skipped(format!(
-            "確定した日への書き込みがありました（時計の異常のしるし）: tstore の消えた確定した元 [{}] と時刻の重なる新しい元 [{}] があります。補正の集計は 2 段目の生の値の読み込み（③b-2）まで作りません（読む側は生の値から集計し直します）",
-            gone.join("・"),
-            newer.join("・"),
-        )));
-    }
-
-    // 3. 版の数を持たない古い元を含む組は作らない。
+    // 2. の確定した日への書き込みのログは呼ぶ側（`correction_pass`）。
+    // 3. 版の数を持たない古い元を含む組は（tstore の有無にかかわらず）作らない。
     if let Some(old) = members
         .iter()
         .find(|k| !matches!(k.manifest.source_version, SourceVersion::DataVersion(_)))
@@ -637,15 +936,31 @@ async fn correct_group(
         Vec::with_capacity(members.len());
     let mut values_left = value_budget;
     for member in members {
-        let closed = member.closed.expect("tstore の無い元は上で除いた");
-        let span = closed
+        let span = member
             .manifest
             .group(key)
             .expect("組の元はそのグループの範囲を持つ")
             .clone();
-        match read_member(place, closed, key, &hours, stop, &mut values_left).await? {
+        let read = match member.closed {
+            Some(closed) => read_member(place, closed, key, &hours, stop, &mut values_left).await?,
+            None => {
+                if stop_requested(stop) {
+                    return Ok(GroupOutcome::Stopped);
+                }
+                read_archived(
+                    data_root,
+                    member.manifest,
+                    key,
+                    &hours,
+                    stop,
+                    &mut values_left,
+                )
+                .await?
+            }
+        };
+        match read {
             Read::Rows(group, version, rows) => {
-                inputs.push((closed.manifest.source.clone(), version, group, span, rows));
+                inputs.push((member.manifest.source.clone(), version, group, span, rows));
             }
             Read::Changed(reason) => return Ok(GroupOutcome::Skipped(reason)),
             Read::Stopped => return Ok(GroupOutcome::Stopped),
@@ -813,6 +1128,75 @@ async fn read_open_member(
     finished.map_err(|err| err.to_string())?;
     let version = version.expect("上で確かめた");
     Ok(Read::Rows(group, version, rows))
+}
+
+/// tstore の無い元（印だけの元）の `key` のグループの `hours` の行を、印の生の値の Parquet から
+/// 読む（モジュール冒頭の「組ごとの扱い」の 4.）。版は印の版。項目が無い・読めないときは `Err`。
+async fn read_archived(
+    data_root: &Arc<dyn ArchiveDir>,
+    manifest: &Manifest,
+    key: &str,
+    hours: &[(i64, i64)],
+    stop: &watch::Receiver<bool>,
+    values_left: &mut usize,
+) -> Result<Read, String> {
+    let source = &manifest.source;
+    let Some(entry) = manifest
+        .files
+        .iter()
+        .find(|f| f.kind == ArtifactKind::Raw && f.group_key == key)
+    else {
+        return Err(format!(
+            "2 段目の成果物が印と合いません（印に生の値の項目が無い）: tstore の消えた元 {} の印にグループ {key} の生の値の項目がありません",
+            source_label(source)
+        ));
+    };
+    let read = {
+        let data_root = Arc::clone(data_root);
+        let (source, entry, hours) = (source.clone(), entry.clone(), hours.to_vec());
+        let budget = *values_left;
+        let stop = stop.clone();
+        blocking(move || read_archived_rows(&*data_root, &source, &entry, &hours, budget, &stop))
+            .await??
+    };
+    match read {
+        RawRead::Rows { group, rows } => {
+            let cost = rows.len().saturating_mul(group.columns.len().max(1));
+            *values_left = values_left.saturating_sub(cost);
+            Ok(Read::Rows(group, manifest.source_version.clone(), rows))
+        }
+        RawRead::OverBudget => Ok(Read::OverBudget),
+        RawRead::Stopped => Ok(Read::Stopped),
+    }
+}
+
+/// 印のフォルダを開いて [`read_raw_rows`] で読む（誤りは理由の分かる文言に）。
+fn read_archived_rows(
+    data_root: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    hours: &[(i64, i64)],
+    budget: usize,
+    stop: &watch::Receiver<bool>,
+) -> Result<RawRead, String> {
+    let label = source_label(source);
+    let Some(dir) = open_marker_dir(data_root, source)? else {
+        return Err(format!(
+            "tstore の消えた元 {label} の印のフォルダが見つかりません（生の値 {} を読めません）",
+            entry.path
+        ));
+    };
+    read_raw_rows(&*dir, source, entry, hours, budget, &|| stop_requested(stop)).map_err(|err| match err {
+        RawReadError::SizeMismatch { .. } | RawReadError::HashMismatch { .. } => format!(
+            "2 段目の成果物が印と合いません（壊れたか差し替わった）: tstore の消えた元 {label} の生の値: {err}"
+        ),
+        RawReadError::Io { .. } | RawReadError::InvalidRanges { .. } => {
+            format!("tstore の消えた元 {label} の生の値を読めません: {err}")
+        }
+        _ => format!(
+            "2 段目の成果物が印と合いません（中身が印の項目と食い違う）: tstore の消えた元 {label} の生の値: {err}"
+        ),
+    })
 }
 
 /// [`read_bucket_rows`] の結果。
