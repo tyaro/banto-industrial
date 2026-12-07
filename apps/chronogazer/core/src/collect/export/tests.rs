@@ -379,6 +379,8 @@ async fn no_data_is_ready_and_unknown_only_has_no_rows() {
 /// 締める巡回の時刻（BASE_MS の日の翌日 1 時）。
 const CLOSE_AT_MS: i64 = BASE_MS + 13 * 3_600_000;
 
+const DAY_MS: i64 = 86_400_000;
+
 /// 2 段目へ書き出した日の置き場。`svc` は置き場の種類に合わせて作る。
 struct Archived {
     pool: SqlitePool,
@@ -391,6 +393,11 @@ struct Archived {
 /// BASE_MS の日に 1 グループ（1s 周期）へ 5 行を書き、翌日に締めて 2 段目へ書き出す。
 /// `managed` が `Some` ならサービスの置き場（握ったフォルダ）。
 async fn archived(managed: Option<banto_safe_root::Mode>) -> Archived {
+    archived_days(managed, 1).await
+}
+
+/// `archived` を `days` 日分（BASE_MS の日から 1 日ずつ。各日 5 行）にしたもの。
+async fn archived_days(managed: Option<banto_safe_root::Mode>, days: i64) -> Archived {
     let dir = TempDir::new();
     let pool = init_db_memory().await.expect("init_db_memory");
     let conn = connection(&pool, "real", false).await;
@@ -419,28 +426,41 @@ async fn archived(managed: Option<banto_safe_root::Mode>) -> Archived {
         StoreConfig {
             groups: vec![group_config(grp, 1000, &[tag_id])],
         },
-        clock,
+        clock.clone(),
     )
     .await
     .expect("writer を開ける");
-    for k in 0..5_i64 {
-        writer
-            .append(&format!("grp:{grp}"), BASE_MS + k * 1000, &[Some(k as f64)])
-            .await
-            .unwrap();
+    for day in 0..days {
+        if day > 0 {
+            clock.advance_ms(DAY_MS);
+        }
+        for k in 0..5_i64 {
+            writer
+                .append(
+                    &format!("grp:{grp}"),
+                    BASE_MS + day * DAY_MS + k * 1000,
+                    &[Some(k as f64)],
+                )
+                .await
+                .unwrap();
+        }
     }
     writer.close().await.unwrap();
 
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let report = crate::archive::close_pass(
         &place,
-        &ManualClock::new(CLOSE_AT_MS, OFFSET_MS),
+        &ManualClock::new(CLOSE_AT_MS + (days - 1) * DAY_MS, OFFSET_MS),
         &[],
         &stop,
     )
     .await;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.exported.len(), 1, "締めた日が 2 段目へ出る");
+    assert_eq!(
+        report.exported.len() as i64,
+        days,
+        "締めた日が 2 段目へ出る"
+    );
 
     let drivers = crate::test_support::drivers();
     let svc = match &place {
@@ -478,6 +498,43 @@ impl Archived {
                 std::fs::remove_file(path).unwrap();
             }
         }
+    }
+
+    /// 2 段目の生の値の Parquet のファイル名（`archive/` 以下の全部）。
+    fn parquet_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "parquet") {
+                    names.push(p.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        names
+    }
+
+    /// 2 段目の生の値の Parquet のうち、名前に `needle` を含むものを消す（印は残る）。
+    fn delete_parquet_containing(&self, needle: &str) -> usize {
+        let mut count = 0;
+        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "parquet")
+                    && p.file_name().unwrap().to_string_lossy().contains(needle)
+                {
+                    std::fs::remove_file(p).unwrap();
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// 2 段目の生の値の成果物を、同じ大きさのまま壊す。
@@ -578,5 +635,65 @@ async fn an_unreadable_second_tier_is_a_422_not_empty_or_unavailable() {
         map_read_error(ExportReadError::Registry(sqlx::Error::RowNotFound)),
         Ok(Readout::Unavailable)
     ));
+    a.pool.close().await;
+}
+
+/// 印が残っているのに生の値の Parquet が欠け、SQLite も無い日は、重ならない古い行があっても
+/// 無くても、`raw`（完全な出力を約束する）では 422。要求の範囲に欠損日が掛からなければ読める。
+/// 元から記録の無い期間は `Ready` で 0 行（欠測ではない）。
+///
+/// 反証: `RawRange::gaps` を見ずに読み飛ばすと、正常日＋欠損日が 1 日目だけの CSV で成功して落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_refuses_a_missing_second_tier_day_even_when_nothing_overlaps() {
+    let a = archived_days(None, 2).await;
+    a.delete_sqlite();
+    let day1 = BASE_MS;
+    let day2 = BASE_MS + DAY_MS;
+    let ask = |from: i64, to: i64| {
+        validate_export_request(&[a.tag_id], from, to, "raw", None, None).unwrap()
+    };
+    let is_422 = |err: BantoError| match err {
+        BantoError::Validation { field_errors } => {
+            assert_eq!(field_errors.len(), 1);
+            assert_eq!(field_errors[0].field, "toMs");
+            assert_eq!(field_errors[0].message, ARCHIVE_UNREADABLE_MESSAGE);
+        }
+        other => panic!("Validation を期待したが {other:?}"),
+    };
+
+    // 2 日目の生の値の Parquet だけが欠ける（名前に日付が入る）。
+    let date2 = {
+        let names: Vec<String> = a.parquet_names();
+        assert!(names.len() >= 2, "{names:?}");
+        let mut sorted = names;
+        sorted.sort();
+        sorted.pop().unwrap()
+    };
+    assert_eq!(a.delete_parquet_containing(&date2), 1, "{date2}");
+
+    // 正常な 1 日目だけは読める。
+    let ok = ready(&a.svc, &ask(day1, day1 + 9_999)).await;
+    assert_eq!(ok.rows.len(), 5);
+    // 正常日＋欠損日 → 422。
+    is_422(
+        a.svc
+            .export(&ask(day1, day2 + 9_999))
+            .await
+            .expect_err("欠損日を含む範囲は断る"),
+    );
+    // 欠損日だけ → 422。
+    is_422(
+        a.svc
+            .export(&ask(day2, day2 + 9_999))
+            .await
+            .expect_err("欠損日だけでも断る"),
+    );
+    // 元から記録の無い期間 → Ready で 0 行。
+    let none = ready(
+        &a.svc,
+        &ask(BASE_MS + 10 * DAY_MS, BASE_MS + 10 * DAY_MS + 9_999),
+    )
+    .await;
+    assert!(none.rows.is_empty());
     a.pool.close().await;
 }

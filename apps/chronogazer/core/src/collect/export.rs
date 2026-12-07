@@ -327,6 +327,13 @@ enum ExportReadError {
     /// 2 段目（締めた日の Parquet）の元が読めない・欠けている・印と合わない
     /// （[`TsQueryError::Archive`]。パスや理由はログだけ。利用者には出力できないことを 422 で返す）。
     Archive(TsQueryError),
+    /// 誤りにはならなかったが、2 段目の印が示す範囲の元が読めなかった
+    /// （[`banto_tsquery::RawRange::gaps`]。完全な出力を約束する `raw` は断る。
+    /// 「そもそも記録が無い」期間は欠測ではない）。グループと欠測をログに残す。
+    ArchiveGap {
+        group_key: String,
+        gaps: Vec<banto_tsquery::RawGap>,
+    },
     /// 行数が上限を超えた（利用者が直せる誤りなので 422 にする）。
     TooManyRows,
 }
@@ -337,6 +344,13 @@ impl std::fmt::Display for ExportReadError {
             Self::Registry(err) => write!(f, "レジストリ: {err}"),
             Self::Store(err) => write!(f, "データファイル: {err}"),
             Self::Archive(err) => write!(f, "2 段目: {err}"),
+            Self::ArchiveGap { group_key, gaps } => {
+                write!(f, "2 段目: {group_key} の読めない元")?;
+                for gap in gaps {
+                    write!(f, " {}[{}, {})", gap.source, gap.start_ms, gap.end_ms)?;
+                }
+                Ok(())
+            }
             Self::TooManyRows => write!(f, "行数が上限を超えました"),
         }
     }
@@ -368,6 +382,10 @@ fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoE
         ExportReadError::TooManyRows => Err(too_many_rows_error()),
         ExportReadError::Archive(inner) => {
             eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {inner}");
+            Err(archive_unreadable_error())
+        }
+        err @ ExportReadError::ArchiveGap { .. } => {
+            eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {err}");
             Err(archive_unreadable_error())
         }
         err => {
@@ -446,6 +464,12 @@ async fn read_export(
                     }
                     Err(err) => return Err(ExportReadError::Store(err)),
                 };
+                if !range.gaps.is_empty() {
+                    return Err(ExportReadError::ArchiveGap {
+                        group_key,
+                        gaps: range.gaps,
+                    });
+                }
                 rows_read += range.rows.len();
                 if rows_read > max_rows {
                     return Err(ExportReadError::TooManyRows);

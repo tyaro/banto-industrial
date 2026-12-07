@@ -35,7 +35,10 @@
 //! `ptime` (it was written later), the row an earlier source gives for that
 //! `ptime` is not the right value, and the read is a
 //! [`TsQueryError::Archive`] error instead. Only such rows are an error; a
-//! range the gap cannot touch reads as usual.
+//! range the gap cannot touch reads as usual. A gap that hides nothing is not
+//! an error either, but it is returned in [`RawRange::gaps`] (owner's review of
+//! #1450, 2026-12-07) so a caller that promises complete output (the period
+//! CSV) can refuse it; "no record at all" leaves `gaps` empty.
 //!
 //! - A **Missing** source's span is its newest-generation readable marker's
 //!   `ptime` span of `group_key` (the group absent there = no rows, no
@@ -103,7 +106,7 @@ use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::file_name;
 use crate::raw::{read_file, DEFAULT_MAX_RAW_ROWS};
-use crate::types::{RawRange, RawRow};
+use crate::types::{RawGap, RawRange, RawRow};
 
 /// A readable marker and the `<YYYY>/<MM>` folder it was found in (its
 /// artifacts are read from the same folder).
@@ -324,6 +327,14 @@ async fn read_routed(
         rows: merged
             .into_iter()
             .map(|(ptime_ms, (_, values))| RawRow { ptime_ms, values })
+            .collect(),
+        gaps: gaps
+            .iter()
+            .map(|gap| RawGap {
+                start_ms: gap.start_ms,
+                end_ms: gap.end_ms,
+                source: gap.label.clone(),
+            })
             .collect(),
     })
 }

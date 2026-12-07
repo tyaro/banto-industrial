@@ -86,6 +86,7 @@ pub(crate) async fn read_range(
     Ok(RawRange {
         tag_keys: tag_keys.to_vec(),
         rows,
+        gaps: Vec::new(),
     })
 }
 
