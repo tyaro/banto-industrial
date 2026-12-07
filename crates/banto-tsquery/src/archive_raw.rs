@@ -28,6 +28,27 @@
 //! `banto_tarchive::read_raw_tags`, only the requested tags' columns) or
 //! **Missing** (contributes nothing: a gap).
 //!
+//! ## Gaps that would hide a newer value
+//!
+//! A gap must not let an older value pass for the newest one (#1449, owner's
+//! review 2026-12-07): if a source with nothing readable would have won a
+//! `ptime` (it was written later), the row an earlier source gives for that
+//! `ptime` is not the right value, and the read is a
+//! [`TsQueryError::Archive`] error instead. Only such rows are an error; a
+//! range the gap cannot touch reads as usual.
+//!
+//! - A **Missing** source's span is its newest-generation readable marker's
+//!   `ptime` span of `group_key` (the group absent there = no rows, no
+//!   effect). If its newest generation is an unreadable marker, the span is
+//!   unknown and is estimated from the name's date ([`estimated_span`], the
+//!   same span as ChronoGazer's correction pass). A row inside it from a
+//!   source written **before** it is an error; a later source's row wins over
+//!   it anyway.
+//! - A source with **only unreadable markers** (no tstore file and no readable
+//!   marker of the same name and id) is not in `route_sources`' list at all,
+//!   and its write order is unknown: a row of **any** source inside its
+//!   estimated span is an error.
+//!
 //! ## Overlapping sources
 //!
 //! Sources normally never overlap in time, but they can (clock changes, a
@@ -55,7 +76,8 @@
 //! the gap is wider than if the files were kept open: a file edited between
 //! the two is read from whichever tier the version at routing time selected
 //! (closed days are not normally written to - accepted). A file whose id
-//! changed in between (replaced) is an `IncompatibleFile` error.
+//! changed in between (replaced), or that is `Uninitialized` on its re-open
+//! although it was initialized when routing, is an `IncompatibleFile` error.
 //!
 //! ## Range ends
 //!
@@ -73,7 +95,7 @@ use std::sync::Arc;
 use banto_tarchive::naming::{self, ManifestName, ARCHIVE_DIR};
 use banto_tarchive::{
     read_manifest, read_raw_tags, route_sources, ArchiveDir, ArtifactKind, CheckError,
-    CheckedManifest, DirProbe, RawRead, SourceRef, Tier, TstoreFile,
+    CheckedManifest, DirProbe, RawRead, SourceRef, SourceRoute, Tier, TstoreFile,
 };
 use banto_tstore::{candidate_date_range, DataPlace, LocalDate, TsReader, TstoreError};
 
@@ -96,6 +118,8 @@ struct FoundManifest {
 struct FoundManifests {
     found: Vec<FoundManifest>,
     unreadable: Vec<ManifestName>,
+    /// The path of each `unreadable` marker (same order), for error messages.
+    unreadable_paths: Vec<PathBuf>,
 }
 
 pub(crate) async fn read_range(
@@ -200,8 +224,14 @@ async fn read_tstore_source(
     };
     let reader = match TsReader::open_in(place, &source.name).await {
         Ok(reader) => reader,
-        // Not expected (it was initialized when routing): no rows.
-        Err(TstoreError::Uninitialized(_)) => return Ok(Vec::new()),
+        // It was initialized when routing: replaced in between (as a changed
+        // id below), not "empty" - empty would let an earlier source's rows
+        // show through.
+        Err(TstoreError::Uninitialized(_)) => {
+            return Err(incompatible(
+                "ファイルが読み分けの後で差し替えられました".to_string(),
+            ))
+        }
         Err(err) => return Err(incompatible(err.to_string())),
     };
     let result = if reader.file_id() != source.file.source.file_id() {
@@ -236,8 +266,11 @@ async fn read_routed(
     let checked: Vec<CheckedManifest> = markers.found.iter().map(|f| f.checked.clone()).collect();
     let routes = route_sources(&tstore_files, &checked, &markers.unreadable);
 
-    let mut merged: BTreeMap<i64, Vec<Option<f64>>> = BTreeMap::new();
-    for route in routes {
+    let gaps = find_gaps(&routes, markers, group_key, from_ms, to_ms);
+
+    // Each row with the index (in `routes`) of the source it came from.
+    let mut merged: BTreeMap<i64, (usize, Vec<Option<f64>>)> = BTreeMap::new();
+    for (order, route) in routes.iter().enumerate() {
         let rows = match route.tier {
             Tier::Missing => continue,
             Tier::Tstore => {
@@ -274,7 +307,7 @@ async fn read_routed(
         };
         // Later sources come later: their whole row replaces an earlier one.
         for row in rows {
-            merged.insert(row.ptime_ms, row.values);
+            merged.insert(row.ptime_ms, (order, row.values));
         }
         if merged.len() > max_rows {
             return Err(TsQueryError::TooManyRows {
@@ -284,13 +317,190 @@ async fn read_routed(
         }
     }
 
+    check_gaps(&gaps, &merged)?;
+
     Ok(RawRange {
         tag_keys: tag_keys.to_vec(),
         rows: merged
             .into_iter()
-            .map(|(ptime_ms, values)| RawRow { ptime_ms, values })
+            .map(|(ptime_ms, (_, values))| RawRow { ptime_ms, values })
             .collect(),
     })
+}
+
+/// A source with nothing readable (module doc "Gaps that would hide a newer
+/// value").
+struct Gap {
+    /// Its index in `route_sources`' order; `None` = write order unknown (only
+    /// unreadable markers), so every source's row in the span is affected.
+    order: Option<usize>,
+    /// The `ptime` span it may hold, half-open `[start_ms, end_ms)`.
+    start_ms: i64,
+    end_ms: i64,
+    /// `<stem>`(id) for the message.
+    label: String,
+    /// The marker that decided the span (for the error's path).
+    path: PathBuf,
+}
+
+impl Gap {
+    /// Whether a result row at `ptime_ms` from the source at `order` should
+    /// have been this source's value.
+    fn hides(&self, ptime_ms: i64, order: usize) -> bool {
+        self.start_ms <= ptime_ms
+            && ptime_ms < self.end_ms
+            && self.order.is_none_or(|gap| order < gap)
+    }
+}
+
+fn source_label(stem: &str, file_id: Option<&str>) -> String {
+    format!("{stem}（id {}）", file_id.unwrap_or(naming::NO_ID))
+}
+
+/// Every gap that may touch `[from_ms, to_ms]` for `group_key`.
+fn find_gaps(
+    routes: &[SourceRoute<'_>],
+    markers: &FoundManifests,
+    group_key: &str,
+    from_ms: i64,
+    to_ms: i64,
+) -> Vec<Gap> {
+    let newest_unreadable = |names: &dyn Fn(&ManifestName) -> bool| {
+        markers
+            .unreadable
+            .iter()
+            .zip(&markers.unreadable_paths)
+            .filter(|(name, _)| names(name))
+            .max_by_key(|(name, _)| name.generation)
+    };
+    let mut gaps = Vec::new();
+    for (order, route) in routes.iter().enumerate() {
+        if route.tier != Tier::Missing {
+            continue;
+        }
+        let source = route.source;
+        let label = source_label(source.stem(), source.file_id());
+        // A Missing source has no tstore file, so it came from a readable marker.
+        let Some(newest) = markers
+            .found
+            .iter()
+            .filter(|f| f.checked.manifest().source.same_source(source))
+            .max_by_key(|f| f.checked.manifest().generation)
+        else {
+            continue;
+        };
+        let manifest = newest.checked.manifest();
+        match newest_unreadable(&|name| name.names(source)) {
+            // Its newest generation cannot be read: the span is unknown.
+            Some((name, path)) if name.generation >= manifest.generation => {
+                let (start_ms, end_ms) = estimated_span(&name.stem);
+                gaps.push(Gap {
+                    order: Some(order),
+                    start_ms,
+                    end_ms,
+                    label,
+                    path: path.clone(),
+                });
+            }
+            _ => {
+                // Not in the newest marker's groups = no rows of this group.
+                let Some(span) = manifest.group(group_key) else {
+                    continue;
+                };
+                gaps.push(Gap {
+                    order: Some(order),
+                    start_ms: span.ptime_min_ms,
+                    end_ms: span.ptime_max_ms.saturating_add(1),
+                    label,
+                    path: newest.dir.display_path().join(manifest.file_name()),
+                });
+            }
+        }
+    }
+    // Sources known only by unreadable markers (not in `routes`).
+    let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
+    for name in &markers.unreadable {
+        let key = (name.stem.as_str(), name.file_id.as_deref());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        if routes.iter().any(|route| name.names(route.source)) {
+            continue;
+        }
+        let Some((newest, path)) =
+            newest_unreadable(&|other| other.stem == name.stem && other.file_id == name.file_id)
+        else {
+            continue;
+        };
+        let (start_ms, end_ms) = estimated_span(&newest.stem);
+        gaps.push(Gap {
+            order: None,
+            start_ms,
+            end_ms,
+            label: source_label(&name.stem, name.file_id.as_deref()),
+            path: path.clone(),
+        });
+    }
+    // A gap that cannot reach the asked range changes nothing.
+    gaps.retain(|gap| gap.start_ms <= to_ms && from_ms < gap.end_ms);
+    gaps
+}
+
+/// [`TsQueryError::Archive`] if a result row should have been a gap's value.
+fn check_gaps(
+    gaps: &[Gap],
+    merged: &BTreeMap<i64, (usize, Vec<Option<f64>>)>,
+) -> Result<(), TsQueryError> {
+    for gap in gaps {
+        if let Some((ptime_ms, _)) = merged
+            .range(gap.start_ms..gap.end_ms)
+            .find(|(ptime_ms, (order, _))| gap.hides(**ptime_ms, *order))
+        {
+            return Err(TsQueryError::Archive {
+                path: gap.path.clone(),
+                message: format!(
+                    "2 段目の元 {} を読めず、その範囲の値を確かめられません（ptime {ptime_ms} に前に書かれた元の値があります）",
+                    gap.label
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Width of the estimated span before the name date's UTC midnight: tstore's
+/// reader accepts `ptime` from 24 hours before the file's day
+/// (`banto-tstore`'s `findable.rs`), plus the largest time-zone offset (14
+/// hours - the writer picks the file's date by the local clock). Same as
+/// ChronoGazer's `archive::correct::ESTIMATE_BEFORE_MS` (#1447).
+const ESTIMATE_BEFORE_MS: i64 = (24 + 14) * 3_600_000;
+
+/// Width after the UTC midnight: the reader's 48 hours plus the 14 hours
+/// (same reason; ChronoGazer's `ESTIMATE_AFTER_MS`).
+const ESTIMATE_AFTER_MS: i64 = (48 + 14) * 3_600_000;
+
+/// The `ptime` span a source named `<stem>` (`YYYYMMDD-NNN`, date D) may
+/// hold, half-open: `[D's UTC midnight - 38h, D's UTC midnight + 62h)`. Too
+/// wide only makes more reads an error; too narrow could pass an old value
+/// off as the newest. A name whose date cannot be read: every `ptime`.
+fn estimated_span(stem: &str) -> (i64, i64) {
+    let Some((date, _)) =
+        banto_tarchive::source::parse_source_file_name(&format!("{stem}.sqlite3"))
+    else {
+        return (i64::MIN, i64::MAX);
+    };
+    let midnight = LocalDate::new(
+        i32::from(date.year),
+        u32::from(date.month),
+        u32::from(date.day),
+    )
+    .to_days_since_epoch()
+    .saturating_mul(86_400_000);
+    (
+        midnight.saturating_sub(ESTIMATE_BEFORE_MS),
+        midnight.saturating_add(ESTIMATE_AFTER_MS),
+    )
 }
 
 /// One archived source's rows for `group_key` in `[from_ms, to_ms]`, at most
@@ -451,6 +661,7 @@ fn read_month(
             Ok(manifest) => manifest,
             Err(_) => {
                 found.unreadable.push(parsed);
+                found.unreadable_paths.push(dir.display_path().join(name));
                 continue;
             }
         };
@@ -459,7 +670,10 @@ fn read_month(
                 checked,
                 dir: Arc::clone(dir),
             }),
-            Err(CheckError::Manifest(_)) => found.unreadable.push(parsed),
+            Err(CheckError::Manifest(_)) => {
+                found.unreadable.push(parsed);
+                found.unreadable_paths.push(dir.display_path().join(name));
+            }
             // Could not look at the artifacts: do not guess "invalid".
             Err(err @ CheckError::Io { .. }) => {
                 return Err(TsQueryError::Archive {
