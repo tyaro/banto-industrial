@@ -26,7 +26,8 @@
 //! 1 プロセス 1 ケース（ピークが混ざらない）。読む前のピークも出す。
 //!
 //! 安全: `generate` は空のフォルダにだけ作り、目印 `.archive-read-bench`（シナリオ・日数・作ったデータファイルの
-//! 一覧の JSON）を置く。`close` は目印へ巡回の結果（書き出した日の数・失敗の数）を追記する。`prune` は目印が無い・
+//! 一覧の JSON）を置く。`close` は目印の中身（型・既知のシナリオ・一覧）とフォルダの記録ファイル（`.sqlite3`）の一致を確かめてから締め（誤りなら
+//! フォルダを一切変えずに止まる）、目印へ巡回の結果（書き出した日の数・失敗の数）を追記する。`prune` は目印が無い・
 //! close の記録が無い・失敗がある・書き出した日の数が作った日の数と合わないときは 1 件も消さずに止まり、
 //! 消すのは目印に載ったデータファイルとその `-wal`・`-shm` だけ（レジストリ・設定の DB などは消さない）。
 //! 各日の 2 段目の印が読めることまでは確かめない（公開の口が無いので、close の記録で足りるとする）。
@@ -142,40 +143,85 @@ fn marker_path(dir: &Path) -> PathBuf {
     dir.join(MARKER)
 }
 
+/// 目印の中身。`generate` が書き、`close` が `closed` を足し、`close`・`prune` が型で読む。
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct Marker {
+    scenario: String,
+    days: u64,
+    files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed: Option<Closed>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct Closed {
+    exported: u64,
+    failed: u64,
+}
+
+fn is_known_scenario(name: &str) -> bool {
+    matches!(name, "s16x31" | "w500x1" | "w500s100")
+}
+
+/// 目印のデータファイル名が正しいか（区切り文字を含まず `.sqlite3` で終わる）。
+fn check_file_name(f: &str) -> Result<(), String> {
+    if f.contains(['/', '\\']) || !f.ends_with(".sqlite3") {
+        return Err(format!("目印のファイル名が不正: {f}"));
+    }
+    Ok(())
+}
+
+/// `close` が締める前の確かめ（純関数）。目印が無い・形が違う・シナリオが未知・一覧が空・
+/// 一覧のファイル名が不正・フォルダの記録ファイル（`.sqlite3` で終わるもの。`-wal`・`-shm` は
+/// 除く）の集合が目印の一覧と一致しない、は誤り。誤りなら何も変えずに止まる。
+fn close_check(marker: Option<&str>, present: &[String]) -> Result<Marker, String> {
+    let text = marker.ok_or("目印（.archive-read-bench）が無い: この道具が作ったデータではない")?;
+    let m: Marker = serde_json::from_str(text).map_err(|e| format!("目印の形が違う: {e}"))?;
+    if !is_known_scenario(&m.scenario) {
+        return Err(format!("目印のシナリオが未知: {}", m.scenario));
+    }
+    if m.files.is_empty() {
+        return Err("目印のファイルの一覧が空".into());
+    }
+    for f in &m.files {
+        check_file_name(f)?;
+    }
+    let mut listed: Vec<&str> = m.files.iter().map(String::as_str).collect();
+    listed.sort_unstable();
+    listed.dedup();
+    let mut found: Vec<&str> = present
+        .iter()
+        .map(String::as_str)
+        .filter(|n| n.ends_with(".sqlite3"))
+        .collect();
+    found.sort_unstable();
+    if listed != found {
+        return Err(format!(
+            "フォルダの記録ファイル {found:?} が目印の一覧 {listed:?} と一致しない"
+        ));
+    }
+    Ok(m)
+}
+
 /// 目印と今ある名前から、`prune` が消してよいファイル名を決める（純関数）。
 /// 目印が無い・`close` の記録が無い・失敗がある・書き出した日の数が作った日の数と合わない、は誤り。
 /// 消すのは目印に載ったデータファイルとその `-wal`・`-shm` だけ。
-fn prune_plan(
-    marker: Option<&serde_json::Value>,
-    present: &[String],
-) -> Result<Vec<String>, String> {
+fn prune_plan(marker: Option<&Marker>, present: &[String]) -> Result<Vec<String>, String> {
     let m = marker.ok_or("目印（.archive-read-bench）が無い: この道具が作ったデータではない")?;
-    let closed = m.get("closed").ok_or("close の記録が無い")?;
-    let failed = closed
-        .get("failed")
-        .and_then(|v| v.as_u64())
-        .ok_or("close の失敗の数が読めない")?;
-    if failed != 0 {
-        return Err(format!("close に失敗が {failed} 件ある"));
+    let closed = m.closed.as_ref().ok_or("close の記録が無い")?;
+    if closed.failed != 0 {
+        return Err(format!("close に失敗が {} 件ある", closed.failed));
     }
-    let exported = closed.get("exported").and_then(|v| v.as_u64());
-    let days = m.get("days").and_then(|v| v.as_u64());
-    if exported.is_none() || exported != days {
+    if closed.exported != m.days {
         return Err(format!(
-            "書き出した日の数 {exported:?} が作った日の数 {days:?} と合わない"
+            "書き出した日の数 {} が作った日の数 {} と合わない",
+            closed.exported, m.days
         ));
     }
-    let files = m
-        .get("files")
-        .and_then(|v| v.as_array())
-        .ok_or("目印にファイルの一覧が無い")?;
     let mut out = Vec::new();
-    for f in files {
-        let f = f.as_str().ok_or("目印のファイル名が文字列でない")?;
-        if f.contains(['/', '\\']) || !f.ends_with(".sqlite3") {
-            return Err(format!("目印のファイル名が不正: {f}"));
-        }
-        for cand in [f.to_string(), format!("{f}-wal"), format!("{f}-shm")] {
+    for f in &m.files {
+        check_file_name(f)?;
+        for cand in [f.clone(), format!("{f}-wal"), format!("{f}-shm")] {
             if present.contains(&cand) {
                 out.push(cand);
             }
@@ -249,8 +295,13 @@ async fn generate(dir: PathBuf, name: &str) {
         .filter(|n| n.ends_with(".sqlite3"))
         .collect();
     files.sort();
-    let marker = serde_json::json!({"scenario": name, "days": sc.days, "files": files});
-    std::fs::write(marker_path(&dir), marker.to_string()).unwrap();
+    let marker = Marker {
+        scenario: name.to_string(),
+        days: sc.days as u64,
+        files,
+        closed: None,
+    };
+    std::fs::write(marker_path(&dir), serde_json::to_string(&marker).unwrap()).unwrap();
     println!(
         "{{\"cmd\":\"generate\",\"scenario\":\"{name}\",\"secs\":{:.1}}}",
         started.elapsed().as_secs_f64()
@@ -258,19 +309,23 @@ async fn generate(dir: PathBuf, name: &str) {
 }
 
 async fn close(dir: PathBuf) {
-    // 目印を先に確かめる（締める巡回は書き出し・補正・古い世代の掃除でフォルダを変えるので、
-    // この道具が作ったフォルダでなければ何もしないで止まる）。
-    let mut marker = read_marker(&dir).expect("目印が無い: generate で作ったフォルダだけ締める");
+    // 目印の中身とフォルダの記録ファイルの一致を先に確かめる（締める巡回は書き出し・補正・
+    // 古い世代の掃除でフォルダを変えるので、誤りなら何も変えないで止まる）。
+    let mut marker = match close_check(read_marker_text(&dir).as_deref(), &list_names(&dir)) {
+        Ok(m) => m,
+        Err(e) => panic!("close を断る（フォルダは変えない）: {e}"),
+    };
     let place = DataPlace::Path(dir.clone());
     // 最後の日の 2 日後の昼（UTC）: 全部の日が「締めてよい」になる。
     let clock = ManualClock::new(BASE_MS + 40 * DAY_MS + 12 * 3_600_000, 0);
     let (_tx, rx) = watch::channel(false);
     let started = Instant::now();
     let report = close_pass(&place, &clock, &[], &rx).await;
-    marker["closed"] = serde_json::json!({
-        "exported": report.exported.len(), "failed": report.failed.len(),
+    marker.closed = Some(Closed {
+        exported: report.exported.len() as u64,
+        failed: report.failed.len() as u64,
     });
-    std::fs::write(marker_path(&dir), marker.to_string()).unwrap();
+    std::fs::write(marker_path(&dir), serde_json::to_string(&marker).unwrap()).unwrap();
     println!(
         "{{\"cmd\":\"close\",\"secs\":{:.1},\"exported\":{},\"failed\":{:?},\"corrections\":{},\"skipped\":{:?}}}",
         started.elapsed().as_secs_f64(),
@@ -281,15 +336,24 @@ async fn close(dir: PathBuf) {
     );
 }
 
-fn read_marker(dir: &Path) -> Option<serde_json::Value> {
-    serde_json::from_slice(&std::fs::read(marker_path(dir)).ok()?).ok()
+fn read_marker_text(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(marker_path(dir)).ok()
+}
+
+/// 型で読めた目印だけを返す（`prune` 用。形が違えば無いのと同じ）。
+fn read_marker(dir: &Path) -> Option<Marker> {
+    serde_json::from_str(&read_marker_text(dir)?).ok()
+}
+
+fn list_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect()
 }
 
 fn prune(dir: PathBuf) {
-    let present: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-        .collect();
+    let present = list_names(&dir);
     let victims = match prune_plan(read_marker(&dir).as_ref(), &present) {
         Ok(v) => v,
         Err(e) => panic!("prune を断る（1 件も消さない）: {e}"),
@@ -492,23 +556,27 @@ mod tests {
                "closed": {"exported": 1, "failed": 0}})
     }
 
+    fn typed(v: &serde_json::Value) -> Marker {
+        serde_json::from_value(v.clone()).unwrap()
+    }
+
     #[test]
     fn refuses_without_marker_or_close_record_or_with_failures_or_day_mismatch() {
         assert!(prune_plan(None, &present()).is_err());
         let mut m = ok_marker();
         m.as_object_mut().unwrap().remove("closed");
-        assert!(prune_plan(Some(&m), &present()).is_err());
+        assert!(prune_plan(Some(&typed(&m)), &present()).is_err());
         let mut m = ok_marker();
         m["closed"]["failed"] = json!(1);
-        assert!(prune_plan(Some(&m), &present()).is_err());
+        assert!(prune_plan(Some(&typed(&m)), &present()).is_err());
         let mut m = ok_marker();
         m["closed"]["exported"] = json!(0);
-        assert!(prune_plan(Some(&m), &present()).is_err());
+        assert!(prune_plan(Some(&typed(&m)), &present()).is_err());
     }
 
     #[test]
     fn deletes_only_listed_data_files_and_their_wal_shm() {
-        let v = prune_plan(Some(&ok_marker()), &present()).unwrap();
+        let v = prune_plan(Some(&typed(&ok_marker())), &present()).unwrap();
         assert_eq!(
             v,
             [
@@ -523,6 +591,60 @@ mod tests {
     fn refuses_path_like_names_in_marker() {
         let mut m = ok_marker();
         m["files"] = json!(["../x.sqlite3"]);
-        assert!(prune_plan(Some(&m), &present()).is_err());
+        assert!(prune_plan(Some(&typed(&m)), &present()).is_err());
+    }
+
+    fn data_dir() -> Vec<String> {
+        [
+            "20260712-001.sqlite3",
+            "20260712-001.sqlite3-wal",
+            "20260712-001.sqlite3-shm",
+            ".archive-read-bench",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    fn fresh_marker() -> serde_json::Value {
+        json!({"scenario": "w500x1", "days": 1, "files": ["20260712-001.sqlite3"]})
+    }
+
+    #[test]
+    fn close_check_accepts_a_matching_marker_and_folder() {
+        let m = close_check(Some(&fresh_marker().to_string()), &data_dir()).unwrap();
+        assert_eq!(m.files, ["20260712-001.sqlite3"]);
+        assert!(m.closed.is_none());
+    }
+
+    #[test]
+    fn close_check_refuses_missing_or_malformed_markers() {
+        assert!(close_check(None, &data_dir()).is_err());
+        assert!(close_check(Some("{}"), &data_dir()).is_err());
+        assert!(close_check(Some("not json"), &data_dir()).is_err());
+        let mut m = fresh_marker();
+        m["files"] = json!("20260712-001.sqlite3");
+        assert!(close_check(Some(&m.to_string()), &data_dir()).is_err());
+        let mut m = fresh_marker();
+        m["scenario"] = json!("nope");
+        assert!(close_check(Some(&m.to_string()), &data_dir()).is_err());
+        let mut m = fresh_marker();
+        m["files"] = json!([]);
+        assert!(close_check(Some(&m.to_string()), &[]).is_err());
+        let mut m = fresh_marker();
+        m["files"] = json!(["a/b.sqlite3"]);
+        assert!(close_check(Some(&m.to_string()), &data_dir()).is_err());
+        let mut m = fresh_marker();
+        m["files"] = json!(["x.db"]);
+        assert!(close_check(Some(&m.to_string()), &data_dir()).is_err());
+    }
+
+    #[test]
+    fn close_check_refuses_when_folder_files_differ_from_the_list() {
+        let m = fresh_marker().to_string();
+        let mut extra = data_dir();
+        extra.push("registry.sqlite3".into());
+        assert!(close_check(Some(&m), &extra).is_err());
+        let missing: Vec<String> = vec![".archive-read-bench".into()];
+        assert!(close_check(Some(&m), &missing).is_err());
     }
 }
