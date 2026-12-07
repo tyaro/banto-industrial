@@ -291,10 +291,17 @@ export const DAILY_REPORT_EMPTY_MESSAGE = 'この日に記録された値はあ�
 export const DAILY_REPORT_LIMIT_MESSAGE =
 	'日報の対象がサーバーの上限（タグ 8 本・窓 25 時間）を超えています。表示グループを見直してください。';
 
-/** 読み出しが投げたもの → 日本語の文言（422 は上限の案内にする）。 */
+/**
+ * 読み出しが投げたもの → 日本語の文言。422 は、`fromMs` の誤り（2 段目に書き出した締めた日の
+ * ファイルが読めない。#1306 読み出し ④）ならサーバーの文言をそのまま、ほかは上限の案内にする。
+ */
 export function dailyReportErrorMessage(err: unknown): string {
 	if (isProviderError(err)) {
-		if (err.body.kind === 'validation') return DAILY_REPORT_LIMIT_MESSAGE;
+		if (err.body.kind === 'validation') {
+			const archive = err.body.field_errors.filter((e) => e.field === 'fromMs');
+			if (archive.length > 0) return archive.map((e) => e.message).join(' / ');
+			return DAILY_REPORT_LIMIT_MESSAGE;
+		}
 		return `日報の材料を読み出せませんでした（${err.message}）。`;
 	}
 	return `日報の材料を読み出せませんでした（${err instanceof Error ? err.message : String(err)}）。`;

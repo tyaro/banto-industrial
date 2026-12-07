@@ -62,7 +62,7 @@
 //! | GET    | `/api/collect/connections` | -              | `Readout<{[connKey]: ConnectionView}>` (viewer+, C-3a / `simulation` = #413) |
 //! | GET    | `/api/collect/events?offset=&limit=&asOfId=` | -    | `Readout<CollectEventList>` (viewer+, C-3a / `asOfId` = #409) |
 //! | GET    | `/api/collect/history?tagIds=&fromMs=&toMs=&bins=` | - | `Readout<CollectHistory>` (viewer+, R1-D の D-3a。締めた日は 2 段目からも読み、系列ごとに `unreadable`・`gaps`・`unitSpans`、#1306 読み出し ③c-2a。欠測の範囲は `gaps` が正で、一部だけ欠測の区間の点は読めた値の包絡、画面は `gaps` で線を切り、欠測のある系列を注記する ③c-2b。単位が混ざった区間も値は保存したまま、点は両方の単位の区間に入る ③c-2) |
-//! | GET    | `/api/collect/daily-report?tagIds=&fromMs=&toMs=` | - | `Readout<CollectDailyReport>` (viewer+, #1207 R3。日報: 1 時間ごと・1 日全体の最小/最大/平均/件数。日は `[fromMs, toMs)`、期間 1〜25 時間) |
+//! | GET    | `/api/collect/daily-report?tagIds=&fromMs=&toMs=` | - | `Readout<CollectDailyReport>` (viewer+, #1207 R3。日報: 1 時間ごと・1 日全体の最小/最大/平均/件数。日は `[fromMs, toMs)`、期間 1〜25 時間。締めた日は 2 段目からも読み、読めない元は 422) |
 //! | GET    | `/api/collect/export?tagIds=&fromMs=&toMs=&mode=&intervalMs=` | - | `Readout<CollectExport>` (viewer+, #1207 R3。期間指定 CSV 出力の値。行数超過は 422) |
 //! | GET    | `/api/settings/server` | -                  | `ServerStatusView` (admin, #392 B2-1。表は `crate::server_admin` の doc) |
 //! | PUT    | `/api/settings/server` | `{enabled,bind,port,viewerPublic}` | `ServerStatusView` (admin、この PC からの要求だけ、`chronogazer-server` だけ) |
@@ -735,8 +735,9 @@ fn daily_report_request_from_query(
 /// 1 時間ごと（`fromMs` から 1 時間幅）と 1 日全体の最小・最大・平均・件数をタグごとに返す。
 /// 日は `[fromMs, toMs)`（`toMs` を含まない）。
 ///
-/// 期間は 1〜25 時間（夏時間の日を含む）。収集が止まっていても読める。読めなかった
-/// ときは `unavailable`（理由は返さない）。形・上限・割り切りは `crate::collect` の
+/// 期間は 1〜25 時間（夏時間の日を含む）。収集が止まっていても読める。締めた日は 2 段目
+/// （Parquet）からも読み、その元が読めない・欠けているときは 422（`fromMs`、#1306 読み出し ④）。
+/// ほかに読めなかったときは `unavailable`（理由は返さない）。形・上限・割り切りは `crate::collect` の
 /// `daily_report` モジュールの doc。読み取りなので監査しない。
 #[utoipa::path(
     get,
@@ -750,7 +751,7 @@ fn daily_report_request_from_query(
         (status = 200, description = "日報の値", body = Readout<CollectDailyReport>),
         (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
         (status = 403, description = "ロールが足りない"),
-        (status = 422, description = "入力の検証エラー（`field_errors` に項目ごとの理由）"),
+        (status = 422, description = "入力の検証エラー、または締めた日のファイル（2 段目）が読めない・欠けている（`fromMs`）（`field_errors` に項目ごとの理由）"),
     ),
     security(("api_key" = [])),
 )]

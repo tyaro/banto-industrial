@@ -11,7 +11,7 @@
 //!   [`CollectorService::daily_report`] の**同じ 2 つの関数**を通る。
 //! * 床は読み取りと同じ `viewer` 以上。読み取りなので監査しない。収集の操作キューは
 //!   通らない。結末は [`Readout`]（`notRunning` は返さない。読めなかった・時間切れは
-//!   [`Readout::Unavailable`]、理由はログだけ）。
+//!   [`Readout::Unavailable`]、理由はログだけ。2 段目の元が読めないときだけ 422、下の「2 段目」）。
 //! * 常に履歴の「長い読み出し」と同じ絞り（[`run_long_read`]）を通す。
 //!
 //! # 「1 日」の範囲（半開区間）
@@ -56,11 +56,32 @@
 //! 日の途中で単位を変えても日報は断らず、値は換算せず保存したまま集計する。保存時の単位は
 //! [`DailyReportTag::unit_spans`]（`read_binned_stats` の `BinnedStats::unit_spans`、時間の
 //! 区間の頭の時刻で両端を含む）で返し、画面（印刷も）は今の単位と違う区間があるタグを注記する。
-//! 2 段目が読めない（`TsQueryError::Archive`）ときの扱いは ④ の日報の PR で決める
-//! （今は `Unavailable`）。
+//!
+//! # 2 段目（#1306 読み出し ④）
+//!
+//! 締めた日は 2 段目（Parquet、[`crate::archive`]）からも読む（`TsQuery::with_archive(archive_root(..))`。
+//! 期間 CSV・トレンドと同じ組み立てで、デスクトップはパス、サービスは握ったフォルダ）。
+//! `read_binned_stats` は同じ元・読み分けで、和は生の値から補償付きで寄せる（#1453）。tstore の
+//! SQLite を消した後も、締めた日の日報は同じ値で出る。
+//!
+//! 2 段目の元が読めない・欠けている・印と合わない（`TsQueryError::Archive`、または誤りに
+//! ならなかった欠測 `BinnedStats::gaps` が空でない）ときは、空の結果や `Unavailable` にせず
+//! **422（`fromMs`、[`ARCHIVE_UNREADABLE_MESSAGE`]）**で区別する（欠けた日報を完全なものと
+//! 取り違えさせない。期間 CSV と同じ形。#1449 のオーナーのレビューの宿題）。パスや理由はログだけ。
+//!
+//! **ファイルの間で時刻が重なるとき（意図した差）**: 時計の変更などで tstore のファイルの間で
+//! 時刻が重なると、置き場ありの読み（日報はこちら）は重なる元の**後から書かれた方の行**を採る
+//! （後勝ち。例: 同じ時刻に旧 10・新 20 → 件数 1・平均 20）。置き場なしの `read_binned_stats`
+//! （tsquery の `sum_tstore_files`。日報はもう使わない）は両方の行を足す（件数 2・平均 15）。
+//! 日報の値は SQLite を消す前と後で同じ（どちらも後勝ち）で、置き場なしとの差は意図したもの。
+//!
+//! ④ の残り（この口には入れない）: 積算の直前の値（`find_prev_value`）、#1437 のグループを
+//! またぐ重なりの規則（帳票 #1232 の側）、補正の印の読み分け（③b-2）。
 
 use banto_core::{BantoError, FieldError};
 use banto_tsquery::{TagStat, TsQuery, TsQueryError};
+
+use crate::archive::archive_root;
 
 use super::history::{public_unit_spans, HistoryUnitSpan};
 use serde::Serialize;
@@ -84,6 +105,9 @@ pub const DAILY_REPORT_MIN_WINDOW_MS: i64 = DAILY_REPORT_BIN_MS;
 
 /// 期間の上限（25 時間 = 夏時間の日）。
 pub const DAILY_REPORT_MAX_WINDOW_MS: i64 = 25 * DAILY_REPORT_BIN_MS;
+
+/// 2 段目の元が読めないときの文言（`fromMs`。期間 CSV の文言にそろえる）。
+const ARCHIVE_UNREADABLE_MESSAGE: &str = "この日の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため日報を作れません。日付を変えるか、管理者に確認してください";
 
 /// 検証を通った日報の要求。**[`validate_daily_report_request`] でしか作れない**。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +242,15 @@ pub fn validate_daily_report_request(
 enum DailyReportReadError {
     Registry(sqlx::Error),
     Store(TsQueryError),
+    /// 2 段目（締めた日の Parquet）の元が読めない・欠けている・印と合わない
+    /// （[`TsQueryError::Archive`]。利用者には日報を作れないことを 422 で返す）。
+    Archive(TsQueryError),
+    /// 誤りにはならなかったが、2 段目の印が示す範囲の元が読めなかった
+    /// （[`banto_tsquery::BinnedStats::gaps`]。「そもそも記録が無い」時間は欠測ではない）。
+    ArchiveGap {
+        group_key: String,
+        gaps: Vec<banto_tsquery::RawGap>,
+    },
 }
 
 impl std::fmt::Display for DailyReportReadError {
@@ -225,6 +258,39 @@ impl std::fmt::Display for DailyReportReadError {
         match self {
             Self::Registry(err) => write!(f, "レジストリ: {err}"),
             Self::Store(err) => write!(f, "データファイル: {err}"),
+            Self::Archive(err) => write!(f, "2 段目: {err}"),
+            Self::ArchiveGap { group_key, gaps } => {
+                write!(f, "2 段目: {group_key} の読めない元")?;
+                for gap in gaps {
+                    write!(f, " {}[{}, {})", gap.source, gap.start_ms, gap.end_ms)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// `banto_tsquery` の誤りを日報の誤りに写す（`Archive` だけ利用者に見せる）。
+fn store_error(err: TsQueryError) -> DailyReportReadError {
+    match err {
+        err @ TsQueryError::Archive { .. } => DailyReportReadError::Archive(err),
+        err => DailyReportReadError::Store(err),
+    }
+}
+
+/// 読み出しの失敗を日報の結果に写す。`Archive`・`ArchiveGap`（2 段目の元が読めない）は
+/// 利用者に見せる誤り（`Err`、422、`fromMs`）で、あとはログに残して `Unavailable`。
+fn map_read_error(err: DailyReportReadError) -> Result<Readout<CollectDailyReport>, BantoError> {
+    match err {
+        err @ (DailyReportReadError::Archive(_) | DailyReportReadError::ArchiveGap { .. }) => {
+            eprintln!("banto: 日報の 2 段目の読み出しに失敗しました: {err}");
+            Err(BantoError::Validation {
+                field_errors: vec![field_error("fromMs", ARCHIVE_UNREADABLE_MESSAGE)],
+            })
+        }
+        err => {
+            eprintln!("banto: 日報の読み出しに失敗しました: {err}");
+            Ok(Readout::Unavailable)
         }
     }
 }
@@ -329,7 +395,13 @@ async fn read_daily_report(
                 DAILY_REPORT_BIN_MS,
             )
             .await
-            .map_err(DailyReportReadError::Store)?;
+            .map_err(store_error)?;
+        if !stats.gaps.is_empty() {
+            return Err(DailyReportReadError::ArchiveGap {
+                group_key,
+                gaps: stats.gaps,
+            });
+        }
         for (offset, (column, _)) in members.iter().enumerate() {
             tags[*column].unit_spans = public_unit_spans(stats.unit_spans.get(offset));
         }
@@ -375,6 +447,8 @@ impl CollectorService {
     /// 形・上限・割り切りはこのモジュールの doc。
     ///
     /// * 読めた → `Ok(Readout::Ready)`、
+    /// * 2 段目の元が読めない・欠けている → `Err(Validation)`（`fromMs`、
+    ///   [`ARCHIVE_UNREADABLE_MESSAGE`]。REST は 422）、
     /// * レジストリかデータファイルを読めなかった・時間切れ → `Ok(Readout::Unavailable)`
     ///   （理由はログだけ）。
     ///
@@ -384,7 +458,9 @@ impl CollectorService {
         request: &DailyReportRequest,
     ) -> Result<Readout<CollectDailyReport>, BantoError> {
         let ctx = &self.inner.ctx;
-        let query = TsQuery::with_place(ctx.data_place());
+        let place = ctx.data_place();
+        // 締めた日は 2 段目も読む（モジュール doc「2 段目」）。
+        let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
         let pool = ctx.pool.clone();
         let request = request.clone();
         let outcome = run_long_read(
@@ -395,10 +471,7 @@ impl CollectorService {
         .await;
         match outcome {
             Ok(Ok(report)) => Ok(Readout::Ready { data: report }),
-            Ok(Err(err)) => {
-                eprintln!("banto: 日報の読み出しに失敗しました: {err}");
-                Ok(Readout::Unavailable)
-            }
+            Ok(Err(err)) => map_read_error(err),
             Err(LongReadStop::TimedOut) => {
                 eprintln!(
                     "banto: 日報の読み出しが{}秒以内に終わりませんでした",

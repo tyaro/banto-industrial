@@ -267,6 +267,16 @@ describe('注記・エラー', () => {
 		expect(dailyReportErrorMessage(limit)).toBe(DAILY_REPORT_LIMIT_MESSAGE);
 	});
 
+	it('fromMs の 422（2 段目の締めた日のファイルが読めない）はサーバーの文言をそのまま出す', () => {
+		const message =
+			'この日の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため日報を作れません。日付を変えるか、管理者に確認してください';
+		const archive = new ProviderError({
+			kind: 'validation',
+			field_errors: [{ field: 'fromMs', message }]
+		});
+		expect(dailyReportErrorMessage(archive)).toBe(message);
+	});
+
 	it('dailyReportUnitNotes: 保存時の単位が今（応答の unit）と違うタグだけ。空文字は単位なし', () => {
 		const span = (unit: string | null) => ({ fromMs: 0, toMs: 0, unit });
 		expect(dailyReportUnitNotes(report(), String)).toEqual([]);

@@ -2785,7 +2785,7 @@
             "description": "ロールが足りない"
           },
           "422": {
-            "description": "入力の検証エラー（`field_errors` に項目ごとの理由）"
+            "description": "入力の検証エラー、または締めた日のファイル（2 段目）が読めない・欠けている（`fromMs`）（`field_errors` に項目ごとの理由）"
           }
         },
         "security": [
