@@ -702,26 +702,53 @@ export interface SaveCsvResult {
 	saved: boolean;
 	/** 保存したファイル名（Tauri のみ。ブラウザは `null`）。 */
 	fileName: string | null;
+	/** 単位の注記のファイルを保存した名前（Tauri のみ。渡さなかった・ブラウザは `null`）。 */
+	notesFileName?: string | null;
+	/** 単位の注記のファイルを書けなかった（CSV は保存した。Tauri のみ）。 */
+	notesFailed?: boolean;
 }
 
-/**
- * CSV を保存する。Tauri は Rust 側の保存ダイアログ（`save_csv_file`。パスは画面に渡さない）、
- * ブラウザは `Blob` のダウンロード。
- */
-export async function saveCsvFile(defaultName: string, content: string): Promise<SaveCsvResult> {
-	if (getBantoMode() === 'tauri')
-		return invokeCommand<SaveCsvResult>('save_csv_file', { defaultName, content });
+/** 単位の注記のファイル（#1306）。`fileName` はブラウザのダウンロードの名前（Tauri は保存した CSV の名前から Rust が決める）。 */
+export interface CsvNotesFile {
+	fileName: string;
+	content: string;
+}
+
+function downloadCsv(fileName: string, content: string): void {
 	const url = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
 	try {
 		const a = document.createElement('a');
 		a.href = url;
-		a.download = defaultName;
+		a.download = fileName;
 		document.body.appendChild(a);
 		a.click();
 		document.body.removeChild(a);
 	} finally {
 		URL.revokeObjectURL(url);
 	}
+}
+
+/**
+ * CSV を保存する。Tauri は Rust 側の保存ダイアログ（`save_csv_file`。パスは画面に渡さない）、
+ * ブラウザは `Blob` のダウンロード。
+ *
+ * `notes`（単位の注記のファイル、#1306）を渡すと 2 つ目のファイルも保存する。ダイアログは
+ * 1 回だけ: Tauri は選んだ CSV の隣に Rust が決めた名前（`<CSV の名前>_単位の注記.csv`）で書き、
+ * ブラウザは 2 つ目のダウンロードにする。
+ */
+export async function saveCsvFile(
+	defaultName: string,
+	content: string,
+	notes?: CsvNotesFile
+): Promise<SaveCsvResult> {
+	if (getBantoMode() === 'tauri')
+		return invokeCommand<SaveCsvResult>('save_csv_file', {
+			defaultName,
+			content,
+			notes: notes?.content ?? null
+		});
+	downloadCsv(defaultName, content);
+	if (notes) downloadCsv(notes.fileName, notes.content);
 	return { saved: true, fileName: null };
 }
 

@@ -3875,6 +3875,26 @@ struct SaveCsvResult {
     saved: bool,
     /// 利用者が選んだファイルの名前（ディレクトリは含まない）。
     file_name: Option<String>,
+    /// 単位の注記のファイル（`notes` を渡したとき）を CSV の隣に保存した名前。
+    notes_file_name: Option<String>,
+    /// 単位の注記のファイルを書けなかった（CSV は保存した）。
+    notes_failed: bool,
+}
+
+/// 単位の注記のファイルの名前（#1306、PR #1458 のオーナーのレビュー）: 保存した CSV の名前の
+/// 拡張子より前に `_単位の注記.csv` を付ける。CSV の名前は利用者が選んだもの（Rust 側の
+/// ダイアログ）なので、画面から名前やパスは受け取らない。
+fn unit_notes_file_name(csv_file_name: &str) -> String {
+    let stem = match csv_file_name.len().checked_sub(4) {
+        Some(at)
+            if csv_file_name.is_char_boundary(at)
+                && csv_file_name[at..].eq_ignore_ascii_case(".csv") =>
+        {
+            &csv_file_name[..at]
+        }
+        _ => csv_file_name,
+    };
+    format!("{stem}_単位の注記.csv")
 }
 
 /// 保存ダイアログの既定のファイル名を整える: ディレクトリの区切りより後ろだけを
@@ -3985,15 +4005,24 @@ fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 /// 内容の大きさは出力の行数の上限（10 万行）で決まる。**`viewer` 以上**
 /// （[`collect_export`] と同じ床）。ダイアログは同期 API なので、非同期ランタイムを
 /// 止めないよう `spawn_blocking` の中で開く。
+///
+/// `notes`（#1306、単位の注記のファイルの内容）があれば、CSV を保存した後に**同じフォルダ**へ
+/// [`unit_notes_file_name`] の名前で書く（ダイアログを 2 回開かない。同じ名前があれば置き換える。
+/// 名前は Rust 側で決めるので、画面が任意のパスへ書く口にはならない）。書けなくても CSV は
+/// 保存済みなので誤りにせず `notes_failed` で返す。
 #[tauri::command]
 async fn save_csv_file(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     default_name: String,
     content: String,
+    notes: Option<String>,
 ) -> Result<SaveCsvResult, BantoError> {
     require_collect_reader(&state).await?;
     check_csv_size(content.len())?;
+    if let Some(notes) = &notes {
+        check_csv_size(notes.len())?;
+    }
     let name = sanitize_csv_file_name(&default_name);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
@@ -4007,6 +4036,8 @@ async fn save_csv_file(
             return Ok(SaveCsvResult {
                 saved: false,
                 file_name: None,
+                notes_file_name: None,
+                notes_failed: false,
             });
         };
         let path = picked
@@ -4014,9 +4045,25 @@ async fn save_csv_file(
             .map_err(|err| format!("保存先を解釈できません: {err}"))?;
         write_replacing(&path, content.as_bytes())
             .map_err(|err| format!("書き込めません: {err}"))?;
+        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut notes_file_name = None;
+        let mut notes_failed = false;
+        if let (Some(notes), Some(csv_name)) = (notes, &file_name) {
+            let name = unit_notes_file_name(csv_name);
+            match write_replacing(&path.with_file_name(&name), notes.as_bytes()) {
+                Ok(()) => notes_file_name = Some(name),
+                Err(err) => {
+                    // パスを含みうる理由はログだけ。
+                    eprintln!("banto: 単位の注記のファイルの保存に失敗しました: {err}");
+                    notes_failed = true;
+                }
+            }
+        }
         Ok::<_, String>(SaveCsvResult {
             saved: true,
-            file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            file_name,
+            notes_file_name,
+            notes_failed,
         })
     })
     .await;
@@ -6592,6 +6639,19 @@ mod tests {
             assert_eq!(sanitize_csv_file_name(raw), expected, "入力: {raw:?}");
         }
         assert!(sanitize_csv_file_name(&"a".repeat(500)).len() <= 104);
+    }
+
+    /// 単位の注記のファイルの名前は保存した CSV の名前の拡張子より前に付ける（#1306）。
+    #[test]
+    fn unit_notes_file_names_follow_the_saved_csv_name() {
+        for (csv, expected) in [
+            ("report.csv", "report_単位の注記.csv"),
+            ("Report.CSV", "Report_単位の注記.csv"),
+            ("日報 2026-11.csv", "日報 2026-11_単位の注記.csv"),
+            ("no-ext", "no-ext_単位の注記.csv"),
+        ] {
+            assert_eq!(unit_notes_file_name(csv), expected, "入力: {csv:?}");
+        }
     }
 
     #[test]

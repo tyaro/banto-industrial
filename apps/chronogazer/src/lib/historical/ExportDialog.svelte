@@ -11,9 +11,12 @@
 	 * 8 本に絞らず、ペンのチェックの一覧（`PenSelectList`）から選ばせる（trend-design.md §6）。
 	 * 選んだ状態はダイアログの中だけで持ち、開き直すと既定（先頭から 8 本）に戻る。
 	 *
-	 * 保存時の単位が今の単位と違う期間があるタグ（`exportUnitNotes`、#1306）は、保存した後に
-	 * ダイアログを閉じずに注記を出す（CSV の中には注記の行を足さない。見出しは今の単位、値は
-	 * 保存したまま）。注記は閉じるか次の出力で消える。
+	 * 保存時の単位が今の単位と違う期間があるタグ（`exportUnitNotes`、#1306）は、読み出しの後・
+	 * 保存の前にダイアログの中で確かめる（PR #1458 のオーナーのレビュー: CSV を渡した先でも
+	 * 換算していないと分かるように）。選べるのは「CSV と単位の注記のファイルを保存」（推奨・
+	 * 既定）、「CSV だけ保存」、「やめる」（保存せずダイアログに戻る）。注記のファイルは
+	 * `buildUnitNotesCsv`（CSV の列・行の形は変えない）。保存した後もダイアログを閉じずに注記を
+	 * 出す。注記は閉じるか次の出力で消える。確かめている間に閉じたら「やめる」と同じ。
 	 */
 	import { onDestroy, untrack } from 'svelte';
 	import { Modal } from '@banto/ui';
@@ -40,8 +43,11 @@
 		snapshotTagInfo,
 		exportTimeLabel,
 		exportUnitNotes,
+		buildUnitNotesCsv,
+		unitNotesFileName,
 		type ExportChoice,
-		type ExportTagInfo
+		type ExportTagInfo,
+		type UnitNotesChoice
 	} from '#lib/historical/exportCsv.js';
 	import type { HistoryRange } from '#lib/historical/historyLogic.js';
 	import type { ExportStat } from '#lib/banto/collectAdmin.js';
@@ -72,7 +78,27 @@
 	let errorText = $state<string | null>(null);
 	// 保存した CSV の、保存時の単位が今と違う期間の注記（空 = 無い）。
 	let unitNotes = $state<string[]>([]);
+	// 保存の前に確かめている単位の注記（`null` = 確かめていない）と、その答えを返す口。
+	let confirmNotes = $state<string[] | null>(null);
+	let answerConfirm: ((choice: UnitNotesChoice) => void) | null = null;
 	let controller: AbortController | null = null;
+
+	/** 保存の前に単位の違う期間を確かめる（閉じた・中止したら `cancel`）。 */
+	function askUnitNotes(notes: string[], signal: AbortSignal): Promise<UnitNotesChoice> {
+		return new Promise((resolve) => {
+			const finish = (choice: UnitNotesChoice) => {
+				signal.removeEventListener('abort', onAbort);
+				answerConfirm = null;
+				confirmNotes = null;
+				resolve(choice);
+			};
+			const onAbort = () => finish('cancel');
+			if (signal.aborted) return finish('cancel');
+			signal.addEventListener('abort', onAbort);
+			answerConfirm = finish;
+			confirmNotes = notes;
+		});
+	}
 
 	const choice = $derived<ExportChoice>(
 		mode === 'raw' ? { mode: 'raw' } : { mode: 'interval', intervalMs, stat }
@@ -142,10 +168,20 @@
 				save: async (readout) => {
 					if (readout.state !== 'ready') return { kind: 'unavailable' as const };
 					const csv = buildExportCsv(readout.data, snapInfo);
+					const notes = exportUnitNotes(readout.data, snapInfo);
+					const notesCsv = buildUnitNotesCsv(readout.data, snapInfo);
+					const fileName = exportFileName(snapGroup, snapChoice);
+					let notesFile: { fileName: string; content: string } | undefined;
+					if (notes.length > 0 || notesCsv !== null) {
+						const answer = await askUnitNotes(notes, mine.signal);
+						if (answer === 'cancel') return { kind: 'declined' as const };
+						if (answer === 'withNotes' && notesCsv !== null)
+							notesFile = { fileName: unitNotesFileName(fileName), content: notesCsv };
+					}
 					return {
 						kind: 'saved' as const,
-						saved: await saveCsvFile(exportFileName(snapGroup, snapChoice), csv),
-						notes: exportUnitNotes(readout.data, snapInfo)
+						saved: await saveCsvFile(fileName, csv, notesFile),
+						notes
 					};
 				}
 			});
@@ -154,6 +190,8 @@
 				errorText = EXPORT_UNAVAILABLE_MESSAGE;
 				return;
 			}
+			// 「やめる」: 保存せずダイアログに戻る。
+			if (outcome.result.kind === 'declined') return;
 			const saved = outcome.result.saved;
 			if (!saved.saved) {
 				onclose();
@@ -163,6 +201,15 @@
 				'success',
 				saved.fileName ? `${saved.fileName} に保存しました` : 'CSV を出力しました'
 			);
+			if (saved.notesFileName) {
+				toastStore.push('success', `${saved.notesFileName} に単位の注記を保存しました`);
+			}
+			if (saved.notesFailed) {
+				toastStore.push(
+					'error',
+					'単位の注記のファイルを保存できませんでした（CSV は保存しました）'
+				);
+			}
 			if (outcome.result.notes.length > 0) {
 				unitNotes = outcome.result.notes;
 				return;
@@ -242,6 +289,17 @@
 		{#if errorText !== null}
 			<p class="error" role="alert">{errorText}</p>
 		{/if}
+		{#if confirmNotes !== null}
+			<div class="unit-notes" role="alert">
+				<p>
+					この期間には、保存時の単位が今の設定と違う値があります。値は換算せずに、見出しは今の単位で出します。CSV
+					を渡す先でも分かるよう、単位の注記のファイルも保存できます。
+				</p>
+				{#each confirmNotes as note (note)}
+					<p>{note}</p>
+				{/each}
+			</div>
+		{/if}
 		{#if unitNotes.length > 0}
 			<div class="unit-notes" role="status">
 				<p>CSV を保存しました。次の点に注意してください。</p>
@@ -251,14 +309,30 @@
 			</div>
 		{/if}
 
-		<div class="actions">
-			<button type="button" onclick={onclose}>
-				{unitNotes.length > 0 ? '閉じる' : 'キャンセル'}
-			</button>
-			<button type="submit" class="primary" disabled={busy || selectedTagIds.length === 0}>
-				{busy ? '出力しています…' : '出力'}
-			</button>
-		</div>
+		{#if confirmNotes !== null}
+			<div class="actions">
+				<button type="button" onclick={() => answerConfirm?.('cancel')}>やめる</button>
+				<button type="button" onclick={() => answerConfirm?.('csvOnly')}>CSV だけ保存</button>
+				<!-- svelte-ignore a11y_autofocus -->
+				<button
+					type="button"
+					class="primary"
+					autofocus
+					onclick={() => answerConfirm?.('withNotes')}
+				>
+					CSV と単位の注記のファイルを保存
+				</button>
+			</div>
+		{:else}
+			<div class="actions">
+				<button type="button" onclick={onclose}>
+					{unitNotes.length > 0 ? '閉じる' : 'キャンセル'}
+				</button>
+				<button type="submit" class="primary" disabled={busy || selectedTagIds.length === 0}>
+					{busy ? '出力しています…' : '出力'}
+				</button>
+			</div>
+		{/if}
 	</form>
 </Modal>
 
@@ -353,6 +427,7 @@
 
 	.actions {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: flex-end;
 		gap: 0.5rem;
 	}

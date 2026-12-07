@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { HISTORY_MAX_WINDOW_MS, type CollectExport } from '../banto/collectAdmin';
 import {
 	buildExportCsv,
+	buildUnitNotesCsv,
 	exportFileBase,
 	exportFileName,
 	exportKey,
@@ -9,7 +10,8 @@ import {
 	exportTimeLabel,
 	exportUnitNotes,
 	runExport,
-	snapshotTagInfo
+	snapshotTagInfo,
+	unitNotesFileName
 } from './exportCsv';
 
 const BOM = '﻿';
@@ -333,5 +335,101 @@ describe('exportUnitNotes（保存時の単位が今と違う期間の注記、#
 		).toEqual([
 			'圧力: この期間の一部は保存時の単位が今の設定と違います（保存時: 単位なし、今: kPa）。値はそのまま出力しています。'
 		]);
+	});
+});
+
+describe('buildUnitNotesCsv（単位の注記のファイル、PR #1458 のオーナーのレビュー）', () => {
+	const info = (tagId: number) => ({ name: tagId === 1 ? '圧力' : `タグ ${tagId}` });
+	const t0 = local(2026, 12, 7, 8, 0, 0, 250);
+	const t1 = local(2026, 12, 7, 9, 30, 0, 500);
+	const t2 = local(2026, 12, 7, 10, 0, 0);
+	const lines = (csv: string | null) => {
+		expect(csv?.startsWith(BOM)).toBe(true);
+		return csv!.slice(BOM.length).trimEnd().split(/\r?\n/);
+	};
+
+	it('今の単位と違う区間ごとに 1 行。タグは CSV の列の見出し、時刻は CSV と同じ書式（interval は秒まで）', () => {
+		const csv = buildUnitNotesCsv(
+			{
+				mode: 'interval',
+				tags: [
+					{
+						tagId: 1,
+						simulation: false,
+						unit: 'kPa',
+						unitSpans: [
+							{ fromMs: t0, toMs: t1, unit: 'MPa' },
+							{ fromMs: t1, toMs: t2, unit: 'kPa' }
+						]
+					},
+					{
+						tagId: 2,
+						simulation: false,
+						unit: null,
+						unitSpans: [{ fromMs: t2, toMs: t2, unit: '' }]
+					},
+					{
+						tagId: 3,
+						simulation: false,
+						unit: '',
+						unitSpans: [{ fromMs: t1, toMs: t2, unit: 'degC' }]
+					}
+				]
+			},
+			info
+		);
+		expect(lines(csv)).toEqual([
+			'タグ,期間の始め,期間の終わり,保存時の単位,今の単位,備考',
+			'圧力 [kPa],2026/12/07 08:00:00,2026/12/07 09:30:00,MPa,kPa,値は換算していません',
+			'タグ 3,2026/12/07 09:30:00,2026/12/07 10:00:00,degC,,値は換算していません'
+		]);
+	});
+
+	it('raw は CSV の時刻と同じくミリ秒付き。保存時が単位なしなら空', () => {
+		const csv = buildUnitNotesCsv(
+			{
+				mode: 'raw',
+				tags: [
+					{
+						tagId: 1,
+						simulation: false,
+						unit: 'kPa',
+						unitSpans: [{ fromMs: t0, toMs: t1, unit: null }]
+					}
+				]
+			},
+			info
+		);
+		expect(lines(csv)[1]).toBe(
+			'圧力 [kPa],2026/12/07 08:00:00.250,2026/12/07 09:30:00.500,,kPa,値は換算していません'
+		);
+	});
+
+	it('違う区間が無ければ null', () => {
+		expect(
+			buildUnitNotesCsv(
+				{
+					mode: 'raw',
+					tags: [
+						{
+							tagId: 1,
+							simulation: false,
+							unit: 'kPa',
+							unitSpans: [{ fromMs: 0, toMs: 1, unit: 'kPa' }]
+						},
+						{ tagId: 2, simulation: false, unit: null, unitSpans: [] }
+					]
+				},
+				info
+			)
+		).toBeNull();
+	});
+
+	it('ファイル名は CSV の名前の拡張子より前に付ける', () => {
+		expect(unitNotesFileName('ライン1-1分-平均_20261207_0800.csv')).toBe(
+			'ライン1-1分-平均_20261207_0800_単位の注記.csv'
+		);
+		expect(unitNotesFileName('a.CSV')).toBe('a_単位の注記.csv');
+		expect(unitNotesFileName('noext')).toBe('noext_単位の注記.csv');
 	});
 });
