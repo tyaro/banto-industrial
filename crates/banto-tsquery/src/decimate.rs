@@ -106,7 +106,7 @@ use crate::files::candidate_files;
 use crate::plan::{close_plans, plan_files, FilePlan};
 use crate::raw::visit_file_rows;
 use crate::types::{Bin, BinValue, DecimatedRange, UnitSpan};
-use crate::units::{BinUnits, SpanBuilder, UnitTally};
+use crate::units::{BinUnits, SpanBuilder};
 
 /// Upper bound on `target_bins`, guarding the `Vec` allocation in
 /// `fetch_binned`/`build_gap_bins` (`num_bins x tag_keys.len()`) against a
@@ -557,8 +557,9 @@ pub(crate) fn add_sample(slot: &mut SumAccumulator, value: f64) {
 /// raw values (`crate::archive_decimate`), so a bin's sum is the same
 /// compensated sum of the same values in the same order on either tier.
 /// `check(ptime_ms)` runs on every row first (the second tier's gap check; an
-/// error stops the read). Returns which tags got a value and the file's units
-/// of them, or `None` if the file never described `group_key`.
+/// error stops the read). Returns the bins and tags that got a value (`(bin,
+/// tag)`, each once - rows come in `ptime` order) and the file's units of the tags, or `None` if the file
+/// never described `group_key`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sum_file_rows(
     reader: &TsReader,
@@ -570,9 +571,11 @@ pub(crate) async fn sum_file_rows(
     acc: &mut [Vec<SumAccumulator>],
     max_values: usize,
     check: &(dyn Fn(i64) -> Result<(), TsQueryError> + Sync),
-) -> Result<Option<(Vec<bool>, Vec<Option<String>>)>, TsQueryError> {
+) -> Result<Option<(Vec<(usize, usize)>, Vec<Option<String>>)>, TsQueryError> {
     let num_bins = acc.len();
-    let mut contributed = vec![false; tag_keys.len()];
+    // 行は時刻の順なので、タグごとに最後に記した区間と違えば記す（区間は戻らないので重複なし）。
+    let mut last_bin: Vec<Option<usize>> = vec![None; tag_keys.len()];
+    let mut contributed: Vec<(usize, usize)> = Vec::new();
     let units = visit_file_rows(
         reader,
         group_key,
@@ -587,7 +590,10 @@ pub(crate) async fn sum_file_rows(
             for (tag, (slot, value)) in acc[index].iter_mut().zip(values).enumerate() {
                 if let Some(value) = *value {
                     add_sample(slot, value);
-                    contributed[tag] = true;
+                    if last_bin[tag] != Some(index) {
+                        last_bin[tag] = Some(index);
+                        contributed.push((index, tag));
+                    }
                 }
             }
             Ok(())
@@ -602,34 +608,29 @@ pub(crate) async fn sum_file_rows(
 /// non-NULL sample; the sum is not fetched and left `0`). Used by
 /// [`fetch_binned`] (envelope) and [`crate::stats`]'s `read_binned_min_max`.
 ///
-/// `units` (統計の経路だけ渡す): ファイルごとに、値を出したタグをそのファイルの単位
-/// （`FilePlan::units`）で数える（範囲全体の [`TsQueryError::MixedUnit`]、`crate::units`）。
+/// `units`: ファイルごとに、値を出した区間・タグをそのファイルの単位（`FilePlan::units`）で
+/// 数える（単位の区間、`crate::units`。断らない）。
 pub(crate) async fn fetch_accumulated(
     plans: &[FilePlan],
     tag_keys: &[String],
     from_ms: i64,
     to_ms: i64,
     bin_ms: i64,
-    mut units: Option<&mut UnitTally>,
+    units: &mut BinUnits,
 ) -> Result<(Vec<i64>, Vec<Vec<SumAccumulator>>), TsQueryError> {
     let starts = bin_starts(from_ms, to_ms, bin_ms)?;
     let num_bins = starts.len();
     let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_keys.len()]; num_bins];
     for plan in plans {
-        let contributed = accumulate_plan(
+        accumulate_plan(
             plan,
             from_ms,
             (from_ms, to_ms),
             bin_ms,
             &mut acc,
-            &mut |_, _| {},
+            &mut |bin, tag| units.observe(bin, tag, plan.units.get(tag)),
         )
         .await?;
-        if let Some(units) = units.as_deref_mut() {
-            for (tag, _) in contributed.iter().enumerate().filter(|(_, c)| **c) {
-                units.observe(tag, plan.units.get(tag), tag_keys)?;
-            }
-        }
     }
     Ok((starts, acc))
 }

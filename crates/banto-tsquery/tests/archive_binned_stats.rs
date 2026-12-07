@@ -177,7 +177,7 @@ async fn binned_stats_from_the_archive_match_the_tstore() {
             .await
             .unwrap_or_else(|err| panic!("{label}: {err}"));
         assert_eq!(min_max_count(&got), min_max_count(want), "{label}");
-        assert_eq!(got.units, want.units, "{label}");
+        assert_eq!(got.unit_spans, want.unit_spans, "{label}");
         assert!(got
             .bins
             .iter()
@@ -283,7 +283,11 @@ async fn cancelling_values_average_the_same_on_every_path() {
         let s = stats.bins[0].tags[0].unwrap();
         assert_eq!((s.sum, s.count), (1.0, 3), "{label}");
         assert_eq!(s.avg, 1.0 / 3.0, "{label}");
-        assert_eq!(stats.units, vec![Some("kWh".to_string())], "{label}");
+        assert_eq!(
+            span_units(&stats.unit_spans),
+            vec![vec![Some("kWh".to_string())]],
+            "{label}"
+        );
         let min_max = query
             .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
             .await
@@ -356,7 +360,11 @@ async fn cancelling_values_across_a_file_boundary_average_the_same_on_every_path
         assert_eq!((s.sum, s.count), (1.0, 3), "{label}");
         assert_eq!(s.avg, 1.0 / 3.0, "{label}");
         assert_eq!((s.min, s.max), (-1e16, 1e16), "{label}");
-        assert_eq!(stats.units, vec![Some("kWh".to_string())], "{label}");
+        assert_eq!(
+            span_units(&stats.unit_spans),
+            vec![vec![Some("kWh".to_string())]],
+            "{label}"
+        );
     };
     check(TsQuery::new(dir.path()), "置き場なし").await;
     check(with_archive(dir.path()), "書き出す前（置き場あり）").await;
@@ -471,14 +479,24 @@ async fn check_sum_only(
     assert_eq!(stats.bins[0].tags[0].unwrap().avg, 1.0 / 3.0);
 }
 
+/// Each tag's stored units in its spans' order (`unit_spans`).
+fn span_units(spans: &[Vec<banto_tsquery::UnitSpan>]) -> Vec<Vec<Option<String>>> {
+    spans
+        .iter()
+        .map(|tag| tag.iter().map(|span| span.unit.clone()).collect())
+        .collect()
+}
+
 /// Day 1's t1 in MPa, day 2's in kPa (the change is at a file boundary, not
-/// inside a bin): any read whose range has t1 values of both days is
-/// [`TsQueryError::MixedUnit`] - one bin over both days or a bin per day,
-/// hour-aligned (the aggregates for `read_binned_min_max`) or off the grid,
-/// `read_range` too, from SQLite (with and without the archive) and from
-/// Parquet. A range of one day returns that day's unit; t2 (no unit) is `None`.
+/// inside a bin): a read whose range has t1 values of both days is **not**
+/// refused (#1306, owner decision 2026-12-07: a unit change is usually a
+/// relabel) - one bin over both days or a bin per day, hour-aligned (the
+/// aggregates for `read_binned_min_max`) or off the grid, `read_range` too,
+/// from SQLite (with and without the archive) and from Parquet. The values
+/// are as stored and t1's unit spans give MPa then kPa. A range of one day
+/// has that day's unit only; t2 (no unit) has one `None` span.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_units_in_the_range_are_refused_and_one_is_returned() {
+async fn two_units_in_the_range_are_returned_as_unit_spans() {
     let dir = TempDir::new("archive-binned-stats-units");
     let clock = clock_at(S);
     for (day, unit) in [(0, "MPa"), (1, "kPa")] {
@@ -504,7 +522,10 @@ async fn two_units_in_the_range_are_refused_and_one_is_returned() {
     let names = tstore_names(dir.path());
     assert_eq!(names.len(), 2, "{names:?}");
     let keys = tag_keys(&["t2", "t1"]);
-    let mpa_kpa = vec![Some("MPa".to_string()), Some("kPa".to_string())];
+    let mixed = vec![
+        vec![None],
+        vec![Some("MPa".to_string()), Some("kPa".to_string())],
+    ];
     let end = S + DAY_MS + HOUR_MS - 1;
 
     for label in ["置き場なし", "tstore だけ", "2 段目"] {
@@ -519,39 +540,49 @@ async fn two_units_in_the_range_are_refused_and_one_is_returned() {
         } else {
             with_archive(dir.path())
         };
-        let mixed = |result: Result<_, TsQueryError>, what: &str| match result {
-            Err(TsQueryError::MixedUnit { tag_key, units }) => {
-                assert_eq!(tag_key, "t1", "{label} {what}");
-                assert_eq!(units, mpa_kpa, "{label} {what}");
-            }
-            Err(other) => panic!("{label} {what}: {other}"),
-            Ok(_) => panic!("{label} {what}: 断るはず"),
-        };
         for (from_ms, bin_ms) in [
             (S, 2 * DAY_MS),
             (S, DAY_MS),
             (S, HOUR_MS),
             (S + 1_234, HOUR_MS),
         ] {
-            let what = format!("{from_ms} {bin_ms}");
-            mixed(
-                query
-                    .read_binned_stats("g1", &keys, from_ms, end, bin_ms)
-                    .await
-                    .map(drop),
-                &format!("stats {what}"),
-            );
-            mixed(
-                query
-                    .read_binned_min_max("g1", &keys, from_ms, end, bin_ms)
-                    .await
-                    .map(drop),
-                &format!("min_max {what}"),
-            );
+            let what = format!("{label} {from_ms} {bin_ms}");
+            let stats = query
+                .read_binned_stats("g1", &keys, from_ms, end, bin_ms)
+                .await
+                .unwrap_or_else(|err| panic!("stats {what}: {err}"));
+            assert_eq!(span_units(&stats.unit_spans), mixed, "stats {what}");
+            // The values as stored (not converted): both days' 0..29 (the
+            // off-grid start drops day 1's first value, 0).
+            let (sum, count) = stats
+                .bins
+                .iter()
+                .filter_map(|bin| bin.tags[1])
+                .fold((0.0, 0), |(s, c), t| (s + t.sum, c + t.count));
+            let want_count = if from_ms == S { 60 } else { 59 };
+            assert_eq!((sum, count), (870.0, want_count), "stats {what}");
+            let min_max = query
+                .read_binned_min_max("g1", &keys, from_ms, end, bin_ms)
+                .await
+                .unwrap_or_else(|err| panic!("min_max {what}: {err}"));
+            assert_eq!(span_units(&min_max.unit_spans), mixed, "min_max {what}");
         }
-        mixed(
-            query.read_range("g1", &keys, S, end, None).await.map(drop),
-            "raw",
+        let raw = query
+            .read_range("g1", &keys, S, end, None)
+            .await
+            .unwrap_or_else(|err| panic!("raw {label}: {err}"));
+        assert_eq!(raw.rows.len(), 60, "{label}");
+        assert_eq!(span_units(&raw.unit_spans), mixed, "raw {label}");
+        let t1 = &raw.unit_spans[1];
+        assert_eq!(
+            (t1[0].from_ms, t1[0].to_ms, t1[1].from_ms, t1[1].to_ms),
+            (S, S + 29 * 60_000, S + DAY_MS, S + DAY_MS + 29 * 60_000),
+            "raw {label}"
+        );
+        assert_eq!(
+            (raw.unit_spans[0][0].from_ms, raw.unit_spans[0][0].to_ms),
+            (S, S + DAY_MS + 29 * 60_000),
+            "raw {label}"
         );
 
         // One day: its own unit.
@@ -559,24 +590,28 @@ async fn two_units_in_the_range_are_refused_and_one_is_returned() {
             (S, S + DAY_MS - 1, "MPa"),
             (S + DAY_MS, S + 2 * DAY_MS - 1, "kPa"),
         ] {
-            let want = vec![None, Some(unit.to_string())];
+            let want = vec![vec![None], vec![Some(unit.to_string())]];
             let stats = query
                 .read_binned_stats("g1", &keys, from_ms, to_ms, HOUR_MS)
                 .await
                 .unwrap();
-            assert_eq!(stats.units, want, "{label} stats {unit}");
+            assert_eq!(span_units(&stats.unit_spans), want, "{label} stats {unit}");
             let first = stats.bins[0].tags[1].unwrap();
             assert_eq!((first.sum, first.count), (435.0, 30), "{label}");
             let min_max = query
                 .read_binned_min_max("g1", &keys, from_ms, to_ms, HOUR_MS)
                 .await
                 .unwrap();
-            assert_eq!(min_max.units, want, "{label} min_max {unit}");
+            assert_eq!(
+                span_units(&min_max.unit_spans),
+                want,
+                "{label} min_max {unit}"
+            );
             let raw = query
                 .read_range("g1", &keys, from_ms, to_ms, None)
                 .await
                 .unwrap();
-            assert_eq!(raw.units, want, "{label} raw {unit}");
+            assert_eq!(span_units(&raw.unit_spans), want, "{label} raw {unit}");
             assert_eq!(raw.rows.len(), 30, "{label}");
         }
         // t2 alone (no unit on either day) over both days.
@@ -585,7 +620,7 @@ async fn two_units_in_the_range_are_refused_and_one_is_returned() {
             .await
             .unwrap();
         assert_eq!(t2.bins[0].tags[0].unwrap().count, 60, "{label}");
-        assert_eq!(t2.units, vec![None], "{label}");
+        assert_eq!(span_units(&t2.unit_spans), vec![vec![None]], "{label}");
     }
 }
 

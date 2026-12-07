@@ -116,21 +116,18 @@
 //! ## 単位の確かめ（どの経路でも）
 //!
 //! 区間ごとに、寄せる各片（SQLite の元の列〔`tstore_columns` の `unit`〕、Parquet の生の値・
-//! 集計の列〔メタデータの `unit`〕）の同じタグの単位を比べ、違えば合わせずに
-//! [`TsQueryError::MixedUnit`]（`banto_tarchive::agg_route` の約束。1 MPa と 2000 kPa を
-//! 合わせない）。単位が `None` どうしは同じ、`None` と `Some` は違う。値の無い元・別の区間の元は
-//! 比べない。1 つずつ寄せる元は、元の範囲の区間だけの下書き（`BinWindow`）に寄せてから単位を
-//! 確かめて合わせる（`Grid::merge`）。重なる元を突き合わせた行は、その行を出した元の単位で
-//! 確かめる。素通しの区間は生の行 1 つなので比べるものが無い。
+//! 集計の列〔メタデータの `unit`〕）の同じタグの単位を覚える（`crate::units::BinUnits`）。
+//! 単位が `None` どうしは同じ、`None` と `Some` は違う。値の無い元は数えない。1 つずつ寄せる元は、元の範囲の区間だけの下書き（`BinWindow`）に寄せてから単位を
+//! 覚えて合わせる（`Grid::put_window`）。重なる元を突き合わせた行は、その行を出した元の単位で
+//! 覚える。素通しの区間は生の行 1 つなので比べるものが無い。
 //!
 //! 間引き（[`Fold::Envelope`]）は区間の中だけで覚え、**断らず、値も落とさない**（#1306 読み出し
 //! ③c-2a、2026-12-07 オーナー決定。③c-2 の再レビューで「単位の変更はたいてい表示の付け直し」
 //! として、混ざった区間も保存した値のまま 1 つの min/max にする〔換算しない〕）。区間ごとの単位
 //! から、タグごとの単位の区間（[`DecimatedRange::unit_spans`]、点の時刻で両端を含む。単位の
 //! 混ざった区間の点は両方の単位の区間に入る）を返す。素通しは行を出した元の単位から作る。統計（[`Fold::MinMax`]・
-//! [`Fold::Sums`]）は同じ比べ方を範囲全体で行い（区間が違っても 2 つの単位は
-//! [`TsQueryError::MixedUnit`]）、列ごとの単位を返す（`crate::units`、#1306 読み出し ③b-3 の
-//! オーナーのレビュー。変えない）。
+//! [`Fold::Sums`]）も同じく断らず、区間の頭の時刻で単位の区間を返す（`BinnedStats::unit_spans`。
+//! #1306 読み出し ③c、2026-12-07 オーナー決定で範囲全体の確かめ〔`MixedUnit`〕をやめた）。
 //!
 //! ## 任意の開始時刻（読み出し ③c-2a、2026-12-07 オーナー決定）
 //!
@@ -336,14 +333,15 @@ pub(crate) async fn read_binned_stats(
         async |query: &Query<'_>| {
             let pieces = query.collect_pieces().await?;
             let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-            let (acc, units, _) = query
+            let (acc, units) = query
                 .bin_pieces(&pieces, bin_ms, starts.len(), fold)
                 .await?;
+            let unit_spans = units.finish(&starts, &acc);
             Ok(BinnedAcc {
                 starts,
                 acc,
                 gaps: raw_gaps(query.gaps),
-                units,
+                unit_spans,
             })
         },
     )
@@ -351,25 +349,24 @@ pub(crate) async fn read_binned_stats(
 }
 
 /// [`read_binned_stats`] の結果（区間の頭、区間ごと・タグごとの寄せた値、隠さなかった欠測、
-/// 列ごとの単位〔値の無いタグは `None`〕）。
+/// 列ごとの単位の区間〔`BinnedStats::unit_spans`〕）。
 pub(crate) struct BinnedAcc {
     pub(crate) starts: Vec<i64>,
     pub(crate) acc: Vec<Vec<SumAccumulator>>,
     pub(crate) gaps: Vec<RawGap>,
-    pub(crate) units: Vec<Option<String>>,
+    pub(crate) unit_spans: Vec<Vec<UnitSpan>>,
 }
 
 /// 区間に何を寄せるか（[`Query::bin_pieces`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fold {
-    /// 間引きの包絡（`min`・`max`）。集計を使い、単位は区間ごとに確かめる（範囲全体で断るかは
-    /// ③c でオーナーと決める）。
+    /// 間引きの包絡（`min`・`max`）。集計を使う。
     Envelope,
-    /// 統計の `min`・`max`・`count` だけ（和は求めない）。集計を使い、単位は範囲全体で確かめる。
+    /// 統計の `min`・`max`・`count` だけ（和は求めない）。集計を使う。
     MinMax,
     /// 統計の全部（和も）。和は生の値から補償付きで足すので**集計を使わない**（集計の桶の `sum`
     /// は桶ごとに丸めた和で、打ち消しのある値で生の値の和と違う。#1306 読み出し ③b-3 の
-    /// オーナーのレビュー）。単位は範囲全体で確かめる。
+    /// オーナーのレビュー）。
     Sums,
 }
 
@@ -380,10 +377,6 @@ impl Fold {
 
     fn uses_aggregates(self) -> bool {
         self != Fold::Sums
-    }
-
-    fn range_wide_units(self) -> bool {
-        self != Fold::Envelope
     }
 }
 
@@ -761,7 +754,7 @@ impl<'a> Query<'a> {
 
         let bin_ms = fit_width(from_ms, to_ms, bin_ms, target_bins);
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-        let (acc, _, units) = self
+        let (acc, units) = self
             .bin_pieces(pieces, bin_ms, starts.len(), Fold::Envelope)
             .await?;
         // 単位の混ざった区間・タグも値はそのまま（`DecimatedRange::unit_spans`）。
@@ -781,20 +774,19 @@ impl<'a> Query<'a> {
     /// 区間の格子 `from_ms + i * bin_ms`（`num_bins` 個）に元を寄せる（素通しでない間引きと
     /// 統計で共通。モジュール冒頭の「Where the bins are computed」「集計から寄せる」「単位の
     /// 確かめ」）。[`Fold::Sums`] なら区間ごとの和も寄せ（SQLite も Parquet も生の値の補償付きの
-    /// 和。集計は使わない）、[`Fold::Envelope`] 以外は単位を範囲全体で確かめる。
-    /// 列ごとの単位（値の無いタグは `None`）も返す（`Envelope` では使わない）。
+    /// 和。集計は使わない）。区間ごとの単位（[`BinUnits`]、単位の区間を作る）も返す。
     async fn bin_pieces(
         &self,
         pieces: &[Piece<'a>],
         bin_ms: i64,
         num_bins: usize,
         fold: Fold,
-    ) -> Result<(Vec<Vec<SumAccumulator>>, Vec<Option<String>>, BinUnits), TsQueryError> {
+    ) -> Result<(Vec<Vec<SumAccumulator>>, BinUnits), TsQueryError> {
         let from_ms = self.from_ms;
         let tag_count = self.tag_keys.len();
         let spans = self.spans(pieces);
         let with_sum = fold.with_sum();
-        let mut grid = Grid::new(num_bins, tag_count, fold.range_wide_units());
+        let mut grid = Grid::new(num_bins, tag_count);
         for group in overlap_groups(pieces) {
             match group.as_slice() {
                 [piece] => {
@@ -821,7 +813,7 @@ impl<'a> Query<'a> {
                             .await?
                         }
                     };
-                    grid.put_window(window.first, scratch, &piece.units, self.tag_keys)?;
+                    grid.put_window(window.first, scratch, &piece.units);
                 }
                 _ => {
                     let lo = group.iter().filter_map(|p| p.span).map(|s| s.0).min();
@@ -845,7 +837,7 @@ impl<'a> Query<'a> {
                         let Some(index) = bin_index(ptime_ms, from_ms, bin_ms, num_bins) else {
                             continue;
                         };
-                        // 行は後から書かれた元のまるごと: その元の単位で確かめる。
+                        // 行は後から書かれた元のまるごと: その元の単位で覚える。
                         let units = group
                             .iter()
                             .find(|p| p.order == order)
@@ -853,7 +845,7 @@ impl<'a> Query<'a> {
                             .unwrap_or_default();
                         for (tag, value) in values.into_iter().enumerate() {
                             if let Some(value) = value {
-                                grid.add(index, tag, value, units.get(tag), self.tag_keys)?;
+                                grid.add(index, tag, value, units.get(tag));
                             }
                         }
                     }
@@ -1338,51 +1330,21 @@ impl BinWindow {
 /// 区間ごと・タグごとの寄せた値と、その値を出した元の単位（モジュール冒頭の「単位の確かめ」）。
 struct Grid {
     acc: Vec<Vec<SumAccumulator>>,
-    /// 区間ごとの確かめ（間引き）では `acc` と同じ形。範囲全体の確かめ（統計）では区間 1 つ分
-    /// （`[0][tag]` だけ）。
+    /// `acc` と同じ形の、区間ごと・タグごとの単位（断らずに覚える）。
     units: BinUnits,
-    range_wide: bool,
 }
 
 impl Grid {
-    fn new(num_bins: usize, tag_count: usize, range_wide: bool) -> Self {
+    fn new(num_bins: usize, tag_count: usize) -> Self {
         Self {
             acc: vec![vec![None; tag_count]; num_bins],
-            units: BinUnits::new(if range_wide { 1 } else { num_bins }, tag_count),
-            range_wide,
+            units: BinUnits::new(num_bins, tag_count),
         }
     }
 
-    /// 寄せた値と、タグごとの単位（範囲全体で確かめたときだけ意味を持つ。値の無いタグは
-    /// `None`）と、区間ごとの単位（間引きの単位の区間を作る。[`BinUnits::finish`]）。
-    fn finish(self) -> (Vec<Vec<SumAccumulator>>, Vec<Option<String>>, BinUnits) {
-        let units = if self.range_wide {
-            self.units.units_of_bin(0)
-        } else {
-            vec![None; self.acc.first().map_or(0, Vec::len)]
-        };
-        (self.acc, units, self.units)
-    }
-
-    /// 区間 `bin` のタグ `tag` に単位 `unit` の値を寄せる前の確かめ（先に寄せた値と同じ単位か）。
-    /// 範囲全体で確かめるなら、区間によらず先に寄せた値と比べ、違えば
-    /// [`TsQueryError::MixedUnit`]。間引き（区間ごと）は断らず、その区間・タグの単位を両方
-    /// 覚える（値はそのまま。#1306 読み出し ③c-2）。比べ方は `crate::units` と同じ。
-    fn check_unit(
-        &mut self,
-        bin: usize,
-        tag: usize,
-        unit: Option<&Option<String>>,
-        tag_keys: &[String],
-    ) -> Result<(), TsQueryError> {
-        let bin = if self.range_wide { 0 } else { bin };
-        match self.units.observe(bin, tag, unit) {
-            Some(units) if self.range_wide => Err(TsQueryError::MixedUnit {
-                tag_key: tag_keys[tag].clone(),
-                units: units.into(),
-            }),
-            _ => Ok(()),
-        }
+    /// 寄せた値と、区間ごとの単位（単位の区間を作る。[`BinUnits::finish`]）。
+    fn finish(self) -> (Vec<Vec<SumAccumulator>>, BinUnits) {
+        (self.acc, self.units)
     }
 
     /// 1 つの元の下書き: `window` の区間の、それまでに寄せた値の写し。元の値はこれに足す
@@ -1394,39 +1356,30 @@ impl Grid {
     }
 
     /// 1 つの元を寄せた下書き（[`Self::window`]、`first` 番目の区間から）を戻す。件数が
-    /// 増えた区間・タグ（その元が値を出した）だけ、元の単位を確かめる。
+    /// 増えた区間・タグ（その元が値を出した）だけ、元の単位を覚える（単位が違っても断らない。
+    /// #1306 読み出し ③c-2）。
     fn put_window(
         &mut self,
         first: usize,
         scratch: Vec<Vec<SumAccumulator>>,
         units: &[Option<String>],
-        tag_keys: &[String],
-    ) -> Result<(), TsQueryError> {
+    ) {
         for (offset, slots) in scratch.into_iter().enumerate() {
             let bin = first + offset;
             for (tag, slot) in slots.into_iter().enumerate() {
                 let count = |slot: &SumAccumulator| slot.map_or(0, |(_, _, count, _)| count);
                 if count(&slot) != count(&self.acc[bin][tag]) {
-                    self.check_unit(bin, tag, units.get(tag), tag_keys)?;
+                    self.units.observe(bin, tag, units.get(tag));
                 }
                 self.acc[bin][tag] = slot;
             }
         }
-        Ok(())
     }
 
-    /// 重なる元を突き合わせた行の 1 つの値を、その行の元の単位で確かめて寄せる。
-    fn add(
-        &mut self,
-        bin: usize,
-        tag: usize,
-        value: f64,
-        unit: Option<&Option<String>>,
-        tag_keys: &[String],
-    ) -> Result<(), TsQueryError> {
-        self.check_unit(bin, tag, unit, tag_keys)?;
+    /// 重なる元を突き合わせた行の 1 つの値を、その行の元の単位を覚えて寄せる。
+    fn add(&mut self, bin: usize, tag: usize, value: f64, unit: Option<&Option<String>>) {
+        self.units.observe(bin, tag, unit);
         add_sample(&mut self.acc[bin][tag], value);
-        Ok(())
     }
 }
 

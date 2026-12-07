@@ -22,10 +22,11 @@
 //! later-written source's whole row wins) rather than concatenated. This
 //! module's [`read_file`] is that path's tstore tier.
 //!
-//! Units ([`RawRange::units`], `crate::units`): each file's stored unit of a
-//! tag counts only if that file gave the tag a value; two different units of
-//! one tag in the range are [`TsQueryError::MixedUnit`] (the period CSV must
-//! not list `1` MPa and `2000` kPa under one header).
+//! Units ([`RawRange::unit_spans`], `crate::units`): each row's value of a
+//! tag is put in a span of that file's stored unit of the tag. A unit that
+//! changes inside the range is not an error (#1306, owner decision
+//! 2026-12-07: a unit change is usually a relabel, the values are returned as
+//! stored and the caller notes the differing spans).
 //!
 //! A candidate file whose `TsReader::open` fails with
 //! `banto_tstore::TstoreError::Uninitialized` (writer created the file but
@@ -40,7 +41,7 @@ use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::file_name;
 use crate::types::{RawRange, RawRow};
-use crate::units::UnitTally;
+use crate::units::SpanBuilder;
 
 /// Default cap on [`crate::TsQuery::read_range`]'s total row count when the
 /// caller passes `None` for `max_rows`.
@@ -63,7 +64,7 @@ pub(crate) async fn read_range(
 
     let files = candidate_files(place, from_ms, to_ms)?;
     let mut rows: Vec<RawRow> = Vec::new();
-    let mut units = UnitTally::new(tag_keys.len());
+    let mut units = SpanBuilder::new(tag_keys.len());
 
     for file in &files {
         // Pinned on a `DataPlace::Managed` (#623 PR7 - `TsReader::open_in`).
@@ -88,14 +89,21 @@ pub(crate) async fn read_range(
         )
         .await;
         reader.close().await;
-        units.observe_rows(&rows[start..], &result?, tag_keys)?;
+        let file_units = result?;
+        for row in &rows[start..] {
+            for (tag, value) in row.values.iter().enumerate() {
+                if value.is_some() {
+                    units.push(tag, row.ptime_ms, file_units.get(tag).unwrap_or(&None));
+                }
+            }
+        }
     }
 
     Ok(RawRange {
         tag_keys: tag_keys.to_vec(),
         rows,
         gaps: Vec::new(),
-        units: units.into_units(),
+        unit_spans: units.finish(),
     })
 }
 

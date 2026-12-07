@@ -29,12 +29,12 @@ pub struct RawRange {
     /// 「読めないが誤りにはならなかった」欠測。完全な出力を約束する呼び手は
     /// 空でなければ断ること。「そもそも記録が無い」期間は空のまま。
     pub gaps: Vec<RawGap>,
-    /// `tag_keys` の順に、`rows` に値を出した元の**保存時の単位**（tstore の
-    /// `tstore_columns.unit`、Parquet のメタデータの列の `unit`。#1306 読み出し ③b-3 の
-    /// オーナーのレビュー）。範囲の中で同じタグに 2 つ以上の単位があれば読みが
-    /// [`crate::TsQueryError::MixedUnit`] になるので、ここは 1 つ。値の無いタグと単位なしの
-    /// タグは `None`。
-    pub units: Vec<Option<String>>,
+    /// `tag_keys` の順に、`rows` に値を出した元の**保存時の単位**の区間の並び（tstore の
+    /// `tstore_columns.unit`、Parquet のメタデータの列の `unit`。`crate::units`、#1306 読み出し
+    /// ③c、2026-12-07 オーナー決定）。区間は値のある行の時刻（[`RawRow::ptime_ms`]）で表し、
+    /// 両端を含む。範囲の途中で単位が変わっても読みは断らず、値はそのまま（換算しない）で、
+    /// 区間が単位ごとに分かれる。値の無いタグは空。後から書かれた元に負けた行は数えない。
+    pub unit_spans: Vec<Vec<UnitSpan>>,
 }
 
 /// 読めなかった元の欠測（[`RawRange::gaps`]）。
@@ -106,15 +106,15 @@ pub struct DecimatedRange {
     /// 読み出し ③c-2a、2026-12-07 オーナー決定）。区間は点の時刻（[`Bin::ptime_ms`]）で
     /// 表し、両端を含む: その区間に時刻のある値の点は、その単位で保存された値から作った。
     /// 単位が 1 つなら区間も 1 つ、値の無いタグは空。間引きは範囲の中で単位が変わっても
-    /// 断らない（[`crate::TsQuery::read_range`]・`read_binned_stats` の範囲全体の
-    /// [`crate::TsQueryError::MixedUnit`] とは違う）。1 つの区間（bin）の中で同じタグの単位が
+    /// 断らない（[`RawRange::unit_spans`]・[`BinnedStats::unit_spans`] と同じ）。1 つの区間（bin）の中で同じタグの単位が
     /// 違っても値は落とさず、保存した値のまま 1 つの `min`・`max` にする（換算しない。単位の
     /// 変更はたいてい表示の付け直し、#1306 読み出し ③c-2 のオーナーの再レビュー）。その区間の
     /// 点の時刻は、寄せた順に両方の単位の区間に入る。置き場を渡さない読みでも埋める。
     pub unit_spans: Vec<Vec<UnitSpan>>,
 }
 
-/// 単位の区間（[`DecimatedRange::unit_spans`]）。
+/// 単位の区間（[`DecimatedRange::unit_spans`]・[`RawRange::unit_spans`]・
+/// [`BinnedStats::unit_spans`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitSpan {
     /// 区間の最初の点の時刻（含む）。
@@ -221,8 +221,9 @@ pub struct BinnedStats {
     /// 隠さなかった欠測（[`RawRange::gaps`] と同じ約束）。その時刻の区間は値が無いので
     /// `None` のまま。置き場を渡さない読みでは常に空。
     pub gaps: Vec<RawGap>,
-    /// `tag_keys` の順に、値を寄せた元の**保存時の単位**（[`RawRange::units`] と同じ約束:
-    /// 範囲の中で同じタグに 2 つ以上の単位があれば [`crate::TsQueryError::MixedUnit`]。値の
-    /// 無いタグと単位なしのタグは `None`）。
-    pub units: Vec<Option<String>>,
+    /// `tag_keys` の順に、値を寄せた元の**保存時の単位**の区間の並び（[`RawRange::unit_spans`]
+    /// と同じ約束。区間は値のある区間の頭の時刻〔[`StatBin::ptime_ms`]〕で表し、両端を含む。
+    /// 1 つの区間に同じタグの違う単位の値が寄っても値は落とさず〔換算しない〕、その区間の頭の
+    /// 時刻は寄せた順に両方の単位の区間に入る。値の無いタグは空）。
+    pub unit_spans: Vec<Vec<UnitSpan>>,
 }

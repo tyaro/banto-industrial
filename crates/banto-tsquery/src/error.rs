@@ -84,19 +84,6 @@ pub enum TsQueryError {
     /// internal).
     #[error("2 段目の置き場を読めません: {path}: {message}")]
     Archive { path: PathBuf, message: String },
-
-    /// 値を出した元（SQLite の列・Parquet の生の値・集計の列）の同じタグの単位が違う。合わせずに
-    /// 断る（`banto_tarchive` の `agg_route` の約束: 1 MPa と 2000 kPa を合わせない）。
-    /// [`crate::TsQuery::read_range`]・[`crate::TsQuery::read_binned_stats`]・
-    /// [`crate::TsQuery::read_binned_min_max`] は読んだ範囲全体で（どの経路でも。#1306 読み出し
-    /// ③b-3 のオーナーのレビュー）、[`crate::TsQuery::read_decimated`] の 2 段目の経路
-    /// （[`crate::TsQuery::with_archive`]、③b-1）は同じ区間の中だけで確かめる。`units` は
-    /// 食い違った 2 つ（`None` は単位なし）。
-    #[error("タグ {tag_key} の単位が元によって違うため、1 つの単位にそろえられません: {units:?}")]
-    MixedUnit {
-        tag_key: String,
-        units: Vec<Option<String>>,
-    },
 }
 
 impl From<sqlx::Error> for TsQueryError {

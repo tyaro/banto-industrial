@@ -141,9 +141,9 @@ impl TsQuery {
     /// §3.5): errors with [`TsQueryError::TooManyRows`] rather than
     /// returning a partial result if the total row count would exceed
     /// `max_rows` (`None` = [`DEFAULT_MAX_RAW_ROWS`]). For anything wider,
-    /// use [`Self::read_decimated`]. [`RawRange::units`] gives each tag's
-    /// stored unit; one tag with two different units anywhere in the range
-    /// is [`TsQueryError::MixedUnit`].
+    /// use [`Self::read_decimated`]. [`RawRange::unit_spans`] gives each
+    /// tag's stored units by time; a unit that changes inside the range is
+    /// not an error (the values are returned as stored, #1306).
     ///
     /// With [`Self::with_archive`], closed days are also read from the second
     /// tier (see the crate doc); `max_rows` then counts the merged result rows
@@ -263,8 +263,8 @@ impl TsQuery {
     ///
     /// `sum`/`avg` are a compensated sum of the raw values (never the
     /// 1-minute / 1-hour aggregates' `sum` - [`mod@stats`]).
-    /// [`BinnedStats::units`] gives each tag's stored unit; one tag with two
-    /// different units anywhere in the range is [`TsQueryError::MixedUnit`].
+    /// [`BinnedStats::unit_spans`] gives each tag's stored units by bin
+    /// start; a unit that changes inside the range is not an error (#1306).
     ///
     /// With [`Self::with_archive`], closed days are also read from the second
     /// tier (読み出し ③b-3: the same sources and routing as
