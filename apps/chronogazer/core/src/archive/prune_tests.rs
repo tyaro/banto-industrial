@@ -250,6 +250,109 @@ async fn a_write_between_the_precheck_and_the_lock_keeps_the_file() {
     assert!(data.path().join(D1_FILE).exists());
 }
 
+/// 外の確かめ（成果物の SHA-256 の読み直し）の後・ロックの下の判定の前に、成果物を**同じ大きさで**
+/// 差し替える（別のファイルを改名で置く）・その場で書き換える・同じ中身の写しに置き換える、の
+/// どれでも、ロックの下の跡（`FileStamp`）の見直しで断って元を残す。印の中身は変えないので、
+/// 大きさと世代と `written_at_ms` だけの見直しは通ってしまう形。パスと握ったフォルダの両方。
+///
+/// 反証: ロックの下で成果物の跡を比べないと、`replaced`・`rewritten` で元が消えて落ちる。
+#[tokio::test]
+async fn a_same_size_swap_of_an_artifact_after_the_precheck_keeps_the_file() {
+    for damage in ["replaced", "rewritten", "copied"] {
+        let parent = tempfile::tempdir().unwrap();
+        for (label, data, place, _root) in places(parent.path()) {
+            write_day(&data, DAY1_MS, 3).await;
+            close_at(&place, T0).await;
+            let manifest = valid_for(&data, D1_FILE).await.expect("世代 1");
+            let raw = raw_path(&data, &manifest, "g1");
+            let original = std::fs::read(&raw).unwrap();
+            let swap = async {
+                match damage {
+                    "replaced" => {
+                        let mut bytes = original.clone();
+                        let middle = bytes.len() / 2;
+                        bytes[middle] ^= 0xff;
+                        let temp = raw.with_extension("swap");
+                        std::fs::write(&temp, bytes).unwrap();
+                        std::fs::remove_file(&raw).unwrap();
+                        std::fs::rename(&temp, &raw).unwrap();
+                    }
+                    "rewritten" => {
+                        use std::io::{Seek, SeekFrom, Write};
+                        // 時刻の刻みより後に書く。
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        let middle = original.len() / 2;
+                        let mut file = std::fs::OpenOptions::new().write(true).open(&raw).unwrap();
+                        file.seek(SeekFrom::Start(middle as u64)).unwrap();
+                        file.write_all(&[original[middle] ^ 0xff]).unwrap();
+                        file.sync_all().unwrap();
+                    }
+                    _ => {
+                        // 中身は同じでも別のファイル（控えからの戻しの形）。安全側に断る。
+                        let temp = raw.with_extension("swap");
+                        std::fs::write(&temp, &original).unwrap();
+                        std::fs::remove_file(&raw).unwrap();
+                        std::fs::rename(&temp, &raw).unwrap();
+                    }
+                }
+                assert_eq!(
+                    std::fs::metadata(&raw).unwrap().len(),
+                    original.len() as u64
+                );
+            };
+            let report = prune_at_with(&place, T0 + 2 * DAY_MS, swap).await;
+            assert_eq!(
+                report.held,
+                held(D1_FILE, Hold::ChangedSinceCheck),
+                "{damage} {label}"
+            );
+            assert!(report.deleted.is_empty(), "{damage} {label}");
+            assert!(data.join(D1_FILE).exists(), "{damage} {label}");
+        }
+    }
+}
+
+/// 外の確かめの後に印の中身だけが変わる（同じ世代・同じ `written_at_ms` で、一覧のハッシュを
+/// 書き換えた印に置き換える）と、ロックの下の印の中身の見直しで断る。
+///
+/// 反証: ロックの下で世代と `written_at_ms` だけを比べると、元が消えて落ちる。
+#[tokio::test]
+async fn a_manifest_rewritten_with_the_same_generation_after_the_precheck_keeps_the_file() {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    write_day(data.path(), DAY1_MS, 3).await;
+    close_at(&place, T0).await;
+    let names = manifest_names(data.path());
+    assert_eq!(names.len(), 1, "{names:?}");
+    let marker = month_dir(data.path()).join(&names[0]);
+    let rewrite = async {
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        let files = json["files"].as_array_mut().expect("files");
+        let hash = files[0]["hash"].as_str().unwrap().to_string();
+        let flipped: String = hash
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i == 0 {
+                    if c == '0' {
+                        '1'
+                    } else {
+                        '0'
+                    }
+                } else {
+                    c
+                }
+            })
+            .collect();
+        files[0]["hash"] = serde_json::Value::String(flipped);
+        std::fs::write(&marker, serde_json::to_vec(&json).unwrap()).unwrap();
+    };
+    let report = prune_at_with(&place, T0 + 2 * DAY_MS, rewrite).await;
+    assert_eq!(report.held, held(D1_FILE, Hold::ChangedSinceCheck));
+    assert!(data.path().join(D1_FILE).exists());
+}
+
 /// 書き手が居るときも同じ条件（書き手のロックの下）。今日のファイル（書き手が開いている日付）は
 /// 候補にならず、書き出していない古い日付も残る。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
