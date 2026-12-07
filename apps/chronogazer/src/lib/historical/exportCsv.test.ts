@@ -11,7 +11,8 @@ import {
 	exportUnitNotes,
 	runExport,
 	snapshotTagInfo,
-	unitNotesFileName
+	unitNotesFileName,
+	savePairMessages
 } from './exportCsv';
 
 const BOM = '﻿';
@@ -431,5 +432,24 @@ describe('buildUnitNotesCsv（単位の注記のファイル、PR #1458 のオ�
 		);
 		expect(unitNotesFileName('a.CSV')).toBe('a_単位の注記.csv');
 		expect(unitNotesFileName('noext')).toBe('noext_単位の注記.csv');
+	});
+
+	it('組の保存の後に残す文: 名前のぶつかり・注記だけの失敗・ブラウザの確かめ', () => {
+		const base = { saved: true, fileName: 'a.csv' };
+		expect(savePairMessages(base, true)).toEqual([]);
+		expect(savePairMessages({ saved: false, fileName: 'a.csv' }, true)).toEqual([]);
+		const conflict = savePairMessages(
+			{ saved: false, fileName: 'a.csv', notesConflict: 'a_単位の注記.csv' },
+			false
+		);
+		expect(conflict).toHaveLength(1);
+		expect(conflict[0]).toContain('a_単位の注記.csv が同じ場所にあります');
+		expect(conflict[0]).toContain('別の名前');
+		const failed = savePairMessages({ ...base, notesFailed: true }, true);
+		expect(failed[0]).toContain('CSV は保存しましたが、単位の注記のファイルを保存できませんでした');
+		expect(savePairMessages({ saved: true, fileName: null }, true)[0]).toContain(
+			'ブラウザの表示で確かめて'
+		);
+		expect(savePairMessages({ saved: true, fileName: null }, false)).toEqual([]);
 	});
 });

@@ -706,6 +706,8 @@ export interface SaveCsvResult {
 	notesFileName?: string | null;
 	/** 単位の注記のファイルを書けなかった（CSV は保存した。Tauri のみ）。 */
 	notesFailed?: boolean;
+	/** 選んだ CSV の隣に同じ名前の単位の注記のファイルがあり、何も書かずに断った（その名前。Tauri のみ）。 */
+	notesConflict?: string | null;
 }
 
 /** 単位の注記のファイル（#1306）。`fileName` はブラウザのダウンロードの名前（Tauri は保存した CSV の名前から Rust が決める）。 */

@@ -266,6 +266,40 @@ export function unitNotesFileName(csvFileName: string): string {
 	return `${stem}_単位の注記.csv`;
 }
 
+/** 保存の結果のうち、組の保存の後始末に要る部分（`SaveCsvResult` の一部）。 */
+export interface SavePairOutcome {
+	saved: boolean;
+	fileName: string | null;
+	notesFailed?: boolean;
+	notesConflict?: string | null;
+}
+
+/**
+ * 単位の注記のファイルとの組の保存の後にダイアログへ残す文（純関数、空 = 無い）。
+ * - 同じ名前の注記のファイルが隣にあった（Tauri。CSV も注記も書いていない）: 名前の選び直し。
+ * - 注記だけ書けなかった（Tauri）: CSV は保存済みだと添えて失敗を残す。
+ * - ブラウザ（`fileName` なし）で注記を頼んだ: 2 つ目のダウンロードが止められても分からないので確かめを促す。
+ */
+export function savePairMessages(saved: SavePairOutcome, wantedNotes: boolean): string[] {
+	if (saved.notesConflict) {
+		return [
+			`${saved.notesConflict} が同じ場所にあります。前の出力の単位の注記と取り違えないよう、CSV は保存していません。別の名前で保存し直してください。`
+		];
+	}
+	if (!saved.saved) return [];
+	if (saved.notesFailed) {
+		return [
+			'CSV は保存しましたが、単位の注記のファイルを保存できませんでした。同じ場所に前の出力の注記が残っていないか確かめ、必要なら別の名前で保存し直してください。'
+		];
+	}
+	if (wantedNotes && saved.fileName === null) {
+		return [
+			'単位の注記のファイルは 2 つ目のダウンロードです。保存されたか、ブラウザの表示で確かめてください。'
+		];
+	}
+	return [];
+}
+
 /** 単位の違う期間がある CSV を保存するときの選択（推奨・既定は `withNotes`）。 */
 export type UnitNotesChoice = 'withNotes' | 'csvOnly' | 'cancel';
 

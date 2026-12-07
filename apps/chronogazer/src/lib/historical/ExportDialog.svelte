@@ -47,7 +47,8 @@
 		unitNotesFileName,
 		type ExportChoice,
 		type ExportTagInfo,
-		type UnitNotesChoice
+		type UnitNotesChoice,
+		savePairMessages
 	} from '#lib/historical/exportCsv.js';
 	import type { HistoryRange } from '#lib/historical/historyLogic.js';
 	import type { ExportStat } from '#lib/banto/collectAdmin.js';
@@ -78,6 +79,8 @@
 	let errorText = $state<string | null>(null);
 	// 保存した CSV の、保存時の単位が今と違う期間の注記（空 = 無い）。
 	let unitNotes = $state<string[]>([]);
+	// 組の保存で残す文（同じ名前の注記・注記だけの失敗・ブラウザの確かめ）。あればダイアログを閉じない。
+	let pairMessages = $state<string[]>([]);
 	// 保存の前に確かめている単位の注記（`null` = 確かめていない）と、その答えを返す口。
 	let confirmNotes = $state<string[] | null>(null);
 	let answerConfirm: ((choice: UnitNotesChoice) => void) | null = null;
@@ -120,6 +123,7 @@
 			openKey = key;
 			errorText = null;
 			unitNotes = [];
+			pairMessages = [];
 			chosen = null;
 		} else if (openKey !== key) {
 			openKey = null;
@@ -152,6 +156,7 @@
 		busy = true;
 		errorText = null;
 		unitNotes = [];
+		pairMessages = [];
 		const mine = new AbortController();
 		controller = mine;
 		// 始めた時点の値で組む（途中で画面側が変わっても、応答に合う名前・見出しにする）。
@@ -181,6 +186,7 @@
 					return {
 						kind: 'saved' as const,
 						saved: await saveCsvFile(fileName, csv, notesFile),
+						wantedNotes: notesFile !== undefined,
 						notes
 					};
 				}
@@ -193,6 +199,8 @@
 			// 「やめる」: 保存せずダイアログに戻る。
 			if (outcome.result.kind === 'declined') return;
 			const saved = outcome.result.saved;
+			pairMessages = savePairMessages(saved, outcome.result.wantedNotes);
+			if (saved.notesConflict) return; // 何も書いていない。名前を選び直せるよう開いたまま。
 			if (!saved.saved) {
 				onclose();
 				return;
@@ -214,6 +222,7 @@
 				unitNotes = outcome.result.notes;
 				return;
 			}
+			if (pairMessages.length > 0) return;
 			onclose();
 		} catch (err) {
 			errorText = messageOf(err);
@@ -300,6 +309,13 @@
 				{/each}
 			</div>
 		{/if}
+		{#if pairMessages.length > 0}
+			<div class="unit-notes" role="alert">
+				{#each pairMessages as message (message)}
+					<p>{message}</p>
+				{/each}
+			</div>
+		{/if}
 		{#if unitNotes.length > 0}
 			<div class="unit-notes" role="status">
 				<p>CSV を保存しました。次の点に注意してください。</p>
@@ -326,7 +342,7 @@
 		{:else}
 			<div class="actions">
 				<button type="button" onclick={onclose}>
-					{unitNotes.length > 0 ? '閉じる' : 'キャンセル'}
+					{unitNotes.length > 0 || pairMessages.length > 0 ? '閉じる' : 'キャンセル'}
 				</button>
 				<button type="submit" class="primary" disabled={busy || selectedTagIds.length === 0}>
 					{busy ? '出力しています…' : '出力'}
