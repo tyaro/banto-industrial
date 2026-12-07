@@ -44,15 +44,20 @@
 //! 合計は**グループごとの行数の和**で、時刻をマージした後の行数（和以下）より
 //! 保守的に数える（マージ後の数を知るには全部読む必要がある）。
 //!
-//! # 2 段目（#1306 読み出し ②）
+//! # 2 段目（#1306 読み出し ②・③b-3）
 //!
-//! **`raw` だけ**が 2 段目（締めた日の Parquet、[`crate::archive`]）も読む
+//! `raw`・`interval` のどちらも 2 段目（締めた日の Parquet、[`crate::archive`]）も読む
 //! （`TsQuery::with_archive(archive_root(..))`。デスクトップはパス、サービスは握ったフォルダ）。
-//! `interval`（SQL の集計）は今のまま SQLite だけを読む（2 段目からの集計の読み出しは
-//! 集計の読み出し ③ と一緒に。保持の削除は ⑤ まで無効なので締めた日の SQLite は残っている）。
-//! 2 段目の元が読めない・欠けている・印と合わないときは、空や `Unavailable` にせず
+//! `raw` は `read_range`（読み出し ②）、`interval` は `read_binned_stats`（読み出し ③b-3: 同じ
+//! 元・読み分けで、区間の幅は `intervalMs` のまま。1 分・1 時間の格子にそろう区間は集計から）。
+//! 2 段目の元が読めない・欠けている・印と合わない（`TsQueryError::Archive`、または誤りに
+//! ならなかった欠測 `gaps` が空でない）ときは、空や `Unavailable` にせず
 //! **422（`toMs`、[`ARCHIVE_UNREADABLE_MESSAGE`]）**で区別する（欠けた CSV を完全なものと
 //! 取り違えさせない）。パスや理由はログだけ。
+//!
+//! `interval` で、同じ区間に寄せる元の同じタグの単位が違う（`TsQueryError::MixedUnit`。期間の
+//! 途中でタグの単位を変えた）ときも、合わせた値は意味を持たないので **422（`toMs`、
+//! [`MIXED_UNIT_MESSAGE`]）**にする（理由はログ）。`raw` は行を合わせないのでこの誤りは来ない。
 //!
 //! # 長い読み出しの絞り
 //!
@@ -108,6 +113,10 @@ pub const EXPORT_MIN_INTERVAL_MS: i64 = 1000;
 /// `Unavailable` にすると「記録が無い」「一時的に読めない」と区別できず、欠けた CSV を
 /// 完全なものと取り違えるので、利用者が見分けられる 422 にする。
 const ARCHIVE_UNREADABLE_MESSAGE: &str = "この期間の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため出力できません。期間を変えるか、管理者に確認してください";
+
+/// `interval` で同じ区間のタグの単位が元によって違う誤りの文言（`toMs` に付ける。#1306
+/// 読み出し ③b-3）。1 MPa と 2000 kPa を合わせた平均は意味が無いので、出力しない。
+const MIXED_UNIT_MESSAGE: &str = "この期間の途中でタグの単位が変わっているため、間隔で揃えた出力ができません。単位が変わる前と後に期間を分けるか、生の値で出力してください";
 
 /// 行数超過の誤りの文言（`toMs` に付ける）。
 const TOO_MANY_ROWS_MESSAGE: &str =
@@ -328,7 +337,8 @@ enum ExportReadError {
     /// （[`TsQueryError::Archive`]。パスや理由はログだけ。利用者には出力できないことを 422 で返す）。
     Archive(TsQueryError),
     /// 誤りにはならなかったが、2 段目の印が示す範囲の元が読めなかった
-    /// （[`banto_tsquery::RawRange::gaps`]。完全な出力を約束する `raw` は断る。
+    /// （[`banto_tsquery::RawRange::gaps`]・[`banto_tsquery::BinnedStats::gaps`]。完全な出力を
+    /// 約束する `raw`・`interval` は断る。
     /// 「そもそも記録が無い」期間は欠測ではない）。グループと欠測をログに残す。
     ArchiveGap {
         group_key: String,
@@ -336,6 +346,8 @@ enum ExportReadError {
     },
     /// 行数が上限を超えた（利用者が直せる誤りなので 422 にする）。
     TooManyRows,
+    /// `interval` で同じ区間のタグの単位が元によって違う（[`TsQueryError::MixedUnit`]。422）。
+    MixedUnit(TsQueryError),
 }
 
 impl std::fmt::Display for ExportReadError {
@@ -352,6 +364,7 @@ impl std::fmt::Display for ExportReadError {
                 Ok(())
             }
             Self::TooManyRows => write!(f, "行数が上限を超えました"),
+            Self::MixedUnit(err) => write!(f, "単位: {err}"),
         }
     }
 }
@@ -375,8 +388,26 @@ fn archive_unreadable_error() -> BantoError {
     }
 }
 
-/// 読み出しの失敗を `export` の結果に写す。`TooManyRows`（行数超過）と `Archive`（2 段目の
-/// 元が読めない）が利用者に見せる誤り（`Err`、422）で、あとはログに残して `Unavailable`。
+/// 単位の混ざりを利用者向けの検証エラー（`toMs`）にする。
+fn mixed_unit_error() -> BantoError {
+    BantoError::Validation {
+        field_errors: vec![field_error("toMs", MIXED_UNIT_MESSAGE)],
+    }
+}
+
+/// `banto_tsquery` の誤りを出力の誤りに写す（`raw`・`interval` で共通）。
+fn store_error(err: TsQueryError) -> ExportReadError {
+    match err {
+        TsQueryError::TooManyRows { .. } => ExportReadError::TooManyRows,
+        err @ TsQueryError::Archive { .. } => ExportReadError::Archive(err),
+        err @ TsQueryError::MixedUnit { .. } => ExportReadError::MixedUnit(err),
+        err => ExportReadError::Store(err),
+    }
+}
+
+/// 読み出しの失敗を `export` の結果に写す。`TooManyRows`（行数超過）・`Archive`・`ArchiveGap`
+/// （2 段目の元が読めない）・`MixedUnit`（単位の混ざり）が利用者に見せる誤り（`Err`、422）で、
+/// あとはログに残して `Unavailable`。
 fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoError> {
     match err {
         ExportReadError::TooManyRows => Err(too_many_rows_error()),
@@ -387,6 +418,10 @@ fn map_read_error(err: ExportReadError) -> Result<Readout<CollectExport>, BantoE
         err @ ExportReadError::ArchiveGap { .. } => {
             eprintln!("banto: 出力の 2 段目の読み出しに失敗しました: {err}");
             Err(archive_unreadable_error())
+        }
+        ExportReadError::MixedUnit(inner) => {
+            eprintln!("banto: 出力の区間のタグの単位が元によって違います: {inner}");
+            Err(mixed_unit_error())
         }
         err => {
             eprintln!("banto: 出力の読み出しに失敗しました: {err}");
@@ -445,7 +480,7 @@ async fn read_export(
         match request.mode {
             ExportMode::Raw => {
                 let budget = max_rows.saturating_sub(rows_read);
-                let range = match query
+                let range = query
                     .read_range(
                         &group_key,
                         &keys,
@@ -454,16 +489,7 @@ async fn read_export(
                         Some(budget),
                     )
                     .await
-                {
-                    Ok(range) => range,
-                    Err(TsQueryError::TooManyRows { .. }) => {
-                        return Err(ExportReadError::TooManyRows)
-                    }
-                    Err(err @ TsQueryError::Archive { .. }) => {
-                        return Err(ExportReadError::Archive(err))
-                    }
-                    Err(err) => return Err(ExportReadError::Store(err)),
-                };
+                    .map_err(store_error)?;
                 if !range.gaps.is_empty() {
                     return Err(ExportReadError::ArchiveGap {
                         group_key,
@@ -498,7 +524,13 @@ async fn read_export(
                         interval_ms,
                     )
                     .await
-                    .map_err(ExportReadError::Store)?;
+                    .map_err(store_error)?;
+                if !stats.gaps.is_empty() {
+                    return Err(ExportReadError::ArchiveGap {
+                        group_key,
+                        gaps: stats.gaps,
+                    });
+                }
                 for bin in stats.bins {
                     let cells = table
                         .entry(bin.ptime_ms)
@@ -540,8 +572,10 @@ impl CollectorService {
     /// * 読めた → `Ok(Readout::Ready)`、
     /// * 行数が上限を超えた → `Err(BantoError::Validation)`（`toMs`。`interval` の
     ///   区間の数は検証の段階で `intervalMs` に付く）、
-    /// * `raw` で 2 段目の元が読めない・欠けている → 同じく `Err(Validation)`（`toMs`、
+    /// * 2 段目の元が読めない・欠けている → 同じく `Err(Validation)`（`toMs`、
     ///   [`ARCHIVE_UNREADABLE_MESSAGE`]）、
+    /// * `interval` で同じ区間のタグの単位が元によって違う → 同じく `Err(Validation)`（`toMs`、
+    ///   [`MIXED_UNIT_MESSAGE`]）、
     /// * レジストリかデータファイルを読めなかった・時間切れ → `Ok(Readout::Unavailable)`
     ///   （理由はログだけ）。
     ///
@@ -552,7 +586,7 @@ impl CollectorService {
     ) -> Result<Readout<CollectExport>, BantoError> {
         let ctx = &self.inner.ctx;
         let place = ctx.data_place();
-        // `raw` だけが 2 段目も読む（モジュール doc「2 段目」）。
+        // `raw`・`interval` とも 2 段目も読む（モジュール doc「2 段目」）。
         let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
         let pool = ctx.pool.clone();
         let request = request.clone();

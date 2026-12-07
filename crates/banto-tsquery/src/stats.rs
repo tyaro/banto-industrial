@@ -22,13 +22,40 @@
 //!   is excluded like any NULL); `+-inf` is kept as written, so `max`/`avg`
 //!   can be `inf` (and an `inf + -inf` sum yields a NaN `avg`).
 //!
+//! ## 2 段目（読み出し ③b-3、2026-12-07）
+//!
+//! [`crate::TsQuery::with_archive`] のときだけ、締めた日を 2 段目（Parquet）からも読む
+//! （置き場が無ければ上のとおり tstore だけで、何も変わらない）。元の集め方・読み分け・計画の
+//! 時点での範囲の固定・範囲の交わらない元は 1 つずつ（SQLite は上と同じ `GROUP BY` に `SUM`、
+//! Parquet は生の値を Rust で区間に寄せる）・交わる元のつながりは生の値を後勝ちで突き合わせる・
+//! 単位の確かめ（[`TsQueryError::MixedUnit`]）・欠測（隠すなら [`TsQueryError::Archive`]、隠さない
+//! ものは [`BinnedStats::gaps`]）・予算・tstore は同時に 1 つまで開く、は
+//! [`crate::TsQuery::read_decimated`] の 2 段目（`archive_decimate`）と同じ関数を使う。違いは:
+//!
+//! - 区間の幅は呼ぶ側の `bin_ms` のまま（間引きの 1 分・1 時間への切り上げも素通しも無い）;
+//! - 区間ごとに `min`・`max`・`count` に加えて `sum` も寄せ、`avg = sum / count` は全部の元を
+//!   合わせた後;
+//! - `bin_ms` が 1 時間（1 分）の倍数で `from_ms` がその格子（UTC の epoch から）にそろうとき、
+//!   1 つずつ寄せる Parquet の元は、桶がまるごと `[from_ms, to_ms]` に入り欠測が隠しうる時刻を
+//!   含まない桶を 1 時間（1 分）の集計の `min`・`max`・`sum`・`count` から寄せ、範囲の終わりの
+//!   端の桶と欠測が隠しうる桶だけ生の値で読む。
+//!
+//! NULL・NaN・±∞: 2 段目に書き出された日は有限な値だけ（有限でない値・和のあふれのある日は
+//! 書き出さず tstore に残る。`banto_tarchive` の集計の約束）なので、上の約束と食い違わない。
+//! 和は寄せる順が違う（SQLite の `SUM` と、Rust で元ごと・桶ごとに足した和）ので、小数の和は
+//! 最後の桁で違いうる（整数の値なら同じ）。
+//!
 //! Size limits (checked before any file is opened or allocated): the bin
 //! count is capped by [`MAX_STAT_BINS`] and `bins x tags` by
 //! [`MAX_STAT_CELLS`], since the dense accumulator is allocated up front even
 //! when there is no history.
 
+use std::sync::Arc;
+
+use banto_tarchive::ArchiveDir;
 use banto_tstore::DataPlace;
 
+use crate::archive_decimate::{self, BinnedAcc, Budgets};
 use crate::decimate::{bin_starts, fetch_accumulated};
 use crate::error::TsQueryError;
 use crate::files::candidate_files;
@@ -49,8 +76,11 @@ pub const MAX_STAT_BINS: usize = 100_000;
 /// allocation, even when there is no history.
 pub const MAX_STAT_CELLS: usize = 1_000_000;
 
+/// `archive` = 2 段目の置き場と予算（[`crate::TsQuery::with_archive`]）。`None` なら tstore だけ。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_binned_stats(
     place: &DataPlace,
+    archive: Option<(&Arc<dyn ArchiveDir>, Budgets)>,
     group_key: &str,
     tag_keys: &[String],
     from_ms: i64,
@@ -81,16 +111,30 @@ pub(crate) async fn read_binned_stats(
         )));
     }
 
-    let (starts, acc) = if tag_keys.is_empty() {
+    let BinnedAcc { starts, acc, gaps } = if tag_keys.is_empty() {
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
         let acc = vec![Vec::new(); starts.len()];
-        (starts, acc)
+        BinnedAcc {
+            starts,
+            acc,
+            gaps: Vec::new(),
+        }
+    } else if let Some((root, budgets)) = archive {
+        archive_decimate::read_binned_stats(
+            place, root, group_key, tag_keys, from_ms, to_ms, bin_ms, budgets,
+        )
+        .await?
     } else {
         let files = candidate_files(place, from_ms, to_ms)?;
         let plans = plan_files(place, &files, group_key, tag_keys).await?;
         let result = fetch_accumulated(&plans, tag_keys.len(), from_ms, to_ms, bin_ms, true).await;
         close_plans(plans).await;
-        result?
+        let (starts, acc) = result?;
+        BinnedAcc {
+            starts,
+            acc,
+            gaps: Vec::new(),
+        }
     };
 
     let bins = starts
@@ -117,5 +161,6 @@ pub(crate) async fn read_binned_stats(
         tag_keys: tag_keys.to_vec(),
         bin_ms,
         bins,
+        gaps,
     })
 }

@@ -568,11 +568,14 @@ fn rows_of(data: &CollectExport) -> Vec<(i64, Vec<Option<f64>>)> {
         .collect()
 }
 
-/// 締めて 2 段目へ書き出した日の `raw` は、書き出す前（SQLite がある間）と同じ行で、
-/// SQLite を消した後も同じ行（2 段目から読めている裏づけ）。`interval` は SQLite だけを読む
-/// （消せば空の行になるが、SQLite が残っている間は今までどおり）。パスと握ったフォルダの両方。
+/// 締めて 2 段目へ書き出した日の `raw` と `interval`（1 秒・1 時間、平均・最小・最大）は、
+/// SQLite がある間と同じ行で、SQLite を消した後も同じ行（2 段目から読めている裏づけ）。
+/// パスと握ったフォルダの両方。
+///
+/// 反証: `interval` が 2 段目を読まない（置き場を渡さない）と、SQLite を消した後の行が
+/// 全部 `null` になって落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_reads_a_closed_day_from_the_second_tier_after_sqlite_is_gone() {
+async fn raw_and_interval_read_a_closed_day_from_the_second_tier_after_sqlite_is_gone() {
     let mut cases = vec![("Path", None)];
     for mode in crate::archive::managed_dir::tests::modes() {
         cases.push(("Managed", Some(mode)));
@@ -586,17 +589,43 @@ async fn raw_reads_a_closed_day_from_the_second_tier_after_sqlite_is_gone() {
             .collect();
         assert_eq!(rows_of(&before), expected, "{label}");
 
-        let interval = validate_export_request(
-            &[a.tag_id],
-            BASE_MS,
-            BASE_MS + 4_000,
-            "interval",
-            Some(1000),
-            Some("avg"),
-        )
-        .unwrap();
-        let binned = ready(&a.svc, &interval).await;
-        assert_eq!(binned.rows[0].values, vec![Some(0.0)], "{label}");
+        let intervals: Vec<ExportRequest> = [
+            (1_000, BASE_MS + 9_999, "avg"),
+            (1_000, BASE_MS + 9_999, "max"),
+            (3_600_000, BASE_MS + 3_600_000 - 1, "avg"),
+            (3_600_000, BASE_MS + 3_600_000 - 1, "min"),
+        ]
+        .into_iter()
+        .map(|(interval_ms, to_ms, stat)| {
+            validate_export_request(
+                &[a.tag_id],
+                BASE_MS,
+                to_ms,
+                "interval",
+                Some(interval_ms),
+                Some(stat),
+            )
+            .unwrap()
+        })
+        .collect();
+        let mut binned_before = Vec::new();
+        for interval in &intervals {
+            binned_before.push(rows_of(&ready(&a.svc, interval).await));
+        }
+        assert_eq!(binned_before[0].len(), 10, "{label}");
+        assert_eq!(binned_before[0][0].1, vec![Some(0.0)], "{label}");
+        assert_eq!(binned_before[0][9].1, vec![None], "{label}: 値の無い区間");
+        assert_eq!(binned_before[1][4].1, vec![Some(4.0)], "{label}");
+        assert_eq!(
+            binned_before[2],
+            vec![(BASE_MS, vec![Some(2.0)])],
+            "{label}: 1 時間の平均"
+        );
+        assert_eq!(
+            binned_before[3],
+            vec![(BASE_MS, vec![Some(0.0)])],
+            "{label}"
+        );
 
         a.delete_sqlite();
         let after = ready(&a.svc, &request).await;
@@ -605,6 +634,13 @@ async fn raw_reads_a_closed_day_from_the_second_tier_after_sqlite_is_gone() {
             expected,
             "{label}: SQLite が無くても 2 段目から同じ行"
         );
+        for (interval, before) in intervals.iter().zip(&binned_before) {
+            assert_eq!(
+                &rows_of(&ready(&a.svc, interval).await),
+                before,
+                "{label}: interval も SQLite が無くても 2 段目から同じ行"
+            );
+        }
         a.pool.close().await;
     }
 }
@@ -696,4 +732,98 @@ async fn raw_refuses_a_missing_second_tier_day_even_when_nothing_overlaps() {
     .await;
     assert!(none.rows.is_empty());
     a.pool.close().await;
+}
+
+/// `interval` も、印が残っているのに生の値の Parquet が欠け SQLite も無い日を含むと 422
+/// （`raw` と同じ。1 秒と 1 時間の両方: 1 時間の集計が残っていても生の値の欠けた元は欠測）。
+/// 欠損日に掛からない範囲は読める。元から記録の無い期間は今の約束どおり全部 `null` の行。
+///
+/// 反証: `BinnedStats::gaps` を見ずに読み飛ばすと、欠損日の行が `null` のまま成功して落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interval_refuses_a_missing_second_tier_day() {
+    let a = archived_days(None, 2).await;
+    a.delete_sqlite();
+    let day1 = BASE_MS;
+    let day2 = BASE_MS + DAY_MS;
+    let ask = |from: i64, to: i64, interval_ms: i64| {
+        validate_export_request(
+            &[a.tag_id],
+            from,
+            to,
+            "interval",
+            Some(interval_ms),
+            Some("avg"),
+        )
+        .unwrap()
+    };
+    let is_422 = |err: BantoError| match err {
+        BantoError::Validation { field_errors } => {
+            assert_eq!(field_errors.len(), 1);
+            assert_eq!(field_errors[0].field, "toMs");
+            assert_eq!(field_errors[0].message, ARCHIVE_UNREADABLE_MESSAGE);
+        }
+        other => panic!("Validation を期待したが {other:?}"),
+    };
+
+    let date2 = {
+        let mut names = a.parquet_names();
+        assert!(names.len() >= 2, "{names:?}");
+        names.sort();
+        names.pop().unwrap()
+    };
+    assert_eq!(a.delete_parquet_containing(&date2), 1, "{date2}");
+
+    // 正常な 1 日目だけは読める。
+    let ok = ready(&a.svc, &ask(day1, day1 + 9_999, 1_000)).await;
+    assert_eq!(ok.rows.len(), 10);
+    assert_eq!(ok.rows[4].values, vec![Some(4.0)]);
+    // 正常日＋欠損日、欠損日だけ → 422（1 秒・1 時間）。
+    for interval_ms in [1_000, 3_600_000] {
+        is_422(
+            a.svc
+                .export(&ask(day1, day2 + 3_600_000 - 1, interval_ms))
+                .await
+                .expect_err("欠損日を含む範囲は断る"),
+        );
+        is_422(
+            a.svc
+                .export(&ask(day2, day2 + 3_600_000 - 1, interval_ms))
+                .await
+                .expect_err("欠損日だけでも断る"),
+        );
+    }
+    // 元から記録の無い期間 → Ready で全部 null の行（区間の数だけ）。
+    let none = ready(
+        &a.svc,
+        &ask(BASE_MS + 10 * DAY_MS, BASE_MS + 10 * DAY_MS + 9_999, 1_000),
+    )
+    .await;
+    assert_eq!(none.rows.len(), 10);
+    assert!(none.rows.iter().all(|r| r.values == vec![None]));
+    a.pool.close().await;
+}
+
+/// 同じ区間のタグの単位が元によって違う（`MixedUnit`）は、`Unavailable` ではなく 422
+/// （`toMs`、[`MIXED_UNIT_MESSAGE`]）。
+#[test]
+fn mixed_units_are_a_422_with_their_own_message() {
+    let err = store_error(TsQueryError::MixedUnit {
+        tag_key: "tag:1".to_string(),
+        units: vec![Some("MPa".to_string()), Some("kPa".to_string())],
+    });
+    match map_read_error(err) {
+        Err(BantoError::Validation { field_errors }) => {
+            assert_eq!(field_errors.len(), 1);
+            assert_eq!(field_errors[0].field, "toMs");
+            assert_eq!(field_errors[0].message, MIXED_UNIT_MESSAGE);
+        }
+        other => panic!("Validation を期待したが {other:?}"),
+    }
+    assert!(matches!(
+        store_error(TsQueryError::Archive {
+            path: "x".into(),
+            message: "y".to_string(),
+        }),
+        ExportReadError::Archive(_)
+    ));
 }

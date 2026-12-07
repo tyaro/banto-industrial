@@ -119,6 +119,13 @@
 //! 確かめて合わせる（`Grid::merge`）。重なる元を突き合わせた行は、その行を出した元の単位で
 //! 確かめる。素通しの区間は生の行 1 つなので比べるものが無い。
 //!
+//! ## 間隔で揃える統計も（読み出し ③b-3、2026-12-07）
+//!
+//! [`crate::TsQuery::read_binned_stats`] の 2 段目の経路（[`read_binned_stats`]）も、ここの元の
+//! 集め方と区間への寄せ方（`Query::bin_pieces`）をそのまま使う。幅は呼ぶ側のまま（上の切り上げも
+//! 素通しも無い）で、`with_sum` で区間ごとの和も寄せる（SQLite は `SUM`、Parquet は生の値の和か
+//! 集計の `sum`）。約束は `crate::stats` の冒頭。
+//!
 //! ## Cost
 //!
 //! An Archive source read from the raw values is hashed in full on every read
@@ -146,7 +153,7 @@ use crate::decimate::{
 };
 use crate::error::TsQueryError;
 use crate::plan::{plan_routed_file, FilePlan};
-use crate::types::{Bin, BinValue, DecimatedRange};
+use crate::types::{Bin, BinValue, DecimatedRange, RawGap};
 
 /// Values (rows x requested tags) one Parquet read may visit while binning
 /// (module doc). No row is kept, so this bounds the work, not the memory.
@@ -242,6 +249,80 @@ async fn read_decimated_between(
     between: Option<Between<'_>>,
 ) -> Result<DecimatedRange, TsQueryError> {
     check_input(from_ms, to_ms, target_bins)?;
+    with_query(
+        place,
+        root,
+        group_key,
+        tag_keys,
+        (from_ms, to_ms),
+        budgets,
+        async |query: &Query<'_>| {
+            let pieces = query.collect_pieces().await?;
+            if let Some(between) = between {
+                between.await;
+            }
+            query.decimate(&pieces, target_bins).await
+        },
+    )
+    .await
+}
+
+/// [`crate::TsQuery::read_binned_stats`] の 2 段目の経路（読み出し ③b-3。`crate::stats` の冒頭）:
+/// 区間の頭（`from_ms + i * bin_ms`、呼ぶ側の幅のまま）と、区間ごと・タグごとの
+/// `(min, max, count, sum)`、隠さなかった欠測。元の集め方・範囲の固定・1 つずつ／重なる組・
+/// 集計の使い方・単位の確かめ・欠測・予算は [`crate::TsQuery::read_decimated`] の 2 段目と同じ
+/// （同じ関数。素通しと幅の丸めだけ無い）。入力の確かめ（区間の数の上限など）は呼ぶ側で済ませる。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_binned_stats(
+    place: &DataPlace,
+    root: &Arc<dyn ArchiveDir>,
+    group_key: &str,
+    tag_keys: &[String],
+    from_ms: i64,
+    to_ms: i64,
+    bin_ms: i64,
+    budgets: Budgets,
+) -> Result<BinnedAcc, TsQueryError> {
+    with_query(
+        place,
+        root,
+        group_key,
+        tag_keys,
+        (from_ms, to_ms),
+        budgets,
+        async |query: &Query<'_>| {
+            let pieces = query.collect_pieces().await?;
+            let starts = bin_starts(from_ms, to_ms, bin_ms)?;
+            let acc = query
+                .bin_pieces(&pieces, bin_ms, starts.len(), true)
+                .await?;
+            Ok(BinnedAcc {
+                starts,
+                acc,
+                gaps: raw_gaps(query.gaps),
+            })
+        },
+    )
+    .await
+}
+
+/// [`read_binned_stats`] の結果（区間の頭、区間ごと・タグごとの寄せた値、隠さなかった欠測）。
+pub(crate) struct BinnedAcc {
+    pub(crate) starts: Vec<i64>,
+    pub(crate) acc: Vec<Vec<SumAccumulator>>,
+    pub(crate) gaps: Vec<RawGap>,
+}
+
+/// 元を集め、読み分けと欠測を決めた [`Query`] で `f` を走らせる（間引きと統計で共通）。
+async fn with_query<R>(
+    place: &DataPlace,
+    root: &Arc<dyn ArchiveDir>,
+    group_key: &str,
+    tag_keys: &[String],
+    (from_ms, to_ms): (i64, i64),
+    budgets: Budgets,
+    f: impl AsyncFnOnce(&Query<'_>) -> Result<R, TsQueryError>,
+) -> Result<R, TsQueryError> {
     let (sources, markers) = load(place, root, from_ms, to_ms).await?;
     let routing = Routing::new(&sources, &markers);
     let routes = routing.routes(&markers);
@@ -259,12 +340,7 @@ async fn read_decimated_between(
         to_ms,
         budgets,
     };
-
-    let pieces = query.collect_pieces().await?;
-    if let Some(between) = between {
-        between.await;
-    }
-    query.decimate(&pieces, target_bins).await
+    f(&query).await
 }
 
 /// One routed source that describes the group.
@@ -374,6 +450,7 @@ impl<'a> Query<'a> {
         span: (i64, i64),
         bin_ms: i64,
         window: BinWindow,
+        with_sum: bool,
     ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
         // The span fixed when planning: rows written since then outside it
         // are left to the next read (module doc).
@@ -387,7 +464,7 @@ impl<'a> Query<'a> {
                 message: "周期が読み分けの後で変わりました".to_string(),
             })
         } else {
-            match accumulate_plan(&plan, window.origin_ms, span, bin_ms, false, &mut acc).await {
+            match accumulate_plan(&plan, window.origin_ms, span, bin_ms, with_sum, &mut acc).await {
                 Ok(()) => self.check_tstore_gaps(piece.order, span, &plan).await,
                 Err(err) => Err(err),
             }
@@ -510,10 +587,7 @@ impl<'a> Query<'a> {
         }
 
         // Each source read only inside the span fixed when planning.
-        let mut spans: Vec<Option<(i64, i64)>> = vec![None; self.routes.len()];
-        for piece in pieces {
-            spans[piece.order] = piece.span;
-        }
+        let spans = self.spans(pieces);
 
         if bin_ms == period_ms_used {
             // The merge holds the rows, so it is bounded by the overlap budget
@@ -551,17 +625,45 @@ impl<'a> Query<'a> {
         }
 
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-        let mut grid = Grid::new(starts.len(), tag_count);
+        let acc = self.bin_pieces(pieces, bin_ms, starts.len(), false).await?;
+        Ok(result(envelope_bins(starts, acc), bin_ms))
+    }
+
+    /// 元ごとの、計画の時点で固定した範囲（`routes` の順）。
+    fn spans(&self, pieces: &[Piece<'a>]) -> Vec<Option<(i64, i64)>> {
+        let mut spans: Vec<Option<(i64, i64)>> = vec![None; self.routes.len()];
+        for piece in pieces {
+            spans[piece.order] = piece.span;
+        }
+        spans
+    }
+
+    /// 区間の格子 `from_ms + i * bin_ms`（`num_bins` 個）に元を寄せる（素通しでない間引きと
+    /// 統計で共通。モジュール冒頭の「Where the bins are computed」「集計から寄せる」「単位の
+    /// 確かめ」）。`with_sum` なら区間ごとの和も寄せる（SQLite は `SUM`、Parquet は生の値の和か
+    /// 集計の `sum`）。
+    async fn bin_pieces(
+        &self,
+        pieces: &[Piece<'a>],
+        bin_ms: i64,
+        num_bins: usize,
+        with_sum: bool,
+    ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
+        let from_ms = self.from_ms;
+        let tag_count = self.tag_keys.len();
+        let spans = self.spans(pieces);
+        let mut grid = Grid::new(num_bins, tag_count);
         for group in overlap_groups(pieces) {
             match group.as_slice() {
                 [piece] => {
                     let Some(span) = piece.span else {
                         continue;
                     };
-                    let window = BinWindow::of(span, from_ms, bin_ms, starts.len());
+                    let window = BinWindow::of(span, from_ms, bin_ms, num_bins);
                     let scratch = match &piece.kind {
                         PieceKind::Tstore(index) => {
-                            self.bin_tstore(*index, piece, span, bin_ms, window).await?
+                            self.bin_tstore(*index, piece, span, bin_ms, window, with_sum)
+                                .await?
                         }
                         PieceKind::Archive { found, entry } => {
                             self.bin_archive(piece, span, found, entry, bin_ms, window)
@@ -588,7 +690,6 @@ impl<'a> Query<'a> {
                         other => other?,
                     };
                     check_gaps(self.gaps, &merged)?;
-                    let num_bins = starts.len();
                     for (ptime_ms, (order, values)) in merged {
                         let Some(index) = bin_index(ptime_ms, from_ms, bin_ms, num_bins) else {
                             continue;
@@ -608,7 +709,7 @@ impl<'a> Query<'a> {
                 }
             }
         }
-        Ok(result(envelope_bins(starts, grid.acc), bin_ms))
+        Ok(grid.acc)
     }
 
     /// [`merge_routes`] of the routes at `orders` over `[from_ms, to_ms]`,
@@ -769,7 +870,7 @@ impl<'a> Query<'a> {
                             return;
                         };
                         let count = i64::try_from(piece.count).unwrap_or(i64::MAX);
-                        add_range(&mut acc[index][tag], piece.min, piece.max, count);
+                        add_range(&mut acc[index][tag], piece.min, piece.max, count, piece.sum);
                     },
                 );
                 (agg_entry, visit)
@@ -1109,11 +1210,11 @@ impl Grid {
         for (offset, slots) in scratch.into_iter().enumerate() {
             let bin = first + offset;
             for (tag, slot) in slots.into_iter().enumerate() {
-                let Some((min, max, count, _)) = slot else {
+                let Some((min, max, count, sum)) = slot else {
                     continue;
                 };
                 self.check_unit(bin, tag, units.get(tag), tag_keys)?;
-                add_range(&mut self.acc[bin][tag], min, max, count);
+                add_range(&mut self.acc[bin][tag], min, max, count, sum);
             }
         }
         Ok(())
@@ -1134,16 +1235,17 @@ impl Grid {
     }
 }
 
-/// 区間の値（`min`・`max`・件数）を寄せる（集計の行と、元ごとの下書きを合わせるとき）。
-fn add_range(slot: &mut SumAccumulator, min: f64, max: f64, count: i64) {
+/// 区間の値（`min`・`max`・件数・和）を寄せる（集計の行と、元ごとの下書きを合わせるとき）。
+/// 和は間引き（包絡）では使わないが、統計（`crate::stats`）のためにいつも足す。
+fn add_range(slot: &mut SumAccumulator, min: f64, max: f64, count: i64, sum: f64) {
     *slot = Some(match *slot {
-        Some((emin, emax, ecount, sum)) => (
+        Some((emin, emax, ecount, esum)) => (
             emin.min(min),
             emax.max(max),
             ecount.saturating_add(count),
-            sum,
+            esum + sum,
         ),
-        None => (min, max, count, 0.0),
+        None => (min, max, count, sum),
     });
 }
 

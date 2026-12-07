@@ -187,4 +187,8 @@ pub struct BinnedStats {
     pub bin_ms: i64,
     /// Ascending, one entry per bin index (empty bins included, all-`None`).
     pub bins: Vec<StatBin>,
+    /// 2 段目（[`crate::TsQuery::with_archive`]）で、読めない元が範囲に掛かるが古い行を
+    /// 隠さなかった欠測（[`RawRange::gaps`] と同じ約束）。その時刻の区間は値が無いので
+    /// `None` のまま。置き場を渡さない読みでは常に空。
+    pub gaps: Vec<RawGap>,
 }

@@ -85,8 +85,8 @@ pub enum TsQueryError {
     #[error("2 段目の置き場を読めません: {path}: {message}")]
     Archive { path: PathBuf, message: String },
 
-    /// [`crate::TsQuery::read_decimated`] の 2 段目の経路（[`crate::TsQuery::with_archive`]、
-    /// #1306 読み出し ③b-1）で、同じ区間に寄せる元（SQLite の列・Parquet の生の値・集計の列）の
+    /// [`crate::TsQuery::read_decimated`]・[`crate::TsQuery::read_binned_stats`] の 2 段目の経路
+    /// （[`crate::TsQuery::with_archive`]、#1306 読み出し ③b-1・③b-3）で、同じ区間に寄せる元（SQLite の列・Parquet の生の値・集計の列）の
     /// 同じタグの単位が違う。合わせずに断る（`banto_tarchive` の `agg_route` の約束: 1 MPa と
     /// 2000 kPa を合わせない）。`units` は食い違った 2 つ（`None` は単位なし）。
     #[error("タグ {tag_key} の単位が元によって違うため、同じ区間に合わせられません: {units:?}")]

@@ -14,10 +14,10 @@
 //! every method works from a data directory's self-described
 //! `tstore_meta`/`tstore_groups`/`tstore_columns` files alone.
 //!
-//! ## Second tier: closed days read from the archive too (#1306 読み出し ①・③a・③b-1)
+//! ## Second tier: closed days read from the archive too (#1306 読み出し ①・③a・③b-1・③b-3)
 //!
 //! Optionally ([`TsQuery::with_archive`] - without it nothing changes),
-//! [`TsQuery::read_range`] and [`TsQuery::read_decimated`] also read the historian's second tier
+//! [`TsQuery::read_range`], [`TsQuery::read_decimated`] and [`TsQuery::read_binned_stats`] also read the historian's second tier
 //! (`banto-tarchive`: closed days exported to Parquet under
 //! `<root>/archive/<YYYY>/<MM>`, docs/chronogazer/historian-archive-design.md
 //! §6). Per source (tstore file name + id) it reads the archive when that
@@ -123,7 +123,8 @@ impl TsQuery {
     /// 2 段目（締めた日の Parquet）も読む（#1306 読み出し ①）。`root` は置き場の根（ふつうは
     /// tstore と同じデータの置き場。ChronoGazer の `archive_root`）で、その下の
     /// `archive/<YYYY>/<MM>` の印と成果物を読む（フォルダは作らない）。今は
-    /// [`TsQuery::read_range`] と [`TsQuery::read_decimated`]（読み出し ③a）が使い、元ごとに
+    /// [`TsQuery::read_range`] と [`TsQuery::read_decimated`]（読み出し ③a）と
+    /// [`TsQuery::read_binned_stats`]（読み出し ③b-3）が使い、元ごとに
     /// 2 段目 / tstore / 欠測を選び、時刻の重なる元は後から書かれた元の行を使う
     /// （[`mod@archive_raw`]・[`mod@archive_decimate`]）。呼ばなければ今と全く同じ。
     pub fn with_archive(mut self, root: Arc<dyn ArchiveDir>) -> Self {
@@ -250,6 +251,14 @@ impl TsQuery {
     /// tag with no sample in a bin). `bin_ms` is used exactly as given. Errors
     /// with [`TsQueryError::InvalidInput`] for `bin_ms <= 0`, `from_ms >
     /// to_ms`, or more than [`MAX_STAT_BINS`] bins. See [`mod@stats`].
+    ///
+    /// With [`Self::with_archive`], closed days are also read from the second
+    /// tier (読み出し ③b-3: the same sources, routing and units check as
+    /// [`Self::read_decimated`]'s, bins exactly `bin_ms` wide, whole 1-minute /
+    /// 1-hour buckets from the aggregates when the bins line up with them); one
+    /// tag with different units in one bin is [`TsQueryError::MixedUnit`], a
+    /// source that cannot be read is [`BinnedStats::gaps`] (or
+    /// [`TsQueryError::Archive`] when it would hide an older value).
     pub async fn read_binned_stats(
         &self,
         group_key: &str,
@@ -258,7 +267,18 @@ impl TsQuery {
         to_ms: i64,
         bin_ms: i64,
     ) -> Result<BinnedStats, TsQueryError> {
-        stats::read_binned_stats(&self.place, group_key, tag_keys, from_ms, to_ms, bin_ms).await
+        stats::read_binned_stats(
+            &self.place,
+            self.archive
+                .as_ref()
+                .map(|root| (root, archive_decimate::Budgets::default())),
+            group_key,
+            tag_keys,
+            from_ms,
+            to_ms,
+            bin_ms,
+        )
+        .await
     }
 
     /// Every group/tag this data directory's files describe, with the

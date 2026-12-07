@@ -3,8 +3,8 @@
 //! `banto_tsquery` itself): export a closed tstore
 //! file through `banto-tarchive`'s own writer (`GroupWriter` +
 //! `publish_generation`, the pieces ChronoGazer's close pass uses), remove a
-//! tstore file, make a source Missing, and the two-day / overlapping data
-//! sets.
+//! tstore file, make a source Missing, and the two-day / overlapping / hourly
+//! data sets.
 
 use std::path::Path;
 
@@ -213,4 +213,46 @@ pub async fn make_missing(dir: &Path, name: &str) {
     let manifest = export(dir, name, 1).await;
     remove_tstore_file(dir, name);
     std::fs::remove_file(raw_entry_path(dir, &manifest)).unwrap();
+}
+
+/// Day 1: 3 hours every 10 s from `DAY1_START_MS` (`S`); day 2: 2 hours every
+/// 10 s from `S + DAY_MS`. Integer values (sums exact in any order). `t1` has a
+/// value everywhere, `t2` is NULL on every 7th row and for the whole of day 1's
+/// second hour. Returns the file names.
+pub async fn write_hours(dir: &Path) -> Vec<String> {
+    const S: i64 = DAY1_START_MS;
+    const HOUR_MS: i64 = 3_600_000;
+    let clock = clock_at(S);
+    let config = store_config(vec![group(
+        "g1",
+        10_000,
+        vec![tag("t1", Some("MPa"), 1), tag("t2", None, 1)],
+    )]);
+    let writer = open_writer_with_large_buffer(dir, config, clock.clone()).await;
+    let value = |i: i64| ((i * 37) % 101) as f64 - 50.0;
+    for i in 0..1_080 {
+        let ptime_ms = S + i * 10_000;
+        let second_hour = (HOUR_MS..2 * HOUR_MS).contains(&(ptime_ms - S));
+        let t2 = (i % 7 != 0 && !second_hour).then_some(value(i) * 2.0);
+        writer
+            .append("g1", ptime_ms, &[Some(value(i)), t2])
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    clock.advance_ms(DAY_MS);
+    for i in 0..720 {
+        writer
+            .append(
+                "g1",
+                S + DAY_MS + i * 10_000,
+                &[Some(500.0 + value(i)), (i % 7 != 0).then_some(-value(i))],
+            )
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let names = tstore_names(dir);
+    assert_eq!(names.len(), 2, "{names:?}");
+    names
 }

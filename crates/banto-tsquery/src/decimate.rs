@@ -453,12 +453,12 @@ pub(crate) fn bin_index(
     usize::try_from(index).ok().filter(|&i| i < num_bins)
 }
 
-/// Add one sample to a bin's accumulator (count 1, `sum` left `0.0` - the
-/// envelope path only).
+/// Add one sample to a bin's accumulator (count 1; `sum` always added - the
+/// envelope ignores it, the second tier's binned stats use it).
 pub(crate) fn add_sample(slot: &mut SumAccumulator, value: f64) {
     *slot = Some(match *slot {
-        Some((min, max, count, sum)) => (min.min(value), max.max(value), count + 1, sum),
-        None => (value, value, 1, 0.0),
+        Some((min, max, count, sum)) => (min.min(value), max.max(value), count + 1, sum + value),
+        None => (value, value, 1, value),
     });
 }
 
