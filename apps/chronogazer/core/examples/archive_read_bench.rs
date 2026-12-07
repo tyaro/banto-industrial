@@ -248,7 +248,12 @@ async fn read(dir: PathBuf, case: &str) {
                 .map_err(|e| e.to_string())
         }
         "range" => {
-            let cap = if param == "cap" { Some(100_000) } else { None };
+            // `None` は tsquery の既定の上限（10 万行）になるので、`nocap` は上限を外す大きな値を渡す。
+            let cap = if param == "cap" {
+                Some(100_000)
+            } else {
+                Some(usize::MAX)
+            };
             q.read_range(GROUP, &keys, from, to, cap)
                 .await
                 .map(|r| format!("rows={} gaps={}", r.rows.len(), r.gaps.len()))
