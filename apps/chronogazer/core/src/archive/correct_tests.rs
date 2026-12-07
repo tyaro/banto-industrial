@@ -42,13 +42,25 @@ fn with_period(period_ms: u32) -> StoreConfig {
 /// 時計 `clock_ms` の書き手（構成 `config`）で、g1 に `ptimes`（`DAY1_MS` からの秒）の行を値
 /// `base + 秒` で書いて閉じる。
 async fn write_rows(dir: &Path, config: StoreConfig, clock_ms: i64, seconds: &[i64], base: f64) {
+    write_rows_at(dir, config, DAY1_MS, clock_ms, seconds, base).await;
+}
+
+/// [`write_rows`] の `ptime` の起点を `day_ms` にしたもの。
+async fn write_rows_at(
+    dir: &Path,
+    config: StoreConfig,
+    day_ms: i64,
+    clock_ms: i64,
+    seconds: &[i64],
+    base: f64,
+) {
     let clock = Arc::new(ManualClock::new(clock_ms, OFFSET_MS));
     let writer = TsWriter::open(dir, config, clock).await.expect("open");
     for &s in seconds {
         writer
             .append(
                 "g1",
-                DAY1_MS + s * 1000,
+                day_ms + s * 1000,
                 &[Some(base + s as f64), Some((s % 2) as f64)],
             )
             .await
@@ -524,43 +536,137 @@ async fn a_broken_gone_source_is_kept_in_the_group_and_no_partial_correction_is_
     assert!(label.contains(FILE_2), "{label}");
 }
 
-/// 消えた元の印の JSON が壊れて読める印が無いと範囲が分からないので、その印の名前を巡回の失敗に
-/// 載せる。ほかの組（作り直した元と C）の補正は作る。
-#[tokio::test]
-async fn an_unreadable_gone_marker_is_reported_and_other_groups_are_still_corrected() {
-    let data = tempfile::tempdir().unwrap();
-    let clock = closing_clock();
-    let (_tx, stop) = stop_rx();
-    let place = place(data.path());
+/// 見積もりの範囲は、名前の日付の UTC の 0 時 − 38 時間 〜 + 62 時間（半開区間）。名前の日付を
+/// 読めなければ全部の時刻。
+#[test]
+fn the_estimated_span_is_the_findable_window_widened_by_the_max_utc_offset() {
+    assert_eq!(
+        estimated_span("20260712-001"),
+        (DAY1_MS - 38 * HOUR_MS, DAY1_MS + 62 * HOUR_MS)
+    );
+    assert_eq!(estimated_span("not-a-date"), (i64::MIN, i64::MAX));
+    let unknown = UnknownSource {
+        name: String::new(),
+        reason: String::new(),
+        start_ms: 10,
+        end_ms: 20,
+    };
+    assert!(
+        unknown.overlaps((0, 10)),
+        "閉区間の最大が始めに届けば交わる"
+    );
+    assert!(unknown.overlaps((19, 30)));
+    assert!(!unknown.overlaps((20, 30)), "終わりは含まない");
+    assert!(!unknown.overlaps((0, 9)));
+}
+
+/// 消えた元 A（`FILE_1`、0〜9 秒）を締めて消し、同じ名前で作り直した B（20〜29 秒）と C（25〜34 秒、
+/// 連番 2）を書く（B−C が重なり、A の見積もりの範囲に入る）。同じ日に 6 日前の D（0〜9 秒）・E
+/// （5〜14 秒、連番 2）も書く（D−E が重なり、A の見積もりの範囲の外）。A の有効な印を返す。
+async fn gone_with_near_and_far_pairs(
+    data: &Path,
+    place: &DataPlace,
+    clock: &ManualClock,
+    stop: &watch::Receiver<bool>,
+) -> Manifest {
     let gone = close_then_recreate(
-        data.path(),
-        &place,
-        &clock,
-        &stop,
+        data,
+        place,
+        clock,
+        stop,
         &(0..10).collect::<Vec<_>>(),
         &(20..30).collect::<Vec<_>>(),
     )
     .await;
     write_rows(
-        data.path(),
+        data,
         variant(1),
         DAY1_MS + 2 * HOUR_MS,
         &(25..35).collect::<Vec<_>>(),
         200.0,
     )
     .await;
+    let far = DAY1_MS - 6 * DAY_MS;
+    write_rows_at(
+        data,
+        variant(0),
+        far,
+        far,
+        &(0..10).collect::<Vec<_>>(),
+        0.0,
+    )
+    .await;
+    write_rows_at(
+        data,
+        variant(1),
+        far,
+        far + HOUR_MS,
+        &(5..15).collect::<Vec<_>>(),
+        100.0,
+    )
+    .await;
+    gone
+}
+
+/// 見積もりの範囲に入る B−C の組は見送り、その理由に読めない印の名前が入る。失敗には読めない印の
+/// 名前が 1 件だけ載る。範囲の外の D−E の組は補正を作る。
+fn assert_near_skipped_and_far_corrected(data: &Path, report: &PassReport, marker_name: &str) {
+    assert!(!report.stopped, "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let (name, reason) = &report.failed[0];
+    assert_eq!(name, marker_name);
+    assert!(reason.contains("見積もりの範囲"), "{reason}");
+    assert_eq!(report.corrections_skipped.len(), 1, "{report:?}");
+    let (label, reason) = &report.corrections_skipped[0];
+    assert!(label.contains(FILE_1) && label.contains(FILE_2), "{label}");
+    assert!(
+        reason.contains("最新の印を読めない") && reason.contains(marker_name),
+        "{reason}"
+    );
+    assert_eq!(report.corrections.len(), 1, "{report:?}");
+    let marker = read_marker(data, &report.corrections[0]);
+    assert_eq!(
+        file_names(&marker),
+        ["20260706-001.sqlite3", "20260706-002.sqlite3"]
+    );
+    assert_eq!(correction_names(data), report.corrections);
+}
+
+/// 消えた元 A の印の JSON が壊れて読める印が無いと範囲が分からないので、名前の日付から見積もった
+/// 範囲に入る組（B−C）は補正を公開しない（A を含めない補正になりうるため）。範囲の外の組（D−E）は
+/// 作る。
+#[tokio::test]
+async fn an_unreadable_gone_marker_skips_groups_in_its_estimated_span_and_others_are_corrected() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    let gone = gone_with_near_and_far_pairs(data.path(), &place, &clock, &stop).await;
     let marker_name = gone.file_name();
     std::fs::write(month_dir(data.path()).join(&marker_name), b"{ broken").unwrap();
 
     let report = close_pass(&place, &clock, &[], &stop).await;
-    assert!(!report.stopped, "{report:?}");
-    assert_eq!(report.failed.len(), 1, "{report:?}");
-    let (name, reason) = &report.failed[0];
-    assert_eq!(name, &marker_name);
-    assert!(reason.contains("範囲が分からず"), "{reason}");
-    assert_eq!(report.corrections.len(), 1, "{report:?}");
-    let marker = read_marker(data.path(), &report.corrections[0]);
-    assert_eq!(file_names(&marker), [FILE_1, FILE_2]);
+    assert_near_skipped_and_far_corrected(data.path(), &report, &marker_name);
+}
+
+/// 古い世代の印は読めても、最新の世代の印を読めない元は、古い範囲を使わず（読めない最新の世代で
+/// 範囲が伸びたりグループが増えたりしうる）見積もりの範囲に入る組を見送る。
+#[tokio::test]
+async fn a_gone_source_whose_newest_marker_is_unreadable_skips_groups_in_its_estimated_span() {
+    let data = tempfile::tempdir().unwrap();
+    let clock = closing_clock();
+    let (_tx, stop) = stop_rx();
+    let place = place(data.path());
+    let gone = gone_with_near_and_far_pairs(data.path(), &place, &clock, &stop).await;
+    let old_name = gone.file_name();
+    assert!(old_name.contains(".g0001."), "{old_name}");
+    let newest_name = old_name.replace(".g0001.", ".g0002.");
+    std::fs::write(month_dir(data.path()).join(&newest_name), b"{ broken").unwrap();
+
+    let report = close_pass(&place, &clock, &[], &stop).await;
+    assert_near_skipped_and_far_corrected(data.path(), &report, &newest_name);
+    let (_, reason) = &report.failed[0];
+    assert!(reason.contains(&old_name), "{reason}");
 }
 
 /// 消えた元の行が予算を超える組は見送り、巡回は失敗にしない。
