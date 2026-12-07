@@ -290,6 +290,24 @@ pub(crate) async fn read_tstore_source(
     to_ms: i64,
     max_rows: usize,
 ) -> Result<(Vec<RawRow>, Vec<Option<String>>), TsQueryError> {
+    let reader = open_tstore_source(place, source).await?;
+    let mut rows = Vec::new();
+    let result = read_file(
+        &reader, group_key, tag_keys, from_ms, to_ms, max_rows, &mut rows,
+    )
+    .await
+    .map(|units| (rows, units));
+    reader.close().await;
+    result
+}
+
+/// Re-open one routed tstore file (the caller closes it): a different file id
+/// than when routing, or a file no longer initialized, = replaced in between
+/// ([`TsQueryError::IncompatibleFile`]).
+pub(crate) async fn open_tstore_source(
+    place: &DataPlace,
+    source: &TstoreSource,
+) -> Result<TsReader, TsQueryError> {
     let incompatible = |message: String| TsQueryError::IncompatibleFile {
         path: source.path.clone(),
         message,
@@ -306,20 +324,13 @@ pub(crate) async fn read_tstore_source(
         }
         Err(err) => return Err(incompatible(err.to_string())),
     };
-    let result = if reader.file_id() != source.file.source.file_id() {
-        Err(incompatible(
+    if reader.file_id() != source.file.source.file_id() {
+        reader.close().await;
+        return Err(incompatible(
             "ファイルが読み分けの後で差し替えられました".to_string(),
-        ))
-    } else {
-        let mut rows = Vec::new();
-        read_file(
-            &reader, group_key, tag_keys, from_ms, to_ms, max_rows, &mut rows,
-        )
-        .await
-        .map(|units| (rows, units))
-    };
-    reader.close().await;
-    result
+        ));
+    }
+    Ok(reader)
 }
 
 /// Route every source and merge their rows (module doc).

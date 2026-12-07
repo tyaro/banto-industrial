@@ -59,7 +59,11 @@
 //! other source's (the normal case) are binned one by one and merged per bin
 //! (as `decimate` merges files across a midnight):
 //!
-//! - **Tstore**: SQLite's own `GROUP BY` ([`crate::decimate::accumulate_plan`]).
+//! - **Tstore**: SQLite's own `GROUP BY` ([`crate::decimate::accumulate_plan`]);
+//!   for the sums of `read_binned_stats` ([`Fold::Sums`]) its raw rows streamed
+//!   and added in Rust instead ([`crate::decimate::sum_file_rows`], at most
+//!   [`STREAM_VALUE_BUDGET`] values, its gap check while visiting - as Archive
+//!   below).
 //! - **Archive**: the Parquet is read row by row
 //!   (`banto_tarchive::visit_raw_tags`, size and SHA-256 checked first) and
 //!   each row is folded into its bin in Rust with the same
@@ -129,9 +133,15 @@
 //! [`crate::TsQuery::read_binned_stats`]・[`crate::TsQuery::read_binned_min_max`] の 2 段目の経路
 //! （[`read_binned_stats`]）も、ここの元の集め方と区間への寄せ方（`Query::bin_pieces`）をそのまま
 //! 使う。幅は呼ぶ側のまま（上の切り上げも素通しも無い）。[`Fold::Sums`] は区間ごとの和も寄せ
-//! （SQLite は `SUM`、Parquet は生の値の補償付きの和）、**集計を使わない**（集計の桶の `sum` は桶
-//! ごとに丸めた和なので）。[`Fold::MinMax`] は和を寄せず、上の「集計から寄せる」をそのまま使う。
-//! 約束は `crate::stats` の冒頭。
+//! （SQLite も Parquet も生の値を 1 つずつ補償付きの和へ。SQL の `SUM` は使わない）、**集計を
+//! 使わない**（集計の桶の `sum` は桶ごとに丸めた和なので）。[`Fold::MinMax`] は和を寄せず、上の
+//! 「集計から寄せる」をそのまま使う。約束は `crate::stats` の冒頭。
+//!
+//! 元は時刻の順に寄せる（`overlap_groups` は範囲の順）。1 つずつ寄せる元の下書きは、空から
+//! でなく、それまでに寄せた区間の値の写しから始めて足し、戻す（`Grid::window`・
+//! `Grid::put_window`。単位は件数が増えた区間・タグだけ確かめる）。こうして区間の和は元を
+//! またいでも 1 本の `KbnSum` に時刻の順に `add` し続けるので、元ごとの和を後から
+//! `KbnSum::merge` で合わせる形と違い、元の境の位置（SQLite の有無）で足し方が変わらない。
 //!
 //! ## Cost
 //!
@@ -151,12 +161,12 @@ use banto_tarchive::{
 use banto_tstore::DataPlace;
 
 use crate::archive_raw::{
-    check_gaps, find_gaps, load, merge_routes, raw_gaps, FoundManifest, FoundManifests, Gap,
-    Merged, Routing, TstoreSource,
+    check_gaps, find_gaps, load, merge_routes, open_tstore_source, raw_gaps, FoundManifest,
+    FoundManifests, Gap, Merged, Routing, TstoreSource,
 };
 use crate::decimate::{
     accumulate_plan, add_sample, bin_index, bin_starts, build_gap_bins, check_input, envelope_bins,
-    raw_bin_ms, KbnSum, SumAccumulator,
+    raw_bin_ms, sum_file_rows, KbnSum, SumAccumulator,
 };
 use crate::error::TsQueryError;
 use crate::plan::{plan_routed_file, FilePlan};
@@ -479,8 +489,9 @@ impl<'a> Query<'a> {
         .await
     }
 
-    /// Bin the Tstore source at `index` alone into a scratch accumulator of
-    /// `window`'s bins and check its gaps, holding its file only for this call.
+    /// Bin the Tstore source at `index` alone (SQL `GROUP BY`, no sums) into
+    /// `acc`, the accumulator of `window`'s bins, and check its gaps, holding
+    /// its file only for this call.
     async fn bin_tstore(
         &self,
         index: usize,
@@ -488,11 +499,10 @@ impl<'a> Query<'a> {
         span: (i64, i64),
         bin_ms: i64,
         window: BinWindow,
-        with_sum: bool,
+        mut acc: Vec<Vec<SumAccumulator>>,
     ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
         // The span fixed when planning: rows written since then outside it
         // are left to the next read (module doc).
-        let mut acc = window.scratch(self.tag_keys.len());
         let Some(plan) = self.open_plan(index).await? else {
             return Ok(acc);
         };
@@ -502,13 +512,69 @@ impl<'a> Query<'a> {
                 message: "周期が読み分けの後で変わりました".to_string(),
             })
         } else {
-            match accumulate_plan(&plan, window.origin_ms, span, bin_ms, with_sum, &mut acc).await {
+            match accumulate_plan(&plan, window.origin_ms, span, bin_ms, &mut acc).await {
                 Ok(_) => self.check_tstore_gaps(piece.order, span, &plan).await,
                 Err(err) => Err(err),
             }
         };
         plan.file.close().await;
         result.map(|()| acc)
+    }
+
+    /// [`Fold::Sums`] の Tstore の元（#1306 読み出し ③b-3 の再レビュー）: 固定した範囲の生の
+    /// 行を時刻の順に流して読み（`decimate::sum_file_rows`、予算は Parquet と同じ
+    /// `budgets.stream`）、値を 1 つずつ `acc`（`window` の区間）へ足す。Parquet の元の生の値と
+    /// 同じ足し方なので、SQLite の有無で和が変わらない。欠測が隠しうる行は読みながら確かめる
+    /// （Parquet と同じ。`GROUP BY` の経路の `check_tstore_gaps` と同じ条件）。周期とファイルの
+    /// 差し替えの確かめは [`Self::bin_tstore`] と同じ。
+    async fn sum_tstore(
+        &self,
+        index: usize,
+        piece: &Piece<'a>,
+        span: (i64, i64),
+        bin_ms: i64,
+        window: BinWindow,
+        mut acc: Vec<Vec<SumAccumulator>>,
+    ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
+        let source = &self.sources[index];
+        let reader = open_tstore_source(self.place, source).await?;
+        let period_ms = reader
+            .group(self.group_key)
+            .map(|group| i64::from(group.period_ms));
+        let result = match period_ms {
+            None => Ok(None),
+            Some(period_ms) if period_ms != piece.period_ms => {
+                Err(TsQueryError::IncompatibleFile {
+                    path: source.info.path.clone(),
+                    message: "周期が読み分けの後で変わりました".to_string(),
+                })
+            }
+            Some(_) => {
+                let hiding = self.hiding_ranges(piece.order);
+                let gaps = self.gaps;
+                let check = |ptime_ms: i64| match hiding
+                    .iter()
+                    .find(|(s, e, _)| *s <= ptime_ms && ptime_ms < *e)
+                {
+                    Some(&(_, _, gap)) => Err(gaps[gap].error(ptime_ms)),
+                    None => Ok(()),
+                };
+                sum_file_rows(
+                    &reader,
+                    self.group_key,
+                    self.tag_keys,
+                    span,
+                    window.origin_ms,
+                    bin_ms,
+                    &mut acc,
+                    self.budgets.stream,
+                    &check,
+                )
+                .await
+            }
+        };
+        reader.close().await;
+        result.map(|_| acc)
     }
 
     /// `MIN`/`MAX(ptime)` of the plan's rows in range.
@@ -662,8 +728,8 @@ impl<'a> Query<'a> {
 
     /// 区間の格子 `from_ms + i * bin_ms`（`num_bins` 個）に元を寄せる（素通しでない間引きと
     /// 統計で共通。モジュール冒頭の「Where the bins are computed」「集計から寄せる」「単位の
-    /// 確かめ」）。[`Fold::Sums`] なら区間ごとの和も寄せ（SQLite は `SUM`、Parquet は生の値の
-    /// 補償付きの和。集計は使わない）、[`Fold::Envelope`] 以外は単位を範囲全体で確かめる。
+    /// 確かめ」）。[`Fold::Sums`] なら区間ごとの和も寄せ（SQLite も Parquet も生の値の補償付きの
+    /// 和。集計は使わない）、[`Fold::Envelope`] 以外は単位を範囲全体で確かめる。
     /// 列ごとの単位（値の無いタグは `None`）も返す（`Envelope` では使わない）。
     async fn bin_pieces(
         &self,
@@ -684,17 +750,26 @@ impl<'a> Query<'a> {
                         continue;
                     };
                     let window = BinWindow::of(span, from_ms, bin_ms, num_bins);
+                    // 元の区間の下書きは、それまでに寄せた値から始める（和は時刻の順に
+                    // 1 本の和へ足す。`Grid::window`）。
+                    let scratch = grid.window(window);
                     let scratch = match &piece.kind {
+                        PieceKind::Tstore(index) if with_sum => {
+                            self.sum_tstore(*index, piece, span, bin_ms, window, scratch)
+                                .await?
+                        }
                         PieceKind::Tstore(index) => {
-                            self.bin_tstore(*index, piece, span, bin_ms, window, with_sum)
+                            self.bin_tstore(*index, piece, span, bin_ms, window, scratch)
                                 .await?
                         }
                         PieceKind::Archive { found, entry } => {
-                            self.bin_archive(piece, span, found, entry, bin_ms, window, fold)
-                                .await?
+                            self.bin_archive(
+                                piece, span, found, entry, bin_ms, window, fold, scratch,
+                            )
+                            .await?
                         }
                     };
-                    grid.merge(window.first, scratch, &piece.units, self.tag_keys)?;
+                    grid.put_window(window.first, scratch, &piece.units, self.tag_keys)?;
                 }
                 _ => {
                     let lo = group.iter().filter_map(|p| p.span).map(|s| s.0).min();
@@ -813,7 +888,7 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
-    /// Fold an Archive source binned alone into a scratch accumulator of
+    /// Fold an Archive source binned alone into `acc`, the accumulator of
     /// `window`'s bins (on the blocking pool), checking its gaps, its period
     /// and its units on the way. When the bins line up with the 1-hour or
     /// 1-minute aggregate (module doc), the whole buckets come from the
@@ -829,6 +904,7 @@ impl<'a> Query<'a> {
         bin_ms: i64,
         window: BinWindow,
         fold: Fold,
+        mut acc: Vec<Vec<SumAccumulator>>,
     ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
         let manifest = found.checked.manifest();
         let end = i128::from(last) + 1;
@@ -877,7 +953,6 @@ impl<'a> Query<'a> {
         let entry = entry.clone();
         let tags = self.tag_keys.to_vec();
         let budget = self.budgets.stream;
-        let mut acc = window.scratch(tags.len());
         let (agg_visit, raw_visit, acc, hidden) = tokio::task::spawn_blocking(move || {
             let num_bins = acc.len();
             let agg_visit = agg_plan.map(|(agg_entry, plan)| {
@@ -1172,10 +1247,6 @@ impl BinWindow {
             origin_ms: clamp_i64(origin),
         }
     }
-
-    fn scratch(&self, tag_count: usize) -> Vec<Vec<SumAccumulator>> {
-        vec![vec![None; tag_count]; self.len]
-    }
 }
 
 /// 区間ごと・タグごとの寄せた値と、その値を出した元の単位（モジュール冒頭の「単位の確かめ」）。
@@ -1245,8 +1316,17 @@ impl Grid {
         Ok(())
     }
 
-    /// 1 つの元の下書き（`first` 番目の区間から）を、単位を確かめて合わせる。
-    fn merge(
+    /// 1 つの元の下書き: `window` の区間の、それまでに寄せた値の写し。元の値はこれに足す
+    /// （和は時刻の順に 1 本の和へ足し続けるので、区間が元の境をまたいでも、元ごとの和を
+    /// 後から合わせる〔`KbnSum::merge`〕のと違って足し方が SQLite の有無で変わらない。
+    /// 元は時刻の順に寄せる〔`overlap_groups`〕）。
+    fn window(&self, window: BinWindow) -> Vec<Vec<SumAccumulator>> {
+        self.acc[window.first..window.first + window.len].to_vec()
+    }
+
+    /// 1 つの元を寄せた下書き（[`Self::window`]、`first` 番目の区間から）を戻す。件数が
+    /// 増えた区間・タグ（その元が値を出した）だけ、元の単位を確かめる。
+    fn put_window(
         &mut self,
         first: usize,
         scratch: Vec<Vec<SumAccumulator>>,
@@ -1256,11 +1336,11 @@ impl Grid {
         for (offset, slots) in scratch.into_iter().enumerate() {
             let bin = first + offset;
             for (tag, slot) in slots.into_iter().enumerate() {
-                let Some((min, max, count, sum)) = slot else {
-                    continue;
-                };
-                self.check_unit(bin, tag, units.get(tag), tag_keys)?;
-                add_range(&mut self.acc[bin][tag], min, max, count, sum);
+                let count = |slot: &SumAccumulator| slot.map_or(0, |(_, _, count, _)| count);
+                if count(&slot) != count(&self.acc[bin][tag]) {
+                    self.check_unit(bin, tag, units.get(tag), tag_keys)?;
+                }
+                self.acc[bin][tag] = slot;
             }
         }
         Ok(())
@@ -1462,6 +1542,44 @@ mod tests {
         let err = read(dir.path(), from_ms, to_ms, budgets(4))
             .await
             .unwrap_err();
+        assert!(
+            matches!(err, TsQueryError::TooManyValues { max: 4 }),
+            "{err}"
+        );
+    }
+
+    /// The sums of `read_binned_stats` stream a tstore source's raw rows under
+    /// the same stream budget as a Parquet's (#1306 読み出し ③b-3 の再レビュー):
+    /// day 1 from SQLite (5 rows x 1 tag = 5 values) reads with 5, 4 is
+    /// [`TsQueryError::TooManyValues`].
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tstore_sum_read_over_the_stream_budget_is_an_error() {
+        let dir = TempDir::new("archive-decimate-tstore-sum-budget");
+        write_two_days(dir.path()).await;
+        let root: Arc<dyn ArchiveDir> = PathDir::shared(dir.path());
+        let place = DataPlace::Path(dir.path().to_path_buf());
+        let keys = tag_keys(&["t1"]);
+        let read = async |stream| {
+            read_binned_stats(
+                &place,
+                &root,
+                "g1",
+                &keys,
+                DAY1_START_MS,
+                DAY1_START_MS + 4_000,
+                60_000,
+                Fold::Sums,
+                Budgets {
+                    stream,
+                    overlap: OVERLAP_VALUE_BUDGET,
+                },
+            )
+            .await
+        };
+        let ok = read(5).await.unwrap();
+        let (_, _, count, sum) = ok.acc[0][0].unwrap();
+        assert_eq!((count, sum.value()), (5, 10.0));
+        let err = read(4).await.err().unwrap();
         assert!(
             matches!(err, TsQueryError::TooManyValues { max: 4 }),
             "{err}"

@@ -311,6 +311,154 @@ async fn cancelling_values_average_the_same_on_every_path() {
     check_sum_only(&query, &keys, (from_ms, to_ms, bin_ms)).await;
 }
 
+/// Cancelling values across a tstore file boundary (#1306 読み出し ③b-3 の
+/// 再レビュー): `1e16` just before local midnight (day 1's file), `-1e16, 1`
+/// just after (day 2's), all in one 2-minute bin. SQLite's per-file `SUM`
+/// would round day 2's sum to `-1e16` and give 0; every path adds the raw
+/// values one by one in time order, so the sum is 1 and the average 1/3 from
+/// SQLite only, with either day from the Parquet (mixed), with both from the
+/// Parquet and after removing both SQLite files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_values_across_a_file_boundary_average_the_same_on_every_path() {
+    let dir = TempDir::new("archive-binned-stats-cancel-files");
+    // Local midnight between day 1 and day 2 (`OFFSET_MS`).
+    let midnight = S + DAY_MS - OFFSET_MS;
+    let clock = clock_at(S);
+    let config = store_config(vec![group("g1", 1_000, vec![tag("t1", Some("kWh"), 1)])]);
+    let writer = open_writer(dir.path(), config, clock.clone()).await;
+    writer
+        .append("g1", midnight - 1_000, &[Some(1e16)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    clock.advance_ms(DAY_MS);
+    for (ptime, value) in [(midnight, -1e16), (midnight + 1_000, 1.0)] {
+        writer.append("g1", ptime, &[Some(value)]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    clock.advance_ms(DAY_MS);
+    let names = tstore_names(dir.path());
+    assert_eq!(names.len(), 2, "{names:?}");
+    let keys = tag_keys(&["t1"]);
+    let (from_ms, to_ms, bin_ms) = (
+        midnight - MINUTE_MS,
+        midnight + MINUTE_MS - 1,
+        2 * MINUTE_MS,
+    );
+
+    let check = async |query: TsQuery, label: &str| {
+        let stats = query
+            .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+            .await
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(stats.bins.len(), 1, "{label}");
+        let s = stats.bins[0].tags[0].unwrap();
+        assert_eq!((s.sum, s.count), (1.0, 3), "{label}");
+        assert_eq!(s.avg, 1.0 / 3.0, "{label}");
+        assert_eq!((s.min, s.max), (-1e16, 1e16), "{label}");
+        assert_eq!(stats.units, vec![Some("kWh".to_string())], "{label}");
+    };
+    check(TsQuery::new(dir.path()), "置き場なし").await;
+    check(with_archive(dir.path()), "書き出す前（置き場あり）").await;
+    export(dir.path(), &names[1], 1).await;
+    check(
+        with_archive(dir.path()),
+        "混在（1 日目 SQLite・2 日目 Parquet）",
+    )
+    .await;
+    export(dir.path(), &names[0], 1).await;
+    check(with_archive(dir.path()), "両方 Parquet（SQLite あり）").await;
+    remove_tstore_file(dir.path(), &names[0]);
+    check(with_archive(dir.path()), "1 日目の SQLite を消した後").await;
+    remove_tstore_file(dir.path(), &names[1]);
+    check(with_archive(dir.path()), "両方の SQLite を消した後").await;
+}
+
+/// The same across the boundary with only day 1 from the Parquet (the other
+/// mixed order: day 1 Parquet, day 2 SQLite).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_values_across_a_file_boundary_day1_from_the_parquet() {
+    let dir = TempDir::new("archive-binned-stats-cancel-files-day1");
+    let midnight = S + DAY_MS - OFFSET_MS;
+    let clock = clock_at(S);
+    let config = store_config(vec![group("g1", 1_000, vec![tag("t1", None, 1)])]);
+    let writer = open_writer(dir.path(), config, clock.clone()).await;
+    writer
+        .append("g1", midnight - 1_000, &[Some(1e16)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    clock.advance_ms(DAY_MS);
+    for (ptime, value) in [(midnight, -1e16), (midnight + 1_000, 1.0)] {
+        writer.append("g1", ptime, &[Some(value)]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let names = tstore_names(dir.path());
+    assert_eq!(names.len(), 2, "{names:?}");
+    let keys = tag_keys(&["t1"]);
+    export(dir.path(), &names[0], 1).await;
+    remove_tstore_file(dir.path(), &names[0]);
+    let stats = with_archive(dir.path())
+        .read_binned_stats(
+            "g1",
+            &keys,
+            midnight - MINUTE_MS,
+            midnight + MINUTE_MS - 1,
+            2 * MINUTE_MS,
+        )
+        .await
+        .unwrap();
+    let s = stats.bins[0].tags[0].unwrap();
+    assert_eq!((s.sum, s.count, s.avg), (1.0, 3, 1.0 / 3.0));
+}
+
+/// More rows than one page of the tstore row stream (10,000 rows at 1 s, read
+/// 4,096 at a time): every row is added once, from SQLite with and without the
+/// archive and from the Parquet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tstore_row_stream_reads_every_page() {
+    let dir = TempDir::new("archive-binned-stats-pages");
+    let clock = clock_at(S);
+    let config = store_config(vec![group("g1", 1_000, vec![tag("t1", None, 1)])]);
+    let writer = open_writer_with_large_buffer(dir.path(), config, clock.clone()).await;
+    for i in 0..10_000_i64 {
+        writer
+            .append("g1", S + i * 1_000, &[Some(i as f64)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let names = tstore_names(dir.path());
+    let keys = tag_keys(&["t1"]);
+    let check = async |query: TsQuery, label: &str| {
+        let stats = query
+            .read_binned_stats("g1", &keys, S, S + 3 * HOUR_MS - 1, HOUR_MS)
+            .await
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        let got: Vec<(i64, f64)> = stats
+            .bins
+            .iter()
+            .map(|b| b.tags[0].map_or((0, 0.0), |s| (s.count, s.sum)))
+            .collect();
+        // Hours 0 and 1: 3,600 rows each; hour 2: rows 7,200..9,999.
+        let sum = |a: i64, b: i64| (a..b).sum::<i64>() as f64;
+        assert_eq!(
+            got,
+            vec![
+                (3_600, sum(0, 3_600)),
+                (3_600, sum(3_600, 7_200)),
+                (2_800, sum(7_200, 10_000)),
+            ],
+            "{label}"
+        );
+    };
+    check(TsQuery::new(dir.path()), "置き場なし").await;
+    check(with_archive(dir.path()), "置き場あり").await;
+    export(dir.path(), &names[0], 1).await;
+    remove_tstore_file(dir.path(), &names[0]);
+    check(with_archive(dir.path()), "Parquet").await;
+}
+
 async fn check_sum_only(
     query: &TsQuery,
     keys: &[String],

@@ -344,3 +344,63 @@ async fn no_data_is_ready_with_null_rows() {
     assert_eq!(data.unknown_tag_ids, vec![424_242]);
     pool.close().await;
 }
+
+/// 日の途中でタグの単位を変えた日（`MPa` の後に設定を変えて `kPa`、同じ日の 2 つのファイル）
+/// の日報は、`Unavailable` でなく 422（[`DAILY_REPORT_DAY_FIELD`]、単位を変えた旨とタグ ID の
+/// 文言）。変える前だけの窓は今どおり読める（#1306 読み出し ③b-3 の再レビュー）。
+///
+/// 反証: `MixedUnit` を `Store` に写すと `Ok(Readout::Unavailable)` になって落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unit_changed_within_the_day_is_a_422_not_unavailable() {
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let pool = init_db_memory().await.expect("init_db_memory");
+    let conn = connection(&pool, "real", false).await;
+    let grp = group(&pool, "A", conn, 1000).await;
+    let tag_id = tag(&pool, "a1", grp).await;
+    let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
+    for (start, unit, value) in [(0_i64, "MPa", 1.0), (2 * H, "kPa", 1000.0)] {
+        let mut config = group_config(grp, 1000, &[tag_id]);
+        config.tags[0].unit = Some(unit.to_string());
+        let writer = TsWriter::open(
+            &data,
+            StoreConfig {
+                groups: vec![config],
+            },
+            clock.clone(),
+        )
+        .await
+        .expect("writer を開ける");
+        for k in 0..3_i64 {
+            writer
+                .append(
+                    &format!("grp:{grp}"),
+                    BASE_MS + start + k * 1000,
+                    &[Some(value)],
+                )
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
+        clock.advance_ms(2 * H);
+    }
+    let svc = CollectorService::new(pool.clone(), data, crate::test_support::drivers());
+
+    let day = validate_daily_report_request(&[tag_id], BASE_MS, BASE_MS + 3 * H).unwrap();
+    match svc.daily_report(&day).await {
+        Err(BantoError::Validation { field_errors }) => {
+            assert_eq!(field_errors.len(), 1);
+            assert_eq!(field_errors[0].field, DAILY_REPORT_DAY_FIELD);
+            let message = &field_errors[0].message;
+            assert!(message.contains("単位が変わっている"), "{message}");
+            assert!(message.contains(&format!("タグ ID {tag_id}")), "{message}");
+        }
+        other => panic!("422 を期待したが {other:?}"),
+    }
+
+    let before = validate_daily_report_request(&[tag_id], BASE_MS, BASE_MS + H).unwrap();
+    let report = ready(&svc, &before).await;
+    assert_eq!(report.day, vec![st(1.0, 1.0, 1.0, 3)]);
+    pool.close().await;
+}

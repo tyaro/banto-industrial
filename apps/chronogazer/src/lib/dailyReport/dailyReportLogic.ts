@@ -268,10 +268,20 @@ export const DAILY_REPORT_EMPTY_MESSAGE = 'この日に記録された値はあ�
 export const DAILY_REPORT_LIMIT_MESSAGE =
 	'日報の対象がサーバーの上限（タグ 8 本・窓 25 時間）を超えています。表示グループを見直してください。';
 
+/**
+ * 単位を変えた日の 422 が付くフィールド（Rust の `DAILY_REPORT_DAY_FIELD`）。上限の検証の
+ * 誤り（`tagIds`・`toMs`）と分かれるので、このフィールドの文言だけはそのまま出す
+ * （#1306 読み出し ③b-3 の再レビュー）。
+ */
+export const DAILY_REPORT_DAY_FIELD = 'fromMs';
+
 /** 読み出しが投げたもの → 日本語の文言（422 も日本語にする）。 */
 export function dailyReportErrorMessage(err: unknown): string {
 	if (isProviderError(err)) {
-		if (err.body.kind === 'validation') return DAILY_REPORT_LIMIT_MESSAGE;
+		if (err.body.kind === 'validation') {
+			const day = err.body.field_errors.find((e) => e.field === DAILY_REPORT_DAY_FIELD);
+			return day?.message || DAILY_REPORT_LIMIT_MESSAGE;
+		}
 		return `日報の材料を読み出せませんでした（${err.message}）。`;
 	}
 	return `日報の材料を読み出せませんでした（${err instanceof Error ? err.message : String(err)}）。`;
