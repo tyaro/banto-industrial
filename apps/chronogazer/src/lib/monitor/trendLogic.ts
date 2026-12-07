@@ -348,6 +348,23 @@ export function tagEngRange(
 }
 
 /**
+ * 履歴の保存時の単位と比べる今の単位（#1306 読み出し ③c-2b）: そのタグの最初のペンの単位
+ * （`trendPenInfos` の `unit`。ペンの属性の単位があればそれ、無ければタグの単位。凡例・カーソルが
+ * 出す単位と同じ）。空文字は単位なし（`null`）。タグを読めていなければ `undefined`（比べない。
+ * 読めたら読み直す）。
+ */
+export function penUnitOf(
+	pens: readonly Pick<TrendPenInfo, 'tagId' | 'unit'>[],
+	tags: readonly Pick<TagWithThresholds, 'id'>[],
+	tagId: number
+): string | null | undefined {
+	if (!tags.some((t) => t.id === tagId)) return undefined;
+	const pen = pens.find((p) => p.tagId === tagId);
+	if (!pen) return undefined;
+	return pen.unit ? pen.unit : null;
+}
+
+/**
  * グループのペンをパネルの形にする（純関数）。タグを読めていなければ「タグ ID n」で
  * 単位・小数桁・管理線の値はペンの上書きだけ。
  */
@@ -504,11 +521,13 @@ export const HISTORY_UNAVAILABLE_NOTE =
  *   （「履歴が 0 件」に潰さない）。
  * - 履歴に居ないタグ（消された等）: 名前を挙げる（1 本の誤りで全体を止めない）。
  * - シミュレーション接続のペン: 値が記録されないこと。
+ * - 2 段目の読みの注記（`archiveNotes`。読めない系列・保存時の単位の違う期間、#1306 ③c-2b）。
  */
 export function trendNotices(input: {
 	historyState: TrendHistoryState;
 	unknownNames: readonly string[];
 	simulationNames: readonly string[];
+	archiveNotes?: readonly string[];
 }): string[] {
 	const notices: string[] = [];
 	if (input.historyState === 'unavailable') notices.push(HISTORY_UNAVAILABLE_NOTE);
@@ -520,5 +539,6 @@ export function trendNotices(input: {
 	if (input.simulationNames.length > 0) {
 		notices.push(`${SIMULATION_NOTE}（${input.simulationNames.join('、')}）。`);
 	}
+	notices.push(...(input.archiveNotes ?? []));
 	return notices;
 }

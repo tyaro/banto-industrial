@@ -1293,3 +1293,55 @@ async fn a_missing_second_tier_day_is_a_gap_of_the_series() {
     }
     a.pool.close().await;
 }
+
+/// 欠測が区間（bin）の境にそろわないとき（#1306 読み出し ③c-2b、オーナーのレビュー 2026-12-07）:
+/// 2 日を `bins=1` で読み、初日が欠測（印はあるのに成果物が欠け、SQLite も無い）・翌日は読める。
+/// 区間は読めた元（翌日）の値で包絡を返し（点は欠測の時間を表さない）、欠測の範囲は `gaps` が
+/// 正（初日を覆う）。画面は `gaps` の範囲で線をつながない（`historyLogic.ts` の
+/// `shapeHistorySeries`）。
+///
+/// 反証: 部分欠測の区間を `null` にする形に変えると、点の値の確かめで落ちる。`gaps` を系列に
+/// 載せないと `gaps` の確かめで落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gap_not_aligned_to_the_bin_keeps_the_readable_envelope_and_reports_the_gap() {
+    let a = archived_history(None).await;
+    a.delete_sqlite();
+    let parquets = a.parquets();
+    let mut stems: Vec<String> = parquets
+        .iter()
+        .map(|p| file_name(p).split('.').next().unwrap().to_string())
+        .collect();
+    stems.sort();
+    stems.dedup();
+    assert_eq!(stems.len(), 2, "{parquets:?}");
+    for path in &parquets {
+        if file_name(path).starts_with(&format!("{}.", stems[0])) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    let day2 = BASE_MS + DAY_MS;
+    let data = a.ready(BASE_MS, day2 + 9_999, 1).await;
+    for (series, base) in data.series.iter().zip([0.0, 100.0]) {
+        assert!(!series.unreadable, "{series:?}");
+        // 欠測は初日を覆う（両端を含む）。
+        assert!(
+            series
+                .gaps
+                .iter()
+                .any(|g| g.from_ms <= BASE_MS + 4_000 && BASE_MS + 4_000 <= g.to_ms),
+            "{series:?}"
+        );
+        assert!(
+            series.gaps.iter().all(|g| g.to_ms < day2),
+            "翌日は欠測でない: {series:?}"
+        );
+        // 値のある点は 1 つで、その時刻は欠測の中（初日の側）だが、値は翌日の包絡。
+        let valued: Vec<_> = series.points.iter().filter(|p| p.min.is_some()).collect();
+        assert_eq!(valued.len(), 1, "{series:?}");
+        let p = valued[0];
+        assert!(p.t_ms < day2, "{series:?}");
+        assert_eq!((p.min, p.max), (Some(base), Some(base + 4.0)), "{series:?}");
+    }
+    a.pool.close().await;
+}

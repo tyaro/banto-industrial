@@ -16,6 +16,7 @@ import { isProviderError } from '@banto/admin-core';
 import {
 	binCount,
 	dataExtent,
+	type Bin,
 	drawableSeries,
 	type TimeRange,
 	type TrendData,
@@ -29,6 +30,7 @@ import {
 	HISTORY_MAX_WINDOW_MS,
 	type CollectHistory,
 	type CollectHistoryParams,
+	type HistorySeries,
 	type Readout
 } from '../banto/collectAdmin';
 import { tagIdOfTrendPenId } from '../monitor/trendPens';
@@ -249,6 +251,82 @@ export interface HistoryExtras {
 	unknownTagIds: number[];
 	/** 系列が `simulation`（記録されない接続）のタグ。監視のトレンドが注記に使う。 */
 	simulationTagIds: number[];
+	/** 2 段目（締めた日のファイル）が読めず、系列が `unreadable` のタグ（#1306 読み出し ③c-2b）。 */
+	unreadableTagIds: number[];
+	/** 保存時の単位が今の単位と違う期間があったタグ（[`shapeHistorySeries`]。値はそのまま描く）。 */
+	unitMismatches: HistoryUnitMismatch[];
+}
+
+/**
+ * 保存時の単位が今の単位と違う期間があったタグ。その期間も今の単位で描き、注記だけ出す
+ * （オーナー 2026-12-07: 単位の変更はたいてい表示の付け直しで、後から付けた単位が正しい）。
+ */
+export interface HistoryUnitMismatch {
+	tagId: number;
+	/** 今の単位（単位なしは `null`）。 */
+	currentUnit: string | null;
+	/** 今と違う保存時の単位（出た順、重複なし。単位なしは `null`）。 */
+	storedUnits: (string | null)[];
+}
+
+/**
+ * 単位の比べ方の正規化: 空文字は「単位なし」（`null`）。今の単位の表示（`trendPenInfos` の
+ * `tag.unit ? tag.unit : null`）と同じ扱いにする。前後の空白は詰めない（文字列の一致で比べる）。
+ */
+export function normalizeUnit(unit: string | null | undefined): string | null {
+	return unit ? unit : null;
+}
+
+/**
+ * 履歴の系列 1 本を描く区間の列にする（#1306 読み出し ③c-2b、純関数）。
+ *
+ * - `unreadable` の系列は点を描かない（空の列。注記は呼び出し側が `unreadableTagIds` から出す）。
+ * - **単位**: `expectedUnit` が `undefined` でなければ、`unitSpans` の単位のうち `expectedUnit` と
+ *   違うものを `storedUnits` に集める（注記に使う）。**点は消さない**（今の単位で描く。線も
+ *   切らない。オーナー 2026-12-07: 後から付けた単位が正しいことが多い）。比べ方は
+ *   [`normalizeUnit`] の後の文字列の一致。`undefined`（今の単位が判らない）なら比べない。
+ * - **欠測（`gaps`、両端を含む）**: 区間の中の点、および欠測をまたいで隣り合う点を線で結ばない。
+ *   隣り合う 2 点の間 `[前の tMs, 次の tMs]` が欠測と重なれば、間に値の無い区間（`null`）を
+ *   1 つ挟む（時刻は前の点が欠測より前なら欠測の始まり、そうでなければ欠測の終わり + 1 ms。
+ *   2 点の間に収める）。部分欠測を含む区間の点は値を残す（サーバーは読めた元の値で包絡を返す。
+ *   欠測の範囲は `gaps` が正）ので、欠測の中の点は前後とつながらない 1 点として描かれる。
+ */
+export function shapeHistorySeries(
+	series: Pick<HistorySeries, 'points' | 'unreadable' | 'gaps' | 'unitSpans'>,
+	expectedUnit: string | null | undefined
+): { bins: Bin[]; storedUnits: (string | null)[] } {
+	const storedUnits: (string | null)[] = [];
+	if (series.unreadable) return { bins: [], storedUnits };
+	const bins: Bin[] = [...series.points].sort((a, b) => a.tMs - b.tMs);
+	if (expectedUnit !== undefined) {
+		const expected = normalizeUnit(expectedUnit);
+		for (const span of series.unitSpans) {
+			const unit = normalizeUnit(span.unit);
+			if (unit !== expected && !storedUnits.includes(unit)) storedUnits.push(unit);
+		}
+	}
+	if (series.gaps.length === 0 || bins.length < 2) return { bins, storedUnits };
+	const out: Bin[] = [bins[0]];
+	for (let i = 1; i < bins.length; i++) {
+		const prev = bins[i - 1];
+		const next = bins[i];
+		// どちらかが値の無い点なら、線はもう切れている。
+		const gap =
+			isEmptyBin(prev) || isEmptyBin(next)
+				? undefined
+				: series.gaps.find((g) => g.fromMs <= next.tMs && prev.tMs <= g.toMs);
+		if (gap !== undefined && next.tMs - prev.tMs >= 2) {
+			const wanted = prev.tMs < gap.fromMs ? gap.fromMs : gap.toMs + 1;
+			const tMs = Math.min(Math.max(wanted, prev.tMs + 1), next.tMs - 1);
+			out.push({ tMs, min: null, max: null });
+		} else if (gap !== undefined) {
+			// 2 点の間に挟む余地が無い（1 ms 差）: 後ろの点を欠測にして線を切る。
+			out.push({ tMs: next.tMs, min: null, max: null });
+			continue;
+		}
+		out.push(next);
+	}
+	return { bins: out, storedUnits };
 }
 
 /**
@@ -256,13 +334,17 @@ export interface HistoryExtras {
  *
  * - ペンの ID からタグ ID を読み、重複を除いて 1 回で読む。系列はペンごとに
  *   `{ bins: 点（tMs の昇順）, binMs: API の実際の幅 }` にする（同じタグのペンは同じ系列を共有）。
+ * - 点は [`shapeHistorySeries`] で、読めない系列を描かず、欠測で線を切る形にする（#1306 読み出し
+ *   ③c-2b）。保存時の単位が今の単位（`unitOf(tagId)`、`undefined` = 判らない・比べない）と違う
+ *   期間は値をそのまま描き、`extras.unitMismatches` で注記の元だけ返す。
  * - `Readout` が `ready` でなければ `HistoryUnavailableError` を投げる（空に潰さない）。
- * - `unknownTagIds` は返すオブジェクトを鍵にして `extras` に置く（ローダーの `onResult` は
+ * - `unknownTagIds` などは返すオブジェクトを鍵にして `extras` に置く（ローダーの `onResult` は
  *   このオブジェクトそのものを `data.series` で渡すので、画面はそこから引ける）。
  */
 export function createHistoryFetch(
 	read: (params: CollectHistoryParams, signal: AbortSignal) => Promise<Readout<CollectHistory>>,
-	extras: WeakMap<object, HistoryExtras>
+	extras: WeakMap<object, HistoryExtras>,
+	unitOf: (tagId: number) => string | null | undefined = () => undefined
 ): TrendFetch {
 	return async ({ range, penIds, bins, signal }) => {
 		const tagOf = new Map<string, number>();
@@ -275,11 +357,18 @@ export function createHistoryFetch(
 		const readout = await read({ tagIds, fromMs: hr.fromMs, toMs: hr.toMs, bins }, signal);
 		if (readout.state !== 'ready') throw new HistoryUnavailableError();
 		const byTag = new Map<number, TrendSeries>();
+		const unitMismatches: HistoryUnitMismatch[] = [];
 		for (const s of readout.data.series) {
-			byTag.set(s.tagId, {
-				bins: [...s.points].sort((a, b) => a.tMs - b.tMs),
-				binMs: s.binMs
-			});
+			const expected = unitOf(s.tagId);
+			const shaped = shapeHistorySeries(s, expected);
+			byTag.set(s.tagId, { bins: shaped.bins, binMs: s.binMs });
+			if (shaped.storedUnits.length > 0) {
+				unitMismatches.push({
+					tagId: s.tagId,
+					currentUnit: normalizeUnit(expected),
+					storedUnits: shaped.storedUnits
+				});
+			}
 		}
 		const out: Record<string, TrendSeries> = {};
 		for (const [id, tagId] of tagOf) {
@@ -288,10 +377,43 @@ export function createHistoryFetch(
 		}
 		extras.set(out, {
 			unknownTagIds: [...readout.data.unknownTagIds],
-			simulationTagIds: readout.data.series.filter((s) => s.simulation).map((s) => s.tagId)
+			simulationTagIds: readout.data.series.filter((s) => s.simulation).map((s) => s.tagId),
+			unreadableTagIds: readout.data.series.filter((s) => s.unreadable).map((s) => s.tagId),
+			unitMismatches
 		});
 		return out;
 	};
+}
+
+function isEmptyBin(b: Bin): boolean {
+	return b.min === null && b.max === null;
+}
+
+/** 単位の表示（単位なしは「単位なし」）。 */
+function unitText(unit: string | null): string {
+	return unit ?? '単位なし';
+}
+
+/**
+ * 2 段目の読みの注記（#1306 読み出し ③c-2b、純関数）。読めない系列のタグと、保存時の単位が
+ * 今の単位と違う期間があるタグ（値はそのまま描いている）。名前は `nameOf` で引く。無ければ空。
+ */
+export function archiveNotes(
+	input: Pick<HistoryExtras, 'unreadableTagIds' | 'unitMismatches'>,
+	nameOf: (tagId: number) => string
+): string[] {
+	const notes: string[] = [];
+	if (input.unreadableTagIds.length > 0) {
+		notes.push(
+			`次のタグの一部の記録（締めた日のファイル）が読めないため、履歴を表示していません: ${input.unreadableTagIds.map(nameOf).join('、')}`
+		);
+	}
+	for (const m of input.unitMismatches) {
+		notes.push(
+			`${nameOf(m.tagId)}: この期間の一部は保存時の単位が今の設定と違います（保存時: ${m.storedUnits.map(unitText).join('・')}、今: ${unitText(m.currentUnit)}）。値はそのまま表示しています。`
+		);
+	}
+	return notes;
 }
 
 // --- 表示 --------------------------------------------------------------------

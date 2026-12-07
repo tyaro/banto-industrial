@@ -62,7 +62,7 @@ ChronoGazer のトレンドを、記録計としての使い方（時刻の軸�
 
 - 部品は「時刻の範囲・ペン・区間の数」を渡すと区間ごとの値を返す関数（非同期・取り消し可能）と、現在値の流れ（購読）を受け取る。
 - **共通の契約は「区間の始まりの時刻・最小・最大」だけにする**（今の `GET /api/collect/history` の `HistoryPoint { tMs, min, max }` と同じ形）。最小・最大が両方 `null` の区間は欠測で、線をつながない。平均・件数は共通の契約に入れない（トレンドは MIN/MAX の包絡で描くので要らない。平均・件数は日報・CSV が `read_binned_stats` から別に読む）。統計表示（移動平均など）を後で足すときに、要る値を契約に足す工程を別に設ける。
-- ChronoGazer は `GET /api/collect/history`（Tauri は同じ口）と監視の現在値のポーリングをつなぐ。履歴の系列には、2 段目の元が読めない印 `unreadable`、隠さない欠測 `gaps: [{fromMs, toMs}]`、保存時の単位の区間 `unitSpans: [{fromMs, toMs, unit}]` も付く（#1306 読み出し ③c-2a、画面の表示は ③c-2b。[historian-archive-design.md](historian-archive-design.md) §12 の 4）。SCADA は自分の History API（`banto-tsquery` の上）と Hub の購読をつなぐ。
+- ChronoGazer は `GET /api/collect/history`（Tauri は同じ口）と監視の現在値のポーリングをつなぐ。履歴の系列には、2 段目の元が読めない印 `unreadable`、隠さない欠測 `gaps: [{fromMs, toMs}]`、保存時の単位の区間 `unitSpans: [{fromMs, toMs, unit}]` も付く（#1306 読み出し ③c-2a）。欠測の範囲は `gaps` が正で、点は読めた分（区間がまるごと欠測なら `null`、一部だけ欠測の区間は読めた元の値の包絡で、値は欠測の時間を表さない）。画面（③c-2b）は `unreadable` の系列を描かずに注記し、`gaps` の範囲で線をつながず、保存時の単位が今のペンの単位と違う期間は値をそのまま描いて注記だけ出す（[historian-archive-design.md](historian-archive-design.md) §12 の 4）。SCADA は自分の History API（`banto-tsquery` の上）と Hub の購読をつなぐ。
 - 区間の数は表示の横幅（ピクセル）から決める（幅 ÷ 1 前後、上限 2000）。
 
 ## 5. ペンの属性の語彙

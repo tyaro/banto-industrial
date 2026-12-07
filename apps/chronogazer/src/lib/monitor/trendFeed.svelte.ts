@@ -62,7 +62,12 @@ import {
 	type CollectHistoryParams,
 	type Readout
 } from '../banto/collectAdmin';
-import { createHistoryFetch, historyBins, type HistoryExtras } from '../historical/historyLogic';
+import {
+	createHistoryFetch,
+	historyBins,
+	type HistoryExtras,
+	type HistoryUnitMismatch
+} from '../historical/historyLogic';
 import {
 	needsHistoryReload,
 	rangeChangeFollow,
@@ -99,10 +104,21 @@ export interface TrendConfig {
 	plotWidthPx: number;
 	/** ペンの並びどおりのサンプル間隔（ms。収集周期とポーリングの周期の長い方）。 */
 	sampleIntervalMs: readonly (number | null)[];
+	/**
+	 * ペンの並びどおりのタグの今の単位（`trendLogic.ts` の `penUnitOf`。`undefined` = 判らない）。
+	 * 履歴の保存時の単位と違う期間を注記する（値はそのまま描く。#1306 読み出し ③c-2b）。変わったら作り直す。
+	 */
+	penUnits?: readonly (string | null | undefined)[];
 }
 
-export function trendConfigKey(config: Pick<TrendConfig, 'groupId' | 'penTagIds'>): string {
-	return `${config.groupId}|${config.penTagIds.join(',')}`;
+export function trendConfigKey(
+	config: Pick<TrendConfig, 'groupId' | 'penTagIds' | 'penUnits'>
+): string {
+	const base = `${config.groupId}|${config.penTagIds.join(',')}`;
+	// 単位が変わったら履歴を読み直す（単位の注記が変わる）。判らない（`undefined`）は「?」。
+	const units = config.penUnits;
+	if (units === undefined) return base;
+	return `${base}|${JSON.stringify(units.map((u) => (u === undefined ? '?' : u)))}`;
 }
 
 /**
@@ -177,6 +193,10 @@ export class TrendFeed {
 	unknownTagIds = $state.raw<number[]>([]);
 	/** 履歴の系列が `simulation` のタグ。 */
 	simulationTagIds = $state.raw<number[]>([]);
+	/** 2 段目（締めた日のファイル）が読めず、履歴を描けないタグ（#1306 読み出し ③c-2b）。 */
+	unreadableTagIds = $state.raw<number[]>([]);
+	/** 保存時の単位が今の単位と違う期間があったタグ（値はそのまま描く。#1306 読み出し ③c-2b）。 */
+	unitMismatches = $state.raw<HistoryUnitMismatch[]>([]);
 
 	/** 表示範囲（`null` = 未構成）。 */
 	readonly view = $derived(this.follow?.view ?? null);
@@ -330,6 +350,8 @@ export class TrendFeed {
 		this.historyState = 'idle';
 		this.unknownTagIds = [];
 		this.simulationTagIds = [];
+		this.unreadableTagIds = [];
+		this.unitMismatches = [];
 	}
 
 	#rebuild(config: TrendConfig, key: string, nowMs: number): void {
@@ -348,12 +370,18 @@ export class TrendFeed {
 		this.follow = startFollow(config.windowMs, nowMs);
 		this.unknownTagIds = [];
 		this.simulationTagIds = [];
+		this.unreadableTagIds = [];
+		this.unitMismatches = [];
 		this.historyState = 'loading';
 
 		const current = () => generation === this.#generation;
 		const extras = new WeakMap<object, HistoryExtras>();
+		const unitOf = (tagId: number): string | null | undefined => {
+			const i = config.penTagIds.indexOf(tagId);
+			return i < 0 ? undefined : config.penUnits?.[i];
+		};
 		this.#loader = createRangeLoader({
-			fetch: createHistoryFetch(this.#fetch, extras),
+			fetch: createHistoryFetch(this.#fetch, extras, unitOf),
 			debounceMs: this.#debounceMs,
 			onResult: (data) => {
 				if (!current()) return;
@@ -362,6 +390,8 @@ export class TrendFeed {
 				this.history = data;
 				this.unknownTagIds = (extra?.unknownTagIds ?? []).filter((id) => tagIds.includes(id));
 				this.simulationTagIds = extra?.simulationTagIds ?? [];
+				this.unreadableTagIds = extra?.unreadableTagIds ?? [];
+				this.unitMismatches = extra?.unitMismatches ?? [];
 				this.historyState = 'ready';
 				this.#refreshBoundary();
 			},
@@ -373,7 +403,7 @@ export class TrendFeed {
 			}
 		});
 		this.#boundaryLoader = createBoundaryLoader({
-			fetch: skipTinyRanges(createHistoryFetch(this.#fetch, new WeakMap())),
+			fetch: skipTinyRanges(createHistoryFetch(this.#fetch, new WeakMap(), unitOf)),
 			debounceMs: this.#debounceMs,
 			onResult: (values) => {
 				if (!current()) return;

@@ -26,6 +26,7 @@ import {
 	activePresetWidth,
 	canShiftNext,
 	checkRange,
+	archiveNotes,
 	createHistoryFetch,
 	defaultRange,
 	fromLocalInputValue,
@@ -39,6 +40,7 @@ import {
 	presetRange,
 	resolveRange,
 	sameHistoryRange,
+	shapeHistorySeries,
 	shiftRange,
 	toHistoryRange,
 	toLocalInputValue,
@@ -290,7 +292,12 @@ describe('createHistoryFetch', () => {
 		});
 		expect(out[ids[1]]).toEqual(out[ids[0]]);
 		expect(out[ids[2]]).toBeUndefined();
-		expect(extras.get(out)).toEqual({ unknownTagIds: [9], simulationTagIds: [] });
+		expect(extras.get(out)).toEqual({
+			unknownTagIds: [9],
+			simulationTagIds: [],
+			unreadableTagIds: [],
+			unitMismatches: []
+		});
 	});
 
 	it('ready でなければ HistoryUnavailableError を投げる（空に潰さない）', async () => {
@@ -298,6 +305,169 @@ describe('createHistoryFetch', () => {
 		await expect(
 			fetch({ range: { startMs: 0, endMs: 10 }, penIds: [trendPenId(0, 1)], bins: 1, signal })
 		).rejects.toBeInstanceOf(HistoryUnavailableError);
+	});
+});
+
+describe('2 段目の読み（#1306 読み出し ③c-2b）', () => {
+	const DAY = 24 * HOUR;
+	const base = {
+		unreadable: false,
+		gaps: [] as { fromMs: number; toMs: number }[],
+		unitSpans: [] as { fromMs: number; toMs: number; unit: string | null }[]
+	};
+	const v = (tMs: number, x: number) => ({ tMs, min: x, max: x });
+	const empty = (tMs: number) => ({ tMs, min: null, max: null });
+
+	it('単位が今と同じなら点はそのまま（欠測も単位の違いも無い）', () => {
+		const points = [v(2000, 2), v(0, 1), v(1000, 3)];
+		const out = shapeHistorySeries(
+			{ ...base, points, unitSpans: [{ fromMs: 0, toMs: 2000, unit: 'kPa' }] },
+			'kPa'
+		);
+		expect(out.bins).toEqual([v(0, 1), v(1000, 3), v(2000, 2)]);
+		expect(out.storedUnits).toEqual([]);
+	});
+
+	it('保存時の単位が今と違う区間も点は残し（今の単位で描く）、違う単位を注記の元に集める', () => {
+		const points = [v(0, 0.5), v(1000, 0.6), v(2000, 600), v(3000, 610)];
+		const out = shapeHistorySeries(
+			{
+				...base,
+				points,
+				unitSpans: [
+					{ fromMs: 0, toMs: 1000, unit: 'MPa' },
+					{ fromMs: 2000, toMs: 3000, unit: 'kPa' }
+				]
+			},
+			'kPa'
+		);
+		expect(out.bins).toEqual(points);
+		expect(out.storedUnits).toEqual(['MPa']);
+	});
+
+	it('単位なしは null と空文字を同じに扱い、今の単位が判らなければ比べない', () => {
+		const points = [v(0, 1)];
+		const spans = [{ fromMs: 0, toMs: 0, unit: null }];
+		expect(shapeHistorySeries({ ...base, points, unitSpans: spans }, '').bins).toEqual([v(0, 1)]);
+		expect(shapeHistorySeries({ ...base, points, unitSpans: spans }, null).bins).toEqual([v(0, 1)]);
+		expect(shapeHistorySeries({ ...base, points, unitSpans: spans }, '').storedUnits).toEqual([]);
+		const differs = shapeHistorySeries({ ...base, points, unitSpans: spans }, '℃');
+		expect(differs.bins).toEqual([v(0, 1)]);
+		expect(differs.storedUnits).toEqual([null]);
+		expect(
+			shapeHistorySeries(
+				{ ...base, points, unitSpans: [{ fromMs: 0, toMs: 0, unit: 'MPa' }] },
+				undefined
+			).bins
+		).toEqual([v(0, 1)]);
+	});
+
+	it('欠測が区間の境にそろわないとき、欠測をまたいで隣り合う点を結ばない', () => {
+		// 区間は 1 時間。欠測は 00:30〜02:30（両端を含む）。01:00・02:00 の点は欠測の中だが、
+		// サーバーは読めた元の値で包絡を返す（値を残し、前後とつながない 1 点になる）。
+		const points = [v(0, 1), v(HOUR, 2), v(2 * HOUR, 3), v(3 * HOUR, 4)];
+		const gaps = [{ fromMs: HOUR / 2, toMs: 2.5 * HOUR }];
+		const out = shapeHistorySeries({ ...base, points, gaps }, 'kPa');
+		expect(out.bins).toEqual([
+			v(0, 1),
+			empty(HOUR / 2),
+			v(HOUR, 2),
+			empty(2 * HOUR - 1),
+			v(2 * HOUR, 3),
+			empty(2.5 * HOUR + 1),
+			v(3 * HOUR, 4)
+		]);
+		// 時刻は昇順のまま（部品の契約）。2 つ目の挟みは 01:00〜02:00 の間に収める。
+		const times = out.bins.map((b) => b.tMs);
+		expect(times).toEqual([...times].sort((a, b) => a - b));
+	});
+
+	it('bins=1 で 2 日・初日が欠測: 点は翌日の値の包絡を残し、欠測は gaps で示す（つなぐ相手が無い 1 点）', () => {
+		const points = [{ tMs: 0, min: 10, max: 20 }];
+		const gaps = [{ fromMs: 0, toMs: DAY - 1 }];
+		const out = shapeHistorySeries({ ...base, points, gaps }, null);
+		expect(out.bins).toEqual([{ tMs: 0, min: 10, max: 20 }]);
+	});
+
+	it('欠測の前後が値の無い点なら挟まない（線はもう切れている）', () => {
+		const points = [v(0, 1), empty(HOUR), v(2 * HOUR, 3)];
+		const gaps = [{ fromMs: HOUR, toMs: HOUR + 10 }];
+		expect(shapeHistorySeries({ ...base, points, gaps }, null).bins).toEqual(points);
+	});
+
+	it('unreadable の系列は点を描かない', () => {
+		const out = shapeHistorySeries({ ...base, unreadable: true, points: [v(0, 1)] }, 'kPa');
+		expect(out.bins).toEqual([]);
+	});
+
+	it('createHistoryFetch: 読めない系列は描かず、単位の違いは値を残して extras に置く', async () => {
+		const extras = new WeakMap<object, HistoryExtras>();
+		const fetch = createHistoryFetch(
+			async () => ({
+				state: 'ready',
+				data: {
+					fromMs: 0,
+					toMs: 1999,
+					series: [
+						{
+							tagId: 1,
+							simulation: false,
+							binMs: 0,
+							points: [],
+							unreadable: true,
+							gaps: [],
+							unitSpans: []
+						},
+						{
+							tagId: 2,
+							simulation: false,
+							binMs: 1000,
+							points: [v(0, 0.5), v(1000, 500)],
+							unreadable: false,
+							gaps: [],
+							unitSpans: [
+								{ fromMs: 0, toMs: 0, unit: 'MPa' },
+								{ fromMs: 1000, toMs: 1000, unit: 'kPa' }
+							]
+						}
+					],
+					unknownTagIds: []
+				}
+			}),
+			extras,
+			(tagId) => (tagId === 2 ? 'kPa' : undefined)
+		);
+		const ids = [trendPenId(0, 1), trendPenId(1, 2)];
+		const out = await fetch({
+			range: { startMs: 0, endMs: 2000 },
+			penIds: ids,
+			bins: 2,
+			signal: new AbortController().signal
+		});
+		expect(out[ids[0]]).toEqual({ bins: [], binMs: 0 });
+		expect(out[ids[1]]?.bins).toEqual([v(0, 0.5), v(1000, 500)]);
+		const extra = extras.get(out);
+		expect(extra?.unreadableTagIds).toEqual([1]);
+		expect(extra?.unitMismatches).toEqual([{ tagId: 2, currentUnit: 'kPa', storedUnits: ['MPa'] }]);
+		expect(archiveNotes(extra!, (id) => `タグ${id}`)).toEqual([
+			'次のタグの一部の記録（締めた日のファイル）が読めないため、履歴を表示していません: タグ1',
+			'タグ2: この期間の一部は保存時の単位が今の設定と違います（保存時: MPa、今: kPa）。値はそのまま表示しています。'
+		]);
+	});
+
+	it('注記: 単位なしは「単位なし」と書き、無ければ空', () => {
+		expect(archiveNotes({ unreadableTagIds: [], unitMismatches: [] }, String)).toEqual([]);
+		expect(
+			archiveNotes(
+				{
+					unreadableTagIds: [],
+					unitMismatches: [{ tagId: 3, currentUnit: null, storedUnits: ['℃'] }]
+				},
+				() => 'T'
+			)
+		).toEqual([
+			'T: この期間の一部は保存時の単位が今の設定と違います（保存時: ℃、今: 単位なし）。値はそのまま表示しています。'
+		]);
 	});
 });
 

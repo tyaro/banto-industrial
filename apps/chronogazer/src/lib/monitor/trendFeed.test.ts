@@ -410,6 +410,37 @@ describe('TrendFeed', () => {
 		expect(trendConfigKey(config({ penTagIds: [7, 7] }))).not.toBe(base);
 		expect(trendConfigKey(config({ windowMs: MIN }))).toBe(base);
 		expect(trendConfigKey(config({ plotWidthPx: 100 }))).toBe(base);
+		// 今の単位が変わる（タグを読めた・単位を変えた）と作り直して読み直す（#1306 ③c-2b）。
+		const unknown = trendConfigKey(config({ penUnits: [undefined] }));
+		expect(trendConfigKey(config({ penUnits: [null] }))).not.toBe(unknown);
+		expect(trendConfigKey(config({ penUnits: ['kPa'] }))).not.toBe(
+			trendConfigKey(config({ penUnits: ['MPa'] }))
+		);
+	});
+
+	it('読めない系列と保存時の単位の違うタグを拾い、単位の違う点も描く（#1306 ③c-2b）', async () => {
+		const { fetch, calls } = controllableFetch();
+		const feed = newFeed(fetch);
+		feed.configure(config({ penTagIds: [7, 8], penUnits: ['kPa', null] }), NOW);
+		await vi.advanceTimersByTimeAsync(GRACE + DEBOUNCE);
+		const call = historyCalls(calls)[0];
+		const t = NOW - 5 * MIN;
+		call.resolve(
+			ready({
+				series: [
+					{
+						...series(7, MIN, [[t, 0.5]]),
+						unitSpans: [{ fromMs: t, toMs: t, unit: 'MPa' }]
+					},
+					{ ...series(8, 0, []), unreadable: true }
+				]
+			})
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(feed.unreadableTagIds).toEqual([8]);
+		expect(feed.unitMismatches).toEqual([{ tagId: 7, currentUnit: 'kPa', storedUnits: ['MPa'] }]);
+		expect(feed.history?.series[trendPenId(0, 7)]?.bins).toEqual([{ tMs: t, min: 0.5, max: 0.5 }]);
+		expect(feed.history?.series[trendPenId(1, 8)]?.bins).toEqual([]);
 	});
 });
 

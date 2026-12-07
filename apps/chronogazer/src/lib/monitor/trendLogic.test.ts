@@ -37,6 +37,7 @@ import {
 	tickFollow,
 	type ServerClock,
 	trendDescription,
+	penUnitOf,
 	trendNotices,
 	trendPenInfos,
 	isAllBitTrend,
@@ -695,5 +696,31 @@ describe('表示の時計（observeServerClock / serverClockNow、PR #543 のレ
 		const bins = data?.series.p?.bins ?? [];
 		expect(bins.length).toBeGreaterThan(1);
 		expect(bins.every((b) => b.min === 42 && b.max === 42)).toBe(true);
+	});
+});
+
+describe('penUnitOf（履歴の保存時の単位と比べる今の単位、#1306 ③c-2b）', () => {
+	const pens = [
+		{ tagId: 1, unit: 'kPa' },
+		{ tagId: 2, unit: null },
+		{ tagId: 3, unit: '' }
+	];
+	const tags = [{ id: 1 }, { id: 2 }, { id: 3 }];
+	it('ペンの単位（空文字は単位なし）。タグを読めていない・ペンに無いタグは undefined', () => {
+		expect(penUnitOf(pens, tags, 1)).toBe('kPa');
+		expect(penUnitOf(pens, tags, 2)).toBeNull();
+		expect(penUnitOf(pens, tags, 3)).toBeNull();
+		expect(penUnitOf(pens, [], 1)).toBeUndefined();
+		expect(penUnitOf(pens, [{ id: 9 }], 9)).toBeUndefined();
+	});
+	it('trendNotices は 2 段目の注記を最後に足す', () => {
+		expect(
+			trendNotices({
+				historyState: 'ready',
+				unknownNames: [],
+				simulationNames: [],
+				archiveNotes: ['X']
+			})
+		).toEqual(['X']);
 	});
 });
