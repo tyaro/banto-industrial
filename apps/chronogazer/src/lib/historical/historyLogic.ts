@@ -460,7 +460,8 @@ export function archiveNotes(
 			`${nameOf(m.tagId)}: この期間の一部は保存時の単位が今の設定と違います（保存時: ${m.storedUnits.map(unitText).join('・')}、今: ${unitText(m.currentUnit)}）。値はそのまま表示しています。`
 		);
 	}
-	return notes;
+	// 凡例の名前が同じタグ同士は同じ文面になる。each のキーが重複しないよう 1 つにまとめる。
+	return [...new Set(notes)];
 }
 
 // --- 表示 --------------------------------------------------------------------

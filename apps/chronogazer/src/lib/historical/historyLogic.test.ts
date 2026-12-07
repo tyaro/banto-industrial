@@ -624,6 +624,24 @@ describe('2 段目の読み（#1306 読み出し ③c-2b）', () => {
 		]);
 	});
 
+	it('注記: 凡例が同じ 2 つのタグの同じ欠測は 1 つにまとめる', () => {
+		const gaps = [
+			{ fromMs: new Date(2026, 11, 1, 1).getTime(), toMs: new Date(2026, 11, 1, 2).getTime() }
+		];
+		const notes = archiveNotes(
+			{
+				unreadableTagIds: [],
+				unitMismatches: [],
+				gapTags: [
+					{ tagId: 1, gaps },
+					{ tagId: 2, gaps }
+				]
+			},
+			() => '圧力'
+		);
+		expect(notes).toHaveLength(1);
+	});
+
 	it('注記: 単位なしは「単位なし」と書き、無ければ空', () => {
 		expect(archiveNotes({ unreadableTagIds: [], unitMismatches: [], gapTags: [] }, String)).toEqual(
 			[]

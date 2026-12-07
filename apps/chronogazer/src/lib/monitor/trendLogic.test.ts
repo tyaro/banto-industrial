@@ -719,6 +719,16 @@ describe('tagUnitOf（履歴の保存時の単位と比べる今の単位、#130
 		expect(pens[0].unit).toBe('℃');
 		expect(tagUnitOf([{ id: 1, unit: 'degC' }], 1)).toBe('degC');
 	});
+	it('trendNotices は同じ文面の注記を 1 つにまとめる', () => {
+		expect(
+			trendNotices({
+				historyState: 'ready',
+				unknownNames: [],
+				simulationNames: [],
+				archiveNotes: ['X', 'Y', 'X']
+			})
+		).toEqual(['X', 'Y']);
+	});
 	it('trendNotices は 2 段目の注記を最後に足す', () => {
 		expect(
 			trendNotices({

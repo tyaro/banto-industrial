@@ -537,5 +537,6 @@ export function trendNotices(input: {
 		notices.push(`${SIMULATION_NOTE}（${input.simulationNames.join('、')}）。`);
 	}
 	notices.push(...(input.archiveNotes ?? []));
-	return notices;
+	// 同じ文面は 1 つにまとめる（each のキーが文字列のため。順は最初に出た順）。
+	return [...new Set(notices)];
 }
