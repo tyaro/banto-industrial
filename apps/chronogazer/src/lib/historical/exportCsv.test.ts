@@ -146,23 +146,52 @@ describe('exportTimeLabel', () => {
 });
 
 describe('buildExportCsv', () => {
+	// 今のタグ情報（単位も持つ）。見出しの単位はこれでなく読み出しの `tags[].unit` から。
 	const info = (tagId: number) =>
 		(
 			({
 				1: { name: '温度', unit: '℃' },
-				2: { name: '圧力' },
+				2: { name: '圧力', unit: 'kPa' },
 				3: { name: '温度', unit: '℃' },
 				4: { name: '=SUM(A1)', unit: null }
 			}) as Record<number, { name: string; unit?: string | null }>
 		)[tagId] ?? { name: `タグ ${tagId}` };
+	const units: Record<number, string | null> = { 1: '℃', 2: null, 3: '℃', 4: null };
+	const tag = (tagId: number) => ({ tagId, simulation: false, unit: units[tagId] ?? null });
 
 	it('見出し: 時刻・名前 [単位]・重複は区別・数式風は無害化。BOM 付き', () => {
-		const csv = buildExportCsv(
-			result({ tags: [1, 2, 3, 4].map((tagId) => ({ tagId, simulation: false })) }),
-			info
-		);
+		const csv = buildExportCsv(result({ tags: [1, 2, 3, 4].map(tag) }), info);
 		expect(csv.startsWith(BOM)).toBe(true);
 		expect(csv.slice(1)).toBe("時刻,温度 [℃],圧力,温度 [℃] (#3),'=SUM(A1)");
+	});
+
+	it('見出しの単位は保存時の単位（今のタグ情報の単位ではない）。値の無い列は単位なし', () => {
+		// 今は kPa だが、出した期間の値は単位を変える前の MPa で保存されていた。
+		const before = buildExportCsv(
+			result({
+				tags: [{ tagId: 2, simulation: false, unit: 'MPa' }],
+				rows: [{ tMs: 0, values: [1] }]
+			}),
+			info
+		);
+		expect(before.slice(1).split('\r\n')[0]).toBe('時刻,圧力 [MPa]');
+		const after = buildExportCsv(
+			result({
+				tags: [{ tagId: 2, simulation: false, unit: 'kPa' }],
+				rows: [{ tMs: 0, values: [2000] }]
+			}),
+			info
+		);
+		expect(after.slice(1).split('\r\n')[0]).toBe('時刻,圧力 [kPa]');
+		// 値の無い列: 読み出しは単位を返さない。今の単位（kPa）も付けない。
+		const empty = buildExportCsv(
+			result({
+				tags: [{ tagId: 2, simulation: false, unit: null }],
+				rows: [{ tMs: 0, values: [null] }]
+			}),
+			info
+		);
+		expect(empty.slice(1).split('\r\n')[0]).toBe('時刻,圧力');
 	});
 
 	it('raw はミリ秒付きの時刻、null は空欄、数値はそのまま', () => {
@@ -172,10 +201,7 @@ describe('buildExportCsv', () => {
 				mode: 'raw',
 				intervalMs: null,
 				stat: null,
-				tags: [
-					{ tagId: 1, simulation: false },
-					{ tagId: 2, simulation: false }
-				],
+				tags: [tag(1), tag(2)],
 				rows: [
 					{ tMs: t, values: [1.5, null] },
 					{ tMs: t + 1000, values: [-2, 0] }
@@ -194,7 +220,7 @@ describe('buildExportCsv', () => {
 		const t = local(2026, 1, 2, 3, 4, 0);
 		const csv = buildExportCsv(
 			result({
-				tags: [{ tagId: 2, simulation: false }],
+				tags: [tag(2)],
 				unknownTagIds: [9],
 				rows: [{ tMs: t, values: [3] }]
 			}),
@@ -247,7 +273,10 @@ describe('exportKey / snapshotTagInfo', () => {
 		});
 		const snap = snapshotTagInfo([1], (id) => live(id));
 		live = (id) => ({ name: String(id) });
-		const csv = buildExportCsv(result({ tags: [{ tagId: 1, simulation: false }] }), snap);
+		const csv = buildExportCsv(
+			result({ tags: [{ tagId: 1, simulation: false, unit: '℃' }] }),
+			snap
+		);
 		expect(csv.slice(1)).toBe('時刻,温度1 [℃]');
 	});
 });

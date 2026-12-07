@@ -22,6 +22,11 @@
 //! later-written source's whole row wins) rather than concatenated. This
 //! module's [`read_file`] is that path's tstore tier.
 //!
+//! Units ([`RawRange::units`], `crate::units`): each file's stored unit of a
+//! tag counts only if that file gave the tag a value; two different units of
+//! one tag in the range are [`TsQueryError::MixedUnit`] (the period CSV must
+//! not list `1` MPa and `2000` kPa under one header).
+//!
 //! A candidate file whose `TsReader::open` fails with
 //! `banto_tstore::TstoreError::Uninitialized` (writer created the file but
 //! has not yet committed its schema - see that variant's doc comment) is
@@ -35,6 +40,7 @@ use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::file_name;
 use crate::types::{RawRange, RawRow};
+use crate::units::UnitTally;
 
 /// Default cap on [`crate::TsQuery::read_range`]'s total row count when the
 /// caller passes `None` for `max_rows`.
@@ -57,6 +63,7 @@ pub(crate) async fn read_range(
 
     let files = candidate_files(place, from_ms, to_ms)?;
     let mut rows: Vec<RawRow> = Vec::new();
+    let mut units = UnitTally::new(tag_keys.len());
 
     for file in &files {
         // Pinned on a `DataPlace::Managed` (#623 PR7 - `TsReader::open_in`).
@@ -75,24 +82,27 @@ pub(crate) async fn read_range(
                 })
             }
         };
+        let start = rows.len();
         let result = read_file(
             &reader, group_key, tag_keys, from_ms, to_ms, max_rows, &mut rows,
         )
         .await;
         reader.close().await;
-        result?;
+        units.observe_rows(&rows[start..], &result?, tag_keys)?;
     }
 
     Ok(RawRange {
         tag_keys: tag_keys.to_vec(),
         rows,
         gaps: Vec::new(),
+        units: units.into_units(),
     })
 }
 
 /// One opened file's rows appended to `rows` (nothing if this file never
-/// described `group_key`). Also the tstore tier of the second-tier path
-/// ([`crate::archive_raw`]).
+/// described `group_key`), returning each requested tag's stored unit in this
+/// file (`tag_keys` order; `None` = no unit or no such column - `crate::units`).
+/// Also the tstore tier of the second-tier path ([`crate::archive_raw`]).
 pub(crate) async fn read_file(
     reader: &TsReader,
     group_key: &str,
@@ -101,10 +111,11 @@ pub(crate) async fn read_file(
     to_ms: i64,
     max_rows: usize,
     rows: &mut Vec<RawRow>,
-) -> Result<(), TsQueryError> {
+) -> Result<Vec<Option<String>>, TsQueryError> {
     {
         let Some(group) = reader.group(group_key) else {
-            return Ok(()); // this file's schema never included this group - not an error.
+            // this file's schema never included this group - not an error.
+            return Ok(vec![None; tag_keys.len()]);
         };
 
         // tag_keys[i] -> index into this file's GroupMeta::columns, or None
@@ -158,6 +169,9 @@ pub(crate) async fn read_file(
                 .collect();
             rows.push(RawRow { ptime_ms, values });
         }
+        Ok(column_indices
+            .iter()
+            .map(|idx| idx.and_then(|i| group.columns[i].unit.clone()))
+            .collect())
     }
-    Ok(())
 }

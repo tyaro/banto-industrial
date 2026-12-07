@@ -1,10 +1,12 @@
-//! `read_binned_stats` with the second tier (#1306 読み出し ③b-3,
-//! `TsQuery::with_archive`): the per-bin min/max/sum/count/avg at the caller's
-//! own width are the same before the export, with the SQLite still there and
-//! after it is removed - from the 1-hour / 1-minute aggregates when the bins
-//! line up with them, from the raw values otherwise; mixed units in one bin are
-//! refused; a Missing source that hides nothing is in `gaps`, one that hides an
-//! older value is an error.
+//! `read_binned_stats` / `read_binned_min_max` with the second tier (#1306
+//! 読み出し ③b-3, `TsQuery::with_archive`): the per-bin min/max/sum/count/avg
+//! at the caller's own width are the same before the export, with the SQLite
+//! still there and after it is removed - the sums always from the raw values
+//! (a compensated sum, so cancelling values average the same on every path),
+//! `read_binned_min_max` from the 1-hour / 1-minute aggregates when the bins
+//! line up with them; two units of one tag anywhere in the range are refused
+//! (also across bins) and the stored unit is returned per tag; a Missing source
+//! that hides nothing is in `gaps`, one that hides an older value is an error.
 
 mod common;
 
@@ -166,23 +168,51 @@ async fn binned_stats_from_the_archive_match_the_tstore() {
         "両方の SQLite を消した後"
     );
 
-    // Which path read what: with day 1's raw Parquet damaged, whole hours come
-    // from the 1-hour aggregate alone; a read with an edge bucket (or off the
-    // grid) in day 1 needs day 1's raw values.
+    // `read_binned_min_max`: the same min/max/count on every case, no sums.
     let query = with_archive(dir.path());
     let keys = tag_keys(&["t2", "nope", "t1"]);
+    for ((from_ms, to_ms, bin_ms, label), want) in cases().into_iter().zip(&baseline) {
+        let got = query
+            .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
+            .await
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert_eq!(min_max_count(&got), min_max_count(want), "{label}");
+        assert_eq!(got.units, want.units, "{label}");
+        assert!(got
+            .bins
+            .iter()
+            .flat_map(|b| b.tags.iter().flatten())
+            .all(|s| s.sum.is_nan() && s.avg.is_nan()));
+    }
+
+    // Which path read what: with day 1's raw Parquet damaged, the min/max of
+    // whole hours come from the 1-hour aggregate alone, but the sums never do
+    // (an error); a read with an edge bucket (or off the grid) in day 1 needs
+    // day 1's raw values either way.
     let raw1 = artifact_path(dir.path(), &day1, ArtifactKind::Raw);
     let original = damage(&raw1);
     let (from_ms, to_ms, bin_ms, label) = cases()[3];
     let whole = query
-        .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+        .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
         .await
         .unwrap_or_else(|err| panic!("{label}: {err}"));
-    assert_eq!(whole, baseline[3], "生の値を読まない");
+    assert_eq!(
+        min_max_count(&whole),
+        min_max_count(&baseline[3]),
+        "生の値を読まない"
+    );
+    let err = query
+        .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TsQueryError::Archive { .. }),
+        "和は集計を使わない: {err}"
+    );
     for case in [0, 1, 6] {
         let (from_ms, to_ms, bin_ms, label) = cases()[case];
         let err = query
-            .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+            .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
             .await
             .unwrap_err();
         assert!(
@@ -192,22 +222,115 @@ async fn binned_stats_from_the_archive_match_the_tstore() {
     }
     std::fs::write(&raw1, original).unwrap();
 
-    // A damaged 1-hour aggregate is an error for the hour read.
+    // A damaged 1-hour aggregate is an error for the hour read of min/max,
+    // and is not read at all for the sums.
     let agg = artifact_path(dir.path(), &day1, ArtifactKind::Agg1h);
     let original = damage(&agg);
     let err = query
-        .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+        .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
         .await
         .unwrap_err();
     assert!(matches!(err, TsQueryError::Archive { .. }), "{err}");
+    let sums = query
+        .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+        .await
+        .unwrap();
+    assert_eq!(sums, baseline[3], "集計を開かない");
     std::fs::write(&agg, original).unwrap();
 }
 
-/// Day 1's t1 in MPa, day 2's in kPa: one bin over both days is
-/// [`TsQueryError::MixedUnit`] (from SQLite, from the aggregates and from the
-/// raw values); a bin per day is not.
+/// Each bin's `(min, max, count)` per tag (`sum`/`avg` left out).
+fn min_max_count(stats: &BinnedStats) -> Vec<Vec<Option<(f64, f64, i64)>>> {
+    stats
+        .bins
+        .iter()
+        .map(|b| {
+            b.tags
+                .iter()
+                .map(|s| s.map(|s| (s.min, s.max, s.count)))
+                .collect()
+        })
+        .collect()
+}
+
+/// Cancelling values (minute 0: `1e16`, minute 1: `-1e16, 1`): one 2-minute
+/// bin lined up with the 1-minute aggregate. The aggregate's per-bucket sums
+/// (`1e16`, `-1e16` rounded) would give 0; the sums come from the raw values
+/// with a compensated sum, so the average is 1/3 without the archive, from the
+/// SQLite and from the Parquet (with the SQLite there and after removing it).
+/// `read_binned_min_max` (from the aggregates) gives the same min/max/count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mixed_units_in_one_bin_are_refused() {
+async fn cancelling_values_average_the_same_on_every_path() {
+    let dir = TempDir::new("archive-binned-stats-cancel");
+    let clock = clock_at(S);
+    let config = store_config(vec![group("g1", 10_000, vec![tag("t1", Some("kWh"), 1)])]);
+    let writer = open_writer(dir.path(), config, clock.clone()).await;
+    for (ptime, value) in [(S, 1e16), (S + MINUTE_MS, -1e16), (S + 90_000, 1.0)] {
+        writer.append("g1", ptime, &[Some(value)]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    clock.advance_ms(DAY_MS);
+    let names = tstore_names(dir.path());
+    assert_eq!(names.len(), 1, "{names:?}");
+    let keys = tag_keys(&["t1"]);
+    let (from_ms, to_ms, bin_ms) = (S, S + 2 * MINUTE_MS - 1, 2 * MINUTE_MS);
+
+    let check = async |query: TsQuery, label: &str| {
+        let stats = query
+            .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+            .await
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        let s = stats.bins[0].tags[0].unwrap();
+        assert_eq!((s.sum, s.count), (1.0, 3), "{label}");
+        assert_eq!(s.avg, 1.0 / 3.0, "{label}");
+        assert_eq!(stats.units, vec![Some("kWh".to_string())], "{label}");
+        let min_max = query
+            .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
+            .await
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        let m = min_max.bins[0].tags[0].unwrap();
+        assert_eq!((m.min, m.max, m.count), (-1e16, 1e16, 3), "{label}");
+    };
+    check(TsQuery::new(dir.path()), "置き場なし").await;
+    check(with_archive(dir.path()), "書き出す前（置き場あり）").await;
+    let manifest = export(dir.path(), &names[0], 1).await;
+    check(with_archive(dir.path()), "SQLite あり（2 段目から読む）").await;
+    remove_tstore_file(dir.path(), &names[0]);
+    check(with_archive(dir.path()), "SQLite を消した後").await;
+
+    // The min/max did come from the 1-minute aggregate (a damaged one is an
+    // error for them) and the sums did not (they still read).
+    let agg = artifact_path(dir.path(), &manifest, ArtifactKind::Agg1m);
+    damage(&agg);
+    let query = with_archive(dir.path());
+    let err = query
+        .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TsQueryError::Archive { .. }), "{err}");
+    check_sum_only(&query, &keys, (from_ms, to_ms, bin_ms)).await;
+}
+
+async fn check_sum_only(
+    query: &TsQuery,
+    keys: &[String],
+    (from_ms, to_ms, bin_ms): (i64, i64, i64),
+) {
+    let stats = query
+        .read_binned_stats("g1", keys, from_ms, to_ms, bin_ms)
+        .await
+        .unwrap();
+    assert_eq!(stats.bins[0].tags[0].unwrap().avg, 1.0 / 3.0);
+}
+
+/// Day 1's t1 in MPa, day 2's in kPa (the change is at a file boundary, not
+/// inside a bin): any read whose range has t1 values of both days is
+/// [`TsQueryError::MixedUnit`] - one bin over both days or a bin per day,
+/// hour-aligned (the aggregates for `read_binned_min_max`) or off the grid,
+/// `read_range` too, from SQLite (with and without the archive) and from
+/// Parquet. A range of one day returns that day's unit; t2 (no unit) is `None`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_units_in_the_range_are_refused_and_one_is_returned() {
     let dir = TempDir::new("archive-binned-stats-units");
     let clock = clock_at(S);
     for (day, unit) in [(0, "MPa"), (1, "kPa")] {
@@ -233,50 +356,88 @@ async fn mixed_units_in_one_bin_are_refused() {
     let names = tstore_names(dir.path());
     assert_eq!(names.len(), 2, "{names:?}");
     let keys = tag_keys(&["t2", "t1"]);
+    let mpa_kpa = vec![Some("MPa".to_string()), Some("kPa".to_string())];
+    let end = S + DAY_MS + HOUR_MS - 1;
 
-    for label in ["tstore だけ", "2 段目"] {
+    for label in ["置き場なし", "tstore だけ", "2 段目"] {
         if label == "2 段目" {
             for name in &names {
                 export(dir.path(), name, 1).await;
                 remove_tstore_file(dir.path(), name);
             }
         }
-        let query = with_archive(dir.path());
-        // One bin over both days: hour-aligned (aggregates) and off the grid
-        // (raw values).
-        for from_ms in [S, S + 1_234] {
-            let err = query
-                .read_binned_stats("g1", &keys, from_ms, S + DAY_MS + HOUR_MS - 1, 2 * DAY_MS)
-                .await
-                .unwrap_err();
-            match err {
-                TsQueryError::MixedUnit { tag_key, units } => {
-                    assert_eq!(tag_key, "t1", "{label}");
-                    assert_eq!(
-                        units,
-                        vec![Some("MPa".to_string()), Some("kPa".to_string())],
-                        "{label}"
-                    );
-                }
-                other => panic!("{label}: {other}"),
+        let query = if label == "置き場なし" {
+            TsQuery::new(dir.path())
+        } else {
+            with_archive(dir.path())
+        };
+        let mixed = |result: Result<_, TsQueryError>, what: &str| match result {
+            Err(TsQueryError::MixedUnit { tag_key, units }) => {
+                assert_eq!(tag_key, "t1", "{label} {what}");
+                assert_eq!(units, mpa_kpa, "{label} {what}");
             }
+            Err(other) => panic!("{label} {what}: {other}"),
+            Ok(_) => panic!("{label} {what}: 断るはず"),
+        };
+        for (from_ms, bin_ms) in [
+            (S, 2 * DAY_MS),
+            (S, DAY_MS),
+            (S, HOUR_MS),
+            (S + 1_234, HOUR_MS),
+        ] {
+            let what = format!("{from_ms} {bin_ms}");
+            mixed(
+                query
+                    .read_binned_stats("g1", &keys, from_ms, end, bin_ms)
+                    .await
+                    .map(drop),
+                &format!("stats {what}"),
+            );
+            mixed(
+                query
+                    .read_binned_min_max("g1", &keys, from_ms, end, bin_ms)
+                    .await
+                    .map(drop),
+                &format!("min_max {what}"),
+            );
         }
-        // A bin per day: no error.
-        let split = query
-            .read_binned_stats("g1", &keys, S, S + 2 * DAY_MS - 1, DAY_MS)
-            .await
-            .unwrap();
-        let day2 = split.bins[1].tags[1].unwrap();
-        assert_eq!(
-            (day2.min, day2.max, day2.sum, day2.count),
-            (0.0, 29.0, 435.0, 30),
-            "{label}"
+        mixed(
+            query.read_range("g1", &keys, S, end, None).await.map(drop),
+            "raw",
         );
+
+        // One day: its own unit.
+        for (from_ms, to_ms, unit) in [
+            (S, S + DAY_MS - 1, "MPa"),
+            (S + DAY_MS, S + 2 * DAY_MS - 1, "kPa"),
+        ] {
+            let want = vec![None, Some(unit.to_string())];
+            let stats = query
+                .read_binned_stats("g1", &keys, from_ms, to_ms, HOUR_MS)
+                .await
+                .unwrap();
+            assert_eq!(stats.units, want, "{label} stats {unit}");
+            let first = stats.bins[0].tags[1].unwrap();
+            assert_eq!((first.sum, first.count), (435.0, 30), "{label}");
+            let min_max = query
+                .read_binned_min_max("g1", &keys, from_ms, to_ms, HOUR_MS)
+                .await
+                .unwrap();
+            assert_eq!(min_max.units, want, "{label} min_max {unit}");
+            let raw = query
+                .read_range("g1", &keys, from_ms, to_ms, None)
+                .await
+                .unwrap();
+            assert_eq!(raw.units, want, "{label} raw {unit}");
+            assert_eq!(raw.rows.len(), 30, "{label}");
+        }
+        // t2 alone (no unit on either day) over both days.
         let t2 = query
-            .read_binned_stats("g1", &tag_keys(&["t2"]), S, S + 2 * DAY_MS - 1, 2 * DAY_MS)
+            .read_binned_stats("g1", &tag_keys(&["t2"]), S, end, 2 * DAY_MS)
             .await
             .unwrap();
         assert_eq!(t2.bins[0].tags[0].unwrap().count, 60, "{label}");
+        assert_eq!(t2.units, vec![None], "{label}");
     }
 }
 

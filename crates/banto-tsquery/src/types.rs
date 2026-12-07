@@ -29,6 +29,12 @@ pub struct RawRange {
     /// 「読めないが誤りにはならなかった」欠測。完全な出力を約束する呼び手は
     /// 空でなければ断ること。「そもそも記録が無い」期間は空のまま。
     pub gaps: Vec<RawGap>,
+    /// `tag_keys` の順に、`rows` に値を出した元の**保存時の単位**（tstore の
+    /// `tstore_columns.unit`、Parquet のメタデータの列の `unit`。#1306 読み出し ③b-3 の
+    /// オーナーのレビュー）。範囲の中で同じタグに 2 つ以上の単位があれば読みが
+    /// [`crate::TsQueryError::MixedUnit`] になるので、ここは 1 つ。値の無いタグと単位なしの
+    /// タグは `None`。
+    pub units: Vec<Option<String>>,
 }
 
 /// 読めなかった元の欠測（[`RawRange::gaps`]）。
@@ -159,11 +165,14 @@ pub struct TagStat {
     pub min: f64,
     pub max: f64,
     /// `sum / count` over every file's contribution to the bin (weighted by
-    /// sample count, never an average of per-file averages).
+    /// sample count, never an average of per-file averages). `NaN` from
+    /// [`crate::TsQuery::read_binned_min_max`] (not asked for).
     pub avg: f64,
     /// Sum of the non-NULL samples in the bin across all files
-    /// (`avg == sum / count`). Lets a caller re-merge bins (e.g. a day total
-    /// from hourly bins) without a second read.
+    /// (`avg == sum / count`), a compensated sum of the raw values (never the
+    /// 1-minute / 1-hour aggregates' `sum` - `crate::stats`). Lets a caller
+    /// re-merge bins (e.g. a day total from hourly bins) without a second
+    /// read. `NaN` from [`crate::TsQuery::read_binned_min_max`].
     pub sum: f64,
     pub count: i64,
 }
@@ -191,4 +200,8 @@ pub struct BinnedStats {
     /// 隠さなかった欠測（[`RawRange::gaps`] と同じ約束）。その時刻の区間は値が無いので
     /// `None` のまま。置き場を渡さない読みでは常に空。
     pub gaps: Vec<RawGap>,
+    /// `tag_keys` の順に、値を寄せた元の**保存時の単位**（[`RawRange::units`] と同じ約束:
+    /// 範囲の中で同じタグに 2 つ以上の単位があれば [`crate::TsQueryError::MixedUnit`]。値の
+    /// 無いタグと単位なしのタグは `None`）。
+    pub units: Vec<Option<String>>,
 }

@@ -105,10 +105,18 @@ fn wire_shape() {
             mode: ExportMode::Interval,
             interval_ms: Some(1000),
             stat: Some(ExportStat::Max),
-            tags: vec![ExportTag {
-                tag_id: 7,
-                simulation: true,
-            }],
+            tags: vec![
+                ExportTag {
+                    tag_id: 7,
+                    simulation: true,
+                    unit: None,
+                },
+                ExportTag {
+                    tag_id: 8,
+                    simulation: false,
+                    unit: Some("kPa".to_string()),
+                },
+            ],
             unknown_tag_ids: vec![9],
             rows: vec![ExportRow {
                 t_ms: 1,
@@ -122,7 +130,10 @@ fn wire_shape() {
             "state": "ready",
             "data": {
                 "fromMs": 1, "toMs": 2, "mode": "interval", "intervalMs": 1000, "stat": "max",
-                "tags": [{ "tagId": 7, "simulation": true }],
+                "tags": [
+                    { "tagId": 7, "simulation": true, "unit": null },
+                    { "tagId": 8, "simulation": false, "unit": "kPa" }
+                ],
                 "unknownTagIds": [9],
                 "rows": [{ "tMs": 1, "values": [3.0, null] }]
             }
@@ -803,7 +814,7 @@ async fn interval_refuses_a_missing_second_tier_day() {
     a.pool.close().await;
 }
 
-/// 同じ区間のタグの単位が元によって違う（`MixedUnit`）は、`Unavailable` ではなく 422
+/// 期間の中でタグの単位が元によって違う（`MixedUnit`）は、`Unavailable` ではなく 422
 /// （`toMs`、[`MIXED_UNIT_MESSAGE`]）。
 #[test]
 fn mixed_units_are_a_422_with_their_own_message() {
@@ -826,4 +837,116 @@ fn mixed_units_are_a_422_with_their_own_message() {
         }),
         ExportReadError::Archive(_)
     ));
+}
+
+/// 単位を 1 日目 `MPa`（値 1）→ 2 日目 `kPa`（値 2000）と、**日の境（区間の境目）で**変えた
+/// 1 つのタグ（#1306 読み出し ③b-3 のオーナーのレビュー）。両方の日に掛かる期間は `raw`・
+/// `interval`（`avg`・`max`）とも 422（[`MIXED_UNIT_MESSAGE`]。区間は日ごとに分かれていても）。
+/// 変える前だけの期間は `tags[].unit` が `MPa`、変えた後だけは `kPa`。値の無い期間は `null`。
+/// tstore から読んでも、締めて 2 段目へ書き出し SQLite を消した後も同じ。
+///
+/// 反証: 単位を区間の中だけで確かめると、日ごとの区間（`intervalMs` 1 秒）の `interval` も
+/// `raw` も 422 にならず落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unit_changed_between_bins_is_a_422_and_each_side_has_its_stored_unit() {
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let pool = init_db_memory().await.expect("init_db_memory");
+    let conn = connection(&pool, "real", false).await;
+    let grp = group(&pool, "A", conn, 1000).await;
+    let tag_id = tag(&pool, "a1", grp).await;
+    let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
+    for (day, unit, value) in [(0_i64, "MPa", 1.0), (1, "kPa", 2000.0)] {
+        let mut config = group_config(grp, 1000, &[tag_id]);
+        config.tags[0].unit = Some(unit.to_string());
+        let writer = TsWriter::open(
+            &data,
+            StoreConfig {
+                groups: vec![config],
+            },
+            clock.clone(),
+        )
+        .await
+        .expect("writer を開ける");
+        for k in 0..5_i64 {
+            writer
+                .append(
+                    &format!("grp:{grp}"),
+                    BASE_MS + day * DAY_MS + k * 1000,
+                    &[Some(value)],
+                )
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
+        clock.advance_ms(DAY_MS);
+    }
+    let svc = CollectorService::new(pool.clone(), data.clone(), crate::test_support::drivers());
+
+    let request = |from_ms: i64, to_ms: i64, mode: &str, stat: Option<&str>| {
+        let interval = (mode == "interval").then_some(1_000);
+        validate_export_request(&[tag_id], from_ms, to_ms, mode, interval, stat).unwrap()
+    };
+    let both = BASE_MS + DAY_MS + 9_999;
+    let cases = [
+        ("raw", None),
+        ("interval", Some("avg")),
+        ("interval", Some("max")),
+    ];
+
+    for label in ["tstore", "2 段目（SQLite を消した後）"] {
+        if label != "tstore" {
+            let place = banto_tstore::DataPlace::Path(data.clone());
+            let (_tx, stop) = tokio::sync::watch::channel(false);
+            let report = crate::archive::close_pass(
+                &place,
+                &ManualClock::new(CLOSE_AT_MS + DAY_MS, OFFSET_MS),
+                &[],
+                &stop,
+            )
+            .await;
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            assert_eq!(report.exported.len(), 2, "両方の日を書き出す");
+            for entry in std::fs::read_dir(&data).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        for (mode, stat) in cases {
+            match svc.export(&request(BASE_MS, both, mode, stat)).await {
+                Err(BantoError::Validation { field_errors }) => {
+                    assert_eq!(field_errors.len(), 1, "{label} {mode} {stat:?}");
+                    assert_eq!(field_errors[0].field, "toMs");
+                    assert_eq!(field_errors[0].message, MIXED_UNIT_MESSAGE);
+                }
+                other => panic!("{label} {mode} {stat:?}: 422 を期待したが {other:?}"),
+            }
+            for (from_ms, unit, value) in [(BASE_MS, "MPa", 1.0), (BASE_MS + DAY_MS, "kPa", 2000.0)]
+            {
+                let data = ready(&svc, &request(from_ms, from_ms + 9_999, mode, stat)).await;
+                assert_eq!(
+                    data.tags[0].unit.as_deref(),
+                    Some(unit),
+                    "{label} {mode} {stat:?}"
+                );
+                assert_eq!(data.rows[0].values, vec![Some(value)], "{label} {mode}");
+            }
+            // 値の無い期間（2 日目の後半）は単位なし。
+            let empty = ready(
+                &svc,
+                &request(
+                    BASE_MS + DAY_MS + 3_600_000,
+                    BASE_MS + DAY_MS + 3_609_999,
+                    mode,
+                    stat,
+                ),
+            )
+            .await;
+            assert_eq!(empty.tags[0].unit, None, "{label} {mode}");
+        }
+    }
+    pool.close().await;
 }

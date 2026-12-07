@@ -72,6 +72,7 @@ mod plan;
 mod raw;
 mod stats;
 mod types;
+mod units;
 
 pub mod error;
 
@@ -124,7 +125,7 @@ impl TsQuery {
     /// tstore と同じデータの置き場。ChronoGazer の `archive_root`）で、その下の
     /// `archive/<YYYY>/<MM>` の印と成果物を読む（フォルダは作らない）。今は
     /// [`TsQuery::read_range`] と [`TsQuery::read_decimated`]（読み出し ③a）と
-    /// [`TsQuery::read_binned_stats`]（読み出し ③b-3）が使い、元ごとに
+    /// [`TsQuery::read_binned_stats`]・[`TsQuery::read_binned_min_max`]（読み出し ③b-3）が使い、元ごとに
     /// 2 段目 / tstore / 欠測を選び、時刻の重なる元は後から書かれた元の行を使う
     /// （[`mod@archive_raw`]・[`mod@archive_decimate`]）。呼ばなければ今と全く同じ。
     pub fn with_archive(mut self, root: Arc<dyn ArchiveDir>) -> Self {
@@ -140,7 +141,9 @@ impl TsQuery {
     /// §3.5): errors with [`TsQueryError::TooManyRows`] rather than
     /// returning a partial result if the total row count would exceed
     /// `max_rows` (`None` = [`DEFAULT_MAX_RAW_ROWS`]). For anything wider,
-    /// use [`Self::read_decimated`].
+    /// use [`Self::read_decimated`]. [`RawRange::units`] gives each tag's
+    /// stored unit; one tag with two different units anywhere in the range
+    /// is [`TsQueryError::MixedUnit`].
     ///
     /// With [`Self::with_archive`], closed days are also read from the second
     /// tier (see the crate doc); `max_rows` then counts the merged result rows
@@ -252,13 +255,17 @@ impl TsQuery {
     /// with [`TsQueryError::InvalidInput`] for `bin_ms <= 0`, `from_ms >
     /// to_ms`, or more than [`MAX_STAT_BINS`] bins. See [`mod@stats`].
     ///
+    /// `sum`/`avg` are a compensated sum of the raw values (never the
+    /// 1-minute / 1-hour aggregates' `sum` - [`mod@stats`]).
+    /// [`BinnedStats::units`] gives each tag's stored unit; one tag with two
+    /// different units anywhere in the range is [`TsQueryError::MixedUnit`].
+    ///
     /// With [`Self::with_archive`], closed days are also read from the second
-    /// tier (読み出し ③b-3: the same sources, routing and units check as
-    /// [`Self::read_decimated`]'s, bins exactly `bin_ms` wide, whole 1-minute /
-    /// 1-hour buckets from the aggregates when the bins line up with them); one
-    /// tag with different units in one bin is [`TsQueryError::MixedUnit`], a
-    /// source that cannot be read is [`BinnedStats::gaps`] (or
-    /// [`TsQueryError::Archive`] when it would hide an older value).
+    /// tier (読み出し ③b-3: the same sources and routing as
+    /// [`Self::read_decimated`]'s, bins exactly `bin_ms` wide, every source
+    /// from its raw values); a source that cannot be read is
+    /// [`BinnedStats::gaps`] (or [`TsQueryError::Archive`] when it would hide
+    /// an older value).
     pub async fn read_binned_stats(
         &self,
         group_key: &str,
@@ -266,6 +273,51 @@ impl TsQuery {
         from_ms: i64,
         to_ms: i64,
         bin_ms: i64,
+    ) -> Result<BinnedStats, TsQueryError> {
+        self.binned(
+            group_key,
+            tag_keys,
+            from_ms,
+            to_ms,
+            bin_ms,
+            archive_decimate::Fold::Sums,
+        )
+        .await
+    }
+
+    /// [`Self::read_binned_stats`] without the sums: each [`TagStat`]'s `min`,
+    /// `max` and `count` are the same, its `sum` and `avg` are `NaN` (not
+    /// computed). With [`Self::with_archive`] whole 1-minute / 1-hour buckets
+    /// come from the aggregates when the bins line up with them (only their
+    /// `min`/`max`/`count` - [`mod@stats`]), so a long range is cheaper than
+    /// from the raw values. The period CSV's `min`/`max` use this.
+    pub async fn read_binned_min_max(
+        &self,
+        group_key: &str,
+        tag_keys: &[String],
+        from_ms: i64,
+        to_ms: i64,
+        bin_ms: i64,
+    ) -> Result<BinnedStats, TsQueryError> {
+        self.binned(
+            group_key,
+            tag_keys,
+            from_ms,
+            to_ms,
+            bin_ms,
+            archive_decimate::Fold::MinMax,
+        )
+        .await
+    }
+
+    async fn binned(
+        &self,
+        group_key: &str,
+        tag_keys: &[String],
+        from_ms: i64,
+        to_ms: i64,
+        bin_ms: i64,
+        fold: archive_decimate::Fold,
     ) -> Result<BinnedStats, TsQueryError> {
         stats::read_binned_stats(
             &self.place,
@@ -277,6 +329,7 @@ impl TsQuery {
             from_ms,
             to_ms,
             bin_ms,
+            fold,
         )
         .await
     }

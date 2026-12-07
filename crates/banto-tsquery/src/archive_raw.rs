@@ -61,6 +61,14 @@
 //! promise as `banto_tarchive::merge_rows`). The result is ascending by
 //! `ptime`; for non-overlapping sources it is exactly the plain concatenation.
 //!
+//! ## Units
+//!
+//! [`RawRange::units`] (`crate::units`): for each tag, the stored unit of the
+//! sources whose rows give it a value in the result (a Tstore source's
+//! `tstore_columns.unit`, an Archive source's Parquet column metadata). A row
+//! that lost to a later source's row does not count. Two different units of
+//! one tag anywhere in the range are [`TsQueryError::MixedUnit`].
+//!
 //! ## Row limit
 //!
 //! `max_rows` keeps its meaning: the number of result rows (after resolving
@@ -109,6 +117,7 @@ use crate::files::candidate_files;
 use crate::plan::file_name;
 use crate::raw::{read_file, DEFAULT_MAX_RAW_ROWS};
 use crate::types::{RawGap, RawRange, RawRow};
+use crate::units::{units_of, UnitTally};
 
 /// A readable marker and the `<YYYY>/<MM>` folder it was found in (its
 /// artifacts are read from the same folder).
@@ -271,6 +280,7 @@ async fn list_tstore_files(
 
 /// Re-open one tstore file for its turn, read it, and close it again (also on
 /// an error). A different file id than when routing = replaced in between.
+/// Also returns the requested tags' stored units in the file (`crate::units`).
 pub(crate) async fn read_tstore_source(
     place: &DataPlace,
     source: &TstoreSource,
@@ -279,7 +289,7 @@ pub(crate) async fn read_tstore_source(
     from_ms: i64,
     to_ms: i64,
     max_rows: usize,
-) -> Result<Vec<RawRow>, TsQueryError> {
+) -> Result<(Vec<RawRow>, Vec<Option<String>>), TsQueryError> {
     let incompatible = |message: String| TsQueryError::IncompatibleFile {
         path: source.path.clone(),
         message,
@@ -306,7 +316,7 @@ pub(crate) async fn read_tstore_source(
             &reader, group_key, tag_keys, from_ms, to_ms, max_rows, &mut rows,
         )
         .await
-        .map(|()| rows)
+        .map(|units| (rows, units))
     };
     reader.close().await;
     result
@@ -327,7 +337,7 @@ async fn read_routed(
     let routing = Routing::new(sources, markers);
     let routes = routing.routes(markers);
     let gaps = find_gaps(&routes, markers, group_key, from_ms, to_ms);
-    let merged = merge_routes(
+    let (merged, source_units) = merge_routes(
         place,
         sources,
         markers,
@@ -344,13 +354,24 @@ async fn read_routed(
     .await?;
     check_gaps(&gaps, &merged)?;
 
+    // 値を出した行の元の単位だけを数える（後から書かれた元の行がまるごと勝つので、負けた行の
+    // 元の単位は数えない）。
+    let mut units = UnitTally::new(tag_keys.len());
+    let mut rows = Vec::with_capacity(merged.len());
+    for (ptime_ms, (order, values)) in merged {
+        for (tag, value) in values.iter().enumerate() {
+            if value.is_some() {
+                units.observe(tag, source_units[order].get(tag), tag_keys)?;
+            }
+        }
+        rows.push(RawRow { ptime_ms, values });
+    }
+
     Ok(RawRange {
         tag_keys: tag_keys.to_vec(),
-        rows: merged
-            .into_iter()
-            .map(|(ptime_ms, (_, values))| RawRow { ptime_ms, values })
-            .collect(),
+        rows,
         gaps: raw_gaps(&gaps),
+        units: units.into_units(),
     })
 }
 
@@ -362,6 +383,9 @@ async fn read_routed(
 /// `spans` (by order; `read_range` gives `None`): each source is read only
 /// inside its `[first, last]` fixed when planning, a `None` entry = not read
 /// (`crate::archive_decimate`'s fixed spans).
+///
+/// Also returns, by order, each read source's stored units of the requested
+/// tags (`crate::units`; empty for a source not read).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_routes(
     place: &DataPlace,
@@ -376,8 +400,9 @@ pub(crate) async fn merge_routes(
     to_ms: i64,
     max_rows: usize,
     spans: Option<&[Option<(i64, i64)>]>,
-) -> Result<Merged, TsQueryError> {
+) -> Result<(Merged, Vec<Vec<Option<String>>>), TsQueryError> {
     let mut merged = Merged::new();
+    let mut units = vec![Vec::new(); routes.len()];
     for order in orders {
         let route = &routes[order];
         let (from_ms, to_ms) = match spans.map(|spans| spans[order]) {
@@ -388,7 +413,7 @@ pub(crate) async fn merge_routes(
         if from_ms > to_ms {
             continue;
         }
-        let rows = match route.tier {
+        let (rows, source_units) = match route.tier {
             Tier::Missing => continue,
             Tier::Tstore => {
                 let index = routing.tstore_index(route);
@@ -416,6 +441,7 @@ pub(crate) async fn merge_routes(
                 .await?
             }
         };
+        units[order] = source_units;
         // Later sources come later: their whole row replaces an earlier one.
         for row in rows {
             merged.insert(row.ptime_ms, (order, row.values));
@@ -428,7 +454,7 @@ pub(crate) async fn merge_routes(
         }
     }
 
-    Ok(merged)
+    Ok((merged, units))
 }
 
 /// The public form of `gaps` ([`RawRange::gaps`]).
@@ -630,16 +656,17 @@ pub(crate) async fn read_archived(
     from_ms: i64,
     to_ms: i64,
     max_rows: usize,
-) -> Result<Vec<RawRow>, TsQueryError> {
+) -> Result<(Vec<RawRow>, Vec<Option<String>>), TsQueryError> {
     let manifest = marker.checked.manifest();
+    let none = || (Vec::new(), vec![None; tag_keys.len()]);
     // A group with no rows in this source is not in `groups` at all.
     let Some(span) = manifest.group(group_key) else {
-        return Ok(Vec::new());
+        return Ok(none());
     };
     let start = from_ms.max(span.ptime_min_ms);
     let last = to_ms.min(span.ptime_max_ms);
     if start > last {
-        return Ok(Vec::new());
+        return Ok(none());
     }
     let end = last.saturating_add(1);
     let archive_error = |path: PathBuf, message: String| TsQueryError::Archive { path, message };
@@ -674,13 +701,15 @@ pub(crate) async fn read_archived(
     .map_err(|err| TsQueryError::Storage(err.to_string()))?
     .map_err(|err| archive_error(path.clone(), err.to_string()))?;
     match read {
-        RawRead::Rows { rows, .. } => Ok(rows
-            .into_iter()
-            .map(|row| RawRow {
-                ptime_ms: row.ptime_ms,
-                values: row.values,
-            })
-            .collect()),
+        RawRead::Rows { group, rows } => Ok((
+            rows.into_iter()
+                .map(|row| RawRow {
+                    ptime_ms: row.ptime_ms,
+                    values: row.values,
+                })
+                .collect(),
+            units_of(tag_keys, &group.columns),
+        )),
         RawRead::OverBudget => Err(TsQueryError::TooManyRows {
             count: max_rows.saturating_add(1),
             max: max_rows,

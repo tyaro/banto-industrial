@@ -119,12 +119,19 @@
 //! 確かめて合わせる（`Grid::merge`）。重なる元を突き合わせた行は、その行を出した元の単位で
 //! 確かめる。素通しの区間は生の行 1 つなので比べるものが無い。
 //!
+//! 間引き（[`Fold::Envelope`]）は今どおり区間の中だけで比べる。統計（[`Fold::MinMax`]・
+//! [`Fold::Sums`]）は同じ比べ方を範囲全体で行い（区間が違っても 2 つの単位は
+//! [`TsQueryError::MixedUnit`]）、列ごとの単位を返す（`crate::units`、#1306 読み出し ③b-3 の
+//! オーナーのレビュー）。範囲全体で間引きを断るかは ③c でオーナーと決める。
+//!
 //! ## 間隔で揃える統計も（読み出し ③b-3、2026-12-07）
 //!
-//! [`crate::TsQuery::read_binned_stats`] の 2 段目の経路（[`read_binned_stats`]）も、ここの元の
-//! 集め方と区間への寄せ方（`Query::bin_pieces`）をそのまま使う。幅は呼ぶ側のまま（上の切り上げも
-//! 素通しも無い）で、`with_sum` で区間ごとの和も寄せる（SQLite は `SUM`、Parquet は生の値の和か
-//! 集計の `sum`）。約束は `crate::stats` の冒頭。
+//! [`crate::TsQuery::read_binned_stats`]・[`crate::TsQuery::read_binned_min_max`] の 2 段目の経路
+//! （[`read_binned_stats`]）も、ここの元の集め方と区間への寄せ方（`Query::bin_pieces`）をそのまま
+//! 使う。幅は呼ぶ側のまま（上の切り上げも素通しも無い）。[`Fold::Sums`] は区間ごとの和も寄せ
+//! （SQLite は `SUM`、Parquet は生の値の補償付きの和）、**集計を使わない**（集計の桶の `sum` は桶
+//! ごとに丸めた和なので）。[`Fold::MinMax`] は和を寄せず、上の「集計から寄せる」をそのまま使う。
+//! 約束は `crate::stats` の冒頭。
 //!
 //! ## Cost
 //!
@@ -149,11 +156,12 @@ use crate::archive_raw::{
 };
 use crate::decimate::{
     accumulate_plan, add_sample, bin_index, bin_starts, build_gap_bins, check_input, envelope_bins,
-    raw_bin_ms, SumAccumulator,
+    raw_bin_ms, KbnSum, SumAccumulator,
 };
 use crate::error::TsQueryError;
 use crate::plan::{plan_routed_file, FilePlan};
 use crate::types::{Bin, BinValue, DecimatedRange, RawGap};
+use crate::units::units_of;
 
 /// Values (rows x requested tags) one Parquet read may visit while binning
 /// (module doc). No row is kept, so this bounds the work, not the memory.
@@ -269,9 +277,10 @@ async fn read_decimated_between(
 
 /// [`crate::TsQuery::read_binned_stats`] の 2 段目の経路（読み出し ③b-3。`crate::stats` の冒頭）:
 /// 区間の頭（`from_ms + i * bin_ms`、呼ぶ側の幅のまま）と、区間ごと・タグごとの
-/// `(min, max, count, sum)`、隠さなかった欠測。元の集め方・範囲の固定・1 つずつ／重なる組・
-/// 集計の使い方・単位の確かめ・欠測・予算は [`crate::TsQuery::read_decimated`] の 2 段目と同じ
-/// （同じ関数。素通しと幅の丸めだけ無い）。入力の確かめ（区間の数の上限など）は呼ぶ側で済ませる。
+/// `(min, max, count, sum)`、隠さなかった欠測、列ごとの単位。元の集め方・範囲の固定・1 つずつ／
+/// 重なる組・欠測・予算は [`crate::TsQuery::read_decimated`] の 2 段目と同じ（同じ関数。素通しと
+/// 幅の丸めだけ無い）。違いは `fold`（和を求めるなら集計を使わない）と、単位を範囲全体で
+/// 確かめること。入力の確かめ（区間の数の上限など）は呼ぶ側で済ませる。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_binned_stats(
     place: &DataPlace,
@@ -281,6 +290,7 @@ pub(crate) async fn read_binned_stats(
     from_ms: i64,
     to_ms: i64,
     bin_ms: i64,
+    fold: Fold,
     budgets: Budgets,
 ) -> Result<BinnedAcc, TsQueryError> {
     with_query(
@@ -293,24 +303,55 @@ pub(crate) async fn read_binned_stats(
         async |query: &Query<'_>| {
             let pieces = query.collect_pieces().await?;
             let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-            let acc = query
-                .bin_pieces(&pieces, bin_ms, starts.len(), true)
+            let (acc, units) = query
+                .bin_pieces(&pieces, bin_ms, starts.len(), fold)
                 .await?;
             Ok(BinnedAcc {
                 starts,
                 acc,
                 gaps: raw_gaps(query.gaps),
+                units,
             })
         },
     )
     .await
 }
 
-/// [`read_binned_stats`] の結果（区間の頭、区間ごと・タグごとの寄せた値、隠さなかった欠測）。
+/// [`read_binned_stats`] の結果（区間の頭、区間ごと・タグごとの寄せた値、隠さなかった欠測、
+/// 列ごとの単位〔値の無いタグは `None`〕）。
 pub(crate) struct BinnedAcc {
     pub(crate) starts: Vec<i64>,
     pub(crate) acc: Vec<Vec<SumAccumulator>>,
     pub(crate) gaps: Vec<RawGap>,
+    pub(crate) units: Vec<Option<String>>,
+}
+
+/// 区間に何を寄せるか（[`Query::bin_pieces`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fold {
+    /// 間引きの包絡（`min`・`max`）。集計を使い、単位は区間ごとに確かめる（範囲全体で断るかは
+    /// ③c でオーナーと決める）。
+    Envelope,
+    /// 統計の `min`・`max`・`count` だけ（和は求めない）。集計を使い、単位は範囲全体で確かめる。
+    MinMax,
+    /// 統計の全部（和も）。和は生の値から補償付きで足すので**集計を使わない**（集計の桶の `sum`
+    /// は桶ごとに丸めた和で、打ち消しのある値で生の値の和と違う。#1306 読み出し ③b-3 の
+    /// オーナーのレビュー）。単位は範囲全体で確かめる。
+    Sums,
+}
+
+impl Fold {
+    fn with_sum(self) -> bool {
+        self == Fold::Sums
+    }
+
+    fn uses_aggregates(self) -> bool {
+        self != Fold::Sums
+    }
+
+    fn range_wide_units(self) -> bool {
+        self != Fold::Envelope
+    }
 }
 
 /// 元を集め、読み分けと欠測を決めた [`Query`] で `f` を走らせる（間引きと統計で共通）。
@@ -398,15 +439,12 @@ impl<'a> Query<'a> {
                     let Some(plan) = self.open_plan(index).await? else {
                         continue;
                     };
-                    let parts = async {
-                        let span = self.tstore_span(&plan).await?;
-                        Ok::<_, TsQueryError>((span, self.tstore_units(&plan).await?))
-                    }
-                    .await;
+                    let span = self.tstore_span(&plan).await;
                     let has_columns = plan.columns.iter().any(Option::is_some);
                     let period_ms = plan.period_ms;
+                    let units = plan.units.clone();
                     plan.file.close().await;
-                    let (span, units) = parts?;
+                    let span = span?;
                     pieces.push(Piece {
                         order,
                         period_ms,
@@ -465,30 +503,12 @@ impl<'a> Query<'a> {
             })
         } else {
             match accumulate_plan(&plan, window.origin_ms, span, bin_ms, with_sum, &mut acc).await {
-                Ok(()) => self.check_tstore_gaps(piece.order, span, &plan).await,
+                Ok(_) => self.check_tstore_gaps(piece.order, span, &plan).await,
                 Err(err) => Err(err),
             }
         };
         plan.file.close().await;
         result.map(|()| acc)
-    }
-
-    /// 求めたタグの単位（`tag_keys` の順。`tstore_columns` の `unit`、無いタグは `None`）。
-    async fn tstore_units(&self, plan: &FilePlan) -> Result<Vec<Option<String>>, TsQueryError> {
-        let rows: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT tag_key, unit FROM tstore_columns WHERE group_key = ?")
-                .bind(self.group_key)
-                .fetch_all(plan.pool())
-                .await?;
-        Ok(self
-            .tag_keys
-            .iter()
-            .map(|key| {
-                rows.iter()
-                    .find(|(k, _)| k == key)
-                    .and_then(|(_, unit)| unit.clone())
-            })
-            .collect())
     }
 
     /// `MIN`/`MAX(ptime)` of the plan's rows in range.
@@ -625,7 +645,9 @@ impl<'a> Query<'a> {
         }
 
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-        let acc = self.bin_pieces(pieces, bin_ms, starts.len(), false).await?;
+        let (acc, _) = self
+            .bin_pieces(pieces, bin_ms, starts.len(), Fold::Envelope)
+            .await?;
         Ok(result(envelope_bins(starts, acc), bin_ms))
     }
 
@@ -640,19 +662,21 @@ impl<'a> Query<'a> {
 
     /// 区間の格子 `from_ms + i * bin_ms`（`num_bins` 個）に元を寄せる（素通しでない間引きと
     /// 統計で共通。モジュール冒頭の「Where the bins are computed」「集計から寄せる」「単位の
-    /// 確かめ」）。`with_sum` なら区間ごとの和も寄せる（SQLite は `SUM`、Parquet は生の値の和か
-    /// 集計の `sum`）。
+    /// 確かめ」）。[`Fold::Sums`] なら区間ごとの和も寄せ（SQLite は `SUM`、Parquet は生の値の
+    /// 補償付きの和。集計は使わない）、[`Fold::Envelope`] 以外は単位を範囲全体で確かめる。
+    /// 列ごとの単位（値の無いタグは `None`）も返す（`Envelope` では使わない）。
     async fn bin_pieces(
         &self,
         pieces: &[Piece<'a>],
         bin_ms: i64,
         num_bins: usize,
-        with_sum: bool,
-    ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
+        fold: Fold,
+    ) -> Result<(Vec<Vec<SumAccumulator>>, Vec<Option<String>>), TsQueryError> {
         let from_ms = self.from_ms;
         let tag_count = self.tag_keys.len();
         let spans = self.spans(pieces);
-        let mut grid = Grid::new(num_bins, tag_count);
+        let with_sum = fold.with_sum();
+        let mut grid = Grid::new(num_bins, tag_count, fold.range_wide_units());
         for group in overlap_groups(pieces) {
             match group.as_slice() {
                 [piece] => {
@@ -666,7 +690,7 @@ impl<'a> Query<'a> {
                                 .await?
                         }
                         PieceKind::Archive { found, entry } => {
-                            self.bin_archive(piece, span, found, entry, bin_ms, window)
+                            self.bin_archive(piece, span, found, entry, bin_ms, window, fold)
                                 .await?
                         }
                     };
@@ -709,7 +733,7 @@ impl<'a> Query<'a> {
                 }
             }
         }
-        Ok(grid.acc)
+        Ok(grid.finish())
     }
 
     /// [`merge_routes`] of the routes at `orders` over `[from_ms, to_ms]`,
@@ -722,6 +746,7 @@ impl<'a> Query<'a> {
         max_rows: usize,
         spans: &[Option<(i64, i64)>],
     ) -> Result<Merged, TsQueryError> {
+        // 単位は元の見込み（`Piece::units`）で確かめるので、読んだ元の単位は使わない。
         merge_routes(
             self.place,
             self.sources,
@@ -737,6 +762,7 @@ impl<'a> Query<'a> {
             Some(spans),
         )
         .await
+        .map(|(merged, _)| merged)
     }
 
     /// The gaps that would hide a row of the source at `order`, as half-open
@@ -793,6 +819,7 @@ impl<'a> Query<'a> {
     /// 1-minute aggregate (module doc), the whole buckets come from the
     /// aggregate and only the edge bucket and the buckets a gap may hide from
     /// the raw values; otherwise every row from the raw values.
+    #[allow(clippy::too_many_arguments)]
     async fn bin_archive(
         &self,
         piece: &Piece<'a>,
@@ -801,6 +828,7 @@ impl<'a> Query<'a> {
         entry: &ArtifactEntry,
         bin_ms: i64,
         window: BinWindow,
+        fold: Fold,
     ) -> Result<Vec<Vec<SumAccumulator>>, TsQueryError> {
         let manifest = found.checked.manifest();
         let end = i128::from(last) + 1;
@@ -808,7 +836,8 @@ impl<'a> Query<'a> {
         let marker_path = || found.dir.display_path().join(manifest.file_name());
 
         // 集計を使うなら、その項目と、生の値で読む区間（端の桶・欠測が隠しうる桶）。
-        let agg = match agg_kind(self.from_ms, bin_ms) {
+        // 和を求める読みは集計を使わない（[`Fold::Sums`]）。
+        let agg = match agg_kind(self.from_ms, bin_ms).filter(|_| fold.uses_aggregates()) {
             None => None,
             Some((kind, bucket_ms)) => {
                 let Some(agg_entry) = manifest
@@ -870,7 +899,15 @@ impl<'a> Query<'a> {
                             return;
                         };
                         let count = i64::try_from(piece.count).unwrap_or(i64::MAX);
-                        add_range(&mut acc[index][tag], piece.min, piece.max, count, piece.sum);
+                        // 集計の `sum` は和を求めない読み（`Fold::Sums` 以外）でしか来ないので、
+                        // 寄せても使われない。
+                        add_range(
+                            &mut acc[index][tag],
+                            piece.min,
+                            piece.max,
+                            count,
+                            KbnSum::of(piece.sum),
+                        );
                     },
                 );
                 (agg_entry, visit)
@@ -981,19 +1018,6 @@ impl<'a> Query<'a> {
         }
         Ok(())
     }
-}
-
-/// 求めたタグ（`tag_keys` の順）の単位（`tag_key` の最初の列。無いタグは `None`）。
-fn units_of(tag_keys: &[String], columns: &[RawColumn]) -> Vec<Option<String>> {
-    tag_keys
-        .iter()
-        .map(|key| {
-            columns
-                .iter()
-                .find(|c| &c.tag_key == key)
-                .and_then(|c| c.unit.clone())
-        })
-        .collect()
 }
 
 /// 区間の幅を 1 分・1 時間の集計の格子へ切り上げる（1 時間以上なら 1 時間の倍数、1 分以上なら
@@ -1157,21 +1181,42 @@ impl BinWindow {
 /// 区間ごと・タグごとの寄せた値と、その値を出した元の単位（モジュール冒頭の「単位の確かめ」）。
 struct Grid {
     acc: Vec<Vec<SumAccumulator>>,
-    /// `acc` と同じ形。0 = まだ値が無い、`k` = `unit_names[k - 1]`。
+    /// 区間ごとの確かめ（間引き）では `acc` と同じ形。範囲全体の確かめ（統計）では区間 1 つ分
+    /// （`[tag]` だけ）。0 = まだ値が無い、`k` = `unit_names[k - 1]`。
     units: Vec<Vec<u32>>,
     unit_names: Vec<Option<String>>,
+    range_wide: bool,
 }
 
 impl Grid {
-    fn new(num_bins: usize, tag_count: usize) -> Self {
+    fn new(num_bins: usize, tag_count: usize, range_wide: bool) -> Self {
         Self {
             acc: vec![vec![None; tag_count]; num_bins],
-            units: vec![vec![0; tag_count]; num_bins],
+            units: vec![vec![0; tag_count]; if range_wide { 1 } else { num_bins }],
             unit_names: Vec::new(),
+            range_wide,
         }
     }
 
-    /// 区間 `bin` のタグ `tag` に単位 `unit` の値を寄せてよいか（先に寄せた値と同じ単位か）。
+    /// 寄せた値と、タグごとの単位（範囲全体で確かめたときだけ意味を持つ。値の無いタグは
+    /// `None`）。
+    fn finish(self) -> (Vec<Vec<SumAccumulator>>, Vec<Option<String>>) {
+        let units = if self.range_wide {
+            self.units[0]
+                .iter()
+                .map(|&id| match id {
+                    0 => None,
+                    id => self.unit_names[id as usize - 1].clone(),
+                })
+                .collect()
+        } else {
+            vec![None; self.acc.first().map_or(0, Vec::len)]
+        };
+        (self.acc, units)
+    }
+
+    /// 区間 `bin` のタグ `tag` に単位 `unit` の値を寄せてよいか（先に寄せた値と同じ単位か。
+    /// 範囲全体で確かめるなら、区間によらず先に寄せた値と比べる）。比べ方は `crate::units` と同じ。
     fn check_unit(
         &mut self,
         bin: usize,
@@ -1179,6 +1224,7 @@ impl Grid {
         unit: Option<&Option<String>>,
         tag_keys: &[String],
     ) -> Result<(), TsQueryError> {
+        let bin = if self.range_wide { 0 } else { bin };
         let unit = unit.cloned().flatten();
         let id = match self.unit_names.iter().position(|u| *u == unit) {
             Some(i) => i as u32 + 1,
@@ -1236,15 +1282,19 @@ impl Grid {
 }
 
 /// 区間の値（`min`・`max`・件数・和）を寄せる（集計の行と、元ごとの下書きを合わせるとき）。
-/// 和は間引き（包絡）では使わないが、統計（`crate::stats`）のためにいつも足す。
-fn add_range(slot: &mut SumAccumulator, min: f64, max: f64, count: i64, sum: f64) {
+/// 和は間引き（包絡）では使わないが、統計（`crate::stats`）のためにいつも足す（補償項ごと
+/// 合わせる。`KbnSum::merge`）。
+fn add_range(slot: &mut SumAccumulator, min: f64, max: f64, count: i64, sum: KbnSum) {
     *slot = Some(match *slot {
-        Some((emin, emax, ecount, esum)) => (
-            emin.min(min),
-            emax.max(max),
-            ecount.saturating_add(count),
-            esum + sum,
-        ),
+        Some((emin, emax, ecount, mut esum)) => {
+            esum.merge(sum);
+            (
+                emin.min(min),
+                emax.max(max),
+                ecount.saturating_add(count),
+                esum,
+            )
+        }
         None => (min, max, count, sum),
     });
 }

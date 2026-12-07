@@ -4,6 +4,9 @@
  * - 出力は表示中の表示グループ・期間（2026-11-19 オーナー決定）。生の値か、間隔ごとの
  *   統計（平均・最大・最小）。横持ち（1 行 = 1 時刻、列 = タグ）。
  * - 先頭列は「時刻」（端末のローカル時刻）。タグの列の見出しは `名前` か `名前 [単位]`。
+ *   単位は今のタグ情報でなく、読み出しが返す**保存時の単位**（`tags[].unit`。期間の途中で
+ *   単位を変えたタグは読み出しが 422 で断る）。値の無い列は単位を付けない（#1306 読み出し
+ *   ③b-3 のオーナーのレビュー）。
  * - Excel で開く前提: 数式として読まれる見出しは先頭に `'` を付け（`formulaSafe`）、BOM を付ける。
  */
 import { csvFilename, csvForExcel, toCsv, type GridColumn } from '@banto/grid-svelte';
@@ -74,7 +77,7 @@ export function snapshotTagInfo(
 	const map = new Map<number, ExportTagInfo>();
 	for (const id of tagIds) {
 		const info = tagInfo(id);
-		map.set(id, { name: info.name, unit: info.unit });
+		map.set(id, { name: info.name });
 	}
 	return (tagId) => map.get(tagId) ?? { name: String(tagId) };
 }
@@ -114,9 +117,9 @@ export function exportTimeLabel(epochMs: number, withMillis: boolean): string {
 	return withMillis ? `${base}.${pad(d.getMilliseconds(), 3)}` : base;
 }
 
+/** 見出しの名前（単位は読み出しの `tags[].unit` から付ける）。 */
 export interface ExportTagInfo {
 	name: string;
-	unit?: string | null;
 }
 
 /** 見出しが数式として読まれないようにする（`toCsv` は見出しを変えない）。 */
@@ -130,15 +133,22 @@ interface ExportRow {
 	values: (number | null)[];
 }
 
-/** 列の見出し（重複は ` (#タグID)` を足して区別する。見出しが列の ID になるため）。 */
+/**
+ * 列の見出し（重複は ` (#タグID)` を足して区別する。見出しが列の ID になるため）。
+ *
+ * 単位は `tags[].unit`（その列に値を出した元の保存時の単位）。今のタグ情報の単位は使わない:
+ * 単位を `MPa → kPa` と変えた後に、変える前だけの期間を出すと値は MPa なので。値の無い列
+ * （`unit` が `null`）は単位を付けない（値が無いので、その期間の単位を言える根拠が無い。今の
+ * 単位を付けると、変える前の期間に今の単位を名乗らせてしまう）。
+ */
 export function exportHeaders(
-	tags: readonly { tagId: number }[],
+	tags: readonly { tagId: number; unit: string | null }[],
 	tagInfo: (tagId: number) => ExportTagInfo
 ): string[] {
 	const used = new Set<string>(['時刻']);
-	return tags.map(({ tagId }) => {
+	return tags.map(({ tagId, unit }) => {
 		const info = tagInfo(tagId);
-		const base = safeHeader(info.unit ? `${info.name} [${info.unit}]` : info.name);
+		const base = safeHeader(unit ? `${info.name} [${unit}]` : info.name);
 		let header = base;
 		if (used.has(header)) header = `${base} (#${tagId})`;
 		let n = 2;

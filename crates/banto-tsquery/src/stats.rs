@@ -11,6 +11,26 @@
 //! straddle a local-midnight file boundary; an average of per-file averages
 //! would be wrong).
 //!
+//! ## 和と平均（#1306 読み出し ③b-3 のオーナーのレビュー、2026-12-07）
+//!
+//! - 和（と平均）は**生の値から**、補償付きの和（Kahan–Babuška–Neumaier、`decimate::KbnSum`）で
+//!   作る。1 分・1 時間の集計の `sum` は使わない（桶ごとに丸めた和なので、`1e16` の後の桶に
+//!   `-1e16, 1` があると生の値の和 1 と違う 0 になる）。SQLite の元は SQL の `SUM`（同梱の SQLite
+//!   3.54 は 3.43 からの同じ補償付きの和）、Parquet の元・重なる元を突き合わせた行は Rust で値を
+//!   1 つずつ足し、元ごと・ファイルごとの和は和と補償項の両方を持ち越して合わせる。
+//! - 残る違い: SQLite の和は元（ファイル）ごと・区間ごとに 1 つの `f64` に丸めて返る（補償項は SQL
+//!   の外へ出ない）ので、1 つの区間が 2 つ以上の元にまたがるときだけ、合わせた和は元ごとの和の
+//!   丸め（各 0.5 ulp）の分だけ、値をまとめて足した和と違いうる。1 つの元の中なら tstore と
+//!   2 段目で同じ考え方の和になる（打ち消しのある値の平均も同じ）。
+//! - `min`・`max`・`count` だけなら集計を使ってよい: [`crate::TsQuery::read_binned_min_max`]
+//!   （`sum`・`avg` は `NaN`。期間 CSV の `min`・`max`）。
+//!
+//! ## 単位（同じレビュー）
+//!
+//! [`BinnedStats::units`]: 列ごとに、値を寄せた元の保存時の単位（`crate::units`）。範囲の中で
+//! 同じタグに 2 つ以上の単位があれば、区間が違っても [`TsQueryError::MixedUnit`]（置き場の無い
+//! 経路も同じ）。
+//!
 //! - bins start at `from_ms + i * bin_ms`; both ends of `[from_ms, to_ms]` are
 //!   inclusive (a sample exactly at `to_ms` is counted in the last bin);
 //! - `bin_ms` is exactly the caller's: no clamp to the collection period and
@@ -34,16 +54,16 @@
 //!
 //! - 区間の幅は呼ぶ側の `bin_ms` のまま（間引きの 1 分・1 時間への切り上げも素通しも無い）;
 //! - 区間ごとに `min`・`max`・`count` に加えて `sum` も寄せ、`avg = sum / count` は全部の元を
-//!   合わせた後;
-//! - `bin_ms` が 1 時間（1 分）の倍数で `from_ms` がその格子（UTC の epoch から）にそろうとき、
-//!   1 つずつ寄せる Parquet の元は、桶がまるごと `[from_ms, to_ms]` に入り欠測が隠しうる時刻を
-//!   含まない桶を 1 時間（1 分）の集計の `min`・`max`・`sum`・`count` から寄せ、範囲の終わりの
-//!   端の桶と欠測が隠しうる桶だけ生の値で読む。
+//!   合わせた後（和は上の「和と平均」）;
+//! - 単位は区間の中だけでなく範囲全体で確かめる（上の「単位」）;
+//! - [`crate::TsQuery::read_binned_stats`]（和を求める）は集計を使わず、どの元も生の値から寄せる。
+//!   [`crate::TsQuery::read_binned_min_max`] だけ、`bin_ms` が 1 時間（1 分）の倍数で `from_ms` が
+//!   その格子（UTC の epoch から）にそろうとき、1 つずつ寄せる Parquet の元は、桶がまるごと
+//!   `[from_ms, to_ms]` に入り欠測が隠しうる時刻を含まない桶を 1 時間（1 分）の集計の `min`・
+//!   `max`・`count` から寄せ、範囲の終わりの端の桶と欠測が隠しうる桶だけ生の値で読む。
 //!
 //! NULL・NaN・±∞: 2 段目に書き出された日は有限な値だけ（有限でない値・和のあふれのある日は
 //! 書き出さず tstore に残る。`banto_tarchive` の集計の約束）なので、上の約束と食い違わない。
-//! 和は寄せる順が違う（SQLite の `SUM` と、Rust で元ごと・桶ごとに足した和）ので、小数の和は
-//! 最後の桁で違いうる（整数の値なら同じ）。
 //!
 //! Size limits (checked before any file is opened or allocated): the bin
 //! count is capped by [`MAX_STAT_BINS`] and `bins x tags` by
@@ -55,12 +75,13 @@ use std::sync::Arc;
 use banto_tarchive::ArchiveDir;
 use banto_tstore::DataPlace;
 
-use crate::archive_decimate::{self, BinnedAcc, Budgets};
+use crate::archive_decimate::{self, BinnedAcc, Budgets, Fold};
 use crate::decimate::{bin_starts, fetch_accumulated};
 use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::{close_plans, plan_files};
 use crate::types::{BinnedStats, StatBin, TagStat};
+use crate::units::UnitTally;
 
 /// Upper bound on the number of bins, guarding the `num_bins x
 /// tag_keys.len()` allocation and the size of the result: each bin becomes
@@ -77,6 +98,8 @@ pub const MAX_STAT_BINS: usize = 100_000;
 pub const MAX_STAT_CELLS: usize = 1_000_000;
 
 /// `archive` = 2 段目の置き場と予算（[`crate::TsQuery::with_archive`]）。`None` なら tstore だけ。
+/// `fold` = [`Fold::Sums`]（全部、[`crate::TsQuery::read_binned_stats`]）か [`Fold::MinMax`]
+/// （和を求めない、[`crate::TsQuery::read_binned_min_max`]。`sum`・`avg` は `NaN`）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_binned_stats(
     place: &DataPlace,
@@ -86,7 +109,10 @@ pub(crate) async fn read_binned_stats(
     from_ms: i64,
     to_ms: i64,
     bin_ms: i64,
+    fold: Fold,
 ) -> Result<BinnedStats, TsQueryError> {
+    debug_assert_ne!(fold, Fold::Envelope, "統計は Sums か MinMax");
+    let with_sum = fold == Fold::Sums;
     if from_ms > to_ms {
         return Err(TsQueryError::InvalidInput(format!(
             "from_ms ({from_ms}) は to_ms ({to_ms}) 以下である必要があります"
@@ -111,29 +137,46 @@ pub(crate) async fn read_binned_stats(
         )));
     }
 
-    let BinnedAcc { starts, acc, gaps } = if tag_keys.is_empty() {
+    let BinnedAcc {
+        starts,
+        acc,
+        gaps,
+        units,
+    } = if tag_keys.is_empty() {
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
         let acc = vec![Vec::new(); starts.len()];
         BinnedAcc {
             starts,
             acc,
             gaps: Vec::new(),
+            units: Vec::new(),
         }
     } else if let Some((root, budgets)) = archive {
         archive_decimate::read_binned_stats(
-            place, root, group_key, tag_keys, from_ms, to_ms, bin_ms, budgets,
+            place, root, group_key, tag_keys, from_ms, to_ms, bin_ms, fold, budgets,
         )
         .await?
     } else {
         let files = candidate_files(place, from_ms, to_ms)?;
         let plans = plan_files(place, &files, group_key, tag_keys).await?;
-        let result = fetch_accumulated(&plans, tag_keys.len(), from_ms, to_ms, bin_ms, true).await;
+        let mut units = UnitTally::new(tag_keys.len());
+        let result = fetch_accumulated(
+            &plans,
+            tag_keys,
+            from_ms,
+            to_ms,
+            bin_ms,
+            with_sum,
+            Some(&mut units),
+        )
+        .await;
         close_plans(plans).await;
         let (starts, acc) = result?;
         BinnedAcc {
             starts,
             acc,
             gaps: Vec::new(),
+            units: units.into_units(),
         }
     };
 
@@ -145,12 +188,15 @@ pub(crate) async fn read_binned_stats(
             tags: slots
                 .into_iter()
                 .map(|slot| {
-                    slot.map(|(min, max, count, sum)| TagStat {
-                        min,
-                        max,
-                        avg: sum / count as f64,
-                        sum,
-                        count,
+                    slot.map(|(min, max, count, sum)| {
+                        let sum = if with_sum { sum.value() } else { f64::NAN };
+                        TagStat {
+                            min,
+                            max,
+                            avg: sum / count as f64,
+                            sum,
+                            count,
+                        }
                     })
                 })
                 .collect(),
@@ -162,5 +208,6 @@ pub(crate) async fn read_binned_stats(
         bin_ms,
         bins,
         gaps,
+        units,
     })
 }

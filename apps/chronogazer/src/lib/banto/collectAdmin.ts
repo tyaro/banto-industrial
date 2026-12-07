@@ -349,7 +349,11 @@ export interface CollectExport {
 	mode: ExportMode;
 	intervalMs: number | null;
 	stat: ExportStat | null;
-	tags: { tagId: number; simulation: boolean }[];
+	/**
+	 * 列。`unit` はその列に値を出した元の保存時の単位（期間の中で 1 つ。値が無い・単位なしは
+	 * `null`。期間の途中で単位を変えたタグがあると出力は 422）。
+	 */
+	tags: { tagId: number; simulation: boolean; unit: string | null }[];
 	unknownTagIds: number[];
 	rows: { tMs: number; values: (number | null)[] }[];
 }
