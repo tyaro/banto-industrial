@@ -59,7 +59,8 @@
 //!   複数の世代が有効なら世代の大きい方。
 //! - **世代**: 作り直しは新しい世代として別の名前で書き、書き終えた世代（印のある世代）は
 //!   二度と変えない。印は世代ごとに 1 つ残り、「印が指す世代を替える」は、世代の大きい有効な
-//!   印を使うことで表す（1 つの印を書き換えない）。古い世代を消すのは後の段。
+//!   印を使うことで表す（1 つの印を書き換えない）。古い世代は、そろった新しい世代ができて 30 日
+//!   たったら消す（[`cleanup`]。段 3 ④）。
 //! - **時刻**: どれも tstore と同じ UTC の epoch ms（`i64`）。`ptime` の範囲は**閉区間**
 //!   （[`overlap`]）。
 //! - **互換**: 印の形式の版（[`MANIFEST_FORMAT_VERSION`]）が違う印・項目の欠けた印・知らない
@@ -88,6 +89,7 @@
 pub mod agg_read;
 pub mod agg_route;
 pub mod aggregate;
+pub mod cleanup;
 pub mod correction;
 pub mod correction_manifest;
 pub mod dir;
@@ -111,6 +113,10 @@ pub use aggregate::{
     bucket_ms_of, bucket_start, is_bool_data_type, temp_artifact_name, AggFileMetadata,
     AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter, AGG_FORMAT_VERSION,
     AGG_METADATA_KEY, BOOL_DATA_TYPES, HOUR_MS, MINUTE_MS,
+};
+pub use cleanup::{
+    markers_to_read, parse_generation_file_name, plan_generation_cleanup, GenerationFileName,
+    GenerationKey, GenerationRemoval, MarkerSummary, OLD_GENERATION_RETENTION_MS,
 };
 pub use correction::{
     covered_buckets, merge_rows, plan_corrections, write_correction, CorrectionError,

@@ -17,7 +17,7 @@ const FILE_3: &str = "20260712-003.sqlite3";
 
 /// 構成の変種 `n`（g2 にタグを足して構成のハッシュを変え、同じ日付の次の連番のファイルにする。
 /// g1 は同じ鍵・周期・タグのまま）。`n == 0` は元の構成。
-fn variant(n: usize) -> StoreConfig {
+pub(in crate::archive) fn variant(n: usize) -> StoreConfig {
     let mut config = config();
     for i in 0..n {
         config.groups[1].tags.push(TagColumn {
@@ -41,7 +41,13 @@ fn with_period(period_ms: u32) -> StoreConfig {
 
 /// 時計 `clock_ms` の書き手（構成 `config`）で、g1 に `ptimes`（`DAY1_MS` からの秒）の行を値
 /// `base + 秒` で書いて閉じる。
-async fn write_rows(dir: &Path, config: StoreConfig, clock_ms: i64, seconds: &[i64], base: f64) {
+pub(in crate::archive) async fn write_rows(
+    dir: &Path,
+    config: StoreConfig,
+    clock_ms: i64,
+    seconds: &[i64],
+    base: f64,
+) {
     write_rows_at(dir, config, DAY1_MS, clock_ms, seconds, base).await;
 }
 
@@ -69,12 +75,12 @@ async fn write_rows_at(
     writer.close().await.expect("close");
 }
 
-fn closing_clock() -> ManualClock {
+pub(in crate::archive) fn closing_clock() -> ManualClock {
     ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS)
 }
 
 /// 年月のフォルダの補正の印の名前（昇順）。
-fn correction_names(data: &Path) -> Vec<String> {
+pub(in crate::archive) fn correction_names(data: &Path) -> Vec<String> {
     let mut names: Vec<String> = match std::fs::read_dir(month_dir(data)) {
         Ok(entries) => entries
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -100,7 +106,7 @@ fn assert_no_failure(report: &PassReport) {
 }
 
 /// A（0〜9 秒）と B（5〜14 秒、構成の変更で連番 2）。同じ g1 で 5〜9 秒が重なる。
-async fn write_overlapping_pair(data: &Path) {
+pub(in crate::archive) async fn write_overlapping_pair(data: &Path) {
     write_rows(data, variant(0), DAY1_MS, &(0..10).collect::<Vec<_>>(), 0.0).await;
     write_rows(
         data,
