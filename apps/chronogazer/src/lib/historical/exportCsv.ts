@@ -4,14 +4,22 @@
  * - 出力は表示中の表示グループ・期間（2026-11-19 オーナー決定）。生の値か、間隔ごとの
  *   統計（平均・最大・最小）。横持ち（1 行 = 1 時刻、列 = タグ）。
  * - 先頭列は「時刻」（端末のローカル時刻）。タグの列の見出しは `名前` か `名前 [単位]`。
- *   単位は今のタグ情報でなく、読み出しが返す**保存時の単位**（`tags[].unit`。期間の途中で
- *   単位を変えたタグは読み出しが 422 で断る）。値の無い列は単位を付けない（#1306 読み出し
- *   ③b-3 のオーナーのレビュー）。
+ *   単位は読み出しが返す**タグの今の単位**（`tags[].unit`）。単位の変更はたいてい表示の付け
+ *   直しで、後から付けた今の単位が正しい（#1306、2026-12-07 オーナー決定）。値は保存したまま
+ *   出し、保存時の単位が今と違う期間があるタグは出力の後に注記する（[`exportUnitNotes`]。
+ *   CSV の列・行の形は変えない: 取り込む側を壊さないよう注記の行は足さない）。CSV を渡した先
+ *   でも換算していないと分かるよう、保存の前に確かめ、単位の注記のファイル
+ *   （[`buildUnitNotesCsv`]・[`unitNotesFileName`]）も保存できる（PR #1458 のオーナーのレビュー）。
  * - Excel で開く前提: 数式として読まれる見出しは先頭に `'` を付け（`formulaSafe`）、BOM を付ける。
  */
 import { csvFilename, csvForExcel, toCsv, type GridColumn } from '@banto/grid-svelte';
 import type { CollectExport, CollectExportParams, ExportStat } from '../banto/collectAdmin';
-import type { HistoryRange } from './historyLogic';
+import {
+	normalizeUnit,
+	unitMismatchesOf,
+	unitMismatchNotes,
+	type HistoryRange
+} from './historyLogic';
 
 export const EXPORT_INTERVALS: readonly { ms: number; label: string }[] = [
 	{ ms: 60_000, label: '1 分' },
@@ -117,7 +125,7 @@ export function exportTimeLabel(epochMs: number, withMillis: boolean): string {
 	return withMillis ? `${base}.${pad(d.getMilliseconds(), 3)}` : base;
 }
 
-/** 見出しの名前（単位は読み出しの `tags[].unit` から付ける）。 */
+/** 見出しの名前（単位は読み出しの `tags[].unit`〔今の単位〕から付ける）。 */
 export interface ExportTagInfo {
 	name: string;
 }
@@ -136,10 +144,8 @@ interface ExportRow {
 /**
  * 列の見出し（重複は ` (#タグID)` を足して区別する。見出しが列の ID になるため）。
  *
- * 単位は `tags[].unit`（その列に値を出した元の保存時の単位）。今のタグ情報の単位は使わない:
- * 単位を `MPa → kPa` と変えた後に、変える前だけの期間を出すと値は MPa なので。値の無い列
- * （`unit` が `null`）は単位を付けない（値が無いので、その期間の単位を言える根拠が無い。今の
- * 単位を付けると、変える前の期間に今の単位を名乗らせてしまう）。
+ * 単位は `tags[].unit`（読み出しの時点のタグの今の単位。`null`・空文字は付けない）。保存時の
+ * 単位が違う期間があっても見出しは今の単位（[`exportUnitNotes`] で注記する）。
  */
 export function exportHeaders(
 	tags: readonly { tagId: number; unit: string | null }[],
@@ -182,6 +188,120 @@ export function buildExportCsv(
 	];
 	return csvForExcel(toCsv(columns, result.rows, { headers: true, formulaSafe: true }));
 }
+
+/**
+ * 保存時の単位が今の単位と違う期間があるタグの注記（出力の後に画面に出す。無ければ空）。
+ * 文面はトレンドの注記と同じで、最後だけ「値はそのまま出力しています。」。
+ */
+export function exportUnitNotes(
+	result: Pick<CollectExport, 'tags'>,
+	tagInfo: (tagId: number) => ExportTagInfo
+): string[] {
+	return unitMismatchNotes(
+		unitMismatchesOf(result.tags),
+		(tagId) => tagInfo(tagId).name,
+		'値はそのまま出力しています。'
+	);
+}
+
+/** 単位の注記のファイルの備考（値は保存したまま）。 */
+export const UNIT_NOTES_REMARK = '値は換算していません';
+
+/** 単位の注記のファイルの見出し。 */
+export const UNIT_NOTES_HEADERS = [
+	'タグ',
+	'期間の始め',
+	'期間の終わり',
+	'保存時の単位',
+	'今の単位',
+	'備考'
+] as const;
+
+interface UnitNoteRow {
+	tag: string;
+	fromMs: number;
+	toMs: number;
+	stored: string | null;
+	current: string | null;
+}
+
+/**
+ * 単位の注記のファイル（CSV、BOM 付き）の中身。保存時の単位が今の単位と違う区間ごとに 1 行:
+ * タグ（CSV の列の見出しと同じ文字）、期間の始め・終わり（ローカル時刻。CSV の時刻の列と
+ * 同じ書式: `raw` はミリ秒付き）、保存時の単位、今の単位（単位なしは空）、備考
+ * [`UNIT_NOTES_REMARK`]。比べ方は [`unitMismatchesOf`] と同じ（空文字と `null` は同じ）。
+ * 違う区間が無ければ `null`。
+ */
+export function buildUnitNotesCsv(
+	result: Pick<CollectExport, 'mode' | 'tags'>,
+	tagInfo: (tagId: number) => ExportTagInfo
+): string | null {
+	const withMillis = result.mode === 'raw';
+	const headers = exportHeaders(result.tags, tagInfo);
+	const rows: UnitNoteRow[] = [];
+	result.tags.forEach((tag, index) => {
+		const current = normalizeUnit(tag.unit);
+		for (const span of tag.unitSpans) {
+			const stored = normalizeUnit(span.unit);
+			if (stored === current) continue;
+			rows.push({ tag: headers[index], fromMs: span.fromMs, toMs: span.toMs, stored, current });
+		}
+	});
+	if (rows.length === 0) return null;
+	const [tagH, fromH, toH, storedH, currentH, remarkH] = UNIT_NOTES_HEADERS;
+	const columns: GridColumn<UnitNoteRow>[] = [
+		{ id: tagH, header: tagH, accessor: (r) => r.tag },
+		{ id: fromH, header: fromH, accessor: (r) => exportTimeLabel(r.fromMs, withMillis) },
+		{ id: toH, header: toH, accessor: (r) => exportTimeLabel(r.toMs, withMillis) },
+		{ id: storedH, header: storedH, accessor: (r) => r.stored },
+		{ id: currentH, header: currentH, accessor: (r) => r.current },
+		{ id: remarkH, header: remarkH, accessor: () => UNIT_NOTES_REMARK }
+	];
+	return csvForExcel(toCsv(columns, rows, { headers: true, formulaSafe: true }));
+}
+
+/** 単位の注記のファイルの名前: CSV の名前の拡張子より前に `_単位の注記` を付ける。 */
+export function unitNotesFileName(csvFileName: string): string {
+	const stem = /\.csv$/i.test(csvFileName) ? csvFileName.slice(0, -4) : csvFileName;
+	return `${stem}_単位の注記.csv`;
+}
+
+/** 保存の結果のうち、組の保存の後始末に要る部分（`SaveCsvResult` の一部）。 */
+export interface SavePairOutcome {
+	saved: boolean;
+	fileName: string | null;
+	notesFailed?: boolean;
+	notesConflict?: string | null;
+}
+
+/**
+ * 単位の注記のファイルとの組の保存の後にダイアログへ残す文（純関数、空 = 無い）。
+ * - 同じ名前の注記のファイルが隣にあった（Tauri。CSV も注記も書いていない）: 名前の選び直し。
+ * - 注記だけ書けなかった（Tauri）: CSV は保存済みだと添えて失敗を残す。
+ * - ブラウザ（`fileName` なし）で注記を頼んだ: 2 つ目のダウンロードが止められても分からないので確かめを促す。
+ */
+export function savePairMessages(saved: SavePairOutcome, wantedNotes: boolean): string[] {
+	if (saved.notesConflict) {
+		return [
+			`${saved.notesConflict} が同じ場所にあります。前の出力の単位の注記と取り違えないよう、CSV は保存していません。別の名前で保存し直してください。`
+		];
+	}
+	if (!saved.saved) return [];
+	if (saved.notesFailed) {
+		return [
+			'CSV は保存しましたが、単位の注記のファイルを保存できませんでした。同じ場所に前の出力の注記が残っていないか確かめ、必要なら別の名前で保存し直してください。'
+		];
+	}
+	if (wantedNotes && saved.fileName === null) {
+		return [
+			'単位の注記のファイルは 2 つ目のダウンロードです。保存されたか、ブラウザの表示で確かめてください。'
+		];
+	}
+	return [];
+}
+
+/** 単位の違う期間がある CSV を保存するときの選択（推奨・既定は `withNotes`）。 */
+export type UnitNotesChoice = 'withNotes' | 'csvOnly' | 'cancel';
 
 /** ファイル名に使えない文字・制御文字を `_` にする。 */
 function sanitize(text: string): string {

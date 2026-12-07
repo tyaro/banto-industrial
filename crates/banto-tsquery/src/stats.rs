@@ -38,9 +38,9 @@
 //!
 //! ## 単位（同じレビュー）
 //!
-//! [`BinnedStats::units`]: 列ごとに、値を寄せた元の保存時の単位（`crate::units`）。範囲の中で
-//! 同じタグに 2 つ以上の単位があれば、区間が違っても [`TsQueryError::MixedUnit`]（置き場の無い
-//! 経路も同じ）。
+//! [`BinnedStats::unit_spans`]: 列ごとに、値を寄せた元の保存時の単位の区間（`crate::units`、
+//! 区間の頭の時刻で）。範囲の途中で単位が変わっても断らず、値はそのまま（換算しない。#1306、
+//! 2026-12-07 オーナー決定: 単位の変更はたいてい表示の付け直し）。置き場の無い経路も同じ。
 //!
 //! - bins start at `from_ms + i * bin_ms`; both ends of `[from_ms, to_ms]` are
 //!   inclusive (a sample exactly at `to_ms` is counted in the last bin);
@@ -60,14 +60,13 @@
 //! 時点での範囲の固定・範囲の交わらない元は 1 つずつ（和を求めるなら SQLite も Parquet も生の
 //! 値を Rust で区間に寄せる〔上の「和と平均」〕。`min`・`max`・`count` だけなら SQLite は上と
 //! 同じ `GROUP BY`）・交わる元のつながりは生の値を後勝ちで突き合わせる・
-//! 単位の確かめ（[`TsQueryError::MixedUnit`]）・欠測（隠すなら [`TsQueryError::Archive`]、隠さない
+//! 単位の区間（上の「単位」）・欠測（隠すなら [`TsQueryError::Archive`]、隠さない
 //! ものは [`BinnedStats::gaps`]）・予算・tstore は同時に 1 つまで開く、は
 //! [`crate::TsQuery::read_decimated`] の 2 段目（`archive_decimate`）と同じ関数を使う。違いは:
 //!
 //! - 区間の幅は呼ぶ側の `bin_ms` のまま（間引きの 1 分・1 時間への切り上げも素通しも無い）;
 //! - 区間ごとに `min`・`max`・`count` に加えて `sum` も寄せ、`avg = sum / count` は全部の元を
 //!   合わせた後（和は上の「和と平均」）;
-//! - 単位は区間の中だけでなく範囲全体で確かめる（上の「単位」）;
 //! - [`crate::TsQuery::read_binned_stats`]（和を求める）は集計を使わず、どの元も生の値から寄せる。
 //!   [`crate::TsQuery::read_binned_min_max`] だけ、`bin_ms` が 1 時間（1 分）の倍数で `from_ms` が
 //!   その格子（UTC の epoch から）にそろうとき、1 つずつ寄せる Parquet の元は、桶がまるごと
@@ -93,7 +92,7 @@ use crate::error::TsQueryError;
 use crate::files::candidate_files;
 use crate::plan::{close_plans, file_name, plan_files};
 use crate::types::{BinnedStats, StatBin, TagStat};
-use crate::units::UnitTally;
+use crate::units::BinUnits;
 
 /// Upper bound on the number of bins, guarding the `num_bins x
 /// tag_keys.len()` allocation and the size of the result: each bin becomes
@@ -153,7 +152,7 @@ pub(crate) async fn read_binned_stats(
         starts,
         acc,
         gaps,
-        units,
+        unit_spans,
     } = if tag_keys.is_empty() {
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
         let acc = vec![Vec::new(); starts.len()];
@@ -161,7 +160,7 @@ pub(crate) async fn read_binned_stats(
             starts,
             acc,
             gaps: Vec::new(),
-            units: Vec::new(),
+            unit_spans: Vec::new(),
         }
     } else if let Some((root, budgets)) = archive {
         archive_decimate::read_binned_stats(
@@ -171,18 +170,20 @@ pub(crate) async fn read_binned_stats(
     } else if with_sum {
         sum_tstore_files(place, group_key, tag_keys, from_ms, to_ms, bin_ms).await?
     } else {
+        // 開いた計画を閉じ損ねないよう、区間の数は計画の前に決める。
+        let num_bins = bin_starts(from_ms, to_ms, bin_ms)?.len();
         let files = candidate_files(place, from_ms, to_ms)?;
         let plans = plan_files(place, &files, group_key, tag_keys).await?;
-        let mut units = UnitTally::new(tag_keys.len());
-        let result =
-            fetch_accumulated(&plans, tag_keys, from_ms, to_ms, bin_ms, Some(&mut units)).await;
+        let mut units = BinUnits::new(num_bins, tag_keys.len());
+        let result = fetch_accumulated(&plans, tag_keys, from_ms, to_ms, bin_ms, &mut units).await;
         close_plans(plans).await;
         let (starts, acc) = result?;
+        let unit_spans = units.finish(&starts, &acc);
         BinnedAcc {
             starts,
             acc,
             gaps: Vec::new(),
-            units: units.into_units(),
+            unit_spans,
         }
     };
 
@@ -214,7 +215,7 @@ pub(crate) async fn read_binned_stats(
         bin_ms,
         bins,
         gaps,
-        units,
+        unit_spans,
     })
 }
 
@@ -234,7 +235,7 @@ async fn sum_tstore_files(
 ) -> Result<BinnedAcc, TsQueryError> {
     let starts = bin_starts(from_ms, to_ms, bin_ms)?;
     let mut acc = vec![vec![None; tag_keys.len()]; starts.len()];
-    let mut units = UnitTally::new(tag_keys.len());
+    let mut units = BinUnits::new(starts.len(), tag_keys.len());
     for file in candidate_files(place, from_ms, to_ms)? {
         let reader = match TsReader::open_in(place, &file_name(&file)?).await {
             Ok(reader) => reader,
@@ -260,15 +261,16 @@ async fn sum_tstore_files(
         .await;
         reader.close().await;
         if let Some((contributed, file_units)) = result? {
-            for (tag, _) in contributed.iter().enumerate().filter(|(_, c)| **c) {
-                units.observe(tag, file_units.get(tag), tag_keys)?;
+            for (bin, tag) in contributed {
+                units.observe(bin, tag, file_units.get(tag));
             }
         }
     }
+    let unit_spans = units.finish(&starts, &acc);
     Ok(BinnedAcc {
         starts,
         acc,
         gaps: Vec::new(),
-        units: units.into_units(),
+        unit_spans,
     })
 }

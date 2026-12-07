@@ -11,10 +11,10 @@ import {
 	buildReportTemplate,
 	canShiftNextDay,
 	columnHeader,
-	DAILY_REPORT_DAY_FIELD,
 	dailyReportErrorMessage,
 	dailyReportQuery,
 	dailyReportRequestFor,
+	dailyReportUnitNotes,
 	dateLabel,
 	dayRange,
 	formatReportValue,
@@ -37,8 +37,8 @@ function report(over: Partial<CollectDailyReport> = {}): CollectDailyReport {
 		toMs: new Date(2026, 10, 20).getTime(),
 		intervalMs: 3_600_000,
 		tags: [
-			{ tagId: 1, simulation: false },
-			{ tagId: 2, simulation: false }
+			{ tagId: 1, simulation: false, unit: '℃', unitSpans: [] },
+			{ tagId: 2, simulation: false, unit: null, unitSpans: [] }
 		],
 		unknownTagIds: [],
 		hours: Array.from({ length: 24 }, (_, h) => ({
@@ -209,6 +209,41 @@ describe('buildReportData', () => {
 	});
 });
 
+describe('buildReportData の注記（印刷にも出る）', () => {
+	it('保存時の単位が違うタグは「注記」の節に出る。無ければ節ごと出さない', () => {
+		const plain = buildReportData(report(), 'ライン A', '2026-11-19', info);
+		expect(plain.data.notes).toEqual([]);
+		const plainHtml = renderReport(plain.template, plain.data);
+		expect(plainHtml.warnings).toEqual([]);
+		expect(plainHtml.html).not.toContain('注記');
+
+		const changed = report({
+			tags: [
+				{
+					tagId: 1,
+					simulation: false,
+					unit: '℃',
+					unitSpans: [
+						{ fromMs: 0, toMs: 0, unit: 'K' },
+						{ fromMs: 1, toMs: 1, unit: '℃' }
+					]
+				},
+				{ tagId: 2, simulation: false, unit: null, unitSpans: [] }
+			]
+		});
+		const { template, data } = buildReportData(changed, 'ライン A', '2026-11-19', info);
+		const note =
+			'温度: この期間の一部は保存時の単位が今の設定と違います（保存時: K、今: ℃）。値はそのまま集計しています。';
+		expect(data.notes).toEqual([note]);
+		const { html, warnings } = renderReport(template, data);
+		expect(warnings).toEqual([]);
+		expect(html).toContain('注記');
+		expect(html).toContain(`<li>${note}</li>`);
+		// 見出しは今の単位のまま。
+		expect(data.h0).toBe('温度 [℃]');
+	});
+});
+
 describe('isEmptyReport', () => {
 	it('全部欠測なら true', () => {
 		expect(isEmptyReport(report())).toBe(false);
@@ -232,13 +267,21 @@ describe('注記・エラー', () => {
 		expect(dailyReportErrorMessage(limit)).toBe(DAILY_REPORT_LIMIT_MESSAGE);
 	});
 
-	it('単位を変えた日（fromMs の 422）はサーバーの文言をそのまま', () => {
-		const message = 'この日の途中でタグ（タグ ID 3）の単位が変わっているため日報を作れません';
-		const v = new ProviderError({
-			kind: 'validation',
-			field_errors: [{ field: DAILY_REPORT_DAY_FIELD, message }]
-		});
-		expect(dailyReportErrorMessage(v)).toBe(message);
+	it('dailyReportUnitNotes: 保存時の単位が今（応答の unit）と違うタグだけ。空文字は単位なし', () => {
+		const span = (unit: string | null) => ({ fromMs: 0, toMs: 0, unit });
+		expect(dailyReportUnitNotes(report(), String)).toEqual([]);
+		const notes = dailyReportUnitNotes(
+			{
+				tags: [
+					{ tagId: 1, unit: 'kPa', unitSpans: [span('MPa'), span('kPa')] },
+					{ tagId: 2, unit: null, unitSpans: [span(''), span(null)] }
+				]
+			},
+			(id) => (id === 1 ? '圧力' : `T${id}`)
+		);
+		expect(notes).toEqual([
+			'圧力: この期間の一部は保存時の単位が今の設定と違います（保存時: MPa、今: kPa）。値はそのまま集計しています。'
+		]);
 	});
 
 	it('unknownTagsNote・simulationNote', () => {

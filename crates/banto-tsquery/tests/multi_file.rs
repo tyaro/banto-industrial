@@ -308,3 +308,129 @@ async fn one_bin_straddling_a_same_day_rotation_boundary_merges_both_files() {
          post-rotation files, not just the last one queried"
     );
 }
+
+// ---- 置き場なしの read_range の単位の区間（#1306 のオーナーのレビュー 2026-12-07） ----
+//
+// ファイルの順に連結した行は、時計の補正や連番のファイルの重なりで時刻が戻ったり重なったり
+// する。どの場合も、返したすべての値の時刻が、その値の単位の区間に入ること。
+
+/// `DAY1_START_MS + i` seconds.
+fn ts(i: i64) -> i64 {
+    DAY1_START_MS + i * 1_000
+}
+
+/// 1 つ目のファイル（t1 の単位 `first_unit`、`first` の秒）と、構成を変えて切り替えた 2 つ目の
+/// ファイル（t1 の単位 `second_unit`、t2 を足す、`second` の秒）。t1 の値は 1 つ目が秒、2 つ目が
+/// 100 + 秒（値でどちらのファイルか分かる）。
+async fn write_two_files(
+    dir: &std::path::Path,
+    (first_unit, first): (&str, &[i64]),
+    (second_unit, second): (&str, &[i64]),
+) {
+    let config = store_config(vec![group(
+        "g1",
+        1_000,
+        vec![tag("t1", Some(first_unit), 1)],
+    )]);
+    let writer = open_writer(dir, config, clock_at(DAY1_START_MS)).await;
+    for &i in first {
+        writer.append("g1", ts(i), &[Some(i as f64)]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let config = store_config(vec![group(
+        "g1",
+        1_000,
+        vec![tag("t1", Some(second_unit), 1), tag("t2", None, 1)],
+    )]);
+    let writer = open_writer(dir, config, clock_at(DAY1_START_MS + 60_000)).await;
+    for &i in second {
+        writer
+            .append("g1", ts(i), &[Some(100.0 + i as f64), Some(1.0)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+}
+
+/// 返した t1 の値すべてについて、その値のファイルの単位（値 < 100 なら `first_unit`）の区間に
+/// 時刻が入ること。区間は昇順。返した値の数を返す。
+fn assert_every_value_in_its_unit_span(
+    result: &banto_tsquery::RawRange,
+    first_unit: &str,
+    second_unit: &str,
+) -> usize {
+    let spans = &result.unit_spans[0];
+    assert!(
+        spans.windows(2).all(|w| w[0].from_ms <= w[1].from_ms),
+        "{spans:?}"
+    );
+    let mut checked = 0;
+    for row in &result.rows {
+        let Some(value) = row.values[0] else { continue };
+        let unit = if value < 100.0 {
+            first_unit
+        } else {
+            second_unit
+        };
+        assert!(
+            spans.iter().any(|s| s.unit.as_deref() == Some(unit)
+                && s.from_ms <= row.ptime_ms
+                && row.ptime_ms <= s.to_ms),
+            "{} ({value}, {unit}) が区間の外: {spans:?}",
+            row.ptime_ms
+        );
+        checked += 1;
+    }
+    checked
+}
+
+async fn read_t1(dir: &std::path::Path) -> banto_tsquery::RawRange {
+    TsQuery::new(dir)
+        .read_range("g1", &tag_keys(&["t1"]), ts(0), ts(59), None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_range_unit_spans_cover_rows_whose_time_goes_back_across_files() {
+    let dir = TempDir::new("multi-units-reverse");
+    // 先のファイルが 20、次が 10（同じ単位）: 区間が [20,20] のままにならない。
+    write_two_files(dir.path(), ("MPa", &[20]), ("MPa", &[10])).await;
+    let result = read_t1(dir.path()).await;
+    assert_eq!(
+        assert_every_value_in_its_unit_span(&result, "MPa", "MPa"),
+        2
+    );
+    assert_eq!(result.unit_spans[0].len(), 1, "{:?}", result.unit_spans);
+    assert_eq!(
+        (
+            result.unit_spans[0][0].from_ms,
+            result.unit_spans[0][0].to_ms
+        ),
+        (ts(10), ts(20))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_range_unit_spans_cover_rows_at_the_same_time_in_two_files() {
+    let dir = TempDir::new("multi-units-same-time");
+    write_two_files(dir.path(), ("MPa", &[0, 1, 2, 3]), ("MPa", &[2, 3, 4])).await;
+    let result = read_t1(dir.path()).await;
+    // 置き場なしは連結（重なった時刻は両方の行を返す）。
+    assert_eq!(
+        assert_every_value_in_its_unit_span(&result, "MPa", "MPa"),
+        7
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_range_unit_spans_cover_overlapping_rows_of_different_units() {
+    let dir = TempDir::new("multi-units-mixed-overlap");
+    // 重なり（2・3）と逆順（次のファイルの 1）の中で単位が違う。
+    write_two_files(dir.path(), ("MPa", &[0, 2, 3, 5]), ("kPa", &[1, 2, 3, 4])).await;
+    let result = read_t1(dir.path()).await;
+    assert_eq!(
+        assert_every_value_in_its_unit_span(&result, "MPa", "kPa"),
+        8
+    );
+}

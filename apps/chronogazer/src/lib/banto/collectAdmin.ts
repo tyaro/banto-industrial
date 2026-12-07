@@ -371,6 +371,17 @@ export type ExportMode = 'raw' | 'interval';
 /** 間隔で揃えるときの統計。 */
 export type ExportStat = 'avg' | 'min' | 'max';
 
+/**
+ * 期間 CSV・日報の列（`chronogazer_core::collect::ExportTag`・`DailyReportTag`）。`unit` はタグの
+ * 今の単位（空・未設定は `null`）、`unitSpans` は値を出した元の保存時の単位の区間。
+ */
+export interface ReportColumnTag {
+	tagId: number;
+	simulation: boolean;
+	unit: string | null;
+	unitSpans: HistoryUnitSpan[];
+}
+
 /** 期間 CSV の読み出しの結果（横持ち: 1 行 = 1 時刻、`values` は `tags` と同じ並び）。 */
 export interface CollectExport {
 	fromMs: number;
@@ -379,10 +390,12 @@ export interface CollectExport {
 	intervalMs: number | null;
 	stat: ExportStat | null;
 	/**
-	 * 列。`unit` はその列に値を出した元の保存時の単位（期間の中で 1 つ。値が無い・単位なしは
-	 * `null`。期間の途中で単位を変えたタグがあると出力は 422）。
+	 * 列。`unit` はタグの**今の単位**（見出しに付ける。空・未設定は `null`）。`unitSpans` は
+	 * その列に値を出した元の保存時の単位の区間（`raw` は値の時刻、`interval` は区間の頭の時刻で
+	 * 両端を含む。値の無い列は空）。期間の途中で単位を変えても断らず、値は保存したまま
+	 * （#1306、2026-12-07 オーナー決定）。今の単位と違う区間は画面が注記する。
 	 */
-	tags: { tagId: number; simulation: boolean; unit: string | null }[];
+	tags: ReportColumnTag[];
 	unknownTagIds: number[];
 	rows: { tMs: number; values: (number | null)[] }[];
 }
@@ -425,7 +438,11 @@ export interface CollectDailyReport {
 	fromMs: number;
 	toMs: number;
 	intervalMs: number;
-	tags: { tagId: number; simulation: boolean }[];
+	/**
+	 * 列。`unit`・`unitSpans` は期間 CSV と同じ（`unitSpans` は時間の区間の頭の時刻）。日の途中で
+	 * 単位を変えても日報は断らない。
+	 */
+	tags: ReportColumnTag[];
 	unknownTagIds: number[];
 	hours: { tMs: number; values: (DailyReportStat | null)[] }[];
 	day: (DailyReportStat | null)[];
@@ -685,26 +702,55 @@ export interface SaveCsvResult {
 	saved: boolean;
 	/** 保存したファイル名（Tauri のみ。ブラウザは `null`）。 */
 	fileName: string | null;
+	/** 単位の注記のファイルを保存した名前（Tauri のみ。渡さなかった・ブラウザは `null`）。 */
+	notesFileName?: string | null;
+	/** 単位の注記のファイルを書けなかった（CSV は保存した。Tauri のみ）。 */
+	notesFailed?: boolean;
+	/** 選んだ CSV の隣に同じ名前の単位の注記のファイルがあり、何も書かずに断った（その名前。Tauri のみ）。 */
+	notesConflict?: string | null;
 }
 
-/**
- * CSV を保存する。Tauri は Rust 側の保存ダイアログ（`save_csv_file`。パスは画面に渡さない）、
- * ブラウザは `Blob` のダウンロード。
- */
-export async function saveCsvFile(defaultName: string, content: string): Promise<SaveCsvResult> {
-	if (getBantoMode() === 'tauri')
-		return invokeCommand<SaveCsvResult>('save_csv_file', { defaultName, content });
+/** 単位の注記のファイル（#1306）。`fileName` はブラウザのダウンロードの名前（Tauri は保存した CSV の名前から Rust が決める）。 */
+export interface CsvNotesFile {
+	fileName: string;
+	content: string;
+}
+
+function downloadCsv(fileName: string, content: string): void {
 	const url = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
 	try {
 		const a = document.createElement('a');
 		a.href = url;
-		a.download = defaultName;
+		a.download = fileName;
 		document.body.appendChild(a);
 		a.click();
 		document.body.removeChild(a);
 	} finally {
 		URL.revokeObjectURL(url);
 	}
+}
+
+/**
+ * CSV を保存する。Tauri は Rust 側の保存ダイアログ（`save_csv_file`。パスは画面に渡さない）、
+ * ブラウザは `Blob` のダウンロード。
+ *
+ * `notes`（単位の注記のファイル、#1306）を渡すと 2 つ目のファイルも保存する。ダイアログは
+ * 1 回だけ: Tauri は選んだ CSV の隣に Rust が決めた名前（`<CSV の名前>_単位の注記.csv`）で書き、
+ * ブラウザは 2 つ目のダウンロードにする。
+ */
+export async function saveCsvFile(
+	defaultName: string,
+	content: string,
+	notes?: CsvNotesFile
+): Promise<SaveCsvResult> {
+	if (getBantoMode() === 'tauri')
+		return invokeCommand<SaveCsvResult>('save_csv_file', {
+			defaultName,
+			content,
+			notes: notes?.content ?? null
+		});
+	downloadCsv(defaultName, content);
+	if (notes) downloadCsv(notes.fileName, notes.content);
 	return { saved: true, fileName: null };
 }
 

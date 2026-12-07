@@ -699,11 +699,24 @@
           "tagId": {
             "format": "int64",
             "type": "integer"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unitSpans": {
+            "items": {
+              "$ref": "#/components/schemas/HistoryUnitSpan"
+            },
+            "type": "array"
           }
         },
         "required": [
           "tagId",
-          "simulation"
+          "simulation",
+          "unitSpans"
         ],
         "type": "object"
       },
@@ -1012,11 +1025,18 @@
               "string",
               "null"
             ]
+          },
+          "unitSpans": {
+            "items": {
+              "$ref": "#/components/schemas/HistoryUnitSpan"
+            },
+            "type": "array"
           }
         },
         "required": [
           "tagId",
-          "simulation"
+          "simulation",
+          "unitSpans"
         ],
         "type": "object"
       },

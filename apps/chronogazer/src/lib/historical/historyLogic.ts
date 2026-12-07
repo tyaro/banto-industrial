@@ -32,6 +32,7 @@ import {
 	type CollectHistoryParams,
 	type HistoryGap,
 	type HistorySeries,
+	type HistoryUnitSpan,
 	type Readout
 } from '../banto/collectAdmin';
 import { tagIdOfTrendPenId } from '../monitor/trendPens';
@@ -291,6 +292,57 @@ export function normalizeUnit(unit: string | null | undefined): string | null {
 }
 
 /**
+ * 単位の区間のうち、今の単位 `currentUnit` と違う保存時の単位（出た順、重複なし。単位なしは
+ * `null`）。比べ方は [`normalizeUnit`] の後の文字列の一致（空文字と `null` は同じ「単位なし」）。
+ */
+export function storedUnitsOtherThan(
+	unitSpans: readonly Pick<HistoryUnitSpan, 'unit'>[],
+	currentUnit: string | null
+): (string | null)[] {
+	const expected = normalizeUnit(currentUnit);
+	const out: (string | null)[] = [];
+	for (const span of unitSpans) {
+		const unit = normalizeUnit(span.unit);
+		if (unit !== expected && !out.includes(unit)) out.push(unit);
+	}
+	return out;
+}
+
+/**
+ * 期間 CSV・日報の列（`unit` = サーバーが返したタグの今の単位、`unitSpans` = 保存時の単位の
+ * 区間）から、保存時の単位が今の単位と違う期間があるタグを集める（#1306、2026-12-07 オーナー
+ * 決定。値はそのまま出しているので注記だけ）。
+ */
+export function unitMismatchesOf(
+	tags: readonly { tagId: number; unit: string | null; unitSpans: readonly HistoryUnitSpan[] }[]
+): HistoryUnitMismatch[] {
+	const out: HistoryUnitMismatch[] = [];
+	for (const tag of tags) {
+		const storedUnits = storedUnitsOtherThan(tag.unitSpans, tag.unit);
+		if (storedUnits.length > 0) {
+			out.push({ tagId: tag.tagId, currentUnit: normalizeUnit(tag.unit), storedUnits });
+		}
+	}
+	return out;
+}
+
+/**
+ * 保存時の単位が今の単位と違う期間があるタグの注記（トレンド・期間 CSV・日報で同じ文面。
+ * 最後の文だけ `done` で変える: 「値はそのまま表示しています。」など）。同じ文面は 1 つにまとめる。
+ */
+export function unitMismatchNotes(
+	mismatches: readonly HistoryUnitMismatch[],
+	nameOf: (tagId: number) => string,
+	done = '値はそのまま表示しています。'
+): string[] {
+	const notes = mismatches.map(
+		(m) =>
+			`${nameOf(m.tagId)}: この期間の一部は保存時の単位が今の設定と違います（保存時: ${m.storedUnits.map(unitText).join('・')}、今: ${unitText(m.currentUnit)}）。${done}`
+	);
+	return [...new Set(notes)];
+}
+
+/**
  * 履歴の系列 1 本を描く区間の列にする（#1306 読み出し ③c-2b、純関数）。
  *
  * - `unreadable` の系列は点を描かない（空の列。注記は呼び出し側が `unreadableTagIds` から出す）。
@@ -311,13 +363,8 @@ export function shapeHistorySeries(
 	const storedUnits: (string | null)[] = [];
 	if (series.unreadable) return { bins: [], storedUnits };
 	const bins: Bin[] = [...series.points].sort((a, b) => a.tMs - b.tMs);
-	if (expectedUnit !== undefined) {
-		const expected = normalizeUnit(expectedUnit);
-		for (const span of series.unitSpans) {
-			const unit = normalizeUnit(span.unit);
-			if (unit !== expected && !storedUnits.includes(unit)) storedUnits.push(unit);
-		}
-	}
+	if (expectedUnit !== undefined)
+		storedUnits.push(...storedUnitsOtherThan(series.unitSpans, expectedUnit));
 	if (series.gaps.length === 0 || bins.length < 2) return { bins, storedUnits };
 	const out: Bin[] = [bins[0]];
 	for (let i = 1; i < bins.length; i++) {
@@ -455,11 +502,7 @@ export function archiveNotes(
 			`${nameOf(g.tagId)}: 記録の無い期間があります（${shown}${rest > 0 ? ` ほか ${rest} 件` : ''}）。締めた日のファイルが読めない期間です。`
 		);
 	}
-	for (const m of input.unitMismatches) {
-		notes.push(
-			`${nameOf(m.tagId)}: この期間の一部は保存時の単位が今の設定と違います（保存時: ${m.storedUnits.map(unitText).join('・')}、今: ${unitText(m.currentUnit)}）。値はそのまま表示しています。`
-		);
-	}
+	notes.push(...unitMismatchNotes(input.unitMismatches, nameOf));
 	// 凡例の名前が同じタグ同士は同じ文面になる。each のキーが重複しないよう 1 つにまとめる。
 	return [...new Set(notes)];
 }

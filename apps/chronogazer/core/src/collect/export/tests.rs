@@ -110,11 +110,17 @@ fn wire_shape() {
                     tag_id: 7,
                     simulation: true,
                     unit: None,
+                    unit_spans: vec![],
                 },
                 ExportTag {
                     tag_id: 8,
                     simulation: false,
                     unit: Some("kPa".to_string()),
+                    unit_spans: vec![HistoryUnitSpan {
+                        from_ms: 1,
+                        to_ms: 1,
+                        unit: Some("MPa".to_string()),
+                    }],
                 },
             ],
             unknown_tag_ids: vec![9],
@@ -131,8 +137,9 @@ fn wire_shape() {
             "data": {
                 "fromMs": 1, "toMs": 2, "mode": "interval", "intervalMs": 1000, "stat": "max",
                 "tags": [
-                    { "tagId": 7, "simulation": true, "unit": null },
-                    { "tagId": 8, "simulation": false, "unit": "kPa" }
+                    { "tagId": 7, "simulation": true, "unit": null, "unitSpans": [] },
+                    { "tagId": 8, "simulation": false, "unit": "kPa",
+                      "unitSpans": [{ "fromMs": 1, "toMs": 1, "unit": "MPa" }] }
                 ],
                 "unknownTagIds": [9],
                 "rows": [{ "tMs": 1, "values": [3.0, null] }]
@@ -814,22 +821,9 @@ async fn interval_refuses_a_missing_second_tier_day() {
     a.pool.close().await;
 }
 
-/// 期間の中でタグの単位が元によって違う（`MixedUnit`）は、`Unavailable` ではなく 422
-/// （`toMs`、[`MIXED_UNIT_MESSAGE`]）。
+/// 2 段目の元が読めない誤りは `Archive` に写す（422 は `map_read_error`）。
 #[test]
-fn mixed_units_are_a_422_with_their_own_message() {
-    let err = store_error(TsQueryError::MixedUnit {
-        tag_key: "tag:1".to_string(),
-        units: vec![Some("MPa".to_string()), Some("kPa".to_string())],
-    });
-    match map_read_error(err) {
-        Err(BantoError::Validation { field_errors }) => {
-            assert_eq!(field_errors.len(), 1);
-            assert_eq!(field_errors[0].field, "toMs");
-            assert_eq!(field_errors[0].message, MIXED_UNIT_MESSAGE);
-        }
-        other => panic!("Validation を期待したが {other:?}"),
-    }
+fn an_archive_error_maps_to_archive() {
     assert!(matches!(
         store_error(TsQueryError::Archive {
             path: "x".into(),
@@ -840,15 +834,16 @@ fn mixed_units_are_a_422_with_their_own_message() {
 }
 
 /// 単位を 1 日目 `MPa`（値 1）→ 2 日目 `kPa`（値 2000）と、**日の境（区間の境目）で**変えた
-/// 1 つのタグ（#1306 読み出し ③b-3 のオーナーのレビュー）。両方の日に掛かる期間は `raw`・
-/// `interval`（`avg`・`max`）とも 422（[`MIXED_UNIT_MESSAGE`]。区間は日ごとに分かれていても）。
-/// 変える前だけの期間は `tags[].unit` が `MPa`、変えた後だけは `kPa`。値の無い期間は `null`。
-/// tstore から読んでも、締めて 2 段目へ書き出し SQLite を消した後も同じ。
+/// 1 つのタグ。今のタグの単位は `kPa`（#1306、2026-12-07 オーナー決定: 後から付けた単位が
+/// 正しい）。両方の日に掛かる期間も `raw`・`interval`（`avg`・`max`）とも断らず（200）、値は
+/// 保存したまま（1 と 2000、換算しない）、`tags[].unit` は今の単位 `kPa`、`unitSpans` に `MPa`・
+/// `kPa` の両方が出る（画面の注記の材料）。片方の日だけなら区間はその日の単位だけ。値の無い
+/// 期間は区間が空。tstore から読んでも、締めて 2 段目へ書き出し SQLite を消した後も同じ。
+/// レジストリの単位が空文字なら `unit` は `null`。
 ///
-/// 反証: 単位を区間の中だけで確かめると、日ごとの区間（`intervalMs` 1 秒）の `interval` も
-/// `raw` も 422 にならず落ちる。
+/// 反証: 範囲全体で単位を確かめて断る（前の約束）と、両方の日の期間が 422 になって落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_unit_changed_between_bins_is_a_422_and_each_side_has_its_stored_unit() {
+async fn a_unit_changed_between_bins_is_exported_with_the_current_unit_and_unit_spans() {
     let dir = TempDir::new();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -856,6 +851,11 @@ async fn a_unit_changed_between_bins_is_a_422_and_each_side_has_its_stored_unit(
     let conn = connection(&pool, "real", false).await;
     let grp = group(&pool, "A", conn, 1000).await;
     let tag_id = tag(&pool, "a1", grp).await;
+    sqlx::query("UPDATE tags SET unit = 'kPa' WHERE id = ?")
+        .bind(tag_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
     for (day, unit, value) in [(0_i64, "MPa", 1.0), (1, "kPa", 2000.0)] {
         let mut config = group_config(grp, 1000, &[tag_id]);
@@ -888,6 +888,14 @@ async fn a_unit_changed_between_bins_is_a_422_and_each_side_has_its_stored_unit(
         let interval = (mode == "interval").then_some(1_000);
         validate_export_request(&[tag_id], from_ms, to_ms, mode, interval, stat).unwrap()
     };
+    let span_units = |data: &CollectExport| -> Vec<Option<String>> {
+        data.tags[0]
+            .unit_spans
+            .iter()
+            .map(|s| s.unit.clone())
+            .collect()
+    };
+    let kpa = Some("kPa".to_string());
     let both = BASE_MS + DAY_MS + 9_999;
     let cases = [
         ("raw", None),
@@ -916,25 +924,37 @@ async fn a_unit_changed_between_bins_is_a_422_and_each_side_has_its_stored_unit(
             }
         }
         for (mode, stat) in cases {
-            match svc.export(&request(BASE_MS, both, mode, stat)).await {
-                Err(BantoError::Validation { field_errors }) => {
-                    assert_eq!(field_errors.len(), 1, "{label} {mode} {stat:?}");
-                    assert_eq!(field_errors[0].field, "toMs");
-                    assert_eq!(field_errors[0].message, MIXED_UNIT_MESSAGE);
-                }
-                other => panic!("{label} {mode} {stat:?}: 422 を期待したが {other:?}"),
-            }
+            let what = format!("{label} {mode} {stat:?}");
+            let mixed = ready(&svc, &request(BASE_MS, both, mode, stat)).await;
+            assert_eq!(mixed.tags[0].unit, kpa, "{what}");
+            assert_eq!(
+                span_units(&mixed),
+                vec![Some("MPa".to_string()), kpa.clone()],
+                "{what}"
+            );
+            let first = &mixed.tags[0].unit_spans[0];
+            let second = &mixed.tags[0].unit_spans[1];
+            assert_eq!(
+                (first.from_ms, first.to_ms),
+                (BASE_MS, BASE_MS + 4_000),
+                "{what}"
+            );
+            assert_eq!(
+                (second.from_ms, second.to_ms),
+                (BASE_MS + DAY_MS, BASE_MS + DAY_MS + 4_000),
+                "{what}"
+            );
+            let values: Vec<f64> = mixed.rows.iter().filter_map(|r| r.values[0]).collect();
+            assert_eq!(values, [vec![1.0; 5], vec![2000.0; 5]].concat(), "{what}");
+
             for (from_ms, unit, value) in [(BASE_MS, "MPa", 1.0), (BASE_MS + DAY_MS, "kPa", 2000.0)]
             {
                 let data = ready(&svc, &request(from_ms, from_ms + 9_999, mode, stat)).await;
-                assert_eq!(
-                    data.tags[0].unit.as_deref(),
-                    Some(unit),
-                    "{label} {mode} {stat:?}"
-                );
-                assert_eq!(data.rows[0].values, vec![Some(value)], "{label} {mode}");
+                assert_eq!(data.tags[0].unit, kpa, "{what}");
+                assert_eq!(span_units(&data), vec![Some(unit.to_string())], "{what}");
+                assert_eq!(data.rows[0].values, vec![Some(value)], "{what}");
             }
-            // 値の無い期間（2 日目の後半）は単位なし。
+            // 値の無い期間（2 日目の後半）は区間が空。見出しの単位は今の単位のまま。
             let empty = ready(
                 &svc,
                 &request(
@@ -945,8 +965,16 @@ async fn a_unit_changed_between_bins_is_a_422_and_each_side_has_its_stored_unit(
                 ),
             )
             .await;
-            assert_eq!(empty.tags[0].unit, None, "{label} {mode}");
+            assert_eq!(empty.tags[0].unit, kpa, "{what}");
+            assert!(empty.tags[0].unit_spans.is_empty(), "{what}");
         }
     }
+    sqlx::query("UPDATE tags SET unit = '' WHERE id = ?")
+        .bind(tag_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let data = ready(&svc, &request(BASE_MS, both, "raw", None)).await;
+    assert_eq!(data.tags[0].unit, None, "空文字は単位なし");
     pool.close().await;
 }

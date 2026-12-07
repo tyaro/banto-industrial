@@ -3875,6 +3875,30 @@ struct SaveCsvResult {
     saved: bool,
     /// 利用者が選んだファイルの名前（ディレクトリは含まない）。
     file_name: Option<String>,
+    /// 単位の注記のファイル（`notes` を渡したとき）を CSV の隣に保存した名前。
+    notes_file_name: Option<String>,
+    /// 単位の注記のファイルを書けなかった（CSV は保存した）。
+    notes_failed: bool,
+    /// 選んだ CSV の隣に単位の注記のファイルと同じ名前のファイルが既にあったので、CSV も注記も
+    /// 書かずに断った（その名前）。前の出力の注記を今回のものと取り違えないよう、画面は名前の
+    /// 選び直しを案内する（`saved` は `false`）。
+    notes_conflict: Option<String>,
+}
+
+/// 単位の注記のファイルの名前（#1306、PR #1458 のオーナーのレビュー）: 保存した CSV の名前の
+/// 拡張子より前に `_単位の注記.csv` を付ける。CSV の名前は利用者が選んだもの（Rust 側の
+/// ダイアログ）なので、画面から名前やパスは受け取らない。
+fn unit_notes_file_name(csv_file_name: &str) -> String {
+    let stem = match csv_file_name.len().checked_sub(4) {
+        Some(at)
+            if csv_file_name.is_char_boundary(at)
+                && csv_file_name[at..].eq_ignore_ascii_case(".csv") =>
+        {
+            &csv_file_name[..at]
+        }
+        _ => csv_file_name,
+    };
+    format!("{stem}_単位の注記.csv")
 }
 
 /// 保存ダイアログの既定のファイル名を整える: ディレクトリの区切りより後ろだけを
@@ -3976,6 +4000,54 @@ fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
     })
 }
 
+/// 選んだ CSV の場所へ書く（[`save_csv_file`] の本体）。**何も書く前に**、CSV の隣に
+/// [`unit_notes_file_name`] の名前のファイルがあるかを確かめる（注記を書くかどうかに関わらず毎回。
+/// 注記なしで本体だけ上書きしても、前の出力の古い注記が隣に残って今回のものと取り違えられる）。
+/// あれば CSV も注記も書かず `notes_conflict` で返す。既にあるファイルは消さない。
+fn save_csv_with_notes(
+    path: &std::path::Path,
+    content: &[u8],
+    notes: Option<&str>,
+) -> Result<SaveCsvResult, String> {
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let notes_name = file_name.as_deref().map(unit_notes_file_name);
+    if let Some(name) = &notes_name {
+        let exists = path
+            .with_file_name(name)
+            .try_exists()
+            .map_err(|err| format!("単位の注記のファイルの有無を確かめられません: {err}"))?;
+        if exists {
+            return Ok(SaveCsvResult {
+                saved: false,
+                file_name,
+                notes_file_name: None,
+                notes_failed: false,
+                notes_conflict: notes_name,
+            });
+        }
+    }
+    write_replacing(path, content).map_err(|err| format!("書き込めません: {err}"))?;
+    let mut notes_file_name = None;
+    let mut notes_failed = false;
+    if let (Some(notes), Some(name)) = (notes, notes_name) {
+        match write_replacing(&path.with_file_name(&name), notes.as_bytes()) {
+            Ok(()) => notes_file_name = Some(name),
+            Err(err) => {
+                // パスを含みうる理由はログだけ。
+                eprintln!("banto: 単位の注記のファイルの保存に失敗しました: {err}");
+                notes_failed = true;
+            }
+        }
+    }
+    Ok(SaveCsvResult {
+        saved: true,
+        file_name,
+        notes_file_name,
+        notes_failed,
+        notes_conflict: None,
+    })
+}
+
 /// CSV を**ネイティブの保存ダイアログ**で選んだ場所へ書く（#1207 R3 PR2）。
 ///
 /// **パスを画面（webview）から受け取らない**のが要点: 受け取るのは既定の
@@ -3985,15 +4057,25 @@ fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 /// 内容の大きさは出力の行数の上限（10 万行）で決まる。**`viewer` 以上**
 /// （[`collect_export`] と同じ床）。ダイアログは同期 API なので、非同期ランタイムを
 /// 止めないよう `spawn_blocking` の中で開く。
+///
+/// `notes`（#1306、単位の注記のファイルの内容）があれば、CSV を保存した後に**同じフォルダ**へ
+/// [`unit_notes_file_name`] の名前で書く（ダイアログを 2 回開かない。同じ名前があれば書き込む前に断る。
+/// 名前は Rust 側で決めるので、画面が任意のパスへ書く口にはならない）。書けなくても CSV は
+/// 保存済みなので誤りにせず `notes_failed` で返す。**同じ名前の注記のファイルが既にあれば何も書かず**
+/// `notes_conflict` で返し、画面が名前の選び直しを案内する（[`save_csv_with_notes`]）。
 #[tauri::command]
 async fn save_csv_file(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     default_name: String,
     content: String,
+    notes: Option<String>,
 ) -> Result<SaveCsvResult, BantoError> {
     require_collect_reader(&state).await?;
     check_csv_size(content.len())?;
+    if let Some(notes) = &notes {
+        check_csv_size(notes.len())?;
+    }
     let name = sanitize_csv_file_name(&default_name);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
@@ -4007,17 +4089,15 @@ async fn save_csv_file(
             return Ok(SaveCsvResult {
                 saved: false,
                 file_name: None,
+                notes_file_name: None,
+                notes_failed: false,
+                notes_conflict: None,
             });
         };
         let path = picked
             .into_path()
             .map_err(|err| format!("保存先を解釈できません: {err}"))?;
-        write_replacing(&path, content.as_bytes())
-            .map_err(|err| format!("書き込めません: {err}"))?;
-        Ok::<_, String>(SaveCsvResult {
-            saved: true,
-            file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
-        })
+        save_csv_with_notes(&path, content.as_bytes(), notes.as_deref())
     })
     .await;
     match outcome {
@@ -6592,6 +6672,61 @@ mod tests {
             assert_eq!(sanitize_csv_file_name(raw), expected, "入力: {raw:?}");
         }
         assert!(sanitize_csv_file_name(&"a".repeat(500)).len() <= 104);
+    }
+
+    /// 単位の注記のファイルの名前は保存した CSV の名前の拡張子より前に付ける（#1306）。
+    #[test]
+    fn unit_notes_file_names_follow_the_saved_csv_name() {
+        for (csv, expected) in [
+            ("report.csv", "report_単位の注記.csv"),
+            ("Report.CSV", "Report_単位の注記.csv"),
+            ("日報 2026-11.csv", "日報 2026-11_単位の注記.csv"),
+            ("no-ext", "no-ext_単位の注記.csv"),
+        ] {
+            assert_eq!(unit_notes_file_name(csv), expected, "入力: {csv:?}");
+        }
+    }
+
+    /// 同じ名前の注記のファイルが隣にあれば、注記ありでも注記なしでも何も書かず断る（#1306）。
+    #[test]
+    fn a_colliding_unit_notes_file_stops_the_save_before_anything_is_written() {
+        for notes in [Some("new notes"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let csv = dir.path().join("report.csv");
+            let notes_path = dir.path().join("report_単位の注記.csv");
+            std::fs::write(&csv, b"old csv").unwrap();
+            std::fs::write(&notes_path, b"old notes").unwrap();
+            let result = save_csv_with_notes(&csv, b"new csv", notes).unwrap();
+            assert!(!result.saved);
+            assert_eq!(
+                result.notes_conflict.as_deref(),
+                Some("report_単位の注記.csv")
+            );
+            assert_eq!(std::fs::read(&csv).unwrap(), b"old csv");
+            assert_eq!(std::fs::read(&notes_path).unwrap(), b"old notes");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn without_a_collision_the_csv_and_the_notes_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("report.csv");
+        let with = save_csv_with_notes(&csv, b"csv", Some("notes")).unwrap();
+        assert!(with.saved && !with.notes_failed && with.notes_conflict.is_none());
+        assert_eq!(
+            with.notes_file_name.as_deref(),
+            Some("report_単位の注記.csv")
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("report_単位の注記.csv")).unwrap(),
+            b"notes"
+        );
+        // 注記なしで、隣に注記が無ければ本体だけ書く。
+        let other = dir.path().join("other.csv");
+        let only = save_csv_with_notes(&other, b"csv2", None).unwrap();
+        assert!(only.saved && only.notes_file_name.is_none() && only.notes_conflict.is_none());
+        assert_eq!(std::fs::read(&other).unwrap(), b"csv2");
     }
 
     #[test]

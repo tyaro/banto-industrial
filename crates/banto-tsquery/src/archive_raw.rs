@@ -63,11 +63,12 @@
 //!
 //! ## Units
 //!
-//! [`RawRange::units`] (`crate::units`): for each tag, the stored unit of the
-//! sources whose rows give it a value in the result (a Tstore source's
-//! `tstore_columns.unit`, an Archive source's Parquet column metadata). A row
-//! that lost to a later source's row does not count. Two different units of
-//! one tag anywhere in the range are [`TsQueryError::MixedUnit`].
+//! [`RawRange::unit_spans`] (`crate::units`): for each tag, the spans of the
+//! stored unit of the sources whose rows give it a value in the result (a
+//! Tstore source's `tstore_columns.unit`, an Archive source's Parquet column
+//! metadata), by the rows' `ptime`. A row that lost to a later source's row
+//! does not count. A unit that changes inside the range is not an error
+//! (#1306, owner decision 2026-12-07): the values are returned as stored.
 //!
 //! ## Row limit
 //!
@@ -117,7 +118,7 @@ use crate::files::candidate_files;
 use crate::plan::file_name;
 use crate::raw::{read_file, DEFAULT_MAX_RAW_ROWS};
 use crate::types::{RawGap, RawRange, RawRow};
-use crate::units::{units_of, UnitTally};
+use crate::units::{units_of, SpanBuilder};
 
 /// A readable marker and the `<YYYY>/<MM>` folder it was found in (its
 /// artifacts are read from the same folder).
@@ -366,13 +367,13 @@ async fn read_routed(
     check_gaps(&gaps, &merged)?;
 
     // 値を出した行の元の単位だけを数える（後から書かれた元の行がまるごと勝つので、負けた行の
-    // 元の単位は数えない）。
-    let mut units = UnitTally::new(tag_keys.len());
+    // 元の単位は数えない）。行は時刻の昇順。
+    let mut units = SpanBuilder::new(tag_keys.len());
     let mut rows = Vec::with_capacity(merged.len());
     for (ptime_ms, (order, values)) in merged {
         for (tag, value) in values.iter().enumerate() {
             if value.is_some() {
-                units.observe(tag, source_units[order].get(tag), tag_keys)?;
+                units.push(tag, ptime_ms, source_units[order].get(tag).unwrap_or(&None));
             }
         }
         rows.push(RawRow { ptime_ms, values });
@@ -382,7 +383,7 @@ async fn read_routed(
         tag_keys: tag_keys.to_vec(),
         rows,
         gaps: raw_gaps(&gaps),
-        units: units.into_units(),
+        unit_spans: units.finish(),
     })
 }
 
