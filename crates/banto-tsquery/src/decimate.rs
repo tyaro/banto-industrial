@@ -373,13 +373,15 @@ fn binned_sql(table_name: &str, present: &[(usize, &str)], with_sum: bool) -> St
 
 /// Run [`binned_sql`] against one file. Bind order follows the `?`s in
 /// [`binned_sql`]'s text: `qf`, `b`, `rf` (outer select), then `b`, `b`,
-/// `from_ms`, `to_ms` (inner select).
+/// and the rows read, `read_ms` (inner select). The grid stays
+/// `from_ms + i * bin_ms` whatever `read_ms` is.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_bin_rows(
     pool: &sqlx::SqlitePool,
     table_name: &str,
     present: &[(usize, &str)],
     from_ms: i64,
-    to_ms: i64,
+    read_ms: (i64, i64),
     bin_ms: i64,
     with_sum: bool,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> {
@@ -396,8 +398,8 @@ async fn fetch_bin_rows(
     .bind(from_r)
     .bind(bin_ms)
     .bind(bin_ms)
-    .bind(from_ms)
-    .bind(to_ms)
+    .bind(read_ms.0)
+    .bind(read_ms.1)
     .fetch_all(pool)
     .await
 }
@@ -474,18 +476,20 @@ pub(crate) async fn fetch_accumulated(
     let num_bins = starts.len();
     let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_count]; num_bins];
     for plan in plans {
-        accumulate_plan(plan, from_ms, to_ms, bin_ms, with_sum, &mut acc).await?;
+        accumulate_plan(plan, from_ms, (from_ms, to_ms), bin_ms, with_sum, &mut acc).await?;
     }
     Ok((starts, acc))
 }
 
 /// One file's `GROUP BY` merged into `acc` (one entry per bin of the grid
 /// `from_ms + i * bin_ms`, each `tag_count` long) - [`fetch_accumulated`]'s
-/// per-file step, also used per tstore source by the second-tier path.
+/// per-file step, also used per tstore source by the second-tier path, which
+/// reads only the rows in `read_ms` (inclusive, inside the grid's range; the
+/// span fixed when it planned, `archive_decimate`).
 pub(crate) async fn accumulate_plan(
     plan: &FilePlan,
     from_ms: i64,
-    to_ms: i64,
+    read_ms: (i64, i64),
     bin_ms: i64,
     with_sum: bool,
     acc: &mut [Vec<SumAccumulator>],
@@ -508,7 +512,7 @@ pub(crate) async fn accumulate_plan(
             &plan.table_name,
             &present,
             from_ms,
-            to_ms,
+            read_ms,
             bin_ms,
             with_sum,
         )
@@ -795,7 +799,7 @@ mod tests {
                     "samples_1",
                     &[(0, "c0")],
                     from_ms,
-                    i64::MAX,
+                    (from_ms, i64::MAX),
                     bin_ms,
                     false,
                 )

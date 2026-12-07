@@ -339,6 +339,7 @@ async fn read_routed(
         from_ms,
         to_ms,
         max_rows,
+        None,
     )
     .await?;
     check_gaps(&gaps, &merged)?;
@@ -357,6 +358,10 @@ async fn read_routed(
 /// row replaces an earlier one's) in `[from_ms, to_ms]`, at most `max_rows`
 /// merged rows (more is [`TsQueryError::TooManyRows`]). Missing routes add
 /// nothing; gaps are the caller's ([`check_gaps`]).
+///
+/// `spans` (by order; `read_range` gives `None`): each source is read only
+/// inside its `[first, last]` fixed when planning, a `None` entry = not read
+/// (`crate::archive_decimate`'s fixed spans).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_routes(
     place: &DataPlace,
@@ -370,10 +375,19 @@ pub(crate) async fn merge_routes(
     from_ms: i64,
     to_ms: i64,
     max_rows: usize,
+    spans: Option<&[Option<(i64, i64)>]>,
 ) -> Result<Merged, TsQueryError> {
     let mut merged = Merged::new();
     for order in orders {
         let route = &routes[order];
+        let (from_ms, to_ms) = match spans.map(|spans| spans[order]) {
+            None => (from_ms, to_ms),
+            Some(None) => continue,
+            Some(Some((first, last))) => (from_ms.max(first), to_ms.min(last)),
+        };
+        if from_ms > to_ms {
+            continue;
+        }
         let rows = match route.tier {
             Tier::Missing => continue,
             Tier::Tstore => {

@@ -22,7 +22,9 @@
 //! hash; the verified read must then report the same period, else the read
 //! is an error). The grid, the all-bins-present `Gap` contract and the
 //! passthrough (when `bin_ms == period` and the range has at most
-//! `target_bins * 2` rows, the raw rows themselves, from
+//! `target_bins * 2` rows - and at most [`OVERLAP_VALUE_BUDGET`] values (rows x
+//! tags), as the merge holds them; over either, the plain binning below, not
+//! an error - the raw rows themselves, from
 //! [`crate::archive_raw::merge_routes`] - rows of a source with none of the
 //! requested tags give no bin, as in `decimate`) are those of
 //! [`crate::decimate`], so a closed day decimates the same from SQLite and
@@ -31,6 +33,20 @@
 //! only where sources overlap. A source's group present in its marker with no row anywhere
 //! is not in the marker (`banto_tarchive`), so its period is not counted
 //! (tstore would count it - only matters if the period changed that day).
+//!
+//! ## Spans fixed when planning
+//!
+//! Planning takes each source's span (below) and closes its file; the binning
+//! opens it again. Every later read of a source - the SQL `GROUP BY` of one
+//! binned alone, its gap check, the overlap merge and the passthrough - is
+//! clipped to `[max(from_ms, first), min(to_ms, last)]` of that span (a source
+//! with no span is not read). Rows written to a SQLite after its span was
+//! taken and outside it are read by no path (the next read takes them), so
+//! the grouping into lone sources and overlap groups stays true for every row
+//! read: a newer source's row at a time an older source already has, written
+//! in between, can no more be binned beside the older row as if the two did
+//! not overlap. A row written inside the span is read (it changes no overlap).
+//! PR #1451 のオーナーのレビュー（2026-12-07）。
 //!
 //! ## Where the bins are computed
 //!
@@ -128,6 +144,64 @@ pub(crate) async fn read_decimated(
     target_bins: usize,
     budgets: Budgets,
 ) -> Result<DecimatedRange, TsQueryError> {
+    read_decimated_between(
+        place,
+        root,
+        group_key,
+        tag_keys,
+        from_ms,
+        to_ms,
+        target_bins,
+        budgets,
+        None,
+    )
+    .await
+}
+
+/// [`read_decimated`] with `between` awaited after the spans are fixed and
+/// before anything is binned (the crate's tests write rows there).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_decimated_after_plan(
+    place: &DataPlace,
+    root: &Arc<dyn ArchiveDir>,
+    group_key: &str,
+    tag_keys: &[String],
+    from_ms: i64,
+    to_ms: i64,
+    target_bins: usize,
+    budgets: Budgets,
+    between: Between<'_>,
+) -> Result<DecimatedRange, TsQueryError> {
+    read_decimated_between(
+        place,
+        root,
+        group_key,
+        tag_keys,
+        from_ms,
+        to_ms,
+        target_bins,
+        budgets,
+        Some(between),
+    )
+    .await
+}
+
+/// A step run between the planning and the binning ([`read_decimated_after_plan`]).
+type Between<'b> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'b>>;
+
+#[allow(clippy::too_many_arguments)]
+async fn read_decimated_between(
+    place: &DataPlace,
+    root: &Arc<dyn ArchiveDir>,
+    group_key: &str,
+    tag_keys: &[String],
+    from_ms: i64,
+    to_ms: i64,
+    target_bins: usize,
+    budgets: Budgets,
+    between: Option<Between<'_>>,
+) -> Result<DecimatedRange, TsQueryError> {
     check_input(from_ms, to_ms, target_bins)?;
     let (sources, markers) = load(place, root, from_ms, to_ms).await?;
     let routing = Routing::new(&sources, &markers);
@@ -147,11 +221,11 @@ pub(crate) async fn read_decimated(
         budgets,
     };
 
-    let result = match query.collect_pieces().await {
-        Ok(pieces) => query.decimate(&pieces, target_bins).await,
-        Err(err) => Err(err),
-    };
-    result
+    let pieces = query.collect_pieces().await?;
+    if let Some(between) = between {
+        between.await;
+    }
+    query.decimate(&pieces, target_bins).await
 }
 
 /// One routed source that describes the group.
@@ -252,6 +326,11 @@ impl<'a> Query<'a> {
         bin_ms: i64,
         acc: &mut [Vec<SumAccumulator>],
     ) -> Result<(), TsQueryError> {
+        // The span fixed when planning: rows written since then outside it
+        // are left to the next read (module doc).
+        let Some(span) = piece.span else {
+            return Ok(());
+        };
         let Some(plan) = self.open_plan(index).await? else {
             return Ok(());
         };
@@ -261,8 +340,8 @@ impl<'a> Query<'a> {
                 message: "周期が読み分けの後で変わりました".to_string(),
             })
         } else {
-            match accumulate_plan(&plan, self.from_ms, self.to_ms, bin_ms, false, acc).await {
-                Ok(()) => self.check_tstore_gaps(piece.order, &plan).await,
+            match accumulate_plan(&plan, self.from_ms, span, bin_ms, false, acc).await {
+                Ok(()) => self.check_tstore_gaps(piece.order, span, &plan).await,
                 Err(err) => Err(err),
             }
         };
@@ -362,10 +441,20 @@ impl<'a> Query<'a> {
             return Ok(result(build_gap_bins(from_ms, to_ms, bin_ms, 0)?, bin_ms));
         }
 
+        // Each source read only inside the span fixed when planning.
+        let mut spans: Vec<Option<(i64, i64)>> = vec![None; self.routes.len()];
+        for piece in pieces {
+            spans[piece.order] = piece.span;
+        }
+
         if bin_ms == period_ms_used {
-            let max_rows = target_bins.saturating_mul(2);
+            // The merge holds the rows, so it is bounded by the overlap budget
+            // too (rows x tags); over either bound, the plain binning below.
+            let max_rows = target_bins
+                .saturating_mul(2)
+                .min(self.budgets.overlap / tag_count.max(1));
             match self
-                .merge(0..self.routes.len(), from_ms, to_ms, max_rows)
+                .merge(0..self.routes.len(), from_ms, to_ms, max_rows, &spans)
                 .await
             {
                 Ok(merged) => {
@@ -416,7 +505,7 @@ impl<'a> Query<'a> {
                     let mut orders: Vec<usize> = group.iter().map(|p| p.order).collect();
                     orders.sort_unstable();
                     let max_rows = self.budgets.overlap / tag_count.max(1);
-                    let merged = match self.merge(orders, lo, hi, max_rows).await {
+                    let merged = match self.merge(orders, lo, hi, max_rows, &spans).await {
                         Err(TsQueryError::TooManyRows { .. }) => {
                             return Err(TsQueryError::TooManyValues {
                                 max: self.budgets.overlap,
@@ -441,13 +530,15 @@ impl<'a> Query<'a> {
         Ok(result(envelope_bins(starts, acc), bin_ms))
     }
 
-    /// [`merge_routes`] of the routes at `orders` over `[from_ms, to_ms]`.
+    /// [`merge_routes`] of the routes at `orders` over `[from_ms, to_ms]`,
+    /// each read only inside its fixed span (`spans`, by order).
     async fn merge(
         &self,
         orders: impl IntoIterator<Item = usize>,
         from_ms: i64,
         to_ms: i64,
         max_rows: usize,
+        spans: &[Option<(i64, i64)>],
     ) -> Result<Merged, TsQueryError> {
         merge_routes(
             self.place,
@@ -461,6 +552,7 @@ impl<'a> Query<'a> {
             from_ms,
             to_ms,
             max_rows,
+            Some(spans),
         )
         .await
     }
@@ -483,9 +575,19 @@ impl<'a> Query<'a> {
     }
 
     /// [`TsQueryError::Archive`] if a row of a Tstore source binned alone lies
-    /// in a gap that hides it.
-    async fn check_tstore_gaps(&self, order: usize, plan: &FilePlan) -> Result<(), TsQueryError> {
+    /// in a gap that hides it (inside `span`, the rows it was binned from).
+    async fn check_tstore_gaps(
+        &self,
+        order: usize,
+        span: (i64, i64),
+        plan: &FilePlan,
+    ) -> Result<(), TsQueryError> {
         for (start, end, gap) in self.hiding_ranges(order) {
+            let start = start.max(span.0);
+            let end = end.min(span.1.saturating_add(1));
+            if start >= end {
+                continue;
+            }
             let sql = format!(
                 "SELECT ptime FROM {} WHERE ptime >= ? AND ptime < ? ORDER BY ptime LIMIT 1",
                 plan.table_name
@@ -622,6 +724,16 @@ mod tests {
         to_ms: i64,
         budgets: Budgets,
     ) -> Result<DecimatedRange, TsQueryError> {
+        read_bins(dir, from_ms, to_ms, 1, budgets).await
+    }
+
+    async fn read_bins(
+        dir: &std::path::Path,
+        from_ms: i64,
+        to_ms: i64,
+        target_bins: usize,
+        budgets: Budgets,
+    ) -> Result<DecimatedRange, TsQueryError> {
         let root: Arc<dyn ArchiveDir> = PathDir::shared(dir);
         read_decimated(
             &DataPlace::Path(dir.to_path_buf()),
@@ -630,10 +742,14 @@ mod tests {
             &tag_keys(&["t1"]),
             from_ms,
             to_ms,
-            1,
+            target_bins,
             budgets,
         )
         .await
+    }
+
+    fn range(min: f64, max: f64) -> Vec<BinValue> {
+        vec![BinValue::Range { min, max }]
     }
 
     /// Day 1 from Parquet (5 rows x 1 tag = 5 values visited): a stream budget
@@ -699,6 +815,125 @@ mod tests {
                     remove_tstore_file(dir.path(), name);
                 }
             }
+        }
+    }
+
+    /// Day 1's 5 rows (1 tag) over 10 one-second bins: `bin_ms` equals the
+    /// period, so the passthrough is tried. An overlap budget of 5 values lets
+    /// it hold the 5 rows (5 bins, the rows themselves); 4 makes it give way to
+    /// the plain binning (all 10 bins, the last 5 `Gap`) - not an error. From
+    /// tstore and from Parquet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_passthrough_holds_no_more_values_than_the_overlap_budget() {
+        let dir = TempDir::new("archive-decimate-passthrough-budget");
+        let names = write_two_days(dir.path()).await;
+        let (from_ms, to_ms) = (DAY1_START_MS, DAY1_START_MS + 9_999);
+        let budgets = |overlap| Budgets {
+            stream: STREAM_VALUE_BUDGET,
+            overlap,
+        };
+        for label in ["tstore", "2 段目"] {
+            let passed = read_bins(dir.path(), from_ms, to_ms, 10, budgets(5))
+                .await
+                .unwrap();
+            assert_eq!(passed.bin_ms, 1_000, "{label}");
+            assert_eq!(passed.bins.len(), 5, "{label}");
+            for (i, bin) in passed.bins.iter().enumerate() {
+                assert_eq!(bin.ptime_ms, DAY1_START_MS + i as i64 * 1_000, "{label}");
+                assert_eq!(bin.tags, range(i as f64, i as f64), "{label}");
+            }
+
+            let binned = read_bins(dir.path(), from_ms, to_ms, 10, budgets(4))
+                .await
+                .unwrap();
+            assert_eq!(binned.bin_ms, 1_000, "{label}");
+            assert_eq!(binned.bins.len(), 10, "{label}");
+            for (i, bin) in binned.bins.iter().enumerate() {
+                assert_eq!(bin.ptime_ms, DAY1_START_MS + i as i64 * 1_000, "{label}");
+                let want = if i < 5 {
+                    range(i as f64, i as f64)
+                } else {
+                    vec![BinValue::Gap]
+                };
+                assert_eq!(bin.tags, want, "{label}");
+            }
+
+            if label == "tstore" {
+                export(dir.path(), &names[0], 1).await;
+                remove_tstore_file(dir.path(), &names[0]);
+            }
+        }
+    }
+
+    /// An older source archived (t1 = 99 at T10) and a newer SQLite (t1 = 1 at
+    /// T0): their spans do not meet when the read plans, so each is binned
+    /// alone. A row then written to the SQLite at T10 (value 2) is outside the
+    /// SQLite's span fixed when planning, so no path reads it: T10 stays 99,
+    /// the answer as of the planning (the next read sees the overlap and takes
+    /// the later row). Binned (2 bins of 10 s) and passed through (1 s bins).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_written_after_planning_outside_a_sources_span_are_not_read() {
+        for (target_bins, label) in [(2, "間引き"), (20, "素通し")] {
+            let dir = TempDir::new("archive-decimate-fixed-span");
+            // The second config adds t2, so the second writer starts a new file.
+            let first = store_config(vec![group("g1", 1_000, vec![tag("t1", None, 1)])]);
+            let writer = open_writer(dir.path(), first, clock_at(DAY1_START_MS)).await;
+            writer.append("g1", t(10), &[Some(99.0)]).await.unwrap();
+            writer.close().await.unwrap();
+            let second = store_config(vec![group(
+                "g1",
+                1_000,
+                vec![tag("t1", None, 1), tag("t2", None, 1)],
+            )]);
+            let writer = open_writer(dir.path(), second, clock_at(DAY1_START_MS + 60_000)).await;
+            writer.append("g1", t(0), &[Some(1.0), None]).await.unwrap();
+            writer.close().await.unwrap();
+            let names = tstore_names(dir.path());
+            assert_eq!(names.len(), 2, "{names:?}");
+            export(dir.path(), &names[0], 1).await;
+            remove_tstore_file(dir.path(), &names[0]);
+
+            let newer = dir.path().join(&names[1]);
+            let append_late = Box::pin(async move {
+                let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&newer);
+                let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+                sqlx::query("INSERT INTO samples_1 (ptime, c1) VALUES (?, ?)")
+                    .bind(t(10))
+                    .bind(2.0)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                pool.close().await;
+            });
+            let root: Arc<dyn ArchiveDir> = PathDir::shared(dir.path());
+            let got = read_decimated_after_plan(
+                &DataPlace::Path(dir.path().to_path_buf()),
+                &root,
+                "g1",
+                &tag_keys(&["t1"]),
+                t(0),
+                t(20) - 1,
+                target_bins,
+                Budgets::default(),
+                append_late,
+            )
+            .await
+            .unwrap();
+            let at = |ptime_ms: i64| {
+                got.bins
+                    .iter()
+                    .find(|b| b.ptime_ms == ptime_ms)
+                    .map(|b| b.tags.clone())
+            };
+            assert_eq!(at(t(0)), Some(range(1.0, 1.0)), "{label}");
+            assert_eq!(at(t(10)), Some(range(99.0, 99.0)), "{label}");
+
+            // The next read plans again: the later SQLite row wins at T10.
+            let again = read_bins(dir.path(), t(0), t(20) - 1, target_bins, Budgets::default())
+                .await
+                .unwrap();
+            let at10 = again.bins.iter().find(|b| b.ptime_ms == t(10)).unwrap();
+            assert_eq!(at10.tags, range(2.0, 2.0), "{label}");
         }
     }
 }
