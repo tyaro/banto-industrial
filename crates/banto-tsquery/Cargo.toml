@@ -17,12 +17,17 @@ publish.workspace = true
 # a deliberate, documented duplication rather than a change to
 # `banto-tstore` itself, which is out of this crate's scope).
 banto-tstore = { path = "../banto-tstore" }
+# #1306 読み出し ①: 締めた日の生の値を 2 段目（Parquet）からも読む（`TsQuery::with_archive`）。
+# banto-tarchive は banto-tstore に依存しないので循環しない。
+banto-tarchive = { path = "../banto-tarchive" }
 thiserror = { workspace = true }
 # Only "sqlite" (this crate never touches Postgres/MySQL) + "runtime-tokio"
 # (async pool, matching banto-tstore's own choice) - no `macros`/`migrate`:
 # every query here is a runtime-built string (bin width, column list vary
 # per file/group), never a fixed compile-time-checkable one.
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
+# 2 段目の印の列挙・Parquet の読み（ハッシュの照合を含む同期の I/O）を `spawn_blocking` へ出す。
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 # Test data is generated through banto-tstore's own `TsWriter`/`ManualClock`

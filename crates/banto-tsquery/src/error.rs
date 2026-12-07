@@ -65,6 +65,17 @@ pub enum TsQueryError {
     /// through an identifier position.
     #[error("メタデータの識別子が不正です（ファイル破損の可能性）: {path}: {identifier}")]
     UnsafeIdentifier { path: PathBuf, identifier: String },
+
+    /// The second tier (#1306 読み出し ① - [`crate::TsQuery::with_archive`]) could
+    /// not be read: a marker folder could not be listed/opened, an artifact
+    /// could not be looked at, or an archived raw Parquet file did not match its
+    /// marker (size, SHA-256, metadata) or could not be decoded. Never a silent
+    /// gap - once the tstore file is gone the Parquet file is the only copy, so
+    /// a damaged one must surface. `path` is the folder or file concerned (the
+    /// message may repeat it; callers that do not expose reasons keep it
+    /// internal).
+    #[error("2 段目の置き場を読めません: {path}: {message}")]
+    Archive { path: PathBuf, message: String },
 }
 
 impl From<sqlx::Error> for TsQueryError {
