@@ -92,6 +92,10 @@ pub struct DecimatedRange {
     pub bin_ms: i64,
     pub from_ms: i64,
     pub to_ms: i64,
+    /// 2 段目（[`crate::TsQuery::with_archive`]）で、読めない元が範囲に掛かるが古い行を
+    /// 隠さなかった欠測（[`RawRange::gaps`] と同じ約束）。その時刻の区間は行が無いので
+    /// [`BinValue::Gap`] のまま。置き場を渡さない読みでは常に空。
+    pub gaps: Vec<RawGap>,
 }
 
 /// One tag's summary within [`crate::TsQuery::aggregate`]'s result.

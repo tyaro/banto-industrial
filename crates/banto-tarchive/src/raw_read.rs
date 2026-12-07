@@ -26,6 +26,10 @@
 //! - **タグを選ぶ読み**（[`read_raw_tags`]。banto-tsquery の期間の読み出し）: Parquet の射影で時刻と
 //!   選んだタグの列だけを読み、`values` を呼ぶ側の `tag_keys` の順に並べる（無いタグは `None`）。
 //!   予算は「行 × `tag_keys` の数」。
+//! - **1 行ずつ渡す読み**（[`visit_raw_tags`]。banto-tsquery のトレンドの間引き、読み出し ③a）:
+//!   [`read_raw_tags`] と同じ行を、行を持たずに呼ぶ側の関数へ 1 行ずつ渡す。予算は渡した値の数。
+//! - **見込みの読み**（[`peek_raw_group`]）: 行もハッシュも読まずに、メタデータのグループ（周期・列）
+//!   だけを返す。値を読む前に区間の幅を決めるためで、値の読みはハッシュを照合する。
 //! - **値**: ファイルの値の列は全部 `Float64`（NULL は欠測 = `None`）。型の名前は
 //!   [`RawColumn::data_type`] が持ち、ここでは変換しない。
 
@@ -153,6 +157,64 @@ pub fn read_raw_tags(
     )
 }
 
+/// [`read_raw_tags`] の、行を持たずに 1 行ずつ渡す版（banto-tsquery のトレンドの間引き、
+/// 設計書 §12 の読み出し ③a）。確かめ・区間・止める合図の約束は同じ。
+///
+/// 区間に入る行ごとに `on_row(ptime_ms, values)` を `ptime_ms` の昇順で呼ぶ（`values` は
+/// `tag_keys` の順、無いタグは `None`。呼び出しの間だけ有効な借り）。予算は**渡した**値の数
+/// （行 × `tag_keys` の数、0 個なら 1）で数え、超えたらその塊を渡す前にやめて
+/// [`RawVisit::OverBudget`]（行を持たないので、メモリではなく読む手間の上限）。
+#[allow(clippy::too_many_arguments)]
+pub fn visit_raw_tags(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    ranges: &[(i64, i64)],
+    tag_keys: &[String],
+    value_budget: usize,
+    should_stop: &dyn Fn() -> bool,
+    on_row: &mut dyn FnMut(i64, &[Option<f64>]),
+) -> Result<RawVisit, RawReadError> {
+    visit_rows(
+        dir,
+        source,
+        entry,
+        ranges,
+        Some(tag_keys),
+        value_budget,
+        should_stop,
+        on_row,
+    )
+}
+
+/// [`visit_raw_tags`] の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawVisit {
+    /// 区間に入る行を全部渡した（`group` はファイルの全部の列を持つ）。
+    Done { group: RawGroup },
+    /// 渡した値（行 × 列）が予算を超えたので、途中でやめた。
+    OverBudget,
+    /// 止める合図が立ったので、途中でやめた（誤りではない）。
+    Stopped,
+}
+
+/// 成果物のメタデータのグループ（周期・列）だけを、行もハッシュも読まずに返す
+/// （banto-tsquery の間引きが、読む前に区間の幅を周期で下げ止めるため。設計書 §12 の読み出し ③a）。
+///
+/// 確かめるのは種類・大きさ・メタデータ（形式の版・グループの鍵・元・列）まで。**ハッシュは
+/// 数えない**ので、返した値は「読む前の見込み」。値を読むときは [`visit_raw_tags`] 等が
+/// ハッシュを照合し、そこで返る `group` と見込みが違えば呼ぶ側が断ること。
+pub fn peek_raw_group(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+) -> Result<RawGroup, RawReadError> {
+    match open_checked(dir, source, entry, None)? {
+        Some((_, group)) => Ok(group),
+        None => unreachable!("ハッシュを数えないので止まらない"),
+    }
+}
+
 /// [`read_raw_rows`]（`tag_keys` が `None`: 全部の列をファイルの順で）と [`read_raw_tags`] の本体。
 fn read_rows(
     dir: &dyn ArchiveDir,
@@ -163,12 +225,43 @@ fn read_rows(
     value_budget: usize,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<RawRead, RawReadError> {
+    let mut rows = Vec::new();
+    let visit = visit_rows(
+        dir,
+        source,
+        entry,
+        ranges,
+        tag_keys,
+        value_budget,
+        should_stop,
+        &mut |ptime_ms, values| {
+            rows.push(RawRow {
+                ptime_ms,
+                values: values.to_vec(),
+            })
+        },
+    )?;
+    Ok(match visit {
+        RawVisit::Done { group } => RawRead::Rows { group, rows },
+        RawVisit::OverBudget => RawRead::OverBudget,
+        RawVisit::Stopped => RawRead::Stopped,
+    })
+}
+
+/// 開いて、項目・大きさ・（`should_stop` があれば）ハッシュ・メタデータ・列を確かめる。
+/// ハッシュを数えている間に止める合図が立てば `None`。
+#[allow(clippy::type_complexity)]
+fn open_checked(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    should_stop: Option<&dyn Fn() -> bool>,
+) -> Result<Option<(ParquetRecordBatchReaderBuilder<File>, RawGroup)>, RawReadError> {
     let path = dir.display_path().join(&entry.path);
     let io_error = |source| RawReadError::Io {
         path: path.clone(),
         source,
     };
-    check_ranges(ranges)?;
     if entry.kind != ArtifactKind::Raw {
         return Err(RawReadError::Mismatch {
             path,
@@ -176,29 +269,45 @@ fn read_rows(
         });
     }
 
-    // 大きさとハッシュ（同じ記述子を巻き戻して読む）。
     let mut file = dir
         .open_read(&entry.path)
         .map_err(io_error)?
         .ok_or_else(|| io_error(io::Error::from(io::ErrorKind::NotFound)))?;
-    let Some((size, hash)) = size_and_hash(&mut file, should_stop).map_err(io_error)? else {
-        return Ok(RawRead::Stopped);
-    };
-    if size != entry.size {
-        return Err(RawReadError::SizeMismatch {
-            path,
-            expected: entry.size,
-            actual: size,
-        });
+    match should_stop {
+        // 大きさとハッシュ（同じ記述子を巻き戻して読む）。
+        Some(should_stop) => {
+            let Some((size, hash)) = size_and_hash(&mut file, should_stop).map_err(io_error)?
+            else {
+                return Ok(None);
+            };
+            if size != entry.size {
+                return Err(RawReadError::SizeMismatch {
+                    path,
+                    expected: entry.size,
+                    actual: size,
+                });
+            }
+            if !hash.eq_ignore_ascii_case(&entry.hash) {
+                return Err(RawReadError::HashMismatch {
+                    path,
+                    expected: entry.hash.clone(),
+                    actual: hash,
+                });
+            }
+            file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        }
+        // 大きさだけ（見込みのためのメタデータの読み）。
+        None => {
+            let size = file.metadata().map_err(io_error)?.len();
+            if size != entry.size {
+                return Err(RawReadError::SizeMismatch {
+                    path,
+                    expected: entry.size,
+                    actual: size,
+                });
+            }
+        }
     }
-    if !hash.eq_ignore_ascii_case(&entry.hash) {
-        return Err(RawReadError::HashMismatch {
-            path,
-            expected: entry.hash.clone(),
-            actual: hash,
-        });
-    }
-    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
 
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(file).map_err(|source| RawReadError::Parquet {
@@ -288,6 +397,30 @@ fn read_rows(
         table_index: meta.group.table_index,
         columns: meta.columns.iter().map(|c| c.column.clone()).collect(),
     };
+    Ok(Some((builder, group)))
+}
+
+/// [`read_rows`] と [`visit_raw_tags`] の本体: 確かめてから、区間に入る行を `on_row` へ渡す。
+#[allow(clippy::too_many_arguments)]
+fn visit_rows(
+    dir: &dyn ArchiveDir,
+    source: &SourceRef,
+    entry: &ArtifactEntry,
+    ranges: &[(i64, i64)],
+    tag_keys: Option<&[String]>,
+    value_budget: usize,
+    should_stop: &dyn Fn() -> bool,
+    on_row: &mut dyn FnMut(i64, &[Option<f64>]),
+) -> Result<RawVisit, RawReadError> {
+    check_ranges(ranges)?;
+    let path = dir.display_path().join(&entry.path);
+    let schema_error = |reason: String| RawReadError::Schema {
+        path: path.clone(),
+        reason,
+    };
+    let Some((builder, group)) = open_checked(dir, source, entry, Some(should_stop))? else {
+        return Ok(RawVisit::Stopped);
+    };
     // 読む列（ファイルの列の添字の昇順。Parquet の射影は列をファイルの順で返す）と、返す
     // `values` の各位置がその何番目か。
     let (projected, slots): (Vec<usize>, Vec<Option<usize>>) = match tag_keys {
@@ -333,10 +466,7 @@ fn read_rows(
         .map(|(i, _)| i)
         .collect();
     if selected.is_empty() {
-        return Ok(RawRead::Rows {
-            group,
-            rows: Vec::new(),
-        });
+        return Ok(RawVisit::Done { group });
     }
     let builder = match tag_keys {
         None => builder,
@@ -356,11 +486,11 @@ fn read_rows(
             source,
         })?;
 
-    let mut rows = Vec::new();
     let mut values_used = 0usize;
+    let mut values: Vec<Option<f64>> = Vec::with_capacity(slots.len());
     for batch in reader {
         if should_stop() {
-            return Ok(RawRead::Stopped);
+            return Ok(RawVisit::Stopped);
         }
         let batch = batch.map_err(|source| RawReadError::Arrow {
             path: path.clone(),
@@ -378,24 +508,20 @@ fn read_rows(
             .collect();
         values_used = values_used.saturating_add(kept.len().saturating_mul(slots.len().max(1)));
         if values_used > value_budget {
-            return Ok(RawRead::OverBudget);
+            return Ok(RawVisit::OverBudget);
         }
         for i in kept {
-            rows.push(RawRow {
-                ptime_ms: times.value(i),
-                values: slots
-                    .iter()
-                    .map(|slot| {
-                        slot.and_then(|j| {
-                            let c = value_columns[j];
-                            (!c.is_null(i)).then(|| c.value(i))
-                        })
-                    })
-                    .collect(),
-            });
+            values.clear();
+            values.extend(slots.iter().map(|slot| {
+                slot.and_then(|j| {
+                    let c = value_columns[j];
+                    (!c.is_null(i)).then(|| c.value(i))
+                })
+            }));
+            on_row(times.value(i), &values);
         }
     }
-    Ok(RawRead::Rows { group, rows })
+    Ok(RawVisit::Done { group })
 }
 
 fn float_columns(batch: &RecordBatch, width: usize) -> Option<Vec<&Float64Array>> {
@@ -800,6 +926,123 @@ mod tests {
         fs::write(tmp.path().join(&entry.path), &bytes).unwrap();
         let err =
             read_raw_tags(&dir, &src(), &entry, &all, &two, usize::MAX, &|| false).unwrap_err();
+        assert!(matches!(err, RawReadError::HashMismatch { .. }), "{err}");
+    }
+
+    /// 1 行ずつ渡す読みは、選んだタグの読みと同じ行を同じ順で渡し、予算は渡した値で数える。
+    #[test]
+    fn visit_raw_tags_hands_the_same_rows_one_by_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all_rows = rows(BATCH_ROWS + 10);
+        let entry = write(tmp.path(), &all_rows);
+        let dir = PathDir::new(tmp.path());
+        let wanted: Vec<String> = vec!["tag-5".into(), "nope".into(), "tag-1".into()];
+        let ranges = [(1_002_000, 1_010_000), (1_020_000, i64::MAX)];
+        let read = read_raw_tags(&dir, &src(), &entry, &ranges, &wanted, usize::MAX, &|| {
+            false
+        })
+        .unwrap();
+        let (_, expected) = rows_of(read);
+        let mut got = Vec::new();
+        let visit = visit_raw_tags(
+            &dir,
+            &src(),
+            &entry,
+            &ranges,
+            &wanted,
+            usize::MAX,
+            &|| false,
+            &mut |ptime_ms, values| {
+                got.push(RawRow {
+                    ptime_ms,
+                    values: values.to_vec(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(visit, RawVisit::Done { group: group() });
+        assert_eq!(got, expected);
+
+        // 10 行 × 3 タグ = 30 値。
+        let few = rows(10);
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &few);
+        let dir = PathDir::new(tmp.path());
+        let all = [(i64::MIN, i64::MAX)];
+        let mut count = 0;
+        let over = visit_raw_tags(
+            &dir,
+            &src(),
+            &entry,
+            &all,
+            &wanted,
+            29,
+            &|| false,
+            &mut |_, _| count += 1,
+        )
+        .unwrap();
+        assert_eq!((over, count), (RawVisit::OverBudget, 0));
+        let exact = visit_raw_tags(
+            &dir,
+            &src(),
+            &entry,
+            &all,
+            &wanted,
+            30,
+            &|| false,
+            &mut |_, _| count += 1,
+        )
+        .unwrap();
+        assert_eq!((exact, count), (RawVisit::Done { group: group() }, 10));
+        let stopped = visit_raw_tags(
+            &dir,
+            &src(),
+            &entry,
+            &all,
+            &wanted,
+            30,
+            &|| true,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(stopped, RawVisit::Stopped);
+    }
+
+    /// 見込みの読みはハッシュを数えない（同じ大きさで壊れた中身でもメタデータは読める）が、
+    /// 大きさ・元・種類は確かめる。値の読みは同じ壊れをハッシュで断る。
+    #[test]
+    fn peek_raw_group_reads_the_metadata_without_the_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write(tmp.path(), &rows(10));
+        let dir = PathDir::new(tmp.path());
+        assert_eq!(peek_raw_group(&dir, &src(), &entry).unwrap(), group());
+
+        let mut bad = entry.clone();
+        bad.size += 1;
+        let err = peek_raw_group(&dir, &src(), &bad).unwrap_err();
+        assert!(matches!(err, RawReadError::SizeMismatch { .. }), "{err}");
+        let other = source("20261206-001.sqlite3", Some("0123456789abcdef"), 1_000);
+        let err = peek_raw_group(&dir, &other, &entry).unwrap_err();
+        assert!(matches!(err, RawReadError::Mismatch { .. }), "{err}");
+        let mut bad = entry.clone();
+        bad.kind = ArtifactKind::Agg1m;
+        let err = peek_raw_group(&dir, &src(), &bad).unwrap_err();
+        assert!(matches!(err, RawReadError::Mismatch { .. }), "{err}");
+
+        let mut bad = entry.clone();
+        bad.hash = "0".repeat(64);
+        assert_eq!(peek_raw_group(&dir, &src(), &bad).unwrap(), group());
+        let err = visit_raw_tags(
+            &dir,
+            &src(),
+            &bad,
+            &[(i64::MIN, i64::MAX)],
+            &[],
+            usize::MAX,
+            &|| false,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
         assert!(matches!(err, RawReadError::HashMismatch { .. }), "{err}");
     }
 }

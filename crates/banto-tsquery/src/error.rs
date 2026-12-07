@@ -36,6 +36,14 @@ pub enum TsQueryError {
     )]
     TooManyRows { count: usize, max: usize },
 
+    /// [`crate::TsQuery::read_decimated`] の 2 段目の経路（[`crate::TsQuery::with_archive`]）で、
+    /// 1 つの Parquet の読み、または時刻の重なる元の組の突き合わせが扱う値（行 × タグ）の数が
+    /// 上限 `max` を超えた（途中の結果は返さない）。期間かタグを減らすこと。
+    #[error(
+        "間引きの 1 回の読みで扱う値の数が上限 {max} を超えました。期間かタグを減らしてください"
+    )]
+    TooManyValues { max: usize },
+
     /// A data file matched by [`banto_tstore::list_data_files`] (i.e. its
     /// *name* is a well-formed `YYYYMMDD-NNN.sqlite3`) failed basic content
     /// validation when this crate queried its `tstore_groups`/

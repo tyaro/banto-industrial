@@ -14,10 +14,10 @@
 //! every method works from a data directory's self-described
 //! `tstore_meta`/`tstore_groups`/`tstore_columns` files alone.
 //!
-//! ## Second tier: closed days read from the archive too (#1306 読み出し ①)
+//! ## Second tier: closed days read from the archive too (#1306 読み出し ①・③a)
 //!
 //! Optionally ([`TsQuery::with_archive`] - without it nothing changes),
-//! [`TsQuery::read_range`] also reads the historian's second tier
+//! [`TsQuery::read_range`] and [`TsQuery::read_decimated`] also read the historian's second tier
 //! (`banto-tarchive`: closed days exported to Parquet under
 //! `<root>/archive/<YYYY>/<MM>`, docs/chronogazer/historian-archive-design.md
 //! §6). Per source (tstore file name + id) it reads the archive when that
@@ -25,8 +25,10 @@
 //! the tstore file otherwise, and nothing (a gap) when only an invalid marker
 //! remains - so a day reads the same before and after its tstore file is
 //! pruned. Where sources overlap in time, a `ptime`'s row comes whole from the
-//! source written later. See [`mod@archive_raw`]. The other query methods do
-//! not read the archive yet (later steps of #1306's read wiring).
+//! source written later. See [`mod@archive_raw`] and [`mod@archive_decimate`]
+//! (the same sources and routing, binned per source: SQL for tstore, Rust for
+//! Parquet). The other query methods do not read the archive yet (later steps
+//! of #1306's read wiring).
 //!
 //! ## Why a `min`/`max` envelope, not averaged decimation
 //!
@@ -51,6 +53,8 @@
 //! - [`archive_raw`][]: [`TsQuery::read_range`]'s second-tier path (only with
 //!   [`TsQuery::with_archive`]).
 //! - [`decimate`][]: [`TsQuery::read_decimated`].
+//! - [`archive_decimate`][]: [`TsQuery::read_decimated`]'s second-tier path
+//!   (only with [`TsQuery::with_archive`]).
 //! - [`aggregate`][]: [`TsQuery::aggregate`].
 //! - [`stats`][]: [`TsQuery::read_binned_stats`].
 //! - [`catalog`][]: [`TsQuery::catalog`].
@@ -58,6 +62,7 @@
 //! - [`error`][]: [`TsQueryError`].
 
 mod aggregate;
+mod archive_decimate;
 mod archive_raw;
 mod catalog;
 mod decimate;
@@ -117,8 +122,9 @@ impl TsQuery {
     /// 2 段目（締めた日の Parquet）も読む（#1306 読み出し ①）。`root` は置き場の根（ふつうは
     /// tstore と同じデータの置き場。ChronoGazer の `archive_root`）で、その下の
     /// `archive/<YYYY>/<MM>` の印と成果物を読む（フォルダは作らない）。今は
-    /// [`TsQuery::read_range`] だけが使い、元ごとに 2 段目 / tstore / 欠測を選び、時刻の重なる元は
-    /// 後から書かれた元の行を使う（[`mod@archive_raw`]）。呼ばなければ今と全く同じ。
+    /// [`TsQuery::read_range`] と [`TsQuery::read_decimated`]（読み出し ③a）が使い、元ごとに
+    /// 2 段目 / tstore / 欠測を選び、時刻の重なる元は後から書かれた元の行を使う
+    /// （[`mod@archive_raw`]・[`mod@archive_decimate`]）。呼ばなければ今と全く同じ。
     pub fn with_archive(mut self, root: Arc<dyn ArchiveDir>) -> Self {
         self.archive = Some(root);
         self
@@ -178,6 +184,13 @@ impl TsQuery {
     /// and the range is so wide that `ceil(width / target_bins)` does not fit
     /// `DecimatedRange::bin_ms` (`i64`), `bin_ms` is held at `i64::MAX` and
     /// the result has up to 3 bins (`i64::MIN..=i64::MAX` gives exactly 3).
+    ///
+    /// With [`Self::with_archive`], closed days are also read from the second
+    /// tier with the same bin width, grid and passthrough
+    /// ([`mod@archive_decimate`]); a source that cannot be read is
+    /// [`DecimatedRange::gaps`] (or [`TsQueryError::Archive`] when it would
+    /// hide an older value), and too many values in one Parquet read or one
+    /// merge of overlapping sources is [`TsQueryError::TooManyValues`].
     pub async fn read_decimated(
         &self,
         group_key: &str,
@@ -186,15 +199,32 @@ impl TsQuery {
         to_ms: i64,
         target_bins: usize,
     ) -> Result<DecimatedRange, TsQueryError> {
-        decimate::read_decimated(
-            &self.place,
-            group_key,
-            tag_keys,
-            from_ms,
-            to_ms,
-            target_bins,
-        )
-        .await
+        match &self.archive {
+            None => {
+                decimate::read_decimated(
+                    &self.place,
+                    group_key,
+                    tag_keys,
+                    from_ms,
+                    to_ms,
+                    target_bins,
+                )
+                .await
+            }
+            Some(root) => {
+                archive_decimate::read_decimated(
+                    &self.place,
+                    root,
+                    group_key,
+                    tag_keys,
+                    from_ms,
+                    to_ms,
+                    target_bins,
+                    archive_decimate::Budgets::default(),
+                )
+                .await
+            }
+        }
     }
 
     /// Per-tag `min`/`max`/`avg`/`count` over `[from_ms, to_ms]` (both

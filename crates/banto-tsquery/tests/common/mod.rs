@@ -9,6 +9,8 @@
 //! helper in any *one* binary is expected, not a real dead-code smell.
 #![allow(dead_code)]
 
+pub mod archive;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
