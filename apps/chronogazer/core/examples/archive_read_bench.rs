@@ -322,7 +322,9 @@ async fn close(dir: PathBuf) {
     let started = Instant::now();
     let report = close_pass(&place, &clock, &[], &rx).await;
     marker.closed = Some(Closed {
-        exported: report.exported.len() as u64,
+        // 書き出し済みの日は、この巡回で新しく書いた分と、前の巡回で書いて有効な印が
+        // ある分（`up_to_date`）の合計（締め直し・やり直しでも数が減らない）。
+        exported: (report.exported.len() + report.up_to_date) as u64,
         failed: report.failed.len() as u64,
     });
     std::fs::write(marker_path(&dir), serde_json::to_string(&marker).unwrap()).unwrap();
