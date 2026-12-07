@@ -4,7 +4,8 @@
 //! aggregate and its edge bucket from the raw values - the bins are the same
 //! as those of the same width from the raw values (SQLite before the export,
 //! SQLite still there, SQLite removed); the bin width is rounded up to the
-//! grid only with the archive; mixed units in one bin are refused; a damaged
+//! grid only with the archive; mixed units in one bin keep their values and
+//! give both unit spans (never refused); a damaged
 //! aggregate is an error.
 
 mod common;
@@ -232,12 +233,13 @@ async fn long_ranges_from_the_aggregates_match_the_raw_values() {
     assert_eq!(day1_only.bin_ms, 3 * HOUR_MS);
 }
 
-/// Day 1's t1 in MPa, day 2's in kPa: one bin over both days is no error but
-/// t1's value there is a gap (#1306 読み出し ③c-2a: never one min/max of two
-/// units), from SQLite, from the aggregates and from the raw values; a bin per
-/// day keeps both values and gives two unit spans.
+/// Day 1's t1 in MPa, day 2's in kPa: one bin over both days is no error and
+/// keeps t1's values as stored (#1306 読み出し ③c-2 owner re-review: a unit
+/// change is usually a relabel - no conversion, nothing dropped), its point in
+/// both units' spans, from SQLite, from the aggregates and from the raw values;
+/// a bin per day keeps both values and gives two unit spans.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mixed_units_in_one_bin_are_a_gap_and_split_the_unit_spans() {
+async fn mixed_units_in_one_bin_keep_the_values_and_give_both_unit_spans() {
     let dir = TempDir::new("archive-agg-decimate-units");
     let clock = clock_at(S);
     for (day, unit) in [(0, "MPa"), (1, "kPa")] {
@@ -282,13 +284,36 @@ async fn mixed_units_in_one_bin_are_a_gap_and_split_the_unit_spans() {
                     .await
                     .unwrap_or_else(|err| panic!("{label}: {err}"));
                 assert_eq!(range.bins.len(), 1, "{label}");
-                assert_eq!(range.bins[0].tags[1], BinValue::Gap, "{label}: t1");
+                // 両日の保存した値のまま（MPa の 0〜29 と kPa の 0〜29、換算しない）。
+                assert_eq!(
+                    range.bins[0].tags[1],
+                    BinValue::Range {
+                        min: 0.0,
+                        max: 29.0
+                    },
+                    "{label}: t1"
+                );
                 assert_eq!(
                     range.bins[0].tags[0],
                     BinValue::Range { min: 1.0, max: 1.0 },
                     "{label}: t2"
                 );
-                assert!(range.unit_spans[1].is_empty(), "{label}");
+                assert_eq!(
+                    range.unit_spans[1],
+                    vec![
+                        UnitSpan {
+                            from_ms: S,
+                            to_ms: S,
+                            unit: Some("MPa".to_string())
+                        },
+                        UnitSpan {
+                            from_ms: S,
+                            to_ms: S,
+                            unit: Some("kPa".to_string())
+                        },
+                    ],
+                    "{label}: 同じ区間に両方の単位"
+                );
                 assert_eq!(
                     range.unit_spans[0],
                     vec![UnitSpan {
@@ -345,7 +370,7 @@ async fn mixed_units_in_one_bin_are_a_gap_and_split_the_unit_spans() {
 
     check("tstore だけ").await;
 
-    // 置き場の無い読みも単位の区間を返し、1 つの区間の中の違う単位は値なし（断らない）。
+    // 置き場の無い読みも単位の区間を返し、1 つの区間の中の違う単位も値はそのまま（断らない）。
     let plain = TsQuery::new(dir.path());
     let one = plain
         .read_decimated("g1", &keys, S + 1_234, S + DAY_MS + HOUR_MS - 1, 1)
@@ -356,8 +381,24 @@ async fn mixed_units_in_one_bin_are_a_gap_and_split_the_unit_spans() {
         S + 1_234,
         "置き場の無い読みは切り下げない"
     );
-    assert_eq!(one.bins[0].tags[1], BinValue::Gap);
-    assert!(one.unit_spans[1].is_empty());
+    assert_eq!(
+        one.bins[0].tags[1],
+        BinValue::Range {
+            min: 0.0,
+            max: 29.0
+        }
+    );
+    let one_units: Vec<(i64, Option<String>)> = one.unit_spans[1]
+        .iter()
+        .map(|s| (s.from_ms, s.unit.clone()))
+        .collect();
+    assert_eq!(
+        one_units,
+        vec![
+            (S + 1_234, Some("MPa".to_string())),
+            (S + 1_234, Some("kPa".to_string()))
+        ]
+    );
     let split = plain
         .read_decimated("g1", &keys, S, S + 2 * DAY_MS - 1, 2)
         .await

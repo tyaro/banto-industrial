@@ -186,8 +186,9 @@ impl TsQuery {
     /// returned range is always the requested one, the aligned bins start at
     /// `from_ms` (without the archive) and the last one contains `to_ms`.
     /// [`DecimatedRange::unit_spans`] gives each tag's stored units by time on
-    /// either path; a bin where one tag has two units is a gap for that tag,
-    /// never an error (#1306 読み出し ③c-2a). The binned result has at
+    /// either path; a bin where one tag has two units keeps its envelope of
+    /// the stored values (no conversion, never an error) and its point falls
+    /// in both units' spans (#1306 読み出し ③c-2). The binned result has at
     /// most `target_bins` bins, with one exception: when `target_bins <= 2`
     /// and the range is so wide that `ceil(width / target_bins)` does not fit
     /// `DecimatedRange::bin_ms` (`i64`), `bin_ms` is held at `i64::MAX` and

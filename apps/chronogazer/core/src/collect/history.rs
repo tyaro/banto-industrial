@@ -116,10 +116,12 @@
 //!   `gaps` の範囲を欠測として示し、そこで線をつながない（範囲の中の点も、範囲をまたいで隣り合う
 //!   点も結ばない）。
 //! * **`unitSpans`**: 値のある点を出した元の**保存時の単位**の区間（`{fromMs, toMs, unit}`、点の
-//!   時刻で両端を含む、時刻の昇順）。単位が範囲の途中で変わっても断らない。1 つの区間（bin）の
-//!   中で同じタグの単位が違えば、`banto-tsquery` がその区間を欠測にする（違う単位の値を 1 つの
-//!   包絡にしない）。素通しを [`fit_to_bins`] で割り直すときも同じ（単位の違う点が同じ区間に
-//!   入れば `null`）。
+//!   時刻で両端を含む、時刻の昇順）。単位が範囲の途中で変わっても断らず、**値も落とさない**
+//!   （#1306 読み出し ③c-2 のオーナーの再レビュー 2026-12-07: 単位の変更はたいてい表示の付け
+//!   直しで、後から付けた今のタグの単位が正しい。値は保存したままで換算しない）。1 つの区間
+//!   （bin）の中で同じタグの単位が違っても、`banto-tsquery` は保存した値のまま包絡を作り、その
+//!   点は両方の単位の区間に入る（前の単位の区間の終わりと、次の単位の区間の始まりが同じ点）。
+//!   素通しを [`fit_to_bins`] で割り直すときも同じ。画面は今のタグの単位と違う区間を注記する。
 //!
 //! 2 段目の間引きは、区間の幅が 1 分・1 時間以上なら区間の格子の始まりを `fromMs` から集計の
 //! 格子へ**切り下げる**ので（任意の開始時刻でも 1 分・1 時間の集計を使うため）、最初の点の
@@ -287,7 +289,8 @@ pub struct HistorySeries {
     /// `null`、一部だけ欠測の区間の点は読めた元の値の包絡（欠測の時間を表さない。モジュールの冒頭）。
     pub gaps: Vec<HistoryGap>,
     /// 値のある点を出した元の**保存時の単位**の区間（時刻の昇順。`fromMs`・`toMs` は点の時刻
-    /// `tMs` で両端を含む）。単位が 1 つなら 1 つ、値の無い系列は空。
+    /// `tMs` で両端を含む）。単位が 1 つなら 1 つ、値の無い系列は空。1 つの区間に単位が
+    /// 混ざった点は値を落とさず、前の単位の区間の終わりと次の単位の区間の始まりの両方に入る。
     pub unit_spans: Vec<HistoryUnitSpan>,
 }
 
@@ -494,9 +497,9 @@ fn point_from_bin(t_ms: i64, value: BinValue) -> HistoryPoint {
     }
 }
 
-/// 点と、その値を出した元の単位（`banto-tsquery` の単位の区間の番号。値の無い点・単位の
-/// 判らない点は `None`）。
-type UnitPoint = (HistoryPoint, Option<usize>);
+/// 点と、その値を出した元の単位（`banto-tsquery` の単位の区間の番号、時刻の順。値の無い点・
+/// 単位の判らない点は空。1 つの区間に単位が混ざった点は 2 つ以上）。
+type UnitPoint = (HistoryPoint, Vec<usize>);
 
 /// 1 グループ分の間引き結果から、`column` 番目のタグの点列を取り出す（点ごとに単位の区間の
 /// 番号を添える）。
@@ -513,15 +516,22 @@ fn points_for_column(range: &DecimatedRange, column: usize) -> Vec<UnitPoint> {
         .map(|bin| {
             let value = bin.tags.get(column).copied().unwrap_or(BinValue::Gap);
             let point = point_from_bin(bin.ptime_ms, value);
-            // 区間は点の時刻の昇順で重ならないので、前から 1 度だけなめる。
+            // 区間は点の時刻の昇順で、単位の混ざった点で端が触れるだけなので、前から 1 度だけ
+            // なめる（混ざった点は前の区間の終わりと次の区間の始まりの両方に入る）。
             while spans.get(cursor).is_some_and(|s| s.to_ms < bin.ptime_ms) {
                 cursor += 1;
             }
-            let unit = spans
-                .get(cursor)
-                .filter(|s| s.from_ms <= bin.ptime_ms && point.min.is_some())
-                .map(|_| cursor);
-            (point, unit)
+            let mut units = Vec::new();
+            if point.min.is_some() {
+                let mut i = cursor;
+                while let Some(s) = spans.get(i).filter(|s| s.from_ms <= bin.ptime_ms) {
+                    if s.to_ms >= bin.ptime_ms {
+                        units.push(i);
+                    }
+                    i += 1;
+                }
+            }
+            (point, units)
         })
         .collect()
 }
@@ -534,7 +544,8 @@ fn points_for_column(range: &DecimatedRange, column: usize) -> Vec<UnitPoint> {
 /// `[from_ms, to_ms]` を幅 `ceil((to - from + 1) / bins)` の `bins` 個以下の
 /// 区間に割り直し、区間ごとに**最小の最小・最大の最大**へ畳む（値のある点が
 /// 無い区間は `null`。山を落とさない、の原則は保つ）。**単位の違う値の点が同じ区間に
-/// 入れば、その区間は `null`**（違う単位の値を 1 つの包絡にしない。#1306 読み出し ③c-2a）。
+/// 入っても値は落とさない**（保存した値のまま 1 つの包絡にし、点は両方の単位を持つ。単位の
+/// 変更はたいてい表示の付け直し、#1306 読み出し ③c-2 のオーナーの再レビュー 2026-12-07）。
 /// 点の時刻は区間に入った最初の点の時刻（サンプルの実際の時刻を残す）。戻り値の 2 つ目は
 /// 割り直したときの区間の幅（割り直さなければ `None`）。
 fn fit_to_bins(
@@ -549,62 +560,53 @@ fn fit_to_bins(
     let width = i128::from(to_ms) - i128::from(from_ms) + 1;
     let bins_i = bins as i128;
     let bucket = (width + bins_i - 1) / bins_i;
-    // 区間の番号、畳んだ点と単位、単位が混ざったか。
-    let mut out: Vec<(i128, UnitPoint, bool)> = Vec::with_capacity(bins);
-    for (point, unit) in points {
+    // 区間の番号と、畳んだ点と単位。
+    let mut out: Vec<(i128, UnitPoint)> = Vec::with_capacity(bins);
+    for (point, units) in points {
         // 範囲外の点は来ない（`banto-tsquery` は両端を含む範囲だけ返す）が、
         // 来ても端の区間に寄せて個数の約束を守る。
         let offset = (i128::from(point.t_ms) - i128::from(from_ms)).clamp(0, width - 1);
         let index = offset / bucket;
         match out.last_mut() {
-            Some((last, (merged, merged_unit), mixed)) if *last == index => {
+            Some((last, (merged, merged_units))) if *last == index => {
                 if let (Some(min), Some(max)) = (point.min, point.max) {
-                    if merged.min.is_some() && *merged_unit != unit {
-                        *mixed = true;
-                    }
-                    if merged.min.is_none() {
-                        *merged_unit = unit;
+                    for unit in units {
+                        if !merged_units.contains(&unit) {
+                            merged_units.push(unit);
+                        }
                     }
                     merged.min = Some(merged.min.map_or(min, |m| m.min(min)));
                     merged.max = Some(merged.max.map_or(max, |m| m.max(max)));
                 }
             }
-            _ => out.push((index, (point, unit), false)),
+            _ => out.push((index, (point, units))),
         }
     }
     let bucket_ms = i64::try_from(bucket).unwrap_or(i64::MAX);
-    let points = out
-        .into_iter()
-        .map(|(_, (mut point, unit), mixed)| {
-            if mixed {
-                point.min = None;
-                point.max = None;
-                (point, None)
-            } else {
-                (point, unit)
-            }
-        })
-        .collect();
+    let points = out.into_iter().map(|(_, point)| point).collect();
     (points, Some(bucket_ms))
 }
 
 /// 値のある点の単位から、系列の単位の区間を作る（`spans` は `banto-tsquery` の区間）。
 fn unit_spans_of(points: &[UnitPoint], spans: &[UnitSpan]) -> Vec<HistoryUnitSpan> {
     let mut out: Vec<HistoryUnitSpan> = Vec::new();
-    for (point, unit) in points {
-        let (Some(_), Some(index)) = (point.min, unit) else {
+    for (point, units) in points {
+        if point.min.is_none() {
             continue;
-        };
-        let Some(unit) = spans.get(*index).map(|s| &s.unit) else {
-            continue;
-        };
-        match out.last_mut() {
-            Some(last) if last.unit == *unit => last.to_ms = point.t_ms,
-            _ => out.push(HistoryUnitSpan {
-                from_ms: point.t_ms,
-                to_ms: point.t_ms,
-                unit: unit.clone(),
-            }),
+        }
+        // 単位の混ざった点は、時刻の順に両方の単位の区間に入る。
+        for index in units {
+            let Some(unit) = spans.get(*index).map(|s| &s.unit) else {
+                continue;
+            };
+            match out.last_mut() {
+                Some(last) if last.unit == *unit => last.to_ms = point.t_ms,
+                _ => out.push(HistoryUnitSpan {
+                    from_ms: point.t_ms,
+                    to_ms: point.t_ms,
+                    unit: unit.clone(),
+                }),
+            }
         }
     }
     out

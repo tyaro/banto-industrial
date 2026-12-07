@@ -86,14 +86,17 @@ pub(crate) fn units_of(tag_keys: &[String], columns: &[RawColumn]) -> Vec<Option
         .collect()
 }
 
-/// [`BinUnits`] の印: その区間・タグに違う単位の値が寄った。
-const MIXED: u32 = u32::MAX;
-
 /// 区間ごと・タグごとの、値を寄せた元の単位（間引きの単位の区間、#1306 読み出し ③c-2a。
 /// `archive_decimate` の範囲全体の確かめにも使う）。比べ方は [`UnitTally`] と同じ。
+///
+/// 1 つの区間に同じタグの違う単位の値が寄っても値は落とさない（#1306 読み出し ③c-2 の
+/// オーナーの再レビュー、2026-12-07: 単位の変更はたいてい表示の付け直しで、値はそのまま
+/// 出して注記する）。区間の単位は寄せた順にすべて覚え、単位の区間には両方を出す。
 pub(crate) struct BinUnits {
-    /// `[bin][tag]`: 0 = まだ値が無い、[`MIXED`] = 単位が混ざった、`k` = `names[k - 1]`。
+    /// `[bin][tag]`: 0 = まだ値が無い、`k` = 最初に寄せた単位 `names[k - 1]`。
     ids: Vec<Vec<u32>>,
+    /// 2 つ目以降の単位（寄せた順。混ざった区間・タグだけなので、ふつうは空）。
+    extra: std::collections::BTreeMap<(usize, usize), Vec<u32>>,
     names: Vec<Option<String>>,
 }
 
@@ -101,13 +104,14 @@ impl BinUnits {
     pub(crate) fn new(num_bins: usize, tag_count: usize) -> Self {
         Self {
             ids: vec![vec![0; tag_count]; num_bins],
+            extra: std::collections::BTreeMap::new(),
             names: Vec::new(),
         }
     }
 
-    /// 区間 `bin` のタグ `tag` に単位 `unit` の元が値を出した。先に寄せた値と単位が違えば、
-    /// その区間・タグを「混ざった」にして、2 つの単位（先・後）を返す（既に混ざっていれば
-    /// 何も返さない）。
+    /// 区間 `bin` のタグ `tag` に単位 `unit` の元が値を出した。その区間・タグにまだ無い単位で、
+    /// 先に寄せた値があれば、2 つの単位（最初・今度）を返す（範囲全体の確かめはこれで断る。
+    /// 間引きは断らず、両方の単位を覚える）。
     pub(crate) fn observe(
         &mut self,
         bin: usize,
@@ -122,51 +126,49 @@ impl BinUnits {
                 self.names.len() as u32
             }
         };
-        let have = &mut self.ids[bin][tag];
-        match *have {
-            0 => {
-                *have = id;
-                None
-            }
-            MIXED => None,
-            h if h == id => None,
-            h => {
-                *have = MIXED;
-                Some([self.names[h as usize - 1].clone(), unit])
-            }
+        let first = self.ids[bin][tag];
+        if first == 0 {
+            self.ids[bin][tag] = id;
+            return None;
         }
+        if first == id {
+            return None;
+        }
+        let extra = self.extra.entry((bin, tag)).or_default();
+        if extra.contains(&id) {
+            return None;
+        }
+        extra.push(id);
+        Some([self.names[first as usize - 1].clone(), unit])
     }
 
-    /// 区間 `bin` のタグごとの単位（値が無い・混ざったタグは `None`）。
+    /// 区間 `bin` のタグごとの最初に寄せた単位（値が無いタグは `None`。範囲全体の確かめで
+    /// 使い、そこでは混ざれば先に断っている）。
     pub(crate) fn units_of_bin(&self, bin: usize) -> Vec<Option<String>> {
         self.ids[bin]
             .iter()
             .map(|&id| match id {
-                0 | MIXED => None,
+                0 => None,
                 id => self.names[id as usize - 1].clone(),
             })
             .collect()
     }
 
-    /// 単位の混ざった区間・タグを値なしにし（`acc` を `None` に）、残った値の点の時刻
-    /// （`starts`、`acc` と同じ並び）からタグごとの単位の区間を作る。
-    pub(crate) fn finish(
-        self,
-        starts: &[i64],
-        acc: &mut [Vec<SumAccumulator>],
-    ) -> Vec<Vec<UnitSpan>> {
+    /// 値の点の時刻（`starts`、`acc` と同じ並び）からタグごとの単位の区間を作る。単位の
+    /// 混ざった区間の点は、寄せた順に各単位の区間に入る（値は落とさない）。
+    pub(crate) fn finish(self, starts: &[i64], acc: &[Vec<SumAccumulator>]) -> Vec<Vec<UnitSpan>> {
         let tag_count = self.ids.first().map_or(0, Vec::len);
         let mut spans = SpanBuilder::new(tag_count);
-        for (bin, (&t_ms, slots)) in starts.iter().zip(acc.iter_mut()).enumerate() {
-            for (tag, slot) in slots.iter_mut().enumerate() {
-                match self.ids[bin][tag] {
-                    MIXED => *slot = None,
-                    // 値はあるのに単位を数えていない区間は無いはず（寄せるたびに数える）。
-                    0 => {}
-                    id if slot.is_some() => {
-                        spans.push(tag, t_ms, &self.names[id as usize - 1]);
-                    }
-                    _ => {}
+        for (bin, (&t_ms, slots)) in starts.iter().zip(acc.iter()).enumerate() {
+            for (tag, slot) in slots.iter().enumerate() {
+                let first = self.ids[bin][tag];
+                // 値はあるのに単位を数えていない区間は無いはず（寄せるたびに数える）。
+                if first == 0 || slot.is_none() {
+                    continue;
+                }
+                spans.push(tag, t_ms, &self.names[first as usize - 1]);
+                for &id in self.extra.get(&(bin, tag)).into_iter().flatten() {
+                    spans.push(tag, t_ms, &self.names[id as usize - 1]);
                 }
             }
         }
@@ -209,33 +211,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bin_units_blank_a_mixed_bin_and_split_the_spans() {
+    fn bin_units_keep_a_mixed_bin_and_give_both_units_a_span() {
         let mut units = BinUnits::new(4, 1);
         let mpa = Some("MPa".to_string());
         let kpa = Some("kPa".to_string());
         assert!(units.observe(0, 0, Some(&mpa)).is_none());
         assert!(units.observe(1, 0, Some(&mpa)).is_none());
         assert!(units.observe(1, 0, Some(&kpa)).is_some());
-        assert!(units.observe(1, 0, Some(&kpa)).is_none(), "既に混ざった");
+        assert!(units.observe(1, 0, Some(&kpa)).is_none(), "既に覚えた");
+        assert!(units.observe(1, 0, Some(&mpa)).is_none(), "最初の単位");
         assert!(units.observe(3, 0, Some(&kpa)).is_none());
-        let mut acc: Vec<Vec<SumAccumulator>> = vec![
+        let acc: Vec<Vec<SumAccumulator>> = vec![
             vec![Some((1.0, 1.0, 1, Default::default()))],
             vec![Some((1.0, 2.0, 2, Default::default()))],
             vec![None],
             vec![Some((3.0, 3.0, 1, Default::default()))],
         ];
-        let spans = units.finish(&[0, 10, 20, 30], &mut acc);
-        assert!(acc[1][0].is_none(), "混ざった区間は値なし");
+        let spans = units.finish(&[0, 10, 20, 30], &acc);
         assert_eq!(
             spans,
             vec![vec![
                 UnitSpan {
                     from_ms: 0,
-                    to_ms: 0,
+                    to_ms: 10,
                     unit: mpa
                 },
                 UnitSpan {
-                    from_ms: 30,
+                    from_ms: 10,
                     to_ms: 30,
                     unit: kpa
                 },

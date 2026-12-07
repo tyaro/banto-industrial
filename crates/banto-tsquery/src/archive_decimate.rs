@@ -123,11 +123,11 @@
 //! 確かめて合わせる（`Grid::merge`）。重なる元を突き合わせた行は、その行を出した元の単位で
 //! 確かめる。素通しの区間は生の行 1 つなので比べるものが無い。
 //!
-//! 間引き（[`Fold::Envelope`]）は区間の中だけで比べ、**断らない**（#1306 読み出し ③c-2a、
-//! 2026-12-07 オーナー決定）: 1 つの区間の中で同じタグの単位が違えば、そのタグのその区間を
-//! 値なし（[`BinValue::Gap`]）にする（違う単位の値を 1 つの min/max にしない。画面ではそこで
-//! 線が切れる）。区間ごとの単位から、タグごとの単位の区間（[`DecimatedRange::unit_spans`]、点の
-//! 時刻で両端を含む）を返す。素通しは行を出した元の単位から作る。統計（[`Fold::MinMax`]・
+//! 間引き（[`Fold::Envelope`]）は区間の中だけで覚え、**断らず、値も落とさない**（#1306 読み出し
+//! ③c-2a、2026-12-07 オーナー決定。③c-2 の再レビューで「単位の変更はたいてい表示の付け直し」
+//! として、混ざった区間も保存した値のまま 1 つの min/max にする〔換算しない〕）。区間ごとの単位
+//! から、タグごとの単位の区間（[`DecimatedRange::unit_spans`]、点の時刻で両端を含む。単位の
+//! 混ざった区間の点は両方の単位の区間に入る）を返す。素通しは行を出した元の単位から作る。統計（[`Fold::MinMax`]・
 //! [`Fold::Sums`]）は同じ比べ方を範囲全体で行い（区間が違っても 2 つの単位は
 //! [`TsQueryError::MixedUnit`]）、列ごとの単位を返す（`crate::units`、#1306 読み出し ③b-3 の
 //! オーナーのレビュー。変えない）。
@@ -761,11 +761,11 @@ impl<'a> Query<'a> {
 
         let bin_ms = fit_width(from_ms, to_ms, bin_ms, target_bins);
         let starts = bin_starts(from_ms, to_ms, bin_ms)?;
-        let (mut acc, _, units) = self
+        let (acc, _, units) = self
             .bin_pieces(pieces, bin_ms, starts.len(), Fold::Envelope)
             .await?;
-        // 単位の混ざった区間・タグは値なし（`DecimatedRange::unit_spans`）。
-        let unit_spans = units.finish(&starts, &mut acc);
+        // 単位の混ざった区間・タグも値はそのまま（`DecimatedRange::unit_spans`）。
+        let unit_spans = units.finish(&starts, &acc);
         Ok(result(envelope_bins(starts, acc), bin_ms, unit_spans))
     }
 
@@ -1366,8 +1366,8 @@ impl Grid {
 
     /// 区間 `bin` のタグ `tag` に単位 `unit` の値を寄せる前の確かめ（先に寄せた値と同じ単位か）。
     /// 範囲全体で確かめるなら、区間によらず先に寄せた値と比べ、違えば
-    /// [`TsQueryError::MixedUnit`]。間引き（区間ごと）は断らず、その区間・タグを「混ざった」に
-    /// する（値は最後に `None`。#1306 読み出し ③c-2a）。比べ方は `crate::units` と同じ。
+    /// [`TsQueryError::MixedUnit`]。間引き（区間ごと）は断らず、その区間・タグの単位を両方
+    /// 覚える（値はそのまま。#1306 読み出し ③c-2）。比べ方は `crate::units` と同じ。
     fn check_unit(
         &mut self,
         bin: usize,

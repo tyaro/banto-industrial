@@ -279,7 +279,7 @@ fn points_beyond_bins_are_folded_into_envelopes() {
                 min: v,
                 max: v,
             },
-            v.map(|_| 0),
+            v.map_or_else(Vec::new, |_| vec![0]),
         )
     };
     let few = vec![p(0, Some(1.0)), p(5, None)];
@@ -304,21 +304,63 @@ fn points_beyond_bins_are_folded_into_envelopes() {
                     min: Some(-1.0),
                     max: Some(3.0)
                 },
-                Some(0)
+                vec![0]
             ),
             p(5, None),
         ]
     );
 
-    // 単位の違う値の点が同じ区間に入れば、その区間は null（#1306 読み出し ③c-2a）。
+    // 単位の違う値の点が同じ区間に入っても値は落とさず、点は両方の単位を持つ（#1306 読み出し
+    // ③c-2 のオーナーの再レビュー: 単位の変更はたいてい表示の付け直し）。
     let mixed = vec![
         p(0, Some(1.0)),
-        (p(1, Some(2.0)).0, Some(1)),
-        p(5, Some(3.0)),
+        (p(1, Some(2.0)).0, vec![1]),
+        (p(5, Some(3.0)).0, vec![1]),
         p(9, None),
     ];
     let (folded, _) = fit_to_bins(mixed, 0, 9, 2);
-    assert_eq!(folded, vec![(p(0, None).0, None), p(5, Some(3.0))]);
+    assert_eq!(
+        folded,
+        vec![
+            (
+                HistoryPoint {
+                    t_ms: 0,
+                    min: Some(1.0),
+                    max: Some(2.0)
+                },
+                vec![0, 1]
+            ),
+            (p(5, Some(3.0)).0, vec![1]),
+        ]
+    );
+    let spans = [
+        banto_tsquery::UnitSpan {
+            from_ms: 0,
+            to_ms: 0,
+            unit: Some("MPa".to_string()),
+        },
+        banto_tsquery::UnitSpan {
+            from_ms: 1,
+            to_ms: 5,
+            unit: Some("kPa".to_string()),
+        },
+    ];
+    assert_eq!(
+        unit_spans_of(&folded, &spans),
+        vec![
+            HistoryUnitSpan {
+                from_ms: 0,
+                to_ms: 0,
+                unit: Some("MPa".to_string()),
+            },
+            HistoryUnitSpan {
+                from_ms: 0,
+                to_ms: 5,
+                unit: Some("kPa".to_string()),
+            },
+        ],
+        "同じ点が両方の単位の区間に入る"
+    );
 }
 
 #[test]
@@ -1136,6 +1178,8 @@ async fn a_closed_day_reads_the_same_points_from_the_second_tier_with_unit_spans
         let asks = [
             (BASE_MS, BASE_MS + 9_999, 10),
             (BASE_MS + 1_234, day2 + 9_999, 1000),
+            // 2 日を 1 区間に: 単位が混ざっても値を落とさず、両方の単位の区間が同じ点に出る。
+            (BASE_MS, day2 + 9_999, 1),
         ];
         let mut before = Vec::new();
         for (from_ms, to_ms, bins) in asks {
@@ -1178,6 +1222,30 @@ async fn a_closed_day_reads_the_same_points_from_the_second_tier_with_unit_spans
         let b1 = &long.series[1];
         assert_eq!(b1.unit_spans.len(), 1, "{label}");
         assert_eq!(b1.unit_spans[0].unit, None, "{label}");
+
+        let one = &before[2].series[0];
+        assert_eq!(one.points.len(), 1, "{label}");
+        assert!(
+            one.points[0].min.is_some(),
+            "{label}: 単位が混ざっても値は残る"
+        );
+        let t = one.points[0].t_ms;
+        assert_eq!(
+            one.unit_spans,
+            vec![
+                HistoryUnitSpan {
+                    from_ms: t,
+                    to_ms: t,
+                    unit: Some("MPa".to_string()),
+                },
+                HistoryUnitSpan {
+                    from_ms: t,
+                    to_ms: t,
+                    unit: Some("kPa".to_string()),
+                },
+            ],
+            "{label}: 同じ区間に両方の単位"
+        );
 
         a.delete_sqlite();
         for ((from_ms, to_ms, bins), before) in asks.into_iter().zip(&before) {

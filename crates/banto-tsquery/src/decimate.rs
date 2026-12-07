@@ -68,10 +68,12 @@
 //!
 //! Each file's `GROUP BY` result is checked per bin and tag against that
 //! file's stored unit (`FilePlan::units`, [`crate::units::BinUnits`]): a bin
-//! where one tag got values of two units becomes [`crate::types::BinValue::Gap`]
-//! for that tag (never one envelope of two units, never an error), and
-//! [`DecimatedRange::unit_spans`] gives each tag's units by point time (the
-//! passthrough from each row's file).
+//! where one tag got values of two units keeps its envelope of the values as
+//! stored (no conversion, never an error, never dropped - a unit change is
+//! usually a relabel, #1306 読み出し ③c-2 owner re-review 2026-12-07), and
+//! [`DecimatedRange::unit_spans`] gives each tag's units by point time, such a
+//! bin's point falling in both units' spans (the passthrough from each row's
+//! file).
 //!
 //! ## Second tier (#1306 読み出し ③a・③b-1)
 //!
@@ -476,8 +478,8 @@ async fn fetch_binned(
     to_ms: i64,
     bin_ms: i64,
 ) -> Result<(Vec<Bin>, Vec<Vec<UnitSpan>>), TsQueryError> {
-    // 間引きは範囲全体の単位では断らない。1 つの区間の中で同じタグの単位が違えば、そのタグの
-    // その区間を値なしにし、単位の区間を返す（#1306 読み出し ③c-2a、`DecimatedRange::unit_spans`）。
+    // 間引きは単位では断らず、値も落とさない。1 つの区間の中で同じタグの単位が違っても、その
+    // まま包絡にし、両方の単位の区間を返す（#1306 読み出し ③c-2、`DecimatedRange::unit_spans`）。
     let starts = bin_starts(from_ms, to_ms, bin_ms)?;
     let num_bins = starts.len();
     let mut acc: Vec<Vec<SumAccumulator>> = vec![vec![None; tag_keys.len()]; num_bins];
@@ -495,7 +497,7 @@ async fn fetch_binned(
         )
         .await?;
     }
-    let spans = units.finish(&starts, &mut acc);
+    let spans = units.finish(&starts, &acc);
     Ok((envelope_bins(starts, acc), spans))
 }
 
