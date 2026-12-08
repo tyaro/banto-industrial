@@ -2,8 +2,8 @@
 //! §3・§9 の段 1。2026-12-08 オーナー決定）。
 //!
 //! 置き場は ChronoGazer の DB（`migrations-sqlite/0112_report_definitions.sql`）の
-//! 帳票・ページ・項目の 3 つの表。ここは**定義の保存・検証だけ**で、計算・画面・xlsx は
-//! 後の段（§9 の段 2 以降）。収集には影響しない。
+//! 帳票・ページ・項目の 3 つの表。ここは**定義の保存・検証だけ**で、日報の計算は
+//! [`compute`]（段 2b-2）、画面・xlsx は後の段（§9 の段 2c 以降）。収集には影響しない。
 //!
 //! - **検証はこのモジュールの [`validate_report`] 1 か所**（REST・Tauri 共通。MCP には
 //!   足さない - 設計書 §10 の 13）。誤りはすべて `field_errors` に並べ、`field` は
@@ -42,6 +42,8 @@
 //! ## 点の指し方
 //!
 //! `report_items.tag_id` はタグ ID（`tags.id`）。FK は張らない（0112 の注記）。
+
+pub mod compute;
 
 use banto_core::{BantoError, FieldError};
 use serde::{Deserialize, Serialize};

@@ -1,0 +1,817 @@
+//! 帳票の計算（#1232 段 2b-2、docs/chronogazer/report-design.md §5・§6）。段 1a の定義
+//! （[`super::Report`]）と 1 日（ローカルの日付）から、日報のページごとの表を作る。
+//! REST・Tauri・画面は次の段（段 2c）で、ここは計算だけ。メモリの上だけで、保存しない（R1）。
+//!
+//! ## 1 日の区切りと行（§5.1・§5.2）
+//!
+//! - 日は、その日のローカルの 0 時と翌日のローカルの 0 時を**個別に** UTC へ変換した
+//!   `[頭, 次の頭)`（[`day_bounds`]）。行はその頭から UTC の 1 時間ごと。夏時間の日は 23・25 行に
+//!   なる（行の見出しのローカルの時〔[`ReportRowHead::local_hour`]〕は 25 時間の日に同じ時が 2 回
+//!   出る）。ローカル時刻と UTC の対応は [`LocalZone`] から引く（本番は OS の
+//!   [`SystemZone`]、試験は差し替える）。ローカルの 0 時が無い日（夏時間の切り替えが 0 時）は
+//!   切り替え前のずれで変換する（後ろへずらす）。2 回ある日は先の方。
+//! - 両端が UTC の正時にそろわない（UTC からのずれが正時でない地域）日は、初版の対象外として
+//!   検証の誤り（`date`）で断る（§5.1、未決 §10 の 5。`read_rows` も断る）。
+//!
+//! ## 読み（§6.1・§6.3、オーナーの助言 2026-12-08）
+//!
+//! - 行の値は `banto_tsquery::TsQuery::read_rows`（段 2a）から。前の値のさかのぼりは
+//!   [`PREV_LOOKBACK_MS`]（31 日、オーナー決定）。積算の見方は
+//!   [`crate::tag_integration::effective_for`] で今の記録計の設定を当て、積算の項目があるタグに
+//!   だけ渡す（無ければ `Integration::None`。リングカウンタのさかのぼりを要らないタグで
+//!   しないため）。
+//! - **グループの候補はタグごと**: `banto_tags::memberships_of`（一度でも属した収集グループ、
+//!   時刻で絞らない）と今の `collection_group_id` を合わせた集合をタグごとに作り、**集合が同じ
+//!   タグだけを 1 回の `read_rows` にまとめる**（集合が違えば別々に呼ぶ）。`read_rows` の読めない
+//!   元（`TagRows::unreadable`）は呼び出しで求めた全部のグループの分をどのタグにも付けるので、
+//!   全項目の候補を一律に合わせると、別の項目だけが使うグループの読めない元がほかのタグにまで
+//!   広がるため（[`read_tag_rows`]）。
+//! - 候補が空のタグ（今の所属も履歴も無い）は読まず、全部の行を記録なしにする。
+//!
+//! ## 値（§3.2・§4.1）
+//!
+//! - `average`: 行の `mean`（`Σsum / Σcount`）。
+//! - `integral`: 率は `integral`、リングカウンタは `counter_delta`（行の境の増分は後ろの行に
+//!   1 度だけ。`read_rows` の規則）。保存した後に積算の設定が `none` へ変わった（`effective_for`
+//!   が `None`）項目は、全部の行を [`CellState::NotApplicable`] の空欄にして注記する。
+//! - `on_time`: 行の `on_ms`（`Σ ones × period_ms`、ms）。画面が hh:mm で出す。
+//! - 値は丸めない（丸めは表に出すとき。§3.3）。有限でない値は記録なしと同じく空欄。
+//!
+//! ## 欠測（§5.5・§6.4）
+//!
+//! - **読めない**: `read_rows` の `TsQueryError::Archive`、または `TagRows::unreadable` が 1 つでも
+//!   あれば（件数 0 の行しか無くても）、帳票全体を [`ReportComputeError::Unreadable`]（REST は 422、
+//!   [`REPORT_UNREADABLE_MESSAGE`]）にする。一部だけ出して取り違えさせない。
+//! - **記録なし**: 行に値が無い（件数 0、または集計の種類に当てられる行が無い）→
+//!   [`CellState::NoRecord`] の空欄。前の値で埋めない。
+//! - **一部欠け**: 有効な時間 `Σ count × period_ms` が行の長さより短い → [`CellState::Partial`]。
+//!   値は出して注記（記録の割合は切り捨ての %）。境目（未決 §10 の 3）は決まるまで安全側の
+//!   「少しでも短ければ」（[`PARTIAL_BELOW_RATIO`] = 1.0）にし、[`ReportCell::valid_ms`] を返す
+//!   （画面で境目を変えられる）。
+//! - **まだ**（途中経過）: 頭が `now_ms` 以後の行は [`CellState::Pending`]。欠測ではない
+//!   （末尾の行の印にも数えない）。今の時の行は普通に判定する（たいてい一部欠け）。
+//!
+//! ## 末尾の行（§5.4、オーナー決定 2026-12-08: 行の値から）
+//!
+//! 値のある行（`Ok`・`Partial`）の最大・最小・単純な平均・和。印の付いた欄だけ出す（ほかは
+//! `None`）。値のある行が無ければ値は `None`（空欄）。記録なし・一部欠け・当てられない行が
+//! 1 つでもあれば [`TailCell::incomplete`]（§5.4 の「欠測の行が 1 つでもあれば印」を、一部欠けも
+//! 含めて安全側に読む）。
+//!
+//! ## 単位（§6.5）
+//!
+//! 値は換算しない。見出しの単位は項目の単位（平均で省いたらタグの今の単位）。`TagRows::unit_spans`
+//! の保存時の単位がタグの今の単位と違う期間があれば、項目ごとに注記する（積算・1 だった時間も）。
+//!
+//! ## 型が後から変わったタグ
+//!
+//! 行ごとに書いた時の型で当てるのは `roll_up`（積算は数値の行、1 だった時間は bool の行）。
+//! 平均（`mean`）は型で分けない（数値から bool へ変えたタグの平均は bool の行も含む。今の
+//! 検証が型の変更を断るのは積算の設定のあるタグだけ）。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use banto_core::BantoError;
+use banto_tsquery::{Integration, RowRange, RowTag, TagRows, TsQuery, TsQueryError};
+use banto_tstore::LocalDate;
+use serde::Serialize;
+use sqlx::{SqliteConnection, SqlitePool};
+
+use super::{
+    field_error, storage, ReportItem, ReportService, AGG_AVERAGE, AGG_INTEGRAL, AGG_ON_TIME,
+    KIND_DAILY,
+};
+use crate::tag_integration::{
+    effective_for, row_on as integration_on, EffectiveIntegration, TagIntegration, RATE_PER_HOUR,
+    RATE_PER_MINUTE, RATE_PER_SECOND,
+};
+
+/// 1 時間（ms）。
+pub const HOUR_MS: i64 = 3_600_000;
+/// 24 時間（ms）。
+pub const DAY_MS: i64 = 86_400_000;
+/// リングカウンタの前の値をさかのぼる上限（期間の始めから 31 日。オーナー決定 2026-12-08、
+/// 設計書 §6.2）。
+pub const PREV_LOOKBACK_MS: i64 = 31 * DAY_MS;
+/// 有効な時間 ÷ 行の長さがこれより小さい行を一部欠けにする（未決 §10 の 3。決まるまで安全側）。
+pub const PARTIAL_BELOW_RATIO: f64 = 1.0;
+
+/// 2 段目の元が読めないときの文言（`date`。今の日報の文言にそろえる）。
+pub const REPORT_UNREADABLE_MESSAGE: &str = "この日の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため帳票を作れません。日付を変えるか、管理者に確認してください";
+/// UTC からのずれが正時でない日の文言（§5.1 の初版の対象外）。
+pub const NON_HOUR_OFFSET_MESSAGE: &str =
+    "UTC からのずれが正時でない地域の帳票は、まだ作れません（1 時間の集計から行を作れないため）";
+
+// --- ローカル時刻 -------------------------------------------------------------
+
+/// UTC の時刻から、その時のローカル時刻のずれ（ms。JST = `+9 h`）を引く口。夏時間の日の
+/// 区切りを試験で確かめられるよう差し替えられる形にする。
+pub trait LocalZone: Send + Sync {
+    fn offset_at_ms(&self, utc_ms: i64) -> i64;
+}
+
+/// 本番: OS のタイムゾーン（`time::UtcOffset::local_offset_at`。サービス版も OS の設定、
+/// §5.1）。引けなければ今のずれ、それも引けなければ UTC（`banto_tstore::SystemClock` と同じ
+/// 割り切り。このプロダクトは Windows で、Windows では引ける）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemZone;
+
+impl LocalZone for SystemZone {
+    fn offset_at_ms(&self, utc_ms: i64) -> i64 {
+        let at = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(utc_ms) * 1_000_000);
+        let offset = at
+            .ok()
+            .and_then(|at| time::UtcOffset::local_offset_at(at).ok())
+            .or_else(|| time::UtcOffset::current_local_offset().ok());
+        offset.map_or(0, |o| i64::from(o.whole_seconds()) * 1000)
+    }
+}
+
+/// いつも同じずれ（試験・夏時間の無い地域）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedZone(pub i64);
+
+impl LocalZone for FixedZone {
+    fn offset_at_ms(&self, _utc_ms: i64) -> i64 {
+        self.0
+    }
+}
+
+/// ローカル時刻（1970-01-01 0 時からのローカルの ms）を UTC へ変換する。前後 1 日のずれを候補に
+/// し、そのずれで変換した時刻のずれが同じものの最も早い時刻（2 回ある時刻は先の方）。どれも
+/// 合わない（夏時間で飛んだ時刻）ときは、候補の小さい方のずれ（切り替え前）で変換する。
+pub fn local_to_utc_ms(zone: &dyn LocalZone, local_ms: i64) -> i64 {
+    let candidates = [
+        zone.offset_at_ms(local_ms - DAY_MS),
+        zone.offset_at_ms(local_ms),
+        zone.offset_at_ms(local_ms + DAY_MS),
+    ];
+    candidates
+        .iter()
+        .map(|o| local_ms - o)
+        .filter(|&t| local_ms - zone.offset_at_ms(t) == t)
+        .min()
+        .unwrap_or_else(|| local_ms - candidates.iter().copied().min().unwrap_or(0))
+}
+
+/// その日のローカルの 0 時と翌日のローカルの 0 時を、個別に UTC へ変換した `[頭, 次の頭)`。
+pub fn day_bounds(zone: &dyn LocalZone, date: LocalDate) -> (i64, i64) {
+    let local = date.to_days_since_epoch() * DAY_MS;
+    (
+        local_to_utc_ms(zone, local),
+        local_to_utc_ms(zone, local + DAY_MS),
+    )
+}
+
+// --- 結果の形 -----------------------------------------------------------------
+
+/// 日報の表（ページごと）。
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyReportTable {
+    pub report_id: i64,
+    pub name: String,
+    /// 表題（定義の表題、無ければ名前）。
+    pub title: String,
+    pub stamp_labels: Vec<String>,
+    /// 計算に使った定義の版。
+    pub revision: i64,
+    /// ローカルの日付（`YYYY-MM-DD`）。
+    pub date: String,
+    /// 日の `[fromMs, toMs)`（UTC の epoch ms）。
+    pub from_ms: i64,
+    pub to_ms: i64,
+    /// 日の頭の UTC からのずれ（ms。完成版に記録する値、§5.1）。
+    pub utc_offset_ms: i64,
+    /// 行（時刻の昇順。23・24・25 行）。
+    pub rows: Vec<ReportRowHead>,
+    pub pages: Vec<ComputedPage>,
+    /// 注記の節（ページ・項目の順）。
+    pub notes: Vec<ReportNote>,
+}
+
+/// 1 つの行の区間と見出し。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportRowHead {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// 行の頭のローカルの時（0〜23。25 時間の日は同じ時が 2 回）。
+    pub local_hour: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputedPage {
+    pub heading: Option<String>,
+    pub items: Vec<ComputedItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputedItem {
+    pub tag_id: i64,
+    /// 項目名（定義の見出し、無ければタグの名前）。
+    pub heading: String,
+    /// `average` | `integral` | `on_time`。
+    pub aggregation: String,
+    /// 見出しの単位（項目の単位。平均で省いたらタグの今の単位）。
+    pub unit: Option<String>,
+    /// 表示の桁（項目の桁、無ければタグの `decimals`）。`on_time` は hh:mm なので `null`。
+    pub decimals: Option<i64>,
+    /// 行ごと（[`DailyReportTable::rows`] と同じ長さ・順）。
+    pub cells: Vec<ReportCell>,
+    pub tail: ReportTail,
+}
+
+/// 1 つの行の値。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportCell {
+    /// 丸める前の値（`on_time` は ms）。空欄は `null`。
+    pub value: Option<f64>,
+    pub state: CellState,
+    /// 有効な時間（`Σ count × period_ms`）。一部欠けの割合 = これ ÷ 行の長さ。
+    pub valid_ms: i64,
+}
+
+/// 行の状態（§5.5。「読めない」は表にならず誤り）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CellState {
+    /// 区間を覆う値。
+    Ok,
+    /// 値はあるが区間の一部しか覆っていない（印）。
+    Partial,
+    /// 記録なし（空欄）。
+    NoRecord,
+    /// まだ来ていない行（途中経過。欠測ではない）。
+    Pending,
+    /// 当てられない（積算の設定が無くなった・タグが無い）。空欄で注記。
+    NotApplicable,
+}
+
+/// 末尾の 4 行。印の付いていない欄は `null`（「—」）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportTail {
+    pub max: Option<TailCell>,
+    pub min: Option<TailCell>,
+    pub avg: Option<TailCell>,
+    pub sum: Option<TailCell>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TailCell {
+    /// 値のある行から（全部の行が空欄なら `null`）。
+    pub value: Option<f64>,
+    /// 記録なし・一部欠け・当てられない行がある（印）。
+    pub incomplete: bool,
+}
+
+/// 注記の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteKind {
+    /// 一部欠けの行（`row`・`percent`）。
+    Partial,
+    /// 保存時の単位が今の単位と違う期間がある（`storedUnits`）。
+    UnitDiffers,
+    /// リングカウンタの前の値がさかのぼる上限の中に無い。
+    PrevNotFound,
+    /// 積算の設定が無い（保存の後に `none` へ変わった）。
+    NoIntegration,
+    /// タグが無い。
+    TagMissing,
+}
+
+/// 注記の 1 行。`message` は画面・xlsx にそのまま出せる文。
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportNote {
+    /// ページの番号（0 から）。
+    pub page: usize,
+    /// ページの中の項目の番号（0 から）。
+    pub item: usize,
+    pub kind: NoteKind,
+    /// 一部欠けの行の番号（`Partial` だけ）。
+    pub row: Option<usize>,
+    /// 記録の割合（切り捨ての %、`Partial` だけ）。
+    pub percent: Option<u32>,
+    /// 保存時の単位（今と違うもの。`UnitDiffers` だけ。単位なしは空の文字）。
+    pub stored_units: Vec<String>,
+    pub message: String,
+}
+
+/// 計算の誤り。
+#[derive(Debug)]
+pub enum ReportComputeError {
+    /// 定義が無い・日報でない・日付が正しくない・正時でないずれ（`NotFound`・`Validation`）。
+    Request(BantoError),
+    /// 2 段目の元が読めない（422、[`ReportComputeError::unreadable_error`]）。中身はログ用。
+    Unreadable(String),
+    /// レジストリ・データファイルが読めなかった（理由はログだけ）。
+    Unavailable(String),
+}
+
+impl ReportComputeError {
+    /// 読めない元のときに利用者へ返す誤り（422、`date`）。
+    pub fn unreadable_error() -> BantoError {
+        validation("date", REPORT_UNREADABLE_MESSAGE)
+    }
+}
+
+impl std::fmt::Display for ReportComputeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(err) => write!(f, "要求: {err:?}"),
+            Self::Unreadable(detail) => write!(f, "2 段目: {detail}"),
+            Self::Unavailable(detail) => write!(f, "読み出し: {detail}"),
+        }
+    }
+}
+
+fn validation(field: &str, message: &str) -> BantoError {
+    BantoError::Validation {
+        field_errors: vec![field_error(field, message)],
+    }
+}
+
+// --- タグ ---------------------------------------------------------------------
+
+/// 計算に要るタグの今の設定。
+#[derive(Debug, Clone)]
+struct TagInfo {
+    name: String,
+    unit: Option<String>,
+    decimals: i64,
+    /// 積算の見方（`effective_for` が通るときだけ。通らなければ `None`）。
+    effective: Option<EffectiveIntegration>,
+}
+
+/// 空の文字は単位なし。
+fn norm_unit(unit: Option<&str>) -> Option<String> {
+    unit.map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+}
+
+fn rate_unit_ms(unit: &str) -> Option<i64> {
+    match unit {
+        RATE_PER_SECOND => Some(1_000),
+        RATE_PER_MINUTE => Some(60_000),
+        RATE_PER_HOUR => Some(HOUR_MS),
+        _ => None,
+    }
+}
+
+fn integration_of(effective: &EffectiveIntegration) -> Integration {
+    match effective {
+        EffectiveIntegration::Rate { unit } => match rate_unit_ms(unit) {
+            Some(unit_ms) => Integration::Rate { unit_ms },
+            None => Integration::None,
+        },
+        EffectiveIntegration::RingCounter { ring_size } => Integration::RingCounter {
+            ring_size: *ring_size,
+        },
+    }
+}
+
+async fn tag_infos(
+    conn: &mut SqliteConnection,
+    tag_ids: &[i64],
+) -> Result<HashMap<i64, (TagInfo, i64)>, BantoError> {
+    let mut out = HashMap::new();
+    for &id in tag_ids {
+        let row: Option<(String, String, Option<String>, i64, i64)> = sqlx::query_as(
+            "SELECT name, data_type, unit, decimals, collection_group_id FROM tags WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(storage)?;
+        let Some((name, data_type, unit, decimals, group_id)) = row else {
+            continue;
+        };
+        let integration = integration_on(conn, id)
+            .await?
+            .unwrap_or_else(|| TagIntegration::unset(id));
+        out.insert(
+            id,
+            (
+                TagInfo {
+                    name,
+                    unit: norm_unit(unit.as_deref()),
+                    decimals,
+                    effective: effective_for(&data_type, &integration),
+                },
+                group_id,
+            ),
+        );
+    }
+    Ok(out)
+}
+
+/// 1 つのタグの読みの指定: タグ ID・グループの候補（`collection_groups.id`）・積算の見方。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TagRead {
+    pub(crate) tag_id: i64,
+    pub(crate) groups: BTreeSet<i64>,
+    pub(crate) integration: Integration,
+}
+
+/// タグごとの読み（モジュール doc「読み」）。グループの候補の集合が同じタグを 1 回の
+/// `read_rows` にまとめ、違えば別々に呼ぶ。候補が空のタグは結果に入れない（記録なし）。
+/// 読めない元（`unreadable`）はここでは誤りにせず、タグの結果のまま返す。
+pub(crate) async fn read_tag_rows(
+    query: &TsQuery,
+    reads: &[TagRead],
+    rows: &[RowRange],
+) -> Result<HashMap<i64, TagRows>, TsQueryError> {
+    let mut batches: BTreeMap<Vec<i64>, Vec<&TagRead>> = BTreeMap::new();
+    for read in reads {
+        if read.groups.is_empty() {
+            continue;
+        }
+        batches
+            .entry(read.groups.iter().copied().collect())
+            .or_default()
+            .push(read);
+    }
+    let mut out = HashMap::new();
+    for (groups, members) in batches {
+        let group_keys: Vec<String> = groups.iter().map(|g| format!("grp:{g}")).collect();
+        let tags: Vec<RowTag> = members
+            .iter()
+            .map(|r| RowTag {
+                tag_key: format!("tag:{}", r.tag_id),
+                integration: r.integration,
+            })
+            .collect();
+        let got = query
+            .read_rows(&group_keys, &tags, rows, PREV_LOOKBACK_MS)
+            .await?;
+        for (read, tag_rows) in members.iter().zip(got) {
+            out.insert(read.tag_id, tag_rows);
+        }
+    }
+    Ok(out)
+}
+
+// --- 計算 ---------------------------------------------------------------------
+
+/// 帳票 `report_id`（日報）の `date`（ローカルの日付）の表を計算する。`query` は 2 段目の置き場
+/// つき（`TsQuery::with_archive`）。`now_ms` より後の行は [`CellState::Pending`]。形・規則は
+/// モジュール doc。
+pub async fn daily(
+    pool: &SqlitePool,
+    query: &TsQuery,
+    zone: &dyn LocalZone,
+    report_id: i64,
+    date: LocalDate,
+    now_ms: i64,
+) -> Result<DailyReportTable, ReportComputeError> {
+    let report = ReportService::new(pool.clone())
+        .get(report_id)
+        .await
+        .map_err(ReportComputeError::Request)?;
+    if report.kind != KIND_DAILY {
+        return Err(ReportComputeError::Request(validation(
+            "reportId",
+            "日報の帳票ではありません",
+        )));
+    }
+    let days = date.to_days_since_epoch();
+    if LocalDate::from_epoch_ms(days * DAY_MS, 0) != date {
+        return Err(ReportComputeError::Request(validation(
+            "date",
+            "日付が正しくありません",
+        )));
+    }
+    let (from_ms, to_ms) = day_bounds(zone, date);
+    if from_ms.rem_euclid(HOUR_MS) != 0 || to_ms.rem_euclid(HOUR_MS) != 0 || to_ms <= from_ms {
+        return Err(ReportComputeError::Request(validation(
+            "date",
+            NON_HOUR_OFFSET_MESSAGE,
+        )));
+    }
+    let heads: Vec<ReportRowHead> = (from_ms..to_ms)
+        .step_by(HOUR_MS as usize)
+        .map(|start| ReportRowHead {
+            start_ms: start,
+            end_ms: start + HOUR_MS,
+            local_hour: ((start + zone.offset_at_ms(start)).rem_euclid(DAY_MS) / HOUR_MS) as u32,
+        })
+        .collect();
+    let ranges: Vec<RowRange> = heads
+        .iter()
+        .map(|h| RowRange {
+            start_ms: h.start_ms,
+            end_ms: h.end_ms,
+        })
+        .collect();
+
+    // タグの今の設定とグループの候補。
+    let items: Vec<&ReportItem> = report.pages.iter().flat_map(|p| &p.items).collect();
+    let mut tag_ids: Vec<i64> = items.iter().map(|i| i.tag_id).collect();
+    tag_ids.sort_unstable();
+    tag_ids.dedup();
+    let unavailable = |err: BantoError| ReportComputeError::Unavailable(format!("{err:?}"));
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|err| ReportComputeError::Unavailable(err.to_string()))?;
+    let infos = tag_infos(&mut conn, &tag_ids).await.map_err(unavailable)?;
+    let memberships = banto_tags::memberships_of(&mut conn, &tag_ids)
+        .await
+        .map_err(unavailable)?;
+    drop(conn);
+
+    let mut reads: Vec<TagRead> = Vec::new();
+    for (&tag_id, (info, group_id)) in &infos {
+        let mut groups: BTreeSet<i64> = memberships
+            .iter()
+            .filter(|(t, _)| *t == tag_id)
+            .map(|(_, g)| *g)
+            .collect();
+        groups.insert(*group_id);
+        let wants_integral = items
+            .iter()
+            .any(|i| i.tag_id == tag_id && i.aggregation == AGG_INTEGRAL);
+        let integration = match (&info.effective, wants_integral) {
+            (Some(effective), true) => integration_of(effective),
+            _ => Integration::None,
+        };
+        reads.push(TagRead {
+            tag_id,
+            groups,
+            integration,
+        });
+    }
+    reads.sort_by_key(|r| r.tag_id);
+
+    let read = read_tag_rows(query, &reads, &ranges)
+        .await
+        .map_err(|err| match err {
+            err @ TsQueryError::Archive { .. } => ReportComputeError::Unreadable(err.to_string()),
+            err => ReportComputeError::Unavailable(err.to_string()),
+        })?;
+    // 読めない元が 1 つでもあれば、件数 0 の項目しか無くても帳票全体を誤りにする（§6.4）。
+    let mut unreadable: Vec<String> = Vec::new();
+    for (tag_id, tag_rows) in &read {
+        for gap in &tag_rows.unreadable {
+            unreadable.push(format!(
+                "tag:{tag_id} {}[{}, {})",
+                gap.source, gap.start_ms, gap.end_ms
+            ));
+        }
+    }
+    if !unreadable.is_empty() {
+        unreadable.sort();
+        unreadable.dedup();
+        return Err(ReportComputeError::Unreadable(unreadable.join(" ")));
+    }
+
+    let mut notes: Vec<ReportNote> = Vec::new();
+    let pages = report
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(p, page)| ComputedPage {
+            heading: page.heading.clone(),
+            items: page
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    compute_item(
+                        p,
+                        i,
+                        item,
+                        infos.get(&item.tag_id).map(|(info, _)| info),
+                        read.get(&item.tag_id),
+                        &heads,
+                        now_ms,
+                        &mut notes,
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+
+    Ok(DailyReportTable {
+        report_id: report.id,
+        name: report.name.clone(),
+        title: report.title.clone().unwrap_or_else(|| report.name.clone()),
+        stamp_labels: report.stamp_labels.clone(),
+        revision: report.revision,
+        date: format!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
+        from_ms,
+        to_ms,
+        utc_offset_ms: zone.offset_at_ms(from_ms),
+        rows: heads,
+        pages,
+        notes,
+    })
+}
+
+/// 行の見出し（「3 時」）。
+fn row_label(head: &ReportRowHead) -> String {
+    format!("{} 時", head.local_hour)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_item(
+    page: usize,
+    index: usize,
+    item: &ReportItem,
+    info: Option<&TagInfo>,
+    rows: Option<&TagRows>,
+    heads: &[ReportRowHead],
+    now_ms: i64,
+    notes: &mut Vec<ReportNote>,
+) -> ComputedItem {
+    let heading = item
+        .heading
+        .clone()
+        .or_else(|| info.map(|i| i.name.clone()))
+        .unwrap_or_else(|| format!("タグ {}", item.tag_id));
+    let note = |kind: NoteKind, message: String| ReportNote {
+        page,
+        item: index,
+        kind,
+        row: None,
+        percent: None,
+        stored_units: Vec::new(),
+        message,
+    };
+    let unit = item.unit.clone().or_else(|| {
+        (item.aggregation == AGG_AVERAGE)
+            .then(|| info.and_then(|i| i.unit.clone()))
+            .flatten()
+    });
+    let decimals = (item.aggregation != AGG_ON_TIME)
+        .then(|| item.decimals.or_else(|| info.map(|i| i.decimals)))
+        .flatten();
+
+    // 当てられない項目（タグが無い・積算の設定が無い）。
+    let not_applicable = match info {
+        None => Some(note(
+            NoteKind::TagMissing,
+            format!(
+                "{heading}: タグ（ID {}）が見つからないため空欄です。",
+                item.tag_id
+            ),
+        )),
+        Some(info) if item.aggregation == AGG_INTEGRAL && info.effective.is_none() => Some(note(
+            NoteKind::NoIntegration,
+            format!("{heading}: タグの積算の設定が無いため空欄です。"),
+        )),
+        _ => None,
+    };
+    let cells: Vec<ReportCell> = if let Some(n) = not_applicable {
+        notes.push(n);
+        heads
+            .iter()
+            .map(|h| ReportCell {
+                value: None,
+                state: if h.start_ms >= now_ms {
+                    CellState::Pending
+                } else {
+                    CellState::NotApplicable
+                },
+                valid_ms: 0,
+            })
+            .collect()
+    } else {
+        heads
+            .iter()
+            .enumerate()
+            .map(|(r, head)| {
+                if head.start_ms >= now_ms {
+                    return ReportCell {
+                        value: None,
+                        state: CellState::Pending,
+                        valid_ms: 0,
+                    };
+                }
+                let rolled = rows
+                    .and_then(|t| t.rows.get(r))
+                    .and_then(|v| v.rolled.as_ref());
+                let value = rolled
+                    .and_then(|b| match item.aggregation.as_str() {
+                        AGG_AVERAGE => (b.count > 0).then_some(b.mean),
+                        AGG_INTEGRAL => b.integral.or(b.counter_delta),
+                        AGG_ON_TIME => b.on_ms.map(|ms| ms as f64),
+                        _ => None,
+                    })
+                    .filter(|v| v.is_finite());
+                let valid_ms = rolled.map_or(0, |b| b.valid_ms);
+                let length = head.end_ms - head.start_ms;
+                let state = match value {
+                    None => CellState::NoRecord,
+                    Some(_) if (valid_ms as f64) < length as f64 * PARTIAL_BELOW_RATIO => {
+                        CellState::Partial
+                    }
+                    Some(_) => CellState::Ok,
+                };
+                if state == CellState::Partial {
+                    let percent = ((valid_ms.max(0) as i128 * 100) / i128::from(length)) as u32;
+                    let mut n = note(
+                        NoteKind::Partial,
+                        format!(
+                            "{heading}の{}は記録の一部が欠けています（記録の割合 {percent}%）",
+                            row_label(head)
+                        ),
+                    );
+                    n.row = Some(r);
+                    n.percent = Some(percent);
+                    notes.push(n);
+                }
+                ReportCell {
+                    value,
+                    state,
+                    valid_ms,
+                }
+            })
+            .collect()
+    };
+
+    if let (Some(info), Some(tag_rows)) = (info, rows) {
+        if item.aggregation == AGG_INTEGRAL && info.effective.is_some() && tag_rows.prev_not_found {
+            notes.push(note(
+                NoteKind::PrevNotFound,
+                format!("{heading}は期間の前の値が無いため、最初の行は期間の中の増分だけです。"),
+            ));
+        }
+        let mut stored: Vec<String> = Vec::new();
+        for span in &tag_rows.unit_spans {
+            let unit = norm_unit(span.unit.as_deref());
+            if unit != info.unit {
+                let label = unit.unwrap_or_default();
+                if !stored.contains(&label) {
+                    stored.push(label);
+                }
+            }
+        }
+        if !stored.is_empty() {
+            let shown: Vec<&str> = stored
+                .iter()
+                .map(|u| if u.is_empty() { "なし" } else { u.as_str() })
+                .collect();
+            let mut n = note(
+                NoteKind::UnitDiffers,
+                format!(
+                    "{heading}: この期間の一部は保存時の単位が今の設定と違います（保存時: {}、今: {}）。値はそのまま集計しています。",
+                    shown.join("・"),
+                    info.unit.as_deref().unwrap_or("なし")
+                ),
+            );
+            n.stored_units = stored;
+            notes.push(n);
+        }
+    }
+
+    let tail = tail_of(item, &cells);
+    ComputedItem {
+        tag_id: item.tag_id,
+        heading,
+        aggregation: item.aggregation.clone(),
+        unit,
+        decimals,
+        cells,
+        tail,
+    }
+}
+
+/// 末尾の行（行の値から。モジュール doc「末尾の行」）。
+fn tail_of(item: &ReportItem, cells: &[ReportCell]) -> ReportTail {
+    let values: Vec<f64> = cells.iter().filter_map(|c| c.value).collect();
+    let incomplete = cells.iter().any(|c| {
+        matches!(
+            c.state,
+            CellState::NoRecord | CellState::Partial | CellState::NotApplicable
+        )
+    });
+    let cell = |on: bool, value: Option<f64>| on.then_some(TailCell { value, incomplete });
+    let (max, min, sum) = if values.is_empty() {
+        (None, None, None)
+    } else {
+        (
+            Some(values.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+            Some(values.iter().copied().fold(f64::INFINITY, f64::min)),
+            Some(values.iter().sum::<f64>()),
+        )
+    };
+    let avg = sum.map(|s| s / values.len() as f64);
+    ReportTail {
+        max: cell(item.tail_max, max),
+        min: cell(item.tail_min, min),
+        avg: cell(item.tail_avg, avg),
+        sum: cell(item.tail_sum, sum),
+    }
+}
+
+#[cfg(test)]
+mod tests;
