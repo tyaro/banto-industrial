@@ -48,6 +48,16 @@
 //! 発生待ち・復帰待ち（on/off delay）が始まったら、待ちが成立する（そのイベントに印が
 //! 付く）か取り消されるまで引き継ぐ（PR #1484 のレビュー）。
 //!
+//! ## 照合し直し（P3b、PR #1484 のレビュー）
+//!
+//! 起動の直後と、Engine 単位の評価不能が明けたとき（Live を保存したとき。再接続・
+//! 次の世代のたび）に、定義が参照するタグを全部「照合し直しの対象」にする。タグは、
+//! その値の入力を判定して保存し終えたときに対象から外れる。保存に失敗して持っている値は、
+//! 入れ直して保存し終えるまで外れない。対象が残っている間、status の `engine.state` は
+//! `reconciling`（`pending_reconcile` が残りの数）で、無くなったら `running`。
+//! condition 単位の評価不能（初期値待ち・Bad・未解決など）は `unavailable_conditions` に
+//! 種類ごとの数で出し、Engine の状態とは分ける（Bad の値も判定して保存したら照合し終えた）。
+//!
 //! ## 時刻
 //!
 //! delay は単調時計（このプロセスの [`Clock`] の起点からのミリ秒）、イベントの時刻は
@@ -72,7 +82,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::api::{EngineState, EngineStatus};
+use crate::api::{EngineState, EngineStatus, UnavailableConditions};
 use crate::store::{self, SessionInfo, StoreError};
 
 /// Hub から届いた 1 つのタグの値（§3.2 の `v`・`q`・`t` と catalog の解決）。
@@ -225,6 +235,9 @@ pub struct AlarmRuntime {
     /// 保存に失敗して捨てた（試し直さない）入力がある。P3b の照合の保存が終わるまで
     /// `store_error` を消さない（モジュール doc「保存の異常を消す条件」）。
     dropped_since_failure: bool,
+    /// 照合し直しの対象: 定義が参照するタグのうち、起動の後・Engine 単位の評価不能が
+    /// 明けた後の最初の値をまだ判定して保存し終えていないもの（モジュール doc「照合し直し」）。
+    reconcile: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for AlarmRuntime {
@@ -272,7 +285,9 @@ impl AlarmRuntime {
             pending_values: BTreeMap::new(),
             while_unavailable: BTreeSet::new(),
             dropped_since_failure: false,
+            reconcile: BTreeSet::new(),
         };
+        runtime.reconcile = runtime.referenced_tags();
         for (id, row) in stored {
             if specs.contains_key(&id) {
                 runtime
@@ -428,6 +443,11 @@ impl AlarmRuntime {
                 }
                 if was_unavailable && self.engine.unavailable().is_none() {
                     self.while_unavailable = self.engine.conditions().keys().cloned().collect();
+                    self.reconcile = self.referenced_tags();
+                }
+                // その値を判定して保存し終えたタグは照合し終えた（モジュール doc「照合し直し」）。
+                if let Input::Value { tag, .. } = input {
+                    self.reconcile.remove(tag);
                 }
                 // 印は、condition が評価不能（初期値待ちに限らず Bad・stale・欠け・未解決も）
                 // の間と、最初に判定できた値で始まった待ちが成立するか取り消されるまで保つ
@@ -508,16 +528,35 @@ impl AlarmRuntime {
         Ok((ack, wrote))
     }
 
+    /// 定義が参照するタグ。
+    fn referenced_tags(&self) -> BTreeSet<String> {
+        self.engine
+            .conditions()
+            .values()
+            .map(|condition| condition.spec.source.tag().to_owned())
+            .collect()
+    }
+
     fn publish_status(&self) {
         let status = if self.engine.conditions().is_empty() {
             EngineStatus::not_applied()
         } else {
+            let mut unavailable = UnavailableConditions::default();
+            for condition in self.engine.conditions().values() {
+                if let Some(reason) = condition.state.unavailable {
+                    unavailable.count(reason);
+                }
+            }
+            let available = self.engine.unavailable().is_none();
             EngineStatus {
                 state: match self.engine.unavailable() {
-                    None => EngineState::Running,
+                    None if self.reconcile.is_empty() => EngineState::Running,
+                    None => EngineState::Reconciling,
                     Some(_) => EngineState::Unavailable,
                 },
                 reason: self.engine.unavailable().map(Into::into),
+                pending_reconcile: available.then_some(self.reconcile.len()),
+                unavailable_conditions: Some(unavailable),
                 store_error: self.store_error.clone(),
             }
         };

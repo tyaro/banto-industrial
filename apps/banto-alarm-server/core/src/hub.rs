@@ -44,8 +44,10 @@
 //!   戻す）、今の値（その世代のスナップショット）を全部入れ直す。以後は値が変わったタグ
 //!   だけを入れる。
 //! - tagclient の状態は watch なので、短い切断を見落として次の世代の `Live` だけが
-//!   見えることがある。そのときは結び直しと同じに扱い、今の値を全部入れ直す（未接続の
-//!   印は付かない）。
+//!   見えることがある。結び直し（次の世代）と同じに扱い、照合を待つ前に未接続を入れて
+//!   前の世代の待ちを消し（初期値待ちに戻す）、照合が済んだら Live と今の値を全部入れ直す
+//!   （PR #1484 の Codex の指摘。照合の間に古い待ちが満了して、新しいスナップショットと
+//!   食い違う発生・復帰を保存しないため）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -485,6 +487,14 @@ impl Bridge {
                 let latest: HubFeedState;
                 let mut readings = readings;
                 if self.checked.map(|(checked, _)| checked) != Some(*generation) {
+                    // 次の世代（短い切断を見落とした・結び直し）: 照合を待つ前に未接続を
+                    // 入れ、前の世代の値で始まった待ちを消して初期値待ちに戻す。Live のまま
+                    // だと、照合の間に古い待ちが満了して新しいスナップショットと食い違う
+                    // 発生・復帰を保存しうる（PR #1484 の Codex の指摘）。照合が済めば Live
+                    // を入れ直し、照合し直し（`reconciling`）から始まる。
+                    if self.sent_connection == Some(HubConnection::Live) {
+                        self.connection(HubConnection::Disconnected).await?;
+                    }
                     match probe.hub_id().await {
                         Ok(observed) => {
                             let matches = observed.as_deref() == Some(self.expected.as_str());

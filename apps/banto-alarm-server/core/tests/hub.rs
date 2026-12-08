@@ -112,11 +112,15 @@ struct Env {
 }
 
 async fn env(probe: Arc<FakeProbe>) -> Env {
+    env_with_on_delay(probe, 0).await
+}
+
+async fn env_with_on_delay(probe: Arc<FakeProbe>, on_delay_ms: u64) -> Env {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(DEFINITIONS_FILE_NAME),
         format!(
-            r#"{{"alarms":{{"alarm-1":{{"source":{{"kind":"bit","tag":"{TAG}","activeWhen":true}},"ackMode":"manual"}}}}}}"#
+            r#"{{"alarms":{{"alarm-1":{{"source":{{"kind":"bit","tag":"{TAG}","activeWhen":true}},"ackMode":"manual","onDelayMs":{on_delay_ms}}}}}}}"#
         ),
     )
     .unwrap();
@@ -398,5 +402,117 @@ async fn a_subscription_lost_while_checking_the_hub_id_is_not_judged() {
     env.probe.release();
     env.wait_for("発報", |_, k| k.iter().any(|k| k == "occurred"))
         .await;
+    env.close().await;
+}
+
+fn up_with_quality(generation: u64, bit: Option<f64>, quality: Quality) -> HubFeedState {
+    let mut state = up(generation, bit);
+    if let HubFeed::Up { readings, .. } = &mut state.feed {
+        readings[0].quality = quality;
+    }
+    state
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciling_lasts_until_the_first_values_are_judged_and_saved() {
+    let env = env(FakeProbe::new(Ok(Some(HUB)))).await;
+    // 最初の値（発報）の保存を断る: Live は保存できても照合し終えない。
+    sqlx::query(
+        "CREATE TRIGGER refuse_occurred BEFORE INSERT ON events WHEN NEW.kind = 'occurred'          BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    env.feed.send_replace(up(1, Some(1.0)));
+    env.wait_for("保存の失敗", |s, k| {
+        k.iter().any(|k| k == "engineUnavailableEnded") && s.engine_status().store_error.is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let engine = env.server().engine_status();
+    assert_eq!(engine.state, EngineState::Reconciling, "{engine:?}");
+    assert_eq!(engine.reason, None, "接続は Live");
+    assert_eq!(engine.pending_reconcile, Some(1), "{engine:?}");
+    assert_eq!(engine.unavailable_conditions.unwrap().initial_value, 1);
+
+    // 書けるようになれば、入れ直して保存し終えたところで初めて動作中。
+    sqlx::query("DROP TRIGGER refuse_occurred")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    assert!(env.kinds().await.iter().any(|k| k == "occurred"));
+    let engine = env.server().engine_status();
+    assert_eq!(engine.pending_reconcile, Some(0));
+    assert_eq!(engine.store_error, None);
+    assert_eq!(engine.unavailable_conditions.unwrap().initial_value, 0);
+
+    // Bad の点は condition の評価不能に数え、Engine は動作中のまま。
+    env.feed
+        .send_replace(up_with_quality(1, Some(1.0), Quality::Bad));
+    env.wait_for("Bad", |s, _| {
+        s.engine_status()
+            .unavailable_conditions
+            .is_some_and(|u| u.bad == 1)
+    })
+    .await;
+    let engine = env.server().engine_status();
+    assert_eq!(engine.state, EngineState::Running);
+    assert_eq!(engine.reason, None);
+
+    // 再接続（次の世代）のたびに照合し直す。照合を待たせる間は未接続、Live の後は
+    // 値を保存し終えるまで照合し直し。
+    env.probe.hold();
+    env.feed.send_replace(up(2, Some(1.0)));
+    env.probe.entered().await;
+    env.wait_for("照合の間は未接続", |s, _| {
+        s.engine_status().reason == Some(UnavailableReason::Disconnected)
+    })
+    .await;
+    env.probe.release();
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+            && s.engine_status().pending_reconcile == Some(0)
+    })
+    .await;
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delay_of_the_previous_generation_does_not_expire_while_checking_the_next() {
+    let env = env_with_on_delay(FakeProbe::new(Ok(Some(HUB))), 400).await;
+    env.feed.send_replace(up(1, Some(0.0)));
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    // 世代 1 で発生待ちを始める。
+    env.feed.send_replace(up(1, Some(1.0)));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 切断を挟まずに世代 2（watch のまとめ・結び直し）。照合の間に古い待ちの満了を過ぎる。
+    env.probe.hold();
+    env.feed.send_replace(up(2, Some(0.0)));
+    env.probe.entered().await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let kinds = env.kinds().await;
+    assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
+    assert_eq!(
+        env.server().engine_status().reason,
+        Some(UnavailableReason::Disconnected),
+        "照合の間は未接続"
+    );
+
+    // 照合が済めば新しいスナップショットの値（不成立）で判定し直す。
+    env.probe.release();
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    let kinds = env.settle().await;
+    assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
     env.close().await;
 }

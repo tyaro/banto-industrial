@@ -172,9 +172,22 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
         .request(AlarmInput::Connection(HubConnection::Live))
         .await
         .unwrap();
-    assert_eq!(server.engine_status().state, EngineState::Running);
+    // Live を保存しただけでは照合し終えていない（PR #1484 のレビュー）。
+    let engine = status_engine(server.local_addr()).await;
+    assert_eq!(engine["state"], "reconciling", "{engine}");
+    assert_eq!(engine["pending_reconcile"], 1, "{engine}");
+    assert_eq!(
+        engine["unavailable_conditions"]["initial_value"], 1,
+        "{engine}"
+    );
     input.request(bit_value(true)).await.unwrap();
-    assert_eq!(status_engine(server.local_addr()).await["state"], "running");
+    let engine = status_engine(server.local_addr()).await;
+    assert_eq!(engine["state"], "running", "{engine}");
+    assert_eq!(engine["pending_reconcile"], 0, "{engine}");
+    assert_eq!(
+        engine["unavailable_conditions"]["initial_value"], 0,
+        "{engine}"
+    );
     input
         .request(AlarmInput::Connection(HubConnection::Disconnected))
         .await

@@ -140,7 +140,9 @@ async fn it_occurs_returns_and_is_acked_and_writes_events_and_the_last_state() {
     let dir = tempfile::tempdir().unwrap();
     let (pool, session) = open(dir.path()).await;
     let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
-    assert_eq!(rt.status().state, EngineState::Running);
+    // 起動の直後は、最初の値を判定して保存し終えるまで照合し直し。
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+    assert_eq!(rt.status().pending_reconcile, Some(1));
 
     rt.process(at(10), &value(false)).await.unwrap();
     assert!(
@@ -304,12 +306,18 @@ async fn a_disconnect_keeps_the_previous_state_and_reports_it_once() {
     rt.process(at(50), &connection(HubConnection::Live))
         .await
         .unwrap();
-    assert_eq!(rt.status().state, EngineState::Running);
+    // Live を保存しただけでは照合し終えていない（PR #1484 のレビュー）。
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+    assert_eq!(rt.status().pending_reconcile, Some(1));
     assert_eq!(
         rt.engine().condition(ALARM).unwrap().state.unavailable,
         Some(Unavailable::InitialValue)
     );
+    assert_eq!(rt.status().unavailable_conditions.unwrap().initial_value, 1);
     rt.process(at(60), &value(true)).await.unwrap();
+    assert_eq!(rt.status().state, EngineState::Running);
+    assert_eq!(rt.status().pending_reconcile, Some(0));
+    assert_eq!(rt.status().unavailable_conditions.unwrap().initial_value, 0);
     assert_eq!(occurrence(&rt), occ);
     assert_eq!(
         kinds(&pool).await,
@@ -779,4 +787,31 @@ async fn the_mark_follows_the_delay_started_by_the_first_good_value() {
     let last = rows.last().unwrap();
     assert!(last.0 == "occurred" || last.0 == "reoccurred", "{rows:?}");
     assert!(!last.1, "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_bad_value_ends_reconciling_and_is_counted_apart_from_the_engine_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    assert_eq!(rt.status().pending_reconcile, None, "未接続の間は出さない");
+    rt.process(at(20), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+
+    // Bad の値も判定して保存したら照合し終えた。評価不能は condition の数に出る。
+    rt.process(at(30), &value_q(Quality::Bad, Some(true)))
+        .await
+        .unwrap();
+    let status = rt.status();
+    assert_eq!(status.state, EngineState::Running);
+    assert_eq!(status.reason, None);
+    assert_eq!(status.pending_reconcile, Some(0));
+    let unavailable = status.unavailable_conditions.unwrap();
+    assert_eq!(unavailable.bad, 1);
+    assert_eq!(unavailable.initial_value, 0);
 }
