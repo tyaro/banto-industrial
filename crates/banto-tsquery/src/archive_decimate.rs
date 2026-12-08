@@ -52,6 +52,12 @@
 //! days around the range) was peeked and its period counted, and such an
 //! artifact failed the next day's reads too (PR #1460's acceptance).
 //!
+//! What is told apart is the **actual window read after rounding**, not the asked
+//! dates: the origin is floored to the UTC aggregate grid, so with a UTC offset
+//! of a fraction of an hour (+05:30, +09:30) an hour-grid read starting at local
+//! 0:00 reaches the previous day's last 30 minutes and meets that source (a
+//! whole-hour offset, e.g. JST, and a minute-grid read do not).
+//!
 //! ## Spans fixed when planning
 //!
 //! Planning takes each source's span (below) and closes its file; the binning

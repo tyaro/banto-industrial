@@ -188,3 +188,70 @@ async fn a_broken_footer_fails_only_the_reads_that_meet_its_day() {
     assert_all_archive_errors(&query, M - HOUR_MS, M + HOUR_MS, "両方の日にまたがる").await;
     assert_all_archive_errors(&query, M - 10_000, M + HOUR_MS, "1 日目の最後の行から").await;
 }
+
+/// A fixed offset of +05:30 (not a whole hour). Local midnight `L` is 18:30Z,
+/// so flooring `L` to the aggregate's UTC hour grid lands 30 minutes before
+/// it - inside the previous local day's last 30 minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_minute_offset_day_boundary_reads_the_previous_day_only_on_the_hour_grid() {
+    const OFFSET_530_MS: i64 = 5 * HOUR_MS + 1_800_000;
+    // Local midnight (+05:30) between day 1 and day 2: 18:30Z.
+    const L: i64 = DAY1_START_MS - OFFSET_530_MS;
+    let clock =
+        |now_ms: i64| std::sync::Arc::new(banto_tstore::ManualClock::new(now_ms, OFFSET_530_MS));
+
+    let dir = TempDir::new("archive-footer-530");
+    let day1 = store_config(vec![group("g1", 10_000, vec![tag("t1", Some("℃"), 1)])]);
+    let writer = open_writer_with_large_buffer(dir.path(), day1, clock(L - 2 * HOUR_MS)).await;
+    for i in 0..720 {
+        writer
+            .append("g1", L - 2 * HOUR_MS + i * 10_000, &[Some(i as f64)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let day2 = store_config(vec![group("g1", 1_000, vec![tag("t1", Some("℃"), 1)])]);
+    let writer = open_writer_with_large_buffer(dir.path(), day2, clock(L)).await;
+    for i in 0..7_200 {
+        writer
+            .append("g1", L + i * 1_000, &[Some(1_000.0 + i as f64)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let names = tstore_names(dir.path());
+    assert_eq!(names.len(), 2, "{names:?}");
+
+    let day1_manifest = export(dir.path(), &names[0], 1).await;
+    export(dir.path(), &names[1], 1).await;
+    remove_tstore_file(dir.path(), &names[0]);
+    remove_tstore_file(dir.path(), &names[1]);
+    let query = with_archive(dir.path());
+    let keys = tag_keys(&["t1"]);
+    // 1 分の格子に収まる要求（2 時間・100 区間 = 2 分の幅）: L は分にそろう。
+    let minute_to = L + 2 * HOUR_MS - 1;
+    let before = query
+        .read_decimated("g1", &keys, L, minute_to, 100)
+        .await
+        .unwrap();
+    assert_eq!(before.bin_ms, 120_000);
+
+    break_footer(&raw_entry_path(dir.path(), &day1_manifest));
+
+    // 1 分の格子: 始まりは L のまま、前の日の元は範囲に掛からず読める。
+    assert_eq!(
+        query
+            .read_decimated("g1", &keys, L, minute_to, 100)
+            .await
+            .unwrap(),
+        before
+    );
+    // 1 時間の格子（1 日・24 区間 = 1 時間の幅）: 始まりが UTC の 1 時間へ切り下がり
+    // L - 30 分になるので、前の日の最後の 30 分に掛かり、壊れた元は誤りになる。
+    // 今の約束として固定する（丸めた後の実際の読みの窓で切り分ける）。
+    let err = query
+        .read_decimated("g1", &keys, L, L + DAY_MS - 1, 24)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TsQueryError::Archive { .. }), "{err:?}");
+}
