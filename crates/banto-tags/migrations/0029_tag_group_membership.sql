@@ -20,6 +20,11 @@
 -- 唯一の定義）。後の migration が `tags` を作り直す（DROP → RENAME）と `tags` の
 -- TRIGGER は消えるが、同じ `migrate` の最後に張り直されるので、作り直す migration の
 -- 側で張り直す必要は無い。
+--
+-- 問い合わせ（`banto_tags::memberships_of`）は、そのタグが一度でも属した組をすべて返す。
+-- 時刻の列は壁の時計で、時計が戻ると値の時刻と順が合わないので、読み手のグループの
+-- 候補を時刻で絞らない（安全側。関係の無い古いグループの読めない元でも帳票全体が 422
+-- になりうるが、#1467 のグループ単位の安全側と同じ考え）。時刻は記録として残す。
 
 CREATE TABLE tag_group_membership (
     id INTEGER PRIMARY KEY,

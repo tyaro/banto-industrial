@@ -27,7 +27,10 @@
 //!   試験（`triggers_are_back_after_a_tags_rebuild`）がこれを確かめる。
 //! - **時刻**: `julianday('now')`（SQLite の `now` は ms の精度で、1 回の文の中では同じ値）
 //!   から Unix の ms に丸める。
-//! - **問い合わせ**: [`memberships_overlapping`] が期間 `[from, to)` に掛かる組を返す。
+//! - **問い合わせ**: [`memberships_of`] が、そのタグが一度でも属した組をすべて返す。所属の
+//!   時刻は壁の時計で、時計が戻ると値の時刻と順が合わないので、候補を時刻で絞らない
+//!   （安全側。関係の無い古いグループの読めない元でも帳票全体が 422 になりうるが、#1467 の
+//!   グループ単位の安全側と同じ考え）。
 
 use banto_core::BantoError;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -119,21 +122,21 @@ pub async fn install_membership_triggers(pool: &SqlitePool) -> Result<(), BantoE
 /// 1 回の問い合わせに入れるタグの数（SQLite の変数の上限より十分小さく）。
 const TAG_CHUNK: usize = 500;
 
-/// 期間 `[from_ms, to_ms)` に掛かる所属の組 `(tag_id, group_id)` を、`tag_ids` の
-/// タグについて返す（tag_id・group_id の昇順、重なる組は 1 つ）。
+/// `tag_ids` のタグが**一度でも属した**収集グループの組 `(tag_id, group_id)` を返す
+/// （tag_id・group_id の昇順、同じ組は 1 つ。`tag_ids` が空なら空）。
 ///
-/// 所属の区間 `[entered_at_ms, left_at_ms)` の NULL の端は無限として扱う（`entered` が
-/// NULL = 記録の前から、`left` が NULL = 今も）。区間が期間と少しでも重なれば返す:
-/// `(entered IS NULL OR entered < to) AND (left IS NULL OR left > from)`。
-/// 同じ組の出入りが何度あっても 1 つにまとめる。`from_ms >= to_ms`（空の期間）・
-/// `tag_ids` が空なら空を返す。
-pub async fn memberships_overlapping(
+/// 時刻では絞らない。所属の時刻（`entered_at_ms`・`left_at_ms`）は壁の時計で、時計が戻ると
+/// 値の時刻と順が合わない（例: 12:00 に g1 から g2 へ移した後に時計が 11:00 へ戻ると、g2 に
+/// 11:00 台の値が書かれるが、g2 の `entered_at_ms` は 12:00。逆に g1 に居る間に時計が戻って
+/// から移ると、g1 の値の時刻が `left_at_ms` を超えうる）。所属を変えた時刻では値の時刻の
+/// 範囲を絞れないので、読み手のグループの候補は時刻で絞らない（安全側。関係の無い古い
+/// グループの読めない元でも帳票全体が 422 になりうるが、#1467 のグループ単位の安全側と
+/// 同じ考え）。時刻の列は記録として残す（注記・将来の絞り込み用）。
+pub async fn memberships_of(
     conn: &mut SqliteConnection,
     tag_ids: &[i64],
-    from_ms: i64,
-    to_ms: i64,
 ) -> Result<Vec<(i64, i64)>, BantoError> {
-    if tag_ids.is_empty() || from_ms >= to_ms {
+    if tag_ids.is_empty() {
         return Ok(Vec::new());
     }
     let mut ids = tag_ids.to_vec();
@@ -144,19 +147,13 @@ pub async fn memberships_overlapping(
     for chunk in ids.chunks(TAG_CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
         let sql = format!(
-            "SELECT DISTINCT tag_id, group_id FROM tag_group_membership \
-             WHERE tag_id IN ({placeholders}) \
-               AND (entered_at_ms IS NULL OR entered_at_ms < ?) \
-               AND (left_at_ms IS NULL OR left_at_ms > ?) \
-             ORDER BY tag_id, group_id"
+            "SELECT DISTINCT tag_id, group_id FROM tag_group_membership              WHERE tag_id IN ({placeholders})              ORDER BY tag_id, group_id"
         );
         let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(*id);
         }
         let rows = query
-            .bind(to_ms)
-            .bind(from_ms)
             .fetch_all(&mut *conn)
             .await
             .map_err(banto_storage::storage_error)?;
@@ -281,11 +278,9 @@ mod tests {
             .unwrap()
         }
 
-        async fn overlapping(&self, tag_ids: &[i64], from: i64, to: i64) -> Vec<(i64, i64)> {
+        async fn memberships(&self, tag_ids: &[i64]) -> Vec<(i64, i64)> {
             let mut conn = self.pool.acquire().await.unwrap();
-            memberships_overlapping(&mut conn, tag_ids, from, to)
-                .await
-                .unwrap()
+            memberships_of(&mut conn, tag_ids).await.unwrap()
         }
 
         async fn trigger_names(&self) -> Vec<String> {
@@ -486,34 +481,28 @@ mod tests {
         assert_eq!(env.rows().await, snapshot);
     }
 
+    /// 時刻によらず、一度でも属した組をすべて返す。時計が戻って値の時刻と所属の時刻の順が
+    /// 合わなくなっても（Codex の例）、前後のグループの両方が候補に残る。
     #[tokio::test]
-    async fn overlapping_memberships_before_after_and_across_a_move() {
+    async fn every_pair_ever_belonged_to_comes_back_regardless_of_time() {
         let env = env().await;
         let g1 = env.group("G1").await;
         let g2 = env.group("G2").await;
         let tag = env.tags.create(tag_input("t1", g1)).await.unwrap().id;
         let other = env.tags.create(tag_input("t2", g2)).await.unwrap().id;
-        // 移る時刻を決めた値にする（TRIGGER の時刻は今なので、行を直して固定する）。
         env.tags.update(tag, tag_input("t1", g2)).await.unwrap();
+        // 時刻を手で入れる: g1 は [1000, 5000)、g2 は 12:00 相当の 5000 から。
+        // 値の時刻が 11:00 相当（2000 の前後）へ戻っても、g2 は候補に残る。
         sqlx::query(
-            "UPDATE tag_group_membership SET entered_at_ms = 1000 \
-             WHERE (tag_id = ? AND group_id = ?) OR tag_id = ?",
+            "UPDATE tag_group_membership SET entered_at_ms = 1000, left_at_ms = 5000              WHERE tag_id = ? AND group_id = ?",
         )
         .bind(tag)
         .bind(g1)
-        .bind(other)
         .execute(&env.pool)
         .await
         .unwrap();
         sqlx::query(
-            "UPDATE tag_group_membership SET left_at_ms = 5000 WHERE left_at_ms IS NOT NULL",
-        )
-        .execute(&env.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE tag_group_membership SET entered_at_ms = 5000 \
-             WHERE tag_id = ? AND group_id = ?",
+            "UPDATE tag_group_membership SET entered_at_ms = 5000              WHERE tag_id = ? AND group_id = ?",
         )
         .bind(tag)
         .bind(g2)
@@ -521,25 +510,12 @@ mod tests {
         .await
         .unwrap();
 
-        // 移る前だけ。
-        assert_eq!(env.overlapping(&[tag], 2000, 3000).await, vec![(tag, g1)]);
-        // 終わりちょうどが移る時刻（半開区間なので後は入らない）。
-        assert_eq!(env.overlapping(&[tag], 2000, 5000).await, vec![(tag, g1)]);
-        // 移った後だけ（始まりちょうどが移る時刻）。
-        assert_eq!(env.overlapping(&[tag], 5000, 9000).await, vec![(tag, g2)]);
-        // またぐ。
-        assert_eq!(
-            env.overlapping(&[tag], 4000, 6000).await,
-            vec![(tag, g1), (tag, g2)]
-        );
-        // 記録を始める前（開いた時刻より前）は何も無い。
-        assert!(env.overlapping(&[tag], 0, 1000).await.is_empty());
-        // 空の期間・空の tag_ids。
-        assert!(env.overlapping(&[tag], 3000, 3000).await.is_empty());
-        assert!(env.overlapping(&[], 0, i64::MAX).await.is_empty());
+        assert_eq!(env.memberships(&[tag]).await, vec![(tag, g1), (tag, g2)]);
+        // 空の tag_ids。
+        assert!(env.memberships(&[]).await.is_empty());
         // 複数のタグ・重複した tag_id。
         assert_eq!(
-            env.overlapping(&[other, tag, tag], 4000, 6000).await,
+            env.memberships(&[other, tag, tag]).await,
             vec![(tag, g1), (tag, g2), (other, g2)]
         );
     }
@@ -553,10 +529,7 @@ mod tests {
         env.tags.update(tag, tag_input("t1", g2)).await.unwrap();
         env.tags.update(tag, tag_input("t1", g1)).await.unwrap();
         assert_eq!(env.rows().await.len(), 3);
-        assert_eq!(
-            env.overlapping(&[tag], 0, i64::MAX).await,
-            vec![(tag, g1), (tag, g2)]
-        );
+        assert_eq!(env.memberships(&[tag]).await, vec![(tag, g1), (tag, g2)]);
     }
 
     /// `0029` は今の組を両端 NULL で入れ、NULL の端は無限として問い合わせに掛かる。
@@ -594,9 +567,7 @@ mod tests {
 
         let mut conn = pool.acquire().await.unwrap();
         assert_eq!(
-            memberships_overlapping(&mut conn, &[a, b], i64::MIN, i64::MIN + 1)
-                .await
-                .unwrap(),
+            memberships_of(&mut conn, &[a, b]).await.unwrap(),
             vec![(a, g), (b, g)]
         );
     }

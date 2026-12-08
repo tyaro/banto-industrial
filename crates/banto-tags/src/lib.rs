@@ -64,7 +64,9 @@
 //!   ([`membership::MEMBERSHIP_TRIGGERS_SQL`]), not in a migration: [`migrate`] re-installs
 //!   them after every run (`DROP TRIGGER IF EXISTS` → `CREATE`, idempotent), so a later
 //!   migration that rebuilds `tags` (which drops its triggers) needs no extra step.
-//!   [`memberships_overlapping`] answers "which `(tag, group)` pairs touch `[from, to)`".
+//!   [`memberships_of`] answers "which `(tag, group)` pairs has the tag ever belonged to" (not
+//!   narrowed by time: the timestamps are wall-clock and a clock that steps back breaks their
+//!   order against value times).
 //!
 //! This crate is also the first real-world proof of consuming `banto-core`/
 //! `banto-storage` via a git tag reference rather than a workspace path
@@ -102,7 +104,7 @@ pub use connection_secret::{
     SecretRefLookup, StoredSecretRow, PASSWORD_KEY, SCHEME_DPAPI_MACHINE_V1, SCHEME_PLAIN_V1,
     SECRET_REF_LEN,
 };
-pub use membership::{install_membership_triggers, memberships_overlapping};
+pub use membership::{install_membership_triggers, memberships_of};
 pub use plc_connection::{
     ConnectionSettingsInput, PlcConnection, PlcConnectionCascadeOutcome, PlcConnectionInput,
     PlcConnectionService, ALLOWED_CPU_TYPES, ALLOWED_PROTOCOLS, ALLOWED_WORD_ORDERS,
