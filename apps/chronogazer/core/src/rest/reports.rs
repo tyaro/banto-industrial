@@ -9,6 +9,8 @@
 //! | DELETE | `/api/reports/{id}`           | -                        | 204（editor 以上） |
 //! | POST   | `/api/reports/{id}/duplicate` | `ReportDuplicatePayload` | `Report`（editor 以上。名前を変えて複製） |
 //! | GET    | `/api/reports/{id}/daily?date=YYYY-MM-DD` | - | `DailyReportTable`（viewer 以上。段 2c-1、日報の計算） |
+//! | GET    | `/api/reports/{id}/monthly?month=YYYY-MM` | - | `MonthlyReportTable`（viewer 以上。段 3b、月報の計算） |
+//! | GET    | `/api/reports/{id}/yearly?year=YYYY` | - | `YearlyReportTable`（viewer 以上。段 3b、年報の計算。`year` は始まりの月がある年） |
 //!
 //! 作法は `rest::tag_integration` と同じ（読み取りはルーター全体の
 //! [`require_session_or_api_key`]、書き込みは [`ReportOps`] で editor 以上 / `config`。
@@ -31,7 +33,10 @@ use super::{require_session_or_api_key, Actor, RevisionConflictRejection};
 use crate::audit::AuditLogService;
 use crate::collect::CollectorService;
 use crate::ops::{require_configure, Via};
-use crate::reports::compute::{parse_report_date, DailyReportTable};
+use crate::reports::compute::{
+    parse_report_date, parse_report_month, parse_report_year, DailyReportTable, MonthlyReportTable,
+    YearlyReportTable,
+};
 use crate::reports::{
     audit_detail, Report, ReportDuplicatePayload, ReportPayload, ReportService, ReportSummary,
     AUDIT_RESOURCE,
@@ -362,6 +367,80 @@ pub(super) async fn daily(
     Ok(Json(state.collect.report_daily(id, date).await?))
 }
 
+/// `GET /api/reports/{id}/monthly` のクエリ。
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub(super) struct MonthlyQuery {
+    /// 対象の年月（ローカル、`YYYY-MM`）。必須。省略は形の誤りと同じ `month` の 422。
+    #[param(required = true, nullable = false)]
+    month: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/reports/{id}/monthly",
+    tag = "reports",
+    operation_id = "reports_monthly",
+    summary = "月報の計算",
+    description = "月報の帳票 `id` の `month`（ローカルの年月）の表を、2 段目の 1 時間の集計から計算して返す（各日 1 行。締めた日は 2 段目、当日は生の値から）。読み取り（`read` キーで足りる）。記録の無い欄・一部欠けた欄は印を付ける。2 段目の元が読めないときは 422（記録が無いのは 200 で `noRecord`）。",
+    params(("id" = i64, Path, description = "月報の帳票の id"), MonthlyQuery),
+    responses(
+        (status = 200, description = "月報の表", body = MonthlyReportTable),
+        (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
+        (status = 403, description = "ロールが足りない"),
+        (status = 404, description = "指定の id が無い"),
+        (status = 422, description = "月報の帳票でない・年月の誤り・UTC からのずれが正時でない月・2 段目の元が読めない（`field_errors` に理由）"),
+        (status = 500, description = "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"),
+    ),
+    security(("api_key" = [])),
+)]
+pub(super) async fn monthly(
+    State(state): State<ReportOps>,
+    Path(id): Path<i64>,
+    Query(query): Query<MonthlyQuery>,
+) -> Result<Json<MonthlyReportTable>, ApiError> {
+    let (year, month) = parse_report_month(query.month.as_deref().unwrap_or(""))?;
+    Ok(Json(state.collect.report_monthly(id, year, month).await?))
+}
+
+/// `GET /api/reports/{id}/yearly` のクエリ。
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub(super) struct YearlyQuery {
+    /// 対象の年度（始まりの月がある年、`YYYY`）。必須。省略は形の誤りと同じ `year` の 422。
+    #[param(required = true, nullable = false)]
+    year: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/reports/{id}/yearly",
+    tag = "reports",
+    operation_id = "reports_yearly",
+    summary = "年報の計算",
+    description = "年報の帳票 `id` の `year` 年度（始まりの月がある年）の表を、2 段目の 1 時間の集計から計算して返す（始まりの月から 12 か月、各月 1 行）。読み取り（`read` キーで足りる）。記録の無い欄・一部欠けた欄は印を付ける。2 段目の元が読めないときは 422（記録が無いのは 200 で `noRecord`）。",
+    params(("id" = i64, Path, description = "年報の帳票の id"), YearlyQuery),
+    responses(
+        (status = 200, description = "年報の表", body = YearlyReportTable),
+        (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
+        (status = 403, description = "ロールが足りない"),
+        (status = 404, description = "指定の id が無い"),
+        (status = 422, description = "年報の帳票でない・年度の誤り・UTC からのずれが正時でない月・2 段目の元が読めない（`field_errors` に理由）"),
+        (status = 500, description = "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"),
+    ),
+    security(("api_key" = [])),
+)]
+pub(super) async fn yearly(
+    State(state): State<ReportOps>,
+    Path(id): Path<i64>,
+    Query(query): Query<YearlyQuery>,
+) -> Result<Json<YearlyReportTable>, ApiError> {
+    let year = parse_report_year(query.year.as_deref().unwrap_or(""))?;
+    Ok(Json(state.collect.report_yearly(id, year).await?))
+}
+
 /// `/api/reports/*` のルーター（モジュール doc の表）。
 pub(super) fn reports_router(
     reports: ReportService,
@@ -379,6 +458,8 @@ pub(super) fn reports_router(
         .route("/api/reports/{id}", get(get_one).put(update).delete(delete))
         .route("/api/reports/{id}/duplicate", post(duplicate))
         .route("/api/reports/{id}/daily", get(daily))
+        .route("/api/reports/{id}/monthly", get(monthly))
+        .route("/api/reports/{id}/yearly", get(yearly))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             auth,

@@ -1533,6 +1533,78 @@
         ],
         "type": "string"
       },
+      "MonthlyReportTable": {
+        "properties": {
+          "fromMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "month": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/ReportNote"
+            },
+            "type": "array"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/ComputedPage"
+            },
+            "type": "array"
+          },
+          "reportId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/ReportDayRow"
+            },
+            "type": "array"
+          },
+          "stampLabels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "toMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "utcOffsetMs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reportId",
+          "name",
+          "title",
+          "stampLabels",
+          "revision",
+          "month",
+          "fromMs",
+          "toMs",
+          "utcOffsetMs",
+          "rows",
+          "pages",
+          "notes"
+        ],
+        "type": "object"
+      },
       "NoteKind": {
         "enum": [
           "partial",
@@ -2511,6 +2583,33 @@
         ],
         "type": "object"
       },
+      "ReportDayRow": {
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "endMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "startMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "weekday": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "startMs",
+          "endMs",
+          "date",
+          "weekday"
+        ],
+        "type": "object"
+      },
       "ReportDuplicatePayload": {
         "properties": {
           "name": {
@@ -2629,6 +2728,34 @@
         "required": [
           "tagId",
           "aggregation"
+        ],
+        "type": "object"
+      },
+      "ReportMonthRow": {
+        "properties": {
+          "endMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "month": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "startMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "year": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "startMs",
+          "endMs",
+          "year",
+          "month"
         ],
         "type": "object"
       },
@@ -3285,6 +3412,85 @@
             "type": "object"
           }
         ]
+      },
+      "YearlyReportTable": {
+        "properties": {
+          "fiscalYear": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "fromMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/ReportNote"
+            },
+            "type": "array"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/ComputedPage"
+            },
+            "type": "array"
+          },
+          "reportId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/ReportMonthRow"
+            },
+            "type": "array"
+          },
+          "stampLabels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "startMonth": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "toMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "utcOffsetMs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reportId",
+          "name",
+          "title",
+          "stampLabels",
+          "revision",
+          "fiscalYear",
+          "startMonth",
+          "fromMs",
+          "toMs",
+          "utcOffsetMs",
+          "rows",
+          "pages",
+          "notes"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -5165,6 +5371,132 @@
           }
         ],
         "summary": "帳票の写し",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/reports/{id}/monthly": {
+      "get": {
+        "description": "月報の帳票 `id` の `month`（ローカルの年月）の表を、2 段目の 1 時間の集計から計算して返す（各日 1 行。締めた日は 2 段目、当日は生の値から）。読み取り（`read` キーで足りる）。記録の無い欄・一部欠けた欄は印を付ける。2 段目の元が読めないときは 422（記録が無いのは 200 で `noRecord`）。",
+        "operationId": "reports_monthly",
+        "parameters": [
+          {
+            "description": "月報の帳票の id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "対象の年月（ローカル、`YYYY-MM`）。必須。省略は形の誤りと同じ `month` の 422。",
+            "in": "query",
+            "name": "month",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonthlyReportTable"
+                }
+              }
+            },
+            "description": "月報の表"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          },
+          "422": {
+            "description": "月報の帳票でない・年月の誤り・UTC からのずれが正時でない月・2 段目の元が読めない（`field_errors` に理由）"
+          },
+          "500": {
+            "description": "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "月報の計算",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/reports/{id}/yearly": {
+      "get": {
+        "description": "年報の帳票 `id` の `year` 年度（始まりの月がある年）の表を、2 段目の 1 時間の集計から計算して返す（始まりの月から 12 か月、各月 1 行）。読み取り（`read` キーで足りる）。記録の無い欄・一部欠けた欄は印を付ける。2 段目の元が読めないときは 422（記録が無いのは 200 で `noRecord`）。",
+        "operationId": "reports_yearly",
+        "parameters": [
+          {
+            "description": "年報の帳票の id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "対象の年度（始まりの月がある年、`YYYY`）。必須。省略は形の誤りと同じ `year` の 422。",
+            "in": "query",
+            "name": "year",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YearlyReportTable"
+                }
+              }
+            },
+            "description": "年報の表"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          },
+          "422": {
+            "description": "年報の帳票でない・年度の誤り・UTC からのずれが正時でない月・2 段目の元が読めない（`field_errors` に理由）"
+          },
+          "500": {
+            "description": "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "年報の計算",
         "tags": [
           "reports"
         ]

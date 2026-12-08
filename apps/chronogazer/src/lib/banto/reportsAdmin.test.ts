@@ -17,7 +17,10 @@ import {
 	createReport,
 	deleteReport,
 	duplicateReport,
+	getDailyReport,
+	getMonthlyReport,
 	getReport,
+	getYearlyReport,
 	listReports,
 	updateReport,
 	type ReportInput
@@ -58,6 +61,17 @@ describe('reportsAdmin（REST）', () => {
 		]);
 		expect(mocks.invokeCommand).not.toHaveBeenCalled();
 	});
+
+	it('日報・月報・年報の計算が query 付きで向く', async () => {
+		await getDailyReport(7, '2026-12-01');
+		await getMonthlyReport(8, '2026-12');
+		await getYearlyReport(9, 2026);
+		expect(mocks.httpRequest.mock.calls).toEqual([
+			['/api/reports/7/daily?date=2026-12-01', { method: 'GET' }],
+			['/api/reports/8/monthly?month=2026-12', { method: 'GET' }],
+			['/api/reports/9/yearly?year=2026', { method: 'GET' }]
+		]);
+	});
 });
 
 describe('reportsAdmin（Tauri）', () => {
@@ -79,6 +93,18 @@ describe('reportsAdmin（Tauri）', () => {
 			['reports_update', { id: 7, input }],
 			['reports_delete', { id: 7 }],
 			['reports_duplicate', { id: 7, input: { name: '写し' } }]
+		]);
+		expect(mocks.httpRequest).not.toHaveBeenCalled();
+	});
+
+	it('日報・月報・年報の計算が reports_* コマンドに向く', async () => {
+		await getDailyReport(7, '2026-12-01');
+		await getMonthlyReport(8, '2026-12');
+		await getYearlyReport(9, 2026);
+		expect(mocks.invokeCommand.mock.calls).toEqual([
+			['reports_daily', { id: 7, date: '2026-12-01' }],
+			['reports_monthly', { id: 8, month: '2026-12' }],
+			['reports_yearly', { id: 9, year: 2026 }]
 		]);
 		expect(mocks.httpRequest).not.toHaveBeenCalled();
 	});

@@ -444,6 +444,35 @@ pub fn parse_report_date(raw: &str) -> Result<LocalDate, BantoError> {
         .ok_or_else(|| validation("date", "日付は YYYY-MM-DD で指定してください"))
 }
 
+/// 口に渡る年月（`YYYY-MM`）を読む。形か月が正しくなければ `month` の検証エラー（422）。
+/// 年の範囲は計算の側（[`monthly`]）が見る。
+pub fn parse_report_month(raw: &str) -> Result<(i32, u32), BantoError> {
+    let bytes = raw.as_bytes();
+    let well_formed = bytes.len() == 7
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if i == 4 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+    let parsed = well_formed
+        .then(|| Some((raw[..4].parse::<i32>().ok()?, raw[5..].parse::<u32>().ok()?)))
+        .flatten()
+        .filter(|(_, month)| (1..=12).contains(month));
+    parsed.ok_or_else(|| validation("month", "年月は YYYY-MM で指定してください"))
+}
+
+/// 口に渡る年度（`YYYY`、始まりの月がある年）を読む。形が正しくなければ `year` の検証エラー
+/// （422）。年の範囲は計算の側（[`yearly`]）が見る。
+pub fn parse_report_year(raw: &str) -> Result<i32, BantoError> {
+    let well_formed = raw.len() == 4 && raw.bytes().all(|b| b.is_ascii_digit());
+    well_formed
+        .then(|| raw.parse::<i32>().ok())
+        .flatten()
+        .ok_or_else(|| validation("year", "年度は YYYY で指定してください"))
+}
+
 fn validation(field: &str, message: &str) -> BantoError {
     BantoError::Validation {
         field_errors: vec![field_error(field, message)],

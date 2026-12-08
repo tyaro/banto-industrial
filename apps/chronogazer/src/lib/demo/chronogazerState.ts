@@ -25,11 +25,14 @@ import type { TagThresholds, TagThresholdsInput } from '#lib/banto/tagThresholds
 import type { TagIntegration, TagIntegrationInput } from '#lib/banto/tagIntegrationAdmin.js';
 import type {
 	ComputedItem,
+	ComputedPage,
 	DailyReportTable,
+	MonthlyReportTable,
 	Report,
 	ReportInput,
 	ReportItem,
-	ReportSummary
+	ReportSummary,
+	YearlyReportTable
 } from '#lib/banto/reportsAdmin.js';
 import { demoDrivers } from './chronogazerDrivers';
 import { seedConnections, seedDisplayGroups, seedGroups, seedTags } from './chronogazerSeed';
@@ -479,14 +482,45 @@ export class ChronoGazerRegistry {
 			endMs: fromMs + (h + 1) * HOUR,
 			localHour: h
 		}));
-		const pages = report.pages.map((page) => ({
+		const pages = this.demoPages(
+			report,
+			rows,
+			(item, h) => 20 + (item.tagId % 7) + Math.sin(h / 4) * 3
+		);
+		return {
+			reportId: report.id,
+			name: report.name,
+			title: report.title ?? report.name,
+			stampLabels: report.stampLabels,
+			revision: report.revision,
+			date,
+			fromMs,
+			toMs: fromMs + 24 * HOUR,
+			utcOffsetMs: offsetMs,
+			rows,
+			pages,
+			notes: []
+		};
+	}
+
+	/**
+	 * 日報・月報・年報の模擬が共有する、ページ・項目・欄の組み立て（#1232 段 2c-1・3b）。`rows` の行
+	 * ぶんの欄を `valueAt(項目, 行)` で作り、末尾の行は欄の値から求める。`ok` の欄の `validMs` は
+	 * その行の長さ（`endMs - startMs`。月の日数や 2 月の違いに合わせる）。
+	 */
+	private demoPages(
+		report: Report,
+		rows: readonly { startMs: number; endMs: number }[],
+		valueAt: (item: ReportItem, row: number) => number
+	): ComputedPage[] {
+		return report.pages.map((page) => ({
 			heading: page.heading,
 			items: page.items.map((item): ComputedItem => {
 				const tag = this.tag(item.tagId);
-				const cells = rows.map((_, h) => ({
-					value: 20 + (item.tagId % 7) + Math.sin(h / 4) * 3,
+				const cells = rows.map((r, row) => ({
+					value: valueAt(item, row),
 					state: 'ok' as const,
-					validMs: HOUR
+					validMs: r.endMs - r.startMs
 				}));
 				const values = cells.map((c) => c.value);
 				const stat = (on: boolean, value: number) =>
@@ -510,18 +544,89 @@ export class ChronoGazerRegistry {
 				};
 			})
 		}));
+	}
+
+	/**
+	 * 月報の表の模擬（#1232 段 3b）。年月が `YYYY-MM` で月報であることだけ確かめ、JST の各日 1 行
+	 * （月の日数・曜日は正しく）に、タグと日だけで決まる値を返す。
+	 */
+	monthlyReport(id: number, month: string): MonthlyReportTable {
+		const report = this.report(id);
+		const match = /^(\d{4})-(\d{2})$/.exec(month);
+		const y = match ? +match[1] : 0;
+		const m = match ? +match[2] : 0;
+		if (!match || m < 1 || m > 12 || y < 1970 || y > 9000) {
+			throw new DemoValidationError([
+				{ field: 'month', message: '年月は YYYY-MM で指定してください' }
+			]);
+		}
+		if (report.kind !== 'monthly') {
+			throw new DemoValidationError([{ field: 'reportId', message: '月報の帳票ではありません' }]);
+		}
+		const offsetMs = 9 * 3_600_000;
+		const DAY = 86_400_000;
+		const days = new Date(Date.UTC(y, m, 0)).getUTCDate();
+		const fromMs = Date.UTC(y, m - 1, 1) - offsetMs;
+		const rows = Array.from({ length: days }, (_, d) => ({
+			startMs: fromMs + d * DAY,
+			endMs: fromMs + (d + 1) * DAY,
+			date: `${month}-${String(d + 1).padStart(2, '0')}`,
+			weekday: new Date(Date.UTC(y, m - 1, d + 1)).getUTCDay()
+		}));
 		return {
 			reportId: report.id,
 			name: report.name,
 			title: report.title ?? report.name,
 			stampLabels: report.stampLabels,
 			revision: report.revision,
-			date,
+			month,
 			fromMs,
-			toMs: fromMs + 24 * HOUR,
+			toMs: fromMs + days * DAY,
 			utcOffsetMs: offsetMs,
 			rows,
-			pages,
+			pages: this.demoPages(report, rows, (item, d) => 20 + (item.tagId % 7) + Math.sin(d / 5) * 3),
+			notes: []
+		};
+	}
+
+	/**
+	 * 年報の表の模擬（#1232 段 3b）。年度が正しく年報であることだけ確かめ、JST の始まりの月（無ければ
+	 * 4 月）から 12 か月に、タグと月だけで決まる値を返す。
+	 */
+	yearlyReport(id: number, year: number): YearlyReportTable {
+		const report = this.report(id);
+		if (!Number.isInteger(year) || year < 1970 || year > 9000) {
+			throw new DemoValidationError([{ field: 'year', message: '年度は YYYY で指定してください' }]);
+		}
+		if (report.kind !== 'yearly') {
+			throw new DemoValidationError([{ field: 'reportId', message: '年報の帳票ではありません' }]);
+		}
+		const offsetMs = 9 * 3_600_000;
+		const startMonth = report.fiscalYearStartMonth ?? 4;
+		const rows = Array.from({ length: 12 }, (_, i) => {
+			const index = startMonth - 1 + i;
+			const ry = year + Math.floor(index / 12);
+			const rm = (index % 12) + 1;
+			return {
+				startMs: Date.UTC(ry, rm - 1, 1) - offsetMs,
+				endMs: Date.UTC(ry, rm, 1) - offsetMs,
+				year: ry,
+				month: rm
+			};
+		});
+		return {
+			reportId: report.id,
+			name: report.name,
+			title: report.title ?? report.name,
+			stampLabels: report.stampLabels,
+			revision: report.revision,
+			fiscalYear: year,
+			startMonth,
+			fromMs: rows[0].startMs,
+			toMs: rows[11].endMs,
+			utcOffsetMs: offsetMs,
+			rows,
+			pages: this.demoPages(report, rows, (item, i) => 20 + (item.tagId % 7) + Math.sin(i / 2) * 3),
 			notes: []
 		};
 	}

@@ -182,6 +182,41 @@ describe('ChronoGazerRegistry（模擬の登録）', () => {
 		expect(() => r.report(1)).toThrow(DemoNotFoundError);
 	});
 
+	it('帳票の模擬: ok の欄の validMs は各行の長さ（2 月・31 日の月・日報の 1 時間）', () => {
+		const r = new ChronoGazerRegistry();
+		const mk = (kind: 'daily' | 'monthly' | 'yearly') =>
+			r.createReport({
+				name: kind,
+				kind,
+				stampLabels: [],
+				pages: [{ items: [{ tagId: 2, aggregation: 'average' as const }] }]
+			});
+		const matches = (table: {
+			rows: { startMs: number; endMs: number }[];
+			pages: { items: { cells: { state: string; validMs: number }[] }[] }[];
+		}) => {
+			const cells = table.pages[0].items[0].cells;
+			expect(cells).toHaveLength(table.rows.length);
+			cells.forEach((c, i) => {
+				expect(c.state).toBe('ok');
+				expect(c.validMs).toBe(table.rows[i].endMs - table.rows[i].startMs);
+			});
+			return cells.map((c) => c.validMs);
+		};
+		const DAY = 86_400_000;
+		expect(new Set(matches(r.dailyReport(mk('daily').id, '2026-12-01')))).toEqual(
+			new Set([3_600_000])
+		);
+		const dec = matches(r.monthlyReport(mk('monthly').id, '2026-12'));
+		expect(dec).toHaveLength(31);
+		expect(new Set(dec)).toEqual(new Set([DAY]));
+		// 年度 2026 = 2026-04〜2027-03: 2027-02 は 28 日、2026-12 は 31 日。
+		const year = matches(r.yearlyReport(mk('yearly').id, 2026));
+		expect(year[0]).toBe(30 * DAY); // 4 月
+		expect(year[8]).toBe(31 * DAY); // 12 月
+		expect(year[10]).toBe(28 * DAY); // 2027-02
+	});
+
 	it('登録は読み直す（新しい registry）と初期に戻る', () => {
 		const a = new ChronoGazerRegistry();
 		a.createTag(NEW_TAG);

@@ -256,7 +256,15 @@ async fn daily_route_returns_the_table_and_maps_request_errors() {
     assert!((23..=25).contains(&rows), "{rows}");
     let item = &table["pages"][0]["items"][0];
     assert_eq!(item["cells"].as_array().unwrap().len(), rows);
-    assert_eq!(item["cells"][0]["state"], "noRecord");
+    // 固定の今は 2026-12-08 12:00 JST。2026-12-01 の行は全部過ぎていて記録が無い。
+    assert!(
+        item["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["state"] == "noRecord"),
+        "{item}"
+    );
     assert!(item["tail"]["avg"].is_object());
     assert_eq!(item["tail"]["avg"]["outOfRange"], false);
 
@@ -328,7 +336,8 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
         pool.clone(),
         data.clone(),
         crate::test_support::drivers(),
-    );
+    )
+    .with_fixed_report_clock_for_test();
     let router = super::reports_router(
         ReportService::new(pool.clone()),
         collect,
@@ -414,5 +423,306 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
     assert_eq!(err["field_errors"][0]["field"], "date");
     assert_eq!(err["field_errors"][0]["message"], REPORT_UNREADABLE_MESSAGE);
     assert!(err.get("pages").is_none(), "表は返さない: {err}");
+    pool.close().await;
+}
+
+/// `GET /api/reports/{id}/monthly`・`/yearly`（#1232 段 3b）: viewer で読める・表の形が返る・
+/// 未認証は断る・定義が無いと 404・種類違い / query の省略・不正は 422（field が `month` / `year`）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monthly_and_yearly_routes_return_the_table_and_map_request_errors() {
+    let (router, _admin, editor, viewer, pool) = router_with_role_tokens_and_pool().await;
+    let f = fixture_on(pool.clone()).await;
+    let mk = |kind: &str| {
+        json!({
+            "name": format!("{kind}1"),
+            "kind": kind,
+            "pages": [{ "items": [{ "tagId": f.numeric, "aggregation": "average" }] }],
+        })
+    };
+    let (status, monthly) = send(
+        &router,
+        "POST",
+        "/api/reports",
+        &editor,
+        Some(mk("monthly")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{monthly}");
+    let mid = monthly["id"].as_i64().unwrap();
+    let (status, yearly) = send(&router, "POST", "/api/reports", &editor, Some(mk("yearly"))).await;
+    assert_eq!(status, StatusCode::OK, "{yearly}");
+    let yid = yearly["id"].as_i64().unwrap();
+    let (status, daily) = send(&router, "POST", "/api/reports", &editor, Some(mk("daily"))).await;
+    assert_eq!(status, StatusCode::OK, "{daily}");
+    let did = daily["id"].as_i64().unwrap();
+
+    // 月報: viewer で読める。2026-12 は 31 日、データの無い欄は noRecord。
+    let path = format!("/api/reports/{mid}/monthly?month=2026-12");
+    let (status, table) = send(&router, "GET", &path, &viewer, None).await;
+    assert_eq!(status, StatusCode::OK, "{table}");
+    assert_eq!(table["reportId"], mid);
+    assert_eq!(table["month"], "2026-12");
+    let rows = table["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 31);
+    assert_eq!(rows[0]["date"], "2026-12-01");
+    assert!(rows[0]["startMs"].is_i64() && rows[0]["endMs"].is_i64());
+    assert_eq!(rows[0]["weekday"], 2); // 2026-12-01 は火曜（0=日）
+    let item = &table["pages"][0]["items"][0];
+    // 固定の今は 2026-12-08 12:00 JST: 1〜8 日（今日を含む）は noRecord、9 日以降は pending。
+    let states: Vec<&str> = item["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states.len(), 31);
+    assert!(states[..8].iter().all(|s| *s == "noRecord"), "{states:?}");
+    assert!(states[8..].iter().all(|s| *s == "pending"), "{states:?}");
+
+    // 年報: 既定の始まりの月（4 月）から 12 行。
+    let path = format!("/api/reports/{yid}/yearly?year=2026");
+    let (status, table) = send(&router, "GET", &path, &viewer, None).await;
+    assert_eq!(status, StatusCode::OK, "{table}");
+    assert_eq!(table["reportId"], yid);
+    assert_eq!(table["fiscalYear"], 2026);
+    assert_eq!(table["startMonth"], 4);
+    let rows = table["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(
+        (rows[0]["year"].as_i64(), rows[0]["month"].as_i64()),
+        (Some(2026), Some(4))
+    );
+    assert_eq!(
+        (rows[11]["year"].as_i64(), rows[11]["month"].as_i64()),
+        (Some(2027), Some(3))
+    );
+    let item = &table["pages"][0]["items"][0];
+    // 4 月〜12 月（今月を含む）は noRecord、翌年 1〜3 月は pending。
+    let states: Vec<&str> = item["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states.len(), 12);
+    assert!(states[..9].iter().all(|s| *s == "noRecord"), "{states:?}");
+    assert!(states[9..].iter().all(|s| *s == "pending"), "{states:?}");
+
+    // 未認証は断る。
+    for path in [
+        format!("/api/reports/{mid}/monthly?month=2026-12"),
+        format!("/api/reports/{yid}/yearly?year=2026"),
+    ] {
+        let (status, _) = send(&router, "GET", &path, "bad-token", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    // query の不正・省略は 422（field 付き）。
+    for bad in [
+        "2026-13", "2026-1", "202612", "abc", "", "1969-12", "9001-01",
+    ] {
+        let path = format!("/api/reports/{mid}/monthly?month={bad}");
+        let (status, err) = send(&router, "GET", &path, &viewer, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {err}");
+        assert_eq!(err["field_errors"][0]["field"], "month", "{bad}");
+    }
+    for bad in ["26", "abcd", "", "1969", "9001", "2026-04"] {
+        let path = format!("/api/reports/{yid}/yearly?year={bad}");
+        let (status, err) = send(&router, "GET", &path, &viewer, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {err}");
+        assert_eq!(err["field_errors"][0]["field"], "year", "{bad}");
+    }
+    let (status, err) = send(
+        &router,
+        "GET",
+        &format!("/api/reports/{mid}/monthly"),
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "month が無い: {err}"
+    );
+    assert_eq!(err["field_errors"][0]["field"], "month");
+    let (status, err) = send(
+        &router,
+        "GET",
+        &format!("/api/reports/{yid}/yearly"),
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "year が無い: {err}"
+    );
+    assert_eq!(err["field_errors"][0]["field"], "year");
+
+    // 定義が無い。
+    for path in [
+        "/api/reports/9999/monthly?month=2026-12",
+        "/api/reports/9999/yearly?year=2026",
+    ] {
+        let (status, _) = send(&router, "GET", path, &viewer, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // 種類違い（月報の口に年報・日報、年報の口に月報）は 422（reportId）。
+    for path in [
+        format!("/api/reports/{yid}/monthly?month=2026-12"),
+        format!("/api/reports/{did}/monthly?month=2026-12"),
+        format!("/api/reports/{mid}/yearly?year=2026"),
+    ] {
+        let (status, err) = send(&router, "GET", &path, &viewer, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {err}");
+        assert_eq!(err["field_errors"][0]["field"], "reportId", "{path}");
+    }
+}
+
+/// 月報・年報でも「正常に読めて記録が無い（200、`noRecord`）」と「読めない元がある（422、
+/// `month` / `year`、`REPORT_UNREADABLE_PERIOD_MESSAGE`）」の違いが REST に伝わる（#1473 の持ち越し）。
+/// 構成は日報の同名の試験と同じ（UTC の 06:00・12:00 に値を置き、締めて、SQLite と Parquet を消す）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
+    use crate::reports::compute::REPORT_UNREADABLE_PERIOD_MESSAGE;
+    use crate::reports::ReportService;
+    use crate::rest::tests::router_with_role_tokens_pool_and_auth;
+    use banto_tstore::{DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
+    use std::sync::Arc;
+
+    const H: i64 = 3_600_000;
+    const JST: i64 = 9 * H;
+    let (_router, _admin, editor, viewer, pool, auth) =
+        router_with_role_tokens_pool_and_auth().await;
+    let f = fixture_on(pool.clone()).await;
+    let group = f.tags.get(f.numeric).await.unwrap().collection_group_id;
+    let dir = crate::test_support::TempDir::new();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let collect = crate::collect::CollectorService::new(
+        pool.clone(),
+        data.clone(),
+        crate::test_support::drivers(),
+    )
+    .with_fixed_report_clock_for_test();
+    let router = super::reports_router(
+        ReportService::new(pool.clone()),
+        collect,
+        crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone())),
+        auth,
+    );
+    let mut ids = Vec::new();
+    for kind in ["monthly", "yearly"] {
+        let body = json!({
+            "name": format!("{kind}1"),
+            "kind": kind,
+            "pages": [{ "items": [{ "tagId": f.numeric, "aggregation": "average" }] }],
+        });
+        let (status, created) = send(&router, "POST", "/api/reports", &editor, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        ids.push(created["id"].as_i64().unwrap());
+    }
+    // 2026-12-01 を含む月（2026-12）と年度（2026 年度 = 2026-04〜2027-03）。
+    let cases = [
+        (
+            format!("/api/reports/{}/monthly?month=2026-12", ids[0]),
+            "month",
+        ),
+        (format!("/api/reports/{}/yearly?year=2026", ids[1]), "year"),
+    ];
+
+    // 記録の無い期間: 200。固定の今（2026-12-08 12:00 JST）から決まる通りに、月報は 1〜8 日が
+    // noRecord・9 日以降が pending、年報は 4〜12 月が noRecord・1〜3 月が pending。
+    for ((path, _), n_no_record) in cases.iter().zip([8_usize, 9]) {
+        let (status, table) = send(&router, "GET", path, &viewer, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {table}");
+        let cells = table["pages"][0]["items"][0]["cells"].as_array().unwrap();
+        let states: Vec<&str> = cells.iter().map(|c| c["state"].as_str().unwrap()).collect();
+        assert_eq!(
+            states.len(),
+            if n_no_record == 8 { 31 } else { 12 },
+            "{path}"
+        );
+        assert!(
+            states[..n_no_record].iter().all(|s| *s == "noRecord"),
+            "{path}: {states:?}"
+        );
+        assert!(
+            states[n_no_record..].iter().all(|s| *s == "pending"),
+            "{path}: {states:?}"
+        );
+    }
+
+    // 2026-12-01 に値を書いて締め、SQLite を消して 2 段目の成果物を欠けさせる。
+    let day_utc = 20_788 * 86_400_000_i64; // 2026-12-01T00:00:00Z
+    let config = GroupConfig {
+        key: format!("grp:{group}"),
+        name: "g".into(),
+        period_ms: 1_000,
+        tags: vec![TagColumn {
+            key: format!("tag:{}", f.numeric),
+            name: "t".into(),
+            data_type: "f32".into(),
+            unit: None,
+            decimals: 0,
+        }],
+    };
+    let clock = Arc::new(ManualClock::new(day_utc + 6 * H, JST));
+    let writer = TsWriter::open(
+        &data,
+        StoreConfig {
+            groups: vec![config],
+        },
+        clock,
+    )
+    .await
+    .unwrap();
+    for t in [day_utc + 6 * H, day_utc + 12 * H] {
+        writer
+            .append(&format!("grp:{group}"), t, &[Some(1.0)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let place = DataPlace::Path(data.clone());
+    let report =
+        crate::archive::close_pass(&place, &ManualClock::new(day_utc + 60 * H, JST), &[], &stop)
+            .await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    for entry in std::fs::read_dir(&data).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    let mut removed = 0;
+    let mut stack = vec![data.join(crate::archive::ARCHIVE_DIR)];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "parquet") {
+                std::fs::remove_file(&p).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed > 0, "欠けさせる成果物がある");
+
+    for (path, field) in &cases {
+        let (status, err) = send(&router, "GET", path, &viewer, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {err}");
+        assert_eq!(err["field_errors"][0]["field"], *field, "{path}");
+        assert_eq!(
+            err["field_errors"][0]["message"], REPORT_UNREADABLE_PERIOD_MESSAGE,
+            "{path}"
+        );
+        assert!(err.get("pages").is_none(), "表は返さない: {err}");
+    }
     pool.close().await;
 }

@@ -1368,3 +1368,38 @@ async fn rows_from_now_on_are_pending_in_a_monthly_report() {
     assert!(s[10..].iter().all(|x| *x == CellState::Pending));
     e.f.pool.close().await;
 }
+
+/// 口の年月・年度の文字列の解釈（#1232 段 3b）。形と月の範囲だけを見て、年の範囲は計算の側。
+#[test]
+fn month_and_year_strings_are_parsed_strictly() {
+    assert_eq!(parse_report_month("2026-12").unwrap(), (2026, 12));
+    assert_eq!(parse_report_month("2026-01").unwrap(), (2026, 1));
+    for bad in [
+        "2026-13",
+        "2026-00",
+        "2026-1",
+        "202612",
+        "2026-1a",
+        "abc",
+        "",
+        "2026-12-01",
+        "+026-12",
+        " 2026-1",
+    ] {
+        match parse_report_month(bad) {
+            Err(BantoError::Validation { field_errors }) => {
+                assert_eq!(field_errors[0].field, "month", "{bad}")
+            }
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    assert_eq!(parse_report_year("2026").unwrap(), 2026);
+    for bad in ["26", "20266", "abcd", "", "-202", "+202", "2026-04"] {
+        match parse_report_year(bad) {
+            Err(BantoError::Validation { field_errors }) => {
+                assert_eq!(field_errors[0].field, "year", "{bad}")
+            }
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+}

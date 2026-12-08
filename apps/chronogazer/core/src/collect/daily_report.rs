@@ -83,7 +83,11 @@ use banto_tsquery::{TagStat, TsQuery, TsQueryError};
 use banto_tstore::LocalDate;
 
 use crate::archive::archive_root;
-use crate::reports::compute::{daily, DailyReportTable, ReportComputeError, SystemZone};
+use crate::reports::compute::{
+    daily, monthly, yearly, DailyReportTable, LocalZone, MonthlyReportTable, ReportComputeError,
+    SystemZone, YearlyReportTable,
+};
+use crate::reports::{KIND_MONTHLY, KIND_YEARLY};
 
 use super::history::{public_unit_spans, HistoryUnitSpan};
 use serde::Serialize;
@@ -490,6 +494,33 @@ impl CollectorService {
 }
 
 impl CollectorService {
+    /// 帳票の計算に渡す今（UTC ms）とタイムゾーン。本番は [`super::server_now_ms`] と
+    /// [`SystemZone`]。試験は [`Self::with_report_clock_for_test`] で固定する。
+    fn report_clock(&self) -> (i64, std::sync::Arc<dyn LocalZone>) {
+        #[cfg(test)]
+        if let Some(&(now_ms, offset_ms)) = self.inner.report_clock.get() {
+            return (
+                now_ms,
+                std::sync::Arc::new(crate::reports::compute::FixedZone(offset_ms)),
+            );
+        }
+        (super::server_now_ms(), std::sync::Arc::new(SystemZone))
+    }
+
+    /// **テスト専用**: REST の試験が使う固定の今（2026-12-08 12:00 JST = 03:00Z）とずれ（JST）で
+    /// 固定する。
+    #[cfg(test)]
+    pub(crate) fn with_fixed_report_clock_for_test(self) -> Self {
+        self.with_report_clock_for_test((20_788 + 7) * 86_400_000 + 3 * 3_600_000, 9 * 3_600_000)
+    }
+
+    /// **テスト専用**: 帳票の「今」とずれを固定する（実時計・OS のタイムゾーンに依らせない）。
+    #[cfg(test)]
+    pub(crate) fn with_report_clock_for_test(self, now_ms: i64, offset_ms: i64) -> Self {
+        let _ = self.inner.report_clock.set((now_ms, offset_ms));
+        self
+    }
+
     /// **帳票の日報の計算**（`GET /api/reports/{id}/daily` / `reports_daily`、#1232 段 2c-1）。
     /// 2 段目つきの `TsQuery` で [`crate::reports::compute::daily`] を呼ぶ。ずれは OS の
     /// タイムゾーン（[`SystemZone`]）、now は今の時刻。
@@ -502,24 +533,76 @@ impl CollectorService {
         report_id: i64,
         date: LocalDate,
     ) -> Result<DailyReportTable, BantoError> {
+        let (now_ms, zone) = self.report_clock();
+        self.run_report(
+            "帳票の日報",
+            ReportComputeError::unreadable_error,
+            move |pool, query| async move {
+                daily(&pool, &query, &*zone, report_id, date, now_ms).await
+            },
+        )
+        .await
+    }
+
+    /// **帳票の月報の計算**（`GET /api/reports/{id}/monthly` / `reports_monthly`、#1232 段 3b）。
+    /// [`crate::reports::compute::monthly`] を日報と同じ絞り・誤りの対応で呼ぶ（読めない元は
+    /// `month` の 422、[`ReportComputeError::unreadable_period_error`]）。
+    pub async fn report_monthly(
+        &self,
+        report_id: i64,
+        year: i32,
+        month: u32,
+    ) -> Result<MonthlyReportTable, BantoError> {
+        let (now_ms, zone) = self.report_clock();
+        self.run_report(
+            "帳票の月報",
+            || ReportComputeError::unreadable_period_error(KIND_MONTHLY),
+            move |pool, query| async move {
+                monthly(&pool, &query, &*zone, report_id, year, month, now_ms).await
+            },
+        )
+        .await
+    }
+
+    /// **帳票の年報の計算**（`GET /api/reports/{id}/yearly` / `reports_yearly`、#1232 段 3b）。
+    /// 月報と同じ（読めない元は `year` の 422）。`fiscal_year` は始まりの月がある年。
+    pub async fn report_yearly(
+        &self,
+        report_id: i64,
+        fiscal_year: i32,
+    ) -> Result<YearlyReportTable, BantoError> {
+        let (now_ms, zone) = self.report_clock();
+        self.run_report(
+            "帳票の年報",
+            || ReportComputeError::unreadable_period_error(KIND_YEARLY),
+            move |pool, query| async move {
+                yearly(&pool, &query, &*zone, report_id, fiscal_year, now_ms).await
+            },
+        )
+        .await
+    }
+
+    /// 帳票の計算 3 種の共通の外側。長い読み出しの絞りを通し、[`ReportComputeError`] を
+    /// 口の誤りへ写す（`label` はログの頭、`unreadable` は読めない元の 422）。
+    async fn run_report<T, F, Fut>(
+        &self,
+        label: &str,
+        unreadable: fn() -> BantoError,
+        build: F,
+    ) -> Result<T, BantoError>
+    where
+        T: Send + 'static,
+        F: FnOnce(SqlitePool, TsQuery) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ReportComputeError>> + Send + 'static,
+    {
         let ctx = &self.inner.ctx;
         let place = ctx.data_place();
         let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
-        let pool = ctx.pool.clone();
+        let fut = build(ctx.pool.clone(), query);
         let outcome = run_long_read(
             &self.inner.history_long_reads,
             HISTORY_LONG_READ_TIMEOUT,
-            async move {
-                daily(
-                    &pool,
-                    &query,
-                    &SystemZone,
-                    report_id,
-                    date,
-                    super::server_now_ms(),
-                )
-                .await
-            },
+            fut,
         )
         .await;
         let unavailable = || BantoError::Storage(REPORT_UNAVAILABLE_MESSAGE.to_owned());
@@ -527,31 +610,31 @@ impl CollectorService {
             Ok(Ok(table)) => Ok(table),
             Ok(Err(ReportComputeError::Request(err))) => Err(err),
             Ok(Err(ReportComputeError::Unreadable(detail))) => {
-                eprintln!("banto: 帳票の日報の元が読めません: {detail}");
-                Err(ReportComputeError::unreadable_error())
+                eprintln!("banto: {label}の元が読めません: {detail}");
+                Err(unreadable())
             }
             Ok(Err(ReportComputeError::Unavailable(detail))) => {
-                eprintln!("banto: 帳票の日報を読み出せませんでした: {detail}");
+                eprintln!("banto: {label}を読み出せませんでした: {detail}");
                 Err(unavailable())
             }
             Err(LongReadStop::TimedOut) => {
                 eprintln!(
-                    "banto: 帳票の日報の読み出しが{}秒以内に終わりませんでした",
+                    "banto: {label}の読み出しが{}秒以内に終わりませんでした",
                     HISTORY_LONG_READ_TIMEOUT.as_secs()
                 );
                 Err(unavailable())
             }
             Err(LongReadStop::Aborted) => {
-                eprintln!("banto: 帳票の日報の読み出しのタスクが途中で終わりました");
+                eprintln!("banto: {label}の読み出しのタスクが途中で終わりました");
                 Err(unavailable())
             }
         }
     }
 }
 
-/// 帳票の日報を読み出せなかった（理由はログだけ）ときの文言。
+/// 帳票（日報・月報・年報）を読み出せなかった（理由はログだけ）ときの文言。
 pub const REPORT_UNAVAILABLE_MESSAGE: &str =
-    "帳票の日報を読み出せませんでした。しばらくしてからもう一度試してください";
+    "帳票を読み出せませんでした。しばらくしてからもう一度試してください";
 
 #[cfg(test)]
 mod merge_tests {

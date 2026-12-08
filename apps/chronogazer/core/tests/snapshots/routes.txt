@@ -40,6 +40,8 @@ GET /api/plc-connections/{id}
 GET /api/reports
 GET /api/reports/{id}
 GET /api/reports/{id}/daily
+GET /api/reports/{id}/monthly
+GET /api/reports/{id}/yearly
 GET /api/settings/auth
 GET /api/settings/server
 GET /api/tag-integration
