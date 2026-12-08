@@ -23,9 +23,10 @@
 		dailyViewQuery,
 		itemHeading,
 		noteText,
+		parseDate,
 		parseReportId,
 		resolveDailyDate,
-		rowLabel,
+		rowLabels,
 		shiftDay,
 		tailCellView,
 		todayLocal,
@@ -34,14 +35,17 @@
 
 	const mountedAt = Date.now();
 	const id = $derived(parseReportId(page.url.searchParams.get('id')));
-	const date = $derived(resolveDailyDate(page.url.searchParams.get('date'), mountedAt));
+	// `date` が省略されたときだけ今日。明示した不正な日付は読まずに誤りを出す。
+	const resolved = $derived(resolveDailyDate(page.url.searchParams.get('date'), mountedAt));
+	const date = $derived(resolved.ok ? resolved.date : null);
+	const badDate = $derived(resolved.ok ? null : resolved.raw);
 
 	let table = $state<DailyReportTable | null>(null);
 	let loading = $state(false);
 	let error = $state<DailyViewError | null>(null);
 	let seq = 0;
-	// URL の日付が変わったら入力欄も合わせる（戻る・進む・前日・翌日）。
-	let dateDraft = $derived(date);
+	// URL の日付が変わったら入力欄も合わせる（戻る・進む・前日・翌日）。不正なら空。
+	let dateDraft = $derived(date ?? '');
 
 	async function load(reportId: number, day: string): Promise<void> {
 		const mine = ++seq;
@@ -64,7 +68,7 @@
 	$effect(() => {
 		const reportId = id;
 		const day = date;
-		if (reportId === null) {
+		if (reportId === null || day === null) {
 			seq++;
 			table = null;
 			error = null;
@@ -83,14 +87,15 @@
 	}
 
 	function applyDate(): void {
-		if (resolveDailyDate(dateDraft, mountedAt) !== dateDraft) {
-			dateDraft = date;
+		if (parseDate(dateDraft) === null) {
+			dateDraft = date ?? '';
 			return;
 		}
 		go(dateDraft);
 	}
 
 	function shift(days: number): void {
+		if (date === null) return;
 		const next = shiftDay(date, days);
 		if (next !== null) go(next);
 	}
@@ -120,7 +125,9 @@
 		</header>
 
 		<div class="controls no-print">
-			<button type="button" onclick={() => shift(-1)} disabled={loading}>前日</button>
+			<button type="button" onclick={() => shift(-1)} disabled={loading || date === null}>
+				前日
+			</button>
 			<input
 				type="date"
 				aria-label="日付"
@@ -128,14 +135,27 @@
 				onchange={applyDate}
 				disabled={loading}
 			/>
-			<button type="button" onclick={() => shift(1)} disabled={loading}>翌日</button>
+			<button type="button" onclick={() => shift(1)} disabled={loading || date === null}>
+				翌日
+			</button>
 			<button type="button" onclick={goToday} disabled={loading}> 今日 </button>
-			<button type="button" class="primary" onclick={() => void load(id, date)} disabled={loading}>
+			<button
+				type="button"
+				class="primary"
+				onclick={() => {
+					if (date !== null) void load(id, date);
+				}}
+				disabled={loading || date === null}
+			>
 				再読み込み
 			</button>
 		</div>
 
-		{#if loading}
+		{#if badDate !== null}
+			<p class="error" role="alert">
+				日付の指定が正しくありません（{badDate}）。日付を選び直してください。
+			</p>
+		{:else if loading}
 			<p class="loading" role="status">読み込んでいます。</p>
 		{:else if error?.kind === 'notFound'}
 			<p class="error" role="alert">
@@ -144,6 +164,7 @@
 		{:else if error}
 			<p class="error" role="alert">{error.message}</p>
 		{:else if table}
+			{@const labels = rowLabels(table.rows)}
 			{#each table.pages as pg, pageIndex (pageIndex)}
 				<div class="page-block">
 					{#if pg.heading}<h3>{pg.heading}</h3>{/if}
@@ -161,9 +182,9 @@
 								</tr>
 							</thead>
 							<tbody>
-								{#each table.rows as row, r (r)}
+								{#each table.rows as _row, r (r)}
 									<tr>
-										<th scope="row" class="row-head">{rowLabel(row.localHour)}</th>
+										<th scope="row" class="row-head">{labels[r]}</th>
 										{#each pg.items as it, i (i)}
 											{@const v = it.cells[r] ? cellView(it.cells[r], it) : null}
 											<td class="num" class:muted={v?.muted} title={v?.description || undefined}>

@@ -13,7 +13,7 @@ import {
 	parseReportId,
 	resolveDailyDate,
 	resolveDecimals,
-	rowLabel,
+	rowLabels,
 	shiftDay,
 	tailCellView,
 	todayLocal
@@ -92,7 +92,18 @@ describe('欄の表示', () => {
 		});
 	});
 	it('行見出しと注記', () => {
-		expect(rowLabel(0)).toBe('0 時');
+		const hours = (hs: number[]) => hs.map((localHour) => ({ localHour }));
+		const seq24 = Array.from({ length: 24 }, (_, i) => i);
+		const l24 = rowLabels(hours(seq24));
+		expect(l24).toHaveLength(24);
+		expect(l24[0]).toBe('0 時');
+		expect(l24[23]).toBe('23 時');
+		const l25 = rowLabels(hours([0, 1, 1, 2, ...seq24.slice(3)]));
+		expect(l25).toHaveLength(25);
+		expect(l25.slice(0, 4)).toEqual(['0 時', '1 時（1 回目）', '1 時（2 回目）', '2 時']);
+		const l23 = rowLabels(hours([0, 1, ...seq24.slice(3)]));
+		expect(l23).toHaveLength(23);
+		expect(l23.slice(0, 3)).toEqual(['0 時', '1 時', '3 時']);
 		const note = {
 			page: 0,
 			item: 0,
@@ -124,12 +135,14 @@ describe('日付', () => {
 		expect(shiftDay('2026-03-01', -1)).toBe('2026-02-28');
 		expect(shiftDay('bad', 1)).toBeNull();
 	});
-	it('今日は端末のローカル、URL の日付が不正なら今日', () => {
+	it('今日は端末のローカル、省略だけが今日で不正な日付は不正', () => {
 		const now = new Date(2026, 11, 8, 0, 30).getTime();
 		expect(todayLocal(now)).toBe('2026-12-08');
-		expect(resolveDailyDate(null, now)).toBe('2026-12-08');
-		expect(resolveDailyDate('2026-02-30', now)).toBe('2026-12-08');
-		expect(resolveDailyDate('2026-11-01', now)).toBe('2026-11-01');
+		expect(resolveDailyDate(null, now)).toEqual({ ok: true, date: '2026-12-08' });
+		expect(resolveDailyDate('2026-11-01', now)).toEqual({ ok: true, date: '2026-11-01' });
+		for (const bad of ['', '2026-02-30', '2026-13-01', 'abc']) {
+			expect(resolveDailyDate(bad, now)).toEqual({ ok: false, raw: bad });
+		}
 	});
 });
 

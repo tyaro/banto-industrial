@@ -14,6 +14,7 @@ import type {
 	ReportCell,
 	ReportCellState,
 	ReportNote,
+	ReportRowHead,
 	ReportTailCell
 } from '#lib/banto/reportsAdmin.js';
 
@@ -151,9 +152,21 @@ export function tailCellView(
 		: { text, mark: '', description: '', muted: false };
 }
 
-/** 行見出し（`0 時`…。夏時間の 23・25 行でもそのまま）。 */
-export function rowLabel(localHour: number): string {
-	return `${localHour} 時`;
+/**
+ * 行見出しの並び（`0 時`…。夏時間の 23 行でもそのまま）。夏時間の終わりの日のように同じ
+ * `localHour` が 2 回出るときは「N 時（1 回目）」「N 時（2 回目）」。行は時刻の順に並ぶ。
+ */
+export function rowLabels(rows: Pick<ReportRowHead, 'localHour'>[]): string[] {
+	const counts = new Map<number, number>();
+	for (const r of rows) counts.set(r.localHour, (counts.get(r.localHour) ?? 0) + 1);
+	const seen = new Map<number, number>();
+	return rows.map((r) => {
+		const total = counts.get(r.localHour) ?? 1;
+		if (total < 2) return `${r.localHour} 時`;
+		const nth = (seen.get(r.localHour) ?? 0) + 1;
+		seen.set(r.localHour, nth);
+		return `${r.localHour} 時（${nth} 回目）`;
+	});
 }
 
 export const TAIL_ROWS = [
@@ -216,9 +229,16 @@ export function shiftDay(date: string, days: number): string | null {
 	return `${pad(t.getUTCFullYear(), 4)}-${pad(t.getUTCMonth() + 1, 2)}-${pad(t.getUTCDate(), 2)}`;
 }
 
-/** URL の日付 → 表示する日付。無い・形が違う・存在しない日は今日。 */
-export function resolveDailyDate(raw: string | null, nowMs: number): string {
-	return parseDate(raw) ? (raw as string) : todayLocal(nowMs);
+/**
+ * URL の日付 → 表示する日付。省略（`null`）のときだけ今日。空文字・形が違う・存在しない日は
+ * 不正（今日にはしない）。
+ */
+export function resolveDailyDate(
+	raw: string | null,
+	nowMs: number
+): { ok: true; date: string } | { ok: false; raw: string } {
+	if (raw === null) return { ok: true, date: todayLocal(nowMs) };
+	return parseDate(raw) ? { ok: true, date: raw } : { ok: false, raw };
 }
 
 // --- query -------------------------------------------------------------------
