@@ -28,6 +28,9 @@ import {
 	canShiftNext,
 	checkRange,
 	archiveNotes,
+	gapTimeBands,
+	GAP_BAND_COLOR,
+	GAP_BAND_LABEL,
 	createHistoryFetch,
 	defaultRange,
 	fromLocalInputValue,
@@ -706,5 +709,27 @@ describe('表示・エラーの文言', () => {
 	it('不明なタグの注記は名前を挙げ、無ければ null', () => {
 		expect(unknownTagsNote([], (id) => String(id))).toBeNull();
 		expect(unknownTagsNote([3, 4], (id) => `タグ ID ${id}`)).toContain('タグ ID 3、タグ ID 4');
+	});
+});
+
+describe('gapTimeBands（欠測の帯、#1306 ③）', () => {
+	it('欠測の期間をペンごとの帯にする（両端を含むので toMs + 1、同じタグの複数ペンへ全部、ペンに無いタグは飛ばす）', () => {
+		const penIds = [trendPenId(0, 1), trendPenId(1, 2), trendPenId(2, 1)];
+		const bands = gapTimeBands(
+			[
+				{ tagId: 1, gaps: [{ fromMs: 100, toMs: 199 }] },
+				{ tagId: 9, gaps: [{ fromMs: 0, toMs: 5 }] }
+			],
+			penIds
+		);
+		expect(bands).toEqual([
+			{ fromMs: 100, toMs: 200, colorVar: GAP_BAND_COLOR, label: GAP_BAND_LABEL, penId: penIds[0] },
+			{ fromMs: 100, toMs: 200, colorVar: GAP_BAND_COLOR, label: GAP_BAND_LABEL, penId: penIds[2] }
+		]);
+	});
+
+	it('欠測が無ければ空', () => {
+		expect(gapTimeBands([], [trendPenId(0, 1)])).toEqual([]);
+		expect(gapTimeBands([{ tagId: 1, gaps: [] }], [trendPenId(0, 1)])).toEqual([]);
 	});
 });

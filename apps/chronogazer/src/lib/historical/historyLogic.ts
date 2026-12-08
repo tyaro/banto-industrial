@@ -36,6 +36,7 @@ import {
 	type Readout
 } from '../banto/collectAdmin';
 import { tagIdOfTrendPenId } from '../monitor/trendPens';
+import type { TrendTimeBand } from '@banto-industrial/trend';
 
 export interface HistoryRange {
 	fromMs: number;
@@ -505,6 +506,41 @@ export function archiveNotes(
 	notes.push(...unitMismatchNotes(input.unitMismatches, nameOf));
 	// 凡例の名前が同じタグ同士は同じ文面になる。each のキーが重複しないよう 1 つにまとめる。
 	return [...new Set(notes)];
+}
+
+/** 欠測の帯の色（控えめな文字色。帯の部品が半透明で塗る）。 */
+export const GAP_BAND_COLOR = 'var(--banto-text-muted)';
+/** 欠測の帯の名前（注記の「記録の無い期間」と同じ言い回し）。 */
+export const GAP_BAND_LABEL = '記録の無い期間';
+
+/**
+ * 欠測（[`HistoryExtras.gapTags`]）を、部品の時刻の帯（`timeBands`）にする（#1306 ③。純関数）。
+ * 帯はペンごと（`penId` 付き）。同じタグが複数のペンにあれば全部に付け、ペンに無いタグは飛ばす。
+ * 欠測の期間は両端を含むので、半開区間の帯は `toMs + 1` までにする。
+ */
+export function gapTimeBands(
+	gapTags: readonly HistoryGapTag[],
+	penIds: readonly string[]
+): TrendTimeBand[] {
+	const bands: TrendTimeBand[] = [];
+	if (gapTags.length === 0) return bands;
+	const gapsOf = new Map<number, HistoryGap[]>();
+	for (const g of gapTags) gapsOf.set(g.tagId, [...(gapsOf.get(g.tagId) ?? []), ...g.gaps]);
+	for (const penId of penIds) {
+		const tagId = tagIdOfTrendPenId(penId);
+		const gaps = tagId === null ? undefined : gapsOf.get(tagId);
+		if (!gaps) continue;
+		for (const gap of gaps) {
+			bands.push({
+				fromMs: gap.fromMs,
+				toMs: gap.toMs + 1,
+				colorVar: GAP_BAND_COLOR,
+				label: GAP_BAND_LABEL,
+				penId
+			});
+		}
+	}
+	return bands;
 }
 
 // --- 表示 --------------------------------------------------------------------

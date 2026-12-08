@@ -985,6 +985,7 @@
 									onRangeChange={(range) => trendFeed.rangeChange(range)}
 									onFollowLatest={() => trendFeed.followLatest()}
 									notices={trendNoticeLines}
+									gapTags={trendFeedCurrent ? trendFeed.gapTags : []}
 									historyLoading={trendFeedCurrent && trendFeed.historyState === 'loading'}
 									nowMs={trendFeed.nowMs}
 									bind:width={trendWidth}
