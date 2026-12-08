@@ -78,6 +78,10 @@ pub(crate) struct FilePlan {
     /// this file (`tstore_columns.unit`; `None` = no unit, or the tag is not
     /// in this file) - `crate::units`.
     pub(crate) units: Vec<Option<String>>,
+    /// Same length/order as `columns`: each requested tag's stored
+    /// `data_type` in this file (`tstore_columns.data_type`; `None` = not in
+    /// this file) - the rows read of #1232 (`crate::rows`).
+    pub(crate) data_types: Vec<Option<String>>,
 }
 
 /// Open one listed data file read-only through its [`DataPlace`] (#623 PR7):
@@ -151,12 +155,13 @@ pub(crate) async fn plan_file(
     let path = info.path.as_path();
     let file = open_file(place, info).await?;
     match plan_opened(&file, path, group_key, tag_keys).await {
-        Ok(Some((table_name, period_ms, columns, units))) => Ok(Some(FilePlan {
+        Ok(Some((table_name, period_ms, columns, units, data_types))) => Ok(Some(FilePlan {
             file,
             table_name,
             period_ms,
             columns,
             units,
+            data_types,
         })),
         Ok(None) => {
             file.close().await;
@@ -206,12 +211,13 @@ pub(crate) async fn plan_routed_file(
     }
     .await;
     match checked {
-        Ok(Some((table_name, period_ms, columns, units))) => Ok(Some(FilePlan {
+        Ok(Some((table_name, period_ms, columns, units, data_types))) => Ok(Some(FilePlan {
             file,
             table_name,
             period_ms,
             columns,
             units,
+            data_types,
         })),
         Ok(None) => {
             file.close().await;
@@ -224,7 +230,13 @@ pub(crate) async fn plan_routed_file(
     }
 }
 
-type PlanParts = (String, i64, Vec<Option<String>>, Vec<Option<String>>);
+type PlanParts = (
+    String,
+    i64,
+    Vec<Option<String>>,
+    Vec<Option<String>>,
+    Vec<Option<String>>,
+);
 
 async fn plan_opened(
     file: &ReadOnlyFile,
@@ -265,37 +277,48 @@ async fn plan_opened(
     }
 
     let column_rows = sqlx::query(
-        "SELECT column_name, tag_key, unit FROM tstore_columns WHERE group_key = ? ORDER BY column_index ASC",
+        "SELECT column_name, tag_key, unit, data_type FROM tstore_columns WHERE group_key = ? ORDER BY column_index ASC",
     )
     .bind(group_key)
     .fetch_all(pool)
     .await
     .map_err(|e| incompatible(path, e))?;
 
-    let mut by_tag_key: std::collections::HashMap<String, (String, Option<String>)> =
+    let mut by_tag_key: std::collections::HashMap<String, (String, Option<String>, String)> =
         std::collections::HashMap::with_capacity(column_rows.len());
     for row in column_rows {
         let column_name: String = row.get("column_name");
         let tag_key: String = row.get("tag_key");
         let unit: Option<String> = row.get("unit");
+        let data_type: String = row.get("data_type");
         if !is_safe_column_name(&column_name) {
             return Err(TsQueryError::UnsafeIdentifier {
                 path: path.to_path_buf(),
                 identifier: column_name,
             });
         }
-        by_tag_key.insert(tag_key, (column_name, unit));
+        by_tag_key.insert(tag_key, (column_name, unit, data_type));
     }
 
-    let (columns, units) = tag_keys
-        .iter()
-        .map(|tag_key| match by_tag_key.get(tag_key) {
-            Some((column, unit)) => (Some(column.clone()), unit.clone()),
-            None => (None, None),
-        })
-        .unzip();
+    let mut columns = Vec::with_capacity(tag_keys.len());
+    let mut units = Vec::with_capacity(tag_keys.len());
+    let mut data_types = Vec::with_capacity(tag_keys.len());
+    for tag_key in tag_keys {
+        match by_tag_key.get(tag_key) {
+            Some((column, unit, data_type)) => {
+                columns.push(Some(column.clone()));
+                units.push(unit.clone());
+                data_types.push(Some(data_type.clone()));
+            }
+            None => {
+                columns.push(None);
+                units.push(None);
+                data_types.push(None);
+            }
+        }
+    }
 
-    Ok(Some((table_name, period_ms, columns, units)))
+    Ok(Some((table_name, period_ms, columns, units, data_types)))
 }
 
 pub(crate) fn incompatible(path: &Path, err: sqlx::Error) -> TsQueryError {

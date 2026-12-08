@@ -84,6 +84,15 @@ pub enum TsQueryError {
     /// internal).
     #[error("2 段目の置き場を読めません: {path}: {message}")]
     Archive { path: PathBuf, message: String },
+
+    /// [`crate::TsQuery::read_rows`]（#1232 段 2a）で、タグ `tag_key` の 1 時間の集計を行に
+    /// 合わせられなかった（`banto_tarchive::roll_up` の誤り: 積算の設定が正しくない、合わせた値が
+    /// 有限でない、読み分けで解けなかった時刻の重なり）。
+    #[error("タグ {tag_key} の集計を行に合わせられません: {source}")]
+    Rollup {
+        tag_key: String,
+        source: banto_tarchive::RollupError,
+    },
 }
 
 impl From<sqlx::Error> for TsQueryError {

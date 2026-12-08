@@ -113,8 +113,8 @@ pub use agg_read::{
 pub use agg_route::{route_aggregate, AggRouteError, AggSegment, AggTier};
 pub use aggregate::{
     bucket_ms_of, bucket_start, is_bool_data_type, temp_artifact_name, AggFileMetadata,
-    AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter, AGG_FORMAT_VERSION,
-    AGG_METADATA_KEY, BOOL_DATA_TYPES, HOUR_MS, MINUTE_MS,
+    AggPieceBuilder, AggregateArtifacts, AggregateWriter, GroupArtifacts, GroupWriter,
+    AGG_FORMAT_VERSION, AGG_METADATA_KEY, BOOL_DATA_TYPES, HOUR_MS, MINUTE_MS,
 };
 pub use cleanup::{
     markers_to_read, parse_generation_file_name, plan_generation_cleanup, GenerationFileName,

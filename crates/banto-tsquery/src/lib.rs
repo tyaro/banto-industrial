@@ -31,6 +31,16 @@
 //! them). The other query methods do not read the archive yet (later steps
 //! of #1306's read wiring).
 //!
+//! ## 任意の行の区間で 1 時間の集計を合わせる（#1232 段 2a）
+//!
+//! [`TsQuery::read_rows`] は帳票（日報・月報・年報）の行の読み手の、帳票によらない部分:
+//! UTC の正時にそろった任意の長さの行（23・25 時間の日も）ごとに、締めた元は 2 段目の `agg1h`、
+//! 締める前の元は SQLite の生の値から同じ形にその場で集計した 1 時間の集計の行を
+//! `banto_tarchive::roll_up` で合わせ、積算のカウンタの差分を行の境をまたいで続ける。時刻の
+//! 重なる元（同じグループ・#1437 のグループをまたぐもの）は生の値から突き合わせ直す。帳票の
+//! こと（集計の種類・末尾の行・欠測の印・注記）は呼ぶ側（ChronoGazer の `chronogazer_core`）に
+//! 置く（オーナー決定 2026-12-08）。設計は [`mod@rows`] の冒頭。
+//!
 //! ## Why a `min`/`max` envelope, not averaged decimation
 //!
 //! A recorder's entire value proposition over a fixed-interval chart is
@@ -58,6 +68,7 @@
 //!   (only with [`TsQuery::with_archive`]).
 //! - [`aggregate`][]: [`TsQuery::aggregate`].
 //! - [`stats`][]: [`TsQuery::read_binned_stats`].
+//! - [`rows`][]: [`TsQuery::read_rows`]（#1232 段 2a、帳票の行の読み）.
 //! - [`catalog`][]: [`TsQuery::catalog`].
 //! - [`types`][]: every public result shape.
 //! - [`error`][]: [`TsQueryError`].
@@ -70,19 +81,23 @@ mod decimate;
 mod files;
 mod plan;
 mod raw;
+mod rows;
 mod stats;
 mod types;
 mod units;
 
 pub mod error;
 
+/// [`TsQuery::read_rows`] の積算の見方・前の値・行の値（`banto_tarchive::roll_up` の型をそのまま）。
+pub use banto_tarchive::{Integration, PrevValue, RolledBucket, RollupError};
 pub use decimate::MAX_TARGET_BINS;
 pub use error::TsQueryError;
 pub use raw::DEFAULT_MAX_RAW_ROWS;
 pub use stats::{MAX_STAT_BINS, MAX_STAT_CELLS};
 pub use types::{
     Bin, BinValue, BinnedStats, Catalog, DecimatedRange, GroupCatalogEntry, RawGap, RawRange,
-    RawRow, StatBin, TagAggregate, TagCatalogEntry, TagStat, UnitSpan,
+    RawRow, RowRange, RowTag, RowValue, StatBin, TagAggregate, TagCatalogEntry, TagRows, TagStat,
+    UnitSpan,
 };
 
 use std::path::{Path, PathBuf};
@@ -336,6 +351,41 @@ impl TsQuery {
             to_ms,
             bin_ms,
             fold,
+        )
+        .await
+    }
+
+    /// 任意の行の区間で 1 時間の集計を合わせ、積算を行の境で続ける（#1232 段 2a。設計は
+    /// [`mod@rows`] の冒頭）。`group_keys` のすべてのグループで `tags` を読み（同じタグが別の
+    /// グループへ移った履歴も合わせる。#1437）、`rows`（昇順・重ならない・両端が UTC の正時の
+    /// `[start_ms, end_ms)`）ごとに [`TagRows::rows`] を返す（`tags` の順）。リングカウンタの
+    /// 最初の行の前の値は、最初の行の頭から `prev_lookback_ms` までさかのぼって探す（帳票は
+    /// 31 日。見つからなければ [`TagRows::prev_not_found`]）。
+    ///
+    /// [`Self::with_archive`] が要る（無ければ [`TsQueryError::InvalidInput`]）。正時にそろわない
+    /// 区間・昇順でない区間・グループの鍵が無い・負の上限も [`TsQueryError::InvalidInput`]、
+    /// 積算の設定の誤り・合わせた値が有限でないなどは [`TsQueryError::Rollup`]。古い値を隠しうる
+    /// 読めない元は [`TsQueryError::Archive`]、隠さなかった元は [`TagRows::unreadable`]。
+    pub async fn read_rows(
+        &self,
+        group_keys: &[String],
+        tags: &[RowTag],
+        rows: &[RowRange],
+        prev_lookback_ms: i64,
+    ) -> Result<Vec<TagRows>, TsQueryError> {
+        let Some(root) = &self.archive else {
+            return Err(TsQueryError::InvalidInput(
+                "read_rows には 2 段目の置き場（with_archive）が要ります".to_string(),
+            ));
+        };
+        rows::read_rows(
+            &self.place,
+            root,
+            group_keys,
+            tags,
+            rows,
+            prev_lookback_ms,
+            archive_decimate::Budgets::default(),
         )
         .await
     }
