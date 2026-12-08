@@ -28,7 +28,14 @@
 // - 安全側: グラフが無い（`cargo metadata` の失敗）・`crates/` の下でどのパッケージ
 //   にも属さないパス・届く先が workspace の `RDEPS_FULL_RATIO` 以上、のどれでも
 //   従来どおり Rust workspace 全体 + 両 E2E（`rust_all`）に倒す。`proto/`・`.cargo/`・
-//   `.config/`・root の Cargo.toml / Cargo.lock・toolchain も従来どおり `rust_all`。
+//   `.config/`・toolchain も従来どおり `rust_all`。
+// - **root の Cargo.lock・Cargo.toml は、差分（PR の `HEAD^1`→`HEAD`、`analyzeCargoDiff()`）が
+//   workspace の中だけなら、変わったパッケージ（と逆依存）に絞る**（2026-12-09）。絞るのは
+//   次のときだけ: Cargo.lock は変わった `[[package]]` の塊がすべて `source`・`checksum` を
+//   持たないグラフ内のパッケージで、版の行が書き換わっていない（塊の追加・削除・
+//   dependencies の並びの変更は可）。Cargo.toml は `[workspace] members` の配列の `"path",`
+//   行の追加だけ。外部の crate・版・`[workspace.dependencies]`・profile・lints・消された
+//   members、差分が取れない・読めない・想定外の形は、すべて従来どおり `rust_all`。
 // - **Cargo の依存に現れない結び付き**（`include_str!` で別パッケージのファイルを
 //   読むなど）はグラフに出ない。今あるもの（banto-tagclient のテストが
 //   banto-hub-core の stream.rs を読む）は RUST_PACKAGES.hub で拾っており、
@@ -440,11 +447,12 @@ export function classifyAreas(files) {
  * @param {Record<string, boolean>} areas
  * @param {Array<{ file: string, areas: string[], why: string, package?: string }>} matches
  * @param {RustGraph | null} graph
+ * @param {string[]} [extra] root の Cargo.lock・Cargo.toml の差分から出た、変わった workspace のパッケージ
  * @returns {{ changed: string[], affected: string[], fallback: string | null }}
  */
-function resolveCrates(areas, matches, graph) {
+function resolveCrates(areas, matches, graph, extra = []) {
 	/** @type {Set<string>} */
-	const changed = new Set();
+	const changed = new Set(extra);
 	/** @type {string | null} */
 	let fallback = null;
 	for (const m of matches) {
@@ -471,6 +479,152 @@ function resolveCrates(areas, matches, graph) {
 	}
 	return { changed: [...changed].sort(), affected: [...affected].sort(), fallback };
 }
+
+/**
+ * root の Cargo.lock・Cargo.toml の差分が workspace の中だけに収まるかを判定する（純関数）。
+ * 収まれば、変わった workspace のパッケージ名を返す。**少しでも読めない・想定外なら
+ * `ok: false`（呼び出し側は `rust_all` に倒す）。**
+ *
+ * `diff` は `git diff -U1000000 --no-renames <base> <head> -- Cargo.lock Cargo.toml` の出力
+ * （文脈を全部つけた 1 ファイル 1 hunk の形。ci.yml の diff ステップ）。`files` は変更ファイルの
+ * うち root の Cargo.lock / Cargo.toml だけ（差分にそれ以外・足りないファイルがあれば失敗）。
+ * - Cargo.lock: 変わった `[[package]]` の塊のすべてが、`source` を持たず（workspace のパッケージ）、
+ *   `checksum` を持たず、グラフに実在し、版の行を書き換えていないこと。塊の追加・削除・
+ *   `dependencies` の並びの変更は、その塊のパッケージが変わったとみなす。
+ *   塊の外の行（`version = 4` の先頭など）が変わったら失敗。
+ * - Cargo.toml: 変わった行がすべて `[workspace]` の `members = [` の配列の中の
+ *   `"path",` の 1 行（glob でない）で、足されたパスがグラフのパッケージの dir に当たること。
+ *   消された members は名前を引けないので失敗にする（安全側）。
+ * @param {string | null | undefined} diff
+ * @param {string[]} files
+ * @param {RustGraph | null} graph
+ * @returns {{ ok: true, packages: string[] } | { ok: false, reason: string }}
+ */
+export function analyzeCargoDiff(diff, files, graph) {
+	const fail = (/** @type {string} */ reason) => ({ ok: false, reason });
+	if (!graph) return fail('依存グラフが無い');
+	if (typeof diff !== 'string' || diff.trim() === '') return fail('Cargo の差分が取れていない');
+	const known = new Set(graph.packages.map((p) => p.name));
+	const byDir = new Map(graph.packages.map((p) => [p.dir, p.name]));
+	/** @type {Map<string, string[]>} */
+	const sections = new Map();
+	for (const part of diff.split(/^diff --git /m).filter((s) => s.trim() !== '')) {
+		const m = /^a\/(\S+) b\/(\S+)\n/.exec(part);
+		if (!m || m[1] !== m[2]) return fail('差分の見出しを読めない');
+		if (sections.has(m[1])) return fail('同じファイルの差分が 2 つある');
+		const lines = part.split('\n');
+		if (lines.at(-1) === '') lines.pop();
+		const hunks = lines.map((l, i) => (l.startsWith('@@') ? i : -1)).filter((i) => i >= 0);
+		if (hunks.length !== 1) return fail(`${m[1]} の差分が 1 つの hunk でない`);
+		if (lines.slice(0, hunks[0]).some((l) => /^(new|deleted) file mode|^Binary|^rename /.test(l)))
+			return fail(`${m[1]} が追加・削除・バイナリ`);
+		sections.set(
+			m[1],
+			lines.slice(hunks[0] + 1).filter((l) => !l.startsWith('\\'))
+		);
+	}
+	const want = [...new Set(files)].sort();
+	if ([...sections.keys()].sort().join('\n') !== want.join('\n'))
+		return fail('差分のファイルが変更ファイルの一覧と合わない');
+	/** @type {Set<string>} */
+	const changed = new Set();
+	for (const [file, lines] of sections) {
+		if (lines.some((l) => !/^[ +-]/.test(l) && l !== '')) return fail(`${file} の行の形が想定外`);
+		const r = file === 'Cargo.lock' ? lockPackages(lines, known) : tomlMembers(lines, byDir);
+		if (!r.ok) return r;
+		for (const n of r.packages) changed.add(n);
+	}
+	return { ok: true, packages: [...changed].sort() };
+}
+
+/**
+ * @param {string[]} lines 全文脈の hunk の行（先頭 1 文字が ` `・`+`・`-`）
+ * @param {Set<string>} known グラフのパッケージ名
+ * @returns {{ ok: true, packages: string[] } | { ok: false, reason: string }}
+ */
+function lockPackages(lines, known) {
+	const fail = (/** @type {string} */ reason) => ({ ok: false, reason: `Cargo.lock: ${reason}` });
+	/** @type {string[][]} */
+	const blocks = [[]];
+	for (const l of lines) {
+		if (l.slice(1) === '') blocks.push([]);
+		else blocks.at(-1)?.push(l);
+	}
+	/** @type {Set<string>} */
+	const changed = new Set();
+	for (const b of blocks.filter((x) => x.length > 0)) {
+		if (!b.some((l) => l[0] !== ' ')) continue;
+		if (!b.some((l) => l.slice(1) === '[[package]]')) return fail('塊の外の行が変わった');
+		const text = (/** @type {string} */ l) => l.slice(1);
+		if (b.some((l) => /^(source|checksum) = /.test(text(l))))
+			return fail('外部の crate が変わった');
+		const names = new Set(
+			b.map((l) => /^name = "([^"]+)"$/.exec(text(l))?.[1]).filter((n) => n !== undefined)
+		);
+		if (names.size !== 1) return fail('塊の名前が 1 つに決まらない');
+		const [name] = names;
+		if (!known.has(/** @type {string} */ (name)))
+			return fail(`${name} は workspace のパッケージでない`);
+		const ver = (/** @type {string} */ c) =>
+			b.some((l) => l[0] === c && /^version = "/.test(text(l)));
+		if (ver('+') && ver('-')) return fail(`${name} の版が変わった`);
+		changed.add(/** @type {string} */ (name));
+	}
+	return { ok: true, packages: [...changed] };
+}
+
+/**
+ * @param {string[]} lines
+ * @param {Map<string, string>} byDir ディレクトリ → パッケージ名
+ * @returns {{ ok: true, packages: string[] } | { ok: false, reason: string }}
+ */
+function tomlMembers(lines, byDir) {
+	const fail = (/** @type {string} */ reason) => ({ ok: false, reason: `Cargo.toml: ${reason}` });
+	let section = '';
+	let inMembers = false;
+	/** @type {string[]} */
+	const packages = [];
+	for (const l of lines) {
+		const t = l.slice(1).trim();
+		const edited = l[0] === '+' || l[0] === '-';
+		if (/^\[.*\]$/.test(t)) {
+			if (edited) return fail('テーブルの見出しが変わった');
+			section = t;
+			inMembers = false;
+			continue;
+		}
+		if (section === '[workspace]' && !inMembers && /^members\s*=\s*\[\s*$/.test(t)) {
+			if (edited) return fail('members の見出しが変わった');
+			inMembers = true;
+			continue;
+		}
+		if (inMembers) {
+			if (t === ']') {
+				if (edited) return fail('members の閉じが変わった');
+				inMembers = false;
+				continue;
+			}
+			if (!edited) continue;
+			const m = /^"([^"*?[\]\\]+)",?\s*(#.*)?$/.exec(t);
+			if (!m) return fail('members の行を読めない');
+			if (l[0] === '-') return fail('members から消えたパッケージは名前を引けない');
+			const name = byDir.get(posix.normalize(m[1]));
+			if (!name) return fail(`members の ${m[1]} がグラフにない`);
+			packages.push(name);
+			continue;
+		}
+		if (edited) return fail('members の外が変わった');
+	}
+	return { ok: true, packages };
+}
+
+/**
+ * 変更ファイルのうち、root の Cargo.lock・Cargo.toml。
+ * @param {string[]} files
+ */
+export const rootCargoFiles = (files) => [
+	...new Set(files.map(normalizePath).filter((f) => f === 'Cargo.lock' || f === 'Cargo.toml'))
+];
 
 /** #1409: run_wasm のとき rust_args の末尾に足す feature（host の `wasm-test-fixtures`）。 */
 const WASM_FEATURES_ARG = '--features banto-hub-host/wasm-test-fixtures';
@@ -568,7 +722,7 @@ export function derive(a, crateAffected = [], opts = {}) {
  *   `files` が null のとき（差分が取れなかった）はフル CI。`graph` は Rust の依存
  *   グラフ（`graphFromMetadata()`）。null なら `crates/` の変更は workspace 全体。
  */
-export function classify({ event, files, graph = null }) {
+export function classify({ event, files, graph = null, cargoDiff = null }) {
 	const { areas, matches } = classifyAreas(files ?? []);
 	// push（main）は、変更が docs だけのときに限りフルにしない（#ci-speed、2026-11-23）。
 	const docsOnlyPush =
@@ -585,7 +739,29 @@ export function classify({ event, files, graph = null }) {
 				? 'push（main・タグ）は docs だけの変更でない限りフル CI'
 				: `${event} イベント（PR 以外）はフル CI`;
 	if (forced) areas.full = true;
-	const crates = resolveCrates(areas, matches, graph);
+	// root の Cargo.lock・Cargo.toml が workspace の中だけの変更なら、rust_all でなく
+	// 変わったパッケージ（と逆依存）に絞る。読めない・外部の crate が絡むときは rust_all のまま。
+	/** @type {string[]} */
+	let cargoPackages = [];
+	/** @type {string | null} */
+	let cargoNote = null;
+	const cargoFiles = rootCargoFiles(files ?? []);
+	if (cargoFiles.length > 0) {
+		const r = analyzeCargoDiff(cargoDiff, cargoFiles, graph);
+		if (r.ok) {
+			cargoPackages = r.packages;
+			for (const m of matches) {
+				if (!cargoFiles.includes(m.file)) continue;
+				m.areas = [];
+				m.why = `workspace の中だけの変更（${r.packages.join(', ') || 'パッケージなし'}）`;
+			}
+			areas.rust_all = matches.some((m) => m.areas.includes('rust_all'));
+		} else {
+			cargoNote = `Cargo.lock / Cargo.toml は全体に倒した（${r.reason}）`;
+		}
+	}
+	const crates = resolveCrates(areas, matches, graph, cargoPackages);
+	if (cargoNote && areas.rust_all) crates.fallback ??= cargoNote;
 	return {
 		areas,
 		matches,
@@ -617,18 +793,36 @@ function main() {
 	if (filesPath && process.env.CI_DIFF_OK === 'true') {
 		files = readFileSync(filesPath, 'utf8').split('\n');
 	}
-	// グラフは PR で crates/ に触れたときだけ読む（push はフルか docs だけなので要らない）。
-	// 読めなければ null のまま = crates/ の変更は workspace 全体に倒れる。
+	// root の Cargo.lock・Cargo.toml の差分（ci.yml の diff ステップが書く）。取れなければ
+	// null = その 2 ファイルは rust_all に倒れる。
+	/** @type {string | null} */
+	let cargoDiff = null;
+	const cargoDiffPath = process.env.CI_CARGO_DIFF;
+	if (cargoDiffPath && process.env.CI_CARGO_DIFF_OK === 'true') {
+		try {
+			cargoDiff = readFileSync(cargoDiffPath, 'utf8');
+		} catch {
+			cargoDiff = null;
+		}
+	}
+	// グラフは PR で crates/ か root の Cargo.lock・Cargo.toml に触れたときだけ読む（push は
+	// フルか docs だけなので要らない）。読めなければ null のまま = 全体に倒れる。
 	/** @type {RustGraph | null} */
 	let graph = null;
-	if (event === 'pull_request' && files && touchesCrates(files)) {
+	if (
+		event === 'pull_request' &&
+		files &&
+		(touchesCrates(files) || rootCargoFiles(files).length > 0)
+	) {
 		try {
 			graph = loadRustGraph(fileURLToPath(new URL('../../', import.meta.url)));
 		} catch (e) {
-			console.log(`::warning::cargo metadata に失敗したので crates/ の変更は全体で流す: ${e}`);
+			console.log(
+				`::warning::cargo metadata に失敗したので crates/・Cargo.lock の変更は全体で流す: ${e}`
+			);
 		}
 	}
-	const result = classify({ event, files, graph });
+	const result = classify({ event, files, graph, cargoDiff });
 
 	const lines = [
 		...AREAS.map((a) => `${a}=${result.areas[a]}`),
