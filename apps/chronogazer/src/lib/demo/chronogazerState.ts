@@ -23,6 +23,7 @@ import {
 } from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholds, TagThresholdsInput } from '#lib/banto/tagThresholdsAdmin.js';
 import type { TagIntegration, TagIntegrationInput } from '#lib/banto/tagIntegrationAdmin.js';
+import type { Report, ReportInput, ReportItem, ReportSummary } from '#lib/banto/reportsAdmin.js';
 import { demoDrivers } from './chronogazerDrivers';
 import { seedConnections, seedDisplayGroups, seedGroups, seedTags } from './chronogazerSeed';
 
@@ -93,10 +94,12 @@ export class ChronoGazerRegistry {
 	thresholds: TagThresholds[] = [];
 	integrations: TagIntegration[] = [];
 	displayGroups: DisplayGroup[] = seedDisplayGroups();
+	reports: Report[] = [];
 	readonly drivers: DriverInfo[] = demoDrivers();
 	#nextConnectionId = 1 + Math.max(0, ...this.connections.map((c) => c.id));
 	#nextGroupId = 1 + Math.max(0, ...this.groups.map((g) => g.id));
 	#nextTagId = 1 + Math.max(0, ...this.tags.map((t) => t.id));
+	#nextReportId = 1;
 
 	connection(id: number): PlcConnection | undefined {
 		return this.connections.find((c) => c.id === id);
@@ -420,5 +423,129 @@ export class ChronoGazerRegistry {
 		};
 		this.integrations = [...this.integrations.filter((t) => t.tagId !== tagId), updated];
 		return updated;
+	}
+
+	// --- 帳票の定義（#1232 段 1b）-------------------------------------------
+	// 本物（`apps/chronogazer/core/src/reports.rs`）の要点だけ: 名前（必須・一意）、種類、
+	// ページに項目 1 つ以上、タグの存在、版（更新は `expectedRevision` 必須）。集計とタグの型の
+	// 組み合わせなど細かい検証は再現しない。
+
+	reportSummaries(): ReportSummary[] {
+		return this.reports.map((r) => ({
+			id: r.id,
+			name: r.name,
+			kind: r.kind,
+			enabled: r.enabled,
+			title: r.title,
+			revision: r.revision,
+			pageCount: r.pages.length,
+			itemCount: r.pages.reduce((n, p) => n + p.items.length, 0),
+			updatedAt: r.updatedAt
+		}));
+	}
+
+	report(id: number): Report {
+		const found = this.reports.find((r) => r.id === id);
+		if (!found) throw new DemoNotFoundError('reports', id);
+		return found;
+	}
+
+	#buildReport(id: number, input: ReportInput, revision: number, createdAt: string): Report {
+		const errors: FieldError[] = nameErrors((input.name ?? '').trim());
+		const name = (input.name ?? '').trim();
+		if (name && this.reports.some((r) => r.name === name && r.id !== id)) {
+			errors.push({ field: 'name', message: '既に使用されています' });
+		}
+		if (!['daily', 'monthly', 'yearly'].includes(input.kind)) {
+			errors.push({ field: 'kind', message: 'daily・monthly・yearly のどれかにしてください' });
+		}
+		const pages = (input.pages ?? []).map((page, p) => {
+			if (page.items.length === 0) {
+				errors.push({
+					field: `pages[${p}].items`,
+					message: 'ページには項目が 1 つ以上必要です'
+				});
+			}
+			return {
+				heading: page.heading?.trim() || null,
+				items: page.items.map((item, i): ReportItem => {
+					if (!this.tag(item.tagId)) {
+						errors.push({
+							field: `pages[${p}].items[${i}].tagId`,
+							message: `タグ（ID ${item.tagId}）が見つかりません`
+						});
+					}
+					if (item.aggregation !== 'average' && !item.unit?.trim()) {
+						errors.push({
+							field: `pages[${p}].items[${i}].unit`,
+							message: '積算と 1 だった時間は単位が必要です'
+						});
+					}
+					const all = item.aggregation !== 'average';
+					return {
+						tagId: item.tagId,
+						heading: item.heading?.trim() || null,
+						aggregation: item.aggregation,
+						unit: item.unit?.trim() || null,
+						decimals: item.aggregation === 'on_time' ? null : (item.decimals ?? null),
+						tailMax: item.tailMax ?? true,
+						tailMin: item.tailMin ?? true,
+						tailAvg: item.tailAvg ?? true,
+						tailSum: item.tailSum ?? all
+					};
+				})
+			};
+		});
+		if (errors.length > 0) throw new DemoValidationError(errors);
+		const now = new Date().toISOString();
+		return {
+			id,
+			name,
+			kind: input.kind,
+			enabled: input.enabled ?? true,
+			title: input.title?.trim() || null,
+			stampLabels: (input.stampLabels ?? []).map((l) => l.trim()),
+			fiscalYearStartMonth: input.kind === 'yearly' ? (input.fiscalYearStartMonth ?? 4) : null,
+			pages,
+			revision,
+			createdAt,
+			updatedAt: now
+		};
+	}
+
+	createReport(input: ReportInput): Report {
+		const id = this.#nextReportId;
+		const created = this.#buildReport(id, input, 1, new Date().toISOString());
+		this.#nextReportId += 1;
+		this.reports = [...this.reports, created];
+		return created;
+	}
+
+	updateReport(id: number, input: ReportInput): Report {
+		const current = this.report(id);
+		if (input.expectedRevision === undefined || input.expectedRevision !== current.revision) {
+			throw revisionConflict();
+		}
+		const updated = this.#buildReport(id, input, current.revision + 1, current.createdAt);
+		this.reports = this.reports.map((r) => (r.id === id ? updated : r));
+		return updated;
+	}
+
+	deleteReport(id: number): void {
+		this.report(id);
+		this.reports = this.reports.filter((r) => r.id !== id);
+	}
+
+	duplicateReport(id: number, name: string): Report {
+		const source = this.report(id);
+		const copy = this.#buildReport(
+			this.#nextReportId,
+			{ ...source, name, stampLabels: source.stampLabels, expectedRevision: undefined },
+			1,
+			new Date().toISOString()
+		);
+		this.#nextReportId += 1;
+		this.reports = [...this.reports, copy];
+		return copy;
 	}
 }

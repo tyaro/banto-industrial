@@ -144,6 +144,7 @@ export const navItems: NavItem[] = [
 	{ path: '/free-trends', label: '自由トレンド', icon: '📉', publicViewer: true },
 	{ path: '/historical', label: 'ヒストリカル', icon: '🕰️', publicViewer: true },
 	{ path: '/daily-report', label: '日報', icon: '🗒️', publicViewer: true },
+	{ path: '/reports', label: '帳票', icon: '📑' },
 	{ path: '/events', label: 'イベント', icon: '🔔', publicViewer: true },
 	{ path: '/tags', label: '記録', icon: '📝' },
 	{ path: '/groups', label: '表示グループ', icon: '🗂️' },

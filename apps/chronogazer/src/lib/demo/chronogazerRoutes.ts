@@ -35,6 +35,7 @@ import type {
 } from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholdsInput } from '#lib/banto/tagThresholdsAdmin.js';
 import type { TagIntegrationInput } from '#lib/banto/tagIntegrationAdmin.js';
+import type { ReportInput } from '#lib/banto/reportsAdmin.js';
 import { ChronoGazerRegistry, DemoNotFoundError, DemoValidationError } from './chronogazerState';
 
 /** 登録の失敗を本物と同じ形の応答にする。 */
@@ -343,6 +344,45 @@ export function createChronoGazerRoutes(
 						await req.json<TagIntegrationInput>()
 					)
 				)
+			)
+		},
+
+		// --- 帳票の定義（#1232 段 1b）---
+		{ method: 'GET', path: '/api/reports', handle: () => json(registry.reportSummaries()) },
+		{
+			method: 'POST',
+			path: '/api/reports',
+			handle: guarded(async (req) =>
+				json(registry.createReport(await req.json<ReportInput>()), { status: 201 })
+			)
+		},
+		{
+			method: 'GET',
+			path: '/api/reports/:id',
+			handle: guarded((req) => json(registry.report(idOf(req))))
+		},
+		{
+			method: 'PUT',
+			path: '/api/reports/:id',
+			handle: guarded(async (req) =>
+				json(registry.updateReport(idOf(req), await req.json<ReportInput>()))
+			)
+		},
+		{
+			method: 'DELETE',
+			path: '/api/reports/:id',
+			handle: guarded((req) => {
+				registry.deleteReport(idOf(req));
+				return noContent();
+			})
+		},
+		{
+			method: 'POST',
+			path: '/api/reports/:id/duplicate',
+			handle: guarded(async (req) =>
+				json(registry.duplicateReport(idOf(req), (await req.json<{ name: string }>()).name), {
+					status: 201
+				})
 			)
 		}
 	];

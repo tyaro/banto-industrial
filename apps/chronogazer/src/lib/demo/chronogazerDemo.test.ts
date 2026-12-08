@@ -158,6 +158,30 @@ describe('ChronoGazerRegistry（模擬の登録）', () => {
 		expect(r.integrations.map((i) => i.tagId)).toEqual([2]);
 	});
 
+	it('帳票の定義: 作成・更新（版必須）・写し・削除', () => {
+		const r = new ChronoGazerRegistry();
+		const input = {
+			name: '日報',
+			kind: 'daily' as const,
+			stampLabels: ['承認'],
+			pages: [{ items: [{ tagId: 2, aggregation: 'average' as const }] }]
+		};
+		const created = r.createReport(input);
+		expect(created).toMatchObject({ id: 1, revision: 1, fiscalYearStartMonth: null });
+		expect(created.pages[0].items[0]).toMatchObject({ tailMax: true, tailSum: false });
+		expect(r.reportSummaries()[0]).toMatchObject({ pageCount: 1, itemCount: 1 });
+		expect(validation(() => r.createReport(input)).fieldErrors[0].field).toBe('name');
+		expect(validation(() => r.updateReport(1, input)).status).toBe(409);
+		expect(validation(() => r.updateReport(1, { ...input, expectedRevision: 0 })).status).toBe(409);
+		const updated = r.updateReport(1, { ...input, kind: 'yearly', expectedRevision: 1 });
+		expect(updated).toMatchObject({ revision: 2, fiscalYearStartMonth: 4 });
+		const copy = r.duplicateReport(1, '写し');
+		expect(copy).toMatchObject({ id: 2, name: '写し', revision: 1 });
+		r.deleteReport(1);
+		expect(r.reports.map((x) => x.id)).toEqual([2]);
+		expect(() => r.report(1)).toThrow(DemoNotFoundError);
+	});
+
 	it('登録は読み直す（新しい registry）と初期に戻る', () => {
 		const a = new ChronoGazerRegistry();
 		a.createTag(NEW_TAG);
