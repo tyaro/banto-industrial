@@ -179,6 +179,63 @@ pub(crate) async fn load(
     Ok((sources, markers))
 }
 
+/// One [`load`]'s result, shared by every read of the same range in one
+/// [`LoadCache`].
+pub(crate) struct Loaded {
+    pub(crate) sources: Vec<TstoreSource>,
+    pub(crate) markers: FoundManifests,
+}
+
+/// [`load`]'s results by **exact** range `(from_ms, to_ms)`, for the lifetime
+/// of one [`crate::RowsSession`] (#1232: one report computation calls
+/// `read_rows` once per set of candidate groups, over the same windows). A
+/// range is loaded once and its result reused only for the very same range -
+/// never a wider range's result for a narrower one. Nothing here outlives the
+/// session (no keys by file size or time: the session is the freshness
+/// boundary - [`mod@crate::rows`] "セッションと鮮度").
+#[derive(Default)]
+pub(crate) struct LoadCache {
+    loaded: std::sync::Mutex<std::collections::HashMap<(i64, i64), Arc<Loaded>>>,
+    /// How many times [`load`] actually ran (`RowsSession::loads`).
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl LoadCache {
+    /// The sources of `[from_ms, to_ms]` - loaded on the first call for this
+    /// exact range, the same `Arc` afterwards. Two concurrent first calls may
+    /// both load; the first stored result is kept and returned to both later.
+    pub(crate) async fn load(
+        &self,
+        place: &DataPlace,
+        root: &Arc<dyn ArchiveDir>,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Arc<Loaded>, TsQueryError> {
+        let key = (from_ms, to_ms);
+        if let Some(loaded) = self.lock().get(&key) {
+            return Ok(Arc::clone(loaded));
+        }
+        let (sources, markers) = load(place, root, from_ms, to_ms).await?;
+        self.loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let loaded = Arc::new(Loaded { sources, markers });
+        Ok(Arc::clone(self.lock().entry(key).or_insert(loaded)))
+    }
+
+    pub(crate) fn loads(&self) -> usize {
+        self.loads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<(i64, i64), Arc<Loaded>>> {
+        // A panic while holding the lock leaves only complete entries behind.
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// What `route_sources` routes over: every tstore file and readable marker
 /// (the routes borrow from it - [`Self::routes`]).
 pub(crate) struct Routing {

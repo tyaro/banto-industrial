@@ -66,6 +66,26 @@
 //! 分をどのタグにも）。古い値を隠しうる読めない元は今の読みと同じく [`TsQueryError::Archive`]。
 //! 隠しうるかは求めた全部のグループの読めない元と突き合わせる（g1 → g2 へ移ったタグの古い g1 の
 //! 値を、g2 だけを持つ新しい読めない元が隠しうるときも誤り）。
+//!
+//! ## セッションと鮮度（#1232 年報の計測、2026-12-08）
+//!
+//! 窓ごとの元の一覧（候補の SQLite の id・`data_version`、印とその確かめ。`archive_raw::load`）は
+//! [`crate::RowsSession`] の中で**範囲 `(from_ms, to_ms)` がちょうど同じ**ときだけ使い回す
+//! （`archive_raw::LoadCache`）。帳票はグループの候補の集合ごとに `read_rows` を呼ぶので、同じ窓
+//! （主の窓・さかのぼりの 1 日ずつの窓）を何度も集めていた（年報 100 項目・5 グループで約 7 秒）。
+//! 広い範囲の結果を狭い範囲に流用しない。読む元の選び方（`route_sources`・`valid_manifest`）・
+//! 隠しうるかの確かめ（#1437）・読めない元の扱いは使い回しても同じ関数で同じ入力から決まる。
+//!
+//! 鮮度: 1 回の読みでも、版を見て読み分けてから実際に読むまでに時間差がある（`archive_raw` の
+//! 冒頭「Versions are read once」）。セッションはその時間差を 1 回の帳票の計算の間に延ばすだけで、
+//! その間に書かれた行・締めた日の**読み分け**は「セッションで最初にその窓を集めた時の様子」で
+//! 決まる（その時 2 段目へ回した元は、後で SQLite に書かれても 2 段目から読む）。固定するのは
+//! **元の選び方**だけで、値全体のスナップショットではない: Tstore へ回した元は読む時に開き直し
+//! （id で差し替えを断る規則 `open_tstore_source` はそのまま）、その後に同じ id へ書き足された
+//! 行も読む。2 段目へ回した元は最初の印を使い続ける。同じ帳票の中でも元によって更新の見え方が
+//! 違いうるので、帳票の完成版の元の確定（#1232 段 4）にはこのセッションをそのまま使わない。セッションは
+//! 1 回の要求の外へ持ち出さない（要求の間で覚えない。ファイルの大きさ・時刻で覚える形は入れない）。
+//! [`crate::TsQuery::read_rows`] は呼ぶたびに使い捨てのセッションを作るので、今までと同じ。
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,7 +99,8 @@ use banto_tstore::{DataPlace, TsReader};
 
 use crate::archive_decimate::{overlap_groups, AggPlan, Budgets, Piece, PieceKind, Query};
 use crate::archive_raw::{
-    check_gaps, find_gaps, load, open_tstore_source, raw_gaps, FoundManifest, Gap, Merged, Routing,
+    check_gaps, find_gaps, open_tstore_source, raw_gaps, FoundManifest, Gap, LoadCache, Merged,
+    Routing,
 };
 use crate::error::TsQueryError;
 use crate::raw::visit_file_rows;
@@ -215,6 +236,7 @@ struct WindowRead {
 pub(crate) async fn read_rows(
     place: &DataPlace,
     root: &Arc<dyn ArchiveDir>,
+    loads: &LoadCache,
     group_keys: &[String],
     tags: &[RowTag],
     rows: &[RowRange],
@@ -239,6 +261,7 @@ pub(crate) async fn read_rows(
     let main = read_window(
         place,
         root,
+        loads,
         group_keys,
         &keys,
         first.start_ms,
@@ -262,6 +285,7 @@ pub(crate) async fn read_rows(
             let window = read_window(
                 place,
                 root,
+                loads,
                 group_keys,
                 &ring_keys,
                 chunk_start,
@@ -432,9 +456,11 @@ fn ceil_to_hour(t: i64) -> i64 {
 }
 
 /// 窓 `[from_ms, to_ms)`（どちらも正時）の、タグごとの 1 時間の集計の行（モジュール冒頭）。
+#[allow(clippy::too_many_arguments)]
 async fn read_window(
     place: &DataPlace,
     root: &Arc<dyn ArchiveDir>,
+    loads: &LoadCache,
     group_keys: &[String],
     tag_keys: &[String],
     from_ms: i64,
@@ -442,12 +468,14 @@ async fn read_window(
     budgets: Budgets,
 ) -> Result<WindowRead, TsQueryError> {
     let to_ms = end_ms - 1;
-    let (sources, markers) = load(place, root, from_ms, to_ms).await?;
-    let routing = Routing::new(&sources, &markers);
-    let routes = routing.routes(&markers);
+    // 同じセッションの同じ窓なら、元の一覧と印は最初の読みのものを使う（モジュール冒頭「セッションと鮮度」）。
+    let loaded = loads.load(place, root, from_ms, to_ms).await?;
+    let (sources, markers) = (&loaded.sources, &loaded.markers);
+    let routing = Routing::new(sources, markers);
+    let routes = routing.routes(markers);
     let gaps: Vec<Vec<Gap>> = group_keys
         .iter()
-        .map(|g| find_gaps(&routes, &markers, g, from_ms, to_ms))
+        .map(|g| find_gaps(&routes, markers, g, from_ms, to_ms))
         .collect();
     // 隠しうるかの確かめは、求めた**ほかのグループ**の読めない元とも突き合わせる（#1437）。
     // タグが g1 → g2 へ移った後、g2 だけを持つ新しい元が読めないと、その範囲の古い g1 の値は
@@ -477,8 +505,8 @@ async fn read_window(
         .zip(&hiding)
         .map(|(group_key, gaps)| Query {
             place,
-            sources: &sources,
-            markers: &markers,
+            sources,
+            markers,
             routing: &routing,
             routes: &routes,
             gaps,

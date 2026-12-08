@@ -39,7 +39,9 @@
 //! `banto_tarchive::roll_up` で合わせ、積算のカウンタの差分を行の境をまたいで続ける。時刻の
 //! 重なる元（同じグループ・#1437 のグループをまたぐもの）は生の値から突き合わせ直す。帳票の
 //! こと（集計の種類・末尾の行・欠測の印・注記）は呼ぶ側（ChronoGazer の `chronogazer_core`）に
-//! 置く（オーナー決定 2026-12-08）。設計は [`mod@rows`] の冒頭。
+//! 置く（オーナー決定 2026-12-08）。設計は [`mod@rows`] の冒頭。何度かの読みで同じ窓の元の
+//! 一覧を使い回すときは [`TsQuery::rows_session`]（1 回の帳票の計算の間だけ。鮮度は
+//! [`mod@rows`] の「セッションと鮮度」）。
 //!
 //! ## Why a `min`/`max` envelope, not averaged decimation
 //!
@@ -68,7 +70,7 @@
 //!   (only with [`TsQuery::with_archive`]).
 //! - [`aggregate`][]: [`TsQuery::aggregate`].
 //! - [`stats`][]: [`TsQuery::read_binned_stats`].
-//! - [`rows`][]: [`TsQuery::read_rows`]（#1232 段 2a、帳票の行の読み）.
+//! - [`rows`][]: [`TsQuery::read_rows`]・[`RowsSession`]（#1232 段 2a、帳票の行の読み）.
 //! - [`catalog`][]: [`TsQuery::catalog`].
 //! - [`types`][]: every public result shape.
 //! - [`error`][]: [`TsQueryError`].
@@ -373,21 +375,20 @@ impl TsQuery {
         rows: &[RowRange],
         prev_lookback_ms: i64,
     ) -> Result<Vec<TagRows>, TsQueryError> {
-        let Some(root) = &self.archive else {
-            return Err(TsQueryError::InvalidInput(
-                "read_rows には 2 段目の置き場（with_archive）が要ります".to_string(),
-            ));
-        };
-        rows::read_rows(
-            &self.place,
-            root,
-            group_keys,
-            tags,
-            rows,
-            prev_lookback_ms,
-            archive_decimate::Budgets::default(),
-        )
-        .await
+        // 使い捨てのセッション: 呼ぶたびに元を集め直す（今までと同じ）。
+        self.rows_session()
+            .read_rows(group_keys, tags, rows, prev_lookback_ms)
+            .await
+    }
+
+    /// 何度かの [`Self::read_rows`] で、同じ範囲の窓の元の一覧（候補の SQLite の版・印）を
+    /// 使い回すセッション（#1232: 1 回の帳票の計算につき 1 つ。設計と鮮度は [`mod@rows`] の
+    /// 「セッションと鮮度」）。1 回の要求の外へ持ち出さない。
+    pub fn rows_session(&self) -> RowsSession<'_> {
+        RowsSession {
+            query: self,
+            loads: archive_raw::LoadCache::default(),
+        }
     }
 
     /// Every group/tag this data directory's files describe, with the
@@ -403,5 +404,47 @@ impl TsQuery {
     /// pinned handle's real path - for display, not for reopening).
     pub fn data_dir(&self) -> &Path {
         self.place.path()
+    }
+}
+
+/// [`TsQuery::rows_session`]: 同じ範囲の窓の元の一覧を使い回して [`TsQuery::read_rows`] を
+/// 何度か呼ぶ（[`mod@rows`] の「セッションと鮮度」）。中身は範囲ちょうどをキーにした写しだけで、
+/// セッションを捨てれば消える。帳票の 1 回の計算の間だけ持つ（要求をまたいで覚えない）。
+pub struct RowsSession<'q> {
+    query: &'q TsQuery,
+    loads: archive_raw::LoadCache,
+}
+
+impl RowsSession<'_> {
+    /// [`TsQuery::read_rows`] と同じ読み（引数・誤り・結果も同じ）。窓の元の一覧だけ、この
+    /// セッションで同じ範囲を前に集めていればそれを使う。
+    pub async fn read_rows(
+        &self,
+        group_keys: &[String],
+        tags: &[RowTag],
+        rows: &[RowRange],
+        prev_lookback_ms: i64,
+    ) -> Result<Vec<TagRows>, TsQueryError> {
+        let Some(root) = &self.query.archive else {
+            return Err(TsQueryError::InvalidInput(
+                "read_rows には 2 段目の置き場（with_archive）が要ります".to_string(),
+            ));
+        };
+        rows::read_rows(
+            &self.query.place,
+            root,
+            &self.loads,
+            group_keys,
+            tags,
+            rows,
+            prev_lookback_ms,
+            archive_decimate::Budgets::default(),
+        )
+        .await
+    }
+
+    /// このセッションで窓の元の一覧を実際に集めた回数（範囲ごとに 1 回。計測・試験用）。
+    pub fn loads(&self) -> usize {
+        self.loads.loads()
     }
 }
