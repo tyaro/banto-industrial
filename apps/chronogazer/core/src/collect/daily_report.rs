@@ -84,8 +84,8 @@ use banto_tstore::LocalDate;
 
 use crate::archive::archive_root;
 use crate::reports::compute::{
-    daily, monthly, yearly, DailyReportTable, MonthlyReportTable, ReportComputeError, SystemZone,
-    YearlyReportTable,
+    daily, monthly, yearly, DailyReportTable, LocalZone, MonthlyReportTable, ReportComputeError,
+    SystemZone, YearlyReportTable,
 };
 use crate::reports::{KIND_MONTHLY, KIND_YEARLY};
 
@@ -494,6 +494,33 @@ impl CollectorService {
 }
 
 impl CollectorService {
+    /// 帳票の計算に渡す今（UTC ms）とタイムゾーン。本番は [`super::server_now_ms`] と
+    /// [`SystemZone`]。試験は [`Self::with_report_clock_for_test`] で固定する。
+    fn report_clock(&self) -> (i64, std::sync::Arc<dyn LocalZone>) {
+        #[cfg(test)]
+        if let Some(&(now_ms, offset_ms)) = self.inner.report_clock.get() {
+            return (
+                now_ms,
+                std::sync::Arc::new(crate::reports::compute::FixedZone(offset_ms)),
+            );
+        }
+        (super::server_now_ms(), std::sync::Arc::new(SystemZone))
+    }
+
+    /// **テスト専用**: REST の試験が使う固定の今（2026-12-08 12:00 JST = 03:00Z）とずれ（JST）で
+    /// 固定する。
+    #[cfg(test)]
+    pub(crate) fn with_fixed_report_clock_for_test(self) -> Self {
+        self.with_report_clock_for_test((20_788 + 7) * 86_400_000 + 3 * 3_600_000, 9 * 3_600_000)
+    }
+
+    /// **テスト専用**: 帳票の「今」とずれを固定する（実時計・OS のタイムゾーンに依らせない）。
+    #[cfg(test)]
+    pub(crate) fn with_report_clock_for_test(self, now_ms: i64, offset_ms: i64) -> Self {
+        let _ = self.inner.report_clock.set((now_ms, offset_ms));
+        self
+    }
+
     /// **帳票の日報の計算**（`GET /api/reports/{id}/daily` / `reports_daily`、#1232 段 2c-1）。
     /// 2 段目つきの `TsQuery` で [`crate::reports::compute::daily`] を呼ぶ。ずれは OS の
     /// タイムゾーン（[`SystemZone`]）、now は今の時刻。
@@ -506,19 +533,12 @@ impl CollectorService {
         report_id: i64,
         date: LocalDate,
     ) -> Result<DailyReportTable, BantoError> {
+        let (now_ms, zone) = self.report_clock();
         self.run_report(
             "帳票の日報",
             ReportComputeError::unreadable_error,
             move |pool, query| async move {
-                daily(
-                    &pool,
-                    &query,
-                    &SystemZone,
-                    report_id,
-                    date,
-                    super::server_now_ms(),
-                )
-                .await
+                daily(&pool, &query, &*zone, report_id, date, now_ms).await
             },
         )
         .await
@@ -533,20 +553,12 @@ impl CollectorService {
         year: i32,
         month: u32,
     ) -> Result<MonthlyReportTable, BantoError> {
+        let (now_ms, zone) = self.report_clock();
         self.run_report(
             "帳票の月報",
             || ReportComputeError::unreadable_period_error(KIND_MONTHLY),
             move |pool, query| async move {
-                monthly(
-                    &pool,
-                    &query,
-                    &SystemZone,
-                    report_id,
-                    year,
-                    month,
-                    super::server_now_ms(),
-                )
-                .await
+                monthly(&pool, &query, &*zone, report_id, year, month, now_ms).await
             },
         )
         .await
@@ -559,19 +571,12 @@ impl CollectorService {
         report_id: i64,
         fiscal_year: i32,
     ) -> Result<YearlyReportTable, BantoError> {
+        let (now_ms, zone) = self.report_clock();
         self.run_report(
             "帳票の年報",
             || ReportComputeError::unreadable_period_error(KIND_YEARLY),
             move |pool, query| async move {
-                yearly(
-                    &pool,
-                    &query,
-                    &SystemZone,
-                    report_id,
-                    fiscal_year,
-                    super::server_now_ms(),
-                )
-                .await
+                yearly(&pool, &query, &*zone, report_id, fiscal_year, now_ms).await
             },
         )
         .await

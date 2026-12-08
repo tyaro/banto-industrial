@@ -1967,6 +1967,10 @@ struct CollectorInner {
     /// 長い履歴の読み出し（[`history::HISTORY_LONG_READ_THRESHOLD_MS`] 超）の同時数を
     /// 絞る札（[`history::HISTORY_LONG_READ_PERMITS`] 枚）。短い読み出しは通らない。
     history_long_reads: Arc<tokio::sync::Semaphore>,
+    /// **テスト専用**: 帳票の計算に渡す「今」（UTC ms）と固定のずれ（ms）。入れなければ
+    /// 本番と同じ（[`server_now_ms`] と OS のタイムゾーン）。製品ビルドには存在しない。
+    #[cfg(test)]
+    report_clock: OnceLock<(i64, i64)>,
 }
 
 /// ライフサイクルタスクへの**2 本**の送信口。操作と読み取りでキューを分けて
@@ -2101,6 +2105,8 @@ impl CollectorService {
                 history_long_reads: Arc::new(tokio::sync::Semaphore::new(
                     history::HISTORY_LONG_READ_PERMITS,
                 )),
+                #[cfg(test)]
+                report_clock: OnceLock::new(),
             }),
         }
     }

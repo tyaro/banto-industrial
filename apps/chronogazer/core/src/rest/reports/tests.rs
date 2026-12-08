@@ -256,7 +256,15 @@ async fn daily_route_returns_the_table_and_maps_request_errors() {
     assert!((23..=25).contains(&rows), "{rows}");
     let item = &table["pages"][0]["items"][0];
     assert_eq!(item["cells"].as_array().unwrap().len(), rows);
-    assert_eq!(item["cells"][0]["state"], "noRecord");
+    // 固定の今は 2026-12-08 12:00 JST。2026-12-01 の行は全部過ぎていて記録が無い。
+    assert!(
+        item["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["state"] == "noRecord"),
+        "{item}"
+    );
     assert!(item["tail"]["avg"].is_object());
     assert_eq!(item["tail"]["avg"]["outOfRange"], false);
 
@@ -328,7 +336,8 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
         pool.clone(),
         data.clone(),
         crate::test_support::drivers(),
-    );
+    )
+    .with_fixed_report_clock_for_test();
     let router = super::reports_router(
         ReportService::new(pool.clone()),
         collect,
@@ -459,8 +468,16 @@ async fn monthly_and_yearly_routes_return_the_table_and_map_request_errors() {
     assert!(rows[0]["startMs"].is_i64() && rows[0]["endMs"].is_i64());
     assert_eq!(rows[0]["weekday"], 2); // 2026-12-01 は火曜（0=日）
     let item = &table["pages"][0]["items"][0];
-    assert_eq!(item["cells"].as_array().unwrap().len(), 31);
-    assert_eq!(item["cells"][0]["state"], "noRecord");
+    // 固定の今は 2026-12-08 12:00 JST: 1〜8 日（今日を含む）は noRecord、9 日以降は pending。
+    let states: Vec<&str> = item["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states.len(), 31);
+    assert!(states[..8].iter().all(|s| *s == "noRecord"), "{states:?}");
+    assert!(states[8..].iter().all(|s| *s == "pending"), "{states:?}");
 
     // 年報: 既定の始まりの月（4 月）から 12 行。
     let path = format!("/api/reports/{yid}/yearly?year=2026");
@@ -480,8 +497,16 @@ async fn monthly_and_yearly_routes_return_the_table_and_map_request_errors() {
         (Some(2027), Some(3))
     );
     let item = &table["pages"][0]["items"][0];
-    assert_eq!(item["cells"].as_array().unwrap().len(), 12);
-    assert_eq!(item["cells"][0]["state"], "noRecord");
+    // 4 月〜12 月（今月を含む）は noRecord、翌年 1〜3 月は pending。
+    let states: Vec<&str> = item["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states.len(), 12);
+    assert!(states[..9].iter().all(|s| *s == "noRecord"), "{states:?}");
+    assert!(states[9..].iter().all(|s| *s == "pending"), "{states:?}");
 
     // 未認証は断る。
     for path in [
@@ -581,7 +606,8 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
         pool.clone(),
         data.clone(),
         crate::test_support::drivers(),
-    );
+    )
+    .with_fixed_report_clock_for_test();
     let router = super::reports_router(
         ReportService::new(pool.clone()),
         collect,
@@ -608,18 +634,25 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
         (format!("/api/reports/{}/yearly?year=2026", ids[1]), "year"),
     ];
 
-    // 記録の無い期間: 200。過ぎた欄は noRecord（今日以降の欄は pending）。
-    for (path, _) in &cases {
+    // 記録の無い期間: 200。固定の今（2026-12-08 12:00 JST）から決まる通りに、月報は 1〜8 日が
+    // noRecord・9 日以降が pending、年報は 4〜12 月が noRecord・1〜3 月が pending。
+    for ((path, _), n_no_record) in cases.iter().zip([8_usize, 9]) {
         let (status, table) = send(&router, "GET", path, &viewer, None).await;
         assert_eq!(status, StatusCode::OK, "{path}: {table}");
         let cells = table["pages"][0]["items"][0]["cells"].as_array().unwrap();
-        assert!(!cells.is_empty());
-        assert_eq!(cells[0]["state"], "noRecord", "{path}");
+        let states: Vec<&str> = cells.iter().map(|c| c["state"].as_str().unwrap()).collect();
+        assert_eq!(
+            states.len(),
+            if n_no_record == 8 { 31 } else { 12 },
+            "{path}"
+        );
         assert!(
-            cells
-                .iter()
-                .all(|c| c["state"] == "noRecord" || c["state"] == "pending"),
-            "{path}: {cells:?}"
+            states[..n_no_record].iter().all(|s| *s == "noRecord"),
+            "{path}: {states:?}"
+        );
+        assert!(
+            states[n_no_record..].iter().all(|s| *s == "pending"),
+            "{path}: {states:?}"
         );
     }
 

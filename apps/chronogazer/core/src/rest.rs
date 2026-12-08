@@ -2482,6 +2482,7 @@ mod tests {
             PathBuf::from("unused-in-tests"),
             crate::test_support::drivers(),
         )
+        .with_fixed_report_clock_for_test()
     }
 
     async fn body_json(response: axum::response::Response) -> serde_json::Value {

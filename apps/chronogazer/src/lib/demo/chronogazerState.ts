@@ -484,9 +484,8 @@ export class ChronoGazerRegistry {
 		}));
 		const pages = this.demoPages(
 			report,
-			rows.length,
-			(item, h) => 20 + (item.tagId % 7) + Math.sin(h / 4) * 3,
-			HOUR
+			rows,
+			(item, h) => 20 + (item.tagId % 7) + Math.sin(h / 4) * 3
 		);
 		return {
 			reportId: report.id,
@@ -505,23 +504,23 @@ export class ChronoGazerRegistry {
 	}
 
 	/**
-	 * 日報・月報・年報の模擬が共有する、ページ・項目・欄の組み立て（#1232 段 2c-1・3b）。`rowCount` 行
-	 * ぶんの欄を `valueAt(項目, 行)` で作り、末尾の行は欄の値から求める。`validMs` は 1 行の長さ。
+	 * 日報・月報・年報の模擬が共有する、ページ・項目・欄の組み立て（#1232 段 2c-1・3b）。`rows` の行
+	 * ぶんの欄を `valueAt(項目, 行)` で作り、末尾の行は欄の値から求める。`ok` の欄の `validMs` は
+	 * その行の長さ（`endMs - startMs`。月の日数や 2 月の違いに合わせる）。
 	 */
 	private demoPages(
 		report: Report,
-		rowCount: number,
-		valueAt: (item: ReportItem, row: number) => number,
-		validMs: number
+		rows: readonly { startMs: number; endMs: number }[],
+		valueAt: (item: ReportItem, row: number) => number
 	): ComputedPage[] {
 		return report.pages.map((page) => ({
 			heading: page.heading,
 			items: page.items.map((item): ComputedItem => {
 				const tag = this.tag(item.tagId);
-				const cells = Array.from({ length: rowCount }, (_, row) => ({
+				const cells = rows.map((r, row) => ({
 					value: valueAt(item, row),
 					state: 'ok' as const,
-					validMs
+					validMs: r.endMs - r.startMs
 				}));
 				const values = cells.map((c) => c.value);
 				const stat = (on: boolean, value: number) =>
@@ -585,12 +584,7 @@ export class ChronoGazerRegistry {
 			toMs: fromMs + days * DAY,
 			utcOffsetMs: offsetMs,
 			rows,
-			pages: this.demoPages(
-				report,
-				days,
-				(item, d) => 20 + (item.tagId % 7) + Math.sin(d / 5) * 3,
-				DAY
-			),
+			pages: this.demoPages(report, rows, (item, d) => 20 + (item.tagId % 7) + Math.sin(d / 5) * 3),
 			notes: []
 		};
 	}
@@ -632,12 +626,7 @@ export class ChronoGazerRegistry {
 			toMs: rows[11].endMs,
 			utcOffsetMs: offsetMs,
 			rows,
-			pages: this.demoPages(
-				report,
-				12,
-				(item, i) => 20 + (item.tagId % 7) + Math.sin(i / 2) * 3,
-				30 * 86_400_000
-			),
+			pages: this.demoPages(report, rows, (item, i) => 20 + (item.tagId % 7) + Math.sin(i / 2) * 3),
 			notes: []
 		};
 	}
