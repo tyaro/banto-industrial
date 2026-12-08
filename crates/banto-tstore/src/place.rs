@@ -110,7 +110,8 @@ pub enum PruneAction {
     /// あるので、退避と時刻が改名 1 回で結び付く（別の印のファイルを置かない。同じ元を再び退避
     /// すれば別の名前になる）。途中で止まったときの形は `DataPlace::evacuate_data_file`。
     ///
-    /// 宛先に同じ名前があれば・書き戻せない中身が `-wal` に残れば、移さずにログ（標準エラー出力）へ
+    /// 宛先に同じ名前があれば・書き戻しが読み手のせいで busy なら・書き戻せない中身が `-wal` に
+    /// 残れば、移さずにログ（標準エラー出力）へ
     /// 出して `kept` に入れ、元は残す（ほかの候補は続ける）。退避の中の掃除は呼ぶ側が持つ。
     Evacuate { dir: String, at_ms: i64 },
 }
@@ -151,6 +152,21 @@ pub(crate) mod test_hook {
         if on {
             dirs.push(dir.to_path_buf());
         }
+    }
+
+    static BUSY_CHECKPOINT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// 置き場 `dir` の退避の書き戻しを、読み手のせいで busy になったことにする（`on = false` で戻す）。
+    pub(crate) fn busy_checkpoint(dir: &Path, on: bool) {
+        let mut dirs = BUSY_CHECKPOINT.lock().unwrap();
+        dirs.retain(|d| d != dir);
+        if on {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+
+    pub(super) fn is_busy_checkpoint(dir: &Path) -> bool {
+        BUSY_CHECKPOINT.lock().unwrap().iter().any(|d| d == dir)
     }
 
     pub(super) fn stops_after_checkpoint(dir: &Path) -> bool {
@@ -414,12 +430,15 @@ impl DataPlace {
     /// 2. 書き込みで開いて `PRAGMA wal_checkpoint(TRUNCATE)` で `-wal` の行を本体へ書き戻し、閉じる
     ///    （[`Self::checkpoint_into_body`]）。行は変わらないので、版（`data_version`）のトリガは
     ///    進まない（呼ぶ側の確かめは書き戻しの前に済み、止まった後の確かめ直しも同じ版を見る）。
+    ///    読み手が読みの取引を張っていて書き戻しが busy で終わらなければ、移さずにログへ出して
+    ///    `Ok(false)`（`Err` にせず、巡回はほかの候補と退避の掃除を続ける）。
     /// 3. `-wal` に中身が残っていれば（書き戻せなかった）、移さずにログへ出して `Ok(false)`。
     /// 4. 長さ 0 の `-wal` と `-shm`・`-journal` を消す（無ければ飛ばす）。本体は書き戻し済みなので、
     ///    ここで止まっても本体だけで整合する。
     /// 5. 本体を移す。
     ///
     /// 開けない・消せない・移せない（読み手が開いている・I/O）は `Err` で、本体は置き場に残る。
+    /// 書き戻しの busy だけは一時的な読み手の都合なので `Err` でなく `Ok(false)`。
     /// 移したら `Ok(true)`。
     async fn evacuate_data_file(
         &self,
@@ -449,9 +468,17 @@ impl DataPlace {
             taken();
             return Ok(false);
         }
-        self.checkpoint_into_body(name)
+        if !self
+            .checkpoint_into_body(name)
             .await
-            .map_err(|error| failed(name, &error))?;
+            .map_err(|error| failed(name, &error))?
+        {
+            eprintln!(
+                "banto: 保持期間を過ぎた時系列データファイル {} の -wal を、読み手が開いていて本体へ書き戻し切れない（busy）ので、退避へ移さずに元を残します。次の巡回でやり直します",
+                self.path().join(name).display(),
+            );
+            return Ok(false);
+        }
         #[cfg(test)]
         if test_hook::stops_after_checkpoint(self.path()) {
             return Err(failed(name, &"試験: 書き戻した後・移す前に止めた"));
@@ -506,9 +533,10 @@ impl DataPlace {
 
     /// 在る日付のファイル `name` を書き込みで開き（作らない）、`-wal` の行を本体へ書き戻して
     /// （`PRAGMA wal_checkpoint(TRUNCATE)`）閉じる（[`Self::evacuate_data_file`]）。書き戻しが
-    /// 終わらなかった（busy）なら `Err`。Path は今の書き手と同じ WAL の開き方、Managed は本体を
-    /// 作らずに握って（[`ManagedDir::pin_existing_sqlite`]）書き手と同じ接続の形で開く。
-    async fn checkpoint_into_body(&self, name: &str) -> Result<(), TstoreError> {
+    /// 終わらなかった（busy）なら `Ok(false)`、書き戻せたら `Ok(true)`（開けない・I/O は `Err`）。
+    /// Path は今の書き手と同じ WAL の開き方、Managed は本体を作らずに握って
+    /// （[`ManagedDir::pin_existing_sqlite`]）書き手と同じ接続の形で開く。
+    async fn checkpoint_into_body(&self, name: &str) -> Result<bool, TstoreError> {
         let file = match self {
             DataPlace::Path(dir) => {
                 let options = sqlx::sqlite::SqliteConnectOptions::new()
@@ -552,13 +580,14 @@ impl DataPlace {
                 .fetch_one(&file.pool)
                 .await;
         file.close().await;
-        let (busy, log, checkpointed) = result?;
-        if busy != 0 {
-            return Err(TstoreError::Storage(format!(
-                "-wal を本体へ書き戻し切れません（busy。{checkpointed}/{log} ページ）"
-            )));
-        }
-        Ok(())
+        let (busy, _log, _checkpointed) = result?;
+        #[cfg(test)]
+        let busy = if test_hook::is_busy_checkpoint(self.path()) {
+            1
+        } else {
+            busy
+        };
+        Ok(busy == 0)
     }
 
     /// 付随のファイル `side` の長さ（無ければ `None`）。Managed は握ったハンドル基準に開いて読む。

@@ -624,6 +624,64 @@ async fn a_re_evacuation_counts_30_days_from_its_own_move() {
     }
 }
 
+/// 退避（#1306 ⑤b のオーナーのレビュー）: 読み手が読みの取引を張っていて `-wal` の書き戻しが busy の
+/// 元は、巡回を `Err` で止めずにその元だけを置き場に残す。ほかの元は退避へ移り、30 日を過ぎた退避は
+/// 掃除で消える。読み手が閉じた次の巡回で、残した元も移る。パスの置き場（busy の待ちで数秒かかる）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_checkpoint_keeps_only_that_file_and_the_sweep_still_runs() {
+    use sqlx::Connection;
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    let day0_ms = DAY1_MS - DAY_MS;
+    let day0 = "20260711-001.sqlite3";
+    write_day(data.path(), day0_ms, 3).await;
+    write_day(data.path(), DAY1_MS, 3).await;
+    close_at(&place, T0).await;
+    let evacuated = data.path().join(EVACUATED_DIR);
+    std::fs::create_dir_all(&evacuated).unwrap();
+    let now = T0 + DELETE_AFTER_MS;
+    let expired = banto_tstore::evacuated_name("20260101-001.sqlite3", now - EVACUATED_KEEP_MS);
+    std::fs::write(evacuated.join(&expired), b"x").unwrap();
+
+    // D1 を読み手が開いて読みの取引を張ったままにし、別の接続が版に関わらない行を書く（-wal に
+    // 読み手の見ない中身が残る）。TRUNCATE の書き戻しは読み手が閉じるまで終わらない（busy）。
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(data.path().join(D1_FILE))
+        .busy_timeout(std::time::Duration::from_millis(200));
+    let mut reader = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+    sqlx::query("SELECT count(*) FROM samples_1")
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+    let mut other = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO tstore_meta (key, value) VALUES ('busy-probe', '1')")
+        .execute(&mut other)
+        .await
+        .unwrap();
+    other.close().await.unwrap();
+
+    let report = evacuate_at(&place, now).await;
+    assert_eq!(report.deleted, vec![data.path().join(day0)]);
+    assert!(data.path().join(D1_FILE).exists(), "busy の元は残る");
+    assert_eq!(report.swept, vec![expired]);
+    assert_eq!(
+        names_in(&evacuated),
+        vec![banto_tstore::evacuated_name(day0, now)]
+    );
+
+    // 読み手が閉じれば、次の巡回で移る。
+    sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+    reader.close().await.unwrap();
+    let report = evacuate_at(&place, now + HOUR_MS).await;
+    assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+    assert!(gone(data.path(), D1_FILE));
+}
+
 /// 退避の掃除（#1306 ⑤b）: 名前の時刻から 30 日を過ぎた本体は付随ごと消え、過ぎていないもの・
 /// 時刻が今より先（時計の巻き戻り）のもの・退避した名前として読めないファイルは残る。同じ元の
 /// 退避が複数あれば、それぞれ自分の時刻で数える。パスと握ったフォルダの両方。

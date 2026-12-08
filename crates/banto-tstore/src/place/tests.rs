@@ -714,6 +714,39 @@ async fn an_evacuation_stopped_after_the_checkpoint_leaves_a_whole_source_and_re
     }
 }
 
+/// 退避（#1306 ⑤b のオーナーのレビュー）: 書き戻しが読み手のせいで busy なら `Err` にせず、その元だけを
+/// 置き場に残して（`kept`）巡回を続ける。busy が解ければ次の巡回で移る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_checkpoint_keeps_the_file_and_does_not_fail_the_pass() {
+    let temp = tempfile::tempdir().unwrap();
+    let action = evacuate_action();
+    let today = LocalDate::from_epoch_ms(DAY1_START_MS + DAY_MS, OFFSET_MS);
+    for (label, place, data_path, _held) in evacuation_cases(temp.path()) {
+        plant_uncheckpointed_day1(&data_path).await;
+        let day1 = day1_name();
+        test_hook::busy_checkpoint(&data_path, true);
+        let report = place
+            .prune_files_checked_as(0, today, &[], &action, |_| async { true })
+            .await;
+        test_hook::busy_checkpoint(&data_path, false);
+        let report = report.unwrap_or_else(|err| panic!("{label}: {err:?}"));
+        assert!(report.deleted.is_empty(), "{label}: {report:?}");
+        assert_eq!(report.kept, vec![data_path.join(&day1)], "{label}");
+        assert!(names_in(&data_path.join("evacuated")).is_empty(), "{label}");
+        assert_eq!(
+            count_alone(&data_path.join(&day1)).await,
+            Some(UNCHECKPOINTED_ROWS),
+            "{label}"
+        );
+
+        let report = place
+            .prune_files_checked_as(0, today, &[], &action, |_| async { true })
+            .await
+            .unwrap();
+        assert_eq!(report.deleted, vec![data_path.join(&day1)], "{label}");
+    }
+}
+
 /// 退避（#1306 ⑤b）: 本体を移せなければ（他者が削除なしの共有で開いている）`Err` で、本体は
 /// 書き戻した形で置き場に残り（それだけで読める）、退避には何も無い。閉じた後の次の巡回で移る。
 /// Path と Guarded。
