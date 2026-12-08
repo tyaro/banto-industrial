@@ -18,6 +18,7 @@ import {
 	dataExtent,
 	type Bin,
 	drawableSeries,
+	penColor,
 	type TimeRange,
 	type TrendData,
 	type TrendFetch,
@@ -36,7 +37,7 @@ import {
 	type Readout
 } from '../banto/collectAdmin';
 import { tagIdOfTrendPenId } from '../monitor/trendPens';
-import type { TrendTimeBand } from '@banto-industrial/trend';
+import type { TrendPen, TrendTimeBand } from '@banto-industrial/trend';
 
 export interface HistoryRange {
 	fromMs: number;
@@ -516,26 +517,30 @@ export const GAP_BAND_LABEL = '記録の無い期間';
 /**
  * 欠測（[`HistoryExtras.gapTags`]）を、部品の時刻の帯（`timeBands`）にする（#1306 ③。純関数）。
  * 帯はペンごと（`penId` 付き）。同じタグが複数のペンにあれば全部に付け、ペンに無いタグは飛ばす。
+ * 部品はアナログのペンの帯を、表示範囲に帯があるペンだけ上から詰めて細い列で描く。どのペンの帯か
+ * 分かるよう、色はそのペンの色、名前（`<title>`）は「ペン名: 記録の無い期間」にする。
  * 欠測の期間は両端を含むので、半開区間の帯は `toMs + 1` までにする。
  */
 export function gapTimeBands(
 	gapTags: readonly HistoryGapTag[],
-	penIds: readonly string[]
+	pens: readonly Pick<TrendPen, 'id' | 'label' | 'colorSlot' | 'color'>[]
 ): TrendTimeBand[] {
 	const bands: TrendTimeBand[] = [];
 	if (gapTags.length === 0) return bands;
 	const gapsOf = new Map<number, HistoryGap[]>();
 	for (const g of gapTags) gapsOf.set(g.tagId, [...(gapsOf.get(g.tagId) ?? []), ...g.gaps]);
-	for (const penId of penIds) {
+	for (const pen of pens) {
+		const penId = pen.id;
 		const tagId = tagIdOfTrendPenId(penId);
 		const gaps = tagId === null ? undefined : gapsOf.get(tagId);
 		if (!gaps) continue;
+		const colorVar = penColor(pen) || GAP_BAND_COLOR;
 		for (const gap of gaps) {
 			bands.push({
 				fromMs: gap.fromMs,
 				toMs: gap.toMs + 1,
-				colorVar: GAP_BAND_COLOR,
-				label: GAP_BAND_LABEL,
+				colorVar,
+				label: `${pen.label}: ${GAP_BAND_LABEL}`,
 				penId
 			});
 		}

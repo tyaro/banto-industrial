@@ -77,7 +77,7 @@
 
 	const trendPens = $derived(toTrendPens(pens));
 	const penIds = $derived(trendPens.map((pen) => pen.id));
-	const timeBands = $derived(gapTimeBands(gapTags, penIds));
+	const timeBands = $derived(gapTimeBands(gapTags, trendPens));
 	const range = $derived(view ?? { startMs: 0, endMs: windowSec * 1000 });
 
 	const description = $derived(

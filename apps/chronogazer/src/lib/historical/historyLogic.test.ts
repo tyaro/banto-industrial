@@ -8,7 +8,13 @@
  */
 import { describe, expect, it } from 'vitest';
 import { ProviderError } from '@banto/admin-core';
-import { boundaryValuesFrom, hybridData } from '@banto-industrial/trend';
+import {
+	boundaryValuesFrom,
+	hybridData,
+	penColor,
+	timeBandLayout,
+	type TrendPen
+} from '@banto-industrial/trend';
 import {
 	HISTORY_MAX_BINS,
 	HISTORY_MAX_POINTS,
@@ -29,7 +35,6 @@ import {
 	checkRange,
 	archiveNotes,
 	gapTimeBands,
-	GAP_BAND_COLOR,
 	GAP_BAND_LABEL,
 	createHistoryFetch,
 	defaultRange,
@@ -713,23 +718,66 @@ describe('表示・エラーの文言', () => {
 });
 
 describe('gapTimeBands（欠測の帯、#1306 ③）', () => {
-	it('欠測の期間をペンごとの帯にする（両端を含むので toMs + 1、同じタグの複数ペンへ全部、ペンに無いタグは飛ばす）', () => {
-		const penIds = [trendPenId(0, 1), trendPenId(1, 2), trendPenId(2, 1)];
+	const pen = (index: number, tagId: number, label: string, colorSlot: number): TrendPen => ({
+		id: trendPenId(index, tagId),
+		label,
+		colorSlot
+	});
+
+	it('欠測の期間をペンごとの帯にする（両端を含むので toMs + 1、同じタグの複数ペンへ全部、ペンに無いタグは飛ばす）。色と名前はそのペンのもの', () => {
+		const pens = [pen(0, 1, 'A', 1), pen(1, 2, 'B', 2), pen(2, 1, 'C', 3)];
 		const bands = gapTimeBands(
 			[
 				{ tagId: 1, gaps: [{ fromMs: 100, toMs: 199 }] },
 				{ tagId: 9, gaps: [{ fromMs: 0, toMs: 5 }] }
 			],
-			penIds
+			pens
 		);
 		expect(bands).toEqual([
-			{ fromMs: 100, toMs: 200, colorVar: GAP_BAND_COLOR, label: GAP_BAND_LABEL, penId: penIds[0] },
-			{ fromMs: 100, toMs: 200, colorVar: GAP_BAND_COLOR, label: GAP_BAND_LABEL, penId: penIds[2] }
+			{
+				fromMs: 100,
+				toMs: 200,
+				colorVar: penColor(pens[0]),
+				label: `A: ${GAP_BAND_LABEL}`,
+				penId: pens[0].id
+			},
+			{
+				fromMs: 100,
+				toMs: 200,
+				colorVar: penColor(pens[2]),
+				label: `C: ${GAP_BAND_LABEL}`,
+				penId: pens[2].id
+			}
 		]);
 	});
 
 	it('欠測が無ければ空', () => {
-		expect(gapTimeBands([], [trendPenId(0, 1)])).toEqual([]);
-		expect(gapTimeBands([{ tagId: 1, gaps: [] }], [trendPenId(0, 1)])).toEqual([]);
+		expect(gapTimeBands([], [pen(0, 1, 'A', 1)])).toEqual([]);
+		expect(gapTimeBands([{ tagId: 1, gaps: [] }], [pen(0, 1, 'A', 1)])).toEqual([]);
+	});
+
+	it('アナログ 3 本の真ん中だけ欠測しても、列の帯は真ん中のペンの色と名前。パンで外れた帯があれば残る方のペンのもの', () => {
+		const pens = [pen(0, 1, 'A', 1), pen(1, 2, 'B', 2), pen(2, 3, 'C', 3)];
+		const bands = gapTimeBands(
+			[
+				{ tagId: 2, gaps: [{ fromMs: 100, toMs: 199 }] },
+				{ tagId: 3, gaps: [{ fromMs: 1000, toMs: 1099 }] }
+			],
+			pens
+		);
+		const layout = (startMs: number, endMs: number) =>
+			timeBandLayout(bands, pens, { startMs, endMs }, 1000, [], 200).lanes;
+		// 両方の帯が範囲にある: B が 1 列目、C が 2 列目。
+		const both = layout(0, 1200);
+		expect(both.map((l) => [l.label, l.colorVar])).toEqual([
+			[`B: ${GAP_BAND_LABEL}`, penColor(pens[1])],
+			[`C: ${GAP_BAND_LABEL}`, penColor(pens[2])]
+		]);
+		// B の帯が範囲の外に出ると、C だけが一番上に残る（名前と色で C と分かる）。
+		const onlyC = layout(500, 1200);
+		expect(onlyC).toHaveLength(1);
+		expect(onlyC[0].y).toBe(0);
+		expect(onlyC[0].label).toBe(`C: ${GAP_BAND_LABEL}`);
+		expect(onlyC[0].colorVar).toBe(penColor(pens[2]));
 	});
 });
