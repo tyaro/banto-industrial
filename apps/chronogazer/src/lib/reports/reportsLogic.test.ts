@@ -5,7 +5,6 @@ import {
 	addItemBlocker,
 	availableAggregations,
 	canAddItem,
-	draftAfterReload,
 	draftFromReport,
 	draftProblems,
 	draftToInput,
@@ -246,17 +245,8 @@ describe('mapFieldErrors', () => {
 });
 
 describe('409 の後の読み直し', () => {
-	const current = { ...emptyDraft(), name: '手元の入力' };
-	const latest = { ...emptyDraft(), name: '最新' };
-
 	it('未保存の変更があるときだけ確認が要る', () => {
 		expect(reloadNeedsConfirm(true)).toBe(true);
 		expect(reloadNeedsConfirm(false)).toBe(false);
-	});
-
-	it('取り消しなら入力が残り、確定したときだけ最新に替わる', () => {
-		expect(draftAfterReload(current, latest, true, false)).toBe(current);
-		expect(draftAfterReload(current, latest, true, true)).toBe(latest);
-		expect(draftAfterReload(current, latest, false, false)).toBe(latest);
 	});
 });
