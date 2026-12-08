@@ -787,7 +787,15 @@ fn finish_read(dump: Option<&Path>, outcome: &Result<(String, Value), String>) {
     match outcome {
         Ok((_, value)) => {
             if let Some(path) = dump {
-                std::fs::write(path, serde_json::to_string_pretty(value).unwrap())
+                // 確かめた後に別の計測が同じ先を作っても上書きしない（create_new）。
+                use std::io::Write as _;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .and_then(|mut f| {
+                        f.write_all(serde_json::to_string_pretty(value).unwrap().as_bytes())
+                    })
                     .unwrap_or_else(|e| panic!("{} に書けない: {e}", path.display()));
             }
         }
