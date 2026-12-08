@@ -808,6 +808,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "banto-alarm"
+version = "0.3.0-alpha.7"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "banto-api-keys"
 version = "0.1.0"
 dependencies = [

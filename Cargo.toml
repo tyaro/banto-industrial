@@ -74,6 +74,7 @@ members = [
     "crates/banto-scenario",
     "crates/banto-plc-sim",
     "crates/banto-tags",
+    "crates/banto-alarm",
     "crates/banto-db-source",
     "crates/banto-plc-address",
     "crates/banto-register-codec",
