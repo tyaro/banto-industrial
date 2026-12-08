@@ -208,6 +208,12 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
             echo "changed files: $(wc -l < "$out")"
             cat "$out"
+            # root の Cargo.lock・Cargo.toml の差分（文脈を全部つける）。ci-changes.mjs が
+            # workspace の中だけの変更かを見て、そうなら変わったパッケージに絞る。取れなければ
+            # cargo_ok を立てず、その 2 ファイルは今までどおり workspace 全体に倒れる。
+            if git -c core.quotePath=false diff -U1000000 --no-renames 'HEAD^1' HEAD -- Cargo.lock Cargo.toml > "$RUNNER_TEMP/cargo.diff"; then
+              echo "cargo_ok=true" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
             echo "::warning::PR の差分を取得できなかったのでフル CI にする"
@@ -219,6 +225,8 @@ jobs:
           CI_EVENT: ${{ github.event_name }}
           CI_DIFF_OK: ${{ steps.diff.outputs.ok }}
           CI_CHANGED_FILES: ${{ runner.temp }}/changed.txt
+          CI_CARGO_DIFF_OK: ${{ steps.diff.outputs.cargo_ok }}
+          CI_CARGO_DIFF: ${{ runner.temp }}/cargo.diff
         run: node .github/scripts/ci-changes.mjs
 
   # 旧 frontend ジョブのうち repo 全体に掛かる ESLint / Prettier をここへ分けた。
