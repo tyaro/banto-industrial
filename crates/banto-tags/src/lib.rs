@@ -50,6 +50,21 @@
 //!   the irreversible migration `0025` - leftover cleanup, "is `0025` pending", and the
 //!   password-free backup (`upgrade::backup_before_0025`) - shared by banto-hub and
 //!   ChronoGazer, which call them before [`migrate`].
+//! - [`membership`] (#1232 段 2b-1, docs/chronogazer/report-design.md §6.3, owner decision
+//!   2026-12-08): the history of which **collection group** (`collection_groups.id`, the id in
+//!   tstore's `grp:{id}` key - not a display group) each tag belonged to, so a report can read
+//!   a tag's values from its former group after a move (#1437). Table `tag_group_membership`
+//!   (migration `0029`: one row per stay `[entered_at_ms, left_at_ms)`, NULL ends = "since
+//!   before recording began" / "still there", no FKs so the history outlives the tag; `0029`
+//!   seeds every current pair with both ends NULL - moves before that are unknown, accepted).
+//!   Written by triggers on `tags` (insert opens, a `collection_group_id` change closes and
+//!   opens, delete closes) so every path - single and batch writes, the cascade deletes of a
+//!   group or a connection, hand-run SQL - records in the writer's own transaction and a
+//!   rollback drops the record too. The triggers live in Rust
+//!   ([`membership::MEMBERSHIP_TRIGGERS_SQL`]), not in a migration: [`migrate`] re-installs
+//!   them after every run (`DROP TRIGGER IF EXISTS` → `CREATE`, idempotent), so a later
+//!   migration that rebuilds `tags` (which drops its triggers) needs no extra step.
+//!   [`memberships_overlapping`] answers "which `(tag, group)` pairs touch `[from, to)`".
 //!
 //! This crate is also the first real-world proof of consuming `banto-core`/
 //! `banto-storage` via a git tag reference rather than a workspace path
@@ -66,6 +81,7 @@
 pub mod collection_group;
 pub mod connection_secret;
 pub mod driver_catalog;
+pub mod membership;
 pub mod plc_connection;
 pub mod push;
 pub mod scaling;
@@ -86,6 +102,7 @@ pub use connection_secret::{
     SecretRefLookup, StoredSecretRow, PASSWORD_KEY, SCHEME_DPAPI_MACHINE_V1, SCHEME_PLAIN_V1,
     SECRET_REF_LEN,
 };
+pub use membership::{install_membership_triggers, memberships_overlapping};
 pub use plc_connection::{
     ConnectionSettingsInput, PlcConnection, PlcConnectionCascadeOutcome, PlcConnectionInput,
     PlcConnectionService, ALLOWED_CPU_TYPES, ALLOWED_PROTOCOLS, ALLOWED_WORD_ORDERS,
@@ -127,11 +144,16 @@ pub const MIGRATIONS_TABLE: &str = "_sqlx_migrations_banto_tags";
 /// Run this crate's embedded migrations against `pool`. Idempotent (`sqlx`'s
 /// migrator tracks applied versions in [`MIGRATIONS_TABLE`]), so it is safe
 /// to call on every app startup, same as banto's `db.rs::init_db`.
+///
+/// After the migrations it always re-installs the membership-history triggers on `tags`
+/// ([`install_membership_triggers`], #1232 段 2b-1): a later migration that rebuilds
+/// `tags` (DROP → RENAME) drops them, and this puts them back in the same call.
 pub async fn migrate(pool: &SqlitePool) -> Result<(), BantoError> {
     migrator()
         .run(pool)
         .await
-        .map_err(|err| BantoError::Storage(err.to_string()))
+        .map_err(|err| BantoError::Storage(err.to_string()))?;
+    install_membership_triggers(pool).await
 }
 
 /// The embedded migrator with this crate's bookkeeping table.
@@ -149,7 +171,9 @@ pub async fn migrate_to(pool: &SqlitePool, target: i64) -> Result<(), BantoError
     migrator()
         .run_to(target, pool)
         .await
-        .map_err(|err| BantoError::Storage(err.to_string()))
+        .map_err(|err| BantoError::Storage(err.to_string()))?;
+    // No-op below `0029` (no `tag_group_membership` table yet).
+    install_membership_triggers(pool).await
 }
 
 #[cfg(test)]
@@ -186,6 +210,8 @@ mod tests {
                 // rewritten since the Hub's last VACUUM (design §6.5).
                 "plc_connection_secrets_cleanup".to_string(),
                 "plc_connections".to_string(),
+                // #1232 段 2b-1 (migration 0029): the tags' collection-group membership history.
+                "tag_group_membership".to_string(),
                 "tags".to_string(),
             ]
         );
