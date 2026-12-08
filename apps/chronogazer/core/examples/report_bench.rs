@@ -24,13 +24,24 @@
 //!
 //! ```text
 //! report_bench generate <dir>                  # <dir> を空から作る（設定 DB・帳票・tstore の SQLite）
-//! report_bench close    <dir> full|partial     # 日を締めて 2 段目へ書き出す（SQLite は残す）
+//! report_bench close    <dir> full|partial|last1   # 日を締めて 2 段目へ書き出す（SQLite は残す）
 //! report_bench copy-archived <src> <dst>       # 設定 DB と 2 段目だけを空の <dst> へ写す（SQLite は写さない）
 //! report_bench sizes    <dir>                  # SQLite・Parquet の大きさ
-//! report_bench read     <dir> daily|monthly|yearly   # 1 回計算し、1 行の JSON を出す
+//! report_bench read     <dir> daily|monthly|yearly [--dump <path>]   # 1 回計算し、1 行の JSON を出す
+//! report_bench service-read <dir> daily|monthly|yearly [--dump <path>] # 製品の口で 1 回計算する
+//! report_bench compare  <a.json> <b.json>      # --dump の 2 つを比べる（違えば終了コード 1）
 //! ```
 //!
-//! `partial` は最後の約 30 日を締めない時計で巡回する（締める前の読みの測定用）。
+//! `partial` は最後の約 30 日を締めない時計で巡回する（締める前の読みの測定用）。`last1` は最後の
+//! 1 日だけを締めない時計（ふだんの運用に近い形）。
+//!
+//! `service-read` は `CollectorService::report_{daily,monthly,yearly}`（REST・Tauri の口と同じ外側:
+//! `run_long_read` と 30 秒の `HISTORY_LONG_READ_TIMEOUT`、時間切れは 500 の文言の誤り）を、
+//! `CollectorService::new`（デスクトップと同じパスの置き場）で呼ぶ。今と時間帯は本物の時計と OS の
+//! 時間帯（`SystemZone`）なので、JST でない機械では行の区間が `read` と違う。
+//!
+//! `--dump` は計算した表を丸ごと（全セルの値・状態・有効な時間、末尾の行、注記）JSON で書き出す。
+//! 元（SQLite あり）と `copy-archived` の写しで書き出し、`compare` で一致を確かめる。
 //! 1 プロセス 1 ケース（ピークが混ざらない）。読む前のピークも出す。
 //!
 //! 安全: `generate` は空のフォルダにだけ作り、目印 `.report-bench`（日数・作った tstore のデータファイルの
@@ -55,6 +66,7 @@ use banto_tstore::{
     DataPlace, GroupConfig, LocalDate, ManualClock, StoreConfig, TagColumn, TsWriter, WriterOptions,
 };
 use chronogazer_core::archive::{archive_root, close_pass, ARCHIVE_DIR};
+use chronogazer_core::collect::CollectorService;
 use chronogazer_core::reports::compute::{daily, monthly, yearly, ComputedPage, FixedZone};
 use chronogazer_core::reports::{ReportPayload, ReportService};
 use chronogazer_core::rest::{CollectionGroupPayload, TagPayload};
@@ -543,9 +555,12 @@ async fn close(dir: PathBuf, mode: &str) {
         Err(e) => panic!("close を断る（フォルダは変えない）: {e}"),
     };
     // full: 最後の日の 2 日後の昼 → 全部の日が締めてよい。partial: 最後の約 30 日を締めない時計。
+    // last1: 最後の日の 23 時（その日の途中）→ 最後の 1 日だけ締めない（ふだんの運用で「今日」が
+    // 締める前なのと同じ。翌日の昼では最後の日も締まる）。締めた日数は出力の exported で確かめる。
     let clock_ms = match mode {
         "full" => base_ms() + (DAYS + 2) * DAY_MS + 12 * HOUR_MS,
         "partial" => base_ms() + (DAYS - 30) * DAY_MS + 12 * HOUR_MS,
+        "last1" => base_ms() + DAYS * DAY_MS - HOUR_MS,
         other => panic!("未知の close のモード: {other}"),
     };
     let place = DataPlace::Path(data);
@@ -569,31 +584,70 @@ async fn close(dir: PathBuf, mode: &str) {
 }
 
 /// フォルダ以下のファイルの相対パス（`/` 区切り）。
-fn walk_files(root: &Path, rel: &str, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
-        return;
-    };
+/// 列挙の失敗（`read_dir`・項目・種類の読み）は誤り（空・一部だけの一覧を写しの計画にしない）。
+fn walk_files(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let at = root.join(rel);
+    let rd = std::fs::read_dir(&at).map_err(|e| format!("{} を列挙できない: {e}", at.display()))?;
     for e in rd {
-        let e = e.unwrap();
+        let e = e.map_err(|e| format!("{} の項目を読めない: {e}", at.display()))?;
         let name = e.file_name().to_string_lossy().to_string();
         let r = if rel.is_empty() {
             name
         } else {
             format!("{rel}/{name}")
         };
-        if e.path().is_dir() {
-            walk_files(root, &r, out);
+        let kind = e
+            .file_type()
+            .map_err(|err| format!("{} の種類を読めない: {err}", e.path().display()))?;
+        if kind.is_dir() {
+            walk_files(root, &r, out)?;
         } else {
             out.push(r);
         }
     }
+    Ok(())
+}
+
+/// 相対パスごとの大きさ（バイト）。読めなければ誤り。
+fn sizes_of(root: &Path, rels: &[String]) -> Result<Vec<(String, u64)>, String> {
+    rels.iter()
+        .map(|r| {
+            std::fs::metadata(root.join(r))
+                .map(|m| (r.clone(), m.len()))
+                .map_err(|e| format!("{r} の大きさを読めない: {e}"))
+        })
+        .collect()
+}
+
+/// 写した後の確かめ: 写しの先の 2 段目のファイルの集合・数・大きさの合計が計画と一致すること。
+fn verify_copy(planned: &[(String, u64)], copied: &[(String, u64)]) -> Result<(), String> {
+    let mut a = planned.to_vec();
+    let mut b = copied.to_vec();
+    a.sort();
+    b.sort();
+    let total = |v: &[(String, u64)]| v.iter().map(|(_, n)| n).sum::<u64>();
+    if a.len() != b.len() || total(&a) != total(&b) {
+        return Err(format!(
+            "写しの 2 段目が計画と合わない（計画 {} 件 {} バイト・写し {} 件 {} バイト）",
+            a.len(),
+            total(&a),
+            b.len(),
+            total(&b)
+        ));
+    }
+    if let Some((x, y)) = a.iter().zip(&b).find(|(x, y)| x != y) {
+        return Err(format!("写しの 2 段目が計画と合わない: {x:?} と {y:?}"));
+    }
+    Ok(())
 }
 
 /// `<src>` は読むだけ（変えない）。`<dst>` は存在しないか空のフォルダだけ。
 fn copy_archived(src: PathBuf, dst: PathBuf) {
     let data = data_dir(&src);
     let mut archive_files = Vec::new();
-    walk_files(&data, "", &mut archive_files);
+    if let Err(e) = walk_files(&data, "", &mut archive_files) {
+        panic!("copy-archived を断る（何も写さない）: {e}");
+    }
     let dst_entries = list_names(&dst);
     let plan = match copy_plan(
         read_marker_text(&src).as_deref(),
@@ -605,15 +659,38 @@ fn copy_archived(src: PathBuf, dst: PathBuf) {
         Err(e) => panic!("copy-archived を断る（何も写さない）: {e}"),
     };
     let mut marker: Marker = serde_json::from_str(&read_marker_text(&src).unwrap()).unwrap();
+    let planned_archive: Vec<String> = plan
+        .iter()
+        .filter_map(|r| r.strip_prefix(&format!("{DATA_DIR}/")).map(str::to_string))
+        .filter(|r| r.starts_with(&format!("{ARCHIVE_DIR}/")))
+        .collect();
+    let planned = sizes_of(&data, &planned_archive)
+        .unwrap_or_else(|e| panic!("copy-archived を断る（何も写さない）: {e}"));
+    if planned.is_empty() {
+        panic!("copy-archived を断る（何も写さない）: 写す 2 段目のファイルが無い");
+    }
     for rel in &plan {
         let to = dst.join(rel);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(rel), to).unwrap();
     }
+    let mut copied_archive = Vec::new();
+    walk_files(&data_dir(&dst), ARCHIVE_DIR, &mut copied_archive)
+        .unwrap_or_else(|e| panic!("写しを確かめられない（目印は書かない）: {e}"));
+    let copied = sizes_of(&data_dir(&dst), &copied_archive)
+        .unwrap_or_else(|e| panic!("写しを確かめられない（目印は書かない）: {e}"));
+    if let Err(e) = verify_copy(&planned, &copied) {
+        panic!("写しが計画と合わない（目印は書かない）: {e}");
+    }
     marker.sqlite_free_copy = true;
     std::fs::create_dir_all(&dst).unwrap();
     std::fs::write(marker_path(&dst), serde_json::to_string(&marker).unwrap()).unwrap();
-    println!("{{\"cmd\":\"copy-archived\",\"copied\":{}}}", plan.len());
+    println!(
+        "{{\"cmd\":\"copy-archived\",\"copied\":{},\"archive_files\":{},\"archive_bytes\":{}}}",
+        plan.len(),
+        planned.len(),
+        planned.iter().map(|(_, n)| n).sum::<u64>()
+    );
 }
 
 /// フォルダ以下のファイルの数と大きさ（バイト）。
@@ -670,7 +747,52 @@ fn summarize(pages: &[ComputedPage], notes: usize) -> String {
     )
 }
 
-async fn read(dir: PathBuf, case: &str) {
+/// 表の要約と、丸ごとの JSON（`--dump`）。
+fn table_out<T: serde::Serialize>(
+    pages: &[ComputedPage],
+    notes: usize,
+    table: &T,
+) -> (String, Value) {
+    (
+        summarize(pages, notes),
+        serde_json::to_value(table).expect("表を JSON にできない"),
+    )
+}
+
+/// `--dump <path>` があれば書き出す（無ければ何もしない）。
+fn write_dump(dump: Option<&Path>, value: Option<&Value>) {
+    if let (Some(path), Some(value)) = (dump, value) {
+        std::fs::write(path, serde_json::to_string_pretty(value).unwrap())
+            .unwrap_or_else(|e| panic!("{} に書けない: {e}", path.display()));
+    }
+}
+
+fn print_read(
+    cmd: &str,
+    case: &str,
+    outcome: &Result<(String, Value), String>,
+    secs: f64,
+    m0: Option<(u64, u64)>,
+) {
+    let m1 = mem();
+    let mb = |v: Option<u64>| v.map(|b| b as f64 / 1_048_576.0);
+    let (ok, detail) = match outcome {
+        Ok((s, _)) => (true, s.clone()),
+        Err(e) => (false, e.clone()),
+    };
+    println!(
+        "{}",
+        json!({
+            "cmd": cmd, "case": case, "ok": ok, "detail": detail, "secs": secs,
+            "peak_ws_before_mb": mb(m0.map(|m| m.0)),
+            "peak_ws_after_mb": mb(m1.map(|m| m.0)),
+            "peak_pf_before_mb": mb(m0.map(|m| m.1)),
+            "peak_pf_after_mb": mb(m1.map(|m| m.1)),
+        })
+    );
+}
+
+async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
     let marker: Marker =
         serde_json::from_str(&read_marker_text(&dir).expect("目印が無い")).expect("目印の形が違う");
     let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
@@ -681,7 +803,7 @@ async fn read(dir: PathBuf, case: &str) {
     let zone = FixedZone(JST);
     let m0 = mem();
     let started = Instant::now();
-    let outcome: Result<String, String> = match case {
+    let outcome: Result<(String, Value), String> = match case {
         "daily" => daily(
             &pool,
             &q,
@@ -691,35 +813,143 @@ async fn read(dir: PathBuf, case: &str) {
             now_ms(),
         )
         .await
-        .map(|t| summarize(&t.pages, t.notes.len()))
+        .map(|t| table_out(&t.pages, t.notes.len(), &t))
         .map_err(|e| format!("{e:?}")),
         "monthly" => monthly(&pool, &q, &zone, marker.monthly_id, 2025, 6, now_ms())
             .await
-            .map(|t| summarize(&t.pages, t.notes.len()))
+            .map(|t| table_out(&t.pages, t.notes.len(), &t))
             .map_err(|e| format!("{e:?}")),
         "yearly" => yearly(&pool, &q, &zone, marker.yearly_id, 2025, now_ms())
             .await
-            .map(|t| summarize(&t.pages, t.notes.len()))
+            .map(|t| table_out(&t.pages, t.notes.len(), &t))
             .map_err(|e| format!("{e:?}")),
         other => panic!("未知のケース: {other}"),
     };
     let secs = started.elapsed().as_secs_f64();
-    let m1 = mem();
-    let mb = |v: Option<u64>| v.map(|b| b as f64 / 1_048_576.0);
-    let (ok, detail) = match &outcome {
-        Ok(s) => (true, s.clone()),
-        Err(e) => (false, e.clone()),
+    print_read("read", case, &outcome, secs, m0);
+    write_dump(dump, outcome.as_ref().ok().map(|(_, v)| v));
+}
+
+/// 製品の口（`CollectorService::report_*`。`run_long_read` と 30 秒の時間切れを通す）で 1 回計算する。
+/// 時計と時間帯は本物（モジュール doc）。
+async fn service_read(dir: PathBuf, case: &str, dump: Option<&Path>) {
+    let marker: Marker =
+        serde_json::from_str(&read_marker_text(&dir).expect("目印が無い")).expect("目印の形が違う");
+    let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
+        .await
+        .expect("init_db");
+    let service = CollectorService::new(
+        pool,
+        data_dir(&dir),
+        Arc::new(banto_drivers::builtin().registry),
+    );
+    let m0 = mem();
+    let started = Instant::now();
+    let outcome: Result<(String, Value), String> = match case {
+        "daily" => service
+            .report_daily(marker.daily_id, LocalDate::new(2025, 6, 15))
+            .await
+            .map(|t| table_out(&t.pages, t.notes.len(), &t))
+            .map_err(|e| format!("{e:?}")),
+        "monthly" => service
+            .report_monthly(marker.monthly_id, 2025, 6)
+            .await
+            .map(|t| table_out(&t.pages, t.notes.len(), &t))
+            .map_err(|e| format!("{e:?}")),
+        "yearly" => service
+            .report_yearly(marker.yearly_id, 2025)
+            .await
+            .map(|t| table_out(&t.pages, t.notes.len(), &t))
+            .map_err(|e| format!("{e:?}")),
+        other => panic!("未知のケース: {other}"),
+    };
+    let secs = started.elapsed().as_secs_f64();
+    print_read("service-read", case, &outcome, secs, m0);
+    write_dump(dump, outcome.as_ref().ok().map(|(_, v)| v));
+}
+
+/// 2 つの JSON の違う葉（パスと両方の値）を、最大 `limit` 件まで集める。返すのは違いの総数。
+fn diff_json(a: &Value, b: &Value, path: &str, out: &mut Vec<String>, limit: usize) -> usize {
+    let note = |out: &mut Vec<String>| {
+        if out.len() < limit {
+            out.push(format!("{path}: {a} ≠ {b}"));
+        }
+        1
+    };
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let mut keys: Vec<&String> = x.keys().chain(y.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            keys.into_iter()
+                .map(|k| {
+                    let (va, vb) = (
+                        x.get(k).unwrap_or(&Value::Null),
+                        y.get(k).unwrap_or(&Value::Null),
+                    );
+                    if x.contains_key(k) != y.contains_key(k) {
+                        if out.len() < limit {
+                            out.push(format!("{path}/{k}: 片方にだけある"));
+                        }
+                        return 1;
+                    }
+                    diff_json(va, vb, &format!("{path}/{k}"), out, limit)
+                })
+                .sum()
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => x
+            .iter()
+            .zip(y)
+            .enumerate()
+            .map(|(i, (va, vb))| diff_json(va, vb, &format!("{path}/{i}"), out, limit))
+            .sum(),
+        _ if a == b => 0,
+        _ => note(out),
+    }
+}
+
+fn compare(a: PathBuf, b: PathBuf) {
+    let load = |p: &Path| -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(p)
+                .unwrap_or_else(|e| panic!("{} を読めない: {e}", p.display())),
+        )
+        .unwrap_or_else(|e| panic!("{} が JSON でない: {e}", p.display()))
+    };
+    let (va, vb) = (load(&a), load(&b));
+    let mut shown = Vec::new();
+    let count = diff_json(&va, &vb, "", &mut shown, 20);
+    let cells = |v: &Value| {
+        v["pages"]
+            .as_array()
+            .map(|ps| {
+                ps.iter()
+                    .flat_map(|p| p["items"].as_array().cloned().unwrap_or_default())
+                    .map(|i| i["cells"].as_array().map_or(0, Vec::len))
+                    .sum::<usize>()
+            })
+            .unwrap_or(0)
     };
     println!(
         "{}",
-        json!({
-            "cmd": "read", "case": case, "ok": ok, "detail": detail, "secs": secs,
-            "peak_ws_before_mb": mb(m0.map(|m| m.0)),
-            "peak_ws_after_mb": mb(m1.map(|m| m.0)),
-            "peak_pf_before_mb": mb(m0.map(|m| m.1)),
-            "peak_pf_after_mb": mb(m1.map(|m| m.1)),
-        })
+        json!({"cmd": "compare", "equal": count == 0, "differences": count,
+               "cells_a": cells(&va), "cells_b": cells(&vb),
+               "notes_a": va["notes"].as_array().map_or(0, Vec::len),
+               "notes_b": vb["notes"].as_array().map_or(0, Vec::len),
+               "first": shown})
     );
+    if count != 0 {
+        std::process::exit(1);
+    }
+}
+
+/// `read`・`service-read` の後ろの `--dump <path>`。
+fn dump_arg(rest: &[String]) -> Option<PathBuf> {
+    match rest {
+        [] => None,
+        [flag, path] if flag == "--dump" => Some(PathBuf::from(path)),
+        other => panic!("未知の引数: {other:?}（--dump <path> だけ）"),
+    }
 }
 
 #[tokio::main]
@@ -730,8 +960,18 @@ async fn main() {
         Some("close") => close(PathBuf::from(&args[2]), &args[3]).await,
         Some("copy-archived") => copy_archived(PathBuf::from(&args[2]), PathBuf::from(&args[3])),
         Some("sizes") => sizes(PathBuf::from(&args[2])),
-        Some("read") => read(PathBuf::from(&args[2]), &args[3]).await,
-        _ => eprintln!("usage: report_bench generate|close|copy-archived|sizes|read ..."),
+        Some("read") => {
+            let dump = dump_arg(&args[4..]);
+            read(PathBuf::from(&args[2]), &args[3], dump.as_deref()).await
+        }
+        Some("service-read") => {
+            let dump = dump_arg(&args[4..]);
+            service_read(PathBuf::from(&args[2]), &args[3], dump.as_deref()).await
+        }
+        Some("compare") => compare(PathBuf::from(&args[2]), PathBuf::from(&args[3])),
+        _ => eprintln!(
+            "usage: report_bench generate|close|copy-archived|sizes|read|service-read|compare ..."
+        ),
     }
 }
 
@@ -810,6 +1050,51 @@ mod tests {
     fn a_copy_cannot_be_closed() {
         let text = marker_text(Some((2, 0)), true);
         assert!(close_check(Some(&text), &["a.sqlite3".to_string()]).is_err());
+    }
+
+    #[test]
+    fn walking_a_folder_that_cannot_be_listed_is_an_error() {
+        let missing = std::env::temp_dir().join("report-bench-no-such-folder-1232");
+        let mut out = Vec::new();
+        assert!(walk_files(&missing, "", &mut out).is_err());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_copy_must_match_the_plan_in_set_count_and_bytes() {
+        let f = |v: &[(&str, u64)]| {
+            v.iter()
+                .map(|(n, b)| (n.to_string(), *b))
+                .collect::<Vec<_>>()
+        };
+        let plan = f(&[("archive/a", 10), ("archive/b", 20)]);
+        assert!(verify_copy(&plan, &f(&[("archive/b", 20), ("archive/a", 10)])).is_ok());
+        assert!(verify_copy(&plan, &f(&[("archive/a", 10)])).is_err());
+        assert!(verify_copy(&plan, &f(&[("archive/a", 10), ("archive/b", 19)])).is_err());
+        assert!(verify_copy(&plan, &f(&[("archive/a", 20), ("archive/c", 10)])).is_err());
+        assert!(verify_copy(&plan, &[]).is_err());
+    }
+
+    #[test]
+    fn diff_json_counts_every_differing_leaf() {
+        let a = json!({"pages": [{"items": [{"cells": [{"value": 1.0, "state": "ok"}]}]}], "notes": []});
+        let mut out = Vec::new();
+        assert_eq!(diff_json(&a, &a.clone(), "", &mut out, 5), 0);
+        let b = json!({"pages": [{"items": [{"cells": [{"value": 2.0, "state": "partial"}]}]}], "notes": [1]});
+        assert_eq!(diff_json(&a, &b, "", &mut out, 5), 3);
+        assert_eq!(out.len(), 3);
+        let c = json!({"pages": [], "extra": 1});
+        assert!(diff_json(&a, &c, "", &mut Vec::new(), 5) >= 2);
+    }
+
+    #[test]
+    fn dump_arg_accepts_only_the_dump_flag() {
+        assert_eq!(dump_arg(&[]), None);
+        assert_eq!(
+            dump_arg(&["--dump".to_string(), "x.json".to_string()]),
+            Some(PathBuf::from("x.json"))
+        );
+        assert!(std::panic::catch_unwind(|| dump_arg(&["--x".to_string()])).is_err());
     }
 
     #[test]
