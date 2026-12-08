@@ -1,7 +1,7 @@
 # banto-industrial + 記録計アプリ 計画
 
 作成日: 2026-07-12（過去アプリ棚卸しと記録計構想の議論に基づく）
-状態: **進行中。2026-12-05: ChronoGazer の Hub 経由のつなぎ（#383 段階 1・3、本書 §4・§5 の記述）は #1324 段 5 で消し、OPC UA のドライバに替えた（本書の該当の記述は alpha.6 までの記録。[opcua-client-design.md](chronogazer/opcua-client-design.md)）。2026-11-19: ChronoGazer の初回セットアップ画面の「続き（未着手）」を実装の現状に直した。2026-10-16: #201 の診断用 OPC UA Phase 2 を実装。2026-10-14: #589（Hub と sink のサービスが OS のシャットダウンで最終 flush する）を実装。I系（I0〜I6）実装済み（I6 = banto-broker として抽出済み）、
+状態: **2026-12-09: ロガー・ヒストリアン・帳票・警報サーバーの構成は [product-structure.md](product-structure.md) に決定（§4 の記録計の構成の読み替え）。進行中。2026-12-05: ChronoGazer の Hub 経由のつなぎ（#383 段階 1・3、本書 §4・§5 の記述）は #1324 段 5 で消し、OPC UA のドライバに替えた（本書の該当の記述は alpha.6 までの記録。[opcua-client-design.md](chronogazer/opcua-client-design.md)）。2026-11-19: ChronoGazer の初回セットアップ画面の「続き（未着手）」を実装の現状に直した。2026-10-16: #201 の診断用 OPC UA Phase 2 を実装。2026-10-14: #589（Hub と sink のサービスが OS のシャットダウンで最終 flush する）を実装。I系（I0〜I6）実装済み（I6 = banto-broker として抽出済み）、
 W系（relay-wright）は W5 まで実装済みだったが **2026-09-17 に凍結**（構想の練り直し、§4b）、
 **2026-09-24 に main から外してタグ `archive/relay-wright-2026-09-24` に退避した**。T系（タグサーバー、
 §4c）は T0〜T21 実装済み（ローカル管理モード/ロックダウン・収集開始停止 UI・タグ名
@@ -123,6 +123,8 @@ MQTT発信 / 写真帳 / メニュー表示 / 倉庫管理 / 生産管理 の10�
 | —   | MQTT クライアント（rumqttc + タグバインド）                                                                                                          | I1          | 記録計に不要。→ タグサーバー T3（§4c）で回収予定                                                                    |
 
 ## 4. 記録計アプリ **ChronoGazer**（R系）— banto-industrial 内の最初の製品
+
+> 構成（2026-12-09 決定）: ChronoGazer = ロガー＋ヒストリアン＋帳票＋画面。ヒストリアンは部品として組み込む。境目・順番は [product-structure.md](product-structure.md)。
 
 デジタル記録計（ペーパーレスレコーダのソフトウェア版）:
 PLC通信 + タグデータ保存 + リアルタイム/ヒストリカル/ハイブリッド

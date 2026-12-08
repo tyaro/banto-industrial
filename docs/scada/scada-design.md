@@ -2,7 +2,7 @@
 
 作成日: 2026-09-30  
 最終更新: 2026-10-01（同日 2 回目: §22 の #22〜#27 を決定。projectRevision と contentHash の役割分離と `external-modified` 状態（§4.3）、式の Quality 導出と string 参照の拒否箇所（§9.5）、回転 pivot と `preserveAspectRatio`（§6.4）、mode は起動時に確定（§18）、session descriptor の脅威モデルと session probe（§19.13）、Symbol 取り込み時の SymbolId 保持と複製時の deep clone（§4.2 / §5.3）。同日 1 回目: §22 の未決 6 件を決定: Project package は `.bantoscada` で directory / ZIP の 2 表現（§5.1）、Stable ID は UUID v7（§4.2）、Screen 座標は f64 design unit + SVG viewBox（§6.4）、式は banto-expr を Rust 側で評価し presentation semantics は宣言的 mapping（§9.5）、Editor / Runtime は v1 は同一 executable の mode で capability を分離（§18）、Design API は loopback REST + ephemeral bearer token のみ（§19.13）。AI 変更の承認要否は semantic risk を Design Domain が算出（§19.7）。決定の帰結として生じた残件 #22〜#27 を §22 に追加、manifest の `exportedAt` / `contentHash` を archive-only に（§4.3）。2026-09-30: DB Table/View を Dataset で表現する案 B に決定（§14.2）。repo の置き場所を banto-industrial 内に決定（§20）。Replay を将来機能（有料版候補）として §13.3 に追加し、v1 に残す前提条件を列挙。冗長化の方針を §13.2 に追記: PLC / Hub / SCADA server の 3 層で独立、読み取り・評価は全台、副作用は 1 台、調停は PLC 調停を第一候補。詳細は別草案。v1 の範囲を決定（§3）: 画面とライブ値・操作まで、scada-server 系は v1.1。SCADA server の構成を決定（§13.2）: 24/365 の処理は UI と別のライブラリ core に置き、v1 はアプリ埋め込み、後から Windows サービス host を足す。§10.3 / §11.6 / §22 の #7 #15 #17 #18 を決定済みに。同日: Historian は ChronoGazer と共有（§13）、Binding identity は名前のみ（§9.6）、Hub データ型対応（§8.3）ほか）  
-状態: **設計中（初版ドラフト）**。2026-11-19 更新: アプリ本体（S1〜）と SCADA Host の着手は [#1209](https://github.com/tyaro/banto-industrial/issues/1209) で判断待ち。2026-10-08 更新: §11.2 に、しきい値警報は使う側（SCADA・記録計）が持って判定し Hub の computed tag は使わない、とするオーナー決定（#532・#533）を追記した。
+状態: **2026-12-09: ロガー・ヒストリアン・帳票・警報サーバーの構成を [product-structure.md](../product-structure.md) に決定し、§13・§20・§11.6・§13.2 に注記を足した。以下は従来の記述: 設計中（初版ドラフト）**。2026-11-19 更新: アプリ本体（S1〜）と SCADA Host の着手は [#1209](https://github.com/tyaro/banto-industrial/issues/1209) で判断待ち。2026-10-08 更新: §11.2 に、しきい値警報は使う側（SCADA・記録計）が持って判定し Hub の computed tag は使わない、とするオーナー決定（#532・#533）を追記した。
 
 本書は banto-industrial のタグサーバー banto-hub をデータ境界として利用する
 汎用 SCADA / HMI アプリケーション **banto-scada** の設計方針をまとめる。
@@ -1453,6 +1453,8 @@ Alarm state machine は独立 crate 候補:
 crates/banto-alarm
 ```
 
+**注（2026-12-09）**: 警報の判定・ACK・短期の履歴は警報サーバーの設計（PR #1479、未決 U10 が host の置き場）で決める。長期の履歴はヒストリアンの部品が引き取る（[product-structure.md](../product-structure.md) §2.1）。以下は 2026-09-30 の記述。
+
 host は **SCADA server core（§13.2、2026-09-30 決定）**。Alarm domain の汎用性（crate）と
 host process の選択（§13.2 の 3 通り）は分離したままにする。
 
@@ -1590,7 +1592,7 @@ banto-hub（現在値 / catalog）
 共有する資産:
 
 - Hub 経由購読ドライバ（banto-tagclient の世代管理、未解決タグの扱い）
-- banto-tstore / banto-tsquery
+- banto-tstore / banto-tsquery / banto-tarchive（2 段目）と、配線を受ける `banto-historian`（H1 で新設予定、2026-12-09 決定。SCADA Host はこの部品を組み込み、ChronoGazer の製品は使わない。[product-structure.md](../product-structure.md)）
 - トレンド UI（LineChart ストリーミング、`read_decimated` の初期窓 → append、
   null を 0 と区別する規律。r1-plan.md R1-D）
 
@@ -1639,6 +1641,8 @@ Historical Trend を成立させる。
 - Hub の tstore を SCADA が読む場面を作るか（読まない方針で開始）
 
 ### 13.2 SCADA server（常駐処理）の構成（2026-09-30 オーナー決定）
+
+注（2026-12-09）: Alarm engine の host は警報サーバーの設計（PR #1479、U10）で見直し中。ヒストリアンは部品（crate）として組み込む（[product-structure.md](../product-structure.md)）。以下は 2026-09-30 の記述。
 
 **決定**: 24/365 で動かしたい処理（recorder、Alarm engine、常時実行 Event / Action、履歴・Alarm の
 読み出し API）は、SCADA の画面とは別の **SCADA server core** に置く。Hub には足さない。
@@ -2523,6 +2527,8 @@ Project 設計変更は operator runtime audit と区別し、
 ---
 
 ## 20. Repository / CI（2026-09-30 オーナー決定: banto-industrial 内に置く）
+
+**注（2026-12-09）: 実際の SCADA は別リポジトリ tyaro/temp-scada で、banto-industrial の crate（`banto-tagclient`・トレンドの部品など）を git の rev・タグで取っている。以下は 2026-09-30 の決定のままの記述で、`apps/banto-scada` は無い。**
 
 **banto-scada は banto-industrial の中に置く。** 配置は `apps/banto-scada`（画面と host）と
 `crates/scada-*`（§18 の scada-model / renderer / editor / runtime / server のうち Rust で書く部分）。
