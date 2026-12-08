@@ -8,6 +8,15 @@
 //! 書けなければ Engine は前の状態のまま（設計 §7.1、temp-scada 段階 3 §5.3 の約束）で、
 //! status に保存の失敗を出す。
 //!
+//! ## 保存の異常を消す条件（P3a）
+//!
+//! `store_error` を消すのは「実際に DB へ書けた」かつ「捨てた入力が残っていない」ときだけ。
+//! 差分が無く DB に触れずに終わった入力（別の警報の変化なし・知らない condition への ACK）
+//! の成功では消さない。値・接続・ACK など試し直さない入力の保存に失敗すると
+//! `dropped_since_failure` を立て、P3a では消さない（その警報は未発報のまま見えるため）。
+//! 待ちの満了は task が試し直すので、その失敗だけならこの印は立てず、試し直しが書けたら消える。
+//! P3b で、失敗した分に関わる最新の値を照合し直して保存し終えたときに消す口を作る。
+//!
 //! ## 入力の口（P3b でつなぐ所）
 //!
 //! Hub の値（タグ・値・品質・観測の時刻・catalog で解決できたか）と通信の状態を
@@ -180,6 +189,9 @@ pub struct AlarmRuntime {
     rows: BTreeMap<String, LastState>,
     status: watch::Sender<EngineStatus>,
     store_error: Option<String>,
+    /// 保存に失敗して捨てた（試し直さない）入力がある。P3b の照合の保存が終わるまで
+    /// `store_error` を消さない（モジュール doc「保存の異常を消す条件」）。
+    dropped_since_failure: bool,
 }
 
 impl std::fmt::Debug for AlarmRuntime {
@@ -223,6 +235,7 @@ impl AlarmRuntime {
             rows: stored.clone(),
             status,
             store_error: None,
+            dropped_since_failure: false,
         };
         for (id, row) in stored {
             if specs.contains_key(&id) {
@@ -261,11 +274,26 @@ impl AlarmRuntime {
         input: &Input,
     ) -> Result<Option<AckOutcome>, ProcessError> {
         let result = self.try_process(now, input).await;
-        match &result {
-            Ok(_) => self.store_error = None,
-            Err(ProcessError::Store(err)) => self.store_error = Some(err.to_string()),
-            Err(ProcessError::Step(_)) => {}
-        }
+        let result = match result {
+            Ok((ack, wrote)) => {
+                // 書いていない成功では消さない。捨てた入力が残るあいだも消さない。
+                // P3b: 失敗した分に関わる最新の値を照合し直して保存し終えたら
+                // `dropped_since_failure` を下ろして消す。
+                if wrote && !self.dropped_since_failure {
+                    self.store_error = None;
+                }
+                Ok(ack)
+            }
+            Err(ProcessError::Store(err)) => {
+                self.store_error = Some(err.to_string());
+                // 待ちの満了は task が試し直すので捨てた入力に数えない。
+                if !matches!(input, Input::TimerExpired) {
+                    self.dropped_since_failure = true;
+                }
+                Err(ProcessError::Store(err))
+            }
+            Err(err @ ProcessError::Step(_)) => Err(err),
+        };
         self.publish_status();
         result
     }
@@ -274,7 +302,7 @@ impl AlarmRuntime {
         &mut self,
         now: Now,
         input: &Input,
-    ) -> Result<Option<AckOutcome>, ProcessError> {
+    ) -> Result<(Option<AckOutcome>, bool), ProcessError> {
         // 新しい occurrence の id は UUID v7（設計 §4.1）。乱数が取れなければ確定しない。
         let mut random_error = None;
         let mut ids = || {
@@ -297,7 +325,7 @@ impl AlarmRuntime {
                 states.push((id.clone(), next));
             }
         }
-        store::write_transition(
+        let wrote = store::write_transition(
             &self.pool,
             &self.hub_id,
             &states,
@@ -318,7 +346,7 @@ impl AlarmRuntime {
                 }
             }
         }
-        Ok(ack)
+        Ok((ack, wrote))
     }
 
     fn publish_status(&self) {

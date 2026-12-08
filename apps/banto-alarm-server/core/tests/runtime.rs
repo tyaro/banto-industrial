@@ -363,7 +363,8 @@ async fn nothing_is_committed_when_the_db_refuses_the_write() {
     rt.process(at(30), &value(true)).await.unwrap();
     assert_eq!(display(&rt), DisplayState::ActiveUnacked);
     assert_eq!(kinds(&pool).await, ["occurred"]);
-    assert!(rt.status().store_error.is_none());
+    // 捨てた入力があるので、書けても P3a では異常を消さない（P3b の照合で消す）。
+    assert!(rt.status().store_error.is_some());
 
     // 2 件のイベントの 2 件目だけを断る: 1 件目も戻る。
     rt.process(at(40), &connection(HubConnection::Disconnected))
@@ -412,6 +413,84 @@ async fn nothing_is_committed_when_the_db_refuses_the_write() {
     assert_eq!(rt.engine(), &before_engine);
     assert_eq!(count_events(&pool).await, before_events);
     assert_eq!(last_state(&pool).await.unwrap()["acked"], false);
+}
+
+/// 書き込みを断る trigger（イベントの追加）。
+async fn refuse_events(pool: &SqlitePool) {
+    sqlx::query(
+        "CREATE TRIGGER refuse_events BEFORE INSERT ON events          BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn allow_events(pool: &SqlitePool) {
+    sqlx::query("DROP TRIGGER refuse_events")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_no_op_success_does_not_clear_the_store_error_of_a_dropped_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(false)).await.unwrap();
+
+    // A の発報の保存に失敗して入力を捨てる。
+    refuse_events(&pool).await;
+    rt.process(at(20), &value(true)).await.unwrap_err();
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+
+    // 変化なしの入力（DB に触れない）では消えない。
+    rt.process(at(30), &value(false)).await.unwrap();
+    assert!(rt.status().store_error.is_some(), "変化なしでは消えない");
+    assert_eq!(display(&rt), DisplayState::Normal, "A は未発報のまま");
+
+    // 知らない condition への ACK でも消えない。
+    let outcome = rt
+        .process(
+            at(40),
+            &AlarmInput::Ack {
+                condition: "no-such-alarm".to_owned(),
+                occurrence: "x".to_owned(),
+                recurrence: 0,
+                user: "operator".to_owned(),
+            }
+            .to_engine_input(),
+        )
+        .await;
+    assert!(rt.status().store_error.is_some(), "{outcome:?}");
+
+    // 書けた入力でも、捨てた入力が残るあいだは P3a では消さない。
+    rt.process(at(50), &value(true)).await.unwrap();
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    assert!(rt.status().store_error.is_some());
+}
+
+#[tokio::test]
+async fn a_failed_timer_expiry_alone_is_cleared_when_the_retry_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(1000, AckMode::Manual)).await;
+    rt.process(at(10), &value(false)).await.unwrap();
+    rt.process(at(20), &value(true)).await.unwrap();
+    assert!(rt.status().store_error.is_none());
+
+    refuse_events(&pool).await;
+    rt.process(at(1020), &Input::TimerExpired)
+        .await
+        .unwrap_err();
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+
+    // 試し直しが書けたら消える。
+    rt.process(at(2020), &Input::TimerExpired).await.unwrap();
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    assert!(rt.status().store_error.is_none());
 }
 
 /// 発報 → 復帰 → 再発報 までを 1 つ目の起動で書く。
