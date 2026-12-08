@@ -27,6 +27,7 @@
 	import type { DisplayGroup } from '#lib/banto/displayGroupsAdmin.js';
 	import { trendDescription, trendWindowLabel, type TrendPenInfo } from './trendLogic';
 	import { toTrendPens } from './trendPens';
+	import { gapTimeBands, type HistoryGapTag } from '#lib/historical/historyLogic.js';
 
 	interface Props {
 		group: Pick<DisplayGroup, 'name'>;
@@ -46,6 +47,8 @@
 		onFollowLatest: () => void;
 		/** パネルの上に添える注記（履歴を読めない・不明なタグ・シミュレーション）。 */
 		notices: readonly string[];
+		/** 記録の無い期間のあるタグ（ペンの帯で示す。#1306）。 */
+		gapTags?: readonly HistoryGapTag[];
 		/** 履歴を読み込み中。 */
 		historyLoading: boolean;
 		/** 表示の時計（サーバーの時刻、ms。`null` = まだ無い）。パンの右端の丸めに使う。 */
@@ -66,6 +69,7 @@
 		onRangeChange,
 		onFollowLatest,
 		notices,
+		gapTags = [],
 		historyLoading,
 		nowMs,
 		width = $bindable(0)
@@ -73,6 +77,7 @@
 
 	const trendPens = $derived(toTrendPens(pens));
 	const penIds = $derived(trendPens.map((pen) => pen.id));
+	const timeBands = $derived(gapTimeBands(gapTags, trendPens));
 	const range = $derived(view ?? { startMs: 0, endMs: windowSec * 1000 });
 
 	const description = $derived(
@@ -120,6 +125,7 @@
 		{range}
 		pens={trendPens}
 		{data}
+		{timeBands}
 		height={320}
 		emptyMessage="表示できる値はまだありません"
 		bind:width

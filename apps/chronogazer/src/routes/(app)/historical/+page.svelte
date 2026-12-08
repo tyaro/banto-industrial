@@ -63,6 +63,7 @@
 		RANGE_INVALID_MESSAGE,
 		activePresetWidth,
 		archiveNotes,
+		gapTimeBands,
 		canShiftNext,
 		checkRange,
 		createHistoryFetch,
@@ -366,6 +367,8 @@
 
 	/** 今のグループ・ペンの結果（読み直しの間も、取得範囲の中だけ描かれる）。 */
 	const current = $derived(loaded !== null && loaded.key === dataKey ? loaded : null);
+	/** 記録の無い期間をペンの帯で示す（#1306 ③。線を切る・注記と合わせて）。 */
+	const timeBands = $derived(gapTimeBands(current?.gapTags ?? [], trendPens));
 	const data = $derived(current?.data ?? null);
 
 	// --- CSV 出力（表示中のグループ・期間） ------------------------------------------
@@ -597,6 +600,7 @@
 							range={view}
 							pens={trendPens}
 							{data}
+							{timeBands}
 							{loading}
 							{emptyMessage}
 							bind:width
