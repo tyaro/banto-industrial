@@ -20,17 +20,39 @@
 //!    版を読む。版の数を持たない古いファイル（#1416 より前、成果物の名前が `noid`）は、ここで
 //!    [`Hold::NoVersion`] として**消さずに残す**（オーナーのレビュー #1442）。印を読み、
 //!    [`judge`] を通ったら、その有効な印の**成果物の SHA-256 を読み直して**印と比べる
-//!    （`FileSha256`。消すと戻せないので、大きさだけでなく中身まで確かめる）。通ったものを
-//!    「承認」として控える（版・ハッシュ・世代・`written_at_ms`）。
+//!    （`sha256_hex_of`。消すと戻せないので、大きさだけでなく中身まで確かめる）。読み直すときに
+//!    成果物ごとの**ファイルの跡**（`super::file_stamp` の `FileStamp`。Windows はボリュームと
+//!    ファイルの番号・作成・最終書き込み・変更の時刻、unix は `dev`・`ino`・`mtime`・`ctime`、
+//!    どちらも大きさ。開いたハンドルから読むので握ったフォルダでも同じ）を読む前と後で取り、
+//!    違えば確かめられないとして残す。**成果物は 1 回だけ開き、同じハンドルで 跡 → SHA-256 → 跡**
+//!    の順に取る（ハッシュを計算したファイルと跡を控えたファイルを同じにする）。最後にパスを開き直した
+//!    跡もハンドルの跡と比べる。通ったものを「承認」として控える（版・印の中身・成果物ごとの跡）。
 //! 2. **ロックの下（[`Checker::check`]）**: `TsWriter::prune_files_checked`（書き手が居なければ
 //!    収集のゲートの下で `DataPlace::prune_files_checked`）が候補 1 つずつに呼ぶ。元を**開き
 //!    直して**（読み手の pool の `file_id` に頼らない。§8）`file_id`・版を読み、承認と同じかを
-//!    見る。印と一覧（有無と大きさ）も読み直して [`judge`] をもう一度通し、同じ世代・同じ
-//!    `written_at_ms` の印が有効なままのときだけ真を返す。開いた接続は返る前に閉じる。
+//!    見る。印と一覧（有無と大きさ）も読み直して [`judge`] をもう一度通し、有効な印の**中身が
+//!    承認と同じ**（同じ世代・同じ `written_at_ms`・同じ一覧の大きさとハッシュ）で、承認の
+//!    成果物を開き直した跡が**どれも控えと同じ**ときだけ真を返す。開いた接続は返る前に閉じる。
 //!
 //! 版を持つファイルは、版がトリガで書き込みのたびに進むので、ロックの下の版の読み直しで
 //! 「外の確かめの後に書かれた」を必ず拾う。版の数を持たない古いファイルは、ロックの下で
 //! `None` 同士を比べても外の確かめの後の書き換えを検知できないので、消さない。
+//!
+//! # 外でハッシュを確かめた成果物を削除まで保つ（#1442 のレビュー、#1306 ⑤a）
+//!
+//! 大きさだけの見直しでは、外の確かめの後に**同じ大きさで**差し替え・書き換えられた成果物を
+//! 見逃す。ロックの下で SHA-256 を読み直すと 1 日分の Parquet を読む間ずっと収集の `append` を
+//! 待たせるので、代わりにファイルの跡（`FileStamp`）を比べる: 差し替え（消して作る・改名で
+//! 置く・控えから戻す）はファイルの番号が変わり、その場の書き換えは書き込み・変更の時刻が
+//! 進む。ロックの下の仕事は、印を読み直して成果物を開いて跡を読むだけ（中身は読まない）。
+//! 跡は開いたハンドルから読むので、パスの置き場でも握ったフォルダでも取れる（取れない置き場は
+//! 無い。取れなければ確かめられないとして残す）。わざと番号と時刻を戻す改ざんは対象にしない。
+//!
+//! この形は**書き手が同じ世代の成果物を書き換えない**ことを前提にする（banto-tarchive の
+//! `publish_generation`: 印のある世代へは書かず〔`GenerationExists`〕、作り直しは
+//! `next_generation` の新しい世代として別の名前で書く。成果物の名前に世代が入る。印の無い
+//! 途中の残りだけを、同じ世代のやり直しが消してから置く）。古い世代の掃除（[`super::cleanup`]）は
+//! 成果物を消すだけで、消えた成果物はロックの下で開けずに残す。
 //!
 //! # 残したファイルの知らせ
 //!
@@ -38,21 +60,22 @@
 //! 過ぎたのに残したファイルの件数を理由ごとにログ（標準エラー出力）へ出す（[`log_held`]）。
 //! 画面には出さない（今回の範囲外）。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use banto_tarchive::naming::ManifestName;
 use banto_tarchive::{
-    may_delete_tstore_file, valid_manifest, ArchiveDir, CheckedManifest, DirProbe, FileSha256,
-    TstoreFile,
+    may_delete_tstore_file, sha256_hex_of, valid_manifest, ArchiveDir, ArtifactHasher,
+    CheckedManifest, DirProbe, Manifest, TstoreFile,
 };
 use banto_tstore::{DataFileInfo, DataPlace, LocalDate, PruneReport, TsReader, TstoreError};
 
-use super::{
-    archive_root, blocking, file_name_of, load_manifests, open_marker_dir, read_markers, source_of,
-};
+use super::file_stamp::{stamp_of, FileStamp};
+use super::{archive_root, blocking, file_name_of, open_marker_dir, read_markers, source_of};
 use crate::collect::CollectorService;
 
 /// 印の `written_at_ms` から元を消してよくなるまでの時間（オーナー決定 2026-12-06）。
@@ -77,7 +100,8 @@ pub enum Hold {
     NoVersion,
     /// 確かめの途中で読めなかった（ログに理由。次の巡回でやり直す）。
     Unchecked,
-    /// ロックの下の読み直しで、外の確かめの後に元か印が変わっていた（次の巡回でやり直す）。
+    /// ロックの下の読み直しで、外の確かめの後に元・印・成果物（`FileStamp`）が変わっていた
+    /// （次の巡回でやり直す）。
     ChangedSinceCheck,
 }
 
@@ -91,7 +115,7 @@ impl Hold {
             Hold::HashMismatch => "成果物のハッシュが印と合わない",
             Hold::NoVersion => "版の数を持たない古いファイル（#1416 より前）なので残した",
             Hold::Unchecked => "確かめられなかった",
-            Hold::ChangedSinceCheck => "確かめの後に元か印が変わった",
+            Hold::ChangedSinceCheck => "確かめの後に元・印・成果物が変わった",
         }
     }
 }
@@ -131,8 +155,63 @@ pub fn judge<'a>(
 struct Approved {
     file_id: Option<String>,
     data_version: Option<i64>,
-    generation: u32,
-    written_at_ms: i64,
+    /// 根拠の有効な印の中身（世代・`written_at_ms`・一覧の大きさとハッシュ）。
+    manifest: Manifest,
+    /// SHA-256 を読み直した成果物ごとの跡（一覧の名前と `FileStamp`）。
+    stamps: Vec<(String, FileStamp)>,
+}
+
+/// SHA-256 を読み直しながら、成果物ごとの跡（`FileStamp`）を控える [`ArtifactHasher`]。
+///
+/// 成果物は**1 回だけ開き**、その同じハンドルで 跡 → 読み出し（SHA-256）→ 跡 の順に取る
+/// （別々に開くと、ハッシュを計算したファイルと跡を控えたファイルが同じ保証が無い。オーナーの
+/// レビュー #1460）。最後にパスを開き直した跡を取り、ハンドルの跡と違えば誤りにする
+/// （読んでいる間にパスの先が差し替わった）。重い読み出しはロックの外。
+struct StampingSha256<'a> {
+    dir: &'a dyn ArchiveDir,
+    stamps: RefCell<Vec<(String, FileStamp)>>,
+}
+
+impl ArtifactHasher for StampingSha256<'_> {
+    fn hash(&self, path: &str) -> io::Result<String> {
+        let open = || {
+            self.dir.open_read(path)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{path} がありません"))
+            })
+        };
+        let changed = || io::Error::other(format!("{path} がハッシュを読んでいる間に変わりました"));
+        let mut file = open()?;
+        let before = stamp_of(&file)?;
+        let hash = sha256_hex_of(&mut file)?;
+        #[cfg(test)]
+        test_hook::fire(&file);
+        if stamp_of(&file)? != before || stamp_of(&open()?)? != before {
+            return Err(changed());
+        }
+        self.stamps.borrow_mut().push((path.to_string(), before));
+        Ok(hash)
+    }
+}
+
+/// 試験用の差し込み口: 成果物のハッシュを読み終えた直後（跡の見直しの前）に呼ぶ。
+#[cfg(test)]
+pub(super) mod test_hook {
+    use std::fs::File;
+    use std::sync::{Arc, Mutex};
+
+    type Hook = Arc<dyn Fn(&File) + Send + Sync>;
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(in crate::archive) fn set(hook: Option<Hook>) {
+        *HOOK.lock().unwrap() = hook;
+    }
+
+    pub(super) fn fire(file: &File) {
+        let hook = HOOK.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(file);
+        }
+    }
 }
 
 /// 1 回の削除の結果。
@@ -186,7 +265,7 @@ async fn precheck_open(
         content_hash: None,
     };
     let root = Arc::clone(root);
-    let verdict = blocking(move || -> Result<Result<(u32, i64), Hold>, String> {
+    let verdict = blocking(move || -> Result<Result<Approved, Hold>, String> {
         let dir = open_marker_dir(&*root, &source)?;
         let (checked, unreadable) = match &dir {
             Some(dir) => read_markers(&**dir, &source)?,
@@ -197,30 +276,30 @@ async fn precheck_open(
             Err(hold) => return Ok(Err(hold)),
         };
         let dir = dir.expect("有効な印があれば置き場はある");
+        let stamping = StampingSha256 {
+            dir: &*dir,
+            stamps: RefCell::new(Vec::new()),
+        };
         let rehashed = CheckedManifest::check(
             valid.manifest().clone(),
             &DirProbe::new(&*dir),
-            Some(&FileSha256::new(&*dir)),
+            Some(&stamping),
         )
         .map_err(|err| err.to_string())?;
         if !rehashed.is_complete() {
             return Ok(Err(Hold::HashMismatch));
         }
-        Ok(Ok((
-            valid.manifest().generation,
-            valid.manifest().written_at_ms,
-        )))
+        Ok(Ok(Approved {
+            file_id: file.source.file_id().map(str::to_string),
+            data_version,
+            manifest: valid.manifest().clone(),
+            stamps: stamping.stamps.into_inner(),
+        }))
     })
     .await
     .map_err(|err| unchecked(name, err))?
     .map_err(|err| unchecked(name, err))?;
-    let (generation, written_at_ms) = verdict?;
-    Ok(Approved {
-        file_id: reader.file_id().map(str::to_string),
-        data_version,
-        generation,
-        written_at_ms,
-    })
+    verdict
 }
 
 /// ロックの下で候補 1 つずつに呼ぶ判定（モジュール doc の 2）。複製して渡せる。
@@ -287,23 +366,48 @@ async fn recheck(inner: &CheckerInner, name: &str, approved: &Approved) -> Resul
         content_hash: None,
     };
     let root = Arc::clone(&inner.root);
-    let (checked, unreadable) = blocking(move || load_manifests(&*root, &source))
-        .await
-        .map_err(|err| unchecked(name, err))?
-        .map_err(|err| unchecked(name, err))?;
-    let valid = judge(&file, &checked, &unreadable, inner.now_ms)?;
-    if valid.manifest().generation != approved.generation
-        || valid.manifest().written_at_ms != approved.written_at_ms
-    {
-        return Err(Hold::ChangedSinceCheck);
-    }
-    Ok(())
+    let (approved, now_ms) = (approved.clone(), inner.now_ms);
+    blocking(move || -> Result<Result<(), Hold>, String> {
+        let dir = open_marker_dir(&*root, &source)?;
+        let (checked, unreadable) = match &dir {
+            Some(dir) => read_markers(&**dir, &source)?,
+            None => (Vec::new(), Vec::new()),
+        };
+        let valid = match judge(&file, &checked, &unreadable, now_ms) {
+            Ok(valid) => valid,
+            Err(hold) => return Ok(Err(hold)),
+        };
+        // 同じ世代・同じ `written_at_ms` で、一覧（大きさ・ハッシュ）も同じ印か。
+        if *valid.manifest() != approved.manifest {
+            return Ok(Err(Hold::ChangedSinceCheck));
+        }
+        let dir = dir.expect("有効な印があれば置き場はある");
+        // 外で SHA-256 を読み直した成果物が、同じファイルのまま変わっていないか（読み直さない）。
+        for (path, stamp) in &approved.stamps {
+            let Some(opened) = dir
+                .open_read(path)
+                .map_err(|err| format!("{path} を開けません: {err}"))?
+            else {
+                return Ok(Err(Hold::ChangedSinceCheck));
+            };
+            let now = stamp_of(&opened).map_err(|err| format!("{path} の跡を読めません: {err}"))?;
+            if now != *stamp {
+                return Ok(Err(Hold::ChangedSinceCheck));
+            }
+        }
+        Ok(Ok(()))
+    })
+    .await
+    .map_err(|err| unchecked(name, err))?
+    .map_err(|err| unchecked(name, err))?
 }
 
-/// 本番の削除を有効にするか。**2 段目の読み出しへの配線（製品の読み出しが SQLite の有無に
-/// かかわらず同じ結果になる受入）まで false**（#1442 のオーナーのレビュー）。製品の読み出し
-/// （トレンド・日報・期間 CSV）はまだ Parquet を読まないので、SQLite を消すとその日が画面から
-/// 見えなくなる。false の間は何も消さず、残した件数をログに出すだけ（[`hold_all`]）。
+/// 本番の削除を有効にするか。**⑤b の PR まで false**（#1442 のオーナーのレビュー、設計書 §12 の 4）。
+/// 製品の読み出し（トレンド・日報・期間 CSV）は 2 段目も読む（#1449〜#1459）。⑤a で、SQLite を
+/// この削除の口（[`prune_archived`]）で消した後も同じ結果になる受入（`collect` の
+/// `archive_acceptance_tests`）・外でハッシュを確かめた成果物を削除まで保つこと（モジュール doc）・
+/// 退避からの書き出し直し（設計書 §8）を試験にした。false の間は何も消さず、残した件数をログに
+/// 出すだけ（[`hold_all`]）。
 pub const ARCHIVE_PRUNE_ENABLED: bool = false;
 
 /// 本番の削除の口（[`crate::retention::pruner_for`]）。[`ARCHIVE_PRUNE_ENABLED`] が false の間は

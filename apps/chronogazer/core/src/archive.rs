@@ -93,6 +93,7 @@ use crate::collect::CollectorService;
 
 mod cleanup;
 mod correct;
+mod file_stamp;
 pub mod managed_dir;
 pub mod prune;
 

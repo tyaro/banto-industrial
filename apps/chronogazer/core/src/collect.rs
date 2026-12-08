@@ -679,6 +679,11 @@ pub use daily_report::{
     DAILY_REPORT_MAX_WINDOW_MS, DAILY_REPORT_MIN_WINDOW_MS,
 };
 
+// #1306 ⑤a: 締めた日のトレンド・期間 CSV・日報が、保持の削除の口で tstore の SQLite を消した後も
+// 同じ結果になる受入と、設計書 §8 の退避からの書き出し直しの試験。
+#[cfg(test)]
+mod archive_acceptance_tests;
+
 /// 収集サービスの状態。**必要最小限の 5 つ**だけ（語彙を増やさない）。
 ///
 /// * [`Self::Stopped`] - 止まっている（まだ一度も起動していない、または
