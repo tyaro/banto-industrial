@@ -18,9 +18,11 @@
 //! - **保持期間の削除**は握ったハンドル基準の [`ManagedDir::remove`]（開いた後のハンドルで
 //!   reparse point・フォルダでないことを確かめ直してから消す）。本体に加えて、PERSIST_WAL の
 //!   ため閉じた後も残る `-wal`・`-shm` と、在れば `-journal` も消す（[`prune_managed_files_with`]）。
-//!   消す代わりに移す形（[`PruneAction::Evacuate`]、#1306 ⑤b）は、握った子のフォルダへ
+//!   消す代わりに移す形（[`PruneAction::Evacuate`]、#1306 ⑤b）は、`-wal` を本体へ書き戻した
+//!   本体 1 つだけを、移した時刻を入れた名前（[`evacuated_name`]）で握った子のフォルダへ
 //!   [`ManagedDir::move_no_replace`]（開いた後のハンドルで確かめ、宛先は握ったハンドル基準、
-//!   置き換えない）で移す。順と失敗の扱いは [`DataPlace::prune_files_checked_as`]。
+//!   置き換えない）で 1 回の改名で移す。順と途中で止まったときの形は
+//!   `DataPlace::evacuate_data_file`（[`PruneAction::Evacuate`] の doc）。
 //!
 //! # 開き方の違い
 //!
@@ -98,11 +100,66 @@ pub enum PruneAction {
     /// 付随ごと消す（今までどおり）。
     Delete,
     /// 消す代わりに、置き場の子のフォルダ `dir`（名前 1 要素。無ければ作る。Managed は親の記述子を
-    /// 継承）へ**同じ名前のまま・置き換えずに**移す（同じドライブの中の改名。Managed は握った
-    /// ハンドル基準の [`ManagedDir::move_no_replace`]）。`-wal` は一緒に移し、`-shm`・`-journal` は
-    /// 消す。宛先に同じ名前があれば移さずにログ（標準エラー出力）へ出して `kept` に入れ、元は
-    /// 残す（ほかの候補は続ける）。退避の中の掃除は呼ぶ側が持つ。
-    Evacuate { dir: String },
+    /// 継承）へ、移した時刻 `at_ms`（epoch ms）を入れた名前 [`evacuated_name`]
+    /// （`<元の名前>.evacuated-<at_ms>`）で**置き換えずに**移す（同じドライブの中の改名。Managed は
+    /// 握ったハンドル基準の [`ManagedDir::move_no_replace`]）。
+    ///
+    /// 移す前に `-wal` の行を本体へ書き戻し（`PRAGMA wal_checkpoint(TRUNCATE)`）、**本体 1 つだけを
+    /// 1 回の改名で**移す（長さ 0 の `-wal`・`-shm`・`-journal` は移す前に消す）。退避した本体は
+    /// それだけで整合した SQLite で、名前の末尾を外して元の置き場へ戻せば読める。移した時刻は名前に
+    /// あるので、退避と時刻が改名 1 回で結び付く（別の印のファイルを置かない。同じ元を再び退避
+    /// すれば別の名前になる）。途中で止まったときの形は `DataPlace::evacuate_data_file`。
+    ///
+    /// 宛先に同じ名前があれば・書き戻せない中身が `-wal` に残れば、移さずにログ（標準エラー出力）へ
+    /// 出して `kept` に入れ、元は残す（ほかの候補は続ける）。退避の中の掃除は呼ぶ側が持つ。
+    Evacuate { dir: String, at_ms: i64 },
+}
+
+/// 退避した名前の、元の名前と時刻の区切り（[`evacuated_name`]）。
+pub const EVACUATED_INFIX: &str = ".evacuated-";
+
+/// 日付のファイル `name` を `at_ms`（epoch ms。負は 0 に丸める）に退避したときの名前
+/// `<name>.evacuated-<at_ms>`（[`PruneAction::Evacuate`]）。
+pub fn evacuated_name(name: &str, at_ms: i64) -> String {
+    format!("{name}{EVACUATED_INFIX}{}", at_ms.max(0))
+}
+
+/// 退避した名前（[`evacuated_name`]）から、元の日付のファイルの名前と退避した時刻を読む。元の名前が
+/// 日付のファイルの名前でない・時刻が 10 進の数字だけでなければ `None`（付随の `-wal` などの名前も
+/// `None`）。
+pub fn parse_evacuated_name(entry: &str) -> Option<(&str, i64)> {
+    let (base, ms) = entry.rsplit_once(EVACUATED_INFIX)?;
+    if ms.is_empty() || !ms.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    parse_data_file_info(Path::new(""), base)?;
+    Some((base, ms.parse().ok()?))
+}
+
+/// 試験で、退避の書き戻しの後・改名の前に止める（`DataPlace::evacuate_data_file`）。
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static STOP_AFTER_CHECKPOINT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// 置き場 `dir` の退避を、書き戻した後・改名の前に `Err` で止める（`on = false` で戻す）。
+    pub(crate) fn stop_after_checkpoint(dir: &Path, on: bool) {
+        let mut dirs = STOP_AFTER_CHECKPOINT.lock().unwrap();
+        dirs.retain(|d| d != dir);
+        if on {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+
+    pub(super) fn stops_after_checkpoint(dir: &Path) -> bool {
+        STOP_AFTER_CHECKPOINT
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d == dir)
+    }
 }
 
 /// 退避のフォルダ（[`PruneAction::Evacuate`]）。
@@ -271,9 +328,9 @@ impl DataPlace {
     /// [`Self::prune_files_checked`] の、真になった候補を `action` で片付ける版（#1306 ⑤b）。
     /// [`PruneAction::Delete`] は同じ。[`PruneAction::Evacuate`] は消す代わりに子のフォルダへ
     /// 置き換えずに移す（[`PruneAction`] の doc）。`report.deleted` は置き場から無くなった
-    /// （消した・移した）元。退避に同じ名前があるものは移さずに `kept` に入れて続ける。移す途中の
-    /// 失敗（読み手が開いている・I/O）はその時点で `Err` を返し、元の本体は置き場に残る（それまでに
-    /// 片付けた日付はそのまま。削除と同じ）。
+    /// （消した・移した）元。退避に同じ名前があるもの・`-wal` を書き戻せなかったものは移さずに
+    /// `kept` に入れて続ける。移す途中の失敗（読み手が開いている・I/O）はその時点で `Err` を返し、
+    /// 元の本体は置き場に残る（それまでに片付けた日付はそのまま。削除と同じ）。
     pub async fn prune_files_checked_as<F, Fut>(
         &self,
         retention_days: u32,
@@ -303,12 +360,12 @@ impl DataPlace {
                 .to_string();
             match action {
                 PruneAction::Delete => self.remove_data_file(&name, &file.path)?,
-                PruneAction::Evacuate { dir } => {
+                PruneAction::Evacuate { dir, at_ms } => {
                     if evacuation.is_none() {
                         evacuation = Some(self.ensure_evacuation_dir(dir)?);
                     }
                     let dest = evacuation.as_ref().expect("上で作った");
-                    if !self.evacuate_data_file(&name, dest)? {
+                    if !self.evacuate_data_file(&name, dest, *at_ms).await? {
                         report.kept.push(file.path);
                         continue;
                     }
@@ -347,100 +404,193 @@ impl DataPlace {
         }
     }
 
-    /// 日付のファイル 1 つを退避のフォルダへ置き換えずに移す（[`PruneAction::Evacuate`]）。
+    /// 日付のファイル 1 つを退避のフォルダへ、移した時刻を入れた名前（[`evacuated_name`]）で
+    /// 置き換えずに移す（[`PruneAction::Evacuate`]、#1306 ⑤b のオーナーのレビュー）。
     ///
-    /// 順: 宛先に本体・`-wal` の名前が無いことを確かめる → `-wal` を移す（在れば。行が残って
-    /// いても本体と一緒に戻せる）→ `-shm`・`-journal` を消す（`-shm` は作り直せる索引、
-    /// `-journal` は WAL では使わない。削除と同じ）→ **本体を最後に**移す。本体は列挙の手がかり
-    /// なので、途中で失敗すれば本体は置き場に残り（移した `-wal` は本体の隣へ戻す）、次の巡回で
-    /// （宛先を確かめ直して）やり直す。宛先に同じ名前があれば何も変えずにログへ出して `Ok(false)`。移したら `Ok(true)`。
-    fn evacuate_data_file(&self, name: &str, dest: &EvacuationDir) -> Result<bool, TstoreError> {
-        let wal = format!("{name}{WAL_SUFFIX}");
+    /// 移すのは**書き戻した本体 1 つだけ**で、1 回の改名で済ませる。どこで止まっても、置き場の元は
+    /// 本体（と長さ 0 か書き戻し前の `-wal`）のまま整合して読め、次の巡回が確かめ直してやり直す。
+    ///
+    /// 1. 宛先に同じ名前が無いことを確かめる（あれば何も変えずにログへ出して `Ok(false)`）。
+    /// 2. 書き込みで開いて `PRAGMA wal_checkpoint(TRUNCATE)` で `-wal` の行を本体へ書き戻し、閉じる
+    ///    （[`Self::checkpoint_into_body`]）。行は変わらないので、版（`data_version`）のトリガは
+    ///    進まない（呼ぶ側の確かめは書き戻しの前に済み、止まった後の確かめ直しも同じ版を見る）。
+    /// 3. `-wal` に中身が残っていれば（書き戻せなかった）、移さずにログへ出して `Ok(false)`。
+    /// 4. 長さ 0 の `-wal` と `-shm`・`-journal` を消す（無ければ飛ばす）。本体は書き戻し済みなので、
+    ///    ここで止まっても本体だけで整合する。
+    /// 5. 本体を移す。
+    ///
+    /// 開けない・消せない・移せない（読み手が開いている・I/O）は `Err` で、本体は置き場に残る。
+    /// 移したら `Ok(true)`。
+    async fn evacuate_data_file(
+        &self,
+        name: &str,
+        dest: &EvacuationDir,
+        at_ms: i64,
+    ) -> Result<bool, TstoreError> {
+        let to_name = evacuated_name(name, at_ms);
         let failed = |what: &str, error: &dyn std::fmt::Display| {
             TstoreError::Storage(format!(
                 "保持期間の退避に失敗しました（{} → {}）: {error}",
                 self.path().join(what).display(),
-                dest.path().join(what).display(),
+                dest.path().join(&to_name).display(),
             ))
         };
-        for target in [name, wal.as_str()] {
-            if dest
-                .exists(target)
-                .map_err(|error| failed(target, &error))?
-            {
-                eprintln!(
-                    "banto: 保持期間を過ぎた時系列データファイルを退避へ移せません。退避のフォルダに同じ名前 {} があるので、上書きせずに元を残します（{}）",
-                    dest.path().join(target).display(),
-                    self.path().join(name).display(),
-                );
-                return Ok(false);
-            }
+        let taken = || {
+            eprintln!(
+                "banto: 保持期間を過ぎた時系列データファイルを退避へ移せません。退避のフォルダに同じ名前 {} があるので、上書きせずに元を残します（{}）",
+                dest.path().join(&to_name).display(),
+                self.path().join(name).display(),
+            );
+        };
+        if dest
+            .exists(&to_name)
+            .map_err(|error| failed(name, &error))?
+        {
+            taken();
+            return Ok(false);
         }
-        match (self, dest) {
+        self.checkpoint_into_body(name)
+            .await
+            .map_err(|error| failed(name, &error))?;
+        #[cfg(test)]
+        if test_hook::stops_after_checkpoint(self.path()) {
+            return Err(failed(name, &"試験: 書き戻した後・移す前に止めた"));
+        }
+        let wal = format!("{name}{WAL_SUFFIX}");
+        let wal_len = self.side_len(&wal).map_err(|error| failed(&wal, &error))?;
+        if wal_len.unwrap_or(0) > 0 {
+            eprintln!(
+                "banto: 保持期間を過ぎた時系列データファイル {} の -wal に本体へ書き戻せない中身（{} バイト）が残っているので、退避へ移さずに元を残します",
+                self.path().join(name).display(),
+                wal_len.unwrap_or(0),
+            );
+            return Ok(false);
+        }
+        for suffix in [WAL_SUFFIX, SHM_SUFFIX, JOURNAL_SUFFIX] {
+            let side = format!("{name}{suffix}");
+            self.remove_side(&side)
+                .map_err(|error| failed(&side, &error))?;
+        }
+        let moved = match (self, dest) {
             (DataPlace::Path(dir), EvacuationDir::Path(to)) => {
-                let rename = |target: &str| -> Result<bool, TstoreError> {
-                    let from = dir.join(target);
-                    match std::fs::symlink_metadata(&from) {
-                        Ok(_) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                        Err(err) => return Err(failed(target, &err)),
-                    }
-                    std::fs::rename(&from, to.join(target)).map_err(|err| failed(target, &err))?;
-                    Ok(true)
-                };
-                let wal_moved = rename(&wal)?;
-                // 本体を移せなければ、移した `-wal` を本体の隣へ戻す（取り残さない）。
-                let undo_wal = || {
-                    if wal_moved {
-                        if let Err(err) = std::fs::rename(to.join(&wal), dir.join(&wal)) {
-                            eprintln!("banto: 退避へ移した {wal} を戻せません: {err}");
-                        }
-                    }
-                };
-                let rest = (|| {
-                    for suffix in [SHM_SUFFIX, JOURNAL_SUFFIX] {
-                        match std::fs::remove_file(dir.join(format!("{name}{suffix}"))) {
-                            Ok(()) => {}
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(err) => return Err(failed(&format!("{name}{suffix}"), &err)),
-                        }
-                    }
-                    if !rename(name)? {
+                match std::fs::symlink_metadata(dir.join(name)) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         return Err(failed(name, &"保持期間の退避の対象が消えました"));
                     }
-                    Ok(true)
-                })();
-                if rest.is_err() {
-                    undo_wal();
+                    Err(err) => return Err(failed(name, &err)),
                 }
-                rest
-            }
-            (DataPlace::Managed { dir, .. }, EvacuationDir::Managed(to)) => {
-                let wal_moved = dir
-                    .move_no_replace(&wal, to, &wal)
-                    .map_err(|err| failed(&wal, &err))?;
-                let rest = (|| {
-                    for suffix in [SHM_SUFFIX, JOURNAL_SUFFIX] {
-                        let target = format!("{name}{suffix}");
-                        dir.remove(&target).map_err(|err| failed(&target, &err))?;
-                    }
-                    if !dir
-                        .move_no_replace(name, to, name)
-                        .map_err(|err| failed(name, &err))?
-                    {
-                        return Err(failed(name, &"保持期間の退避の対象が消えました"));
-                    }
-                    Ok(true)
-                })();
-                // 本体を移せなければ、移した `-wal` を本体の隣へ戻す（取り残さない）。
-                if rest.is_err() && wal_moved {
-                    if let Err(err) = to.move_no_replace(&wal, dir, &wal) {
-                        eprintln!("banto: 退避へ移した {wal} を戻せません: {err}");
-                    }
+                // パスの置き場は確かめと改名の間の競合を守らない（`std::fs::rename` は Windows で
+                // 置き換える）。宛先は時刻入りの名前なので、ここで重なることはまずない。
+                if dest
+                    .exists(&to_name)
+                    .map_err(|error| failed(name, &error))?
+                {
+                    taken();
+                    return Ok(false);
                 }
-                rest
+                std::fs::rename(dir.join(name), to.join(&to_name))
+                    .map_err(|err| failed(name, &err))?;
+                true
             }
+            (DataPlace::Managed { dir, .. }, EvacuationDir::Managed(to)) => dir
+                .move_no_replace(name, to, &to_name)
+                .map_err(|err| failed(name, &err))?,
             _ => unreachable!("退避のフォルダは同じ置き場から作る"),
+        };
+        if !moved {
+            return Err(failed(name, &"保持期間の退避の対象が消えました"));
+        }
+        Ok(true)
+    }
+
+    /// 在る日付のファイル `name` を書き込みで開き（作らない）、`-wal` の行を本体へ書き戻して
+    /// （`PRAGMA wal_checkpoint(TRUNCATE)`）閉じる（[`Self::evacuate_data_file`]）。書き戻しが
+    /// 終わらなかった（busy）なら `Err`。Path は今の書き手と同じ WAL の開き方、Managed は本体を
+    /// 作らずに握って（[`ManagedDir::pin_existing_sqlite`]）書き手と同じ接続の形で開く。
+    async fn checkpoint_into_body(&self, name: &str) -> Result<(), TstoreError> {
+        let file = match self {
+            DataPlace::Path(dir) => {
+                let options = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(dir.join(name))
+                    .create_if_missing(false)
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                    .foreign_keys(true);
+                WritableFile {
+                    pool: sqlx::sqlite::SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(options)
+                        .await?,
+                    pin: None,
+                }
+            }
+            DataPlace::Managed { dir, expected } => {
+                let shown = || dir.final_path().join(name);
+                let pin = dir
+                    .pin_existing_sqlite(name, expected.as_ref())
+                    .map_err(|error| {
+                        TstoreError::Storage(format!(
+                            "データファイルを握れません（{}）: {error}",
+                            shown().display()
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        TstoreError::Storage(format!(
+                            "ファイルが見つかりません: {}",
+                            shown().display()
+                        ))
+                    })?;
+                let pool = pin.connect().await?;
+                WritableFile {
+                    pool,
+                    pin: Some(pin),
+                }
+            }
+        };
+        let result: Result<(i64, i64, i64), sqlx::Error> =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&file.pool)
+                .await;
+        file.close().await;
+        let (busy, log, checkpointed) = result?;
+        if busy != 0 {
+            return Err(TstoreError::Storage(format!(
+                "-wal を本体へ書き戻し切れません（busy。{checkpointed}/{log} ページ）"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 付随のファイル `side` の長さ（無ければ `None`）。Managed は握ったハンドル基準に開いて読む。
+    fn side_len(&self, side: &str) -> std::io::Result<Option<u64>> {
+        match self {
+            DataPlace::Path(dir) => match std::fs::symlink_metadata(dir.join(side)) {
+                Ok(meta) => Ok(Some(meta.len())),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            },
+            DataPlace::Managed { dir, .. } => match dir
+                .open_read(side)
+                .map_err(|err| std::io::Error::other(err.to_string()))?
+            {
+                Some(file) => Ok(Some(file.metadata()?.len())),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// 付随のファイル `side` を消す（無ければ何もしない）。
+    fn remove_side(&self, side: &str) -> std::io::Result<()> {
+        match self {
+            DataPlace::Path(dir) => match std::fs::remove_file(dir.join(side)) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            },
+            DataPlace::Managed { dir, .. } => dir
+                .remove(side)
+                .map(|_| ())
+                .map_err(|err| std::io::Error::other(err.to_string())),
         }
     }
 

@@ -26,9 +26,10 @@
 //!
 //! * **本番では消さずに退避へ移す**（#1306 ⑤b、オーナー決定 2026-12-08。
 //!   [`crate::archive::prune::ARCHIVE_PRUNE_ENABLED`] は true）。保持の削除は条件を満たした
-//!   SQLite を `<data.dir>/archive-evacuated`（[`crate::archive::prune::EVACUATED_DIR`]）へ同じ
-//!   名前で移し、移した時刻から 30 日（[`crate::archive::prune::EVACUATED_KEEP_MS`]）を過ぎたら
-//!   同じ巡回で退避からも消す。復旧の手順は `apps/chronogazer/README.md`。
+//!   SQLite を、`-wal` を書き戻した本体 1 つだけで `<data.dir>/archive-evacuated`
+//!   （[`crate::archive::prune::EVACUATED_DIR`]）へ、退避した時刻を入れた名前
+//!   `<元の名前>.evacuated-<epoch ms>` で移し、その時刻から 30 日
+//!   （[`crate::archive::prune::EVACUATED_KEEP_MS`]）を過ぎたら同じ巡回で退避からも消す。復旧の手順は `apps/chronogazer/README.md`。
 //! * **2 段目に書き出していない日は消さない（移さない）**（#1306 段 3 の ②、2026-12-06）。
 //!   保持期間を過ぎても、2 段目の完了の印が今の元と一致し、印の `written_at_ms` から 24 時間
 //!   たち、削除の巡回で読み直して有効なときだけ移す。版の数を持たない古い元（`noid`）は移さずに

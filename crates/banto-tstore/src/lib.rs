@@ -99,6 +99,9 @@ pub use files::{
 };
 pub use findable::{candidate_date_range, ptime_is_findable_in, MAX_OFFSET_PAD_MS};
 pub use meta::{ColumnMeta, GroupMeta};
-pub use place::{prune_managed_files_with, DataPlace, PruneAction, ReadOnlyFile};
+pub use place::{
+    evacuated_name, parse_evacuated_name, prune_managed_files_with, DataPlace, PruneAction,
+    ReadOnlyFile, EVACUATED_INFIX,
+};
 pub use reader::{Sample, TsReader, TsSnapshot};
 pub use writer::{TsWriter, WriterOptions};

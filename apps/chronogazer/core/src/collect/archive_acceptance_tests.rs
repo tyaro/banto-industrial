@@ -323,24 +323,36 @@ impl TwoDays {
         moved
     }
 
-    /// 退避（[`EVACUATED_DIR`]）の日付ファイル `name` を、`-wal` があれば一緒に置き場へ移して戻す
-    /// （README の復旧の手順の 2）。
+    /// 退避（[`EVACUATED_DIR`]）にある日付ファイル `name` のいちばん新しい退避
+    /// （`<name>.evacuated-<epoch ms>`）を、名前の末尾を外して置き場へ移して戻す（README の復旧の
+    /// 手順の 2。退避した本体はそれだけで整合した SQLite）。
     fn restore_from_evacuation(&self, name: &str) {
         let evacuated = self.data.join(EVACUATED_DIR);
-        for file in [name.to_string(), format!("{name}-wal")] {
-            let from = evacuated.join(&file);
-            if from.exists() {
-                std::fs::rename(&from, self.data.join(&file)).unwrap();
-            }
-        }
+        let newest = std::fs::read_dir(&evacuated)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter_map(|entry| {
+                let (base, at_ms) = banto_tstore::parse_evacuated_name(&entry)?;
+                (base == name).then_some((at_ms, entry.clone()))
+            })
+            .max()
+            .expect("退避がある")
+            .1;
+        std::fs::rename(evacuated.join(newest), self.data.join(name)).unwrap();
     }
 
-    /// 退避（[`EVACUATED_DIR`]）にある日付ファイルの本体の名前（名前の順）。
+    /// 退避（[`EVACUATED_DIR`]）にある本体の、元の日付ファイルの名前（名前の順）。退避には退避した
+    /// 本体のほかに何も無いことも確かめる（`-wal` などを並べない）。
     fn evacuated_files(&self) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(self.data.join(EVACUATED_DIR))
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".sqlite3"))
+            .map(|entry| {
+                let entry = entry.unwrap().file_name().to_string_lossy().into_owned();
+                banto_tstore::parse_evacuated_name(&entry)
+                    .unwrap_or_else(|| panic!("退避の名前として読めない: {entry}"))
+                    .0
+                    .to_string()
+            })
             .collect();
         names.sort();
         names
