@@ -791,7 +791,7 @@ fn compute_item(
     }
 }
 
-/// 末尾の行（行の値から。モジュール doc「末尾の行」）。
+/// 末尾の行（行の値から。モジュール doc「末尾の行」）。合計があふれたら空欄、平均はあふれないように値を個数で割ってから足す。
 fn tail_of(item: &ReportItem, cells: &[ReportCell]) -> ReportTail {
     let values: Vec<f64> = cells.iter().filter_map(|c| c.value).collect();
     let incomplete = cells.iter().any(|c| {
@@ -801,16 +801,17 @@ fn tail_of(item: &ReportItem, cells: &[ReportCell]) -> ReportTail {
         )
     });
     let cell = |on: bool, value: Option<f64>| on.then_some(TailCell { value, incomplete });
-    let (max, min, sum) = if values.is_empty() {
-        (None, None, None)
+    let (max, min, sum, avg) = if values.is_empty() {
+        (None, None, None, None)
     } else {
+        let n = values.len() as f64;
         (
             Some(values.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
             Some(values.iter().copied().fold(f64::INFINITY, f64::min)),
-            Some(values.iter().sum::<f64>()),
+            Some(values.iter().sum::<f64>()).filter(|s| s.is_finite()),
+            Some(values.iter().map(|v| v / n).sum::<f64>()).filter(|a| a.is_finite()),
         )
     };
-    let avg = sum.map(|s| s / values.len() as f64);
     ReportTail {
         max: cell(item.tail_max, max),
         min: cell(item.tail_min, min),

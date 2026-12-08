@@ -864,3 +864,32 @@ async fn an_unreadable_source_of_another_items_group_does_not_spread_to_other_ta
     }
     e.f.pool.close().await;
 }
+
+// --- 末尾の行のあふれ -----------------------------------------------------------
+
+#[test]
+fn a_tail_sum_that_overflows_is_blank_but_the_average_is_not() {
+    let item = ReportItem {
+        tag_id: 1,
+        heading: None,
+        aggregation: "average".to_owned(),
+        unit: None,
+        decimals: None,
+        tail_max: true,
+        tail_min: true,
+        tail_avg: true,
+        tail_sum: true,
+    };
+    let cell = |value: f64| ReportCell {
+        value: Some(value),
+        state: CellState::Ok,
+        valid_ms: 3_600_000,
+    };
+    let cells = vec![cell(1e308), cell(1e308)];
+    let tail = tail_of(&item, &cells);
+    assert_eq!(tail.avg.and_then(|c| c.value), Some(1e308));
+    assert_eq!(tail.sum.and_then(|c| c.value), None);
+    assert!(tail.sum.is_some(), "印の付いた欄は空欄でも残る");
+    assert_eq!(tail.max.and_then(|c| c.value), Some(1e308));
+    assert_eq!(tail.min.and_then(|c| c.value), Some(1e308));
+}
