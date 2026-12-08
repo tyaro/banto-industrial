@@ -220,6 +220,24 @@ export function isDraftDirty(draft: ReportDraft, base: ReportDraft): boolean {
 	return JSON.stringify(draft) !== JSON.stringify(base);
 }
 
+/** 409 の後の「最新を読み込む」に、変更の破棄の確認が要るか（未保存の変更があるとき）。 */
+export function reloadNeedsConfirm(dirty: boolean): boolean {
+	return dirty;
+}
+
+/**
+ * 読み直しの結果の下書き。確認が要るのに確定されなければ今の入力を残し、
+ * そうでなければ最新の内容に替える。
+ */
+export function draftAfterReload(
+	current: ReportDraft,
+	latest: ReportDraft,
+	dirty: boolean,
+	confirmed: boolean
+): ReportDraft {
+	return reloadNeedsConfirm(dirty) && !confirmed ? current : latest;
+}
+
 // --- 並べ替え・ページ間の移動 ------------------------------------------------
 
 /** 配列の `index` を `delta` だけ動かした新しい配列（範囲外は同じ中身のコピー）。 */

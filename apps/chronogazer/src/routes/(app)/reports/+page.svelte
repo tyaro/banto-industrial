@@ -51,6 +51,7 @@
 		emptyPage,
 		fiscalMonthForKind,
 		isDraftDirty,
+		reloadNeedsConfirm,
 		itemErrorKey,
 		kindLabel,
 		limitSummary,
@@ -205,6 +206,12 @@
 	/** 版の食い違いのあと、入力を捨てて最新の内容を読み込む。 */
 	async function reloadLatest(): Promise<void> {
 		if (typeof selected !== 'number' || busy) return;
+		if (
+			reloadNeedsConfirm(dirty) &&
+			!window.confirm('保存していない変更を破棄して、最新の内容を読み込みますか？')
+		) {
+			return;
+		}
 		const id = selected;
 		reloadingLatest = true;
 		try {
@@ -431,7 +438,7 @@
 					<p class="load-error" role="alert">
 						{errors.report.expectedRevision?.join(' / ')}
 						<button type="button" onclick={() => void reloadLatest()} disabled={busy}>
-							最新の内容を読み込む
+							変更を破棄して最新を読み込む
 						</button>
 					</p>
 				{/if}

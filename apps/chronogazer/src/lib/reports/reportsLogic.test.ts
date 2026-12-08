@@ -5,6 +5,7 @@ import {
 	addItemBlocker,
 	availableAggregations,
 	canAddItem,
+	draftAfterReload,
 	draftFromReport,
 	draftProblems,
 	draftToInput,
@@ -16,6 +17,7 @@ import {
 	mapFieldErrors,
 	moveItemToPage,
 	moveWithin,
+	reloadNeedsConfirm,
 	newItemFor,
 	tailDefaults,
 	withAggregation,
@@ -240,5 +242,21 @@ describe('mapFieldErrors', () => {
 		expect(mapped.item[itemErrorKey(0, 2, 'aggregation')]).toEqual(['a']);
 		expect(mapped.item[itemErrorKey(0, 2, 'unit')]).toEqual(['u']);
 		expect(mapped.other).toEqual(['x']);
+	});
+});
+
+describe('409 の後の読み直し', () => {
+	const current = { ...emptyDraft(), name: '手元の入力' };
+	const latest = { ...emptyDraft(), name: '最新' };
+
+	it('未保存の変更があるときだけ確認が要る', () => {
+		expect(reloadNeedsConfirm(true)).toBe(true);
+		expect(reloadNeedsConfirm(false)).toBe(false);
+	});
+
+	it('取り消しなら入力が残り、確定したときだけ最新に替わる', () => {
+		expect(draftAfterReload(current, latest, true, false)).toBe(current);
+		expect(draftAfterReload(current, latest, true, true)).toBe(latest);
+		expect(draftAfterReload(current, latest, false, false)).toBe(latest);
 	});
 });
