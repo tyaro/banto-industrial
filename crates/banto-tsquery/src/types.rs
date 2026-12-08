@@ -1,5 +1,7 @@
 //! Public result shapes for [`crate::TsQuery`]'s query methods.
 
+use banto_tarchive::{Integration, PrevValue, RolledBucket};
+
 /// One row from [`crate::TsQuery::read_range`]: a `ptime_ms` plus one
 /// `Option<f64>` per requested tag, in `RawRange::tag_keys` order. `None`
 /// means either a stored NULL (missing sample, matching
@@ -226,4 +228,66 @@ pub struct BinnedStats {
     /// 1 つの区間に同じタグの違う単位の値が寄っても値は落とさず〔換算しない〕、その区間の頭の
     /// 時刻は寄せた順に両方の単位の区間に入る。値の無いタグは空）。
     pub unit_spans: Vec<Vec<UnitSpan>>,
+}
+
+/// [`crate::TsQuery::read_rows`] の 1 つのタグ（#1232 段 2a）: `tag_key` と積算の見方（記録計の
+/// 設定。`banto_tarchive::roll_up` の [`Integration`]）。ChronoGazer の
+/// `tag_integration::effective_for` で決めるのは呼ぶ側（この crate は設定を読まない）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowTag {
+    pub tag_key: String,
+    pub integration: Integration,
+}
+
+/// [`crate::TsQuery::read_rows`] の 1 つの行の区間 `[start_ms, end_ms)`（UTC の epoch ms）。
+/// 長さは行ごとに違ってよい（帳票の 23・25 時間の日）。両端は UTC の正時。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowRange {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// 1 つのタグの 1 つの行の値（[`TagRows::rows`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowValue {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// 行に入る 1 時間の集計を `banto_tarchive::roll_up` で合わせたもの（件数・最小・最大・
+    /// 平均・最初・最後・有効な時間 `Σ count × period_ms`・bool の 1 だった時間と切り替わり・
+    /// 率の積算・カウンタの差分）。`None` = 行に値が無い（記録なし）。
+    pub rolled: Option<RolledBucket>,
+}
+
+impl RowValue {
+    /// 行の区間の長さ（`end_ms - start_ms`）。
+    pub fn length_ms(&self) -> i64 {
+        self.end_ms - self.start_ms
+    }
+
+    /// 有効な時間（`Σ count × period_ms`。値が無ければ 0）。[`Self::length_ms`] より短ければ
+    /// 区間の一部しか覆っていない（一部欠け）。
+    pub fn valid_ms(&self) -> i64 {
+        self.rolled.as_ref().map_or(0, |r| r.valid_ms)
+    }
+}
+
+/// [`crate::TsQuery::read_rows`] の 1 つのタグの結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagRows {
+    pub tag_key: String,
+    /// 求めた行ごとに 1 つ（同じ順）。
+    pub rows: Vec<RowValue>,
+    /// 最初の行に前の値として渡した値（リングカウンタだけ。最初の行より前の、さかのぼる上限の
+    /// 中の最後の値。ほかの積算では `None`）。
+    pub prev: Option<PrevValue>,
+    /// リングカウンタで、さかのぼる上限の中に前の値が無かった（最初の行の差分は行の中の増分
+    /// だけ。帳票は注記する）。ほかの積算では探さないので常に `false`。
+    pub prev_not_found: bool,
+    /// 読めない元のうち、古い値を隠さなかったもの（ほかの読みの `gaps` と同じ約束。求めた全部の
+    /// グループの分。リングカウンタはさかのぼった範囲の、見つけた前の値より後に掛かる分も）。
+    /// 古い値を隠しうる元は [`crate::TsQueryError::Archive`] の誤りになる。
+    pub unreadable: Vec<RawGap>,
+    /// 行の値の**保存時の単位**の区間（[`RawRange::unit_spans`] と同じ約束。使った 1 時間の
+    /// 集計の行ごとの最初と最後の `ptime` で表す）。
+    pub unit_spans: Vec<UnitSpan>,
 }

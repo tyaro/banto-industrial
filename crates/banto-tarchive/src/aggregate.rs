@@ -108,6 +108,7 @@ use crate::raw_parquet::{
     create_parquet, finish_parquet, HashingFile, RawColumn, RawGroup, RawGroupMetadata,
     RawParquetError, RawParquetWriter, RawRow, WrittenArtifact, BATCH_ROWS,
 };
+use crate::rollup::AggPiece;
 use crate::source::SourceRef;
 
 /// 集計の Parquet のメタデータの形式の版。列の形・区間・JSON の項目を変えたら上げる。
@@ -281,6 +282,69 @@ impl Acc {
         self.ones += u64::from(value != 0.0);
         self.last_ptime = ptime_ms;
         self.last_value = value;
+    }
+}
+
+/// 生の値から、1 つのタグ・1 つの元・1 つの桶の集計の行（[`AggPiece`]）をメモリの上で作る
+/// （#1232 段 2a。banto-tsquery の `read_rows` が、締める前の元と、時刻の重なる元を突き合わせた
+/// 行から使う）。足し方は書き出し（[`AggregateWriter`]）と同じ `Acc` なので、同じ行から作れば
+/// 締めた後の集計のファイルの行と同じ値になる。値は時刻の昇順に、同じ桶のものだけを渡す
+/// （呼ぶ側の約束。桶が変わったら [`Self::finish`] して作り直す）。
+#[derive(Debug, Clone)]
+pub struct AggPieceBuilder {
+    bucket_start_ms: i64,
+    bucket_ms: i64,
+    period_ms: u32,
+    data_type: String,
+    acc: Acc,
+}
+
+impl AggPieceBuilder {
+    /// 最初の値から始める。桶の頭は `bucket_start(ptime_ms, bucket_ms)`。`bucket_ms` は正。
+    pub fn new(bucket_ms: i64, period_ms: u32, data_type: &str, ptime_ms: i64, value: f64) -> Self {
+        Self {
+            bucket_start_ms: bucket_start(ptime_ms, bucket_ms),
+            bucket_ms,
+            period_ms,
+            data_type: data_type.to_string(),
+            acc: Acc::new(ptime_ms, value),
+        }
+    }
+
+    /// 桶の頭。
+    pub fn bucket_start_ms(&self) -> i64 {
+        self.bucket_start_ms
+    }
+
+    /// 次の値（同じ桶で、前の値より後の時刻）。
+    pub fn add(&mut self, ptime_ms: i64, value: f64) {
+        self.acc.add(ptime_ms, value);
+    }
+
+    /// 集計の行（bool の型なら `ones`・`transitions`、そうでなければ `rise`・`falls`・`fall_sum`。
+    /// 書き出しと同じ）。有限でない値は確かめない（[`crate::roll_up`] が断る）。
+    pub fn finish(self) -> AggPiece {
+        let acc = self.acc;
+        let is_bool = is_bool_data_type(&self.data_type);
+        AggPiece {
+            bucket_start_ms: self.bucket_start_ms,
+            bucket_ms: self.bucket_ms,
+            period_ms: self.period_ms,
+            data_type: self.data_type,
+            count: acc.count,
+            min: acc.min,
+            max: acc.max,
+            sum: acc.sum,
+            first_ptime_ms: acc.first_ptime,
+            first_value: acc.first_value,
+            last_ptime_ms: acc.last_ptime,
+            last_value: acc.last_value,
+            ones: is_bool.then_some(acc.ones),
+            transitions: is_bool.then_some(acc.transitions),
+            rise: (!is_bool).then_some(acc.rise),
+            falls: (!is_bool).then_some(acc.falls),
+            fall_sum: (!is_bool).then_some(acc.fall_sum),
+        }
     }
 }
 
@@ -1236,6 +1300,56 @@ mod tests {
             let path = dir.path().join(path);
             assert_eq!(w.size, fs::metadata(&path).unwrap().len());
             assert_eq!(w.hash, sha256_of(&path));
+        }
+    }
+
+    /// メモリの上で作る行（[`AggPieceBuilder`]、#1232 段 2a）は、書き出した 1 時間の集計の
+    /// ファイルから読んだ行と同じ（bool・NULL・桶の境を含む）。
+    #[test]
+    fn piece_builder_matches_the_written_hour_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = group("g", 1, &["f32", "bit"]);
+        let rows: Vec<RawRow> = (0..1_100i64)
+            .map(|i| {
+                let p = 1_764_892_800_000 - 30_000 + i * 7_000;
+                row(
+                    p,
+                    &[
+                        (i % 5 != 0).then_some(((i * 37) % 101) as f64 - 50.0),
+                        (i % 3 != 1).then_some(((i / 4) % 2) as f64),
+                    ],
+                )
+            })
+            .collect();
+        write_agg(dir.path(), &g, &[&rows]);
+        let file = crate::dir::ArchiveFile::new(PathDir::shared(dir.path()), "h.parquet");
+        for (c, column) in g.columns.iter().enumerate() {
+            let read =
+                crate::agg_read::read_agg_pieces(&file, &column.tag_key, 0, 600_000 * HOUR_MS)
+                    .unwrap();
+            let mut built: Vec<AggPiece> = Vec::new();
+            let mut current: Option<AggPieceBuilder> = None;
+            for r in &rows {
+                let Some(v) = r.values[c] else { continue };
+                match current.as_mut() {
+                    Some(b) if b.bucket_start_ms() == bucket_start(r.ptime_ms, HOUR_MS) => {
+                        b.add(r.ptime_ms, v)
+                    }
+                    _ => {
+                        built.extend(current.take().map(AggPieceBuilder::finish));
+                        current = Some(AggPieceBuilder::new(
+                            HOUR_MS,
+                            g.period_ms,
+                            &column.data_type,
+                            r.ptime_ms,
+                            v,
+                        ));
+                    }
+                }
+            }
+            built.extend(current.map(AggPieceBuilder::finish));
+            assert_eq!(built.len(), 4);
+            assert_eq!(read.pieces, built, "{}", column.tag_key);
         }
     }
 

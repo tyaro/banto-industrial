@@ -434,23 +434,27 @@ async fn with_query<R>(
 }
 
 /// One routed source that describes the group.
-struct Piece<'a> {
+pub(crate) struct Piece<'a> {
     /// Its index in `routes` (write order).
-    order: usize,
-    period_ms: i64,
+    pub(crate) order: usize,
+    pub(crate) period_ms: i64,
     /// `[first, last]` `ptime` it may have inside `[from_ms, to_ms]`; `None` =
     /// no row there.
-    span: Option<(i64, i64)>,
+    pub(crate) span: Option<(i64, i64)>,
     /// Whether it has any requested tag (a source without one gives no
     /// passthrough bin, as in `decimate`).
-    has_columns: bool,
+    pub(crate) has_columns: bool,
     /// 求めたタグごとの単位（`tag_keys` の順。元に無いタグは `None`。値が無いので比べない）。
     /// SQLite は `tstore_columns` の `unit`、Parquet はメタデータの列の `unit`。
-    units: Vec<Option<String>>,
-    kind: PieceKind<'a>,
+    pub(crate) units: Vec<Option<String>>,
+    /// 求めたタグごとの書いた時の型（`tag_keys` の順。元に無いタグは `None`。#1232 の行の読み
+    /// `crate::rows` が集計の行の型に使う）。SQLite は `tstore_columns` の `data_type`、Parquet は
+    /// メタデータの列の `data_type`。
+    pub(crate) data_types: Vec<Option<String>>,
+    pub(crate) kind: PieceKind<'a>,
 }
 
-enum PieceKind<'a> {
+pub(crate) enum PieceKind<'a> {
     /// The index in `sources`; opened again, alone, when it is binned.
     Tstore(usize),
     Archive {
@@ -460,18 +464,18 @@ enum PieceKind<'a> {
 }
 
 /// Everything one read shares.
-struct Query<'a> {
-    place: &'a DataPlace,
-    sources: &'a [TstoreSource],
-    markers: &'a FoundManifests,
-    routing: &'a Routing,
-    routes: &'a [SourceRoute<'a>],
-    gaps: &'a [Gap],
-    group_key: &'a str,
-    tag_keys: &'a [String],
-    from_ms: i64,
-    to_ms: i64,
-    budgets: Budgets,
+pub(crate) struct Query<'a> {
+    pub(crate) place: &'a DataPlace,
+    pub(crate) sources: &'a [TstoreSource],
+    pub(crate) markers: &'a FoundManifests,
+    pub(crate) routing: &'a Routing,
+    pub(crate) routes: &'a [SourceRoute<'a>],
+    pub(crate) gaps: &'a [Gap],
+    pub(crate) group_key: &'a str,
+    pub(crate) tag_keys: &'a [String],
+    pub(crate) from_ms: i64,
+    pub(crate) to_ms: i64,
+    pub(crate) budgets: Budgets,
 }
 
 impl<'a> Query<'a> {
@@ -479,7 +483,7 @@ impl<'a> Query<'a> {
     /// "Which sources' periods count"): a Tstore source is opened
     /// for its period, span and columns and closed again (never more than one
     /// open at a time), an Archive source's period is read from its metadata.
-    async fn collect_pieces(&self) -> Result<Vec<Piece<'a>>, TsQueryError> {
+    pub(crate) async fn collect_pieces(&self) -> Result<Vec<Piece<'a>>, TsQueryError> {
         let mut pieces = Vec::new();
         for (order, route) in self.routes.iter().enumerate() {
             match route.tier {
@@ -502,6 +506,7 @@ impl<'a> Query<'a> {
                     let has_columns = plan.columns.iter().any(Option::is_some);
                     let period_ms = plan.period_ms;
                     let units = plan.units.clone();
+                    let data_types = plan.data_types.clone();
                     plan.file.close().await;
                     // `None` = its group span misses the range: not a piece.
                     let Some(span) = span? else {
@@ -513,6 +518,7 @@ impl<'a> Query<'a> {
                         span,
                         has_columns,
                         units,
+                        data_types,
                         kind: PieceKind::Tstore(index),
                     });
                 }
@@ -708,6 +714,17 @@ impl<'a> Query<'a> {
                 .iter()
                 .any(|c| self.tag_keys.contains(&c.tag_key)),
             units: units_of(self.tag_keys, &group.columns),
+            data_types: self
+                .tag_keys
+                .iter()
+                .map(|key| {
+                    group
+                        .columns
+                        .iter()
+                        .find(|c| &c.tag_key == key)
+                        .map(|c| c.data_type.clone())
+                })
+                .collect(),
             kind: PieceKind::Archive { found, entry },
         }))
     }
@@ -806,7 +823,7 @@ impl<'a> Query<'a> {
     }
 
     /// 元ごとの、計画の時点で固定した範囲（`routes` の順）。
-    fn spans(&self, pieces: &[Piece<'a>]) -> Vec<Option<(i64, i64)>> {
+    pub(crate) fn spans(&self, pieces: &[Piece<'a>]) -> Vec<Option<(i64, i64)>> {
         let mut spans: Vec<Option<(i64, i64)>> = vec![None; self.routes.len()];
         for piece in pieces {
             spans[piece.order] = piece.span;
@@ -900,7 +917,7 @@ impl<'a> Query<'a> {
 
     /// [`merge_routes`] of the routes at `orders` over `[from_ms, to_ms]`,
     /// each read only inside its fixed span (`spans`, by order).
-    async fn merge(
+    pub(crate) async fn merge(
         &self,
         orders: impl IntoIterator<Item = usize>,
         from_ms: i64,
@@ -929,7 +946,7 @@ impl<'a> Query<'a> {
 
     /// The gaps that would hide a row of the source at `order`, as half-open
     /// `ptime` ranges clipped to the asked range (with the gap's index).
-    fn hiding_ranges(&self, order: usize) -> Vec<(i64, i64, usize)> {
+    pub(crate) fn hiding_ranges(&self, order: usize) -> Vec<(i64, i64, usize)> {
         self.gaps
             .iter()
             .enumerate()
@@ -1159,7 +1176,7 @@ impl<'a> Query<'a> {
 
     /// 確かめて読んだメタデータの周期と求めたタグの単位が、読む前の見込み（`peek_raw_group`）と
     /// 同じか。違えば誤りの文言。
-    fn check_verified(
+    pub(crate) fn check_verified(
         &self,
         piece: &Piece<'a>,
         period_ms: i64,
@@ -1248,7 +1265,7 @@ fn clamp_i64(v: i128) -> i64 {
 
 /// 1 つの元を集計から寄せるときの、集計を使う桶と生の値で読む区間（モジュール冒頭）。
 #[derive(Debug, Clone)]
-struct AggPlan {
+pub(crate) struct AggPlan {
     from_ms: i64,
     bucket_ms: i64,
     /// 集計を使える桶の頭の上限（含まない）: 桶がまるごと `[from_ms, to_ms]` に入るのは
@@ -1259,7 +1276,12 @@ struct AggPlan {
 }
 
 impl AggPlan {
-    fn new(from_ms: i64, to_ms: i64, bucket_ms: i64, hiding: &[(i64, i64, usize)]) -> Self {
+    pub(crate) fn new(
+        from_ms: i64,
+        to_ms: i64,
+        bucket_ms: i64,
+        hiding: &[(i64, i64, usize)],
+    ) -> Self {
         let b = i128::from(bucket_ms);
         let full_end = (i128::from(to_ms) + 1).div_euclid(b) * b;
         let mut skipped: Vec<(i128, i128)> = hiding
@@ -1287,7 +1309,7 @@ impl AggPlan {
     }
 
     /// 頭が `bucket` の集計の桶を使うか: まるごと範囲の中で、欠測が隠しうる桶でない。
-    fn uses(&self, bucket: i64) -> bool {
+    pub(crate) fn uses(&self, bucket: i64) -> bool {
         let bucket = i128::from(bucket);
         bucket >= i128::from(self.from_ms)
             && bucket + i128::from(self.bucket_ms) <= self.full_end
@@ -1299,7 +1321,7 @@ impl AggPlan {
 
     /// 元の範囲 `[start, last]` に掛かる桶のうち、使える桶が 1 つでもあるか（桶の数を数えず、
     /// 桶にそろえた区間の引き算で判る）。
-    fn uses_any(&self, start: i64, last: i64) -> bool {
+    pub(crate) fn uses_any(&self, start: i64, last: i64) -> bool {
         let b = i128::from(self.bucket_ms);
         let lo = (i128::from(start).div_euclid(b) * b).max(i128::from(self.from_ms));
         let hi = (i128::from(last).div_euclid(b) * b).min(self.full_end - b);
@@ -1321,7 +1343,7 @@ impl AggPlan {
 
     /// 生の値で読む区間（`[start, end)` に切る。昇順で重ならない、空でない半開区間）:
     /// 範囲の終わりの端の桶と、欠測が隠しうる桶。
-    fn raw_ranges(&self, start: i64, end: i128) -> Vec<(i64, i64)> {
+    pub(crate) fn raw_ranges(&self, start: i64, end: i128) -> Vec<(i64, i64)> {
         let start = i128::from(start);
         let mut ranges: Vec<(i128, i128)> = self.skipped.clone();
         ranges.push((self.full_end, end));
@@ -1446,7 +1468,7 @@ fn add_range(slot: &mut SumAccumulator, min: f64, max: f64, count: i64, sum: Kbn
 
 /// The pieces with a row in range, grouped so that pieces whose spans
 /// intersect (also through a chain) are in one group; ascending by span.
-fn overlap_groups<'p, 'a>(pieces: &'p [Piece<'a>]) -> Vec<Vec<&'p Piece<'a>>> {
+pub(crate) fn overlap_groups<'p, 'a>(pieces: &'p [Piece<'a>]) -> Vec<Vec<&'p Piece<'a>>> {
     let mut with_span: Vec<(&Piece<'a>, (i64, i64))> = pieces
         .iter()
         .filter_map(|p| p.span.map(|span| (p, span)))
