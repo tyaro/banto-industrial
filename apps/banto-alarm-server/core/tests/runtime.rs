@@ -688,3 +688,95 @@ async fn apply_keeps_a_failed_value_and_clears_the_error_once_it_is_reconciled()
     assert_eq!(display(&rt), DisplayState::Normal);
     assert!(rt.status().store_error.is_none());
 }
+
+/// events の (kind, 「評価不能の間に変わった」の印) を通番の順に。
+async fn marks(pool: &SqlitePool) -> Vec<(String, bool)> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT kind, detail FROM events ORDER BY seq")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    rows.into_iter()
+        .map(|(kind, detail)| {
+            let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+            let marked = detail.get("changedWhileUnavailable") == Some(&serde_json::json!(true));
+            (kind, marked)
+        })
+        .collect()
+}
+
+fn marked_of(rows: &[(String, bool)], kind: &str) -> Vec<bool> {
+    rows.iter()
+        .filter(|row| row.0 == kind)
+        .map(|row| row.1)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_mark_survives_a_bad_value_after_a_reconnect_until_the_first_good_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(true)).await.unwrap();
+
+    // 切断の前は発報中 → 再接続の直後は Bad → 次の Good で OFF: 復帰に印が付く。
+    rt.process(at(20), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    rt.process(at(30), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    rt.process(at(40), &value_q(Quality::Bad, None))
+        .await
+        .unwrap();
+    rt.process(at(50), &value(false)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "returned"), [true], "{rows:?}");
+
+    // その後の変化には付かない。
+    rt.process(at(60), &value(true)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert!(!rows.last().unwrap().1, "{rows:?}");
+}
+
+#[tokio::test]
+async fn the_mark_follows_the_delay_started_by_the_first_good_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut specs = bit(1_000, AckMode::Manual);
+    specs.get_mut(ALARM).unwrap().off_delay_ms = 1_000;
+    let mut rt = runtime(&pool, &session, &specs).await;
+    rt.process(at(0), &value(true)).await.unwrap();
+    rt.process(at(1_000), &Input::TimerExpired).await.unwrap();
+    assert_eq!(marked_of(&marks(&pool).await, "occurred"), [false]);
+
+    // 再接続の後の最初の値で復帰待ちが始まる: 満了で出た復帰に印が付く。
+    rt.process(at(1_100), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    rt.process(at(1_200), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    rt.process(at(1_300), &value(false)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(2_300));
+    rt.process(at(2_300), &Input::TimerExpired).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "returned"), [true], "{rows:?}");
+
+    // 再接続の後の最初の値で始まった発生待ちが取り消されたら印は消え、後の発生には付かない。
+    rt.process(at(2_400), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    rt.process(at(2_500), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    rt.process(at(2_600), &value(true)).await.unwrap();
+    rt.process(at(2_700), &value(false)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), None);
+    rt.process(at(2_800), &value(true)).await.unwrap();
+    rt.process(at(3_800), &Input::TimerExpired).await.unwrap();
+    let rows = marks(&pool).await;
+    let last = rows.last().unwrap();
+    assert!(last.0 == "occurred" || last.0 == "reoccurred", "{rows:?}");
+    assert!(!last.1, "{rows:?}");
+}

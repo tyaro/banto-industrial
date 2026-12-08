@@ -86,8 +86,9 @@ pub async fn load_condition_states(
 ///
 /// - `states`: 書き換える condition の最後の状態（`None` は行を消す）。
 /// - `events`: Engine が返した順のまま（`events.seq` がその順になる）。
-/// - `while_unavailable`: Engine 単位の評価不能（通信断など）が明けてから、まだ最初の値で
-///   判定し直していない condition（P3b、設計 §3.2「再接続の後の照合」）。この condition の
+/// - `while_unavailable`: Engine 単位の評価不能（通信断など）が明けてから、まだ最初に判定
+///   できる値（とその値で始まった待ち）で判定し直していない condition（P3b、設計 §3.2
+///   「再接続の後の照合」）。この condition の
 ///   発生・再発報・復帰のイベントは評価不能の間に変わったもの（正確な時刻は分からない）
 ///   なので、`detail` に `"changedWhileUnavailable": true` を足す。
 ///

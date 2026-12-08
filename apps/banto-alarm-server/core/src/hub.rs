@@ -29,6 +29,9 @@
 //! 「同じ Hub と確かめられたときだけ判定する」側に倒すため。status を読めなければ
 //! 未接続のまま [`PROBE_RETRY`] ごとに読み直す。status と WebSocket は別の接続なので、
 //! その間に Hub が入れ替わることは防げない（次の再接続で確かめ直す）。
+//! 応答を待つ間に購読が切れた・次の世代になったときは、照合した世代の値を入れない。
+//! 応答の後に watch を読み直し、同じ世代がまだ `Up` のときだけその世代の最新の値を
+//! 入れる（捨てられた購読の値で発報・復帰を保存しない）。
 //!
 //! ## 通信断と再接続（§3.2）
 //!
@@ -416,7 +419,7 @@ pub fn spawn_bridge(
         let mut feed = link.feed.clone();
         loop {
             let state = feed.borrow_and_update().clone();
-            let retry = match bridge.step(&state, link.probe.as_ref()).await {
+            let retry = match bridge.step(&state, &feed, link.probe.as_ref()).await {
                 Ok(retry) => retry,
                 Err(()) => break, // 判定の task が止まった
             };
@@ -458,9 +461,14 @@ struct Bridge {
 
 impl Bridge {
     /// 1 つの様子を当てる。`Ok(Some(間))` はその間の後に読み直す。
+    ///
+    /// `feed` は照合（`hub_id` の応答）を待つ間に購読が変わっていないかを読み直すため。
+    /// ここでは既読にしないので、変わっていれば呼び手の `changed()` がすぐ返り、最新の
+    /// 様子を当て直す。
     async fn step(
         &mut self,
         state: &HubFeedState,
+        feed: &watch::Receiver<HubFeedState>,
         probe: &dyn HubIdProbe,
     ) -> Result<Option<Duration>, ()> {
         match &state.feed {
@@ -473,6 +481,9 @@ impl Bridge {
                 generation,
                 readings,
             } => {
+                // 照合を待つ間に読み直した最新の様子（`readings` がここを指すことがある）。
+                let latest: HubFeedState;
+                let mut readings = readings;
                 if self.checked.map(|(checked, _)| checked) != Some(*generation) {
                     match probe.hub_id().await {
                         Ok(observed) => {
@@ -486,6 +497,22 @@ impl Bridge {
                             }
                             self.observed = observed;
                             self.probe_error = None;
+                            // 応答を待つ間に購読が切れた・次の世代になったかもしれない。
+                            // 照合した世代がまだ有効なときだけ、その世代の最新の値を入れる。
+                            // そうでなければ何も入れず、最新の様子（未接続なら未接続、
+                            // 次の世代なら照合し直し）を呼び手に当て直させる。捨てられた
+                            // 購読の値で発報・復帰を保存しないため（PR #1484 のレビュー）。
+                            latest = feed.borrow().clone();
+                            match &latest.feed {
+                                HubFeed::Up {
+                                    generation: now,
+                                    readings: now_readings,
+                                } if now == generation => readings = now_readings,
+                                _ => {
+                                    self.checked = None;
+                                    return Ok(None);
+                                }
+                            }
                             self.checked = Some((*generation, matches));
                             // 照合し直す世代: 今の値を全部入れ直す。
                             self.sent_values.clear();

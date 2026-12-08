@@ -40,9 +40,13 @@
 //!
 //! ## 評価不能の間に変わった印（P3b、設計 §3.2「再接続の後の照合」）
 //!
-//! Engine 単位の評価不能が明けた後、condition が最初の値で発生・再発報・復帰したら、
-//! そのイベントの `detail` に `"changedWhileUnavailable": true` を付ける（評価不能の間に
-//! 変わったもので、正確な時刻は分からない）。その condition の初期値待ちが明けたら外す。
+//! Engine 単位の評価不能が明けた後、condition が最初に判定できた値（とその値で始まった
+//! 待ちの満了）で発生・再発報・復帰したら、そのイベントの `detail` に
+//! `"changedWhileUnavailable": true` を付ける（評価不能の間に変わったもので、正確な時刻は
+//! 分からない）。印は condition 単位の評価不能（初期値待ち・
+//! Bad・stale・欠け・未解決など）の間ずっと保ち、最初に判定できた値で外す。その値で
+//! 発生待ち・復帰待ち（on/off delay）が始まったら、待ちが成立する（そのイベントに印が
+//! 付く）か取り消されるまで引き継ぐ（PR #1484 のレビュー）。
 //!
 //! ## 時刻
 //!
@@ -62,7 +66,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use banto_alarm::{
     AckOutcome, ConditionSpec, DefineError, Engine, EngineUnavailable, Input, LastState, Now,
-    Quality, Sample, Session, StepError, TagValue, Unavailable,
+    Quality, Sample, Session, StepError, TagValue,
 };
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -215,7 +219,8 @@ pub struct AlarmRuntime {
     pending_connection: Option<HubConnection>,
     /// 保存に失敗して入れ直しを待つ値（タグごとに最新の 1 つ）。
     pending_values: BTreeMap<String, HubValue>,
-    /// 評価不能が明けて、まだ最初の値を待つ condition（モジュール doc「印」）。
+    /// 評価不能が明けて、まだ最初に判定できる値（とその値で始まった待ち）を待つ condition
+    /// （モジュール doc「印」）。
     while_unavailable: BTreeSet<String>,
     /// 保存に失敗して捨てた（試し直さない）入力がある。P3b の照合の保存が終わるまで
     /// `store_error` を消さない（モジュール doc「保存の異常を消す条件」）。
@@ -424,11 +429,15 @@ impl AlarmRuntime {
                 if was_unavailable && self.engine.unavailable().is_none() {
                     self.while_unavailable = self.engine.conditions().keys().cloned().collect();
                 }
+                // 印は、condition が評価不能（初期値待ちに限らず Bad・stale・欠け・未解決も）
+                // の間と、最初に判定できた値で始まった待ちが成立するか取り消されるまで保つ
+                // （モジュール doc「印」）。評価不能になると待ちは消え、評価不能が解けた値で
+                // 待ちを数え直すので、`timer` があるのはその値から続く待ちだけ。
                 let engine = &self.engine;
                 self.while_unavailable.retain(|id| {
                     engine
                         .condition(id)
-                        .is_some_and(|c| c.state.unavailable == Some(Unavailable::InitialValue))
+                        .is_some_and(|c| c.state.unavailable.is_some() || c.state.timer.is_some())
                 });
                 Ok(ack)
             }

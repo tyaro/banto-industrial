@@ -12,33 +12,68 @@ use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
 use banto_alarm_server_core::hub::{HubFeed, HubFeedState, HubIdProbe, HubLink, TagReading};
 use banto_alarm_server_core::{start_with_hub_link, Config, RunningServer};
 use sqlx::SqlitePool;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 const HUB: &str = "hub-a";
 const TAG: &str = "Line1.Fault";
 
-struct FakeProbe(Mutex<Result<Option<String>, String>>);
+struct FakeProbe {
+    answer: Mutex<Result<Option<String>, String>>,
+    /// 真なら、応答を [`FakeProbe::release`] まで待たせる。
+    held: Mutex<bool>,
+    entered: Notify,
+    released: Notify,
+}
 
 impl FakeProbe {
     fn new(answer: Result<Option<&str>, &str>) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(
-            answer
-                .map(|id| id.map(str::to_owned))
-                .map_err(str::to_owned),
-        )))
+        Arc::new(Self {
+            answer: Mutex::new(
+                answer
+                    .map(|id| id.map(str::to_owned))
+                    .map_err(str::to_owned),
+            ),
+            held: Mutex::new(false),
+            entered: Notify::new(),
+            released: Notify::new(),
+        })
     }
 
     fn set(&self, answer: Result<Option<&str>, &str>) {
-        *self.0.lock().unwrap() = answer
+        *self.answer.lock().unwrap() = answer
             .map(|id| id.map(str::to_owned))
             .map_err(str::to_owned);
+    }
+
+    /// 次の照合から応答を待たせる。
+    fn hold(&self) {
+        *self.held.lock().unwrap() = true;
+    }
+
+    /// 待たせた照合が始まるまで待つ。
+    async fn entered(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("照合が始まらない");
+    }
+
+    /// 待たせた照合に答える（以後は待たせない）。
+    fn release(&self) {
+        *self.held.lock().unwrap() = false;
+        self.released.notify_one();
     }
 }
 
 impl HubIdProbe for FakeProbe {
     fn hub_id(&self) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
-        let answer = self.0.lock().unwrap().clone();
-        Box::pin(async move { answer })
+        Box::pin(async move {
+            let held = *self.held.lock().unwrap();
+            if held {
+                self.entered.notify_one();
+                self.released.notified().await;
+            }
+            self.answer.lock().unwrap().clone()
+        })
     }
 }
 
@@ -314,5 +349,54 @@ async fn a_value_that_failed_to_save_is_judged_again_without_a_new_value() {
         k.iter().any(|k| k == "occurred") && s.engine_status().store_error.is_none()
     })
     .await;
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_lost_while_checking_the_hub_id_is_not_judged() {
+    let env = env(FakeProbe::new(Ok(Some(HUB)))).await;
+
+    // 照合を待つ間に購読が切れた: その世代の値（発報）は入れず、未接続のまま。
+    env.probe.hold();
+    env.feed.send_replace(up(1, Some(1.0)));
+    env.probe.entered().await;
+    env.feed.send_replace(down());
+    env.probe.release();
+    let kinds = env.settle().await;
+    assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
+    assert_eq!(
+        env.server().engine_status().reason,
+        Some(UnavailableReason::Disconnected)
+    );
+
+    // 照合を待つ間に次の世代になった: 古い世代の値は入れず、次の世代を照合し直して判定する。
+    env.probe.hold();
+    env.feed.send_replace(up(2, Some(1.0)));
+    env.probe.entered().await;
+    env.feed.send_replace(up(3, Some(0.0)));
+    env.probe.release();
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    let kinds = env.settle().await;
+    assert!(
+        !kinds.iter().any(|k| k == "occurred" || k == "returned"),
+        "{kinds:?}"
+    );
+
+    // 照合を待つ間に同じ世代の値が変わった: 照合した世代の最新の値で判定する。
+    env.feed.send_replace(down());
+    env.wait_for("未接続", |s, _| {
+        s.engine_status().state == EngineState::Unavailable
+    })
+    .await;
+    env.probe.hold();
+    env.feed.send_replace(up(4, Some(0.0)));
+    env.probe.entered().await;
+    env.feed.send_replace(up(4, Some(1.0)));
+    env.probe.release();
+    env.wait_for("発報", |_, k| k.iter().any(|k| k == "occurred"))
+        .await;
     env.close().await;
 }
