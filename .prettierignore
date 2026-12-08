@@ -21,3 +21,6 @@ apps/chronogazer/core/tests/snapshots/mcp_tools_list.json
 # cargo test -p chronogazer-core openapi_snapshot` が serde_json の整形で作る（HUB の物と
 # 同じ理由）。
 apps/chronogazer/core/tests/snapshots/openapi.json
+
+# banto-alarm の fixture（temp-scada の examples/alarm-cases.json の写し。中身は変えない、#1439 P1）
+crates/banto-alarm/tests/fixtures/alarm-cases.json
