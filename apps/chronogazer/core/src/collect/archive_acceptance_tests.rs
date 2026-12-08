@@ -433,14 +433,18 @@ async fn trend_csv_and_daily_report_read_the_same_after_the_prune_deletes_sqlite
     }
 }
 
-/// 成果物 `path` を消す（`missing`）か、同じ大きさのまま壊す（`corrupted`）。壊すのは先頭の
-/// `PAR1` の直後の 16 バイト（値の頁。長く置いた成果物の中身の傷みの形）。末尾のメタデータ
-/// （フッター）は壊さない: フッターが壊れると、範囲に掛からない隣の日の読み出しも周期を
-/// 見込めずに断る（banto-tsquery が日付の窓に入る元のメタデータを全部のぞくため。⑤a の報告の
-/// 未対応の点）。
+/// 成果物 `path` を消す（`missing`）か、同じ大きさのまま壊す（`corrupted`: 先頭の `PAR1` の
+/// 直後の 16 バイト〔値の頁。長く置いた成果物の中身の傷みの形〕、`footer`: 末尾の 8 バイト
+/// 〔フッターの長さと `PAR1`。メタデータが読めない〕）。
 fn damage_artifact(path: &Path, damage: &str) {
     if damage == "missing" {
         std::fs::remove_file(path).unwrap();
+    } else if damage == "footer" {
+        let mut bytes = std::fs::read(path).unwrap();
+        let len = bytes.len();
+        assert_eq!(&bytes[len - 4..], b"PAR1");
+        bytes[len - 8..].fill(0);
+        std::fs::write(path, bytes).unwrap();
     } else {
         let mut bytes = std::fs::read(path).unwrap();
         assert_eq!(&bytes[..4], b"PAR1");
@@ -458,7 +462,7 @@ fn damage_artifact(path: &Path, damage: &str) {
 /// 反証: 欠けた元を空として読み飛ばすと、D の日報が一部の値で `Ready` になって落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_missing_or_corrupted_source_makes_the_whole_day_report_a_422() {
-    for damage in ["missing", "corrupted"] {
+    for damage in ["missing", "corrupted", "footer"] {
         let days = two_days(None).await;
         assert_eq!(days.close_at(CLOSE_AT_MS).await, 3);
         let before = days.readings().await;
@@ -480,6 +484,104 @@ async fn one_missing_or_corrupted_source_makes_the_whole_day_report_a_422() {
         }
         days.pool.close().await;
     }
+}
+
+/// `[from, to]` のトレンド（間引き・素通し）・期間 CSV（`raw`・1 時間の平均・1 分の最大）。
+/// 期間 CSV が読めなければ `Err`（422 のはず）を、そのまま返す。
+async fn trend_and_csv(
+    days: &TwoDays,
+    from: i64,
+    to: i64,
+) -> (Vec<CollectHistory>, Vec<Result<CollectExport, BantoError>>) {
+    let ids = [days.a1, days.b1];
+    let mut history = Vec::new();
+    for bins in [500, 2_000] {
+        let request = validate_history_request(&ids, from, to, bins).unwrap();
+        match days.svc.history(&request).await {
+            Readout::Ready { data } => history.push(data),
+            other => panic!("トレンドは系列の印で返す: {other:?}"),
+        }
+    }
+    let mut export = Vec::new();
+    for (mode, interval, stat) in [
+        ("raw", None, None),
+        ("interval", Some(H), Some("avg")),
+        ("interval", Some(60_000), Some("max")),
+    ] {
+        let request = validate_export_request(&ids, from, to, mode, interval, stat).unwrap();
+        export.push(days.svc.export(&request).await.map(|r| match r {
+            Readout::Ready { data } => data,
+            other => panic!("期間 CSV: {other:?}"),
+        }));
+    }
+    (history, export)
+}
+
+/// 受入 4（#1306 ⑤b の前、オーナーのレビュー #1460）: 日の境で D の 2 つ目の元（23:59:59 まで）の
+/// グループ A の成果物の**フッター**を壊すと、D に掛かる読み（日報・期間 CSV・トレンドの A の
+/// 系列）は今どおり 422・読めない印になり、両方の日にまたがる読みも同じ。D+1 だけの読み（翌 0:00
+/// ちょうどから）は、締める前（SQLite だけ）と同じ結果。
+///
+/// 反証: 周期の見込みに範囲に掛からない元も数える（`peek_raw_group` で日付の窓に入る元を
+/// 全部のぞく）と、D+1 の読みも D のフッターを読めずに 422・読めない印になって落ちる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broken_footer_at_the_day_boundary_fails_only_the_reads_that_meet_its_day() {
+    let days = two_days(None).await;
+    let (d1_from, d1_to) = (L0 + 24 * H, L0 + 48 * H - 1);
+    let before = trend_and_csv(&days, d1_from, d1_to).await;
+    let before_daily = days.daily(1).await.expect("日報");
+    assert_eq!(days.close_at(CLOSE_AT_MS).await, 3);
+    assert_eq!(days.prune_at(PRUNE_AT_MS).await.deleted.len(), 3);
+
+    let targets = days.parquets(&format!("{}.", second_stem()), ".s1.parquet");
+    assert_eq!(targets.len(), 3, "生の値・1 分・1 時間: {targets:?}");
+    for path in &targets {
+        damage_artifact(path, "footer");
+    }
+
+    // D+1 だけ: 前と同じ（値もある）。
+    let after = trend_and_csv(&days, d1_from, d1_to).await;
+    assert_eq!(after.0, before.0, "D+1 のトレンド");
+    for (got, want) in after.1.iter().zip(&before.1) {
+        assert_eq!(
+            got.as_ref().expect("D+1 の期間 CSV は読める"),
+            want.as_ref().unwrap()
+        );
+    }
+    assert_eq!(after.1[0].as_ref().unwrap().rows.len(), 3, "D+1 の raw");
+    for history in &after.0 {
+        assert!(history
+            .series
+            .iter()
+            .all(|s| !s.unreadable && !s.points.is_empty()));
+    }
+    match (days.daily(1).await.expect("D+1 の日報"), before_daily) {
+        (Readout::Ready { data: got }, Readout::Ready { data: want }) => assert_eq!(got, want),
+        other => panic!("{other:?}"),
+    }
+
+    // D に掛かる読み・両方の日にまたがる読み: A は読めない、B は読める、期間 CSV は 422。
+    assert_archive_422(days.daily(0).await, "D の日報");
+    for (from, to, label) in [
+        (L0, L0 + 24 * H - 1, "D"),
+        (L0 + 24 * H - 1_000, L0 + 24 * H + 5_000, "D の最後の行から"),
+        (L0 + 12 * H, L0 + 36 * H, "両方の日"),
+    ] {
+        let (history, export) = trend_and_csv(&days, from, to).await;
+        for h in &history {
+            let unreadable: Vec<bool> = h.series.iter().map(|s| s.unreadable).collect();
+            assert_eq!(unreadable, vec![true, false], "{label}: A だけ読めない");
+        }
+        for result in export {
+            match result {
+                Err(BantoError::Validation { field_errors }) => {
+                    assert_eq!(field_errors[0].field, "toMs", "{label}")
+                }
+                other => panic!("{label}: 422 を期待したが {other:?}"),
+            }
+        }
+    }
+    days.pool.close().await;
 }
 
 /// 受入 3（設計書 §8 の退避からの書き出し直し）: 削除の後に D の 2 つ目の元の成果物が欠けた・

@@ -40,8 +40,11 @@
 //! makes the width inclusive of both endpoints, matching this crate's
 //! inclusive-both-ends range convention; `target_bins ≒` viewport pixel
 //! width) and is then clamped up to the queried group's
-//! `period_ms` (the *maximum* `period_ms` seen across every file the range
-//! touches, if it changed - clamping to a too-small period would just
+//! `period_ms` (the *maximum* `period_ms` seen across every file whose
+//! group span - `[MIN, MAX]` of all its rows - meets the range, if it
+//! changed; a candidate file of a neighbouring day with no row in or across
+//! the range does not count, `FilePlan::meets_range`, #1306 - the same rule
+//! as the second tier's, so SQLite and Parquet agree; clamping to a too-small period would just
 //! recompute the same grouping SQLite already did per sample, for no
 //! benefit; clamping to the true collection period is the floor below which
 //! finer bins carry no additional information).
@@ -136,8 +139,27 @@ pub(crate) async fn read_decimated(
     // overflow-free decomposition inside SQLite (`binned_sql`).
     let files = candidate_files(place, from_ms, to_ms)?;
     let plans = plan_files(place, &files, group_key, tag_keys).await?;
-    let result = decimate_plans(&plans, tag_keys, from_ms, to_ms, target_bins).await;
-    close_plans(plans).await;
+    // Only files whose group span meets the range take part (their period
+    // floors the bin width - module doc; the others have no row in range).
+    let mut meeting = Vec::new();
+    let mut others = Vec::new();
+    let mut failed = None;
+    for plan in plans {
+        match plan.meets_range(from_ms, to_ms).await {
+            Ok(true) => meeting.push(plan),
+            Ok(false) => others.push(plan),
+            Err(err) => {
+                failed.get_or_insert(err);
+                others.push(plan);
+            }
+        }
+    }
+    let result = match failed {
+        Some(err) => Err(err),
+        None => decimate_plans(&meeting, tag_keys, from_ms, to_ms, target_bins).await,
+    };
+    close_plans(meeting).await;
+    close_plans(others).await;
     result
 }
 

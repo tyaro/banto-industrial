@@ -17,8 +17,8 @@
 //!
 //! `bin_ms = max(raw_bin_ms, period)`, rounded up to the aggregate grid (see
 //! "From the aggregates" below), with `period` the largest collection
-//! period of every source that describes the group: a Tstore source's
-//! `tstore_groups.period_ms`, an Archive source's raw Parquet metadata
+//! period of every source whose span of the group meets the range: a Tstore
+//! source's `tstore_groups.period_ms`, an Archive source's raw Parquet metadata
 //! (`banto_tarchive::peek_raw_group` - read before the values, without the
 //! hash; the verified read must then report the same period, else the read
 //! is an error). The grid, the all-bins-present `Gap` contract and the
@@ -31,9 +31,26 @@
 //! [`crate::decimate`], so a closed day decimates the same from SQLite and
 //! from Parquet. The passthrough's row count is that of the merged rows
 //! (distinct `ptime`); `decimate` adds up each file's rows, which differs
-//! only where sources overlap. A source's group present in its marker with no row anywhere
-//! is not in the marker (`banto_tarchive`), so its period is not counted
-//! (tstore would count it - only matters if the period changed that day).
+//! only where sources overlap.
+//!
+//! ### Which sources' periods count（範囲に掛かる元だけ、#1306 ⑤b の前、2026-12-08）
+//!
+//! A source counts when its span of the group - all its rows' `[MIN, MAX]`
+//! `ptime`, not only those in range - meets `[from_ms, to_ms]` (both ends
+//! included; for this path `from_ms` is the grid's origin, "任意の開始時刻"
+//! below): for an Archive source its marker's span of the group (no row of
+//! the group = not in the marker), for a Tstore source the same span from its
+//! rows (`FilePlan::meets_range`: a row in range, or rows on both sides). The
+//! marker's span is the one the closing pass took from those rows, so a
+//! closed day counts the same sources from SQLite and from Parquet; the plain
+//! [`crate::decimate`] path uses the same rule. A source that misses the
+//! range has no row to bin anyway and is not a piece: an Archive source's
+//! Parquet is then **not opened** (no `peek_raw_group`), exactly as
+//! `read_range` does not read it, so a neighbouring day's artifact with a
+//! broken footer fails only the reads that meet its day. Before this, every
+//! source of the date window (`candidate_date_range`, which reaches into the
+//! days around the range) was peeked and its period counted, and such an
+//! artifact failed the next day's reads too (PR #1460's acceptance).
 //!
 //! ## Spans fixed when planning
 //!
@@ -452,7 +469,8 @@ struct Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    /// Peek every source that describes the group: a Tstore source is opened
+    /// Peek every source whose span of the group meets the range (module doc
+    /// "Which sources' periods count"): a Tstore source is opened
     /// for its period, span and columns and closed again (never more than one
     /// open at a time), an Archive source's period is read from its metadata.
     async fn collect_pieces(&self) -> Result<Vec<Piece<'a>>, TsQueryError> {
@@ -465,12 +483,24 @@ impl<'a> Query<'a> {
                     let Some(plan) = self.open_plan(index).await? else {
                         continue;
                     };
-                    let span = self.tstore_span(&plan).await;
+                    let span = match self.tstore_span(&plan).await {
+                        // No row in range: still counted when its rows lie on
+                        // both sides of it (the Archive rule, `Piece`).
+                        Ok(None) => plan
+                            .meets_range(self.from_ms, self.to_ms)
+                            .await
+                            .map(|meets| meets.then_some(None)),
+                        Ok(span) => Ok(Some(span)),
+                        Err(err) => Err(err),
+                    };
                     let has_columns = plan.columns.iter().any(Option::is_some);
                     let period_ms = plan.period_ms;
                     let units = plan.units.clone();
                     plan.file.close().await;
-                    let span = span?;
+                    // `None` = its group span misses the range: not a piece.
+                    let Some(span) = span? else {
+                        continue;
+                    };
                     pieces.push(Piece {
                         order,
                         period_ms,
@@ -620,7 +650,11 @@ impl<'a> Query<'a> {
     }
 
     /// An Archive source's piece (its period from the Parquet metadata), or
-    /// `None` when its marker has no row of the group.
+    /// `None` when its marker has no row of the group or the marker's span of
+    /// the group misses `[from_ms, to_ms]` - then its Parquet is not opened at
+    /// all (the same choice as `archive_raw::read_archived`), so a broken
+    /// footer of a neighbouring day's artifact cannot fail this read (#1306,
+    /// module doc).
     async fn archive_piece(
         &self,
         order: usize,
@@ -630,6 +664,11 @@ impl<'a> Query<'a> {
         let Some(span) = manifest.group(self.group_key) else {
             return Ok(None);
         };
+        let start = self.from_ms.max(span.ptime_min_ms);
+        let last = self.to_ms.min(span.ptime_max_ms);
+        if start > last {
+            return Ok(None);
+        }
         let Some(entry) = manifest
             .files
             .iter()
@@ -654,12 +693,10 @@ impl<'a> Query<'a> {
                     message: err.to_string(),
                 })?
         };
-        let start = self.from_ms.max(span.ptime_min_ms);
-        let last = self.to_ms.min(span.ptime_max_ms);
         Ok(Some(Piece {
             order,
             period_ms: i64::from(group.period_ms),
-            span: (start <= last).then_some((start, last)),
+            span: Some((start, last)),
             has_columns: group
                 .columns
                 .iter()
