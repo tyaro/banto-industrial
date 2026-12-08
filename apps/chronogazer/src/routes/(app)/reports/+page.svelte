@@ -18,6 +18,7 @@
 	import { guardUnsavedChanges, UNSAVED_DISCARD, UNSAVED_NOTICE } from '#lib/unsavedChanges.js';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { sessionStore } from '#lib/session.svelte.js';
+	import { resolveAppPath } from '#lib/navigation.js';
 	import { canWriteResources } from '#lib/permissions.js';
 	import { isRevisionConflict } from '#lib/banto/revisionConflict.js';
 	import { listTags, type Tag } from '#lib/banto/tagRegistryAdmin.js';
@@ -389,6 +390,15 @@
 									項目
 								</span>
 							</button>
+							{#if summary.kind === 'daily'}
+								<a
+									class="report-daily-link"
+									href={`${resolveAppPath('/reports/daily')}?id=${summary.id}`}
+									aria-label={`${summary.name} の日報を見る`}
+								>
+									日報を見る
+								</a>
+							{/if}
 							{#if canWrite}
 								<button
 									type="button"
@@ -930,6 +940,11 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.report-daily-link {
+		white-space: nowrap;
+		font-size: 0.8rem;
 	}
 
 	.report-meta {
