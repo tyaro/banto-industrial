@@ -116,6 +116,8 @@ members = [
     "apps/banto-hub/host",
     "apps/banto-hub/src-tauri",
     "apps/banto-hub-sink",
+    "apps/banto-alarm-server/core",
+    "apps/banto-alarm-server/host",
 ]
 
 [workspace.package]

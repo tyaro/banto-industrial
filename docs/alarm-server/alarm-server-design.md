@@ -1,7 +1,7 @@
 # 警報サーバーの設計（下書き）
 
 作成日: 2026-12-09
-状態: **下書き（設計中）**。P1（`crates/banto-alarm`）実装済み〔2026-12-09〕。#725 の決定（2026-11-24・2026-12-02 オーナー承認）と #1439 の実装計画をもとに、第 1 段階（警報ビット）の形と段取りを書いた。未決は §11。実装は無い。2026-12-09 構成の方針の決定（ロガー・ヒストリアン・帳票・警報サーバーの分け方。長期の履歴はヒストリアンの部品が引き取る＝U12 は a′）を反映した。
+状態: **下書き（設計中）**。P1（`crates/banto-alarm`）実装済み〔2026-12-09〕。P2 実装済み〔2026-12-09〕（`apps/banto-alarm-server` の骨組み: 設定・データの置き場・SQLite の migration・二重起動の拒否・`GET /api/v1/status`）。#725 の決定（2026-11-24・2026-12-02 オーナー承認）と #1439 の実装計画をもとに、第 1 段階（警報ビット）の形と段取りを書いた。未決は §11（U2〜U4・U12 は決定済み）。2026-12-09 構成の方針の決定（ロガー・ヒストリアン・帳票・警報サーバーの分け方。長期の履歴はヒストリアンの部品が引き取る＝U12 は a′）を反映した。
 関連: [#1439](https://github.com/tyaro/banto-industrial/issues/1439)（実装計画: 第 1 段階 警報ビット・第 2 段階 PLC イベントリング）、[#725](https://github.com/tyaro/banto-industrial/issues/725)（警報の置き場の決定）、[#1209](https://github.com/tyaro/banto-industrial/issues/1209)（SCADA 本体と Host の着手）、[#1306](https://github.com/tyaro/banto-industrial/issues/1306)（出来事の Parquet。[historian-archive-design.md](../chronogazer/historian-archive-design.md) §10）、[#1232](https://github.com/tyaro/banto-industrial/issues/1232)（帳票の段 4）、temp-scada の [#480](https://github.com/tyaro/temp-scada/issues/480)（Project の定義の配布と通常 Runtime の接続）・[#393](https://github.com/tyaro/temp-scada/pull/393)（決定の影響の洗い出し）
 
 ## 1. 目的と範囲
@@ -47,7 +47,7 @@
 
 ## 3. 構成
 
-### 3.1 置き場と名前（案）
+### 3.1 置き場と名前
 
 ```text
 PLC ──SLMP 等── Hub ──WebSocket 購読（banto-tagclient）── 警報サーバー ──API── temp-scada（通常 Runtime）
@@ -56,8 +56,10 @@ PLC ──SLMP 等── Hub ──WebSocket 購読（banto-tagclient）── �
 ```
 
 - **状態機械の crate**: `crates/banto-alarm`。入出力を持たない純粋な状態機械（temp-scada の `crates/scada-alarm` を移す。§4.2）。
-- **アプリ**: `apps/banto-alarm-server`（案）。Hub と同じく `core`（ライブラリ: 購読・判定の回し方・DB・API）と `host`（実行ファイル）に分ける。名前は未決（U3）。
-- **サービス版とデスクトップ版**: 第 1 段階は画面を持たない常駐の実行ファイル 1 つにし、コンソールでも Windows サービスでも動かす（サービスの登録は既存の `banto-service-control` 系を使う）。設定と状態の確認は API と temp-scada の画面から。トレイ・Tauri のデスクトップ版は後で要れば足す（U4）。推測: 警報は「画面を閉じても止まらない」が価値なので、サービスを先にするのが自然。
+- **アプリ**: `apps/banto-alarm-server`、実行ファイルも `banto-alarm-server`（U3、2026-12-09 オーナー決定）。Hub と同じく `core`（ライブラリ: 購読・判定の回し方・DB・API。パッケージ `banto-alarm-server-core`）と `host`（実行ファイル。パッケージ `banto-alarm-server-host`）に分ける。
+- **待ち受け（P2）**: 既定 `127.0.0.1:8725`（ChronoGazer 8721・Hub 8722・Hub の TLS 8723 と衝突しない。8724 は空けておく）。設定ファイル `banto-alarm-server.toml`（TOML、未知のキーは断る。項目は `listen`・`data_dir`・`hub_id`）で変えられる。認証（U1、P4）が入るまではループバックでだけ待ち受け、それ以外を設定したら起動のときに断る。
+- **データの置き場（P2）**: データのフォルダ（`--data-dir` か設定の `data_dir`）に SQLite `alarm-server.db` と二重起動の診断ファイル `alarm-server.lock` を置く。二重起動は `banto-instance-lock` でフォルダごとに断る（mutex 名 `Global\BantoAlarmServer.<フォルダの範囲の id>`、Hub の `Global\BantoHub.<profile-id>` と同じ形）。既定の置き場と設定ファイルの保護（Hub の sink と同じ SYSTEM・Administrators だけの置き場）はサービスにする P7 で決める。
+- **サービス版とデスクトップ版**: 第 1 段階は画面を持たない常駐の実行ファイル 1 つにする（U4、2026-12-09 オーナー決定）。P2 はコンソールで動かし（Ctrl-C で止まる）、Windows サービスの登録は P7 で足す（既存の `banto-service-control` 系を使う）。設定と状態の確認は API と temp-scada の画面から。Tauri は作らない（トレイ・デスクトップ版は後で要れば足す）。
 - **同じ PC か別の PC か**: どちらでも動く形にする（Hub・temp-scada とは API だけでつなぐ）。
 
 ### 3.2 Hub からの値の取り方
@@ -161,6 +163,7 @@ temp-scada の段階 3 §4 の形をそのまま使う。
 | session                | 起動ごとの session id と世代番号（単調に増える）。配信（§6 の snapshot・WebSocket）だけに使う           |
 | 履歴の id              | 履歴（イベントの表）を作ったときに 1 度だけ決める id。再起動では変わらず、作り直し・置き換えで変わる    |
 
+- **P2 の migration**（`apps/banto-alarm-server/core/migrations-sqlite/0001_init.sql`）は上の 5 つの表の骨だけ。表の名前は `applied_definitions`・`condition_states`・`events`・`sessions`・`history`。時刻はどれも UNIX エポックからのミリ秒の整数。P2 で読み書きするのは履歴の id と session だけで、ほかの表の書き込みは P3（最後の状態・イベント）と P5（適用済みの定義）。イベントの通番は消した番号を使い回さない（`AUTOINCREMENT`）。
 - 状態の確定は「イベントと最後の状態を同じトランザクションで書けたら次の状態にする」。書けなければ前の状態のまま（段階 3 §5.3）。
 - **保持**: 短い期間だけ（案: 90 日。件数の上限も付ける）。長く残すのはヒストリアン（を組み込んだホスト、A5）。SCADA Host ができるまで、SCADA の現場の履歴はこの短期の保持が上限になる。値は U11。
 
@@ -247,8 +250,8 @@ temp-scada の段階 3 §4 の形をそのまま使う。
 | --- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | U1  | ACK の「共通の認証の証明」の形（P4 の前）        | a. 警報サーバーが banto の認証（利用者の表）を自分で持ち、SCADA は利用者ごとに警報サーバーへログイン / b. 1 か所が発行する署名つきの証明（トークン）を警報サーバーが検証 / c. 第 1 段階は API キーだけで ACK も受け、操作者は記録だけ | **a を第 1 段階に**（Hub・ChronoGazer と同じ仕組みで今すぐ作れる。A8 の「自分で検証」に当たる）。b は複数のサービスが揃ってから banto に提案。c は A8 に反するので取らない                                                                                                                 |
 | U2  | `banto-alarm` を #1209 より先に移すか（P1 の前） | a. 芯だけ先に移す / b. #1209 の着手まで待つ                                                                                                                                                                                           | **決定（2026-12-09 オーナー）: a**。警報サーバーが先に要る。SCADA 本体の着手とは独立                                                                                                                                                                                                       |
-| U3  | アプリと crate の名前（P2 の前）                 | `banto-alarm-server`・`alarm-server`・ほか                                                                                                                                                                                            | **`apps/banto-alarm-server`**（実行ファイルも同じ）、芯は `crates/banto-alarm`                                                                                                                                                                                                             |
-| U4  | 最初の形（P2 の前）                              | a. 画面の無い常駐（コンソール／サービス）/ b. Hub と同じくデスクトップ版（Tauri）も最初から                                                                                                                                           | **a**。設定と状態は API と temp-scada の画面から。デスクトップ版は要れば後で                                                                                                                                                                                                               |
+| U3  | アプリと crate の名前（P2 の前）                 | `banto-alarm-server`・`alarm-server`・ほか                                                                                                                                                                                            | **決定（2026-12-09 オーナー）**: `apps/banto-alarm-server`（実行ファイルも `banto-alarm-server`）、芯は `crates/banto-alarm`                                                                                                                                                               |
+| U4  | 最初の形（P2 の前）                              | a. 画面の無い常駐（コンソール／サービス）/ b. Hub と同じくデスクトップ版（Tauri）も最初から                                                                                                                                           | **決定（2026-12-09 オーナー）: a**。コンソールで動かし、Windows サービスの登録は P7。Tauri は作らない。設定と状態は API と temp-scada の画面から                                                                                                                                           |
 | U5  | 取りこぼしをどこまで受け入れるか（P3 の前）      | a. 第 1 段階は受け入れ（ビットは PLC が保持する前提を案内）/ b. tagclient・Hub に配信の通番つきの変化の流れを足す                                                                                                                     | **a**。短い発報の取りこぼしは第 2 段階のリングで補う。b は別の Issue                                                                                                                                                                                                                       |
 | U6  | 第 1 段階の判定の種類                            | a. 警報ビットだけ / b. 上下限も（状態機械は持っている）                                                                                                                                                                               | **a を受入の範囲に**。上下限は受けられる形を残すだけ                                                                                                                                                                                                                                       |
 | U7  | 転送の方式                                       | a. REST＋WebSocket（Hub と同じ）/ b. gRPC / c. ほか                                                                                                                                                                                   | **a**。Hub・tagclient の作りを流用できる                                                                                                                                                                                                                                                   |

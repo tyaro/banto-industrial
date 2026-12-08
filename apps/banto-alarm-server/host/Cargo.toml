@@ -1,0 +1,19 @@
+[package]
+name = "banto-alarm-server-host"
+description = "警報サーバーの実行ファイル `banto-alarm-server`（画面の無い常駐。コンソールで動かす。Windows サービスの登録は P7）。中身は `banto-alarm-server-core`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+banto-alarm-server-core = { path = "../core" }
+# コンソールの tokio ランタイムと Ctrl-C の待ち（Hub の host と同じ）。
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "banto-alarm-server"
+path = "src/main.rs"
