@@ -29,9 +29,10 @@
 //!   `{kind:"validation", field_errors:[{field:"expectedRevision"}]}`（`crate::revision`。
 //!   REST は `409`）。省略した更新は版を確かめない。「版の確認 → 検証 → 書き込み」は
 //!   `BEGIN IMMEDIATE` の中で行う（docs/implementation-checklist.md §5）。
-//! - **写し**（[`ReportService::duplicate`]）: 名前だけ変えて定義を丸ごと複製する（版は 1）。
-//!   タグの型・積算の設定は検証し直さない（元が通っていた定義をそのまま写す。保存後に
-//!   積算の設定が変わったタグの扱いは、計算の時に注記する - §3.2）。
+//! - **写し**（[`ReportService::duplicate`]）: 名前だけ変えて定義を複製する（版は 1）。
+//!   作成と同じ検証（名前・タグの型・積算の設定）を通すので、保存後にタグの型や積算の
+//!   設定が変わって通らなくなった元は、写しも検証の誤りで断る（保存した定義はすべて
+//!   検証を通っている）。
 //! - **タグの削除**: 項目が参照するタグは断る（表示グループ・自由トレンドと同じ。
 //!   [`referrers_on`]・[`tag_referenced_field_error`]、参照元の帳票の名前を並べる）。
 //!   呼ぶのは `DisplayGroupService::delete_tag_unless_referenced` のトランザクション。
@@ -229,21 +230,6 @@ struct ValidReport {
     stamp_labels: Vec<String>,
     fiscal_year_start_month: Option<i64>,
     pages: Vec<ReportPage>,
-}
-
-impl ValidReport {
-    /// 保存済みの定義から（写しの元）。
-    fn from_report(report: &Report) -> Self {
-        Self {
-            name: report.name.clone(),
-            kind: report.kind.clone(),
-            enabled: report.enabled,
-            title: report.title.clone(),
-            stamp_labels: report.stamp_labels.clone(),
-            fiscal_year_start_month: report.fiscal_year_start_month,
-            pages: report.pages.clone(),
-        }
-    }
 }
 
 /// 監査の `detail`（REST・Tauri 共通。値そのものではなく要約）。
@@ -920,7 +906,7 @@ impl ReportService {
         Ok(name)
     }
 
-    /// 定義の写し（名前だけ変えて丸ごと複製。モジュール doc）。
+    /// 定義の写し（名前だけ変えて複製し、作成と同じ検証を通す。モジュール doc）。
     pub async fn duplicate(&self, id: i64, new_name: &str) -> Result<Report, BantoError> {
         let mut tx = self
             .pool
@@ -928,25 +914,38 @@ impl ReportService {
             .await
             .map_err(storage)?;
         let source = read_report_on(&mut tx, id).await?;
-        let mut errors = Vec::new();
-        let name = check_name("name", new_name, &mut errors);
-        if errors.is_empty() {
-            let taken: Option<i64> = sqlx::query_scalar("SELECT id FROM reports WHERE name = ?")
-                .bind(&name)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(storage)?;
-            if taken.is_some() {
-                errors.push(field_error("name", "既に使用されています"));
-            }
-        }
-        if !errors.is_empty() {
-            return Err(BantoError::Validation {
-                field_errors: errors,
-            });
-        }
-        let mut valid = ValidReport::from_report(&source);
-        valid.name = name;
+        let payload = ReportPayload {
+            name: new_name.to_string(),
+            kind: source.kind.clone(),
+            enabled: Some(source.enabled),
+            title: source.title.clone(),
+            stamp_labels: source.stamp_labels.clone(),
+            fiscal_year_start_month: source.fiscal_year_start_month,
+            pages: source
+                .pages
+                .iter()
+                .map(|page| ReportPagePayload {
+                    heading: page.heading.clone(),
+                    items: page
+                        .items
+                        .iter()
+                        .map(|item| ReportItemPayload {
+                            tag_id: item.tag_id,
+                            heading: item.heading.clone(),
+                            aggregation: item.aggregation.clone(),
+                            unit: item.unit.clone(),
+                            decimals: item.decimals,
+                            tail_max: Some(item.tail_max),
+                            tail_min: Some(item.tail_min),
+                            tail_avg: Some(item.tail_avg),
+                            tail_sum: Some(item.tail_sum),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            expected_revision: None,
+        };
+        let valid = validate_report(&mut tx, &payload, None).await?;
         let new_id = insert_report_on(&mut tx, &valid).await?;
         let report = read_report_on(&mut tx, new_id).await?;
         tx.commit().await.map_err(storage)?;

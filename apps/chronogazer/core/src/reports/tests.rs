@@ -508,6 +508,35 @@ async fn duplicate_copies_the_definition_under_a_new_name() {
     assert_eq!(svc.get(copy.id).await.unwrap().pages, src.pages);
 }
 
+/// 写しも作成と同じ検証を通す: 保存後にタグの積算の設定が `none` になると、写しは
+/// 検証の誤りで断られ、帳票は増えない。
+#[tokio::test]
+async fn duplicate_is_validated_like_create() {
+    let f = fixture().await;
+    let svc = ReportService::new(f.pool.clone());
+    let src = svc
+        .create(&report_payload(
+            "積算",
+            "daily",
+            vec![vec![item(f.rate, "integral", Some("m3"))]],
+        ))
+        .await
+        .unwrap();
+    TagIntegrationService::new(f.pool.clone())
+        .update(
+            f.rate,
+            &TagIntegrationPayload {
+                kind: Some("none".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("integration none");
+    let err = svc.duplicate(src.id, "積算の写し").await.expect_err("検証");
+    assert_eq!(fields(&err), ["pages[0].items[0].aggregation"]);
+    assert_eq!(svc.list().await.unwrap().len(), 1);
+}
+
 /// §9 段 1 の受入: 項目が参照するタグの削除は、表示グループと同じく断る（参照元の帳票の
 /// 名前を並べる）。外せば消せる。
 #[tokio::test]
