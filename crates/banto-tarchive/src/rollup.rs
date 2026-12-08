@@ -158,6 +158,12 @@ pub struct RolledBucket {
     pub last_value: f64,
     /// `Σ count × period_ms`。
     pub valid_ms: i64,
+    /// bool の行だけの有効な時間（`Σ count × period_ms`。`on_ms` が覆う時間）。
+    pub bool_valid_ms: i64,
+    /// 数値の行だけの有効な時間（平均・積算が覆う時間）。
+    pub numeric_valid_ms: i64,
+    /// 数値の行だけの平均（`Σsum / Σcount`）。数値の行が無ければ `None`。
+    pub numeric_mean: Option<f64>,
     /// bool の行が無ければ `None`。
     pub on_ms: Option<i64>,
     /// bool の行が無ければ `None`。
@@ -219,6 +225,10 @@ struct Acc {
     first: (i64, f64),
     last: (i64, f64),
     valid_ms: i64,
+    bool_valid_ms: i64,
+    numeric_valid_ms: i64,
+    numeric_count: u64,
+    numeric_sum: f64,
     on_ms: Option<i64>,
     transitions: Option<u64>,
     integral: Option<f64>,
@@ -236,6 +246,10 @@ impl Acc {
             first: (i64::MAX, 0.0),
             last: (i64::MIN, 0.0),
             valid_ms: 0,
+            bool_valid_ms: 0,
+            numeric_valid_ms: 0,
+            numeric_count: 0,
+            numeric_sum: 0.0,
             on_ms: None,
             transitions: None,
             integral: None,
@@ -245,7 +259,10 @@ impl Acc {
 
     fn finish(self) -> Result<RolledBucket, RollupError> {
         let mean = self.sum / self.count as f64;
+        let numeric_mean =
+            (self.numeric_count > 0).then(|| self.numeric_sum / self.numeric_count as f64);
         let floats = [
+            numeric_mean,
             Some(self.min),
             Some(self.max),
             Some(mean),
@@ -270,6 +287,9 @@ impl Acc {
             last_ptime_ms: self.last.0,
             last_value: self.last.1,
             valid_ms: self.valid_ms,
+            bool_valid_ms: self.bool_valid_ms,
+            numeric_valid_ms: self.numeric_valid_ms,
+            numeric_mean,
             on_ms: self.on_ms,
             transitions: self.transitions,
             integral: self.integral,
@@ -425,6 +445,14 @@ pub fn roll_up(
             .unwrap_or(i64::MAX)
             .saturating_mul(period);
         acc.valid_ms = acc.valid_ms.saturating_add(piece_ms);
+        if is_bool {
+            acc.bool_valid_ms = acc.bool_valid_ms.saturating_add(piece_ms);
+        }
+        if is_numeric {
+            acc.numeric_valid_ms = acc.numeric_valid_ms.saturating_add(piece_ms);
+            acc.numeric_count = acc.numeric_count.saturating_add(piece.count);
+            acc.numeric_sum += piece.sum;
+        }
 
         // 規則 4: bool（継ぎ目は両側が bool のときだけ）。
         if is_bool {

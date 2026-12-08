@@ -65,9 +65,10 @@
 //!
 //! ## 型が後から変わったタグ
 //!
-//! 行ごとに書いた時の型で当てるのは `roll_up`（積算は数値の行、1 だった時間は bool の行）。
-//! 平均（`mean`）は型で分けない（数値から bool へ変えたタグの平均は bool の行も含む。今の
-//! 検証が型の変更を断るのは積算の設定のあるタグだけ）。
+//! 行ごとに書いた時の型で当てるのは `roll_up`（積算・平均は数値の行、1 だった時間は bool の行）。
+//! 欄の覆った時間も項目の集計に当てはまる型の行だけで数える（`numeric_valid_ms`・
+//! `bool_valid_ms`）ので、1 時間の途中で型が変わると型の違う側は一部欠けの印になる（今の検証が
+//! 型の変更を断るのは積算の設定のあるタグだけ）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -701,13 +702,18 @@ fn compute_item(
                     .and_then(|v| v.rolled.as_ref());
                 let value = rolled
                     .and_then(|b| match item.aggregation.as_str() {
-                        AGG_AVERAGE => (b.count > 0).then_some(b.mean),
+                        AGG_AVERAGE => b.numeric_mean,
                         AGG_INTEGRAL => b.integral.or(b.counter_delta),
                         AGG_ON_TIME => b.on_ms.map(|ms| ms as f64),
                         _ => None,
                     })
                     .filter(|v| v.is_finite());
-                let valid_ms = rolled.map_or(0, |b| b.valid_ms);
+                // 項目の集計に当てはまる型の行だけで、覆った時間を数える（途中で型が変わっても
+                // 1 だった時間は bool の行、平均・積算は数値の行の分だけ）。
+                let valid_ms = rolled.map_or(0, |b| match item.aggregation.as_str() {
+                    AGG_ON_TIME => b.bool_valid_ms,
+                    _ => b.numeric_valid_ms,
+                });
                 let length = head.end_ms - head.start_ms;
                 let state = match value {
                     None => CellState::NoRecord,

@@ -708,6 +708,70 @@ async fn a_moved_tag_after_the_clock_went_back_uses_the_later_value_and_its_peri
     e.f.pool.close().await;
 }
 
+/// 1 時間の途中で型が変わったタグ: 項目の集計に当てはまる型の行だけで覆った時間を数える。
+/// 数値 → bool の `f.bit` の 1 だった時間は bool の 30 分だけ、bool → 数値の `f.numeric` の平均は
+/// 数値の行だけ（bool の行を混ぜない）で、どちらも一部欠けの注記と末尾の行の印が付く。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_change_within_an_hour_counts_only_rows_of_the_matching_type() {
+    let e = env().await;
+    let f = &e.f;
+    let l0 = l0_of(day_d());
+    let id = e
+        .report(vec![
+            item(f.bit, "on_time", Some("h")),
+            item(f.numeric, "average", None),
+        ])
+        .await;
+    // 前の 30 分: bit は数値（5.0）、numeric は bool（1）。
+    write(
+        &e.data,
+        l0,
+        JST,
+        vec![gc(
+            e.group,
+            HALF as u32,
+            vec![col(f.bit, "f32", None), col(f.numeric, "bit", None)],
+        )],
+        &[(e.group, l0, vec![Some(5.0), Some(1.0)])],
+    )
+    .await;
+    // 後の 30 分: bit は bool（1）、numeric は数値（7.0）。
+    write(
+        &e.data,
+        l0 + HALF,
+        JST,
+        vec![gc(
+            e.group,
+            HALF as u32,
+            vec![col(f.bit, "bit", None), col(f.numeric, "f32", None)],
+        )],
+        &[(e.group, l0 + HALF, vec![Some(1.0), Some(7.0)])],
+    )
+    .await;
+    let table = e.three_ways(id, day_d(), l0 + 49 * H).await;
+    let on = &table.pages[0].items[0];
+    assert_eq!(on.cells[0].value, Some(HALF as f64));
+    assert_eq!(on.cells[0].valid_ms, HALF);
+    assert_eq!(on.cells[0].state, CellState::Partial);
+    let tails: Vec<_> = [on.tail.max, on.tail.min, on.tail.avg, on.tail.sum]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(!tails.is_empty() && tails.iter().all(|t| t.incomplete));
+    let avg = &table.pages[0].items[1];
+    assert_eq!(avg.cells[0].value, Some(7.0), "数値の行だけの平均");
+    assert_eq!(avg.cells[0].valid_ms, HALF);
+    assert_eq!(avg.cells[0].state, CellState::Partial);
+    assert!(avg.tail.avg.unwrap().incomplete);
+    let partial = table
+        .notes
+        .iter()
+        .filter(|n| n.kind == NoteKind::Partial && n.row == Some(0))
+        .count();
+    assert_eq!(partial, 2, "{:?}", table.notes);
+    e.f.pool.close().await;
+}
+
 // --- 読めない元 ---------------------------------------------------------------
 
 /// `a`（g1 だけ）と `b`（g2 だけ）。g2 の元の成果物が欠けた日: グループの候補はタグごとなので、
