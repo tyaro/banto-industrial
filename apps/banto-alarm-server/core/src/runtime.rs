@@ -8,6 +8,17 @@
 //! 書けなければ Engine は前の状態のまま（設計 §7.1、temp-scada 段階 3 §5.3 の約束）で、
 //! status に保存の失敗を出す。
 //!
+//! ## 保存の異常を消す条件（P3a）
+//!
+//! `store_error` を消すのは「実際に DB へ書けた」かつ「捨てた入力が残っていない」ときだけ。
+//! 差分が無く DB に触れずに終わった入力（別の警報の変化なし・知らない condition への ACK）
+//! の成功では消さない。値・接続・ACK など試し直さない入力の保存に失敗すると
+//! `dropped_since_failure` を立て、P3a では消さない（その警報は未発報のまま見えるため）。
+//! 待ちの満了は task が試し直すので、その失敗だけならこの印は立てず、試し直しが書けたら消える。
+//! P3b の [`AlarmRuntime::apply`] は値・通信の状態の失敗を捨てずに持つ（下の「保存に失敗した入力」）ので、
+//! この印を立てない。持っている入力を入れ直して保存し終えたら（書くものが無くても）消す。
+//! [`AlarmRuntime::process`] を直接呼んで失敗した入力（入れ直さない）は P3a のまま印を立てる。
+//!
 //! ## 入力の口
 //!
 //! Hub の値（タグ・値・品質・観測の時刻・catalog で解決できたか）と通信の状態を
@@ -206,6 +217,9 @@ pub struct AlarmRuntime {
     pending_values: BTreeMap<String, HubValue>,
     /// 評価不能が明けて、まだ最初の値を待つ condition（モジュール doc「印」）。
     while_unavailable: BTreeSet<String>,
+    /// 保存に失敗して捨てた（試し直さない）入力がある。P3b の照合の保存が終わるまで
+    /// `store_error` を消さない（モジュール doc「保存の異常を消す条件」）。
+    dropped_since_failure: bool,
 }
 
 impl std::fmt::Debug for AlarmRuntime {
@@ -252,6 +266,7 @@ impl AlarmRuntime {
             pending_connection: None,
             pending_values: BTreeMap::new(),
             while_unavailable: BTreeSet::new(),
+            dropped_since_failure: false,
         };
         for (id, row) in stored {
             if specs.contains_key(&id) {
@@ -292,13 +307,20 @@ impl AlarmRuntime {
     ) -> Result<Option<AckOutcome>, ProcessError> {
         match input {
             AlarmInput::Value(value) => {
-                // 同じタグの古い値は新しい値で置き換える。
-                self.pending_values.remove(&value.tag);
+                // 同じタグの古い値は新しい値で置き換える（新しい値が照合し直す）。
+                let replaces = self.pending_values.remove(&value.tag).is_some();
                 if let Err(err) = self.retry_pending(now).await {
                     self.pending_values.insert(value.tag.clone(), value.clone());
                     return Err(err);
                 }
-                let result = self.process(now, &input.to_engine_input()).await;
+                let disposition = if replaces {
+                    Disposition::Reconciles
+                } else {
+                    Disposition::Keep
+                };
+                let result = self
+                    .process_with(now, &input.to_engine_input(), disposition)
+                    .await;
                 if matches!(result, Err(ProcessError::Store(_))) {
                     self.pending_values.insert(value.tag.clone(), value.clone());
                 }
@@ -306,9 +328,17 @@ impl AlarmRuntime {
             }
             AlarmInput::Connection(connection) => {
                 // 前の接続の値は持たない（つながったら今の値がまとめて届く）。
+                let replaces = self.has_pending();
                 self.pending_values.clear();
                 self.pending_connection = None;
-                let result = self.process(now, &input.to_engine_input()).await;
+                let disposition = if replaces {
+                    Disposition::Reconciles
+                } else {
+                    Disposition::Keep
+                };
+                let result = self
+                    .process_with(now, &input.to_engine_input(), disposition)
+                    .await;
                 if matches!(result, Err(ProcessError::Store(_))) {
                     self.pending_connection = Some(*connection);
                 }
@@ -316,8 +346,11 @@ impl AlarmRuntime {
             }
             AlarmInput::Ack { .. } => {
                 // 持っている入力を先に当てる（失敗しても ACK は試す。結果は ACK のもの）。
+                // ACK の失敗は呼んだ人に返し、condition は未確認のまま見えるので、捨てた
+                // 入力に数えない。
                 let _ = self.retry_pending(now).await;
-                self.process(now, &input.to_engine_input()).await
+                self.process_with(now, &input.to_engine_input(), Disposition::Keep)
+                    .await
             }
         }
     }
@@ -332,7 +365,10 @@ impl AlarmRuntime {
     pub async fn retry_pending(&mut self, now: Now) -> Result<(), ProcessError> {
         if let Some(connection) = self.pending_connection.take() {
             let input = AlarmInput::Connection(connection).to_engine_input();
-            match self.process(now, &input).await {
+            match self
+                .process_with(now, &input, Disposition::Reconciles)
+                .await
+            {
                 Ok(_) | Err(ProcessError::Step(_)) => {}
                 Err(err) => {
                     self.pending_connection = Some(connection);
@@ -342,7 +378,10 @@ impl AlarmRuntime {
         }
         while let Some((tag, value)) = self.pending_values.pop_first() {
             let input = AlarmInput::Value(value.clone()).to_engine_input();
-            match self.process(now, &input).await {
+            match self
+                .process_with(now, &input, Disposition::Reconciles)
+                .await
+            {
                 Ok(_) | Err(ProcessError::Step(_)) => {}
                 Err(err) => {
                     self.pending_values.insert(tag, value);
@@ -360,13 +399,26 @@ impl AlarmRuntime {
         now: Now,
         input: &Input,
     ) -> Result<Option<AckOutcome>, ProcessError> {
+        self.process_with(now, input, Disposition::Drop).await
+    }
+
+    async fn process_with(
+        &mut self,
+        now: Now,
+        input: &Input,
+        disposition: Disposition,
+    ) -> Result<Option<AckOutcome>, ProcessError> {
         let was_unavailable = self.engine.unavailable().is_some();
         let result = self.try_process(now, input).await;
-        match &result {
-            Ok(_) => {
-                // 保存に失敗して持っている入力が残っているかぎり、異常は消さない
-                // （モジュール doc「保存に失敗した入力」）。
-                if !self.has_pending() {
+        let result = match result {
+            Ok((ack, wrote)) => {
+                // 消すのは、捨てた入力が無く、持っている入力も残っておらず、実際に書けたか
+                // 持っていた入力を照合し直し終えたときだけ（モジュール doc「保存の異常を
+                // 消す条件」）。
+                if !self.dropped_since_failure
+                    && !self.has_pending()
+                    && (wrote || disposition == Disposition::Reconciles)
+                {
                     self.store_error = None;
                 }
                 if was_unavailable && self.engine.unavailable().is_none() {
@@ -378,10 +430,19 @@ impl AlarmRuntime {
                         .condition(id)
                         .is_some_and(|c| c.state.unavailable == Some(Unavailable::InitialValue))
                 });
+                Ok(ack)
             }
-            Err(ProcessError::Store(err)) => self.store_error = Some(err.to_string()),
-            Err(ProcessError::Step(_)) => {}
-        }
+            Err(ProcessError::Store(err)) => {
+                self.store_error = Some(err.to_string());
+                // 待ちの満了は task が試し直し、apply の入力は持つか呼んだ人に返すので、
+                // 捨てた入力に数えない。
+                if disposition == Disposition::Drop && !matches!(input, Input::TimerExpired) {
+                    self.dropped_since_failure = true;
+                }
+                Err(ProcessError::Store(err))
+            }
+            Err(err @ ProcessError::Step(_)) => Err(err),
+        };
         self.publish_status();
         result
     }
@@ -390,7 +451,7 @@ impl AlarmRuntime {
         &mut self,
         now: Now,
         input: &Input,
-    ) -> Result<Option<AckOutcome>, ProcessError> {
+    ) -> Result<(Option<AckOutcome>, bool), ProcessError> {
         // 新しい occurrence の id は UUID v7（設計 §4.1）。乱数が取れなければ確定しない。
         let mut random_error = None;
         let mut ids = || {
@@ -413,7 +474,7 @@ impl AlarmRuntime {
                 states.push((id.clone(), next));
             }
         }
-        store::write_transition(
+        let wrote = store::write_transition(
             &self.pool,
             &self.hub_id,
             &states,
@@ -435,7 +496,7 @@ impl AlarmRuntime {
                 }
             }
         }
-        Ok(ack)
+        Ok((ack, wrote))
     }
 
     fn publish_status(&self) {
@@ -453,6 +514,18 @@ impl AlarmRuntime {
         };
         self.status.send_replace(status);
     }
+}
+
+/// 失敗した入力の扱い（モジュール doc「保存の異常を消す条件」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    /// 失敗したら捨てる（`dropped_since_failure` を立てる）。[`AlarmRuntime::process`]。
+    Drop,
+    /// 失敗したら持つか呼んだ人に返す（印を立てない）。
+    Keep,
+    /// 持っていた入力の入れ直し（またはそれを置き換える新しい入力）。成功したら、書く
+    /// ものが無くても照合し直し終えたとみなす。
+    Reconciles,
 }
 
 /// 口へ入れたものと、処理の終わりを知らせる先。

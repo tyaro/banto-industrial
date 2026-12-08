@@ -92,6 +92,7 @@ pub async fn load_condition_states(
 ///   なので、`detail` に `"changedWhileUnavailable": true` を足す。
 ///
 /// 書く前にイベントの id（UUID v7）を全部作り、乱数が取れなければ何も書かない。
+/// 戻り値は実際に DB へ書いたか（差分が無ければ DB に触れず `false`）。
 pub async fn write_transition(
     pool: &SqlitePool,
     hub_id: &str,
@@ -99,9 +100,9 @@ pub async fn write_transition(
     events: &[Event],
     while_unavailable: &BTreeSet<String>,
     updated_at_ms: i64,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     if states.is_empty() && events.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut rows = Vec::with_capacity(events.len());
     for event in events {
@@ -168,7 +169,7 @@ pub async fn write_transition(
         .await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 /// `events` の 1 行。
