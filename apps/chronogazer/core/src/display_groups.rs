@@ -1394,13 +1394,18 @@ impl DisplayGroupService {
         let referrers = referrers_on(&mut tx, tag_id).await?;
         // #1207・#1231 PR 8a: 自由トレンドのペンが使うタグも同じく断る（両方なら両方の誤りを並べる）。
         let free_trends = crate::free_trends::referrers_on(&mut tx, tag_id).await?;
-        if !referrers.is_empty() || !free_trends.is_empty() {
+        // #1232 段 1a: 帳票の項目が使うタグも同じく断る。
+        let reports = crate::reports::referrers_on(&mut tx, tag_id).await?;
+        if !referrers.is_empty() || !free_trends.is_empty() || !reports.is_empty() {
             let mut field_errors = Vec::new();
             if !referrers.is_empty() {
                 field_errors.push(tag_referenced_field_error(&referrers));
             }
             if !free_trends.is_empty() {
                 field_errors.push(crate::free_trends::tag_referenced_field_error(&free_trends));
+            }
+            if !reports.is_empty() {
+                field_errors.push(crate::reports::tag_referenced_field_error(&reports));
             }
             return Err(BantoError::Validation { field_errors });
         }
