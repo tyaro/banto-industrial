@@ -479,6 +479,7 @@ async fn an_ordinary_day_is_the_same_before_and_after_closing() {
         rate.tail.sum,
         Some(TailCell {
             value: Some(42.0),
+            out_of_range: false,
             incomplete: false
         })
     );
@@ -867,9 +868,8 @@ async fn an_unreadable_source_of_another_items_group_does_not_spread_to_other_ta
 
 // --- 末尾の行のあふれ -----------------------------------------------------------
 
-#[test]
-fn a_tail_sum_that_overflows_is_blank_but_the_average_is_not() {
-    let item = ReportItem {
+fn tail_item() -> ReportItem {
+    ReportItem {
         tag_id: 1,
         heading: None,
         aggregation: "average".to_owned(),
@@ -879,17 +879,60 @@ fn a_tail_sum_that_overflows_is_blank_but_the_average_is_not() {
         tail_min: true,
         tail_avg: true,
         tail_sum: true,
-    };
-    let cell = |value: f64| ReportCell {
-        value: Some(value),
-        state: CellState::Ok,
-        valid_ms: 3_600_000,
-    };
-    let cells = vec![cell(1e308), cell(1e308)];
-    let tail = tail_of(&item, &cells);
-    assert_eq!(tail.avg.and_then(|c| c.value), Some(1e308));
-    assert_eq!(tail.sum.and_then(|c| c.value), None);
-    assert!(tail.sum.is_some(), "印の付いた欄は空欄でも残る");
-    assert_eq!(tail.max.and_then(|c| c.value), Some(1e308));
-    assert_eq!(tail.min.and_then(|c| c.value), Some(1e308));
+    }
+}
+
+fn tail_of_values(values: &[f64]) -> ReportTail {
+    let cells: Vec<ReportCell> = values
+        .iter()
+        .map(|&value| ReportCell {
+            value: Some(value),
+            state: CellState::Ok,
+            valid_ms: 3_600_000,
+        })
+        .collect();
+    tail_of(&tail_item(), &cells)
+}
+
+#[test]
+fn a_tail_sum_that_truly_overflows_is_out_of_range_but_the_average_is_not() {
+    let tail = tail_of_values(&[f64::MAX, f64::MAX]);
+    let sum = tail.sum.unwrap();
+    assert_eq!(sum.value, None);
+    assert!(sum.out_of_range, "表せない和は範囲外（値なしと区別）");
+    let avg = tail.avg.unwrap();
+    assert_eq!(avg.value, Some(f64::MAX));
+    assert!(!avg.out_of_range);
+    assert_eq!(tail.max.and_then(|c| c.value), Some(f64::MAX));
+    assert_eq!(tail.min.and_then(|c| c.value), Some(f64::MAX));
+}
+
+#[test]
+fn a_tail_sum_does_not_overflow_in_the_middle() {
+    let tail = tail_of_values(&[1e308, 1e308, -1e308]);
+    let sum = tail.sum.unwrap();
+    assert!(!sum.out_of_range);
+    let value = sum.value.unwrap();
+    assert!((value - 1e308).abs() <= 1e308 * 1e-12, "{value}");
+}
+
+#[test]
+fn a_tail_average_of_max_values_stays_max() {
+    let tail = tail_of_values(&[f64::MAX, f64::MAX, f64::MAX]);
+    assert_eq!(tail.avg.unwrap().value, Some(f64::MAX));
+    assert!(tail.sum.unwrap().out_of_range);
+}
+
+#[test]
+fn an_empty_tail_is_null_not_out_of_range() {
+    let tail = tail_of_values(&[]);
+    let sum = tail.sum.unwrap();
+    assert_eq!(sum.value, None);
+    assert!(!sum.out_of_range);
+}
+
+#[test]
+fn a_normal_tail_sum_keeps_plain_addition() {
+    let tail = tail_of_values(&[0.1, 0.2]);
+    assert_eq!(tail.sum.unwrap().value, Some(0.1 + 0.2));
 }

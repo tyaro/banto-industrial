@@ -122,6 +122,7 @@ use chronogazer_core::engine::{
 };
 use chronogazer_core::instance_lock::ChronoGazerHost;
 // #532: 記録計の側のタグごとのしきい値。検証・保存は REST と同じ `TagThresholdService`。
+use chronogazer_core::reports::compute::{parse_report_date, DailyReportTable};
 use chronogazer_core::reports::{
     audit_detail as report_audit_detail, Report, ReportDuplicatePayload, ReportPayload,
     ReportService, ReportSummary, AUDIT_RESOURCE as REPORTS_RESOURCE,
@@ -3312,6 +3313,28 @@ async fn reports_delete_body(state: &AppState, id: i64) -> Result<(), BantoError
     Ok(())
 }
 
+/// `viewer`+: 日報の帳票 `id` の `date`（ローカルの日付 `YYYY-MM-DD`）の表。
+/// `GET /api/reports/{id}/daily` と同じメソッドを通る双子（2 段目つき・長い読み出しの絞り、
+/// #1232 段 2c-1）。
+#[tauri::command]
+async fn reports_daily(
+    state: State<'_, AppState>,
+    id: i64,
+    date: String,
+) -> Result<DailyReportTable, BantoError> {
+    reports_daily_body(&state, id, date).await
+}
+
+async fn reports_daily_body(
+    state: &AppState,
+    id: i64,
+    date: String,
+) -> Result<DailyReportTable, BantoError> {
+    require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
+    let date = parse_report_date(&date)?;
+    state.services.collect.report_daily(id, date).await
+}
+
 /// `editor`+: 帳票の定義の写し（名前を変えて複製）。
 #[tauri::command]
 async fn reports_duplicate(
@@ -5325,6 +5348,7 @@ pub fn run() {
             reports_update,
             reports_delete,
             reports_duplicate,
+            reports_daily,
             config_exclusions_list,
             collect_status,
             collect_start,

@@ -8,6 +8,7 @@
 //! | PUT    | `/api/reports/{id}`           | `ReportPayload`          | `Report`（editor 以上。全項目置換。版の食い違いは `409`） |
 //! | DELETE | `/api/reports/{id}`           | -                        | 204（editor 以上） |
 //! | POST   | `/api/reports/{id}/duplicate` | `ReportDuplicatePayload` | `Report`（editor 以上。名前を変えて複製） |
+//! | GET    | `/api/reports/{id}/daily?date=YYYY-MM-DD` | - | `DailyReportTable`（viewer 以上。段 2c-1、日報の計算） |
 //!
 //! 作法は `rest::tag_integration` と同じ（読み取りはルーター全体の
 //! [`require_session_or_api_key`]、書き込みは [`ReportOps`] で editor 以上 / `config`。
@@ -16,18 +17,21 @@
 //! 同じサービス・同じ検証を通る。版の食い違いは `409 Conflict`（本文は `kind: "validation"`、
 //! `field_errors` の `expectedRevision`）。MCP には出さない（設計書 §10 の 13）。
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use banto_core::BantoError;
 use banto_server::{ApiError, AuthState};
+use serde::Deserialize;
 use serde_json::json;
 
 use super::{require_session_or_api_key, Actor, RevisionConflictRejection};
 use crate::audit::AuditLogService;
+use crate::collect::CollectorService;
 use crate::ops::{require_configure, Via};
+use crate::reports::compute::{parse_report_date, DailyReportTable};
 use crate::reports::{
     audit_detail, Report, ReportDuplicatePayload, ReportPayload, ReportService, ReportSummary,
     AUDIT_RESOURCE,
@@ -38,6 +42,8 @@ use crate::reports::{
 pub(crate) struct ReportOps {
     pub(crate) reports: ReportService,
     pub(crate) audit: AuditLogService,
+    /// 日報の計算（2 段目つきの読み出しと長い読み出しの絞りを持つ）。
+    pub(crate) collect: CollectorService,
 }
 
 impl ReportOps {
@@ -318,17 +324,61 @@ pub(super) async fn duplicate(
     Ok(Json(copy))
 }
 
+/// `GET /api/reports/{id}/daily` のクエリ。
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub(super) struct DailyQuery {
+    /// 対象の日（ローカルの日付、`YYYY-MM-DD`）。必須。省略は形の誤りと同じ `date` の 422
+    /// （抽出器の 400 でなく、ハンドラで同じ検証を通すため `Option` で受ける）。
+    #[param(required = true, nullable = false)]
+    date: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/reports/{id}/daily",
+    tag = "reports",
+    operation_id = "reports_daily",
+    summary = "日報の計算",
+    description = "日報の帳票 `id` の `date`（ローカルの日付）の表を、2 段目の 1 時間の集計から計算して返す（締めた日は 2 段目、当日は生の値から）。読み取り（`read` キーで足りる）。1 時間ごとの行・項目ごとの末尾の行・注記を返し、記録の無い行・一部欠けた行は印を付ける。2 段目の元が読めないときは 422。",
+    params(("id" = i64, Path, description = "日報の帳票の id"), DailyQuery),
+    responses(
+        (status = 200, description = "日報の表", body = DailyReportTable),
+        (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
+        (status = 403, description = "ロールが足りない"),
+        (status = 404, description = "指定の id が無い"),
+        (status = 422, description = "日報の帳票でない・日付の誤り・UTC からのずれが正時でない日・2 段目の元が読めない（`field_errors` に理由）"),
+        (status = 500, description = "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"),
+    ),
+    security(("api_key" = [])),
+)]
+pub(super) async fn daily(
+    State(state): State<ReportOps>,
+    Path(id): Path<i64>,
+    Query(query): Query<DailyQuery>,
+) -> Result<Json<DailyReportTable>, ApiError> {
+    let date = parse_report_date(query.date.as_deref().unwrap_or(""))?;
+    Ok(Json(state.collect.report_daily(id, date).await?))
+}
+
 /// `/api/reports/*` のルーター（モジュール doc の表）。
 pub(super) fn reports_router(
     reports: ReportService,
+    collect: CollectorService,
     audit: AuditLogService,
     auth: AuthState,
 ) -> Router {
-    let state = ReportOps { reports, audit };
+    let state = ReportOps {
+        reports,
+        audit,
+        collect,
+    };
     Router::new()
         .route("/api/reports", get(list).post(create))
         .route("/api/reports/{id}", get(get_one).put(update).delete(delete))
         .route("/api/reports/{id}/duplicate", post(duplicate))
+        .route("/api/reports/{id}/daily", get(daily))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             auth,

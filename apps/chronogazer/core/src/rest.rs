@@ -1934,7 +1934,7 @@ fn api_key_routes(
     collect_drivers: Arc<banto_driver_api::DriverRegistry>,
 ) -> Router {
     Router::new()
-        .merge(collect_router(collect, audit.clone(), auth.clone()))
+        .merge(collect_router(collect.clone(), audit.clone(), auth.clone()))
         .merge(display_groups::display_groups_router(
             display_groups.clone(),
             audit.clone(),
@@ -1956,6 +1956,7 @@ fn api_key_routes(
         // #1232 段 1a: 帳票の定義も同じ pool。
         .merge(reports::reports_router(
             ReportService::new(display_groups.pool().clone()),
+            collect.clone(),
             audit.clone(),
             auth.clone(),
         ))

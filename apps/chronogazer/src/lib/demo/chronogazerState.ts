@@ -23,7 +23,14 @@ import {
 } from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholds, TagThresholdsInput } from '#lib/banto/tagThresholdsAdmin.js';
 import type { TagIntegration, TagIntegrationInput } from '#lib/banto/tagIntegrationAdmin.js';
-import type { Report, ReportInput, ReportItem, ReportSummary } from '#lib/banto/reportsAdmin.js';
+import type {
+	ComputedItem,
+	DailyReportTable,
+	Report,
+	ReportInput,
+	ReportItem,
+	ReportSummary
+} from '#lib/banto/reportsAdmin.js';
 import { demoDrivers } from './chronogazerDrivers';
 import { seedConnections, seedDisplayGroups, seedGroups, seedTags } from './chronogazerSeed';
 
@@ -442,6 +449,81 @@ export class ChronoGazerRegistry {
 			itemCount: r.pages.reduce((n, p) => n + p.items.length, 0),
 			updatedAt: r.updatedAt
 		}));
+	}
+
+	/**
+	 * 日報の表の模擬（#1232 段 2c-1）。本物は 2 段目の 1 時間の集計から計算する。模擬は日付が正しい
+	 * （`YYYY-MM-DD`）ことと日報であることだけ確かめ、JST の 24 行に、タグと時刻だけで決まる値を返す。
+	 */
+	dailyReport(id: number, date: string): DailyReportTable {
+		const report = this.report(id);
+		const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+		const startUtc = match ? Date.UTC(+match[1], +match[2] - 1, +match[3]) : Number.NaN;
+		const valid =
+			match !== null &&
+			!Number.isNaN(startUtc) &&
+			new Date(startUtc).toISOString().slice(0, 10) === date;
+		if (!valid) {
+			throw new DemoValidationError([
+				{ field: 'date', message: '日付は YYYY-MM-DD で指定してください' }
+			]);
+		}
+		if (report.kind !== 'daily') {
+			throw new DemoValidationError([{ field: 'reportId', message: '日報の帳票ではありません' }]);
+		}
+		const offsetMs = 9 * 3_600_000;
+		const fromMs = startUtc - offsetMs;
+		const HOUR = 3_600_000;
+		const rows = Array.from({ length: 24 }, (_, h) => ({
+			startMs: fromMs + h * HOUR,
+			endMs: fromMs + (h + 1) * HOUR,
+			localHour: h
+		}));
+		const pages = report.pages.map((page) => ({
+			heading: page.heading,
+			items: page.items.map((item): ComputedItem => {
+				const tag = this.tag(item.tagId);
+				const cells = rows.map((_, h) => ({
+					value: 20 + (item.tagId % 7) + Math.sin(h / 4) * 3,
+					state: 'ok' as const,
+					validMs: HOUR
+				}));
+				const values = cells.map((c) => c.value);
+				const stat = (on: boolean, value: number) =>
+					on ? { value, outOfRange: false, incomplete: false } : null;
+				return {
+					tagId: item.tagId,
+					heading: item.heading ?? tag?.name ?? `タグ ${item.tagId}`,
+					aggregation: item.aggregation,
+					unit: item.unit ?? tag?.unit ?? null,
+					decimals: item.decimals ?? tag?.decimals ?? 1,
+					cells,
+					tail: {
+						max: stat(item.tailMax, Math.max(...values)),
+						min: stat(item.tailMin, Math.min(...values)),
+						avg: stat(item.tailAvg, values.reduce((a, b) => a + b, 0) / values.length),
+						sum: stat(
+							item.tailSum,
+							values.reduce((a, b) => a + b, 0)
+						)
+					}
+				};
+			})
+		}));
+		return {
+			reportId: report.id,
+			name: report.name,
+			title: report.title ?? report.name,
+			stampLabels: report.stampLabels,
+			revision: report.revision,
+			date,
+			fromMs,
+			toMs: fromMs + 24 * HOUR,
+			utcOffsetMs: offsetMs,
+			rows,
+			pages,
+			notes: []
+		};
 	}
 
 	report(id: number): Report {
