@@ -6,10 +6,16 @@
 //!
 //! ```text
 //! banto-alarm-server [run] [--data-dir <path>] [--config <path>]
+//! banto-alarm-server create-admin --username <名前> [--display-name <表示名>]
+//!                    [--data-dir <path>] [--config <path>]  < password.txt
 //! ```
 //!
 //! - 引数なし / `run`: コンソールで動かす（Ctrl-C で止まる）。画面は無い（設計 U4、
 //!   2026-12-09 オーナー決定）。Windows サービスの登録（`install` 等）は P7 で足す。
+//! - `create-admin`: 最初の管理者を作る（P4a、`banto_alarm_server_core::first_admin`。Hub・
+//!   ChronoGazer と同じ形）。パスワードは標準入力の 1 行目（パイプ・ファイル）。端末からの
+//!   非表示の入力はまだ持たないので、標準入力が端末なら断る（見える入力で打たせない）。
+//!   警報サーバーを止めてから実行する（データのフォルダの排他で確かめる）。
 //! - 設定の読み方は `banto_alarm_server_core::config` のモジュール doc。
 //!
 //! 終了コード: 0 = 正常に止まった、1 = 起動・実行の失敗、2 = 引数の誤り。
@@ -18,13 +24,20 @@
 //! サービスでは SCM の呼ぶ `service_main` の中で別にランタイムを作るため）。
 
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use banto_alarm_server_core::config::CliArgs;
+use banto_alarm_server_core::first_admin::{self, NewAdmin};
 use banto_alarm_server_core::{run, Config};
 
 fn main() {
-    let args = match parse_args(std::env::args_os().skip(1)) {
+    let mut raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw.first().and_then(|arg| arg.to_str()) == Some("create-admin") {
+        raw.remove(0);
+        std::process::exit(create_admin(raw));
+    }
+    let args = match parse_args(raw) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("banto-alarm-server: {message}");
@@ -58,8 +71,147 @@ fn main() {
     }
 }
 
+/// `create-admin` の引数（パスワードは引数に入れない。プロセスの一覧と履歴に残るため）。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CreateAdminArgs {
+    username: String,
+    display_name: Option<String>,
+    cli: CliArgs,
+}
+
+fn parse_create_admin_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<CreateAdminArgs, String> {
+    let mut parsed = CreateAdminArgs::default();
+    let mut username = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some(name @ ("--username" | "--display-name")) => {
+                let value = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or_else(|| format!("{name} の後に値を書きます"))?;
+                let slot = if name == "--username" {
+                    &mut username
+                } else {
+                    &mut parsed.display_name
+                };
+                if slot.replace(value).is_some() {
+                    return Err(format!("{name} が 2 度あります"));
+                }
+            }
+            Some("--data-dir") => {
+                let value = args.next().ok_or("--data-dir の後にフォルダを書きます")?;
+                set_once(&mut parsed.cli.data_dir, value, "--data-dir")?;
+            }
+            Some("--config") => {
+                let value = args.next().ok_or("--config の後にファイルを書きます")?;
+                set_once(&mut parsed.cli.config, value, "--config")?;
+            }
+            _ => return Err(format!("不明な引数です: '{}'", arg.to_string_lossy())),
+        }
+    }
+    parsed.username = username.ok_or("--username が必要です")?;
+    Ok(parsed)
+}
+
+/// 標準入力の 1 行目（末尾の改行 `\n`・`\r\n` だけを落とす。空白は残す）。
+fn read_password_line(input: &mut impl std::io::BufRead) -> Result<String, String> {
+    let mut line = String::new();
+    let read = input
+        .read_line(&mut line)
+        .map_err(|err| format!("パスワードを読めませんでした: {err}"))?;
+    if read == 0 {
+        return Err("標準入力にパスワードがありません".to_string());
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+/// `create-admin`。待ち受けずに終わる。終了コードを返す。
+fn create_admin(args: Vec<OsString>) -> i32 {
+    let parsed = match parse_create_admin_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            print_usage();
+            return 2;
+        }
+    };
+    let config = match Config::load(&parsed.cli) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("banto-alarm-server: {err}");
+            return 1;
+        }
+    };
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!(
+            "banto-alarm-server: パスワードは標準入力から渡します（例: < password.txt）。\
+             端末からの入力は表示されてしまうので受けません。DB には触れていません"
+        );
+        return 1;
+    }
+    let password = match read_password_line(&mut stdin.lock()) {
+        Ok(password) => password,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}。DB には触れていません");
+            return 1;
+        }
+    };
+    let display_name = parsed
+        .display_name
+        .clone()
+        .unwrap_or_else(|| parsed.username.clone());
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("banto-alarm-server: tokio のランタイムを作れません: {err}");
+            return 1;
+        }
+    };
+    let created = runtime.block_on(first_admin::run_create_admin(
+        &config.data_dir,
+        NewAdmin {
+            username: &parsed.username,
+            password: &password,
+            display_name: &display_name,
+        },
+    ));
+    match created {
+        Ok(user) => {
+            println!(
+                "banto-alarm-server: 管理者のアカウント {} を作り、ログイン必須にしました（データのフォルダ: {}）。\
+                 警報の権限（alarm.read など）はユーザー管理で付けます",
+                user.username,
+                config.data_dir.display()
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!(
+                "banto-alarm-server: 管理者のアカウントを作れませんでした: {}\n\
+                 banto-alarm-server: アカウント・ログイン必須・監査ログは変更していません\
+                 （新しい DB の場合、migration は適用済みです）",
+                first_admin::failure_reason(&err)
+            );
+            1
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!("使い方: banto-alarm-server [run] [--data-dir <path>] [--config <path>]");
+    eprintln!(
+        "        banto-alarm-server create-admin --username <名前> [--display-name <表示名>] [--data-dir <path>] [--config <path>] < password.txt"
+    );
     eprintln!("  （引数なし）/ run    コンソールで起動（Ctrl-C で停止）");
     eprintln!("  --data-dir <path>   データのフォルダ（設定ファイルの data_dir より優先）");
     eprintln!(
@@ -111,6 +263,26 @@ mod tests {
         let args = parse(&["run", "--data-dir", "d", "--config", "c.toml"]).unwrap();
         assert_eq!(args.data_dir, Some(PathBuf::from("d")));
         assert_eq!(args.config, Some(PathBuf::from("c.toml")));
+    }
+
+    #[test]
+    fn the_create_admin_arguments_are_read() {
+        let parse = |args: &[&str]| parse_create_admin_args(args.iter().map(OsString::from));
+        let args = parse(&["--username", "owner", "--data-dir", "d"]).unwrap();
+        assert_eq!(args.username, "owner");
+        assert_eq!(args.display_name, None);
+        assert_eq!(args.cli.data_dir, Some(PathBuf::from("d")));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--username"]).is_err());
+        assert!(parse(&["--username", "a", "--username", "b"]).is_err());
+        assert!(parse(&["--username", "a", "--password", "x"]).is_err());
+    }
+
+    #[test]
+    fn the_password_is_the_first_line_without_its_newline() {
+        let mut input = std::io::Cursor::new(" pass word \r\nnext\n");
+        assert_eq!(read_password_line(&mut input).unwrap(), " pass word ");
+        assert!(read_password_line(&mut std::io::Cursor::new("")).is_err());
     }
 
     #[test]

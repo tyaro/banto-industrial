@@ -820,9 +820,12 @@ name = "banto-alarm-server-core"
 version = "0.3.0-alpha.7"
 dependencies = [
  "axum 0.8.9",
+ "banto-admin-services",
  "banto-alarm",
+ "banto-api-keys",
  "banto-broker",
  "banto-collect",
+ "banto-core",
  "banto-hub-core",
  "banto-instance-lock",
  "banto-server",

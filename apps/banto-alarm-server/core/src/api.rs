@@ -1,6 +1,18 @@
-//! HTTP の口。今は `GET /api/v1/status` だけ（認証は P4。それまで待ち受けはループバック
-//! だけ。crate doc「認証が入るまで外に出さない」）。`engine` は判定の task が変えるたびに
-//! 今の値を返す（P3a）。
+//! HTTP の口。
+//!
+//! | 口 | 認証 | 中身 |
+//! | --- | --- | --- |
+//! | `GET /api/v1/status` | なし | 死活の確認の最小限: `{"version": "…", "engine": {"state": "running"}}`（[`PublicStatus`]） |
+//! | `GET /api/v1/status/detail` | `alarm.read`（セッションか API キー） | 下の [`Status`] の全部 |
+//! | `/api/auth/*`・`/api/users*`・`/api/permissions`・`/api/audit-log*`・`/api/api-keys*` | banto の流儀（[`crate::auth::admin_router`]） | ログイン・利用者・権限・監査・API キー |
+//!
+//! 認証なしで返すのは、版と `engine.state` だけ（P4a）。SCADA がログインの前に「警報
+//! サーバーが動いているか・判定しているか」を出せるように残し、`hub_id`・つないでいる Hub・
+//! 評価不能の理由と数・`store_error`・履歴の id・session は `alarm.read` の詳細に移した
+//! （Hub の `/api/v1/status` は全部が認証つき。警報サーバーは死活の分だけ開けた）。
+//!
+//! 詳細（`GET /api/v1/status/detail`）の本文。`engine` は判定の task が変えるたびに今の値を
+//! 返す（P3a）。
 //!
 //! ```json
 //! {
@@ -38,6 +50,8 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
+
+use crate::auth::{self, AlarmPermission, Auth};
 
 use banto_alarm::{EngineUnavailable, Unavailable};
 use tokio::sync::watch;
@@ -165,14 +179,48 @@ pub struct AppState {
     pub hub: watch::Receiver<Option<HubLinkStatus>>,
 }
 
-/// ルーター。
-pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/api/v1/status", get(status))
-        .with_state(state)
+/// 認証なしの `GET /api/v1/status` の本文（モジュール doc）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PublicStatus {
+    pub version: &'static str,
+    pub engine: PublicEngine,
 }
 
-async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
+/// [`PublicStatus`] の `engine`（状態だけ。理由・数は詳細）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PublicEngine {
+    pub state: EngineState,
+}
+
+/// ルーター。警報の口（`alarm.read` などが要る物）は [`auth::protect`] で包んで足す
+/// （P4b・P4c も同じ）。
+pub fn router(state: Arc<AppState>, auth: &Auth) -> Router {
+    let public = Router::new()
+        .route("/api/v1/status", get(public_status))
+        .with_state(state.clone());
+    let read = auth::protect(
+        Router::new()
+            .route("/api/v1/status/detail", get(status_detail))
+            .with_state(state),
+        AlarmPermission::Read,
+        auth,
+    );
+    Router::new()
+        .merge(public)
+        .merge(read)
+        .merge(auth::admin_router(auth))
+}
+
+async fn public_status(State(state): State<Arc<AppState>>) -> Json<PublicStatus> {
+    Json(PublicStatus {
+        version: state.status.version,
+        engine: PublicEngine {
+            state: state.engine.borrow().state,
+        },
+    })
+}
+
+async fn status_detail(State(state): State<Arc<AppState>>) -> Json<Status> {
     let mut status = state.status.clone();
     status.engine = state.engine.borrow().clone();
     status.hub = state.hub.borrow().clone();

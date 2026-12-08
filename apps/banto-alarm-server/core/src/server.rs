@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use banto_alarm::{EngineUnavailable, Input};
 
 use crate::api::{self, AppState, EngineStatus, HubLinkStatus, Status};
+use crate::auth::Auth;
 use crate::config::{Config, ConfigError};
 use crate::definitions::{self, DefinitionsError};
 use crate::hub::{self, HubLink, HubLinkError, RunningBridge};
@@ -41,6 +42,8 @@ pub enum StartError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Definitions(#[from] DefinitionsError),
+    #[error("認証の DB を使えません: {0}")]
+    Auth(banto_core::BantoError),
     #[error(
         "警報の定義（{}）がありますが hub_id が設定されていません（定義は hub_id に結びます）",
         definitions::DEFINITIONS_FILE_NAME
@@ -180,6 +183,14 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
             return Err(err.into());
         }
     };
+    // banto の認証（P4a）。組み込みの `admin` の行の検査を通らない DB は起動を止める。
+    let auth = match Auth::open(&pool).await {
+        Ok(auth) => auth,
+        Err(err) => {
+            pool.close().await;
+            return Err(StartError::Auth(err));
+        }
+    };
 
     // 判定の Engine（定義があるときだけ）: 定義を与え、最後の状態から戻す。
     let clock = Clock::new();
@@ -248,18 +259,25 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         hub: None,
     };
     let (hub_status_tx, hub_status) = watch::channel::<Option<HubLinkStatus>>(None);
-    let app = api::router(Arc::new(AppState {
-        status: status.clone(),
-        engine: engine_status.clone(),
-        hub: hub_status.clone(),
-    }));
+    let app = api::router(
+        Arc::new(AppState {
+            status: status.clone(),
+            engine: engine_status.clone(),
+            hub: hub_status.clone(),
+        }),
+        &auth,
+    );
     let (stop, stopped) = oneshot::channel::<()>();
     let serve = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
+        // 相手のアドレスはログインの締め出し（banto の `RateLimitPolicy`）の鍵に使う。
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
     });
 
     // Hub の購読（定義と `[hub]` があるとき、または差し替えたとき）。

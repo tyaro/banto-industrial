@@ -1,0 +1,574 @@
+//! 認証と権限（P4a、設計 §6「P4a で決めたこと」・U1 の決定 a）。
+//!
+//! 警報サーバーは banto の認証（利用者の表・ログインのセッション・権限・監査）を自分で持つ。
+//! 組み方は Hub・ChronoGazer と同じ banto の部品（`banto-server` の `auth_routes`・
+//! `users_router`・`audit_log_router`、`banto-admin-services` の `UsersService`・
+//! `AuditLogService`）で、DB は警報サーバーの SQLite（`migrations-sqlite/` の `0002`〜`0015`
+//! は上流の写し。[`crate::store`] の doc）。
+//!
+//! ## 権限（banto#697 の利用者ごとの権限）
+//!
+//! | 権限 | 中身 | API キー |
+//! | --- | --- | --- |
+//! | [`PERM_READ`] `alarm.read` | 一覧・履歴・status の詳細を読む（P4b・P4c の読む口） | スコープ `alarm.read` で可 |
+//! | [`PERM_ACK`] `alarm.ack` | ACK（P4c） | **不可**（A8） |
+//! | [`PERM_DEFINE`] `alarm.define` | 定義の適用（P5。今は定義だけ） | 不可（P5 で決める） |
+//!
+//! 権限はロールとは別の軸で、ロールからは出ない（banto#697: 管理者も既定では持たない）。
+//! 管理者がユーザー管理（`PUT /api/users/{id}` の `permissions`）で 1 人ずつ付ける。
+//! ロールは banto の管理の口（ユーザー・監査・API キーは admin）にだけ使う（Hub と同じ）。
+//!
+//! ## 口の守り方
+//!
+//! 警報の口（`/api/v1/*` の status の詳細・P4b・P4c の口）は [`protect`] で包む。外から内へ:
+//!
+//! 1. [`api_key_gate`]: `Authorization: Bearer al_…` は API キーとして照合し、通れば
+//!    [`Actor::ApiKey`] を載せる（通らなければ 401・500 で止め、セッションには落とさない）。
+//!    ほかのアプリのキーの形（`bh_…`・`cg_…`）は 401。
+//! 2. セッション: キーでなければ banto の `require_auth`（無い・無効なトークンは 401）。
+//! 3. CSRF（`X-Banto-Client`）: セッションの要求だけに求める（キーはブラウザが勝手に付けない）。
+//!    認証の内側に置き、認証の無い要求は印の有無に関わらず 401 にする。
+//! 4. [`Actor::Session`] を載せる（`require_auth` が確かめたアカウント・権限・監査の主体）。
+//! 5. 口ごとの権限（[`require_alarm_permission`]）: 足りなければ `denied` を監査に残して 403。
+//!
+//! ## ACK の押した人（A8）
+//!
+//! ACK の口（P4c）は [`AckOperator`] を引数に取る。押した人は **banto の `require_auth` が
+//! 確かめたログインのセッション**のアカウント（`users.id`・利用者名）だけから作り、要求の
+//! 本文・ヘッダーの利用者名は使わない。API キーの要求は ACK できない（403）。SCADA は
+//! 端末の接続（API キーか読むだけのセッション）とは別に、押す人ごとに警報サーバーへ
+//! ログインし、そのトークンで ACK を送る。
+
+use std::sync::Arc;
+
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use banto_admin_services::audit::{AuditEntry, AuditLogService};
+use banto_admin_services::permissions::{PermissionCatalog, PermissionKey};
+use banto_admin_services::settings::SettingsService;
+use banto_admin_services::users::UsersService;
+use banto_core::{BantoError, ErrorBody};
+use banto_server::routes::{
+    audit_log_router, audit_logout_middleware, bearer_token, extra_auth_router, record_denied_as,
+    user_auth_state, users_router, AuditActor, LogoutAuditState,
+};
+use banto_server::{
+    auth_routes, require_auth, require_banto_client_header, AuthState, AuthenticatedSession,
+    GrantRegistry, SessionPermissions,
+};
+use banto_storage::Db;
+use serde_json::json;
+use sqlx::SqlitePool;
+
+use crate::api_keys::{self, ApiKeysService, KeyScopes, KEY_PREFIX};
+
+/// 一覧・履歴・status の詳細を読む。
+pub const PERM_READ: &str = "alarm.read";
+/// ACK（確認）。押した人のログインのセッションだけで受ける（A8）。
+pub const PERM_ACK: &str = "alarm.ack";
+/// 定義の適用（P5。P4a では定義だけ）。
+pub const PERM_DEFINE: &str = "alarm.define";
+
+/// 拒否の監査の `resource`。
+const ALARM_RESOURCE: &str = "alarms";
+/// 失効・期限切れのキーの拒否の監査の `resource`（Hub・ChronoGazer と同じ）。
+const API_KEYS_RESOURCE: &str = "api_keys";
+/// API キーの主体の監査の `actor_role`・`actor_kind`（ChronoGazer と同じ綴り）。
+const API_KEY_ACTOR_ROLE: &str = "api_key";
+const API_KEY_ACTOR_KIND: &str = "apikey";
+const ORIGIN_REST: &str = "rest";
+
+/// 警報サーバーが登録する権限（モジュール doc の表）。登録の順が管理画面の並び。
+pub fn permission_catalog() -> PermissionCatalog {
+    PermissionCatalog::empty()
+        .register(
+            PERM_READ,
+            "permissions.alarmRead.label",
+            "permissions.alarmRead.description",
+        )
+        .and_then(|catalog| {
+            catalog.register(
+                PERM_ACK,
+                "permissions.alarmAck.label",
+                "permissions.alarmAck.description",
+            )
+        })
+        .and_then(|catalog| {
+            catalog.register(
+                PERM_DEFINE,
+                "permissions.alarmDefine.label",
+                "permissions.alarmDefine.description",
+            )
+        })
+        .expect("警報サーバーの権限の名前は正しい形で、重ならない")
+}
+
+/// 口が求める権限（[`require_alarm_permission`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlarmPermission {
+    Read,
+    Ack,
+    Define,
+}
+
+impl AlarmPermission {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Read => PERM_READ,
+            Self::Ack => PERM_ACK,
+            Self::Define => PERM_DEFINE,
+        }
+    }
+
+    fn parsed(self) -> PermissionKey {
+        PermissionKey::parse(self.key()).expect("権限の名前は正しい形")
+    }
+}
+
+/// 認証の部品一式（起動のときに DB の pool から作る）。`Clone` は安い。
+#[derive(Clone)]
+pub struct Auth {
+    pub users: UsersService,
+    pub audit: AuditLogService,
+    pub settings: SettingsService,
+    pub state: AuthState,
+    pub api_keys: ApiKeysService,
+}
+
+impl Auth {
+    /// migration を当て終えた pool から組み、banto の起動の検査（組み込みの `admin` の行が
+    /// ちょうど 1 つ）を通す。満たさない DB は起動を止める（直さない。Hub と同じ）。
+    pub async fn open(pool: &SqlitePool) -> Result<Self, BantoError> {
+        let auth = Self::new(pool);
+        auth.users.check_startup().await?;
+        Ok(auth)
+    }
+
+    fn new(pool: &SqlitePool) -> Self {
+        let db = Db::Sqlite(pool.clone());
+        let users = UsersService::new(db.clone()).with_permission_catalog(permission_catalog());
+        let audit = AuditLogService::new(db.clone());
+        let settings = SettingsService::new(db);
+        let state = user_auth_state(users.clone(), audit.clone());
+        Self {
+            users,
+            audit,
+            settings,
+            state,
+            api_keys: ApiKeysService::new(pool.clone()),
+        }
+    }
+}
+
+/// banto の管理の口: ログイン・ログアウト（監査つき）・`/api/auth/status`・パスワードの変更・
+/// ユーザー管理（権限の付け外しを含む、admin）・監査ログ（admin）・API キー（admin）。
+/// どれも CSRF（`X-Banto-Client`）を求める（banto の流儀）。API キーでは通らない
+/// （`require_auth` がキーをセッションとして照合して 401）。
+pub fn admin_router(auth: &Auth) -> Router {
+    let audited_auth_routes =
+        auth_routes(auth.state.clone()).layer(middleware::from_fn_with_state(
+            LogoutAuditState {
+                auth: auth.state.clone(),
+                audit: auth.audit.clone(),
+            },
+            audit_logout_middleware,
+        ));
+    Router::new()
+        .merge(audited_auth_routes)
+        .merge(extra_auth_router(
+            auth.users.clone(),
+            auth.state.clone(),
+            auth.audit.clone(),
+            // 閲覧公開・この PC からの接続の grant は持たない（ログインだけ）。
+            Arc::new(GrantRegistry::new()),
+            None,
+        ))
+        .merge(users_router(
+            auth.users.clone(),
+            auth.audit.clone(),
+            auth.state.clone(),
+        ))
+        .merge(audit_log_router(
+            auth.audit.clone(),
+            auth.settings.clone(),
+            auth.state.clone(),
+        ))
+        .merge(api_keys::api_keys_router(
+            auth.api_keys.clone(),
+            auth.audit.clone(),
+            auth.state.clone(),
+        ))
+        .layer(middleware::from_fn(require_banto_client_header))
+}
+
+/// 警報の口の要求の主体（モジュール doc「口の守り方」）。
+#[derive(Clone)]
+pub enum Actor {
+    /// ログインのセッション（banto の `require_auth` が確かめた物）。
+    Session {
+        /// `users.id`（認証の時点のアカウント）。
+        account_id: Option<i64>,
+        /// 利用者名（`Identity.id`）。
+        username: String,
+        /// この要求の時点で持っている権限（登録した物だけ）。
+        permissions: SessionPermissions,
+        /// 監査の主体の写し（`require_auth` が認可の時点で載せた物）。
+        audit: AuditActor,
+    },
+    /// API キー。`label` は監査に載せる `名前（prefix）`。
+    ApiKey {
+        id: i64,
+        label: String,
+        scopes: KeyScopes,
+    },
+}
+
+impl std::fmt::Debug for Actor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session {
+                account_id,
+                username,
+                ..
+            } => f
+                .debug_struct("Session")
+                .field("account_id", account_id)
+                .field("username", username)
+                .finish_non_exhaustive(),
+            Self::ApiKey { id, label, scopes } => f
+                .debug_struct("ApiKey")
+                .field("id", id)
+                .field("label", label)
+                .field("scopes", scopes)
+                .finish(),
+        }
+    }
+}
+
+impl Actor {
+    /// `permission` を持つか。API キーは読むだけ（ACK・定義の適用はキーでは受けない）。
+    pub fn allows(&self, permission: AlarmPermission) -> bool {
+        match self {
+            Self::Session { permissions, .. } => permissions.has(&permission.parsed()),
+            Self::ApiKey { scopes, .. } => permission == AlarmPermission::Read && scopes.can_read(),
+        }
+    }
+
+    /// 監査の主体。
+    pub fn audit_actor(&self) -> AuditActor {
+        match self {
+            Self::Session { audit, .. } => audit.clone(),
+            Self::ApiKey { label, .. } => AuditActor {
+                username: label.clone(),
+                id: None,
+                role: API_KEY_ACTOR_ROLE.to_string(),
+                kind: API_KEY_ACTOR_KIND.to_string(),
+            },
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Actor {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Actor>()
+            .cloned()
+            .ok_or_else(banto_api_keys::unauthorized_response)
+    }
+}
+
+/// ACK を押した人（A8、モジュール doc「ACK の押した人」）。P4c の ACK の口が引数に取る。
+/// `alarm.ack` を持つログインのセッションからだけ作れる。API キー・権限の無いセッションは
+/// 403（口に [`AlarmPermission::Ack`] の [`require_alarm_permission`] を掛ければ、拒否の
+/// 監査はそこで残る）。
+#[derive(Debug, Clone)]
+pub struct AckOperator {
+    /// 押した人のアカウント（`users.id`）。
+    pub account_id: i64,
+    /// 押した人の利用者名（セッションの物。要求の中の名前ではない）。
+    pub username: String,
+    /// 監査の主体。
+    pub audit: AuditActor,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<Actor>() {
+            Some(
+                actor @ Actor::Session {
+                    account_id: Some(account_id),
+                    username,
+                    audit,
+                    ..
+                },
+            ) if actor.allows(AlarmPermission::Ack) => Ok(Self {
+                account_id: *account_id,
+                username: username.clone(),
+                audit: audit.clone(),
+            }),
+            Some(_) => Err(forbidden_response()),
+            None => Err(banto_api_keys::unauthorized_response()),
+        }
+    }
+}
+
+fn forbidden_response() -> Response {
+    (StatusCode::FORBIDDEN, Json(ErrorBody::Forbidden)).into_response()
+}
+
+/// `Bearer` の値の道。
+#[derive(Debug, PartialEq, Eq)]
+enum BearerKind {
+    /// `al_…`: この app のキー。
+    OwnKey,
+    /// ほかのアプリのキーの形（小文字の接頭辞と `_`）。
+    ForeignKey,
+    /// それ以外（セッションのトークン。banto のトークンは `_` を含まない）。
+    Other,
+}
+
+fn classify_bearer(token: &str) -> BearerKind {
+    if token
+        .strip_prefix(KEY_PREFIX)
+        .is_some_and(|rest| rest.starts_with('_'))
+    {
+        return BearerKind::OwnKey;
+    }
+    match token.split_once('_') {
+        Some((head, _))
+            if !head.is_empty()
+                && head.len() <= 8
+                && head.bytes().all(|b| b.is_ascii_lowercase()) =>
+        {
+            BearerKind::ForeignKey
+        }
+        _ => BearerKind::Other,
+    }
+}
+
+/// 外側の層: `al_…` を照合して [`Actor::ApiKey`] を載せる（モジュール doc の 1）。
+async fn api_key_gate(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
+    // 主体を載せるのはこの層と [`attach_session_actor`] だけ。
+    req.extensions_mut().remove::<Actor>();
+    let Some(token) = bearer_token(req.headers()).map(str::to_owned) else {
+        return next.run(req).await;
+    };
+    match classify_bearer(&token) {
+        BearerKind::Other => next.run(req).await,
+        BearerKind::ForeignKey => banto_api_keys::unauthorized_response(),
+        BearerKind::OwnKey => {
+            let method = req.method().as_str().to_string();
+            let path = req.uri().path().to_string();
+            match verify_key(&auth, &token, &method, &path).await {
+                Ok(actor) => {
+                    req.extensions_mut().insert(actor);
+                    next.run(req).await
+                }
+                Err(response) => response,
+            }
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn verify_key(auth: &Auth, token: &str, method: &str, path: &str) -> Result<Actor, Response> {
+    let now_ms = api_keys::now_ms();
+    match banto_api_keys::api_key_verdict(auth.api_keys.check(token, now_ms).await) {
+        Ok(ctx) => {
+            if let Err(err) = auth
+                .api_keys
+                .touch_last_used(ctx.id, now_ms, ctx.last_used_at_ms)
+                .await
+            {
+                eprintln!("banto-alarm-server: API キーの最終使用の更新に失敗しました: {err}");
+            }
+            Ok(Actor::ApiKey {
+                id: ctx.id,
+                label: ctx.actor_label(),
+                scopes: KeyScopes::from_strings(&ctx.scopes),
+            })
+        }
+        Err((rejection, denied)) => {
+            if let Some(denied) = denied {
+                auth.audit
+                    .record(AuditEntry {
+                        actor_username: None,
+                        actor_role: None,
+                        actor_id: None,
+                        actor_kind: None,
+                        action: "denied",
+                        resource: API_KEYS_RESOURCE,
+                        entity_id: Some(&denied.id.to_string()),
+                        detail: Some(json!({
+                            "reason": denied.reason,
+                            "name": denied.name,
+                            "method": method,
+                            "path": path,
+                        })),
+                        origin: ORIGIN_REST,
+                        result: "denied",
+                    })
+                    .await;
+            }
+            if let banto_api_keys::ApiKeyRejection::Unavailable(err) = &rejection {
+                eprintln!("banto-alarm-server: API キーを照合できませんでした: {err}");
+            }
+            Err(banto_api_keys::api_key_rejection_response(rejection))
+        }
+    }
+}
+
+fn request_is_api_key(req: &Request) -> bool {
+    matches!(req.extensions().get::<Actor>(), Some(Actor::ApiKey { .. }))
+}
+
+/// CSRF の確認。キーで通った要求には求めない（モジュール doc の 3）。
+async fn require_csrf_unless_api_key(req: Request, next: Next) -> Response {
+    if request_is_api_key(&req) {
+        return next.run(req).await;
+    }
+    require_banto_client_header(req, next).await
+}
+
+/// キーで通った要求はそのまま、それ以外は banto の `require_auth`（モジュール doc の 2）。
+async fn require_session_or_api_key(
+    State(auth): State<AuthState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if request_is_api_key(&req) {
+        return next.run(req).await;
+    }
+    require_auth(State(auth), req, next).await
+}
+
+/// `require_auth` が確かめたセッションを [`Actor::Session`] にする（モジュール doc の 4）。
+/// どちらの主体も無いのは層の組み方の誤りなので 401（開く側に倒さない）。
+async fn attach_session_actor(mut req: Request, next: Next) -> Response {
+    if request_is_api_key(&req) {
+        return next.run(req).await;
+    }
+    let session = req.extensions().get::<AuthenticatedSession>().cloned();
+    let permissions = req.extensions().get::<SessionPermissions>().cloned();
+    let audit = req.extensions().get::<AuditActor>().cloned();
+    let (Some(session), Some(permissions), Some(audit)) = (session, permissions, audit) else {
+        return banto_api_keys::unauthorized_response();
+    };
+    req.extensions_mut().insert(Actor::Session {
+        account_id: session.stamp.map(|stamp| stamp.account_id),
+        username: session.identity.id.clone(),
+        permissions,
+        audit,
+    });
+    next.run(req).await
+}
+
+/// [`require_alarm_permission`] の state。
+#[derive(Clone)]
+pub struct AlarmGuard {
+    pub permission: AlarmPermission,
+    pub audit: AuditLogService,
+}
+
+/// 口ごとの権限（モジュール doc の 5）。[`protect`] の内側に `route_layer` で掛ける。
+/// 足りなければ `denied`（`detail` は `{method, path, permission}`）を残して 403。
+pub async fn require_alarm_permission(
+    State(guard): State<AlarmGuard>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(actor) = req.extensions().get::<Actor>().cloned() else {
+        return banto_api_keys::unauthorized_response();
+    };
+    if actor.allows(guard.permission) {
+        return next.run(req).await;
+    }
+    let detail = json!({
+        "method": req.method().as_str(),
+        "path": req.uri().path(),
+        "permission": guard.permission.key(),
+    });
+    record_denied_as(
+        &guard.audit,
+        &actor.audit_actor(),
+        ORIGIN_REST,
+        ALARM_RESOURCE,
+        Some(detail),
+    )
+    .await;
+    forbidden_response()
+}
+
+/// 警報の口のルーター `routes` に、`permission` の検査と認証の層を掛ける（モジュール doc
+/// 「口の守り方」）。P4b・P4c の口はこれで包んで [`crate::api::router`] に足す。
+pub fn protect(routes: Router, permission: AlarmPermission, auth: &Auth) -> Router {
+    routes
+        .route_layer(middleware::from_fn_with_state(
+            AlarmGuard {
+                permission,
+                audit: auth.audit.clone(),
+            },
+            require_alarm_permission,
+        ))
+        .layer(middleware::from_fn(attach_session_actor))
+        .layer(middleware::from_fn(require_csrf_unless_api_key))
+        .layer(middleware::from_fn_with_state(
+            auth.state.clone(),
+            require_session_or_api_key,
+        ))
+        .layer(middleware::from_fn_with_state(auth.clone(), api_key_gate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_registers_the_three_permissions() {
+        let catalog = permission_catalog();
+        let keys: Vec<_> = catalog
+            .entries()
+            .iter()
+            .map(|entry| entry.key.as_str().to_string())
+            .collect();
+        assert_eq!(keys, ["alarm.read", "alarm.ack", "alarm.define"]);
+    }
+
+    #[test]
+    fn bearer_values_are_classified() {
+        assert_eq!(classify_bearer("al_abcdefgh_secret"), BearerKind::OwnKey);
+        assert_eq!(
+            classify_bearer("bh_abcdefgh_secret"),
+            BearerKind::ForeignKey
+        );
+        assert_eq!(
+            classify_bearer("cg_abcdefgh_secret"),
+            BearerKind::ForeignKey
+        );
+        assert_eq!(
+            classify_bearer("0b4c6e7a-1f2d-4c3b-9a8e-123456789abc"),
+            BearerKind::Other
+        );
+    }
+
+    #[test]
+    fn an_api_key_reads_but_never_acks_or_defines() {
+        let key = Actor::ApiKey {
+            id: 1,
+            label: "scada（abc）".into(),
+            scopes: KeyScopes::from_strings(&["alarm.read".into()]),
+        };
+        assert!(key.allows(AlarmPermission::Read));
+        assert!(!key.allows(AlarmPermission::Ack));
+        assert!(!key.allows(AlarmPermission::Define));
+    }
+}
