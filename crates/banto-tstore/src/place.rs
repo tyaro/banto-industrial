@@ -18,6 +18,9 @@
 //! - **保持期間の削除**は握ったハンドル基準の [`ManagedDir::remove`]（開いた後のハンドルで
 //!   reparse point・フォルダでないことを確かめ直してから消す）。本体に加えて、PERSIST_WAL の
 //!   ため閉じた後も残る `-wal`・`-shm` と、在れば `-journal` も消す（[`prune_managed_files_with`]）。
+//!   消す代わりに移す形（[`PruneAction::Evacuate`]、#1306 ⑤b）は、握った子のフォルダへ
+//!   [`ManagedDir::move_no_replace`]（開いた後のハンドルで確かめ、宛先は握ったハンドル基準、
+//!   置き換えない）で移す。順と失敗の扱いは [`DataPlace::prune_files_checked_as`]。
 //!
 //! # 開き方の違い
 //!
@@ -87,6 +90,48 @@ use crate::files::{
     list_data_files, parse_data_file_info, plan_prune_candidates, DataFileInfo, PruneReport,
 };
 use crate::schema;
+
+/// 保持期間を過ぎて判定が真になった日付のファイルの片付け方（[`DataPlace::prune_files_checked_as`]、
+/// #1306 ⑤b）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PruneAction {
+    /// 付随ごと消す（今までどおり）。
+    Delete,
+    /// 消す代わりに、置き場の子のフォルダ `dir`（名前 1 要素。無ければ作る。Managed は親の記述子を
+    /// 継承）へ**同じ名前のまま・置き換えずに**移す（同じドライブの中の改名。Managed は握った
+    /// ハンドル基準の [`ManagedDir::move_no_replace`]）。`-wal` は一緒に移し、`-shm`・`-journal` は
+    /// 消す。宛先に同じ名前があれば移さずにログ（標準エラー出力）へ出して `kept` に入れ、元は
+    /// 残す（ほかの候補は続ける）。退避の中の掃除は呼ぶ側が持つ。
+    Evacuate { dir: String },
+}
+
+/// 退避のフォルダ（[`PruneAction::Evacuate`]）。
+enum EvacuationDir {
+    Path(PathBuf),
+    Managed(ManagedDir),
+}
+
+impl EvacuationDir {
+    fn path(&self) -> &Path {
+        match self {
+            EvacuationDir::Path(path) => path,
+            EvacuationDir::Managed(dir) => dir.final_path(),
+        }
+    }
+
+    fn exists(&self, name: &str) -> std::io::Result<bool> {
+        match self {
+            EvacuationDir::Path(path) => match std::fs::symlink_metadata(path.join(name)) {
+                Ok(_) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            },
+            EvacuationDir::Managed(dir) => dir
+                .exists(name)
+                .map_err(|err| std::io::Error::other(err.to_string())),
+        }
+    }
+}
 
 /// 書き手の置き場（モジュールの doc）。`TsWriter::open`（`&Path`）は [`DataPlace::Path`]。
 #[derive(Clone, Debug)]
@@ -207,6 +252,34 @@ impl DataPlace {
         retention_days: u32,
         today: LocalDate,
         pinned: &[LocalDate],
+        may_delete: F,
+    ) -> Result<PruneReport, TstoreError>
+    where
+        F: FnMut(DataFileInfo) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        self.prune_files_checked_as(
+            retention_days,
+            today,
+            pinned,
+            &PruneAction::Delete,
+            may_delete,
+        )
+        .await
+    }
+
+    /// [`Self::prune_files_checked`] の、真になった候補を `action` で片付ける版（#1306 ⑤b）。
+    /// [`PruneAction::Delete`] は同じ。[`PruneAction::Evacuate`] は消す代わりに子のフォルダへ
+    /// 置き換えずに移す（[`PruneAction`] の doc）。`report.deleted` は置き場から無くなった
+    /// （消した・移した）元。退避に同じ名前があるものは移さずに `kept` に入れて続ける。移す途中の
+    /// 失敗（読み手が開いている・I/O）はその時点で `Err` を返し、元の本体は置き場に残る（それまでに
+    /// 片付けた日付はそのまま。削除と同じ）。
+    pub async fn prune_files_checked_as<F, Fut>(
+        &self,
+        retention_days: u32,
+        today: LocalDate,
+        pinned: &[LocalDate],
+        action: &PruneAction,
         mut may_delete: F,
     ) -> Result<PruneReport, TstoreError>
     where
@@ -214,6 +287,7 @@ impl DataPlace {
         Fut: std::future::Future<Output = bool>,
     {
         let mut report = PruneReport::default();
+        let mut evacuation: Option<EvacuationDir> = None;
         for file in self.list_data_files()? {
             if !crate::files::is_past_retention(&file, retention_days, today, pinned)
                 || !may_delete(file.clone()).await
@@ -227,10 +301,147 @@ impl DataPlace {
                 .and_then(|name| name.to_str())
                 .expect("一覧から選んだ名前は UTF-8")
                 .to_string();
-            self.remove_data_file(&name, &file.path)?;
+            match action {
+                PruneAction::Delete => self.remove_data_file(&name, &file.path)?,
+                PruneAction::Evacuate { dir } => {
+                    if evacuation.is_none() {
+                        evacuation = Some(self.ensure_evacuation_dir(dir)?);
+                    }
+                    let dest = evacuation.as_ref().expect("上で作った");
+                    if !self.evacuate_data_file(&name, dest)? {
+                        report.kept.push(file.path);
+                        continue;
+                    }
+                }
+            }
             report.deleted.push(file.path);
         }
         Ok(report)
+    }
+
+    /// 退避のフォルダ（置き場の子）を、無ければ作って開く。
+    fn ensure_evacuation_dir(&self, name: &str) -> Result<EvacuationDir, TstoreError> {
+        let invalid = || {
+            TstoreError::Storage(format!(
+                "退避のフォルダの名前が 1 要素の普通の名前ではありません: {name}"
+            ))
+        };
+        if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+            return Err(invalid());
+        }
+        match self {
+            DataPlace::Path(dir) => {
+                let path = dir.join(name);
+                std::fs::create_dir_all(&path)?;
+                Ok(EvacuationDir::Path(path))
+            }
+            DataPlace::Managed { dir, .. } => {
+                let child = dir.ensure_child_dir(name, None).map_err(|error| {
+                    TstoreError::Storage(format!(
+                        "退避のフォルダを開けません（{}）: {error}",
+                        dir.final_path().join(name).display()
+                    ))
+                })?;
+                Ok(EvacuationDir::Managed(child))
+            }
+        }
+    }
+
+    /// 日付のファイル 1 つを退避のフォルダへ置き換えずに移す（[`PruneAction::Evacuate`]）。
+    ///
+    /// 順: 宛先に本体・`-wal` の名前が無いことを確かめる → `-wal` を移す（在れば。行が残って
+    /// いても本体と一緒に戻せる）→ `-shm`・`-journal` を消す（`-shm` は作り直せる索引、
+    /// `-journal` は WAL では使わない。削除と同じ）→ **本体を最後に**移す。本体は列挙の手がかり
+    /// なので、途中で失敗すれば本体は置き場に残り（移した `-wal` は本体の隣へ戻す）、次の巡回で
+    /// （宛先を確かめ直して）やり直す。宛先に同じ名前があれば何も変えずにログへ出して `Ok(false)`。移したら `Ok(true)`。
+    fn evacuate_data_file(&self, name: &str, dest: &EvacuationDir) -> Result<bool, TstoreError> {
+        let wal = format!("{name}{WAL_SUFFIX}");
+        let failed = |what: &str, error: &dyn std::fmt::Display| {
+            TstoreError::Storage(format!(
+                "保持期間の退避に失敗しました（{} → {}）: {error}",
+                self.path().join(what).display(),
+                dest.path().join(what).display(),
+            ))
+        };
+        for target in [name, wal.as_str()] {
+            if dest
+                .exists(target)
+                .map_err(|error| failed(target, &error))?
+            {
+                eprintln!(
+                    "banto: 保持期間を過ぎた時系列データファイルを退避へ移せません。退避のフォルダに同じ名前 {} があるので、上書きせずに元を残します（{}）",
+                    dest.path().join(target).display(),
+                    self.path().join(name).display(),
+                );
+                return Ok(false);
+            }
+        }
+        match (self, dest) {
+            (DataPlace::Path(dir), EvacuationDir::Path(to)) => {
+                let rename = |target: &str| -> Result<bool, TstoreError> {
+                    let from = dir.join(target);
+                    match std::fs::symlink_metadata(&from) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                        Err(err) => return Err(failed(target, &err)),
+                    }
+                    std::fs::rename(&from, to.join(target)).map_err(|err| failed(target, &err))?;
+                    Ok(true)
+                };
+                let wal_moved = rename(&wal)?;
+                // 本体を移せなければ、移した `-wal` を本体の隣へ戻す（取り残さない）。
+                let undo_wal = || {
+                    if wal_moved {
+                        if let Err(err) = std::fs::rename(to.join(&wal), dir.join(&wal)) {
+                            eprintln!("banto: 退避へ移した {wal} を戻せません: {err}");
+                        }
+                    }
+                };
+                let rest = (|| {
+                    for suffix in [SHM_SUFFIX, JOURNAL_SUFFIX] {
+                        match std::fs::remove_file(dir.join(format!("{name}{suffix}"))) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(failed(&format!("{name}{suffix}"), &err)),
+                        }
+                    }
+                    if !rename(name)? {
+                        return Err(failed(name, &"保持期間の退避の対象が消えました"));
+                    }
+                    Ok(true)
+                })();
+                if rest.is_err() {
+                    undo_wal();
+                }
+                rest
+            }
+            (DataPlace::Managed { dir, .. }, EvacuationDir::Managed(to)) => {
+                let wal_moved = dir
+                    .move_no_replace(&wal, to, &wal)
+                    .map_err(|err| failed(&wal, &err))?;
+                let rest = (|| {
+                    for suffix in [SHM_SUFFIX, JOURNAL_SUFFIX] {
+                        let target = format!("{name}{suffix}");
+                        dir.remove(&target).map_err(|err| failed(&target, &err))?;
+                    }
+                    if !dir
+                        .move_no_replace(name, to, name)
+                        .map_err(|err| failed(name, &err))?
+                    {
+                        return Err(failed(name, &"保持期間の退避の対象が消えました"));
+                    }
+                    Ok(true)
+                })();
+                // 本体を移せなければ、移した `-wal` を本体の隣へ戻す（取り残さない）。
+                if rest.is_err() && wal_moved {
+                    if let Err(err) = to.move_no_replace(&wal, dir, &wal) {
+                        eprintln!("banto: 退避へ移した {wal} を戻せません: {err}");
+                    }
+                }
+                rest
+            }
+            _ => unreachable!("退避のフォルダは同じ置き場から作る"),
+        }
     }
 
     /// 日付のファイル 1 つを付随ごと消す（[`Self::prune_files_checked`]）。

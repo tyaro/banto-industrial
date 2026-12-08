@@ -832,6 +832,37 @@ impl ManagedDir {
         }
     }
 
+    /// [`ManagedDir::rename_no_replace`] の、宛先を**別の握ったフォルダ** `dest` にした形（#1306 ⑤b。
+    /// tstore の保持の削除が、消す代わりに日付ファイルを同じ木の中の退避のフォルダへ移す）。
+    /// 確かめ（`from` を開いた後のハンドルで reparse point・フォルダ・リンク数 1 でない・印の席を
+    /// 断る）・置き換えない（`to` が `dest` に既にあれば何も変えずに [`SafeRootError::Io`] の
+    /// AlreadyExists）・`from` が無ければ `Ok(false)` は同じ。Guarded は付け替えを開いたハンドルで、
+    /// 宛先は握った `dest` のハンドル基準に行う（パスを解決し直さない）。同じボリュームの中でしか
+    /// 付け替えられない（別のボリュームなら OS の失敗がそのまま `Err`）。
+    ///
+    /// `self` と `dest` の守りの形（Guarded・Plain）が違えば断る。Plain は `to` の有無だけ見て
+    /// `std::fs::rename`（確かめと付け替えの間の競合は残る）。
+    pub fn move_no_replace(&self, from: &str, dest: &ManagedDir, to: &str) -> Result<bool> {
+        for name in [from, to] {
+            if !guard::is_plain_child_name(name)
+                || name.eq_ignore_ascii_case(crate::mode::MARKER_NAME)
+            {
+                return Err(invalid_name());
+            }
+        }
+        match (&self.inner, &dest.inner) {
+            #[cfg(windows)]
+            (Inner::Guarded(pinned), Inner::Guarded(dest_pinned)) => {
+                win::move_no_replace(pinned, &self.display, from, dest_pinned, to)
+            }
+            (Inner::Plain, Inner::Plain) => {
+                plain::move_no_replace(&self.final_path, from, &dest.final_path, to)
+            }
+            #[cfg(windows)]
+            _ => Err(invalid_name()),
+        }
+    }
+
     /// [`ManagedDir::rename_no_replace`] に、握ったフォルダの記述子の確かめ直し
     /// （[`ManagedDir::recheck`]。[`ManagedDir::pin_file_checked`] と同じ失敗の返し方）を足したもの。
     pub fn rename_no_replace_checked(

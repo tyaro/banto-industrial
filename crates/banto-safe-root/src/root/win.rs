@@ -283,6 +283,18 @@ pub(super) fn rename_no_replace(
     from: &str,
     to: &str,
 ) -> Result<bool> {
+    move_no_replace(dir, display, from, dir, to)
+}
+
+/// [`ManagedDir::move_no_replace`] の Guarded（[`rename_no_replace`] の宛先を `dest` のハンドル
+/// 基準にしたもの。同じフォルダなら `dest` は `dir`）。
+pub(super) fn move_no_replace(
+    dir: &PinnedDir,
+    display: &Path,
+    from: &str,
+    dest: &PinnedDir,
+    to: &str,
+) -> Result<bool> {
     let Some(handle) = child_relative(dir, from, ChildHow::OpenForDelete)? else {
         return Ok(false);
     };
@@ -295,15 +307,17 @@ pub(super) fn rename_no_replace(
             return Err(super::invalid_name());
         }
     }
-    if let Some(dest) = child_relative(dir, to, ChildHow::OpenAttributes)? {
-        if crate::acl::imp::file_id_of(dest.raw())? == crate::acl::imp::file_id_of(handle.raw())? {
+    if let Some(existing) = child_relative(dest, to, ChildHow::OpenAttributes)? {
+        if crate::acl::imp::file_id_of(existing.raw())?
+            == crate::acl::imp::file_id_of(handle.raw())?
+        {
             return Err(SafeRootError::io(
                 IoOp::RenameFile,
                 &std::io::Error::from(std::io::ErrorKind::AlreadyExists),
             ));
         }
     }
-    handle_io::rename_no_replace(handle.raw(), dir.raw_handle(), to)?;
+    handle_io::rename_no_replace(handle.raw(), dest.raw_handle(), to)?;
     drop(handle);
     Ok(true)
 }

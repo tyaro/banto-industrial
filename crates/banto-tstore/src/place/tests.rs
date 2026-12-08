@@ -465,6 +465,167 @@ async fn a_checked_prune_asks_for_each_aged_out_file_and_deletes_only_the_approv
     }
 }
 
+/// 退避（#1306 ⑤b）: 真になった候補は消さずに退避のフォルダへ同じ名前で移り（`-wal` も一緒、
+/// `-shm` は消す）、偽のもの・今日は残る。退避に同じ名前があれば移さずに `Err` で元が残る。
+/// Path・Plain・Guarded のどれでも同じ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evacuating_prune_moves_approved_files_and_never_replaces() {
+    let temp = tempfile::tempdir().unwrap();
+    let path_data = temp.path().join("path-data");
+    std::fs::create_dir_all(&path_data).unwrap();
+    let mut cases: Vec<(String, DataPlace, std::path::PathBuf, Option<Held>)> = vec![(
+        "Path".to_string(),
+        DataPlace::Path(path_data.clone()),
+        path_data,
+        None,
+    )];
+    for mode in modes() {
+        let held = held(mode);
+        cases.push((
+            format!("{mode:?}"),
+            held.place(),
+            held.data_path.clone(),
+            Some(held),
+        ));
+    }
+    let action = PruneAction::Evacuate {
+        dir: "evacuated".to_string(),
+    };
+    for (label, place, data_path, _held) in cases {
+        let clock = clock_at(DAY1_START_MS);
+        let writer = open(place.clone(), clock.clone()).await;
+        for day in 0..3 {
+            writer
+                .append("g1", DAY1_START_MS + day * DAY_MS, &[Some(1.0)])
+                .await
+                .unwrap();
+            clock.advance_ms(DAY_MS);
+        }
+        writer.flush().await.unwrap();
+        let day = |n: i64| {
+            crate::schema::data_file_name(
+                LocalDate::from_epoch_ms(DAY1_START_MS + n * DAY_MS, OFFSET_MS),
+                1,
+            )
+        };
+        let (day1, day2, day3) = (day(0), day(1), day(2));
+        for name in [&day1, &day2] {
+            for suffix in ["-wal", "-shm"] {
+                let path = data_path.join(format!("{name}{suffix}"));
+                if !path.exists() {
+                    std::fs::write(&path, b"").unwrap();
+                }
+            }
+        }
+        let body1 = std::fs::read(data_path.join(&day1)).unwrap();
+        let today = LocalDate::from_epoch_ms(DAY1_START_MS + 2 * DAY_MS, OFFSET_MS);
+        let report = writer
+            .prune_files_checked_as(0, today, &action, |info| {
+                let approve = info.path.file_name().unwrap().to_string_lossy() == day1;
+                async move { approve }
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.deleted, vec![data_path.join(&day1)], "{label}");
+        let names = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let evacuated = data_path.join("evacuated");
+        let here = names(&data_path);
+        assert!(
+            !here.iter().any(|n| n.starts_with(&day1)),
+            "{label}: {here:?}"
+        );
+        assert!(here.contains(&day2) && here.contains(&day3), "{label}");
+        assert_eq!(
+            names(&evacuated),
+            vec![day1.clone(), format!("{day1}-wal")],
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(evacuated.join(&day1)).unwrap(),
+            body1,
+            "{label}"
+        );
+
+        // 退避に同じ名前があれば移さない（元・退避のどちらも変わらない）。残りの候補は続ける。
+        std::fs::write(evacuated.join(&day2), b"older").unwrap();
+        let report = writer
+            .prune_files_checked_as(0, today, &action, |_| async { true })
+            .await
+            .unwrap();
+        assert!(report.deleted.is_empty(), "{label}: {report:?}");
+        assert!(report.kept.contains(&data_path.join(&day2)), "{label}");
+        assert!(names(&data_path).contains(&day2), "{label}");
+        assert_eq!(
+            std::fs::read(evacuated.join(&day2)).unwrap(),
+            b"older",
+            "{label}"
+        );
+        writer.close().await.unwrap();
+    }
+}
+
+/// 退避（#1306 ⑤b）: 本体を移せなければ（他者が削除なしの共有で開いている）`Err` で、先に移した
+/// `-wal` は本体の隣へ戻る。閉じた後の次の巡回で両方移る。Path と Guarded。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evacuation_that_cannot_move_the_body_puts_the_wal_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let path_data = temp.path().join("path-data");
+    std::fs::create_dir_all(&path_data).unwrap();
+    let guarded = held(Mode::Guarded);
+    let cases = [
+        (DataPlace::Path(path_data.clone()), path_data),
+        (guarded.place(), guarded.data_path.clone()),
+    ];
+    let action = PruneAction::Evacuate {
+        dir: "evacuated".to_string(),
+    };
+    for (place, data_path) in cases {
+        let day1 = day1_name();
+        let writer = open(place.clone(), clock_at(DAY1_START_MS)).await;
+        writer.close().await.unwrap();
+        std::fs::write(data_path.join(format!("{day1}-wal")), b"").unwrap();
+        let today = LocalDate::from_epoch_ms(DAY1_START_MS + DAY_MS, OFFSET_MS);
+        let blocker = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+                .open(data_path.join(&day1))
+                .unwrap()
+        };
+        let err = place
+            .prune_files_checked_as(0, today, &[], &action, |_| async { true })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TstoreError::Storage(_)), "{err:?}");
+        assert!(data_path.join(&day1).exists());
+        assert!(data_path.join(format!("{day1}-wal")).exists());
+        assert!(!data_path
+            .join("evacuated")
+            .join(format!("{day1}-wal"))
+            .exists());
+        drop(blocker);
+        let report = place
+            .prune_files_checked_as(0, today, &[], &action, |_| async { true })
+            .await
+            .unwrap();
+        assert_eq!(report.deleted, vec![data_path.join(&day1)]);
+        assert!(data_path.join("evacuated").join(&day1).exists());
+        assert!(data_path
+            .join("evacuated")
+            .join(format!("{day1}-wal"))
+            .exists());
+    }
+}
+
 /// 付随が消せなければ本体を残して `Err`（次の削除でやり直せる）。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

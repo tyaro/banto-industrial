@@ -548,6 +548,43 @@ fn plain_rename_no_replace_moves_but_never_replaces() {
     }
 }
 
+/// `move_no_replace` の Plain（#1306 ⑤b）: 子のフォルダへ移る・宛先があれば失敗して両方
+/// 変わらない・元が無ければ `Ok(false)`・名前でないものは断る。
+#[test]
+fn plain_move_no_replace_moves_into_another_dir_but_never_replaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = open_root(&plain_spec(dir.path().join("root"))).unwrap();
+    let d = root.as_dir();
+    let e = d.ensure_child_dir("evacuated", None).unwrap();
+    std::fs::write(d.final_path().join("a"), b"AAA").unwrap();
+    assert!(d.move_no_replace("a", &e, "a").unwrap());
+    assert!(!d.final_path().join("a").exists());
+    assert_eq!(std::fs::read(e.final_path().join("a")).unwrap(), b"AAA");
+
+    std::fs::write(d.final_path().join("a"), b"NEW").unwrap();
+    let err = d.move_no_replace("a", &e, "a").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SafeRootError::Io {
+                kind: std::io::ErrorKind::AlreadyExists,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(d.final_path().join("a")).unwrap(), b"NEW");
+    assert_eq!(std::fs::read(e.final_path().join("a")).unwrap(), b"AAA");
+    assert!(!d.move_no_replace("absent", &e, "x").unwrap());
+    for (from, to) in [
+        (crate::mode::MARKER_NAME, "x"),
+        ("a", ".BANTO-SAFE-ROOT"),
+        ("a", ".."),
+    ] {
+        assert!(d.move_no_replace(from, &e, to).is_err(), "{from} {to}");
+    }
+}
+
 /// 子のフォルダの口と `exists` の Plain（#1306 段 3 ①b-2）: 無ければ `None`・作る・開き直す・
 /// ファイルが塞いでいれば断る・名前でないものは断る。
 #[test]

@@ -1691,6 +1691,45 @@ fn rename_no_replace_moves_a_plain_file() {
     assert_eq!(std::fs::read(d.final_path().join("a.bak")).unwrap(), b"AAA");
 }
 
+/// `move_no_replace`（#1306 ⑤b）: 握った子のフォルダへ移り、中身が同じ。宛先にあれば失敗して
+/// 両方変わらない。ハードリンクの元は断る。
+#[test]
+fn move_no_replace_moves_into_a_child_dir_but_never_replaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let (outside, _victim) = outside_with_victim();
+    let root = open_root(&guarded(dir.path().join("root"))).unwrap();
+    let d = root.as_dir();
+    let e = d.ensure_child_dir("evacuated", None).unwrap();
+    let p = |n: &str| d.final_path().join(n);
+    std::fs::write(p("a"), b"AAA").unwrap();
+    assert!(d.move_no_replace("a", &e, "a").unwrap());
+    assert!(!p("a").exists());
+    assert_eq!(std::fs::read(e.final_path().join("a")).unwrap(), b"AAA");
+
+    std::fs::write(p("a"), b"NEW").unwrap();
+    let err = d.move_no_replace("a", &e, "a").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SafeRootError::Io {
+                kind: std::io::ErrorKind::AlreadyExists,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(p("a")).unwrap(), b"NEW");
+    assert_eq!(std::fs::read(e.final_path().join("a")).unwrap(), b"AAA");
+    assert!(!d.move_no_replace("absent", &e, "x").unwrap());
+
+    let linked = outside.path().join("linked");
+    std::fs::write(&linked, b"OUT").unwrap();
+    std::fs::hard_link(&linked, p("hl")).unwrap();
+    assert!(d.move_no_replace("hl", &e, "hl").is_err());
+    assert!(p("hl").exists());
+    assert!(!e.final_path().join("hl").exists());
+}
+
 /// 宛先に普通のファイルがあれば失敗し（AlreadyExists）、両方の中身が変わらない。宛先がジャンクション
 /// でも失敗し、ジャンクションも外も変わらない。
 #[test]
