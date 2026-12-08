@@ -1,7 +1,7 @@
 # ChronoGazer の帳票（日報・月報・年報）の設計
 
 作成日: 2026-12-08
-状態: **設計中（2026-12-08 のオーナー決定を記録）**。**段 1a（定義の保存・検証・REST・Tauri）実装済み〔2026-12-08〕**。画面（段 1b）以降は未着手。§9 の段取りの順に小さな PR で進める。
+状態: **設計中（2026-12-08 のオーナー決定を記録）**。**段 1a（定義の保存・検証・REST・Tauri）実装済み〔2026-12-08〕**。**段 1b（一覧と編集の画面）実装済み〔2026-12-08〕**。計算（段 2）以降は未着手。§9 の段取りの順に小さな PR で進める。
 関連: [#1232](https://github.com/tyaro/banto-industrial/issues/1232)（帳票の要件。仕様書のサンプルとの差）、[#1306](https://github.com/tyaro/banto-industrial/issues/1306)（ヒストリアンの 2 段目。[historian-archive-design.md](historian-archive-design.md)）、[#1207](https://github.com/tyaro/banto-industrial/issues/1207)（R3 の期間 CSV・日報）、[#392](https://github.com/tyaro/banto-industrial/issues/392)（収集エンジンを UI から独立させる）、[#725](https://github.com/tyaro/banto-industrial/issues/725)（警報・出来事の置き場）、[記録計要件](recorder-requirements.md) §3.5・§3.7
 
 ## 1. 目的と範囲
