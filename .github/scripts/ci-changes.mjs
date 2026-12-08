@@ -76,6 +76,7 @@ export const AREAS = [
 	'frontend_chronogazer',
 	'wasm',
 	'hub_sink',
+	'alarm_server',
 	'e2e_hub',
 	'e2e_chronogazer',
 	'demo_pages'
@@ -124,6 +125,8 @@ export const RULES = [
 
 	// --- アプリ単位（banto-hub-sink を banto-hub より先に書く）
 	{ re: /^apps\/banto-hub-sink\//, areas: ['hub_sink'], why: 'banto-hub-sink' },
+	// 警報サーバー（#1439。画面の無い常駐で、Rust だけ。E2E・フロントのジョブは無い）。
+	{ re: /^apps\/banto-alarm-server\//, areas: ['alarm_server'], why: 'banto-alarm-server' },
 	// 画面だけの変更（SvelteKit のソース・フロントの設定）は Rust 系のジョブを走らせない
 	// （2026-11-22 オーナー決定）。走るのは frontend-<app> と e2e-<app> だけ。
 	// **Rust が読むものは外さない**: `static/`（chronogazer の src-tauri が include_str!）・
@@ -250,7 +253,8 @@ export const DEMO_PATHS = [
 export const RUST_PACKAGES = {
 	hub: ['banto-hub-core', 'banto-hub-host', 'banto-hub-shell', 'banto-hub-sink', 'banto-tagclient'],
 	chronogazer: ['chronogazer-core', 'chronogazer', 'chronogazer-elev'],
-	hub_sink: ['banto-hub-sink']
+	hub_sink: ['banto-hub-sink'],
+	alarm_server: ['banto-alarm-server-core', 'banto-alarm-server-host']
 };
 
 /**
@@ -482,7 +486,7 @@ export function derive(a, crateAffected = [], opts = {}) {
 	const full = a.full;
 	const rustWorkspace = full || a.rust_all;
 	const packages = new Set(crateAffected);
-	for (const key of ['hub', 'chronogazer', 'hub_sink']) {
+	for (const key of ['hub', 'chronogazer', 'hub_sink', 'alarm_server']) {
 		if (a[key]) for (const p of RUST_PACKAGES[key]) packages.add(p);
 	}
 	const hits = (/** @type {keyof typeof JOB_PACKAGES} */ job) =>

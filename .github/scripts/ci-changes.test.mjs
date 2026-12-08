@@ -663,6 +663,16 @@ const TABLE = [
 		['apps/banto-hub-sink/src/main.rs'],
 		{ ...NONE, run_rust: true, rust_args: '-p banto-hub-sink', run_rust_db_source: true }
 	],
+	// #1439: 警報サーバーは Rust だけ（フロント・E2E・DB のジョブは走らせない）。
+	[
+		'banto-alarm-server だけ',
+		['apps/banto-alarm-server/core/src/lib.rs'],
+		{
+			...NONE,
+			run_rust: true,
+			rust_args: '-p banto-alarm-server-core -p banto-alarm-server-host'
+		}
+	],
 	// R2a-3c: 突き合わせのテスト（§10.4、R2a の完了条件）は PostgreSQL のジョブで走る。
 	[
 		'banto-hub-sink の統合テストだけ',

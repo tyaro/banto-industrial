@@ -1,0 +1,260 @@
+//! 設定ファイル `banto-alarm-server.toml` とコマンドラインの指定。
+//!
+//! ## 書式（すべての項目・既定値つき）
+//!
+//! ```toml
+//! # 待ち受けのアドレス。既定 127.0.0.1:8725（ChronoGazer 8721・Hub 8722・Hub の TLS 8723 と
+//! # 衝突しない）。認証（P4）が入るまではループバックだけを受け、それ以外は起動のときに断る。
+//! listen = "127.0.0.1:8725"
+//! # データのフォルダ（SQLite と二重起動の診断ファイルを置く）。コマンドラインの
+//! # `--data-dir` が優先。どちらにも無ければ起動しない。
+//! data_dir = 'D:\BantoAlarmServer\data'
+//! # 判定するタグの Hub の id（設計 §5・§6）。未設定なら status の `hub_id` は null。
+//! hub_id = "…"
+//! ```
+//!
+//! 未知のキーは断る（`deny_unknown_fields`。綴りの間違いを黙って既定値にしない。
+//! banto-hub-sink の設定と同じ流儀）。
+//!
+//! ## ファイルの探し方
+//!
+//! - `--config <path>` があればそのファイル（無ければ起動しない）。
+//! - 無ければ `--data-dir` のフォルダの `banto-alarm-server.toml`（あれば読む。無ければ
+//!   既定値）。
+//!
+//! 置き場の保護（SYSTEM・Administrators だけが書ける置き場。Hub の sink の #630）は、
+//! Windows サービスにする P7 で足す。今の置き場には秘密（API キー等）を置かない。
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// 待ち受けの既定のポート（ChronoGazer 8721・Hub 8722・Hub の TLS 8723 と衝突しない）。
+pub const DEFAULT_PORT: u16 = 8725;
+/// 待ち受けの既定のアドレス。
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8725";
+/// データのフォルダに置く設定ファイルの名前（`--config` が無いときに探す）。
+pub const CONFIG_FILE_NAME: &str = "banto-alarm-server.toml";
+
+/// 起動に使う設定（ファイルとコマンドラインを合わせ、確かめた後のもの）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// 待ち受けのアドレス（ループバックだけ。[`Config::validate`]）。
+    pub listen: SocketAddr,
+    /// データのフォルダ。
+    pub data_dir: PathBuf,
+    /// 判定するタグの Hub の id。
+    pub hub_id: Option<String>,
+}
+
+/// 設定ファイルの中身（そのまま）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    listen: Option<String>,
+    data_dir: Option<PathBuf>,
+    hub_id: Option<String>,
+}
+
+/// コマンドラインで受けた指定。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CliArgs {
+    /// `--config <path>`。
+    pub config: Option<PathBuf>,
+    /// `--data-dir <path>`。
+    pub data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("設定ファイル {path} を読めません: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("設定ファイル {path} の書式が正しくありません: {message}")]
+    Parse { path: PathBuf, message: String },
+    #[error("待ち受けのアドレス '{0}' を読めません（例: 127.0.0.1:8725。ホスト名ではなく IP で書きます）")]
+    InvalidListen(String),
+    #[error(
+        "待ち受けのアドレス {0} はループバックではありません。認証（P4）が入るまで、\
+         警報サーバーは 127.0.0.1 などのループバックでだけ待ち受けます"
+    )]
+    NonLoopbackListen(SocketAddr),
+    #[error("データのフォルダが指定されていません（--data-dir か設定ファイルの data_dir）")]
+    MissingDataDir,
+    #[error("hub_id が空です（使わないなら行ごと消します）")]
+    EmptyHubId,
+}
+
+impl Config {
+    /// 既定の待ち受けで、`data_dir` だけを決めた設定（試験・最小の起動）。
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            listen: DEFAULT_LISTEN
+                .parse()
+                .expect("DEFAULT_LISTEN は正しいアドレス"),
+            data_dir: data_dir.into(),
+            hub_id: None,
+        }
+    }
+
+    /// 起動の前の確かめ（[`crate::server::start`] も最初に呼ぶ）。
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.listen.ip().is_loopback() {
+            return Err(ConfigError::NonLoopbackListen(self.listen));
+        }
+        if self
+            .hub_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(ConfigError::EmptyHubId);
+        }
+        Ok(())
+    }
+
+    /// コマンドラインの指定から設定を組み立てて確かめる（モジュール doc「ファイルの探し方」）。
+    pub fn load(cli: &CliArgs) -> Result<Self, ConfigError> {
+        let file = match (&cli.config, &cli.data_dir) {
+            (Some(path), _) => Some((read_file(path)?, path.clone())),
+            (None, Some(dir)) => {
+                let path = dir.join(CONFIG_FILE_NAME);
+                match std::fs::read_to_string(&path) {
+                    Ok(raw) => Some((raw, path)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(source) => return Err(ConfigError::Read { path, source }),
+                }
+            }
+            (None, None) => None,
+        };
+        let parsed = match &file {
+            Some((raw, path)) => parse(raw, path)?,
+            None => FileConfig::default(),
+        };
+        let listen = parsed.listen.as_deref().unwrap_or(DEFAULT_LISTEN);
+        let listen: SocketAddr = listen
+            .parse()
+            .map_err(|_| ConfigError::InvalidListen(listen.to_owned()))?;
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .or(parsed.data_dir)
+            .ok_or(ConfigError::MissingDataDir)?;
+        let config = Self {
+            listen,
+            data_dir,
+            hub_id: parsed.hub_id,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+fn read_file(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn parse(raw: &str, path: &Path) -> Result<FileConfig, ConfigError> {
+    toml::from_str(raw).map_err(|err| ConfigError::Parse {
+        path: path.to_path_buf(),
+        message: err.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join(CONFIG_FILE_NAME);
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn without_a_file_the_listen_is_the_loopback_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load(&CliArgs {
+            config: None,
+            data_dir: Some(dir.path().to_path_buf()),
+        })
+        .unwrap();
+        assert_eq!(config.listen, DEFAULT_LISTEN.parse().unwrap());
+        assert_eq!(config.listen.port(), DEFAULT_PORT);
+        assert_eq!(config.hub_id, None);
+    }
+
+    #[test]
+    fn the_file_in_the_data_dir_is_read_and_the_cli_data_dir_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "listen = \"127.0.0.1:9000\"\nhub_id = \"hub-a\"\ndata_dir = 'elsewhere'\n",
+        );
+        let config = Config::load(&CliArgs {
+            config: None,
+            data_dir: Some(dir.path().to_path_buf()),
+        })
+        .unwrap();
+        assert_eq!(config.listen.port(), 9000);
+        assert_eq!(config.hub_id.as_deref(), Some("hub-a"));
+        assert_eq!(config.data_dir, dir.path());
+    }
+
+    #[test]
+    fn the_data_dir_can_come_from_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "data_dir = 'from-file'\n");
+        let config = Config::load(&CliArgs {
+            config: Some(path),
+            data_dir: None,
+        })
+        .unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("from-file"));
+    }
+
+    #[test]
+    fn a_non_loopback_listen_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for listen in ["0.0.0.0:8725", "192.168.11.5:8725", "[::]:8725"] {
+            write(dir.path(), &format!("listen = \"{listen}\"\n"));
+            let err = Config::load(&CliArgs {
+                config: None,
+                data_dir: Some(dir.path().to_path_buf()),
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::NonLoopbackListen(_)),
+                "{listen}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_keys_missing_data_dir_and_bad_listen_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "lisen = \"127.0.0.1:1\"\n");
+        let err = Config::load(&CliArgs {
+            config: Some(path),
+            data_dir: None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+
+        let err = Config::load(&CliArgs::default()).unwrap_err();
+        assert!(matches!(err, ConfigError::MissingDataDir), "{err}");
+
+        write(dir.path(), "listen = \"localhost:8725\"\n");
+        let err = Config::load(&CliArgs {
+            config: None,
+            data_dir: Some(dir.path().to_path_buf()),
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidListen(_)), "{err}");
+    }
+}
