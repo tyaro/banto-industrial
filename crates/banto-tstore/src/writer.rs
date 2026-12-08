@@ -505,11 +505,34 @@ impl TsWriter {
         F: FnMut(DataFileInfo) -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
+        self.prune_files_checked_as(
+            retention_days,
+            today,
+            &crate::PruneAction::Delete,
+            may_delete,
+        )
+        .await
+    }
+
+    /// [`Self::prune_files_checked`] の、真になった候補を `action` で片付ける版（#1306 ⑤b。
+    /// [`crate::PruneAction::Evacuate`] なら消す代わりに退避のフォルダへ移す。
+    /// [`DataPlace::prune_files_checked_as`]）。同じく書き手のロックを持ったまま行う。
+    pub async fn prune_files_checked_as<F, Fut>(
+        &self,
+        retention_days: u32,
+        today: LocalDate,
+        action: &crate::PruneAction,
+        may_delete: F,
+    ) -> Result<PruneReport, TstoreError>
+    where
+        F: FnMut(DataFileInfo) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
         let inner = self.inner.lock().await;
         let pinned = inner.pinned_dates();
         inner
             .place
-            .prune_files_checked(retention_days, today, &pinned, may_delete)
+            .prune_files_checked_as(retention_days, today, &pinned, action, may_delete)
             .await
     }
 

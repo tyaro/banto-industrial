@@ -468,11 +468,18 @@ async fn the_collector_path_without_a_writer_keeps_unexported_files() {
         .await
         .unwrap();
     assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+    // 消さずに、退避した時刻を名前に入れて退避へ移す（#1306 ⑤b）。
+    let evacuated = data.path().join(EVACUATED_DIR);
+    assert!(gone(data.path(), D1_FILE));
+    assert_eq!(
+        names_in(&evacuated),
+        vec![banto_tstore::evacuated_name(D1_FILE, now)]
+    );
 }
 
-/// 本番の口（`pruner_for`）は、2 段目の読み出しへの配線まで、有効な印が 24 時間たっていても消さない。
+/// 本番の口（`pruner_for`）は有効（#1306 ⑤b）: 有効な印から 24 時間たった元を、消さずに退避へ移す。
 #[tokio::test]
-async fn the_production_pruner_deletes_nothing_until_the_read_path_is_wired() {
+async fn the_production_pruner_evacuates_instead_of_deleting() {
     let data = tempfile::tempdir().unwrap();
     write_day(data.path(), DAY1_MS, 3).await;
     close_at(&place(data.path()), T0).await;
@@ -485,6 +492,240 @@ async fn the_production_pruner_deletes_nothing_until_the_read_path_is_wired() {
     let now = T0 + 2 * DAY_MS;
     let clock = Arc::new(ManualClock::new(now, OFFSET_MS));
     let pruner = crate::retention::pruner_for(collect, clock);
-    assert_eq!(pruner(0, today_at(now)).await, Ok(0));
-    assert!(data.path().join(D1_FILE).exists());
+    assert_eq!(pruner(0, today_at(now)).await, Ok(1));
+    assert!(gone(data.path(), D1_FILE));
+    assert_eq!(
+        names_in(&data.path().join(EVACUATED_DIR)),
+        vec![banto_tstore::evacuated_name(D1_FILE, now)]
+    );
+}
+
+/// 書き手の無い退避を `now_ms` で回す（保持期間 0 日）。`sweep` なら本番の [`prune_archived`] と
+/// 同じく、続けて退避の掃除を回す（偽なら移した直後に止まった形）。
+async fn evacuate_at_with(place: &DataPlace, now_ms: i64, sweep: bool) -> ArchivedPrune {
+    let today = today_at(now_ms);
+    let root = archive_root(place);
+    let action = evacuate_action(now_ms);
+    let mut report =
+        prune_archived_with(place, Arc::clone(&root), &[], 0, today, now_ms, |checker| {
+            place.prune_files_checked_as(0, today, &[], &action, move |info| checker.check(info))
+        })
+        .await
+        .expect("prune");
+    if sweep {
+        report.swept = sweep_evacuated(&*root, now_ms);
+    }
+    report
+}
+
+async fn evacuate_at(place: &DataPlace, now_ms: i64) -> ArchivedPrune {
+    evacuate_at_with(place, now_ms, true).await
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// 退避（#1306 ⑤b）: 真になった元は消さずに、退避した時刻を入れた名前の本体 1 つだけで退避へ移り
+/// （`-wal`・`-shm` は置き場からも消える）、その本体だけで読める。2 段目は残る。退避に同じ名前が
+/// あれば元を残す。パスと握ったフォルダの両方。
+#[tokio::test]
+async fn an_approved_file_is_moved_to_the_evacuation_and_never_replaces_one_there() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        write_day(&data, DAY1_MS, 3).await;
+        close_at(&place, T0).await;
+        for suffix in ["-wal", "-shm"] {
+            let path = data.join(format!("{D1_FILE}{suffix}"));
+            if !path.exists() {
+                std::fs::write(&path, b"").unwrap();
+            }
+        }
+        let now = T0 + DELETE_AFTER_MS;
+        let report = evacuate_at(&place, now).await;
+        assert!(report.held.is_empty(), "{label}: {:?}", report.held);
+        assert_eq!(report.deleted, vec![data.join(D1_FILE)], "{label}");
+        assert!(gone(&data, D1_FILE), "{label}");
+        let evacuated = data.join(EVACUATED_DIR);
+        let moved = banto_tstore::evacuated_name(D1_FILE, now);
+        assert_eq!(names_in(&evacuated), vec![moved.clone()], "{label}");
+        assert_eq!(manifest_names(&data).len(), 1, "{label}");
+
+        // 名前の末尾を外して戻せば（README の復旧の手順）、本体だけで元どおりに読める。
+        std::fs::copy(evacuated.join(&moved), data.join(D1_FILE)).unwrap();
+        let reader = banto_tstore::TsReader::open_in(&place, D1_FILE)
+            .await
+            .unwrap();
+        assert!(reader.data_version().await.unwrap().is_some(), "{label}");
+        reader.close().await;
+
+        // 同じ名前が退避にあれば（同じ時刻の退避）、上書きせずに元を残す。
+        std::fs::write(evacuated.join(&moved), b"evacuated").unwrap();
+        let report = evacuate_at(&place, now).await;
+        assert!(report.deleted.is_empty(), "{label}: {report:?}");
+        assert!(data.join(D1_FILE).exists(), "{label}");
+        assert_eq!(
+            std::fs::read(evacuated.join(&moved)).unwrap(),
+            b"evacuated",
+            "{label}"
+        );
+    }
+}
+
+/// 再退避（#1306 ⑤b のオーナーのレビュー）: 古い退避（30 日超）を残したまま同じ元を戻して再び
+/// 退避すると、新しい時刻の名前で退避する。移した直後に止まって（掃除の前）再起動しても、次の掃除は
+/// 新しい退避を新しい時刻から数えて消さず、古い退避だけを消す。新しい退避は 30 日たって消える。
+/// 時刻は改名 1 回で名前に入るので、印のファイルの作成に失敗した状態はもう無い。
+#[tokio::test]
+async fn a_re_evacuation_counts_30_days_from_its_own_move() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        write_day(&data, DAY1_MS, 3).await;
+        close_at(&place, T0).await;
+        let first = T0 + DELETE_AFTER_MS;
+        assert_eq!(evacuate_at(&place, first).await.deleted.len(), 1, "{label}");
+        let evacuated = data.join(EVACUATED_DIR);
+        let old = banto_tstore::evacuated_name(D1_FILE, first);
+        assert_eq!(names_in(&evacuated), vec![old.clone()], "{label}");
+
+        // 復旧で退避から写して戻し（古い退避は残す）、40 日後に再び退避して掃除の前に止まる。
+        std::fs::copy(evacuated.join(&old), data.join(D1_FILE)).unwrap();
+        let second = first + 40 * DAY_MS;
+        let report = evacuate_at_with(&place, second, false).await;
+        assert_eq!(report.deleted, vec![data.join(D1_FILE)], "{label}");
+        let new = banto_tstore::evacuated_name(D1_FILE, second);
+        assert_eq!(
+            names_in(&evacuated),
+            vec![old.clone(), new.clone()],
+            "{label}"
+        );
+
+        // 再起動の後の掃除: 古い退避だけ消え、新しい退避は残る。
+        let root = archive_root(&place);
+        assert_eq!(
+            sweep_evacuated(&*root, second + HOUR_MS),
+            vec![old],
+            "{label}"
+        );
+        assert_eq!(names_in(&evacuated), vec![new.clone()], "{label}");
+        let swept = sweep_evacuated(&*root, second + EVACUATED_KEEP_MS - 1);
+        assert!(swept.is_empty(), "{label}: {swept:?}");
+        assert_eq!(
+            sweep_evacuated(&*root, second + EVACUATED_KEEP_MS),
+            vec![new],
+            "{label}"
+        );
+        assert!(names_in(&evacuated).is_empty(), "{label}");
+    }
+}
+
+/// 退避（#1306 ⑤b のオーナーのレビュー）: 読み手が読みの取引を張っていて `-wal` の書き戻しが busy の
+/// 元は、巡回を `Err` で止めずにその元だけを置き場に残す。ほかの元は退避へ移り、30 日を過ぎた退避は
+/// 掃除で消える。読み手が閉じた次の巡回で、残した元も移る。パスの置き場（busy の待ちで数秒かかる）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_checkpoint_keeps_only_that_file_and_the_sweep_still_runs() {
+    use sqlx::Connection;
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    let day0_ms = DAY1_MS - DAY_MS;
+    let day0 = "20260711-001.sqlite3";
+    write_day(data.path(), day0_ms, 3).await;
+    write_day(data.path(), DAY1_MS, 3).await;
+    close_at(&place, T0).await;
+    let evacuated = data.path().join(EVACUATED_DIR);
+    std::fs::create_dir_all(&evacuated).unwrap();
+    let now = T0 + DELETE_AFTER_MS;
+    let expired = banto_tstore::evacuated_name("20260101-001.sqlite3", now - EVACUATED_KEEP_MS);
+    std::fs::write(evacuated.join(&expired), b"x").unwrap();
+
+    // D1 を読み手が開いて読みの取引を張ったままにし、別の接続が版に関わらない行を書く（-wal に
+    // 読み手の見ない中身が残る）。TRUNCATE の書き戻しは読み手が閉じるまで終わらない（busy）。
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(data.path().join(D1_FILE))
+        .busy_timeout(std::time::Duration::from_millis(200));
+    let mut reader = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+    sqlx::query("SELECT count(*) FROM samples_1")
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+    let mut other = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO tstore_meta (key, value) VALUES ('busy-probe', '1')")
+        .execute(&mut other)
+        .await
+        .unwrap();
+    other.close().await.unwrap();
+
+    let report = evacuate_at(&place, now).await;
+    assert_eq!(report.deleted, vec![data.path().join(day0)]);
+    assert!(data.path().join(D1_FILE).exists(), "busy の元は残る");
+    assert_eq!(report.swept, vec![expired]);
+    assert_eq!(
+        names_in(&evacuated),
+        vec![banto_tstore::evacuated_name(day0, now)]
+    );
+
+    // 読み手が閉じれば、次の巡回で移る。
+    sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+    reader.close().await.unwrap();
+    let report = evacuate_at(&place, now + HOUR_MS).await;
+    assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+    assert!(gone(data.path(), D1_FILE));
+}
+
+/// 退避の掃除（#1306 ⑤b）: 名前の時刻から 30 日を過ぎた本体は付随ごと消え、過ぎていないもの・
+/// 時刻が今より先（時計の巻き戻り）のもの・退避した名前として読めないファイルは残る。同じ元の
+/// 退避が複数あれば、それぞれ自分の時刻で数える。パスと握ったフォルダの両方。
+#[test]
+fn the_evacuation_keeps_files_for_30_days_and_survives_a_clock_rollback() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        let evacuated = data.join(EVACUATED_DIR);
+        std::fs::create_dir_all(&evacuated).unwrap();
+        let now = T0 + 100 * DAY_MS;
+        let name = |base: &str, at: i64| banto_tstore::evacuated_name(base, at);
+        let old = name("20260101-001.sqlite3", now - EVACUATED_KEEP_MS);
+        let young = name("20260102-001.sqlite3", now - EVACUATED_KEEP_MS + 1);
+        let future = name("20260103-001.sqlite3", now + HOUR_MS);
+        let twice_old = name("20260105-001.sqlite3", now - 2 * EVACUATED_KEEP_MS);
+        let twice_new = name("20260105-001.sqlite3", now - DAY_MS);
+        let unreadable = [
+            "20260104-001.sqlite3".to_string(),
+            "20260104-001.sqlite3.evacuated-at-1".to_string(),
+            "notes.txt".to_string(),
+        ];
+        for file in [&old, &young, &future, &twice_old, &twice_new]
+            .into_iter()
+            .chain(unreadable.iter())
+        {
+            std::fs::write(evacuated.join(file), b"x").unwrap();
+        }
+        std::fs::write(evacuated.join(format!("{old}-wal")), b"").unwrap();
+        let root = archive_root(&place);
+        let mut expected = vec![old.clone(), twice_old.clone()];
+        expected.sort();
+        assert_eq!(sweep_evacuated(&*root, now), expected, "{label}");
+        let mut left = vec![young.clone(), future.clone(), twice_new.clone()];
+        left.extend(unreadable.iter().cloned());
+        left.sort();
+        assert_eq!(names_in(&evacuated), left, "{label}");
+
+        // それぞれの時刻から 30 日たてば消える（未来の時刻も、その時刻から 30 日）。読めない名前は残る。
+        let later = now + HOUR_MS + EVACUATED_KEEP_MS;
+        let mut expected = vec![young, future, twice_new];
+        expected.sort();
+        assert_eq!(sweep_evacuated(&*root, later), expected, "{label}");
+        let mut left = unreadable.to_vec();
+        left.sort();
+        assert_eq!(names_in(&evacuated), left, "{label}");
+    }
 }

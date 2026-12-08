@@ -1,5 +1,6 @@
-//! tstore（1 段目）の保持の削除の条件（#1306 段 3 の ②。設計書
-//! `docs/chronogazer/historian-archive-design.md` の §8・§12 の 3）。
+//! tstore（1 段目）の保持の削除の条件（#1306 段 3 の ②・⑤b。設計書
+//! `docs/chronogazer/historian-archive-design.md` の §8・§12 の 3・4）。本番は消す代わりに退避へ
+//! 移す（下の「消す代わりに退避へ移す」）。
 //!
 //! 保持期間を過ぎた日付のファイルでも、**2 段目に書き出してあり、その完了の印の
 //! `written_at_ms` から 24 時間（[`DELETE_AFTER_MS`]）以上たち、削除の巡回で印と一覧を読み直して
@@ -54,6 +55,32 @@
 //! 途中の残りだけを、同じ世代のやり直しが消してから置く）。古い世代の掃除（[`super::cleanup`]）は
 //! 成果物を消すだけで、消えた成果物はロックの下で開けずに残す。
 //!
+//! # 消す代わりに退避へ移す（#1306 ⑤b、オーナー決定 2026-12-08）
+//!
+//! 本番（[`prune_archived`]）は、ロックの下の確かめが真になった元を**消さずに**
+//! `<data.dir>/`[`EVACUATED_DIR`] へ移す（`banto_tstore::PruneAction::Evacuate`。置き場の中の改名で、
+//! 同じドライブの中。握ったフォルダは握ったハンドル基準の `ManagedDir::move_no_replace`）。成果物が
+//! 後から壊れた・欠けたときに、退避から元へ戻して締める巡回で書き出し直す（設計書 §8、復旧の手順は
+//! `apps/chronogazer/README.md`）ための、書き手のロックの下で確かめた整合した SQLite。
+//!
+//! 約束（#1306 ⑤b のオーナーのレビューで直した形）:
+//!
+//! - **移すのは本体 1 つだけで、1 回の改名**。移す前に `-wal` の行を本体へ書き戻し
+//!   （`PRAGMA wal_checkpoint(TRUNCATE)`）、長さ 0 の `-wal`・`-shm`・`-journal` を消してから本体を
+//!   移す。書き戻せない中身が `-wal` に残れば・読み手が読みの取引を張っていて書き戻しが busy なら、
+//!   移さずにログへ出して**その元だけ**を残し（`Err` にせず、ほかの元の退避と退避の掃除は続ける）、
+//!   次の巡回でやり直す。どこで止まっても置き場の
+//!   元は本体（と長さ 0 か書き戻し前の `-wal`）のまま整合して読め、次の巡回が確かめ直して移す。
+//!   退避した本体はそれだけで全部の行が読める（チェックポイント前のコミットも）。
+//! - **退避した時刻は移した先の名前に入れる**（`<元の名前>.evacuated-<epoch ms>`、
+//!   `banto_tstore::evacuated_name`）。退避と時刻が改名 1 回で結び付くので、印のファイルの作成の
+//!   失敗・途中の停止で古い時刻を見ることが無い。同じ元を再び退避すれば新しい名前になり、古い退避は
+//!   古い時刻で、新しい退避は新しい時刻で数える。名前は時刻ごとに違うので同じ名前の衝突はまず
+//!   起きないが、起きたら上書きせずにログへ出して元を残す。
+//! - 同じ巡回の最後に退避の掃除（[`sweep_evacuated`]）を回し、名前の時刻から
+//!   [`EVACUATED_KEEP_MS`]（30 日）を過ぎた本体を消す。時刻が今より先（時計の巻き戻り）なら消さず、
+//!   退避した名前として読めないファイルは消さずにログへ出す。消す失敗は警告だけ。
+
 //! # 残したファイルの知らせ
 //!
 //! 書き出しが失敗し続けると元が消えず、ディスクが埋まる方向に進む。巡回のたびに、保持期間を
@@ -72,7 +99,9 @@ use banto_tarchive::{
     may_delete_tstore_file, sha256_hex_of, valid_manifest, ArchiveDir, ArtifactHasher,
     CheckedManifest, DirProbe, Manifest, TstoreFile,
 };
-use banto_tstore::{DataFileInfo, DataPlace, LocalDate, PruneReport, TsReader, TstoreError};
+use banto_tstore::{
+    DataFileInfo, DataPlace, LocalDate, PruneAction, PruneReport, TsReader, TstoreError,
+};
 
 use super::file_stamp::{stamp_of, FileStamp};
 use super::{archive_root, blocking, file_name_of, open_marker_dir, read_markers, source_of};
@@ -80,6 +109,22 @@ use crate::collect::CollectorService;
 
 /// 印の `written_at_ms` から元を消してよくなるまでの時間（オーナー決定 2026-12-06）。
 pub const DELETE_AFTER_MS: i64 = 24 * 3_600_000;
+
+/// 保持の削除が、消す代わりに元を移す退避のフォルダ（tstore の置き場の子。2 段目の
+/// [`super::ARCHIVE_DIR`] と並ぶ。#1306 ⑤b、オーナー決定 2026-12-08）。
+pub const EVACUATED_DIR: &str = "archive-evacuated";
+
+/// 退避へ移してから退避からも消すまでの時間（30 日。オーナー決定 2026-12-08）。
+pub const EVACUATED_KEEP_MS: i64 = 30 * 24 * 3_600_000;
+
+/// 本番の保持の削除の片付け方（消す代わりに [`EVACUATED_DIR`] へ、退避した時刻 `now_ms` を名前に
+/// 入れて移す。`banto_tstore::evacuated_name`）。
+pub fn evacuate_action(now_ms: i64) -> PruneAction {
+    PruneAction::Evacuate {
+        dir: EVACUATED_DIR.to_string(),
+        at_ms: now_ms,
+    }
+}
 
 /// 保持期間を過ぎたのに残した理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -217,8 +262,11 @@ pub(super) mod test_hook {
 /// 1 回の削除の結果。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArchivedPrune {
-    /// 消した元（本体のパス）。
+    /// 置き場から片付けた元（本体のパス）。本番（[`prune_archived`]）は消さずに退避へ移したもの。
     pub deleted: Vec<PathBuf>,
+    /// 退避の掃除（[`sweep_evacuated`]）で、[`EVACUATED_KEEP_MS`] を過ぎて退避から消した本体の
+    /// 名前（退避の名前 `<元の名前>.evacuated-<epoch ms>`）。
+    pub swept: Vec<String>,
     /// 保持期間を過ぎたのに残した元（名前と理由）。名前の順。
     pub held: Vec<(String, Hold)>,
 }
@@ -402,16 +450,14 @@ async fn recheck(inner: &CheckerInner, name: &str, approved: &Approved) -> Resul
     .map_err(|err| unchecked(name, err))?
 }
 
-/// 本番の削除を有効にするか。**⑤b の PR まで false**（#1442 のオーナーのレビュー、設計書 §12 の 4）。
-/// 製品の読み出し（トレンド・日報・期間 CSV）は 2 段目も読む（#1449〜#1459）。⑤a で、SQLite を
-/// この削除の口（[`prune_archived`]）で消した後も同じ結果になる受入（`collect` の
-/// `archive_acceptance_tests`）・外でハッシュを確かめた成果物を削除まで保つこと（モジュール doc）・
-/// 退避からの書き出し直し（設計書 §8）を試験にした。false の間は何も消さず、残した件数をログに
-/// 出すだけ（[`hold_all`]）。
-pub const ARCHIVE_PRUNE_ENABLED: bool = false;
+/// 本番の削除を有効にするか（#1306 ⑤b で true。設計書 §12 の 4）。製品の読み出し（トレンド・日報・
+/// 期間 CSV）は 2 段目も読み（#1449〜#1459）、⑤a（#1460・#1461）で SQLite を片付けた後も同じ結果に
+/// なる受入・外でハッシュを確かめた成果物を削除まで保つこと・退避からの書き出し直しを試験にした。
+/// false に戻すと何も片付けず、残した件数をログに出すだけ（[`hold_all`]）。
+pub const ARCHIVE_PRUNE_ENABLED: bool = true;
 
-/// 本番の削除の口（[`crate::retention::pruner_for`]）。[`ARCHIVE_PRUNE_ENABLED`] が false の間は
-/// 何も消さない。
+/// 本番の削除の口（[`crate::retention::pruner_for`]）。[`ARCHIVE_PRUNE_ENABLED`] が true なら
+/// [`prune_archived`]（消す代わりに退避へ移し、退避の 30 日の掃除もする）。
 pub async fn prune_for_production(
     collect: &CollectorService,
     retention_days: u32,
@@ -446,8 +492,10 @@ async fn hold_all(
     Ok(ArchivedPrune::default())
 }
 
-/// 収集サービスを通して、保持期間を過ぎて 2 段目の条件を満たす元だけを消す
-/// （[`prune_for_production`] が有効のとき）。`now_ms` は判定の今（印の経過時間）。
+/// 収集サービスを通して、保持期間を過ぎて 2 段目の条件を満たす元だけを、消さずに退避
+/// （[`EVACUATED_DIR`]）へ、退避した時刻を名前に入れて移す（[`prune_for_production`] が有効の
+/// とき）。続けて退避の掃除（[`sweep_evacuated`]）を回す。`now_ms` は判定の今（印の経過時間・
+/// 退避した時刻・退避の経過時間）。
 pub async fn prune_archived(
     collect: &CollectorService,
     retention_days: u32,
@@ -456,18 +504,117 @@ pub async fn prune_archived(
 ) -> Result<ArchivedPrune, String> {
     let place = collect.data_place();
     let pinned = collect.pinned_data_dates().await;
-    prune_archived_with(
+    let root = archive_root(&place);
+    let action = evacuate_action(now_ms);
+    let mut result = prune_archived_with(
         &place,
-        archive_root(&place),
+        Arc::clone(&root),
         &pinned,
         retention_days,
         today,
         now_ms,
         |checker| {
-            collect.prune_data_files_checked(retention_days, today, move |info| checker.check(info))
+            collect.prune_data_files_checked_as(retention_days, today, &action, move |info| {
+                checker.check(info)
+            })
         },
     )
-    .await
+    .await?;
+    result.swept = blocking(move || sweep_evacuated(&*root, now_ms)).await?;
+    Ok(result)
+}
+
+/// 退避の掃除（#1306 ⑤b、オーナー決定 2026-12-08）。退避の中の本体ごとに、**名前に入れた退避の
+/// 時刻**（[`banto_tstore::parse_evacuated_name`]）から [`EVACUATED_KEEP_MS`]（30 日）以上たった
+/// ものを、付随（`-wal` → `-shm` → `-journal`。退避した本体を開いた道具が残したもの）→ 本体の順に
+/// 消す。時刻はその退避の改名そのものに結び付くので、同じ元を再び退避した新しい本体は、新しい名前の
+/// 時刻から数え、古い退避の時刻では消えない。
+///
+/// 時刻が今より先（時計の巻き戻り）なら消さない。退避の本体の名前として読めないファイル（付随を
+/// 除く）は消さずに件数をログへ出す。消す失敗・読めない退避は警告だけで続ける。退避から消した
+/// 本体の名前（退避の名前）を名前の順に返す。
+pub fn sweep_evacuated(root: &dyn ArchiveDir, now_ms: i64) -> Vec<String> {
+    let warn = |what: &str, err: &dyn std::fmt::Display| {
+        eprintln!(
+            "banto: 退避した時系列データファイルの掃除で {what} に失敗しました（次の掃除でやり直します）: {err}"
+        );
+    };
+    let dir = match root.open_dir(EVACUATED_DIR) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Vec::new(),
+        Err(err) => {
+            warn("退避のフォルダを開くの", &err);
+            return Vec::new();
+        }
+    };
+    let mut names = match dir.list_names() {
+        Ok(names) => names,
+        Err(err) => {
+            warn("退避のフォルダの一覧", &err);
+            return Vec::new();
+        }
+    };
+    names.sort();
+    const SIDES: [&str; 3] = ["-wal", "-shm", "-journal"];
+    let mut bodies = Vec::new();
+    let mut unreadable = 0usize;
+    for name in &names {
+        if let Some((_, at_ms)) = banto_tstore::parse_evacuated_name(name) {
+            bodies.push((name.clone(), at_ms));
+        } else if !SIDES.iter().any(|side| {
+            name.strip_suffix(side)
+                .is_some_and(|body| banto_tstore::parse_evacuated_name(body).is_some())
+        }) {
+            unreadable += 1;
+        }
+    }
+    let mut swept = Vec::new();
+    let mut in_future = 0usize;
+    for (body, at_ms) in &bodies {
+        if *at_ms > now_ms {
+            in_future += 1;
+            continue;
+        }
+        if now_ms - at_ms < EVACUATED_KEEP_MS {
+            continue;
+        }
+        let removed = SIDES
+            .iter()
+            .map(|side| format!("{body}{side}"))
+            .chain(std::iter::once(body.clone()))
+            .all(|target| match dir.remove(&target) {
+                Ok(_) => true,
+                Err(err) => {
+                    warn(&format!("{target} の削除"), &err);
+                    false
+                }
+            });
+        if removed {
+            swept.push(body.clone());
+        }
+    }
+    if in_future > 0 {
+        eprintln!(
+            "banto: 退避した時系列データファイル {in_future} 件は、退避した時刻が今より先（時計の巻き戻り）なので消さずに残しました"
+        );
+    }
+    if unreadable > 0 {
+        eprintln!(
+            "banto: 退避のフォルダ {} に、退避した名前（<元の名前>{}<epoch ms>）として読めないファイルが {unreadable} 件あります。消さずに残しました",
+            root.display_path().join(EVACUATED_DIR).display(),
+            banto_tstore::EVACUATED_INFIX,
+        );
+    }
+    if !swept.is_empty() {
+        eprintln!(
+            "banto: 退避から 30 日を過ぎた時系列データファイル {} 件を消しました",
+            swept.len()
+        );
+        if let Err(err) = dir.sync() {
+            warn("退避のフォルダの確定", &err);
+        }
+    }
+    swept
 }
 
 /// [`prune_archived`] の、ロックの下の削除（`prune`。[`Checker`] を受けて
@@ -531,6 +678,7 @@ where
     let result = ArchivedPrune {
         deleted: report.deleted,
         held,
+        swept: Vec::new(),
     };
     log_held(&result.held);
     Ok(result)

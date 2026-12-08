@@ -212,10 +212,15 @@ pub(super) fn remove(dir: &Path, name: &str) -> Result<bool> {
 /// リンクを辿る・確かめない位置づけで、**`to` の確かめと付け替えの間に別の主体が `to` を作る
 /// 競合は残る**（その場合は置き換わりうる）。
 pub(super) fn rename_no_replace(dir: &Path, from: &str, to: &str) -> Result<bool> {
+    move_no_replace(dir, from, dir, to)
+}
+
+/// [`ManagedDir::move_no_replace`] の Plain（`to` の有無だけ見て `std::fs::rename`）。
+pub(super) fn move_no_replace(dir: &Path, from: &str, dest: &Path, to: &str) -> Result<bool> {
     check_name(from)?;
     check_name(to)?;
     let from_path = dir.join(from);
-    let to_path = dir.join(to);
+    let to_path = dest.join(to);
     match std::fs::symlink_metadata(&from_path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
