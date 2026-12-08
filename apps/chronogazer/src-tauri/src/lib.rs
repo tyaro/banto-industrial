@@ -122,7 +122,9 @@ use chronogazer_core::engine::{
 };
 use chronogazer_core::instance_lock::ChronoGazerHost;
 // #532: 記録計の側のタグごとのしきい値。検証・保存は REST と同じ `TagThresholdService`。
-use chronogazer_core::reports::compute::{parse_report_date, DailyReportTable};
+use chronogazer_core::reports::compute::{
+    parse_report_date, parse_report_month, DailyReportTable, MonthlyReportTable, YearlyReportTable,
+};
 use chronogazer_core::reports::{
     audit_detail as report_audit_detail, Report, ReportDuplicatePayload, ReportPayload,
     ReportService, ReportSummary, AUDIT_RESOURCE as REPORTS_RESOURCE,
@@ -3335,6 +3337,48 @@ async fn reports_daily_body(
     state.services.collect.report_daily(id, date).await
 }
 
+/// `viewer`+: 月報の帳票 `id` の `month`（ローカルの年月 `YYYY-MM`）の表。
+/// `GET /api/reports/{id}/monthly` と同じメソッドを通る双子（#1232 段 3b）。
+#[tauri::command]
+async fn reports_monthly(
+    state: State<'_, AppState>,
+    id: i64,
+    month: String,
+) -> Result<MonthlyReportTable, BantoError> {
+    reports_monthly_body(&state, id, month).await
+}
+
+async fn reports_monthly_body(
+    state: &AppState,
+    id: i64,
+    month: String,
+) -> Result<MonthlyReportTable, BantoError> {
+    require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
+    let (year, month) = parse_report_month(&month)?;
+    state.services.collect.report_monthly(id, year, month).await
+}
+
+/// `viewer`+: 年報の帳票 `id` の `year` 年度（始まりの月がある年、`YYYY`）の表。
+/// `GET /api/reports/{id}/yearly?year=YYYY` と同じメソッドを通る双子（#1232 段 3b）。
+/// 年は数値で受ける（範囲の誤りは REST と同じ `year` の 422）。
+#[tauri::command]
+async fn reports_yearly(
+    state: State<'_, AppState>,
+    id: i64,
+    year: i32,
+) -> Result<YearlyReportTable, BantoError> {
+    reports_yearly_body(&state, id, year).await
+}
+
+async fn reports_yearly_body(
+    state: &AppState,
+    id: i64,
+    year: i32,
+) -> Result<YearlyReportTable, BantoError> {
+    require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
+    state.services.collect.report_yearly(id, year).await
+}
+
 /// `editor`+: 帳票の定義の写し（名前を変えて複製）。
 #[tauri::command]
 async fn reports_duplicate(
@@ -5349,6 +5393,8 @@ pub fn run() {
             reports_delete,
             reports_duplicate,
             reports_daily,
+            reports_monthly,
+            reports_yearly,
             config_exclusions_list,
             collect_status,
             collect_start,

@@ -217,3 +217,84 @@ export async function getDailyReport(id: number, date: string): Promise<DailyRep
 		{ method: 'GET' }
 	);
 }
+
+// --- 月報・年報の計算（#1232 段 3b）---------------------------------------------
+
+/** Mirrors `chronogazer_core::reports::compute::ReportDayRow`（月報の 1 行 = 1 日）。 */
+export interface ReportDayRow {
+	startMs: number;
+	endMs: number;
+	/** ローカルの日付（`YYYY-MM-DD`）。 */
+	date: string;
+	/** 曜日（0 = 日曜 … 6 = 土曜）。 */
+	weekday: number;
+}
+
+/** Mirrors `chronogazer_core::reports::compute::MonthlyReportTable`。 */
+export interface MonthlyReportTable {
+	reportId: number;
+	name: string;
+	title: string;
+	stampLabels: string[];
+	revision: number;
+	/** ローカルの年月（`YYYY-MM`）。 */
+	month: string;
+	fromMs: number;
+	toMs: number;
+	utcOffsetMs: number;
+	/** 日の昇順（28〜31 行）。 */
+	rows: ReportDayRow[];
+	pages: ComputedPage[];
+	notes: ReportNote[];
+}
+
+/** Mirrors `chronogazer_core::reports::compute::ReportMonthRow`（年報の 1 行 = 1 か月）。 */
+export interface ReportMonthRow {
+	startMs: number;
+	endMs: number;
+	/** ローカルの年（暦の年。年度をまたぐと変わる）。 */
+	year: number;
+	/** ローカルの月（1〜12）。 */
+	month: number;
+}
+
+/** Mirrors `chronogazer_core::reports::compute::YearlyReportTable`。 */
+export interface YearlyReportTable {
+	reportId: number;
+	name: string;
+	title: string;
+	stampLabels: string[];
+	revision: number;
+	/** 年度（始まりの月がある年）。 */
+	fiscalYear: number;
+	/** 年度の始まりの月（1〜12）。 */
+	startMonth: number;
+	fromMs: number;
+	toMs: number;
+	utcOffsetMs: number;
+	/** 月の昇順（12 行）。 */
+	rows: ReportMonthRow[];
+	pages: ComputedPage[];
+	notes: ReportNote[];
+}
+
+/** 月報の帳票 `id` の `month`（`YYYY-MM`）の表。読めない元は 422（`month`）。 */
+export async function getMonthlyReport(id: number, month: string): Promise<MonthlyReportTable> {
+	if (getBantoMode() === 'tauri') {
+		return invokeCommand<MonthlyReportTable>('reports_monthly', { id, month });
+	}
+	return httpRequest<MonthlyReportTable>(
+		`/api/reports/${id}/monthly?month=${encodeURIComponent(month)}`,
+		{ method: 'GET' }
+	);
+}
+
+/** 年報の帳票 `id` の `year` 年度（始まりの月がある年）の表。読めない元は 422（`year`）。 */
+export async function getYearlyReport(id: number, year: number): Promise<YearlyReportTable> {
+	if (getBantoMode() === 'tauri') {
+		return invokeCommand<YearlyReportTable>('reports_yearly', { id, year });
+	}
+	return httpRequest<YearlyReportTable>(`/api/reports/${id}/yearly?year=${year}`, {
+		method: 'GET'
+	});
+}

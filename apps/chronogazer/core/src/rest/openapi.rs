@@ -196,6 +196,8 @@ impl Modify for SecurityAddon {
         reports::delete,
         reports::duplicate,
         reports::daily,
+        reports::monthly,
+        reports::yearly,
         tag_integration::list,
         tag_integration::get_one,
         tag_integration::update,

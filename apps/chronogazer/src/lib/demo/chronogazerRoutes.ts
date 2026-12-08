@@ -201,6 +201,11 @@ function idOf(req: DemoRequest): number {
 	return Number(req.params.id);
 }
 
+/** `?year=YYYY`（4 桁の数字）を数へ。形の誤り・省略は `NaN`（模擬が `year` の 422 にする）。 */
+function parseYearParam(raw: string | null): number {
+	return raw !== null && /^\d{4}$/.test(raw) ? Number(raw) : Number.NaN;
+}
+
 export function createChronoGazerRoutes(
 	registry: ChronoGazerRegistry = new ChronoGazerRegistry()
 ): DemoHttpRoute[] {
@@ -381,6 +386,20 @@ export function createChronoGazerRoutes(
 			path: '/api/reports/:id/daily',
 			handle: guarded((req) =>
 				json(registry.dailyReport(idOf(req), req.url.searchParams.get('date') ?? ''))
+			)
+		},
+		{
+			method: 'GET',
+			path: '/api/reports/:id/monthly',
+			handle: guarded((req) =>
+				json(registry.monthlyReport(idOf(req), req.url.searchParams.get('month') ?? ''))
+			)
+		},
+		{
+			method: 'GET',
+			path: '/api/reports/:id/yearly',
+			handle: guarded((req) =>
+				json(registry.yearlyReport(idOf(req), parseYearParam(req.url.searchParams.get('year'))))
 			)
 		},
 		{
