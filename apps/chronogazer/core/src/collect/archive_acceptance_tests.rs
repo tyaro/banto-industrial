@@ -8,8 +8,9 @@
 //!    含めない）、2 つのグループ、同じ日に 2 つの元（日の途中で構成が変わった）。
 //! 2. 2 つの元のうち片方の成果物だけが欠けた・壊れたら、ほかの時間帯やグループが正常でも、
 //!    その日の日報は 422。隣の日は読める。
-//! 3. §8 の退避からの書き出し直し: 削除の後に成果物が欠けた・壊れた日を、退避しておいた SQLite を
-//!    置き場へ戻し（壊れた世代は印と成果物を退避し）、締める巡回で書き出し直すと読み出しが戻る。
+//! 3. §8 の退避からの書き出し直し: 保持の削除は SQLite を消さずに退避（[`EVACUATED_DIR`]、
+//!    #1306 ⑤b）へ移す。削除の後に成果物が欠けた・壊れた日を、退避から SQLite を置き場へ戻し
+//!    （壊れた世代は印と成果物を退避し）、締める巡回で書き出し直すと読み出しが戻る。
 //!
 //! [`prune_for_production`]: crate::archive::prune::prune_for_production
 
@@ -25,7 +26,7 @@ use super::{
     validate_daily_report_request, validate_export_request, validate_history_request,
     CollectDailyReport, CollectExport, CollectHistory, CollectorService, DailyReportStat, Readout,
 };
-use crate::archive::prune::{prune_archived, ArchivedPrune, DELETE_AFTER_MS};
+use crate::archive::prune::{prune_archived, ArchivedPrune, DELETE_AFTER_MS, EVACUATED_DIR};
 use crate::db::init_db_memory;
 use crate::test_support::TempDir;
 
@@ -322,15 +323,27 @@ impl TwoDays {
         moved
     }
 
-    /// tstore の日付ファイルを `to` へ写す（削除の前の退避）。
-    fn back_up_sqlite(&self, to: &Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for entry in std::fs::read_dir(&self.data).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() {
-                std::fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+    /// 退避（[`EVACUATED_DIR`]）の日付ファイル `name` を、`-wal` があれば一緒に置き場へ移して戻す
+    /// （README の復旧の手順の 2）。
+    fn restore_from_evacuation(&self, name: &str) {
+        let evacuated = self.data.join(EVACUATED_DIR);
+        for file in [name.to_string(), format!("{name}-wal")] {
+            let from = evacuated.join(&file);
+            if from.exists() {
+                std::fs::rename(&from, self.data.join(&file)).unwrap();
             }
         }
+    }
+
+    /// 退避（[`EVACUATED_DIR`]）にある日付ファイルの本体の名前（名前の順）。
+    fn evacuated_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.data.join(EVACUATED_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".sqlite3"))
+            .collect();
+        names.sort();
+        names
     }
 }
 
@@ -584,8 +597,9 @@ async fn a_broken_footer_at_the_day_boundary_fails_only_the_reads_that_meet_its_
     days.pool.close().await;
 }
 
-/// 受入 3（設計書 §8 の退避からの書き出し直し）: 削除の後に D の 2 つ目の元の成果物が欠けた・
-/// 壊れた。退避しておいた SQLite を置き場へ戻すと:
+/// 受入 3（設計書 §8 の退避からの書き出し直し、#1306 ⑤b）: 保持の削除は SQLite を消さずに退避
+/// （[`EVACUATED_DIR`]）へ移す。その後に D の 2 つ目の元の成果物が欠けた・壊れた。退避から
+/// SQLite を置き場へ戻すと:
 ///
 /// - 欠けた（印が無効）: 戻しただけで 1 段目から読めて元に戻り、次の締める巡回が新しい世代を
 ///   書き出す。
@@ -593,28 +607,43 @@ async fn a_broken_footer_at_the_day_boundary_fails_only_the_reads_that_meet_its_
 ///   巡回も書き出し直さない。その世代の印と成果物を退避すると 1 段目から読めて元に戻り、次の
 ///   締める巡回が書き出し直す。
 ///
-/// どちらも、書き出し直した世代から 24 時間たった削除の巡回でもう一度消した後も同じ結果。
+/// どちらも、書き出し直した世代から 24 時間たった削除の巡回でもう一度退避へ移した後も同じ結果。
+/// パスの置き場と握ったフォルダの両方。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_backed_up_sqlite_restores_the_readings_and_is_exported_again() {
-    for damage in ["missing", "corrupted"] {
-        let days = two_days(None).await;
+async fn an_evacuated_sqlite_restores_the_readings_and_is_exported_again() {
+    let mut cases = vec![None];
+    for mode in crate::archive::managed_dir::tests::modes() {
+        cases.push(Some(mode));
+    }
+    for (kind, managed) in ["missing", "corrupted"]
+        .into_iter()
+        .flat_map(|kind| cases.iter().map(move |managed| (kind, *managed)))
+    {
+        let damage_label = format!("{kind} {managed:?}");
+        let damage = damage_label.as_str();
+        let days = two_days(managed).await;
         assert_eq!(days.close_at(CLOSE_AT_MS).await, 3);
         let before = days.readings().await;
-        let backup = days.data.parent().unwrap().join("backup");
-        days.back_up_sqlite(&backup);
+        let moved = days.sqlite_files();
         assert_eq!(days.prune_at(PRUNE_AT_MS).await.deleted.len(), 3);
+        assert!(days.sqlite_files().is_empty(), "{damage}");
+        assert_eq!(
+            days.evacuated_files(),
+            moved,
+            "{damage}: 消さずに退避へ移す"
+        );
 
         let stem = second_stem();
         for path in days.parquets(&format!("{stem}."), ".s1.parquet") {
-            damage_artifact(&path, damage);
+            damage_artifact(&path, kind);
         }
         assert_archive_422(days.daily(0).await, damage);
 
         // 退避の SQLite を置き場へ戻す（2 つ目の元だけ）。
         let name = format!("{stem}.sqlite3");
-        std::fs::copy(backup.join(&name), days.data.join(&name)).unwrap();
+        days.restore_from_evacuation(&name);
         let reclose_at = PRUNE_AT_MS + H;
-        if damage == "corrupted" {
+        if kind == "corrupted" {
             // 印は有効に見えるので、戻しただけでは直らない（§8）。
             assert_archive_422(days.daily(0).await, "戻しただけ");
             assert_eq!(days.close_at(reclose_at).await, 0, "書き出し直さない");
@@ -637,6 +666,11 @@ async fn a_backed_up_sqlite_restores_the_readings_and_is_exported_again() {
             vec![days.data.join(&name)],
             "{damage}: {:?}",
             report.held
+        );
+        assert_eq!(
+            days.evacuated_files(),
+            moved,
+            "{damage}: もう一度退避へ移す"
         );
         assert_eq!(
             days.readings().await,

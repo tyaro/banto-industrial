@@ -468,11 +468,16 @@ async fn the_collector_path_without_a_writer_keeps_unexported_files() {
         .await
         .unwrap();
     assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
+    // 消さずに退避へ移し、移した時刻の印を並べる（#1306 ⑤b）。
+    let evacuated = data.path().join(EVACUATED_DIR);
+    assert!(gone(data.path(), D1_FILE));
+    assert!(evacuated.join(D1_FILE).exists());
+    assert!(evacuated.join(evacuated_mark_name(D1_FILE, now)).exists());
 }
 
-/// 本番の口（`pruner_for`）は、2 段目の読み出しへの配線まで、有効な印が 24 時間たっていても消さない。
+/// 本番の口（`pruner_for`）は有効（#1306 ⑤b）: 有効な印から 24 時間たった元を、消さずに退避へ移す。
 #[tokio::test]
-async fn the_production_pruner_deletes_nothing_until_the_read_path_is_wired() {
+async fn the_production_pruner_evacuates_instead_of_deleting() {
     let data = tempfile::tempdir().unwrap();
     write_day(data.path(), DAY1_MS, 3).await;
     close_at(&place(data.path()), T0).await;
@@ -485,6 +490,150 @@ async fn the_production_pruner_deletes_nothing_until_the_read_path_is_wired() {
     let now = T0 + 2 * DAY_MS;
     let clock = Arc::new(ManualClock::new(now, OFFSET_MS));
     let pruner = crate::retention::pruner_for(collect, clock);
-    assert_eq!(pruner(0, today_at(now)).await, Ok(0));
-    assert!(data.path().join(D1_FILE).exists());
+    assert_eq!(pruner(0, today_at(now)).await, Ok(1));
+    assert!(gone(data.path(), D1_FILE));
+    assert!(data.path().join(EVACUATED_DIR).join(D1_FILE).exists());
+}
+
+/// 書き手の無い退避の削除を `now_ms` で回す（保持期間 0 日。本番の [`prune_archived`] と同じく、
+/// 移した後に印を置いて退避の掃除を回す）。
+async fn evacuate_at(place: &DataPlace, now_ms: i64) -> ArchivedPrune {
+    let today = today_at(now_ms);
+    let root = archive_root(place);
+    let action = evacuate_action();
+    let mut report =
+        prune_archived_with(place, Arc::clone(&root), &[], 0, today, now_ms, |checker| {
+            place.prune_files_checked_as(0, today, &[], &action, move |info| checker.check(info))
+        })
+        .await
+        .expect("prune");
+    let moved: Vec<String> = report
+        .deleted
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    stamp_evacuated(&*root, &moved, now_ms);
+    report.swept = sweep_evacuated(&*root, now_ms);
+    report
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// 退避（#1306 ⑤b）: 真になった元は消さずに退避へ同じ名前で移り（`-wal` も一緒、`-shm` は消す）、
+/// 移した時刻の印が並ぶ。2 段目は残る。退避に同じ名前があれば元を残す。パスと握ったフォルダの両方。
+#[tokio::test]
+async fn an_approved_file_is_moved_to_the_evacuation_and_never_replaces_one_there() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        write_day(&data, DAY1_MS, 3).await;
+        close_at(&place, T0).await;
+        for suffix in ["-wal", "-shm"] {
+            let path = data.join(format!("{D1_FILE}{suffix}"));
+            if !path.exists() {
+                std::fs::write(&path, b"").unwrap();
+            }
+        }
+        let body = std::fs::read(data.join(D1_FILE)).unwrap();
+        let now = T0 + DELETE_AFTER_MS;
+        let report = evacuate_at(&place, now).await;
+        assert!(report.held.is_empty(), "{label}: {:?}", report.held);
+        assert_eq!(report.deleted, vec![data.join(D1_FILE)], "{label}");
+        assert!(gone(&data, D1_FILE), "{label}");
+        let evacuated = data.join(EVACUATED_DIR);
+        assert_eq!(
+            names_in(&evacuated),
+            vec![
+                D1_FILE.to_string(),
+                format!("{D1_FILE}-wal"),
+                evacuated_mark_name(D1_FILE, now),
+            ],
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(evacuated.join(D1_FILE)).unwrap(),
+            body,
+            "{label}"
+        );
+        assert_eq!(manifest_names(&data).len(), 1, "{label}");
+
+        // 同じ名前の元がまた置き場に現れても（戻したのに退避の写しを残した）、上書きせずに元を残す。
+        std::fs::copy(evacuated.join(D1_FILE), data.join(D1_FILE)).unwrap();
+        std::fs::write(evacuated.join(D1_FILE), b"evacuated").unwrap();
+        let report = evacuate_at(&place, now + HOUR_MS).await;
+        assert!(report.deleted.is_empty(), "{label}: {report:?}");
+        assert!(data.join(D1_FILE).exists(), "{label}");
+        assert_eq!(
+            std::fs::read(evacuated.join(D1_FILE)).unwrap(),
+            b"evacuated",
+            "{label}"
+        );
+    }
+}
+
+/// 退避の掃除（#1306 ⑤b）: 印の時刻から 30 日を過ぎた元は付随と印ごと消え、過ぎていないもの・
+/// 印の時刻が今より先（時計の巻き戻り）のものは残る。印の無い本体には今の印を置いて残す。
+/// 同じ名前の印が複数あれば新しいほうから数える。パスと握ったフォルダの両方。
+#[test]
+fn the_evacuation_keeps_files_for_30_days_and_survives_a_clock_rollback() {
+    let parent = tempfile::tempdir().unwrap();
+    for (label, data, place, _root) in places(parent.path()) {
+        let evacuated = data.join(EVACUATED_DIR);
+        std::fs::create_dir_all(&evacuated).unwrap();
+        let now = T0 + 100 * DAY_MS;
+        let (old, young, future, unmarked, twice) = (
+            "20260101-001.sqlite3",
+            "20260102-001.sqlite3",
+            "20260103-001.sqlite3",
+            "20260104-001.sqlite3",
+            "20260105-001.sqlite3",
+        );
+        for name in [old, young, future, unmarked, twice] {
+            std::fs::write(evacuated.join(name), b"x").unwrap();
+        }
+        std::fs::write(evacuated.join(format!("{old}-wal")), b"").unwrap();
+        let mark = |name: &str, at: i64| {
+            std::fs::write(evacuated.join(evacuated_mark_name(name, at)), b"").unwrap();
+        };
+        mark(old, now - EVACUATED_KEEP_MS);
+        mark(young, now - EVACUATED_KEEP_MS + 1);
+        mark(future, now + HOUR_MS);
+        mark(twice, now - 2 * EVACUATED_KEEP_MS);
+        mark(twice, now - DAY_MS);
+        let root = archive_root(&place);
+        let swept = sweep_evacuated(&*root, now);
+        assert_eq!(swept, vec![old.to_string()], "{label}");
+        let names = names_in(&evacuated);
+        assert!(
+            !names.iter().any(|n| n.starts_with(old)),
+            "{label}: {names:?}"
+        );
+        for name in [young, future, unmarked, twice] {
+            assert!(names.contains(&name.to_string()), "{label}: {name}");
+        }
+        assert!(
+            names.contains(&evacuated_mark_name(unmarked, now)),
+            "{label}: {names:?}"
+        );
+        // 印を置いた時刻から 30 日たてば、印の無かった元も消える（未来の印も、その時刻から 30 日）。
+        let later = now + HOUR_MS + EVACUATED_KEEP_MS;
+        let swept = sweep_evacuated(&*root, later);
+        assert_eq!(
+            swept,
+            vec![
+                young.to_string(),
+                future.to_string(),
+                unmarked.to_string(),
+                twice.to_string()
+            ],
+            "{label}"
+        );
+        assert!(names_in(&evacuated).is_empty(), "{label}");
+    }
 }

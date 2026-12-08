@@ -2359,6 +2359,29 @@ impl CollectorService {
         F: FnMut(banto_tstore::DataFileInfo) -> Fut + Send,
         Fut: std::future::Future<Output = bool> + Send,
     {
+        self.prune_data_files_checked_as(
+            retention_days,
+            today,
+            &banto_tstore::PruneAction::Delete,
+            may_delete,
+        )
+        .await
+    }
+
+    /// [`Self::prune_data_files_checked`] の、真になった候補を `action` で片付ける版（#1306 ⑤b。
+    /// 本番の保持の削除は [`banto_tstore::PruneAction::Evacuate`] で、消す代わりに退避へ移す。
+    /// [`crate::archive::prune`]）。
+    pub async fn prune_data_files_checked_as<F, Fut>(
+        &self,
+        retention_days: u32,
+        today: banto_tstore::LocalDate,
+        action: &banto_tstore::PruneAction,
+        may_delete: F,
+    ) -> Result<banto_tstore::PruneReport, banto_tstore::TstoreError>
+    where
+        F: FnMut(banto_tstore::DataFileInfo) -> Fut + Send,
+        Fut: std::future::Future<Output = bool> + Send,
+    {
         // 停止と直列（`stop` が同じゲートを先に取る）。ゲートの下で書き手を
         // 掴む間は停止の close が待つ。書き手が既に無ければ（停止済み・
         // 起動前）、書き手としてファイルを開いている者は居ない。
@@ -2367,12 +2390,12 @@ impl CollectorService {
         // （握った版は付随の `-wal`・`-shm` も消す）。
         if let Some(writer) = self.inner.ctx.writer().and_then(|weak| weak.upgrade()) {
             return writer
-                .prune_files_checked(retention_days, today, may_delete)
+                .prune_files_checked_as(retention_days, today, action, may_delete)
                 .await;
         }
         let place = self.inner.ctx.data_place();
         place
-            .prune_files_checked(retention_days, today, &[], may_delete)
+            .prune_files_checked_as(retention_days, today, &[], action, may_delete)
             .await
     }
 
