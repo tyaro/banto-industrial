@@ -1,12 +1,14 @@
 [package]
 name = "banto-alarm-server-core"
-description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status。判定（P3）と API の本体（P4）は後の段"
+description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）。Hub の購読（P3b）と API の本体（P4）は後の段"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# 警報の状態機械（P1）。この crate は入力を当てて保存し、書けたら確定するだけ。
+banto-alarm = { path = "../../../crates/banto-alarm" }
 # 設計 §7.1 の SQLite。開き方（WAL・外部キー・無ければ作る）は Hub・ChronoGazer と同じ
 # `banto_storage::connect_sqlite` を使い、migration は `sqlx::migrate!`（Hub の
 # `migrations-sqlite/` と同じ置き方）。
@@ -16,14 +18,15 @@ sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "macros", "mig
 banto-instance-lock = { path = "../../../crates/banto-instance-lock" }
 # `GET /api/v1/status`。Hub・ChronoGazer と同じ版。
 axum = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # 設定ファイル `banto-alarm-server.toml`（`deny_unknown_fields`）。banto-hub-sink と同じ
 # 1 系（Cargo.lock に既にある）。
 toml = "1"
-# 履歴の id と session id（ランダムな UUID v4 の形）。Hub・ChronoGazer と同じ workspace の版。
+# 履歴の id と session id（ランダムな UUID v4 の形）、イベントと occurrence の id（UUID v7）。
+# Hub・ChronoGazer と同じ workspace の版（`uuid` の crate は足さない）。
 getrandom = { workspace = true }
 
 [dev-dependencies]

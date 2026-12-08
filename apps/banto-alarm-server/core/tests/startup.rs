@@ -114,3 +114,131 @@ async fn a_non_loopback_listen_is_refused_before_touching_the_data_dir() {
     );
     assert!(!data_dir.exists(), "断るときはデータのフォルダを作らない");
 }
+
+// ---- P3a: 判定の task（仮の定義のファイル・入力の口・status・再起動の後の復元） ----
+
+use banto_alarm::{AckOutcome, Quality, TagValue};
+use banto_alarm_server_core::api::EngineState;
+use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
+
+fn write_definitions(dir: &std::path::Path, on_delay_ms: u64) {
+    std::fs::write(
+        dir.join(DEFINITIONS_FILE_NAME),
+        format!(
+            r#"{{"alarms":{{"alarm-1":{{"source":{{"kind":"bit","tag":"T1","activeWhen":true}},"onDelayMs":{on_delay_ms},"ackMode":"manual"}}}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn bit_value(active: bool) -> AlarmInput {
+    AlarmInput::Value(HubValue {
+        tag: "T1".into(),
+        value: Some(TagValue::Bool(active)),
+        quality: Quality::Good,
+        source_timestamp_ms: None,
+        resolved: true,
+    })
+}
+
+async fn status_engine(addr: SocketAddr) -> serde_json::Value {
+    let (_, body) = get(addr, "/api/v1/status").await;
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["engine"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn definitions_without_a_hub_id_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_definitions(dir.path(), 0);
+    let err = start(config(dir.path())).await.unwrap_err();
+    assert!(matches!(err, StartError::DefinitionsWithoutHubId), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    write_definitions(dir.path(), 0);
+    let mut cfg = config(dir.path());
+    cfg.hub_id = Some("hub-a".into());
+
+    let server = start(cfg.clone()).await.unwrap();
+    assert_eq!(server.engine_status().state, EngineState::Running);
+    let input = server.input().expect("定義があれば入力の口がある");
+    input.request(bit_value(true)).await.unwrap();
+    assert_eq!(status_engine(server.local_addr()).await["state"], "running");
+    input
+        .request(AlarmInput::Connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    let engine = status_engine(server.local_addr()).await;
+    assert_eq!(engine["state"], "unavailable", "{engine}");
+    assert_eq!(engine["reason"], "disconnected", "{engine}");
+    server.shutdown().await.unwrap();
+
+    // 最後の状態の occurrence を DB から読む。
+    let pool = banto_alarm_server_core::store::open(dir.path())
+        .await
+        .unwrap();
+    let (occurrence, recurrence): (String, i64) = sqlx::query_as(
+        "SELECT occurrence, recurrence FROM events WHERE kind = 'occurred' AND hub_id = 'hub-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // 再起動: 通信の状態は持ち越さず、発報中・未確認の回は戻る（同じ回へ ACK が届く）。
+    let server = start(cfg).await.unwrap();
+    assert_eq!(server.status().session.generation, 2);
+    assert_eq!(status_engine(server.local_addr()).await["state"], "running");
+    let input = server.input().unwrap();
+    let ack = |recurrence: i64| AlarmInput::Ack {
+        condition: "alarm-1".into(),
+        occurrence: occurrence.clone(),
+        recurrence: u32::try_from(recurrence).unwrap(),
+        user: "operator".into(),
+    };
+    assert_eq!(
+        input.request(ack(recurrence + 1)).await.unwrap(),
+        Some(AckOutcome::OtherOccurrence)
+    );
+    assert_eq!(
+        input.request(ack(recurrence)).await.unwrap(),
+        Some(AckOutcome::Accepted)
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_task_fires_the_on_delay_timer_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    write_definitions(dir.path(), 100);
+    let mut cfg = config(dir.path());
+    cfg.hub_id = Some("hub-a".into());
+    let server = start(cfg).await.unwrap();
+    server
+        .input()
+        .unwrap()
+        .request(bit_value(true))
+        .await
+        .unwrap();
+
+    let pool = banto_alarm_server_core::store::open(dir.path())
+        .await
+        .unwrap();
+    let mut occurred = 0_i64;
+    for _ in 0..100 {
+        occurred = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = 'occurred'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if occurred > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    pool.close().await;
+    assert_eq!(occurred, 1, "発生待ちの満了で発報する");
+    server.shutdown().await.unwrap();
+}

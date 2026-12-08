@@ -20,6 +20,15 @@
 //!   状態・イベントの表は §7.1 に沿って作るだけで、書き込みは P3 以降。
 //! - **HTTP**（[`api`]）: `GET /api/v1/status` だけ。
 //!
+//! ## P3a で足したもの
+//!
+//! - **判定を回す部分**（[`runtime`]）: 入力の口（Hub の値・通信の状態・ACK）→
+//!   `banto-alarm` の Engine → イベントと最後の状態を 1 つのトランザクションで保存
+//!   （[`store::write_transition`]）→ 書けたときだけ確定。起動のときに最後の状態から戻す。
+//! - **仮の定義**（[`definitions`]）: データのフォルダの `alarm-definitions.json`。P5 の
+//!   適用の API で消す。
+//! - status の `engine` は判定の task の今の状態（動作中・未適用・評価不能と理由）。
+//!
 //! ## 認証が入るまで外に出さない
 //!
 //! 認証（設計 U1、P4）が入るまで、status は認証なしで返す。その代わり待ち受けは
@@ -36,15 +45,18 @@
 //!
 //! ## 後の段で足すもの
 //!
-//! 値の取り込みと判定（P3、`banto-tagclient` の購読 → `banto-alarm` の状態機械）、
+//! Hub の購読（P3b、`banto-tagclient` の購読を [`runtime::InputSender`] につなぐ・
+//! `hub_id` の照合・再接続の照合）、
 //! snapshot・配信・ACK・履歴の API と認証（P4）、定義の適用の API（P5）、Windows
 //! サービスの登録と設定ファイルの保護された置き場（P7。今は Hub の sink のような ACL の
 //! 確かめはしない）。
 
 pub mod api;
 pub mod config;
+pub mod definitions;
 mod ids;
 pub mod lock;
+pub mod runtime;
 pub mod server;
 pub mod store;
 

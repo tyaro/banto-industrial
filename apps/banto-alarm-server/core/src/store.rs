@@ -13,10 +13,20 @@
 //!
 //! どちらも 1 文で書く（SQLite が書き込みを直列にするので、二重起動を [`crate::lock`] が
 //! 断れなかった場合でも、同じ世代番号を 2 度出さず、履歴の id を 2 度決めない）。
+//!
+//! P3a で足したもの（設計 §7.1）:
+//!
+//! - **判定の結果**（[`write_transition`]）: Engine が返したイベント（表 `events`）と、
+//!   変わった condition の最後の状態（表 `condition_states`、`banto_alarm::LastState` の
+//!   JSON）を **1 つのトランザクション**で書く。どれか 1 文でも失敗したら全部を戻す
+//!   （呼ぶ側はそのとき `Engine::commit` しない。[`crate::runtime`]）。
+//! - **最後の状態の読み出し**（[`load_condition_states`]）: 起動のときの復元に使う。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use banto_alarm::{Event, EventKind, LastState, Unavailable};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -42,6 +52,173 @@ pub enum StoreError {
     Sql(#[from] sqlx::Error),
     #[error("id を作る乱数が取れません: {0}")]
     Random(getrandom::Error),
+    #[error("condition {alarm_id} の最後の状態を読めません: {message}")]
+    BadState { alarm_id: String, message: String },
+    #[error("JSON にできません: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// イベントの発生元（設計 §7.2: 警報サーバーの出来事は `alarmServer`）。
+pub const EVENT_SOURCE: &str = "alarmServer";
+
+/// `hub_id` の condition の最後の状態を読む（起動のときの復元）。
+pub async fn load_condition_states(
+    pool: &SqlitePool,
+    hub_id: &str,
+) -> Result<BTreeMap<String, LastState>, StoreError> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT alarm_id, state FROM condition_states WHERE hub_id = ?")
+            .bind(hub_id)
+            .fetch_all(pool)
+            .await?;
+    rows.into_iter()
+        .map(|(alarm_id, state)| match serde_json::from_str(&state) {
+            Ok(state) => Ok((alarm_id, state)),
+            Err(err) => Err(StoreError::BadState {
+                alarm_id,
+                message: err.to_string(),
+            }),
+        })
+        .collect()
+}
+
+/// 判定の結果を 1 つのトランザクションで書く（モジュール doc）。
+///
+/// - `states`: 書き換える condition の最後の状態（`None` は行を消す）。
+/// - `events`: Engine が返した順のまま（`events.seq` がその順になる）。
+///
+/// 書く前にイベントの id（UUID v7）を全部作り、乱数が取れなければ何も書かない。
+pub async fn write_transition(
+    pool: &SqlitePool,
+    hub_id: &str,
+    states: &[(String, Option<LastState>)],
+    events: &[Event],
+    updated_at_ms: i64,
+) -> Result<(), StoreError> {
+    if states.is_empty() && events.is_empty() {
+        return Ok(());
+    }
+    let mut rows = Vec::with_capacity(events.len());
+    for event in events {
+        let id = crate::ids::uuid_v7(event.at_wall_ms).map_err(StoreError::Random)?;
+        rows.push(EventRow::new(id, event)?);
+    }
+    let mut states_json = Vec::with_capacity(states.len());
+    for (alarm_id, state) in states {
+        let json = state.as_ref().map(serde_json::to_string).transpose()?;
+        states_json.push((alarm_id, json));
+    }
+
+    // 読んでから書く文は無いが、Hub の sink と同じく書き込みのロックを最初に取る。
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for (alarm_id, json) in &states_json {
+        match json {
+            Some(json) => {
+                sqlx::query(
+                    "INSERT INTO condition_states (hub_id, alarm_id, state, updated_at_ms) \
+                     VALUES (?, ?, ?, ?) \
+                     ON CONFLICT (hub_id, alarm_id) DO UPDATE SET \
+                     state = excluded.state, updated_at_ms = excluded.updated_at_ms",
+                )
+                .bind(hub_id)
+                .bind(alarm_id.as_str())
+                .bind(json)
+                .bind(updated_at_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM condition_states WHERE hub_id = ? AND alarm_id = ?")
+                    .bind(hub_id)
+                    .bind(alarm_id.as_str())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+    for row in &rows {
+        sqlx::query(
+            "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
+             kind, alarm_id, occurrence, recurrence, value, quality, actor, detail) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&row.event_id)
+        .bind(row.wall_time_ms)
+        .bind(row.observed_time_ms)
+        .bind(EVENT_SOURCE)
+        .bind(hub_id)
+        .bind(&row.kind)
+        .bind(&row.alarm_id)
+        .bind(&row.occurrence)
+        .bind(row.recurrence)
+        .bind(&row.value)
+        .bind(row.quality)
+        .bind(&row.actor)
+        .bind(&row.detail)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `events` の 1 行。
+struct EventRow {
+    event_id: String,
+    wall_time_ms: i64,
+    observed_time_ms: Option<i64>,
+    kind: String,
+    alarm_id: Option<String>,
+    occurrence: Option<String>,
+    recurrence: Option<i64>,
+    value: Option<String>,
+    quality: Option<&'static str>,
+    actor: Option<String>,
+    detail: String,
+}
+
+impl EventRow {
+    fn new(event_id: String, event: &Event) -> Result<Self, StoreError> {
+        let detail = serde_json::to_value(&event.kind)?;
+        let kind = detail
+            .get("kind")
+            .and_then(|kind| kind.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let (judgement, quality, actor) = match &event.kind {
+            EventKind::Occurred { judgement, .. }
+            | EventKind::Reoccurred { judgement, .. }
+            | EventKind::Returned { judgement } => (Some(judgement), Some("good"), None),
+            EventKind::Acked { user } => (None, None, Some(user.clone())),
+            // 始まりだけに品質を残す（終わりは次に good の値が届いたときとは限らない）。
+            EventKind::UnavailableStarted { reason } => {
+                let quality = match reason {
+                    Unavailable::Stale => Some("stale"),
+                    Unavailable::Bad => Some("bad"),
+                    _ => None,
+                };
+                (None, quality, None)
+            }
+            _ => (None, None, None),
+        };
+        let value = judgement
+            .and_then(|judgement| judgement.value.as_ref())
+            .map(serde_json::to_string)
+            .transpose()?;
+        Ok(Self {
+            event_id,
+            wall_time_ms: event.at_wall_ms,
+            observed_time_ms: judgement.and_then(|judgement| judgement.source_timestamp_ms),
+            kind,
+            alarm_id: event.condition.clone(),
+            occurrence: event.occurrence.clone(),
+            recurrence: event.recurrence.map(i64::from),
+            value,
+            quality,
+            actor,
+            detail: detail.to_string(),
+        })
+    }
 }
 
 /// DB を開いて migration を当てる。
@@ -89,7 +266,7 @@ pub async fn begin_session(pool: &SqlitePool) -> Result<SessionInfo, StoreError>
     Ok(SessionInfo { id, generation })
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))

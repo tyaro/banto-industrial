@@ -1,0 +1,556 @@
+//! P3a の受入（設計 §10 の P3 のうち Hub を使わずに確かめられるもの）: 判定を回す部分に
+//! 時刻を渡して直接入力を入れ、SQLite の中身と Engine の状態を見る。
+//!
+//! - 発報・復帰・遅延（on delay）・初期値待ち・stale/bad の評価不能・通信断で直前の状態を保持
+//! - DB に書けないときは確定しない（SQLite の trigger で書き込みを失敗させる）
+//! - 再起動の後に最後の状態から戻す（発報 → 復帰 → 再発報 → ACK の回を混同しない）
+
+use std::collections::BTreeMap;
+
+use banto_alarm::{
+    AckMode, AckOutcome, ConditionSpec, DisplayState, EngineUnavailable, Input, Now, Quality,
+    Source, TagValue, Unavailable,
+};
+use banto_alarm_server_core::api::{EngineState, UnavailableReason};
+use banto_alarm_server_core::runtime::{
+    AlarmInput, AlarmRuntime, HubConnection, HubValue, ProcessError,
+};
+use banto_alarm_server_core::store::{self, StoreError};
+use banto_alarm_server_core::SessionInfo;
+use sqlx::SqlitePool;
+
+const HUB: &str = "hub-a";
+const ALARM: &str = "alarm-1";
+const TAG: &str = "Line1.Fault";
+
+fn bit(on_delay_ms: u64, ack_mode: AckMode) -> BTreeMap<String, ConditionSpec> {
+    BTreeMap::from([(
+        ALARM.to_owned(),
+        ConditionSpec {
+            source: Source::Bit {
+                tag: TAG.to_owned(),
+                active_when: true,
+            },
+            on_delay_ms,
+            off_delay_ms: 0,
+            ack_mode,
+        },
+    )])
+}
+
+fn at(mono_ms: u64) -> Now {
+    Now {
+        mono_ms,
+        wall_ms: 1_700_000_000_000 + i64::try_from(mono_ms).unwrap(),
+    }
+}
+
+fn value_q(quality: Quality, value: Option<bool>) -> Input {
+    AlarmInput::Value(HubValue {
+        tag: TAG.to_owned(),
+        value: value.map(TagValue::Bool),
+        quality,
+        source_timestamp_ms: Some(1_600_000_000_000),
+        resolved: true,
+    })
+    .to_engine_input()
+}
+
+fn value(active: bool) -> Input {
+    value_q(Quality::Good, Some(active))
+}
+
+fn connection(connection: HubConnection) -> Input {
+    AlarmInput::Connection(connection).to_engine_input()
+}
+
+fn ack(occurrence: &str, recurrence: u32) -> Input {
+    AlarmInput::Ack {
+        condition: ALARM.to_owned(),
+        occurrence: occurrence.to_owned(),
+        recurrence,
+        user: "operator".to_owned(),
+    }
+    .to_engine_input()
+}
+
+async fn open(dir: &std::path::Path) -> (SqlitePool, SessionInfo) {
+    let pool = store::open(dir).await.unwrap();
+    let session = store::begin_session(&pool).await.unwrap();
+    (pool, session)
+}
+
+async fn runtime(
+    pool: &SqlitePool,
+    session: &SessionInfo,
+    specs: &BTreeMap<String, ConditionSpec>,
+) -> AlarmRuntime {
+    AlarmRuntime::start(pool.clone(), HUB, session, specs, at(0))
+        .await
+        .unwrap()
+}
+
+/// events の (kind, occurrence, recurrence) を通番の順に。
+async fn events(pool: &SqlitePool) -> Vec<(String, Option<String>, Option<i64>)> {
+    sqlx::query_as("SELECT kind, occurrence, recurrence FROM events ORDER BY seq")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn kinds(pool: &SqlitePool) -> Vec<String> {
+    events(pool).await.into_iter().map(|row| row.0).collect()
+}
+
+/// condition_states の行（JSON）。
+async fn last_state(pool: &SqlitePool) -> Option<serde_json::Value> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM condition_states WHERE hub_id = ? AND alarm_id = ?")
+            .bind(HUB)
+            .bind(ALARM)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    state.map(|state| serde_json::from_str(&state).unwrap())
+}
+
+/// event_id・source・hub_id・value・quality・wall_time_ms・observed_time_ms・detail。
+type EventColumns = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    Option<i64>,
+    String,
+);
+
+fn display(runtime: &AlarmRuntime) -> DisplayState {
+    runtime.engine().condition(ALARM).unwrap().state.display()
+}
+
+fn occurrence(runtime: &AlarmRuntime) -> (String, u32) {
+    let state = &runtime.engine().condition(ALARM).unwrap().state;
+    (state.occurrence.clone().unwrap(), state.recurrence)
+}
+
+#[tokio::test]
+async fn it_occurs_returns_and_is_acked_and_writes_events_and_the_last_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    assert_eq!(rt.status().state, EngineState::Running);
+
+    rt.process(at(10), &value(false)).await.unwrap();
+    assert!(
+        kinds(&pool).await.is_empty(),
+        "最初の不成立はイベントにしない"
+    );
+
+    rt.process(at(20), &value(true)).await.unwrap();
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    let (occ, rec) = occurrence(&rt);
+    assert_eq!(rec, 0);
+    let row: EventColumns = sqlx::query_as(
+        "SELECT event_id, source, hub_id, value, quality, wall_time_ms, observed_time_ms, \
+             detail FROM events",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(&row.0[14..15], "7", "UUID v7: {}", row.0);
+    assert_eq!(row.1, "alarmServer");
+    assert_eq!(row.2.as_deref(), Some(HUB));
+    assert_eq!(row.3.as_deref(), Some("true"));
+    assert_eq!(row.4, "good");
+    assert_eq!(row.5, at(20).wall_ms);
+    assert_eq!(row.6, Some(1_600_000_000_000));
+    let detail: serde_json::Value = serde_json::from_str(&row.7).unwrap();
+    assert_eq!(detail["kind"], "occurred");
+    assert_eq!(detail["sound"], "continuous");
+    let state = last_state(&pool).await.unwrap();
+    assert_eq!(state["active"], true);
+    assert_eq!(state["acked"], false);
+    assert_eq!(state["occurrence"], occ.as_str());
+    assert_eq!(state["orderKey"]["generation"], 1);
+
+    rt.process(at(30), &value(false)).await.unwrap();
+    assert_eq!(display(&rt), DisplayState::ReturnedUnacked);
+    assert_eq!(
+        rt.process(at(40), &ack(&occ, 0)).await.unwrap(),
+        Some(AckOutcome::Accepted)
+    );
+    assert_eq!(display(&rt), DisplayState::Normal);
+    assert_eq!(kinds(&pool).await, ["occurred", "returned", "acked"]);
+    let actor: Option<String> = sqlx::query_scalar("SELECT actor FROM events WHERE kind = 'acked'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(actor.as_deref(), Some("operator"));
+    let state = last_state(&pool).await.unwrap();
+    assert_eq!(state["active"], false);
+    assert_eq!(state["acked"], true);
+}
+
+#[tokio::test]
+async fn the_on_delay_holds_the_occurrence_until_it_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
+
+    // 成立してすぐ不成立 → 発報しない。
+    rt.process(at(0), &value(true)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(1_000));
+    rt.process(at(500), &value(false)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), None);
+    assert!(kinds(&pool).await.is_empty());
+
+    // 成立が続けば満了で発報する。
+    rt.process(at(600), &value(true)).await.unwrap();
+    rt.process(at(1_599), &Input::TimerExpired).await.unwrap();
+    assert!(kinds(&pool).await.is_empty());
+    assert_eq!(last_state(&pool).await.unwrap()["active"], false);
+    rt.process(at(1_600), &Input::TimerExpired).await.unwrap();
+    assert_eq!(kinds(&pool).await, ["occurred"]);
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+}
+
+#[tokio::test]
+async fn it_waits_for_the_first_good_value_and_marks_stale_and_bad_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+
+    // 起動の直後は初期値待ち（イベントは書かない）。
+    let state = &rt.engine().condition(ALARM).unwrap().state;
+    assert_eq!(state.unavailable, Some(Unavailable::InitialValue));
+    assert!(kinds(&pool).await.is_empty());
+
+    rt.process(at(10), &value(true)).await.unwrap();
+    let (occ, _) = occurrence(&rt);
+
+    // stale: 評価不能。発報中のまま。
+    rt.process(at(20), &value_q(Quality::Stale, Some(false)))
+        .await
+        .unwrap();
+    let state = &rt.engine().condition(ALARM).unwrap().state;
+    assert_eq!(state.unavailable, Some(Unavailable::Stale));
+    assert!(state.active);
+    let quality: Option<String> =
+        sqlx::query_scalar("SELECT quality FROM events WHERE kind = 'unavailableStarted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(quality.as_deref(), Some("stale"));
+    assert_eq!(last_state(&pool).await.unwrap()["unavailable"], "stale");
+
+    // bad: 理由が変わる。発報中のまま。
+    rt.process(at(30), &value_q(Quality::Bad, None))
+        .await
+        .unwrap();
+    let state = &rt.engine().condition(ALARM).unwrap().state;
+    assert_eq!(state.unavailable, Some(Unavailable::Bad));
+    assert!(state.active);
+
+    // good の値で判定に戻る。同じ回のまま。
+    rt.process(at(40), &value(true)).await.unwrap();
+    let state = &rt.engine().condition(ALARM).unwrap().state;
+    assert_eq!(state.unavailable, None);
+    assert_eq!(occurrence(&rt), (occ, 0));
+    let kinds = kinds(&pool).await;
+    assert_eq!(kinds.first().map(String::as_str), Some("occurred"));
+    assert_eq!(kinds.last().map(String::as_str), Some("unavailableEnded"));
+    assert!(
+        !kinds[1..].iter().any(|kind| kind == "occurred"),
+        "{kinds:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_disconnect_keeps_the_previous_state_and_reports_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(true)).await.unwrap();
+    let occ = occurrence(&rt);
+
+    rt.process(at(20), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    assert_eq!(rt.status().state, EngineState::Unavailable);
+    assert_eq!(rt.status().reason, Some(UnavailableReason::Disconnected));
+    // 通信断の間に届いた値では判定しない。
+    rt.process(at(30), &value(false)).await.unwrap();
+    rt.process(at(40), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    assert_eq!(occurrence(&rt), occ);
+    assert_eq!(
+        kinds(&pool).await,
+        ["occurred", "engineUnavailableStarted"],
+        "Engine 単位の理由はイベントを 1 件だけ"
+    );
+    let row: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT hub_id, alarm_id FROM events WHERE kind = 'engineUnavailableStarted'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (Some(HUB.to_owned()), None));
+
+    // 戻ったら初期値待ちから。値がまだ発報なら同じ回のまま（新しいイベントは書かない）。
+    rt.process(at(50), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    assert_eq!(rt.status().state, EngineState::Running);
+    assert_eq!(
+        rt.engine().condition(ALARM).unwrap().state.unavailable,
+        Some(Unavailable::InitialValue)
+    );
+    rt.process(at(60), &value(true)).await.unwrap();
+    assert_eq!(occurrence(&rt), occ);
+    assert_eq!(
+        kinds(&pool).await,
+        [
+            "occurred",
+            "engineUnavailableStarted",
+            "engineUnavailableEnded"
+        ]
+    );
+}
+
+async fn count_events(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn nothing_is_committed_when_the_db_refuses_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(false)).await.unwrap();
+    let before_engine = rt.engine().clone();
+    let before_state = last_state(&pool).await;
+
+    // イベントの行を断る: 先に書いた最後の状態も戻る。
+    sqlx::query(
+        "CREATE TRIGGER refuse_events BEFORE INSERT ON events \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = rt.process(at(20), &value(true)).await.unwrap_err();
+    assert!(
+        matches!(err, ProcessError::Store(StoreError::Sql(_))),
+        "{err}"
+    );
+    assert_eq!(rt.engine(), &before_engine, "書けなければ前の状態のまま");
+    assert_eq!(last_state(&pool).await, before_state);
+    assert_eq!(count_events(&pool).await, 0);
+    assert!(rt.status().store_error.is_some());
+
+    // 書けるようになれば、次の入力で発報する。
+    sqlx::query("DROP TRIGGER refuse_events")
+        .execute(&pool)
+        .await
+        .unwrap();
+    rt.process(at(30), &value(true)).await.unwrap();
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    assert_eq!(kinds(&pool).await, ["occurred"]);
+    assert!(rt.status().store_error.is_none());
+
+    // 2 件のイベントの 2 件目だけを断る: 1 件目も戻る。
+    rt.process(at(40), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_second BEFORE INSERT ON events \
+         WHEN NEW.kind = 'engineUnavailableStarted' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before_engine = rt.engine().clone();
+    let before_events = count_events(&pool).await;
+    rt.process(at(50), &connection(HubConnection::ReceiveLost))
+        .await
+        .unwrap_err();
+    assert_eq!(rt.engine(), &before_engine);
+    assert_eq!(
+        rt.engine().unavailable(),
+        Some(EngineUnavailable::Disconnected)
+    );
+    assert_eq!(count_events(&pool).await, before_events);
+
+    // 最後の状態の行を断る: 同じトランザクションのイベントも書かれない。
+    sqlx::query("DROP TRIGGER refuse_second")
+        .execute(&pool)
+        .await
+        .unwrap();
+    rt.process(at(60), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_states BEFORE UPDATE ON condition_states \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    rt.process(at(70), &value(true)).await.unwrap(); // 初期値待ちから戻るだけ（行は同じ）
+    let before_engine = rt.engine().clone();
+    let before_events = count_events(&pool).await;
+    let (occ, rec) = occurrence(&rt);
+    rt.process(at(80), &ack(&occ, rec)).await.unwrap_err();
+    assert_eq!(rt.engine(), &before_engine);
+    assert_eq!(count_events(&pool).await, before_events);
+    assert_eq!(last_state(&pool).await.unwrap()["acked"], false);
+}
+
+/// 発報 → 復帰 → 再発報 までを 1 つ目の起動で書く。
+async fn occur_return_reoccur(rt: &mut AlarmRuntime) -> String {
+    rt.process(at(10), &value(true)).await.unwrap();
+    let (occ, rec) = occurrence(rt);
+    assert_eq!(rec, 0);
+    rt.process(at(20), &value(false)).await.unwrap();
+    rt.process(at(30), &value(true)).await.unwrap();
+    assert_eq!(
+        occurrence(rt),
+        (occ.clone(), 1),
+        "未確認の回の再発報は同じ回の第 2 回"
+    );
+    occ
+}
+
+#[tokio::test]
+async fn an_acked_recurrence_is_restored_after_a_restart_without_mixing_up_the_rounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let specs = bit(0, AckMode::Manual);
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &specs).await;
+    let occ = occur_return_reoccur(&mut rt).await;
+    // 第 1 回への ACK は断る。第 2 回への ACK を受ける。
+    assert_eq!(
+        rt.process(at(40), &ack(&occ, 0)).await.unwrap(),
+        Some(AckOutcome::OtherOccurrence)
+    );
+    assert_eq!(
+        rt.process(at(50), &ack(&occ, 1)).await.unwrap(),
+        Some(AckOutcome::Accepted)
+    );
+    drop(rt);
+    pool.close().await;
+
+    // 再起動: 新しい session で、最後の状態から戻す。
+    let (pool, session) = open(dir.path()).await;
+    assert_eq!(session.generation, 2);
+    let mut rt = runtime(&pool, &session, &specs).await;
+    let state = &rt.engine().condition(ALARM).unwrap().state;
+    assert!(state.active);
+    assert!(state.acked);
+    assert_eq!(state.occurrence.as_deref(), Some(occ.as_str()));
+    assert_eq!(state.recurrence, 1);
+    assert_eq!(state.unavailable, Some(Unavailable::InitialValue));
+    assert_eq!(
+        state.order_key.unwrap().generation,
+        1,
+        "発生の順の鍵は前の session のまま"
+    );
+    assert_eq!(display(&rt), DisplayState::ActiveAcked);
+
+    // 履歴: 同じ occurrence の第 1 回と第 2 回が分かれて残る。
+    let first = (Some(occ.clone()), Some(0));
+    let second = (Some(occ.clone()), Some(1));
+    let rows: Vec<_> = events(&pool)
+        .await
+        .into_iter()
+        .map(|(kind, o, r)| (kind, (o, r)))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("occurred".to_owned(), first.clone()),
+            ("returned".to_owned(), first),
+            ("reoccurred".to_owned(), second.clone()),
+            ("acked".to_owned(), second),
+        ]
+    );
+
+    // 戻した後も回を混同しない。
+    assert_eq!(
+        rt.process(at(10), &ack(&occ, 0)).await.unwrap(),
+        Some(AckOutcome::OtherOccurrence)
+    );
+    assert_eq!(
+        rt.process(at(20), &ack(&occ, 1)).await.unwrap(),
+        Some(AckOutcome::AlreadyAcked)
+    );
+    // 値がまだ発報なら同じ回のまま。復帰して再び成立したら新しい occurrence。
+    rt.process(at(30), &value(true)).await.unwrap();
+    assert_eq!(occurrence(&rt), (occ.clone(), 1));
+    rt.process(at(40), &value(false)).await.unwrap();
+    assert_eq!(display(&rt), DisplayState::Normal);
+    rt.process(at(50), &value(true)).await.unwrap();
+    let (next, rec) = occurrence(&rt);
+    assert_ne!(next, occ);
+    assert_eq!(rec, 0);
+    let order_key = rt
+        .engine()
+        .condition(ALARM)
+        .unwrap()
+        .state
+        .order_key
+        .unwrap();
+    assert_eq!(order_key.generation, 2);
+}
+
+#[tokio::test]
+async fn an_unacked_recurrence_is_restored_and_only_the_second_round_can_be_acked() {
+    let dir = tempfile::tempdir().unwrap();
+    let specs = bit(0, AckMode::Manual);
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &specs).await;
+    let occ = occur_return_reoccur(&mut rt).await;
+    drop(rt);
+    pool.close().await;
+
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &specs).await;
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    assert_eq!(occurrence(&rt), (occ.clone(), 1));
+    assert_eq!(
+        rt.process(at(10), &ack(&occ, 0)).await.unwrap(),
+        Some(AckOutcome::OtherOccurrence)
+    );
+    assert_eq!(
+        rt.process(at(20), &ack(&occ, 1)).await.unwrap(),
+        Some(AckOutcome::Accepted)
+    );
+    let last: (String, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT kind, occurrence, recurrence FROM events ORDER BY seq DESC")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(last, ("acked".to_owned(), Some(occ), Some(1)));
+    assert_eq!(last_state(&pool).await.unwrap()["acked"], true);
+}
+
+#[tokio::test]
+async fn rows_of_alarms_not_in_the_definitions_are_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(true)).await.unwrap();
+    drop(rt);
+
+    let rt = runtime(&pool, &session, &BTreeMap::new()).await;
+    assert_eq!(rt.status().state, EngineState::NotApplied);
+    assert!(last_state(&pool).await.is_some());
+}
