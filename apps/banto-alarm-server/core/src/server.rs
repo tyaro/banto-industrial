@@ -14,9 +14,13 @@ use sqlx::SqlitePool;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::api::{self, AppState, EngineState, EngineStatus, Status};
+use tokio::sync::watch;
+
+use crate::api::{self, AppState, EngineStatus, Status};
 use crate::config::{Config, ConfigError};
+use crate::definitions::{self, DefinitionsError};
 use crate::lock::{self, LockError};
+use crate::runtime::{self, AlarmRuntime, Clock, InputSender, RuntimeError};
 use crate::store::{self, StoreError};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +36,15 @@ pub enum StartError {
     Lock(#[from] LockError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Definitions(#[from] DefinitionsError),
+    #[error(
+        "警報の定義（{}）がありますが hub_id が設定されていません（定義は hub_id に結びます）",
+        definitions::DEFINITIONS_FILE_NAME
+    )]
+    DefinitionsWithoutHubId,
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
     #[error("{addr} で待ち受けられません: {source}")]
     Bind {
         addr: SocketAddr,
@@ -46,10 +59,19 @@ pub struct RunningServer {
     status: Status,
     stop: Option<oneshot::Sender<()>>,
     serve: JoinHandle<std::io::Result<()>>,
+    engine: Option<EngineTask>,
+    engine_status: watch::Receiver<EngineStatus>,
     pool: SqlitePool,
     // 最後に放す（DB を閉じた後。`shutdown` は明示的に落とし、落としただけのときもフィールドの
     // 順で `pool` の後になる）。
     lock: Option<InstanceLockGuard>,
+}
+
+/// 判定の task（定義があるときだけ）。
+struct EngineTask {
+    input: InputSender,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<AlarmRuntime>,
 }
 
 impl std::fmt::Debug for RunningServer {
@@ -72,7 +94,18 @@ impl RunningServer {
         &self.status
     }
 
-    /// 止める: HTTP を閉じ（処理中の応答は返し切る）→ DB を閉じ → 排他を放す。
+    /// 判定の入力の口（定義が無ければ `None`）。P3b で tagclient の購読をつなぐ。
+    pub fn input(&self) -> Option<InputSender> {
+        self.engine.as_ref().map(|engine| engine.input.clone())
+    }
+
+    /// 今の判定の Engine の状態（`GET /api/v1/status` の `engine`）。
+    pub fn engine_status(&self) -> EngineStatus {
+        self.engine_status.borrow().clone()
+    }
+
+    /// 止める: HTTP を閉じ（処理中の応答は返し切る）→ 判定の task を止める → DB を閉じ →
+    /// 排他を放す。
     pub async fn shutdown(mut self) -> std::io::Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -81,6 +114,11 @@ impl RunningServer {
             Ok(result) => result,
             Err(join) => Err(std::io::Error::other(join.to_string())),
         };
+        if let Some(engine) = self.engine.take() {
+            let _ = engine.stop.send(());
+            drop(engine.input);
+            let _ = engine.task.await;
+        }
         self.pool.close().await;
         drop(self.lock.take());
         served
@@ -94,6 +132,11 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
         path: config.data_dir.clone(),
         source,
     })?;
+    // 仮の定義（P5 で消す。`definitions` のモジュール doc）。
+    let specs = definitions::load(&config.data_dir)?.filter(|specs| !specs.is_empty());
+    if specs.is_some() && config.hub_id.is_none() {
+        return Err(StartError::DefinitionsWithoutHubId);
+    }
     let guard = lock::acquire(&config.data_dir, lock::HOST_KIND_CONSOLE)?;
 
     let pool = store::open(&config.data_dir).await?;
@@ -109,6 +152,27 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
             pool.close().await;
             return Err(err.into());
         }
+    };
+
+    // 判定の Engine（定義があるときだけ）: 定義を与え、最後の状態から戻す。
+    let clock = Clock::new();
+    let runtime = match (&specs, &config.hub_id) {
+        (Some(specs), Some(hub_id)) => {
+            match AlarmRuntime::start(pool.clone(), hub_id.clone(), &session, specs, clock.now())
+                .await
+            {
+                Ok(runtime) => Some(runtime),
+                Err(err) => {
+                    pool.close().await;
+                    return Err(err.into());
+                }
+            }
+        }
+        _ => None,
+    };
+    let engine_status = match &runtime {
+        Some(runtime) => runtime.subscribe_status(),
+        None => watch::channel(EngineStatus::not_applied()).1,
     };
 
     let listener = match tokio::net::TcpListener::bind(config.listen).await {
@@ -137,12 +201,11 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
         hub_id: config.hub_id.clone(),
         history_id,
         session,
-        engine: EngineStatus {
-            state: EngineState::NotApplied,
-        },
+        engine: engine_status.borrow().clone(),
     };
     let app = api::router(Arc::new(AppState {
         status: status.clone(),
+        engine: engine_status.clone(),
     }));
     let (stop, stopped) = oneshot::channel::<()>();
     let serve = tokio::spawn(async move {
@@ -153,11 +216,19 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
             .await
     });
 
+    let engine = runtime.map(|runtime| {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (input, task) = runtime::spawn(runtime, clock, stopped);
+        EngineTask { input, stop, task }
+    });
+
     Ok(RunningServer {
         local_addr,
         status,
         stop: Some(stop),
         serve,
+        engine,
+        engine_status,
         pool,
         lock: Some(guard),
     })
