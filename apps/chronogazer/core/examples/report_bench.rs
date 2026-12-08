@@ -25,7 +25,7 @@
 //! ```text
 //! report_bench generate <dir>                  # <dir> を空から作る（設定 DB・帳票・tstore の SQLite）
 //! report_bench close    <dir> full|partial     # 日を締めて 2 段目へ書き出す（SQLite は残す）
-//! report_bench prune    <dir>                  # tstore の SQLite を消す（保持の削除の代わり）
+//! report_bench copy-archived <src> <dst>       # 設定 DB と 2 段目だけを空の <dst> へ写す（SQLite は写さない）
 //! report_bench sizes    <dir>                  # SQLite・Parquet の大きさ
 //! report_bench read     <dir> daily|monthly|yearly   # 1 回計算し、1 行の JSON を出す
 //! ```
@@ -35,9 +35,12 @@
 //!
 //! 安全: `generate` は空のフォルダにだけ作り、目印 `.report-bench`（日数・作った tstore のデータファイルの
 //! 一覧・帳票の id の JSON）を置く。`close` は目印の中身と `<dir>/data` の記録ファイル（`.sqlite3`）の一致を
-//! 確かめてから締め（誤りならフォルダを変えずに止まる）、目印へ巡回の結果を追記する。`prune` は目印が無い・
-//! close の記録が無い・失敗がある・書き出した日の数が作った日の数と合わないときは 1 件も消さずに止まり、
-//! 消すのは目印に載ったデータファイルとその `-wal`・`-shm` だけ（設定 DB・2 段目は消さない）。
+//! 確かめてから締め（誤りならフォルダを変えずに止まる）、目印へ巡回の結果を追記する。`copy-archived` は
+//! `<src>` を一切変えない（削除もしない）。`<src>` に目印が無い・close の記録が無い・失敗がある・書き出した日の
+//! 数が作った日の数と合わない・すでに写しのときは断り、`<dst>` は存在しないか空のフォルダだけ。写すのは設定 DB
+//! （とその `-wal`・`-shm`）・2 段目のフォルダ（`data/archive` 以下、配置を保つ）・目印だけで、tstore の
+//! `.sqlite3`（と `-wal`・`-shm`）は写さない。写した先の目印には「SQLite なしの写し」の印が付き、`close`・
+//! `copy-archived` を断る。
 //! メモリの計測は Windows だけ（ほかは `null`）。
 //!
 //! 実行は release で: `cargo build --release -p chronogazer-core --example report_bench`。
@@ -153,6 +156,9 @@ struct Marker {
     yearly_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closed: Option<Closed>,
+    /// `copy-archived` で作った「SQLite なしの写し」の印（写しの先では `close`・`copy-archived` を断る）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sqlite_free_copy: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -197,6 +203,9 @@ fn close_check(marker: Option<&str>, present: &[String]) -> Result<Marker, Strin
     if m.files.is_empty() {
         return Err("目印のファイルの一覧が空".into());
     }
+    if m.sqlite_free_copy {
+        return Err("SQLite なしの写しは締められない".into());
+    }
     for f in &m.files {
         check_file_name(f)?;
     }
@@ -219,9 +228,21 @@ fn close_check(marker: Option<&str>, present: &[String]) -> Result<Marker, Strin
     Ok(m)
 }
 
-/// `prune` が消してよいファイル名（目印のデータファイルとその `-wal`・`-shm` だけ）。
-fn prune_plan(marker: Option<&Marker>, present: &[String]) -> Result<Vec<String>, String> {
-    let m = marker.ok_or("目印（.report-bench）が無い: この道具が作ったデータではない")?;
+/// `copy-archived` の写す一覧（`<src>` からの相対パス、`/` 区切り。目印は別に書く）。
+/// 断る: 目印が無い・形が違う・写し・close の記録が無い・失敗がある・日数の不一致・`dst_entries` が空でない。
+/// `src_top` は `<src>` 直下の名前、`archive_files` は `data/` 以下の 2 段目のファイル（`data/` からの相対）。
+/// 返すのは設定 DB（と `-wal`・`-shm`）と `data/<ARCHIVE_DIR>/…` だけ。`.sqlite3` は入れない。
+fn copy_plan(
+    marker: Option<&str>,
+    src_top: &[String],
+    archive_files: &[String],
+    dst_entries: &[String],
+) -> Result<Vec<String>, String> {
+    let text = marker.ok_or("目印（.report-bench）が無い: この道具が作ったデータではない")?;
+    let m: Marker = serde_json::from_str(text).map_err(|e| format!("目印の形が違う: {e}"))?;
+    if m.sqlite_free_copy {
+        return Err("<src> がすでに SQLite なしの写し".into());
+    }
     let closed = m.closed.as_ref().ok_or("close の記録が無い")?;
     if closed.failed != 0 {
         return Err(format!("close に失敗が {} 件ある", closed.failed));
@@ -232,13 +253,23 @@ fn prune_plan(marker: Option<&Marker>, present: &[String]) -> Result<Vec<String>
             closed.exported, m.days
         ));
     }
-    let mut out = Vec::new();
-    for f in &m.files {
-        check_file_name(f)?;
-        for cand in [f.clone(), format!("{f}-wal"), format!("{f}-shm")] {
-            if present.contains(&cand) {
-                out.push(cand);
-            }
+    if !dst_entries.is_empty() {
+        return Err("<dst> が空でない".into());
+    }
+    if !src_top.iter().any(|n| n == DB_NAME) {
+        return Err(format!("<src> に設定 DB（{DB_NAME}）が無い"));
+    }
+    let mut out = vec![DB_NAME.to_string()];
+    for suffix in ["-wal", "-shm"] {
+        let n = format!("{DB_NAME}{suffix}");
+        if src_top.contains(&n) {
+            out.push(n);
+        }
+    }
+    let prefix = format!("{ARCHIVE_DIR}/");
+    for f in archive_files {
+        if f.starts_with(&prefix) && !f.contains(".sqlite3") {
+            out.push(format!("{DATA_DIR}/{f}"));
         }
     }
     Ok(out)
@@ -493,6 +524,7 @@ async fn generate(dir: PathBuf) {
         monthly_id: seeded.monthly_id,
         yearly_id: seeded.yearly_id,
         closed: None,
+        sqlite_free_copy: false,
     };
     std::fs::write(marker_path(&dir), serde_json::to_string(&marker).unwrap()).unwrap();
     println!(
@@ -536,18 +568,52 @@ async fn close(dir: PathBuf, mode: &str) {
     );
 }
 
-fn prune(dir: PathBuf) {
-    let data = data_dir(&dir);
-    let present = list_names(&data);
-    let marker: Option<Marker> = read_marker_text(&dir).and_then(|t| serde_json::from_str(&t).ok());
-    let victims = match prune_plan(marker.as_ref(), &present) {
-        Ok(v) => v,
-        Err(e) => panic!("prune を断る（1 件も消さない）: {e}"),
+/// フォルダ以下のファイルの相対パス（`/` 区切り）。
+fn walk_files(root: &Path, rel: &str, out: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
+        return;
     };
-    for n in &victims {
-        std::fs::remove_file(data.join(n)).unwrap();
+    for e in rd {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().to_string();
+        let r = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        if e.path().is_dir() {
+            walk_files(root, &r, out);
+        } else {
+            out.push(r);
+        }
     }
-    println!("{{\"cmd\":\"prune\",\"removed\":{}}}", victims.len());
+}
+
+/// `<src>` は読むだけ（変えない）。`<dst>` は存在しないか空のフォルダだけ。
+fn copy_archived(src: PathBuf, dst: PathBuf) {
+    let data = data_dir(&src);
+    let mut archive_files = Vec::new();
+    walk_files(&data, "", &mut archive_files);
+    let dst_entries = list_names(&dst);
+    let plan = match copy_plan(
+        read_marker_text(&src).as_deref(),
+        &list_names(&src),
+        &archive_files,
+        &dst_entries,
+    ) {
+        Ok(p) => p,
+        Err(e) => panic!("copy-archived を断る（何も写さない）: {e}"),
+    };
+    let mut marker: Marker = serde_json::from_str(&read_marker_text(&src).unwrap()).unwrap();
+    for rel in &plan {
+        let to = dst.join(rel);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src.join(rel), to).unwrap();
+    }
+    marker.sqlite_free_copy = true;
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(marker_path(&dst), serde_json::to_string(&marker).unwrap()).unwrap();
+    println!("{{\"cmd\":\"copy-archived\",\"copied\":{}}}", plan.len());
 }
 
 /// フォルダ以下のファイルの数と大きさ（バイト）。
@@ -662,10 +728,10 @@ async fn main() {
     match args.get(1).map(String::as_str) {
         Some("generate") => generate(PathBuf::from(&args[2])).await,
         Some("close") => close(PathBuf::from(&args[2]), &args[3]).await,
-        Some("prune") => prune(PathBuf::from(&args[2])),
+        Some("copy-archived") => copy_archived(PathBuf::from(&args[2]), PathBuf::from(&args[3])),
         Some("sizes") => sizes(PathBuf::from(&args[2])),
         Some("read") => read(PathBuf::from(&args[2]), &args[3]).await,
-        _ => eprintln!("usage: report_bench generate|close|prune|sizes|read ..."),
+        _ => eprintln!("usage: report_bench generate|close|copy-archived|sizes|read ..."),
     }
 }
 
@@ -673,40 +739,82 @@ async fn main() {
 mod tests {
     use super::*;
 
-    fn marker(closed: Option<(u64, u64)>) -> Marker {
-        Marker {
+    fn marker_text(closed: Option<(u64, u64)>, copy: bool) -> String {
+        serde_json::to_string(&Marker {
             days: 2,
             files: vec!["a.sqlite3".into()],
             daily_id: 1,
             monthly_id: 2,
             yearly_id: 3,
             closed: closed.map(|(exported, failed)| Closed { exported, failed }),
-        }
+            sqlite_free_copy: copy,
+        })
+        .unwrap()
     }
 
-    fn present() -> Vec<String> {
-        ["a.sqlite3", "a.sqlite3-wal", "a.sqlite3-shm", "other.db"]
+    fn top() -> Vec<String> {
+        [DB_NAME, "chronogazer.db-wal", ".report-bench", "data"]
             .map(String::from)
             .to_vec()
     }
 
-    #[test]
-    fn prune_refuses_without_a_full_clean_close() {
-        assert!(prune_plan(None, &present()).is_err());
-        assert!(prune_plan(Some(&marker(None)), &present()).is_err());
-        assert!(prune_plan(Some(&marker(Some((2, 1)))), &present()).is_err());
-        assert!(prune_plan(Some(&marker(Some((1, 0)))), &present()).is_err());
+    fn arch() -> Vec<String> {
+        [
+            "a.sqlite3",
+            "a.sqlite3-wal",
+            "archive/g1/2025-01-01.parquet",
+            "archive/g1/2025-01-01.done",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    fn ok_marker() -> String {
+        marker_text(Some((2, 0)), false)
     }
 
     #[test]
-    fn prune_deletes_only_listed_files_and_their_wal_shm() {
-        let v = prune_plan(Some(&marker(Some((2, 0)))), &present()).unwrap();
-        assert_eq!(v, ["a.sqlite3", "a.sqlite3-wal", "a.sqlite3-shm"]);
+    fn copy_refuses_without_a_full_clean_close() {
+        let plan = |m: Option<&str>| copy_plan(m, &top(), &arch(), &[]);
+        assert!(plan(None).is_err());
+        assert!(plan(Some("{}")).is_err());
+        assert!(plan(Some(&marker_text(None, false))).is_err());
+        assert!(plan(Some(&marker_text(Some((2, 1)), false))).is_err());
+        assert!(plan(Some(&marker_text(Some((1, 0)), false))).is_err());
+        assert!(plan(Some(&marker_text(Some((2, 0)), true))).is_err());
+        assert!(plan(Some(&ok_marker())).is_ok());
+    }
+
+    #[test]
+    fn copy_refuses_a_non_empty_destination() {
+        let m = ok_marker();
+        assert!(copy_plan(Some(&m), &top(), &arch(), &["x".to_string()]).is_err());
+    }
+
+    #[test]
+    fn copy_lists_db_and_archive_but_never_sqlite() {
+        let v = copy_plan(Some(&ok_marker()), &top(), &arch(), &[]).unwrap();
+        assert_eq!(
+            v,
+            [
+                "chronogazer.db",
+                "chronogazer.db-wal",
+                "data/archive/g1/2025-01-01.parquet",
+                "data/archive/g1/2025-01-01.done"
+            ]
+        );
+        assert!(v.iter().all(|n| !n.contains(".sqlite3")));
+    }
+
+    #[test]
+    fn a_copy_cannot_be_closed() {
+        let text = marker_text(Some((2, 0)), true);
+        assert!(close_check(Some(&text), &["a.sqlite3".to_string()]).is_err());
     }
 
     #[test]
     fn close_check_refuses_a_mismatched_folder() {
-        let text = serde_json::to_string(&marker(None)).unwrap();
+        let text = marker_text(None, false);
         assert!(close_check(Some(&text), &["a.sqlite3".to_string()]).is_ok());
         assert!(close_check(None, &[]).is_err());
         assert!(close_check(Some("{}"), &[]).is_err());
