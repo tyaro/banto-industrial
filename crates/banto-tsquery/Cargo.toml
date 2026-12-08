@@ -20,6 +20,8 @@ banto-tstore = { path = "../banto-tstore" }
 # #1306 読み出し ①: 締めた日の生の値を 2 段目（Parquet）からも読む（`TsQuery::with_archive`）。
 # banto-tarchive は banto-tstore に依存しないので循環しない。
 banto-tarchive = { path = "../banto-tarchive" }
+# #1232 段 4a: 帳票の完成版が使った元の記録（`UsedSources`）を core が JSON で DB に保存する。
+serde = { workspace = true }
 thiserror = { workspace = true }
 # Only "sqlite" (this crate never touches Postgres/MySQL) + "runtime-tokio"
 # (async pool, matching banto-tstore's own choice) - no `macros`/`migrate`:
@@ -37,3 +39,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # 握った置き場（`DataPlace::Managed`）で読む試験（#623 PR7、`tests/managed_place.rs`）。
 banto-safe-root = { path = "../banto-safe-root" }
 tempfile = { workspace = true }
+serde_json = { workspace = true }

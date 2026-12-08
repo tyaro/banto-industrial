@@ -83,9 +83,17 @@
 //! **元の選び方**だけで、値全体のスナップショットではない: Tstore へ回した元は読む時に開き直し
 //! （id で差し替えを断る規則 `open_tstore_source` はそのまま）、その後に同じ id へ書き足された
 //! 行も読む。2 段目へ回した元は最初の印を使い続ける。同じ帳票の中でも元によって更新の見え方が
-//! 違いうるので、帳票の完成版の元の確定（#1232 段 4）にはこのセッションをそのまま使わない。セッションは
+//! 違いうるので、帳票の完成版の元の確定（#1232 段 4）にはこのセッションの値をそのまま信じず、
+//! 使った元の記録（下）で「全部 2 段目から読んだ」ときだけ完成させる。セッションは
 //! 1 回の要求の外へ持ち出さない（要求の間で覚えない。ファイルの大きさ・時刻で覚える形は入れない）。
 //! [`crate::TsQuery::read_rows`] は呼ぶたびに使い捨てのセッションを作るので、今までと同じ。
+//!
+//! ## 使った元の記録（#1232 段 4a）
+//!
+//! 窓ごとに、その窓で作った読み分けと、グループごとに実際に読む元（`collect_pieces` の元）・
+//! 読めない元（`find_gaps`）をセッションに記録する（[`crate::RowsSession::used_sources`]。形・
+//! 比べ直しの規則・「全部 2 段目」の意味は [`mod@crate::used`]）。セッションの写しを使った窓でも、
+//! 記録はその読みが組み立てた一覧から取る。
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,6 +114,7 @@ use crate::error::TsQueryError;
 use crate::raw::visit_file_rows;
 use crate::types::{RawGap, RowRange, RowTag, RowValue, TagRows};
 use crate::units::SpanBuilder;
+use crate::used::{window_sources, GroupUse, UsedRecorder};
 
 /// さかのぼって前の値を探す 1 回の窓の幅。
 const LOOKBACK_STEP_MS: i64 = 86_400_000;
@@ -237,6 +246,7 @@ pub(crate) async fn read_rows(
     place: &DataPlace,
     root: &Arc<dyn ArchiveDir>,
     loads: &LoadCache,
+    used: &UsedRecorder,
     group_keys: &[String],
     tags: &[RowTag],
     rows: &[RowRange],
@@ -262,6 +272,7 @@ pub(crate) async fn read_rows(
         place,
         root,
         loads,
+        used,
         group_keys,
         &keys,
         first.start_ms,
@@ -286,6 +297,7 @@ pub(crate) async fn read_rows(
                 place,
                 root,
                 loads,
+                used,
                 group_keys,
                 &ring_keys,
                 chunk_start,
@@ -461,6 +473,7 @@ async fn read_window(
     place: &DataPlace,
     root: &Arc<dyn ArchiveDir>,
     loads: &LoadCache,
+    used: &UsedRecorder,
     group_keys: &[String],
     tag_keys: &[String],
     from_ms: i64,
@@ -521,6 +534,18 @@ async fn read_window(
     for query in &queries {
         pieces.push(query.collect_pieces().await?);
     }
+    // 使った元の記録（`crate::used`）: この窓で作った読み分けと、グループごとに読む元・読めない元。
+    let uses: Vec<GroupUse<'_>> = group_keys
+        .iter()
+        .zip(&pieces)
+        .zip(&gaps)
+        .map(|((group_key, pieces), gaps)| GroupUse {
+            group_key,
+            orders: pieces.iter().map(|p| p.order).collect(),
+            gaps,
+        })
+        .collect();
+    used.record(from_ms, end_ms, group_keys, window_sources(&routes, &uses));
 
     let mut runs = Runs::new(tag_keys.len());
     let mut units: Vec<ReadUnit> = Vec::new();
