@@ -8,12 +8,28 @@
 //!   "hub_id": null,
 //!   "history_id": "…",
 //!   "session": { "id": "…", "generation": 3 },
-//!   "engine": { "state": "unavailable", "reason": "disconnected" }
+//!   "engine": {
+//!     "state": "reconciling",
+//!     "pending_reconcile": 2,
+//!     "unavailable_conditions": { "initial_value": 2, "stale": 0, "bad": 1, "unresolved": 0,
+//!                                 "no_value": 0, "type_mismatch": 0, "non_finite": 0 }
+//!   },
+//!   "hub": { "connection": "live", "observed_hub_id": "…", "hub_id_matches": false }
 //! }
 //! ```
 //!
-//! `engine.state` は `not_applied`（定義が無い）・`running`（判定している）・
-//! `unavailable`（Engine 単位の評価不能。`reason` は `disconnected`・`receive_lost`）。
+//! `engine.state` は `not_applied`（定義が無い）・`reconciling`（起動の後・Engine 単位の
+//! 評価不能が明けた後、定義が参照するタグの最初の値をまだ全部は判定して保存し終えていない。
+//! `pending_reconcile` が残りのタグの数）・`running`（照合し終えて判定している）・
+//! `unavailable`（Engine 単位の評価不能。`reason` は `disconnected`・`receive_lost`・
+//! `hub_mismatch`）。`pending_reconcile` は Engine 単位の評価不能の間は出さない。
+//! `unavailable_conditions` は condition 単位の評価不能の数を理由ごとに出す（Engine の
+//! 状態とは別。`running` でも Bad・未解決の点はここに数える）。詳しくは
+//! [`crate::runtime`] の「照合し直し」。
+//! `hub` は Hub の購読（P3b）の今の様子（購読していなければ null）。`connection` は
+//! `banto-tagclient` の接続の状態の名前、`last_error` はその理由、`observed_hub_id` は
+//! つないだ Hub が返した `hub_id`、`hub_id_matches` はそれが設定と同じか（まだ確かめて
+//! いなければ null）。
 //! 判定の結果を保存できなかった直後は `store_error` に理由が入る（次に保存できたら消える）。
 
 use std::sync::Arc;
@@ -23,7 +39,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 
-use banto_alarm::EngineUnavailable;
+use banto_alarm::{EngineUnavailable, Unavailable};
 use tokio::sync::watch;
 
 use crate::store::SessionInfo;
@@ -34,7 +50,10 @@ use crate::store::SessionInfo;
 pub enum EngineState {
     /// 定義が適用されていない（判定していない）。
     NotApplied,
-    /// 判定している（condition ごとの初期値待ち・評価不能は含む）。
+    /// 起動の後・Engine 単位の評価不能が明けた後で、定義が参照するタグの最初の値を
+    /// まだ全部は判定して保存し終えていない（`pending_reconcile` が残り）。
+    Reconciling,
+    /// 照合し終えて判定している（condition 単位の評価不能は `unavailable_conditions`）。
     Running,
     /// Engine 単位の評価不能（直前の状態を持ったまま、新しい発報・復帰は起こさない）。
     Unavailable,
@@ -46,6 +65,8 @@ pub enum EngineState {
 pub enum UnavailableReason {
     Disconnected,
     ReceiveLost,
+    /// つないだ Hub の `hub_id` が設定と違う・返さない（P3b、設計 §3.3「別の Hub」）。
+    HubMismatch,
 }
 
 impl From<EngineUnavailable> for UnavailableReason {
@@ -53,6 +74,7 @@ impl From<EngineUnavailable> for UnavailableReason {
         match reason {
             EngineUnavailable::Disconnected => Self::Disconnected,
             EngineUnavailable::ReceiveLost => Self::ReceiveLost,
+            EngineUnavailable::HubMismatch => Self::HubMismatch,
         }
     }
 }
@@ -63,8 +85,42 @@ pub struct EngineStatus {
     pub state: EngineState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<UnavailableReason>,
+    /// 照合し直しの残りのタグの数（Engine 単位の評価不能・定義が無いときは出さない）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_reconcile: Option<usize>,
+    /// condition 単位の評価不能の数（定義が無いときは出さない）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_conditions: Option<UnavailableConditions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store_error: Option<String>,
+}
+
+/// condition 単位の評価不能の、理由ごとの数（`banto_alarm::Unavailable` の種類）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct UnavailableConditions {
+    pub initial_value: usize,
+    pub stale: usize,
+    pub bad: usize,
+    pub unresolved: usize,
+    pub no_value: usize,
+    pub type_mismatch: usize,
+    pub non_finite: usize,
+}
+
+impl UnavailableConditions {
+    /// 1 つ数える。
+    pub fn count(&mut self, reason: Unavailable) {
+        let slot = match reason {
+            Unavailable::InitialValue => &mut self.initial_value,
+            Unavailable::Stale => &mut self.stale,
+            Unavailable::Bad => &mut self.bad,
+            Unavailable::Unresolved => &mut self.unresolved,
+            Unavailable::NoValue => &mut self.no_value,
+            Unavailable::TypeMismatch => &mut self.type_mismatch,
+            Unavailable::NonFinite => &mut self.non_finite,
+        };
+        *slot += 1;
+    }
 }
 
 impl EngineStatus {
@@ -73,6 +129,8 @@ impl EngineStatus {
         Self {
             state: EngineState::NotApplied,
             reason: None,
+            pending_reconcile: None,
+            unavailable_conditions: None,
             store_error: None,
         }
     }
@@ -86,6 +144,17 @@ pub struct Status {
     pub history_id: String,
     pub session: SessionInfo,
     pub engine: EngineStatus,
+    pub hub: Option<HubLinkStatus>,
+}
+
+/// `hub` の欄（P3b。モジュール doc）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HubLinkStatus {
+    pub connection: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub observed_hub_id: Option<String>,
+    pub hub_id_matches: Option<bool>,
 }
 
 /// 口が読む状態。`status` は起動のときに決まり、`engine` は判定の task が変える。
@@ -93,6 +162,7 @@ pub struct Status {
 pub struct AppState {
     pub status: Status,
     pub engine: watch::Receiver<EngineStatus>,
+    pub hub: watch::Receiver<Option<HubLinkStatus>>,
 }
 
 /// ルーター。
@@ -105,5 +175,6 @@ pub fn router(state: Arc<AppState>) -> Router {
 async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
     let mut status = state.status.clone();
     status.engine = state.engine.borrow().clone();
+    status.hub = state.hub.borrow().clone();
     Json(status)
 }

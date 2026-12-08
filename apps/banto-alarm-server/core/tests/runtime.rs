@@ -140,7 +140,9 @@ async fn it_occurs_returns_and_is_acked_and_writes_events_and_the_last_state() {
     let dir = tempfile::tempdir().unwrap();
     let (pool, session) = open(dir.path()).await;
     let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
-    assert_eq!(rt.status().state, EngineState::Running);
+    // 起動の直後は、最初の値を判定して保存し終えるまで照合し直し。
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+    assert_eq!(rt.status().pending_reconcile, Some(1));
 
     rt.process(at(10), &value(false)).await.unwrap();
     assert!(
@@ -304,12 +306,18 @@ async fn a_disconnect_keeps_the_previous_state_and_reports_it_once() {
     rt.process(at(50), &connection(HubConnection::Live))
         .await
         .unwrap();
-    assert_eq!(rt.status().state, EngineState::Running);
+    // Live を保存しただけでは照合し終えていない（PR #1484 のレビュー）。
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+    assert_eq!(rt.status().pending_reconcile, Some(1));
     assert_eq!(
         rt.engine().condition(ALARM).unwrap().state.unavailable,
         Some(Unavailable::InitialValue)
     );
+    assert_eq!(rt.status().unavailable_conditions.unwrap().initial_value, 1);
     rt.process(at(60), &value(true)).await.unwrap();
+    assert_eq!(rt.status().state, EngineState::Running);
+    assert_eq!(rt.status().pending_reconcile, Some(0));
+    assert_eq!(rt.status().unavailable_conditions.unwrap().initial_value, 0);
     assert_eq!(occurrence(&rt), occ);
     assert_eq!(
         kinds(&pool).await,
@@ -632,4 +640,303 @@ async fn rows_of_alarms_not_in_the_definitions_are_left_alone() {
     let rt = runtime(&pool, &session, &BTreeMap::new()).await;
     assert_eq!(rt.status().state, EngineState::NotApplied);
     assert!(last_state(&pool).await.is_some());
+}
+
+/// P3b の `apply`: 保存に失敗した値は持って入れ直し、照合し直し終えたら（書くものが
+/// 無くても）異常を消す。`process` を直接呼んだ失敗（捨てた入力）とは扱いが違う。
+#[tokio::test]
+async fn apply_keeps_a_failed_value_and_clears_the_error_once_it_is_reconciled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    let input = |active: bool| {
+        AlarmInput::Value(HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        })
+    };
+    rt.apply(at(10), &input(false)).await.unwrap();
+
+    // 発報の保存に失敗: 値を持ち、異常のまま。
+    refuse_events(&pool).await;
+    rt.apply(at(20), &input(true)).await.unwrap_err();
+    assert!(rt.has_pending());
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+
+    // 値が変わらなくても、入れ直しで発報して異常を消す。
+    rt.retry_pending(at(30)).await.unwrap();
+    assert!(!rt.has_pending());
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    assert!(rt.status().store_error.is_none());
+
+    // 持っていた値を、同じタグの新しい値が置き換えて照合し直したら（書くものが無くても）消す。
+    let (occ, rec) = occurrence(&rt);
+    rt.apply(
+        at(40),
+        &AlarmInput::Ack {
+            condition: ALARM.to_owned(),
+            occurrence: occ,
+            recurrence: rec,
+            user: "operator".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    rt.apply(at(50), &input(false)).await.unwrap(); // 復帰（確認済み → 正常）
+    refuse_events(&pool).await;
+    rt.apply(at(60), &input(true)).await.unwrap_err();
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+    rt.apply(at(70), &input(false)).await.unwrap(); // 変化なし（DB に触れない）
+    assert!(!rt.has_pending());
+    assert_eq!(display(&rt), DisplayState::Normal);
+    assert!(rt.status().store_error.is_none());
+}
+
+/// events の (kind, 「評価不能の間に変わった」の印) を通番の順に。
+async fn marks(pool: &SqlitePool) -> Vec<(String, bool)> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT kind, detail FROM events ORDER BY seq")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    rows.into_iter()
+        .map(|(kind, detail)| {
+            let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+            let marked = detail.get("changedWhileUnavailable") == Some(&serde_json::json!(true));
+            (kind, marked)
+        })
+        .collect()
+}
+
+fn marked_of(rows: &[(String, bool)], kind: &str) -> Vec<bool> {
+    rows.iter()
+        .filter(|row| row.0 == kind)
+        .map(|row| row.1)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_mark_survives_a_bad_value_after_a_reconnect_until_the_first_good_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(true)).await.unwrap();
+
+    // 切断の前は発報中 → 再接続の直後は Bad → 次の Good で OFF: 復帰に印が付く。
+    rt.process(at(20), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    rt.process(at(30), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    rt.process(at(40), &value_q(Quality::Bad, None))
+        .await
+        .unwrap();
+    rt.process(at(50), &value(false)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "returned"), [true], "{rows:?}");
+
+    // その後の変化には付かない。
+    rt.process(at(60), &value(true)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert!(!rows.last().unwrap().1, "{rows:?}");
+}
+
+#[tokio::test]
+async fn the_mark_follows_the_delay_started_by_the_first_good_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut specs = bit(1_000, AckMode::Manual);
+    specs.get_mut(ALARM).unwrap().off_delay_ms = 1_000;
+    let mut rt = runtime(&pool, &session, &specs).await;
+    rt.process(at(0), &value(true)).await.unwrap();
+    rt.process(at(1_000), &Input::TimerExpired).await.unwrap();
+    assert_eq!(marked_of(&marks(&pool).await, "occurred"), [false]);
+
+    // 再接続の後の最初の値で復帰待ちが始まる: 満了で出た復帰に印が付く。
+    rt.process(at(1_100), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    rt.process(at(1_200), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    rt.process(at(1_300), &value(false)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(2_300));
+    rt.process(at(2_300), &Input::TimerExpired).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "returned"), [true], "{rows:?}");
+
+    // 再接続の後の最初の値で始まった発生待ちが取り消されたら印は消え、後の発生には付かない。
+    rt.process(at(2_400), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    rt.process(at(2_500), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    rt.process(at(2_600), &value(true)).await.unwrap();
+    rt.process(at(2_700), &value(false)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), None);
+    rt.process(at(2_800), &value(true)).await.unwrap();
+    rt.process(at(3_800), &Input::TimerExpired).await.unwrap();
+    let rows = marks(&pool).await;
+    let last = rows.last().unwrap();
+    assert!(last.0 == "occurred" || last.0 == "reoccurred", "{rows:?}");
+    assert!(!last.1, "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_bad_value_ends_reconciling_and_is_counted_apart_from_the_engine_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    assert_eq!(rt.status().pending_reconcile, None, "未接続の間は出さない");
+    rt.process(at(20), &connection(HubConnection::Live))
+        .await
+        .unwrap();
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+
+    // Bad の値も判定して保存したら照合し終えた。評価不能は condition の数に出る。
+    rt.process(at(30), &value_q(Quality::Bad, Some(true)))
+        .await
+        .unwrap();
+    let status = rt.status();
+    assert_eq!(status.state, EngineState::Running);
+    assert_eq!(status.reason, None);
+    assert_eq!(status.pending_reconcile, Some(0));
+    let unavailable = status.unavailable_conditions.unwrap();
+    assert_eq!(unavailable.bad, 1);
+    assert_eq!(unavailable.initial_value, 0);
+}
+
+/// 保存できなかった切断は、後から来た Live に置き換えられず、Live の前に当たる。前の接続の
+/// 待ちは満了せずに消え、初期値待ちから判定し直す（PR #1484 のレビュー）。
+#[tokio::test]
+async fn a_disconnect_that_failed_to_save_is_applied_before_the_next_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
+    let input = |active: bool| {
+        AlarmInput::Value(HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        })
+    };
+    rt.apply(at(10), &input(false)).await.unwrap();
+    rt.apply(at(20), &input(true)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(1_020));
+
+    // 切断の保存に失敗し、書けないまま再接続と今の値が来る: まだ当てない。
+    refuse_events(&pool).await;
+    rt.apply(
+        at(100),
+        &AlarmInput::Connection(HubConnection::Disconnected),
+    )
+    .await
+    .unwrap_err();
+    rt.apply(at(200), &AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap_err();
+    rt.apply(at(300), &input(true)).await.unwrap_err();
+    // 前の接続の待ちの満了を過ぎても確定しない。
+    rt.retry_pending(at(1_500)).await.unwrap_err();
+    assert!(rt.has_pending());
+    assert_eq!(display(&rt), DisplayState::Pending, "まだ確定しない");
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+
+    // 書けるようになったら、切断（届いた時刻で）→ Live → 値の順に当たる。前の待ちは
+    // 満了せずに消え、初期値待ちから数え直す。
+    rt.retry_pending(at(2_000)).await.unwrap();
+    assert!(!rt.has_pending());
+    let kinds = kinds(&pool).await;
+    assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
+    assert!(
+        kinds.iter().any(|k| k == "engineUnavailableStarted"),
+        "{kinds:?}"
+    );
+    assert_eq!(rt.engine().next_due_ms(), Some(3_000));
+    assert_eq!(rt.status().state, EngineState::Running);
+    assert!(rt.status().store_error.is_none());
+
+    // 満了で出た発生には通信断の印が付く。
+    rt.process(at(3_000), &Input::TimerExpired).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "occurred"), [true], "{rows:?}");
+}
+
+/// 前の世代の ON で発生待ち → 期限の前に受けた切断の保存に失敗 → 期限を過ぎて DB が戻る →
+/// 新しい世代の最初の値は OFF。切断は受けた時刻で当てるので、古い待ちは満了せず発生を
+/// 保存しない。新しい最初の値を保存するまで照合し直しのまま（PR #1484 のオーナーの再レビュー）。
+/// `live_first` なら、DB が戻る前に Live が届く（持っている切断を上書きしない）。
+async fn a_delay_does_not_expire_across_a_failed_disconnect(live_first: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
+    let input = |active: bool| {
+        AlarmInput::Value(HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        })
+    };
+    rt.apply(at(10), &input(false)).await.unwrap();
+    rt.apply(at(20), &input(true)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(1_020));
+
+    refuse_events(&pool).await;
+    rt.apply(
+        at(100),
+        &AlarmInput::Connection(HubConnection::Disconnected),
+    )
+    .await
+    .unwrap_err();
+    if live_first {
+        rt.apply(at(200), &AlarmInput::Connection(HubConnection::Live))
+            .await
+            .unwrap_err();
+    }
+    allow_events(&pool).await;
+
+    // 期限（1020）を過ぎてから戻る。
+    rt.retry_pending(at(2_000)).await.unwrap();
+    if !live_first {
+        assert_eq!(rt.status().state, EngineState::Unavailable);
+        rt.apply(at(2_050), &AlarmInput::Connection(HubConnection::Live))
+            .await
+            .unwrap();
+    }
+    assert!(!rt.has_pending());
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+    assert_eq!(rt.engine().next_due_ms(), None);
+    let kinds_now = kinds(&pool).await;
+    assert!(!kinds_now.iter().any(|k| k == "occurred"), "{kinds_now:?}");
+
+    rt.apply(at(2_100), &input(false)).await.unwrap();
+    assert_eq!(rt.status().state, EngineState::Running);
+    assert_eq!(display(&rt), DisplayState::Normal);
+    let kinds_now = kinds(&pool).await;
+    assert!(!kinds_now.iter().any(|k| k == "occurred"), "{kinds_now:?}");
+}
+
+#[tokio::test]
+async fn a_delay_does_not_expire_across_a_failed_disconnect_received_before_its_due() {
+    a_delay_does_not_expire_across_a_failed_disconnect(false).await;
+}
+
+#[tokio::test]
+async fn a_delay_does_not_expire_across_a_failed_disconnect_even_if_live_comes_first() {
+    a_delay_does_not_expire_across_a_failed_disconnect(true).await;
 }

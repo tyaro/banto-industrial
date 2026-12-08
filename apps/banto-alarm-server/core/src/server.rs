@@ -16,9 +16,12 @@ use tokio::task::JoinHandle;
 
 use tokio::sync::watch;
 
-use crate::api::{self, AppState, EngineStatus, Status};
+use banto_alarm::{EngineUnavailable, Input};
+
+use crate::api::{self, AppState, EngineStatus, HubLinkStatus, Status};
 use crate::config::{Config, ConfigError};
 use crate::definitions::{self, DefinitionsError};
+use crate::hub::{self, HubLink, HubLinkError, RunningBridge};
 use crate::lock::{self, LockError};
 use crate::runtime::{self, AlarmRuntime, Clock, InputSender, RuntimeError};
 use crate::store::{self, StoreError};
@@ -45,6 +48,8 @@ pub enum StartError {
     DefinitionsWithoutHubId,
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Hub(#[from] HubLinkError),
     #[error("{addr} で待ち受けられません: {source}")]
     Bind {
         addr: SocketAddr,
@@ -61,6 +66,8 @@ pub struct RunningServer {
     serve: JoinHandle<std::io::Result<()>>,
     engine: Option<EngineTask>,
     engine_status: watch::Receiver<EngineStatus>,
+    hub_status: watch::Receiver<Option<HubLinkStatus>>,
+    bridge: Option<RunningBridge>,
     pool: SqlitePool,
     // 最後に放す（DB を閉じた後。`shutdown` は明示的に落とし、落としただけのときもフィールドの
     // 順で `pool` の後になる）。
@@ -94,7 +101,7 @@ impl RunningServer {
         &self.status
     }
 
-    /// 判定の入力の口（定義が無ければ `None`）。P3b で tagclient の購読をつなぐ。
+    /// 判定の入力の口（定義が無ければ `None`）。Hub の購読もここへ入れる（試験は直接入れる）。
     pub fn input(&self) -> Option<InputSender> {
         self.engine.as_ref().map(|engine| engine.input.clone())
     }
@@ -104,8 +111,13 @@ impl RunningServer {
         self.engine_status.borrow().clone()
     }
 
-    /// 止める: HTTP を閉じ（処理中の応答は返し切る）→ 判定の task を止める → DB を閉じ →
-    /// 排他を放す。
+    /// 今の Hub の購読の様子（`GET /api/v1/status` の `hub`。購読していなければ `None`）。
+    pub fn hub_status(&self) -> Option<HubLinkStatus> {
+        self.hub_status.borrow().clone()
+    }
+
+    /// 止める: HTTP を閉じ（処理中の応答は返し切る）→ Hub の購読を閉じる → 判定の task を
+    /// 止める → DB を閉じ → 排他を放す。
     pub async fn shutdown(mut self) -> std::io::Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -114,6 +126,9 @@ impl RunningServer {
             Ok(result) => result,
             Err(join) => Err(std::io::Error::other(join.to_string())),
         };
+        if let Some(bridge) = self.bridge.take() {
+            bridge.shutdown().await;
+        }
         if let Some(engine) = self.engine.take() {
             let _ = engine.stop.send(());
             drop(engine.input);
@@ -125,8 +140,20 @@ impl RunningServer {
     }
 }
 
-/// 起動する（crate doc「起動と終了の順」）。
+/// 起動する（crate doc「起動と終了の順」）。`[hub]` があれば `banto-tagclient` で購読する。
 pub async fn start(config: Config) -> Result<RunningServer, StartError> {
+    start_inner(config, None).await
+}
+
+/// [`start`] と同じだが、Hub の購読を差し替える（試験。`[hub]` の設定は使わない）。
+pub async fn start_with_hub_link(
+    config: Config,
+    link: HubLink,
+) -> Result<RunningServer, StartError> {
+    start_inner(config, Some(link)).await
+}
+
+async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningServer, StartError> {
     config.validate()?;
     std::fs::create_dir_all(&config.data_dir).map_err(|source| StartError::DataDir {
         path: config.data_dir.clone(),
@@ -158,9 +185,25 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
     let clock = Clock::new();
     let runtime = match (&specs, &config.hub_id) {
         (Some(specs), Some(hub_id)) => {
-            match AlarmRuntime::start(pool.clone(), hub_id.clone(), &session, specs, clock.now())
-                .await
-            {
+            let started =
+                AlarmRuntime::start(pool.clone(), hub_id.clone(), &session, specs, clock.now())
+                    .await;
+            // 起動の直後、Hub につながる前は Engine 単位の未接続（設計 §7.1「P3b で決めた
+            // こと」）。
+            let started = match started {
+                Ok(mut runtime) => runtime
+                    .process(
+                        clock.now(),
+                        &Input::EngineAvailability {
+                            unavailable: Some(EngineUnavailable::Disconnected),
+                        },
+                    )
+                    .await
+                    .map(|_| runtime)
+                    .map_err(RuntimeError::from),
+                Err(err) => Err(err),
+            };
+            match started {
                 Ok(runtime) => Some(runtime),
                 Err(err) => {
                     pool.close().await;
@@ -202,10 +245,13 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
         history_id,
         session,
         engine: engine_status.borrow().clone(),
+        hub: None,
     };
+    let (hub_status_tx, hub_status) = watch::channel::<Option<HubLinkStatus>>(None);
     let app = api::router(Arc::new(AppState {
         status: status.clone(),
         engine: engine_status.clone(),
+        hub: hub_status.clone(),
     }));
     let (stop, stopped) = oneshot::channel::<()>();
     let serve = tokio::spawn(async move {
@@ -216,11 +262,44 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
             .await
     });
 
+    // Hub の購読（定義と `[hub]` があるとき、または差し替えたとき）。
+    let tags = specs.as_ref().map(hub::referenced_tags).unwrap_or_default();
+    let bit_only = specs.as_ref().map(hub::bit_only_tags).unwrap_or_default();
+    let link = match (link, &config.hub, &runtime) {
+        (Some(link), _, Some(_)) => Some(link),
+        (None, Some(hub_config), Some(_)) => match HubLink::tagclient(hub_config, &tags) {
+            Ok(link) => Some(link),
+            Err(err) => {
+                let _ = stop.send(());
+                let _ = serve.await;
+                pool.close().await;
+                return Err(err.into());
+            }
+        },
+        (_, None, Some(_)) => {
+            eprintln!(
+                "banto-alarm-server: [hub] が設定されていないので Hub を購読しません（判定は未接続のまま）"
+            );
+            None
+        }
+        _ => None,
+    };
+
     let engine = runtime.map(|runtime| {
         let (stop, stopped) = oneshot::channel::<()>();
         let (input, task) = runtime::spawn(runtime, clock, stopped);
         EngineTask { input, stop, task }
     });
+    let bridge = match (link, &engine, &config.hub_id) {
+        (Some(link), Some(engine), Some(hub_id)) => Some(hub::spawn_bridge(
+            link,
+            hub_id.clone(),
+            bit_only,
+            engine.input.clone(),
+            hub_status_tx,
+        )),
+        _ => None,
+    };
 
     Ok(RunningServer {
         local_addr,
@@ -229,6 +308,8 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
         serve,
         engine,
         engine_status,
+        hub_status,
+        bridge,
         pool,
         lock: Some(guard),
     })

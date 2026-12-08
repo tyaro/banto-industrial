@@ -163,10 +163,31 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
     cfg.hub_id = Some("hub-a".into());
 
     let server = start(cfg.clone()).await.unwrap();
-    assert_eq!(server.engine_status().state, EngineState::Running);
+    // 起動の直後、Hub につながる前は Engine 単位の未接続（P3b）。
+    assert_eq!(server.engine_status().state, EngineState::Unavailable);
+    let engine = status_engine(server.local_addr()).await;
+    assert_eq!(engine["reason"], "disconnected", "{engine}");
     let input = server.input().expect("定義があれば入力の口がある");
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    // Live を保存しただけでは照合し終えていない（PR #1484 のレビュー）。
+    let engine = status_engine(server.local_addr()).await;
+    assert_eq!(engine["state"], "reconciling", "{engine}");
+    assert_eq!(engine["pending_reconcile"], 1, "{engine}");
+    assert_eq!(
+        engine["unavailable_conditions"]["initial_value"], 1,
+        "{engine}"
+    );
     input.request(bit_value(true)).await.unwrap();
-    assert_eq!(status_engine(server.local_addr()).await["state"], "running");
+    let engine = status_engine(server.local_addr()).await;
+    assert_eq!(engine["state"], "running", "{engine}");
+    assert_eq!(engine["pending_reconcile"], 0, "{engine}");
+    assert_eq!(
+        engine["unavailable_conditions"]["initial_value"], 0,
+        "{engine}"
+    );
     input
         .request(AlarmInput::Connection(HubConnection::Disconnected))
         .await
@@ -191,7 +212,10 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
     // 再起動: 通信の状態は持ち越さず、発報中・未確認の回は戻る（同じ回へ ACK が届く）。
     let server = start(cfg).await.unwrap();
     assert_eq!(server.status().session.generation, 2);
-    assert_eq!(status_engine(server.local_addr()).await["state"], "running");
+    assert_eq!(
+        status_engine(server.local_addr()).await["state"],
+        "unavailable"
+    );
     let input = server.input().unwrap();
     let ack = |recurrence: i64| AlarmInput::Ack {
         condition: "alarm-1".into(),
@@ -217,12 +241,12 @@ async fn the_task_fires_the_on_delay_timer_by_itself() {
     let mut cfg = config(dir.path());
     cfg.hub_id = Some("hub-a".into());
     let server = start(cfg).await.unwrap();
-    server
-        .input()
-        .unwrap()
-        .request(bit_value(true))
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
         .await
         .unwrap();
+    input.request(bit_value(true)).await.unwrap();
 
     let pool = banto_alarm_server_core::store::open(dir.path())
         .await

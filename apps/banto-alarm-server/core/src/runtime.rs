@@ -15,15 +15,57 @@
 //! の成功では消さない。値・接続・ACK など試し直さない入力の保存に失敗すると
 //! `dropped_since_failure` を立て、P3a では消さない（その警報は未発報のまま見えるため）。
 //! 待ちの満了は task が試し直すので、その失敗だけならこの印は立てず、試し直しが書けたら消える。
-//! P3b で、失敗した分に関わる最新の値を照合し直して保存し終えたときに消す口を作る。
+//! P3b の [`AlarmRuntime::apply`] は値・通信の状態の失敗を捨てずに持つ（下の「保存に失敗した入力」）ので、
+//! この印を立てない。持っている入力を入れ直して保存し終えたら（書くものが無くても）消す。
+//! [`AlarmRuntime::process`] を直接呼んで失敗した入力（入れ直さない）は P3a のまま印を立てる。
 //!
-//! ## 入力の口（P3b でつなぐ所）
+//! ## 入力の口
 //!
 //! Hub の値（タグ・値・品質・観測の時刻・catalog で解決できたか）と通信の状態を
-//! [`AlarmInput`] で受ける。P3b で `banto-tagclient` の購読をこの口につなぐ（`hub_id` の
-//! 照合・再接続の照合もそこ）。試験は口へ直接値を入れる。口は tokio の channel で、
+//! [`AlarmInput`] で受ける。`banto-tagclient` の購読は [`crate::hub`] がこの口につなぐ
+//! （P3b。`hub_id` の照合・再接続の照合もそこ）。試験は口へ直接値を入れる。口は tokio の channel で、
 //! [`InputSender::send`] は待たずに渡すだけ、[`InputSender::request`] は処理し終えて
 //! 保存の結果（ACK なら結果）が出るまで待つ。
+//!
+//! ## 保存に失敗した入力（P3b）
+//!
+//! 値と通信の状態の入力は、保存に失敗しても捨てない（[`AlarmRuntime::apply`]）。タグごとに
+//! 最新の値を 1 つと、まだ当たっていない通信の状態の並びを持ち、次の入力の前と、task が
+//! [`RETRY_AFTER`] ごとに入れ直す。tagclient は値が変わったときだけ配るので、捨てると
+//! 値が変わらないかぎり判定が止まったままになる。通信の状態の入力が来たら、それより前の
+//! 値は持たない（前の接続の値で、つながったら今の値をまとめて入れ直すため。[`crate::hub`]）。
+//!
+//! 通信の状態は「最後の 1 つ」で置き換えない。保存できなかった切断（評価不能）の境目は
+//! 捨てずに保ち、後から来た `Live` はその後ろに並べて、切断を当ててから当てる（PR #1484 の
+//! レビュー）。Engine がまだ Live のまま `Live` だけを当てると、前の接続の待ちが消えず、
+//! 初期値待ちにも戻らないため。並びは `[評価不能]`・`[評価不能, Live]`・`[Live]` のどれかに
+//! まとめる（評価不能が続いたら種類は最後のもの、時刻は最初のもの）。評価不能は、それが
+//! 届いたときの時刻で当てる（後の時刻で当てると、切断の後に満了する待ちを先に確定して
+//! しまうため）。境目が残っている間は、値も待ちの満了も ACK も当てない（task は試し直しが
+//! 済むまで満了を入れず、ACK は失敗を返す）。
+//! ACK は持たない（呼んだ人に失敗を返す）。status の `store_error` は、持っている入力が
+//! 残っているかぎり消さない。入れ直して保存し終え、持っている入力が無くなったときに消す
+//! （入力の値が変わらなくても、復旧の後に判定し直してから異常を消す）。
+//!
+//! ## 評価不能の間に変わった印（P3b、設計 §3.2「再接続の後の照合」）
+//!
+//! Engine 単位の評価不能が明けた後、condition が最初に判定できた値（とその値で始まった
+//! 待ちの満了）で発生・再発報・復帰したら、そのイベントの `detail` に
+//! `"changedWhileUnavailable": true` を付ける（評価不能の間に変わったもので、正確な時刻は
+//! 分からない）。印は condition 単位の評価不能（初期値待ち・
+//! Bad・stale・欠け・未解決など）の間ずっと保ち、最初に判定できた値で外す。その値で
+//! 発生待ち・復帰待ち（on/off delay）が始まったら、待ちが成立する（そのイベントに印が
+//! 付く）か取り消されるまで引き継ぐ（PR #1484 のレビュー）。
+//!
+//! ## 照合し直し（P3b、PR #1484 のレビュー）
+//!
+//! 起動の直後と、Engine 単位の評価不能が明けたとき（Live を保存したとき。再接続・
+//! 次の世代のたび）に、定義が参照するタグを全部「照合し直しの対象」にする。タグは、
+//! その値の入力を判定して保存し終えたときに対象から外れる。保存に失敗して持っている値は、
+//! 入れ直して保存し終えるまで外れない。対象が残っている間、status の `engine.state` は
+//! `reconciling`（`pending_reconcile` が残りの数）で、無くなったら `running`。
+//! condition 単位の評価不能（初期値待ち・Bad・未解決など）は `unavailable_conditions` に
+//! 種類ごとの数で出し、Engine の状態とは分ける（Bad の値も判定して保存したら照合し終えた）。
 //!
 //! ## 時刻
 //!
@@ -38,7 +80,7 @@
 //! ある警報の id を `Input::Restore` で戻す。定義に無い行は触らない（定義の削除で
 //! condition を終える規則は P5）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use banto_alarm::{
@@ -49,7 +91,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::api::{EngineState, EngineStatus};
+use crate::api::{EngineState, EngineStatus, UnavailableConditions};
 use crate::store::{self, SessionInfo, StoreError};
 
 /// Hub から届いた 1 つのタグの値（§3.2 の `v`・`q`・`t` と catalog の解決）。
@@ -75,6 +117,8 @@ pub enum HubConnection {
     Disconnected,
     /// 受信の途絶（ping の途絶など）。
     ReceiveLost,
+    /// つないだ Hub の `hub_id` が設定と違う・返さない（設計 §3.3「別の Hub」）。
+    HubMismatch,
 }
 
 /// 入力の口が受けるもの。
@@ -109,6 +153,7 @@ impl AlarmInput {
                     HubConnection::Live => None,
                     HubConnection::Disconnected => Some(EngineUnavailable::Disconnected),
                     HubConnection::ReceiveLost => Some(EngineUnavailable::ReceiveLost),
+                    HubConnection::HubMismatch => Some(EngineUnavailable::HubMismatch),
                 },
             },
             AlarmInput::Ack {
@@ -189,9 +234,20 @@ pub struct AlarmRuntime {
     rows: BTreeMap<String, LastState>,
     status: watch::Sender<EngineStatus>,
     store_error: Option<String>,
+    /// 保存に失敗して入れ直しを待つ通信の状態と、それが届いた時刻（当てる順。モジュール doc
+    /// 「保存に失敗した入力」）。
+    pending_connections: Vec<(Now, HubConnection)>,
+    /// 保存に失敗して入れ直しを待つ値（タグごとに最新の 1 つ）。
+    pending_values: BTreeMap<String, HubValue>,
+    /// 評価不能が明けて、まだ最初に判定できる値（とその値で始まった待ち）を待つ condition
+    /// （モジュール doc「印」）。
+    while_unavailable: BTreeSet<String>,
     /// 保存に失敗して捨てた（試し直さない）入力がある。P3b の照合の保存が終わるまで
     /// `store_error` を消さない（モジュール doc「保存の異常を消す条件」）。
     dropped_since_failure: bool,
+    /// 照合し直しの対象: 定義が参照するタグのうち、起動の後・Engine 単位の評価不能が
+    /// 明けた後の最初の値をまだ判定して保存し終えていないもの（モジュール doc「照合し直し」）。
+    reconcile: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for AlarmRuntime {
@@ -235,8 +291,13 @@ impl AlarmRuntime {
             rows: stored.clone(),
             status,
             store_error: None,
+            pending_connections: Vec::new(),
+            pending_values: BTreeMap::new(),
+            while_unavailable: BTreeSet::new(),
             dropped_since_failure: false,
+            reconcile: BTreeSet::new(),
         };
+        runtime.reconcile = runtime.referenced_tags();
         for (id, row) in stored {
             if specs.contains_key(&id) {
                 runtime
@@ -266,28 +327,185 @@ impl AlarmRuntime {
         self.status.borrow().clone()
     }
 
+    /// 入力の口の 1 つの入力を当てる。値と通信の状態は、保存に失敗したら持っておき、
+    /// 次の入力の前か [`AlarmRuntime::retry_pending`] で入れ直す（モジュール doc「保存に
+    /// 失敗した入力」）。失敗は呼んだ人にも返す。
+    pub async fn apply(
+        &mut self,
+        now: Now,
+        input: &AlarmInput,
+    ) -> Result<Option<AckOutcome>, ProcessError> {
+        match input {
+            AlarmInput::Value(value) => {
+                // 同じタグの古い値は新しい値で置き換える（新しい値が照合し直す）。
+                let replaces = self.pending_values.remove(&value.tag).is_some();
+                if let Err(err) = self.retry_pending(now).await {
+                    self.pending_values.insert(value.tag.clone(), value.clone());
+                    return Err(err);
+                }
+                let disposition = if replaces {
+                    Disposition::Reconciles
+                } else {
+                    Disposition::Keep
+                };
+                let result = self
+                    .process_with(now, &input.to_engine_input(), disposition)
+                    .await;
+                if matches!(result, Err(ProcessError::Store(_))) {
+                    self.pending_values.insert(value.tag.clone(), value.clone());
+                }
+                result
+            }
+            AlarmInput::Connection(connection) => {
+                // 前の接続の値は持たない（つながったら今の値がまとめて届く）。
+                let replaces = !self.pending_values.is_empty();
+                self.pending_values.clear();
+                if !self.pending_connections.is_empty() {
+                    // まだ当たっていない境目の後ろに並べ、順に当てる（モジュール doc「保存に
+                    // 失敗した入力」）。
+                    self.hold_connection(now, *connection);
+                    return self.retry_pending(now).await.map(|()| None);
+                }
+                let disposition = if replaces {
+                    Disposition::Reconciles
+                } else {
+                    Disposition::Keep
+                };
+                let result = self
+                    .process_with(now, &input.to_engine_input(), disposition)
+                    .await;
+                if matches!(result, Err(ProcessError::Store(_))) {
+                    self.pending_connections.push((now, *connection));
+                }
+                result
+            }
+            AlarmInput::Ack { .. } => {
+                // 持っている入力を先に当てる（失敗しても ACK は試す。結果は ACK のもの）。
+                // ACK の失敗は呼んだ人に返し、condition は未確認のまま見えるので、捨てた
+                // 入力に数えない。ただし通信の状態の境目が残っている間は当てない（切断の前に
+                // 後の時刻で待ちを確定させないため。モジュール doc「保存に失敗した入力」）。
+                if let Err(err) = self.retry_pending(now).await {
+                    if !self.pending_connections.is_empty() {
+                        return Err(err);
+                    }
+                }
+                self.process_with(now, &input.to_engine_input(), Disposition::Keep)
+                    .await
+            }
+        }
+    }
+
+    /// 保存に失敗して持っている入力があるか。
+    pub fn has_pending(&self) -> bool {
+        !self.pending_connections.is_empty() || !self.pending_values.is_empty()
+    }
+
+    /// まだ当たっていない通信の状態の後ろに、新しい通信の状態を並べる。並びは
+    /// `[評価不能]`・`[評価不能, Live]`・`[Live]` のどれかにまとめる（モジュール doc
+    /// 「保存に失敗した入力」）。
+    fn hold_connection(&mut self, now: Now, connection: HubConnection) {
+        let pending = &mut self.pending_connections;
+        if connection == HubConnection::Live {
+            if pending.last().map(|(_, last)| *last) != Some(HubConnection::Live) {
+                pending.push((now, connection));
+            }
+            return;
+        }
+        // 評価不能が続いたら 1 つにする。時刻は当たっていない最初の評価不能のもの（その後に
+        // 満了する待ちを確定しない）、種類は最後のもの。先頭が Live だけなら Engine は既に
+        // 評価不能で待ちを持たないので、今の時刻でよい。
+        let at = match pending.first() {
+            Some((at, first)) if *first != HubConnection::Live => *at,
+            _ => now,
+        };
+        pending.clear();
+        pending.push((at, connection));
+    }
+
+    /// 持っている入力を、通信の状態（届いた順・届いた時刻で）→ 値の順に入れ直す。保存に
+    /// 失敗したらそこで止め、残りは持ったまま。
+    pub async fn retry_pending(&mut self, now: Now) -> Result<(), ProcessError> {
+        while !self.pending_connections.is_empty() {
+            let (at, connection) = self.pending_connections.remove(0);
+            let input = AlarmInput::Connection(connection).to_engine_input();
+            match self.process_with(at, &input, Disposition::Reconciles).await {
+                Ok(_) | Err(ProcessError::Step(_)) => {}
+                Err(err) => {
+                    self.pending_connections.insert(0, (at, connection));
+                    return Err(err);
+                }
+            }
+        }
+        while let Some((tag, value)) = self.pending_values.pop_first() {
+            let input = AlarmInput::Value(value.clone()).to_engine_input();
+            match self
+                .process_with(now, &input, Disposition::Reconciles)
+                .await
+            {
+                Ok(_) | Err(ProcessError::Step(_)) => {}
+                Err(err) => {
+                    self.pending_values.insert(tag, value);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 1 つの入力を当てる。保存できたときだけ確定する（モジュール doc「流れ」）。
-    /// ACK の入力なら結果を返す。
+    /// ACK の入力なら結果を返す。失敗した入力は持たない（持つのは [`AlarmRuntime::apply`]）。
     pub async fn process(
         &mut self,
         now: Now,
         input: &Input,
     ) -> Result<Option<AckOutcome>, ProcessError> {
+        self.process_with(now, input, Disposition::Drop).await
+    }
+
+    async fn process_with(
+        &mut self,
+        now: Now,
+        input: &Input,
+        disposition: Disposition,
+    ) -> Result<Option<AckOutcome>, ProcessError> {
+        let was_unavailable = self.engine.unavailable().is_some();
         let result = self.try_process(now, input).await;
         let result = match result {
             Ok((ack, wrote)) => {
-                // 書いていない成功では消さない。捨てた入力が残るあいだも消さない。
-                // P3b: 失敗した分に関わる最新の値を照合し直して保存し終えたら
-                // `dropped_since_failure` を下ろして消す。
-                if wrote && !self.dropped_since_failure {
+                // 消すのは、捨てた入力が無く、持っている入力も残っておらず、実際に書けたか
+                // 持っていた入力を照合し直し終えたときだけ（モジュール doc「保存の異常を
+                // 消す条件」）。
+                if !self.dropped_since_failure
+                    && !self.has_pending()
+                    && (wrote || disposition == Disposition::Reconciles)
+                {
                     self.store_error = None;
                 }
+                if was_unavailable && self.engine.unavailable().is_none() {
+                    self.while_unavailable = self.engine.conditions().keys().cloned().collect();
+                    self.reconcile = self.referenced_tags();
+                }
+                // その値を判定して保存し終えたタグは照合し終えた（モジュール doc「照合し直し」）。
+                if let Input::Value { tag, .. } = input {
+                    self.reconcile.remove(tag);
+                }
+                // 印は、condition が評価不能（初期値待ちに限らず Bad・stale・欠け・未解決も）
+                // の間と、最初に判定できた値で始まった待ちが成立するか取り消されるまで保つ
+                // （モジュール doc「印」）。評価不能になると待ちは消え、評価不能が解けた値で
+                // 待ちを数え直すので、`timer` があるのはその値から続く待ちだけ。
+                let engine = &self.engine;
+                self.while_unavailable.retain(|id| {
+                    engine
+                        .condition(id)
+                        .is_some_and(|c| c.state.unavailable.is_some() || c.state.timer.is_some())
+                });
                 Ok(ack)
             }
             Err(ProcessError::Store(err)) => {
                 self.store_error = Some(err.to_string());
-                // 待ちの満了は task が試し直すので捨てた入力に数えない。
-                if !matches!(input, Input::TimerExpired) {
+                // 待ちの満了は task が試し直し、apply の入力は持つか呼んだ人に返すので、
+                // 捨てた入力に数えない。
+                if disposition == Disposition::Drop && !matches!(input, Input::TimerExpired) {
                     self.dropped_since_failure = true;
                 }
                 Err(ProcessError::Store(err))
@@ -330,6 +548,7 @@ impl AlarmRuntime {
             &self.hub_id,
             &states,
             &transition.events,
+            &self.while_unavailable,
             now.wall_ms,
         )
         .await?;
@@ -349,21 +568,52 @@ impl AlarmRuntime {
         Ok((ack, wrote))
     }
 
+    /// 定義が参照するタグ。
+    fn referenced_tags(&self) -> BTreeSet<String> {
+        self.engine
+            .conditions()
+            .values()
+            .map(|condition| condition.spec.source.tag().to_owned())
+            .collect()
+    }
+
     fn publish_status(&self) {
         let status = if self.engine.conditions().is_empty() {
             EngineStatus::not_applied()
         } else {
+            let mut unavailable = UnavailableConditions::default();
+            for condition in self.engine.conditions().values() {
+                if let Some(reason) = condition.state.unavailable {
+                    unavailable.count(reason);
+                }
+            }
+            let available = self.engine.unavailable().is_none();
             EngineStatus {
                 state: match self.engine.unavailable() {
-                    None => EngineState::Running,
+                    None if self.reconcile.is_empty() => EngineState::Running,
+                    None => EngineState::Reconciling,
                     Some(_) => EngineState::Unavailable,
                 },
                 reason: self.engine.unavailable().map(Into::into),
+                pending_reconcile: available.then_some(self.reconcile.len()),
+                unavailable_conditions: Some(unavailable),
                 store_error: self.store_error.clone(),
             }
         };
         self.status.send_replace(status);
     }
+}
+
+/// 失敗した入力の扱い（モジュール doc「保存の異常を消す条件」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    /// 失敗したら捨てる（`dropped_since_failure` を立てる）。[`AlarmRuntime::process`]。
+    Drop,
+    /// 失敗したら持つか呼んだ人に返す（印を立てない）。
+    Keep,
+    /// 持っていた入力の入れ直し（またはそれを置き換える新しい入力）。成功したら、書く
+    /// ものが無くても照合し直し終えたとみなす。
+    Reconciles,
 }
 
 /// 口へ入れたものと、処理の終わりを知らせる先。
@@ -423,8 +673,8 @@ impl InputSender {
 
 /// 入力の口の溜めの数（Hub の値が一度に届いても送り手を待たせすぎない程度）。
 const INPUT_CAPACITY: usize = 1024;
-/// 待ちの満了を保存できなかったとき、次に試すまでの間。
-const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// 保存できなかった入力・待ちの満了を、次に試すまでの間。
+pub const RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// 判定の task を動かす。`stop` が来たら止まり、runtime を返す。
 pub fn spawn(
@@ -436,10 +686,18 @@ pub fn spawn(
     let task = tokio::spawn(async move {
         let mut retry_at: Option<Instant> = None;
         loop {
-            let due = runtime.engine.next_due_ms().map(|due| {
-                let at = clock.instant_of(due);
-                retry_at.map_or(at, |retry| at.max(retry))
-            });
+            let engine_due = runtime
+                .engine
+                .next_due_ms()
+                .map(|due| clock.instant_of(due));
+            let pending_due = runtime
+                .has_pending()
+                .then(|| retry_at.unwrap_or_else(Instant::now));
+            let due = match (engine_due, pending_due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+            .map(|at| retry_at.map_or(at, |retry| at.max(retry)));
             let timer = async {
                 match due {
                     Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -450,24 +708,35 @@ pub fn spawn(
                 _ = &mut stop => break,
                 envelope = rx.recv() => {
                     let Some(envelope) = envelope else { break };
-                    let result = runtime
-                        .process(clock.now(), &envelope.input.to_engine_input())
-                        .await;
-                    if let Err(err) = &result {
-                        eprintln!("banto-alarm-server: 入力を判定できません: {err}");
+                    let result = runtime.apply(clock.now(), &envelope.input).await;
+                    match &result {
+                        Ok(_) => retry_at = None,
+                        Err(err) => {
+                            eprintln!("banto-alarm-server: 入力を判定できません: {err}");
+                            if matches!(err, ProcessError::Store(_)) {
+                                retry_at = Some(Instant::now() + RETRY_AFTER);
+                            }
+                        }
                     }
                     if let Some(reply) = envelope.reply {
                         let _ = reply.send(result);
                     }
                 }
                 () = timer => {
-                    match runtime.process(clock.now(), &Input::TimerExpired).await {
-                        Ok(_) => retry_at = None,
-                        Err(err) => {
-                            eprintln!("banto-alarm-server: 待ちの満了を判定できません: {err}");
-                            retry_at = Some(Instant::now() + RETRY_AFTER);
+                    let mut failed = false;
+                    if runtime.has_pending() {
+                        if let Err(err) = runtime.retry_pending(clock.now()).await {
+                            eprintln!("banto-alarm-server: 保存できなかった入力をまだ判定できません: {err}");
+                            failed = true;
                         }
                     }
+                    if !failed && engine_due.is_some() {
+                        if let Err(err) = runtime.process(clock.now(), &Input::TimerExpired).await {
+                            eprintln!("banto-alarm-server: 待ちの満了を判定できません: {err}");
+                            failed = true;
+                        }
+                    }
+                    retry_at = failed.then(|| Instant::now() + RETRY_AFTER);
                 }
             }
         }
