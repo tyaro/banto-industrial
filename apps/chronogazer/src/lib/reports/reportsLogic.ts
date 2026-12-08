@@ -42,6 +42,21 @@ export function kindLabel(kind: string): string {
 	return KIND_OPTIONS.find((o) => o.value === kind)?.label ?? kind;
 }
 
+/** 一覧の「…を見る」リンク（途中経過の画面、#1232 段 3c）。未知の種類は日報。 */
+export function viewLink(kind: string): {
+	path: '/reports/daily' | '/reports/monthly' | '/reports/yearly';
+	label: string;
+} {
+	switch (kind) {
+		case 'monthly':
+			return { path: '/reports/monthly', label: '月報を見る' };
+		case 'yearly':
+			return { path: '/reports/yearly', label: '年報を見る' };
+		default:
+			return { path: '/reports/daily', label: '日報を見る' };
+	}
+}
+
 // --- 下書き ---------------------------------------------------------------
 
 export interface ItemDraft {
