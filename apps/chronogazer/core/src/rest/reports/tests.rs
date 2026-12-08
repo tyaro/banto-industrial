@@ -268,8 +268,13 @@ async fn daily_route_returns_the_table_and_maps_request_errors() {
         assert_eq!(err["field_errors"][0]["field"], "date", "{bad}");
     }
     let path = format!("/api/reports/{id}/daily");
-    let (status, _) = send(&router, "GET", &path, &viewer, None).await;
-    assert!(status.is_client_error(), "date が無い: {status}");
+    let (status, err) = send(&router, "GET", &path, &viewer, None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "date が無い: {err}"
+    );
+    assert_eq!(err["field_errors"][0]["field"], "date", "date が無い");
 
     // 定義が無い。
     let (status, _) = send(
@@ -294,4 +299,120 @@ async fn daily_route_returns_the_table_and_maps_request_errors() {
     let (status, err) = send(&router, "GET", &path, &viewer, None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
     assert_eq!(err["field_errors"][0]["field"], "reportId");
+}
+
+/// 同じ日の「正常に読めて記録が無い」と「読めない元がある」の違い（#1232 段 2c-1）。
+/// 記録の無い日は 200 で欄が `noRecord`。同じ日に 2 段目の成果物が欠けて SQLite も無いと、
+/// 表は返さず 422（`date`、`REPORT_UNREADABLE_MESSAGE`）。
+///
+/// REST は OS のタイムゾーンで日を切るので、どのずれでも対象の日の窓に掛かるよう、UTC の
+/// 06:00 と 12:00 に値を置く（窓は 24 時間なので、どちらかが必ず入る）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_route_tells_no_record_from_an_unreadable_source() {
+    use crate::reports::compute::REPORT_UNREADABLE_MESSAGE;
+    use crate::reports::ReportService;
+    use crate::rest::tests::router_with_role_tokens_pool_and_auth;
+    use banto_tstore::{DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
+    use std::sync::Arc;
+
+    const H: i64 = 3_600_000;
+    const JST: i64 = 9 * H;
+    let (_router, _admin, editor, viewer, pool, auth) =
+        router_with_role_tokens_pool_and_auth().await;
+    let f = fixture_on(pool.clone()).await;
+    let group = f.tags.get(f.numeric).await.unwrap().collection_group_id;
+    let dir = crate::test_support::TempDir::new();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let collect = crate::collect::CollectorService::new(
+        pool.clone(),
+        data.clone(),
+        crate::test_support::drivers(),
+    );
+    let router = super::reports_router(
+        ReportService::new(pool.clone()),
+        collect,
+        crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone())),
+        auth,
+    );
+    let body = json!({
+        "name": "日報1",
+        "kind": "daily",
+        "pages": [{ "items": [{ "tagId": f.numeric, "aggregation": "average" }] }],
+    });
+    let (status, created) = send(&router, "POST", "/api/reports", &editor, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("/api/reports/{}/daily?date=2026-12-01", created["id"]);
+
+    // 記録の無い日: 200、欄は全部 noRecord。
+    let (status, table) = send(&router, "GET", &path, &viewer, None).await;
+    assert_eq!(status, StatusCode::OK, "{table}");
+    let cells = table["pages"][0]["items"][0]["cells"].as_array().unwrap();
+    assert!(!cells.is_empty());
+    assert!(cells.iter().all(|c| c["state"] == "noRecord"), "{cells:?}");
+
+    // 同じ日に値を書いて締め、SQLite を消して 2 段目の成果物を欠けさせる。
+    let day_utc = 20_788 * 86_400_000_i64; // 2026-12-01T00:00:00Z
+    let config = GroupConfig {
+        key: format!("grp:{group}"),
+        name: "g".into(),
+        period_ms: 1_000,
+        tags: vec![TagColumn {
+            key: format!("tag:{}", f.numeric),
+            name: "t".into(),
+            data_type: "f32".into(),
+            unit: None,
+            decimals: 0,
+        }],
+    };
+    let clock = Arc::new(ManualClock::new(day_utc + 6 * H, JST));
+    let writer = TsWriter::open(
+        &data,
+        StoreConfig {
+            groups: vec![config],
+        },
+        clock,
+    )
+    .await
+    .unwrap();
+    for t in [day_utc + 6 * H, day_utc + 12 * H] {
+        writer
+            .append(&format!("grp:{group}"), t, &[Some(1.0)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let place = DataPlace::Path(data.clone());
+    let report =
+        crate::archive::close_pass(&place, &ManualClock::new(day_utc + 60 * H, JST), &[], &stop)
+            .await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    for entry in std::fs::read_dir(&data).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    let mut removed = 0;
+    let mut stack = vec![data.join(crate::archive::ARCHIVE_DIR)];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "parquet") {
+                std::fs::remove_file(&p).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed > 0, "欠けさせる成果物がある");
+
+    let (status, err) = send(&router, "GET", &path, &viewer, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(err["field_errors"][0]["field"], "date");
+    assert_eq!(err["field_errors"][0]["message"], REPORT_UNREADABLE_MESSAGE);
+    assert!(err.get("pages").is_none(), "表は返さない: {err}");
+    pool.close().await;
 }

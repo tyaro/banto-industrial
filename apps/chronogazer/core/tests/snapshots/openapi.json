@@ -5062,8 +5062,8 @@
             }
           },
           {
-            "description": "対象の日（ローカルの日付、`YYYY-MM-DD`）。",
-            "in": "path",
+            "description": "対象の日（ローカルの日付、`YYYY-MM-DD`）。必須。省略は形の誤りと同じ `date` の 422\n（抽出器の 400 でなく、ハンドラで同じ検証を通すため `Option` で受ける）。",
+            "in": "query",
             "name": "date",
             "required": true,
             "schema": {

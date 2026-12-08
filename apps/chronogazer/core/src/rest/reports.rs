@@ -327,9 +327,12 @@ pub(super) async fn duplicate(
 /// `GET /api/reports/{id}/daily` のクエリ。
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
 pub(super) struct DailyQuery {
-    /// 対象の日（ローカルの日付、`YYYY-MM-DD`）。
-    date: String,
+    /// 対象の日（ローカルの日付、`YYYY-MM-DD`）。必須。省略は形の誤りと同じ `date` の 422
+    /// （抽出器の 400 でなく、ハンドラで同じ検証を通すため `Option` で受ける）。
+    #[param(required = true, nullable = false)]
+    date: Option<String>,
 }
 
 #[utoipa::path(
@@ -355,7 +358,7 @@ pub(super) async fn daily(
     Path(id): Path<i64>,
     Query(query): Query<DailyQuery>,
 ) -> Result<Json<DailyReportTable>, ApiError> {
-    let date = parse_report_date(&query.date)?;
+    let date = parse_report_date(query.date.as_deref().unwrap_or(""))?;
     Ok(Json(state.collect.report_daily(id, date).await?))
 }
 
