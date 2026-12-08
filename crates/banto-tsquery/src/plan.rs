@@ -340,6 +340,34 @@ impl FilePlan {
     pub(crate) fn pool(&self) -> &SqlitePool {
         self.file.pool()
     }
+
+    /// Whether the group's whole `ptime` span in this file (`[MIN, MAX]` of
+    /// all its rows, not only those in range) meets `[from_ms, to_ms]` (both
+    /// ends included): a row inside the range, or rows on both sides of it.
+    ///
+    /// This is the rule for which sources' periods floor the bin width
+    /// (#1306, `crate::decimate` / `crate::archive_decimate`): the same as an
+    /// Archive source's marker span of the group meeting the range (the span
+    /// the closing pass took from these rows), so a closed day picks the same
+    /// period from SQLite and from Parquet, and a source outside the range -
+    /// a neighbouring day's, whose Parquet footer may be broken - is not looked
+    /// at.
+    pub(crate) async fn meets_range(&self, from_ms: i64, to_ms: i64) -> Result<bool, TsQueryError> {
+        let t = &self.table_name;
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {t} WHERE ptime >= ?1 AND ptime <= ?2) \
+             OR (EXISTS(SELECT 1 FROM {t} WHERE ptime < ?1) \
+             AND EXISTS(SELECT 1 FROM {t} WHERE ptime > ?2))"
+        );
+        // AssertSqlSafe: table_name は「SQL-identifier safety」の通り
+        // is_safe_table_name で検証済みの samples_<n> のみ。
+        let meets: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(from_ms)
+            .bind(to_ms)
+            .fetch_one(self.pool())
+            .await?;
+        Ok(meets)
+    }
 }
 
 #[cfg(test)]
