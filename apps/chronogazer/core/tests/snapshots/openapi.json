@@ -15,6 +15,16 @@
         ],
         "type": "string"
       },
+      "CellState": {
+        "enum": [
+          "ok",
+          "partial",
+          "noRecord",
+          "pending",
+          "notApplicable"
+        ],
+        "type": "string"
+      },
       "CollectDailyReport": {
         "properties": {
           "day": {
@@ -536,6 +546,70 @@
           }
         ]
       },
+      "ComputedItem": {
+        "properties": {
+          "aggregation": {
+            "type": "string"
+          },
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/ReportCell"
+            },
+            "type": "array"
+          },
+          "decimals": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "heading": {
+            "type": "string"
+          },
+          "tagId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tail": {
+            "$ref": "#/components/schemas/ReportTail"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "tagId",
+          "heading",
+          "aggregation",
+          "cells",
+          "tail"
+        ],
+        "type": "object"
+      },
+      "ComputedPage": {
+        "properties": {
+          "heading": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ComputedItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "ConnectionStatusView": {
         "oneOf": [
           {
@@ -688,6 +762,78 @@
           "max",
           "avg",
           "count"
+        ],
+        "type": "object"
+      },
+      "DailyReportTable": {
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "fromMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/ReportNote"
+            },
+            "type": "array"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/ComputedPage"
+            },
+            "type": "array"
+          },
+          "reportId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/ReportRowHead"
+            },
+            "type": "array"
+          },
+          "stampLabels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "toMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "utcOffsetMs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reportId",
+          "name",
+          "title",
+          "stampLabels",
+          "revision",
+          "date",
+          "fromMs",
+          "toMs",
+          "utcOffsetMs",
+          "rows",
+          "pages",
+          "notes"
         ],
         "type": "object"
       },
@@ -1384,6 +1530,16 @@
           "square",
           "triangle",
           "diamond"
+        ],
+        "type": "string"
+      },
+      "NoteKind": {
+        "enum": [
+          "partial",
+          "unitDiffers",
+          "prevNotFound",
+          "noIntegration",
+          "tagMissing"
         ],
         "type": "string"
       },
@@ -2332,6 +2488,29 @@
         ],
         "type": "object"
       },
+      "ReportCell": {
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/CellState"
+          },
+          "validMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "value": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "validMs"
+        ],
+        "type": "object"
+      },
       "ReportDuplicatePayload": {
         "properties": {
           "name": {
@@ -2453,6 +2632,53 @@
         ],
         "type": "object"
       },
+      "ReportNote": {
+        "properties": {
+          "item": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NoteKind"
+          },
+          "message": {
+            "type": "string"
+          },
+          "page": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "percent": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "row": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "storedUnits": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "page",
+          "item",
+          "kind",
+          "storedUnits",
+          "message"
+        ],
+        "type": "object"
+      },
       "ReportPage": {
         "properties": {
           "heading": {
@@ -2543,6 +2769,29 @@
         ],
         "type": "object"
       },
+      "ReportRowHead": {
+        "properties": {
+          "endMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "localHour": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "startMs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "startMs",
+          "endMs",
+          "localHour"
+        ],
+        "type": "object"
+      },
       "ReportSummary": {
         "properties": {
           "enabled": {
@@ -2590,6 +2839,51 @@
           "itemCount",
           "updatedAt"
         ],
+        "type": "object"
+      },
+      "ReportTail": {
+        "properties": {
+          "avg": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TailCell"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TailCell"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "min": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TailCell"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sum": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TailCell"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
         "type": "object"
       },
       "Tag": {
@@ -2949,6 +3243,28 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "TailCell": {
+        "properties": {
+          "incomplete": {
+            "type": "boolean"
+          },
+          "outOfRange": {
+            "type": "boolean"
+          },
+          "value": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "outOfRange",
+          "incomplete"
+        ],
         "type": "object"
       },
       "ValuesResponse": {
@@ -4725,6 +5041,69 @@
           }
         ],
         "summary": "帳票の更新",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/reports/{id}/daily": {
+      "get": {
+        "description": "日報の帳票 `id` の `date`（ローカルの日付）の表を、2 段目の 1 時間の集計から計算して返す（締めた日は 2 段目、当日は生の値から）。読み取り（`read` キーで足りる）。1 時間ごとの行・項目ごとの末尾の行・注記を返し、記録の無い行・一部欠けた行は印を付ける。2 段目の元が読めないときは 422。",
+        "operationId": "reports_daily",
+        "parameters": [
+          {
+            "description": "日報の帳票の id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "対象の日（ローカルの日付、`YYYY-MM-DD`）。",
+            "in": "path",
+            "name": "date",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DailyReportTable"
+                }
+              }
+            },
+            "description": "日報の表"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          },
+          "422": {
+            "description": "日報の帳票でない・日付の誤り・UTC からのずれが正時でない日・2 段目の元が読めない（`field_errors` に理由）"
+          },
+          "500": {
+            "description": "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "日報の計算",
         "tags": [
           "reports"
         ]

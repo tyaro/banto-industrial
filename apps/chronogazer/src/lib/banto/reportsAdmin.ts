@@ -129,3 +129,91 @@ export async function duplicateReport(id: number, name: string): Promise<Report>
 	}
 	return httpRequest<Report>(`/api/reports/${id}/duplicate`, { method: 'POST', body: input });
 }
+
+// --- 日報の計算（#1232 段 2c-1）-------------------------------------------------
+
+export type ReportCellState = 'ok' | 'partial' | 'noRecord' | 'pending' | 'notApplicable';
+
+/** Mirrors `chronogazer_core::reports::compute::ReportCell`. */
+export interface ReportCell {
+	/** 丸める前の値（`on_time` は ms）。空欄は `null`。 */
+	value: number | null;
+	state: ReportCellState;
+	validMs: number;
+}
+
+/** Mirrors `TailCell`。`outOfRange` は値が `f64` で表せない（値なしとは別）。 */
+export interface ReportTailCell {
+	value: number | null;
+	outOfRange: boolean;
+	incomplete: boolean;
+}
+
+export interface ReportTail {
+	max: ReportTailCell | null;
+	min: ReportTailCell | null;
+	avg: ReportTailCell | null;
+	sum: ReportTailCell | null;
+}
+
+export interface ComputedItem {
+	tagId: number;
+	heading: string;
+	aggregation: ReportAggregation;
+	unit: string | null;
+	decimals: number | null;
+	cells: ReportCell[];
+	tail: ReportTail;
+}
+
+export interface ComputedPage {
+	heading: string | null;
+	items: ComputedItem[];
+}
+
+export interface ReportRowHead {
+	startMs: number;
+	endMs: number;
+	localHour: number;
+}
+
+export type ReportNoteKind =
+	'partial' | 'unitDiffers' | 'prevNotFound' | 'noIntegration' | 'tagMissing';
+
+export interface ReportNote {
+	page: number;
+	item: number;
+	kind: ReportNoteKind;
+	row: number | null;
+	percent: number | null;
+	storedUnits: string[];
+	message: string;
+}
+
+/** Mirrors `chronogazer_core::reports::compute::DailyReportTable`. */
+export interface DailyReportTable {
+	reportId: number;
+	name: string;
+	title: string;
+	stampLabels: string[];
+	revision: number;
+	/** ローカルの日付（`YYYY-MM-DD`）。 */
+	date: string;
+	fromMs: number;
+	toMs: number;
+	utcOffsetMs: number;
+	rows: ReportRowHead[];
+	pages: ComputedPage[];
+	notes: ReportNote[];
+}
+
+/** 日報の帳票 `id` の `date`（`YYYY-MM-DD`）の表。読めない元は 422（`date`）。 */
+export async function getDailyReport(id: number, date: string): Promise<DailyReportTable> {
+	if (getBantoMode() === 'tauri') {
+		return invokeCommand<DailyReportTable>('reports_daily', { id, date });
+	}
+	return httpRequest<DailyReportTable>(
+		`/api/reports/${id}/daily?date=${encodeURIComponent(date)}`,
+		{ method: 'GET' }
+	);
+}

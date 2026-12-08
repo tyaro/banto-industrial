@@ -40,7 +40,7 @@ async fn send(
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap()
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
     (status, value)
 }
@@ -228,4 +228,70 @@ async fn report_routes_rbac_audit_conflict_copy_and_tag_refusal() {
     let copied: Value = serde_json::from_str(rows[5].3.as_deref().unwrap()).unwrap();
     assert_eq!(copied["copiedFrom"], id);
     assert_eq!(copied["items"], 2);
+}
+
+/// `GET /api/reports/{id}/daily`（#1232 段 2c-1）: viewer で読める・表の形が返る（データの
+/// 無い日は全部「記録なし」）・定義が無いと 404・日報でない / 日付の誤りは 422。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_route_returns_the_table_and_maps_request_errors() {
+    let (router, _admin, editor, viewer, pool) = router_with_role_tokens_and_pool().await;
+    let f = fixture_on(pool.clone()).await;
+    let daily = json!({
+        "name": "日報1",
+        "kind": "daily",
+        "stampLabels": ["担当"],
+        "pages": [{ "items": [{ "tagId": f.numeric, "aggregation": "average", "tailAvg": true }] }],
+    });
+    let (status, created) = send(&router, "POST", "/api/reports", &editor, Some(daily)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_i64().unwrap();
+
+    // viewer で読める。表の形（camelCase）。
+    let path = format!("/api/reports/{id}/daily?date=2026-12-01");
+    let (status, table) = send(&router, "GET", &path, &viewer, None).await;
+    assert_eq!(status, StatusCode::OK, "{table}");
+    assert_eq!(table["reportId"], id);
+    assert_eq!(table["date"], "2026-12-01");
+    let rows = table["rows"].as_array().unwrap().len();
+    assert!((23..=25).contains(&rows), "{rows}");
+    let item = &table["pages"][0]["items"][0];
+    assert_eq!(item["cells"].as_array().unwrap().len(), rows);
+    assert_eq!(item["cells"][0]["state"], "noRecord");
+    assert!(item["tail"]["avg"].is_object());
+    assert_eq!(item["tail"]["avg"]["outOfRange"], false);
+
+    // 日付の誤り・欠落。
+    for bad in ["2026-13-01", "2026-02-30", "20261201", "abc", ""] {
+        let path = format!("/api/reports/{id}/daily?date={bad}");
+        let (status, err) = send(&router, "GET", &path, &viewer, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {err}");
+        assert_eq!(err["field_errors"][0]["field"], "date", "{bad}");
+    }
+    let path = format!("/api/reports/{id}/daily");
+    let (status, _) = send(&router, "GET", &path, &viewer, None).await;
+    assert!(status.is_client_error(), "date が無い: {status}");
+
+    // 定義が無い。
+    let (status, _) = send(
+        &router,
+        "GET",
+        "/api/reports/9999/daily?date=2026-12-01",
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 日報でない帳票（月報）は 422。
+    let monthly = json!({
+        "name": "月報1",
+        "kind": "monthly",
+        "pages": [{ "items": [{ "tagId": f.numeric, "aggregation": "average" }] }],
+    });
+    let (status, created) = send(&router, "POST", "/api/reports", &editor, Some(monthly)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("/api/reports/{}/daily?date=2026-12-01", created["id"]);
+    let (status, err) = send(&router, "GET", &path, &viewer, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(err["field_errors"][0]["field"], "reportId");
 }

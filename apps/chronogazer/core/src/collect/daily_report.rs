@@ -80,8 +80,10 @@
 
 use banto_core::{BantoError, FieldError};
 use banto_tsquery::{TagStat, TsQuery, TsQueryError};
+use banto_tstore::LocalDate;
 
 use crate::archive::archive_root;
+use crate::reports::compute::{daily, DailyReportTable, ReportComputeError, SystemZone};
 
 use super::history::{public_unit_spans, HistoryUnitSpan};
 use serde::Serialize;
@@ -486,6 +488,70 @@ impl CollectorService {
         }
     }
 }
+
+impl CollectorService {
+    /// **帳票の日報の計算**（`GET /api/reports/{id}/daily` / `reports_daily`、#1232 段 2c-1）。
+    /// 2 段目つきの `TsQuery` で [`crate::reports::compute::daily`] を呼ぶ。ずれは OS の
+    /// タイムゾーン（[`SystemZone`]）、now は今の時刻。
+    ///
+    /// **常に**長い読み出しの絞り（[`run_long_read`]）を通す。誤りの対応: 定義が無い（404）・
+    /// 日報でない・日付の誤り（422）・読めない元（422、[`ReportComputeError::unreadable_error`]）・
+    /// レジストリ／データファイルが読めない・時間切れ・タスクの中断（`Storage`、理由はログだけ）。
+    pub async fn report_daily(
+        &self,
+        report_id: i64,
+        date: LocalDate,
+    ) -> Result<DailyReportTable, BantoError> {
+        let ctx = &self.inner.ctx;
+        let place = ctx.data_place();
+        let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
+        let pool = ctx.pool.clone();
+        let outcome = run_long_read(
+            &self.inner.history_long_reads,
+            HISTORY_LONG_READ_TIMEOUT,
+            async move {
+                daily(
+                    &pool,
+                    &query,
+                    &SystemZone,
+                    report_id,
+                    date,
+                    super::server_now_ms(),
+                )
+                .await
+            },
+        )
+        .await;
+        let unavailable = || BantoError::Storage(REPORT_UNAVAILABLE_MESSAGE.to_owned());
+        match outcome {
+            Ok(Ok(table)) => Ok(table),
+            Ok(Err(ReportComputeError::Request(err))) => Err(err),
+            Ok(Err(ReportComputeError::Unreadable(detail))) => {
+                eprintln!("banto: 帳票の日報の元が読めません: {detail}");
+                Err(ReportComputeError::unreadable_error())
+            }
+            Ok(Err(ReportComputeError::Unavailable(detail))) => {
+                eprintln!("banto: 帳票の日報を読み出せませんでした: {detail}");
+                Err(unavailable())
+            }
+            Err(LongReadStop::TimedOut) => {
+                eprintln!(
+                    "banto: 帳票の日報の読み出しが{}秒以内に終わりませんでした",
+                    HISTORY_LONG_READ_TIMEOUT.as_secs()
+                );
+                Err(unavailable())
+            }
+            Err(LongReadStop::Aborted) => {
+                eprintln!("banto: 帳票の日報の読み出しのタスクが途中で終わりました");
+                Err(unavailable())
+            }
+        }
+    }
+}
+
+/// 帳票の日報を読み出せなかった（理由はログだけ）ときの文言。
+pub const REPORT_UNAVAILABLE_MESSAGE: &str =
+    "帳票の日報を読み出せませんでした。しばらくしてからもう一度試してください";
 
 #[cfg(test)]
 mod merge_tests {

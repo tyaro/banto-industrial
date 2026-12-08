@@ -267,6 +267,9 @@ pub struct ReportTail {
 pub struct TailCell {
     /// 値のある行から（全部の行が空欄なら `null`）。
     pub value: Option<f64>,
+    /// 値が `f64` で表せない（和があふれる）。`value` は `null` で、値が無いこと
+    /// （全部の行が空欄）とは区別する（画面は「計算の範囲外」と出す）。
+    pub out_of_range: bool,
     /// 記録なし・一部欠け・当てられない行がある（印）。
     pub incomplete: bool,
 }
@@ -331,6 +334,23 @@ impl std::fmt::Display for ReportComputeError {
             Self::Unavailable(detail) => write!(f, "読み出し: {detail}"),
         }
     }
+}
+
+/// 口に渡る日付（`YYYY-MM-DD`）を読む。形か日付が正しくなければ `date` の検証エラー（422）。
+pub fn parse_report_date(raw: &str) -> Result<LocalDate, BantoError> {
+    let bytes = raw.as_bytes();
+    let well_formed = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+    well_formed
+        .then(|| LocalDate::parse_yyyymmdd(&raw.replace('-', "")))
+        .flatten()
+        .ok_or_else(|| validation("date", "日付は YYYY-MM-DD で指定してください"))
 }
 
 fn validation(field: &str, message: &str) -> BantoError {
@@ -791,7 +811,39 @@ fn compute_item(
     }
 }
 
-/// 末尾の行（行の値から。モジュール doc「末尾の行」）。合計があふれたら空欄、平均はあふれないように値を個数で割ってから足す。
+/// 値の和。順に足して有限ならそのまま（途中であふれた和は戻らないので、有限なら途中も
+/// あふれていない）。あふれた（または途中で `inf - inf` になった）ときは、絶対値の最大で
+/// 割って縮めてから足し、最後に掛け戻す（`[1e308, 1e308, -1e308]` は `1e308`）。
+/// 掛け戻しもあふれる（本当に表せない）ときは `None`。
+fn sum_without_overflow(values: &[f64]) -> Option<f64> {
+    let plain: f64 = values.iter().sum();
+    if plain.is_finite() {
+        return Some(plain);
+    }
+    let scale = values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let scaled: f64 = values.iter().map(|v| v / scale).sum();
+    Some(scaled * scale).filter(|s| s.is_finite())
+}
+
+/// 平均。和が有限なら和 ÷ 個数。あふれるときは縮めた和から求め、最小・最大の間に収める
+/// （平均は必ずその間にあるので、丸めで外へ出た分を戻すだけ。あふれない）。
+fn mean_without_overflow(values: &[f64], min: f64, max: f64) -> f64 {
+    let n = values.len() as f64;
+    let plain: f64 = values.iter().sum();
+    if plain.is_finite() {
+        return plain / n;
+    }
+    let scale = values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let scaled: f64 = values.iter().map(|v| v / scale).sum();
+    ((scaled / n) * scale).clamp(min, max)
+}
+
+/// 末尾の行（行の値から。モジュール doc「末尾の行」）。和・平均は途中であふれないように
+/// 出す（[`sum_without_overflow`]・[`mean_without_overflow`]）。和が表せないときは
+/// `out_of_range`（値は `null`）。
 fn tail_of(item: &ReportItem, cells: &[ReportCell]) -> ReportTail {
     let values: Vec<f64> = cells.iter().filter_map(|c| c.value).collect();
     let incomplete = cells.iter().any(|c| {
@@ -800,23 +852,33 @@ fn tail_of(item: &ReportItem, cells: &[ReportCell]) -> ReportTail {
             CellState::NoRecord | CellState::Partial | CellState::NotApplicable
         )
     });
-    let cell = |on: bool, value: Option<f64>| on.then_some(TailCell { value, incomplete });
-    let (max, min, sum, avg) = if values.is_empty() {
-        (None, None, None, None)
-    } else {
-        let n = values.len() as f64;
-        (
-            Some(values.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
-            Some(values.iter().copied().fold(f64::INFINITY, f64::min)),
-            Some(values.iter().sum::<f64>()).filter(|s| s.is_finite()),
-            Some(values.iter().map(|v| v / n).sum::<f64>()).filter(|a| a.is_finite()),
-        )
+    let cell = |on: bool, value: Option<f64>, out_of_range: bool| {
+        on.then_some(TailCell {
+            value,
+            out_of_range,
+            incomplete,
+        })
     };
+    if values.is_empty() {
+        return ReportTail {
+            max: cell(item.tail_max, None, false),
+            min: cell(item.tail_min, None, false),
+            avg: cell(item.tail_avg, None, false),
+            sum: cell(item.tail_sum, None, false),
+        };
+    }
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let sum = sum_without_overflow(&values);
     ReportTail {
-        max: cell(item.tail_max, max),
-        min: cell(item.tail_min, min),
-        avg: cell(item.tail_avg, avg),
-        sum: cell(item.tail_sum, sum),
+        max: cell(item.tail_max, Some(max), false),
+        min: cell(item.tail_min, Some(min), false),
+        avg: cell(
+            item.tail_avg,
+            Some(mean_without_overflow(&values, min, max)),
+            false,
+        ),
+        sum: cell(item.tail_sum, sum, sum.is_none()),
     }
 }
 

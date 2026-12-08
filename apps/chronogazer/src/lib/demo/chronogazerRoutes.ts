@@ -377,6 +377,13 @@ export function createChronoGazerRoutes(
 			})
 		},
 		{
+			method: 'GET',
+			path: '/api/reports/:id/daily',
+			handle: guarded((req) =>
+				json(registry.dailyReport(idOf(req), req.url.searchParams.get('date') ?? ''))
+			)
+		},
+		{
 			method: 'POST',
 			path: '/api/reports/:id/duplicate',
 			handle: guarded(async (req) =>
