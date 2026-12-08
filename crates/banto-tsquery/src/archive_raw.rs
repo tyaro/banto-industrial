@@ -482,6 +482,7 @@ pub(crate) fn raw_gaps(gaps: &[Gap]) -> Vec<RawGap> {
 
 /// A source with nothing readable (module doc "Gaps that would hide a newer
 /// value").
+#[derive(Clone)]
 pub(crate) struct Gap {
     /// Its index in `route_sources`' order; `None` = write order unknown (only
     /// unreadable markers), so every source's row in the span is affected.
@@ -502,6 +503,11 @@ impl Gap {
         self.start_ms <= ptime_ms
             && ptime_ms < self.end_ms
             && self.order.is_none_or(|gap| order < gap)
+    }
+
+    /// Whether `other` is the same source's gap over the same span.
+    pub(crate) fn same_span(&self, other: &Gap) -> bool {
+        self.order == other.order && self.start_ms == other.start_ms && self.end_ms == other.end_ms
     }
 }
 

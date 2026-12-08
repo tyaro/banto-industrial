@@ -64,6 +64,8 @@
 //! （[`RowValue::valid_ms`]・[`RowValue::length_ms`]、一部欠けの判定）。タグごとに単位の区間、
 //! 前の値が無かった印、古い値を隠さなかった読めない元（読み分けの `gaps`。求めた全部のグループの
 //! 分をどのタグにも）。古い値を隠しうる読めない元は今の読みと同じく [`TsQueryError::Archive`]。
+//! 隠しうるかは求めた全部のグループの読めない元と突き合わせる（g1 → g2 へ移ったタグの古い g1 の
+//! 値を、g2 だけを持つ新しい読めない元が隠しうるときも誤り）。
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -447,9 +449,32 @@ async fn read_window(
         .iter()
         .map(|g| find_gaps(&routes, &markers, g, from_ms, to_ms))
         .collect();
+    // 隠しうるかの確かめは、求めた**ほかのグループ**の読めない元とも突き合わせる（#1437）。
+    // タグが g1 → g2 へ移った後、g2 だけを持つ新しい元が読めないと、その範囲の古い g1 の値は
+    // 正しい値と限らない。順（`route_sources` の順）はグループをまたいで同じなので、同じ規則
+    // （`Gap::hides`: 後から書かれた元の範囲に入る、前に書かれた元の値）で比べる。順の分からない
+    // 元（読めない印だけ）は、どのグループの一覧にも既にある。
+    let hiding: Vec<Vec<Gap>> = gaps
+        .iter()
+        .enumerate()
+        .map(|(gi, own)| {
+            let mut all = own.clone();
+            for (gj, other) in gaps.iter().enumerate() {
+                if gj == gi {
+                    continue;
+                }
+                for gap in other {
+                    if gap.order.is_some() && !all.iter().any(|g| g.same_span(gap)) {
+                        all.push(gap.clone());
+                    }
+                }
+            }
+            all
+        })
+        .collect();
     let queries: Vec<Query<'_>> = group_keys
         .iter()
-        .zip(&gaps)
+        .zip(&hiding)
         .map(|(group_key, gaps)| Query {
             place,
             sources: &sources,

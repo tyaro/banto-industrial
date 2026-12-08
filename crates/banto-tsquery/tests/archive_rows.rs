@@ -510,3 +510,70 @@ async fn a_newer_unreadable_source_hiding_older_values_is_an_error() {
         .unwrap_err();
     assert!(matches!(err, TsQueryError::Archive { .. }), "{err:?}");
 }
+
+/// タグが g1 → g2 へ移り、g2 だけを持つ新しい元を書く（g1 の値は `S + 0〜4 秒`、g2 の値は
+/// `S + offset_ms` から 5 件）。返すのは（古い元, 新しい元）の名前。
+async fn write_moved(dir: &Path, offset_ms: i64) -> (String, String) {
+    const S: i64 = DAY1_START_MS;
+    let old = store_config(vec![group("g1", 1_000, vec![tag("t1", None, 1)])]);
+    let writer = open_writer(dir, old, clock_at(S)).await;
+    for i in 0..5 {
+        writer.append("g1", t(i), &[Some(i as f64)]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let old_names = tstore_names(dir);
+    let new = store_config(vec![group("g2", 2_000, vec![tag("t1", None, 1)])]);
+    let writer = open_writer(dir, new, clock_at(S + 60_000)).await;
+    for i in 0..5 {
+        writer
+            .append("g2", S + offset_ms + i * 1_000, &[Some(100.0 + i as f64)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let names = tstore_names(dir);
+    assert_eq!(names.len(), 2);
+    let new_name = names.iter().find(|n| !old_names.contains(n)).unwrap();
+    (old_names[0].clone(), new_name.clone())
+}
+
+/// #1437: g2 だけを持つ新しい元が読めず、その範囲に古い g1 の値があれば、グループをまたいで
+/// 読んでも誤り（SQLite から読んでも、締めた 1 時間の集計から読んでも）。
+#[tokio::test]
+async fn a_newer_unreadable_source_of_another_group_hiding_older_values_is_an_error() {
+    let tmp = TempDir::new("rows-hidden-cross");
+    let (old, new) = write_moved(tmp.path(), 2_000).await;
+    make_missing(tmp.path(), &new).await;
+    let rows = hours(DAY1_START_MS, 1);
+    let err = read(tmp.path(), &["g1", "g2"], &[plain("t1")], &rows, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TsQueryError::Archive { .. }), "{err:?}");
+    export(tmp.path(), &old, 1).await;
+    remove_tstore_file(tmp.path(), &old);
+    let err = read(tmp.path(), &["g1", "g2"], &[plain("t1")], &rows, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TsQueryError::Archive { .. }), "{err:?}");
+}
+
+/// 対照: 読めない新しい g2 の元が古い g1 の値と時刻で重ならなければ、誤りにせず `unreadable` に
+/// 並べる（SQLite から読んでも、締めた 1 時間の集計から読んでも）。
+#[tokio::test]
+async fn a_newer_unreadable_source_of_another_group_not_overlapping_is_listed() {
+    let tmp = TempDir::new("rows-hidden-cross-apart");
+    let (old, new) = write_moved(tmp.path(), 10 * MIN).await;
+    make_missing(tmp.path(), &new).await;
+    let rows = hours(DAY1_START_MS, 1);
+    let before = read(tmp.path(), &["g1", "g2"], &[plain("t1")], &rows, 0)
+        .await
+        .unwrap();
+    assert_eq!(before[0].unreadable.len(), 1, "{:?}", before[0].unreadable);
+    assert_eq!(before[0].rows[0].rolled.as_ref().unwrap().count, 5);
+    export(tmp.path(), &old, 1).await;
+    remove_tstore_file(tmp.path(), &old);
+    let after = read(tmp.path(), &["g1", "g2"], &[plain("t1")], &rows, 0)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+}
