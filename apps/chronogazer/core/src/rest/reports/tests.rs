@@ -126,6 +126,18 @@ async fn report_routes_rbac_audit_conflict_copy_and_tag_refusal() {
     assert_eq!(conflict["field_errors"][0]["field"], "expectedRevision");
     let (_, reread) = send(&router, "GET", &path, &editor, None).await;
     assert_eq!(reread, updated);
+    // 版を付けない更新（`null`・欠落）は断られ、帳票は変わらない。
+    let mut nover = updated.clone();
+    nover["name"] = json!("版なし");
+    nover["expectedRevision"] = serde_json::Value::Null;
+    let (status, refused) = send(&router, "PUT", &path, &editor, Some(nover.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["field_errors"][0]["field"], "expectedRevision");
+    nover.as_object_mut().unwrap().remove("expectedRevision");
+    let (status, _) = send(&router, "PUT", &path, &editor, Some(nover)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, reread) = send(&router, "GET", &path, &editor, None).await;
+    assert_eq!(reread, updated);
 
     // 写し（viewer は 403、同名は 422）。
     let dup = format!("{path}/duplicate");

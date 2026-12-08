@@ -4668,7 +4668,7 @@
         ]
       },
       "put": {
-        "description": "帳票の定義を更新する（ページ・項目を含め全項目を送る）。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
+        "description": "帳票の定義を更新する（ページ・項目を含め全項目を送る。版 `expectedRevision` は必須で、無い更新は 409 で断る）。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
         "operationId": "reports_update",
         "parameters": [
           {
@@ -4713,7 +4713,7 @@
             "description": "指定の id が無い"
           },
           "409": {
-            "description": "`expectedRevision` が古い（他で先に更新された。本文は `kind: validation`、`field_errors` の `expectedRevision`）"
+            "description": "`expectedRevision` が古い、または無い（更新では必須。他で先に更新された。本文は `kind: validation`、`field_errors` の `expectedRevision`）"
           },
           "422": {
             "description": "入力の検証エラー（`field_errors` に項目ごとの理由）"

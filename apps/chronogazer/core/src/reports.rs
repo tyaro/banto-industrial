@@ -27,7 +27,9 @@
 //!   応答は常に確定した真偽値。
 //! - **更新は全項目置換**（ページ・項目も丸ごと）。`expectedRevision` が今の版と違えば
 //!   `{kind:"validation", field_errors:[{field:"expectedRevision"}]}`（`crate::revision`。
-//!   REST は `409`）。省略した更新は版を確かめない。「版の確認 → 検証 → 書き込み」は
+//!   REST は `409`）。**更新では `expectedRevision` が必須**で、省略（欠落・`null`）した更新も
+//!   同じ形で断る（保存も版も変わらない。ほかの人の変更を全項目置換で消さないため）。
+//!   作成・写しは版を無視する。「版の確認 → 検証 → 書き込み」は
 //!   `BEGIN IMMEDIATE` の中で行う（docs/implementation-checklist.md §5）。
 //! - **写し**（[`ReportService::duplicate`]）: 名前だけ変えて定義を複製する（版は 1）。
 //!   作成と同じ検証（名前・タグの型・積算の設定）を通すので、保存後にタグの型や積算の
@@ -54,6 +56,8 @@ pub const AUDIT_RESOURCE: &str = "reports";
 
 /// 版の食い違いの案内（画面にそのまま出る）。
 pub const REVISION_CONFLICT_MESSAGE: &str = "他の人（または別の画面）がこの帳票を先に更新しました。再読み込みしてから、もう一度編集して保存してください。";
+/// 更新で版（`expectedRevision`）が無かったときの文言。
+pub const REVISION_REQUIRED_MESSAGE: &str = "更新には版（expectedRevision）を指定してください。帳票を読み直し、その revision を付けて保存してください。";
 
 /// タグの削除を断るときの `field`。
 pub const TAG_REFERENCED_FIELD: &str = "reports";
@@ -169,7 +173,7 @@ pub struct ReportPayload {
     pub fiscal_year_start_month: Option<i64>,
     #[serde(default)]
     pub pages: Vec<ReportPagePayload>,
-    /// 楽観ロック（更新のとき）: 編集を始めたときの `revision`。省略すると版を確かめない。
+    /// 楽観ロック（更新のとき）: 編集を始めたときの `revision`。更新では必須（省略は断る）。作成では無視する。
     #[serde(default)]
     pub expected_revision: Option<i64>,
 }
@@ -853,10 +857,12 @@ impl ReportService {
         let Some(revision) = current else {
             return Err(not_found(id));
         };
-        if let Some(expected) = payload.expected_revision {
-            if expected != revision {
-                return Err(revision_conflict_error(REVISION_CONFLICT_MESSAGE));
-            }
+        // 版の無い更新は全項目置換でほかの人の変更を消せるので断る（保存は変わらない）。
+        let Some(expected) = payload.expected_revision else {
+            return Err(revision_conflict_error(REVISION_REQUIRED_MESSAGE));
+        };
+        if expected != revision {
+            return Err(revision_conflict_error(REVISION_CONFLICT_MESSAGE));
         }
         let valid = validate_report(&mut tx, payload, Some(id)).await?;
         sqlx::query(

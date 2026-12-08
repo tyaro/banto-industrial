@@ -49,7 +49,7 @@ ChronoGazer（記録計）が、日報・月報・年報を**自動で作り、�
 
 ## 3. 帳票の定義のデータの形
 
-置き場は ChronoGazer の DB（`migrations-sqlite/` に足す）。表示グループ・積算の設定と同じく、検証はサーバー側の 1 関数で、REST・Tauri（のちの MCP）は同じ関数を通る。更新は全項目置換で版（`expectedRevision`）を確かめる（`tag_integration.rs` と同じ作法）。編集は editor 以上で監査し、閲覧は viewer 以上。
+置き場は ChronoGazer の DB（`migrations-sqlite/` に足す）。表示グループ・積算の設定と同じく、検証はサーバー側の 1 関数で、REST・Tauri（のちの MCP）は同じ関数を通る。更新は全項目置換で版（`expectedRevision`）を確かめる。更新では必須（無指定は断る）（`tag_integration.rs` と同じ作法）。編集は editor 以上で監査し、閲覧は viewer 以上。
 
 ### 3.1 帳票・ページ・項目
 

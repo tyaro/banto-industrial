@@ -387,10 +387,15 @@ async fn update_replaces_everything_and_a_stale_revision_is_refused() {
     assert_eq!(fields(&err), ["expectedRevision"]);
     assert_eq!(svc.get(created.id).await.unwrap(), updated);
 
-    // 版を省けば確かめない。自分の名前での更新は重複にならない。
+    // 版を省いた更新は断る（欠落でも同じ）。保存は変わらず、版も進まない。
     let mut again = edit.clone();
     again.name = "日報改".into();
     again.expected_revision = None;
+    let err = svc.update(created.id, &again).await.expect_err("版なし");
+    assert_eq!(fields(&err), ["expectedRevision"]);
+    assert_eq!(svc.get(created.id).await.unwrap(), updated);
+    // 今の版なら通り、自分の名前での更新は重複にならない。
+    again.expected_revision = Some(updated.revision);
     assert_eq!(svc.update(created.id, &again).await.unwrap().revision, 3);
     // 存在しない帳票。
     assert!(matches!(

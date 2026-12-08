@@ -10994,6 +10994,16 @@ mod tests {
         .await
         .expect_err("古い版");
         assert_eq!(only_field_error(err).field, "expectedRevision");
+        // 版を付けない更新も断られ、帳票は変わらない。
+        let err = reports_update_body(
+            &state,
+            created.id,
+            report_input("R1版なし", items.clone(), None),
+        )
+        .await
+        .expect_err("版なし");
+        assert_eq!(only_field_error(err).field, "expectedRevision");
+        assert_eq!(reports_get_body(&state, created.id).await.unwrap(), updated);
         let copy = reports_duplicate_body(
             &state,
             created.id,

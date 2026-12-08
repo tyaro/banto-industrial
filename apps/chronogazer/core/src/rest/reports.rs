@@ -213,7 +213,7 @@ pub(super) async fn create(
     tag = "reports",
     operation_id = "reports_update",
     summary = "帳票の更新",
-    description = "帳票の定義を更新する（ページ・項目を含め全項目を送る）。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
+    description = "帳票の定義を更新する（ページ・項目を含め全項目を送る。版 `expectedRevision` は必須で、無い更新は 409 で断る）。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
     params(("id" = i64, Path, description = "対象の id")),
     request_body = ReportPayload,
     responses(
@@ -222,7 +222,7 @@ pub(super) async fn create(
         (status = 403, description = "`read` キー（`config` スコープが無い）、または editor 未満のロール"),
         (status = 404, description = "指定の id が無い"),
         (status = 422, description = "入力の検証エラー（`field_errors` に項目ごとの理由）"),
-        (status = 409, description = "`expectedRevision` が古い（他で先に更新された。本文は `kind: validation`、`field_errors` の `expectedRevision`）"),
+        (status = 409, description = "`expectedRevision` が古い、または無い（更新では必須。他で先に更新された。本文は `kind: validation`、`field_errors` の `expectedRevision`）"),
     ),
     security(("api_key" = [])),
 )]
