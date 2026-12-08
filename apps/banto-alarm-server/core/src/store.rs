@@ -22,7 +22,7 @@
 //!   （呼ぶ側はそのとき `Engine::commit` しない。[`crate::runtime`]）。
 //! - **最後の状態の読み出し**（[`load_condition_states`]）: 起動のときの復元に使う。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -86,6 +86,10 @@ pub async fn load_condition_states(
 ///
 /// - `states`: 書き換える condition の最後の状態（`None` は行を消す）。
 /// - `events`: Engine が返した順のまま（`events.seq` がその順になる）。
+/// - `while_unavailable`: Engine 単位の評価不能（通信断など）が明けてから、まだ最初の値で
+///   判定し直していない condition（P3b、設計 §3.2「再接続の後の照合」）。この condition の
+///   発生・再発報・復帰のイベントは評価不能の間に変わったもの（正確な時刻は分からない）
+///   なので、`detail` に `"changedWhileUnavailable": true` を足す。
 ///
 /// 書く前にイベントの id（UUID v7）を全部作り、乱数が取れなければ何も書かない。
 pub async fn write_transition(
@@ -93,6 +97,7 @@ pub async fn write_transition(
     hub_id: &str,
     states: &[(String, Option<LastState>)],
     events: &[Event],
+    while_unavailable: &BTreeSet<String>,
     updated_at_ms: i64,
 ) -> Result<(), StoreError> {
     if states.is_empty() && events.is_empty() {
@@ -101,7 +106,11 @@ pub async fn write_transition(
     let mut rows = Vec::with_capacity(events.len());
     for event in events {
         let id = crate::ids::uuid_v7(event.at_wall_ms).map_err(StoreError::Random)?;
-        rows.push(EventRow::new(id, event)?);
+        let marked = event
+            .condition
+            .as_ref()
+            .is_some_and(|condition| while_unavailable.contains(condition));
+        rows.push(EventRow::new(id, event, marked)?);
     }
     let mut states_json = Vec::with_capacity(states.len());
     for (alarm_id, state) in states {
@@ -178,8 +187,23 @@ struct EventRow {
 }
 
 impl EventRow {
-    fn new(event_id: String, event: &Event) -> Result<Self, StoreError> {
-        let detail = serde_json::to_value(&event.kind)?;
+    fn new(event_id: String, event: &Event, while_unavailable: bool) -> Result<Self, StoreError> {
+        let mut detail = serde_json::to_value(&event.kind)?;
+        if while_unavailable
+            && matches!(
+                event.kind,
+                EventKind::Occurred { .. }
+                    | EventKind::Reoccurred { .. }
+                    | EventKind::Returned { .. }
+            )
+        {
+            if let Some(object) = detail.as_object_mut() {
+                object.insert(
+                    "changedWhileUnavailable".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+        }
         let kind = detail
             .get("kind")
             .and_then(|kind| kind.as_str())

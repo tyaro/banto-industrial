@@ -75,6 +75,9 @@ pub enum EngineUnavailable {
     Disconnected,
     /// 受信の途絶。
     ReceiveLost,
+    /// つないだ Hub が定義の結ぶ Hub と違う（`hub_id` の不一致・不明。警報サーバーの
+    /// 設計 §3.3、#1439 P3b で足した。temp-scada の `scada-alarm` には無い）。
+    HubMismatch,
 }
 
 /// 待ち。満了の時刻は単調時計（ms）。

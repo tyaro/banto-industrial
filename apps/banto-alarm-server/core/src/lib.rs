@@ -29,6 +29,16 @@
 //!   適用の API で消す。
 //! - status の `engine` は判定の task の今の状態（動作中・未適用・評価不能と理由）。
 //!
+//! ## P3b で足したもの
+//!
+//! - **Hub の購読**（[`hub`]）: 設定の `[hub]` の Hub を `banto-tagclient` で購読し、定義が
+//!   参照するタグの値・品質・時刻と接続の状態を判定の入力の口へ入れる。`hub_id` が設定と
+//!   違えば判定しない（Engine 単位の評価不能「別の Hub」）。再接続のときは今の値で照合し直す。
+//! - 起動の直後（Hub につながる前）は Engine 単位の未接続から始める（設計 §7.1「P3b で
+//!   決めたこと」）。
+//! - 保存に失敗した値・通信の状態の入力を持って入れ直す（[`runtime`]）。
+//! - status の `hub`（購読の様子）。
+//!
 //! ## 認証が入るまで外に出さない
 //!
 //! 認証（設計 U1、P4）が入るまで、status は認証なしで返す。その代わり待ち受けは
@@ -45,8 +55,6 @@
 //!
 //! ## 後の段で足すもの
 //!
-//! Hub の購読（P3b、`banto-tagclient` の購読を [`runtime::InputSender`] につなぐ・
-//! `hub_id` の照合・再接続の照合）、
 //! snapshot・配信・ACK・履歴の API と認証（P4）、定義の適用の API（P5）、Windows
 //! サービスの登録と設定ファイルの保護された置き場（P7。今は Hub の sink のような ACL の
 //! 確かめはしない）。
@@ -54,6 +62,7 @@
 pub mod api;
 pub mod config;
 pub mod definitions;
+pub mod hub;
 mod ids;
 pub mod lock;
 pub mod runtime;
@@ -61,7 +70,7 @@ pub mod server;
 pub mod store;
 
 pub use config::{Config, ConfigError, DEFAULT_LISTEN, DEFAULT_PORT};
-pub use server::{run, start, RunError, RunningServer, StartError};
+pub use server::{run, start, start_with_hub_link, RunError, RunningServer, StartError};
 pub use store::SessionInfo;
 
 /// この実行ファイルの版（workspace の版）。`GET /api/v1/status` の `version`。

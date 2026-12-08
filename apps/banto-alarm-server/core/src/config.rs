@@ -11,6 +11,17 @@
 //! data_dir = 'D:\BantoAlarmServer\data'
 //! # 判定するタグの Hub の id（設計 §5・§6）。未設定なら status の `hub_id` は null。
 //! hub_id = "…"
+//!
+//! # 判定するタグを購読する Hub（P3b。無ければ購読しない＝Engine はずっと未接続）。
+//! # `hub_id` も要る。
+//! [hub]
+//! # Hub の URL（`banto-tagclient` の Endpoint。http:// か https://）。
+//! url = "https://127.0.0.1:8723"
+//! # Hub で発行した API キー（`read` のスコープ）。このファイルに平文で置く（下の「秘密」）。
+//! api_key = "bh_xxxxxxxx.yyyyyyyy"
+//! # https のとき、確かめた Hub の証明書の PEM を 1〜2 件（任意。無ければ OS の信頼の
+//! # 根で確かめる）。Hub のサイドカーの `hub_tls_pinned_certs` と同じ形。
+//! tls_pinned_certs = []
 //! ```
 //!
 //! 未知のキーは断る（`deny_unknown_fields`。綴りの間違いを黙って既定値にしない。
@@ -23,7 +34,14 @@
 //!   既定値）。
 //!
 //! 置き場の保護（SYSTEM・Administrators だけが書ける置き場。Hub の sink の #630）は、
-//! Windows サービスにする P7 で足す。今の置き場には秘密（API キー等）を置かない。
+//! Windows サービスにする P7 で足す。
+//!
+//! ## 秘密（`[hub].api_key`）
+//!
+//! Hub のサイドカー（`banto-hub-sink` の `api_key`）と同じく設定ファイルに平文で置き、
+//! [`HubConfig`] の `Debug` は手書きで中身を出さない（ログに漏らさない）。値は
+//! `banto_tagclient::SecretApiKey` に渡すためだけに読む。置き場の ACL での保護と、
+//! ループバックの平文 HTTP を断るか（サイドカーは断る。#644）は P7 で揃える。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -46,6 +64,29 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// 判定するタグの Hub の id。
     pub hub_id: Option<String>,
+    /// 購読する Hub（P3b）。
+    pub hub: Option<HubConfig>,
+}
+
+/// 購読する Hub の接続先（モジュール doc「秘密」）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct HubConfig {
+    /// Hub の URL。
+    pub url: String,
+    /// API キー（`Debug` に出さない）。
+    pub api_key: String,
+    /// https のときの証明書の pin（PEM）。
+    pub tls_pinned_certs: Vec<String>,
+}
+
+impl std::fmt::Debug for HubConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubConfig")
+            .field("url", &self.url)
+            .field("api_key", &"<redacted>")
+            .field("tls_pinned_certs", &self.tls_pinned_certs.len())
+            .finish()
+    }
 }
 
 /// 設定ファイルの中身（そのまま）。
@@ -55,6 +96,24 @@ struct FileConfig {
     listen: Option<String>,
     data_dir: Option<PathBuf>,
     hub_id: Option<String>,
+    hub: Option<FileHubConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileHubConfig {
+    url: String,
+    api_key: String,
+    #[serde(default)]
+    tls_pinned_certs: Vec<String>,
+}
+
+impl std::fmt::Debug for FileHubConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileHubConfig")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 /// コマンドラインで受けた指定。
@@ -86,6 +145,15 @@ pub enum ConfigError {
     MissingDataDir,
     #[error("hub_id が空です（使わないなら行ごと消します）")]
     EmptyHubId,
+    #[error(
+        "[hub] がありますが hub_id が設定されていません（購読する Hub を hub_id で確かめます）"
+    )]
+    HubWithoutHubId,
+    #[error("[hub].{field} が正しくありません: {message}")]
+    InvalidHub {
+        field: &'static str,
+        message: &'static str,
+    },
 }
 
 impl Config {
@@ -97,6 +165,7 @@ impl Config {
                 .expect("DEFAULT_LISTEN は正しいアドレス"),
             data_dir: data_dir.into(),
             hub_id: None,
+            hub: None,
         }
     }
 
@@ -111,6 +180,12 @@ impl Config {
             .is_some_and(|id| id.trim().is_empty())
         {
             return Err(ConfigError::EmptyHubId);
+        }
+        if let Some(hub) = &self.hub {
+            if self.hub_id.is_none() {
+                return Err(ConfigError::HubWithoutHubId);
+            }
+            hub.validate()?;
         }
         Ok(())
     }
@@ -146,9 +221,46 @@ impl Config {
             listen,
             data_dir,
             hub_id: parsed.hub_id,
+            hub: parsed.hub.map(|hub| HubConfig {
+                url: hub.url.trim().to_owned(),
+                api_key: hub.api_key.trim().to_owned(),
+                tls_pinned_certs: hub.tls_pinned_certs,
+            }),
         };
         config.validate()?;
         Ok(config)
+    }
+}
+
+impl HubConfig {
+    /// URL・API キー・pin を確かめる（`banto-tagclient` が受ける形か）。
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let endpoint =
+            banto_tagclient::Endpoint::new(&self.url).map_err(|_| ConfigError::InvalidHub {
+                field: "url",
+                message: "http:// または https:// の URL を指定してください",
+            })?;
+        if self.api_key.is_empty() || !self.api_key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Err(ConfigError::InvalidHub {
+                field: "api_key",
+                message: "空でない ASCII の文字列（空白なし）を指定してください",
+            });
+        }
+        if !self.tls_pinned_certs.is_empty() {
+            if endpoint.scheme() != "https" {
+                return Err(ConfigError::InvalidHub {
+                    field: "tls_pinned_certs",
+                    message: "証明書の pin は https の URL のときだけ使えます",
+                });
+            }
+            banto_tagclient::PinnedHubTls::from_pem(&self.tls_pinned_certs).map_err(|_| {
+                ConfigError::InvalidHub {
+                    field: "tls_pinned_certs",
+                    message: "Hub の証明書の PEM を 1〜2 件指定してください",
+                }
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -256,5 +368,62 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, ConfigError::InvalidListen(_)), "{err}");
+    }
+
+    #[test]
+    fn the_hub_section_is_read_checked_and_the_key_is_not_in_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = CliArgs {
+            config: None,
+            data_dir: Some(dir.path().to_path_buf()),
+        };
+        write(
+            dir.path(),
+            "hub_id = \"hub-a\"
+[hub]
+url = \"http://127.0.0.1:8722\"
+api_key = \"bh_secret.value\"
+",
+        );
+        let config = Config::load(&cli).unwrap();
+        let hub = config.hub.as_ref().unwrap();
+        assert_eq!(hub.url, "http://127.0.0.1:8722");
+        assert!(!format!("{config:?}").contains("bh_secret"));
+
+        write(
+            dir.path(),
+            "[hub]
+url = \"http://127.0.0.1:8722\"
+api_key = \"k\"
+",
+        );
+        let err = Config::load(&cli).unwrap_err();
+        assert!(matches!(err, ConfigError::HubWithoutHubId), "{err}");
+
+        for body in [
+            "hub_id = \"h\"
+[hub]
+url = \"ftp://x\"
+api_key = \"k\"
+",
+            "hub_id = \"h\"
+[hub]
+url = \"http://127.0.0.1:1\"
+api_key = \"a b\"
+",
+            "hub_id = \"h\"
+[hub]
+url = \"http://127.0.0.1:1\"
+api_key = \"k\"
+tls_pinned_certs = [\"x\"]
+",
+        ] {
+            write(dir.path(), body);
+            let err = Config::load(&cli).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidHub { .. }),
+                "{body}: {err}"
+            );
+        }
     }
 }

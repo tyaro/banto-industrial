@@ -8,12 +8,18 @@
 //!   "hub_id": null,
 //!   "history_id": "…",
 //!   "session": { "id": "…", "generation": 3 },
-//!   "engine": { "state": "unavailable", "reason": "disconnected" }
+//!   "engine": { "state": "unavailable", "reason": "hub_mismatch" },
+//!   "hub": { "connection": "live", "observed_hub_id": "…", "hub_id_matches": false }
 //! }
 //! ```
 //!
 //! `engine.state` は `not_applied`（定義が無い）・`running`（判定している）・
-//! `unavailable`（Engine 単位の評価不能。`reason` は `disconnected`・`receive_lost`）。
+//! `unavailable`（Engine 単位の評価不能。`reason` は `disconnected`・`receive_lost`・
+//! `hub_mismatch`）。
+//! `hub` は Hub の購読（P3b）の今の様子（購読していなければ null）。`connection` は
+//! `banto-tagclient` の接続の状態の名前、`last_error` はその理由、`observed_hub_id` は
+//! つないだ Hub が返した `hub_id`、`hub_id_matches` はそれが設定と同じか（まだ確かめて
+//! いなければ null）。
 //! 判定の結果を保存できなかった直後は `store_error` に理由が入る（次に保存できたら消える）。
 
 use std::sync::Arc;
@@ -46,6 +52,8 @@ pub enum EngineState {
 pub enum UnavailableReason {
     Disconnected,
     ReceiveLost,
+    /// つないだ Hub の `hub_id` が設定と違う・返さない（P3b、設計 §3.3「別の Hub」）。
+    HubMismatch,
 }
 
 impl From<EngineUnavailable> for UnavailableReason {
@@ -53,6 +61,7 @@ impl From<EngineUnavailable> for UnavailableReason {
         match reason {
             EngineUnavailable::Disconnected => Self::Disconnected,
             EngineUnavailable::ReceiveLost => Self::ReceiveLost,
+            EngineUnavailable::HubMismatch => Self::HubMismatch,
         }
     }
 }
@@ -86,6 +95,17 @@ pub struct Status {
     pub history_id: String,
     pub session: SessionInfo,
     pub engine: EngineStatus,
+    pub hub: Option<HubLinkStatus>,
+}
+
+/// `hub` の欄（P3b。モジュール doc）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HubLinkStatus {
+    pub connection: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub observed_hub_id: Option<String>,
+    pub hub_id_matches: Option<bool>,
 }
 
 /// 口が読む状態。`status` は起動のときに決まり、`engine` は判定の task が変える。
@@ -93,6 +113,7 @@ pub struct Status {
 pub struct AppState {
     pub status: Status,
     pub engine: watch::Receiver<EngineStatus>,
+    pub hub: watch::Receiver<Option<HubLinkStatus>>,
 }
 
 /// ルーター。
@@ -105,5 +126,6 @@ pub fn router(state: Arc<AppState>) -> Router {
 async fn status(State(state): State<Arc<AppState>>) -> Json<Status> {
     let mut status = state.status.clone();
     status.engine = state.engine.borrow().clone();
+    status.hub = state.hub.borrow().clone();
     Json(status)
 }

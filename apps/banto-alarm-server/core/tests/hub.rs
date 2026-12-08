@@ -1,0 +1,318 @@
+//! Hub の購読の橋（P3b）の試験。tagclient の口（[`HubFeedState`] の watch と
+//! [`HubIdProbe`]）を差し替え、起動した警報サーバーへ値を流す。
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use banto_alarm::Quality;
+use banto_alarm_server_core::api::{EngineState, UnavailableReason};
+use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::hub::{HubFeed, HubFeedState, HubIdProbe, HubLink, TagReading};
+use banto_alarm_server_core::{start_with_hub_link, Config, RunningServer};
+use sqlx::SqlitePool;
+use tokio::sync::watch;
+
+const HUB: &str = "hub-a";
+const TAG: &str = "Line1.Fault";
+
+struct FakeProbe(Mutex<Result<Option<String>, String>>);
+
+impl FakeProbe {
+    fn new(answer: Result<Option<&str>, &str>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(
+            answer
+                .map(|id| id.map(str::to_owned))
+                .map_err(str::to_owned),
+        )))
+    }
+
+    fn set(&self, answer: Result<Option<&str>, &str>) {
+        *self.0.lock().unwrap() = answer
+            .map(|id| id.map(str::to_owned))
+            .map_err(str::to_owned);
+    }
+}
+
+impl HubIdProbe for FakeProbe {
+    fn hub_id(&self) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        let answer = self.0.lock().unwrap().clone();
+        Box::pin(async move { answer })
+    }
+}
+
+fn up(generation: u64, bit: Option<f64>) -> HubFeedState {
+    HubFeedState {
+        connection: "live".into(),
+        last_error: None,
+        feed: HubFeed::Up {
+            generation,
+            readings: vec![TagReading {
+                tag: TAG.into(),
+                resolved: true,
+                data_type: "bit".into(),
+                v: bit,
+                quality: Quality::Good,
+                t: Some(1_700_000_000_000),
+            }],
+        },
+    }
+}
+
+fn down() -> HubFeedState {
+    HubFeedState {
+        connection: "reconnecting".into(),
+        last_error: Some("transport".into()),
+        feed: HubFeed::Down,
+    }
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    server: Option<RunningServer>,
+    feed: watch::Sender<HubFeedState>,
+    probe: Arc<FakeProbe>,
+    pool: SqlitePool,
+}
+
+async fn env(probe: Arc<FakeProbe>) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(DEFINITIONS_FILE_NAME),
+        format!(
+            r#"{{"alarms":{{"alarm-1":{{"source":{{"kind":"bit","tag":"{TAG}","activeWhen":true}},"ackMode":"manual"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let mut config = Config::with_data_dir(dir.path());
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.hub_id = Some(HUB.into());
+    let (feed, rx) = watch::channel(HubFeedState::stopped());
+    let link = HubLink::new(rx, probe.clone());
+    let server = start_with_hub_link(config, link).await.unwrap();
+    let pool = banto_alarm_server_core::store::open(dir.path())
+        .await
+        .unwrap();
+    Env {
+        _dir: dir,
+        server: Some(server),
+        feed,
+        probe,
+        pool,
+    }
+}
+
+impl Env {
+    fn server(&self) -> &RunningServer {
+        self.server.as_ref().unwrap()
+    }
+
+    async fn close(mut self) {
+        self.server.take().unwrap().shutdown().await.unwrap();
+        self.pool.close().await;
+    }
+
+    /// (kind, detail) を通番の順に。
+    async fn events(&self) -> Vec<(String, serde_json::Value)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind, detail FROM events ORDER BY seq")
+                .fetch_all(&self.pool)
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(kind, detail)| (kind, serde_json::from_str(&detail).unwrap()))
+            .collect()
+    }
+
+    async fn kinds(&self) -> Vec<String> {
+        self.events().await.into_iter().map(|e| e.0).collect()
+    }
+
+    /// 条件が成り立つまで待つ（最大 5 秒）。
+    async fn wait_for<F>(&self, what: &str, mut check: F)
+    where
+        F: FnMut(&RunningServer, &[String]) -> bool,
+    {
+        for _ in 0..250 {
+            let kinds = self.kinds().await;
+            if check(self.server(), &kinds) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "{what} にならない: engine {:?}, hub {:?}, events {:?}",
+            self.server().engine_status(),
+            self.server().hub_status(),
+            self.kinds().await
+        );
+    }
+
+    /// 少し待っても events が変わらないこと。
+    async fn settle(&self) -> Vec<String> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.kinds().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_occurs_and_returns_through_the_subscription() {
+    let env = env(FakeProbe::new(Ok(Some(HUB)))).await;
+    assert_eq!(
+        env.server().engine_status().reason,
+        Some(UnavailableReason::Disconnected),
+        "Hub につながる前は未接続"
+    );
+    env.feed.send_replace(up(1, Some(0.0)));
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    env.feed.send_replace(up(1, Some(1.0)));
+    env.wait_for("発報", |_, k| k.iter().any(|k| k == "occurred"))
+        .await;
+    env.feed.send_replace(up(1, Some(0.0)));
+    env.wait_for("復帰", |_, k| k.iter().any(|k| k == "returned"))
+        .await;
+    assert_eq!(
+        env.kinds().await,
+        [
+            "engineUnavailableStarted",
+            "engineUnavailableEnded",
+            "occurred",
+            "returned"
+        ]
+    );
+    let hub = env.server().hub_status().unwrap();
+    assert_eq!(hub.observed_hub_id.as_deref(), Some(HUB));
+    assert_eq!(hub.hub_id_matches, Some(true));
+    // 起動の直後の値（接続の直後の最初の値）は印が付くが、つながった後の変化には付かない。
+    let events = env.events().await;
+    assert!(events[2].1.get("changedWhileUnavailable").is_none());
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_holds_the_state_and_the_reconnect_reconciles_with_the_snapshot() {
+    let env = env(FakeProbe::new(Ok(Some(HUB)))).await;
+    env.feed.send_replace(up(1, Some(1.0)));
+    env.wait_for("発報", |_, k| k.iter().any(|k| k == "occurred"))
+        .await;
+
+    // 通信断: 直前の状態を持つ（新しい発報・復帰は起こさない）。
+    env.feed.send_replace(down());
+    env.wait_for("未接続", |s, _| {
+        s.engine_status().reason == Some(UnavailableReason::Disconnected)
+    })
+    .await;
+    let before = env.settle().await;
+
+    // 再接続（次の世代）: 値がまだ発報なら同じ回のまま、新しいイベントは書かない。
+    env.feed.send_replace(up(2, Some(1.0)));
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    let kinds = env.settle().await;
+    assert_eq!(kinds.len(), before.len() + 1, "{kinds:?}");
+    assert_eq!(kinds.last().unwrap(), "engineUnavailableEnded");
+
+    // もう一度切れて、つながったら復帰していた: 復帰に「評価不能の間に変わった」の印。
+    env.feed.send_replace(down());
+    env.wait_for("未接続", |s, _| {
+        s.engine_status().state == EngineState::Unavailable
+    })
+    .await;
+    env.feed.send_replace(up(3, Some(0.0)));
+    env.wait_for("復帰", |_, k| k.iter().any(|k| k == "returned"))
+        .await;
+    let events = env.events().await;
+    let returned = events.iter().find(|e| e.0 == "returned").unwrap();
+    assert_eq!(returned.1["changedWhileUnavailable"], true, "{returned:?}");
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_or_unknown_hub_id_is_not_judged() {
+    let env = env(FakeProbe::new(Ok(Some("hub-b")))).await;
+    env.feed.send_replace(up(1, Some(1.0)));
+    env.wait_for("別の Hub", |s, _| {
+        s.engine_status().reason == Some(UnavailableReason::HubMismatch)
+    })
+    .await;
+    let kinds = env.settle().await;
+    assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
+    let hub = env.server().hub_status().unwrap();
+    assert_eq!(hub.observed_hub_id.as_deref(), Some("hub-b"));
+    assert_eq!(hub.hub_id_matches, Some(false));
+    let detail = &env
+        .events()
+        .await
+        .into_iter()
+        .rfind(|e| e.0 == "engineUnavailableStarted")
+        .unwrap()
+        .1;
+    assert_eq!(detail["reason"], "hubMismatch");
+
+    // hub_id を返さない Hub も判定しない。
+    env.probe.set(Ok(None));
+    env.feed.send_replace(up(2, Some(1.0)));
+    env.wait_for("hub_id なし", |s, _| {
+        s.hub_status().is_some_and(|h| h.observed_hub_id.is_none())
+    })
+    .await;
+    assert_eq!(
+        env.server().engine_status().reason,
+        Some(UnavailableReason::HubMismatch)
+    );
+    // status を読めないときは未接続のまま読み直し、読めて合えば判定する。
+    env.probe.set(Err("transport"));
+    env.feed.send_replace(up(3, Some(1.0)));
+    env.wait_for("読めない", |s, _| {
+        s.engine_status().reason == Some(UnavailableReason::Disconnected)
+    })
+    .await;
+    env.probe.set(Ok(Some(HUB)));
+    env.wait_for("発報", |_, k| k.iter().any(|k| k == "occurred"))
+        .await;
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_failed_to_save_is_judged_again_without_a_new_value() {
+    let env = env(FakeProbe::new(Ok(Some(HUB)))).await;
+    env.feed.send_replace(up(1, Some(0.0)));
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+
+    sqlx::query(
+        "CREATE TRIGGER refuse_occurred BEFORE INSERT ON events WHEN NEW.kind = 'occurred' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    env.feed.send_replace(up(1, Some(1.0)));
+    env.wait_for("保存の失敗", |s, _| {
+        s.engine_status().store_error.is_some()
+    })
+    .await;
+    // 入れ直しても書けない間は異常のまま。
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(env.server().engine_status().store_error.is_some());
+    assert!(!env.kinds().await.iter().any(|k| k == "occurred"));
+
+    // 書けるようになれば、値が変わらなくても入れ直して発報し、異常を消す。
+    sqlx::query("DROP TRIGGER refuse_occurred")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    env.wait_for("入れ直しの発報", |s, k| {
+        k.iter().any(|k| k == "occurred") && s.engine_status().store_error.is_none()
+    })
+    .await;
+    env.close().await;
+}

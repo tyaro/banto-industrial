@@ -29,6 +29,18 @@ toml = "1"
 # Hub・ChronoGazer と同じ workspace の版（`uuid` の crate は足さない）。
 getrandom = { workspace = true }
 
+# Hub の購読（P3b、設計 §3.2）。同じ workspace の crate。
+banto-tagclient = { path = "../../../crates/banto-tagclient" }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+# Hub を立てる結合の試験（tests/hub_integration.rs、1 本だけ。設計 §10 の注）。Hub を
+# プロセス内に立てるため（Hub のサイドカーの tests/sidecar.rs と同じ立て方）。本番の
+# 警報サーバーは Hub に HTTP でつなぐだけで、どれも dev 限定。
+banto-hub-core = { path = "../../banto-hub/core" }
+banto-server = { workspace = true }
+banto-tags = { path = "../../../crates/banto-tags" }
+banto-tstore = { path = "../../../crates/banto-tstore" }
+banto-collect = { path = "../../../crates/banto-collect" }
+banto-broker = { path = "../../../crates/banto-broker" }
