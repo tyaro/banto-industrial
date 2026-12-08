@@ -936,3 +936,435 @@ fn a_normal_tail_sum_keeps_plain_addition() {
     let tail = tail_of_values(&[0.1, 0.2]);
     assert_eq!(tail.sum.unwrap().value, Some(0.1 + 0.2));
 }
+
+// --- 月報・年報（#1232 段 3a） ----------------------------------------------------
+
+/// 月報・年報の帳票を作る（年報は `start_month` が始まりの月、省略は既定の 4）。
+async fn period_report(e: &Env, kind: &str, start_month: Option<i64>, items: Vec<Value>) -> i64 {
+    let mut payload = report_payload(&format!("{kind}-{start_month:?}"), kind, vec![items]);
+    payload.fiscal_year_start_month = start_month;
+    ReportService::new(e.f.pool.clone())
+        .create(&payload)
+        .await
+        .expect("帳票を保存できる")
+        .id
+}
+
+async fn monthly_at(
+    e: &Env,
+    zone: &dyn LocalZone,
+    id: i64,
+    year: i32,
+    month: u32,
+) -> Result<MonthlyReportTable, ReportComputeError> {
+    monthly(&e.f.pool, &e.query(), zone, id, year, month, i64::MAX).await
+}
+
+async fn yearly_at(
+    e: &Env,
+    zone: &dyn LocalZone,
+    id: i64,
+    year: i32,
+) -> Result<YearlyReportTable, ReportComputeError> {
+    yearly(&e.f.pool, &e.query(), zone, id, year, i64::MAX).await
+}
+
+fn error_field(err: ReportComputeError) -> String {
+    match err {
+        ReportComputeError::Request(BantoError::Validation { field_errors }) => {
+            field_errors[0].field.clone()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 月の日数（うるう年・平年・31 日・30 日）と曜日。行は隙間なく続き、頭・終わりが月の区間と
+/// 一致する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_month_has_one_row_per_calendar_day_with_weekdays() {
+    let e = env().await;
+    let id = period_report(
+        &e,
+        "monthly",
+        None,
+        vec![item(e.f.numeric, "average", None)],
+    )
+    .await;
+    // (年, 月, 日数, 1 日の曜日, 末日の曜日)。曜日は 0 = 日曜。
+    for (y, m, days, first, last) in [
+        (2028, 2, 29, 2, 2),
+        (2026, 2, 28, 0, 6),
+        (2026, 12, 31, 2, 4),
+        (2026, 4, 30, 3, 4),
+    ] {
+        let t = monthly_at(&e, &FixedZone(JST), id, y, m).await.unwrap();
+        assert_eq!(t.month, format!("{y:04}-{m:02}"));
+        assert_eq!(t.rows.len(), days, "{y}-{m}");
+        assert_eq!(t.rows[0].date, format!("{y:04}-{m:02}-01"));
+        assert_eq!(t.rows[0].weekday, first, "{y}-{m} の 1 日");
+        assert_eq!(t.rows[days - 1].date, format!("{y:04}-{m:02}-{days:02}"));
+        assert_eq!(t.rows[days - 1].weekday, last, "{y}-{m} の末日");
+        assert_eq!(t.rows[0].start_ms, t.from_ms);
+        assert_eq!(t.rows[days - 1].end_ms, t.to_ms);
+        for pair in t.rows.windows(2) {
+            assert_eq!(pair[0].end_ms, pair[1].start_ms);
+        }
+        assert!(t.rows.iter().all(|r| r.end_ms - r.start_ms == DAY_MS));
+        assert_eq!(t.utc_offset_ms, JST);
+        let it = &t.pages[0].items[0];
+        assert_eq!(it.cells.len(), days);
+        assert!(states(it).iter().all(|s| *s == CellState::NoRecord));
+    }
+    e.f.pool.close().await;
+}
+
+/// 年度の行: 始まりの月 4 の 2026 年度 = 2026-04〜2027-03、始まりの月 1 は暦年。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fiscal_year_has_twelve_months_from_its_start_month() {
+    let e = env().await;
+    let item = || vec![item(e.f.numeric, "average", None)];
+    for (start, expected) in [
+        (
+            None,
+            (4..=12)
+                .map(|m| (2026, m))
+                .chain((1..=3).map(|m| (2027, m)))
+                .collect::<Vec<_>>(),
+        ),
+        (Some(1), (1..=12).map(|m| (2026, m)).collect()),
+        (
+            Some(12),
+            vec![(2026, 12)]
+                .into_iter()
+                .chain((1..=11).map(|m| (2027, m)))
+                .collect(),
+        ),
+    ] {
+        let id = period_report(&e, "yearly", start, item()).await;
+        let t = yearly_at(&e, &FixedZone(JST), id, 2026).await.unwrap();
+        assert_eq!(t.fiscal_year, 2026);
+        assert_eq!(t.start_month, start.unwrap_or(4) as u32);
+        let got: Vec<(i32, u32)> = t.rows.iter().map(|r| (r.year, r.month)).collect();
+        assert_eq!(got, expected, "始まりの月 {start:?}");
+        let (y0, m0) = expected[0];
+        assert_eq!(
+            t.from_ms,
+            l0_of(LocalDate::new(y0, m0, 1)),
+            "年度の頭は月の 1 日のローカルの 0 時"
+        );
+        assert_eq!(t.rows[0].start_ms, t.from_ms);
+        assert_eq!(t.rows[11].end_ms, t.to_ms);
+        for pair in t.rows.windows(2) {
+            assert_eq!(pair[0].end_ms, pair[1].start_ms);
+        }
+        // 月の長さは暦のとおり（2027 年 2 月 = 28 日、2026 年 4 月 = 30 日）。
+        for r in &t.rows {
+            let len = (r.end_ms - r.start_ms) / DAY_MS;
+            let want = match r.month {
+                2 => 28,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            assert_eq!(len, want, "{}-{}", r.year, r.month);
+        }
+        assert_eq!(t.pages[0].items[0].cells.len(), 12);
+    }
+    e.f.pool.close().await;
+}
+
+/// 月の頭を `at_ms` で締めた後まで書く道具: リングカウンタ（10000）が 2 つの日の境
+/// （`boundary` の 0 時ちょうど）をまたぐ。前の日の最初 = 9980、23:30 = 9990、境ちょうど = 9995、
+/// 0:30 = 9999。前の日の行 = 10、境の後の行 = 5 + 4 = 9（境の増分 5 は後ろの行に 1 度だけ）。
+async fn write_ring_across(e: &Env, boundary: LocalDate) {
+    let f = &e.f;
+    let l1 = l0_of(boundary);
+    let l0 = l1 - DAY_MS;
+    let cfg = || vec![gc(e.group, HALF as u32, vec![col(f.ring, "f32", None)])];
+    write(
+        &e.data,
+        l0,
+        JST,
+        cfg(),
+        &[
+            (e.group, l0, vec![Some(9980.0)]),
+            (e.group, l0 + 24 * H - HALF, vec![Some(9990.0)]),
+        ],
+    )
+    .await;
+    write(
+        &e.data,
+        l1,
+        JST,
+        cfg(),
+        &[
+            (e.group, l1, vec![Some(9995.0)]),
+            (e.group, l1 + HALF, vec![Some(9999.0)]),
+        ],
+    )
+    .await;
+}
+
+/// 月報: 日の境ちょうどの増分は翌日の行に 1 度だけ。締める前・締めた後・SQLite を消した後で
+/// 同じ表。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_monthly_day_boundary_increment_lands_once_in_the_next_day() {
+    let e = env().await;
+    let id = period_report(
+        &e,
+        "monthly",
+        None,
+        vec![item(e.f.ring, "integral", Some("回"))],
+    )
+    .await;
+    write_ring_across(&e, LocalDate::new(2026, 12, 2)).await;
+    let zone = FixedZone(JST);
+    let before = monthly_at(&e, &zone, id, 2026, 12).await.unwrap();
+    e.close_at(l0_of(LocalDate::new(2026, 12, 2)) + 49 * H)
+        .await;
+    assert_eq!(before, monthly_at(&e, &zone, id, 2026, 12).await.unwrap());
+    e.remove_sqlite();
+    assert_eq!(before, monthly_at(&e, &zone, id, 2026, 12).await.unwrap());
+
+    let it = &before.pages[0].items[0];
+    assert_eq!(values(it)[..3], [Some(10.0), Some(9.0), None]);
+    assert_eq!(it.tail.sum.unwrap().value, Some(19.0));
+    assert!(it.tail.sum.unwrap().incomplete);
+    e.f.pool.close().await;
+}
+
+/// 年報: 月の境ちょうどの増分は翌月の行に 1 度だけ（4 月 → 5 月）。年度の境（3 月 → 4 月）は
+/// 前の年度の最後の行に入らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yearly_month_boundary_increment_lands_once_in_the_next_month() {
+    let e = env().await;
+    let id = period_report(
+        &e,
+        "yearly",
+        None,
+        vec![item(e.f.ring, "integral", Some("回"))],
+    )
+    .await;
+    write_ring_across(&e, LocalDate::new(2026, 5, 1)).await;
+    let zone = FixedZone(JST);
+    let before = yearly_at(&e, &zone, id, 2026).await.unwrap();
+    e.close_at(l0_of(LocalDate::new(2026, 5, 1)) + 49 * H).await;
+    assert_eq!(before, yearly_at(&e, &zone, id, 2026).await.unwrap());
+    e.remove_sqlite();
+    assert_eq!(before, yearly_at(&e, &zone, id, 2026).await.unwrap());
+
+    let it = &before.pages[0].items[0];
+    // 4 月 = 10、5 月 = 5 + 4 = 9、残りの月は記録なし。
+    assert_eq!(values(it)[..3], [Some(10.0), Some(9.0), None]);
+    assert_eq!(it.tail.sum.unwrap().value, Some(19.0));
+    // 前の年度（2025 年度）の最後の行（2026-03）には何も入らない。
+    let prev = yearly_at(&e, &zone, id, 2025).await.unwrap();
+    assert!(states(&prev.pages[0].items[0])
+        .iter()
+        .all(|s| *s == CellState::NoRecord));
+    e.f.pool.close().await;
+}
+
+/// 夏時間の切り替えの日を含む月報: 行の数は暦の日数のまま、行の境はローカルの 0 時、切り替えの日は
+/// 23・25 時間。値は前後の日に漏れない（各日の行の最初と最後の UTC の正時の値を平均で確かめる）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_monthly_report_with_a_daylight_saving_day_keeps_local_midnights() {
+    let e = env().await;
+    let id = period_report(
+        &e,
+        "monthly",
+        None,
+        vec![item(e.f.numeric, "average", None)],
+    )
+    .await;
+    for (zone, switch, year, month, days, len) in [
+        (spring(), LocalDate::new(2026, 3, 8), 2026, 3, 31, 23),
+        (fall(), LocalDate::new(2026, 11, 1), 2026, 11, 30, 25),
+    ] {
+        let t_prev = LocalDate::from_epoch_ms((switch.to_days_since_epoch() - 1) * DAY_MS, 0);
+        let t_next = LocalDate::from_epoch_ms((switch.to_days_since_epoch() + 1) * DAY_MS, 0);
+        let (from, to) = day_bounds(&zone, switch);
+        let (prev_from, _) = day_bounds(&zone, t_prev);
+        let (_, next_to) = day_bounds(&zone, t_next);
+        // 3 日（前日・切り替えの日・翌日）の、各日の最初の時と最後の時に 1〜6 を書く（周期 1 時間）。
+        let marks = [
+            (prev_from, 1.0),
+            (from - H, 2.0),
+            (from, 3.0),
+            (to - H, 4.0),
+            (to, 5.0),
+            (next_to - H, 6.0),
+        ];
+        // データファイルは 1 つがローカルの 1 日なので、値ごとにその時刻の時計で書く。
+        for &(t, v) in &marks {
+            write(
+                &e.data,
+                t,
+                zone.offset_at_ms(t),
+                vec![gc(e.group, 3_600_000, vec![col(e.f.numeric, "f32", None)])],
+                &[(e.group, t, vec![Some(v)])],
+            )
+            .await;
+        }
+        let t = monthly_at(&e, &zone, id, year, month).await.unwrap();
+        assert_eq!(t.rows.len(), days, "行の数は暦の日数");
+        for r in &t.rows {
+            assert_eq!(
+                (r.start_ms + zone.offset_at_ms(r.start_ms)).rem_euclid(DAY_MS),
+                0,
+                "行の頭はローカルの 0 時: {}",
+                r.date
+            );
+            let want = if r.date == format!("{year:04}-{month:02}-{:02}", switch.day) {
+                len
+            } else {
+                24
+            };
+            assert_eq!((r.end_ms - r.start_ms) / H, want, "{}", r.date);
+        }
+        let idx = switch.day as usize - 1;
+        assert_eq!((t.rows[idx].start_ms, t.rows[idx].end_ms), (from, to));
+        let it = &t.pages[0].items[0];
+        let v = values(it);
+        if idx > 0 {
+            assert_eq!(v[idx - 1], Some(1.5), "前の日 {v:?}");
+        }
+        assert_eq!(v[idx], Some(3.5), "切り替えの日（{} 時間）", len);
+        assert_eq!(v[idx + 1], Some(5.5), "翌日");
+        // 日の先頭・末尾の 1 時間だけの記録なので、どの日も一部欠け。
+        assert_eq!(states(it)[idx], CellState::Partial);
+        assert_eq!(it.cells[idx].valid_ms, 2 * H);
+        std::fs::remove_dir_all(&e.data).unwrap();
+        std::fs::create_dir_all(&e.data).unwrap();
+    }
+    e.f.pool.close().await;
+}
+
+/// 種類の違う帳票・存在しない月・年・正時でないずれは検証の誤り。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn period_reports_reject_wrong_kinds_and_invalid_periods() {
+    let e = env().await;
+    let it = || vec![item(e.f.numeric, "average", None)];
+    let daily_id = e.report(it()).await;
+    let monthly_id = period_report(&e, "monthly", None, it()).await;
+    let yearly_id = period_report(&e, "yearly", None, it()).await;
+    let z = FixedZone(JST);
+
+    assert_eq!(
+        error_field(monthly_at(&e, &z, daily_id, 2026, 12).await.unwrap_err()),
+        "reportId"
+    );
+    assert_eq!(
+        error_field(monthly_at(&e, &z, yearly_id, 2026, 12).await.unwrap_err()),
+        "reportId"
+    );
+    assert_eq!(
+        error_field(yearly_at(&e, &z, monthly_id, 2026).await.unwrap_err()),
+        "reportId"
+    );
+    for (y, m) in [(2026, 0), (2026, 13), (1969, 12), (9001, 1)] {
+        assert_eq!(
+            error_field(monthly_at(&e, &z, monthly_id, y, m).await.unwrap_err()),
+            "month",
+            "{y}-{m}"
+        );
+    }
+    for y in [0, 1969, 9001] {
+        assert_eq!(
+            error_field(yearly_at(&e, &z, yearly_id, y).await.unwrap_err()),
+            "year",
+            "{y}"
+        );
+    }
+    let odd = FixedZone(5 * H + HALF);
+    assert_eq!(
+        error_field(
+            monthly_at(&e, &odd, monthly_id, 2026, 12)
+                .await
+                .unwrap_err()
+        ),
+        "month"
+    );
+    assert_eq!(
+        error_field(yearly_at(&e, &odd, yearly_id, 2026).await.unwrap_err()),
+        "year"
+    );
+    // 日報の計算は今までどおり日報だけ。
+    assert_eq!(
+        error_field(
+            e.compute(&z, monthly_id, day_d(), i64::MAX)
+                .await
+                .unwrap_err()
+        ),
+        "reportId"
+    );
+    e.f.pool.close().await;
+}
+
+/// 2 段目の元が読めなければ、月報・年報も帳票全体を誤りにする（誤りの文言は期間に依らない）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_source_fails_the_whole_period_report() {
+    let e = env().await;
+    let a = e.f.numeric;
+    let monthly_id = period_report(&e, "monthly", None, vec![item(a, "average", None)]).await;
+    let yearly_id = period_report(&e, "yearly", None, vec![item(a, "average", None)]).await;
+    let l0 = l0_of(day_d());
+    write(
+        &e.data,
+        l0,
+        JST,
+        vec![gc(e.group, 1_000, vec![col(a, "f32", None)])],
+        &[(e.group, l0 + H, vec![Some(1.0)])],
+    )
+    .await;
+    let stem = sqlite_names(&e.data)[0]
+        .trim_end_matches(".sqlite3")
+        .to_string();
+    let z = FixedZone(JST);
+    assert!(monthly_at(&e, &z, monthly_id, 2026, 12).await.is_ok());
+    e.close_at(l0 + 49 * H).await;
+    e.remove_sqlite();
+    assert!(monthly_at(&e, &z, monthly_id, 2026, 12).await.is_ok());
+    assert!(e.remove_parquets(&format!("{stem}.")) > 0);
+
+    assert!(matches!(
+        monthly_at(&e, &z, monthly_id, 2026, 12).await,
+        Err(ReportComputeError::Unreadable(_))
+    ));
+    assert!(matches!(
+        yearly_at(&e, &z, yearly_id, 2026).await,
+        Err(ReportComputeError::Unreadable(_))
+    ));
+    // 別の月・年度は影響を受けない。
+    assert!(monthly_at(&e, &z, monthly_id, 2027, 6).await.is_ok());
+    for (kind, field) in [("monthly", "month"), ("yearly", "year")] {
+        match ReportComputeError::unreadable_period_error(kind) {
+            BantoError::Validation { field_errors } => {
+                assert_eq!(field_errors[0].field, field);
+                assert_eq!(field_errors[0].message, REPORT_UNREADABLE_PERIOD_MESSAGE);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    e.f.pool.close().await;
+}
+
+/// 今の日（途中）の行と、まだ来ていない日の行: 頭が `now_ms` 以後の行は「まだ」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_from_now_on_are_pending_in_a_monthly_report() {
+    let e = env().await;
+    let id = period_report(
+        &e,
+        "monthly",
+        None,
+        vec![item(e.f.numeric, "average", None)],
+    )
+    .await;
+    let now = l0_of(LocalDate::new(2026, 12, 10)) + 5 * H;
+    let t = monthly(&e.f.pool, &e.query(), &FixedZone(JST), id, 2026, 12, now)
+        .await
+        .unwrap();
+    let s = states(&t.pages[0].items[0]);
+    assert!(s[..10].iter().all(|x| *x == CellState::NoRecord));
+    assert!(s[10..].iter().all(|x| *x == CellState::Pending));
+    e.f.pool.close().await;
+}
