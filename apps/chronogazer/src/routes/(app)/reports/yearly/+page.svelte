@@ -12,10 +12,12 @@
 	 * - 行見出しは「2026 年 4 月」。今月の行は「途中」の印で過去の欠測と区別する。
 	 * - 誤り: 404 は一覧へ戻る案内、422 はサーバーの文言、それ以外は固定の文言。
 	 */
+	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import ReportTableView from '#lib/reports/ReportTableView.svelte';
+	import { createRequestGuard } from '#lib/reports/requestGuard.js';
 	import { getReport, getYearlyReport, type YearlyReportTable } from '#lib/banto/reportsAdmin.js';
 	import {
 		classifyDailyError,
@@ -29,6 +31,7 @@
 		parseYear,
 		resolveYearParam,
 		shiftYear,
+		shouldRedirectToFiscalYear,
 		yearlyViewQuery
 	} from '#lib/reports/reportPeriodView.js';
 
@@ -44,24 +47,25 @@
 	let nowMs = $state(0);
 	let loading = $state(false);
 	let error = $state<DailyViewError | null>(null);
-	let seq = 0;
+	const guard = createRequestGuard();
+	onDestroy(() => guard.invalidate());
 	let yearDraft = $derived(year === null ? '' : String(year));
 
 	async function load(reportId: number, fy: number): Promise<void> {
-		const mine = ++seq;
+		const mine = guard.next();
 		table = null;
 		error = null;
 		loading = true;
 		try {
 			const result = await getYearlyReport(reportId, fy);
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
 			nowMs = Date.now();
 			table = result;
 		} catch (err) {
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
 			error = classifyDailyError(err, FAILED_MESSAGE);
 		} finally {
-			if (mine === seq) loading = false;
+			if (guard.isCurrent(mine)) loading = false;
 		}
 	}
 
@@ -74,19 +78,33 @@
 
 	/** 帳票の定義の始まりの月から今日を含む年度を決め、URL を合わせる（表は URL の変化で読む）。 */
 	async function goCurrentFiscalYear(reportId: number): Promise<void> {
-		const mine = ++seq;
+		const mine = guard.next();
+		const startedYearParamKind = yearParam.kind;
 		table = null;
 		error = null;
 		loading = true;
 		try {
 			const report = await getReport(reportId);
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
+			// 待つ間に画面を離れた・別の帳票や年度の指定へ移ったなら、遅れた応答で年報へ連れ戻さない。
+			if (
+				!shouldRedirectToFiscalYear({
+					pathname: page.url.pathname,
+					expectedPathname: resolveAppPath('/reports/yearly'),
+					currentId: id,
+					requestedId: reportId,
+					yearParamKind: yearParam.kind,
+					startedYearParamKind
+				})
+			) {
+				return;
+			}
 			const fy = currentFiscalYearLocal(Date.now(), report.fiscalYearStartMonth);
 			// 同じ年度なら URL は変わらず効果が走らないので、直接読み直す。
 			if (fy === year) void load(reportId, fy);
 			else go(reportId, fy);
 		} catch (err) {
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
 			error = classifyDailyError(err, FAILED_MESSAGE);
 			loading = false;
 		}
@@ -95,7 +113,7 @@
 	$effect(() => {
 		const reportId = id;
 		if (reportId === null || yearParam.kind === 'bad') {
-			seq++;
+			guard.invalidate();
 			table = null;
 			error = null;
 			loading = false;

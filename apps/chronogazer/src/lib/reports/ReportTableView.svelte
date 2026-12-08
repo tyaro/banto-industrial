@@ -27,7 +27,7 @@
 
 	let { headLabel, labels, rows, pages, notes, nowMs }: Props = $props();
 
-	const noteViews = $derived(notes.map((n) => noteView(n, pages, rows, nowMs)));
+	const noteViews = $derived(notes.map((n) => noteView(n, pages, rows, nowMs, labels)));
 	const pastNotes = $derived(noteViews.filter((n) => !n.inProgress));
 	const progressNotes = $derived(noteViews.filter((n) => n.inProgress));
 </script>

@@ -12,10 +12,12 @@
 	 * - 誤り: 404 は一覧へ戻る案内、422 はサーバーの文言、それ以外は固定の文言。古い表は残さない。
 	 * - viewer も見られる（読むだけ）。印刷・CSV・xlsx は無い。押印の欄は完成版のものなので出さない。
 	 */
+	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import ReportTableView from '#lib/reports/ReportTableView.svelte';
+	import { createRequestGuard } from '#lib/reports/requestGuard.js';
 	import { getDailyReport, type DailyReportTable } from '#lib/banto/reportsAdmin.js';
 	import {
 		classifyDailyError,
@@ -41,34 +43,35 @@
 	let nowMs = $state(0);
 	let loading = $state(false);
 	let error = $state<DailyViewError | null>(null);
-	let seq = 0;
+	const guard = createRequestGuard();
+	onDestroy(() => guard.invalidate());
 	// URL の日付が変わったら入力欄も合わせる（戻る・進む・前日・翌日）。不正なら空。
 	let dateDraft = $derived(date ?? '');
 
 	async function load(reportId: number, day: string): Promise<void> {
-		const mine = ++seq;
+		const mine = guard.next();
 		table = null;
 		error = null;
 		loading = true;
 		try {
 			const result = await getDailyReport(reportId, day);
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
 			nowMs = Date.now();
 			table = result;
 		} catch (err) {
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
 			error = classifyDailyError(err);
 		} finally {
-			if (mine === seq) loading = false;
+			if (guard.isCurrent(mine)) loading = false;
 		}
 	}
 
-	// id・日付が変わったら読み直す（古い応答は `seq` で捨てる）。
+	// id・日付が変わったら読み直す（古い応答は 連番の道具（`requestGuard`）で捨てる）。
 	$effect(() => {
 		const reportId = id;
 		const day = date;
 		if (reportId === null || day === null) {
-			seq++;
+			guard.invalidate();
 			table = null;
 			error = null;
 			loading = false;

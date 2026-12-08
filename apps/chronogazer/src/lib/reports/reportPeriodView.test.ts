@@ -8,6 +8,7 @@ import {
 	fiscalYearOf,
 	isInProgress,
 	monthRowLabel,
+	inProgressNoteText,
 	noteView,
 	parseMonth,
 	parseYear,
@@ -17,7 +18,8 @@ import {
 	rowCellView,
 	rowPhase,
 	shiftMonth,
-	shiftYear
+	shiftYear,
+	shouldRedirectToFiscalYear
 } from './reportPeriodView';
 
 const item: ComputedItem = {
@@ -58,7 +60,7 @@ describe('進行中の行', () => {
 
 	it('進行中の partial だけ「途中」にする', () => {
 		const v = rowCellView(cell({ validMs: 1000 }), item, row, 3000);
-		expect(v.mark).toBe(IN_PROGRESS_MARK);
+		expect(v.mark).toBe('途中 50%');
 		expect(v.description).toBe('進行中の行です（経過した時間に対する記録の割合 50%）');
 		expect(v.text).toBe('1.5');
 		expect(v.word).toBe(true);
@@ -90,8 +92,8 @@ describe('進行中の行', () => {
 			message: '流量: 一部欠け',
 			...over
 		});
-		expect(noteView(n({}), [], rows, 3000)).toEqual({
-			text: '〔進行中〕流量: 一部欠け',
+		expect(noteView(n({}), [], rows, 3000, ['1 時', '2 時'])).toEqual({
+			text: '〔進行中〕項目 1の1 時は進行中です。期間全体に対する記録の割合 50%',
 			inProgress: true
 		});
 		expect(noteView(n({ row: 1 }), [], rows, 3000).inProgress).toBe(false);
@@ -168,5 +170,76 @@ describe('年度', () => {
 		expect(monthRowLabel(rows[1])).toBe('2027 年 3 月');
 		expect(fiscalPeriodLabel(2026, rows)).toBe('2026 年度（2026 年 4 月〜2027 年 3 月）');
 		expect(fiscalPeriodLabel(2026, [])).toBe('2026 年度');
+	});
+});
+
+describe('進行中の注記', () => {
+	// 月の初めから 1 日（24 時間）欠けずに記録した月報の 1 行目（31 日の月）。
+	const DAY = 24 * 3600_000;
+	const monthRow = { startMs: 0, endMs: 31 * DAY };
+	const pages = [
+		{
+			heading: '',
+			items: [{ ...item, heading: '流量', cells: [cell({ validMs: DAY })] }]
+		}
+	];
+	const note = (over: Partial<ReportNote>): ReportNote => ({
+		page: 0,
+		item: 0,
+		kind: 'partial',
+		row: 0,
+		percent: 3,
+		storedUnits: [],
+		message: '一部が欠けています（記録の割合 3%）',
+		...over
+	});
+
+	it('経過 100%・期間全体 3% を分母つきで並べる', () => {
+		expect(inProgressNoteText(note({}), pages, monthRow, '1 日（火）', DAY)).toBe(
+			'〔進行中〕流量の1 日（火）は進行中です。経過した時間に対する記録の割合 100%（期間全体に対する割合 3%）'
+		);
+	});
+	it('割合が出せない（経過 0）・percent が null', () => {
+		expect(inProgressNoteText(note({}), pages, monthRow, '1 日', 0)).toBe(
+			'〔進行中〕流量の1 日は進行中です。期間全体に対する記録の割合 3%'
+		);
+		expect(inProgressNoteText(note({ percent: null }), pages, monthRow, '1 日', DAY)).toBe(
+			'〔進行中〕流量の1 日は進行中です。経過した時間に対する記録の割合 100%'
+		);
+		expect(inProgressNoteText(note({ percent: null }), pages, monthRow, '1 日', 0)).toBe(
+			'〔進行中〕流量の1 日は進行中です。'
+		);
+	});
+	it('ページの見出しは前に付き、行見出しが無ければ行番号', () => {
+		const withHeading = [{ ...pages[0], heading: '水処理' }];
+		const v = noteView(note({}), withHeading, [monthRow], DAY);
+		expect(v.inProgress).toBe(true);
+		expect(v.text).toContain('〔進行中〕〔水処理〕流量の1 行目は進行中です。');
+	});
+});
+
+describe('年度の自動決定の遷移の守り', () => {
+	const base = {
+		pathname: '/reports/yearly',
+		expectedPathname: '/reports/yearly',
+		currentId: 3,
+		requestedId: 3,
+		yearParamKind: 'omitted' as const,
+		startedYearParamKind: 'omitted' as const
+	};
+	it('同じ画面・同じ帳票・同じ指定なら遷移する（末尾の / は無視）', () => {
+		expect(shouldRedirectToFiscalYear(base)).toBe(true);
+		expect(shouldRedirectToFiscalYear({ ...base, pathname: '/reports/yearly/' })).toBe(true);
+	});
+	it('離れた・別の帳票・指定が変わったら遷移しない', () => {
+		expect(shouldRedirectToFiscalYear({ ...base, pathname: '/reports' })).toBe(false);
+		expect(shouldRedirectToFiscalYear({ ...base, currentId: 4 })).toBe(false);
+		expect(shouldRedirectToFiscalYear({ ...base, currentId: null })).toBe(false);
+		expect(shouldRedirectToFiscalYear({ ...base, yearParamKind: 'ok' })).toBe(false);
+	});
+	it('今年度ボタン（year 指定あり）は指定が変わらなければ遷移する', () => {
+		expect(
+			shouldRedirectToFiscalYear({ ...base, yearParamKind: 'ok', startedYearParamKind: 'ok' })
+		).toBe(true);
 	});
 });

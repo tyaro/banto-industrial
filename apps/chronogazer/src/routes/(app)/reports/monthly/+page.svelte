@@ -10,10 +10,12 @@
 	 * - 行見出しは「1 日（月）」。今日の行は「途中」の印で過去の欠測と区別する（`ReportTableView`）。
 	 * - 誤り: 404 は一覧へ戻る案内、422 はサーバーの文言、それ以外は固定の文言。
 	 */
+	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import ReportTableView from '#lib/reports/ReportTableView.svelte';
+	import { createRequestGuard } from '#lib/reports/requestGuard.js';
 	import { getMonthlyReport, type MonthlyReportTable } from '#lib/banto/reportsAdmin.js';
 	import {
 		classifyDailyError,
@@ -42,24 +44,25 @@
 	let nowMs = $state(0);
 	let loading = $state(false);
 	let error = $state<DailyViewError | null>(null);
-	let seq = 0;
+	const guard = createRequestGuard();
+	onDestroy(() => guard.invalidate());
 	let monthDraft = $derived(month ?? '');
 
 	async function load(reportId: number, ym: string): Promise<void> {
-		const mine = ++seq;
+		const mine = guard.next();
 		table = null;
 		error = null;
 		loading = true;
 		try {
 			const result = await getMonthlyReport(reportId, ym);
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
 			nowMs = Date.now();
 			table = result;
 		} catch (err) {
-			if (mine !== seq) return;
+			if (!guard.isCurrent(mine)) return;
 			error = classifyDailyError(err, FAILED_MESSAGE);
 		} finally {
-			if (mine === seq) loading = false;
+			if (guard.isCurrent(mine)) loading = false;
 		}
 	}
 
@@ -67,7 +70,7 @@
 		const reportId = id;
 		const ym = month;
 		if (reportId === null || ym === null) {
-			seq++;
+			guard.invalidate();
 			table = null;
 			error = null;
 			loading = false;

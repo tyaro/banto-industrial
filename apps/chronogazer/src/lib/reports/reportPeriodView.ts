@@ -16,7 +16,7 @@ import type {
 	ReportNote,
 	ReportMonthRow
 } from '#lib/banto/reportsAdmin.js';
-import { cellView, noteText, parseDate, type CellView } from './reportDailyView';
+import { cellView, itemHeading, noteText, parseDate, type CellView } from './reportDailyView';
 
 // --- 進行中の行 --------------------------------------------------------------
 
@@ -66,7 +66,8 @@ export function rowCellView(
 		const pct = progressPercent(cell.validMs, row.startMs, nowMs);
 		return {
 			...base,
-			mark: IN_PROGRESS_MARK,
+			// 見える文字で割合も出す（タッチでは title が読めない）。出せなければ「途中」だけ。
+			mark: pct === null ? IN_PROGRESS_MARK : `${IN_PROGRESS_MARK} ${pct}%`,
 			description:
 				pct === null
 					? '進行中の行です'
@@ -83,26 +84,88 @@ export interface NoteView {
 	inProgress: boolean;
 }
 
-/** 注記 1 件の表示。`partial` で `row` が進行中の行なら「〔進行中〕」を頭に付ける（本文は消さない）。 */
+/**
+ * 進行中の行の一部欠けの注記の文。サーバーの文は行全体を分母にした割合なので、分母を取り違えない
+ * ように**経過した時間に対する割合**を主にし、期間全体に対する割合（サーバーの `percent`）は分母を
+ * 明記して添える。どちらも出せなければ「進行中です。」まで。
+ */
+export function inProgressNoteText(
+	note: ReportNote,
+	pages: ComputedPage[],
+	row: { startMs: number },
+	rowLabel: string,
+	nowMs: number
+): string {
+	const page = pages[note.page];
+	const pageHeading = page?.heading?.trim();
+	const item = page?.items[note.item];
+	const itemName = item ? itemHeading(item, note.item) : `項目 ${note.item + 1}`;
+	const cell = note.row === null ? undefined : item?.cells[note.row];
+	const elapsed = cell ? progressPercent(cell.validMs, row.startMs, nowMs) : null;
+	const whole = note.percent;
+	let tail = '';
+	if (elapsed !== null && whole !== null) {
+		tail = `経過した時間に対する記録の割合 ${elapsed}%（期間全体に対する割合 ${whole}%）`;
+	} else if (elapsed !== null) {
+		tail = `経過した時間に対する記録の割合 ${elapsed}%`;
+	} else if (whole !== null) {
+		tail = `期間全体に対する記録の割合 ${whole}%`;
+	}
+	const head = pageHeading ? `〔${pageHeading}〕` : '';
+	return `${IN_PROGRESS_NOTE_PREFIX}${head}${itemName}の${rowLabel}は進行中です。${tail}`;
+}
+
+/**
+ * 注記 1 件の表示。`partial` で `row` が進行中の行なら、経過した時間に対する割合を主にした文に
+ * する（`inProgressNoteText`）。ほかはサーバーの文のまま。`labels` は行見出しの並び。
+ */
 export function noteView(
 	note: ReportNote,
 	pages: ComputedPage[],
 	rows: { startMs: number; endMs: number }[],
-	nowMs: number
+	nowMs: number,
+	labels: string[] = []
 ): NoteView {
-	const body = noteText(note, pages);
 	const row = note.row === null ? undefined : rows[note.row];
-	if (note.kind === 'partial' && row !== undefined && isInProgress(row, nowMs)) {
-		return { text: `${IN_PROGRESS_NOTE_PREFIX}${body}`, inProgress: true };
+	if (
+		note.row !== null &&
+		note.kind === 'partial' &&
+		row !== undefined &&
+		isInProgress(row, nowMs)
+	) {
+		const label = labels[note.row] ?? `${note.row + 1} 行目`;
+		return { text: inProgressNoteText(note, pages, row, label, nowMs), inProgress: true };
 	}
-	return { text: body, inProgress: false };
+	return { text: noteText(note, pages), inProgress: false };
+}
+
+/**
+ * 年度の自動決定（`getReport` の応答）の後に年報へ遷移してよいか。応答を待つ間に画面を離れた・
+ * 別の帳票へ移った・年度の指定が変わった（省略でなくなった等）なら遷移しない。
+ */
+export function shouldRedirectToFiscalYear(args: {
+	pathname: string;
+	expectedPathname: string;
+	currentId: number | null;
+	requestedId: number;
+	/** 今の `year` の指定の種類。 */
+	yearParamKind: 'omitted' | 'ok' | 'bad';
+	/** 読みを始めたときの種類。 */
+	startedYearParamKind: 'omitted' | 'ok' | 'bad';
+}): boolean {
+	const trim = (s: string): string => (s.length > 1 ? s.replace(/\/+$/, '') : s);
+	return (
+		trim(args.pathname) === trim(args.expectedPathname) &&
+		args.currentId === args.requestedId &&
+		args.yearParamKind === args.startedYearParamKind
+	);
 }
 
 /** 凡例の「途中」の項目（表の凡例の末尾に足す）。 */
 export const IN_PROGRESS_LEGEND: readonly { mark: string; text: string }[] = [
 	{
-		mark: IN_PROGRESS_MARK,
-		text: '進行中の行（経過した時間に対する記録の割合を見せる。欠けているとは限らない）'
+		mark: `${IN_PROGRESS_MARK} NN%`,
+		text: '進行中の行（NN% は経過した時間に対する記録の割合。期間全体に対する割合ではなく、欠けているとは限らない）'
 	}
 ];
 
