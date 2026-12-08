@@ -20,11 +20,13 @@
 //!    版を読む。版の数を持たない古いファイル（#1416 より前、成果物の名前が `noid`）は、ここで
 //!    [`Hold::NoVersion`] として**消さずに残す**（オーナーのレビュー #1442）。印を読み、
 //!    [`judge`] を通ったら、その有効な印の**成果物の SHA-256 を読み直して**印と比べる
-//!    （`FileSha256`。消すと戻せないので、大きさだけでなく中身まで確かめる）。読み直すときに
+//!    （`sha256_hex_of`。消すと戻せないので、大きさだけでなく中身まで確かめる）。読み直すときに
 //!    成果物ごとの**ファイルの跡**（`super::file_stamp` の `FileStamp`。Windows はボリュームと
 //!    ファイルの番号・作成・最終書き込み・変更の時刻、unix は `dev`・`ino`・`mtime`・`ctime`、
 //!    どちらも大きさ。開いたハンドルから読むので握ったフォルダでも同じ）を読む前と後で取り、
-//!    違えば確かめられないとして残す。通ったものを「承認」として控える（版・印の中身・成果物ごとの跡）。
+//!    違えば確かめられないとして残す。**成果物は 1 回だけ開き、同じハンドルで 跡 → SHA-256 → 跡**
+//!    の順に取る（ハッシュを計算したファイルと跡を控えたファイルを同じにする）。最後にパスを開き直した
+//!    跡もハンドルの跡と比べる。通ったものを「承認」として控える（版・印の中身・成果物ごとの跡）。
 //! 2. **ロックの下（[`Checker::check`]）**: `TsWriter::prune_files_checked`（書き手が居なければ
 //!    収集のゲートの下で `DataPlace::prune_files_checked`）が候補 1 つずつに呼ぶ。元を**開き
 //!    直して**（読み手の pool の `file_id` に頼らない。§8）`file_id`・版を読み、承認と同じかを
@@ -67,8 +69,8 @@ use std::sync::{Arc, Mutex};
 
 use banto_tarchive::naming::ManifestName;
 use banto_tarchive::{
-    may_delete_tstore_file, valid_manifest, ArchiveDir, ArtifactHasher, CheckedManifest, DirProbe,
-    FileSha256, Manifest, TstoreFile,
+    may_delete_tstore_file, sha256_hex_of, valid_manifest, ArchiveDir, ArtifactHasher,
+    CheckedManifest, DirProbe, Manifest, TstoreFile,
 };
 use banto_tstore::{DataFileInfo, DataPlace, LocalDate, PruneReport, TsReader, TstoreError};
 
@@ -160,32 +162,55 @@ struct Approved {
 }
 
 /// SHA-256 を読み直しながら、成果物ごとの跡（`FileStamp`）を控える [`ArtifactHasher`]。
-/// 読む前と後で跡が違えば（読んでいる間に差し替え・書き換え）誤りにする。
+///
+/// 成果物は**1 回だけ開き**、その同じハンドルで 跡 → 読み出し（SHA-256）→ 跡 の順に取る
+/// （別々に開くと、ハッシュを計算したファイルと跡を控えたファイルが同じ保証が無い。オーナーの
+/// レビュー #1460）。最後にパスを開き直した跡を取り、ハンドルの跡と違えば誤りにする
+/// （読んでいる間にパスの先が差し替わった）。重い読み出しはロックの外。
 struct StampingSha256<'a> {
     dir: &'a dyn ArchiveDir,
     stamps: RefCell<Vec<(String, FileStamp)>>,
 }
 
-impl StampingSha256<'_> {
-    fn stamp(&self, path: &str) -> io::Result<FileStamp> {
-        let file = self.dir.open_read(path)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("{path} がありません"))
-        })?;
-        stamp_of(&file)
-    }
-}
-
 impl ArtifactHasher for StampingSha256<'_> {
     fn hash(&self, path: &str) -> io::Result<String> {
-        let before = self.stamp(path)?;
-        let hash = FileSha256::new(self.dir).hash(path)?;
-        if self.stamp(path)? != before {
-            return Err(io::Error::other(format!(
-                "{path} がハッシュを読んでいる間に変わりました"
-            )));
+        let open = || {
+            self.dir.open_read(path)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{path} がありません"))
+            })
+        };
+        let changed = || io::Error::other(format!("{path} がハッシュを読んでいる間に変わりました"));
+        let mut file = open()?;
+        let before = stamp_of(&file)?;
+        let hash = sha256_hex_of(&mut file)?;
+        #[cfg(test)]
+        test_hook::fire(&file);
+        if stamp_of(&file)? != before || stamp_of(&open()?)? != before {
+            return Err(changed());
         }
         self.stamps.borrow_mut().push((path.to_string(), before));
         Ok(hash)
+    }
+}
+
+/// 試験用の差し込み口: 成果物のハッシュを読み終えた直後（跡の見直しの前）に呼ぶ。
+#[cfg(test)]
+pub(super) mod test_hook {
+    use std::fs::File;
+    use std::sync::{Arc, Mutex};
+
+    type Hook = Arc<dyn Fn(&File) + Send + Sync>;
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(in crate::archive) fn set(hook: Option<Hook>) {
+        *HOOK.lock().unwrap() = hook;
+    }
+
+    pub(super) fn fire(file: &File) {
+        let hook = HOOK.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(file);
+        }
     }
 }
 

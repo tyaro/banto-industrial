@@ -140,9 +140,9 @@ pub use publish::{
     resync_archive_dir, PublishError, PublishStep, ReadManifestError,
 };
 pub use raw_parquet::{
-    file_column_names, ContentHasher, FileSha256, RawColumn, RawColumnMetadata, RawFileMetadata,
-    RawGroup, RawGroupMetadata, RawParquetError, RawParquetWriter, RawRow, WrittenArtifact,
-    RAW_FORMAT_VERSION, RAW_METADATA_KEY,
+    file_column_names, sha256_hex_of, ContentHasher, FileSha256, RawColumn, RawColumnMetadata,
+    RawFileMetadata, RawGroup, RawGroupMetadata, RawParquetError, RawParquetWriter, RawRow,
+    WrittenArtifact, RAW_FORMAT_VERSION, RAW_METADATA_KEY,
 };
 pub use raw_read::{
     peek_raw_group, read_raw_rows, read_raw_tags, visit_raw_tags, RawRead, RawReadError, RawVisit,

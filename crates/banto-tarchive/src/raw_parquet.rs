@@ -87,7 +87,7 @@
 //!   ときは頭の版（`-v1`）を上げる（古い印のハッシュとは合わなくなり、作り直しになる）。
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -647,17 +647,23 @@ impl crate::verify::ArtifactHasher for FileSha256<'_> {
         let mut file = self.dir.open_read(path)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("{path} がありません"))
         })?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let read = file.read(&mut buf)?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buf[..read]);
-        }
-        Ok(hex::encode(hasher.finalize()))
+        sha256_hex_of(&mut file)
     }
+}
+
+/// 開いたファイル（今の読み位置から終わりまで）の SHA-256 の 16 進。パスを開き直さないので、
+/// 呼び手が同じハンドルでほかの読み（ファイルの跡など）と組み合わせられる。
+pub fn sha256_hex_of(file: &mut impl io::Read) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// 古い元の中身のハッシュ（モジュール冒頭の作り方）。ファイルの全部のグループを表の番号の

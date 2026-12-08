@@ -312,6 +312,54 @@ async fn a_same_size_swap_of_an_artifact_after_the_precheck_keeps_the_file() {
     }
 }
 
+/// 外の確かめの**途中**（成果物のハッシュを読み終えた直後）にパスの先が差し替わると、ハッシュを
+/// 計算したファイルと今のパスのファイルが別なので、確かめられないとして残す（オーナーのレビュー
+/// #1460: 跡・ハッシュ・跡を別々に開いて取ると同じファイルの保証が無い）。
+///
+/// 反証: 跡を取ったハンドルと別にパスを開き直した跡を比べないと、差し替わった新しいファイルの跡が
+/// そのまま控えになり、元が消えて落ちる。
+#[tokio::test]
+async fn a_swap_of_an_artifact_during_the_hash_read_keeps_the_file() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut saw_swap = false;
+    for (label, data, place, _root) in places(parent.path()) {
+        write_day(&data, DAY1_MS, 3).await;
+        close_at(&place, T0).await;
+        let manifest = valid_for(&data, D1_FILE).await.expect("世代 1");
+        let raw = raw_path(&data, &manifest, "g1");
+        let original = std::fs::read(&raw).unwrap();
+        let target =
+            crate::archive::file_stamp::stamp_of(&std::fs::File::open(&raw).unwrap()).unwrap();
+        let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_raw = raw.clone();
+        let hook_swapped = Arc::clone(&swapped);
+        // 同時に走る別の試験の確かめには手を出さない（開いたファイルの跡が対象のときだけ）。
+        test_hook::set(Some(Arc::new(move |file: &std::fs::File| {
+            if crate::archive::file_stamp::stamp_of(file).ok() != Some(target) {
+                return;
+            }
+            let temp = hook_raw.with_extension("swap");
+            std::fs::write(&temp, &original).unwrap();
+            // 握ったフォルダ（Managed）は読んでいる間の差し替えを OS が断る。それはそれで安全。
+            if std::fs::remove_file(&hook_raw).is_err() {
+                let _ = std::fs::remove_file(&temp);
+                return;
+            }
+            std::fs::rename(&temp, &hook_raw).unwrap();
+            hook_swapped.store(true, std::sync::atomic::Ordering::SeqCst);
+        })));
+        let report = prune_at(&place, T0 + 2 * DAY_MS).await;
+        test_hook::set(None);
+        if swapped.load(std::sync::atomic::Ordering::SeqCst) {
+            saw_swap = true;
+            assert_eq!(report.held, held(D1_FILE, Hold::Unchecked), "{label}");
+            assert!(report.deleted.is_empty(), "{label}");
+            assert!(data.join(D1_FILE).exists(), "{label}");
+        }
+    }
+    assert!(saw_swap, "パスの置き場では読んでいる間に差し替えられる");
+}
+
 /// 外の確かめの後に印の中身だけが変わる（同じ世代・同じ `written_at_ms` で、一覧のハッシュを
 /// 書き換えた印に置き換える）と、ロックの下の印の中身の見直しで断る。
 ///
