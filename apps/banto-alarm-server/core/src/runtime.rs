@@ -30,10 +30,19 @@
 //! ## 保存に失敗した入力（P3b）
 //!
 //! 値と通信の状態の入力は、保存に失敗しても捨てない（[`AlarmRuntime::apply`]）。タグごとに
-//! 最新の値を 1 つと、最後の通信の状態を 1 つ持ち、次の入力の前と、task が
+//! 最新の値を 1 つと、まだ当たっていない通信の状態の並びを持ち、次の入力の前と、task が
 //! [`RETRY_AFTER`] ごとに入れ直す。tagclient は値が変わったときだけ配るので、捨てると
 //! 値が変わらないかぎり判定が止まったままになる。通信の状態の入力が来たら、それより前の
 //! 値は持たない（前の接続の値で、つながったら今の値をまとめて入れ直すため。[`crate::hub`]）。
+//!
+//! 通信の状態は「最後の 1 つ」で置き換えない。保存できなかった切断（評価不能）の境目は
+//! 捨てずに保ち、後から来た `Live` はその後ろに並べて、切断を当ててから当てる（PR #1484 の
+//! レビュー）。Engine がまだ Live のまま `Live` だけを当てると、前の接続の待ちが消えず、
+//! 初期値待ちにも戻らないため。並びは `[評価不能]`・`[評価不能, Live]`・`[Live]` のどれかに
+//! まとめる（評価不能が続いたら種類は最後のもの、時刻は最初のもの）。評価不能は、それが
+//! 届いたときの時刻で当てる（後の時刻で当てると、切断の後に満了する待ちを先に確定して
+//! しまうため）。境目が残っている間は、値も待ちの満了も ACK も当てない（task は試し直しが
+//! 済むまで満了を入れず、ACK は失敗を返す）。
 //! ACK は持たない（呼んだ人に失敗を返す）。status の `store_error` は、持っている入力が
 //! 残っているかぎり消さない。入れ直して保存し終え、持っている入力が無くなったときに消す
 //! （入力の値が変わらなくても、復旧の後に判定し直してから異常を消す）。
@@ -225,8 +234,9 @@ pub struct AlarmRuntime {
     rows: BTreeMap<String, LastState>,
     status: watch::Sender<EngineStatus>,
     store_error: Option<String>,
-    /// 保存に失敗して入れ直しを待つ通信の状態（モジュール doc「保存に失敗した入力」）。
-    pending_connection: Option<HubConnection>,
+    /// 保存に失敗して入れ直しを待つ通信の状態と、それが届いた時刻（当てる順。モジュール doc
+    /// 「保存に失敗した入力」）。
+    pending_connections: Vec<(Now, HubConnection)>,
     /// 保存に失敗して入れ直しを待つ値（タグごとに最新の 1 つ）。
     pending_values: BTreeMap<String, HubValue>,
     /// 評価不能が明けて、まだ最初に判定できる値（とその値で始まった待ち）を待つ condition
@@ -281,7 +291,7 @@ impl AlarmRuntime {
             rows: stored.clone(),
             status,
             store_error: None,
-            pending_connection: None,
+            pending_connections: Vec::new(),
             pending_values: BTreeMap::new(),
             while_unavailable: BTreeSet::new(),
             dropped_since_failure: false,
@@ -348,9 +358,14 @@ impl AlarmRuntime {
             }
             AlarmInput::Connection(connection) => {
                 // 前の接続の値は持たない（つながったら今の値がまとめて届く）。
-                let replaces = self.has_pending();
+                let replaces = !self.pending_values.is_empty();
                 self.pending_values.clear();
-                self.pending_connection = None;
+                if !self.pending_connections.is_empty() {
+                    // まだ当たっていない境目の後ろに並べ、順に当てる（モジュール doc「保存に
+                    // 失敗した入力」）。
+                    self.hold_connection(now, *connection);
+                    return self.retry_pending(now).await.map(|()| None);
+                }
                 let disposition = if replaces {
                     Disposition::Reconciles
                 } else {
@@ -360,15 +375,20 @@ impl AlarmRuntime {
                     .process_with(now, &input.to_engine_input(), disposition)
                     .await;
                 if matches!(result, Err(ProcessError::Store(_))) {
-                    self.pending_connection = Some(*connection);
+                    self.pending_connections.push((now, *connection));
                 }
                 result
             }
             AlarmInput::Ack { .. } => {
                 // 持っている入力を先に当てる（失敗しても ACK は試す。結果は ACK のもの）。
                 // ACK の失敗は呼んだ人に返し、condition は未確認のまま見えるので、捨てた
-                // 入力に数えない。
-                let _ = self.retry_pending(now).await;
+                // 入力に数えない。ただし通信の状態の境目が残っている間は当てない（切断の前に
+                // 後の時刻で待ちを確定させないため。モジュール doc「保存に失敗した入力」）。
+                if let Err(err) = self.retry_pending(now).await {
+                    if !self.pending_connections.is_empty() {
+                        return Err(err);
+                    }
+                }
                 self.process_with(now, &input.to_engine_input(), Disposition::Keep)
                     .await
             }
@@ -377,21 +397,41 @@ impl AlarmRuntime {
 
     /// 保存に失敗して持っている入力があるか。
     pub fn has_pending(&self) -> bool {
-        self.pending_connection.is_some() || !self.pending_values.is_empty()
+        !self.pending_connections.is_empty() || !self.pending_values.is_empty()
     }
 
-    /// 持っている入力を、通信の状態 → 値の順に入れ直す。保存に失敗したらそこで止め、
-    /// 残りは持ったまま。
+    /// まだ当たっていない通信の状態の後ろに、新しい通信の状態を並べる。並びは
+    /// `[評価不能]`・`[評価不能, Live]`・`[Live]` のどれかにまとめる（モジュール doc
+    /// 「保存に失敗した入力」）。
+    fn hold_connection(&mut self, now: Now, connection: HubConnection) {
+        let pending = &mut self.pending_connections;
+        if connection == HubConnection::Live {
+            if pending.last().map(|(_, last)| *last) != Some(HubConnection::Live) {
+                pending.push((now, connection));
+            }
+            return;
+        }
+        // 評価不能が続いたら 1 つにする。時刻は当たっていない最初の評価不能のもの（その後に
+        // 満了する待ちを確定しない）、種類は最後のもの。先頭が Live だけなら Engine は既に
+        // 評価不能で待ちを持たないので、今の時刻でよい。
+        let at = match pending.first() {
+            Some((at, first)) if *first != HubConnection::Live => *at,
+            _ => now,
+        };
+        pending.clear();
+        pending.push((at, connection));
+    }
+
+    /// 持っている入力を、通信の状態（届いた順・届いた時刻で）→ 値の順に入れ直す。保存に
+    /// 失敗したらそこで止め、残りは持ったまま。
     pub async fn retry_pending(&mut self, now: Now) -> Result<(), ProcessError> {
-        if let Some(connection) = self.pending_connection.take() {
+        while !self.pending_connections.is_empty() {
+            let (at, connection) = self.pending_connections.remove(0);
             let input = AlarmInput::Connection(connection).to_engine_input();
-            match self
-                .process_with(now, &input, Disposition::Reconciles)
-                .await
-            {
+            match self.process_with(at, &input, Disposition::Reconciles).await {
                 Ok(_) | Err(ProcessError::Step(_)) => {}
                 Err(err) => {
-                    self.pending_connection = Some(connection);
+                    self.pending_connections.insert(0, (at, connection));
                     return Err(err);
                 }
             }

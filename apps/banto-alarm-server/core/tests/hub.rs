@@ -516,3 +516,61 @@ async fn a_delay_of_the_previous_generation_does_not_expire_while_checking_the_n
     assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
     env.close().await;
 }
+
+/// 次の世代の前に入れる合成の切断の保存に失敗しても、Live に置き換えられずに先に当たる。
+/// 前の世代の待ちは満了しない（PR #1484 のレビュー）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synthetic_disconnect_that_failed_to_save_still_ends_the_previous_delay() {
+    let env = env_with_on_delay(FakeProbe::new(Ok(Some(HUB))), 400).await;
+    env.feed.send_replace(up(1, Some(0.0)));
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    // 世代 1 で発生待ちを始める。
+    env.feed.send_replace(up(1, Some(1.0)));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 世代 2 の前の合成の切断の保存を断る。古い待ちの満了を過ぎても発生しない。
+    sqlx::query(
+        "CREATE TRIGGER refuse_unavailable BEFORE INSERT ON events \
+         WHEN NEW.kind = 'engineUnavailableStarted' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    env.feed.send_replace(up(2, Some(1.0)));
+    env.wait_for("保存の失敗", |s, _| {
+        s.engine_status().store_error.is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let kinds = env.kinds().await;
+    assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
+    assert!(env.server().engine_status().store_error.is_some());
+
+    // 書けるようになれば切断 → Live → 値の順に当たり、初期値待ちから数え直した発生に印が付く。
+    sqlx::query("DROP TRIGGER refuse_unavailable")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    env.wait_for("発報", |s, k| {
+        k.iter().any(|k| k == "occurred") && s.engine_status().store_error.is_none()
+    })
+    .await;
+    let events = env.events().await;
+    let kinds: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+    let started = kinds
+        .iter()
+        .rposition(|k| *k == "engineUnavailableStarted")
+        .unwrap();
+    let occurred = kinds.iter().position(|k| *k == "occurred").unwrap();
+    assert!(started < occurred, "{kinds:?}");
+    assert_eq!(
+        events[occurred].1.get("changedWhileUnavailable"),
+        Some(&serde_json::json!(true)),
+        "{events:?}"
+    );
+    env.close().await;
+}

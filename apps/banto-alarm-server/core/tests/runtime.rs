@@ -815,3 +815,128 @@ async fn a_bad_value_ends_reconciling_and_is_counted_apart_from_the_engine_state
     assert_eq!(unavailable.bad, 1);
     assert_eq!(unavailable.initial_value, 0);
 }
+
+/// 保存できなかった切断は、後から来た Live に置き換えられず、Live の前に当たる。前の接続の
+/// 待ちは満了せずに消え、初期値待ちから判定し直す（PR #1484 のレビュー）。
+#[tokio::test]
+async fn a_disconnect_that_failed_to_save_is_applied_before_the_next_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
+    let input = |active: bool| {
+        AlarmInput::Value(HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        })
+    };
+    rt.apply(at(10), &input(false)).await.unwrap();
+    rt.apply(at(20), &input(true)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(1_020));
+
+    // 切断の保存に失敗し、書けないまま再接続と今の値が来る: まだ当てない。
+    refuse_events(&pool).await;
+    rt.apply(
+        at(100),
+        &AlarmInput::Connection(HubConnection::Disconnected),
+    )
+    .await
+    .unwrap_err();
+    rt.apply(at(200), &AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap_err();
+    rt.apply(at(300), &input(true)).await.unwrap_err();
+    // 前の接続の待ちの満了を過ぎても確定しない。
+    rt.retry_pending(at(1_500)).await.unwrap_err();
+    assert!(rt.has_pending());
+    assert_eq!(display(&rt), DisplayState::Pending, "まだ確定しない");
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+
+    // 書けるようになったら、切断（届いた時刻で）→ Live → 値の順に当たる。前の待ちは
+    // 満了せずに消え、初期値待ちから数え直す。
+    rt.retry_pending(at(2_000)).await.unwrap();
+    assert!(!rt.has_pending());
+    let kinds = kinds(&pool).await;
+    assert!(!kinds.iter().any(|k| k == "occurred"), "{kinds:?}");
+    assert!(
+        kinds.iter().any(|k| k == "engineUnavailableStarted"),
+        "{kinds:?}"
+    );
+    assert_eq!(rt.engine().next_due_ms(), Some(3_000));
+    assert_eq!(rt.status().state, EngineState::Running);
+    assert!(rt.status().store_error.is_none());
+
+    // 満了で出た発生には通信断の印が付く。
+    rt.process(at(3_000), &Input::TimerExpired).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "occurred"), [true], "{rows:?}");
+}
+
+/// 前の世代の ON で発生待ち → 期限の前に受けた切断の保存に失敗 → 期限を過ぎて DB が戻る →
+/// 新しい世代の最初の値は OFF。切断は受けた時刻で当てるので、古い待ちは満了せず発生を
+/// 保存しない。新しい最初の値を保存するまで照合し直しのまま（PR #1484 のオーナーの再レビュー）。
+/// `live_first` なら、DB が戻る前に Live が届く（持っている切断を上書きしない）。
+async fn a_delay_does_not_expire_across_a_failed_disconnect(live_first: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
+    let input = |active: bool| {
+        AlarmInput::Value(HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        })
+    };
+    rt.apply(at(10), &input(false)).await.unwrap();
+    rt.apply(at(20), &input(true)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(1_020));
+
+    refuse_events(&pool).await;
+    rt.apply(
+        at(100),
+        &AlarmInput::Connection(HubConnection::Disconnected),
+    )
+    .await
+    .unwrap_err();
+    if live_first {
+        rt.apply(at(200), &AlarmInput::Connection(HubConnection::Live))
+            .await
+            .unwrap_err();
+    }
+    allow_events(&pool).await;
+
+    // 期限（1020）を過ぎてから戻る。
+    rt.retry_pending(at(2_000)).await.unwrap();
+    if !live_first {
+        assert_eq!(rt.status().state, EngineState::Unavailable);
+        rt.apply(at(2_050), &AlarmInput::Connection(HubConnection::Live))
+            .await
+            .unwrap();
+    }
+    assert!(!rt.has_pending());
+    assert_eq!(rt.status().state, EngineState::Reconciling);
+    assert_eq!(rt.engine().next_due_ms(), None);
+    let kinds_now = kinds(&pool).await;
+    assert!(!kinds_now.iter().any(|k| k == "occurred"), "{kinds_now:?}");
+
+    rt.apply(at(2_100), &input(false)).await.unwrap();
+    assert_eq!(rt.status().state, EngineState::Running);
+    assert_eq!(display(&rt), DisplayState::Normal);
+    let kinds_now = kinds(&pool).await;
+    assert!(!kinds_now.iter().any(|k| k == "occurred"), "{kinds_now:?}");
+}
+
+#[tokio::test]
+async fn a_delay_does_not_expire_across_a_failed_disconnect_received_before_its_due() {
+    a_delay_does_not_expire_across_a_failed_disconnect(false).await;
+}
+
+#[tokio::test]
+async fn a_delay_does_not_expire_across_a_failed_disconnect_even_if_live_comes_first() {
+    a_delay_does_not_expire_across_a_failed_disconnect(true).await;
+}
