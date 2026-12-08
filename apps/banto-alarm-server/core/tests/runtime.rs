@@ -633,3 +633,58 @@ async fn rows_of_alarms_not_in_the_definitions_are_left_alone() {
     assert_eq!(rt.status().state, EngineState::NotApplied);
     assert!(last_state(&pool).await.is_some());
 }
+
+/// P3b の `apply`: 保存に失敗した値は持って入れ直し、照合し直し終えたら（書くものが
+/// 無くても）異常を消す。`process` を直接呼んだ失敗（捨てた入力）とは扱いが違う。
+#[tokio::test]
+async fn apply_keeps_a_failed_value_and_clears_the_error_once_it_is_reconciled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    let input = |active: bool| {
+        AlarmInput::Value(HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        })
+    };
+    rt.apply(at(10), &input(false)).await.unwrap();
+
+    // 発報の保存に失敗: 値を持ち、異常のまま。
+    refuse_events(&pool).await;
+    rt.apply(at(20), &input(true)).await.unwrap_err();
+    assert!(rt.has_pending());
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+
+    // 値が変わらなくても、入れ直しで発報して異常を消す。
+    rt.retry_pending(at(30)).await.unwrap();
+    assert!(!rt.has_pending());
+    assert_eq!(display(&rt), DisplayState::ActiveUnacked);
+    assert!(rt.status().store_error.is_none());
+
+    // 持っていた値を、同じタグの新しい値が置き換えて照合し直したら（書くものが無くても）消す。
+    let (occ, rec) = occurrence(&rt);
+    rt.apply(
+        at(40),
+        &AlarmInput::Ack {
+            condition: ALARM.to_owned(),
+            occurrence: occ,
+            recurrence: rec,
+            user: "operator".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    rt.apply(at(50), &input(false)).await.unwrap(); // 復帰（確認済み → 正常）
+    refuse_events(&pool).await;
+    rt.apply(at(60), &input(true)).await.unwrap_err();
+    assert!(rt.status().store_error.is_some());
+    allow_events(&pool).await;
+    rt.apply(at(70), &input(false)).await.unwrap(); // 変化なし（DB に触れない）
+    assert!(!rt.has_pending());
+    assert_eq!(display(&rt), DisplayState::Normal);
+    assert!(rt.status().store_error.is_none());
+}
