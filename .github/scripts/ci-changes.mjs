@@ -518,10 +518,18 @@ export function analyzeCargoDiff(diff, files, graph) {
 		if (hunks.length !== 1) return fail(`${m[1]} の差分が 1 つの hunk でない`);
 		if (lines.slice(0, hunks[0]).some((l) => /^(new|deleted) file mode|^Binary|^rename /.test(l)))
 			return fail(`${m[1]} が追加・削除・バイナリ`);
-		sections.set(
-			m[1],
-			lines.slice(hunks[0] + 1).filter((l) => !l.startsWith('\\'))
-		);
+		const h = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(lines[hunks[0]]);
+		if (!h) return fail(`${m[1]} の hunk の見出しを読めない`);
+		const body = lines.slice(hunks[0] + 1).filter((l) => !l.startsWith('\\'));
+		const ctx = body.filter((l) => l[0] === ' ' || l === '').length;
+		const del = body.filter((l) => l[0] === '-').length;
+		const add = body.filter((l) => l[0] === '+').length;
+		const oldN = h[2] === undefined ? 1 : Number(h[2]);
+		const newN = h[4] === undefined ? 1 : Number(h[4]);
+		if (ctx + del !== oldN || ctx + add !== newN)
+			return fail(`${m[1]} の hunk の行数が見出しと合わない`);
+		if (del + add === 0) return fail(`${m[1]} の差分に編集の行が無い`);
+		sections.set(m[1], body);
 	}
 	const want = [...new Set(files)].sort();
 	if ([...sections.keys()].sort().join('\n') !== want.join('\n'))
