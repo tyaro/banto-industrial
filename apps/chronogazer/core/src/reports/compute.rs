@@ -37,7 +37,9 @@
 //!   タグだけを 1 回の `read_rows` にまとめる**（集合が違えば別々に呼ぶ）。`read_rows` の読めない
 //!   元（`TagRows::unreadable`）は呼び出しで求めた全部のグループの分をどのタグにも付けるので、
 //!   全項目の候補を一律に合わせると、別の項目だけが使うグループの読めない元がほかのタグにまで
-//!   広がるため（[`read_tag_rows`]）。
+//!   広がるため（[`read_tag_rows`]）。呼び出しは分けても、1 回の帳票の計算の全部の `read_rows` は
+//!   1 つの `TsQuery::rows_session` を通し、同じ窓の元の一覧（候補の SQLite の版・印）を集め直さない
+//!   （年報の計測、2026-12-08。鮮度は `banto_tsquery` の `rows` の「セッションと鮮度」）。
 //! - 候補が空のタグ（今の所属も履歴も無い）は読まず、全部の行を記録なしにする。
 //!
 //! ## 値（§3.2・§4.1）
@@ -85,7 +87,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use banto_core::BantoError;
-use banto_tsquery::{Integration, RowRange, RowTag, TagRows, TsQuery, TsQueryError};
+use banto_tsquery::{Integration, RowRange, RowTag, RowsSession, TagRows, TsQuery, TsQueryError};
 use banto_tstore::LocalDate;
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -564,9 +566,10 @@ pub(crate) struct TagRead {
 
 /// タグごとの読み（モジュール doc「読み」）。グループの候補の集合が同じタグを 1 回の
 /// `read_rows` にまとめ、違えば別々に呼ぶ。候補が空のタグは結果に入れない（記録なし）。
-/// 読めない元（`unreadable`）はここでは誤りにせず、タグの結果のまま返す。
+/// 読めない元（`unreadable`）はここでは誤りにせず、タグの結果のまま返す。全部の `read_rows` を
+/// 1 つの `session`（1 回の帳票の計算につき 1 つ）に通し、同じ窓の元の一覧を集め直さない。
 pub(crate) async fn read_tag_rows(
-    query: &TsQuery,
+    session: &RowsSession<'_>,
     reads: &[TagRead],
     rows: &[RowRange],
 ) -> Result<HashMap<i64, TagRows>, TsQueryError> {
@@ -590,7 +593,7 @@ pub(crate) async fn read_tag_rows(
                 integration: r.integration,
             })
             .collect();
-        let got = query
+        let got = session
             .read_rows(&group_keys, &tags, rows, PREV_LOOKBACK_MS)
             .await?;
         for (read, tag_rows) in members.iter().zip(got) {
@@ -943,7 +946,9 @@ async fn compute_pages(
     }
     reads.sort_by_key(|r| r.tag_id);
 
-    let read = read_tag_rows(query, &reads, &ranges)
+    // 1 回の帳票の計算につき 1 つのセッション（要求の外へ持ち出さない）。
+    let session = query.rows_session();
+    let read = read_tag_rows(&session, &reads, &ranges)
         .await
         .map_err(|err| match err {
             err @ TsQueryError::Archive { .. } => ReportComputeError::Unreadable(err.to_string()),

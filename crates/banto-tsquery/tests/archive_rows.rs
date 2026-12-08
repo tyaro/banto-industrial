@@ -577,3 +577,109 @@ async fn a_newer_unreadable_source_of_another_group_not_overlapping_is_listed() 
         .unwrap();
     assert_eq!(before, after);
 }
+
+/// セッション（#1232 年報の計測）: 1 つのセッションで何度か読んだ結果が、同じ入力で別々に
+/// `read_rows` を呼んだ結果と同じ。窓の元の一覧は範囲ごとに 1 回だけ集める。グループの移動と
+/// 時計の戻り（#1437: g1 → g2 へ移ったタグの旧・新が同じ時刻を持つ）で、締める前・旧い元だけ
+/// 締めた後・全部締めて SQLite を消した後のどれでも同じ。
+#[tokio::test]
+async fn a_session_reads_the_same_as_separate_calls_and_loads_each_window_once() {
+    let tmp = TempDir::new("rows-session");
+    let (old, new) = write_moved(tmp.path(), 2_000).await;
+    let rows = hours(DAY1_START_MS, 2);
+    let calls: [(&[&str], RowTag); 4] = [
+        (&["g1", "g2"], ring("t1", 1000.0)),
+        (&["g1"], plain("t1")),
+        (&["g2"], ring("t1", 1000.0)),
+        (&["g1", "g2"], plain("t1")),
+    ];
+    for state in [
+        "締める前",
+        "旧い元だけ締めた後",
+        "全部締めて SQLite を消した後",
+    ] {
+        match state {
+            "旧い元だけ締めた後" => {
+                export(tmp.path(), &old, 1).await;
+                remove_tstore_file(tmp.path(), &old);
+            }
+            "全部締めて SQLite を消した後" => {
+                export(tmp.path(), &new, 1).await;
+                remove_tstore_file(tmp.path(), &new);
+            }
+            _ => {}
+        }
+        let query = with_archive(tmp.path());
+        let session = query.rows_session();
+        for (groups, tag) in &calls {
+            let keys: Vec<String> = groups.iter().map(|g| g.to_string()).collect();
+            let tags = [tag.clone()];
+            let separate = read(tmp.path(), groups, &tags, &rows, LOOKBACK_MS)
+                .await
+                .unwrap();
+            let shared = session
+                .read_rows(&keys, &tags, &rows, LOOKBACK_MS)
+                .await
+                .unwrap();
+            assert_eq!(separate, shared, "{state}: {groups:?}");
+        }
+        // 主の窓 1 つ + 前の値が見つからないリングカウンタのさかのぼり 31 日分（1 日ずつ）。
+        assert_eq!(session.loads(), 1 + 31, "{state}");
+        let merged = session
+            .read_rows(&tag_keys(&["g1", "g2"]), &[plain("t1")], &rows, 0)
+            .await
+            .unwrap();
+        // 0, 1（g1）と 102〜106（g2 が後勝ち）。
+        assert_eq!(
+            merged[0].rows[0].rolled.as_ref().unwrap().count,
+            7,
+            "{state}"
+        );
+        assert_eq!(session.loads(), 1 + 31, "{state}");
+    }
+}
+
+/// 時計の戻り: 締めた日の SQLite に後から書かれて版が変わると、**新しいセッション**（と
+/// `read_rows`）は古い印を採らず SQLite から読む。最初に集めた時の様子で読むのは、同じ
+/// セッションを使い回したときだけ（rows の「セッションと鮮度」）。
+#[tokio::test]
+async fn a_new_session_does_not_take_a_stale_marker_after_the_closed_day_is_written_to() {
+    let tmp = TempDir::new("rows-session-stale");
+    const S: i64 = DAY1_START_MS;
+    let config = store_config(vec![group("g1", 1_000, vec![tag("t1", None, 1)])]);
+    let writer = open_writer(tmp.path(), config.clone(), clock_at(S)).await;
+    for i in 0..5 {
+        writer.append("g1", t(i), &[Some(i as f64)]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let names = tstore_names(tmp.path());
+    export(tmp.path(), &names[0], 1).await;
+
+    let rows = hours(S, 1);
+    let tags = [plain("t1")];
+    let groups = tag_keys(&["g1"]);
+    let count = |got: &[TagRows]| got[0].rows[0].rolled.as_ref().unwrap().count;
+    let query = with_archive(tmp.path());
+    let kept = query.rows_session();
+    let first = kept.read_rows(&groups, &tags, &rows, 0).await.unwrap();
+    assert_eq!(count(&first), 5);
+
+    // 時計が戻って、締めた日の同じファイルへ書き足す（版が変わり、印は古くなる）。
+    let writer = open_writer(tmp.path(), config, clock_at(S)).await;
+    writer.append("g1", t(10), &[Some(10.0)]).await.unwrap();
+    writer.close().await.unwrap();
+    assert_eq!(tstore_names(tmp.path()), names, "同じファイルへ書き足す");
+
+    let fresh = query
+        .rows_session()
+        .read_rows(&groups, &tags, &rows, 0)
+        .await
+        .unwrap();
+    assert_eq!(count(&fresh), 6, "新しいセッションは SQLite から");
+    let separate = read(tmp.path(), &["g1"], &tags, &rows, 0).await.unwrap();
+    assert_eq!(fresh, separate);
+    // 使い回したセッションだけが、最初に集めた時の様子（古い印）で読む。
+    let reused = kept.read_rows(&groups, &tags, &rows, 0).await.unwrap();
+    assert_eq!(reused, first);
+    assert_eq!(kept.loads(), 1);
+}

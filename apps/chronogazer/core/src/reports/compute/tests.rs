@@ -826,13 +826,17 @@ async fn an_unreadable_source_of_another_items_group_does_not_spread_to_other_ta
         groups: groups.iter().copied().collect(),
         integration: Integration::None,
     };
-    let got = read_tag_rows(&e.query(), &[read(a, &[e.group]), read(b, &[g2])], &rows)
+    let query = e.query();
+    let session = query.rows_session();
+    let got = read_tag_rows(&session, &[read(a, &[e.group]), read(b, &[g2])], &rows)
         .await
         .unwrap();
+    // グループの候補が違う 2 回の `read_rows` でも、同じ窓の元の一覧は 1 回だけ集める。
+    assert_eq!(session.loads(), 1);
     assert!(got[&a].unreadable.is_empty(), "{:?}", got[&a].unreadable);
     assert!(!got[&b].unreadable.is_empty());
     // 反証: 一律に合わせると、`a` にも g2 の読めない元が付く。
-    let merged = read_tag_rows(&e.query(), &[read(a, &[e.group, g2])], &rows)
+    let merged = read_tag_rows(&query.rows_session(), &[read(a, &[e.group, g2])], &rows)
         .await
         .unwrap();
     assert!(!merged[&a].unreadable.is_empty());
