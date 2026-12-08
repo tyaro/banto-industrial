@@ -52,7 +52,7 @@
 //!
 //! ## 最初の行の前の値（帳票の設計書 §6.2）
 //!
-//! リングカウンタのタグだけ、最初の行の頭から `prev_lookback_ms`（呼ぶ側の上限。帳票は 31 日）まで、
+//! リングカウンタのタグだけ、最初の行の頭から `prev_lookback_ms`（呼ぶ側の上限。1 時間の倍数だけ受ける。帳票は 31 日）まで、
 //! 1 日ずつさかのぼって同じ読みで最後の値を探す（見つけたら止める）。上限の中に無ければ
 //! [`TagRows::prev_not_found`] を立て、最初の行は行の中の増分だけになる。さかのぼった窓の読めない
 //! 元のうち、見つけた値より後に掛かるもの（それより新しい値を隠しうる）は [`TagRows::unreadable`]
@@ -358,6 +358,11 @@ fn check_input(
     if prev_lookback_ms < 0 {
         return invalid(format!(
             "前の値をさかのぼる上限 {prev_lookback_ms} ms が負です"
+        ));
+    }
+    if prev_lookback_ms % HOUR_MS != 0 {
+        return invalid(format!(
+            "前の値をさかのぼる上限 {prev_lookback_ms} ms は 1 時間（{HOUR_MS} ms）の倍数にしてください"
         ));
     }
     for row in rows {

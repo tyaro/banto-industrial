@@ -385,6 +385,17 @@ async fn invalid_rows_are_refused() {
             .unwrap_err();
         assert!(matches!(err, TsQueryError::InvalidInput(_)), "{err:?}");
     }
+    // 前の値の上限は 1 時間の倍数だけ（30 分は断る）。
+    let err = read(
+        tmp.path(),
+        &["g1"],
+        &[ring("t1", 100.0)],
+        &hours(S, 1),
+        half,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, TsQueryError::InvalidInput(_)), "{err:?}");
     let err = TsQuery::new(tmp.path())
         .read_rows(&tag_keys(&["g1"]), &[plain("t1")], &hours(S, 1), 0)
         .await

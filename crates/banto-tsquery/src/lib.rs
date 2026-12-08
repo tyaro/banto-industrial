@@ -359,11 +359,11 @@ impl TsQuery {
     /// [`mod@rows`] の冒頭）。`group_keys` のすべてのグループで `tags` を読み（同じタグが別の
     /// グループへ移った履歴も合わせる。#1437）、`rows`（昇順・重ならない・両端が UTC の正時の
     /// `[start_ms, end_ms)`）ごとに [`TagRows::rows`] を返す（`tags` の順）。リングカウンタの
-    /// 最初の行の前の値は、最初の行の頭から `prev_lookback_ms` までさかのぼって探す（帳票は
+    /// 最初の行の前の値は、最初の行の頭から `prev_lookback_ms`（1 時間の倍数だけ受ける）までさかのぼって探す（帳票は
     /// 31 日。見つからなければ [`TagRows::prev_not_found`]）。
     ///
     /// [`Self::with_archive`] が要る（無ければ [`TsQueryError::InvalidInput`]）。正時にそろわない
-    /// 区間・昇順でない区間・グループの鍵が無い・負の上限も [`TsQueryError::InvalidInput`]、
+    /// 区間・昇順でない区間・グループの鍵が無い・負の上限・1 時間の倍数でない上限も [`TsQueryError::InvalidInput`]、
     /// 積算の設定の誤り・合わせた値が有限でないなどは [`TsQueryError::Rollup`]。古い値を隠しうる
     /// 読めない元は [`TsQueryError::Archive`]、隠さなかった元は [`TagRows::unreadable`]。
     pub async fn read_rows(
