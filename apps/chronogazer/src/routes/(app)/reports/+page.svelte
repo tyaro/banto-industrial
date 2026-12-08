@@ -55,6 +55,7 @@
 		reloadNeedsConfirm,
 		itemErrorKey,
 		kindLabel,
+		viewLink,
 		limitSummary,
 		mapFieldErrors,
 		moveItemToPage,
@@ -390,15 +391,13 @@
 									項目
 								</span>
 							</button>
-							{#if summary.kind === 'daily'}
-								<a
-									class="report-daily-link"
-									href={`${resolveAppPath('/reports/daily')}?id=${summary.id}`}
-									aria-label={`${summary.name} の日報を見る`}
-								>
-									日報を見る
-								</a>
-							{/if}
+							<a
+								class="report-daily-link"
+								href={`${resolveAppPath(viewLink(summary.kind).path)}?id=${summary.id}`}
+								aria-label={`${summary.name} の${viewLink(summary.kind).label}`}
+							>
+								{viewLink(summary.kind).label}
+							</a>
 							{#if canWrite}
 								<button
 									type="button"

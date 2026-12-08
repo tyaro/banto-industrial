@@ -264,7 +264,10 @@ export type DailyViewError =
 	{ kind: 'notFound' } | { kind: 'invalid'; message: string } | { kind: 'failed'; message: string };
 
 /** API の誤り → 404 / 422（サーバーの文言）/ それ以外（固定の文言）。 */
-export function classifyDailyError(err: unknown): DailyViewError {
+export function classifyDailyError(
+	err: unknown,
+	failedMessage = DAILY_VIEW_FAILED_MESSAGE
+): DailyViewError {
 	const body = (err as { body?: unknown } | null)?.body as
 		{ kind?: unknown; field_errors?: unknown } | undefined;
 	if (body && body.kind === 'not_found') return { kind: 'notFound' };
@@ -274,5 +277,5 @@ export function classifyDailyError(err: unknown): DailyViewError {
 			.filter((m): m is string => typeof m === 'string' && m.trim() !== '');
 		if (texts.length > 0) return { kind: 'invalid', message: texts.join(' / ') };
 	}
-	return { kind: 'failed', message: DAILY_VIEW_FAILED_MESSAGE };
+	return { kind: 'failed', message: failedMessage };
 }
