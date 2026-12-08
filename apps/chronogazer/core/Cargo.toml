@@ -51,6 +51,10 @@ banto-collect = { path = "../../../crates/banto-collect" }
 banto-driver-api = { path = "../../../crates/banto-driver-api", version = "0.3.0" }
 banto-drivers = { path = "../../../crates/banto-drivers" }
 banto-tsquery = { path = "../../../crates/banto-tsquery" }
+# #1232 段 2b-2: 帳票の 1 日の区切り（ローカルの 0 時を日ごとに UTC へ。夏時間の日も）に、OS の
+# その時刻のずれを引く（`reports::compute::SystemZone`）。banto-tstore と同じ版・feature で、
+# Cargo.lock にノードは増えない。
+time = { version = "0.3", default-features = false, features = ["local-offset"] }
 # #392 A1: 同じ DB を 2 プロセスで開かないための単一インスタンス排他
 # （`crate::instance_lock`）。banto-hub の profile_lock と共有の仕組み。
 banto-instance-lock = { path = "../../../crates/banto-instance-lock" }

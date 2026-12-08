@@ -591,3 +591,35 @@ fn prev_of_other_type_is_skipped() {
     .unwrap();
     assert_eq!(out[0].counter_delta, Some(0.0));
 }
+
+/// 1 時間の途中で数値から bool へ変わったタグ: 型ごとの有効な時間と数値だけの平均を持つ
+/// （`valid_ms` は両方の合計のまま）。
+#[test]
+fn a_type_change_keeps_valid_time_and_mean_per_type() {
+    let numeric = piece_of(
+        T10,
+        HOUR_MS,
+        1000,
+        "f32",
+        &[(T10 + 1000, 4.0), (T10 + 2000, 8.0)],
+    );
+    let boolean = piece_of(
+        T10,
+        HOUR_MS,
+        5000,
+        "bit",
+        &[(T10 + 60_000, 1.0), (T10 + 75_000, 0.0)],
+    );
+    let out = roll_up(
+        &[boolean, numeric],
+        None,
+        &spec(HOUR_MS, 0, T10, T11, Integration::None),
+    )
+    .unwrap();
+    let b = &out[0];
+    assert_eq!(b.valid_ms, 2 * 1000 + 2 * 5000);
+    assert_eq!(b.numeric_valid_ms, 2 * 1000);
+    assert_eq!(b.bool_valid_ms, 2 * 5000);
+    assert_eq!(b.numeric_mean, Some(6.0));
+    assert_eq!(b.on_ms, Some(5000));
+}
