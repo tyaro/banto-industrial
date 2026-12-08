@@ -40,6 +40,9 @@
 //! `CollectorService::new`（デスクトップと同じパスの置き場）で呼ぶ。今と時間帯は本物の時計と OS の
 //! 時間帯（`SystemZone`）なので、JST でない機械では行の区間が `read` と違う。
 //!
+//! `--dump` の先に既にファイルがあれば、測る前に断って終了コード 2（上書きも削除もしない）。読みが失敗
+//! （`ok:false`）なら JSON の 1 行を出した後に終了コード 2 で終わり、dump は成功したときだけ書く
+//! （失敗した再計測の後に前回の表が残って `compare` が古い表を比べるのを防ぐ）。
 //! `--dump` は計算した表を丸ごと（全セルの値・状態・有効な時間、末尾の行、注記）JSON で書き出す。
 //! 元（SQLite あり）と `copy-archived` の写しで書き出し、`compare` で一致を確かめる。
 //! 1 プロセス 1 ケース（ピークが混ざらない）。読む前のピークも出す。
@@ -759,11 +762,36 @@ fn table_out<T: serde::Serialize>(
     )
 }
 
-/// `--dump <path>` があれば書き出す（無ければ何もしない）。
-fn write_dump(dump: Option<&Path>, value: Option<&Value>) {
-    if let (Some(path), Some(value)) = (dump, value) {
-        std::fs::write(path, serde_json::to_string_pretty(value).unwrap())
-            .unwrap_or_else(|e| panic!("{} に書けない: {e}", path.display()));
+/// `--dump` の先に何かが既にあれば断る（上書きも消しもしない。前回の成功の表が残って、失敗した再計測の
+/// 後の `compare` が古い表を比べるのを防ぐ）。壊れたリンクも「ある」と数える。
+fn check_dump_target(dump: Option<&Path>) -> Result<(), String> {
+    match dump {
+        Some(path) if std::fs::symlink_metadata(path).is_ok() => Err(format!(
+            "--dump の先 {} が既にある（上書きも削除もしない。消してから測り直す）",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// 読みの前に呼ぶ。断るときは何も測らず非ゼロで止まる。
+fn require_free_dump_target(dump: Option<&Path>) {
+    if let Err(e) = check_dump_target(dump) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+}
+
+/// 読みの終わり。成功なら `--dump` を書く。失敗なら（JSON の 1 行は出した後）dump を書かず終了コード 2。
+fn finish_read(dump: Option<&Path>, outcome: &Result<(String, Value), String>) {
+    match outcome {
+        Ok((_, value)) => {
+            if let Some(path) = dump {
+                std::fs::write(path, serde_json::to_string_pretty(value).unwrap())
+                    .unwrap_or_else(|e| panic!("{} に書けない: {e}", path.display()));
+            }
+        }
+        Err(_) => std::process::exit(2),
     }
 }
 
@@ -793,6 +821,7 @@ fn print_read(
 }
 
 async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
+    require_free_dump_target(dump);
     let marker: Marker =
         serde_json::from_str(&read_marker_text(&dir).expect("目印が無い")).expect("目印の形が違う");
     let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
@@ -827,12 +856,13 @@ async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
     };
     let secs = started.elapsed().as_secs_f64();
     print_read("read", case, &outcome, secs, m0);
-    write_dump(dump, outcome.as_ref().ok().map(|(_, v)| v));
+    finish_read(dump, &outcome);
 }
 
 /// 製品の口（`CollectorService::report_*`。`run_long_read` と 30 秒の時間切れを通す）で 1 回計算する。
 /// 時計と時間帯は本物（モジュール doc）。
 async fn service_read(dir: PathBuf, case: &str, dump: Option<&Path>) {
+    require_free_dump_target(dump);
     let marker: Marker =
         serde_json::from_str(&read_marker_text(&dir).expect("目印が無い")).expect("目印の形が違う");
     let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
@@ -865,7 +895,7 @@ async fn service_read(dir: PathBuf, case: &str, dump: Option<&Path>) {
     };
     let secs = started.elapsed().as_secs_f64();
     print_read("service-read", case, &outcome, secs, m0);
-    write_dump(dump, outcome.as_ref().ok().map(|(_, v)| v));
+    finish_read(dump, &outcome);
 }
 
 /// 2 つの JSON の違う葉（パスと両方の値）を、最大 `limit` 件まで集める。返すのは違いの総数。
@@ -1085,6 +1115,19 @@ mod tests {
         assert_eq!(out.len(), 3);
         let c = json!({"pages": [], "extra": 1});
         assert!(diff_json(&a, &c, "", &mut Vec::new(), 5) >= 2);
+    }
+
+    #[test]
+    fn dump_target_is_refused_when_it_already_exists() {
+        assert!(check_dump_target(None).is_ok());
+        let dir = std::env::temp_dir().join(format!("report_bench_dump_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.json");
+        assert!(check_dump_target(Some(&path)).is_ok());
+        std::fs::write(&path, "old").unwrap();
+        assert!(check_dump_target(Some(&path)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
