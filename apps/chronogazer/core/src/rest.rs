@@ -55,6 +55,7 @@
 //! | GET    | `/api/config-exclusions` | -                | `ExclusionView[]` (viewer+, #414 段階2) |
 //! | *      | `/api/display-groups[/order\|/{id}]` | `DisplayGroupPayload` | 表示グループ（viewer+ 読み取り / editor+ 書き込み、#393。表は `rest::display_groups` の doc） |
 //! | *      | `/api/tag-integration[/{tagId}]` | `TagIntegrationPayload` | 記録計の側の積算の設定（viewer+ 読み取り / editor+ 書き込み、#1306。表は `rest::tag_integration` の doc） |
+//! | *      | `/api/reports[/{id}[/duplicate]]` | `ReportPayload` | 帳票（日報・月報・年報）の定義（viewer+ 読み取り / editor+ 書き込み、#1232 段 1a。表は `rest::reports` の doc） |
 //! | *      | `/api/tag-thresholds[/{tagId}]` | `TagThresholdsPayload` | 記録計の側のしきい値（viewer+ 読み取り / editor+ 書き込み、#532。表は `rest::tag_thresholds` の doc） |
 //! | GET    | `/api/collect`   | -                        | `CollectorStateView` (viewer+, #383 段階2b/R1-C) |
 //! | POST   | `/api/collect/start\|stop\|restart` | -     | `CollectOutcome` (editor+) |
@@ -273,6 +274,9 @@ use crate::tag_integration::TagIntegrationService;
 use crate::tag_thresholds::TagThresholdService;
 mod tag_integration;
 pub(crate) use tag_integration::TagIntegrationOps;
+// #1232 段 1a: 帳票の定義（MCP には出さない）。
+mod reports;
+use crate::reports::ReportService;
 mod tag_thresholds;
 // #1207・#1231 PR 8a: 自由トレンド。ルーターは子モジュール（`rest/free_trends.rs`）に置き、
 // 権限の表のテストは `rest/free_trends_tests.rs`。
@@ -1946,6 +1950,12 @@ fn api_key_routes(
         // #1306 段 2b ②: 積算の設定も同じ pool。
         .merge(tag_integration::tag_integration_router(
             TagIntegrationService::new(display_groups.pool().clone()),
+            audit.clone(),
+            auth.clone(),
+        ))
+        // #1232 段 1a: 帳票の定義も同じ pool。
+        .merge(reports::reports_router(
+            ReportService::new(display_groups.pool().clone()),
             audit.clone(),
             auth.clone(),
         ))

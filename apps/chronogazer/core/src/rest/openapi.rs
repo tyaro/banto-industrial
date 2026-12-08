@@ -48,7 +48,7 @@ use super::{
     __path_tags_delete, __path_tags_get, __path_tags_list, __path_tags_update,
     CollectionGroupPayload, PlcConnectionPayload, PlcConnectionResponse, TagPayload,
 };
-use super::{display_groups, free_trends, tag_integration, tag_thresholds};
+use super::{display_groups, free_trends, reports, tag_integration, tag_thresholds};
 use crate::collect::{
     CollectDailyReport, CollectEventList, CollectEventRow, CollectExport, CollectHistory,
     CollectOutcome, CollectorState, CollectorStateView, ConnectionStatusView, ConnectionView,
@@ -61,6 +61,10 @@ use crate::display_groups::{
     Pen, PenPayload, ReorderPayload,
 };
 use crate::free_trends::{FreeTrend, FreeTrendPayload, FreeTrendPenPayload};
+use crate::reports::{
+    Report, ReportDuplicatePayload, ReportItem, ReportItemPayload, ReportPage, ReportPagePayload,
+    ReportPayload, ReportSummary,
+};
 use crate::tag_integration::{TagIntegration, TagIntegrationPayload};
 use crate::tag_thresholds::{TagThresholds, TagThresholdsPayload};
 
@@ -185,6 +189,12 @@ impl Modify for SecurityAddon {
         free_trends::create,
         free_trends::update,
         free_trends::delete,
+        reports::list,
+        reports::get_one,
+        reports::create,
+        reports::update,
+        reports::delete,
+        reports::duplicate,
         tag_integration::list,
         tag_integration::get_one,
         tag_integration::update,
@@ -257,6 +267,14 @@ impl Modify for SecurityAddon {
         FreeTrend,
         FreeTrendPayload,
         FreeTrendPenPayload,
+        Report,
+        ReportPage,
+        ReportItem,
+        ReportSummary,
+        ReportPayload,
+        ReportPagePayload,
+        ReportItemPayload,
+        ReportDuplicatePayload,
         TagIntegration,
         TagIntegrationPayload,
         TagThresholds,

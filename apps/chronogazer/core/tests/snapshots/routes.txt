@@ -4,6 +4,7 @@ DELETE /api/collection-groups/{id}
 DELETE /api/display-groups/{id}
 DELETE /api/free-trends/{id}
 DELETE /api/plc-connections/{id}
+DELETE /api/reports/{id}
 DELETE /api/tags/{id}
 DELETE /api/ui-settings/{key}
 DELETE /api/users/{id}
@@ -36,6 +37,8 @@ GET /api/openapi.json
 GET /api/permissions
 GET /api/plc-connections
 GET /api/plc-connections/{id}
+GET /api/reports
+GET /api/reports/{id}
 GET /api/settings/auth
 GET /api/settings/server
 GET /api/tag-integration
@@ -63,6 +66,8 @@ POST /api/collection-groups
 POST /api/display-groups
 POST /api/free-trends
 POST /api/plc-connections
+POST /api/reports
+POST /api/reports/{id}/duplicate
 POST /api/tags
 POST /api/users
 POST /api/users/{id}/reset-password
@@ -73,6 +78,7 @@ PUT /api/display-groups/order
 PUT /api/display-groups/{id}
 PUT /api/free-trends/{id}
 PUT /api/plc-connections/{id}
+PUT /api/reports/{id}
 PUT /api/settings/auth
 PUT /api/settings/server
 PUT /api/tag-integration/{tag_id}

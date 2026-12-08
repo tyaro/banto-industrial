@@ -122,6 +122,10 @@ use chronogazer_core::engine::{
 };
 use chronogazer_core::instance_lock::ChronoGazerHost;
 // #532: 記録計の側のタグごとのしきい値。検証・保存は REST と同じ `TagThresholdService`。
+use chronogazer_core::reports::{
+    audit_detail as report_audit_detail, Report, ReportDuplicatePayload, ReportPayload,
+    ReportService, ReportSummary, AUDIT_RESOURCE as REPORTS_RESOURCE,
+};
 use chronogazer_core::rest::{
     plc_connection_audit_detail, update_plc_connection, CollectionGroupPayload,
     PlcConnectionPayload, PlcConnectionResponse, TagPayload,
@@ -3204,6 +3208,141 @@ async fn tag_integration_update_body(
     Ok(updated.integration)
 }
 
+// --- #1232 段 1a: 帳票（日報・月報・年報）の定義 ---------------------------------
+
+/// 帳票のサービス（`tag_integration_service` と同じく `AppState` の pool から都度組む）。
+fn reports_service(state: &AppState) -> ReportService {
+    ReportService::new(state.services.pool.clone())
+}
+
+/// `viewer`+: 帳票の一覧（名前順）。
+#[tauri::command]
+async fn reports_list(state: State<'_, AppState>) -> Result<Vec<ReportSummary>, BantoError> {
+    reports_list_body(&state).await
+}
+
+async fn reports_list_body(state: &AppState) -> Result<Vec<ReportSummary>, BantoError> {
+    require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
+    reports_service(state).list().await
+}
+
+/// `viewer`+: 帳票 1 件（ページ・項目つき）。
+#[tauri::command]
+async fn reports_get(state: State<'_, AppState>, id: i64) -> Result<Report, BantoError> {
+    reports_get_body(&state, id).await
+}
+
+async fn reports_get_body(state: &AppState, id: i64) -> Result<Report, BantoError> {
+    require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
+    reports_service(state).get(id).await
+}
+
+/// `editor`+: 帳票の作成。
+#[tauri::command]
+async fn reports_create(
+    state: State<'_, AppState>,
+    input: ReportPayload,
+) -> Result<Report, BantoError> {
+    reports_create_body(&state, input).await
+}
+
+async fn reports_create_body(state: &AppState, input: ReportPayload) -> Result<Report, BantoError> {
+    let actor = require_role(state, Role::Editor, REPORTS_RESOURCE).await?;
+    let created = reports_service(state).create(&input).await?;
+    record_ok(
+        &state.services.audit,
+        &desktop_audit_actor(&actor, state.services.builtin_admin_id),
+        "create",
+        REPORTS_RESOURCE,
+        Some(&created.id.to_string()),
+        Some(report_audit_detail(&created)),
+    )
+    .await;
+    Ok(created)
+}
+
+/// `editor`+: 帳票の保存（全項目置換）。版の食い違いは REST の `409` と同じ本文の検証エラー
+/// （`field_errors` の `expectedRevision`）。
+#[tauri::command]
+async fn reports_update(
+    state: State<'_, AppState>,
+    id: i64,
+    input: ReportPayload,
+) -> Result<Report, BantoError> {
+    reports_update_body(&state, id, input).await
+}
+
+async fn reports_update_body(
+    state: &AppState,
+    id: i64,
+    input: ReportPayload,
+) -> Result<Report, BantoError> {
+    let actor = require_role(state, Role::Editor, REPORTS_RESOURCE).await?;
+    let updated = reports_service(state).update(id, &input).await?;
+    record_ok(
+        &state.services.audit,
+        &desktop_audit_actor(&actor, state.services.builtin_admin_id),
+        "update",
+        REPORTS_RESOURCE,
+        Some(&id.to_string()),
+        Some(report_audit_detail(&updated)),
+    )
+    .await;
+    Ok(updated)
+}
+
+/// `editor`+: 帳票の削除（ページ・項目も消える）。
+#[tauri::command]
+async fn reports_delete(state: State<'_, AppState>, id: i64) -> Result<(), BantoError> {
+    reports_delete_body(&state, id).await
+}
+
+async fn reports_delete_body(state: &AppState, id: i64) -> Result<(), BantoError> {
+    let actor = require_role(state, Role::Editor, REPORTS_RESOURCE).await?;
+    let name = reports_service(state).delete(id).await?;
+    record_ok(
+        &state.services.audit,
+        &desktop_audit_actor(&actor, state.services.builtin_admin_id),
+        "delete",
+        REPORTS_RESOURCE,
+        Some(&id.to_string()),
+        Some(serde_json::json!({ "name": name })),
+    )
+    .await;
+    Ok(())
+}
+
+/// `editor`+: 帳票の定義の写し（名前を変えて複製）。
+#[tauri::command]
+async fn reports_duplicate(
+    state: State<'_, AppState>,
+    id: i64,
+    input: ReportDuplicatePayload,
+) -> Result<Report, BantoError> {
+    reports_duplicate_body(&state, id, input).await
+}
+
+async fn reports_duplicate_body(
+    state: &AppState,
+    id: i64,
+    input: ReportDuplicatePayload,
+) -> Result<Report, BantoError> {
+    let actor = require_role(state, Role::Editor, REPORTS_RESOURCE).await?;
+    let copy = reports_service(state).duplicate(id, &input.name).await?;
+    let mut detail = report_audit_detail(&copy);
+    detail["copiedFrom"] = serde_json::json!(id);
+    record_ok(
+        &state.services.audit,
+        &desktop_audit_actor(&actor, state.services.builtin_admin_id),
+        "create",
+        REPORTS_RESOURCE,
+        Some(&copy.id.to_string()),
+        Some(detail),
+    )
+    .await;
+    Ok(copy)
+}
+
 /// Body of [`audit_log_list`], split out so the `asOfId`-gated prune
 /// (#463) is testable with a plain `&AppState` in this crate's own
 /// `cargo test` - same reasoning as [`change_own_password`] (`tauri::State`
@@ -5180,6 +5319,12 @@ pub fn run() {
             tag_integration_list,
             tag_integration_get,
             tag_integration_update,
+            reports_list,
+            reports_get,
+            reports_create,
+            reports_update,
+            reports_delete,
+            reports_duplicate,
             config_exclusions_list,
             collect_status,
             collect_start,
@@ -10742,6 +10887,179 @@ mod tests {
                 ("create", "ok"),
                 ("update", "ok"),
                 ("reorder", "ok"),
+                ("delete", "ok"),
+            ]
+            .map(|(action, result)| (
+                action.to_string(),
+                result.to_string(),
+                "tauri".to_string()
+            ))
+        );
+    }
+
+    fn report_input(name: &str, items: serde_json::Value, revision: Option<i64>) -> ReportPayload {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "kind": "daily",
+            "pages": [{ "items": items }],
+            "expectedRevision": revision,
+        }))
+        .expect("ReportPayload")
+    }
+
+    /// **#1232 段 1a（Tauri 経路）**: REST と同じサービス・同じ検証・同じ監査の形。viewer は
+    /// 読むだけ（`Forbidden`）、editor は作成・更新・写し・削除ができ、積算の設定が `none` の
+    /// タグを積算に選ぶ保存・古い版の保存は `field_errors` で断られる。帳票が使うタグの
+    /// `tags_delete` は参照元の帳票の名前を並べて拒否する。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_commands_crud_rbac_audit_validation_and_tag_delete_refusal() {
+        let state = app_state().await;
+        let editor = state
+            .services
+            .users
+            .create_user("editor", "password123", "編集者", Role::Editor)
+            .await
+            .expect("create editor");
+        let viewer = state
+            .services
+            .users
+            .create_user("viewer", "password123", "閲覧者", Role::Viewer)
+            .await
+            .expect("create viewer");
+        let conn = state
+            .services
+            .plc_connections
+            .create_settings(connection_payload("plc", "modbus-tcp").into_create_input())
+            .await
+            .expect("create connection");
+        let group = state
+            .services
+            .collection_groups
+            .create(
+                CollectionGroupPayload {
+                    name: "cg".to_string(),
+                    plc_connection_id: conn.id,
+                    period_ms: 1000,
+                    enabled: true,
+                }
+                .into(),
+            )
+            .await
+            .expect("create collection group");
+        let tag = state
+            .services
+            .tags
+            .create(tag_payload("t1", group.id, "40001").into())
+            .await
+            .expect("create tag");
+        let items = serde_json::json!([{ "tagId": tag.id, "aggregation": "average" }]);
+
+        // viewer: 読めるが書けない。
+        state.set_session_for_test(Some(DesktopSession::Account(viewer)));
+        assert!(reports_list_body(&state).await.unwrap().is_empty());
+        let err = reports_create_body(&state, report_input("R1", items.clone(), None))
+            .await
+            .expect_err("viewer が作成できてしまった");
+        assert!(matches!(err, BantoError::Forbidden), "{err:?}");
+
+        // editor: 作成 → 検証エラー → 更新 → 古い版 → 写し。
+        state.set_session_for_test(Some(DesktopSession::Account(editor)));
+        let created = reports_create_body(&state, report_input("R1", items.clone(), None))
+            .await
+            .expect("create");
+        let err = reports_create_body(
+            &state,
+            report_input(
+                "R2",
+                serde_json::json!([{ "tagId": tag.id, "aggregation": "integral", "unit": "m3" }]),
+                None,
+            ),
+        )
+        .await
+        .expect_err("積算の設定が無いタグを積算に選べてしまった");
+        assert_eq!(only_field_error(err).field, "pages[0].items[0].aggregation");
+        let updated = reports_update_body(
+            &state,
+            created.id,
+            report_input("R1改", items.clone(), Some(created.revision)),
+        )
+        .await
+        .expect("update");
+        assert_eq!(updated.revision, created.revision + 1);
+        let err = reports_update_body(
+            &state,
+            created.id,
+            report_input("R1古", items.clone(), Some(created.revision)),
+        )
+        .await
+        .expect_err("古い版");
+        assert_eq!(only_field_error(err).field, "expectedRevision");
+        // 版を付けない更新も断られ、帳票は変わらない。
+        let err = reports_update_body(
+            &state,
+            created.id,
+            report_input("R1版なし", items.clone(), None),
+        )
+        .await
+        .expect_err("版なし");
+        assert_eq!(only_field_error(err).field, "expectedRevision");
+        assert_eq!(reports_get_body(&state, created.id).await.unwrap(), updated);
+        let copy = reports_duplicate_body(
+            &state,
+            created.id,
+            ReportDuplicatePayload {
+                name: "R1の写し".to_string(),
+            },
+        )
+        .await
+        .expect("duplicate");
+        assert_eq!(copy.pages, updated.pages);
+        assert_eq!(reports_get_body(&state, copy.id).await.unwrap(), copy);
+        assert_eq!(reports_list_body(&state).await.unwrap().len(), 2);
+
+        // タグの削除の拒否 → 帳票を消せばタグも消せる。
+        let err = tags_delete_body(&state, tag.id)
+            .await
+            .expect_err("帳票が使うタグが消せてしまった");
+        let field = only_field_error(err);
+        assert_eq!(field.field, "reports");
+        assert!(
+            field.message.contains("「R1の写し」「R1改」"),
+            "{}",
+            field.message
+        );
+        reports_delete_body(&state, created.id)
+            .await
+            .expect("delete");
+        reports_delete_body(&state, copy.id).await.expect("delete");
+        tags_delete_body(&state, tag.id)
+            .await
+            .expect("帳票を消せばタグも消せる");
+
+        let page = state
+            .services
+            .audit
+            .list(ListParams::default())
+            .await
+            .expect("audit list");
+        let mut rows: Vec<_> = page
+            .rows
+            .into_iter()
+            .filter(|row| row.resource == "reports")
+            .collect();
+        rows.sort_by_key(|row| row.id);
+        let actual: Vec<(String, String, String)> = rows
+            .into_iter()
+            .map(|row| (row.action, row.result, row.origin))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("denied", "denied"),
+                ("create", "ok"),
+                ("update", "ok"),
+                ("create", "ok"),
+                ("delete", "ok"),
                 ("delete", "ok"),
             ]
             .map(|(action, result)| (

@@ -297,7 +297,7 @@ macro_rules! select_integration {
     };
 }
 
-async fn row_on(
+pub(crate) async fn row_on(
     conn: &mut SqliteConnection,
     tag_id: i64,
 ) -> Result<Option<TagIntegration>, BantoError> {

@@ -95,6 +95,8 @@ pub mod tag_address;
 pub mod tag_thresholds;
 // #1306 段 2b ②: 積算の設定（率・リングカウンタ）。集計の読み出しだけが使う。
 pub mod tag_integration;
+// #1232 段 1a: 帳票（日報・月報・年報）の定義の保存・検証。計算・画面は後の段。
+pub mod reports;
 #[cfg(test)]
 pub(crate) mod test_support;
 

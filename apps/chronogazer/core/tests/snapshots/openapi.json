@@ -2268,6 +2268,330 @@
         ],
         "type": "object"
       },
+      "Report": {
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fiscalYearStartMonth": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/ReportPage"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stampLabels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "enabled",
+          "stampLabels",
+          "pages",
+          "revision",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "ReportDuplicatePayload": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "ReportItem": {
+        "properties": {
+          "aggregation": {
+            "type": "string"
+          },
+          "decimals": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "heading": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tagId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tailAvg": {
+            "type": "boolean"
+          },
+          "tailMax": {
+            "type": "boolean"
+          },
+          "tailMin": {
+            "type": "boolean"
+          },
+          "tailSum": {
+            "type": "boolean"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "tagId",
+          "aggregation",
+          "tailMax",
+          "tailMin",
+          "tailAvg",
+          "tailSum"
+        ],
+        "type": "object"
+      },
+      "ReportItemPayload": {
+        "properties": {
+          "aggregation": {
+            "type": "string"
+          },
+          "decimals": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "heading": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tagId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tailAvg": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "tailMax": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "tailMin": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "tailSum": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "tagId",
+          "aggregation"
+        ],
+        "type": "object"
+      },
+      "ReportPage": {
+        "properties": {
+          "heading": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReportItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ReportPagePayload": {
+        "properties": {
+          "heading": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReportItemPayload"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ReportPayload": {
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expectedRevision": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fiscalYearStartMonth": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/ReportPagePayload"
+            },
+            "type": "array"
+          },
+          "stampLabels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ReportSummary": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "itemCount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pageCount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "enabled",
+          "revision",
+          "pageCount",
+          "itemCount",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
       "Tag": {
         "properties": {
           "address": {
@@ -4174,6 +4498,296 @@
         "summary": "PLC 接続の更新",
         "tags": [
           "plc-connections"
+        ]
+      }
+    },
+    "/api/reports": {
+      "get": {
+        "description": "帳票（日報・月報・年報）の定義の一覧（名前順）。読み取り（`read` キーで足りる）。",
+        "operationId": "reports_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ReportSummary"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "帳票の一覧"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "帳票の一覧",
+        "tags": [
+          "reports"
+        ]
+      },
+      "post": {
+        "description": "帳票の定義を作る。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
+        "operationId": "reports_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "作った帳票"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "`read` キー（`config` スコープが無い）、または editor 未満のロール"
+          },
+          "422": {
+            "description": "入力の検証エラー（`field_errors` に項目ごとの理由）"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "帳票の作成",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/reports/{id}": {
+      "delete": {
+        "description": "帳票の定義を削除する（ページ・項目も消える）。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
+        "operationId": "reports_delete",
+        "parameters": [
+          {
+            "description": "対象の id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "削除した"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "`read` キー（`config` スコープが無い）、または editor 未満のロール"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "帳票の削除",
+        "tags": [
+          "reports"
+        ]
+      },
+      "get": {
+        "description": "帳票 1 件の定義（ページ・項目つき）。読み取り（`read` キーで足りる）。",
+        "operationId": "reports_get",
+        "parameters": [
+          {
+            "description": "対象の id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "帳票の定義"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "帳票の取得",
+        "tags": [
+          "reports"
+        ]
+      },
+      "put": {
+        "description": "帳票の定義を更新する（ページ・項目を含め全項目を送る。版 `expectedRevision` は必須で、無い更新は 409 で断る）。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
+        "operationId": "reports_update",
+        "parameters": [
+          {
+            "description": "対象の id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "更新後の帳票"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "`read` キー（`config` スコープが無い）、または editor 未満のロール"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          },
+          "409": {
+            "description": "`expectedRevision` が古い、または無い（更新では必須。他で先に更新された。本文は `kind: validation`、`field_errors` の `expectedRevision`）"
+          },
+          "422": {
+            "description": "入力の検証エラー（`field_errors` に項目ごとの理由）"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "帳票の更新",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/reports/{id}/duplicate": {
+      "post": {
+        "description": "帳票の定義を、名前を変えて複製する。書き込み（`config` キーが要る）。成功した書き込みは監査ログに残る。",
+        "operationId": "reports_duplicate",
+        "parameters": [
+          {
+            "description": "写しの元の id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportDuplicatePayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "作った写し"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "`read` キー（`config` スコープが無い）、または editor 未満のロール"
+          },
+          "404": {
+            "description": "指定の id が無い"
+          },
+          "422": {
+            "description": "名前の検証エラー（空・重複）"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "帳票の写し",
+        "tags": [
+          "reports"
         ]
       }
     },
