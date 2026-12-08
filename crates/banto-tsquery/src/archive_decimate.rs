@@ -490,28 +490,14 @@ impl<'a> Query<'a> {
                 Tier::Missing => {}
                 Tier::Tstore => {
                     let index = self.routing.tstore_index(route);
-                    let Some(plan) = self.open_plan(index).await? else {
+                    let Some((plan, span)) = self.tstore_selected(index).await? else {
                         continue;
-                    };
-                    let span = match self.tstore_span(&plan).await {
-                        // No row in range: still counted when its rows lie on
-                        // both sides of it (the Archive rule, `Piece`).
-                        Ok(None) => plan
-                            .meets_range(self.from_ms, self.to_ms)
-                            .await
-                            .map(|meets| meets.then_some(None)),
-                        Ok(span) => Ok(Some(span)),
-                        Err(err) => Err(err),
                     };
                     let has_columns = plan.columns.iter().any(Option::is_some);
                     let period_ms = plan.period_ms;
                     let units = plan.units.clone();
                     let data_types = plan.data_types.clone();
                     plan.file.close().await;
-                    // `None` = its group span misses the range: not a piece.
-                    let Some(span) = span? else {
-                        continue;
-                    };
                     pieces.push(Piece {
                         order,
                         period_ms,
@@ -531,6 +517,71 @@ impl<'a> Query<'a> {
             }
         }
         Ok(pieces)
+    }
+
+    /// The `routes` orders [`Self::collect_pieces`] would make pieces of, chosen
+    /// by the same rules ([`Self::tstore_selected`], [`Self::archive_span`]) but
+    /// without peeking any Parquet (the second look of the sources a finished
+    /// report used - [`mod@crate::used`]).
+    pub(crate) async fn used_orders(&self) -> Result<Vec<usize>, TsQueryError> {
+        let mut orders = Vec::new();
+        for (order, route) in self.routes.iter().enumerate() {
+            match route.tier {
+                Tier::Missing => {}
+                Tier::Tstore => {
+                    let index = self.routing.tstore_index(route);
+                    if let Some((plan, _)) = self.tstore_selected(index).await? {
+                        plan.file.close().await;
+                        orders.push(order);
+                    }
+                }
+                Tier::Archive(manifest) => {
+                    let found = &self.markers.found[self.routing.archive_index(manifest)];
+                    if self.archive_span(found).is_some() {
+                        orders.push(order);
+                    }
+                }
+            }
+        }
+        Ok(orders)
+    }
+
+    /// The Tstore source at `index`, open, with its span of the group inside
+    /// the range (`None` inside = no row there, but rows on both sides of it -
+    /// still counted, the Archive rule, `Piece`), or `None` (closed again) when
+    /// it is not a piece: no such group, or its group span misses the range.
+    /// The caller closes the returned plan.
+    async fn tstore_selected(
+        &self,
+        index: usize,
+    ) -> Result<Option<(FilePlan, Option<(i64, i64)>)>, TsQueryError> {
+        let Some(plan) = self.open_plan(index).await? else {
+            return Ok(None);
+        };
+        let span = match self.tstore_span(&plan).await {
+            Ok(None) => plan
+                .meets_range(self.from_ms, self.to_ms)
+                .await
+                .map(|meets| meets.then_some(None)),
+            Ok(span) => Ok(Some(span)),
+            Err(err) => Err(err),
+        };
+        match span {
+            Ok(Some(span)) => Ok(Some((plan, span))),
+            other => {
+                plan.file.close().await;
+                other.map(|_| None)
+            }
+        }
+    }
+
+    /// An Archive source's `[first, last]` of the group inside `[from_ms,
+    /// to_ms]` by its marker alone, or `None` (not a piece).
+    fn archive_span(&self, found: &FoundManifest) -> Option<(i64, i64)> {
+        let span = found.checked.manifest().group(self.group_key)?;
+        let start = self.from_ms.max(span.ptime_min_ms);
+        let last = self.to_ms.min(span.ptime_max_ms);
+        (start <= last).then_some((start, last))
     }
 
     /// Open the Tstore source at `index` (the same file_id and initialised
@@ -673,14 +724,9 @@ impl<'a> Query<'a> {
         found: &'a FoundManifest,
     ) -> Result<Option<Piece<'a>>, TsQueryError> {
         let manifest = found.checked.manifest();
-        let Some(span) = manifest.group(self.group_key) else {
+        let Some((start, last)) = self.archive_span(found) else {
             return Ok(None);
         };
-        let start = self.from_ms.max(span.ptime_min_ms);
-        let last = self.to_ms.min(span.ptime_max_ms);
-        if start > last {
-            return Ok(None);
-        }
         let Some(entry) = manifest
             .files
             .iter()

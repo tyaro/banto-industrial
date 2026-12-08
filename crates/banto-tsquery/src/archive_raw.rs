@@ -547,6 +547,10 @@ pub(crate) struct Gap {
     /// The `ptime` span it may hold, half-open `[start_ms, end_ms)`.
     pub(crate) start_ms: i64,
     pub(crate) end_ms: i64,
+    /// The source's name stem and id (the record of the sources a read used -
+    /// [`mod@crate::used`]).
+    pub(crate) stem: String,
+    pub(crate) file_id: Option<String>,
     /// `<stem>`(id) for the message.
     label: String,
     /// The marker that decided the span (for the error's path).
@@ -613,6 +617,8 @@ pub(crate) fn find_gaps(
                     order: Some(order),
                     start_ms,
                     end_ms,
+                    stem: source.stem().to_string(),
+                    file_id: source.file_id().map(str::to_string),
                     label,
                     path: path.clone(),
                 });
@@ -624,6 +630,8 @@ pub(crate) fn find_gaps(
                 };
                 gaps.push(Gap {
                     order: Some(order),
+                    stem: source.stem().to_string(),
+                    file_id: source.file_id().map(str::to_string),
                     start_ms: span.ptime_min_ms,
                     end_ms: span.ptime_max_ms.saturating_add(1),
                     label,
@@ -653,6 +661,8 @@ pub(crate) fn find_gaps(
             order: None,
             start_ms,
             end_ms,
+            stem: name.stem.clone(),
+            file_id: name.file_id.clone(),
             label: source_label(&name.stem, name.file_id.as_deref()),
             path: path.clone(),
         });

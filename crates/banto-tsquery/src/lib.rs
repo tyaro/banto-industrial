@@ -71,6 +71,8 @@
 //! - [`aggregate`][]: [`TsQuery::aggregate`].
 //! - [`stats`][]: [`TsQuery::read_binned_stats`].
 //! - [`rows`][]: [`TsQuery::read_rows`]・[`RowsSession`]（#1232 段 2a、帳票の行の読み）.
+//! - [`used`][]: [`RowsSession::used_sources`]・[`TsQuery::check_used_sources`]（#1232 段 4a、
+//!   帳票の完成版が使った元の記録と、記録と今の読み分けの比べ直し）.
 //! - [`catalog`][]: [`TsQuery::catalog`].
 //! - [`types`][]: every public result shape.
 //! - [`error`][]: [`TsQueryError`].
@@ -87,9 +89,12 @@ mod rows;
 mod stats;
 mod types;
 mod units;
+mod used;
 
 pub mod error;
 
+/// [`SourceRead::Archive`] の元の版（印の `source_version` をそのまま）。
+pub use banto_tarchive::SourceVersion;
 /// [`TsQuery::read_rows`] の積算の見方・前の値・行の値（`banto_tarchive::roll_up` の型をそのまま）。
 pub use banto_tarchive::{Integration, PrevValue, RolledBucket, RollupError};
 pub use decimate::MAX_TARGET_BINS;
@@ -101,6 +106,7 @@ pub use types::{
     RawRow, RowRange, RowTag, RowValue, StatBin, TagAggregate, TagCatalogEntry, TagRows, TagStat,
     UnitSpan,
 };
+pub use used::{ChangeReason, SourceChange, SourceRead, UsedSource, UsedSources, UsedWindow};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -388,7 +394,27 @@ impl TsQuery {
         RowsSession {
             query: self,
             loads: archive_raw::LoadCache::default(),
+            used: used::UsedRecorder::default(),
         }
+    }
+
+    /// 帳票の完成版が使った元の記録（[`RowsSession::used_sources`]）を、今の読み分けと比べる
+    /// （#1232 段 4a。規則は [`mod@used`] の「比べる口」）。記録の窓ごとに元をその場で集め直す
+    /// （セッションの写しは使わない）。違いが無ければ空。元が消えても（tstore の保持の削除・
+    /// 古い世代の掃除）同じ版・同じ世代の 2 段目を返すなら違いにしない。
+    ///
+    /// [`Self::with_archive`] が要る（無ければ [`TsQueryError::InvalidInput`]）。元を集める・
+    /// tstore のファイルを開く誤りはそのまま返す（違いの理由にはしない）。
+    pub async fn check_used_sources(
+        &self,
+        used: &UsedSources,
+    ) -> Result<Vec<SourceChange>, TsQueryError> {
+        let Some(root) = &self.archive else {
+            return Err(TsQueryError::InvalidInput(
+                "check_used_sources には 2 段目の置き場（with_archive）が要ります".to_string(),
+            ));
+        };
+        used::check(&self.place, root, used).await
     }
 
     /// Every group/tag this data directory's files describe, with the
@@ -413,6 +439,7 @@ impl TsQuery {
 pub struct RowsSession<'q> {
     query: &'q TsQuery,
     loads: archive_raw::LoadCache,
+    used: used::UsedRecorder,
 }
 
 impl RowsSession<'_> {
@@ -434,6 +461,7 @@ impl RowsSession<'_> {
             &self.query.place,
             root,
             &self.loads,
+            &self.used,
             group_keys,
             tags,
             rows,
@@ -446,5 +474,13 @@ impl RowsSession<'_> {
     /// このセッションで窓の元の一覧を実際に集めた回数（範囲ごとに 1 回。計測・試験用）。
     pub fn loads(&self) -> usize {
         self.loads.loads()
+    }
+
+    /// このセッションの読みが実際に使った元（#1232 段 4a。主の窓・リングカウンタのさかのぼりの
+    /// 窓のすべて。形と並びは [`mod@used`]）。誤りで終わった読みの窓も、元を集め終えていれば
+    /// 入る（完成させない読みなので使わない）。帳票の完成版に保存し、
+    /// [`TsQuery::check_used_sources`] で比べる。
+    pub fn used_sources(&self) -> UsedSources {
+        self.used.snapshot()
     }
 }
