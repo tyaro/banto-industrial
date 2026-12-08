@@ -43,7 +43,7 @@ CREATE TABLE condition_states (
 );
 
 -- イベント: 通番・重複を除ける id（UUID v7）・時刻（壁時計・観測の時刻）・発生元・種類・
--- 警報の id・回・値・品質・人（書き込みは P3、読み出しは P4）。
+-- 警報の id・回（occurrence・recurrence）・値・品質・人（書き込みは P3、読み出しは P4）。
 -- 通番は AUTOINCREMENT（消した番号を使い回さない。保持の削除の後も古い順の追いつきの
 -- カーソルが後戻りしない）。
 CREATE TABLE events (
@@ -54,7 +54,10 @@ CREATE TABLE events (
     source TEXT NOT NULL,
     kind TEXT NOT NULL,
     alarm_id TEXT,
-    occurrence INTEGER,
+    -- 回: occurrence は発報の回の UUID（v7、文字列）、recurrence は同じ回の中の再発報の
+    -- 番号（§4.1。ACK は (occurrence, recurrence) で回を指す）。
+    occurrence TEXT,
+    recurrence INTEGER,
     value TEXT,
     quality TEXT,
     actor TEXT
