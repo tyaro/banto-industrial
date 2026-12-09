@@ -20,7 +20,9 @@
 //! ```
 //!
 //! 各警報は `banto_alarm::ConditionSpec` の serde の形のまま（上下限の `threshold` も
-//! 受けるが、第 1 段階の受入は警報ビットだけ。§4.3）。定義は `hub_id`（設定ファイル）に
+//! 受けるが、第 1 段階の受入は警報ビットだけ。§4.3）。表示の情報として任意で `message`
+//! （文言）と `priority`（優先度、整数）を足せる（P4b の snapshot・配信に出す。判定には
+//! 使わない。P5 で temp-scada の定義の欄に置き換える）。定義は `hub_id`（設定ファイル）に
 //! 結ぶので、定義があるのに `hub_id` が無ければ起動しない（[`crate::server::start`]）。
 
 use std::collections::BTreeMap;
@@ -35,7 +37,33 @@ pub const DEFINITIONS_FILE_NAME: &str = "alarm-definitions.json";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DefinitionsFile {
-    alarms: BTreeMap<String, ConditionSpec>,
+    alarms: BTreeMap<String, DefinitionEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DefinitionEntry {
+    #[serde(flatten)]
+    spec: ConditionSpec,
+    #[serde(flatten)]
+    display: DisplayInfo,
+}
+
+/// 警報の表示の情報（判定には使わない。snapshot・配信の condition に添える）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct DisplayInfo {
+    /// 文言。
+    #[serde(default)]
+    pub message: Option<String>,
+    /// 優先度（大小の意味は temp-scada の定義に従う。警報サーバーは並べ替えない）。
+    #[serde(default)]
+    pub priority: Option<i64>,
+}
+
+/// 仮の定義（判定の定義と表示の情報）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Definitions {
+    pub specs: BTreeMap<String, ConditionSpec>,
+    pub display: BTreeMap<String, DisplayInfo>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +79,11 @@ pub enum DefinitionsError {
 
 /// `<data_dir>/alarm-definitions.json` を読む。ファイルが無ければ `None`（未適用）。
 pub fn load(data_dir: &Path) -> Result<Option<BTreeMap<String, ConditionSpec>>, DefinitionsError> {
+    Ok(load_definitions(data_dir)?.map(|definitions| definitions.specs))
+}
+
+/// [`load`] と同じだが、表示の情報も返す。
+pub fn load_definitions(data_dir: &Path) -> Result<Option<Definitions>, DefinitionsError> {
     let path = data_dir.join(DEFINITIONS_FILE_NAME);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -62,7 +95,12 @@ pub fn load(data_dir: &Path) -> Result<Option<BTreeMap<String, ConditionSpec>>, 
             path,
             message: err.to_string(),
         })?;
-    Ok(Some(file.alarms))
+    let mut definitions = Definitions::default();
+    for (id, entry) in file.alarms {
+        definitions.specs.insert(id.clone(), entry.spec);
+        definitions.display.insert(id, entry.display);
+    }
+    Ok(Some(definitions))
 }
 
 #[cfg(test)]
@@ -81,6 +119,21 @@ mod tests {
         .unwrap();
         let specs = load(dir.path()).unwrap().unwrap();
         assert_eq!(specs["a1"].source.tag(), "T1");
+
+        std::fs::write(
+            dir.path().join(DEFINITIONS_FILE_NAME),
+            r#"{"alarms":{"a1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"message":"炉 1 異常","priority":2}}}"#,
+        )
+        .unwrap();
+        let definitions = load_definitions(dir.path()).unwrap().unwrap();
+        assert_eq!(definitions.specs["a1"].source.tag(), "T1");
+        assert_eq!(
+            definitions.display["a1"],
+            DisplayInfo {
+                message: Some("炉 1 異常".into()),
+                priority: Some(2),
+            }
+        );
 
         std::fs::write(dir.path().join(DEFINITIONS_FILE_NAME), r#"{"alarm":{}}"#).unwrap();
         assert!(matches!(

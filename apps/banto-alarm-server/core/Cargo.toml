@@ -1,6 +1,6 @@
 [package]
 name = "banto-alarm-server-core"
-description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot・配信・ACK・履歴の口は後の段（P4b・P4c）"
+description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot と変化の配信（P4b）。ACK・履歴の口は後の段（P4c）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,8 +16,9 @@ banto-storage = { workspace = true, features = ["sqlite"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 # データのフォルダごとの二重起動の拒否（Hub・ChronoGazer と同じ共有 crate）。
 banto-instance-lock = { path = "../../../crates/banto-instance-lock" }
-# `GET /api/v1/status`。Hub・ChronoGazer と同じ版。
-axum = { workspace = true }
+# `GET /api/v1/status`。Hub・ChronoGazer と同じ版。`ws` は警報の配信（P4b。Hub の
+# `/api/v1/stream` と同じ feature で、新しい依存は増えない）。
+axum = { workspace = true, features = ["ws"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -52,3 +53,6 @@ banto-tags = { path = "../../../crates/banto-tags" }
 banto-tstore = { path = "../../../crates/banto-tstore" }
 banto-collect = { path = "../../../crates/banto-collect" }
 banto-broker = { path = "../../../crates/banto-broker" }
+# 配信（WebSocket）の試験のクライアント（tests/alarms.rs）。Hub の試験と同じ workspace の版。
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }

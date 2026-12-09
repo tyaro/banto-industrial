@@ -102,7 +102,8 @@ pub async fn load_condition_states(
 ///   なので、`detail` に `"changedWhileUnavailable": true` を足す。
 ///
 /// 書く前にイベントの id（UUID v7）を全部作り、乱数が取れなければ何も書かない。
-/// 戻り値は実際に DB へ書いたか（差分が無ければ DB に触れず `false`）。
+/// 戻り値は実際に DB へ書いたか（差分が無ければ DB に触れず `None`）と、書いたイベント
+/// （通番つき。P4b の配信が送る。[`StoredEvent`]）。
 pub async fn write_transition(
     pool: &SqlitePool,
     hub_id: &str,
@@ -110,9 +111,9 @@ pub async fn write_transition(
     events: &[Event],
     while_unavailable: &BTreeSet<String>,
     updated_at_ms: i64,
-) -> Result<bool, StoreError> {
+) -> Result<Option<Vec<StoredEvent>>, StoreError> {
     if states.is_empty() && events.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut rows = Vec::with_capacity(events.len());
     for event in events {
@@ -121,8 +122,12 @@ pub async fn write_transition(
             .condition
             .as_ref()
             .is_some_and(|condition| while_unavailable.contains(condition));
-        rows.push(EventRow::new(id, event, marked)?);
+        rows.push(StoredEvent::new(id, event, marked)?);
     }
+    let values = rows
+        .iter()
+        .map(|row| row.value.as_ref().map(serde_json::Value::to_string))
+        .collect::<Vec<_>>();
     let mut states_json = Vec::with_capacity(states.len());
     for (alarm_id, state) in states {
         let json = state.as_ref().map(serde_json::to_string).transpose()?;
@@ -156,8 +161,8 @@ pub async fn write_transition(
             }
         }
     }
-    for row in &rows {
-        sqlx::query(
+    for (row, value) in rows.iter_mut().zip(&values) {
+        let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, detail) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -171,33 +176,39 @@ pub async fn write_transition(
         .bind(&row.alarm_id)
         .bind(&row.occurrence)
         .bind(row.recurrence)
-        .bind(&row.value)
+        .bind(value)
         .bind(row.quality)
         .bind(&row.actor)
-        .bind(&row.detail)
+        .bind(row.detail.to_string())
         .execute(&mut *tx)
         .await?;
+        row.seq = inserted.last_insert_rowid();
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(rows))
 }
 
-/// `events` の 1 行。
-struct EventRow {
-    event_id: String,
-    wall_time_ms: i64,
-    observed_time_ms: Option<i64>,
-    kind: String,
-    alarm_id: Option<String>,
-    occurrence: Option<String>,
-    recurrence: Option<i64>,
-    value: Option<String>,
-    quality: Option<&'static str>,
-    actor: Option<String>,
-    detail: String,
+/// `events` に書いた 1 行（P4b の配信の `events` の 1 つ。設計 §6「P4b で決めたこと」）。
+/// 欄は表の列と同じ（`detail` は `EventKind` の JSON、`kind` はその camelCase の名前）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredEvent {
+    /// 履歴の通番（`events.seq`。P4c の履歴・追いつきのカーソルと同じ）。
+    pub seq: i64,
+    pub event_id: String,
+    pub wall_time_ms: i64,
+    pub observed_time_ms: Option<i64>,
+    pub kind: String,
+    pub alarm_id: Option<String>,
+    pub occurrence: Option<String>,
+    pub recurrence: Option<i64>,
+    /// 判定に使った値。
+    pub value: Option<serde_json::Value>,
+    pub quality: Option<&'static str>,
+    pub actor: Option<String>,
+    pub detail: serde_json::Value,
 }
 
-impl EventRow {
+impl StoredEvent {
     fn new(event_id: String, event: &Event, while_unavailable: bool) -> Result<Self, StoreError> {
         let mut detail = serde_json::to_value(&event.kind)?;
         if while_unavailable
@@ -238,9 +249,10 @@ impl EventRow {
         };
         let value = judgement
             .and_then(|judgement| judgement.value.as_ref())
-            .map(serde_json::to_string)
+            .map(serde_json::to_value)
             .transpose()?;
         Ok(Self {
+            seq: 0,
             event_id,
             wall_time_ms: event.at_wall_ms,
             observed_time_ms: judgement.and_then(|judgement| judgement.source_timestamp_ms),
@@ -251,7 +263,7 @@ impl EventRow {
             value,
             quality,
             actor,
-            detail: detail.to_string(),
+            detail,
         })
     }
 }

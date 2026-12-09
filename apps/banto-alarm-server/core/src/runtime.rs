@@ -74,6 +74,17 @@
 //! 入れる。再起動の後は待ちを持ち越さない（復元は初期値待ちから。`banto-alarm` の
 //! `Restore`）ので、単調時計の起点がプロセスごとに違ってよい。
 //!
+//! ## snapshot と変化の配信（P4b、設計 §6「P4b で決めたこと」）
+//!
+//! 保存が確定する（`Engine::commit` する）たびに、画面へ知らせる変更があれば
+//! （`Transition::changed`。Engine の変更の連番がちょうど 1 進む）、確定した後の状態から
+//! snapshot（[`crate::alarms::Snapshot`]、watch）を作り直し、変化（[`crate::alarms::Change`]）を
+//! broadcast へ送る。どちらもこの task の中で、snapshot を先に入れてから送るので、連番は保存の
+//! 確定と同じ順になる。保存に失敗した入力は確定しないので、snapshot にも配信にも出ない
+//! （status の `store_error` だけが変わり、[`crate::alarms::Update::Status`] を送る）。
+//! broadcast の送りは待たない（受け手が遅れたら受け手の側で `Lagged` になる）ので、
+//! 判定の task は受け手に止められない。
+//!
 //! ## 復元
 //!
 //! [`AlarmRuntime::start`] が定義を Engine に与え、`condition_states` の行のうち定義に
@@ -88,11 +99,15 @@ use banto_alarm::{
     Quality, Sample, Session, StepError, TagValue,
 };
 use sqlx::SqlitePool;
-use tokio::sync::{mpsc, oneshot, watch};
+use std::sync::Arc;
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::alarms::{AppliedDefinitions, Change, Snapshot, StatusUpdate, Update};
 use crate::api::{EngineState, EngineStatus, UnavailableConditions};
-use crate::store::{self, SessionInfo, StoreError};
+use crate::definitions::DisplayInfo;
+use crate::store::{self, SessionInfo, StoreError, StoredEvent};
 
 /// Hub から届いた 1 つのタグの値（§3.2 の `v`・`q`・`t` と catalog の解決）。
 #[derive(Debug, Clone, PartialEq)]
@@ -248,6 +263,26 @@ pub struct AlarmRuntime {
     /// 照合し直しの対象: 定義が参照するタグのうち、起動の後・Engine 単位の評価不能が
     /// 明けた後の最初の値をまだ判定して保存し終えていないもの（モジュール doc「照合し直し」）。
     reconcile: BTreeSet<String>,
+    /// 表示の情報（文言・優先度）。判定には使わない。
+    display: BTreeMap<String, DisplayInfo>,
+    /// 適用中の定義の識別（P5 の前は仮の定義のファイル）。
+    applied: Option<AppliedDefinitions>,
+    /// 確定した状態だけから作った snapshot（モジュール doc「snapshot と変化の配信」）。
+    view: watch::Sender<Arc<Snapshot>>,
+    /// 確定した変化・status の変化の配信。
+    updates: broadcast::Sender<Update>,
+}
+
+/// 配信の溜めの数。受け手がこれだけ遅れたら、その受け手は `Lagged` になり取り直す。
+pub const UPDATES_CAPACITY: usize = 256;
+
+/// 保存を確定した 1 つの入力の中身。
+struct Committed {
+    ack: Option<AckOutcome>,
+    wrote: bool,
+    changed: bool,
+    conditions: Vec<String>,
+    events: Vec<StoredEvent>,
 }
 
 impl std::fmt::Debug for AlarmRuntime {
@@ -284,6 +319,11 @@ impl AlarmRuntime {
             );
         }
         let (status, _) = watch::channel(EngineStatus::not_applied());
+        let (view, _) = watch::channel(Arc::new(Snapshot::not_applied(
+            session,
+            Some(hub_id.clone()),
+        )));
+        let (updates, _) = broadcast::channel(UPDATES_CAPACITY);
         let mut runtime = Self {
             engine,
             pool,
@@ -296,6 +336,10 @@ impl AlarmRuntime {
             while_unavailable: BTreeSet::new(),
             dropped_since_failure: false,
             reconcile: BTreeSet::new(),
+            display: BTreeMap::new(),
+            applied: Some(AppliedDefinitions::provisional(specs.len())),
+            view,
+            updates,
         };
         runtime.reconcile = runtime.referenced_tags();
         for (id, row) in stored {
@@ -306,7 +350,29 @@ impl AlarmRuntime {
             }
         }
         runtime.publish_status();
+        runtime.publish_view();
         Ok(runtime)
+    }
+
+    /// 表示の情報（文言・優先度）を与えて snapshot を作り直す（判定は変わらない）。
+    pub fn set_display(&mut self, display: BTreeMap<String, DisplayInfo>) {
+        self.display = display;
+        self.publish_view();
+    }
+
+    /// 確定した状態の snapshot を受ける口（`GET /api/v1/alarms/snapshot`）。
+    pub fn subscribe_view(&self) -> watch::Receiver<Arc<Snapshot>> {
+        self.view.subscribe()
+    }
+
+    /// 今の snapshot。
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.view.borrow().clone()
+    }
+
+    /// 配信の送り手（受け手は `subscribe` で作る。WebSocket の口が使う）。
+    pub fn updates(&self) -> broadcast::Sender<Update> {
+        self.updates.clone()
     }
 
     pub fn engine(&self) -> &Engine {
@@ -469,9 +535,20 @@ impl AlarmRuntime {
         disposition: Disposition,
     ) -> Result<Option<AckOutcome>, ProcessError> {
         let was_unavailable = self.engine.unavailable().is_some();
+        let status_before = self.status.borrow().clone();
         let result = self.try_process(now, input).await;
+        let mut committed_change = None;
         let result = match result {
-            Ok((ack, wrote)) => {
+            Ok(Committed {
+                ack,
+                wrote,
+                changed,
+                conditions,
+                events,
+            }) => {
+                if changed {
+                    committed_change = Some((conditions, events));
+                }
                 // 消すのは、捨てた入力が無く、持っている入力も残っておらず、実際に書けたか
                 // 持っていた入力を照合し直し終えたときだけ（モジュール doc「保存の異常を
                 // 消す条件」）。
@@ -513,6 +590,11 @@ impl AlarmRuntime {
             Err(err @ ProcessError::Step(_)) => Err(err),
         };
         self.publish_status();
+        match committed_change {
+            Some((conditions, events)) => self.publish_change(conditions, events),
+            None if *self.status.borrow() != status_before => self.publish_status_update(),
+            None => {}
+        }
         result
     }
 
@@ -520,7 +602,7 @@ impl AlarmRuntime {
         &mut self,
         now: Now,
         input: &Input,
-    ) -> Result<(Option<AckOutcome>, bool), ProcessError> {
+    ) -> Result<Committed, ProcessError> {
         // 新しい occurrence の id は UUID v7（設計 §4.1）。乱数が取れなければ確定しない。
         let mut random_error = None;
         let mut ids = || {
@@ -543,7 +625,7 @@ impl AlarmRuntime {
                 states.push((id.clone(), next));
             }
         }
-        let wrote = store::write_transition(
+        let stored = store::write_transition(
             &self.pool,
             &self.hub_id,
             &states,
@@ -554,6 +636,8 @@ impl AlarmRuntime {
         .await?;
 
         let ack = transition.ack;
+        let changed = transition.changed;
+        let conditions = transition.conditions.keys().cloned().collect();
         self.engine.commit(transition);
         for (id, state) in states {
             match state {
@@ -565,7 +649,14 @@ impl AlarmRuntime {
                 }
             }
         }
-        Ok((ack, wrote))
+        let wrote = stored.is_some();
+        Ok(Committed {
+            ack,
+            wrote,
+            changed,
+            conditions,
+            events: stored.unwrap_or_default(),
+        })
     }
 
     /// 定義が参照するタグ。
@@ -575,6 +666,44 @@ impl AlarmRuntime {
             .values()
             .map(|condition| condition.spec.source.tag().to_owned())
             .collect()
+    }
+
+    /// 確定した今の状態から snapshot を作り直す。
+    fn publish_view(&self) {
+        let snapshot = Snapshot::build(
+            &self.engine,
+            &self.hub_id,
+            self.status.borrow().clone(),
+            self.applied.clone(),
+            &self.display,
+        );
+        self.view.send_replace(Arc::new(snapshot));
+    }
+
+    /// 確定した変化: snapshot を作り直してから配信する（モジュール doc「snapshot と変化の
+    /// 配信」）。受け手がいなくても、遅れていても待たない。
+    fn publish_change(&self, conditions: Vec<String>, events: Vec<StoredEvent>) {
+        self.publish_view();
+        let change = Change::build(
+            &self.engine,
+            self.status.borrow().clone(),
+            &self.display,
+            conditions,
+            events,
+        );
+        let _ = self.updates.send(Update::Change(Arc::new(change)));
+    }
+
+    /// 連番の進まない status の変化（保存の失敗・照合し直しの進み）。
+    fn publish_status_update(&self) {
+        self.publish_view();
+        let session = self.engine.session();
+        let _ = self.updates.send(Update::Status(Arc::new(StatusUpdate {
+            generation: session.generation,
+            session_id: session.id.clone(),
+            seq: self.engine.seq(),
+            engine: self.status.borrow().clone(),
+        })));
     }
 
     fn publish_status(&self) {
