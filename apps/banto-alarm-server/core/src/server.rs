@@ -93,6 +93,8 @@ pub struct RunningServer {
     status: Status,
     /// 待ち受け（banto の `BoundServer::serve`。平文と、あれば TLS）。`shutdown` で止めて空にする。
     http: Vec<banto_server::RunningServer>,
+    /// TLS の証明書の期限の見張り（`tls_listen` があるときだけ。ログの行を出すだけで判定は止めない）。
+    tls_watch: Option<crate::tls_watch::TlsWatch>,
     engine: Option<EngineTask>,
     engine_status: watch::Receiver<EngineStatus>,
     hub_status: watch::Receiver<Option<HubLinkStatus>>,
@@ -198,6 +200,9 @@ impl RunningServer {
             if served.is_ok() {
                 served = waited;
             }
+        }
+        if let Some(watch) = self.tls_watch.take() {
+            watch.shutdown().await;
         }
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.shutdown().await;
@@ -553,11 +558,22 @@ async fn start_inner(
         _ => None,
     };
 
+    let tls_watch = tls.as_ref().map(|(_, identity)| {
+        crate::tls_watch::TlsWatch::spawn(
+            identity.not_before_unix,
+            identity.not_after_unix,
+            crate::tls_watch::CHECK_INTERVAL,
+            Arc::new(crate::place::tls::now_unix),
+            Arc::new(|line| eprintln!("banto-alarm-server: {line}")),
+        )
+    });
+
     Ok(RunningServer {
         local_addr,
         tls_addr,
         status,
         http,
+        tls_watch,
         engine,
         engine_status,
         hub_status,
