@@ -8,8 +8,10 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use banto_instance_lock::InstanceLockGuard;
+use banto_server::{BoundServer, StopOutcome};
 use sqlx::SqlitePool;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -66,8 +68,8 @@ pub enum StartError {
 pub struct RunningServer {
     local_addr: SocketAddr,
     status: Status,
-    stop: Option<oneshot::Sender<()>>,
-    serve: JoinHandle<std::io::Result<()>>,
+    /// 待ち受け（banto の `BoundServer::serve`）。`shutdown` で止めて `None` にする。
+    http: Option<banto_server::RunningServer>,
     engine: Option<EngineTask>,
     engine_status: watch::Receiver<EngineStatus>,
     hub_status: watch::Receiver<Option<HubLinkStatus>>,
@@ -102,6 +104,14 @@ impl RunningServer {
         self.local_addr
     }
 
+    /// 今走っている書き込みの数（切り離した先で走っているものを含む）。試験が「書き込みが
+    /// handler に入った」のを時間に頼らず待つためのもの。
+    pub fn running_writes(&self) -> usize {
+        self.http
+            .as_ref()
+            .map_or(0, |http| http.write_budget().running())
+    }
+
     /// 起動のときに決まった status（`GET /api/v1/status` と同じ中身）。
     pub fn status(&self) -> &Status {
         &self.status
@@ -122,17 +132,18 @@ impl RunningServer {
         self.hub_status.borrow().clone()
     }
 
-    /// 止める: HTTP を閉じ（処理中の応答は返し切る）→ Hub の購読を閉じる → 判定の task を
-    /// 止める → DB を閉じ → 排他を放す。
+    /// 止める: HTTP を閉じ（処理中の応答は返し切る。新しい書き込みは 503 で断り、受けた
+    /// 書き込みは切り離した先で終わるのを待つ）→ Hub の購読を閉じる → 判定の task を止める →
+    /// DB を閉じ → 排他を放す。書き込みを待つのは DB を閉じる前（変更と監査の行の両方を
+    /// 書き切らせる）。待ちの上限を過ぎても終わらない書き込みは捨てられないので、
+    /// [`WRITES_EXTRA_WAIT`] だけ待ち足し、それでも残れば `Err` を返す（DB は閉じに行く。
+    /// sqlx の `close` は使用中の接続が返るのを待つ）。
     pub async fn shutdown(mut self) -> std::io::Result<()> {
         // 開いている配信を先に閉じる（upgrade した接続は HTTP の終わりを待たないため）。
         self.stream_shutdown.send_replace(true);
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let served = match (&mut self.serve).await {
-            Ok(result) => result,
-            Err(join) => Err(std::io::Error::other(join.to_string())),
+        let served = match self.http.take() {
+            Some(http) => wait_writes(http.stop().await).await,
+            None => Ok(()),
         };
         if let Some(bridge) = self.bridge.take() {
             bridge.shutdown().await;
@@ -146,6 +157,30 @@ impl RunningServer {
         drop(self.lock.take());
         served
     }
+}
+
+/// 止めるときに、banto の待ち（`DETACHED_WRITES_STOP_TIMEOUT`）を過ぎても残った書き込みを
+/// 待ち足す上限。
+pub const WRITES_EXTRA_WAIT: Duration = Duration::from_secs(20);
+
+/// 止めた待ち受けの書き込みの残りを待ち足す。残ったままなら `Err`。
+async fn wait_writes(outcome: StopOutcome) -> std::io::Result<()> {
+    let Some(remaining) = outcome.remaining() else {
+        return Ok(());
+    };
+    eprintln!(
+        "banto-alarm-server: 書き込みが {} 件終わっていないので待ちます: {:?}",
+        remaining.count(),
+        remaining.operations()
+    );
+    if remaining.wait(WRITES_EXTRA_WAIT).await {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "書き込みが {} 件終わらないまま止めます: {:?}",
+        remaining.count(),
+        remaining.operations()
+    )))
 }
 
 /// 起動する（crate doc「起動と終了の順」）。`[hub]` があれば `banto-tagclient` で購読する。
@@ -252,16 +287,21 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
             });
         }
     };
-    let local_addr = match listener.local_addr() {
-        Ok(addr) => addr,
-        Err(source) => {
+    // 書き込み（API キーの発行・失効、利用者・権限の変更など）は banto の
+    // `BoundServer::serve` の一番外の層（`detach_writes`、ADR-0035）が応答の future から
+    // 切り離す。相手が途中で切っても、コミットした変更と監査の行の両方が残る
+    // （`docs/implementation-checklist.md`。素の `axum::serve` には渡さない）。
+    let bound = match BoundServer::from_listener(listener) {
+        Ok(bound) => bound,
+        Err(err) => {
             pool.close().await;
             return Err(StartError::Bind {
                 addr: config.listen,
-                source,
+                source: std::io::Error::other(err.to_string()),
             });
         }
     };
+    let local_addr = bound.local_addr();
 
     let status = Status {
         version: crate::VERSION,
@@ -302,18 +342,9 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         },
         &auth,
     ));
-    let (stop, stopped) = oneshot::channel::<()>();
-    let serve = tokio::spawn(async move {
-        // 相手のアドレスはログインの締め出し（banto の `RateLimitPolicy`）の鍵に使う。
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            let _ = stopped.await;
-        })
-        .await
-    });
+    // 相手のアドレス（`ConnectInfo<SocketAddr>`）は banto の `serve` が渡す。ログインの
+    // 締め出し（banto の `RateLimitPolicy`）の鍵に使う。
+    let http = bound.serve(app);
 
     // Hub の購読（定義と `[hub]` があるとき、または差し替えたとき）。
     let tags = specs.as_ref().map(hub::referenced_tags).unwrap_or_default();
@@ -323,8 +354,7 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         (None, Some(hub_config), Some(_)) => match HubLink::tagclient(hub_config, &tags) {
             Ok(link) => Some(link),
             Err(err) => {
-                let _ = stop.send(());
-                let _ = serve.await;
+                let _ = http.stop().await;
                 pool.close().await;
                 return Err(err.into());
             }
@@ -357,8 +387,7 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
     Ok(RunningServer {
         local_addr,
         status,
-        stop: Some(stop),
-        serve,
+        http: Some(http),
         engine,
         engine_status,
         hub_status,

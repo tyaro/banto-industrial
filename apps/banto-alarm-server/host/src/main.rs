@@ -13,7 +13,9 @@
 //! - 引数なし / `run`: コンソールで動かす（Ctrl-C で止まる）。画面は無い（設計 U4、
 //!   2026-12-09 オーナー決定）。Windows サービスの登録（`install` 等）は P7 で足す。
 //! - `create-admin`: 最初の管理者を作る（P4a、`banto_alarm_server_core::first_admin`。Hub・
-//!   ChronoGazer と同じ形）。パスワードは標準入力の 1 行目（パイプ・ファイル）。端末からの
+//!   ChronoGazer と同じ形）。パスワードは標準入力の 1 行目（パイプ・ファイル）。ファイルは
+//!   UTF-8（BOM の有無はどちらでもよい。先頭の BOM は取り除く）、末尾の改行 1 つは取り除き、
+//!   ほかの空白はパスワードの一部。端末からの
 //!   非表示の入力はまだ持たないので、標準入力が端末なら断る（見える入力で打たせない）。
 //!   警報サーバーを止めてから実行する（データのフォルダの排他で確かめる）。
 //! - 設定の読み方は `banto_alarm_server_core::config` のモジュール doc。
@@ -116,14 +118,26 @@ fn parse_create_admin_args(
     Ok(parsed)
 }
 
-/// 標準入力の 1 行目（末尾の改行 `\n`・`\r\n` だけを落とす。空白は残す）。
+/// 標準入力の 1 行目。入力は UTF-8（BOM の有無はどちらでもよい）。先頭の BOM（U+FEFF）は
+/// ファイルの印として 1 つだけ取り除き（Windows のメモ帳などが付ける。残すと画面で同じ見た目の
+/// パスワードを打ってもログインできない）、末尾の改行 `\n`・`\r\n` の 1 つだけを落とす。
+/// それ以外の空白（BOM の後の先頭・末尾を含む）はパスワードの一部として残す。UTF-8 でない
+/// バイト列は断る。
 fn read_password_line(input: &mut impl std::io::BufRead) -> Result<String, String> {
     let mut line = String::new();
-    let read = input
-        .read_line(&mut line)
-        .map_err(|err| format!("パスワードを読めませんでした: {err}"))?;
+    let read = input.read_line(&mut line).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            "パスワードが UTF-8 ではありません。UTF-8 で保存し直してください（BOM の有無はどちらでも構いません）"
+                .to_string()
+        } else {
+            format!("パスワードを読めませんでした: {err}")
+        }
+    })?;
     if read == 0 {
         return Err("標準入力にパスワードがありません".to_string());
+    }
+    if let Some(rest) = line.strip_prefix('\u{feff}') {
+        line = rest.to_string();
     }
     if line.ends_with('\n') {
         line.pop();
@@ -213,6 +227,9 @@ fn print_usage() {
         "        banto-alarm-server create-admin --username <名前> [--display-name <表示名>] [--data-dir <path>] [--config <path>] < password.txt"
     );
     eprintln!("  （引数なし）/ run    コンソールで起動（Ctrl-C で停止）");
+    eprintln!(
+        "  < password.txt      パスワードのファイル（UTF-8、BOM は有無どちらでも可。末尾の改行 1 つは除き、ほかの空白は一部）"
+    );
     eprintln!("  --data-dir <path>   データのフォルダ（設定ファイルの data_dir より優先）");
     eprintln!(
         "  --config <path>     設定ファイル（省略時はデータのフォルダの {}）",
@@ -283,6 +300,30 @@ mod tests {
         let mut input = std::io::Cursor::new(" pass word \r\nnext\n");
         assert_eq!(read_password_line(&mut input).unwrap(), " pass word ");
         assert!(read_password_line(&mut std::io::Cursor::new("")).is_err());
+    }
+
+    #[test]
+    fn a_leading_utf8_bom_is_removed() {
+        let mut input = std::io::Cursor::new("\u{feff}secret\r\nnext\n");
+        assert_eq!(read_password_line(&mut input).unwrap(), "secret");
+        let mut input = std::io::Cursor::new("\u{feff}secret");
+        assert_eq!(read_password_line(&mut input).unwrap(), "secret");
+    }
+
+    #[test]
+    fn spaces_after_the_bom_are_kept() {
+        let mut input = std::io::Cursor::new("\u{feff} pass word \r\n");
+        assert_eq!(read_password_line(&mut input).unwrap(), " pass word ");
+        // 先頭以外の U+FEFF はパスワードの一部。
+        let mut input = std::io::Cursor::new("a\u{feff}b\n");
+        assert_eq!(read_password_line(&mut input).unwrap(), "a\u{feff}b");
+    }
+
+    #[test]
+    fn input_that_is_not_utf8_is_refused_with_guidance() {
+        let mut input = std::io::Cursor::new(vec![0xff, 0xfe, b'a', b'\n']);
+        let err = read_password_line(&mut input).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
     }
 
     #[test]

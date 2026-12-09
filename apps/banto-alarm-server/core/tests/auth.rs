@@ -441,3 +441,107 @@ async fn the_guard_layer_serves_later_routes_and_ack_takes_the_pusher_from_the_s
         .count();
     assert_eq!(ack_denials, 2, "{denied:?}");
 }
+
+/// Codex の P1（PR #1486）: 書き込みの口（ここでは API キーの失効）を呼んだ相手が途中で
+/// 接続を切っても、変更と監査の行の両方が残る。待ち受けは banto の `BoundServer::serve` で、
+/// 一番外の層（`detach_writes`、ADR-0035）が書き込みを応答の future から切り離す。
+///
+/// 時間に頼らない形（`docs/implementation-checklist.md` の切断の項）: DB の書き込みの
+/// lock を外から持って handler を決定的に止める → 要求を送り、書き込みが走り出した
+/// （`RunningServer::running_writes`）のを待って書き込み側を閉じる → 応答なしで閉じられた
+/// （サーバーが切断を読んだ）のを確かめる → lock を放す → 結果を上限つきで
+/// 待つ。素の `axum::serve` なら切断で future が捨てられ、失効も監査も残らずに上限の待ちで
+/// 落ちる。lock を持つのは sqlx の既定の busy_timeout（5 秒）より十分短い間だけ。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_finishes_with_its_audit_row_even_if_the_client_disconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    run_create_admin(dir.path(), ADMIN).await.unwrap();
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let (code, body) = session_call(
+        addr,
+        "POST",
+        "/api/api-keys",
+        &admin,
+        Some(&json!({ "name": "scada-1", "scopes": ["alarm.read"] })),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let key_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 書き込みの lock を外から持つ。
+    let hold = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let mut conn = hold.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+    // 失効を送り、応答を待たずに書き込み側を閉じる。
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /api/api-keys/{key_id}/revoke HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n{}: {}\r\nAuthorization: Bearer {admin}\r\n\r\n",
+        CSRF.0, CSRF.1
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // 書き込みが handler に入る（lock の待ちで止まる）まで待ってから切る。先に切ると
+    // hyper が handler を呼ぶ前に接続を捨て、何も起きない（それは不整合ではない）。
+    let entered = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while server.running_writes() == 0 {
+        assert!(tokio::time::Instant::now() < entered, "書き込みが始まる");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    stream.shutdown().await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_end(&mut raw),
+    )
+    .await
+    .expect("サーバーが切断を読んで接続を閉じる")
+    .unwrap();
+    assert!(
+        raw.is_empty(),
+        "応答なしで閉じられる: {}",
+        String::from_utf8_lossy(&raw)
+    );
+
+    // lock を放す → 切り離した書き込みが最後まで走る。
+    sqlx::query("COMMIT").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    hold.close().await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let revoked = audit_rows(dir.path(), "revoke").await;
+        if !revoked.is_empty() {
+            assert_eq!(revoked.len(), 1, "{revoked:?}");
+            assert_eq!(revoked[0].0, "api_keys");
+            assert_eq!(revoked[0].1.as_deref(), Some(ADMIN.username));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "切断の後も失効の監査の行が残る"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let pool = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let revoked_at: Option<String> =
+        sqlx::query_scalar("SELECT revoked_at FROM api_keys WHERE id = ?")
+            .bind(key_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert!(revoked_at.is_some(), "失効も残る");
+
+    server.shutdown().await.unwrap();
+}
