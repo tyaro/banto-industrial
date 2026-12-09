@@ -26,7 +26,9 @@
 //!   （`reconciling`）の規則は新しいタグにもそのまま効く。作り直しの間は未接続（Engine
 //!   単位の評価不能の始まりと終わりのイベントが 1 組増える）。閉じる前に未接続を当てるので、
 //!   閉じた購読の値で始まった待ちは取り消され、閉じる間や新しい購読の照合の間に満了して
-//!   発報・復帰を保存しない（PR #1490 の Codex の指摘）。
+//!   発報・復帰を保存しない（PR #1490 の Codex の指摘）。古い橋は別の task なので閉じ終える
+//!   までに Live などを送りうるため、閉じた後にもう一度未接続を当てる（既に未接続なら
+//!   イベントは増えない）。
 //!   参照するタグが無くなったら購読しない。
 //! - **タグが同じなら作り直さず、橋が今の値を全部入れ直す**。定義の変更で初期値待ちから
 //!   始め直した condition（発報極性・遅延・ACK の種類を変えた・足した）は、値が変わらない
@@ -489,13 +491,23 @@ pub fn spawn_supervisor(
                         // 購読が照合を終えるまでに、閉じた購読の値で始まった待ちが満了して
                         // 発報・復帰を保存しないため（PR #1490 の Codex の指摘）。保存できなくても
                         // 境目は判定の task が持って入れ直し、当たるまで値も満了も当てない。
-                        let closed = matches!(
+                        let mut closed = matches!(
                             input
                                 .request(AlarmInput::Connection(HubConnection::Disconnected))
                                 .await,
                             Err(RequestError::Closed)
                         );
                         old.shutdown().await;
+                        // 古い橋は別の task なので、未接続を当てた後〜閉じ終えるまでに繋がり直して
+                        // Live などを送ることがある。閉じた後にもう一度当てて、閉じた購読の値で
+                        // 判定が戻ったまま（新しい橋を作れない場合も）残らないようにする。既に
+                        // 未接続なら Engine は何も変えない（イベントも増えない）。
+                        closed |= matches!(
+                            input
+                                .request(AlarmInput::Connection(HubConnection::Disconnected))
+                                .await,
+                            Err(RequestError::Closed)
+                        );
                         if closed {
                             break; // 判定の task が止まった
                         }
