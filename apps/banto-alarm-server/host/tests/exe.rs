@@ -14,6 +14,18 @@ fn exe() -> Command {
 
 const UNPROTECTED: &str = "--allow-unprotected-place";
 
+/// `prepare-tls` はプロセスをまたぐ名前付き mutex（`Global\BantoAlarmServer.prepare-tls`）を
+/// 取るので、それを起動する試験は直列にする（同時に走ると片方が「別の prepare-tls が実行中」で
+/// 断られる）。`cargo test` の同じプロセスの中はこの Mutex で、nextest（試験ごとに別プロセス）は
+/// `.config/nextest.toml` の test-group `alarm-prepare-tls` で直列にする。
+static PREPARE_TLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hold_prepare_tls() -> std::sync::MutexGuard<'static, ()> {
+    PREPARE_TLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn a_non_loopback_listen_in_the_config_is_refused_by_the_exe() {
     let dir = tempfile::tempdir().unwrap();
@@ -210,6 +222,7 @@ fn restore_without_from_exits_with_2() {
 /// 指紋を出す。`--replace` が無ければ上書きせず、`--replace` で新しい指紋になる。
 #[test]
 fn prepare_tls_then_tls_fingerprint_show_the_same_fingerprint() {
+    let _serial = hold_prepare_tls();
     let dir = tempfile::tempdir().unwrap();
     let place = dir.path().to_path_buf();
     let fingerprint_of = |stdout: &str| -> String {
@@ -285,6 +298,7 @@ fn prepare_tls_then_tls_fingerprint_show_the_same_fingerprint() {
 
 #[test]
 fn tls_commands_refuse_an_unprotected_place_and_wrong_arguments() {
+    let _serial = hold_prepare_tls();
     let dir = tempfile::tempdir().unwrap();
     for command in ["prepare-tls", "tls-fingerprint"] {
         let output = exe()
