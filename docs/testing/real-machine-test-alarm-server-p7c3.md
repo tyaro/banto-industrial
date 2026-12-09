@@ -1,7 +1,7 @@
 # 警報サーバー P7c-3 実機の受入の手順書（#1439）
 
 作成日: 2026-12-10
-状態: **手順書（未実施）**。結果は §13 の表に書き込む。実施したら先頭の `状態:` を「実施済み（日付）」に直す。
+状態: **実施済み（2026-12-10）**。結果は §13。確かめた範囲は、同じ版の exe での置き換え・VM（Hyper-V の Default Switch）からの LAN の接続・PRESHUTDOWN の経路まで。**未確認**: 異なる版への更新、Hub 側の証明書の作り直し（§6 は Hub に触れず pin を替える方法で行った。オーナー決定）、PRESHUTDOWN の 30 秒の判定、実 LAN でのファイアウォールの規則の要否、§10 の handshake の上限の計測（道具が無い）。実施で見つけた手順の誤り（§6 の `prepare-place` の順、§7 の exe の出力の文字コード）は直してある。
 関連: [alarm-server-design.md](../alarm-server/alarm-server-design.md) §6「P7c で決めたこと」（P7c-3 の項と「更新」の手順）、CI の更新・戻しの一巡 `.github/workflows/alarm-server-service-acceptance.yml`（#1499）、[product-structure.md](../product-structure.md)。
 
 管理者の **PowerShell 7（`pwsh`）** で行う（`-SkipHttpErrorCheck`・`-SkipCertificateCheck` を使うので、Windows PowerShell 5.1 では動かない。別の PC の §9 も同じ）。`<…>` は自分の値に置き換える。キー・パスワード・API キーの値はこの文書にも記録にも書かない（指紋・版・時刻・終了コードだけ書く）。
@@ -263,7 +263,7 @@ $d.hub          # connection・observed_hub_id・hub_id_matches（last_error は
 $d.engine
 ```
 
-期待する結果: `hub.hub_id_matches` が `true`（`observed_hub_id` が設定の `hub_id` と同じ。REST の Hub ID の照合）、`hub.connection` が購読中を表す値（`banto-tagclient` の状態名。**要確認**: 文字列の綴りは実機で見た値を記録する）。つながるまで数秒かかることがあるので、少し待って読み直してよい。
+期待する結果: `hub.hub_id_matches` が `true`（`observed_hub_id` が設定の `hub_id` と同じ。REST の Hub ID の照合）、`hub.connection` が購読中を表す値 `live`（2026-12-10 の実機で確かめた綴り。つながらない間は `reconnecting`）。つながるまで数秒かかることがあるので、少し待って読み直してよい。
 
 - 最初の適用は `If-None-Match: *`。2 回目以降は `If-Match: <GET の ETag>`（無いと 428）。
 - API キーでの適用は 403（定義の適用は人のセッションだけ）。これも 1 回確かめる。
@@ -287,7 +287,7 @@ Invoke-RestMethod "$base/api/v1/alarms/history" -Headers $eng | ConvertTo-Json -
 - `engine.state` が `running`。`snapshot` に `p7c3-alarm-1` が発報中で出る。
 - `history` に発報のイベントが 1 件（復帰・ACK の後は続きが増える）。
 - WebSocket の購読（`GET /api/v1/alarms/stream`）で変化を受けたい場合は `wscat` などで接続（`Authorization: Bearer <トークン>` と `X-Banto-Client: banto`）。最初に snapshot、続いて変化が来る（SCADA 側の確認は #480）。
-- ACK の本文の形は `core/src/ack.rs` の doc（`POST /api/v1/alarms/ack`、本文は `{"items":[{"id","occurrence","recurrence"}]}`）。**要確認**: 実機で 1 回通して記録する。
+- ACK の本文の形は `core/src/ack.rs` の doc（`POST /api/v1/alarms/ack`、本文は `{"items":[{"id","occurrence","recurrence"}]}`。値は snapshot の condition から取る）。2026-12-10 の実機で 200・`result: "accepted"` を確かめた。復帰して確認した condition は snapshot に `display: "normal"` で残る（消えない）。
 
 記録する物: `hub` の欄、`engine` の欄、snapshot と history の発報・復帰・ACK の時刻と値。
 
@@ -304,7 +304,9 @@ Restart-Service BantoAlarmServer
 (Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng).hub     # 古い PEM のまま: 未接続・last_error に理由
 ```
 
-その後、`tls_pinned_certs` を新しい `%ProgramData%\BantoHub\tls\hub-cert.pem` に直し、`prepare-place` → `Restart-Service BantoAlarmServer` → §4.2 でログインし直して、戻ることを確かめる。切り替えの間は旧い証明書と新しい証明書の 2 件を並べてもよい。
+その後、`Stop-Service BantoAlarmServer` → `tls_pinned_certs` を新しい `%ProgramData%\BantoHub\tls\hub-cert.pem` に直す → `prepare-place` → `Start-Service BantoAlarmServer` → §4.2 でログインし直して、戻ることを確かめる（`prepare-place` は置き場の DB・ログも確かめるので、サービスが動いたままだと使用中〔os error 32〕で何も変えずに終了コード 1 になる。必ず止めてから）。切り替えの間は旧い証明書と新しい証明書の 2 件を並べてもよい。
+
+**Hub の証明書を作り直せないとき（2026-12-10 の実施はこちら。オーナー決定）**: 同じ Hub を他のクライアント（temp-scada・ChronoGazer など）が pin していて作り直せない試験機では、Hub には触れず、警報サーバーの `tls_pinned_certs` を違う PEM（例: 警報サーバー自身の `tls\alarm-server.crt`）に替えて同じ状態（pin と Hub の証明書が合わない）を作る。止める → 設定の控えを置き場の中に取る → pin を替える → `prepare-place` → 起動、で未接続を見て、控えに戻して同じ順で復帰を見る。この方法では Hub 側の作り直しの手順（`prepare-hub-tls --renew`・Hub の再起動の要否）は確かめられないので、記録に「未」と書く。
 
 期待する結果: 古い PEM のままだと `hub.connection` が接続中を示さず `hub.last_error` に失敗が出て、`engine.state` が `unavailable`（`reason` が `disconnected`）。正しい PEM に直すと、定義が残っているので §5.2 の適用の後と同じ状態（`hub_id_matches` が `true`・購読中）に戻り、判定が再開する。
 
@@ -317,6 +319,9 @@ Restart-Service BantoAlarmServer
 ```powershell
 # 前提: サービスが動いていて（§5 の後）、§5.3 の snapshot・history と指紋を控えてある
 $ErrorActionPreference = 'Stop'
+# exe はパイプの先へ UTF-8 で書く。PowerShell は既定（日本語の Windows は cp932）で読むので、これが無いと
+# 文字化けして行が崩れ、下の db-migration= の行が読めずに 5 で止まる（2026-12-10 の 1 回目。implementation-checklist §3）
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 function Invoke-Step($label, [scriptblock]$cmd) {
   $out = & $cmd 2>&1 | Out-String
   $code = $LASTEXITCODE
@@ -453,6 +458,8 @@ $s
 ```
 
 - **PRESHUTDOWN の経路を通ったことの証拠**: サービスのログ（`logs\banto-alarm-server-service.log`）の、再起動の直前の「停止します（…）」の行の括弧の中が PRESHUTDOWN を表す値で、その後に「Windows サービスを停止しました」が出ていること（`host/src/service.rs` が受けた停止の理由と正常な停止をログに出す）。7036 の「停止状態」が出ていること。
+- 2026-12-10 の実機（Windows 11 Pro 26300）では、BantoAlarmServer の 7036 は停止・起動とも 1 件も記録されなかった。1074→7036 の参考値は取れないので、代わりに 1074（再起動の要求）→ 6006（イベントログの停止）の差を「再起動の要求からイベントログの停止まで」の参考値として書く（サービスの停止の所要時間でも、OS の停止全体の上限でもない）。
+- Hub のサービスも手動開始なので、OS の再起動の後は Hub も止まったまま。`Start-Service BantoHub` するまで警報サーバーは `hub.connection: reconnecting`・`engine.state: unavailable` になる（不合格ではない）。
 - **30 秒の合否は、通知を受けた時刻と止まり終えた時刻の両方を測れたときだけ付ける**。今はサービスのログの行に時刻が無く、OS が PRESHUTDOWN を送った時刻を直接取れるイベントも確かめていないので、**30 秒の判定は「未計測」**と記録する。1074（OS の再起動の要求）から 7036（停止）の差は、サービスへの通知の前の時間も含むので**参考値**として書くだけにする（30 秒を超えても予算を超えたとは判定しない）。測る手段（ログの行の時刻など）ができたら測り直す。
 - 異常終了（`6008` の予期しないシャットダウン、7034 の「予期せず終了」）が出ていないこと、サービスのログに「OS シャットダウンの予算内に…」の警告（Hub の同種の行と同じ形。警報サーバーに同じ行があるかは**要確認**）が無いこと。
 - 再起動の後（上で `Start-Service` してから）、DB が壊れず、`history_id` が変わらず、定義・発報中の状態が復元されること（`status/detail` と snapshot）。
@@ -536,30 +543,53 @@ Get-ChildItem "$env:ProgramData\BantoAlarmServer" -Force
 
 期待する結果: サービスの登録だけが消え、置き場・DB・`tls\` の鍵と証明書・`backups\` は残る。消すなら管理者が手で消す（試験の記録に、消したか残したかを書く）。exe は手で消す。試験用の `eng`・API キー・Hub 側のキーが不要なら失効する。
 
+**サービスを残す場合（次の段で使うなど）**: 試験で広げた物を試験の前の形に戻し、残した物を記録する。想定外の LAN への公開を残さない。
+
+- `tls_listen` を消して（止める → 設定から行を消す → `prepare-place` → 起動）、サービスの待ち受けが `127.0.0.1:8725` だけ・8726 が無い・`status/detail` の `tls` が null であることを確かめる。§9 で作り直した身元（`tls\`）は残してよい（使うときに `tls_listen` を書けばその指紋で待ち受ける）。残した指紋・SAN を記録する。
+- §5.3 で変えた試験用の PLC のビットは、試験の前の値（§5.3 の前に Hub の画面で控える）に戻し、Hub の現在値で戻ったことを確かめて記録する。
+- 残した利用者・API キー（警報サーバー側・Hub 側）を記録する。期限を付けたキーは期限も書く。
+
 ## 13. 結果の記録
 
 実施日・実施者・コミット・exe の SHA-256・OS の版を先頭に書く。値（キー・パスワード）は書かない。
 
-| 項目                                                                     | 節  | 結果（合格・不合格・未） | 日付 | 記録した物（指紋・版・時刻など） | 備考 |
-| ------------------------------------------------------------------------ | --- | ------------------------ | ---- | -------------------------------- | ---- |
-| 準備（exe・既存の確かめ・Hub の証明書の期限）                            | 1   |                          |      |                                  |      |
-| `install`・`prepare-tls --if-missing` の冪等・設定・`prepare-place`      | 2   |                          |      |                                  |      |
-| `create-admin`（a）コンソールの非表示の入力                              | 2.1 |                          |      |                                  |      |
-| `create-admin`（b）標準入力・平文のファイルが残らない・（c）同名は断る   | 2.1 |                          |      |                                  |      |
-| 起動と `tls-fingerprint`                                                 | 2.2 |                          |      |                                  |      |
-| 実 SCM の登録・起動・停止・`status` の `version`・`engine`               | 3   |                          |      |                                  |      |
-| Hub の Hub ID の照合・購読（`hub_id_matches`、定義の前は `hub` が null） | 5.2 |                          |      |                                  |      |
-| 定義の適用（`computed`・API キーで 403）                                 | 5.2 |                          |      |                                  |      |
-| 発報・復帰・ACK が snapshot と履歴に出る                                 | 5.3 |                          |      |                                  |      |
-| Hub の証明書の更新: 古い PEM で未接続・直すと戻る                        | 6   |                          |      |                                  |      |
-| 更新の後に SCM から新しい版が起動する                                    | 7   |                          |      |                                  |      |
-| 通常の STOP の所要時間                                                   | 8.1 |                          |      |                                  |      |
-| PRESHUTDOWN の経路で止まる（30 秒の判定は未計測、1074→7036 は参考値）    | 8.2 |                          |      |                                  |      |
-| LAN のアドレスの bind・別の PC から指紋の照合                            | 9   |                          |      |                                  |      |
-| `0.0.0.0` の bind                                                        | 9   |                          |      |                                  |      |
-| ファイアウォールの受信の規則（要るか・誰が足すか）                       | 9   |                          |      |                                  |      |
-| handshake の上限の計測（道具を用意してから。決めるのはオーナー）         | 10  |                          |      |                                  |      |
-| P7b-2 の身元を `--replace` で作り直す                                    | 11  |                          |      |                                  |      |
-| `uninstall` で置き場・DB・鍵が残る                                       | 12  |                          |      |                                  |      |
+### 13.1 2026-12-10 の実施
 
-結果が出たら、設計書 §6「P7c で決めたこと」の P7c-3 の項と冒頭の `状態:` を更新し、記録は temp-scada#480・#534 の担当分と区別して残す。
+- 実施: オーナー（管理者の PowerShell 7.6.11）と Claude。PC: 試験機（Windows 11 Pro 10.0.26300）。
+- コミット `9ae7ffd5`（版 `0.3.0-alpha.7`。公開済みの alpha.7 とは別のコミット）。exe の SHA-256 `D5A89225337980563865A1666805EC8FCE138314835AD687692CF4A4654CFEFC`（`SHA256SUMS.txt` と一致）。
+- Hub は同じ PC のサービス（手動開始、`hub_id` `8ca1c8cb-…`）。試験用のタグは既存の `plc_slmp.group1.SCADA_04_M1510`（R08 の M1510、安全な範囲）で、ビットは Hub の管理画面の書き込みで変えた。
+- 設定（§2 ④）はメモ帳でなく、置き場の中に PowerShell で直接書いた（PEM の貼り間違いを避けるため。外で作って移動はしていない）。
+
+| 項目                                                                | 節  | 結果                                   | 記録した物                                                                                                                                                                                                                                                        | 備考                                                              |
+| ------------------------------------------------------------------- | --- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 準備                                                                | 1   | 合格                                   | 既存の登録・置き場・exe なし。Hub RUNNING・8723 応答、Hub の証明書は 2036-11-14 まで                                                                                                                                                                              |                                                                   |
+| `install`・`prepare-tls --if-missing` の冪等・設定・`prepare-place` | 2   | 合格                                   | DEMAND_START・LocalSystem・PRESHUTDOWN 10000→30000 ms。指紋 `DF:F4:…:F7:4C` は 2 回目も同じ（「何も変えていません」）、SAN にコンピューター名・`localhost`・`127.0.0.1`。置き場と設定の所有者は Administrators、ACL は SYSTEM・Administrators の FullControl だけ | `qfailure` は回復の動作なし（期待値は未定）                       |
+| `create-admin`（a）                                                 | 2.1 | 合格                                   | エコーなし。不一致・空は「DB には触れていません」で終了コード 1、一致で作成                                                                                                                                                                                       | 尋ね直さずに終わる                                                |
+| `create-admin`（b）（c）                                            | 2.1 | 合格                                   | (b) 作成、履歴・`%TEMP%` にパスワードなし。(c) 「既に使用されています」で終了コード 1、(b) の利用者でログインできる                                                                                                                                               | 8 文字未満は REST と同じく断る（banto の `validate_new_account`） |
+| 起動と `tls-fingerprint`                                            | 2.2 | 合格                                   | 指紋は §2 ③ と同じ                                                                                                                                                                                                                                                |                                                                   |
+| 実 SCM の登録・起動・停止                                           | 3   | 合格                                   | `version` `0.3.0-alpha.7`・`engine.state` `not_applied`（認証なしはこの 2 つだけ）。待ち受けの PID がサービスと同じ。STOP で `STOPPED`・終了コード 0、ログに「停止します（ServiceStop）」                                                                         | ログの行は起動の見出しにしか時刻が無い                            |
+| Hub ID の照合・購読                                                 | 5.2 | 合格                                   | 定義の前 `hub` null。適用の 5 秒後に `connection` `live`・`hub_id_matches` true・`engine` `running`                                                                                                                                                               |                                                                   |
+| 定義の適用                                                          | 5.2 | 合格                                   | 仮の hash で 400 `hash_mismatch`（`computed`）→ 200・ETag。API キー（`alarm.read`）で GET 200・PUT 403・ACK 403                                                                                                                                                   |                                                                   |
+| 発報・復帰・ACK                                                     | 5.3 | 合格                                   | `occurred`（値の時刻から判定まで約 0.25 秒）→ `returned`（約 0.09 秒）→ `acked`（`accepted`、actor eng）                                                                                                                                                          |                                                                   |
+| Hub の証明書の更新（代わりの方法）                                  | 6   | 合格（Hub 側の作り直しは未）           | 違う PEM で `reconnecting`・`last_error` `transport`・`engine` `unavailable`（`disconnected`）。戻すと `live`・`running`                                                                                                                                          | 1 回目は `prepare-place` を動いたまま実行して失敗（§6 を直した）  |
+| 更新の後に SCM から新しい版が起動する                               | 7   | 合格（版の確認は未。同じ版で置き換え） | `check` は `db-migration=none`・`db-state=none`、`install` は「既に登録」で不変。PID・待ち受け・実行ファイル・SHA-256 がそろう、指紋不変、`history_id`・定義・condition が残る                                                                                    | 1 回目は文字化けで 5 で止まった（置き換えなし。§7 を直した）      |
+| 通常の STOP の所要時間                                              | 8.1 | 合格                                   | 5 回 0.25〜0.27 秒（中央値 0.26）。発報中 0.27 秒                                                                                                                                                                                                                 |                                                                   |
+| PRESHUTDOWN の経路で止まる                                          | 8.2 | 合格（30 秒の判定は未計測）            | ログ「停止します（OsPreshutdown）」→「停止しました」。6008・7034 なし。1074→6006（再起動の要求からイベントログの停止まで）は 12.6 秒（参考値。サービスの所要時間ではない）。再起動の後に起動し、`history_id`・定義・発報中の状態を復元                            | 7036 は記録されなかった。Hub も手動開始で止まったまま             |
+| LAN のアドレスの bind・別の PC から指紋の照合                       | 9   | 合格                                   | 別の PC は Hyper-V の VM、アドレスは Default Switch の `172.24.112.1`（オーナー決定）。`--replace --ip` で指紋 `C6:2F:…:C4:57`、VM から TLS 1.3 で取った指紋が一致し、その指紋に固定して `status` 200                                                             |                                                                   |
+| `0.0.0.0` の bind                                                   | 9   | 合格                                   | 待ち受け `0.0.0.0:8726` がサービスの PID、指紋不変、VM から同じ結果                                                                                                                                                                                               |                                                                   |
+| ファイアウォールの受信の規則                                        | 9   | 未                                     | 警報サーバーの規則は無いまま、Default Switch では届いた                                                                                                                                                                                                           | 実 LAN で要るか・誰が足すかは temp-scada#534                      |
+| handshake の上限の計測                                              | 10  | 未                                     | 道具が無い                                                                                                                                                                                                                                                        |                                                                   |
+| P7b-2 の身元を `--replace` で作り直す                               | 11  | 該当なし                               | 試験機の身元は今回作った物（SAN に `localhost`・`127.0.0.1` あり）                                                                                                                                                                                                |                                                                   |
+| `uninstall` で置き場・DB・鍵が残る                                  | 12  | 合格                                   | 1060、置き場に DB・設定・`tls\`・`logs\` が残る。`install` で入れ直すと同じ指紋・`history_id`・定義で動く。その後 `tls_listen` を消してループバックだけに戻した（§13.2）                                                                                          | P6b のため入れ直したまま（オーナー決定）                          |
+
+設計書 §6「P7c で決めたこと」の P7c-3 の項と冒頭の `状態:` に反映した。記録は temp-scada#480・#534 の担当分と区別して残す。
+
+### 13.2 試験の後の状態（2026-12-10、#1504 のレビューで追記）
+
+警報サーバーは P6b（temp-scada#480）で使うため、サービスを残した（オーナー決定）。
+
+- 待ち受け: `tls_listen` を消して試験の前と同じループバックだけに戻した。サービスの待ち受けは `127.0.0.1:8725` だけ、8726 は無し、`status/detail` の `tls` は null、`hub` は `live`・`engine` は `running` を確かめた。
+- 身元: §9 で作り直した物を残した（指紋 `C6:2F:51:E5:6D:71:BA:30:7D:6A:39:6B:09:13:23:47:B1:15:5D:25:B0:E9:63:23:43:6B:88:B6:6A:41:C4:57`、SAN はコンピューター名・`172.24.112.1`・`localhost`・`127.0.0.1`）。P6b で LAN に出すときは `tls_listen` を書き、この指紋を SCADA に登録する（待ち受けるアドレスが SAN に無ければ `--replace` で作り直す）。
+- 定義: `p7c3-project` の revision 1（`p7c3-alarm-1`）が適用されたまま。condition は `returned_unacked`（OS の再起動の前の回を確認せずに復帰）。
+- 試験用の PLC のビット M1510: 試験の前は 0（§5.3 の前に Hub の画面で確かめた）。最後にオフを書き（Hub の書き込みの監査 ID 12）、Hub の現在値が 0・品質は良好であることを確かめた。
+- 残した利用者: `p7c3admin`・`p7c3admin2`（管理者）、`eng`（`alarm.read`・`alarm.ack`・`alarm.define`）。警報サーバー側の API キー: 読み取り用 2 本（`alarm.read`、期限付き〔発行から 6 時間・4 時間〕で自然に切れる）、§5.2 の 403 の確かめに使った 1 本は失効済み。Hub 側の API キー: `banto-alarm-server-p7c3`（read、無期限）を警報サーバーが使っている。
