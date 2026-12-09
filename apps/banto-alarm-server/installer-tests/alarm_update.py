@@ -17,10 +17,12 @@
   (e) treat_as_running        止める前に動いていなくても 8 で起動したとみなして起動する
                               （new-db の境界を作る**試験の口**。本番のインストーラは動いていなければ起動しない）
   (f) break_temp_exe_before_check  1 の check の前に一時の場所の新しい exe を壊す
+  (g) fail_copy_after_move    6 で旧い exe を `.previous` へ移した後、書きかけを残して写しを例外にする
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -33,7 +35,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 SERVICE_NAME = "BantoAlarmServer"
-STATUS_URL = "http://127.0.0.1:8725/api/v1/status"
+DEFAULT_LISTEN = "127.0.0.1:8725"
 BROKEN_EXE_BYTES = b"this is not a PE file (acceptance fault injection)\n"
 
 ACTION_NONE = "none"  # 何も変えていない（置き換える前に中止）
@@ -41,6 +43,7 @@ ACTION_EXE_ONLY = "exe-only"
 ACTION_RESTORE = "restore"
 ACTION_SET_ASIDE = "set-aside"
 ACTION_UNRECOVERABLE = "unrecoverable"  # 戻せなかった（起動しない）
+STEP_COPY = "6-copy"  # 6 の exe の写しの失敗（新しい版は起動していない）
 
 
 # ---------------------------------------------------------------- 純粋な部分
@@ -88,6 +91,37 @@ def parse_rollback(output: str) -> Optional[tuple[str, bool]]:
 def backup_is_valid(backup_file: Optional[str], exists: Callable[[str], bool]) -> bool:
     """`restore` に使える控えか（`none` でなく、ファイルがある）。"""
     return bool(backup_file) and backup_file != "none" and exists(backup_file)
+
+
+def parse_sc_pid(output: str) -> Optional[int]:
+    """`sc.exe queryex` の `PID` の行。止まっていれば 0 なので None にする。"""
+    match = re.search(r"^\s*PID\s*:\s*(\d+)", output, re.MULTILINE)
+    pid = int(match.group(1)) if match else 0
+    return pid or None
+
+
+def split_listen(listen: str) -> tuple[str, int]:
+    """`127.0.0.1:9000` を (ホスト, ポート) に分ける（IPv4 のみ）。"""
+    host, _, port = listen.rpartition(":")
+    return host, int(port)
+
+
+def parse_listener_pids(netstat_output: str, host: str, port: int) -> list[int]:
+    """`netstat -ano` の出力から、host:port（またはその bind を含む 0.0.0.0:port）で LISTENING の PID。"""
+    pids: set[int] = set()
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+            continue
+        local = parts[1]
+        if local in (f"{host}:{port}", f"0.0.0.0:{port}"):
+            pids.add(int(parts[4]))
+    return sorted(pids)
+
+
+def pids_agree(service_pid: Optional[int], listener_pids: list[int]) -> bool:
+    """待ち受けているのがサービスのプロセスだけ（別のプロセスの応答を成功にしない）。"""
+    return service_pid is not None and bool(listener_pids) and set(listener_pids) == {service_pid}
 
 
 @dataclass(frozen=True)
@@ -202,26 +236,53 @@ def scm_start(timeout: float = 60.0) -> bool:
     return scm_wait("RUNNING", timeout)
 
 
-def read_status(timeout: float = 3.0) -> Optional[dict]:
+def sha256_file(path: Path) -> Optional[str]:
     try:
-        with urllib.request.urlopen(STATUS_URL, timeout=timeout) as resp:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def service_pid(name: str = SERVICE_NAME) -> Optional[int]:
+    return parse_sc_pid(run_cmd("sc-queryex", ["sc.exe", "queryex", name], timeout=30).stdout)
+
+
+def listener_pids(host: str, port: int) -> list[int]:
+    return parse_listener_pids(run_cmd("netstat", ["netstat.exe", "-ano", "-p", "TCP"], timeout=30).stdout, host, port)
+
+
+def read_status(listen: str = DEFAULT_LISTEN, timeout: float = 3.0) -> Optional[dict]:
+    try:
+        with urllib.request.urlopen(f"http://{listen}/api/v1/status", timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:  # noqa: BLE001 - 起動待ちの間は接続の失敗が普通
         return None
 
 
-def wait_status(expected_version: Optional[str], timeout: float = 60.0) -> tuple[bool, Optional[dict]]:
-    """`status` の `version` が期待どおりで `engine` が返るまで待つ。"""
+def wait_status(
+    expected_version: Optional[str], timeout: float = 60.0, listen: str = DEFAULT_LISTEN
+) -> tuple[bool, Optional[dict], dict]:
+    """`listen` の `status` の `version` が期待どおりで `engine` が返り、かつ待ち受けの PID が
+    SCM のサービスの PID と一致するまで待つ。最後の照合の結果（証拠）も返す。"""
+    host, port = split_listen(listen)
     deadline = time.monotonic() + timeout
     last: Optional[dict] = None
-    while time.monotonic() < deadline:
-        body = read_status()
+    evidence: dict = {"listen": listen, "port": port}
+    while True:
+        body = read_status(listen)
         if body is not None:
             last = body
             if (expected_version is None or body.get("version") == expected_version) and "engine" in body:
-                return True, body
+                spid = service_pid()
+                lpids = listener_pids(host, port)
+                evidence.update(
+                    {"service_pid": spid, "listener_pids": lpids, "pid_match": pids_agree(spid, lpids), "version": body.get("version")}
+                )
+                if evidence["pid_match"]:
+                    return True, body, evidence
+        if time.monotonic() >= deadline:
+            return False, last, evidence
         time.sleep(1.0)
-    return False, last
 
 
 @dataclass
@@ -232,6 +293,7 @@ class Faults:
     hold_db_during_set_aside: bool = False  # (d)
     treat_as_running: bool = False  # (e) 試験の口
     break_temp_exe_before_check: bool = False  # (f)
+    fail_copy_after_move: bool = False  # (g)
 
     def names(self) -> list[str]:
         return [k for k, v in self.__dict__.items() if v]
@@ -244,12 +306,15 @@ class UpdateResult:
     restored: str = ACTION_NONE  # none / exe-only / restore / set-aside / unrecoverable
     rollback_determined: Optional[bool] = None
     service_started_after: bool = False
-    version_after: Optional[str] = None
+    version_after: Optional[str] = None  # 最後に確かめた status の version（戻した後は旧い版）
+    version_before_rollback: Optional[str] = None  # 戻す前に 8 で見た version（新しい版）
     db_migration: Optional[str] = None
     db_state_after_stop: Optional[str] = None
     backup_file: Optional[str] = None
     set_aside_dir: Optional[str] = None
     notes: list[str] = field(default_factory=list)
+    status_checks: list[dict] = field(default_factory=list)  # status の確認と PID の照合の証拠
+    exe_sha256: dict = field(default_factory=dict)  # 登録先の exe の SHA-256（更新の前・後・戻した後）
     commands: list[CmdResult] = field(default_factory=list)
 
     def to_json(self) -> dict:
@@ -261,7 +326,8 @@ class UpdateResult:
 class Installer:
     """インストーラの代わり。`registered_exe` は SCM に登録した exe のパス（登録後は動かさない）。"""
 
-    def __init__(self, registered_exe: Path, work_dir: Path, data_dir: Path):
+    def __init__(self, registered_exe: Path, work_dir: Path, data_dir: Path, listen: str = DEFAULT_LISTEN):
+        self.listen = listen  # 設定の listen（status の確かめ先。fresh_install で設定した値に合わせる）
         self.registered_exe = registered_exe
         self.work_dir = work_dir
         self.data_dir = data_dir
@@ -271,13 +337,15 @@ class Installer:
     def fresh_install(
         self,
         exe_src: Path,
-        config_text_for: Callable[[Path], str],
+        config_text_for: Callable[[Path, str], str],
         password: str,
         create_admin: bool = True,
         start: bool = True,
         expected_version: Optional[str] = None,
+        listen: str = DEFAULT_LISTEN,
     ) -> UpdateResult:
         res = UpdateResult()
+        self.listen = listen
         exe = str(self.registered_exe)
 
         def step(label: str, args: list[str], stdin_text: Optional[str] = None) -> bool:
@@ -290,13 +358,14 @@ class Installer:
 
         self.registered_exe.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(exe_src, self.registered_exe)  # ①
+        res.exe_sha256["installed"] = sha256_file(self.registered_exe)
         if not step("2-install", [exe, "install"]):
             return res
         if not step("3-prepare-tls", [exe, "prepare-tls", "--if-missing"]):
             return res
         cert = self.data_dir / "tls" / "alarm-server.crt"  # ④ 設定（API キーが要るのでインストーラは書かない。試験は自分で書く）
         try:
-            (self.data_dir / "banto-alarm-server.toml").write_text(config_text_for(cert), encoding="utf-8")
+            (self.data_dir / "banto-alarm-server.toml").write_text(config_text_for(cert, listen), encoding="utf-8")
         except OSError as err:
             res.failed_step = "4-write-config"
             res.notes.append(str(err))
@@ -311,7 +380,8 @@ class Installer:
             if not scm_start():
                 res.failed_step = "7-start"
                 return res
-            ok, body = wait_status(expected_version, 60.0)
+            ok, body, ev = wait_status(expected_version, 60.0, self.listen)
+            res.status_checks.append({"stage": "fresh", "ok": ok, **ev})
             res.version_after = (body or {}).get("version")
             if not ok:
                 res.failed_step = "8-status"
@@ -392,12 +462,23 @@ class Installer:
             if cmd.returncode != 0:
                 return restart_old_and_fail("5-backup")
 
-        # 6 置き換え（旧い exe は成功を確かめるまで残す）
-        os.replace(self.registered_exe, previous)
-        if faults.corrupt_registered_exe:
-            self.registered_exe.write_bytes(BROKEN_EXE_BYTES)
-        else:
-            shutil.copyfile(tmp_new, self.registered_exe)
+        # 6 置き換え（旧い exe は成功を確かめるまで残す）。写しの失敗も戻しに入れる（新しい版は未起動）
+        res.exe_sha256["before"] = sha256_file(self.registered_exe)
+        try:
+            os.replace(self.registered_exe, previous)
+            if faults.corrupt_registered_exe:
+                self.registered_exe.write_bytes(BROKEN_EXE_BYTES)
+            elif faults.fail_copy_after_move:
+                self.registered_exe.write_bytes(BROKEN_EXE_BYTES[:8])  # 書きかけ
+                res.notes.append("試験の口 (g): 旧い exe を移した後に写しを例外にした")
+                raise OSError("injected copy failure")
+            else:
+                shutil.copyfile(tmp_new, self.registered_exe)
+        except OSError as err:
+            res.failed_step = STEP_COPY
+            res.notes.append(f"6 の置き換えに失敗: {err}")
+            return self._roll_back_copy_failure(res, previous, old_version, was_running)
+        res.exe_sha256["after"] = sha256_file(self.registered_exe)
 
         # 7 install（登録済みなら起動種別・exe・ACL は変えない）→ prepare-tls
         failed = None
@@ -411,7 +492,8 @@ class Installer:
             if not scm_start():
                 failed = "8-start"
             else:
-                ok, body = wait_status(new_version, 60.0)
+                ok, body, ev = wait_status(new_version, 60.0, self.listen)
+                res.status_checks.append({"stage": "8-new", "ok": ok, **ev})
                 res.version_after = (body or {}).get("version")
                 if not ok:
                     failed = "8-status"
@@ -437,6 +519,7 @@ class Installer:
     def _roll_back(self, res, run, tmp_new: Path, previous: Path, old_version, was_running, faults, db_holder):
         new = str(tmp_new)
         reg = str(self.registered_exe)
+        res.version_before_rollback = res.version_after
         if not scm_stop():
             res.restored = ACTION_UNRECOVERABLE
             res.notes.append("失敗の後にサービスを止められない: 起動しない")
@@ -480,12 +563,38 @@ class Installer:
                 return res
         res.restored = decision.action
 
-        if was_running:
-            res.service_started_after = scm_start()
-            ok, body = wait_status(old_version, 60.0)
-            res.version_after = (body or {}).get("version")
-            if not ok:
-                res.notes.append("戻した旧い版が status に答えない")
+        res.exe_sha256["rolled_back"] = sha256_file(self.registered_exe)
+        self._restart_old(res, old_version, was_running)
+        return res
+
+    def _restart_old(self, res, old_version, was_running) -> None:
+        """動いていたなら旧い版を起動し、待ち受けの PID をサービスと照合して status を確かめる。"""
+        if not was_running:
+            return
+        res.service_started_after = scm_start()
+        ok, body, ev = wait_status(old_version, 60.0, self.listen)
+        res.status_checks.append({"stage": "rolled-back", "ok": ok, **ev})
+        res.version_after = (body or {}).get("version")
+        if not ok:
+            res.notes.append("戻した旧い版が status に答えない（または PID が一致しない）")
+
+    def _roll_back_copy_failure(self, res, previous: Path, old_version, was_running):
+        """6 で写しが失敗したとき。新しい版は起動していないので DB には触らない。
+        登録先の書きかけを消して旧い exe を同じパスへ戻し、動いていたなら旧い版を起動する。"""
+        reg = self.registered_exe
+        try:
+            if previous.exists():
+                reg.unlink(missing_ok=True)
+                os.replace(previous, reg)
+            elif not reg.exists():
+                raise OSError("旧い exe の控えも登録先の exe も無い")
+        except OSError as err:
+            res.restored = ACTION_UNRECOVERABLE
+            res.notes.append(f"旧い exe を戻せない: {err}")
+            return res
+        res.restored = ACTION_EXE_ONLY
+        res.exe_sha256["rolled_back"] = sha256_file(reg)
+        self._restart_old(res, old_version, was_running)
         return res
 
 

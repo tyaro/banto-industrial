@@ -104,5 +104,31 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(self.d(None, None, None).action, au.ACTION_UNRECOVERABLE)
 
 
+class PidTests(unittest.TestCase):
+    NETSTAT = (
+        "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       900\n"
+        "  TCP    127.0.0.1:9000         0.0.0.0:0              LISTENING       4321\n"
+        "  TCP    127.0.0.1:9000         127.0.0.1:50000        ESTABLISHED     4321\n"
+        "  TCP    127.0.0.1:8725         0.0.0.0:0              LISTENING       777\n"
+    )
+
+    def test_sc_pid(self):
+        self.assertEqual(au.parse_sc_pid("STATE : 4 RUNNING\n        PID                : 4321\n"), 4321)
+        self.assertIsNone(au.parse_sc_pid("        PID                : 0\n"))
+
+    def test_listener_pids_by_port(self):
+        self.assertEqual(au.parse_listener_pids(self.NETSTAT, "127.0.0.1", 9000), [4321])
+        self.assertEqual(au.parse_listener_pids(self.NETSTAT, "127.0.0.1", 8725), [777])
+        self.assertEqual(au.parse_listener_pids(self.NETSTAT, "127.0.0.1", 9999), [])
+        self.assertEqual(au.split_listen("127.0.0.1:9000"), ("127.0.0.1", 9000))
+
+    def test_other_process_is_not_a_match(self):
+        self.assertTrue(au.pids_agree(4321, [4321]))
+        self.assertFalse(au.pids_agree(4321, [777]))
+        self.assertFalse(au.pids_agree(4321, [4321, 777]))
+        self.assertFalse(au.pids_agree(None, [4321]))
+        self.assertFalse(au.pids_agree(4321, []))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -74,9 +74,10 @@ jobs:
           Copy-Item target/debug/banto-alarm-server.exe (Join-Path $env:BANTO_1439_ALARM_ROOT 'exe/old.exe')
       - name: Build the new version (feature update-test-fixture)
         run: |
-          cargo build -p banto-alarm-server-host --features update-test-fixture
+          # 配布用（旧い版）と出力先を分け、配布用に試験の migration・版の印が入らないことを S0 で確かめる
+          cargo build -p banto-alarm-server-host --features update-test-fixture --target-dir target/update-fixture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item target/debug/banto-alarm-server.exe (Join-Path $env:BANTO_1439_ALARM_ROOT 'exe/new.exe')
+          Copy-Item target/update-fixture/debug/banto-alarm-server.exe (Join-Path $env:BANTO_1439_ALARM_ROOT 'exe/new.exe')
       - name: Real SCM acceptance (disposable runner only)
         run: |
           python -B apps/banto-alarm-server/installer-tests/alarm_service_acceptance.py `

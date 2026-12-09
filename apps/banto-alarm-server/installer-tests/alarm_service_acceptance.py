@@ -10,7 +10,10 @@
 シナリオ（各シナリオの前にサービスを uninstall して置き場を消し、旧い版で「新規」をやり直す）:
   S0 新規 / S1 正常な更新 / S2 止める前の check の失敗 / S3 起動の前の失敗（exe-only）/
   S4 apply で起動後の失敗（restore）/ S5 new-db で起動後の失敗（set-aside）/
-  S6 退避の失敗（戻せなかった・起動しない）/ S7 none で判定用の exe が動かない（exe-only・判定できず）
+  S6 退避の失敗（戻せなかった・起動しない）/ S7 none で判定用の exe が動かない（exe-only・判定できず）/
+  S8 6 で旧い exe を移した後に写しが失敗（旧い exe を戻す・DB に触れない）
+  S1 は listen = "127.0.0.1:9000" で回す。status の確認は設定の listen へ行い、待ち受けの PID を
+  `sc queryex` のサービスの PID と照合する（別のプロセスの応答を成功にしない）
 手順は `alarm_update.py`（設計書 §6「P7c で決めたこと」のとおり）。履歴の id は、サービスが握る DB を
 db と -wal を写して読む（status は id を出さず、詳細は認証が要るため）。
 証拠は proof/evidence.json。標準ライブラリのみ。
@@ -64,7 +67,7 @@ def refuse_unless_disposable() -> None:
         sys.exit(2)
 
 
-def config_text(cert_path: Path) -> str:
+def config_text(cert_path: Path, listen: str = au.DEFAULT_LISTEN) -> str:
     """Hub が無くても起動できる最小の設定。Hub の PEM の代わりに自分の自己署名の証明書を pin にする
     （Hub へは繋がらないまま起動し、status は返る）。"""
     pem = cert_path.read_text(encoding="ascii").strip()
@@ -110,9 +113,20 @@ def reset() -> None:
 
 def history_id() -> str | None:
     """DB の履歴の id。サービスが握っていても読めるよう db と -wal を写して開く。"""
+    row = read_db("SELECT history_id FROM history WHERE singleton = 1")
+    return row[0] if isinstance(row, tuple) and row else (row if isinstance(row, str) else None)
+
+
+def migration_versions() -> list | str:
+    """`_sqlx_migrations` の版（同じ読み方）。読めなければ `error:` の文字列。"""
+    rows = read_db("SELECT version FROM _sqlx_migrations", all_rows=True)
+    return rows if isinstance(rows, str) else [r[0] for r in rows]
+
+
+def read_db(query: str, all_rows: bool = False):
     db = DATA_DIR / "alarm-server.db"
     if not db.exists():
-        return None
+        return [] if all_rows else None
     tmp = Path(tempfile.mkdtemp(prefix="hist-"))
     try:
         for suffix in ("", "-wal"):
@@ -121,8 +135,8 @@ def history_id() -> str | None:
                 shutil.copyfile(src, tmp / ("copy.db" + suffix))
         con = sqlite3.connect(tmp / "copy.db")
         try:
-            row = con.execute("SELECT history_id FROM history WHERE singleton = 1").fetchone()
-            return row[0] if row else None
+            cur = con.execute(query)
+            return cur.fetchall() if all_rows else cur.fetchone()
         finally:
             con.close()
     except Exception as err:  # noqa: BLE001
@@ -174,7 +188,8 @@ def main() -> int:
     inst = au.Installer(REGISTERED_EXE, work, DATA_DIR)
     password = secrets.token_urlsafe(24)
     scenarios: list[Scenario] = []
-    evidence = {"scenarios": [], "old_exe": str(args.old_exe), "new_exe": str(args.new_exe)}
+    evidence = {"scenarios": [], "old_exe": str(args.old_exe), "new_exe": str(args.new_exe),
+                "old_exe_sha256": au.sha256_file(args.old_exe), "new_exe_sha256": au.sha256_file(args.new_exe)}
 
     def save() -> None:
         evidence["scenarios"] = [
@@ -182,12 +197,35 @@ def main() -> int:
         ]
         (args.proof_dir / "evidence.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def fresh(sc: Scenario, exe: Path, expected: str | None, **kw) -> au.UpdateResult:
+    cur = {"listen": au.DEFAULT_LISTEN}
+
+    def status() -> dict | None:
+        return au.read_status(cur["listen"])
+
+    def fresh(sc: Scenario, exe: Path, expected: str | None, listen: str = au.DEFAULT_LISTEN, **kw) -> au.UpdateResult:
         reset()
-        res = inst.fresh_install(exe, config_text, password, expected_version=expected, **kw)
+        cur["listen"] = listen
+        res = inst.fresh_install(exe, config_text, password, expected_version=expected, listen=listen, **kw)
         sc.data["fresh_install"] = res.to_json()
         sc.check("新規の手順が成功", res.ok, res.failed_step)
         return res
+
+    def pid_checks(sc: Scenario, res: au.UpdateResult, stage: str, listen: str) -> None:
+        """status の確認で、待ち受けの PID がサービスの PID と一致したこと（照合の結果は data に残る）。"""
+        port = au.split_listen(listen)[1]
+        hits = [c for c in res.status_checks if c.get("stage") == stage]
+        last = hits[-1] if hits else {}
+        sc.check(
+            f"{stage}: {listen} の待ち受けの PID がサービスの PID と一致",
+            bool(hits) and last.get("ok") is True and last.get("port") == port and last.get("pid_match") is True,
+            last,
+        )
+
+    def sha_checks(sc: Scenario, res: au.UpdateResult, rolled_back: bool) -> None:
+        sha = res.exe_sha256
+        sc.check("登録先の exe の SHA-256 を証拠に残した", bool(sha.get("before")), sha)
+        if rolled_back:
+            sc.check("戻した後の exe が更新の前と同じ SHA-256", sha.get("rolled_back") == sha.get("before"), sha)
 
     def run(name: str, fn) -> None:
         sc = Scenario(name)
@@ -205,6 +243,9 @@ def main() -> int:
         versions["old"] = res.version_after or ""
         versions["new"] = versions["old"] + FIXTURE_SUFFIX
         sc.check("status の version が旧い版（試験用の印なし）", bool(versions["old"]) and FIXTURE_SUFFIX not in versions["old"], versions["old"])
+        migs = migration_versions()
+        sc.data["migrations"] = migs
+        sc.check("旧い版（配布用のビルド）の DB に試験の migration 9000001 が無い", isinstance(migs, list) and bool(migs) and 9000001 not in migs, migs)
         sc.data["history_id"] = history_id()
         sc.check("履歴の id を読める", bool(sc.data["history_id"]) and not str(sc.data["history_id"]).startswith("error"), sc.data["history_id"])
 
@@ -212,13 +253,17 @@ def main() -> int:
         sc.data["update"] = res.to_json()
 
     def s1(sc: Scenario) -> None:
-        fresh(sc, args.old_exe, versions["old"])
+        listen = "127.0.0.1:9000"  # 既定以外の listen でも確かめ先・PID の照合が効くこと
+        fresh(sc, args.old_exe, versions["old"], listen=listen)
         before = history_id()
         res = inst.update(args.new_exe, versions["old"], versions["new"], au.Faults())
         common(sc, res)
-        status = au.read_status() or {}
+        st = status() or {}
         sc.check("更新が成功", res.ok, res.failed_step)
-        sc.check("status の version が新しい版", status.get("version") == versions["new"], status.get("version"))
+        pid_checks(sc, res, "8-new", listen)
+        sha_checks(sc, res, False)
+        sc.check("更新の後の exe が新しい版の exe と同じ SHA-256", res.exe_sha256.get("after") == au.sha256_file(args.new_exe), res.exe_sha256)
+        sc.check("status の version が新しい版", st.get("version") == versions["new"], st.get("version"))
         sc.check("db-migration が apply", res.db_migration == "apply", res.db_migration)
         sc.check("backups\\alarm-server.db に控え", len(backup_files()) >= 1, backup_files())
         sc.check("履歴の id が変わらない", history_id() == before, [before, history_id()])
@@ -237,7 +282,7 @@ def main() -> int:
         res, before = update_case(sc, au.Faults(break_temp_exe_before_check=True))
         sc.check("失敗で終わる", not res.ok and (res.failed_step or "").startswith("1-"), res.failed_step)
         sc.check("何も止めず旧いサービスが動いたまま", au.scm_state() == "RUNNING", au.scm_state())
-        sc.check("status の version が旧い版", (au.read_status() or {}).get("version") == versions["old"])
+        sc.check("status の version が旧い版", (status() or {}).get("version") == versions["old"])
         sc.check("何も戻していない（none）", res.restored == au.ACTION_NONE, res.restored)
         sc.check("履歴の id が変わらない", history_id() == before)
 
@@ -246,19 +291,40 @@ def main() -> int:
         res, before = update_case(sc, au.Faults(corrupt_registered_exe=True))
         sc.check("失敗で終わる（7 の install）", not res.ok and res.failed_step == "7-install", res.failed_step)
         sc.check("戻し方が exe-only", res.restored == au.ACTION_EXE_ONLY, res.restored)
-        sc.check("旧い版で起動", (au.read_status() or {}).get("version") == versions["old"] and res.service_started_after)
+        sc.check("旧い版で起動", (status() or {}).get("version") == versions["old"] and res.service_started_after)
+        pid_checks(sc, res, "rolled-back", cur["listen"])
+        sha_checks(sc, res, True)
         sc.check("履歴の id が変わらない", history_id() == before, [before, history_id()])
 
     def s4(sc: Scenario) -> None:
         fresh(sc, args.old_exe, versions["old"])
         res, before = update_case(sc, au.Faults(fail_after_verify=True))
         sc.check("失敗で終わる（8 の後の失敗）", not res.ok and res.failed_step == "8-injected-failure", res.failed_step)
-        sc.check("新しい版が一度は起動した", res.version_after == versions["new"], res.version_after)
+        sc.check("新しい版が一度は起動した（戻す前に 8 で見た version）", res.version_before_rollback == versions["new"], res.version_before_rollback)
+        sc.check("戻した後の version が旧い版", res.version_after == versions["old"], res.version_after)
+        pid_checks(sc, res, "8-new", cur["listen"])
+        pid_checks(sc, res, "rolled-back", cur["listen"])
+        sha_checks(sc, res, True)
         sc.check("戻し方が restore", res.restored == au.ACTION_RESTORE, res.restored)
         sc.check("判定できた", res.rollback_determined is True, res.rollback_determined)
-        sc.check("旧い版で起動", (au.read_status() or {}).get("version") == versions["old"] and res.service_started_after)
+        sc.check("旧い版で起動", (status() or {}).get("version") == versions["old"] and res.service_started_after)
         after = history_id()
         sc.check("履歴の id が新しくなる", bool(after) and after != before, [before, after])
+
+    def s8(sc: Scenario) -> None:
+        fresh(sc, args.old_exe, versions["old"])
+        res, before = update_case(sc, au.Faults(fail_copy_after_move=True))
+        previous = REGISTERED_EXE.with_name(REGISTERED_EXE.name + ".previous")
+        sc.check("失敗で終わる（6 の写し）", not res.ok and res.failed_step == au.STEP_COPY, res.failed_step)
+        sc.check("旧い exe が同じパスに戻った（SHA-256 が更新の前と同じ）", res.exe_sha256.get("rolled_back") == res.exe_sha256.get("before") == au.sha256_file(REGISTERED_EXE), res.exe_sha256)
+        sc.check("旧い exe の控え（.previous）が残っていない", not previous.exists())
+        sc.check("戻し方が exe-only（DB に触れない）", res.restored == au.ACTION_EXE_ONLY, res.restored)
+        sc.check("新しい版は起動していない（8 を通っていない）", res.version_before_rollback is None and not any(c["stage"] == "8-new" for c in res.status_checks))
+        sc.check("DB の restore・退避をしていない", not any(c.label.startswith("rollback-") for c in res.commands) and not set_aside_dirs())
+        sc.check("履歴の id が変わらない", history_id() == before, [before, history_id()])
+        sc.check("旧い版で起動", (status() or {}).get("version") == versions["old"] and res.service_started_after)
+        pid_checks(sc, res, "rolled-back", cur["listen"])
+        sha_checks(sc, res, True)
 
     def new_db_case(sc: Scenario, faults: au.Faults, holder=None):
         reset_res = fresh(sc, args.old_exe, None, create_admin=False, start=False)
@@ -273,7 +339,7 @@ def main() -> int:
         sc.check("戻し方が set-aside", res.restored == au.ACTION_SET_ASIDE, res.restored)
         sc.check("backups\\set-aside-* が残る", len(set_aside_dirs()) >= 1, set_aside_dirs())
         sc.check("退避先に DB がある", any((DATA_DIR / "backups" / d / "alarm-server.db").exists() for d in set_aside_dirs()))
-        sc.check("旧い版が新しい DB を作って起動", (au.read_status() or {}).get("version") == versions["old"] and res.service_started_after)
+        sc.check("旧い版が新しい DB を作って起動", (status() or {}).get("version") == versions["old"] and res.service_started_after)
         sc.check("新しい DB ができている", (DATA_DIR / "alarm-server.db").exists())
 
     def s6(sc: Scenario) -> None:
@@ -304,7 +370,7 @@ def main() -> int:
         sc.check("失敗で終わる", not res.ok and res.failed_step == "8-injected-failure", res.failed_step)
         sc.check("戻し方が exe-only", res.restored == au.ACTION_EXE_ONLY, res.restored)
         sc.check("判定できなかったと報告", res.rollback_determined is False, res.rollback_determined)
-        sc.check("起動して version が新しい版", (au.read_status() or {}).get("version") == versions["new"] and res.service_started_after)
+        sc.check("起動して version が新しい版", (status() or {}).get("version") == versions["new"] and res.service_started_after)
         sc.check("DB の控えを作っていない", res.backup_file is None)
         sc.check("履歴の id が変わらない", history_id() == before)
 
@@ -318,6 +384,7 @@ def main() -> int:
             ("S5 new-db で起動後の失敗（set-aside）", s5),
             ("S6 退避の失敗（戻せなかった・起動しない）", s6),
             ("S7 none で判定用の exe が動かない（新→新）", s7),
+            ("S8 6 の写しの失敗（旧い exe を戻す・DB に触れない）", s8),
         ):
             run(name, fn)
     else:
@@ -336,7 +403,7 @@ def main() -> int:
         for c in s.checks:
             if not c["ok"]:
                 print(f"     NG: {c['check']} -> {c['detail']}")
-    all_ok = bool(scenarios) and all(s.ok for s in scenarios) and len(scenarios) == 8 and final
+    all_ok = bool(scenarios) and all(s.ok for s in scenarios) and len(scenarios) == 9 and final
     return 0 if all_ok else 1
 
 
