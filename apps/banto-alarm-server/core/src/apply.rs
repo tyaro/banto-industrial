@@ -2,7 +2,7 @@
 //!
 //! | 口 | 認証 | 中身 |
 //! | --- | --- | --- |
-//! | `GET /api/v1/definitions/{hubId}` | `alarm.read`（API キーかログインのセッション） | 今の適用済みの版と定義の列。`ETag` は hash |
+//! | `GET /api/v1/definitions/{hubId}` | `alarm.read`（API キーかログインのセッション） | 今の適用済みの版と定義の列。`ETag` は適用の世代から作る（下の「版の前提」） |
 //! | `PUT /api/v1/definitions/{hubId}` | `alarm.define` を持つ**ログインのセッション**だけ（API キーは 403） | 定義の適用 |
 //!
 //! `{hubId}` は設定の `hub_id` と同じときだけ受け、違えば（`hub_id` が無いときも）404
@@ -21,10 +21,16 @@
 //!
 //! ## 版の前提
 //!
-//! `If-Match: <今の ETag>`（`GET` の `ETag`。hash を引用符で囲んだ物）か、最初の適用なら
+//! `If-Match: <今の ETag>`（`GET` の `ETag`）か、最初の適用なら
 //! `If-None-Match: *` が要る。どちらも無ければ 428（`precondition_required`）、合わなければ 412
 //! （`precondition_failed`、今の `ETag` を `current_etag` に返す）。`If-Match: *` は受けない
 //! （400。今の版を確かめずに上書きできてしまうため）。
+//!
+//! `ETag` は**適用の世代**（`apply_generation`。写しが変わる適用のたびに 1 増え、`unchanged`
+//! では変わらない）から作る: `"<適用の世代>-<hash の先頭 16 桁>"`。hash だけでは、同じ定義で
+//! revision だけ進めた適用を挟んでも前の `ETag` が通り、前の版の内容に戻すと前の `ETag` が
+//! また通るため（2026-12-09、PR #1490 のオーナーのレビュー）。内容の照合は本文の `hash`。
+//! `GET`・`PUT` の本文の版にも `apply_generation` を出す。
 //!
 //! ## 結果
 //!
@@ -141,6 +147,7 @@ fn version_json(version: &AppliedVersion) -> Value {
         "hash": version.hash,
         "applied_at_ms": version.applied_at_ms,
         "applied_by": version.applied_by,
+        "apply_generation": version.generation,
     })
 }
 

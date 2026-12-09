@@ -115,8 +115,28 @@
 //!    差し替え、表示の情報・適用中の版・判定する定義の watch（[`SpecsWatch`]）を変える。
 //!    書けなければ何も変えない（P3a の規則と同じ）。
 //! 5. 足した・始め直した condition のタグは照合し直しの対象に入れる（Engine 単位の評価不能
-//!    でなければ）。Hub の購読は watch を見て、タグが変われば作り直し、同じなら今の値を
-//!    全部入れ直す（[`crate::hub`] のモジュール doc「定義の適用」）。
+//!    でなければ）。Hub の購読は watch を見て、購読の世代が変われば作り直し、同じなら今の
+//!    値を全部入れ直す（[`crate::hub`] のモジュール doc「定義の適用」）。
+//! 6. 適用ごとに適用の世代（[`AppliedVersion::generation`]）を 1 進める（`unchanged` では
+//!    進めない）。`ETag` はこの世代から作る（[`crate::apply`] の「版の前提」）。
+//!
+//! ## 購読の世代（P5a、2026-12-09 オーナーのレビュー）
+//!
+//! 判定の task は購読の世代（単調な数、起動のときは 0）を持ち、Hub の購読から来る値・通信の
+//! 状態（[`AlarmInput::Value`]・[`AlarmInput::Connection`]）は送った購読の世代を付ける。
+//!
+//! - **参照するタグの集まりを変える適用を確定するときに、同じ step で切り替える**: 適用の
+//!   Engine の写しの上で未接続（[`HubConnection::Disconnected`]）を当て（前の購読の値で
+//!   始まった待ちは消える。境目のイベントは適用と同じトランザクションで書く）、書けたら
+//!   世代を 1 進め、保存できずに持っていた値・通信の状態の境目を捨てる。watch には
+//!   （世代, 定義）を出す（[`WatchedSpecs`]）。
+//! - **今の世代と違う入力は捨てる**（[`AlarmRuntime::is_stale`]。ログは書かない）。前の
+//!   購読の橋は別の task なので、閉じ終えるまでに `Live` や値を送りうるが、新しい定義には
+//!   届かない。判定は新しい購読の照合済みの初期値（新しい世代の `Live` と今の値）から
+//!   始まる。
+//! - **タグの集まりが同じ適用では世代を変えない**。今の橋が今の値を同じ世代で入れ直す
+//!   （定義の変更で初期値待ちから始め直した condition の判定を始めるため）。保存できずに
+//!   持っている値もそのまま入れ直す。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -136,8 +156,16 @@ use crate::api::{EngineState, EngineStatus, UnavailableConditions};
 use crate::definitions::{self, AppliedRecord, AppliedVersion, Definition, DisplayInfo};
 use crate::store::{self, AppliedWrite, SessionInfo, StoreError, StoredEvent};
 
+/// 判定している定義と購読の世代（モジュール doc「購読の世代」）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchedSpecs {
+    /// 購読の世代。参照するタグの集まりを変える適用を確定するたびに 1 増える。
+    pub subscription: u64,
+    pub specs: BTreeMap<String, ConditionSpec>,
+}
+
 /// 判定している定義の watch（定義の適用を確定するたびに変わる。Hub の購読が見る）。
-pub type SpecsWatch = watch::Receiver<Arc<BTreeMap<String, ConditionSpec>>>;
+pub type SpecsWatch = watch::Receiver<Arc<WatchedSpecs>>;
 
 /// Hub から届いた 1 つのタグの値（§3.2 の `v`・`q`・`t` と catalog の解決）。
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +181,21 @@ pub struct HubValue {
     pub resolved: bool,
 }
 
+impl HubValue {
+    /// Engine の入力に変える。
+    pub fn to_engine_input(&self) -> Input {
+        Input::Value {
+            tag: self.tag.clone(),
+            sample: Sample {
+                resolved: self.resolved,
+                quality: self.quality,
+                value: self.value.clone(),
+                source_timestamp_ms: self.source_timestamp_ms,
+            },
+        }
+    }
+}
+
 /// Hub との通信の状態（Engine 単位の評価不能、§3.2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubConnection {
@@ -166,11 +209,34 @@ pub enum HubConnection {
     HubMismatch,
 }
 
+impl HubConnection {
+    /// Engine の入力に変える。
+    pub fn to_engine_input(self) -> Input {
+        Input::EngineAvailability {
+            unavailable: match self {
+                HubConnection::Live => None,
+                HubConnection::Disconnected => Some(EngineUnavailable::Disconnected),
+                HubConnection::ReceiveLost => Some(EngineUnavailable::ReceiveLost),
+                HubConnection::HubMismatch => Some(EngineUnavailable::HubMismatch),
+            },
+        }
+    }
+}
+
 /// 入力の口が受けるもの。
+///
+/// 値と通信の状態には、送った購読の世代（`subscription`、[`WatchedSpecs::subscription`]）を
+/// 付ける。判定の task は今の世代と違うものを捨てる（モジュール doc「購読の世代」）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlarmInput {
-    Value(HubValue),
-    Connection(HubConnection),
+    Value {
+        subscription: u64,
+        value: HubValue,
+    },
+    Connection {
+        subscription: u64,
+        connection: HubConnection,
+    },
     /// 見ている回の ACK。`user` は押した人の利用者名、`account_id` はそのアカウントの
     /// `users.id`、`account_uid` は `users.account_uid`（どれも [`crate::ack`] がログインの
     /// セッションから入れる。イベントの `actor`・`actor_account_id`・`actor_account_uid`）。
@@ -185,26 +251,36 @@ pub enum AlarmInput {
 }
 
 impl AlarmInput {
+    /// 購読の世代 `subscription` の値。
+    pub fn value(subscription: u64, value: HubValue) -> Self {
+        AlarmInput::Value {
+            subscription,
+            value,
+        }
+    }
+
+    /// 購読の世代 `subscription` の通信の状態。
+    pub fn connection(subscription: u64, connection: HubConnection) -> Self {
+        AlarmInput::Connection {
+            subscription,
+            connection,
+        }
+    }
+
+    /// 値・通信の状態なら送った購読の世代（ACK は `None`）。
+    pub fn subscription(&self) -> Option<u64> {
+        match self {
+            AlarmInput::Value { subscription, .. }
+            | AlarmInput::Connection { subscription, .. } => Some(*subscription),
+            AlarmInput::Ack { .. } => None,
+        }
+    }
+
     /// Engine の入力に変える。
     pub fn to_engine_input(&self) -> Input {
         match self {
-            AlarmInput::Value(value) => Input::Value {
-                tag: value.tag.clone(),
-                sample: Sample {
-                    resolved: value.resolved,
-                    quality: value.quality,
-                    value: value.value.clone(),
-                    source_timestamp_ms: value.source_timestamp_ms,
-                },
-            },
-            AlarmInput::Connection(connection) => Input::EngineAvailability {
-                unavailable: match connection {
-                    HubConnection::Live => None,
-                    HubConnection::Disconnected => Some(EngineUnavailable::Disconnected),
-                    HubConnection::ReceiveLost => Some(EngineUnavailable::ReceiveLost),
-                    HubConnection::HubMismatch => Some(EngineUnavailable::HubMismatch),
-                },
-            },
+            AlarmInput::Value { value, .. } => value.to_engine_input(),
+            AlarmInput::Connection { connection, .. } => connection.to_engine_input(),
             AlarmInput::Ack {
                 condition,
                 occurrence,
@@ -391,8 +467,10 @@ pub struct AlarmRuntime {
     display: BTreeMap<String, DisplayInfo>,
     /// 適用中の版（未適用・試験の [`AlarmRuntime::start`] なら `None`）。
     applied: Option<AppliedVersion>,
-    /// 判定している定義（Hub の購読が見る。モジュール doc「定義の適用」）。
-    specs: watch::Sender<Arc<BTreeMap<String, ConditionSpec>>>,
+    /// 購読の世代（モジュール doc「購読の世代」）。
+    subscription: u64,
+    /// 判定している定義と購読の世代（Hub の購読が見る。モジュール doc「定義の適用」）。
+    specs: watch::Sender<Arc<WatchedSpecs>>,
     /// 確定した状態だけから作った snapshot（モジュール doc「snapshot と変化の配信」）。
     view: watch::Sender<Arc<Snapshot>>,
     /// 確定した変化・status の変化の配信。
@@ -506,7 +584,12 @@ impl AlarmRuntime {
             reconcile: BTreeSet::new(),
             display,
             applied,
-            specs: watch::channel(Arc::new(specs.clone())).0,
+            subscription: 0,
+            specs: watch::channel(Arc::new(WatchedSpecs {
+                subscription: 0,
+                specs: specs.clone(),
+            }))
+            .0,
             view,
             updates,
         };
@@ -526,6 +609,18 @@ impl AlarmRuntime {
     /// 判定している定義の watch（Hub の購読が見る。モジュール doc「定義の適用」）。
     pub fn subscribe_specs(&self) -> SpecsWatch {
         self.specs.subscribe()
+    }
+
+    /// 今の購読の世代（モジュール doc「購読の世代」）。
+    pub fn subscription(&self) -> u64 {
+        self.subscription
+    }
+
+    /// 今の購読の世代と違う世代の値・通信の状態か（判定の task は捨てる）。
+    pub fn is_stale(&self, input: &AlarmInput) -> bool {
+        input
+            .subscription()
+            .is_some_and(|subscription| subscription != self.subscription)
     }
 
     /// 適用中の版。
@@ -574,8 +669,12 @@ impl AlarmRuntime {
         now: Now,
         input: &AlarmInput,
     ) -> Result<Option<AckOutcome>, ProcessError> {
+        // 前の購読の世代の値・通信の状態は捨てる（モジュール doc「購読の世代」）。
+        if self.is_stale(input) {
+            return Ok(None);
+        }
         match input {
-            AlarmInput::Value(value) => {
+            AlarmInput::Value { value, .. } => {
                 // 同じタグの古い値は新しい値で置き換える（新しい値が照合し直す）。
                 let replaces = self.pending_values.remove(&value.tag).is_some();
                 if let Err(err) = self.retry_pending(now).await {
@@ -595,7 +694,7 @@ impl AlarmRuntime {
                 }
                 result
             }
-            AlarmInput::Connection(connection) => {
+            AlarmInput::Connection { connection, .. } => {
                 // 前の接続の値は持たない（つながったら今の値がまとめて届く）。
                 let replaces = !self.pending_values.is_empty();
                 self.pending_values.clear();
@@ -676,7 +775,7 @@ impl AlarmRuntime {
     pub async fn retry_pending(&mut self, now: Now) -> Result<(), ProcessError> {
         while !self.pending_connections.is_empty() {
             let (at, connection) = self.pending_connections.remove(0);
-            let input = AlarmInput::Connection(connection).to_engine_input();
+            let input = connection.to_engine_input();
             match self.process_with(at, &input, Disposition::Reconciles).await {
                 Ok(_) | Err(ProcessError::Step(_)) => {}
                 Err(err) => {
@@ -686,7 +785,7 @@ impl AlarmRuntime {
             }
         }
         while let Some((tag, value)) = self.pending_values.pop_first() {
-            let input = AlarmInput::Value(value.clone()).to_engine_input();
+            let input = value.to_engine_input();
             match self
                 .process_with(now, &input, Disposition::Reconciles)
                 .await
@@ -1009,6 +1108,12 @@ impl AlarmRuntime {
             .cloned()
             .collect();
 
+        let resubscribes = specs
+            .values()
+            .map(|spec| spec.source.tag().to_owned())
+            .collect::<BTreeSet<_>>()
+            != self.referenced_tags();
+
         // Engine の写しの上で終えて置き換える。1 つの適用は Engine の変更 1 つ（連番は
         // `replace_definitions` の 1 つだけ進める）。
         let mut next = self.engine.clone();
@@ -1044,6 +1149,18 @@ impl AlarmRuntime {
                 }
                 next.commit(transition);
             }
+            // 参照するタグの集まりが変わるなら、同じ写しの上で Engine を未接続にする（購読の
+            // 世代を切り替える。モジュール doc「購読の世代」）。境目のイベントは適用と同じ
+            // トランザクションで書く。前の購読の値で始まった待ちはここで消える。
+            if resubscribes {
+                let input = HubConnection::Disconnected.to_engine_input();
+                let mut transition = next
+                    .step(now, &input, &mut ids)
+                    .map_err(ProcessError::from)?;
+                transition.seq = base_seq;
+                events.append(&mut transition.events);
+                next.commit(transition);
+            }
         }
         if let Some(err) = random_error {
             return Err(ProcessError::from(StoreError::Random(err)).into());
@@ -1069,6 +1186,10 @@ impl AlarmRuntime {
             hash: command.hash.clone(),
             applied_at_ms: now.wall_ms,
             applied_by: Some(command.applier.username.clone()),
+            generation: self
+                .applied
+                .as_ref()
+                .map_or(1, |current| current.generation + 1),
         };
         let detail = serde_json::json!({
             "kind": store::DEFINITIONS_APPLIED,
@@ -1084,6 +1205,7 @@ impl AlarmRuntime {
             "changed": changed,
             "removed": removed,
             "displayChanged": display_changed,
+            "resubscribed": resubscribes,
         });
         let stored = store::write_apply(
             &self.pool,
@@ -1097,6 +1219,7 @@ impl AlarmRuntime {
                 actor: &command.applier.username,
                 actor_account_id: command.applier.account_id,
                 actor_account_uid: &command.applier.account_uid,
+                generation: version.generation,
             },
             &states,
             &events,
@@ -1124,6 +1247,19 @@ impl AlarmRuntime {
         let engine = &self.engine;
         self.while_unavailable
             .retain(|id| engine.condition(id).is_some() && !restarted.contains(id));
+        if resubscribes {
+            // 購読の世代を切り替える。前の世代の値・通信の状態の境目（保存できずに持っていた
+            // 物も）は新しい定義に渡さず、新しい購読の照合済みの初期値から始め直す。
+            self.subscription += 1;
+            self.pending_values.clear();
+            self.pending_connections.clear();
+            // 未接続にしたので印は process の切断と同じ規則で絞る（モジュール doc「印」）。
+            self.while_unavailable.retain(|id| {
+                engine
+                    .condition(id)
+                    .is_some_and(|c| c.state.unavailable.is_some() || c.state.timer.is_some())
+            });
+        }
         let referenced = self.referenced_tags();
         self.reconcile.retain(|tag| referenced.contains(tag));
         if self.engine.unavailable().is_none() {
@@ -1134,7 +1270,10 @@ impl AlarmRuntime {
                 }
             }
         }
-        self.specs.send_replace(Arc::new(specs));
+        self.specs.send_replace(Arc::new(WatchedSpecs {
+            subscription: self.subscription,
+            specs,
+        }));
         let outcome = ApplyOutcome {
             version,
             unchanged: false,
@@ -1224,6 +1363,7 @@ pub enum RequestError {
 #[derive(Debug, Clone)]
 pub struct InputSender {
     tx: mpsc::Sender<Envelope>,
+    specs: SpecsWatch,
 }
 
 impl std::fmt::Debug for Envelope {
@@ -1243,6 +1383,12 @@ impl std::fmt::Debug for Envelope {
 }
 
 impl InputSender {
+    /// 判定の task が今判定している購読の世代（モジュール doc「購読の世代」。値・通信の
+    /// 状態はこの世代を付けて送る）。
+    pub fn subscription(&self) -> u64 {
+        self.specs.borrow().subscription
+    }
+
     /// 渡すだけ（処理の終わりを待たない）。task が止まっていれば `Err`。
     pub async fn send(&self, input: AlarmInput) -> Result<(), RequestError> {
         self.tx
@@ -1296,6 +1442,7 @@ pub fn spawn(
     mut stop: oneshot::Receiver<()>,
 ) -> (InputSender, JoinHandle<AlarmRuntime>) {
     let (tx, mut rx) = mpsc::channel::<Envelope>(INPUT_CAPACITY);
+    let specs = runtime.subscribe_specs();
     let task = tokio::spawn(async move {
         let mut retry_at: Option<Instant> = None;
         loop {
@@ -1323,8 +1470,12 @@ pub fn spawn(
                     let Some(envelope) = envelope else { break };
                     match envelope {
                         Envelope::Input { input, reply } => {
+                            // 前の購読の世代の値・通信の状態は捨てる（何も試さないので、
+                            // 試し直しの間も変えない）。
+                            let stale = runtime.is_stale(&input);
                             let result = runtime.apply(clock.now(), &input).await;
                             match &result {
+                                Ok(_) if stale => {}
                                 Ok(_) => retry_at = None,
                                 // 断った ACK（呼んだ人に結果で返す。判定の失敗ではない）。
                                 Err(ProcessError::HubMismatch | ProcessError::NotApplied) => {}
@@ -1368,5 +1519,5 @@ pub fn spawn(
         }
         runtime
     });
-    (InputSender { tx }, task)
+    (InputSender { tx, specs }, task)
 }

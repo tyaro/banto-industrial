@@ -66,13 +66,16 @@ async fn write_definitions(dir: &Path) {
 }
 
 fn bit_value(tag: &str, active: bool) -> AlarmInput {
-    AlarmInput::Value(HubValue {
-        tag: tag.into(),
-        value: Some(TagValue::Bool(active)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: tag.into(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
 }
 
 /// 1 本の HTTP/1.1 の要求。`(状態の番号, 本文)` を返す（tests/auth.rs と同じ手書き）。
@@ -288,7 +291,7 @@ async fn acking_server(dir: &Path) -> (RunningServer, String, String) {
     let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     input.request(bit_value("T1", true)).await.unwrap();
@@ -608,7 +611,7 @@ async fn a_recreated_account_with_the_same_name_leaves_a_different_account_id_on
     let admin = login(addr, ADMIN.username, ADMIN.password).await;
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     input.request(bit_value("T2", false)).await.unwrap();
@@ -665,7 +668,7 @@ async fn an_ack_while_another_hub_is_detected_is_refused_but_one_while_disconnec
 
     // 別の Hub を検出している間は断り、何も書かない。
     input
-        .request(AlarmInput::Connection(HubConnection::HubMismatch))
+        .request(AlarmInput::connection(0, HubConnection::HubMismatch))
         .await
         .unwrap();
     let during = snapshot(addr, &op).await;
@@ -682,7 +685,7 @@ async fn an_ack_while_another_hub_is_detected_is_refused_but_one_while_disconnec
     // 同じ Hub の切断の間は、既に発報した同じ回の確認として受ける。確認済み（`acked`）と
     // 評価できない（Engine の `unavailable`）は別の欄。
     input
-        .request(AlarmInput::Connection(HubConnection::Disconnected))
+        .request(AlarmInput::connection(0, HubConnection::Disconnected))
         .await
         .unwrap();
     assert_eq!(

@@ -104,7 +104,7 @@ pub const CLOSE_GOING_AWAY: u16 = 1001;
 pub struct AppliedDefinitions {
     pub project_id: String,
     pub revision: u64,
-    /// 定義の列の hash（`GET /api/v1/definitions/{hubId}` の `ETag` の中身）。
+    /// 定義の列の hash（`GET /api/v1/definitions/{hubId}` の本文の `hash`）。
     pub hash: String,
     pub applied_at_ms: i64,
     /// 適用した人の利用者名。

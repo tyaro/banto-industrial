@@ -62,13 +62,16 @@ async fn write_definitions(dir: &Path) {
 }
 
 fn bit_value(tag: &str, active: bool) -> AlarmInput {
-    AlarmInput::Value(HubValue {
-        tag: tag.into(),
-        value: Some(TagValue::Bool(active)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: tag.into(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
 }
 
 /// 1 本の HTTP/1.1 の要求。`(状態の番号, 本文)` を返す（tests/ack.rs と同じ手書き）。
@@ -261,7 +264,7 @@ async fn server_with_events(dir: &Path) -> (RunningServer, String, String, Strin
     let key = read_key(addr, &admin).await;
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     for (tag, active) in [
@@ -475,7 +478,7 @@ async fn the_catch_up_is_oldest_first_and_its_cursor_survives_a_restart() {
     let addr = server.local_addr();
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     input.request(bit_value("T1", false)).await.unwrap();
@@ -945,7 +948,7 @@ async fn the_history_filters_auto_acked_events_by_kind() {
     let key = read_key(addr, &admin).await;
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     // alarm-3: 発報 → 未確認のまま復帰（自動の確認）。alarm-1: 発報 → 手で ACK。
@@ -1030,7 +1033,7 @@ async fn a_restore_rewinds_user_ids_but_the_ack_account_uid_keeps_operators_apar
     server
         .input()
         .unwrap()
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     let admin = login(addr, ADMIN.username, ADMIN.password).await;
@@ -1115,7 +1118,7 @@ async fn a_restore_renews_the_history_id_so_the_catch_up_resets_instead_of_skipp
     server
         .input()
         .unwrap()
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     // 戻した DB は通番 80 の時点から振り直す。

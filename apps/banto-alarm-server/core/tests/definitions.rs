@@ -4,13 +4,16 @@
 //! 検査の誤りの列・別の Project の 409・API キーと権限の無い利用者の 403・再起動の後も同じ
 //! 定義で判定が続く・定義の変更で発報中の回が終わる（未確認なら `ended`）・文言と優先度だけの
 //! 変更では回が終わらない・保存に失敗したら Engine も版も変わらない・タグを足したら購読を
-//! 作り直して判定する。どれも一時のフォルダとポート 0。待ちはどれも上限つき。
+//! 作り直して判定する・作り直す間に前の購読が送る値と通信の状態は購読の世代で断る・見張りが
+//! 動く前に処理した適用でも購読を作る・`ETag` は適用の世代から作る。どれも一時のフォルダと
+//! ポート 0。待ちはどれも上限つき。
 
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,14 +21,18 @@ use banto_alarm::{Quality, TagValue};
 use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+use banto_alarm_server_core::hub;
 use banto_alarm_server_core::hub::{
     HubFeed, HubFeedState, HubIdProbe, HubLink, HubLinkError, HubLinkFactory, TagReading,
 };
-use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
+use banto_alarm_server_core::runtime::{
+    self, AlarmInput, AlarmRuntime, Applier, ApplyCommand, Clock, HubConnection, HubValue,
+    Precondition,
+};
 use banto_alarm_server_core::{start, start_with_hub_links, store, Config, RunningServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 const ADMIN: NewAdmin<'static> = NewAdmin {
     username: "owner",
@@ -227,14 +234,17 @@ fn condition<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
         .find(|c| c["id"] == id)
 }
 
-fn bit_value(tag: &str, value: bool) -> AlarmInput {
-    AlarmInput::Value(HubValue {
-        tag: tag.into(),
-        value: Some(TagValue::Bool(value)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+fn bit_value(subscription: u64, tag: &str, value: bool) -> AlarmInput {
+    AlarmInput::value(
+        subscription,
+        HubValue {
+            tag: tag.into(),
+            value: Some(TagValue::Bool(value)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
 }
 
 /// 種類・警報・`detail`・人のイベントの列。
@@ -296,11 +306,17 @@ async fn the_first_apply_needs_if_none_match_and_later_ones_the_current_etag() {
     assert_eq!(reply.body["applied"]["revision"], 1);
     assert_eq!(reply.body["applied"]["applied_by"], "eng");
     let etag = reply.etag().expect("ETag");
-    assert_eq!(etag, format!("\"{}\"", first["hash"].as_str().unwrap()));
+    // ETag は適用の世代と hash の先頭。
+    assert_eq!(reply.body["applied"]["apply_generation"], 1);
+    assert_eq!(
+        etag,
+        format!("\"1-{}\"", &first["hash"].as_str().unwrap()[..16])
+    );
 
     let reply = call(addr, "GET", PATH, &eng, &[], None).await;
     assert_eq!(reply.code, 200, "{}", reply.body);
     assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
+    assert_eq!(reply.body["apply_generation"], 1);
     assert_eq!(reply.body["project_id"], "project-a");
     assert_eq!(reply.body["definitions"], list);
 
@@ -342,16 +358,60 @@ async fn the_first_apply_needs_if_none_match_and_later_ones_the_current_etag() {
     );
     assert_eq!(snap["applied"]["revision"], 2);
     assert_eq!(snap["applied"]["alarms"], 2);
-    assert_eq!(snap["engine"]["state"], "reconciling", "{snap}");
+    // タグの集まりが変わったので購読の世代を切り替え、Engine は未接続（Hub の購読は無い）。
+    assert_eq!(snap["engine"]["state"], "unavailable", "{snap}");
+    assert_eq!(snap["engine"]["reason"], "disconnected", "{snap}");
+    let second_etag = reply.etag().unwrap();
+    assert_eq!(reply.body["applied"]["apply_generation"], 2);
+    assert!(
+        events(dir.path())
+            .await
+            .iter()
+            .any(|(kind, _, detail, _)| kind == "definitionsApplied"
+                && detail["resubscribed"] == true),
+        "タグの集まりを変えた適用は購読を切り替えた印を持つ"
+    );
+
+    // 同じ定義で revision だけ進めても ETag は変わり、前の ETag では適用できない
+    // （PR #1490 のオーナーのレビュー: hash だけの ETag では版だけの同時更新を検知できない）。
+    let second_list = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
+    let third = body("project-a", 3, &second_list);
+    assert_eq!(third["hash"], second["hash"]);
+    let reply = put(addr, &eng, if_match(&second_etag), &third).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["unchanged"], false);
+    assert_eq!(reply.body["applied"]["apply_generation"], 3);
+    let third_etag = reply.etag().unwrap();
+    assert_ne!(third_etag, second_etag);
+    let stale = body("project-a", 4, &second_list);
+    let reply = put(addr, &eng, if_match(&second_etag), &stale).await;
+    assert_eq!(reply.code, 412, "版だけ進めた後の古い ETag: {}", reply.body);
+    assert_eq!(reply.body["current_etag"], third_etag.as_str());
+
+    // 前の版の内容に戻しても、ETag は前のどれとも違い、最初の ETag は通らない。
+    let back = body("project-a", 4, &list);
+    assert_eq!(back["hash"], first["hash"]);
+    let reply = put(addr, &eng, if_match(&third_etag), &back).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let back_etag = reply.etag().unwrap();
+    for earlier in [&etag, &second_etag, &third_etag] {
+        assert_ne!(&back_etag, earlier);
+    }
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 5, &list)).await;
+    assert_eq!(
+        reply.code, 412,
+        "内容が同じでも最初の ETag は通らない: {}",
+        reply.body
+    );
     server.shutdown().await.unwrap();
 
-    // 適用のイベントは受理した 2 回だけ（同じ版・断った適用は書かない）。押した人つき。
+    // 適用のイベントは受理した 4 回だけ（同じ版・断った適用は書かない）。押した人つき。
     let applied: Vec<_> = events(dir.path())
         .await
         .into_iter()
         .filter(|(kind, ..)| kind == "definitionsApplied")
         .collect();
-    assert_eq!(applied.len(), 2, "{applied:?}");
+    assert_eq!(applied.len(), 4, "{applied:?}");
     assert_eq!(applied[0].3.as_deref(), Some("eng"));
     assert_eq!(applied[1].2["previous"]["revision"], 1);
     assert_eq!(applied[1].2["added"], json!(["alarm-2"]));
@@ -487,11 +547,20 @@ async fn two_active(server: &RunningServer, eng: &str) -> (Value, String) {
     assert_eq!(reply.code, 200, "{}", reply.body);
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(
+            input.subscription(),
+            HubConnection::Live,
+        ))
         .await
         .unwrap();
-    input.request(bit_value("T1", true)).await.unwrap();
-    input.request(bit_value("T2", true)).await.unwrap();
+    input
+        .request(bit_value(input.subscription(), "T1", true))
+        .await
+        .unwrap();
+    input
+        .request(bit_value(input.subscription(), "T2", true))
+        .await
+        .unwrap();
     (two, reply.etag().unwrap())
 }
 
@@ -625,10 +694,16 @@ async fn the_applied_definitions_are_judged_again_after_a_restart() {
     // 同じ定義で判定が続く（復帰で返る）。
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(
+            input.subscription(),
+            HubConnection::Live,
+        ))
         .await
         .unwrap();
-    input.request(bit_value("T1", false)).await.unwrap();
+    input
+        .request(bit_value(input.subscription(), "T1", false))
+        .await
+        .unwrap();
     let snap = snapshot(addr, &eng).await;
     assert_eq!(
         condition(&snap, "alarm-1").unwrap()["display"],
@@ -703,11 +778,16 @@ fn reading(tag: &str, v: f64) -> TagReading {
 }
 
 fn up(readings: Vec<TagReading>) -> HubFeedState {
+    up_in(1, readings)
+}
+
+/// tagclient の世代 `generation` の様子。
+fn up_in(generation: u64, readings: Vec<TagReading>) -> HubFeedState {
     HubFeedState {
         connection: "live".into(),
         last_error: None,
         feed: HubFeed::Up {
-            generation: 1,
+            generation,
             readings,
         },
     }
@@ -897,4 +977,215 @@ async fn rebuilding_the_subscription_first_makes_the_engine_disconnected_and_dro
     };
     assert_eq!(*built.lock().unwrap(), [tags(&["T1"]), tags(&["T1", "T2"])]);
     server.shutdown().await.unwrap();
+}
+
+/// 1 回目は答え、2 回目からは `gate` を開けるまで返さない照合の口（前の購読の橋を照合の中で
+/// 止めて、見張りが前の購読を閉じ終えるのを待たせる）。
+struct GatedAfterFirst {
+    calls: AtomicUsize,
+    gate: watch::Receiver<bool>,
+}
+
+impl HubIdProbe for GatedAfterFirst {
+    fn hub_id(&self) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let mut gate = self.gate.clone();
+        Box::pin(async move {
+            if !first {
+                gate.wait_for(|open| *open)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Some("hub-a".to_owned()))
+        })
+    }
+}
+
+/// `check` が真になるまで待つ（上限つき）。
+async fn wait_until(what: &str, check: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !check() {
+        assert!(tokio::time::Instant::now() < deadline, "{what} にならない");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// PR #1490 のオーナーのレビュー: タグの集まりを変える適用は、確定する step で購読の世代を
+/// 切り替える。前の購読の橋が閉じ終えるまでに送る `Live` と値は断り、新しい定義（既にある
+/// タグに足した警報）は新しい購読の照合済みの初期値から判定する。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_subscription_cannot_feed_the_new_definitions_while_it_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    run_create_admin(dir.path(), ADMIN).await.unwrap();
+    definitions::seed(
+        dir.path(),
+        "hub-a",
+        "project-a",
+        1,
+        &json!([bit("alarm-1", "T1")]),
+    )
+    .await
+    .unwrap();
+    // T1 は 0、T2 は 1（足す alarm-2 が発報する値）。
+    let readings = || vec![reading("T1", 0.0), reading("T2", 1.0)];
+    let (feed, rx) = watch::channel(up(readings()));
+    // 前の購読の 2 回目の照合は `old_gate`、新しい購読の照合は `new_gate` を開けるまで返さない。
+    let (old_gate, old_gate_rx) = watch::channel(false);
+    let (new_gate, new_gate_rx) = watch::channel(false);
+    let built: Arc<Mutex<Vec<BTreeSet<String>>>> = Arc::default();
+    let factory: HubLinkFactory = {
+        let built = built.clone();
+        Arc::new(move |tags: &BTreeSet<String>| {
+            let mut built = built.lock().unwrap();
+            built.push(tags.clone());
+            let probe: Arc<dyn HubIdProbe> = if built.len() == 1 {
+                Arc::new(GatedAfterFirst {
+                    calls: AtomicUsize::new(0),
+                    gate: old_gate_rx.clone(),
+                })
+            } else {
+                Arc::new(GatedProbe(new_gate_rx.clone()))
+            };
+            Ok::<_, HubLinkError>(HubLink::new(rx.clone(), probe))
+        })
+    };
+    let server = start_with_hub_links(config(dir.path()), factory)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (_admin, eng) = users(&server).await;
+    eventually(addr, &eng, |s| {
+        s["engine"]["state"] == "running" && display_of(s, "alarm-1").as_deref() == Some("normal")
+    })
+    .await;
+    let etag = call(addr, "GET", PATH, &eng, &[], None)
+        .await
+        .etag()
+        .unwrap();
+
+    // 前の購読を照合の中で止める（次の世代を見せる。橋は未接続を入れて照合を待つ）。橋は
+    // 照合の応答まで止めの知らせを見ないので、見張りは前の購読を閉じ終えられない。
+    feed.send_replace(up_in(2, readings()));
+    eventually(addr, &eng, |s| s["engine"]["state"] == "unavailable").await;
+
+    // T2 に警報を足す（タグの集まりが変わる）。
+    let list = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(built.lock().unwrap().len(), 1, "前の購読はまだ閉じていない");
+
+    // 前の購読の照合を返す: 前の橋は Live と今の値（T2 は 1）を前の世代で送ってから止まる。
+    old_gate.send_replace(true);
+    wait_until("新しい購読を作る", || {
+        built.lock().unwrap().len() == 2
+    })
+    .await;
+    // 前の橋が送った物を判定の task が処理し終えるまで待つ（同じ口の後ろに並べて待つ）。
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::connection(u64::MAX, HubConnection::Live))
+        .await
+        .unwrap();
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(snap["engine"]["state"], "unavailable", "{snap}");
+    assert_eq!(snap["engine"]["reason"], "disconnected", "{snap}");
+    assert_eq!(display_of(&snap, "alarm-2").as_deref(), Some("normal"));
+    assert!(
+        !events(dir.path())
+            .await
+            .iter()
+            .any(|(kind, _, _, _)| kind == "occurred"),
+        "前の購読の値で新しい定義を発報しない"
+    );
+
+    // 新しい購読の照合が済んだら、その初期値から判定する（alarm-2 が発報）。
+    new_gate.send_replace(true);
+    eventually(addr, &eng, |s| {
+        s["engine"]["state"] == "running"
+            && display_of(s, "alarm-2").as_deref() == Some("active_unacked")
+    })
+    .await;
+    assert!(events(dir.path())
+        .await
+        .iter()
+        .any(|(kind, alarm, _, _)| kind == "occurred" && alarm.as_deref() == Some("alarm-2")));
+    server.shutdown().await.unwrap();
+}
+
+/// PR #1490 の Codex の指摘: 見張りが最初に動く前に、タグの集まりを変える適用が処理されても、
+/// 見張りは購読の世代の違いを見て購読を作る（起動のときに未適用なら最初の購読は無い）。
+#[tokio::test(flavor = "multi_thread")]
+async fn an_apply_handled_before_the_supervisor_starts_still_builds_the_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = store::open(dir.path()).await.unwrap();
+    let session = store::begin_session(&pool).await.unwrap();
+    let clock = Clock::new();
+    let rt = AlarmRuntime::start_applied(pool.clone(), "hub-a", &session, None, clock.now())
+        .await
+        .unwrap();
+    // 起動のときに読んだ購読の世代（未適用なので購読は作らない）。
+    let specs = rt.subscribe_specs();
+    let first_subscription = specs.borrow().subscription;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (input, task) = runtime::spawn(rt, clock, stopped);
+
+    // 見張りより先に適用を処理する。
+    let list = vec![bit("alarm-1", "T1")];
+    let outcome = input
+        .apply_definitions(ApplyCommand {
+            project_id: "project-a".into(),
+            revision: 1,
+            hash: definitions::definitions_hash(&list).unwrap(),
+            body: definitions::canonical_json(&Value::Array(list.clone())).unwrap(),
+            definitions: definitions::parse_definitions(&list).unwrap(),
+            precondition: Precondition::NoneApplied,
+            applier: Applier {
+                username: "eng".into(),
+                account_id: 1,
+                account_uid: "account-1".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.added, ["alarm-1"]);
+    assert_ne!(input.subscription(), first_subscription);
+
+    let (_feed, rx) = watch::channel(up(vec![reading("T1", 1.0)]));
+    let built: Arc<Mutex<Vec<BTreeSet<String>>>> = Arc::default();
+    let factory: HubLinkFactory = {
+        let built = built.clone();
+        Arc::new(move |tags: &BTreeSet<String>| {
+            built.lock().unwrap().push(tags.clone());
+            Ok::<_, HubLinkError>(HubLink::new(rx.clone(), Arc::new(Probe)))
+        })
+    };
+    let supervisor = hub::spawn_supervisor(
+        factory,
+        None,
+        first_subscription,
+        "hub-a".into(),
+        specs,
+        input.clone(),
+        Arc::new(watch::channel(None).0),
+    );
+    wait_until("購読を作る", || built.lock().unwrap().len() == 1).await;
+    assert_eq!(*built.lock().unwrap(), [BTreeSet::from(["T1".to_owned()])]);
+    // 作った購読の照合済みの値で判定する（alarm-1 が発報）。
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let occurred: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = 'occurred'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if occurred == 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "発報しない");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    supervisor.shutdown().await;
+    let _ = stop.send(());
+    task.await.unwrap();
+    pool.close().await;
 }

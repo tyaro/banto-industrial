@@ -58,13 +58,16 @@ async fn write_definitions(dir: &Path) {
 }
 
 fn bit_value(active: bool) -> AlarmInput {
-    AlarmInput::Value(HubValue {
-        tag: "T1".into(),
-        value: Some(TagValue::Bool(active)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: "T1".into(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
 }
 
 /// 1 本の HTTP/1.1 の要求。`(状態の番号, 本文)` を返す（tests/auth.rs と同じ手書き）。
@@ -343,7 +346,7 @@ async fn the_stream_continues_from_the_snapshot_one_by_one_and_a_restart_raises_
 
     // 先に 1 つ確定させておく（snapshot の連番が 0 でない所から始める）。
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     let mut client = connect(addr, &[("Authorization", format!("Bearer {key}"))])
@@ -437,13 +440,16 @@ fn at(mono_ms: u64) -> Now {
 }
 
 fn value(active: bool) -> Input {
-    AlarmInput::Value(HubValue {
-        tag: TAG.to_owned(),
-        value: Some(TagValue::Bool(active)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
     .to_engine_input()
 }
 

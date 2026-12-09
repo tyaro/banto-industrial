@@ -143,13 +143,16 @@ async fn write_definitions(dir: &std::path::Path, on_delay_ms: u64) {
 }
 
 fn bit_value(active: bool) -> AlarmInput {
-    AlarmInput::Value(HubValue {
-        tag: "T1".into(),
-        value: Some(TagValue::Bool(active)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: "T1".into(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
 }
 
 /// status の詳細の `engine`（HTTP の詳細は `alarm.read` が要るので、プロセス内の同じ値を
@@ -192,7 +195,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
     assert_eq!(engine["reason"], "disconnected", "{engine}");
     let input = server.input().expect("定義があれば入力の口がある");
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     // Live を保存しただけでは照合し終えていない（PR #1484 のレビュー）。
@@ -212,7 +215,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
         "{engine}"
     );
     input
-        .request(AlarmInput::Connection(HubConnection::Disconnected))
+        .request(AlarmInput::connection(0, HubConnection::Disconnected))
         .await
         .unwrap();
     let engine = status_engine(&server);
@@ -265,7 +268,7 @@ async fn the_task_fires_the_on_delay_timer_by_itself() {
     let server = start(cfg).await.unwrap();
     let input = server.input().unwrap();
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     input.request(bit_value(true)).await.unwrap();

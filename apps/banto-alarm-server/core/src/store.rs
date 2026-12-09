@@ -138,6 +138,8 @@ pub struct AppliedWrite<'a> {
     pub actor: &'a str,
     pub actor_account_id: i64,
     pub actor_account_uid: &'a str,
+    /// 適用の世代（前の世代 + 1。最初の適用は 1）。
+    pub generation: u64,
 }
 
 /// 定義の適用を 1 つのトランザクションで書く（P5a）: 適用済みの写し（`applied_definitions`
@@ -174,17 +176,21 @@ pub async fn write_apply(
     let states_json = states_json(states)?;
     let revision = i64::try_from(applied.revision)
         .map_err(|_| StoreError::Sql(sqlx::Error::Protocol("revision が大きすぎます".into())))?;
+    let generation = i64::try_from(applied.generation)
+        .map_err(|_| StoreError::Sql(sqlx::Error::Protocol("適用の世代が大きすぎます".into())))?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO applied_definitions (hub_id, project_id, revision, definition_hash, body, \
-         applied_by, applied_by_account_id, applied_by_account_uid, applied_at_ms) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         applied_by, applied_by_account_id, applied_by_account_uid, applied_at_ms, \
+         apply_generation) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (hub_id) DO UPDATE SET project_id = excluded.project_id, \
          revision = excluded.revision, definition_hash = excluded.definition_hash, \
          body = excluded.body, applied_by = excluded.applied_by, \
          applied_by_account_id = excluded.applied_by_account_id, \
          applied_by_account_uid = excluded.applied_by_account_uid, \
-         applied_at_ms = excluded.applied_at_ms",
+         applied_at_ms = excluded.applied_at_ms, \
+         apply_generation = excluded.apply_generation",
     )
     .bind(hub_id)
     .bind(applied.project_id)
@@ -195,6 +201,7 @@ pub async fn write_apply(
     .bind(applied.actor_account_id)
     .bind(applied.actor_account_uid)
     .bind(applied.applied_at_ms)
+    .bind(generation)
     .execute(&mut *tx)
     .await?;
     write_states_and_events(

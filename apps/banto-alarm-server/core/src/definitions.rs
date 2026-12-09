@@ -556,18 +556,23 @@ pub struct AppliedVersion {
     pub applied_at_ms: i64,
     /// 適用した人の利用者名（[`seed`] で書いた行は `None`）。
     pub applied_by: Option<String>,
+    /// 適用の世代: 写しが変わるたびに 1 増える数（`unchanged` では変えない。最初の適用は 1）。
+    /// 競合を見つける `ETag` はこの数から作る（[`AppliedVersion::etag`]）。
+    pub generation: u64,
 }
 
 impl AppliedVersion {
-    /// `ETag`（hash を引用符で囲んだ強い entity tag）。
+    /// `ETag`（強い entity tag）: `"<適用の世代>-<hash の先頭 16 桁>"`。
+    ///
+    /// 競合の検出は適用の世代で行う（2026-12-09、PR #1490 のオーナーのレビュー）。hash だけ
+    /// では、同じ定義で revision だけ進めた適用の後にも前の `ETag` が通り、前の版の内容に
+    /// 戻すと前の `ETag` がまた通る。世代は適用ごとに必ず増えるので、適用のたびに `ETag` は
+    /// 前のどれとも違う。hash の先頭は読む人が中身の目印にするためだけに添える（内容の照合は
+    /// 本文の `hash`）。
     pub fn etag(&self) -> String {
-        etag_of(&self.hash)
+        let prefix: String = self.hash.chars().take(16).collect();
+        format!("\"{}-{prefix}\"", self.generation)
     }
-}
-
-/// hash から `ETag` を作る。
-pub fn etag_of(hash: &str) -> String {
-    format!("\"{hash}\"")
 }
 
 /// 適用済みの写し（`applied_definitions` の 1 行）。
@@ -618,20 +623,25 @@ pub enum DefinitionsError {
     Invalid(String),
 }
 
+/// `applied_definitions` の 1 行（project_id・revision・hash・body・applied_by・applied_at_ms・
+/// apply_generation）。
+type AppliedRow = (String, i64, String, String, Option<String>, i64, i64);
+
 /// `hub_id` の適用済みの写しを読む（無ければ `None`＝未適用）。
 pub async fn load_applied(
     pool: &SqlitePool,
     hub_id: &str,
 ) -> Result<Option<AppliedRecord>, DefinitionsError> {
-    let row: Option<(String, i64, String, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT project_id, revision, definition_hash, body, applied_by, applied_at_ms \
-         FROM applied_definitions WHERE hub_id = ?",
+    let row: Option<AppliedRow> = sqlx::query_as(
+        "SELECT project_id, revision, definition_hash, body, applied_by, applied_at_ms, \
+         apply_generation FROM applied_definitions WHERE hub_id = ?",
     )
     .bind(hub_id)
     .fetch_optional(pool)
     .await
     .map_err(StoreError::from)?;
-    let Some((project_id, revision, hash, body, applied_by, applied_at_ms)) = row else {
+    let Some((project_id, revision, hash, body, applied_by, applied_at_ms, generation)) = row
+    else {
         return Ok(None);
     };
     let corrupt = |message: String| DefinitionsError::Corrupt {
@@ -649,6 +659,7 @@ pub async fn load_applied(
             hash,
             applied_at_ms,
             applied_by,
+            generation: u64::try_from(generation).map_err(|err| corrupt(err.to_string()))?,
         },
         document,
         definitions,
@@ -674,23 +685,28 @@ pub async fn seed(
         .map_err(|problems| DefinitionsError::Invalid(format!("{problems:?}")))?;
     let canonical =
         canonical_json(definitions).map_err(|err| DefinitionsError::Invalid(err.to_string()))?;
-    let version = AppliedVersion {
+    let mut version = AppliedVersion {
         project_id: project_id.to_owned(),
         revision,
         hash: hash_of(&canonical),
         applied_at_ms: store::now_ms(),
         applied_by: None,
+        generation: 1,
     };
     std::fs::create_dir_all(data_dir).map_err(|err| DefinitionsError::Invalid(err.to_string()))?;
     let pool = store::open(data_dir).await?;
-    let written = sqlx::query(
+    // 書き直すたびに適用の世代を進める（前の `ETag` を使い回さない）。
+    let written: Result<i64, StoreError> = sqlx::query_scalar(
         "INSERT INTO applied_definitions \
-         (hub_id, project_id, revision, definition_hash, body, applied_by, applied_at_ms) \
-         VALUES (?, ?, ?, ?, ?, NULL, ?) \
+         (hub_id, project_id, revision, definition_hash, body, applied_by, applied_at_ms, \
+         apply_generation) \
+         VALUES (?, ?, ?, ?, ?, NULL, ?, 1) \
          ON CONFLICT (hub_id) DO UPDATE SET project_id = excluded.project_id, \
          revision = excluded.revision, definition_hash = excluded.definition_hash, \
          body = excluded.body, applied_by = NULL, applied_by_account_id = NULL, \
-         applied_by_account_uid = NULL, applied_at_ms = excluded.applied_at_ms",
+         applied_by_account_uid = NULL, applied_at_ms = excluded.applied_at_ms, \
+         apply_generation = applied_definitions.apply_generation + 1 \
+         RETURNING apply_generation",
     )
     .bind(hub_id)
     .bind(project_id)
@@ -698,11 +714,12 @@ pub async fn seed(
     .bind(&version.hash)
     .bind(&canonical)
     .bind(version.applied_at_ms)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await
     .map_err(StoreError::from);
     pool.close().await;
-    written?;
+    version.generation =
+        u64::try_from(written?).map_err(|err| DefinitionsError::Invalid(err.to_string()))?;
     Ok(version)
 }
 

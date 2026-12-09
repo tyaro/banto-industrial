@@ -16,21 +16,20 @@
 //! 判定の task は適用を確定するたびに、判定する定義を watch（[`crate::runtime::SpecsWatch`]）
 //! に出す。
 //!
-//! - **参照するタグの集まりが変わったら購読を作り直す**（[`spawn_supervisor`]）。
-//!   `banto-tagclient` には購読するタグを差し替える口が無いので、まず未接続
-//!   （[`HubConnection::Disconnected`]）を判定の task へ入れて処理し終えるまで待ち
-//!   （[`InputSender::request`]。保存できなくても境目は task が持って入れ直す）、前の橋と
-//!   購読を閉じてから、
-//!   新しいタグで購読を始め、新しい橋を動かす。新しい橋は最初から始める（`hub_id` を照合し
-//!   直し、照合できたら Live と今の値を全部入れる）ので、`hub_id` の照合・照合し直し
+//! - **購読の世代が変わったら購読を作り直す**（[`spawn_supervisor`]）。判定の task は参照する
+//!   タグの集まりを変える適用を確定する step で購読の世代を進め、Engine を未接続にし、前の
+//!   世代の値・通信の状態を捨てる（[`crate::runtime`] のモジュール doc「購読の世代」）。
+//!   watch には（世代, 定義）が出る。`banto-tagclient` には購読するタグを差し替える口が
+//!   無いので、見張りは前の橋と購読を閉じてから新しいタグで購読を始め、新しい世代の橋を
+//!   動かす。橋は値・通信の状態に自分の世代を付けて送るので、前の橋が閉じ終えるまでに送る
+//!   `Live` や値は判定の task が捨てる（確定から閉じ終えるまでの間にも前の購読の値で判定
+//!   しない。PR #1490 のオーナーのレビュー）。新しい橋は最初から始める（`hub_id` を照合
+//!   し直し、照合できたら Live と今の値を全部入れる）ので、`hub_id` の照合・照合し直し
 //!   （`reconciling`）の規則は新しいタグにもそのまま効く。作り直しの間は未接続（Engine
-//!   単位の評価不能の始まりと終わりのイベントが 1 組増える）。閉じる前に未接続を当てるので、
-//!   閉じた購読の値で始まった待ちは取り消され、閉じる間や新しい購読の照合の間に満了して
-//!   発報・復帰を保存しない（PR #1490 の Codex の指摘）。古い橋は別の task なので閉じ終える
-//!   までに Live などを送りうるため、閉じた後にもう一度未接続を当てる（既に未接続なら
-//!   イベントは増えない）。
+//!   単位の評価不能の始まりと終わりのイベントが 1 組増える）。見張りが動き出す前に世代が
+//!   進んでいれば（起動の直後の適用）、最初に作り直す。
 //!   参照するタグが無くなったら購読しない。
-//! - **タグが同じなら作り直さず、橋が今の値を全部入れ直す**。定義の変更で初期値待ちから
+//! - **タグが同じなら（世代は変わらない）作り直さず、橋が今の値を同じ世代で全部入れ直す**。定義の変更で初期値待ちから
 //!   始め直した condition（発報極性・遅延・ACK の種類を変えた・足した）は、値が変わらない
 //!   かぎり tagclient が値を配らないので、入れ直さないと判定が始まらないため。値の変え方
 //!   （0/1 の整数を bool にするか）も新しい定義で決め直す。
@@ -89,7 +88,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::HubLinkStatus;
 use crate::config::HubConfig;
-use crate::runtime::{AlarmInput, HubConnection, HubValue, InputSender, RequestError, SpecsWatch};
+use crate::runtime::{AlarmInput, HubConnection, HubValue, InputSender, SpecsWatch};
 
 /// REST の 1 回の上限（catalog・スナップショット・status）。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -448,12 +447,14 @@ impl RunningSupervisor {
     }
 }
 
-/// 判定する定義の watch を見て、参照するタグの集まりが変わったら購読と橋を作り直す
-/// （モジュール doc「定義の適用」）。`first` は起動のときに作った今のタグの購読（タグが
-/// 無ければ `None`）。
+/// 判定する定義の watch を見て、購読の世代が変わったら購読と橋を作り直す（モジュール doc
+/// 「定義の適用」）。`first` は起動のときに作った購読（タグが無ければ `None`）、
+/// `first_subscription` はそのときに読んだ購読の世代。見張りが動き出す前に世代が進んで
+/// いれば（適用が先に処理された）、最初に作り直す（PR #1490 の Codex の指摘）。
 pub fn spawn_supervisor(
     factory: HubLinkFactory,
     first: Option<HubLink>,
+    first_subscription: u64,
     expected_hub_id: String,
     mut specs: SpecsWatch,
     input: InputSender,
@@ -461,64 +462,50 @@ pub fn spawn_supervisor(
 ) -> RunningSupervisor {
     let (stop, mut stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let mut tags = referenced_tags(&specs.borrow_and_update());
         // 橋に渡す受け手（橋は始めに今の定義を読む）。
         let bridge_specs = specs.clone();
-        let start = |link: HubLink| {
+        let start = |link: HubLink, subscription: u64| {
             spawn_bridge(
                 link,
+                subscription,
                 expected_hub_id.clone(),
                 bridge_specs.clone(),
                 input.clone(),
                 status.clone(),
             )
         };
-        let mut bridge = first.map(&start);
+        let mut subscription = first_subscription;
+        let mut bridge = first.map(|link| start(link, subscription));
         loop {
+            let latest = specs.borrow_and_update().clone();
+            if latest.subscription != subscription {
+                // 購読の世代が変わった（判定の task は切り替えた時点で未接続にし、前の世代の
+                // 入力を捨てている）。前の橋と購読を閉じ、新しいタグで購読を始める。新しい
+                // 橋は最初から始める（`hub_id` を照合し直し、照合できたら新しい世代の Live と
+                // 今の値を全部入れる）。閉じ終えるまでに前の橋が送る物は判定の task が捨てる
+                // ので、ここで未接続を当てる必要は無い。
+                subscription = latest.subscription;
+                if let Some(old) = bridge.take() {
+                    old.shutdown().await;
+                }
+                status.send_replace(None);
+                let tags = referenced_tags(&latest.specs);
+                if !tags.is_empty() {
+                    match factory(&tags) {
+                        Ok(link) => bridge = Some(start(link, subscription)),
+                        Err(err) => eprintln!("banto-alarm-server: {err}"),
+                    }
+                }
+                // 閉じる間にまた変わったかもしれないので読み直す。
+                continue;
+            }
             tokio::select! {
                 _ = &mut stopped => break,
                 changed = specs.changed() => {
                     if changed.is_err() {
                         break; // 判定の task が止まった
                     }
-                    let next = referenced_tags(&specs.borrow_and_update());
-                    if next == tags {
-                        continue; // 橋が今の値を入れ直す
-                    }
-                    tags = next;
-                    if let Some(old) = bridge.take() {
-                        // 閉じる前に未接続の境目を当て、処理し終えるまで待つ。閉じる間と新しい
-                        // 購読が照合を終えるまでに、閉じた購読の値で始まった待ちが満了して
-                        // 発報・復帰を保存しないため（PR #1490 の Codex の指摘）。保存できなくても
-                        // 境目は判定の task が持って入れ直し、当たるまで値も満了も当てない。
-                        let mut closed = matches!(
-                            input
-                                .request(AlarmInput::Connection(HubConnection::Disconnected))
-                                .await,
-                            Err(RequestError::Closed)
-                        );
-                        old.shutdown().await;
-                        // 古い橋は別の task なので、未接続を当てた後〜閉じ終えるまでに繋がり直して
-                        // Live などを送ることがある。閉じた後にもう一度当てて、閉じた購読の値で
-                        // 判定が戻ったまま（新しい橋を作れない場合も）残らないようにする。既に
-                        // 未接続なら Engine は何も変えない（イベントも増えない）。
-                        closed |= matches!(
-                            input
-                                .request(AlarmInput::Connection(HubConnection::Disconnected))
-                                .await,
-                            Err(RequestError::Closed)
-                        );
-                        if closed {
-                            break; // 判定の task が止まった
-                        }
-                    }
-                    status.send_replace(None);
-                    if !tags.is_empty() {
-                        match factory(&tags) {
-                            Ok(link) => bridge = Some(start(link)),
-                            Err(err) => eprintln!("banto-alarm-server: {err}"),
-                        }
-                    }
+                    // 世代が同じなら橋が今の値を入れ直す。
                 }
             }
         }
@@ -551,10 +538,12 @@ impl RunningBridge {
 }
 
 /// 橋を動かす（モジュール doc）。`status` に購読の様子を出す。
-/// `specs` は判定の task の定義の watch（モジュール doc「定義の適用」。変わったら今の値を
-/// 全部入れ直す）。
+/// `subscription` はこの購読の世代（値・通信の状態に付ける）。`specs` は判定の task の定義の
+/// watch（モジュール doc「定義の適用」。同じ世代のまま変わったら今の値を全部入れ直し、
+/// 世代が変わったら止まる）。
 pub fn spawn_bridge(
     link: HubLink,
+    subscription: u64,
     expected_hub_id: String,
     mut specs: SpecsWatch,
     input: InputSender,
@@ -562,8 +551,9 @@ pub fn spawn_bridge(
 ) -> RunningBridge {
     let (stop, mut stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let bit_only = bit_only_tags(&specs.borrow_and_update());
+        let bit_only = bit_only_tags(&specs.borrow_and_update().specs);
         let mut bridge = Bridge {
+            subscription,
             expected: expected_hub_id,
             bit_only,
             input,
@@ -592,8 +582,12 @@ pub fn spawn_bridge(
                     if changed.is_err() {
                         break; // 判定の task が止まった
                     }
+                    let latest = specs.borrow_and_update().clone();
+                    if latest.subscription != bridge.subscription {
+                        break; // 前の世代の購読（見張りが閉じる。送っても捨てられる）
+                    }
                     // 定義が変わった: 値の変え方を決め直し、今の値を全部入れ直す。
-                    bridge.bit_only = bit_only_tags(&specs.borrow_and_update());
+                    bridge.bit_only = bit_only_tags(&latest.specs);
                     bridge.sent_values.clear();
                 }
                 () = async {
@@ -611,6 +605,8 @@ pub fn spawn_bridge(
 
 /// 橋の覚え。
 struct Bridge {
+    /// この購読の世代（送る値・通信の状態に付ける）。
+    subscription: u64,
     expected: String,
     bit_only: BTreeSet<String>,
     input: InputSender,
@@ -708,7 +704,7 @@ impl Bridge {
                                 continue;
                             }
                             self.input
-                                .send(AlarmInput::Value(value.clone()))
+                                .send(AlarmInput::value(self.subscription, value.clone()))
                                 .await
                                 .map_err(|_| ())?;
                             self.sent_values.insert(value.tag.clone(), value);
@@ -726,7 +722,7 @@ impl Bridge {
             return Ok(());
         }
         self.input
-            .send(AlarmInput::Connection(connection))
+            .send(AlarmInput::connection(self.subscription, connection))
             .await
             .map_err(|_| ())?;
         self.sent_connection = Some(connection);

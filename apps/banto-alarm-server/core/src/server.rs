@@ -353,9 +353,14 @@ async fn start_inner(
         }
         _ => None,
     };
-    let tags = specs
+    // 最初の購読は、ここで読んだ購読の世代の定義で作る。見張りが動き出すまでに適用が先に
+    // 処理されて世代が進んでいたら、見張りが最初に作り直す（PR #1490 の Codex の指摘）。
+    let (first_subscription, tags) = specs
         .as_ref()
-        .map(|specs| hub::referenced_tags(&specs.borrow()))
+        .map(|specs| {
+            let watched = specs.borrow();
+            (watched.subscription, hub::referenced_tags(&watched.specs))
+        })
         .unwrap_or_default();
     let first_link: Option<HubLink> = match &factory {
         Some(factory) if !tags.is_empty() => match factory(&tags) {
@@ -415,6 +420,7 @@ async fn start_inner(
         (Some(factory), Some(specs), Some(engine), Some(hub_id)) => Some(hub::spawn_supervisor(
             factory,
             first_link,
+            first_subscription,
             hub_id.clone(),
             specs,
             engine.input.clone(),
