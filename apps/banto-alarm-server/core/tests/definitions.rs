@@ -770,6 +770,97 @@ async fn only_a_round_that_is_active_or_unacked_writes_ended_when_definitions_ch
     );
 }
 
+/// 適用の `step` は他の警報の満了した待ちも確定する。終える警報の `ended` の判定は、その
+/// 警報自身のイベントだけで決める（他の警報のイベントは保存するだけ）。
+async fn ended_with_other_alarms_delay_settled(
+    delayed_field: &str,
+    a_active: bool,
+    other_tag_start: bool,
+) -> (Value, Vec<(String, Option<String>)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let mut list = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
+    list[1][delayed_field] = json!(150);
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let etag = reply.etag().unwrap();
+    let input = server.input().unwrap();
+    let sub = input.subscription();
+    input
+        .request(AlarmInput::connection(sub, HubConnection::Live))
+        .await
+        .unwrap();
+    // alarm-1 は発報して ACK 済み。a_active でなければさらに復帰させて正常にする。
+    input.request(bit_value(sub, "T1", true)).await.unwrap();
+    input
+        .request(bit_value(sub, "T2", other_tag_start))
+        .await
+        .unwrap();
+    let snap = snapshot(addr, &eng).await;
+    let c = condition(&snap, "alarm-1").unwrap();
+    input
+        .request(AlarmInput::Ack {
+            condition: "alarm-1".into(),
+            occurrence: c["occurrence"].as_str().unwrap().into(),
+            recurrence: u32::try_from(c["recurrence"].as_u64().unwrap()).unwrap(),
+            user: "op".into(),
+            account_id: None,
+            account_uid: None,
+        })
+        .await
+        .unwrap();
+    if !a_active {
+        input.request(bit_value(sub, "T1", false)).await.unwrap();
+    }
+    if delayed_field == "offDelayMs" {
+        // alarm-2 を復帰の遅延中にする（満了は次の `step` で確定する）。
+        input.request(bit_value(sub, "T2", false)).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    list[0]["source"]["activeWhen"] = json!(false);
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let ended = reply.body["ended"].clone();
+    server.shutdown().await.unwrap();
+    let kinds = events(dir.path())
+        .await
+        .into_iter()
+        .filter(|(kind, ..)| matches!(kind.as_str(), "ended" | "returned" | "occurred"))
+        .map(|(kind, alarm, ..)| (kind, alarm))
+        .collect();
+    (ended, kinds)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_alarms_settled_return_does_not_hide_the_ended_of_an_active_acked_alarm() {
+    let (ended, kinds) = ended_with_other_alarms_delay_settled("offDelayMs", true, true).await;
+    assert_eq!(ended, json!(["alarm-1"]), "{kinds:?}");
+    assert!(
+        kinds.contains(&("returned".to_owned(), Some("alarm-2".to_owned()))),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&("ended".to_owned(), Some("alarm-1".to_owned()))),
+        "{kinds:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_alarms_settled_occurrence_does_not_add_an_ended_to_a_finished_alarm() {
+    let (ended, kinds) = ended_with_other_alarms_delay_settled("onDelayMs", false, true).await;
+    assert_eq!(ended, json!([]), "{kinds:?}");
+    assert!(
+        kinds.contains(&("occurred".to_owned(), Some("alarm-2".to_owned()))),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&("ended".to_owned(), Some("alarm-1".to_owned()))),
+        "{kinds:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_applied_definitions_are_judged_again_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();

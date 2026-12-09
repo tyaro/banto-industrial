@@ -142,8 +142,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use banto_alarm::{
-    AckOutcome, ConditionSpec, DefineError, EndReason, Engine, EngineUnavailable, EventKind, Input,
-    LastState, Now, Quality, Sample, Session, StepError, TagValue,
+    AckOutcome, ConditionSpec, DefineError, EndReason, Engine, EngineUnavailable, Event, EventKind,
+    Input, LastState, Now, Quality, Sample, Session, StepError, TagValue,
 };
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -404,6 +404,32 @@ pub enum ApplyError {
     Define(#[from] DefineError),
     #[error("判定の task が止まっています")]
     Closed,
+}
+
+/// 定義の適用で condition `id` を終える `step` が積んだイベントから、保存する列と、`id` の
+/// `ended` を書いたかを返す。`step` は他の condition の満了した待ちも確定するので、発報中を
+/// 追うのも `ended` を決めるのも `id` 自身のイベントだけ（他は保存するだけ）。回は終える時点で
+/// 発報中か未確認のときだけ書く（復帰して確認も済んだ警報は最後の回の識別子が残っていても
+/// 終わった回なので書かない）。`active` は満了を確定する前の発報中。
+fn judge_ended(id: &str, mut active: bool, events: Vec<Event>) -> (Vec<Event>, bool) {
+    let mut kept = Vec::with_capacity(events.len());
+    let mut wrote = false;
+    for event in events {
+        let own = event.condition.as_deref() == Some(id);
+        match &event.kind {
+            EventKind::Occurred { .. } | EventKind::Reoccurred { .. } if own => active = true,
+            EventKind::Returned { .. } if own => active = false,
+            EventKind::Ended { unacked, .. } if own => {
+                if !(active || *unacked) {
+                    continue;
+                }
+                wrote = true;
+            }
+            _ => {}
+        }
+        kept.push(event);
+    }
+    (kept, wrote)
 }
 
 /// 単調時計の起点と壁時計。
@@ -1141,26 +1167,16 @@ impl AlarmRuntime {
                 };
                 // 終える時点（満了済みの待ちを確定した後）に発報中だったか。確定で積まれる
                 // イベントを順に当てて、今の状態から求める。
-                let mut active = next.condition(id).map(|c| c.state.active).unwrap_or(false);
+                let active = next.condition(id).map(|c| c.state.active).unwrap_or(false);
                 let mut transition = next
                     .step(now, &input, &mut ids)
                     .map_err(ProcessError::from)?;
                 transition.seq = base_seq;
-                for event in std::mem::take(&mut transition.events) {
-                    match &event.kind {
-                        EventKind::Occurred { .. } | EventKind::Reoccurred { .. } => active = true,
-                        EventKind::Returned { .. } => active = false,
-                        EventKind::Ended { unacked, .. } => {
-                            // 回は発報中か未確認のときだけ。復帰して確認も済んだ警報は最後の
-                            // 回の識別子が残っていても、終わった回なので書かない。
-                            if !(active || *unacked) {
-                                continue;
-                            }
-                            ended.push(id.clone());
-                        }
-                        _ => {}
-                    }
-                    events.push(event);
+                let (kept, wrote_ended) =
+                    judge_ended(id, active, std::mem::take(&mut transition.events));
+                events.extend(kept);
+                if wrote_ended {
+                    ended.push(id.clone());
                 }
                 next.commit(transition);
             }
@@ -1535,4 +1551,88 @@ pub fn spawn(
         runtime
     });
     (InputSender { tx, specs }, task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use banto_alarm::{Judgement, Sound};
+
+    fn judgement() -> Judgement {
+        Judgement {
+            limit: None,
+            deadband: None,
+            value: None,
+            source_timestamp_ms: None,
+        }
+    }
+
+    fn event(condition: &str, kind: EventKind) -> Event {
+        Event {
+            at_wall_ms: 0,
+            condition: Some(condition.into()),
+            occurrence: None,
+            recurrence: None,
+            kind,
+        }
+    }
+
+    fn ended(condition: &str, unacked: bool) -> Event {
+        event(
+            condition,
+            EventKind::Ended {
+                reason: EndReason::DefinitionChanged,
+                unacked,
+            },
+        )
+    }
+
+    /// 他の警報の満了した復帰で、終える警報（発報中・ACK 済み）の `ended` が消えない。
+    #[test]
+    fn another_conditions_return_does_not_clear_the_active_state_of_the_ending_one() {
+        let events = vec![
+            event(
+                "b",
+                EventKind::Returned {
+                    judgement: judgement(),
+                },
+            ),
+            ended("a", false),
+        ];
+        let (kept, wrote) = judge_ended("a", true, events);
+        assert!(wrote);
+        assert_eq!(kept.len(), 2, "他の警報のイベントも保存する");
+    }
+
+    /// 他の警報の満了した発報で、終わった警報（復帰済み・ACK 済み）に `ended` が付かない。
+    #[test]
+    fn another_conditions_occurrence_does_not_make_a_finished_one_write_ended() {
+        let events = vec![
+            event(
+                "b",
+                EventKind::Occurred {
+                    sound: Sound::Continuous,
+                    judgement: judgement(),
+                },
+            ),
+            ended("a", false),
+        ];
+        let (kept, wrote) = judge_ended("a", false, events);
+        assert!(!wrote);
+        assert_eq!(kept.len(), 1, "a の ended は捨て、b の発報は保存する");
+        assert_eq!(kept[0].condition.as_deref(), Some("b"));
+    }
+
+    /// 自分の満了した待ちは今までどおり追う（復帰すれば `ended` は書かない・未確認なら書く）。
+    #[test]
+    fn the_ending_ones_own_settled_events_are_followed() {
+        let returned = event(
+            "a",
+            EventKind::Returned {
+                judgement: judgement(),
+            },
+        );
+        assert!(!judge_ended("a", true, vec![returned.clone(), ended("a", false)]).1);
+        assert!(judge_ended("a", true, vec![returned, ended("a", true)]).1);
+    }
 }
