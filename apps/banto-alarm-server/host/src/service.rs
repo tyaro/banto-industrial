@@ -450,8 +450,11 @@ impl ServiceProgram for AlarmProgram {
             return ServiceExit::Specific(EXIT_CODE_CONFIG);
         }
         // サービスは常に既定の置き場を、保護を確かめて読む（引数は `run-service` に固定）。
-        let config = match place::load(&CliArgs::default(), Protection::Required) {
-            Ok(config) => config,
+        // 確かめた置き場は止まるまで握る（`place` のモジュール doc「使い終えるまで握る」）。
+        let (config, _place_guard) = match place::load(&CliArgs::default(), Protection::Required)
+            .and_then(|(config, guard)| guard.confirm_data_dir().map(|()| (config, guard)))
+        {
+            Ok(loaded) => loaded,
             Err(err) => {
                 for line in err.lines() {
                     eprintln!("{LABEL}: {line}");

@@ -20,7 +20,8 @@
 //!   だけが開ける置き場でなければ起動しない（管理者の PowerShell で実行する）。`--data-dir`・
 //!   `--config`（絶対パス）で指した場所にも同じ確かめをかける。開発・試験で普通のフォルダを使う
 //!   ときだけ `--allow-unprotected-place` で確かめを外す（警告を 1 行出す。サービスは外せない）。
-//!   `create-admin`・`restore` も同じ（同じ DB を開くため）。
+//!   `create-admin`・`restore` も同じ（同じ DB を開くため）。確かめたフォルダは DB を使い終える
+//!   まで握り、開く直前に同じ場所かを確かめ直す（`place::PlaceGuard`。名前の差し替えを防ぐ）。
 //! - `create-admin`: 最初の管理者を作る（P4a、`banto_alarm_server_core::first_admin`。Hub・
 //!   ChronoGazer と同じ形）。標準入力が端末なら**入力を表示せず 2 回**尋ねる（P7a。一致して空で
 //!   なければ使う）。パイプ・ファイルからは 1 行目（UTF-8、先頭の BOM と末尾の改行 1 つは
@@ -48,7 +49,7 @@ use std::path::PathBuf;
 
 use banto_alarm_server_core::config::CliArgs;
 use banto_alarm_server_core::first_admin::{self, NewAdmin};
-use banto_alarm_server_core::place::{self, Protection, ALLOW_UNPROTECTED_ARG};
+use banto_alarm_server_core::place::{self, PlaceGuard, Protection, ALLOW_UNPROTECTED_ARG};
 use banto_alarm_server_core::restore;
 use banto_alarm_server_core::{run, Config};
 
@@ -93,8 +94,9 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let config = match load_config(&args, protection) {
-        Some(config) => config,
+    // 確かめた置き場は止まるまで握る（`place` のモジュール doc「使い終えるまで握る」）。
+    let (config, _place_guard) = match load_config(&args, protection) {
+        Some(loaded) => loaded,
         None => std::process::exit(1),
     };
     let runtime = match tokio::runtime::Runtime::new() {
@@ -116,9 +118,10 @@ fn main() {
     }
 }
 
-/// 置き場の保護に従って設定を読む（失敗なら理由の行を出して `None`）。保護を外したときは
-/// 警告を 1 行出す。
-fn load_config(cli: &CliArgs, protection: Protection) -> Option<Config> {
+/// 置き場の保護に従って設定を読み、データのフォルダを開く直前の確かめ直しまでする（失敗なら
+/// 理由の行を出して `None`）。保護を外したときは警告を 1 行出す。返す握りは DB を使い終えるまで
+/// 持つ（`place::PlaceGuard`）。
+fn load_config(cli: &CliArgs, protection: Protection) -> Option<(Config, PlaceGuard)> {
     if protection == Protection::Skipped {
         eprintln!(
             "banto-alarm-server: 警告: {ALLOW_UNPROTECTED_ARG} により置き場の保護を確かめていません\
@@ -126,12 +129,26 @@ fn load_config(cli: &CliArgs, protection: Protection) -> Option<Config> {
         );
     }
     match place::load(cli, protection) {
-        Ok(config) => Some(config),
+        Ok((config, guard)) => confirm_place(&guard).then_some((config, guard)),
         Err(err) => {
             for line in err.lines() {
                 eprintln!("banto-alarm-server: {line}");
             }
             None
+        }
+    }
+}
+
+/// データのフォルダ（排他のファイルと DB）を開く直前に、握ったフォルダが確かめたときの場所の
+/// ままかを確かめ直す（失敗なら理由の行を出して `false`）。
+fn confirm_place(guard: &PlaceGuard) -> bool {
+    match guard.confirm_data_dir() {
+        Ok(()) => true,
+        Err(err) => {
+            for line in err.lines() {
+                eprintln!("banto-alarm-server: {line}");
+            }
+            false
         }
     }
 }
@@ -206,7 +223,11 @@ fn create_admin(args: Vec<OsString>) -> i32 {
             return 2;
         }
     };
-    let Some(config) = load_config(&parsed.cli, protection_of(parsed.allow_unprotected)) else {
+    // 確かめた握りはパスワードを尋ねる前から書き終えるまで持つ（尋ねている間にフォルダの名前を
+    // 差し替えられないように。#1493 の Codex P1）。
+    let Some((config, place_guard)) =
+        load_config(&parsed.cli, protection_of(parsed.allow_unprotected))
+    else {
         return 1;
     };
     let password = match read_new_password() {
@@ -227,6 +248,9 @@ fn create_admin(args: Vec<OsString>) -> i32 {
             return 1;
         }
     };
+    if !confirm_place(&place_guard) {
+        return 1;
+    }
     let created = runtime.block_on(first_admin::run_create_admin(
         &config.data_dir,
         NewAdmin {
@@ -235,7 +259,7 @@ fn create_admin(args: Vec<OsString>) -> i32 {
             display_name: &display_name,
         },
     ));
-    match created {
+    let code = match created {
         Ok(user) => {
             println!(
                 "banto-alarm-server: 管理者のアカウント {} を作り、ログイン必須にしました（データのフォルダ: {}）。\
@@ -254,7 +278,9 @@ fn create_admin(args: Vec<OsString>) -> i32 {
             );
             1
         }
-    }
+    };
+    drop(place_guard);
+    code
 }
 
 /// `restore` の引数。
@@ -301,7 +327,10 @@ fn restore(args: Vec<OsString>) -> i32 {
             return 2;
         }
     };
-    let Some(config) = load_config(&parsed.cli, protection_of(parsed.allow_unprotected)) else {
+    // 確かめた握りは戻し終えるまで持つ（`place` のモジュール doc「使い終えるまで握る」）。
+    let Some((config, place_guard)) =
+        load_config(&parsed.cli, protection_of(parsed.allow_unprotected))
+    else {
         return 1;
     };
     let runtime = match tokio::runtime::Runtime::new() {
@@ -311,7 +340,9 @@ fn restore(args: Vec<OsString>) -> i32 {
             return 1;
         }
     };
-    match runtime.block_on(restore::run_restore(&config.data_dir, &parsed.from)) {
+    let restored = runtime.block_on(restore::run_restore(&config.data_dir, &parsed.from));
+    drop(place_guard);
+    match restored {
         Ok(restored) => {
             println!(
                 "banto-alarm-server: {} から DB を戻し、履歴の id を {} にしました（データのフォルダ: {}）",

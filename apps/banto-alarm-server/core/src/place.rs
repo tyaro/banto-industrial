@@ -37,6 +37,20 @@
 //!    親のフォルダが保護されていても、前からある子の所有者・DACL・ハードリンクは別に残るため
 //!    （#1493 の Codex P1・オーナー P2）。
 //!
+//! ## 使い終えるまで握る（[`PlaceHold`]・[`PlaceGuard`]）
+//!
+//! 1 と 3 で確かめたフォルダ（設定ファイルのフォルダとデータのフォルダ）のハンドルは閉じずに
+//! 返し、実行ファイルは排他のファイルと DB を**使い終えるまで**持つ（コンソール・サービスは
+//! 止まるまで、`create-admin` はパスワードを尋ねる前から書き終えるまで、`restore` は戻し
+//! 終えるまで）。ハンドルは共有に削除を含めずに開いている（`pin_dir_read_only`）ので、持って
+//! いる間は**そのフォルダと祖先**の名前の変更・削除が断られる（NTFS は開いたハンドルのある
+//! 木の名前の変更を断る。試験 `a_held_place_and_its_ancestors_cannot_be_renamed_or_removed`）。
+//! 確かめた後にハンドルを手放すと、一般の利用者が子を消せるフォルダの中の `--data-dir` は、
+//! その間に名前を差し替えられ、保護されていないフォルダの DB に書かされうる（#1493 の Codex
+//! P1）。排他のファイルと DB を開く直前には、握ったハンドルの今の本当のパスが開くパスと同じか
+//! を確かめ直す（[`PlaceGuard::confirm_data_dir`]。違えば断る）。設定ファイルそのものは読んだら
+//! すぐ閉じる（持ち続けると管理者が編集できない。中身は読み終えている）。
+//!
 //! ## 機微な子（[`sensitive_children`]）
 //!
 //! | 子 | 種類 | 開く物 |
@@ -231,6 +245,9 @@ pub trait PlaceOps {
     fn open_child(&self, dir: &Self::Dir, name: &str) -> Result<Option<Self::Dir>, OpenError>;
     /// フォルダの中の子の名前（`.`・`..` を除く。並びは名前の順）。
     fn child_names(&self, dir: &Self::Dir) -> Result<Vec<String>, String>;
+    /// 握ったハンドルの**今の**本当のパスを問い合わせ直す（[`PlaceOps::dir_final_path`] は開いた
+    /// 時点の値でもよい）。[`PlaceHold::confirm`] が使う直前に確かめ直すため。
+    fn dir_current_path(&self, dir: &Self::Dir) -> Result<PathBuf, String>;
 }
 
 /// 開いたハンドルに期待する種類。
@@ -318,6 +335,10 @@ pub enum PlaceError {
         path: PathBuf,
         problems: Vec<Problem>,
     },
+    #[error("確かめたフォルダ {path} が今は {real} にあります（名前が差し替えられました）")]
+    Moved { path: PathBuf, real: PathBuf },
+    #[error("{path} は確かめて握ったフォルダではありません")]
+    NotHeld { path: PathBuf },
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(
@@ -367,6 +388,10 @@ impl PlaceError {
                 "既定の置き場は管理者の PowerShell で `banto-alarm-server install`（サービスの登録と一緒）か \
                  `{PREPARE_COMMAND}` で作ります"
             )),
+            Self::Moved { .. } | Self::NotHeld { .. } => lines.push(
+                "確かめた後にフォルダが差し替えられたか、確かめていないフォルダを開こうとしました。DB には                 触れていません。置き場は一般の利用者が名前を変えられない場所（既定の置き場）に置きます"
+                    .to_string(),
+            ),
             Self::AccessDenied { .. } => lines.push(
                 "置き場は SYSTEM と Administrators だけが開けます。管理者の PowerShell から実行します"
                     .to_string(),
@@ -381,6 +406,53 @@ impl PlaceError {
 struct CheckedDir<D> {
     handle: D,
     real: PathBuf,
+}
+
+/// 確かめた置き場の握り（モジュール doc「使い終えるまで握る」）。設定ファイルのフォルダと
+/// データのフォルダを、確かめたときの**共有の削除なしの**ハンドルのまま持つ。持っている間は
+/// そのフォルダと祖先の名前の変更・削除が断られる（Windows。試験
+/// `a_held_place_and_its_ancestors_cannot_be_renamed_or_removed`）。drop で手放す。
+pub struct PlaceHold<D> {
+    /// （確かめたパス、確かめたフォルダ）。
+    dirs: Vec<(PathBuf, CheckedDir<D>)>,
+}
+
+impl<D> std::fmt::Debug for PlaceHold<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaceHold")
+            .field("held", &self.held_paths())
+            .finish()
+    }
+}
+
+impl<D> PlaceHold<D> {
+    /// 握っているフォルダのパス（確かめたときのパス）。
+    pub fn held_paths(&self) -> Vec<&Path> {
+        self.dirs.iter().map(|(path, _)| path.as_path()).collect()
+    }
+
+    /// `path` を開く直前に、それが握ったフォルダで、握ったハンドルの**今の**本当のパスが
+    /// 確かめたときと同じ場所かを確かめ直す（違えば断る）。
+    pub fn confirm<O: PlaceOps<Dir = D>>(&self, ops: &O, path: &Path) -> Result<(), PlaceError> {
+        let Some((_, dir)) = self.dirs.iter().find(|(held, _)| paths_match(held, path)) else {
+            return Err(PlaceError::NotHeld {
+                path: path.to_path_buf(),
+            });
+        };
+        let now = ops
+            .dir_current_path(&dir.handle)
+            .map_err(|reason| PlaceError::Unverifiable {
+                path: path.to_path_buf(),
+                reason,
+            })?;
+        if !paths_match(&now, &dir.real) || !paths_match(&now, path) {
+            return Err(PlaceError::Moved {
+                path: path.to_path_buf(),
+                real: now,
+            });
+        }
+        Ok(())
+    }
 }
 
 fn open_error(path: &Path, error: OpenError) -> PlaceError {
@@ -558,12 +630,13 @@ fn check_path_form(path: &Path) -> Result<(), PlaceError> {
 }
 
 /// 保護を確かめてから設定を読む（モジュール doc「どこを読むか」「確かめること」）。
-/// `program_data` は既定の置き場を使うときだけ要る。
+/// `program_data` は既定の置き場を使うときだけ要る。確かめたフォルダは握ったまま返す
+/// （[`PlaceHold`]。呼ぶ側は DB を使い終えるまで持つ）。
 pub fn load_protected<O: PlaceOps>(
     ops: &O,
     cli: &CliArgs,
     program_data: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<Config, PlaceError> {
+) -> Result<(Config, PlaceHold<O::Dir>), PlaceError> {
     let (config_dir, config_name, required, default_data_dir) = match (&cli.config, &cli.data_dir) {
         (Some(path), _) => {
             check_path_form(path)?;
@@ -598,7 +671,9 @@ pub fn load_protected<O: PlaceOps>(
     let dir = check_dir(ops, &config_dir)?;
     check_children(ops, &dir, &config_dir)?;
     let text = read_checked_file(ops, &dir, &config_dir, &config_name)?;
-    drop(dir);
+    let mut hold = PlaceHold {
+        dirs: vec![(config_dir.clone(), dir)],
+    };
     let config_path = config_dir.join(&config_name);
     if text.is_none() && required {
         return Err(PlaceError::FileMissing { path: config_path });
@@ -614,8 +689,9 @@ pub fn load_protected<O: PlaceOps>(
         check_path_form(&config.data_dir)?;
         let data = check_dir(ops, &config.data_dir)?;
         check_children(ops, &data, &config.data_dir)?;
+        hold.dirs.push((config.data_dir.clone(), data));
     }
-    Ok(config)
+    Ok((config, hold))
 }
 
 /// 置き場のフォルダと、中の設定ファイル・機微な子をすべて確かめる（中身は読まない）。サービスが
@@ -641,22 +717,71 @@ pub fn check_place<O: PlaceOps>(ops: &O, dir: &Path) -> Result<(), PlaceError> {
     })
 }
 
+/// 確かめた置き場の握り（[`load`] が設定と一緒に返す）。実行ファイルは、排他のファイルと DB を
+/// 使い終えるまで（コンソール・サービスは止まるまで、`create-admin` は書き終えるまで、
+/// `restore` は戻し終えるまで）これを持ち、開く直前に [`PlaceGuard::confirm_data_dir`] を呼ぶ。
+#[must_use = "DB を使い終えるまで持つ（手放すとフォルダの名前を差し替えられる）"]
+pub struct PlaceGuard {
+    data_dir: PathBuf,
+    hold: Hold,
+}
+
+enum Hold {
+    /// 確かめていない（[`Protection::Skipped`]）。
+    Skipped,
+    #[cfg(windows)]
+    Held(PlaceHold<banto_safe_root::acl::PinnedDir>),
+}
+
+impl PlaceGuard {
+    /// データのフォルダを開く直前の確かめ直し（[`PlaceHold::confirm`]）。確かめを外したとき
+    /// （[`Protection::Skipped`]）は何もしない。
+    pub fn confirm_data_dir(&self) -> Result<(), PlaceError> {
+        match &self.hold {
+            Hold::Skipped => Ok(()),
+            #[cfg(windows)]
+            Hold::Held(hold) => hold.confirm(&win::WindowsPlaceOps, &self.data_dir),
+        }
+    }
+
+    /// 握っているフォルダのパス（確かめを外したときは空）。
+    pub fn held_paths(&self) -> Vec<&Path> {
+        match &self.hold {
+            Hold::Skipped => Vec::new(),
+            #[cfg(windows)]
+            Hold::Held(hold) => hold.held_paths(),
+        }
+    }
+}
+
 /// 実行ファイルの入口: `protection` に従って設定を読む（[`Protection::Skipped`] は
 /// [`Config::load`]）。
-pub fn load(cli: &CliArgs, protection: Protection) -> Result<Config, PlaceError> {
+pub fn load(cli: &CliArgs, protection: Protection) -> Result<(Config, PlaceGuard), PlaceError> {
     match protection {
-        Protection::Skipped => Ok(Config::load(cli)?),
+        Protection::Skipped => {
+            let config = Config::load(cli)?;
+            let guard = PlaceGuard {
+                data_dir: config.data_dir.clone(),
+                hold: Hold::Skipped,
+            };
+            Ok((config, guard))
+        }
         Protection::Required => load_required(cli),
     }
 }
 
 #[cfg(windows)]
-fn load_required(cli: &CliArgs) -> Result<Config, PlaceError> {
-    load_protected(&win::WindowsPlaceOps, cli, win::program_data)
+fn load_required(cli: &CliArgs) -> Result<(Config, PlaceGuard), PlaceError> {
+    let (config, hold) = load_protected(&win::WindowsPlaceOps, cli, win::program_data)?;
+    let guard = PlaceGuard {
+        data_dir: config.data_dir.clone(),
+        hold: Hold::Held(hold),
+    };
+    Ok((config, guard))
 }
 
 #[cfg(not(windows))]
-fn load_required(_cli: &CliArgs) -> Result<Config, PlaceError> {
+fn load_required(_cli: &CliArgs) -> Result<(Config, PlaceGuard), PlaceError> {
     Err(PlaceError::UnsupportedPlatform)
 }
 
@@ -760,6 +885,10 @@ pub mod win {
 
         fn child_names(&self, dir: &PinnedDir) -> Result<Vec<String>, String> {
             list_names(dir)
+        }
+
+        fn dir_current_path(&self, dir: &PinnedDir) -> Result<PathBuf, String> {
+            dir.current_final_path().map_err(|err| err.to_string())
         }
     }
 

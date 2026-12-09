@@ -887,6 +887,13 @@ impl PinnedDir {
         &self.final_path
     }
 
+    /// 今の本当のパスを**このハンドルから問い合わせ直す**（[`PinnedDir::final_path`] は開いた
+    /// 時点の値）。握ったフォルダを後で使う直前に、使うパスと同じ場所かを確かめ直すため
+    /// （#1439 P7a、#1493 の Codex P1）。形は [`PinnedDir::final_path`] と同じ。
+    pub fn current_final_path(&self) -> Result<std::path::PathBuf> {
+        imp::final_path_of(self.handle.raw())
+    }
+
     /// 開いたハンドルから読んだ属性と所有者。
     pub fn info(&self) -> &PinnedDirInfo {
         &self.info

@@ -93,6 +93,8 @@ struct FakeOps {
     dirs: HashMap<PathBuf, Result<Entry, OpenError>>,
     files: HashMap<PathBuf, Result<Entry, OpenError>>,
     log: RefCell<Vec<String>>,
+    /// 握った後に名前を差し替えられたフォルダ（開いたパス → 今の本当のパス）。
+    moved: RefCell<HashMap<PathBuf, PathBuf>>,
 }
 
 struct FakeDir(PathBuf, Entry);
@@ -181,10 +183,18 @@ impl PlaceOps for FakeOps {
         names.sort();
         Ok(names)
     }
+    fn dir_current_path(&self, dir: &FakeDir) -> Result<PathBuf, String> {
+        Ok(self
+            .moved
+            .borrow()
+            .get(&dir.0)
+            .cloned()
+            .unwrap_or_else(|| self.dir_final_path(dir)))
+    }
 }
 
 fn load(ops: &FakeOps, cli: &CliArgs) -> Result<Config, PlaceError> {
-    load_protected(ops, cli, || Ok(root()))
+    load_protected(ops, cli, || Ok(root())).map(|(config, _)| config)
 }
 
 fn no_program_data() -> Result<PathBuf, String> {
@@ -412,7 +422,7 @@ fn explicit_paths_get_the_same_checks_and_must_be_absolute() {
     // 保護されていれば通り、データのフォルダは指したもの。
     let mut ops = FakeOps::default();
     ops.dirs.insert(dir.clone(), Ok(Entry::dir()));
-    let config = load_protected(&ops, &cli, no_program_data).unwrap();
+    let config = load_protected(&ops, &cli, no_program_data).unwrap().0;
     assert_eq!(config.data_dir, dir);
 
     // 相対パス・「..」は開く前に断る。
@@ -463,7 +473,7 @@ fn a_config_elsewhere_checks_its_folder_the_file_and_the_data_dir() {
     );
     // 両方保護されていれば通る。
     ops.dirs.insert(data_dir.clone(), Ok(Entry::dir()));
-    let config = load_protected(&ops, &cli, no_program_data).unwrap();
+    let config = load_protected(&ops, &cli, no_program_data).unwrap().0;
     assert_eq!(config.data_dir, data_dir);
 
     // --config のファイルが無ければ断る。
@@ -530,14 +540,71 @@ fn skipped_protection_reads_the_plain_way() {
         data_dir: Some(dir.path().to_path_buf()),
         config: None,
     };
-    let config = super::load(&cli, Protection::Skipped).unwrap();
+    let (config, guard) = super::load(&cli, Protection::Skipped).unwrap();
     assert_eq!(config.data_dir, dir.path());
+    // 確かめていないので握らず、確かめ直しも何もしない。
+    assert!(guard.held_paths().is_empty());
+    guard.confirm_data_dir().unwrap();
     // 既定の置き場は保護を外しても使わない（--data-dir が要る）。
-    let err = super::load(&CliArgs::default(), Protection::Skipped).unwrap_err();
+    let Err(err) = super::load(&CliArgs::default(), Protection::Skipped) else {
+        panic!("既定の置き場は保護を外しても使わない");
+    };
     assert!(
         matches!(err, PlaceError::Config(ConfigError::MissingDataDir)),
         "{err:?}"
     );
+}
+
+/// 確かめたフォルダ（設定ファイルのフォルダとデータのフォルダ）は握ったまま返り、開く直前の
+/// 確かめ直しは、握ったフォルダの今の場所が同じなら通り、差し替えられていたら・握っていない
+/// パスなら断る（#1493 の Codex P1）。
+#[test]
+fn the_checked_folders_are_held_and_confirmed_before_use() {
+    // 既定の置き場: 設定ファイルのフォルダ＝データのフォルダで、握るのは 1 つ。
+    let ops = FakeOps::new();
+    let (config, hold) = load_protected(&ops, &CliArgs::default(), || Ok(root())).unwrap();
+    assert_eq!(hold.held_paths(), vec![place().as_path()]);
+    hold.confirm(&ops, &config.data_dir).unwrap();
+
+    // 設定の data_dir が別のフォルダなら両方を握る。
+    let data_dir = root().join("alarm-data");
+    let mut ops = FakeOps::new().with_file(
+        place().join(CONFIG_FILE_NAME),
+        &format!(
+            "data_dir = '{}'
+",
+            data_dir.display()
+        ),
+    );
+    ops.dirs.insert(data_dir.clone(), Ok(Entry::dir()));
+    let (config, hold) = load_protected(&ops, &CliArgs::default(), || Ok(root())).unwrap();
+    assert_eq!(config.data_dir, data_dir);
+    assert_eq!(
+        hold.held_paths(),
+        vec![place().as_path(), data_dir.as_path()]
+    );
+    hold.confirm(&ops, &data_dir).unwrap();
+
+    // 握っていないパスは断る。
+    let other = root().join("other");
+    assert!(
+        matches!(hold.confirm(&ops, &other), Err(PlaceError::NotHeld { path }) if path == other)
+    );
+
+    // 握ったフォルダの今の場所が違えば（差し替えられた）断る。
+    let elsewhere = root().join("moved-away");
+    ops.moved
+        .borrow_mut()
+        .insert(data_dir.clone(), elsewhere.clone());
+    match hold.confirm(&ops, &data_dir) {
+        Err(err @ PlaceError::Moved { .. }) => {
+            assert!(
+                matches!(&err, PlaceError::Moved { path, real } if path == &data_dir && real == &elsewhere)
+            );
+            assert!(err.lines().len() >= 2, "{:?}", err.lines());
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[cfg(windows)]
@@ -618,7 +685,9 @@ mod windows {
             data_dir: Some(place.clone()),
             config: None,
         };
-        let config = load_protected(&WindowsPlaceOps, &cli, || unreachable!()).unwrap();
+        let config = load_protected(&WindowsPlaceOps, &cli, || unreachable!())
+            .unwrap()
+            .0;
         assert_eq!(config.hub_id.as_deref(), Some("hub-a"));
         assert_eq!(config.data_dir, place);
         // 何度でも整え直せる。
@@ -684,6 +753,115 @@ mod windows {
         assert!(status.success(), "icacls {}", path.display());
     }
 
+    /// 握り 1 つ（保護の確かめを経ずに、本番と同じ開き方で握る。管理者でなくても走る試験用）。
+    fn hold_of(dir: &Path) -> PlaceHold<banto_safe_root::acl::PinnedDir> {
+        let handle = WindowsPlaceOps.pin_dir(dir).unwrap().unwrap();
+        let real = WindowsPlaceOps.dir_final_path(&handle);
+        PlaceHold {
+            dirs: vec![(dir.to_path_buf(), CheckedDir { handle, real })],
+        }
+    }
+
+    /// 握っている間は、データのフォルダの名前の変更・削除も、祖先（一時のフォルダの中に作った
+    /// 親）の名前の変更も断られ、確かめ直しは通る。手放した後は変えられる（#1493 の Codex P1）。
+    /// 管理者でなくても走る。
+    #[test]
+    fn a_held_place_and_its_ancestors_cannot_be_renamed_or_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let base = long(base.path());
+        let parent = base.join("parent");
+        let data = parent.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let hold = hold_of(&data);
+        hold.confirm(&WindowsPlaceOps, &data).unwrap();
+
+        assert!(std::fs::rename(&data, parent.join("swapped")).is_err());
+        assert!(std::fs::remove_dir(&data).is_err());
+        assert!(std::fs::rename(&parent, base.join("parent-swapped")).is_err());
+        assert!(data.is_dir());
+        hold.confirm(&WindowsPlaceOps, &data).unwrap();
+
+        drop(hold);
+        std::fs::rename(&parent, base.join("parent-swapped")).unwrap();
+        assert!(base.join("parent-swapped").join("data").is_dir());
+    }
+
+    /// 握ったまま、排他のファイル・DB を開いて管理者を作り、控えから戻せる（握りが警報サーバー
+    /// 自身の DB の操作を妨げない）。管理者でなくても走る。
+    #[tokio::test]
+    async fn create_admin_and_restore_work_while_the_data_dir_is_held() {
+        let base = tempfile::tempdir().unwrap();
+        let data = long(base.path()).join("data");
+        std::fs::create_dir(&data).unwrap();
+        let hold = hold_of(&data);
+
+        hold.confirm(&WindowsPlaceOps, &data).unwrap();
+        crate::first_admin::run_create_admin(
+            &data,
+            crate::first_admin::NewAdmin {
+                username: "operator1",
+                password: "correct horse battery staple",
+                display_name: "operator1",
+            },
+        )
+        .await
+        .unwrap();
+
+        // 控えを取って（`VACUUM INTO`）、握ったまま戻す。
+        let backup = long(base.path()).join("backup.db");
+        let pool = banto_storage::connect_sqlite(data.join(crate::store::DB_FILE_NAME))
+            .await
+            .unwrap();
+        let escaped = backup.to_string_lossy().replace('\'', "''");
+        sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        hold.confirm(&WindowsPlaceOps, &data).unwrap();
+        let restored = crate::restore::run_restore(&data, &backup).await.unwrap();
+        assert!(restored.pre_restore_backup_file_name.is_some());
+        hold.confirm(&WindowsPlaceOps, &data).unwrap();
+        assert!(std::fs::rename(&data, long(base.path()).join("swapped")).is_err());
+    }
+
+    /// `prepare-place` の形の置き場を読んだ握りは、DB を使い終えるまで置き場と祖先の名前の
+    /// 変更を断り、握ったまま管理者を作れる（`create-admin` の流れ: 確かめた握りのまま DB を
+    /// 開く）。管理者でしか走らない（CI）。
+    #[tokio::test]
+    async fn a_loaded_place_stays_held_until_the_db_work_is_done() {
+        if !is_elevated_admin("a_loaded_place_stays_held_until_the_db_work_is_done") {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let base = long(base.path());
+        let parent = base.join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        prepare_place_in(&parent).unwrap();
+        let place = parent.join(PRODUCT_DIR);
+        let (config, hold) =
+            load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap();
+        assert_eq!(hold.held_paths(), vec![place.as_path()]);
+
+        assert!(std::fs::rename(&place, parent.join("swapped")).is_err());
+        assert!(std::fs::rename(&parent, base.join("parent-swapped")).is_err());
+        hold.confirm(&WindowsPlaceOps, &config.data_dir).unwrap();
+        crate::first_admin::run_create_admin(
+            &config.data_dir,
+            crate::first_admin::NewAdmin {
+                username: "operator1",
+                password: "correct horse battery staple",
+                display_name: "operator1",
+            },
+        )
+        .await
+        .unwrap();
+        assert!(std::fs::rename(&place, parent.join("swapped")).is_err());
+
+        drop(hold);
+        std::fs::rename(&parent, base.join("parent-swapped")).unwrap();
+    }
+
     fn data_cli(place: &Path) -> CliArgs {
         CliArgs {
             data_dir: Some(place.to_path_buf()),
@@ -718,7 +896,7 @@ mod windows {
         }
         // 保護された置き場の中に普通に作った物（継承の ACL）は通る。
         check_place(&WindowsPlaceOps, &place).unwrap();
-        load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap();
+        drop(load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap());
         for exposed in children.iter().chain([&logs]) {
             grant_users(exposed);
             match load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()) {
@@ -736,7 +914,7 @@ mod windows {
             let lines = prepare_place_in(&base).unwrap();
             assert!(lines.iter().any(|l| l.contains("個")), "{lines:?}");
             check_place(&WindowsPlaceOps, &place).unwrap();
-            load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap();
+            drop(load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap());
         }
     }
 
@@ -818,7 +996,7 @@ mod windows {
         let pool = runtime.block_on(crate::store::open(&place)).unwrap();
         assert!(place.join(crate::store::DB_FILE_NAME).exists());
         check_place(&WindowsPlaceOps, &place).unwrap();
-        load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap();
+        drop(load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap());
         runtime.block_on(pool.close());
         check_place(&WindowsPlaceOps, &place).unwrap();
     }
