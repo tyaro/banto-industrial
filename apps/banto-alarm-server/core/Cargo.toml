@@ -1,6 +1,6 @@
 [package]
 name = "banto-alarm-server-core"
-description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot と変化の配信（P4b）。ACK の口（P4c-1）。履歴・追いつきの口と、履歴の id を新しくする復元（P4c-2）。定義の適用の口（P5a）"
+description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot と変化の配信（P4b）。ACK の口（P4c-1）。履歴・追いつきの口と、履歴の id を新しくする復元（P4c-2）。定義の適用の口（P5a）。TLS の待ち受け（P7b-3）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -47,9 +47,13 @@ banto-safe-root = { path = "../../../crates/banto-safe-root" }
 # 消去は zeroize。どれも Cargo.lock に既にあり、新しいパッケージは増えない。
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 x509-cert = { version = "0.3.0" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 time = { version = "0.3", default-features = false }
 zeroize = { workspace = true }
+# TLS の待ち受け（P7b-3、`tls_listen`）。Hub の 8723 と同じ版・feature（rustls は上の 0.23 で、
+# `tls12` は TLS 1.2 も受けるため。tokio-rustls の `tls12` と同じ物）。Cargo.lock に既にあり、
+# 新しいパッケージは増えない。
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 
 # Hub の購読（P3b、設計 §3.2）。同じ workspace の crate。
 banto-tagclient = { path = "../../../crates/banto-tagclient" }
@@ -62,6 +66,13 @@ banto-admin-services = { workspace = true }
 # API キー（照合・発行・失効）。Hub・ChronoGazer と同じ共有 crate（接頭辞とスコープだけ
 # この app が決める）。
 banto-api-keys = { path = "../../../crates/banto-api-keys" }
+
+[target.'cfg(windows)'.dependencies]
+# TLS の待ち受けを bind の前に `SO_EXCLUSIVEADDRUSE` で排他にする（P7b-3、`tls_listen`。Hub の
+# `bind_exclusive` と同じ。socket2 0.6 に専用の関数が無いので windows-sys の `setsockopt`）。
+# どちらも Cargo.lock に既にある版（socket2 0.6 は tokio、windows-sys 0.61 は Hub）。
+socket2 = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

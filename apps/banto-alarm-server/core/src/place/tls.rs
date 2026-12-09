@@ -50,8 +50,8 @@ use super::{
 use crate::config::{CliArgs, Config, TlsFilesConfig};
 use crate::tls_identity::{
     generate_identity, identity_lines, inspect_identity, keys_pair, parse_single_certificate,
-    CheckedIdentity, Fingerprint, SanEntry, Validity, CERT_FILE, CERT_TEMP, KEY_FILE, KEY_TEMP,
-    MAX_PEM_BYTES, TLS_DIR,
+    utc_text, CheckedIdentity, Fingerprint, SanEntry, Validity, CERT_FILE, CERT_TEMP, KEY_FILE,
+    KEY_TEMP, MAX_PEM_BYTES, TLS_DIR,
 };
 
 /// 置き場の TLS の身元を作る管理者のコマンド（案内に出す）。
@@ -262,6 +262,27 @@ pub enum TlsLoadError {
         key_path: PathBuf,
         reason: String,
     },
+    /// 待ち受けに使う証明書が期限切れか、まだ有効でない（P7b-3。起動しない）。
+    #[error(
+        "TLS の証明書 {cert_path} は{}（有効期間 {} 〜 {}）。この証明書では TLS で待ち受けません",
+        validity_words(*validity),
+        utc_text(*not_before_unix),
+        utc_text(*not_after_unix)
+    )]
+    OutOfValidity {
+        cert_path: PathBuf,
+        validity: Validity,
+        not_before_unix: i64,
+        not_after_unix: i64,
+    },
+}
+
+fn validity_words(validity: Validity) -> &'static str {
+    match validity {
+        Validity::Expired => "期限が切れています",
+        Validity::NotYetValid => "まだ有効になっていません",
+        Validity::ExpiresSoon { .. } | Validity::Valid => "有効です",
+    }
 }
 
 impl TlsLoadError {
@@ -277,12 +298,27 @@ impl TlsLoadError {
                      CA でない・SAN を確かめて置き直します"
                 ),
             ],
+            Self::OutOfValidity {
+                validity: Validity::NotYetValid,
+                ..
+            } => vec![
+                self.to_string(),
+                format!(
+                    "この PC の時計を確かめます。時計が正しければ、置き場の鍵と証明書は管理者の                      PowerShell で `{PREPARE_TLS_REPLACE}` で作り直します"
+                ),
+            ],
+            Self::OutOfValidity { .. } => vec![
+                self.to_string(),
+                format!(
+                    "置き場の鍵と証明書なら、管理者の PowerShell で `{PREPARE_TLS_REPLACE}` で作り直し、                     SCADA の固定を新しい指紋に更新します。管理者の PEM なら新しい証明書に置き直します"
+                ),
+            ],
         }
     }
 }
 
-/// 鍵と証明書を確かめて読み、中身も確かめる（P7b-3 の待ち受けと `tls-fingerprint`・
-/// `prepare-tls` の最後の確かめが使う）。期限切れは断らずに
+/// 鍵と証明書を確かめて読み、中身も確かめる（P7b-3 の待ち受け〔[`listen_identity`]〕と
+/// `tls-fingerprint`・`prepare-tls` の最後の確かめが使う）。期限切れは断らずに
 /// [`CheckedIdentity::validity`] で返す。
 pub fn load_identity(
     cli: &CliArgs,
@@ -323,6 +359,39 @@ fn read_required(cli: &CliArgs, config: &Config) -> Result<TlsFiles, PlaceError>
 #[cfg(not(windows))]
 fn read_required(_cli: &CliArgs, _config: &Config) -> Result<TlsFiles, PlaceError> {
     Err(PlaceError::UnsupportedPlatform)
+}
+
+/// TLS の待ち受け（設定の `tls_listen`、P7b-3）に使う身元を確かめて読む。`tls_listen` が
+/// 無ければ `Ok(None)`（読まない）。期限切れ・まだ有効でない証明書は
+/// [`TlsLoadError::OutOfValidity`] で断る（オーナー決定 2026-12-09。30 日以内に切れる物は
+/// 読んで返し、起動の行と `status/detail` で知らせる）。保護の確かめは [`load_identity`] と同じ。
+pub fn listen_identity(
+    cli: &CliArgs,
+    config: &Config,
+    protection: Protection,
+    now_unix: i64,
+) -> Result<Option<LoadedTls>, TlsLoadError> {
+    if config.tls_listen.is_none() {
+        return Ok(None);
+    }
+    let loaded = load_identity(cli, config, protection, now_unix)?;
+    require_in_validity(&loaded)?;
+    Ok(Some(loaded))
+}
+
+/// 期限切れ・まだ有効でない身元を断る（[`listen_identity`]）。
+pub fn require_in_validity(loaded: &LoadedTls) -> Result<(), TlsLoadError> {
+    match loaded.identity.validity {
+        Validity::Valid | Validity::ExpiresSoon { .. } => Ok(()),
+        validity @ (Validity::Expired | Validity::NotYetValid) => {
+            Err(TlsLoadError::OutOfValidity {
+                cert_path: loaded.cert_path.clone(),
+                validity,
+                not_before_unix: loaded.identity.not_before_unix,
+                not_after_unix: loaded.identity.not_after_unix,
+            })
+        }
+    }
 }
 
 /// 今の時刻（Unix 秒）。

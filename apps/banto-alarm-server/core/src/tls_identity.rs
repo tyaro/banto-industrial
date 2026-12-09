@@ -7,7 +7,8 @@
 //!   で作る（Hub の `banto-hub-elev prepare-hub-tls` と同じ版・同じ作り）。
 //! - CA でない leaf（Basic Constraints の CA:FALSE を明示。rustls は CA:TRUE の end-entity を
 //!   断る）、Key Usage は digitalSignature、EKU は serverAuth、CN は [`COMMON_NAME`]。
-//! - SAN は呼ぶ側が渡した DNS 名・IPv4（[`SanEntry`]。既定はコンピューター名）。
+//! - SAN は呼ぶ側が渡した DNS 名・IPv4（[`SanEntry`]。既定はコンピューター名と、ループバックの
+//!   `localhost`・`127.0.0.1`〔[`loopback_sans`]、P7b-3〕）。
 //! - 期限は Hub の `prepare-hub-tls` と同じ暦の [`VALIDITY_YEARS`] 年（2 月 29 日は 2 月 28 日）、
 //!   notBefore は時計のずれに備えて [`BACKDATE_SECS`] 前。
 //!
@@ -131,6 +132,16 @@ impl SanEntry {
         }
         Ok(Self::Ip(ip))
     }
+}
+
+/// `prepare-tls` が必ず足すループバックの SAN（`localhost` と `127.0.0.1`。P7b-3、オーナー決定
+/// 2026-12-09）。同じ PC の SCADA もループバックの TLS（`tls_listen` が `0.0.0.0` か
+/// `127.0.0.1`）で名前を確かめてつなげるように。
+pub fn loopback_sans() -> Vec<SanEntry> {
+    vec![
+        SanEntry::Dns("localhost".to_string()),
+        SanEntry::Ip(Ipv4Addr::LOCALHOST),
+    ]
 }
 
 /// 重複を除いて順を保つ（純関数）。

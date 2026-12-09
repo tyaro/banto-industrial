@@ -79,8 +79,8 @@ pub const PREPARE_PLACE_ARG: &str = "prepare-place";
 
 /// SCM へ報告するサービス固有の終了コード: tokio のランタイムの構築・起動・実行に失敗した。
 const EXIT_CODE_RUN_FAILED: u32 = 1;
-/// SCM へ報告するサービス固有の終了コード: 置き場が保護されていない・設定が壊れている
-/// （直すまで起動しない）。
+/// SCM へ報告するサービス固有の終了コード: 置き場が保護されていない・設定が壊れている・
+/// `tls_listen` の TLS の身元が無い・使えない・期限切れかまだ有効でない（直すまで起動しない）。
 const EXIT_CODE_CONFIG: u32 = 2;
 
 /// 止めるのにかかる見込み（banto の切り離した書き込みの待ち・[`WRITES_EXTRA_WAIT`]・購読と DB を
@@ -462,6 +462,22 @@ impl ServiceProgram for AlarmProgram {
                 return ServiceExit::Specific(EXIT_CODE_CONFIG);
             }
         };
+        // TLS の待ち受け（`tls_listen`、P7b-3）の身元。無い・保護されていない・期限切れ・まだ
+        // 有効でないなら、置き場・設定と同じく直すまで起動しない（終了コード 2）。
+        let tls = match place::tls::listen_identity(
+            &CliArgs::default(),
+            &config,
+            Protection::Required,
+            place::tls::now_unix(),
+        ) {
+            Ok(loaded) => loaded.map(|loaded| loaded.identity),
+            Err(err) => {
+                for line in err.lines() {
+                    eprintln!("{LABEL}: {line}");
+                }
+                return ServiceExit::Specific(EXIT_CODE_CONFIG);
+            }
+        };
         ctx.set_expected_stop(EXPECTED_STOP);
         let runtime = match tokio::runtime::Runtime::new() {
             Ok(runtime) => runtime,
@@ -473,13 +489,13 @@ impl ServiceProgram for AlarmProgram {
         // ランタイムは先に預け、Stopped の報告の後で落とす（サイドカーと同じ）。
         let runtime = ctx.hold_until_stopped(runtime);
         let result = runtime.block_on(async {
-            let server = banto_alarm_server_core::start(config).await?;
+            let server = banto_alarm_server_core::start_with_tls(config, tls).await?;
             // 起動中に STOP / PRESHUTDOWN が来ていたら Running を報告せず、そのまま止める。
             if ctx.report_running() {
-                eprintln!(
-                    "{LABEL}: Windows サービスとして起動しました（http://{}）",
-                    server.local_addr()
-                );
+                eprintln!("{LABEL}: Windows サービスとして起動しました");
+                for line in server.started_lines() {
+                    eprintln!("{LABEL}: {line}");
+                }
             }
             let notice = ctx.stopped().await;
             eprintln!("{LABEL}: 停止します（{:?}）", notice.signal);

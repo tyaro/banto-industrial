@@ -18,7 +18,9 @@
 //! banto-alarm-server run-service                              （SCM だけが呼ぶ）
 //! ```
 //!
-//! - 引数なし / `run`: コンソールで動かす（Ctrl-C で止まる）。画面は無い（設計 U4）。
+//! - 引数なし / `run`: コンソールで動かす（Ctrl-C で止まる）。画面は無い（設計 U4）。設定に
+//!   `tls_listen` があれば TLS でも待ち受ける（P7b-3。身元は `prepare-tls` の置き場の `tls\` か
+//!   設定の `[tls]`。無い・期限切れ・まだ有効でないなら起動しない、30 日以内なら起動の行で警告）。
 //! - **置き場**（P7a、`banto_alarm_server_core::place`）: 引数が無ければ既定の置き場
 //!   `%ProgramData%\BantoAlarmServer\`（設定ファイルとデータ）を使い、SYSTEM と Administrators
 //!   だけが開ける置き場でなければ起動しない（管理者の PowerShell で実行する）。`--data-dir`・
@@ -37,7 +39,8 @@
 //!   サポートする復元はこれだけで、DB のファイルを手でコピーして戻すのはサポートしない。
 //! - `prepare-tls`（管理者、P7b-2）: 待ち受けの TLS の鍵（ECDSA P-256）と自己署名の証明書を、
 //!   置き場の `tls\` に作る（`banto_alarm_server_core::place::tls`）。SAN はコンピューター名
-//!   （`computer_name`）と `--dns`・`--ip` で足したもの。既にあれば断り、`--replace` で置き換える
+//!   （`computer_name`）と `--dns`・`--ip` で足したものと、ループバックの `localhost`・`127.0.0.1`
+//!   （P7b-3。同じ PC の SCADA もループバックの TLS でつなげるように）。既にあれば断り、`--replace` で置き換える
 //!   （古い指紋と新しい指紋を出す）。最後に読む側と同じ確かめを通してから、SHA-256 の指紋
 //!   （コロン区切りと区切りなし）・SAN・期限を出す。SCADA はこの指紋で固定する。
 //! - `tls-fingerprint`（管理者、P7b-2）: 待ち受けに使う鍵と証明書（設定の `[tls]` があれば
@@ -63,7 +66,9 @@ use banto_alarm_server_core::config::CliArgs;
 use banto_alarm_server_core::first_admin::{self, NewAdmin};
 use banto_alarm_server_core::place::{self, PlaceGuard, Protection, ALLOW_UNPROTECTED_ARG};
 use banto_alarm_server_core::restore;
-use banto_alarm_server_core::tls_identity::{dedup_sans, identity_lines, SanEntry, Validity};
+use banto_alarm_server_core::tls_identity::{
+    dedup_sans, identity_lines, loopback_sans, CheckedIdentity, SanEntry, Validity,
+};
 use banto_alarm_server_core::{run, Config};
 
 fn main() {
@@ -120,6 +125,11 @@ fn main() {
         Some(loaded) => loaded,
         None => std::process::exit(1),
     };
+    // TLS の待ち受け（`tls_listen`）の身元。期限切れ・まだ有効でなければ起動しない（P7b-3）。
+    let tls = match listen_identity(&args, &config, protection) {
+        Ok(tls) => tls,
+        Err(()) => std::process::exit(1),
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -127,7 +137,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let result = runtime.block_on(run(config, async {
+    let result = runtime.block_on(run(config, tls, async {
         // Ctrl-C を待てないのは異常なので、そのときはすぐ止める側に倒す（sink と同じ）。
         if tokio::signal::ctrl_c().await.is_err() {
             eprintln!("banto-alarm-server: Ctrl-C の待受に失敗しました");
@@ -156,6 +166,25 @@ fn load_config(cli: &CliArgs, protection: Protection) -> Option<(Config, PlaceGu
                 eprintln!("banto-alarm-server: {line}");
             }
             None
+        }
+    }
+}
+
+/// `tls_listen` があれば TLS の身元を確かめて読む（`place::tls::listen_identity`。失敗なら
+/// 理由と直し方の行を出して `Err`）。30 日以内に切れるなら起動の行で警告する（core）。
+fn listen_identity(
+    cli: &CliArgs,
+    config: &Config,
+    protection: Protection,
+) -> Result<Option<CheckedIdentity>, ()> {
+    use banto_alarm_server_core::place::tls;
+    match tls::listen_identity(cli, config, protection, tls::now_unix()) {
+        Ok(loaded) => Ok(loaded.map(|loaded| loaded.identity)),
+        Err(err) => {
+            for line in err.lines() {
+                eprintln!("banto-alarm-server: {line}");
+            }
+            Err(())
         }
     }
 }
@@ -434,7 +463,7 @@ fn parse_tls_args(
 }
 
 /// 証明書の SAN: コンピューター名（使えない形なら警告して飛ばす）と `--dns`・`--ip`（使えない
-/// 形なら引数の誤り）。
+/// 形なら引数の誤り）、最後にループバックの `localhost`・`127.0.0.1`（P7b-3。重複は除く）。
 fn tls_sans(
     args: &TlsArgs,
     computer_names: Vec<String>,
@@ -455,6 +484,7 @@ fn tls_sans(
     for ip in &args.ip {
         sans.push(SanEntry::ip(ip)?);
     }
+    sans.extend(loopback_sans());
     Ok((dedup_sans(sans), warnings))
 }
 
@@ -479,9 +509,11 @@ fn prepare_tls(args: Vec<OsString>) -> i32 {
     for warning in warnings {
         eprintln!("banto-alarm-server: 警告: {warning}");
     }
-    if sans.is_empty() {
+    // ループバックだけでは LAN の SCADA が名前を確かめられないので、今までどおり断る。
+    let loopback = loopback_sans();
+    if sans.iter().all(|san| loopback.contains(san)) {
         eprintln!(
-            "banto-alarm-server: 証明書の SAN がありません。--dns <名前> か --ip <IPv4> で指定します。何も作っていません"
+            "banto-alarm-server: 証明書の SAN がループバックのほかにありません。--dns <名前> か --ip <IPv4> で指定します。何も作っていません"
         );
         return 1;
     }
@@ -840,10 +872,29 @@ mod tests {
             tls_sans(&args, vec!["PC-01".into(), "alarm.example".into()]).unwrap();
         assert!(warnings.is_empty());
         let names: Vec<String> = sans.iter().map(ToString::to_string).collect();
-        assert_eq!(names, vec!["DNS:pc-01", "DNS:alarm.example", "IP:10.0.0.1"]);
-        // 使えないコンピューター名は警告して飛ばし、使えない引数は誤り。
+        assert_eq!(
+            names,
+            vec![
+                "DNS:pc-01",
+                "DNS:alarm.example",
+                "IP:10.0.0.1",
+                "DNS:localhost",
+                "IP:127.0.0.1"
+            ]
+        );
+        // ループバックを引数でも書いたら 1 つにまとめる。
+        let twice = TlsArgs {
+            dns: vec!["LOCALHOST".into()],
+            ip: vec!["127.0.0.1".into()],
+            ..TlsArgs::default()
+        };
+        let (sans, _) = tls_sans(&twice, Vec::new()).unwrap();
+        let names: Vec<String> = sans.iter().map(ToString::to_string).collect();
+        assert_eq!(names, vec!["DNS:localhost", "IP:127.0.0.1"]);
+        // 使えないコンピューター名は警告して飛ばし（ループバックだけ残る）、使えない引数は誤り。
         let (sans, warnings) = tls_sans(&TlsArgs::default(), vec!["PC_01".into()]).unwrap();
-        assert!(sans.is_empty());
+        let names: Vec<String> = sans.iter().map(ToString::to_string).collect();
+        assert_eq!(names, vec!["DNS:localhost", "IP:127.0.0.1"]);
         assert_eq!(warnings.len(), 1);
         let bad = TlsArgs {
             ip: vec!["0.0.0.0".into()],
