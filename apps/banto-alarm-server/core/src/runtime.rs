@@ -141,7 +141,8 @@ pub enum HubConnection {
 pub enum AlarmInput {
     Value(HubValue),
     Connection(HubConnection),
-    /// 見ている回の ACK（P4 の API の前。試験は口へ直接入れる）。
+    /// 見ている回の ACK。`user` は押した人の利用者名（[`crate::ack`] がログインのセッションから
+    /// 入れる。イベントの `actor`）。
     Ack {
         condition: String,
         occurrence: String,
