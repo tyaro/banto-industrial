@@ -304,7 +304,8 @@ temp-scada の段階 3 §4 の形をそのまま使う。
   6. 置き場に Users の読み取りを足す（`icacls … /grant Users:R`）→ `Start-Service` が終了コード 2 で止まる → コンソールの `run` で理由の行 → `prepare-place` で直る。
   7. 止めた状態で、既存のログに Users の読み書きを足す（`icacls $env:ProgramData\BantoAlarmServer\logs\banto-alarm-server-service.log /grant Users:M`）→ `Start-Service` が終了コード 2 で止まり、ログの末尾が増えていない（追記していない）→ コンソールの `run` で「置き場の中の … が保護されていません」の行 → `prepare-place` で直り（「DB・ログ・バックアップなど N 個」の行）、`Start-Service` で起動の行が追記される。`logs` のフォルダにも同じ（`icacls …\logs /grant Users:M`）。
   8. 止めた状態で、DB に Users の読み書きを足す（`icacls …\alarm-server.db /grant Users:M`）→ `Start-Service` が終了コード 2、`run`・`create-admin` も DB を開かずに断る → `prepare-place` で直る。DB をハードリンクにした場合（`New-Item -ItemType HardLink` で置き場の外の名前を付ける）は、起動も `prepare-place` も断り、何も書き換えない（置き場の外の名前の ACL がそのまま）。
-  9. `.\banto-alarm-server.exe uninstall` → 登録が消え、置き場は残る。
+  9. 別の管理者のアカウントで設定ファイルを編集して所有者をその管理者にする → 自分の昇格した PowerShell で `prepare-place` が「所有者（…）が SYSTEM・Administrators・あなたではありません」の行で断り、置き場も子も何も書き換えない（2026-12-09 オーナー: 別の管理者が所有する設定ファイルは自動で直さない線引きを採る）。**直すのは警報サーバーを預かる管理者**で、設定ファイルの中身（`hub_id`・`[hub]` の `url`・`api_key`）が意図したものかを目で確かめてから、`icacls "$env:ProgramData\BantoAlarmServer\banto-alarm-server.toml" /setowner Administrators` で所有者を Administrators に移し、`prepare-place` を実行し直す（中身に覚えが無ければ所有者を移さず、ファイルを消して作り直し、`[hub]` の API キーを Hub で失効・再発行する）。
+  10. `.\banto-alarm-server.exe uninstall` → 登録が消え、置き場は残る。
 - **残り**: P7b（TLS と LAN での待ち受け。ループバックの平文 HTTP の Hub への接続を断るか〔サイドカーは断る〕も揃える）、P7c（インストーラへの同梱・サービスで P6 と同じ一巡の受入・Windows の配布での非表示の入力の受入）。ログの行ごとの時刻、診断ファイルのホストの種別（サービスも `console` のまま）は後で。
 
 ## 7. 確認の状態と履歴の置き場
