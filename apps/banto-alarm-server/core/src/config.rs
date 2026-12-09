@@ -648,6 +648,56 @@ tls_pinned_certs = [\"x\"]
         std::fs::read_to_string(&cert).unwrap()
     }
 
+    /// 雛形の `from` がちょうど 1 回だけ現れることを確かめて `to` に置き換える。
+    fn replace_once(body: &str, from: &str, to: &str) -> String {
+        assert_eq!(body.matches(from).count(), 1, "雛形が変わった: {from}");
+        body.replacen(from, to, 1)
+    }
+
+    #[test]
+    fn the_bundled_example_is_refused_as_is_and_loads_once_filled_in() {
+        const EXAMPLE: &str = include_str!("../../host/assets/banto-alarm-server.toml.example");
+        let dir = tempfile::tempdir().unwrap();
+        let cli = CliArgs {
+            config: None,
+            data_dir: Some(dir.path().to_path_buf()),
+        };
+
+        // 1. そのままは空の hub_id で断られる。
+        write(dir.path(), EXAMPLE);
+        let err = Config::load(&cli).unwrap_err();
+        assert!(matches!(err, ConfigError::EmptyHubId), "{err}");
+
+        // 2. 必須の 3 つを埋めると読める。
+        let pem = temporary_cert_pem();
+        let filled = replace_once(EXAMPLE, "hub_id = \"\"", "hub_id = \"hub-a\"");
+        let filled = replace_once(&filled, "api_key = \"\"", "api_key = \"bh_test.key\"");
+        let filled = replace_once(
+            &filled,
+            "tls_pinned_certs = []",
+            &format!(
+                "tls_pinned_certs = [\"\"\"
+{pem}\"\"\"]"
+            ),
+        );
+        write(dir.path(), &filled);
+        let config = Config::load(&cli).unwrap();
+        assert_eq!(config.hub_id.as_deref(), Some("hub-a"));
+        assert_eq!(config.hub.as_ref().unwrap().url, "https://127.0.0.1:8723");
+        assert_eq!(config.tls_listen, None);
+        assert_eq!(config.listen, DEFAULT_LISTEN.parse().unwrap());
+
+        // 3. コメントの tls_listen の例もそのまま通る。
+        let with_tls = replace_once(
+            &filled,
+            "# tls_listen = \"0.0.0.0:8726\"",
+            "tls_listen = \"0.0.0.0:8726\"",
+        );
+        write(dir.path(), &with_tls);
+        let config = Config::load(&cli).unwrap();
+        assert_eq!(config.tls_listen, Some("0.0.0.0:8726".parse().unwrap()));
+    }
+
     #[test]
     fn loopback_plain_http_to_the_hub_is_refused_but_another_host_is_allowed() {
         for url in [
