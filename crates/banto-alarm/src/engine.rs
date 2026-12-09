@@ -55,12 +55,14 @@ pub enum Input {
     Value { tag: String, sample: Sample },
     /// タイマーの満了。満了の時刻が `now.mono_ms` 以下の待ちをすべて判定する。
     TimerExpired,
-    /// 見ている回の ACK。
+    /// 見ている回の ACK。`user` は表示用の名前、`account_id` は押した人の変わらない
+    /// アカウントの id（host の利用者の id。分からなければ `None`）。
     Ack {
         condition: String,
         occurrence: String,
         recurrence: u32,
         user: String,
+        account_id: Option<i64>,
     },
     /// Engine 単位の評価不能の始まり（`Some`）・終わり（`None`）。
     EngineAvailability {
@@ -118,6 +120,10 @@ pub enum EventKind {
     },
     Acked {
         user: String,
+        /// 押した人のアカウントの id（[`Input::Ack`] の物）。同じ名前のアカウントを消して
+        /// 作り直しても区別できるよう、名前と別に残す。`None` は id 不明。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account_id: Option<i64>,
     },
     AutoAcked,
     UnavailableStarted {
@@ -394,12 +400,19 @@ impl Engine {
                 occurrence,
                 recurrence,
                 user,
+                account_id,
             } => {
                 let outcome = match settled(&next, condition) {
                     None => AckOutcome::NotFound,
                     Some(mut state) => {
-                        let outcome =
-                            work.ack(condition, &mut state, occurrence, *recurrence, user);
+                        let outcome = work.ack(
+                            condition,
+                            &mut state,
+                            occurrence,
+                            *recurrence,
+                            user,
+                            *account_id,
+                        );
                         next.insert(condition.clone(), Some(state));
                         outcome
                     }
@@ -726,6 +739,7 @@ impl Work<'_> {
         occurrence: &str,
         recurrence: u32,
         user: &str,
+        account_id: Option<i64>,
     ) -> AckOutcome {
         if state.occurrence.as_deref() != Some(occurrence) || state.recurrence != recurrence {
             return AckOutcome::OtherOccurrence;
@@ -738,6 +752,7 @@ impl Work<'_> {
             Some((id, state)),
             EventKind::Acked {
                 user: user.to_owned(),
+                account_id,
             },
         );
         AckOutcome::Accepted

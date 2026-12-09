@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use banto_alarm::{EngineUnavailable, Input};
 
+use crate::ack::{self, AckState};
 use crate::alarms::{self, AlarmsState, Snapshot};
 use crate::api::{self, AppState, EngineStatus, HubLinkStatus, Status};
 use crate::auth::Auth;
@@ -324,6 +325,33 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
             tokio::sync::broadcast::channel(1).0,
         ),
     };
+    // Hub の購読（定義と `[hub]` があるとき、または差し替えたとき）。
+    let tags = specs.as_ref().map(hub::referenced_tags).unwrap_or_default();
+    let bit_only = specs.as_ref().map(hub::bit_only_tags).unwrap_or_default();
+    let link = match (link, &config.hub, &runtime) {
+        (Some(link), _, Some(_)) => Some(link),
+        (None, Some(hub_config), Some(_)) => match HubLink::tagclient(hub_config, &tags) {
+            Ok(link) => Some(link),
+            Err(err) => {
+                pool.close().await;
+                return Err(err.into());
+            }
+        },
+        (_, None, Some(_)) => {
+            eprintln!(
+                "banto-alarm-server: [hub] が設定されていないので Hub を購読しません（判定は未接続のまま）"
+            );
+            None
+        }
+        _ => None,
+    };
+
+    // 判定の task は待ち受けの前に動かす（ACK の口が入力の口を持つため、P4c-1）。
+    let engine = runtime.map(|runtime| {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (input, task) = runtime::spawn(runtime, clock, stopped);
+        EngineTask { input, stop, task }
+    });
     let (stream_shutdown, stream_shutdown_rx) = watch::channel(false);
     let app = api::router(
         Arc::new(AppState {
@@ -341,38 +369,17 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
             shutdown: stream_shutdown_rx,
         },
         &auth,
+    ))
+    .merge(ack::router(
+        AckState {
+            input: engine.as_ref().map(|engine| engine.input.clone()),
+        },
+        &auth,
     ));
     // 相手のアドレス（`ConnectInfo<SocketAddr>`）は banto の `serve` が渡す。ログインの
     // 締め出し（banto の `RateLimitPolicy`）の鍵に使う。
     let http = bound.serve(app);
 
-    // Hub の購読（定義と `[hub]` があるとき、または差し替えたとき）。
-    let tags = specs.as_ref().map(hub::referenced_tags).unwrap_or_default();
-    let bit_only = specs.as_ref().map(hub::bit_only_tags).unwrap_or_default();
-    let link = match (link, &config.hub, &runtime) {
-        (Some(link), _, Some(_)) => Some(link),
-        (None, Some(hub_config), Some(_)) => match HubLink::tagclient(hub_config, &tags) {
-            Ok(link) => Some(link),
-            Err(err) => {
-                let _ = http.stop().await;
-                pool.close().await;
-                return Err(err.into());
-            }
-        },
-        (_, None, Some(_)) => {
-            eprintln!(
-                "banto-alarm-server: [hub] が設定されていないので Hub を購読しません（判定は未接続のまま）"
-            );
-            None
-        }
-        _ => None,
-    };
-
-    let engine = runtime.map(|runtime| {
-        let (stop, stopped) = oneshot::channel::<()>();
-        let (input, task) = runtime::spawn(runtime, clock, stopped);
-        EngineTask { input, stop, task }
-    });
     let bridge = match (link, &engine, &config.hub_id) {
         (Some(link), Some(engine), Some(hub_id)) => Some(hub::spawn_bridge(
             link,

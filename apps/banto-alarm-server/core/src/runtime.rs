@@ -141,12 +141,15 @@ pub enum HubConnection {
 pub enum AlarmInput {
     Value(HubValue),
     Connection(HubConnection),
-    /// 見ている回の ACK（P4 の API の前。試験は口へ直接入れる）。
+    /// 見ている回の ACK。`user` は押した人の利用者名、`account_id` はそのアカウントの
+    /// `users.id`（どちらも [`crate::ack`] がログインのセッションから入れる。イベントの
+    /// `actor`・`actor_account_id`）。
     Ack {
         condition: String,
         occurrence: String,
         recurrence: u32,
         user: String,
+        account_id: Option<i64>,
     },
 }
 
@@ -176,11 +179,13 @@ impl AlarmInput {
                 occurrence,
                 recurrence,
                 user,
+                account_id,
             } => Input::Ack {
                 condition: condition.clone(),
                 occurrence: occurrence.clone(),
                 recurrence: *recurrence,
                 user: user.clone(),
+                account_id: *account_id,
             },
         }
     }
@@ -204,6 +209,9 @@ pub enum ProcessError {
     Step(#[from] StepError),
     #[error("判定の結果を保存できません（前の状態のまま）: {0}")]
     Store(#[from] StoreError),
+    /// 別の Hub を検出している間の ACK（設計 §6「P4c-1 で決めたこと」）。何も当てない。
+    #[error("別の Hub を検出している間は ACK を受けません")]
+    HubMismatch,
 }
 
 /// 単調時計の起点と壁時計。
@@ -455,6 +463,12 @@ impl AlarmRuntime {
                         return Err(err);
                     }
                 }
+                // 境目が残っていないので Engine の状態は届いた通信の状態のとおり。別の Hub を
+                // 検出している間は、画面と現場の対応が保証できないので断る（同じ Hub の
+                // 切断・受信の途絶の間は受ける。既に発報した同じ回の確認のため）。
+                if self.engine.unavailable() == Some(EngineUnavailable::HubMismatch) {
+                    return Err(ProcessError::HubMismatch);
+                }
                 self.process_with(now, &input.to_engine_input(), Disposition::Keep)
                     .await
             }
@@ -587,7 +601,7 @@ impl AlarmRuntime {
                 }
                 Err(ProcessError::Store(err))
             }
-            Err(err @ ProcessError::Step(_)) => Err(err),
+            Err(err @ (ProcessError::Step(_) | ProcessError::HubMismatch)) => Err(err),
         };
         self.publish_status();
         match committed_change {
@@ -843,6 +857,8 @@ pub fn spawn(
                     let result = runtime.apply(clock.now(), &envelope.input).await;
                     match &result {
                         Ok(_) => retry_at = None,
+                        // 断った ACK（呼んだ人に結果で返す。判定の失敗ではない）。
+                        Err(ProcessError::HubMismatch) => {}
                         Err(err) => {
                             eprintln!("banto-alarm-server: 入力を判定できません: {err}");
                             if matches!(err, ProcessError::Store(_)) {
