@@ -55,14 +55,17 @@ pub enum Input {
     Value { tag: String, sample: Sample },
     /// タイマーの満了。満了の時刻が `now.mono_ms` 以下の待ちをすべて判定する。
     TimerExpired,
-    /// 見ている回の ACK。`user` は表示用の名前、`account_id` は押した人の変わらない
-    /// アカウントの id（host の利用者の id。分からなければ `None`）。
+    /// 見ている回の ACK。`user` は表示用の名前、`account_id` は押した人のアカウントの id
+    /// （host の利用者の id。分からなければ `None`）、`account_uid` は使い回さないアカウントの
+    /// 識別子（host の DB を戻して id の採番が戻っても別人と重ならない物。分からなければ
+    /// `None`）。
     Ack {
         condition: String,
         occurrence: String,
         recurrence: u32,
         user: String,
         account_id: Option<i64>,
+        account_uid: Option<String>,
     },
     /// Engine 単位の評価不能の始まり（`Some`）・終わり（`None`）。
     EngineAvailability {
@@ -124,6 +127,10 @@ pub enum EventKind {
         /// 作り直しても区別できるよう、名前と別に残す。`None` は id 不明。
         #[serde(skip_serializing_if = "Option::is_none")]
         account_id: Option<i64>,
+        /// 押した人の使い回さないアカウントの識別子（[`Input::Ack`] の物）。host の DB を
+        /// 戻して `account_id` の採番が戻っても、別人と取り違えない。`None` は不明。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account_uid: Option<String>,
     },
     AutoAcked,
     UnavailableStarted {
@@ -401,6 +408,7 @@ impl Engine {
                 recurrence,
                 user,
                 account_id,
+                account_uid,
             } => {
                 let outcome = match settled(&next, condition) {
                     None => AckOutcome::NotFound,
@@ -410,8 +418,11 @@ impl Engine {
                             &mut state,
                             occurrence,
                             *recurrence,
-                            user,
-                            *account_id,
+                            EventKind::Acked {
+                                user: user.clone(),
+                                account_id: *account_id,
+                                account_uid: account_uid.clone(),
+                            },
                         );
                         next.insert(condition.clone(), Some(state));
                         outcome
@@ -738,8 +749,7 @@ impl Work<'_> {
         state: &mut ConditionState,
         occurrence: &str,
         recurrence: u32,
-        user: &str,
-        account_id: Option<i64>,
+        acked: EventKind,
     ) -> AckOutcome {
         if state.occurrence.as_deref() != Some(occurrence) || state.recurrence != recurrence {
             return AckOutcome::OtherOccurrence;
@@ -748,13 +758,7 @@ impl Work<'_> {
             return AckOutcome::AlreadyAcked;
         }
         state.acked = true;
-        self.push(
-            Some((id, state)),
-            EventKind::Acked {
-                user: user.to_owned(),
-                account_id,
-            },
-        );
+        self.push(Some((id, state)), acked);
         AckOutcome::Accepted
     }
 }

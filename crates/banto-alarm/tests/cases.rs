@@ -77,6 +77,7 @@ fn input(value: &Value) -> Input {
             recurrence: value["recurrence"].as_u64().unwrap() as u32,
             user: text("user"),
             account_id: value["accountId"].as_i64(),
+            account_uid: value["accountUid"].as_str().map(str::to_owned),
         },
         "engine" => Input::EngineAvailability {
             unavailable: serde_json::from_value(value["unavailable"].clone()).unwrap(),

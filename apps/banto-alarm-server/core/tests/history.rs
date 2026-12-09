@@ -823,6 +823,8 @@ async fn the_history_and_catch_up_carry_the_ack_account_id() {
             .clone();
         assert_eq!(acked["actor"], "op1");
         assert!(acked["actor_account_id"].is_i64(), "{acked}");
+        let (_, uid) = account(dir.path(), "op1").await;
+        assert_eq!(acked["actor_account_uid"], uid.as_str(), "{acked}");
         let other = page["events"]
             .as_array()
             .unwrap()
@@ -830,8 +832,215 @@ async fn the_history_and_catch_up_carry_the_ack_account_id() {
             .find(|e| e["kind"] != "acked");
         if let Some(other) = other {
             assert_eq!(other["actor_account_id"], Value::Null);
+            assert_eq!(other["actor_account_uid"], Value::Null);
         }
     }
+    server.shutdown().await.unwrap();
+}
+
+/// 利用者 `username` の (`users.id`, `users.account_uid`)。
+async fn account(dir: &Path, username: &str) -> (i64, String) {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let row = sqlx::query_as("SELECT id, account_uid FROM users WHERE username = ?")
+        .bind(username)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    row
+}
+
+/// `alarm-1` を復帰させてから発報し直し（新しい回）、`token` の利用者でその回を ACK する。
+async fn reoccur_and_ack_alarm_1(server: &RunningServer, token: &str) {
+    let addr = server.local_addr();
+    let input = server.input().unwrap();
+    input.request(bit_value("T1", false)).await.unwrap();
+    input.request(bit_value("T1", true)).await.unwrap();
+    let (code, body) = session_call(addr, "GET", alarms::SNAPSHOT_PATH, token, None).await;
+    assert_eq!(code, 200, "{body}");
+    let snapshot: Value = serde_json::from_str(&body).unwrap();
+    let c = snapshot["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "alarm-1")
+        .unwrap()
+        .clone();
+    let (code, body) = session_call(
+        addr,
+        "POST",
+        ACK_PATH,
+        token,
+        Some(&json!({ "items": [{ "id": "alarm-1", "occurrence": c["occurrence"], "recurrence": c["recurrence"] }] })),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["results"][0]["result"],
+        "accepted",
+        "{body}"
+    );
+}
+
+/// 追いつきの口で最初から全部取り、ACK のイベントを (通番, actor, actor_account_id,
+/// actor_account_uid) で返す。
+async fn acked_events(addr: SocketAddr, key: &str) -> Vec<(i64, String, i64, String)> {
+    let page = get(addr, key, &format!("{EVENTS_PATH}?limit=1000")).await;
+    assert_eq!(page["more"], false, "{page}");
+    page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "acked")
+        .map(|e| {
+            (
+                e["seq"].as_i64().unwrap(),
+                e["actor"].as_str().unwrap().to_owned(),
+                e["actor_account_id"].as_i64().unwrap(),
+                e["actor_account_uid"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// 自動の確認（`ackMode: "autoOnReturn"` の復帰で出る `autoAcked`）も種類で絞れる
+/// （Codex の指摘、2026-12-09。前は `EVENT_KINDS` に無く 400 だった）。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_filters_auto_acked_events_by_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    run_create_admin(dir.path(), ADMIN).await.unwrap();
+    std::fs::write(
+        dir.path().join(DEFINITIONS_FILE_NAME),
+        r#"{"alarms":{
+            "alarm-1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"onDelayMs":0,"ackMode":"manual"},
+            "alarm-3":{"source":{"kind":"bit","tag":"T3","activeWhen":true},"onDelayMs":0,"ackMode":"autoOnReturn"}
+        }}"#,
+    )
+    .unwrap();
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    let key = read_key(addr, &admin).await;
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    // alarm-3: 発報 → 未確認のまま復帰（自動の確認）。alarm-1: 発報 → 手で ACK。
+    input.request(bit_value("T3", true)).await.unwrap();
+    input.request(bit_value("T3", false)).await.unwrap();
+    reoccur_and_ack_alarm_1(&server, &op).await;
+
+    let kinds = |page: &Value| -> Vec<(String, String)> {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap().to_owned(),
+                    e["alarm_id"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let page = get(addr, &key, &format!("{HISTORY_PATH}?kind=autoAcked")).await;
+    assert_eq!(
+        kinds(&page),
+        [("autoAcked".to_owned(), "alarm-3".to_owned())],
+        "{page}"
+    );
+    let page = get(addr, &key, &format!("{HISTORY_PATH}?kind=acked,autoAcked")).await;
+    let mut got = kinds(&page);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("acked".to_owned(), "alarm-1".to_owned()),
+            ("autoAcked".to_owned(), "alarm-3".to_owned()),
+        ],
+        "{page}"
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// オーナーの引き継ぎ（2026-12-09、#1488 の再レビュー）: 古い DB に戻すと `users.id` の
+/// 採番も戻る。利用者 A で ACK → バックアップ → 利用者 B を作り ACK（`users.id` が N）→
+/// 戻す → 利用者 C を作る（`users.id` が N に重なる）→ C で ACK。B と C の ACK は
+/// `actor_account_id` が同じ N でも `actor_account_uid`（使い回さない識別子）が違い、戻した
+/// 後に元の A の ACK を読み直しても uid は A のまま。長期の集約で操作者を同定する鍵は
+/// `actor_account_uid`（設計 §6「P4c-1 で決めたこと」）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_rewinds_user_ids_but_the_ack_account_uid_keeps_operators_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let backups = tempfile::tempdir().unwrap();
+    let backup = backups.path().join("alarm-a.db");
+    // 利用者 A（op1）の ACK は server_with_events の中。
+    let (server, admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let (a_id, a_uid) = account(dir.path(), "op1").await;
+    assert_eq!(a_uid.len(), 32, "{a_uid}");
+    assert!(a_uid
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    let before = acked_events(addr, &key).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    let (a_seq, _, _, _) = before[0].clone();
+    assert_eq!(before[0], (a_seq, "op1".to_owned(), a_id, a_uid.clone()));
+    backup_to(dir.path(), &backup).await;
+
+    // 利用者 B（op2）を作って ACK する。取り手はこの ACK を読んで集約した。
+    let op2 = user(addr, &admin, "op2", &["alarm.read", "alarm.ack"]).await;
+    let (b_id, b_uid) = account(dir.path(), "op2").await;
+    reoccur_and_ack_alarm_1(&server, &op2).await;
+    let b_ack = acked_events(addr, &key)
+        .await
+        .into_iter()
+        .find(|e| e.1 == "op2")
+        .expect("B の ACK");
+    assert_eq!((b_ack.2, b_ack.3.clone()), (b_id, b_uid.clone()));
+    server.shutdown().await.unwrap();
+
+    // 戻す（B は戻した DB に居ない）。
+    restore::run_restore(dir.path(), &backup).await.unwrap();
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    server
+        .input()
+        .unwrap()
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+
+    // 利用者 C（op3）を作る: 採番が戻り、B と同じ `users.id` になる。
+    let op3 = user(addr, &admin, "op3", &["alarm.read", "alarm.ack"]).await;
+    let (c_id, c_uid) = account(dir.path(), "op3").await;
+    assert_eq!(c_id, b_id, "戻した DB は users.id の採番も戻る");
+    assert_ne!(c_uid, b_uid);
+    reoccur_and_ack_alarm_1(&server, &op3).await;
+
+    let after = acked_events(addr, &key).await;
+    // 元の A の ACK は読み直しても操作者が変わらない。
+    let a_again = after
+        .iter()
+        .find(|e| e.0 == a_seq)
+        .expect("A の ACK")
+        .clone();
+    assert_eq!(a_again, (a_seq, "op1".to_owned(), a_id, a_uid.clone()));
+    // C の ACK は B と同じ id でも uid が違う（集約で B と混ざらない）。
+    let c_ack = after
+        .iter()
+        .find(|e| e.1 == "op3")
+        .expect("C の ACK")
+        .clone();
+    assert_eq!(c_ack.2, b_ack.2);
+    assert_eq!(c_ack.3, c_uid);
+    assert_ne!(c_ack.3, b_ack.3);
+    assert!(after.iter().all(|e| e.1 != "op2"), "{after:?}");
     server.shutdown().await.unwrap();
 }
 

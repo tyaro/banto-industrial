@@ -34,8 +34,11 @@
 //! ## ACK の押した人（A8）
 //!
 //! ACK の口（P4c）は [`AckOperator`] を引数に取る。押した人は **banto の `require_auth` が
-//! 確かめたログインのセッション**のアカウント（`users.id`・利用者名）だけから作り、要求の
-//! 本文・ヘッダーの利用者名は使わない。API キーの要求は ACK できない（403）。SCADA は
+//! 確かめたログインのセッション**のアカウント（`users.id`・`users.account_uid`・利用者名）
+//! だけから作り、要求の本文・ヘッダーの利用者名は使わない。`account_uid` は banto の
+//! セッションの `Identity.account_id`（ログインのときに `users` から載せた物）で、無い
+//! セッションは押した人を同定できないので断る（403、閉じる側）。API キーの要求は ACK
+//! できない（403）。SCADA は
 //! 端末の接続（API キーか読むだけのセッション）とは別に、押す人ごとに警報サーバーへ
 //! ログインし、そのトークンで ACK を送る。
 
@@ -212,6 +215,8 @@ pub enum Actor {
     Session {
         /// `users.id`（認証の時点のアカウント）。
         account_id: Option<i64>,
+        /// `users.account_uid`（banto の `Identity.account_id`。使い回さない識別子）。
+        account_uid: Option<String>,
         /// 利用者名（`Identity.id`）。
         username: String,
         /// この要求の時点で持っている権限（登録した物だけ）。
@@ -287,11 +292,15 @@ impl<S: Send + Sync> FromRequestParts<S> for Actor {
 /// ACK を押した人（A8、モジュール doc「ACK の押した人」）。P4c の ACK の口が引数に取る。
 /// `alarm.ack` を持つログインのセッションからだけ作れる。API キー・権限の無いセッションは
 /// 403（口に [`AlarmPermission::Ack`] の [`require_alarm_permission`] を掛ければ、拒否の
-/// 監査はそこで残る）。
+/// 監査はそこで残る）。`account_uid` の無いセッションも 403。
 #[derive(Debug, Clone)]
 pub struct AckOperator {
-    /// 押した人のアカウント（`users.id`）。
+    /// 押した人のアカウント（`users.id`。この DB の中の参照で、バックアップから戻すと
+    /// 採番が戻りうる）。
     pub account_id: i64,
+    /// 押した人の使い回さないアカウントの識別子（`users.account_uid`。banto のセッションの
+    /// `Identity.account_id`）。長期の集約で操作者を同定する鍵。
+    pub account_uid: String,
     /// 押した人の利用者名（セッションの物。要求の中の名前ではない）。
     pub username: String,
     /// 監査の主体。
@@ -306,12 +315,14 @@ impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
             Some(
                 actor @ Actor::Session {
                     account_id: Some(account_id),
+                    account_uid: Some(account_uid),
                     username,
                     audit,
                     ..
                 },
             ) if actor.allows(AlarmPermission::Ack) => Ok(Self {
                 account_id: *account_id,
+                account_uid: account_uid.clone(),
                 username: username.clone(),
                 audit: audit.clone(),
             }),
@@ -465,6 +476,7 @@ async fn attach_session_actor(mut req: Request, next: Next) -> Response {
     };
     req.extensions_mut().insert(Actor::Session {
         account_id: session.stamp.map(|stamp| stamp.account_id),
+        account_uid: session.identity.account_id.clone(),
         username: session.identity.id.clone(),
         permissions,
         audit,

@@ -142,14 +142,15 @@ pub enum AlarmInput {
     Value(HubValue),
     Connection(HubConnection),
     /// 見ている回の ACK。`user` は押した人の利用者名、`account_id` はそのアカウントの
-    /// `users.id`（どちらも [`crate::ack`] がログインのセッションから入れる。イベントの
-    /// `actor`・`actor_account_id`）。
+    /// `users.id`、`account_uid` は `users.account_uid`（どれも [`crate::ack`] がログインの
+    /// セッションから入れる。イベントの `actor`・`actor_account_id`・`actor_account_uid`）。
     Ack {
         condition: String,
         occurrence: String,
         recurrence: u32,
         user: String,
         account_id: Option<i64>,
+        account_uid: Option<String>,
     },
 }
 
@@ -180,12 +181,14 @@ impl AlarmInput {
                 recurrence,
                 user,
                 account_id,
+                account_uid,
             } => Input::Ack {
                 condition: condition.clone(),
                 occurrence: occurrence.clone(),
                 recurrence: *recurrence,
                 user: user.clone(),
                 account_id: *account_id,
+                account_uid: account_uid.clone(),
             },
         }
     }

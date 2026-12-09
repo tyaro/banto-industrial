@@ -166,8 +166,8 @@ pub async fn write_transition(
         let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
-             detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             actor_account_uid, detail) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -182,6 +182,7 @@ pub async fn write_transition(
         .bind(row.quality)
         .bind(&row.actor)
         .bind(row.actor_account_id)
+        .bind(&row.actor_account_uid)
         .bind(row.detail.to_string())
         .execute(&mut *tx)
         .await?;
@@ -209,9 +210,13 @@ pub struct StoredEvent {
     pub quality: Option<&'static str>,
     /// 人（ACK した利用者）の表示用の名前。
     pub actor: Option<String>,
-    /// 人のアカウントの id（`users.id`。発行元はこの行の履歴＝`history.history_id`）。
+    /// 人のアカウントの id（`users.id`）。この DB の中の参照で、バックアップから戻すと採番が
+    /// 戻りうるので、長期の集約で人を同定する鍵にしない（それは `actor_account_uid`）。
     /// `None` は人の無い出来事か、id 不明（名前だけの古い行）。
     pub actor_account_id: Option<i64>,
+    /// 人の使い回さないアカウントの識別子（`users.account_uid`）。長期の集約で操作者を同定する
+    /// 鍵。`None` は人の無い出来事か、不明（0104 より前の行）。
+    pub actor_account_uid: Option<String>,
     pub detail: serde_json::Value,
 }
 
@@ -242,9 +247,15 @@ impl StoredEvent {
             EventKind::Occurred { judgement, .. }
             | EventKind::Reoccurred { judgement, .. }
             | EventKind::Returned { judgement } => (Some(judgement), Some("good"), None),
-            EventKind::Acked { user, account_id } => {
-                (None, None, Some((user.clone(), *account_id)))
-            }
+            EventKind::Acked {
+                user,
+                account_id,
+                account_uid,
+            } => (
+                None,
+                None,
+                Some((user.clone(), *account_id, account_uid.clone())),
+            ),
             // 始まりだけに品質を残す（終わりは次に good の値が届いたときとは限らない）。
             EventKind::UnavailableStarted { reason } => {
                 let quality = match reason {
@@ -271,8 +282,9 @@ impl StoredEvent {
             recurrence: event.recurrence.map(i64::from),
             value,
             quality,
-            actor_account_id: actor.as_ref().and_then(|(_, id)| *id),
-            actor: actor.map(|(name, _)| name),
+            actor_account_id: actor.as_ref().and_then(|(_, id, _)| *id),
+            actor_account_uid: actor.as_ref().and_then(|(_, _, uid)| uid.clone()),
+            actor: actor.map(|(name, _, _)| name),
             detail,
         })
     }
@@ -325,12 +337,14 @@ pub async fn begin_session(pool: &SqlitePool) -> Result<SessionInfo, StoreError>
 
 /// イベントの種類の名前（`events.kind`。`banto_alarm::EventKind` の serde の名前）。
 /// 履歴の口の種類の絞り込みはこの名前だけを受ける（P4c-2）。種類を足したら（P5 の定義の
-/// 適用など）ここにも足す。
+/// 適用など）ここにも足す（`EventKind` の全種類と一致することは試験
+/// `event_kinds_match_every_engine_event_kind` が確かめる）。
 pub const EVENT_KINDS: &[&str] = &[
     "occurred",
     "reoccurred",
     "returned",
     "acked",
+    "autoAcked",
     "unavailableStarted",
     "unavailableEnded",
     "engineUnavailableStarted",
@@ -358,9 +372,14 @@ pub struct HistoryEvent {
     pub value: Option<serde_json::Value>,
     pub quality: Option<String>,
     pub actor: Option<String>,
-    /// ACK を押した人のアカウントの id（`users.id`。発行元はこの履歴＝`history_id`。
-    /// 0103 より前の行・人の操作でないイベントは `None`）。
+    /// ACK を押した人のアカウントの id（`users.id`。この DB の中の参照で、バックアップから
+    /// 戻すと採番が戻りうるので集約の鍵にしない。0103 より前の行・人の操作でないイベントは
+    /// `None`）。
     pub actor_account_id: Option<i64>,
+    /// ACK を押した人の使い回さないアカウントの識別子（`users.account_uid`）。長期の集約で
+    /// 操作者を同定する鍵（応答の今の `history_id` は、復元の前に記録した ACK の操作者の
+    /// 発行元ではない）。0104 より前の行・人の操作でないイベントは `None`。
+    pub actor_account_uid: Option<String>,
     pub detail: serde_json::Value,
 }
 
@@ -369,7 +388,8 @@ pub struct HistoryEvent {
 macro_rules! event_columns {
     () => {
         "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
-         occurrence, recurrence, value, quality, actor, actor_account_id, detail"
+         occurrence, recurrence, value, quality, actor, actor_account_id, actor_account_uid, \
+         detail"
     };
 }
 
@@ -392,6 +412,7 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
         quality: row.try_get("quality")?,
         actor: row.try_get("actor")?,
         actor_account_id: row.try_get("actor_account_id")?,
+        actor_account_uid: row.try_get("actor_account_uid")?,
         detail: serde_json::from_str(&detail)?,
     })
 }
@@ -629,6 +650,91 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `EVENT_KINDS` が `banto_alarm::EventKind` の全種類（`StoredEvent::new` が書く
+    /// `events.kind`）と一致する。`EventKind` に種類が足されると下の match が網羅でなくなって
+    /// コンパイルが落ち、番号を足して見本を足さないと試験が落ちる。
+    #[test]
+    fn event_kinds_match_every_engine_event_kind() {
+        use banto_alarm::{EndReason, EngineUnavailable, Judgement, Sound};
+        let judgement = || Judgement {
+            limit: None,
+            deadband: None,
+            value: None,
+            source_timestamp_ms: None,
+        };
+        let samples = vec![
+            EventKind::Occurred {
+                sound: Sound::Continuous,
+                judgement: judgement(),
+            },
+            EventKind::Reoccurred {
+                sound: Sound::Continuous,
+                judgement: judgement(),
+            },
+            EventKind::Returned {
+                judgement: judgement(),
+            },
+            EventKind::Acked {
+                user: "op".into(),
+                account_id: None,
+                account_uid: None,
+            },
+            EventKind::AutoAcked,
+            EventKind::UnavailableStarted {
+                reason: Unavailable::Stale,
+            },
+            EventKind::UnavailableEnded {
+                reason: Unavailable::Stale,
+            },
+            EventKind::EngineUnavailableStarted {
+                reason: EngineUnavailable::Disconnected,
+            },
+            EventKind::EngineUnavailableEnded {
+                reason: EngineUnavailable::Disconnected,
+            },
+            EventKind::Ended {
+                reason: EndReason::DefinitionDeleted,
+                unacked: false,
+            },
+        ];
+        const VARIANTS: usize = 10;
+        let mut covered: Vec<usize> = samples
+            .iter()
+            .map(|kind| match kind {
+                EventKind::Occurred { .. } => 0,
+                EventKind::Reoccurred { .. } => 1,
+                EventKind::Returned { .. } => 2,
+                EventKind::Acked { .. } => 3,
+                EventKind::AutoAcked => 4,
+                EventKind::UnavailableStarted { .. } => 5,
+                EventKind::UnavailableEnded { .. } => 6,
+                EventKind::EngineUnavailableStarted { .. } => 7,
+                EventKind::EngineUnavailableEnded { .. } => 8,
+                EventKind::Ended { .. } => 9,
+            })
+            .collect();
+        covered.sort_unstable();
+        covered.dedup();
+        assert_eq!(covered, (0..VARIANTS).collect::<Vec<_>>(), "見本が足りない");
+        let mut written: Vec<String> = samples
+            .into_iter()
+            .map(|kind| {
+                let event = Event {
+                    at_wall_ms: 0,
+                    condition: None,
+                    occurrence: None,
+                    recurrence: None,
+                    kind,
+                };
+                StoredEvent::new("e".into(), &event, false).unwrap().kind
+            })
+            .collect();
+        written.sort();
+        let mut allowed: Vec<String> = EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect();
+        allowed.sort();
+        assert_eq!(written, allowed);
+    }
 
     #[tokio::test]
     async fn the_skeleton_tables_exist_after_the_migration() {
