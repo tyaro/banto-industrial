@@ -665,23 +665,29 @@ impl AlarmRuntime {
     }
 
     /// 確定した今の状態から snapshot を作り直す。
-    fn publish_view(&self) {
+    /// 送信順の版を 1 進めた値を返す（snapshot・change・status で共通。モジュール doc の
+    /// `version`）。
+    fn publish_view(&self) -> u64 {
+        let version = self.view.borrow().version + 1;
         let snapshot = Snapshot::build(
             &self.engine,
+            version,
             &self.hub_id,
             self.status.borrow().clone(),
             self.applied.clone(),
             &self.display,
         );
         self.view.send_replace(Arc::new(snapshot));
+        version
     }
 
     /// 確定した変化: snapshot を作り直してから配信する（モジュール doc「snapshot と変化の
     /// 配信」）。受け手がいなくても、遅れていても待たない。
     fn publish_change(&self, conditions: Vec<String>, events: Vec<StoredEvent>) {
-        self.publish_view();
+        let version = self.publish_view();
         let change = Change::build(
             &self.engine,
+            version,
             self.status.borrow().clone(),
             &self.display,
             conditions,
@@ -692,12 +698,13 @@ impl AlarmRuntime {
 
     /// 連番の進まない status の変化（保存の失敗・照合し直しの進み）。
     fn publish_status_update(&self) {
-        self.publish_view();
+        let version = self.publish_view();
         let session = self.engine.session();
         let _ = self.updates.send(Update::Status(Arc::new(StatusUpdate {
             generation: session.generation,
             session_id: session.id.clone(),
             seq: self.engine.seq(),
+            version,
             engine: self.status.borrow().clone(),
         })));
     }

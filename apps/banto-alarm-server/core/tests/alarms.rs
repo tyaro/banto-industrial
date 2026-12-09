@@ -455,7 +455,11 @@ async fn a_step_that_could_not_be_stored_is_neither_in_the_snapshot_nor_in_the_s
     let before = rt.snapshot();
     assert_eq!(before.conditions[0].display, "normal");
     match updates.try_recv().unwrap() {
-        Update::Change(change) => assert_eq!(change.seq, before.seq),
+        Update::Change(change) => {
+            assert_eq!(change.seq, before.seq);
+            // 配信の版はその時の snapshot の版と同じ。
+            assert_eq!(change.version, before.version);
+        }
         other => panic!("{other:?}"),
     }
 
@@ -477,6 +481,9 @@ async fn a_step_that_could_not_be_stored_is_neither_in_the_snapshot_nor_in_the_s
         Update::Status(status) => {
             assert_eq!(status.seq, before.seq);
             assert!(status.engine.store_error.is_some());
+            // 同じ seq でも版は進み、snapshot の版と一致する（古い status を見分けられる）。
+            assert!(status.version > before.version);
+            assert_eq!(status.version, after.version);
         }
         other => panic!("{other:?}"),
     }
@@ -492,6 +499,8 @@ async fn a_step_that_could_not_be_stored_is_neither_in_the_snapshot_nor_in_the_s
         other => panic!("{other:?}"),
     };
     assert_eq!(change.seq, before.seq + 1);
+    assert!(change.version > after.version);
+    assert_eq!(change.version, rt.snapshot().version);
     assert_eq!(change.conditions[0].display, "active_unacked");
     assert_eq!(change.events[0].kind, "occurred");
     assert!(change.events[0].seq > 0);
@@ -505,22 +514,23 @@ async fn a_receiver_that_falls_behind_is_told_to_resync_and_one_that_keeps_up_se
     let mut slow = rt.updates().subscribe();
     let mut fast = rt.updates().subscribe();
     let mut fast_last = rt.snapshot().seq;
+    let mut fast_ver = rt.snapshot().version;
     let total = alarms_capacity() + 4;
     for i in 0..total {
         rt.process(at(10 + i as u64), &value(i % 2 == 0))
             .await
             .unwrap();
         // ついていく受け手: 1 つずつ、飛びなく当たる。
-        match alarms::next_step(fast.recv().await, &mut fast_last) {
+        match alarms::next_step(fast.recv().await, &mut fast_last, &mut fast_ver) {
             Step::Send(Update::Change(change)) => assert_eq!(change.seq, fast_last),
             other => panic!("{other:?}"),
         }
     }
     assert_eq!(fast_last, rt.snapshot().seq);
     // 読まなかった受け手: 送り手は止まらず、受け手は取り直しになる。
-    let mut slow_last = 0;
+    let (mut slow_last, mut slow_ver) = (0, 0);
     assert!(matches!(
-        alarms::next_step(slow.recv().await, &mut slow_last),
+        alarms::next_step(slow.recv().await, &mut slow_last, &mut slow_ver),
         Step::Resync("lagged")
     ));
 }

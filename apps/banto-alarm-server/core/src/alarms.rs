@@ -19,6 +19,12 @@
 //! 捨て、次（+1）なら当て、**飛びがあれば取り直す**。`status`（保存の失敗・照合し直しの
 //! 進みなど連番の進まない Engine の状態の変化）は `seq` を進めず、`engine` を置き換えるだけ。
 //!
+//! 同じ `seq` の中で status が何度も変わるので、snapshot・`change`・`status` には送信順の
+//! `version`（判定の task が snapshot を作り直すたびに 1 進む単調な数。起動ごとに 0 から、
+//! 世代と組で意味を持つ）も付く。受け手は、同じ世代で `status` の `version` が今持っている
+//! 版（snapshot か当てた通知の最大）以下なら捨てる（受け手の待ち行列にあった古い status で、
+//! 新しい snapshot の `engine` を巻き戻さない）。
+//!
 //! WebSocket は、つないだ直後に `snapshot` を送り、その `seq` より後の `change` だけを
 //! 続けて送る（配信の受け手を作ってから snapshot を読むので、間の変化を取りこぼさない。
 //! snapshot に入った変化は送らない）。ふつうはこの 1 本で足り、REST の snapshot は配信を
@@ -195,6 +201,8 @@ pub struct Snapshot {
     pub session_id: String,
     /// Engine の変更の連番（この snapshot に入っている最後の変化）。
     pub seq: u64,
+    /// 送信順の版（[`Change`]・[`StatusUpdate`] と共通）。
+    pub version: u64,
     pub hub_id: Option<String>,
     /// `GET /api/v1/status/detail` の `engine` と同じ形。「履歴に書けない」は `store_error`。
     pub engine: EngineStatus,
@@ -211,6 +219,7 @@ impl Snapshot {
             generation: u64::try_from(session.generation).unwrap_or(0),
             session_id: session.id.clone(),
             seq: 0,
+            version: 0,
             hub_id,
             engine: EngineStatus::not_applied(),
             applied: None,
@@ -221,6 +230,7 @@ impl Snapshot {
     /// 確定した Engine から作る。
     pub fn build(
         engine: &Engine,
+        version: u64,
         hub_id: &str,
         status: EngineStatus,
         applied: Option<AppliedDefinitions>,
@@ -231,6 +241,7 @@ impl Snapshot {
             generation: session.generation,
             session_id: session.id.clone(),
             seq: engine.seq(),
+            version,
             hub_id: Some(hub_id.to_owned()),
             engine: status,
             applied,
@@ -250,6 +261,8 @@ pub struct Change {
     pub session_id: String,
     /// 直前の `seq` + 1。
     pub seq: u64,
+    /// 送信順の版（その時の snapshot と同じ値）。
+    pub version: u64,
     /// 確定した後の Engine の状態。
     pub engine: EngineStatus,
     /// 変わった condition の確定した後の状態。
@@ -263,6 +276,7 @@ pub struct Change {
 impl Change {
     pub fn build(
         engine: &Engine,
+        version: u64,
         status: EngineStatus,
         display: &BTreeMap<String, DisplayInfo>,
         changed: Vec<String>,
@@ -283,6 +297,7 @@ impl Change {
             generation: session.generation,
             session_id: session.id.clone(),
             seq: engine.seq(),
+            version,
             engine: status,
             conditions,
             removed,
@@ -297,6 +312,8 @@ pub struct StatusUpdate {
     pub generation: u64,
     pub session_id: String,
     pub seq: u64,
+    /// 送信順の版（その時の snapshot と同じ値）。
+    pub version: u64,
     pub engine: EngineStatus,
 }
 
@@ -332,7 +349,11 @@ pub enum Step {
 
 /// 配信から 1 つ受けた結果を、送った最後の連番 `last_seq` に照らして決める（モジュール doc
 /// 「連番と受け手の規則」の送る側）。
-pub fn next_step(received: Result<Update, RecvError>, last_seq: &mut u64) -> Step {
+pub fn next_step(
+    received: Result<Update, RecvError>,
+    last_seq: &mut u64,
+    last_version: &mut u64,
+) -> Step {
     match received {
         Ok(Update::Change(change)) => {
             if change.seq <= *last_seq {
@@ -343,13 +364,17 @@ pub fn next_step(received: Result<Update, RecvError>, last_seq: &mut u64) -> Ste
                 Step::Resync("gap")
             } else {
                 *last_seq = change.seq;
+                *last_version = (*last_version).max(change.version);
                 Step::Send(Update::Change(change))
             }
         }
         Ok(Update::Status(status)) => {
-            if status.seq < *last_seq {
+            // 同じ `seq` の中でも、snapshot か送り済みの更新に反映済みの古い status は
+            // 送らない（版が今以下）。
+            if status.version <= *last_version {
                 Step::Skip
             } else {
+                *last_version = status.version;
                 Step::Send(Update::Status(status))
             }
         }
@@ -437,6 +462,7 @@ async fn run_stream(mut socket: WebSocket, state: AlarmsState, token: Option<Str
     let mut updates = state.updates.subscribe();
     let snapshot = state.view.borrow().clone();
     let mut last_seq = snapshot.seq;
+    let mut last_version = snapshot.version;
     if send(&mut socket, &Outgoing::Snapshot(&snapshot))
         .await
         .is_err()
@@ -452,7 +478,7 @@ async fn run_stream(mut socket: WebSocket, state: AlarmsState, token: Option<Str
     loop {
         tokio::select! {
             received = updates.recv() => {
-                let sent = match next_step(received, &mut last_seq) {
+                let sent = match next_step(received, &mut last_seq, &mut last_version) {
                     Step::Send(Update::Change(change)) => {
                         send(&mut socket, &Outgoing::Change(&change)).await
                     }
@@ -551,10 +577,15 @@ mod tests {
     use super::*;
 
     fn change(seq: u64) -> Update {
+        change_v(seq, seq)
+    }
+
+    fn change_v(seq: u64, version: u64) -> Update {
         Update::Change(Arc::new(Change {
             generation: 1,
             session_id: "s".into(),
             seq,
+            version,
             engine: EngineStatus::not_applied(),
             conditions: Vec::new(),
             removed: Vec::new(),
@@ -562,43 +593,91 @@ mod tests {
         }))
     }
 
-    fn status(seq: u64) -> Update {
+    fn status(seq: u64, version: u64) -> Update {
         Update::Status(Arc::new(StatusUpdate {
             generation: 1,
             session_id: "s".into(),
             seq,
+            version,
             engine: EngineStatus::not_applied(),
         }))
     }
 
     #[test]
     fn changes_in_the_snapshot_are_skipped_and_later_ones_are_sent_in_order() {
-        let mut last = 5;
-        assert!(matches!(next_step(Ok(change(4)), &mut last), Step::Skip));
-        assert!(matches!(next_step(Ok(change(5)), &mut last), Step::Skip));
-        assert!(matches!(next_step(Ok(change(6)), &mut last), Step::Send(_)));
-        assert_eq!(last, 6);
-        assert!(matches!(next_step(Ok(status(5)), &mut last), Step::Skip));
-        // 飛んだら取り直させる（当てない）。
-        let mut gapped = 6;
+        // snapshot は seq=5・version=5。
+        let (mut last, mut ver) = (5, 5);
         assert!(matches!(
-            next_step(Ok(change(8)), &mut gapped),
+            next_step(Ok(change(4)), &mut last, &mut ver),
+            Step::Skip
+        ));
+        assert!(matches!(
+            next_step(Ok(change(5)), &mut last, &mut ver),
+            Step::Skip
+        ));
+        assert!(matches!(
+            next_step(Ok(change(6)), &mut last, &mut ver),
+            Step::Send(_)
+        ));
+        assert_eq!((last, ver), (6, 6));
+        assert!(matches!(
+            next_step(Ok(status(5, 5)), &mut last, &mut ver),
+            Step::Skip
+        ));
+        // 飛んだら取り直させる（当てない）。
+        let (mut gapped, mut gver) = (6, 6);
+        assert!(matches!(
+            next_step(Ok(change(8)), &mut gapped, &mut gver),
             Step::Resync("gap")
         ));
-        assert_eq!(gapped, 6);
-        assert!(matches!(next_step(Ok(status(6)), &mut last), Step::Send(_)));
-        assert_eq!(last, 6);
+        assert_eq!((gapped, gver), (6, 6));
+        // 同じ版の status は反映済みなので送らない。新しい版なら送る。
+        assert!(matches!(
+            next_step(Ok(status(6, 6)), &mut last, &mut ver),
+            Step::Skip
+        ));
+        assert!(matches!(
+            next_step(Ok(status(6, 7)), &mut last, &mut ver),
+            Step::Send(_)
+        ));
+        assert_eq!((last, ver), (6, 7));
+    }
+
+    #[test]
+    fn a_stale_status_in_the_same_seq_does_not_roll_back_a_newer_snapshot() {
+        // 同じ seq=3 で、status が版 1（異常なし）→ 2（異常あり）→ 3 と変わった。
+        // 受け手は版 1 の通知が待ち行列にある状態で、版 2 の snapshot を読んだ。
+        let (mut last, mut ver) = (3, 2);
+        assert!(matches!(
+            next_step(Ok(status(3, 1)), &mut last, &mut ver),
+            Step::Skip
+        ));
+        assert!(matches!(
+            next_step(Ok(status(3, 2)), &mut last, &mut ver),
+            Step::Skip
+        ));
+        assert!(matches!(
+            next_step(Ok(status(3, 3)), &mut last, &mut ver),
+            Step::Send(_)
+        ));
+        assert_eq!(ver, 3);
+        // change は版が飛んでも seq の規則で送り、版を追いつかせる。
+        assert!(matches!(
+            next_step(Ok(change_v(4, 6)), &mut last, &mut ver),
+            Step::Send(_)
+        ));
+        assert_eq!((last, ver), (4, 6));
     }
 
     #[test]
     fn a_lagging_receiver_is_told_to_resync_and_a_stopped_engine_closes() {
-        let mut last = 0;
+        let (mut last, mut ver) = (0, 0);
         assert!(matches!(
-            next_step(Err(RecvError::Lagged(3)), &mut last),
+            next_step(Err(RecvError::Lagged(3)), &mut last, &mut ver),
             Step::Resync("lagged")
         ));
         assert!(matches!(
-            next_step(Err(RecvError::Closed), &mut last),
+            next_step(Err(RecvError::Closed), &mut last, &mut ver),
             Step::Closed
         ));
     }
@@ -609,9 +688,9 @@ mod tests {
         for seq in 1..=(crate::runtime::UPDATES_CAPACITY as u64 + 10) {
             let _ = tx.send(change(seq));
         }
-        let mut last = 0;
+        let (mut last, mut ver) = (0, 0);
         assert!(matches!(
-            next_step(rx.recv().await, &mut last),
+            next_step(rx.recv().await, &mut last, &mut ver),
             Step::Resync("lagged")
         ));
     }
