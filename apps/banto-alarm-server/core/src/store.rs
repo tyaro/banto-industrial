@@ -313,6 +313,254 @@ pub async fn begin_session(pool: &SqlitePool) -> Result<SessionInfo, StoreError>
     Ok(SessionInfo { id, generation })
 }
 
+/// イベントの種類の名前（`events.kind`。`banto_alarm::EventKind` の serde の名前）。
+/// 履歴の口の種類の絞り込みはこの名前だけを受ける（P4c-2）。種類を足したら（P5 の定義の
+/// 適用など）ここにも足す。
+pub const EVENT_KINDS: &[&str] = &[
+    "occurred",
+    "reoccurred",
+    "returned",
+    "acked",
+    "unavailableStarted",
+    "unavailableEnded",
+    "engineUnavailableStarted",
+    "engineUnavailableEnded",
+    "ended",
+];
+
+/// 履歴・追いつきの口が返すイベント 1 件（`events` の 1 行の全部。P4c-2）。
+///
+/// ヒストリアンが取り込むのに足りるよう、列を全部出す（`value`・`detail` は JSON の値）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryEvent {
+    /// 履歴の通番（`events.seq`）。
+    pub seq: i64,
+    /// 重複を除ける id（UUID v7）。
+    pub event_id: String,
+    pub wall_time_ms: i64,
+    pub observed_time_ms: Option<i64>,
+    pub source: String,
+    pub hub_id: Option<String>,
+    pub kind: String,
+    pub alarm_id: Option<String>,
+    pub occurrence: Option<String>,
+    pub recurrence: Option<i64>,
+    pub value: Option<serde_json::Value>,
+    pub quality: Option<String>,
+    pub actor: Option<String>,
+    pub detail: serde_json::Value,
+}
+
+fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreError> {
+    use sqlx::Row;
+    let value: Option<String> = row.try_get("value")?;
+    let detail: String = row.try_get("detail")?;
+    Ok(HistoryEvent {
+        seq: row.try_get("seq")?,
+        event_id: row.try_get("event_id")?,
+        wall_time_ms: row.try_get("wall_time_ms")?,
+        observed_time_ms: row.try_get("observed_time_ms")?,
+        source: row.try_get("source")?,
+        hub_id: row.try_get("hub_id")?,
+        kind: row.try_get("kind")?,
+        alarm_id: row.try_get("alarm_id")?,
+        occurrence: row.try_get("occurrence")?,
+        recurrence: row.try_get("recurrence")?,
+        value: value.as_deref().map(serde_json::from_str).transpose()?,
+        quality: row.try_get("quality")?,
+        actor: row.try_get("actor")?,
+        detail: serde_json::from_str(&detail)?,
+    })
+}
+
+/// 履歴の口（新しい順）の絞り込み。どれも `None`（空）なら絞らない。
+#[derive(Debug, Clone, Default)]
+pub struct HistoryFilter {
+    /// `wall_time_ms` がこれ以上（含む）。
+    pub from_ms: Option<i64>,
+    /// `wall_time_ms` がこれ未満（含まない）。
+    pub to_ms: Option<i64>,
+    /// 種類（[`EVENT_KINDS`] の名前）のどれか。空なら全部。
+    pub kinds: Vec<String>,
+    /// 警報の id。
+    pub alarm_id: Option<String>,
+    /// 通番がこれ未満（続きのカーソル）。
+    pub before: Option<i64>,
+}
+
+/// 履歴の口の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPage {
+    pub history_id: String,
+    /// 新しい順（通番の降順）。
+    pub events: Vec<HistoryEvent>,
+    /// 絞り込みに合う、もっと古いイベントがあるか。
+    pub more: bool,
+}
+
+/// 履歴を新しい順（通番の降順）に `limit` 件まで読む（`GET /api/v1/alarms/history`）。
+///
+/// 並びは通番（確定の順）。期間は壁時計の時刻（`wall_time_ms`）で絞る。
+pub async fn read_history(
+    pool: &SqlitePool,
+    filter: &HistoryFilter,
+    limit: u32,
+) -> Result<HistoryPage, StoreError> {
+    let kinds = if filter.kinds.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&filter.kinds)?)
+    };
+    let mut tx = pool.begin().await?;
+    let history_id: String =
+        sqlx::query_scalar("SELECT history_id FROM history WHERE singleton = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    let rows = sqlx::query(
+        "SELECT seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, \
+         kind, alarm_id, occurrence, recurrence, value, quality, actor, detail FROM events \
+         WHERE (?1 IS NULL OR wall_time_ms >= ?1) \
+         AND (?2 IS NULL OR wall_time_ms < ?2) \
+         AND (?3 IS NULL OR kind IN (SELECT value FROM json_each(?3))) \
+         AND (?4 IS NULL OR alarm_id = ?4) \
+         AND (?5 IS NULL OR seq < ?5) \
+         ORDER BY seq DESC LIMIT ?6",
+    )
+    .bind(filter.from_ms)
+    .bind(filter.to_ms)
+    .bind(kinds)
+    .bind(filter.alarm_id.as_deref())
+    .bind(filter.before)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let more = rows.len() > limit as usize;
+    let events = rows
+        .iter()
+        .take(limit as usize)
+        .map(history_event)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(HistoryPage {
+        history_id,
+        events,
+        more,
+    })
+}
+
+/// 追いつきの口が「続けられない」と答えた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetReason {
+    /// カーソルの履歴の id が今の履歴の id と違う（DB の作り直し・置き換え）。
+    HistoryChanged,
+    /// 履歴の id は同じだが、カーソルの通番がこの履歴でまだ振っていない番号（DB を古い
+    /// 控えに戻したなど）。そのまま続けると同じ通番に別のイベントが来るため。
+    CursorAhead,
+}
+
+/// 消えた通番の範囲（両端を含む）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    pub from: i64,
+    pub to: i64,
+}
+
+/// 追いつきの口の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatchUp {
+    pub history_id: String,
+    /// 続けられない（`Some`）。イベントは今の履歴の最初から返している。
+    pub reset: Option<ResetReason>,
+    /// 返したイベントの前に消えた通番（読み始めの位置から最初に返すイベントの前まで）。
+    pub gap: Option<Gap>,
+    /// 古い順（通番の昇順）。
+    pub events: Vec<HistoryEvent>,
+    /// 次に渡す通番（返した最後の通番。返すものが無ければ欠けの終わりか読み始めの位置）。
+    pub next_seq: i64,
+    /// まだ続きがあるか（すぐ次を読んでよい）。
+    pub more: bool,
+}
+
+/// 古い順の追いつき（`GET /api/v1/alarms/events`）。`after` は (履歴の id, 通番)、
+/// `None` は今の履歴の最初から。
+///
+/// **欠けの判定**: `events` の通番は `AUTOINCREMENT` で、書くのは [`write_transition`]
+/// だけ（失敗はトランザクションごと戻り、`sqlite_sequence` も戻る）なので、振った番号は
+/// 1 から `sqlite_sequence` の値（今までに振った最大。行が無ければ 0）まで欠けずに並ぶ。
+/// だから「読み始めの通番 + 1」から「今ある次の行の通番 − 1」（次の行が無ければ振った
+/// 最大）までが空いていれば、それは消した（保持・件数の上限、または手で消した）番号で、
+/// [`Gap`] にする。空の表・最初からの取得（振った最大が 0、または読み始めの直後に行が
+/// ある）では欠けは出ない。返す行の途中で通番が飛んだら（真ん中を消した）そこで止め、
+/// 次の呼び出しの最初で欠けとして返す（1 つの応答の欠けは先頭の 1 つだけ）。
+///
+/// 読みは 1 つの読みのトランザクション（WAL のスナップショット）で行い、行と振った
+/// 最大を同じ時点で見る（読んでいる間に足されたイベントを欠けと見誤らないため）。
+pub async fn read_events_after(
+    pool: &SqlitePool,
+    after: Option<(&str, i64)>,
+    limit: u32,
+) -> Result<CatchUp, StoreError> {
+    let mut tx = pool.begin().await?;
+    let history_id: String =
+        sqlx::query_scalar("SELECT history_id FROM history WHERE singleton = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    let assigned: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'events'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let (reset, start) = match after {
+        None => (None, 0),
+        Some((id, _)) if id != history_id => (Some(ResetReason::HistoryChanged), 0),
+        Some((_, seq)) if seq > assigned => (Some(ResetReason::CursorAhead), 0),
+        Some((_, seq)) => (None, seq),
+    };
+    let rows = sqlx::query(
+        "SELECT seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, \
+         kind, alarm_id, occurrence, recurrence, value, quality, actor, detail FROM events \
+         WHERE seq > ? ORDER BY seq LIMIT ?",
+    )
+    .bind(start)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut events: Vec<HistoryEvent> = Vec::with_capacity(rows.len().min(limit as usize));
+    let mut more = false;
+    for row in &rows {
+        let event = history_event(row)?;
+        let contiguous = events.last().is_none_or(|last| event.seq == last.seq + 1);
+        if events.len() == limit as usize || !contiguous {
+            // 上限、または途中の欠け（ここで止め、次の呼び出しの先頭で欠けとして返す）。
+            more = true;
+            break;
+        }
+        events.push(event);
+    }
+    // 読み始めの次から、最初に返す行の前（無ければ振った最大）までが空いていれば欠け。
+    let gap_end = events.first().map_or(assigned, |first| first.seq - 1);
+    let gap = (gap_end > start).then_some(Gap {
+        from: start + 1,
+        to: gap_end,
+    });
+    let next_seq = match (events.last(), gap) {
+        (Some(last), _) => last.seq,
+        (None, Some(gap)) => gap.to,
+        (None, None) => start,
+    };
+    Ok(CatchUp {
+        history_id,
+        reset,
+        gap,
+        events,
+        next_seq,
+        more,
+    })
+}
+
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

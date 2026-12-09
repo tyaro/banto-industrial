@@ -1,0 +1,686 @@
+//! P4c-2 の受入（設計 §10）: 履歴の口 `GET /api/v1/alarms/history` と古い順の追いつきの口
+//! `GET /api/v1/alarms/events`。
+//!
+//! - 履歴は新しい順で、期間・種類・警報の id で絞れ、通番のカーソル（`before`）で続く。
+//!   `limit` は 1〜1000。
+//! - 追いつきは古い順で、カーソル（履歴の id ＋通番）で続き、ふつうの再起動の後も同じ
+//!   履歴の id のまま続く。
+//! - 消えた通番は `gap`（範囲）で返し、空の表・最初からの取得では出ない。途中の欠けは
+//!   そこで止めて次の呼び出しの先頭で返す。
+//! - 別の履歴の id・まだ振っていない通番は `reset`（作り直し）で、今の履歴の最初から返す。
+//! - どちらも `alarm.read`（API キーかセッション）。形の誤りは 400。
+//!
+//! どれも一時のフォルダとポート 0。消すのは DB の行を直接消して作る（保持の処理はまだ無い）。
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use banto_alarm::{Quality, TagValue};
+use banto_alarm_server_core::ack::ACK_PATH;
+use banto_alarm_server_core::alarms;
+use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+use banto_alarm_server_core::history::{EVENTS_PATH, HISTORY_PATH, MAX_LIMIT};
+use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
+use banto_alarm_server_core::{start, store, Config, RunningServer};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const ADMIN: NewAdmin<'static> = NewAdmin {
+    username: "owner",
+    password: "owner-password-1",
+    display_name: "管理者",
+};
+const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
+
+fn config(dir: &Path) -> Config {
+    let mut config = Config::with_data_dir(dir);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.hub_id = Some("hub-a".into());
+    config
+}
+
+/// 2 つの警報（`alarm-1` は T1、`alarm-2` は T2）。
+fn write_definitions(dir: &Path) {
+    std::fs::write(
+        dir.join(DEFINITIONS_FILE_NAME),
+        r#"{"alarms":{
+            "alarm-1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"onDelayMs":0,"ackMode":"manual"},
+            "alarm-2":{"source":{"kind":"bit","tag":"T2","activeWhen":true},"onDelayMs":0,"ackMode":"manual"}
+        }}"#,
+    )
+    .unwrap();
+}
+
+fn bit_value(tag: &str, active: bool) -> AlarmInput {
+    AlarmInput::Value(HubValue {
+        tag: tag.into(),
+        value: Some(TagValue::Bool(active)),
+        quality: Quality::Good,
+        source_timestamp_ms: None,
+        resolved: true,
+    })
+}
+
+/// 1 本の HTTP/1.1 の要求。`(状態の番号, 本文)` を返す（tests/ack.rs と同じ手書き）。
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, String) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").expect("ヘッダーと本文");
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("状態の番号");
+    (code, body.to_owned())
+}
+
+async fn session_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (u16, String) {
+    let bearer = format!("Bearer {token}");
+    request(
+        addr,
+        method,
+        path,
+        &[CSRF, ("Authorization", &bearer)],
+        body,
+    )
+    .await
+}
+
+async fn login(addr: SocketAddr, username: &str, password: &str) -> String {
+    let (code, body) = request(
+        addr,
+        "POST",
+        "/api/auth/login",
+        &[CSRF],
+        Some(&json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// viewer の利用者 `username` を作り、`permissions` を付けてログインする。
+async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str]) -> String {
+    let password = format!("{username}-password-1");
+    let (code, body) = session_call(
+        addr,
+        "POST",
+        "/api/users",
+        admin,
+        Some(&json!({
+            "username": username, "password": password,
+            "displayName": username, "role": "viewer",
+        })),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (code, body) = session_call(
+        addr,
+        "PUT",
+        &format!("/api/users/{id}"),
+        admin,
+        Some(&json!({
+            "displayName": username, "role": "viewer", "permissions": permissions,
+        })),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    login(addr, username, &password).await
+}
+
+/// `alarm.read` の API キーを発行する。
+async fn read_key(addr: SocketAddr, admin: &str) -> String {
+    let (code, body) = session_call(
+        addr,
+        "POST",
+        "/api/api-keys",
+        admin,
+        Some(&json!({ "name": "historian-1", "scopes": ["alarm.read"] })),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    serde_json::from_str::<Value>(&body).unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// API キーで GET する。200 を確かめて本文を返す。
+async fn get(addr: SocketAddr, key: &str, path: &str) -> Value {
+    let (code, body) = get_code(addr, key, path).await;
+    assert_eq!(code, 200, "{path} → {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn get_code(addr: SocketAddr, key: &str, path: &str) -> (u16, String) {
+    let bearer = format!("Bearer {key}");
+    request(addr, "GET", path, &[("Authorization", &bearer)], None).await
+}
+
+/// DB の `events` の (通番, 種類, 警報の id, 壁時計の時刻) を通番の順に読む。
+async fn db_events(dir: &Path) -> Vec<(i64, String, Option<String>, i64)> {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let rows = sqlx::query_as("SELECT seq, kind, alarm_id, wall_time_ms FROM events ORDER BY seq")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    rows
+}
+
+/// 今までに振った通番の最大（`sqlite_sequence`）。
+async fn assigned_max(dir: &Path) -> i64 {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let max = sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'events'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    max
+}
+
+/// DB の `events` の行を直接消す（保持の処理の代わり）。
+async fn delete_events(dir: &Path, condition: &str) {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM events WHERE {condition}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+fn seqs(events: &Value) -> Vec<i64> {
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect()
+}
+
+/// 管理者・`alarm.read`＋`alarm.ack` の運転員 `op1` を用意し、発報・復帰・ACK のイベントを
+/// 作る。`(server, admin, op, key)`。
+async fn server_with_events(dir: &Path) -> (RunningServer, String, String, String) {
+    run_create_admin(dir, ADMIN).await.unwrap();
+    write_definitions(dir);
+    let server = start(config(dir)).await.unwrap();
+    let addr = server.local_addr();
+    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    let key = read_key(addr, &admin).await;
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    for (tag, active) in [
+        ("T1", true),
+        ("T2", false),
+        ("T2", true),
+        ("T1", false),
+        ("T2", false),
+        ("T1", true),
+    ] {
+        input.request(bit_value(tag, active)).await.unwrap();
+    }
+    // alarm-1 の今の回を ACK する（`acked` のイベント）。
+    let (code, body) = session_call(addr, "GET", alarms::SNAPSHOT_PATH, &op, None).await;
+    assert_eq!(code, 200, "{body}");
+    let snapshot: Value = serde_json::from_str(&body).unwrap();
+    let c = snapshot["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "alarm-1")
+        .unwrap()
+        .clone();
+    let (code, body) = session_call(
+        addr,
+        "POST",
+        ACK_PATH,
+        &op,
+        Some(&json!({ "items": [{ "id": "alarm-1", "occurrence": c["occurrence"], "recurrence": c["recurrence"] }] })),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    (server, admin, op, key)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_is_newest_first_filtered_and_continues_with_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let all = db_events(dir.path()).await;
+    assert!(all.len() >= 6, "{all:?}");
+    let newest_first: Vec<i64> = all.iter().rev().map(|e| e.0).collect();
+
+    // 絞らなければ全部を新しい順。続きは無い。
+    let page = get(addr, &key, HISTORY_PATH).await;
+    assert_eq!(seqs(&page["events"]), newest_first);
+    assert_eq!(page["next_before"], Value::Null);
+    assert_eq!(page["history_id"].as_str().unwrap().len(), 36);
+    // ACK のイベントは押した人と全部の列を持つ。
+    let acked = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "acked")
+        .unwrap();
+    assert_eq!(acked["actor"], "op1");
+    assert_eq!(acked["alarm_id"], "alarm-1");
+    assert_eq!(acked["hub_id"], "hub-a");
+    assert_eq!(acked["source"], "alarmServer");
+    assert!(acked["event_id"].is_string() && acked["occurrence"].is_string());
+    assert!(acked["detail"].is_object());
+
+    // limit=2 でカーソルをたどると、同じ並びを欠けも重なりも無く返す。
+    let mut walked = Vec::new();
+    let mut path = format!("{HISTORY_PATH}?limit=2");
+    loop {
+        let page = get(addr, &key, &path).await;
+        let got = seqs(&page["events"]);
+        assert!(got.len() <= 2);
+        walked.extend(got);
+        match page["next_before"].as_i64() {
+            Some(before) => path = format!("{HISTORY_PATH}?limit=2&before={before}"),
+            None => break,
+        }
+    }
+    assert_eq!(walked, newest_first);
+
+    // 種類で絞る（カンマで複数）。
+    let occurred: Vec<i64> = all
+        .iter()
+        .rev()
+        .filter(|e| e.1 == "occurred")
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(occurred.len(), 2, "{all:?}");
+    let page = get(addr, &key, &format!("{HISTORY_PATH}?kind=occurred")).await;
+    assert_eq!(seqs(&page["events"]), occurred);
+    let page = get(addr, &key, &format!("{HISTORY_PATH}?kind=occurred,acked")).await;
+    let expected: Vec<i64> = all
+        .iter()
+        .rev()
+        .filter(|e| e.1 == "occurred" || e.1 == "acked")
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(seqs(&page["events"]), expected);
+    // 警報の id で絞る。種類と組み合わせ、limit で切れたら続きのカーソル。
+    let page = get(addr, &key, &format!("{HISTORY_PATH}?alarm=alarm-2")).await;
+    let expected: Vec<i64> = all
+        .iter()
+        .rev()
+        .filter(|e| e.2.as_deref() == Some("alarm-2"))
+        .map(|e| e.0)
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(seqs(&page["events"]), expected);
+    let page = get(
+        addr,
+        &key,
+        &format!("{HISTORY_PATH}?alarm=alarm-1&kind=occurred,reoccurred&limit=1"),
+    )
+    .await;
+    let alarm1_occurred: Vec<i64> = all
+        .iter()
+        .rev()
+        .filter(|e| (e.1 == "occurred" || e.1 == "reoccurred") && e.2.as_deref() == Some("alarm-1"))
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(alarm1_occurred.len(), 2);
+    assert_eq!(seqs(&page["events"]), alarm1_occurred[..1]);
+    assert_eq!(page["next_before"], alarm1_occurred[0]);
+    // 期間（from 以上 to 未満、壁時計の時刻）。
+    let middle = all[all.len() / 2].3;
+    let page = get(addr, &key, &format!("{HISTORY_PATH}?from={middle}")).await;
+    let expected: Vec<i64> = all
+        .iter()
+        .rev()
+        .filter(|e| e.3 >= middle)
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(seqs(&page["events"]), expected);
+    let page = get(addr, &key, &format!("{HISTORY_PATH}?to={middle}")).await;
+    let expected: Vec<i64> = all
+        .iter()
+        .rev()
+        .filter(|e| e.3 < middle)
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(seqs(&page["events"]), expected);
+
+    // 上限ちょうどは受け、0・上限超え・知らない種類・知らない欄・負の before・数字でない
+    // 期間・from > to は 400。
+    get(addr, &key, &format!("{HISTORY_PATH}?limit={MAX_LIMIT}")).await;
+    for bad in [
+        "limit=0".to_owned(),
+        format!("limit={}", MAX_LIMIT + 1),
+        "kind=nope".to_owned(),
+        "kind=occurred,".to_owned(),
+        "alarm_id=alarm-1".to_owned(),
+        "before=-1".to_owned(),
+        "from=yesterday".to_owned(),
+        "from=2&to=1".to_owned(),
+    ] {
+        let (code, body) = get_code(addr, &key, &format!("{HISTORY_PATH}?{bad}")).await;
+        assert_eq!(code, 400, "{bad} → {body}");
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catch_up_is_oldest_first_and_its_cursor_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let all: Vec<i64> = db_events(dir.path()).await.iter().map(|e| e.0).collect();
+    assert_eq!(all, (1..=all.len() as i64).collect::<Vec<_>>());
+
+    // 最初から limit=3 でたどる。欠けも作り直しも無い。
+    let mut walked = Vec::new();
+    let mut path = format!("{EVENTS_PATH}?limit=3");
+    let history_id;
+    loop {
+        let page = get(addr, &key, &path).await;
+        assert_eq!(page["reset"], false);
+        assert_eq!(page["gap"], Value::Null);
+        let got = seqs(&page["events"]);
+        assert!(got.len() <= 3);
+        walked.extend(got);
+        let next = page["next"].as_str().unwrap().to_owned();
+        assert_eq!(
+            next,
+            format!(
+                "{}:{}",
+                page["history_id"].as_str().unwrap(),
+                walked.last().unwrap()
+            )
+        );
+        path = format!("{EVENTS_PATH}?limit=3&after={next}");
+        if page["more"] == false {
+            history_id = page["history_id"].as_str().unwrap().to_owned();
+            break;
+        }
+    }
+    assert_eq!(walked, all);
+    // 全部取った後は空で、カーソルはそのまま。
+    let last = *all.last().unwrap();
+    let page = get(
+        addr,
+        &key,
+        &format!("{EVENTS_PATH}?after={history_id}:{last}"),
+    )
+    .await;
+    assert_eq!(seqs(&page["events"]), Vec::<i64>::new());
+    assert_eq!(page["next"], format!("{history_id}:{last}"));
+    assert_eq!(page["more"], false);
+    assert_eq!(page["gap"], Value::Null);
+    server.shutdown().await.unwrap();
+
+    // ふつうの再起動: 同じ履歴の id で、カーソルの続き（再起動で増えたものだけ）を返す。
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    input.request(bit_value("T1", false)).await.unwrap();
+    let after_restart: Vec<i64> = db_events(dir.path())
+        .await
+        .iter()
+        .map(|e| e.0)
+        .filter(|&seq| seq > last)
+        .collect();
+    assert!(!after_restart.is_empty());
+    let page = get(
+        addr,
+        &key,
+        &format!("{EVENTS_PATH}?after={history_id}:{last}"),
+    )
+    .await;
+    assert_eq!(page["history_id"], history_id.as_str());
+    assert_eq!(page["reset"], false);
+    assert_eq!(page["gap"], Value::Null);
+    assert_eq!(seqs(&page["events"]), after_restart);
+    let event = &page["events"][0];
+    assert!(event["event_id"].is_string());
+    assert_eq!(event["source"], "alarmServer");
+    assert_eq!(event["hub_id"], "hub-a");
+    assert!(event["wall_time_ms"].is_i64());
+    assert!(event["detail"]["kind"].is_string());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_sequence_numbers_are_a_gap_and_an_empty_or_fresh_history_has_none() {
+    // 空の表: 最初からも 0 からも欠けは出ない。
+    let empty = tempfile::tempdir().unwrap();
+    run_create_admin(empty.path(), ADMIN).await.unwrap();
+    let server = start(config(empty.path())).await.unwrap();
+    let addr = server.local_addr();
+    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let key = read_key(addr, &admin).await;
+    let page = get(addr, &key, EVENTS_PATH).await;
+    let empty_id = page["history_id"].as_str().unwrap().to_owned();
+    for path in [
+        EVENTS_PATH.to_owned(),
+        format!("{EVENTS_PATH}?after={empty_id}:0"),
+    ] {
+        let page = get(addr, &key, &path).await;
+        assert_eq!(page["gap"], Value::Null, "{page}");
+        assert_eq!(page["reset"], false);
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["next"], format!("{empty_id}:0"));
+        assert_eq!(page["more"], false);
+    }
+    server.shutdown().await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let id = get(addr, &key, EVENTS_PATH).await["history_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server.shutdown().await.unwrap();
+    let max = db_events(dir.path()).await.last().unwrap().0;
+    assert!(max >= 8, "{max}");
+    // 古い 2 つ（保持の削除の代わり）と、真ん中の 5 を消す。
+    delete_events(dir.path(), "seq <= 2 OR seq = 5").await;
+
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    // 再起動で足されたイベントも含めた、振った最大。
+    let max = db_events(dir.path()).await.last().unwrap().0;
+    let events = |page: &Value| seqs(&page["events"]);
+    // 最初から・0 から: 1〜2 が欠け、3・4 を返して 5 の手前で止める。
+    for path in [
+        EVENTS_PATH.to_owned(),
+        format!("{EVENTS_PATH}?after={id}:0"),
+    ] {
+        let page = get(addr, &key, &path).await;
+        assert_eq!(page["gap"], json!({ "from": 1, "to": 2 }), "{page}");
+        assert_eq!(page["reset"], false);
+        assert_eq!(events(&page), [3, 4]);
+        assert_eq!(page["more"], true);
+        assert_eq!(page["next"], format!("{id}:4"));
+    }
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after={id}:1")).await;
+    assert_eq!(page["gap"], json!({ "from": 2, "to": 2 }));
+    // 消えていない位置からは欠けは出ない。
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after={id}:2")).await;
+    assert_eq!(page["gap"], Value::Null);
+    assert_eq!(events(&page), [3, 4]);
+    // 途中の欠けは次の呼び出しの先頭で返す。
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after={id}:4")).await;
+    assert_eq!(page["gap"], json!({ "from": 5, "to": 5 }));
+    assert_eq!(events(&page), (6..=max).collect::<Vec<_>>());
+    assert_eq!(page["more"], false);
+    assert_eq!(page["next"], format!("{id}:{max}"));
+    // limit で切れたときは欠けではない（more だけ）。
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after={id}:5&limit=1")).await;
+    assert_eq!(page["gap"], Value::Null);
+    assert_eq!(events(&page), [6]);
+    assert_eq!(page["more"], true);
+    server.shutdown().await.unwrap();
+
+    // 残りを全部消す: 振った最大（`assigned`）からは欠けは無く、途中からは振った最大まで
+    // 欠け。再起動で足されたイベントは振った最大の次から続く。
+    delete_events(dir.path(), "1 = 1").await;
+    let assigned = assigned_max(dir.path()).await;
+    assert!(assigned >= max);
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after={id}:{assigned}")).await;
+    assert_eq!(page["gap"], Value::Null, "{page}");
+    if let Some(first) = page["events"][0]["seq"].as_i64() {
+        assert_eq!(first, assigned + 1);
+    }
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after={id}:3")).await;
+    assert_eq!(page["gap"], json!({ "from": 4, "to": assigned }), "{page}");
+    if let Some(first) = page["events"][0]["seq"].as_i64() {
+        assert_eq!(first, assigned + 1);
+    } else {
+        assert_eq!(page["next"], format!("{id}:{assigned}"));
+        assert_eq!(page["more"], false);
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_history_id_or_an_unassigned_number_is_a_reset_from_the_beginning() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let all: Vec<i64> = db_events(dir.path()).await.iter().map(|e| e.0).collect();
+    let id = get(addr, &key, EVENTS_PATH).await["history_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let last = *all.last().unwrap();
+
+    // 別の履歴の id（作り直し・置き換え）: 今の履歴の最初から返し、カーソルは今の id。
+    let page = get(
+        addr,
+        &key,
+        &format!("{EVENTS_PATH}?after=0190aaaa-old-history:3"),
+    )
+    .await;
+    assert_eq!(page["reset"], true);
+    assert_eq!(page["reset_reason"], "history_changed");
+    assert_eq!(page["gap"], Value::Null);
+    assert_eq!(seqs(&page["events"]), all);
+    assert_eq!(page["next"], format!("{id}:{last}"));
+    // 同じ履歴の id で、まだ振っていない通番（古い控えに戻したなど）も続けられない。
+    let page = get(
+        addr,
+        &key,
+        &format!("{EVENTS_PATH}?after={id}:{}", last + 10),
+    )
+    .await;
+    assert_eq!(page["reset"], true);
+    assert_eq!(page["reset_reason"], "cursor_ahead");
+    assert_eq!(seqs(&page["events"]), all);
+    // ふつうのカーソルは作り直しではない。
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after={id}:{last}")).await;
+    assert_eq!(page["reset"], false);
+    assert_eq!(page["reset_reason"], Value::Null);
+    server.shutdown().await.unwrap();
+
+    // 作り直しで今の履歴の先頭が消えていれば、作り直しと欠けを両方返す（別の欄）。
+    delete_events(dir.path(), "seq = 1").await;
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?after=other:3")).await;
+    assert_eq!(page["reset"], true);
+    assert_eq!(page["gap"], json!({ "from": 1, "to": 1 }));
+    assert_eq!(seqs(&page["events"])[0], 2);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_and_catch_up_need_alarm_read_and_a_well_formed_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let nobody = user(addr, &admin, "nobody", &[]).await;
+    for path in [HISTORY_PATH, EVENTS_PATH] {
+        // 認証なしは 401、`alarm.read` の無い利用者（管理者も既定では持たない）は 403。
+        let (code, _) = request(addr, "GET", path, &[], None).await;
+        assert_eq!(code, 401, "{path}");
+        for token in [&nobody, &admin] {
+            let (code, _) = session_call(addr, "GET", path, token, None).await;
+            assert_eq!(code, 403, "{path}");
+        }
+        // API キーと `alarm.read` のセッションは読める。
+        let (code, _) = get_code(addr, &key, path).await;
+        assert_eq!(code, 200, "{path}");
+        let (code, _) = session_call(addr, "GET", path, &op, None).await;
+        assert_eq!(code, 200, "{path}");
+    }
+    let id = get(addr, &key, EVENTS_PATH).await["history_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // 形の違う after・数字でない通番・負の数・上限を超える limit・知らない欄は 400。
+    for bad in [
+        format!("after={id}"),
+        format!("after={id}:"),
+        "after=:3".to_owned(),
+        format!("after={id}:x"),
+        format!("after={id}:-1"),
+        format!("after={id}:1.5"),
+        "limit=0".to_owned(),
+        format!("limit={}", MAX_LIMIT + 1),
+        "since=1".to_owned(),
+    ] {
+        let (code, body) = get_code(addr, &key, &format!("{EVENTS_PATH}?{bad}")).await;
+        assert_eq!(code, 400, "{bad} → {body}");
+    }
+    server.shutdown().await.unwrap();
+}

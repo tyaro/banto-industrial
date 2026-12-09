@@ -26,6 +26,7 @@ use crate::api::{self, AppState, EngineStatus, HubLinkStatus, Status};
 use crate::auth::Auth;
 use crate::config::{Config, ConfigError};
 use crate::definitions::{self, DefinitionsError};
+use crate::history::{self, HistoryState};
 use crate::hub::{self, HubLink, HubLinkError, RunningBridge};
 use crate::lock::{self, LockError};
 use crate::runtime::{self, AlarmRuntime, Clock, InputSender, RuntimeError};
@@ -375,7 +376,8 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
             input: engine.as_ref().map(|engine| engine.input.clone()),
         },
         &auth,
-    ));
+    ))
+    .merge(history::router(HistoryState { pool: pool.clone() }, &auth));
     // 相手のアドレス（`ConnectInfo<SocketAddr>`）は banto の `serve` が渡す。ログインの
     // 締め出し（banto の `RateLimitPolicy`）の鍵に使う。
     let http = bound.serve(app);

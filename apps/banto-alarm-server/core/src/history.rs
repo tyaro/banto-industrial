@@ -1,0 +1,275 @@
+//! 履歴の口と古い順の追いつきの口（P4c-2、設計 §6「P4c-2 で決めたこと」・§7.3）。
+//!
+//! | 口 | 認証 | 中身 |
+//! | --- | --- | --- |
+//! | `GET /api/v1/alarms/history` | `alarm.read`（API キーかログインのセッション） | 画面の履歴。絞り込んで**新しい順** |
+//! | `GET /api/v1/alarms/events` | `alarm.read` | 記録計（ヒストリアン）の追いつき。**古い順**、欠けと作り直しを区別して返す |
+//!
+//! ## 履歴（新しい順）
+//!
+//! クエリ: `from`・`to`（UNIX エポックのミリ秒。壁時計の時刻 `wall_time_ms` が `from` 以上
+//! `to` 未満）・`kind`（種類の名前をカンマで区切る。[`store::EVENT_KINDS`] のどれか）・
+//! `alarm`（警報の id）・`before`（この通番より古いもの。続きのカーソル）・`limit`（既定
+//! [`DEFAULT_LIMIT`]・最大 [`MAX_LIMIT`]）。並びは通番の降順（確定の順）。
+//!
+//! 応答: `{"history_id", "events": [...], "next_before": <通番> | null}`。`next_before` は
+//! 絞り込みに合うもっと古いイベントがあるときだけ付き、そのまま `before` に渡す。
+//!
+//! ## 追いつき（古い順）
+//!
+//! クエリ: `after=<履歴の id>:<通番>`（無ければ今の履歴の最初から）・`limit`（同じ上限）。
+//!
+//! 応答: `{"history_id", "reset", "reset_reason", "gap", "events": [...], "next", "more"}`。
+//!
+//! - `events`: 通番の昇順。列は `events` の表の全部（[`store::HistoryEvent`]）。
+//! - `next`: 次の `after`（`<履歴の id>:<通番>`）。取り手はイベントの保存とこのカーソルの
+//!   更新を 1 つのトランザクションで確定する（§7.3 a′ の契約）。
+//! - `more`: まだ続きがある（すぐ次を読んでよい）。
+//! - `gap`: `{"from", "to"}`。カーソルの次から最初に返すイベントの前までの通番が消えて
+//!   いた（保持・件数の上限で消した）。取り手はこの範囲を欠けとして記録する。欠けの
+//!   判定は [`store::read_events_after`]（`sqlite_sequence` の振った最大と、通番が 1 から
+//!   欠けずに振られること）。
+//! - `reset`: `true` なら続けられない。`reset_reason` は `history_changed`（カーソルの
+//!   履歴の id が今と違う: DB の作り直し・置き換え）か `cursor_ahead`（同じ履歴の id で
+//!   まだ振っていない通番: 古い控えに戻したなど）。このとき `events` は**今の履歴の
+//!   最初から**返し（今の履歴で既に消えた分は `gap`）、`next` は今の履歴の id で付く。
+//!   取り手は前の履歴の取り込みを閉じ（その先を欠けとして記録し）、新しい履歴として
+//!   取り込みを続ける。
+//!
+//! 欠けは同じ履歴の中の連続の切れ目、作り直しは履歴そのものの切れ目で、`gap` と `reset` は
+//! 別の欄なので取り手は区別できる。
+//!
+//! 不正なクエリ（形の違う `after`・数字でない通番・負の数・上限を超える `limit`・知らない
+//! 種類・知らない欄）は 400。
+
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use banto_core::ErrorBody;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+use crate::auth::{self, AlarmPermission, Auth};
+use crate::store::{self, Gap, HistoryEvent, HistoryFilter, ResetReason};
+
+/// 履歴の口のパス。
+pub const HISTORY_PATH: &str = "/api/v1/alarms/history";
+/// 追いつきの口のパス。
+pub const EVENTS_PATH: &str = "/api/v1/alarms/events";
+/// `limit` の既定。
+pub const DEFAULT_LIMIT: u32 = 100;
+/// `limit` の最大。
+pub const MAX_LIMIT: u32 = 1000;
+
+/// 履歴の口の状態。
+#[derive(Clone)]
+pub struct HistoryState {
+    pub pool: SqlitePool,
+}
+
+/// 履歴の口のクエリ。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryQuery {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub kind: Option<String>,
+    pub alarm: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+/// 履歴の口の応答。
+#[derive(Debug, Serialize)]
+pub struct HistoryResponse {
+    pub history_id: String,
+    pub events: Vec<HistoryEvent>,
+    pub next_before: Option<i64>,
+}
+
+/// 追いつきの口のクエリ。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsQuery {
+    pub after: Option<String>,
+    pub limit: Option<u32>,
+}
+
+/// 追いつきの口の応答（モジュール doc「追いつき」）。
+#[derive(Debug, Serialize)]
+pub struct EventsResponse {
+    pub history_id: String,
+    pub reset: bool,
+    pub reset_reason: Option<ResetReason>,
+    pub gap: Option<Gap>,
+    pub events: Vec<HistoryEvent>,
+    pub next: String,
+    pub more: bool,
+}
+
+/// 履歴と追いつきの口のルーター（`alarm.read` で守る）。
+pub fn router(state: HistoryState, auth: &Auth) -> Router {
+    auth::protect(
+        Router::new()
+            .route(HISTORY_PATH, get(history))
+            .route(EVENTS_PATH, get(events))
+            .with_state(state),
+        AlarmPermission::Read,
+        auth,
+    )
+}
+
+fn bad_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorBody::BadRequest {
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn store_failed(err: &store::StoreError) -> Response {
+    eprintln!("banto-alarm-server: 履歴を読めません: {err}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorBody::Other {
+            message: "履歴を読めません".to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+fn limit(limit: Option<u32>) -> Result<u32, String> {
+    match limit.unwrap_or(DEFAULT_LIMIT) {
+        limit @ 1..=MAX_LIMIT => Ok(limit),
+        _ => Err(format!("limit は 1〜{MAX_LIMIT} です")),
+    }
+}
+
+fn kinds(kind: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(kind) = kind else {
+        return Ok(Vec::new());
+    };
+    kind.split(',')
+        .map(|name| {
+            if store::EVENT_KINDS.contains(&name) {
+                Ok(name.to_owned())
+            } else {
+                Err(format!("知らない種類です: {name:?}"))
+            }
+        })
+        .collect()
+}
+
+async fn history(
+    State(state): State<HistoryState>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Response {
+    let query = match query {
+        Ok(Query(query)) => query,
+        Err(rejection) => return bad_request(rejection.body_text()),
+    };
+    let limit = match limit(query.limit) {
+        Ok(limit) => limit,
+        Err(message) => return bad_request(message),
+    };
+    let kinds = match kinds(query.kind.as_deref()) {
+        Ok(kinds) => kinds,
+        Err(message) => return bad_request(message),
+    };
+    if query.before.is_some_and(|before| before < 0) {
+        return bad_request("before は 0 以上です");
+    }
+    if let (Some(from), Some(to)) = (query.from, query.to) {
+        if from > to {
+            return bad_request("from が to より後です");
+        }
+    }
+    let filter = HistoryFilter {
+        from_ms: query.from,
+        to_ms: query.to,
+        kinds,
+        alarm_id: query.alarm,
+        before: query.before,
+    };
+    match store::read_history(&state.pool, &filter, limit).await {
+        Ok(page) => Json(HistoryResponse {
+            next_before: page
+                .more
+                .then(|| page.events.last().map(|last| last.seq))
+                .flatten(),
+            history_id: page.history_id,
+            events: page.events,
+        })
+        .into_response(),
+        Err(err) => store_failed(&err),
+    }
+}
+
+/// `<履歴の id>:<通番>` を分ける。
+fn parse_after(after: &str) -> Option<(&str, i64)> {
+    let (id, seq) = after.rsplit_once(':')?;
+    if id.is_empty() || seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((id, seq.parse().ok()?))
+}
+
+async fn events(
+    State(state): State<HistoryState>,
+    query: Result<Query<EventsQuery>, QueryRejection>,
+) -> Response {
+    let query = match query {
+        Ok(Query(query)) => query,
+        Err(rejection) => return bad_request(rejection.body_text()),
+    };
+    let limit = match limit(query.limit) {
+        Ok(limit) => limit,
+        Err(message) => return bad_request(message),
+    };
+    let after = match query.after.as_deref().map(parse_after) {
+        None => None,
+        Some(Some(after)) => Some(after),
+        Some(None) => return bad_request("after は <履歴の id>:<通番> です"),
+    };
+    match store::read_events_after(&state.pool, after, limit).await {
+        Ok(catch_up) => Json(EventsResponse {
+            next: format!("{}:{}", catch_up.history_id, catch_up.next_seq),
+            history_id: catch_up.history_id,
+            reset: catch_up.reset.is_some(),
+            reset_reason: catch_up.reset,
+            gap: catch_up.gap,
+            events: catch_up.events,
+            more: catch_up.more,
+        })
+        .into_response(),
+        Err(err) => store_failed(&err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cursor_is_the_history_id_and_a_sequence_number() {
+        assert_eq!(parse_after("abc:12"), Some(("abc", 12)));
+        assert_eq!(parse_after("a:b:0"), Some(("a:b", 0)));
+        for bad in [
+            "",
+            "abc",
+            "abc:",
+            ":12",
+            "abc:-1",
+            "abc:+1",
+            "abc:1x",
+            "abc:99999999999999999999",
+        ] {
+            assert_eq!(parse_after(bad), None, "{bad:?}");
+        }
+    }
+}
