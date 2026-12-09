@@ -10,7 +10,8 @@
 //! `apps/admin-template/core/migrations-sqlite/` の **byte 等価の写し**（Hub・ChronoGazer の
 //! 物と同じ 11 本。中身を書き換えない。上流を上げるときは同じ名前で写し直す）。警報
 //! サーバーの表は `0101` から（`0101_alarm_init.sql` は P2・P3 の `0001_init.sql` を P4a で改名した物、
-//! `0102_api_keys.sql` は API キー。
+//! `0102_api_keys.sql` は API キー、`0103_event_actor_account.sql` は ACK のイベントの押した人の
+//! アカウントの id（P4c-1）。
 //! 出す前の版なので、前の DB は作り直す）。
 //!
 //! P2 で読み書きするのは次の 2 つだけ。
@@ -164,8 +165,9 @@ pub async fn write_transition(
     for (row, value) in rows.iter_mut().zip(&values) {
         let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
-             kind, alarm_id, occurrence, recurrence, value, quality, actor, detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
+             detail) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -179,6 +181,7 @@ pub async fn write_transition(
         .bind(value)
         .bind(row.quality)
         .bind(&row.actor)
+        .bind(row.actor_account_id)
         .bind(row.detail.to_string())
         .execute(&mut *tx)
         .await?;
@@ -204,7 +207,11 @@ pub struct StoredEvent {
     /// 判定に使った値。
     pub value: Option<serde_json::Value>,
     pub quality: Option<&'static str>,
+    /// 人（ACK した利用者）の表示用の名前。
     pub actor: Option<String>,
+    /// 人のアカウントの id（`users.id`。発行元はこの行の履歴＝`history.history_id`）。
+    /// `None` は人の無い出来事か、id 不明（名前だけの古い行）。
+    pub actor_account_id: Option<i64>,
     pub detail: serde_json::Value,
 }
 
@@ -235,7 +242,9 @@ impl StoredEvent {
             EventKind::Occurred { judgement, .. }
             | EventKind::Reoccurred { judgement, .. }
             | EventKind::Returned { judgement } => (Some(judgement), Some("good"), None),
-            EventKind::Acked { user } => (None, None, Some(user.clone())),
+            EventKind::Acked { user, account_id } => {
+                (None, None, Some((user.clone(), *account_id)))
+            }
             // 始まりだけに品質を残す（終わりは次に good の値が届いたときとは限らない）。
             EventKind::UnavailableStarted { reason } => {
                 let quality = match reason {
@@ -262,7 +271,8 @@ impl StoredEvent {
             recurrence: event.recurrence.map(i64::from),
             value,
             quality,
-            actor,
+            actor_account_id: actor.as_ref().and_then(|(_, id)| *id),
+            actor: actor.map(|(name, _)| name),
             detail,
         })
     }

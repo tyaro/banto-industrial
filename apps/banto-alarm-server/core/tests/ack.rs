@@ -4,7 +4,9 @@
 //!   項目ごとの結果で返し、1 つの要求の中で項目ごとに結果が違ってよい。
 //! - `alarm.ack` を持つログインのセッションだけ（権限なし・API キー・CSRF の印の無い
 //!   セッションは 403、認証なしは 401）。本文の形の誤りは 400 で何も当てない。
-//! - 押した人はセッションのアカウントで、ACK のイベントの `actor` に残る。
+//! - 押した人はセッションのアカウントで、ACK のイベントの `actor`（名前）と
+//!   `actor_account_id`（`users.id`）に残る。消して同じ名前で作り直したアカウントは別の id。
+//! - 別の Hub を検出している間は `hub_mismatch` で断り、同じ Hub の切断の間は受ける。
 //! - 受理した ACK は配信の `change` に乗る。保存できなければ `store_error` で状態は変わらない。
 //! - 再起動の後も確認済みのまま戻る。相手が途中で切っても ACK とイベントは残る。
 //!
@@ -135,6 +137,16 @@ async fn login(addr: SocketAddr, username: &str, password: &str) -> String {
 
 /// viewer の利用者 `username` を作り、`permissions` を付けてログインする。
 async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str]) -> String {
+    user_with_id(addr, admin, username, permissions).await.1
+}
+
+/// [`user`] と同じで、アカウントの id（`users.id`）も返す。
+async fn user_with_id(
+    addr: SocketAddr,
+    admin: &str,
+    username: &str,
+    permissions: &[&str],
+) -> (i64, String) {
     let password = format!("{username}-password-1");
     let (code, body) = session_call(
         addr,
@@ -162,7 +174,7 @@ async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str
     )
     .await;
     assert_eq!(code, 200, "{body}");
-    login(addr, username, &password).await
+    (id, login(addr, username, &password).await)
 }
 
 /// `alarm.read` の API キーを発行する。
@@ -239,6 +251,21 @@ async fn ack_events(dir: &Path) -> Vec<(String, Option<String>)> {
             .fetch_all(&pool)
             .await
             .unwrap();
+    pool.close().await;
+    rows
+}
+
+/// ACK のイベントの押した人（名前・アカウントの id）。
+async fn ack_actors(dir: &Path) -> Vec<(Option<String>, Option<i64>)> {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let rows = sqlx::query_as(
+        "SELECT actor, actor_account_id FROM events WHERE kind = 'acked' ORDER BY seq",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     rows
 }
@@ -560,6 +587,110 @@ async fn an_ack_is_kept_with_its_event_even_if_the_client_disconnects() {
     assert_eq!(
         ack_events(dir.path()).await,
         [("alarm-1".to_owned(), Some("op1".to_owned()))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recreated_account_with_the_same_name_leaves_a_different_account_id_on_its_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    run_create_admin(dir.path(), ADMIN).await.unwrap();
+    write_definitions(dir.path());
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    input.request(bit_value("T2", false)).await.unwrap();
+
+    // 利用者 A（op1）で 1 回目を ACK。
+    let (first_id, op) = user_with_id(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    input.request(bit_value("T1", true)).await.unwrap();
+    let viewing = snapshot(addr, &op).await;
+    assert_eq!(
+        ack(addr, &op, vec![viewed(&viewing, "alarm-1")]).await,
+        ["accepted"]
+    );
+
+    // A を消し、同じ名前で作り直す。
+    let (code, body) = session_call(
+        addr,
+        "DELETE",
+        &format!("/api/users/{first_id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert!((200..300).contains(&code), "{code} {body}");
+    let (second_id, op) = user_with_id(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    assert_ne!(first_id, second_id, "users.id は使い回さない");
+
+    // 復帰（確認済み → 正常）→ 新しい回を、作り直した A で ACK。
+    input.request(bit_value("T1", false)).await.unwrap();
+    input.request(bit_value("T1", true)).await.unwrap();
+    let viewing = snapshot(addr, &op).await;
+    assert_eq!(
+        ack(addr, &op, vec![viewed(&viewing, "alarm-1")]).await,
+        ["accepted"]
+    );
+
+    server.shutdown().await.unwrap();
+    assert_eq!(
+        ack_actors(dir.path()).await,
+        [
+            (Some("op1".to_owned()), Some(first_id)),
+            (Some("op1".to_owned()), Some(second_id)),
+        ],
+        "同じ名前でも 2 つの ACK のアカウントの id は違う"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ack_while_another_hub_is_detected_is_refused_but_one_while_disconnected_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, op) = acking_server(dir.path()).await;
+    let addr = server.local_addr();
+    let input = server.input().unwrap();
+    let viewing = snapshot(addr, &op).await;
+
+    // 別の Hub を検出している間は断り、何も書かない。
+    input
+        .request(AlarmInput::Connection(HubConnection::HubMismatch))
+        .await
+        .unwrap();
+    let during = snapshot(addr, &op).await;
+    assert_eq!(during["engine"]["reason"], "hub_mismatch", "{during}");
+    assert_eq!(
+        ack(addr, &op, vec![viewed(&viewing, "alarm-1")]).await,
+        ["hub_mismatch"]
+    );
+    assert_eq!(
+        condition(&snapshot(addr, &op).await, "alarm-1")["acked"],
+        false
+    );
+
+    // 同じ Hub の切断の間は、既に発報した同じ回の確認として受ける。確認済み（`acked`）と
+    // 評価できない（Engine の `unavailable`）は別の欄。
+    input
+        .request(AlarmInput::Connection(HubConnection::Disconnected))
+        .await
+        .unwrap();
+    assert_eq!(
+        ack(addr, &op, vec![viewed(&viewing, "alarm-1")]).await,
+        ["accepted"]
+    );
+    let after = snapshot(addr, &op).await;
+    assert_eq!(after["engine"]["state"], "unavailable", "{after}");
+    assert_eq!(after["engine"]["reason"], "disconnected", "{after}");
+    assert_eq!(condition(&after, "alarm-1")["acked"], true, "{after}");
+
+    server.shutdown().await.unwrap();
+    assert_eq!(
+        ack_events(dir.path()).await,
+        [("alarm-1".to_owned(), Some("op1".to_owned()))],
+        "断った ACK はイベントを残さない"
     );
 }
 

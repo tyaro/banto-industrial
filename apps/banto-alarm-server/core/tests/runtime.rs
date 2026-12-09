@@ -70,6 +70,7 @@ fn ack(occurrence: &str, recurrence: u32) -> Input {
         occurrence: occurrence.to_owned(),
         recurrence,
         user: "operator".to_owned(),
+        account_id: Some(1),
     }
     .to_engine_input()
 }
@@ -467,6 +468,7 @@ async fn a_no_op_success_does_not_clear_the_store_error_of_a_dropped_input() {
                 occurrence: "x".to_owned(),
                 recurrence: 0,
                 user: "operator".to_owned(),
+                account_id: Some(1),
             }
             .to_engine_input(),
         )
@@ -682,6 +684,7 @@ async fn apply_keeps_a_failed_value_and_clears_the_error_once_it_is_reconciled()
             occurrence: occ,
             recurrence: rec,
             user: "operator".to_owned(),
+            account_id: Some(1),
         },
     )
     .await

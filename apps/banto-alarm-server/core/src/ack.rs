@@ -24,13 +24,38 @@
 //! `result` は [`AckResult`]: `accepted`（受理）・`other_occurrence`（別の回）・
 //! `already_acknowledged`（確認済み）・`not_found`（無い）・`store_error`（履歴に書けない。
 //! 状態は変わらない）・`engine_stopped`（Engine 停止中: 定義が未適用か判定の task が
-//! 止まっている）・`internal_error`（想定外。ふつうは起きない）。
+//! 止まっている）・`hub_mismatch`（別の Hub を検出している間。下の「Hub の切断中」）・
+//! `internal_error`（想定外。ふつうは起きない）。
+//!
+//! ## 一括の ACK の約束（2026-12-09 オーナーのレビュー）
+//!
+//! 項目は 1 件ずつ別に確定する（1 件ごとに状態とイベントを同じトランザクションで書く。
+//! 一括で 1 つのトランザクションにはしない）。応答を受け取れなかった（通信が切れた・時間
+//! 切れ）ときは、一括の失敗と決めつけない: 途中まで、または全部が受理されているかもしれない。
+//! 画面は最新の snapshot を取り直してから、**まだ確認していない同じ回**（`occurrence`・
+//! `recurrence` が送ったときと同じで `acked` が偽の condition）だけを送り直す。既に受理された
+//! 項目を送り直しても `already_acknowledged`、別の回になっていれば `other_occurrence` で、
+//! 二重に確認したり新しい回を確認したりはしない。
+//!
+//! ## Hub の切断中
+//!
+//! 同じ Hub の通信断（Engine 単位の評価不能の `disconnected`・`receiveLost`）の間は受ける
+//! （既に発報した同じ回の確認として。snapshot の「確認済み」（`acked`）と「今の値を評価
+//! できない」（`unavailable`）は別の欄）。**別の Hub を検出している間**（`hubMismatch`）は
+//! `hub_mismatch` で断る: 繋がっている先が設定の現場と違うと分かっている間は、画面と現場の
+//! 対応が保証できないため。判定は判定の task が Engine の今の状態で行う
+//! （[`crate::runtime::ProcessError::HubMismatch`]）。
 //!
 //! ## 押した人（A8）
 //!
 //! [`AckOperator`]（`require_auth` が確かめたログインのセッションのアカウント）からだけ
-//! 取る。本文・ヘッダーの利用者名は使わない。イベント（`events` の ACK の行の `actor`）には
-//! そのアカウントの利用者名（banto の `users.username`。変えられない）が残る。
+//! 取る。本文・ヘッダーの利用者名は使わない。イベント（`events` の ACK の行）には、表示用の
+//! 利用者名（banto の `users.username`。`actor`）と、変わらないアカウントの id（`users.id`。
+//! `actor_account_id`）の両方が残る。`users.id` は `AUTOINCREMENT` で、アカウントを消しても
+//! 番号を使い回さないので、削除の後に同じ名前で作り直したアカウントとも区別できる。id の
+//! 発行元はその行の履歴（`history.history_id`）で、列には持たない（`users` は同じ DB にあり、
+//! DB を作り直すと履歴の id も変わる）。この列の前に書いた名前だけの行は id 不明（NULL）で、
+//! 同じ名前の今のアカウントと結び付けない。
 //!
 //! ## 判定の task との受け渡し
 //!
@@ -102,6 +127,7 @@ pub enum AckResult {
     NotFound,
     StoreError,
     EngineStopped,
+    HubMismatch,
     InternalError,
 }
 
@@ -171,6 +197,7 @@ async fn ack_one(input: &InputSender, item: &AckItem, operator: &AckOperator) ->
             occurrence: item.occurrence.clone(),
             recurrence: item.recurrence,
             user: operator.username.clone(),
+            account_id: Some(operator.account_id),
         })
         .await;
     match answer {
@@ -181,6 +208,7 @@ async fn ack_one(input: &InputSender, item: &AckItem, operator: &AckOperator) ->
             AckOutcome::NotFound => AckResult::NotFound,
         },
         Err(RequestError::Process(ProcessError::Store(_))) => AckResult::StoreError,
+        Err(RequestError::Process(ProcessError::HubMismatch)) => AckResult::HubMismatch,
         Err(RequestError::Closed) => AckResult::EngineStopped,
         Ok(None) | Err(RequestError::Process(ProcessError::Step(_))) => {
             eprintln!(
