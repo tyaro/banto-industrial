@@ -46,6 +46,9 @@ pub enum EndReason {
     DefinitionDeleted,
     /// Hub の接続先の変更。
     ConnectionChanged,
+    /// 別の Project への引き継ぎ（警報サーバーの #1439 P5b）。別の Project の警報は同じ id でも
+    /// 別物とみなし、引き継ぎの前の condition を全部この理由で終える。
+    ProjectReplaced,
 }
 
 /// 入力（設計§4.2 の 6 種類）。

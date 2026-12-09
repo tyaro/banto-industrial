@@ -6,7 +6,9 @@
 //! 変更では回が終わらない・保存に失敗したら Engine も版も変わらない・タグを足したら購読を
 //! 作り直して判定する・作り直す間に前の購読が送る値と通信の状態は購読の世代で断る・見張りが
 //! 動く前に処理した適用でも購読を作る・`ETag` は適用の世代から作る・適用が確定した他の
-//! 警報の遅延の印を残さない。どれも一時のフォルダとポート 0。待ちはどれも上限つき。
+//! 警報の遅延の印を残さない。P5b の受入（§6「P5b で決めたこと」）: 別の Project への引き継ぎで
+//! 前の回が全部終わり新しい定義で初期値待ちから始まる・購読の世代が進む・断り方・保存に失敗
+//! したら何も変わらない。どれも一時のフォルダとポート 0。待ちはどれも上限つき。
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -26,8 +28,8 @@ use banto_alarm_server_core::hub::{
     HubFeed, HubFeedState, HubIdProbe, HubLink, HubLinkError, HubLinkFactory, TagReading,
 };
 use banto_alarm_server_core::runtime::{
-    self, AlarmInput, AlarmRuntime, Applier, ApplyCommand, Clock, HubConnection, HubValue,
-    Precondition,
+    self, AlarmInput, AlarmRuntime, Applier, ApplyCommand, ApplyMode, Clock, HubConnection,
+    HubValue, Precondition,
 };
 use banto_alarm_server_core::{start, start_with_hub_links, store, Config, RunningServer};
 use serde_json::{json, Value};
@@ -1343,6 +1345,7 @@ async fn an_apply_handled_before_the_supervisor_starts_still_builds_the_subscrip
                 account_id: 1,
                 account_uid: "account-1".into(),
             },
+            mode: ApplyMode::Apply,
         })
         .await
         .unwrap();
@@ -1478,6 +1481,7 @@ fn command(revision: u64, list: &Value, precondition: Precondition) -> ApplyComm
             account_id: 1,
             account_uid: "account-1".into(),
         },
+        mode: ApplyMode::Apply,
     }
 }
 
@@ -1549,4 +1553,322 @@ async fn a_delay_settled_by_an_apply_drops_the_mark_of_the_other_alarm() {
             ("returned".to_owned(), false)
         ],
     );
+}
+
+// ---- 別の Project への引き継ぎ（P5b、設計 §6「P5b で決めたこと」） ----
+
+const TAKEOVER: &str = "/api/v1/definitions/hub-a/takeover";
+
+fn takeover_body(from: &str, project: &str, revision: u64, list: &Value) -> Value {
+    let mut body = body(project, revision, list);
+    body["from_project_id"] = json!(from);
+    body
+}
+
+async fn takeover(addr: SocketAddr, token: &str, extra: &[(&str, &str)], body: &Value) -> Reply {
+    call(addr, "POST", TAKEOVER, token, extra, Some(body)).await
+}
+
+/// 引き継ぎは、同じ id・同じ定義・同じタグでも前の Project の回を全部終え（発報中・未確認なら
+/// `ended`〔`projectReplaced`〕）、新しい Project の定義で初期値待ちから始め、購読の世代を
+/// 進めて前の世代の値と通信の状態を断る。履歴の id は変わらない。引き継いだ後は新しい Project
+/// の `PUT` が通り、前の Project の `PUT` は `other_project`。再起動の後も新しい Project で
+/// 判定が続く。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_ends_every_round_and_judges_the_new_project_from_initial_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let (list, etag) = two_active(&server, &eng).await;
+    let history_before = current_history_id(dir.path()).await;
+    let before = snapshot(addr, &eng).await;
+    let old_round = condition(&before, "alarm-1").unwrap()["occurrence"].clone();
+    assert!(old_round.is_string(), "{before}");
+    let input = server.input().unwrap();
+    let old_subscription = input.subscription();
+
+    // 定義もタグも前と同じまま、別の Project として引き継ぐ。
+    let reply = takeover(
+        addr,
+        &eng,
+        &[if_match(&etag)],
+        &takeover_body("project-a", "project-b", 7, &list),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["unchanged"], false);
+    assert_eq!(reply.body["applied"]["project_id"], "project-b");
+    assert_eq!(reply.body["applied"]["revision"], 7);
+    assert_eq!(reply.body["applied"]["apply_generation"], 2);
+    assert_eq!(reply.body["removed"], json!(["alarm-1", "alarm-2"]));
+    assert_eq!(reply.body["added"], json!(["alarm-1", "alarm-2"]));
+    assert_eq!(reply.body["ended"], json!(["alarm-1", "alarm-2"]));
+    let new_etag = reply.etag().unwrap();
+    assert_ne!(new_etag, etag);
+    assert_eq!(current_history_id(dir.path()).await, history_before);
+
+    // 購読の世代はタグの集まりが同じでも進む。
+    let subscription = input.subscription();
+    assert_eq!(subscription, old_subscription + 1);
+    let after = snapshot(addr, &eng).await;
+    assert_eq!(after["seq"], before["seq"].as_u64().unwrap() + 1);
+    assert_eq!(after["applied"]["project_id"], "project-b");
+    for id in ["alarm-1", "alarm-2"] {
+        let c = condition(&after, id).unwrap();
+        assert_eq!(c["display"], "normal", "{after}");
+        assert_eq!(c["occurrence"], Value::Null, "{after}");
+        assert_eq!(c["unavailable"], "initial_value", "{after}");
+    }
+    assert_eq!(after["engine"]["state"], "unavailable", "{after}");
+
+    // 前の世代の通信の状態と値は断る。
+    let _ = input
+        .request(AlarmInput::connection(
+            old_subscription,
+            HubConnection::Live,
+        ))
+        .await;
+    let _ = input.request(bit_value(old_subscription, "T1", true)).await;
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(snap["seq"], after["seq"], "{snap}");
+    assert_eq!(snap["engine"]["state"], "unavailable", "{snap}");
+
+    // 新しい世代の照合済みの初期値から判定する（新しい回）。
+    input
+        .request(AlarmInput::connection(subscription, HubConnection::Live))
+        .await
+        .unwrap();
+    input
+        .request(bit_value(subscription, "T1", true))
+        .await
+        .unwrap();
+    let snap = snapshot(addr, &eng).await;
+    let one = condition(&snap, "alarm-1").unwrap();
+    assert_eq!(one["display"], "active_unacked", "{snap}");
+    let new_round = one["occurrence"].clone();
+    assert!(new_round.is_string());
+    assert_ne!(new_round, old_round);
+
+    // 引き継いだ後: 新しい Project の PUT は通り、前の Project の PUT は断る。
+    let mut next = list.clone();
+    next[1]["message"] = json!("新しい現場の文言");
+    let reply = put(
+        addr,
+        &eng,
+        if_match(&new_etag),
+        &body("project-b", 8, &next),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let latest = reply.etag().unwrap();
+    let reply = put(addr, &eng, if_match(&latest), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 409, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "other_project");
+    assert_eq!(reply.body["current_project_id"], "project-b");
+    server.shutdown().await.unwrap();
+
+    // 引き継ぎのイベント: 前の回の `ended`（projectReplaced・未確認）の後に、押した人と前後の版。
+    let rows: Vec<_> = events(dir.path())
+        .await
+        .into_iter()
+        .filter(|(kind, ..)| kind == "ended" || kind == "projectTakenOver")
+        .collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (row, id) in rows.iter().zip(["alarm-1", "alarm-2"]) {
+        assert_eq!(row.0, "ended");
+        assert_eq!(row.1.as_deref(), Some(id));
+        assert_eq!(row.2["reason"], "projectReplaced");
+        assert_eq!(row.2["unacked"], true);
+    }
+    let (kind, alarm, detail, actor) = &rows[2];
+    assert_eq!(kind, "projectTakenOver");
+    assert_eq!(alarm, &None);
+    assert_eq!(actor.as_deref(), Some("eng"));
+    assert_eq!(detail["kind"], "projectTakenOver");
+    assert_eq!(detail["projectId"], "project-b");
+    assert_eq!(detail["revision"], 7);
+    assert_eq!(
+        detail["hash"],
+        definitions::definitions_hash(list.as_array().unwrap()).unwrap()
+    );
+    assert_eq!(detail["previous"]["projectId"], "project-a");
+    assert_eq!(detail["previous"]["revision"], 1);
+    assert_eq!(detail["previous"]["hash"], detail["hash"]);
+    assert_eq!(detail["resubscribed"], true);
+    let pool = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let (account_id, account_uid): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT actor_account_id, actor_account_uid FROM events WHERE kind = 'projectTakenOver'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert!(account_id.is_some());
+    assert!(account_uid.is_some_and(|uid| !uid.is_empty()));
+
+    // 再起動の後も新しい Project の定義と回で判定が続く。
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let eng = login(addr, "eng", "eng-password-1").await;
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(snap["applied"]["project_id"], "project-b", "{snap}");
+    assert_eq!(snap["applied"]["revision"], 8);
+    assert_eq!(
+        condition(&snap, "alarm-1").unwrap()["occurrence"],
+        new_round
+    );
+    assert_eq!(
+        condition(&snap, "alarm-2").unwrap()["message"],
+        "新しい現場の文言"
+    );
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::connection(
+            input.subscription(),
+            HubConnection::Live,
+        ))
+        .await
+        .unwrap();
+    input
+        .request(bit_value(input.subscription(), "T1", false))
+        .await
+        .unwrap();
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(
+        condition(&snap, "alarm-1").unwrap()["display"],
+        "returned_unacked"
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// 引き継ぎの口の断り方: 権限（API キー・`alarm.define` の無い利用者は 403）・版の前提（428・
+/// 412、`If-None-Match: *` は 400）・未適用（409 `not_applied`）・引き継ぐ元の不一致（409）・
+/// 同じ Project（400）・本文の形・hash・検査（400）。どれも何も変えない。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_is_refused_unless_it_names_the_current_project_and_etag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let key = read_key(addr, &admin).await;
+    let reader = user(addr, &admin, "reader", &["alarm.read"]).await;
+    let list = json!([bit("alarm-1", "T1")]);
+    let next = takeover_body("project-a", "project-b", 1, &list);
+
+    // 未適用: 引き継ぐものが無い（最初は PUT）。
+    let reply = takeover(addr, &eng, &[if_match("\"x\"")], &next).await;
+    assert_eq!(reply.code, 409, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "not_applied");
+
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let etag = reply.etag().unwrap();
+    let ok = [if_match(&etag)];
+
+    for token in [&key, &reader, &admin] {
+        let reply = takeover(addr, token, &ok, &next).await;
+        assert_eq!(reply.code, 403, "{}", reply.body);
+    }
+    let reply = request(addr, "POST", TAKEOVER, &[CSRF, ok[0]], Some(&next)).await;
+    assert_eq!(reply.code, 401);
+
+    let reply = takeover(addr, &eng, &[], &next).await;
+    assert_eq!(reply.code, 428, "{}", reply.body);
+    let reply = takeover(addr, &eng, &[FIRST], &next).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    let reply = takeover(addr, &eng, &[if_match("\"stale\"")], &next).await;
+    assert_eq!(reply.code, 412, "{}", reply.body);
+    assert_eq!(reply.body["current_etag"], etag.as_str());
+
+    let wrong_from = takeover_body("project-z", "project-b", 1, &list);
+    let reply = takeover(addr, &eng, &ok, &wrong_from).await;
+    assert_eq!(reply.code, 409, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "from_project_mismatch");
+    assert_eq!(reply.body["current_project_id"], "project-a");
+
+    let same = takeover_body("project-a", "project-a", 2, &list);
+    let reply = takeover(addr, &eng, &ok, &same).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "same_project");
+
+    let mut bad_hash = next.clone();
+    bad_hash["hash"] = json!("0".repeat(64));
+    let reply = takeover(addr, &eng, &ok, &bad_hash).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "hash_mismatch");
+
+    let mut broken = list.clone();
+    broken[0]["severity"] = json!("urgent");
+    let reply = takeover(
+        addr,
+        &eng,
+        &ok,
+        &takeover_body("project-a", "project-b", 1, &broken),
+    )
+    .await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "invalid_definitions");
+
+    let mut unknown = next.clone();
+    unknown["extra"] = json!(1);
+    let reply = takeover(addr, &eng, &ok, &unknown).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    let mut missing = next.clone();
+    missing.as_object_mut().unwrap().remove("from_project_id");
+    let reply = takeover(addr, &eng, &ok, &missing).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+
+    // 何も変わっていない。
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.body["project_id"], "project-a");
+    assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
+    server.shutdown().await.unwrap();
+    assert!(events(dir.path())
+        .await
+        .iter()
+        .all(|(kind, ..)| kind != "projectTakenOver"));
+}
+
+/// 引き継ぎを保存できなければ、Engine・版・購読の世代は前のまま。書けるようになれば同じ要求が
+/// 通る。
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_changes_when_the_takeover_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let (list, etag) = two_active(&server, &eng).await;
+    let before = snapshot(addr, &eng).await;
+    let input = server.input().unwrap();
+    let subscription = input.subscription();
+
+    sql(
+        dir.path(),
+        "CREATE TRIGGER refuse_apply BEFORE UPDATE ON applied_definitions \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .await;
+    let next = takeover_body("project-a", "project-b", 1, &list);
+    let reply = takeover(addr, &eng, &[if_match(&etag)], &next).await;
+    assert_eq!(reply.code, 503, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "store_error");
+
+    let after = snapshot(addr, &eng).await;
+    assert_eq!(after["seq"], before["seq"], "Engine は前のまま");
+    assert_eq!(after["applied"]["project_id"], "project-a");
+    assert_eq!(after["conditions"], before["conditions"]);
+    assert_eq!(input.subscription(), subscription, "購読の世代も前のまま");
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
+    assert!(events(dir.path())
+        .await
+        .iter()
+        .all(|(kind, ..)| kind != "ended" && kind != "projectTakenOver"));
+
+    sql(dir.path(), "DROP TRIGGER refuse_apply").await;
+    let reply = takeover(addr, &eng, &[if_match(&etag)], &next).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["ended"], json!(["alarm-1", "alarm-2"]));
+    assert_eq!(input.subscription(), subscription + 1);
+    server.shutdown().await.unwrap();
 }

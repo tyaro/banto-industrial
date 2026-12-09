@@ -85,6 +85,15 @@
 //! - 起動は `applied_definitions` から読む（無ければ未適用）。`hub_id` があれば定義が未適用
 //!   でも判定の task を動かし、適用を待つ。
 //!
+//! ## P5b で足したもの（別の Project への引き継ぎ）
+//!
+//! - **引き継ぎの口**（[`apply`]）: `POST /api/v1/definitions/{hubId}/takeover`。`PUT` と同じ
+//!   守り方（`alarm.define` のログインのセッションだけ）で、本文に引き継ぐ元の
+//!   `from_project_id`、`If-Match` が必須。
+//! - **効果**（[`runtime`] の「別の Project への引き継ぎ」）: 今の condition を全部
+//!   `projectReplaced` で終え、新しい定義で初期値待ちから始め、タグが同じでも購読の世代を
+//!   進める。写し・`ended`・引き継ぎのイベント `projectTakenOver`・最後の状態は 1 トランザクション。
+//!
 //! ## 待ち受けはループバックだけ（TLS が入るまで）
 //!
 //! 認証は入ったが、パスワードとトークンを平文で LAN に流さないよう、待ち受けは今も

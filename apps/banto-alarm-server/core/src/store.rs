@@ -140,11 +140,15 @@ pub struct AppliedWrite<'a> {
     pub actor_account_uid: &'a str,
     /// 適用の世代（前の世代 + 1。最初の適用は 1）。
     pub generation: u64,
+    /// 最後に書く適用のイベントの種類（[`DEFINITIONS_APPLIED`] か、別の Project への引き継ぎの
+    /// [`PROJECT_TAKEN_OVER`]）。
+    pub event_kind: &'static str,
 }
 
 /// 定義の適用を 1 つのトランザクションで書く（P5a）: 適用済みの写し（`applied_definitions`
 /// の upsert）・変わった condition の最後の状態・定義の変更で終えた回のイベント（`events`）・
-/// 適用のイベント（`definitionsApplied`。`detail` は `applied_detail`）。どれか 1 文でも
+/// 適用のイベント（`definitionsApplied`、引き継ぎなら `projectTakenOver`。`detail` は
+/// `applied_detail`）。どれか 1 文でも
 /// 失敗したら全部を戻す（呼び手は Engine を差し替えない）。書いたイベントを書いた順に返す
 /// （適用のイベントは最後）。
 pub async fn write_apply(
@@ -162,7 +166,7 @@ pub async fn write_apply(
         event_id: crate::ids::uuid_v7(applied.applied_at_ms).map_err(StoreError::Random)?,
         wall_time_ms: applied.applied_at_ms,
         observed_time_ms: None,
-        kind: DEFINITIONS_APPLIED.to_owned(),
+        kind: applied.event_kind.to_owned(),
         alarm_id: None,
         occurrence: None,
         recurrence: None,
@@ -453,8 +457,12 @@ pub async fn begin_session(pool: &SqlitePool) -> Result<SessionInfo, StoreError>
 /// 定義の適用のイベントの種類（P5a。警報サーバーが書く。`banto_alarm::EventKind` には無い）。
 pub const DEFINITIONS_APPLIED: &str = "definitionsApplied";
 
+/// 別の Project への引き継ぎのイベントの種類（P5b。警報サーバーが書く。`banto_alarm::EventKind`
+/// には無い）。
+pub const PROJECT_TAKEN_OVER: &str = "projectTakenOver";
+
 /// 警報サーバー自身が書くイベントの種類（`banto_alarm::EventKind` に無いもの）。
-pub const HOST_EVENT_KINDS: &[&str] = &[DEFINITIONS_APPLIED];
+pub const HOST_EVENT_KINDS: &[&str] = &[DEFINITIONS_APPLIED, PROJECT_TAKEN_OVER];
 
 /// イベントの種類の名前（`events.kind`。`banto_alarm::EventKind` の serde の名前と
 /// [`HOST_EVENT_KINDS`]）。履歴の口の種類の絞り込みはこの名前だけを受ける（P4c-2）。種類を
@@ -472,6 +480,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "engineUnavailableEnded",
     "ended",
     DEFINITIONS_APPLIED,
+    PROJECT_TAKEN_OVER,
 ];
 
 /// 履歴・追いつきの口が返すイベント 1 件（`events` の 1 行の全部。P4c-2）。
