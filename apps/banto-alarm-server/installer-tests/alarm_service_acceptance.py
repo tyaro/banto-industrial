@@ -172,6 +172,9 @@ class Scenario:
 
 
 def main() -> int:
+    # ランナーのコンソールは cp1252 で、日本語のシナリオ名を print すると UnicodeEncodeError で落ちる。
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--old-exe", type=Path)
     ap.add_argument("--new-exe", type=Path)
