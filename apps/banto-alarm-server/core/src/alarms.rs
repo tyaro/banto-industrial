@@ -76,7 +76,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::api::EngineStatus;
 use crate::auth::{self, AlarmPermission, Auth};
-use crate::definitions::{DisplayInfo, DEFINITIONS_FILE_NAME};
+use crate::definitions::{AppliedVersion, DisplayInfo, Severity};
 use crate::store::{SessionInfo, StoredEvent};
 
 /// snapshot の口のパス。
@@ -99,22 +99,28 @@ pub const CLOSE_UNAUTHORIZED: u16 = 1008;
 /// 警報サーバーが止まる・判定の task が止まった（Going Away）。
 pub const CLOSE_GOING_AWAY: u16 = 1001;
 
-/// 適用中の定義の識別。P5 の前は仮の定義のファイル（`kind = "provisional_file"`）。
+/// 適用中の定義の版（P5a。設計 §6「P5a で決めたこと」）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppliedDefinitions {
-    /// `provisional_file`（P5 で適用の版に置き換える）。
-    pub kind: &'static str,
-    /// 仮の定義のファイルの名前。
-    pub file: &'static str,
-    /// 警報の数。
+    pub project_id: String,
+    pub revision: u64,
+    /// 定義の列の hash（`GET /api/v1/definitions/{hubId}` の本文の `hash`）。
+    pub hash: String,
+    pub applied_at_ms: i64,
+    /// 適用した人の利用者名。
+    pub applied_by: Option<String>,
+    /// 判定している警報の数（`enabled` の定義の数）。
     pub alarms: usize,
 }
 
 impl AppliedDefinitions {
-    pub fn provisional(alarms: usize) -> Self {
+    pub fn of(version: &AppliedVersion, alarms: usize) -> Self {
         Self {
-            kind: "provisional_file",
-            file: DEFINITIONS_FILE_NAME,
+            project_id: version.project_id.clone(),
+            revision: version.revision,
+            hash: version.hash.clone(),
+            applied_at_ms: version.applied_at_ms,
+            applied_by: version.applied_by.clone(),
             alarms,
         }
     }
@@ -145,10 +151,12 @@ pub struct ConditionView {
     pub order_key: Option<OrderKey>,
     /// 発生（再発生）の壁時計の時刻（ms）。
     pub occurred_at_ms: Option<i64>,
-    /// 文言（定義に無ければ null）。
+    /// 警報の名前（temp-scada の定義の `name`。表示の情報が無ければ null）。
+    pub name: Option<String>,
+    /// 文言（定義の `message`、無ければ `name`。表示の情報が無ければ null）。
     pub message: Option<String>,
-    /// 優先度（定義に無ければ null）。
-    pub priority: Option<i64>,
+    /// 優先度（定義の `severity`: `high`・`medium`・`low`。表示の情報が無ければ null）。
+    pub severity: Option<Severity>,
 }
 
 impl ConditionView {
@@ -175,8 +183,9 @@ impl ConditionView {
             unavailable: state.unavailable.map(unavailable_name),
             order_key: state.order_key,
             occurred_at_ms: state.occurred_at_ms,
-            message: display.and_then(|display| display.message.clone()),
-            priority: display.and_then(|display| display.priority),
+            name: display.map(|display| display.name.clone()),
+            message: display.map(|display| display.message.clone()),
+            severity: display.map(|display| display.severity),
         }
     }
 }
@@ -271,6 +280,10 @@ pub struct Change {
     pub removed: Vec<String>,
     /// この確定で書いたイベント（書いた順。`seq` は履歴の通番）。
     pub events: Vec<StoredEvent>,
+    /// 定義の適用（P5a）の確定なら、新しい適用中の版（snapshot の `applied` と同じ形）。
+    /// 適用でなければ欄を出さない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied: Option<AppliedDefinitions>,
 }
 
 impl Change {
@@ -281,6 +294,7 @@ impl Change {
         display: &BTreeMap<String, DisplayInfo>,
         changed: Vec<String>,
         events: Vec<StoredEvent>,
+        applied: Option<AppliedDefinitions>,
     ) -> Self {
         let session = engine.session();
         let mut conditions = Vec::new();
@@ -302,6 +316,7 @@ impl Change {
             conditions,
             removed,
             events,
+            applied,
         }
     }
 }
@@ -590,6 +605,7 @@ mod tests {
             conditions: Vec::new(),
             removed: Vec::new(),
             events: Vec::new(),
+            applied: None,
         }))
     }
 

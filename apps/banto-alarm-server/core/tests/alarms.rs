@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use banto_alarm::{AckMode, ConditionSpec, Input, Now, Quality, Source, TagValue};
 use banto_alarm_server_core::alarms::{self, Step, Update};
-use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
 use banto_alarm_server_core::runtime::{AlarmInput, AlarmRuntime, HubConnection, HubValue};
 use banto_alarm_server_core::{start, store, Config, RunningServer};
@@ -41,22 +41,33 @@ fn config(dir: &Path) -> Config {
     config
 }
 
-fn write_definitions(dir: &Path) {
-    std::fs::write(
-        dir.join(DEFINITIONS_FILE_NAME),
-        r#"{"alarms":{"alarm-1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"onDelayMs":0,"ackMode":"manual","message":"炉 1 異常","priority":2}}}"#,
+async fn write_definitions(dir: &Path) {
+    definitions::seed(
+        dir,
+        "hub-a",
+        "project-a",
+        7,
+        &json!([{
+            "id": "alarm-1", "name": "炉 1", "enabled": true, "severity": "medium",
+            "source": { "kind": "bit", "tag": "T1", "activeWhen": true },
+            "onDelayMs": 0, "ackMode": "manual", "message": "炉 1 異常",
+        }]),
     )
+    .await
     .unwrap();
 }
 
 fn bit_value(active: bool) -> AlarmInput {
-    AlarmInput::Value(HubValue {
-        tag: "T1".into(),
-        value: Some(TagValue::Bool(active)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: "T1".into(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
 }
 
 /// 1 本の HTTP/1.1 の要求。`(状態の番号, 本文)` を返す（tests/auth.rs と同じ手書き）。
@@ -234,7 +245,7 @@ async fn rest_snapshot(addr: SocketAddr, key: &str) -> Value {
 
 async fn admin_server(dir: &Path) -> (RunningServer, String) {
     run_create_admin(dir, ADMIN).await.unwrap();
-    write_definitions(dir);
+    write_definitions(dir).await;
     let server = start(config(dir)).await.unwrap();
     let admin = login(server.local_addr(), "owner", "owner-password-1").await;
     (server, admin)
@@ -277,12 +288,14 @@ async fn the_snapshot_and_the_stream_need_alarm_read() {
     assert_eq!(snapshot["hub_id"], "hub-a");
     assert_eq!(snapshot["engine"]["state"], "unavailable", "{snapshot}");
     assert_eq!(snapshot["engine"]["reason"], "disconnected", "{snapshot}");
-    assert_eq!(snapshot["applied"]["kind"], "provisional_file");
+    assert_eq!(snapshot["applied"]["project_id"], "project-a", "{snapshot}");
+    assert_eq!(snapshot["applied"]["revision"], 7, "{snapshot}");
     assert_eq!(snapshot["applied"]["alarms"], 1);
     let condition = &snapshot["conditions"][0];
     assert_eq!(condition["id"], "alarm-1", "{snapshot}");
+    assert_eq!(condition["name"], "炉 1");
     assert_eq!(condition["message"], "炉 1 異常");
-    assert_eq!(condition["priority"], 2);
+    assert_eq!(condition["severity"], "medium");
     assert_eq!(condition["unavailable"], "initial_value");
     let mut client = connect(addr, &[("Authorization", format!("Bearer {key}"))])
         .await
@@ -333,7 +346,7 @@ async fn the_stream_continues_from_the_snapshot_one_by_one_and_a_restart_raises_
 
     // 先に 1 つ確定させておく（snapshot の連番が 0 でない所から始める）。
     input
-        .request(AlarmInput::Connection(HubConnection::Live))
+        .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
     let mut client = connect(addr, &[("Authorization", format!("Bearer {key}"))])
@@ -427,13 +440,16 @@ fn at(mono_ms: u64) -> Now {
 }
 
 fn value(active: bool) -> Input {
-    AlarmInput::Value(HubValue {
-        tag: TAG.to_owned(),
-        value: Some(TagValue::Bool(active)),
-        quality: Quality::Good,
-        source_timestamp_ms: None,
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: TAG.to_owned(),
+            value: Some(TagValue::Bool(active)),
+            quality: Quality::Good,
+            source_timestamp_ms: None,
+            resolved: true,
+        },
+    )
     .to_engine_input()
 }
 

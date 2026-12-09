@@ -25,8 +25,7 @@
 //! - **判定を回す部分**（[`runtime`]）: 入力の口（Hub の値・通信の状態・ACK）→
 //!   `banto-alarm` の Engine → イベントと最後の状態を 1 つのトランザクションで保存
 //!   （[`store::write_transition`]）→ 書けたときだけ確定。起動のときに最後の状態から戻す。
-//! - **仮の定義**（[`definitions`]）: データのフォルダの `alarm-definitions.json`。P5 の
-//!   適用の API で消す。
+//! - 定義はデータのフォルダの仮のファイルから読んでいた（P5a で消した）。
 //! - status の `engine` は判定の task の今の状態（動作中・未適用・評価不能と理由）。
 //!
 //! ## P3b で足したもの
@@ -57,7 +56,8 @@
 //!   `GET /api/v1/alarms/stream`（どちらも `alarm.read`）。保存を確定した状態だけを出し、
 //!   変化には session の世代・session id・Engine の変更の連番を付ける（設計 §6「P4b で
 //!   決めたこと」）。
-//! - 仮の定義に表示の情報（`message`・`priority`）を任意で書ける（[`definitions`]）。
+//! - condition に表示の情報を添える（P5a で temp-scada の定義の `name`・`message`・
+//!   `severity` に揃えた）。
 //!
 //! ## P4c-1 で足したもの（ACK）
 //!
@@ -72,6 +72,18 @@
 //!   順、通番のカーソル）と `GET /api/v1/alarms/events?after=<履歴の id>:<通番>`（古い順。
 //!   消えた通番の範囲 `gap` と、履歴の作り直し `reset` を区別して返す）。どちらも
 //!   `alarm.read`（設計 §6「P4c-2 で決めたこと」）。保持（古いイベントを消す処理）はまだ無い。
+//!
+//! ## P5a で足したもの（定義の適用）
+//!
+//! - **定義の適用の口**（[`apply`]）: `GET`・`PUT /api/v1/definitions/{hubId}`。`PUT` は
+//!   `alarm.define` のログインのセッションだけ（API キーは 403）。版の前提は `If-Match`（最初は
+//!   `If-None-Match: *`）、hash は正規化した定義の列の SHA-256（[`definitions`]）。
+//! - **適用は 1 トランザクション**（[`runtime`] の「定義の適用」）: 適用済みの写し・定義の
+//!   変更と削除で終えた回の `ended`・適用のイベント `definitionsApplied`・最後の状態を書けたら
+//!   Engine を差し替える。文言・名前・優先度だけの変更は回を終えない（U9=a）。
+//! - **購読の差し替え**（[`hub`] の「定義の適用」）: 参照するタグが変われば購読を作り直す。
+//! - 起動は `applied_definitions` から読む（無ければ未適用）。`hub_id` があれば定義が未適用
+//!   でも判定の task を動かし、適用を待つ。
 //!
 //! ## 待ち受けはループバックだけ（TLS が入るまで）
 //!
@@ -90,7 +102,7 @@
 //!
 //! ## 後の段で足すもの
 //!
-//! 履歴の保持（古いイベントを消す処理。期限・件数は U11）、定義の適用の API（P5）、Windows
+//! 履歴の保持（古いイベントを消す処理。期限・件数は U11）、別の Project への引き継ぎ（P5b）、Windows
 //! サービスの登録と設定ファイルの保護された置き場（P7。今は Hub の sink のような ACL の
 //! 確かめはしない）。
 
@@ -98,6 +110,7 @@ pub mod ack;
 pub mod alarms;
 pub mod api;
 pub mod api_keys;
+pub mod apply;
 pub mod auth;
 pub mod config;
 pub mod definitions;
@@ -112,7 +125,9 @@ pub mod server;
 pub mod store;
 
 pub use config::{Config, ConfigError, DEFAULT_LISTEN, DEFAULT_PORT};
-pub use server::{run, start, start_with_hub_link, RunError, RunningServer, StartError};
+pub use server::{
+    run, start, start_with_hub_link, start_with_hub_links, RunError, RunningServer, StartError,
+};
 pub use store::SessionInfo;
 
 /// この実行ファイルの版（workspace の版）。`GET /api/v1/status` の `version`。

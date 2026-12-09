@@ -46,13 +46,16 @@ fn at(mono_ms: u64) -> Now {
 }
 
 fn value_q(quality: Quality, value: Option<bool>) -> Input {
-    AlarmInput::Value(HubValue {
-        tag: TAG.to_owned(),
-        value: value.map(TagValue::Bool),
-        quality,
-        source_timestamp_ms: Some(1_600_000_000_000),
-        resolved: true,
-    })
+    AlarmInput::value(
+        0,
+        HubValue {
+            tag: TAG.to_owned(),
+            value: value.map(TagValue::Bool),
+            quality,
+            source_timestamp_ms: Some(1_600_000_000_000),
+            resolved: true,
+        },
+    )
     .to_engine_input()
 }
 
@@ -61,7 +64,7 @@ fn value(active: bool) -> Input {
 }
 
 fn connection(connection: HubConnection) -> Input {
-    AlarmInput::Connection(connection).to_engine_input()
+    connection.to_engine_input()
 }
 
 fn ack(occurrence: &str, recurrence: u32) -> Input {
@@ -654,13 +657,16 @@ async fn apply_keeps_a_failed_value_and_clears_the_error_once_it_is_reconciled()
     let (pool, session) = open(dir.path()).await;
     let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
     let input = |active: bool| {
-        AlarmInput::Value(HubValue {
-            tag: TAG.to_owned(),
-            value: Some(TagValue::Bool(active)),
-            quality: Quality::Good,
-            source_timestamp_ms: None,
-            resolved: true,
-        })
+        AlarmInput::value(
+            0,
+            HubValue {
+                tag: TAG.to_owned(),
+                value: Some(TagValue::Bool(active)),
+                quality: Quality::Good,
+                source_timestamp_ms: None,
+                resolved: true,
+            },
+        )
     };
     rt.apply(at(10), &input(false)).await.unwrap();
 
@@ -830,13 +836,16 @@ async fn a_disconnect_that_failed_to_save_is_applied_before_the_next_live() {
     let (pool, session) = open(dir.path()).await;
     let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
     let input = |active: bool| {
-        AlarmInput::Value(HubValue {
-            tag: TAG.to_owned(),
-            value: Some(TagValue::Bool(active)),
-            quality: Quality::Good,
-            source_timestamp_ms: None,
-            resolved: true,
-        })
+        AlarmInput::value(
+            0,
+            HubValue {
+                tag: TAG.to_owned(),
+                value: Some(TagValue::Bool(active)),
+                quality: Quality::Good,
+                source_timestamp_ms: None,
+                resolved: true,
+            },
+        )
     };
     rt.apply(at(10), &input(false)).await.unwrap();
     rt.apply(at(20), &input(true)).await.unwrap();
@@ -846,11 +855,11 @@ async fn a_disconnect_that_failed_to_save_is_applied_before_the_next_live() {
     refuse_events(&pool).await;
     rt.apply(
         at(100),
-        &AlarmInput::Connection(HubConnection::Disconnected),
+        &AlarmInput::connection(0, HubConnection::Disconnected),
     )
     .await
     .unwrap_err();
-    rt.apply(at(200), &AlarmInput::Connection(HubConnection::Live))
+    rt.apply(at(200), &AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap_err();
     rt.apply(at(300), &input(true)).await.unwrap_err();
@@ -890,13 +899,16 @@ async fn a_delay_does_not_expire_across_a_failed_disconnect(live_first: bool) {
     let (pool, session) = open(dir.path()).await;
     let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
     let input = |active: bool| {
-        AlarmInput::Value(HubValue {
-            tag: TAG.to_owned(),
-            value: Some(TagValue::Bool(active)),
-            quality: Quality::Good,
-            source_timestamp_ms: None,
-            resolved: true,
-        })
+        AlarmInput::value(
+            0,
+            HubValue {
+                tag: TAG.to_owned(),
+                value: Some(TagValue::Bool(active)),
+                quality: Quality::Good,
+                source_timestamp_ms: None,
+                resolved: true,
+            },
+        )
     };
     rt.apply(at(10), &input(false)).await.unwrap();
     rt.apply(at(20), &input(true)).await.unwrap();
@@ -905,12 +917,12 @@ async fn a_delay_does_not_expire_across_a_failed_disconnect(live_first: bool) {
     refuse_events(&pool).await;
     rt.apply(
         at(100),
-        &AlarmInput::Connection(HubConnection::Disconnected),
+        &AlarmInput::connection(0, HubConnection::Disconnected),
     )
     .await
     .unwrap_err();
     if live_first {
-        rt.apply(at(200), &AlarmInput::Connection(HubConnection::Live))
+        rt.apply(at(200), &AlarmInput::connection(0, HubConnection::Live))
             .await
             .unwrap_err();
     }
@@ -920,7 +932,7 @@ async fn a_delay_does_not_expire_across_a_failed_disconnect(live_first: bool) {
     rt.retry_pending(at(2_000)).await.unwrap();
     if !live_first {
         assert_eq!(rt.status().state, EngineState::Unavailable);
-        rt.apply(at(2_050), &AlarmInput::Connection(HubConnection::Live))
+        rt.apply(at(2_050), &AlarmInput::connection(0, HubConnection::Live))
             .await
             .unwrap();
     }

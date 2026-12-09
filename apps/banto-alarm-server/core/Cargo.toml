@@ -1,6 +1,6 @@
 [package]
 name = "banto-alarm-server-core"
-description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot と変化の配信（P4b）。ACK の口（P4c-1）。履歴・追いつきの口と、履歴の id を新しくする復元（P4c-2）"
+description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot と変化の配信（P4b）。ACK の口（P4c-1）。履歴・追いつきの口と、履歴の id を新しくする復元（P4c-2）。定義の適用の口（P5a）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -29,6 +29,10 @@ toml = "1"
 # 履歴の id と session id（ランダムな UUID v4 の形）、イベントと occurrence の id（UUID v7）。
 # Hub・ChronoGazer と同じ workspace の版（`uuid` の crate は足さない）。
 getrandom = { workspace = true }
+# 定義の版の hash（P5a、設計 §6「P5a で決めたこと」。正規化した定義の列の SHA-256 の 16 進）。
+# どちらも workspace の版（Cargo.lock に既にある）。
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 # Hub の購読（P3b、設計 §3.2）。同じ workspace の crate。
 banto-tagclient = { path = "../../../crates/banto-tagclient" }

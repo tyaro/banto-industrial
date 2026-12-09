@@ -12,7 +12,7 @@
 //! | --- | --- | --- |
 //! | [`PERM_READ`] `alarm.read` | 一覧・履歴・status の詳細を読む（P4b・P4c の読む口） | スコープ `alarm.read` で可 |
 //! | [`PERM_ACK`] `alarm.ack` | ACK（P4c） | **不可**（A8） |
-//! | [`PERM_DEFINE`] `alarm.define` | 定義の適用（P5。今は定義だけ） | 不可（P5 で決める） |
+//! | [`PERM_DEFINE`] `alarm.define` | 定義の適用（P5a、[`crate::apply`]） | 不可（P5a。適用は人の操作で、セッションのアカウントを残す） |
 //!
 //! 権限はロールとは別の軸で、ロールからは出ない（banto#697: 管理者も既定では持たない）。
 //! 管理者がユーザー管理（`PUT /api/users/{id}` の `permissions`）で 1 人ずつ付ける。
@@ -325,6 +325,42 @@ impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
                 account_uid: account_uid.clone(),
                 username: username.clone(),
                 audit: audit.clone(),
+            }),
+            Some(_) => Err(forbidden_response()),
+            None => Err(banto_api_keys::unauthorized_response()),
+        }
+    }
+}
+
+/// 定義を適用する人（P5a、設計 §6「P5a で決めたこと」）。定義の適用の口が引数に取る。
+/// [`AckOperator`] と同じく、`alarm.define` を持つ**ログインのセッション**からだけ作れる。
+/// API キーは 403（適用は人の操作で、誰が適用したかをセッションのアカウントで残すため）。
+#[derive(Debug, Clone)]
+pub struct DefineOperator {
+    /// 適用した人のアカウント（`users.id`）。
+    pub account_id: i64,
+    /// 適用した人の使い回さないアカウントの識別子（`users.account_uid`）。
+    pub account_uid: String,
+    /// 適用した人の利用者名（セッションの物）。
+    pub username: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for DefineOperator {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<Actor>() {
+            Some(
+                actor @ Actor::Session {
+                    account_id: Some(account_id),
+                    account_uid: Some(account_uid),
+                    username,
+                    ..
+                },
+            ) if actor.allows(AlarmPermission::Define) => Ok(Self {
+                account_id: *account_id,
+                account_uid: account_uid.clone(),
+                username: username.clone(),
             }),
             Some(_) => Err(forbidden_response()),
             None => Err(banto_api_keys::unauthorized_response()),

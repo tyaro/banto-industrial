@@ -95,7 +95,8 @@ pub const MAX_ITEMS: usize = 1000;
 /// ACK の口の状態。
 #[derive(Clone)]
 pub struct AckState {
-    /// 判定の入力の口（定義が無ければ `None` で、どの項目も `engine_stopped`）。
+    /// 判定の入力の口（`hub_id` が無ければ `None`）。`None` か定義が未適用なら、どの項目も
+    /// `engine_stopped`。
     pub input: Option<InputSender>,
 }
 
@@ -211,7 +212,9 @@ async fn ack_one(input: &InputSender, item: &AckItem, operator: &AckOperator) ->
         },
         Err(RequestError::Process(ProcessError::Store(_))) => AckResult::StoreError,
         Err(RequestError::Process(ProcessError::HubMismatch)) => AckResult::HubMismatch,
-        Err(RequestError::Closed) => AckResult::EngineStopped,
+        Err(RequestError::Closed | RequestError::Process(ProcessError::NotApplied)) => {
+            AckResult::EngineStopped
+        }
         Ok(None) | Err(RequestError::Process(ProcessError::Step(_))) => {
             eprintln!(
                 "banto-alarm-server: ACK を判定できません（想定外）: {:?} {answer:?}",

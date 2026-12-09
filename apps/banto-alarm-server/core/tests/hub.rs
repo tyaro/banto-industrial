@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use banto_alarm::Quality;
 use banto_alarm_server_core::api::{EngineState, UnavailableReason};
-use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::hub::{HubFeed, HubFeedState, HubIdProbe, HubLink, TagReading};
 use banto_alarm_server_core::{start_with_hub_link, Config, RunningServer};
 use sqlx::SqlitePool;
@@ -117,12 +117,18 @@ async fn env(probe: Arc<FakeProbe>) -> Env {
 
 async fn env_with_on_delay(probe: Arc<FakeProbe>, on_delay_ms: u64) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join(DEFINITIONS_FILE_NAME),
-        format!(
-            r#"{{"alarms":{{"alarm-1":{{"source":{{"kind":"bit","tag":"{TAG}","activeWhen":true}},"ackMode":"manual","onDelayMs":{on_delay_ms}}}}}}}"#
-        ),
+    definitions::seed(
+        dir.path(),
+        HUB,
+        "project-a",
+        1,
+        &serde_json::json!([{
+            "id": "alarm-1", "name": "alarm-1", "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": TAG, "activeWhen": true },
+            "ackMode": "manual", "onDelayMs": on_delay_ms,
+        }]),
     )
+    .await
     .unwrap();
     let mut config = Config::with_data_dir(dir.path());
     config.listen = "127.0.0.1:0".parse().unwrap();

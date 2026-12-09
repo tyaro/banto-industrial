@@ -23,11 +23,12 @@ use banto_alarm::{EngineUnavailable, Input};
 use crate::ack::{self, AckState};
 use crate::alarms::{self, AlarmsState, Snapshot};
 use crate::api::{self, AppState, EngineStatus, HubLinkStatus, Status};
+use crate::apply::{self, DefinitionsState};
 use crate::auth::Auth;
 use crate::config::{Config, ConfigError};
 use crate::definitions::{self, DefinitionsError};
 use crate::history::{self, HistoryState};
-use crate::hub::{self, HubLink, HubLinkError, RunningBridge};
+use crate::hub::{self, HubLink, HubLinkError, HubLinkFactory, RunningSupervisor};
 use crate::lock::{self, LockError};
 use crate::runtime::{self, AlarmRuntime, Clock, InputSender, RuntimeError};
 use crate::store::{self, StoreError};
@@ -49,11 +50,6 @@ pub enum StartError {
     Definitions(#[from] DefinitionsError),
     #[error("認証の DB を使えません: {0}")]
     Auth(banto_core::BantoError),
-    #[error(
-        "警報の定義（{}）がありますが hub_id が設定されていません（定義は hub_id に結びます）",
-        definitions::DEFINITIONS_FILE_NAME
-    )]
-    DefinitionsWithoutHubId,
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
     #[error(transparent)]
@@ -77,14 +73,15 @@ pub struct RunningServer {
     hub_status: watch::Receiver<Option<HubLinkStatus>>,
     /// 開いている配信（WebSocket）に止まることを知らせる（P4b）。
     stream_shutdown: watch::Sender<bool>,
-    bridge: Option<RunningBridge>,
+    /// Hub の購読の見張り（定義の適用で参照するタグが変わったら作り直す。P5a）。
+    supervisor: Option<RunningSupervisor>,
     pool: SqlitePool,
     // 最後に放す（DB を閉じた後。`shutdown` は明示的に落とし、落としただけのときもフィールドの
     // 順で `pool` の後になる）。
     lock: Option<InstanceLockGuard>,
 }
 
-/// 判定の task（定義があるときだけ）。
+/// 判定の task（`hub_id` があるときだけ。定義が未適用でも動かし、適用を受ける）。
 struct EngineTask {
     input: InputSender,
     stop: oneshot::Sender<()>,
@@ -119,7 +116,7 @@ impl RunningServer {
         &self.status
     }
 
-    /// 判定の入力の口（定義が無ければ `None`）。Hub の購読もここへ入れる（試験は直接入れる）。
+    /// 判定の入力の口（`hub_id` が無ければ `None`）。Hub の購読もここへ入れる（試験は直接入れる）。
     pub fn input(&self) -> Option<InputSender> {
         self.engine.as_ref().map(|engine| engine.input.clone())
     }
@@ -147,8 +144,8 @@ impl RunningServer {
             Some(http) => wait_writes(http.stop().await).await,
             None => Ok(()),
         };
-        if let Some(bridge) = self.bridge.take() {
-            bridge.shutdown().await;
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.shutdown().await;
         }
         if let Some(engine) = self.engine.take() {
             let _ = engine.stop.send(());
@@ -191,29 +188,33 @@ pub async fn start(config: Config) -> Result<RunningServer, StartError> {
 }
 
 /// [`start`] と同じだが、Hub の購読を差し替える（試験。`[hub]` の設定は使わない）。
+/// 定義の適用で参照するタグが変わったら、同じ差し替えの写し（[`HubLink::try_clone`]）で
+/// 作り直す。
 pub async fn start_with_hub_link(
     config: Config,
     link: HubLink,
 ) -> Result<RunningServer, StartError> {
-    start_inner(config, Some(link)).await
+    start_inner(config, Some(hub::clone_factory(link))).await
 }
 
-async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningServer, StartError> {
+/// [`start`] と同じだが、購読を作る口を差し替える（試験。作り直しのたびに参照するタグの
+/// 集まりで呼ばれる）。
+pub async fn start_with_hub_links(
+    config: Config,
+    factory: HubLinkFactory,
+) -> Result<RunningServer, StartError> {
+    start_inner(config, Some(factory)).await
+}
+
+async fn start_inner(
+    config: Config,
+    factory: Option<HubLinkFactory>,
+) -> Result<RunningServer, StartError> {
     config.validate()?;
     std::fs::create_dir_all(&config.data_dir).map_err(|source| StartError::DataDir {
         path: config.data_dir.clone(),
         source,
     })?;
-    // 仮の定義（P5 で消す。`definitions` のモジュール doc）。
-    let (specs, display) = match definitions::load_definitions(&config.data_dir)? {
-        Some(definitions) if !definitions.specs.is_empty() => {
-            (Some(definitions.specs), definitions.display)
-        }
-        _ => (None, Default::default()),
-    };
-    if specs.is_some() && config.hub_id.is_none() {
-        return Err(StartError::DefinitionsWithoutHubId);
-    }
     let guard = lock::acquire(&config.data_dir, lock::HOST_KIND_CONSOLE)?;
 
     let pool = store::open(&config.data_dir).await?;
@@ -239,16 +240,31 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         }
     };
 
-    // 判定の Engine（定義があるときだけ）: 定義を与え、最後の状態から戻す。
+    // 判定の Engine（`hub_id` があるとき）: 適用済みの写しの定義を与え（無ければ未適用）、
+    // 最後の状態から戻す。
     let clock = Clock::new();
-    let runtime = match (&specs, &config.hub_id) {
-        (Some(specs), Some(hub_id)) => {
-            let started =
-                AlarmRuntime::start(pool.clone(), hub_id.clone(), &session, specs, clock.now())
-                    .await;
+    let runtime = match &config.hub_id {
+        Some(hub_id) => {
+            let applied = match definitions::load_applied(&pool, hub_id).await {
+                Ok(applied) => applied,
+                Err(err) => {
+                    pool.close().await;
+                    return Err(err.into());
+                }
+            };
+            let started = AlarmRuntime::start_applied(
+                pool.clone(),
+                hub_id.clone(),
+                &session,
+                applied.as_ref(),
+                clock.now(),
+            )
+            .await;
             // 起動の直後、Hub につながる前は Engine 単位の未接続（設計 §7.1「P3b で決めた
-            // こと」）。
+            // こと」）。定義が未適用なら判定するものが無いので書かない（未適用の起動のたびに
+            // 未接続のイベントを残さない。適用の後は購読の橋が通信の状態を入れる）。
             let started = match started {
+                Ok(runtime) if runtime.engine().conditions().is_empty() => Ok(runtime),
                 Ok(mut runtime) => runtime
                     .process(
                         clock.now(),
@@ -262,17 +278,14 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
                 Err(err) => Err(err),
             };
             match started {
-                Ok(mut runtime) => {
-                    runtime.set_display(display);
-                    Some(runtime)
-                }
+                Ok(runtime) => Some(runtime),
                 Err(err) => {
                     pool.close().await;
                     return Err(err.into());
                 }
             }
         }
-        _ => None,
+        None => None,
     };
     let engine_status = match &runtime {
         Some(runtime) => runtime.subscribe_status(),
@@ -326,24 +339,37 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
             tokio::sync::broadcast::channel(1).0,
         ),
     };
-    // Hub の購読（定義と `[hub]` があるとき、または差し替えたとき）。
-    let tags = specs.as_ref().map(hub::referenced_tags).unwrap_or_default();
-    let bit_only = specs.as_ref().map(hub::bit_only_tags).unwrap_or_default();
-    let link = match (link, &config.hub, &runtime) {
-        (Some(link), _, Some(_)) => Some(link),
-        (None, Some(hub_config), Some(_)) => match HubLink::tagclient(hub_config, &tags) {
-            Ok(link) => Some(link),
-            Err(err) => {
-                pool.close().await;
-                return Err(err.into());
-            }
-        },
+    // Hub の購読（`[hub]` があるとき、または差し替えたとき）。今の定義が参照するタグで
+    // 始め、定義の適用でタグが変わったら見張りが作り直す（P5a）。
+    let specs = runtime.as_ref().map(AlarmRuntime::subscribe_specs);
+    let factory = match (factory, &config.hub, &runtime) {
+        (Some(factory), _, Some(_)) => Some(factory),
+        (None, Some(hub_config), Some(_)) => Some(hub::tagclient_factory(hub_config.clone())),
         (_, None, Some(_)) => {
             eprintln!(
                 "banto-alarm-server: [hub] が設定されていないので Hub を購読しません（判定は未接続のまま）"
             );
             None
         }
+        _ => None,
+    };
+    // 最初の購読は、ここで読んだ購読の世代の定義で作る。見張りが動き出すまでに適用が先に
+    // 処理されて世代が進んでいたら、見張りが最初に作り直す（PR #1490 の Codex の指摘）。
+    let (first_subscription, tags) = specs
+        .as_ref()
+        .map(|specs| {
+            let watched = specs.borrow();
+            (watched.subscription, hub::referenced_tags(&watched.specs))
+        })
+        .unwrap_or_default();
+    let first_link: Option<HubLink> = match &factory {
+        Some(factory) if !tags.is_empty() => match factory(&tags) {
+            Ok(link) => Some(link),
+            Err(err) => {
+                pool.close().await;
+                return Err(err.into());
+            }
+        },
         _ => None,
     };
 
@@ -377,18 +403,28 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         },
         &auth,
     ))
-    .merge(history::router(HistoryState { pool: pool.clone() }, &auth));
+    .merge(history::router(HistoryState { pool: pool.clone() }, &auth))
+    .merge(apply::router(
+        DefinitionsState {
+            hub_id: config.hub_id.clone(),
+            input: engine.as_ref().map(|engine| engine.input.clone()),
+            pool: pool.clone(),
+        },
+        &auth,
+    ));
     // 相手のアドレス（`ConnectInfo<SocketAddr>`）は banto の `serve` が渡す。ログインの
     // 締め出し（banto の `RateLimitPolicy`）の鍵に使う。
     let http = bound.serve(app);
 
-    let bridge = match (link, &engine, &config.hub_id) {
-        (Some(link), Some(engine), Some(hub_id)) => Some(hub::spawn_bridge(
-            link,
+    let supervisor = match (factory, specs, &engine, &config.hub_id) {
+        (Some(factory), Some(specs), Some(engine), Some(hub_id)) => Some(hub::spawn_supervisor(
+            factory,
+            first_link,
+            first_subscription,
             hub_id.clone(),
-            bit_only,
+            specs,
             engine.input.clone(),
-            hub_status_tx,
+            Arc::new(hub_status_tx),
         )),
         _ => None,
     };
@@ -401,7 +437,7 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         engine_status,
         hub_status,
         stream_shutdown,
-        bridge,
+        supervisor,
         pool,
         lock: Some(guard),
     })
