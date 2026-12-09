@@ -345,12 +345,17 @@ if ((Get-Service BantoAlarmServer).Status -ne 'Running') { throw '前提: サー
 Stop-Service BantoAlarmServer
 # 5 止めた直後の確かめ（これを正とする）。apply・unknown なら backup
 $chk = Invoke-Step '5 check' { & $new check }
-$migration = ([regex]::Match($chk, '(?m)^db-migration=(\S+)')).Groups[1].Value
+# 実際の行は `banto-alarm-server: check: db-migration=apply（…）`。頭の印を許し、値は知っている語だけに区切って取る（最後の 1 件）
+$mm = [regex]::Matches($chk, '(?m)^(?:banto-alarm-server:\s*)?(?:check:\s*)?db-migration=(none|new-db|apply|unknown|refused)(?=（|\s|$)')
+$migration = if ($mm.Count) { $mm[$mm.Count - 1].Groups[1].Value } else { '' }
+$ds = [regex]::Matches($chk, '(?m)^(?:banto-alarm-server:\s*)?(?:check:\s*)?db-state=(\S+?)(?=（|\s|$)')
+$dbState = if ($ds.Count) { $ds[$ds.Count - 1].Groups[1].Value } else { '' }   # 失敗したときの check --after-stop に渡す
+"db-migration=$migration db-state=$dbState"
 # 判定の行が無い・知らない値なら置き換えに進まない
 if ($migration -notin 'none', 'new-db', 'apply', 'unknown') { throw "5 db-migration の行が読めない（'$migration'）。置き換えずに止める" }
 if ($migration -in 'apply', 'unknown') {
   $bk = Invoke-Step '5 backup' { & $new backup }
-  $backupFile = ([regex]::Match($bk, '(?m)^backup-file=(.+)$')).Groups[1].Value.Trim()
+  $backupFile = ([regex]::Match($bk, '(?m)^(?:banto-alarm-server:\s*)?backup-file=(.+?)\s*$')).Groups[1].Value
   # DB はあるはずなので、控えのファイルがあることを確かめてから入れ替える
   if (-not $backupFile -or $backupFile -eq 'none' -or -not (Test-Path -LiteralPath $backupFile)) { throw "5 DB の控えを確かめられない（'$backupFile'）。置き換えずに止める" }
 }
@@ -374,7 +379,7 @@ if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $newHash) { throw '登録先�
 Assert-ServiceIsExe '更新の後'
 ```
 
-ここまでのどこかで止まったら、**次の段に進まず**、`.previous` と `$new` を消さずに残して、設計書 §6「更新の途中で失敗したとき」の判定（`& $new check --after-stop <5 の db-state>`）と出力をオーナーに見せて、戻し方を決める（戻しの道は CI で確かめてあるが、実機では手で 1 段ずつ行う）。
+ここまでのどこかで止まったら、**次の段に進まず**、`.previous` と `$new` を消さずに残して、設計書 §6「更新の途中で失敗したとき」の判定（`& $new check --after-stop $dbState`。`$dbState` は 5 で控えた止めた直後の値）と出力をオーナーに見せて、戻し方を決める（戻しの道は CI で確かめてあるが、実機では手で 1 段ずつ行う）。
 
 最後まで通ったら、§4.2 でログインし直し、§5.3 と同じ snapshot・history を読んで、更新の前に適用した定義・履歴が残っていることを確かめる。**確かめられた後だけ** 9 に進む。
 
