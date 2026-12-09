@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# core の同名の feature（P7c-2 の更新の試験用の新しい版。リリースでは有効にしない）。
+update-test-fixture = ["banto-alarm-server-core/update-test-fixture"]
+
 [dependencies]
 banto-alarm-server-core = { path = "../core" }
 # コンソールの tokio ランタイムと Ctrl-C の待ち（Hub の host と同じ）。

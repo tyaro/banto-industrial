@@ -470,12 +470,34 @@ impl StoredEvent {
     }
 }
 
+/// この版の migration の一覧（`sqlx::migrate!`）。open・復元の候補の検査・更新の判定がここを使う。
+/// feature `update-test-fixture` のときだけ、試験用の migration 9000001 を末尾に足す（lib.rs 冒頭）。
+pub fn migrator() -> sqlx::migrate::Migrator {
+    #[allow(unused_mut)]
+    let mut migrator = sqlx::migrate!("./migrations-sqlite");
+    #[cfg(feature = "update-test-fixture")]
+    {
+        use sqlx::SqlSafeStr;
+        migrator
+            .migrations
+            .to_mut()
+            .push(sqlx::migrate::Migration::new(
+                9_000_001,
+                "update_test_fixture".into(),
+                sqlx::migrate::MigrationType::Simple,
+                "CREATE TABLE update_test_fixture (id INTEGER PRIMARY KEY);".into_sql_str(),
+                false,
+            ));
+    }
+    migrator
+}
+
 /// DB を開いて migration を当てる。
 pub async fn open(data_dir: &Path) -> Result<SqlitePool, StoreError> {
     let pool = banto_storage::connect_sqlite(data_dir.join(DB_FILE_NAME))
         .await
         .map_err(|err| StoreError::Open(err.to_string()))?;
-    if let Err(err) = sqlx::migrate!("./migrations-sqlite").run(&pool).await {
+    if let Err(err) = migrator().run(&pool).await {
         pool.close().await;
         return Err(err.into());
     }
@@ -957,6 +979,8 @@ mod tests {
         .await
         .unwrap();
         tables.sort();
+        // feature `update-test-fixture` の試験用の表は数えない。
+        tables.retain(|name| name != "update_test_fixture");
         // 警報サーバーの表と、P4a の banto の認証の表（上流の写し）・API キー。
         assert_eq!(
             tables,

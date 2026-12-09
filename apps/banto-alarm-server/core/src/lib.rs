@@ -6,6 +6,13 @@
 //! 組み立てて動かすだけ（Hub の `core`・`host` の分け方と同じ。統合の試験が同じ起動の
 //! 手順をプロセス内で回せるようにするため）。
 //!
+//! ## 試験用の feature `update-test-fixture`（P7c-2a）
+//!
+//! 更新の手順（設計 §6「P7c で決めたこと」）を CI の実 SCM で試すための「新しい版」を作る
+//! feature。版の文字列に `+update-test-fixture` が付き、旧い版の知らない migration 9000001 を
+//! 1 つ持つ（[`store::migrator`]）。**この feature は更新の試験だけのもので、リリース
+//! （`scripts/build-release.ps1`）では有効にしない。**
+//!
 //! ## この段（P2、設計 §10）で持つもの
 //!
 //! - **設定**（[`config`]）: `banto-alarm-server.toml`。待ち受けのアドレス（既定
@@ -155,4 +162,8 @@ pub use server::{
 pub use store::SessionInfo;
 
 /// この実行ファイルの版（workspace の版）。`GET /api/v1/status` の `version`。
+#[cfg(not(feature = "update-test-fixture"))]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 試験用の新しい版（feature `update-test-fixture`、冒頭の注意）。
+#[cfg(feature = "update-test-fixture")]
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+update-test-fixture");
