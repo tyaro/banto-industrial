@@ -73,6 +73,8 @@ def config_text(cert_path: Path, listen: str = au.DEFAULT_LISTEN) -> str:
     pem = cert_path.read_text(encoding="ascii").strip()
     return (
         'hub_id = "acceptance-hub"\n'
+        # トップレベルのキーなので [hub] より前に書く（S1 は 127.0.0.1:9000）。
+        f'listen = "{listen}"\n'
         "[hub]\n"
         'url = "https://127.0.0.1:8723"\n'
         'api_key = "bh_acceptance.test"\n'
