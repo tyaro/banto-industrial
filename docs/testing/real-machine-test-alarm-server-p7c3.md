@@ -34,25 +34,36 @@ Get-Content dist\p7c3\SHA256SUMS.txt
 
 記録する物: コミット、exe の SHA-256（`SHA256SUMS.txt` と一致すること）。
 
-### 1.2 置く場所
+### 1.2 既存のサービスと置き場の確かめ（exe を置く前に）
 
-exe は登録後に動かさない（登録済みのパスは `install` では変わらない）。この手順書では例として次を使う（置き場所は自由。以降 `$exe` と書く）。
-
-```powershell
-New-Item -ItemType Directory -Force 'C:\Program Files\BantoAlarmServer' | Out-Null
-Copy-Item .\dist\p7c3\banto-alarm-server-v*-windows-x86_64.exe 'C:\Program Files\BantoAlarmServer\banto-alarm-server.exe'
-$exe = 'C:\Program Files\BantoAlarmServer\banto-alarm-server.exe'
-```
-
-### 1.3 既存のサービスと置き場の確かめ
+exe を置く**前に**確かめる。既存の登録が同じパスを指していると、更新の確かめ（`check`）も DB の控えも無しに旧い exe を上書きしてしまうため。新規の前提（登録が無い・置き場が無い・置く先に exe が無い）に合わなければ、**何もコピーせずに止める**。
 
 ```powershell
-sc.exe query BantoAlarmServer              # 無ければ「1060」。あれば §2 の前に uninstall するか更新の扱いにする
-Test-Path "$env:ProgramData\BantoAlarmServer"   # 前の試験の置き場が残っていないか
-Get-ChildItem "$env:ProgramData\BantoAlarmServer" -Force -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\Program Files\BantoAlarmServer\banto-alarm-server.exe'   # 置く先（例。置き場所は自由）
+$problems = @()
+if (Get-Service BantoAlarmServer -ErrorAction SilentlyContinue) {
+  $problems += "サービス BantoAlarmServer が登録済み（実行ファイル: $((Get-CimInstance Win32_Service -Filter "Name='BantoAlarmServer'").PathName)）"
+}
+if (Test-Path "$env:ProgramData\BantoAlarmServer") { $problems += "置き場 $env:ProgramData\BantoAlarmServer が残っている" }
+if (Test-Path $exe) { $problems += "$exe が既にある" }
+if ($problems) { $problems; throw '新規の前提に合わない。コピーせずに止める（下の分岐へ）' }
 ```
 
-前の試験の置き場が残っていて、そのデータを使わないなら、**オーナーに確かめてから**置き場ごと手で消す（`uninstall` は置き場・DB・鍵を消さない）。
+止まったときの分岐（どれにしたかを記録する）:
+
+- 登録済みで、そのデータを残して試すなら、**§2〜§6 を飛ばして §7 の更新の手順**で新しい exe を入れる。
+- 前の試験の物で要らないなら、**オーナーに確かめてから** `Stop-Service` → `& <登録済みの exe> uninstall` → 置き場と exe を手で消して、§1.2 からやり直す（`uninstall` は置き場・DB・鍵を消さない）。
+
+### 1.3 置く
+
+§1.2 が通ったときだけ。exe は登録後に動かさない（登録済みのパスは `install` では変わらない）。以降 `$exe` と書く。
+
+```powershell
+New-Item -ItemType Directory -Force (Split-Path $exe) | Out-Null
+Copy-Item .\dist\p7c3\banto-alarm-server-v*-windows-x86_64.exe $exe
+(Get-FileHash $exe -Algorithm SHA256).Hash     # SHA256SUMS.txt と一致すること
+```
 
 ### 1.4 Hub（同じ PC）
 
@@ -71,7 +82,7 @@ $cert.NotBefore; $cert.NotAfter; $cert.Thumbprint   # 期限が試験の間に�
 
 ## 2. 新規（手で実行する）
 
-exe の置き方は §1.2。以降の順は設計書 §6「P7c で決めたこと」の新規と同じ。
+exe の置き方は §1.3。以降の順は設計書 §6「P7c で決めたこと」の新規と同じ。
 
 ```powershell
 # ① install: 置き場 %ProgramData%\BantoAlarmServer\ を作って整え、サービスを手動開始で登録する
@@ -159,32 +170,52 @@ Get-Content "$env:ProgramData\BantoAlarmServer\logs\banto-alarm-server-service.l
 
 ## 4. 認証の準備（以降の API 呼び出し用）
 
-詳細の status・snapshot・定義の適用は認証が要る。API キーは `alarm.read` のスコープで読める。定義の適用は **`alarm.define` を持つログインのセッションだけ**（API キーは不可）。
+詳細の status・snapshot・定義の適用は認証が要る。API キーは `alarm.read` のスコープで読める。定義の適用は **`alarm.define` を持つログインのセッションだけ**（API キーは不可）。ログインのセッションはメモリだけに持たれ、**警報サーバーの再起動（§6・§7・§8 の再起動、§8.2 の OS の再起動）で切れる**。
+
+### 4.1 試験用の利用者 eng を作る（最初の 1 回だけ）
+
+`eng` のパスワードはオーナーが決め、**オーナーのパスワードの管理の道具（いつも使っている物）に控える**。この手順書・試験の記録・シェルの履歴には書かない（下は非表示で読んで変数に持つだけ）。
 
 ```powershell
 $base = 'http://127.0.0.1:8725'
 $csrf = @{ 'X-Banto-Client' = 'banto' }     # セッションの要求に要る（CSRF）
 
 # 管理者でログイン（§2.1 で作った利用者）
-$pw  = Read-Host -AsSecureString 'admin password'
+$pw  = Read-Host -AsSecureString 'p7c3admin のパスワード'
 $plain = [System.Net.NetworkCredential]::new('', $pw).Password
 $login = Invoke-RestMethod -Method Post "$base/api/auth/login" -Headers $csrf -ContentType 'application/json' `
   -Body (@{ username = 'p7c3admin'; password = $plain } | ConvertTo-Json)
 Remove-Variable plain, pw
 $admin = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($login.token)" }
 
-# 試験用の利用者 eng（alarm.read・alarm.ack・alarm.define）を作る。パスワードは使い捨ての乱数（履歴に値を残さない）
-$engPw = [guid]::NewGuid().ToString('N') + 'Aa1!'
+# eng を作り、警報の権限（alarm.read・alarm.ack・alarm.define）を付ける
+$pw  = Read-Host -AsSecureString 'eng に付けるパスワード（控えてから入力）'
+$plain = [System.Net.NetworkCredential]::new('', $pw).Password
 $u = Invoke-RestMethod -Method Post "$base/api/users" -Headers $admin -ContentType 'application/json' `
-  -Body (@{ username = 'eng'; password = $engPw; displayName = 'eng'; role = 'viewer' } | ConvertTo-Json)
+  -Body (@{ username = 'eng'; password = $plain; displayName = 'eng'; role = 'viewer' } | ConvertTo-Json)
+Remove-Variable plain, pw
 Invoke-RestMethod -Method Put "$base/api/users/$($u.id)" -Headers $admin -ContentType 'application/json' `
   -Body (@{ displayName = 'eng'; role = 'viewer'; permissions = @('alarm.read','alarm.ack','alarm.define') } | ConvertTo-Json) | Out-Null
-$l2 = Invoke-RestMethod -Method Post "$base/api/auth/login" -Headers $csrf -ContentType 'application/json' `
-  -Body (@{ username = 'eng'; password = $engPw } | ConvertTo-Json)
-$eng = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($l2.token)" }
 ```
 
 管理者は既定では警報の権限を持たない（権限はロールとは別の軸）ので、`status/detail` などを読むには `eng` を使う。
+
+### 4.2 eng でログインする（再起動の後は毎回ここから）
+
+`eng` が既にあるときは §4.1 をやり直さない（同じ名前では作れない）。警報サーバーが応答してから（`GET /api/v1/status` が返ってから）ログインする。
+
+```powershell
+$base = 'http://127.0.0.1:8725'
+$csrf = @{ 'X-Banto-Client' = 'banto' }
+Invoke-RestMethod "$base/api/v1/status" | Out-Null      # 応答しないならログインに進まない
+$pw  = Read-Host -AsSecureString 'eng のパスワード（控えた物）'
+$plain = [System.Net.NetworkCredential]::new('', $pw).Password
+$l2 = Invoke-RestMethod -Method Post "$base/api/auth/login" -Headers $csrf -ContentType 'application/json' `
+  -Body (@{ username = 'eng'; password = $plain } | ConvertTo-Json)
+Remove-Variable plain, pw
+$eng = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($l2.token)" }
+Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng | Out-Null   # 401 ならログインに失敗している
+```
 
 ## 5. 同じ PC の Hub に正しい PEM でつなぐ（REST の Hub ID の照合・WSS の購読・判定）
 
@@ -194,6 +225,7 @@ $eng = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($l2.token)" }
 
 ```powershell
 Restart-Service BantoAlarmServer          # 設定を書き換えた後は再起動
+# 再起動でセッションが切れたので §4.2 でログインし直す（$eng を作り直す）
 $d = Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng
 $d.hub          # connection・observed_hub_id・hub_id_matches（last_error は失敗のときだけ出る）
 $d.engine       # state・reason・pending_reconcile・unavailable_conditions・store_error
@@ -256,10 +288,11 @@ Invoke-RestMethod "$base/api/v1/alarms/history" -Headers $eng | ConvertTo-Json -
 banto-hub-elev.exe prepare-hub-tls --renew      # パスは Hub の配置に合わせる（要確認: 実機の banto-hub-elev.exe の場所）
 Restart-Service BantoHub                          # 新しい証明書で待ち受けさせる（要確認: 再起動が要るか）
 Restart-Service BantoAlarmServer
+# 再起動でセッションが切れたので §4.2 でログインし直す（$eng を作り直す）
 (Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng).hub     # 古い PEM のまま: 未接続・last_error に理由
 ```
 
-その後、`tls_pinned_certs` を新しい `%ProgramData%\BantoHub\tls\hub-cert.pem` に直し、`prepare-place` → `Restart-Service BantoAlarmServer` で戻ること。切り替えの間は旧い証明書と新しい証明書の 2 件を並べてもよい。
+その後、`tls_pinned_certs` を新しい `%ProgramData%\BantoHub\tls\hub-cert.pem` に直し、`prepare-place` → `Restart-Service BantoAlarmServer` → §4.2 でログインし直して、戻ることを確かめる。切り替えの間は旧い証明書と新しい証明書の 2 件を並べてもよい。
 
 期待する結果: 古い PEM のままだと `hub.connection` が接続中を示さず `hub.last_error` に失敗が出て、`engine.state` が `unavailable`（`reason` が `disconnected`）。正しい PEM に直すと §5.1 の状態に戻り、判定が再開する（定義は残る）。
 
@@ -270,35 +303,56 @@ Restart-Service BantoAlarmServer
 境界（置き換えた後の失敗・戻し）は CI で確かめ済みなので、実機は「正常な更新」だけ。新しい版がまだ無いときは、**同じ版の exe で置き換えて**手順だけ確かめる（`version` が変わらないことは記録して「版の確認は未」と書く）。設計書の「更新」の 1〜9 を手で行う。
 
 ```powershell
+# 前提: サービスが動いていて（§5 の後）、§5.3 の snapshot・history と指紋を控えてある
+$ErrorActionPreference = 'Stop'
+function Invoke-Step($label, [scriptblock]$cmd) {
+  $out = & $cmd 2>&1 | Out-String
+  $code = $LASTEXITCODE
+  Write-Host "--- $label (exit $code)`n$out"
+  if ($code -ne 0) { throw "$label が失敗（exit $code）。ここで止める。次の段に進まない" }
+  return $out
+}
 $new = 'C:\Temp\banto-alarm-server-new.exe'      # 登録済みのパスとは別の一時の場所
 Copy-Item .\dist\p7c3\banto-alarm-server-v*-windows-x86_64.exe $new
+$fpBefore = Invoke-Step 'tls-fingerprint (更新の前)' { & $exe tls-fingerprint }
 
-# 1-2 止める前の確かめ（サービスは止めない）
-& $new prepare-tls --if-missing
-& $new check                                    # 終了コード 0。db-migration=・db-state= の行を控える
-$LASTEXITCODE
-# 3 動いていたかを控える
-$wasRunning = (Get-Service BantoAlarmServer).Status -eq 'Running'
+# 1-2 止める前の確かめ（サービスは止めない）。非ゼロならここで止まり、何も止めていない
+Invoke-Step '1 prepare-tls' { & $new prepare-tls --if-missing } | Out-Null
+Invoke-Step '1 check' { & $new check } | Out-Null
+# 3 動いていたかを控える（この試験は動いている前提）
+if ((Get-Service BantoAlarmServer).Status -ne 'Running') { throw '前提: サービスが動いていること' }
 # 4 止める
 Stop-Service BantoAlarmServer
-# 5 止めた直後の確かめ。db-migration が apply・unknown なら backup
-& $new check
-& $new backup                                   # backup-file= の行（apply・unknown のときだけ必要。ここでは実行して控えを確かめてよい）
-# 6 置き換え（旧い exe は成功を確かめるまで残す）
+# 5 止めた直後の確かめ（これを正とする）。apply・unknown なら backup
+$chk = Invoke-Step '5 check' { & $new check }
+$migration = ([regex]::Match($chk, '(?m)^db-migration=(\S+)')).Groups[1].Value
+if ($migration -in 'apply', 'unknown') { Invoke-Step '5 backup' { & $new backup } | Out-Null }
+# 6 置き換え（旧い exe は、新しい版で起動して定義・履歴が残ったと確かめるまで消さない）
 Move-Item $exe "$exe.previous"
 Copy-Item $new $exe
 # 7 install（登録済みなら起動種別・実行ファイル・ACL は変えず PRESHUTDOWN だけ揃える）→ prepare-tls
-& $exe install
-& $exe prepare-tls --if-missing
-# 8 起動し、status の version が新しい版になること
-if ($wasRunning) { Start-Service BantoAlarmServer }
-Invoke-RestMethod http://127.0.0.1:8725/api/v1/status
-& $exe tls-fingerprint                          # 指紋が更新の前と同じ
-# 9 成功したら旧い exe の控えと一時の exe を消す。DB の控えは backups\ に残す
+Invoke-Step '7 install' { & $exe install } | Out-Null
+Invoke-Step '7 prepare-tls' { & $exe prepare-tls --if-missing } | Out-Null
+# 8 起動し、status の version が新しい版で engine が返ること
+Start-Service BantoAlarmServer
+$deadline = (Get-Date).AddSeconds(60)
+do { Start-Sleep 1; $s = try { Invoke-RestMethod http://127.0.0.1:8725/api/v1/status } catch { $null } } until ($s -or (Get-Date) -gt $deadline)
+if (-not $s) { throw '8 新しい版が 60 秒以内に status に答えない。ここで止める' }
+$s
+$fpAfter = Invoke-Step 'tls-fingerprint (更新の後)' { & $exe tls-fingerprint }
+if ($fpAfter -ne $fpBefore) { throw '指紋が変わった。ここで止める' }
+```
+
+ここまでのどこかで止まったら、**次の段に進まず**、`.previous` と `$new` を消さずに残して、設計書 §6「更新の途中で失敗したとき」の判定（`& $new check --after-stop <5 の db-state>`）と出力をオーナーに見せて、戻し方を決める（戻しの道は CI で確かめてあるが、実機では手で 1 段ずつ行う）。
+
+最後まで通ったら、§4.2 でログインし直し、§5.3 と同じ snapshot・history を読んで、更新の前に適用した定義・履歴が残っていることを確かめる。**確かめられた後だけ** 9 に進む。
+
+```powershell
+# 9 新しい版で起動し、定義・履歴が残ったと確かめた後だけ、旧い exe の控えと一時の exe を消す。DB の控えは backups\ に残す
 Remove-Item "$exe.previous", $new
 ```
 
-期待する結果: `check` が 0、`install` が「登録済み」の分岐で成功（`sc.exe qc` の BINARY_PATH_NAME が変わらない）、`Start-Service` の後に `status` の `version` が新しい版（同じ版の置き換えなら同じ版）で `engine` が返る、指紋が変わらない、更新の前に適用した定義・履歴が残る（§5.3 の snapshot・history が同じ）。
+期待する結果: 途中で止まらず最後まで通る。`check` が 0、`install` が「登録済み」の分岐で成功（`sc.exe qc` の BINARY_PATH_NAME が変わらない）、`Start-Service` の後に `status` の `version` が新しい版（同じ版の置き換えなら同じ版）で `engine` が返る、指紋が変わらない、更新の前に適用した定義・履歴が残る（§5.3 の snapshot・history が同じ）。
 
 記録する物: 更新の前後の exe の SHA-256・`version`・指紋、`check` の `db-migration=`・`db-state=`、`backup-file=`。
 
@@ -316,7 +370,7 @@ Remove-Item "$exe.previous", $new
 
 期待する結果: 毎回成功（`STOPPED`）で、所要時間が数秒。5 回の最大・中央値を記録する。定義を適用して発報中の状態（§5.3 の後）でも 1 回測る。
 
-### 8.2 PRESHUTDOWN（OS のシャットダウンで 30 秒以内に止まる）
+### 8.2 PRESHUTDOWN（OS のシャットダウンで止まる経路と、30 秒の予算）
 
 サービスの PRESHUTDOWN の待ち時間は 30 秒（`install` が設定する）。サービスのログの行には時刻が無いので、Windows のイベントログの時刻の差で測る。
 
@@ -343,14 +397,15 @@ Start-Service BantoAlarmServer
 $deadline = (Get-Date).AddSeconds(60)
 do { Start-Sleep 1; $s = try { Invoke-RestMethod http://127.0.0.1:8725/api/v1/status } catch { $null } } until ($s -or (Get-Date) -gt $deadline)
 $s
-# §4 のセッションは再起動で切れている（メモリだけに持つ）ので、§4 のログインをやり直してから下を読む
+# §4 のセッションは再起動で切れている（メモリだけに持つ）。上の status が返ってから §4.2 でログインし直し、その後で下を確かめる
 ```
 
-- 開始の時刻は 1074（シャットダウンの要求）、終わりは BantoAlarmServer の「停止状態に移行」の 7036 の時刻。その差が 30 秒以内であること。1074 から PRESHUTDOWN の送出までの待ちも含むので、差は上限の目安（要確認: OS の PRESHUTDOWN の送出の時刻を直接取れるイベントがあるなら、それで測り直す）。
+- **PRESHUTDOWN の経路を通ったことの証拠**: サービスのログ（`logs\banto-alarm-server-service.log`）の、再起動の直前の「停止します（…）」の行の括弧の中が PRESHUTDOWN を表す値で、その後に「Windows サービスを停止しました」が出ていること（`host/src/service.rs` が受けた停止の理由と正常な停止をログに出す）。7036 の「停止状態」が出ていること。
+- **30 秒の合否は、通知を受けた時刻と止まり終えた時刻の両方を測れたときだけ付ける**。今はサービスのログの行に時刻が無く、OS が PRESHUTDOWN を送った時刻を直接取れるイベントも確かめていないので、**30 秒の判定は「未計測」**と記録する。1074（OS の再起動の要求）から 7036（停止）の差は、サービスへの通知の前の時間も含むので**参考値**として書くだけにする（30 秒を超えても予算を超えたとは判定しない）。測る手段（ログの行の時刻など）ができたら測り直す。
 - 異常終了（`6008` の予期しないシャットダウン、7034 の「予期せず終了」）が出ていないこと、サービスのログに「OS シャットダウンの予算内に…」の警告（Hub の同種の行と同じ形。警報サーバーに同じ行があるかは**要確認**）が無いこと。
 - 再起動の後（上で `Start-Service` してから）、DB が壊れず、`history_id` が変わらず、定義・発報中の状態が復元されること（`status/detail` と snapshot）。
 
-記録する物: 1074 の時刻、BantoAlarmServer の停止の 7036 の時刻、差（秒）、再起動後の `history_id`・snapshot。8.1 と 8.2 は結果を別の行に書く。
+記録する物: ログの「停止します（…）」と「停止しました」の行、1074 の時刻、BantoAlarmServer の停止の 7036 の時刻、差（秒、参考値）、再起動後の `history_id`・snapshot。8.1 と 8.2 は結果を別の行に書く。
 
 ## 9. LAN（TLS の口・LAN のアドレス・別の PC から指紋の照合）
 
@@ -364,6 +419,7 @@ Stop-Service BantoAlarmServer
 # 設定に tls_listen = "<LAN のアドレス>:8726" を書き（まず特定のアドレス）、prepare-place → 起動
 Start-Service BantoAlarmServer
 & $exe tls-fingerprint                          # 控える
+# 再起動でセッションが切れたので §4.2 でログインし直す（$eng を作り直す）
 (Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng).tls     # listen・fingerprint・not_after_ms・expires_soon・expired
 netstat -ano | Select-String ':8726'            # 待ち受けのアドレスと PID（サービスの PID と同じ）
 ```
