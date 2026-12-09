@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# P7c-2 の CI の更新の試験だけのための「新しい版」（版の文字列に `+update-test-fixture`・試験用の
+# migration 9000001）。既定で無効で、リリース（`scripts/build-release.ps1`）では有効にしない。
+update-test-fixture = []
+
 [dependencies]
 # 警報の状態機械（P1）。この crate は入力を当てて保存し、書けたら確定するだけ。
 banto-alarm = { path = "../../../crates/banto-alarm" }

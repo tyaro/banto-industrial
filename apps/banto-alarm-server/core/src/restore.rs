@@ -87,7 +87,7 @@ pub enum RestoreError {
 /// この app の migration の一覧（復元の候補の検査に渡す）。
 pub fn migration_manifest() -> MigrationManifest {
     MigrationManifest::new(
-        sqlx::migrate!("./migrations-sqlite")
+        crate::store::migrator()
             .iter()
             .filter(|migration| !migration.migration_type.is_down_migration())
             .map(|migration| (migration.version, migration.checksum.to_vec())),

@@ -123,7 +123,7 @@ impl MigrationPlan {
 
 /// この版の migration（版 → checksum）。down は除く。
 fn known_migrations() -> BTreeMap<i64, Vec<u8>> {
-    sqlx::migrate!("./migrations-sqlite")
+    crate::store::migrator()
         .iter()
         .filter(|migration| !migration.migration_type.is_down_migration())
         .map(|migration| (migration.version, migration.checksum.to_vec()))
@@ -679,5 +679,51 @@ mod tests {
             .unwrap();
         let _ = copy.close().await;
         assert_eq!(copied, history);
+    }
+
+    #[cfg(not(feature = "update-test-fixture"))]
+    #[test]
+    fn the_default_build_has_a_plain_version() {
+        assert!(!crate::VERSION.contains('+'), "{}", crate::VERSION);
+    }
+
+    #[cfg(feature = "update-test-fixture")]
+    #[test]
+    fn the_fixture_build_has_a_marked_version() {
+        assert!(
+            crate::VERSION.ends_with("+update-test-fixture"),
+            "{}",
+            crate::VERSION
+        );
+    }
+
+    /// feature 無しの migrator（旧い版）で作った DB は、この版には 9000001 が当たる。
+    #[cfg(feature = "update-test-fixture")]
+    #[tokio::test]
+    async fn the_fixture_version_applies_its_test_migration_to_an_old_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let pool = banto_storage::connect_sqlite(data_dir.join(DB_FILE_NAME))
+            .await
+            .unwrap();
+        // 旧い版: feature で足す migration を含まない一覧。
+        sqlx::migrate!("./migrations-sqlite")
+            .run(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let plan = migration_plan(data_dir).await;
+        match &plan {
+            MigrationPlan::WillApply(versions) => assert!(versions.contains(&9_000_001)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(plan.state(), "apply:9000001");
+
+        // この版で開けば当たり、その後は none。
+        let pool = crate::store::open(data_dir).await.unwrap();
+        pool.close().await;
+        let plan = migration_plan(data_dir).await;
+        assert_eq!(plan, MigrationPlan::UpToDate);
+        assert_eq!(plan.key(), "none");
     }
 }
