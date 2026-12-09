@@ -4,7 +4,7 @@
 状態: **手順書（未実施）**。結果は §13 の表に書き込む。実施したら先頭の `状態:` を「実施済み（日付）」に直す。
 関連: [alarm-server-design.md](../alarm-server/alarm-server-design.md) §6「P7c で決めたこと」（P7c-3 の項と「更新」の手順）、CI の更新・戻しの一巡 `.github/workflows/alarm-server-service-acceptance.yml`（#1499）、[product-structure.md](../product-structure.md)。
 
-管理者の PowerShell で行う。キー・パスワード・API キーの値はこの文書にも記録にも書かない（指紋・版・時刻・終了コードだけ書く）。
+管理者の **PowerShell 7（`pwsh`）** で行う（`-SkipHttpErrorCheck`・`-SkipCertificateCheck` を使うので、Windows PowerShell 5.1 では動かない。別の PC の §9 も同じ）。`<…>` は自分の値に置き換える。キー・パスワード・API キーの値はこの文書にも記録にも書かない（指紋・版・時刻・終了コードだけ書く）。
 
 ## 0. 分担（どこで何を確かめるか）
 
