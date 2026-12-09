@@ -33,15 +33,18 @@
 //! - 無ければ `--data-dir` のフォルダの `banto-alarm-server.toml`（あれば読む。無ければ
 //!   既定値）。
 //!
-//! 置き場の保護（SYSTEM・Administrators だけが書ける置き場。Hub の sink の #630）は、
-//! Windows サービスにする P7 で足す。
+//! 置き場の保護（SYSTEM・Administrators だけが開ける置き場。Hub の sink の #630）は
+//! [`crate::place`]（P7a）。実行ファイルは既定でそちらを通して読み、[`Config::load`]（保護を
+//! 確かめずに普通に読む）を使うのはコンソールで `--allow-unprotected-place` を付けたとき
+//! （開発・試験）だけ。
 //!
 //! ## 秘密（`[hub].api_key`）
 //!
 //! Hub のサイドカー（`banto-hub-sink` の `api_key`）と同じく設定ファイルに平文で置き、
 //! [`HubConfig`] の `Debug` は手書きで中身を出さない（ログに漏らさない）。値は
-//! `banto_tagclient::SecretApiKey` に渡すためだけに読む。置き場の ACL での保護と、
-//! ループバックの平文 HTTP を断るか（サイドカーは断る。#644）は P7 で揃える。
+//! `banto_tagclient::SecretApiKey` に渡すためだけに読む。置き場の ACL での保護は
+//! [`crate::place`]（P7a）。ループバックの平文 HTTP を断るか（サイドカーは断る。#644）は
+//! P7b（TLS）で揃える。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -205,7 +208,24 @@ impl Config {
             }
             (None, None) => None,
         };
-        let parsed = match &file {
+        Self::from_file_text(
+            cli,
+            file.as_ref()
+                .map(|(raw, path)| (raw.as_str(), path.as_path())),
+            None,
+        )
+    }
+
+    /// 読んだ設定ファイルの中身（無ければ `None`）とコマンドラインの指定から組み立てて確かめる。
+    /// `default_data_dir` は `--data-dir` も設定の `data_dir` も無いときのデータのフォルダ
+    /// （保護された既定の置き場。[`crate::place`]）。ファイルの読み方は呼ぶ側が決める
+    /// （[`Config::load`] は普通に読み、[`crate::place`] は保護を確かめたハンドルで読む）。
+    pub fn from_file_text(
+        cli: &CliArgs,
+        file: Option<(&str, &Path)>,
+        default_data_dir: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let parsed = match file {
             Some((raw, path)) => parse(raw, path)?,
             None => FileConfig::default(),
         };
@@ -217,6 +237,7 @@ impl Config {
             .data_dir
             .clone()
             .or(parsed.data_dir)
+            .or_else(|| default_data_dir.map(Path::to_path_buf))
             .ok_or(ConfigError::MissingDataDir)?;
         let config = Self {
             listen,

@@ -830,7 +830,9 @@ dependencies = [
  "banto-hub-core",
  "banto-instance-lock",
  "banto-plc-sim",
+ "banto-safe-root",
  "banto-server",
+ "banto-service-elev",
  "banto-storage",
  "banto-tagclient",
  "banto-tags",
@@ -854,8 +856,13 @@ name = "banto-alarm-server-host"
 version = "0.3.0-alpha.7"
 dependencies = [
  "banto-alarm-server-core",
+ "banto-safe-root",
+ "banto-service-control",
+ "banto-service-elev",
  "tempfile",
+ "time",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

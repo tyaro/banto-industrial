@@ -1,6 +1,9 @@
 //! 実行ファイル `banto-alarm-server` を子プロセスで動かす試験（起動して止まる本体の試験は
 //! `banto-alarm-server-core` の `tests/startup.rs`。ここは起動の前に断る経路と
 //! `create-admin`・`restore` のサブコマンド）。
+//!
+//! 一時のフォルダは保護された置き場ではないので、保護の確かめを試す試験の外は
+//! `--allow-unprotected-place` を付ける（開発・試験の緩め方。P7a）。サービスの登録は試験でしない。
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -8,6 +11,8 @@ use std::process::{Command, Stdio};
 fn exe() -> Command {
     Command::new(env!("CARGO_BIN_EXE_banto-alarm-server"))
 }
+
+const UNPROTECTED: &str = "--allow-unprotected-place";
 
 #[test]
 fn a_non_loopback_listen_in_the_config_is_refused_by_the_exe() {
@@ -20,26 +25,65 @@ fn a_non_loopback_listen_in_the_config_is_refused_by_the_exe() {
         .arg(&config)
         .arg("--data-dir")
         .arg(&data_dir)
+        .arg(UNPROTECTED)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("ループバック"), "{stderr}");
+    assert!(stderr.contains("警告"), "{stderr}");
     assert!(!data_dir.exists());
 }
 
 #[test]
 fn an_unknown_argument_exits_with_2() {
-    let output = exe().arg("install").output().unwrap();
+    let output = exe().arg("bogus").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
+    // サービスのサブコマンドは引数を取らない（登録まで進まない）。
+    #[cfg(windows)]
+    for command in ["install", "uninstall", "prepare-place", "run-service"] {
+        let output = exe().args([command, "extra"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{command}");
+    }
 }
 
 #[test]
-fn a_missing_data_dir_exits_with_1() {
-    let output = exe().output().unwrap();
+fn an_unprotected_data_dir_is_refused_without_creating_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let output = exe().arg("--data-dir").arg(&data_dir).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if cfg!(windows) {
+        assert!(stderr.contains("保護されていません"), "{stderr}");
+        assert!(stderr.contains("prepare-place"), "{stderr}");
+    }
+    assert!(!data_dir.join("alarm-server.db").exists());
+    // 相対パスは開く前に断る。
+    let output = exe().args(["--data-dir", "data"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn allowing_an_unprotected_place_still_needs_a_data_dir() {
+    let output = exe().arg(UNPROTECTED).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--data-dir"), "{stderr}");
+}
+
+#[test]
+fn create_admin_refuses_an_unprotected_data_dir_before_reading_the_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let output = exe()
+        .args(["create-admin", "--username", "owner", "--data-dir"])
+        .arg(&data_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!data_dir.join("alarm-server.db").exists());
 }
 
 #[test]
@@ -47,7 +91,13 @@ fn create_admin_reads_the_password_from_stdin_and_creates_the_admin() {
     let dir = tempfile::tempdir().unwrap();
     let create = |username: &str| {
         let mut child = exe()
-            .args(["create-admin", "--username", username, "--data-dir"])
+            .args([
+                "create-admin",
+                "--username",
+                username,
+                UNPROTECTED,
+                "--data-dir",
+            ])
             .arg(dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -90,7 +140,13 @@ fn restore_replaces_the_db_and_renews_the_history_id_each_time() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     let mut child = exe()
-        .args(["create-admin", "--username", "owner", "--data-dir"])
+        .args([
+            "create-admin",
+            "--username",
+            "owner",
+            UNPROTECTED,
+            "--data-dir",
+        ])
         .arg(&data_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -111,7 +167,7 @@ fn restore_replaces_the_db_and_renews_the_history_id_each_time() {
 
     let restore = || {
         exe()
-            .args(["restore", "--from"])
+            .args(["restore", UNPROTECTED, "--from"])
             .arg(&backup)
             .arg("--data-dir")
             .arg(&data_dir)
@@ -135,7 +191,7 @@ fn restore_replaces_the_db_and_renews_the_history_id_each_time() {
 
     // 無いファイルは 1（何も変えない）。
     let missing = exe()
-        .args(["restore", "--from"])
+        .args(["restore", UNPROTECTED, "--from"])
         .arg(dir.path().join("none.db"))
         .arg("--data-dir")
         .arg(&data_dir)

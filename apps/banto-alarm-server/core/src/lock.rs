@@ -14,7 +14,8 @@ use banto_instance_lock::{InstanceLockError, InstanceLockGuard, OwnerInfo};
 
 /// 診断ファイルの名前（`<data_dir>/alarm-server.lock`）。
 pub const LOCK_FILE_NAME: &str = "alarm-server.lock";
-/// 診断ファイルに書くホストの種別（今はコンソールだけ。サービスは P7）。
+/// 診断ファイルに書くホストの種別。P7a のサービスもこの値のまま（起動の口を分けていない。
+/// 診断ファイルは PID で足りる）。
 pub const HOST_KIND_CONSOLE: &str = "console";
 
 #[derive(Debug, thiserror::Error)]

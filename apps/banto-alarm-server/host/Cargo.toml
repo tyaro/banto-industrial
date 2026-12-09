@@ -1,6 +1,6 @@
 [package]
 name = "banto-alarm-server-host"
-description = "警報サーバーの実行ファイル `banto-alarm-server`（画面の無い常駐。コンソールで動かす。Windows サービスの登録は P7）。中身は `banto-alarm-server-core`"
+description = "警報サーバーの実行ファイル `banto-alarm-server`（画面の無い常駐。コンソールか Windows サービスで動かす。P7a）。中身は `banto-alarm-server-core`"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,8 +11,26 @@ banto-alarm-server-core = { path = "../core" }
 # コンソールの tokio ランタイムと Ctrl-C の待ち（Hub の host と同じ）。
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 
+[target.'cfg(windows)'.dependencies]
+# Windows サービスの共有ランナーと登録・解除の手順（P7a）。Hub・サイドカーと同じ共有 crate。
+banto-service-control = { path = "../../../crates/banto-service-control" }
+# サービスのログのフォルダを置き場のハンドル基準で辿らずに作る・開く（P7a、`service`）。core が
+# 既に依存している共有 crate。
+banto-safe-root = { path = "../../../crates/banto-safe-root" }
+# `create-admin` の非表示の入力（`SetConsoleMode`）と、サービスの標準出力・標準エラー出力の
+# 向け直し（`SetStdHandle`）。Hub の host と同じ 0.61 系で、Cargo.lock に既にある。
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+# サービスのログの起動の行の時刻（ローカル）。サイドカー・banto-tstore と同じ版・feature で、
+# Cargo.lock に既にある。
+time = { version = "0.3", default-features = false, features = ["local-offset"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# 管理者でしか走らない確かめ（保護された置き場にサービスのログを開く）のゲート（`service` の試験。
+# CI は管理者）。core の `place` の試験と同じ。
+banto-service-elev = { path = "../../../crates/banto-service-elev" }
 
 [[bin]]
 name = "banto-alarm-server"
