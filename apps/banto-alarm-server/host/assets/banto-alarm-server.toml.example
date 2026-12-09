@@ -1,0 +1,46 @@
+# banto-alarm-server（警報サーバー）設定ファイルの雛形。
+#
+# インストーラはこのファイルを `.example` のまま置くだけで、実際の
+# `banto-alarm-server.toml` は作りません（Hub の API キーが要るため）。
+# 設定ファイルの置き場は既定で %ProgramData%\BantoAlarmServer\banto-alarm-server.toml
+# （SYSTEM と Administrators だけが開ける置き場）です。
+#
+# 作り方:
+#   1. 管理者としてメモ帳を開き（例: PowerShell で Start-Process notepad -Verb RunAs）、
+#      このファイルを置き場の中で banto-alarm-server.toml にコピーして編集します。
+#      外で作ったファイルを置き場へ移動しないでください（元の ACL を持ってきます）。
+#   2. 下の hub_id・[hub] を書いて保存します。
+#   3. 管理者の PowerShell で `banto-alarm-server prepare-place` を実行し、所有者と ACL を
+#      整えます（メモ帳で保存すると所有者が編集した管理者になり、そのままでは起動しません。
+#      編集のたびに実行してください）。
+#   4. 初回だけ `banto-alarm-server create-admin --username <名前>`（パスワードは非表示で入力）。
+#   5. Start-Service BantoAlarmServer
+
+# 平文の待ち受け。ループバックだけ（既定 127.0.0.1:8725）。変えなくて構いません。
+# listen = "127.0.0.1:8725"
+
+# TLS の待ち受け（任意。書かなければ TLS では待ち受けません）。LAN の別の PC から使うときだけ
+# 書きます（例 "0.0.0.0:8726"、特定のアドレスなら "192.168.11.5:8726"。IPv4 だけ）。
+# 身元は置き場の tls\ の鍵と証明書（`banto-alarm-server prepare-tls`）。期限切れでは起動しません。
+# tls_listen = "0.0.0.0:8726"
+
+# 判定するタグを持つ Hub の id（必須。Hub の管理画面で確かめます）。
+hub_id = ""
+
+# 判定するタグを購読する Hub。
+[hub]
+# 同じ PC の Hub の TLS の待ち受け。平文の http はループバックでも断ります。
+url = "https://127.0.0.1:8723"
+# Hub で発行した API キー（read のスコープ）。このファイルに平文で置きます。
+api_key = ""
+# Hub の証明書の pin（PEM を 1〜2 件）。管理者のメモ帳で
+# %ProgramData%\BantoHub\tls\hub-cert.pem を開き、PEM 全体を次の形で貼ります:
+#   tls_pinned_certs = ["""
+#   -----BEGIN CERTIFICATE-----
+#   ...
+#   -----END CERTIFICATE-----
+#   """]
+# 上の URL から取得した証明書を pin にしないでください。Hub の証明書を作り直したら
+# 新しい証明書に書き換えます（切り替えの間は旧い証明書と新しい証明書の 2 件を並べます）。
+# 空のままだと起動しません（ループバックの https には pin が要ります）。
+tls_pinned_certs = []

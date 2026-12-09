@@ -331,3 +331,55 @@ fn tls_commands_refuse_an_unprotected_place_and_wrong_arguments() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("prepare-tls"));
 }
+
+/// インストーラ用の `prepare-tls --if-missing`: 無ければ作り、揃っていれば何も変えず同じ指紋で 0、
+/// `--replace` と同時は 2、片方だけなら作らずに 1。
+#[test]
+fn tls_prepare_if_missing_creates_once_and_keeps_an_existing_identity() {
+    let _serial = hold_prepare_tls();
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().to_path_buf();
+    let run = |extra: &[&str]| {
+        exe()
+            .args(["prepare-tls", "--dns", "alarm.test"])
+            .args(extra)
+            .arg("--data-dir")
+            .arg(&place)
+            .arg(UNPROTECTED)
+            .output()
+            .unwrap()
+    };
+    let fingerprint_of = |stdout: &str| -> String {
+        stdout
+            .lines()
+            .find_map(|line| line.split("SHA-256 の指紋（DER）: ").nth(1))
+            .unwrap_or_else(|| panic!("{stdout}"))
+            .trim()
+            .to_string()
+    };
+    // 同時指定は 2。何も作らない。
+    let both = run(&["--if-missing", "--replace"]);
+    assert_eq!(both.status.code(), Some(2));
+    assert!(!place.join("tls").exists());
+    // 無ければ作る。
+    let made = run(&["--if-missing"]);
+    let stdout = String::from_utf8_lossy(&made.stdout).to_string();
+    assert_eq!(made.status.code(), Some(0), "{stdout}");
+    let first = fingerprint_of(&stdout);
+    // あれば同じ指紋で 0（SAN を足さなくても通る）。
+    let kept = exe()
+        .args(["prepare-tls", "--if-missing", "--data-dir"])
+        .arg(&place)
+        .arg(UNPROTECTED)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&kept.stdout).to_string();
+    assert_eq!(kept.status.code(), Some(0), "{stdout}");
+    assert_eq!(fingerprint_of(&stdout), first);
+    assert!(stdout.contains("何も変えていません"), "{stdout}");
+    // 片方だけなら作らずに断る。
+    std::fs::remove_file(place.join("tls").join("alarm-server.crt")).unwrap();
+    let broken = run(&["--if-missing"]);
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(!place.join("tls").join("alarm-server.crt").exists());
+}

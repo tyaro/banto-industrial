@@ -10,7 +10,7 @@
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server restore --from <バックアップのファイル>
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
-//! banto-alarm-server prepare-tls [--dns <名前>]... [--ip <IPv4>]... [--replace]
+//! banto-alarm-server prepare-tls [--dns <名前>]... [--ip <IPv4>]... [--replace | --if-missing]
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server tls-fingerprint
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
@@ -41,6 +41,8 @@
 //!   置き場の `tls\` に作る（`banto_alarm_server_core::place::tls`）。SAN はコンピューター名
 //!   （`computer_name`）と `--dns`・`--ip` で足したものと、ループバックの `localhost`・`127.0.0.1`
 //!   （P7b-3。同じ PC の SCADA もループバックの TLS でつなげるように）。既にあれば断り、`--replace` で置き換える
+//!   （`--if-missing` は揃っていれば何も変えずに今の指紋・SAN・期限を出して成功する。インストーラ用。
+//!   期限切れでも作り直さない）
 //!   （古い指紋と新しい指紋を出す）。最後に読む側と同じ確かめを通してから、SHA-256 の指紋
 //!   （コロン区切りと区切りなし）・SAN・期限を出す。SCADA はこの指紋で固定する。
 //! - `tls-fingerprint`（管理者、P7b-2）: 待ち受けに使う鍵と証明書（設定の `[tls]` があれば
@@ -420,6 +422,7 @@ struct TlsArgs {
     dns: Vec<String>,
     ip: Vec<String>,
     replace: bool,
+    if_missing: bool,
 }
 
 /// `prepare-tls`（`prepare` が真）・`tls-fingerprint` の引数を読む。
@@ -454,6 +457,11 @@ fn parse_tls_args(
             Some("--config") => {
                 let value = args.next().ok_or("--config の後にファイルを書きます")?;
                 set_once(&mut parsed.cli.config, value, "--config")?;
+            }
+            Some("--if-missing") if prepare => {
+                if std::mem::replace(&mut parsed.if_missing, true) {
+                    return Err("--if-missing が 2 度あります".to_string());
+                }
             }
             Some(ALLOW_UNPROTECTED_ARG) => set_flag(&mut parsed.allow_unprotected)?,
             _ => return Err(format!("不明な引数です: '{}'", arg.to_string_lossy())),
@@ -499,6 +507,10 @@ fn prepare_tls(args: Vec<OsString>) -> i32 {
             return 2;
         }
     };
+    if parsed.if_missing && parsed.replace {
+        eprintln!("banto-alarm-server: --if-missing と --replace は同時に使えません");
+        return 2;
+    }
     let (sans, warnings) = match tls_sans(&parsed, computer_name::computer_names()) {
         Ok(found) => found,
         Err(message) => {
@@ -511,7 +523,9 @@ fn prepare_tls(args: Vec<OsString>) -> i32 {
     }
     // ループバックだけでは LAN の SCADA が名前を確かめられないので、今までどおり断る。
     let loopback = loopback_sans();
-    if sans.iter().all(|san| loopback.contains(san)) {
+    let loopback_only = sans.iter().all(|san| loopback.contains(san));
+    // `--if-missing` は揃っていれば SAN を見ない（作る場合にだけ prepare_in が断る）。
+    if loopback_only && !parsed.if_missing {
         eprintln!(
             "banto-alarm-server: 証明書の SAN がループバックのほかにありません。--dns <名前> か --ip <IPv4> で指定します。何も作っていません"
         );
@@ -551,6 +565,8 @@ fn prepare_tls(args: Vec<OsString>) -> i32 {
     };
     let request = tls::PrepareRequest {
         replace: parsed.replace,
+        if_missing: parsed.if_missing,
+        loopback_only,
         sans,
         now_unix: tls::now_unix(),
     };
@@ -572,9 +588,14 @@ fn prepare_tls(args: Vec<OsString>) -> i32 {
     // 読む側と同じ確かめ（置き場の鍵と証明書。設定の [tls] は見ない）を通してから報告する。
     let mut place_config = config.clone();
     place_config.tls = None;
+    let kept = prepared.kept;
     let checked = tls::load_identity(&parsed.cli, &place_config, protection, tls::now_unix())
         .map_err(|err| err.lines())
         .and_then(|loaded| {
+            // 既にあった物は期限切れでも出すだけ（作り直さない）。作った物は期限内を確かめる。
+            if kept {
+                return Ok(loaded);
+            }
             tls::require_valid(&loaded)
                 .map(|()| loaded)
                 .map_err(|reason| vec![reason])
@@ -673,7 +694,7 @@ fn print_usage() {
         "        banto-alarm-server restore --from <バックアップのファイル> [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
     );
     eprintln!(
-        "        banto-alarm-server prepare-tls [--dns <名前>]... [--ip <IPv4>]... [--replace] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
+        "        banto-alarm-server prepare-tls [--dns <名前>]... [--ip <IPv4>]... [--replace | --if-missing] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
     );
     eprintln!(
         "        banto-alarm-server tls-fingerprint [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
@@ -698,7 +719,7 @@ fn print_usage() {
         "  create-admin        端末なら入力を表示せず 2 回尋ねます。< password.txt はファイルから（UTF-8、BOM は有無どちらでも可。末尾の改行 1 つは除き、ほかの空白は一部）"
     );
     eprintln!(
-        "  prepare-tls         待ち受けの TLS の鍵と自己署名の証明書を置き場の tls に作り、SHA-256 の指紋を出す（管理者。SAN はコンピューター名と --dns・--ip。既にあれば --replace で置き換え）"
+        "  prepare-tls         待ち受けの TLS の鍵と自己署名の証明書を置き場の tls に作り、SHA-256 の指紋を出す（管理者。SAN はコンピューター名と --dns・--ip。既にあれば --replace で置き換え。--if-missing は揃っていれば何も変えず指紋を出す）"
     );
     eprintln!("  tls-fingerprint     待ち受けに使う証明書の指紋・SAN・期限を出す（管理者）");
     #[cfg(windows)]

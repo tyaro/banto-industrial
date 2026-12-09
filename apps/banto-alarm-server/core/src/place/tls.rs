@@ -433,6 +433,11 @@ pub trait TlsWriteDir {
 pub struct PrepareRequest {
     /// 既にある鍵と証明書を置き換えるか（`--replace`）。
     pub replace: bool,
+    /// 鍵と証明書が揃っていれば何も変えずに成功する（`--if-missing`、インストーラ用。`replace` と
+    /// 同時にしない）。壊れている・片方だけのときは作らずに断る（`replace` 無しと同じ）。
+    pub if_missing: bool,
+    /// 証明書の SAN がループバックだけ（`if_missing` で、作る場合にだけ断る。揃っていれば SAN は見ない）。
+    pub loopback_only: bool,
     /// 証明書の SAN。
     pub sans: Vec<SanEntry>,
     /// 今の時刻（Unix 秒）。
@@ -446,6 +451,8 @@ pub struct Prepared {
     pub notes: Vec<String>,
     /// 置き換えたなら、古い証明書の指紋（読めなければ `None`）。新しく作ったなら `None`。
     pub replaced: Option<Option<Fingerprint>>,
+    /// `if_missing` で既に揃っていたので何も変えていない。
+    pub kept: bool,
 }
 
 /// 付け替え（モジュール doc「作る」の 4）。`cert_temp` が `false` なら証明書は付け替え済み。
@@ -566,11 +573,26 @@ pub fn prepare_in<D: TlsWriteDir>(
             return Ok(Prepared {
                 notes,
                 replaced: Some(None),
+                kept: false,
             });
         }
     }
     let key_exists = dir.exists(KEY_FILE).map_err(fail)?;
     let cert_exists = dir.exists(CERT_FILE).map_err(fail)?;
+    if request.if_missing && request.replace {
+        return Err(vec![
+            "--if-missing と --replace は同時に使えません。何も変えていません".to_string(),
+        ]);
+    }
+    if request.if_missing && key_exists && cert_exists {
+        // 揃っている物は触らない（期限切れでも作り直さない。作り直しは管理者の --replace）。
+        // 対になっているか・中身は呼ぶ側が読む側と同じ確かめで見る。
+        return Ok(Prepared {
+            notes,
+            replaced: None,
+            kept: true,
+        });
+    }
     let replaced = if key_exists || cert_exists {
         if !request.replace {
             let mut refused = notes;
@@ -594,6 +616,12 @@ pub fn prepare_in<D: TlsWriteDir>(
     } else {
         None
     };
+    if request.loopback_only {
+        return Err(vec![
+            "証明書の SAN がループバックのほかにありません。--dns <名前> か --ip <IPv4> で指定します。何も作っていません"
+                .to_string(),
+        ]);
+    }
     let identity = generate_identity(request.now_unix, &request.sans).map_err(fail)?;
     dir.create_new(KEY_TEMP, identity.key_pem.as_bytes())
         .map_err(|err| fail(format!("鍵を書けません: {err}")))?;
@@ -609,12 +637,24 @@ pub fn prepare_in<D: TlsWriteDir>(
             ),
         ]
     })?;
-    Ok(Prepared { notes, replaced })
+    Ok(Prepared {
+        notes,
+        replaced,
+        kept: false,
+    })
 }
 
 /// `prepare-tls` の成功の行（作った・置き換えた・指紋・SAN・期限・案内）。
 pub fn prepared_lines(prepared: &Prepared, loaded: &LoadedTls) -> Vec<String> {
     let mut lines = prepared.notes.clone();
+    if prepared.kept {
+        lines.push(format!(
+            "TLS の鍵と証明書は既にあるので何も変えていません（証明書: {}）",
+            loaded.cert_path.display()
+        ));
+        lines.extend(identity_lines(&loaded.identity));
+        return lines;
+    }
     let new = loaded.identity.fingerprint.colon_hex();
     match &prepared.replaced {
         None => lines.push(format!(

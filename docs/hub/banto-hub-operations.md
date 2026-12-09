@@ -1991,7 +1991,10 @@ T5-2 で始まり、I1（docs/hub/banto-hub-installer-design.md、2026-09-07）�
 
 4 バイナリのビルド → インストーラ生成 → `dist/<version>/` へのリリース
 名リネーム（`banto-hub-v<version>-windows-x86_64.exe` 等）→
-`SHA256SUMS.txt` 生成まで一括で行います。参考として、内部で実行している
+`SHA256SUMS.txt` 生成まで一括で行います。警報サーバーの exe
+（`banto-alarm-server-v<version>-windows-x86_64.exe`、`cargo build --release -p banto-alarm-server-host`）も同じ
+`dist/<version>/` に置いて `SHA256SUMS.txt` に載せます（Hub のインストーラには入れません。設定の雛形 `banto-alarm-server.toml.example` も同じ所に置きます。temp-scada の
+インストーラが同梱します。#1439 P7c）。参考として、内部で実行している
 手順（alpha.2 で実際に踏んだもの）は次のとおりです。
 
 ```powershell
