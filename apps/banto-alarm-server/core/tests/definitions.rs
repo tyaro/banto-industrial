@@ -1556,6 +1556,133 @@ async fn a_delay_settled_by_an_apply_drops_the_mark_of_the_other_alarm() {
     );
 }
 
+async fn kinds_with_revision(dir: &Path) -> Vec<(String, Option<i64>)> {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT kind, project_revision FROM events ORDER BY seq")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    rows
+}
+
+/// PR #1491 のオーナーのレビュー（P2）: 終える警報の無い適用で、満了した待ちの確定が購読の
+/// 切り替えの `step` に入ると新しい版で保存される。満了は適用の前に旧い版で済ませ、新しい版に
+/// なるのは購読の切り替えの境目だけにする。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delay_expired_before_an_apply_stays_in_the_old_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = store::open(dir.path()).await.unwrap();
+    let session = store::begin_session(&pool).await.unwrap();
+    let mut rt = AlarmRuntime::start_applied(pool.clone(), "hub-a", &session, None, at(0))
+        .await
+        .unwrap();
+    let mut list = json!([bit("alarm-1", "T1")]);
+    list[0]["onDelayMs"] = json!(100);
+    rt.apply_definitions(at(0), command(1, &list, Precondition::NoneApplied))
+        .await
+        .unwrap();
+    let history = store::history_id(&pool).await.unwrap();
+    let etag = rt.applied().unwrap().etag(&history);
+    let sub = rt.subscription();
+    for (ms, connection) in [(10, HubConnection::Disconnected), (20, HubConnection::Live)] {
+        rt.apply(at(ms), &AlarmInput::connection(sub, connection))
+            .await
+            .unwrap();
+    }
+    rt.apply(at(30), &bit_value(sub, "T1", false))
+        .await
+        .unwrap();
+    rt.apply(at(40), &bit_value(sub, "T1", true)).await.unwrap();
+
+    // 遅延が満了した後に、終える警報なしで別のタグの警報を足す（購読が切り替わる）。
+    let mut next = list.clone();
+    next.as_array_mut().unwrap().push(bit("alarm-2", "T2"));
+    rt.apply_definitions(at(500), command(2, &next, Precondition::Matches(etag)))
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let rows = kinds_with_revision(dir.path()).await;
+    let revision_of = |kind: &str| {
+        rows.iter()
+            .rev()
+            .find(|(k, _)| k == kind)
+            .unwrap_or_else(|| panic!("{kind} が無い: {rows:?}"))
+            .1
+    };
+    assert_eq!(revision_of("occurred"), Some(1), "{rows:?}");
+    assert_eq!(revision_of("engineUnavailableStarted"), Some(2), "{rows:?}");
+    assert_eq!(revision_of("definitionsApplied"), Some(2), "{rows:?}");
+}
+
+/// 引き継ぎでも、満了した待ちは旧い Project のイベントに入る。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delay_expired_before_a_takeover_stays_in_the_old_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = store::open(dir.path()).await.unwrap();
+    let session = store::begin_session(&pool).await.unwrap();
+    let mut rt = AlarmRuntime::start_applied(pool.clone(), "hub-a", &session, None, at(0))
+        .await
+        .unwrap();
+    let mut list = json!([bit("alarm-1", "T1")]);
+    list[0]["onDelayMs"] = json!(100);
+    rt.apply_definitions(at(0), command(1, &list, Precondition::NoneApplied))
+        .await
+        .unwrap();
+    let history = store::history_id(&pool).await.unwrap();
+    let etag = rt.applied().unwrap().etag(&history);
+    let sub = rt.subscription();
+    for (ms, connection) in [(10, HubConnection::Disconnected), (20, HubConnection::Live)] {
+        rt.apply(at(ms), &AlarmInput::connection(sub, connection))
+            .await
+            .unwrap();
+    }
+    rt.apply(at(30), &bit_value(sub, "T1", false))
+        .await
+        .unwrap();
+    rt.apply(at(40), &bit_value(sub, "T1", true)).await.unwrap();
+
+    let mut other = command(1, &list, Precondition::Matches(etag));
+    other.project_id = "project-b".into();
+    other.mode = ApplyMode::Takeover {
+        from_project_id: "project-a".into(),
+    };
+    rt.apply_definitions(at(500), other).await.unwrap();
+    pool.close().await;
+
+    let pool = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT kind, project_id FROM events ORDER BY seq")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    let project_of = |kind: &str| {
+        rows.iter()
+            .rev()
+            .find(|(k, _)| k == kind)
+            .unwrap_or_else(|| panic!("{kind} が無い: {rows:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(
+        project_of("occurred").as_deref(),
+        Some("project-a"),
+        "{rows:?}"
+    );
+    assert_eq!(
+        project_of("projectTakenOver").as_deref(),
+        Some("project-b"),
+        "{rows:?}"
+    );
+}
+
 // ---- 別の Project への引き継ぎ（P5b、設計 §6「P5b で決めたこと」） ----
 
 const TAKEOVER: &str = "/api/v1/definitions/hub-a/takeover";

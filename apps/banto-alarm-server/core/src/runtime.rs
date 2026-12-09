@@ -464,7 +464,7 @@ pub enum ApplyError {
 /// `ended` を書いたかを返す。`step` は他の condition の満了した待ちも確定するので、発報中を
 /// 追うのも `ended` を決めるのも `id` 自身のイベントだけ（他は保存するだけ）。回は終える時点で
 /// 発報中か未確認のときだけ書く（復帰して確認も済んだ警報は最後の回の識別子が残っていても
-/// 終わった回なので書かない）。`active` は満了を確定する前の発報中。
+/// 終わった回なので書かない）。`active` は終える時点（満了の確定の後）の発報中。
 fn judge_ended(id: &str, mut active: bool, events: Vec<Event>) -> (Vec<Event>, bool) {
     let mut kept = Vec::with_capacity(events.len());
     let mut wrote = false;
@@ -1266,13 +1266,23 @@ impl AlarmRuntime {
                     String::new()
                 })
             };
+            // 満了した待ちは適用の前の定義・値で先に確定する（前の版のイベント）。後の
+            // `EndCondition`・`Disconnected` の `step` は満了を確定しないので、新しい版に
+            // なるのは購読の切り替えの境目だけになる。
+            if !ending.is_empty() || resubscribes {
+                let mut transition = next
+                    .step(now, &Input::TimerExpired, &mut ids)
+                    .map_err(ProcessError::from)?;
+                transition.seq = base_seq;
+                events.append(&mut transition.events);
+                next.commit(transition);
+            }
             for (id, reason) in &ending {
                 let input = Input::EndCondition {
                     condition: id.clone(),
                     reason: *reason,
                 };
-                // 終える時点（満了済みの待ちを確定した後）に発報中だったか。確定で積まれる
-                // イベントを順に当てて、今の状態から求める。
+                // 終える時点（満了済みの待ちは先に確定済み）に発報中だったか。
                 let active = next.condition(id).map(|c| c.state.active).unwrap_or(false);
                 let mut transition = next
                     .step(now, &input, &mut ids)
