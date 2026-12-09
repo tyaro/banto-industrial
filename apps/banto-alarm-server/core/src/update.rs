@@ -14,6 +14,13 @@
 //!   `backups\alarm-server.db\banto-*.sqlite3` に写す。置き場の機微な子 `backups\` の中なので、
 //!   P7a の規則（[`crate::place`]）で守られる。戻すときは旧い exe の `restore --from <控え>`
 //!   （履歴の id を新しくする。[`crate::restore`]。DB のファイルを手で戻すのはサポートしない）。
+//! - **戻し方の判定**（[`rollback_for`]、`check --after-stop` が使う。P7c-1 の再レビュー）:
+//!   止めた直後と失敗の後の、**新しい exe の** `check` の判定（[`MigrationPlan::state`]）を比べ、
+//!   DB に手が入ったかで戻し方を分ける（exe だけ・控えから `restore`・退避）。旧い exe は
+//!   `check` を持たない版でありうるので、判定は新しい exe だけで行う。
+//! - **DB の退避**（[`run_set_aside`]、`set-aside-db` が使う）: 更新の試みで初めて作られた DB
+//!   （止めた直後は `new-db`）を、消さずに `backups\set-aside-<時刻>\` へ移す。旧い exe は起動で
+//!   新しい DB を作る（旧い版の知らない migration の当たった DB を残さない）。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +57,41 @@ impl MigrationPlan {
             Self::WillApply(_) => "apply",
             Self::Refused(_) => "refused",
             Self::Unknown(_) => "unknown",
+        }
+    }
+
+    /// 比べるための状態（`db-state=<state>` の行）。止めた直後と失敗の後で同じなら、新しい exe は
+    /// DB に手を入れていない（[`rollback_for`]）。`apply` は当てる版も含める（いくつか当てて
+    /// 止まったときに違いが出るように）。`refused`・`unknown` は理由を含めない。
+    pub fn state(&self) -> String {
+        match self {
+            Self::WillApply(versions) => format!(
+                "apply:{}",
+                versions
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            other => other.key().to_string(),
+        }
+    }
+
+    /// [`Self::state`] を読み戻す（`check --after-stop` の引数）。`refused`・`unknown` の理由は空。
+    pub fn parse_state(state: &str) -> Option<Self> {
+        match state {
+            "new-db" => Some(Self::NoDb),
+            "none" => Some(Self::UpToDate),
+            "refused" => Some(Self::Refused(String::new())),
+            "unknown" => Some(Self::Unknown(String::new())),
+            other => {
+                let list = other.strip_prefix("apply:")?;
+                let versions = list
+                    .split(',')
+                    .map(|version| version.parse::<i64>().ok())
+                    .collect::<Option<Vec<_>>>()?;
+                (!versions.is_empty()).then_some(Self::WillApply(versions))
+            }
         }
     }
 
@@ -181,6 +223,193 @@ async fn read_applied(conn: &mut sqlx::SqliteConnection) -> Result<Vec<AppliedRo
         .await
 }
 
+/// 更新の途中で失敗したときの DB の戻し方（[`rollback_for`]。exe はどの場合も旧い exe に戻す）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackAction {
+    /// DB に手は入っていない。exe だけを戻す（履歴の id は変わらない）。
+    ExeOnly,
+    /// 元からあった DB に migration が当たった（かもしれない）。`backup` の控えから
+    /// `restore --from` で戻す（履歴の id は新しくなる）。
+    RestoreBackup,
+    /// 更新の試みで初めて作られた DB（かもしれない）。`set-aside-db` で退避し、旧い exe の
+    /// 起動で新しく作らせる。
+    SetAsideDb,
+}
+
+impl RollbackAction {
+    /// インストーラが読むキー（`rollback=<key>`）。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ExeOnly => "exe-only",
+            Self::RestoreBackup => "restore",
+            Self::SetAsideDb => "set-aside",
+        }
+    }
+}
+
+/// [`rollback_for`] の答え。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rollback {
+    /// 戻し方。
+    pub action: RollbackAction,
+    /// 判定できたか（偽なら安全側に倒した。運用者に出す）。
+    pub determined: bool,
+}
+
+/// 更新の途中で失敗したときの DB の戻し方を決める（純関数。設計 §6「P7c で決めたこと」の表）。
+///
+/// - `after_stop`: 止めた直後（置き換える前）の新しい exe の `check` の判定。`unknown` なら
+///   `backup` を取っている（`refused` ならそこで中止しているので、ここには来ない）。
+/// - `after_failure`: 失敗の後にサービスを止めてから、もう一度新しい exe の `check` で判定した
+///   もの。`None` は `check` が判定まで行けなかった（設定・置き場の失敗など）。
+///
+/// 規則: この版が migration を当てない DB（`none`）なら DB に手は入らないので exe だけ。止めた
+/// 直後と同じ判定なら手は入っていないので exe だけ。手が入った（`apply`・`new-db` から `none`
+/// などへ変わった）なら、元の DB があれば控えから戻し、無かったなら退避する。判定できない
+/// ときは安全側（控えがある＝`apply`・`unknown` なら戻し、無い＝`new-db` なら退避）。
+pub fn rollback_for(after_stop: &MigrationPlan, after_failure: Option<&MigrationPlan>) -> Rollback {
+    use MigrationPlan::{NoDb, Refused, Unknown, UpToDate, WillApply};
+    let unchanged = after_failure == Some(after_stop);
+    match after_stop {
+        UpToDate => Rollback {
+            action: RollbackAction::ExeOnly,
+            determined: true,
+        },
+        NoDb | WillApply(_) if unchanged => Rollback {
+            action: RollbackAction::ExeOnly,
+            determined: true,
+        },
+        NoDb => Rollback {
+            action: RollbackAction::SetAsideDb,
+            determined: matches!(after_failure, Some(UpToDate | WillApply(_))),
+        },
+        WillApply(_) => Rollback {
+            action: RollbackAction::RestoreBackup,
+            determined: matches!(after_failure, Some(UpToDate | WillApply(_))),
+        },
+        Unknown(_) | Refused(_) => Rollback {
+            action: RollbackAction::RestoreBackup,
+            determined: false,
+        },
+    }
+}
+
+/// [`run_set_aside`] の失敗。
+#[derive(Debug, thiserror::Error)]
+pub enum SetAsideError {
+    #[error(
+        "データのフォルダを使えません（警報サーバーが動いているなら止めてから、もう一度\
+         実行してください）。何も移していません: {0}"
+    )]
+    Locked(String),
+    #[error("DB を退避できません: {0}")]
+    Failed(String),
+}
+
+/// 退避する DB のファイル（DB と、その WAL・共有メモリ・journal）。
+fn db_files() -> [String; 4] {
+    [
+        DB_FILE_NAME.to_string(),
+        format!("{DB_FILE_NAME}-wal"),
+        format!("{DB_FILE_NAME}-shm"),
+        format!("{DB_FILE_NAME}-journal"),
+    ]
+}
+
+/// 止まっている警報サーバーの DB（`alarm-server.db` と `-wal`・`-shm`・`-journal`）を
+/// `backups\set-aside-<UTC の時刻>\` へ移す（更新の試みで初めて作られた DB を保全し、旧い exe に
+/// 新しく作らせるため。[`RollbackAction::SetAsideDb`]）。データのフォルダの排他を取る（動いて
+/// いれば断る）。中身は開かない（migration も当てない）。移すファイルが 1 つも無ければ `Ok(None)`。
+/// 返すのは移した先のフォルダ。`backups\` は P7a の機微な子（木）なので、同じ規則で守られる。
+pub fn run_set_aside(data_dir: &Path) -> Result<Option<PathBuf>, SetAsideError> {
+    let _lock = crate::lock::acquire(data_dir, crate::lock::HOST_KIND_CONSOLE)
+        .map_err(|err| SetAsideError::Locked(err.to_string()))?;
+    let failed = SetAsideError::Failed;
+    let mut present = Vec::new();
+    for name in db_files() {
+        let path = data_dir.join(&name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => present.push(name),
+            Ok(_) => {
+                return Err(failed(format!(
+                    "{} がファイルではありません。何も移していません",
+                    path.display()
+                )))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(failed(format!(
+                    "{} を確かめられません: {err}。何も移していません",
+                    path.display()
+                )))
+            }
+        }
+    }
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let backups = data_dir.join(crate::place::BACKUPS_DIR);
+    std::fs::create_dir_all(&backups)
+        .map_err(|err| failed(format!("{} を作れません: {err}", backups.display())))?;
+    let stamp = utc_stamp(std::time::SystemTime::now());
+    let mut target = None;
+    for attempt in 0..100 {
+        let name = if attempt == 0 {
+            format!("set-aside-{stamp}")
+        } else {
+            format!("set-aside-{stamp}-{attempt}")
+        };
+        let dir = backups.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                target = Some(dir);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(failed(format!("{} を作れません: {err}", dir.display())));
+            }
+        }
+    }
+    let target = target.ok_or_else(|| failed("退避先の名前が尽きました".to_string()))?;
+    // DB 本体は最後に移す（途中で失敗したとき、DB の無い WAL・journal を残すと、旧い exe が
+    // 新しく作る DB に取り込まれうる。DB が残れば旧い exe は起動を断るので、気づける）。
+    present.sort_by_key(|name| name == DB_FILE_NAME);
+    for (index, name) in present.iter().enumerate() {
+        if let Err(err) = std::fs::rename(data_dir.join(name), target.join(name)) {
+            return Err(failed(format!(
+                "{name} を {} へ移せません: {err}（移し終えた物: {}）",
+                target.display(),
+                if index == 0 {
+                    "なし".to_string()
+                } else {
+                    present[..index].join("・")
+                }
+            )));
+        }
+    }
+    Ok(Some(target))
+}
+
+/// 退避先の名前に使う UTC の時刻（`20261209T123456.789Z`）。
+fn utc_stamp(now: std::time::SystemTime) -> String {
+    let since = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let at = time::OffsetDateTime::from_unix_timestamp(since.as_secs() as i64)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second(),
+        since.subsec_millis()
+    )
+}
+
 /// [`run_backup`] の失敗。
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
@@ -284,6 +513,113 @@ mod tests {
         assert!(MigrationPlan::Unknown(String::new())
             .line()
             .starts_with("db-migration=unknown"));
+    }
+
+    #[test]
+    fn the_state_round_trips() {
+        for plan in [
+            MigrationPlan::NoDb,
+            MigrationPlan::UpToDate,
+            MigrationPlan::WillApply(vec![107, 108]),
+            MigrationPlan::Refused(String::new()),
+            MigrationPlan::Unknown(String::new()),
+        ] {
+            assert_eq!(MigrationPlan::parse_state(&plan.state()), Some(plan));
+        }
+        assert_eq!(
+            MigrationPlan::WillApply(vec![107, 108]).state(),
+            "apply:107,108"
+        );
+        for bad in ["", "apply", "apply:", "apply:x", "apply:1,", "None"] {
+            assert_eq!(MigrationPlan::parse_state(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_rollback_depends_on_whether_the_new_exe_touched_the_db() {
+        use RollbackAction::{ExeOnly, RestoreBackup, SetAsideDb};
+        let apply = MigrationPlan::WillApply(vec![2, 3]);
+        let partly = MigrationPlan::WillApply(vec![3]);
+        let none = MigrationPlan::UpToDate;
+        let new_db = MigrationPlan::NoDb;
+        let refused = MigrationPlan::Refused("dirty".into());
+        let unknown = MigrationPlan::Unknown("locked".into());
+        let sure = |action| Rollback {
+            action,
+            determined: true,
+        };
+        let unsure = |action| Rollback {
+            action,
+            determined: false,
+        };
+        // 新しい exe が起動する前の失敗（判定が変わらない）: exe だけ。
+        assert_eq!(rollback_for(&apply, Some(&apply)), sure(ExeOnly));
+        assert_eq!(rollback_for(&new_db, Some(&new_db)), sure(ExeOnly));
+        // この版が migration を当てない DB: 何が起きても exe だけ（本物の DB を退避しない）。
+        for after in [Some(&none), Some(&unknown), Some(&new_db), None] {
+            assert_eq!(rollback_for(&none, after), sure(ExeOnly));
+        }
+        // 元の DB に当たった（全部・一部）: 控えから戻す。
+        assert_eq!(rollback_for(&apply, Some(&none)), sure(RestoreBackup));
+        assert_eq!(rollback_for(&apply, Some(&partly)), sure(RestoreBackup));
+        // 更新の試みで作られた DB: 退避する。
+        assert_eq!(rollback_for(&new_db, Some(&none)), sure(SetAsideDb));
+        assert_eq!(rollback_for(&new_db, Some(&partly)), sure(SetAsideDb));
+        // 判定できない: 安全側（控えがあれば戻し、無ければ退避）。
+        for after in [Some(&refused), Some(&unknown), None] {
+            assert_eq!(rollback_for(&apply, after), unsure(RestoreBackup));
+            assert_eq!(rollback_for(&new_db, after), unsure(SetAsideDb));
+            assert_eq!(rollback_for(&unknown, after), unsure(RestoreBackup));
+        }
+        assert_eq!(
+            rollback_for(&unknown, Some(&unknown)),
+            unsure(RestoreBackup)
+        );
+    }
+
+    #[test]
+    fn the_stamp_is_utc() {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_283_696_789);
+        assert_eq!(utc_stamp(at), "20251209T123456.789Z");
+    }
+
+    #[tokio::test]
+    async fn set_aside_moves_the_db_files_under_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        assert_eq!(run_set_aside(data_dir).unwrap(), None);
+        assert!(!data_dir.join(crate::place::BACKUPS_DIR).exists());
+
+        let pool = crate::store::open(data_dir).await.unwrap();
+        // 動いている間（排他を持つ）は断り、何も移さない。
+        let held = crate::lock::acquire(data_dir, crate::lock::HOST_KIND_CONSOLE).unwrap();
+        assert!(matches!(
+            run_set_aside(data_dir),
+            Err(SetAsideError::Locked(_))
+        ));
+        drop(held);
+        pool.close().await;
+        assert!(data_dir.join(DB_FILE_NAME).is_file());
+        std::fs::write(data_dir.join(format!("{DB_FILE_NAME}-journal")), b"x").unwrap();
+
+        let target = run_set_aside(data_dir).unwrap().unwrap();
+        assert!(
+            target.starts_with(data_dir.join(crate::place::BACKUPS_DIR)),
+            "{target:?}"
+        );
+        assert!(target
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("set-aside-"));
+        assert!(target.join(DB_FILE_NAME).is_file());
+        assert!(target.join(format!("{DB_FILE_NAME}-journal")).is_file());
+        for name in db_files() {
+            assert!(!data_dir.join(&name).exists(), "{name}");
+        }
+        assert_eq!(migration_plan(data_dir).await, MigrationPlan::NoDb);
+        // もう一度: 移す物は無い。
+        assert_eq!(run_set_aside(data_dir).unwrap(), None);
     }
 
     #[tokio::test]

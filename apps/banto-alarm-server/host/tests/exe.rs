@@ -496,3 +496,119 @@ fn check_reports_the_migration_plan_and_backup_makes_a_copy_that_restore_takes()
         .unwrap();
     assert_eq!(unprotected.status.code(), Some(2), "{}", text(&unprotected));
 }
+
+#[test]
+fn check_after_stop_tells_how_to_roll_back_and_set_aside_db_moves_the_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let run = |args: &[&str]| {
+        exe()
+            .args(args)
+            .arg(UNPROTECTED)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .output()
+            .unwrap()
+    };
+    let text = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let line = |output: &std::process::Output, key: &str| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.split(&format!("{key}=")).nth(1).map(str::to_owned))
+            .unwrap_or_else(|| panic!("{key} が無い: {}", text(output)))
+            .trim()
+            .to_owned()
+    };
+
+    // DB が無い: db-state=new-db。退避する物も無い。止めた直後と同じなら exe だけ。
+    let fresh = run(&["check"]);
+    assert_eq!(fresh.status.code(), Some(0), "{}", text(&fresh));
+    assert_eq!(line(&fresh, "db-state"), "new-db");
+    let nothing = run(&["set-aside-db"]);
+    assert_eq!(nothing.status.code(), Some(0), "{}", text(&nothing));
+    assert_eq!(line(&nothing, "set-aside-dir"), "none");
+    assert!(!data_dir.join("backups").exists());
+    let untouched = run(&["check", "--after-stop", "new-db"]);
+    assert_eq!(line(&untouched, "rollback"), "exe-only");
+    assert_eq!(line(&untouched, "rollback-determined"), "yes");
+
+    // 新しい exe が起動して DB を作った（ここでは create-admin で代わりに作る）。
+    let mut child = exe()
+        .args([
+            "create-admin",
+            "--username",
+            "owner",
+            UNPROTECTED,
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"owner-password-1\n")
+        .unwrap();
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(0));
+    let created = run(&["check", "--after-stop", "new-db"]);
+    assert_eq!(created.status.code(), Some(0), "{}", text(&created));
+    assert_eq!(line(&created, "db-state"), "none");
+    assert_eq!(line(&created, "rollback"), "set-aside");
+    assert_eq!(line(&created, "rollback-determined"), "yes");
+    // 元の DB に当てた（apply → none）なら控えから戻す。この版が当てない DB なら exe だけ。
+    let applied = run(&["check", "--after-stop", "apply:1"]);
+    assert_eq!(line(&applied, "rollback"), "restore");
+    let same = run(&["check", "--after-stop", "none"]);
+    assert_eq!(line(&same, "rollback"), "exe-only");
+
+    // 動いている間（排他を持つ）は退避を断り、何も移さない。
+    let held = banto_alarm_server_core::lock::acquire(
+        &data_dir,
+        banto_alarm_server_core::lock::HOST_KIND_CONSOLE,
+    )
+    .unwrap();
+    let refused = run(&["set-aside-db"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(data_dir.join("alarm-server.db").is_file());
+    drop(held);
+
+    // 止まっていれば backups\set-aside-<時刻>\ へ移し、次の check は新しい DB として扱う。
+    let moved = run(&["set-aside-db"]);
+    assert_eq!(moved.status.code(), Some(0), "{}", text(&moved));
+    let target = std::path::PathBuf::from(line(&moved, "set-aside-dir"));
+    assert!(target.starts_with(data_dir.join("backups")), "{target:?}");
+    assert!(target.join("alarm-server.db").is_file(), "{target:?}");
+    assert!(!data_dir.join("alarm-server.db").exists());
+    assert_eq!(line(&run(&["check"]), "db-state"), "new-db");
+
+    // --after-stop の誤りは 2。設定で判定まで行けないときも安全側の戻し方を出す。
+    for bad in [
+        &["check", "--after-stop"][..],
+        &["check", "--after-stop", "apply:"],
+    ] {
+        assert_eq!(run(bad).status.code(), Some(2), "{bad:?}");
+    }
+    let config = dir.path().join("broken.toml");
+    std::fs::write(&config, "this is not toml = [\n").unwrap();
+    let broken = exe()
+        .args(["check", "--after-stop", "new-db", UNPROTECTED, "--data-dir"])
+        .arg(&data_dir)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert_eq!(broken.status.code(), Some(2), "{}", text(&broken));
+    assert_eq!(line(&broken, "rollback"), "set-aside");
+    assert_eq!(line(&broken, "rollback-determined"), "no");
+}

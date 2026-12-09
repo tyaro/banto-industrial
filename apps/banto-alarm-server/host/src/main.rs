@@ -14,7 +14,9 @@
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server tls-fingerprint
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
-//! banto-alarm-server check | backup
+//! banto-alarm-server check [--after-stop <db-state>]
+//!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
+//! banto-alarm-server backup | set-aside-db
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server install | uninstall | prepare-place      （Windows・管理者）
 //! banto-alarm-server run-service                              （SCM だけが呼ぶ）
@@ -56,11 +58,21 @@
 //!   DB を書き換えない）を確かめ、理由を行で出す。`db-migration=<none|apply|unknown|new-db|refused>`
 //!   の行はインストーラが読む（`none`・`new-db` 以外は止めた後に `backup` で控えを取る）。
 //!   終了コード: 0 = この版で起動できる、1 = 起動できない（TLS の期限・この版より新しい DB）、
-//!   2 = 引数の誤り・置き場と設定。何も変えない。
+//!   2 = 引数の誤り・置き場と設定。何も変えない。比べるための `db-state=<状態>` の行も出す
+//!   （`update::MigrationPlan::state`）。`--after-stop <db-state>`（更新の途中で失敗した後、
+//!   止めた直後に控えた `db-state` を渡す）なら、戻し方 `rollback=<exe-only|restore|set-aside>`
+//!   と `rollback-determined=<yes|no>` の行も出す（`update::rollback_for`。設定・置き場で判定
+//!   まで行けないときも安全側の戻し方を出す）。
 //! - `backup`（管理者、同じ）: 止まっている警報サーバーの DB の控えを `backups\alarm-server.db\`
 //!   に作る（`update::run_backup`。migration は当てない。動いていれば排他で断る）。控えのパスを
 //!   `backup-file=<パス>` の行で出す（DB が無ければ `backup-file=none`）。戻すのは旧い exe の
 //!   `restore --from <パス>`。
+//! - `set-aside-db`（管理者、P7c-1 の再レビュー）: 止まっている警報サーバーの DB
+//!   （`alarm-server.db` と `-wal`・`-shm`・`-journal`）を消さずに `backups\set-aside-<時刻>\`
+//!   へ移す（`update::run_set_aside`。中身は開かない。動いていれば排他で断る）。移した先を
+//!   `set-aside-dir=<パス>` の行で出す（移す物が無ければ `set-aside-dir=none`）。更新の試みで
+//!   初めて作られた DB を、旧い exe に作り直させるときに使う（`check --after-stop` の
+//!   `rollback=set-aside`）。
 //! - `install` / `uninstall` / `run-service` / `prepare-place`（Windows だけ）: `service` を参照。
 //! - 設定の読み方は `banto_alarm_server_core::config` のモジュール doc。
 //!
@@ -115,6 +127,10 @@ fn main() {
         Some("backup") => {
             raw.remove(0);
             std::process::exit(backup(raw));
+        }
+        Some("set-aside-db") => {
+            raw.remove(0);
+            std::process::exit(set_aside_db(raw));
         }
         #[cfg(windows)]
         Some(
@@ -714,10 +730,60 @@ fn parse_place_args(args: Vec<OsString>) -> Result<(CliArgs, Protection), String
     parse_args(args)
 }
 
+/// `check` の `--after-stop <db-state>` を取り出す（残りは置き場の引数）。
+fn split_after_stop(args: Vec<OsString>) -> Result<(Option<MigrationPlan>, Vec<OsString>), String> {
+    let mut after_stop = None;
+    let mut rest = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg.to_str() != Some("--after-stop") {
+            rest.push(arg);
+            continue;
+        }
+        if after_stop.is_some() {
+            return Err("--after-stop が 2 回あります".to_string());
+        }
+        let value = iter
+            .next()
+            .ok_or_else(|| "--after-stop に値がありません".to_string())?;
+        let value = value
+            .to_str()
+            .ok_or_else(|| "--after-stop の値を読めません".to_string())?;
+        let plan = MigrationPlan::parse_state(value).ok_or_else(|| {
+            format!(
+                "--after-stop の値 '{value}' は db-state の形ではありません（new-db・none・apply:<版,...>・refused・unknown）"
+            )
+        })?;
+        after_stop = Some(plan);
+    }
+    Ok((after_stop, rest))
+}
+
+/// `check --after-stop` の戻し方の行を出す（モジュール doc）。
+fn print_rollback(after_stop: Option<&MigrationPlan>, after_failure: Option<&MigrationPlan>) {
+    let Some(after_stop) = after_stop else {
+        return;
+    };
+    let rollback = update::rollback_for(after_stop, after_failure);
+    println!("banto-alarm-server: rollback={}", rollback.action.key());
+    println!(
+        "banto-alarm-server: rollback-determined={}",
+        if rollback.determined { "yes" } else { "no" }
+    );
+    if !rollback.determined {
+        println!(
+            "banto-alarm-server: DB に手が入ったかを判定できないので、安全側の戻し方にしています（運用者に知らせてください）"
+        );
+    }
+}
+
 /// `check`（モジュール doc）。何も変えない。終了コードを返す。
 fn check(args: Vec<OsString>) -> i32 {
     use banto_alarm_server_core::place::tls;
-    let (cli, protection) = match parse_place_args(args) {
+    let parsed = split_after_stop(args).and_then(|(after_stop, rest)| {
+        parse_place_args(rest).map(|(cli, protection)| (after_stop, cli, protection))
+    });
+    let (after_stop, cli, protection) = match parsed {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("banto-alarm-server: {message}");
@@ -726,6 +792,7 @@ fn check(args: Vec<OsString>) -> i32 {
         }
     };
     let Some((config, place_guard)) = load_config(&cli, protection) else {
+        print_rollback(after_stop.as_ref(), None);
         eprintln!("banto-alarm-server: check: NG（置き場か設定を直すまで、この版は起動しません。何も変えていません）");
         return 2;
     };
@@ -757,12 +824,14 @@ fn check(args: Vec<OsString>) -> i32 {
         }
     }
     if !confirm_place(&place_guard) {
+        print_rollback(after_stop.as_ref(), None);
         return 2;
     }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(err) => {
             eprintln!("banto-alarm-server: tokio のランタイムを作れません: {err}");
+            print_rollback(after_stop.as_ref(), None);
             return 1;
         }
     };
@@ -774,6 +843,8 @@ fn check(args: Vec<OsString>) -> i32 {
     } else {
         println!("banto-alarm-server: check: {}", plan.line());
     }
+    println!("banto-alarm-server: db-state={}", plan.state());
+    print_rollback(after_stop.as_ref(), Some(&plan));
     if startable {
         println!("banto-alarm-server: check: OK（この版で起動できます。何も変えていません）");
         0
@@ -831,6 +902,45 @@ fn backup(args: Vec<OsString>) -> i32 {
     }
 }
 
+/// `set-aside-db`（モジュール doc）。終了コードを返す。
+fn set_aside_db(args: Vec<OsString>) -> i32 {
+    let (cli, protection) = match parse_place_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            print_usage();
+            return 2;
+        }
+    };
+    // 確かめた握りは移し終えるまで持つ（`backup` と同じ）。
+    let Some((config, place_guard)) = load_config(&cli, protection) else {
+        return 1;
+    };
+    if !confirm_place(&place_guard) {
+        return 1;
+    }
+    let moved = update::run_set_aside(&config.data_dir);
+    drop(place_guard);
+    match moved {
+        Ok(Some(dir)) => {
+            println!("banto-alarm-server: set-aside-dir={}", dir.display());
+            println!(
+                "banto-alarm-server: DB を退避しました（消していません）。次の起動で新しい DB を作ります"
+            );
+            0
+        }
+        Ok(None) => {
+            println!("banto-alarm-server: set-aside-dir=none");
+            println!("banto-alarm-server: DB が無いので、何も移していません");
+            0
+        }
+        Err(err) => {
+            eprintln!("banto-alarm-server: {err}");
+            1
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "使い方: banto-alarm-server [run] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
@@ -871,13 +981,19 @@ fn print_usage() {
     );
     eprintln!("  tls-fingerprint     待ち受けに使う証明書の指紋・SAN・期限を出す（管理者）");
     eprintln!(
-        "        banto-alarm-server check | backup [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
+        "        banto-alarm-server check [--after-stop <db-state>] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
     );
     eprintln!(
-        "  check               更新の前に、サービスを止めずにこの版で起動できるか（置き場・設定・TLS の期限・DB の migration）を確かめる（管理者。何も変えない。db-migration= の行を出す）"
+        "        banto-alarm-server backup | set-aside-db [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
+    );
+    eprintln!(
+        "  check               更新の前に、サービスを止めずにこの版で起動できるか（置き場・設定・TLS の期限・DB の migration）を確かめる（管理者。何も変えない。db-migration=・db-state= の行を出す。--after-stop <止めた直後の db-state> なら rollback= の行も）"
     );
     eprintln!(
         "  backup              止まっている警報サーバーの DB の控えを backups に作り、backup-file= の行で出す（管理者。migration は当てない）"
+    );
+    eprintln!(
+        "  set-aside-db        止まっている警報サーバーの DB を消さずに backups\\set-aside-<時刻> へ移し、set-aside-dir= の行で出す（管理者。次の起動で新しい DB を作る）"
     );
     #[cfg(windows)]
     {
