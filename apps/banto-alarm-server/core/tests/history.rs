@@ -18,7 +18,7 @@ use std::path::Path;
 use banto_alarm::{Quality, TagValue};
 use banto_alarm_server_core::ack::ACK_PATH;
 use banto_alarm_server_core::alarms;
-use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
 use banto_alarm_server_core::history::{EVENTS_PATH, HISTORY_PATH, MAX_LIMIT};
 use banto_alarm_server_core::restore;
@@ -41,15 +41,23 @@ fn config(dir: &Path) -> Config {
     config
 }
 
-/// 2 つの警報（`alarm-1` は T1、`alarm-2` は T2）。
-fn write_definitions(dir: &Path) {
-    std::fs::write(
-        dir.join(DEFINITIONS_FILE_NAME),
-        r#"{"alarms":{
-            "alarm-1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"onDelayMs":0,"ackMode":"manual"},
-            "alarm-2":{"source":{"kind":"bit","tag":"T2","activeWhen":true},"onDelayMs":0,"ackMode":"manual"}
-        }}"#,
+/// 2 つの警報（`alarm-1` は T1、`alarm-2` は T2）を適用済みにする（DB に直接）。
+async fn write_definitions(dir: &Path) {
+    let bit = |id: &str, tag: &str| {
+        json!({
+            "id": id, "name": id, "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": tag, "activeWhen": true },
+            "onDelayMs": 0, "ackMode": "manual",
+        })
+    };
+    definitions::seed(
+        dir,
+        "hub-a",
+        "project-a",
+        1,
+        &json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]),
     )
+    .await
     .unwrap();
 }
 
@@ -245,7 +253,7 @@ fn seqs(events: &Value) -> Vec<i64> {
 /// 作る。`(server, admin, op, key)`。
 async fn server_with_events(dir: &Path) -> (RunningServer, String, String, String) {
     run_create_admin(dir, ADMIN).await.unwrap();
-    write_definitions(dir);
+    write_definitions(dir).await;
     let server = start(config(dir)).await.unwrap();
     let addr = server.local_addr();
     let admin = login(addr, ADMIN.username, ADMIN.password).await;
@@ -911,13 +919,24 @@ async fn acked_events(addr: SocketAddr, key: &str) -> Vec<(i64, String, i64, Str
 async fn the_history_filters_auto_acked_events_by_kind() {
     let dir = tempfile::tempdir().unwrap();
     run_create_admin(dir.path(), ADMIN).await.unwrap();
-    std::fs::write(
-        dir.path().join(DEFINITIONS_FILE_NAME),
-        r#"{"alarms":{
-            "alarm-1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"onDelayMs":0,"ackMode":"manual"},
-            "alarm-3":{"source":{"kind":"bit","tag":"T3","activeWhen":true},"onDelayMs":0,"ackMode":"autoOnReturn"}
-        }}"#,
+    let bit = |id: &str, tag: &str, ack_mode: &str| {
+        json!({
+            "id": id, "name": id, "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": tag, "activeWhen": true },
+            "onDelayMs": 0, "ackMode": ack_mode,
+        })
+    };
+    definitions::seed(
+        dir.path(),
+        "hub-a",
+        "project-a",
+        1,
+        &json!([
+            bit("alarm-1", "T1", "manual"),
+            bit("alarm-3", "T3", "autoOnReturn")
+        ]),
     )
+    .await
     .unwrap();
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();

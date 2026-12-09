@@ -118,20 +118,27 @@ async fn a_non_loopback_listen_is_refused_before_touching_the_data_dir() {
     assert!(!data_dir.exists(), "断るときはデータのフォルダを作らない");
 }
 
-// ---- P3a: 判定の task（仮の定義のファイル・入力の口・status・再起動の後の復元） ----
+// ---- P3a: 判定の task（適用済みの定義・入力の口・status・再起動の後の復元） ----
 
 use banto_alarm::{AckOutcome, Quality, TagValue};
 use banto_alarm_server_core::api::EngineState;
-use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
 
-fn write_definitions(dir: &std::path::Path, on_delay_ms: u64) {
-    std::fs::write(
-        dir.join(DEFINITIONS_FILE_NAME),
-        format!(
-            r#"{{"alarms":{{"alarm-1":{{"source":{{"kind":"bit","tag":"T1","activeWhen":true}},"onDelayMs":{on_delay_ms},"ackMode":"manual"}}}}}}"#
-        ),
+/// `alarm-1`（T1）を hub-a に適用済みにする（DB に直接）。
+async fn write_definitions(dir: &std::path::Path, on_delay_ms: u64) {
+    definitions::seed(
+        dir,
+        "hub-a",
+        "project-a",
+        1,
+        &serde_json::json!([{
+            "id": "alarm-1", "name": "alarm-1", "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": "T1", "activeWhen": true },
+            "onDelayMs": on_delay_ms, "ackMode": "manual",
+        }]),
     )
+    .await
     .unwrap();
 }
 
@@ -152,17 +159,29 @@ fn status_engine(server: &banto_alarm_server_core::RunningServer) -> serde_json:
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn definitions_without_a_hub_id_are_refused() {
+async fn applied_definitions_are_not_used_without_the_same_hub_id() {
+    // 定義は hub_id に結ぶ: hub_id が無い・違う設定では判定しない（未適用）。
     let dir = tempfile::tempdir().unwrap();
-    write_definitions(dir.path(), 0);
-    let err = start(config(dir.path())).await.unwrap_err();
-    assert!(matches!(err, StartError::DefinitionsWithoutHubId), "{err}");
+    write_definitions(dir.path(), 0).await;
+    let server = start(config(dir.path())).await.unwrap();
+    assert!(
+        server.input().is_none(),
+        "hub_id が無ければ判定の task は無い"
+    );
+    assert_eq!(server.engine_status().state, EngineState::NotApplied);
+    server.shutdown().await.unwrap();
+
+    let mut other = config(dir.path());
+    other.hub_id = Some("hub-b".into());
+    let server = start(other).await.unwrap();
+    assert_eq!(server.engine_status().state, EngineState::NotApplied);
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    write_definitions(dir.path(), 0);
+    write_definitions(dir.path(), 0).await;
     let mut cfg = config(dir.path());
     cfg.hub_id = Some("hub-a".into());
 
@@ -240,7 +259,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_task_fires_the_on_delay_timer_by_itself() {
     let dir = tempfile::tempdir().unwrap();
-    write_definitions(dir.path(), 100);
+    write_definitions(dir.path(), 100).await;
     let mut cfg = config(dir.path());
     cfg.hub_id = Some("hub-a".into());
     let server = start(cfg).await.unwrap();

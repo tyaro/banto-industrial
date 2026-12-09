@@ -11,6 +11,23 @@
 //!
 //! 定義が参照するタグ（`external_name`）だけ。`binding_key` も同じ名前にする。
 //!
+//! ## 定義の適用（P5a、設計 §6「P5a で決めたこと」）
+//!
+//! 判定の task は適用を確定するたびに、判定する定義を watch（[`crate::runtime::SpecsWatch`]）
+//! に出す。
+//!
+//! - **参照するタグの集まりが変わったら購読を作り直す**（[`spawn_supervisor`]）。
+//!   `banto-tagclient` には購読するタグを差し替える口が無いので、前の橋と購読を閉じてから、
+//!   新しいタグで購読を始め、新しい橋を動かす。新しい橋は最初から始める（`hub_id` を照合し
+//!   直し、照合できたら Live と今の値を全部入れる）ので、`hub_id` の照合・照合し直し
+//!   （`reconciling`）の規則は新しいタグにもそのまま効く。本物の購読では作り直しの間は
+//!   未接続（Engine 単位の評価不能の始まりと終わりのイベントが 1 組増える）。
+//!   参照するタグが無くなったら購読しない。
+//! - **タグが同じなら作り直さず、橋が今の値を全部入れ直す**。定義の変更で初期値待ちから
+//!   始め直した condition（発報極性・遅延・ACK の種類を変えた・足した）は、値が変わらない
+//!   かぎり tagclient が値を配らないので、入れ直さないと判定が始まらないため。値の変え方
+//!   （0/1 の整数を bool にするか）も新しい定義で決め直す。
+//!
 //! ## 値の変え方（§3.2）
 //!
 //! - catalog で解決できない名前 → `resolved: false`（condition 単位の未解決）。
@@ -65,7 +82,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::HubLinkStatus;
 use crate::config::HubConfig;
-use crate::runtime::{AlarmInput, HubConnection, HubValue, InputSender};
+use crate::runtime::{AlarmInput, HubConnection, HubValue, InputSender, SpecsWatch};
 
 /// REST の 1 回の上限（catalog・スナップショット・status）。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -185,6 +202,16 @@ impl HubLink {
             probe,
             tagclient: None,
         }
+    }
+
+    /// 差し替えた購読（[`HubLink::new`]）なら同じ watch と照合の口を持つ写しを作る
+    /// （購読の作り直しの試験。`banto-tagclient` の購読は写せないので `None`）。
+    pub fn try_clone(&self) -> Option<Self> {
+        self.tagclient.is_none().then(|| Self {
+            feed: self.feed.clone(),
+            probe: self.probe.clone(),
+            tagclient: None,
+        })
     }
 
     /// `banto-tagclient` で `tags` を購読する（tokio の上で呼ぶ）。
@@ -377,6 +404,101 @@ pub fn to_hub_value(reading: &TagReading, bit_only: &BTreeSet<String>) -> HubVal
     }
 }
 
+/// 購読を作る口: 参照するタグの集まりから [`HubLink`] を作る（モジュール doc「定義の適用」）。
+pub type HubLinkFactory =
+    Arc<dyn Fn(&BTreeSet<String>) -> Result<HubLink, HubLinkError> + Send + Sync>;
+
+/// 設定の `[hub]` の Hub を `banto-tagclient` で購読する口。
+pub fn tagclient_factory(config: HubConfig) -> HubLinkFactory {
+    Arc::new(move |tags| HubLink::tagclient(&config, tags))
+}
+
+/// 差し替えた購読（[`HubLink::new`]）を作り直しのたびに写す口（試験）。
+pub fn clone_factory(link: HubLink) -> HubLinkFactory {
+    Arc::new(move |_tags| {
+        link.try_clone()
+            .ok_or_else(|| HubLinkError("tagclient の購読は写せません".into()))
+    })
+}
+
+/// 動いている購読の見張り（[`spawn_supervisor`]）。
+pub struct RunningSupervisor {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for RunningSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningSupervisor").finish_non_exhaustive()
+    }
+}
+
+impl RunningSupervisor {
+    /// 止めて、動いている橋と購読を閉じる。
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+/// 判定する定義の watch を見て、参照するタグの集まりが変わったら購読と橋を作り直す
+/// （モジュール doc「定義の適用」）。`first` は起動のときに作った今のタグの購読（タグが
+/// 無ければ `None`）。
+pub fn spawn_supervisor(
+    factory: HubLinkFactory,
+    first: Option<HubLink>,
+    expected_hub_id: String,
+    mut specs: SpecsWatch,
+    input: InputSender,
+    status: Arc<watch::Sender<Option<HubLinkStatus>>>,
+) -> RunningSupervisor {
+    let (stop, mut stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let mut tags = referenced_tags(&specs.borrow_and_update());
+        // 橋に渡す受け手（橋は始めに今の定義を読む）。
+        let bridge_specs = specs.clone();
+        let start = |link: HubLink| {
+            spawn_bridge(
+                link,
+                expected_hub_id.clone(),
+                bridge_specs.clone(),
+                input.clone(),
+                status.clone(),
+            )
+        };
+        let mut bridge = first.map(&start);
+        loop {
+            tokio::select! {
+                _ = &mut stopped => break,
+                changed = specs.changed() => {
+                    if changed.is_err() {
+                        break; // 判定の task が止まった
+                    }
+                    let next = referenced_tags(&specs.borrow_and_update());
+                    if next == tags {
+                        continue; // 橋が今の値を入れ直す
+                    }
+                    tags = next;
+                    if let Some(old) = bridge.take() {
+                        old.shutdown().await;
+                    }
+                    status.send_replace(None);
+                    if !tags.is_empty() {
+                        match factory(&tags) {
+                            Ok(link) => bridge = Some(start(link)),
+                            Err(err) => eprintln!("banto-alarm-server: {err}"),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bridge) = bridge {
+            bridge.shutdown().await;
+        }
+    });
+    RunningSupervisor { stop, task }
+}
+
 /// 動いている橋。[`RunningBridge::shutdown`] で止めて購読を閉じる。
 pub struct RunningBridge {
     stop: oneshot::Sender<()>,
@@ -399,15 +521,18 @@ impl RunningBridge {
 }
 
 /// 橋を動かす（モジュール doc）。`status` に購読の様子を出す。
+/// `specs` は判定の task の定義の watch（モジュール doc「定義の適用」。変わったら今の値を
+/// 全部入れ直す）。
 pub fn spawn_bridge(
     link: HubLink,
     expected_hub_id: String,
-    bit_only: BTreeSet<String>,
+    mut specs: SpecsWatch,
     input: InputSender,
-    status: watch::Sender<Option<HubLinkStatus>>,
+    status: Arc<watch::Sender<Option<HubLinkStatus>>>,
 ) -> RunningBridge {
     let (stop, mut stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
+        let bit_only = bit_only_tags(&specs.borrow_and_update());
         let mut bridge = Bridge {
             expected: expected_hub_id,
             bit_only,
@@ -432,6 +557,14 @@ pub fn spawn_bridge(
                     if changed.is_err() {
                         break;
                     }
+                }
+                changed = specs.changed() => {
+                    if changed.is_err() {
+                        break; // 判定の task が止まった
+                    }
+                    // 定義が変わった: 値の変え方を決め直し、今の値を全部入れ直す。
+                    bridge.bit_only = bit_only_tags(&specs.borrow_and_update());
+                    bridge.sent_values.clear();
                 }
                 () = async {
                     match retry {

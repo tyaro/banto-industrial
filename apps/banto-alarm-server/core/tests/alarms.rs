@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use banto_alarm::{AckMode, ConditionSpec, Input, Now, Quality, Source, TagValue};
 use banto_alarm_server_core::alarms::{self, Step, Update};
-use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
 use banto_alarm_server_core::runtime::{AlarmInput, AlarmRuntime, HubConnection, HubValue};
 use banto_alarm_server_core::{start, store, Config, RunningServer};
@@ -41,11 +41,19 @@ fn config(dir: &Path) -> Config {
     config
 }
 
-fn write_definitions(dir: &Path) {
-    std::fs::write(
-        dir.join(DEFINITIONS_FILE_NAME),
-        r#"{"alarms":{"alarm-1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"onDelayMs":0,"ackMode":"manual","message":"炉 1 異常","priority":2}}}"#,
+async fn write_definitions(dir: &Path) {
+    definitions::seed(
+        dir,
+        "hub-a",
+        "project-a",
+        7,
+        &json!([{
+            "id": "alarm-1", "name": "炉 1", "enabled": true, "severity": "medium",
+            "source": { "kind": "bit", "tag": "T1", "activeWhen": true },
+            "onDelayMs": 0, "ackMode": "manual", "message": "炉 1 異常",
+        }]),
     )
+    .await
     .unwrap();
 }
 
@@ -234,7 +242,7 @@ async fn rest_snapshot(addr: SocketAddr, key: &str) -> Value {
 
 async fn admin_server(dir: &Path) -> (RunningServer, String) {
     run_create_admin(dir, ADMIN).await.unwrap();
-    write_definitions(dir);
+    write_definitions(dir).await;
     let server = start(config(dir)).await.unwrap();
     let admin = login(server.local_addr(), "owner", "owner-password-1").await;
     (server, admin)
@@ -277,12 +285,14 @@ async fn the_snapshot_and_the_stream_need_alarm_read() {
     assert_eq!(snapshot["hub_id"], "hub-a");
     assert_eq!(snapshot["engine"]["state"], "unavailable", "{snapshot}");
     assert_eq!(snapshot["engine"]["reason"], "disconnected", "{snapshot}");
-    assert_eq!(snapshot["applied"]["kind"], "provisional_file");
+    assert_eq!(snapshot["applied"]["project_id"], "project-a", "{snapshot}");
+    assert_eq!(snapshot["applied"]["revision"], 7, "{snapshot}");
     assert_eq!(snapshot["applied"]["alarms"], 1);
     let condition = &snapshot["conditions"][0];
     assert_eq!(condition["id"], "alarm-1", "{snapshot}");
+    assert_eq!(condition["name"], "炉 1");
     assert_eq!(condition["message"], "炉 1 異常");
-    assert_eq!(condition["priority"], 2);
+    assert_eq!(condition["severity"], "medium");
     assert_eq!(condition["unavailable"], "initial_value");
     let mut client = connect(addr, &[("Authorization", format!("Bearer {key}"))])
         .await

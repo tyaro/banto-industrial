@@ -116,7 +116,104 @@ pub async fn write_transition(
     if states.is_empty() && events.is_empty() {
         return Ok(None);
     }
-    let mut rows = Vec::with_capacity(events.len());
+    let mut rows = event_rows(events, while_unavailable)?;
+    let states_json = states_json(states)?;
+    // 読んでから書く文は無いが、Hub の sink と同じく書き込みのロックを最初に取る。
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    write_states_and_events(&mut tx, hub_id, &states_json, &mut rows, updated_at_ms).await?;
+    tx.commit().await?;
+    Ok(Some(rows))
+}
+
+/// 適用済みの写しの 1 行（[`write_apply`] が書く。設計 §6「P5a で決めたこと」）。
+#[derive(Debug, Clone)]
+pub struct AppliedWrite<'a> {
+    pub project_id: &'a str,
+    pub revision: u64,
+    pub hash: &'a str,
+    /// 正規化した定義の列（JSON）。
+    pub body: &'a str,
+    pub applied_at_ms: i64,
+    /// 適用した人（利用者名・`users.id`・`users.account_uid`）。
+    pub actor: &'a str,
+    pub actor_account_id: i64,
+    pub actor_account_uid: &'a str,
+}
+
+/// 定義の適用を 1 つのトランザクションで書く（P5a）: 適用済みの写し（`applied_definitions`
+/// の upsert）・変わった condition の最後の状態・定義の変更で終えた回のイベント（`events`）・
+/// 適用のイベント（`definitionsApplied`。`detail` は `applied_detail`）。どれか 1 文でも
+/// 失敗したら全部を戻す（呼び手は Engine を差し替えない）。書いたイベントを書いた順に返す
+/// （適用のイベントは最後）。
+pub async fn write_apply(
+    pool: &SqlitePool,
+    hub_id: &str,
+    applied: &AppliedWrite<'_>,
+    states: &[(String, Option<LastState>)],
+    events: &[Event],
+    applied_detail: serde_json::Value,
+    while_unavailable: &BTreeSet<String>,
+) -> Result<Vec<StoredEvent>, StoreError> {
+    let mut rows = event_rows(events, while_unavailable)?;
+    rows.push(StoredEvent {
+        seq: 0,
+        event_id: crate::ids::uuid_v7(applied.applied_at_ms).map_err(StoreError::Random)?,
+        wall_time_ms: applied.applied_at_ms,
+        observed_time_ms: None,
+        kind: DEFINITIONS_APPLIED.to_owned(),
+        alarm_id: None,
+        occurrence: None,
+        recurrence: None,
+        value: None,
+        quality: None,
+        actor: Some(applied.actor.to_owned()),
+        actor_account_id: Some(applied.actor_account_id),
+        actor_account_uid: Some(applied.actor_account_uid.to_owned()),
+        detail: applied_detail,
+    });
+    let states_json = states_json(states)?;
+    let revision = i64::try_from(applied.revision)
+        .map_err(|_| StoreError::Sql(sqlx::Error::Protocol("revision が大きすぎます".into())))?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO applied_definitions (hub_id, project_id, revision, definition_hash, body, \
+         applied_by, applied_by_account_id, applied_by_account_uid, applied_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (hub_id) DO UPDATE SET project_id = excluded.project_id, \
+         revision = excluded.revision, definition_hash = excluded.definition_hash, \
+         body = excluded.body, applied_by = excluded.applied_by, \
+         applied_by_account_id = excluded.applied_by_account_id, \
+         applied_by_account_uid = excluded.applied_by_account_uid, \
+         applied_at_ms = excluded.applied_at_ms",
+    )
+    .bind(hub_id)
+    .bind(applied.project_id)
+    .bind(revision)
+    .bind(applied.hash)
+    .bind(applied.body)
+    .bind(applied.actor)
+    .bind(applied.actor_account_id)
+    .bind(applied.actor_account_uid)
+    .bind(applied.applied_at_ms)
+    .execute(&mut *tx)
+    .await?;
+    write_states_and_events(
+        &mut tx,
+        hub_id,
+        &states_json,
+        &mut rows,
+        applied.applied_at_ms,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
+fn event_rows(
+    events: &[Event],
+    while_unavailable: &BTreeSet<String>,
+) -> Result<Vec<StoredEvent>, StoreError> {
+    let mut rows = Vec::with_capacity(events.len() + 1);
     for event in events {
         let id = crate::ids::uuid_v7(event.at_wall_ms).map_err(StoreError::Random)?;
         let marked = event
@@ -125,19 +222,30 @@ pub async fn write_transition(
             .is_some_and(|condition| while_unavailable.contains(condition));
         rows.push(StoredEvent::new(id, event, marked)?);
     }
-    let values = rows
-        .iter()
-        .map(|row| row.value.as_ref().map(serde_json::Value::to_string))
-        .collect::<Vec<_>>();
-    let mut states_json = Vec::with_capacity(states.len());
-    for (alarm_id, state) in states {
-        let json = state.as_ref().map(serde_json::to_string).transpose()?;
-        states_json.push((alarm_id, json));
-    }
+    Ok(rows)
+}
 
-    // 読んでから書く文は無いが、Hub の sink と同じく書き込みのロックを最初に取る。
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    for (alarm_id, json) in &states_json {
+fn states_json(
+    states: &[(String, Option<LastState>)],
+) -> Result<Vec<(&String, Option<String>)>, StoreError> {
+    let mut json = Vec::with_capacity(states.len());
+    for (alarm_id, state) in states {
+        json.push((
+            alarm_id,
+            state.as_ref().map(serde_json::to_string).transpose()?,
+        ));
+    }
+    Ok(json)
+}
+
+async fn write_states_and_events(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    hub_id: &str,
+    states_json: &[(&String, Option<String>)],
+    rows: &mut [StoredEvent],
+    updated_at_ms: i64,
+) -> Result<(), StoreError> {
+    for (alarm_id, json) in states_json {
         match json {
             Some(json) => {
                 sqlx::query(
@@ -150,19 +258,20 @@ pub async fn write_transition(
                 .bind(alarm_id.as_str())
                 .bind(json)
                 .bind(updated_at_ms)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
             None => {
                 sqlx::query("DELETE FROM condition_states WHERE hub_id = ? AND alarm_id = ?")
                     .bind(hub_id)
                     .bind(alarm_id.as_str())
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
             }
         }
     }
-    for (row, value) in rows.iter_mut().zip(&values) {
+    for row in rows.iter_mut() {
+        let value = row.value.as_ref().map(serde_json::Value::to_string);
         let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
@@ -184,12 +293,11 @@ pub async fn write_transition(
         .bind(row.actor_account_id)
         .bind(&row.actor_account_uid)
         .bind(row.detail.to_string())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         row.seq = inserted.last_insert_rowid();
     }
-    tx.commit().await?;
-    Ok(Some(rows))
+    Ok(())
 }
 
 /// `events` に書いた 1 行（P4b の配信の `events` の 1 つ。設計 §6「P4b で決めたこと」）。
@@ -335,9 +443,15 @@ pub async fn begin_session(pool: &SqlitePool) -> Result<SessionInfo, StoreError>
     Ok(SessionInfo { id, generation })
 }
 
-/// イベントの種類の名前（`events.kind`。`banto_alarm::EventKind` の serde の名前）。
-/// 履歴の口の種類の絞り込みはこの名前だけを受ける（P4c-2）。種類を足したら（P5 の定義の
-/// 適用など）ここにも足す（`EventKind` の全種類と一致することは試験
+/// 定義の適用のイベントの種類（P5a。警報サーバーが書く。`banto_alarm::EventKind` には無い）。
+pub const DEFINITIONS_APPLIED: &str = "definitionsApplied";
+
+/// 警報サーバー自身が書くイベントの種類（`banto_alarm::EventKind` に無いもの）。
+pub const HOST_EVENT_KINDS: &[&str] = &[DEFINITIONS_APPLIED];
+
+/// イベントの種類の名前（`events.kind`。`banto_alarm::EventKind` の serde の名前と
+/// [`HOST_EVENT_KINDS`]）。履歴の口の種類の絞り込みはこの名前だけを受ける（P4c-2）。種類を
+/// 足したらここにも足す（`EventKind` の全種類と警報サーバーの種類の和と一致することは試験
 /// `event_kinds_match_every_engine_event_kind` が確かめる）。
 pub const EVENT_KINDS: &[&str] = &[
     "occurred",
@@ -350,6 +464,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "engineUnavailableStarted",
     "engineUnavailableEnded",
     "ended",
+    DEFINITIONS_APPLIED,
 ];
 
 /// 履歴・追いつきの口が返すイベント 1 件（`events` の 1 行の全部。P4c-2）。
@@ -730,6 +845,7 @@ mod tests {
                 StoredEvent::new("e".into(), &event, false).unwrap().kind
             })
             .collect();
+        written.extend(HOST_EVENT_KINDS.iter().map(|k| (*k).to_owned()));
         written.sort();
         let mut allowed: Vec<String> = EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect();
         allowed.sort();

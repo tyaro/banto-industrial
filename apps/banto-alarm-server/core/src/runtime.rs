@@ -87,16 +87,43 @@
 //!
 //! ## 復元
 //!
-//! [`AlarmRuntime::start`] が定義を Engine に与え、`condition_states` の行のうち定義に
-//! ある警報の id を `Input::Restore` で戻す。定義に無い行は触らない（定義の削除で
-//! condition を終える規則は P5）。
+//! [`AlarmRuntime::start_applied`] が適用済みの写し（`applied_definitions`）の定義を Engine に
+//! 与え、`condition_states` の行のうち定義にある警報の id を `Input::Restore` で戻す。定義に
+//! 無い行は起動では触らない（次の適用で消す）。
+//!
+//! ## 定義の適用（P5a、設計 §6「P5a で決めたこと」）
+//!
+//! [`AlarmRuntime::apply_definitions`]（入力の口の [`InputSender::apply_definitions`]）が
+//! 判定の task の中で、ほかの入力と同じ順に当てる。
+//!
+//! 1. 版の確かめ: 別の Project が適用済みなら断る（`other_project`）。版の前提
+//!    （[`Precondition`]）が今の版と合わなければ断る（`precondition_failed`）。同じ
+//!    revision・同じ hash なら何もしない（`unchanged`）。同じ revision で hash が違えば断る。
+//! 2. 保存に失敗して持っている通信の状態の境目があれば先に当てる（当てられなければ断る）。
+//! 3. Engine の写しの上で、評価に関わる内容（`ConditionSpec::evaluation_key`: タグ・発報極性・
+//!    遅延・ACK の種類）が変わった・無効にした（`enabled: false`）condition を
+//!    `EndReason::DefinitionChanged`、定義の列から消えた condition を
+//!    `EndReason::DefinitionDeleted` で終え（`Input::EndCondition`）、続けて
+//!    `Engine::replace_definitions` で新しい定義に置き換える。終える condition に回
+//!    （occurrence。発報中か未確認）があれば `ended` のイベントを書き、回の無い（正常の）
+//!    condition の `ended` は書かない。文言・名前・優先度だけの変更は回を終えない（U9=a。
+//!    表示だけ変わる）。1 つの適用は Engine の変更の連番をちょうど 1 進める（配信の `change`
+//!    1 つ）。
+//! 4. 適用済みの写し・最後の状態（終えた condition は消し、足した・始め直した condition は
+//!    初期の状態）・`ended` のイベント・適用のイベント（`definitionsApplied`）を 1 つの
+//!    トランザクションで書く（[`store::write_apply`]）。**書けたときだけ** Engine を写しに
+//!    差し替え、表示の情報・適用中の版・判定する定義の watch（[`SpecsWatch`]）を変える。
+//!    書けなければ何も変えない（P3a の規則と同じ）。
+//! 5. 足した・始め直した condition のタグは照合し直しの対象に入れる（Engine 単位の評価不能
+//!    でなければ）。Hub の購読は watch を見て、タグが変われば作り直し、同じなら今の値を
+//!    全部入れ直す（[`crate::hub`] のモジュール doc「定義の適用」）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use banto_alarm::{
-    AckOutcome, ConditionSpec, DefineError, Engine, EngineUnavailable, Input, LastState, Now,
-    Quality, Sample, Session, StepError, TagValue,
+    AckOutcome, ConditionSpec, DefineError, EndReason, Engine, EngineUnavailable, EventKind, Input,
+    LastState, Now, Quality, Sample, Session, StepError, TagValue,
 };
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -106,8 +133,11 @@ use tokio::task::JoinHandle;
 
 use crate::alarms::{AppliedDefinitions, Change, Snapshot, StatusUpdate, Update};
 use crate::api::{EngineState, EngineStatus, UnavailableConditions};
-use crate::definitions::DisplayInfo;
-use crate::store::{self, SessionInfo, StoreError, StoredEvent};
+use crate::definitions::{self, AppliedRecord, AppliedVersion, Definition, DisplayInfo};
+use crate::store::{self, AppliedWrite, SessionInfo, StoreError, StoredEvent};
+
+/// 判定している定義の watch（定義の適用を確定するたびに変わる。Hub の購読が見る）。
+pub type SpecsWatch = watch::Receiver<Arc<BTreeMap<String, ConditionSpec>>>;
 
 /// Hub から届いた 1 つのタグの値（§3.2 の `v`・`q`・`t` と catalog の解決）。
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +245,89 @@ pub enum ProcessError {
     /// 別の Hub を検出している間の ACK（設計 §6「P4c-1 で決めたこと」）。何も当てない。
     #[error("別の Hub を検出している間は ACK を受けません")]
     HubMismatch,
+    /// 定義が未適用（判定している condition が無い）の間の ACK。何も当てない。
+    #[error("定義が未適用です")]
+    NotApplied,
+}
+
+/// 版の前提（`PUT /api/v1/definitions/{hubId}` の `If-Match`・`If-None-Match: *`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Precondition {
+    /// `If-None-Match: *`: まだ何も適用していないときだけ。
+    NoneApplied,
+    /// `If-Match: <ETag>`: 今の版の `ETag` がこれのときだけ。
+    Matches(String),
+}
+
+/// 適用した人（ログインのセッションのアカウント。[`crate::auth::DefineOperator`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applier {
+    pub username: String,
+    pub account_id: i64,
+    pub account_uid: String,
+}
+
+/// 定義の適用の 1 回（検査と hash の照合は済んだもの）。
+#[derive(Debug, Clone)]
+pub struct ApplyCommand {
+    pub project_id: String,
+    pub revision: u64,
+    pub hash: String,
+    /// 正規化した定義の列（適用済みの写しに書く）。
+    pub body: String,
+    pub definitions: Vec<Definition>,
+    pub precondition: Precondition,
+    pub applier: Applier,
+}
+
+/// 適用の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// 適用後の版（`unchanged` なら今の版）。
+    pub version: AppliedVersion,
+    /// 同じ版で何もしなかった。
+    pub unchanged: bool,
+    /// 足した警報（判定を始めた）。
+    pub added: Vec<String>,
+    /// 評価に関わる内容が変わった警報（前の回を終えて始め直した）。
+    pub changed: Vec<String>,
+    /// 判定をやめた警報（定義の列から消えた・`enabled: false` にした）。
+    pub removed: Vec<String>,
+    /// 表示の情報（名前・文言・優先度）だけが変わった警報（回は続く）。
+    pub display_changed: Vec<String>,
+    /// 定義の変更・削除で回（発報中か未確認）を終えた警報（`ended` のイベントを書いた）。
+    pub ended: Vec<String>,
+}
+
+impl ApplyOutcome {
+    fn unchanged(version: AppliedVersion) -> Self {
+        Self {
+            version,
+            unchanged: true,
+            added: Vec::new(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+            display_changed: Vec::new(),
+            ended: Vec::new(),
+        }
+    }
+}
+
+/// 適用の失敗。どれでも Engine・適用中の版は前のまま。
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    #[error("別の Project（{current_project_id}）が適用されています")]
+    OtherProject { current_project_id: String },
+    #[error("版の前提が今の版と合いません")]
+    PreconditionFailed { current_etag: Option<String> },
+    #[error("同じ revision で別の定義が適用されています")]
+    RevisionReused,
+    #[error(transparent)]
+    Process(#[from] ProcessError),
+    #[error("定義を Engine に与えられません: {0}")]
+    Define(#[from] DefineError),
+    #[error("判定の task が止まっています")]
+    Closed,
 }
 
 /// 単調時計の起点と壁時計。
@@ -274,10 +387,12 @@ pub struct AlarmRuntime {
     /// 照合し直しの対象: 定義が参照するタグのうち、起動の後・Engine 単位の評価不能が
     /// 明けた後の最初の値をまだ判定して保存し終えていないもの（モジュール doc「照合し直し」）。
     reconcile: BTreeSet<String>,
-    /// 表示の情報（文言・優先度）。判定には使わない。
+    /// 表示の情報（名前・文言・優先度）。判定には使わない。
     display: BTreeMap<String, DisplayInfo>,
-    /// 適用中の定義の識別（P5 の前は仮の定義のファイル）。
-    applied: Option<AppliedDefinitions>,
+    /// 適用中の版（未適用・試験の [`AlarmRuntime::start`] なら `None`）。
+    applied: Option<AppliedVersion>,
+    /// 判定している定義（Hub の購読が見る。モジュール doc「定義の適用」）。
+    specs: watch::Sender<Arc<BTreeMap<String, ConditionSpec>>>,
     /// 確定した状態だけから作った snapshot（モジュール doc「snapshot と変化の配信」）。
     view: watch::Sender<Arc<Snapshot>>,
     /// 確定した変化・status の変化の配信。
@@ -306,7 +421,8 @@ impl std::fmt::Debug for AlarmRuntime {
 }
 
 impl AlarmRuntime {
-    /// 定義を Engine に与え、`condition_states` から最後の状態を戻す（モジュール doc「復元」）。
+    /// 定義を Engine に与え、`condition_states` から最後の状態を戻す（試験と、版の無い定義。
+    /// 表示の情報と適用中の版は無い）。
     pub async fn start(
         pool: SqlitePool,
         hub_id: impl Into<String>,
@@ -314,7 +430,48 @@ impl AlarmRuntime {
         specs: &BTreeMap<String, ConditionSpec>,
         now: Now,
     ) -> Result<Self, RuntimeError> {
-        let hub_id = hub_id.into();
+        Self::start_inner(
+            pool,
+            hub_id.into(),
+            session,
+            specs,
+            BTreeMap::new(),
+            None,
+            now,
+        )
+        .await
+    }
+
+    /// 適用済みの写し（無ければ未適用）から始める（モジュール doc「復元」）。
+    pub async fn start_applied(
+        pool: SqlitePool,
+        hub_id: impl Into<String>,
+        session: &SessionInfo,
+        applied: Option<&AppliedRecord>,
+        now: Now,
+    ) -> Result<Self, RuntimeError> {
+        let (specs, display) = applied.map(AppliedRecord::evaluated).unwrap_or_default();
+        Self::start_inner(
+            pool,
+            hub_id.into(),
+            session,
+            &specs,
+            display,
+            applied.map(|record| record.version.clone()),
+            now,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        pool: SqlitePool,
+        hub_id: String,
+        session: &SessionInfo,
+        specs: &BTreeMap<String, ConditionSpec>,
+        display: BTreeMap<String, DisplayInfo>,
+        applied: Option<AppliedVersion>,
+        now: Now,
+    ) -> Result<Self, RuntimeError> {
         let mut engine = Engine::new(Session {
             id: session.id.clone(),
             generation: u64::try_from(session.generation).unwrap_or(0),
@@ -347,8 +504,9 @@ impl AlarmRuntime {
             while_unavailable: BTreeSet::new(),
             dropped_since_failure: false,
             reconcile: BTreeSet::new(),
-            display: BTreeMap::new(),
-            applied: Some(AppliedDefinitions::provisional(specs.len())),
+            display,
+            applied,
+            specs: watch::channel(Arc::new(specs.clone())).0,
             view,
             updates,
         };
@@ -365,10 +523,14 @@ impl AlarmRuntime {
         Ok(runtime)
     }
 
-    /// 表示の情報（文言・優先度）を与えて snapshot を作り直す（判定は変わらない）。
-    pub fn set_display(&mut self, display: BTreeMap<String, DisplayInfo>) {
-        self.display = display;
-        self.publish_view();
+    /// 判定している定義の watch（Hub の購読が見る。モジュール doc「定義の適用」）。
+    pub fn subscribe_specs(&self) -> SpecsWatch {
+        self.specs.subscribe()
+    }
+
+    /// 適用中の版。
+    pub fn applied(&self) -> Option<&AppliedVersion> {
+        self.applied.as_ref()
     }
 
     /// 確定した状態の snapshot を受ける口（`GET /api/v1/alarms/snapshot`）。
@@ -471,6 +633,10 @@ impl AlarmRuntime {
                 // 切断・受信の途絶の間は受ける。既に発報した同じ回の確認のため）。
                 if self.engine.unavailable() == Some(EngineUnavailable::HubMismatch) {
                     return Err(ProcessError::HubMismatch);
+                }
+                // 定義が未適用なら Engine 停止中として断る（ACK の口の `engine_stopped`）。
+                if self.engine.conditions().is_empty() {
+                    return Err(ProcessError::NotApplied);
                 }
                 self.process_with(now, &input.to_engine_input(), Disposition::Keep)
                     .await
@@ -604,7 +770,10 @@ impl AlarmRuntime {
                 }
                 Err(ProcessError::Store(err))
             }
-            Err(err @ (ProcessError::Step(_) | ProcessError::HubMismatch)) => Err(err),
+            Err(
+                err
+                @ (ProcessError::Step(_) | ProcessError::HubMismatch | ProcessError::NotApplied),
+            ) => Err(err),
         };
         self.publish_status();
         match committed_change {
@@ -691,7 +860,7 @@ impl AlarmRuntime {
             version,
             &self.hub_id,
             self.status.borrow().clone(),
-            self.applied.clone(),
+            self.applied_view(),
             &self.display,
         );
         self.view.send_replace(Arc::new(snapshot));
@@ -701,6 +870,15 @@ impl AlarmRuntime {
     /// 確定した変化: snapshot を作り直してから配信する（モジュール doc「snapshot と変化の
     /// 配信」）。受け手がいなくても、遅れていても待たない。
     fn publish_change(&self, conditions: Vec<String>, events: Vec<StoredEvent>) {
+        self.publish_change_with(conditions, events, None);
+    }
+
+    fn publish_change_with(
+        &self,
+        conditions: Vec<String>,
+        events: Vec<StoredEvent>,
+        applied: Option<AppliedDefinitions>,
+    ) {
         let version = self.publish_view();
         let change = Change::build(
             &self.engine,
@@ -709,8 +887,264 @@ impl AlarmRuntime {
             &self.display,
             conditions,
             events,
+            applied,
         );
         let _ = self.updates.send(Update::Change(Arc::new(change)));
+    }
+
+    fn applied_view(&self) -> Option<AppliedDefinitions> {
+        self.applied
+            .as_ref()
+            .map(|version| AppliedDefinitions::of(version, self.engine.conditions().len()))
+    }
+
+    /// 定義を適用する（モジュール doc「定義の適用」）。
+    pub async fn apply_definitions(
+        &mut self,
+        now: Now,
+        command: ApplyCommand,
+    ) -> Result<ApplyOutcome, ApplyError> {
+        if let Some(current) = &self.applied {
+            if current.project_id != command.project_id {
+                return Err(ApplyError::OtherProject {
+                    current_project_id: current.project_id.clone(),
+                });
+            }
+        }
+        let current_etag = self.applied.as_ref().map(AppliedVersion::etag);
+        let holds = match &command.precondition {
+            Precondition::NoneApplied => current_etag.is_none(),
+            Precondition::Matches(tag) => current_etag.as_deref() == Some(tag.as_str()),
+        };
+        if !holds {
+            return Err(ApplyError::PreconditionFailed { current_etag });
+        }
+        if let Some(current) = &self.applied {
+            if current.revision == command.revision {
+                if current.hash == command.hash {
+                    return Ok(ApplyOutcome::unchanged(current.clone()));
+                }
+                return Err(ApplyError::RevisionReused);
+            }
+        }
+        // 持っている入力を先に当てる。通信の状態の境目が残る間は適用しない（境目を当てる前に
+        // 後の時刻で待ちを確定させないため。ACK と同じ）。
+        if self.has_pending() {
+            if let Err(err) = self.retry_pending(now).await {
+                if !self.pending_connections.is_empty() {
+                    return Err(err.into());
+                }
+            }
+        }
+        let status_before = self.status.borrow().clone();
+        let result = self.try_apply(now, command).await;
+        match &result {
+            Ok(_) => {
+                if !self.dropped_since_failure && !self.has_pending() {
+                    self.store_error = None;
+                }
+            }
+            Err(ApplyError::Process(ProcessError::Store(err))) => {
+                self.store_error = Some(err.to_string());
+            }
+            Err(_) => {}
+        }
+        self.publish_status();
+        match result {
+            Ok((outcome, conditions, events)) => {
+                let applied = self.applied_view();
+                self.publish_change_with(conditions, events, applied);
+                Ok(outcome)
+            }
+            Err(err) => {
+                if *self.status.borrow() != status_before {
+                    self.publish_status_update();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn try_apply(
+        &mut self,
+        now: Now,
+        command: ApplyCommand,
+    ) -> Result<(ApplyOutcome, Vec<String>, Vec<StoredEvent>), ApplyError> {
+        let by_id: BTreeMap<&str, &Definition> = command
+            .definitions
+            .iter()
+            .map(|definition| (definition.id.as_str(), definition))
+            .collect();
+        let (specs, display) = definitions::evaluated(&command.definitions);
+        let mut ending = Vec::new();
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        let mut display_changed = Vec::new();
+        for (id, condition) in self.engine.conditions() {
+            match by_id.get(id.as_str()) {
+                None => {
+                    removed.push(id.clone());
+                    ending.push((id.clone(), EndReason::DefinitionDeleted));
+                }
+                Some(definition) if !definition.enabled => {
+                    removed.push(id.clone());
+                    ending.push((id.clone(), EndReason::DefinitionChanged));
+                }
+                Some(definition)
+                    if definition.spec.evaluation_key() != condition.spec.evaluation_key() =>
+                {
+                    changed.push(id.clone());
+                    ending.push((id.clone(), EndReason::DefinitionChanged));
+                }
+                Some(definition) => {
+                    if self.display.get(id) != Some(&definition.display) {
+                        display_changed.push(id.clone());
+                    }
+                }
+            }
+        }
+        let added: Vec<String> = specs
+            .keys()
+            .filter(|id| self.engine.condition(id).is_none())
+            .cloned()
+            .collect();
+
+        // Engine の写しの上で終えて置き換える。1 つの適用は Engine の変更 1 つ（連番は
+        // `replace_definitions` の 1 つだけ進める）。
+        let mut next = self.engine.clone();
+        let base_seq = next.seq();
+        let mut events = Vec::new();
+        let mut ended = Vec::new();
+        let mut random_error = None;
+        {
+            let mut ids = || {
+                crate::ids::uuid_v7(now.wall_ms).unwrap_or_else(|err| {
+                    random_error = Some(err);
+                    String::new()
+                })
+            };
+            for (id, reason) in &ending {
+                let input = Input::EndCondition {
+                    condition: id.clone(),
+                    reason: *reason,
+                };
+                let mut transition = next
+                    .step(now, &input, &mut ids)
+                    .map_err(ProcessError::from)?;
+                transition.seq = base_seq;
+                for event in std::mem::take(&mut transition.events) {
+                    if matches!(event.kind, EventKind::Ended { .. }) {
+                        // 回の無い（正常の）condition の終わりは書かない。
+                        if event.occurrence.is_none() {
+                            continue;
+                        }
+                        ended.push(id.clone());
+                    }
+                    events.push(event);
+                }
+                next.commit(transition);
+            }
+        }
+        if let Some(err) = random_error {
+            return Err(ProcessError::from(StoreError::Random(err)).into());
+        }
+        next.replace_definitions(&specs)?;
+
+        // 最後の状態: 終えた condition・定義に無い古い行は消し、足した・始め直した condition は
+        // 初期の状態を書く。
+        let mut touched: BTreeSet<String> = self.engine.conditions().keys().cloned().collect();
+        touched.extend(next.conditions().keys().cloned());
+        let mut ids_with_rows = touched.clone();
+        ids_with_rows.extend(self.rows.keys().cloned());
+        let mut states = Vec::new();
+        for id in ids_with_rows {
+            let state = next.condition(&id).map(|c| c.state.to_last_state());
+            if state.as_ref() != self.rows.get(&id) {
+                states.push((id, state));
+            }
+        }
+        let version = AppliedVersion {
+            project_id: command.project_id.clone(),
+            revision: command.revision,
+            hash: command.hash.clone(),
+            applied_at_ms: now.wall_ms,
+            applied_by: Some(command.applier.username.clone()),
+        };
+        let detail = serde_json::json!({
+            "kind": store::DEFINITIONS_APPLIED,
+            "projectId": version.project_id,
+            "revision": version.revision,
+            "hash": version.hash,
+            "previous": self.applied.as_ref().map(|previous| serde_json::json!({
+                "projectId": previous.project_id,
+                "revision": previous.revision,
+                "hash": previous.hash,
+            })),
+            "added": added,
+            "changed": changed,
+            "removed": removed,
+            "displayChanged": display_changed,
+        });
+        let stored = store::write_apply(
+            &self.pool,
+            &self.hub_id,
+            &AppliedWrite {
+                project_id: &version.project_id,
+                revision: version.revision,
+                hash: &version.hash,
+                body: &command.body,
+                applied_at_ms: version.applied_at_ms,
+                actor: &command.applier.username,
+                actor_account_id: command.applier.account_id,
+                actor_account_uid: &command.applier.account_uid,
+            },
+            &states,
+            &events,
+            detail,
+            &self.while_unavailable,
+        )
+        .await
+        .map_err(ProcessError::from)?;
+
+        // 書けたので確定する。
+        self.engine = next;
+        for (id, state) in states {
+            match state {
+                Some(state) => {
+                    self.rows.insert(id, state);
+                }
+                None => {
+                    self.rows.remove(&id);
+                }
+            }
+        }
+        self.display = display;
+        self.applied = Some(version.clone());
+        let restarted: BTreeSet<&String> = ending.iter().map(|(id, _)| id).collect();
+        let engine = &self.engine;
+        self.while_unavailable
+            .retain(|id| engine.condition(id).is_some() && !restarted.contains(id));
+        let referenced = self.referenced_tags();
+        self.reconcile.retain(|tag| referenced.contains(tag));
+        if self.engine.unavailable().is_none() {
+            for id in added.iter().chain(&changed) {
+                if let Some(condition) = self.engine.condition(id) {
+                    self.reconcile
+                        .insert(condition.spec.source.tag().to_owned());
+                }
+            }
+        }
+        self.specs.send_replace(Arc::new(specs));
+        let outcome = ApplyOutcome {
+            version,
+            unchanged: false,
+            added,
+            changed,
+            removed,
+            display_changed,
+            ended,
+        };
+        Ok((outcome, touched.into_iter().collect(), stored))
     }
 
     /// 連番の進まない status の変化（保存の失敗・照合し直しの進み）。
@@ -766,9 +1200,15 @@ enum Disposition {
 }
 
 /// 口へ入れたものと、処理の終わりを知らせる先。
-struct Envelope {
-    input: AlarmInput,
-    reply: Option<oneshot::Sender<Result<Option<AckOutcome>, ProcessError>>>,
+enum Envelope {
+    Input {
+        input: AlarmInput,
+        reply: Option<oneshot::Sender<Result<Option<AckOutcome>, ProcessError>>>,
+    },
+    Apply {
+        command: Box<ApplyCommand>,
+        reply: oneshot::Sender<Result<ApplyOutcome, ApplyError>>,
+    },
 }
 
 /// 判定の task が止まっている。
@@ -788,9 +1228,17 @@ pub struct InputSender {
 
 impl std::fmt::Debug for Envelope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Envelope")
-            .field("input", &self.input)
-            .finish_non_exhaustive()
+        match self {
+            Envelope::Input { input, .. } => f
+                .debug_struct("Envelope::Input")
+                .field("input", input)
+                .finish_non_exhaustive(),
+            Envelope::Apply { command, .. } => f
+                .debug_struct("Envelope::Apply")
+                .field("project_id", &command.project_id)
+                .field("revision", &command.revision)
+                .finish_non_exhaustive(),
+        }
     }
 }
 
@@ -798,16 +1246,32 @@ impl InputSender {
     /// 渡すだけ（処理の終わりを待たない）。task が止まっていれば `Err`。
     pub async fn send(&self, input: AlarmInput) -> Result<(), RequestError> {
         self.tx
-            .send(Envelope { input, reply: None })
+            .send(Envelope::Input { input, reply: None })
             .await
             .map_err(|_| RequestError::Closed)
+    }
+
+    /// 定義を適用する（判定の task の中で、ほかの入力と同じ順に当てる）。
+    pub async fn apply_definitions(
+        &self,
+        command: ApplyCommand,
+    ) -> Result<ApplyOutcome, ApplyError> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Envelope::Apply {
+                command: Box::new(command),
+                reply,
+            })
+            .await
+            .map_err(|_| ApplyError::Closed)?;
+        answer.await.map_err(|_| ApplyError::Closed)?
     }
 
     /// 処理し終えるまで待つ。保存できなければ `Err(Process(Store))`、ACK なら結果。
     pub async fn request(&self, input: AlarmInput) -> Result<Option<AckOutcome>, RequestError> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Envelope {
+            .send(Envelope::Input {
                 input,
                 reply: Some(reply),
             })
@@ -857,20 +1321,31 @@ pub fn spawn(
                 _ = &mut stop => break,
                 envelope = rx.recv() => {
                     let Some(envelope) = envelope else { break };
-                    let result = runtime.apply(clock.now(), &envelope.input).await;
-                    match &result {
-                        Ok(_) => retry_at = None,
-                        // 断った ACK（呼んだ人に結果で返す。判定の失敗ではない）。
-                        Err(ProcessError::HubMismatch) => {}
-                        Err(err) => {
-                            eprintln!("banto-alarm-server: 入力を判定できません: {err}");
-                            if matches!(err, ProcessError::Store(_)) {
-                                retry_at = Some(Instant::now() + RETRY_AFTER);
+                    match envelope {
+                        Envelope::Input { input, reply } => {
+                            let result = runtime.apply(clock.now(), &input).await;
+                            match &result {
+                                Ok(_) => retry_at = None,
+                                // 断った ACK（呼んだ人に結果で返す。判定の失敗ではない）。
+                                Err(ProcessError::HubMismatch | ProcessError::NotApplied) => {}
+                                Err(err) => {
+                                    eprintln!("banto-alarm-server: 入力を判定できません: {err}");
+                                    if matches!(err, ProcessError::Store(_)) {
+                                        retry_at = Some(Instant::now() + RETRY_AFTER);
+                                    }
+                                }
+                            }
+                            if let Some(reply) = reply {
+                                let _ = reply.send(result);
                             }
                         }
-                    }
-                    if let Some(reply) = envelope.reply {
-                        let _ = reply.send(result);
+                        Envelope::Apply { command, reply } => {
+                            let result = runtime.apply_definitions(clock.now(), *command).await;
+                            if let Err(err @ (ApplyError::Process(_) | ApplyError::Define(_))) = &result {
+                                eprintln!("banto-alarm-server: 定義を適用できません: {err}");
+                            }
+                            let _ = reply.send(result);
+                        }
                     }
                 }
                 () = timer => {

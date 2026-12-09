@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use banto_alarm_server_core::api::{EngineState, UnavailableReason};
 use banto_alarm_server_core::config::HubConfig;
-use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::{start, Config, RunningServer};
 use banto_collect::{BackoffConfig, CollectorOptions};
 use banto_hub_core::api_keys::ApiKeysService;
@@ -180,10 +180,18 @@ async fn test_hub() -> TestHub {
 }
 
 async fn alarm_server(hub: &TestHub, dir: &std::path::Path, hub_id: &str) -> RunningServer {
-    std::fs::write(
-        dir.join(DEFINITIONS_FILE_NAME),
-        r#"{"alarms":{"alarm-1":{"source":{"kind":"bit","tag":"Line1.Missing.Fault","activeWhen":true},"ackMode":"manual"}}}"#,
+    definitions::seed(
+        dir,
+        hub_id,
+        "project-a",
+        1,
+        &serde_json::json!([{
+            "id": "alarm-1", "name": "alarm-1", "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": "Line1.Missing.Fault", "activeWhen": true },
+            "ackMode": "manual",
+        }]),
     )
+    .await
     .unwrap();
     let mut config = Config::with_data_dir(dir);
     config.listen = "127.0.0.1:0".parse().unwrap();

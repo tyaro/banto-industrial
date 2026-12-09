@@ -1,0 +1,801 @@
+//! P5a の受入（設計 §6「P5a で決めたこと」）: 定義の適用の口。
+//!
+//! 最初の適用（`If-None-Match: *`）・`If-Match` の 428／412・同じ版は何もしない・hash の照合・
+//! 検査の誤りの列・別の Project の 409・API キーと権限の無い利用者の 403・再起動の後も同じ
+//! 定義で判定が続く・定義の変更で発報中の回が終わる（未確認なら `ended`）・文言と優先度だけの
+//! 変更では回が終わらない・保存に失敗したら Engine も版も変わらない・タグを足したら購読を
+//! 作り直して判定する。どれも一時のフォルダとポート 0。待ちはどれも上限つき。
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use banto_alarm::{Quality, TagValue};
+use banto_alarm_server_core::alarms;
+use banto_alarm_server_core::definitions;
+use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+use banto_alarm_server_core::hub::{
+    HubFeed, HubFeedState, HubIdProbe, HubLink, HubLinkError, HubLinkFactory, TagReading,
+};
+use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
+use banto_alarm_server_core::{start, start_with_hub_links, store, Config, RunningServer};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+
+const ADMIN: NewAdmin<'static> = NewAdmin {
+    username: "owner",
+    password: "owner-password-1",
+    display_name: "管理者",
+};
+const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
+const PATH: &str = "/api/v1/definitions/hub-a";
+const WAIT: Duration = Duration::from_secs(10);
+
+fn config(dir: &Path) -> Config {
+    let mut config = Config::with_data_dir(dir);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.hub_id = Some("hub-a".into());
+    config
+}
+
+struct Reply {
+    code: u16,
+    head: String,
+    body: Value,
+}
+
+impl Reply {
+    fn etag(&self) -> Option<String> {
+        self.head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("etag")
+                .then(|| value.trim().to_owned())
+        })
+    }
+}
+
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Reply {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").expect("ヘッダーと本文");
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("状態の番号");
+    Reply {
+        code,
+        head: head.to_owned(),
+        body: serde_json::from_str(body).unwrap_or(Value::Null),
+    }
+}
+
+async fn call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    extra: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Reply {
+    let bearer = format!("Bearer {token}");
+    let mut headers = vec![CSRF, ("Authorization", bearer.as_str())];
+    headers.extend_from_slice(extra);
+    request(addr, method, path, &headers, body).await
+}
+
+async fn login(addr: SocketAddr, username: &str, password: &str) -> String {
+    let reply = request(
+        addr,
+        "POST",
+        "/api/auth/login",
+        &[CSRF],
+        Some(&json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    reply.body["token"].as_str().unwrap().to_owned()
+}
+
+/// viewer の利用者 `username` を作り、`permissions` を付けてログインする。
+async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str]) -> String {
+    let password = format!("{username}-password-1");
+    let reply = call(
+        addr,
+        "POST",
+        "/api/users",
+        admin,
+        &[],
+        Some(&json!({
+            "username": username, "password": password,
+            "displayName": username, "role": "viewer",
+        })),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let id = reply.body["id"].as_i64().unwrap();
+    let reply = call(
+        addr,
+        "PUT",
+        &format!("/api/users/{id}"),
+        admin,
+        &[],
+        Some(&json!({
+            "displayName": username, "role": "viewer", "permissions": permissions,
+        })),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    login(addr, username, &password).await
+}
+
+async fn read_key(addr: SocketAddr, admin: &str) -> String {
+    let reply = call(
+        addr,
+        "POST",
+        "/api/api-keys",
+        admin,
+        &[],
+        Some(&json!({ "name": "scada-1", "scopes": ["alarm.read"] })),
+    )
+    .await;
+    assert_eq!(reply.code, 201, "{}", reply.body);
+    reply.body["key"].as_str().unwrap().to_owned()
+}
+
+/// 管理者と、`alarm.read`＋`alarm.ack`＋`alarm.define` の `eng`（適用する人）。
+async fn setup(dir: &Path) -> (RunningServer, String, String) {
+    run_create_admin(dir, ADMIN).await.unwrap();
+    let server = start(config(dir)).await.unwrap();
+    let (admin, eng) = users(&server).await;
+    (server, admin, eng)
+}
+
+async fn users(server: &RunningServer) -> (String, String) {
+    let addr = server.local_addr();
+    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let eng = user(
+        addr,
+        &admin,
+        "eng",
+        &["alarm.read", "alarm.ack", "alarm.define"],
+    )
+    .await;
+    (admin, eng)
+}
+
+fn bit(id: &str, tag: &str) -> Value {
+    json!({
+        "id": id, "name": format!("名前 {id}"), "enabled": true, "severity": "high",
+        "source": { "kind": "bit", "tag": tag, "activeWhen": true },
+        "ackMode": "manual",
+    })
+}
+
+fn body(project: &str, revision: u64, list: &Value) -> Value {
+    let hash = definitions::definitions_hash(list.as_array().unwrap()).unwrap();
+    json!({ "project_id": project, "revision": revision, "hash": hash, "definitions": list })
+}
+
+async fn put(addr: SocketAddr, token: &str, precondition: (&str, &str), body: &Value) -> Reply {
+    call(addr, "PUT", PATH, token, &[precondition], Some(body)).await
+}
+
+const FIRST: (&str, &str) = ("If-None-Match", "*");
+
+fn if_match(etag: &str) -> (&str, &str) {
+    ("If-Match", etag)
+}
+
+async fn snapshot(addr: SocketAddr, token: &str) -> Value {
+    let reply = call(addr, "GET", alarms::SNAPSHOT_PATH, token, &[], None).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    reply.body
+}
+
+fn condition<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
+    snapshot["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+}
+
+fn bit_value(tag: &str, value: bool) -> AlarmInput {
+    AlarmInput::Value(HubValue {
+        tag: tag.into(),
+        value: Some(TagValue::Bool(value)),
+        quality: Quality::Good,
+        source_timestamp_ms: None,
+        resolved: true,
+    })
+}
+
+/// 種類・警報・`detail`・人のイベントの列。
+async fn events(dir: &Path) -> Vec<(String, Option<String>, Value, Option<String>)> {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<String>, String, Option<String>)> =
+        sqlx::query_as("SELECT kind, alarm_id, detail, actor FROM events ORDER BY seq")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    rows.into_iter()
+        .map(|(kind, alarm, detail, actor)| {
+            (kind, alarm, serde_json::from_str(&detail).unwrap(), actor)
+        })
+        .collect()
+}
+
+async fn sql(dir: &Path, statement: &'static str) {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    sqlx::query(statement).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_apply_needs_if_none_match_and_later_ones_the_current_etag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(
+        (reply.code, &reply.body["kind"]),
+        (404, &json!("not_applied"))
+    );
+
+    let list = json!([bit("alarm-1", "T1")]);
+    let first = body("project-a", 1, &list);
+    // 版の前提が無ければ 428、まだ何も無いのに If-Match なら 412。
+    let reply = call(addr, "PUT", PATH, &eng, &[], Some(&first)).await;
+    assert_eq!(reply.code, 428, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "precondition_required");
+    let fake = format!("\"{}\"", "0".repeat(64));
+    let reply = put(addr, &eng, if_match(&fake), &first).await;
+    assert_eq!(reply.code, 412, "{}", reply.body);
+    assert_eq!(reply.body["current_etag"], Value::Null);
+    let reply = put(addr, &eng, ("If-Match", "*"), &first).await;
+    assert_eq!(reply.code, 400, "If-Match: * は受けない: {}", reply.body);
+
+    // 最初の適用。
+    let reply = put(addr, &eng, FIRST, &first).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["unchanged"], false);
+    assert_eq!(reply.body["added"], json!(["alarm-1"]));
+    assert_eq!(reply.body["applied"]["revision"], 1);
+    assert_eq!(reply.body["applied"]["applied_by"], "eng");
+    let etag = reply.etag().expect("ETag");
+    assert_eq!(etag, format!("\"{}\"", first["hash"].as_str().unwrap()));
+
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
+    assert_eq!(reply.body["project_id"], "project-a");
+    assert_eq!(reply.body["definitions"], list);
+
+    // 2 度目の If-None-Match は 412（今の ETag を返す）。
+    let reply = put(addr, &eng, FIRST, &first).await;
+    assert_eq!(reply.code, 412, "{}", reply.body);
+    assert_eq!(reply.body["current_etag"], etag.as_str());
+    // 同じ版は何もしない。
+    let reply = put(addr, &eng, if_match(&etag), &first).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["unchanged"], true);
+    let seq_before = snapshot(addr, &eng).await["seq"].clone();
+    // 古い ETag の適用は 412、同じ revision で別の定義は 409。
+    let second = body(
+        "project-a",
+        2,
+        &json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]),
+    );
+    let reply = put(addr, &eng, if_match(&fake), &second).await;
+    assert_eq!(reply.code, 412, "{}", reply.body);
+    let reused = body("project-a", 1, &json!([bit("alarm-2", "T2")]));
+    let reply = put(addr, &eng, if_match(&etag), &reused).await;
+    assert_eq!(reply.code, 409, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "revision_reused");
+    assert_eq!(
+        snapshot(addr, &eng).await["seq"],
+        seq_before,
+        "断った適用は何も変えない"
+    );
+
+    let reply = put(addr, &eng, if_match(&etag), &second).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["added"], json!(["alarm-2"]));
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(
+        snap["seq"],
+        seq_before.as_u64().unwrap() + 1,
+        "1 つの適用は連番 1 つ"
+    );
+    assert_eq!(snap["applied"]["revision"], 2);
+    assert_eq!(snap["applied"]["alarms"], 2);
+    assert_eq!(snap["engine"]["state"], "reconciling", "{snap}");
+    server.shutdown().await.unwrap();
+
+    // 適用のイベントは受理した 2 回だけ（同じ版・断った適用は書かない）。押した人つき。
+    let applied: Vec<_> = events(dir.path())
+        .await
+        .into_iter()
+        .filter(|(kind, ..)| kind == "definitionsApplied")
+        .collect();
+    assert_eq!(applied.len(), 2, "{applied:?}");
+    assert_eq!(applied[0].3.as_deref(), Some("eng"));
+    assert_eq!(applied[1].2["previous"]["revision"], 1);
+    assert_eq!(applied[1].2["added"], json!(["alarm-2"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_body_hash_or_definition_is_refused_and_nothing_is_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+
+    // 別の hub_id は 404。
+    let reply = call(
+        addr,
+        "PUT",
+        "/api/v1/definitions/hub-b",
+        &eng,
+        &[FIRST],
+        Some(&body("project-a", 1, &json!([bit("alarm-1", "T1")]))),
+    )
+    .await;
+    assert_eq!(
+        (reply.code, &reply.body["kind"]),
+        (404, &json!("unknown_hub"))
+    );
+    let reply = call(addr, "GET", "/api/v1/definitions/hub-b", &eng, &[], None).await;
+    assert_eq!(reply.code, 404);
+
+    // hash の不一致（計算した値を返す）。
+    let list = json!([bit("alarm-1", "T1")]);
+    let mut wrong = body("project-a", 1, &list);
+    let right = wrong["hash"].clone();
+    wrong["hash"] = json!("f".repeat(64));
+    let reply = put(addr, &eng, FIRST, &wrong).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "hash_mismatch");
+    assert_eq!(reply.body["computed"], right);
+
+    // 検査の誤り: どの警報の何が悪いか。
+    let mut bad = bit("alarm-2", "");
+    bad["onDelayMs"] = json!(-5);
+    let list = json!([bit("alarm-1", "T1"), bit("alarm-1", "T9"), bad]);
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "invalid_definitions");
+    let problems: Vec<(u64, String, String)> = reply.body["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["index"].as_u64().unwrap(),
+                p["field"].as_str().unwrap().to_owned(),
+                p["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            (1, "id".into(), "duplicate".into()),
+            (2, "source.tag".into(), "empty".into()),
+            (2, "onDelayMs".into(), "out_of_range".into()),
+        ]
+    );
+
+    // 上下限は第 1 段階では受けない。件数の上限。知らない欄。
+    let threshold = json!([{
+        "id": "a", "name": "a", "enabled": true, "severity": "high",
+        "source": { "kind": "threshold", "tag": "T", "limits": { "h": { "value": 1, "severity": "high" } } },
+    }]);
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &threshold)).await;
+    assert_eq!(reply.code, 400);
+    assert_eq!(reply.body["problems"][0]["code"], "unsupported");
+    let many = Value::Array(
+        (0..=definitions::MAX_DEFINITIONS)
+            .map(|i| bit(&format!("a{i}"), "T"))
+            .collect(),
+    );
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &many)).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    let mut unknown = body("project-a", 1, &json!([bit("alarm-1", "T1")]));
+    unknown["projectId"] = json!("x");
+    let reply = put(addr, &eng, FIRST, &unknown).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.code, 404, "どれも適用していない: {}", reply.body);
+    server.shutdown().await.unwrap();
+    assert!(events(dir.path()).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_session_with_alarm_define_applies_and_another_project_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let key = read_key(addr, &admin).await;
+    let reader = user(addr, &admin, "reader", &["alarm.read"]).await;
+    let first = body("project-a", 1, &json!([bit("alarm-1", "T1")]));
+
+    // API キー（alarm.read だけ。定義のスコープは作らない）・alarm.define の無い利用者・
+    // 権限の無い管理者は 403。
+    for token in [&key, &reader, &admin] {
+        let reply = put(addr, token, FIRST, &first).await;
+        assert_eq!(reply.code, 403, "{}", reply.body);
+    }
+    let reply = request(addr, "PUT", PATH, &[CSRF, FIRST], Some(&first)).await;
+    assert_eq!(reply.code, 401);
+
+    let reply = put(addr, &eng, FIRST, &first).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let etag = reply.etag().unwrap();
+    // 読むのは API キーでもよい。
+    let reply = call(addr, "GET", PATH, &key, &[], None).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+
+    // 別の Project は 409（引き継ぎは P5b）。
+    let other = body("project-b", 5, &json!([bit("alarm-1", "T1")]));
+    let reply = put(addr, &eng, if_match(&etag), &other).await;
+    assert_eq!(reply.code, 409, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "other_project");
+    assert_eq!(reply.body["current_project_id"], "project-a");
+    server.shutdown().await.unwrap();
+}
+
+/// 発報中・未確認の `alarm-1`（T1）と `alarm-2`（T2）を作る。
+async fn two_active(server: &RunningServer, eng: &str) -> (Value, String) {
+    let addr = server.local_addr();
+    let mut two = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
+    two[1]["message"] = json!("前の文言");
+    let reply = put(addr, eng, FIRST, &body("project-a", 1, &two)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    input.request(bit_value("T1", true)).await.unwrap();
+    input.request(bit_value("T2", true)).await.unwrap();
+    (two, reply.etag().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_change_ends_the_round_and_a_display_change_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let (mut list, etag) = two_active(&server, &eng).await;
+    let before = snapshot(addr, &eng).await;
+    let first_round = condition(&before, "alarm-1").unwrap()["occurrence"].clone();
+    let kept_round = condition(&before, "alarm-2").unwrap()["occurrence"].clone();
+    assert_eq!(
+        condition(&before, "alarm-2").unwrap()["display"],
+        "active_unacked"
+    );
+
+    // alarm-1 は発報極性を変える（評価に関わる）、alarm-2 は文言・名前・優先度だけ（U9=a）。
+    list[0]["source"]["activeWhen"] = json!(false);
+    list[1]["message"] = json!("新しい文言");
+    list[1]["name"] = json!("新しい名前");
+    list[1]["severity"] = json!("low");
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["changed"], json!(["alarm-1"]));
+    assert_eq!(reply.body["display_changed"], json!(["alarm-2"]));
+    assert_eq!(reply.body["ended"], json!(["alarm-1"]));
+    let etag = reply.etag().unwrap();
+
+    let after = snapshot(addr, &eng).await;
+    assert_eq!(after["seq"], before["seq"].as_u64().unwrap() + 1);
+    let one = condition(&after, "alarm-1").unwrap();
+    assert_eq!(one["display"], "normal", "{after}");
+    assert_eq!(one["occurrence"], Value::Null);
+    assert_eq!(
+        one["unavailable"], "initial_value",
+        "始め直して最初の値を待つ"
+    );
+    let two = condition(&after, "alarm-2").unwrap();
+    assert_eq!(two["display"], "active_unacked", "回は続く");
+    assert_eq!(two["occurrence"], kept_round);
+    assert_eq!(two["message"], "新しい文言");
+    assert_eq!(two["name"], "新しい名前");
+    assert_eq!(two["severity"], "low");
+
+    // alarm-2 を消すと削除で終わる。
+    let reply = put(
+        addr,
+        &eng,
+        if_match(&etag),
+        &body("project-a", 3, &json!([list[0].clone()])),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["removed"], json!(["alarm-2"]));
+    assert_eq!(reply.body["ended"], json!(["alarm-2"]));
+    let after = snapshot(addr, &eng).await;
+    assert!(condition(&after, "alarm-2").is_none(), "{after}");
+    server.shutdown().await.unwrap();
+
+    let ended: Vec<_> = events(dir.path())
+        .await
+        .into_iter()
+        .filter(|(kind, ..)| kind == "ended" || kind == "definitionsApplied")
+        .map(|(kind, alarm, detail, _)| {
+            (
+                kind,
+                alarm,
+                detail["reason"].clone(),
+                detail["unacked"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("definitionsApplied".into(), None, Value::Null, Value::Null),
+            (
+                "ended".into(),
+                Some("alarm-1".into()),
+                json!("definitionChanged"),
+                json!(true)
+            ),
+            ("definitionsApplied".into(), None, Value::Null, Value::Null),
+            (
+                "ended".into(),
+                Some("alarm-2".into()),
+                json!("definitionDeleted"),
+                json!(true)
+            ),
+            ("definitionsApplied".into(), None, Value::Null, Value::Null),
+        ]
+    );
+    let _ = first_round;
+    // 最後の状態の行も消える。
+    let pool = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT alarm_id FROM condition_states ORDER BY alarm_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(rows, ["alarm-1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_applied_definitions_are_judged_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let (_, etag) = two_active(&server, &eng).await;
+    let round = condition(&snapshot(addr, &eng).await, "alarm-1").unwrap()["occurrence"].clone();
+    server.shutdown().await.unwrap();
+
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let eng = login(addr, "eng", "eng-password-1").await;
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(snap["applied"]["revision"], 1, "{snap}");
+    assert_eq!(snap["applied"]["applied_by"], "eng");
+    assert_eq!(
+        condition(&snap, "alarm-1").unwrap()["occurrence"],
+        round,
+        "回を戻す"
+    );
+    assert_eq!(condition(&snap, "alarm-2").unwrap()["message"], "前の文言");
+    // 同じ定義で判定が続く（復帰で返る）。
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    input.request(bit_value("T1", false)).await.unwrap();
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(
+        condition(&snap, "alarm-1").unwrap()["display"],
+        "returned_unacked"
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_changes_when_the_apply_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let (mut list, etag) = two_active(&server, &eng).await;
+    let before = snapshot(addr, &eng).await;
+
+    sql(
+        dir.path(),
+        "CREATE TRIGGER refuse_apply BEFORE UPDATE ON applied_definitions \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .await;
+    list[0]["source"]["activeWhen"] = json!(false);
+    let next = body("project-a", 2, &list);
+    let reply = put(addr, &eng, if_match(&etag), &next).await;
+    assert_eq!(reply.code, 503, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "store_error");
+
+    let after = snapshot(addr, &eng).await;
+    assert_eq!(after["seq"], before["seq"], "Engine は前のまま");
+    assert_eq!(after["applied"]["revision"], 1, "版も前のまま");
+    assert_eq!(after["conditions"], before["conditions"]);
+    assert!(after["engine"]["store_error"].is_string(), "{after}");
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
+    assert!(events(dir.path())
+        .await
+        .iter()
+        .all(|(kind, ..)| kind != "ended"));
+
+    // 書けるようになれば同じ要求が通る（前の版の ETag のまま）。
+    sql(dir.path(), "DROP TRIGGER refuse_apply").await;
+    let reply = put(addr, &eng, if_match(&etag), &next).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["ended"], json!(["alarm-1"]));
+    assert_eq!(
+        snapshot(addr, &eng).await["engine"]["store_error"],
+        Value::Null
+    );
+    server.shutdown().await.unwrap();
+}
+
+// ---- 購読の差し替え（差し替えた Hub の購読で） ----
+
+struct Probe;
+
+impl HubIdProbe for Probe {
+    fn hub_id(&self) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        Box::pin(async { Ok(Some("hub-a".to_owned())) })
+    }
+}
+
+fn reading(tag: &str, v: f64) -> TagReading {
+    TagReading {
+        tag: tag.into(),
+        resolved: true,
+        data_type: "bit".into(),
+        v: Some(v),
+        quality: Quality::Good,
+        t: Some(1_700_000_000_000),
+    }
+}
+
+fn up(readings: Vec<TagReading>) -> HubFeedState {
+    HubFeedState {
+        connection: "live".into(),
+        last_error: None,
+        feed: HubFeed::Up {
+            generation: 1,
+            readings,
+        },
+    }
+}
+
+/// `check` が真になるまで snapshot を読み直す（上限つき）。
+async fn eventually(addr: SocketAddr, token: &str, check: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let snap = snapshot(addr, token).await;
+        if check(&snap) {
+            return snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "待っても変わらない: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn display_of(snap: &Value, id: &str) -> Option<String> {
+    condition(snap, id).and_then(|c| c["display"].as_str().map(str::to_owned))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_tag_rebuilds_the_subscription_and_the_same_tags_are_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    run_create_admin(dir.path(), ADMIN).await.unwrap();
+    definitions::seed(
+        dir.path(),
+        "hub-a",
+        "project-a",
+        1,
+        &json!([bit("alarm-1", "T1")]),
+    )
+    .await
+    .unwrap();
+    // T1 は 0、T2 は 1。
+    let (_feed, rx) = watch::channel(up(vec![reading("T1", 0.0), reading("T2", 1.0)]));
+    let built: Arc<Mutex<Vec<BTreeSet<String>>>> = Arc::default();
+    let factory: HubLinkFactory = {
+        let built = built.clone();
+        Arc::new(move |tags: &BTreeSet<String>| {
+            built.lock().unwrap().push(tags.clone());
+            Ok::<_, HubLinkError>(HubLink::new(rx.clone(), Arc::new(Probe)))
+        })
+    };
+    let server = start_with_hub_links(config(dir.path()), factory)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (_admin, eng) = users(&server).await;
+    eventually(addr, &eng, |s| s["engine"]["state"] == "running").await;
+    let etag = call(addr, "GET", PATH, &eng, &[], None)
+        .await
+        .etag()
+        .unwrap();
+    let tags = |list: &[&str]| {
+        list.iter()
+            .map(|t| (*t).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(*built.lock().unwrap(), [tags(&["T1"])]);
+
+    // T2 の警報を足す: 購読を T1・T2 で作り直し、T2 の今の値で発報する。
+    let list = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let etag = reply.etag().unwrap();
+    let snap = eventually(addr, &eng, |s| {
+        display_of(s, "alarm-2").as_deref() == Some("active_unacked")
+            && s["engine"]["state"] == "running"
+    })
+    .await;
+    assert_eq!(display_of(&snap, "alarm-1").as_deref(), Some("normal"));
+    assert_eq!(*built.lock().unwrap(), [tags(&["T1"]), tags(&["T1", "T2"])]);
+
+    // タグが同じ変更（alarm-1 の発報極性）は作り直さず、今の値を入れ直して判定し直す。
+    let mut list = list;
+    list[0]["source"]["activeWhen"] = json!(false);
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 3, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    eventually(addr, &eng, |s| {
+        display_of(s, "alarm-1").as_deref() == Some("active_unacked")
+            && s["engine"]["state"] == "running"
+    })
+    .await;
+    assert_eq!(built.lock().unwrap().len(), 2, "タグが同じなら作り直さない");
+    server.shutdown().await.unwrap();
+}

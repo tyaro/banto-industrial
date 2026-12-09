@@ -19,7 +19,7 @@ use std::time::Duration;
 use banto_alarm::{Quality, TagValue};
 use banto_alarm_server_core::ack::{ACK_PATH, MAX_ITEMS};
 use banto_alarm_server_core::alarms;
-use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
+use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
 use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
 use banto_alarm_server_core::{start, store, Config, RunningServer};
@@ -45,15 +45,23 @@ fn config(dir: &Path) -> Config {
     config
 }
 
-/// 2 つの警報（`alarm-1` は T1、`alarm-2` は T2）。
-fn write_definitions(dir: &Path) {
-    std::fs::write(
-        dir.join(DEFINITIONS_FILE_NAME),
-        r#"{"alarms":{
-            "alarm-1":{"source":{"kind":"bit","tag":"T1","activeWhen":true},"onDelayMs":0,"ackMode":"manual"},
-            "alarm-2":{"source":{"kind":"bit","tag":"T2","activeWhen":true},"onDelayMs":0,"ackMode":"manual"}
-        }}"#,
+/// 2 つの警報（`alarm-1` は T1、`alarm-2` は T2）を適用済みにする（DB に直接）。
+async fn write_definitions(dir: &Path) {
+    let bit = |id: &str, tag: &str| {
+        json!({
+            "id": id, "name": id, "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": tag, "activeWhen": true },
+            "onDelayMs": 0, "ackMode": "manual",
+        })
+    };
+    definitions::seed(
+        dir,
+        "hub-a",
+        "project-a",
+        1,
+        &json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]),
     )
+    .await
     .unwrap();
 }
 
@@ -273,7 +281,7 @@ async fn ack_actors(dir: &Path) -> Vec<(Option<String>, Option<i64>)> {
 /// 管理者・`alarm.read`＋`alarm.ack` の運転員 `op1` を用意し、`alarm-1` を発報させる。
 async fn acking_server(dir: &Path) -> (RunningServer, String, String) {
     run_create_admin(dir, ADMIN).await.unwrap();
-    write_definitions(dir);
+    write_definitions(dir).await;
     let server = start(config(dir)).await.unwrap();
     let addr = server.local_addr();
     let admin = login(addr, ADMIN.username, ADMIN.password).await;
@@ -594,7 +602,7 @@ async fn an_ack_is_kept_with_its_event_even_if_the_client_disconnects() {
 async fn a_recreated_account_with_the_same_name_leaves_a_different_account_id_on_its_ack() {
     let dir = tempfile::tempdir().unwrap();
     run_create_admin(dir.path(), ADMIN).await.unwrap();
-    write_definitions(dir.path());
+    write_definitions(dir.path()).await;
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();
     let admin = login(addr, ADMIN.username, ADMIN.password).await;
