@@ -28,7 +28,8 @@ use banto_alarm_server_core::config::HubConfig;
 use banto_alarm_server_core::definitions;
 use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
 use banto_alarm_server_core::history::{EVENTS_PATH, HISTORY_PATH};
-use banto_alarm_server_core::{start, Config, RunningServer};
+use banto_alarm_server_core::hub::tagclient_factory;
+use banto_alarm_server_core::{start_with_hub_links, Config, RunningServer};
 use banto_hub_core::broker_glue::HubDrivers;
 use banto_hub_core::controller::{CollectionController, CollectionState, RunMode};
 use banto_plc_sim::{parse_plan, Clock, Runtime};
@@ -416,7 +417,7 @@ impl Plant {
 
         let dir = tempfile::tempdir().unwrap();
         run_create_admin(dir.path(), ADMIN).await.unwrap();
-        let server = start(alarm_config(dir.path(), &hub)).await.unwrap();
+        let server = start_alarm(dir.path(), &hub).await;
         let addr = server.local_addr();
         let admin = login(addr, ADMIN.username, ADMIN.password).await;
         let eng = user(addr, &admin, "eng", &["alarm.read", "alarm.define"]).await;
@@ -561,9 +562,7 @@ impl Plant {
     /// 警報サーバーだけを止めて、同じデータのフォルダで立て直す（PLC と Hub はそのまま）。
     async fn restart_alarm_server(&mut self) {
         self.server.take().unwrap().shutdown().await.unwrap();
-        let server = start(alarm_config(self.dir.path(), self.hub()))
-            .await
-            .unwrap();
+        let server = start_alarm(self.dir.path(), self.hub()).await;
         self.server = Some(server);
         // ログインのセッションは警報サーバーのメモリにだけある（banto の `AuthState`。Hub と
         // 同じ）ので、再起動で前のトークンは 401。取り手はログインし直す（API キーは続く）。
@@ -598,16 +597,19 @@ fn builtin_drivers() -> HubDrivers {
     HubDrivers::new(Arc::new(banto_drivers::builtin().registry))
 }
 
-fn alarm_config(dir: &Path, hub: &TestHub) -> Config {
+/// 警報サーバーを起動する。同じ PC の Hub への平文 http は製品の設定が断るので（P7b-1）、
+/// 試験では設定に `[hub]` を置かず、購読を作る口（`tagclient_factory`）に同じ接続先を渡す
+/// （製品の設定の検証を弱めない）。
+async fn start_alarm(dir: &Path, hub: &TestHub) -> RunningServer {
     let mut config = Config::with_data_dir(dir);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.hub_id = Some(hub.hub_id.clone());
-    config.hub = Some(HubConfig {
+    let factory = tagclient_factory(HubConfig {
         url: hub.url(),
         api_key: hub.api_key.clone(),
         tls_pinned_certs: Vec::new(),
     });
-    config
+    start_with_hub_links(config, factory).await.unwrap()
 }
 
 /// Hub に模擬 PLC の接続（SLMP）・収集グループ（100ms）・ビットのタグ `M100` を足す。

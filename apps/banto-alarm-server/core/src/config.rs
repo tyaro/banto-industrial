@@ -268,6 +268,20 @@ impl HubConfig {
                 message: "空でない ASCII の文字列（空白なし）を指定してください",
             });
         }
+        let loopback = endpoint.host().is_some_and(is_loopback_host);
+        if loopback && endpoint.scheme() == "http" {
+            return Err(ConfigError::InvalidHub {
+                field: "url",
+                message: "ループバックの平文 http は使えません。Hub の TLS の口（https）と tls_pinned_certs を設定してください",
+            });
+        }
+        if loopback && self.tls_pinned_certs.is_empty() {
+            return Err(ConfigError::InvalidHub {
+                field: "tls_pinned_certs",
+                message:
+                    "ループバックの https には Hub の証明書の PEM（tls_pinned_certs）が要ります",
+            });
+        }
         if !self.tls_pinned_certs.is_empty() {
             if endpoint.scheme() != "https" {
                 return Err(ConfigError::InvalidHub {
@@ -284,6 +298,15 @@ impl HubConfig {
         }
         Ok(())
     }
+}
+
+/// ループバックのホストか（`banto-hub-sink` の同名の関数と同じ規則）。
+fn is_loopback_host(host: &str) -> bool {
+    host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.to_canonical().is_loopback())
 }
 
 fn read_file(path: &Path) -> Result<String, ConfigError> {
@@ -403,19 +426,19 @@ mod tests {
             dir.path(),
             "hub_id = \"hub-a\"
 [hub]
-url = \"http://127.0.0.1:8722\"
+url = \"http://192.168.0.5:8722\"
 api_key = \"bh_secret.value\"
 ",
         );
         let config = Config::load(&cli).unwrap();
         let hub = config.hub.as_ref().unwrap();
-        assert_eq!(hub.url, "http://127.0.0.1:8722");
+        assert_eq!(hub.url, "http://192.168.0.5:8722");
         assert!(!format!("{config:?}").contains("bh_secret"));
 
         write(
             dir.path(),
             "[hub]
-url = \"http://127.0.0.1:8722\"
+url = \"http://192.168.0.5:8722\"
 api_key = \"k\"
 ",
         );
@@ -430,12 +453,12 @@ api_key = \"k\"
 ",
             "hub_id = \"h\"
 [hub]
-url = \"http://127.0.0.1:1\"
+url = \"http://192.168.0.5:1\"
 api_key = \"a b\"
 ",
             "hub_id = \"h\"
 [hub]
-url = \"http://127.0.0.1:1\"
+url = \"http://192.168.0.5:1\"
 api_key = \"k\"
 tls_pinned_certs = [\"x\"]
 ",
@@ -447,5 +470,79 @@ tls_pinned_certs = [\"x\"]
                 "{body}: {err}"
             );
         }
+    }
+
+    fn hub_error(url: &str, pins: &[String]) -> Option<ConfigError> {
+        HubConfig {
+            url: url.to_owned(),
+            api_key: "k".to_owned(),
+            tls_pinned_certs: pins.to_vec(),
+        }
+        .validate()
+        .err()
+    }
+
+    /// 試験用の自己署名の PEM（Hub のサイドカーの試験と同じく OpenSSL で作る）。
+    fn temporary_cert_pem() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("c.key"));
+        let output = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            ])
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .args([
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            ])
+            .args(["-addext", "basicConstraints=critical,CA:FALSE"])
+            .output()
+            .expect("OpenSSL is required for temporary test certificates");
+        assert!(output.status.success());
+        std::fs::read_to_string(&cert).unwrap()
+    }
+
+    #[test]
+    fn loopback_plain_http_to_the_hub_is_refused_but_another_host_is_allowed() {
+        for url in [
+            "http://127.0.0.1:8722",
+            "http://localhost:8722",
+            "http://LOCALHOST.:8722",
+            "http://[::1]:8722",
+            "http://[::ffff:127.0.0.1]:8722",
+        ] {
+            let err = hub_error(url, &[]).unwrap_or_else(|| panic!("{url} が通った"));
+            assert!(
+                matches!(err, ConfigError::InvalidHub { field: "url", .. }),
+                "{url}: {err}"
+            );
+        }
+        assert!(hub_error("http://192.168.0.5:8722", &[]).is_none());
+        assert!(hub_error("http://hub.example:8722", &[]).is_none());
+    }
+
+    #[test]
+    fn loopback_https_needs_a_pin_and_passes_with_one() {
+        let err = hub_error("https://127.0.0.1:8723", &[]).unwrap();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidHub {
+                    field: "tls_pinned_certs",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(hub_error("https://localhost:8723", &[]).is_some());
+        let pem = temporary_cert_pem();
+        assert!(hub_error("https://127.0.0.1:8723", &[pem]).is_none());
+        // 別ホストの https は pin 無しでも OS の信頼の根で確かめる。
+        assert!(hub_error("https://hub.example:8723", &[]).is_none());
     }
 }
