@@ -345,6 +345,14 @@ impl Taker {
         }
     }
 
+    /// 今届いている配信を全部読み進めて当てる（待たない）。連番の飛び・`resync` などは
+    /// [`Taker::apply`] で失敗する。
+    async fn drain(&mut self) {
+        while let Some(message) = next_json(&mut self.client, Duration::ZERO).await {
+            self.apply(message);
+        }
+    }
+
     fn display(&self) -> &str {
         self.condition(ALARM)["display"].as_str().unwrap()
     }
@@ -500,12 +508,19 @@ impl Plant {
     }
 
     /// Hub の収集の試行が、今から数えて `n` 回進むまで待つ（上限 [`WAIT`]）。その間、
-    /// 毎回 snapshot で `during` が成り立ち続けること・履歴に出来事が無いことを確かめる。
-    async fn wait_hub_attempts(&self, n: usize, during: impl Fn(&Value) -> bool) {
+    /// 毎回 snapshot で `during` が成り立ち続けること・履歴に出来事が無いことを確かめ、
+    /// 取り手の配信も毎回読み進める（待ちの間に届いたものを取りこぼさない）。
+    async fn wait_hub_attempts(
+        &self,
+        taker: &mut Taker,
+        n: usize,
+        during: impl Fn(&Value) -> bool,
+    ) {
         let deadline = tokio::time::Instant::now() + WAIT;
         let mut last = self.hub_last_attempt_ms().expect("Hub の収集の現在値");
         let mut seen = 0;
         while seen < n {
+            taker.drain().await;
             let snapshot = self.snapshot().await;
             assert!(during(&snapshot), "断の間に状態が変わった: {snapshot}");
             assert!(
@@ -732,20 +747,25 @@ async fn a_plc_that_stops_answering_makes_the_alarm_unavailable_and_it_resumes_a
     plant.plc_at(T_HANG_ON);
     // 断のまま Hub の収集の試行が 2 回進むのを観測し、その間も評価不能・未発報・履歴に
     // 出来事なしであることを確かめてから戻す（試行が無いまま戻して区別できなくなるのを防ぐ）。
+    // 待ちの間、取り手の配信も毎回読み進める。
     plant
-        .wait_hub_attempts(2, |s| {
+        .wait_hub_attempts(&mut taker, 2, |s| {
             condition(s, ALARM)["display"] == "normal"
                 && !condition(s, ALARM)["unavailable"].is_null()
         })
         .await;
+    // 復旧の前に、届いている配信を読み切ってから検査する（待ちの前の分だけを見ない）。
+    // 断の理由が stale → bad に移る間は unavailableEnded → unavailableStarted(bad) が
+    // 来うる（評価不能の知らせであって発報・復帰ではない）ので、評価不能の知らせだけを許す。
+    taker.drain().await;
     let during = plant.snapshot().await;
     assert_eq!(condition(&during, ALARM)["display"], "normal", "{during}");
     assert!(!condition(&during, ALARM)["unavailable"].is_null());
     assert!(
         kinds(&taker.events)
             .iter()
-            .all(|k| *k == "unavailableStarted"),
-        "断の間の配信に発報などが乗った: {:?}",
+            .all(|k| matches!(*k, "unavailableStarted" | "unavailableEnded")),
+        "断の間の配信に発報などが乗った（読み切った後）: {:?}",
         taker.events
     );
 
