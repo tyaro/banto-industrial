@@ -13,7 +13,8 @@ use std::time::Duration;
 use banto_alarm_server_core::api::{EngineState, UnavailableReason};
 use banto_alarm_server_core::config::HubConfig;
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::{start, Config, RunningServer};
+use banto_alarm_server_core::hub::tagclient_factory;
+use banto_alarm_server_core::{start_with_hub_links, Config, RunningServer};
 use banto_hub_core::broker_glue::HubDrivers;
 
 mod common;
@@ -36,12 +37,14 @@ async fn alarm_server(hub: &TestHub, dir: &std::path::Path, hub_id: &str) -> Run
     let mut config = Config::with_data_dir(dir);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.hub_id = Some(hub_id.to_owned());
-    config.hub = Some(HubConfig {
+    // 同じ PC の Hub への平文 http は製品の設定が断る（P7b-1）ので、設定には `[hub]` を置かず、
+    // 購読を作る口に同じ接続先を渡す（製品の設定の検証を弱めない）。
+    let factory = tagclient_factory(HubConfig {
         url: hub.url(),
         api_key: hub.api_key.clone(),
         tls_pinned_certs: Vec::new(),
     });
-    start(config).await.unwrap()
+    start_with_hub_links(config, factory).await.unwrap()
 }
 
 async fn wait_for(server: &RunningServer, what: &str, check: impl Fn(&RunningServer) -> bool) {
