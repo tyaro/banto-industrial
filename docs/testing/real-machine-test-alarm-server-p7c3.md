@@ -221,17 +221,19 @@ Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng | Out-Null   # 401 
 
 前提: §2 の設定が正しい PEM・API キー・`hub_id`。
 
-### 5.1 つながったこと
+### 5.1 定義の前（まだ Hub につながない）
+
+警報サーバーは、定義が参照するタグがあるときだけ Hub への接続を作り、購読もそのタグだけを張る（`core/src/server.rs` の Hub の接続の作成、`hub.rs`）。定義がまだ無い間は、PEM・API キー・`hub_id` が正しくても Hub につながない。接続の確かめは §5.2 で最初の定義を適用した後に行う。
 
 ```powershell
 Restart-Service BantoAlarmServer          # 設定を書き換えた後は再起動
 # 再起動でセッションが切れたので §4.2 でログインし直す（$eng を作り直す）
 $d = Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng
-$d.hub          # connection・observed_hub_id・hub_id_matches（last_error は失敗のときだけ出る）
+$d.hub          # 定義の前は null
 $d.engine       # state・reason・pending_reconcile・unavailable_conditions・store_error
 ```
 
-期待する結果: `hub.hub_id_matches` が `true`（`observed_hub_id` が設定の `hub_id` と同じ。REST の Hub ID の照合）、`hub.connection` が購読中を表す値（`banto-tagclient` の状態名。**要確認**: 文字列の綴りは実機で見た値を記録する）。定義がまだ無い間の `engine.state` は `not_applied`。
+期待する結果: `hub` が null（まだつながない。これは正しい状態で、不合格にしない）、`engine.state` が `not_applied`。
 
 ### 5.2 定義の適用
 
@@ -252,6 +254,16 @@ $r = Put-Defs ('0' * 64)      # 400 hash_mismatch。本文の computed が正し
 ($r.Content | ConvertFrom-Json).computed
 $r = Put-Defs '<上の computed>'   # 200。ETag が返る
 ```
+
+適用した後に、Hub につながったこと（REST の Hub ID の照合・WSS の購読）を確かめる。
+
+```powershell
+$d = Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng
+$d.hub          # connection・observed_hub_id・hub_id_matches（last_error は失敗のときだけ出る）
+$d.engine
+```
+
+期待する結果: `hub.hub_id_matches` が `true`（`observed_hub_id` が設定の `hub_id` と同じ。REST の Hub ID の照合）、`hub.connection` が購読中を表す値（`banto-tagclient` の状態名。**要確認**: 文字列の綴りは実機で見た値を記録する）。つながるまで数秒かかることがあるので、少し待って読み直してよい。
 
 - 最初の適用は `If-None-Match: *`。2 回目以降は `If-Match: <GET の ETag>`（無いと 428）。
 - API キーでの適用は 403（定義の適用は人のセッションだけ）。これも 1 回確かめる。
@@ -353,6 +365,8 @@ $dbState = if ($ds.Count) { $ds[$ds.Count - 1].Groups[1].Value } else { '' }   #
 "db-migration=$migration db-state=$dbState"
 # 判定の行が無い・知らない値なら置き換えに進まない
 if ($migration -notin 'none', 'new-db', 'apply', 'unknown') { throw "5 db-migration の行が読めない（'$migration'）。置き換えずに止める" }
+# 止めた直後の db-state も読めなければ、後で失敗したときに戻し方を決められないので置き換えない
+if (-not $dbState) { throw '5 db-state の行が読めない。置き換えずに止める' }
 if ($migration -in 'apply', 'unknown') {
   $bk = Invoke-Step '5 backup' { & $new backup }
   $backupFile = ([regex]::Match($bk, '(?m)^(?:banto-alarm-server:\s*)?backup-file=(.+?)\s*$')).Groups[1].Value
@@ -524,26 +538,26 @@ Get-ChildItem "$env:ProgramData\BantoAlarmServer" -Force
 
 実施日・実施者・コミット・exe の SHA-256・OS の版を先頭に書く。値（キー・パスワード）は書かない。
 
-| 項目                                                                   | 節  | 結果（合格・不合格・未） | 日付 | 記録した物（指紋・版・時刻など） | 備考 |
-| ---------------------------------------------------------------------- | --- | ------------------------ | ---- | -------------------------------- | ---- |
-| 準備（exe・既存の確かめ・Hub の証明書の期限）                          | 1   |                          |      |                                  |      |
-| `install`・`prepare-tls --if-missing` の冪等・設定・`prepare-place`    | 2   |                          |      |                                  |      |
-| `create-admin`（a）コンソールの非表示の入力                            | 2.1 |                          |      |                                  |      |
-| `create-admin`（b）標準入力・平文のファイルが残らない・（c）同名は断る | 2.1 |                          |      |                                  |      |
-| 起動と `tls-fingerprint`                                               | 2.2 |                          |      |                                  |      |
-| 実 SCM の登録・起動・停止・`status` の `version`・`engine`             | 3   |                          |      |                                  |      |
-| Hub の Hub ID の照合・購読（`hub_id_matches`）                         | 5.1 |                          |      |                                  |      |
-| 定義の適用（`computed`・API キーで 403）                               | 5.2 |                          |      |                                  |      |
-| 発報・復帰・ACK が snapshot と履歴に出る                               | 5.3 |                          |      |                                  |      |
-| Hub の証明書の更新: 古い PEM で未接続・直すと戻る                      | 6   |                          |      |                                  |      |
-| 更新の後に SCM から新しい版が起動する                                  | 7   |                          |      |                                  |      |
-| 通常の STOP の所要時間                                                 | 8.1 |                          |      |                                  |      |
-| PRESHUTDOWN の経路で止まる（30 秒の判定は未計測、1074→7036 は参考値）  | 8.2 |                          |      |                                  |      |
-| LAN のアドレスの bind・別の PC から指紋の照合                          | 9   |                          |      |                                  |      |
-| `0.0.0.0` の bind                                                      | 9   |                          |      |                                  |      |
-| ファイアウォールの受信の規則（要るか・誰が足すか）                     | 9   |                          |      |                                  |      |
-| handshake の上限の計測（道具を用意してから。決めるのはオーナー）       | 10  |                          |      |                                  |      |
-| P7b-2 の身元を `--replace` で作り直す                                  | 11  |                          |      |                                  |      |
-| `uninstall` で置き場・DB・鍵が残る                                     | 12  |                          |      |                                  |      |
+| 項目                                                                     | 節  | 結果（合格・不合格・未） | 日付 | 記録した物（指紋・版・時刻など） | 備考 |
+| ------------------------------------------------------------------------ | --- | ------------------------ | ---- | -------------------------------- | ---- |
+| 準備（exe・既存の確かめ・Hub の証明書の期限）                            | 1   |                          |      |                                  |      |
+| `install`・`prepare-tls --if-missing` の冪等・設定・`prepare-place`      | 2   |                          |      |                                  |      |
+| `create-admin`（a）コンソールの非表示の入力                              | 2.1 |                          |      |                                  |      |
+| `create-admin`（b）標準入力・平文のファイルが残らない・（c）同名は断る   | 2.1 |                          |      |                                  |      |
+| 起動と `tls-fingerprint`                                                 | 2.2 |                          |      |                                  |      |
+| 実 SCM の登録・起動・停止・`status` の `version`・`engine`               | 3   |                          |      |                                  |      |
+| Hub の Hub ID の照合・購読（`hub_id_matches`、定義の前は `hub` が null） | 5.2 |                          |      |                                  |      |
+| 定義の適用（`computed`・API キーで 403）                                 | 5.2 |                          |      |                                  |      |
+| 発報・復帰・ACK が snapshot と履歴に出る                                 | 5.3 |                          |      |                                  |      |
+| Hub の証明書の更新: 古い PEM で未接続・直すと戻る                        | 6   |                          |      |                                  |      |
+| 更新の後に SCM から新しい版が起動する                                    | 7   |                          |      |                                  |      |
+| 通常の STOP の所要時間                                                   | 8.1 |                          |      |                                  |      |
+| PRESHUTDOWN の経路で止まる（30 秒の判定は未計測、1074→7036 は参考値）    | 8.2 |                          |      |                                  |      |
+| LAN のアドレスの bind・別の PC から指紋の照合                            | 9   |                          |      |                                  |      |
+| `0.0.0.0` の bind                                                        | 9   |                          |      |                                  |      |
+| ファイアウォールの受信の規則（要るか・誰が足すか）                       | 9   |                          |      |                                  |      |
+| handshake の上限の計測（道具を用意してから。決めるのはオーナー）         | 10  |                          |      |                                  |      |
+| P7b-2 の身元を `--replace` で作り直す                                    | 11  |                          |      |                                  |      |
+| `uninstall` で置き場・DB・鍵が残る                                       | 12  |                          |      |                                  |      |
 
 結果が出たら、設計書 §6「P7c で決めたこと」の P7c-3 の項と冒頭の `状態:` を更新し、記録は temp-scada#480・#534 の担当分と区別して残す。
