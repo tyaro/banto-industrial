@@ -328,7 +328,9 @@ function Get-RegisteredExe {
   # SCM に登録された実行ファイル（PathName は引用符付きのパスの後に引数が続く）
   $path = (Get-CimInstance Win32_Service -Filter "Name='BantoAlarmServer'").PathName
   $m = [regex]::Match($path, '^\s*"([^"]+)"|^\s*(\S+)')
-  [IO.Path]::GetFullPath(($m.Groups[1].Value, $m.Groups[2].Value | Where-Object { $_ })[0])
+  # 引用符付きなら 1 番目、無ければ 2 番目の捕獲（パイプラインに通すと 1 件の文字列に展開されて [0] が 1 文字になる）
+  $raw = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+  [IO.Path]::GetFullPath($raw)
 }
 function Assert-ServiceIsExe($label) {
   # SCM のサービスの PID・平文の口（既定の listen 127.0.0.1:8725。設定で変えたならその値に）の待ち受けの PID・そのプロセスの実行ファイルが $exe と揃っていること
