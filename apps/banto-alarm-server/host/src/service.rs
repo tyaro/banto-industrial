@@ -614,7 +614,7 @@ mod tests {
         let place_dir = PathBuf::from(
             place_dir
                 .to_string_lossy()
-                .trim_start_matches(r"\?\")
+                .trim_start_matches(r"\\?\")
                 .to_string(),
         );
         assert!(open_service_log_in(&place_dir).is_err());
@@ -670,7 +670,7 @@ mod tests {
         let base = std::fs::canonicalize(base.path()).unwrap();
         let base = PathBuf::from(
             base.to_string_lossy()
-                .trim_start_matches(r"\?\")
+                .trim_start_matches(r"\\?\")
                 .to_string(),
         );
         place::win::prepare_place_in(&base).unwrap();
