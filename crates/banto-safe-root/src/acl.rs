@@ -801,6 +801,24 @@ pub fn inspect_file(path: &std::path::Path) -> Result<Option<FileSecurity>> {
     imp::inspect_file(path)
 }
 
+/// 呼ぶ側が開いたファイル（[`crate::root::ManagedDir::open_append`] など）の、**そのハンドルから**
+/// 属性・リンク数・所有者・DACL を読む（#1439 P7a: 警報サーバーのサービスが、追記するログの
+/// ハンドルそのものの保護を確かめてから書くため）。ハンドルは `READ_CONTROL |
+/// FILE_READ_ATTRIBUTES` を持つこと（`open_append`・`open_read` の権利は持つ）。読むだけ。
+#[cfg(windows)]
+pub fn security_of_file(file: &std::fs::File) -> Result<FileSecurity> {
+    use std::os::windows::io::AsRawHandle;
+    imp::security_of_handle(file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE)
+}
+
+/// 呼ぶ側が開いたファイルの、**そのハンドルの**本当のパス（`GetFinalPathNameByHandleW`、
+/// `\\?\` を外した DOS 形式。[`PinnedFile::final_path`] と同じ形）。#1439 P7a。
+#[cfg(windows)]
+pub fn final_path_of_file(file: &std::fs::File) -> Result<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    imp::final_path_of(file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE)
+}
+
 /// [`PinnedDir::reset_acl`] が**触らずに飛ばした**中の子（#392 B3-3b の監査 Must 2）。
 /// 書くと木の外へ影響するので、報告だけして書き換えない。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

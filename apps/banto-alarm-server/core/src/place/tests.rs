@@ -159,6 +159,28 @@ impl PlaceOps for FakeOps {
         }
         Ok(bytes.to_vec())
     }
+    fn open_child(&self, dir: &FakeDir, name: &str) -> Result<Option<FakeDir>, OpenError> {
+        let path = dir.0.join(name);
+        self.log
+            .borrow_mut()
+            .push(format!("child {}", path.display()));
+        match self.dirs.get(&path).or_else(|| self.files.get(&path)) {
+            None => Ok(None),
+            Some(Err(error)) => Err(error.clone()),
+            Some(Ok(entry)) => Ok(Some(FakeDir(path, entry.clone()))),
+        }
+    }
+    fn child_names(&self, dir: &FakeDir) -> Result<Vec<String>, String> {
+        let mut names: Vec<String> = self
+            .dirs
+            .keys()
+            .chain(self.files.keys())
+            .filter(|path| path.parent() == Some(dir.0.as_path()))
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
 }
 
 fn load(ops: &FakeOps, cli: &CliArgs) -> Result<Config, PlaceError> {
@@ -176,14 +198,16 @@ fn the_default_place_is_the_data_dir_and_is_read_after_the_checks() {
     assert_eq!(config.data_dir, place());
     assert_eq!(config.hub_id.as_deref(), Some("hub-a"));
     let file = place().join(CONFIG_FILE_NAME);
-    assert_eq!(
-        ops.calls(),
-        vec![
-            format!("pin {}", place().display()),
-            format!("open {}", file.display()),
-            format!("read {}", file.display()),
-        ]
+    // 置き場 → 中の機微な子（無ければ飛ばす）→ 設定ファイルを確かめて読む。
+    let mut expected = vec![format!("pin {}", place().display())];
+    expected.extend(
+        sensitive_children()
+            .into_iter()
+            .map(|(name, _)| format!("child {}", place().join(name).display())),
     );
+    expected.push(format!("open {}", file.display()));
+    expected.push(format!("read {}", file.display()));
+    assert_eq!(ops.calls(), expected);
 }
 
 #[test]
@@ -520,7 +544,9 @@ fn skipped_protection_reads_the_plain_way() {
 mod windows {
     use std::path::{Path, PathBuf};
 
-    use super::super::win::{owner_may_be_taken_over, prepare_place_in, WindowsPlaceOps};
+    use super::super::win::{
+        fix_refusal, owner_may_be_taken_over, prepare_place_in, FixKind, WindowsPlaceOps,
+    };
     use super::super::*;
     use banto_safe_root::acl::{Exposure, ADMINISTRATORS_SID, SYSTEM_SID};
 
@@ -608,4 +634,460 @@ mod windows {
         assert!(!owner_may_be_taken_over("S-1-5-21-1-2-3-1001", Some(me)));
         assert!(!owner_may_be_taken_over("S-1-5-32-545", None));
     }
+
+    /// `prepare-place` が書き直してよいか: 設定ファイル・置き場・機微な子に同じ規則。
+    #[test]
+    fn links_wrong_kinds_and_foreign_owners_are_not_fixed() {
+        let me = "S-1-5-21-1-2-3-500";
+        let file = super::protected(false);
+        let dir = super::protected(true);
+        assert_eq!(fix_refusal(FixKind::File, &file, Some(me)), None);
+        assert_eq!(fix_refusal(FixKind::Dir, &dir, Some(me)), None);
+        assert_eq!(fix_refusal(FixKind::Any, &file, Some(me)), None);
+        assert_eq!(fix_refusal(FixKind::Any, &dir, Some(me)), None);
+        let mut mine = file.clone();
+        mine.dacl.owner = me.to_string();
+        assert_eq!(fix_refusal(FixKind::File, &mine, Some(me)), None);
+        let mut cases = Vec::new();
+        let mut reparse = file.clone();
+        reparse.is_reparse_point = true;
+        cases.push((FixKind::File, reparse));
+        let mut linked = file.clone();
+        linked.links = 2;
+        cases.push((FixKind::File, linked.clone()));
+        cases.push((FixKind::Any, linked));
+        cases.push((FixKind::File, dir.clone()));
+        cases.push((FixKind::Dir, file.clone()));
+        let mut foreign = file.clone();
+        foreign.dacl.owner = "S-1-5-21-1-2-3-1001".to_string();
+        cases.push((FixKind::File, foreign));
+        let mut foreign_dir = dir.clone();
+        foreign_dir.dacl.owner = "S-1-5-32-545".to_string();
+        cases.push((FixKind::Any, foreign_dir));
+        for (kind, security) in cases {
+            assert!(
+                fix_refusal(kind, &security, Some(me)).is_some(),
+                "{kind:?} {security:?}"
+            );
+        }
+    }
+
+    /// `icacls` で一般の利用者（`BUILTIN\Users`）に読み書きを足す（試験の中だけ）。
+    fn grant_users(path: &Path) {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/grant")
+            .arg("*S-1-5-32-545:(M)")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {}", path.display());
+    }
+
+    fn data_cli(place: &Path) -> CliArgs {
+        CliArgs {
+            data_dir: Some(place.to_path_buf()),
+            config: None,
+        }
+    }
+
+    /// 前からある DB・`-wal`・ログ・`logs\`・バックアップが一般の利用者に開けると、起動の確かめは
+    /// 断り、`prepare-place` が直して通る。管理者でしか走らない（CI）。
+    #[test]
+    fn existing_exposed_children_are_refused_then_fixed_by_prepare() {
+        if !is_elevated_admin("existing_exposed_children_are_refused_then_fixed_by_prepare") {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let base = long(base.path());
+        prepare_place_in(&base).unwrap();
+        let place = base.join(PRODUCT_DIR);
+        let db = crate::store::DB_FILE_NAME;
+        let backups = place.join(BACKUPS_DIR).join(db);
+        let logs = place.join(LOGS_DIR);
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let children = [
+            place.join(db),
+            place.join(format!("{db}-wal")),
+            logs.join(SERVICE_LOG_FILE_NAME),
+            backups.join("pre-restore-1.sqlite3"),
+        ];
+        for child in &children {
+            std::fs::write(child, b"x").unwrap();
+        }
+        // 保護された置き場の中に普通に作った物（継承の ACL）は通る。
+        check_place(&WindowsPlaceOps, &place).unwrap();
+        load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap();
+        for exposed in children.iter().chain([&logs]) {
+            grant_users(exposed);
+            match load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()) {
+                Err(PlaceError::UnprotectedChild { path, problems }) => {
+                    assert_eq!(&path, exposed);
+                    assert!(
+                        problems
+                            .iter()
+                            .any(|p| matches!(p, Problem::Exposure(Exposure::AllowsOther { .. }))),
+                        "{problems:?}"
+                    );
+                }
+                other => panic!("{}: {other:?}", exposed.display()),
+            }
+            let lines = prepare_place_in(&base).unwrap();
+            assert!(lines.iter().any(|l| l.contains("個")), "{lines:?}");
+            check_place(&WindowsPlaceOps, &place).unwrap();
+            load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap();
+        }
+    }
+
+    /// ハードリンクの DB は起動の確かめも `prepare-place` も断る（直さない）。管理者でしか
+    /// 走らない（CI）。
+    #[test]
+    fn a_hard_linked_db_is_refused_and_not_fixed() {
+        if !is_elevated_admin("a_hard_linked_db_is_refused_and_not_fixed") {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let base = long(base.path());
+        prepare_place_in(&base).unwrap();
+        let place = base.join(PRODUCT_DIR);
+        let db = place.join(crate::store::DB_FILE_NAME);
+        let other = base.join("other-name.db");
+        std::fs::write(&other, b"x").unwrap();
+        std::fs::hard_link(&other, &db).unwrap();
+        match load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()) {
+            Err(PlaceError::UnprotectedChild { path, problems }) => {
+                assert_eq!(path, db);
+                assert!(
+                    problems.contains(&Problem::Exposure(Exposure::HardLinked(2))),
+                    "{problems:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let lines = prepare_place_in(&base).unwrap_err().join("\n");
+        assert!(lines.contains("ハードリンク"), "{lines}");
+        assert!(lines.contains("何も変えていません"), "{lines}");
+        // 何も変えていない: 置き場の外の名前のアクセスはそのまま（継承の ACL）。
+        let outside = banto_safe_root::acl::inspect_file(&other).unwrap().unwrap();
+        assert!(!outside.dacl.protected, "{outside:?}");
+        std::fs::remove_file(&db).unwrap();
+    }
+
+    /// 確かめの開き方（属性と記述子だけ・共有は読み書き）は、開いている SQLite の DB・`-wal`・
+    /// `-shm` と両立する（サービスが動いている間も確かめられる）。管理者でなくても走る。
+    #[test]
+    fn the_check_open_coexists_with_an_open_db() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = long(base.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = runtime.block_on(crate::store::open(&dir)).unwrap();
+        let pinned = WindowsPlaceOps.pin_dir(&dir).unwrap().unwrap();
+        let db = crate::store::DB_FILE_NAME;
+        for name in [db.to_string(), format!("{db}-wal"), format!("{db}-shm")] {
+            let child = WindowsPlaceOps
+                .open_child(&pinned, &name)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"))
+                .unwrap_or_else(|| panic!("{name} が無い"));
+            let security = WindowsPlaceOps.dir_security(&child).unwrap();
+            assert!(!security.is_dir, "{name}");
+            assert_eq!(security.links, 1, "{name}");
+        }
+        drop(pinned);
+        runtime.block_on(pool.close());
+    }
+
+    /// 保護された置き場で警報サーバーが新しく作った DB（`-wal`・`-shm` も）は確かめを通り、
+    /// 開いている間も確かめられる（共有が両立する）。管理者でしか走らない（CI）。
+    #[test]
+    fn a_db_created_in_a_prepared_place_passes_while_open() {
+        if !is_elevated_admin("a_db_created_in_a_prepared_place_passes_while_open") {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let base = long(base.path());
+        prepare_place_in(&base).unwrap();
+        let place = base.join(PRODUCT_DIR);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = runtime.block_on(crate::store::open(&place)).unwrap();
+        assert!(place.join(crate::store::DB_FILE_NAME).exists());
+        check_place(&WindowsPlaceOps, &place).unwrap();
+        load_protected(&WindowsPlaceOps, &data_cli(&place), || unreachable!()).unwrap();
+        runtime.block_on(pool.close());
+        check_place(&WindowsPlaceOps, &place).unwrap();
+    }
+}
+
+#[test]
+fn the_sensitive_children_follow_the_store_and_the_lock() {
+    let names: Vec<String> = sensitive_children().into_iter().map(|(n, _)| n).collect();
+    let db = crate::store::DB_FILE_NAME;
+    for want in [
+        db.to_string(),
+        format!("{db}-wal"),
+        format!("{db}-shm"),
+        format!("{db}-journal"),
+        crate::lock::LOCK_FILE_NAME.to_string(),
+        BACKUPS_DIR.to_string(),
+        LOGS_DIR.to_string(),
+    ] {
+        assert!(names.contains(&want), "{want}");
+    }
+}
+
+/// 置き場の中の機微な子を、保護された形で全部置いた偽の置き場。
+fn with_children() -> FakeOps {
+    let mut ops = FakeOps::new().with_file(place().join(CONFIG_FILE_NAME), "hub_id = \"hub-a\"\n");
+    let db = crate::store::DB_FILE_NAME;
+    for name in [
+        db.to_string(),
+        format!("{db}-wal"),
+        format!("{db}-shm"),
+        crate::lock::LOCK_FILE_NAME.to_string(),
+    ] {
+        ops = ops.with_file(place().join(name), "");
+    }
+    for dir in [
+        place().join(BACKUPS_DIR),
+        place().join(BACKUPS_DIR).join(db),
+        place().join(LOGS_DIR),
+    ] {
+        ops.dirs.insert(dir, Ok(Entry::dir()));
+    }
+    ops.with_file(
+        place()
+            .join(BACKUPS_DIR)
+            .join(db)
+            .join("pre-restore-1.sqlite3"),
+        "",
+    )
+    .with_file(place().join(LOGS_DIR).join(SERVICE_LOG_FILE_NAME), "")
+}
+
+/// 偽の置き場の中の物（フォルダかファイル）を書き換える。
+fn entry_mut<'a>(ops: &'a mut FakeOps, path: &Path) -> &'a mut Entry {
+    if ops.dirs.contains_key(path) {
+        ops.dirs.get_mut(path).unwrap().as_mut().unwrap()
+    } else {
+        ops.files.get_mut(path).unwrap().as_mut().unwrap()
+    }
+}
+
+#[test]
+fn protected_children_pass_and_every_one_is_checked_before_reading() {
+    let ops = with_children();
+    let config = load(&ops, &CliArgs::default()).unwrap();
+    assert_eq!(config.hub_id.as_deref(), Some("hub-a"));
+    let calls = ops.calls();
+    let read_at = calls.iter().position(|c| c.starts_with("read")).unwrap();
+    let db = crate::store::DB_FILE_NAME;
+    for child in [
+        place().join(db),
+        place().join(format!("{db}-wal")),
+        place().join(BACKUPS_DIR).join(db),
+        place()
+            .join(BACKUPS_DIR)
+            .join(db)
+            .join("pre-restore-1.sqlite3"),
+        place().join(LOGS_DIR).join(SERVICE_LOG_FILE_NAME),
+    ] {
+        let at = calls
+            .iter()
+            .position(|c| c == &format!("child {}", child.display()))
+            .unwrap_or_else(|| panic!("{} を確かめていない: {calls:?}", child.display()));
+        assert!(at < read_at, "{}", child.display());
+    }
+}
+
+#[test]
+fn every_unprotected_sensitive_child_is_refused_without_reading_the_config() {
+    let db = crate::store::DB_FILE_NAME;
+    let targets = [
+        place().join(db),
+        place().join(format!("{db}-wal")),
+        place().join(format!("{db}-shm")),
+        place().join(crate::lock::LOCK_FILE_NAME),
+        place().join(BACKUPS_DIR),
+        place()
+            .join(BACKUPS_DIR)
+            .join(db)
+            .join("pre-restore-1.sqlite3"),
+        place().join(LOGS_DIR),
+        place().join(LOGS_DIR).join(SERVICE_LOG_FILE_NAME),
+    ];
+    type ChildChange = fn(&mut Entry);
+    let changes: [(&str, ChildChange); 5] = [
+        ("利用者への許可", |e| {
+            e.security.dacl.aces.as_mut().unwrap().push(allows(USERS))
+        }),
+        ("所有者が利用者", |e| {
+            e.security.dacl.owner = ALICE.to_string()
+        }),
+        ("null DACL", |e| e.security.dacl.aces = None),
+        ("reparse point", |e| e.security.is_reparse_point = true),
+        ("本当のパスが違う", |e| {
+            e.real = Some(PathBuf::from(r"C:\elsewhere"))
+        }),
+    ];
+    for target in &targets {
+        for (what, change) in &changes {
+            let mut ops = with_children();
+            change(entry_mut(&mut ops, target));
+            let name = format!("{}（{what}）", target.display());
+            let err = load(&ops, &CliArgs::default()).unwrap_err();
+            match &err {
+                PlaceError::UnprotectedChild { path, problems } => {
+                    assert_eq!(path, target, "{name}");
+                    assert!(!problems.is_empty(), "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+            assert!(
+                !ops.calls().iter().any(|call| call.starts_with("read")),
+                "{name}: 保護されていない子があるのに設定を読んだ"
+            );
+            let lines = err.lines();
+            assert!(lines.iter().any(|l| l.starts_with("  - ")), "{name}");
+            assert!(lines.iter().any(|l| l.contains(PREPARE_COMMAND)), "{name}");
+        }
+    }
+    // ハードリンクのファイル（DB・ログ）も断る。
+    for target in [
+        place().join(db),
+        place().join(LOGS_DIR).join(SERVICE_LOG_FILE_NAME),
+    ] {
+        let mut ops = with_children();
+        entry_mut(&mut ops, &target).security.links = 2;
+        match load(&ops, &CliArgs::default()).unwrap_err() {
+            PlaceError::UnprotectedChild { problems, .. } => assert!(
+                problems.contains(&Problem::Exposure(Exposure::HardLinked(2))),
+                "{problems:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    // DB がフォルダ・logs がファイルなど、種類の違う物も断る。
+    let mut ops = with_children();
+    entry_mut(&mut ops, &place().join(db)).security.is_dir = true;
+    assert!(matches!(
+        load(&ops, &CliArgs::default()).unwrap_err(),
+        PlaceError::UnprotectedChild { .. }
+    ));
+    let mut ops = with_children();
+    entry_mut(&mut ops, &place().join(LOGS_DIR)).security.is_dir = false;
+    assert!(matches!(
+        load(&ops, &CliArgs::default()).unwrap_err(),
+        PlaceError::UnprotectedChild { .. }
+    ));
+}
+
+#[test]
+fn a_readable_db_guides_the_password_change() {
+    let mut ops = with_children();
+    entry_mut(&mut ops, &place().join(crate::store::DB_FILE_NAME))
+        .security
+        .dacl
+        .aces
+        .as_mut()
+        .unwrap()
+        .push(allows(USERS));
+    let lines = load(&ops, &CliArgs::default())
+        .unwrap_err()
+        .lines()
+        .join("\n");
+    assert!(lines.contains("パスワード"), "{lines}");
+}
+
+#[test]
+fn the_children_of_a_data_dir_elsewhere_are_checked() {
+    let conf_dir = root().join("conf");
+    let data_dir = root().join("data");
+    let conf = conf_dir.join("alarm.toml");
+    let body = format!("data_dir = '{}'\n", data_dir.display());
+    let mut ops = FakeOps::default().with_file(conf.clone(), &body);
+    ops.dirs.insert(conf_dir, Ok(Entry::dir()));
+    ops.dirs.insert(data_dir.clone(), Ok(Entry::dir()));
+    let db = data_dir.join(crate::store::DB_FILE_NAME);
+    let mut exposed = Entry::file("");
+    exposed.security.dacl.owner = ALICE.to_string();
+    ops.files.insert(db.clone(), Ok(exposed));
+    let cli = CliArgs {
+        config: Some(conf),
+        data_dir: None,
+    };
+    let err = load_protected(&ops, &cli, no_program_data).unwrap_err();
+    assert!(
+        matches!(&err, PlaceError::UnprotectedChild { path, .. } if path == &db),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_child_that_cannot_be_opened_is_not_called_protected() {
+    let db = place().join(crate::store::DB_FILE_NAME);
+    for error in [
+        OpenError::InUse,
+        OpenError::Denied,
+        OpenError::Other("x".into()),
+    ] {
+        let mut ops = with_children();
+        ops.files.insert(db.clone(), Err(error.clone()));
+        let err = load(&ops, &CliArgs::default()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PlaceError::Unverifiable { .. } | PlaceError::AccessDenied { .. }
+            ),
+            "{error:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_too_deep_tree_is_not_called_protected() {
+    let mut ops = with_children();
+    let mut dir = place().join(BACKUPS_DIR);
+    for depth in 0..=MAX_TREE_DEPTH {
+        dir = dir.join(format!("d{depth}"));
+        ops.dirs.insert(dir.clone(), Ok(Entry::dir()));
+    }
+    let err = load(&ops, &CliArgs::default()).unwrap_err();
+    assert!(matches!(err, PlaceError::Unverifiable { .. }), "{err:?}");
+}
+
+#[test]
+fn check_place_checks_the_folder_the_config_and_the_children() {
+    assert!(check_place(&with_children(), &place()).is_ok());
+    // 設定ファイルは設定ファイルとして案内する。
+    let mut ops = with_children();
+    entry_mut(&mut ops, &place().join(CONFIG_FILE_NAME))
+        .security
+        .dacl
+        .owner = ALICE.to_string();
+    assert!(matches!(
+        check_place(&ops, &place()).unwrap_err(),
+        PlaceError::Unprotected { .. }
+    ));
+    // 既存のログが保護されていなければ断る（サービスが追記する前）。
+    let mut ops = with_children();
+    let log = place().join(LOGS_DIR).join(SERVICE_LOG_FILE_NAME);
+    entry_mut(&mut ops, &log)
+        .security
+        .dacl
+        .aces
+        .as_mut()
+        .unwrap()
+        .push(allows(USERS));
+    assert!(matches!(
+        check_place(&ops, &place()).unwrap_err(),
+        PlaceError::UnprotectedChild { path, .. } if path == log
+    ));
+    // 中身は読まない。
+    assert!(!ops.calls().iter().any(|c| c.starts_with("read")));
 }

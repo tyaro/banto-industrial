@@ -31,6 +31,30 @@
 //! 3. データのフォルダが設定ファイルのフォルダと違えば、そのフォルダにも 1 と同じ確かめ。
 //!    データのフォルダは無ければ断る（作るのは `install`・`prepare-place`。継承の ACL で
 //!    作らない）。
+//! 4. 1 と 3 で確かめたフォルダの中の**機微な子**（下の表）も、握ったフォルダのハンドルを基準に
+//!    辿らずに開き、**開いた同じハンドルで** 1・2 と同じ規則（[`handle_problems`]）で確かめる。
+//!    無い子は飛ばし、1 つでも保護されていなければ断る（[`PlaceError::UnprotectedChild`]）。
+//!    親のフォルダが保護されていても、前からある子の所有者・DACL・ハードリンクは別に残るため
+//!    （#1493 の Codex P1・オーナー P2）。
+//!
+//! ## 機微な子（[`sensitive_children`]）
+//!
+//! | 子 | 種類 | 開く物 |
+//! | --- | --- | --- |
+//! | `alarm-server.db` | ファイル | `store::open`（利用者・パスワードの hash・セッション・履歴） |
+//! | `alarm-server.db-wal`・`-shm` | ファイル | SQLite（WAL） |
+//! | `alarm-server.db-journal` | ファイル | SQLite（ロールバックの journal。WAL でない開き方で残った物） |
+//! | `alarm-server.lock` | ファイル | 二重起動の診断ファイル（`lock`、パスで書く） |
+//! | `backups\`（中のすべて） | 木 | `restore`（`backups\alarm-server.db\` の予約・`pre-restore-*` の控え） |
+//! | `logs\`（中のすべて） | 木 | サービスのログ（`logs\banto-alarm-server-service.log`） |
+//!
+//! 確かめは属性と記述子だけを読む開き方（[`PlaceOps::open_child`]、共有は読み書き）なので、
+//! 動いているサービスの DB・ログと両立する。木は [`MAX_TREE_DEPTH`] 段まで。
+//!
+//! **SQLite の `-wal`・`-shm`・`-journal`**: 開く前に在る物は上で確かめる。開いた後に SQLite が
+//! 作る物は、確かめた（SYSTEM・Administrators だけの、継承する ACE の）フォルダの中にパスで
+//! 作られるので継承の ACL で守られ、作れるのも SYSTEM・Administrators だけ（一般の利用者は
+//! 先回りして名前を置けない）。次の起動でまた確かめる。
 //!
 //! 理由はすべて 1 行ずつ返す（[`PlaceError::lines`]）。OS を触る操作は [`PlaceOps`] を通す
 //! （Windows の実装は [`win::WindowsPlaceOps`]、試験は偽物）。非 Windows ではこの確かめが
@@ -49,10 +73,14 @@
 //! `install` と `prepare-place` が呼ぶ。置き場が無ければ SYSTEM・Administrators だけの保護
 //! された DACL を**作るのと同時に**付けて作る。あれば、所有者が SYSTEM・Administrators・
 //! TrustedInstaller・昇格した本人のどれかのときだけ、保護された DACL と所有者
-//! Administrators を書き直す（一般の利用者が先に作った置き場は乗っ取らずに断る）。中に
-//! 設定ファイルがあれば、そのハンドルに同じ形（ファイル用）を書く（管理者がメモ帳で編集すると
-//! 所有者がその管理者になり、起動の確かめで断られるため。サイドカーの `prepare-sink-config` と
-//! 同じ）。
+//! Administrators を書き直す（一般の利用者が先に作った置き場は乗っ取らずに断る）。中の
+//! 設定ファイルと機微な子（上の表。木は中のすべて）にも、**同じ規則**（[`win::fix_refusal`]）で
+//! 同じ形（ファイル用・フォルダ用）を書く（管理者がメモ帳で編集すると所有者がその管理者になり、
+//! 起動の確かめで断られるため。サイドカーの `prepare-sink-config` と同じ）。書く前に全部を
+//! 開いて確かめ、リンク・ハードリンク・種類の違う物・所有者が SYSTEM・Administrators・
+//! TrustedInstaller・昇格した本人以外の物が 1 つでもあれば、**何も書かずに**断る。使用中
+//! （警報サーバーが動いている）も断る。書いた後はハンドルを閉じ、読む側と同じ確かめ
+//! （[`check_place`]）に通ってから「整えました」と言う。
 
 use std::path::{Path, PathBuf};
 
@@ -69,6 +97,13 @@ pub const LOGS_DIR: &str = "logs";
 
 /// サービスのログのファイル名（[`LOGS_DIR`] の中）。
 pub const SERVICE_LOG_FILE_NAME: &str = "banto-alarm-server-service.log";
+
+/// 置き場の中の、バックアップ・復元の子のフォルダ（banto の `BackupService` が
+/// `backups\alarm-server.db\` に復元の予約と `pre-restore-*` の控えを置く）。
+pub const BACKUPS_DIR: &str = "backups";
+
+/// 機微な子の木（[`ChildKind::Tree`]）を確かめる・直す深さの上限（これより深い物があれば断る）。
+pub const MAX_TREE_DEPTH: usize = 4;
 
 /// 設定ファイルの大きさの上限（これを超えるものは読まずに断る。サイドカーと同じ）。
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
@@ -188,6 +223,72 @@ pub trait PlaceOps {
     fn file_security(&self, file: &Self::File) -> FileSecurity;
     /// 開いたハンドルのまま、先頭から `max_len` バイトまで読む（超えたら理由）。
     fn read(&self, file: &mut Self::File, max_len: usize) -> Result<Vec<u8>, String>;
+    /// フォルダのハンドルを基準に、名前 1 要素の子を辿らずに、**属性と記述子を読むためだけに**
+    /// 開く（無ければ `Ok(None)`）。種類を問わず（ファイルでもフォルダでもリンクでも）そのものを
+    /// 開き、返すのはフォルダと同じ型（[`PlaceOps::dir_final_path`]・[`PlaceOps::dir_security`]・
+    /// フォルダなら中の子をさらに開ける）。中身は読まない。共有は読み書き（削除なし）なので、
+    /// 動いている SQLite・ログの書き手と両立する（機微な子の確かめ。モジュール doc）。
+    fn open_child(&self, dir: &Self::Dir, name: &str) -> Result<Option<Self::Dir>, OpenError>;
+    /// フォルダの中の子の名前（`.`・`..` を除く。並びは名前の順）。
+    fn child_names(&self, dir: &Self::Dir) -> Result<Vec<String>, String>;
+}
+
+/// 開いたハンドルに期待する種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// フォルダ。
+    Dir,
+    /// ファイル。
+    File,
+    /// どちらでもよい（機微な子の木の中）。
+    Any,
+}
+
+/// 開いたハンドルの本当のパスと記述子が、保護された置き場・子の形か（純関数）。設定ファイル・
+/// 置き場・機微な子・サービスのログの**共通の規則**: 本当のパスが期待と同じ、種類が期待どおり、
+/// [`exposure`] が空（所有者が SYSTEM・Administrators・TrustedInstaller、それ以外への許可が
+/// 無い、null DACL でない、reparse point でない、ファイルならハードリンクでない）。
+pub fn handle_problems(
+    expected: &Path,
+    real: &Path,
+    security: &FileSecurity,
+    expect: Expect,
+) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    if !paths_match(real, expected) {
+        problems.push(Problem::RealPathDiffers(real.to_path_buf()));
+    }
+    match expect {
+        Expect::Dir if !security.is_dir => problems.push(Problem::NotADirectory),
+        Expect::File if security.is_dir => problems.push(Problem::IsADirectory),
+        _ => {}
+    }
+    problems.extend(exposure(security).into_iter().map(Problem::Exposure));
+    problems
+}
+
+/// 機微な子の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildKind {
+    /// ファイル 1 つ。
+    File,
+    /// フォルダと、中のすべて（[`MAX_TREE_DEPTH`] まで）。
+    Tree,
+}
+
+/// 置き場として確かめるフォルダ（設定ファイルのフォルダ・データのフォルダ）の中の、警報
+/// サーバーが開く機微な子（モジュール doc「機微な子」の表）。無い子は飛ばす。
+pub fn sensitive_children() -> Vec<(String, ChildKind)> {
+    let db = crate::store::DB_FILE_NAME;
+    vec![
+        (db.to_string(), ChildKind::File),
+        (format!("{db}-wal"), ChildKind::File),
+        (format!("{db}-shm"), ChildKind::File),
+        (format!("{db}-journal"), ChildKind::File),
+        (crate::lock::LOCK_FILE_NAME.to_string(), ChildKind::File),
+        (BACKUPS_DIR.to_string(), ChildKind::Tree),
+        (LOGS_DIR.to_string(), ChildKind::Tree),
+    ]
 }
 
 /// 置き場の確かめ・設定の読み込みの失敗。
@@ -209,6 +310,11 @@ pub enum PlaceError {
     Unverifiable { path: PathBuf, reason: String },
     #[error("{path} が保護されていません")]
     Unprotected {
+        path: PathBuf,
+        problems: Vec<Problem>,
+    },
+    #[error("置き場の中の {path} が保護されていません")]
+    UnprotectedChild {
         path: PathBuf,
         problems: Vec<Problem>,
     },
@@ -236,6 +342,23 @@ impl PlaceError {
                     lines.push(
                         "ほかの利用者が設定ファイルを読めた可能性があります。[hub].api_key は Hub で失効させて\
                          発行し直してください"
+                            .to_string(),
+                    );
+                }
+            }
+            Self::UnprotectedChild { problems, .. } => {
+                lines.extend(problems.iter().map(|p| format!("  - {}", p.text())));
+                lines.push(format!(
+                    "置き場の中の DB・ログ・バックアップも SYSTEM と Administrators だけが開ける形でなければ\
+                     起動しません。既定の置き場なら、警報サーバーを止めてから管理者の PowerShell で \
+                     `{PREPARE_COMMAND}` を実行して整えます（リンク・ハードリンク・一般の利用者が所有する物は\
+                     直さずに断るので、中を確かめて取り除きます）"
+                ));
+                if problems.iter().any(Problem::may_have_leaked) {
+                    lines.push(
+                        "ほかの利用者が DB・ログ・バックアップ（パスワードの hash・セッション・警報の履歴）を\
+                         読み書きできた可能性があります。利用者のパスワードの変更と、履歴・監査の確かめを\
+                         検討してください"
                             .to_string(),
                     );
                 }
@@ -288,20 +411,13 @@ fn check_dir<O: PlaceOps>(ops: &O, dir: &Path) -> Result<CheckedDir<O::Dir>, Pla
         Err(error) => return Err(open_error(dir, error)),
     };
     let real = ops.dir_final_path(&handle);
-    let mut problems = Vec::new();
-    if !paths_match(&real, dir) {
-        problems.push(Problem::RealPathDiffers(real.clone()));
-    }
     let security = ops
         .dir_security(&handle)
         .map_err(|reason| PlaceError::Unverifiable {
             path: dir.to_path_buf(),
             reason,
         })?;
-    if !security.is_dir {
-        problems.push(Problem::NotADirectory);
-    }
-    problems.extend(exposure(&security).into_iter().map(Problem::Exposure));
+    let problems = handle_problems(dir, &real, &security, Expect::Dir);
     if !problems.is_empty() {
         return Err(PlaceError::Unprotected {
             path: dir.to_path_buf(),
@@ -326,16 +442,9 @@ fn read_checked_file<O: PlaceOps>(
         Err(OpenError::InUse) => return Err(PlaceError::FileInUse { path }),
         Err(error) => return Err(open_error(&path, error)),
     };
-    let mut problems = Vec::new();
     let real = ops.file_final_path(&file);
-    if !paths_match(&real, &dir.real.join(name)) {
-        problems.push(Problem::RealPathDiffers(real));
-    }
     let security = ops.file_security(&file);
-    if security.is_dir {
-        problems.push(Problem::IsADirectory);
-    }
-    problems.extend(exposure(&security).into_iter().map(Problem::Exposure));
+    let problems = handle_problems(&dir.real.join(name), &real, &security, Expect::File);
     if !problems.is_empty() {
         return Err(PlaceError::Unprotected { path, problems });
     }
@@ -351,6 +460,78 @@ fn read_checked_file<O: PlaceOps>(
         message: "UTF-8 ではありません".to_string(),
     })?;
     Ok(Some(text))
+}
+
+/// 確かめたフォルダの中の機微な子を確かめる（モジュール doc「機微な子」）。中身は読まない。
+fn check_children<O: PlaceOps>(
+    ops: &O,
+    dir: &CheckedDir<O::Dir>,
+    dir_path: &Path,
+) -> Result<(), PlaceError> {
+    for (name, kind) in sensitive_children() {
+        let expect = match kind {
+            ChildKind::File => Expect::File,
+            ChildKind::Tree => Expect::Dir,
+        };
+        check_child(ops, &dir.handle, &dir.real, dir_path, &name, expect, 0)?;
+    }
+    Ok(())
+}
+
+/// 子 1 つを開いたハンドルで確かめ、フォルダなら中も確かめる（無ければ何もしない）。
+fn check_child<O: PlaceOps>(
+    ops: &O,
+    parent: &O::Dir,
+    parent_real: &Path,
+    parent_path: &Path,
+    name: &str,
+    expect: Expect,
+    depth: usize,
+) -> Result<(), PlaceError> {
+    let path = parent_path.join(name);
+    let handle = match ops.open_child(parent, name) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return Ok(()),
+        Err(error) => return Err(open_error(&path, error)),
+    };
+    let real = ops.dir_final_path(&handle);
+    let security = ops
+        .dir_security(&handle)
+        .map_err(|reason| PlaceError::Unverifiable {
+            path: path.clone(),
+            reason,
+        })?;
+    let expected = parent_real.join(name);
+    let problems = handle_problems(&expected, &real, &security, expect);
+    if !problems.is_empty() {
+        return Err(PlaceError::UnprotectedChild { path, problems });
+    }
+    if security.is_dir {
+        if depth >= MAX_TREE_DEPTH {
+            return Err(PlaceError::Unverifiable {
+                path,
+                reason: format!("フォルダが {MAX_TREE_DEPTH} 段より深く入れ子になっています"),
+            });
+        }
+        let names = ops
+            .child_names(&handle)
+            .map_err(|reason| PlaceError::Unverifiable {
+                path: path.clone(),
+                reason,
+            })?;
+        for child in names {
+            check_child(
+                ops,
+                &handle,
+                &expected,
+                &path,
+                &child,
+                Expect::Any,
+                depth + 1,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// 保護を確かめるパスの形（絶対パス・`.`/`..` なし）。
@@ -415,6 +596,7 @@ pub fn load_protected<O: PlaceOps>(
     };
 
     let dir = check_dir(ops, &config_dir)?;
+    check_children(ops, &dir, &config_dir)?;
     let text = read_checked_file(ops, &dir, &config_dir, &config_name)?;
     drop(dir);
     let config_path = config_dir.join(&config_name);
@@ -430,14 +612,33 @@ pub fn load_protected<O: PlaceOps>(
     // 3. データのフォルダ（設定ファイルのフォルダと同じなら確かめ済み）。
     if !paths_match(&config.data_dir, &config_dir) {
         check_path_form(&config.data_dir)?;
-        drop(check_dir(ops, &config.data_dir)?);
+        let data = check_dir(ops, &config.data_dir)?;
+        check_children(ops, &data, &config.data_dir)?;
     }
     Ok(config)
 }
 
-/// 置き場のフォルダだけを確かめる（サービスがログを開く前。中身は読まない）。
-pub fn check_place_dir<O: PlaceOps>(ops: &O, dir: &Path) -> Result<(), PlaceError> {
-    check_dir(ops, dir).map(drop)
+/// 置き場のフォルダと、中の設定ファイル・機微な子をすべて確かめる（中身は読まない）。サービスが
+/// ログを開く前と、`prepare-place` が整えた後の確かめ（「保護された」と報告する前）に使う。
+pub fn check_place<O: PlaceOps>(ops: &O, dir: &Path) -> Result<(), PlaceError> {
+    let checked = check_dir(ops, dir)?;
+    check_children(ops, &checked, dir)?;
+    check_child(
+        ops,
+        &checked.handle,
+        &checked.real,
+        dir,
+        CONFIG_FILE_NAME,
+        Expect::File,
+        0,
+    )
+    .map_err(|err| match err {
+        // 設定ファイルは「置き場の中の子」ではなく設定ファイルとして案内する。
+        PlaceError::UnprotectedChild { path, problems } => {
+            PlaceError::Unprotected { path, problems }
+        }
+        other => other,
+    })
 }
 
 /// 実行ファイルの入口: `protection` に従って設定を読む（[`Protection::Skipped`] は
@@ -471,7 +672,10 @@ pub mod win {
     use banto_safe_root::guard::paths_match;
     use banto_safe_root::{DirAccess, SafeRootError};
 
-    use super::{exposure_text, OpenError, PlaceOps, CONFIG_FILE_NAME, PRODUCT_DIR};
+    use super::{
+        exposure_text, sensitive_children, ChildKind, OpenError, PlaceOps, CONFIG_FILE_NAME,
+        MAX_TREE_DEPTH, PRODUCT_DIR,
+    };
 
     /// 本番の操作（`banto_safe_root::acl` の部品）。読むだけなので、フォルダは読み取り専用の
     /// pin で開く。
@@ -492,6 +696,24 @@ pub mod win {
             } => OpenError::Denied,
             other => OpenError::Other(other.to_string()),
         }
+    }
+
+    /// フォルダの中の子の名前（`.`・`..` を除き、名前の順）。握ったフォルダの本当のパスで
+    /// 列挙する（名前だけを使い、開くのは握ったハンドルを基準に辿らずに）。
+    fn list_names(dir: &PinnedDir) -> Result<Vec<String>, String> {
+        let mut names = Vec::new();
+        let entries = std::fs::read_dir(dir.final_path())
+            .map_err(|err| format!("中を一覧にできません: {err}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("中を一覧にできません: {err}"))?;
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| format!("名前を読めない子があります（{name:?}）"))?;
+            names.push(name.to_string());
+        }
+        names.sort();
+        Ok(names)
     }
 
     impl PlaceOps for WindowsPlaceOps {
@@ -529,6 +751,16 @@ pub mod win {
         fn read(&self, file: &mut PinnedFile, max_len: usize) -> Result<Vec<u8>, String> {
             file.read_to_end(max_len).map_err(|err| err.to_string())
         }
+
+        // 読み取り専用の pin（`READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY`、
+        // 共有は読み書き・削除なし、`FILE_OPEN_REPARSE_POINT`）は種類を問わずそのものを開く。
+        fn open_child(&self, dir: &PinnedDir, name: &str) -> Result<Option<PinnedDir>, OpenError> {
+            dir.open_child_dir_read_only(name).map_err(open_error)
+        }
+
+        fn child_names(&self, dir: &PinnedDir) -> Result<Vec<String>, String> {
+            list_names(dir)
+        }
     }
 
     /// 既知のフォルダの ProgramData（環境変数 `ProgramData` は読まない）。
@@ -544,6 +776,167 @@ pub mod win {
             || owner == ADMINISTRATORS_SID
             || owner == TRUSTED_INSTALLER_SID
             || current_user == Some(owner)
+    }
+
+    /// 置き場・中の子に期待する種類（[`fix_refusal`] の入力）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FixKind {
+        /// フォルダ（置き場・木の根）。
+        Dir,
+        /// ファイル（設定ファイル・DB など）。
+        File,
+        /// どちらでもよい（木の中）。
+        Any,
+    }
+
+    /// [`prepare_place`] がこの物の所有者と DACL を書き直してよいか（純関数）。断るなら理由。
+    /// 設定ファイル・置き場・機微な子に**同じ規則**: リンク（reparse point）・ハードリンク・
+    /// 種類の違う物、今の所有者が SYSTEM・Administrators・TrustedInstaller・昇格した本人以外の
+    /// 物は、何も変えずに断る（一般の利用者が作った物を乗っ取って「保護された」と言わない）。
+    pub fn fix_refusal(
+        kind: FixKind,
+        security: &FileSecurity,
+        current_user: Option<&str>,
+    ) -> Option<String> {
+        if security.is_reparse_point {
+            return Some("ジャンクション・シンボリックリンクなど（reparse point）です".to_string());
+        }
+        match kind {
+            FixKind::Dir if !security.is_dir => {
+                return Some("フォルダではありません".to_string());
+            }
+            FixKind::File if security.is_dir => {
+                return Some("ファイルではなくフォルダです".to_string());
+            }
+            _ => {}
+        }
+        if !security.is_dir && security.links > 1 {
+            return Some(exposure_text(&banto_safe_root::acl::Exposure::HardLinked(
+                security.links,
+            )));
+        }
+        let owner = security.dacl.owner.as_str();
+        if !owner_may_be_taken_over(owner, current_user) {
+            return Some(format!(
+                "所有者（{owner}）が SYSTEM・Administrators・あなたではありません（一般の利用者が作った\
+                 可能性があります）"
+            ));
+        }
+        None
+    }
+
+    /// 書き直す子 1 つ（全部を確かめ終えるまでハンドルを持ち続け、その間はほかの誰も消す・
+    /// 名前を変える・書き込みに開くことができない）。
+    enum Target {
+        Dir(PinnedDir, PathBuf),
+        File(PinnedFile, PathBuf),
+    }
+
+    /// 書き直す前の確かめの結果。
+    #[derive(Default)]
+    struct Plan {
+        targets: Vec<Target>,
+        refusals: Vec<String>,
+    }
+
+    fn sharing_hint(err: &SafeRootError) -> &'static str {
+        match err {
+            SafeRootError::Io {
+                os_error: Some(ERROR_SHARING_VIOLATION),
+                ..
+            } => "（使用中です。警報サーバーのサービスを止めてから、もう一度実行します）",
+            _ => "",
+        }
+    }
+
+    /// `parent` の中のファイル `name` を、記述子を書くために開いて確かめ、計画に足す（無ければ
+    /// 何もしない）。
+    fn plan_file(
+        parent: &PinnedDir,
+        path: &Path,
+        name: &str,
+        kind: FixKind,
+        me: Option<&str>,
+        plan: &mut Plan,
+    ) {
+        match parent.open_child_file_for_update(name) {
+            Ok(None) => {}
+            Ok(Some(file)) => match fix_refusal(kind, file.security(), me) {
+                Some(reason) => plan.refusals.push(format!("{}: {reason}", path.display())),
+                None => plan.targets.push(Target::File(file, path.to_path_buf())),
+            },
+            Err(err) => {
+                let hint = sharing_hint(&err);
+                plan.refusals
+                    .push(format!("{} を開けません: {err}{hint}", path.display()));
+            }
+        }
+    }
+
+    /// `parent` の中の `name` を木として確かめ、計画に足す（無ければ何もしない）。フォルダなら
+    /// 中のすべてを [`MAX_TREE_DEPTH`] まで、ファイルなら [`plan_file`] と同じ。
+    fn plan_tree(
+        parent: &PinnedDir,
+        path: &Path,
+        name: &str,
+        kind: FixKind,
+        me: Option<&str>,
+        depth: usize,
+        plan: &mut Plan,
+    ) {
+        let dir = match parent.open_child_dir(name) {
+            Ok(None) => return,
+            Ok(Some(dir)) => dir,
+            Err(err) => {
+                let hint = sharing_hint(&err);
+                plan.refusals
+                    .push(format!("{} を開けません: {err}{hint}", path.display()));
+                return;
+            }
+        };
+        let info = dir.info();
+        if !info.is_dir && !info.is_reparse_point {
+            // ファイル: 記述子を書くための開き方で開き直して確かめる。
+            drop(dir);
+            plan_file(parent, path, name, kind, me, plan);
+            return;
+        }
+        let security = match dir.security() {
+            Ok(security) => security,
+            Err(err) => {
+                plan.refusals
+                    .push(format!("{} を確かめられません: {err}", path.display()));
+                return;
+            }
+        };
+        if let Some(reason) = fix_refusal(kind, &security, me) {
+            plan.refusals.push(format!("{}: {reason}", path.display()));
+            return;
+        }
+        if depth >= MAX_TREE_DEPTH {
+            plan.refusals.push(format!(
+                "{}: フォルダが {MAX_TREE_DEPTH} 段より深く入れ子になっています",
+                path.display()
+            ));
+            return;
+        }
+        match list_names(&dir) {
+            Ok(names) => {
+                for child in names {
+                    plan_tree(
+                        &dir,
+                        &path.join(&child),
+                        &child,
+                        FixKind::Any,
+                        me,
+                        depth + 1,
+                        plan,
+                    );
+                }
+            }
+            Err(reason) => plan.refusals.push(format!("{}: {reason}", path.display())),
+        }
+        plan.targets.push(Target::Dir(dir, path.to_path_buf()));
     }
 
     /// 既定の置き場を作る・直す（モジュール doc「置き場を作る・直す」）。昇格した管理者の
@@ -569,88 +962,148 @@ pub mod win {
             )));
         }
         let access = DirAccess::service_only();
+        let me = banto_safe_root::acl::current_user_sid().ok();
+        let me = me.as_ref().map(|sid| sid.as_str());
         let mut lines = Vec::new();
-        let dir = match parent
+        let (dir, created) = match parent
             .create_child_dir(PRODUCT_DIR, Some(&access))
             .map_err(|err| fail(format!("{} を作れません: {err}", place.display())))?
         {
-            Some(dir) => {
-                // 作るのと同時に DACL は付くが、所有者は作った本人になりうる（「作成者を所有者に」の
-                // PC）ので、所有者 Administrators をこのハンドルで書き直す（サイドカーの試験と同じ）。
-                dir.reset_acl(&access, Recurse::ObjectOnly).map_err(|err| {
-                    fail(format!(
-                        "{} の所有者を書き直せません: {err}",
-                        place.display()
-                    ))
-                })?;
-                lines.push(format!(
-                    "置き場 {} を SYSTEM と Administrators だけが開ける形で作りました",
-                    place.display()
-                ));
-                dir
-            }
+            Some(dir) => (dir, true),
             None => {
                 let dir = parent
                     .open_child_dir(PRODUCT_DIR)
                     .map_err(|err| fail(format!("{} を開けません: {err}", place.display())))?
                     .ok_or_else(|| fail(format!("{} を開けません", place.display())))?;
-                let info = dir.info();
-                if info.is_reparse_point || !info.is_dir {
-                    return Err(fail(format!(
-                        "{} がフォルダではないかジャンクションなどです。何も変えていません",
-                        place.display()
-                    )));
-                }
-                let me = banto_safe_root::acl::current_user_sid().ok();
-                if !owner_may_be_taken_over(&info.owner, me.as_ref().map(|sid| sid.as_str())) {
-                    return Err(fail(format!(
-                        "{} の所有者（{}）が SYSTEM・Administrators・あなたではありません。一般の利用者が\
-                         先に作った可能性があるので、何も変えていません（中を確かめて消してから、もう一度\
-                         実行します）",
-                        place.display(),
-                        info.owner
-                    )));
-                }
-                dir.reset_acl(&access, Recurse::ObjectOnly).map_err(|err| {
-                    fail(format!(
-                        "{} の ACL を書き直せません: {err}",
-                        place.display()
-                    ))
+                let security = dir.security().map_err(|err| {
+                    fail(format!("{} を確かめられません: {err}", place.display()))
                 })?;
-                lines.push(format!(
-                    "置き場 {} を SYSTEM と Administrators だけが開ける形に整えました",
-                    place.display()
-                ));
-                dir
+                if let Some(reason) = fix_refusal(FixKind::Dir, &security, me) {
+                    return Err(fail(format!(
+                        "{}: {reason}。何も変えていません（中を確かめて消してから、もう一度実行します）",
+                        place.display()
+                    )));
+                }
+                (dir, false)
             }
         };
-        if let Some(file) = dir
-            .open_child_file_for_update(CONFIG_FILE_NAME)
-            .map_err(|err| fail(format!("設定ファイル {CONFIG_FILE_NAME} を開けません（ほかのプログラムが開いていれば閉じます）: {err}")))?
-        {
-            let security = file.security();
-            if security.is_reparse_point || security.is_dir || security.links > 1 {
-                return Err(fail(format!(
-                    "設定ファイル {} がリンク・フォルダ・ハードリンクです。書き直していません",
-                    place.join(CONFIG_FILE_NAME).display()
-                )));
+
+        // 中の子（設定ファイル・機微な子）を、何も書かずに全部確かめる。1 つでも直せない物が
+        // あれば、置き場も子も何も変えずに断る。
+        let mut plan = Plan::default();
+        if !created {
+            plan_file(
+                &dir,
+                &place.join(CONFIG_FILE_NAME),
+                CONFIG_FILE_NAME,
+                FixKind::File,
+                me,
+                &mut plan,
+            );
+            for (name, kind) in sensitive_children() {
+                let path = place.join(&name);
+                match kind {
+                    ChildKind::File => plan_file(&dir, &path, &name, FixKind::File, me, &mut plan),
+                    ChildKind::Tree => {
+                        plan_tree(&dir, &path, &name, FixKind::Dir, me, 0, &mut plan);
+                    }
+                }
             }
-            file.reset_acl().map_err(|err| {
-                let detail = match &err {
-                    SafeRootError::Exposed(found) => found
-                        .iter()
-                        .map(exposure_text)
-                        .collect::<Vec<_>>()
-                        .join("・"),
-                    other => other.to_string(),
-                };
-                fail(format!("設定ファイルの ACL を書き直せません: {detail}"))
-            })?;
+        }
+        if !plan.refusals.is_empty() {
+            let mut refused = vec![format!(
+                "置き場 {} の中に整え直せない物があるので、何も変えていません:",
+                place.display()
+            )];
+            refused.extend(plan.refusals.iter().map(|line| format!("  - {line}")));
+            refused.push(
+                "リンク・ハードリンク・一般の利用者が所有する物は直しません。中を確かめて取り除いて\
+                 から、もう一度実行します"
+                    .to_string(),
+            );
+            return Err(refused);
+        }
+
+        // 置き場そのもの（作ったときも、所有者は作った本人になりうる - 「作成者を所有者に」の
+        // PC - ので、所有者 Administrators をこのハンドルで書き直す。サイドカーの試験と同じ）。
+        dir.reset_acl(&access, Recurse::ObjectOnly).map_err(|err| {
+            fail(format!(
+                "{} の所有者と ACL を書き直せません: {err}",
+                place.display()
+            ))
+        })?;
+        lines.push(if created {
+            format!(
+                "置き場 {} を SYSTEM と Administrators だけが開ける形で作りました",
+                place.display()
+            )
+        } else {
+            format!(
+                "置き場 {} を SYSTEM と Administrators だけが開ける形に整えました",
+                place.display()
+            )
+        });
+        let mut children = 0usize;
+        for target in &plan.targets {
+            match target {
+                Target::Dir(child, path) => {
+                    child
+                        .reset_acl(&access, Recurse::ObjectOnly)
+                        .map_err(|err| {
+                            fail(format!(
+                                "{} の所有者と ACL を書き直せません: {err}",
+                                path.display()
+                            ))
+                        })?;
+                    children += 1;
+                }
+                Target::File(file, path) => {
+                    file.reset_acl().map_err(|err| {
+                        let detail = match &err {
+                            SafeRootError::Exposed(found) => found
+                                .iter()
+                                .map(exposure_text)
+                                .collect::<Vec<_>>()
+                                .join("・"),
+                            other => other.to_string(),
+                        };
+                        fail(format!(
+                            "{} の所有者と ACL を書き直せません: {detail}",
+                            path.display()
+                        ))
+                    })?;
+                    if path.file_name().and_then(|n| n.to_str()) == Some(CONFIG_FILE_NAME)
+                        && path.parent() == Some(place.as_path())
+                    {
+                        lines.push(format!(
+                            "設定ファイル {} を SYSTEM と Administrators だけが開ける形に整えました",
+                            path.display()
+                        ));
+                    } else {
+                        children += 1;
+                    }
+                }
+            }
+        }
+        if children > 0 {
             lines.push(format!(
-                "設定ファイル {} を SYSTEM と Administrators だけが開ける形に整えました",
-                place.join(CONFIG_FILE_NAME).display()
+                "置き場の中の DB・ログ・バックアップなど {children} 個を SYSTEM と Administrators だけが\
+                 開ける形に整えました"
             ));
         }
+        // ハンドルを閉じてから、読む側と同じ確かめを通す（通らなければ「保護された」と言わない）。
+        drop(plan);
+        drop(dir);
+        drop(parent);
+        super::check_place(&WindowsPlaceOps, &place).map_err(|err| {
+            let mut refused = vec![format!(
+                "置き場 {} を整えましたが、確かめに通りません（ほかのプロセスが同時に書き換えた\
+                 可能性があります）:",
+                place.display()
+            )];
+            refused.extend(err.lines());
+            refused
+        })?;
         Ok(lines)
     }
 }

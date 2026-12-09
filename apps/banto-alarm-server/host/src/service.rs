@@ -32,10 +32,13 @@
 //!
 //! サービスにはコンソールが無いので、core と依存 crate の `eprintln!`（標準出力・標準エラー出力）を
 //! 置き場の `logs\banto-alarm-server-service.log` へ向け直す（`SetStdHandle`。Rust の標準出力・
-//! 標準エラー出力は書くたびに `GetStdHandle` を呼ぶ。ChronoGazer の `stdio_log` と同じ前提）。置き場が
-//! 保護されているのを確かめてから開く（LocalSystem が、一般の利用者の作ったリンクの先へ追記しない
-//! ため）。確かめられなければログは開かず、SCM の終了コード 2 だけが残る（管理者の PowerShell で
-//! `banto-alarm-server run` を実行すると、同じ確かめの理由がコンソールに出る）。行ごとの時刻は
+//! 標準エラー出力は書くたびに `GetStdHandle` を呼ぶ。ChronoGazer の `stdio_log` と同じ前提）。置き場と
+//! 中の機微な子（既存のログを含む）が保護されているのを確かめ、さらに `logs\` とログは**追記する
+//! 同じハンドルで**本当のパス・所有者・DACL・リンク・ハードリンクを確かめてから書く（LocalSystem が、
+//! 一般の利用者の作ったリンク・ハードリンクの先や、一般の利用者が読み書きできるログへ追記しない
+//! ため。`open_service_log_in`）。確かめられなければログに何も書かず、起動もせずに SCM の終了
+//! コード 2 だけが残る（管理者の PowerShell で `banto-alarm-server run` を実行すると、同じ確かめの
+//! 理由がコンソールに出る）。行ごとの時刻は
 //! 付けない（起動の行にだけ付ける。ChronoGazer のようなパイプで時刻を付ける形は後で共有の
 //! crate にするとき）。ログのファイルのハンドルはプロセスの終わりまで閉じない（閉じた番号に
 //! 遅れた書き手が書かないように。ChronoGazer の #598 監査 F4 と同じ）。
@@ -277,7 +280,7 @@ pub fn uninstall() -> i32 {
 
 /// SCM がサービス開始時に呼ぶ内部の入口（`run-service`）。SCM の外で実行されたら案内を出して 1。
 pub fn run_service_dispatcher() -> i32 {
-    match run_service(AlarmProgram) {
+    match run_service(AlarmProgram::default()) {
         Ok(()) => 0,
         Err(err) => {
             for line in dispatch_failure_lines(LABEL, &err) {
@@ -288,20 +291,48 @@ pub fn run_service_dispatcher() -> i32 {
     }
 }
 
-/// 置き場を確かめてから、`logs\` のサービスのログを追記で開く（モジュール doc「ログ」）。
+/// 既定の置き場を確かめてから、`logs\` のサービスのログを追記で開く（モジュール doc「ログ」）。
 fn open_service_log() -> Result<std::fs::File, String> {
-    use banto_safe_root::acl::pin_dir;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    /// `FILE_FLAG_OPEN_REPARSE_POINT`（リンクを辿らずにそのものを開く）。
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    /// `FILE_ATTRIBUTE_REPARSE_POINT`。
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
     let place_dir = place::default_place(&place::win::program_data()?);
-    place::check_place_dir(&WindowsPlaceOps, &place_dir).map_err(|err| err.lines().join(" "))?;
-    let dir = pin_dir(&place_dir)
+    open_service_log_in(&place_dir)
+}
+
+/// [`open_service_log`] の本体（試験は一時の置き場）。LocalSystem が追記する前に:
+///
+/// 1. 置き場と中の設定ファイル・機微な子（既存の `logs\` とログを含む）を、読む側と同じ規則で
+///    確かめる（`place::check_place`）。
+/// 2. 置き場を辿らずに握り、そのハンドルを基準に `logs\` を作る（継承の ACL）・開き、
+///    **開いた同じハンドルで**本当のパスと保護を確かめる。
+/// 3. `logs\` のハンドルを基準にログを追記で開き（`ManagedDir::open_append`: リンク・フォルダ・
+///    ハードリンクを断る）、**開いた同じハンドルで**本当のパスと保護（所有者・他者の許可・
+///    null DACL）を確かめる。
+///
+/// どれか 1 つでも通らなければ、何も書かずに理由を返す（呼ぶ側は終了コード 2 で止める）。
+fn open_service_log_in(place_dir: &Path) -> Result<std::fs::File, String> {
+    use banto_alarm_server_core::place::{handle_problems, Expect};
+    use banto_safe_root::acl::{final_path_of_file, pin_dir, security_of_file};
+    use banto_safe_root::root::ManagedDir;
+
+    let problems_text = |path: &Path, problems: &[place::Problem]| {
+        format!(
+            "{} が保護されていません: {}",
+            path.display(),
+            problems
+                .iter()
+                .map(place::Problem::text)
+                .collect::<Vec<_>>()
+                .join("・")
+        )
+    };
+    place::check_place(&WindowsPlaceOps, place_dir).map_err(|err| err.lines().join(" "))?;
+    let dir = pin_dir(place_dir)
         .map_err(|err| err.to_string())?
         .ok_or("置き場がありません")?;
+    let security = dir.security().map_err(|err| err.to_string())?;
+    let problems = handle_problems(place_dir, dir.final_path(), &security, Expect::Dir);
+    if !problems.is_empty() {
+        return Err(problems_text(place_dir, &problems));
+    }
     // 置き場のハンドルを基準に作る・開く（継承の ACL。パスを解決し直さない）。
     let logs = match dir
         .create_child_dir(place::LOGS_DIR, None)
@@ -313,20 +344,34 @@ fn open_service_log() -> Result<std::fs::File, String> {
             .map_err(|err| err.to_string())?
             .ok_or("logs を開けません")?,
     };
-    if logs.info().is_reparse_point || !logs.info().is_dir {
-        return Err("logs がフォルダではないかリンクです".to_string());
+    let logs_path = place_dir.join(place::LOGS_DIR);
+    let security = logs.security().map_err(|err| err.to_string())?;
+    let problems = handle_problems(
+        &dir.final_path().join(place::LOGS_DIR),
+        logs.final_path(),
+        &security,
+        Expect::Dir,
+    );
+    if !problems.is_empty() {
+        return Err(problems_text(&logs_path, &problems));
     }
-    // logs を握っている間（名前の変更・削除はできない）に、その本当のパスの下を開く。
-    let path = logs.final_path().join(place::SERVICE_LOG_FILE_NAME);
-    let file = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)
+    let logs_real = logs.final_path().to_path_buf();
+    let logs = ManagedDir::from_pinned(logs);
+    let path = logs_path.join(place::SERVICE_LOG_FILE_NAME);
+    let file = logs
+        .open_append(place::SERVICE_LOG_FILE_NAME, true)
         .map_err(|err| format!("{} を開けません: {err}", path.display()))?;
-    let meta = file.metadata().map_err(|err| err.to_string())?;
-    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!("{} がファイルではないかリンクです", path.display()));
+    let security = security_of_file(&file).map_err(|err| err.to_string())?;
+    let real = final_path_of_file(&file).map_err(|err| err.to_string())?;
+    let problems = handle_problems(
+        &logs_real.join(place::SERVICE_LOG_FILE_NAME),
+        &real,
+        &security,
+        Expect::File,
+    );
+    if !problems.is_empty() {
+        // 確かめたハンドルを閉じるだけで、何も書かない。
+        return Err(problems_text(&path, &problems));
     }
     Ok(file)
 }
@@ -363,7 +408,13 @@ fn now_text() -> String {
 }
 
 /// 警報サーバーのサービス本体（共有ランナーに渡す）。
-struct AlarmProgram;
+#[derive(Default)]
+struct AlarmProgram {
+    /// ログを開けなかった（置き場・ログの保護を確かめられなかった）。`run` は起動せず終了
+    /// コード 2 で止める（書き先が無いので理由はログに出ない。管理者の PowerShell で
+    /// `banto-alarm-server run` を実行すると、同じ確かめの理由がコンソールに出る）。
+    log_refused: bool,
+}
 
 impl ServiceProgram for AlarmProgram {
     fn service_name(&self) -> &str {
@@ -375,15 +426,18 @@ impl ServiceProgram for AlarmProgram {
     }
 
     fn open_log(&mut self) {
-        // 開けなければ書き先が無いだけ（SCM の終了コードで分かる）。
-        if let Ok(file) = open_service_log() {
-            if redirect_stdio(file).is_ok() {
-                eprintln!(
-                    "{LABEL}: ===== {} 版 {} を Windows サービスとして起動します =====",
-                    now_text(),
-                    banto_alarm_server_core::VERSION
-                );
+        // 開けなければ追記せず、`run` が終了コード 2 で止める（SCM の終了コードで分かる）。
+        match open_service_log() {
+            Ok(file) => {
+                if redirect_stdio(file).is_ok() {
+                    eprintln!(
+                        "{LABEL}: ===== {} 版 {} を Windows サービスとして起動します =====",
+                        now_text(),
+                        banto_alarm_server_core::VERSION
+                    );
+                }
             }
+            Err(_) => self.log_refused = true,
         }
     }
 
@@ -392,6 +446,9 @@ impl ServiceProgram for AlarmProgram {
     }
 
     fn run(&self, ctx: &ServiceContext) -> ServiceExit {
+        if self.log_refused {
+            return ServiceExit::Specific(EXIT_CODE_CONFIG);
+        }
         // サービスは常に既定の置き場を、保護を確かめて読む（引数は `run-service` に固定）。
         let config = match place::load(&CliArgs::default(), Protection::Required) {
             Ok(config) => config,
@@ -545,5 +602,111 @@ mod tests {
             error: "os error 1072".to_string(),
         }));
         assert_eq!(lines.len(), 3);
+    }
+
+    /// 普通に作った（継承の ACL の）置き場では、ログを開かず何も作らない。管理者でなくても走る。
+    #[test]
+    fn the_log_is_not_opened_in_an_unprotected_place() {
+        let base = tempfile::tempdir().unwrap();
+        let place_dir = base.path().join(place::PRODUCT_DIR);
+        std::fs::create_dir(&place_dir).unwrap();
+        let place_dir = std::fs::canonicalize(&place_dir).unwrap();
+        let place_dir = PathBuf::from(
+            place_dir
+                .to_string_lossy()
+                .trim_start_matches(r"\?\")
+                .to_string(),
+        );
+        assert!(open_service_log_in(&place_dir).is_err());
+        assert!(!place_dir.join(place::LOGS_DIR).exists());
+    }
+
+    /// 追記に開いたログ（共有は読み取りだけ）があっても、確かめの開き方（属性と記述子だけ・
+    /// 共有は読み書き）は開ける（サービスがログを開いた後に `place::load` が `logs\` を確かめる）。
+    /// 管理者でなくても走る。
+    #[test]
+    fn the_check_open_coexists_with_the_open_log() {
+        use banto_alarm_server_core::place::PlaceOps;
+        let base = tempfile::tempdir().unwrap();
+        let pinned = banto_safe_root::acl::pin_dir(base.path()).unwrap().unwrap();
+        let logs = banto_safe_root::root::ManagedDir::from_pinned(pinned);
+        let held = logs
+            .open_append(place::SERVICE_LOG_FILE_NAME, true)
+            .unwrap();
+        let dir = WindowsPlaceOps.pin_dir(base.path()).unwrap().unwrap();
+        let child = WindowsPlaceOps
+            .open_child(&dir, place::SERVICE_LOG_FILE_NAME)
+            .unwrap()
+            .unwrap();
+        assert!(!WindowsPlaceOps.dir_security(&child).unwrap().is_dir);
+        // 追記のハンドルから記述子を読める（`open_service_log_in` が使う）。
+        let security = banto_safe_root::acl::security_of_file(&held).unwrap();
+        assert_eq!(security.links, 1);
+        drop(held);
+    }
+
+    /// 昇格した管理者か。`CI` があるのに管理者でなければ panic（core の `place` の試験と同じ）。
+    fn is_elevated_admin(test: &str) -> bool {
+        let admin = banto_service_elev::is_current_process_admin().unwrap_or(false);
+        if !admin && std::env::var_os("CI").is_some() {
+            panic!("{test}: CI なのに昇格した管理者ではない");
+        }
+        if !admin {
+            eprintln!("skip {test}: 保護された置き場は管理者でしか作れない（CI で確かめる）");
+        }
+        admin
+    }
+
+    /// 整えた置き場ではログを作って開け、新しく作ったログは確かめを通る。既存のログ・`logs\` が
+    /// 一般の利用者に開ける・ハードリンクなら追記せずに断り、`prepare-place` の後はまた開ける。
+    /// 管理者でしか走らない（CI）。
+    #[test]
+    fn the_log_is_appended_only_when_it_and_its_folder_are_protected() {
+        use std::io::Write;
+        if !is_elevated_admin("the_log_is_appended_only_when_it_and_its_folder_are_protected") {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let base = PathBuf::from(
+            base.to_string_lossy()
+                .trim_start_matches(r"\?\")
+                .to_string(),
+        );
+        place::win::prepare_place_in(&base).unwrap();
+        let place_dir = base.join(place::PRODUCT_DIR);
+        let logs = place_dir.join(place::LOGS_DIR);
+        let log = logs.join(place::SERVICE_LOG_FILE_NAME);
+        let mut file = open_service_log_in(&place_dir).unwrap();
+        file.write_all(b"first\n").unwrap();
+        drop(file);
+        let grant_users = |path: &Path| {
+            let status = std::process::Command::new("icacls")
+                .arg(path)
+                .arg("/grant")
+                .arg("*S-1-5-32-545:(M)")
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "icacls {}", path.display());
+        };
+        for exposed in [&log, &logs] {
+            grant_users(exposed);
+            let before = std::fs::read(&log).unwrap();
+            let refused = open_service_log_in(&place_dir).unwrap_err();
+            assert!(refused.contains("保護されていません"), "{refused}");
+            assert_eq!(std::fs::read(&log).unwrap(), before, "断ったのに書いた");
+            place::win::prepare_place_in(&base).unwrap();
+            drop(open_service_log_in(&place_dir).unwrap());
+        }
+        // ハードリンクのログ（置き場の外の名前と中身を共有する）は開かず、直しもしない。
+        std::fs::remove_file(&log).unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, b"outside\n").unwrap();
+        std::fs::hard_link(&outside, &log).unwrap();
+        assert!(open_service_log_in(&place_dir).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside\n");
+        assert!(place::win::prepare_place_in(&base).is_err());
+        std::fs::remove_file(&log).unwrap();
     }
 }

@@ -858,6 +858,7 @@ dependencies = [
  "banto-alarm-server-core",
  "banto-safe-root",
  "banto-service-control",
+ "banto-service-elev",
  "tempfile",
  "time",
  "tokio",

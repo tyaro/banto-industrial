@@ -27,6 +27,11 @@ time = { version = "0.3", default-features = false, features = ["local-offset"] 
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[target.'cfg(windows)'.dev-dependencies]
+# 管理者でしか走らない確かめ（保護された置き場にサービスのログを開く）のゲート（`service` の試験。
+# CI は管理者）。core の `place` の試験と同じ。
+banto-service-elev = { path = "../../../crates/banto-service-elev" }
+
 [[bin]]
 name = "banto-alarm-server"
 path = "src/main.rs"
