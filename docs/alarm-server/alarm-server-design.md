@@ -375,7 +375,7 @@ P7c を P7c-1（同梱の手順の用意。このリポジトリ）・P7c-2（�
 
       `db-state` は比べるための値で、`new-db`・`none`・`apply:<当てる版をカンマで>`・`refused`・`unknown`（`check` の `db-state=` の行。`update::MigrationPlan::state`）。`apply` は当てる版まで比べるので、いくつか当てて止まったときも「手が入った」になる。exe だけを戻して DB に知らない migration が残ると、旧い版は起動を断る。
 
-    - **DB の戻し・退避が途中で失敗したとき**（`restore`・`set-aside-db` が非ゼロ、出力に `set-aside-dir=` が無い、または上の「戻せなかった」）: DB・`-wal`・`-shm` が分かれたままかもしれないので**起動しない**（止める前に動いていても `Start-Service` しない）。サービスは止めたまま、インストーラを失敗で終え、失敗したコマンドとその出力、残っている控え〔`backupslarm-server.db\`〕・退避先〔`backups\set-aside-*\`〕の場所を運用者に出して、下の「手で直す手順」を案内する。
+    - **DB の戻し・退避が途中で失敗したとき**（`restore`・`set-aside-db` が非ゼロ、出力に `set-aside-dir=` が無い、または上の「戻せなかった」）: DB・`-wal`・`-shm` が分かれたままかもしれないので**起動しない**（止める前に動いていても `Start-Service` しない）。サービスは止めたまま、インストーラを失敗で終え、失敗したコマンドとその出力、残っている控え〔`backups\alarm-server.db\`〕・退避先〔`backups\set-aside-*\`〕の場所を運用者に出して、下の「手で直す手順」を案内する。
     - 止める前に動いていたなら（DB の戻し・退避が成功したとき、または触らなかったときだけ）`Start-Service` し、8 と同じに旧い版の `version` を確かめる。
     - どの場合も**インストーラを失敗で終え**、理由（失敗した段と、`check`・`backup`・`Start-Service` の出力）と「どこまで戻したか」（exe だけ／exe と DB の `restore`／exe と DB の退避〔`set-aside-dir`〕／戻せなかった）、`rollback-determined=no` ならそのことを運用者に出す。
     - 戻しても起動できなければ、**サービスは止めたまま**にし、手で直す手順を案内する: ログは `%ProgramData%\BantoAlarmServer\logs\banto-alarm-server-service.log`、管理者の PowerShell で `banto-alarm-server run` を実行するとコンソールに起動を断る理由が出る、DB の控えは `backups\alarm-server.db\`、退避した DB は `backups\set-aside-*\` にある。
