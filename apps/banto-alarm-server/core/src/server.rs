@@ -35,7 +35,9 @@ use crate::hub::{self, HubLink, HubLinkError, HubLinkFactory, RunningSupervisor}
 use crate::lock::{self, LockError};
 use crate::runtime::{self, AlarmRuntime, Clock, InputSender, RuntimeError};
 use crate::store::{self, StoreError};
-use crate::tls_identity::{utc_text, validity_at, CheckedIdentity, Validity};
+use crate::tls_identity::{
+    renewal_guidance, utc_text, validity_at, CheckedIdentity, TlsOrigin, Validity,
+};
 use crate::tls_listen::TlsListener;
 
 #[derive(Debug, thiserror::Error)]
@@ -73,13 +75,15 @@ pub enum StartError {
     /// 待ち受けに使う証明書が期限切れか、まだ有効でない（読んだ後・起動の直前の確かめ直し）。
     #[error(
         "TLS の証明書は{}（有効期間 {} 〜 {}）。この証明書では TLS で待ち受けません\
-         （`banto-alarm-server prepare-tls --replace` で作り直すか、この PC の時計を確かめます）",
+         （この PC の時計を確かめます。{}）",
         if *expired { "期限が切れています" } else { "まだ有効になっていません" },
         utc_text(*not_before_unix),
-        utc_text(*not_after_unix)
+        utc_text(*not_after_unix),
+        renewal_guidance(*origin)
     )]
     TlsOutOfValidity {
         expired: bool,
+        origin: TlsOrigin,
         not_before_unix: i64,
         not_after_unix: i64,
     },
@@ -95,6 +99,8 @@ pub struct RunningServer {
     http: Vec<banto_server::RunningServer>,
     /// TLS の証明書の期限の見張り（`tls_listen` があるときだけ。ログの行を出すだけで判定は止めない）。
     tls_watch: Option<crate::tls_watch::TlsWatch>,
+    /// TLS の身元の出どころ（起動の警告の案内を分ける）。
+    tls_origin: TlsOrigin,
     engine: Option<EngineTask>,
     engine_status: watch::Receiver<EngineStatus>,
     hub_status: watch::Receiver<Option<HubLinkStatus>>,
@@ -155,10 +161,9 @@ impl RunningServer {
             ));
             if tls.expires_soon {
                 lines.push(format!(
-                    "警告: TLS の証明書の期限が近づいています（{}）。管理者の PowerShell で \
-                     `banto-alarm-server prepare-tls --replace` で作り直し、SCADA の固定を新しい指紋に\
-                     更新してから再起動します",
-                    utc_text(tls.not_after_unix)
+                    "警告: TLS の証明書の期限が近づいています（{}）。{}",
+                    utc_text(tls.not_after_unix),
+                    renewal_guidance(self.tls_origin)
                 ));
             }
         }
@@ -296,6 +301,7 @@ async fn start_inner(
                 validity @ (Validity::Expired | Validity::NotYetValid) => {
                     return Err(StartError::TlsOutOfValidity {
                         expired: validity == Validity::Expired,
+                        origin: identity.origin,
                         not_before_unix: identity.not_before_unix,
                         not_after_unix: identity.not_after_unix,
                     })
@@ -558,8 +564,12 @@ async fn start_inner(
         _ => None,
     };
 
+    let tls_origin = tls
+        .as_ref()
+        .map_or(TlsOrigin::Place, |(_, identity)| identity.origin);
     let tls_watch = tls.as_ref().map(|(_, identity)| {
         crate::tls_watch::TlsWatch::spawn(
+            identity.origin,
             identity.not_before_unix,
             identity.not_after_unix,
             crate::tls_watch::CHECK_INTERVAL,
@@ -574,6 +584,7 @@ async fn start_inner(
         status,
         http,
         tls_watch,
+        tls_origin,
         engine,
         engine_status,
         hub_status,

@@ -591,3 +591,67 @@ async fn without_tls_listen_there_is_no_tls_port_and_no_tls_status() {
     assert_eq!(server.started_lines().len(), 1);
     server.shutdown().await.unwrap();
 }
+
+/// 管理者の PEM（設定の `[tls]`）では、期限の案内に `prepare-tls --replace` を出さず、発行元の手順で
+/// 置き直すことを案内する。置き場の自己署名（上の試験）は `prepare-tls --replace` を案内する。
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_pem_expiry_guidance_does_not_point_at_prepare_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let pem_dir = tempfile::tempdir().unwrap();
+    let now = now_unix();
+    let cli = CliArgs {
+        config: None,
+        data_dir: Some(dir.path().to_path_buf()),
+    };
+    let mut cfg = config(dir.path());
+    cfg.tls = Some(banto_alarm_server_core::config::TlsFilesConfig {
+        cert: pem_dir.path().join("admin.crt"),
+        key: pem_dir.path().join("admin.key"),
+    });
+    let check = |lines: &[String]| {
+        assert!(
+            lines.iter().all(|l| !l.contains("prepare-tls --replace")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("発行元") && l.contains("[tls]") && l.contains("再起動")),
+            "{lines:?}"
+        );
+    };
+
+    // 起動を断る（読む口）。
+    let (cert, key) = pem_pair(now - 400 * DAY, now - DAY);
+    std::fs::write(pem_dir.path().join("admin.crt"), cert).unwrap();
+    std::fs::write(pem_dir.path().join("admin.key"), key).unwrap();
+    let err = listen_identity(&cli, &cfg, Protection::Skipped, now).unwrap_err();
+    assert!(matches!(err, TlsLoadError::OutOfValidity { .. }), "{err}");
+    check(&err.lines());
+
+    // 起動を断る（start の直前の確かめ直し）。
+    let loaded = {
+        let (cert, key) = pem_pair(now - 400 * DAY, now - DAY);
+        let mut identity = inspect_identity(cert.as_bytes(), key.as_bytes(), now).unwrap();
+        identity.origin = banto_alarm_server_core::tls_identity::TlsOrigin::AdminPem;
+        identity
+    };
+    let err = start_with_tls(config(dir.path()), Some(loaded))
+        .await
+        .unwrap_err();
+    check(&[err.to_string()]);
+
+    // 起動の時の警告（30 日以内）。
+    let (cert, key) = pem_pair(now - 300 * DAY, now + 10 * DAY);
+    std::fs::write(pem_dir.path().join("admin.crt"), cert).unwrap();
+    std::fs::write(pem_dir.path().join("admin.key"), key).unwrap();
+    let loaded = listen_identity(&cli, &cfg, Protection::Skipped, now)
+        .unwrap()
+        .unwrap();
+    let server = start_with_tls(config(dir.path()), Some(loaded.identity))
+        .await
+        .unwrap();
+    let lines = server.started_lines();
+    check(&lines);
+    server.shutdown().await.unwrap();
+}

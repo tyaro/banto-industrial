@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::tls_identity::{utc_text, validity_at, Validity};
+use crate::tls_identity::{renewal_guidance, utc_text, validity_at, TlsOrigin, Validity};
 
 /// 見張りの周期。
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
@@ -41,6 +41,7 @@ pub fn level_at(now_unix: i64, not_before: i64, not_after: i64) -> Level {
 
 /// 前に知らせた段階 `prev` と今の時刻から、出す行（段階が進んだときだけ）と次の段階を返す。
 pub fn step(
+    origin: TlsOrigin,
     prev: Level,
     now_unix: i64,
     not_before: i64,
@@ -51,8 +52,7 @@ pub fn step(
         return (None, prev);
     }
     let until = utc_text(not_after);
-    let how = "管理者の PowerShell で `banto-alarm-server prepare-tls --replace` で作り直し、\
-               SCADA の固定を新しい指紋に更新してから再起動します";
+    let how = renewal_guidance(origin);
     let line = match now {
         Level::Soon => format!(
             "警告: TLS の証明書の期限が 30 日以内になりました（{until}）。{how}"
@@ -76,6 +76,7 @@ impl TlsWatch {
     /// `started_at` の時点で知らせ済みの段階から始め、`interval` ごとに `now` を見て、出す行を
     /// `emit` に渡す。
     pub(crate) fn spawn(
+        origin: TlsOrigin,
         not_before: i64,
         not_after: i64,
         interval: Duration,
@@ -93,7 +94,7 @@ impl TlsWatch {
                 tokio::select! {
                     _ = &mut stopped => break,
                     _ = ticker.tick() => {
-                        let (line, next) = step(level, now(), not_before, not_after);
+                        let (line, next) = step(origin, level, now(), not_before, not_after);
                         level = next;
                         if let Some(line) = line {
                             emit(line);
@@ -115,7 +116,7 @@ impl TlsWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     const DAY: i64 = 86_400;
@@ -124,56 +125,105 @@ mod tests {
 
     #[test]
     fn walks_valid_soon_expired_with_one_line_each() {
-        let (l, s) = step(Level::Ok, NA - 100 * DAY, NB, NA);
+        let (l, s) = step(TlsOrigin::Place, Level::Ok, NA - 100 * DAY, NB, NA);
         assert!(l.is_none());
         assert_eq!(s, Level::Ok);
-        let (l, s) = step(s, NA - 29 * DAY, NB, NA);
+        let (l, s) = step(TlsOrigin::Place, s, NA - 29 * DAY, NB, NA);
         assert!(l.unwrap().contains("30 日以内"));
         assert_eq!(s, Level::Soon);
         // 同じ状態では重ねて出さない
-        let (l, s) = step(s, NA - 10 * DAY, NB, NA);
+        let (l, s) = step(TlsOrigin::Place, s, NA - 10 * DAY, NB, NA);
         assert!(l.is_none());
         assert_eq!(s, Level::Soon);
-        let (l, s) = step(s, NA + 1, NB, NA);
+        let (l, s) = step(TlsOrigin::Place, s, NA + 1, NB, NA);
         let l = l.unwrap();
         assert!(l.contains("期限が切れました") && l.contains("prepare-tls --replace"));
         assert_eq!(s, Level::Expired);
-        let (l, s) = step(s, NA + 5 * DAY, NB, NA);
+        let (l, s) = step(TlsOrigin::Place, s, NA + 5 * DAY, NB, NA);
         assert!(l.is_none());
         assert_eq!(s, Level::Expired);
     }
 
     #[test]
     fn jumping_straight_to_expired_gives_only_the_expired_line() {
-        let (l, s) = step(Level::Ok, NA + 1, NB, NA);
+        let (l, s) = step(TlsOrigin::Place, Level::Ok, NA + 1, NB, NA);
         assert!(l.unwrap().contains("期限が切れました"));
         assert_eq!(s, Level::Expired);
     }
 
     #[test]
     fn a_clock_going_back_does_not_repeat_lines() {
-        let (l, s) = step(Level::Expired, NA - 100 * DAY, NB, NA);
+        let (l, s) = step(TlsOrigin::Place, Level::Expired, NA - 100 * DAY, NB, NA);
         assert!(l.is_none());
         assert_eq!(s, Level::Expired);
+    }
+
+    #[test]
+    fn guidance_differs_by_origin_in_every_line() {
+        for (origin, has_prepare) in [(TlsOrigin::Place, true), (TlsOrigin::AdminPem, false)] {
+            for now in [NA - 29 * DAY, NA + 1] {
+                let line = step(origin, Level::Ok, now, NB, NA).0.unwrap();
+                assert_eq!(
+                    line.contains("prepare-tls --replace"),
+                    has_prepare,
+                    "{line}"
+                );
+                assert!(
+                    line.contains("SCADA の固定") && line.contains("再起動"),
+                    "{line}"
+                );
+                assert_eq!(line.contains("[tls]"), !has_prepare, "{line}");
+            }
+        }
+    }
+
+    /// 条件が成り立つまで短い間隔で見る（上限を越えたら失敗。固定の待ちに頼らない）。
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "待ちきれません: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 
     #[tokio::test]
     async fn task_logs_each_stage_once_without_restart_and_not_twice_when_already_soon() {
         for (start, expect) in [(NA - 100 * DAY, 2usize), (NA - 10 * DAY, 1usize)] {
             let clock = Arc::new(AtomicI64::new(start));
+            let calls = Arc::new(AtomicUsize::new(0));
             let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-            let c = clock.clone();
+            let (c, n) = (clock.clone(), calls.clone());
             let out = lines.clone();
             let watch = TlsWatch::spawn(
+                TlsOrigin::Place,
                 NB,
                 NA,
-                Duration::from_millis(10),
-                Arc::new(move || c.load(Ordering::SeqCst)),
+                Duration::from_millis(5),
+                Arc::new(move || {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    c.load(Ordering::SeqCst)
+                }),
                 Arc::new(move |line| out.lock().unwrap().push(line)),
             );
-            for t in [NA - 20 * DAY, NA - 5 * DAY, NA + 1, NA + DAY] {
+            // 段階ごとに、期待した行が出る（または出ない）のを、周期が回ったことで確かめる。
+            let mut want = 0usize;
+            for (t, new_line) in [
+                (NA - 20 * DAY, start < NA - 20 * DAY),
+                (NA - 5 * DAY, false),
+                (NA + 1, true),
+                (NA + DAY, false),
+            ] {
                 clock.store(t, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                want += usize::from(new_line);
+                let l = lines.clone();
+                wait_until("行", move || l.lock().unwrap().len() >= want).await;
+                // さらに数周期回ってから行の数を見る（重ねて出ないこと）。
+                let base = calls.load(Ordering::SeqCst);
+                let n = calls.clone();
+                wait_until("周期", move || n.load(Ordering::SeqCst) >= base + 4).await;
             }
             watch.shutdown().await; // 止めると終わる
             let lines = lines.lock().unwrap();

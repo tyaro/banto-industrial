@@ -283,9 +283,39 @@ pub fn validity_at(now_unix: i64, not_before: i64, not_after: i64) -> Validity {
     }
 }
 
+/// 身元の出どころ（期限が近づいたときの更新の案内が変わる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsOrigin {
+    /// 既定の置き場の `tls\` の自己署名（`prepare-tls` が作る）。
+    Place,
+    /// 設定の `[tls]` で指した管理者の PEM。
+    AdminPem,
+}
+
+/// 証明書の更新の案内（起動を断る行・起動の警告・稼働中の警告が共通で使う）。置き場の自己署名は
+/// `prepare-tls --replace`、管理者の PEM は発行元の手順で置き直す（`prepare-tls` は `[tls]` が
+/// あると断るので案内しない）。どちらも SCADA の固定の更新と警報サーバーの再起動が要る。
+pub fn renewal_guidance(origin: TlsOrigin) -> String {
+    match origin {
+        TlsOrigin::Place => concat!(
+            "管理者の PowerShell で `banto-alarm-server prepare-tls --replace` で作り直し、",
+            "SCADA の固定を新しい指紋に更新してから警報サーバーを再起動します"
+        ),
+        TlsOrigin::AdminPem => concat!(
+            "発行元の手順で証明書と鍵を更新し、設定の `[tls]` の `cert`・`key` の場所に置き直します",
+            "（`prepare-tls` は使いません）。SCADA の固定を新しい指紋に更新してから",
+            "警報サーバーを再起動します"
+        ),
+    }
+    .to_string()
+}
+
 /// 確かめた鍵と証明書（P7b-3 が rustls の `ServerConfig` に渡す）。
 #[derive(Clone)]
 pub struct CheckedIdentity {
+    /// 出どころ。[`inspect_identity`] は `Place` で返し、読んだ側（`place::tls::load_identity`）が
+    /// 実際の出どころに直す。
+    pub origin: TlsOrigin,
     /// rustls に渡す鍵と証明書（`ResolvesServerCertUsingSni` などに入れる）。
     pub certified_key: Arc<CertifiedKey>,
     /// 証明書の DER。
@@ -491,6 +521,7 @@ pub fn inspect_identity(
         );
     }
     Ok(CheckedIdentity {
+        origin: TlsOrigin::Place,
         fingerprint: Fingerprint::of_der(cert_der.as_ref()),
         cert_der,
         certified_key: Arc::new(certified),

@@ -50,8 +50,8 @@ use super::{
 use crate::config::{CliArgs, Config, TlsFilesConfig};
 use crate::tls_identity::{
     generate_identity, identity_lines, inspect_identity, keys_pair, parse_single_certificate,
-    utc_text, CheckedIdentity, Fingerprint, SanEntry, Validity, CERT_FILE, CERT_TEMP, KEY_FILE,
-    KEY_TEMP, MAX_PEM_BYTES, TLS_DIR,
+    renewal_guidance, utc_text, CheckedIdentity, Fingerprint, SanEntry, TlsOrigin, Validity,
+    CERT_FILE, CERT_TEMP, KEY_FILE, KEY_TEMP, MAX_PEM_BYTES, TLS_DIR,
 };
 
 /// 置き場の TLS の身元を作る管理者のコマンド（案内に出す）。
@@ -274,6 +274,8 @@ pub enum TlsLoadError {
         validity: Validity,
         not_before_unix: i64,
         not_after_unix: i64,
+        /// 身元の出どころ（案内を分ける）。
+        origin: TlsOrigin,
     },
 }
 
@@ -300,19 +302,18 @@ impl TlsLoadError {
             ],
             Self::OutOfValidity {
                 validity: Validity::NotYetValid,
+                origin,
                 ..
             } => vec![
                 self.to_string(),
                 format!(
-                    "この PC の時計を確かめます。時計が正しければ、置き場の鍵と証明書は管理者の                      PowerShell で `{PREPARE_TLS_REPLACE}` で作り直します"
+                    "この PC の時計を確かめます。時計が正しければ、{}",
+                    renewal_guidance(*origin)
                 ),
             ],
-            Self::OutOfValidity { .. } => vec![
-                self.to_string(),
-                format!(
-                    "置き場の鍵と証明書なら、管理者の PowerShell で `{PREPARE_TLS_REPLACE}` で作り直し、                     SCADA の固定を新しい指紋に更新します。管理者の PEM なら新しい証明書に置き直します"
-                ),
-            ],
+            Self::OutOfValidity { origin, .. } => {
+                vec![self.to_string(), renewal_guidance(*origin)]
+            }
         }
     }
 }
@@ -326,6 +327,11 @@ pub fn load_identity(
     protection: Protection,
     now_unix: i64,
 ) -> Result<LoadedTls, TlsLoadError> {
+    let origin = if config.tls.is_some() {
+        TlsOrigin::AdminPem
+    } else {
+        TlsOrigin::Place
+    };
     let files = match protection {
         Protection::Skipped => {
             let source = tls_source(cli, config, || {
@@ -335,7 +341,7 @@ pub fn load_identity(
         }
         Protection::Required => read_required(cli, config)?,
     };
-    let identity =
+    let mut identity =
         inspect_identity(&files.cert_pem, &files.key_pem, now_unix).map_err(|reason| {
             TlsLoadError::Identity {
                 cert_path: files.cert_path.clone(),
@@ -343,6 +349,7 @@ pub fn load_identity(
                 reason,
             }
         })?;
+    identity.origin = origin;
     Ok(LoadedTls {
         identity,
         cert_path: files.cert_path.clone(),
@@ -389,6 +396,7 @@ pub fn require_in_validity(loaded: &LoadedTls) -> Result<(), TlsLoadError> {
                 validity,
                 not_before_unix: loaded.identity.not_before_unix,
                 not_after_unix: loaded.identity.not_after_unix,
+                origin: loaded.identity.origin,
             })
         }
     }
