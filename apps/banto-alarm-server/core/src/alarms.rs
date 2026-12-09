@@ -39,6 +39,9 @@
 //! 有効で `alarm.read` を持つかを確かめ直し、無ければ 1008 で閉じる（ログアウト・権限の
 //! 取り外し・キーの失効が開いたままの配信に効くように）。警報サーバーが止まるときは 1001。
 //!
+//! 閉じるときは close フレームを送った後、相手の close を [`CLOSE_WAIT`]（2 秒）まで待って受信を
+//! 読み捨ててからソケットを落とす（RST で close フレームが失われないように。チェックリスト §5）。
+//!
 //! ## ブラウザのトークン
 //!
 //! ブラウザの WebSocket は `Authorization` も `X-Banto-Client` も付けられないので、Hub の
@@ -76,6 +79,8 @@ pub const SNAPSHOT_PATH: &str = "/api/v1/alarms/snapshot";
 pub const STREAM_PATH: &str = "/api/v1/alarms/stream";
 /// 1 つの送りの上限。超えたら受け手が遅いとみなして閉じる。
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// close フレームを送った後に相手の Close を待つ上限。
+pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// ping の間。
 pub const PING_EVERY: Duration = Duration::from_secs(30);
 /// 開いたままの配信の資格の確かめ直しの間。
@@ -515,14 +520,29 @@ async fn send_message(socket: &mut WebSocket, message: Message) -> Result<(), Se
     }
 }
 
+/// close フレームを送った後、相手の Close が来るか [`CLOSE_WAIT`] が過ぎるまで受信を読み捨てる。
+/// 未読の受信データを残したままソケットを落とすと FIN でなく RST になり、Windows のクライアントは
+/// 届いた close フレームを捨てる（implementation-checklist §5）。送れなかったときはすぐ返る。
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = send_message(
+    let sent = send_message(
         socket,
         Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
         })),
     )
+    .await;
+    if sent.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(CLOSE_WAIT, async {
+        loop {
+            match socket.recv().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
     .await;
 }
 
