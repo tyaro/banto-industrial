@@ -330,15 +330,25 @@ shutdown /r /t 0
 $from = (Get-Date).AddMinutes(-15)
 Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1074, 6006, 6005, 6008; StartTime = $from } |
   Sort-Object TimeCreated | Format-Table TimeCreated, Id, Message -AutoSize -Wrap
+# 7036 はサービスを内部名でなく表示名（`Banto 警報サーバー`、host/src/service.rs の SERVICE_DISPLAY_NAME）で
+# 書くので、表示名で絞る（Properties[0] が表示名、[1] が状態）
+$display = (Get-Service BantoAlarmServer).DisplayName
 Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7036; StartTime = $from } |
-  Where-Object { $_.Message -match 'BantoAlarmServer' } | Sort-Object TimeCreated |
+  Where-Object { $_.Properties[0].Value -eq $display } | Sort-Object TimeCreated |
   Format-Table TimeCreated, Message -AutoSize -Wrap
 Get-Content "$env:ProgramData\BantoAlarmServer\logs\banto-alarm-server-service.log" -Tail 40
+
+# 手動開始で登録しているので、再起動の後は止まったまま。復元を確かめる前に起動し、応答を待つ
+Start-Service BantoAlarmServer
+$deadline = (Get-Date).AddSeconds(60)
+do { Start-Sleep 1; $s = try { Invoke-RestMethod http://127.0.0.1:8725/api/v1/status } catch { $null } } until ($s -or (Get-Date) -gt $deadline)
+$s
+# §4 のセッションは再起動で切れている（メモリだけに持つ）ので、§4 のログインをやり直してから下を読む
 ```
 
 - 開始の時刻は 1074（シャットダウンの要求）、終わりは BantoAlarmServer の「停止状態に移行」の 7036 の時刻。その差が 30 秒以内であること。1074 から PRESHUTDOWN の送出までの待ちも含むので、差は上限の目安（要確認: OS の PRESHUTDOWN の送出の時刻を直接取れるイベントがあるなら、それで測り直す）。
 - 異常終了（`6008` の予期しないシャットダウン、7034 の「予期せず終了」）が出ていないこと、サービスのログに「OS シャットダウンの予算内に…」の警告（Hub の同種の行と同じ形。警報サーバーに同じ行があるかは**要確認**）が無いこと。
-- 再起動の後、DB が壊れず、`history_id` が変わらず、定義・発報中の状態が復元されること（`status/detail` と snapshot）。
+- 再起動の後（上で `Start-Service` してから）、DB が壊れず、`history_id` が変わらず、定義・発報中の状態が復元されること（`status/detail` と snapshot）。
 
 記録する物: 1074 の時刻、BantoAlarmServer の停止の 7036 の時刻、差（秒）、再起動後の `history_id`・snapshot。8.1 と 8.2 は結果を別の行に書く。
 
