@@ -312,8 +312,28 @@ function Invoke-Step($label, [scriptblock]$cmd) {
   if ($code -ne 0) { throw "$label が失敗（exit $code）。ここで止める。次の段に進まない" }
   return $out
 }
+function Get-RegisteredExe {
+  # SCM に登録された実行ファイル（PathName は引用符付きのパスの後に引数が続く）
+  $path = (Get-CimInstance Win32_Service -Filter "Name='BantoAlarmServer'").PathName
+  $m = [regex]::Match($path, '^\s*"([^"]+)"|^\s*(\S+)')
+  [IO.Path]::GetFullPath(($m.Groups[1].Value, $m.Groups[2].Value | Where-Object { $_ })[0])
+}
+function Assert-ServiceIsExe($label) {
+  # SCM のサービスの PID・平文の口（既定の listen 127.0.0.1:8725。設定で変えたならその値に）の待ち受けの PID・そのプロセスの実行ファイルが $exe と揃っていること
+  $svcPid = (Get-CimInstance Win32_Service -Filter "Name='BantoAlarmServer'").ProcessId
+  $listenPids = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8725 -State Listen -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique)
+  $procPath = (Get-Process -Id $svcPid).Path
+  Write-Host "--- ${label}: service pid=$svcPid listen=$($listenPids -join ',') path=$procPath"
+  if ($svcPid -eq 0 -or $listenPids.Count -ne 1 -or $listenPids[0] -ne $svcPid) { throw "${label}: 待ち受けがサービスのプロセスではない。ここで止める" }
+  if ([IO.Path]::GetFullPath($procPath) -ne [IO.Path]::GetFullPath($exe)) { throw "${label}: 動いている実行ファイルが `$exe ではない。ここで止める" }
+}
+# 更新先は SCM の登録と同じパスでなければならない（違えば固定パス側を入れ替えても SCM は旧い実体を起動する）
+if ((Get-RegisteredExe) -ne [IO.Path]::GetFullPath($exe)) { throw "`$exe（$exe）が SCM の登録（$(Get-RegisteredExe)）と違う。`$exe を登録のパスに直してからやり直す" }
+Assert-ServiceIsExe '更新の前'
 $new = 'C:\Temp\banto-alarm-server-new.exe'      # 登録済みのパスとは別の一時の場所
 Copy-Item .\dist\p7c3\banto-alarm-server-v*-windows-x86_64.exe $new
+$newHash = (Get-FileHash $new -Algorithm SHA256).Hash
 $fpBefore = Invoke-Step 'tls-fingerprint (更新の前)' { & $exe tls-fingerprint }
 
 # 1-2 止める前の確かめ（サービスは止めない）。非ゼロならここで止まり、何も止めていない
@@ -326,7 +346,14 @@ Stop-Service BantoAlarmServer
 # 5 止めた直後の確かめ（これを正とする）。apply・unknown なら backup
 $chk = Invoke-Step '5 check' { & $new check }
 $migration = ([regex]::Match($chk, '(?m)^db-migration=(\S+)')).Groups[1].Value
-if ($migration -in 'apply', 'unknown') { Invoke-Step '5 backup' { & $new backup } | Out-Null }
+# 判定の行が無い・知らない値なら置き換えに進まない
+if ($migration -notin 'none', 'new-db', 'apply', 'unknown') { throw "5 db-migration の行が読めない（'$migration'）。置き換えずに止める" }
+if ($migration -in 'apply', 'unknown') {
+  $bk = Invoke-Step '5 backup' { & $new backup }
+  $backupFile = ([regex]::Match($bk, '(?m)^backup-file=(.+)$')).Groups[1].Value.Trim()
+  # DB はあるはずなので、控えのファイルがあることを確かめてから入れ替える
+  if (-not $backupFile -or $backupFile -eq 'none' -or -not (Test-Path -LiteralPath $backupFile)) { throw "5 DB の控えを確かめられない（'$backupFile'）。置き換えずに止める" }
+}
 # 6 置き換え（旧い exe は、新しい版で起動して定義・履歴が残ったと確かめるまで消さない）
 Move-Item $exe "$exe.previous"
 Copy-Item $new $exe
@@ -341,6 +368,10 @@ if (-not $s) { throw '8 新しい版が 60 秒以内に status に答えない�
 $s
 $fpAfter = Invoke-Step 'tls-fingerprint (更新の後)' { & $exe tls-fingerprint }
 if ($fpAfter -ne $fpBefore) { throw '指紋が変わった。ここで止める' }
+# 同じ版の置き換えでは status と指紋では取り違えを見抜けないので、実体も突き合わせる
+if ((Get-RegisteredExe) -ne [IO.Path]::GetFullPath($exe)) { throw 'SCM の登録が $exe から変わった。ここで止める' }
+if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $newHash) { throw '登録先の exe が新しい exe と違う。ここで止める' }
+Assert-ServiceIsExe '更新の後'
 ```
 
 ここまでのどこかで止まったら、**次の段に進まず**、`.previous` と `$new` を消さずに残して、設計書 §6「更新の途中で失敗したとき」の判定（`& $new check --after-stop <5 の db-state>`）と出力をオーナーに見せて、戻し方を決める（戻しの道は CI で確かめてあるが、実機では手で 1 段ずつ行う）。
