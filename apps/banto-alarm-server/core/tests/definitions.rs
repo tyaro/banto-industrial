@@ -265,6 +265,15 @@ async fn events(dir: &Path) -> Vec<(String, Option<String>, Value, Option<String
         .collect()
 }
 
+async fn current_history_id(dir: &Path) -> String {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let id = store::history_id(&pool).await.unwrap();
+    pool.close().await;
+    id
+}
+
 async fn sql(dir: &Path, statement: &'static str) {
     let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
         .await
@@ -306,11 +315,15 @@ async fn the_first_apply_needs_if_none_match_and_later_ones_the_current_etag() {
     assert_eq!(reply.body["applied"]["revision"], 1);
     assert_eq!(reply.body["applied"]["applied_by"], "eng");
     let etag = reply.etag().expect("ETag");
-    // ETag は適用の世代と hash の先頭。
+    // ETag は履歴の id・適用の世代・hash の先頭。
     assert_eq!(reply.body["applied"]["apply_generation"], 1);
+    let history_id = current_history_id(dir.path()).await;
     assert_eq!(
         etag,
-        format!("\"1-{}\"", &first["hash"].as_str().unwrap()[..16])
+        format!(
+            "\"{history_id}-1-{}\"",
+            &first["hash"].as_str().unwrap()[..16]
+        )
     );
 
     let reply = call(addr, "GET", PATH, &eng, &[], None).await;
@@ -539,10 +552,15 @@ async fn only_a_session_with_alarm_define_applies_and_another_project_is_refused
 }
 
 /// 発報中・未確認の `alarm-1`（T1）と `alarm-2`（T2）を作る。
-async fn two_active(server: &RunningServer, eng: &str) -> (Value, String) {
-    let addr = server.local_addr();
+fn two_list() -> Value {
     let mut two = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
     two[1]["message"] = json!("前の文言");
+    two
+}
+
+async fn two_active(server: &RunningServer, eng: &str) -> (Value, String) {
+    let addr = server.local_addr();
+    let two = two_list();
     let reply = put(addr, eng, FIRST, &body("project-a", 1, &two)).await;
     assert_eq!(reply.code, 200, "{}", reply.body);
     let input = server.input().unwrap();
@@ -681,6 +699,12 @@ async fn the_applied_definitions_are_judged_again_after_a_restart() {
     let addr = server.local_addr();
     let eng = login(addr, "eng", "eng-password-1").await;
     let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
+    // ふつうの再起動では履歴の id は変わらず、前の ETag の If-Match が通る。
+    let same = body("project-a", 1, &two_list());
+    let reply = put(addr, &eng, if_match(&etag), &same).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["unchanged"], true);
     assert_eq!(reply.etag().as_deref(), Some(etag.as_str()));
     let snap = snapshot(addr, &eng).await;
     assert_eq!(snap["applied"]["revision"], 1, "{snap}");
@@ -1188,4 +1212,79 @@ async fn an_apply_handled_before_the_supervisor_starts_still_builds_the_subscrip
     let _ = stop.send(());
     task.await.unwrap();
     pool.close().await;
+}
+
+/// 適用の世代は DB の中の数なので、復元の後に同じ番号が別の適用に再び振られる。履歴の id を
+/// `ETag` に含め、復元の前に見た `ETag` を通さない（PR #1490 のオーナーのレビュー）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_changes_the_etag_even_when_the_apply_generation_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let backups = tempfile::tempdir().unwrap();
+    let backup = backups.path().join("alarm.db");
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let list = json!([bit("alarm-1", "T1")]);
+
+    // 世代 1 を適用 → バックアップ → 同じ定義で revision だけ進める（世代 2）。
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let first_etag = reply.etag().unwrap();
+    {
+        let pool = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+            .await
+            .unwrap();
+        let escaped = backup.to_string_lossy().replace('\'', "''");
+        sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+    let reply = put(
+        addr,
+        &eng,
+        if_match(&first_etag),
+        &body("project-a", 2, &list),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["applied"]["apply_generation"], 2);
+    let before_restore = reply.etag().unwrap();
+    server.shutdown().await.unwrap();
+
+    // 戻す（世代 1 の DB）。同じ定義で revision をさらに進めると、世代は 2 の再利用になる。
+    banto_alarm_server_core::restore::run_restore(dir.path(), &backup)
+        .await
+        .unwrap();
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let eng = login(addr, "eng", "eng-password-1").await;
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    let restored_etag = reply.etag().unwrap();
+    assert_ne!(restored_etag, first_etag, "履歴の id が新しい");
+    let reply = put(
+        addr,
+        &eng,
+        if_match(&restored_etag),
+        &body("project-a", 12, &list),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(
+        reply.body["applied"]["apply_generation"], 2,
+        "世代が復元の前と同じ番号になる"
+    );
+    let after_restore = reply.etag().unwrap();
+    assert_ne!(after_restore, before_restore);
+    // 復元の前に見た ETag は、世代・hash が同じでも通らない。
+    let reply = put(
+        addr,
+        &eng,
+        if_match(&before_restore),
+        &body("project-a", 13, &list),
+    )
+    .await;
+    assert_eq!(reply.code, 412, "{}", reply.body);
+    assert_eq!(reply.body["current_etag"], after_restore.as_str());
+    server.shutdown().await.unwrap();
 }

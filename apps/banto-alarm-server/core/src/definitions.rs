@@ -562,16 +562,18 @@ pub struct AppliedVersion {
 }
 
 impl AppliedVersion {
-    /// `ETag`（強い entity tag）: `"<適用の世代>-<hash の先頭 16 桁>"`。
+    /// `ETag`（強い entity tag）: `"<履歴の id>-<適用の世代>-<hash の先頭 16 桁>"`。
     ///
     /// 競合の検出は適用の世代で行う（2026-12-09、PR #1490 のオーナーのレビュー）。hash だけ
     /// では、同じ定義で revision だけ進めた適用の後にも前の `ETag` が通り、前の版の内容に
     /// 戻すと前の `ETag` がまた通る。世代は適用ごとに必ず増えるので、適用のたびに `ETag` は
-    /// 前のどれとも違う。hash の先頭は読む人が中身の目印にするためだけに添える（内容の照合は
-    /// 本文の `hash`）。
-    pub fn etag(&self) -> String {
+    /// 前のどれとも違う。ただし世代は DB の中の数なので、DB の復元（`restore`）の後には同じ
+    /// 番号が別の適用に再び振られうる。復元で必ず新しくなる履歴の id（`history.history_id`）を
+    /// 頭に付け、復元の前の `ETag` を通さない（ふつうの再起動では履歴の id は変わらない）。
+    /// hash の先頭は読む人が中身の目印にするためだけに添える（内容の照合は本文の `hash`）。
+    pub fn etag(&self, history_id: &str) -> String {
         let prefix: String = self.hash.chars().take(16).collect();
-        format!("\"{}-{prefix}\"", self.generation)
+        format!("\"{history_id}-{}-{prefix}\"", self.generation)
     }
 }
 

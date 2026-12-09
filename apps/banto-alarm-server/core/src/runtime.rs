@@ -1010,7 +1010,13 @@ impl AlarmRuntime {
                 });
             }
         }
-        let current_etag = self.applied.as_ref().map(AppliedVersion::etag);
+        let history_id = store::history_id(&self.pool)
+            .await
+            .map_err(ProcessError::from)?;
+        let current_etag = self
+            .applied
+            .as_ref()
+            .map(|current| current.etag(&history_id));
         let holds = match &command.precondition {
             Precondition::NoneApplied => current_etag.is_none(),
             Precondition::Matches(tag) => current_etag.as_deref() == Some(tag.as_str()),

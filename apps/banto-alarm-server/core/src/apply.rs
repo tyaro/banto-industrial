@@ -69,6 +69,7 @@ use crate::definitions::{self, AppliedVersion, MAX_DEFINITIONS, MAX_ID_CHARS, MA
 use crate::runtime::{
     Applier, ApplyCommand, ApplyError, ApplyOutcome, InputSender, Precondition, ProcessError,
 };
+use crate::store;
 
 /// 定義の口のパス。
 pub const DEFINITIONS_PATH: &str = "/api/v1/definitions/{hub_id}";
@@ -166,10 +167,25 @@ async fn get_definitions(
             Value::Null,
         ),
         Ok(Some(record)) => {
+            let history_id = match store::history_id(&state.pool).await {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("banto-alarm-server: 履歴の id を読めません: {err}");
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "store_error",
+                        "適用済みの定義を読めません",
+                        Value::Null,
+                    );
+                }
+            };
             let mut body = version_json(&record.version);
             body["hub_id"] = Value::String(hub_id);
             body["definitions"] = Value::Array(record.document);
-            with_etag(Json(body).into_response(), &record.version.etag())
+            with_etag(
+                Json(body).into_response(),
+                &record.version.etag(&history_id),
+            )
         }
         Err(err) => {
             eprintln!("banto-alarm-server: 適用済みの定義を読めません: {err}");
@@ -288,7 +304,18 @@ async fn put_definitions(
         },
     };
     match input.apply_definitions(command).await {
-        Ok(outcome) => applied(&outcome),
+        Ok(outcome) => match store::history_id(&state.pool).await {
+            Ok(history_id) => applied(&outcome, &history_id),
+            Err(err) => {
+                eprintln!("banto-alarm-server: 適用の後に履歴の id を読めません: {err}");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    "適用しましたが応答の ETag を作れません（GET で取り直してください）",
+                    Value::Null,
+                )
+            }
+        },
         Err(ApplyError::OtherProject { current_project_id }) => error(
             StatusCode::CONFLICT,
             "other_project",
@@ -335,7 +362,7 @@ fn engine_stopped() -> Response {
     )
 }
 
-fn applied(outcome: &ApplyOutcome) -> Response {
+fn applied(outcome: &ApplyOutcome, history_id: &str) -> Response {
     let body = json!({
         "unchanged": outcome.unchanged,
         "applied": version_json(&outcome.version),
@@ -345,5 +372,8 @@ fn applied(outcome: &ApplyOutcome) -> Response {
         "display_changed": outcome.display_changed,
         "ended": outcome.ended,
     });
-    with_etag(Json(body).into_response(), &outcome.version.etag())
+    with_etag(
+        Json(body).into_response(),
+        &outcome.version.etag(history_id),
+    )
 }
