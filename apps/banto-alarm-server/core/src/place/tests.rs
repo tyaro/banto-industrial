@@ -1014,6 +1014,7 @@ fn the_sensitive_children_follow_the_store_and_the_lock() {
         crate::lock::LOCK_FILE_NAME.to_string(),
         BACKUPS_DIR.to_string(),
         LOGS_DIR.to_string(),
+        crate::tls_identity::TLS_DIR.to_string(),
     ] {
         assert!(names.contains(&want), "{want}");
     }
@@ -1269,3 +1270,5 @@ fn check_place_checks_the_folder_the_config_and_the_children() {
     // 中身は読まない。
     assert!(!ops.calls().iter().any(|c| c.starts_with("read")));
 }
+
+mod tls;

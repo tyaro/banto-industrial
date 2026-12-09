@@ -64,6 +64,7 @@
 [test-groups]
 hub-default-mutex = { max-threads = 1 }
 heavy-runtime = { max-threads = 1 }
+alarm-prepare-tls = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(banto-hub-core) & binary_id(banto-hub-core) & test(/^http_hub_health::tests::probe_/)'
@@ -76,6 +77,12 @@ test-group = 'heavy-runtime'
 [[profile.default.overrides]]
 filter = 'package(banto-hub-sink) & binary(bridge_parity) & test(=parity_9_three_queries_at_the_registration_limit)'
 threads-required = 'num-test-threads'
+
+# 警報サーバーの `prepare-tls` はプロセスをまたぐ名前付き mutex を取るので、それを起動する
+# exe の試験は直列にする（#1495 の Codex P2）。
+[[profile.default.overrides]]
+filter = 'package(banto-alarm-server-host) & binary(exe) & test(/tls/)'
+test-group = 'alarm-prepare-tls'
 
 # CI 用: `cargo nextest run --profile ci`。
 [profile.ci]

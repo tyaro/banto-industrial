@@ -22,6 +22,14 @@
 //! # https のとき、確かめた Hub の証明書の PEM を 1〜2 件（任意。無ければ OS の信頼の
 //! # 根で確かめる）。Hub のサイドカーの `hub_tls_pinned_certs` と同じ形。
 //! tls_pinned_certs = []
+//!
+//! # 待ち受けの TLS に管理者の用意した PEM を使うとき（P7b-2。任意。無ければ置き場の
+//! # `tls\` に `prepare-tls` が作った自己署名を使う）。どちらも絶対パスで、両方を書く。
+//! # 置き場の外なら、そのファイルとフォルダにも置き場と同じ保護の確かめをかける
+//! # （[`crate::place::tls`]）。
+//! [tls]
+//! cert = 'D:\certs\alarm.crt'
+//! key = 'D:\certs\alarm.key'
 //! ```
 //!
 //! 未知のキーは断る（`deny_unknown_fields`。綴りの間違いを黙って既定値にしない。
@@ -69,6 +77,18 @@ pub struct Config {
     pub hub_id: Option<String>,
     /// 購読する Hub（P3b）。
     pub hub: Option<HubConfig>,
+    /// 待ち受けの TLS に使う管理者の PEM（P7b-2。無ければ置き場の `tls\`）。
+    pub tls: Option<TlsFilesConfig>,
+}
+
+/// 管理者の用意した TLS の証明書と鍵（設定の `[tls]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsFilesConfig {
+    /// 証明書の PEM（絶対パス）。
+    pub cert: PathBuf,
+    /// 秘密鍵の PEM（絶対パス。パスだけで、中身は設定に入らない）。
+    pub key: PathBuf,
 }
 
 /// 購読する Hub の接続先（モジュール doc「秘密」）。
@@ -100,6 +120,7 @@ struct FileConfig {
     data_dir: Option<PathBuf>,
     hub_id: Option<String>,
     hub: Option<FileHubConfig>,
+    tls: Option<TlsFilesConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -153,6 +174,11 @@ pub enum ConfigError {
         "[hub] がありますが hub_id が設定されていません（購読する Hub を hub_id で確かめます）"
     )]
     HubWithoutHubId,
+    #[error("[tls].{field} が正しくありません: {message}")]
+    InvalidTls {
+        field: &'static str,
+        message: &'static str,
+    },
     #[error("[hub].{field} が正しくありません: {message}")]
     InvalidHub {
         field: &'static str,
@@ -170,6 +196,7 @@ impl Config {
             data_dir: data_dir.into(),
             hub_id: None,
             hub: None,
+            tls: None,
         }
     }
 
@@ -190,6 +217,9 @@ impl Config {
                 return Err(ConfigError::HubWithoutHubId);
             }
             hub.validate()?;
+        }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
         }
         Ok(())
     }
@@ -248,6 +278,7 @@ impl Config {
                 api_key: hub.api_key.trim().to_owned(),
                 tls_pinned_certs: hub.tls_pinned_certs,
             }),
+            tls: parsed.tls,
         };
         config.validate()?;
         Ok(config)
@@ -295,6 +326,40 @@ impl HubConfig {
                     message: "Hub の証明書の PEM を 1〜2 件指定してください",
                 }
             })?;
+        }
+        Ok(())
+    }
+}
+
+impl TlsFilesConfig {
+    /// パスの形を確かめる（絶対パス・`.`/`..` なし・同じファイルでない）。中身と保護は
+    /// 読むとき（[`crate::place::tls`]）。
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (field, path) in [("cert", &self.cert), ("key", &self.key)] {
+            if !path.is_absolute() {
+                return Err(ConfigError::InvalidTls {
+                    field,
+                    message: "絶対パスで指定します",
+                });
+            }
+            if path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            }) || path.file_name().is_none()
+            {
+                return Err(ConfigError::InvalidTls {
+                    field,
+                    message: "「.」や「..」を含まないファイルのパスを指定します",
+                });
+            }
+        }
+        if banto_safe_root::guard::paths_match(&self.cert, &self.key) {
+            return Err(ConfigError::InvalidTls {
+                field: "key",
+                message: "証明書と秘密鍵は別のファイルにします",
+            });
         }
         Ok(())
     }
@@ -544,5 +609,66 @@ tls_pinned_certs = [\"x\"]
         assert!(hub_error("https://127.0.0.1:8723", &[pem]).is_none());
         // 別ホストの https は pin 無しでも OS の信頼の根で確かめる。
         assert!(hub_error("https://hub.example:8723", &[]).is_none());
+    }
+
+    #[test]
+    fn the_tls_section_takes_two_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let load = |body: &str| {
+            write(root, body);
+            Config::load(&CliArgs {
+                config: None,
+                data_dir: Some(root.to_path_buf()),
+            })
+        };
+        let cert = root.join("a.crt");
+        let key = root.join("a.key");
+        let config = load(&format!(
+            "[tls]\ncert = '{}'\nkey = '{}'\n",
+            cert.display(),
+            key.display()
+        ))
+        .unwrap();
+        assert_eq!(config.tls, Some(TlsFilesConfig { cert, key }));
+        assert_eq!(load("").unwrap().tls, None);
+        for (body, field) in [
+            ("[tls]\ncert = 'a.crt'\nkey = 'a.key'\n".to_string(), "cert"),
+            (
+                format!(
+                    "[tls]\ncert = '{}'\nkey = '{}'\n",
+                    root.join("a.crt").display(),
+                    root.join("x").join("..").join("a.key").display()
+                ),
+                "key",
+            ),
+            (
+                format!(
+                    "[tls]\ncert = '{0}'\nkey = '{0}'\n",
+                    root.join("a.pem").display()
+                ),
+                "key",
+            ),
+        ] {
+            match load(&body) {
+                Err(ConfigError::InvalidTls { field: got, .. }) => assert_eq!(got, field, "{body}"),
+                other => panic!("{body}: {other:?}"),
+            }
+        }
+        // 片方だけ・未知のキーは断る。
+        assert!(matches!(
+            load(&format!(
+                "[tls]\ncert = '{}'\n",
+                root.join("a.crt").display()
+            )),
+            Err(ConfigError::Parse { .. })
+        ));
+        assert!(matches!(
+            load(&format!(
+                "[tls]\ncert = '{0}'\nkey = '{0}.key'\npassword = 'x'\n",
+                root.join("a.crt").display()
+            )),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 }

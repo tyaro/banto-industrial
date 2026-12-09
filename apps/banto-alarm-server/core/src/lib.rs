@@ -140,6 +140,7 @@ pub mod restore;
 pub mod runtime;
 pub mod server;
 pub mod store;
+pub mod tls_identity;
 
 pub use config::{Config, ConfigError, DEFAULT_LISTEN, DEFAULT_PORT};
 pub use server::{
