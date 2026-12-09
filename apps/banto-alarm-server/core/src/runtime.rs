@@ -1139,17 +1139,26 @@ impl AlarmRuntime {
                     condition: id.clone(),
                     reason: *reason,
                 };
+                // 終える時点（満了済みの待ちを確定した後）に発報中だったか。確定で積まれる
+                // イベントを順に当てて、今の状態から求める。
+                let mut active = next.condition(id).map(|c| c.state.active).unwrap_or(false);
                 let mut transition = next
                     .step(now, &input, &mut ids)
                     .map_err(ProcessError::from)?;
                 transition.seq = base_seq;
                 for event in std::mem::take(&mut transition.events) {
-                    if matches!(event.kind, EventKind::Ended { .. }) {
-                        // 回の無い（正常の）condition の終わりは書かない。
-                        if event.occurrence.is_none() {
-                            continue;
+                    match &event.kind {
+                        EventKind::Occurred { .. } | EventKind::Reoccurred { .. } => active = true,
+                        EventKind::Returned { .. } => active = false,
+                        EventKind::Ended { unacked, .. } => {
+                            // 回は発報中か未確認のときだけ。復帰して確認も済んだ警報は最後の
+                            // 回の識別子が残っていても、終わった回なので書かない。
+                            if !(active || *unacked) {
+                                continue;
+                            }
+                            ended.push(id.clone());
                         }
-                        ended.push(id.clone());
+                        _ => {}
                     }
                     events.push(event);
                 }

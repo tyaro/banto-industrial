@@ -686,6 +686,90 @@ async fn an_evaluation_change_ends_the_round_and_a_display_change_does_not() {
     assert_eq!(rows, ["alarm-1"]);
 }
 
+/// `ended` は終える時点で発報中か未確認の回だけ書く。復帰して確認も済んだ警報は、最後の回の
+/// 識別子が残っていても終わった回なので書かない（PR #1490 の Codex の指摘）。
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_round_that_is_active_or_unacked_writes_ended_when_definitions_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let mut list = json!([
+        bit("alarm-1", "T1"),
+        bit("alarm-2", "T2"),
+        bit("alarm-3", "T3"),
+        bit("alarm-4", "T4")
+    ]);
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let etag = reply.etag().unwrap();
+    let input = server.input().unwrap();
+    let sub = input.subscription();
+    input
+        .request(AlarmInput::connection(sub, HubConnection::Live))
+        .await
+        .unwrap();
+    for tag in ["T1", "T2", "T3", "T4"] {
+        input.request(bit_value(sub, tag, true)).await.unwrap();
+    }
+    // alarm-1: 発報 → 復帰 → ACK 済み。alarm-3: 復帰したが未確認。alarm-4: 発報中に ACK 済み。
+    // alarm-2: 発報中で未確認。
+    let snap = snapshot(addr, &eng).await;
+    for id in ["alarm-1", "alarm-4"] {
+        let c = condition(&snap, id).unwrap();
+        input
+            .request(AlarmInput::Ack {
+                condition: id.into(),
+                occurrence: c["occurrence"].as_str().unwrap().into(),
+                recurrence: u32::try_from(c["recurrence"].as_u64().unwrap()).unwrap(),
+                user: "op".into(),
+                account_id: None,
+                account_uid: None,
+            })
+            .await
+            .unwrap();
+    }
+    input.request(bit_value(sub, "T1", false)).await.unwrap();
+    input.request(bit_value(sub, "T3", false)).await.unwrap();
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(condition(&snap, "alarm-1").unwrap()["display"], "normal");
+    assert_ne!(
+        condition(&snap, "alarm-1").unwrap()["occurrence"],
+        Value::Null,
+        "最後の回の識別子は残る"
+    );
+    assert_eq!(
+        condition(&snap, "alarm-3").unwrap()["display"],
+        "returned_unacked"
+    );
+
+    for i in 0..4 {
+        list[i]["source"]["activeWhen"] = json!(false);
+    }
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(
+        reply.body["ended"],
+        json!(["alarm-2", "alarm-3", "alarm-4"]),
+        "ACK 済みで復帰した alarm-1 は入らない"
+    );
+    server.shutdown().await.unwrap();
+
+    let ended: Vec<_> = events(dir.path())
+        .await
+        .into_iter()
+        .filter(|(kind, ..)| kind == "ended")
+        .map(|(_, alarm, detail, _)| (alarm.unwrap(), detail["unacked"].clone()))
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("alarm-2".to_owned(), json!(true)),
+            ("alarm-3".to_owned(), json!(true)),
+            ("alarm-4".to_owned(), json!(false)),
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_applied_definitions_are_judged_again_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
