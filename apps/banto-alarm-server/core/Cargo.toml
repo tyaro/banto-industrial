@@ -49,7 +49,8 @@ banto-api-keys = { path = "../../../crates/banto-api-keys" }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
-# Hub を立てる結合の試験（tests/hub_integration.rs、1 本だけ。設計 §10 の注）。Hub を
+# Hub を立てる結合の試験（tests/hub_integration.rs と P6a の tests/e2e_plc_sim.rs。立て方は
+# tests/common で共有。設計 §10 の注）。Hub を
 # プロセス内に立てるため（Hub のサイドカーの tests/sidecar.rs と同じ立て方）。本番の
 # 警報サーバーは Hub に HTTP でつなぐだけで、どれも dev 限定。
 banto-hub-core = { path = "../../banto-hub/core" }
@@ -57,6 +58,10 @@ banto-tags = { path = "../../../crates/banto-tags" }
 banto-tstore = { path = "../../../crates/banto-tstore" }
 banto-collect = { path = "../../../crates/banto-collect" }
 banto-broker = { path = "../../../crates/banto-broker" }
+# 模擬 PLC → Hub → 警報サーバー → 取り手の一巡の試験（tests/e2e_plc_sim.rs、P6a）。
+# 筋書きで動く模擬 PLC（SLMP）と、Hub がそれを読む組み込みのドライバ。どちらも dev 限定。
+banto-plc-sim = { path = "../../../crates/banto-plc-sim" }
+banto-drivers = { path = "../../../crates/banto-drivers" }
 # 配信（WebSocket）の試験のクライアント（tests/alarms.rs）。Hub の試験と同じ workspace の版。
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }

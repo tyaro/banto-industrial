@@ -98,8 +98,9 @@ pub async fn load_condition_states(
 /// - `events`: Engine が返した順のまま（`events.seq` がその順になる）。
 /// - `project`: このイベントが属する Project（書く時点で適用されている版。未適用なら `None`。
 ///   [`EventProject`]）。
-/// - `while_unavailable`: Engine 単位の評価不能（通信断など）が明けてから、まだ最初に判定
-///   できる値（とその値で始まった待ち）で判定し直していない condition（P3b、設計 §3.2
+/// - `while_unavailable`: Engine 単位の評価不能（通信断など）が明けてから、または condition
+///   単位の評価不能（PLC の通信断の stale など、P6a）に入ってから、まだ最初に判定できる値
+///   （とその値で始まった待ち）で判定し直していない condition（P3b、設計 §3.2
 ///   「再接続の後の照合」）。この condition の
 ///   発生・再発報・復帰のイベントは評価不能の間に変わったもの（正確な時刻は分からない）
 ///   なので、`detail` に `"changedWhileUnavailable": true` を足す。
