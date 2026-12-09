@@ -57,7 +57,11 @@ jobs:
           "BANTO_1439_ALARM_ROOT=$root" >> $env:GITHUB_ENV
       - name: Pure regressions (no SCM loading)
         run: python -B -m unittest discover -s apps/banto-alarm-server/installer-tests -p test_alarm_update.py
-      - uses: dtolnay/rust-toolchain@stable
+      # ci.yml と同じく rust-toolchain.toml に従う（dtolnay/rust-toolchain で stable を別に入れない）。
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          cargo --version
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
