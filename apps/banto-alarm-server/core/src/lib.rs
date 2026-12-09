@@ -39,29 +39,45 @@
 //! - 保存に失敗した値・通信の状態の入力を持って入れ直す（[`runtime`]）。
 //! - status の `hub`（購読の様子）。
 //!
-//! ## 認証が入るまで外に出さない
+//! ## P4a で足したもの（認証）
 //!
-//! 認証（設計 U1、P4）が入るまで、status は認証なしで返す。その代わり待ち受けは
+//! - **banto の認証**（[`auth`]）: 利用者・ログインのセッション・権限（`alarm.read`・
+//!   `alarm.ack`・`alarm.define`、banto#697）・監査を、Hub・ChronoGazer と同じ banto の部品で
+//!   持つ（設計 U1 の決定 a）。DB は同じ SQLite（`migrations-sqlite/` の `0002`〜`0015` は
+//!   上流の写し、警報サーバーの表は `0101` から）。
+//! - **API キー**（[`api_keys`]）: 接頭辞 `al`、スコープは `alarm.read` だけ（ACK はキーでは
+//!   受けない、A8）。
+//! - **最初の管理者**（[`first_admin`]）: 実行ファイルの `create-admin`。
+//! - `GET /api/v1/status` は版と `engine.state` だけを認証なしで返し、詳細は
+//!   `GET /api/v1/status/detail`（`alarm.read`）。
+//!
+//! ## 待ち受けはループバックだけ（TLS が入るまで）
+//!
+//! 認証は入ったが、パスワードとトークンを平文で LAN に流さないよう、待ち受けは今も
 //! ループバック（`127.0.0.0/8`・`::1`）に限り、それ以外を設定したら起動のときに断る
-//! （[`config::ConfigError::NonLoopbackListen`]）。P4 で認証を入れるときにこの制限を
-//! 見直す。
+//! （[`config::ConfigError::NonLoopbackListen`]）。LAN へ出すのは TLS（Hub と同じ証明書の
+//! 流儀）を入れる段で（設計 §6「P4a で決めたこと」）。
 //!
 //! ## 起動と終了の順（[`server::start`]）
 //!
 //! 待ち受けのアドレスの確かめ → データのフォルダを作る → 二重起動の排他を取る →
 //! DB を開いて migration → 履歴の id を読む（無ければ決める）→ session を 1 つ進める →
-//! 待ち受けを開く。止めるときは逆に、HTTP を閉じ（処理中の応答は返し切る）→ DB を閉じ →
+//! 認証の起動の検査（組み込みの `admin` の行）→ 待ち受けを開く。止めるときは逆に、HTTP を閉じ（処理中の応答は返し切る。待ち受けは banto の
+//! `BoundServer::serve` で、書き込みは切断から切り離して最後まで走らせ、終わるのを待つ）→ DB を閉じ →
 //! 最後に排他を放す（DB を閉じる前に別のプロセスが同じフォルダを開かないように）。
 //!
 //! ## 後の段で足すもの
 //!
-//! snapshot・配信・ACK・履歴の API と認証（P4）、定義の適用の API（P5）、Windows
+//! snapshot・配信（P4b）、ACK・履歴・古い順の追いつき（P4c）、定義の適用の API（P5）、Windows
 //! サービスの登録と設定ファイルの保護された置き場（P7。今は Hub の sink のような ACL の
 //! 確かめはしない）。
 
 pub mod api;
+pub mod api_keys;
+pub mod auth;
 pub mod config;
 pub mod definitions;
+pub mod first_admin;
 pub mod hub;
 mod ids;
 pub mod lock;

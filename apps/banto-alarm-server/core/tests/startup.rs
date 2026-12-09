@@ -33,15 +33,20 @@ async fn it_starts_answers_status_and_stops() {
     config.hub_id = Some("hub-a".into());
     let server = start(config).await.unwrap();
 
+    // 認証なしの status は版と `engine.state` だけ（P4a。詳細は tests/auth.rs）。
     let (line, body) = get(server.local_addr(), "/api/v1/status").await;
     assert!(line.contains("200"), "{line}");
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(json["version"], banto_alarm_server_core::VERSION);
-    assert_eq!(json["hub_id"], "hub-a");
-    assert_eq!(json["history_id"], server.status().history_id.as_str());
-    assert_eq!(json["session"]["generation"], 1);
-    assert_eq!(json["session"]["id"], server.status().session.id.as_str());
-    assert_eq!(json["engine"]["state"], "not_applied");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "version": banto_alarm_server_core::VERSION,
+            "engine": { "state": "not_applied" },
+        })
+    );
+    let status = server.status();
+    assert_eq!(status.hub_id.as_deref(), Some("hub-a"));
+    assert_eq!(status.session.generation, 1);
 
     let addr = server.local_addr();
     server.shutdown().await.unwrap();
@@ -53,9 +58,7 @@ async fn it_starts_answers_status_and_stops() {
 async fn hub_id_is_null_when_unset() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(config(dir.path())).await.unwrap();
-    let (_, body) = get(server.local_addr(), "/api/v1/status").await;
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert!(json["hub_id"].is_null(), "{json}");
+    assert!(server.status().hub_id.is_none());
     server.shutdown().await.unwrap();
 }
 
@@ -142,9 +145,10 @@ fn bit_value(active: bool) -> AlarmInput {
     })
 }
 
-async fn status_engine(addr: SocketAddr) -> serde_json::Value {
-    let (_, body) = get(addr, "/api/v1/status").await;
-    serde_json::from_str::<serde_json::Value>(&body).unwrap()["engine"].clone()
+/// status の詳細の `engine`（HTTP の詳細は `alarm.read` が要るので、プロセス内の同じ値を
+/// 読む。HTTP の詳細は tests/auth.rs）。
+fn status_engine(server: &banto_alarm_server_core::RunningServer) -> serde_json::Value {
+    serde_json::to_value(server.engine_status()).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -165,7 +169,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
     let server = start(cfg.clone()).await.unwrap();
     // 起動の直後、Hub につながる前は Engine 単位の未接続（P3b）。
     assert_eq!(server.engine_status().state, EngineState::Unavailable);
-    let engine = status_engine(server.local_addr()).await;
+    let engine = status_engine(&server);
     assert_eq!(engine["reason"], "disconnected", "{engine}");
     let input = server.input().expect("定義があれば入力の口がある");
     input
@@ -173,7 +177,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
         .await
         .unwrap();
     // Live を保存しただけでは照合し終えていない（PR #1484 のレビュー）。
-    let engine = status_engine(server.local_addr()).await;
+    let engine = status_engine(&server);
     assert_eq!(engine["state"], "reconciling", "{engine}");
     assert_eq!(engine["pending_reconcile"], 1, "{engine}");
     assert_eq!(
@@ -181,7 +185,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
         "{engine}"
     );
     input.request(bit_value(true)).await.unwrap();
-    let engine = status_engine(server.local_addr()).await;
+    let engine = status_engine(&server);
     assert_eq!(engine["state"], "running", "{engine}");
     assert_eq!(engine["pending_reconcile"], 0, "{engine}");
     assert_eq!(
@@ -192,7 +196,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
         .request(AlarmInput::Connection(HubConnection::Disconnected))
         .await
         .unwrap();
-    let engine = status_engine(server.local_addr()).await;
+    let engine = status_engine(&server);
     assert_eq!(engine["state"], "unavailable", "{engine}");
     assert_eq!(engine["reason"], "disconnected", "{engine}");
     server.shutdown().await.unwrap();
@@ -212,10 +216,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
     // 再起動: 通信の状態は持ち越さず、発報中・未確認の回は戻る（同じ回へ ACK が届く）。
     let server = start(cfg).await.unwrap();
     assert_eq!(server.status().session.generation, 2);
-    assert_eq!(
-        status_engine(server.local_addr()).await["state"],
-        "unavailable"
-    );
+    assert_eq!(status_engine(&server)["state"], "unavailable");
     let input = server.input().unwrap();
     let ack = |recurrence: i64| AlarmInput::Ack {
         condition: "alarm-1".into(),

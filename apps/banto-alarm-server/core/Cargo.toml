@@ -1,6 +1,6 @@
 [package]
 name = "banto-alarm-server-core"
-description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）。Hub の購読（P3b）と API の本体（P4）は後の段"
+description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot・配信・ACK・履歴の口は後の段（P4b・P4c）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -32,6 +32,15 @@ getrandom = { workspace = true }
 # Hub の購読（P3b、設計 §3.2）。同じ workspace の crate。
 banto-tagclient = { path = "../../../crates/banto-tagclient" }
 
+# banto の認証（P4a、設計 §6「P4a で決めたこと」）: 利用者・ログインのセッション・権限
+# （banto#697）・監査は Hub・ChronoGazer と同じ banto の部品をそのまま組む。
+banto-core = { workspace = true }
+banto-server = { workspace = true }
+banto-admin-services = { workspace = true }
+# API キー（照合・発行・失効）。Hub・ChronoGazer と同じ共有 crate（接頭辞とスコープだけ
+# この app が決める）。
+banto-api-keys = { path = "../../../crates/banto-api-keys" }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
@@ -39,7 +48,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-
 # プロセス内に立てるため（Hub のサイドカーの tests/sidecar.rs と同じ立て方）。本番の
 # 警報サーバーは Hub に HTTP でつなぐだけで、どれも dev 限定。
 banto-hub-core = { path = "../../banto-hub/core" }
-banto-server = { workspace = true }
 banto-tags = { path = "../../../crates/banto-tags" }
 banto-tstore = { path = "../../../crates/banto-tstore" }
 banto-collect = { path = "../../../crates/banto-collect" }

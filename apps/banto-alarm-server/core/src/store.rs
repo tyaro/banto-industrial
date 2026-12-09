@@ -4,6 +4,15 @@
 //! `banto_storage::connect_sqlite`（無ければ作る・WAL・外部キー）、migration は
 //! `migrations-sqlite/`（`sqlx::migrate!`、Hub と同じ置き方）。
 //!
+//! `migrations-sqlite/` は Hub・ChronoGazer と同じ 2 種類（P4a）: `0002`〜`0015`（settings・
+//! users・user_roles・audit_log・user_auth_epoch・audit_log_pending_id・audit_record_scope・
+//! users_version・user_permissions・ui_settings・auth_mode_defaults）は banto の
+//! `apps/admin-template/core/migrations-sqlite/` の **byte 等価の写し**（Hub・ChronoGazer の
+//! 物と同じ 11 本。中身を書き換えない。上流を上げるときは同じ名前で写し直す）。警報
+//! サーバーの表は `0101` から（`0101_alarm_init.sql` は P2・P3 の `0001_init.sql` を P4a で改名した物、
+//! `0102_api_keys.sql` は API キー。
+//! 出す前の版なので、前の DB は作り直す）。
+//!
 //! P2 で読み書きするのは次の 2 つだけ。
 //!
 //! - **履歴の id**（表 `history`、1 行）: 無ければ 1 度だけ決めて入れる。再起動では
@@ -315,14 +324,21 @@ mod tests {
         .await
         .unwrap();
         tables.sort();
+        // 警報サーバーの表と、P4a の banto の認証の表（上流の写し）・API キー。
         assert_eq!(
             tables,
             [
+                "api_keys",
                 "applied_definitions",
+                "audit_log",
                 "condition_states",
                 "events",
                 "history",
-                "sessions"
+                "sessions",
+                "settings",
+                "ui_settings",
+                "user_permissions",
+                "users",
             ]
         );
         pool.close().await;
