@@ -1,0 +1,437 @@
+# 警報サーバー P7c-3 実機の受入の手順書（#1439）
+
+作成日: 2026-12-10
+状態: **手順書（未実施）**。結果は §13 の表に書き込む。実施したら先頭の `状態:` を「実施済み（日付）」に直す。
+関連: [alarm-server-design.md](../alarm-server/alarm-server-design.md) §6「P7c で決めたこと」（P7c-3 の項と「更新」の手順）、CI の更新・戻しの一巡 `.github/workflows/alarm-server-service-acceptance.yml`（#1499）、[product-structure.md](../product-structure.md)。
+
+管理者の PowerShell で行う。キー・パスワード・API キーの値はこの文書にも記録にも書かない（指紋・版・時刻・終了コードだけ書く）。
+
+## 0. 分担（どこで何を確かめるか）
+
+| 確かめること                                                                                                                    | どこで                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| 警報サーバー単体と Hub の組み合わせ（exe を手で置き、サブコマンドを手で実行する）                                               | **このリポジトリの P7c-3（この手順書）**                       |
+| インストーラによる新規・更新・戻し・アンインストール                                                                            | temp-scada の tyaro/temp-scada#534                             |
+| SCADA の端末の側（指紋の登録の画面、401 を受けたらログインし直す、ACK のログインの小窓、別の PC の SCADA から実際につなぐこと） | tyaro/temp-scada#480（P6b）                                    |
+| 更新・戻しの境界（exe だけ／`apply` で DB も戻る／`new-db` で退避／退避の失敗／判定できない）                                   | CI（#1499、S0〜S8 が緑）。実機では §7 の「正常な更新」1 本だけ |
+
+temp-scada のインストーラはまだ無いので、この手順書はそれを待たない。
+
+## 1. 準備
+
+### 1.1 exe の作り方
+
+`scripts/build-release.ps1` が `cargo build --release -p banto-alarm-server-host` をして、`dist/<version>/` に次を置き `SHA256SUMS.txt` に載せる（まだ pre-release には載っていない）。
+
+- `banto-alarm-server-v<version>-windows-x86_64.exe`
+- `banto-alarm-server.toml.example`
+
+```powershell
+# リポジトリの直下で（Hub のインストーラは要らないので -SkipInstaller。`-OutDir` は出力先）
+pwsh .\scripts\build-release.ps1 -SkipInstaller -OutDir dist\p7c3
+Get-Content dist\p7c3\SHA256SUMS.txt
+```
+
+記録する物: コミット、exe の SHA-256（`SHA256SUMS.txt` と一致すること）。
+
+### 1.2 置く場所
+
+exe は登録後に動かさない（登録済みのパスは `install` では変わらない）。この手順書では例として次を使う（置き場所は自由。以降 `$exe` と書く）。
+
+```powershell
+New-Item -ItemType Directory -Force 'C:\Program Files\BantoAlarmServer' | Out-Null
+Copy-Item .\dist\p7c3\banto-alarm-server-v*-windows-x86_64.exe 'C:\Program Files\BantoAlarmServer\banto-alarm-server.exe'
+$exe = 'C:\Program Files\BantoAlarmServer\banto-alarm-server.exe'
+```
+
+### 1.3 既存のサービスと置き場の確かめ
+
+```powershell
+sc.exe query BantoAlarmServer              # 無ければ「1060」。あれば §2 の前に uninstall するか更新の扱いにする
+Test-Path "$env:ProgramData\BantoAlarmServer"   # 前の試験の置き場が残っていないか
+Get-ChildItem "$env:ProgramData\BantoAlarmServer" -Force -ErrorAction SilentlyContinue
+```
+
+前の試験の置き場が残っていて、そのデータを使わないなら、**オーナーに確かめてから**置き場ごと手で消す（`uninstall` は置き場・DB・鍵を消さない）。
+
+### 1.4 Hub（同じ PC）
+
+- Hub がサービスで動いていて、TLS の口 `https://127.0.0.1:8723` があること。
+
+```powershell
+sc.exe query BantoHub
+Test-NetConnection 127.0.0.1 -Port 8723
+$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 "$env:ProgramData\BantoHub\tls\hub-cert.pem"
+$cert.NotBefore; $cert.NotAfter; $cert.Thumbprint   # 期限が試験の間に切れないこと
+```
+
+- Hub の管理画面で `read` のスコープの API キーを発行して控える（警報サーバーの設定の `[hub] api_key` に使う。値は記録しない）。
+- Hub の `hub_id` を管理画面で確かめる。
+- ビットを変える試験用のタグを Hub に 1 つ登録しておく（§5 で使う）。
+
+## 2. 新規（手で実行する）
+
+exe の置き方は §1.2。以降の順は設計書 §6「P7c で決めたこと」の新規と同じ。
+
+```powershell
+# ① install: 置き場 %ProgramData%\BantoAlarmServer\ を作って整え、サービスを手動開始で登録する
+& $exe install
+sc.exe qc BantoAlarmServer          # BINARY_PATH_NAME が $exe、START_TYPE が DEMAND_START
+sc.exe qfailure BantoAlarmServer
+# PRESHUTDOWN の設定は sc.exe に確かめる口が無い。§8.2 の再起動で実際に測る
+
+# ③ TLS の身元（無ければ作る）。LAN で使うなら --dns/--ip は §9 で
+& $exe prepare-tls --if-missing
+# もう一度実行して「何も変えずに今の指紋が出る」ことを確かめる（冪等）
+& $exe prepare-tls --if-missing
+
+# ④ 設定: 雛形を置き場へコピーして管理者のメモ帳で編集する（外で作ったファイルを移動しない）
+Copy-Item .\dist\p7c3\banto-alarm-server.toml.example "$env:ProgramData\BantoAlarmServer\banto-alarm-server.toml"
+Start-Process notepad "$env:ProgramData\BantoAlarmServer\banto-alarm-server.toml" -Verb RunAs -Wait
+#   hub_id = "<§1.4 の hub_id>"
+#   [hub] url = "https://127.0.0.1:8723" / api_key = "<§1.4 のキー>"
+#   tls_pinned_certs = ["""<%ProgramData%\BantoHub\tls\hub-cert.pem の PEM 全体>"""]
+
+# ⑤ メモ帳で保存すると所有者が変わるので整える（編集のたびに実行）
+& $exe prepare-place
+```
+
+期待する結果:
+
+- `prepare-tls --if-missing` は 2 回目も終了コード 0 で、指紋・SAN・期限を出す（SAN にコンピューター名・`localhost`・`127.0.0.1`）。指紋が 1 回目と同じ。
+- `prepare-place` の後、`Get-Acl "$env:ProgramData\BantoAlarmServer"` の所有者と ACL が SYSTEM と Administrators だけ。
+
+### 2.1 `create-admin`（Windows の配布での非表示の入力）
+
+2 通りを**両方**確かめる。
+
+```powershell
+# (a) コンソールで打つ: パスワードは表示されず、2 回尋ねられ、一致して空でなければ作られる
+& $exe create-admin --username p7c3admin
+
+# (b) 標準入力で渡す（インストーラの形）。平文のファイルを作らない
+#   (a) で作った後は「既に管理者がある」で断られるので、置き場を作り直すか、別の置き場で試す（下の注）。
+'p7c3-test-password-1' | & $exe create-admin --username p7c3admin
+```
+
+期待する結果:
+
+- (a) は入力が画面に出ない（エコーなし）。2 回の不一致・空は断られる。
+- (b) は成功し、**パスワードを書いたファイルがディスクのどこにも残らない**（`Get-ChildItem $env:TEMP, $env:ProgramData\BantoAlarmServer -Recurse -Force | Select-String 'p7c3-test-password'` が何も返さない。ログ・履歴の `Get-History`・`ConsoleHost_history.txt` にパスワードを書かないよう、(b) は試験用の値だけを使う）。
+- 同じ `--username` でもう一度実行したときの挙動（断る・上書きしない）を記録する（**要確認**: 2 度目の挙動は設計書 §6「P4a で決めたこと」の `create-admin` の項と突き合わせる）。
+
+注: (a)・(b) を同じ置き場で両方確かめるには、(a) の後に `Stop-Service` → `uninstall` → 置き場を手で消し → `install` から (b) をやり直すか、使い捨ての `--data-dir`（絶対パス、`--allow-unprotected-place` が要る）で (b) だけ試す。どちらにしたかを記録する。
+
+### 2.2 起動と指紋
+
+```powershell
+Start-Service BantoAlarmServer
+& $exe tls-fingerprint          # サービスと同じ設定で。SCADA に登録する指紋はこの出力（§2 ③ の出力ではない）
+```
+
+記録する物: 指紋（SHA-256、コロン区切り）、SAN、期限。
+
+## 3. 実 SCM での登録・起動・停止
+
+```powershell
+sc.exe queryex BantoAlarmServer                 # RUNNING、PID を控える
+Invoke-RestMethod http://127.0.0.1:8725/api/v1/status   # 認証なし
+Stop-Service BantoAlarmServer
+sc.exe query BantoAlarmServer                   # STOPPED
+Start-Service BantoAlarmServer
+Get-Content "$env:ProgramData\BantoAlarmServer\logs\banto-alarm-server-service.log" -Tail 30
+```
+
+期待する結果:
+
+- `GET /api/v1/status` の本文が `{"version":"<版>","engine":{"state":"..."}}`（認証なしで読めるのは `version` と `engine.state` だけ）。`version` が §1.1 の版。定義を適用する前の `engine.state` は `not_applied`。
+- 起動・停止がログ `logs\banto-alarm-server-service.log` に出て、STOP が成功（`STOPPED`、サービスの終了コードが 0）。
+
+記録する物: `version`、`engine.state`、ログの起動・停止の行。
+
+## 4. 認証の準備（以降の API 呼び出し用）
+
+詳細の status・snapshot・定義の適用は認証が要る。API キーは `alarm.read` のスコープで読める。定義の適用は **`alarm.define` を持つログインのセッションだけ**（API キーは不可）。
+
+```powershell
+$base = 'http://127.0.0.1:8725'
+$csrf = @{ 'X-Banto-Client' = 'banto' }     # セッションの要求に要る（CSRF）
+
+# 管理者でログイン（§2.1 で作った利用者）
+$pw  = Read-Host -AsSecureString 'admin password'
+$plain = [System.Net.NetworkCredential]::new('', $pw).Password
+$login = Invoke-RestMethod -Method Post "$base/api/auth/login" -Headers $csrf -ContentType 'application/json' `
+  -Body (@{ username = 'p7c3admin'; password = $plain } | ConvertTo-Json)
+$admin = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($login.token)" }
+
+# 試験用の利用者 eng（alarm.read・alarm.ack・alarm.define）を作る
+$u = Invoke-RestMethod -Method Post "$base/api/users" -Headers $admin -ContentType 'application/json' `
+  -Body (@{ username = 'eng'; password = 'eng-p7c3-password-1'; displayName = 'eng'; role = 'viewer' } | ConvertTo-Json)
+Invoke-RestMethod -Method Put "$base/api/users/$($u.id)" -Headers $admin -ContentType 'application/json' `
+  -Body (@{ displayName = 'eng'; role = 'viewer'; permissions = @('alarm.read','alarm.ack','alarm.define') } | ConvertTo-Json) | Out-Null
+$l2 = Invoke-RestMethod -Method Post "$base/api/auth/login" -Headers $csrf -ContentType 'application/json' `
+  -Body (@{ username = 'eng'; password = 'eng-p7c3-password-1' } | ConvertTo-Json)
+$eng = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($l2.token)" }
+```
+
+管理者は既定では警報の権限を持たない（権限はロールとは別の軸）ので、`status/detail` などを読むには `eng` を使う。
+
+## 5. 同じ PC の Hub に正しい PEM でつなぐ（REST の Hub ID の照合・WSS の購読・判定）
+
+前提: §2 の設定が正しい PEM・API キー・`hub_id`。
+
+### 5.1 つながったこと
+
+```powershell
+Restart-Service BantoAlarmServer          # 設定を書き換えた後は再起動
+$d = Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng
+$d.hub          # connection・observed_hub_id・hub_id_matches（last_error は失敗のときだけ出る）
+$d.engine       # state・reason・pending_reconcile・unavailable_conditions・store_error
+```
+
+期待する結果: `hub.hub_id_matches` が `true`（`observed_hub_id` が設定の `hub_id` と同じ。REST の Hub ID の照合）、`hub.connection` が購読中を表す値（`banto-tagclient` の状態名。**要確認**: 文字列の綴りは実機で見た値を記録する）。定義がまだ無い間の `engine.state` は `not_applied`。
+
+### 5.2 定義の適用
+
+最小の定義 1 件（警報ビット）。`source.tag` は §1.4 の試験用タグの Hub 上の名前。`hash` は警報サーバーが `definitions` から計算し直して照合する。**手で計算せず**、まず仮の hash で送って 400 の `computed` を読み、その値で送り直してよい（本番の SCADA は自分で計算する）。
+
+```powershell
+$defs = @(@{
+  id = 'p7c3-alarm-1'; name = 'P7c-3 試験'; enabled = $true; severity = 'high'
+  source = @{ kind = 'bit'; tag = '<試験用タグ名>'; activeWhen = $true }
+  message = 'P7c-3 試験の警報'; onDelayMs = 0; offDelayMs = 0; ackMode = 'manual'
+})
+function Put-Defs($hash) {
+  $body = @{ project_id = 'p7c3-project'; revision = 1; hash = $hash; definitions = $defs } | ConvertTo-Json -Depth 8
+  Invoke-WebRequest -Method Put "$base/api/v1/definitions/<hub_id>" -Headers ($eng + @{ 'If-None-Match' = '*' }) `
+    -ContentType 'application/json' -Body $body -SkipHttpErrorCheck
+}
+$r = Put-Defs ('0' * 64)      # 400 hash_mismatch。本文の computed が正しい hash
+($r.Content | ConvertFrom-Json).computed
+$r = Put-Defs '<上の computed>'   # 200。ETag が返る
+```
+
+- 最初の適用は `If-None-Match: *`。2 回目以降は `If-Match: <GET の ETag>`（無いと 428）。
+- API キーでの適用は 403（定義の適用は人のセッションだけ）。これも 1 回確かめる。
+
+### 5.3 判定まで届くこと（ビットを変える）
+
+ビットは試験用の PLC で変える（メモリ上の既定の機材: R08ENCPU `192.168.11.200:5200`、安全なアドレスは M1000〜2000。手元の模擬 PLC `gx3sim --slmp`〔`D:\develop\GXSimulator`〕でもよい）。Hub に試験用タグを登録して収集を開始し、そのタグが `<試験用タグ名>`。
+
+```powershell
+# 1) 0 → 1 に変える前: 定義を適用した後、初期値が来て Running になること
+(Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng).engine.state    # reconciling → running
+# 2) PLC のビットを 1 にする → 発報
+Invoke-RestMethod "$base/api/v1/alarms/snapshot" -Headers $eng | ConvertTo-Json -Depth 8
+# 3) 履歴
+Invoke-RestMethod "$base/api/v1/alarms/history" -Headers $eng | ConvertTo-Json -Depth 8
+# 4) ビットを 0 にして復帰、ACK（ACK は alarm.ack を持つログインのセッションだけ。API キーは不可）
+```
+
+期待する結果:
+
+- `engine.state` が `running`。`snapshot` に `p7c3-alarm-1` が発報中で出る。
+- `history` に発報のイベントが 1 件（復帰・ACK の後は続きが増える）。
+- WebSocket の購読（`GET /api/v1/alarms/stream`）で変化を受けたい場合は `wscat` などで接続（`Authorization: Bearer <トークン>` と `X-Banto-Client: banto`）。最初に snapshot、続いて変化が来る（SCADA 側の確認は #480）。
+- ACK の本文の形は `core/src/ack.rs` の doc（`POST /api/v1/alarms/ack`、本文は `{"items":[{"id","occurrence","recurrence"}]}`）。**要確認**: 実機で 1 回通して記録する。
+
+記録する物: `hub` の欄、`engine` の欄、snapshot と history の発報・復帰・ACK の時刻と値。
+
+## 6. Hub の証明書の更新（古い PEM なら未接続、直すと戻る）
+
+別の項目として行う。**Hub の証明書を作り直すと、同じ PC の Hub の他のクライアントの pin も変わる**ので、試験機で行う（ChronoGazer・sink を同じ Hub で使っているなら、その pin の書き換えも要る）。
+
+```powershell
+# Hub のサービスの証明書を作り直す（管理者。作り直したら pin しているクライアントを書き換える）
+banto-hub-elev.exe prepare-hub-tls --renew      # パスは Hub の配置に合わせる（要確認: 実機の banto-hub-elev.exe の場所）
+Restart-Service BantoHub                          # 新しい証明書で待ち受けさせる（要確認: 再起動が要るか）
+Restart-Service BantoAlarmServer
+(Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng).hub     # 古い PEM のまま: 未接続・last_error に理由
+```
+
+その後、`tls_pinned_certs` を新しい `%ProgramData%\BantoHub\tls\hub-cert.pem` に直し、`prepare-place` → `Restart-Service BantoAlarmServer` で戻ること。切り替えの間は旧い証明書と新しい証明書の 2 件を並べてもよい。
+
+期待する結果: 古い PEM のままだと `hub.connection` が接続中を示さず `hub.last_error` に失敗が出て、`engine.state` が `unavailable`（`reason` が `disconnected`）。正しい PEM に直すと §5.1 の状態に戻り、判定が再開する（定義は残る）。
+
+記録する物: 古い PEM の間の `hub`・`engine`、直した後の `hub`・`engine`。
+
+## 7. 更新の後に SCM から新しい版が起動する（手で 1 回）
+
+境界（置き換えた後の失敗・戻し）は CI で確かめ済みなので、実機は「正常な更新」だけ。新しい版がまだ無いときは、**同じ版の exe で置き換えて**手順だけ確かめる（`version` が変わらないことは記録して「版の確認は未」と書く）。設計書の「更新」の 1〜9 を手で行う。
+
+```powershell
+$new = 'C:\Temp\banto-alarm-server-new.exe'      # 登録済みのパスとは別の一時の場所
+Copy-Item .\dist\p7c3\banto-alarm-server-v*-windows-x86_64.exe $new
+
+# 1-2 止める前の確かめ（サービスは止めない）
+& $new prepare-tls --if-missing
+& $new check                                    # 終了コード 0。db-migration=・db-state= の行を控える
+$LASTEXITCODE
+# 3 動いていたかを控える
+$wasRunning = (Get-Service BantoAlarmServer).Status -eq 'Running'
+# 4 止める
+Stop-Service BantoAlarmServer
+# 5 止めた直後の確かめ。db-migration が apply・unknown なら backup
+& $new check
+& $new backup                                   # backup-file= の行（apply・unknown のときだけ必要。ここでは実行して控えを確かめてよい）
+# 6 置き換え（旧い exe は成功を確かめるまで残す）
+Move-Item $exe "$exe.previous"
+Copy-Item $new $exe
+# 7 install（登録済みなら起動種別・実行ファイル・ACL は変えず PRESHUTDOWN だけ揃える）→ prepare-tls
+& $exe install
+& $exe prepare-tls --if-missing
+# 8 起動し、status の version が新しい版になること
+if ($wasRunning) { Start-Service BantoAlarmServer }
+Invoke-RestMethod http://127.0.0.1:8725/api/v1/status
+& $exe tls-fingerprint                          # 指紋が更新の前と同じ
+# 9 成功したら旧い exe の控えと一時の exe を消す。DB の控えは backups\ に残す
+Remove-Item "$exe.previous", $new
+```
+
+期待する結果: `check` が 0、`install` が「登録済み」の分岐で成功（`sc.exe qc` の BINARY_PATH_NAME が変わらない）、`Start-Service` の後に `status` の `version` が新しい版（同じ版の置き換えなら同じ版）で `engine` が返る、指紋が変わらない、更新の前に適用した定義・履歴が残る（§5.3 の snapshot・history が同じ）。
+
+記録する物: 更新の前後の exe の SHA-256・`version`・指紋、`check` の `db-migration=`・`db-state=`、`backup-file=`。
+
+## 8. 停止の時間（通常の STOP と PRESHUTDOWN を別に測る）
+
+### 8.1 通常の STOP
+
+```powershell
+1..5 | ForEach-Object {
+  Start-Service BantoAlarmServer
+  Start-Sleep 5
+  (Measure-Command { Stop-Service BantoAlarmServer }).TotalSeconds
+}
+```
+
+期待する結果: 毎回成功（`STOPPED`）で、所要時間が数秒。5 回の最大・中央値を記録する。定義を適用して発報中の状態（§5.3 の後）でも 1 回測る。
+
+### 8.2 PRESHUTDOWN（OS のシャットダウンで 30 秒以内に止まる）
+
+サービスの PRESHUTDOWN の待ち時間は 30 秒（`install` が設定する）。サービスのログの行には時刻が無いので、Windows のイベントログの時刻の差で測る。
+
+```powershell
+# 試験の前に: サービスが Running で、定義を適用した発報中の状態にしておく。時刻を控える
+Get-Date
+# 再起動（シャットダウン）。試験機でオーナーが行う
+shutdown /r /t 0
+
+# 起動した後に、直前のシャットダウンの 1074（開始）とサービスの停止（7036）と 6006（イベントログの停止）を引く
+$from = (Get-Date).AddMinutes(-15)
+Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1074, 6006, 6005, 6008; StartTime = $from } |
+  Sort-Object TimeCreated | Format-Table TimeCreated, Id, Message -AutoSize -Wrap
+Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7036; StartTime = $from } |
+  Where-Object { $_.Message -match 'BantoAlarmServer' } | Sort-Object TimeCreated |
+  Format-Table TimeCreated, Message -AutoSize -Wrap
+Get-Content "$env:ProgramData\BantoAlarmServer\logs\banto-alarm-server-service.log" -Tail 40
+```
+
+- 開始の時刻は 1074（シャットダウンの要求）、終わりは BantoAlarmServer の「停止状態に移行」の 7036 の時刻。その差が 30 秒以内であること。1074 から PRESHUTDOWN の送出までの待ちも含むので、差は上限の目安（要確認: OS の PRESHUTDOWN の送出の時刻を直接取れるイベントがあるなら、それで測り直す）。
+- 異常終了（`6008` の予期しないシャットダウン、7034 の「予期せず終了」）が出ていないこと、サービスのログに「OS シャットダウンの予算内に…」の警告（Hub の同種の行と同じ形。警報サーバーに同じ行があるかは**要確認**）が無いこと。
+- 再起動の後、DB が壊れず、`history_id` が変わらず、定義・発報中の状態が復元されること（`status/detail` と snapshot）。
+
+記録する物: 1074 の時刻、BantoAlarmServer の停止の 7036 の時刻、差（秒）、再起動後の `history_id`・snapshot。8.1 と 8.2 は結果を別の行に書く。
+
+## 9. LAN（TLS の口・LAN のアドレス・別の PC から指紋の照合）
+
+別の PC の SCADA はまだ無いので、別の PC から証明書の指紋を取り、`tls-fingerprint` と比べる。
+
+```powershell
+# サーバーの PC: LAN のアドレスを確かめ、その IP を SAN に入れて身元を作り直す
+Get-NetIPAddress -AddressFamily IPv4 | Where-Object PrefixOrigin -ne WellKnown
+Stop-Service BantoAlarmServer
+& $exe prepare-tls --replace --ip <LAN のアドレス>
+# 設定に tls_listen = "<LAN のアドレス>:8726" を書き（まず特定のアドレス）、prepare-place → 起動
+Start-Service BantoAlarmServer
+& $exe tls-fingerprint                          # 控える
+(Invoke-RestMethod "$base/api/v1/status/detail" -Headers $eng).tls     # listen・fingerprint・not_after_ms・expires_soon・expired
+netstat -ano | Select-String ':8726'            # 待ち受けのアドレスと PID（サービスの PID と同じ）
+```
+
+```powershell
+# 別の PC から: 証明書の SHA-256 を取って tls-fingerprint の出力と比べる
+$tcp = New-Object Net.Sockets.TcpClient('<LAN のアドレス>', 8726)
+$ssl = New-Object Net.Security.SslStream($tcp.GetStream(), $false, { $true })   # 検証しない（指紋を取るだけ）
+$ssl.AuthenticateAsClient('<LAN のアドレス>')
+$c = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $ssl.RemoteCertificate
+($c.GetCertHashString('SHA256') -replace '(..)(?!$)', '$1:')
+$tcp.Close()
+# または: openssl s_client -connect <LAN のアドレス>:8726 </dev/null | openssl x509 -noout -fingerprint -sha256
+# 続けて、LAN の口で status が読めること（自己署名なので -SkipCertificateCheck は指紋が一致した後だけ）
+Invoke-RestMethod "https://<LAN のアドレス>:8726/api/v1/status" -SkipCertificateCheck
+```
+
+期待する結果: 別の PC で取った指紋が `tls-fingerprint` の出力（コロン区切りの大文字・小文字は無視）と一致。`status/detail` の `tls.fingerprint` も同じ。次に `0.0.0.0:8726` でも bind できて同じ結果になること。
+
+Windows のファイアウォールの受信の規則: 別の PC から届くか確かめる。届かなければ、必要な規則（TCP 8726、プロファイルは Private/Domain）と、その規則を**誰が足すか**（インストーラの責務かどうか）を記録する。**要確認**: 規則を足す責任の所在は temp-scada#534 のインストーラの設計で決める（この手順書では確かめるだけで足さない）。
+
+```powershell
+Get-NetFirewallRule -DisplayName '*alarm*' -ErrorAction SilentlyContinue
+Get-NetFirewallApplicationFilter | Where-Object Program -like '*banto-alarm-server*'
+```
+
+また、`tls_listen` の期限切れ・30 日以内の挙動は CI・単体の試験の範囲なので、実機では `status/detail` の `tls.expires_soon`・`tls.expired` が `false` であることだけ見る。
+
+## 10. TLS の handshake の上限（10 秒・同時 32）を決めるための計測
+
+初期値は handshake の上限 10 秒・同時 32。最大想定台数の SCADA が一斉に再接続したときの復帰の時間を測り、それから値を決める。**今は道具が無い**ので、この手順書の範囲では「道具を用意してから」とする。
+
+- 案: 多数の TLS 接続を一度に張る小さなスクリプト（N 本の TLS 接続を同時に開き、handshake の完了までの時間の分布と、拒否・タイムアウトの数を出す。PowerShell の `RunspacePool` か、`openssl s_client` を並べる、または Rust の小さな example）。
+- 手順の案: ① サービスを再起動し、② N = 8・16・32・64 で同時に張り、③ 全員がつながるまでの時間（復帰時間）と失敗の数を記録する。③ では snapshot の取得まで含める版と handshake だけの版の 2 つを取る。
+- **測った値で上限を決めるのはオーナー**（この手順書は値を決めない）。測るまでは初期値のまま。
+
+記録する物: N ごとの handshake の完了時間の分布（最小・中央値・最大）、拒否・タイムアウトの数。
+
+## 11. P7b-2 の時点で作った身元の作り直し
+
+P7b-2 の時点（P7b-3 より前）で作った身元は、SAN に `localhost`・`127.0.0.1` が無い。試験機に前の身元が残っていれば、`--replace` で作り直す。
+
+```powershell
+Stop-Service BantoAlarmServer
+& $exe tls-fingerprint                          # 作り直す前の SAN を控える（localhost・127.0.0.1 が無ければ対象）
+& $exe prepare-tls --replace --ip <LAN のアドレス>
+& $exe tls-fingerprint                          # SAN に localhost・127.0.0.1 が入り、指紋が変わったこと
+Start-Service BantoAlarmServer
+```
+
+指紋が変わるので、SCADA に登録していた指紋は**登録し直す**（SCADA の側は #480）。前の身元が無い試験機では「該当なし」と書く。
+
+## 12. 後片付け
+
+```powershell
+Stop-Service BantoAlarmServer
+& $exe uninstall
+sc.exe query BantoAlarmServer                    # 1060（登録が無い）
+Test-Path "$env:ProgramData\BantoAlarmServer"    # True のまま（置き場・DB・鍵と証明書は残る）
+Get-ChildItem "$env:ProgramData\BantoAlarmServer" -Force
+```
+
+期待する結果: サービスの登録だけが消え、置き場・DB・`tls\` の鍵と証明書・`backups\` は残る。消すなら管理者が手で消す（試験の記録に、消したか残したかを書く）。exe は手で消す。試験用の `eng`・API キー・Hub 側のキーが不要なら失効する。
+
+## 13. 結果の記録
+
+実施日・実施者・コミット・exe の SHA-256・OS の版を先頭に書く。値（キー・パスワード）は書かない。
+
+| 項目                                                                | 節  | 結果（合格・不合格・未） | 日付 | 記録した物（指紋・版・時刻など） | 備考 |
+| ------------------------------------------------------------------- | --- | ------------------------ | ---- | -------------------------------- | ---- |
+| 準備（exe・既存の確かめ・Hub の証明書の期限）                       | 1   |                          |      |                                  |      |
+| `install`・`prepare-tls --if-missing` の冪等・設定・`prepare-place` | 2   |                          |      |                                  |      |
+| `create-admin`（a）コンソールの非表示の入力                         | 2.1 |                          |      |                                  |      |
+| `create-admin`（b）標準入力・平文のファイルが残らない               | 2.1 |                          |      |                                  |      |
+| 起動と `tls-fingerprint`                                            | 2.2 |                          |      |                                  |      |
+| 実 SCM の登録・起動・停止・`status` の `version`・`engine`          | 3   |                          |      |                                  |      |
+| Hub の Hub ID の照合・購読（`hub_id_matches`）                      | 5.1 |                          |      |                                  |      |
+| 定義の適用（`computed`・API キーで 403）                            | 5.2 |                          |      |                                  |      |
+| 発報・復帰・ACK が snapshot と履歴に出る                            | 5.3 |                          |      |                                  |      |
+| Hub の証明書の更新: 古い PEM で未接続・直すと戻る                   | 6   |                          |      |                                  |      |
+| 更新の後に SCM から新しい版が起動する                               | 7   |                          |      |                                  |      |
+| 通常の STOP の所要時間                                              | 8.1 |                          |      |                                  |      |
+| PRESHUTDOWN の 30 秒以内の停止                                      | 8.2 |                          |      |                                  |      |
+| LAN のアドレスの bind・別の PC から指紋の照合                       | 9   |                          |      |                                  |      |
+| `0.0.0.0` の bind                                                   | 9   |                          |      |                                  |      |
+| ファイアウォールの受信の規則（要るか・誰が足すか）                  | 9   |                          |      |                                  |      |
+| handshake の上限の計測（道具を用意してから。決めるのはオーナー）    | 10  |                          |      |                                  |      |
+| P7b-2 の身元を `--replace` で作り直す                               | 11  |                          |      |                                  |      |
+| `uninstall` で置き場・DB・鍵が残る                                  | 12  |                          |      |                                  |      |
+
+結果が出たら、設計書 §6「P7c で決めたこと」の P7c-3 の項と冒頭の `状態:` を更新し、記録は temp-scada#480・#534 の担当分と区別して残す。
