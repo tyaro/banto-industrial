@@ -6,6 +6,11 @@
 //! API・振る舞い・試験は写し元と同じ。temp-scada は切替（設計書 §8）までは自分の写しを
 //! 使い、切替の後に写しを消す（temp-scada に新しい判定は足さない）。
 //!
+//! 写し元との差分（temp-scada へは戻さない。設計書 §6「P4c-1 で決めたこと」）:
+//! `Input::Ack`・`EventKind::Acked` に押した人のアカウントの id（`account_id:
+//! Option<i64>`）を足した（#1439 P4c-1、2026-12-09）。`None` のときの serde の形は写し元と
+//! 同じ（`accountId` の欄を出さない）。
+//!
 //! 入出力を持たない純粋な状態機械。`Engine::step(時刻, 入力)` が次の状態とイベントを返し、
 //! host が警報 DB に書けたら `Engine::commit` で確定する。時刻・新しい occurrence の id・
 //! session の世代番号は host が渡し、crate は時計・乱数・番号の採番元を持たない（Engine の
