@@ -306,7 +306,7 @@ Restart-Service BantoAlarmServer
 
 その後、`tls_pinned_certs` を新しい `%ProgramData%\BantoHub\tls\hub-cert.pem` に直し、`prepare-place` → `Restart-Service BantoAlarmServer` → §4.2 でログインし直して、戻ることを確かめる。切り替えの間は旧い証明書と新しい証明書の 2 件を並べてもよい。
 
-期待する結果: 古い PEM のままだと `hub.connection` が接続中を示さず `hub.last_error` に失敗が出て、`engine.state` が `unavailable`（`reason` が `disconnected`）。正しい PEM に直すと §5.1 の状態に戻り、判定が再開する（定義は残る）。
+期待する結果: 古い PEM のままだと `hub.connection` が接続中を示さず `hub.last_error` に失敗が出て、`engine.state` が `unavailable`（`reason` が `disconnected`）。正しい PEM に直すと、定義が残っているので §5.2 の適用の後と同じ状態（`hub_id_matches` が `true`・購読中）に戻り、判定が再開する。
 
 記録する物: 古い PEM の間の `hub`・`engine`、直した後の `hub`・`engine`。
 
