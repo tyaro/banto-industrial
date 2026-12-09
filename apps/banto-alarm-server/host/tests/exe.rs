@@ -1,6 +1,6 @@
 //! 実行ファイル `banto-alarm-server` を子プロセスで動かす試験（起動して止まる本体の試験は
 //! `banto-alarm-server-core` の `tests/startup.rs`。ここは起動の前に断る経路と
-//! `create-admin` のサブコマンド）。
+//! `create-admin`・`restore` のサブコマンド）。
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -82,5 +82,70 @@ fn create_admin_without_a_username_exits_with_2() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn restore_replaces_the_db_and_renews_the_history_id_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut child = exe()
+        .args(["create-admin", "--username", "owner", "--data-dir"])
+        .arg(&data_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"owner-password-1\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // 止まっている警報サーバーの DB の写しをバックアップにする。
+    let backup = dir.path().join("backup.db");
+    std::fs::copy(data_dir.join("alarm-server.db"), &backup).unwrap();
+
+    let restore = || {
+        exe()
+            .args(["restore", "--from"])
+            .arg(&backup)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .output()
+            .unwrap()
+    };
+    let first = restore();
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert!(first.contains("履歴の id"), "{first}");
+    // 同じバックアップを戻し直しても、履歴の id は毎回新しい。
+    let second = restore();
+    assert_eq!(second.status.code(), Some(0));
+    let second = String::from_utf8_lossy(&second.stdout).into_owned();
+    assert_ne!(first.lines().next(), second.lines().next());
+
+    // 無いファイルは 1（何も変えない）。
+    let missing = exe()
+        .args(["restore", "--from"])
+        .arg(dir.path().join("none.db"))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+}
+
+#[test]
+fn restore_without_from_exits_with_2() {
+    let output = exe().args(["restore", "--data-dir", "d"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
 }

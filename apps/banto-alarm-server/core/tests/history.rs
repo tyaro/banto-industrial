@@ -21,6 +21,7 @@ use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::definitions::DEFINITIONS_FILE_NAME;
 use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
 use banto_alarm_server_core::history::{EVENTS_PATH, HISTORY_PATH, MAX_LIMIT};
+use banto_alarm_server_core::restore;
 use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
 use banto_alarm_server_core::{start, store, Config, RunningServer};
 use serde_json::{json, Value};
@@ -682,5 +683,302 @@ async fn history_and_catch_up_need_alarm_read_and_a_well_formed_cursor() {
         let (code, body) = get_code(addr, &key, &format!("{EVENTS_PATH}?{bad}")).await;
         assert_eq!(code, 400, "{bad} → {body}");
     }
+    server.shutdown().await.unwrap();
+}
+
+/// T1 を反転し続けて、振った通番の最大が `target` 以上になるまでイベントを足す。
+async fn advance_to(dir: &Path, server: &RunningServer, state: &mut bool, target: i64) -> i64 {
+    let input = server.input().unwrap();
+    loop {
+        let assigned = assigned_max(dir).await;
+        if assigned >= target {
+            return assigned;
+        }
+        for _ in 0..(target - assigned) {
+            *state = !*state;
+            input.request(bit_value("T1", *state)).await.unwrap();
+        }
+    }
+}
+
+/// 動いている DB の控えを 1 つのファイルに取る（`VACUUM INTO`。WAL の中身も入る）。
+async fn backup_to(dir: &Path, path: &Path) {
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+/// `more` に従って最後まで取り、(返したイベントの通番, 欠けの範囲, 最後のカーソル) を返す。
+async fn walk(
+    addr: SocketAddr,
+    key: &str,
+    after: &str,
+    limit: u32,
+) -> (Vec<i64>, Vec<(i64, i64)>, String) {
+    let mut events = Vec::new();
+    let mut gaps = Vec::new();
+    let mut next = after.to_owned();
+    for _ in 0..1000 {
+        let page = get(
+            addr,
+            key,
+            &format!("{EVENTS_PATH}?after={next}&limit={limit}"),
+        )
+        .await;
+        assert_eq!(page["reset"], false, "{page}");
+        if !page["gap"].is_null() {
+            gaps.push((
+                page["gap"]["from"].as_i64().unwrap(),
+                page["gap"]["to"].as_i64().unwrap(),
+            ));
+        }
+        events.extend(seqs(&page["events"]));
+        next = page["next"].as_str().unwrap().to_owned();
+        if page["more"] == false {
+            return (events, gaps, next);
+        }
+    }
+    panic!("more が終わりません");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn head_middle_and_tail_gaps_are_all_walked_by_following_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let id = get(addr, &key, EVENTS_PATH).await["history_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let assigned = assigned_max(dir.path()).await;
+    assert!(assigned >= 8, "{assigned}");
+    // 先頭・途中・末尾の 2 つを消す（動いている間に。止めて消すと再起動のイベントが
+    // 末尾の後ろに足され、末尾の欠けにならない）。
+    delete_events(
+        dir.path(),
+        &format!("seq = 1 OR seq = 4 OR seq >= {}", assigned - 1),
+    )
+    .await;
+    assert_eq!(assigned_max(dir.path()).await, assigned);
+
+    // 末尾の欠けが既知なら、行が尽きても more: true（2026-12-09 オーナー・Codex）。
+    let page = get(
+        addr,
+        &key,
+        &format!("{EVENTS_PATH}?after={id}:{}", assigned - 3),
+    )
+    .await;
+    assert_eq!(seqs(&page["events"]), [assigned - 2]);
+    assert_eq!(page["gap"], Value::Null);
+    assert_eq!(page["more"], true, "{page}");
+    let page = get(
+        addr,
+        &key,
+        &format!("{EVENTS_PATH}?after={id}:{}", assigned - 2),
+    )
+    .await;
+    assert_eq!(page["gap"], json!({ "from": assigned - 1, "to": assigned }));
+    assert_eq!(page["events"], json!([]));
+    assert_eq!(page["next"], format!("{id}:{assigned}"));
+    assert_eq!(page["more"], false);
+
+    // どの limit でも、more に従う同じループで欠けと行が 1〜assigned を過不足なく覆う。
+    for limit in [1, 2, 3, 1000] {
+        let (events, gaps, next) = walk(addr, &key, &format!("{id}:0"), limit).await;
+        assert_eq!(
+            gaps,
+            [(1, 1), (4, 4), (assigned - 1, assigned)],
+            "limit={limit}"
+        );
+        let mut covered: Vec<i64> = events.clone();
+        for (from, to) in &gaps {
+            covered.extend(*from..=*to);
+        }
+        covered.sort_unstable();
+        assert_eq!(covered, (1..=assigned).collect::<Vec<_>>(), "limit={limit}");
+        assert_eq!(next, format!("{id}:{assigned}"));
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_and_catch_up_carry_the_ack_account_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    for path in [EVENTS_PATH.to_owned(), format!("{HISTORY_PATH}?kind=acked")] {
+        let page = get(addr, &key, &path).await;
+        let acked = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "acked")
+            .unwrap_or_else(|| panic!("{page}"))
+            .clone();
+        assert_eq!(acked["actor"], "op1");
+        assert!(acked["actor_account_id"].is_i64(), "{acked}");
+        let other = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] != "acked");
+        if let Some(other) = other {
+            assert_eq!(other["actor_account_id"], Value::Null);
+        }
+    }
+    server.shutdown().await.unwrap();
+}
+
+/// オーナーの手順（2026-12-09）: 通番 80 の時点のバックアップ → 100 まで進めて取り手が
+/// H:100 まで取る → `restore` で戻す → 105 まで進める → 取り手が H:100 から取る。
+/// 同じ履歴の id のままだと 101〜105 だけが返って 81〜100 が黙って抜けるので、復元は
+/// 履歴の id を新しくし、取り手は `history_changed` で新しい履歴の最初から取る。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_renews_the_history_id_so_the_catch_up_resets_instead_of_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    let backups = tempfile::tempdir().unwrap();
+    let backup = backups.path().join("alarm-80.db");
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let mut t1 = true;
+    let at_backup = advance_to(dir.path(), &server, &mut t1, 80).await;
+    backup_to(dir.path(), &backup).await;
+    let caught_up = advance_to(dir.path(), &server, &mut t1, 100).await;
+    // 取り手が最初から H:100 まで取る。
+    let page = get(addr, &key, &format!("{EVENTS_PATH}?limit=1000")).await;
+    assert_eq!(page["more"], false);
+    let old_id = page["history_id"].as_str().unwrap().to_owned();
+    let cursor = page["next"].as_str().unwrap().to_owned();
+    assert_eq!(cursor, format!("{old_id}:{caught_up}"));
+    let old_event_ids: std::collections::HashSet<String> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(old_event_ids.len() as i64, caught_up);
+
+    // ふつうの再起動では履歴の id は変わらず、カーソルはそのまま続く。
+    server.shutdown().await.unwrap();
+    let server = start(config(dir.path())).await.unwrap();
+    let page = get(
+        server.local_addr(),
+        &key,
+        &format!("{EVENTS_PATH}?after={cursor}"),
+    )
+    .await;
+    assert_eq!(page["history_id"], old_id.as_str());
+    assert_eq!(page["reset"], false);
+    server.shutdown().await.unwrap();
+
+    // 戻す（警報サーバーは止めてある）。
+    let restored = restore::run_restore(dir.path(), &backup).await.unwrap();
+    assert_ne!(restored.history_id, old_id);
+    assert!(restored.pre_restore_backup_file_name.is_some());
+
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    server
+        .input()
+        .unwrap()
+        .request(AlarmInput::Connection(HubConnection::Live))
+        .await
+        .unwrap();
+    // 戻した DB は通番 80 の時点から振り直す。
+    let first_after_restore = db_events(dir.path())
+        .await
+        .iter()
+        .map(|e| e.0)
+        .find(|&seq| seq > at_backup);
+    let now = advance_to(dir.path(), &server, &mut t1, caught_up + 5).await;
+    assert!(first_after_restore.is_none_or(|seq| seq == at_backup + 1));
+
+    // 取り手は H:100 から: 作り直しとして新しい履歴の最初から返る（欠けではない）。
+    let page = get(
+        addr,
+        &key,
+        &format!("{EVENTS_PATH}?after={cursor}&limit=1000"),
+    )
+    .await;
+    assert_eq!(page["reset"], true, "{page}");
+    assert_eq!(page["reset_reason"], "history_changed");
+    assert_eq!(page["history_id"], restored.history_id.as_str());
+    assert_eq!(page["gap"], Value::Null);
+    let got = seqs(&page["events"]);
+    assert_eq!(got, (1..=now).collect::<Vec<_>>());
+    // 戻した後に振り直した 81〜100 は旧い履歴とは別のイベント（id で重複を除いても残る）。
+    let renumbered: Vec<String> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| (at_backup + 1..=caught_up).contains(&e["seq"].as_i64().unwrap()))
+        .map(|e| e["event_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(renumbered.len() as i64, caught_up - at_backup);
+    assert!(renumbered.iter().all(|id| !old_event_ids.contains(id)));
+    // 戻す前と共通の部分（1〜80）は同じイベントの id（取り手は id で重複を除ける）。
+    assert!(page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["seq"].as_i64().unwrap() <= at_backup)
+        .all(|e| old_event_ids.contains(e["event_id"].as_str().unwrap())));
+    server.shutdown().await.unwrap();
+
+    // 監査に残る。
+    let pool = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let audited: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'restore_applied'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(audited, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_is_refused_while_running_and_for_a_file_that_is_not_an_alarm_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let backups = tempfile::tempdir().unwrap();
+    let backup = backups.path().join("alarm.db");
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let id = get(server.local_addr(), &key, EVENTS_PATH).await["history_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    backup_to(dir.path(), &backup).await;
+    // 動いている間は排他で断り、何も変えない。
+    let err = restore::run_restore(dir.path(), &backup).await.unwrap_err();
+    assert!(matches!(err, restore::RestoreError::Locked(_)), "{err}");
+    server.shutdown().await.unwrap();
+
+    // 警報サーバーの DB でないファイル・無いファイルは断り、今の DB はそのまま。
+    let other = backups.path().join("other.db");
+    let pool = banto_storage::connect_sqlite(&other).await.unwrap();
+    sqlx::query("CREATE TABLE x (a INTEGER)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let err = restore::run_restore(dir.path(), &other).await.unwrap_err();
+    assert!(matches!(err, restore::RestoreError::Refused(_)), "{err}");
+    let err = restore::run_restore(dir.path(), &backups.path().join("none.db"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, restore::RestoreError::ReadSource { .. }),
+        "{err}"
+    );
+    let server = start(config(dir.path())).await.unwrap();
+    let page = get(server.local_addr(), &key, EVENTS_PATH).await;
+    assert_eq!(page["history_id"], id.as_str());
     server.shutdown().await.unwrap();
 }

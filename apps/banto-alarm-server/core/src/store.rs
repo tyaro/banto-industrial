@@ -358,7 +358,19 @@ pub struct HistoryEvent {
     pub value: Option<serde_json::Value>,
     pub quality: Option<String>,
     pub actor: Option<String>,
+    /// ACK を押した人のアカウントの id（`users.id`。発行元はこの履歴＝`history_id`。
+    /// 0103 より前の行・人の操作でないイベントは `None`）。
+    pub actor_account_id: Option<i64>,
     pub detail: serde_json::Value,
+}
+
+/// 履歴・追いつきの口が読む列（[`history_event`] が読む名前）。SQL を静的な文字列のまま
+/// 組めるよう（`concat!`）マクロにする。
+macro_rules! event_columns {
+    () => {
+        "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
+         occurrence, recurrence, value, quality, actor, actor_account_id, detail"
+    };
 }
 
 fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreError> {
@@ -379,6 +391,7 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
         value: value.as_deref().map(serde_json::from_str).transpose()?,
         quality: row.try_get("quality")?,
         actor: row.try_get("actor")?,
+        actor_account_id: row.try_get("actor_account_id")?,
         detail: serde_json::from_str(&detail)?,
     })
 }
@@ -426,24 +439,25 @@ pub async fn read_history(
         sqlx::query_scalar("SELECT history_id FROM history WHERE singleton = 1")
             .fetch_one(&mut *tx)
             .await?;
-    let rows = sqlx::query(
-        "SELECT seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, \
-         kind, alarm_id, occurrence, recurrence, value, quality, actor, detail FROM events \
-         WHERE (?1 IS NULL OR wall_time_ms >= ?1) \
-         AND (?2 IS NULL OR wall_time_ms < ?2) \
-         AND (?3 IS NULL OR kind IN (SELECT value FROM json_each(?3))) \
-         AND (?4 IS NULL OR alarm_id = ?4) \
-         AND (?5 IS NULL OR seq < ?5) \
-         ORDER BY seq DESC LIMIT ?6",
-    )
-    .bind(filter.from_ms)
-    .bind(filter.to_ms)
-    .bind(kinds)
-    .bind(filter.alarm_id.as_deref())
-    .bind(filter.before)
-    .bind(i64::from(limit) + 1)
-    .fetch_all(&mut *tx)
-    .await?;
+    // 組むのは静的な断片だけで、値は全部バインドする（[`history_sql`]）。
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(history_sql(filter)));
+    // 値のバインドは [`history_sql`] が書いた順（渡された絞り込みだけ）。
+    if let Some(from_ms) = filter.from_ms {
+        query = query.bind(from_ms);
+    }
+    if let Some(to_ms) = filter.to_ms {
+        query = query.bind(to_ms);
+    }
+    if let Some(kinds) = kinds {
+        query = query.bind(kinds);
+    }
+    if let Some(alarm_id) = filter.alarm_id.as_deref() {
+        query = query.bind(alarm_id);
+    }
+    if let Some(before) = filter.before {
+        query = query.bind(before);
+    }
+    let rows = query.bind(i64::from(limit) + 1).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let more = rows.len() > limit as usize;
     let events = rows
@@ -458,14 +472,44 @@ pub async fn read_history(
     })
 }
 
+/// 履歴の口の SQL。絞り込みは**渡されたものだけ**を WHERE に書く（`?n IS NULL OR …` の
+/// 形にすると、SQLite は続きのカーソル `seq < ?` を integer primary key の範囲検索に使えず、
+/// 表を全部なめる。Codex のレビュー、2026-12-09）。プレースホルダの順は
+/// from・to・kinds・alarm・before・limit（渡されたものだけ）。
+fn history_sql(filter: &HistoryFilter) -> String {
+    let mut clauses: Vec<&str> = Vec::new();
+    if filter.from_ms.is_some() {
+        clauses.push("wall_time_ms >= ?");
+    }
+    if filter.to_ms.is_some() {
+        clauses.push("wall_time_ms < ?");
+    }
+    if !filter.kinds.is_empty() {
+        clauses.push("kind IN (SELECT value FROM json_each(?))");
+    }
+    if filter.alarm_id.is_some() {
+        clauses.push("alarm_id = ?");
+    }
+    if filter.before.is_some() {
+        clauses.push("seq < ?");
+    }
+    let mut sql = concat!("SELECT ", event_columns!(), " FROM events").to_owned();
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY seq DESC LIMIT ?");
+    sql
+}
+
 /// 追いつきの口が「続けられない」と答えた理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResetReason {
-    /// カーソルの履歴の id が今の履歴の id と違う（DB の作り直し・置き換え）。
+    /// カーソルの履歴の id が今の履歴の id と違う（DB の作り直し・置き換え・`restore` での復元）。
     HistoryChanged,
-    /// 履歴の id は同じだが、カーソルの通番がこの履歴でまだ振っていない番号（DB を古い
-    /// 控えに戻したなど）。そのまま続けると同じ通番に別のイベントが来るため。
+    /// 履歴の id は同じだが、カーソルの通番がこの履歴でまだ振っていない番号（サポートしない
+    /// 手のコピーで古い控えに戻したなど。一部しか検知できない）。続けると同じ通番に別のイベントが来る。
     CursorAhead,
 }
 
@@ -502,7 +546,8 @@ pub struct CatchUp {
 /// 最大）までが空いていれば、それは消した（保持・件数の上限、または手で消した）番号で、
 /// [`Gap`] にする。空の表・最初からの取得（振った最大が 0、または読み始めの直後に行が
 /// ある）では欠けは出ない。返す行の途中で通番が飛んだら（真ん中を消した）そこで止め、
-/// 次の呼び出しの最初で欠けとして返す（1 つの応答の欠けは先頭の 1 つだけ）。
+/// 次の呼び出しの最初で欠けとして返す（1 つの応答の欠けは先頭の 1 つだけ）。`more` は
+/// 返した最後（または欠けの終わり）が振った最大に届いていなければ真（末尾の欠けも示す）。
 ///
 /// 読みは 1 つの読みのトランザクション（WAL のスナップショット）で行い、行と振った
 /// 最大を同じ時点で見る（読んでいる間に足されたイベントを欠けと見誤らないため）。
@@ -527,11 +572,11 @@ pub async fn read_events_after(
         Some((_, seq)) if seq > assigned => (Some(ResetReason::CursorAhead), 0),
         Some((_, seq)) => (None, seq),
     };
-    let rows = sqlx::query(
-        "SELECT seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, \
-         kind, alarm_id, occurrence, recurrence, value, quality, actor, detail FROM events \
-         WHERE seq > ? ORDER BY seq LIMIT ?",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        event_columns!(),
+        " FROM events WHERE seq > ? ORDER BY seq LIMIT ?"
+    ))
     .bind(start)
     .bind(i64::from(limit) + 1)
     .fetch_all(&mut *tx)
@@ -539,13 +584,11 @@ pub async fn read_events_after(
     tx.commit().await?;
 
     let mut events: Vec<HistoryEvent> = Vec::with_capacity(rows.len().min(limit as usize));
-    let mut more = false;
     for row in &rows {
         let event = history_event(row)?;
         let contiguous = events.last().is_none_or(|last| event.seq == last.seq + 1);
         if events.len() == limit as usize || !contiguous {
             // 上限、または途中の欠け（ここで止め、次の呼び出しの先頭で欠けとして返す）。
-            more = true;
             break;
         }
         events.push(event);
@@ -561,6 +604,11 @@ pub async fn read_events_after(
         (None, Some(gap)) => gap.to,
         (None, None) => start,
     };
+    // 続きの有無は「返した最後（または欠けの終わり）が、同じ読みの時点で振った最大に
+    // 届いたか」で決める。上限・途中の欠けで止めたときに加え、行は尽きたが末尾が消えて
+    // いる（振った最大 5 で残りが 1〜3）ときも続きがあり、次の呼び出しで末尾の欠けを
+    // 返す（2026-12-09 オーナー・Codex のレビュー）。
+    let more = next_seq < assigned;
     Ok(CatchUp {
         history_id,
         reset,
@@ -625,6 +673,54 @@ mod tests {
         assert_eq!(a.generation, 1);
         assert_eq!(b.generation, 2);
         assert_ne!(a.id, b.id);
+        pool.close().await;
+    }
+
+    /// 履歴の口の続きのカーソル（`before`）が integer primary key の範囲検索になり、表を
+    /// 全部なめない（Codex のレビュー、2026-12-09）。ほかの絞り込みと組んでも同じ。
+    #[tokio::test]
+    async fn the_history_cursor_uses_the_primary_key_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(dir.path()).await.unwrap();
+        let filters = [
+            HistoryFilter {
+                before: Some(10),
+                ..HistoryFilter::default()
+            },
+            HistoryFilter {
+                before: Some(10),
+                from_ms: Some(0),
+                to_ms: Some(1),
+                ..HistoryFilter::default()
+            },
+            HistoryFilter {
+                before: Some(10),
+                kinds: vec!["acked".into()],
+                ..HistoryFilter::default()
+            },
+        ];
+        for filter in &filters {
+            let sql = format!("EXPLAIN QUERY PLAN {}", history_sql(filter));
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            let plan: Vec<String> = rows
+                .iter()
+                .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("events USING INTEGER PRIMARY KEY (rowid<?)")),
+                "{filter:?}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step == "SCAN events"),
+                "{filter:?}: {plan:?}"
+            );
+        }
+        // 絞らなければ WHERE は無い（通番の降順に読むだけ）。
+        assert!(!history_sql(&HistoryFilter::default()).contains("WHERE"));
         pool.close().await;
     }
 }

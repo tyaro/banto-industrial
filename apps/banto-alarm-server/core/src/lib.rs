@@ -106,6 +106,7 @@ pub mod history;
 pub mod hub;
 mod ids;
 pub mod lock;
+pub mod restore;
 pub mod runtime;
 pub mod server;
 pub mod store;
