@@ -8,6 +8,8 @@
 //! banto-alarm-server [run] [--data-dir <path>] [--config <path>]
 //! banto-alarm-server create-admin --username <名前> [--display-name <表示名>]
 //!                    [--data-dir <path>] [--config <path>]  < password.txt
+//! banto-alarm-server restore --from <バックアップのファイル>
+//!                    [--data-dir <path>] [--config <path>]
 //! ```
 //!
 //! - 引数なし / `run`: コンソールで動かす（Ctrl-C で止まる）。画面は無い（設計 U4、
@@ -18,6 +20,10 @@
 //!   ほかの空白はパスワードの一部。端末からの
 //!   非表示の入力はまだ持たないので、標準入力が端末なら断る（見える入力で打たせない）。
 //!   警報サーバーを止めてから実行する（データのフォルダの排他で確かめる）。
+//! - `restore`: DB をバックアップのファイルから戻し、**履歴の id を新しくする**（P4c-2、
+//!   `banto_alarm_server_core::restore`）。古い順の追いつきの取り手は `history_changed` を
+//!   受けて新しい履歴として取り込み直す。警報サーバーを止めてから実行する（排他で確かめる）。
+//!   サポートする復元はこれだけで、DB のファイルを手でコピーして戻すのはサポートしない。
 //! - 設定の読み方は `banto_alarm_server_core::config` のモジュール doc。
 //!
 //! 終了コード: 0 = 正常に止まった、1 = 起動・実行の失敗、2 = 引数の誤り。
@@ -31,6 +37,7 @@ use std::path::PathBuf;
 
 use banto_alarm_server_core::config::CliArgs;
 use banto_alarm_server_core::first_admin::{self, NewAdmin};
+use banto_alarm_server_core::restore;
 use banto_alarm_server_core::{run, Config};
 
 fn main() {
@@ -38,6 +45,10 @@ fn main() {
     if raw.first().and_then(|arg| arg.to_str()) == Some("create-admin") {
         raw.remove(0);
         std::process::exit(create_admin(raw));
+    }
+    if raw.first().and_then(|arg| arg.to_str()) == Some("restore") {
+        raw.remove(0);
+        std::process::exit(restore(raw));
     }
     let args = match parse_args(raw) {
         Ok(args) => args,
@@ -221,10 +232,89 @@ fn create_admin(args: Vec<OsString>) -> i32 {
     }
 }
 
+/// `restore` の引数。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RestoreArgs {
+    from: PathBuf,
+    cli: CliArgs,
+}
+
+fn parse_restore_args(args: impl IntoIterator<Item = OsString>) -> Result<RestoreArgs, String> {
+    let mut parsed = RestoreArgs::default();
+    let mut from = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--from") => {
+                let value = args.next().ok_or("--from の後にファイルを書きます")?;
+                set_once(&mut from, value, "--from")?;
+            }
+            Some("--data-dir") => {
+                let value = args.next().ok_or("--data-dir の後にフォルダを書きます")?;
+                set_once(&mut parsed.cli.data_dir, value, "--data-dir")?;
+            }
+            Some("--config") => {
+                let value = args.next().ok_or("--config の後にファイルを書きます")?;
+                set_once(&mut parsed.cli.config, value, "--config")?;
+            }
+            _ => return Err(format!("不明な引数です: '{}'", arg.to_string_lossy())),
+        }
+    }
+    parsed.from = from.ok_or("--from が必要です")?;
+    Ok(parsed)
+}
+
+/// `restore`。待ち受けずに終わる。終了コードを返す。
+fn restore(args: Vec<OsString>) -> i32 {
+    let parsed = match parse_restore_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            print_usage();
+            return 2;
+        }
+    };
+    let config = match Config::load(&parsed.cli) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("banto-alarm-server: {err}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("banto-alarm-server: tokio のランタイムを作れません: {err}");
+            return 1;
+        }
+    };
+    match runtime.block_on(restore::run_restore(&config.data_dir, &parsed.from)) {
+        Ok(restored) => {
+            println!(
+                "banto-alarm-server: {} から DB を戻し、履歴の id を {} にしました（データのフォルダ: {}）",
+                parsed.from.display(),
+                restored.history_id,
+                config.data_dir.display()
+            );
+            if let Some(pre) = &restored.pre_restore_backup_file_name {
+                println!("banto-alarm-server: 戻す前の DB は backups の中の {pre} に残しています");
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("banto-alarm-server: {err}");
+            1
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!("使い方: banto-alarm-server [run] [--data-dir <path>] [--config <path>]");
     eprintln!(
         "        banto-alarm-server create-admin --username <名前> [--display-name <表示名>] [--data-dir <path>] [--config <path>] < password.txt"
+    );
+    eprintln!(
+        "        banto-alarm-server restore --from <バックアップのファイル> [--data-dir <path>] [--config <path>]"
     );
     eprintln!("  （引数なし）/ run    コンソールで起動（Ctrl-C で停止）");
     eprintln!(
@@ -324,6 +414,18 @@ mod tests {
         let mut input = std::io::Cursor::new(vec![0xff, 0xfe, b'a', b'\n']);
         let err = read_password_line(&mut input).unwrap_err();
         assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn the_restore_arguments_are_read() {
+        let parse = |args: &[&str]| parse_restore_args(args.iter().map(OsString::from));
+        let args = parse(&["--from", "b.db", "--data-dir", "d"]).unwrap();
+        assert_eq!(args.from, PathBuf::from("b.db"));
+        assert_eq!(args.cli.data_dir, Some(PathBuf::from("d")));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--from"]).is_err());
+        assert!(parse(&["--from", "a", "--from", "b"]).is_err());
+        assert!(parse(&["--from", "a", "run"]).is_err());
     }
 
     #[test]

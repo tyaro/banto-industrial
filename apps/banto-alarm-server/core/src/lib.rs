@@ -66,6 +66,13 @@
 //!   ずつ当てて、保存を確定した後の結果を項目ごとに返す。押した人はセッションのアカウント
 //!   から取る（設計 §6「P4c-1 で決めたこと」）。
 //!
+//! ## P4c-2 で足したもの（履歴と古い順の追いつき）
+//!
+//! - **履歴と追いつきの口**（[`history`]）: `GET /api/v1/alarms/history`（絞り込んで新しい
+//!   順、通番のカーソル）と `GET /api/v1/alarms/events?after=<履歴の id>:<通番>`（古い順。
+//!   消えた通番の範囲 `gap` と、履歴の作り直し `reset` を区別して返す）。どちらも
+//!   `alarm.read`（設計 §6「P4c-2 で決めたこと」）。保持（古いイベントを消す処理）はまだ無い。
+//!
 //! ## 待ち受けはループバックだけ（TLS が入るまで）
 //!
 //! 認証は入ったが、パスワードとトークンを平文で LAN に流さないよう、待ち受けは今も
@@ -83,7 +90,7 @@
 //!
 //! ## 後の段で足すもの
 //!
-//! 履歴・古い順の追いつき（P4c-2）、定義の適用の API（P5）、Windows
+//! 履歴の保持（古いイベントを消す処理。期限・件数は U11）、定義の適用の API（P5）、Windows
 //! サービスの登録と設定ファイルの保護された置き場（P7。今は Hub の sink のような ACL の
 //! 確かめはしない）。
 
@@ -95,9 +102,11 @@ pub mod auth;
 pub mod config;
 pub mod definitions;
 pub mod first_admin;
+pub mod history;
 pub mod hub;
 mod ids;
 pub mod lock;
+pub mod restore;
 pub mod runtime;
 pub mod server;
 pub mod store;

@@ -1,6 +1,6 @@
 [package]
 name = "banto-alarm-server-core"
-description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot と変化の配信（P4b）。ACK の口（P4c-1）。履歴・追いつきの口は後の段（P4c-2）"
+description = "警報サーバー（docs/alarm-server/alarm-server-design.md、#1439）の芯: 設定・データの置き場・SQLite・二重起動の拒否・HTTP の status・判定を回して保存する部分（P3a）・Hub の購読（P3b）・banto の認証（P4a）。snapshot と変化の配信（P4b）。ACK の口（P4c-1）。履歴・追いつきの口と、履歴の id を新しくする復元（P4c-2）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

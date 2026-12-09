@@ -8,8 +8,10 @@
 //!
 //! 写し元との差分（temp-scada へは戻さない。設計書 §6「P4c-1 で決めたこと」）:
 //! `Input::Ack`・`EventKind::Acked` に押した人のアカウントの id（`account_id:
-//! Option<i64>`）を足した（#1439 P4c-1、2026-12-09）。`None` のときの serde の形は写し元と
-//! 同じ（`accountId` の欄を出さない）。
+//! Option<i64>`）を足した（#1439 P4c-1、2026-12-09）。続けて使い回さないアカウントの
+//! 識別子（`account_uid: Option<String>`。host の DB を戻して id の採番が戻っても別人と
+//! 重ならない物）を足した（#1439 P4c-2、2026-12-09）。`None` のときの serde の形は写し元と
+//! 同じ（`accountId`・`accountUid` の欄を出さない）。
 //!
 //! 入出力を持たない純粋な状態機械。`Engine::step(時刻, 入力)` が次の状態とイベントを返し、
 //! host が警報 DB に書けたら `Engine::commit` で確定する。時刻・新しい occurrence の id・

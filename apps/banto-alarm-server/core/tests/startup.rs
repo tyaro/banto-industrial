@@ -224,6 +224,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
         recurrence: u32::try_from(recurrence).unwrap(),
         user: "operator".into(),
         account_id: Some(1),
+        account_uid: Some("0123456789abcdef0123456789abcdef".to_owned()),
     };
     assert_eq!(
         input.request(ack(recurrence + 1)).await.unwrap(),

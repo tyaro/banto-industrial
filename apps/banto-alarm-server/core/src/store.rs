@@ -166,8 +166,8 @@ pub async fn write_transition(
         let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
-             detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             actor_account_uid, detail) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -182,6 +182,7 @@ pub async fn write_transition(
         .bind(row.quality)
         .bind(&row.actor)
         .bind(row.actor_account_id)
+        .bind(&row.actor_account_uid)
         .bind(row.detail.to_string())
         .execute(&mut *tx)
         .await?;
@@ -209,9 +210,13 @@ pub struct StoredEvent {
     pub quality: Option<&'static str>,
     /// 人（ACK した利用者）の表示用の名前。
     pub actor: Option<String>,
-    /// 人のアカウントの id（`users.id`。発行元はこの行の履歴＝`history.history_id`）。
+    /// 人のアカウントの id（`users.id`）。この DB の中の参照で、バックアップから戻すと採番が
+    /// 戻りうるので、長期の集約で人を同定する鍵にしない（それは `actor_account_uid`）。
     /// `None` は人の無い出来事か、id 不明（名前だけの古い行）。
     pub actor_account_id: Option<i64>,
+    /// 人の使い回さないアカウントの識別子（`users.account_uid`）。長期の集約で操作者を同定する
+    /// 鍵。`None` は人の無い出来事か、不明（0104 より前の行）。
+    pub actor_account_uid: Option<String>,
     pub detail: serde_json::Value,
 }
 
@@ -242,9 +247,15 @@ impl StoredEvent {
             EventKind::Occurred { judgement, .. }
             | EventKind::Reoccurred { judgement, .. }
             | EventKind::Returned { judgement } => (Some(judgement), Some("good"), None),
-            EventKind::Acked { user, account_id } => {
-                (None, None, Some((user.clone(), *account_id)))
-            }
+            EventKind::Acked {
+                user,
+                account_id,
+                account_uid,
+            } => (
+                None,
+                None,
+                Some((user.clone(), *account_id, account_uid.clone())),
+            ),
             // 始まりだけに品質を残す（終わりは次に good の値が届いたときとは限らない）。
             EventKind::UnavailableStarted { reason } => {
                 let quality = match reason {
@@ -271,8 +282,9 @@ impl StoredEvent {
             recurrence: event.recurrence.map(i64::from),
             value,
             quality,
-            actor_account_id: actor.as_ref().and_then(|(_, id)| *id),
-            actor: actor.map(|(name, _)| name),
+            actor_account_id: actor.as_ref().and_then(|(_, id, _)| *id),
+            actor_account_uid: actor.as_ref().and_then(|(_, _, uid)| uid.clone()),
+            actor: actor.map(|(name, _, _)| name),
             detail,
         })
     }
@@ -323,6 +335,311 @@ pub async fn begin_session(pool: &SqlitePool) -> Result<SessionInfo, StoreError>
     Ok(SessionInfo { id, generation })
 }
 
+/// イベントの種類の名前（`events.kind`。`banto_alarm::EventKind` の serde の名前）。
+/// 履歴の口の種類の絞り込みはこの名前だけを受ける（P4c-2）。種類を足したら（P5 の定義の
+/// 適用など）ここにも足す（`EventKind` の全種類と一致することは試験
+/// `event_kinds_match_every_engine_event_kind` が確かめる）。
+pub const EVENT_KINDS: &[&str] = &[
+    "occurred",
+    "reoccurred",
+    "returned",
+    "acked",
+    "autoAcked",
+    "unavailableStarted",
+    "unavailableEnded",
+    "engineUnavailableStarted",
+    "engineUnavailableEnded",
+    "ended",
+];
+
+/// 履歴・追いつきの口が返すイベント 1 件（`events` の 1 行の全部。P4c-2）。
+///
+/// ヒストリアンが取り込むのに足りるよう、列を全部出す（`value`・`detail` は JSON の値）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryEvent {
+    /// 履歴の通番（`events.seq`）。
+    pub seq: i64,
+    /// 重複を除ける id（UUID v7）。
+    pub event_id: String,
+    pub wall_time_ms: i64,
+    pub observed_time_ms: Option<i64>,
+    pub source: String,
+    pub hub_id: Option<String>,
+    pub kind: String,
+    pub alarm_id: Option<String>,
+    pub occurrence: Option<String>,
+    pub recurrence: Option<i64>,
+    pub value: Option<serde_json::Value>,
+    pub quality: Option<String>,
+    pub actor: Option<String>,
+    /// ACK を押した人のアカウントの id（`users.id`。この DB の中の参照で、バックアップから
+    /// 戻すと採番が戻りうるので集約の鍵にしない。0103 より前の行・人の操作でないイベントは
+    /// `None`）。
+    pub actor_account_id: Option<i64>,
+    /// ACK を押した人の使い回さないアカウントの識別子（`users.account_uid`）。長期の集約で
+    /// 操作者を同定する鍵（応答の今の `history_id` は、復元の前に記録した ACK の操作者の
+    /// 発行元ではない）。0104 より前の行・人の操作でないイベントは `None`。
+    pub actor_account_uid: Option<String>,
+    pub detail: serde_json::Value,
+}
+
+/// 履歴・追いつきの口が読む列（[`history_event`] が読む名前）。SQL を静的な文字列のまま
+/// 組めるよう（`concat!`）マクロにする。
+macro_rules! event_columns {
+    () => {
+        "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
+         occurrence, recurrence, value, quality, actor, actor_account_id, actor_account_uid, \
+         detail"
+    };
+}
+
+fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreError> {
+    use sqlx::Row;
+    let value: Option<String> = row.try_get("value")?;
+    let detail: String = row.try_get("detail")?;
+    Ok(HistoryEvent {
+        seq: row.try_get("seq")?,
+        event_id: row.try_get("event_id")?,
+        wall_time_ms: row.try_get("wall_time_ms")?,
+        observed_time_ms: row.try_get("observed_time_ms")?,
+        source: row.try_get("source")?,
+        hub_id: row.try_get("hub_id")?,
+        kind: row.try_get("kind")?,
+        alarm_id: row.try_get("alarm_id")?,
+        occurrence: row.try_get("occurrence")?,
+        recurrence: row.try_get("recurrence")?,
+        value: value.as_deref().map(serde_json::from_str).transpose()?,
+        quality: row.try_get("quality")?,
+        actor: row.try_get("actor")?,
+        actor_account_id: row.try_get("actor_account_id")?,
+        actor_account_uid: row.try_get("actor_account_uid")?,
+        detail: serde_json::from_str(&detail)?,
+    })
+}
+
+/// 履歴の口（新しい順）の絞り込み。どれも `None`（空）なら絞らない。
+#[derive(Debug, Clone, Default)]
+pub struct HistoryFilter {
+    /// `wall_time_ms` がこれ以上（含む）。
+    pub from_ms: Option<i64>,
+    /// `wall_time_ms` がこれ未満（含まない）。
+    pub to_ms: Option<i64>,
+    /// 種類（[`EVENT_KINDS`] の名前）のどれか。空なら全部。
+    pub kinds: Vec<String>,
+    /// 警報の id。
+    pub alarm_id: Option<String>,
+    /// 通番がこれ未満（続きのカーソル）。
+    pub before: Option<i64>,
+}
+
+/// 履歴の口の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPage {
+    pub history_id: String,
+    /// 新しい順（通番の降順）。
+    pub events: Vec<HistoryEvent>,
+    /// 絞り込みに合う、もっと古いイベントがあるか。
+    pub more: bool,
+}
+
+/// 履歴を新しい順（通番の降順）に `limit` 件まで読む（`GET /api/v1/alarms/history`）。
+///
+/// 並びは通番（確定の順）。期間は壁時計の時刻（`wall_time_ms`）で絞る。
+pub async fn read_history(
+    pool: &SqlitePool,
+    filter: &HistoryFilter,
+    limit: u32,
+) -> Result<HistoryPage, StoreError> {
+    let kinds = if filter.kinds.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&filter.kinds)?)
+    };
+    let mut tx = pool.begin().await?;
+    let history_id: String =
+        sqlx::query_scalar("SELECT history_id FROM history WHERE singleton = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    // 組むのは静的な断片だけで、値は全部バインドする（[`history_sql`]）。
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(history_sql(filter)));
+    // 値のバインドは [`history_sql`] が書いた順（渡された絞り込みだけ）。
+    if let Some(from_ms) = filter.from_ms {
+        query = query.bind(from_ms);
+    }
+    if let Some(to_ms) = filter.to_ms {
+        query = query.bind(to_ms);
+    }
+    if let Some(kinds) = kinds {
+        query = query.bind(kinds);
+    }
+    if let Some(alarm_id) = filter.alarm_id.as_deref() {
+        query = query.bind(alarm_id);
+    }
+    if let Some(before) = filter.before {
+        query = query.bind(before);
+    }
+    let rows = query.bind(i64::from(limit) + 1).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    let more = rows.len() > limit as usize;
+    let events = rows
+        .iter()
+        .take(limit as usize)
+        .map(history_event)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(HistoryPage {
+        history_id,
+        events,
+        more,
+    })
+}
+
+/// 履歴の口の SQL。絞り込みは**渡されたものだけ**を WHERE に書く（`?n IS NULL OR …` の
+/// 形にすると、SQLite は続きのカーソル `seq < ?` を integer primary key の範囲検索に使えず、
+/// 表を全部なめる。Codex のレビュー、2026-12-09）。プレースホルダの順は
+/// from・to・kinds・alarm・before・limit（渡されたものだけ）。
+fn history_sql(filter: &HistoryFilter) -> String {
+    let mut clauses: Vec<&str> = Vec::new();
+    if filter.from_ms.is_some() {
+        clauses.push("wall_time_ms >= ?");
+    }
+    if filter.to_ms.is_some() {
+        clauses.push("wall_time_ms < ?");
+    }
+    if !filter.kinds.is_empty() {
+        clauses.push("kind IN (SELECT value FROM json_each(?))");
+    }
+    if filter.alarm_id.is_some() {
+        clauses.push("alarm_id = ?");
+    }
+    if filter.before.is_some() {
+        clauses.push("seq < ?");
+    }
+    let mut sql = concat!("SELECT ", event_columns!(), " FROM events").to_owned();
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY seq DESC LIMIT ?");
+    sql
+}
+
+/// 追いつきの口が「続けられない」と答えた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetReason {
+    /// カーソルの履歴の id が今の履歴の id と違う（DB の作り直し・置き換え・`restore` での復元）。
+    HistoryChanged,
+    /// 履歴の id は同じだが、カーソルの通番がこの履歴でまだ振っていない番号（サポートしない
+    /// 手のコピーで古い控えに戻したなど。一部しか検知できない）。続けると同じ通番に別のイベントが来る。
+    CursorAhead,
+}
+
+/// 消えた通番の範囲（両端を含む）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    pub from: i64,
+    pub to: i64,
+}
+
+/// 追いつきの口の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatchUp {
+    pub history_id: String,
+    /// 続けられない（`Some`）。イベントは今の履歴の最初から返している。
+    pub reset: Option<ResetReason>,
+    /// 返したイベントの前に消えた通番（読み始めの位置から最初に返すイベントの前まで）。
+    pub gap: Option<Gap>,
+    /// 古い順（通番の昇順）。
+    pub events: Vec<HistoryEvent>,
+    /// 次に渡す通番（返した最後の通番。返すものが無ければ欠けの終わりか読み始めの位置）。
+    pub next_seq: i64,
+    /// まだ続きがあるか（すぐ次を読んでよい）。
+    pub more: bool,
+}
+
+/// 古い順の追いつき（`GET /api/v1/alarms/events`）。`after` は (履歴の id, 通番)、
+/// `None` は今の履歴の最初から。
+///
+/// **欠けの判定**: `events` の通番は `AUTOINCREMENT` で、書くのは [`write_transition`]
+/// だけ（失敗はトランザクションごと戻り、`sqlite_sequence` も戻る）なので、振った番号は
+/// 1 から `sqlite_sequence` の値（今までに振った最大。行が無ければ 0）まで欠けずに並ぶ。
+/// だから「読み始めの通番 + 1」から「今ある次の行の通番 − 1」（次の行が無ければ振った
+/// 最大）までが空いていれば、それは消した（保持・件数の上限、または手で消した）番号で、
+/// [`Gap`] にする。空の表・最初からの取得（振った最大が 0、または読み始めの直後に行が
+/// ある）では欠けは出ない。返す行の途中で通番が飛んだら（真ん中を消した）そこで止め、
+/// 次の呼び出しの最初で欠けとして返す（1 つの応答の欠けは先頭の 1 つだけ）。`more` は
+/// 返した最後（または欠けの終わり）が振った最大に届いていなければ真（末尾の欠けも示す）。
+///
+/// 読みは 1 つの読みのトランザクション（WAL のスナップショット）で行い、行と振った
+/// 最大を同じ時点で見る（読んでいる間に足されたイベントを欠けと見誤らないため）。
+pub async fn read_events_after(
+    pool: &SqlitePool,
+    after: Option<(&str, i64)>,
+    limit: u32,
+) -> Result<CatchUp, StoreError> {
+    let mut tx = pool.begin().await?;
+    let history_id: String =
+        sqlx::query_scalar("SELECT history_id FROM history WHERE singleton = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    let assigned: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'events'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let (reset, start) = match after {
+        None => (None, 0),
+        Some((id, _)) if id != history_id => (Some(ResetReason::HistoryChanged), 0),
+        Some((_, seq)) if seq > assigned => (Some(ResetReason::CursorAhead), 0),
+        Some((_, seq)) => (None, seq),
+    };
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        event_columns!(),
+        " FROM events WHERE seq > ? ORDER BY seq LIMIT ?"
+    ))
+    .bind(start)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut events: Vec<HistoryEvent> = Vec::with_capacity(rows.len().min(limit as usize));
+    for row in &rows {
+        let event = history_event(row)?;
+        let contiguous = events.last().is_none_or(|last| event.seq == last.seq + 1);
+        if events.len() == limit as usize || !contiguous {
+            // 上限、または途中の欠け（ここで止め、次の呼び出しの先頭で欠けとして返す）。
+            break;
+        }
+        events.push(event);
+    }
+    // 読み始めの次から、最初に返す行の前（無ければ振った最大）までが空いていれば欠け。
+    let gap_end = events.first().map_or(assigned, |first| first.seq - 1);
+    let gap = (gap_end > start).then_some(Gap {
+        from: start + 1,
+        to: gap_end,
+    });
+    let next_seq = match (events.last(), gap) {
+        (Some(last), _) => last.seq,
+        (None, Some(gap)) => gap.to,
+        (None, None) => start,
+    };
+    // 続きの有無は「返した最後（または欠けの終わり）が、同じ読みの時点で振った最大に
+    // 届いたか」で決める。上限・途中の欠けで止めたときに加え、行は尽きたが末尾が消えて
+    // いる（振った最大 5 で残りが 1〜3）ときも続きがあり、次の呼び出しで末尾の欠けを
+    // 返す（2026-12-09 オーナー・Codex のレビュー）。
+    let more = next_seq < assigned;
+    Ok(CatchUp {
+        history_id,
+        reset,
+        gap,
+        events,
+        next_seq,
+        more,
+    })
+}
+
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -333,6 +650,91 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `EVENT_KINDS` が `banto_alarm::EventKind` の全種類（`StoredEvent::new` が書く
+    /// `events.kind`）と一致する。`EventKind` に種類が足されると下の match が網羅でなくなって
+    /// コンパイルが落ち、番号を足して見本を足さないと試験が落ちる。
+    #[test]
+    fn event_kinds_match_every_engine_event_kind() {
+        use banto_alarm::{EndReason, EngineUnavailable, Judgement, Sound};
+        let judgement = || Judgement {
+            limit: None,
+            deadband: None,
+            value: None,
+            source_timestamp_ms: None,
+        };
+        let samples = vec![
+            EventKind::Occurred {
+                sound: Sound::Continuous,
+                judgement: judgement(),
+            },
+            EventKind::Reoccurred {
+                sound: Sound::Continuous,
+                judgement: judgement(),
+            },
+            EventKind::Returned {
+                judgement: judgement(),
+            },
+            EventKind::Acked {
+                user: "op".into(),
+                account_id: None,
+                account_uid: None,
+            },
+            EventKind::AutoAcked,
+            EventKind::UnavailableStarted {
+                reason: Unavailable::Stale,
+            },
+            EventKind::UnavailableEnded {
+                reason: Unavailable::Stale,
+            },
+            EventKind::EngineUnavailableStarted {
+                reason: EngineUnavailable::Disconnected,
+            },
+            EventKind::EngineUnavailableEnded {
+                reason: EngineUnavailable::Disconnected,
+            },
+            EventKind::Ended {
+                reason: EndReason::DefinitionDeleted,
+                unacked: false,
+            },
+        ];
+        const VARIANTS: usize = 10;
+        let mut covered: Vec<usize> = samples
+            .iter()
+            .map(|kind| match kind {
+                EventKind::Occurred { .. } => 0,
+                EventKind::Reoccurred { .. } => 1,
+                EventKind::Returned { .. } => 2,
+                EventKind::Acked { .. } => 3,
+                EventKind::AutoAcked => 4,
+                EventKind::UnavailableStarted { .. } => 5,
+                EventKind::UnavailableEnded { .. } => 6,
+                EventKind::EngineUnavailableStarted { .. } => 7,
+                EventKind::EngineUnavailableEnded { .. } => 8,
+                EventKind::Ended { .. } => 9,
+            })
+            .collect();
+        covered.sort_unstable();
+        covered.dedup();
+        assert_eq!(covered, (0..VARIANTS).collect::<Vec<_>>(), "見本が足りない");
+        let mut written: Vec<String> = samples
+            .into_iter()
+            .map(|kind| {
+                let event = Event {
+                    at_wall_ms: 0,
+                    condition: None,
+                    occurrence: None,
+                    recurrence: None,
+                    kind,
+                };
+                StoredEvent::new("e".into(), &event, false).unwrap().kind
+            })
+            .collect();
+        written.sort();
+        let mut allowed: Vec<String> = EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect();
+        allowed.sort();
+        assert_eq!(written, allowed);
+    }
 
     #[tokio::test]
     async fn the_skeleton_tables_exist_after_the_migration() {
@@ -377,6 +779,54 @@ mod tests {
         assert_eq!(a.generation, 1);
         assert_eq!(b.generation, 2);
         assert_ne!(a.id, b.id);
+        pool.close().await;
+    }
+
+    /// 履歴の口の続きのカーソル（`before`）が integer primary key の範囲検索になり、表を
+    /// 全部なめない（Codex のレビュー、2026-12-09）。ほかの絞り込みと組んでも同じ。
+    #[tokio::test]
+    async fn the_history_cursor_uses_the_primary_key_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(dir.path()).await.unwrap();
+        let filters = [
+            HistoryFilter {
+                before: Some(10),
+                ..HistoryFilter::default()
+            },
+            HistoryFilter {
+                before: Some(10),
+                from_ms: Some(0),
+                to_ms: Some(1),
+                ..HistoryFilter::default()
+            },
+            HistoryFilter {
+                before: Some(10),
+                kinds: vec!["acked".into()],
+                ..HistoryFilter::default()
+            },
+        ];
+        for filter in &filters {
+            let sql = format!("EXPLAIN QUERY PLAN {}", history_sql(filter));
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            let plan: Vec<String> = rows
+                .iter()
+                .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("events USING INTEGER PRIMARY KEY (rowid<?)")),
+                "{filter:?}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step == "SCAN events"),
+                "{filter:?}: {plan:?}"
+            );
+        }
+        // 絞らなければ WHERE は無い（通番の降順に読むだけ）。
+        assert!(!history_sql(&HistoryFilter::default()).contains("WHERE"));
         pool.close().await;
     }
 }

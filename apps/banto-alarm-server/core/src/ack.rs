@@ -50,12 +50,13 @@
 //!
 //! [`AckOperator`]（`require_auth` が確かめたログインのセッションのアカウント）からだけ
 //! 取る。本文・ヘッダーの利用者名は使わない。イベント（`events` の ACK の行）には、表示用の
-//! 利用者名（banto の `users.username`。`actor`）と、変わらないアカウントの id（`users.id`。
-//! `actor_account_id`）の両方が残る。`users.id` は `AUTOINCREMENT` で、アカウントを消しても
-//! 番号を使い回さないので、削除の後に同じ名前で作り直したアカウントとも区別できる。id の
-//! 発行元はその行の履歴（`history.history_id`）で、列には持たない（`users` は同じ DB にあり、
-//! DB を作り直すと履歴の id も変わる）。この列の前に書いた名前だけの行は id 不明（NULL）で、
-//! 同じ名前の今のアカウントと結び付けない。
+//! 利用者名（banto の `users.username`。`actor`）、この DB の中のアカウントの id（`users.id`。
+//! `actor_account_id`）、使い回さないアカウントの識別子（`users.account_uid`。
+//! `actor_account_uid`）が残る。**長期の集約で操作者を同定する鍵は `actor_account_uid`**
+//! （#1439 P4c-2、2026-12-09 オーナーのレビュー）。`users.id` は `AUTOINCREMENT` でも、古い
+//! バックアップに戻すと採番が戻り、復元の後に作った別人と番号が重なりうる。履歴の id
+//! （`history.history_id`）も復元で新しくなるので、応答の今の履歴の id を、復元の前に記録した
+//! ACK の操作者の発行元としては扱わない。列の前に書いた行は NULL＝不明で、別人と結び付けない。
 //!
 //! ## 判定の task との受け渡し
 //!
@@ -198,6 +199,7 @@ async fn ack_one(input: &InputSender, item: &AckItem, operator: &AckOperator) ->
             recurrence: item.recurrence,
             user: operator.username.clone(),
             account_id: Some(operator.account_id),
+            account_uid: Some(operator.account_uid.clone()),
         })
         .await;
     match answer {
