@@ -799,3 +799,102 @@ async fn a_new_tag_rebuilds_the_subscription_and_the_same_tags_are_sent_again() 
     assert_eq!(built.lock().unwrap().len(), 2, "タグが同じなら作り直さない");
     server.shutdown().await.unwrap();
 }
+
+/// 照合（`hub_id` の応答）を `open` が真になるまで返さない口。
+struct GatedProbe(watch::Receiver<bool>);
+
+impl HubIdProbe for GatedProbe {
+    fn hub_id(&self) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        let mut open = self.0.clone();
+        Box::pin(async move {
+            open.wait_for(|open| *open)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Some("hub-a".to_owned()))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rebuilding_the_subscription_first_makes_the_engine_disconnected_and_drops_the_old_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    run_create_admin(dir.path(), ADMIN).await.unwrap();
+    // alarm-1 は T1 が 1 の間、上限の遅延を待つ（試験の間は満了しない）。
+    let mut delayed = bit("alarm-1", "T1");
+    delayed["onDelayMs"] = json!(600_000);
+    definitions::seed(
+        dir.path(),
+        "hub-a",
+        "project-a",
+        1,
+        &json!([delayed.clone()]),
+    )
+    .await
+    .unwrap();
+    let (_feed, rx) = watch::channel(up(vec![reading("T1", 1.0), reading("T2", 0.0)]));
+    // 2 つ目の購読（作り直した後）の照合は `gate` を開けるまで返さない。
+    let (gate, gate_rx) = watch::channel(false);
+    let built: Arc<Mutex<Vec<BTreeSet<String>>>> = Arc::default();
+    let factory: HubLinkFactory = {
+        let built = built.clone();
+        Arc::new(move |tags: &BTreeSet<String>| {
+            let mut built = built.lock().unwrap();
+            built.push(tags.clone());
+            let probe: Arc<dyn HubIdProbe> = if built.len() == 1 {
+                Arc::new(Probe)
+            } else {
+                Arc::new(GatedProbe(gate_rx.clone()))
+            };
+            Ok::<_, HubLinkError>(HubLink::new(rx.clone(), probe))
+        })
+    };
+    let server = start_with_hub_links(config(dir.path()), factory)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (_admin, eng) = users(&server).await;
+    eventually(addr, &eng, |s| {
+        s["engine"]["state"] == "running" && condition(s, "alarm-1").unwrap()["delay"] == "on_delay"
+    })
+    .await;
+    let etag = call(addr, "GET", PATH, &eng, &[], None)
+        .await
+        .etag()
+        .unwrap();
+
+    // T2 の警報を足す: 古い購読を閉じる前に Engine が未接続になり、alarm-1 の待ちは消える。
+    // 新しい購読の照合が返らない間も未接続のまま（閉じた購読の値で判定を進めない）。
+    let list = json!([delayed, bit("alarm-2", "T2")]);
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let snap = eventually(addr, &eng, |s| {
+        s["engine"]["state"] == "unavailable" && built.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(snap["engine"]["reason"], "disconnected", "{snap}");
+    let alarm_1 = condition(&snap, "alarm-1").unwrap();
+    assert_eq!(alarm_1["delay"], Value::Null, "{snap}");
+    assert_eq!(display_of(&snap, "alarm-1").as_deref(), Some("normal"));
+    assert!(
+        !events(dir.path())
+            .await
+            .iter()
+            .any(|(kind, _, _, _)| kind == "occurred"),
+        "閉じた購読の値で発報しない"
+    );
+
+    // 新しい購読の照合が済んだら Live と今の値が入り、判定し直す（alarm-1 は待ちから）。
+    gate.send_replace(true);
+    let snap = eventually(addr, &eng, |s| {
+        s["engine"]["state"] == "running" && condition(s, "alarm-1").unwrap()["delay"] == "on_delay"
+    })
+    .await;
+    assert_eq!(display_of(&snap, "alarm-2").as_deref(), Some("normal"));
+    let tags = |list: &[&str]| {
+        list.iter()
+            .map(|t| (*t).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(*built.lock().unwrap(), [tags(&["T1"]), tags(&["T1", "T2"])]);
+    server.shutdown().await.unwrap();
+}

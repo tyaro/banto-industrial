@@ -17,11 +17,16 @@
 //! に出す。
 //!
 //! - **参照するタグの集まりが変わったら購読を作り直す**（[`spawn_supervisor`]）。
-//!   `banto-tagclient` には購読するタグを差し替える口が無いので、前の橋と購読を閉じてから、
+//!   `banto-tagclient` には購読するタグを差し替える口が無いので、まず未接続
+//!   （[`HubConnection::Disconnected`]）を判定の task へ入れて処理し終えるまで待ち
+//!   （[`InputSender::request`]。保存できなくても境目は task が持って入れ直す）、前の橋と
+//!   購読を閉じてから、
 //!   新しいタグで購読を始め、新しい橋を動かす。新しい橋は最初から始める（`hub_id` を照合し
 //!   直し、照合できたら Live と今の値を全部入れる）ので、`hub_id` の照合・照合し直し
-//!   （`reconciling`）の規則は新しいタグにもそのまま効く。本物の購読では作り直しの間は
-//!   未接続（Engine 単位の評価不能の始まりと終わりのイベントが 1 組増える）。
+//!   （`reconciling`）の規則は新しいタグにもそのまま効く。作り直しの間は未接続（Engine
+//!   単位の評価不能の始まりと終わりのイベントが 1 組増える）。閉じる前に未接続を当てるので、
+//!   閉じた購読の値で始まった待ちは取り消され、閉じる間や新しい購読の照合の間に満了して
+//!   発報・復帰を保存しない（PR #1490 の Codex の指摘）。
 //!   参照するタグが無くなったら購読しない。
 //! - **タグが同じなら作り直さず、橋が今の値を全部入れ直す**。定義の変更で初期値待ちから
 //!   始め直した condition（発報極性・遅延・ACK の種類を変えた・足した）は、値が変わらない
@@ -82,7 +87,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::HubLinkStatus;
 use crate::config::HubConfig;
-use crate::runtime::{AlarmInput, HubConnection, HubValue, InputSender, SpecsWatch};
+use crate::runtime::{AlarmInput, HubConnection, HubValue, InputSender, RequestError, SpecsWatch};
 
 /// REST の 1 回の上限（catalog・スナップショット・status）。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -480,7 +485,20 @@ pub fn spawn_supervisor(
                     }
                     tags = next;
                     if let Some(old) = bridge.take() {
+                        // 閉じる前に未接続の境目を当て、処理し終えるまで待つ。閉じる間と新しい
+                        // 購読が照合を終えるまでに、閉じた購読の値で始まった待ちが満了して
+                        // 発報・復帰を保存しないため（PR #1490 の Codex の指摘）。保存できなくても
+                        // 境目は判定の task が持って入れ直し、当たるまで値も満了も当てない。
+                        let closed = matches!(
+                            input
+                                .request(AlarmInput::Connection(HubConnection::Disconnected))
+                                .await,
+                            Err(RequestError::Closed)
+                        );
                         old.shutdown().await;
+                        if closed {
+                            break; // 判定の task が止まった
+                        }
                     }
                     status.send_replace(None);
                     if !tags.is_empty() {
