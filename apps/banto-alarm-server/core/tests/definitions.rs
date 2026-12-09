@@ -5,8 +5,8 @@
 //! 定義で判定が続く・定義の変更で発報中の回が終わる（未確認なら `ended`）・文言と優先度だけの
 //! 変更では回が終わらない・保存に失敗したら Engine も版も変わらない・タグを足したら購読を
 //! 作り直して判定する・作り直す間に前の購読が送る値と通信の状態は購読の世代で断る・見張りが
-//! 動く前に処理した適用でも購読を作る・`ETag` は適用の世代から作る。どれも一時のフォルダと
-//! ポート 0。待ちはどれも上限つき。
+//! 動く前に処理した適用でも購読を作る・`ETag` は適用の世代から作る・適用が確定した他の
+//! 警報の遅延の印を残さない。どれも一時のフォルダとポート 0。待ちはどれも上限つき。
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -1462,4 +1462,91 @@ async fn a_restore_changes_the_etag_even_when_the_apply_generation_is_reused() {
     assert_eq!(reply.code, 412, "{}", reply.body);
     assert_eq!(reply.body["current_etag"], after_restore.as_str());
     server.shutdown().await.unwrap();
+}
+
+fn command(revision: u64, list: &Value, precondition: Precondition) -> ApplyCommand {
+    let list = list.as_array().unwrap();
+    ApplyCommand {
+        project_id: "project-a".into(),
+        revision,
+        hash: definitions::definitions_hash(list).unwrap(),
+        body: definitions::canonical_json(&Value::Array(list.clone())).unwrap(),
+        definitions: definitions::parse_definitions(list).unwrap(),
+        precondition,
+        applier: Applier {
+            username: "eng".into(),
+            account_id: 1,
+            account_uid: "account-1".into(),
+        },
+    }
+}
+
+fn at(mono_ms: u64) -> banto_alarm::Now {
+    banto_alarm::Now {
+        mono_ms,
+        wall_ms: 1_700_000_000_000 + i64::try_from(mono_ms).unwrap(),
+    }
+}
+
+/// PR #1490 の Codex の指摘（P2）: タグの集まりを変えずに警報 A を変える適用の `step` が、
+/// 再接続の後に始まった警報 B の遅延（満了済み）も確定する。B の発生には印が付くが、適用の
+/// 後はふつうの入力と同じ後始末で B の印を外し、次の B の変化には印を付けない。時刻は
+/// 判定の部分へ直接渡す（task の満了で先に確定させない）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delay_settled_by_an_apply_drops_the_mark_of_the_other_alarm() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = store::open(dir.path()).await.unwrap();
+    let session = store::begin_session(&pool).await.unwrap();
+    let mut rt = AlarmRuntime::start_applied(pool.clone(), "hub-a", &session, None, at(0))
+        .await
+        .unwrap();
+    let mut list = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
+    list[1]["onDelayMs"] = json!(100);
+    rt.apply_definitions(at(0), command(1, &list, Precondition::NoneApplied))
+        .await
+        .unwrap();
+    let history = store::history_id(&pool).await.unwrap();
+    let etag = rt.applied().unwrap().etag(&history);
+    let sub = rt.subscription();
+    // 切断 → 再接続で全部の警報に印。alarm-1 は値で印が外れ、alarm-2 は遅延の間だけ保つ。
+    for (ms, connection) in [(10, HubConnection::Disconnected), (20, HubConnection::Live)] {
+        rt.apply(at(ms), &AlarmInput::connection(sub, connection))
+            .await
+            .unwrap();
+    }
+    rt.apply(at(30), &bit_value(sub, "T1", false))
+        .await
+        .unwrap();
+    rt.apply(at(40), &bit_value(sub, "T2", true)).await.unwrap();
+
+    // alarm-2 の遅延が満了した後に、タグを変えずに alarm-1 の発報極性だけ変える。
+    list[0]["source"]["activeWhen"] = json!(false);
+    rt.apply_definitions(at(500), command(2, &list, Precondition::Matches(etag)))
+        .await
+        .unwrap();
+    assert_eq!(rt.subscription(), sub, "タグの集まりは変わらない");
+
+    // alarm-2 の次の変化（復帰）は障害の間の変化ではない。
+    rt.apply(at(600), &bit_value(sub, "T2", false))
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let marks: Vec<(String, bool)> = events(dir.path())
+        .await
+        .into_iter()
+        .filter(|(_, alarm, ..)| alarm.as_deref() == Some("alarm-2"))
+        .filter(|(kind, ..)| matches!(kind.as_str(), "occurred" | "returned"))
+        .map(|(kind, _, detail, _)| {
+            let marked = detail.get("changedWhileUnavailable") == Some(&json!(true));
+            (kind, marked)
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            ("occurred".to_owned(), true),
+            ("returned".to_owned(), false)
+        ],
+    );
 }

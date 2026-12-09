@@ -120,6 +120,19 @@
 //! 6. 適用ごとに適用の世代（[`AppliedVersion::generation`]）を 1 進める（`unchanged` では
 //!    進めない）。`ETag` はこの世代から作る（[`crate::apply`] の「版の前提」）。
 //!
+//! ## 確定の後の後始末（P5a、PR #1490 のレビュー）
+//!
+//! `Engine::step` はどの入力でも、先に Engine 全体の満了した待ちを確定する。適用の
+//! `EndCondition`・未接続の `step` も、終える condition に限らず他の condition の待ちを
+//! 確定する（発生・復帰・自動の ACK）。そのイベントは適用と同じトランザクションで保存し、
+//! 変わった condition は配信の `conditions` に入る（適用は前後の全 condition を入れる）。
+//! 確定の後の後始末（書けた最後の状態を覚える・保存の異常を消す・評価不能が明けたら印と
+//! 照合し直しの対象を作り直す・印を絞る）は、ふつうの入力と適用で同じ関数
+//! （`record_rows`・`clear_store_error_after_commit`・`after_commit`）を通す。適用に固有なのは、
+//! 定義の差し替え・終えた condition の印を外す・購読の世代・`ended` の判定だけ。適用の中の
+//! 各 condition の待ちは最初の `step` で確定し、後の `step` では値が入らないので新しい待ちは
+//! 始まらない。そのため、適用の前の印で全部のイベントの印を決めてよい。
+//!
 //! ## 購読の世代（P5a、2026-12-09 オーナーのレビュー）
 //!
 //! 判定の task は購読の世代（単調な数、起動のときは 0）を持ち、Hub の購読から来る値・通信の
@@ -430,6 +443,19 @@ fn judge_ended(id: &str, mut active: bool, events: Vec<Event>) -> (Vec<Event>, b
         kept.push(event);
     }
     (kept, wrote)
+}
+
+/// 確定した Engine で「評価不能の間に変わった」の印を絞る（モジュール doc「印」）。印は、
+/// condition が評価不能（初期値待ちに限らず Bad・stale・欠け・未解決も）の間と、最初に
+/// 判定できた値で始まった待ちが成立するか取り消されるまで保つ。評価不能になると待ちは
+/// 消え、評価不能が解けた値で待ちを数え直すので、`timer` があるのはその値から続く待ちだけ。
+/// 無くなった condition の印も外す。
+fn retain_marks(marks: &mut BTreeSet<String>, engine: &Engine) {
+    marks.retain(|id| {
+        engine
+            .condition(id)
+            .is_some_and(|c| c.state.unavailable.is_some() || c.state.timer.is_some())
+    });
 }
 
 /// 単調時計の起点と壁時計。
@@ -857,33 +883,14 @@ impl AlarmRuntime {
                 if changed {
                     committed_change = Some((conditions, events));
                 }
-                // 消すのは、捨てた入力が無く、持っている入力も残っておらず、実際に書けたか
-                // 持っていた入力を照合し直し終えたときだけ（モジュール doc「保存の異常を
-                // 消す条件」）。
-                if !self.dropped_since_failure
-                    && !self.has_pending()
-                    && (wrote || disposition == Disposition::Reconciles)
-                {
-                    self.store_error = None;
-                }
-                if was_unavailable && self.engine.unavailable().is_none() {
-                    self.while_unavailable = self.engine.conditions().keys().cloned().collect();
-                    self.reconcile = self.referenced_tags();
-                }
+                self.clear_store_error_after_commit(
+                    wrote || disposition == Disposition::Reconciles,
+                );
+                self.after_commit(was_unavailable);
                 // その値を判定して保存し終えたタグは照合し終えた（モジュール doc「照合し直し」）。
                 if let Input::Value { tag, .. } = input {
                     self.reconcile.remove(tag);
                 }
-                // 印は、condition が評価不能（初期値待ちに限らず Bad・stale・欠け・未解決も）
-                // の間と、最初に判定できた値で始まった待ちが成立するか取り消されるまで保つ
-                // （モジュール doc「印」）。評価不能になると待ちは消え、評価不能が解けた値で
-                // 待ちを数え直すので、`timer` があるのはその値から続く待ちだけ。
-                let engine = &self.engine;
-                self.while_unavailable.retain(|id| {
-                    engine
-                        .condition(id)
-                        .is_some_and(|c| c.state.unavailable.is_some() || c.state.timer.is_some())
-                });
                 Ok(ack)
             }
             Err(ProcessError::Store(err)) => {
@@ -946,6 +953,19 @@ impl AlarmRuntime {
         let changed = transition.changed;
         let conditions = transition.conditions.keys().cloned().collect();
         self.engine.commit(transition);
+        self.record_rows(states);
+        let wrote = stored.is_some();
+        Ok(Committed {
+            ack,
+            wrote,
+            changed,
+            conditions,
+            events: stored.unwrap_or_default(),
+        })
+    }
+
+    /// 書けた最後の状態を覚える（ふつうの入力と定義の適用で共通）。
+    fn record_rows(&mut self, states: Vec<(String, Option<LastState>)>) {
         for (id, state) in states {
             match state {
                 Some(state) => {
@@ -956,14 +976,27 @@ impl AlarmRuntime {
                 }
             }
         }
-        let wrote = stored.is_some();
-        Ok(Committed {
-            ack,
-            wrote,
-            changed,
-            conditions,
-            events: stored.unwrap_or_default(),
-        })
+    }
+
+    /// 保存の異常を消す。消すのは、捨てた入力が無く、持っている入力も残っておらず、
+    /// `settled`（実際に書けたか、持っていた入力を照合し直し終えた）のときだけ（モジュール
+    /// doc「保存の異常を消す条件」）。ふつうの入力と定義の適用で共通（適用は必ず書く）。
+    fn clear_store_error_after_commit(&mut self, settled: bool) {
+        if settled && !self.dropped_since_failure && !self.has_pending() {
+            self.store_error = None;
+        }
+    }
+
+    /// 保存して Engine を確定した後の後始末（モジュール doc「確定の後の後始末」）。ふつうの
+    /// 入力と定義の適用で同じ関数を通す（適用の `step` も、終える condition に限らず他の
+    /// condition の満了した待ちを確定するため）。`was_unavailable` は確定の前に Engine 単位で
+    /// 評価不能だったか。
+    fn after_commit(&mut self, was_unavailable: bool) {
+        if was_unavailable && self.engine.unavailable().is_none() {
+            self.while_unavailable = self.engine.conditions().keys().cloned().collect();
+            self.reconcile = self.referenced_tags();
+        }
+        retain_marks(&mut self.while_unavailable, &self.engine);
     }
 
     /// 定義が参照するタグ。
@@ -1070,11 +1103,7 @@ impl AlarmRuntime {
         let status_before = self.status.borrow().clone();
         let result = self.try_apply(now, command).await;
         match &result {
-            Ok(_) => {
-                if !self.dropped_since_failure && !self.has_pending() {
-                    self.store_error = None;
-                }
-            }
+            Ok(_) => self.clear_store_error_after_commit(true),
             Err(ApplyError::Process(ProcessError::Store(err))) => {
                 self.store_error = Some(err.to_string());
             }
@@ -1261,35 +1290,24 @@ impl AlarmRuntime {
         .map_err(ProcessError::from)?;
 
         // 書けたので確定する。
+        let was_unavailable = self.engine.unavailable().is_some();
         self.engine = next;
-        for (id, state) in states {
-            match state {
-                Some(state) => {
-                    self.rows.insert(id, state);
-                }
-                None => {
-                    self.rows.remove(&id);
-                }
-            }
-        }
+        self.record_rows(states);
         self.display = display;
         self.applied = Some(version.clone());
-        let restarted: BTreeSet<&String> = ending.iter().map(|(id, _)| id).collect();
-        let engine = &self.engine;
-        self.while_unavailable
-            .retain(|id| engine.condition(id).is_some() && !restarted.contains(id));
+        // 終えた（始め直した）condition の印は外す。残りは、終える `step` が確定した他の
+        // condition の満了した待ち・未接続にした結果も含め、ふつうの入力と同じ後始末で絞る
+        // （モジュール doc「確定の後の後始末」）。
+        for (id, _) in &ending {
+            self.while_unavailable.remove(id);
+        }
+        self.after_commit(was_unavailable);
         if resubscribes {
             // 購読の世代を切り替える。前の世代の値・通信の状態の境目（保存できずに持っていた
             // 物も）は新しい定義に渡さず、新しい購読の照合済みの初期値から始め直す。
             self.subscription += 1;
             self.pending_values.clear();
             self.pending_connections.clear();
-            // 未接続にしたので印は process の切断と同じ規則で絞る（モジュール doc「印」）。
-            self.while_unavailable.retain(|id| {
-                engine
-                    .condition(id)
-                    .is_some_and(|c| c.state.unavailable.is_some() || c.state.timer.is_some())
-            });
         }
         let referenced = self.referenced_tags();
         self.reconcile.retain(|tag| referenced.contains(tag));
@@ -1634,5 +1652,80 @@ mod tests {
         );
         assert!(!judge_ended("a", true, vec![returned.clone(), ended("a", false)]).1);
         assert!(judge_ended("a", true, vec![returned, ended("a", true)]).1);
+    }
+
+    fn now(mono_ms: u64) -> Now {
+        Now {
+            mono_ms,
+            wall_ms: 1_700_000_000_000 + i64::try_from(mono_ms).unwrap(),
+        }
+    }
+
+    fn step(engine: &mut Engine, at: u64, input: &Input) {
+        let mut ids = || "occurrence".to_owned();
+        let transition = engine.step(now(at), input, &mut ids).unwrap();
+        engine.commit(transition);
+    }
+
+    fn bit_value(tag: &str, value: bool) -> Input {
+        AlarmInput::value(
+            0,
+            HubValue {
+                tag: tag.into(),
+                value: Some(TagValue::Bool(value)),
+                quality: Quality::Good,
+                source_timestamp_ms: None,
+                resolved: true,
+            },
+        )
+        .to_engine_input()
+    }
+
+    /// 印は評価不能か待ちが残る condition だけに残る。待ちを確定したのがどの入力でも（適用の
+    /// `EndCondition` が他の condition の満了を確定しても）同じ規則で外す（PR #1490 の Codex の
+    /// 指摘）。
+    #[test]
+    fn marks_stay_only_while_unavailable_or_waiting_whatever_settled_the_wait() {
+        let mut engine = Engine::new(Session {
+            id: "session".into(),
+            generation: 1,
+        });
+        for (id, tag, on_delay_ms) in [("a", "T1", 0), ("b", "T2", 100), ("c", "T3", 0)] {
+            let spec = ConditionSpec {
+                source: banto_alarm::Source::Bit {
+                    tag: tag.into(),
+                    active_when: true,
+                },
+                on_delay_ms,
+                off_delay_ms: 0,
+                ack_mode: banto_alarm::AckMode::Manual,
+            };
+            engine.define(id, spec).unwrap();
+        }
+        let mut marks: BTreeSet<String> = ["a", "b", "c", "gone"].map(String::from).into();
+        retain_marks(&mut marks, &engine);
+        assert_eq!(
+            marks,
+            ["a", "b", "c"].map(String::from).into(),
+            "初期値待ち"
+        );
+
+        step(&mut engine, 10, &bit_value("T1", false));
+        step(&mut engine, 10, &bit_value("T2", true));
+        retain_marks(&mut marks, &engine);
+        assert_eq!(marks, ["b", "c"].map(String::from).into(), "b は遅延中");
+
+        // 別の condition を終える入力が、満了した b の遅延も確定する。
+        step(
+            &mut engine,
+            500,
+            &Input::EndCondition {
+                condition: "c".into(),
+                reason: EndReason::DefinitionChanged,
+            },
+        );
+        assert!(engine.condition("b").unwrap().state.active);
+        retain_marks(&mut marks, &engine);
+        assert!(marks.is_empty(), "{marks:?}");
     }
 }
