@@ -135,6 +135,11 @@
 //! - 写し・最後の状態・`ended`・引き継ぎのイベント（`projectTakenOver`）を 1 つのトランザクション
 //!   で書く。履歴の id は変えない（同じ警報サーバーの履歴の続き）。確定の後の後始末は上の 4〜6 と
 //!   下の共通の関数をそのまま通す。
+//! - イベントの所属（`events.project_id`・`project_revision`、[`store::EventProject`]）: 回を
+//!   終える `step` のイベント（`ended` と同時に確定した他の condition のイベント）は前の版
+//!   （旧い Project）、購読を切り替える未接続と引き継ぎのイベントは新しい版。ふつうの入力・ACK・
+//!   Hub の接続のイベントは書く時点の適用中の版（未適用なら所属なし）。ふつうの適用も同じ規則
+//!   （`ended` は前の revision）。
 //!
 //! ## 確定の後の後始末（P5a、PR #1490 のレビュー）
 //!
@@ -975,11 +980,14 @@ impl AlarmRuntime {
                 states.push((id.clone(), next));
             }
         }
+        // ふつうの遷移・ACK・自動の ACK・Hub の接続のイベントは、書く時点で適用されている
+        // Project に属する（未適用なら所属なし。設計 §6「P5b で決めたこと」）。
         let stored = store::write_transition(
             &self.pool,
             &self.hub_id,
             &states,
             &transition.events,
+            self.event_project(),
             &self.while_unavailable,
             now.wall_ms,
         )
@@ -1084,6 +1092,14 @@ impl AlarmRuntime {
             applied,
         );
         let _ = self.updates.send(Update::Change(Arc::new(change)));
+    }
+
+    /// 今書くイベントが属する Project（適用中の版。未適用なら `None`）。
+    fn event_project(&self) -> Option<store::EventProject<'_>> {
+        self.applied.as_ref().map(|applied| store::EventProject {
+            project_id: &applied.project_id,
+            revision: applied.revision,
+        })
     }
 
     fn applied_view(&self) -> Option<AppliedDefinitions> {
@@ -1237,7 +1253,10 @@ impl AlarmRuntime {
         // `replace_definitions` の 1 つだけ進める）。
         let mut next = self.engine.clone();
         let base_seq = next.seq();
+        // 回を終える `step` のイベント（前の版に属する）と、購読の世代を切り替える未接続の
+        // イベント（新しい版に属する）は分けて持つ（[`store::write_apply`] の「イベントの所属」）。
         let mut events = Vec::new();
+        let mut boundary_events = Vec::new();
         let mut ended = Vec::new();
         let mut random_error = None;
         {
@@ -1276,7 +1295,7 @@ impl AlarmRuntime {
                     .step(now, &input, &mut ids)
                     .map_err(ProcessError::from)?;
                 transition.seq = base_seq;
-                events.append(&mut transition.events);
+                boundary_events.append(&mut transition.events);
                 next.commit(transition);
             }
         }
@@ -1347,8 +1366,10 @@ impl AlarmRuntime {
                 generation: version.generation,
                 event_kind,
             },
+            self.event_project(),
             &states,
             &events,
+            &boundary_events,
             detail,
             &self.while_unavailable,
         )

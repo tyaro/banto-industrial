@@ -9,11 +9,21 @@
 //!
 //! クエリ: `from`・`to`（UNIX エポックのミリ秒。壁時計の時刻 `wall_time_ms` が `from` 以上
 //! `to` 未満）・`kind`（種類の名前をカンマで区切る。[`store::EVENT_KINDS`] のどれか）・
-//! `alarm`（警報の id）・`before`（この通番より古いもの。続きのカーソル）・`limit`（既定
+//! `alarm`（警報の id）・`project`（イベントが属する Project の id。所属なし・不明〔`null`〕の
+//! 行は合わない）・`before`（この通番より古いもの。続きのカーソル）・`limit`（既定
 //! [`DEFAULT_LIMIT`]・最大 [`MAX_LIMIT`]）。並びは通番の降順（確定の順）。
 //!
 //! 応答: `{"history_id", "events": [...], "next_before": <通番> | null}`。`next_before` は
 //! 絞り込みに合うもっと古いイベントがあるときだけ付き、そのまま `before` に渡す。
+//!
+//! ## イベントの所属（P5b、設計 §6「P5b で決めたこと」）
+//!
+//! 両方の口の各イベントに `project_id`・`project_revision`（そのイベントが起きたときに判定して
+//! いた定義の Project と revision。[`store::EventProject`]）が付く。警報の id は Project の中で
+//! だけ一意で、別の Project への引き継ぎ（`projectTakenOver`）の後は同じ id でも別の警報なので、
+//! 取り手は `(project_id, alarm_id)` で警報を区別する。絞り込み・期間・ページングで引き継ぎの
+//! イベントが外れても、各イベントだけで判定できる。`null` は所属なし（未適用の間）か不明
+//! （この欄を足す前の行）で、今の Project のものとみなしてはいけない。
 //!
 //! ## 追いつき（古い順）
 //!
@@ -81,6 +91,7 @@ pub struct HistoryQuery {
     pub to: Option<i64>,
     pub kind: Option<String>,
     pub alarm: Option<String>,
+    pub project: Option<String>,
     pub before: Option<i64>,
     pub limit: Option<u32>,
 }
@@ -197,6 +208,7 @@ async fn history(
         to_ms: query.to,
         kinds,
         alarm_id: query.alarm,
+        project_id: query.project,
         before: query.before,
     };
     match store::read_history(&state.pool, &filter, limit).await {

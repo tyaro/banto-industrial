@@ -8,7 +8,8 @@
 //! 動く前に処理した適用でも購読を作る・`ETag` は適用の世代から作る・適用が確定した他の
 //! 警報の遅延の印を残さない。P5b の受入（§6「P5b で決めたこと」）: 別の Project への引き継ぎで
 //! 前の回が全部終わり新しい定義で初期値待ちから始まる・購読の世代が進む・断り方・保存に失敗
-//! したら何も変わらない。どれも一時のフォルダとポート 0。待ちはどれも上限つき。
+//! したら何も変わらない・同じ警報の id でも各イベントの所属（`project_id`）で警報ごとの履歴の
+//! 両側を区別できる。どれも一時のフォルダとポート 0。待ちはどれも上限つき。
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -1871,4 +1872,248 @@ async fn nothing_changes_when_the_takeover_cannot_be_saved() {
     assert_eq!(reply.body["ended"], json!(["alarm-1", "alarm-2"]));
     assert_eq!(input.subscription(), subscription + 1);
     server.shutdown().await.unwrap();
+}
+
+/// 0107 より前の migration だけを当てた DB に、所属の欄が無い頃のイベントを 1 件書く。
+async fn legacy_event(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let mut migrator = sqlx::migrate!("./migrations-sqlite");
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|migration| migration.version < 107)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    migrator.run(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO events (event_id, wall_time_ms, source, hub_id, kind, alarm_id, detail) \
+         VALUES ('legacy-1', 1, 'alarmServer', 'hub-a', 'occurred', 'alarm-1', \
+         '{\"kind\":\"occurred\"}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+async fn history_of(addr: SocketAddr, token: &str, query: &str) -> Value {
+    let reply = call(
+        addr,
+        "GET",
+        &format!("/api/v1/alarms/history?{query}"),
+        token,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{query}: {}", reply.body);
+    reply.body
+}
+
+/// 各イベントの (種類, 所属の Project, revision)。
+fn owners(events: &Value) -> Vec<(String, Value, Value)> {
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_owned(),
+                e["project_id"].clone(),
+                e["project_revision"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// 同じ警報の id（`alarm-1`）を使う Project A から B へ引き継いでも、警報ごとの履歴の各イベントの
+/// `project_id` で両側を区別できる（2026-12-09、PR #1491 のオーナーのレビュー）。引き継ぎの
+/// イベント（`alarm_id` が無い）が外れる絞り込み・小さい `limit` のページング・期間でも同じ。
+/// A の回の `ended` は A、引き継ぎの未接続と `projectTakenOver` は B。`project=` で絞れる。
+/// 追いつきの口にも出る。0107 より前の行は `null`（不明）のままで、今の Project で埋めない。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_of_one_alarm_id_tells_the_projects_apart_across_a_takeover() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_event(dir.path()).await;
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let (list, etag) = two_active(&server, &eng).await;
+
+    // A の回を ACK してから B へ引き継ぎ、B で同じ id を発報・復帰させる。
+    let snap = snapshot(addr, &eng).await;
+    let one = condition(&snap, "alarm-1").unwrap();
+    let item = json!({ "id": "alarm-1", "occurrence": one["occurrence"], "recurrence": one["recurrence"] });
+    let reply = call(
+        addr,
+        "POST",
+        "/api/v1/alarms/ack",
+        &eng,
+        &[],
+        Some(&json!({ "items": [item] })),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let reply = takeover(
+        addr,
+        &eng,
+        &[if_match(&etag)],
+        &takeover_body("project-a", "project-b", 7, &list),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let input = server.input().unwrap();
+    let subscription = input.subscription();
+    input
+        .request(AlarmInput::connection(subscription, HubConnection::Live))
+        .await
+        .unwrap();
+    for value in [true, false] {
+        input
+            .request(bit_value(subscription, "T1", value))
+            .await
+            .unwrap();
+    }
+
+    // 警報ごとの履歴（新しい順）: B の復帰・発報、A の ended・ACK・発報、所属不明の古い行。
+    let a = (json!("project-a"), json!(1));
+    let b = (json!("project-b"), json!(7));
+    let unknown = (Value::Null, Value::Null);
+    let expected: Vec<(String, Value, Value)> = [
+        ("returned", &b),
+        ("occurred", &b),
+        ("ended", &a),
+        ("acked", &a),
+        ("occurred", &a),
+        ("occurred", &unknown),
+    ]
+    .into_iter()
+    .map(|(kind, (project, revision))| (kind.to_owned(), project.clone(), revision.clone()))
+    .collect();
+    let all = history_of(addr, &eng, "alarm=alarm-1").await;
+    assert_eq!(owners(&all["events"]), expected, "{all}");
+    let a_round = &all["events"][4]["occurrence"];
+    let b_round = &all["events"][1]["occurrence"];
+    assert_ne!(a_round, b_round);
+    // 欄そのものは null でも必ず付く。
+    assert!(all["events"][5]
+        .as_object()
+        .unwrap()
+        .contains_key("project_id"));
+
+    // 1 件ずつのページングでも各ページだけで所属が分かる。
+    let mut paged = Vec::new();
+    let mut before: Option<i64> = None;
+    loop {
+        let query = match before {
+            Some(before) => format!("alarm=alarm-1&limit=1&before={before}"),
+            None => "alarm=alarm-1&limit=1".to_owned(),
+        };
+        let page = history_of(addr, &eng, &query).await;
+        paged.extend(owners(&page["events"]));
+        match page["next_before"].as_i64() {
+            Some(next) => before = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(paged, expected);
+
+    // 期間で引き継ぎより後だけを見ても、返る行は B と分かる（A の回と混ざらない）。
+    let b_from = all["events"][1]["wall_time_ms"].as_i64().unwrap();
+    let late = history_of(addr, &eng, &format!("alarm=alarm-1&from={b_from}")).await;
+    let late = owners(&late["events"]);
+    assert!(late.len() >= 2, "{late:?}");
+    for row in &late[..2] {
+        assert_eq!((&row.1, &row.2), (&b.0, &b.1), "{late:?}");
+    }
+    for row in &late {
+        assert!(expected.contains(row), "{late:?}");
+    }
+
+    // `project=` の絞り込み（所属不明の行はどちらにも合わない）。
+    let only_a = history_of(addr, &eng, "alarm=alarm-1&project=project-a").await;
+    assert_eq!(owners(&only_a["events"]), expected[2..5].to_vec());
+    let only_b = history_of(addr, &eng, "alarm=alarm-1&project=project-b").await;
+    assert_eq!(owners(&only_b["events"]), expected[..2].to_vec());
+
+    // 引き継ぎで同じトランザクションに書いたもの: A の回の ended は A、購読を切り替える未接続と
+    // 引き継ぎのイベントは B。
+    let switch = history_of(
+        addr,
+        &eng,
+        "kind=ended,engineUnavailableStarted,projectTakenOver,definitionsApplied",
+    )
+    .await;
+    let switch = owners(&switch["events"]);
+    assert_eq!(
+        switch[..4].to_vec(),
+        vec![
+            ("projectTakenOver".to_owned(), b.0.clone(), b.1.clone()),
+            (
+                "engineUnavailableStarted".to_owned(),
+                b.0.clone(),
+                b.1.clone()
+            ),
+            ("ended".to_owned(), a.0.clone(), a.1.clone()),
+            ("ended".to_owned(), a.0.clone(), a.1.clone()),
+        ],
+        "{switch:?}"
+    );
+    // 最初の適用（未適用 → A）の未接続も、新しい購読の世代の始まりなので A。
+    assert_eq!(
+        switch[switch.len() - 2..].to_vec(),
+        vec![
+            ("definitionsApplied".to_owned(), a.0.clone(), a.1.clone()),
+            (
+                "engineUnavailableStarted".to_owned(),
+                a.0.clone(),
+                a.1.clone()
+            ),
+        ],
+        "{switch:?}"
+    );
+
+    // 追いつきの口（古い順）にも同じ所属が出る。
+    let reply = call(
+        addr,
+        "GET",
+        "/api/v1/alarms/events?limit=1000",
+        &eng,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let mut caught: Vec<_> = reply.body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["alarm_id"] == "alarm-1")
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_owned(),
+                e["project_id"].clone(),
+                e["project_revision"].clone(),
+            )
+        })
+        .collect();
+    caught.reverse();
+    assert_eq!(caught, expected);
+    server.shutdown().await.unwrap();
+
+    // 古い行は DB でも NULL のまま。
+    let pool = banto_storage::connect_sqlite(dir.path().join(store::DB_FILE_NAME))
+        .await
+        .unwrap();
+    let legacy: (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT project_id, project_revision FROM events WHERE event_id = 'legacy-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(legacy, (None, None));
 }
