@@ -35,7 +35,8 @@
 //!    （半端な対を使わない）、次の `prepare-tls` が 1 で最後まで済ませる。
 //!
 //! 書いた後は呼ぶ側が、読む側と同じ確かめ（[`load_identity`]）に通してから指紋を出す。
-//! 実行全体はプロセスをまたぐ名前付き mutex（[`LOCK_NAME`]）で直列にする（Hub の
+//! 実行全体はプロセスをまたぐ名前付き mutex（[`LOCK_NAME`]）で直列にし、**書いた後の読み直しと指紋の
+//! 表示まで**握り続ける（[`hold_prepare_lock`]。呼ぶ側 `prepare-tls` が取る）（Hub の
 //! `prepare-hub-tls` と同じ。重なると片方が他方の一時ファイルを「前回の残り」として消しうる）。
 
 use std::path::{Path, PathBuf};
@@ -380,8 +381,42 @@ fn commit<D: TlsWriteDir>(dir: &D, with_cert: bool) -> Result<(), String> {
     dir.rename_no_replace(KEY_TEMP, KEY_FILE)
 }
 
-fn read_or_none<D: TlsWriteDir>(dir: &D, name: &str) -> Option<Zeroizing<Vec<u8>>> {
-    dir.read(name).ok().flatten()
+/// 読む。**読めなかった（エラー）ときは `Err` で返す**（無い物と取り違えて、対の相手を
+/// 消さないため）。`must_exist` が真で `exists` の後に消えていた（競合）ときも `Err`。
+fn read_checked<D: TlsWriteDir>(
+    dir: &D,
+    name: &str,
+    must_exist: bool,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    match dir.read(name) {
+        Ok(None) if must_exist => Err(format!("{name} が読む前に無くなりました")),
+        Ok(found) => Ok(found),
+        Err(err) => Err(format!("{name} を読めません: {err}")),
+    }
+}
+
+/// `prepare-tls` 全体を直列にする握り（Windows は名前付き mutex、ほかは何もしない）。
+/// **呼ぶ側が、書いた後の読み直しと指紋の表示まで握り続ける**（別の `prepare-tls` が間に入って、
+/// 別の更新の指紋を自分の結果として出さないため）。
+pub struct PrepareLock {
+    #[cfg(windows)]
+    _guard: banto_instance_lock::NamedMutexGuard,
+}
+
+/// [`PrepareLock`] を取る。別の `prepare-tls` が実行中なら断る（理由の行）。保護の有無に
+/// かかわらず（`--allow-unprotected-place` の経路も）取る。
+pub fn hold_prepare_lock() -> Result<PrepareLock, Vec<String>> {
+    #[cfg(windows)]
+    {
+        let guard = banto_instance_lock::try_hold_named_mutex(LOCK_NAME)
+            .map_err(|err| vec![format!("直列化の mutex を作れません: {err}")])?
+            .ok_or_else(|| vec!["別の prepare-tls が実行中です。何も変えていません".to_string()])?;
+        Ok(PrepareLock { _guard: guard })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(PrepareLock {})
+    }
 }
 
 /// 前回の途中で残った一時ファイルの片付け（[`recover`]）の結果。
@@ -402,16 +437,19 @@ pub fn recover<D: TlsWriteDir>(dir: &D) -> Result<Recovered, String> {
     if !key_temp && !cert_temp {
         return Ok(Recovered::Nothing);
     }
+    // 読めなかったら**何も消さずに**中断する（古い鍵を消した後なら、一時の鍵が証明書と対に
+    // なる唯一の鍵かもしれない）。消すのは「読めたが対でない」ときだけ。
     let key = if key_temp {
-        read_or_none(dir, KEY_TEMP)
+        read_checked(dir, KEY_TEMP, true)?
     } else {
         None
     };
-    // 対にする証明書: 一時の証明書があればそれ、無ければ（付け替え済みの）今の証明書。
+    // 対にする証明書: 一時の証明書があればそれ、無ければ（付け替え済みの）今の証明書
+    // （今の証明書が無いのは本当に無いので `None`）。
     let cert = if cert_temp {
-        read_or_none(dir, CERT_TEMP)
+        read_checked(dir, CERT_TEMP, true)?
     } else {
-        read_or_none(dir, CERT_FILE)
+        read_checked(dir, CERT_FILE, false)?
     };
     if let (Some(key), Some(cert)) = (&key, &cert) {
         if keys_pair(cert, key).is_ok() {
@@ -468,8 +506,11 @@ pub fn prepare_in<D: TlsWriteDir>(
             ));
             return Err(refused);
         }
+        // 古い指紋は知らせるだけ（読めなくても置き換えは進める。何も消す判断には使わない）。
         Some(
-            read_or_none(dir, CERT_FILE)
+            dir.read(CERT_FILE)
+                .ok()
+                .flatten()
                 .and_then(|pem| parse_single_certificate(&pem).ok())
                 .map(|der| Fingerprint::of_der(der.as_ref())),
         )
@@ -601,7 +642,7 @@ pub mod win {
     use zeroize::Zeroizing;
 
     use super::super::{handle_problems, Expect, PlaceError};
-    use super::{prepare_in, PrepareRequest, Prepared, TlsWriteDir, LOCK_NAME};
+    use super::{prepare_in, PrepareRequest, Prepared, TlsWriteDir};
     use crate::tls_identity::{MAX_PEM_BYTES, TLS_DIR};
 
     /// 保護された `tls\`（握ったハンドル基準で辿らずに操作する）。
@@ -680,15 +721,13 @@ pub mod win {
 
     /// 保護された置き場 `place` の `tls\` に鍵と証明書を作る・置き換える（昇格した管理者）。
     /// 置き場は読む側と同じ確かめ（[`super::super::check_place`]）に通っていること。断ったら
-    /// 理由の行。書いた後の確かめ（読む側と同じ）は呼ぶ側。
+    /// 理由の行。直列化の握り（[`super::hold_prepare_lock`]）と、書いた後の確かめ（読む側と
+    /// 同じ）・指紋の表示は呼ぶ側が、握ったまま行う。
     pub fn prepare_tls_protected(
         place: &Path,
         request: &PrepareRequest,
     ) -> Result<Prepared, Vec<String>> {
         let fail = |message: String| vec![message];
-        let _lock = banto_instance_lock::try_hold_named_mutex(LOCK_NAME)
-            .map_err(|err| fail(format!("直列化の mutex を作れません: {err}")))?
-            .ok_or_else(|| fail("別の prepare-tls が実行中です。何も変えていません".to_string()))?;
         super::super::check_place(&super::super::win::WindowsPlaceOps, place).map_err(|err| {
             let mut lines = err.lines();
             lines.push("置き場を確かめられないので、TLS の鍵と証明書は作っていません".to_string());

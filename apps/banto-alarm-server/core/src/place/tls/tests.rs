@@ -23,6 +23,8 @@ fn request(replace: bool) -> PrepareRequest {
 struct FakeDir {
     files: RefCell<BTreeMap<String, Vec<u8>>>,
     fail_on: RefCell<Option<String>>,
+    /// この名前の読みは（残っていても）エラーになる。
+    read_fail: RefCell<Option<String>>,
 }
 
 impl FakeDir {
@@ -55,6 +57,9 @@ impl TlsWriteDir for FakeDir {
         Ok(self.files.borrow().contains_key(name))
     }
     fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        if self.read_fail.borrow().as_deref() == Some(name) {
+            return Err("読めない（偽）".into());
+        }
         Ok(self.files.borrow().get(name).cloned().map(Zeroizing::new))
     }
     fn create_new(&self, name: &str, contents: &[u8]) -> Result<(), String> {
@@ -198,6 +203,46 @@ fn a_crash_at_any_step_is_finished_or_cleaned_by_the_next_run() {
             assert_ne!(now, old, "{op}: 付け替えの途中で落ちたら新しい対へ済ませる");
         }
     }
+}
+
+/// 古い鍵を消した後で止まったとき、一時の鍵が読めなくても消さない。読めるようになれば
+/// 付け替えを済ませ、証明書は最初に作ったまま（指紋が同じ）。
+#[test]
+fn an_unreadable_temporary_key_is_never_deleted() {
+    let dir = FakeDir::default();
+    prepare_in(&dir, &request(false)).unwrap();
+    // 付け替えの途中: 証明書は新しく、古い鍵を消す所で落ちる（一時の鍵が唯一の対の鍵）。
+    *dir.fail_on.borrow_mut() = Some(format!("remove {KEY_FILE}"));
+    assert!(prepare_in(&dir, &request(true)).is_err());
+    let cert_after_crash = dir.get(CERT_FILE);
+    let temp_key = dir.get(KEY_TEMP);
+    // 一時の鍵の読みがエラー: 断って何も消さない。
+    *dir.read_fail.borrow_mut() = Some(KEY_TEMP.to_string());
+    let lines = prepare_in(&dir, &request(false)).unwrap_err();
+    assert!(
+        lines.iter().any(|l| l.contains("片付けられません")),
+        "{lines:?}"
+    );
+    assert!(recover(&dir).is_err());
+    assert_eq!(dir.get(KEY_TEMP), temp_key);
+    assert_eq!(dir.get(CERT_FILE), cert_after_crash);
+    // 読めるようになった再実行は付け替えを済ませ、証明書はそのまま。
+    *dir.read_fail.borrow_mut() = None;
+    let prepared = prepare_in(&dir, &request(false)).unwrap();
+    assert!(prepared.notes[0].contains("最後まで"));
+    assert_eq!(dir.get(CERT_FILE), cert_after_crash);
+    assert_eq!(dir.get(KEY_FILE), temp_key);
+    assert!(!dir.names().iter().any(|n| n.ends_with(".new")));
+    pair_of(&dir);
+    // 証明書の一時ファイルの読みのエラーも同じ（消さない）。
+    let a = identity();
+    let dir = FakeDir::with(&[
+        (CERT_TEMP, a.cert_pem.as_bytes()),
+        (KEY_TEMP, a.key_pem.as_bytes()),
+    ]);
+    *dir.read_fail.borrow_mut() = Some(CERT_TEMP.to_string());
+    assert!(recover(&dir).is_err());
+    assert_eq!(dir.names().len(), 2);
 }
 
 #[test]

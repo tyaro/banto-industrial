@@ -486,6 +486,17 @@ fn prepare_tls(args: Vec<OsString>) -> i32 {
         return 1;
     }
     let protection = protection_of(parsed.allow_unprotected);
+    // 別の prepare-tls と直列にする。書いた後の読み直しと指紋の表示が終わるまで握る
+    // （保護の有無にかかわらず）。
+    let _prepare_lock = match tls::hold_prepare_lock() {
+        Ok(lock) => lock,
+        Err(lines) => {
+            for line in lines {
+                eprintln!("banto-alarm-server: {line}");
+            }
+            return 1;
+        }
+    };
     // 置き場（と中の機微な子・設定）を読む側と同じく確かめ、書き終えるまで握る。
     let Some((config, place_guard)) = load_config(&parsed.cli, protection) else {
         return 1;
