@@ -96,6 +96,8 @@ pub async fn load_condition_states(
 ///
 /// - `states`: 書き換える condition の最後の状態（`None` は行を消す）。
 /// - `events`: Engine が返した順のまま（`events.seq` がその順になる）。
+/// - `project`: このイベントが属する Project（書く時点で適用されている版。未適用なら `None`。
+///   [`EventProject`]）。
 /// - `while_unavailable`: Engine 単位の評価不能（通信断など）が明けてから、まだ最初に判定
 ///   できる値（とその値で始まった待ち）で判定し直していない condition（P3b、設計 §3.2
 ///   「再接続の後の照合」）。この condition の
@@ -110,19 +112,33 @@ pub async fn write_transition(
     hub_id: &str,
     states: &[(String, Option<LastState>)],
     events: &[Event],
+    project: Option<EventProject<'_>>,
     while_unavailable: &BTreeSet<String>,
     updated_at_ms: i64,
 ) -> Result<Option<Vec<StoredEvent>>, StoreError> {
     if states.is_empty() && events.is_empty() {
         return Ok(None);
     }
-    let mut rows = event_rows(events, while_unavailable)?;
+    let mut rows = event_rows(events, project, while_unavailable)?;
     let states_json = states_json(states)?;
     // 読んでから書く文は無いが、Hub の sink と同じく書き込みのロックを最初に取る。
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     write_states_and_events(&mut tx, hub_id, &states_json, &mut rows, updated_at_ms).await?;
     tx.commit().await?;
     Ok(Some(rows))
+}
+
+/// イベントが属する Project（`events.project_id`・`events.project_revision`。設計 §6
+/// 「P5b で決めたこと」）。そのイベントが起きたときに判定していた定義の版。
+///
+/// 警報の id は Project の中でだけ一意なので、警報ごとの履歴や期間・ページングで引き継ぎの
+/// イベント（`projectTakenOver`）が外れても、各イベントのこの欄で所属を判定する。所属の無い
+/// （未適用の間の）イベントと、この欄を足す前（0107 より前）の行は `None`＝不明で、今の
+/// Project で埋めない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventProject<'a> {
+    pub project_id: &'a str,
+    pub revision: u64,
 }
 
 /// 適用済みの写しの 1 行（[`write_apply`] が書く。設計 §6「P5a で決めたこと」）。
@@ -140,29 +156,54 @@ pub struct AppliedWrite<'a> {
     pub actor_account_uid: &'a str,
     /// 適用の世代（前の世代 + 1。最初の適用は 1）。
     pub generation: u64,
+    /// 最後に書く適用のイベントの種類（[`DEFINITIONS_APPLIED`] か、別の Project への引き継ぎの
+    /// [`PROJECT_TAKEN_OVER`]）。
+    pub event_kind: &'static str,
 }
 
 /// 定義の適用を 1 つのトランザクションで書く（P5a）: 適用済みの写し（`applied_definitions`
 /// の upsert）・変わった condition の最後の状態・定義の変更で終えた回のイベント（`events`）・
-/// 適用のイベント（`definitionsApplied`。`detail` は `applied_detail`）。どれか 1 文でも
+/// 適用のイベント（`definitionsApplied`、引き継ぎなら `projectTakenOver`。`detail` は
+/// `applied_detail`）。どれか 1 文でも
 /// 失敗したら全部を戻す（呼び手は Engine を差し替えない）。書いたイベントを書いた順に返す
-/// （適用のイベントは最後）。
+/// （`ending_events`・`boundary_events`・適用のイベントの順）。
+///
+/// イベントの所属（[`EventProject`]、設計 §6「P5b で決めたこと」）:
+///
+/// - `ending_events`: 回を終える `step` のイベント（`ended` と、その `step` が同時に確定した
+///   他の condition のイベント）。適用の**前**の状態の中で起きたので前の版（`previous`。
+///   未適用なら `None`）。引き継ぎでは旧い Project。
+/// - `boundary_events`: 購読の世代を切り替える未接続のイベント。新しい購読の世代の始まりなので
+///   新しい版（`applied`）。
+/// - 適用のイベント: 新しい版。
+#[allow(clippy::too_many_arguments)]
 pub async fn write_apply(
     pool: &SqlitePool,
     hub_id: &str,
     applied: &AppliedWrite<'_>,
+    previous: Option<EventProject<'_>>,
     states: &[(String, Option<LastState>)],
-    events: &[Event],
+    ending_events: &[Event],
+    boundary_events: &[Event],
     applied_detail: serde_json::Value,
     while_unavailable: &BTreeSet<String>,
 ) -> Result<Vec<StoredEvent>, StoreError> {
-    let mut rows = event_rows(events, while_unavailable)?;
+    let current = EventProject {
+        project_id: applied.project_id,
+        revision: applied.revision,
+    };
+    let mut rows = event_rows(ending_events, previous, while_unavailable)?;
+    rows.extend(event_rows(
+        boundary_events,
+        Some(current),
+        while_unavailable,
+    )?);
     rows.push(StoredEvent {
         seq: 0,
         event_id: crate::ids::uuid_v7(applied.applied_at_ms).map_err(StoreError::Random)?,
         wall_time_ms: applied.applied_at_ms,
         observed_time_ms: None,
-        kind: DEFINITIONS_APPLIED.to_owned(),
+        kind: applied.event_kind.to_owned(),
         alarm_id: None,
         occurrence: None,
         recurrence: None,
@@ -171,11 +212,12 @@ pub async fn write_apply(
         actor: Some(applied.actor.to_owned()),
         actor_account_id: Some(applied.actor_account_id),
         actor_account_uid: Some(applied.actor_account_uid.to_owned()),
+        project_id: Some(current.project_id.to_owned()),
+        project_revision: Some(revision_i64(current.revision)?),
         detail: applied_detail,
     });
     let states_json = states_json(states)?;
-    let revision = i64::try_from(applied.revision)
-        .map_err(|_| StoreError::Sql(sqlx::Error::Protocol("revision が大きすぎます".into())))?;
+    let revision = revision_i64(applied.revision)?;
     let generation = i64::try_from(applied.generation)
         .map_err(|_| StoreError::Sql(sqlx::Error::Protocol("適用の世代が大きすぎます".into())))?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -216,10 +258,19 @@ pub async fn write_apply(
     Ok(rows)
 }
 
+fn revision_i64(revision: u64) -> Result<i64, StoreError> {
+    i64::try_from(revision)
+        .map_err(|_| StoreError::Sql(sqlx::Error::Protocol("revision が大きすぎます".into())))
+}
+
 fn event_rows(
     events: &[Event],
+    project: Option<EventProject<'_>>,
     while_unavailable: &BTreeSet<String>,
 ) -> Result<Vec<StoredEvent>, StoreError> {
+    let revision = project
+        .map(|project| revision_i64(project.revision))
+        .transpose()?;
     let mut rows = Vec::with_capacity(events.len() + 1);
     for event in events {
         let id = crate::ids::uuid_v7(event.at_wall_ms).map_err(StoreError::Random)?;
@@ -227,7 +278,10 @@ fn event_rows(
             .condition
             .as_ref()
             .is_some_and(|condition| while_unavailable.contains(condition));
-        rows.push(StoredEvent::new(id, event, marked)?);
+        let mut row = StoredEvent::new(id, event, marked)?;
+        row.project_id = project.map(|project| project.project_id.to_owned());
+        row.project_revision = revision;
+        rows.push(row);
     }
     Ok(rows)
 }
@@ -282,8 +336,8 @@ async fn write_states_and_events(
         let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
-             actor_account_uid, detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             actor_account_uid, project_id, project_revision, detail) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -299,6 +353,8 @@ async fn write_states_and_events(
         .bind(&row.actor)
         .bind(row.actor_account_id)
         .bind(&row.actor_account_uid)
+        .bind(&row.project_id)
+        .bind(row.project_revision)
         .bind(row.detail.to_string())
         .execute(&mut **tx)
         .await?;
@@ -332,6 +388,12 @@ pub struct StoredEvent {
     /// 人の使い回さないアカウントの識別子（`users.account_uid`）。長期の集約で操作者を同定する
     /// 鍵。`None` は人の無い出来事か、不明（0104 より前の行）。
     pub actor_account_uid: Option<String>,
+    /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
+    /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
+    /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
+    pub project_id: Option<String>,
+    /// このイベントが起きたときに判定していた定義の revision（`project_id` と同じく `None` あり）。
+    pub project_revision: Option<i64>,
     pub detail: serde_json::Value,
 }
 
@@ -400,6 +462,8 @@ impl StoredEvent {
             actor_account_id: actor.as_ref().and_then(|(_, id, _)| *id),
             actor_account_uid: actor.as_ref().and_then(|(_, _, uid)| uid.clone()),
             actor: actor.map(|(name, _, _)| name),
+            project_id: None,
+            project_revision: None,
             detail,
         })
     }
@@ -453,8 +517,12 @@ pub async fn begin_session(pool: &SqlitePool) -> Result<SessionInfo, StoreError>
 /// 定義の適用のイベントの種類（P5a。警報サーバーが書く。`banto_alarm::EventKind` には無い）。
 pub const DEFINITIONS_APPLIED: &str = "definitionsApplied";
 
+/// 別の Project への引き継ぎのイベントの種類（P5b。警報サーバーが書く。`banto_alarm::EventKind`
+/// には無い）。
+pub const PROJECT_TAKEN_OVER: &str = "projectTakenOver";
+
 /// 警報サーバー自身が書くイベントの種類（`banto_alarm::EventKind` に無いもの）。
-pub const HOST_EVENT_KINDS: &[&str] = &[DEFINITIONS_APPLIED];
+pub const HOST_EVENT_KINDS: &[&str] = &[DEFINITIONS_APPLIED, PROJECT_TAKEN_OVER];
 
 /// イベントの種類の名前（`events.kind`。`banto_alarm::EventKind` の serde の名前と
 /// [`HOST_EVENT_KINDS`]）。履歴の口の種類の絞り込みはこの名前だけを受ける（P4c-2）。種類を
@@ -472,6 +540,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "engineUnavailableEnded",
     "ended",
     DEFINITIONS_APPLIED,
+    PROJECT_TAKEN_OVER,
 ];
 
 /// 履歴・追いつきの口が返すイベント 1 件（`events` の 1 行の全部。P4c-2）。
@@ -502,6 +571,12 @@ pub struct HistoryEvent {
     /// 操作者を同定する鍵（応答の今の `history_id` は、復元の前に記録した ACK の操作者の
     /// 発行元ではない）。0104 より前の行・人の操作でないイベントは `None`。
     pub actor_account_uid: Option<String>,
+    /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
+    /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
+    /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
+    pub project_id: Option<String>,
+    /// このイベントが起きたときに判定していた定義の revision（`project_id` と同じく `None` あり）。
+    pub project_revision: Option<i64>,
     pub detail: serde_json::Value,
 }
 
@@ -511,7 +586,7 @@ macro_rules! event_columns {
     () => {
         "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
          occurrence, recurrence, value, quality, actor, actor_account_id, actor_account_uid, \
-         detail"
+         project_id, project_revision, detail"
     };
 }
 
@@ -535,6 +610,8 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
         actor: row.try_get("actor")?,
         actor_account_id: row.try_get("actor_account_id")?,
         actor_account_uid: row.try_get("actor_account_uid")?,
+        project_id: row.try_get("project_id")?,
+        project_revision: row.try_get("project_revision")?,
         detail: serde_json::from_str(&detail)?,
     })
 }
@@ -550,6 +627,8 @@ pub struct HistoryFilter {
     pub kinds: Vec<String>,
     /// 警報の id。
     pub alarm_id: Option<String>,
+    /// イベントが属する Project の id（`events.project_id`。所属なし・不明の行は合わない）。
+    pub project_id: Option<String>,
     /// 通番がこれ未満（続きのカーソル）。
     pub before: Option<i64>,
 }
@@ -597,6 +676,9 @@ pub async fn read_history(
     if let Some(alarm_id) = filter.alarm_id.as_deref() {
         query = query.bind(alarm_id);
     }
+    if let Some(project_id) = filter.project_id.as_deref() {
+        query = query.bind(project_id);
+    }
     if let Some(before) = filter.before {
         query = query.bind(before);
     }
@@ -618,7 +700,7 @@ pub async fn read_history(
 /// 履歴の口の SQL。絞り込みは**渡されたものだけ**を WHERE に書く（`?n IS NULL OR …` の
 /// 形にすると、SQLite は続きのカーソル `seq < ?` を integer primary key の範囲検索に使えず、
 /// 表を全部なめる。Codex のレビュー、2026-12-09）。プレースホルダの順は
-/// from・to・kinds・alarm・before・limit（渡されたものだけ）。
+/// from・to・kinds・alarm・project・before・limit（渡されたものだけ）。
 fn history_sql(filter: &HistoryFilter) -> String {
     let mut clauses: Vec<&str> = Vec::new();
     if filter.from_ms.is_some() {
@@ -632,6 +714,9 @@ fn history_sql(filter: &HistoryFilter) -> String {
     }
     if filter.alarm_id.is_some() {
         clauses.push("alarm_id = ?");
+    }
+    if filter.project_id.is_some() {
+        clauses.push("project_id = ?");
     }
     if filter.before.is_some() {
         clauses.push("seq < ?");

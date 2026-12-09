@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | `GET /api/v1/definitions/{hubId}` | `alarm.read`（API キーかログインのセッション） | 今の適用済みの版と定義の列。`ETag` は適用の世代から作る（下の「版の前提」） |
 //! | `PUT /api/v1/definitions/{hubId}` | `alarm.define` を持つ**ログインのセッション**だけ（API キーは 403） | 定義の適用 |
+//! | `POST /api/v1/definitions/{hubId}/takeover` | `PUT` と同じ | 別の Project への引き継ぎ（P5b。下の「別の Project への引き継ぎ」） |
 //!
 //! `{hubId}` は設定の `hub_id` と同じときだけ受け、違えば（`hub_id` が無いときも）404
 //! （`unknown_hub`。この警報サーバーにその設備の定義の置き場が無い）。
@@ -40,11 +41,26 @@
 //! - 400: 形の誤り（`bad_request`）・hash の不一致（`hash_mismatch`）・検査の誤り
 //!   （`invalid_definitions`。`problems` にどの警報〔`index`・`id`〕の何〔`field`・`code`〕が
 //!   悪いかの列。1 つでもあれば何も当てない）。
-//! - 409: 別の Project が適用済み（`other_project`。引き継ぎは P5b の別の口）、同じ revision で
+//! - 409: 別の Project が適用済み（`other_project`。差し替えは下の引き継ぎの口）、同じ revision で
 //!   別の定義（`revision_reused`）。
 //! - 412・428: 上の「版の前提」。
 //! - 503: 保存できない（`store_error`。何も変わらない）・判定の task が止まっている
 //!   （`engine_stopped`）。
+//!
+//! ## 別の Project への引き継ぎ（P5b、設計 §6「P5b で決めたこと」）
+//!
+//! `POST /api/v1/definitions/{hubId}/takeover` の本文は `PUT` の本文に、引き継ぐ元の
+//! `from_project_id`（今の適用の Project の id）を足したもの。`If-Match: <今の ETag>` だけを
+//! 受ける（無ければ 428、合わなければ 412、`If-None-Match: *` は 400）。本文の形・hash の照合・
+//! 定義の検査は `PUT` と同じ関数（`command`）。判定の task の中で、未適用なら 409
+//! `not_applied`（最初は `PUT`）、`from_project_id` が今と違えば 409 `from_project_mismatch`
+//! （`current_project_id`）、新しい `project_id` が今と同じなら 400 `same_project`（引き継ぎでは
+//! ない）、その後に版の前提（412）を確かめる。同じ版の `unchanged` は無い（Project が変わる
+//! ので必ず書く）。効果は [`crate::runtime`] の「別の Project への引き継ぎ」: 今の condition を
+//! 全部 `projectReplaced` で終え（`ended` は発報中か未確認の回だけ）、新しい定義で全部を
+//! 初期値待ちから始め、タグの集まりが同じでも購読の世代を進める。イベントは
+//! `projectTakenOver`（`actor*`、`detail.previous` に前の Project の版）。結果の本文は `PUT` と
+//! 同じ形（`removed` は前の Project の全警報、`added` は新しい Project の全警報）。
 //!
 //! ## API キーを断る理由
 //!
@@ -58,7 +74,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -67,12 +83,16 @@ use sqlx::SqlitePool;
 use crate::auth::{self, AlarmPermission, Auth, DefineOperator};
 use crate::definitions::{self, AppliedVersion, MAX_DEFINITIONS, MAX_ID_CHARS, MAX_SAFE_INTEGER};
 use crate::runtime::{
-    Applier, ApplyCommand, ApplyError, ApplyOutcome, InputSender, Precondition, ProcessError,
+    Applier, ApplyCommand, ApplyError, ApplyMode, ApplyOutcome, InputSender, Precondition,
+    ProcessError,
 };
 use crate::store;
 
 /// 定義の口のパス。
 pub const DEFINITIONS_PATH: &str = "/api/v1/definitions/{hub_id}";
+
+/// 別の Project への引き継ぎの口のパス（P5b）。
+pub const TAKEOVER_PATH: &str = "/api/v1/definitions/{hub_id}/takeover";
 
 /// 定義の口の状態。
 #[derive(Clone)]
@@ -94,7 +114,7 @@ pub struct ApplyBody {
     pub definitions: Vec<Value>,
 }
 
-/// 定義の口のルーター（`GET` は `alarm.read`、`PUT` は `alarm.define`）。
+/// 定義の口のルーター（`GET` は `alarm.read`、`PUT` と引き継ぎの `POST` は `alarm.define`）。
 pub fn router(state: DefinitionsState, auth: &Auth) -> Router {
     let read = auth::protect(
         Router::new()
@@ -106,6 +126,7 @@ pub fn router(state: DefinitionsState, auth: &Auth) -> Router {
     let define = auth::protect(
         Router::new()
             .route(DEFINITIONS_PATH, put(put_definitions))
+            .route(TAKEOVER_PATH, post(post_takeover))
             .with_state(state),
         AlarmPermission::Define,
         auth,
@@ -246,51 +267,118 @@ async fn put_definitions(
         Ok(Json(body)) => body,
         Err(rejection) => return bad_request(rejection.body_text()),
     };
-    if body.project_id.is_empty() || body.project_id.chars().count() > MAX_ID_CHARS {
+    let command = match command(body, precondition, operator, ApplyMode::Apply) {
+        Ok(command) => command,
+        Err(response) => return response,
+    };
+    run(&state, command).await
+}
+
+/// `POST …/takeover` の本文（モジュール doc「別の Project への引き継ぎ」）: `PUT` の本文と、
+/// 引き継ぐ元の `from_project_id`。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverBody {
+    pub from_project_id: String,
+    pub project_id: String,
+    pub revision: u64,
+    pub hash: String,
+    pub definitions: Vec<Value>,
+}
+
+async fn post_takeover(
+    State(state): State<DefinitionsState>,
+    Path(hub_id): Path<String>,
+    operator: DefineOperator,
+    headers: HeaderMap,
+    body: Result<Json<TakeoverBody>, JsonRejection>,
+) -> Response {
+    if state.hub_id.as_deref() != Some(hub_id.as_str()) {
+        return unknown_hub(&hub_id);
+    }
+    let precondition = match precondition(&headers) {
+        Ok(Precondition::NoneApplied) => {
+            return bad_request(
+                "引き継ぎは If-Match（今の ETag）だけを受けます（最初の適用は PUT で）",
+            )
+        }
+        Ok(precondition) => precondition,
+        Err(response) => return response,
+    };
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return bad_request(rejection.body_text()),
+    };
+    if body.from_project_id.is_empty() || body.from_project_id.chars().count() > MAX_ID_CHARS {
         return bad_request(format!(
-            "project_id は 1〜{MAX_ID_CHARS} 文字にしてください"
+            "from_project_id は 1〜{MAX_ID_CHARS} 文字にしてください"
         ));
     }
+    let mode = ApplyMode::Takeover {
+        from_project_id: body.from_project_id,
+    };
+    let body = ApplyBody {
+        project_id: body.project_id,
+        revision: body.revision,
+        hash: body.hash,
+        definitions: body.definitions,
+    };
+    let command = match command(body, precondition, operator, mode) {
+        Ok(command) => command,
+        Err(response) => return response,
+    };
+    run(&state, command).await
+}
+
+/// 本文の形・hash の照合・定義の検査（`PUT` と引き継ぎで共通）。
+#[allow(clippy::result_large_err)] // 応答をそのまま返す（ほかの口と同じ形）
+fn command(
+    body: ApplyBody,
+    precondition: Precondition,
+    operator: DefineOperator,
+    mode: ApplyMode,
+) -> Result<ApplyCommand, Response> {
+    if body.project_id.is_empty() || body.project_id.chars().count() > MAX_ID_CHARS {
+        return Err(bad_request(format!(
+            "project_id は 1〜{MAX_ID_CHARS} 文字にしてください"
+        )));
+    }
     if body.revision > MAX_SAFE_INTEGER {
-        return bad_request(format!("revision は 0〜{MAX_SAFE_INTEGER} にしてください"));
+        return Err(bad_request(format!(
+            "revision は 0〜{MAX_SAFE_INTEGER} にしてください"
+        )));
     }
     if !definitions::is_hash(&body.hash) {
-        return bad_request("hash は小文字の 16 進 64 桁（SHA-256）にしてください");
+        return Err(bad_request(
+            "hash は小文字の 16 進 64 桁（SHA-256）にしてください",
+        ));
     }
     if body.definitions.len() > MAX_DEFINITIONS {
-        return bad_request(format!("definitions は {MAX_DEFINITIONS} 件までです"));
+        return Err(bad_request(format!(
+            "definitions は {MAX_DEFINITIONS} 件までです"
+        )));
     }
-    let canonical = match definitions::canonical_json(&Value::Array(body.definitions.clone())) {
-        Ok(canonical) => canonical,
-        Err(err) => return bad_request(err.to_string()),
-    };
-    let computed = match definitions::definitions_hash(&body.definitions) {
-        Ok(hash) => hash,
-        Err(err) => return bad_request(err.to_string()),
-    };
+    let canonical = definitions::canonical_json(&Value::Array(body.definitions.clone()))
+        .map_err(|err| bad_request(err.to_string()))?;
+    let computed = definitions::definitions_hash(&body.definitions)
+        .map_err(|err| bad_request(err.to_string()))?;
     if computed != body.hash {
-        return error(
+        return Err(error(
             StatusCode::BAD_REQUEST,
             "hash_mismatch",
             "hash が定義の列から計算し直した値と違います",
             json!({ "computed": computed }),
-        );
+        ));
     }
-    let parsed = match definitions::parse_definitions(&body.definitions) {
-        Ok(parsed) => parsed,
-        Err(problems) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_definitions",
-                "定義に誤りがあります（どれも適用していません）",
-                json!({ "problems": problems }),
-            )
-        }
-    };
-    let Some(input) = &state.input else {
-        return engine_stopped();
-    };
-    let command = ApplyCommand {
+    let parsed = definitions::parse_definitions(&body.definitions).map_err(|problems| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_definitions",
+            "定義に誤りがあります（どれも適用していません）",
+            json!({ "problems": problems }),
+        )
+    })?;
+    Ok(ApplyCommand {
         project_id: body.project_id,
         revision: body.revision,
         hash: body.hash,
@@ -302,6 +390,14 @@ async fn put_definitions(
             account_id: operator.account_id,
             account_uid: operator.account_uid,
         },
+        mode,
+    })
+}
+
+/// 判定の task に当てて応答を作る（`PUT` と引き継ぎで共通）。
+async fn run(state: &DefinitionsState, command: ApplyCommand) -> Response {
+    let Some(input) = &state.input else {
+        return engine_stopped();
     };
     match input.apply_definitions(command).await {
         Ok(outcome) => match store::history_id(&state.pool).await {
@@ -326,6 +422,24 @@ async fn put_definitions(
             StatusCode::CONFLICT,
             "revision_reused",
             "同じ revision で別の定義が適用されています",
+            Value::Null,
+        ),
+        Err(ApplyError::NotApplied) => error(
+            StatusCode::CONFLICT,
+            "not_applied",
+            "定義はまだ適用されていないので引き継ぐものがありません（最初の適用は PUT で）",
+            Value::Null,
+        ),
+        Err(ApplyError::FromProjectMismatch { current_project_id }) => error(
+            StatusCode::CONFLICT,
+            "from_project_mismatch",
+            "引き継ぐ元の Project が今の適用と違います",
+            json!({ "current_project_id": current_project_id }),
+        ),
+        Err(ApplyError::SameProject) => error(
+            StatusCode::BAD_REQUEST,
+            "same_project",
+            "引き継ぐ先の Project が今と同じです（同じ Project の版を進めるのは PUT で）",
             Value::Null,
         ),
         Err(ApplyError::PreconditionFailed { current_etag }) => error(

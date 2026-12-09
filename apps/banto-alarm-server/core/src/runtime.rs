@@ -120,6 +120,27 @@
 //! 6. 適用ごとに適用の世代（[`AppliedVersion::generation`]）を 1 進める（`unchanged` では
 //!    進めない）。`ETag` はこの世代から作る（[`crate::apply`] の「版の前提」）。
 //!
+//! ## 別の Project への引き継ぎ（P5b、設計 §6「P5b で決めたこと」）
+//!
+//! 同じ [`AlarmRuntime::apply_definitions`] を [`ApplyMode::Takeover`] で通す。違うのは次だけ:
+//!
+//! - 版の確かめ: 未適用なら断る（`not_applied`）、引き継ぐ元が今の Project でなければ断る
+//!   （`from_project_mismatch`）、新しい Project が今と同じなら断る（`same_project`）。その後に
+//!   版の前提。`unchanged`・`revision_reused` は無い（Project が変わるので revision は比べない）。
+//! - 別の Project の警報は同じ id でも別物とみなし、今の condition を全部
+//!   `EndReason::ProjectReplaced` で終える（`ended` は上と同じ `judge_ended` の規則）。終えた
+//!   condition は写しから外れるので、新しい定義の condition は同じ id でも全部初期値待ちから。
+//! - 参照するタグの集まりが同じでも購読の世代を進める（未接続を当て、前の世代の値・持っていた
+//!   入力を捨てる）。前の現場の値を新しい定義に渡さないため。
+//! - 写し・最後の状態・`ended`・引き継ぎのイベント（`projectTakenOver`）を 1 つのトランザクション
+//!   で書く。履歴の id は変えない（同じ警報サーバーの履歴の続き）。確定の後の後始末は上の 4〜6 と
+//!   下の共通の関数をそのまま通す。
+//! - イベントの所属（`events.project_id`・`project_revision`、[`store::EventProject`]）: 回を
+//!   終える `step` のイベント（`ended` と同時に確定した他の condition のイベント）は前の版
+//!   （旧い Project）、購読を切り替える未接続と引き継ぎのイベントは新しい版。ふつうの入力・ACK・
+//!   Hub の接続のイベントは書く時点の適用中の版（未適用なら所属なし）。ふつうの適用も同じ規則
+//!   （`ended` は前の revision）。
+//!
 //! ## 確定の後の後始末（P5a、PR #1490 のレビュー）
 //!
 //! `Engine::step` はどの入力でも、先に Engine 全体の満了した待ちを確定する。適用の
@@ -356,6 +377,16 @@ pub struct Applier {
     pub account_uid: String,
 }
 
+/// 適用の種類（P5a のふつうの適用か、P5b の別の Project への引き継ぎか）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyMode {
+    /// `PUT /api/v1/definitions/{hubId}`: 同じ Project の版を進める（最初の適用も）。
+    Apply,
+    /// `POST /api/v1/definitions/{hubId}/takeover`: 今の適用の Project（`from_project_id`）から
+    /// 別の Project へ引き継ぐ（モジュール doc「別の Project への引き継ぎ」）。
+    Takeover { from_project_id: String },
+}
+
 /// 定義の適用の 1 回（検査と hash の照合は済んだもの）。
 #[derive(Debug, Clone)]
 pub struct ApplyCommand {
@@ -367,6 +398,7 @@ pub struct ApplyCommand {
     pub definitions: Vec<Definition>,
     pub precondition: Precondition,
     pub applier: Applier,
+    pub mode: ApplyMode,
 }
 
 /// 適用の結果。
@@ -411,6 +443,15 @@ pub enum ApplyError {
     PreconditionFailed { current_etag: Option<String> },
     #[error("同じ revision で別の定義が適用されています")]
     RevisionReused,
+    /// 引き継ぎ: まだ何も適用していない（最初は `PUT`）。
+    #[error("定義はまだ適用されていません")]
+    NotApplied,
+    /// 引き継ぎ: `from_project_id` が今の適用の Project と違う。
+    #[error("引き継ぐ元の Project が今の適用（{current_project_id}）と違います")]
+    FromProjectMismatch { current_project_id: String },
+    /// 引き継ぎ: 新しい Project が今と同じ（引き継ぎではない。`PUT` を使う）。
+    #[error("引き継ぐ先の Project が今と同じです")]
+    SameProject,
     #[error(transparent)]
     Process(#[from] ProcessError),
     #[error("定義を Engine に与えられません: {0}")]
@@ -423,7 +464,7 @@ pub enum ApplyError {
 /// `ended` を書いたかを返す。`step` は他の condition の満了した待ちも確定するので、発報中を
 /// 追うのも `ended` を決めるのも `id` 自身のイベントだけ（他は保存するだけ）。回は終える時点で
 /// 発報中か未確認のときだけ書く（復帰して確認も済んだ警報は最後の回の識別子が残っていても
-/// 終わった回なので書かない）。`active` は満了を確定する前の発報中。
+/// 終わった回なので書かない）。`active` は終える時点（満了の確定の後）の発報中。
 fn judge_ended(id: &str, mut active: bool, events: Vec<Event>) -> (Vec<Event>, bool) {
     let mut kept = Vec::with_capacity(events.len());
     let mut wrote = false;
@@ -939,11 +980,14 @@ impl AlarmRuntime {
                 states.push((id.clone(), next));
             }
         }
+        // ふつうの遷移・ACK・自動の ACK・Hub の接続のイベントは、書く時点で適用されている
+        // Project に属する（未適用なら所属なし。設計 §6「P5b で決めたこと」）。
         let stored = store::write_transition(
             &self.pool,
             &self.hub_id,
             &states,
             &transition.events,
+            self.event_project(),
             &self.while_unavailable,
             now.wall_ms,
         )
@@ -1050,6 +1094,14 @@ impl AlarmRuntime {
         let _ = self.updates.send(Update::Change(Arc::new(change)));
     }
 
+    /// 今書くイベントが属する Project（適用中の版。未適用なら `None`）。
+    fn event_project(&self) -> Option<store::EventProject<'_>> {
+        self.applied.as_ref().map(|applied| store::EventProject {
+            project_id: &applied.project_id,
+            revision: applied.revision,
+        })
+    }
+
     fn applied_view(&self) -> Option<AppliedDefinitions> {
         self.applied
             .as_ref()
@@ -1062,11 +1114,23 @@ impl AlarmRuntime {
         now: Now,
         command: ApplyCommand,
     ) -> Result<ApplyOutcome, ApplyError> {
-        if let Some(current) = &self.applied {
-            if current.project_id != command.project_id {
+        match (&command.mode, &self.applied) {
+            (ApplyMode::Apply, Some(current)) if current.project_id != command.project_id => {
                 return Err(ApplyError::OtherProject {
                     current_project_id: current.project_id.clone(),
                 });
+            }
+            (ApplyMode::Apply, _) => {}
+            (ApplyMode::Takeover { .. }, None) => return Err(ApplyError::NotApplied),
+            (ApplyMode::Takeover { from_project_id }, Some(current)) => {
+                if current.project_id != *from_project_id {
+                    return Err(ApplyError::FromProjectMismatch {
+                        current_project_id: current.project_id.clone(),
+                    });
+                }
+                if current.project_id == command.project_id {
+                    return Err(ApplyError::SameProject);
+                }
             }
         }
         let history_id = store::history_id(&self.pool)
@@ -1083,7 +1147,7 @@ impl AlarmRuntime {
         if !holds {
             return Err(ApplyError::PreconditionFailed { current_etag });
         }
-        if let Some(current) = &self.applied {
+        if let (ApplyMode::Apply, Some(current)) = (&command.mode, &self.applied) {
             if current.revision == command.revision {
                 if current.hash == command.hash {
                     return Ok(ApplyOutcome::unchanged(current.clone()));
@@ -1140,7 +1204,14 @@ impl AlarmRuntime {
         let mut changed = Vec::new();
         let mut removed = Vec::new();
         let mut display_changed = Vec::new();
+        let takeover = matches!(command.mode, ApplyMode::Takeover { .. });
         for (id, condition) in self.engine.conditions() {
+            if takeover {
+                // 別の Project の警報は同じ id でも別物。今の condition を全部終える。
+                removed.push(id.clone());
+                ending.push((id.clone(), EndReason::ProjectReplaced));
+                continue;
+            }
             match by_id.get(id.as_str()) {
                 None => {
                     removed.push(id.clone());
@@ -1165,21 +1236,27 @@ impl AlarmRuntime {
         }
         let added: Vec<String> = specs
             .keys()
-            .filter(|id| self.engine.condition(id).is_none())
+            .filter(|id| takeover || self.engine.condition(id).is_none())
             .cloned()
             .collect();
 
-        let resubscribes = specs
-            .values()
-            .map(|spec| spec.source.tag().to_owned())
-            .collect::<BTreeSet<_>>()
-            != self.referenced_tags();
+        // 引き継ぎは参照するタグの集まりが同じでも購読の世代を進める（別の現場の定義なので、
+        // 前の購読の値を新しい定義に渡さない）。
+        let resubscribes = takeover
+            || specs
+                .values()
+                .map(|spec| spec.source.tag().to_owned())
+                .collect::<BTreeSet<_>>()
+                != self.referenced_tags();
 
         // Engine の写しの上で終えて置き換える。1 つの適用は Engine の変更 1 つ（連番は
         // `replace_definitions` の 1 つだけ進める）。
         let mut next = self.engine.clone();
         let base_seq = next.seq();
+        // 回を終える `step` のイベント（前の版に属する）と、購読の世代を切り替える未接続の
+        // イベント（新しい版に属する）は分けて持つ（[`store::write_apply`] の「イベントの所属」）。
         let mut events = Vec::new();
+        let mut boundary_events = Vec::new();
         let mut ended = Vec::new();
         let mut random_error = None;
         {
@@ -1189,13 +1266,23 @@ impl AlarmRuntime {
                     String::new()
                 })
             };
+            // 満了した待ちは適用の前の定義・値で先に確定する（前の版のイベント）。後の
+            // `EndCondition`・`Disconnected` の `step` は満了を確定しないので、新しい版に
+            // なるのは購読の切り替えの境目だけになる。
+            if !ending.is_empty() || resubscribes {
+                let mut transition = next
+                    .step(now, &Input::TimerExpired, &mut ids)
+                    .map_err(ProcessError::from)?;
+                transition.seq = base_seq;
+                events.append(&mut transition.events);
+                next.commit(transition);
+            }
             for (id, reason) in &ending {
                 let input = Input::EndCondition {
                     condition: id.clone(),
                     reason: *reason,
                 };
-                // 終える時点（満了済みの待ちを確定した後）に発報中だったか。確定で積まれる
-                // イベントを順に当てて、今の状態から求める。
+                // 終える時点（満了済みの待ちは先に確定済み）に発報中だったか。
                 let active = next.condition(id).map(|c| c.state.active).unwrap_or(false);
                 let mut transition = next
                     .step(now, &input, &mut ids)
@@ -1218,13 +1305,15 @@ impl AlarmRuntime {
                     .step(now, &input, &mut ids)
                     .map_err(ProcessError::from)?;
                 transition.seq = base_seq;
-                events.append(&mut transition.events);
+                boundary_events.append(&mut transition.events);
                 next.commit(transition);
             }
         }
         if let Some(err) = random_error {
             return Err(ProcessError::from(StoreError::Random(err)).into());
         }
+        // 終えた condition は写しから外れている（`EndCondition` の確定）ので、引き継ぎでは同じ
+        // id でも初期値待ちから始まる。
         next.replace_definitions(&specs)?;
 
         // 最後の状態: 終えた condition・定義に無い古い行は消し、足した・始め直した condition は
@@ -1251,8 +1340,13 @@ impl AlarmRuntime {
                 .as_ref()
                 .map_or(1, |current| current.generation + 1),
         };
+        let event_kind = if takeover {
+            store::PROJECT_TAKEN_OVER
+        } else {
+            store::DEFINITIONS_APPLIED
+        };
         let detail = serde_json::json!({
-            "kind": store::DEFINITIONS_APPLIED,
+            "kind": event_kind,
             "projectId": version.project_id,
             "revision": version.revision,
             "hash": version.hash,
@@ -1280,9 +1374,12 @@ impl AlarmRuntime {
                 actor_account_id: command.applier.account_id,
                 actor_account_uid: &command.applier.account_uid,
                 generation: version.generation,
+                event_kind,
             },
+            self.event_project(),
             &states,
             &events,
+            &boundary_events,
             detail,
             &self.while_unavailable,
         )
