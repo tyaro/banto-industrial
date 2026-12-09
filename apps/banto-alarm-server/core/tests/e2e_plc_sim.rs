@@ -93,7 +93,21 @@ const SIM: &str = r#"{
 
 // ---- HTTP（tests/ack.rs と同じ手書きの HTTP/1.1） ----
 
+/// 1 回の HTTP の呼び出し。応答が止まる回帰でも [`WAIT`] で試験を失敗させる
+/// （ソケットを EOF まで読む待ちにも上限を当てる）。
 async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, Value) {
+    tokio::time::timeout(WAIT, request_inner(addr, method, path, headers, body))
+        .await
+        .unwrap_or_else(|_| panic!("{method} {path} の応答が {WAIT:?} 来ない"))
+}
+
+async fn request_inner(
     addr: SocketAddr,
     method: &str,
     path: &str,
@@ -258,7 +272,10 @@ impl Taker {
         request
             .headers_mut()
             .insert("Authorization", format!("Bearer {key}").parse().unwrap());
-        let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let (mut client, _) = tokio::time::timeout(WAIT, tokio_tungstenite::connect_async(request))
+            .await
+            .unwrap_or_else(|_| panic!("WebSocket の接続が {WAIT:?} 終わらない"))
+            .unwrap();
         let snapshot = next_json(&mut client, WAIT).await.expect("snapshot");
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
         Self {
@@ -459,7 +476,10 @@ impl Plant {
     async fn wait_snapshot(&self, what: &str, check: impl Fn(&Value) -> bool) -> Value {
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
-            let snapshot = self.snapshot().await;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let snapshot = tokio::time::timeout(left, self.snapshot())
+                .await
+                .unwrap_or_else(|_| panic!("{what} を待つ間に snapshot の応答が止まった"));
             if check(&snapshot) {
                 return snapshot;
             }
@@ -467,6 +487,39 @@ impl Plant {
                 tokio::time::Instant::now() < deadline,
                 "{what} にならない: {snapshot}, hub {:?}",
                 self.server.as_ref().unwrap().hub_status()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Hub の収集が最後に試みた時刻（UTC ms）。断の間も失敗した試行のたびに進む
+    /// （`CurrentSample::ptime_ms` は Bad でも最新の試行の時刻）。タグ 1 つだけの Hub。
+    fn hub_last_attempt_ms(&self) -> Option<i64> {
+        let values = self.hub().manager.current_values()?;
+        values.snapshot().values().map(|s| s.ptime_ms).max()
+    }
+
+    /// Hub の収集の試行が、今から数えて `n` 回進むまで待つ（上限 [`WAIT`]）。その間、
+    /// 毎回 snapshot で `during` が成り立ち続けること・履歴に出来事が無いことを確かめる。
+    async fn wait_hub_attempts(&self, n: usize, during: impl Fn(&Value) -> bool) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let mut last = self.hub_last_attempt_ms().expect("Hub の収集の現在値");
+        let mut seen = 0;
+        while seen < n {
+            let snapshot = self.snapshot().await;
+            assert!(during(&snapshot), "断の間に状態が変わった: {snapshot}");
+            assert!(
+                history_kinds(self.addr(), &self.key).await.is_empty(),
+                "断の間に出来事が起きた: {snapshot}"
+            );
+            let now = self.hub_last_attempt_ms().expect("Hub の収集の現在値");
+            if now > last {
+                seen += 1;
+                last = now;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Hub の収集の試行が {n} 回進まない（{seen} 回）: {snapshot}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -677,9 +730,24 @@ async fn a_plc_that_stops_answering_makes_the_alarm_unavailable_and_it_resumes_a
 
     // 答えない間にビットが立つ（Hub は読めない）。評価不能のまま、発報しない。
     plant.plc_at(T_HANG_ON);
+    // 断のまま Hub の収集の試行が 2 回進むのを観測し、その間も評価不能・未発報・履歴に
+    // 出来事なしであることを確かめてから戻す（試行が無いまま戻して区別できなくなるのを防ぐ）。
+    plant
+        .wait_hub_attempts(2, |s| {
+            condition(s, ALARM)["display"] == "normal"
+                && !condition(s, ALARM)["unavailable"].is_null()
+        })
+        .await;
     let during = plant.snapshot().await;
     assert_eq!(condition(&during, ALARM)["display"], "normal", "{during}");
     assert!(!condition(&during, ALARM)["unavailable"].is_null());
+    assert!(
+        kinds(&taker.events)
+            .iter()
+            .all(|k| *k == "unavailableStarted"),
+        "断の間の配信に発報などが乗った: {:?}",
+        taker.events
+    );
 
     // 答えるようになる（ビットは立ったまま）→ 最初の good の値で判定し直して発報。
     plant.plc_at(T_ON);
