@@ -472,6 +472,36 @@ async fn attach_session_actor(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// 要求の `Authorization: Bearer …` の値（API キーかセッションのトークン）。
+pub fn request_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    bearer_token(headers).map(str::to_owned)
+}
+
+/// 開いたままの口（WebSocket の配信、P4b）の確かめ直し: `token` が今も有効で `permission`
+/// を持つか。API キーは失効・期限切れ・スコープ、セッションはログアウト・期限切れ・権限の
+/// 取り外しで `false`。DB を読めないときも `false`（開く側に倒さない）。監査は残さない
+/// （開いた時点の要求で残っている）。
+pub async fn still_allowed(auth: &Auth, token: &str, permission: AlarmPermission) -> bool {
+    match classify_bearer(token) {
+        BearerKind::OwnKey => {
+            match banto_api_keys::api_key_verdict(
+                auth.api_keys.check(token, api_keys::now_ms()).await,
+            ) {
+                Ok(ctx) => {
+                    permission == AlarmPermission::Read
+                        && KeyScopes::from_strings(&ctx.scopes).can_read()
+                }
+                Err(_) => false,
+            }
+        }
+        BearerKind::ForeignKey => false,
+        BearerKind::Other => matches!(
+            auth.state.authenticate_with_permissions(token).await,
+            Ok(Some((_, permissions))) if permissions.has(&permission.parsed())
+        ),
+    }
+}
+
 /// [`require_alarm_permission`] の state。
 #[derive(Clone)]
 pub struct AlarmGuard {

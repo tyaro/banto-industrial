@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use banto_alarm::{EngineUnavailable, Input};
 
+use crate::alarms::{self, AlarmsState, Snapshot};
 use crate::api::{self, AppState, EngineStatus, HubLinkStatus, Status};
 use crate::auth::Auth;
 use crate::config::{Config, ConfigError};
@@ -72,6 +73,8 @@ pub struct RunningServer {
     engine: Option<EngineTask>,
     engine_status: watch::Receiver<EngineStatus>,
     hub_status: watch::Receiver<Option<HubLinkStatus>>,
+    /// 開いている配信（WebSocket）に止まることを知らせる（P4b）。
+    stream_shutdown: watch::Sender<bool>,
     bridge: Option<RunningBridge>,
     pool: SqlitePool,
     // 最後に放す（DB を閉じた後。`shutdown` は明示的に落とし、落としただけのときもフィールドの
@@ -136,6 +139,8 @@ impl RunningServer {
     /// [`WRITES_EXTRA_WAIT`] だけ待ち足し、それでも残れば `Err` を返す（DB は閉じに行く。
     /// sqlx の `close` は使用中の接続が返るのを待つ）。
     pub async fn shutdown(mut self) -> std::io::Result<()> {
+        // 開いている配信を先に閉じる（upgrade した接続は HTTP の終わりを待たないため）。
+        self.stream_shutdown.send_replace(true);
         let served = match self.http.take() {
             Some(http) => wait_writes(http.stop().await).await,
             None => Ok(()),
@@ -198,7 +203,12 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         source,
     })?;
     // 仮の定義（P5 で消す。`definitions` のモジュール doc）。
-    let specs = definitions::load(&config.data_dir)?.filter(|specs| !specs.is_empty());
+    let (specs, display) = match definitions::load_definitions(&config.data_dir)? {
+        Some(definitions) if !definitions.specs.is_empty() => {
+            (Some(definitions.specs), definitions.display)
+        }
+        _ => (None, Default::default()),
+    };
     if specs.is_some() && config.hub_id.is_none() {
         return Err(StartError::DefinitionsWithoutHubId);
     }
@@ -250,7 +260,10 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
                 Err(err) => Err(err),
             };
             match started {
-                Ok(runtime) => Some(runtime),
+                Ok(mut runtime) => {
+                    runtime.set_display(display);
+                    Some(runtime)
+                }
                 Err(err) => {
                     pool.close().await;
                     return Err(err.into());
@@ -299,6 +312,19 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         hub: None,
     };
     let (hub_status_tx, hub_status) = watch::channel::<Option<HubLinkStatus>>(None);
+    // snapshot と配信（P4b）。定義が無ければ空の snapshot のまま、配信は来ない。
+    let (view, updates) = match &runtime {
+        Some(runtime) => (runtime.subscribe_view(), runtime.updates()),
+        None => (
+            watch::channel(Arc::new(Snapshot::not_applied(
+                &status.session,
+                config.hub_id.clone(),
+            )))
+            .1,
+            tokio::sync::broadcast::channel(1).0,
+        ),
+    };
+    let (stream_shutdown, stream_shutdown_rx) = watch::channel(false);
     let app = api::router(
         Arc::new(AppState {
             status: status.clone(),
@@ -306,7 +332,16 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
             hub: hub_status.clone(),
         }),
         &auth,
-    );
+    )
+    .merge(alarms::router(
+        AlarmsState {
+            view,
+            updates,
+            auth: auth.clone(),
+            shutdown: stream_shutdown_rx,
+        },
+        &auth,
+    ));
     // 相手のアドレス（`ConnectInfo<SocketAddr>`）は banto の `serve` が渡す。ログインの
     // 締め出し（banto の `RateLimitPolicy`）の鍵に使う。
     let http = bound.serve(app);
@@ -356,6 +391,7 @@ async fn start_inner(config: Config, link: Option<HubLink>) -> Result<RunningSer
         engine,
         engine_status,
         hub_status,
+        stream_shutdown,
         bridge,
         pool,
         lock: Some(guard),

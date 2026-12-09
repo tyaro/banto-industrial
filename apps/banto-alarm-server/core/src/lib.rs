@@ -51,6 +51,14 @@
 //! - `GET /api/v1/status` は版と `engine.state` だけを認証なしで返し、詳細は
 //!   `GET /api/v1/status/detail`（`alarm.read`）。
 //!
+//! ## P4b で足したもの（snapshot と変化の配信）
+//!
+//! - **snapshot と配信**（[`alarms`]）: `GET /api/v1/alarms/snapshot` と WebSocket の
+//!   `GET /api/v1/alarms/stream`（どちらも `alarm.read`）。保存を確定した状態だけを出し、
+//!   変化には session の世代・session id・Engine の変更の連番を付ける（設計 §6「P4b で
+//!   決めたこと」）。
+//! - 仮の定義に表示の情報（`message`・`priority`）を任意で書ける（[`definitions`]）。
+//!
 //! ## 待ち受けはループバックだけ（TLS が入るまで）
 //!
 //! 認証は入ったが、パスワードとトークンを平文で LAN に流さないよう、待ち受けは今も
@@ -68,10 +76,11 @@
 //!
 //! ## 後の段で足すもの
 //!
-//! snapshot・配信（P4b）、ACK・履歴・古い順の追いつき（P4c）、定義の適用の API（P5）、Windows
+//! ACK・履歴・古い順の追いつき（P4c）、定義の適用の API（P5）、Windows
 //! サービスの登録と設定ファイルの保護された置き場（P7。今は Hub の sink のような ACL の
 //! 確かめはしない）。
 
+pub mod alarms;
 pub mod api;
 pub mod api_keys;
 pub mod auth;
