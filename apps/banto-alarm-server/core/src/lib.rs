@@ -109,11 +109,18 @@
 //! `BoundServer::serve` で、書き込みは切断から切り離して最後まで走らせ、終わるのを待つ）→ DB を閉じ →
 //! 最後に排他を放す（DB を閉じる前に別のプロセスが同じフォルダを開かないように）。
 //!
+//! ## P7a で足したもの（保護された既定の置き場）
+//!
+//! - **置き場**（[`place`]）: 既定は `<ProgramData>\BantoAlarmServer\`（設定ファイルとデータ）。
+//!   SYSTEM と Administrators だけが開ける置き場でなければ起動しない（Hub のサイドカーの #630 と
+//!   同じ規則）。`--data-dir`・`--config` で指した場所にも同じ確かめをかけ、外すのはコンソールの
+//!   `--allow-unprotected-place`（開発・試験）だけ。置き場を作る・直すのは管理者の
+//!   `install`・`prepare-place`。Windows サービスの登録は実行ファイル（host）の `install`。
+//!
 //! ## 後の段で足すもの
 //!
-//! 履歴の保持（古いイベントを消す処理。期限・件数は U11）、別の Project への引き継ぎ（P5b）、Windows
-//! サービスの登録と設定ファイルの保護された置き場（P7。今は Hub の sink のような ACL の
-//! 確かめはしない）。
+//! 履歴の保持（古いイベントを消す処理。期限・件数は U11）、TLS と LAN での待ち受け（P7b）、
+//! インストーラ（P7c）。
 
 pub mod ack;
 pub mod alarms;
@@ -128,6 +135,7 @@ pub mod history;
 pub mod hub;
 mod ids;
 pub mod lock;
+pub mod place;
 pub mod restore;
 pub mod runtime;
 pub mod server;

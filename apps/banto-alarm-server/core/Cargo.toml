@@ -34,6 +34,12 @@ getrandom = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 
+# 既定の置き場と保護の確かめ（P7a、`place`）。設定ファイル（Hub の API キー入り）と DB の置き場が
+# SYSTEM・Administrators だけが開けるかを、辿らずに開いたハンドルで確かめる。Hub のサイドカー
+# （#630）と同じ共有 crate で、unsafe な Win32 はそちらに閉じる（本番の依存は windows-sys・
+# thiserror だけで、どちらも既にこの exe の依存木にある）。
+banto-safe-root = { path = "../../../crates/banto-safe-root" }
+
 # Hub の購読（P3b、設計 §3.2）。同じ workspace の crate。
 banto-tagclient = { path = "../../../crates/banto-tagclient" }
 
@@ -65,3 +71,8 @@ banto-drivers = { path = "../../../crates/banto-drivers" }
 # 配信（WebSocket）の試験のクライアント（tests/alarms.rs）。Hub の試験と同じ workspace の版。
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# 管理者でしか走らない確かめ（保護された置き場を作って読む）のゲート（`place` の試験。CI は
+# 管理者）。Hub のサイドカーの試験と同じ。
+banto-service-elev = { path = "../../../crates/banto-service-elev" }
