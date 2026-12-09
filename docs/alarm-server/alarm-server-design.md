@@ -360,7 +360,7 @@ P7c を P7c-1（同梱の手順の用意。このリポジトリ）・P7c-2（�
     9. 成功したら旧い exe の控えと一時の場所の新しい exe を消す。DB の控え（5）は `backups\` に残す（`restore` の `pre-restore-*` と同じ置き場。消すのは管理者）。
   - **更新の途中で失敗したとき（6〜8。成功扱いにしない。2026-12-09 オーナーの再レビューで、DB に手が入ったかで戻し方を分けた）**:
     - サービスが動いていれば `Stop-Service` する。
-    - **新しい exe で** `check --after-stop <5 で控えた db-state>` を実行し、`rollback=` と `rollback-determined=` の行を読む（判定は `update::rollback_for`。旧い exe は `check` を持たない版でありうるので、判定は新しい exe だけで行う。設定・置き場の失敗で判定まで行けないときも、安全側の `rollback=` を出す。`rollback=` の行が無い〔引数の誤り・exe が動かない〕なら、控えがあれば `restore`、無ければ `set-aside` として扱い、判定できなかったと運用者に出す）。
+    - **新しい exe で** `check --after-stop <5 で控えた db-state>` を実行し、`rollback=` と `rollback-determined=` の行を読む（判定は `update::rollback_for`。旧い exe は `check` を持たない版でありうるので、判定は新しい exe だけで行う。設定・置き場の失敗で判定まで行けないときも、安全側の `rollback=` を出す。`rollback=` の行が無い〔引数の誤り・新しい exe が動かない〕ときは、下の表の「判定できない」の行と同じに、**5 で控えた止めた直後の `db-state` だけで決める**: `none` は `exe-only`（既存の DB には触らない）、`new-db` だけ `set-aside`、`apply`・`unknown` は 5 の `backup-file=` が有効な控え〔`none` でなく、ファイルがある〕のときだけ `restore`。`set-aside` を実行する新しい exe が動かない、または `restore` に使える控えが無いときは、DB に触らず次の「戻せなかった」として扱う。どの場合も判定できなかったと運用者に出す。2026-12-09 オーナーの再レビュー: 控えの無い既存の本番 DB を退避して、旧い exe が空の DB で起動する道を残さないため）。
     - 旧い exe を同じパスへ戻す（6 の控えから。どの場合も）。そのうえで `rollback=` に従う:
 
       | 止めた直後の `db-state`       | 失敗の後の `check` の `db-state`              | `rollback=`                             | DB の扱い                                                                                                                                                                                                                                                        |
@@ -375,7 +375,8 @@ P7c を P7c-1（同梱の手順の用意。このリポジトリ）・P7c-2（�
 
       `db-state` は比べるための値で、`new-db`・`none`・`apply:<当てる版をカンマで>`・`refused`・`unknown`（`check` の `db-state=` の行。`update::MigrationPlan::state`）。`apply` は当てる版まで比べるので、いくつか当てて止まったときも「手が入った」になる。exe だけを戻して DB に知らない migration が残ると、旧い版は起動を断る。
 
-    - 止める前に動いていたなら `Start-Service` し、8 と同じに旧い版の `version` を確かめる。
+    - **DB の戻し・退避が途中で失敗したとき**（`restore`・`set-aside-db` が非ゼロ、出力に `set-aside-dir=` が無い、または上の「戻せなかった」）: DB・`-wal`・`-shm` が分かれたままかもしれないので**起動しない**（止める前に動いていても `Start-Service` しない）。サービスは止めたまま、インストーラを失敗で終え、失敗したコマンドとその出力、残っている控え〔`backupslarm-server.db\`〕・退避先〔`backups\set-aside-*\`〕の場所を運用者に出して、下の「手で直す手順」を案内する。
+    - 止める前に動いていたなら（DB の戻し・退避が成功したとき、または触らなかったときだけ）`Start-Service` し、8 と同じに旧い版の `version` を確かめる。
     - どの場合も**インストーラを失敗で終え**、理由（失敗した段と、`check`・`backup`・`Start-Service` の出力）と「どこまで戻したか」（exe だけ／exe と DB の `restore`／exe と DB の退避〔`set-aside-dir`〕／戻せなかった）、`rollback-determined=no` ならそのことを運用者に出す。
     - 戻しても起動できなければ、**サービスは止めたまま**にし、手で直す手順を案内する: ログは `%ProgramData%\BantoAlarmServer\logs\banto-alarm-server-service.log`、管理者の PowerShell で `banto-alarm-server run` を実行するとコンソールに起動を断る理由が出る、DB の控えは `backups\alarm-server.db\`、退避した DB は `backups\set-aside-*\` にある。
   - **アンインストール**: `Stop-Service` → `uninstall`（実行中なら止めてから登録を解除する。**置き場・DB・鍵と証明書は残す**） → exe を消す。
