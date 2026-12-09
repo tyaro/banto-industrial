@@ -7,7 +7,8 @@
 //!   で作る（Hub の `banto-hub-elev prepare-hub-tls` と同じ版・同じ作り）。
 //! - CA でない leaf（Basic Constraints の CA:FALSE を明示。rustls は CA:TRUE の end-entity を
 //!   断る）、Key Usage は digitalSignature、EKU は serverAuth、CN は [`COMMON_NAME`]。
-//! - SAN は呼ぶ側が渡した DNS 名・IPv4（[`SanEntry`]。既定はコンピューター名）。
+//! - SAN は呼ぶ側が渡した DNS 名・IPv4（[`SanEntry`]。既定はコンピューター名と、ループバックの
+//!   `localhost`・`127.0.0.1`〔[`loopback_sans`]、P7b-3〕）。
 //! - 期限は Hub の `prepare-hub-tls` と同じ暦の [`VALIDITY_YEARS`] 年（2 月 29 日は 2 月 28 日）、
 //!   notBefore は時計のずれに備えて [`BACKDATE_SECS`] 前。
 //!
@@ -131,6 +132,16 @@ impl SanEntry {
         }
         Ok(Self::Ip(ip))
     }
+}
+
+/// `prepare-tls` が必ず足すループバックの SAN（`localhost` と `127.0.0.1`。P7b-3、オーナー決定
+/// 2026-12-09）。同じ PC の SCADA もループバックの TLS（`tls_listen` が `0.0.0.0` か
+/// `127.0.0.1`）で名前を確かめてつなげるように。
+pub fn loopback_sans() -> Vec<SanEntry> {
+    vec![
+        SanEntry::Dns("localhost".to_string()),
+        SanEntry::Ip(Ipv4Addr::LOCALHOST),
+    ]
 }
 
 /// 重複を除いて順を保つ（純関数）。
@@ -272,9 +283,39 @@ pub fn validity_at(now_unix: i64, not_before: i64, not_after: i64) -> Validity {
     }
 }
 
+/// 身元の出どころ（期限が近づいたときの更新の案内が変わる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsOrigin {
+    /// 既定の置き場の `tls\` の自己署名（`prepare-tls` が作る）。
+    Place,
+    /// 設定の `[tls]` で指した管理者の PEM。
+    AdminPem,
+}
+
+/// 証明書の更新の案内（起動を断る行・起動の警告・稼働中の警告が共通で使う）。置き場の自己署名は
+/// `prepare-tls --replace`、管理者の PEM は発行元の手順で置き直す（`prepare-tls` は `[tls]` が
+/// あると断るので案内しない）。どちらも SCADA の固定の更新と警報サーバーの再起動が要る。
+pub fn renewal_guidance(origin: TlsOrigin) -> String {
+    match origin {
+        TlsOrigin::Place => concat!(
+            "管理者の PowerShell で `banto-alarm-server prepare-tls --replace` で作り直し、",
+            "SCADA の固定を新しい指紋に更新してから警報サーバーを再起動します"
+        ),
+        TlsOrigin::AdminPem => concat!(
+            "発行元の手順で証明書と鍵を更新し、設定の `[tls]` の `cert`・`key` の場所に置き直します",
+            "（`prepare-tls` は使いません）。SCADA の固定を新しい指紋に更新してから",
+            "警報サーバーを再起動します"
+        ),
+    }
+    .to_string()
+}
+
 /// 確かめた鍵と証明書（P7b-3 が rustls の `ServerConfig` に渡す）。
 #[derive(Clone)]
 pub struct CheckedIdentity {
+    /// 出どころ。[`inspect_identity`] は `Place` で返し、読んだ側（`place::tls::load_identity`）が
+    /// 実際の出どころに直す。
+    pub origin: TlsOrigin,
     /// rustls に渡す鍵と証明書（`ResolvesServerCertUsingSni` などに入れる）。
     pub certified_key: Arc<CertifiedKey>,
     /// 証明書の DER。
@@ -480,6 +521,7 @@ pub fn inspect_identity(
         );
     }
     Ok(CheckedIdentity {
+        origin: TlsOrigin::Place,
         fingerprint: Fingerprint::of_der(cert_der.as_ref()),
         cert_der,
         certified_key: Arc::new(certified),

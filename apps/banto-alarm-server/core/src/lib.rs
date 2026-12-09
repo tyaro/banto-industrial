@@ -94,18 +94,21 @@
 //!   `projectReplaced` で終え、新しい定義で初期値待ちから始め、タグが同じでも購読の世代を
 //!   進める。写し・`ended`・引き継ぎのイベント `projectTakenOver`・最後の状態は 1 トランザクション。
 //!
-//! ## 待ち受けはループバックだけ（TLS が入るまで）
+//! ## 平文はループバックだけ、LAN は TLS（P7b-3）
 //!
-//! 認証は入ったが、パスワードとトークンを平文で LAN に流さないよう、待ち受けは今も
-//! ループバック（`127.0.0.0/8`・`::1`）に限り、それ以外を設定したら起動のときに断る
-//! （[`config::ConfigError::NonLoopbackListen`]）。LAN へ出すのは TLS（Hub と同じ証明書の
-//! 流儀）を入れる段で（設計 §6「P4a で決めたこと」）。
+//! パスワードとトークンを平文で LAN に流さないよう、平文の待ち受け `listen` はループバック
+//! （`127.0.0.0/8`・`::1`）に限り、それ以外を設定したら起動のときに断る
+//! （[`config::ConfigError::NonLoopbackListen`]）。LAN へは TLS の待ち受け `tls_listen`
+//! （IPv4、[`tls_listen`]）で出す。身元は置き場の `tls\` の自己署名か設定の `[tls]` の管理者の
+//! PEM（[`place::tls::listen_identity`]）で、期限切れ・まだ有効でない証明書では起動しない
+//! （設計 §6「P7b で決めたこと」）。平文と TLS は同じ router・同じ認証で、書き込みの枠を共有する。
 //!
 //! ## 起動と終了の順（[`server::start`]）
 //!
 //! 待ち受けのアドレスの確かめ → データのフォルダを作る → 二重起動の排他を取る →
 //! DB を開いて migration → 履歴の id を読む（無ければ決める）→ session を 1 つ進める →
-//! 認証の起動の検査（組み込みの `admin` の行）→ 待ち受けを開く。止めるときは逆に、HTTP を閉じ（処理中の応答は返し切る。待ち受けは banto の
+//! 認証の起動の検査（組み込みの `admin` の行）→ 待ち受けを開く（平文と、`tls_listen` があれば
+//! TLS）。止めるときは逆に、HTTP を閉じ（平文と TLS を並べて。処理中の応答は返し切る。待ち受けは banto の
 //! `BoundServer::serve` で、書き込みは切断から切り離して最後まで走らせ、終わるのを待つ）→ DB を閉じ →
 //! 最後に排他を放す（DB を閉じる前に別のプロセスが同じフォルダを開かないように）。
 //!
@@ -119,8 +122,7 @@
 //!
 //! ## 後の段で足すもの
 //!
-//! 履歴の保持（古いイベントを消す処理。期限・件数は U11）、TLS と LAN での待ち受け（P7b）、
-//! インストーラ（P7c）。
+//! 履歴の保持（古いイベントを消す処理。期限・件数は U11）、インストーラ（P7c）。
 
 pub mod ack;
 pub mod alarms;
@@ -141,10 +143,13 @@ pub mod runtime;
 pub mod server;
 pub mod store;
 pub mod tls_identity;
+pub mod tls_listen;
+pub mod tls_watch;
 
-pub use config::{Config, ConfigError, DEFAULT_LISTEN, DEFAULT_PORT};
+pub use config::{Config, ConfigError, DEFAULT_LISTEN, DEFAULT_PORT, DEFAULT_TLS_PORT};
 pub use server::{
-    run, start, start_with_hub_link, start_with_hub_links, RunError, RunningServer, StartError,
+    run, start, start_with_hub_link, start_with_hub_links, start_with_tls, RunError, RunningServer,
+    StartError,
 };
 pub use store::SessionInfo;
 

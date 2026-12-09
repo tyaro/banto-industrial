@@ -3,9 +3,15 @@
 //! ## 書式（すべての項目・既定値つき）
 //!
 //! ```toml
-//! # 待ち受けのアドレス。既定 127.0.0.1:8725（ChronoGazer 8721・Hub 8722・Hub の TLS 8723 と
-//! # 衝突しない）。認証（P4）が入るまではループバックだけを受け、それ以外は起動のときに断る。
+//! # 平文の待ち受けのアドレス。既定 127.0.0.1:8725（ChronoGazer 8721・Hub 8722・Hub の TLS 8723 と
+//! # 衝突しない）。ループバックだけを受け、それ以外は起動のときに断る（パスワードとトークンを
+//! # 平文で LAN に流さない）。LAN へ出すのは下の `tls_listen`。
 //! listen = "127.0.0.1:8725"
+//! # TLS の待ち受けのアドレス（P7b-3。任意。無ければ TLS では待ち受けない）。IPv4 だけ
+//! # （例 "0.0.0.0:8726"・"192.168.11.5:8726"・同じ PC だけなら "127.0.0.1:8726"）。既定の
+//! # ポートは 8726（[`DEFAULT_TLS_PORT`]）。身元は下の `[tls]` か置き場の `tls\`
+//! # （[`crate::place::tls::listen_identity`]）。期限切れ・まだ有効でない証明書では起動しない。
+//! tls_listen = "0.0.0.0:8726"
 //! # データのフォルダ（SQLite と二重起動の診断ファイルを置く）。コマンドラインの
 //! # `--data-dir` が優先。どちらにも無ければ起動しない。
 //! data_dir = 'D:\BantoAlarmServer\data'
@@ -63,14 +69,20 @@ use serde::Deserialize;
 pub const DEFAULT_PORT: u16 = 8725;
 /// 待ち受けの既定のアドレス。
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8725";
+/// TLS の待ち受け（`tls_listen`）の既定のポート（案内に出す。ChronoGazer 8721・Hub 8722・
+/// Hub の TLS 8723・警報の平文 8725 と衝突しない）。`tls_listen` を書かなければ TLS では
+/// 待ち受けない（既定で LAN に開かない）。
+pub const DEFAULT_TLS_PORT: u16 = 8726;
 /// データのフォルダに置く設定ファイルの名前（`--config` が無いときに探す）。
 pub const CONFIG_FILE_NAME: &str = "banto-alarm-server.toml";
 
 /// 起動に使う設定（ファイルとコマンドラインを合わせ、確かめた後のもの）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// 待ち受けのアドレス（ループバックだけ。[`Config::validate`]）。
+    /// 平文の待ち受けのアドレス（ループバックだけ。[`Config::validate`]）。
     pub listen: SocketAddr,
+    /// TLS の待ち受けのアドレス（P7b-3。IPv4 だけ。無ければ TLS では待ち受けない）。
+    pub tls_listen: Option<SocketAddr>,
     /// データのフォルダ。
     pub data_dir: PathBuf,
     /// 判定するタグの Hub の id。
@@ -117,6 +129,7 @@ impl std::fmt::Debug for HubConfig {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     listen: Option<String>,
+    tls_listen: Option<String>,
     data_dir: Option<PathBuf>,
     hub_id: Option<String>,
     hub: Option<FileHubConfig>,
@@ -161,11 +174,25 @@ pub enum ConfigError {
     #[error("待ち受けのアドレス '{0}' を読めません（例: 127.0.0.1:8725。ホスト名ではなく IP で書きます）")]
     InvalidListen(String),
     #[error(
-        "待ち受けのアドレス {0} はループバックではありません。TLS が入るまで、\
-         警報サーバーは 127.0.0.1 などのループバックでだけ待ち受けます\
-         （パスワードとトークンを平文で LAN に流さないため）"
+        "平文の待ち受けのアドレス {0} はループバックではありません。平文の listen は \
+         127.0.0.1 などのループバックだけです（パスワードとトークンを平文で LAN に流さないため）。\
+         LAN で待ち受けるときは listen をループバックに戻し、TLS の tls_listen \
+         （例 \"0.0.0.0:{DEFAULT_TLS_PORT}\"）と証明書（prepare-tls）を用意します"
     )]
     NonLoopbackListen(SocketAddr),
+    #[error(
+        "TLS の待ち受けのアドレス '{0}' を読めません（例: 0.0.0.0:{DEFAULT_TLS_PORT}。IPv4 の IP と\
+         ポートで書きます）"
+    )]
+    InvalidTlsListen(String),
+    #[error(
+        "TLS の待ち受けのアドレス {0} は IPv6 です。IPv6 では待ち受けません（IPv4 で書きます）"
+    )]
+    Ipv6TlsListen(SocketAddr),
+    #[error(
+        "tls_listen のポート {0} が listen と同じです（別のポートにします。既定は {DEFAULT_TLS_PORT}）"
+    )]
+    SamePortAsListen(u16),
     #[error("データのフォルダが指定されていません（--data-dir か設定ファイルの data_dir）")]
     MissingDataDir,
     #[error("hub_id が空です（使わないなら行ごと消します）")]
@@ -193,6 +220,7 @@ impl Config {
             listen: DEFAULT_LISTEN
                 .parse()
                 .expect("DEFAULT_LISTEN は正しいアドレス"),
+            tls_listen: None,
             data_dir: data_dir.into(),
             hub_id: None,
             hub: None,
@@ -204,6 +232,16 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !self.listen.ip().is_loopback() {
             return Err(ConfigError::NonLoopbackListen(self.listen));
+        }
+        if let Some(tls_listen) = self.tls_listen {
+            if !tls_listen.is_ipv4() {
+                return Err(ConfigError::Ipv6TlsListen(tls_listen));
+            }
+            // ポート 0（OS が選ぶ。試験）は重ならない。同じポートは、アドレスが違っても
+            // 0.0.0.0 と 127.0.0.1 が重なるので断る。
+            if tls_listen.port() != 0 && tls_listen.port() == self.listen.port() {
+                return Err(ConfigError::SamePortAsListen(tls_listen.port()));
+            }
         }
         if self
             .hub_id
@@ -263,6 +301,14 @@ impl Config {
         let listen: SocketAddr = listen
             .parse()
             .map_err(|_| ConfigError::InvalidListen(listen.to_owned()))?;
+        let tls_listen = parsed
+            .tls_listen
+            .as_deref()
+            .map(|text| {
+                text.parse::<SocketAddr>()
+                    .map_err(|_| ConfigError::InvalidTlsListen(text.to_owned()))
+            })
+            .transpose()?;
         let data_dir = cli
             .data_dir
             .clone()
@@ -271,6 +317,7 @@ impl Config {
             .ok_or(ConfigError::MissingDataDir)?;
         let config = Self {
             listen,
+            tls_listen,
             data_dir,
             hub_id: parsed.hub_id,
             hub: parsed.hub.map(|hub| HubConfig {
@@ -454,7 +501,36 @@ mod tests {
                 matches!(err, ConfigError::NonLoopbackListen(_)),
                 "{listen}: {err}"
             );
+            // 案内に TLS の tls_listen を出す。
+            assert!(err.to_string().contains("tls_listen"), "{err}");
+            assert!(err.to_string().contains("0.0.0.0:8726"), "{err}");
         }
+    }
+
+    #[test]
+    fn the_tls_listen_is_ipv4_on_another_port_and_absent_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = CliArgs {
+            config: None,
+            data_dir: Some(dir.path().to_path_buf()),
+        };
+        // 既定は TLS で待ち受けない（LAN に開かない）。
+        assert_eq!(Config::load(&cli).unwrap().tls_listen, None);
+        for tls_listen in ["0.0.0.0:8726", "192.168.11.5:8726", "127.0.0.1:8726"] {
+            write(dir.path(), &format!("tls_listen = \"{tls_listen}\"\n"));
+            let config = Config::load(&cli).unwrap();
+            assert_eq!(config.tls_listen, Some(tls_listen.parse().unwrap()));
+            assert_eq!(config.listen, DEFAULT_LISTEN.parse().unwrap());
+        }
+        write(dir.path(), "tls_listen = \"[::]:8726\"\n");
+        let err = Config::load(&cli).unwrap_err();
+        assert!(matches!(err, ConfigError::Ipv6TlsListen(_)), "{err}");
+        write(dir.path(), "tls_listen = \"alarm-pc:8726\"\n");
+        let err = Config::load(&cli).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidTlsListen(_)), "{err}");
+        write(dir.path(), "tls_listen = \"0.0.0.0:8725\"\n");
+        let err = Config::load(&cli).unwrap_err();
+        assert!(matches!(err, ConfigError::SamePortAsListen(8725)), "{err}");
     }
 
     #[test]

@@ -26,7 +26,9 @@
 //!     "unavailable_conditions": { "initial_value": 2, "stale": 0, "bad": 1, "unresolved": 0,
 //!                                 "no_value": 0, "type_mismatch": 0, "non_finite": 0 }
 //!   },
-//!   "hub": { "connection": "live", "observed_hub_id": "…", "hub_id_matches": false }
+//!   "hub": { "connection": "live", "observed_hub_id": "…", "hub_id_matches": false },
+//!   "tls": { "listen": "0.0.0.0:8726", "fingerprint": "AB:CD:…", "not_after_ms": 2080000000000,
+//!            "expires_soon": false, "expired": false }
 //! }
 //! ```
 //!
@@ -43,6 +45,12 @@
 //! つないだ Hub が返した `hub_id`、`hub_id_matches` はそれが設定と同じか（まだ確かめて
 //! いなければ null）。
 //! 判定の結果を保存できなかった直後は `store_error` に理由が入る（次に保存できたら消える）。
+//! `tls` は TLS の待ち受け（P7b-3）の様子（`tls_listen` が無ければ null）。`listen` は実際に
+//! 待ち受けているアドレス、`fingerprint` は証明書（DER）の SHA-256 の大文字の 16 進のコロン区切り
+//! （SCADA が固定する値。`prepare-tls`・`tls-fingerprint` と同じ書式）、`not_after_ms` は期限
+//! （UNIX エポックのミリ秒）。`expires_soon` は要求のときに期限まで 30 日以内か切れていれば真、
+//! `expired` は切れていれば真（起動の後に切れた。証明書を作り直して再起動する）。無認証の
+//! `GET /api/v1/status` には出さない。
 
 use std::sync::Arc;
 
@@ -159,6 +167,51 @@ pub struct Status {
     pub session: SessionInfo,
     pub engine: EngineStatus,
     pub hub: Option<HubLinkStatus>,
+    pub tls: Option<TlsStatus>,
+}
+
+/// `tls` の欄（P7b-3。モジュール doc）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TlsStatus {
+    pub listen: std::net::SocketAddr,
+    pub fingerprint: String,
+    pub not_after_ms: i64,
+    pub expires_soon: bool,
+    pub expired: bool,
+    /// notBefore・notAfter（Unix 秒）。`expires_soon`・`expired` を決め直すためだけに持つ。
+    #[serde(skip)]
+    pub not_before_unix: i64,
+    #[serde(skip)]
+    pub not_after_unix: i64,
+}
+
+impl TlsStatus {
+    /// 待ち受けのアドレスと確かめた身元から、`now_unix` の時点の様子を作る。
+    pub fn new(
+        listen: std::net::SocketAddr,
+        identity: &crate::tls_identity::CheckedIdentity,
+        now_unix: i64,
+    ) -> Self {
+        let mut status = Self {
+            listen,
+            fingerprint: identity.fingerprint.colon_hex(),
+            not_after_ms: identity.not_after_unix.saturating_mul(1000),
+            expires_soon: false,
+            expired: false,
+            not_before_unix: identity.not_before_unix,
+            not_after_unix: identity.not_after_unix,
+        };
+        status.refresh(now_unix);
+        status
+    }
+
+    /// `expires_soon`・`expired` を `now_unix` の時点に決め直す。
+    pub fn refresh(&mut self, now_unix: i64) {
+        use crate::tls_identity::{validity_at, Validity};
+        let validity = validity_at(now_unix, self.not_before_unix, self.not_after_unix);
+        self.expired = validity == Validity::Expired;
+        self.expires_soon = matches!(validity, Validity::Expired | Validity::ExpiresSoon { .. });
+    }
 }
 
 /// `hub` の欄（P3b。モジュール doc）。
@@ -224,5 +277,8 @@ async fn status_detail(State(state): State<Arc<AppState>>) -> Json<Status> {
     let mut status = state.status.clone();
     status.engine = state.engine.borrow().clone();
     status.hub = state.hub.borrow().clone();
+    if let Some(tls) = &mut status.tls {
+        tls.refresh(crate::place::tls::now_unix());
+    }
     Json(status)
 }
