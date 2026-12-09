@@ -109,18 +109,26 @@ Start-Process notepad "$env:ProgramData\BantoAlarmServer\banto-alarm-server.toml
 # (a) コンソールで打つ: パスワードは表示されず、2 回尋ねられ、一致して空でなければ作られる
 & $exe create-admin --username p7c3admin
 
-# (b) 標準入力で渡す（インストーラの形）。平文のファイルを作らない
-#   (a) で作った後は「既に管理者がある」で断られるので、置き場を作り直すか、別の置き場で試す（下の注）。
-'p7c3-test-password-1' | & $exe create-admin --username p7c3admin
+# (b) 標準入力で渡す（インストーラの形）。パスワードをコマンドラインに書かない
+#   （PSReadLine の履歴 ConsoleHost_history.txt に残るため）。非表示で読んでから標準入力へ流す。
+#   管理者が既にいる DB でも動く（first_admin.rs。作り直しの復旧の用途）ので、別の名前で作る。
+$pw = Read-Host -AsSecureString 'p7c3admin2 のパスワード'
+[System.Net.NetworkCredential]::new('', $pw).Password | & $exe create-admin --username p7c3admin2
+Remove-Variable pw
+
+# (c) 同じ名前でもう一度: 断られ、既存のアカウントは変わらない
+$pw = Read-Host -AsSecureString '任意'
+[System.Net.NetworkCredential]::new('', $pw).Password | & $exe create-admin --username p7c3admin2
+Remove-Variable pw
 ```
 
 期待する結果:
 
 - (a) は入力が画面に出ない（エコーなし）。2 回の不一致・空は断られる。
-- (b) は成功し、**パスワードを書いたファイルがディスクのどこにも残らない**（`Get-ChildItem $env:TEMP, $env:ProgramData\BantoAlarmServer -Recurse -Force | Select-String 'p7c3-test-password'` が何も返さない。ログ・履歴の `Get-History`・`ConsoleHost_history.txt` にパスワードを書かないよう、(b) は試験用の値だけを使う）。
-- 同じ `--username` でもう一度実行したときの挙動（断る・上書きしない）を記録する（**要確認**: 2 度目の挙動は設計書 §6「P4a で決めたこと」の `create-admin` の項と突き合わせる）。
+- (b) は成功し、パスワードがファイルに残らない: `ConsoleHost_history.txt`（`(Get-PSReadLineOption).HistorySavePath`）と `Get-History` にパスワードが無い。`$env:TEMP` と置き場に平文の入力ファイルが作られていない。
+- (c) は非ゼロで断られ、(b) で作ったアカウントでログインできる（§4 のログインで確かめる）。
 
-注: (a)・(b) を同じ置き場で両方確かめるには、(a) の後に `Stop-Service` → `uninstall` → 置き場を手で消し → `install` から (b) をやり直すか、使い捨ての `--data-dir`（絶対パス、`--allow-unprotected-place` が要る）で (b) だけ試す。どちらにしたかを記録する。
+`create-admin` はサービスを止めて実行する（データのフォルダの排他で止まっていることを確かめる）。ここではまだ §2.2 の起動の前なので止まっている。
 
 ### 2.2 起動と指紋
 
@@ -162,15 +170,17 @@ $pw  = Read-Host -AsSecureString 'admin password'
 $plain = [System.Net.NetworkCredential]::new('', $pw).Password
 $login = Invoke-RestMethod -Method Post "$base/api/auth/login" -Headers $csrf -ContentType 'application/json' `
   -Body (@{ username = 'p7c3admin'; password = $plain } | ConvertTo-Json)
+Remove-Variable plain, pw
 $admin = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($login.token)" }
 
-# 試験用の利用者 eng（alarm.read・alarm.ack・alarm.define）を作る
+# 試験用の利用者 eng（alarm.read・alarm.ack・alarm.define）を作る。パスワードは使い捨ての乱数（履歴に値を残さない）
+$engPw = [guid]::NewGuid().ToString('N') + 'Aa1!'
 $u = Invoke-RestMethod -Method Post "$base/api/users" -Headers $admin -ContentType 'application/json' `
-  -Body (@{ username = 'eng'; password = 'eng-p7c3-password-1'; displayName = 'eng'; role = 'viewer' } | ConvertTo-Json)
+  -Body (@{ username = 'eng'; password = $engPw; displayName = 'eng'; role = 'viewer' } | ConvertTo-Json)
 Invoke-RestMethod -Method Put "$base/api/users/$($u.id)" -Headers $admin -ContentType 'application/json' `
   -Body (@{ displayName = 'eng'; role = 'viewer'; permissions = @('alarm.read','alarm.ack','alarm.define') } | ConvertTo-Json) | Out-Null
 $l2 = Invoke-RestMethod -Method Post "$base/api/auth/login" -Headers $csrf -ContentType 'application/json' `
-  -Body (@{ username = 'eng'; password = 'eng-p7c3-password-1' } | ConvertTo-Json)
+  -Body (@{ username = 'eng'; password = $engPw } | ConvertTo-Json)
 $eng = @{ 'X-Banto-Client' = 'banto'; Authorization = "Bearer $($l2.token)" }
 ```
 
@@ -412,26 +422,26 @@ Get-ChildItem "$env:ProgramData\BantoAlarmServer" -Force
 
 実施日・実施者・コミット・exe の SHA-256・OS の版を先頭に書く。値（キー・パスワード）は書かない。
 
-| 項目                                                                | 節  | 結果（合格・不合格・未） | 日付 | 記録した物（指紋・版・時刻など） | 備考 |
-| ------------------------------------------------------------------- | --- | ------------------------ | ---- | -------------------------------- | ---- |
-| 準備（exe・既存の確かめ・Hub の証明書の期限）                       | 1   |                          |      |                                  |      |
-| `install`・`prepare-tls --if-missing` の冪等・設定・`prepare-place` | 2   |                          |      |                                  |      |
-| `create-admin`（a）コンソールの非表示の入力                         | 2.1 |                          |      |                                  |      |
-| `create-admin`（b）標準入力・平文のファイルが残らない               | 2.1 |                          |      |                                  |      |
-| 起動と `tls-fingerprint`                                            | 2.2 |                          |      |                                  |      |
-| 実 SCM の登録・起動・停止・`status` の `version`・`engine`          | 3   |                          |      |                                  |      |
-| Hub の Hub ID の照合・購読（`hub_id_matches`）                      | 5.1 |                          |      |                                  |      |
-| 定義の適用（`computed`・API キーで 403）                            | 5.2 |                          |      |                                  |      |
-| 発報・復帰・ACK が snapshot と履歴に出る                            | 5.3 |                          |      |                                  |      |
-| Hub の証明書の更新: 古い PEM で未接続・直すと戻る                   | 6   |                          |      |                                  |      |
-| 更新の後に SCM から新しい版が起動する                               | 7   |                          |      |                                  |      |
-| 通常の STOP の所要時間                                              | 8.1 |                          |      |                                  |      |
-| PRESHUTDOWN の 30 秒以内の停止                                      | 8.2 |                          |      |                                  |      |
-| LAN のアドレスの bind・別の PC から指紋の照合                       | 9   |                          |      |                                  |      |
-| `0.0.0.0` の bind                                                   | 9   |                          |      |                                  |      |
-| ファイアウォールの受信の規則（要るか・誰が足すか）                  | 9   |                          |      |                                  |      |
-| handshake の上限の計測（道具を用意してから。決めるのはオーナー）    | 10  |                          |      |                                  |      |
-| P7b-2 の身元を `--replace` で作り直す                               | 11  |                          |      |                                  |      |
-| `uninstall` で置き場・DB・鍵が残る                                  | 12  |                          |      |                                  |      |
+| 項目                                                                   | 節  | 結果（合格・不合格・未） | 日付 | 記録した物（指紋・版・時刻など） | 備考 |
+| ---------------------------------------------------------------------- | --- | ------------------------ | ---- | -------------------------------- | ---- |
+| 準備（exe・既存の確かめ・Hub の証明書の期限）                          | 1   |                          |      |                                  |      |
+| `install`・`prepare-tls --if-missing` の冪等・設定・`prepare-place`    | 2   |                          |      |                                  |      |
+| `create-admin`（a）コンソールの非表示の入力                            | 2.1 |                          |      |                                  |      |
+| `create-admin`（b）標準入力・平文のファイルが残らない・（c）同名は断る | 2.1 |                          |      |                                  |      |
+| 起動と `tls-fingerprint`                                               | 2.2 |                          |      |                                  |      |
+| 実 SCM の登録・起動・停止・`status` の `version`・`engine`             | 3   |                          |      |                                  |      |
+| Hub の Hub ID の照合・購読（`hub_id_matches`）                         | 5.1 |                          |      |                                  |      |
+| 定義の適用（`computed`・API キーで 403）                               | 5.2 |                          |      |                                  |      |
+| 発報・復帰・ACK が snapshot と履歴に出る                               | 5.3 |                          |      |                                  |      |
+| Hub の証明書の更新: 古い PEM で未接続・直すと戻る                      | 6   |                          |      |                                  |      |
+| 更新の後に SCM から新しい版が起動する                                  | 7   |                          |      |                                  |      |
+| 通常の STOP の所要時間                                                 | 8.1 |                          |      |                                  |      |
+| PRESHUTDOWN の 30 秒以内の停止                                         | 8.2 |                          |      |                                  |      |
+| LAN のアドレスの bind・別の PC から指紋の照合                          | 9   |                          |      |                                  |      |
+| `0.0.0.0` の bind                                                      | 9   |                          |      |                                  |      |
+| ファイアウォールの受信の規則（要るか・誰が足すか）                     | 9   |                          |      |                                  |      |
+| handshake の上限の計測（道具を用意してから。決めるのはオーナー）       | 10  |                          |      |                                  |      |
+| P7b-2 の身元を `--replace` で作り直す                                  | 11  |                          |      |                                  |      |
+| `uninstall` で置き場・DB・鍵が残る                                     | 12  |                          |      |                                  |      |
 
 結果が出たら、設計書 §6「P7c で決めたこと」の P7c-3 の項と冒頭の `状態:` を更新し、記録は temp-scada#480・#534 の担当分と区別して残す。
