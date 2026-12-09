@@ -18,8 +18,9 @@ banto-service-control = { path = "../../../crates/banto-service-control" }
 # 既に依存している共有 crate。
 banto-safe-root = { path = "../../../crates/banto-safe-root" }
 # `create-admin` の非表示の入力（`SetConsoleMode`）と、サービスの標準出力・標準エラー出力の
-# 向け直し（`SetStdHandle`）。Hub の host と同じ 0.61 系で、Cargo.lock に既にある。
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+# 向け直し（`SetStdHandle`）。`prepare-tls` の既定の SAN のコンピューター名
+# （`GetComputerNameExW`、P7b-2）。Hub の host と同じ 0.61 系で、Cargo.lock に既にある。
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation"] }
 # サービスのログの起動の行の時刻（ローカル）。サイドカー・banto-tstore と同じ版・feature で、
 # Cargo.lock に既にある。
 time = { version = "0.3", default-features = false, features = ["local-offset"] }

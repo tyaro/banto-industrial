@@ -205,3 +205,115 @@ fn restore_without_from_exits_with_2() {
     let output = exe().args(["restore", "--data-dir", "d"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
 }
+
+/// 一時の置き場（保護を外す開発・試験の形）に `prepare-tls` で作り、`tls-fingerprint` が同じ
+/// 指紋を出す。`--replace` が無ければ上書きせず、`--replace` で新しい指紋になる。
+#[test]
+fn prepare_tls_then_tls_fingerprint_show_the_same_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().to_path_buf();
+    let fingerprint_of = |stdout: &str| -> String {
+        stdout
+            .lines()
+            .find_map(|line| line.split("SHA-256 の指紋（DER）: ").nth(1))
+            .unwrap_or_else(|| panic!("{stdout}"))
+            .trim()
+            .to_string()
+    };
+    let prepare = |extra: &[&str]| {
+        exe()
+            .args(["prepare-tls", "--dns", "alarm.test", "--ip", "192.168.11.5"])
+            .args(extra)
+            .arg("--data-dir")
+            .arg(&place)
+            .arg(UNPROTECTED)
+            .output()
+            .unwrap()
+    };
+    let output = prepare(&[]);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let made = fingerprint_of(&stdout);
+    assert_eq!(made.len(), 32 * 3 - 1, "{made}");
+    assert!(stdout.contains("DNS:alarm.test"), "{stdout}");
+    assert!(stdout.contains("IP:192.168.11.5"), "{stdout}");
+    assert!(stdout.contains(&made.replace(':', "")), "{stdout}");
+    let key = std::fs::read_to_string(place.join("tls").join("alarm-server.key")).unwrap();
+    assert!(!stdout.contains(key.trim()), "鍵の中身を出さない");
+
+    let shown = exe()
+        .args(["tls-fingerprint", "--data-dir"])
+        .arg(&place)
+        .arg(UNPROTECTED)
+        .output()
+        .unwrap();
+    assert_eq!(shown.status.code(), Some(0));
+    assert_eq!(
+        fingerprint_of(&String::from_utf8_lossy(&shown.stdout)),
+        made
+    );
+
+    // --replace が無ければ上書きしない。
+    let again = prepare(&[]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--replace"));
+    let shown = exe()
+        .args(["tls-fingerprint", "--data-dir"])
+        .arg(&place)
+        .arg(UNPROTECTED)
+        .output()
+        .unwrap();
+    assert_eq!(
+        fingerprint_of(&String::from_utf8_lossy(&shown.stdout)),
+        made
+    );
+
+    // --replace で置き換え、古い指紋と新しい指紋を出す。
+    let replaced = prepare(&["--replace"]);
+    let stdout = String::from_utf8_lossy(&replaced.stdout).to_string();
+    assert_eq!(replaced.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains(&format!("古い指紋: {made}")), "{stdout}");
+    let new = fingerprint_of(&stdout);
+    assert_ne!(new, made);
+    assert!(stdout.contains("SCADA の固定"), "{stdout}");
+}
+
+#[test]
+fn tls_commands_refuse_an_unprotected_place_and_wrong_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in ["prepare-tls", "tls-fingerprint"] {
+        let output = exe()
+            .args([command, "--data-dir"])
+            .arg(dir.path())
+            .args(if command == "prepare-tls" {
+                &["--dns", "a"][..]
+            } else {
+                &[][..]
+            })
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}");
+    }
+    assert!(!dir.path().join("tls").exists());
+    let output = exe().args(["prepare-tls", "--ip", "pc"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let output = exe()
+        .args(["tls-fingerprint", "--replace"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    // 鍵が無ければ prepare-tls を案内する。
+    let output = exe()
+        .args(["tls-fingerprint", "--data-dir"])
+        .arg(dir.path())
+        .arg(UNPROTECTED)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("prepare-tls"));
+}

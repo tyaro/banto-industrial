@@ -61,6 +61,7 @@
 //! | `alarm-server.lock` | ファイル | 二重起動の診断ファイル（`lock`、パスで書く） |
 //! | `backups\`（中のすべて） | 木 | `restore`（`backups\alarm-server.db\` の予約・`pre-restore-*` の控え） |
 //! | `logs\`（中のすべて） | 木 | サービスのログ（`logs\banto-alarm-server-service.log`） |
+//! | `tls\`（中のすべて） | 木 | 待ち受けの TLS の鍵 `alarm-server.key` と証明書 `alarm-server.crt`（P7b-2、[`tls`]） |
 //!
 //! 確かめは属性と記述子だけを読む開き方（[`PlaceOps::open_child`]、共有は読み書き）なので、
 //! 動いているサービスの DB・ログと両立する。木は [`MAX_TREE_DEPTH`] 段まで。
@@ -305,6 +306,7 @@ pub fn sensitive_children() -> Vec<(String, ChildKind)> {
         (crate::lock::LOCK_FILE_NAME.to_string(), ChildKind::File),
         (BACKUPS_DIR.to_string(), ChildKind::Tree),
         (LOGS_DIR.to_string(), ChildKind::Tree),
+        (crate::tls_identity::TLS_DIR.to_string(), ChildKind::Tree),
     ]
 }
 
@@ -335,6 +337,13 @@ pub enum PlaceError {
         path: PathBuf,
         problems: Vec<Problem>,
     },
+    #[error("TLS の {path} が保護されていません")]
+    UnprotectedTls {
+        path: PathBuf,
+        problems: Vec<Problem>,
+    },
+    #[error("TLS の {path} がありません")]
+    TlsMissing { path: PathBuf },
     #[error("確かめたフォルダ {path} が今は {real} にあります（名前が差し替えられました）")]
     Moved { path: PathBuf, real: PathBuf },
     #[error("{path} は確かめて握ったフォルダではありません")]
@@ -370,7 +379,7 @@ impl PlaceError {
             Self::UnprotectedChild { problems, .. } => {
                 lines.extend(problems.iter().map(|p| format!("  - {}", p.text())));
                 lines.push(format!(
-                    "置き場の中の DB・ログ・バックアップも SYSTEM と Administrators だけが開ける形でなければ\
+                    "置き場の中の DB・ログ・バックアップ・TLS の鍵も SYSTEM と Administrators だけが開ける形でなければ\
                      起動しません。既定の置き場なら、警報サーバーを止めてから管理者の PowerShell で \
                      `{PREPARE_COMMAND}` を実行して整えます（リンク・ハードリンク・一般の利用者が所有する物は\
                      直さずに断るので、中を確かめて取り除きます）"
@@ -379,11 +388,32 @@ impl PlaceError {
                     lines.push(
                         "ほかの利用者が DB・ログ・バックアップ（パスワードの hash・セッション・警報の履歴）を\
                          読み書きできた可能性があります。利用者のパスワードの変更と、履歴・監査の確かめを\
-                         検討してください"
+                         検討してください（TLS の鍵なら `prepare-tls --replace` で作り直し、SCADA の固定を新しい\
+                         指紋に更新します）"
                             .to_string(),
                     );
                 }
             }
+            Self::UnprotectedTls { problems, .. } => {
+                lines.extend(problems.iter().map(|p| format!("  - {}", p.text())));
+                lines.push(format!(
+                    "TLS の鍵と証明書は、ファイルとそのフォルダが SYSTEM と Administrators だけが開ける形で\
+                     なければ使いません。置き場の tls なら管理者の PowerShell で `{PREPARE_COMMAND}` を実行して\
+                     整えます（管理者の PEM ならそのフォルダとファイルの ACL を直します）"
+                ));
+                if problems.iter().any(Problem::may_have_leaked) {
+                    lines.push(format!(
+                        "ほかの利用者が秘密鍵を読めた可能性があります。`{}` で作り直すか管理者の PEM を\
+                         作り直し、SCADA の固定を新しい指紋に更新してください",
+                        tls::PREPARE_TLS_REPLACE
+                    ));
+                }
+            }
+            Self::TlsMissing { .. } => lines.push(format!(
+                "置き場の TLS の鍵と証明書は、管理者の PowerShell で `{}` で作ります（設定の [tls] で\
+                 指したなら、そのファイルを置きます）",
+                tls::PREPARE_TLS_COMMAND
+            )),
             Self::DirMissing { .. } | Self::FileMissing { .. } => lines.push(format!(
                 "既定の置き場は管理者の PowerShell で `banto-alarm-server install`（サービスの登録と一緒）か \
                  `{PREPARE_COMMAND}` で作ります"
@@ -499,14 +529,17 @@ fn check_dir<O: PlaceOps>(ops: &O, dir: &Path) -> Result<CheckedDir<O::Dir>, Pla
     Ok(CheckedDir { handle, real })
 }
 
-/// 確かめたフォルダの中の設定ファイルを確かめてから読む（「確かめること」の 2）。無ければ
-/// `Ok(None)`。
-fn read_checked_file<O: PlaceOps>(
+/// 確かめたフォルダの中のファイルを辿らずに開き、開いた同じハンドルで確かめてから読む
+/// （「確かめること」の 2。設定ファイルと TLS の PEM）。無ければ `Ok(None)`。保護されて
+/// いなければ `unprotected` で包んで断る（中身は読まない）。
+fn read_checked_bytes<O: PlaceOps>(
     ops: &O,
     dir: &CheckedDir<O::Dir>,
     dir_path: &Path,
     name: &str,
-) -> Result<Option<String>, PlaceError> {
+    max_len: usize,
+    unprotected: fn(PathBuf, Vec<Problem>) -> PlaceError,
+) -> Result<Option<Vec<u8>>, PlaceError> {
     let path = dir_path.join(name);
     let mut file = match ops.open_child_file(&dir.handle, name) {
         Ok(Some(file)) => file,
@@ -518,15 +551,35 @@ fn read_checked_file<O: PlaceOps>(
     let security = ops.file_security(&file);
     let problems = handle_problems(&dir.real.join(name), &real, &security, Expect::File);
     if !problems.is_empty() {
-        return Err(PlaceError::Unprotected { path, problems });
+        return Err(unprotected(path, problems));
     }
     // 確かめたハンドルのまま読み、読んだらすぐ閉じる（持ち続けると管理者が編集できない）。
-    let read = ops.read(&mut file, MAX_CONFIG_BYTES);
+    let read = ops.read(&mut file, max_len);
     drop(file);
-    let bytes = read.map_err(|reason| PlaceError::Unverifiable {
-        path: path.clone(),
-        reason,
-    })?;
+    read.map(Some)
+        .map_err(|reason| PlaceError::Unverifiable { path, reason })
+}
+
+/// 確かめたフォルダの中の設定ファイルを確かめてから読む（「確かめること」の 2）。無ければ
+/// `Ok(None)`。
+fn read_checked_file<O: PlaceOps>(
+    ops: &O,
+    dir: &CheckedDir<O::Dir>,
+    dir_path: &Path,
+    name: &str,
+) -> Result<Option<String>, PlaceError> {
+    let path = dir_path.join(name);
+    let Some(bytes) = read_checked_bytes(
+        ops,
+        dir,
+        dir_path,
+        name,
+        MAX_CONFIG_BYTES,
+        |path, problems| PlaceError::Unprotected { path, problems },
+    )?
+    else {
+        return Ok(None);
+    };
     let text = String::from_utf8(bytes).map_err(|_| ConfigError::Parse {
         path,
         message: "UTF-8 ではありません".to_string(),
@@ -629,15 +682,15 @@ fn check_path_form(path: &Path) -> Result<(), PlaceError> {
     }
 }
 
-/// 保護を確かめてから設定を読む（モジュール doc「どこを読むか」「確かめること」）。
-/// `program_data` は既定の置き場を使うときだけ要る。確かめたフォルダは握ったまま返す
-/// （[`PlaceHold`]。呼ぶ側は DB を使い終えるまで持つ）。
-pub fn load_protected<O: PlaceOps>(
-    ops: &O,
+/// 設定ファイルの場所（フォルダ・名前・無ければ断るか・既定のデータのフォルダ）。
+type ConfigLocation = (PathBuf, String, bool, Option<PathBuf>);
+
+/// コマンドラインの指定から設定ファイルの場所を決める（モジュール doc「どこを読むか」）。
+fn config_location(
     cli: &CliArgs,
     program_data: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<(Config, PlaceHold<O::Dir>), PlaceError> {
-    let (config_dir, config_name, required, default_data_dir) = match (&cli.config, &cli.data_dir) {
+) -> Result<ConfigLocation, PlaceError> {
+    Ok(match (&cli.config, &cli.data_dir) {
         (Some(path), _) => {
             check_path_form(path)?;
             let (Some(dir), Some(name)) = (
@@ -666,8 +719,27 @@ pub fn load_protected<O: PlaceOps>(
                 Some(place),
             )
         }
-    };
+    })
+}
 
+/// 置き場のフォルダ（設定ファイルのフォルダ。`--config` ならその親、`--data-dir` ならその
+/// フォルダ、どちらも無ければ既定の置き場）。TLS の `tls\` はここに置く（[`tls`]）。
+pub fn place_dir(
+    cli: &CliArgs,
+    program_data: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, PlaceError> {
+    config_location(cli, program_data).map(|(dir, ..)| dir)
+}
+
+/// 保護を確かめてから設定を読む（モジュール doc「どこを読むか」「確かめること」）。
+/// `program_data` は既定の置き場を使うときだけ要る。確かめたフォルダは握ったまま返す
+/// （[`PlaceHold`]。呼ぶ側は DB を使い終えるまで持つ）。
+pub fn load_protected<O: PlaceOps>(
+    ops: &O,
+    cli: &CliArgs,
+    program_data: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(Config, PlaceHold<O::Dir>), PlaceError> {
+    let (config_dir, config_name, required, default_data_dir) = config_location(cli, program_data)?;
     let dir = check_dir(ops, &config_dir)?;
     check_children(ops, &dir, &config_dir)?;
     let text = read_checked_file(ops, &dir, &config_dir, &config_name)?;
@@ -1236,6 +1308,8 @@ pub mod win {
         Ok(lines)
     }
 }
+
+pub mod tls;
 
 #[cfg(test)]
 mod tests;

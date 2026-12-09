@@ -10,6 +10,10 @@
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server restore --from <バックアップのファイル>
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
+//! banto-alarm-server prepare-tls [--dns <名前>]... [--ip <IPv4>]... [--replace]
+//!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
+//! banto-alarm-server tls-fingerprint
+//!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server install | uninstall | prepare-place      （Windows・管理者）
 //! banto-alarm-server run-service                              （SCM だけが呼ぶ）
 //! ```
@@ -31,6 +35,13 @@
 //!   `banto_alarm_server_core::restore`）。古い順の追いつきの取り手は `history_changed` を
 //!   受けて新しい履歴として取り込み直す。警報サーバーを止めてから実行する（排他で確かめる）。
 //!   サポートする復元はこれだけで、DB のファイルを手でコピーして戻すのはサポートしない。
+//! - `prepare-tls`（管理者、P7b-2）: 待ち受けの TLS の鍵（ECDSA P-256）と自己署名の証明書を、
+//!   置き場の `tls\` に作る（`banto_alarm_server_core::place::tls`）。SAN はコンピューター名
+//!   （`computer_name`）と `--dns`・`--ip` で足したもの。既にあれば断り、`--replace` で置き換える
+//!   （古い指紋と新しい指紋を出す）。最後に読む側と同じ確かめを通してから、SHA-256 の指紋
+//!   （コロン区切りと区切りなし）・SAN・期限を出す。SCADA はこの指紋で固定する。
+//! - `tls-fingerprint`（管理者、P7b-2）: 待ち受けに使う鍵と証明書（設定の `[tls]` があれば
+//!   そちら）を確かめて読み、指紋・SAN・期限を出すだけ。期限切れ・まだ有効でないなら終了コード 1。
 //! - `install` / `uninstall` / `run-service` / `prepare-place`（Windows だけ）: `service` を参照。
 //! - 設定の読み方は `banto_alarm_server_core::config` のモジュール doc。
 //!
@@ -39,6 +50,7 @@
 //! `#[tokio::main]` を使わず素の `main` にしているのは Hub・sink と同じ理由（サービスでは SCM の
 //! 呼ぶ `service_main` の中で別にランタイムを作るため）。
 
+mod computer_name;
 mod password_input;
 #[cfg(windows)]
 mod service;
@@ -51,6 +63,7 @@ use banto_alarm_server_core::config::CliArgs;
 use banto_alarm_server_core::first_admin::{self, NewAdmin};
 use banto_alarm_server_core::place::{self, PlaceGuard, Protection, ALLOW_UNPROTECTED_ARG};
 use banto_alarm_server_core::restore;
+use banto_alarm_server_core::tls_identity::{dedup_sans, identity_lines, SanEntry, Validity};
 use banto_alarm_server_core::{run, Config};
 
 fn main() {
@@ -64,6 +77,14 @@ fn main() {
         Some("restore") => {
             raw.remove(0);
             std::process::exit(restore(raw));
+        }
+        Some("prepare-tls") => {
+            raw.remove(0);
+            std::process::exit(prepare_tls(raw));
+        }
+        Some("tls-fingerprint") => {
+            raw.remove(0);
+            std::process::exit(tls_fingerprint(raw));
         }
         #[cfg(windows)]
         Some(
@@ -362,6 +383,242 @@ fn restore(args: Vec<OsString>) -> i32 {
     }
 }
 
+/// `prepare-tls`・`tls-fingerprint` の引数。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TlsArgs {
+    cli: CliArgs,
+    allow_unprotected: bool,
+    dns: Vec<String>,
+    ip: Vec<String>,
+    replace: bool,
+}
+
+/// `prepare-tls`（`prepare` が真）・`tls-fingerprint` の引数を読む。
+fn parse_tls_args(
+    args: impl IntoIterator<Item = OsString>,
+    prepare: bool,
+) -> Result<TlsArgs, String> {
+    let mut parsed = TlsArgs::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some(name @ ("--dns" | "--ip")) if prepare => {
+                let value = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or_else(|| format!("{name} の後に値を書きます"))?;
+                if name == "--dns" {
+                    parsed.dns.push(value);
+                } else {
+                    parsed.ip.push(value);
+                }
+            }
+            Some("--replace") if prepare => {
+                if std::mem::replace(&mut parsed.replace, true) {
+                    return Err("--replace が 2 度あります".to_string());
+                }
+            }
+            Some("--data-dir") => {
+                let value = args.next().ok_or("--data-dir の後にフォルダを書きます")?;
+                set_once(&mut parsed.cli.data_dir, value, "--data-dir")?;
+            }
+            Some("--config") => {
+                let value = args.next().ok_or("--config の後にファイルを書きます")?;
+                set_once(&mut parsed.cli.config, value, "--config")?;
+            }
+            Some(ALLOW_UNPROTECTED_ARG) => set_flag(&mut parsed.allow_unprotected)?,
+            _ => return Err(format!("不明な引数です: '{}'", arg.to_string_lossy())),
+        }
+    }
+    Ok(parsed)
+}
+
+/// 証明書の SAN: コンピューター名（使えない形なら警告して飛ばす）と `--dns`・`--ip`（使えない
+/// 形なら引数の誤り）。
+fn tls_sans(
+    args: &TlsArgs,
+    computer_names: Vec<String>,
+) -> Result<(Vec<SanEntry>, Vec<String>), String> {
+    let mut sans = Vec::new();
+    let mut warnings = Vec::new();
+    for name in computer_names {
+        match SanEntry::dns(&name) {
+            Ok(san) => sans.push(san),
+            Err(reason) => warnings.push(format!(
+                "コンピューター名を SAN に入れられません（{reason}）。--dns で指定します"
+            )),
+        }
+    }
+    for name in &args.dns {
+        sans.push(SanEntry::dns(name)?);
+    }
+    for ip in &args.ip {
+        sans.push(SanEntry::ip(ip)?);
+    }
+    Ok((dedup_sans(sans), warnings))
+}
+
+/// `prepare-tls`。終了コードを返す。
+fn prepare_tls(args: Vec<OsString>) -> i32 {
+    use banto_alarm_server_core::place::tls;
+    let parsed = match parse_tls_args(args, true) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            print_usage();
+            return 2;
+        }
+    };
+    let (sans, warnings) = match tls_sans(&parsed, computer_name::computer_names()) {
+        Ok(found) => found,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            return 2;
+        }
+    };
+    for warning in warnings {
+        eprintln!("banto-alarm-server: 警告: {warning}");
+    }
+    if sans.is_empty() {
+        eprintln!(
+            "banto-alarm-server: 証明書の SAN がありません。--dns <名前> か --ip <IPv4> で指定します。何も作っていません"
+        );
+        return 1;
+    }
+    let protection = protection_of(parsed.allow_unprotected);
+    // 置き場（と中の機微な子・設定）を読む側と同じく確かめ、書き終えるまで握る。
+    let Some((config, place_guard)) = load_config(&parsed.cli, protection) else {
+        return 1;
+    };
+    if let Some(files) = &config.tls {
+        println!(
+            "banto-alarm-server: 注意: 設定の [tls] が管理者の PEM（{}）を指しているので、待ち受けはそちらを使います。\
+             ここで作る置き場の鍵と証明書は、[tls] を消すまで使われません",
+            files.cert.display()
+        );
+    }
+    let place = match place::place_dir(&parsed.cli, program_data) {
+        Ok(place) => place,
+        Err(err) => {
+            for line in err.lines() {
+                eprintln!("banto-alarm-server: {line}");
+            }
+            return 1;
+        }
+    };
+    let request = tls::PrepareRequest {
+        replace: parsed.replace,
+        sans,
+        now_unix: tls::now_unix(),
+    };
+    let prepared = match protection {
+        Protection::Skipped => tls::PlainTlsDir::create_in(&place)
+            .map_err(|err| vec![err])
+            .and_then(|dir| tls::prepare_in(&dir, &request)),
+        Protection::Required => prepare_tls_protected(&place, &request),
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(lines) => {
+            for line in lines {
+                eprintln!("banto-alarm-server: {line}");
+            }
+            return 1;
+        }
+    };
+    // 読む側と同じ確かめ（置き場の鍵と証明書。設定の [tls] は見ない）を通してから報告する。
+    let mut place_config = config.clone();
+    place_config.tls = None;
+    let checked = tls::load_identity(&parsed.cli, &place_config, protection, tls::now_unix())
+        .map_err(|err| err.lines())
+        .and_then(|loaded| {
+            tls::require_valid(&loaded)
+                .map(|()| loaded)
+                .map_err(|reason| vec![reason])
+        });
+    drop(place_guard);
+    match checked {
+        Ok(loaded) => {
+            for line in tls::prepared_lines(&prepared, &loaded) {
+                println!("banto-alarm-server: {line}");
+            }
+            0
+        }
+        Err(lines) => {
+            eprintln!("banto-alarm-server: 鍵と証明書を書きましたが、読む側の確かめに通りません:");
+            for line in lines {
+                eprintln!("banto-alarm-server: {line}");
+            }
+            1
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prepare_tls_protected(
+    place: &std::path::Path,
+    request: &banto_alarm_server_core::place::tls::PrepareRequest,
+) -> Result<banto_alarm_server_core::place::tls::Prepared, Vec<String>> {
+    banto_alarm_server_core::place::tls::win::prepare_tls_protected(place, request)
+}
+
+#[cfg(not(windows))]
+fn prepare_tls_protected(
+    _place: &std::path::Path,
+    _request: &banto_alarm_server_core::place::tls::PrepareRequest,
+) -> Result<banto_alarm_server_core::place::tls::Prepared, Vec<String>> {
+    Err(place::PlaceError::UnsupportedPlatform.lines())
+}
+
+/// 既定の置き場の ProgramData（Windows だけ）。
+fn program_data() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        place::win::program_data()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("ProgramData は Windows だけです".to_string())
+    }
+}
+
+/// `tls-fingerprint`。終了コードを返す。
+fn tls_fingerprint(args: Vec<OsString>) -> i32 {
+    use banto_alarm_server_core::place::tls;
+    let parsed = match parse_tls_args(args, false) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            print_usage();
+            return 2;
+        }
+    };
+    let protection = protection_of(parsed.allow_unprotected);
+    let Some((config, place_guard)) = load_config(&parsed.cli, protection) else {
+        return 1;
+    };
+    let loaded = tls::load_identity(&parsed.cli, &config, protection, tls::now_unix());
+    drop(place_guard);
+    match loaded {
+        Ok(loaded) => {
+            println!("banto-alarm-server: 証明書: {}", loaded.cert_path.display());
+            for line in identity_lines(&loaded.identity) {
+                println!("banto-alarm-server: {line}");
+            }
+            match loaded.identity.validity {
+                Validity::Valid | Validity::ExpiresSoon { .. } => 0,
+                Validity::Expired | Validity::NotYetValid => 1,
+            }
+        }
+        Err(err) => {
+            for line in err.lines() {
+                eprintln!("banto-alarm-server: {line}");
+            }
+            1
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "使い方: banto-alarm-server [run] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
@@ -371,6 +628,12 @@ fn print_usage() {
     );
     eprintln!(
         "        banto-alarm-server restore --from <バックアップのファイル> [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
+    );
+    eprintln!(
+        "        banto-alarm-server prepare-tls [--dns <名前>]... [--ip <IPv4>]... [--replace] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
+    );
+    eprintln!(
+        "        banto-alarm-server tls-fingerprint [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
     );
     #[cfg(windows)]
     eprintln!("        banto-alarm-server install | uninstall | prepare-place");
@@ -391,6 +654,10 @@ fn print_usage() {
     eprintln!(
         "  create-admin        端末なら入力を表示せず 2 回尋ねます。< password.txt はファイルから（UTF-8、BOM は有無どちらでも可。末尾の改行 1 つは除き、ほかの空白は一部）"
     );
+    eprintln!(
+        "  prepare-tls         待ち受けの TLS の鍵と自己署名の証明書を置き場の tls に作り、SHA-256 の指紋を出す（管理者。SAN はコンピューター名と --dns・--ip。既にあれば --replace で置き換え）"
+    );
+    eprintln!("  tls-fingerprint     待ち受けに使う証明書の指紋・SAN・期限を出す（管理者）");
     #[cfg(windows)]
     {
         eprintln!("  install             置き場を整えて Windows サービス BantoAlarmServer を登録（管理者）");
@@ -514,6 +781,64 @@ mod tests {
         assert!(parse(&["--from"]).is_err());
         assert!(parse(&["--from", "a", "--from", "b"]).is_err());
         assert!(parse(&["--from", "a", "run"]).is_err());
+    }
+
+    #[test]
+    fn the_tls_arguments_are_read() {
+        let parse =
+            |args: &[&str], prepare| parse_tls_args(args.iter().map(OsString::from), prepare);
+        let args = parse(
+            &[
+                "--dns",
+                "a.example",
+                "--ip",
+                "10.0.0.1",
+                "--dns",
+                "b",
+                "--replace",
+                "--data-dir",
+                "d",
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(args.dns, vec!["a.example", "b"]);
+        assert_eq!(args.ip, vec!["10.0.0.1"]);
+        assert!(args.replace);
+        assert_eq!(args.cli.data_dir, Some(PathBuf::from("d")));
+        assert!(parse(&["--replace", "--replace"], true).is_err());
+        assert!(parse(&["--dns"], true).is_err());
+        // tls-fingerprint は作り方の引数を取らない。
+        assert!(parse(&["--replace"], false).is_err());
+        assert!(parse(&["--dns", "a"], false).is_err());
+        assert!(
+            parse(&["--allow-unprotected-place", "--data-dir", "d"], false)
+                .unwrap()
+                .allow_unprotected
+        );
+    }
+
+    #[test]
+    fn the_sans_are_the_computer_name_and_the_arguments() {
+        let args = TlsArgs {
+            dns: vec!["Alarm.Example".into()],
+            ip: vec!["10.0.0.1".into()],
+            ..TlsArgs::default()
+        };
+        let (sans, warnings) =
+            tls_sans(&args, vec!["PC-01".into(), "alarm.example".into()]).unwrap();
+        assert!(warnings.is_empty());
+        let names: Vec<String> = sans.iter().map(ToString::to_string).collect();
+        assert_eq!(names, vec!["DNS:pc-01", "DNS:alarm.example", "IP:10.0.0.1"]);
+        // 使えないコンピューター名は警告して飛ばし、使えない引数は誤り。
+        let (sans, warnings) = tls_sans(&TlsArgs::default(), vec!["PC_01".into()]).unwrap();
+        assert!(sans.is_empty());
+        assert_eq!(warnings.len(), 1);
+        let bad = TlsArgs {
+            ip: vec!["0.0.0.0".into()],
+            ..TlsArgs::default()
+        };
+        assert!(tls_sans(&bad, Vec::new()).is_err());
     }
 
     #[test]
