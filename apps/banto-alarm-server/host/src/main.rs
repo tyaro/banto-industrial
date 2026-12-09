@@ -14,6 +14,8 @@
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server tls-fingerprint
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
+//! banto-alarm-server check | backup
+//!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server install | uninstall | prepare-place      （Windows・管理者）
 //! banto-alarm-server run-service                              （SCM だけが呼ぶ）
 //! ```
@@ -47,6 +49,18 @@
 //!   （コロン区切りと区切りなし）・SAN・期限を出す。SCADA はこの指紋で固定する。
 //! - `tls-fingerprint`（管理者、P7b-2）: 待ち受けに使う鍵と証明書（設定の `[tls]` があれば
 //!   そちら）を確かめて読み、指紋・SAN・期限を出すだけ。期限切れ・まだ有効でないなら終了コード 1。
+//! - `check`（管理者、P7c-1 のオーナーのレビュー）: 更新の前に、**サービスを止めずに**この版で
+//!   起動できるかを確かめる。設定と置き場の保護（`place::load`。属性と記述子だけを読む開き方
+//!   なので動いているサービスと両立する）、`tls_listen` があれば身元の期限、DB に migration を
+//!   新しく当てるか（`banto_alarm_server_core::update::migration_plan`。読み取り専用の接続で
+//!   DB を書き換えない）を確かめ、理由を行で出す。`db-migration=<none|apply|unknown|new-db|refused>`
+//!   の行はインストーラが読む（`none`・`new-db` 以外は止めた後に `backup` で控えを取る）。
+//!   終了コード: 0 = この版で起動できる、1 = 起動できない（TLS の期限・この版より新しい DB）、
+//!   2 = 引数の誤り・置き場と設定。何も変えない。
+//! - `backup`（管理者、同じ）: 止まっている警報サーバーの DB の控えを `backups\alarm-server.db\`
+//!   に作る（`update::run_backup`。migration は当てない。動いていれば排他で断る）。控えのパスを
+//!   `backup-file=<パス>` の行で出す（DB が無ければ `backup-file=none`）。戻すのは旧い exe の
+//!   `restore --from <パス>`。
 //! - `install` / `uninstall` / `run-service` / `prepare-place`（Windows だけ）: `service` を参照。
 //! - 設定の読み方は `banto_alarm_server_core::config` のモジュール doc。
 //!
@@ -71,6 +85,7 @@ use banto_alarm_server_core::restore;
 use banto_alarm_server_core::tls_identity::{
     dedup_sans, identity_lines, loopback_sans, CheckedIdentity, SanEntry, Validity,
 };
+use banto_alarm_server_core::update::{self, MigrationPlan};
 use banto_alarm_server_core::{run, Config};
 
 fn main() {
@@ -92,6 +107,14 @@ fn main() {
         Some("tls-fingerprint") => {
             raw.remove(0);
             std::process::exit(tls_fingerprint(raw));
+        }
+        Some("check") => {
+            raw.remove(0);
+            std::process::exit(check(raw));
+        }
+        Some("backup") => {
+            raw.remove(0);
+            std::process::exit(backup(raw));
         }
         #[cfg(windows)]
         Some(
@@ -683,6 +706,131 @@ fn tls_fingerprint(args: Vec<OsString>) -> i32 {
     }
 }
 
+/// `check`・`backup` の引数（置き場の引数だけ。`run` は取らない）。
+fn parse_place_args(args: Vec<OsString>) -> Result<(CliArgs, Protection), String> {
+    if args.first().and_then(|arg| arg.to_str()) == Some("run") {
+        return Err("不明な引数です: 'run'".to_string());
+    }
+    parse_args(args)
+}
+
+/// `check`（モジュール doc）。何も変えない。終了コードを返す。
+fn check(args: Vec<OsString>) -> i32 {
+    use banto_alarm_server_core::place::tls;
+    let (cli, protection) = match parse_place_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            print_usage();
+            return 2;
+        }
+    };
+    let Some((config, place_guard)) = load_config(&cli, protection) else {
+        eprintln!("banto-alarm-server: check: NG（置き場か設定を直すまで、この版は起動しません。何も変えていません）");
+        return 2;
+    };
+    println!(
+        "banto-alarm-server: check: 設定と置き場: OK（データのフォルダ: {}）",
+        config.data_dir.display()
+    );
+    let mut startable = true;
+    if config.tls_listen.is_none() {
+        println!("banto-alarm-server: check: TLS の待ち受け: なし（tls_listen が無い）");
+    } else {
+        match tls::listen_identity(&cli, &config, protection, tls::now_unix()) {
+            Ok(Some(loaded)) => {
+                println!(
+                    "banto-alarm-server: check: TLS の待ち受け: OK（証明書: {}）",
+                    loaded.cert_path.display()
+                );
+                for line in identity_lines(&loaded.identity) {
+                    println!("banto-alarm-server: check: {line}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                for line in err.lines() {
+                    eprintln!("banto-alarm-server: check: {line}");
+                }
+                startable = false;
+            }
+        }
+    }
+    if !confirm_place(&place_guard) {
+        return 2;
+    }
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("banto-alarm-server: tokio のランタイムを作れません: {err}");
+            return 1;
+        }
+    };
+    let plan = runtime.block_on(update::migration_plan(&config.data_dir));
+    drop(place_guard);
+    if matches!(plan, MigrationPlan::Refused(_)) {
+        eprintln!("banto-alarm-server: check: {}", plan.line());
+        startable = false;
+    } else {
+        println!("banto-alarm-server: check: {}", plan.line());
+    }
+    if startable {
+        println!("banto-alarm-server: check: OK（この版で起動できます。何も変えていません）");
+        0
+    } else {
+        eprintln!(
+            "banto-alarm-server: check: NG（この版ではこのまま起動できません。何も変えていません）"
+        );
+        1
+    }
+}
+
+/// `backup`（モジュール doc）。終了コードを返す。
+fn backup(args: Vec<OsString>) -> i32 {
+    let (cli, protection) = match parse_place_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            print_usage();
+            return 2;
+        }
+    };
+    // 確かめた握りは控えを書き終えるまで持つ（`place` のモジュール doc「使い終えるまで握る」）。
+    let Some((config, place_guard)) = load_config(&cli, protection) else {
+        return 1;
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("banto-alarm-server: tokio のランタイムを作れません: {err}");
+            return 1;
+        }
+    };
+    if !confirm_place(&place_guard) {
+        return 1;
+    }
+    let made = runtime.block_on(update::run_backup(&config.data_dir));
+    drop(place_guard);
+    match made {
+        Ok(Some(file)) => {
+            println!("banto-alarm-server: backup-file={}", file.display());
+            println!(
+                "banto-alarm-server: DB の控えを作りました（migration は当てていません）。戻すときは止めてから `banto-alarm-server restore --from <このファイル>` を実行します"
+            );
+            0
+        }
+        Ok(None) => {
+            println!("banto-alarm-server: backup-file=none");
+            println!("banto-alarm-server: DB がまだ無いので、控えは作っていません");
+            0
+        }
+        Err(err) => {
+            eprintln!("banto-alarm-server: {err}");
+            1
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "使い方: banto-alarm-server [run] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
@@ -722,6 +870,15 @@ fn print_usage() {
         "  prepare-tls         待ち受けの TLS の鍵と自己署名の証明書を置き場の tls に作り、SHA-256 の指紋を出す（管理者。SAN はコンピューター名と --dns・--ip。既にあれば --replace で置き換え。--if-missing は揃っていれば何も変えず指紋を出す）"
     );
     eprintln!("  tls-fingerprint     待ち受けに使う証明書の指紋・SAN・期限を出す（管理者）");
+    eprintln!(
+        "        banto-alarm-server check | backup [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
+    );
+    eprintln!(
+        "  check               更新の前に、サービスを止めずにこの版で起動できるか（置き場・設定・TLS の期限・DB の migration）を確かめる（管理者。何も変えない。db-migration= の行を出す）"
+    );
+    eprintln!(
+        "  backup              止まっている警報サーバーの DB の控えを backups に作り、backup-file= の行で出す（管理者。migration は当てない）"
+    );
     #[cfg(windows)]
     {
         eprintln!("  install             置き場を整えて Windows サービス BantoAlarmServer を登録（管理者）");

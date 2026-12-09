@@ -383,3 +383,116 @@ fn tls_prepare_if_missing_creates_once_and_keeps_an_existing_identity() {
     assert_eq!(broken.status.code(), Some(1));
     assert!(!place.join("tls").join("alarm-server.crt").exists());
 }
+
+#[test]
+fn check_reports_the_migration_plan_and_backup_makes_a_copy_that_restore_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let run = |command: &str, extra: &[&std::ffi::OsStr]| {
+        exe()
+            .arg(command)
+            .args(extra)
+            .arg(UNPROTECTED)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .output()
+            .unwrap()
+    };
+    let text = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    // DB がまだ無い: 起動できる・控えは要らない。
+    let fresh = run("check", &[]);
+    assert_eq!(fresh.status.code(), Some(0), "{}", text(&fresh));
+    assert!(
+        text(&fresh).contains("db-migration=new-db"),
+        "{}",
+        text(&fresh)
+    );
+    let none = run("backup", &[]);
+    assert_eq!(none.status.code(), Some(0), "{}", text(&none));
+    assert!(text(&none).contains("backup-file=none"));
+
+    // この版で作った DB: 当てる migration は無い。
+    let mut child = exe()
+        .args([
+            "create-admin",
+            "--username",
+            "owner",
+            UNPROTECTED,
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"owner-password-1\n")
+        .unwrap();
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(0));
+    let current = run("check", &[]);
+    assert_eq!(current.status.code(), Some(0), "{}", text(&current));
+    assert!(
+        text(&current).contains("db-migration=none"),
+        "{}",
+        text(&current)
+    );
+
+    // 控えを作り、その控えを restore で戻せる。
+    let made = run("backup", &[]);
+    assert_eq!(made.status.code(), Some(0), "{}", text(&made));
+    let stdout = String::from_utf8_lossy(&made.stdout).into_owned();
+    let file = stdout
+        .lines()
+        .find_map(|line| line.split("backup-file=").nth(1))
+        .map(|path| std::path::PathBuf::from(path.trim()))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(file.is_file(), "{file:?}");
+    assert!(file.starts_with(data_dir.join("backups")), "{file:?}");
+    let restored = run(
+        "restore",
+        &[std::ffi::OsStr::new("--from"), file.as_os_str()],
+    );
+    assert_eq!(restored.status.code(), Some(0), "{}", text(&restored));
+
+    // tls_listen があるのに身元が無ければ、起動できない（1）。何も作らない。
+    let config = dir.path().join("banto-alarm-server.toml");
+    std::fs::write(&config, "tls_listen = \"127.0.0.1:0\"\n").unwrap();
+    let no_identity = exe()
+        .args(["check", UNPROTECTED, "--data-dir"])
+        .arg(&data_dir)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert_eq!(no_identity.status.code(), Some(1), "{}", text(&no_identity));
+    assert!(
+        text(&no_identity).contains("check: NG"),
+        "{}",
+        text(&no_identity)
+    );
+    assert!(!data_dir.join("tls").exists());
+
+    // 引数の誤り・保護されていない置き場は 2。
+    assert_eq!(
+        run("check", &[std::ffi::OsStr::new("run")]).status.code(),
+        Some(2)
+    );
+    let unprotected = exe()
+        .arg("check")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .output()
+        .unwrap();
+    assert_eq!(unprotected.status.code(), Some(2), "{}", text(&unprotected));
+}
