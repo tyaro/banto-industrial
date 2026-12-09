@@ -694,11 +694,11 @@ async fn a_plc_that_stops_answering_makes_the_alarm_unavailable_and_it_resumes_a
         .find(|e| e["kind"] == "occurred")
         .expect("発報のイベント")
         .clone();
-    // 今の実装の規則（runtime.rs のモジュール doc「評価不能の間に変わった印」）: 印は Engine
-    // 単位の評価不能（Hub との通信断など）が明けた後だけに付ける。PLC の通信断は Hub が
-    // 品質で知らせる condition 単位の評価不能なので、戻った後の発報に印は付かない。
-    assert!(
-        occurred["detail"].get("changedWhileUnavailable").is_none(),
+    // PLC の通信断（Hub が品質で知らせる condition 単位の評価不能）の間に変わった値なので、
+    // 戻った後の発報に印が付く（2026-12-09 オーナー決定。runtime.rs のモジュール doc
+    // 「評価不能の間に変わった印」）。
+    assert_eq!(
+        occurred["detail"]["changedWhileUnavailable"], true,
         "{occurred}"
     );
     // Engine 単位では動作中のまま（Hub とはつながっている）。
@@ -712,6 +712,16 @@ async fn a_plc_that_stops_answering_makes_the_alarm_unavailable_and_it_resumes_a
     assert_eq!(
         history_kinds(addr, &plant.key).await,
         ["occurred", "returned"]
+    );
+    // 戻った後の 2 回目の遷移は判定できる間の変化なので、印は付かない。
+    let returned = taker
+        .events
+        .iter()
+        .find(|e| e["kind"] == "returned")
+        .expect("復帰のイベント");
+    assert!(
+        returned["detail"].get("changedWhileUnavailable").is_none(),
+        "{returned}"
     );
     taker.close().await;
     plant.shutdown().await;

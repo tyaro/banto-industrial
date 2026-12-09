@@ -57,6 +57,13 @@
 //! 発生待ち・復帰待ち（on/off delay）が始まったら、待ちが成立する（そのイベントに印が
 //! 付く）か取り消されるまで引き継ぐ（PR #1484 のレビュー）。
 //!
+//! condition 単位の評価不能（PLC の通信断で Hub が Stale・Bad を知らせるなど）でも同じ印を
+//! 付ける（2026-12-09 オーナー決定、P6a）。判定できていた condition が初期値待ち以外の
+//! 理由で評価不能になった確定のときに付け（[`entered_unavailable`]）、外すのは Engine 単位と
+//! 同じ `retain_marks`。起動・定義の変更の後に一度も判定できていない condition は初期値待ちと
+//! 同じ扱いで付けない。印は保存しない（Engine 単位と同じ）。再起動の後は、起動の直後の
+//! 未接続（Engine 単位）が明けたときに全 condition に付く（設計 §7.1「P3b で決めたこと」）。
+//!
 //! ## 照合し直し（P3b、PR #1484 のレビュー）
 //!
 //! 起動の直後と、Engine 単位の評価不能が明けたとき（Live を保存したとき。再接続・
@@ -176,8 +183,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use banto_alarm::{
-    AckOutcome, ConditionSpec, DefineError, EndReason, Engine, EngineUnavailable, Event, EventKind,
-    Input, LastState, Now, Quality, Sample, Session, StepError, TagValue,
+    AckOutcome, ConditionSpec, ConditionState, DefineError, EndReason, Engine, EngineUnavailable,
+    Event, EventKind, Input, LastState, Now, Quality, Sample, Session, StepError, TagValue,
+    Unavailable,
 };
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -497,6 +505,32 @@ fn retain_marks(marks: &mut BTreeSet<String>, engine: &Engine) {
             .condition(id)
             .is_some_and(|c| c.state.unavailable.is_some() || c.state.timer.is_some())
     });
+}
+
+/// この遷移で condition 単位の評価不能に入った condition（モジュール doc「印」）。確定の前に
+/// 判定できていた（`unavailable` が無かった）condition が、初期値待ち以外の理由（品質の不良・
+/// stale・欠け・未解決・型の不一致・非有限）で評価不能になったものだけ。初期値待ちから
+/// そのまま別の理由へ移った condition（起動・定義の変更の後に一度も判定できていない）は
+/// 初期値待ちと同じ扱いで付けない。Engine 単位の評価不能が明けた後は全部に付け直すので
+/// （[`AlarmRuntime::after_commit`]）、その間の物はそちらで付いている。
+fn entered_unavailable(
+    engine: &Engine,
+    next: &BTreeMap<String, Option<ConditionState>>,
+) -> Vec<String> {
+    next.iter()
+        .filter(|(id, state)| {
+            let entered = state.as_ref().is_some_and(|state| {
+                state
+                    .unavailable
+                    .is_some_and(|reason| reason != Unavailable::InitialValue)
+            });
+            entered
+                && engine
+                    .condition(id)
+                    .is_some_and(|current| current.state.unavailable.is_none())
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// 単調時計の起点と壁時計。
@@ -996,8 +1030,12 @@ impl AlarmRuntime {
         let ack = transition.ack;
         let changed = transition.changed;
         let conditions = transition.conditions.keys().cloned().collect();
+        let entered = entered_unavailable(&self.engine, &transition.conditions);
         self.engine.commit(transition);
         self.record_rows(states);
+        // condition 単位で評価不能になった condition に印を付ける（モジュール doc「印」）。
+        // 外すのは Engine 単位と同じく `after_commit` の `retain_marks`。
+        self.while_unavailable.extend(entered);
         let wrote = stored.is_some();
         Ok(Committed {
             ack,
@@ -1824,5 +1862,76 @@ mod tests {
         assert!(engine.condition("b").unwrap().state.active);
         retain_marks(&mut marks, &engine);
         assert!(marks.is_empty(), "{marks:?}");
+    }
+
+    fn sample(tag: &str, value: Option<bool>, quality: Quality, resolved: bool) -> Input {
+        AlarmInput::value(
+            0,
+            HubValue {
+                tag: tag.into(),
+                value: value.map(TagValue::Bool),
+                quality,
+                source_timestamp_ms: None,
+                resolved,
+            },
+        )
+        .to_engine_input()
+    }
+
+    /// condition 単位の評価不能に入ったら印を付ける（2026-12-09 オーナー決定）。判定できて
+    /// いた condition が初期値待ち以外の理由で評価不能になったときだけで、初期値待ちから
+    /// そのまま別の理由へ移ったもの・評価不能の理由が変わっただけのものは付けない。
+    #[test]
+    fn a_condition_that_becomes_unavailable_after_a_judged_value_is_marked() {
+        let mut engine = Engine::new(Session {
+            id: "session".into(),
+            generation: 1,
+        });
+        for (id, tag) in [("a", "T1"), ("b", "T2")] {
+            let spec = ConditionSpec {
+                source: banto_alarm::Source::Bit {
+                    tag: tag.into(),
+                    active_when: true,
+                },
+                on_delay_ms: 0,
+                off_delay_ms: 0,
+                ack_mode: banto_alarm::AckMode::Manual,
+            };
+            engine.define(id, spec).unwrap();
+        }
+        let entered = |engine: &Engine, input: &Input| {
+            let mut ids = || "occurrence".to_owned();
+            let transition = engine.step(now(10), input, &mut ids).unwrap();
+            entered_unavailable(engine, &transition.conditions)
+        };
+
+        // 一度も判定できていない（初期値待ちから）なら、どの理由でも付けない。
+        for input in [
+            sample("T1", Some(true), Quality::Stale, true),
+            sample("T1", Some(true), Quality::Bad, true),
+            sample("T1", None, Quality::Good, false),
+        ] {
+            assert!(entered(&engine, &input).is_empty(), "{input:?}");
+        }
+
+        step(&mut engine, 10, &bit_value("T1", false));
+        for input in [
+            sample("T1", Some(false), Quality::Stale, true),
+            sample("T1", Some(false), Quality::Bad, true),
+            sample("T1", None, Quality::Good, true),
+            sample("T1", None, Quality::Good, false),
+        ] {
+            assert_eq!(entered(&engine, &input), vec!["a".to_owned()], "{input:?}");
+        }
+
+        // 評価不能の理由が変わっただけなら付け直さない（付いた印は残っている）。
+        step(
+            &mut engine,
+            20,
+            &sample("T1", Some(false), Quality::Stale, true),
+        );
+        assert!(entered(&engine, &sample("T1", Some(false), Quality::Bad, true)).is_empty());
+        // 判定できる値に戻るのは入るのではない。
+        assert!(entered(&engine, &bit_value("T1", true)).is_empty());
     }
 }

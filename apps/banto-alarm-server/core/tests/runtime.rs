@@ -801,6 +801,88 @@ async fn the_mark_follows_the_delay_started_by_the_first_good_value() {
     assert!(!last.1, "{rows:?}");
 }
 
+// ---- condition 単位の評価不能の印（2026-12-09 オーナー決定、P6a） ----
+
+/// PLC の通信断（Hub が Stale で知らせる）の間に立ったビットで、戻った後に発報したら印が
+/// 付き、その後の遷移には付かない。
+#[tokio::test]
+async fn a_change_during_a_stale_value_is_marked_and_the_next_change_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(false)).await.unwrap();
+    rt.process(at(20), &value_q(Quality::Stale, Some(false)))
+        .await
+        .unwrap();
+    rt.process(at(30), &value_q(Quality::Bad, None))
+        .await
+        .unwrap();
+    rt.process(at(40), &value(true)).await.unwrap();
+    rt.process(at(50), &value(false)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "occurred"), [true], "{rows:?}");
+    assert_eq!(marked_of(&rows, "returned"), [false], "{rows:?}");
+}
+
+/// 断の前後で値が同じなら遷移は起きず、印の付いたイベントは出ない。印も外れる。
+#[tokio::test]
+async fn the_same_value_before_and_after_a_stale_value_writes_no_marked_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value(true)).await.unwrap();
+    rt.process(at(20), &value_q(Quality::Stale, Some(true)))
+        .await
+        .unwrap();
+    rt.process(at(30), &value(true)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert!(rows.iter().all(|row| !row.1), "{rows:?}");
+    assert_eq!(marked_of(&rows, "occurred"), [false], "{rows:?}");
+
+    // 印は外れているので、後の復帰にも付かない。
+    rt.process(at(40), &value(false)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "returned"), [false], "{rows:?}");
+}
+
+/// 一度も判定できていない condition（起動の直後）が Stale から戻っても印は付けない
+/// （初期値待ちと同じ扱い）。
+#[tokio::test]
+async fn a_stale_value_before_the_first_judged_value_is_not_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(0, AckMode::Manual)).await;
+    rt.process(at(10), &value_q(Quality::Stale, Some(true)))
+        .await
+        .unwrap();
+    rt.process(at(20), &value(true)).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "occurred"), [false], "{rows:?}");
+}
+
+/// 戻った値で始まった発生待ち（onDelay）が再開をまたいで満了したら、その発報に印が付き、
+/// 後の遷移には付かない。
+#[tokio::test]
+async fn the_mark_of_a_stale_value_follows_the_delay_started_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(dir.path()).await;
+    let mut rt = runtime(&pool, &session, &bit(1_000, AckMode::Manual)).await;
+    rt.process(at(0), &value(false)).await.unwrap();
+    rt.process(at(100), &value_q(Quality::Stale, Some(false)))
+        .await
+        .unwrap();
+    rt.process(at(200), &value(true)).await.unwrap();
+    assert_eq!(rt.engine().next_due_ms(), Some(1_200));
+    rt.process(at(1_200), &Input::TimerExpired).await.unwrap();
+    rt.process(at(1_300), &value(false)).await.unwrap();
+    rt.process(at(1_400), &value(true)).await.unwrap();
+    rt.process(at(2_400), &Input::TimerExpired).await.unwrap();
+    let rows = marks(&pool).await;
+    assert_eq!(marked_of(&rows, "occurred"), [true], "{rows:?}");
+    assert_eq!(marked_of(&rows, "returned"), [false], "{rows:?}");
+    assert_eq!(marked_of(&rows, "reoccurred"), [false], "{rows:?}");
+}
+
 #[tokio::test]
 async fn a_bad_value_ends_reconciling_and_is_counted_apart_from_the_engine_state() {
     let dir = tempfile::tempdir().unwrap();
