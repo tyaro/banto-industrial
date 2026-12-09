@@ -598,11 +598,7 @@ impl AlarmRuntime {
         result
     }
 
-    async fn try_process(
-        &mut self,
-        now: Now,
-        input: &Input,
-    ) -> Result<Committed, ProcessError> {
+    async fn try_process(&mut self, now: Now, input: &Input) -> Result<Committed, ProcessError> {
         // 新しい occurrence の id は UUID v7（設計 §4.1）。乱数が取れなければ確定しない。
         let mut random_error = None;
         let mut ids = || {

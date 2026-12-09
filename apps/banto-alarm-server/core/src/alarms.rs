@@ -28,7 +28,9 @@
 //!
 //! 判定の task は配信を待たない（broadcast、溜めは [`crate::runtime::UPDATES_CAPACITY`]）。
 //! 受け手がそれより遅れたら、溜めずに `{"type":"resync","reason":"lagged"}` を送って
-//! 1013（Try Again Later）で閉じる。1 つの送りが [`SEND_TIMEOUT`] を超えても閉じる。受け手は
+//! 1013（Try Again Later）で閉じる（連番を飛ばして送り続ける形は取らない: 飛びの後の
+//! `change` だけでは飛んだ間の condition が分からず、どのみち取り直すため）。送る直前に
+//! 連番の飛びを見つけたときも同じく `"reason":"gap"` で閉じる。1 つの送りが [`SEND_TIMEOUT`] を超えても閉じる。受け手は
 //! つなぎ直す（最初に snapshot が来る）。
 //!
 //! ## 接続の間
@@ -317,8 +319,8 @@ pub enum Step {
     Send(Update),
     /// 送らない（snapshot に入っている・古い）。
     Skip,
-    /// 遅れた。取り直しを送って閉じる。
-    Resync,
+    /// 遅れた・連番が飛んだ。取り直しを送って閉じる（理由 `lagged`・`gap`）。
+    Resync(&'static str),
     /// 判定の task が止まった。
     Closed,
 }
@@ -330,6 +332,10 @@ pub fn next_step(received: Result<Update, RecvError>, last_seq: &mut u64) -> Ste
         Ok(Update::Change(change)) => {
             if change.seq <= *last_seq {
                 Step::Skip
+            } else if change.seq != *last_seq + 1 {
+                // 判定の task は確定ごとに 1 つずつ送るので、ふつうは起きない（受け手を
+                // 作ってから snapshot を読むため）。起きたら黙って当てず、取り直させる。
+                Step::Resync("gap")
             } else {
                 *last_seq = change.seq;
                 Step::Send(Update::Change(change))
@@ -342,7 +348,7 @@ pub fn next_step(received: Result<Update, RecvError>, last_seq: &mut u64) -> Ste
                 Step::Send(Update::Status(status))
             }
         }
-        Err(RecvError::Lagged(_)) => Step::Resync,
+        Err(RecvError::Lagged(_)) => Step::Resync("lagged"),
         Err(RecvError::Closed) => Step::Closed,
     }
 }
@@ -401,10 +407,7 @@ async fn bearer_from_subprotocol(mut req: Request, next: Next) -> Response {
 }
 
 fn protocol_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(header::SEC_WEBSOCKET_PROTOCOL)?
-        .to_str()
-        .ok()?;
+    let raw = headers.get(header::SEC_WEBSOCKET_PROTOCOL)?.to_str().ok()?;
     let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
     match parts.as_slice() {
         ["bearer", token] if !token.is_empty() => Some((*token).to_owned()),
@@ -452,9 +455,9 @@ async fn run_stream(mut socket: WebSocket, state: AlarmsState, token: Option<Str
                         send(&mut socket, &Outgoing::Status(&status)).await
                     }
                     Step::Skip => Ok(()),
-                    Step::Resync => {
-                        if send(&mut socket, &Outgoing::Resync { reason: "lagged" }).await.is_ok() {
-                            close(&mut socket, CLOSE_RESYNC, "lagged").await;
+                    Step::Resync(reason) => {
+                        if send(&mut socket, &Outgoing::Resync { reason }).await.is_ok() {
+                            close(&mut socket, CLOSE_RESYNC, reason).await;
                         }
                         return;
                     }
@@ -556,6 +559,13 @@ mod tests {
         assert!(matches!(next_step(Ok(change(6)), &mut last), Step::Send(_)));
         assert_eq!(last, 6);
         assert!(matches!(next_step(Ok(status(5)), &mut last), Step::Skip));
+        // 飛んだら取り直させる（当てない）。
+        let mut gapped = 6;
+        assert!(matches!(
+            next_step(Ok(change(8)), &mut gapped),
+            Step::Resync("gap")
+        ));
+        assert_eq!(gapped, 6);
         assert!(matches!(next_step(Ok(status(6)), &mut last), Step::Send(_)));
         assert_eq!(last, 6);
     }
@@ -565,7 +575,7 @@ mod tests {
         let mut last = 0;
         assert!(matches!(
             next_step(Err(RecvError::Lagged(3)), &mut last),
-            Step::Resync
+            Step::Resync("lagged")
         ));
         assert!(matches!(
             next_step(Err(RecvError::Closed), &mut last),
@@ -580,7 +590,10 @@ mod tests {
             let _ = tx.send(change(seq));
         }
         let mut last = 0;
-        assert!(matches!(next_step(rx.recv().await, &mut last), Step::Resync));
+        assert!(matches!(
+            next_step(rx.recv().await, &mut last),
+            Step::Resync("lagged")
+        ));
     }
 
     #[test]
