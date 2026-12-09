@@ -71,10 +71,14 @@ $copies = [ordered]@{
     'banto-hub-shell.exe' = "banto-hub-shell-v$Version-windows-x86_64.exe"
     'banto-hub-elev.exe'  = "banto-hub-elev-v$Version-windows-x86_64.exe"
     'banto-hub-sink.exe'  = "banto-hub-sink-v$Version-windows-x86_64.exe"
+    # 警報サーバー（#1439 P7c-1）。Hub のインストーラには入れず、単体の exe として置く
+    # （temp-scada のインストーラが同梱して、非対話の手順で登録する）。
+    'banto-alarm-server.exe' = "banto-alarm-server-v$Version-windows-x86_64.exe"
 }
 $cdlaName = 'CDLA-Permissive-2.0.txt'
+$alarmExampleName = 'banto-alarm-server.toml.example'
 $setupName = "BantoHub_${Version}_x64-setup.exe"
-$planned = @($copies.Values) + @($cdlaName)
+$planned = @($copies.Values) + @($cdlaName) + @($alarmExampleName)
 if (-not $SkipInstaller) { $planned += $setupName }
 $planned += 'SHA256SUMS.txt'
 
@@ -117,10 +121,14 @@ try {
     Invoke-Native 'cargo build --release -p banto-hub-sink' {
         cargo build --release -p banto-hub-sink
     }
+    # 警報サーバーの exe（Hub のインストーラには入らない。crt-static は .cargo/config.toml の既定）。
+    Invoke-Native 'cargo build --release -p banto-alarm-server-host' {
+        cargo build --release -p banto-alarm-server-host
+    }
 
     # 4 exe の存在チェック（インストーラ生成ツール自身も同じ確認をするが、
     # ビルド漏れをここでも早期に検出する）。
-    $requiredBinaries = @('banto-hub-shell', 'banto-hub', 'banto-hub-elev', 'banto-hub-sink')
+    $requiredBinaries = @('banto-hub-shell', 'banto-hub', 'banto-hub-elev', 'banto-hub-sink', 'banto-alarm-server')
     $missing = $requiredBinaries | Where-Object { -not (Test-Path (Join-Path $releaseDir "$_.exe")) }
     if ($missing) {
         throw "次の実行ファイルが見つかりません（$releaseDir）: $($missing -join ', ')"
@@ -160,6 +168,14 @@ if (-not (Test-Path -LiteralPath $cdlaLicense -PathType Leaf)) {
 }
 Copy-Item -LiteralPath $cdlaLicense -Destination (Join-Path $OutDir $cdlaName) -Force
 $produced.Add($cdlaName)
+
+# 警報サーバーの設定の雛形（API キーが要るので設定ファイルそのものはインストーラが書かない）。
+$alarmExample = Join-Path $repoRoot 'apps\banto-alarm-server\host\assets\banto-alarm-server.toml.example'
+if (-not (Test-Path -LiteralPath $alarmExample -PathType Leaf)) {
+    throw "警報サーバーの設定の雛形が見つかりません: $alarmExample"
+}
+Copy-Item -LiteralPath $alarmExample -Destination (Join-Path $OutDir $alarmExampleName) -Force
+$produced.Add($alarmExampleName)
 
 if (-not $SkipInstaller) {
     # tauri-bundler の既定命名規則（apps/banto-hub/installer/src/main.rs 参照）。

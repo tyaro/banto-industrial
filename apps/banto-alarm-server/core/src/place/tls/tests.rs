@@ -13,6 +13,8 @@ const NOW: i64 = 1_765_238_400;
 fn request(replace: bool) -> PrepareRequest {
     PrepareRequest {
         replace,
+        if_missing: false,
+        loopback_only: false,
         sans: vec![SanEntry::dns("alarm-pc").unwrap()],
         now_unix: NOW,
     }

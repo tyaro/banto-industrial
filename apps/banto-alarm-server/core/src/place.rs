@@ -59,7 +59,7 @@
 //! | `alarm-server.db-wal`・`-shm` | ファイル | SQLite（WAL） |
 //! | `alarm-server.db-journal` | ファイル | SQLite（ロールバックの journal。WAL でない開き方で残った物） |
 //! | `alarm-server.lock` | ファイル | 二重起動の診断ファイル（`lock`、パスで書く） |
-//! | `backups\`（中のすべて） | 木 | `restore`（`backups\alarm-server.db\` の予約・`pre-restore-*` の控え） |
+//! | `backups\`（中のすべて） | 木 | `restore`（`backups\alarm-server.db\` の予約・`pre-restore-*` の控え）・`backup`（同じフォルダの控え）・`set-aside-db`（`backups\set-aside-<時刻>\` へ退避した DB。[`crate::update`]） |
 //! | `logs\`（中のすべて） | 木 | サービスのログ（`logs\banto-alarm-server-service.log`） |
 //! | `tls\`（中のすべて） | 木 | 待ち受けの TLS の鍵 `alarm-server.key` と証明書 `alarm-server.crt`（P7b-2、[`tls`]） |
 //!
