@@ -1613,7 +1613,7 @@ mod tests {
         );
         assert_eq!(r[2], Ok(()));
         assert!(
-            matches!(&r[3], Err(ItemError::Unsupported(m)) if m.contains("終端の NUL")),
+            matches!(&r[3], Err(ItemError::Unsupported(m)) if m.contains("3 語のタグで 4 バイトまで")),
             "{r:?}"
         );
         assert!(matches!(&r[4], Err(ItemError::Unsupported(_))), "{r:?}");
@@ -1623,20 +1623,23 @@ mod tests {
         assert_eq!(r.len(), 2);
     }
 
-    /// A string fills the tag's words with its NUL; one byte more does not
-    /// fit.
+    /// A string holds at most `words × 2 − 2` bytes (STRING(n) of 041C is
+    /// ambiguous between two n); one byte more is refused before any send.
     #[test]
-    fn a_string_needs_room_for_its_nul() {
+    fn a_string_is_limited_to_words_times_two_minus_two() {
         let mut c = conn("R", "low_high");
-        let items = [item("@S", str_kind(3), Value::Str("abcde".into()))];
+        let ten = "abcdefghij";
+        let items = [item("@S", str_kind(6), Value::Str(ten.into()))];
         sent(c.write_next(&items, None).unwrap());
         let write = sent(
-            c.write_next(&items, Some(&labels_answer(&[(9, &[0; 6])])))
+            c.write_next(&items, Some(&labels_answer(&[(9, &[0; 12])])))
                 .unwrap(),
         );
-        assert_eq!(written(&write), vec![("S".to_owned(), b"abcde\0".to_vec())]);
-        for value in ["abcdef", "a\0b"] {
-            let items = [item("@S", str_kind(3), Value::Str(value.into()))];
+        let mut expect = ten.as_bytes().to_vec();
+        expect.extend([0, 0]);
+        assert_eq!(written(&write), vec![("S".to_owned(), expect)]);
+        for value in ["abcdefghijk", "a\0b"] {
+            let items = [item("@S", str_kind(6), Value::Str(value.into()))];
             let r = done(c.write_next(&items, None).unwrap());
             assert!(matches!(&r[0], Err(ItemError::Unsupported(_))), "{r:?}");
         }

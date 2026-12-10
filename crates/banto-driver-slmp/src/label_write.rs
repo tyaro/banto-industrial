@@ -336,18 +336,21 @@ fn assemble(item: &WriteItem) -> Result<Result<Vec<u8>, ItemError>, FatalError> 
         )));
     }
     if let TagKind::Str { words, encoding } = &spec.kind {
-        // The terminating NUL must fit too (a STRING(n) holds n characters
-        // in (n+1) bytes rounded up to words). The value holds no NUL, and
-        // neither encoding makes a 0x00 byte of any other character, so the
-        // text ends at the first 0x00.
+        // The content is limited to `words × 2 − 2` bytes. 041C returns a
+        // STRING(n) as (n+1) bytes rounded up to words, so a tag of w words
+        // matches both STRING(2w−2) and STRING(2w−1): n cannot be read back,
+        // and only a content that fits the smaller one is safe for both.
+        // The value holds no NUL, and neither encoding makes a 0x00 byte of
+        // any other character, so the text ends at the first 0x00.
         let text = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-        if text >= data.len() {
+        let limit = len.saturating_sub(2);
+        if text > limit {
             let label = match encoding {
                 StringEncoding::Utf8 => "UTF-8",
                 StringEncoding::ShiftJis => "Shift-JIS",
             };
             return Ok(Err(ItemError::Unsupported(format!(
-                "ラベルの文字列は {label} で {text} バイトになり、終端の NUL を含めて {words} 語（{len} バイト）に収まりません"
+                "ラベルの文字列は {words} 語のタグで {limit} バイトまでです（{label} で {text} バイト。PLC の STRING の宣言の長さを確かめられないため、語数×2−2 バイトまでに抑えます）"
             ))));
         }
     }
