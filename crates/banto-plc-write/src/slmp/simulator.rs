@@ -49,6 +49,13 @@ const FRAME_PREFIX_LEN: usize = 15;
 
 const COMMAND_BULK_READ: u16 = 0x0401;
 const COMMAND_BULK_WRITE: u16 = 0x1401;
+/// #1501 段 ②-c: Label Read Random（041C、サブコマンド 0000）。
+const COMMAND_LABEL_READ: u16 = 0x041C;
+
+/// 041C: 名前が 1 つで無いときの終了コード（R08 の実測、native-slmp-label-design.md §9）。
+const END_CODE_LABEL_MISSING: u16 = 0x40C0;
+/// 041C: 複数の名前のどれかが無いときの終了コード（要求全体が断られる）。
+const END_CODE_LABEL_MISSING_IN_BATCH: u16 = 0x4030;
 
 const SUBCOMMAND_BIT_ACCESS: u16 = 0x0001;
 const SUBCOMMAND_R_SERIES: u16 = 0x0002;
@@ -74,6 +81,10 @@ struct State {
     /// see `write_command_count`/`read_command_count`.
     read_commands: usize,
     write_commands: usize,
+    /// #1501 段 ②-c: 041C（ラベルの読出し）の受信数。
+    label_reads: usize,
+    /// #1501 段 ②-c: 小文字にした名前（`@` なし）-> (型 ID, データ)。R08 は大小文字を区別しない。
+    labels: HashMap<String, (u8, Vec<u8>)>,
     /// #605: 直前の要求のサブコマンド。Q のワードは `0x0000`、R のワードは `0x0002`。
     last_subcommand: Option<u16>,
     /// T8 RMW race simulation: a one-shot XOR mask applied to `(device,
@@ -214,6 +225,21 @@ impl Simulator {
     /// the initial read and the confirmation read).
     pub fn read_command_count(&self) -> usize {
         self.state.lock().unwrap().read_commands
+    }
+
+    /// #1501 段 ②-c: ラベルを 1 つ置く。`name` は `@` なしの綴り（`Arr[2].x`）、`type_id` は 041C の
+    /// 応答の型 ID（1〜7・9）、`data` は応答に載るバイト列。照合は ASCII の大小文字を区別しない。
+    pub fn set_label(&self, name: &str, type_id: u8, data: &[u8]) {
+        self.state
+            .lock()
+            .unwrap()
+            .labels
+            .insert(name.to_ascii_lowercase(), (type_id, data.to_vec()));
+    }
+
+    /// 041C を受けた数（[`Self::read_command_count`] の同類。0401 は数えない）。
+    pub fn label_read_count(&self) -> usize {
+        self.state.lock().unwrap().label_reads
     }
 
     /// #605: 直前の要求のサブコマンド。まだ要求が無ければ `None`。
@@ -370,8 +396,69 @@ fn build_response(state: &Arc<Mutex<State>>, route: &Route, command: &[u8]) -> V
             state.write_commands += 1;
             build_write_response(&mut state, route, command)
         }
+        COMMAND_LABEL_READ => {
+            state.label_reads += 1;
+            build_label_read_response(&state, route, command)
+        }
         _ => frame(route, END_CODE_WRONG_COMMAND, &[], state.malformed),
     }
+}
+
+/// 041C の要求（ラベル数・略号数・名前の列）を読み戻す。略号があるもの・形の崩れたものは `None`。
+fn parse_label_names(command: &[u8]) -> Option<Vec<String>> {
+    let le = |at: usize| {
+        Some(u16::from_le_bytes([
+            *command.get(at)?,
+            *command.get(at + 1)?,
+        ]))
+    };
+    if le(2)? != 0 {
+        return None;
+    }
+    let count = usize::from(le(4)?);
+    if le(6)? != 0 {
+        return None;
+    }
+    let mut at = 8;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let units = usize::from(le(at)?);
+        at += 2;
+        let raw = command.get(at..at + units * 2)?;
+        let (pairs, _) = raw.as_chunks::<2>();
+        let utf16: Vec<u16> = pairs.iter().map(|&p| u16::from_le_bytes(p)).collect();
+        names.push(String::from_utf16(&utf16).ok()?);
+        at += units * 2;
+    }
+    (at == command.len()).then_some(names)
+}
+
+/// 041C の応答。R08 に合わせ、名前 1 つで無ければ 0x40C0、複数の中に無い名前があれば 0x4030
+/// （要求全体を断る）。
+fn build_label_read_response(state: &State, route: &Route, command: &[u8]) -> Vec<u8> {
+    let Some(names) = parse_label_names(command) else {
+        return frame(route, END_CODE_WRONG_COMMAND, &[], state.malformed);
+    };
+    let found: Vec<Option<&(u8, Vec<u8>)>> = names
+        .iter()
+        .map(|name| state.labels.get(&name.to_ascii_lowercase()))
+        .collect();
+    if found.iter().any(Option::is_none) {
+        let code = if names.len() == 1 {
+            END_CODE_LABEL_MISSING
+        } else {
+            END_CODE_LABEL_MISSING_IN_BATCH
+        };
+        return frame(route, code, &[], state.malformed);
+    }
+    let mut payload = (names.len() as u16).to_le_bytes().to_vec();
+    for (type_id, data) in found.into_iter().flatten() {
+        payload.push(*type_id);
+        payload.push(0);
+        payload.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        payload.extend_from_slice(data);
+    }
+    frame(route, 0, &payload, state.malformed)
 }
 
 fn build_read_response(state: &State, route: &Route, command: &[u8]) -> Vec<u8> {
@@ -516,4 +603,88 @@ fn frame(route: &Route, end_code: u16, payload: &[u8], malformed: bool) -> Vec<u
     out.extend_from_slice(&end_code.to_le_bytes());
     out.extend_from_slice(payload);
     out
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    fn request(names: &[&str]) -> Vec<u8> {
+        let mut c = COMMAND_LABEL_READ.to_le_bytes().to_vec();
+        c.extend_from_slice(&[0, 0]);
+        c.extend_from_slice(&(names.len() as u16).to_le_bytes());
+        c.extend_from_slice(&[0, 0]);
+        for name in names {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            c.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            c.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        }
+        c
+    }
+
+    fn route() -> Route {
+        Route {
+            serial_id: 1,
+            network_id: 0,
+            pc_id: 0xFF,
+            io_id: 0x03FF,
+            area_id: 0,
+        }
+    }
+
+    /// 応答の `(終了コード, データ部)`。
+    fn answer(state: &State, names: &[&str]) -> (u16, Vec<u8>) {
+        let out = build_label_read_response(state, &route(), &request(names));
+        (u16::from_le_bytes([out[13], out[14]]), out[15..].to_vec())
+    }
+
+    fn state() -> State {
+        let mut state = State::default();
+        state
+            .labels
+            .insert("arr[2].x".to_ascii_lowercase(), (4, vec![0x2e, 0xfb]));
+        state
+            .labels
+            .insert("番号".to_owned(), (2, vec![0x34, 0x12]));
+        state
+    }
+
+    #[test]
+    fn a_known_label_answers_type_and_data() {
+        let (end, data) = answer(&state(), &["Arr[2].x", "番号"]);
+        assert_eq!(end, 0);
+        assert_eq!(data, [2, 0, 4, 0, 2, 0, 0x2e, 0xfb, 2, 0, 2, 0, 0x34, 0x12]);
+    }
+
+    #[test]
+    fn matching_ignores_ascii_case() {
+        let (end, data) = answer(&state(), &["ARR[2].X"]);
+        assert_eq!(end, 0);
+        assert_eq!(data, [1, 0, 4, 0, 2, 0, 0x2e, 0xfb]);
+    }
+
+    #[test]
+    fn a_single_unknown_name_is_0x40c0() {
+        assert_eq!(answer(&state(), &["Nope"]), (0x40C0, vec![]));
+    }
+
+    #[test]
+    fn an_unknown_name_among_several_refuses_the_whole_request_with_0x4030() {
+        assert_eq!(answer(&state(), &["Arr[2].x", "Nope"]), (0x4030, vec![]));
+    }
+
+    #[test]
+    fn set_label_and_the_counter_are_wired_through_the_simulator() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sim = Simulator::start().await;
+            sim.set_label("A.b", 2, &[1, 0]);
+            assert_eq!(sim.label_read_count(), 0);
+            assert!(sim.state.lock().unwrap().labels.contains_key("a.b"));
+            sim.stop();
+        });
+    }
 }

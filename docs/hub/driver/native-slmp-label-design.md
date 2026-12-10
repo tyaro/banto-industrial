@@ -1,6 +1,6 @@
 # ネイティブ SLMP のラベルの読出し（#1501 段 ②・041C）
 
-状態: **実装中**（2026-12-10 オーナー決定: U1・U6・U7・U9。ほかは推奨で進め、実機の結果で見直す）。段 ②-0（R08 で 041C）は済み、結果は §9。②-a（`label.rs` の文法・`supported_kinds` に f64）と ②-b（`label_read.rs` の 041C の組み立てと読み戻し）は実装した。次は ②-c（模擬 PLC・hub の一巡・gx3sim・画面の重なりの判定・ChronoGazer）。
+状態: **実装中**（2026-12-10 オーナー決定: U1・U6・U7・U9。ほかは推奨で進め、実機の結果で見直す）。段 ②-0（R08 で 041C）は済み、結果は §9。②-a（`label.rs` の文法・`supported_kinds` に f64）、②-b（`label_read.rs` の 041C）、②-c1（模擬 PLC の 041C・hub の一巡 `apps/banto-hub/host/tests/native_slmp_labels.rs`・gx3sim の `#[ignore]` の試験）は実装した。次は ②-c2（画面の重なりの判定・ChronoGazer）。141B と 041C の追加の実測は tyaro/gx3-simulator#27。
 
 作成日: 2026-12-10
 
