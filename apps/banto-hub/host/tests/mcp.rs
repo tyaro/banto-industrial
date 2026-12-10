@@ -3671,7 +3671,7 @@ async fn list_drivers_matches_the_rest_drivers_endpoint() {
 }
 
 /// H2: `get_clock_sync` は admin スコープで、REST の GET と同じ形
-/// `{ settings, last }` を返すだけ（read スコープ・保存済みに無い接続は `isError`）。
+/// `{ settings, last, hold }` を返すだけ（read スコープ・保存済みに無い接続は `isError`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_clock_sync_returns_the_settings_and_the_last_result() {
     use banto_hub_core::clock_sync::{ClockSchedule, ClockSyncSettings};
@@ -3690,7 +3690,7 @@ async fn get_clock_sync_returns_the_settings_and_the_last_result() {
         serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
         got,
-        json!({ "settings": { "enabled": false, "schedule": { "kind": "hourly", "minute": 5 } }, "last": null })
+        json!({ "settings": { "enabled": false, "schedule": { "kind": "hourly", "minute": 5 } }, "last": null, "hold": null })
     );
     app.manager
         .clock_sync()
@@ -3750,6 +3750,128 @@ async fn read_plc_clock_returns_the_rest_shape() {
     let reader = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
     let (_, body) = mcp_post(&app.router, Some(&reader), call(conn.id)).await;
     assert_eq!(body["result"]["isError"], true, "{body:?}");
+}
+
+/// #1507 レビュー（2026-12-10 オーナー）: 接続の向け先（host・port など）を変える更新は、
+/// 時計の設定（`clock_method` が `none` 以外）が残る接続の時計合わせを保留にする。拾うのは
+/// 接続の書き込みがすべて通る `rest::preflight_transaction` の 1 か所で、ここでは MCP の
+/// 直の更新と、保留キュー（MCP の更新を積んで適用）の両方で立つことを見る。名前だけ・
+/// 時計の設定を足すだけ（向け先は同じ）では立たない。REST の時計合わせの設定の保存で
+/// 解け、監査に解いた印が残る。B に何も届かないことは `tests/broker_glue.rs` の
+/// `a_target_change_holds_the_clock_sync_and_nothing_reaches_the_new_plc`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_change_holds_the_clock_sync_until_its_settings_are_saved() {
+    let app = test_app("1507-clock-hold").await;
+    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let conn = PlcConnectionService::new(app.pool.clone())
+        .create(slmp_conn_input("clock-line", 15411))
+        .await
+        .unwrap();
+    let id = conn.id;
+    let update = |name: &str, port: u16| {
+        tools_call(
+            "update_connection",
+            json!({ "id": id, "name": name, "protocol": "slmp", "enabled": true,
+                    "simulation": false,
+                    "settings": { "host": "127.0.0.1", "port": port,
+                                  "clock_method": "handshake", "clock_set_words": "D3000",
+                                  "clock_request_bit": "M1000", "clock_done_bit": "M1001",
+                                  "clock_read_words": "D3010" } }),
+        )
+    };
+    let hold = |app: &TestApp| {
+        let call = tools_call("get_clock_sync", json!({ "id": id }));
+        let router = app.router.clone();
+        let key = admin_key.clone();
+        async move {
+            let (status, body) = mcp_post(&router, Some(&key), call).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let got: Value =
+                serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            got["hold"].clone()
+        }
+    };
+    let mcp_ok = |call: Value| {
+        let router = app.router.clone();
+        let key = admin_key.clone();
+        async move {
+            let (status, body) = mcp_post(&router, Some(&key), call).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(body["result"]["isError"], false, "{body:?}");
+            serde_json::from_str::<Value>(body["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        }
+    };
+
+    // 時計の設定を足すだけ（向け先は同じ）・名前だけ: 立たない。
+    mcp_ok(update("clock-line", 15411)).await;
+    assert_eq!(hold(&app).await, Value::Null);
+    mcp_ok(update("clock-line-renamed", 15411)).await;
+    assert_eq!(hold(&app).await, Value::Null);
+
+    // 向け先（port）を変える MCP の直の更新: 立つ。
+    mcp_ok(update("clock-line-renamed", 15412)).await;
+    let held = hold(&app).await;
+    assert!(
+        held["reason"].as_str().unwrap().contains("port"),
+        "{held:?}"
+    );
+    assert!(held["since"].is_string(), "{held:?}");
+
+    // REST の時計合わせの設定の保存で解ける（監査に解いた印）。
+    let put = |body: Value| {
+        app.router.clone().oneshot(
+            HttpRequest::put(format!("/api/plc-connections/{id}/clock-sync"))
+                .header("Authorization", format!("Bearer {}", app.admin_token))
+                .header("X-Banto-Client", "banto")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let hourly = json!({ "enabled": false, "schedule": { "kind": "hourly", "minute": 5 } });
+    let response = put(hourly.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(hold(&app).await, Value::Null);
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE resource = 'plc_connection_clock_sync' \
+         AND action = 'update' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["releasedHold"], held, "{detail:?}");
+
+    // 保留キュー: 収集中に積んだ向け先の変更を、止めてから適用すると立つ。
+    app.local_admin.lock_down().await.expect("lock_down");
+    start_collection(&app.router, &app.admin_token).await;
+    let queued = mcp_ok(update("clock-line-renamed", 15413)).await;
+    assert_eq!(queued["queued"], true, "{queued:?}");
+    assert_eq!(hold(&app).await, Value::Null, "積んだだけでは立たない");
+    let pending_id = queued["pendingId"].as_i64().unwrap();
+    assert_eq!(
+        admin_post_empty(&app.router, &app.admin_token, "/api/collection/stop").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        admin_post_empty(
+            &app.router,
+            &app.admin_token,
+            &format!("/api/pending-changes/{pending_id}/apply"),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let held = hold(&app).await;
+    assert!(
+        held["reason"].as_str().unwrap().contains("port"),
+        "{held:?}"
+    );
+    let response = put(hourly).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(hold(&app).await, Value::Null);
 }
 
 /// `POST` with an empty body as the admin session (collection start/stop, pending apply).

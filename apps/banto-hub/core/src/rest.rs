@@ -1226,7 +1226,9 @@ fn reject_new_external_name_collisions(
 // `crate::mcp`'s config tools (`create_connection`/`delete_connection`) can
 // run the exact same in-transaction preflight REST does. #635 added
 // `before` (read with [`registry_before`] before the write): every write
-// passes it, deletes included, so a new write path cannot forget it.
+// passes it, deletes included, so a new write path cannot forget it. #1507
+// (review) also holds the clock sync of a connection whose target changed
+// here (the one place every connection write passes, in its transaction).
 pub(crate) async fn preflight_transaction(
     connection: &mut sqlx::SqliteConnection,
     before: &RegistryBefore,
@@ -1236,6 +1238,16 @@ pub(crate) async fn preflight_transaction(
         .map_err(|err| preflight_api_error(format!("レジストリの読み取りに失敗しました: {err}")))?;
     reject_new_external_name_collisions(before, &snapshot)?;
     preflight_snapshot(&snapshot, &before.1)?;
+    // #1507 レビュー: 接続の向け先が変わったら、時計の設定が残る接続の時計合わせを
+    // 保留にする。すべての接続の書き込みがここを通るので 1 か所で、書き込みと同じ
+    // トランザクションで立てる（`crate::clock_sync` の「接続先が変わったときの保留」）。
+    crate::clock_sync::hold_on_target_change(
+        connection,
+        &before.0.connections,
+        &snapshot.connections,
+    )
+    .await
+    .map_err(ApiError)?;
     Ok(snapshot)
 }
 

@@ -76,6 +76,7 @@ SLMP の設定の schema に詳細の項目として足す。REST と画面は s
 - 依頼の OFF の応答を見てから message を組む（#1507 レビュー、2026-12-10 オーナー）。受理なら「依頼を OFF にしました」、断られたら「依頼の OFF は終了コード 0x…… で断られました。依頼は ON のまま残っている見込みです（自動では送り直しません。次の回は始める前の確かめで止まります）」。結果の種類（`circuitError`・`timeout`・`device`）は元の失敗のまま。`device` が元なら元の終了コードと OFF の終了コードの両方が message に残る。
 - `clock_method` が `none` のとき、番地の欄は見ない。`special_relay` は段 ①-c まで検証で断り、選択肢にも出さない。
 - フラットな形の更新（MCP の `update_connection`）で時計のキーが消えていたので、slmp から slmp への更新では保存済みの `clock_*` を保つ。
+- 接続の向け先（`host`・`port`・`transport`・`serial_port`・`station`・プロトコル）が変わる更新では、時計の設定（`clock_method` が `none` 以外）が残るなら Hub が保留の印（`hub_clock_sync.held_reason`・`held_at`、migration 0114）を立てる（#1507 レビュー、2026-12-10 オーナー）。拾うのは接続の書き込みがすべて通る `rest::preflight_transaction` の 1 か所（REST・MCP・保留キューの適用・取り込み）で、書き込みと同じトランザクション。保留中は定期も手動も何も送らず（前後の読取りも出さず）`rejected`「接続先が変わったので、時計の番地を確かめ直すまで時計合わせを止めています」、監査に残る。editor が時計合わせの設定を保存（`PUT .../clock-sync`）すると解け、監査の `releasedHold` に残る。GET は `hold: {reason, since}`（無ければ `null`）を返す（画面に出すのは段 ①-d）。名前・周期・時計の番地だけの変更では立てない。
 
 時計の読取り: ワード 7 点を 1 回読む。暦に無い値は `verificationFailed`。曜日のワードは見ない。
 

@@ -1787,6 +1787,9 @@ impl PlcConnectionService {
                 }
                 // #1501 段 ①-b: the flat input has no clock fields, so an slmp row
                 // keeps its stored ones (a flat update must not turn the clock off).
+                // #1507: kept even when the host changes - banto-hub holds the clock
+                // sync of a connection whose target changed until its clock settings
+                // are saved again (`clock_sync::hold_on_target_change`).
                 if input.protocol == SLMP_PROTOCOL && existing_protocol == Some(SLMP_PROTOCOL) {
                     for key in SLMP_CLOCK_KEYS {
                         if let Some(value) = existing_settings.get(*key) {
@@ -2198,6 +2201,11 @@ mod tests {
     /// #1501 段 ①-b: 平らな入力には時計の欄が無いので、`slmp` の行の平らな更新は保存した
     /// 時計の設定を保つ（MCP の接続の更新が時計合わせを消さない）。別のプロトコルへ
     /// 変えたときは写さない。
+    ///
+    /// #1507 レビュー: ホストを変えても設定は残す（ここは保存の層）。向け先が変わった
+    /// 接続の時計合わせを止めるのは Hub で、同じトランザクションで保留の印を立て、
+    /// editor が時計合わせの設定を保存するまで送らない（banto-hub の
+    /// `clock_sync::hold_on_target_change`）。
     #[tokio::test]
     async fn a_flat_update_of_an_slmp_row_keeps_its_clock_settings() {
         let svc = service().await;

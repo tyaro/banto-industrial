@@ -54,7 +54,8 @@ async fn get_returns_the_default_and_put_saves_and_audits() {
         body,
         json!({
             "settings": { "enabled": false, "schedule": { "kind": "hourly", "minute": 5 } },
-            "last": null
+            "last": null,
+            "hold": null
         })
     );
 
@@ -73,7 +74,10 @@ async fn get_returns_the_default_and_put_saves_and_audits() {
         ("update", "rest", "ok")
     );
     assert_eq!(rows[0].3.as_deref(), Some(id.to_string().as_str()));
-    assert_eq!(rows[0].4, daily);
+    assert_eq!(
+        rows[0].4,
+        json!({ "enabled": true, "schedule": daily["schedule"], "releasedHold": null })
+    );
 }
 
 #[tokio::test]

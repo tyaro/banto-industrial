@@ -54,7 +54,7 @@ async fn require_saved_connection(state: &TagRegistryState, id: i64) -> Result<(
     path = "/api/plc-connections/{id}/clock-sync",
     params(("id" = i64, Path, description = "PLC 接続の id")),
     responses(
-        (status = 200, description = "設定（行が無ければ既定の「無効・毎時 5 分」）と直近の結果（メモリだけ。無ければ null）", body = ClockSyncView),
+        (status = 200, description = "設定（行が無ければ既定の「無効・毎時 5 分」）と直近の結果（メモリだけ。無ければ null）、保留の印 hold（接続の向け先が変わった後、PUT で設定を保存して解くまで、定期も手動も何も送らずに rejected。無ければ null）", body = ClockSyncView),
         (status = 403, description = "editor 未満"),
         (status = 404, description = "保存済みの接続に無い"),
     ),
@@ -88,7 +88,7 @@ pub(super) async fn clock_sync_get(
         description = "enabled（定期の実行。既定は無効）と時刻表（毎時 m 分 {\"kind\":\"hourly\",\"minute\":m} か毎日 hh:mm {\"kind\":\"daily\",\"hour\":h,\"minute\":m}）。時刻は Hub の PC の現地時刻で、過ぎた回は後から実行しない（追いつかない）。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（イベントコード 24000）が残るので、間隔を短くしすぎないこと。実際に書くにはゲストの接続設定 clock_set と、署名付きで書込みを選んだ運用書込みの loader も要る。",
     ),
     responses(
-        (status = 200, description = "保存した設定と直近の結果", body = ClockSyncView),
+        (status = 200, description = "保存した設定と直近の結果。保存は接続先の変更による保留の印（hold）も解く", body = ClockSyncView),
         (status = 400, description = "未知のキー・型の違い・範囲外（分 0–59、時 0–23）"),
         (status = 403, description = "editor 未満"),
         (status = 404, description = "保存済みの接続に無い"),
@@ -120,14 +120,19 @@ pub(super) async fn clock_sync_put(
     let audit = state.audit.clone();
     let Some(task) = state.manager.detached().spawn(async move {
         let clock_sync = manager.clock_sync();
-        clock_sync.save_settings(connection_id, &settings).await?;
+        // #1507 レビュー: 保存は接続先の変更による保留も解く（解いた印を監査に残す）。
+        let released = clock_sync.save_settings(connection_id, &settings).await?;
         record_write(
             &audit,
             &actor,
             "update",
             AUDIT_RESOURCE,
             Some(&connection_id.to_string()),
-            Some(json!({ "enabled": settings.enabled, "schedule": settings.schedule })),
+            Some(json!({
+                "enabled": settings.enabled,
+                "schedule": settings.schedule,
+                "releasedHold": released,
+            })),
         )
         .await;
         clock_sync.view(connection_id).await
@@ -146,7 +151,7 @@ pub(super) async fn clock_sync_put(
     path = "/api/plc-connections/{id}/clock-sync",
     params(("id" = i64, Path, description = "PLC 接続の id")),
     responses(
-        (status = 200, description = "この回の結果（result: ok・unsupported・rejected・device（code に終了コード）・verificationFailed・timeout（PLC の回路の完了が時間内に来ない。時計が変わったかは分からない）・circuitError（PLC の回路がエラーのビットで断った）・unavailable・unknown（結果不明。自動では再送しない）・notOffered（このドライバ・loader は時計合わせを出さない）・busy）。監査と直近の結果にも残る。Hub の enabled を問わず出せるが、ゲストの接続設定 clock_set と運用書込みの loader のゲートは残る。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などと互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（24000）が残る。", body = ClockSyncRecord),
+        (status = 200, description = "この回の結果（result: ok・unsupported・rejected（接続の向け先が変わった後の保留中も、何も送らずに rejected）・device（code に終了コード）・verificationFailed・timeout（PLC の回路の完了が時間内に来ない。時計が変わったかは分からない）・circuitError（PLC の回路がエラーのビットで断った）・unavailable・unknown（結果不明。自動では再送しない）・notOffered（このドライバ・loader は時計合わせを出さない）・busy）。監査と直近の結果にも残る。Hub の enabled を問わず出せるが、ゲストの接続設定 clock_set と運用書込みの loader のゲートは残る。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などと互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（24000）が残る。", body = ClockSyncRecord),
         (status = 403, description = "editor 未満"),
         (status = 404, description = "適用済みのカタログ（収集中の構成）に無い接続"),
         (status = 503, description = "Hub の終了中（何も送らない）"),

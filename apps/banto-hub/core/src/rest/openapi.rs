@@ -30,7 +30,8 @@ use super::clock_sync::{
 // H3: PLC の時計の読取り（GET /api/plc-connections/{id}/clock）。
 use crate::clock_read::{ClockReadResult, ClockReadView, ClockReading};
 use crate::clock_sync::{
-    ClockResult, ClockSchedule, ClockSyncRecord, ClockSyncSettings, ClockSyncView, ClockTrigger,
+    ClockResult, ClockSchedule, ClockSyncHold, ClockSyncRecord, ClockSyncSettings, ClockSyncView,
+    ClockTrigger,
 };
 
 // --- OpenAPI 自動生成（設計 §5.1・§10-6、2026-08-04 決定） ------------------
@@ -93,6 +94,7 @@ use crate::clock_sync::{
         ClockTrigger,
         ClockResult,
         ClockSyncRecord,
+        ClockSyncHold,
         ClockSyncView,
         ClockReadResult,
         ClockReading,
