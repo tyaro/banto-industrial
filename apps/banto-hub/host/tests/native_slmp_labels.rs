@@ -39,7 +39,6 @@ use banto_tags::{CollectionGroupService, PlcConnectionService, TagService};
 use banto_tstore::SystemClock;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use std::sync::Mutex;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
@@ -603,123 +602,29 @@ async fn a_q_connection_never_sends_041c_and_the_label_tag_is_never_good() {
 }
 
 // ---------------------------------------------------------------------------
-// gx3sim（#1501 段 ②-c、gx3-scan-monitor#23）。時計の試験（native_slmp_clock.rs）と同じ形。
-// `Gx3sim` はその複製（共有には tests のクレート分割か common への移動が要るため、小さい
-// 補助は複製した）。`--slmp-write` は要らないので渡さない。
+// gx3sim（#1501 段 ②-c、gx3-scan-monitor#23）。起動・待ち合わせは `gx3sim_support`（時計の試験と共有）。
+// `--slmp-write` は要らないので渡さない。
 // ---------------------------------------------------------------------------
 
-/// gx3sim の子プロセス。Drop で必ず kill・wait する。出力の行は別スレッドが `lines` に貯める。
-struct Gx3sim {
-    child: std::process::Child,
-    lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl Drop for Gx3sim {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Gx3sim {
-    /// `gx3sim --monitor <sample> --slmp <port>` を起動し、stdout・stderr を行ごとに読むスレッドを立てる。
-    fn spawn(exe: &str, sample: &str, port: u16) -> Self {
-        use std::io::BufRead;
-        let mut child = std::process::Command::new(exe)
-            .arg("--monitor")
-            .arg(sample)
-            .args(["--slmp", &port.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn gx3sim");
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let out = child.stdout.take().expect("stdout");
-        let err = child.stderr.take().expect("stderr");
-        for stream in [
-            Box::new(out) as Box<dyn std::io::Read + Send>,
-            Box::new(err) as Box<dyn std::io::Read + Send>,
-        ] {
-            let lines = lines.clone();
-            std::thread::spawn(move || {
-                let mut reader = std::io::BufReader::new(stream);
-                let mut buf = Vec::new();
-                while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
-                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-                    lines.lock().unwrap().push(line);
-                    buf.clear();
-                }
-            });
-        }
-        Self { child, lines }
-    }
-
-    fn tail(&self) -> String {
-        let lines = self.lines.lock().unwrap();
-        let from = lines.len().saturating_sub(10);
-        lines[from..].join("\n")
-    }
-
-    fn ensure_alive(&mut self) -> Result<(), String> {
-        match self.child.try_wait() {
-            Ok(None) => Ok(()),
-            Ok(Some(status)) => Err(format!(
-                "gx3sim exited ({status}); output tail:\n{}",
-                self.tail()
-            )),
-            Err(err) => Err(format!("try_wait failed: {err}")),
-        }
-    }
-
-    /// `待受開始` と `:<port>` を含む行が出るまで待つ（上限 15 秒）。TCP には触れない。
-    async fn wait_listening(&mut self, port: u16) -> Result<(), String> {
-        let needle = format!(":{port}");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            let seen = self.lines.lock().unwrap().iter().any(|l| {
-                l.contains("待受開始")
-                    && l.match_indices(&needle).any(|(i, _)| {
-                        !l[i + needle.len()..]
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_digit())
-                    })
-            });
-            if seen {
-                return Ok(());
-            }
-            self.ensure_alive()?;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "gx3sim did not report listening on :{port}; output tail:\n{}",
-                    self.tail()
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
+#[path = "gx3sim_support/mod.rs"]
+mod gx3sim_support;
+use gx3sim_support::Gx3sim;
 
 /// gx3sim（`samples/structure-array-members.gx3`）を相手に、`@STORE[0].ID` が Good になり、
 /// 存在しない名前は Bad になる。試験が自分で `127.0.0.1` に gx3sim を起動する（外から向け先は渡せない）。
-/// `BANTO_GX3SIM_EXE`・`BANTO_GX3SIM_LABEL_SAMPLE` のどちらかが無ければ何もしない。
+/// `BANTO_GX3SIM_EXE`・`BANTO_GX3SIM_LABEL_SAMPLE` のどちらかが無ければ panic する（`--ignored` で
+/// 明示して走らせるので黙って成功にしない）。gx3sim の準備完了は監視の `slmp_address` で確かめる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs gx3sim; set BANTO_GX3SIM_EXE and BANTO_GX3SIM_LABEL_SAMPLE"]
 async fn labels_against_gx3sim_read_good_and_a_missing_name_is_bad() {
-    let (Ok(exe), Ok(sample)) = (
-        std::env::var("BANTO_GX3SIM_EXE"),
-        std::env::var("BANTO_GX3SIM_LABEL_SAMPLE"),
-    ) else {
-        return;
-    };
+    let (exe, sample) = gx3sim_support::env_or_panic("BANTO_GX3SIM_LABEL_SAMPLE");
     let host = "127.0.0.1";
     let port = {
         let l = std::net::TcpListener::bind((host, 0)).expect("free port");
         l.local_addr().expect("addr").port()
     };
-    let mut gx3sim = Gx3sim::spawn(&exe, &sample, port);
-    if let Err(msg) = gx3sim.wait_listening(port).await {
+    let mut gx3sim = Gx3sim::spawn(&exe, &sample, port, &[]);
+    if let Err(msg) = gx3sim.wait_ready(port).await {
         panic!("{msg}");
     }
     gx3sim.ensure_alive().expect("gx3sim alive");
@@ -781,12 +686,10 @@ async fn labels_against_gx3sim_read_good_and_a_missing_name_is_bad() {
     assert!(ok, "@STORE[0].ID should become good: {last:?}");
     assert!(last["v"].is_number(), "{last:?}");
 
-    // 存在しない名前は（gx3sim が 0x40C0 を返し）Good にならない。Good の方が出た後なので、
-    // もう何周か読まれている。
+    // 存在しない名前は（gx3sim が 0x40C0 を返し）read-now が「ラベル」の拒否の文言で失敗する。
     let (bad_path, bad_key) = &keys[1];
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (status, body) = get_json(&app.router, bad_path, bad_key).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_ne!(body["q"], "good", "{body:?}");
+    let (status, body) = get_json(&app.router, &format!("{bad_path}/read-now"), bad_key).await;
+    assert!(!status.is_success(), "{status} {body:?}");
+    assert!(body.to_string().contains("ラベル"), "{status} {body:?}");
     gx3sim.ensure_alive().expect("gx3sim alive at the end");
 }

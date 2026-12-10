@@ -345,124 +345,28 @@ async fn a_request_left_on_rejects_without_writing_the_time_words() {
     rig.sessions.shutdown().await;
 }
 
-/// gx3sim の子プロセス。Drop で必ず kill・wait する。出力の行は別スレッドが `lines` に貯める。
-struct Gx3sim {
-    child: std::process::Child,
-    lines: Arc<Mutex<Vec<String>>>,
-}
+// gx3sim の起動・待ち合わせは `gx3sim_support`（ラベルの試験と共有、#1501 段 ②-c）。
+#[path = "gx3sim_support/mod.rs"]
+mod gx3sim_support;
+use gx3sim_support::Gx3sim;
 
-impl Drop for Gx3sim {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Gx3sim {
-    /// `gx3sim --monitor <sample> --slmp <port> --slmp-write D3000-D3006 --slmp-write M1000` を起動し、
-    /// stdout・stderr を pipe にして行ごとに読むスレッドを立てる。
-    fn spawn(exe: &str, sample: &str, port: u16) -> Self {
-        use std::io::BufRead;
-        let mut child = std::process::Command::new(exe)
-            .arg("--monitor")
-            .arg(sample)
-            .args(["--slmp", &port.to_string()])
-            .args(["--slmp-write", "D3000-D3006", "--slmp-write", "M1000"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn gx3sim");
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let out = child.stdout.take().expect("stdout");
-        let err = child.stderr.take().expect("stderr");
-        for stream in [
-            Box::new(out) as Box<dyn std::io::Read + Send>,
-            Box::new(err) as Box<dyn std::io::Read + Send>,
-        ] {
-            let lines = lines.clone();
-            std::thread::spawn(move || {
-                let mut reader = std::io::BufReader::new(stream);
-                let mut buf = Vec::new();
-                while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
-                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-                    lines.lock().unwrap().push(line);
-                    buf.clear();
-                }
-            });
-        }
-        Self { child, lines }
-    }
-
-    /// 出力の末尾（診断用）。
-    fn tail(&self) -> String {
-        let lines = self.lines.lock().unwrap();
-        let from = lines.len().saturating_sub(10);
-        lines[from..].join("\n")
-    }
-
-    /// 子がまだ生きていること。終わっていれば `Err`（出力の末尾つき）。
-    fn ensure_alive(&mut self) -> Result<(), String> {
-        match self.child.try_wait() {
-            Ok(None) => Ok(()),
-            Ok(Some(status)) => Err(format!(
-                "gx3sim exited ({status}); output tail:\n{}",
-                self.tail()
-            )),
-            Err(err) => Err(format!("try_wait failed: {err}")),
-        }
-    }
-
-    /// `待受開始` と `:<port>` を含む行が出るまで待つ（上限 15 秒）。TCP には触れない
-    /// （使用中の別プロセスの listener に接続しないため）。待つ間に子が終わったら `Err`。
-    async fn wait_listening(&mut self, port: u16) -> Result<(), String> {
-        let needle = format!(":{port}");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            let seen = self.lines.lock().unwrap().iter().any(|l| {
-                l.contains("待受開始")
-                    && l.match_indices(&needle).any(|(i, _)| {
-                        !l[i + needle.len()..]
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_digit())
-                    })
-            });
-            if seen {
-                return Ok(());
-            }
-            self.ensure_alive()?;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "gx3sim did not report listening on :{port}; output tail:\n{}",
-                    self.tail()
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
+const GX3SIM_WRITE_ARGS: [&str; 4] = ["--slmp-write", "D3000-D3006", "--slmp-write", "M1000"];
 
 /// 実機に近い確かめ: 試験が自分で gx3sim を `127.0.0.1` に起動し、その相手だけに場面 1 を走らせる。
 /// 外から向け先は渡せない（実 PLC に書かないため）。`BANTO_GX3SIM_EXE`（実行ファイル）と
-/// `BANTO_GX3SIM_SAMPLE`（`samples/plc-clock-handshake.gx3`）のどちらかが無ければ何もしない。
-/// 子の「待受開始」の行を見るまで書かず、書く直前にも子が生きていることを確かめる。
+/// `BANTO_GX3SIM_SAMPLE`（`samples/plc-clock-handshake.gx3`）のどちらかが無ければ panic する。
+/// 子の監視の `slmp_address` が自分のポートになるまで書かず、書く直前にも子が生きていることを確かめる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs gx3sim; set BANTO_GX3SIM_EXE and BANTO_GX3SIM_SAMPLE"]
 async fn a_clock_sync_against_gx3sim_sets_the_clock() {
-    let (Ok(exe), Ok(sample)) = (
-        std::env::var("BANTO_GX3SIM_EXE"),
-        std::env::var("BANTO_GX3SIM_SAMPLE"),
-    ) else {
-        return;
-    };
+    let (exe, sample) = gx3sim_support::env_or_panic("BANTO_GX3SIM_SAMPLE");
     let host = "127.0.0.1";
     let port = {
         let l = std::net::TcpListener::bind((host, 0)).expect("free port");
         l.local_addr().expect("addr").port()
     };
-    let mut gx3sim = Gx3sim::spawn(&exe, &sample, port);
-    if let Err(msg) = gx3sim.wait_listening(port).await {
+    let mut gx3sim = Gx3sim::spawn(&exe, &sample, port, &GX3SIM_WRITE_ARGS);
+    if let Err(msg) = gx3sim.wait_ready(port).await {
         panic!("{msg}");
     }
     gx3sim.ensure_alive().expect("gx3sim alive before writing");
@@ -486,23 +390,21 @@ async fn a_clock_sync_against_gx3sim_sets_the_clock() {
     rig.sessions.shutdown().await;
 }
 
-/// 回帰: 先にそのポートを自分で bind して使用中にしたまま gx3sim を起動すると、待受開始の行が出ずに
-/// 子が終わる（または時間切れ）。このとき手順は既存の listener に何も送らない（接続も受けない）。
+/// 回帰: 先にそのポートを自分で bind して使用中にしたまま gx3sim を起動すると、監視の `slmp_address` が
+/// 自分のポートにならず、子が終わる（または時間切れ）。このとき手順は既存の listener に何も送らない（接続も受けない）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs gx3sim; set BANTO_GX3SIM_EXE and BANTO_GX3SIM_SAMPLE"]
 async fn gx3sim_on_a_port_in_use_is_not_written_to() {
-    let (Ok(exe), Ok(sample)) = (
-        std::env::var("BANTO_GX3SIM_EXE"),
-        std::env::var("BANTO_GX3SIM_SAMPLE"),
-    ) else {
-        return;
-    };
+    let (exe, sample) = gx3sim_support::env_or_panic("BANTO_GX3SIM_SAMPLE");
     let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     squatter.set_nonblocking(true).expect("nonblocking");
     let port = squatter.local_addr().expect("addr").port();
-    let mut gx3sim = Gx3sim::spawn(&exe, &sample, port);
-    let result = gx3sim.wait_listening(port).await;
-    assert!(result.is_err(), "no listening line expected: {result:?}");
+    let mut gx3sim = Gx3sim::spawn(&exe, &sample, port, &GX3SIM_WRITE_ARGS);
+    let result = gx3sim.wait_ready(port).await;
+    assert!(
+        result.is_err(),
+        "not ready on a used port expected: {result:?}"
+    );
     // 手順は Err で止まる＝ここから先の書込みはしない。既存の listener は何も受けていない。
     match squatter.accept() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
