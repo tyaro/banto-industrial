@@ -3700,6 +3700,7 @@ async fn get_clock_sync_returns_the_settings_and_the_last_result() {
                 enabled: true,
                 schedule: ClockSchedule::Daily { hour: 3, minute: 7 },
             },
+            None,
         )
         .await
         .unwrap();
@@ -3831,7 +3832,28 @@ async fn a_target_change_holds_the_clock_sync_until_its_settings_are_saved() {
         )
     };
     let hourly = json!({ "enabled": false, "schedule": { "kind": "hourly", "minute": 5 } });
+    // #1507 再レビュー: 保留中は確かめた版（GET の hold.version）を添えないと 409 で
+    // 何も保存しない。
     let response = put(hourly.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(hold(&app).await, held);
+    // 確かめた画面を開いたまま別の操作で向け先がまた変わる（版が進む）と、古い版の
+    // 保存は 409 で、後の切り替えの印は残る。
+    mcp_ok(update("clock-line-renamed", 15414)).await;
+    let held_again = hold(&app).await;
+    assert!(
+        held_again["version"].as_i64().unwrap() > held["version"].as_i64().unwrap(),
+        "{held:?} {held_again:?}"
+    );
+    let mut stale = hourly.clone();
+    stale["holdVersion"] = held["version"].clone();
+    let response = put(stale).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(hold(&app).await, held_again);
+    let held = held_again;
+    let mut confirmed = hourly.clone();
+    confirmed["holdVersion"] = held["version"].clone();
+    let response = put(confirmed).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(hold(&app).await, Value::Null);
     let detail: String = sqlx::query_scalar(
@@ -3869,7 +3891,9 @@ async fn a_target_change_holds_the_clock_sync_until_its_settings_are_saved() {
         held["reason"].as_str().unwrap().contains("port"),
         "{held:?}"
     );
-    let response = put(hourly).await.unwrap();
+    let mut confirmed = hourly;
+    confirmed["holdVersion"] = held["version"].clone();
+    let response = put(confirmed).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(hold(&app).await, Value::Null);
 }

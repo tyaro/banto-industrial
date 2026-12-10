@@ -71,7 +71,7 @@
 //!   `channel` は `api`）。0112 の `change_seq` を写し、トリガと索引を作り直す（テスト
 //!   `existing_audit_rows_become_api_rows_in_the_0113_rebuild`）。
 //! - `0114_hub_clock_sync_hold.sql`（#1507 レビュー、2026-12-10）は、`hub_clock_sync` に
-//!   時計合わせの保留の印 `held_reason`・`held_at` を足したもの（`ADD COLUMN`。接続の
+//!   時計合わせの保留の印 `held_reason`・`held_at` と向け先の版 `target_version` を足したもの（`ADD COLUMN`。接続の
 //!   向け先が変わると立ち、時計合わせの設定の保存で解く。`crate::clock_sync`）。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか

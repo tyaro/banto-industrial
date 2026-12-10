@@ -41,6 +41,7 @@
 		type ClockReadView,
 		type ClockSyncForm,
 		type ClockSyncFormErrors,
+		type ClockSyncHold,
 		type ClockSyncRecord,
 		type ClockSyncSettings
 	} from '#lib/banto/plcClockAdmin.js';
@@ -93,6 +94,11 @@
 	let form: ClockSyncForm = $state(blankForm());
 	let formErrors: ClockSyncFormErrors = $state({});
 	let last: ClockSyncRecord | null = $state(null);
+	/**
+	 * 読んだ保留の印（保存のときにその版を添え、読んだ後に接続先がまた変わっていれば
+	 * Hub が 409 で断る。#1507。画面に出すのは段 ①-d）。
+	 */
+	let hold: ClockSyncHold | null = $state(null);
 	let loading = $state(true);
 	let loadError: string | null = $state(null);
 	let saving = $state(false);
@@ -117,6 +123,7 @@
 		form = blankForm();
 		formErrors = {};
 		last = null;
+		hold = null;
 		lastVersion = 0;
 		loading = true;
 		loadError = null;
@@ -138,6 +145,7 @@
 			const view = await getClockSync(id);
 			if (!isCurrent()) return;
 			baseline = view.settings;
+			hold = view.hold ?? null;
 			form = settingsToForm(view.settings);
 			formErrors = {};
 			if (lastVersion === lastAtStart) last = view.last;
@@ -222,9 +230,10 @@
 		const isCurrent = () => gen === generation && id === connectionId && request === saveRequest;
 		saving = true;
 		try {
-			const view = await putClockSync(id, parsed.settings);
+			const view = await putClockSync(id, parsed.settings, hold?.version ?? null);
 			if (!isCurrent()) return;
 			baseline = view.settings;
+			hold = view.hold ?? null;
 			form = settingsToForm(view.settings);
 			if (lastVersion === lastAtStart) last = view.last;
 			toastStore.push('success', '時計合わせの設定を保存しました');

@@ -70,9 +70,23 @@ export interface ClockSyncRecord {
 	after: ClockReading | null;
 }
 
+/**
+ * 保留の印（#1507。接続の向け先が変わった後、時計の番地を確かめて設定を保存する
+ * まで、定期も手動も何も送らない）。
+ */
+export interface ClockSyncHold {
+	reason: string;
+	/** 立てた時刻（UTC RFC3339）。 */
+	since: string;
+	/** 向け先の版。保存のときに `holdVersion` として添える（古い版なら 409）。 */
+	version: number;
+}
+
 export interface ClockSyncView {
 	settings: ClockSyncSettings;
 	last: ClockSyncRecord | null;
+	/** 保留でなければ null（古い Hub・モックでは無いこともある）。 */
+	hold?: ClockSyncHold | null;
 }
 
 /** 時計合わせの結果の短い名前。 */

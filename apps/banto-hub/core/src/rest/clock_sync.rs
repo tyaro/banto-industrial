@@ -7,8 +7,11 @@
 //! - `GET`・`PUT` は保存済みの接続（`plc_connections`）が無ければ 404。適用済みの
 //!   カタログ（収集中だけある）ではなく保存済みで見るのは、収集を止めたまま
 //!   時刻表を設定できるようにするため。
-//! - `PUT` の本文は `{"enabled": bool, "schedule": {...}}`（未知のキー・範囲外は
-//!   400）。保留キューを通さず即時に保存し、監査（`update`）する。保存・監査・応答の
+//! - `PUT` の本文は `{"enabled": bool, "schedule": {...}, "holdVersion"?: int}`（未知の
+//!   キー・範囲外は 400）。保留中（GET の `hold`）は `holdVersion` に GET の `hold.version`
+//!   を添えたときだけ、DB の今の版と同じなら保存して解く。違う・無ければ何も保存せずに
+//!   409（`{kind: "other", message}`。#1507 レビュー、`crate::clock_sync` の「接続先が
+//!   変わったときの保留」）。保留でなければ省いてよい。保留キューを通さず即時に保存し、監査（`update`）する。保存・監査・応答の
 //!   view は `tokio::spawn` で切り離して `JoinHandle` を待つ（下の POST と同じ理由）。
 //! - `POST` は適用済みのカタログに無い接続には 404（診断の POST と同じ）。Hub の
 //!   `enabled` を問わず今すぐ 1 回実行して結果を返す（PLC に書くのは editor の
@@ -30,11 +33,13 @@
 
 use super::{
     record_write, require_editor, shutting_down_response, ApiError, AuditActor, BantoError,
-    Extension, HeaderMap, IntoResponse, Json, Path, Response, State, StatusCode, TagRegistryState,
+    ErrorBody, Extension, HeaderMap, IntoResponse, Json, Path, Response, State, StatusCode,
+    TagRegistryState,
 };
 use crate::clock_read::ClockReadView;
 use crate::clock_sync::{
-    parse_settings, ClockSyncRecord, ClockSyncSettings, ClockSyncView, ClockTrigger, AUDIT_RESOURCE,
+    parse_settings, ClockSaveError, ClockSyncRecord, ClockSyncUpdate, ClockSyncView, ClockTrigger,
+    AUDIT_RESOURCE,
 };
 use axum::body::Bytes;
 use serde_json::json;
@@ -84,14 +89,15 @@ pub(super) async fn clock_sync_get(
     path = "/api/plc-connections/{id}/clock-sync",
     params(("id" = i64, Path, description = "PLC 接続の id")),
     request_body(
-        content = ClockSyncSettings,
-        description = "enabled（定期の実行。既定は無効）と時刻表（毎時 m 分 {\"kind\":\"hourly\",\"minute\":m} か毎日 hh:mm {\"kind\":\"daily\",\"hour\":h,\"minute\":m}）。時刻は Hub の PC の現地時刻で、過ぎた回は後から実行しない（追いつかない）。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（イベントコード 24000）が残るので、間隔を短くしすぎないこと。実際に書くにはゲストの接続設定 clock_set と、署名付きで書込みを選んだ運用書込みの loader も要る。",
+        content = ClockSyncUpdate,
+        description = "holdVersion（保留中だけ要る。GET の hold.version、確かめた接続先の版。今の版と違う・無ければ 409 で何も保存しない。保留でなければ省いてよい）、enabled（定期の実行。既定は無効）と時刻表（毎時 m 分 {\"kind\":\"hourly\",\"minute\":m} か毎日 hh:mm {\"kind\":\"daily\",\"hour\":h,\"minute\":m}）。時刻は Hub の PC の現地時刻で、過ぎた回は後から実行しない（追いつかない）。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（イベントコード 24000）が残るので、間隔を短くしすぎないこと。実際に書くにはゲストの接続設定 clock_set と、署名付きで書込みを選んだ運用書込みの loader も要る。",
     ),
     responses(
         (status = 200, description = "保存した設定と直近の結果。保存は接続先の変更による保留の印（hold）も解く", body = ClockSyncView),
         (status = 400, description = "未知のキー・型の違い・範囲外（分 0–59、時 0–23）"),
         (status = 403, description = "editor 未満"),
         (status = 404, description = "保存済みの接続に無い"),
+        (status = 409, description = "保留中で、holdVersion が無い・今の版と違う（確かめた後に接続先がまた変わった）。何も保存しない。本文は {kind: \"other\", message}"),
         (status = 503, description = "Hub の終了中（保存しない）"),
     ),
     tag = "clock-sync",
@@ -112,7 +118,8 @@ pub(super) async fn clock_sync_put(
         PATH,
     )
     .await?;
-    let settings = parse_settings(&body).map_err(BantoError::BadRequest)?;
+    let update = parse_settings(&body).map_err(BantoError::BadRequest)?;
+    let settings = update.settings();
     require_saved_connection(&state, connection_id).await?;
     // 保存→監査→view を切り離す（保存の後・監査の前に要求の接続が切れても、監査なしで
     // 時刻表が有効になることがないように。POST と同じ）。
@@ -121,7 +128,15 @@ pub(super) async fn clock_sync_put(
     let Some(task) = state.manager.detached().spawn(async move {
         let clock_sync = manager.clock_sync();
         // #1507 レビュー: 保存は接続先の変更による保留も解く（解いた印を監査に残す）。
-        let released = clock_sync.save_settings(connection_id, &settings).await?;
+        // 保留中は確かめた版が今の版と同じときだけ（違えば何も保存せずに 409）。
+        let released = match clock_sync
+            .save_settings(connection_id, &settings, update.hold_version)
+            .await
+        {
+            Ok(released) => released,
+            Err(ClockSaveError::Banto(err)) => return Err(err),
+            Err(conflict) => return Ok(Err(conflict.to_string())),
+        };
         record_write(
             &audit,
             &actor,
@@ -135,14 +150,19 @@ pub(super) async fn clock_sync_put(
             })),
         )
         .await;
-        clock_sync.view(connection_id).await
+        clock_sync.view(connection_id).await.map(Ok)
     }) else {
         return Ok(shutting_down_response());
     };
     let view = task.await.map_err(|err| {
         BantoError::Other(format!("時計合わせの設定のタスクが異常終了しました: {err}"))
     })??;
-    Ok(Json(view).into_response())
+    match view {
+        Ok(view) => Ok(Json(view).into_response()),
+        Err(message) => {
+            Ok((StatusCode::CONFLICT, Json(ErrorBody::Other { message })).into_response())
+        }
+    }
 }
 
 /// 今すぐ 1 回、PLC の時計を合わせる。

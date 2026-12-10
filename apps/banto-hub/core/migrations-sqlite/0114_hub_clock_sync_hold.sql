@@ -7,6 +7,11 @@
 -- （`PUT /api/plc-connections/{id}/clock-sync`）と解く。
 --
 -- `held_reason` が NULL = 保留なし。`held_at` は立てた時刻（UTC の RFC3339）。
+-- `target_version` は向け先の版（印を立てるたびに 1 進む）。実行は送る前に、確かめた
+-- 版とセッションを取った後の版が同じことを確かめ、PUT は GET で見た版
+-- （`holdVersion`）が今の版と同じときだけ印を解く（古い画面からの保存で、後の
+-- 切り替えの印まで解かない）。
 -- 新しい列だけ（`ADD COLUMN`。CHECK を変えないので表は作り直さない）。
 ALTER TABLE hub_clock_sync ADD COLUMN held_reason TEXT;
 ALTER TABLE hub_clock_sync ADD COLUMN held_at TEXT;
+ALTER TABLE hub_clock_sync ADD COLUMN target_version INTEGER NOT NULL DEFAULT 0;

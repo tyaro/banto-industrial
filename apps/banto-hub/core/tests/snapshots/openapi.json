@@ -306,11 +306,17 @@
           "since": {
             "description": "立てた時刻（UTC の RFC3339、秒まで）。",
             "type": "string"
+          },
+          "version": {
+            "description": "向け先の版（`hub_clock_sync.target_version`。印を立てるたびに 1 進む）。PUT の\n`holdVersion` にこの値を添えたときだけ解ける（モジュール doc「接続先が\n変わったときの保留」）。",
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
           "reason",
-          "since"
+          "since",
+          "version"
         ],
         "type": "object"
       },
@@ -385,6 +391,32 @@
           "enabled": {
             "description": "定期の実行を出すか（既定は無効）。手動の実行はこれを問わない。",
             "type": "boolean"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/ClockSchedule"
+          }
+        },
+        "required": [
+          "enabled",
+          "schedule"
+        ],
+        "type": "object"
+      },
+      "ClockSyncUpdate": {
+        "additionalProperties": false,
+        "description": "PUT の本文（[`ClockSyncSettings`] と、保留を解くときの版）。",
+        "properties": {
+          "enabled": {
+            "description": "定期の実行を出すか（既定は無効）。手動の実行はこれを問わない。",
+            "type": "boolean"
+          },
+          "holdVersion": {
+            "description": "GET の `hold.version`（確かめた向け先の版）。保留中はこれが今の版と同じ\nときだけ保存して解く（違う・無ければ 409）。保留でなければ省いてよく、見ない。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule": {
             "$ref": "#/components/schemas/ClockSchedule"
@@ -2152,11 +2184,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ClockSyncSettings"
+                "$ref": "#/components/schemas/ClockSyncUpdate"
               }
             }
           },
-          "description": "enabled（定期の実行。既定は無効）と時刻表（毎時 m 分 {\"kind\":\"hourly\",\"minute\":m} か毎日 hh:mm {\"kind\":\"daily\",\"hour\":h,\"minute\":m}）。時刻は Hub の PC の現地時刻で、過ぎた回は後から実行しない（追いつかない）。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（イベントコード 24000）が残るので、間隔を短くしすぎないこと。実際に書くにはゲストの接続設定 clock_set と、署名付きで書込みを選んだ運用書込みの loader も要る。",
+          "description": "holdVersion（保留中だけ要る。GET の hold.version、確かめた接続先の版。今の版と違う・無ければ 409 で何も保存しない。保留でなければ省いてよい）、enabled（定期の実行。既定は無効）と時刻表（毎時 m 分 {\"kind\":\"hourly\",\"minute\":m} か毎日 hh:mm {\"kind\":\"daily\",\"hour\":h,\"minute\":m}）。時刻は Hub の PC の現地時刻で、過ぎた回は後から実行しない（追いつかない）。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（イベントコード 24000）が残るので、間隔を短くしすぎないこと。実際に書くにはゲストの接続設定 clock_set と、署名付きで書込みを選んだ運用書込みの loader も要る。",
           "required": true
         },
         "responses": {
@@ -2178,6 +2210,9 @@
           },
           "404": {
             "description": "保存済みの接続に無い"
+          },
+          "409": {
+            "description": "保留中で、holdVersion が無い・今の版と違う（確かめた後に接続先がまた変わった）。何も保存しない。本文は {kind: \"other\", message}"
           },
           "503": {
             "description": "Hub の終了中（保存しない）"
