@@ -180,7 +180,7 @@ impl Gx3sim {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut seen: Vec<u64> = Vec::new();
-        let mut last = String::new();
+        let mut last: String;
         loop {
             match http_json(&authority, "GET", "/api/v1/runs/1", None).await {
                 Ok(body) => {
