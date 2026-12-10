@@ -581,7 +581,7 @@ pub async fn hold_on_target_change(
     };
     for (id, keys) in changes {
         let reason = format!(
-            "接続先（{}）が変わりました。時計の番地を確かめ直し、時計合わせの設定を保存すると解けます",
+            "接続先（{}）が変わりました。時計の番地を確かめ直し、時計合わせの欄の「時計の番地を確かめて再開する」で解けます",
             keys.join("・")
         );
         sqlx::query(
