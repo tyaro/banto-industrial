@@ -36,8 +36,10 @@
 //!    last read: `TimedOut` ("the clock was set but done did not go off").
 //!
 //! A failure after the request went ON (error bit, timeout in 5, an end
-//! code in 5) withdraws the request once (one OFF write, its answer not
-//! looked at beyond its framing) before answering. An end code anywhere
+//! code in 5) withdraws the request once (one OFF write, not resent)
+//! before answering. The answer keeps the failure's kind; its text says
+//! whether the OFF was taken or refused (with its end code: the request is
+//! then likely still ON, and the next run stops at step 2). An end code anywhere
 //! else is `ItemError::Device` at once. A broken response is fatal
 //! (`FatalError::Framing`, the engine drops the connection). Time is counted
 //! as reads × [`POLL_INTERVAL`], never by a clock (the test decides).
@@ -612,9 +614,13 @@ impl Ctx<'_> {
                 Answer::Data(_) => self.look(Probe::Off, 1, true)?,
             },
             Stage::Withdraw(err) => {
-                // Only its framing matters: the result is the failure's.
-                frame::write_ack(self.route, response)?;
-                return Ok((None, ClockProgress::Done(Err(err))));
+                // The result is the failure's; its text says whether the OFF
+                // was taken (#1507 review: never claim an OFF the PLC refused).
+                let note = match frame::write_ack(self.route, response)? {
+                    Answer::Data(_) => WITHDRAWN.to_string(),
+                    Answer::Refused(code) => not_withdrawn(code),
+                };
+                return Ok((None, ClockProgress::Done(Err(noted(err, &note)))));
             }
         };
         Ok((Some(Run { stage }), progress))
@@ -665,9 +671,11 @@ impl Ctx<'_> {
                 let error = seen.get(1).copied().unwrap_or(false);
                 if error {
                     let bit = h.error.map(|b| b.to_string()).unwrap_or_default();
-                    return self.withdraw(ItemError::CircuitError(format!(
-                        "エラーのビット {bit} が ON になりました（依頼を OFF にしました。時計は変わっていない見込みです）"
-                    ))).map(some);
+                    return self
+                        .withdraw(ItemError::CircuitError(format!(
+                        "エラーのビット {bit} が ON になりました（時計は変わっていない見込みです）"
+                    )))
+                        .map(some);
                 }
                 if done {
                     let step = self.bit_step(h.request, false)?;
@@ -680,7 +688,7 @@ impl Ctx<'_> {
                 }
                 if poll >= h.polls {
                     return self.withdraw(ItemError::TimedOut(format!(
-                        "完了のビット {} が {} ms の間に ON になりませんでした（依頼を OFF にしました。時計が変わったかは分かりません）",
+                        "完了のビット {} が {} ms の間に ON になりませんでした（時計が変わったかは分かりません）",
                         h.done,
                         u32::from(h.polls) * POLL_INTERVAL.as_millis() as u32
                     ))).map(some);
@@ -745,6 +753,42 @@ impl Ctx<'_> {
                 &w[..6]
             ))
         })))
+    }
+}
+
+/// The withdrawal's note when the OFF was taken.
+const WITHDRAWN: &str = "依頼を OFF にしました";
+
+/// The withdrawal's note when the PLC refused the OFF with `code`.
+fn not_withdrawn(code: u16) -> String {
+    format!(
+        "依頼の OFF は終了コード 0x{code:04X} で断られました。依頼は ON のまま残っている見込みです（自動では送り直しません。次の回は始める前の確かめで止まります）"
+    )
+}
+
+/// `err` with the withdrawal's `note` added to its text; its kind is kept.
+fn noted(err: ItemError, note: &str) -> ItemError {
+    let add = |m: String| {
+        if m.is_empty() {
+            note.to_string()
+        } else {
+            format!("{m}。{note}")
+        }
+    };
+    match err {
+        ItemError::Device(mut e) => {
+            e.message = add(e.message);
+            ItemError::Device(e)
+        }
+        ItemError::Unsupported(m) => ItemError::Unsupported(add(m)),
+        ItemError::Rejected(m) => ItemError::Rejected(add(m)),
+        ItemError::VerificationFailed(m) => ItemError::VerificationFailed(add(m)),
+        ItemError::Indeterminate(m) => ItemError::Indeterminate(add(m)),
+        ItemError::TargetChanged(m) => ItemError::TargetChanged(add(m)),
+        ItemError::CircuitError(m) => ItemError::CircuitError(add(m)),
+        ItemError::TimedOut(m) => ItemError::TimedOut(add(m)),
+        // A kind added later: as it is (the withdrawal only adds text).
+        other => other,
     }
 }
 
@@ -1194,14 +1238,18 @@ mod tests {
             assert_eq!(steps, open[..=at], "{at}");
             assert_eq!(result, Err(device(0xC051)));
         }
-        // In the first wait: withdraw once, whatever its answer.
+        // In the first wait: withdraw once, whatever its answer (the text is
+        // `a_refused_withdrawal_is_not_reported_as_done`'s).
         for withdraw in [ack(), refused(0xC059)] {
             let mut script = answers.clone();
             script.extend([refused(0xC051), withdraw]);
             let (steps, result) = drive(&mut conn(&[]), TIME, &script);
             assert_eq!(steps.last(), Some(&bit_write("M1000", false)));
             assert_eq!(steps.len(), 5);
-            assert_eq!(result, Err(device(0xC051)));
+            match result {
+                Err(ItemError::Device(e)) => assert_eq!(e.code, 0xC051),
+                other => panic!("{other:?}"),
+            }
         }
         // Request OFF refused, or the second wait's read: as is.
         let mut script = answers.clone();
@@ -1214,6 +1262,63 @@ mod tests {
         let (steps, result) = drive(&mut conn(&[]), TIME, &script);
         assert_eq!(steps.len(), 6);
         assert_eq!(result, Err(device(0xC051)));
+    }
+
+    /// #1507 review: the withdrawal's text follows its answer. Each failure
+    /// after request ON × the OFF taken or refused: the kind is the
+    /// failure's, the text says OFF only when it was taken, and a refused
+    /// OFF names its end code and the request likely left ON.
+    #[test]
+    fn a_refused_withdrawal_is_not_reported_as_done() {
+        let (_, answers) = opening();
+        let timeout_looks = usize::from(polls_of(3000));
+        let cases: [(&str, Vec<Vec<u8>>); 3] = [
+            ("error bit", vec![bits(&[false, true])]),
+            ("timeout", vec![bits(&[false]); timeout_looks]),
+            ("end code", vec![refused(0xC051)]),
+        ];
+        for (name, failure) in cases {
+            for (off, taken) in [(ack(), true), (refused(0xC059), false)] {
+                let mut c = if name == "error bit" {
+                    conn(&[("clock_error_bit", "M1002")])
+                } else {
+                    conn(&[])
+                };
+                let mut script = answers.clone();
+                if name == "error bit" {
+                    // The start read is of three bits with the error bit.
+                    script[0] = bits(&[false, false, false]);
+                }
+                script.extend(failure.iter().cloned());
+                script.push(off);
+                let (steps, result) = drive(&mut c, TIME, &script);
+                assert_eq!(steps.last(), Some(&bit_write("M1000", false)), "{name}");
+                let err = result.expect_err(name);
+                let text = match &err {
+                    ItemError::CircuitError(m) if name == "error bit" => m.clone(),
+                    ItemError::TimedOut(m) if name == "timeout" => m.clone(),
+                    ItemError::Device(e) if name == "end code" => {
+                        assert_eq!(e.code, 0xC051);
+                        err.to_string()
+                    }
+                    other => panic!("{name}: {other:?}"),
+                };
+                if taken {
+                    assert!(text.contains("依頼を OFF にしました"), "{name}: {text}");
+                    assert!(!text.contains("断られました"), "{name}: {text}");
+                } else {
+                    assert!(!text.contains("依頼を OFF にしました"), "{name}: {text}");
+                    assert!(
+                        text.contains("0xC059") && text.contains("ON のまま"),
+                        "{name}: {text}"
+                    );
+                    if name == "end code" {
+                        // Both end codes: the failure's and the OFF's.
+                        assert!(text.contains("0xC051"), "{text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
