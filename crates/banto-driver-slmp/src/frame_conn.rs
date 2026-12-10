@@ -86,6 +86,8 @@ impl FrameDriver for SlmpDriver {
             write: None,
             clock,
             clock_run: None,
+            relay_run: None,
+            relay_read: None,
         }))
     }
 }
@@ -102,6 +104,9 @@ pub(crate) struct SlmpConnection {
     clock: ClockSetup,
     /// The clock set in progress (`None` between clock sets).
     clock_run: Option<clock::Run>,
+    /// #1501 段 ①-c: the special relay clock set and read in progress.
+    relay_run: Option<clock::relay::Run>,
+    relay_read: Option<clock::relay::ReadRun>,
 }
 
 /// A logical write between `write_next` calls.
@@ -185,6 +190,59 @@ fn broken_plan(what: impl std::fmt::Display) -> FatalError {
 enum Window {
     Bits(Vec<bool>),
     Words(Vec<u16>),
+}
+
+impl SlmpConnection {
+    fn relay(&self) -> clock::relay::Relay<'_> {
+        clock::relay::Relay {
+            route: &self.route,
+            series: self.series,
+        }
+    }
+
+    /// #1501 段 ①-c: one step of a special relay clock set. A fatal error
+    /// leaves nothing behind (`take` drops the run).
+    fn relay_set_next(
+        &mut self,
+        time: &CivilTime,
+        prev_response: Option<&[u8]>,
+    ) -> Result<ClockProgress, FatalError> {
+        let (run, progress) = match prev_response {
+            None => {
+                self.relay_run = None;
+                self.relay().start(time)?
+            }
+            Some(response) => {
+                let run = self.relay_run.take().ok_or_else(|| {
+                    FatalError::Protocol("時計合わせの応答が、時計合わせの開始なしに届いた".into())
+                })?;
+                self.relay().next(run, time, response)?
+            }
+        };
+        self.relay_run = run;
+        Ok(progress)
+    }
+
+    /// #1501 段 ①-c: one step of a special relay clock read.
+    fn relay_read_next(
+        &mut self,
+        prev_response: Option<&[u8]>,
+    ) -> Result<ClockReadProgress, FatalError> {
+        let (run, progress) = match prev_response {
+            None => {
+                self.relay_read = None;
+                self.relay().read_start()?
+            }
+            Some(response) => {
+                let run = self.relay_read.take().ok_or_else(|| {
+                    FatalError::Protocol("時計の読取りの応答が、読取りの開始なしに届いた".into())
+                })?;
+                self.relay().read_next(run, response)?
+            }
+        };
+        self.relay_read = run;
+        Ok(progress)
+    }
 }
 
 impl FrameConnection for SlmpConnection {
@@ -301,9 +359,10 @@ impl FrameConnection for SlmpConnection {
             .collect()
     }
 
-    /// #1501 段 ①-b: only `clock_method = "handshake"` (`clock.rs`).
+    /// #1501 段 ①-b・①-c: `clock_method = "handshake"` or
+    /// `"special_relay"` (`clock.rs`; the latter answers a Q `Unsupported`).
     fn supports_clock(&self) -> bool {
-        matches!(self.clock, ClockSetup::Handshake(_))
+        !matches!(self.clock, ClockSetup::None)
     }
 
     fn set_clock_next(
@@ -311,8 +370,12 @@ impl FrameConnection for SlmpConnection {
         time: &CivilTime,
         prev_response: Option<&[u8]>,
     ) -> Result<ClockProgress, FatalError> {
-        let ClockSetup::Handshake(handshake) = &self.clock else {
-            return Err(FatalError::Protocol("clock set unsupported".into()));
+        let handshake = match &self.clock {
+            ClockSetup::None => {
+                return Err(FatalError::Protocol("clock set unsupported".into()));
+            }
+            ClockSetup::SpecialRelay => return self.relay_set_next(time, prev_response),
+            ClockSetup::Handshake(handshake) => handshake,
         };
         let ctx = clock::Ctx {
             route: &self.route,
@@ -337,15 +400,19 @@ impl FrameConnection for SlmpConnection {
     }
 
     fn supports_clock_read(&self) -> bool {
-        matches!(self.clock, ClockSetup::Handshake(_))
+        !matches!(self.clock, ClockSetup::None)
     }
 
     fn read_clock_next(
         &mut self,
         prev_response: Option<&[u8]>,
     ) -> Result<ClockReadProgress, FatalError> {
-        let ClockSetup::Handshake(handshake) = &self.clock else {
-            return Err(FatalError::Protocol("clock read unsupported".into()));
+        let handshake = match &self.clock {
+            ClockSetup::None => {
+                return Err(FatalError::Protocol("clock read unsupported".into()));
+            }
+            ClockSetup::SpecialRelay => return self.relay_read_next(prev_response),
+            ClockSetup::Handshake(handshake) => handshake,
         };
         clock::Ctx {
             route: &self.route,
@@ -683,6 +750,8 @@ mod tests {
             write: None,
             clock: ClockSetup::None,
             clock_run: None,
+            relay_run: None,
+            relay_read: None,
         }
     }
 

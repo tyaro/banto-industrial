@@ -8,9 +8,10 @@
 //! ## Settings ([`parse`])
 //!
 //! The seven `clock_*` keys (`banto_tags::SLMP_CLOCK_KEYS`, so a flat
-//! update keeps them). `clock_method` is `none` (default, nothing offered) or `handshake`;
-//! `special_relay` (段 ①-c) is refused as not implemented yet, so it is not
-//! in the form's choices either. With `handshake`, `clock_set_words`,
+//! update keeps them). `clock_method` is `none` (default, nothing offered),
+//! `handshake` or `special_relay` (段 ①-c, [`relay`]: SM210 / SD210 as the
+//! WASM guest does, iQ-R only; the other keys are not looked at, like with
+//! `none`, but a wrong `clock_timeout_ms` is still refused). With `handshake`, `clock_set_words`,
 //! `clock_request_bit`, `clock_done_bit` and `clock_read_words` are
 //! required; the words are seven points of a word device inside the device
 //! range, the bits bit devices (`D100.5` is refused), the request, done and
@@ -63,6 +64,8 @@ use banto_plc::slmp::address::{check_word_span, format as slmp_format};
 use banto_plc::{Address, SlmpAccess, SlmpDevice};
 
 use crate::frame::{self, Answer, Route, Series, Span};
+
+pub(crate) mod relay;
 
 pub(crate) const CLOCK_METHOD: &str = "clock_method";
 pub(crate) const CLOCK_SET_WORDS: &str = "clock_set_words";
@@ -151,6 +154,8 @@ pub(crate) enum ClockSetup {
     /// `clock_method` absent or `none`: nothing offered.
     None,
     Handshake(Handshake),
+    /// `special_relay` (段 ①-c, [`relay`]).
+    SpecialRelay,
 }
 
 /// Read and check the clock keys of `settings` (module doc, "Settings").
@@ -185,16 +190,18 @@ pub(crate) fn parse(settings: &Settings) -> Result<ClockSetup, Vec<FieldError>> 
         }
         METHOD_HANDSHAKE => {}
         METHOD_SPECIAL_RELAY => {
-            errors.push(FieldError::new(
-                CLOCK_METHOD,
-                "special_relay（特殊リレーの方式）はまだ使えません。none か handshake を指定してください",
-            ));
-            return Err(errors);
+            return if errors.is_empty() {
+                Ok(ClockSetup::SpecialRelay)
+            } else {
+                Err(errors)
+            }
         }
         _ => {
             errors.push(FieldError::new(
                 CLOCK_METHOD,
-                format!("{CLOCK_METHOD} は none / handshake のどちらかで指定してください"),
+                format!(
+                    "{CLOCK_METHOD} は none / handshake / special_relay のどれかで指定してください"
+                ),
             ));
             return Err(errors);
         }
@@ -732,21 +739,7 @@ impl Ctx<'_> {
             Answer::Data(data) => data,
         };
         let w = frame::words(data, CLOCK_WORDS)?;
-        let small = |v: u16| u8::try_from(v).ok();
-        let time = match (
-            small(w[1]),
-            small(w[2]),
-            small(w[3]),
-            small(w[4]),
-            small(w[5]),
-        ) {
-            (Some(mo), Some(d), Some(h), Some(mi), Some(s)) => {
-                Some(CivilTime::new(w[0], mo, d, h, mi, s))
-            }
-            _ => None,
-        }
-        .filter(|t| t.weekday().is_some());
-        Ok(ClockReadProgress::Done(time.ok_or_else(|| {
+        Ok(ClockReadProgress::Done(time_of(&w).ok_or_else(|| {
             ItemError::VerificationFailed(format!(
                 "{} からの 7 点 {:?} は暦にある日時ではありません",
                 slmp_format(span.device, span.start, None),
@@ -754,6 +747,25 @@ impl Ctx<'_> {
             ))
         })))
     }
+}
+
+/// The date and time of seven words (year, month, day, hour, minute,
+/// second; the weekday word is not looked at). `None`: not on the calendar.
+fn time_of(w: &[u16]) -> Option<CivilTime> {
+    let small = |v: u16| u8::try_from(v).ok();
+    match (
+        small(w[1]),
+        small(w[2]),
+        small(w[3]),
+        small(w[4]),
+        small(w[5]),
+    ) {
+        (Some(mo), Some(d), Some(h), Some(mi), Some(s)) => {
+            Some(CivilTime::new(w[0], mo, d, h, mi, s))
+        }
+        _ => None,
+    }
+    .filter(|t| t.weekday().is_some())
 }
 
 /// The withdrawal's note when the OFF was taken.
@@ -921,7 +933,7 @@ mod tests {
         }
     }
 
-    fn ok(data: &[u8]) -> Vec<u8> {
+    pub(super) fn ok(data: &[u8]) -> Vec<u8> {
         let r = Route::default();
         let mut out = vec![0xD4, 0x00];
         out.extend_from_slice(&r.serial_id.to_le_bytes());
@@ -934,12 +946,12 @@ mod tests {
         out
     }
 
-    fn ack() -> Vec<u8> {
+    pub(super) fn ack() -> Vec<u8> {
         ok(&[])
     }
 
     /// A bit read's answer, two points a byte (the earlier high).
-    fn bits(points: &[bool]) -> Vec<u8> {
+    pub(super) fn bits(points: &[bool]) -> Vec<u8> {
         let data: Vec<u8> = points
             .chunks(2)
             .map(|p| (u8::from(p[0]) << 4) | p.get(1).copied().map(u8::from).unwrap_or(0))
@@ -947,17 +959,17 @@ mod tests {
         ok(&data)
     }
 
-    fn words(w: &[u16]) -> Vec<u8> {
+    pub(super) fn words(w: &[u16]) -> Vec<u8> {
         ok(&w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>())
     }
 
-    fn refused(code: u16) -> Vec<u8> {
+    pub(super) fn refused(code: u16) -> Vec<u8> {
         let mut r = ok(&[0; 9]);
         r[13..15].copy_from_slice(&code.to_le_bytes());
         r
     }
 
-    fn device(code: u16) -> ItemError {
+    pub(super) fn device(code: u16) -> ItemError {
         ItemError::Device(DeviceError::new(u32::from(code), "Unknown Error"))
     }
 
@@ -1421,12 +1433,6 @@ mod tests {
         assert!(!c.supports_clock() && !c.supports_clock_read());
         assert!(c.set_clock_next(&TIME, None).is_err());
         assert!(c.read_clock_next(None).is_err());
-        let mut s = s;
-        s.insert("clock_method", "special_relay");
-        assert!(matches!(
-            SlmpDriver.create_connection(&s).err(),
-            Some(FatalError::InvalidConfig(_))
-        ));
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub(crate) const CPU_TYPE_HELP: &str = "MELSEC のフレーム形式です。QJ7
 pub(crate) const WORD_ORDER_HELP: &str = "32bit値（u32/f32等）の上位/下位ワードの並び。既定は MELSEC/SLMP が low_high（MELSEC標準）、Modbus が high_low（Modbus/IEEE慣習）。機種のマニュアルで確認してください。間違えると値が化けます（上位/下位が入れ替わります）。";
 
 /// The clock-method field's help (#1501 段 ①-b).
-pub(crate) const CLOCK_METHOD_HELP: &str = "PLC の時計を Hub の PC の時刻に合わせる方式です。handshake は PLC の回路（DATEWR・DATERD）が時計を扱い、Hub は下の番地で時刻と依頼・完了をやりとりします。handshake では時刻のワード・依頼・完了・PLC の時刻のワードの番地が要ります。";
+pub(crate) const CLOCK_METHOD_HELP: &str = "PLC の時計を Hub の PC の時刻に合わせる方式です。handshake は PLC の回路（DATEWR・DATERD）が時計を扱い、Hub は下の番地で時刻と依頼・完了をやりとりします。handshake では時刻のワード・依頼・完了・PLC の時刻のワードの番地が要ります。special_relay は特殊リレー SM210・SD210〜SD216 を直に扱い（iQ-R だけ。Q では時計合わせ・読取りとも使えないと答えます）、下の番地は使いません。";
 
 /// `tagAddressHelp.ts` `addressHelpFor('slmp', ..).placeholder`.
 pub(crate) const PLACEHOLDER: &str = "D100（ビット指定: D100.5）";
@@ -320,8 +320,7 @@ impl DriverBase for SlmpDriver {
             .default("low_high")
             .help(WORD_ORDER_HELP)
             .advanced(),
-            // #1501 段 ①-b (docs/hub/driver/native-slmp-clock-design.md §3).
-            // `special_relay` (段 ①-c) is not offered yet.
+            // #1501 段 ①-b・①-c (docs/hub/driver/native-slmp-clock-design.md §3・§4.2).
             SettingField::new(
                 clock::CLOCK_METHOD,
                 "時計合わせの方式",
@@ -330,6 +329,10 @@ impl DriverBase for SlmpDriver {
                     ChoiceOption::new(
                         clock::METHOD_HANDSHAKE,
                         "PLC の回路とのやりとり（handshake）",
+                    ),
+                    ChoiceOption::new(
+                        clock::METHOD_SPECIAL_RELAY,
+                        "特殊リレー SM210・SD210 を直に（special_relay、iQ-R だけ）",
                     ),
                 ]),
             )
@@ -954,6 +957,35 @@ mod tests {
             none
         );
         assert_eq!(ok(&[("clock_done_bit", "D100.5")], minimal()), none);
+        // `special_relay` (段 ①-c) does not look at the addresses either, nor
+        // at the CPU series (a Q answers `Unsupported` at run time), but a
+        // wrong timeout is still a wrong value.
+        for base in [minimal(), handshake_settings()] {
+            assert_eq!(ok(&[("clock_method", "special_relay")], base), none);
+        }
+        assert_eq!(
+            ok(
+                &[
+                    ("clock_method", "special_relay"),
+                    ("cpu_type", "Q"),
+                    ("clock_set_words", "M3000"),
+                    ("clock_request_bit", "D100.5"),
+                    ("clock_done_bit", "M1000"),
+                ],
+                handshake_settings()
+            ),
+            none
+        );
+        assert_eq!(
+            ok(
+                &[
+                    ("clock_method", "special_relay"),
+                    ("clock_timeout_ms", "3s")
+                ],
+                minimal()
+            ),
+            ["clock_timeout_ms"]
+        );
         assert_eq!(
             ok(&[("clock_timeout_ms", "100")], minimal()),
             ["clock_timeout_ms"]
@@ -961,8 +993,8 @@ mod tests {
         // Refused, with the key reported.
         type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
         let cases: &[Case] = &[
-            (&[("clock_method", "special_relay")], &["clock_method"]),
             (&[("clock_method", "HANDSHAKE")], &["clock_method"]),
+            (&[("clock_method", "special")], &["clock_method"]),
             (&[("clock_timeout_ms", "499")], &["clock_timeout_ms"]),
             (&[("clock_timeout_ms", "5001")], &["clock_timeout_ms"]),
             (&[("clock_timeout_ms", "3s")], &["clock_timeout_ms"]),
