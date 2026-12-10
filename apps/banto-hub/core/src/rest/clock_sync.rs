@@ -97,7 +97,7 @@ pub(super) async fn clock_sync_get(
         (status = 400, description = "未知のキー・型の違い・範囲外（分 0–59、時 0–23）"),
         (status = 403, description = "editor 未満"),
         (status = 404, description = "保存済みの接続に無い"),
-        (status = 409, description = "保留中で、holdVersion が無い・今の版と違う（確かめた後に接続先がまた変わった）。何も保存しない。本文は {kind: \"other\", message}"),
+        (status = 409, description = "保留中で、holdVersion が無い・今の版と違う（確かめた後に接続先がまた変わった）、または holdVersion があるのに保留がすでに無い（別の画面が先に解いた）。何も保存しない。本文は {kind: \"other\", message}"),
         (status = 503, description = "Hub の終了中（保存しない）"),
     ),
     tag = "clock-sync",

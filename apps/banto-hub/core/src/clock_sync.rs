@@ -756,7 +756,9 @@ impl ClockSync {
     /// ときの保留」）、解いた印を返す（無ければ `None`）。印があるときは
     /// `hold_version`（GET で見た [`ClockSyncHold::version`]）が今の版と同じでなければ
     /// 何も保存せずに [`ClockSaveError::HoldVersionMismatch`]（確かめた後に向け先が
-    /// また変わった・確かめずに保存した）。印が無ければ `hold_version` は見ない。
+    /// また変わった・確かめずに保存した）。印が無いのに `hold_version` が付いている
+    /// （保留を解く要求。別の画面が先に解いた）ときも何も保存せずに
+    /// [`ClockSaveError::NotHeld`]。版なしのふつうの保存は印が無ければ通る。
     pub async fn save_settings(
         &self,
         connection_id: i64,
@@ -780,14 +782,18 @@ impl ClockSync {
             .map_err(banto_storage::storage_error)?
             .as_ref()
             .and_then(hold_from_row);
-        if let Some(current) = &released {
-            if hold_version != Some(current.version) {
+        match (&released, hold_version) {
+            (Some(current), given) if given != Some(current.version) => {
                 // 何も書いていないので巻き戻すだけ（`tx` を落とす）。
                 return Err(ClockSaveError::HoldVersionMismatch {
                     current: current.clone(),
-                    given: hold_version,
+                    given,
                 });
             }
+            // 保留を解く要求（版つき）なのに保留が無い: 別の画面が先に解いた。古い確認で
+            // 設定（定期の有効など）を書き戻さない（#1509 レビュー）。
+            (None, Some(given)) => return Err(ClockSaveError::NotHeld { given }),
+            _ => {}
         }
         sqlx::query(
             "INSERT INTO hub_clock_sync (connection_id, enabled, schedule_kind, hour, minute) \
@@ -1087,6 +1093,11 @@ pub enum ClockSaveError {
         current: ClockSyncHold,
         given: Option<i64>,
     },
+    /// 保留を解く要求（`holdVersion` つき）だが保留が無い（別の画面が先に解いた）。
+    /// 何も保存していない（REST は 409）。
+    NotHeld {
+        given: i64,
+    },
     Banto(BantoError),
 }
 
@@ -1105,6 +1116,10 @@ impl std::fmt::Display for ClockSaveError {
                 current.reason,
                 given.map_or_else(|| "なし".to_string(), |v| v.to_string()),
                 current.version
+            ),
+            ClockSaveError::NotHeld { given } => write!(
+                f,
+                "時計合わせの保留はすでに解かれています（別の画面で解いた可能性があります。確かめた版 {given}）。何も保存しませんでした。画面を読み直して設定を確かめてください"
             ),
             ClockSaveError::Banto(err) => write!(f, "{err}"),
         }
@@ -1927,8 +1942,21 @@ mod tests {
                 .unwrap(),
             Some(hold.clone())
         );
-        // 解いた後（保留なし）は版を見ない。
-        assert_eq!(sync.save_settings(7, &daily, Some(99)).await.unwrap(), None);
+        // 解いた後（保留なし）に版つきの要求（古い確認）が来ても何も保存しない。
+        // 別の画面が定期を無効にして解いた（ここでは版なしのふつうの保存）後、古い確認の
+        // 要求が定期を有効に書き戻せない。
+        let disabled = ClockSyncSettings {
+            enabled: false,
+            ..daily
+        };
+        assert_eq!(sync.save_settings(7, &disabled, None).await.unwrap(), None);
+        assert!(matches!(
+            sync.save_settings(7, &daily, Some(hold.version)).await,
+            Err(ClockSaveError::NotHeld { given }) if given == hold.version
+        ));
+        assert_eq!(sync.settings(7).await.unwrap(), disabled, "保存しない");
+        // 版なしのふつうの保存は保留が無ければ通る。
+        assert_eq!(sync.save_settings(7, &daily, None).await.unwrap(), None);
         assert_eq!(sync.hold(7).await.unwrap(), None);
         assert_eq!(sync.view(7).await.unwrap().hold, None);
         // 解いた後は普段どおり（セッションが無いので unavailable）。
