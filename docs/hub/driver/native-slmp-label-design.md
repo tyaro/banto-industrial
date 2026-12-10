@@ -1,6 +1,6 @@
 # ネイティブ SLMP のラベルの読出し（#1501 段 ②・041C）
 
-状態: **読取りは実装済み・R08 で受入済み**（2026-12-10 オーナー決定: U1・U6・U7・U9。ほかは推奨で進め、実機の結果で見直す）。段 ②-0（R08 で 041C）の結果は §9、②-a（`label.rs` の文法・`supported_kinds` に f64、#1512）、②-b（`label_read.rs` の 041C、#1513）、②-c1（模擬 PLC の 041C・hub の一巡 `apps/banto-hub/host/tests/native_slmp_labels.rs`・gx3sim の `#[ignore]` の試験、#1514）、②-c2（画面の重なりの判定・ChronoGazer の型の選択肢、#1515）は実装した。R08 の受入は §9.2。確かめていないのは画面の `/tags`（配布版）と R08 の FW 版。書込み（141B）は段 ③。141B と 041C の追加の実測は tyaro/gx3-simulator#27。
+状態: **読取りは実装済み・Hub は R08 で受入済み**（2026-12-10 オーナー決定: U1・U6・U7・U9。ほかは推奨で進め、実機の結果で見直す）。段 ②-0（R08 で 041C）の結果は §9、②-a（`label.rs` の文法・`supported_kinds` に f64、#1512）、②-b（`label_read.rs` の 041C、#1513）、②-c1（模擬 PLC の 041C・hub の一巡 `apps/banto-hub/host/tests/native_slmp_labels.rs`・gx3sim の `#[ignore]` の試験、#1514）、②-c2（画面の重なりの判定・ChronoGazer の型の選択肢、#1515）は実装した。R08 の受入（Hub の debug 版の REST・周期収集から R08ENCPU 1 台への読取り）は §9.2。確かめていないのは、Hub の画面の `/tags`（配布版）、ChronoGazer からの収集・記録（#1515 は REST の保存の試験まで）、R08 の FW 版。書込み（141B）は段 ③。141B と 041C の追加の実測は tyaro/gx3-simulator#27。
 
 作成日: 2026-12-10
 
@@ -240,4 +240,4 @@ GXSimulator のセッションがオーナーの依頼で行った（#1501 issue
 - **混ざった周期収集**: 正しいラベルと誤りのラベルを同じグループに置くと、ラベルは全部 Bad、デバイスは good のまま、接続は切れない。型の違うタグは、そのタグだけ Bad。
 - **保存の拒否**: デバイス `D200` の f64 は 422（`validation`、`address`）で「SLMP のデバイスは 64bit 型を扱えません。f64 はラベル（@名前）だけで使えます」。
 - **連続**: 10 分回して、ラベルは good のまま、ログにエラー・切断なし。
-- 確かめていないこと: 画面の `/tags`（debug 版には画面が入っていない）、R08 の FW 版。
+- 確かめていないこと: Hub の画面の `/tags`（debug 版には画面が入っていない）、ChronoGazer からの R08 のラベルの収集・記録（ChronoGazer は #1515 の REST の保存の試験まで。この受入は Hub だけ）、R08 の FW 版。
