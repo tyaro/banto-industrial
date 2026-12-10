@@ -423,12 +423,11 @@ export function connectionOptionLabel(connection: { name: string; protocol: stri
 }
 
 /**
- * タグのデータ型の選択肢（純関数）。i64/u64 は Modbus のみ（SLMP は扱えない）。
- * f64 は Modbus と SLMP のラベル（`@名前`、iQ-R）だけ（デバイスアドレスの f64 は
- * サーバーが `address` のエラーで断る、#1501 段 ②-c）。
+ * タグのデータ型の選択肢（純関数）。型名は全プロトコル共通で、接続のドライバが
+ * 扱えない型はサーバーが断る。SLMP のデバイスアドレスの f64 は `address` のエラーに
+ * なり、f64 は iQ-R の `@ラベル` だけで使える（#1501 段 ②-c）。
  */
 export function tagDataTypeOptions(): { value: TagDataType; label: string }[] {
-	const modbusOnly = '、Modbusのみ';
 	return [
 		{ value: 'bit', label: 'ビット' },
 		{ value: 'i16', label: '16bit（符号あり）' },
@@ -436,9 +435,9 @@ export function tagDataTypeOptions(): { value: TagDataType; label: string }[] {
 		{ value: 'i32', label: '32bit（符号あり）' },
 		{ value: 'u32', label: '32bit（符号なし）' },
 		{ value: 'f32', label: '32bit実数' },
-		{ value: 'i64', label: `64bit（符号あり${modbusOnly}）` },
-		{ value: 'u64', label: `64bit（符号なし${modbusOnly}）` },
-		{ value: 'f64', label: '64bit実数（倍精度、Modbus・SLMP のラベルのみ）' }
+		{ value: 'i64', label: '64bit（符号あり）' },
+		{ value: 'u64', label: '64bit（符号なし）' },
+		{ value: 'f64', label: '64bit実数（倍精度。SLMP は iQ-R の @ラベル だけ）' }
 	];
 }
 

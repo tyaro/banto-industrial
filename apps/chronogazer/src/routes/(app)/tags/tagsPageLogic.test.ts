@@ -735,7 +735,7 @@ describe('connectionOptionLabel', () => {
 });
 
 describe('tagDataTypeOptions', () => {
-	it('値は 9 種で、64bit は「Modbusのみ」と添える', () => {
+	it('値は 9 種で、型名はプロトコルに依らず、f64 だけ SLMP の制限を添える', () => {
 		const options = tagDataTypeOptions();
 		expect(options.map((o) => o.value)).toEqual([
 			'bit',
@@ -748,13 +748,11 @@ describe('tagDataTypeOptions', () => {
 			'u64',
 			'f64'
 		]);
-		for (const type of ['i64', 'u64']) {
-			expect(options.find((o) => o.value === type)?.label, type).toContain('Modbusのみ');
-		}
-		// f64 は SLMP のラベル（@名前）でも使える（#1501 段 ②-c）。
-		const f64 = options.find((o) => o.value === 'f64')?.label;
-		expect(f64).toContain('SLMP のラベル');
-		expect(f64).not.toContain('Modbusのみ');
+		for (const o of options) expect(o.label, o.value).not.toContain('Modbus');
+		expect(options.find((o) => o.value === 'i64')?.label).toBe('64bit（符号あり）');
+		expect(options.find((o) => o.value === 'u64')?.label).toBe('64bit（符号なし）');
+		// f64 は SLMP では iQ-R の @ラベル だけ（#1501 段 ②-c）。
+		expect(options.find((o) => o.value === 'f64')?.label).toContain('@ラベル');
 	});
 });
 
