@@ -41,7 +41,7 @@ use banto_plc::slmp::address::{check_word_span, format as slmp_format, MAX_DEVIC
 use banto_plc::{Address, SlmpAccess, SlmpDevice};
 use banto_tags::{ALLOWED_CPU_TYPES, ALLOWED_WORD_ORDERS};
 
-use crate::{clock, PROTOCOL};
+use crate::{clock, label, PROTOCOL};
 
 /// The SLMP driver's [`DriverBase`] (a unit struct; the descriptor is a
 /// process-wide constant).
@@ -95,6 +95,10 @@ pub(crate) const DEVICE_HINT: &str = "ビットデバイス（X/Y/M/L/F/B/S/TS/T
 /// `tagAddressHelp.ts` `SLMP_BIT_HINT`.
 pub(crate) const BIT_HINT: &str = "ワードデバイスの特定ビットだけを読み書きするときは「D100.F」のように「.」+ビット位置（0〜F、16進。D100.F は bit 15）を付けます（data_type = bit のタグでのみ使えます）。ビットデバイス自体には「.」指定はできません。";
 
+/// #1501 段 ②-a (docs/hub/driver/native-slmp-label-design.md §2): the label
+/// address, in the help.
+pub(crate) const LABEL_HINT: &str = "ラベル（iQ-R、CPU種別 R だけ）は「@名前」の形で書きます（例: @Tank1.Level、@Arr[3]、@St.Arr[2].x、@M[1,2]）。GX Works3 でグローバルラベルの「外部機器からのアクセス」を有効にしてください。構造体のメンバーは「.」、配列の要素は「[添字]」（10進、多次元は「,」区切りで3次元まで）です。f64 はラベルだけで使え、STRING(n) のラベルは (n+2)/2 ワードで読みます。現在は読み取りだけです。";
+
 impl SlmpDriver {
     /// `tagAddressHelp.ts` `slmpOccupancyHint`: how many word devices a tag
     /// of `kind` occupies, in words a person can read. The part of the
@@ -107,13 +111,17 @@ impl SlmpDriver {
                 DataType::I32 | DataType::U32 | DataType::F32 => {
                     "32bit 型（i32/u32/f32）はワードデバイス2点分を連続して占有します（例: D100 なら D100・D101）。"
                 }
-                DataType::I64 | DataType::U64 | DataType::F64 => {
-                    "64bit 型（i64/u64/f64）はワードデバイス4点分を連続して占有します（例: D100 なら D100〜D103）。"
+                DataType::I64 | DataType::U64 => {
+                    "64bit 型（i64/u64）はワードデバイス4点分を連続して占有します（例: D100 なら D100〜D103）。"
+                }
+                // #1501 段 ②-a: f64 is for labels (LREAL) only.
+                DataType::F64 => {
+                    "f64 型はラベル（@名前、iQ-R の LREAL）だけで使えます。4点分の大きさです（デバイスには置けません）。"
                 }
                 DataType::I16 | DataType::U16 => "16bit 型（i16/u16）はワードデバイス1点分を占有します。",
             },
             TagKind::Str { .. } => {
-                "string 型は「文字列長（word数）」で指定した word 数を先頭アドレスから連続して占有します。"
+                "string 型は「文字列長（word数）」で指定した word 数を先頭アドレスから連続して占有します。ラベル（@名前）の STRING(n) は (n+2)/2 ワードで読みます。"
             }
             // `TagKind` is `#[non_exhaustive]`: a kind added later reads as one
             // word until it gets its own line (the TypeScript's default).
@@ -162,6 +170,11 @@ impl DriverBase for SlmpDriver {
     }
 
     fn parse_address(&self, text: &str, kind: &TagKind) -> Result<DriverAddress, AddressError> {
+        // #1501 段 ②-a: `@name` is a label (`label.rs`); the device grammar
+        // below is untouched.
+        if label::is_label(text) {
+            return parse_label_address(text, kind);
+        }
         let address = Address::parse_slmp(text).map_err(|_| {
             AddressError::new(format!(
                 "{:?} は MELSEC のデバイス表記（例: D100, X1A, D100.5）として読めません",
@@ -221,6 +234,10 @@ impl DriverBase for SlmpDriver {
                 "アドレス {canonical:?} から {n} 点先のアドレスを算出できません（デバイス番号の範囲外です）"
             ))
         };
+        // A label moves by elements, whatever the kind (design §2.4).
+        if label::is_label(canonical) {
+            return label::offset(canonical, n).map_err(AddressError::new);
+        }
         let address = Address::parse_slmp(canonical).map_err(|_| {
             AddressError::new(format!(
                 "{:?} は MELSEC のデバイス表記（例: D100, X1A, D100.5）として読めません",
@@ -268,6 +285,8 @@ impl DriverBase for SlmpDriver {
         help.push_str(DEVICE_HINT);
         help.push_str("\n\n");
         help.push_str(BIT_HINT);
+        help.push_str("\n\n");
+        help.push_str(LABEL_HINT);
         help
     }
 
@@ -388,8 +407,9 @@ impl DriverBase for SlmpDriver {
         ])
     }
 
-    /// Bits, numbers up to 32 bits and strings; no 64-bit types
-    /// (`check_kind` refuses them).
+    /// Bits, numbers up to 32 bits, strings and `f64` (LREAL, labels only:
+    /// `parse_address` refuses `f64` on a device; the save path checks this
+    /// list before it parses, #1501 段 ②-a). No `i64` / `u64`.
     fn supported_kinds(&self) -> Vec<KindName> {
         let mut kinds: Vec<KindName> = [
             DataType::Bit,
@@ -398,6 +418,7 @@ impl DriverBase for SlmpDriver {
             DataType::I32,
             DataType::U32,
             DataType::F32,
+            DataType::F64,
         ]
         .into_iter()
         .map(KindName::Numeric)
@@ -411,6 +432,10 @@ impl DriverBase for SlmpDriver {
     /// stays inside `0..=0xFFFFFF`, in the device's own radix
     /// (`W1FF` + 1 = `W200`).
     fn offset_words(&self, canonical: &str, n: i64) -> Result<String, AddressError> {
+        // A label moves by elements, not words (same as `offset_address`).
+        if label::is_label(canonical) {
+            return label::offset(canonical, n).map_err(AddressError::new);
+        }
         let address = Address::parse_slmp(canonical).map_err(|_| {
             AddressError::new(format!(
                 "{:?} は MELSEC のデバイス表記（例: D100, X1A, D100.5）として読めません",
@@ -434,6 +459,34 @@ impl DriverBase for SlmpDriver {
         }
         .to_string())
     }
+}
+
+/// `parse_address` for `@name` (#1501 段 ②-a). A label has no device number
+/// or bit (`index` / `bit` none, area `@`) and is not writable yet (段 ③,
+/// design U4); the word count is the kind's own.
+fn parse_label_address(text: &str, kind: &TagKind) -> Result<DriverAddress, AddressError> {
+    let parsed = label::parse(text).map_err(AddressError::new)?;
+    let canonical = parsed.to_string();
+    match kind {
+        TagKind::Numeric(DataType::I64 | DataType::U64) => {
+            return Err(AddressError::new(format!(
+                "ラベルでも 64bit 整数型（i64/u64）は扱えません（アドレス {canonical:?}）。64bit は f64（LREAL）だけです"
+            )))
+        }
+        TagKind::Numeric(_) | TagKind::Str { .. } => {}
+        _ => {
+            return Err(AddressError::new(format!(
+                "SLMP はこの種類のタグを扱えません（アドレス {canonical:?}）"
+            )))
+        }
+    }
+    Ok(DriverAddress::new(
+        descriptor().id.clone(),
+        canonical,
+        "@",
+        false,
+        kind.word_count(),
+    ))
 }
 
 /// Periodic collection cannot reliably capture the state of a V device.
@@ -470,9 +523,14 @@ fn check_kind(
     match kind {
         TagKind::Numeric(data_type) => {
             let data_type = *data_type;
-            if matches!(data_type, DataType::I64 | DataType::U64 | DataType::F64) {
+            if data_type == DataType::F64 {
                 return Err(AddressError::new(format!(
-                    "SLMP は 64bit 型（i64/u64/f64）を扱えません（アドレス {text:?}、データ型: {data_type}）"
+                    "SLMP のデバイスは 64bit 型を扱えません。f64 はラベル（@名前）だけで使えます（アドレス {text:?}）"
+                )));
+            }
+            if matches!(data_type, DataType::I64 | DataType::U64) {
+                return Err(AddressError::new(format!(
+                    "SLMP は 64bit 型（i64/u64）を扱えません（アドレス {text:?}、データ型: {data_type}）"
                 )));
             }
             if bit.is_some() && data_type != DataType::Bit {
@@ -773,12 +831,15 @@ mod tests {
     }
 
     #[test]
-    fn supported_kinds_has_string_and_no_64_bit() {
+    fn supported_kinds_has_string_and_f64_but_no_64_bit_integers() {
         let kinds = SlmpDriver.supported_kinds();
         assert!(kinds.contains(&KindName::String));
         assert!(kinds.contains(&KindName::Numeric(DataType::Bit)));
+        // f64 is listed for labels (the save path checks this list before
+        // `parse_address`); a device refuses it there.
+        assert!(kinds.contains(&KindName::Numeric(DataType::F64)));
         assert!(!kinds.contains(&KindName::Numeric(DataType::I64)));
-        assert!(!kinds.contains(&KindName::Numeric(DataType::F64)));
+        assert!(!kinds.contains(&KindName::Numeric(DataType::U64)));
     }
 
     #[test]
@@ -1582,5 +1643,131 @@ mod tests {
                 "{text} + string: {parsed:?}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // #1501 段 ②-a: label addresses (`@name`, label.rs)
+    // ------------------------------------------------------------------
+
+    /// The WASM adapter's table (`label_addresses_parse_through_the_adapter`),
+    /// with the native differences: not writable yet, `f64` allowed.
+    #[test]
+    fn label_addresses_parse_through_parse_address() {
+        for (text, data_type, canonical, words) in [
+            ("@タンク1.水位", DataType::U16, "@タンク1.水位", 1),
+            ("@Tank1.Level", DataType::F32, "@Tank1.Level", 2),
+            ("@Arr[03]", DataType::Bit, "@Arr[3]", 1),
+            ("@M[01,002]", DataType::I32, "@M[1,2]", 2),
+            ("@St.Arr[2].x", DataType::F64, "@St.Arr[2].x", 4),
+            ("@tank1.level", DataType::I16, "@tank1.level", 1),
+            ("@A", DataType::U32, "@A", 2),
+        ] {
+            let parsed = SlmpDriver.parse_address(text, &kind(data_type)).unwrap();
+            assert_eq!(
+                (
+                    parsed.canonical.as_str(),
+                    parsed.area.as_str(),
+                    parsed.index,
+                    parsed.bit,
+                    parsed.word_count,
+                    parsed.writable_area
+                ),
+                (canonical, "@", None, None, words, false),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_string_label_takes_the_tags_word_count() {
+        let k = TagKind::string(8, StringEncoding::Utf8);
+        let a = SlmpDriver.parse_address("@名前", &k).unwrap();
+        assert_eq!((a.area.as_str(), a.word_count), ("@", 8));
+        let a = SlmpDriver
+            .parse_address("@Msg[01]", &TagKind::string(6, StringEncoding::ShiftJis))
+            .unwrap();
+        assert_eq!((a.canonical.as_str(), a.word_count), ("@Msg[1]", 6));
+    }
+
+    #[test]
+    fn malformed_labels_and_64_bit_integers_are_refused_by_parse_address() {
+        for (text, data_type) in [
+            ("@X.3", DataType::Bit),
+            ("@A", DataType::I64),
+            ("@A", DataType::U64),
+            ("@", DataType::U16),
+            ("@A B", DataType::U16),
+            ("@A*", DataType::U16),
+            ("@A..B", DataType::U16),
+            ("@A[]", DataType::U16),
+            ("@Arr[1,2,3,4]", DataType::U16),
+            ("@A[-1]", DataType::U16),
+            ("@A[0x1]", DataType::U16),
+        ] {
+            assert!(
+                SlmpDriver.parse_address(text, &kind(data_type)).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn f64_is_for_labels_only() {
+        let e = SlmpDriver
+            .parse_address("D100", &kind(DataType::F64))
+            .expect_err("f64 on a device");
+        assert!(e.message().contains("ラベル（@名前）だけで使えます"), "{e}");
+        assert!(SlmpDriver
+            .parse_address("D100.5", &kind(DataType::F64))
+            .is_err());
+        assert!(SlmpDriver
+            .parse_address("@Lreal", &kind(DataType::F64))
+            .is_ok());
+        // Unchanged device parsing next to the labels.
+        let d = SlmpDriver.parse_address("D100", &one_word()).unwrap();
+        assert_eq!(
+            (
+                d.canonical.as_str(),
+                d.area.as_str(),
+                d.index,
+                d.writable_area
+            ),
+            ("D100", "D", Some(100), true)
+        );
+    }
+
+    #[test]
+    fn labels_offset_by_elements_in_both_entry_points() {
+        let u16_kind = kind(DataType::U16);
+        assert_eq!(offset("@M[1,2]", &u16_kind, 3).unwrap(), "@M[1,5]");
+        assert_eq!(offset("@Arr[2].x", &u16_kind, 1).unwrap(), "@Arr[3].x");
+        // The kind's width does not matter: elements, not words.
+        assert_eq!(
+            offset("@Arr[2]", &kind(DataType::F64), 1).unwrap(),
+            "@Arr[3]"
+        );
+        assert!(offset("@Tank1.Level", &u16_kind, 1).is_err());
+        assert!(offset("@Arr[1]", &u16_kind, -2).is_err());
+        assert_eq!(
+            SlmpDriver.offset_words("@Arr[2].x", 1).unwrap(),
+            "@Arr[3].x"
+        );
+        assert_eq!(SlmpDriver.offset_words("@M[1,2]", 3).unwrap(), "@M[1,5]");
+        assert!(SlmpDriver.offset_words("@Tank1.Level", 1).is_err());
+        assert!(SlmpDriver.offset_words("@Arr[0]", -1).is_err());
+    }
+
+    #[test]
+    fn the_help_explains_labels() {
+        let help = SlmpDriver.address_help();
+        assert!(help.contains(LABEL_HINT));
+        for word in ["@名前", "外部機器からのアクセス", "iQ-R", "f64"] {
+            assert!(LABEL_HINT.contains(word), "{word}");
+        }
+        assert!(SlmpDriver::occupancy_hint(&kind(DataType::F64)).contains("ラベル"));
+        assert!(
+            SlmpDriver::occupancy_hint(&TagKind::string(8, StringEncoding::Utf8))
+                .contains("(n+2)/2")
+        );
     }
 }

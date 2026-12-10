@@ -1450,4 +1450,33 @@ mod tests {
             banto_tags::SLMP_CLOCK_KEYS
         );
     }
+
+    /// #1501 段 ②-a (design §2.5): the clock addresses are devices; a label
+    /// (`@...`) is refused per key, never read as a device.
+    #[test]
+    fn clock_addresses_refuse_labels() {
+        for (key, value) in [
+            (CLOCK_SET_WORDS, "@Clock.Set"),
+            (CLOCK_REQUEST_BIT, "@Clock.Req"),
+            (CLOCK_DONE_BIT, "@Clock.Done"),
+            (CLOCK_ERROR_BIT, "@Clock.Err"),
+            (CLOCK_READ_WORDS, "@Clock.Now"),
+        ] {
+            let mut s = Settings::new();
+            for (k, v) in [
+                ("host", "192.168.0.10"),
+                ("port", "5007"),
+                (CLOCK_METHOD, "handshake"),
+                (CLOCK_SET_WORDS, "D3000"),
+                (CLOCK_REQUEST_BIT, "M1000"),
+                (CLOCK_DONE_BIT, "M1001"),
+                (CLOCK_READ_WORDS, "D3010"),
+            ] {
+                s.insert(k, v);
+            }
+            s.insert(key, value);
+            let errors = parse(&s).err().unwrap_or_else(|| panic!("{key}"));
+            assert!(errors.iter().any(|e| e.key == key), "{key}: {errors:?}");
+        }
+    }
 }

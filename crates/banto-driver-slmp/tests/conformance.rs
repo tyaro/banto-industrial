@@ -256,9 +256,11 @@ fn statics() -> StaticFixtures {
         f = f.kind_example(kind, if kind == Bit { "M10" } else { "D100" });
     }
     f = f.kind_example(KindName::String, "D100");
-    for kind in [I64, U64, F64] {
+    for kind in [I64, U64] {
         f = f.kind_example(kind, "D100");
     }
+    // #1501 段 ②-a: f64 is listed (labels only), so its example is a label.
+    f = f.kind_example(F64, "@Lreal");
     for (canonical, step, expected) in [
         ("D100", 1, Some("D101")),
         ("D100", 0, Some("D100")),
