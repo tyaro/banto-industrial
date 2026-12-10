@@ -97,7 +97,7 @@ pub(crate) const BIT_HINT: &str = "ワードデバイスの特定ビットだけ
 
 /// #1501 段 ②-a (docs/hub/driver/native-slmp-label-design.md §2): the label
 /// address, in the help.
-pub(crate) const LABEL_HINT: &str = "ラベル（iQ-R、CPU種別 R だけ）は「@名前」の形で書きます（例: @Tank1.Level、@Arr[3]、@St.Arr[2].x、@M[1,2]）。GX Works3 でグローバルラベルの「外部機器からのアクセス」を有効にしてください。構造体のメンバーは「.」、配列の要素は「[添字]」（10進、多次元は「,」区切りで3次元まで）です。f64 はラベルだけで使え、STRING(n) のラベルは (n+2)/2 ワードで読みます。現在は読取り専用です（書込みは次の版で対応）。";
+pub(crate) const LABEL_HINT: &str = "ラベル（iQ-R、CPU種別 R だけ）は「@名前」の形で書きます（例: @Tank1.Level、@Arr[3]、@St.Arr[2].x、@M[1,2]）。GX Works3 でグローバルラベルの「外部機器からのアクセス」を有効にしてください。構造体のメンバーは「.」、配列の要素は「[添字]」（10進、多次元は「,」区切りで3次元まで）です。f64 はラベルだけで使え、STRING(n) のラベルは (n+2)/2 ワードで読み書きします。読取り・書込みとも iQ-R だけです。書込みは書く前に PLC のラベルの型を確かめ、1 つでも合わなければラベルは何も書きません。1 通の電文（141B）に載ったラベルは同じスキャンの終わりに一緒に入ります（デバイスと混ぜた書込み・上限で分けた書込みは電文ごとで、一緒に入る保証はありません）。書込みの後の読み戻しはしません。";
 
 impl SlmpDriver {
     /// `tagAddressHelp.ts` `slmpOccupancyHint`: how many word devices a tag
@@ -462,8 +462,10 @@ impl DriverBase for SlmpDriver {
 }
 
 /// `parse_address` for `@name` (#1501 段 ②-a). A label has no device number
-/// or bit (`index` / `bit` none, area `@`) and is not writable yet (段 ③,
-/// design U4); the word count is the kind's own.
+/// or bit (`index` / `bit` none, area `@`) and is writable (#1501 段 ③-a,
+/// design §10.5: whether a tag is written is the Hub's `writable`, the
+/// connection's write switch and the write ledger, as for a device); the word
+/// count is the kind's own.
 fn parse_label_address(text: &str, kind: &TagKind) -> Result<DriverAddress, AddressError> {
     let parsed = label::parse(text).map_err(AddressError::new)?;
     let canonical = parsed.to_string();
@@ -484,7 +486,7 @@ fn parse_label_address(text: &str, kind: &TagKind) -> Result<DriverAddress, Addr
         descriptor().id.clone(),
         canonical,
         "@",
-        false,
+        true,
         kind.word_count(),
     ))
 }
@@ -1672,7 +1674,7 @@ mod tests {
                     parsed.word_count,
                     parsed.writable_area
                 ),
-                (canonical, "@", None, None, words, false),
+                (canonical, "@", None, None, words, true),
                 "{text}"
             );
         }
@@ -1761,7 +1763,14 @@ mod tests {
     fn the_help_explains_labels() {
         let help = SlmpDriver.address_help();
         assert!(help.contains(LABEL_HINT));
-        for word in ["@名前", "外部機器からのアクセス", "iQ-R", "f64"] {
+        for word in [
+            "@名前",
+            "外部機器からのアクセス",
+            "iQ-R",
+            "f64",
+            "141B",
+            "型を確かめ",
+        ] {
             assert!(LABEL_HINT.contains(word), "{word}");
         }
         assert!(SlmpDriver::occupancy_hint(&kind(DataType::F64)).contains("ラベル"));

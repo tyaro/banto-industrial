@@ -74,12 +74,12 @@ pub(crate) fn read_request(spec: &TagSpec) -> Result<Prep<BatchReadRequest>, Fat
 /// (`frame_conn.rs`), so the two make the same decision by construction.
 pub(crate) fn write_request(item: &WriteItem) -> Result<Prep<BatchWriteRequest>, FatalError> {
     let spec = &item.spec;
-    // #1501 段 ②-a: a label (`@name`) is not a device address. Writes come in
-    // 段 ③ (141B); until then it is that tag's own item error, never the
-    // connection's.
+    // #1501 段 ③-a: a label (`@name`) is not a device address. `begin_write`
+    // sends labels to `label_write.rs` (141B) before it gets here; this gate
+    // keeps any other caller from ever making a label a device request.
     if crate::label::is_label(&spec.address.canonical) {
         return Ok(Prep::Item(ItemError::Unsupported(
-            crate::label::NOT_WRITABLE_YET.to_owned(),
+            "ラベルはデバイスの書込みの計画には載りません".to_owned(),
         )));
     }
     // An address that does not parse is that tag's problem, not the
@@ -273,7 +273,7 @@ mod tests {
         let item = WriteItem::new(spec, Value::F64(1.0));
         match write_request(&item).unwrap() {
             Prep::Item(ItemError::Unsupported(reason)) => {
-                assert!(reason.contains("段 ③"), "{reason}");
+                assert!(reason.contains("デバイス"), "{reason}");
             }
             _ => panic!("a label write is an Unsupported item"),
         }

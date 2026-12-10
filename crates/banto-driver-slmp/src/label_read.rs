@@ -40,23 +40,25 @@ pub(crate) const MAX_RESPONSE_DATA: usize = 1920;
 
 /// The request data bytes that are not names: label count + abbreviation
 /// count.
-const REQUEST_FIXED: usize = 4;
+pub(crate) const REQUEST_FIXED: usize = 4;
 /// The response data bytes that are not labels: the label count.
-const RESPONSE_FIXED: usize = 2;
+pub(crate) const RESPONSE_FIXED: usize = 2;
 /// Type ID + reserved + data length, per label of the response.
-const ANSWER_HEAD: usize = 4;
+pub(crate) const ANSWER_HEAD: usize = 4;
 /// The longest single label datum accepted without breaking the connection
 /// (GX Works3 STRING(255) = 256 bytes, WSTRING(255) = 512 bytes). Anything
 /// longer is not a type we read and is treated as a broken response.
-const LONGEST_LABEL_DATA: usize = 512;
+pub(crate) const LONGEST_LABEL_DATA: usize = 512;
 
 /// What a tag kind must be on the PLC: the 041C type ID and the data length.
-struct Expect {
-    type_id: u8,
-    len: usize,
+/// Also what a label write (`label_write.rs`) checks before its 141B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Expect {
+    pub(crate) type_id: u8,
+    pub(crate) len: usize,
 }
 
-fn expect(kind: &TagKind) -> Option<Expect> {
+pub(crate) fn expect(kind: &TagKind) -> Option<Expect> {
     let (type_id, len) = match kind {
         TagKind::Numeric(DataType::Bit) => (1, 2),
         TagKind::Numeric(DataType::U16) => (2, 2),
@@ -86,7 +88,7 @@ fn type_name(type_id: u8) -> &'static str {
     }
 }
 
-fn kind_name(kind: &TagKind) -> String {
+pub(crate) fn kind_name(kind: &TagKind) -> String {
     match kind {
         TagKind::Numeric(data_type) => data_type.to_string(),
         TagKind::Str { .. } => "string".to_owned(),
@@ -95,7 +97,7 @@ fn kind_name(kind: &TagKind) -> String {
 }
 
 /// The name as 041C wants it: the canonical without the leading `@`.
-fn name_of(spec: &TagSpec) -> &str {
+pub(crate) fn name_of(spec: &TagSpec) -> &str {
     let canonical = spec.address.canonical.trim();
     canonical
         .strip_prefix(crate::label::PREFIX)
@@ -103,7 +105,7 @@ fn name_of(spec: &TagSpec) -> &str {
 }
 
 /// The request data bytes one name takes.
-fn name_len(name: &str) -> usize {
+pub(crate) fn name_len(name: &str) -> usize {
     2 + 2 * name.encode_utf16().count()
 }
 
@@ -111,11 +113,11 @@ fn name_len(name: &str) -> usize {
 /// `None` when [`plan`] puts it in one.
 pub(crate) fn unplanned_reason(series: Series, spec: &TagSpec) -> Option<String> {
     if series == Series::Q {
-        return Some("ラベルは iQ-R（CPU種別 R）の接続だけで読めます".to_owned());
+        return Some("ラベルは iQ-R（CPU種別 R）の接続だけで読み書きできます".to_owned());
     }
     if expect(&spec.kind).is_none() {
         return Some(format!(
-            "ラベルは型 {} では読めません（bit・u16・i16・u32・i32・f32・f64・string）",
+            "ラベルは型 {} では読み書きできません（bit・u16・i16・u32・i32・f32・f64・string）",
             kind_name(&spec.kind)
         ));
     }
@@ -255,13 +257,20 @@ pub(crate) fn decode(
         .collect()
 }
 
-/// One tag's value out of its label's answer, or why that tag alone is
-/// `Rejected`.
-fn decode_one(name: &str, answer: &LabelAnswer<'_>, spec: &TagSpec) -> Result<RawValue, ItemError> {
-    let Some(want) = expect(&spec.kind) else {
+/// Whether a label's 041C answer fits a tag of `kind`: the type ID and the
+/// data length (design §3.1, §3.3), or why that tag alone is `Rejected`
+/// (`Unsupported` for a kind no label has). Shared by the read
+/// ([`decode`]) and the type check before a label write (`label_write.rs`,
+/// design §10.2), so the two say the same thing.
+pub(crate) fn check_answer(
+    name: &str,
+    answer: &LabelAnswer<'_>,
+    kind: &TagKind,
+) -> Result<(), ItemError> {
+    let Some(want) = expect(kind) else {
         return Err(ItemError::Unsupported(format!(
-            "ラベルは型 {} では読めません",
-            kind_name(&spec.kind)
+            "ラベルは型 {} では読み書きできません",
+            kind_name(kind)
         )));
     };
     let (id, data) = (answer.type_id, answer.data);
@@ -269,29 +278,37 @@ fn decode_one(name: &str, answer: &LabelAnswer<'_>, spec: &TagSpec) -> Result<Ra
         return Err(ItemError::Rejected(format!(
             "ラベル {name} の型 ID は {id}（{}）で、タグの型 {} と合いません",
             type_name(id),
-            kind_name(&spec.kind)
+            kind_name(kind)
         )));
     }
-    if let TagKind::Str { words, .. } = &spec.kind {
-        if data.len() != want.len {
-            return Err(ItemError::Rejected(format!(
-                "ラベル {name} の文字列の PLC のデータ長は {} バイトで、タグは {words} ワード（{} バイト）です。\
-                 STRING(n) のタグの文字列長は (n+2)/2 ワード（{} ワード）にしてください",
-                data.len(),
-                want.len,
-                data.len() / 2
-            )));
-        }
-        return Ok(RawValue::Bytes(data.to_vec()));
+    if data.len() == want.len {
+        return Ok(());
     }
-    if data.len() != want.len {
-        return Err(ItemError::Rejected(format!(
+    Err(ItemError::Rejected(match kind {
+        TagKind::Str { words, .. } => format!(
+            "ラベル {name} の文字列の PLC のデータ長は {} バイトで、タグは {words} ワード（{} バイト）です。\
+             STRING(n) のタグの文字列長は (n+2)/2 ワード（{} ワード）にしてください",
+            data.len(),
+            want.len,
+            data.len() / 2
+        ),
+        _ => format!(
             "ラベル {name} のデータ長は {} バイト（型 ID {id}、{}）で、タグの型 {}（{} バイト）と合いません",
             data.len(),
             type_name(id),
-            kind_name(&spec.kind),
+            kind_name(kind),
             want.len
-        )));
+        ),
+    }))
+}
+
+/// One tag's value out of its label's answer, or why that tag alone is
+/// `Rejected`.
+fn decode_one(name: &str, answer: &LabelAnswer<'_>, spec: &TagSpec) -> Result<RawValue, ItemError> {
+    check_answer(name, answer, &spec.kind)?;
+    let data = answer.data;
+    if let TagKind::Str { .. } = &spec.kind {
+        return Ok(RawValue::Bytes(data.to_vec()));
     }
     let word = || u16::from_le_bytes([data[0], data[1]]);
     let dword = || u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -315,27 +332,32 @@ fn decode_one(name: &str, answer: &LabelAnswer<'_>, spec: &TagSpec) -> Result<Ra
             bytes.copy_from_slice(data);
             RawValue::Float(f64::from_bits(u64::from_le_bytes(bytes)))
         }
-        // `expect` has no other kind.
+        // `check_answer` passes no other kind.
         other => {
             return Err(ItemError::Unsupported(format!(
-                "ラベルは型 {} では読めません",
+                "ラベルは型 {} では読み書きできません",
                 kind_name(other)
             )))
         }
     })
 }
 
-/// The name of an end code answering a label read (041C). #1501 段 ②-b: the
-/// label-specific codes seen on an R08ENCPU (design §9); `slmp::end_code_name`
-/// does not know them. Kept apart from `frame::end_code_name` because the
+/// The name of an end code answering a label read (041C) or a label write
+/// (141B, and its type check 041C). #1501 段 ②-b: the label-specific codes
+/// seen on an R08ENCPU (design §9); `slmp::end_code_name` does not know them.
+/// 段 ③-a (design §10.6) adds 0x40CB (141B, tyaro/gx3-simulator#27) and
+/// 0x40C6 (041C right after the label assignment was written; whether 141B
+/// answers it too is for the R08 acceptance). Kept apart from `frame::end_code_name` because the
 /// same codes (0x4030 in particular) can answer a device request, where a
 /// pointer to the label settings would mislead.
 pub(crate) fn label_end_code_name(code: u16) -> &'static str {
     match code {
         0x40C0 => "ラベルが無いか、外部機器からのアクセスが許されていません（GX Works3 のグローバルラベルの設定を確かめてください）",
         0x40C1 => "ラベルの添字が範囲外です",
-        0x40CE => "構造体または配列そのものは読めません（メンバー・要素を指定してください）",
-        0x4030 => "同じ要求のどれかのラベルが無いか読めません",
+        0x40CE => "構造体または配列そのものは読み書きできません（メンバー・要素を指定してください）",
+        0x4030 => "同じ要求のどれかのラベルが無いか、読み書きできません",
+        0x40CB => "ラベルの型とデータの長さが合いません",
+        0x40C6 => "PLC のラベルの割付情報が切り替わっていません（GX Works3 で書き込んだ後は PLC をリセットまたは電源を入れ直してください）",
         _ => frame::end_code_name(code),
     }
 }
@@ -774,7 +796,7 @@ mod tests {
         assert_eq!(p[0].covers, vec![1]);
         assert_eq!(
             c.unplanned_reason(&specs[0]).as_deref(),
-            Some("ラベルは iQ-R（CPU種別 R）の接続だけで読めます")
+            Some("ラベルは iQ-R（CPU種別 R）の接続だけで読み書きできます")
         );
         assert_eq!(c.unplanned_reason(&specs[1]), None);
     }
