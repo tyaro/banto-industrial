@@ -75,6 +75,16 @@ describe('spansOverlap（§3.6）', () => {
 		expect(spansOverlap(span('A', null, null), span('A', null, null))).toBe(true);
 		expect(spansOverlap(span('A', null, null), span('B', null, null))).toBe(false);
 	});
+
+	it('ラベル（@ 始まり）は ASCII の大文字小文字を区別せず、全角は畳まない（#1501 段 ②-c）', () => {
+		expect(spansOverlap(span('@tank1.level', '@', null), span('@Tank1.Level', '@', null))).toBe(
+			true
+		);
+		expect(spansOverlap(span('@Arr[2].x', '@', null), span('@Arr[3].x', '@', null))).toBe(false);
+		expect(spansOverlap(span('@ａｂｃ', '@', null), span('@ABC', '@', null))).toBe(false);
+		// ラベル以外は今までどおり書いたとおりに比べる
+		expect(spansOverlap(span('a', null, null), span('A', null, null))).toBe(false);
+	});
 });
 
 describe('chunked', () => {
