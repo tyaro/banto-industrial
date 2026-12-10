@@ -993,7 +993,8 @@ async fn a_label_written_through_the_hub_reads_back_from_gx3sim() {
     // 許していないラベルへの書込みは gx3sim が 0xC056 で断り、値は変わらない。
     let (status, before) = get_json(&app.router, denied_path, &key).await;
     assert_eq!(status, StatusCode::OK, "{before:?}");
-    let old = before["v"].as_i64().expect("denied label value");
+    // read-now の値は数値を浮動小数点で返す（`123.0`）ので f64 で受ける。
+    let old = before["v"].as_f64().expect("denied label value") as i64;
     let (status, body) = admin_write_via(&app, ids[1], json!(old + 1)).await;
     assert!(
         !status.is_success() && body["result"] != "ok",
