@@ -546,6 +546,32 @@ pub async fn hold_on_target_change(
     after: &[banto_tags::PlcConnection],
 ) -> Result<(), BantoError> {
     let changes = target_changes(before, after);
+    // 保留中の接続で `clock_*`（方式・番地）だけが変わったときも版を進める。進めないと、
+    // 旧い番地で確認を開いた画面が、同じ版の PUT で保留を解けてしまう（#1509 レビュー）。
+    // 保留していない接続には何もしない（向け先の変更と一緒なら下で版が進む）。
+    let target_ids: HashSet<i64> = changes.iter().map(|(id, _)| *id).collect();
+    let old_by_id: HashMap<i64, &banto_tags::PlcConnection> =
+        before.iter().map(|c| (c.id, c)).collect();
+    for new in after {
+        let Some(old) = old_by_id.get(&new.id) else {
+            continue;
+        };
+        if target_ids.contains(&new.id)
+            || !banto_tags::SLMP_CLOCK_KEYS
+                .iter()
+                .any(|key| old.settings.get(*key) != new.settings.get(*key))
+        {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE hub_clock_sync SET target_version = target_version + 1, \
+             updated_at = datetime('now') WHERE connection_id = ? AND held_reason IS NOT NULL",
+        )
+        .bind(new.id)
+        .execute(&mut *connection)
+        .await
+        .map_err(banto_storage::storage_error)?;
+    }
     if changes.is_empty() {
         return Ok(());
     }
@@ -1911,6 +1937,67 @@ mod tests {
             .await;
         assert_eq!(record.result, ClockResult::Unavailable);
         sessions.shutdown().await;
+        pool.close().await;
+    }
+
+    /// #1509 レビュー: 保留中に向け先が同じで `clock_*` だけが変わっても版が進み、旧い版の
+    /// PUT は断られる。保留していない接続では `clock_*` だけの変更で保留は立たない。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clock_only_change_while_held_bumps_the_version() {
+        use crate::test_support::plc_conn;
+        let (pool, _dir) = pool().await;
+        let sync = ClockSync::new(pool.clone());
+        let mut base = plc_conn(7, "slmp", 5000);
+        base.settings
+            .insert("clock_method".into(), json!("handshake"));
+        base.settings
+            .insert("clock_request_bit".into(), json!("M100"));
+        // 保留していない接続: clock_* だけの変更では立たない。
+        let mut changed = base.clone();
+        changed
+            .settings
+            .insert("clock_request_bit".into(), json!("M200"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[base.clone()], &[changed.clone()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(sync.hold(7).await.unwrap(), None);
+        // 保留を立てる（host が変わる）。
+        let mut moved = base.clone();
+        moved.settings.insert("host".into(), json!("192.168.0.9"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[base.clone()], &[moved.clone()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let held = sync.hold(7).await.unwrap().expect("held");
+        // host は同じで clock_request_bit だけ変える。
+        let mut edited = moved.clone();
+        edited
+            .settings
+            .insert("clock_request_bit".into(), json!("M300"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[moved], &[edited])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let now = sync.hold(7).await.unwrap().expect("held");
+        assert_eq!(now.version, held.version + 1);
+        assert_eq!(now.reason, held.reason);
+        let settings = ClockSyncSettings::default();
+        assert!(matches!(
+            sync.save_settings(7, &settings, Some(held.version)).await,
+            Err(ClockSaveError::HoldVersionMismatch { .. })
+        ));
+        assert!(sync.hold(7).await.unwrap().is_some());
+        assert_eq!(
+            sync.save_settings(7, &settings, Some(now.version))
+                .await
+                .unwrap(),
+            Some(now)
+        );
+        assert_eq!(sync.hold(7).await.unwrap(), None);
         pool.close().await;
     }
 
