@@ -92,7 +92,8 @@
 //!
 //! 結果の写像は純関数 [`classify`]（`Ok(Some(Ok))` → `ok`、`Unsupported` →
 //! `unsupported`、`Rejected` → `rejected`、`Device` → `device`（終了コードを
-//! `code`）、`VerificationFailed` → `verificationFailed`、送る前の broker の失敗
+//! `code`）、`VerificationFailed` → `verificationFailed`、`TimedOut` → `timeout`・
+//! `CircuitError` → `circuitError`（#1501 段 ①-b、回路の方式）、送る前の broker の失敗
 //! （`Disconnected` など）→ `unavailable`、送った後かもしれない失敗
 //! （`ConnectionFailed`・`TaskGone`）→ `unknown`、`Ok(None)` → `notOffered`）。
 //!
@@ -253,6 +254,13 @@ pub enum ClockResult {
     Device,
     /// 確かめられなかった（SM210 が ON のまま）。時計が変わったかは分からない。
     VerificationFailed,
+    /// #1501 段 ①-b（#1505）: PLC の回路とのやりとりで、完了が時間内に来ない・依頼を
+    /// OFF にした後に戻らない（`ItemError::TimedOut`）。時計が変わったかは分からない。
+    /// 接続は保つ。自動で再送しない。
+    Timeout,
+    /// #1501 段 ①-b（#1505）: PLC の回路がエラーのビットで断った
+    /// （`ItemError::CircuitError`）。接続は保つ。自動で再送しない。
+    CircuitError,
     /// 送らなかった（セッションが無い・切断中、broker が送る前に断った）。
     Unavailable,
     /// 結果不明（送った後かもしれない致命・時間切れ）。接続は再接続される。
@@ -321,6 +329,8 @@ pub fn classify(outcome: &ClockOutcome) -> (ClockResult, Option<u32>, String) {
             ItemError::VerificationFailed(_) => {
                 (ClockResult::VerificationFailed, None, err.to_string())
             }
+            ItemError::TimedOut(_) => (ClockResult::Timeout, None, err.to_string()),
+            ItemError::CircuitError(_) => (ClockResult::CircuitError, None, err.to_string()),
             // 将来の分類（`non_exhaustive`）は結果不明として扱う。
             other => (ClockResult::Unknown, None, other.to_string()),
         },
@@ -1086,6 +1096,16 @@ mod tests {
                 ClockResult::VerificationFailed,
                 None,
             ),
+            (
+                Ok(Some(Err(ItemError::TimedOut("M1001".into())))),
+                ClockResult::Timeout,
+                None,
+            ),
+            (
+                Ok(Some(Err(ItemError::CircuitError("M1002".into())))),
+                ClockResult::CircuitError,
+                None,
+            ),
             (Ok(None), ClockResult::NotOffered, None),
             (
                 Err(BrokerError::Disconnected { connection_id: 1 }),
@@ -1137,6 +1157,15 @@ mod tests {
             serde_json::to_value(ClockResult::NotOffered).unwrap(),
             json!("notOffered")
         );
+        assert_eq!(
+            serde_json::to_value(ClockResult::Timeout).unwrap(),
+            json!("timeout")
+        );
+        assert_eq!(
+            serde_json::to_value(ClockResult::CircuitError).unwrap(),
+            json!("circuitError")
+        );
+        assert_eq!(ClockResult::Timeout.audit_result(), "failed");
     }
 
     async fn pool() -> (SqlitePool, crate::test_support::TempDir) {

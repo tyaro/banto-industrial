@@ -146,7 +146,7 @@ pub(super) async fn clock_sync_put(
     path = "/api/plc-connections/{id}/clock-sync",
     params(("id" = i64, Path, description = "PLC 接続の id")),
     responses(
-        (status = 200, description = "この回の結果（result: ok・unsupported・rejected・device（code に終了コード）・verificationFailed・unavailable・unknown（結果不明。自動では再送しない）・notOffered（このドライバ・loader は時計合わせを出さない）・busy）。監査と直近の結果にも残る。Hub の enabled を問わず出せるが、ゲストの接続設定 clock_set と運用書込みの loader のゲートは残る。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などと互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（24000）が残る。", body = ClockSyncRecord),
+        (status = 200, description = "この回の結果（result: ok・unsupported・rejected・device（code に終了コード）・verificationFailed・timeout（PLC の回路の完了が時間内に来ない。時計が変わったかは分からない）・circuitError（PLC の回路がエラーのビットで断った）・unavailable・unknown（結果不明。自動では再送しない）・notOffered（このドライバ・loader は時計合わせを出さない）・busy）。監査と直近の結果にも残る。Hub の enabled を問わず出せるが、ゲストの接続設定 clock_set と運用書込みの loader のゲートは残る。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などと互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（24000）が残る。", body = ClockSyncRecord),
         (status = 403, description = "editor 未満"),
         (status = 404, description = "適用済みのカタログ（収集中の構成）に無い接続"),
         (status = 503, description = "Hub の終了中（何も送らない）"),

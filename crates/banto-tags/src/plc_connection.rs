@@ -331,6 +331,20 @@ pub const CPU_TYPE_R: &str = "R";
 /// （他局・マルチ CPU と同じく範囲外）。
 pub const ALLOWED_CPU_TYPES: &[&str] = &[CPU_TYPE_Q, CPU_TYPE_R];
 
+/// #1501 段 ①-b（#1505）: the `slmp` connection's PLC clock settings
+/// (docs/hub/driver/native-slmp-clock-design.md §3). `banto-driver-slmp`
+/// reads and validates them; they have no flat field, so a flat update of an
+/// `slmp` row keeps the stored ones (like an omitted `cpu_type`).
+pub const SLMP_CLOCK_KEYS: &[&str] = &[
+    "clock_method",
+    "clock_set_words",
+    "clock_request_bit",
+    "clock_done_bit",
+    "clock_error_bit",
+    "clock_read_words",
+    "clock_timeout_ms",
+];
+
 /// Modbus TCP - the first protocol this registry ever spoke (plan.md §3's I2
 /// decision) and the first entry of [`ALLOWED_PROTOCOLS`]. Named as a
 /// constant (rather than left as a bare literal at its use sites) because
@@ -1771,6 +1785,15 @@ impl PlcConnectionService {
                         .cloned();
                     settings.insert("cpu_type".into(), kept.unwrap_or_else(|| CPU_TYPE_R.into()));
                 }
+                // #1501 段 ①-b: the flat input has no clock fields, so an slmp row
+                // keeps its stored ones (a flat update must not turn the clock off).
+                if input.protocol == SLMP_PROTOCOL && existing_protocol == Some(SLMP_PROTOCOL) {
+                    for key in SLMP_CLOCK_KEYS {
+                        if let Some(value) = existing_settings.get(*key) {
+                            settings.insert((*key).into(), value.clone());
+                        }
+                    }
+                }
                 // R2a-2a: an omitted push `settings` keeps the stored object (only when the
                 // row already is push - another protocol's settings are not push settings).
                 if input.protocol == PUSH_PROTOCOL
@@ -2170,6 +2193,45 @@ mod tests {
             created.setting_str("cpu_type").unwrap_or(CPU_TYPE_R),
             CPU_TYPE_R
         );
+    }
+
+    /// #1501 段 ①-b: 平らな入力には時計の欄が無いので、`slmp` の行の平らな更新は保存した
+    /// 時計の設定を保つ（MCP の接続の更新が時計合わせを消さない）。別のプロトコルへ
+    /// 変えたときは写さない。
+    #[tokio::test]
+    async fn a_flat_update_of_an_slmp_row_keeps_its_clock_settings() {
+        let svc = service().await;
+        let slmp = |name: &str| {
+            let mut input = sample_input(name);
+            input.protocol = "slmp".to_string();
+            input
+        };
+        let created = svc.create(slmp("clock-line")).await.unwrap();
+        let mut stored = created.settings.clone();
+        stored.insert("clock_method".into(), json!("handshake"));
+        stored.insert("clock_set_words".into(), json!("D3000"));
+        stored.insert("clock_timeout_ms".into(), json!(3000));
+        sqlx::query("UPDATE plc_connections SET settings = ? WHERE id = ?")
+            .bind(Value::Object(stored).to_string())
+            .bind(created.id)
+            .execute(&svc.pool)
+            .await
+            .unwrap();
+
+        let mut moved = slmp("clock-line");
+        moved.host = "192.168.1.12".to_string();
+        let kept = svc.update(created.id, moved).await.unwrap();
+        assert_eq!(kept.setting_str("host"), Some("192.168.1.12"));
+        assert_eq!(kept.settings.get("clock_method"), Some(&json!("handshake")));
+        assert_eq!(kept.settings.get("clock_set_words"), Some(&json!("D3000")));
+        assert_eq!(kept.settings.get("clock_timeout_ms"), Some(&json!(3000)));
+        assert_eq!(kept.settings.get("clock_done_bit"), None);
+
+        let switched = svc
+            .update(created.id, sample_input("clock-line"))
+            .await
+            .unwrap();
+        assert_eq!(switched.settings.get("clock_method"), None);
     }
 
     /// #605: 作成の省略は R。更新の省略は既存の Q を保つ。未知の値は拒否し、

@@ -50,12 +50,14 @@
 //! the session-type I/O (`api_session.rs`, `session.rs`) is gone.
 
 use banto_driver_api::{
-    keys, DataType, DeviceError, FatalError, FrameCheck, FrameConnection, FrameDriver, ItemError,
-    Planned, RawValue, Settings, Step, TagKind, TagSpec, WordOrder, WriteItem, WriteProgress,
+    keys, CivilTime, ClockProgress, ClockReadProgress, DataType, DeviceError, FatalError,
+    FrameCheck, FrameConnection, FrameDriver, ItemError, Planned, RawValue, Settings, Step,
+    TagKind, TagSpec, WordOrder, WriteItem, WriteProgress,
 };
 use banto_plc::{plan_slmp_batch, Address, BatchReadRequest};
 use banto_plc_write::{plan_slmp_write_batch, BatchWriteRequest, PlcWriteError, WritePayload};
 
+use crate::clock::{self, ClockSetup};
 use crate::frame::{self, Answer, Route, Series, Span};
 use crate::request::{read_request, write_request, Prep};
 use crate::{classify_write, SlmpDriver};
@@ -65,6 +67,16 @@ impl FrameDriver for SlmpDriver {
         &self,
         settings: &Settings,
     ) -> Result<Box<dyn FrameConnection>, FatalError> {
+        // #1501 段 ①-b: settings saved through `validate_config` always parse.
+        let clock = clock::parse(settings).map_err(|errors| {
+            FatalError::InvalidConfig(
+                errors
+                    .iter()
+                    .map(|e| e.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
         Ok(Box::new(SlmpConnection {
             route: Route::default(),
             series: crate::parse_cpu_type(settings.get(keys::CPU_TYPE).unwrap_or("R")).into(),
@@ -72,6 +84,8 @@ impl FrameDriver for SlmpDriver {
                 settings.get(keys::WORD_ORDER).unwrap_or("low_high"),
             ),
             write: None,
+            clock,
+            clock_run: None,
         }))
     }
 }
@@ -84,6 +98,10 @@ pub(crate) struct SlmpConnection {
     word_order: WordOrder,
     /// The write in progress (`None` between writes).
     write: Option<WriteRun>,
+    /// #1501 段 ①-b: the clock settings (`clock.rs`).
+    clock: ClockSetup,
+    /// The clock set in progress (`None` between clock sets).
+    clock_run: Option<clock::Run>,
 }
 
 /// A logical write between `write_next` calls.
@@ -150,7 +168,7 @@ fn broken_write(what: impl std::fmt::Display) -> FatalError {
 
 /// A device refusal as the session reported it (`SlmpEndCode` with the
 /// `slmp` crate's name for the code, through `classify_write`).
-fn refusal(code: u16) -> Result<ItemError, FatalError> {
+pub(crate) fn refusal(code: u16) -> Result<ItemError, FatalError> {
     classify_write(PlcWriteError::SlmpEndCode {
         code,
         message: frame::end_code_name(code).to_string(),
@@ -281,6 +299,60 @@ impl FrameConnection for SlmpConnection {
                 decode_one(&span, &window, spec, self.word_order)
             })
             .collect()
+    }
+
+    /// #1501 段 ①-b: only `clock_method = "handshake"` (`clock.rs`).
+    fn supports_clock(&self) -> bool {
+        matches!(self.clock, ClockSetup::Handshake(_))
+    }
+
+    fn set_clock_next(
+        &mut self,
+        time: &CivilTime,
+        prev_response: Option<&[u8]>,
+    ) -> Result<ClockProgress, FatalError> {
+        let ClockSetup::Handshake(handshake) = &self.clock else {
+            return Err(FatalError::Protocol("clock set unsupported".into()));
+        };
+        let ctx = clock::Ctx {
+            route: &self.route,
+            series: self.series,
+            handshake,
+        };
+        // A fatal error leaves no clock set behind: `take` drops the run.
+        let (run, progress) = match prev_response {
+            None => {
+                self.clock_run = None;
+                ctx.start(time)?
+            }
+            Some(response) => {
+                let run = self.clock_run.take().ok_or_else(|| {
+                    FatalError::Protocol("時計合わせの応答が、時計合わせの開始なしに届いた".into())
+                })?;
+                ctx.next(run, time, response)?
+            }
+        };
+        self.clock_run = run;
+        Ok(progress)
+    }
+
+    fn supports_clock_read(&self) -> bool {
+        matches!(self.clock, ClockSetup::Handshake(_))
+    }
+
+    fn read_clock_next(
+        &mut self,
+        prev_response: Option<&[u8]>,
+    ) -> Result<ClockReadProgress, FatalError> {
+        let ClockSetup::Handshake(handshake) = &self.clock else {
+            return Err(FatalError::Protocol("clock read unsupported".into()));
+        };
+        clock::Ctx {
+            route: &self.route,
+            series: self.series,
+            handshake,
+        }
+        .read_next(prev_response)
     }
 
     fn write_next(
@@ -609,6 +681,8 @@ mod tests {
             series: crate::parse_cpu_type(cpu).into(),
             word_order: banto_broker::parse_word_order(order),
             write: None,
+            clock: ClockSetup::None,
+            clock_run: None,
         }
     }
 
