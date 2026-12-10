@@ -24,6 +24,9 @@ use std::fmt;
 /// (`verification-failed` to [`ItemError::VerificationFailed`], #902).
 /// [`ItemError::Indeterminate`] has no WIT case: a WASM guest never splits a
 /// write over several requests, so it never has a per-item "maybe written".
+/// [`ItemError::CircuitError`] and [`ItemError::TimedOut`] have no WIT case
+/// either: only the native SLMP clock set through the PLC program returns
+/// them.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -67,6 +70,19 @@ pub enum ItemError {
     /// settings in between). Nothing reached the device. Never produced by a
     /// driver; not a WIT case.
     TargetChanged(String),
+    /// #1501 段 ①-b（#1505）: a clock set through the PLC program's handshake
+    /// (`clock_method = "handshake"`) was answered by the program's error
+    /// bit: the PLC program refused the time (`DATEWR` failed, a bad value).
+    /// The connection stays as it is; never resent automatically. Only a
+    /// clock set produces it.
+    CircuitError(String),
+    /// #1501 段 ①-b（#1505）: a clock set through the PLC program's handshake
+    /// did not finish in time - neither the done bit nor the error bit came
+    /// on, or the done bit did not go off again after the request was
+    /// withdrawn. Whether the PLC's clock changed is **not known** (read it
+    /// back). The connection stays as it is; never resent automatically.
+    /// Only a clock set produces it.
+    TimedOut(String),
 }
 
 impl fmt::Display for ItemError {
@@ -87,6 +103,8 @@ impl fmt::Display for ItemError {
                     "書き込み先の設定が確認したときと違うため送りませんでした: {m}"
                 )
             }
+            ItemError::CircuitError(m) => write!(f, "PLC の回路がエラーを返しました: {m}"),
+            ItemError::TimedOut(m) => write!(f, "PLC の回路の完了を待つ時間が切れました: {m}"),
         }
     }
 }
@@ -229,6 +247,14 @@ mod tests {
         assert_eq!(
             ItemError::TargetChanged("接続 3".into()).to_string(),
             "書き込み先の設定が確認したときと違うため送りませんでした: 接続 3"
+        );
+        assert_eq!(
+            ItemError::CircuitError("M1002".into()).to_string(),
+            "PLC の回路がエラーを返しました: M1002"
+        );
+        assert_eq!(
+            ItemError::TimedOut("M1001".into()).to_string(),
+            "PLC の回路の完了を待つ時間が切れました: M1001"
         );
     }
 

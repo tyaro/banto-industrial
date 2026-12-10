@@ -185,6 +185,17 @@ pub trait DriverBase: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Setting keys whose absence means exactly their schema default
+    /// ([`crate::schema::SettingField::default`]) when the driver runs: the
+    /// driver itself uses that value for a missing key. Only these keys may be
+    /// treated as "absent = default" (the broker drops them from a session's
+    /// fingerprint when they hold the default, banto-industrial#1507). A key
+    /// whose schema default differs from what the driver uses when it is
+    /// missing must not be listed. Default: none.
+    fn omitted_means_default_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Parse an address as written by a person (WIT
     /// `address.parse(text, data-type, string-words)`). `kind` is needed to
     /// know how many words the tag spans.
@@ -419,6 +430,7 @@ mod tests {
             Capabilities::READ_ONLY,
         )));
         assert!(d.secret_keys().is_empty());
+        assert!(d.omitted_means_default_keys().is_empty());
         assert_eq!(d.descriptor().id.as_str(), "m");
     }
 

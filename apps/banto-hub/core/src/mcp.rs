@@ -551,7 +551,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "get_clock_sync",
-                "description": "PLC 接続の時計合わせの設定と直近の結果を返す(admin スコープ必須。REST の GET /api/plc-connections/{id}/clock-sync と同じ形 { settings: { enabled, schedule }, last })。schedule は毎時 m 分 {kind:\"hourly\",minute} か毎日 hh:mm {kind:\"daily\",hour,minute}(Hub の PC の現地時刻。過ぎた回は追いつかない)。last は直近の結果(メモリだけ。result は ok・unsupported・rejected・device・verificationFailed・unavailable・unknown・notOffered・busy)で、無ければ null。実行と設定の変更はこのツールでは出せない。",
+                "description": "PLC 接続の時計合わせの設定と直近の結果を返す(admin スコープ必須。REST の GET /api/plc-connections/{id}/clock-sync と同じ形 { settings: { enabled, schedule }, last })。schedule は毎時 m 分 {kind:\"hourly\",minute} か毎日 hh:mm {kind:\"daily\",hour,minute}(Hub の PC の現地時刻。過ぎた回は追いつかない)。last は直近の結果(メモリだけ。result は ok・unsupported・rejected・device・verificationFailed・timeout・circuitError・unavailable・unknown・notOffered・busy)で、無ければ null。実行と設定の変更はこのツールでは出せない。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

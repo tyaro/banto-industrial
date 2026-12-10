@@ -555,9 +555,57 @@ pub fn real_dial_fingerprint(
     SettingsFingerprint::of_connection(
         protocol,
         conn,
-        settings,
+        &fingerprint_settings(registry, protocol, settings),
         &driver_secret_keys(registry, protocol),
     )
+}
+
+/// `settings` without the keys that hold their schema default
+/// ([`banto_driver_api::SettingField::default`]), for a fingerprint - only the
+/// keys the driver lists in
+/// [`banto_driver_api::DriverBase::omitted_means_default_keys`].
+///
+/// A key a driver gained later (e.g. the SLMP clock keys, #1501) is absent
+/// from a connection saved before, yet a form filled through the schema
+/// carries its default; the two mean the same dial, so the default must not
+/// make a difference. Every fingerprint of a session ([`SettingsFingerprint`])
+/// is built from settings passed through this, so absent and default agree.
+/// A key whose missing value the driver reads differently from the schema
+/// default (Modbus `word_order`: schema `high_low`, missing = `low_high`) is
+/// kept as written, so switching between absent and the default is a change
+/// (#1507 Codex).
+pub fn fingerprint_settings(
+    registry: &DriverRegistry,
+    protocol: &str,
+    settings: &Settings,
+) -> Settings {
+    match registry.get(protocol) {
+        Some(entry) => without_default_settings(entry.base(), settings),
+        None => settings.clone(),
+    }
+}
+
+fn without_default_settings(
+    base: &dyn banto_driver_api::DriverBase,
+    settings: &Settings,
+) -> Settings {
+    let schema = base.settings_schema();
+    let defaulted = base.omitted_means_default_keys();
+    let mut kept = Settings::new();
+    for setting in settings.iter() {
+        let droppable = defaulted.contains(&setting.key);
+        let is_default = droppable
+            && schema.field(&setting.key).is_some_and(|field| {
+                field
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| default.to_text() == setting.value)
+            });
+        if !is_default {
+            kept.insert(setting.key.as_str(), setting.value.as_str());
+        }
+    }
+    kept
 }
 
 /// A registry driver adapted to the broker's Session interface, together with
@@ -1542,7 +1590,7 @@ impl SessionDirectory {
         let fingerprint = SettingsFingerprint::of_connection_marked(
             &conn.protocol,
             Some(conn),
-            &settings,
+            &without_default_settings(driver.as_ref(), &settings),
             &secret_keys,
             simulated,
         );

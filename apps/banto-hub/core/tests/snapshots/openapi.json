@@ -231,6 +231,8 @@
           "rejected",
           "device",
           "verificationFailed",
+          "timeout",
+          "circuitError",
           "unavailable",
           "unknown",
           "notOffered",
@@ -293,6 +295,30 @@
             "type": "object"
           }
         ]
+      },
+      "ClockSyncHold": {
+        "description": "保留の印（GET の `hold`）。",
+        "properties": {
+          "reason": {
+            "description": "人が読む理由（変わった向け先のキー）。",
+            "type": "string"
+          },
+          "since": {
+            "description": "立てた時刻（UTC の RFC3339、秒まで）。",
+            "type": "string"
+          },
+          "version": {
+            "description": "向け先の版（`hub_clock_sync.target_version`。印を立てるたびに 1 進む）。PUT の\n`holdVersion` にこの値を添えたときだけ解ける（モジュール doc「接続先が\n変わったときの保留」）。",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reason",
+          "since",
+          "version"
+        ],
+        "type": "object"
       },
       "ClockSyncRecord": {
         "description": "1 回の実行の記録（直近の結果・POST の応答・監査の `detail`）。",
@@ -376,9 +402,46 @@
         ],
         "type": "object"
       },
+      "ClockSyncUpdate": {
+        "additionalProperties": false,
+        "description": "PUT の本文（[`ClockSyncSettings`] と、保留を解くときの版）。",
+        "properties": {
+          "enabled": {
+            "description": "定期の実行を出すか（既定は無効）。手動の実行はこれを問わない。",
+            "type": "boolean"
+          },
+          "holdVersion": {
+            "description": "GET の `hold.version`（確かめた向け先の版）。保留中はこれが今の版と同じ\nときだけ保存して解く（違う・無ければ 409）。保留でなければ省いてよく、見ない。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/ClockSchedule"
+          }
+        },
+        "required": [
+          "enabled",
+          "schedule"
+        ],
+        "type": "object"
+      },
       "ClockSyncView": {
         "description": "GET・PUT・MCP の応答 `{\"settings\": {...}, \"last\": 直近の結果 | null}`。",
         "properties": {
+          "hold": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClockSyncHold",
+                "description": "#1507 レビュー: 保留の印（接続先が変わった後、設定の保存で解くまで定期も手動も\n送らずに `rejected`）。保留でなければ `null`。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last": {
             "oneOf": [
               {
@@ -2049,7 +2112,7 @@
                 }
               }
             },
-            "description": "設定（行が無ければ既定の「無効・毎時 5 分」）と直近の結果（メモリだけ。無ければ null）"
+            "description": "設定（行が無ければ既定の「無効・毎時 5 分」）と直近の結果（メモリだけ。無ければ null）、保留の印 hold（接続の向け先が変わった後、PUT で設定を保存して解くまで、定期も手動も何も送らずに rejected。無ければ null）"
           },
           "403": {
             "description": "editor 未満"
@@ -2086,7 +2149,7 @@
                 }
               }
             },
-            "description": "この回の結果（result: ok・unsupported・rejected・device（code に終了コード）・verificationFailed・unavailable・unknown（結果不明。自動では再送しない）・notOffered（このドライバ・loader は時計合わせを出さない）・busy）。監査と直近の結果にも残る。Hub の enabled を問わず出せるが、ゲストの接続設定 clock_set と運用書込みの loader のゲートは残る。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などと互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（24000）が残る。"
+            "description": "この回の結果（result: ok・unsupported・rejected（接続の向け先が変わった後の保留中も、何も送らずに rejected）・device（code に終了コード）・verificationFailed・timeout（PLC の回路の完了が時間内に来ない。時計が変わったかは分からない）・circuitError（PLC の回路がエラーのビットで断った）・unavailable・unknown（結果不明。自動では再送しない）・notOffered（このドライバ・loader は時計合わせを出さない）・busy）。監査と直近の結果にも残る。Hub の enabled を問わず出せるが、ゲストの接続設定 clock_set と運用書込みの loader のゲートは残る。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などと互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（24000）が残る。"
           },
           "403": {
             "description": "editor 未満"
@@ -2121,11 +2184,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ClockSyncSettings"
+                "$ref": "#/components/schemas/ClockSyncUpdate"
               }
             }
           },
-          "description": "enabled（定期の実行。既定は無効）と時刻表（毎時 m 分 {\"kind\":\"hourly\",\"minute\":m} か毎日 hh:mm {\"kind\":\"daily\",\"hour\":h,\"minute\":m}）。時刻は Hub の PC の現地時刻で、過ぎた回は後から実行しない（追いつかない）。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（イベントコード 24000）が残るので、間隔を短くしすぎないこと。実際に書くにはゲストの接続設定 clock_set と、署名付きで書込みを選んだ運用書込みの loader も要る。",
+          "description": "holdVersion（保留中だけ要る。GET の hold.version、確かめた接続先の版。今の版と違う・無ければ 409 で何も保存しない。保留でなければ省いてよい）、enabled（定期の実行。既定は無効）と時刻表（毎時 m 分 {\"kind\":\"hourly\",\"minute\":m} か毎日 hh:mm {\"kind\":\"daily\",\"hour\":h,\"minute\":m}）。時刻は Hub の PC の現地時刻で、過ぎた回は後から実行しない（追いつかない）。危険: PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きする。毎回 PLC のイベント履歴に「時計設定」（イベントコード 24000）が残るので、間隔を短くしすぎないこと。実際に書くにはゲストの接続設定 clock_set と、署名付きで書込みを選んだ運用書込みの loader も要る。",
           "required": true
         },
         "responses": {
@@ -2137,7 +2200,7 @@
                 }
               }
             },
-            "description": "保存した設定と直近の結果"
+            "description": "保存した設定と直近の結果。保存は接続先の変更による保留の印（hold）も解く"
           },
           "400": {
             "description": "未知のキー・型の違い・範囲外（分 0–59、時 0–23）"
@@ -2147,6 +2210,9 @@
           },
           "404": {
             "description": "保存済みの接続に無い"
+          },
+          "409": {
+            "description": "保留中で、holdVersion が無い・今の版と違う（確かめた後に接続先がまた変わった）。何も保存しない。本文は {kind: \"other\", message}"
           },
           "503": {
             "description": "Hub の終了中（保存しない）"

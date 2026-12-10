@@ -43,6 +43,7 @@ use banto_plc::SlmpCpu;
 
 mod base;
 mod classify;
+mod clock;
 mod frame;
 mod frame_conn;
 mod request;

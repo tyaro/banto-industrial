@@ -232,6 +232,9 @@ macro_rules! forward_driver_base {
             fn secret_keys(&self) -> Vec<String> {
                 self.0.secret_keys()
             }
+            fn omitted_means_default_keys(&self) -> Vec<String> {
+                self.0.omitted_means_default_keys()
+            }
             fn parse_address(
                 &self,
                 text: &str,
@@ -310,6 +313,9 @@ mod tests {
         fn secret_keys(&self) -> Vec<String> {
             vec![format!("{}-secret", self.id())]
         }
+        fn omitted_means_default_keys(&self) -> Vec<String> {
+            vec![format!("{}-defaulted", self.id())]
+        }
         fn parse_address(&self, text: &str, kind: &TagKind) -> Result<DriverAddress, AddressError> {
             Ok(DriverAddress::new(
                 self.0.id.clone(),
@@ -380,6 +386,10 @@ mod tests {
             vec![FieldError::new(id, "1")]
         );
         assert_eq!(base.secret_keys(), vec![format!("{id}-secret")]);
+        assert_eq!(
+            base.omitted_means_default_keys(),
+            vec![format!("{id}-defaulted")]
+        );
         let kind = TagKind::numeric(DataType::F64);
         let a = base.parse_address("A1", &kind).unwrap();
         assert_eq!((a.driver.as_str(), a.word_count), (id, 4));

@@ -74,7 +74,7 @@ pub fn dial_fingerprint(
         DialTarget::Sim(settings, device) => SettingsFingerprint::of_connection_simulated(
             &conn.protocol,
             Some(conn),
-            settings,
+            &banto_broker::fingerprint_settings(registry, &conn.protocol, settings),
             &driver_secret_keys(registry, &conn.protocol),
             device.id(),
         ),

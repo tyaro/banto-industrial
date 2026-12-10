@@ -41,7 +41,7 @@ use banto_plc::slmp::address::{check_word_span, format as slmp_format, MAX_DEVIC
 use banto_plc::{Address, SlmpAccess, SlmpDevice};
 use banto_tags::{ALLOWED_CPU_TYPES, ALLOWED_WORD_ORDERS};
 
-use crate::PROTOCOL;
+use crate::{clock, PROTOCOL};
 
 /// The SLMP driver's [`DriverBase`] (a unit struct; the descriptor is a
 /// process-wide constant).
@@ -82,6 +82,9 @@ pub(crate) const CPU_TYPE_HELP: &str = "MELSEC のフレーム形式です。QJ7
 
 /// The word-order field's help (`ConnectionDrawer.svelte`'s hint, R2b-6a).
 pub(crate) const WORD_ORDER_HELP: &str = "32bit値（u32/f32等）の上位/下位ワードの並び。既定は MELSEC/SLMP が low_high（MELSEC標準）、Modbus が high_low（Modbus/IEEE慣習）。機種のマニュアルで確認してください。間違えると値が化けます（上位/下位が入れ替わります）。";
+
+/// The clock-method field's help (#1501 段 ①-b).
+pub(crate) const CLOCK_METHOD_HELP: &str = "PLC の時計を Hub の PC の時刻に合わせる方式です。handshake は PLC の回路（DATEWR・DATERD）が時計を扱い、Hub は下の番地で時刻と依頼・完了をやりとりします。handshake では時刻のワード・依頼・完了・PLC の時刻のワードの番地が要ります。";
 
 /// `tagAddressHelp.ts` `addressHelpFor('slmp', ..).placeholder`.
 pub(crate) const PLACEHOLDER: &str = "D100（ビット指定: D100.5）";
@@ -127,7 +130,8 @@ impl DriverBase for SlmpDriver {
 
     /// `host` and `port` are required; `cpu_type` (`"R"` / `"Q"`, #605),
     /// `word_order`, the two timeouts (milliseconds) and `transport` (R1:
-    /// `"tcp"`) are checked when present. `unit_id` is ignored (SLMP has no
+    /// `"tcp"`) are checked when present, and so are the PLC clock keys
+    /// (#1501 段 ①-b, `clock.rs`). `unit_id` is ignored (SLMP has no
     /// such byte) and unknown keys are not an error.
     fn validate_config(&self, settings: &Settings) -> Vec<FieldError> {
         let mut errors = Vec::new();
@@ -150,6 +154,10 @@ impl DriverBase for SlmpDriver {
             &mut errors,
         );
         check_transport(settings, &mut errors);
+        // #1501 段 ①-b: the PLC clock keys (`clock.rs`).
+        if let Err(clock_errors) = crate::clock::parse(settings) {
+            errors.extend(clock_errors);
+        }
         errors
     }
 
@@ -271,6 +279,16 @@ impl DriverBase for SlmpDriver {
         ))
     }
 
+    /// The clock keys whose absence `clock::parse` reads as the schema default
+    /// (`clock_method` → `none`, `clock_timeout_ms` → 3000; #1507). Only these:
+    /// other keys' runtime fallback is not tied to the schema here.
+    fn omitted_means_default_keys(&self) -> Vec<String> {
+        vec![
+            clock::CLOCK_METHOD.to_string(),
+            clock::CLOCK_TIMEOUT_MS.to_string(),
+        ]
+    }
+
     /// The connection form's fields (R2b-6a, docs/hub/driver/banto-hub-driver-ui-design.md
     /// §3.5): the same keys, ranges and defaults as `validate_config` and
     /// `banto-tags`' normalization (port 5007, CPU `R`, `low_high`).
@@ -301,6 +319,68 @@ impl DriverBase for SlmpDriver {
             )
             .default("low_high")
             .help(WORD_ORDER_HELP)
+            .advanced(),
+            // #1501 段 ①-b (docs/hub/driver/native-slmp-clock-design.md §3).
+            // `special_relay` (段 ①-c) is not offered yet.
+            SettingField::new(
+                clock::CLOCK_METHOD,
+                "時計合わせの方式",
+                FieldKind::choice(vec![
+                    ChoiceOption::new(clock::METHOD_NONE, "使わない（none）"),
+                    ChoiceOption::new(
+                        clock::METHOD_HANDSHAKE,
+                        "PLC の回路とのやりとり（handshake）",
+                    ),
+                ]),
+            )
+            .default(clock::METHOD_NONE)
+            .help(CLOCK_METHOD_HELP)
+            .advanced(),
+            SettingField::new(
+                clock::CLOCK_SET_WORDS,
+                "時計: 合わせたい時刻のワード 7 点の先頭",
+                FieldKind::text(),
+            )
+            .help("例 D3000。年・月・日・時・分・秒・曜日（0=日曜）を BIN で書きます。")
+            .advanced(),
+            SettingField::new(
+                clock::CLOCK_REQUEST_BIT,
+                "時計: 依頼のビット",
+                FieldKind::text(),
+            )
+            .help("例 M1000。回路はこれが ON のとき DATEWR で時計を合わせます。")
+            .advanced(),
+            SettingField::new(
+                clock::CLOCK_DONE_BIT,
+                "時計: 完了のビット",
+                FieldKind::text(),
+            )
+            .help("例 M1001。回路が合わせ終えたら ON にし、依頼が OFF になったら OFF に戻します。")
+            .advanced(),
+            SettingField::new(
+                clock::CLOCK_ERROR_BIT,
+                "時計: エラーのビット（任意）",
+                FieldKind::text(),
+            )
+            .help("例 M1002。回路が時刻を断ったときに ON にします。")
+            .advanced(),
+            SettingField::new(
+                clock::CLOCK_READ_WORDS,
+                "時計: PLC の時刻のワード 7 点の先頭",
+                FieldKind::text(),
+            )
+            .help("例 D3010。回路が毎スキャン DATERD で入れる 7 点です。")
+            .advanced(),
+            SettingField::new(
+                clock::CLOCK_TIMEOUT_MS,
+                "時計: 完了を待つ時間（ms）",
+                FieldKind::integer(
+                    i64::from(*clock::TIMEOUT_MS.start()),
+                    i64::from(*clock::TIMEOUT_MS.end()),
+                ),
+            )
+            .default(i64::from(clock::DEFAULT_TIMEOUT_MS))
+            .help("完了の ON と OFF をそれぞれこの時間まで 200 ms ごとに読みます。")
             .advanced(),
         ])
     }
@@ -626,7 +706,37 @@ mod tests {
     fn schema_matches_the_settings_the_driver_reads() {
         let schema = SlmpDriver.settings_schema();
         let keys: Vec<&str> = schema.fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["host", "port", "cpu_type", "word_order"]);
+        assert_eq!(
+            keys,
+            [
+                "host",
+                "port",
+                "cpu_type",
+                "word_order",
+                "clock_method",
+                "clock_set_words",
+                "clock_request_bit",
+                "clock_done_bit",
+                "clock_error_bit",
+                "clock_read_words",
+                "clock_timeout_ms",
+            ]
+        );
+        // The flat update keeps exactly these (`banto_tags::SLMP_CLOCK_KEYS`).
+        assert_eq!(&keys[4..], banto_tags::SLMP_CLOCK_KEYS);
+        assert_eq!(
+            schema.field("clock_method").and_then(|f| f.default.clone()),
+            Some(banto_driver_api::SettingValue::Text("none".into()))
+        );
+        assert_eq!(
+            schema
+                .field("clock_timeout_ms")
+                .and_then(|f| f.default.clone()),
+            Some(banto_driver_api::SettingValue::Integer(3000))
+        );
+        assert!(schema.fields[4..]
+            .iter()
+            .all(|f| f.group == banto_driver_api::FieldGroup::Advanced && !f.required));
         assert_eq!(
             schema.field("port").and_then(|f| f.default.clone()),
             Some(banto_driver_api::SettingValue::Integer(5007))
@@ -643,8 +753,17 @@ mod tests {
         for field in &schema.fields {
             if let banto_driver_api::FieldKind::Choice { options } = &field.kind {
                 for option in options {
+                    if option.value == "handshake" {
+                        // The method needs its addresses.
+                        settings = handshake_settings();
+                    }
                     settings.insert(field.key.clone(), option.value.clone());
-                    assert_eq!(SlmpDriver.validate_config(&settings), vec![]);
+                    assert_eq!(
+                        SlmpDriver.validate_config(&settings),
+                        vec![],
+                        "{}",
+                        option.value
+                    );
                 }
             }
         }
@@ -774,6 +893,113 @@ mod tests {
             full.insert(k, v);
         }
         assert_eq!(SlmpDriver.validate_config(&full), vec![]);
+    }
+
+    /// A valid `handshake` connection (the gx3sim sample's numbers).
+    fn handshake_settings() -> Settings {
+        let mut s = minimal();
+        for (k, v) in [
+            ("clock_method", "handshake"),
+            ("clock_set_words", "D3000"),
+            ("clock_request_bit", "M1000"),
+            ("clock_done_bit", "M1001"),
+            ("clock_read_words", "D3010"),
+        ] {
+            s.insert(k, v);
+        }
+        s
+    }
+
+    /// #1501 段 ①-b: the clock keys (design §3), one change at a time from a
+    /// valid `handshake` (or `none`) connection, and the keys reported.
+    #[test]
+    fn clock_settings_are_checked_per_key() {
+        assert_eq!(SlmpDriver.validate_config(&handshake_settings()), vec![]);
+        let ok = |pairs: &[(&str, &str)], base: Settings| {
+            let mut s = base;
+            for (k, v) in pairs {
+                s.insert(*k, *v);
+            }
+            SlmpDriver
+                .validate_config(&s)
+                .into_iter()
+                .map(|e| e.key)
+                .collect::<Vec<_>>()
+        };
+        let none: &[&str] = &[];
+        // Accepted.
+        for pairs in [
+            &[("clock_error_bit", "M1002")][..],
+            &[("clock_error_bit", "")],
+            &[("clock_error_bit", "L5")],
+            &[("clock_timeout_ms", "500")],
+            &[("clock_timeout_ms", "5000")],
+            &[("clock_set_words", "d3000")],
+            &[("clock_set_words", "R100"), ("clock_read_words", "W1A")],
+            &[("clock_read_words", "D3007")],
+            &[("clock_set_words", "D16777209")],
+            &[("clock_request_bit", "B1F"), ("clock_done_bit", "X20")],
+            // Done and error in two devices: two reads a look, which fit at
+            // 3000 ms (2 + 2 + 15 × 2 + 1 + 15 = 50 steps).
+            &[("clock_error_bit", "L5000"), ("clock_timeout_ms", "3000")],
+        ] {
+            assert_eq!(ok(pairs, handshake_settings()), none, "{pairs:?}");
+        }
+        // `none` (and no method) looks at nothing but the timeout.
+        assert_eq!(
+            ok(
+                &[("clock_method", "none"), ("clock_set_words", "zz")],
+                minimal()
+            ),
+            none
+        );
+        assert_eq!(ok(&[("clock_done_bit", "D100.5")], minimal()), none);
+        assert_eq!(
+            ok(&[("clock_timeout_ms", "100")], minimal()),
+            ["clock_timeout_ms"]
+        );
+        // Refused, with the key reported.
+        type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: &[Case] = &[
+            (&[("clock_method", "special_relay")], &["clock_method"]),
+            (&[("clock_method", "HANDSHAKE")], &["clock_method"]),
+            (&[("clock_timeout_ms", "499")], &["clock_timeout_ms"]),
+            (&[("clock_timeout_ms", "5001")], &["clock_timeout_ms"]),
+            (&[("clock_timeout_ms", "3s")], &["clock_timeout_ms"]),
+            (&[("clock_set_words", "")], &["clock_set_words"]),
+            (&[("clock_read_words", " ")], &["clock_read_words"]),
+            (&[("clock_request_bit", "")], &["clock_request_bit"]),
+            (&[("clock_done_bit", "")], &["clock_done_bit"]),
+            // Words: a word device, no bit suffix, seven points in range.
+            (&[("clock_set_words", "M3000")], &["clock_set_words"]),
+            (&[("clock_set_words", "D3000.1")], &["clock_set_words"]),
+            (&[("clock_set_words", "D16777210")], &["clock_set_words"]),
+            (&[("clock_read_words", "D30x")], &["clock_read_words"]),
+            // Bits: a bit device only.
+            (&[("clock_request_bit", "D100.5")], &["clock_request_bit"]),
+            (&[("clock_done_bit", "D100")], &["clock_done_bit"]),
+            (&[("clock_error_bit", "W10.0")], &["clock_error_bit"]),
+            // Distinct points, words that do not overlap.
+            (&[("clock_done_bit", "M1000")], &["clock_done_bit"]),
+            (&[("clock_error_bit", "M1001")], &["clock_error_bit"]),
+            (&[("clock_error_bit", "m1000")], &["clock_error_bit"]),
+            (&[("clock_read_words", "D3006")], &["clock_read_words"]),
+            (&[("clock_read_words", "D2994")], &["clock_read_words"]),
+            // More steps than the engine allows at 5000 ms: done and error in
+            // two devices (2 + 2 + 25 × 2 + 1 + 25 = 80) or too far apart in
+            // one (3 + 2 + 25 × 2 + 1 + 25 = 81).
+            (
+                &[("clock_error_bit", "L5000"), ("clock_timeout_ms", "5000")],
+                &["clock_timeout_ms"],
+            ),
+            (
+                &[("clock_error_bit", "M1100"), ("clock_timeout_ms", "5000")],
+                &["clock_timeout_ms"],
+            ),
+        ];
+        for (pairs, keys) in cases {
+            assert_eq!(ok(pairs, handshake_settings()), *keys, "{pairs:?}");
+        }
     }
 
     #[test]

@@ -1251,14 +1251,17 @@ export async function getClockSync(id: number): Promise<ClockSyncView> {
 /**
  * 時計合わせの設定を即時に保存する（保留キューを通らない）。`readOnly: true` は
  * タグと無関係な変更系のため、タグ削除の取り消し猶予を打ち切らない。
+ * `holdVersion` は保留中に読んだ `hold.version`（確かめた向け先の版）。保留中は
+ * これが今の版と同じときだけ保存して解く（違えば 409）。保留でなければ省く。
  */
 export async function putClockSync(
 	id: number,
-	settings: ClockSyncSettings
+	settings: ClockSyncSettings,
+	holdVersion: number | null = null
 ): Promise<ClockSyncView> {
 	return httpRequest<ClockSyncView>(`/api/plc-connections/${id}/clock-sync`, {
 		method: 'PUT',
-		body: settings,
+		body: holdVersion === null ? settings : { ...settings, holdVersion },
 		readOnly: true,
 		mapErrorBody: mapClockUnavailable('saved')
 	});
