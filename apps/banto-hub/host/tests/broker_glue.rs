@@ -423,6 +423,55 @@ async fn a_save_with_the_version_seen_before_a_second_switch_does_not_release_it
     sim_c.stop();
 }
 
+/// #1507 Codex: 指紋から落とすのは、省略と既定が同じ意味のキー
+/// （`DriverBase::omitted_means_default_keys`）だけ。Modbus の `word_order` は schema の
+/// 既定が `high_low` でも、無いときドライバは `low_high` で読むので、無し ↔ `high_low` は
+/// 変化（古いセッションのまま違う語順で読み書きしない）。SLMP の時計のキーは無し ↔
+/// 既定（`none`・3000）で変わらない。
+#[test]
+fn only_keys_whose_omission_means_the_default_leave_the_fingerprint() {
+    use banto_driver_api::Settings;
+    let drivers = common::hub_drivers();
+    let registry = &drivers.registry;
+    let fingerprint = |protocol: &str, pairs: &[(&str, &str)]| {
+        let mut settings = Settings::new();
+        for (key, value) in pairs {
+            settings.insert(*key, *value);
+        }
+        banto_broker::real_dial_fingerprint(registry, protocol, None, &settings)
+    };
+
+    let modbus = [("host", "127.0.0.1"), ("port", "502")];
+    let modbus_high_low = [modbus[0], modbus[1], ("word_order", "high_low")];
+    assert_ne!(
+        fingerprint("modbus-tcp", &modbus),
+        fingerprint("modbus-tcp", &modbus_high_low),
+        "Modbus の word_order 無し（low_high で読む）と high_low は別の向け先"
+    );
+
+    let slmp = [("host", "127.0.0.1"), ("port", "5007")];
+    let slmp_defaults = [
+        slmp[0],
+        slmp[1],
+        ("clock_method", "none"),
+        ("clock_timeout_ms", "3000"),
+    ];
+    assert_eq!(
+        fingerprint("slmp", &slmp),
+        fingerprint("slmp", &slmp_defaults),
+        "SLMP の時計のキーは無しと既定が同じ"
+    );
+    assert_ne!(
+        fingerprint("slmp", &slmp),
+        fingerprint("slmp", &[slmp[0], slmp[1], ("clock_method", "handshake")]),
+    );
+    // SLMP でも、一覧に無いキー（word_order）は既定と同じ値でも落とさない。
+    assert_ne!(
+        fingerprint("slmp", &slmp),
+        fingerprint("slmp", &[slmp[0], slmp[1], ("word_order", "low_high")]),
+    );
+}
+
 async fn wait_connected(sessions: &HubSessions, id: i64) {
     use banto_driver_api::{DataType, TagKind, TagSpec};
     let handle = sessions.handle_for(id).expect("handle");

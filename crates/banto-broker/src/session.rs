@@ -120,6 +120,9 @@ impl banto_driver_api::DriverBase for FrameDial {
     fn secret_keys(&self) -> Vec<String> {
         self.0.secret_keys()
     }
+    fn omitted_means_default_keys(&self) -> Vec<String> {
+        self.0.omitted_means_default_keys()
+    }
     fn parse_address(
         &self,
         text: &str,

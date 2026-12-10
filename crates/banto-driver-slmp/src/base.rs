@@ -279,6 +279,16 @@ impl DriverBase for SlmpDriver {
         ))
     }
 
+    /// The clock keys whose absence `clock::parse` reads as the schema default
+    /// (`clock_method` → `none`, `clock_timeout_ms` → 3000; #1507). Only these:
+    /// other keys' runtime fallback is not tied to the schema here.
+    fn omitted_means_default_keys(&self) -> Vec<String> {
+        vec![
+            clock::CLOCK_METHOD.to_string(),
+            clock::CLOCK_TIMEOUT_MS.to_string(),
+        ]
+    }
+
     /// The connection form's fields (R2b-6a, docs/hub/driver/banto-hub-driver-ui-design.md
     /// §3.5): the same keys, ranges and defaults as `validate_config` and
     /// `banto-tags`' normalization (port 5007, CPU `R`, `low_high`).
