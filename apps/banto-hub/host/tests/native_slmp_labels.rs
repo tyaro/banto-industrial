@@ -305,6 +305,37 @@ async fn rest_post(app: &TestApp, path: &str, body: Value) -> (StatusCode, Value
     admin_post(&app.router, path, &app.admin_token, body).await
 }
 
+/// `Scene` を使わない場面（外から起動した gx3sim が相手）でも同じ手動書き込みを使うための本体。
+async fn admin_write_via(app: &TestApp, tag_id: i64, v: Value) -> (StatusCode, Value) {
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            HttpRequest::get(format!("/api/tags/{tag_id}/write-target"))
+                .header("Authorization", format!("Bearer {}", app.admin_token))
+                .header("X-Banto-Client", "banto")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let view: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::OK, "{view:?}");
+    let Some(target) = view["target"].as_str() else {
+        return (StatusCode::CONFLICT, view);
+    };
+    rest_post(
+        app,
+        &format!("/api/tags/{tag_id}/write"),
+        json!({ "v": v, "expectedTarget": target }),
+    )
+    .await
+}
+
 /// 模擬 PLC に R08 の実測（§9）のラベルと D100 = 7 を置く。
 fn seed_r08(sim: &Simulator) {
     sim.set_label("BANTO_ARR[0].vInt", 4, &[0x2e, 0xfb]);
@@ -389,6 +420,39 @@ impl Scene {
     async fn add_ok(&self, name: &str, address: &str, data_type: &str) {
         let (status, body) = self.add(name, address, data_type, None).await;
         assert_eq!(status, StatusCode::OK, "{name} {address}: {body:?}");
+    }
+
+    /// `writable: true` でタグを登録し、タグの ID を返す（#1501 段 ③-b）。
+    async fn add_writable(
+        &self,
+        name: &str,
+        address: &str,
+        data_type: &str,
+        string_length: Option<i64>,
+    ) -> i64 {
+        let mut body = json!({
+            "name": name, "collectionGroupId": self.group_id,
+            "address": address, "dataType": data_type, "enabled": true, "writable": true,
+        });
+        if let Some(words) = string_length {
+            body["stringLength"] = words.into();
+        }
+        let (status, body) = rest_post(&self.app, "/api/tags", body).await;
+        assert_eq!(status, StatusCode::OK, "{name} {address}: {body:?}");
+        body["id"].as_i64().expect("tag id")
+    }
+
+    /// 書き込みの受付を入れる（管理画面の「書き込みを許可」と同じ）。
+    async fn enable_writes(&self) {
+        let (status, body) = rest_post(&self.app, "/api/write-control/enable", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+
+    /// 管理画面の手動書き込み（`GET .../write-target` → `POST .../write`）。`(状態, 本文)` を返す。
+    /// 書き込み先の照合（`expectedTarget`）が取れない（`write-target` が書けないと言う）ときは
+    /// その応答をそのまま返す。
+    async fn admin_write(&self, tag_id: i64, v: Value) -> (StatusCode, Value) {
+        admin_write_via(&self.app, tag_id, v).await
     }
 
     async fn start(&self) {
@@ -602,6 +666,148 @@ async fn a_q_connection_never_sends_041c_and_the_label_tag_is_never_good() {
 }
 
 // ---------------------------------------------------------------------------
+// ラベルの書込み（141B、#1501 段 ③-b）。管理画面の手動書き込み（1 要求 1 タグ）で書くので、
+// デバイスとラベルを 1 つのバッチに混ぜる場面（③-a の単体の試験が持つ）はここでは作れない。
+// ---------------------------------------------------------------------------
+
+/// i16 のラベルを書く: 模擬 PLC に `d2 04`（型 ID は保たれる）が入り、read-now が書いた値を返す。
+/// 141B は 1 回だけ。041C（型の確認）が 141B より前に届く順は、ドライバの単体の試験
+/// （`a_label_write_checks_every_type_then_writes_one_141b`）の役目: 周期の収集も 041C を送るので、
+/// ハブの一巡では書込みの前の 041C と見分けられない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writing_an_i16_label_puts_its_bytes_and_reads_back() {
+    let scene = Scene::new("labels-write-i16", "R").await;
+    seed_r08(&scene.sim);
+    let id = scene
+        .add_writable("vint", "@BANTO_ARR[0].vInt", "i16", None)
+        .await;
+    scene.start().await;
+    scene.enable_writes().await;
+
+    let (status, body) = scene.admin_write(id, json!(1234)).await;
+    assert!(status.is_success(), "{status} {body:?}");
+    assert_eq!(body["result"], "ok", "{body:?}");
+    assert_eq!(scene.sim.label_write_count(), 1);
+    assert_eq!(
+        scene.sim.get_label("BANTO_ARR[0].vInt"),
+        Some((4, vec![0xd2, 0x04]))
+    );
+    let (status, body) = scene.read_now("vint").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(same_value(&body["v"], &json!(1234)), "{body:?}");
+    scene.finish();
+}
+
+/// f64 と STRING(6 語) のラベルを書く。STRING は「XY」+ NUL + 0 埋めで 12 バイト。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writing_f64_and_string_labels_puts_the_right_bytes() {
+    let scene = Scene::new("labels-write-f64-str", "R").await;
+    seed_r08(&scene.sim);
+    let lreal = scene
+        .add_writable("lreal", "@BANTO_ARR[0].vLreal", "f64", None)
+        .await;
+    let vstr = scene
+        .add_writable("vstr", "@BANTO_ARR[0].vStr", "string", Some(6))
+        .await;
+    scene.start().await;
+    scene.enable_writes().await;
+
+    let (status, body) = scene.admin_write(lreal, json!(2.5)).await;
+    assert!(status.is_success(), "{status} {body:?}");
+    assert_eq!(
+        scene.sim.get_label("BANTO_ARR[0].vLreal"),
+        Some((7, 2.5f64.to_le_bytes().to_vec()))
+    );
+    let (status, body) = scene.admin_write(vstr, json!("XY")).await;
+    assert!(status.is_success(), "{status} {body:?}");
+    let mut expected = b"XY".to_vec();
+    expected.resize(12, 0);
+    assert_eq!(
+        scene.sim.get_label("BANTO_ARR[0].vStr"),
+        Some((9, expected))
+    );
+    assert_eq!(scene.sim.label_write_count(), 2);
+    scene.finish();
+}
+
+/// 型の合わないタグ（LREAL のラベルを u16 で登録）は書込みが失敗し、141B は 1 つも送らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_mismatch_fails_the_write_and_sends_no_141b() {
+    let scene = Scene::new("labels-write-mismatch", "R").await;
+    seed_r08(&scene.sim);
+    let id = scene
+        .add_writable("wrong", "@BANTO_ARR[0].vLreal", "u16", None)
+        .await;
+    scene.start().await;
+    scene.enable_writes().await;
+
+    let (status, body) = scene.admin_write(id, json!(5)).await;
+    assert!(!status.is_success(), "{status} {body:?}");
+    assert!(body.to_string().contains('型'), "{status} {body:?}");
+    assert_eq!(scene.sim.label_write_count(), 0);
+    assert_eq!(
+        scene.sim.get_label("BANTO_ARR[0].vLreal"),
+        Some((7, 2.25f64.to_le_bytes().to_vec()))
+    );
+    scene.finish();
+}
+
+/// 存在しないラベルへの書込みは失敗し（「ラベル」の文言）、何も書かない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writing_a_missing_label_fails_with_a_label_message_and_writes_nothing() {
+    let scene = Scene::new("labels-write-missing", "R").await;
+    seed_r08(&scene.sim);
+    let id = scene
+        .add_writable("ghost", "@NO_SUCH_LABEL", "u16", None)
+        .await;
+    scene.start().await;
+    scene.enable_writes().await;
+
+    let (status, body) = scene.admin_write(id, json!(5)).await;
+    assert!(!status.is_success(), "{status} {body:?}");
+    assert!(body.to_string().contains("ラベル"), "{status} {body:?}");
+    assert_eq!(scene.sim.label_write_count(), 0);
+    scene.finish();
+}
+
+/// `writable` で登録していないラベルのタグは、ハブが書込みを断る（PLC へは何も送らない）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_label_tag_saved_without_writable_is_refused_by_the_hub() {
+    let scene = Scene::new("labels-write-readonly", "R").await;
+    seed_r08(&scene.sim);
+    let (status, body) = scene.add("ro", "@BANTO_ARR[0].vInt", "i16", None).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let id = body["id"].as_i64().expect("tag id");
+    scene.start().await;
+    scene.enable_writes().await;
+
+    let (status, body) = scene.admin_write(id, json!(5)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert_eq!(body["error"], "not_writable", "{body:?}");
+    assert_eq!(scene.sim.label_write_count(), 0);
+    scene.finish();
+}
+
+/// Q の接続: ラベルの書込みは「iQ-R」の文言で失敗し、041C も 141B も送らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_q_connection_label_write_fails_mentioning_iqr_and_sends_nothing() {
+    let scene = Scene::new("labels-write-q", "Q").await;
+    seed_r08(&scene.sim);
+    let id = scene
+        .add_writable("vint", "@BANTO_ARR[0].vInt", "i16", None)
+        .await;
+    scene.start().await;
+    scene.enable_writes().await;
+
+    let (status, body) = scene.admin_write(id, json!(5)).await;
+    assert!(!status.is_success(), "{status} {body:?}");
+    assert!(body.to_string().contains("iQ-R"), "{status} {body:?}");
+    assert_eq!(scene.sim.label_read_count(), 0);
+    assert_eq!(scene.sim.label_write_count(), 0);
+    scene.finish();
+}
+
+// ---------------------------------------------------------------------------
 // gx3sim（#1501 段 ②-c、gx3-scan-monitor#23）。起動・待ち合わせは `gx3sim_support`（時計の試験と共有）。
 // `--slmp-write` は要らないので渡さない。
 // ---------------------------------------------------------------------------
@@ -692,5 +898,115 @@ async fn labels_against_gx3sim_read_good_and_a_missing_name_is_bad() {
     let (status, body) = get_json(&app.router, &format!("{bad_path}/read-now"), bad_key).await;
     assert!(!status.is_success(), "{status} {body:?}");
     assert!(body.to_string().contains("ラベル"), "{status} {body:?}");
+    gx3sim.ensure_alive().expect("gx3sim alive at the end");
+}
+
+/// gx3sim に `--slmp-label-write STORE[0].ID` を許して起動し、ハブの手動書き込みで `@STORE[0].ID` へ
+/// 4321 を書く。書込みは gx3sim の END で効くので、スキャンを回し、read-now が 4321 を返すまで待つ。
+/// 許していない `@STORE[1].ID` への書込みは gx3sim が 0xC056 で断る: 書く前の値を控え、失敗の文言に
+/// `0xC056` があり、スキャンが回った後も値が変わらないことを確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs gx3sim; set BANTO_GX3SIM_EXE and BANTO_GX3SIM_LABEL_SAMPLE"]
+async fn a_label_written_through_the_hub_reads_back_from_gx3sim() {
+    let (exe, sample) = gx3sim_support::env_or_panic("BANTO_GX3SIM_LABEL_SAMPLE");
+    let host = "127.0.0.1";
+    let port = {
+        let l = std::net::TcpListener::bind((host, 0)).expect("free port");
+        l.local_addr().expect("addr").port()
+    };
+    let mut gx3sim = Gx3sim::spawn(
+        &exe,
+        &sample,
+        port,
+        &["--scan-ms", "20", "--slmp-label-write", "STORE[0].ID"],
+    );
+    if let Err(msg) = gx3sim.wait_ready(port).await {
+        panic!("{msg}");
+    }
+    // `--monitor` の gx3sim は停止で始まり、ラベルの書込みは END で効く。実行にしてスキャンを回す。
+    if let Err(msg) = gx3sim.start_running().await {
+        panic!("{msg}");
+    }
+    gx3sim.ensure_alive().expect("gx3sim alive");
+
+    let app = test_app("labels-gx3sim-write").await;
+    let (status, conn) = rest_post(
+        &app,
+        "/api/plc-connections",
+        json!({
+            "name": "line1", "protocol": "slmp", "enabled": true, "simulation": false,
+            "settings": {
+                "host": host, "port": port, "cpu_type": "R", "word_order": "low_high",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conn:?}");
+    let (status, group) = rest_post(
+        &app,
+        "/api/collection-groups",
+        json!({ "name": "fast", "plcConnectionId": conn["id"], "periodMs": 100 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group:?}");
+    let mut ids = Vec::new();
+    for (name, address) in [("allowed", "@STORE[0].ID"), ("denied", "@STORE[1].ID")] {
+        let (status, body) = rest_post(
+            &app,
+            "/api/tags",
+            json!({
+                "name": name, "collectionGroupId": group["id"], "address": address,
+                "dataType": "i16", "enabled": true, "writable": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        ids.push(body["id"].as_i64().expect("tag id"));
+    }
+    let key = issue_key(
+        &app.router,
+        &app.admin_token,
+        "reader",
+        &["read:line1.fast.*"],
+    )
+    .await;
+    app.commit_and_start().await;
+    let (status, body) = rest_post(&app, "/api/write-control/enable", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let allowed_path = "/api/v1/values/line1.fast.allowed/read-now";
+    let denied_path = "/api/v1/values/line1.fast.denied/read-now";
+    let (status, body) = admin_write_via(&app, ids[0], json!(4321)).await;
+    assert!(status.is_success(), "{status} {body:?}");
+    assert_eq!(body["result"], "ok", "{body:?}");
+    // 書込みは gx3sim の END で効く。read-now が 4321 を返すまで待つ。
+    let last = std::cell::RefCell::new(Value::Null);
+    let landed = wait_until(Duration::from_secs(3), || async {
+        let (status, now) = get_json(&app.router, allowed_path, &key).await;
+        let hit = status == StatusCode::OK && same_value(&now["v"], &json!(4321));
+        *last.borrow_mut() = now;
+        hit
+    })
+    .await;
+    assert!(landed, "4321 should land at END: {:?}", last.into_inner());
+
+    // 許していないラベルへの書込みは gx3sim が 0xC056 で断り、値は変わらない。
+    let (status, before) = get_json(&app.router, denied_path, &key).await;
+    assert_eq!(status, StatusCode::OK, "{before:?}");
+    // read-now の値は数値を浮動小数点で返す（`123.0`）ので f64 で受ける。
+    let old = before["v"].as_f64().expect("denied label value") as i64;
+    let (status, body) = admin_write_via(&app, ids[1], json!(old + 1)).await;
+    assert!(
+        !status.is_success() && body["result"] != "ok",
+        "not-allowed label must fail: {status} {body:?}"
+    );
+    assert!(
+        body.to_string().to_lowercase().contains("0xc056"),
+        "expected end code 0xC056: {status} {body:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, after) = get_json(&app.router, denied_path, &key).await;
+    assert_eq!(status, StatusCode::OK, "{after:?}");
+    assert!(same_value(&after["v"], &json!(old)), "{after:?}");
     gx3sim.ensure_alive().expect("gx3sim alive at the end");
 }

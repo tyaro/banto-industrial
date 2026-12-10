@@ -51,6 +51,10 @@ const COMMAND_BULK_READ: u16 = 0x0401;
 const COMMAND_BULK_WRITE: u16 = 0x1401;
 /// #1501 段 ②-c: Label Read Random（041C、サブコマンド 0000）。
 const COMMAND_LABEL_READ: u16 = 0x041C;
+/// #1501 段 ③-b: Label Write Random（141B、サブコマンド 0000）。
+const COMMAND_LABEL_WRITE: u16 = 0x141B;
+/// 141B: データ長が保存されたラベルと違うときの終了コード（R08 の実測、要求全体が断られる）。
+const END_CODE_LABEL_DATA_LENGTH: u16 = 0x40CB;
 
 /// 041C: 名前が 1 つで無いときの終了コード（R08 の実測、native-slmp-label-design.md §9）。
 const END_CODE_LABEL_MISSING: u16 = 0x40C0;
@@ -83,6 +87,8 @@ struct State {
     write_commands: usize,
     /// #1501 段 ②-c: 041C（ラベルの読出し）の受信数。
     label_reads: usize,
+    /// #1501 段 ③-b: 141B（ラベルの書込み）の受信数（断られたものも数える）。
+    label_writes: usize,
     /// #1501 段 ②-c: 小文字にした名前（`@` なし）-> (型 ID, データ)。R08 は大小文字を区別しない。
     labels: HashMap<String, (u8, Vec<u8>)>,
     /// #605: 直前の要求のサブコマンド。Q のワードは `0x0000`、R のワードは `0x0002`。
@@ -240,6 +246,21 @@ impl Simulator {
     /// 041C を受けた数（[`Self::read_command_count`] の同類。0401 は数えない）。
     pub fn label_read_count(&self) -> usize {
         self.state.lock().unwrap().label_reads
+    }
+
+    /// #1501 段 ③-b: 141B を受けた数（断った要求も含む）。
+    pub fn label_write_count(&self) -> usize {
+        self.state.lock().unwrap().label_writes
+    }
+
+    /// #1501 段 ③-b: ラベルの `(型 ID, データ)`。`name` は `@` なし、大小文字を区別しない。
+    pub fn get_label(&self, name: &str) -> Option<(u8, Vec<u8>)> {
+        self.state
+            .lock()
+            .unwrap()
+            .labels
+            .get(&name.to_ascii_lowercase())
+            .cloned()
     }
 
     /// #605: 直前の要求のサブコマンド。まだ要求が無ければ `None`。
@@ -400,6 +421,10 @@ fn build_response(state: &Arc<Mutex<State>>, route: &Route, command: &[u8]) -> V
             state.label_reads += 1;
             build_label_read_response(&state, route, command)
         }
+        COMMAND_LABEL_WRITE => {
+            state.label_writes += 1;
+            build_label_write_response(&mut state, route, command)
+        }
         _ => frame(route, END_CODE_WRONG_COMMAND, &[], state.malformed),
     }
 }
@@ -459,6 +484,71 @@ fn build_label_read_response(state: &State, route: &Route, command: &[u8]) -> Ve
         payload.extend_from_slice(data);
     }
     frame(route, 0, &payload, state.malformed)
+}
+
+/// 141B の要求（ラベル数・略号数・{名前, データ} の列）を読み戻す。略号があるもの・形の崩れたものは `None`。
+fn parse_label_writes(command: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let le = |at: usize| {
+        Some(u16::from_le_bytes([
+            *command.get(at)?,
+            *command.get(at + 1)?,
+        ]))
+    };
+    if le(2)? != 0 {
+        return None;
+    }
+    let count = usize::from(le(4)?);
+    if le(6)? != 0 {
+        return None;
+    }
+    let mut at = 8;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let units = usize::from(le(at)?);
+        at += 2;
+        let raw = command.get(at..at + units * 2)?;
+        let (pairs, _) = raw.as_chunks::<2>();
+        let utf16: Vec<u16> = pairs.iter().map(|&p| u16::from_le_bytes(p)).collect();
+        let name = String::from_utf16(&utf16).ok()?;
+        at += units * 2;
+        let len = usize::from(le(at)?);
+        at += 2;
+        let data = command.get(at..at + len)?.to_vec();
+        at += len;
+        items.push((name, data));
+    }
+    (at == command.len()).then_some(items)
+}
+
+/// 141B の応答。R08 に合わせ、名前が無ければ（1 つなら 0x40C0・複数なら 0x4030）、データ長が違えば
+/// 0x40CB で要求全体を断る。全部通ったときだけ書く（途中まで書かない）。型 ID は変えない。
+fn build_label_write_response(state: &mut State, route: &Route, command: &[u8]) -> Vec<u8> {
+    let Some(items) = parse_label_writes(command) else {
+        return frame(route, END_CODE_WRONG_COMMAND, &[], state.malformed);
+    };
+    if items
+        .iter()
+        .any(|(name, _)| !state.labels.contains_key(&name.to_ascii_lowercase()))
+    {
+        let code = if items.len() == 1 {
+            END_CODE_LABEL_MISSING
+        } else {
+            END_CODE_LABEL_MISSING_IN_BATCH
+        };
+        return frame(route, code, &[], state.malformed);
+    }
+    if items
+        .iter()
+        .any(|(name, data)| state.labels[&name.to_ascii_lowercase()].1.len() != data.len())
+    {
+        return frame(route, END_CODE_LABEL_DATA_LENGTH, &[], state.malformed);
+    }
+    for (name, data) in items {
+        if let Some(entry) = state.labels.get_mut(&name.to_ascii_lowercase()) {
+            entry.1 = data;
+        }
+    }
+    frame(route, 0, &[], state.malformed)
 }
 
 fn build_read_response(state: &State, route: &Route, command: &[u8]) -> Vec<u8> {
@@ -671,6 +761,80 @@ mod label_tests {
     #[test]
     fn an_unknown_name_among_several_refuses_the_whole_request_with_0x4030() {
         assert_eq!(answer(&state(), &["Arr[2].x", "Nope"]), (0x4030, vec![]));
+    }
+
+    /// 141B の要求。`items` は `(名前, データ)`。
+    fn write_request(items: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut c = COMMAND_LABEL_WRITE.to_le_bytes().to_vec();
+        c.extend_from_slice(&[0, 0]);
+        c.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        c.extend_from_slice(&[0, 0]);
+        for (name, data) in items {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            c.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            c.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            c.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            c.extend_from_slice(data);
+        }
+        c
+    }
+
+    fn write(state: &mut State, items: &[(&str, &[u8])]) -> u16 {
+        let out = build_label_write_response(state, &route(), &write_request(items));
+        u16::from_le_bytes([out[13], out[14]])
+    }
+
+    #[test]
+    fn a_write_replaces_the_data_keeps_the_type_and_reads_back() {
+        let mut st = state();
+        assert_eq!(write(&mut st, &[("ARR[2].X", &[1, 2])]), 0);
+        assert_eq!(st.labels["arr[2].x"], (4, vec![1, 2]));
+        let (end, data) = answer(&st, &["Arr[2].x"]);
+        assert_eq!(end, 0);
+        assert_eq!(data, [1, 0, 4, 0, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn a_single_unknown_name_on_write_is_0x40c0() {
+        let mut st = state();
+        assert_eq!(write(&mut st, &[("Nope", &[1, 2])]), 0x40C0);
+    }
+
+    #[test]
+    fn a_mixed_write_with_an_unknown_name_is_0x4030_and_writes_nothing() {
+        let mut st = state();
+        assert_eq!(
+            write(&mut st, &[("Arr[2].x", &[9, 9]), ("Nope", &[1, 2])]),
+            0x4030
+        );
+        assert_eq!(st.labels["arr[2].x"].1, vec![0x2e, 0xfb]);
+    }
+
+    #[test]
+    fn a_data_length_mismatch_is_0x40cb_and_writes_nothing() {
+        let mut st = state();
+        assert_eq!(
+            write(&mut st, &[("Arr[2].x", &[9, 9]), ("番号", &[1, 2, 3])]),
+            0x40CB
+        );
+        assert_eq!(st.labels["arr[2].x"].1, vec![0x2e, 0xfb]);
+        assert_eq!(st.labels["番号"].1, vec![0x34, 0x12]);
+    }
+
+    #[test]
+    fn the_write_counter_and_get_label_are_wired_through_the_simulator() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sim = Simulator::start().await;
+            sim.set_label("A.b", 2, &[1, 0]);
+            assert_eq!(sim.label_write_count(), 0);
+            assert_eq!(sim.get_label("A.B"), Some((2, vec![1, 0])));
+            assert_eq!(sim.get_label("zz"), None);
+            sim.stop();
+        });
     }
 
     #[test]
