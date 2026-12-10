@@ -4358,6 +4358,103 @@ mod tests {
             .is_empty());
     }
 
+    /// **#1501 段 ②-c**: ネイティブ SLMP のラベルのタグ（`@名前`）は、ChronoGazer の保存の
+    /// 経路（banto-tags がドライバの `parse_address`・`supported_kinds` で判定する、Hub と
+    /// 同じ）で通る。i16 と、ラベルだけが持つ f64 は保存でき、デバイス（D200）の f64 は
+    /// `supported_kinds` は通った後、ドライバの `parse_address` が `address` の誤り
+    /// （「ラベル（@名前）だけで使えます」）で断る。
+    ///
+    /// 反証: ドライバの `supported_kinds` から f64 の条件（ラベルだけ）を外すと最後の
+    /// `assert_validation` が落ち、`parse_address` が `@` を断ると最初の保存が落ちる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_slmp_label_tags_are_saved_and_a_device_f64_is_refused() {
+        let (router, _admin, editor, _viewer) = router_with_role_tokens().await;
+
+        async fn send(
+            router: &Router,
+            request: HttpRequest<Body>,
+        ) -> (StatusCode, serde_json::Value) {
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            (status, body_json(response).await)
+        }
+
+        let mut payload = plc_connection_payload("slmp-label");
+        payload["protocol"] = json!("slmp");
+        let (status, conn) = send(
+            &router,
+            post_json_auth("/api/plc-connections", &editor, payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{conn}");
+        let (status, group) = send(
+            &router,
+            post_json_auth(
+                "/api/collection-groups",
+                &editor,
+                json!({
+                    "name": "slmp-label-group",
+                    "plcConnectionId": conn["id"],
+                    "periodMs": 1000,
+                    "enabled": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        let group_id = group["id"].as_i64().unwrap();
+        let tag = |name: &str, address: &str, data_type: &str| {
+            json!({
+                "name": name,
+                "collectionGroupId": group_id,
+                "address": address,
+                "dataType": data_type,
+                "decimals": 0,
+                "enabled": true
+            })
+        };
+
+        let (status, created) = send(
+            &router,
+            post_json_auth(
+                "/api/tags",
+                &editor,
+                tag("label_i16", "@BANTO_ARR[0].vInt", "i16"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["address"], "@BANTO_ARR[0].vInt", "{created}");
+        let (status, created) = send(
+            &router,
+            post_json_auth(
+                "/api/tags",
+                &editor,
+                tag("label_f64", "@BANTO_ARR[0].vReal", "f64"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+
+        let (status, body) = send(
+            &router,
+            post_json_auth("/api/tags", &editor, tag("dev_f64", "D200", "f64")),
+        )
+        .await;
+        assert!(
+            status.is_client_error(),
+            "デバイスの f64 が通った: {status} {body}"
+        );
+        assert_eq!(body["kind"], "validation", "{body}");
+        assert_eq!(body["field_errors"][0]["field"], "address", "{body}");
+        assert!(
+            body["field_errors"][0]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("ラベル（@名前）だけ")),
+            "{body}"
+        );
+    }
+
     /// **#414 段階1（REST 経路）**: 接続のプロトコルで読めないアドレスの
     /// タグは保存時に `field_errors`（`address`）で拒否される。所属グループを
     /// 別プロトコルの接続の下へ移す更新も、配下のタグが読めなくなる接続の

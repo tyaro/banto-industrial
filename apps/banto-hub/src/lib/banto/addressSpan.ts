@@ -48,7 +48,19 @@ export function spansOverlap(a: AddressSpan, b: AddressSpan): boolean {
 	if (a.area !== null && a.area === b.area && a.index !== null && b.index !== null) {
 		return a.index <= b.index + b.wordCount - 1 && b.index <= a.index + a.wordCount - 1;
 	}
-	return a.canonical === b.canonical;
+	return overlapKey(a.canonical) === overlapKey(b.canonical);
+}
+
+/**
+ * #1501 段 ②-c（docs/hub/driver/native-slmp-label-design.md §2.3）: ラベルのタグ（canonical が
+ * `@` で始まる）は PLC 側で名前の大文字小文字を区別しないので、ASCII の英字だけ大文字にして
+ * 比べる。`toUpperCase()` を全体に使うと全角の英字まで畳んでしまうので使わない。
+ * ラベル以外の canonical は書いたとおりに比べる。
+ */
+function overlapKey(canonical: string): string {
+	return canonical.startsWith('@')
+		? canonical.replace(/[a-z]/g, (c) => c.toUpperCase())
+		: canonical;
 }
 
 /** REST を呼ぶ口。テストでは偽の実装に差し替える。 */
