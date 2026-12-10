@@ -345,13 +345,16 @@ pub fn diagnostic_job_limit(response: Duration) -> Duration {
     steps_limit(16, response)
 }
 
-/// The outer bound on one clock set (WIT `clock-v1`): `8 × 2T + 1 s`, the
-/// frame engine's own step cap ([`banto_driver_engine::MAX_CLOCK_STEPS`]).
+/// The outer bound on one clock set (WIT `clock-v1`): `64 × 2T + 6 s + 1 s`,
+/// the frame engine's own step cap ([`banto_driver_engine::MAX_CLOCK_STEPS`])
+/// plus its total `SendAfter` wait cap ([`banto_driver_engine::MAX_CLOCK_WAIT`],
+/// not part of the response timeout).
 /// Running out of it is fatal like any job: the session is dropped and
 /// re-dialed, and the clock set is never retried by the broker (the outcome
 /// is unknown; the clock may already have changed).
 pub fn clock_job_limit(response: Duration) -> Duration {
     steps_limit(banto_driver_engine::MAX_CLOCK_STEPS, response)
+        .saturating_add(banto_driver_engine::MAX_CLOCK_WAIT)
 }
 
 /// The outer bound on one clock read (WIT `clock-read-v1`, H3): `4 × 2T +
@@ -3774,7 +3777,10 @@ mod tests {
         };
         let (handle, task, _shutdown) = spawn_task(plc.connector(), quick_backoff(), timeouts);
         wait_connected(&handle).await;
-        assert_eq!(clock_job_limit(T), T * 2 * 8 + JOB_SLACK);
+        assert_eq!(
+            clock_job_limit(T),
+            T * 2 * 64 + banto_driver_engine::MAX_CLOCK_WAIT + JOB_SLACK
+        );
 
         plc.set_behaviour(Behaviour::Hang);
         plc.refuse_connections(true);
