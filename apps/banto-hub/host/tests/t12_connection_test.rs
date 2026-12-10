@@ -2231,9 +2231,10 @@ async fn drivers_list_has_the_device_drivers_in_registry_order_and_no_host_conne
 
     let slmp = &body[0];
     assert_eq!(slmp["kind"], json!("frame"));
+    // #1501 段 ②-a: f64 is listed for labels (LREAL); a device refuses it in parse_address.
     assert_eq!(
         slmp["supportedKinds"],
-        json!(["bit", "i16", "u16", "i32", "u32", "f32", "string"])
+        json!(["bit", "i16", "u16", "i32", "u32", "f32", "f64", "string"])
     );
     let slmp_keys: Vec<&str> = slmp["settingsSchema"]["fields"]
         .as_array()
