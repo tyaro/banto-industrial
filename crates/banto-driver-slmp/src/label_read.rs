@@ -325,6 +325,21 @@ fn decode_one(name: &str, answer: &LabelAnswer<'_>, spec: &TagSpec) -> Result<Ra
     })
 }
 
+/// The name of an end code answering a label read (041C). #1501 段 ②-b: the
+/// label-specific codes seen on an R08ENCPU (design §9); `slmp::end_code_name`
+/// does not know them. Kept apart from `frame::end_code_name` because the
+/// same codes (0x4030 in particular) can answer a device request, where a
+/// pointer to the label settings would mislead.
+pub(crate) fn label_end_code_name(code: u16) -> &'static str {
+    match code {
+        0x40C0 => "ラベルが無いか、外部機器からのアクセスが許されていません（GX Works3 のグローバルラベルの設定を確かめてください）",
+        0x40C1 => "ラベルの添字が範囲外です",
+        0x40CE => "構造体または配列そのものは読めません（メンバー・要素を指定してください）",
+        0x4030 => "同じ要求のどれかのラベルが無いか読めません",
+        _ => frame::end_code_name(code),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use banto_driver_api::{
@@ -610,12 +625,16 @@ mod tests {
         let p = c.plan_read(&specs).unwrap();
         for code in [0x4030u16, 0x40C0, 0x40C1, 0x40CE] {
             let got = c.decode_read(&p[0], &specs, &refused(code)).unwrap();
-            let want = device(code, frame::end_code_name(code));
+            let want = device(code, label_end_code_name(code));
             assert_eq!(got, vec![Err(want.clone()), Err(want)], "{code:04X}");
-            assert_ne!(frame::end_code_name(code), "Unknown Error", "{code:04X}");
+            assert_ne!(label_end_code_name(code), "Unknown Error", "{code:04X}");
+            // The shared (device) table stays as before ②-b.
+            assert_eq!(frame::end_code_name(code), "Unknown Error", "{code:04X}");
+            assert!(!frame::end_code_name(code).contains("ラベル"));
         }
-        assert!(frame::end_code_name(0x4030).contains("どれかのラベル"));
-        assert!(frame::end_code_name(0x40C0).contains("外部機器からのアクセス"));
+        assert!(label_end_code_name(0x4030).contains("どれかのラベル"));
+        assert!(label_end_code_name(0x40C0).contains("外部機器からのアクセス"));
+        assert_eq!(label_end_code_name(0xCEE0), "Busy");
     }
 
     #[test]

@@ -698,12 +698,6 @@ pub(crate) fn end_code_name(code: u16) -> &'static str {
         0xCF31 => "NotStartExclusiveWrite",
         0xCF70 => "RelayFailure",
         0xCF71 => "TimeoutError",
-        // #1501 段 ②-b: the label read (041C) codes seen on an R08ENCPU
-        // (design §9); `slmp::end_code_name` does not know them.
-        0x40C0 => "ラベルが無いか、外部機器からのアクセスが許されていません（GX Works3 のグローバルラベルの設定を確かめてください）",
-        0x40C1 => "ラベルの添字が範囲外です",
-        0x40CE => "構造体または配列そのものは読めません（メンバー・要素を指定してください）",
-        0x4030 => "同じ要求のどれかのラベルが無いか読めません",
         _ => "Unknown Error",
     }
 }

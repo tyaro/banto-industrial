@@ -350,7 +350,7 @@ impl FrameConnection for SlmpConnection {
                 Answer::Refused(code) => Ok(vec![
                     Err(ItemError::Device(DeviceError::new(
                         u32::from(code),
-                        frame::end_code_name(code),
+                        label_read::label_end_code_name(code),
                     )));
                     planned.covers.len()
                 ]),
@@ -905,6 +905,23 @@ mod tests {
                 vec![Ok(RawValue::Uint(u)), Ok(RawValue::Int(i64::from(i)))],
                 "{order}"
             );
+        }
+    }
+
+    #[test]
+    fn a_device_read_refused_with_a_label_code_does_not_mention_labels() {
+        let mut c = conn("R", "low_high");
+        let specs = [spec("D10", n(DataType::U16)), spec("D11", n(DataType::U16))];
+        let p = c.plan_read(&specs).unwrap();
+        let mut refused = ok(&[]);
+        refused[13..15].copy_from_slice(&0x4030u16.to_le_bytes());
+        let v = c.decode_read(&p[0], &specs, &refused).unwrap();
+        assert_eq!(v.len(), 2);
+        for item in v {
+            let Err(ItemError::Device(e)) = item else {
+                panic!("not a device error")
+            };
+            assert!(!format!("{e:?}").contains("ラベル"), "{e:?}");
         }
     }
 
