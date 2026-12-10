@@ -82,6 +82,8 @@ export interface ClockSyncHold {
 	since: string;
 	/** 向け先の版。保存のときに `holdVersion` として添える（古い版なら 409）。 */
 	version: number;
+	/** この版の時点の接続の向け先と時計の設定（GET の応答だけ。同じ読み取りで返る）。 */
+	target?: { protocol: string; settings: Record<string, unknown> };
 }
 
 export interface ClockSyncView {
@@ -123,6 +125,22 @@ export function clockTargetLines(protocol: string, settings: Record<string, unkn
 		lines.push(`${label}: ${String(value)}`);
 	}
 	return lines;
+}
+
+/**
+ * 再開の確認に見せる向け先の行と、送る版（#1509 レビュー）。どちらも **同じ GET の応答の
+ * `hold`**（`hold.target` と `hold.version` はサーバーが同じ読み取りで返す）だけから作り、
+ * 画面が持つ古い接続は使わない。保留でない・向け先が無い応答は `null`（再開しない）。
+ */
+export function resumeConfirmation(
+	view: ClockSyncView
+): { version: number; targetLines: string[] } | null {
+	const hold = view.hold ?? null;
+	if (hold === null || !hold.target) return null;
+	return {
+		version: hold.version,
+		targetLines: clockTargetLines(hold.target.protocol, hold.target.settings)
+	};
 }
 
 /** 時計合わせの結果の短い名前。 */

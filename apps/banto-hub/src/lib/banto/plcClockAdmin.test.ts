@@ -10,13 +10,45 @@ import {
 	mapClockUnavailable,
 	plcTimeText,
 	readingDiffText,
+	resumeConfirmation,
 	scheduleSummary,
 	settingsToForm,
 	validateClockSyncForm,
 	type ClockReading,
 	type ClockSyncForm,
-	type ClockSyncSettings
+	type ClockSyncSettings,
+	type ClockSyncView
 } from './plcClockAdmin';
+
+describe('resumeConfirmation', () => {
+	const view = (version: number, host: string | null): ClockSyncView => ({
+		settings: { enabled: false, schedule: { kind: 'hourly', minute: 5 } },
+		last: null,
+		hold:
+			host === null
+				? null
+				: {
+						reason: 'r',
+						since: 's',
+						version,
+						target: { protocol: 'slmp', settings: { host, port: 5000 } }
+					}
+	});
+	it('確認の中身と送る版は、応答の hold だけから作る（古い引き出しの向け先 A があっても B）', () => {
+		const staleProps = { protocol: 'slmp', settings: { host: '192.168.0.1' } }; // 使わない
+		void staleProps;
+		const got = resumeConfirmation(view(4, '192.168.0.2'));
+		expect(got?.version).toBe(4);
+		expect(got?.targetLines.join('\n')).toContain('192.168.0.2');
+		expect(got?.targetLines.join('\n')).not.toContain('192.168.0.1');
+	});
+	it('保留でない・向け先が無い応答は null', () => {
+		expect(resumeConfirmation(view(4, null))).toBeNull();
+		const noTarget = view(4, 'x');
+		delete noTarget.hold!.target;
+		expect(resumeConfirmation(noTarget)).toBeNull();
+	});
+});
 
 describe('保留の表示と確認の文言', () => {
 	it('holdSummary は理由と時刻を並べる', () => {

@@ -42,6 +42,7 @@
 		isClockSyncFormDirty,
 		plcTimeText,
 		readingDiffText,
+		resumeConfirmation,
 		scheduleSummary,
 		settingsToForm,
 		validateClockSyncForm,
@@ -57,8 +58,6 @@
 	let {
 		connectionId,
 		connectionName,
-		targetProtocol,
-		targetSettings,
 		settingsMatch,
 		savedKey,
 		hostBusy,
@@ -71,9 +70,6 @@
 		connectionId: number;
 		/** 確認ダイアログに出す、保存済みの接続名（フォームの未保存の名前ではない）。 */
 		connectionName: string;
-		/** 保存済みの接続のプロトコル・設定（保留を解く確認に、向け先と時計の設定を出す）。 */
-		targetProtocol: string;
-		targetSettings: Record<string, unknown>;
 		/**
 		 * フォームの接続先が保存済みと同じか。違う間は読取りと手動の時計合わせを止める（REST は
 		 * 適用済みの＝変更前の接続先へ送るので、画面の変更後の PLC と取り違えないため）。
@@ -149,7 +145,11 @@
 		readResult = null;
 	}
 
-	async function load(): Promise<void> {
+	/**
+	 * `preserveEdits`: 保存済みの接続が変わった後の読み直し用。フォームに未保存の変更があれば
+	 * 保留と直近の結果だけ更新し、設定の基準値とフォームは触らない（編集を消さない）。
+	 */
+	async function load(preserveEdits = false): Promise<void> {
 		const id = connectionId;
 		const gen = generation;
 		const request = ++loadRequest;
@@ -160,10 +160,12 @@
 		try {
 			const view = await getClockSync(id);
 			if (!isCurrent()) return;
-			baseline = view.settings;
 			hold = view.hold ?? null;
-			form = settingsToForm(view.settings);
-			formErrors = {};
+			if (!(preserveEdits && baseline !== null && isClockSyncFormDirty(baseline, form))) {
+				baseline = view.settings;
+				form = settingsToForm(view.settings);
+				formErrors = {};
+			}
 			if (lastVersion === lastAtStart) last = view.last;
 		} catch (err) {
 			if (isCurrent()) loadError = errorMessage(err);
@@ -208,6 +210,9 @@
 				readResult = null;
 				readRequest += 1;
 				reading = false;
+				// 引き出しを開いたまま向け先を保存すると接続 id は変わらず、サーバーで立った保留が
+				// 画面に出ない。保留と直近の結果を読み直す（フォームの編集は残す）。
+				void load(true);
 			}
 			previousSavedKey = key;
 		});
@@ -250,6 +255,7 @@
 			// サーバーが 409 で断り、その文言をトーストに出す。解くのは `resumeFromHold` だけ。
 			const view = await putClockSync(id, parsed.settings, null);
 			if (!isCurrent()) return;
+			loadRequest += 1;
 			baseline = view.settings;
 			hold = view.hold ?? null;
 			form = settingsToForm(view.settings);
@@ -263,17 +269,8 @@
 	}
 
 	async function resumeFromHold(): Promise<void> {
-		const held = hold;
-		if (!held || baseline === null || saving || resuming || loading || hostBusy) return;
+		if (hold === null || baseline === null || saving || resuming || loading || hostBusy) return;
 		if (formDirty || !settingsMatch) return;
-		const target = clockTargetLines(targetProtocol, targetSettings).join('\n');
-		if (
-			!window.confirm(
-				`接続「${connectionName}」の時計の番地を確かめて、PLC の時計合わせを再開します。\n\n${target}\n\nこの向け先の PLC で、上の時計の番地（時刻・要求・完了・エラー）が時計合わせ用に空いていて、別の用途に使われていないことを確かめましたか？ 再開すると定期・手動の時計合わせがこの PLC に時刻を書き込みます。`
-			)
-		) {
-			return;
-		}
 		const id = connectionId;
 		const gen = generation;
 		const request = ++saveRequest;
@@ -281,9 +278,39 @@
 		const isCurrent = () => gen === generation && id === connectionId && request === saveRequest;
 		resuming = true;
 		try {
-			// 保存する値は保存済みの設定のまま（フォームの未保存の変更は混ぜない）。
-			const view = await putClockSync(id, baseline, held.version);
+			// 確認に見せる向け先は、再開を押したときに読み直した GET の `hold.target` だけから作る
+			// （親の props は古いことがある）。同じ応答の `hold.version` を送るので、別の端末が
+			// 向け先を変えていても、見せたものと違う向け先の保留は解けない（#1509 レビュー）。
+			const fresh = await getClockSync(id);
 			if (!isCurrent()) return;
+			const confirmation = resumeConfirmation(fresh);
+			if (confirmation === null) {
+				baseline = fresh.settings;
+				hold = fresh.hold ?? null;
+				form = settingsToForm(fresh.settings);
+				loadRequest += 1;
+				toastStore.push(
+					'error',
+					fresh.hold
+						? '向け先を確かめられません。画面を読み直してください'
+						: '時計合わせはすでに再開されています'
+				);
+				return;
+			}
+			// 画面の保留も読み直した版に合わせる（確認の間に別の端末が動いても、送る版は上の応答のまま）。
+			hold = fresh.hold ?? null;
+			const target = confirmation.targetLines.join('\n');
+			if (
+				!window.confirm(
+					`接続「${connectionName}」の時計の番地を確かめて、PLC の時計合わせを再開します。\n\n${target}\n\nこの向け先の PLC で、上の時計の番地（時刻・要求・完了・エラー）が時計合わせ用に空いていて、別の用途に使われていないことを確かめましたか？ 再開すると定期・手動の時計合わせがこの PLC に時刻を書き込みます。`
+				)
+			) {
+				return;
+			}
+			// 保存する値は確かめで読んだ保存済みの設定のまま（フォームの未保存の変更は混ぜない）。
+			const view = await putClockSync(id, fresh.settings, confirmation.version);
+			if (!isCurrent()) return;
+			loadRequest += 1;
 			baseline = view.settings;
 			hold = view.hold ?? null;
 			form = settingsToForm(view.settings);

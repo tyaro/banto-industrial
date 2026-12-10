@@ -478,6 +478,21 @@ pub struct ClockSyncHold {
     /// `holdVersion` にこの値を添えたときだけ解ける（モジュール doc「接続先が
     /// 変わったときの保留」）。
     pub version: i64,
+    /// この版の時点の接続の向け先と時計の設定（GET の `view` だけが付ける。保留の行と
+    /// 同じ読み取りトランザクションで読むので、同じ応答の `version` と必ず対応する）。
+    /// 画面は再開の確認にこれだけを見せる（親が持つ古い接続を使わない）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<ClockSyncHoldTarget>,
+}
+
+/// 保留の版の時点の接続の向け先（[`TARGET_KEYS`]）と時計の設定（`clock_` のキー）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockSyncHoldTarget {
+    pub protocol: String,
+    /// `host`・`port`・`transport`・`serial_port`・`station` と `clock_*` のうち設定にあるもの。
+    #[schema(value_type = Object)]
+    pub settings: serde_json::Map<String, Value>,
 }
 
 /// 接続 `after` が時計の設定を持つか（`clock_method` が有って `none` でない）。
@@ -1033,6 +1048,7 @@ fn hold_from_row(row: &sqlx::sqlite::SqliteRow) -> Option<ClockSyncHold> {
         reason,
         since: since.unwrap_or_default(),
         version: row.get("target_version"),
+        target: None,
     })
 }
 
@@ -1113,8 +1129,51 @@ impl ClockSync {
         Ok(ClockSyncView {
             settings: self.settings(connection_id).await?,
             last: self.last(connection_id),
-            hold: self.hold(connection_id).await?,
+            hold: self.hold_with_target(connection_id).await?,
         })
+    }
+
+    /// 保留の印に、同じ版の向け先を付けたもの。保留の行と接続の行を 1 つの読み取り
+    /// トランザクションで読む（接続の書き込みは保留の行と同じ取引で版を進めるので、
+    /// 版と向け先が食い違わない）。
+    async fn hold_with_target(
+        &self,
+        connection_id: i64,
+    ) -> Result<Option<ClockSyncHold>, BantoError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(banto_storage::storage_error)?;
+        let row = sqlx::query(HOLD_SELECT)
+            .bind(connection_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(banto_storage::storage_error)?;
+        let Some(mut hold) = row.as_ref().and_then(hold_from_row) else {
+            return Ok(None);
+        };
+        let conn: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT protocol, settings FROM plc_connections WHERE id = ?")
+                .bind(connection_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(banto_storage::storage_error)?;
+        hold.target = conn.map(|(protocol, settings)| {
+            let all = serde_json::from_str::<serde_json::Map<String, Value>>(
+                &settings.unwrap_or_default(),
+            )
+            .unwrap_or_default();
+            let settings = all
+                .into_iter()
+                .filter(|(key, _)| {
+                    TARGET_KEYS.contains(&key.as_str())
+                        || banto_tags::SLMP_CLOCK_KEYS.contains(&key.as_str())
+                })
+                .collect();
+            ClockSyncHoldTarget { protocol, settings }
+        });
+        Ok(Some(hold))
     }
 }
 
@@ -1775,8 +1834,49 @@ mod tests {
                 (None, None, None)
             );
         }
+        // GET の hold には、同じ版の向け先（B）が付く。
+        sqlx::query("INSERT INTO plc_connections (id, name, protocol, settings) VALUES (7, 'c7', 'slmp', ?)")
+            .bind(r#"{"host":"192.168.0.9","port":5000,"password":"x","clock_method":"handshake"}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
         let view = sync.view(7).await.unwrap();
-        assert_eq!(view.hold, Some(hold.clone()));
+        let shown = view.hold.clone().expect("held");
+        assert_eq!(shown.version, hold.version);
+        let target = shown.target.clone().expect("target");
+        assert_eq!(target.protocol, "slmp");
+        assert_eq!(target.settings["host"], json!("192.168.0.9"));
+        assert_eq!(target.settings["clock_method"], json!("handshake"));
+        assert!(!target.settings.contains_key("password"), "{target:?}");
+        // 向け先を B → C に変えて保留の版が進むと、次の GET の target は C で版も進む。
+        // 古い版（B の時点）で PUT しても 409 で、保留は残る。
+        sqlx::query("UPDATE plc_connections SET settings = ? WHERE id = 7")
+            .bind(r#"{"host":"192.168.0.10","port":5000,"clock_method":"handshake"}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut b = plc_conn(7, "slmp", 5000);
+        b.settings.insert("clock_method".into(), json!("handshake"));
+        let mut c = b.clone();
+        c.settings.insert("host".into(), json!("192.168.0.10"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[b], &[c]).await.unwrap();
+        tx.commit().await.unwrap();
+        let now = sync.view(7).await.unwrap().hold.expect("held");
+        assert_eq!(now.version, hold.version + 1);
+        assert_eq!(
+            now.target.expect("target").settings["host"],
+            json!("192.168.0.10")
+        );
+        assert!(matches!(
+            sync.save_settings(7, &ClockSyncSettings::default(), Some(hold.version))
+                .await,
+            Err(ClockSaveError::HoldVersionMismatch { .. })
+        ));
+        assert!(sync.hold(7).await.unwrap().is_some());
+        let hold = sync.hold(7).await.unwrap().expect("held");
+        let view = sync.view(7).await.unwrap();
+        assert_eq!(view.hold.as_ref().map(|h| h.version), Some(hold.version));
         let rows = audit_rows(&pool).await;
         assert_eq!(rows.len(), 2, "{rows:?}");
         for row in &rows {
