@@ -291,14 +291,11 @@
 			toastStore.push('success', '時計合わせを再開しました');
 		} catch (err) {
 			if (!isCurrent()) return;
-			// 409 は ErrorBody の kind が 'other'（HTTP の状態は ProviderError に残らない）。
-			// 通信の失敗でなく、この kind のときは接続先がまた変わった扱いにして読み直す。
-			if (isProviderError(err) && !err.networkFailure && err.body.kind === 'other') {
-				toastStore.push('error', 'その間に接続先がまた変わりました。開き直して確かめてください');
-				void load();
-			} else {
-				toastStore.push('error', errorMessage(err));
-			}
+			// HTTP の状態は ProviderError に残らないので、409（版の不一致）を他の断りと
+			// 見分けない。サーバーの文言をそのまま出し、通信の失敗でなければ読み直す
+			// （版が変わっていれば新しい保留と版が出る）。
+			toastStore.push('error', errorMessage(err));
+			if (isProviderError(err) && !err.networkFailure) void load();
 		} finally {
 			if (isCurrent()) resuming = false;
 		}
