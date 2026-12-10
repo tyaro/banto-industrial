@@ -119,11 +119,18 @@ const TARGET_SETTING_LABELS: ReadonlyArray<readonly [string, string]> = [
  */
 export function clockTargetLines(protocol: string, settings: Record<string, unknown>): string[] {
 	const lines = [`プロトコル: ${protocol}`];
+	// ネイティブ SLMP（protocol が slmp）の special_relay は回路の番地を読まず、固定の
+	// SD210〜SD216・SM210・SM211・SM213 を使う（`clock.rs` の `parse`）。残っている回路の
+	// キーは出さない。それ以外（handshake・方式なし・Wasm ゲスト）は在るものを並べる。
+	const specialRelay =
+		protocol === 'slmp' && String(settings['clock_method'] ?? '').trim() === 'special_relay';
 	for (const [key, label] of TARGET_SETTING_LABELS) {
+		if (specialRelay && key.startsWith('clock_') && key !== 'clock_method') continue;
 		const value = settings[key];
 		if (value === undefined || value === null || value === '') continue;
 		lines.push(`${label}: ${String(value)}`);
 	}
+	if (specialRelay) lines.push('特殊リレー（iQ-R）: SD210〜SD216、SM210・SM211・SM213');
 	return lines;
 }
 

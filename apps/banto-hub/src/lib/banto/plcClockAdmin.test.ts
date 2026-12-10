@@ -75,6 +75,24 @@ describe('保留の表示と確認の文言', () => {
 			'要求ビット: M100'
 		]);
 	});
+
+	it('clockTargetLines は special_relay では回路の番地を出さず固定の行を出す', () => {
+		expect(
+			clockTargetLines('slmp', {
+				host: '192.168.0.10',
+				clock_method: 'special_relay',
+				clock_set_words: 'D3000',
+				clock_request_bit: 'M100',
+				clock_done_bit: 'M101',
+				clock_timeout_ms: 5000
+			})
+		).toEqual([
+			'プロトコル: slmp',
+			'ホスト: 192.168.0.10',
+			'時計の方式: special_relay',
+			'特殊リレー（iQ-R）: SD210〜SD216、SM210・SM211・SM213'
+		]);
+	});
 });
 
 describe('結果のラベル', () => {

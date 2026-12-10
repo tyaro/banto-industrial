@@ -387,8 +387,19 @@
 			</button>
 			{#if formDirty}
 				<p class="hint warn" data-testid="clock-resume-dirty">
-					時計合わせの設定に未保存の変更があります。先に保存するか、再読込みで破棄してください（再開は保存済みの設定で行います）。
+					時計合わせの設定に未保存の変更があります。保留中は保存できません。変更を破棄してから再開してください（再開は保存済みの設定で行います）。
 				</p>
+				<button
+					type="button"
+					class="test-btn"
+					data-testid="clock-discard"
+					onclick={() => {
+						if (baseline !== null) form = settingsToForm(baseline);
+					}}
+					disabled={resuming || saving || loading}
+				>
+					変更を破棄
+				</button>
 			{:else if !settingsMatch}
 				<p class="hint warn">接続の設定を保存してから再開してください。</p>
 			{/if}
