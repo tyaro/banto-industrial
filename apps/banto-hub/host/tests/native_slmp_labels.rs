@@ -632,9 +632,10 @@ async fn labels_against_gx3sim_read_good_and_a_missing_name_is_bad() {
     // 存在しない名前が同じ 041C に混ざると全部 Bad になるので、別々の接続（同じ gx3sim へ 2 本）で確かめる。
     let app = test_app("labels-gx3sim").await;
     let mut keys = Vec::new();
-    for (conn_name, tag_name, address) in [
-        ("line1", "store_id", "@STORE[0].ID"),
-        ("line2", "ghost", "@NO_SUCH_LABEL"),
+    // gx3sim は 041C の型 ID に INT（4）を返すので、`@STORE[0].ID` は i16 で登録する（u16 だと型の突き合わせで Bad）。
+    for (conn_name, tag_name, address, data_type) in [
+        ("line1", "store_id", "@STORE[0].ID", "i16"),
+        ("line2", "ghost", "@NO_SUCH_LABEL", "u16"),
     ] {
         let (status, conn) = rest_post(
             &app,
@@ -660,7 +661,7 @@ async fn labels_against_gx3sim_read_good_and_a_missing_name_is_bad() {
             "/api/tags",
             json!({
                 "name": tag_name, "collectionGroupId": group["id"],
-                "address": address, "dataType": "u16", "enabled": true,
+                "address": address, "dataType": data_type, "enabled": true,
             }),
         )
         .await;

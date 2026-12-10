@@ -350,7 +350,15 @@ async fn a_request_left_on_rejects_without_writing_the_time_words() {
 mod gx3sim_support;
 use gx3sim_support::Gx3sim;
 
-const GX3SIM_WRITE_ARGS: [&str; 4] = ["--slmp-write", "D3000-D3006", "--slmp-write", "M1000"];
+// `--scan-ms 20`: 試験用の短いスキャン周期（既定の周期だと回路の往復が遅い）。
+const GX3SIM_WRITE_ARGS: [&str; 6] = [
+    "--slmp-write",
+    "D3000-D3006",
+    "--slmp-write",
+    "M1000",
+    "--scan-ms",
+    "20",
+];
 
 /// 実機に近い確かめ: 試験が自分で gx3sim を `127.0.0.1` に起動し、その相手だけに場面 1 を走らせる。
 /// 外から向け先は渡せない（実 PLC に書かないため）。`BANTO_GX3SIM_EXE`（実行ファイル）と
@@ -367,6 +375,11 @@ async fn a_clock_sync_against_gx3sim_sets_the_clock() {
     };
     let mut gx3sim = Gx3sim::spawn(&exe, &sample, port, &GX3SIM_WRITE_ARGS);
     if let Err(msg) = gx3sim.wait_ready(port).await {
+        panic!("{msg}");
+    }
+    // `--monitor` の gx3sim は停止（paused）で始まりラダーが回らない。監視の API で実行にして、
+    // スキャンが進むのを見てから時計合わせを走らせる。
+    if let Err(msg) = gx3sim.start_running().await {
         panic!("{msg}");
     }
     gx3sim.ensure_alive().expect("gx3sim alive before writing");

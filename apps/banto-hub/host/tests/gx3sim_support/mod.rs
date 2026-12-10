@@ -144,16 +144,97 @@ impl Gx3sim {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+
+    /// 停止（paused）で始まる gx3sim を実行にする。`GET /api/v1/runs/1` の `generation`・`cursor` を
+    /// 添えて `POST /api/v1/runs/1/commands`（`action: "run"`、`Origin` は監視の URL）を送り、
+    /// `cursor`（スキャンごとに進む）が 2 回以上変わるまで待つ（上限 10 秒）。
+    pub async fn start_running(&mut self) -> Result<(), String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let authority = self
+            .monitor_authority()
+            .ok_or_else(|| "監視の URL が無い".to_string())?;
+        let run = http_json(&authority, "GET", "/api/v1/runs/1", None).await?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let op_id = format!(
+            "banto-{nanos}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let command = serde_json::json!({
+            "generation": run["generation"],
+            "expected_cursor": run["cursor"],
+            "op_id": op_id,
+            "action": "run",
+        });
+        http_json(
+            &authority,
+            "POST",
+            "/api/v1/runs/1/commands",
+            Some(&command),
+        )
+        .await
+        .map_err(|e| format!("run command: {e}; output tail:\n{}", self.tail()))?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut seen: Vec<u64> = Vec::new();
+        let mut last = String::new();
+        loop {
+            match http_json(&authority, "GET", "/api/v1/runs/1", None).await {
+                Ok(body) => {
+                    if let Some(c) = body["cursor"].as_u64() {
+                        if seen.last() != Some(&c) {
+                            seen.push(c);
+                        }
+                    }
+                    last = body.to_string();
+                    if body["state"] == "running" && seen.len() >= 3 {
+                        return Ok(());
+                    }
+                }
+                Err(e) => last = e,
+            }
+            self.ensure_alive()?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "gx3sim scan did not advance (last: {last}); output tail:\n{}",
+                    self.tail()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 /// 素の HTTP/1.0 の GET（ループバックの gx3sim の監視用。HTTP クライアントの依存を足さない）。
 async fn http_get_json(authority: &str, path: &str) -> Result<serde_json::Value, String> {
+    http_json(authority, "GET", path, None).await
+}
+
+/// 素の HTTP/1.0 の GET・POST。POST は JSON の本文と、監視の API が要る `Origin` を付ける。
+async fn http_json(
+    authority: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let work = async {
         let mut stream = tokio::net::TcpStream::connect(authority)
             .await
             .map_err(|e| format!("connect: {e}"))?;
-        let request = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\n\r\n");
+        let request = match body {
+            None => format!("{method} {path} HTTP/1.0\r\nHost: {authority}\r\n\r\n"),
+            Some(json) => {
+                let payload = json.to_string();
+                format!(
+                    "{method} {path} HTTP/1.0\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                )
+            }
+        };
         stream
             .write_all(request.as_bytes())
             .await
@@ -164,13 +245,13 @@ async fn http_get_json(authority: &str, path: &str) -> Result<serde_json::Value,
             .await
             .map_err(|e| format!("read: {e}"))?;
         let text = String::from_utf8_lossy(&raw);
-        let (head, body) = text
+        let (head, reply) = text
             .split_once("\r\n\r\n")
             .ok_or_else(|| format!("no header end: {text:?}"))?;
         if !head.starts_with("HTTP/1.0 200") && !head.starts_with("HTTP/1.1 200") {
             return Err(format!("status: {}", head.lines().next().unwrap_or("")));
         }
-        serde_json::from_str(body).map_err(|e| format!("json: {e}"))
+        serde_json::from_str(reply).map_err(|e| format!("json: {e}"))
     };
     tokio::time::timeout(Duration::from_secs(3), work)
         .await
