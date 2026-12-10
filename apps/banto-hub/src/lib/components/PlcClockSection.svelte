@@ -34,7 +34,6 @@
 	} from '#lib/banto/tagRegistryAdmin.js';
 	import {
 		clockReadResultLabel,
-		clockTargetLines,
 		clockSyncResultLabel,
 		deviceCodeSuffix,
 		formatOffset,
