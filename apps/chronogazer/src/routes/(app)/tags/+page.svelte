@@ -874,7 +874,10 @@
 					label: 'デバイスアドレス',
 					type: 'text',
 					required: true,
-					placeholder: 'D3000 / 40001 など'
+					// iQ-R の SLMP 接続はグローバルラベルを @名前 で指定できる（読取りだけ。
+					// f64 はラベルだけ。#1501 段 ②-c）。フォームに補足行の仕組みが無いので
+					// placeholder とデータ型の選択肢で案内する。
+					placeholder: 'D3000 / 40001 / @ラベル名 など'
 				},
 				{
 					name: `${prefix}DataType`,

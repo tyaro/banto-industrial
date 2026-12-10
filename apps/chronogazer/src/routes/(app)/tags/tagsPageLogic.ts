@@ -422,7 +422,11 @@ export function connectionOptionLabel(connection: { name: string; protocol: stri
 	return `${connection.name}（${connection.protocol}）`;
 }
 
-/** タグのデータ型の選択肢（純関数）。64bit は Modbus のみ（SLMP は扱えない）。 */
+/**
+ * タグのデータ型の選択肢（純関数）。i64/u64 は Modbus のみ（SLMP は扱えない）。
+ * f64 は Modbus と SLMP のラベル（`@名前`、iQ-R）だけ（デバイスアドレスの f64 は
+ * サーバーが `address` のエラーで断る、#1501 段 ②-c）。
+ */
 export function tagDataTypeOptions(): { value: TagDataType; label: string }[] {
 	const modbusOnly = '、Modbusのみ';
 	return [
@@ -434,7 +438,7 @@ export function tagDataTypeOptions(): { value: TagDataType; label: string }[] {
 		{ value: 'f32', label: '32bit実数' },
 		{ value: 'i64', label: `64bit（符号あり${modbusOnly}）` },
 		{ value: 'u64', label: `64bit（符号なし${modbusOnly}）` },
-		{ value: 'f64', label: `64bit実数（倍精度${modbusOnly}）` }
+		{ value: 'f64', label: '64bit実数（倍精度、Modbus・SLMP のラベルのみ）' }
 	];
 }
 

@@ -748,9 +748,13 @@ describe('tagDataTypeOptions', () => {
 			'u64',
 			'f64'
 		]);
-		for (const type of ['i64', 'u64', 'f64']) {
+		for (const type of ['i64', 'u64']) {
 			expect(options.find((o) => o.value === type)?.label, type).toContain('Modbusのみ');
 		}
+		// f64 は SLMP のラベル（@名前）でも使える（#1501 段 ②-c）。
+		const f64 = options.find((o) => o.value === 'f64')?.label;
+		expect(f64).toContain('SLMP のラベル');
+		expect(f64).not.toContain('Modbusのみ');
 	});
 });
 
