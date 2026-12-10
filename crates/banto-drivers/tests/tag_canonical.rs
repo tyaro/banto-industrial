@@ -282,21 +282,43 @@ async fn writable_area_and_64_bit_follow_the_drivers() {
             .await
             .unwrap_or_else(|e| panic!("{data_type} under Modbus: {e:?}"));
     }
-    for data_type in ["u64", "f64"] {
-        let errors = field_errors(
-            f.tags
-                .create(tag("big", f.slmp_group, "d200", data_type))
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].0, "dataType");
-        assert!(
-            errors[0].1.contains(&format!("{data_type} 型を使えません")),
-            "{}",
-            errors[0].1
-        );
-    }
+    let errors = field_errors(
+        f.tags
+            .create(tag("big", f.slmp_group, "d200", "u64"))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "dataType");
+    assert!(
+        errors[0].1.contains("u64 型を使えません"),
+        "{}",
+        errors[0].1
+    );
+    // #1501 段 ②-a: SLMP lists f64 for labels (LREAL), so the save path's
+    // `supported_kinds` check passes it; a device address is then refused by
+    // the driver's `parse_address` (an `address` error), and a label is saved.
+    let errors = field_errors(
+        f.tags
+            .create(tag("big", f.slmp_group, "d200", "f64"))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "address");
+    assert!(
+        errors[0].1.contains("ラベル（@名前）だけで使えます"),
+        "{}",
+        errors[0].1
+    );
+    assert_eq!(
+        f.tags
+            .create(tag("lreal", f.slmp_group, "@St.Arr[02].x", "f64"))
+            .await
+            .unwrap()
+            .address,
+        "@St.Arr[2].x"
+    );
     assert_eq!(
         f.tags
             .create(tag("big", f.modbus_group, "40100", "f64"))
