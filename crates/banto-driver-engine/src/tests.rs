@@ -151,6 +151,8 @@ struct Conn {
     unplanned_reason: Option<String>,
     clock_supported: bool,
     clock_steps: usize,
+    /// `Some` なら各 step を `SendAfter(待ち, ..)` で返す。
+    clock_wait: Option<Duration>,
     clock_sent: usize,
     clock_result: Result<(), ItemError>,
     /// `set_clock_next` が受け取った（時刻, 前の応答があったか）。
@@ -183,6 +185,7 @@ impl Conn {
             unplanned_reason: None,
             clock_supported: true,
             clock_steps: 4,
+            clock_wait: None,
             clock_sent: 0,
             clock_result: Ok(()),
             clock_seen: Arc::default(),
@@ -269,7 +272,10 @@ impl FrameConnection for Conn {
             return Ok(ClockProgress::Done(self.clock_result.clone()));
         }
         self.clock_sent += 1;
-        Ok(ClockProgress::Send(self.step.clone()))
+        Ok(match self.clock_wait {
+            Some(wait) => ClockProgress::SendAfter(wait, self.step.clone()),
+            None => ClockProgress::Send(self.step.clone()),
+        })
     }
     fn supports_clock_read(&self) -> bool {
         self.clock_read_supported
@@ -1369,6 +1375,87 @@ async fn a_clock_send_over_the_step_limit_is_fatal_and_closes_the_connection() {
     assert!(s.read_batch(&[spec()]).await.is_err());
     assert!(s.set_clock(CLOCK_TIME).await.is_err());
     assert_eq!(stats.sends.load(Ordering::SeqCst), MAX_CLOCK_STEPS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn clock_send_after_waits_then_sends_and_keeps_the_connection() {
+    let stats = Arc::<Stats>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.clock_steps = 3;
+    conn.clock_wait = Some(Duration::from_millis(500));
+    let mut s = session(conn, Wire::new(stats.clone()), Arc::default());
+    let started = tokio::time::Instant::now();
+    assert_eq!(s.set_clock(CLOCK_TIME).await, Ok(Some(Ok(()))));
+    assert_eq!(started.elapsed(), Duration::from_millis(1500));
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 3);
+    assert!(s.is_connected());
+    assert_eq!(stats.closes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_wait_over_the_single_or_total_limit_is_fatal_and_closes_the_connection() {
+    // 1 回の待ちが上限を超える。
+    let stats = Arc::<Stats>::default();
+    let events = Arc::<Recorder>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.clock_wait = Some(MAX_CLOCK_SINGLE_WAIT + Duration::from_millis(1));
+    let mut s = session(conn, Wire::new(stats.clone()), events.clone());
+    let started = tokio::time::Instant::now();
+    assert!(matches!(
+        s.set_clock(CLOCK_TIME).await,
+        Err(FatalError::Protocol(_))
+    ));
+    assert!(events.has("C16"));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 0);
+    assert!(!s.is_connected());
+    assert_eq!(stats.closes.load(Ordering::SeqCst), 1);
+
+    // 合計がちょうど上限（1 秒 × 12 回 = 12 秒）なら通る。
+    let stats = Arc::<Stats>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.clock_steps = 12;
+    conn.clock_wait = Some(MAX_CLOCK_SINGLE_WAIT);
+    let mut s = session(conn, Wire::new(stats.clone()), Arc::default());
+    let started = tokio::time::Instant::now();
+    assert_eq!(s.set_clock(CLOCK_TIME).await, Ok(Some(Ok(()))));
+    assert_eq!(started.elapsed(), MAX_CLOCK_WAIT);
+    assert!(s.is_connected());
+
+    // 1 回ずつは上限内でも合計が上限を超える（1 秒 × 13 回目で 13 秒）。
+    let stats = Arc::<Stats>::default();
+    let events = Arc::<Recorder>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.clock_steps = 20;
+    conn.clock_wait = Some(MAX_CLOCK_SINGLE_WAIT);
+    let mut s = session(conn, Wire::new(stats.clone()), events.clone());
+    let started = tokio::time::Instant::now();
+    assert!(matches!(
+        s.set_clock(CLOCK_TIME).await,
+        Err(FatalError::Protocol(_))
+    ));
+    assert!(events.has("C16"));
+    assert_eq!(started.elapsed(), MAX_CLOCK_WAIT);
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 12);
+    assert!(!s.is_connected());
+    assert_eq!(stats.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_send_after_over_the_step_limit_is_fatal() {
+    let stats = Arc::<Stats>::default();
+    let events = Arc::<Recorder>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.clock_steps = MAX_CLOCK_STEPS + 1;
+    conn.clock_wait = Some(Duration::ZERO);
+    let mut s = session(conn, Wire::new(stats.clone()), events.clone());
+    assert!(matches!(
+        s.set_clock(CLOCK_TIME).await,
+        Err(FatalError::Protocol(_))
+    ));
+    assert!(events.has("C16"));
+    assert_eq!(stats.sends.load(Ordering::SeqCst), MAX_CLOCK_STEPS);
+    assert!(!s.is_connected());
 }
 
 #[tokio::test(start_paused = true)]

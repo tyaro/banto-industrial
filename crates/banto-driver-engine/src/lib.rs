@@ -37,10 +37,16 @@ use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use transport::{Transport, TransportSpec};
 
 pub const MAX_HANDSHAKE_STEPS: usize = 32;
-/// 時計合わせ（WIT `clock-v1`）1 回の step の上限。これを超える `Send` はドライバの
-/// 契約違反（C16）として致命にし、接続を閉じる（結果は不明。自動では送り直さない）。
-/// SLMP の iQ-R の手順は最大 6 step（確認読みの 3 回を含む）。broker の外側の上限も同じ数で計る。
-pub const MAX_CLOCK_STEPS: usize = 8;
+/// 時計合わせ（WIT `clock-v1`）1 回の step の上限（`Send`・`SendAfter` とも数える）。これを超える
+/// 送信はドライバの契約違反（C16）として致命にし、接続を閉じる（結果は不明。自動では送り直さない）。
+/// broker の外側の上限も同じ数で計る。
+pub const MAX_CLOCK_STEPS: usize = 64;
+/// 時計合わせの `SendAfter` の待ちの合計の上限。超える待ちは C16 として致命にする。
+/// 待ちは応答の期限に数えないので、broker の外側の上限にはそのまま足す。
+/// 12 秒は、回路の方式の完了の ON 待ち・OFF 待ちにそれぞれ最大 5 秒を許すため。
+pub const MAX_CLOCK_WAIT: Duration = Duration::from_secs(12);
+/// 時計合わせの `SendAfter` 1 回の待ちの上限。超える待ちは C16 として致命にする。
+pub const MAX_CLOCK_SINGLE_WAIT: Duration = Duration::from_secs(1);
 /// 時計の読取り（WIT `clock-read-v1`、H3）1 回の step の上限。超える `Send` は時計合わせと同じく
 /// 契約違反（C16）として致命にし、接続を閉じる。SLMP の手順は 2 step（SM210–SM213 の確認と
 /// SD の読取り）。broker の外側の上限も同じ数で計る。
@@ -558,19 +564,36 @@ impl Core {
 
     async fn set_clock(&mut self, time: &CivilTime) -> Result<Result<(), ItemError>, FatalError> {
         let mut previous = None;
+        let mut waited = Duration::ZERO;
         for step in 0..=MAX_CLOCK_STEPS {
             match self
                 .conn
                 .set_clock_next(time, previous.as_deref())
                 .map_err(|e| self.driver_fatal("set_clock_next", e))?
             {
-                ClockProgress::Send(_) if step == MAX_CLOCK_STEPS => {
+                ClockProgress::Send(_) | ClockProgress::SendAfter(..)
+                    if step == MAX_CLOCK_STEPS =>
+                {
                     return Err(self.violation_fatal(
                         "C16",
                         format!("時計合わせの手順が上限 {MAX_CLOCK_STEPS} step を超えた"),
                     ));
                 }
                 ClockProgress::Send(next) => previous = Some(self.exchange(&next).await?),
+                ClockProgress::SendAfter(wait, next) => {
+                    waited = waited.saturating_add(wait);
+                    if wait > MAX_CLOCK_SINGLE_WAIT || waited > MAX_CLOCK_WAIT {
+                        return Err(self.violation_fatal(
+                            "C16",
+                            format!(
+                                "時計合わせの待ちが上限を超えた（今回 {wait:?}、合計 {waited:?}、\
+                                 1 回 {MAX_CLOCK_SINGLE_WAIT:?}・合計 {MAX_CLOCK_WAIT:?}）"
+                            ),
+                        ));
+                    }
+                    tokio::time::sleep(wait).await;
+                    previous = Some(self.exchange(&next).await?);
+                }
                 ClockProgress::Done(result) => return Ok(result),
                 other => {
                     return Err(self.violation_fatal(
