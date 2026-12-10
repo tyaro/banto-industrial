@@ -671,9 +671,11 @@ async fn a_q_connection_never_sends_041c_and_the_label_tag_is_never_good() {
 // ---------------------------------------------------------------------------
 
 /// i16 のラベルを書く: 模擬 PLC に `d2 04`（型 ID は保たれる）が入り、read-now が書いた値を返す。
-/// 書込みの前に 041C（型の確認）が 1 回以上届き、141B は 1 回だけ。
+/// 141B は 1 回だけ。041C（型の確認）が 141B より前に届く順は、ドライバの単体の試験
+/// （`a_label_write_checks_every_type_then_writes_one_141b`）の役目: 周期の収集も 041C を送るので、
+/// ハブの一巡では書込みの前の 041C と見分けられない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn writing_an_i16_label_sends_041c_then_one_141b_and_reads_back() {
+async fn writing_an_i16_label_puts_its_bytes_and_reads_back() {
     let scene = Scene::new("labels-write-i16", "R").await;
     seed_r08(&scene.sim);
     let id = scene
@@ -682,15 +684,10 @@ async fn writing_an_i16_label_sends_041c_then_one_141b_and_reads_back() {
     scene.start().await;
     scene.enable_writes().await;
 
-    let reads_before = scene.sim.label_read_count();
     let (status, body) = scene.admin_write(id, json!(1234)).await;
     assert!(status.is_success(), "{status} {body:?}");
     assert_eq!(body["result"], "ok", "{body:?}");
     assert_eq!(scene.sim.label_write_count(), 1);
-    assert!(
-        scene.sim.label_read_count() > reads_before,
-        "書込みの前に 041C で型を確かめる"
-    );
     assert_eq!(
         scene.sim.get_label("BANTO_ARR[0].vInt"),
         Some((4, vec![0xd2, 0x04]))
@@ -905,7 +902,9 @@ async fn labels_against_gx3sim_read_good_and_a_missing_name_is_bad() {
 }
 
 /// gx3sim に `--slmp-label-write STORE[0].ID` を許して起動し、ハブの手動書き込みで `@STORE[0].ID` へ
-/// 4321 を書く（read-now が同じ値を返す）。許していない `@STORE[1].ID` への書込みは失敗する。
+/// 4321 を書く。書込みは gx3sim の END で効くので、スキャンを回し、read-now が 4321 を返すまで待つ。
+/// 許していない `@STORE[1].ID` への書込みは gx3sim が 0xC056 で断る: 書く前の値を控え、失敗の文言に
+/// `0xC056` があり、スキャンが回った後も値が変わらないことを確かめる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs gx3sim; set BANTO_GX3SIM_EXE and BANTO_GX3SIM_LABEL_SAMPLE"]
 async fn a_label_written_through_the_hub_reads_back_from_gx3sim() {
@@ -915,8 +914,17 @@ async fn a_label_written_through_the_hub_reads_back_from_gx3sim() {
         let l = std::net::TcpListener::bind((host, 0)).expect("free port");
         l.local_addr().expect("addr").port()
     };
-    let mut gx3sim = Gx3sim::spawn(&exe, &sample, port, &["--slmp-label-write", "STORE[0].ID"]);
+    let mut gx3sim = Gx3sim::spawn(
+        &exe,
+        &sample,
+        port,
+        &["--scan-ms", "20", "--slmp-label-write", "STORE[0].ID"],
+    );
     if let Err(msg) = gx3sim.wait_ready(port).await {
+        panic!("{msg}");
+    }
+    // `--monitor` の gx3sim は停止で始まり、ラベルの書込みは END で効く。実行にしてスキャンを回す。
+    if let Err(msg) = gx3sim.start_running().await {
         panic!("{msg}");
     }
     gx3sim.ensure_alive().expect("gx3sim alive");
@@ -966,23 +974,38 @@ async fn a_label_written_through_the_hub_reads_back_from_gx3sim() {
     let (status, body) = rest_post(&app, "/api/write-control/enable", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
 
+    let allowed_path = "/api/v1/values/line1.fast.allowed/read-now";
+    let denied_path = "/api/v1/values/line1.fast.denied/read-now";
     let (status, body) = admin_write_via(&app, ids[0], json!(4321)).await;
     assert!(status.is_success(), "{status} {body:?}");
     assert_eq!(body["result"], "ok", "{body:?}");
-    let (status, body) = get_json(
-        &app.router,
-        "/api/v1/values/line1.fast.allowed/read-now",
-        &key,
-    )
+    // 書込みは gx3sim の END で効く。read-now が 4321 を返すまで待つ。
+    let last = std::cell::RefCell::new(Value::Null);
+    let landed = wait_until(Duration::from_secs(3), || async {
+        let (status, now) = get_json(&app.router, allowed_path, &key).await;
+        let hit = status == StatusCode::OK && same_value(&now["v"], &json!(4321));
+        *last.borrow_mut() = now;
+        hit
+    })
     .await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert!(same_value(&body["v"], &json!(4321)), "{body:?}");
+    assert!(landed, "4321 should land at END: {:?}", last.into_inner());
 
-    // 許していないラベルへの書込みは gx3sim が断る。
-    let (status, body) = admin_write_via(&app, ids[1], json!(77)).await;
+    // 許していないラベルへの書込みは gx3sim が 0xC056 で断り、値は変わらない。
+    let (status, before) = get_json(&app.router, denied_path, &key).await;
+    assert_eq!(status, StatusCode::OK, "{before:?}");
+    let old = before["v"].as_i64().expect("denied label value");
+    let (status, body) = admin_write_via(&app, ids[1], json!(old + 1)).await;
     assert!(
         !status.is_success() && body["result"] != "ok",
         "not-allowed label must fail: {status} {body:?}"
     );
+    assert!(
+        body.to_string().to_lowercase().contains("0xc056"),
+        "expected end code 0xC056: {status} {body:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, after) = get_json(&app.router, denied_path, &key).await;
+    assert_eq!(status, StatusCode::OK, "{after:?}");
+    assert!(same_value(&after["v"], &json!(old)), "{after:?}");
     gx3sim.ensure_alive().expect("gx3sim alive at the end");
 }
