@@ -59,6 +59,7 @@ mod frame;
 mod frame_conn;
 mod label;
 mod label_read;
+mod label_write;
 mod request;
 #[cfg(test)]
 mod slmp_parity;

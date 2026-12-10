@@ -25,9 +25,6 @@ use std::fmt;
 /// The prefix of a label address.
 pub(crate) const PREFIX: char = '@';
 
-/// The item error of a write to a label: label writes (141B) come in 段 ③.
-pub(crate) const NOT_WRITABLE_YET: &str = "ラベルへの書込みはまだ対応していません（#1501 段 ③）";
-
 /// Dimensions a subscript may have.
 const MAX_DIMENSIONS: usize = 3;
 
@@ -182,8 +179,9 @@ pub(crate) fn offset(canonical: &str, n: i64) -> Result<String, String> {
 
 /// The key two labels are compared by for overlap (design §2.3): the
 /// canonical with its ASCII letters upper-cased (full-width letters and
-/// Japanese are left alone). The tag keeps its own spelling.
-#[allow(dead_code)] // the Hub's overlap check does not call into drivers yet
+/// Japanese are left alone). The tag keeps its own spelling. Used by the
+/// label write (`label_write.rs`, design §10.2a) to find items that point at
+/// the same label.
 pub(crate) fn compare_key(canonical: &str) -> String {
     canonical.to_ascii_uppercase()
 }

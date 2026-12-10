@@ -319,6 +319,15 @@ async fn writable_area_and_64_bit_follow_the_drivers() {
             .address,
         "@St.Arr[2].x"
     );
+    // #1501 段 ③-a (design §10.5): a label is a writable area now, so a
+    // `writable` label tag is saved.
+    let mut writable_label = tag("label-w", f.slmp_group, "@Tank1.Level", "f32");
+    writable_label.writable = true;
+    let saved = f.tags.create(writable_label).await.unwrap();
+    assert_eq!(
+        (saved.address.as_str(), saved.writable),
+        ("@Tank1.Level", true)
+    );
     assert_eq!(
         f.tags
             .create(tag("big", f.modbus_group, "40100", "f64"))

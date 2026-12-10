@@ -80,6 +80,9 @@ pub(crate) const COMMAND_BULK_WRITE: u16 = 0x1401;
 /// Label Read Random (#1501 段 ②-b, docs/hub/driver/native-slmp-label-design.md
 /// §4.1).
 pub(crate) const COMMAND_LABEL_READ: u16 = 0x041C;
+/// Label Write Random (#1501 段 ③-a, design §10): subcommand 0000, no
+/// abbreviation; the answer is the end code alone.
+pub(crate) const COMMAND_LABEL_WRITE: u16 = 0x141B;
 
 /// The most words one bulk read / write asks for: the specification's
 /// word-unit limit. `plan_slmp_batch` stays at 480.
@@ -394,6 +397,85 @@ pub(crate) fn label_read(route: &Route, names: &[&str]) -> Result<Vec<u8>, Reque
     Ok(envelope(route, &body))
 }
 
+/// A label write (`0x141B`, subcommand 0000, no abbreviation) of `items`
+/// (name as in [`label_read`], the label's bytes): the label count, the
+/// abbreviation count (0), then per label its name length in UTF-16 units,
+/// the UTF-16LE name, the data length in bytes and the data
+/// (tyaro/gx3-simulator#27, R08; the WASM test helper `label_write` of
+/// `banto-driver-wasm/tests/slmp_g3_labels.rs`). The caller
+/// (`label_write.rs`) keeps the request within its limits and has checked
+/// every label's type with 041C first (design §10.2).
+pub(crate) fn label_write(route: &Route, items: &[(&str, &[u8])]) -> Result<Vec<u8>, RequestError> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&COMMAND_LABEL_WRITE.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x00]);
+    body.extend_from_slice(
+        &u16::try_from(items.len())
+            .map_err(|_| RequestError(format!("ラベルが {} 個（最大 65535）", items.len())))?
+            .to_le_bytes(),
+    );
+    body.extend_from_slice(&[0x00, 0x00]);
+    for (name, data) in items {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let len = u16::try_from(units.len())
+            .map_err(|_| RequestError(format!("ラベル名が長すぎます（{} 文字）", units.len())))?;
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        let data_len = u16::try_from(data.len()).map_err(|_| {
+            RequestError(format!(
+                "ラベルのデータが長すぎます（{} バイト）",
+                data.len()
+            ))
+        })?;
+        body.extend_from_slice(&data_len.to_le_bytes());
+        body.extend_from_slice(data);
+    }
+    if body.len() + 2 > usize::from(u16::MAX) {
+        return Err(RequestError(format!(
+            "ラベルの要求が大きすぎます（{} バイト）",
+            body.len()
+        )));
+    }
+    Ok(envelope(route, &body))
+}
+
+/// The (name, data) items of a label write this module built, read back;
+/// `None` for anything that is not exactly that shape.
+#[cfg(test)]
+pub(crate) fn parse_label_write(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    if bytes.get(..2)? != REQUEST_SUBHEADER {
+        return None;
+    }
+    let declared = usize::from(u16::from_le_bytes([
+        *bytes.get(LENGTH_AT)?,
+        *bytes.get(12)?,
+    ]));
+    if bytes.len() != FIXED_LEN + declared {
+        return None;
+    }
+    let le = |at: usize| Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+    if le(15)? != COMMAND_LABEL_WRITE || le(17)? != 0 || le(21)? != 0 {
+        return None;
+    }
+    let count = usize::from(le(19)?);
+    let mut at = 23;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let units = usize::from(le(at)?);
+        at += 2;
+        let raw = bytes.get(at..at + units * 2)?;
+        let (pairs, _) = raw.as_chunks::<2>();
+        let utf16: Vec<u16> = pairs.iter().map(|&p| u16::from_le_bytes(p)).collect();
+        at += units * 2;
+        let len = usize::from(le(at)?);
+        at += 2;
+        let data = bytes.get(at..at + len)?.to_vec();
+        at += len;
+        items.push((String::from_utf16(&utf16).ok()?, data));
+    }
+    (at == bytes.len()).then_some(items)
+}
+
 /// The names (without `@`) of a label read this module built, read back;
 /// `None` for anything that is not exactly that shape (so `decode_read` can
 /// tell its own label steps from a device step and from foreign bytes).
@@ -705,6 +787,56 @@ pub(crate) fn end_code_name(code: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1501 段 ③-a: the bytes of the WASM test helper `label_write`
+    /// (`banto-driver-wasm/tests/slmp_g3_labels.rs`, with its `wire_name`
+    /// and `frame_4e`) under the default route (serial id 1), and the R08
+    /// layout of tyaro/gx3-simulator#27.
+    #[test]
+    fn a_label_write_is_the_wasm_helpers_bytes() {
+        let items: [(&str, &[u8]); 3] = [
+            ("Arr[2].x", &[0x07, 0x00]),
+            ("タ", &[0x01, 0x00]),
+            ("Msg", b"ab\0\0"),
+        ];
+        let mut data = vec![0x1b, 0x14, 0x00, 0x00];
+        data.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        data.extend_from_slice(&[0, 0]);
+        for (name, value) in &items {
+            let units = name.encode_utf16().collect::<Vec<_>>();
+            data.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            data.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            data.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            data.extend_from_slice(value);
+        }
+        let mut wasm = vec![0x54, 0x00, 0x01, 0x00, 0x00, 0x00];
+        wasm.extend_from_slice(&[0x00, 0xFF, 0xFF, 0x03, 0x00]);
+        wasm.extend_from_slice(&((data.len() + 2) as u16).to_le_bytes());
+        wasm.extend_from_slice(&0x0010u16.to_le_bytes());
+        wasm.extend_from_slice(&data);
+        let ours = label_write(&Route::default(), &items).unwrap();
+        assert_eq!(ours, wasm);
+        // `タ` (U+30BF): length 1, `bf 30`, data length 2, `01 00`.
+        let one = label_write(&Route::default(), &items[1..2]).unwrap();
+        assert_eq!(
+            &one[15..],
+            &[
+                0x1B, 0x14, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0xBF, 0x30, 0x02, 0x00,
+                0x01, 0x00
+            ]
+        );
+        let back = parse_label_write(&ours).unwrap();
+        assert_eq!(
+            back,
+            items
+                .iter()
+                .map(|(n, d)| (n.to_string(), d.to_vec()))
+                .collect::<Vec<_>>()
+        );
+        // Not a 041C, and a 041C is not a 141B.
+        assert!(parse_label_request(&ours).is_none());
+        assert!(parse_label_write(&label_read(&Route::default(), &["A"]).unwrap()).is_none());
+    }
 
     fn span(device: SlmpDevice, start: u32, count: u16) -> Span {
         Span {

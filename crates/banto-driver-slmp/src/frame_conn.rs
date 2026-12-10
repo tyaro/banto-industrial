@@ -28,6 +28,10 @@
 //! - #1501 段 ②-b: the label tags (`@name`) are left out of that device plan
 //!   and planned by `label_read.rs` into 041C steps after the device steps;
 //!   `decode_read` tells a 041C step by `frame::parse_label_request`.
+//! - #1501 段 ③-a: the label items of a write are left out of the device
+//!   plan too and become one `Job::Labels` (`label_write.rs`) after every
+//!   device job: its 041C type checks, then, only when all passed, its
+//!   141B writes (design §10.2).
 //!
 //! - `write_next` (R2b-3d-2, design §6.2) is the former write path,
 //!   `banto_plc_write::execute_slmp_writes` (removed), as a state machine. Each item
@@ -63,6 +67,7 @@ use banto_plc_write::{plan_slmp_write_batch, BatchWriteRequest, PlcWriteError, W
 use crate::clock::{self, ClockSetup};
 use crate::frame::{self, Answer, Route, Series, Span};
 use crate::label_read;
+use crate::label_write::{self, LabelJob, LabelStage};
 use crate::request::{read_request, write_request, Prep};
 use crate::{classify_write, SlmpDriver};
 
@@ -117,7 +122,8 @@ pub(crate) struct SlmpConnection {
 struct WriteRun {
     /// One slot per item; every slot is filled by the end.
     results: Vec<Option<Result<(), ItemError>>>,
-    /// Every ordinary write, then every RMW (`execute_slmp_writes`'s order).
+    /// Every ordinary write, then every RMW (`execute_slmp_writes`'s order),
+    /// then the labels (#1501 段 ③-a).
     jobs: Vec<Job>,
     /// The next job to start.
     next: usize,
@@ -142,14 +148,9 @@ enum Job {
         bits: Vec<(u32, u8, bool)>,
         covers: Vec<u32>,
     },
-}
-
-impl Job {
-    fn covers(&self) -> &[u32] {
-        match self {
-            Job::Write { covers, .. } | Job::Rmw { covers, .. } => covers,
-        }
-    }
+    /// #1501 段 ③-a: every label item, checked with 041C, then written with
+    /// 141B (`label_write.rs`). Its steps' covers are their own.
+    Labels(LabelJob),
 }
 
 /// Which step of a job is in flight.
@@ -163,6 +164,8 @@ enum Stage {
     WriteBack(u16),
     /// RMW 3: the confirming read.
     Confirm,
+    /// A step of the label job.
+    Labels(LabelStage),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -478,10 +481,18 @@ impl FrameConnection for SlmpConnection {
                 run
             }
         };
-        if let Some(job) = run.jobs.get(run.next) {
+        while let Some(job) = run.jobs.get(run.next) {
             let stage = match job {
                 Job::Write { .. } => Stage::Write,
                 Job::Rmw { .. } => Stage::Read,
+                Job::Labels(labels) => match labels.first_stage() {
+                    Some(stage) => Stage::Labels(stage),
+                    // No label to send (never built so): nothing to do.
+                    None => {
+                        run.next += 1;
+                        continue;
+                    }
+                },
             };
             let at = run.next;
             run.next += 1;
@@ -505,8 +516,14 @@ impl SlmpConnection {
         let mut results: Vec<Option<Result<(), ItemError>>> = vec![None; items.len()];
         let mut requests: Vec<BatchWriteRequest> = Vec::new();
         let mut origin: Vec<u32> = Vec::new();
+        // #1501 段 ③-a: the label items, apart from the device plan.
+        let mut labels: Vec<usize> = Vec::new();
         for (i, item) in items.iter().enumerate() {
             let index = u32::try_from(i).map_err(|_| broken_write("items が多すぎる"))?;
+            if crate::label::is_label(&item.spec.address.canonical) {
+                labels.push(i);
+                continue;
+            }
             match write_request(item)? {
                 Prep::Item(e) => results[i] = Some(Err(e)),
                 Prep::Request(request) => {
@@ -568,6 +585,17 @@ impl SlmpConnection {
                 bits,
             });
         }
+        // The labels after every device job (design §10.2 5).
+        if !labels.is_empty() {
+            match label_write::prepare(self.series, items, &labels)? {
+                label_write::Prepared::Decided(decided) => {
+                    for (item, error) in decided {
+                        results[item as usize] = Some(Err(error));
+                    }
+                }
+                label_write::Prepared::Job(job) => jobs.push(Job::Labels(job)),
+            }
+        }
         Ok(WriteRun {
             results,
             jobs,
@@ -587,6 +615,16 @@ impl SlmpConnection {
             .jobs
             .get(at)
             .ok_or_else(|| broken_write("送る書き込みが無い"))?;
+        if let (Job::Labels(labels), Stage::Labels(label_stage)) = (job, stage) {
+            let planned = labels.step(&self.route, label_stage)?;
+            run.in_flight = Some(InFlight { job: at, stage });
+            self.write = Some(run);
+            return Ok(WriteProgress::Send(planned));
+        }
+        let covers = match job {
+            Job::Write { covers, .. } | Job::Rmw { covers, .. } => covers.clone(),
+            Job::Labels(_) => return Err(broken_write(format_args!("{stage:?} の手順を組めない"))),
+        };
         let ack =
             |send: Vec<u8>| Step::new(send, frame::response_rule(), frame::max_response_len(0));
         let step = match (job, stage) {
@@ -612,7 +650,7 @@ impl SlmpConnection {
             }
             _ => return Err(broken_write(format_args!("{stage:?} の手順を組めない"))),
         };
-        let planned = Planned::new(step, job.covers().to_vec());
+        let planned = Planned::new(step, covers);
         run.in_flight = Some(InFlight { job: at, stage });
         self.write = Some(run);
         Ok(WriteProgress::Send(planned))
@@ -626,20 +664,36 @@ impl SlmpConnection {
         sent: InFlight,
         response: &[u8],
     ) -> Result<Option<Stage>, FatalError> {
+        if let Stage::Labels(stage) = sent.stage {
+            let WriteRun { jobs, results, .. } = run;
+            let Some(Job::Labels(labels)) = jobs.get_mut(sent.job) else {
+                return Err(broken_write("送ったラベルの step の書き込みが無い"));
+            };
+            return Ok(labels
+                .answer(&self.route, stage, response, results)?
+                .map(Stage::Labels));
+        }
         let job = run
             .jobs
             .get(sent.job)
             .ok_or_else(|| broken_write("送った step の書き込みが無い"))?;
+        let covers: &[u32] = match job {
+            Job::Write { covers, .. } | Job::Rmw { covers, .. } => covers,
+            Job::Labels(_) => return Err(broken_write("ラベルの書き込みにデバイスの応答")),
+        };
         let answer = match sent.stage {
             Stage::Write | Stage::WriteBack(_) => frame::write_ack(&self.route, response)?,
             Stage::Read | Stage::Confirm => frame::check_response(&self.route, response)?,
+            Stage::Labels(_) => {
+                return Err(broken_write("ラベルの手順をデバイスの応答として読めない"))
+            }
         };
         let data = match answer {
             // The device refused this step: the items of this job alone,
             // and nothing more of it is sent (C15).
             Answer::Refused(code) => {
                 let refused = Err(refusal(code)?);
-                for &item in job.covers() {
+                for &item in covers {
                     run.results[item as usize] = Some(refused.clone());
                 }
                 return Ok(None);
@@ -1383,5 +1437,371 @@ mod tests {
             c.is_complete(&step, &full),
             Ok(FrameCheck::Complete { len: 17 })
         );
+    }
+
+    // ---- label writes (#1501 段 ③-a, design §10) ----
+
+    /// A normal 041C answer of `(type ID, data)` per label.
+    fn labels_answer(items: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut data = (items.len() as u16).to_le_bytes().to_vec();
+        for (type_id, value) in items {
+            data.extend_from_slice(&[*type_id, 0]);
+            data.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            data.extend_from_slice(value);
+        }
+        ok(&data)
+    }
+
+    fn check_names(p: &Planned) -> Vec<String> {
+        frame::parse_label_request(&p.step.send).expect("a 041C step")
+    }
+
+    fn written(p: &Planned) -> Vec<(String, Vec<u8>)> {
+        frame::parse_label_write(&p.step.send).expect("a 141B step")
+    }
+
+    fn label_refusal(code: u16) -> ItemError {
+        ItemError::Device(DeviceError::new(
+            u32::from(code),
+            label_read::label_end_code_name(code),
+        ))
+    }
+
+    fn rejected(text: &str) -> ItemError {
+        ItemError::Rejected(text.to_owned())
+    }
+
+    fn str_kind(words: u16) -> TagKind {
+        TagKind::string(words, StringEncoding::Utf8)
+    }
+
+    fn several_labels() -> Vec<WriteItem> {
+        vec![
+            item("@A", n(DataType::U16), Value::F64(7.0)),
+            item("@B", n(DataType::F32), Value::F64(1.5)),
+            bit("@C", true),
+            item("@S", str_kind(3), Value::Str("ab".into())),
+            item("@L", n(DataType::F64), Value::F64(2.5)),
+            item("@D", n(DataType::I32), Value::F64(-2.0)),
+        ]
+    }
+
+    fn several_answers() -> Vec<u8> {
+        labels_answer(&[
+            (2, &[0, 0]),
+            (6, &[0; 4]),
+            (1, &[0, 0]),
+            (9, &[0; 6]),
+            (7, &[0; 8]),
+            (5, &[0; 4]),
+        ])
+    }
+
+    /// Check (041C) → write (141B), the bytes of each kind little-endian
+    /// whatever the `word_order`, then done; no read-back.
+    #[test]
+    fn a_label_write_checks_every_type_then_writes_one_141b() {
+        for order in ["low_high", "high_low"] {
+            let mut c = conn("R", order);
+            let items = several_labels();
+            let check = sent(c.write_next(&items, None).unwrap());
+            assert_eq!(check_names(&check), ["A", "B", "C", "S", "L", "D"]);
+            assert_eq!(check.covers, vec![0, 1, 2, 3, 4, 5]);
+            // The read path's budget: a longer type must arrive whole.
+            assert!(
+                check.step.max_len >= frame::max_response_len(2 + 6 * (4 + 512)),
+                "{}",
+                check.step.max_len
+            );
+            let write = sent(c.write_next(&items, Some(&several_answers())).unwrap());
+            assert_eq!(write.covers, vec![0, 1, 2, 3, 4, 5]);
+            assert_eq!(write.step.max_len, frame::max_response_len(0));
+            assert_eq!(
+                written(&write),
+                vec![
+                    ("A".to_owned(), vec![7, 0]),
+                    ("B".to_owned(), 1.5f32.to_le_bytes().to_vec()),
+                    ("C".to_owned(), vec![1, 0]),
+                    ("S".to_owned(), b"ab\0\0\0\0".to_vec()),
+                    ("L".to_owned(), 2.5f64.to_le_bytes().to_vec()),
+                    ("D".to_owned(), (-2i32).to_le_bytes().to_vec()),
+                ],
+                "{order}"
+            );
+            assert_eq!(
+                done(c.write_next(&items, Some(&ok(&[]))).unwrap()),
+                vec![Ok(()); 6]
+            );
+        }
+    }
+
+    #[test]
+    fn a_false_bit_is_two_zero_bytes() {
+        let mut c = conn("R", "low_high");
+        let items = [bit("@Flag", false)];
+        sent(c.write_next(&items, None).unwrap());
+        let write = sent(
+            c.write_next(&items, Some(&labels_answer(&[(1, &[1, 0])])))
+                .unwrap(),
+        );
+        assert_eq!(written(&write), vec![("Flag".to_owned(), vec![0, 0])]);
+    }
+
+    /// A refused check (no such label, …) writes nothing: every label item
+    /// has that end code.
+    #[test]
+    fn a_refused_check_writes_nothing() {
+        let mut c = conn("R", "low_high");
+        let items = several_labels();
+        sent(c.write_next(&items, None).unwrap());
+        let r = done(c.write_next(&items, Some(&refused(0x40C0))).unwrap());
+        assert_eq!(r, vec![Err(label_refusal(0x40C0)); 6]);
+        assert!(label_read::label_end_code_name(0x40C6).contains("電源を入れ直して"));
+    }
+
+    /// One type that does not match writes nothing; the texts tell the
+    /// mismatched label from the others.
+    #[test]
+    fn one_type_mismatch_writes_nothing() {
+        let mut c = conn("R", "low_high");
+        let items = several_labels();
+        sent(c.write_next(&items, None).unwrap());
+        // B is a DINT on the PLC (the same 4 bytes as REAL: R08 would write
+        // it silently, tyaro/gx3-simulator#27); S is STRING(9) (10 bytes).
+        let answer = labels_answer(&[
+            (2, &[0, 0]),
+            (5, &[0; 4]),
+            (1, &[0, 0]),
+            (9, &[0; 10]),
+            (7, &[0; 8]),
+            (5, &[0; 4]),
+        ]);
+        let r = done(c.write_next(&items, Some(&answer)).unwrap());
+        let other = Err(rejected(label_write::NOT_WRITTEN_OTHER_MISMATCH));
+        assert_eq!(r[0], other);
+        assert!(
+            matches!(&r[1], Err(ItemError::Rejected(m)) if m.contains("型 ID は 5（DINT）")),
+            "{r:?}"
+        );
+        assert_eq!(r[2], other);
+        assert!(
+            matches!(&r[3], Err(ItemError::Rejected(m)) if m.contains("10 バイト")),
+            "{r:?}"
+        );
+        assert_eq!(r[4..], [other.clone(), other]);
+    }
+
+    /// A value that cannot be assembled sends nothing at all for labels (no
+    /// 041C either); the device item of the same write is still written.
+    #[test]
+    fn an_assembly_error_sends_no_label_step() {
+        let mut c = conn("R", "low_high");
+        let items = [
+            item("@A", n(DataType::U16), Value::F64(70000.0)),
+            item("@B", n(DataType::U16), Value::F64(1.0)),
+            item("D100", n(DataType::U16), Value::F64(1.0)),
+            item("@S", str_kind(3), Value::Str("abcdef".into())),
+            item("@C", n(DataType::I16), Value::Str("x".into())),
+        ];
+        let p = sent(c.write_next(&items, None).unwrap());
+        assert_eq!(what(&p).0, WRITE);
+        let r = done(c.write_next(&items, Some(&ok(&[]))).unwrap());
+        assert!(matches!(&r[0], Err(ItemError::Unsupported(_))), "{r:?}");
+        assert_eq!(
+            r[1],
+            Err(rejected(label_write::NOT_WRITTEN_OTHER_UNWRITABLE))
+        );
+        assert_eq!(r[2], Ok(()));
+        assert!(
+            matches!(&r[3], Err(ItemError::Unsupported(m)) if m.contains("終端の NUL")),
+            "{r:?}"
+        );
+        assert!(matches!(&r[4], Err(ItemError::Unsupported(_))), "{r:?}");
+        // Labels alone: nothing is sent.
+        let only = [items[0].clone(), items[1].clone()];
+        let r = done(c.write_next(&only, None).unwrap());
+        assert_eq!(r.len(), 2);
+    }
+
+    /// A string fills the tag's words with its NUL; one byte more does not
+    /// fit.
+    #[test]
+    fn a_string_needs_room_for_its_nul() {
+        let mut c = conn("R", "low_high");
+        let items = [item("@S", str_kind(3), Value::Str("abcde".into()))];
+        sent(c.write_next(&items, None).unwrap());
+        let write = sent(
+            c.write_next(&items, Some(&labels_answer(&[(9, &[0; 6])])))
+                .unwrap(),
+        );
+        assert_eq!(written(&write), vec![("S".to_owned(), b"abcde\0".to_vec())]);
+        for value in ["abcdef", "a\0b"] {
+            let items = [item("@S", str_kind(3), Value::Str(value.into()))];
+            let r = done(c.write_next(&items, None).unwrap());
+            assert!(matches!(&r[0], Err(ItemError::Unsupported(_))), "{r:?}");
+        }
+    }
+
+    fn many_labels(count: usize) -> Vec<WriteItem> {
+        (0..count)
+            .map(|i| item(&format!("@L{i}"), n(DataType::U16), Value::F64(i as f64)))
+            .collect()
+    }
+
+    fn u16_answers(count: usize) -> Vec<u8> {
+        labels_answer(&vec![(2u8, &[0u8, 0][..]); count])
+    }
+
+    /// Split checks: the first chunk is fine, a type mismatch in the
+    /// second: no 141B at all. A refused second check: nothing either.
+    #[test]
+    fn a_mismatch_in_a_later_check_sends_no_141b() {
+        let mut c = conn("R", "low_high");
+        let items = many_labels(65);
+        let first = sent(c.write_next(&items, None).unwrap());
+        assert_eq!(check_names(&first).len(), 64);
+        let second = sent(c.write_next(&items, Some(&u16_answers(64))).unwrap());
+        assert_eq!(check_names(&second), ["L64"]);
+        let r = done(
+            c.write_next(&items, Some(&labels_answer(&[(4, &[0, 0])])))
+                .unwrap(),
+        );
+        assert!(
+            r[..64]
+                .iter()
+                .all(|x| *x == Err(rejected(label_write::NOT_WRITTEN_OTHER_MISMATCH))),
+            "{r:?}"
+        );
+        assert!(matches!(&r[64], Err(ItemError::Rejected(m)) if m.contains("INT")));
+        sent(c.write_next(&items, None).unwrap());
+        sent(c.write_next(&items, Some(&u16_answers(64))).unwrap());
+        let r = done(c.write_next(&items, Some(&refused(0x40C1))).unwrap());
+        assert_eq!(r, vec![Err(label_refusal(0x40C1)); 65]);
+    }
+
+    /// After every check passed, the 2nd of three 141Bs is refused: the 1st
+    /// one's items succeeded, the 2nd's have its code, the 3rd is not sent.
+    #[test]
+    fn a_refused_141b_after_the_checks_splits_the_results() {
+        let mut c = conn("R", "low_high");
+        let items = many_labels(129);
+        let mut p = sent(c.write_next(&items, None).unwrap());
+        for count in [64, 64, 1] {
+            assert_eq!(check_names(&p).len(), count);
+            p = sent(c.write_next(&items, Some(&u16_answers(count))).unwrap());
+        }
+        assert_eq!(written(&p).len(), 64);
+        assert_eq!(p.covers, (0..64).collect::<Vec<u32>>());
+        let p = sent(c.write_next(&items, Some(&ok(&[]))).unwrap());
+        assert_eq!(written(&p).len(), 64);
+        assert_eq!(p.covers, (64..128).collect::<Vec<u32>>());
+        let r = done(c.write_next(&items, Some(&refused(0x40CB))).unwrap());
+        assert!(r[..64].iter().all(Result::is_ok), "{r:?}");
+        assert!(
+            r[64..128].iter().all(|x| *x == Err(label_refusal(0x40CB))),
+            "{r:?}"
+        );
+        assert_eq!(r[128], Err(rejected(label_write::NOT_SENT_AFTER_REFUSAL)));
+        assert!(label_read::label_end_code_name(0x40CB).contains("型とデータの長さ"));
+    }
+
+    /// An assembly error in a later chunk of a split write: nothing sent.
+    #[test]
+    fn an_assembly_error_in_a_later_chunk_sends_nothing() {
+        let mut c = conn("R", "low_high");
+        let mut items = many_labels(129);
+        items[128] = item("@L128", n(DataType::U16), Value::F64(-1.0));
+        let r = done(c.write_next(&items, None).unwrap());
+        assert!(matches!(&r[128], Err(ItemError::Unsupported(_))), "{r:?}");
+        assert!(r[..128]
+            .iter()
+            .all(|x| *x == Err(rejected(label_write::NOT_WRITTEN_OTHER_UNWRITABLE))));
+    }
+
+    /// Devices first, labels after, each with its own results; a refused
+    /// device write does not stop the labels (nor is it undone by them).
+    #[test]
+    fn a_mixed_write_sends_the_devices_first() {
+        let mut c = conn("R", "low_high");
+        let items = [
+            item("@A", n(DataType::U16), Value::F64(5.0)),
+            item("D100", n(DataType::U16), Value::F64(1.0)),
+        ];
+        let p = sent(c.write_next(&items, None).unwrap());
+        assert_eq!(what(&p).0, WRITE);
+        assert_eq!(p.covers, vec![1]);
+        let check = sent(c.write_next(&items, Some(&ok(&[]))).unwrap());
+        assert_eq!(check_names(&check), ["A"]);
+        assert_eq!(check.covers, vec![0]);
+        let write = sent(
+            c.write_next(&items, Some(&labels_answer(&[(2, &[0, 0])])))
+                .unwrap(),
+        );
+        assert_eq!(written(&write), vec![("A".to_owned(), vec![5, 0])]);
+        assert_eq!(
+            done(c.write_next(&items, Some(&ok(&[]))).unwrap()),
+            vec![Ok(()), Ok(())]
+        );
+        sent(c.write_next(&items, None).unwrap());
+        let check = sent(c.write_next(&items, Some(&refused(0xC051))).unwrap());
+        assert_eq!(check_names(&check), ["A"]);
+    }
+
+    /// A series Q connection writes no label: the read path's text.
+    #[test]
+    fn a_q_connection_writes_no_label() {
+        let mut c = conn("Q", "low_high");
+        let items = [
+            item("@A", n(DataType::U16), Value::F64(5.0)),
+            item("D100", n(DataType::U16), Value::F64(1.0)),
+        ];
+        let p = sent(c.write_next(&items, None).unwrap());
+        assert_eq!(what(&p).0, WRITE);
+        let r = done(c.write_next(&items, Some(&ok(&[]))).unwrap());
+        assert!(
+            matches!(&r[0], Err(ItemError::Unsupported(m)) if m.contains("iQ-R")),
+            "{r:?}"
+        );
+        assert_eq!(r[1], Ok(()));
+    }
+
+    /// Items on the same label (case-only difference): the same value is
+    /// sent once and shared; different values (or kinds) write no label.
+    #[test]
+    fn the_same_label_is_sent_once_or_refused_on_different_values() {
+        let mut c = conn("R", "low_high");
+        let items = [
+            item("@Tank.Level", n(DataType::U16), Value::F64(3.0)),
+            item("@TANK.LEVEL", n(DataType::U16), Value::F64(3.0)),
+            item("@Other", n(DataType::U16), Value::F64(1.0)),
+        ];
+        let check = sent(c.write_next(&items, None).unwrap());
+        assert_eq!(check_names(&check), ["Tank.Level", "Other"]);
+        assert_eq!(check.covers, vec![0, 1, 2]);
+        let write = sent(c.write_next(&items, Some(&u16_answers(2))).unwrap());
+        assert_eq!(
+            written(&write),
+            vec![
+                ("Tank.Level".to_owned(), vec![3, 0]),
+                ("Other".to_owned(), vec![1, 0])
+            ]
+        );
+        assert_eq!(
+            done(c.write_next(&items, Some(&ok(&[]))).unwrap()),
+            vec![Ok(()); 3]
+        );
+        for second in [
+            item("@tank.level", n(DataType::U16), Value::F64(4.0)),
+            item("@tank.level", n(DataType::I16), Value::F64(3.0)),
+        ] {
+            let items = [items[0].clone(), second, items[2].clone()];
+            let r = done(c.write_next(&items, None).unwrap());
+            let conflict = Err(rejected(label_write::CONFLICTING_VALUES));
+            assert_eq!(r[..2], [conflict.clone(), conflict]);
+            assert_eq!(
+                r[2],
+                Err(rejected(label_write::NOT_WRITTEN_OTHER_UNWRITABLE))
+            );
+        }
     }
 }
