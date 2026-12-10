@@ -8,7 +8,7 @@
 //! 接続先によらない部分: 時刻の元（この PC の現地時刻）、実行の契機（時刻表と
 //! 手動）、許可（editor と接続ごとの `enabled`）、監査、直近の結果。
 //! H1 で broker まで通した [`BrokerHandle::set_clock`] を呼ぶだけで、手順の
-//! 上限（engine の `MAX_CLOCK_STEPS = 8`）と時間切れ（broker の
+//! 上限（engine の `MAX_CLOCK_STEPS`・`MAX_CLOCK_WAIT`）と時間切れ（broker の
 //! `clock_job_limit`）は下の層のものを使う。
 //!
 //! ## 二重のゲート
