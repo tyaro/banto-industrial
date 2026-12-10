@@ -345,7 +345,7 @@ pub fn diagnostic_job_limit(response: Duration) -> Duration {
     steps_limit(16, response)
 }
 
-/// The outer bound on one clock set (WIT `clock-v1`): `64 × 2T + 6 s + 1 s`,
+/// The outer bound on one clock set (WIT `clock-v1`): `64 × 2T + 12 s + 1 s`,
 /// the frame engine's own step cap ([`banto_driver_engine::MAX_CLOCK_STEPS`])
 /// plus its total `SendAfter` wait cap ([`banto_driver_engine::MAX_CLOCK_WAIT`],
 /// not part of the response timeout).

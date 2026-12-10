@@ -43,7 +43,8 @@ pub const MAX_HANDSHAKE_STEPS: usize = 32;
 pub const MAX_CLOCK_STEPS: usize = 64;
 /// 時計合わせの `SendAfter` の待ちの合計の上限。超える待ちは C16 として致命にする。
 /// 待ちは応答の期限に数えないので、broker の外側の上限にはそのまま足す。
-pub const MAX_CLOCK_WAIT: Duration = Duration::from_secs(6);
+/// 12 秒は、回路の方式の完了の ON 待ち・OFF 待ちにそれぞれ最大 5 秒を許すため。
+pub const MAX_CLOCK_WAIT: Duration = Duration::from_secs(12);
 /// 時計合わせの `SendAfter` 1 回の待ちの上限。超える待ちは C16 として致命にする。
 pub const MAX_CLOCK_SINGLE_WAIT: Duration = Duration::from_secs(1);
 /// 時計の読取り（WIT `clock-read-v1`、H3）1 回の step の上限。超える `Send` は時計合わせと同じく
