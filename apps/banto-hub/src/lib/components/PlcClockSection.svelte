@@ -11,6 +11,11 @@
 	 * - 手動: `POST .../clock-sync`。PLC の時計を書き換える。REST は Hub の `enabled`
 	 *   （定期の設定）を問わないので、ここでも定期の有効・無効や設定の未保存と無関係に押せる。
 	 *   確認ダイアログで危険（SNTP・GOT との上書き、イベント履歴 24000）を示す。
+	 * - 保留（接続の向け先が変わった後、時計の番地を確かめるまで何も送らない。#1507）: 理由と
+	 *   時刻を出し、「今すぐ合わせる」を止める。ふつうの設定の保存は保留を解かない（`holdVersion`
+	 *   を送らない）。解くのは「時計の番地を確かめて再開する」だけで、確認の後に GET で読んだ
+	 *   `hold.version` を添えて保存済みの設定（`baseline`）をそのまま PUT する（409 は
+	 *   接続先がまた変わったので読み直す）。
 	 * - 直近の結果（`last`）は Hub のメモリだけ（再起動で消える）。
 	 * - 古い応答は捨てる: 要求ごとの番号と、`connectionId` が変わるたび（・破棄のとき）に進める
 	 *   世代で、応答が来た時点で今の接続・今の要求のものでなければ状態へ書かない
@@ -29,9 +34,11 @@
 	} from '#lib/banto/tagRegistryAdmin.js';
 	import {
 		clockReadResultLabel,
+		clockTargetLines,
 		clockSyncResultLabel,
 		deviceCodeSuffix,
 		formatOffset,
+		holdSummary,
 		isClockSyncFormDirty,
 		plcTimeText,
 		readingDiffText,
@@ -50,6 +57,8 @@
 	let {
 		connectionId,
 		connectionName,
+		targetProtocol,
+		targetSettings,
 		settingsMatch,
 		savedKey,
 		hostBusy,
@@ -62,6 +71,9 @@
 		connectionId: number;
 		/** 確認ダイアログに出す、保存済みの接続名（フォームの未保存の名前ではない）。 */
 		connectionName: string;
+		/** 保存済みの接続のプロトコル・設定（保留を解く確認に、向け先と時計の設定を出す）。 */
+		targetProtocol: string;
+		targetSettings: Record<string, unknown>;
 		/**
 		 * フォームの接続先が保存済みと同じか。違う間は読取りと手動の時計合わせを止める（REST は
 		 * 適用済みの＝変更前の接続先へ送るので、画面の変更後の PLC と取り違えないため）。
@@ -95,18 +107,21 @@
 	let formErrors: ClockSyncFormErrors = $state({});
 	let last: ClockSyncRecord | null = $state(null);
 	/**
-	 * 読んだ保留の印（保存のときにその版を添え、読んだ後に接続先がまた変わっていれば
-	 * Hub が 409 で断る。#1507。画面に出すのは段 ①-d）。
+	 * 読んだ保留の印（再開のときだけその版を添え、読んだ後に接続先がまた変わっていれば
+	 * Hub が 409 で断る。#1507）。
 	 */
 	let hold: ClockSyncHold | null = $state(null);
 	let loading = $state(true);
 	let loadError: string | null = $state(null);
 	let saving = $state(false);
+	let resuming = $state(false);
 	let running = $state(false);
 	let reading = $state(false);
 	let readResult: ClockReadView | null = $state(null);
 	/** 設定の欄と保存は、読込み中・保存中・読込み失敗（基準値なし）の間は触れない。 */
-	const settingsLocked = $derived(loading || saving || baseline === null);
+	const settingsLocked = $derived(loading || saving || resuming || baseline === null);
+	/** フォームの未保存の変更（再開は保存済みの設定で行うので、あれば先に保存か破棄を促す）。 */
+	const formDirty = $derived(baseline !== null && isClockSyncFormDirty(baseline, form));
 	const idPrefix = $derived(`plc-clock-${connectionId}`);
 
 	// 世代: 接続が変わる・部品が破棄されるたびに進める（遅れた応答を捨てる）。
@@ -128,6 +143,7 @@
 		loading = true;
 		loadError = null;
 		saving = false;
+		resuming = false;
 		running = false;
 		reading = false;
 		readResult = null;
@@ -175,7 +191,7 @@
 		dirty = baseline !== null && isClockSyncFormDirty(baseline, form);
 	});
 	$effect(() => {
-		busy = saving || running;
+		busy = saving || running || resuming;
 	});
 	// 部品が消えた後に未保存・処理中の印を親へ残さない。
 	$effect(() => () => {
@@ -216,7 +232,7 @@
 
 	async function saveSettings(): Promise<void> {
 		// 読めていない既定値で上書き保存させない。
-		if (saving || loading || baseline === null || hostBusy) return;
+		if (saving || resuming || loading || baseline === null || hostBusy) return;
 		const parsed = validateClockSyncForm(form);
 		if (!parsed.ok) {
 			formErrors = parsed.errors;
@@ -231,8 +247,7 @@
 		saving = true;
 		try {
 			// #1507 レビュー: ふつうの保存では保留の版を添えない（保留を解かない）。保留中は
-			// サーバーが 409 で断り、その文言をトーストに出す。保留の表示と、時計の番地を
-			// 確かめて解く明示の操作は段 ①-d で足す。
+			// サーバーが 409 で断り、その文言をトーストに出す。解くのは `resumeFromHold` だけ。
 			const view = await putClockSync(id, parsed.settings, null);
 			if (!isCurrent()) return;
 			baseline = view.settings;
@@ -247,8 +262,50 @@
 		}
 	}
 
+	async function resumeFromHold(): Promise<void> {
+		const held = hold;
+		if (!held || baseline === null || saving || resuming || loading || hostBusy) return;
+		if (formDirty || !settingsMatch) return;
+		const target = clockTargetLines(targetProtocol, targetSettings).join('\n');
+		if (
+			!window.confirm(
+				`接続「${connectionName}」の時計の番地を確かめて、PLC の時計合わせを再開します。\n\n${target}\n\nこの向け先の PLC で、上の時計の番地（時刻・要求・完了・エラー）が時計合わせ用に空いていて、別の用途に使われていないことを確かめましたか？ 再開すると定期・手動の時計合わせがこの PLC に時刻を書き込みます。`
+			)
+		) {
+			return;
+		}
+		const id = connectionId;
+		const gen = generation;
+		const request = ++saveRequest;
+		const lastAtStart = lastVersion;
+		const isCurrent = () => gen === generation && id === connectionId && request === saveRequest;
+		resuming = true;
+		try {
+			// 保存する値は保存済みの設定のまま（フォームの未保存の変更は混ぜない）。
+			const view = await putClockSync(id, baseline, held.version);
+			if (!isCurrent()) return;
+			baseline = view.settings;
+			hold = view.hold ?? null;
+			form = settingsToForm(view.settings);
+			if (lastVersion === lastAtStart) last = view.last;
+			toastStore.push('success', '時計合わせを再開しました');
+		} catch (err) {
+			if (!isCurrent()) return;
+			// 409 は ErrorBody の kind が 'other'（HTTP の状態は ProviderError に残らない）。
+			// 通信の失敗でなく、この kind のときは接続先がまた変わった扱いにして読み直す。
+			if (isProviderError(err) && !err.networkFailure && err.body.kind === 'other') {
+				toastStore.push('error', 'その間に接続先がまた変わりました。開き直して確かめてください');
+				void load();
+			} else {
+				toastStore.push('error', errorMessage(err));
+			}
+		} finally {
+			if (isCurrent()) resuming = false;
+		}
+	}
+
 	async function runNow(): Promise<void> {
-		if (running || !settingsMatch || hostBusy) return;
+		if (running || !settingsMatch || hostBusy || hold !== null) return;
 		if (
 			!window.confirm(
 				`接続「${connectionName}」の PLC の時計を Hub の PC の現地時刻に書き換えます。PLC 自身の SNTP・PLC のプログラム・GOT の時刻同期などが同じ時計を合わせていると互いに上書きします。実行のたびに PLC のイベント履歴に「時計設定」（イベントコード 24000）が残ります。実行しますか？`
@@ -285,6 +342,33 @@
 		<p class="hint" data-testid="clock-unsaved">
 			接続の設定を保存してから使ってください（保存済みの接続先に送るため）。
 		</p>
+	{/if}
+
+	{#if hold}
+		<div class="hold" role="alert" data-testid="clock-hold">
+			<strong>時計合わせは保留中です</strong>
+			<div data-testid="clock-hold-reason">{holdSummary(hold, formatSqliteUtc(hold.since))}</div>
+			<p class="hint">
+				接続の向け先が変わったため、新しい PLC
+				の時計の番地を確かめるまで、定期も手動も何も送りません。
+			</p>
+			<button
+				type="button"
+				class="test-btn"
+				data-testid="clock-resume"
+				onclick={resumeFromHold}
+				disabled={resuming || saving || loading || hostBusy || formDirty || !settingsMatch}
+			>
+				{resuming ? '再開中…' : '時計の番地を確かめて再開する'}
+			</button>
+			{#if formDirty}
+				<p class="hint warn" data-testid="clock-resume-dirty">
+					時計合わせの設定に未保存の変更があります。先に保存するか、再読込みで破棄してください（再開は保存済みの設定で行います）。
+				</p>
+			{:else if !settingsMatch}
+				<p class="hint warn">接続の設定を保存してから再開してください。</p>
+			{/if}
+		</div>
 	{/if}
 
 	<div class="block">
@@ -386,7 +470,9 @@
 			24000）が残るので、間隔を短くしすぎないでください。
 		</p>
 		<p class="hint">
-			実際に書くには、ドライバの接続設定で時計合わせ（clock_set）を有効にし、書込みを許可したドライバである必要があります。
+			実際に書くには、ドライバの接続設定で時計合わせを有効にする必要があります。WASM ドライバは
+			clock_set を有効にして書込みを許可したもの、ネイティブ SLMP
+			は時計の方式（回路とのやりとり・特殊リレー）を選んだ接続です。
 		</p>
 	</div>
 
@@ -395,10 +481,13 @@
 			type="button"
 			class="test-btn danger"
 			onclick={runNow}
-			disabled={running || !settingsMatch || hostBusy}
+			disabled={running || !settingsMatch || hostBusy || hold !== null}
 		>
 			{running ? '時計合わせ中…' : '今すぐ PLC の時計を合わせる'}
 		</button>
+		{#if hold}
+			<p class="hint warn">保留中のため合わせられません（{hold.reason}）。</p>
+		{/if}
 	</div>
 
 	<div class="block" data-testid="clock-last">
@@ -526,6 +615,21 @@
 		margin: 0;
 		font-size: 0.7rem;
 		color: var(--banto-text-muted);
+	}
+
+	.hold {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 0.4rem;
+		padding: 0.6rem 0.75rem;
+		border: 1px solid var(--banto-warning);
+		border-radius: var(--banto-radius);
+		font-size: 0.8rem;
+	}
+
+	.hold strong {
+		color: var(--banto-warning);
 	}
 
 	.hint.warn {

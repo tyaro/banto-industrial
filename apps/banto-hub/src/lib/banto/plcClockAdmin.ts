@@ -32,6 +32,8 @@ export type ClockReadResultKind =
 	| 'rejected'
 	| 'device'
 	| 'verificationFailed'
+	| 'timeout'
+	| 'circuitError'
 	| 'unavailable'
 	| 'unknown'
 	| 'notOffered';
@@ -89,6 +91,40 @@ export interface ClockSyncView {
 	hold?: ClockSyncHold | null;
 }
 
+/** 保留の印を時刻つきの 1 行にする（`since` は UTC RFC3339、表示は呼び側が整える）。 */
+export function holdSummary(hold: ClockSyncHold, sinceText: string): string {
+	return `${hold.reason}（${sinceText} から）`;
+}
+
+const TARGET_SETTING_LABELS: ReadonlyArray<readonly [string, string]> = [
+	['host', 'ホスト'],
+	['port', 'ポート'],
+	['transport', '通信路'],
+	['serial_port', 'シリアルポート'],
+	['station', '局番'],
+	['clock_method', '時計の方式'],
+	['clock_set_words', '設定する時刻の先頭デバイス'],
+	['clock_request_bit', '要求ビット'],
+	['clock_done_bit', '完了ビット'],
+	['clock_error_bit', 'エラービット'],
+	['clock_read_words', '読み取る時刻の先頭デバイス'],
+	['clock_timeout_ms', '回路の完了待ち（ms）']
+];
+
+/**
+ * 保留を解く確認に出す、保存済みの接続の向け先と時計の設定（`settings` にあるものだけ。
+ * 秘密のキーは見ない）。1 行ずつ `ラベル: 値`。
+ */
+export function clockTargetLines(protocol: string, settings: Record<string, unknown>): string[] {
+	const lines = [`プロトコル: ${protocol}`];
+	for (const [key, label] of TARGET_SETTING_LABELS) {
+		const value = settings[key];
+		if (value === undefined || value === null || value === '') continue;
+		lines.push(`${label}: ${String(value)}`);
+	}
+	return lines;
+}
+
 /** 時計合わせの結果の短い名前。 */
 export function clockSyncResultLabel(result: ClockSyncResultKind): string {
 	switch (result) {
@@ -102,6 +138,10 @@ export function clockSyncResultLabel(result: ClockSyncResultKind): string {
 			return '機器のエラー';
 		case 'verificationFailed':
 			return '確かめられなかった';
+		case 'timeout':
+			return '時間切れ（時計が変わったかは不明）';
+		case 'circuitError':
+			return 'PLC の回路がエラーを返した';
 		case 'unavailable':
 			return '送っていない（未接続など）';
 		case 'unknown':
@@ -128,6 +168,10 @@ export function clockReadResultLabel(result: ClockReadResultKind): string {
 			return '機器のエラー';
 		case 'verificationFailed':
 			return '値が時計として不正';
+		case 'timeout':
+			return '時間切れ';
+		case 'circuitError':
+			return 'PLC の回路がエラーを返した';
 		case 'unavailable':
 			return '送っていない（未接続など）';
 		case 'unknown':

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	clockReadResultLabel,
+	clockTargetLines,
+	holdSummary,
 	clockSyncResultLabel,
 	deviceCodeSuffix,
 	formatOffset,
@@ -16,6 +18,33 @@ import {
 	type ClockSyncSettings
 } from './plcClockAdmin';
 
+describe('保留の表示と確認の文言', () => {
+	it('holdSummary は理由と時刻を並べる', () => {
+		expect(
+			holdSummary({ reason: '接続先が変わりました', since: 'x', version: 2 }, '2026-12-10 09:00')
+		).toBe('接続先が変わりました（2026-12-10 09:00 から）');
+	});
+
+	it('clockTargetLines は在るものだけを順に出す', () => {
+		expect(
+			clockTargetLines('slmp', {
+				host: '192.168.0.10',
+				port: 5000,
+				clock_method: 'handshake',
+				clock_request_bit: 'M100',
+				clock_error_bit: '',
+				other: 1
+			})
+		).toEqual([
+			'プロトコル: slmp',
+			'ホスト: 192.168.0.10',
+			'ポート: 5000',
+			'時計の方式: handshake',
+			'要求ビット: M100'
+		]);
+	});
+});
+
 describe('結果のラベル', () => {
 	it.each([
 		['ok', '成功'],
@@ -23,6 +52,8 @@ describe('結果のラベル', () => {
 		['rejected', 'ドライバが断った'],
 		['device', '機器のエラー'],
 		['verificationFailed', '確かめられなかった'],
+		['timeout', '時間切れ（時計が変わったかは不明）'],
+		['circuitError', 'PLC の回路がエラーを返した'],
 		['unavailable', '送っていない（未接続など）'],
 		['unknown', '結果不明'],
 		['notOffered', 'このドライバは時計を扱わない'],
@@ -37,6 +68,8 @@ describe('結果のラベル', () => {
 		['rejected', 'ドライバが断った'],
 		['device', '機器のエラー'],
 		['verificationFailed', '値が時計として不正'],
+		['timeout', '時間切れ'],
+		['circuitError', 'PLC の回路がエラーを返した'],
 		['unavailable', '送っていない（未接続など）'],
 		['unknown', '結果不明'],
 		['notOffered', 'このドライバは時計を扱わない']

@@ -1721,6 +1721,8 @@
 			<PlcClockSection
 				connectionId={savedConnection.id}
 				connectionName={savedConnection.name}
+				targetProtocol={savedConnection.protocol}
+				targetSettings={savedConnection.settings}
 				settingsMatch={diagnosticSettingsMatch}
 				savedKey={diagnosticSavedSignature}
 				hostBusy={saving || deleting}
