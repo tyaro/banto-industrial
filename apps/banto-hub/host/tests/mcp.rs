@@ -3864,7 +3864,10 @@ async fn a_target_change_holds_the_clock_sync_until_its_settings_are_saved() {
     .await
     .unwrap();
     let detail: Value = serde_json::from_str(&detail).unwrap();
-    assert_eq!(detail["releasedHold"], held, "{detail:?}");
+    // 監査には保留の印だけを残す（GET の `target` は確認の表示用で、監査には写さない）。
+    let mut held_mark = held.clone();
+    held_mark.as_object_mut().unwrap().remove("target");
+    assert_eq!(detail["releasedHold"], held_mark, "{detail:?}");
 
     // 保留キュー: 収集中に積んだ向け先の変更を、止めてから適用すると立つ。
     app.local_admin.lock_down().await.expect("lock_down");

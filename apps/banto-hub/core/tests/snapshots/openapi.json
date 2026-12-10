@@ -307,6 +307,17 @@
             "description": "立てた時刻（UTC の RFC3339、秒まで）。",
             "type": "string"
           },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClockSyncHoldTarget",
+                "description": "この版の時点の接続の向け先と時計の設定（GET の `view` だけが付ける。保留の行と\n同じ読み取りトランザクションで読むので、同じ応答の `version` と必ず対応する）。\n画面は再開の確認にこれだけを見せる（親が持つ古い接続を使わない）。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "version": {
             "description": "向け先の版（`hub_clock_sync.target_version`。印を立てるたびに 1 進む）。PUT の\n`holdVersion` にこの値を添えたときだけ解ける（モジュール doc「接続先が\n変わったときの保留」）。",
             "format": "int64",
@@ -317,6 +328,23 @@
           "reason",
           "since",
           "version"
+        ],
+        "type": "object"
+      },
+      "ClockSyncHoldTarget": {
+        "description": "保留の版の時点の接続の向け先（[`TARGET_KEYS`]）と時計の設定（`clock_` のキー）。",
+        "properties": {
+          "protocol": {
+            "type": "string"
+          },
+          "settings": {
+            "description": "`host`・`port`・`transport`・`serial_port`・`station` と `clock_*` のうち設定にあるもの。",
+            "type": "object"
+          }
+        },
+        "required": [
+          "protocol",
+          "settings"
         ],
         "type": "object"
       },
@@ -2212,7 +2240,7 @@
             "description": "保存済みの接続に無い"
           },
           "409": {
-            "description": "保留中で、holdVersion が無い・今の版と違う（確かめた後に接続先がまた変わった）。何も保存しない。本文は {kind: \"other\", message}"
+            "description": "保留中で、holdVersion が無い・今の版と違う（確かめた後に接続先がまた変わった）、または holdVersion があるのに保留がすでに無い（別の画面が先に解いた）。何も保存しない。本文は {kind: \"other\", message}"
           },
           "503": {
             "description": "Hub の終了中（保存しない）"

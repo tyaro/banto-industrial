@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	clockReadResultLabel,
+	clockTargetLines,
+	holdSummary,
 	clockSyncResultLabel,
 	deviceCodeSuffix,
 	formatOffset,
@@ -8,13 +10,90 @@ import {
 	mapClockUnavailable,
 	plcTimeText,
 	readingDiffText,
+	resumeConfirmation,
 	scheduleSummary,
 	settingsToForm,
 	validateClockSyncForm,
 	type ClockReading,
 	type ClockSyncForm,
-	type ClockSyncSettings
+	type ClockSyncSettings,
+	type ClockSyncView
 } from './plcClockAdmin';
+
+describe('resumeConfirmation', () => {
+	const view = (version: number, host: string | null): ClockSyncView => ({
+		settings: { enabled: false, schedule: { kind: 'hourly', minute: 5 } },
+		last: null,
+		hold:
+			host === null
+				? null
+				: {
+						reason: 'r',
+						since: 's',
+						version,
+						target: { protocol: 'slmp', settings: { host, port: 5000 } }
+					}
+	});
+	it('確認の中身と送る版は、応答の hold だけから作る（古い引き出しの向け先 A があっても B）', () => {
+		const staleProps = { protocol: 'slmp', settings: { host: '192.168.0.1' } }; // 使わない
+		void staleProps;
+		const got = resumeConfirmation(view(4, '192.168.0.2'));
+		expect(got?.version).toBe(4);
+		expect(got?.targetLines.join('\n')).toContain('192.168.0.2');
+		expect(got?.targetLines.join('\n')).not.toContain('192.168.0.1');
+	});
+	it('保留でない・向け先が無い応答は null', () => {
+		expect(resumeConfirmation(view(4, null))).toBeNull();
+		const noTarget = view(4, 'x');
+		delete noTarget.hold!.target;
+		expect(resumeConfirmation(noTarget)).toBeNull();
+	});
+});
+
+describe('保留の表示と確認の文言', () => {
+	it('holdSummary は理由と時刻を並べる', () => {
+		expect(
+			holdSummary({ reason: '接続先が変わりました', since: 'x', version: 2 }, '2026-12-10 09:00')
+		).toBe('接続先が変わりました（2026-12-10 09:00 から）');
+	});
+
+	it('clockTargetLines は在るものだけを順に出す', () => {
+		expect(
+			clockTargetLines('slmp', {
+				host: '192.168.0.10',
+				port: 5000,
+				clock_method: 'handshake',
+				clock_request_bit: 'M100',
+				clock_error_bit: '',
+				other: 1
+			})
+		).toEqual([
+			'プロトコル: slmp',
+			'ホスト: 192.168.0.10',
+			'ポート: 5000',
+			'時計の方式: handshake',
+			'要求ビット: M100'
+		]);
+	});
+
+	it('clockTargetLines は special_relay では回路の番地を出さず固定の行を出す', () => {
+		expect(
+			clockTargetLines('slmp', {
+				host: '192.168.0.10',
+				clock_method: 'special_relay',
+				clock_set_words: 'D3000',
+				clock_request_bit: 'M100',
+				clock_done_bit: 'M101',
+				clock_timeout_ms: 5000
+			})
+		).toEqual([
+			'プロトコル: slmp',
+			'ホスト: 192.168.0.10',
+			'時計の方式: special_relay',
+			'特殊リレー（iQ-R）: SD210〜SD216、SM210・SM211・SM213'
+		]);
+	});
+});
 
 describe('結果のラベル', () => {
 	it.each([
@@ -23,6 +102,8 @@ describe('結果のラベル', () => {
 		['rejected', 'ドライバが断った'],
 		['device', '機器のエラー'],
 		['verificationFailed', '確かめられなかった'],
+		['timeout', '時間切れ（時計が変わったかは不明）'],
+		['circuitError', 'PLC の回路がエラーを返した'],
 		['unavailable', '送っていない（未接続など）'],
 		['unknown', '結果不明'],
 		['notOffered', 'このドライバは時計を扱わない'],
@@ -37,6 +118,8 @@ describe('結果のラベル', () => {
 		['rejected', 'ドライバが断った'],
 		['device', '機器のエラー'],
 		['verificationFailed', '値が時計として不正'],
+		['timeout', '時間切れ'],
+		['circuitError', 'PLC の回路がエラーを返した'],
 		['unavailable', '送っていない（未接続など）'],
 		['unknown', '結果不明'],
 		['notOffered', 'このドライバは時計を扱わない']

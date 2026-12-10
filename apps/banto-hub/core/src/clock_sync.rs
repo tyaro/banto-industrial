@@ -3,8 +3,11 @@
 //!
 //! ## 役割の分け方（ゲストの PLAN.md「H の設計」「H の Hub との IF」）
 //!
-//! どのデバイスにどう書くか・機種ごとの違い・成否の見分け方はゲスト
-//! （`clock-v1`、SLMP では SD210–SD216 と SM210）が持つ。Hub が持つのは
+//! どのデバイスにどう書くか・機種ごとの違い・成否の見分け方は、時計合わせを出す
+//! ドライバが持つ。出すのは 2 通り: 署名付きの WASM ゲスト（`clock-v1`、SLMP では
+//! SD210–SD216 と SM210）と、ネイティブ SLMP（`clock_method` が `handshake`＝回路との
+//! やりとり、`special_relay`＝特殊リレー、#1501。設計は
+//! `docs/hub/driver/native-slmp-clock-design.md`）。Hub が持つのは
 //! 接続先によらない部分: 時刻の元（この PC の現地時刻）、実行の契機（時刻表と
 //! 手動）、許可（editor と接続ごとの `enabled`）、監査、直近の結果。
 //! H1 で broker まで通した [`BrokerHandle::set_clock`] を呼ぶだけで、手順の
@@ -21,8 +24,11 @@
 //!    で読み込んだゲストだけが時計合わせを出すことは残る）。
 //!
 //! 時計合わせを出すのは、署名付きで書込みを明示的に選んだ運用書込みの loader の
-//! ゲストだけ（H1、`banto-driver-wasm`）。それ以外の接続は `Ok(None)` で、
-//! 結果は `notOffered`（何も送っていない）になる。
+//! ゲスト（H1、`banto-driver-wasm`）と、時計の方式を選んだネイティブ SLMP の接続
+//! （`clock_method` が `none` 以外）だけ。それ以外の接続は `Ok(None)` で、
+//! 結果は `notOffered`（何も送っていない）になる。接続の向け先が変わった後は
+//! 保留（下の「接続先が変わったときの保留」）が立ち、PUT の `holdVersion` で確かめた
+//! 後まで何も送らない。
 //!
 //! ## 保存と即時反映
 //!
@@ -472,6 +478,21 @@ pub struct ClockSyncHold {
     /// `holdVersion` にこの値を添えたときだけ解ける（モジュール doc「接続先が
     /// 変わったときの保留」）。
     pub version: i64,
+    /// この版の時点の接続の向け先と時計の設定（GET の `view` だけが付ける。保留の行と
+    /// 同じ読み取りトランザクションで読むので、同じ応答の `version` と必ず対応する）。
+    /// 画面は再開の確認にこれだけを見せる（親が持つ古い接続を使わない）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<ClockSyncHoldTarget>,
+}
+
+/// 保留の版の時点の接続の向け先（[`TARGET_KEYS`]）と時計の設定（`clock_` のキー）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockSyncHoldTarget {
+    pub protocol: String,
+    /// `host`・`port`・`transport`・`serial_port`・`station` と `clock_*` のうち設定にあるもの。
+    #[schema(value_type = Object)]
+    pub settings: serde_json::Map<String, Value>,
 }
 
 /// 接続 `after` が時計の設定を持つか（`clock_method` が有って `none` でない）。
@@ -525,6 +546,32 @@ pub async fn hold_on_target_change(
     after: &[banto_tags::PlcConnection],
 ) -> Result<(), BantoError> {
     let changes = target_changes(before, after);
+    // 保留中の接続で `clock_*`（方式・番地）だけが変わったときも版を進める。進めないと、
+    // 旧い番地で確認を開いた画面が、同じ版の PUT で保留を解けてしまう（#1509 レビュー）。
+    // 保留していない接続には何もしない（向け先の変更と一緒なら下で版が進む）。
+    let target_ids: HashSet<i64> = changes.iter().map(|(id, _)| *id).collect();
+    let old_by_id: HashMap<i64, &banto_tags::PlcConnection> =
+        before.iter().map(|c| (c.id, c)).collect();
+    for new in after {
+        let Some(old) = old_by_id.get(&new.id) else {
+            continue;
+        };
+        if target_ids.contains(&new.id)
+            || !banto_tags::SLMP_CLOCK_KEYS
+                .iter()
+                .any(|key| old.settings.get(*key) != new.settings.get(*key))
+        {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE hub_clock_sync SET target_version = target_version + 1, \
+             updated_at = datetime('now') WHERE connection_id = ? AND held_reason IS NOT NULL",
+        )
+        .bind(new.id)
+        .execute(&mut *connection)
+        .await
+        .map_err(banto_storage::storage_error)?;
+    }
     if changes.is_empty() {
         return Ok(());
     }
@@ -534,7 +581,7 @@ pub async fn hold_on_target_change(
     };
     for (id, keys) in changes {
         let reason = format!(
-            "接続先（{}）が変わりました。時計の番地を確かめ直し、時計合わせの設定を保存すると解けます",
+            "接続先（{}）が変わりました。時計の番地を確かめ直し、時計合わせの欄の「時計の番地を確かめて再開する」で解けます",
             keys.join("・")
         );
         sqlx::query(
@@ -709,7 +756,9 @@ impl ClockSync {
     /// ときの保留」）、解いた印を返す（無ければ `None`）。印があるときは
     /// `hold_version`（GET で見た [`ClockSyncHold::version`]）が今の版と同じでなければ
     /// 何も保存せずに [`ClockSaveError::HoldVersionMismatch`]（確かめた後に向け先が
-    /// また変わった・確かめずに保存した）。印が無ければ `hold_version` は見ない。
+    /// また変わった・確かめずに保存した）。印が無いのに `hold_version` が付いている
+    /// （保留を解く要求。別の画面が先に解いた）ときも何も保存せずに
+    /// [`ClockSaveError::NotHeld`]。版なしのふつうの保存は印が無ければ通る。
     pub async fn save_settings(
         &self,
         connection_id: i64,
@@ -733,14 +782,18 @@ impl ClockSync {
             .map_err(banto_storage::storage_error)?
             .as_ref()
             .and_then(hold_from_row);
-        if let Some(current) = &released {
-            if hold_version != Some(current.version) {
+        match (&released, hold_version) {
+            (Some(current), given) if given != Some(current.version) => {
                 // 何も書いていないので巻き戻すだけ（`tx` を落とす）。
                 return Err(ClockSaveError::HoldVersionMismatch {
                     current: current.clone(),
-                    given: hold_version,
+                    given,
                 });
             }
+            // 保留を解く要求（版つき）なのに保留が無い: 別の画面が先に解いた。古い確認で
+            // 設定（定期の有効など）を書き戻さない（#1509 レビュー）。
+            (None, Some(given)) => return Err(ClockSaveError::NotHeld { given }),
+            _ => {}
         }
         sqlx::query(
             "INSERT INTO hub_clock_sync (connection_id, enabled, schedule_kind, hour, minute) \
@@ -1027,6 +1080,7 @@ fn hold_from_row(row: &sqlx::sqlite::SqliteRow) -> Option<ClockSyncHold> {
         reason,
         since: since.unwrap_or_default(),
         version: row.get("target_version"),
+        target: None,
     })
 }
 
@@ -1038,6 +1092,11 @@ pub enum ClockSaveError {
     HoldVersionMismatch {
         current: ClockSyncHold,
         given: Option<i64>,
+    },
+    /// 保留を解く要求（`holdVersion` つき）だが保留が無い（別の画面が先に解いた）。
+    /// 何も保存していない（REST は 409）。
+    NotHeld {
+        given: i64,
     },
     Banto(BantoError),
 }
@@ -1057,6 +1116,10 @@ impl std::fmt::Display for ClockSaveError {
                 current.reason,
                 given.map_or_else(|| "なし".to_string(), |v| v.to_string()),
                 current.version
+            ),
+            ClockSaveError::NotHeld { given } => write!(
+                f,
+                "時計合わせの保留はすでに解かれています（別の画面で解いた可能性があります。確かめた版 {given}）。何も保存しませんでした。画面を読み直して設定を確かめてください"
             ),
             ClockSaveError::Banto(err) => write!(f, "{err}"),
         }
@@ -1107,8 +1170,51 @@ impl ClockSync {
         Ok(ClockSyncView {
             settings: self.settings(connection_id).await?,
             last: self.last(connection_id),
-            hold: self.hold(connection_id).await?,
+            hold: self.hold_with_target(connection_id).await?,
         })
+    }
+
+    /// 保留の印に、同じ版の向け先を付けたもの。保留の行と接続の行を 1 つの読み取り
+    /// トランザクションで読む（接続の書き込みは保留の行と同じ取引で版を進めるので、
+    /// 版と向け先が食い違わない）。
+    async fn hold_with_target(
+        &self,
+        connection_id: i64,
+    ) -> Result<Option<ClockSyncHold>, BantoError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(banto_storage::storage_error)?;
+        let row = sqlx::query(HOLD_SELECT)
+            .bind(connection_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(banto_storage::storage_error)?;
+        let Some(mut hold) = row.as_ref().and_then(hold_from_row) else {
+            return Ok(None);
+        };
+        let conn: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT protocol, settings FROM plc_connections WHERE id = ?")
+                .bind(connection_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(banto_storage::storage_error)?;
+        hold.target = conn.map(|(protocol, settings)| {
+            let all = serde_json::from_str::<serde_json::Map<String, Value>>(
+                &settings.unwrap_or_default(),
+            )
+            .unwrap_or_default();
+            let settings = all
+                .into_iter()
+                .filter(|(key, _)| {
+                    TARGET_KEYS.contains(&key.as_str())
+                        || banto_tags::SLMP_CLOCK_KEYS.contains(&key.as_str())
+                })
+                .collect();
+            ClockSyncHoldTarget { protocol, settings }
+        });
+        Ok(Some(hold))
     }
 }
 
@@ -1769,8 +1875,49 @@ mod tests {
                 (None, None, None)
             );
         }
+        // GET の hold には、同じ版の向け先（B）が付く。
+        sqlx::query("INSERT INTO plc_connections (id, name, protocol, settings) VALUES (7, 'c7', 'slmp', ?)")
+            .bind(r#"{"host":"192.168.0.9","port":5000,"password":"x","clock_method":"handshake"}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
         let view = sync.view(7).await.unwrap();
-        assert_eq!(view.hold, Some(hold.clone()));
+        let shown = view.hold.clone().expect("held");
+        assert_eq!(shown.version, hold.version);
+        let target = shown.target.clone().expect("target");
+        assert_eq!(target.protocol, "slmp");
+        assert_eq!(target.settings["host"], json!("192.168.0.9"));
+        assert_eq!(target.settings["clock_method"], json!("handshake"));
+        assert!(!target.settings.contains_key("password"), "{target:?}");
+        // 向け先を B → C に変えて保留の版が進むと、次の GET の target は C で版も進む。
+        // 古い版（B の時点）で PUT しても 409 で、保留は残る。
+        sqlx::query("UPDATE plc_connections SET settings = ? WHERE id = 7")
+            .bind(r#"{"host":"192.168.0.10","port":5000,"clock_method":"handshake"}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut b = plc_conn(7, "slmp", 5000);
+        b.settings.insert("clock_method".into(), json!("handshake"));
+        let mut c = b.clone();
+        c.settings.insert("host".into(), json!("192.168.0.10"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[b], &[c]).await.unwrap();
+        tx.commit().await.unwrap();
+        let now = sync.view(7).await.unwrap().hold.expect("held");
+        assert_eq!(now.version, hold.version + 1);
+        assert_eq!(
+            now.target.expect("target").settings["host"],
+            json!("192.168.0.10")
+        );
+        assert!(matches!(
+            sync.save_settings(7, &ClockSyncSettings::default(), Some(hold.version))
+                .await,
+            Err(ClockSaveError::HoldVersionMismatch { .. })
+        ));
+        assert!(sync.hold(7).await.unwrap().is_some());
+        let hold = sync.hold(7).await.unwrap().expect("held");
+        let view = sync.view(7).await.unwrap();
+        assert_eq!(view.hold.as_ref().map(|h| h.version), Some(hold.version));
         let rows = audit_rows(&pool).await;
         assert_eq!(rows.len(), 2, "{rows:?}");
         for row in &rows {
@@ -1795,8 +1942,21 @@ mod tests {
                 .unwrap(),
             Some(hold.clone())
         );
-        // 解いた後（保留なし）は版を見ない。
-        assert_eq!(sync.save_settings(7, &daily, Some(99)).await.unwrap(), None);
+        // 解いた後（保留なし）に版つきの要求（古い確認）が来ても何も保存しない。
+        // 別の画面が定期を無効にして解いた（ここでは版なしのふつうの保存）後、古い確認の
+        // 要求が定期を有効に書き戻せない。
+        let disabled = ClockSyncSettings {
+            enabled: false,
+            ..daily
+        };
+        assert_eq!(sync.save_settings(7, &disabled, None).await.unwrap(), None);
+        assert!(matches!(
+            sync.save_settings(7, &daily, Some(hold.version)).await,
+            Err(ClockSaveError::NotHeld { given }) if given == hold.version
+        ));
+        assert_eq!(sync.settings(7).await.unwrap(), disabled, "保存しない");
+        // 版なしのふつうの保存は保留が無ければ通る。
+        assert_eq!(sync.save_settings(7, &daily, None).await.unwrap(), None);
         assert_eq!(sync.hold(7).await.unwrap(), None);
         assert_eq!(sync.view(7).await.unwrap().hold, None);
         // 解いた後は普段どおり（セッションが無いので unavailable）。
@@ -1805,6 +1965,67 @@ mod tests {
             .await;
         assert_eq!(record.result, ClockResult::Unavailable);
         sessions.shutdown().await;
+        pool.close().await;
+    }
+
+    /// #1509 レビュー: 保留中に向け先が同じで `clock_*` だけが変わっても版が進み、旧い版の
+    /// PUT は断られる。保留していない接続では `clock_*` だけの変更で保留は立たない。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clock_only_change_while_held_bumps_the_version() {
+        use crate::test_support::plc_conn;
+        let (pool, _dir) = pool().await;
+        let sync = ClockSync::new(pool.clone());
+        let mut base = plc_conn(7, "slmp", 5000);
+        base.settings
+            .insert("clock_method".into(), json!("handshake"));
+        base.settings
+            .insert("clock_request_bit".into(), json!("M100"));
+        // 保留していない接続: clock_* だけの変更では立たない。
+        let mut changed = base.clone();
+        changed
+            .settings
+            .insert("clock_request_bit".into(), json!("M200"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[base.clone()], &[changed.clone()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(sync.hold(7).await.unwrap(), None);
+        // 保留を立てる（host が変わる）。
+        let mut moved = base.clone();
+        moved.settings.insert("host".into(), json!("192.168.0.9"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[base.clone()], &[moved.clone()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let held = sync.hold(7).await.unwrap().expect("held");
+        // host は同じで clock_request_bit だけ変える。
+        let mut edited = moved.clone();
+        edited
+            .settings
+            .insert("clock_request_bit".into(), json!("M300"));
+        let mut tx = pool.begin().await.unwrap();
+        hold_on_target_change(&mut tx, &[moved], &[edited])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let now = sync.hold(7).await.unwrap().expect("held");
+        assert_eq!(now.version, held.version + 1);
+        assert_eq!(now.reason, held.reason);
+        let settings = ClockSyncSettings::default();
+        assert!(matches!(
+            sync.save_settings(7, &settings, Some(held.version)).await,
+            Err(ClockSaveError::HoldVersionMismatch { .. })
+        ));
+        assert!(sync.hold(7).await.unwrap().is_some());
+        assert_eq!(
+            sync.save_settings(7, &settings, Some(now.version))
+                .await
+                .unwrap(),
+            Some(now)
+        );
+        assert_eq!(sync.hold(7).await.unwrap(), None);
         pool.close().await;
     }
 
