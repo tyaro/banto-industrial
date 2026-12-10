@@ -28,6 +28,13 @@
 //!   canonical address is turned back into a `banto_plc::Address` privately
 //!   inside this crate (`request.rs`, which also holds the read / write
 //!   request gates and the last-device-number limit).
+//! - `label.rs` (#1501 段 ②-a, docs/hub/driver/native-slmp-label-design.md
+//!   §2): the label address `@name` (members `.`, subscripts `[i]`, canonical
+//!   form, `offset`, the overlap key). `parse_address` hands text that starts
+//!   with `@` there and leaves the device grammar alone; labels are not
+//!   writable and, until 段 ②-b (041C), are a per-tag `Unsupported` item in
+//!   `request.rs`, never a connection error. `f64` is listed in
+//!   `supported_kinds` for labels only.
 //! - [`classify_read`] / [`classify_write`] (`classify.rs`): the §3.4 table
 //!   from `PlcError` / `PlcWriteError` to `ItemError` / `FatalError`
 //!   (`frame_conn.rs` maps the write errors it makes through it).
@@ -46,6 +53,7 @@ mod classify;
 mod clock;
 mod frame;
 mod frame_conn;
+mod label;
 mod request;
 #[cfg(test)]
 mod slmp_parity;

@@ -34,6 +34,13 @@ fn past_last_number(spec: &TagSpec, address: &Address) -> Option<ItemError> {
 
 /// The read request of `spec`: this driver's grammar on the canonical address.
 pub(crate) fn read_request(spec: &TagSpec) -> Result<Prep<BatchReadRequest>, FatalError> {
+    // #1501 段 ②-a: a label (`@name`) is not a device address. Until 段 ②-b
+    // (041C) it is that tag's own item error, never the connection's.
+    if crate::label::is_label(&spec.address.canonical) {
+        return Ok(Prep::Item(ItemError::Unsupported(
+            crate::label::NOT_READABLE_YET.to_owned(),
+        )));
+    }
     // An address that does not parse is that tag's problem, not the
     // connection's (R2b-2a, address design §6 Q5).
     let address = match Address::parse_slmp(&spec.address.canonical) {
@@ -66,6 +73,14 @@ pub(crate) fn read_request(spec: &TagSpec) -> Result<Prep<BatchReadRequest>, Fat
 /// (`frame_conn.rs`), so the two make the same decision by construction.
 pub(crate) fn write_request(item: &WriteItem) -> Result<Prep<BatchWriteRequest>, FatalError> {
     let spec = &item.spec;
+    // #1501 段 ②-a: a label (`@name`) is not a device address. Writes come in
+    // 段 ③ (141B); until then it is that tag's own item error, never the
+    // connection's.
+    if crate::label::is_label(&spec.address.canonical) {
+        return Ok(Prep::Item(ItemError::Unsupported(
+            crate::label::NOT_WRITABLE_YET.to_owned(),
+        )));
+    }
     // An address that does not parse is that tag's problem, not the
     // connection's (R2b-2a, address design §6 Q5).
     let address = match Address::parse_slmp(&spec.address.canonical) {
@@ -237,5 +252,29 @@ mod tests {
         };
         assert!(m.contains("32 点分を占めると"), "{m}");
         assert!(!m.contains("語"), "{m}");
+    }
+
+    /// #1501 段 ②-a (design §2.5): a label canonical never reaches
+    /// `Address::parse_slmp`'s error path or a panic; it is that tag's
+    /// `Unsupported` item (read and write), not a connection error.
+    #[test]
+    fn a_label_is_an_item_error_until_041c_lands() {
+        let label = SlmpDriver
+            .parse_address("@Arr[2].x", &n(DataType::U16))
+            .unwrap();
+        let spec = TagSpec::new(label, n(DataType::U16));
+        match read_request(&spec).unwrap() {
+            Prep::Item(ItemError::Unsupported(reason)) => {
+                assert!(reason.contains("次の段で対応"), "{reason}");
+            }
+            _ => panic!("a label read is an Unsupported item"),
+        }
+        let item = WriteItem::new(spec, Value::F64(1.0));
+        match write_request(&item).unwrap() {
+            Prep::Item(ItemError::Unsupported(reason)) => {
+                assert!(reason.contains("段 ③"), "{reason}");
+            }
+            _ => panic!("a label write is an Unsupported item"),
+        }
     }
 }
