@@ -1411,11 +1411,22 @@ async fn a_clock_wait_over_the_single_or_total_limit_is_fatal_and_closes_the_con
     assert!(!s.is_connected());
     assert_eq!(stats.closes.load(Ordering::SeqCst), 1);
 
-    // 1 回ずつは上限内でも合計が上限を超える（1 秒 × 7 回目で 7 秒）。
+    // 合計がちょうど上限（1 秒 × 12 回 = 12 秒）なら通る。
+    let stats = Arc::<Stats>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.clock_steps = 12;
+    conn.clock_wait = Some(MAX_CLOCK_SINGLE_WAIT);
+    let mut s = session(conn, Wire::new(stats.clone()), Arc::default());
+    let started = tokio::time::Instant::now();
+    assert_eq!(s.set_clock(CLOCK_TIME).await, Ok(Some(Ok(()))));
+    assert_eq!(started.elapsed(), MAX_CLOCK_WAIT);
+    assert!(s.is_connected());
+
+    // 1 回ずつは上限内でも合計が上限を超える（1 秒 × 13 回目で 13 秒）。
     let stats = Arc::<Stats>::default();
     let events = Arc::<Recorder>::default();
     let mut conn = Conn::new(stats.clone());
-    conn.clock_steps = 10;
+    conn.clock_steps = 20;
     conn.clock_wait = Some(MAX_CLOCK_SINGLE_WAIT);
     let mut s = session(conn, Wire::new(stats.clone()), events.clone());
     let started = tokio::time::Instant::now();
@@ -1425,7 +1436,7 @@ async fn a_clock_wait_over_the_single_or_total_limit_is_fatal_and_closes_the_con
     ));
     assert!(events.has("C16"));
     assert_eq!(started.elapsed(), MAX_CLOCK_WAIT);
-    assert_eq!(stats.sends.load(Ordering::SeqCst), 6);
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 12);
     assert!(!s.is_connected());
     assert_eq!(stats.closes.load(Ordering::SeqCst), 1);
 }
