@@ -345,17 +345,51 @@ async fn a_request_left_on_rejects_without_writing_the_time_words() {
     rig.sessions.shutdown().await;
 }
 
-/// 実機に近い確かめ: gx3sim（`gx3sim --monitor samples/plc-clock-handshake.gx3 --slmp 5000
-/// --slmp-write D3000-D3006 --slmp-write M1000`）に向けて場面 1 を走らせる。
-/// `BANTO_GX3SIM_ADDR=127.0.0.1:5000` が無ければ何もしない。
+/// gx3sim の子プロセス。Drop で必ず kill・wait する。
+struct Gx3sim(std::process::Child);
+
+impl Drop for Gx3sim {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// 実機に近い確かめ: 試験が自分で gx3sim を `127.0.0.1` に起動し（`gx3sim --monitor <sample> --slmp
+/// <port> --slmp-write D3000-D3006 --slmp-write M1000`）、その相手だけに場面 1 を走らせる。
+/// 外から向け先は渡せない（実 PLC に書かないため）。`BANTO_GX3SIM_EXE`（実行ファイル）と
+/// `BANTO_GX3SIM_SAMPLE`（`samples/plc-clock-handshake.gx3`）のどちらかが無ければ何もしない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs gx3sim; set BANTO_GX3SIM_ADDR=host:port"]
+#[ignore = "needs gx3sim; set BANTO_GX3SIM_EXE and BANTO_GX3SIM_SAMPLE"]
 async fn a_clock_sync_against_gx3sim_sets_the_clock() {
-    let Ok(addr) = std::env::var("BANTO_GX3SIM_ADDR") else {
+    let (Ok(exe), Ok(sample)) = (
+        std::env::var("BANTO_GX3SIM_EXE"),
+        std::env::var("BANTO_GX3SIM_SAMPLE"),
+    ) else {
         return;
     };
-    let (host, port) = addr.rsplit_once(':').expect("host:port");
-    let port: u16 = port.parse().expect("port");
+    let host = "127.0.0.1";
+    let port = {
+        let l = std::net::TcpListener::bind((host, 0)).expect("free port");
+        l.local_addr().expect("addr").port()
+    };
+    let child = std::process::Command::new(exe)
+        .arg("--monitor")
+        .arg(sample)
+        .args(["--slmp", &port.to_string()])
+        .args(["--slmp-write", "D3000-D3006", "--slmp-write", "M1000"])
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn gx3sim");
+    let _guard = Gx3sim(child);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::net::TcpStream::connect((host, port)).await.is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "gx3sim did not listen"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let target = chrono::Local::now()
         .naive_local()
         .with_nanosecond(0)
