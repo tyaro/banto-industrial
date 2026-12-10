@@ -32,9 +32,13 @@
 //!   §2): the label address `@name` (members `.`, subscripts `[i]`, canonical
 //!   form, `offset`, the overlap key). `parse_address` hands text that starts
 //!   with `@` there and leaves the device grammar alone; labels are not
-//!   writable and, until 段 ②-b (041C), are a per-tag `Unsupported` item in
-//!   `request.rs`, never a connection error. `f64` is listed in
-//!   `supported_kinds` for labels only.
+//!   writable until 段 ③ (a per-tag `Unsupported` item in `request.rs`,
+//!   never a connection error). `f64` is listed in `supported_kinds` for
+//!   labels only.
+//! - `label_read.rs` (#1501 段 ②-b, design §3-§4): labels are read with
+//!   041C in steps of their own, planned after the device steps (which stay
+//!   as they were); a type ID / length that does not fit a tag is that tag's
+//!   `Rejected`, a series Q connection plans no label.
 //! - [`classify_read`] / [`classify_write`] (`classify.rs`): the §3.4 table
 //!   from `PlcError` / `PlcWriteError` to `ItemError` / `FatalError`
 //!   (`frame_conn.rs` maps the write errors it makes through it).
@@ -54,6 +58,7 @@ mod clock;
 mod frame;
 mod frame_conn;
 mod label;
+mod label_read;
 mod request;
 #[cfg(test)]
 mod slmp_parity;

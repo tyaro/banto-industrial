@@ -34,11 +34,12 @@ fn past_last_number(spec: &TagSpec, address: &Address) -> Option<ItemError> {
 
 /// The read request of `spec`: this driver's grammar on the canonical address.
 pub(crate) fn read_request(spec: &TagSpec) -> Result<Prep<BatchReadRequest>, FatalError> {
-    // #1501 段 ②-a: a label (`@name`) is not a device address. Until 段 ②-b
-    // (041C) it is that tag's own item error, never the connection's.
+    // #1501 段 ②-b: a label (`@name`) is not a device address. `plan_read`
+    // sends labels to `label_read.rs` before it gets here; this is the gate
+    // for any other caller.
     if crate::label::is_label(&spec.address.canonical) {
         return Ok(Prep::Item(ItemError::Unsupported(
-            crate::label::NOT_READABLE_YET.to_owned(),
+            "ラベルはデバイスの読み取りの計画には載りません".to_owned(),
         )));
     }
     // An address that does not parse is that tag's problem, not the
@@ -254,18 +255,18 @@ mod tests {
         assert!(!m.contains("語"), "{m}");
     }
 
-    /// #1501 段 ②-a (design §2.5): a label canonical never reaches
+    /// #1501 段 ②-a (design §2.5, 段 ②-b): a label canonical never reaches
     /// `Address::parse_slmp`'s error path or a panic; it is that tag's
     /// `Unsupported` item (read and write), not a connection error.
     #[test]
-    fn a_label_is_an_item_error_until_041c_lands() {
+    fn a_label_is_never_a_device_request() {
         let label = SlmpDriver
             .parse_address("@Arr[2].x", &n(DataType::U16))
             .unwrap();
         let spec = TagSpec::new(label, n(DataType::U16));
         match read_request(&spec).unwrap() {
             Prep::Item(ItemError::Unsupported(reason)) => {
-                assert!(reason.contains("次の段で対応"), "{reason}");
+                assert!(reason.contains("デバイス"), "{reason}");
             }
             _ => panic!("a label read is an Unsupported item"),
         }
