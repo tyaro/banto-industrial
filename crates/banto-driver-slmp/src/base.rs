@@ -97,7 +97,7 @@ pub(crate) const BIT_HINT: &str = "ワードデバイスの特定ビットだけ
 
 /// #1501 段 ②-a (docs/hub/driver/native-slmp-label-design.md §2): the label
 /// address, in the help.
-pub(crate) const LABEL_HINT: &str = "ラベル（iQ-R、CPU種別 R だけ）は「@名前」の形で書きます（例: @Tank1.Level、@Arr[3]、@St.Arr[2].x、@M[1,2]）。GX Works3 でグローバルラベルの「外部機器からのアクセス」を有効にしてください。構造体のメンバーは「.」、配列の要素は「[添字]」（10進、多次元は「,」区切りで3次元まで）です。f64 はラベルだけで使え、STRING(n) のラベルは (n+2)/2 ワードで読みます。現在は登録だけで、読取り・書込みはまだできません（読取りは次の版で対応）。";
+pub(crate) const LABEL_HINT: &str = "ラベル（iQ-R、CPU種別 R だけ）は「@名前」の形で書きます（例: @Tank1.Level、@Arr[3]、@St.Arr[2].x、@M[1,2]）。GX Works3 でグローバルラベルの「外部機器からのアクセス」を有効にしてください。構造体のメンバーは「.」、配列の要素は「[添字]」（10進、多次元は「,」区切りで3次元まで）です。f64 はラベルだけで使え、STRING(n) のラベルは (n+2)/2 ワードで読みます。現在は読取り専用です（書込みは次の版で対応）。";
 
 impl SlmpDriver {
     /// `tagAddressHelp.ts` `slmpOccupancyHint`: how many word devices a tag

@@ -25,6 +25,9 @@
 //!   by is a broken plan, `FatalError::Protocol`. Strings come back as the
 //!   raw `RawValue::Bytes` of their words (low byte first); the engine
 //!   decodes them.
+//! - #1501 段 ②-b: the label tags (`@name`) are left out of that device plan
+//!   and planned by `label_read.rs` into 041C steps after the device steps;
+//!   `decode_read` tells a 041C step by `frame::parse_label_request`.
 //!
 //! - `write_next` (R2b-3d-2, design §6.2) is the former write path,
 //!   `banto_plc_write::execute_slmp_writes` (removed), as a state machine. Each item
@@ -59,6 +62,7 @@ use banto_plc_write::{plan_slmp_write_batch, BatchWriteRequest, PlcWriteError, W
 
 use crate::clock::{self, ClockSetup};
 use crate::frame::{self, Answer, Route, Series, Span};
+use crate::label_read;
 use crate::request::{read_request, write_request, Prep};
 use crate::{classify_write, SlmpDriver};
 
@@ -270,14 +274,21 @@ impl FrameConnection for SlmpConnection {
     fn plan_read(&mut self, specs: &[TagSpec]) -> Result<Vec<Planned>, FatalError> {
         let mut requests: Vec<BatchReadRequest> = Vec::new();
         let mut spec_of: Vec<u32> = Vec::new();
+        // #1501 段 ②-b: the label tags are planned apart (041C steps after
+        // the device steps), so the device plan is what it was.
+        let mut labels: Vec<usize> = Vec::new();
         for (i, spec) in specs.iter().enumerate() {
+            if crate::label::is_label(&spec.address.canonical) {
+                labels.push(i);
+                continue;
+            }
             if let Prep::Request(request) = read_request(spec)? {
                 requests.push(request);
                 spec_of.push(u32::try_from(i).map_err(|_| broken_plan("specs が多すぎる"))?);
             }
         }
         let outcome = plan_slmp_batch(&requests);
-        outcome
+        let mut planned = outcome
             .reads
             .iter()
             .map(|group| {
@@ -306,12 +317,17 @@ impl FrameConnection for SlmpConnection {
                     .collect::<Result<Vec<u32>, _>>()?;
                 Ok(Planned::new(step, covers))
             })
-            .collect()
+            .collect::<Result<Vec<Planned>, FatalError>>()?;
+        planned.extend(label_read::plan(&self.route, self.series, specs, &labels)?);
+        Ok(planned)
     }
 
     /// Why `spec` is in no step: the planner's own reason (for example a
     /// string longer than the driver reads), or the request gate's.
     fn unplanned_reason(&self, spec: &TagSpec) -> Option<String> {
+        if crate::label::is_label(&spec.address.canonical) {
+            return label_read::unplanned_reason(self.series, spec);
+        }
         match read_request(spec) {
             Ok(Prep::Item(ItemError::Unsupported(reason))) => Some(reason),
             Ok(Prep::Request(request)) => plan_slmp_batch(&[request])
@@ -328,6 +344,22 @@ impl FrameConnection for SlmpConnection {
         specs: &[TagSpec],
         response: &[u8],
     ) -> Result<Vec<Result<RawValue, ItemError>>, FatalError> {
+        // #1501 段 ②-b: a 041C step this connection built.
+        if let Some(names) = frame::parse_label_request(&planned.step.send) {
+            return match frame::check_response(&self.route, response)? {
+                Answer::Refused(code) => Ok(vec![
+                    Err(ItemError::Device(DeviceError::new(
+                        u32::from(code),
+                        frame::end_code_name(code),
+                    )));
+                    planned.covers.len()
+                ]),
+                Answer::Data(data) => {
+                    let answers = frame::label_answers(data, names.len())?;
+                    label_read::decode(&names, &planned.covers, specs, &answers)
+                }
+            };
+        }
         let request = frame::parse_request(&planned.step.send)
             .filter(|r| r.command == frame::COMMAND_BULK_READ && r.series == self.series)
             .ok_or_else(|| broken_plan("この接続が組んだ一括読み出しの手順ではない"))?;

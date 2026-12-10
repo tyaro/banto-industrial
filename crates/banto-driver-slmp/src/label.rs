@@ -2,7 +2,7 @@
 //! docs/hub/driver/native-slmp-label-design.md §2).
 //!
 //! A tag whose address starts with `@` is an iQ-R global label (read by the
-//! 041C command from 段 ②-b on). The grammar follows the WASM driver's, so a
+//! 041C command, `label_read.rs`). The grammar follows the WASM driver's, so a
 //! tag spelled for the WASM driver is accepted unchanged:
 //!
 //! - the name as written (case and non-ASCII kept), struct members with `.`,
@@ -24,10 +24,6 @@ use std::fmt;
 
 /// The prefix of a label address.
 pub(crate) const PREFIX: char = '@';
-
-/// Why a label tag is in no read step before 段 ②-b (041C) lands. Also the
-/// reason `unplanned_reason` reports.
-pub(crate) const NOT_READABLE_YET: &str = "ラベルの読出しは次の段で対応します";
 
 /// The item error of a write to a label: label writes (141B) come in 段 ③.
 pub(crate) const NOT_WRITABLE_YET: &str = "ラベルへの書込みはまだ対応していません（#1501 段 ③）";

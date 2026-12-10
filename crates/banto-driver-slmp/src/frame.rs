@@ -77,6 +77,9 @@ const ERROR_INFO_LEN: usize = 9;
 pub(crate) const COMMAND_BULK_READ: u16 = 0x0401;
 /// Bulk write.
 pub(crate) const COMMAND_BULK_WRITE: u16 = 0x1401;
+/// Label Read Random (#1501 段 ②-b, docs/hub/driver/native-slmp-label-design.md
+/// §4.1).
+pub(crate) const COMMAND_LABEL_READ: u16 = 0x041C;
 
 /// The most words one bulk read / write asks for: the specification's
 /// word-unit limit. `plan_slmp_batch` stays at 480.
@@ -249,21 +252,13 @@ fn subcommand(series: Series, bits: bool) -> u16 {
     }
 }
 
-/// Header + command + subcommand + device + count, then `data`.
-fn request(route: &Route, series: Series, command: u16, span: &Span, data: &[u8]) -> Vec<u8> {
-    let number = span.start.to_le_bytes();
-    let code = device_code(span.device);
-    let device: &[u8] = match series {
-        Series::Q => &[number[0], number[1], number[2], code],
-        Series::R => &[number[0], number[1], number[2], number[3], code, 0x00],
-    };
-    // command (2) + subcommand (2) + device + count (2) + data.
-    let command_len = 4 + device.len() + 2 + data.len();
+/// The 4E header (subheader, serial id, route, data length, CPU timer) in
+/// front of `body`, which is the command onward.
+fn envelope(route: &Route, body: &[u8]) -> Vec<u8> {
     // From the CPU timer: the timer itself (2) + the command.
     let data_length =
-        u16::try_from(2 + command_len).expect("checked spans keep a request far below 64 KiB");
-
-    let mut out = Vec::with_capacity(HEADER_LEN + command_len);
+        u16::try_from(2 + body.len()).expect("a checked request stays far below 64 KiB");
+    let mut out = Vec::with_capacity(HEADER_LEN + body.len());
     out.extend_from_slice(&REQUEST_SUBHEADER);
     out.extend_from_slice(&route.serial_id.to_le_bytes());
     out.extend_from_slice(&[0x00, 0x00]);
@@ -273,12 +268,25 @@ fn request(route: &Route, series: Series, command: u16, span: &Span, data: &[u8]
     out.push(route.area_id);
     out.extend_from_slice(&data_length.to_le_bytes());
     out.extend_from_slice(&route.cpu_timer.to_le_bytes());
-    out.extend_from_slice(&command.to_le_bytes());
-    out.extend_from_slice(&subcommand(series, span.is_bits()).to_le_bytes());
-    out.extend_from_slice(device);
-    out.extend_from_slice(&span.count.to_le_bytes());
-    out.extend_from_slice(data);
+    out.extend_from_slice(body);
     out
+}
+
+/// Header + command + subcommand + device + count, then `data`.
+fn request(route: &Route, series: Series, command: u16, span: &Span, data: &[u8]) -> Vec<u8> {
+    let number = span.start.to_le_bytes();
+    let code = device_code(span.device);
+    let device: &[u8] = match series {
+        Series::Q => &[number[0], number[1], number[2], code],
+        Series::R => &[number[0], number[1], number[2], number[3], code, 0x00],
+    };
+    let mut body = Vec::with_capacity(4 + device.len() + 2 + data.len());
+    body.extend_from_slice(&command.to_le_bytes());
+    body.extend_from_slice(&subcommand(series, span.is_bits()).to_le_bytes());
+    body.extend_from_slice(device);
+    body.extend_from_slice(&span.count.to_le_bytes());
+    body.extend_from_slice(data);
+    envelope(route, &body)
 }
 
 /// A bulk read (`0x0401`) of `span`.
@@ -349,6 +357,125 @@ pub(crate) fn bulk_write_bits(
         })
         .collect();
     Ok(request(route, series, COMMAND_BULK_WRITE, span, &data))
+}
+
+/// A label read (`0x041C`, subcommand 0000, no abbreviation) of `names`
+/// (canonical without the leading `@`): the label count, the abbreviation
+/// count (0), then per name its length in UTF-16 units and the UTF-16LE
+/// name. Same bytes as the WASM test helper `label_read`
+/// (`banto-driver-wasm/tests/slmp_g3_labels.rs`). The series does not change
+/// the frame; the caller keeps the request within the limits of
+/// `label_read.rs`.
+pub(crate) fn label_read(route: &Route, names: &[&str]) -> Result<Vec<u8>, RequestError> {
+    let too_many = || RequestError(format!("ラベルが {} 個（最大 65535）", names.len()));
+    let mut body = Vec::new();
+    body.extend_from_slice(&COMMAND_LABEL_READ.to_le_bytes());
+    body.extend_from_slice(&[0x00, 0x00]);
+    body.extend_from_slice(
+        &u16::try_from(names.len())
+            .map_err(|_| too_many())?
+            .to_le_bytes(),
+    );
+    body.extend_from_slice(&[0x00, 0x00]);
+    for name in names {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let len = u16::try_from(units.len())
+            .map_err(|_| RequestError(format!("ラベル名が長すぎます（{} 文字）", units.len())))?;
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+    }
+    // The data length field is 16 bits: a request that cannot be framed.
+    if body.len() + 2 > usize::from(u16::MAX) {
+        return Err(RequestError(format!(
+            "ラベルの要求が大きすぎます（{} バイト）",
+            body.len()
+        )));
+    }
+    Ok(envelope(route, &body))
+}
+
+/// The names (without `@`) of a label read this module built, read back;
+/// `None` for anything that is not exactly that shape (so `decode_read` can
+/// tell its own label steps from a device step and from foreign bytes).
+pub(crate) fn parse_label_request(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.get(..2)? != REQUEST_SUBHEADER {
+        return None;
+    }
+    let declared = usize::from(u16::from_le_bytes([
+        *bytes.get(LENGTH_AT)?,
+        *bytes.get(12)?,
+    ]));
+    if bytes.len() != FIXED_LEN + declared {
+        return None;
+    }
+    let le = |at: usize| Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+    if le(15)? != COMMAND_LABEL_READ || le(17)? != 0 {
+        return None;
+    }
+    let count = usize::from(le(19)?);
+    if le(21)? != 0 {
+        return None;
+    }
+    let mut at = 23;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let units = usize::from(le(at)?);
+        at += 2;
+        let raw = bytes.get(at..at + units * 2)?;
+        let (pairs, _) = raw.as_chunks::<2>();
+        let utf16: Vec<u16> = pairs.iter().map(|&p| u16::from_le_bytes(p)).collect();
+        names.push(String::from_utf16(&utf16).ok()?);
+        at += units * 2;
+    }
+    (at == bytes.len()).then_some(names)
+}
+
+/// One label of a 041C answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LabelAnswer<'a> {
+    /// The PLC's data type ID (design §3.1).
+    pub(crate) type_id: u8,
+    pub(crate) data: &'a [u8],
+}
+
+/// The labels of a normal 041C answer's data: the label count (which must be
+/// `expected`), then per label the type ID, one reserved byte (its value is
+/// not looked at, design §3.1), the data length in bytes and the data. A
+/// count that differs, data that runs short or bytes left over are framing.
+pub(crate) fn label_answers(
+    data: &[u8],
+    expected: usize,
+) -> Result<Vec<LabelAnswer<'_>>, FatalError> {
+    let short = || framing("ラベルの応答のデータが足りません");
+    let count = usize::from(u16::from_le_bytes([
+        *data.first().ok_or_else(short)?,
+        *data.get(1).ok_or_else(short)?,
+    ]));
+    if count != expected {
+        return Err(framing(format_args!(
+            "ラベルの数が {count}（要求は {expected}）"
+        )));
+    }
+    let mut at = 2;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let head = data.get(at..at + 4).ok_or_else(short)?;
+        let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
+        at += 4;
+        let body = data.get(at..at + len).ok_or_else(short)?;
+        at += len;
+        out.push(LabelAnswer {
+            type_id: head[0],
+            data: body,
+        });
+    }
+    if at != data.len() {
+        return Err(framing(format_args!(
+            "ラベルの応答に {} バイトの余り",
+            data.len() - at
+        )));
+    }
+    Ok(out)
 }
 
 /// A request this module built, read back: what `decode_read` needs to know
@@ -571,6 +698,12 @@ pub(crate) fn end_code_name(code: u16) -> &'static str {
         0xCF31 => "NotStartExclusiveWrite",
         0xCF70 => "RelayFailure",
         0xCF71 => "TimeoutError",
+        // #1501 段 ②-b: the label read (041C) codes seen on an R08ENCPU
+        // (design §9); `slmp::end_code_name` does not know them.
+        0x40C0 => "ラベルが無いか、外部機器からのアクセスが許されていません（GX Works3 のグローバルラベルの設定を確かめてください）",
+        0x40C1 => "ラベルの添字が範囲外です",
+        0x40CE => "構造体または配列そのものは読めません（メンバー・要素を指定してください）",
+        0x4030 => "同じ要求のどれかのラベルが無いか読めません",
         _ => "Unknown Error",
     }
 }
