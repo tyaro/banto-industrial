@@ -2241,7 +2241,22 @@ async fn drivers_list_has_the_device_drivers_in_registry_order_and_no_host_conne
         .iter()
         .map(|f| f["key"].as_str().unwrap())
         .collect();
-    assert_eq!(slmp_keys, ["host", "port", "cpu_type", "word_order"]);
+    assert_eq!(
+        slmp_keys,
+        [
+            "host",
+            "port",
+            "cpu_type",
+            "word_order",
+            "clock_method",
+            "clock_set_words",
+            "clock_request_bit",
+            "clock_done_bit",
+            "clock_error_bit",
+            "clock_read_words",
+            "clock_timeout_ms"
+        ]
+    );
     assert_eq!(slmp["settingsSchema"]["fields"][1]["default"], json!(5007));
 }
 

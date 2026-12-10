@@ -47,6 +47,14 @@ fn every_builtin_device_setting_uses_its_settings_path() {
                 _ => Value::String("invalid".into()),
             };
             let mut settings = Map::new();
+            // The SLMP clock keys (#1501) are read only when a clock method
+            // is chosen, so the key under test needs one to be checked.
+            if id.as_str() == "slmp"
+                && field.key.starts_with("clock_")
+                && !matches!(field.key.as_str(), "clock_method" | "clock_timeout_ms")
+            {
+                settings.insert("clock_method".into(), Value::String("handshake".into()));
+            }
             settings.insert(field.key.clone(), invalid);
             let driver_errors = validate_settings_with_registry(registry, id.as_str(), &settings);
             assert!(
