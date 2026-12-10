@@ -97,6 +97,7 @@ SLMP の設定の schema に詳細の項目として足す。REST と画面は s
 - ドライバの単体: 各分岐の送るフレームの列、待ちの値、step の上限。特殊リレーの方式はゲストの試験（`t12_slmp_wasm_clock`）と同じバイト列であること。
 - engine: `SendAfter` の待ち（tokio の止めた時間）、待ちの合計・1 回の待ちの上限を超えたら致命で接続を閉じること、64 step の上限。
 - hub の一巡: `banto_plc::slmp::simulator::Simulator` に回路役のタスクを添えて、tyaro/gx3-scan-monitor#18 の `samples/plc-clock-handshake.gx3` の 3 本の回路（`SM400` → `DATERD D3010`、`M1000` → `DATEWRP D3000`、`M1000` → `OUT M1001`）を模擬する。`ok` で D3010〜D3016 が合わせた時刻から進むこと、`rejected`・`timeout`・`circuitError` が監査に残ること。依頼を ON にした応答を失う → 再接続 → 手動でもう一度、のとき、時刻のワードを書かずに `rejected` になること（2026-12-10 オーナーのレビュー）。
+  - 実装（段 ①-d2、`apps/banto-hub/host/tests/native_slmp_clock.rs`）: 回路役は `Simulator` の `set_word`・`get_bit` 等を 30 ms ごとに触るタスク（模擬の時計は毎スキャン 1 秒進み、D3010〜D3016 に出す。依頼の立ち上がりで D3000〜D3006 を写し、暦に無ければ M1002 を ON、M1001 は依頼に追従）。試験は `a_clock_sync_through_the_circuit_sets_the_plc_clock_and_is_audited`（`ok`・前後の読取り・監査）、`a_circuit_error_is_reported_and_the_request_goes_back_off`（`circuitError`）、`a_circuit_that_never_completes_times_out_and_the_request_goes_back_off`（`timeout`、`clock_timeout_ms` は下限の 500）、`a_request_left_on_rejects_without_writing_the_time_words`（依頼が ON のまま残ると書込みのフレームが 0 で `rejected`）。`ClockSync::set_local_now` で渡す時刻を固定する。`a_clock_sync_against_gx3sim_sets_the_clock` は `#[ignore]` で、`BANTO_GX3SIM_ADDR` があるときだけ gx3sim に向けて場面 1 を走らせる。
 - 実機に近い確かめ: gx3sim（`gx3sim --monitor samples/plc-clock-handshake.gx3 --slmp 5000 --slmp-write D3000-D3006 --slmp-write M1000`）に向ける試験は `#[ignore]` にし、環境変数で相手を指す。R08 の実機は #1162 で両方式を試す。
 
 ## 6. 段取り
