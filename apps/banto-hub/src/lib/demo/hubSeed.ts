@@ -104,6 +104,7 @@ export function seedTags(): Tag[] {
 		decimals,
 		enabled: true,
 		writable: false,
+		writeKind: 'normal',
 		tagKind: 'plc',
 		expression: null,
 		retain: false,

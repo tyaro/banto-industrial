@@ -84,6 +84,7 @@ fn tag(name: &str, group: i64, address: &str, data_type: &str) -> TagInput {
         decimals: 0,
         enabled: true,
         writable: false,
+        write_kind: None,
         tag_kind: "plc".to_string(),
         expression: None,
         retain: false,

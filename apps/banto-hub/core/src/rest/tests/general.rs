@@ -1,7 +1,7 @@
 use super::super::*;
 use super::common::{
-    admin_delete, admin_post, admin_put, router_with_token, test_env, test_manager_with_clock,
-    v1_get, CLIENT_HEADER,
+    admin_delete, admin_get, admin_post, admin_put, router_with_token, test_env,
+    test_manager_with_clock, v1_get, CLIENT_HEADER,
 };
 use crate::db::migrate_memory;
 use axum::body::Body;
@@ -34,6 +34,214 @@ fn tag_payload_comment_preserves_omission_and_explicit_clear() {
     .unwrap()
     .into();
     assert_eq!(cleared.comment.as_deref(), Some(""));
+}
+
+/// #1502 段 1a: `writeKind` は省略で `normal`、`heartbeat` は `writable` のタグだけで、
+/// 作成・更新・一覧・取得の REST で往復する。書き込み不可のタグへの `heartbeat` は
+/// 422（`field_errors[0].field == "writeKind"`）で、行は動かない。
+#[tokio::test]
+async fn write_kind_round_trips_over_rest_and_heartbeat_needs_a_writable_tag() {
+    let omitted: TagInput = serde_json::from_value::<TagPayload>(json!({
+        "name": "motor", "collectionGroupId": 1,
+        "address": "40001", "dataType": "i16"
+    }))
+    .unwrap()
+    .into();
+    assert_eq!(omitted.write_kind, None);
+
+    let env = test_env().await;
+    let (router, token) = (&env.router, env.admin_token.as_str());
+    let (status, conn) = admin_post(
+        router,
+        "/api/plc-connections",
+        token,
+        json!({ "protocol": "modbus-tcp", "name": "hb-line", "settings": { "host": "127.0.0.1", "port": 15101 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conn:?}");
+    let (status, group) = admin_post(
+        router,
+        "/api/collection-groups",
+        token,
+        json!({ "name": "hb", "plcConnectionId": conn["id"], "periodMs": 1000 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group:?}");
+    let payload = |name: &str, writable: bool, write_kind: Option<&str>| {
+        let mut value = json!({
+            "name": name, "collectionGroupId": group["id"], "address": "40001",
+            "dataType": "i16", "writable": writable,
+        });
+        if let Some(kind) = write_kind {
+            value["writeKind"] = json!(kind);
+        }
+        value
+    };
+
+    let (status, plain) =
+        admin_post(router, "/api/tags", token, payload("plain", true, None)).await;
+    assert_eq!(status, StatusCode::OK, "{plain:?}");
+    assert_eq!(plain["writeKind"], "normal", "{plain:?}");
+
+    let (status, beat) = admin_post(
+        router,
+        "/api/tags",
+        token,
+        payload("beat", true, Some("heartbeat")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{beat:?}");
+    assert_eq!(beat["writeKind"], "heartbeat", "{beat:?}");
+
+    let (status, body) = admin_post(
+        router,
+        "/api/tags",
+        token,
+        payload("ro-beat", false, Some("heartbeat")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(body["field_errors"][0]["field"], "writeKind", "{body:?}");
+
+    let beat_id = beat["id"].as_i64().unwrap();
+    let (status, body) = admin_put(
+        router,
+        &format!("/api/tags/{beat_id}"),
+        token,
+        payload("beat", false, Some("heartbeat")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(body["field_errors"][0]["field"], "writeKind", "{body:?}");
+
+    let (status, body) = admin_put(
+        router,
+        &format!("/api/tags/{beat_id}"),
+        token,
+        payload("beat", true, Some("pulse")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(body["field_errors"][0]["field"], "writeKind", "{body:?}");
+
+    let (status, updated) = admin_put(
+        router,
+        &format!("/api/tags/{beat_id}"),
+        token,
+        payload("beat", true, Some("normal")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated:?}");
+    assert_eq!(updated["writeKind"], "normal", "{updated:?}");
+
+    let (status, listed) = admin_get(router, "/api/tags", token).await;
+    assert_eq!(status, StatusCode::OK, "{listed:?}");
+    let kinds: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| tag["writeKind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["normal", "normal"], "{listed:?}");
+}
+
+/// #1502 段 1a: 更新で `writeKind` を省略したら保存済みの値を保つ（単票・一括）。
+/// 画面・CSV はまだ送らないので、省略で `normal` に戻ると生存信号が黙って外れる。
+/// 検証は埋めた後の結果に当たる（`writable: false` だけ送れば 422・`writeKind`）。
+#[tokio::test]
+async fn an_update_without_write_kind_keeps_the_stored_heartbeat() {
+    let env = test_env().await;
+    let (router, token) = (&env.router, env.admin_token.as_str());
+    let (_, conn) = admin_post(
+        router,
+        "/api/plc-connections",
+        token,
+        json!({ "protocol": "modbus-tcp", "name": "hb-keep", "settings": { "host": "127.0.0.1", "port": 15102 } }),
+    )
+    .await;
+    let (_, group) = admin_post(
+        router,
+        "/api/collection-groups",
+        token,
+        json!({ "name": "hb-keep", "plcConnectionId": conn["id"], "periodMs": 1000 }),
+    )
+    .await;
+    let body = |name: &str, writable: bool| {
+        json!({
+            "name": name, "collectionGroupId": group["id"], "address": "40001",
+            "dataType": "i16", "writable": writable,
+        })
+    };
+    let (status, beat) = admin_post(
+        router,
+        "/api/tags",
+        token,
+        json!({
+            "name": "beat", "collectionGroupId": group["id"], "address": "40001",
+            "dataType": "i16", "writable": true, "writeKind": "heartbeat",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{beat:?}");
+    let id = beat["id"].as_i64().unwrap();
+
+    // 単票: 別の項目だけ変えて writeKind を省略 -> heartbeat のまま。
+    let mut renamed = body("beat2", true);
+    renamed["comment"] = json!("renamed");
+    let (status, updated) = admin_put(router, &format!("/api/tags/{id}"), token, renamed).await;
+    assert_eq!(status, StatusCode::OK, "{updated:?}");
+    assert_eq!(updated["writeKind"], "heartbeat", "{updated:?}");
+
+    // 一括更新: 同じく省略 -> heartbeat のまま。
+    let mut row = body("beat3", true);
+    row["id"] = json!(id);
+    let (status, batch) = admin_post(
+        router,
+        "/api/tags/batch-update",
+        token,
+        json!({ "tags": [row] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch:?}");
+    let (_, listed) = admin_get(router, "/api/tags", token).await;
+    assert_eq!(listed[0]["name"], "beat3", "{listed:?}");
+    assert_eq!(listed[0]["writeKind"], "heartbeat", "{listed:?}");
+
+    // writable: false だけ送る（writeKind 省略）-> 保つ値が heartbeat なので 422・writeKind。
+    let (status, refused) = admin_put(
+        router,
+        &format!("/api/tags/{id}"),
+        token,
+        body("beat3", false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused:?}");
+    assert_eq!(
+        refused["field_errors"][0]["field"], "writeKind",
+        "{refused:?}"
+    );
+    let mut row = body("beat3", false);
+    row["id"] = json!(id);
+    let (status, refused) = admin_post(
+        router,
+        "/api/tags/batch-update",
+        token,
+        json!({ "tags": [row] }),
+    )
+    .await;
+    // 一括は 200 + `ok: false` で行ごとのエラーを返す。
+    assert_eq!(status, StatusCode::OK, "{refused:?}");
+    assert_eq!(refused["ok"], false, "{refused:?}");
+    assert!(refused.to_string().contains("writeKind"), "{refused:?}");
+    let (_, listed) = admin_get(router, "/api/tags", token).await;
+    assert_eq!(listed[0]["writeKind"], "heartbeat", "{listed:?}");
+
+    // 明示の normal は置き換える。
+    let mut explicit = body("beat3", true);
+    explicit["writeKind"] = json!("normal");
+    let (status, updated) = admin_put(router, &format!("/api/tags/{id}"), token, explicit).await;
+    assert_eq!(status, StatusCode::OK, "{updated:?}");
+    assert_eq!(updated["writeKind"], "normal", "{updated:?}");
 }
 
 fn slmp_conn_with_cpu(id: i64, cpu: &str) -> banto_tags::PlcConnection {

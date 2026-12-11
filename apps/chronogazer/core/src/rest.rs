@@ -1289,6 +1289,8 @@ impl From<TagPayload> for TagInput {
             decimals: payload.decimals,
             enabled: payload.enabled,
             writable: false,
+            // #1502 段 1a: 省略（None）は作成で normal、更新で保存値を保つ。
+            write_kind: None,
             tag_kind: "plc".to_string(),
             expression: None,
             retain: false,

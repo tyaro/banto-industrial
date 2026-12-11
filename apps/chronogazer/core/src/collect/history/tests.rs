@@ -547,6 +547,7 @@ pub(in crate::collect) async fn tag(pool: &SqlitePool, name: &str, group_id: i64
             decimals: 0,
             enabled: true,
             writable: false,
+            write_kind: None,
             tag_kind: "plc".to_string(),
             expression: None,
             retain: false,

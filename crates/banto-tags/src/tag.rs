@@ -117,6 +117,23 @@ fn default_string_encoding() -> String {
     "utf8".to_string()
 }
 
+/// `tags.write_kind` vocabulary (#1502 段 1a, docs/hub/hub-heartbeat-write-design.md
+/// §3.1) - mirrors the SQL `CHECK` in `migrations/0030_tags_write_kind.sql`.
+/// `"heartbeat"` marks a tag the PLC watches as the Hub's liveness signal; it is
+/// only allowed on a `writable` tag ([`validate_tag_input`]). 段 1a only stores
+/// and validates the value - the write path does not read it yet.
+pub const ALLOWED_WRITE_KINDS: &[&str] = &["normal", "heartbeat"];
+
+/// The default [`ALLOWED_WRITE_KINDS`] entry: an ordinary tag.
+pub const WRITE_KIND_NORMAL: &str = "normal";
+
+/// The liveness-signal [`ALLOWED_WRITE_KINDS`] entry.
+pub const WRITE_KIND_HEARTBEAT: &str = "heartbeat";
+
+fn default_write_kind() -> String {
+    WRITE_KIND_NORMAL.to_string()
+}
+
 const MAX_NAME_LEN: usize = 100;
 pub const MAX_COMMENT_LEN: usize = 500;
 const MIN_DECIMALS: i64 = 0;
@@ -290,6 +307,10 @@ pub struct Tag {
     /// on [`validate_tag_input`] for why that question belongs to the write
     /// stack (T2-4), not the registry.
     pub writable: bool,
+    /// One of [`ALLOWED_WRITE_KINDS`] (#1502 段 1a): `"heartbeat"` only on a
+    /// `writable` tag. Default `"normal"` (`migrations/0030_tags_write_kind.sql`).
+    #[serde(default = "default_write_kind")]
+    pub write_kind: String,
     /// One of [`ALLOWED_TAG_KINDS`] (design §4.2). T2's service layer only
     /// ever persists `"plc"` (see [`PLC_TAG_KIND`]) - the column carries the
     /// full T6 vocabulary already so no further migration is needed when
@@ -390,6 +411,14 @@ pub struct TagInput {
     /// "既存の API クライアントのペイロードは無変更で通る").
     #[serde(default)]
     pub writable: bool,
+    /// #1502 段 1a: `"normal"` or `"heartbeat"` ([`ALLOWED_WRITE_KINDS`]).
+    /// `"heartbeat"` needs `writable` ([`validate_tag_input`], field `writeKind`).
+    /// `None` (omitted): on create it means `"normal"`, on update the stored
+    /// value is kept (so a client that does not know the field cannot reset a
+    /// heartbeat tag). The merge happens before validation, see
+    /// [`fill_write_kind`].
+    #[serde(default)]
+    pub write_kind: Option<String>,
     /// `#[serde(default = "default_tag_kind")]` (= `"plc"`) for the same
     /// reason as `writable` above - an existing payload with no `tagKind`
     /// field still creates the same `plc` tag it always did.
@@ -840,6 +869,27 @@ fn validate_tag_input(input: &TagInput, rules: AddressRules) -> Result<Validated
         ) {
             errors.extend(field_errors);
         }
+    }
+
+    // #1502 段 1a: `writeKind` vocabulary, and `heartbeat` only on a tag that is
+    // actually writable (a `db` tag is normalized to non-writable below, so it
+    // cannot be a heartbeat either).
+    let write_kind = input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL);
+    if !ALLOWED_WRITE_KINDS.contains(&write_kind) {
+        errors.push(FieldError {
+            field: "writeKind".to_string(),
+            message: format!(
+                "書込みの種類は {} のいずれかです",
+                ALLOWED_WRITE_KINDS.join(", ")
+            ),
+        });
+    } else if write_kind == WRITE_KIND_HEARTBEAT
+        && !(input.writable && input.tag_kind != DB_TAG_KIND)
+    {
+        errors.push(FieldError {
+            field: "writeKind".to_string(),
+            message: "生存信号（heartbeat）は書き込み可のタグにだけ設定できます".to_string(),
+        });
     }
 
     if !errors.is_empty() {
@@ -1674,6 +1724,7 @@ pub fn parse_tag_address(
         decimals: default_decimals(),
         enabled: true,
         writable: false,
+        write_kind: None,
         tag_kind: probe.tag_kind.to_string(),
         expression: None,
         retain: false,
@@ -1879,6 +1930,7 @@ fn column_map() -> ColumnMap {
         .column("decimals", "decimals")
         .column("enabled", "enabled")
         .column("writable", "writable")
+        .column("writeKind", "write_kind")
         .column("tagKind", "tag_kind")
         .column("expression", "expression")
         .column("retain", "retain")
@@ -1888,7 +1940,7 @@ fn column_map() -> ColumnMap {
 const RESOURCE: &str = "tags";
 const COLUMNS: &str = "id, name, comment, collection_group_id, address, data_type, string_length, \
      string_encoding, raw_lo, raw_hi, eng_lo, eng_hi, unit, decimals, enabled, \
-     writable, tag_kind, expression, retain, revision";
+     writable, write_kind, tag_kind, expression, retain, revision";
 const FK_MESSAGE: &str = "指定された収集グループが見つかりません";
 /// UNIQUE-violation message for `tags.name` (migration
 /// `0011_tags_unique_name_per_group.sql`, 2026-08-31 オーナー決定:
@@ -1909,8 +1961,8 @@ fn insert_tag_sql() -> String {
         "INSERT INTO tags (\
             name, comment, collection_group_id, address, data_type, string_length, \
             string_encoding, raw_lo, raw_hi, eng_lo, eng_hi, unit, decimals, enabled, \
-            writable, tag_kind, expression, retain\
-         ) VALUES (?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            writable, write_kind, tag_kind, expression, retain\
+         ) VALUES (?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          RETURNING {COLUMNS}"
     )
 }
@@ -1938,7 +1990,7 @@ fn update_tag_sql(with_expected_revision: bool) -> String {
             name = ?, comment = COALESCE(?, comment), collection_group_id = ?, address = ?, data_type = ?, \
             string_length = ?, string_encoding = ?, raw_lo = ?, raw_hi = ?, eng_lo = ?, eng_hi = ?, unit = ?, decimals = ?, \
             enabled = ?, \
-            writable = ?, tag_kind = ?, expression = ?, retain = ?, revision = revision + 1 \
+            writable = ?, write_kind = ?, tag_kind = ?, expression = ?, retain = ?, revision = revision + 1 \
          {where_clause} RETURNING {COLUMNS}"
     )
 }
@@ -1948,6 +2000,22 @@ fn update_tag_sql(with_expected_revision: bool) -> String {
 /// [`TagService::update_tx`] to tell apart "no such tag" from "the tag
 /// exists but `expected_revision` was stale" after a
 /// [`update_tag_sql`]-with-lock `UPDATE` returns zero rows.
+/// #1502 段 1a: an update that omits `writeKind` keeps the stored value, so
+/// validation ("heartbeat needs writable") sees the merged result.
+async fn fill_write_kind(
+    connection: &mut SqliteConnection,
+    id: i64,
+    input: &mut TagInput,
+) -> Result<(), sqlx::Error> {
+    if input.write_kind.is_none() {
+        input.write_kind = sqlx::query_scalar("SELECT write_kind FROM tags WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn fetch_tag_row(
     connection: &mut SqliteConnection,
     id: i64,
@@ -1983,6 +2051,7 @@ impl Tag {
             decimals: self.decimals,
             enabled: self.enabled,
             writable: self.writable,
+            write_kind: Some(self.write_kind.clone()),
             tag_kind: self.tag_kind.clone(),
             expression: self.expression.clone(),
             retain: self.retain,
@@ -2481,6 +2550,7 @@ impl TagService {
             .bind(input.decimals)
             .bind(input.enabled)
             .bind(validated.writable)
+            .bind(input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL))
             .bind(&input.tag_kind)
             .bind(&input.expression)
             .bind(input.retain)
@@ -2520,6 +2590,7 @@ impl TagService {
             .bind(input.decimals)
             .bind(input.enabled)
             .bind(validated.writable)
+            .bind(input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL))
             .bind(&input.tag_kind)
             .bind(&input.expression)
             .bind(input.retain)
@@ -2552,7 +2623,7 @@ impl TagService {
     /// see [`Self::create`]); a revision conflict is still folded into
     /// `BantoError::Other` with the same message, and any error drops (rolls
     /// back) the transaction. The legacy ([`Self::new`]) path is unchanged.
-    pub async fn update(&self, id: i64, input: TagInput) -> Result<Tag, BantoError> {
+    pub async fn update(&self, id: i64, mut input: TagInput) -> Result<Tag, BantoError> {
         if self.registry.is_some() {
             return match self.update_checked(id, input).await {
                 Ok(tag) => Ok(tag),
@@ -2562,6 +2633,17 @@ impl TagService {
                         .to_string(),
                 )),
             };
+        }
+        {
+            // #1502 段 1a: 省略された writeKind は保存済みの値を保つ。
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(banto_storage::storage_error)?;
+            fill_write_kind(&mut conn, id, &mut input)
+                .await
+                .map_err(banto_storage::storage_error)?;
         }
         let mut validated = validate_tag_input(&input, self.rules())?;
         let placement = validate_tag_kind_placement(&self.pool, &input, Some(id)).await?;
@@ -2597,6 +2679,7 @@ impl TagService {
             .bind(input.decimals)
             .bind(input.enabled)
             .bind(validated.writable)
+            .bind(input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL))
             .bind(&input.tag_kind)
             .bind(&input.expression)
             .bind(input.retain)
@@ -2655,8 +2738,12 @@ impl TagService {
         &self,
         connection: &mut SqliteConnection,
         id: i64,
-        input: TagInput,
+        mut input: TagInput,
     ) -> Result<Tag, TagUpdateError> {
+        // #1502 段 1a: 省略された writeKind は保存済みの値を保つ。
+        fill_write_kind(connection, id, &mut input)
+            .await
+            .map_err(banto_storage::storage_error)?;
         let mut validated = validate_tag_input(&input, self.rules())?;
         let placement =
             placement_for_update_tx(connection, self.registry.as_deref(), id, &input).await?;
@@ -2686,6 +2773,7 @@ impl TagService {
             .bind(input.decimals)
             .bind(input.enabled)
             .bind(validated.writable)
+            .bind(input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL))
             .bind(&input.tag_kind)
             .bind(&input.expression)
             .bind(input.retain)
@@ -2821,6 +2909,14 @@ impl TagService {
         connection: &mut SqliteConnection,
         updates: &[(i64, TagInput)],
     ) -> Result<BatchTagUpdateOutcome, BantoError> {
+        // #1502 段 1a: 省略された writeKind は保存済みの値を保つ（検証の前に埋める）。
+        let mut merged: Vec<(i64, TagInput)> = updates.to_vec();
+        for (id, input) in merged.iter_mut() {
+            fill_write_kind(connection, *id, input)
+                .await
+                .map_err(banto_storage::storage_error)?;
+        }
+        let updates: &[(i64, TagInput)] = &merged;
         let mut row_errors: Vec<Vec<FieldError>> = vec![Vec::new(); updates.len()];
         let mut validated: Vec<Option<ValidatedTag>> = Vec::with_capacity(updates.len());
 
@@ -3056,6 +3152,7 @@ impl TagService {
                 .bind(input.decimals)
                 .bind(input.enabled)
                 .bind(value.writable)
+                .bind(input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL))
                 .bind(&input.tag_kind)
                 .bind(&input.expression)
                 .bind(input.retain)
@@ -3429,6 +3526,7 @@ impl TagService {
                 .bind(input.decimals)
                 .bind(input.enabled)
                 .bind(value.writable)
+                .bind(input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL))
                 .bind(&input.tag_kind)
                 .bind(&input.expression)
                 .bind(input.retain)
@@ -3720,6 +3818,7 @@ impl TagService {
                 .bind(input.decimals)
                 .bind(input.enabled)
                 .bind(validated.writable)
+                .bind(input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL))
                 .bind(&input.tag_kind)
                 .bind(&input.expression)
                 .bind(input.retain)
@@ -3857,6 +3956,7 @@ mod tests {
             decimals: 0,
             enabled: true,
             writable: false,
+            write_kind: None,
             tag_kind: PLC_TAG_KIND.to_string(),
             expression: None,
             retain: false,
@@ -5164,6 +5264,90 @@ mod tests {
                 .await
                 .expect("fetch string_encoding");
         assert_eq!(encoding, "utf8");
+    }
+
+    /// #1502 段 1a: `write_kind` は既定 `normal`。`heartbeat` は書き込み可のタグで
+    /// 作成・更新・取得を往復し、JSON は `writeKind`。
+    #[tokio::test]
+    async fn write_kind_defaults_to_normal_and_round_trips_heartbeat_on_a_writable_tag() {
+        let (svc, group_id) = setup().await;
+        let plain = svc
+            .create(sample_input("Plain", group_id))
+            .await
+            .expect("create");
+        assert_eq!(plain.write_kind, "normal");
+
+        let mut input = sample_input("Beat", group_id);
+        input.writable = true;
+        input.write_kind = Some("heartbeat".to_string());
+        let created = svc.create(input.clone()).await.expect("heartbeat create");
+        assert_eq!(created.write_kind, "heartbeat");
+        let fetched = svc.get(created.id).await.expect("get");
+        assert_eq!(fetched.write_kind, "heartbeat");
+        let json = serde_json::to_value(&fetched).expect("serialize");
+        assert_eq!(json["writeKind"], json!("heartbeat"));
+
+        input.write_kind = Some("normal".to_string());
+        let updated = svc.update(created.id, input).await.expect("update");
+        assert_eq!(updated.write_kind, "normal");
+        let list = svc.list(ListParams::default()).await.expect("list").rows;
+        assert!(list.iter().all(|tag| tag.write_kind == "normal"));
+    }
+
+    /// #1502 段 1a: `heartbeat` は書き込み不可のタグには付けられない（作成・更新とも
+    /// `writeKind` の field error）。知らない値も断る。
+    #[tokio::test]
+    async fn heartbeat_is_refused_on_a_non_writable_tag_and_unknown_kinds_are_refused() {
+        let (svc, group_id) = setup().await;
+        let mut input = sample_input("Beat", group_id);
+        input.write_kind = Some("heartbeat".to_string());
+        let err = svc.create(input.clone()).await.unwrap_err();
+        match err {
+            BantoError::Validation { field_errors } => {
+                assert_eq!(field_errors.len(), 1);
+                assert_eq!(field_errors[0].field, "writeKind");
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+
+        input.writable = true;
+        let created = svc.create(input.clone()).await.expect("writable heartbeat");
+        input.writable = false;
+        let err = svc.update(created.id, input.clone()).await.unwrap_err();
+        assert!(matches!(err, BantoError::Validation { .. }));
+
+        input.writable = true;
+        input.write_kind = Some("pulse".to_string());
+        let err = svc.update(created.id, input).await.unwrap_err();
+        assert!(matches!(err, BantoError::Validation { .. }));
+    }
+
+    /// 0030 の SQL `CHECK` は、サービスを通さない行でも `normal`・`heartbeat` 以外を断り、
+    /// 列を省いた行は `normal`。
+    #[tokio::test]
+    async fn the_write_kind_column_defaults_to_normal_and_its_check_refuses_unknown_values() {
+        let (svc, group_id) = setup().await;
+        sqlx::query(
+            "INSERT INTO tags (name, collection_group_id, address, data_type) \
+             VALUES ('legacy', ?, '40001', 'i16')",
+        )
+        .bind(group_id)
+        .execute(&svc.pool)
+        .await
+        .expect("insert without write_kind");
+        let kind: String = sqlx::query_scalar("SELECT write_kind FROM tags WHERE name = 'legacy'")
+            .fetch_one(&svc.pool)
+            .await
+            .expect("fetch write_kind");
+        assert_eq!(kind, "normal");
+        assert!(sqlx::query(
+            "INSERT INTO tags (name, collection_group_id, address, data_type, write_kind) \
+             VALUES ('bad', ?, '40002', 'i16', 'pulse')",
+        )
+        .bind(group_id)
+        .execute(&svc.pool)
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -7162,6 +7346,7 @@ mod tests {
                 "revision",
                 "string_encoding",
                 "comment",
+                "write_kind",
             ]
         );
 
@@ -7187,6 +7372,7 @@ mod tests {
                 decimals: 2,
                 enabled: false,
                 writable: true,
+                write_kind: "normal".to_string(),
                 tag_kind: "plc".to_string(),
                 expression: None,
                 retain: true,

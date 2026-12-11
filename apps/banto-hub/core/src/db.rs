@@ -73,6 +73,11 @@
 //! - `0114_hub_clock_sync_hold.sql`（#1507 レビュー、2026-12-10）は、`hub_clock_sync` に
 //!   時計合わせの保留の印 `held_reason`・`held_at` と向け先の版 `target_version` を足したもの（`ADD COLUMN`。接続の
 //!   向け先が変わると立ち、時計合わせの設定の保存で解く。`crate::clock_sync`）。
+//! - `0115_hub_write_audit_heartbeat.sql`（#1502 段 1a、2026-12-11）は、生存信号の書込みの行
+//!   のため `hub_write_audit.action` の CHECK に `heartbeat` を足したもの（0113 と同じ表の
+//!   作り直し。列・索引・トリガは全部写す。試験
+//!   `existing_audit_rows_survive_the_0115_rebuild_and_heartbeat_is_accepted`）。
+//!   タグ側の `tags.write_kind` は共有 crate の `banto-tags` の 0030。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -510,7 +515,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112, 113, 114
+                110, 111, 112, 113, 114, 115
             ]
         );
     }
@@ -641,7 +646,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112, 113, 114
+                110, 111, 112, 113, 114, 115
             ]
         );
         let pending_id: Option<String> =
@@ -732,6 +737,7 @@ mod tests {
                 || name_text.starts_with("0111_")
                 || name_text.starts_with("0112_")
                 || name_text.starts_with("0113_")
+                || name_text.starts_with("0115_")
             {
                 continue;
             }
@@ -847,6 +853,7 @@ mod tests {
                 || name_text.starts_with("0111_")
                 || name_text.starts_with("0112_")
                 || name_text.starts_with("0113_")
+                || name_text.starts_with("0115_")
             {
                 continue;
             }
@@ -933,6 +940,7 @@ mod tests {
             if name_text.starts_with("0111_")
                 || name_text.starts_with("0112_")
                 || name_text.starts_with("0113_")
+                || name_text.starts_with("0115_")
             {
                 continue;
             }
@@ -996,7 +1004,10 @@ mod tests {
             let entry = entry.unwrap();
             let name = entry.file_name();
             let name_text = name.to_string_lossy();
-            if name_text.starts_with("0112_") || name_text.starts_with("0113_") {
+            if name_text.starts_with("0112_")
+                || name_text.starts_with("0113_")
+                || name_text.starts_with("0115_")
+            {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -1121,7 +1132,9 @@ mod tests {
         for entry in std::fs::read_dir(&source).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0113_") {
+            if name.to_string_lossy().starts_with("0113_")
+                || name.to_string_lossy().starts_with("0115_")
+            {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -1189,7 +1202,9 @@ mod tests {
         for entry in std::fs::read_dir(&source).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0113_") {
+            if name.to_string_lossy().starts_with("0113_")
+                || name.to_string_lossy().starts_with("0115_")
+            {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -1348,6 +1363,147 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(leftover, 0);
+        pool.close().await;
+    }
+
+    /// #1502 段 1a: `0115` は `hub_write_audit.action` の CHECK に `heartbeat` を足す
+    /// 表の作り直し。0114 までを適用済みの DB が 0115 を取り、既存の行（0113 の列・
+    /// `change_seq` まで）が残り、`heartbeat` の行が入り、知らない `action` は断られ、
+    /// トリガ・索引・AUTOINCREMENT が続くことを確かめる。
+    #[tokio::test]
+    async fn existing_audit_rows_survive_the_0115_rebuild_and_heartbeat_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_set = dir.path().join("migrations-before-0115");
+        std::fs::create_dir(&old_set).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("0115_") {
+                continue;
+            }
+            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
+        }
+
+        let db_path = dir.path().join("registry.sqlite3");
+        let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
+        let mut old = sqlx::migrate::Migrator::new(old_set.as_path())
+            .await
+            .unwrap();
+        old.dangerous_set_table_name(MIGRATIONS_TABLE);
+        old.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+             api_key_prefix_snapshot, tag_id, external_name_snapshot, action, result, \
+             correlation_id, operator_claim) \
+             VALUES ('rest', 7, 'mes', 'bh_abc', 10, 'line.t', 'write', 'ok', 'c-1', 'yamada')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO hub_write_audit (channel, actor_username, actor_id, actor_kind, \
+             tag_id, external_name_snapshot, action, result) \
+             VALUES ('admin_ui', 'admin', 1, 'account', 10, 'line.t', 'write', 'ok')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = init_db(&db_path)
+            .await
+            .expect("an existing DB must take 0115 on the next startup");
+        type Row = (
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, channel, api_key_id, api_key_prefix_snapshot, correlation_id, \
+             change_seq, actor_username FROM hub_write_audit ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    1,
+                    "rest".to_string(),
+                    Some(7),
+                    Some("bh_abc".to_string()),
+                    Some("c-1".to_string()),
+                    Some(1),
+                    None
+                ),
+                (
+                    2,
+                    "admin_ui".to_string(),
+                    None,
+                    None,
+                    None,
+                    Some(2),
+                    Some("admin".to_string())
+                ),
+            ]
+        );
+
+        let heartbeat = "INSERT INTO hub_write_audit (channel, api_key_id, api_key_name_snapshot, \
+             tag_id, external_name_snapshot, action, result) \
+             VALUES ('rest', 7, 'mes', 10, 'line.t', ?, 'ok') RETURNING id";
+        let id: i64 = sqlx::query_scalar(heartbeat)
+            .bind("heartbeat")
+            .fetch_one(&pool)
+            .await
+            .expect("action = 'heartbeat' is accepted from 0115");
+        assert_eq!(id, 3, "AUTOINCREMENT continues after the copied ids");
+        let seq: Option<i64> =
+            sqlx::query_scalar("SELECT change_seq FROM hub_write_audit WHERE id = 3")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(seq, Some(3), "the insert trigger survives the rebuild");
+        assert!(
+            sqlx::query_scalar::<_, i64>(heartbeat)
+                .bind("bogus")
+                .fetch_one(&pool)
+                .await
+                .is_err(),
+            "an unknown action is still refused"
+        );
+        // 0113 の CHECK（主体は API キーか管理 UI のどちらか）は残っている。
+        assert!(
+            sqlx::query(
+                "INSERT INTO hub_write_audit (channel, api_key_id, tag_id, \
+                 external_name_snapshot, action, result) \
+                 VALUES ('admin_ui', 1, 10, 'line.t', 'heartbeat', 'ok')",
+            )
+            .execute(&pool)
+            .await
+            .is_err(),
+            "the principal CHECK survives"
+        );
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'hub_write_audit' AND name LIKE 'idx_%' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            vec![
+                "idx_hub_write_audit_change_seq",
+                "idx_hub_write_audit_tag",
+                "idx_hub_write_audit_ts"
+            ]
+        );
         pool.close().await;
     }
 

@@ -201,6 +201,7 @@ mod tests {
             decimals: 1,
             enabled: true,
             writable: true,
+            write_kind: "normal".to_string(),
             tag_kind: "plc".into(),
             expression: None,
             retain: false,

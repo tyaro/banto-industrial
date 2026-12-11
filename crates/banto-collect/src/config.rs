@@ -462,7 +462,7 @@ impl RegistrySnapshot {
         let tags = sqlx::query_as::<_, Tag>(
             "SELECT id, name, comment, collection_group_id, address, data_type, \
              string_length, string_encoding, raw_lo, raw_hi, eng_lo, eng_hi, unit, decimals, \
-             enabled, writable, tag_kind, expression, retain, revision FROM tags ORDER BY id",
+             enabled, writable, write_kind, tag_kind, expression, retain, revision FROM tags ORDER BY id",
         )
         .fetch_all(&mut *connection)
         .await
@@ -1442,6 +1442,7 @@ pub(crate) mod tests {
             decimals: 0,
             enabled: true,
             writable: false,
+            write_kind: None,
             tag_kind: "plc".to_string(),
             expression: None,
             retain: false,
@@ -2901,6 +2902,7 @@ pub(crate) mod tests {
             decimals: 0,
             enabled: true,
             writable: false,
+            write_kind: "normal".to_string(),
             tag_kind: "plc".to_string(),
             expression: None,
             retain: false,
