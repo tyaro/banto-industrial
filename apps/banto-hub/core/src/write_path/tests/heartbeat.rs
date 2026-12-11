@@ -1011,3 +1011,94 @@ async fn heartbeat_is_refused_when_the_live_session_is_not_the_db_target() {
     assert_eq!((current.ok_count, current.last_value), (1, Some(3.0)));
     assert_eq!(current.consecutive_failures, 0);
 }
+
+/// PR #1524 のレビュー P2(write_path.rs の書込み先の照合): 生存信号のタグの番地を変えて設定の
+/// 反映に失敗すると、catalog は前の番地に戻り、DB には新しい番地が残る。送るのは catalog の
+/// 番地なので、そのまま書くと「前の番地へ書いた成功」が新しい番地の書込み先の状態に入って
+/// しまう。送るのに使う一組(DB)と catalog が揃っていなければ送らず(409
+/// `write_target_changed`)、新しい番地の書込み先の失敗として数える。前の番地の成功も今の
+/// 状態としては見せない。反映し直せば、次の成功がその書込み先の最初の成功になる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_is_refused_when_the_tag_row_is_not_the_applied_catalog() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    assert!(env.beat(&k, 1.0).await.result.is_ok());
+    assert_eq!(env.current_snapshot().await.ok_count, 1);
+    let sent = env.seen_count();
+
+    // 反映に失敗した後と同じ: DB の行だけが新しい番地(catalog とセッションは前のまま)。
+    sqlx::query("UPDATE tags SET address = '40021', revision = revision + 1 WHERE id = ?")
+        .bind(env.hb_tag_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        super::catalog_entry_by_id(&env.manager, env.hb_tag_id)
+            .unwrap()
+            .address,
+        "40020",
+        "the catalog still has the old address"
+    );
+
+    // 前の番地の成功は、新しい番地の書込み先の状態としては見せない。
+    let before = env.current_snapshot().await;
+    assert_eq!((before.last_ok_at.as_deref(), before.ok_count), (None, 0));
+
+    let refused = env.beat(&k, 2.0).await;
+    assert!(
+        matches!(refused.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        refused.result
+    );
+    assert!(refused.audit_id.is_some(), "the refusal leaves a row");
+    assert_eq!(env.seen_count(), sent, "nothing reached the old address");
+    let rows = env.rows().await;
+    let last = rows.last().unwrap();
+    assert_eq!((last.0.as_str(), last.1.as_str()), ("heartbeat", "failed"));
+    let current = env.current_snapshot().await;
+    assert_eq!((current.last_ok_at.as_deref(), current.ok_count), (None, 0));
+    assert_eq!(current.consecutive_failures, 1);
+    assert_eq!(current.last_value, None);
+
+    // 反映し直すと(catalog が DB の番地になる)書ける。新しい書込み先の最初の成功。
+    env.commit().await;
+    let recovered = env.beat(&k, 3.0).await;
+    assert!(recovered.result.is_ok(), "{:?}", recovered.result);
+    assert_eq!(env.seen_count(), sent + 1);
+    let current = env.current_snapshot().await;
+    assert_eq!((current.ok_count, current.last_value), (1, Some(3.0)));
+    assert_eq!(current.consecutive_failures, 0);
+    let rows = env.rows().await;
+    assert_eq!(reason(&rows.last().unwrap().2), "first");
+}
+
+/// PR #1524 のレビュー P2: catalog に無い欄(スケーリング)は送るときも DB のタグの行から取る
+/// ので、DB だけが変わった状態で書いても、送った中身と状態をひも付ける書込み先(DB の行)は
+/// 同じ。送り、成功はその書込み先(前の成功とは別の書込み先)の最初の成功になる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_takes_fields_outside_the_catalog_from_the_same_db_row_it_binds_to() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    assert!(env.beat(&k, 1.0).await.result.is_ok());
+
+    sqlx::query(
+        "UPDATE tags SET raw_lo = 0, raw_hi = 100, eng_lo = 0, eng_hi = 10, \
+         revision = revision + 1 WHERE id = ?",
+    )
+    .bind(env.hb_tag_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(env.current_snapshot().await.ok_count, 0);
+
+    let ok = env.beat(&k, 2.0).await;
+    assert!(ok.result.is_ok(), "{:?}", ok.result);
+    assert_eq!(
+        env.seen.lock().unwrap().last().cloned(),
+        Some(Value::F64(20.0)),
+        "the scaling of the DB row is what was sent"
+    );
+    let current = env.current_snapshot().await;
+    assert_eq!((current.ok_count, current.last_value), (1, Some(2.0)));
+    assert_eq!(reason(&env.rows().await.last().unwrap().2), "first");
+}

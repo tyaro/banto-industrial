@@ -878,7 +878,9 @@ fn heartbeat_target_id(
 
 /// #1502 段 1b(PR #1524 のレビュー P2): `GET /api/heartbeats` が読むときの、タグの今の
 /// 書込み先。管理 UI の `GET /api/tags/{id}/write-target` と同じ一組([`read_write_set`])を
-/// DB から読んで作る。読めなければ `None`(状態は空として返す)。世代は DB を読む前に読み、
+/// DB から読んで作る(書込みの経路も送るのに使う一組を DB から読み、catalog・生きている
+/// セッションと揃っているときだけ送るので、成功の状態の書込み先と同じ作り方になる。
+/// DB と catalog がずれている間は、その書込み先の失敗だけが入る)。読めなければ `None`(状態は空として返す)。世代は DB を読む前に読み、
 /// 読んだ後にもう一度読む(運転のモードは DB と一緒に試行ごとに読む)。DB と運転のモードを読んでいる間に世代が進んでいたら(A → B → A と戻っても)、
 /// 読んだ設定と世代の組は確かでないので読み直す。[`HEARTBEAT_TARGET_READ_ATTEMPTS`] 回とも
 /// 進んだら `None`(状態を見せない)。
@@ -1061,6 +1063,14 @@ impl WriteSet {
             && entry.tag_kind == self.tag_row.tag_kind
             && entry.simulation == self.owner.simulation
             && entry.name == self.tag_row.name
+    }
+
+    /// #1502 段 1b(PR #1524 のレビュー P2): 生存信号として送るときの照合。[`Self::matches_catalog`]
+    /// に加えて、生存信号として扱うか(catalog の `heartbeat`)も DB のタグの行の `write_kind` と
+    /// 揃っていること。
+    fn matches_heartbeat_catalog(&self, entry: &crate::hub::TagEntry) -> bool {
+        self.matches_catalog(entry)
+            && entry.heartbeat == (self.tag_row.write_kind == banto_tags::WRITE_KIND_HEARTBEAT)
     }
 
     /// DB の一組で見た関門(タグそのもの → プロトコル)。書けなければ理由の語(§7.1、GET の
@@ -1843,10 +1853,37 @@ async fn execute_write_gated(
 
     // tag_row の読み込みも元の位置(gate 7 の後・gate 8 の前)に戻す。#1280: 管理 UI は
     // 照合したタグの行をそのまま使い、読み直さない。
-    let (tag_row, expected_target) = match verified {
+    //
+    // #1502 段 1b(PR #1524 のレビュー P2、docs/hub/hub-heartbeat-write-design.md §6.1):
+    // 生存信号も管理 UI と同じ規則で送る。送るのに使う一組([`read_write_set`]、DB の 1 つの
+    // 読み取り)を一度だけ読み、(1) catalog の項目(関門と番地・型・模擬を catalog から読んだ)が
+    // その一組と揃っていること([`WriteSet::matches_heartbeat_catalog`])、(2) 生きている broker の
+    // セッションがその接続の行の指紋で始まったこと(broker が送る前に比べる)を求め、揃って
+    // いれば送るのに使う残り(接続の行・スケーリング・文字列の長さと符号化)もその一組から取る。
+    // 状態をひも付ける書込み先([`heartbeat_target_id`])も同じ一組から作るので、「成功」は
+    // いつも実際に送った先のもの。揃っていなければ送らず、その書込み先の失敗
+    // (`write_target_changed`)として数える(設定の反映に失敗して前の catalog・セッションに
+    // 戻ったときなど)。通常の API キーの書込みは今までどおり照合しない。
+    let mut heartbeat_not_applied = false;
+    let (tag_row, expected_target, heartbeat_identity) = match verified {
         Some(set) => {
             let expected = set.connection_fingerprint();
-            (set.tag_row, expected)
+            (set.tag_row, expected, None)
+        }
+        None if heartbeat_writer.is_some() => {
+            let set = read_write_set(deps.manager, resolved.tag_id, collection_mode).await?;
+            heartbeat_not_applied = !set.matches_heartbeat_catalog(&resolved.entry);
+            let identity = heartbeat_target_id(
+                set.conn.as_ref(),
+                &set.tag_row,
+                set.target,
+                set.all_simulation,
+                heartbeat_generation,
+            );
+            let expected = set.connection_fingerprint();
+            resolved.target = set.target;
+            resolved.conn = set.conn;
+            (set.tag_row, expected, Some(identity))
         }
         None => {
             let tag_row = deps
@@ -1855,20 +1892,7 @@ async fn execute_write_gated(
                 .get(resolved.tag_id)
                 .await
                 .map_err(map_registry_error)?;
-            // #1502 段 1b(PR #1524 のレビュー P2、docs/hub/hub-heartbeat-write-design.md §6.1):
-            // 生存信号は、状態をひも付ける書込み先([`heartbeat_target_id`])と同じ DB の接続の行
-            // から、管理 UI と同じ作り方(`crate::write_target::connection_fingerprint`)で指紋を
-            // 作って broker に載せる。生きているセッションが別の設定で始まったもの(設定の
-            // 反映に失敗して前のセッションに戻ったときなど)なら送らず、`TargetChanged` の失敗に
-            // なる(DB の書込み先へ書いた成功として残さない)。通常の API キーの書込みは今までどおり
-            // 照合しない。
-            let expected = heartbeat_writer.and(resolved.conn.as_ref()).map(|conn| {
-                crate::write_target::connection_fingerprint(
-                    conn,
-                    resolved.target.map(WriteTarget::as_str),
-                )
-            });
-            (tag_row, expected)
+            (tag_row, None, None)
         }
     };
 
@@ -1926,6 +1950,11 @@ async fn execute_write_gated(
     // #898: internal タグと防御的な拒否は broker を通らないので `failed`
     // (`From<WriteRejection>`)。PLC タグだけが `uncertain` になりうる。
     let outcome: Result<(), PlcWriteFailure> = match &converted {
+        // #1502 段 1b: catalog と DB の一組が揃っていない生存信号は送らない(上の照合)。
+        _ if heartbeat_not_applied => Err(PlcWriteFailure {
+            rejection: WriteRejection::WriteTargetChanged(SETTINGS_NOT_APPLIED_DETAIL.to_string()),
+            audit: WriteAuditResult::Failed,
+        }),
         ConvertedValue::Numeric(data_type, value) => {
             if let Some(conn) = &resolved.conn {
                 write_plc_tag(
@@ -1989,7 +2018,7 @@ async fn execute_write_gated(
     // see `write_target_detail`. A successful simulated write therefore
     // leaves `{"target":"simulator"}` behind rather than a NULL detail.
     let failure_detail = outcome.as_ref().err().and_then(WriteRejection::detail);
-    match (audit_id, heartbeat_writer) {
+    match (audit_id, heartbeat_writer.zip(heartbeat_identity)) {
         (Some(audit_id), _) => {
             let detail = write_target_detail(resolved.target, failure_detail.as_deref());
             if let Err(err) = deps
@@ -2000,7 +2029,7 @@ async fn execute_write_gated(
                 eprintln!("banto-hub: 書き込み監査の確定に失敗しました: {err}");
             }
         }
-        (None, Some(ctx)) => {
+        (None, Some((ctx, identity))) => {
             *audit_id_out = record_heartbeat_outcome(
                 deps,
                 principal,
@@ -2009,13 +2038,7 @@ async fn execute_write_gated(
                     tag_id: resolved.tag_id,
                     tag_name: &resolved.tag_name,
                     target: resolved.target,
-                    identity: heartbeat_target_id(
-                        resolved.conn.as_ref(),
-                        &tag_row,
-                        resolved.target,
-                        collection_mode == Some(RunMode::AllSimulation),
-                        heartbeat_generation,
-                    ),
+                    identity,
                 },
                 &converted,
                 &claim,
