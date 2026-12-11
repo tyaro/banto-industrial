@@ -890,3 +890,42 @@ async fn heartbeat_state_is_empty_when_the_target_switches_during_the_read() {
         HeartbeatSnapshot::default()
     );
 }
+
+/// PR #1524 のレビュー P2: 運転のモードも試行の中で読む。読んでいる間に「通常 → 全模擬」へ
+/// 切り替わった(本物と同じく世代が進む)ら、読み直した試行は新しいモードで書込み先を作り、
+/// 古いモードで作った `plc` を新しい世代で返さない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_target_rereads_the_run_mode_when_it_switches_during_the_read() {
+    let env = env().await;
+    let controller = Arc::new(crate::controller::CollectionController::new(Arc::clone(
+        &env.manager,
+    )));
+    controller
+        .set_mode(crate::controller::RunMode::Configured)
+        .await
+        .unwrap();
+    let before = env.manager.write_target_epoch();
+
+    let mut calls = 0;
+    let current = super::heartbeat_current_target_with(
+        &env.manager,
+        Some(controller.as_ref()),
+        env.hb_tag_id,
+        || {
+            calls += 1;
+            if calls == 1 {
+                // 停止中なのでその場で切り替わる(`set_mode_locked` が世代を進める)。
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(controller.set_mode(crate::controller::RunMode::AllSimulation))
+                })
+                .unwrap();
+            }
+        },
+    )
+    .await
+    .expect("the second read is stable");
+    assert_eq!(calls, 2, "re-read once after the mode switch");
+    assert!(current.generation > before);
+    assert_eq!(current.kind, Some("simulator"), "{current:?}");
+}
