@@ -586,6 +586,11 @@ pub struct TagEntry {
     /// 元の型は丸めない（`MappedValue::from_number`）ので、合わない値は Bad になる。
     #[serde(skip)]
     pub raw_device_value: bool,
+    /// タグの `write_kind` が `heartbeat`（生存信号）か。**wire には出さない**（catalog の形は
+    /// 変えない）。API キーの単発の書込みの分かれ道（`crate::write_path`）と
+    /// `GET /api/heartbeats` の一覧のためだけに持つ（#1502 段 1b）。
+    #[serde(skip)]
+    pub heartbeat: bool,
 }
 
 /// Immutable snapshot of the external-name catalog, rebuilt from scratch on
@@ -788,6 +793,7 @@ fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
             comment: tag.comment.clone(),
             scaling: on_plc_connection.then(|| tag.scaling()).flatten(),
             raw_device_value: on_plc_connection && tag.scaling().is_none(),
+            heartbeat: tag.write_kind == banto_tags::WRITE_KIND_HEARTBEAT,
         });
     }
 

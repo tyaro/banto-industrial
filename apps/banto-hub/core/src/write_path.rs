@@ -475,6 +475,8 @@ impl WriteMeta {
 /// #1201: [`execute_write`] の結果。`audit_id` は監査の行(log-before-write の
 /// `insert_pending`)を作ったときだけ `Some` — つまり成功と、PLC へ送った後の失敗
 /// (`write_failed` など)。送る前の拒否(ゲート 1〜7・検証)と集約される `rejected` は `None`。
+/// #1502 段 1b: 生存信号の書込みは書く前の行を作らず、書いた後に節目か失敗の行を足したときだけ
+/// その行の id が入る(2 回目以降の成功は `None`)。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteOutcome {
     pub audit_id: Option<i64>,
@@ -800,6 +802,103 @@ fn write_target_detail(target: Option<WriteTarget>, failure: Option<&str>) -> Op
         (Some(target), None) => Some(json!({ "target": target.as_str() }).to_string()),
         (Some(target), Some(failure)) => {
             Some(json!({ "target": target.as_str(), "detail": failure }).to_string())
+        }
+    }
+}
+
+/// #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §4.1): 生存信号の節目の行の `detail`。
+/// 通常の成功の行の `detail`([`write_target_detail`]、PLC タグなら `{"target":...}`)に
+/// `reason` を足した JSON。書き手の変化のときは前のキーを `previous_api_key_id`・
+/// `previous_api_key_name`・`previous_api_key_prefix` に残す。
+fn heartbeat_milestone_detail(
+    target: Option<WriteTarget>,
+    milestone: &crate::heartbeat::HeartbeatMilestone,
+) -> String {
+    let mut detail = serde_json::Map::new();
+    if let Some(target) = target {
+        detail.insert("target".to_string(), json!(target.as_str()));
+    }
+    detail.insert("reason".to_string(), json!(milestone.reason()));
+    if let crate::heartbeat::HeartbeatMilestone::Changed {
+        previous_writer: Some(previous),
+        ..
+    } = milestone
+    {
+        detail.insert(
+            "previous_api_key_id".to_string(),
+            json!(previous.api_key_id),
+        );
+        detail.insert("previous_api_key_name".to_string(), json!(previous.name));
+        detail.insert(
+            "previous_api_key_prefix".to_string(),
+            json!(previous.prefix),
+        );
+    }
+    serde_json::Value::Object(detail).to_string()
+}
+
+/// [`record_heartbeat_outcome`] に渡す書込み先(`ResolvedWrite` は値変換で一部を手放した後)。
+struct HeartbeatTarget<'a> {
+    tag_id: i64,
+    tag_name: &'a str,
+    target: Option<WriteTarget>,
+}
+
+/// #1502 段 1b(§4.1・§6.1): 生存信号の書込みの結果を状態に入れ、節目(最初の成功・回復・
+/// 書き手の変化)か失敗・不確かのときだけ `action = 'heartbeat'` の行を 1 行足す。行の列は
+/// 通常の行と同じ(`detail` は成功なら [`heartbeat_milestone_detail`]、失敗なら通常の行と
+/// 同じ [`write_target_detail`])。どの行を残すかは状態の更新と同じロックの中で決まる
+/// (`crate::heartbeat`)。足した行の id を返す(呼び手の応答の `audit_id`)。監査の書込みに
+/// 失敗しても書込みの結果は変えず、ログに残す(§4.2、`set_result` の失敗の扱いと同じ)。
+#[allow(clippy::too_many_arguments)]
+async fn record_heartbeat_outcome(
+    deps: &WriteDeps<'_>,
+    principal: WritePrincipal<'_>,
+    ctx: &ApiKeyContext,
+    resolved: HeartbeatTarget<'_>,
+    converted: &ConvertedValue,
+    claim: &AuditClaim,
+    result: WriteAuditResult,
+    failure_detail: Option<&str>,
+) -> Option<i64> {
+    let heartbeats = deps.write_audit.heartbeats();
+    let detail = if result == WriteAuditResult::Ok {
+        let milestone = heartbeats.record_success(
+            resolved.tag_id,
+            crate::heartbeat::HeartbeatWriter {
+                api_key_id: ctx.id,
+                name: ctx.name.clone(),
+                prefix: ctx.prefix.clone(),
+            },
+            converted.as_audit_value(),
+        )?;
+        Some(heartbeat_milestone_detail(resolved.target, &milestone))
+    } else {
+        heartbeats.record_failure(
+            resolved.tag_id,
+            result.as_str(),
+            failure_detail.map(str::to_string),
+        );
+        write_target_detail(resolved.target, failure_detail)
+    };
+    let mut row = WriteAuditRow::new(
+        principal.audit(),
+        resolved.tag_id,
+        resolved.tag_name,
+        WriteAuditAction::Heartbeat,
+        result,
+    )
+    .with_value_requested_opt(converted.as_audit_value())
+    .with_value_requested_text(converted.as_audit_text())
+    .with_claim(claim);
+    if let Some(detail) = detail {
+        row = row.with_detail(detail);
+    }
+    match deps.write_audit.insert_row(&row).await {
+        Ok(id) => Some(id),
+        Err(err) => {
+            eprintln!("banto-hub: 書き込み監査(生存信号)の記録に失敗しました: {err}");
+            None
         }
     }
 }
@@ -1568,10 +1667,25 @@ async fn execute_write_gated(
         return Err(WriteRejection::WritesDisabled);
     }
 
+    // #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §3.2・§4): 生存信号のタグへの
+    // API キーの単発の書込みだけを生存信号として扱う。管理 UI の書込み(と、ここを通らない
+    // まとめ書き)は生存信号のタグでも通常の書込み。`Some` は書き手の API キー。
+    let heartbeat_writer = match principal {
+        WritePrincipal::ApiKey { ctx, .. } if resolved.entry.heartbeat => Some(ctx),
+        _ => None,
+    };
+
     // gate 6: レート制限(peek のみ - 実際の消費は gate 7 通過後)。
     // gate 7 より**前** - 元実装と同じ順序。
+    //
+    // #1502 段 1b(§5): 生存信号は通常の窓に数えず(peek も record もしない)、専用の上限
+    // (タグごとに 1 秒で 2 回)で、確かめと枠の確保を 1 つのロックの中で行う。取った枠は
+    // この後の関門で断っても返さない。超えたときの扱い(429・`trip`・`rate_limit_tripped`)は
+    // 通常と同じ下の分岐。
     let now = Instant::now();
-    let would_exceed = {
+    let would_exceed = if heartbeat_writer.is_some() {
+        !deps.write_audit.heartbeats().try_reserve(resolved.tag_id)
+    } else {
         let mut limiter = deps.rate_limiter.lock().await;
         limiter.would_exceed(resolved.tag_id, now)
     };
@@ -1657,31 +1771,40 @@ async fn execute_write_gated(
     // 先に作る、§6-3)。T20 ①a: 文字列書き込みは `value_requested` を NULL
     // にする(`ConvertedValue::as_audit_value`のdoc comment参照 - このモジュール
     // の doc comment 「気づいた設計上の問題」にも既知の限界として記載)。
-    let pending_row = WriteAuditRow::new(
-        principal.audit(),
-        resolved.tag_id,
-        resolved.tag_name.clone(),
-        WriteAuditAction::Write,
-        WriteAuditResult::Ok,
-    )
-    .with_value_requested_opt(converted.as_audit_value())
-    .with_value_requested_text(converted.as_audit_text())
-    .with_claim(&claim);
-    let audit_id = match deps.write_audit.insert_pending(&pending_row).await {
-        Ok(id) => id,
-        Err(err) => {
-            eprintln!("banto-hub: 書き込み監査(log-before-write)の記録に失敗しました: {err}");
-            return Err(WriteRejection::AuditWriteFailed);
-        }
-    };
-    *audit_id_out = Some(audit_id);
+    //
+    // #1502 段 1b(§4.2): 生存信号は書く前の行を作らない(成功の行を残さないので)。
+    // 書いた後に、節目か失敗のときだけ 1 行を足す(下の `record_heartbeat_outcome`)。
+    // 通常の窓の record もしない(§5)。
+    let audit_id = if heartbeat_writer.is_some() {
+        None
+    } else {
+        let pending_row = WriteAuditRow::new(
+            principal.audit(),
+            resolved.tag_id,
+            resolved.tag_name.clone(),
+            WriteAuditAction::Write,
+            WriteAuditResult::Ok,
+        )
+        .with_value_requested_opt(converted.as_audit_value())
+        .with_value_requested_text(converted.as_audit_text())
+        .with_claim(&claim);
+        let audit_id = match deps.write_audit.insert_pending(&pending_row).await {
+            Ok(id) => id,
+            Err(err) => {
+                eprintln!("banto-hub: 書き込み監査(log-before-write)の記録に失敗しました: {err}");
+                return Err(WriteRejection::AuditWriteFailed);
+            }
+        };
+        *audit_id_out = Some(audit_id);
 
-    // record はゲート通過後・物理書き込み前(§6 実装指示、
-    // `crate::write_rate` のモジュール doc comment 参照)。
-    {
-        let mut limiter = deps.rate_limiter.lock().await;
-        limiter.record(resolved.tag_id, now);
-    }
+        // record はゲート通過後・物理書き込み前(§6 実装指示、
+        // `crate::write_rate` のモジュール doc comment 参照)。
+        {
+            let mut limiter = deps.rate_limiter.lock().await;
+            limiter.record(resolved.tag_id, now);
+        }
+        Some(audit_id)
+    };
 
     // #1280 の試験だけの差し込み口(照合の後・送る前に変更を挟む)。製品のビルドには無い。
     #[cfg(test)]
@@ -1761,13 +1884,36 @@ async fn execute_write_gated(
     // see `write_target_detail`. A successful simulated write therefore
     // leaves `{"target":"simulator"}` behind rather than a NULL detail.
     let failure_detail = outcome.as_ref().err().and_then(WriteRejection::detail);
-    let detail = write_target_detail(resolved.target, failure_detail.as_deref());
-    if let Err(err) = deps
-        .write_audit
-        .set_result(audit_id, final_result, detail.as_deref())
-        .await
-    {
-        eprintln!("banto-hub: 書き込み監査の確定に失敗しました: {err}");
+    match (audit_id, heartbeat_writer) {
+        (Some(audit_id), _) => {
+            let detail = write_target_detail(resolved.target, failure_detail.as_deref());
+            if let Err(err) = deps
+                .write_audit
+                .set_result(audit_id, final_result, detail.as_deref())
+                .await
+            {
+                eprintln!("banto-hub: 書き込み監査の確定に失敗しました: {err}");
+            }
+        }
+        (None, Some(ctx)) => {
+            *audit_id_out = record_heartbeat_outcome(
+                deps,
+                principal,
+                ctx,
+                HeartbeatTarget {
+                    tag_id: resolved.tag_id,
+                    tag_name: &resolved.tag_name,
+                    target: resolved.target,
+                },
+                &converted,
+                &claim,
+                final_result,
+                failure_detail.as_deref(),
+            )
+            .await;
+        }
+        // 書く前の行を作らないのは生存信号だけ(通常の書込みは必ず `Some`)。
+        (None, None) => {}
     }
 
     outcome.map(|()| WriteOk {
@@ -2807,6 +2953,11 @@ impl WriteRejection {
 #[cfg(test)]
 #[path = "write_path/tests/admin_ui_target.rs"]
 mod admin_ui_target_tests;
+
+// #1502 段 1b: 生存信号の書込みの監査・状態・専用の上限。
+#[cfg(test)]
+#[path = "write_path/tests/heartbeat.rs"]
+mod heartbeat_tests;
 
 #[cfg(test)]
 mod tests {

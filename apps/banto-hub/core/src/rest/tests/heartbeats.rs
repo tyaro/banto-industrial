@@ -1,0 +1,110 @@
+use super::super::*;
+use super::common::{admin_get, admin_post, issue_api_key, test_env, v1_get};
+use tower::ServiceExt;
+
+// --- #1502 段 1b（docs/hub/hub-heartbeat-write-design.md §6.2・U1）: `GET /api/heartbeats` ---
+
+/// admin のセッションは生存信号のタグを全部（まだ書かれていないタグも null の行で）、API キーは
+/// `write:{外部名}` をちょうど持つタグだけを読める。通常のタグは出ない。admin でないセッションは
+/// 403、トークンが無ければ 401。
+#[tokio::test]
+async fn heartbeats_list_is_all_for_admin_and_scope_filtered_for_api_keys() {
+    let env = test_env().await;
+    let (router, token) = (&env.router, env.admin_token.as_str());
+    let (status, conn) = admin_post(
+        router,
+        "/api/plc-connections",
+        token,
+        json!({ "protocol": "modbus-tcp", "name": "hb-line", "settings": { "host": "127.0.0.1", "port": 15101 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conn:?}");
+    let (status, group) = admin_post(
+        router,
+        "/api/collection-groups",
+        token,
+        json!({ "name": "g", "plcConnectionId": conn["id"], "periodMs": 1000 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group:?}");
+    for (name, address, write_kind) in [
+        ("alive1", "40001", "heartbeat"),
+        ("alive2", "40002", "heartbeat"),
+        ("level", "40003", "normal"),
+    ] {
+        let (status, tag) = admin_post(
+            router,
+            "/api/tags",
+            token,
+            json!({
+                "name": name, "collectionGroupId": group["id"], "address": address,
+                "dataType": "u16", "writable": true, "writeKind": write_kind,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tag:?}");
+    }
+
+    let (status, all) = admin_get(router, "/api/heartbeats", token).await;
+    assert_eq!(status, StatusCode::OK, "{all:?}");
+    let names: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["externalName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["hb-line.g.alive1", "hb-line.g.alive2"]);
+    let row = &all[0];
+    assert!(row["tagId"].as_i64().is_some());
+    assert_eq!(row["okCount"], 0);
+    assert_eq!(row["consecutiveFailures"], 0);
+    for field in [
+        "writer",
+        "firstOkAt",
+        "lastOkAt",
+        "lastValue",
+        "lastFailure",
+        "secondsSinceLastOk",
+    ] {
+        assert!(row[field].is_null(), "{field}: {row}");
+    }
+
+    let (status, scoped) = issue_api_key(
+        router,
+        token,
+        "scada",
+        &["read", "write:hb-line.g.alive2", "write:hb-line.g.level"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{scoped:?}");
+    let (status, seen) = v1_get(router, scoped["key"].as_str().unwrap(), "/api/heartbeats").await;
+    assert_eq!(status, StatusCode::OK, "{seen:?}");
+    let names: Vec<&str> = seen
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["externalName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["hb-line.g.alive2"]);
+
+    let (status, reader) = issue_api_key(router, token, "reader", &["read"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{reader:?}");
+    let (status, none) = v1_get(router, reader["key"].as_str().unwrap(), "/api/heartbeats").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(none, json!([]));
+
+    let (status, _) = admin_get(router, "/api/heartbeats", &env.viewer_token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = v1_get(router, "bh_ZZZZZZZZ_unknown", "/api/heartbeats").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let response = router
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/api/heartbeats")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

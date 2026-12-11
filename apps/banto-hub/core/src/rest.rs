@@ -256,6 +256,7 @@ use tags::{TxTestHook, TX_TEST_HOOK};
 // 保留中の変更（pending changes）API と外部 DB 連携（Sink）API は
 // `rest/{pending_changes,sink}.rs` へ移した（docs/hub/driver/banto-hub-driver-refactor-plan.md §8.1）。
 // ルーターは composition から使うのでここで取り込む。
+mod heartbeats;
 mod ingest_bridge;
 mod pending_changes;
 mod sink;
@@ -1107,6 +1108,15 @@ fn api_router_with_controller_mode(
             api_keys.clone(),
             audit.clone(),
             manager.detached().clone(),
+        ))
+        // #1502 段 1b（docs/hub/hub-heartbeat-write-design.md §6.2）: 生存信号の状態の一覧
+        // `GET /api/heartbeats`。admin のセッションか API キー（`write:{外部名}` のタグだけ）を
+        // ハンドラが自前で確かめるので、`sink_admin_router` と同じく CSRF レイヤーの外側。
+        .merge(heartbeats::heartbeats_router(
+            manager.clone(),
+            write_audit.clone(),
+            api_keys.clone(),
+            auth.clone(),
         ))
         .merge(tag_space_router(
             manager,

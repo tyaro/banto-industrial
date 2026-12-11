@@ -1,0 +1,664 @@
+//! #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §7 の core の試験): 生存信号のタグへの
+//! 書込みの監査・状態・専用の上限。実機ではなく、届いた値を記録し、決まった生の値で失敗・
+//! 不確かを返す偽の Modbus のセッションで確かめる。上限の窓は `ManualClock` で進める
+//! (実時間を待たない)。
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use banto_driver_api::{
+    BoxFuture, ConnectContext, DeviceError, DriverBase, DriverEntry, DriverRegistry, FatalError,
+    ItemError, KindName, Session, SessionDriver, Settings, TagSpec, Value, WriteItem,
+};
+use banto_tags::{
+    CollectionGroupInput, CollectionGroupService, PlcConnectionInput, TagInput, TagService,
+};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+
+use super::{
+    admin_write_target, execute_write, execute_write_batch, ExternalChannel, RequestedValue,
+    WriteDeps, WriteMeta, WritePrincipal, WriteRejection,
+};
+use crate::api_keys::{ApiKeyContext, ApiKeysService};
+use crate::audit::AuditActor;
+use crate::broker_glue::{BrokerSimRegistry, HubDrivers, HubSessions};
+use crate::heartbeat::{HeartbeatRegistry, ManualClock};
+use crate::hub::CollectorManager;
+use crate::test_support::FakePlcDriver;
+use crate::write_audit::WriteAuditService;
+use crate::write_control::WriteControl;
+use crate::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
+
+/// この値を書くと、確かな失敗(機器の拒否)になる。
+const FAIL_RAW: f64 = 990.0;
+/// この値を書くと、結果の分からない書込みになる。
+const UNCERTAIN_RAW: f64 = 770.0;
+
+struct RecordingDriver {
+    inner: FakePlcDriver,
+    seen: Arc<Mutex<Vec<Value>>>,
+}
+
+impl DriverBase for RecordingDriver {
+    fn descriptor(&self) -> &banto_driver_api::DriverDescriptor {
+        self.inner.descriptor()
+    }
+    fn validate_config(&self, settings: &Settings) -> Vec<banto_driver_api::FieldError> {
+        self.inner.validate_config(settings)
+    }
+    fn parse_address(
+        &self,
+        text: &str,
+        kind: &banto_driver_api::TagKind,
+    ) -> Result<banto_driver_api::DriverAddress, banto_driver_api::AddressError> {
+        self.inner.parse_address(text, kind)
+    }
+    fn offset_address(
+        &self,
+        canonical: &str,
+        kind: &banto_driver_api::TagKind,
+        n: i64,
+    ) -> Result<String, banto_driver_api::AddressError> {
+        self.inner.offset_address(canonical, kind, n)
+    }
+    fn address_help(&self) -> String {
+        self.inner.address_help()
+    }
+    fn settings_schema(&self) -> banto_driver_api::SettingsSchema {
+        self.inner.settings_schema()
+    }
+    fn supported_kinds(&self) -> Vec<KindName> {
+        self.inner.supported_kinds()
+    }
+}
+
+impl SessionDriver for RecordingDriver {
+    fn connect(
+        &self,
+        _settings: &Settings,
+        _cx: ConnectContext,
+    ) -> BoxFuture<'static, Result<Box<dyn Session>, FatalError>> {
+        let seen = Arc::clone(&self.seen);
+        Box::pin(async move { Ok(Box::new(RecordingSession { seen }) as Box<dyn Session>) })
+    }
+}
+
+struct RecordingSession {
+    seen: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Session for RecordingSession {
+    fn read_batch<'a>(
+        &'a mut self,
+        specs: &'a [TagSpec],
+    ) -> BoxFuture<'a, Result<Vec<Result<Value, ItemError>>, FatalError>> {
+        Box::pin(async move { Ok(specs.iter().map(|_| Ok(Value::F64(0.0))).collect()) })
+    }
+
+    fn write_batch<'a>(
+        &'a mut self,
+        items: &'a [WriteItem],
+    ) -> BoxFuture<'a, Result<Vec<Result<(), ItemError>>, FatalError>> {
+        Box::pin(async move {
+            // 同時に来た要求が重なるように、少し待ってから答える。
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(items
+                .iter()
+                .map(|item| {
+                    self.seen.lock().unwrap().push(item.value.clone());
+                    if item.value == Value::F64(UNCERTAIN_RAW) {
+                        Err(ItemError::Indeterminate("偽: 応答が来ませんでした".into()))
+                    } else if item.value == Value::F64(FAIL_RAW) {
+                        Err(ItemError::Device(DeviceError::new(
+                            2,
+                            "偽: 機器が断りました",
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct Env {
+    pool: sqlx::SqlitePool,
+    manager: Arc<CollectorManager>,
+    seen: Arc<Mutex<Vec<Value>>>,
+    clock: Arc<ManualClock>,
+    api_keys: ApiKeysService,
+    write_audit: WriteAuditService,
+    write_control: WriteControl,
+    rate_limiter: AsyncMutex<WriteRateLimiter>,
+    events: broadcast::Sender<banto_server::ServerEvent>,
+    conn_id: i64,
+    /// 生存信号のタグ(`40020`、u16、スケーリングなし)。
+    hb_tag_id: i64,
+    /// 通常のタグ(`40030`、u16)。
+    normal_tag_id: i64,
+    _dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn deps(&self) -> WriteDeps<'_> {
+        WriteDeps {
+            manager: &self.manager,
+            collection_controller: None,
+            api_keys: &self.api_keys,
+            write_audit: &self.write_audit,
+            write_control: &self.write_control,
+            rate_limiter: &self.rate_limiter,
+            events: &self.events,
+        }
+    }
+
+    fn seen_count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    fn name(&self, tag_id: i64) -> String {
+        super::catalog_entry_by_id(&self.manager, tag_id)
+            .unwrap()
+            .external_name
+    }
+
+    async fn commit(&self) {
+        self.manager
+            .commit_catalog(
+                &banto_collect::RegistrySnapshot::load(&self.pool)
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn start_session(&self) {
+        let conn = self
+            .manager
+            .plc_connections()
+            .get(self.conn_id)
+            .await
+            .unwrap();
+        let handle = self.manager.sessions().ensure_connection(&conn).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.read(Vec::new()).await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session never connected"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// `write:{生存信号のタグ}`・`write:{通常のタグ}` を持つキーを発行する。
+    async fn key(&self, name: &str) -> ApiKeyContext {
+        let scopes = vec![
+            format!("write:{}", self.name(self.hb_tag_id)),
+            format!("write:{}", self.name(self.normal_tag_id)),
+        ];
+        let issued = self.api_keys.issue(name, scopes, None).await.unwrap();
+        ApiKeyContext {
+            id: issued.id,
+            name: issued.name,
+            prefix: issued.prefix,
+            scopes: issued.scopes,
+            last_used_at_ms: None,
+        }
+    }
+
+    async fn write(&self, ctx: &ApiKeyContext, tag_id: i64, value: f64) -> super::WriteOutcome {
+        execute_write(
+            &self.deps(),
+            WritePrincipal::ApiKey {
+                ctx,
+                channel: ExternalChannel::Rest,
+            },
+            &self.name(tag_id),
+            Some(RequestedValue::Num(value)),
+            &WriteMeta::default(),
+        )
+        .await
+    }
+
+    /// 窓を空けてから書く(1 秒ごとの生存信号に相当)。
+    async fn beat(&self, ctx: &ApiKeyContext, value: f64) -> super::WriteOutcome {
+        self.clock.advance(Duration::from_secs(1));
+        self.write(ctx, self.hb_tag_id, value).await
+    }
+
+    /// 監査の行(id 順): (action, result, detail)。
+    async fn rows(&self) -> Vec<(String, String, Option<String>)> {
+        sqlx::query_as("SELECT action, result, detail FROM hub_write_audit ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn tripped(&self, key_id: i64) -> bool {
+        let at: Option<String> = sqlx::query_scalar("SELECT tripped_at FROM api_keys WHERE id = ?")
+            .bind(key_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        at.is_some()
+    }
+}
+
+async fn env() -> Env {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = DriverRegistry::new();
+    registry
+        .register(DriverEntry::session(Arc::new(RecordingDriver {
+            inner: FakePlcDriver::new("modbus-tcp"),
+            seen: Arc::clone(&seen),
+        })))
+        .unwrap();
+    crate::host_provided::register_host_provided(&mut registry).unwrap();
+    let pool = crate::db::migrate_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(CollectorManager::new(
+        pool.clone(),
+        dir.path().join("data"),
+        Arc::new(banto_tstore::SystemClock),
+        banto_collect::CollectorOptions::default(),
+        Arc::new(HubSessions::new(
+            banto_broker::BackoffConfig::default(),
+            HubDrivers::new(Arc::new(registry)),
+        )),
+        Arc::new(BrokerSimRegistry::new()),
+        Arc::new(crate::computed::ComputedEngine::new(Arc::new(
+            crate::computed::ServerTagStore::new(),
+        ))),
+    ));
+    let conn = manager
+        .plc_connections()
+        .create(PlcConnectionInput {
+            name: "line".to_string(),
+            protocol: "modbus-tcp".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 502,
+            unit_id: 1,
+            enabled: true,
+            simulation: false,
+            word_order: "high_low".to_string(),
+            cpu_type: None,
+            database: None,
+            username: None,
+            secrets: Default::default(),
+            settings: None,
+        })
+        .await
+        .unwrap();
+    let group = CollectionGroupService::new(pool.clone())
+        .create(CollectionGroupInput {
+            name: "g".into(),
+            plc_connection_id: conn.id,
+            period_ms: 1_000,
+            enabled: true,
+            default_writable: true,
+            query_sql: None,
+        })
+        .await
+        .unwrap();
+    let tag = |name: &str, address: &str, write_kind: &str| TagInput {
+        comment: None,
+        name: name.into(),
+        collection_group_id: group.id,
+        address: address.into(),
+        data_type: "u16".into(),
+        string_length: None,
+        string_encoding: "utf8".into(),
+        raw_lo: None,
+        raw_hi: None,
+        eng_lo: None,
+        eng_hi: None,
+        unit: None,
+        decimals: 0,
+        enabled: true,
+        writable: true,
+        write_kind: Some(write_kind.into()),
+        tag_kind: "plc".into(),
+        expression: None,
+        retain: false,
+        expected_revision: None,
+    };
+    let tags = TagService::new(pool.clone());
+    let hb = tags
+        .create(tag("alive", "40020", "heartbeat"))
+        .await
+        .unwrap();
+    let normal = tags.create(tag("level", "40030", "normal")).await.unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let env = Env {
+        pool: pool.clone(),
+        manager,
+        seen,
+        clock: clock.clone(),
+        api_keys: ApiKeysService::new(pool.clone()),
+        write_audit: WriteAuditService::new(pool.clone())
+            .with_heartbeats(HeartbeatRegistry::with_clock(clock)),
+        write_control: WriteControl::new(true),
+        rate_limiter: AsyncMutex::new(WriteRateLimiter::new(WriteRateLimitConfig::default())),
+        events: broadcast::channel(16).0,
+        conn_id: conn.id,
+        hb_tag_id: hb.id,
+        normal_tag_id: normal.id,
+        _dir: dir,
+    };
+    env.commit().await;
+    env.start_session().await;
+    env
+}
+
+fn reason(detail: &Option<String>) -> serde_json::Value {
+    let detail: serde_json::Value = serde_json::from_str(detail.as_deref().unwrap()).unwrap();
+    detail["reason"].clone()
+}
+
+/// 成功の 2 回目以降は行が増えない。最初・回復・書き手の変化だけ 1 行(`reason`)、
+/// 失敗・不確かは 1 件ずつ行が残り、状態の `lastFailure`・`consecutiveFailures` が進む。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_audits_only_milestones_and_failures() {
+    let env = env().await;
+    let k1 = env.key("scada-1").await;
+    let k2 = env.key("scada-2").await;
+
+    let first = env.beat(&k1, 1.0).await;
+    assert!(first.result.is_ok());
+    assert!(first.audit_id.is_some(), "the first success leaves a row");
+    for v in 2..=4 {
+        let outcome = env.beat(&k1, f64::from(v)).await;
+        assert!(outcome.result.is_ok());
+        assert_eq!(outcome.audit_id, None, "later successes leave no row");
+    }
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].0.as_str(), rows[0].1.as_str()),
+        ("heartbeat", "ok")
+    );
+    assert_eq!(reason(&rows[0].2), "first");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(rows[0].2.as_deref().unwrap()).unwrap()["target"],
+        "plc"
+    );
+
+    let failed = env.beat(&k1, FAIL_RAW).await;
+    assert!(matches!(failed.result, Err(WriteRejection::WriteFailed(_))));
+    assert!(failed.audit_id.is_some(), "a failure leaves a row");
+    let uncertain = env.beat(&k1, UNCERTAIN_RAW).await;
+    assert!(matches!(
+        uncertain.result,
+        Err(WriteRejection::WriteUncertain(_))
+    ));
+    let snap = env.write_audit.heartbeats().snapshot(env.hb_tag_id);
+    assert_eq!(snap.consecutive_failures, 2);
+    assert_eq!(snap.ok_count, 4);
+    assert_eq!(snap.last_failure.as_ref().unwrap().result, "uncertain");
+    assert_eq!(snap.last_value, Some(4.0));
+
+    assert!(env.beat(&k1, 5.0).await.audit_id.is_some(), "recovered");
+    assert!(env.beat(&k1, 6.0).await.audit_id.is_none());
+    assert!(
+        env.beat(&k2, 7.0).await.audit_id.is_some(),
+        "writer_changed"
+    );
+    assert!(env.beat(&k2, FAIL_RAW).await.audit_id.is_some());
+    assert!(
+        env.beat(&k1, 8.0).await.audit_id.is_some(),
+        "recovered,writer_changed"
+    );
+    assert!(env.beat(&k1, 9.0).await.audit_id.is_none());
+
+    let rows = env.rows().await;
+    let summary: Vec<(String, String)> = rows
+        .iter()
+        .map(|(action, result, _)| (action.clone(), result.clone()))
+        .collect();
+    let hb = |result: &str| ("heartbeat".to_string(), result.to_string());
+    assert_eq!(
+        summary,
+        vec![
+            hb("ok"),
+            hb("failed"),
+            hb("uncertain"),
+            hb("ok"),
+            hb("ok"),
+            hb("failed"),
+            hb("ok"),
+        ]
+    );
+    assert_eq!(reason(&rows[3].2), "recovered");
+    assert_eq!(reason(&rows[4].2), "writer_changed");
+    let changed: serde_json::Value = serde_json::from_str(rows[4].2.as_deref().unwrap()).unwrap();
+    assert_eq!(changed["previous_api_key_id"], k1.id);
+    assert_eq!(reason(&rows[6].2), "recovered,writer_changed");
+    let failed_detail: serde_json::Value =
+        serde_json::from_str(rows[1].2.as_deref().unwrap()).unwrap();
+    assert_eq!(failed_detail["target"], "plc");
+    assert!(failed_detail["detail"].is_string(), "{failed_detail}");
+
+    let snap = env.write_audit.heartbeats().snapshot(env.hb_tag_id);
+    assert_eq!(snap.ok_count, 9);
+    assert_eq!(snap.consecutive_failures, 0);
+    assert_eq!(snap.writer.unwrap().api_key_id, k1.id);
+    assert_eq!(snap.last_value, Some(9.0));
+    assert_eq!(snap.last_failure.unwrap().result, "failed");
+    assert_eq!(env.seen_count(), 12);
+}
+
+/// 1 秒ごとに 60 回書いても通常の窓(タグごと 10 回)に当たらない。1 秒に 3 回目は 429・
+/// キーの `trip`・`rate_limit_tripped` の行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_has_its_own_limit_of_two_per_second() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    for v in 0..60 {
+        let outcome = env.beat(&k, f64::from(v)).await;
+        assert!(outcome.result.is_ok(), "write {v}: {:?}", outcome.result);
+    }
+    // 窓の中の 2 回目までは通る。
+    assert!(env.write(&k, env.hb_tag_id, 60.0).await.result.is_ok());
+    let third = env.write(&k, env.hb_tag_id, 61.0).await;
+    assert_eq!(third.result, Err(WriteRejection::RateLimited));
+    assert_eq!(third.audit_id, None);
+    assert!(env.tripped(k.id).await, "the key is tripped");
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 2, "first + rate_limit_tripped: {rows:?}");
+    assert_eq!(
+        (rows[1].0.as_str(), rows[1].1.as_str()),
+        ("rate_limit_tripped", "suppressed_rate_limited")
+    );
+    assert_eq!(env.seen_count(), 61);
+    // 通常の窓は生存信号を数えていない(通常のタグは、別のキーで今すぐ書ける)。
+    let other = env.key("other").await;
+    assert!(env
+        .write(&other, env.normal_tag_id, 1.0)
+        .await
+        .result
+        .is_ok());
+}
+
+/// 同じタグに同時に 3 件の正しい要求が来ても、PLC へ送るのは 2 件まで。残りは 429 で
+/// 監査に残る(確かめと枠の確保が 1 つの区間、§5)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeat_concurrent_requests_never_exceed_the_limit() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    env.clock.advance(Duration::from_secs(1));
+    let (a, b, c) = tokio::join!(
+        env.write(&k, env.hb_tag_id, 1.0),
+        env.write(&k, env.hb_tag_id, 2.0),
+        env.write(&k, env.hb_tag_id, 3.0),
+    );
+    let results = [a.result, b.result, c.result];
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    let limited = results
+        .iter()
+        .filter(|r| **r == Err(WriteRejection::RateLimited))
+        .count();
+    assert_eq!((ok, limited), (2, 1), "{results:?}");
+    assert_eq!(env.seen_count(), 2, "only two reached the PLC");
+    let tripped_rows = env
+        .rows()
+        .await
+        .into_iter()
+        .filter(|(action, _, _)| action == "rate_limit_tripped")
+        .count();
+    assert_eq!(tripped_rows, 1);
+}
+
+/// 関門 5(受付が無効)は生存信号でも毎回 `suppressed_disabled` を 1 行(U2)。関門 3・
+/// スコープの拒否は今どおり残り、値の型の不一致(関門 7)は行も状態も変えない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_gate_refusals_are_audited_as_before() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    env.write_control.disable();
+    for v in 0..2 {
+        let outcome = env.beat(&k, f64::from(v)).await;
+        assert_eq!(outcome.result, Err(WriteRejection::WritesDisabled));
+    }
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|(action, result, _)| action == "write" && result == "suppressed_disabled"));
+    env.write_control.enable();
+
+    // 関門 7 の型の不一致(数値のタグに bool)は書く前に断る: 行も状態も変えない。
+    env.clock.advance(Duration::from_secs(1));
+    let wrong_type = execute_write(
+        &env.deps(),
+        WritePrincipal::ApiKey {
+            ctx: &k,
+            channel: ExternalChannel::Rest,
+        },
+        &env.name(env.hb_tag_id),
+        Some(RequestedValue::Bool(true)),
+        &WriteMeta::default(),
+    )
+    .await;
+    assert!(matches!(
+        wrong_type.result,
+        Err(WriteRejection::UnsupportedValueType(_))
+    ));
+    assert_eq!(env.rows().await.len(), 2);
+    assert_eq!(
+        env.write_audit.heartbeats().snapshot(env.hb_tag_id),
+        crate::heartbeat::HeartbeatSnapshot::default()
+    );
+
+    // 型の範囲外は(通常の書込みと同じく)送る段で断られ、失敗として 1 行残る。
+    let out_of_range = env.beat(&k, 70_000.0).await;
+    assert!(matches!(
+        out_of_range.result,
+        Err(WriteRejection::ValueOutOfRange(_))
+    ));
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(
+        (rows[2].0.as_str(), rows[2].1.as_str()),
+        ("heartbeat", "failed")
+    );
+    let snap = env.write_audit.heartbeats().snapshot(env.hb_tag_id);
+    assert_eq!((snap.ok_count, snap.consecutive_failures), (0, 1));
+
+    sqlx::query("UPDATE tags SET enabled = 0 WHERE id = ?")
+        .bind(env.hb_tag_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    env.commit().await;
+    let disabled = env.beat(&k, 1.0).await;
+    assert_eq!(disabled.result, Err(WriteRejection::TagDisabled));
+    super::record_missing_write_scope(
+        &env.manager,
+        &env.write_audit,
+        &k,
+        ExternalChannel::Rest,
+        "line.g.unknown",
+        &WriteMeta::default(),
+    );
+    env.write_audit.write_pending().await.unwrap();
+    let rejected: Vec<String> = env
+        .rows()
+        .await
+        .into_iter()
+        .filter(|(_, result, _)| result == "rejected")
+        .filter_map(|(_, _, detail)| detail)
+        .collect();
+    assert!(
+        rejected.iter().any(|d| d.contains("tag_disabled")),
+        "{rejected:?}"
+    );
+    assert!(
+        rejected.iter().any(|d| d.contains("missing_write_scope")),
+        "{rejected:?}"
+    );
+    assert_eq!(env.seen_count(), 0);
+}
+
+/// まとめ書きと管理画面の手動書込みは、生存信号のタグでも通常どおり 1 件ずつ監査される。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_tag_batch_and_admin_ui_writes_stay_normal() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    for v in 0..2 {
+        let outcomes = execute_write_batch(
+            &env.deps(),
+            &k,
+            ExternalChannel::Rest,
+            vec![(
+                env.name(env.hb_tag_id),
+                Some(RequestedValue::Num(f64::from(v))),
+            )],
+        )
+        .await;
+        assert!(outcomes[0].result.is_ok(), "{outcomes:?}");
+    }
+    let actor = AuditActor {
+        username: "editor1".to_string(),
+        id: Some(2),
+        role: "editor".to_string(),
+        kind: "account".to_string(),
+    };
+    let target = admin_write_target(&env.deps(), env.hb_tag_id)
+        .await
+        .unwrap()
+        .target;
+    for v in 0..2 {
+        let outcome = execute_write(
+            &env.deps(),
+            WritePrincipal::AdminUi {
+                actor: &actor,
+                expected_target: &target,
+            },
+            &env.name(env.hb_tag_id),
+            Some(RequestedValue::Num(f64::from(v))),
+            &WriteMeta::default(),
+        )
+        .await;
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert!(outcome.audit_id.is_some());
+    }
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(rows
+        .iter()
+        .all(|(action, result, _)| action == "write" && result == "ok"));
+    assert_eq!(
+        env.write_audit
+            .heartbeats()
+            .snapshot(env.hb_tag_id)
+            .ok_count,
+        0,
+        "normal writes do not touch the heartbeat state"
+    );
+}

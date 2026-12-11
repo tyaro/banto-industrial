@@ -1613,11 +1613,16 @@ async fn tool_write_tag_value(
             let mut result = json!({
                 "tag": ok.tag,
                 "result": "ok",
-                // 成功は必ず log-before-write の行を作っている。
-                "audit_id": outcome.audit_id.unwrap_or_default(),
             });
-            if let (Some(id), Some(map)) = (meta.correlation_id(), result.as_object_mut()) {
-                map.insert("correlation_id".to_string(), json!(id));
+            if let Some(map) = result.as_object_mut() {
+                // 通常の成功は必ず log-before-write の行を作っている。生存信号の 2 回目以降の
+                // 成功は行が無いので欄を付けない(REST と同じ、#1502 段 1b)。
+                if let Some(id) = outcome.audit_id {
+                    map.insert("audit_id".to_string(), json!(id));
+                }
+                if let Some(id) = meta.correlation_id() {
+                    map.insert("correlation_id".to_string(), json!(id));
+                }
             }
             Ok(tool_ok(result))
         }

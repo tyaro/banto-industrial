@@ -800,6 +800,137 @@
         ],
         "type": "object"
       },
+      "HeartbeatEntry": {
+        "description": "`GET /api/heartbeats` の 1 行（§6.1。wire は camelCase）。",
+        "properties": {
+          "consecutiveFailures": {
+            "description": "最後の成功の後の連続した失敗の回数。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "externalName": {
+            "description": "外部名 `{connection}.{group}.{tag}`。",
+            "type": "string"
+          },
+          "firstOkAt": {
+            "description": "Hub の起動後の最初の成功の時刻（UTC の RFC 3339）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastFailure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeartbeatFailure",
+                "description": "最後の失敗（無ければ `null`）。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastOkAt": {
+            "description": "最後の成功の時刻（UTC の RFC 3339）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastValue": {
+            "description": "最後に書いた値（bit は 0/1）。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "okCount": {
+            "description": "Hub の起動後の成功の回数。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "secondsSinceLastOk": {
+            "description": "最後の成功からの経過の秒数（Hub の単調な時計で測る。成功が無ければ `null`）。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "tagId": {
+            "description": "タグの id。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "writer": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeartbeatWriter",
+                "description": "最後に成功した API キー（まだ成功が無ければ `null`）。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "tagId",
+          "externalName",
+          "okCount",
+          "consecutiveFailures"
+        ],
+        "type": "object"
+      },
+      "HeartbeatFailure": {
+        "description": "最後の失敗（§6.1 の `lastFailure`）。",
+        "properties": {
+          "at": {
+            "description": "失敗した時刻（UTC の RFC 3339）。",
+            "type": "string"
+          },
+          "detail": {
+            "description": "監査の行の `detail` と同じ文（無ければ `null`）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "監査の `result` と同じ語（`failed` か `uncertain`）。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "result"
+        ],
+        "type": "object"
+      },
+      "HeartbeatWriter": {
+        "description": "書き手（最後に成功した API キー）。",
+        "properties": {
+          "apiKeyId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "apiKeyId",
+          "name",
+          "prefix"
+        ],
+        "type": "object"
+      },
       "IngestItem": {
         "description": "1 件の値。",
         "properties": {
@@ -1988,9 +2119,12 @@
         "description": "`POST /api/v1/values/{tag}` の成功応答（設計 §6 実装指示 §5「応答\n`{ \"tag\", \"result\": \"ok\" }`」）。gRPC の `WriteValueResponse`\n（`crate::grpc`）も同じ2フィールドの型付き版。",
         "properties": {
           "audit_id": {
-            "description": "#1201: この書込みの監査の行の `id`(管理画面の書込み監査と突き合わせられる)。",
+            "description": "#1201: この書込みの監査の行の `id`(管理画面の書込み監査と突き合わせられる)。\n#1502 段 1b: 生存信号のタグへの書込みは節目(最初の成功・回復・書き手の変化)だけ\n行を残すので、行を残さなかった成功では欄が無い。",
             "format": "int64",
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "correlation_id": {
             "description": "#1201: 要求で受けた `correlation_id`(受けたときだけ)。",
@@ -2008,15 +2142,14 @@
         },
         "required": [
           "tag",
-          "result",
-          "audit_id"
+          "result"
         ],
         "type": "object"
       }
     }
   },
   "info": {
-    "description": "banto-hub の /api/v1/* API（docs/hub/tag-server-design.md §5.1）。catalog（/api/v1/tags）はクライアントとの互換性契約である（§4.1）: 外部名・安定 ID・revision を用いたバインディングを前提に、フィールド名や JSON 形はこのスキーマとコードが常に一致するよう utoipa で自動生成している。書き込み（POST /api/v1/values/{tag}、T2-4・§6）は writable タグのみ・write:{tag} スコープの API キー限定。取り込み（POST /api/v1/ingest/{id}/values、docs/hub/banto-hub-ingest-design.md §6.2）は push 接続へ値を送る口で、ingest:#{id} スコープの API キー限定。PLC の時計合わせ（/api/plc-connections/{id}/clock-sync、H2）と時計の読取り（/api/plc-connections/{id}/clock、H3）は管理系の REST で、editor のセッションと X-Banto-Client ヘッダが要る。下のログのパネルの取得の口（GET /api/log-feed、#1253）は画面のセッションと X-Banto-Client ヘッダが要り、API キーでは使えない。管理者未満には接続の行だけを返す。",
+    "description": "banto-hub の /api/v1/* API（docs/hub/tag-server-design.md §5.1）。catalog（/api/v1/tags）はクライアントとの互換性契約である（§4.1）: 外部名・安定 ID・revision を用いたバインディングを前提に、フィールド名や JSON 形はこのスキーマとコードが常に一致するよう utoipa で自動生成している。書き込み（POST /api/v1/values/{tag}、T2-4・§6）は writable タグのみ・write:{tag} スコープの API キー限定。取り込み（POST /api/v1/ingest/{id}/values、docs/hub/banto-hub-ingest-design.md §6.2）は push 接続へ値を送る口で、ingest:#{id} スコープの API キー限定。PLC の時計合わせ（/api/plc-connections/{id}/clock-sync、H2）と時計の読取り（/api/plc-connections/{id}/clock、H3）は管理系の REST で、editor のセッションと X-Banto-Client ヘッダが要る。下のログのパネルの取得の口（GET /api/log-feed、#1253）は画面のセッションと X-Banto-Client ヘッダが要り、API キーでは使えない。管理者未満には接続の行だけを返す。生存信号の状態の一覧（GET /api/heartbeats、#1502）は admin のセッションか API キーで読め、API キーには write:{外部名} のスコープを持つタグだけが見える。",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -2026,6 +2159,35 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/heartbeats": {
+      "get": {
+        "operationId": "heartbeats_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HeartbeatEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは write:{外部名} のスコープを持つタグだけ。状態は Hub のメモリだけにあり、再起動で空に戻る"
+          },
+          "401": {
+            "description": "トークンが無い・使えない API キー"
+          },
+          "403": {
+            "description": "admin でないセッション / key_tripped"
+          }
+        },
+        "tags": [
+          "heartbeats"
+        ]
+      }
+    },
     "/api/log-feed": {
       "get": {
         "operationId": "log_feed",
@@ -2583,7 +2745,7 @@
                 }
               }
             },
-            "description": "書き込み成功(`audit_id` = 監査の行の id、`correlation_id` は要求で受けたときだけ)"
+            "description": "書き込み成功(`audit_id` = 監査の行の id。生存信号のタグで監査の行を残さなかった成功には無い。`correlation_id` は要求で受けたときだけ)"
           },
           "403": {
             "description": "not_writable / missing_write_scope / session_token_cannot_write / key_tripped"

@@ -386,6 +386,7 @@ mod unverified_tests {
             comment: String::new(),
             scaling: None,
             raw_device_value: false,
+            heartbeat: false,
         }
     }
 
@@ -508,6 +509,7 @@ mod id_pattern_tests {
             comment: String::new(),
             scaling: None,
             raw_device_value: false,
+            heartbeat: false,
         }
     }
 

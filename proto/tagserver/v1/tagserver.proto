@@ -192,6 +192,8 @@ message WriteValueRequest {
 }
 
 // `audit_id` は書込み監査の行の id。`correlation_id` は要求で受けたときだけ。
+// 生存信号のタグ(#1502)への書込みは節目だけ監査の行を残すので、行を残さなかった
+// 成功では `audit_id` は 0。
 // 失敗で監査の行を作った後(PLC へ送った後の UNAVAILABLE など)は、Status の metadata
 // `audit-id`・`correlation-id` に載る。
 message WriteValueResponse {

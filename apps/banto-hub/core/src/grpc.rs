@@ -1009,7 +1009,8 @@ impl TagServiceTrait for GrpcService {
             Ok(ok) => Ok(Response::new(WriteValueResponse {
                 tag: ok.tag,
                 result: "ok".to_string(),
-                // 成功は必ず log-before-write の行を作っている。
+                // 通常の成功は必ず log-before-write の行を作っている。生存信号の 2 回目以降の
+                // 成功は行が無いので 0(proto3 の既定値、#1502 段 1b)。
                 audit_id: outcome.audit_id.unwrap_or_default(),
                 correlation_id: meta.correlation_id().map(str::to_string),
             })),

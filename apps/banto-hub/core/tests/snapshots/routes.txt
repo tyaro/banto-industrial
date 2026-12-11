@@ -15,6 +15,7 @@ GET /api/collection-groups/{id}
 GET /api/drivers
 GET /api/events
 GET /api/grpc-settings
+GET /api/heartbeats
 GET /api/ingest/bridge-config
 GET /api/local-admin/status
 GET /api/log-feed

@@ -958,6 +958,7 @@ mod tests {
             comment: String::new(),
             scaling: None,
             raw_device_value: false,
+            heartbeat: false,
         }
     }
 
@@ -984,6 +985,7 @@ mod tests {
             comment: String::new(),
             scaling: None,
             raw_device_value: false,
+            heartbeat: false,
         }
     }
 

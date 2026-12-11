@@ -147,6 +147,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::heartbeat::HeartbeatRegistry;
 use banto_core::{BantoError, ListParams, ListResult};
 use banto_storage::ColumnMap;
 use serde::Serialize;
@@ -161,6 +162,10 @@ pub enum WriteAuditAction {
     /// §6-4 のレート制限ブレーカがトリップしたこと自体の記録
     /// (物理書き込みは試みない)。
     RateLimitTripped,
+    /// #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §4.1): 生存信号のタグへの
+    /// API キーの単発の書込みの節目(最初の成功・回復・書き手の変化)と失敗。成功の
+    /// 2 回目以降は行を残さず状態(`crate::heartbeat`)だけを更新する。
+    Heartbeat,
 }
 
 impl WriteAuditAction {
@@ -168,6 +173,7 @@ impl WriteAuditAction {
         match self {
             WriteAuditAction::Write => "write",
             WriteAuditAction::RateLimitTripped => "rate_limit_tripped",
+            WriteAuditAction::Heartbeat => "heartbeat",
         }
     }
 }
@@ -1280,6 +1286,9 @@ async fn supervise_rejection_writer(
 pub struct WriteAuditService {
     pool: SqlitePool,
     rejections: Arc<RejectionShared>,
+    /// #1502 段 1b: 生存信号の上限と状態(`crate::heartbeat` のモジュール doc)。監査の行の
+    /// 代わりに持つ状態なので、口をまたいで共有されるこのサービスが 1 つ持つ。
+    heartbeats: Arc<HeartbeatRegistry>,
 }
 
 impl WriteAuditService {
@@ -1297,8 +1306,20 @@ impl WriteAuditService {
                 #[cfg(test)]
                 panic_next: AtomicBool::new(false),
             }),
+            heartbeats: Arc::new(HeartbeatRegistry::new()),
             pool,
         }
+    }
+
+    /// #1502 段 1b: 生存信号の上限と状態。
+    pub fn heartbeats(&self) -> &HeartbeatRegistry {
+        &self.heartbeats
+    }
+
+    /// #1502 段 1b: 生存信号の状態を差し替える(試験で時計を差し替えるため)。
+    pub fn with_heartbeats(mut self, heartbeats: HeartbeatRegistry) -> Self {
+        self.heartbeats = Arc::new(heartbeats);
+        self
     }
 
     /// #711: 定義上の拒否を 1 件足す(窓の中の同じ(キー, タグ, 理由)は 1 行に
