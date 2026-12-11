@@ -878,24 +878,48 @@ fn heartbeat_target_id(
 
 /// #1502 段 1b(PR #1524 のレビュー P2): `GET /api/heartbeats` が読むときの、タグの今の
 /// 書込み先。管理 UI の `GET /api/tags/{id}/write-target` と同じ一組([`read_write_set`])を
-/// DB から読んで作る。読めなければ `None`(状態は空として返す)。世代は DB を読む前に読む。
+/// DB から読んで作る。読めなければ `None`(状態は空として返す)。世代は DB を読む前に読み、
+/// 読んだ後にもう一度読む。DB を読んでいる間に世代が進んでいたら(A → B → A と戻っても)、
+/// 読んだ設定と世代の組は確かでないので読み直す。[`HEARTBEAT_TARGET_READ_ATTEMPTS`] 回とも
+/// 進んだら `None`(状態を見せない)。
 pub async fn heartbeat_current_target(
     manager: &CollectorManager,
     collection_controller: Option<&CollectionController>,
     tag_id: i64,
 ) -> Option<crate::heartbeat::HeartbeatTargetId> {
-    let generation = manager.write_target_epoch();
+    heartbeat_current_target_with(manager, collection_controller, tag_id, || {}).await
+}
+
+/// [`heartbeat_current_target`] の読み直しの回数の上限。
+const HEARTBEAT_TARGET_READ_ATTEMPTS: usize = 3;
+
+/// [`heartbeat_current_target`] の本体。`after_read` は DB を読んだ後・世代を読み直す前に
+/// 呼ぶ(本番は何もしない。試験が「読んでいる間の切り替え」をここで起こす)。
+async fn heartbeat_current_target_with(
+    manager: &CollectorManager,
+    collection_controller: Option<&CollectionController>,
+    tag_id: i64,
+    mut after_read: impl FnMut(),
+) -> Option<crate::heartbeat::HeartbeatTargetId> {
     let collection_mode = collection_controller.map(|controller| controller.status().mode);
-    let set = read_write_set(manager, tag_id, collection_mode)
-        .await
-        .ok()?;
-    Some(heartbeat_target_id(
-        set.conn.as_ref(),
-        &set.tag_row,
-        set.target,
-        set.all_simulation,
-        generation,
-    ))
+    for _ in 0..HEARTBEAT_TARGET_READ_ATTEMPTS {
+        let generation = manager.write_target_epoch();
+        let set = read_write_set(manager, tag_id, collection_mode)
+            .await
+            .ok()?;
+        after_read();
+        if manager.write_target_epoch() != generation {
+            continue;
+        }
+        return Some(heartbeat_target_id(
+            set.conn.as_ref(),
+            &set.tag_row,
+            set.target,
+            set.all_simulation,
+            generation,
+        ));
+    }
+    None
 }
 
 /// #1502 段 1b(§4.1・§6.1): 生存信号の書込みの結果を状態に入れ、節目(最初の成功・回復・

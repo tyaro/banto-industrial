@@ -839,3 +839,54 @@ async fn heartbeat_result_of_a_write_started_before_a_switch_is_ignored() {
         ("heartbeat", "failed")
     );
 }
+
+/// PR #1524 のレビュー P2: `GET /api/heartbeats` が書込み先を DB から読んでいる間に切り替えが
+/// A → B → A と済んでも(設定は A のまま、世代だけ進む)、読む前の古い世代と A の設定を組に
+/// しない。読み直して今の世代の組にするので、前の成功は見せない。切り替えが続いて読み直しの
+/// 上限を超えたら、書込み先は無し(状態を見せない)。読む前の切り替えは
+/// `heartbeat_state_is_empty_after_switching_away_and_back_without_a_write` が確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_state_is_empty_when_the_target_switches_during_the_read() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    assert!(env.beat(&k, 1.0).await.result.is_ok());
+    let stored_generation = env.manager.write_target_epoch();
+    assert_eq!(env.current_snapshot().await.ok_count, 1);
+
+    // 1 回目の読みの後で A → B → A(世代が 2 つ進む)。2 回目は切り替えなし。
+    let mut calls = 0;
+    let current = super::heartbeat_current_target_with(&env.manager, None, env.hb_tag_id, || {
+        calls += 1;
+        if calls == 1 {
+            env.manager.advance_write_target_epoch();
+            env.manager.advance_write_target_epoch();
+        }
+    })
+    .await
+    .expect("the second read is stable");
+    assert_eq!(calls, 2, "re-read once after the switch");
+    assert_eq!(current.generation, stored_generation + 2);
+    let snap = env
+        .write_audit
+        .heartbeats()
+        .snapshot_for(env.hb_tag_id, Some(&current));
+    assert_eq!(snap.target, Some("plc"));
+    assert_eq!((snap.last_ok_at.as_deref(), snap.ok_count), (None, 0));
+    assert!(snap.writer.is_none());
+
+    // 読むたびに切り替わり続けたら、上限の回数で諦めて書込み先は無し。
+    let mut calls = 0;
+    let none = super::heartbeat_current_target_with(&env.manager, None, env.hb_tag_id, || {
+        calls += 1;
+        env.manager.advance_write_target_epoch();
+    })
+    .await;
+    assert!(none.is_none(), "{none:?}");
+    assert_eq!(calls, 3);
+    assert_eq!(
+        env.write_audit
+            .heartbeats()
+            .snapshot_for(env.hb_tag_id, none.as_ref()),
+        HeartbeatSnapshot::default()
+    );
+}

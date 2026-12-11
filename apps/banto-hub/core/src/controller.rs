@@ -1161,6 +1161,40 @@ mod tests {
         assert_eq!(started.state, CollectionState::Running);
     }
 
+    /// #1502 段 1b（PR #1524 のレビュー P2）: `apply_run` は入口だけでなく、セッションの
+    /// 差し替えを終えた後にも書込み先の世代を進める。差し替えの途中（ここでは注入した遅れの
+    /// 間）に始まった生存信号の書込みが持つ世代は、終わった後には古い = 状態を変えない
+    /// （古い世代の結果を無視するのは `write_path` の
+    /// `heartbeat_result_of_a_write_started_before_a_switch_is_ignored`）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn apply_run_advances_the_write_target_epoch_after_swapping_sessions() {
+        let (_dir, controller) = controller_env().await;
+        let before = controller.manager.write_target_epoch();
+        controller
+            .manager
+            .delay_next_apply_for_test(Duration::from_millis(500));
+        let starting = {
+            let controller = controller.clone();
+            tokio::spawn(async move { controller.start(RunMode::Configured).await })
+        };
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                controller.manager.write_target_epoch() > before
+            })
+            .await,
+            "入口で世代が進むはず"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // 差し替えの途中に始まった書込みが持つ世代。
+        let during = controller.manager.write_target_epoch();
+        let started = starting.await.expect("join").expect("start");
+        assert_eq!(started.state, CollectionState::Running);
+        assert!(
+            controller.manager.write_target_epoch() > during,
+            "差し替えの後に世代が進んでいない"
+        );
+    }
+
     /// 境界 2（印が先、開始は入口を通過済み）: 開始の入口の確認を通った後
     /// （live apply が `transition` を握っていて待っている等）に印が立ったら、
     /// `Starting` を書く区間（`start_locked`）で断る。**入口の確認だけでは

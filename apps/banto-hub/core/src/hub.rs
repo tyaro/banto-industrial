@@ -2366,9 +2366,21 @@ impl CollectorManager {
     /// そもそもこのメソッドが触らない。
     pub async fn apply_run(&self, mode: crate::controller::RunMode) -> Result<(), String> {
         let _guard = self.rebuild_lock.lock().await;
-        // #1502 段 1b: 運転の構成（モード・セッション）を変える前に書込み先の世代を進める。
-        // 失敗しても戻さない（世代が余分に進むだけで、生存信号の状態が空から始まり直す）。
+        // #1502 段 1b: 運転の構成（モード・セッション）を変える前と、セッションの差し替え
+        // （戻しを含む）を終えた後の両方で書込み先の世代を進める。前だけだと、その間に
+        // 始まった書込みは新しい世代と新しい書込み先を持ったまま、まだ残っている古い
+        // セッション（例: シミュレータ）へ書けてしまい、その成功が新しい書込み先（実機）の
+        // 成功として残る（PR #1524 のレビュー P2）。後でもう一度進めると、そうした書込みは
+        // 古い世代になり状態を変えない。失敗しても戻さない（世代が余分に進むだけで、
+        // 生存信号の状態が空から始まり直す）。
         self.advance_write_target_epoch();
+        let result = self.apply_run_locked(mode).await;
+        self.advance_write_target_epoch();
+        result
+    }
+
+    /// [`Self::apply_run`] の本体（`rebuild_lock` を握った後）。
+    async fn apply_run_locked(&self, mode: crate::controller::RunMode) -> Result<(), String> {
         // #341 レビュー対応（2026-09-14）: 検証失敗も必ず `last_error`
         // （`/api/v1/status` の `last_config_error`）へ残す - 以前はここだけ
         // `map_err(..)?` で素通りしていて、`crate::rest::commit_catalog_and_notify`
