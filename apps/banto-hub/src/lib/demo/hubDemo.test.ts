@@ -40,6 +40,18 @@ describe('HubRegistry（模擬の登録）', () => {
 		expect(r.catalog().tags).toHaveLength(20);
 	});
 
+	it('更新で writeKind を省いても生存信号は残り、書き込み不可にする更新は断る', () => {
+		const r = new HubRegistry();
+		const hb = r.createTag({ ...NEW_TAG, writable: true, writeKind: 'heartbeat' });
+		const { writeKind: _omit, ...rest } = { ...NEW_TAG, writable: true };
+		void _omit;
+		expect(r.updateTag(hb.id, rest).writeKind).toBe('heartbeat');
+		expect(r.updateTagsBatch([{ ...rest, id: hb.id, unit: 'x' }], false).ok).toBe(true);
+		expect(r.tag(hb.id)?.writeKind).toBe('heartbeat');
+		expect(() => r.updateTag(hb.id, { ...rest, writable: false })).toThrow(DemoValidationError);
+		expect(r.updateTagsBatch([{ ...rest, id: hb.id, writable: false }], false).ok).toBe(false);
+	});
+
 	it('同じグループの名前の重複・存在しないグループは検証で断る', () => {
 		const r = new HubRegistry();
 		expect(() => r.createTag({ ...NEW_TAG, name: 'pump_flow' })).toThrow(DemoValidationError);

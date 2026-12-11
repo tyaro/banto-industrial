@@ -164,6 +164,7 @@ async fn register(pool: &SqlitePool, protocol: &str, port: u16, address: &str) -
             decimals: 0,
             enabled: true,
             writable: false,
+            write_kind: None,
             tag_kind: "plc".to_string(),
             expression: None,
             retain: false,

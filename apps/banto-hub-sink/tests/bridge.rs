@@ -571,6 +571,7 @@ fn tag_input(name: &str, group_id: i64, address: &str, data_type: &str, kind: &s
         decimals: 3,
         enabled: true,
         writable: false,
+        write_kind: None,
         tag_kind: kind.to_string(),
         expression: None,
         retain: false,

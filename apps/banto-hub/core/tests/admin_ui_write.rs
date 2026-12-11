@@ -108,6 +108,7 @@ async fn run() {
             decimals: 0,
             enabled: true,
             writable: true,
+            write_kind: None,
             tag_kind: "internal".into(),
             expression: None,
             retain: false,

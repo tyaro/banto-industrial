@@ -236,6 +236,7 @@ mod tests {
             decimals: 0,
             enabled: true,
             writable: false,
+            write_kind: None,
             tag_kind: PLC_TAG_KIND.to_string(),
             expression: None,
             retain: false,
@@ -549,11 +550,23 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let tags = TagService::new(pool.clone());
-        let a = tags.create(tag_input("a", g)).await.unwrap().id;
-        let mut b_input = tag_input("b", g);
-        b_input.address = "40002".to_string();
-        let b = tags.create(b_input).await.unwrap().id;
+        // 0028 の時点には `tags.write_kind`（0030）が無く、今の `TagService` は書けないので
+        // 生の SQL で入れる。
+        let mut ids = Vec::new();
+        for (name, address) in [("a", "40001"), ("b", "40002")] {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO tags (name, collection_group_id, address, data_type) \
+                 VALUES (?, ?, ?, 'i16') RETURNING id",
+            )
+            .bind(name)
+            .bind(g)
+            .bind(address)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let (a, b) = (ids[0], ids[1]);
 
         migrate(&pool).await.unwrap();
         let rows: Vec<Row> = sqlx::query_as(

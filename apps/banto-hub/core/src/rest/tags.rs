@@ -114,6 +114,12 @@ pub struct TagPayload {
     /// のペイロードは無変更で通る").
     #[serde(default)]
     pub writable: bool,
+    /// #1502 段 1a: `"normal"` か `"heartbeat"`（生存信号、`writable` のタグだけ。
+    /// 満たさなければ保存の検証が 422・`writeKind`）。省略は、作成では `normal`、
+    /// 更新では保存済みの値を保つ（画面・一括・CSV がまだ送らないので、
+    /// 生存信号のタグを編集しても外れない）。`TagService` が検証の前に埋める。
+    #[serde(default)]
+    pub write_kind: Option<String>,
     #[serde(default = "default_tag_kind")]
     pub tag_kind: String,
     #[serde(default)]
@@ -184,6 +190,7 @@ impl From<TagPayload> for TagInput {
             decimals: payload.decimals,
             enabled: payload.enabled,
             writable: payload.writable,
+            write_kind: payload.write_kind,
             tag_kind: payload.tag_kind,
             expression: payload.expression,
             retain: payload.retain,

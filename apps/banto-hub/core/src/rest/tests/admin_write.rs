@@ -62,6 +62,7 @@ async fn seed(pool: &sqlx::SqlitePool, manager: &CollectorManager) -> (i64, i64)
         decimals: 0,
         enabled: true,
         writable,
+        write_kind: None,
         tag_kind: "internal".into(),
         expression: None,
         retain: false,

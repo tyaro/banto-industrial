@@ -404,6 +404,9 @@ export function isValidDbColumnAddress(address: string): boolean {
  */
 export type StringEncoding = 'utf8' | 'shift_jis';
 
+/** #1502 段 1a: 書込みの種類。`heartbeat`（生存信号）は `writable` のタグだけ。 */
+export type TagWriteKind = 'normal' | 'heartbeat';
+
 export const TAG_KIND_OPTIONS: { value: TagKind; label: string }[] = [
 	{ value: 'plc', label: 'plc（PLC 収集）' },
 	{ value: 'computed', label: 'computed（演算タグ）' },
@@ -439,6 +442,8 @@ export interface Tag {
 	enabled: boolean;
 	/** Per-tag write opt-in (T2-3, docs/hub/tag-server-design.md §6 item 1). */
 	writable: boolean;
+	/** #1502 段 1a: 書込みの種類。`heartbeat` は `writable` のタグだけ（サーバーが 422）。 */
+	writeKind: TagWriteKind;
 	/** T6-2: tag species — see {@link TagKind}. */
 	tagKind: TagKind;
 	/** T6-2: computed-tag formula source, only set when `tagKind === 'computed'`. */
@@ -483,6 +488,8 @@ export interface TagInput {
 	 * unaffected. The admin UI (this app's tags page) always sends it
 	 * explicitly from its new checkbox. */
 	writable?: boolean;
+	/** #1502 段 1a: `#[serde(default)]`（= `'normal'`）on the backend。 */
+	writeKind?: TagWriteKind;
 	/** T6-2: `#[serde(default)]` (= `"plc"`) on the backend. */
 	tagKind?: TagKind;
 	/** T6-2: required when `tagKind === 'computed'`, otherwise omitted. */

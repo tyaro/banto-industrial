@@ -660,6 +660,7 @@ async fn add_plc_and_tag(hub: &TestHub, port: u16) {
             decimals: 0,
             enabled: true,
             writable: false,
+            write_kind: None,
             tag_kind: "plc".into(),
             expression: None,
             retain: false,
