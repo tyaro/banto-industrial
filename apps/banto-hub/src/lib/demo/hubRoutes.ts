@@ -15,6 +15,7 @@ import {
 	type DemoRequest
 } from '@banto-industrial/demo-backend';
 import type { ListParams, ListResult } from '@banto/admin-core';
+import type { HeartbeatEntry } from '#lib/banto/heartbeat.js';
 import type { LocalAdminStatus } from '#lib/banto/localAdmin.js';
 import type { RawStatusResponse } from '#lib/banto/hubStatus.js';
 import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
@@ -210,6 +211,29 @@ function writeTargetOf(registry: HubRegistry, tagId: number): AdminWriteTarget {
 	};
 }
 
+/** `GET /api/heartbeats` の模擬。生存信号のタグごとに 1 行（デモには書き手がいないので成功の履歴は無い）。 */
+function heartbeatsOf(registry: HubRegistry): HeartbeatEntry[] {
+	return registry.tags
+		.filter((tag) => tag.writeKind === 'heartbeat')
+		.map((tag) => {
+			const view = writeTargetOf(registry, tag.id);
+			const written = registry.writtenValues.get(tag.id);
+			return {
+				tagId: tag.id,
+				externalName: registry.externalName(tag) ?? tag.name,
+				target: view.destination,
+				writer: null,
+				firstOkAt: null,
+				lastOkAt: null,
+				okCount: 0,
+				lastValue: typeof written === 'number' ? written : null,
+				lastFailure: null,
+				consecutiveFailures: 0,
+				secondsSinceLastOk: null
+			};
+		});
+}
+
 export function createHubRoutes(registry: HubRegistry = new HubRegistry()): DemoHttpRoute[] {
 	const pendingChanges: PendingChange[] = [];
 	// ログイン済みの利用者として入るので、ローカル管理（ロックダウン前）の表示は出さない。
@@ -219,6 +243,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		{ method: 'GET', path: '/api/pending-changes', handle: () => json(pendingChanges) },
 		{ method: 'GET', path: '/api/local-admin/status', handle: () => json(localAdmin) },
 		{ method: 'GET', path: '/api/status', handle: () => json(statusOf(registry)) },
+		{ method: 'GET', path: '/api/heartbeats', handle: () => json(heartbeatsOf(registry)) },
 		{ method: 'GET', path: '/api/tag-catalog', handle: () => json(registry.catalog()) },
 		// 下のログのパネルの取得。デモには記録が無いので空を返す（cursor 等は受け流す）。
 		{

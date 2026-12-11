@@ -13,7 +13,23 @@
 	import { isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
-	import { listWriteAudit, type WriteAuditEntry } from '#lib/banto/writeAuditAdmin.js';
+	import {
+		listHeartbeats,
+		listWriteAudit,
+		type WriteAuditEntry
+	} from '#lib/banto/writeAuditAdmin.js';
+	import {
+		elapsedText,
+		heartbeatAuditLabel,
+		targetLabel,
+		timeText,
+		writerText,
+		type HeartbeatSection,
+		currentElapsedSeconds,
+		fetchedClock,
+		reduceHeartbeatSection,
+		staleNoteText
+	} from '#lib/banto/heartbeat.js';
 	import {
 		channelLabel,
 		operatorLabel,
@@ -61,8 +77,8 @@
 		return label ? `${label}${match[2]}` : row.detail;
 	}
 
-	function actionLabel(action: string): string {
-		return actionLabels[action] ?? action;
+	function actionLabel(action: string, detail: string | null = null): string {
+		return heartbeatAuditLabel(action, detail) ?? actionLabels[action] ?? action;
 	}
 
 	function resultLabel(result: string): string {
@@ -118,9 +134,40 @@
 		}
 	}
 
+	/** 生存信号（#1502 段 2）の状態。`GET /api/heartbeats`（Hub の起動後の状態）。 */
+	let heartbeatSection: HeartbeatSection = $state({ kind: 'loading' });
+	let heartbeatsLoading = $state(false);
+	/** 1 秒ごとに進める単調時計の現在値（経過の表示用。サーバーへは問い合わせない）。 */
+	let nowMs = $state(performance.now());
+
+	async function loadHeartbeats(): Promise<void> {
+		heartbeatsLoading = true;
+		try {
+			const rows = await listHeartbeats();
+			heartbeatSection = reduceHeartbeatSection(heartbeatSection, {
+				type: 'ok',
+				rows,
+				fetchedAtMs: performance.now(),
+				fetchedAtWall: Date.now()
+			});
+			nowMs = performance.now();
+		} catch (err) {
+			const message = errorMessage(err);
+			heartbeatSection = reduceHeartbeatSection(heartbeatSection, { type: 'fail', message });
+			toastStore.push('error', message);
+		} finally {
+			heartbeatsLoading = false;
+		}
+	}
+
 	// 最初のページは mount で 1 回だけ。以後の絞り込み変更は changeResultFilter が起点。
 	onMount(() => {
 		void loadMore();
+		void loadHeartbeats();
+		const timer = setInterval(() => {
+			nowMs = performance.now();
+		}, 1000);
+		return () => clearInterval(timer);
 	});
 
 	function clearTagIdFilter(): void {
@@ -163,6 +210,97 @@
 	<div class="page-header">
 		<h2>書き込み監査</h2>
 	</div>
+
+	<section class="table-wrap heartbeats" data-testid="heartbeats">
+		<div class="section-head">
+			<h3>生存信号</h3>
+			<button
+				type="button"
+				class="secondary small"
+				onclick={loadHeartbeats}
+				disabled={heartbeatsLoading}
+			>
+				{heartbeatsLoading ? '更新中…' : '更新'}
+			</button>
+		</div>
+		<p class="note">
+			Hub
+			の起動後の状態です（再起動で消えます）。成功は節目（最初・回復・書き手や書込み先の変化）だけ下の監査に残ります。
+		</p>
+		{#if heartbeatSection.kind === 'loading'}
+			<p class="loading">読み込み中…</p>
+		{:else if heartbeatSection.kind === 'error'}
+			<p class="note" role="alert" data-testid="heartbeats-error">
+				生存信号の取得に失敗しました: {heartbeatSection.message}
+				<button
+					type="button"
+					class="secondary small"
+					onclick={loadHeartbeats}
+					disabled={heartbeatsLoading}
+				>
+					再試行
+				</button>
+			</p>
+		{:else}
+			{@const loaded = heartbeatSection}
+			<p class="note" data-testid="heartbeats-fetched">
+				取得: {fetchedClock(loaded.fetchedAtWall)}
+				{#if loaded.refreshError}
+					<span class="stale-note" role="alert" data-testid="heartbeats-stale">
+						{staleNoteText(loaded.fetchedAtWall)}: {loaded.refreshError}
+					</span>
+				{/if}
+			</p>
+			{#if loaded.rows.length === 0}
+				<p class="note" data-testid="heartbeats-empty">
+					生存信号のタグはありません。タグの編集で「書込みの種類」を生存信号にすると、ここに出ます。
+				</p>
+			{:else}
+				<table>
+					<thead>
+						<tr>
+							<th>タグ</th>
+							<th>書込み先</th>
+							<th>書き手</th>
+							<th>最後の成功</th>
+							<th>成功の回数</th>
+							<th>最後の値</th>
+							<th>最後の失敗</th>
+							<th>連続した失敗</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each loaded.rows as hb (hb.tagId)}
+							<tr class="static" class:alert-row={hb.consecutiveFailures > 0}>
+								<td class="tag-name">{hb.externalName}</td>
+								<td>{targetLabel(hb.target)}</td>
+								<td>{writerText(hb.writer)}</td>
+								<td>
+									{timeText(hb.lastOkAt)}
+									<small class="key-prefix">
+										{elapsedText(
+											currentElapsedSeconds(hb.secondsSinceLastOk, loaded.fetchedAtMs, nowMs)
+										)}
+									</small>
+								</td>
+								<td class="value">{hb.okCount.toLocaleString()}</td>
+								<td class="value">{hb.lastValue ?? '—'}</td>
+								<td>
+									{#if hb.lastFailure}
+										{timeText(hb.lastFailure.at)}
+										<small class="key-prefix">{resultLabel(hb.lastFailure.result)}</small>
+									{:else}
+										—
+									{/if}
+								</td>
+								<td class="value">{hb.consecutiveFailures}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+		{/if}
+	</section>
 
 	<label class="filter">
 		結果
@@ -219,7 +357,7 @@
 							</td>
 							<td class="tag-name">{row.externalNameSnapshot}</td>
 							<td class="value">{row.valueRequested ?? row.valueRequestedText ?? '-'}</td>
-							<td>{actionLabel(row.action)}</td>
+							<td>{actionLabel(row.action, row.detail)}</td>
 							<td class:alert={isAlertResult(row.result)}>
 								{resultLabel(row.result)}{#if rejectionReason(row)}
 									<small class="key-prefix">{rejectionReason(row)}</small>{/if}
@@ -269,7 +407,7 @@
 				<dt>要求値</dt>
 				<dd>{selected.valueRequested ?? selected.valueRequestedText ?? '-'}</dd>
 				<dt>アクション</dt>
-				<dd>{actionLabel(selected.action)}</dd>
+				<dd>{actionLabel(selected.action, selected.detail)}</dd>
 				<dt>結果</dt>
 				<dd class:alert={isAlertResult(selected.result)}>{resultLabel(selected.result)}</dd>
 				{#if rejectionReason(selected)}
@@ -286,6 +424,10 @@
 </div>
 
 <style>
+	.stale-note {
+		color: var(--color-danger, #c0392b);
+		margin-left: 0.75rem;
+	}
 	.key-prefix {
 		color: var(--banto-text-muted, #6b7280);
 		font-family: monospace;
@@ -373,6 +515,21 @@
 
 	tr {
 		cursor: pointer;
+	}
+
+	tr.static {
+		cursor: default;
+	}
+
+	.section-head {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+	}
+
+	.section-head h3 {
+		margin: 0;
+		font-size: 0.95rem;
 	}
 
 	tr:hover td {
