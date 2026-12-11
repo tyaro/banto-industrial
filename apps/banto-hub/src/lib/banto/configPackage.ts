@@ -389,6 +389,13 @@ function expectStringEncoding(value: unknown, path: string): StringEncoding {
 	throw new ConfigPackageParseError(`${path} は utf8 または shift_jis のいずれかです`);
 }
 
+/** #1502: 省略（旧いパッケージ）は normal。normal / heartbeat 以外は断る。 */
+function expectWriteKind(value: unknown, path: string): 'normal' | 'heartbeat' {
+	if (value === undefined) return 'normal';
+	if (value === 'normal' || value === 'heartbeat') return value;
+	throw new ConfigPackageParseError(`${path} は normal または heartbeat のいずれかです`);
+}
+
 /**
  * T19 S1-b（UX-34、2026-09-02 オーナー決定）: `defaultWritable` は版 2 では
  * 必須の真偽値（省略は断る）。
@@ -542,6 +549,7 @@ function sanitizeTag(input: Tag, connectionName: string, groupName: string): Con
 		decimals: input.decimals,
 		enabled: input.enabled,
 		writable: input.writable,
+		writeKind: input.writeKind,
 		tagKind: input.tagKind,
 		expression: input.expression,
 		retain: input.retain
@@ -967,6 +975,7 @@ function parseTags(raw: unknown): ConfigPackageTag[] {
 			decimals: expectInteger(item.decimals, `tags[${index}].decimals`),
 			enabled: expectBoolean(item.enabled, `tags[${index}].enabled`),
 			writable: expectBoolean(item.writable, `tags[${index}].writable`),
+			writeKind: expectWriteKind(item.writeKind, `tags[${index}].writeKind`),
 			tagKind: expectString(item.tagKind, `tags[${index}].tagKind`) as TagInput['tagKind'],
 			retain: expectBoolean(item.retain, `tags[${index}].retain`)
 		};

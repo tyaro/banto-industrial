@@ -275,7 +275,10 @@ export class HubRegistry {
 				errors.push({ field: 'stringLength', message: '文字列の長さは 1〜128 です' });
 			}
 		}
-		if (input.writeKind === 'heartbeat' && !input.writable) {
+		// 更新で writeKind を省けば保存済みを残すので、合成した値で見る。
+		const mergedKind =
+			input.writeKind ?? (selfId === null ? undefined : this.tag(selfId)?.writeKind) ?? 'normal';
+		if (mergedKind === 'heartbeat' && !input.writable) {
 			errors.push({
 				field: 'writeKind',
 				message: '生存信号（heartbeat）は書き込み可のタグにだけ設定できます'
@@ -303,7 +306,7 @@ export class HubRegistry {
 			decimals: input.decimals,
 			enabled: input.enabled,
 			writable: input.writable ?? false,
-			writeKind: input.writeKind ?? 'normal',
+			writeKind: input.writeKind ?? current?.writeKind ?? 'normal',
 			tagKind: input.tagKind ?? 'plc',
 			expression: input.expression ?? null,
 			retain: input.retain ?? false,

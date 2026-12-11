@@ -240,6 +240,7 @@ describe('configPackage', () => {
 				decimals: 0,
 				enabled: true,
 				writable: false,
+				writeKind: 'normal',
 				tagKind: 'plc',
 				expression: null,
 				retain: false
@@ -261,6 +262,7 @@ describe('configPackage', () => {
 				decimals: 0,
 				enabled: true,
 				writable: false,
+				writeKind: 'normal',
 				tagKind: 'computed',
 				expression: 'tag-a * 2',
 				retain: false
@@ -283,6 +285,24 @@ describe('configPackage', () => {
 		const original = makePackage();
 		const parsed = parseConfigPackage(serializeConfigPackage(original));
 		expect(parsed).toEqual(original);
+	});
+
+	it('writeKind（生存信号）がパッケージの往復で残り、旧い・不正な値は扱いが決まっている', () => {
+		const pkg = buildConfigPackage({
+			plcConnections: [BASE_CONNECTION],
+			collectionGroups: [BASE_GROUP],
+			tags: [{ ...BASE_TAG, writable: true, writeKind: 'heartbeat' }],
+			mqtt: MQTT,
+			grpc: GRPC,
+			exportedAt: '2026-10-27T00:00:00.000Z'
+		});
+		expect(pkg.tags[0].writeKind).toBe('heartbeat');
+		expect(parseConfigPackage(serializeConfigPackage(pkg)).tags[0].writeKind).toBe('heartbeat');
+		const old = JSON.parse(serializeConfigPackage(pkg));
+		delete old.tags[0].writeKind;
+		expect(parseConfigPackage(JSON.stringify(old)).tags[0].writeKind).toBe('normal');
+		old.tags[0].writeKind = 'bogus';
+		expect(() => parseConfigPackage(JSON.stringify(old))).toThrow(/tags\[0\]\.writeKind/);
 	});
 
 	it('tag comments survive package round trips and old packages omit the update field', () => {
