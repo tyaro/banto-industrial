@@ -248,7 +248,12 @@ temp-scada の段階 3 §4 の形をそのまま使う。
   - セッションの ACK は、警報サーバーが押した人を確かめる経路として残す（管理者が直接操作するとき・試験）。
   - 権限の無い要求の `denied` の監査は今の層のまま。この層は本文を読まないので、`actor`・`terminal` は載らない（そのままでよい）。
 - **受入**（実装の PR で）: `alarm.ack` のキーで `actor`・`terminal` を付けた ACK が通り、項目ごとの結果が今と同じ形で返る。履歴・追いつき・配信の ACK のイベントに `actor_source`・`actor`・`actor_scada_id`・`actor_terminal`・`actor_api_key_id`・`actor_api_key_label` が載る。`alarm.read` だけのキーは 403、失効したキーは 401、キーで `actor`・`terminal` が無い・上限を超える・使えない文字は 400、セッションで `actor` は 400。API の文書と契約の試験。
-- **temp-scada への申し送り**: キーには `alarm.read` と `alarm.ack` の両方を付け、scada-server 1 台に 1 つ。`actor`・`terminal` の上限と文字の規則は送る前に SCADA 側でも確かめる。Guest の ACK を止めるのは SCADA の責任で、警報サーバーは止めない。401 はキーの失効として運用の警告に出す（ログインし直す処理は要らない）。別々の端末の ACK をまとめない。送り直しは一括の ACK の約束に従う。履歴の表示では `actor_source` で SCADA の申告を見分ける。
+- **scada-server の契約**（権限の境目は scada-server。PR #1528 のオーナーのレビューで足した）: 警報サーバーはキーだけで許すので、画面でボタンを隠すだけでは境目にならない。scada-server が次を守る。
+  - **ACK のできるキーは scada-server の中だけに置く**。端末・ブラウザへ渡さない。端末は scada-server の口を呼び、scada-server が警報サーバーへ中継する。
+  - **ACK ごとに、要求した端末の接続とロールを scada-server が確かめる**。Guest・失効した端末の登録・知らない端末は、中継の前に断る（警報サーバーへの呼び出しを起こさない）。
+  - **ログイン無しの閲覧者は「許可した端末」として扱う**: 端末の登録（IP などで scada-server が許可した物）が ACK の許可の単位。登録を外せばその端末からの ACK は止まる。
+  - **`actor`・`actorId`・`terminal` は scada-server が自分の情報から決める**: ログインしたブラウザなら scada-server のセッションの利用者、ログイン無しの端末なら端末の登録の名前と組み込みの閲覧者の名前。端末・ブラウザが本文で名乗った値は使わない。
+- **temp-scada への申し送り**: 上の scada-server の契約を守る。temp-scada の受入に「閲覧者（ログイン無しの許可した端末）と管理者は中継できる・Guest と登録の無い端末では警報サーバーへの呼び出しが起きない・端末が名乗った `actor` は記録に載らない」を足す。キーには `alarm.read` と `alarm.ack` の両方を付け、scada-server 1 台に 1 つ。`actor`・`terminal` の上限と文字の規則は送る前に SCADA 側でも確かめる。Guest の ACK を止めるのは scada-server の責任で、警報サーバーは止めない。401 はキーの失効として運用の警告に出す（ログインし直す処理は要らない）。別々の端末の ACK をまとめない。送り直しは一括の ACK の約束に従う。履歴の表示では `actor_source` で SCADA の申告を見分ける。
 
 ### P4c-2 で決めたこと（履歴と古い順の追いつき、2026-12-09）
 
