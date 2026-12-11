@@ -32,14 +32,21 @@ describe('監査の行', () => {
 		expect(heartbeatAuditLabel('heartbeat', '{"reason":"writer_changed"}')).toBe(
 			'生存信号（書き手の変化）'
 		);
-		expect(heartbeatAuditLabel('heartbeat', '{"reason":"target_changed"}')).toBe(
-			'生存信号（書込み先の変化）'
+		expect(
+			heartbeatAuditLabel('heartbeat', '{"reason":"first","target_changed":true,"target":"plc"}')
+		).toBe('生存信号（最初・書込み先の変化）');
+		expect(heartbeatAuditLabel('heartbeat', '{"reason":"recovered,writer_changed"}')).toBe(
+			'生存信号（回復・書き手の変化）'
+		);
+		expect(heartbeatAuditLabel('heartbeat', '{"reason":"recovered,x,writer_changed"}')).toBe(
+			'生存信号（回復・書き手の変化）'
 		);
 	});
 	it('理由が無い・読めない・未知のときは生存信号だけ', () => {
 		expect(heartbeatAuditLabel('heartbeat', null)).toBe('生存信号');
 		expect(heartbeatAuditLabel('heartbeat', 'not json')).toBe('生存信号');
 		expect(heartbeatAuditLabel('heartbeat', '{"reason":"x"}')).toBe('生存信号');
+		expect(heartbeatAuditLabel('heartbeat', '{"reason":"target_changed"}')).toBe('生存信号');
 	});
 });
 

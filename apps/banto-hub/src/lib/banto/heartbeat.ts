@@ -26,28 +26,36 @@ export function writeKindWillReset(writable: boolean, writeKind: TagWriteKind): 
 	return !writable && writeKind === 'heartbeat';
 }
 
-/** 監査の `detail.reason`（節目）の文言。 */
+/** 監査の `detail.reason`（節目。複数ならカンマ区切り）の文言。 */
 const HEARTBEAT_REASON_LABELS: Record<string, string> = {
 	first: '最初',
 	recovered: '回復',
-	writer_changed: '書き手の変化',
-	target_changed: '書込み先の変化'
+	writer_changed: '書き手の変化'
 };
 
-/** 監査の行のアクションの文言。生存信号は節目の理由を添える（例: 生存信号（回復））。 */
+/**
+ * 監査の行のアクションの文言。生存信号は節目の理由を添える（例: 生存信号（回復・書き手の変化））。
+ * サーバーの `detail` は `{"reason":"first","target_changed":true}` や
+ * `{"reason":"recovered,writer_changed"}` の形（書込み先の変化は reason ではなく別の真偽値）。
+ */
 export function heartbeatAuditLabel(action: string, detail: string | null): string | null {
 	if (action !== 'heartbeat') return null;
-	let reason: string | null = null;
+	const parts: string[] = [];
 	if (detail) {
 		try {
-			const parsed = JSON.parse(detail) as { reason?: unknown };
-			if (typeof parsed.reason === 'string') reason = parsed.reason;
+			const parsed = JSON.parse(detail) as { reason?: unknown; target_changed?: unknown };
+			if (typeof parsed.reason === 'string') {
+				for (const key of parsed.reason.split(',')) {
+					const label = HEARTBEAT_REASON_LABELS[key.trim()];
+					if (label) parts.push(label);
+				}
+			}
+			if (parsed.target_changed === true) parts.push('書込み先の変化');
 		} catch {
 			// 本文が JSON でない行は理由なしで出す。
 		}
 	}
-	const label = reason ? HEARTBEAT_REASON_LABELS[reason] : undefined;
-	return label ? `生存信号（${label}）` : '生存信号';
+	return parts.length > 0 ? `生存信号（${parts.join('・')}）` : '生存信号';
 }
 
 /** Mirrors `rest::heartbeats::HeartbeatEntry`（wire は camelCase）。 */
