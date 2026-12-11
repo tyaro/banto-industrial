@@ -498,3 +498,37 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		expect(registry.writtenValues.get(tag.id)).toBe('ABC-01');
 	});
 });
+
+describe('/api/heartbeats の模擬（#1502 段 2）', () => {
+	it('生存信号のタグだけを 1 行ずつ返す（無ければ空）', async () => {
+		const registry = new HubRegistry();
+		const routes = createHubRoutes(registry);
+		const route = routes.find((r) => r.method === 'GET' && r.path === '/api/heartbeats')!;
+		expect(route).toBeDefined();
+		const get = async () =>
+			(
+				await route.handle({
+					method: 'GET',
+					url: new URL('http://demo.test/api/heartbeats'),
+					params: {},
+					headers: new Headers(),
+					signal: new AbortController().signal,
+					text: async () => '',
+					json: async () => undefined as never
+				})
+			).json();
+		expect(await get()).toEqual([]);
+		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
+		tag.writable = true;
+		tag.writeKind = 'heartbeat';
+		const rows = await get();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			tagId: tag.id,
+			target: 'simulator',
+			writer: null,
+			okCount: 0,
+			consecutiveFailures: 0
+		});
+	});
+});

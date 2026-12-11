@@ -41,7 +41,7 @@ import type { TagKind } from './tagRegistryAdmin';
 export const DISPLAY_SCALING_FIELDS = ['decimals', 'rawLo', 'rawHi', 'engLo', 'engHi'] as const;
 
 /** 「書き込み安全設定」詳細セクションに属するフィールド名。 */
-export const WRITE_SAFETY_FIELDS = ['writable'] as const;
+export const WRITE_SAFETY_FIELDS = ['writable', 'writeKind'] as const;
 
 /**
  * T19 S1-b（UX-36）: 「表示・スケーリング」の「値設定済み」インジケータ

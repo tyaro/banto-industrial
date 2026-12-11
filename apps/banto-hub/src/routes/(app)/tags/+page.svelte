@@ -163,6 +163,7 @@
 		type TagInput,
 		type TagDataType,
 		type TagKind,
+		type TagWriteKind,
 		type StringEncoding,
 		type CollectionGroup,
 		type PlcConnection,
@@ -269,6 +270,12 @@
 		applyAreaVerdict,
 		writableDefaultBlockedReason
 	} from '#lib/banto/writableDefault.js';
+	import {
+		effectiveWriteKind,
+		HEARTBEAT_HELP,
+		WRITE_KIND_LABELS,
+		writeKindWillReset
+	} from '#lib/banto/heartbeat.js';
 	import {
 		tagsFocusHref,
 		resolveRegistrationTarget,
@@ -390,6 +397,8 @@
 		 * 隠す（送信時に強制 false - サーバー側も writable=true を拒否する）。
 		 */
 		writable: boolean;
+		/** #1502: 書込みの種類。`heartbeat`（生存信号）は書込み可のタグだけ。 */
+		writeKind: TagWriteKind;
 		/** T6-2: タグ種別。既定は既存どおり `plc`。 */
 		tagKind: TagKind;
 		/** T6-2: 演算タグの式ソース（`tagKind === 'computed'` のときのみ表示・送信）。 */
@@ -471,6 +480,7 @@
 			decimals: '0',
 			enabled: true,
 			writable: false,
+			writeKind: 'normal',
 			tagKind: 'plc',
 			expression: '',
 			retain: false
@@ -498,6 +508,7 @@
 			decimals: String(t.decimals),
 			enabled: t.enabled,
 			writable: t.writable,
+			writeKind: t.writeKind,
 			tagKind: t.tagKind,
 			expression: t.expression ?? '',
 			retain: t.retain
@@ -526,6 +537,7 @@
 		decimals: '小数桁数',
 		enabled: '有効',
 		writable: '書き込み可',
+		writeKind: '書込みの種類',
 		tagKind: 'タグ種別',
 		expression: '式（expression）',
 		retain: 'retain'
@@ -583,6 +595,11 @@
 			// db: v1 は読み取り専用 §6-10）- フォーム自体もこの2種でチェック
 			// ボックスを隠すが、送信直前にも強制する。
 			writable: isComputed || isDb || isPush ? false : form.writable,
+			// 書込み可がオフ（強制 false を含む）なら通常に揃え、無効な組をサーバーへ送らない。
+			writeKind: effectiveWriteKind(
+				!(isComputed || isDb || isPush) && form.writable,
+				form.writeKind
+			),
 			tagKind: form.tagKind,
 			expression: isComputed ? form.expression : undefined,
 			retain: form.tagKind === 'internal' ? form.retain : false
@@ -6970,6 +6987,38 @@
 						等）からこのタグの値を書き換えられるようになります。誤操作や意図しない書き込みは実機の設備・工程に直接影響するため、本当に必要な範囲だけ許可してください。
 					</p>
 				{/if}
+				<label class="field wide">
+					書込みの種類
+					<select
+						id="tag-write-kind"
+						value={effectiveWriteKind(
+							writableBlockedReason === null && form.writable,
+							form.writeKind
+						)}
+						disabled={writableBlockedReason !== null || !form.writable}
+						aria-invalid={errors.writeKind ? 'true' : undefined}
+						aria-describedby={describedBy(
+							'tag-write-kind-hint',
+							errors.writeKind && 'tag-write-kind-err'
+						)}
+						onchange={(e) => {
+							form.writeKind = (e.currentTarget as HTMLSelectElement).value as TagWriteKind;
+						}}
+					>
+						{#each Object.entries(WRITE_KIND_LABELS) as [value, label] (value)}
+							<option {value}>{label}</option>
+						{/each}
+					</select>
+					<span class="hint" id="tag-write-kind-hint">
+						{HEARTBEAT_HELP}書込み可のタグだけ選べます。
+						{#if writeKindWillReset(writableBlockedReason === null && form.writable, form.writeKind)}
+							書込み可がオフなので、保存すると「通常」になります。
+						{/if}
+					</span>
+					{#if errors.writeKind}<span class="err" id="tag-write-kind-err">
+							{errors.writeKind}
+						</span>{/if}
+				</label>
 			</div>
 		</details>
 	{/if}

@@ -11,6 +11,7 @@ import {
 	type ListParams,
 	type ListResult
 } from '@banto/admin-core';
+import type { HeartbeatEntry } from './heartbeat';
 import { CSRF_HEADER } from './setup';
 
 /** Mirrors `banto_hub_core::write_audit::WriteAuditEntry`（wire は camelCase）。 */
@@ -109,4 +110,35 @@ async function httpRequest<T>(path: string, body: unknown): Promise<T> {
 /** フィルタ/ソート/ページングつきの書き込み監査読み取り（admin限定の閲覧画面用）。 */
 export async function listWriteAudit(params: ListParams): Promise<ListResult<WriteAuditEntry>> {
 	return httpRequest<ListResult<WriteAuditEntry>>('/api/write-audit/list', params);
+}
+
+/** `GET /api/heartbeats`（admin のセッションは生存信号のタグ全部）。 */
+export async function listHeartbeats(): Promise<HeartbeatEntry[]> {
+	const headers: Record<string, string> = { ...CSRF_HEADER };
+	const auth = getAuthProvider() as { getToken?: () => string | null };
+	const token = auth.getToken ? auth.getToken() : null;
+	if (token) headers.Authorization = `Bearer ${token}`;
+	let response: Response;
+	try {
+		response = await fetch('/api/heartbeats', { headers });
+	} catch {
+		throw new ProviderError({ kind: 'other', message: 'サーバーに接続できません' });
+	}
+	if (!response.ok) {
+		let parsed: unknown;
+		try {
+			parsed = await response.json();
+		} catch {
+			throw new ProviderError({
+				kind: 'other',
+				message: `${response.status} ${response.statusText}`
+			});
+		}
+		if (isErrorBody(parsed)) throw new ProviderError(parsed);
+		throw new ProviderError({
+			kind: 'other',
+			message: `${response.status} ${response.statusText}`
+		});
+	}
+	return (await response.json()) as HeartbeatEntry[];
 }

@@ -32,6 +32,10 @@ describe('hasFieldError', () => {
 		expect(hasFieldError({ writable: 'invalid' }, WRITE_SAFETY_FIELDS)).toBe(true);
 	});
 
+	it('writeKind のエラーも書き込み安全設定として開く', () => {
+		expect(hasFieldError({ writeKind: 'invalid' }, WRITE_SAFETY_FIELDS)).toBe(true);
+	});
+
 	it('WRITE_SAFETY_FIELDS に無関係なエラーだけなら false', () => {
 		expect(hasFieldError({ address: 'invalid' }, WRITE_SAFETY_FIELDS)).toBe(false);
 	});
