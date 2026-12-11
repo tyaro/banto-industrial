@@ -1848,14 +1848,28 @@ async fn execute_write_gated(
             let expected = set.connection_fingerprint();
             (set.tag_row, expected)
         }
-        None => (
-            deps.manager
+        None => {
+            let tag_row = deps
+                .manager
                 .tags()
                 .get(resolved.tag_id)
                 .await
-                .map_err(map_registry_error)?,
-            None,
-        ),
+                .map_err(map_registry_error)?;
+            // #1502 段 1b(PR #1524 のレビュー P2、docs/hub/hub-heartbeat-write-design.md §6.1):
+            // 生存信号は、状態をひも付ける書込み先([`heartbeat_target_id`])と同じ DB の接続の行
+            // から、管理 UI と同じ作り方(`crate::write_target::connection_fingerprint`)で指紋を
+            // 作って broker に載せる。生きているセッションが別の設定で始まったもの(設定の
+            // 反映に失敗して前のセッションに戻ったときなど)なら送らず、`TargetChanged` の失敗に
+            // なる(DB の書込み先へ書いた成功として残さない)。通常の API キーの書込みは今までどおり
+            // 照合しない。
+            let expected = heartbeat_writer.and(resolved.conn.as_ref()).map(|conn| {
+                crate::write_target::connection_fingerprint(
+                    conn,
+                    resolved.target.map(WriteTarget::as_str),
+                )
+            });
+            (tag_row, expected)
+        }
     };
 
     // gate 8: log-before-write(PLC/internal 共通 - 実行前に必ず監査行を
@@ -2625,7 +2639,7 @@ async fn write_plc_tag(
 }
 
 /// broker へ渡す(単票の数値・文字列が共有する)。`expected` があれば(管理 UI の書き込み、
-/// #1280)、broker のタスクがセッションの指紋と比べてから送る。外部の口は `None` で、
+/// #1280。生存信号の書込みも、#1502 段 1b)、broker のタスクがセッションの指紋と比べてから送る。ほかの外部の口は `None` で、
 /// 今までどおり `BrokerHandle::write`。
 async fn send_plc_write(
     handle: &banto_broker::BrokerHandle,
@@ -2782,7 +2796,7 @@ fn item_error_audit_result(err: &ItemError) -> WriteAuditResult {
     match err {
         // PLC が完全な応答でエラーを返した・送る前の組み合わせの拒否・
         // ドライバの送る前の拒否。どれも効いていない。
-        // #1280: `TargetChanged` は broker が送る前に断った(管理 UI の書き込みだけ)。
+        // #1280: `TargetChanged` は broker が送る前に断った(管理 UI と生存信号の書込みだけ)。
         ItemError::Device(_)
         | ItemError::Unsupported(_)
         | ItemError::Rejected(_)

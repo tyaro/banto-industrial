@@ -675,9 +675,35 @@ async fn heartbeat_tag_batch_and_admin_ui_writes_stay_normal() {
 }
 
 impl Env {
-    /// 接続の模擬を切り替え、catalog に反映する(Hub は再起動しない)。偽のセッションは接続の
-    /// ID で引くので、書込みはそのまま届く(状態のひも付けだけを確かめる)。
+    /// 接続の模擬を切り替え、catalog に反映し、本物の反映と同じくセッションを作り直す(Hub は
+    /// 再起動しない)。生存信号の書込みは broker の指紋を確かめる(PR #1524 のレビュー P2)ので、
+    /// 模擬なら値の層のシミュレータ(`SimDevice`)のセッション、実機なら偽の Modbus の
+    /// セッションにする。
     async fn set_simulation(&self, simulation: bool) {
+        self.update_simulation_row(simulation).await;
+        self.manager.sessions().stop_and_join(self.conn_id).await;
+        if simulation {
+            let conn = self
+                .manager
+                .plc_connections()
+                .get(self.conn_id)
+                .await
+                .unwrap();
+            self.manager
+                .sessions()
+                .ensure_simulated_connection(
+                    &conn,
+                    banto_tags::settings_to_api(&conn.settings),
+                    banto_broker::SimDevice::new(),
+                )
+                .unwrap();
+        } else {
+            self.start_session().await;
+        }
+    }
+
+    /// 接続の行の `simulation` だけを変えて catalog に反映する(セッションは作り直さない)。
+    async fn update_simulation_row(&self, simulation: bool) {
         self.manager
             .plc_connections()
             .update(
@@ -726,7 +752,8 @@ async fn heartbeat_state_starts_over_when_the_write_target_changes() {
 
     assert!(env.beat(&k, 1.0).await.result.is_ok());
     assert!(env.beat(&k, 2.0).await.result.is_ok());
-    assert!(env.beat(&k, FAIL_RAW).await.audit_id.is_some());
+    // シミュレータは偽の機器の `FAIL_RAW` を断らないので、範囲外の値(u16)で失敗させる。
+    assert!(env.beat(&k, 70_000.0).await.audit_id.is_some());
     let on_sim = env.current_snapshot().await;
     assert_eq!(on_sim.target, Some("simulator"));
     assert_eq!((on_sim.ok_count, on_sim.consecutive_failures), (2, 1));
@@ -928,4 +955,59 @@ async fn heartbeat_target_rereads_the_run_mode_when_it_switches_during_the_read(
     assert_eq!(calls, 2, "re-read once after the mode switch");
     assert!(current.generation > before);
     assert_eq!(current.kind, Some("simulator"), "{current:?}");
+}
+
+/// PR #1524 のレビュー P2: 動いている接続のホストを変えて設定の反映に失敗すると、catalog と
+/// broker のセッションは前の設定に戻り、DB には新しい設定が残る。その状態で生存信号を書いても、
+/// DB の設定(状態をひも付ける書込み先)と生きているセッションの指紋が違うので送らない
+/// (409 `write_target_changed`)。`heartbeat` の `failed` の行に不一致の理由が残り、DB の書込み先の
+/// 状態に成功は入らない(失敗として数える)。セッションを DB の設定で作り直せば、次の成功が
+/// その書込み先の最初の成功になる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_is_refused_when_the_live_session_is_not_the_db_target() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    assert!(env.beat(&k, 1.0).await.result.is_ok());
+    let sent = env.seen_count();
+
+    // 反映に失敗した後と同じ: DB の行だけが新しいホスト(catalog とセッションは前のまま)。
+    sqlx::query(
+        "UPDATE plc_connections SET settings = json_set(settings, '$.host', '10.0.0.9') \
+         WHERE id = ?",
+    )
+    .bind(env.conn_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let refused = env.beat(&k, 2.0).await;
+    assert!(
+        matches!(refused.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        refused.result
+    );
+    assert!(refused.audit_id.is_some(), "the refusal leaves a row");
+    assert_eq!(env.seen_count(), sent, "nothing reached the old device");
+    let rows = env.rows().await;
+    let last = rows.last().unwrap();
+    assert_eq!((last.0.as_str(), last.1.as_str()), ("heartbeat", "failed"));
+    let detail: serde_json::Value = serde_json::from_str(last.2.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["target"], "plc");
+    assert!(detail["detail"].is_string(), "{detail}");
+
+    let current = env.current_snapshot().await;
+    assert_eq!(current.target, Some("plc"));
+    assert_eq!((current.last_ok_at.as_deref(), current.ok_count), (None, 0));
+    assert_eq!(current.consecutive_failures, 1);
+    assert_eq!(current.last_failure.as_ref().unwrap().result, "failed");
+    assert_eq!(current.last_value, None);
+
+    // セッションを DB の設定で作り直すと書ける(この書込み先の最初の成功)。
+    env.manager.sessions().stop_and_join(env.conn_id).await;
+    env.start_session().await;
+    let recovered = env.beat(&k, 3.0).await;
+    assert!(recovered.result.is_ok(), "{:?}", recovered.result);
+    let current = env.current_snapshot().await;
+    assert_eq!((current.ok_count, current.last_value), (1, Some(3.0)));
+    assert_eq!(current.consecutive_failures, 0);
 }
