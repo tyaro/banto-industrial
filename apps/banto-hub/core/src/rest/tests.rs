@@ -7,6 +7,7 @@ mod clock_read;
 mod clock_sync;
 mod common;
 mod general;
+mod heartbeats;
 mod i3_router;
 mod ingest;
 mod ingest_status;

@@ -1485,6 +1485,7 @@ mod tests {
             comment: String::new(),
             scaling,
             raw_device_value: scaling.is_none(),
+            heartbeat: false,
         }
     }
 

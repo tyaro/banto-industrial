@@ -165,6 +165,7 @@ fn metadata_test_tag(tag_kind: &str, simulation: bool, enabled: bool) -> TagEntr
         comment: String::new(),
         scaling: None,
         raw_device_value: false,
+        heartbeat: false,
     }
 }
 

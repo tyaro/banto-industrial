@@ -694,6 +694,7 @@ mod tests {
             comment: String::new(),
             scaling: None,
             raw_device_value: false,
+            heartbeat: false,
         };
         assert_eq!(topic_for("banto", &entry), "banto/line1/fast/temp01");
     }

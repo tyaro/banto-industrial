@@ -74,7 +74,10 @@ pub(super) struct WriteValueResponse {
     tag: String,
     result: String,
     /// #1201: この書込みの監査の行の `id`(管理画面の書込み監査と突き合わせられる)。
-    audit_id: i64,
+    /// #1502 段 1b: 生存信号のタグへの書込みは節目(最初の成功・回復・書き手の変化)だけ
+    /// 行を残すので、行を残さなかった成功では欄が無い。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit_id: Option<i64>,
     /// #1201: 要求で受けた `correlation_id`(受けたときだけ)。
     #[serde(skip_serializing_if = "Option::is_none")]
     correlation_id: Option<String>,
@@ -258,7 +261,7 @@ pub(super) struct WriteState {
     params(("tag" = String, Path, description = "外部名 {connection}.{group}.{tag}")),
     request_body = WriteValueRequest,
     responses(
-        (status = 200, description = "書き込み成功(`audit_id` = 監査の行の id、`correlation_id` は要求で受けたときだけ)", body = WriteValueResponse),
+        (status = 200, description = "書き込み成功(`audit_id` = 監査の行の id。生存信号のタグで監査の行を残さなかった成功には無い。`correlation_id` は要求で受けたときだけ)", body = WriteValueResponse),
         (status = 403, description = "not_writable / missing_write_scope / session_token_cannot_write / key_tripped"),
         (status = 404, description = "catalog に存在しない外部名"),
         (status = 409, description = "tag_disabled"),
@@ -338,8 +341,9 @@ pub(super) async fn v1_write_value(
         Ok(ok) => Json(WriteValueResponse {
             tag: ok.tag,
             result: "ok".to_string(),
-            // 成功は必ず log-before-write の行を作っている。
-            audit_id: outcome.audit_id.unwrap_or_default(),
+            // 通常の成功は必ず log-before-write の行を作っている。生存信号の 2 回目以降の
+            // 成功は行が無い(#1502 段 1b)。
+            audit_id: outcome.audit_id,
             correlation_id: meta.correlation_id().map(str::to_string),
         })
         .into_response(),

@@ -23,6 +23,9 @@ use super::{
 use crate::ingest::rest::{__path_v1_ingest_values, IngestRejectedItem, IngestValuesResponse};
 use crate::ingest::validate::IngestValuesMessage;
 use crate::ingest::IngestItem;
+// #1502 段 1b: 生存信号の状態の一覧（GET /api/heartbeats）。
+use super::heartbeats::{__path_heartbeats_list, HeartbeatEntry};
+use crate::heartbeat::{HeartbeatFailure, HeartbeatWriter};
 // H2（tyaro/banto-industrial#1053）: PLC の時計合わせの管理系 REST（3 本）。
 use super::clock_sync::{
     __path_clock_sync_get, __path_clock_sync_post, __path_clock_sync_put, __path_plc_clock_get,
@@ -47,7 +50,7 @@ use crate::clock_sync::{
     info(
         title = "banto-hub タグ空間 API",
         version = "v1",
-        description = "banto-hub の /api/v1/* API（docs/hub/tag-server-design.md §5.1）。catalog（/api/v1/tags）はクライアントとの互換性契約である（§4.1）: 外部名・安定 ID・revision を用いたバインディングを前提に、フィールド名や JSON 形はこのスキーマとコードが常に一致するよう utoipa で自動生成している。書き込み（POST /api/v1/values/{tag}、T2-4・§6）は writable タグのみ・write:{tag} スコープの API キー限定。取り込み（POST /api/v1/ingest/{id}/values、docs/hub/banto-hub-ingest-design.md §6.2）は push 接続へ値を送る口で、ingest:#{id} スコープの API キー限定。PLC の時計合わせ（/api/plc-connections/{id}/clock-sync、H2）と時計の読取り（/api/plc-connections/{id}/clock、H3）は管理系の REST で、editor のセッションと X-Banto-Client ヘッダが要る。下のログのパネルの取得の口（GET /api/log-feed、#1253）は画面のセッションと X-Banto-Client ヘッダが要り、API キーでは使えない。管理者未満には接続の行だけを返す。"
+        description = "banto-hub の /api/v1/* API（docs/hub/tag-server-design.md §5.1）。catalog（/api/v1/tags）はクライアントとの互換性契約である（§4.1）: 外部名・安定 ID・revision を用いたバインディングを前提に、フィールド名や JSON 形はこのスキーマとコードが常に一致するよう utoipa で自動生成している。書き込み（POST /api/v1/values/{tag}、T2-4・§6）は writable タグのみ・write:{tag} スコープの API キー限定。取り込み（POST /api/v1/ingest/{id}/values、docs/hub/banto-hub-ingest-design.md §6.2）は push 接続へ値を送る口で、ingest:#{id} スコープの API キー限定。PLC の時計合わせ（/api/plc-connections/{id}/clock-sync、H2）と時計の読取り（/api/plc-connections/{id}/clock、H3）は管理系の REST で、editor のセッションと X-Banto-Client ヘッダが要る。下のログのパネルの取得の口（GET /api/log-feed、#1253）は画面のセッションと X-Banto-Client ヘッダが要り、API キーでは使えない。管理者未満には接続の行だけを返す。生存信号の状態の一覧（GET /api/heartbeats、#1502）は admin のセッションか API キーで読め、API キーには write:{外部名} のスコープを持つタグだけが見える。"
     ),
     paths(
         v1_tags,
@@ -64,8 +67,12 @@ use crate::clock_sync::{
         clock_sync_post,
         plc_clock_get,
         log_feed,
+        heartbeats_list,
     ),
     components(schemas(
+        HeartbeatEntry,
+        HeartbeatWriter,
+        HeartbeatFailure,
         TagEntry,
         CatalogResponse,
         CatalogTagEntry,

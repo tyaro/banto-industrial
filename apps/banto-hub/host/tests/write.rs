@@ -2932,3 +2932,136 @@ async fn a_missing_write_scope_403_carries_the_correlation_id() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body.get("correlation_id").is_none(), "{body:?}");
 }
+
+// ---------------------------------------------------------------------------
+// #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §7「hub の一巡」): 生存信号の
+// タグへ 1 秒ごと相当の書込みを続けると、監査の行は最初・失敗(1 件ずつ)・回復だけで、
+// `GET /api/heartbeats` が回数と最後の失敗を見せる。失敗は模擬 PLC の終了コードで起こす。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_loop_audits_only_first_failures_and_recovery() {
+    let app = test_app("heartbeat-loop").await;
+    let sim = Simulator::start().await;
+    let conn = PlcConnectionService::new(app.pool.clone())
+        .create(slmp_conn_input("line1", sim.addr.port()))
+        .await
+        .unwrap();
+    let group = CollectionGroupService::new(app.pool.clone())
+        .create(group_input("fast", conn.id, 1_000))
+        .await
+        .unwrap();
+    let tag = TagService::new(app.pool.clone())
+        .create(TagInput {
+            write_kind: Some("heartbeat".to_string()),
+            ..tag_input("alive", group.id, "D200", "u16", true, true)
+        })
+        .await
+        .unwrap();
+    app.commit_and_start().await;
+    app.write_control.enable();
+    let external_name = "line1.fast.alive";
+    let (key, key_id) = issue_key(
+        &app.router,
+        &app.admin_token,
+        "scada",
+        &["write:line1.fast.alive"],
+    )
+    .await;
+
+    // 12 回(5・6 回目は終了コードで断られる)。上限は 1 秒に 2 回なので 550 ms あける。
+    for n in 1..=12u16 {
+        if n == 5 {
+            sim.inject_end_code(SlmpDevice::D, 200, 0xC051);
+        }
+        if n == 7 {
+            sim.clear_end_code(SlmpDevice::D, 200);
+        }
+        let (status, body) = v1_post(
+            &app.router,
+            &format!("/api/v1/values/{external_name}"),
+            &key,
+            json!({ "v": n }),
+        )
+        .await;
+        if n == 5 || n == 6 {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "write {n}: {body:?}");
+            assert_eq!(body["error"], "write_failed", "write {n}");
+            assert!(
+                body["audit_id"].is_i64(),
+                "a failure leaves a row: {body:?}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK, "write {n}: {body:?}");
+            assert_eq!(
+                body.get("audit_id").is_some(),
+                n == 1 || n == 7,
+                "write {n}: only milestones carry an audit_id: {body:?}"
+            );
+            assert_eq!(sim.get_word(SlmpDevice::D, 200), n, "write {n}");
+        }
+        tokio::time::sleep(Duration::from_millis(550)).await;
+    }
+
+    let (status, listed) = admin_post(
+        &app.router,
+        "/api/write-audit/list",
+        &app.admin_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed:?}");
+    let mut rows: Vec<&Value> = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["tagId"].as_i64() == Some(tag.id))
+        .collect();
+    rows.sort_by_key(|r| r["id"].as_i64());
+    let summary: Vec<(String, String, Option<f64>)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["action"].as_str().unwrap().to_string(),
+                r["result"].as_str().unwrap().to_string(),
+                r["valueRequested"].as_f64(),
+            )
+        })
+        .collect();
+    let hb = |result: &str, v: f64| ("heartbeat".to_string(), result.to_string(), Some(v));
+    assert_eq!(
+        summary,
+        vec![
+            hb("ok", 1.0),
+            hb("failed", 5.0),
+            hb("failed", 6.0),
+            hb("ok", 7.0)
+        ]
+    );
+    let reason = |row: &Value| -> String {
+        let detail: Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
+        detail["reason"].as_str().unwrap().to_string()
+    };
+    assert_eq!(reason(rows[0]), "first");
+    assert_eq!(reason(rows[3]), "recovered");
+    assert!(rows.iter().all(|r| r["apiKeyId"].as_i64() == Some(key_id)));
+
+    let (status, beats) = get_json(&app.router, "/api/heartbeats", &app.admin_token).await;
+    assert_eq!(status, StatusCode::OK, "{beats:?}");
+    let beat = &beats[0];
+    assert_eq!(beat["externalName"], external_name);
+    assert_eq!(beat["target"], "plc");
+    assert_eq!(beat["okCount"], 10);
+    assert_eq!(beat["consecutiveFailures"], 0);
+    assert_eq!(beat["lastValue"], 12.0);
+    assert_eq!(beat["writer"]["apiKeyId"], key_id);
+    assert_eq!(beat["lastFailure"]["result"], "failed");
+    assert!(beat["secondsSinceLastOk"].as_f64().unwrap() < 5.0, "{beat}");
+
+    // API キーからも自分のタグが見える(U1)。
+    let (status, own) = get_json(&app.router, "/api/heartbeats", &key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own.as_array().unwrap().len(), 1);
+
+    sim.stop();
+}

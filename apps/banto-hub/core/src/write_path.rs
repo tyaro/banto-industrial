@@ -475,6 +475,8 @@ impl WriteMeta {
 /// #1201: [`execute_write`] の結果。`audit_id` は監査の行(log-before-write の
 /// `insert_pending`)を作ったときだけ `Some` — つまり成功と、PLC へ送った後の失敗
 /// (`write_failed` など)。送る前の拒否(ゲート 1〜7・検証)と集約される `rejected` は `None`。
+/// #1502 段 1b: 生存信号の書込みは書く前の行を作らず、書いた後に節目か失敗の行を足したときだけ
+/// その行の id が入る(2 回目以降の成功は `None`)。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteOutcome {
     pub audit_id: Option<i64>,
@@ -804,6 +806,193 @@ fn write_target_detail(target: Option<WriteTarget>, failure: Option<&str>) -> Op
     }
 }
 
+/// #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §4.1): 生存信号の節目の行の `detail`。
+/// 通常の成功の行の `detail`([`write_target_detail`]、PLC タグなら `{"target":...}`)に
+/// `reason` を足した JSON。書き手の変化のときは前のキーを `previous_api_key_id`・
+/// `previous_api_key_name`・`previous_api_key_prefix` に残す。書込み先が変わって前の状態を
+/// 捨てた後の最初の成功(PR #1524 のレビュー P2)は `reason=first` に `target_changed: true`。
+fn heartbeat_milestone_detail(
+    target: Option<WriteTarget>,
+    milestone: &crate::heartbeat::HeartbeatMilestone,
+) -> String {
+    let mut detail = serde_json::Map::new();
+    if let Some(target) = target {
+        detail.insert("target".to_string(), json!(target.as_str()));
+    }
+    detail.insert("reason".to_string(), json!(milestone.reason()));
+    if let crate::heartbeat::HeartbeatMilestone::First {
+        target_changed: true,
+    } = milestone
+    {
+        detail.insert("target_changed".to_string(), json!(true));
+    }
+    if let crate::heartbeat::HeartbeatMilestone::Changed {
+        previous_writer: Some(previous),
+        ..
+    } = milestone
+    {
+        detail.insert(
+            "previous_api_key_id".to_string(),
+            json!(previous.api_key_id),
+        );
+        detail.insert("previous_api_key_name".to_string(), json!(previous.name));
+        detail.insert(
+            "previous_api_key_prefix".to_string(),
+            json!(previous.prefix),
+        );
+    }
+    serde_json::Value::Object(detail).to_string()
+}
+
+/// [`record_heartbeat_outcome`] に渡す書込み先(`ResolvedWrite` は値変換で一部を手放した後)。
+struct HeartbeatTarget<'a> {
+    tag_id: i64,
+    tag_name: &'a str,
+    target: Option<WriteTarget>,
+    /// 状態をひも付ける書込み先([`heartbeat_target_id`])。
+    identity: crate::heartbeat::HeartbeatTargetId,
+}
+
+/// #1502 段 1b(PR #1524 のレビュー P2、docs/hub/hub-heartbeat-write-design.md §6.1): 生存信号の
+/// 状態をひも付ける書込み先。#1280 の管理 UI と同じ書込み先の識別子
+/// (`crate::write_target::target_identifier`: 接続の行の全部・タグの行の中身・送り先の種類・
+/// 全部シミュレーションの運転)と、送り先の種類。接続の設定・模擬の切り替え・番地・型などが
+/// 変わると変わる。`generation` は書込み先の世代(`CollectorManager::write_target_epoch`、
+/// 切り替えのたびに進むので A → B → A と戻しても前の A と区別する)。書込みの経路
+/// ([`execute_write`]、始めたときの世代)と `GET /api/heartbeats`
+/// ([`heartbeat_current_target`]、今の世代)が同じこの関数で作る。
+fn heartbeat_target_id(
+    conn: Option<&banto_tags::PlcConnection>,
+    tag_row: &banto_tags::Tag,
+    target: Option<WriteTarget>,
+    all_simulation: bool,
+    generation: u64,
+) -> crate::heartbeat::HeartbeatTargetId {
+    let kind = target.map(WriteTarget::as_str);
+    crate::heartbeat::HeartbeatTargetId {
+        kind,
+        key: crate::write_target::target_identifier(conn, tag_row, kind, all_simulation),
+        generation,
+    }
+}
+
+/// #1502 段 1b(PR #1524 のレビュー P2): `GET /api/heartbeats` が読むときの、タグの今の
+/// 書込み先。管理 UI の `GET /api/tags/{id}/write-target` と同じ一組([`read_write_set`])を
+/// DB から読んで作る(書込みの経路も送るのに使う一組を DB から読み、catalog・生きている
+/// セッションと揃っているときだけ送るので、成功の状態の書込み先と同じ作り方になる。
+/// DB と catalog がずれている間は、その書込み先の失敗だけが入る)。読めなければ `None`(状態は空として返す)。世代は DB を読む前に読み、
+/// 読んだ後にもう一度読む(運転のモードは DB と一緒に試行ごとに読む)。DB と運転のモードを読んでいる間に世代が進んでいたら(A → B → A と戻っても)、
+/// 読んだ設定と世代の組は確かでないので読み直す。[`HEARTBEAT_TARGET_READ_ATTEMPTS`] 回とも
+/// 進んだら `None`(状態を見せない)。
+pub async fn heartbeat_current_target(
+    manager: &CollectorManager,
+    collection_controller: Option<&CollectionController>,
+    tag_id: i64,
+) -> Option<crate::heartbeat::HeartbeatTargetId> {
+    heartbeat_current_target_with(manager, collection_controller, tag_id, || {}).await
+}
+
+/// [`heartbeat_current_target`] の読み直しの回数の上限。
+const HEARTBEAT_TARGET_READ_ATTEMPTS: usize = 3;
+
+/// [`heartbeat_current_target`] の本体。`after_read` は DB を読んだ後・世代を読み直す前に
+/// 呼ぶ(本番は何もしない。試験が「読んでいる間の切り替え」をここで起こす)。
+async fn heartbeat_current_target_with(
+    manager: &CollectorManager,
+    collection_controller: Option<&CollectionController>,
+    tag_id: i64,
+    mut after_read: impl FnMut(),
+) -> Option<crate::heartbeat::HeartbeatTargetId> {
+    for _ in 0..HEARTBEAT_TARGET_READ_ATTEMPTS {
+        let generation = manager.write_target_epoch();
+        // 運転のモードも DB と同じく試行の中で読む(読んでいる間にモードが切り替わると世代も進む
+        // ので、古いモードのまま新しい世代で返さない)。
+        let collection_mode = collection_controller.map(|controller| controller.status().mode);
+        let set = read_write_set(manager, tag_id, collection_mode)
+            .await
+            .ok()?;
+        after_read();
+        if manager.write_target_epoch() != generation {
+            continue;
+        }
+        return Some(heartbeat_target_id(
+            set.conn.as_ref(),
+            &set.tag_row,
+            set.target,
+            set.all_simulation,
+            generation,
+        ));
+    }
+    None
+}
+
+/// #1502 段 1b(§4.1・§6.1): 生存信号の書込みの結果を状態に入れ、節目(最初の成功・回復・
+/// 書き手の変化)か失敗・不確かのときだけ `action = 'heartbeat'` の行を 1 行足す。行の列は
+/// 通常の行と同じ(`detail` は成功なら [`heartbeat_milestone_detail`]、失敗なら通常の行と
+/// 同じ [`write_target_detail`])。どの行を残すかは状態の更新と同じロックの中で決まる
+/// (`crate::heartbeat`)。足した行の id を返す(呼び手の応答の `audit_id`)。監査の書込みに
+/// 失敗しても書込みの結果は変えず、ログに残す(§4.2、`set_result` の失敗の扱いと同じ)。
+/// 書込み先の世代が進んだ後に終わった書込み(`resolved.identity.generation` が古い)は状態を
+/// 変えず、成功なら行も残さない。失敗・不確かは実際に起きたことなので行は残す。
+#[allow(clippy::too_many_arguments)]
+async fn record_heartbeat_outcome(
+    deps: &WriteDeps<'_>,
+    principal: WritePrincipal<'_>,
+    ctx: &ApiKeyContext,
+    resolved: HeartbeatTarget<'_>,
+    converted: &ConvertedValue,
+    claim: &AuditClaim,
+    result: WriteAuditResult,
+    failure_detail: Option<&str>,
+) -> Option<i64> {
+    let heartbeats = deps.write_audit.heartbeats();
+    // 結果を入れる時点の今の世代(書込みの途中で切り替わっていれば、この書込みは古い世代)。
+    let current_generation = deps.manager.write_target_epoch();
+    let detail = if result == WriteAuditResult::Ok {
+        let milestone = heartbeats.record_success(
+            resolved.tag_id,
+            &resolved.identity,
+            current_generation,
+            crate::heartbeat::HeartbeatWriter {
+                api_key_id: ctx.id,
+                name: ctx.name.clone(),
+                prefix: ctx.prefix.clone(),
+            },
+            converted.as_audit_value(),
+        )?;
+        Some(heartbeat_milestone_detail(resolved.target, &milestone))
+    } else {
+        heartbeats.record_failure(
+            resolved.tag_id,
+            &resolved.identity,
+            current_generation,
+            result.as_str(),
+            failure_detail.map(str::to_string),
+        );
+        write_target_detail(resolved.target, failure_detail)
+    };
+    let mut row = WriteAuditRow::new(
+        principal.audit(),
+        resolved.tag_id,
+        resolved.tag_name,
+        WriteAuditAction::Heartbeat,
+        result,
+    )
+    .with_value_requested_opt(converted.as_audit_value())
+    .with_value_requested_text(converted.as_audit_text())
+    .with_claim(claim);
+    if let Some(detail) = detail {
+        row = row.with_detail(detail);
+    }
+    match deps.write_audit.insert_row(&row).await {
+        Ok(id) => Some(id),
+        Err(err) => {
+            eprintln!("banto-hub: 書き込み監査(生存信号)の記録に失敗しました: {err}");
+            None
+        }
+    }
+}
+
 /// #1280: 照合で違ったとき([`WriteRejection::WriteTargetChanged`])の文。
 const WRITE_TARGET_CHANGED_DETAIL: &str =
     "確認した後で書き込み先が変わりました。書き込み先を読み直して、確認からやり直してください";
@@ -876,6 +1065,14 @@ impl WriteSet {
             && entry.name == self.tag_row.name
     }
 
+    /// #1502 段 1b(PR #1524 のレビュー P2): 生存信号として送るときの照合。[`Self::matches_catalog`]
+    /// に加えて、生存信号として扱うか(catalog の `heartbeat`)も DB のタグの行の `write_kind` と
+    /// 揃っていること。
+    fn matches_heartbeat_catalog(&self, entry: &crate::hub::TagEntry) -> bool {
+        self.matches_catalog(entry)
+            && entry.heartbeat == (self.tag_row.write_kind == banto_tags::WRITE_KIND_HEARTBEAT)
+    }
+
     /// DB の一組で見た関門(タグそのもの → プロトコル)。書けなければ理由の語(§7.1、GET の
     /// `reason` と同じ語)。`protocol_supported` は接続のプロトコルに broker のドライバが
     /// あるか(PLC タグでなければ true)。
@@ -901,12 +1098,11 @@ impl WriteSet {
 /// 接続 ID ではなく、この読みのグループから決める。送り先の種類は
 /// [`resolve_write_target_kind`] と同じ条件を、catalog ではなく接続の行の `simulation` で見る。
 async fn read_write_set(
-    deps: &WriteDeps<'_>,
+    manager: &CollectorManager,
     tag_id: i64,
     collection_mode: Option<RunMode>,
 ) -> Result<WriteSet, WriteRejection> {
-    let (tag_row, group, owner) = deps
-        .manager
+    let (tag_row, group, owner) = manager
         .tags()
         .get_with_owners(tag_id)
         .await
@@ -956,7 +1152,7 @@ pub async fn admin_write_target(
         .collection_controller
         .map(|controller| controller.status());
     let collection_mode = status.as_ref().map(|status| status.mode);
-    let set = read_write_set(deps, tag_id, collection_mode).await?;
+    let set = read_write_set(deps.manager, tag_id, collection_mode).await?;
     let protocol_supported = set
         .conn
         .as_ref()
@@ -1470,6 +1666,10 @@ async fn execute_write_gated(
     audit_id_out: &mut Option<i64>,
 ) -> Result<WriteOk, WriteRejection> {
     let claim = meta.claim();
+    // #1502 段 1b(PR #1524 のレビュー P2): 生存信号の状態は、この書込みを**始めたとき**の
+    // 書込み先の世代にひも付ける。運転の状態・catalog を読むより前に読むので、途中で
+    // 切り替わったら古い世代の結果になり、切り替えの後の状態を書き換えない(安全側)。
+    let heartbeat_generation = deps.manager.write_target_epoch();
     let collection_mode = if let Some(controller) = deps.collection_controller {
         let status = controller.status();
         let state = status.state;
@@ -1496,7 +1696,7 @@ async fn execute_write_gated(
         WritePrincipal::AdminUi {
             expected_target, ..
         } => {
-            let set = read_write_set(deps, resolved.tag_id, collection_mode).await?;
+            let set = read_write_set(deps.manager, resolved.tag_id, collection_mode).await?;
             // PR #1381 のレビュー P2: 関門 1〜4 は catalog の項目で見た。DB の一組がそれと
             // 揃っていなければ(DB の commit の後で catalog への反映を待っている間など)、
             // 実効の可否も接続も catalog とずれ得るので送らない。
@@ -1568,10 +1768,25 @@ async fn execute_write_gated(
         return Err(WriteRejection::WritesDisabled);
     }
 
+    // #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §3.2・§4): 生存信号のタグへの
+    // API キーの単発の書込みだけを生存信号として扱う。管理 UI の書込み(と、ここを通らない
+    // まとめ書き)は生存信号のタグでも通常の書込み。`Some` は書き手の API キー。
+    let heartbeat_writer = match principal {
+        WritePrincipal::ApiKey { ctx, .. } if resolved.entry.heartbeat => Some(ctx),
+        _ => None,
+    };
+
     // gate 6: レート制限(peek のみ - 実際の消費は gate 7 通過後)。
     // gate 7 より**前** - 元実装と同じ順序。
+    //
+    // #1502 段 1b(§5): 生存信号は通常の窓に数えず(peek も record もしない)、専用の上限
+    // (タグごとに 1 秒で 2 回)で、確かめと枠の確保を 1 つのロックの中で行う。取った枠は
+    // この後の関門で断っても返さない。超えたときの扱い(429・`trip`・`rate_limit_tripped`)は
+    // 通常と同じ下の分岐。
     let now = Instant::now();
-    let would_exceed = {
+    let would_exceed = if heartbeat_writer.is_some() {
+        !deps.write_audit.heartbeats().try_reserve(resolved.tag_id)
+    } else {
         let mut limiter = deps.rate_limiter.lock().await;
         limiter.would_exceed(resolved.tag_id, now)
     };
@@ -1638,50 +1853,87 @@ async fn execute_write_gated(
 
     // tag_row の読み込みも元の位置(gate 7 の後・gate 8 の前)に戻す。#1280: 管理 UI は
     // 照合したタグの行をそのまま使い、読み直さない。
-    let (tag_row, expected_target) = match verified {
+    //
+    // #1502 段 1b(PR #1524 のレビュー P2、docs/hub/hub-heartbeat-write-design.md §6.1):
+    // 生存信号も管理 UI と同じ規則で送る。送るのに使う一組([`read_write_set`]、DB の 1 つの
+    // 読み取り)を一度だけ読み、(1) catalog の項目(関門と番地・型・模擬を catalog から読んだ)が
+    // その一組と揃っていること([`WriteSet::matches_heartbeat_catalog`])、(2) 生きている broker の
+    // セッションがその接続の行の指紋で始まったこと(broker が送る前に比べる)を求め、揃って
+    // いれば送るのに使う残り(接続の行・スケーリング・文字列の長さと符号化)もその一組から取る。
+    // 状態をひも付ける書込み先([`heartbeat_target_id`])も同じ一組から作るので、「成功」は
+    // いつも実際に送った先のもの。揃っていなければ送らず、その書込み先の失敗
+    // (`write_target_changed`)として数える(設定の反映に失敗して前の catalog・セッションに
+    // 戻ったときなど)。通常の API キーの書込みは今までどおり照合しない。
+    let mut heartbeat_not_applied = false;
+    let (tag_row, expected_target, heartbeat_identity) = match verified {
         Some(set) => {
             let expected = set.connection_fingerprint();
-            (set.tag_row, expected)
+            (set.tag_row, expected, None)
         }
-        None => (
-            deps.manager
+        None if heartbeat_writer.is_some() => {
+            let set = read_write_set(deps.manager, resolved.tag_id, collection_mode).await?;
+            heartbeat_not_applied = !set.matches_heartbeat_catalog(&resolved.entry);
+            let identity = heartbeat_target_id(
+                set.conn.as_ref(),
+                &set.tag_row,
+                set.target,
+                set.all_simulation,
+                heartbeat_generation,
+            );
+            let expected = set.connection_fingerprint();
+            resolved.target = set.target;
+            resolved.conn = set.conn;
+            (set.tag_row, expected, Some(identity))
+        }
+        None => {
+            let tag_row = deps
+                .manager
                 .tags()
                 .get(resolved.tag_id)
                 .await
-                .map_err(map_registry_error)?,
-            None,
-        ),
+                .map_err(map_registry_error)?;
+            (tag_row, None, None)
+        }
     };
 
     // gate 8: log-before-write(PLC/internal 共通 - 実行前に必ず監査行を
     // 先に作る、§6-3)。T20 ①a: 文字列書き込みは `value_requested` を NULL
     // にする(`ConvertedValue::as_audit_value`のdoc comment参照 - このモジュール
     // の doc comment 「気づいた設計上の問題」にも既知の限界として記載)。
-    let pending_row = WriteAuditRow::new(
-        principal.audit(),
-        resolved.tag_id,
-        resolved.tag_name.clone(),
-        WriteAuditAction::Write,
-        WriteAuditResult::Ok,
-    )
-    .with_value_requested_opt(converted.as_audit_value())
-    .with_value_requested_text(converted.as_audit_text())
-    .with_claim(&claim);
-    let audit_id = match deps.write_audit.insert_pending(&pending_row).await {
-        Ok(id) => id,
-        Err(err) => {
-            eprintln!("banto-hub: 書き込み監査(log-before-write)の記録に失敗しました: {err}");
-            return Err(WriteRejection::AuditWriteFailed);
-        }
-    };
-    *audit_id_out = Some(audit_id);
+    //
+    // #1502 段 1b(§4.2): 生存信号は書く前の行を作らない(成功の行を残さないので)。
+    // 書いた後に、節目か失敗のときだけ 1 行を足す(下の `record_heartbeat_outcome`)。
+    // 通常の窓の record もしない(§5)。
+    let audit_id = if heartbeat_writer.is_some() {
+        None
+    } else {
+        let pending_row = WriteAuditRow::new(
+            principal.audit(),
+            resolved.tag_id,
+            resolved.tag_name.clone(),
+            WriteAuditAction::Write,
+            WriteAuditResult::Ok,
+        )
+        .with_value_requested_opt(converted.as_audit_value())
+        .with_value_requested_text(converted.as_audit_text())
+        .with_claim(&claim);
+        let audit_id = match deps.write_audit.insert_pending(&pending_row).await {
+            Ok(id) => id,
+            Err(err) => {
+                eprintln!("banto-hub: 書き込み監査(log-before-write)の記録に失敗しました: {err}");
+                return Err(WriteRejection::AuditWriteFailed);
+            }
+        };
+        *audit_id_out = Some(audit_id);
 
-    // record はゲート通過後・物理書き込み前(§6 実装指示、
-    // `crate::write_rate` のモジュール doc comment 参照)。
-    {
-        let mut limiter = deps.rate_limiter.lock().await;
-        limiter.record(resolved.tag_id, now);
-    }
+        // record はゲート通過後・物理書き込み前(§6 実装指示、
+        // `crate::write_rate` のモジュール doc comment 参照)。
+        {
+            let mut limiter = deps.rate_limiter.lock().await;
+            limiter.record(resolved.tag_id, now);
+        }
+        Some(audit_id)
+    };
 
     // #1280 の試験だけの差し込み口(照合の後・送る前に変更を挟む)。製品のビルドには無い。
     #[cfg(test)]
@@ -1698,6 +1950,11 @@ async fn execute_write_gated(
     // #898: internal タグと防御的な拒否は broker を通らないので `failed`
     // (`From<WriteRejection>`)。PLC タグだけが `uncertain` になりうる。
     let outcome: Result<(), PlcWriteFailure> = match &converted {
+        // #1502 段 1b: catalog と DB の一組が揃っていない生存信号は送らない(上の照合)。
+        _ if heartbeat_not_applied => Err(PlcWriteFailure {
+            rejection: WriteRejection::WriteTargetChanged(SETTINGS_NOT_APPLIED_DETAIL.to_string()),
+            audit: WriteAuditResult::Failed,
+        }),
         ConvertedValue::Numeric(data_type, value) => {
             if let Some(conn) = &resolved.conn {
                 write_plc_tag(
@@ -1761,13 +2018,37 @@ async fn execute_write_gated(
     // see `write_target_detail`. A successful simulated write therefore
     // leaves `{"target":"simulator"}` behind rather than a NULL detail.
     let failure_detail = outcome.as_ref().err().and_then(WriteRejection::detail);
-    let detail = write_target_detail(resolved.target, failure_detail.as_deref());
-    if let Err(err) = deps
-        .write_audit
-        .set_result(audit_id, final_result, detail.as_deref())
-        .await
-    {
-        eprintln!("banto-hub: 書き込み監査の確定に失敗しました: {err}");
+    match (audit_id, heartbeat_writer.zip(heartbeat_identity)) {
+        (Some(audit_id), _) => {
+            let detail = write_target_detail(resolved.target, failure_detail.as_deref());
+            if let Err(err) = deps
+                .write_audit
+                .set_result(audit_id, final_result, detail.as_deref())
+                .await
+            {
+                eprintln!("banto-hub: 書き込み監査の確定に失敗しました: {err}");
+            }
+        }
+        (None, Some((ctx, identity))) => {
+            *audit_id_out = record_heartbeat_outcome(
+                deps,
+                principal,
+                ctx,
+                HeartbeatTarget {
+                    tag_id: resolved.tag_id,
+                    tag_name: &resolved.tag_name,
+                    target: resolved.target,
+                    identity,
+                },
+                &converted,
+                &claim,
+                final_result,
+                failure_detail.as_deref(),
+            )
+            .await;
+        }
+        // 書く前の行を作らないのは生存信号だけ(通常の書込みは必ず `Some`)。
+        (None, None) => {}
     }
 
     outcome.map(|()| WriteOk {
@@ -2381,7 +2662,7 @@ async fn write_plc_tag(
 }
 
 /// broker へ渡す(単票の数値・文字列が共有する)。`expected` があれば(管理 UI の書き込み、
-/// #1280)、broker のタスクがセッションの指紋と比べてから送る。外部の口は `None` で、
+/// #1280。生存信号の書込みも、#1502 段 1b)、broker のタスクがセッションの指紋と比べてから送る。ほかの外部の口は `None` で、
 /// 今までどおり `BrokerHandle::write`。
 async fn send_plc_write(
     handle: &banto_broker::BrokerHandle,
@@ -2538,7 +2819,7 @@ fn item_error_audit_result(err: &ItemError) -> WriteAuditResult {
     match err {
         // PLC が完全な応答でエラーを返した・送る前の組み合わせの拒否・
         // ドライバの送る前の拒否。どれも効いていない。
-        // #1280: `TargetChanged` は broker が送る前に断った(管理 UI の書き込みだけ)。
+        // #1280: `TargetChanged` は broker が送る前に断った(管理 UI と生存信号の書込みだけ)。
         ItemError::Device(_)
         | ItemError::Unsupported(_)
         | ItemError::Rejected(_)
@@ -2807,6 +3088,11 @@ impl WriteRejection {
 #[cfg(test)]
 #[path = "write_path/tests/admin_ui_target.rs"]
 mod admin_ui_target_tests;
+
+// #1502 段 1b: 生存信号の書込みの監査・状態・専用の上限。
+#[cfg(test)]
+#[path = "write_path/tests/heartbeat.rs"]
+mod heartbeat_tests;
 
 #[cfg(test)]
 mod tests {
