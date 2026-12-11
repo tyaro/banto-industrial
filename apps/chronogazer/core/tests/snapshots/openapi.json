@@ -3104,6 +3104,9 @@
           },
           "writable": {
             "type": "boolean"
+          },
+          "writeKind": {
+            "type": "string"
           }
         },
         "required": [
