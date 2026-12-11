@@ -1316,6 +1316,106 @@ mod tests {
         );
     }
 
+    /// #1503: u16 items of ZR from `first`, one per index of `order` (the
+    /// order they are given in; the value is `1000 + index`).
+    fn zr_run(first: u32, order: &[u32]) -> Vec<WriteItem> {
+        order
+            .iter()
+            .map(|&i| {
+                item(
+                    &format!("ZR{}", first + i),
+                    n(DataType::U16),
+                    Value::F64(f64::from(1000 + i)),
+                )
+            })
+            .collect()
+    }
+
+    /// The `0x1401` steps of a whole write batch (each answered ok), as
+    /// `(device, start, count, data)`.
+    fn write_steps(
+        c: &mut SlmpConnection,
+        items: &[WriteItem],
+    ) -> Vec<(SlmpDevice, u32, u16, Vec<u8>)> {
+        let mut steps = Vec::new();
+        let mut response = None;
+        loop {
+            match c.write_next(items, response.as_deref()).unwrap() {
+                WriteProgress::Send(p) => {
+                    let (command, span, data) = what(&p);
+                    assert_eq!(command, WRITE);
+                    steps.push((span.device, span.start, span.count, data));
+                    response = Some(ok(&[]));
+                }
+                WriteProgress::Done(r) => {
+                    assert!(r.iter().all(Result::is_ok), "{r:?}");
+                    assert_eq!(r.len(), items.len());
+                    return steps;
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+
+    /// #1503: a 128-word ZR row (`ZR11888`-`ZR12015`), given shuffled, is ONE
+    /// `0x1401` at its head device with the 128 values in address order.
+    #[test]
+    fn a_128_word_zr_row_is_one_1401_even_when_given_shuffled() {
+        let mut c = conn("R", "low_high");
+        // A fixed shuffle (7 is coprime to 128): every index exactly once.
+        let order: Vec<u32> = (0..128).map(|i| (i * 7) % 128).collect();
+        let items = zr_run(11888, &order);
+        let steps = write_steps(&mut c, &items);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let (device, start, count, data) = &steps[0];
+        assert_eq!((*device, *start, *count), (SlmpDevice::ZR, 11888, 128));
+        let expected: Vec<u8> = (0..128u16).flat_map(|i| (1000 + i).to_le_bytes()).collect();
+        assert_eq!(data, &expected);
+    }
+
+    /// #1503: the last 128 words of the ZR range also go in one `0x1401`.
+    #[test]
+    fn a_zr_row_at_the_top_of_the_range_is_one_1401() {
+        let mut c = conn("R", "low_high");
+        let order: Vec<u32> = (0..128).collect();
+        let items = zr_run(16_777_088, &order);
+        let steps = write_steps(&mut c, &items);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(
+            (steps[0].0, steps[0].1, steps[0].2),
+            (SlmpDevice::ZR, 16_777_088, 128)
+        );
+    }
+
+    /// #1503: 961 adjacent words split at the 960-word limit: 960 + 1.
+    #[test]
+    fn adjacent_961_words_are_two_1401_960_and_1() {
+        let mut c = conn("R", "low_high");
+        let order: Vec<u32> = (0..961).collect();
+        let items = zr_run(0, &order);
+        let steps = write_steps(&mut c, &items);
+        let shape: Vec<_> = steps.iter().map(|s| (s.0, s.1, s.2)).collect();
+        assert_eq!(
+            shape,
+            vec![(SlmpDevice::ZR, 0, 960), (SlmpDevice::ZR, 960, 1)]
+        );
+    }
+
+    /// #1503: two rows with a gap between them are two `0x1401` (only
+    /// exactly adjacent targets merge).
+    #[test]
+    fn two_zr_rows_with_a_gap_are_two_1401() {
+        let mut c = conn("R", "low_high");
+        let mut items = zr_run(0, &(0..128).collect::<Vec<_>>());
+        items.extend(zr_run(200, &(0..128).collect::<Vec<_>>()));
+        let steps = write_steps(&mut c, &items);
+        let shape: Vec<_> = steps.iter().map(|s| (s.0, s.1, s.2)).collect();
+        assert_eq!(
+            shape,
+            vec![(SlmpDevice::ZR, 0, 128), (SlmpDevice::ZR, 200, 128)]
+        );
+    }
+
     /// C14 on the driver: the confirming read disagrees for one bit; that
     /// item alone is `VerificationFailed`.
     #[test]

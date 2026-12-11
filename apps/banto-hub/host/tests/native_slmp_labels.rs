@@ -807,6 +807,76 @@ async fn a_q_connection_label_write_fails_mentioning_iqr_and_sends_nothing() {
     scene.finish();
 }
 
+/// #1503: 128 本の u16（`ZR11888`〜`ZR12015`、writable）を 1 回の `POST /api/v1/values/batch` で
+/// 書くと、ネイティブ SLMP は隣り合う 128 語を 1 回の 1401 にまとめる（模擬 PLC の書込みコマンド
+/// が +1）。書込み可でない `ZR12016` は hub が断り、何も送らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_128_word_zr_row_goes_in_one_1401_through_the_batch_and_a_non_writable_tag_is_refused() {
+    let scene = Scene::new("zr-row-batch", "R").await;
+    let mut writes = Vec::new();
+    for i in 0..128u32 {
+        let name = format!("z{i}");
+        scene
+            .add_writable(&name, &format!("ZR{}", 11888 + i), "u16", None)
+            .await;
+        writes.push(json!({ "tag": format!("line1.fast.{name}"), "v": 1000 + i }));
+    }
+    scene.add_ok("zro", "ZR12016", "u16").await;
+    scene.start().await;
+    scene.enable_writes().await;
+    // write スコープにワイルドカードは使えないので、タグを 1 本ずつ列挙する。
+    let mut scopes: Vec<String> = (0..128).map(|i| format!("write:line1.fast.z{i}")).collect();
+    scopes.push("write:line1.fast.zro".to_string());
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let writer = issue_key(&scene.app.router, &scene.app.admin_token, "writer", &scopes).await;
+
+    // 書込み可でないタグ: hub が断り、PLC へは何も送らない。
+    let before = scene.sim.write_command_count();
+    let (status, body) = admin_post(
+        &scene.app.router,
+        "/api/v1/values/batch",
+        &writer,
+        json!({ "writes": [{ "tag": "line1.fast.zro", "v": 5 }] }),
+    )
+    .await;
+    let refused = body["writes"][0].clone();
+    assert!(
+        status == StatusCode::FORBIDDEN || refused["ok"] == false,
+        "{status} {body:?}"
+    );
+    assert_eq!(scene.sim.write_command_count(), before, "{body:?}");
+    assert_eq!(scene.sim.get_word(SlmpDevice::ZR, 12016), 0);
+
+    // 128 語の行: 1 回のバッチ・1 回の 1401。
+    let before = scene.sim.write_command_count();
+    let (status, body) = admin_post(
+        &scene.app.router,
+        "/api/v1/values/batch",
+        &writer,
+        json!({ "writes": writes }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let results = body["writes"].as_array().expect("writes");
+    assert_eq!(results.len(), 128);
+    assert!(results.iter().all(|r| r["ok"] == true), "{body:?}");
+    assert_eq!(
+        scene.sim.write_command_count(),
+        before + 1,
+        "128 語は 1 回の 1401 のはず"
+    );
+    for i in 0..128u32 {
+        assert_eq!(
+            scene.sim.get_word(SlmpDevice::ZR, 11888 + i),
+            (1000 + i) as u16,
+            "ZR{}",
+            11888 + i
+        );
+    }
+    assert_eq!(scene.sim.get_word(SlmpDevice::ZR, 12016), 0);
+    scene.finish();
+}
+
 // ---------------------------------------------------------------------------
 // gx3sim（#1501 段 ②-c、gx3-scan-monitor#23）。起動・待ち合わせは `gx3sim_support`（時計の試験と共有）。
 // `--slmp-write` は要らないので渡さない。
