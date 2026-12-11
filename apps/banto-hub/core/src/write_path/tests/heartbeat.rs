@@ -22,7 +22,7 @@ use super::{
 use crate::api_keys::{ApiKeyContext, ApiKeysService};
 use crate::audit::AuditActor;
 use crate::broker_glue::{BrokerSimRegistry, HubDrivers, HubSessions};
-use crate::heartbeat::{HeartbeatRegistry, ManualClock};
+use crate::heartbeat::{HeartbeatRegistry, HeartbeatSnapshot, ManualClock};
 use crate::hub::CollectorManager;
 use crate::test_support::FakePlcDriver;
 use crate::write_audit::WriteAuditService;
@@ -33,6 +33,10 @@ use crate::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 const FAIL_RAW: f64 = 990.0;
 /// この値を書くと、結果の分からない書込みになる。
 const UNCERTAIN_RAW: f64 = 770.0;
+/// この値を書くと、300 ms 待ってから成功する(書込みの途中で切り替える試験)。
+const SLOW_OK_RAW: f64 = 550.0;
+/// この値を書くと、300 ms 待ってから確かな失敗になる。
+const SLOW_FAIL_RAW: f64 = 560.0;
 
 struct RecordingDriver {
     inner: FakePlcDriver,
@@ -102,13 +106,20 @@ impl Session for RecordingSession {
         Box::pin(async move {
             // 同時に来た要求が重なるように、少し待ってから答える。
             tokio::time::sleep(Duration::from_millis(5)).await;
+            if items.iter().any(|item| {
+                item.value == Value::F64(SLOW_OK_RAW) || item.value == Value::F64(SLOW_FAIL_RAW)
+            }) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             Ok(items
                 .iter()
                 .map(|item| {
                     self.seen.lock().unwrap().push(item.value.clone());
                     if item.value == Value::F64(UNCERTAIN_RAW) {
                         Err(ItemError::Indeterminate("偽: 応答が来ませんでした".into()))
-                    } else if item.value == Value::F64(FAIL_RAW) {
+                    } else if item.value == Value::F64(FAIL_RAW)
+                        || item.value == Value::F64(SLOW_FAIL_RAW)
+                    {
                         Err(ItemError::Device(DeviceError::new(
                             2,
                             "偽: 機器が断りました",
@@ -752,4 +763,79 @@ async fn heartbeat_state_starts_over_when_the_write_target_changes() {
     assert_eq!(on_plc.target, Some("plc"));
     assert_eq!((on_plc.ok_count, on_plc.last_value), (2, Some(4.0)));
     assert!(on_plc.last_failure.is_none());
+}
+
+/// PR #1524 のレビュー P2: 実機(A)へ書いた後、書かずにシミュレータ(B)へ切り替えて実機(A)へ
+/// 戻すと、識別子のハッシュは A に戻るが世代は進んでいるので、前の成功を見せない。次の成功で
+/// 空から始まる(`reason=first`・`target_changed: true`)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_state_is_empty_after_switching_away_and_back_without_a_write() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    assert!(env.beat(&k, 1.0).await.result.is_ok());
+    let on_plc = env.current_snapshot().await;
+    assert_eq!((on_plc.target, on_plc.ok_count), (Some("plc"), 1));
+    assert!(on_plc.last_ok_at.is_some());
+
+    env.set_simulation(true).await;
+    env.set_simulation(false).await;
+    let back = env.current_snapshot().await;
+    assert_eq!(back.target, Some("plc"));
+    assert_eq!((back.last_ok_at.as_deref(), back.ok_count), (None, 0));
+    assert!(back.writer.is_none());
+    assert_eq!(back.last_value, None);
+
+    let first = env.beat(&k, 2.0).await;
+    assert!(first.result.is_ok(), "{:?}", first.result);
+    assert!(first.audit_id.is_some());
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(reason(&rows[1].2), "first");
+    let last: serde_json::Value = serde_json::from_str(rows[1].2.as_deref().unwrap()).unwrap();
+    assert_eq!(last["target_changed"], true);
+    assert_eq!(last["target"], "plc");
+    let after = env.current_snapshot().await;
+    assert_eq!((after.ok_count, after.last_value), (1, Some(2.0)));
+    assert!(after.last_ok_at.is_some());
+}
+
+/// PR #1524 のレビュー P2: 切り替えの前に始まった書込みは、終わったときに切り替えの後の状態を
+/// 書き換えない。成功なら行も残さず、失敗なら(実際に失敗した書込みなので)失敗の行だけ残す。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_result_of_a_write_started_before_a_switch_is_ignored() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    assert!(env.beat(&k, 1.0).await.result.is_ok());
+    let before = env.write_audit.heartbeats().snapshot(env.hb_tag_id);
+
+    for (value, failed) in [(SLOW_OK_RAW, false), (SLOW_FAIL_RAW, true)] {
+        let (outcome, ()) = tokio::join!(env.beat(&k, value), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            env.manager.advance_write_target_epoch();
+        });
+        assert_eq!(outcome.result.is_err(), failed, "{:?}", outcome.result);
+        assert_eq!(
+            outcome.audit_id.is_some(),
+            failed,
+            "only the failure leaves a row"
+        );
+        let now = env.write_audit.heartbeats().snapshot(env.hb_tag_id);
+        assert_eq!(
+            now,
+            HeartbeatSnapshot {
+                seconds_since_last_ok: now.seconds_since_last_ok,
+                ..before.clone()
+            },
+            "a stale result leaves the state as it was"
+        );
+        let current = env.current_snapshot().await;
+        assert_eq!((current.last_ok_at, current.ok_count), (None, 0));
+        assert!(current.last_failure.is_none());
+    }
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (rows[1].0.as_str(), rows[1].1.as_str()),
+        ("heartbeat", "failed")
+    );
 }

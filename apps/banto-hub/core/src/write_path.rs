@@ -857,29 +857,34 @@ struct HeartbeatTarget<'a> {
 /// 状態をひも付ける書込み先。#1280 の管理 UI と同じ書込み先の識別子
 /// (`crate::write_target::target_identifier`: 接続の行の全部・タグの行の中身・送り先の種類・
 /// 全部シミュレーションの運転)と、送り先の種類。接続の設定・模擬の切り替え・番地・型などが
-/// 変わると変わる。書込みの経路([`execute_write`])と `GET /api/heartbeats`
-/// ([`heartbeat_current_target`])が同じこの関数で作る。
+/// 変わると変わる。`generation` は書込み先の世代(`CollectorManager::write_target_epoch`、
+/// 切り替えのたびに進むので A → B → A と戻しても前の A と区別する)。書込みの経路
+/// ([`execute_write`]、始めたときの世代)と `GET /api/heartbeats`
+/// ([`heartbeat_current_target`]、今の世代)が同じこの関数で作る。
 fn heartbeat_target_id(
     conn: Option<&banto_tags::PlcConnection>,
     tag_row: &banto_tags::Tag,
     target: Option<WriteTarget>,
     all_simulation: bool,
+    generation: u64,
 ) -> crate::heartbeat::HeartbeatTargetId {
     let kind = target.map(WriteTarget::as_str);
     crate::heartbeat::HeartbeatTargetId {
         kind,
         key: crate::write_target::target_identifier(conn, tag_row, kind, all_simulation),
+        generation,
     }
 }
 
 /// #1502 段 1b(PR #1524 のレビュー P2): `GET /api/heartbeats` が読むときの、タグの今の
 /// 書込み先。管理 UI の `GET /api/tags/{id}/write-target` と同じ一組([`read_write_set`])を
-/// DB から読んで作る。読めなければ `None`(状態は空として返す)。
+/// DB から読んで作る。読めなければ `None`(状態は空として返す)。世代は DB を読む前に読む。
 pub async fn heartbeat_current_target(
     manager: &CollectorManager,
     collection_controller: Option<&CollectionController>,
     tag_id: i64,
 ) -> Option<crate::heartbeat::HeartbeatTargetId> {
+    let generation = manager.write_target_epoch();
     let collection_mode = collection_controller.map(|controller| controller.status().mode);
     let set = read_write_set(manager, tag_id, collection_mode)
         .await
@@ -889,6 +894,7 @@ pub async fn heartbeat_current_target(
         &set.tag_row,
         set.target,
         set.all_simulation,
+        generation,
     ))
 }
 
@@ -898,6 +904,8 @@ pub async fn heartbeat_current_target(
 /// 同じ [`write_target_detail`])。どの行を残すかは状態の更新と同じロックの中で決まる
 /// (`crate::heartbeat`)。足した行の id を返す(呼び手の応答の `audit_id`)。監査の書込みに
 /// 失敗しても書込みの結果は変えず、ログに残す(§4.2、`set_result` の失敗の扱いと同じ)。
+/// 書込み先の世代が進んだ後に終わった書込み(`resolved.identity.generation` が古い)は状態を
+/// 変えず、成功なら行も残さない。失敗・不確かは実際に起きたことなので行は残す。
 #[allow(clippy::too_many_arguments)]
 async fn record_heartbeat_outcome(
     deps: &WriteDeps<'_>,
@@ -910,10 +918,13 @@ async fn record_heartbeat_outcome(
     failure_detail: Option<&str>,
 ) -> Option<i64> {
     let heartbeats = deps.write_audit.heartbeats();
+    // 結果を入れる時点の今の世代(書込みの途中で切り替わっていれば、この書込みは古い世代)。
+    let current_generation = deps.manager.write_target_epoch();
     let detail = if result == WriteAuditResult::Ok {
         let milestone = heartbeats.record_success(
             resolved.tag_id,
             &resolved.identity,
+            current_generation,
             crate::heartbeat::HeartbeatWriter {
                 api_key_id: ctx.id,
                 name: ctx.name.clone(),
@@ -926,6 +937,7 @@ async fn record_heartbeat_outcome(
         heartbeats.record_failure(
             resolved.tag_id,
             &resolved.identity,
+            current_generation,
             result.as_str(),
             failure_detail.map(str::to_string),
         );
@@ -1618,6 +1630,10 @@ async fn execute_write_gated(
     audit_id_out: &mut Option<i64>,
 ) -> Result<WriteOk, WriteRejection> {
     let claim = meta.claim();
+    // #1502 段 1b(PR #1524 のレビュー P2): 生存信号の状態は、この書込みを**始めたとき**の
+    // 書込み先の世代にひも付ける。運転の状態・catalog を読むより前に読むので、途中で
+    // 切り替わったら古い世代の結果になり、切り替えの後の状態を書き換えない(安全側)。
+    let heartbeat_generation = deps.manager.write_target_epoch();
     let collection_mode = if let Some(controller) = deps.collection_controller {
         let status = controller.status();
         let state = status.state;
@@ -1958,6 +1974,7 @@ async fn execute_write_gated(
                         &tag_row,
                         resolved.target,
                         collection_mode == Some(RunMode::AllSimulation),
+                        heartbeat_generation,
                     ),
                 },
                 &converted,

@@ -1191,6 +1191,14 @@ pub struct CollectorManager {
     /// 出ていたのを、[`sim_warning_due`] で抑える。シミュレーションの接続が無くなったら
     /// `None` に戻す（再び有効にしたときに出す）。
     last_sim_warning: std::sync::Mutex<Option<(String, i64)>>,
+    /// #1502 段 1b（PR #1524 のレビュー P2、docs/hub/hub-heartbeat-write-design.md §6.1）:
+    /// 書込み先の世代。収集・書込みの向き先が変わりうるたびに、その場で 1 つ進める
+    /// （[`Self::commit_catalog`] の成功・[`Self::apply_run`]・運転のモードの選び直し
+    /// [`Self::advance_write_target_epoch`]）。生存信号の状態（`crate::heartbeat`）は書いた
+    /// ときの世代にひも付き、今の世代と違う状態は見せず、古い世代で始まった書込みの結果は
+    /// 今の状態を書き換えない。設定の識別子（ハッシュ）だけでは、A → B → A と戻したときに
+    /// 前の A の状態が見えてしまうため。
+    write_target_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// #616: 同じ文面のシミュレーションの注意を、続けて出さない間隔（10 分）。永久には抑えない
@@ -1270,7 +1278,23 @@ impl CollectorManager {
             revision_tx,
             diag_log: DiagLog::default(),
             last_sim_warning: std::sync::Mutex::new(None),
+            write_target_epoch: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// 今の書込み先の世代（[`CollectorManager`] の `write_target_epoch`）。
+    pub fn write_target_epoch(&self) -> u64 {
+        self.write_target_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 書込み先の世代を進める（[`CollectorManager`] の `write_target_epoch`）。この manager の
+    /// 中では catalog の commit と `apply_run` が呼び、外では運転のモードを選び直したとき
+    /// （`crate::controller::CollectionController`）に呼ぶ。
+    pub fn advance_write_target_epoch(&self) -> u64 {
+        self.write_target_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
     }
 
     /// tstore の置き場を差し替える（#623 PR4b）。`crate::runtime::HubRuntime::start` が、
@@ -2289,6 +2313,8 @@ impl CollectorManager {
             inner.map = Arc::new(new_map);
             inner.revision += 1;
             inner.last_error = None;
+            // #1502 段 1b: catalog を差し替えたのと同じロックの区間で書込み先の世代を進める。
+            self.advance_write_target_epoch();
             inner.revision
         };
         let _ = self.revision_tx.send(revision);
@@ -2340,6 +2366,9 @@ impl CollectorManager {
     /// そもそもこのメソッドが触らない。
     pub async fn apply_run(&self, mode: crate::controller::RunMode) -> Result<(), String> {
         let _guard = self.rebuild_lock.lock().await;
+        // #1502 段 1b: 運転の構成（モード・セッション）を変える前に書込み先の世代を進める。
+        // 失敗しても戻さない（世代が余分に進むだけで、生存信号の状態が空から始まり直す）。
+        self.advance_write_target_epoch();
         // #341 レビュー対応（2026-09-14）: 検証失敗も必ず `last_error`
         // （`/api/v1/status` の `last_config_error`）へ残す - 以前はここだけ
         // `map_err(..)?` で素通りしていて、`crate::rest::commit_catalog_and_notify`

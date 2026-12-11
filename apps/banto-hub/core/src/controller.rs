@@ -656,6 +656,10 @@ impl CollectionController {
         state.mode = mode;
         state.context = None;
         state.last_error = None;
+        drop(state);
+        // #1502 段 1b: 止まっている間にモードを選び直しても、生存信号の状態の書込み先の世代を
+        // 進める（`CollectorManager::write_target_epoch`）。
+        self.manager.advance_write_target_epoch();
     }
 
     async fn start_locked(&self, mode: RunMode) -> Result<CollectionStatus, QuitInProgress> {
