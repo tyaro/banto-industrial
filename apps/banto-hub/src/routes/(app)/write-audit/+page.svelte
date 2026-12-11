@@ -24,7 +24,11 @@
 		targetLabel,
 		timeText,
 		writerText,
-		type HeartbeatEntry
+		type HeartbeatSection,
+		currentElapsedSeconds,
+		fetchedClock,
+		reduceHeartbeatSection,
+		staleNoteText
 	} from '#lib/banto/heartbeat.js';
 	import {
 		channelLabel,
@@ -131,17 +135,26 @@
 	}
 
 	/** 生存信号（#1502 段 2）の状態。`GET /api/heartbeats`（Hub の起動後の状態）。 */
-	let heartbeats: HeartbeatEntry[] = $state([]);
+	let heartbeatSection: HeartbeatSection = $state({ kind: 'loading' });
 	let heartbeatsLoading = $state(false);
-	let heartbeatsLoaded = $state(false);
+	/** 1 秒ごとに進める単調時計の現在値（経過の表示用。サーバーへは問い合わせない）。 */
+	let nowMs = $state(performance.now());
 
 	async function loadHeartbeats(): Promise<void> {
 		heartbeatsLoading = true;
 		try {
-			heartbeats = await listHeartbeats();
-			heartbeatsLoaded = true;
+			const rows = await listHeartbeats();
+			heartbeatSection = reduceHeartbeatSection(heartbeatSection, {
+				type: 'ok',
+				rows,
+				fetchedAtMs: performance.now(),
+				fetchedAtWall: Date.now()
+			});
+			nowMs = performance.now();
 		} catch (err) {
-			toastStore.push('error', errorMessage(err));
+			const message = errorMessage(err);
+			heartbeatSection = reduceHeartbeatSection(heartbeatSection, { type: 'fail', message });
+			toastStore.push('error', message);
 		} finally {
 			heartbeatsLoading = false;
 		}
@@ -151,6 +164,10 @@
 	onMount(() => {
 		void loadMore();
 		void loadHeartbeats();
+		const timer = setInterval(() => {
+			nowMs = performance.now();
+		}, 1000);
+		return () => clearInterval(timer);
 	});
 
 	function clearTagIdFilter(): void {
@@ -210,13 +227,34 @@
 			Hub
 			の起動後の状態です（再起動で消えます）。成功は節目（最初・回復・書き手や書込み先の変化）だけ下の監査に残ります。
 		</p>
-		{#if !heartbeatsLoaded}
+		{#if heartbeatSection.kind === 'loading'}
 			<p class="loading">読み込み中…</p>
-		{:else if heartbeats.length === 0}
+		{:else if heartbeatSection.kind === 'error'}
+			<p class="note" role="alert" data-testid="heartbeats-error">
+				生存信号の取得に失敗しました: {heartbeatSection.message}
+				<button
+					type="button"
+					class="secondary small"
+					onclick={loadHeartbeats}
+					disabled={heartbeatsLoading}
+				>
+					再試行
+				</button>
+			</p>
+		{:else if heartbeatSection.rows.length === 0}
 			<p class="note" data-testid="heartbeats-empty">
 				生存信号のタグはありません。タグの編集で「書込みの種類」を生存信号にすると、ここに出ます。
 			</p>
 		{:else}
+			{@const loaded = heartbeatSection}
+			<p class="note" data-testid="heartbeats-fetched">
+				取得: {fetchedClock(loaded.fetchedAtWall)}
+				{#if loaded.refreshError}
+					<span class="stale-note" role="alert" data-testid="heartbeats-stale">
+						{staleNoteText(loaded.fetchedAtWall)}: {loaded.refreshError}
+					</span>
+				{/if}
+			</p>
 			<table>
 				<thead>
 					<tr>
@@ -231,14 +269,18 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#each heartbeats as hb (hb.tagId)}
+					{#each loaded.rows as hb (hb.tagId)}
 						<tr class="static" class:alert-row={hb.consecutiveFailures > 0}>
 							<td class="tag-name">{hb.externalName}</td>
 							<td>{targetLabel(hb.target)}</td>
 							<td>{writerText(hb.writer)}</td>
 							<td>
 								{timeText(hb.lastOkAt)}
-								<small class="key-prefix">{elapsedText(hb.secondsSinceLastOk)}</small>
+								<small class="key-prefix">
+									{elapsedText(
+										currentElapsedSeconds(hb.secondsSinceLastOk, loaded.fetchedAtMs, nowMs)
+									)}
+								</small>
 							</td>
 							<td class="value">{hb.okCount.toLocaleString()}</td>
 							<td class="value">{hb.lastValue ?? '—'}</td>
@@ -380,6 +422,10 @@
 </div>
 
 <style>
+	.stale-note {
+		color: var(--color-danger, #c0392b);
+		margin-left: 0.75rem;
+	}
 	.key-prefix {
 		color: var(--banto-text-muted, #6b7280);
 		font-family: monospace;

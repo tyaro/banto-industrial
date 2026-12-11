@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+	currentElapsedSeconds,
+	reduceHeartbeatSection,
+	staleNoteText,
+	type HeartbeatSection,
 	effectiveWriteKind,
 	elapsedText,
 	heartbeatAuditLabel,
@@ -66,5 +70,42 @@ describe('状態の表示', () => {
 		expect(elapsedText(3.7)).toBe('3 秒前');
 		expect(elapsedText(125)).toBe('2 分 5 秒前');
 		expect(elapsedText(3720)).toBe('1 時間 2 分前');
+	});
+});
+
+describe('生存信号の節の状態', () => {
+	const ok = (at: number) => ({
+		type: 'ok' as const,
+		rows: [],
+		fetchedAtMs: at,
+		fetchedAtWall: Date.UTC(2026, 11, 11, 1, 2, 3)
+	});
+
+	it('最初の失敗はエラー、再試行の成功で取得済みへ', () => {
+		let s: HeartbeatSection = { kind: 'loading' };
+		s = reduceHeartbeatSection(s, { type: 'fail', message: 'boom' });
+		expect(s).toEqual({ kind: 'error', message: 'boom' });
+		s = reduceHeartbeatSection(s, ok(10));
+		expect(s.kind).toBe('loaded');
+	});
+
+	it('取得済みの後の失敗は行を保ち注記を持ち、成功で消える', () => {
+		let s: HeartbeatSection = reduceHeartbeatSection({ kind: 'loading' }, ok(10));
+		s = reduceHeartbeatSection(s, { type: 'fail', message: 'down' });
+		expect(s.kind).toBe('loaded');
+		if (s.kind === 'loaded') {
+			expect(s.refreshError).toBe('down');
+			expect(s.fetchedAtMs).toBe(10);
+			expect(staleNoteText(s.fetchedAtWall)).toContain('前回の取得');
+		}
+		s = reduceHeartbeatSection(s, ok(20));
+		expect(s.kind === 'loaded' && s.refreshError).toBe(null);
+	});
+
+	it('経過は時間とともに進み、null は「—」のまま', () => {
+		expect(currentElapsedSeconds(1, 1000, 1000)).toBe(1);
+		expect(elapsedText(currentElapsedSeconds(1, 1000, 6000))).toBe('6 秒前');
+		expect(currentElapsedSeconds(1, 1000, 500)).toBe(1);
+		expect(elapsedText(currentElapsedSeconds(null, 1000, 6000))).toBe('—');
 	});
 });

@@ -98,3 +98,59 @@ export function timeText(value: string | null): string {
 export function writerText(writer: HeartbeatEntry['writer']): string {
 	return writer ? `${writer.name}（${writer.prefix}）` : '—';
 }
+
+/** 取得時点の経過秒に、取得からの単調時計の経過を足す（サーバーの単調な秒数を使い、時計のずれを避ける）。 */
+export function currentElapsedSeconds(
+	secondsAtFetch: number | null,
+	fetchedAtMs: number,
+	nowMs: number
+): number | null {
+	if (secondsAtFetch === null) return null;
+	return secondsAtFetch + Math.max(0, nowMs - fetchedAtMs) / 1000;
+}
+
+/** 生存信号の節の状態: 読み込み中 → 取得済み（直近の更新の失敗を持てる）／最初の取得の失敗。 */
+export type HeartbeatSection =
+	| { kind: 'loading' }
+	| { kind: 'error'; message: string }
+	| {
+			kind: 'loaded';
+			rows: HeartbeatEntry[];
+			/** 単調時計（performance.now）での取得時刻。経過の進めに使う。 */
+			fetchedAtMs: number;
+			/** 表示用の壁時計（Date.now）での取得時刻。 */
+			fetchedAtWall: number;
+			/** 取得済みのあとの更新の失敗（成功で消える）。 */
+			refreshError: string | null;
+	  };
+
+export type HeartbeatSectionEvent =
+	| { type: 'ok'; rows: HeartbeatEntry[]; fetchedAtMs: number; fetchedAtWall: number }
+	| { type: 'fail'; message: string };
+
+export function reduceHeartbeatSection(
+	state: HeartbeatSection,
+	event: HeartbeatSectionEvent
+): HeartbeatSection {
+	if (event.type === 'ok') {
+		return {
+			kind: 'loaded',
+			rows: event.rows,
+			fetchedAtMs: event.fetchedAtMs,
+			fetchedAtWall: event.fetchedAtWall,
+			refreshError: null
+		};
+	}
+	if (state.kind === 'loaded') return { ...state, refreshError: event.message };
+	return { kind: 'error', message: event.message };
+}
+
+/** 更新に失敗したときの注記（前回の取得時刻つき）。 */
+export function staleNoteText(fetchedAtWall: number): string {
+	return `更新に失敗しました（前回の取得: ${fetchedClock(fetchedAtWall)}）`;
+}
+
+/** 「HH:MM:SS」。 */
+export function fetchedClock(wallMs: number): string {
+	return new Date(wallMs).toLocaleTimeString('ja-JP', { hour12: false });
+}
