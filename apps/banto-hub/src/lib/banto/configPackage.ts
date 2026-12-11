@@ -389,9 +389,18 @@ function expectStringEncoding(value: unknown, path: string): StringEncoding {
 	throw new ConfigPackageParseError(`${path} は utf8 または shift_jis のいずれかです`);
 }
 
-/** #1502: 省略（旧いパッケージ）は normal。normal / heartbeat 以外は断る。 */
-function expectWriteKind(value: unknown, path: string): 'normal' | 'heartbeat' {
-	if (value === undefined) return 'normal';
+function optionalWriteKind(kind: 'normal' | 'heartbeat' | undefined): {
+	writeKind?: 'normal' | 'heartbeat';
+} {
+	return kind === undefined ? {} : { writeKind: kind };
+}
+
+/**
+ * #1502: 省略（旧いパッケージ）は省略のまま返す（取り込みで更新に writeKind を載せない＝
+ * 保存済みを残す、作成なら Hub が normal にする）。normal / heartbeat 以外は断る。
+ */
+function expectWriteKind(value: unknown, path: string): 'normal' | 'heartbeat' | undefined {
+	if (value === undefined) return undefined;
 	if (value === 'normal' || value === 'heartbeat') return value;
 	throw new ConfigPackageParseError(`${path} は normal または heartbeat のいずれかです`);
 }
@@ -975,7 +984,7 @@ function parseTags(raw: unknown): ConfigPackageTag[] {
 			decimals: expectInteger(item.decimals, `tags[${index}].decimals`),
 			enabled: expectBoolean(item.enabled, `tags[${index}].enabled`),
 			writable: expectBoolean(item.writable, `tags[${index}].writable`),
-			writeKind: expectWriteKind(item.writeKind, `tags[${index}].writeKind`),
+			...optionalWriteKind(expectWriteKind(item.writeKind, `tags[${index}].writeKind`)),
 			tagKind: expectString(item.tagKind, `tags[${index}].tagKind`) as TagInput['tagKind'],
 			retain: expectBoolean(item.retain, `tags[${index}].retain`)
 		};

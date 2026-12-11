@@ -300,7 +300,7 @@ describe('configPackage', () => {
 		expect(parseConfigPackage(serializeConfigPackage(pkg)).tags[0].writeKind).toBe('heartbeat');
 		const old = JSON.parse(serializeConfigPackage(pkg));
 		delete old.tags[0].writeKind;
-		expect(parseConfigPackage(JSON.stringify(old)).tags[0].writeKind).toBe('normal');
+		expect(parseConfigPackage(JSON.stringify(old)).tags[0].writeKind).toBeUndefined();
 		old.tags[0].writeKind = 'bogus';
 		expect(() => parseConfigPackage(JSON.stringify(old))).toThrow(/tags\[0\]\.writeKind/);
 	});

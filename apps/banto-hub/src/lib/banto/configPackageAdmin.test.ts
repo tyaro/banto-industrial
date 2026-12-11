@@ -1071,6 +1071,42 @@ describe('applyConfigPackage / inspectConfigPackage: 版 2 のキーで突き合
 		expect(vi.mocked(createTag).mock.calls[0][0]).not.toHaveProperty('comment');
 	});
 
+	it('writeKind: 旧いパッケージ（省略）は更新・作成とも writeKind を送らず、明示の normal は送る（#1502）', async () => {
+		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(1, 'plc1')]);
+		vi.mocked(listCollectionGroups).mockResolvedValue([collectionGroup(1, 'group1', 1)]);
+		vi.mocked(listTags).mockResolvedValue([
+			{ ...registryTag(7, 'tag1', 1), writable: true, writeKind: 'heartbeat' }
+		]);
+		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
+			plcConnection(id, input.name)
+		);
+		vi.mocked(updateCollectionGroup).mockImplementation(async (id, input) =>
+			collectionGroup(id, input.name, input.plcConnectionId)
+		);
+		vi.mocked(updateTag).mockImplementation(async (id, input) =>
+			registryTag(id, input.name, input.collectionGroupId)
+		);
+		vi.mocked(createTag).mockImplementation(async (input) =>
+			registryTag(8, input.name, input.collectionGroupId)
+		);
+
+		const raw = JSON.parse(JSON.stringify({ ...pkg, tags: [tagTemplate] }));
+		delete raw.tags[0].writeKind;
+		const old = parseConfigPackage(JSON.stringify(raw));
+		expect(old.tags[0].writeKind).toBeUndefined();
+
+		await applyConfigPackage(old);
+		expect(vi.mocked(updateTag).mock.calls[0][1]).not.toHaveProperty('writeKind');
+
+		vi.mocked(updateTag).mockClear();
+		await applyConfigPackage({ ...pkg, tags: [{ ...tagTemplate, writeKind: 'normal' }] });
+		expect(vi.mocked(updateTag).mock.calls[0][1].writeKind).toBe('normal');
+
+		vi.mocked(listTags).mockResolvedValue([]);
+		await applyConfigPackage(old);
+		expect(vi.mocked(createTag).mock.calls[0][0]).not.toHaveProperty('writeKind');
+	});
+
 	it('2 つの接続の同名グループ・同名タグを別々に扱う（既存は更新、もう一方は作成）', async () => {
 		vi.mocked(listPlcConnections).mockResolvedValue([
 			plcConnection(1, 'plc1'),
