@@ -74,6 +74,7 @@
    - [ ] **容量を空けるための `target` 掃除は cargo/rustc/linker が動いていないことを確かめてから行う**。#201 の検証中、別リポジトリと共有した target の `debug/examples` をリンク中に削除し、必要な object がなくなってテストのリンクが失敗した（2026-10-16）。
 3. [ ] `cargo clippy -p <触ったクレート> --all-targets -- -D warnings`
    - [ ] **共有 crate の公開 API の形（引数の型・`&self`→`&mut self`・戻り値・可視性）を変えたら、`cargo check --workspace --all-targets` で呼び出し側まで確かめる**（2026-10-18、#677）。`-p <触ったクレート>` に絞った検証は呼び出し側を見ない。`PinnedFile::read_to_end` を `&mut self` にしたとき、実装担当が「本番の呼び出し側は無い」と報告し、監査も通ったが、`banto-hub-sink` の設定の読み込みが使っていて Windows CI がコンパイルエラーで落ちた。呼び出し側の有無は報告を信じず grep と全体の check で確かめる。
+   - [ ] **worktree に `node_modules` の junction（ルートの `node_modules` へ）を作ったら、`git worktree remove` の前に junction だけを外す**。2026-12-11（#1502 段 1a の後片付け）、junction を残したまま `git worktree remove` すると、junction をたどってルートの `node_modules` の中身まで消え（`.bin` も `apps/*/node_modules` も無くなり）、`pnpm install` も ENOENT で止まった。外すのは `[System.IO.Directory]::Delete(<junction>)` か `cmd /c rmdir <junction>`（`/s` を付けない）。壊れたら `node_modules` を退けて `pnpm install --frozen-lockfile`。
    - [ ] **`E0786 found invalid metadata files`（`banto_hub_core` や `test` でも）でビルドが止まったら、壊れたファイルを疑う前に `-j 4` で建て直す**。2026-12-11（#1502 段 1a）、`banto-hub-host` の試験のビルドが既定の並列度で何度も E0786 になり、`cargo clean -p banto-hub-core` でも直らず、`-j 4` で通った（並列の rustc が多すぎてメタデータを読み込めない）。
 4. [ ] **`pnpm exec eslint <触った src と e2e>`** — **`pnpm --filter <app> check`（svelte-check）は ESLint を回さない。** CI には両方ある。
 5. [ ] `pnpm --filter <app> check` → `pnpm --filter <app> test`
