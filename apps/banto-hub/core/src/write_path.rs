@@ -809,7 +809,8 @@ fn write_target_detail(target: Option<WriteTarget>, failure: Option<&str>) -> Op
 /// #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §4.1): 生存信号の節目の行の `detail`。
 /// 通常の成功の行の `detail`([`write_target_detail`]、PLC タグなら `{"target":...}`)に
 /// `reason` を足した JSON。書き手の変化のときは前のキーを `previous_api_key_id`・
-/// `previous_api_key_name`・`previous_api_key_prefix` に残す。
+/// `previous_api_key_name`・`previous_api_key_prefix` に残す。書込み先が変わって前の状態を
+/// 捨てた後の最初の成功(PR #1524 のレビュー P2)は `reason=first` に `target_changed: true`。
 fn heartbeat_milestone_detail(
     target: Option<WriteTarget>,
     milestone: &crate::heartbeat::HeartbeatMilestone,
@@ -819,6 +820,12 @@ fn heartbeat_milestone_detail(
         detail.insert("target".to_string(), json!(target.as_str()));
     }
     detail.insert("reason".to_string(), json!(milestone.reason()));
+    if let crate::heartbeat::HeartbeatMilestone::First {
+        target_changed: true,
+    } = milestone
+    {
+        detail.insert("target_changed".to_string(), json!(true));
+    }
     if let crate::heartbeat::HeartbeatMilestone::Changed {
         previous_writer: Some(previous),
         ..
@@ -842,6 +849,47 @@ struct HeartbeatTarget<'a> {
     tag_id: i64,
     tag_name: &'a str,
     target: Option<WriteTarget>,
+    /// 状態をひも付ける書込み先([`heartbeat_target_id`])。
+    identity: crate::heartbeat::HeartbeatTargetId,
+}
+
+/// #1502 段 1b(PR #1524 のレビュー P2、docs/hub/hub-heartbeat-write-design.md §6.1): 生存信号の
+/// 状態をひも付ける書込み先。#1280 の管理 UI と同じ書込み先の識別子
+/// (`crate::write_target::target_identifier`: 接続の行の全部・タグの行の中身・送り先の種類・
+/// 全部シミュレーションの運転)と、送り先の種類。接続の設定・模擬の切り替え・番地・型などが
+/// 変わると変わる。書込みの経路([`execute_write`])と `GET /api/heartbeats`
+/// ([`heartbeat_current_target`])が同じこの関数で作る。
+fn heartbeat_target_id(
+    conn: Option<&banto_tags::PlcConnection>,
+    tag_row: &banto_tags::Tag,
+    target: Option<WriteTarget>,
+    all_simulation: bool,
+) -> crate::heartbeat::HeartbeatTargetId {
+    let kind = target.map(WriteTarget::as_str);
+    crate::heartbeat::HeartbeatTargetId {
+        kind,
+        key: crate::write_target::target_identifier(conn, tag_row, kind, all_simulation),
+    }
+}
+
+/// #1502 段 1b(PR #1524 のレビュー P2): `GET /api/heartbeats` が読むときの、タグの今の
+/// 書込み先。管理 UI の `GET /api/tags/{id}/write-target` と同じ一組([`read_write_set`])を
+/// DB から読んで作る。読めなければ `None`(状態は空として返す)。
+pub async fn heartbeat_current_target(
+    manager: &CollectorManager,
+    collection_controller: Option<&CollectionController>,
+    tag_id: i64,
+) -> Option<crate::heartbeat::HeartbeatTargetId> {
+    let collection_mode = collection_controller.map(|controller| controller.status().mode);
+    let set = read_write_set(manager, tag_id, collection_mode)
+        .await
+        .ok()?;
+    Some(heartbeat_target_id(
+        set.conn.as_ref(),
+        &set.tag_row,
+        set.target,
+        set.all_simulation,
+    ))
 }
 
 /// #1502 段 1b(§4.1・§6.1): 生存信号の書込みの結果を状態に入れ、節目(最初の成功・回復・
@@ -865,6 +913,7 @@ async fn record_heartbeat_outcome(
     let detail = if result == WriteAuditResult::Ok {
         let milestone = heartbeats.record_success(
             resolved.tag_id,
+            &resolved.identity,
             crate::heartbeat::HeartbeatWriter {
                 api_key_id: ctx.id,
                 name: ctx.name.clone(),
@@ -876,6 +925,7 @@ async fn record_heartbeat_outcome(
     } else {
         heartbeats.record_failure(
             resolved.tag_id,
+            &resolved.identity,
             result.as_str(),
             failure_detail.map(str::to_string),
         );
@@ -1000,12 +1050,11 @@ impl WriteSet {
 /// 接続 ID ではなく、この読みのグループから決める。送り先の種類は
 /// [`resolve_write_target_kind`] と同じ条件を、catalog ではなく接続の行の `simulation` で見る。
 async fn read_write_set(
-    deps: &WriteDeps<'_>,
+    manager: &CollectorManager,
     tag_id: i64,
     collection_mode: Option<RunMode>,
 ) -> Result<WriteSet, WriteRejection> {
-    let (tag_row, group, owner) = deps
-        .manager
+    let (tag_row, group, owner) = manager
         .tags()
         .get_with_owners(tag_id)
         .await
@@ -1055,7 +1104,7 @@ pub async fn admin_write_target(
         .collection_controller
         .map(|controller| controller.status());
     let collection_mode = status.as_ref().map(|status| status.mode);
-    let set = read_write_set(deps, tag_id, collection_mode).await?;
+    let set = read_write_set(deps.manager, tag_id, collection_mode).await?;
     let protocol_supported = set
         .conn
         .as_ref()
@@ -1595,7 +1644,7 @@ async fn execute_write_gated(
         WritePrincipal::AdminUi {
             expected_target, ..
         } => {
-            let set = read_write_set(deps, resolved.tag_id, collection_mode).await?;
+            let set = read_write_set(deps.manager, resolved.tag_id, collection_mode).await?;
             // PR #1381 のレビュー P2: 関門 1〜4 は catalog の項目で見た。DB の一組がそれと
             // 揃っていなければ(DB の commit の後で catalog への反映を待っている間など)、
             // 実効の可否も接続も catalog とずれ得るので送らない。
@@ -1904,6 +1953,12 @@ async fn execute_write_gated(
                     tag_id: resolved.tag_id,
                     tag_name: &resolved.tag_name,
                     target: resolved.target,
+                    identity: heartbeat_target_id(
+                        resolved.conn.as_ref(),
+                        &tag_row,
+                        resolved.target,
+                        collection_mode == Some(RunMode::AllSimulation),
+                    ),
                 },
                 &converted,
                 &claim,

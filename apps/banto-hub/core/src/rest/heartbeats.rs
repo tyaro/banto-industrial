@@ -5,6 +5,12 @@
 //! 再起動で空に戻る）を返す。まだ書かれていないタグも、`firstOkAt` などが `null` の行として出す。
 //! 途絶えの判定はしない（§2 の 4）。見る人は `lastOkAt`（または `secondsSinceLastOk`）で判断する。
 //!
+//! 状態は書いたときの書込み先にひも付く（`crate::heartbeat` の「書込み先の世代」、PR #1524 の
+//! レビュー P2）。読むたびにタグの今の書込み先を `crate::write_path::heartbeat_current_target`
+//! （管理 UI の書込み先と同じ一組を DB から読む）で作り、同じ世代の状態だけを返す。違えば
+//! （シミュレータで書いた後に実機へ戻して、まだ書いていないなど）`lastOkAt` が `null`・
+//! `okCount` が 0 の行にする。`target` は今の送り先の種類。
+//!
 //! ## 認証（U1、2026-12-11 オーナー決定）
 //!
 //! - admin ロールのセッション: 全部の生存信号のタグ。
@@ -19,8 +25,9 @@
 
 use super::{
     actor_for_token, api_key_rejection_response, api_key_verdict, bearer_token, forbidden_response,
-    get, unauthorized_response, ApiKeysService, Arc, AuthState, CollectorManager, FromStr,
-    HeaderMap, IntoResponse, Json, Response, Role, Router, Serialize, State, WriteAuditService,
+    get, unauthorized_response, ApiKeysService, Arc, AuthState, CollectionController,
+    CollectorManager, FromStr, HeaderMap, IntoResponse, Json, Response, Role, Router, Serialize,
+    State, WriteAuditService,
 };
 use crate::api_keys::HubScopeChecks;
 use crate::heartbeat::{HeartbeatFailure, HeartbeatWriter};
@@ -29,6 +36,8 @@ use utoipa::ToSchema;
 #[derive(Clone)]
 pub(super) struct HeartbeatsState {
     manager: Arc<CollectorManager>,
+    /// 今の書込み先の全部シミュレーションの運転を見るため（レガシー互換の口は `None`）。
+    collection_controller: Option<Arc<CollectionController>>,
     write_audit: WriteAuditService,
     api_keys: ApiKeysService,
     auth: AuthState,
@@ -36,6 +45,7 @@ pub(super) struct HeartbeatsState {
 
 pub(super) fn heartbeats_router(
     manager: Arc<CollectorManager>,
+    collection_controller: Option<Arc<CollectionController>>,
     write_audit: WriteAuditService,
     api_keys: ApiKeysService,
     auth: AuthState,
@@ -44,6 +54,7 @@ pub(super) fn heartbeats_router(
         .route("/api/heartbeats", get(heartbeats_list))
         .with_state(HeartbeatsState {
             manager,
+            collection_controller,
             write_audit,
             api_keys,
             auth,
@@ -58,6 +69,9 @@ pub(crate) struct HeartbeatEntry {
     tag_id: i64,
     /// 外部名 `{connection}.{group}.{tag}`。
     external_name: String,
+    /// 今の送り先の種類（`plc` / `simulator`。internal タグ・読めないときは `null`）。下の状態は
+    /// この送り先（今の書込み先）へ書いたものだけ。
+    target: Option<&'static str>,
     /// 最後に成功した API キー（まだ成功が無ければ `null`）。
     writer: Option<HeartbeatWriter>,
     /// Hub の起動後の最初の成功の時刻（UTC の RFC 3339）。
@@ -141,29 +155,36 @@ pub(super) async fn heartbeats_list(
     };
     let map = state.manager.tag_map();
     let heartbeats = state.write_audit.heartbeats();
-    let entries: Vec<HeartbeatEntry> = map
+    let mut entries: Vec<HeartbeatEntry> = Vec::new();
+    for entry in map
         .iter()
         .filter(|entry| entry.heartbeat)
         .filter(|entry| match &viewer {
             Viewer::Admin => true,
             Viewer::ApiKey(ctx) => ctx.has_write_scope(&entry.external_name),
         })
-        .map(|entry| {
-            let tag_id = entry.ids.2;
-            let snap = heartbeats.snapshot(tag_id);
-            HeartbeatEntry {
-                tag_id,
-                external_name: entry.external_name.clone(),
-                writer: snap.writer,
-                first_ok_at: snap.first_ok_at,
-                last_ok_at: snap.last_ok_at,
-                ok_count: snap.ok_count,
-                last_value: snap.last_value,
-                last_failure: snap.last_failure,
-                consecutive_failures: snap.consecutive_failures,
-                seconds_since_last_ok: snap.seconds_since_last_ok,
-            }
-        })
-        .collect();
+    {
+        let tag_id = entry.ids.2;
+        let current = crate::write_path::heartbeat_current_target(
+            &state.manager,
+            state.collection_controller.as_deref(),
+            tag_id,
+        )
+        .await;
+        let snap = heartbeats.snapshot_for(tag_id, current.as_ref());
+        entries.push(HeartbeatEntry {
+            tag_id,
+            external_name: entry.external_name.clone(),
+            target: snap.target,
+            writer: snap.writer,
+            first_ok_at: snap.first_ok_at,
+            last_ok_at: snap.last_ok_at,
+            ok_count: snap.ok_count,
+            last_value: snap.last_value,
+            last_failure: snap.last_failure,
+            consecutive_failures: snap.consecutive_failures,
+            seconds_since_last_ok: snap.seconds_since_last_ok,
+        });
+    }
     Json(entries).into_response()
 }

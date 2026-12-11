@@ -1114,6 +1114,7 @@ fn api_router_with_controller_mode(
         // ハンドラが自前で確かめるので、`sink_admin_router` と同じく CSRF レイヤーの外側。
         .merge(heartbeats::heartbeats_router(
             manager.clone(),
+            (!legacy_compat_router).then_some(controller.clone()),
             write_audit.clone(),
             api_keys.clone(),
             auth.clone(),

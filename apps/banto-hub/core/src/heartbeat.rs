@@ -15,6 +15,13 @@
 //!   状態の更新と**同じロックの中で**決める（[`HeartbeatRegistry::record_success`]・
 //!   [`HeartbeatRegistry::record_failure`]）ので、同時に来た 2 つの成功が両方とも
 //!   「最初」を名乗ることは無い。監査の行の書込み（DB）はロックの外で呼び手が行う。
+//! - **書込み先の世代**（§6.1、PR #1524 のレビュー P2）: 状態は書いたときの書込み先
+//!   （[`HeartbeatTargetId`]、#1280 の管理 UI と同じ識別子と送り先の種類）にひも付ける。
+//!   違う書込み先への書込みが来たら、同じロックの中で状態を空にして新しい世代を始め、次の
+//!   成功を `reason=first`・`target_changed: true` の節目にする。読むとき
+//!   （[`HeartbeatRegistry::snapshot_for`]）は今の書込み先と同じ世代の状態だけを返す
+//!   （シミュレータで書いた成功を、実機に戻した後に実機の成功として見せない）。上限の窓は
+//!   書込み先によらずタグごと。
 //!
 //! ロックは `std::sync::Mutex` 1 つで、中で `await` しない（短い区間だけ握る）。
 //!
@@ -75,11 +82,23 @@ pub struct HeartbeatFailure {
     pub detail: Option<String>,
 }
 
+/// 生存信号の状態をひも付ける書込み先（このモジュールの doc「書込み先の世代」）。
+/// `key` は #1280 の書込み先の識別子（`crate::write_target::target_identifier`。接続の行・
+/// タグの行・送り先の種類・全部シミュレーションの運転から作る）、`kind` は送り先の種類
+/// （`plc` / `simulator`、internal タグは `None`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatTargetId {
+    pub kind: Option<&'static str>,
+    pub key: String,
+}
+
 /// 成功で監査の行を残すときの理由（§4.1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeartbeatMilestone {
-    /// Hub の起動後、そのタグの最初の成功。
-    First,
+    /// Hub の起動後（または書込み先が変わった後）、そのタグの最初の成功。`target_changed` は
+    /// 前の書込み先の状態を捨てて始めた世代の最初の成功か（監査の `detail` の
+    /// `target_changed: true`）。
+    First { target_changed: bool },
     /// 失敗の後の最初の成功（`recovered`）、前の成功と違う API キーからの成功
     /// （`writer_changed`、前のキー）のどちらか、または両方。
     Changed {
@@ -92,7 +111,7 @@ impl HeartbeatMilestone {
     /// 監査の `detail` の `reason`（両方なら `recovered,writer_changed`）。
     pub fn reason(&self) -> String {
         match self {
-            HeartbeatMilestone::First => "first".to_string(),
+            HeartbeatMilestone::First { .. } => "first".to_string(),
             HeartbeatMilestone::Changed {
                 recovered,
                 previous_writer,
@@ -113,8 +132,12 @@ impl HeartbeatMilestone {
 /// タグごとの状態（窓と §6.1 の中身）。
 #[derive(Default)]
 struct TagSlot {
-    /// 専用の上限の窓（枠を取った時刻）。
+    /// 専用の上限の窓（枠を取った時刻）。書込み先が変わっても続ける。
     window: VecDeque<Instant>,
+    /// 下の状態がどの書込み先のものか（まだ書かれていなければ `None`）。
+    target: Option<HeartbeatTargetId>,
+    /// 書込み先が変わって状態を空にした後、まだ成功が無い（次の成功に `target_changed`）。
+    target_changed: bool,
     writer: Option<HeartbeatWriter>,
     first_ok_at: Option<String>,
     last_ok_at: Option<String>,
@@ -128,6 +151,8 @@ struct TagSlot {
 /// `GET /api/heartbeats` の 1 行の状態部分（[`HeartbeatRegistry::snapshot`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeartbeatSnapshot {
+    /// 状態がどの送り先のものか（`plc` / `simulator`。今の書込み先の種類と同じ）。
+    pub target: Option<&'static str>,
     pub writer: Option<HeartbeatWriter>,
     pub first_ok_at: Option<String>,
     pub last_ok_at: Option<String>,
@@ -200,6 +225,7 @@ impl HeartbeatRegistry {
     pub fn record_success(
         &self,
         tag_id: i64,
+        target: &HeartbeatTargetId,
         writer: HeartbeatWriter,
         value: Option<f64>,
     ) -> Option<HeartbeatMilestone> {
@@ -207,8 +233,11 @@ impl HeartbeatRegistry {
         let at = now_rfc3339();
         let mut slots = self.lock();
         let slot = slots.entry(tag_id).or_default();
+        slot.switch_target(target);
         let milestone = if slot.first_ok_at.is_none() {
-            Some(HeartbeatMilestone::First)
+            Some(HeartbeatMilestone::First {
+                target_changed: slot.target_changed,
+            })
         } else {
             let recovered = slot.consecutive_failures > 0;
             let previous_writer = slot
@@ -230,14 +259,22 @@ impl HeartbeatRegistry {
         slot.last_value = value;
         slot.writer = Some(writer);
         slot.consecutive_failures = 0;
+        slot.target_changed = false;
         milestone
     }
 
     /// 書込みの失敗・不確かを状態に入れる（監査の行は必ず残す、§4.1）。
-    pub fn record_failure(&self, tag_id: i64, result: &str, detail: Option<String>) {
+    pub fn record_failure(
+        &self,
+        tag_id: i64,
+        target: &HeartbeatTargetId,
+        result: &str,
+        detail: Option<String>,
+    ) {
         let at = now_rfc3339();
         let mut slots = self.lock();
         let slot = slots.entry(tag_id).or_default();
+        slot.switch_target(target);
         slot.last_failure = Some(HeartbeatFailure {
             at,
             result: result.to_string(),
@@ -246,14 +283,61 @@ impl HeartbeatRegistry {
         slot.consecutive_failures += 1;
     }
 
-    /// タグの今の状態（まだ書かれていなければ既定の空の状態）。
+    /// タグの状態のうち、今の書込み先 `current` と同じ世代のもの（`GET /api/heartbeats`）。
+    /// まだ書かれていない、または書込み先が変わってからまだ書かれていなければ、空の状態に
+    /// 今の送り先の種類だけを入れて返す。`current` が分からなければ（`None`）空の状態。
+    pub fn snapshot_for(
+        &self,
+        tag_id: i64,
+        current: Option<&HeartbeatTargetId>,
+    ) -> HeartbeatSnapshot {
+        let empty = HeartbeatSnapshot {
+            target: current.and_then(|current| current.kind),
+            ..HeartbeatSnapshot::default()
+        };
+        let Some(current) = current else {
+            return empty;
+        };
+        let now = self.clock.now();
+        let slots = self.lock();
+        match slots.get(&tag_id) {
+            Some(slot) if slot.target.as_ref() == Some(current) => slot.snapshot(now),
+            _ => empty,
+        }
+    }
+
+    /// タグの状態を書込み先によらずに返す（試験用。まだ書かれていなければ空の状態）。
     pub fn snapshot(&self, tag_id: i64) -> HeartbeatSnapshot {
         let now = self.clock.now();
         let slots = self.lock();
-        let Some(slot) = slots.get(&tag_id) else {
-            return HeartbeatSnapshot::default();
+        slots
+            .get(&tag_id)
+            .map(|slot| slot.snapshot(now))
+            .unwrap_or_default()
+    }
+}
+
+impl TagSlot {
+    /// 書込み先が前の状態と違えば、状態を空にして新しい世代を始める（窓は残す）。前の状態が
+    /// あったときだけ `target_changed` を立てる（起動後の最初の書込みは変化ではない）。
+    fn switch_target(&mut self, target: &HeartbeatTargetId) {
+        if self.target.as_ref() == Some(target) {
+            return;
+        }
+        let had_state = self.target.is_some();
+        let window = std::mem::take(&mut self.window);
+        *self = TagSlot {
+            window,
+            target: Some(target.clone()),
+            target_changed: had_state,
+            ..TagSlot::default()
         };
+    }
+
+    fn snapshot(&self, now: Instant) -> HeartbeatSnapshot {
+        let slot = self;
         HeartbeatSnapshot {
+            target: slot.target.as_ref().and_then(|target| target.kind),
             writer: slot.writer.clone(),
             first_ok_at: slot.first_ok_at.clone(),
             last_ok_at: slot.last_ok_at.clone(),
@@ -310,6 +394,56 @@ mod tests {
         }
     }
 
+    fn target(kind: &'static str, key: &str) -> HeartbeatTargetId {
+        HeartbeatTargetId {
+            kind: Some(kind),
+            key: key.to_string(),
+        }
+    }
+
+    fn plc() -> HeartbeatTargetId {
+        target("plc", "a")
+    }
+
+    /// 書込み先が変わったら状態を空にして新しい世代を始め、次の成功は `first` と
+    /// `target_changed`。読むときは今の書込み先と同じ世代だけを返す。窓は続く。
+    #[test]
+    fn heartbeat_state_is_bound_to_the_write_target() {
+        let clock = Arc::new(ManualClock::default());
+        let reg = HeartbeatRegistry::with_clock(clock.clone());
+        let sim = target("simulator", "b");
+        assert!(reg.try_reserve(1));
+        reg.record_success(1, &sim, writer(1), Some(1.0));
+        reg.record_failure(1, &sim, "failed", None);
+        assert_eq!(reg.snapshot_for(1, Some(&sim)).ok_count, 1);
+        assert_eq!(reg.snapshot_for(1, Some(&sim)).target, Some("simulator"));
+        // 実機に戻した(まだ書いていない): 前の世代を見せない。
+        let empty = reg.snapshot_for(1, Some(&plc()));
+        assert_eq!(empty.target, Some("plc"));
+        assert_eq!((empty.last_ok_at, empty.ok_count), (None, 0));
+        assert_eq!(empty.consecutive_failures, 0);
+        assert_eq!(reg.snapshot_for(1, None), HeartbeatSnapshot::default());
+        // 窓は書込み先によらない。
+        assert!(reg.try_reserve(1));
+        assert!(!reg.try_reserve(1));
+        // 実機への最初の失敗で世代が変わり、次の成功が first + target_changed。
+        reg.record_failure(1, &plc(), "failed", None);
+        let snap = reg.snapshot_for(1, Some(&plc()));
+        assert_eq!((snap.ok_count, snap.consecutive_failures), (0, 1));
+        assert!(snap.writer.is_none());
+        assert_eq!(
+            reg.record_success(1, &plc(), writer(2), Some(2.0)),
+            Some(HeartbeatMilestone::First {
+                target_changed: true
+            })
+        );
+        assert_eq!(reg.record_success(1, &plc(), writer(2), Some(3.0)), None);
+        let snap = reg.snapshot_for(1, Some(&plc()));
+        assert_eq!((snap.ok_count, snap.last_value), (2, Some(3.0)));
+        assert_eq!(snap.target, Some("plc"));
+        assert_eq!(reg.snapshot_for(1, Some(&sim)).ok_count, 0);
+    }
+
     #[test]
     fn heartbeat_window_allows_two_per_second_and_slides() {
         let clock = Arc::new(ManualClock::default());
@@ -328,17 +462,19 @@ mod tests {
     fn heartbeat_milestones_first_recovered_writer_changed() {
         let reg = HeartbeatRegistry::new();
         assert_eq!(
-            reg.record_success(1, writer(1), Some(1.0)),
-            Some(HeartbeatMilestone::First)
+            reg.record_success(1, &plc(), writer(1), Some(1.0)),
+            Some(HeartbeatMilestone::First {
+                target_changed: false
+            })
         );
-        assert_eq!(reg.record_success(1, writer(1), Some(2.0)), None);
-        reg.record_failure(1, "failed", Some("x".into()));
-        let m = reg.record_success(1, writer(1), Some(3.0)).unwrap();
+        assert_eq!(reg.record_success(1, &plc(), writer(1), Some(2.0)), None);
+        reg.record_failure(1, &plc(), "failed", Some("x".into()));
+        let m = reg.record_success(1, &plc(), writer(1), Some(3.0)).unwrap();
         assert_eq!(m.reason(), "recovered");
-        let m = reg.record_success(1, writer(2), Some(4.0)).unwrap();
+        let m = reg.record_success(1, &plc(), writer(2), Some(4.0)).unwrap();
         assert_eq!(m.reason(), "writer_changed");
-        reg.record_failure(1, "uncertain", None);
-        let m = reg.record_success(1, writer(1), Some(5.0)).unwrap();
+        reg.record_failure(1, &plc(), "uncertain", None);
+        let m = reg.record_success(1, &plc(), writer(1), Some(5.0)).unwrap();
         assert_eq!(m.reason(), "recovered,writer_changed");
         let snap = reg.snapshot(1);
         assert_eq!(snap.ok_count, 5);

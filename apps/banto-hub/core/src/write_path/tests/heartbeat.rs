@@ -662,3 +662,94 @@ async fn heartbeat_tag_batch_and_admin_ui_writes_stay_normal() {
         "normal writes do not touch the heartbeat state"
     );
 }
+
+impl Env {
+    /// 接続の模擬を切り替え、catalog に反映する(Hub は再起動しない)。偽のセッションは接続の
+    /// ID で引くので、書込みはそのまま届く(状態のひも付けだけを確かめる)。
+    async fn set_simulation(&self, simulation: bool) {
+        self.manager
+            .plc_connections()
+            .update(
+                self.conn_id,
+                PlcConnectionInput {
+                    name: "line".to_string(),
+                    protocol: "modbus-tcp".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: 502,
+                    unit_id: 1,
+                    enabled: true,
+                    simulation,
+                    word_order: "high_low".to_string(),
+                    cpu_type: None,
+                    database: None,
+                    username: None,
+                    secrets: Default::default(),
+                    settings: None,
+                },
+            )
+            .await
+            .unwrap();
+        self.commit().await;
+    }
+
+    /// `GET /api/heartbeats` と同じ読み方(今の書込み先と同じ世代だけ)。
+    async fn current_snapshot(&self) -> crate::heartbeat::HeartbeatSnapshot {
+        let current = super::heartbeat_current_target(&self.manager, None, self.hb_tag_id).await;
+        self.write_audit
+            .heartbeats()
+            .snapshot_for(self.hb_tag_id, current.as_ref())
+    }
+}
+
+/// PR #1524 のレビュー P2: 状態は書込み先にひも付く。シミュレータへ書いた後、Hub を再起動せずに
+/// 実機へ戻すと、まだ書いていない間は前の成功を見せない(`lastOkAt` が null・`okCount` が 0)。
+/// 次の成功は `reason=first`・`target_changed: true` の行で、状態は新しい書込み先のものになる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_state_starts_over_when_the_write_target_changes() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    env.set_simulation(true).await;
+    let before = env.current_snapshot().await;
+    assert_eq!(before.target, Some("simulator"));
+    assert_eq!((before.last_ok_at.as_deref(), before.ok_count), (None, 0));
+
+    assert!(env.beat(&k, 1.0).await.result.is_ok());
+    assert!(env.beat(&k, 2.0).await.result.is_ok());
+    assert!(env.beat(&k, FAIL_RAW).await.audit_id.is_some());
+    let on_sim = env.current_snapshot().await;
+    assert_eq!(on_sim.target, Some("simulator"));
+    assert_eq!((on_sim.ok_count, on_sim.consecutive_failures), (2, 1));
+    assert!(on_sim.last_ok_at.is_some());
+
+    // 実機へ戻した(まだ書いていない): 前の成功・失敗を見せない。
+    env.set_simulation(false).await;
+    let switched = env.current_snapshot().await;
+    assert_eq!(switched.target, Some("plc"));
+    assert_eq!(switched.last_ok_at, None);
+    assert_eq!(switched.first_ok_at, None);
+    assert_eq!(switched.ok_count, 0);
+    assert_eq!(switched.consecutive_failures, 0);
+    assert!(switched.last_failure.is_none());
+    assert!(switched.writer.is_none());
+    assert_eq!(switched.last_value, None);
+
+    // 実機への最初の成功が節目(first + target_changed)、次の成功は行を残さない。
+    let first = env.beat(&k, 3.0).await;
+    assert!(first.result.is_ok(), "{:?}", first.result);
+    assert!(first.audit_id.is_some());
+    assert!(env.beat(&k, 4.0).await.audit_id.is_none());
+    let rows = env.rows().await;
+    let last: serde_json::Value =
+        serde_json::from_str(rows.last().unwrap().2.as_deref().unwrap()).unwrap();
+    assert_eq!(last["reason"], "first");
+    assert_eq!(last["target_changed"], true);
+    assert_eq!(last["target"], "plc");
+    let sim_first: serde_json::Value = serde_json::from_str(rows[0].2.as_deref().unwrap()).unwrap();
+    assert_eq!(sim_first["reason"], "first");
+    assert_eq!(sim_first["target"], "simulator");
+    assert!(sim_first.get("target_changed").is_none(), "{sim_first}");
+    let on_plc = env.current_snapshot().await;
+    assert_eq!(on_plc.target, Some("plc"));
+    assert_eq!((on_plc.ok_count, on_plc.last_value), (2, Some(4.0)));
+    assert!(on_plc.last_failure.is_none());
+}

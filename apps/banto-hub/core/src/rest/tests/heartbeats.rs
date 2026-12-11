@@ -58,6 +58,8 @@ async fn heartbeats_list_is_all_for_admin_and_scope_filtered_for_api_keys() {
     assert!(row["tagId"].as_i64().is_some());
     assert_eq!(row["okCount"], 0);
     assert_eq!(row["consecutiveFailures"], 0);
+    // 今の送り先の種類(状態はこの送り先へ書いたものだけ、PR #1524 のレビュー P2)。
+    assert_eq!(row["target"], "plc");
     for field in [
         "writer",
         "firstOkAt",

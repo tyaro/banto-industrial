@@ -3050,6 +3050,7 @@ async fn heartbeat_loop_audits_only_first_failures_and_recovery() {
     assert_eq!(status, StatusCode::OK, "{beats:?}");
     let beat = &beats[0];
     assert_eq!(beat["externalName"], external_name);
+    assert_eq!(beat["target"], "plc");
     assert_eq!(beat["okCount"], 10);
     assert_eq!(beat["consecutiveFailures"], 0);
     assert_eq!(beat["lastValue"], 12.0);

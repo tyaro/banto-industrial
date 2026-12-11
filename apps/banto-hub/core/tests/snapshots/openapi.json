@@ -865,6 +865,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "target": {
+            "description": "今の送り先の種類（`plc` / `simulator`。internal タグ・読めないときは `null`）。下の状態は\nこの送り先（今の書込み先）へ書いたものだけ。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "writer": {
             "oneOf": [
               {
