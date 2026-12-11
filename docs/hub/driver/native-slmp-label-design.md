@@ -320,7 +320,7 @@ GXSimulator のセッションがオーナーの依頼で行った（#1501 issue
 
 - **U10 書込みの後の読み戻し**: 今のデバイスの書込みは書いた後に読み戻さない。ラベルも同じにする（決定）。
 - **U11 #1503**: ネイティブのデバイスの書込みには範囲の許可の一覧が無く、1401 は 1 要求の上限で分けて送るので、#1503 の「大きな範囲を 1 つで許可」はネイティブでは要らない見込み。ZR の 128 ワードの行が 1 回の 1401 で通るかを ③ の後に確かめ、#1503 の 2 つ目の項目（ネイティブの考え方を文書に書く）として閉じ方を決める（決定）。
-  - **確かめた（2026-12-11）**: ネイティブには書込み範囲の許可の一覧が無く（書けるかはタグの `writable` と hub の書込みの受付だけで決まる）、ちょうど隣り合う書込みは 1 回の 1401 にまとめ、960 語で分ける。ドライバの試験 `a_128_word_zr_row_is_one_1401_even_when_given_shuffled`・`a_zr_row_at_the_top_of_the_range_is_one_1401`・`adjacent_961_words_are_two_1401_960_and_1`・`two_zr_rows_with_a_gap_are_two_1401` と、hub の試験 `a_128_word_zr_row_goes_in_one_1401_through_the_batch_and_a_non_writable_tag_is_refused` が、ZR の 128 語の行（ZR11888〜ZR12015）が 1 回の 1401 で通り、書込み可でないタグは断られて何も送られないことを示す。
+  - **確かめた（2026-12-11）**: ネイティブには書込み範囲の許可の一覧が無く（書けるかはタグの `writable` と hub の書込みの受付だけで決まる）、ちょうど隣り合う書込みは 1 回の 1401 にまとめ、960 語で分ける。ドライバの試験 `a_128_word_zr_row_is_one_1401_even_when_given_shuffled`・`a_zr_row_at_the_top_of_the_range_is_one_1401`・`adjacent_961_words_are_two_1401_960_and_1`・`two_zr_rows_with_a_gap_are_two_1401` と、hub の試験 `a_128_word_zr_row_goes_in_one_1401_through_the_batch_and_a_non_writable_tag_is_refused` が、ZR の 128 語の行（ZR11888〜ZR12015）が 1 回の 1401 で通り、書込み可でないタグは断られて何も送られないことを示す。確かめたのは hub と模擬 PLC までで、実機（R08 の ZR）では確かめていない。
 
 ### 10.10 段 ③ の受入（2026-12-11、書込み）
 

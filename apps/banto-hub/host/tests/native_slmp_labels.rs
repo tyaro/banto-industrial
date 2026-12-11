@@ -839,11 +839,12 @@ async fn a_128_word_zr_row_goes_in_one_1401_through_the_batch_and_a_non_writable
         json!({ "writes": [{ "tag": "line1.fast.zro", "v": 5 }] }),
     )
     .await;
-    let refused = body["writes"][0].clone();
-    assert!(
-        status == StatusCode::FORBIDDEN || refused["ok"] == false,
-        "{status} {body:?}"
-    );
+    // 断った理由まで見る: 名前の誤りなど別の検査で落ちても通ってしまわないよう、
+    // 応答の項目が `not_writable` であることを確かめる（#1503 のレビュー）。
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let refused = &body["writes"][0];
+    assert_eq!(refused["ok"], false, "{body:?}");
+    assert_eq!(refused["error"], "not_writable", "{body:?}");
     assert_eq!(scene.sim.write_command_count(), before, "{body:?}");
     assert_eq!(scene.sim.get_word(SlmpDevice::ZR, 12016), 0);
 
