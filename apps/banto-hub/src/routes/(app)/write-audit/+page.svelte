@@ -241,10 +241,6 @@
 					再試行
 				</button>
 			</p>
-		{:else if heartbeatSection.rows.length === 0}
-			<p class="note" data-testid="heartbeats-empty">
-				生存信号のタグはありません。タグの編集で「書込みの種類」を生存信号にすると、ここに出ます。
-			</p>
 		{:else}
 			{@const loaded = heartbeatSection}
 			<p class="note" data-testid="heartbeats-fetched">
@@ -255,48 +251,54 @@
 					</span>
 				{/if}
 			</p>
-			<table>
-				<thead>
-					<tr>
-						<th>タグ</th>
-						<th>書込み先</th>
-						<th>書き手</th>
-						<th>最後の成功</th>
-						<th>成功の回数</th>
-						<th>最後の値</th>
-						<th>最後の失敗</th>
-						<th>連続した失敗</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each loaded.rows as hb (hb.tagId)}
-						<tr class="static" class:alert-row={hb.consecutiveFailures > 0}>
-							<td class="tag-name">{hb.externalName}</td>
-							<td>{targetLabel(hb.target)}</td>
-							<td>{writerText(hb.writer)}</td>
-							<td>
-								{timeText(hb.lastOkAt)}
-								<small class="key-prefix">
-									{elapsedText(
-										currentElapsedSeconds(hb.secondsSinceLastOk, loaded.fetchedAtMs, nowMs)
-									)}
-								</small>
-							</td>
-							<td class="value">{hb.okCount.toLocaleString()}</td>
-							<td class="value">{hb.lastValue ?? '—'}</td>
-							<td>
-								{#if hb.lastFailure}
-									{timeText(hb.lastFailure.at)}
-									<small class="key-prefix">{resultLabel(hb.lastFailure.result)}</small>
-								{:else}
-									—
-								{/if}
-							</td>
-							<td class="value">{hb.consecutiveFailures}</td>
+			{#if loaded.rows.length === 0}
+				<p class="note" data-testid="heartbeats-empty">
+					生存信号のタグはありません。タグの編集で「書込みの種類」を生存信号にすると、ここに出ます。
+				</p>
+			{:else}
+				<table>
+					<thead>
+						<tr>
+							<th>タグ</th>
+							<th>書込み先</th>
+							<th>書き手</th>
+							<th>最後の成功</th>
+							<th>成功の回数</th>
+							<th>最後の値</th>
+							<th>最後の失敗</th>
+							<th>連続した失敗</th>
 						</tr>
-					{/each}
-				</tbody>
-			</table>
+					</thead>
+					<tbody>
+						{#each loaded.rows as hb (hb.tagId)}
+							<tr class="static" class:alert-row={hb.consecutiveFailures > 0}>
+								<td class="tag-name">{hb.externalName}</td>
+								<td>{targetLabel(hb.target)}</td>
+								<td>{writerText(hb.writer)}</td>
+								<td>
+									{timeText(hb.lastOkAt)}
+									<small class="key-prefix">
+										{elapsedText(
+											currentElapsedSeconds(hb.secondsSinceLastOk, loaded.fetchedAtMs, nowMs)
+										)}
+									</small>
+								</td>
+								<td class="value">{hb.okCount.toLocaleString()}</td>
+								<td class="value">{hb.lastValue ?? '—'}</td>
+								<td>
+									{#if hb.lastFailure}
+										{timeText(hb.lastFailure.at)}
+										<small class="key-prefix">{resultLabel(hb.lastFailure.result)}</small>
+									{:else}
+										—
+									{/if}
+								</td>
+								<td class="value">{hb.consecutiveFailures}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
 		{/if}
 	</section>
 
