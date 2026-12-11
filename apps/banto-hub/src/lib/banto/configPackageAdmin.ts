@@ -581,6 +581,7 @@ async function applyConfigPackageInner(
 			decimals: tag.decimals,
 			enabled: tag.enabled,
 			writable: tag.writable,
+			writeKind: tag.writeKind,
 			tagKind: tag.tagKind,
 			expression: tag.expression,
 			retain: tag.retain
