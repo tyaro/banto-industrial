@@ -67,6 +67,8 @@
 
 ## 2. 検証の順序（この順番で、全部）
 
+- [ ] Windows の並列ビルドで rustc が `no resolution for an import` の内部エラーを出したら、同じ対象を `cargo test -j 2` でも確かめる。警報サーバー I3 の `e2e_plc_sim` は、インポートを変えずに再コンパイルできた。原因は未特定。
+
 1. [ ] **`cargo fmt --all --check`** — **一番忘れる。#385 はこれだけで CI が落ちた。**
 2. [ ] `cargo test -p <触ったクレート>`
    - [ ] **CI はテストを cargo-nextest（テスト 1 件 = 1 プロセスで並列）で走らせる。rust-test-build ジョブが nextest archive を 1 回だけビルドし、rust-test ジョブがそれを 3 台のシャードで展開して `cargo-nextest nextest run --archive-file` で実行する**（2026-10-16、#ci-speed で 2026-10-19 に rust ジョブから分離しビルドを 1 回にまとめた。アーカイブはワークスペース直下へ展開する: `env!("CARGO_BIN_EXE_*")` がビルドした台の絶対パスを焼き込むため。doctest だけ並列の `rust-doctest` ジョブの `cargo test --doc`（2026-11-23 に rust-test-build から分離。シャードが待たないように、依存のキャッシュは読むだけで lib はもう 1 回ビルドする）。rust ジョブは fmt / clippy のみ）。ローカルでも `cargo nextest run` が使える。**`static LOCK: Mutex` の「同じプロセス内の直列化」はプロセスが別になるので効かない**。プロセスをまたいで共有するもの（名前付き mutex・固定ポート・固定パス）を使うテストを足したら、`.config/nextest.toml` の test-groups に入れる（洗い出した範囲と理由もそこ）。
