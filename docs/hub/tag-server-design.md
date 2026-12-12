@@ -1269,7 +1269,7 @@ async-opcua の固定の根拠は [banto-opcua ADR-0001](https://github.com/tyar
   or 証明書を設定で渡すのみ）
 - TLS（共通認証 I6）: LAN 向け HTTPS / WSS は明示した IPv4 アドレスとポートで待ち受ける。
   ロックダウン済みで、平文 HTTP がループバックの場合だけ許す。既定の 8723 の証明書・秘密鍵と
-  LAN 用の鍵を分け、発行元の API は LAN に公開しない。gRPC は対象外。
+  LAN 用の鍵を分ける。既定サービスで発行元と 8723 が稼働中なら参加用 API も LAN に公開する（I7）。発行元の管理は 8723 限定。gRPC は対象外。
   設定と更新手順は[運用ガイド §6](banto-hub-operations.md#6-tls--リバースプロキシ)。
 - **Banto アプリ側の自動接続（#332）**: chronogazer はローカル管理中に
   自分用の `read` キーを自己発行して OS キーリングへ保存する。Hub 側は変更ゼロで、

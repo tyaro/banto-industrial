@@ -1,6 +1,6 @@
 # 利用者管理を 1 か所にまとめる設計（共通の認証）
 
-状態: **I6 まで実装（2026-12-12）**。§12 の D1〜D13 は 2026-12-11 オーナー決定。banto v13.0.0 で同じ PC の Hub が発行元、警報サーバーと ChronoGazer が参加アプリになる。次は I7（別の PC の参加）。
+状態: **I7 まで実装（2026-12-12）**。§12 の D1〜D13 は 2026-12-11 オーナー決定。banto v13.0.0 で同じ PC または別 PC の Hub が発行元、警報サーバーと ChronoGazer が参加アプリになる。
 対象: banto-hub・ChronoGazer・banto-alarm-server・temp-scada（scada-host／scada-server）と、土台の banto。
 関連: 警報サーバーの設計書 A8・U1（`docs/alarm-server/alarm-server-design.md:29`・`:567`）、#1527（`:208` 以降）、banto#697（利用者ごとの権限）。
 
@@ -211,7 +211,7 @@ I2 で書く側は `IssuerService::key_snapshot()` を 1 回呼び、`iss`（小
 ### 6.3 LAN と TLS
 
 - 発行元の口（証明を出す・見直す・鍵の一覧）は **TLS だけ**。loopback も TLS（Hub の 8723）。
-- 別の PC のアプリの参加は、発行元が LAN で TLS を待ち受けられることが前提。I6 は管理 UI・REST・WebSocket の LAN 接続に対応する。参加先の指紋の確認手順と発行元 API の LAN 公開は I7 まで行わない。
+- 別の PC のアプリの参加は、発行元が LAN で TLS を待ち受けられることが前提。I6 は管理 UI・REST・WebSocket の LAN 接続に対応する。I7 では既定サービスで発行元と 8723 が使えるときに限り、参加用 API を LAN 用 TLS に加える。
 - **平文でのログイン（D8）**。共通認証の利用時は平文 HTTP をループバックに限る。Hub の LAN 用 TLS を有効にするときも同じ制約を課す。ChronoGazer の参加時は平文 LAN の待ち受けを拒否する。
 
 ---
@@ -296,7 +296,7 @@ banto 側で要る変更（提案）:
 1. **Hub（発行元）**: Hub の今の `users`・`user_permissions` がそのまま正本になる（移す物が無い）。Hub に利用者がいない現場（ローカル管理モードだけで使っていた）は、最初の admin を `create-admin` で作る。
 2. **ほかのアプリの利用者**: 既定は**捨てて、発行元で付け直す**。人数が多い現場のために、管理者のサブコマンド `import-users --from <アプリの DB>` を用意する（利用者名・パスワードのハッシュ〔同じ banto のハッシュなので写せる〕・`account_uid`・ロール・権限を写す。**同じ利用者名が既にあれば写さず一覧に出す**。勝手に混ぜない）。
 3. **警報サーバー**: 配布前で試験の利用者だけなので捨てる。
-4. **切り替え**: アプリごとに管理者のサブコマンド `join-identity`（同じ PC なら引数なし）で参加にする。参加にしたら自分の `users` の表はログインには使わない。表を消す前に、5. の監査の `actor_uid` の書き込みを済ませる（消すのはその後の migration）。戻す（自前に戻す）のも管理者のサブコマンドで、監査に残す。
+4. **切り替え**: アプリごとに管理者のサブコマンド `join-identity`（同じ PC なら接続先と指紋の指定なし）で参加にする。参加にしたら自分の `users` の表はログインには使わない。表を消す前に、5. の監査の `actor_uid` の書き込みを済ませる（消すのはその後の migration）。戻す（自前に戻す）のも管理者のサブコマンドで、監査に残す。
 5. **古い監査の行**: `audit_log` には旧い表の `actor_id`（数）と利用者名しかなく、`actor_id` → `account_uid` の対応は旧い `users` の表にしか無い。そこで、`users` の表を消す前に、旧い表の `users.id` → `account_uid` で `audit_log.actor_uid`（§13 の B4 の列）を**書き込んでおく**（同じ migration の中で、表を消す前に行う。消した人の行など対応の無い行は NULL＝不明のまま）。**書き込むのは `actor_kind = 'account'`（本人のアカウントのセッション・ログイン）の行だけ**。`AuditActor::attribute`（banto の `banto-admin-services/src/audit.rs:327-350`）は、印の付いたセッション（デスクトップ版のログイン無し＝`local`、`audit_as_builtin_admin` の grant＝`grant:<種類>`）の行にも組み込みの admin の `users.id` を `actor_id` に入れ、主体の種類は `actor_kind` にだけ残す。`actor_id` だけで結合すると、端末の操作に admin の `account_uid` が入り、admin 本人の操作と結び付いてしまう。そこで `local`・`grant:*`・`cli`・アプリ独自の種類（API キーなど）・`actor_kind` が NULL か知らない値の行は、`actor_id` が `users.id` に合っても **`actor_uid` は NULL のまま**にし、`actor_kind`・`actor_id`・利用者名は書き換えない（元の主体の種類を残す）。Hub の `hub_write_audit` など `actor_kind` を持つほかの監査の表（I5）も同じ規則（PR #1529 のオーナーのレビューで直した）。これで `import-users` で `account_uid` を引き継いだ人は前後がつながり、利用者名を使い回した別人と取り違えない。引き継がなかった人も、旧い `account_uid` で旧いアプリの中の行どうしはつながる（発行元の人とはつながらない）。（PR #1529 の Codex のレビューで直した。対応の表を残す案もあるが、列に書き込めば表が要らない）
 6. **migration の写し**: 参加のアプリは `users`・`user_permissions` が要らなくなるが、同じ写しの中の `settings`・`audit_log`・`ui_settings` は要る。**写しは無くならない**（減るのは認証の列の変更に追従する手間）。写しそのものを減らすには、banto が migration を「認証」と「管理の土台」に分けて配る提案が別に要る。
 
@@ -357,21 +357,47 @@ banto 側で要る変更（提案）:
 | I4         | ChronoGazer のデスクトップ版とサービス版で自前／参加を選択（2026-12-12 実装）                          | 実機での起動方式の切り替えは未検証                                                    |
 | I5         | Hub の書込み監査と統合ログに `actor_uid`（2026-12-12 実装）                                            | 0118 より前の書込みは補完しない                                                       |
 | I6         | Hub の LAN の TLS（D7・D8 の前提。2026-12-12 実装）                                                    | Windows の既定サービスとコンソール版。発行元 API の公開は I7                          |
-| I7         | 別の PC の参加（指紋の見比べ）                                                                         | I6 の後                                                                               |
+| I7         | 別の PC の参加（指紋の見比べ）                                                                         | 2026-12-12 実装                                                                       |
 | I8         | temp-scada: scada-host を参加に（`scada.*`）、#1527 の `actorId` に `sub`                              | temp-scada のセッションで                                                             |
 | I9（任意） | `import-users`                                                                                         | D10 次第                                                                              |
 
-**I6（Hub の LAN 用 TLS）**。既存の 8723 と別の証明書・秘密鍵・ポートを使う。設定は [Hub の運用ガイド §6](../hub/banto-hub-operations.md#6-tls--リバースプロキシ)。ロックダウンを済ませたときだけ、通常の管理画面と API を HTTPS で提供する。LAN の TLS 接続の確立は同時 32 件、1 件あたり 10 秒まで。書込みの受付枠と停止処理をほかの待ち受けと共有する。共通認証の発行元の API は引き続き同じ PC の保護された既定サービスの 8723 だけで提供する。
+**I6（Hub の LAN 用 TLS）**。既存の 8723 と別の証明書・秘密鍵・ポートを使う。設定は [Hub の運用ガイド §6](../hub/banto-hub-operations.md#6-tls--リバースプロキシ)。ロックダウンを済ませたときだけ、通常の管理画面と API を HTTPS で提供する。LAN の TLS 接続の確立は同時 32 件、1 件あたり 10 秒まで。書込みの受付枠と停止処理をほかの待ち受けと共有する。共通認証の発行元の管理 API は引き続き同じ PC の保護された既定サービスの 8723 だけで提供する。
 
 順の理由: B1（純粋な部品）は先に固めても誰も困らない。アプリへの適用は、失う物が無い警報サーバーから。Hub の LAN の TLS は量が多いので、同じ PC の構成を先に通す。
 
 ---
 
+### 別 PC から参加する
+
+I7 では警報サーバーと ChronoGazer が別 PC の Hub に参加できる。同じ PC の参加では、従来どおり接続先と指紋の指定を省略する。
+
+1. Hub の Windows 既定サービスで[発行元](../../apps/banto-hub/README.md#共通認証の発行元を準備するwindows-サービス)と [LAN 用 TLS](../hub/banto-hub-operations.md#6-tls--リバースプロキシ) を準備する。LAN 用には `prepare-lan-tls` が作る自己署名証明書を使う。証明書に含まれる DNS 名か IPv4 アドレスで接続する。管理者が Hub 上で `banto-hub-elev.exe lan-tls-fingerprint` と `banto-hub-elev.exe identity-fingerprint` を実行し、LAN 用証明書の指紋、発行元 ID（`iss`）、現在の署名用公開鍵の指紋を確認する。
+2. 同じ PC の 8723 でアプリごとに宛先を登録し、秘密を安全に受け渡す。参加先の準備は[警報サーバー](../alarm-server/alarm-server-design.md#i3-での変更2026-12-12)または [ChronoGazer](../../apps/chronogazer/README.md#hub-の共通認証に参加するwindows) の手順に従う。
+3. 参加する PC で次のうち該当する照会を行う。URL はポート番号までを指定する。末尾のスラッシュは付けない。照会では資格を送信せず、設定も保存しない。
+
+```powershell
+.\banto-alarm-server.exe identity-probe --issuer https://hub.example.lan:8727
+.\chronogazer-server.exe identity-probe --issuer https://hub.example.lan:8727
+```
+
+4. **Hub で確認した 3 項目と照会結果を別経路で照合する。** 1 つでも違えば中止する。照会結果をそのまま承認しない。参加アプリを停止し、次の例の宛先、管理者名、URL と山括弧の値を実際のものに替えて実行する。指紋は 16 進 64 桁で、バイト間のコロンは省略できる。ChronoGazer のデスクトップ用には `--desktop` を付ける。
+
+```powershell
+.\banto-alarm-server.exe join-identity --aud alarm:00112233aabbccdd --username owner --issuer https://hub.example.lan:8727 --iss "<発行元ID>" --tls-sha256 "<LAN証明書の指紋>" --key-sha256 "<公開鍵の指紋>"
+.\chronogazer-server.exe join-identity --aud cg:00112233aabbccdd --username owner --issuer https://hub.example.lan:8727 --iss "<発行元ID>" --tls-sha256 "<LAN証明書の指紋>" --key-sha256 "<公開鍵の指紋>"
+```
+
+5. 参加コマンドは接続先を再照合する。アプリの秘密、Hub 管理者のパスワードの順に標準入力で渡す。どちらもコマンド行には書かない。参加後にアプリを起動し、Hub の利用者でログインできることを確かめる。
+
+初回は証明書の取得だけで TLS 接続を打ち切る。改めて証明書を固定し、名前と有効期間を検証してから `GET /api/identity/bootstrap` で `iss`・`key`・`keyList` を取得し、一覧の署名を検証する。LAN の参加用 API にはアプリの登録や鍵の更新を含めない。LAN 用証明書を更新した場合は参加先ごとに指紋を照合して再参加する。署名鍵の計画更新は上流の引き継ぎ署名で追跡する。引き継ぎを検証できない場合は新しい鍵を自動で信用しない。
+
+警報サーバーでは保護された `identity.json` に接続先と公開情報を含め、ファイル全体の照合値を DB に置く。ChronoGazer では参加用 DB のみ 0114 で `cg_identity_binding.remote` を追加する。同じ PC の既存資格はこの列が NULL のままで、照合値も変わらない。別 PC では保管庫に置く秘密とこの列の全バイトから照合値を計算し、保管庫の項目名にも結び付ける。デスクトップとサービスで DB を共有する場合は、証明書更新後に両方で参加し直す。参加先を検証できなければ同じ PC の Hub に接続し直すことはない。
+
 ## 14. 確かめていないこと・気になる点
 
 - **発行元が取られたときの PLC への書込み**（§6.1）: **決定（2026-12-11 オーナー）: 別の条件は足さない**。「キーを持つ＝書ける」で問題ない（Hub の権限の簡素化の設計 PR #1530 の U-A と同じ）。何に書けるかはタグの `writable`、Hub 全体の書込みの受付・上限・監査で守る。
 
-- 実際の LAN での証明書の配布・更新と、別の PC からの参加時の指紋の確認（I7）。
+- 実機 2 台での証明書の配布・更新と、別の PC からの参加時の指紋の照合（I7）。
 - temp-scada の「管理者・閲覧者・Guest」が banto のロールとどう対応しているか（Issue #1527 の本文で読んだだけ。scada-host の `Role` の使い方は冒頭しか読んでいない）。
 - 発行元の保護した置き場を、一般の利用者のデスクトップ版が**読める**ようにしてよいか（公開鍵の一覧だけ。TLS の証明書は Users の読み取りを許している `banto-hub-tls-trust/src/lib.rs:26-27` ので同じ扱いにできる見込みだが、MSIX の仮想化の下での読み取りは未確認）。
 - 中継の間、パスワードがアプリのメモリを通る（今も各アプリで通っている）。ログ・監査に出さない規則は今の `audited_credential_verifier` と同じにする必要がある。
