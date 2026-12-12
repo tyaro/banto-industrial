@@ -656,18 +656,26 @@ mod tests {
         );
     }
 
+    // Windows の名前付き mutex はルートを分けても同じ profile なら競合する。
+    // 稼働中のサービスや他の試験と競合しないよう、試験ごとに専用の名前を応答にも使う。
+    fn spawn_for_locked_profile(case: &str) -> (String, u16) {
+        let profile = format!("http-health-{case}-{}", std::process::id());
+        let body = VALID_OPENAPI_BODY.replace("default", &profile);
+        (profile, spawn_canned_http_server(ok_response(&body)))
+    }
+
     #[test]
     fn probe_returns_healthy_when_openapi_and_lock_both_present() {
-        let port = spawn_canned_http_server(ok_response(VALID_OPENAPI_BODY));
+        let (profile, port) = spawn_for_locked_profile("healthy");
         let root = TempDir::new("http-hub-health-healthy");
-        let paths = resolve_profile_paths(root.path(), "default").expect("valid profile id");
+        let paths = resolve_profile_paths(root.path(), &profile).expect("valid profile id");
         let _guard =
             try_acquire_profile_lock(&paths, HubHostKind::Service).expect("acquire lock ok");
 
         let probe =
             HttpHubHealthProbe::with_timeout(root.path().to_path_buf(), Duration::from_millis(500));
         assert_eq!(
-            probe.probe("default", port),
+            probe.probe(&profile, port),
             Ok(HealthOutcome::Healthy {
                 version: "v1".to_string()
             })
@@ -695,14 +703,14 @@ mod tests {
             .expect("mklink");
         assert!(status.success(), "mklink /J に失敗した");
 
-        let port = spawn_canned_http_server(ok_response(VALID_OPENAPI_BODY));
-        let paths = resolve_profile_paths(&linked_root, "default").expect("valid profile id");
+        let (profile, port) = spawn_for_locked_profile("junction");
+        let paths = resolve_profile_paths(&linked_root, &profile).expect("valid profile id");
         let _guard =
             try_acquire_profile_lock(&paths, HubHostKind::Service).expect("acquire lock ok");
 
         let probe = HttpHubHealthProbe::with_timeout(linked_root, Duration::from_millis(500));
         assert_eq!(
-            probe.probe("default", port),
+            probe.probe(&profile, port),
             Ok(HealthOutcome::Healthy {
                 version: "v1".to_string()
             })
@@ -715,9 +723,9 @@ mod tests {
     /// `127.0.0.1`と取り違えていないことを検証する）。
     #[test]
     fn probe_with_host_connects_to_specified_host() {
-        let port = spawn_canned_http_server(ok_response(VALID_OPENAPI_BODY));
+        let (profile, port) = spawn_for_locked_profile("host");
         let root = TempDir::new("http-hub-health-with-host");
-        let paths = resolve_profile_paths(root.path(), "default").expect("valid profile id");
+        let paths = resolve_profile_paths(root.path(), &profile).expect("valid profile id");
         let _guard =
             try_acquire_profile_lock(&paths, HubHostKind::Service).expect("acquire lock ok");
 
@@ -727,7 +735,7 @@ mod tests {
             Duration::from_millis(500),
         );
         assert_eq!(
-            probe.probe("default", port),
+            probe.probe(&profile, port),
             Ok(HealthOutcome::Healthy {
                 version: "v1".to_string()
             })
