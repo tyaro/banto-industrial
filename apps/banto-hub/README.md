@@ -57,7 +57,7 @@ banto v8 から、初回セットアップの画面・`POST /api/auth/setup`・
 bind（既定の `127.0.0.1`）でしか起動しない（LAN の bind では起動を断る）。
 最初の管理者は、**Hub・サービスを止めてから** `banto-hub create-admin` で作る。
 管理者の作成とロックダウン（ログイン必須）を 1 つのトランザクションで行い、
-以後は LAN の bind でも起動できる。
+共通認証の発行元を使わず、参加アプリの登録もなければ、以後は LAN の bind でも起動できる。
 
 ```powershell
 Stop-Service BantoHub            # サービスで動かしているとき（管理者の PowerShell）
@@ -74,6 +74,24 @@ DB の場所は起動と同じ env（`BANTO_HUB_ROOT`・`BANTO_HUB_PROFILE`・`B
 詳細は
 [../../docs/hub/banto-hub-operations.md](../../docs/hub/banto-hub-operations.md)
 の「起動・環境変数」節を参照。
+
+## 共通認証の発行元を準備する（Windows サービス）
+
+同じ PC のアプリに Hub の利用者でログインするための発行元を準備できる。Hub 自身は従来どおり自前のアカウントでログインする。参加側のアプリを切り替える作業は別途必要。
+
+1. 既定の `default` プロファイルと標準の設定 DB を使い、平文の待ち受けを `127.0.0.1` に限定する。上記の管理者作成とロックダウンを済ませる。
+2. サービスを止め、管理者の PowerShell で以下を実行する。すでに有効な鍵は再利用する。
+
+```powershell
+.\banto-hub-elev.exe prepare-hub-tls
+.\banto-hub-elev.exe prepare-identity
+.\banto-hub-elev.exe identity-fingerprint
+```
+
+3. サービスを起動する。発行元の API はサービスの既定の `https://127.0.0.1:8723/api/identity/` 配下だけで提供する。平文の 8722、環境変数で指定した TLS、デスクトップ版の TLS では提供しない。発行元の公開鍵の指紋と TLS 証明書の指紋は別々に扱う。
+
+参加アプリの登録にはロックダウン済みの Hub の管理者アカウントが必要。登録がある場合、資格を失効させてもローカル管理モードには戻せない。管理者の復旧には `reset-password` を使う。
+鍵を作り直す `prepare-identity --replace` は通常の準備では使わない。既存の証明を再照合できなくなる。鍵の置き場と切替条件は[共通認証の設計書 §4.2](../../docs/common-auth/common-auth-design.md#42-鍵の配り方と固定)を参照。
 
 ## OPC UA 外部クライアント smoke
 

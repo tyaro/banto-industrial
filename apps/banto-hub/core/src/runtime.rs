@@ -226,6 +226,8 @@ use crate::write_audit::{RejectionWriter, WriteAuditService};
 use crate::write_control::{load_startup_decision, WriteControl};
 use crate::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 
+mod identity;
+
 /// 旧 `BANTO_DB`未設定時の相対既定 DB パス（後方互換・ドキュメント用）。
 /// T17-1（docs/hub/banto-hub-t17-design.md §3「T17-1」・P1）以降、3ホストの
 /// 既定パスの正は[`crate::profile_paths::resolve_profile_paths`] /
@@ -546,6 +548,15 @@ impl HubRuntime {
             None => (db_path, None),
         };
 
+        let issuer_eligible = identity::issuer_eligible(
+            host_kind,
+            &profile_id,
+            db_pins.is_some(),
+            given_dirs.as_ref(),
+            tls_config.as_ref(),
+        )
+        .map_err(HubStartError::InitDb)?;
+
         // R2b-1d（docs/hub/banto-hub-connection-settings-design.md §6.1）: 2-a〜2-c。レジストリは
         // `drivers` を `HubSessions` へ渡す前に写しておく（予行の preflight・入口の
         // `with_registry`・予約接続が使う）。
@@ -584,6 +595,7 @@ impl HubRuntime {
         // から返るので、上の `?` で握りを落としてよい。
         let started = Self::start_on_db(StartOnDb {
             pool: pool.clone(),
+            issuer_eligible,
             #[cfg(windows)]
             tls_keep_alive: profile_lock.clone(),
             #[cfg(windows)]
@@ -634,6 +646,7 @@ impl HubRuntime {
     async fn start_on_db(on_db: StartOnDb<'_>) -> Result<RunningHub, HubStartError> {
         let StartOnDb {
             pool,
+            issuer_eligible,
             #[cfg(windows)]
             tls_keep_alive,
             #[cfg(windows)]
@@ -692,6 +705,12 @@ impl HubRuntime {
         let events = event_channel();
         let users = UsersService::new(Db::Sqlite(pool.clone()))
             .with_reserved_usernames(crate::local_admin::reserved_usernames());
+        let registered = identity::has_apps(&pool)
+            .await
+            .map_err(HubStartError::InitDb)?;
+        let (users, issuer) =
+            identity::open(Db::Sqlite(pool.clone()), users, registered, issuer_eligible)
+                .map_err(HubStartError::InitDb)?;
         let settings = SettingsService::new(Db::Sqlite(pool.clone()));
         // banto v8（ADR-0034 §2・§4・§9）: 組み込みの `admin` の行がちょうど 1 つ、予約名と
         // 同じ名前のアカウントが無いことを確かめ、組み込みの行の id を読む（名前では引かない）。
@@ -814,6 +833,13 @@ impl HubRuntime {
         let local_admin = LocalAdminService::load(settings.clone(), users.clone(), auth.clone())
             .await
             .map_err(HubStartError::LocalAdmin)?;
+        identity::check_startup(
+            registered,
+            issuer.is_some(),
+            local_admin.is_locked_down(),
+            &bind,
+        )
+        .map_err(HubStartError::LocalAdmin)?;
 
         // 制約1（設計 §5.6）: 非 loopback バインド（`bind`が`0.0.0.0`等）
         // かつ未ロックダウンの構成は起動そのものを拒否する -
@@ -1106,6 +1132,14 @@ impl HubRuntime {
             auth.clone(),
             events.clone(),
         );
+        let issuer_routes = issuer.map(|role| {
+            with_hub_security_headers(identity::routes(
+                role,
+                audit.clone(),
+                auth.clone(),
+                local_admin.state(),
+            ))
+        });
         let app = with_hub_security_headers(
             api_router_with_controller(
                 users,
@@ -1177,6 +1211,7 @@ impl HubRuntime {
                 }
             }
             Some(plan) => {
+                let tls_app = identity::tls_router(&plan, &app, issuer_routes);
                 let mut identity = match plan {
                     TlsPlan::Default(identity) => identity,
                     #[cfg(windows)]
@@ -1189,7 +1224,7 @@ impl HubRuntime {
                 let serving = banto_hub_tls_trust::CertThumbprint::of_pem(identity.cert_pem()).ok();
                 let (cert, key) = identity.take_pem();
                 let config = TlsConfig::in_memory(identity.port(), cert, key);
-                match tls_listener::start_sharing(&config, app.clone(), &listener_writes).await {
+                match tls_listener::start_sharing(&config, tls_app, &listener_writes).await {
                     Ok(listener) => {
                         let listening_line = identity.listening_line(listener.local_addr());
                         #[cfg(windows)]
@@ -1381,6 +1416,7 @@ enum TlsPlan {
 /// [`HubRuntime::start_on_db`] に渡す、設定 DB を開くまでに決めたもの。
 struct StartOnDb<'a> {
     pool: SqlitePool,
+    issuer_eligible: bool,
     #[cfg(windows)]
     tls_keep_alive: Arc<Option<ProfileLockGuard>>,
     #[cfg(windows)]
