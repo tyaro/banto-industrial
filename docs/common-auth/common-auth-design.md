@@ -1,6 +1,6 @@
 # 利用者管理を 1 か所にまとめる設計（共通の認証）
 
-状態: **I3 まで実装（2026-12-12）**。§12 の D1〜D13 は 2026-12-11 オーナー決定。banto v13.0.0 で同じ PC の Hub が発行元、警報サーバーが参加アプリになる。次は I4（ChronoGazer）。
+状態: **I4 まで実装（2026-12-12）**。§12 の D1〜D13 は 2026-12-11 オーナー決定。banto v13.0.0 で同じ PC の Hub が発行元、警報サーバーと ChronoGazer が参加アプリになる。次は I5（Hub の書込み監査など）。
 対象: banto-hub・ChronoGazer・banto-alarm-server・temp-scada（scada-host／scada-server）と、土台の banto。
 関連: 警報サーバーの設計書 A8・U1（`docs/alarm-server/alarm-server-design.md:29`・`:567`）、#1527（`:208` 以降）、banto#697（利用者ごとの権限）。
 
@@ -344,6 +344,8 @@ banto 側で要る変更（提案）:
 
 **I3（警報サーバーの参加）**。参加専用の新規 DB を使い、ローカルの利用者管理を外した。参加のたびに権限の一覧を Hub に届け、`JoinerRole::admin_login_probe` の `require_login` で管理者を確認する。セッションの ACK と定義の適用には証明の `sub` を記録する。手順は[警報サーバーの設計書 §6](../alarm-server/alarm-server-design.md#i3-での変更2026-12-12)。管理者権限での Windows サービスの実機受入は未実施。
 
+**I4（ChronoGazer の参加）**。自前の認証は既存 DB で続けられる。共通認証には別の新規フォルダを使う。§11 の切り替えは DB の選択で行い、既存の利用者や監査の行は変換しない。参加用 DB に発行元・宛先・資格の照合値を記録し、離脱後も所有者の対応を残す。フリートレンドは `cg_subjects` で `sub` に一意な番号を対応させ、個人設定は `UiSettingsOwner::Subject` を使う。デスクトップ版とサービス版は同じ DB に対して、それぞれの保存先にアプリの秘密を準備する。共通認証では平文 LAN の待ち受けを拒否する。[参加・離脱手順](../../apps/chronogazer/README.md#hub-の共通認証に参加するwindows)を参照。Windows の実サービスとデスクトップ版の往復は未検証。
+
 上流の #1195 は v12.0.0、#1212 は v13.0.0 で提供された。I3・I4 では参加用の migration を使った新規 DB を用意する。ログイン必須の設定を保存するたびに `JoinerRole::admin_login_probe` から `require_login` を呼ぶ。I4 の Tauri では `AuthState::authenticate_external_with_link` の 1 回の結果から権限と接続状態を返す。
 
 | 段         | 中身                                                                                                   | 備考                                                                                  |
@@ -352,7 +354,7 @@ banto 側で要る変更（提案）:
 | I1         | 共有 crate: 発行元の公開鍵の一覧を保護した置き場から確かめて読む（`banto-hub-tls-trust` の部品を使う） | 置き場の規則は 1 か所                                                                 |
 | I2         | Hub: 発行元の役（`prepare-identity`・`identity-fingerprint`・鍵の置き場・口を 8723 に）                | Hub 自身は自前のまま。D9 の規則                                                       |
 | I3         | 警報サーバーが Hub に参加（2026-12-12 実装）                                                           | `alarm.*` の一覧を発行元へ。セッションの ACK の押した人は `sub`。設計書 A8・U1 を更新 |
-| I4         | ChronoGazer: 自前／参加の切り替え（`join-identity`）、デスクトップ版・サービス版の両方                 | 実機: 行き来して同じ利用者で入れる                                                    |
+| I4         | ChronoGazer のデスクトップ版とサービス版で自前／参加を選択（2026-12-12 実装）                          | 実機での起動方式の切り替えは未検証                                                    |
 | I5         | Hub の書込み監査などに `actor_uid`                                                                     | —                                                                                     |
 | I6         | Hub の LAN の TLS（D7・D8 の前提。別の Issue）                                                         | 警報サーバーの P7b と同じ形                                                           |
 | I7         | 別の PC の参加（指紋の見比べ）                                                                         | I6 の後                                                                               |
