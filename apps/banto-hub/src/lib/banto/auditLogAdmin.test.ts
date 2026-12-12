@@ -35,6 +35,7 @@ vi.mock('@banto/admin-core', async (importOriginal) => ({
 import {
 	AUDIT_BOUNDARY_MISMATCH_MESSAGE,
 	AUDIT_MALFORMED_MESSAGE,
+	actorUidFilters,
 	auditListTimeoutMessage,
 	createAuditLogFetcher,
 	createAuditLogResource,
@@ -51,6 +52,7 @@ function entry(id: number): AuditLogEntry {
 		id,
 		ts: `2026-10-06T00:00:${String(id % 60).padStart(2, '0')}Z`,
 		actorUsername: 'admin',
+		actorUid: null,
 		actorRole: 'admin',
 		action: 'login',
 		resource: 'auth',
@@ -72,6 +74,23 @@ function request(over: Partial<SnapshotListRequest> = {}): SnapshotListRequest {
 }
 
 describe('createAuditLogFetcher', () => {
+	it('利用者 UID は完全一致で既存の絞り込みに追加し、空欄なら条件を外す', async () => {
+		const list = vi.fn<AuditLogLister>(async () => ({ rows: [], totalCount: 0, asOfId: 42 }));
+		const fetcher = createAuditLogFetcher(list);
+		const req = request();
+		for (const uid of ['AbC123', '']) {
+			await fetcher(
+				{ ...req, filters: [...req.filters, ...actorUidFilters(uid)] },
+				new AbortController().signal
+			);
+		}
+		expect(list.mock.calls[0]?.[0].filters).toEqual([
+			...req.filters,
+			{ field: 'actorUid', op: 'eq', value: 'AbC123' }
+		]);
+		expect(list.mock.calls[1]?.[0].filters).toEqual(req.filters);
+	});
+
 	it('並べ替え・絞り込み・ページングと境界（asOfId）をそのまま渡す', async () => {
 		const answer: AuditLogList = { rows: [entry(1)], totalCount: 1, asOfId: 42, deletionEpoch: 0 };
 		const list = vi.fn<AuditLogLister>(async () => answer);

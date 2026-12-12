@@ -34,10 +34,12 @@
 	} from '@banto/grid-svelte';
 	import {
 		AUDIT_SNAPSHOT_EXPIRED_MESSAGE,
+		actorUidFilters,
 		createAuditLogResource,
 		type AuditLogEntry
 	} from '#lib/banto/auditLogAdmin.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
+	import ActorUidFilter from '#lib/components/ActorUidFilter.svelte';
 
 	const actionLabels: Record<string, string> = {
 		create: '作成',
@@ -151,6 +153,7 @@
 	 * 中断はリソース側が行う。
 	 */
 	const auditLog = createAuditLogResource({ sort: gridState.sort, filters: [] });
+	let actorUid = $state('');
 
 	// 画面に出す読み込み失敗: 失敗したままのブロックのうち、いちばん前のもの
 	// （`failures` はブロック順。banto の admin-template と同じ）。失効
@@ -169,7 +172,16 @@
 	// 並べ替え・絞り込みの変更 = 新しい問い合わせ（前の行・件数・失敗は
 	// 持ち越さない）。表示範囲が `{0, 0}`（0 件の後）でも先頭ブロックを取る。
 	function handleParamsChange(params: { sort: SortState[]; filters: FilterState[] }): void {
-		auditLog.setParams(params);
+		selected = null;
+		auditLog.setParams({
+			sort: params.sort,
+			filters: [...params.filters, ...actorUidFilters(actorUid)]
+		});
+	}
+
+	function applyActorUid(uid: string): void {
+		actorUid = uid;
+		handleParamsChange(gridState);
 	}
 
 	function handleVisibleRangeChange(range: { start: number; end: number }): void {
@@ -243,6 +255,7 @@
 		ポーリングは足さない。
 	-->
 	<div class="actions">
+		<ActorUidFilter uid={actorUid} apply={applyActorUid} />
 		<button type="button" onclick={reload}>再読み込み</button>
 	</div>
 
@@ -269,6 +282,8 @@
 				<dd>{formatSqliteUtc(selected.ts)}</dd>
 				<dt>ユーザー</dt>
 				<dd>{selected.actorUsername ?? '-'}</dd>
+				<dt>利用者 UID</dt>
+				<dd class="uid" data-testid="audit-actor-uid">{selected.actorUid ?? '—'}</dd>
 				<dt>ロール</dt>
 				<dd>{selected.actorRole ?? '-'}</dd>
 				<dt>アクション</dt>
@@ -326,6 +341,10 @@
 
 	.actions {
 		flex: 0 0 auto;
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.5rem;
 	}
 
 	.actions button {
@@ -388,6 +407,10 @@
 
 	dd {
 		margin: 0;
+	}
+
+	.uid {
+		overflow-wrap: anywhere;
 	}
 
 	dd.alert {

@@ -9,6 +9,7 @@
  * 分類を描くだけにする。どの結果でも自動では送り直さない（特に `uncertain`）。
  */
 import { getAuthProvider } from '@banto/admin-core';
+import { actorUidFilters } from './auditLogAdmin';
 import { CSRF_HEADER } from './setup';
 
 /** `apps/banto-hub/core/src/write_target.rs` の `AdminWriteConnection`（wire は camelCase）。 */
@@ -406,14 +407,16 @@ export function parseTagIdParam(raw: string | null): number | null {
 	return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-/** 監査一覧の絞り込み（結果・タグ ID）。 */
+/** 監査一覧の絞り込み（結果・タグ ID・利用者 UID）。 */
 export function writeAuditFilters(
 	result: string,
-	tagId: number | null
+	tagId: number | null,
+	actorUid = ''
 ): { field: string; op: 'eq'; value: string | number }[] {
 	const filters: { field: string; op: 'eq'; value: string | number }[] = [];
 	if (result) filters.push({ field: 'result', op: 'eq', value: result });
 	if (tagId !== null) filters.push({ field: 'tagId', op: 'eq', value: tagId });
+	filters.push(...actorUidFilters(actorUid));
 	return filters;
 }
 

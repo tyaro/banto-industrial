@@ -36,6 +36,7 @@
 		parseTagIdParam,
 		writeAuditFilters
 	} from '#lib/banto/tagWrite.js';
+	import ActorUidFilter from '#lib/components/ActorUidFilter.svelte';
 
 	function errorMessage(err: unknown): string {
 		return isProviderError(err) ? err.message : String(err);
@@ -100,6 +101,7 @@
 	 * 送ったあとで結果が分からなくなった書込み）を `failed` と分けて見るため。
 	 */
 	let resultFilter = $state('');
+	let actorUid = $state('');
 	/**
 	 * タグ ID での絞り込み（#1280 PR2: 書き込みの結果の「履歴を見る」が
 	 * `?tagId=<id>` で開く）。URL から読み、「絞り込みを解除」で外せる。
@@ -119,7 +121,7 @@
 			const result = await listWriteAudit({
 				pagination: { offset: loadedOffset, limit: BLOCK_SIZE },
 				sort: [{ field: 'ts', direction: 'desc' }],
-				filters: writeAuditFilters(resultFilter, tagIdFilter)
+				filters: writeAuditFilters(resultFilter, tagIdFilter, actorUid)
 			});
 			if (gen !== generation) return;
 			rows = [...rows, ...result.rows];
@@ -160,7 +162,7 @@
 		}
 	}
 
-	// 最初のページは mount で 1 回だけ。以後の絞り込み変更は changeResultFilter が起点。
+	// 最初のページは mount で 1 回だけ。以後は絞り込みを変えるたびに先頭から読む。
 	onMount(() => {
 		void loadMore();
 		void loadHeartbeats();
@@ -171,18 +173,22 @@
 	});
 
 	function clearTagIdFilter(): void {
-		generation += 1;
 		tagIdFilter = null;
-		rows = [];
-		totalCount = 0;
-		loadedOffset = 0;
-		selected = null;
-		void loadMore();
+		reloadFiltered();
 	}
 
 	function changeResultFilter(event: Event): void {
-		generation += 1;
 		resultFilter = (event.currentTarget as HTMLSelectElement).value;
+		reloadFiltered();
+	}
+
+	function applyActorUid(uid: string): void {
+		actorUid = uid;
+		reloadFiltered();
+	}
+
+	function reloadFiltered(): void {
+		generation += 1;
 		rows = [];
 		totalCount = 0;
 		loadedOffset = 0;
@@ -312,6 +318,8 @@
 		</select>
 	</label>
 
+	<ActorUidFilter uid={actorUid} apply={applyActorUid} />
+
 	{#if tagIdFilter !== null}
 		<p class="note" data-testid="write-audit-tag-filter">
 			タグ ID {tagIdFilter} の記録だけを表示しています。
@@ -389,6 +397,8 @@
 							{selected.apiKeyPrefixSnapshot}
 						</small>{/if}{#if selected.apiKeyId !== null}（キー ID: {selected.apiKeyId}）{/if}
 				</dd>
+				<dt>利用者 UID</dt>
+				<dd class="wrap" data-testid="audit-actor-uid">{selected.actorUid ?? '—'}</dd>
 				<dt>操作者（申告）</dt>
 				<dd class="wrap">
 					{selected.operatorClaim ?? '—'}
