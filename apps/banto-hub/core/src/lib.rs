@@ -254,6 +254,7 @@ pub mod hub_log;
 pub mod hub_tls_prepare;
 pub mod identity_store;
 pub mod ingest;
+pub mod lan_tls;
 pub mod local_admin;
 pub mod mcp;
 pub mod mqtt;

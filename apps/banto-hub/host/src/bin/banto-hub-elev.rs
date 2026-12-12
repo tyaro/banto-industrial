@@ -16,11 +16,12 @@
 //! ```
 //!
 //! `<action>`は[`banto_hub_core::service_elevated::ElevatedAction`]が定義
-//! する固定の13種類のみ（`setup-operators`/`grant-service-acl`/
+//! する固定の15種類のみ（`setup-operators`/`grant-service-acl`/
 //! `grant-profile-acl`/`service-install`/`service-uninstall`/
 //! `autostart-enable`/`autostart-disable`/`reset-password`/
 //! `revert-to-local-admin`/`prepare-sink-config`（#630 PR-2、引数なし）/
 //! `prepare-hub-tls`（#644 PR1a、無しか`--renew`だけ）/
+//! prepare-lan-tls（DNS/IP と任意の --replace）/lan-tls-fingerprint（引数なし）/
 //! `prepare-identity`（無しか`--replace`だけ）/`identity-fingerprint`（引数なし））- フリーフォームなコマンド文字列は
 //! 一切受け付けない（昇格プロセスへ任意コマンドを渡させないための
 //! セキュリティ境界）。`setup-operators`は追加ユーザー名を1個まで、
@@ -71,7 +72,7 @@ fn main() {
 
     let Some(action) = ElevatedAction::parse(action_arg) else {
         eprintln!(
-            "banto-hub-elev: 不明な action '{action_arg}' です（固定の13種類のみ受け付けます）"
+            "banto-hub-elev: 不明な action '{action_arg}' です（固定の15種類のみ受け付けます）"
         );
         print_usage();
         std::process::exit(1);
@@ -118,6 +119,8 @@ fn print_usage() {
     eprintln!(
         "banto-hub-elev:   例: banto-hub-elev.exe prepare-hub-tls [--renew]（Hub の loopback TLS の鍵と証明書を %ProgramData%\\BantoHub\\tls\\ に作る。既にあれば確かめて保つ。--renew で作り直す - 作り直したら、証明書を pin しているクライアントを書き換える）"
     );
+    eprintln!("banto-hub-elev:   例: banto-hub-elev.exe prepare-lan-tls [--dns <名前>]... [--ip <IPv4>]... [--replace]（LAN の名前か IPv4 が必要）");
+    eprintln!("banto-hub-elev:   例: banto-hub-elev.exe lan-tls-fingerprint（LAN 専用の証明書の指紋を表示）");
     eprintln!("banto-hub-elev:   例: banto-hub-elev.exe prepare-identity [--replace]（共通認証の発行元の鍵を準備。--replace は鍵を作り直し、既存の参加アプリの資格を失効させます）");
     eprintln!("banto-hub-elev:   例: banto-hub-elev.exe identity-fingerprint（共通認証の発行元の公開鍵の指紋を表示）");
 }
