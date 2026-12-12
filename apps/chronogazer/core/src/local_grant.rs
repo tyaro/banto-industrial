@@ -606,6 +606,7 @@ async fn record_grant_login(state: &LocalAccessState, role: &str) {
         .record(AuditEntry {
             actor_username: Some(LOCAL_GRANT_ACTOR_ID),
             actor_id: None,
+            actor_uid: None,
             actor_role: Some(role),
             actor_kind: Some(&banto_admin_services::audit::grant_actor_kind(
                 LOCAL_DESKTOP_GRANT_KIND,

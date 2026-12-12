@@ -13,8 +13,7 @@
 //!
 //! `migrations-sqlite/` は 2 種類:
 //!
-//! - `0002`〜`0008`・`0010`・`0012`・`0013`（settings/users/user_roles/audit_log/user_auth_epoch/
-//!   audit_log_pending_id/audit_record_scope/users_version/user_permissions の 9 本）は、当面
+//! - `0002`〜`0005`・`0007`・`0008`・`0010`・`0012`〜`0015`・`0017` の 12 本は、当面
 //!   `banto apps/admin-template/core/migrations-sqlite/<同じファイル名>`
 //!   を **byte 等価**でコピーしたもの（`0002`〜`0007` は v2.1.1、`0008` は
 //!   v6.5.0 = 監査の保留の `audit_log.pending_id`、banto ADR-0019・#437、
@@ -26,7 +25,7 @@
 //!   絞れる列。無いとその指定で SQL エラーになるので写す）。
 //!   banto 側には手を入れない。番号の飛び - `0001_items`・`0006_attachments` が無い - は上流の番号をそのまま残しているため）。中身を書き換えないこと:
 //!   上流と食い違うと「banto に寄せる」土台にならず、`sqlx` の checksum も
-//!   変わる。上流を上げるときは同じ名前でコピーし直す。ChronoGazer と同じ 9 本。
+//!   変わる。上流を上げるときは同じ名前でコピーし直す。ChronoGazer と同じ 12 本。
 //!   `0008` は `0101`〜`0106` を適用済みの既存 DB には「若い番号が後から来る」
 //!   形になるが、`sqlx` 0.9 の `Migrator::run` は適用済みに無い版を流すだけで
 //!   順序の逆転を拒まない（テスト
@@ -487,7 +486,7 @@ mod tests {
     }
 
     /// スキーマ整理（2026-10-02）: 記録テーブルは migrator ごとに分かれ、共有の `_sqlx_migrations`
-    /// は作られない。この app の分は上流 admin-template の 9 本 + Hub 固有。
+    /// は作られない。この app の分は上流 admin-template の 12 本 + Hub 固有。
     #[tokio::test]
     async fn migrations_are_recorded_in_per_migrator_tables() {
         let pool = init_db_memory().await.unwrap();
@@ -514,8 +513,8 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112, 113, 114, 115
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
+                109, 110, 111, 112, 113, 114, 115
             ]
         );
     }
@@ -594,7 +593,7 @@ mod tests {
     /// 「番号が若い後から来た migration」になる。`sqlx` 0.9 の `Migrator::run`
     /// は適用済みの集合に無い版を順に流すだけで、順序の逆転を拒まない
     /// （`ignore_missing` が効くのは「DB にあってソースに無い」側だけ）。
-    /// 0008 を除いた集合で作った DB を、今の集合で起動し直して確かめる。
+    /// 0008 と v12 の 0017 を除いた集合で作った DB を、今の集合で起動し直して確かめる。
     #[tokio::test]
     async fn an_existing_db_without_0008_gets_it_on_the_next_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -604,7 +603,8 @@ mod tests {
         for entry in std::fs::read_dir(&source).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0008_") {
+            let filename = name.to_string_lossy();
+            if filename.starts_with("0008_") || filename.starts_with("0017_") {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -635,7 +635,7 @@ mod tests {
 
         let pool = init_db(&db_path)
             .await
-            .expect("an existing DB must take 0008 after 0101-0106");
+            .expect("an existing DB must take 0008 and 0017 after 0101-0106");
         let versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT version FROM {MIGRATIONS_TABLE} ORDER BY version"
         )))
@@ -645,16 +645,17 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112, 113, 114, 115
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
+                109, 110, 111, 112, 113, 114, 115
             ]
         );
-        let pending_id: Option<String> =
-            sqlx::query_scalar("SELECT pending_id FROM audit_log WHERE action = 'probe'")
+        let (pending_id, actor_uid): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT pending_id, actor_uid FROM audit_log WHERE action = 'probe'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
         assert_eq!(pending_id, None, "the earlier row is kept, with NULL");
+        assert_eq!(actor_uid, None, "old rows have no account uid");
         let index: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master \
              WHERE type = 'index' AND name = 'idx_audit_log_pending_id'",

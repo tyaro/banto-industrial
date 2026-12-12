@@ -1874,6 +1874,7 @@ async fn audit_config_action(
         Some(&AuditActor {
             username: label,
             id: None,
+            uid: None,
             role: "api_key".to_string(),
             kind: API_KEY_ACTOR_KIND.to_string(),
         }),
@@ -3534,6 +3535,7 @@ async fn audit_write_control_outcome(
             actor_username: Some(key_name),
             actor_role: Some("api_key"),
             actor_id: None,
+            actor_uid: None,
             actor_kind: Some(API_KEY_ACTOR_KIND),
             action,
             resource: "write_control",

@@ -287,6 +287,7 @@ async fn audit_log_list_as_of_id_pins_the_snapshot() {
     let entry = |action: &'static str| AuditEntry {
         actor_username: Some("admin"),
         actor_id: None,
+        actor_uid: None,
         actor_role: Some("admin"),
         actor_kind: Some("account"),
         action,

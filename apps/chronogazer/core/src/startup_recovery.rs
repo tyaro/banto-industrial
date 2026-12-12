@@ -324,6 +324,7 @@ impl RecoveryNote {
             actor_username: None,
             actor_role: None,
             actor_id: None,
+            actor_uid: None,
             actor_kind: None,
             action: "startup_recovery",
             resource: "startup",

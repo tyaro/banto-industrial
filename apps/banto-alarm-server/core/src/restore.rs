@@ -238,6 +238,7 @@ async fn after_swap(
         &AuditEntry {
             actor_username: Some(BUILTIN_ADMIN_USERNAME),
             actor_id: builtin_admin_id,
+            actor_uid: None,
             actor_role: Some(Role::Admin.as_str()),
             actor_kind: Some(ACTOR_KIND_CLI),
             action: "restore_applied",

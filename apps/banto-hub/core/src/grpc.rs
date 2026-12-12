@@ -663,6 +663,7 @@ impl GrpcService {
                 actor_username: None,
                 actor_role: None,
                 actor_id: None,
+                actor_uid: None,
                 actor_kind: None,
                 action: "denied",
                 resource: "api_keys",

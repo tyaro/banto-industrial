@@ -740,6 +740,7 @@ pub async fn revert_to_local_admin_with_audit(
         .try_record(crate::audit::AuditEntry {
             actor_username: Some(actor),
             actor_id: None,
+            actor_uid: None,
             actor_kind: Some(crate::audit::ACTOR_KIND_CLI),
             // アプリ側のロール概念に対応する値が無い（ログインを要求しない
             // 状態へ戻す操作そのものなので、ロールを引けるログイン

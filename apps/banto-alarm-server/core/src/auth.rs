@@ -3,7 +3,7 @@
 //! 警報サーバーは banto の認証（利用者の表・ログインのセッション・権限・監査）を自分で持つ。
 //! 組み方は Hub・ChronoGazer と同じ banto の部品（`banto-server` の `auth_routes`・
 //! `users_router`・`audit_log_router`、`banto-admin-services` の `UsersService`・
-//! `AuditLogService`）で、DB は警報サーバーの SQLite（`migrations-sqlite/` の `0002`〜`0015`
+//! `AuditLogService`）で、DB は警報サーバーの SQLite（`migrations-sqlite/` の `0002`〜`0015`・`0017`
 //! は上流の写し。[`crate::store`] の doc）。
 //!
 //! ## 権限（banto#697 の利用者ごとの権限）
@@ -270,6 +270,7 @@ impl Actor {
             Self::ApiKey { label, .. } => AuditActor {
                 username: label.clone(),
                 id: None,
+                uid: None,
                 role: API_KEY_ACTOR_ROLE.to_string(),
                 kind: API_KEY_ACTOR_KIND.to_string(),
             },
@@ -451,6 +452,7 @@ async fn verify_key(auth: &Auth, token: &str, method: &str, path: &str) -> Resul
                         actor_username: None,
                         actor_role: None,
                         actor_id: None,
+                        actor_uid: None,
                         actor_kind: None,
                         action: "denied",
                         resource: API_KEYS_RESOURCE,

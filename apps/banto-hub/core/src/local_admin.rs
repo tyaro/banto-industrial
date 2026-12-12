@@ -715,6 +715,7 @@ mod tests {
             crate::audit::AuditActor {
                 username: "admin".to_string(),
                 id: Some(BUILTIN_ADMIN_ID),
+                uid: None,
                 role: "admin".to_string(),
                 kind: "grant:localAdmin".to_string(),
             }

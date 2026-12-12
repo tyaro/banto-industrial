@@ -49,7 +49,7 @@
 //!
 //! - **banto の認証**（[`auth`]）: 利用者・ログインのセッション・権限（`alarm.read`・
 //!   `alarm.ack`・`alarm.define`、banto#697）・監査を、Hub・ChronoGazer と同じ banto の部品で
-//!   持つ（設計 U1 の決定 a）。DB は同じ SQLite（`migrations-sqlite/` の `0002`〜`0015` は
+//!   持つ（設計 U1 の決定 a）。DB は同じ SQLite（`migrations-sqlite/` の `0002`〜`0015`・`0017` は
 //!   上流の写し、警報サーバーの表は `0101` から）。
 //! - **API キー**（[`api_keys`]）: 接頭辞 `al`、スコープは `alarm.read` だけ（ACK はキーでは
 //!   受けない、A8）。

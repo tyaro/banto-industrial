@@ -3360,6 +3360,7 @@ mod tests {
                 .try_record(crate::audit::AuditEntry {
                     actor_username: Some("admin"),
                     actor_id: None,
+                    actor_uid: None,
                     actor_role: Some("admin"),
                     actor_kind: None,
                     action,
@@ -3401,6 +3402,7 @@ mod tests {
             .try_record(crate::audit::AuditEntry {
                 actor_username: Some("admin"),
                 actor_id: None,
+                actor_uid: None,
                 actor_role: Some("admin"),
                 actor_kind: None,
                 action: "after",
@@ -3479,6 +3481,7 @@ mod tests {
                 .try_record(crate::audit::AuditEntry {
                     actor_username: Some("admin"),
                     actor_id: None,
+                    actor_uid: None,
                     actor_role: Some("admin"),
                     actor_kind: None,
                     action,
