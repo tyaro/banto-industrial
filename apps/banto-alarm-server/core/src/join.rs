@@ -1,4 +1,4 @@
-//! 同じ PC の Hub への参加（共通認証 I3）。サービス停止中だけ、発行元の管理者の
+//! 同じ PC または指紋を照合した別の PC の Hub への参加（共通認証 I3・I7）。サービス停止中だけ、発行元の管理者の
 //! 新規ログインを確認した後に参加の資格を保存する。アプリの秘密は DB・控え・ログに
 //! 入れない。DB には資格ファイルの SHA-256 だけを置き、復元・途中停止で組が違えば
 //! 利用者のログインを閉じる。API キーの照合は発行元やこのファイルに依存しない。
@@ -7,6 +7,8 @@ use std::path::Path;
 
 use banto_admin_services::audit::{record_on_sqlite, AuditEntry, ACTOR_KIND_CLI};
 use banto_core::BantoError;
+pub use banto_identity_trust::remote;
+use remote::RemoteTrust;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -16,7 +18,7 @@ use crate::identity::{validate_credentials, HubIdentity};
 
 pub(crate) const FILE: &str = "identity.json";
 const BINDING: &str = "alarm.identity.sha256";
-const MAX_BYTES: usize = 4096;
+const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +26,8 @@ struct Credential {
     iss: String,
     aud: String,
     secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<RemoteTrust>,
 }
 
 impl Drop for Credential {
@@ -66,8 +70,13 @@ async fn checked_credential(pool: &SqlitePool, bytes: &[u8]) -> Result<Credentia
 
 async fn read_identity(dir: &Path, pool: &SqlitePool) -> Result<HubIdentity, BantoError> {
     let bytes = protected::read(dir)?.ok_or_else(failed)?;
-    let file = checked_credential(pool, &bytes).await?;
-    let identity = HubIdentity::new(file.aud.clone(), file.secret.clone())?;
+    identity_from_bytes(pool, &bytes).await
+}
+
+async fn identity_from_bytes(pool: &SqlitePool, bytes: &[u8]) -> Result<HubIdentity, BantoError> {
+    let file = checked_credential(pool, bytes).await?;
+    let identity =
+        HubIdentity::from_trust(file.aud.clone(), file.secret.clone(), file.remote.as_ref())?;
     if identity.issuer_id() != file.iss {
         return Err(failed());
     }
@@ -92,6 +101,7 @@ pub async fn join_identity(
     secret: String,
     username: &str,
     password: String,
+    remote: Option<RemoteTrust>,
 ) -> Result<(), BantoError> {
     let password = Zeroizing::new(password);
     let secret = Zeroizing::new(secret);
@@ -101,11 +111,13 @@ pub async fn join_identity(
         .map_err(|_| BantoError::Other("警報サーバーを停止してから参加してください".into()))?;
     // 既存の資格を上書きする場合も保護と名前を確かめる。内容が壊れていても再登録はできる。
     let _ = protected::read(dir)?;
-    let identity = HubIdentity::new(aud.clone(), secret.to_string()).map_err(|_| failed())?;
+    let identity = HubIdentity::from_trust(aud.clone(), secret.to_string(), remote.as_ref())
+        .map_err(|_| failed())?;
     let credential = Credential {
         iss: identity.issuer_id().to_owned(),
         aud,
         secret: secret.to_string(),
+        remote,
     };
     let bytes = Zeroizing::new(serde_json::to_vec(&credential).map_err(|_| failed())?);
     if bytes.len() > MAX_BYTES {
@@ -151,6 +163,12 @@ async fn publish(
     .execute(&mut *tx)
     .await
     .map_err(|_| failed())?;
+    let mut detail = serde_json::json!({"iss": credential.iss, "via": "join-identity"});
+    if let Some(trust) = &credential.remote {
+        detail["issuer"] = trust.origin().into();
+        detail["tlsSha256"] = trust.tls_sha256().into();
+        detail["keySha256"] = trust.key_sha256().into();
+    }
     record_on_sqlite(
         &mut tx,
         &AuditEntry {
@@ -162,7 +180,7 @@ async fn publish(
             action: "update",
             resource: "identity",
             entity_id: Some(&credential.aud),
-            detail: Some(serde_json::json!({"iss": credential.iss, "via": "join-identity"})),
+            detail: Some(detail),
             origin: "cli",
             result: "ok",
         },
@@ -223,6 +241,60 @@ mod protected {
     }
 }
 
+/// 実際の TLS とログインを通した後、発行元を止めたまま再読込・改変を確かめる。
+#[cfg(test)]
+pub(crate) async fn assert_remote_storage(
+    pool: &SqlitePool,
+    trust: RemoteTrust,
+    aud: String,
+    secret: String,
+) {
+    let file = Credential {
+        iss: trust.iss().to_owned(),
+        aud,
+        secret,
+        remote: Some(trust.clone()),
+    };
+    let original = serde_json::to_vec(&file).unwrap();
+    publish(pool, &file, &original, || Ok(())).await.unwrap();
+    let loaded = identity_from_bytes(pool, &original).await.unwrap();
+    assert_eq!(loaded.issuer_id(), trust.iss());
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE resource='identity' AND action='update' ORDER BY id DESC LIMIT 1"
+    ).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&detail).unwrap(),
+        serde_json::json!({
+            "via": "join-identity",
+            "iss": trust.iss(),
+            "issuer": trust.origin(),
+            "tlsSha256": trust.tls_sha256(),
+            "keySha256": trust.key_sha256()
+        })
+    );
+    let mut changed = serde_json::to_value(&file).unwrap();
+    changed.as_object_mut().unwrap().remove("remote");
+    assert!(
+        identity_from_bytes(pool, &serde_json::to_vec(&changed).unwrap())
+            .await
+            .is_err()
+    );
+    for field in ["origin", "leaf", "checksum"] {
+        let mut changed = serde_json::to_value(&file).unwrap();
+        changed["remote"][field] = "invalid".into();
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        assert!(identity_from_bytes(pool, &bytes).await.is_err());
+        // digest が一致していても、不正な固定情報は使用できない。
+        let tampered: Credential = serde_json::from_value(changed).unwrap();
+        assert!(HubIdentity::from_trust(
+            tampered.aud.clone(),
+            tampered.secret.clone(),
+            tampered.remote.as_ref()
+        )
+        .is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,8 +307,14 @@ mod tests {
             iss: "a".repeat(32),
             aud: "alarm:0011223344556677".into(),
             secret: format!("bis1_{}", "b".repeat(64)),
+            remote: None,
         };
         let original = serde_json::to_vec(&file).unwrap();
+        assert!(!serde_json::from_slice::<serde_json::Value>(&original)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("remote"));
         publish(&pool, &file, &original, || Ok(())).await.unwrap();
         // 参加前の設定を戻した DB では利用者のログインを開かない。
         assert!(checked_credential(&pool, &original).await.is_err());

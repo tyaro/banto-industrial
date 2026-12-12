@@ -84,6 +84,69 @@ fn allowing_an_unprotected_place_still_needs_a_data_dir() {
 }
 
 #[test]
+fn identity_probe_never_accepts_secrets_or_opens_a_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["identity-probe"][..],
+        &[
+            "identity-probe",
+            "--issuer",
+            "https://hub:8723",
+            "--issuer",
+            "https://hub:8723",
+        ],
+        &[
+            "identity-probe",
+            "--issuer",
+            "https://hub:8723",
+            "--secret",
+            "sensitive",
+        ],
+        &[
+            "identity-probe",
+            "--issuer",
+            "https://hub:8723",
+            "--data-dir",
+            ".",
+        ],
+        &[
+            "identity-probe",
+            "--issuer",
+            "https://hub:8723",
+            "--config",
+            "file",
+        ],
+        &[
+            "join-identity",
+            "--aud",
+            "alarm:0123456789abcdef",
+            "--username",
+            "boss",
+            "--issuer",
+            "https://hub:8723",
+        ],
+    ] {
+        let output = exe()
+            .current_dir(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("sensitive"));
+    }
+    let output = exe()
+        .current_dir(dir.path())
+        .args(["identity-probe", "--issuer", "http://hub:8723"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("https://"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn join_identity_refuses_an_unprotected_data_dir_before_reading_the_password() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().to_path_buf();

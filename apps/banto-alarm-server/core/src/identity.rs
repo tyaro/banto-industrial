@@ -1,5 +1,5 @@
 //! 共通認証 I3。Hub の API キーで購読する経路とは独立している。
-//! 通信先は同じ PC のサービス用 TLS だけ。証明とセッションの検証は banto が行う。
+//! 通信先は同じ PC のサービス用 TLS、または参加時に照合した別の PC の TLS。証明とセッションの検証は banto が行う。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +8,7 @@ use banto_admin_services::audit::{AuditEntry, AuditLogService};
 use banto_admin_services::settings::SettingsService;
 use banto_core::BantoError;
 use banto_identity::{Audience, KeyList};
+use banto_identity_trust::remote::RemoteTrust;
 use banto_server::identity::{
     IssuerMethod, IssuerReply, IssuerRequest, IssuerResponse, IssuerTransport, JoinerConfig,
     JoinerRole, UserManagement,
@@ -71,13 +72,38 @@ pub struct HubIdentity {
 impl HubIdentity {
     /// 保護された公開鍵と TLS 証明書を読むだけで、起動時に Hub の応答を必要としない。
     pub fn new(aud: String, secret: String) -> Result<Self, BantoError> {
+        Self::from_trust(aud, secret, None)
+    }
+
+    pub(crate) fn from_trust(
+        aud: String,
+        secret: String,
+        remote: Option<&RemoteTrust>,
+    ) -> Result<Self, BantoError> {
         let secret = Zeroizing::new(secret);
         validate_credentials(&aud, &secret)?;
-        let (keys, pem) = load_trust()?;
+        let (origin, keys, pem) = match remote {
+            Some(trust) => trust
+                .verified()
+                .map_err(|_| BantoError::Other("参加時に固定した発行元を確認できません".into()))?,
+            None => {
+                let (keys, pem) = load_trust()?;
+                (
+                    format!(
+                        "https://127.0.0.1:{}",
+                        banto_hub_tls_trust::DEFAULT_TLS_PORT
+                    ),
+                    keys,
+                    String::from_utf8(pem).map_err(|_| {
+                        BantoError::Other("Hub の TLS 証明書を確認できません".into())
+                    })?,
+                )
+            }
+        };
         Ok(Self::from_client(
             keys,
             audience(&aud)?,
-            HubClient::pinned(pem, secret)?,
+            HubClient::pinned(origin, pem, secret)?,
         ))
     }
 
@@ -178,14 +204,12 @@ impl HubIdentity {
 struct HubClient {
     client: Client,
     secret: Zeroizing<String>,
-    #[cfg(test)]
-    port: u16,
+    origin: String,
 }
 
 impl HubClient {
-    fn pinned(pem: Vec<u8>, secret: Zeroizing<String>) -> Result<Self, BantoError> {
+    fn pinned(origin: String, pem: String, secret: Zeroizing<String>) -> Result<Self, BantoError> {
         let bad_tls = || BantoError::Other("Hub の TLS を準備できません".into());
-        let pem = String::from_utf8(pem).map_err(|_| bad_tls())?;
         let pins = PinnedHubTls::from_pem(&[pem]).map_err(|_| bad_tls())?;
         let client = pins
             .configure_reqwest(Client::builder())
@@ -198,8 +222,7 @@ impl HubClient {
         Ok(Self {
             client,
             secret,
-            #[cfg(test)]
-            port: banto_hub_tls_trust::DEFAULT_TLS_PORT,
+            origin,
         })
     }
 
@@ -241,11 +264,10 @@ impl HubClient {
         credential: bool,
         body: Vec<u8>,
     ) -> IssuerReply {
-        #[cfg(not(test))]
-        let port = banto_hub_tls_trust::DEFAULT_TLS_PORT;
-        #[cfg(test)]
-        let port = self.port;
-        let url = format!("https://127.0.0.1:{port}{path}");
+        if !path.starts_with('/') {
+            return unverified();
+        }
+        let url = format!("{}{path}", self.origin);
         let mut request = self.client.request(method, url);
         if credential {
             request = request.bearer_auth(self.secret.as_str());
@@ -416,18 +438,29 @@ mod tests {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let routes = role.app_router(AuditLogService::new(db)).route(
-            "/redirect",
-            axum::routing::get(|| async {
-                axum::response::Redirect::temporary("/api/identity/keys")
-            }),
-        );
+        let snapshot = issuer.key_snapshot().unwrap();
+        let public = banto_identity_trust::encode_public_keys(
+            &snapshot.iss,
+            &snapshot.key,
+            &snapshot.key_list,
+        )
+        .unwrap();
+        let routes = role
+            .app_router(AuditLogService::new(db))
+            .route(
+                "/api/identity/bootstrap",
+                axum::routing::get(move || async move { public }),
+            )
+            .route(
+                "/redirect",
+                axum::routing::get(|| async {
+                    axum::response::Redirect::temporary("/api/identity/keys")
+                }),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let origin = format!("https://127.0.0.1:{port}");
         let client = |pem: String| {
-            let mut client =
-                HubClient::pinned(pem.into_bytes(), Zeroizing::new(secret.to_owned())).unwrap();
-            client.port = port;
-            client
+            HubClient::pinned(origin.clone(), pem, Zeroizing::new(secret.to_owned())).unwrap()
         };
         let wrong = client(generate_identity(now, &loopback_sans()).unwrap().cert_pem);
         assert!(matches!(
@@ -441,7 +474,22 @@ mod tests {
             trusted.send(Method::GET, "/redirect", false, vec![]).await,
             IssuerReply::Response(IssuerResponse { status: 307, .. })
         ));
-        let identity = HubIdentity::from_client(keys, aud.clone(), trusted);
+        // 指紋は照会の結果から取らず、発行元の鍵と証明書から計算する。
+        use banto_identity_trust::remote;
+        use sha2::{Digest, Sha256};
+        let tls_pin = checked.fingerprint.plain_hex();
+        let key_pin = hex::encode(Sha256::digest(keys.current.to_bytes()));
+        assert!(
+            remote::confirm(&origin, &snapshot.iss, &tls_pin, &"0".repeat(64))
+                .await
+                .is_err()
+        );
+        let trust = remote::confirm(&origin, &snapshot.iss, &tls_pin, &key_pin)
+            .await
+            .unwrap();
+        assert_eq!(trust.summary(), remote::probe(&origin).await.unwrap());
+        let identity =
+            HubIdentity::from_trust(aud.to_string(), secret.to_string(), Some(&trust)).unwrap();
         let pool = banto_storage::connect_sqlite_memory().await.unwrap();
         crate::store::migrator().run(&pool).await.unwrap();
         let offline = Auth::open_with_identity(&pool, Some(identity.clone()))
@@ -480,5 +528,6 @@ mod tests {
         assert!(session.stamp.is_none());
         server.abort();
         let _ = server.await;
+        crate::join::assert_remote_storage(&pool, trust, aud.to_string(), secret.to_string()).await;
     }
 }

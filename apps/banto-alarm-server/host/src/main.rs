@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! banto-alarm-server [run] [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
-//! banto-alarm-server join-identity --aud <アプリの識別子> --username <管理者>
+//! banto-alarm-server identity-probe --issuer https://host:port
+//! banto-alarm-server join-identity --aud <アプリの識別子> --username <管理者> [--issuer https://host:port --iss ID --tls-sha256 HEX --key-sha256 HEX]
 //!                    [--data-dir <path>] [--config <path>]
 //! banto-alarm-server restore --from <バックアップのファイル>
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
@@ -31,7 +32,7 @@
 //!   `--config`（絶対パス）で指した場所にも同じ確かめをかける。開発・試験で普通のフォルダを使う
 //!   ときだけ `--allow-unprotected-place` で確かめを外す（警告を 1 行出す。サービスは外せない）。
 //!   保護された置き場の握りは DB を使い終えるまで持つ。
-//! - `join-identity`: 停止中に同じ PC の Hub に参加する。保護の確認は外せない。
+//! - `join-identity`: 停止中に同じ PC または指紋を照合した別の PC の Hub に参加する。保護の確認は外せない。
 //!   標準入力の 1 行目はアプリの秘密、2 行目は運用管理者のパスワード。端末では表示しない。
 //! - `restore`: DB をバックアップのファイルから戻し、**履歴の id を新しくする**（P4c-2、
 //!   `banto_alarm_server_core::restore`）。古い順の追いつきの取り手は `history_changed` を
@@ -100,6 +101,7 @@ fn main() {
     let mut raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     let first = raw.first().and_then(|arg| arg.to_str()).map(str::to_owned);
     match first.as_deref() {
+        Some("identity-probe") => std::process::exit(identity_probe(&raw[1..])),
         Some("join-identity") => {
             raw.remove(0);
             std::process::exit(join_identity(raw));
@@ -240,11 +242,52 @@ fn confirm_place(guard: &PlaceGuard) -> bool {
     }
 }
 
+/// 公開情報を表示するだけ。設定・置き場・標準入力を開かない。
+fn identity_probe(args: &[OsString]) -> i32 {
+    let issuer = match args {
+        [name, value] if name == "--issuer" => value
+            .to_str()
+            .filter(|s| !s.trim().is_empty() && !s.starts_with("--")),
+        _ => None,
+    };
+    let Some(issuer) = issuer else {
+        eprintln!("使い方: banto-alarm-server identity-probe --issuer https://host:port");
+        return 2;
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("banto-alarm-server: tokio のランタイムを作れません: {err}");
+            return 1;
+        }
+    };
+    match runtime.block_on(join::remote::probe(issuer)) {
+        Ok(summary) => {
+            println!("{summary}");
+            eprintln!("照会のみです。参加前に Hub 管理者から別途入手した発行元 ID と両方の指紋を照合してください");
+            0
+        }
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}");
+            1
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RemoteArgs {
+    issuer: String,
+    iss: String,
+    tls: String,
+    key: String,
+}
+
 /// `join-identity` の引数（パスワードは引数に入れない。プロセスの一覧と履歴に残るため）。
 #[derive(Debug, Default, PartialEq, Eq)]
 struct JoinArgs {
     username: String,
     aud: String,
+    remote: Option<RemoteArgs>,
     cli: CliArgs,
 }
 
@@ -252,29 +295,44 @@ fn parse_join_identity_args(args: impl IntoIterator<Item = OsString>) -> Result<
     let mut parsed = JoinArgs::default();
     let mut username = None;
     let mut aud = None;
+    let (mut issuer, mut iss, mut tls, mut key) = (None, None, None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some(name @ ("--username" | "--aud")) => {
+            Some(
+                name @ ("--username" | "--aud" | "--issuer" | "--iss" | "--tls-sha256"
+                | "--key-sha256"),
+            ) => {
                 let value = args
                     .next()
                     .and_then(|value| value.into_string().ok())
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
                     .ok_or_else(|| format!("{name} の後に値を書きます"))?;
-                let slot = if name == "--username" {
-                    &mut username
-                } else {
-                    &mut aud
+                let slot = match name {
+                    "--username" => &mut username,
+                    "--aud" => &mut aud,
+                    "--issuer" => &mut issuer,
+                    "--iss" => &mut iss,
+                    "--tls-sha256" => &mut tls,
+                    "--key-sha256" => &mut key,
+                    _ => unreachable!(),
                 };
                 if slot.replace(value).is_some() {
                     return Err(format!("{name} が 2 度あります"));
                 }
             }
             Some("--data-dir") => {
-                let value = args.next().ok_or("--data-dir の後にフォルダを書きます")?;
+                let value = args
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
+                    .ok_or("--data-dir の後にフォルダを書きます")?;
                 set_once(&mut parsed.cli.data_dir, value, "--data-dir")?;
             }
             Some("--config") => {
-                let value = args.next().ok_or("--config の後にファイルを書きます")?;
+                let value = args
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
+                    .ok_or("--config の後にファイルを書きます")?;
                 set_once(&mut parsed.cli.config, value, "--config")?;
             }
             _ => {
@@ -285,12 +343,20 @@ fn parse_join_identity_args(args: impl IntoIterator<Item = OsString>) -> Result<
             }
         }
     }
-    parsed.username = username
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("--username が必要です")?;
-    parsed.aud = aud
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("--aud が必要です")?;
+    parsed.remote = match (issuer, iss, tls, key) {
+        (None, None, None, None) => None,
+        (Some(issuer), Some(iss), Some(tls), Some(key)) => Some(RemoteArgs {
+            issuer,
+            iss,
+            tls,
+            key,
+        }),
+        _ => {
+            return Err("別の PC の Hub への参加には --issuer・--iss・--tls-sha256・--key-sha256 がすべて必要です".into());
+        }
+    };
+    parsed.username = username.ok_or("--username が必要です")?;
+    parsed.aud = aud.ok_or("--aud が必要です")?;
     Ok(parsed)
 }
 
@@ -321,17 +387,32 @@ fn join_identity(args: Vec<OsString>) -> i32 {
     let Some((config, place_guard)) = load_config(&parsed.cli, Protection::Required) else {
         return 1;
     };
-    let (secret, password) = match read_join_credentials() {
-        Ok(credentials) => credentials,
-        Err(message) => {
-            eprintln!("banto-alarm-server: {message}。DB には触れていません");
-            return 1;
-        }
-    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(err) => {
             eprintln!("banto-alarm-server: tokio のランタイムを作れません: {err}");
+            return 1;
+        }
+    };
+    let remote = match parsed.remote {
+        Some(args) => match runtime.block_on(join::remote::confirm(
+            &args.issuer,
+            &args.iss,
+            &args.tls,
+            &args.key,
+        )) {
+            Ok(trust) => Some(trust),
+            Err(message) => {
+                eprintln!("banto-alarm-server: {message}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let (secret, password) = match read_join_credentials() {
+        Ok(credentials) => credentials,
+        Err(message) => {
+            eprintln!("banto-alarm-server: {message}。DB には触れていません");
             return 1;
         }
     };
@@ -344,6 +425,7 @@ fn join_identity(args: Vec<OsString>) -> i32 {
         secret,
         &parsed.username,
         password,
+        remote,
     )) {
         Ok(()) => {
             println!("banto-alarm-server: 管理者のログインを確認し、共通認証に参加しました");
@@ -929,8 +1011,9 @@ fn print_usage() {
     eprintln!(
         "使い方: banto-alarm-server [run] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
     );
+    eprintln!("        banto-alarm-server identity-probe --issuer https://host:port");
     eprintln!(
-        "        banto-alarm-server join-identity --aud <アプリの識別子> --username <管理者> [--data-dir <path>] [--config <path>]"
+        "        banto-alarm-server join-identity --aud <アプリの識別子> --username <管理者> [--issuer https://host:port --iss ID --tls-sha256 HEX --key-sha256 HEX] [--data-dir <path>] [--config <path>]"
     );
     eprintln!(
         "        banto-alarm-server restore --from <バックアップのファイル> [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
@@ -1070,6 +1153,41 @@ mod tests {
                 .unwrap()
                 .allow_unprotected
         );
+    }
+
+    #[test]
+    fn remote_join_needs_all_four_values_exactly_once() {
+        let base = ["--aud", "alarm:0123456789abcdef", "--username", "owner"];
+        let fields = [
+            "--issuer",
+            "https://hub:8723",
+            "--iss",
+            "id",
+            "--tls-sha256",
+            "tls",
+            "--key-sha256",
+            "key",
+        ];
+        let parse =
+            |extra: &[&str]| parse_join_identity_args(base.iter().chain(extra).map(OsString::from));
+        assert!(parse(&[]).unwrap().remote.is_none());
+        let remote = parse(&fields).unwrap().remote.unwrap();
+        assert_eq!(remote.issuer, "https://hub:8723");
+        assert_eq!(remote.iss, "id");
+        assert_eq!(remote.tls, "tls");
+        assert_eq!(remote.key, "key");
+        for i in (0..fields.len()).step_by(2) {
+            let mut incomplete = fields.to_vec();
+            incomplete.drain(i..i + 2);
+            assert!(parse(&incomplete).is_err());
+            let mut duplicate = fields.to_vec();
+            duplicate.extend_from_slice(&fields[i..i + 2]);
+            assert!(parse(&duplicate).is_err());
+            let mut missing = fields.to_vec();
+            missing.remove(i + 1);
+            assert!(parse(&missing).is_err());
+        }
+        assert!(parse(&["--data-dir", "--issuer"]).is_err());
     }
 
     #[test]

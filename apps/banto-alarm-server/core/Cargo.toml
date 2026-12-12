@@ -67,7 +67,7 @@ banto-core = { workspace = true }
 banto-server = { workspace = true, features = ["identity"] }
 banto-admin-services = { workspace = true, features = ["identity"] }
 banto-identity.workspace = true
-banto-identity-trust = { path = "../../../crates/banto-identity-trust" }
+banto-identity-trust = { path = "../../../crates/banto-identity-trust", features = ["remote"] }
 banto-hub-tls-trust = { path = "../../../crates/banto-hub-tls-trust" }
 reqwest = { workspace = true, features = ["rustls"] }
 # API キー（照合・発行・失効）。Hub・ChronoGazer と同じ共有 crate（接頭辞とスコープだけ
