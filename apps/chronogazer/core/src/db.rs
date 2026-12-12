@@ -632,7 +632,7 @@ async fn schema_set(
     Ok(Some(MigrationSet::Standard))
 }
 
-/// 通常は immutable で付随ファイルも作らない。WAL が残る場合だけ SQLite に読ませる。
+/// 通常は immutable で付随ファイルも作らない。WAL が残る場合だけ写しから確かめる。
 async fn read_set(path: &Path) -> Result<Option<MigrationSet>, InitDbError> {
     match format_of_file(path).await {
         FileFormat::Absent => Ok(None),
@@ -641,10 +641,97 @@ async fn read_set(path: &Path) -> Result<Option<MigrationSet>, InitDbError> {
             path: path.to_owned(),
             kind,
         })),
-        FileFormat::Undetermined(_) => read_schema(path, false).await,
-        FileFormat::Unreadable(reason) | FileFormat::Orphaned(reason) => {
-            Err(BantoError::Storage(reason).into())
+        FileFormat::SideFiles(_) => read_with_side_files(path).await,
+        FileFormat::Undetermined(reason)
+        | FileFormat::Unreadable(reason)
+        | FileFormat::Orphaned(reason) => Err(BantoError::Storage(reason).into()),
+    }
+}
+
+/// SQLite は read_only でも WAL を読むときに -shm を作る・更新する。
+/// 排他を取った呼び出し側で本体と WAL・journal を保持したまま、SQLite が
+/// -shm を作り直せる場所にだけ写す。復旧失敗時にも元の名前と内容を変えない。
+async fn read_with_side_files(path: &Path) -> Result<Option<MigrationSet>, InitDbError> {
+    let source = path.to_owned();
+    let copy = tokio::task::spawn_blocking(move || InspectionCopy::new(&source))
+        .await
+        .map_err(inspection_error)??;
+    match read_schema(&copy.0.join("profile.db"), false).await {
+        Err(InitDbError::Legacy(legacy)) => Err(InitDbError::Legacy(LegacyDatabase {
+            path: path.to_owned(),
+            kind: legacy.kind,
+        })),
+        other => other,
+    }
+}
+
+fn inspection_error(err: impl fmt::Display) -> BantoError {
+    BantoError::Other(format!("DB の検査用コピーを作れません: {err}"))
+}
+
+struct InspectionCopy(PathBuf);
+
+impl InspectionCopy {
+    fn new(path: &Path) -> Result<Self, BantoError> {
+        use std::io::Read;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(inspection_error)?;
+        let dir = std::env::temp_dir().join(format!("chronogazer-check-{}", hex_of(&nonce)));
+        #[cfg(windows)]
+        {
+            let access = crate::paths::current_process_dir_access().map_err(inspection_error)?;
+            if !banto_safe_root::acl::create_dir_if_absent(&dir, &access)
+                .map_err(inspection_error)?
+            {
+                return Err(BantoError::Storage(
+                    "DB の検査用フォルダを作れません".into(),
+                ));
+            }
         }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(inspection_error)?;
+        }
+        let copy = Self(dir);
+        let mut remaining = 256 * 1024 * 1024;
+        for suffix in ["", "-wal", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = match std::fs::File::open(&name) {
+                Ok(file) => file,
+                Err(err) if !suffix.is_empty() && err.kind() == std::io::ErrorKind::NotFound => {
+                    continue
+                }
+                Err(err) => return Err(inspection_error(err)),
+            };
+            let metadata = file.metadata().map_err(inspection_error)?;
+            let size = metadata.len();
+            if !metadata.is_file() || size > remaining {
+                return Err(BantoError::Storage("DB の検査用コピーを作れません。通常のファイルで合計 256 MiB 以下の場合だけ、閉じきっていない変更を確認できます".into()));
+            }
+            remaining -= size;
+            let mut target = std::fs::File::create_new(copy.0.join(format!("profile.db{suffix}")))
+                .map_err(inspection_error)?;
+            if std::io::copy(&mut file.take(size), &mut target).map_err(inspection_error)? != size {
+                return Err(BantoError::Storage(
+                    "DB の検査用コピーを読み終えられません".into(),
+                ));
+            }
+        }
+        Ok(copy)
+    }
+}
+
+impl Drop for InspectionCopy {
+    fn drop(&mut self) {
+        for suffix in ["-shm", "-wal", "-journal", ""] {
+            let _ = std::fs::remove_file(self.0.join(format!("profile.db{suffix}")));
+        }
+        let _ = std::fs::remove_dir(&self.0);
     }
 }
 
@@ -671,6 +758,7 @@ pub async fn is_joiner_profile(path: &Path) -> Result<bool, InitDbError> {
             let format = format_of_file(path).await;
             let db_missing = matches!(format, FileFormat::Orphaned(_));
             if let FileFormat::Undetermined(reason)
+            | FileFormat::SideFiles(reason)
             | FileFormat::Orphaned(reason)
             | FileFormat::Unreadable(reason) = format
             {
@@ -739,7 +827,9 @@ async fn refuse_wrong_profile(db_path: &Path, set: MigrationSet) -> Result<(), I
                 return Err(InitDbError::Legacy(LegacyDatabase { path, kind }));
             }
             FileFormat::Unreadable(_) if Some(&path) == pending.as_ref() => {}
-            FileFormat::Undetermined(reason) | FileFormat::Unreadable(reason) => {
+            FileFormat::Undetermined(reason)
+            | FileFormat::SideFiles(reason)
+            | FileFormat::Unreadable(reason) => {
                 if let Some(pending) = &pending {
                     return Err(InitDbError::Undetermined(UndeterminedDatabase {
                         path,
@@ -774,6 +864,8 @@ enum FileFormat {
     /// 旧形式。
     Legacy(LegacyKind),
     /// 空でない `-wal`・`-journal` が隣にあり、`immutable` では確かめられない（理由）。
+    SideFiles(String),
+    /// 本体または付随ファイルの検査に失敗した。
     Undetermined(String),
     /// 本体が無いのに、空でない `-wal`・`-journal` が隣に残っている（理由）。
     Orphaned(String),
@@ -807,7 +899,7 @@ async fn format_of_file(path: &Path) -> FileFormat {
                 ));
             }
             Ok(_) => {
-                return FileFormat::Undetermined(format!(
+                return FileFormat::SideFiles(format!(
                     "閉じきっていない変更 {} が残っています。前に使った ChronoGazer が正常に\
                      終了しなかったときに残ります",
                     side.display()
