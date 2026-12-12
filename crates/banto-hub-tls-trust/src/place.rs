@@ -183,16 +183,27 @@ pub(crate) struct CheckedRoot<D> {
 
 /// ルートと `tls\` を確かめて開く（crate doc の手順 1〜3）。書き込み・作成はしない。
 pub fn open_place<O: TlsTrustOps>(ops: &O) -> Result<CheckedPlace<O::Dir>, Unavailable> {
-    let CheckedRoot {
-        root,
-        root_path,
-        root_real,
-        known,
-    } = open_root(ops)?;
-    let tls_path = root_path.join(TLS_DIR);
-
-    // --- 3. 置き場 ------------------------------------------------------------------
-    open_tls(ops, root, root_path, root_real, known, tls_path)
+    let root = open_root(ops)?;
+    let CheckedDir {
+        dir: tls,
+        path: tls_path,
+        real: tls_real,
+    } = open_protected_dir(
+        ops,
+        &root,
+        TLS_DIR,
+        TLS_LABEL,
+        "ほかの利用者が鍵・証明書を書き換えた・読んだ恐れがあります",
+    )?;
+    Ok(CheckedPlace {
+        root: root.root,
+        root_path: root.root_path,
+        root_real: root.root_real,
+        known: root.known,
+        tls,
+        tls_path,
+        tls_real,
+    })
 }
 
 /// crate doc の手順 1・2: ProgramData とルートを確かめて開く（無ければ [`Remedy::Prepare`]）。
@@ -292,78 +303,133 @@ pub(crate) fn open_root<O: TlsTrustOps>(ops: &O) -> Result<CheckedRoot<O::Dir>, 
     })
 }
 
-/// crate doc の手順 3: 確かめたルートのハンドル基準で `tls\` を開いて確かめる。
-fn open_tls<O: TlsTrustOps>(
+struct CheckedDir<D> {
+    dir: D,
+    path: PathBuf,
+    real: PathBuf,
+}
+
+/// 手順 3。確かめたルートのハンドル基準で、Users に読み取りまで許す子を開く。
+fn open_protected_dir<O: TlsTrustOps>(
     ops: &O,
-    root: O::Dir,
-    root_path: PathBuf,
-    root_real: PathBuf,
-    known: KnownFolders,
-    tls_path: PathBuf,
-) -> Result<CheckedPlace<O::Dir>, Unavailable> {
-    let recreate = || Remedy::RecreateDir(tls_path.clone());
-    let tls = match ops.open_child_dir(&root, TLS_DIR) {
-        Ok(Some(tls)) => tls,
+    root: &CheckedRoot<O::Dir>,
+    name: &str,
+    label: &str,
+    risk: &str,
+) -> Result<CheckedDir<O::Dir>, Unavailable> {
+    let path = root.root_path.join(name);
+    let recreate = || Remedy::RecreateDir(path.clone());
+    let dir = match ops.open_child_dir(&root.root, name) {
+        Ok(Some(dir)) => dir,
         Ok(None) => {
             return Err(unavailable(
-                format!("{TLS_LABEL}（{}）がありません", tls_path.display()),
+                format!("{label}（{}）がありません", path.display()),
                 Remedy::Prepare,
             ))
         }
         Err(error) => {
             return Err(unavailable(
-                format!(
-                    "{TLS_LABEL}（{}）を開けませんでした: {error}",
-                    tls_path.display()
-                ),
+                format!("{label}（{}）を開けませんでした: {error}", path.display()),
                 Remedy::Retry,
             ))
         }
     };
-    let tls_real = tls.final_path();
-    if let Err(refusal) = guard::check_real_path(&tls_real, &root_real.join(TLS_DIR), &known) {
+    let real = dir.final_path();
+    if let Err(refusal) = guard::check_real_path(&real, &root.root_real.join(name), &root.known) {
         return Err(unavailable(
-            real_path_reason(TLS_LABEL, &tls_path, &tls_real, refusal),
+            real_path_reason(label, &path, &real, refusal),
             recreate(),
         ));
     }
-    if let Err(refusal) = guard::dir_acl_plan(&DirState::Present(tls.info()), None, None) {
+    if let Err(refusal) = guard::dir_acl_plan(&DirState::Present(dir.info()), None, None) {
         return Err(unavailable_with(
-            dir_refusal(TLS_LABEL, &tls_path, &refusal),
+            dir_refusal(label, &path, &refusal),
             recreate(),
             refusal_fault(&refusal),
         ));
     }
-    let tls_security = tls.security().map_err(|error| {
+    let security = dir.security().map_err(|error| {
         unavailable(
             format!(
-                "{TLS_LABEL}（{}）の ACL を読めませんでした: {error}",
-                tls_path.display()
+                "{label}（{}）の ACL を読めませんでした: {error}",
+                path.display()
             ),
             Remedy::Retry,
         )
     })?;
-    let tls_open = exposure_beyond_users_read(&tls_security);
-    if !tls_open.is_empty() {
+    let exposed = exposure_beyond_users_read(&security);
+    if !exposed.is_empty() {
         return Err(unavailable_with(
             format!(
-                "{TLS_LABEL}（{}）は保護されていません（{}）。ほかの利用者が鍵・証明書を書き換えた・読んだ恐れがあります",
-                tls_path.display(),
-                reasons_text(&tls_open)
+                "{label}（{}）は保護されていません（{}）。{risk}",
+                path.display(),
+                reasons_text(&exposed)
             ),
             recreate(),
-            exposure_fault(&tls_open),
+            exposure_fault(&exposed),
         ));
     }
 
-    Ok(CheckedPlace {
-        root,
-        root_path,
-        root_real,
-        known,
-        tls,
-        tls_path,
-        tls_real,
+    Ok(CheckedDir { dir, path, real })
+}
+
+/// 共通認証の発行元の公開鍵一覧（`<ProgramData>\BantoHub\identity\public-keys.json`）
+/// を、置き場とファイルの保護を確かめたハンドルから最大 64 KiB 読む。作成・更新はしない。
+/// JSON の形式や発行元、鍵の検証は呼び出し側で行う。エラーは外部の文字列を含めず、
+/// [`Remedy::Prepare`] はこの場合、発行元の鍵の準備を指す。
+pub fn read_identity_public_keys<O: TlsTrustOps>(ops: &O) -> Result<Vec<u8>, Unavailable> {
+    const FILE: &str = "public-keys.json";
+    const MAX_BYTES: usize = 64 * 1024;
+    let root = open_root(ops).map_err(|error| Unavailable {
+        reason: "Hub のルートを確認できませんでした".into(),
+        ..error
+    })?;
+    let place = open_protected_dir(
+        ops,
+        &root,
+        "identity",
+        "発行元の鍵の置き場",
+        "公開鍵の一覧が書き換えられた恐れがあります",
+    )
+    .map_err(|error| Unavailable {
+        reason: "発行元の鍵の置き場を確認できませんでした".into(),
+        ..error
+    })?;
+    let mut file = open_file_in(
+        ops,
+        &place.dir,
+        &place.path,
+        &place.real,
+        FILE,
+        "公開鍵の一覧",
+    )
+    .map_err(|error| {
+        unavailable(
+            "公開鍵の一覧を安全に開けませんでした".into(),
+            if error.transient {
+                Remedy::Retry
+            } else {
+                Remedy::RecreateDir(place.path.clone())
+            },
+        )
+    })?
+    .ok_or_else(|| unavailable("公開鍵の一覧がありません".into(), Remedy::Prepare))?;
+    let exposed = exposure_beyond_users_read(&file.security());
+    if !exposed.is_empty() {
+        return Err(unavailable_with(
+            "公開鍵の一覧が保護されていません".into(),
+            Remedy::RecreateDir(place.path),
+            exposure_fault(&exposed),
+        ));
+    }
+    file.read_all(MAX_BYTES).map_err(|error| match error {
+        crate::ReadError::TooLarge => unavailable(
+            "公開鍵の一覧が 64 KiB を超えています".into(),
+            Remedy::Prepare,
+        ),
+        crate::ReadError::Other(_) => {
+            unavailable("公開鍵の一覧を読めませんでした".into(), Remedy::Retry)
+        }
     })
 }
 

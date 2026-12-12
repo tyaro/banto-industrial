@@ -1,10 +1,10 @@
 # 利用者管理を 1 か所にまとめる設計（共通の認証）
 
-状態: **設計（未実装）**。2026-12-11 作成。§12 の D1〜D13 は 2026-12-11 にオーナーが推奨どおりに決定した。次は banto への提案（§13 の B0、ADR）。コードは読んだだけで、ビルド・試験はしていない。
+状態: **I1 まで実装（2026-12-12）**。2026-12-11 作成。§12 の D1〜D13 は 2026-12-11 にオーナーが推奨どおりに決定した。上流は banto v13.0.0。次は I2（Hub を発行元にする）。各製品はまだ自前の認証を使う。
 対象: banto-hub・ChronoGazer・banto-alarm-server・temp-scada（scada-host／scada-server）と、土台の banto。
 関連: 警報サーバーの設計書 A8・U1（`docs/alarm-server/alarm-server-design.md:29`・`:567`）、#1527（`:208` 以降）、banto#697（利用者ごとの権限）。
 
-読んだコードの版: banto は手元の作業ツリー（v11.7.0 の 1 つ先）。ただし下で引いた認証のファイル（`crates/banto-server/src/auth/*`・`routes/users.rs`・`grant.rs`、`crates/banto-admin-services/src/users.rs`・`permissions.rs`）は **v11.4.0 と差分が無い**ことを `git diff --stat v11.4.0 HEAD` で確かめた。行番号は v11.4.0 でも同じ。
+設計時の調査は banto v11.4.0 相当。以下の「今の形」と上流への提案は当時の記録。実装では [ADR-0042](https://github.com/tyaro/banto/blob/v13.0.0/docs/adr/0042-shared-identity-assertion.md) と [参加の手順](https://github.com/tyaro/banto/blob/v13.0.0/docs/recipes/join-shared-identity.md) を参照する。
 
 ---
 
@@ -149,6 +149,10 @@ X を推す。**X では、同じ PC の中に限れば署名は TLS の固定�
 - 大きさは 1KB に満たない見込み。権限は宛先の分だけなので、アプリが増えても太らない。
 
 ### 4.2 鍵の配り方と固定
+
+**I1 の実装（2026-12-12）**。同じ PC では `banto-identity-trust` が `<ProgramData>\BantoHub\identity\public-keys.json` を読む。`banto-hub-tls-trust` でルート・子フォルダー・ファイルの保護と実パスを確かめ、同じハンドルから最大 64 KiB を読む。TLS 証明書の配置とは独立している。信頼の根はこの置き場の保護にある。
+
+I2 で書く側は `IssuerService::key_snapshot()` を 1 回呼び、`iss`（小文字 16 進 32 桁）・`key`（現在の公開鍵）・`key_list`（署名付き一覧）を `encode_public_keys` に渡す。JSON の欄は `iss`・`key`・`keyList` の 3 つだけ。読み書きの両方で上流の `KeyList::verify` が発行元・現在の鍵・署名を照合する。秘密鍵はこのファイルに含めない。
 
 - **発行元の鍵**: 発行元のアプリの保護した置き場（Hub なら `<ProgramData>\BantoHub\identity\`。SYSTEM・Administrators だけが書ける）に、秘密鍵と「公開鍵の一覧」（`iss`・今の鍵・次の鍵）を置く。**秘密鍵は DB にもバックアップにも入れない**（DB の控えを持ち出しても証明を作れないように）。作るのは管理者のサブコマンド（`prepare-identity`、Hub の `prepare-hub-tls`・警報サーバーの `prepare-tls` と同じ流儀）。
 - **同じ PC のアプリ（設定なし）**: 公開鍵の一覧を、`banto-hub-tls-trust` と同じ確かめ（既知のフォルダから辿らずに開く・所有者・DACL。`lib.rs:16-30`）をしてから読む。置き場が保護されていなければ中身を信じない。これで同じ PC の参加は「発行元がいれば自動」にできる（`banto-hub-bootstrap` の前例）。
@@ -330,6 +334,8 @@ banto 側で要る変更（提案）:
 
 ### banto-industrial・temp-scada
 
+上流の #1195 は v12.0.0、#1212 は v13.0.0 で提供された。I3・I4 では参加用の migration を使った新規 DB を用意する。ログイン必須の設定を保存するたびに `JoinerRole::admin_login_probe` から `require_login` を呼ぶ。I4 の Tauri では `AuthState::authenticate_external_with_link` の 1 回の結果から権限と接続状態を返す。
+
 | 段         | 中身                                                                                                   | 備考                                                                                                              |
 | ---------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
 | I0         | 設計書（この文書を `docs/` へ、D1〜D13 の決定を日付つきで）                                            | docs だけ                                                                                                         |
@@ -351,7 +357,6 @@ banto 側で要る変更（提案）:
 
 - **発行元が取られたときの PLC への書込み**（§6.1）: **決定（2026-12-11 オーナー）: 別の条件は足さない**。「キーを持つ＝書ける」で問題ない（Hub の権限の簡素化の設計 PR #1530 の U-A と同じ）。何に書けるかはタグの `writable`、Hub 全体の書込みの受付・上限・監査で守る。
 
-- banto の `AuthState` に「セッションに証明を添える」口を足す具体の形（`SessionLookup` は利用者名が鍵で、同じ利用者の 2 つのセッションを区別できない。`session.rs:87-93`）。banto の ADR で型を決めるまで、B3 の量は読めない。
 - Hub・ChronoGazer の LAN のログインが実際に平文であること（設計書の記述 `tag-server-design.md:1270` で確かめただけで、待ち受けのコードは読んでいない）。
 - temp-scada の「管理者・閲覧者・Guest」が banto のロールとどう対応しているか（Issue #1527 の本文で読んだだけ。scada-host の `Role` の使い方は冒頭しか読んでいない）。
 - 発行元の保護した置き場を、一般の利用者のデスクトップ版が**読める**ようにしてよいか（公開鍵の一覧だけ。TLS の証明書は Users の読み取りを許している `banto-hub-tls-trust/src/lib.rs:26-27` ので同じ扱いにできる見込みだが、MSIX の仮想化の下での読み取りは未確認）。

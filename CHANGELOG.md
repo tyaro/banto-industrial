@@ -4,6 +4,8 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+- banto を v12.0.0 から v13.0.0 に更新しました。共通の利用者管理に参加するアプリ向けの管理者確認と、Tauri 向けの接続状態の取得に対応した版です。各製品のログイン方法と既存の DB はこの更新では変わりません。
+
 - banto を v11.4.0 から v12.0.0 に更新しました。Hub・ChronoGazer・警報サーバーは起動時に監査ログに利用者の識別子を保存する列（`actor_uid`）を追加します。過去の記録は空欄のままで、ログイン方法は変わりません。
 
 - Tauri のバンドル識別子を `dev.tyaro.*` から `com.bantoworks.*` に変えました（ChronoGazer のシェル `com.bantoworks.chronogazer`・そのインストーラ `com.bantoworks.chronogazer-setup`、Hub のシェル `com.bantoworks.banto-hub-shell`・インストーラ `com.bantoworks.banto-hub`、OS キーリングのサービス名 `com.bantoworks.chronogazer`）。現場には未導入（アルファの試験版は導入済みの試験機あり）のため、旧い識別子のフォルダ（WebView のデータ・既読の印）と保存済みの資格情報は引き継ぎません。アルファを入れた試験機では、上書き更新の後に ChronoGazer の自動ログインの資格情報を登録し直してください（インストール先・アンインストールの登録は製品名で決まるので上書き更新になり、`%ProgramData%` のデータはそのまま）。以前の版の旧データの場所（`%APPDATA%\dev.tyaro.chronogazer\`）の判定は変えていません。
