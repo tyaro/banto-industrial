@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { getAuthProvider, getSessionController, notify } from '@banto/admin-core';
+	import type { IdentityRefusalKind, UserManagement } from '@banto/admin-core';
+	import { UserManagementNotice, IdentityLoginNotice } from '@banto/ui';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import { bantoReady, getBantoMode } from '#lib/banto/setup.js';
 	import {
@@ -19,6 +21,8 @@
 	let username = $state('');
 	let password = $state('');
 	let error: string | null = $state(null);
+	let management = $state<UserManagement>();
+	let errorKind = $state<IdentityRefusalKind>();
 	let submitting = $state(false);
 
 	// "ログイン状態を保持する" (spec M11 "LAN Remember me"): only meaningful
@@ -56,6 +60,7 @@
 			await bantoReady; // provider selection (spec §11.1's three-way probe) must finish first
 			showRemember = getBantoMode() === 'server';
 			const status = await getAuthProvider().status?.();
+			management = status?.userManagement;
 			// banto v8: 初回セットアップの画面は無い（新しい DB はログインなしで
 			// 始まり、最初の管理者はユーザー管理で作る）。常に通常のログイン画面。
 			mode = 'login';
@@ -78,6 +83,7 @@
 		failure: string
 	): Promise<void> {
 		error = null;
+		errorKind = undefined;
 		submitting = true;
 		try {
 			const result = await enter(getSessionController(), getAuthProvider());
@@ -110,6 +116,7 @@
 	async function submitLogin(event: SubmitEvent) {
 		event.preventDefault();
 		error = null;
+		errorKind = undefined;
 		submitting = true;
 		try {
 			const params: Record<string, unknown> = { username, password };
@@ -124,9 +131,11 @@
 				notify('info', LOGIN_SUPERSEDED_MESSAGE);
 				goto(resolveAppPath('/monitor'));
 			} else {
-				error = result.error ?? 'ログインに失敗しました';
+				errorKind = result.errorKind;
+				if (!errorKind) error = result.error ?? 'ログインに失敗しました';
 			}
 		} finally {
+			password = '';
 			submitting = false;
 		}
 	}
@@ -136,6 +145,9 @@
 	{#if mode === 'login'}
 		<form onsubmit={submitLogin}>
 			<h1>🏮 ChronoGazer</h1>
+			{#if management}
+				<UserManagementNotice {management} />
+			{/if}
 
 			<label>
 				ユーザー名
@@ -154,6 +166,7 @@
 				</label>
 			{/if}
 
+			<IdentityLoginNotice kind={errorKind} />
 			{#if error}
 				<p class="error">{error}</p>
 			{/if}

@@ -20,6 +20,7 @@ vi.mock('@banto/admin-core', async (importOriginal) => ({
 	getAuthProvider: () => ({ getToken: () => mocks.token })
 }));
 
+import { readDesktopLink } from './desktopLink';
 import { applyServerSettings, getServerStatus } from './serverAdmin';
 import {
 	applyAuthSettings,
@@ -258,5 +259,46 @@ describe('hostInfo（この画面から変えられるか）', () => {
 		expect(url).toBe('/api/host');
 		expect(init.headers['X-Banto-Client']).toBe('banto');
 		expect(init.headers.Authorization).toBeUndefined();
+	});
+});
+
+describe('共通認証の Tauri 配線', () => {
+	it('ログイン必須の保存だけに管理者の確認を渡す', async () => {
+		mocks.mode = 'tauri';
+		const admin = { username: 'owner', password: 'never-save' };
+		await applyAuthSettings(false, 'viewer', admin);
+		expect(mocks.invoke).toHaveBeenLastCalledWith('auth_config_apply', {
+			disabled: false,
+			disabledRole: 'viewer',
+			...admin
+		});
+		await applyAuthSettings(true, 'viewer', admin);
+		expect(mocks.invoke).toHaveBeenLastCalledWith('auth_config_apply', {
+			disabled: true,
+			disabledRole: 'viewer'
+		});
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+	it('照合から得た接続状態だけを使い、無効な応答と通信断を区別する', async () => {
+		mocks.invoke
+			.mockResolvedValueOnce({
+				stale: false,
+				identity: { identityLink: { state: 'unreachable', verifiedSecondsAgo: 37 } }
+			})
+			.mockRejectedValueOnce({ kind: 'identity_unverified' })
+			.mockResolvedValueOnce({ stale: true, identity: null })
+			.mockResolvedValueOnce({
+				stale: false,
+				identity: { identityLink: { state: 'verified', verifiedSecondsAgo: 1 } }
+			})
+			.mockResolvedValueOnce({ stale: false, identity: null });
+		await expect(readDesktopLink()).resolves.toEqual({
+			status: 'unreachable',
+			verifiedSecondsAgo: 37
+		});
+		await expect(readDesktopLink()).resolves.toEqual({ status: 'unverified' });
+		await expect(readDesktopLink()).rejects.toThrow();
+		await expect(readDesktopLink()).resolves.toEqual({ status: 'verified', verifiedSecondsAgo: 1 });
+		await expect(readDesktopLink()).resolves.toEqual({ status: 'none' });
 	});
 });

@@ -15,6 +15,8 @@
 	import { guardUnsavedChanges, UNSAVED_NOTICE } from '#lib/unsavedChanges.js';
 	import type { FormSchema } from '@banto/forms';
 	import { isProviderError } from '@banto/admin-core';
+	import { UserManagementNotice } from '@banto/ui';
+	import { userSource, readUserSource } from '#lib/banto/identity.svelte.js';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import {
 		createUser,
@@ -80,7 +82,7 @@
 	}
 
 	$effect(() => {
-		void reload();
+		if (userSource.mode === 'local') void reload();
 	});
 
 	async function handleCreate(values: Record<string, unknown>): Promise<void> {
@@ -219,66 +221,78 @@
 	}
 </script>
 
-<div class="page">
-	<h2>ユーザー管理</h2>
+{#if userSource.management}
+	<div class="page">
+		<h1>ユーザー管理</h1>
+		<UserManagementNotice management={userSource.management} />
+	</div>
+{:else if userSource.mode === 'error'}
+	<div class="page">
+		<p>利用者の管理先を確認できませんでした。</p>
+		<button type="button" onclick={readUserSource}>再試行</button>
+	</div>
+{:else if userSource.mode === 'local'}
+	<div class="page">
+		<h2>ユーザー管理</h2>
 
-	<section class="create">
-		<h3>新規作成</h3>
-		<UnsavedChangesNotice pending={createDirty} label={UNSAVED_NOTICE} />
-		<BantoForm
-			schema={createSchema}
-			store={createStore}
-			onSubmit={handleCreate}
-			submitting={creating}
-			submitLabel="作成"
-		/>
-	</section>
-
-	<section class="list">
-		<h3>アカウント一覧</h3>
-		<p class="note">行をクリックすると下に編集パネルが表示されます。</p>
-		{#if loading && users.length === 0}
-			<p class="loading">読み込み中…</p>
-		{:else}
-			<div class="grid-wrap">
-				<BantoGrid rows={users} {columns} getRowId={(user) => user.id} onRowClick={selectUser} />
-			</div>
-		{/if}
-	</section>
-
-	{#if selected}
-		<section class="detail">
-			<h3>{selected.username} を編集</h3>
-			<UnsavedChangesNotice pending={editDirty || resetDirty} label={UNSAVED_NOTICE} />
-			<label class="field">
-				表示名
-				<input type="text" bind:value={editDisplayName} />
-			</label>
-			<label class="field">
-				ロール
-				<select bind:value={editRole}>
-					{#each roleOptions as option (option.value)}
-						<option value={option.value}>{option.label}</option>
-					{/each}
-				</select>
-			</label>
-			<div class="actions">
-				<button type="button" onclick={saveEdit} disabled={saving}>保存</button>
-				<button type="button" class="danger" onclick={handleDelete}>削除</button>
-			</div>
-
-			<div class="reset">
-				<label class="field">
-					新しいパスワード（8文字以上）
-					<input type="password" bind:value={resetPassword} autocomplete="new-password" />
-				</label>
-				<button type="button" onclick={saveReset} disabled={resetting}>
-					パスワードをリセット
-				</button>
-			</div>
+		<section class="create">
+			<h3>新規作成</h3>
+			<UnsavedChangesNotice pending={createDirty} label={UNSAVED_NOTICE} />
+			<BantoForm
+				schema={createSchema}
+				store={createStore}
+				onSubmit={handleCreate}
+				submitting={creating}
+				submitLabel="作成"
+			/>
 		</section>
-	{/if}
-</div>
+
+		<section class="list">
+			<h3>アカウント一覧</h3>
+			<p class="note">行をクリックすると下に編集パネルが表示されます。</p>
+			{#if loading && users.length === 0}
+				<p class="loading">読み込み中…</p>
+			{:else}
+				<div class="grid-wrap">
+					<BantoGrid rows={users} {columns} getRowId={(user) => user.id} onRowClick={selectUser} />
+				</div>
+			{/if}
+		</section>
+
+		{#if selected}
+			<section class="detail">
+				<h3>{selected.username} を編集</h3>
+				<UnsavedChangesNotice pending={editDirty || resetDirty} label={UNSAVED_NOTICE} />
+				<label class="field">
+					表示名
+					<input type="text" bind:value={editDisplayName} />
+				</label>
+				<label class="field">
+					ロール
+					<select bind:value={editRole}>
+						{#each roleOptions as option (option.value)}
+							<option value={option.value}>{option.label}</option>
+						{/each}
+					</select>
+				</label>
+				<div class="actions">
+					<button type="button" onclick={saveEdit} disabled={saving}>保存</button>
+					<button type="button" class="danger" onclick={handleDelete}>削除</button>
+				</div>
+
+				<div class="reset">
+					<label class="field">
+						新しいパスワード（8文字以上）
+						<input type="password" bind:value={resetPassword} autocomplete="new-password" />
+					</label>
+					<button type="button" onclick={saveReset} disabled={resetting}>
+						パスワードをリセット
+					</button>
+				</div>
+			</section>
+		{/if}
+	</div>
+{/if}
 
 <style>
 	.page {

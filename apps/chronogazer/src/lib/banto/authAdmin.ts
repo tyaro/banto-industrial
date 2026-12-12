@@ -115,10 +115,15 @@ function requireTauri(): void {
 /** Toggle login-not-required mode and its synthetic-identity role. `admin`-only, EXCEPT while the mode is currently on (escape hatch - see `auth_config_apply`'s Rust doc comment). */
 export async function applyAuthSettings(
 	disabled: boolean,
-	disabledRole: AuthDisabledRole
+	disabledRole: AuthDisabledRole,
+	admin?: { username: string; password: string }
 ): Promise<AuthSettings> {
 	requireTauri();
-	return call<AuthSettings>('auth_config_apply', { disabled, disabledRole });
+	return call<AuthSettings>('auth_config_apply', {
+		disabled,
+		disabledRole,
+		...(!disabled && admin ? admin : {})
+	});
 }
 
 /** Enable desktop autologin for `username`/`password` (verified against the real account store first - a bad credential surfaces as a `ProviderError` with `kind: 'validation'`). `admin`-only. */

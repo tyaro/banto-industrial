@@ -19,6 +19,8 @@
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { isAdmin } from '#lib/permissions.js';
+	import { userSource } from '#lib/banto/identity.svelte.js';
+	import { UserManagementNotice } from '@banto/ui';
 	import { UnsavedChangesNotice } from '@banto/forms';
 	import { guardUnsavedChanges, UNSAVED_DISCARD, UNSAVED_NOTICE } from '#lib/unsavedChanges.js';
 	import { authSettingsStore } from './authSettingsStore.svelte';
@@ -127,7 +129,7 @@
 	}
 </script>
 
-{#if tauri && isAdmin(sessionStore.role)}
+{#if userSource.mode === 'local' && tauri && isAdmin(sessionStore.role)}
 	<section>
 		<h2>自動ログイン</h2>
 
@@ -170,7 +172,13 @@
 
 <section>
 	<h2>アカウント</h2>
-	{#if sessionStore.publicViewer}
+	{#if userSource.management}
+		<UserManagementNotice management={userSource.management} />
+	{:else if userSource.mode === 'error'}
+		<p class="error">利用者の管理先を確認できませんでした。</p>
+	{:else if userSource.mode === 'loading'}
+		<p>管理先を確認中です。</p>
+	{:else if sessionStore.publicViewer}
 		<!-- I2b（admin-template v3.0.0 の AccountSection.svelte と同じ）: 閲覧公開の
 		     セッションには users の行が無く、パスワード変更は必ず失敗する。この
 		     画面は閲覧公開のナビの許可リストに無く、ガードが監視へ移すので届かない
