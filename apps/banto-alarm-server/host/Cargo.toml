@@ -21,7 +21,7 @@ banto-service-control = { path = "../../../crates/banto-service-control" }
 # サービスのログのフォルダを置き場のハンドル基準で辿らずに作る・開く（P7a、`service`）。core が
 # 既に依存している共有 crate。
 banto-safe-root = { path = "../../../crates/banto-safe-root" }
-# `create-admin` の非表示の入力（`SetConsoleMode`）と、サービスの標準出力・標準エラー出力の
+# `join-identity` の非表示の入力（`SetConsoleMode`）と、サービスの標準出力・標準エラー出力の
 # 向け直し（`SetStdHandle`）。`prepare-tls` の既定の SAN のコンピューター名
 # （`GetComputerNameExW`、P7b-2）。Hub の host と同じ 0.61 系で、Cargo.lock に既にある。
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation"] }

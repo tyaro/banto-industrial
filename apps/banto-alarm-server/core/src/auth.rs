@@ -1,10 +1,5 @@
-//! 認証と権限（P4a、設計 §6「P4a で決めたこと」・U1 の決定 a）。
-//!
-//! 警報サーバーは banto の認証（利用者の表・ログインのセッション・権限・監査）を自分で持つ。
-//! 組み方は Hub・ChronoGazer と同じ banto の部品（`banto-server` の `auth_routes`・
-//! `users_router`・`audit_log_router`、`banto-admin-services` の `UsersService`・
-//! `AuditLogService`）で、DB は警報サーバーの SQLite（`migrations-sqlite/` の `0002`〜`0015`・`0017`
-//! は上流の写し。[`crate::store`] の doc）。
+//! 警報サーバーの共通認証（I3）。Hub の証明でセッションを作り、ユーザー管理は Hub で行う。
+//! 警報サーバーは利用者の表を持たない。未参加でも機械用の API キーは自分の DB で照合する。
 //!
 //! ## 権限（banto#697 の利用者ごとの権限）
 //!
@@ -15,8 +10,8 @@
 //! | [`PERM_DEFINE`] `alarm.define` | 定義の適用（P5a、[`crate::apply`]） | 不可（P5a。適用は人の操作で、セッションのアカウントを残す） |
 //!
 //! 権限はロールとは別の軸で、ロールからは出ない（banto#697: 管理者も既定では持たない）。
-//! 管理者がユーザー管理（`PUT /api/users/{id}` の `permissions`）で 1 人ずつ付ける。
-//! ロールは banto の管理の口（ユーザー・監査・API キーは admin）にだけ使う（Hub と同じ）。
+//! Hub の管理者が利用者ごとに付ける。
+//! ロールは banto の管理の口（監査・API キーは admin）にだけ使う（Hub と同じ）。
 //!
 //! ## 口の守り方
 //!
@@ -34,9 +29,9 @@
 //! ## ACK の押した人（A8）
 //!
 //! ACK の口（P4c）は [`AckOperator`] を引数に取る。押した人は **banto の `require_auth` が
-//! 確かめたログインのセッション**のアカウント（`users.id`・`users.account_uid`・利用者名）
+//! 確かめたログインのセッション**のアカウント（証明の `sub`・利用者名）
 //! だけから作り、要求の本文・ヘッダーの利用者名は使わない。`account_uid` は banto の
-//! セッションの `Identity.account_id`（ログインのときに `users` から載せた物）で、無い
+//! セッションの `Identity.account_id`（発行元の証明で確かめた物）で、無い
 //! セッションは押した人を同定できないので断る（403、閉じる側）。API キーの要求は ACK
 //! できない（403）。SCADA は
 //! 端末の接続（API キーか読むだけのセッション）とは別に、押す人ごとに警報サーバーへ
@@ -53,21 +48,22 @@ use axum::{Json, Router};
 use banto_admin_services::audit::{AuditEntry, AuditLogService};
 use banto_admin_services::permissions::{PermissionCatalog, PermissionKey};
 use banto_admin_services::settings::SettingsService;
-use banto_admin_services::users::UsersService;
 use banto_core::{BantoError, ErrorBody};
+use banto_server::identity::{joiner_auth_status_router, JoinerRole};
 use banto_server::routes::{
-    audit_log_router, audit_logout_middleware, bearer_token, extra_auth_router, record_denied_as,
-    user_auth_state, users_router, AuditActor, LogoutAuditState,
+    audit_log_router, audit_logout_middleware, bearer_token, record_denied_as, AuditActor,
+    LogoutAuditState,
 };
 use banto_server::{
-    auth_routes, require_auth, require_banto_client_header, AuthState, AuthenticatedSession,
-    GrantRegistry, SessionPermissions,
+    auth_routes, require_auth, require_banto_client_header, AuthMode, AuthState,
+    AuthenticatedSession, GrantRegistry, SessionPermissions, SessionValidation,
 };
 use banto_storage::Db;
 use serde_json::json;
 use sqlx::SqlitePool;
 
 use crate::api_keys::{self, ApiKeysService, KeyScopes, KEY_PREFIX};
+use crate::identity::HubIdentity;
 
 /// 一覧・履歴・status の詳細を読む。
 pub const PERM_READ: &str = "alarm.read";
@@ -135,7 +131,7 @@ impl AlarmPermission {
 /// 認証の部品一式（起動のときに DB の pool から作る）。`Clone` は安い。
 #[derive(Clone)]
 pub struct Auth {
-    pub users: UsersService,
+    joiner: Option<JoinerRole>,
     pub audit: AuditLogService,
     pub settings: SettingsService,
     pub state: AuthState,
@@ -143,34 +139,55 @@ pub struct Auth {
 }
 
 impl Auth {
-    /// migration を当て終えた pool から組み、banto の起動の検査（組み込みの `admin` の行が
-    /// ちょうど 1 つ）を通す。満たさない DB は起動を止める（直さない。Hub と同じ）。
+    /// 機械用のキーだけを使う起動。ローカルアカウント・匿名の管理者は作らない。
     pub async fn open(pool: &SqlitePool) -> Result<Self, BantoError> {
-        let auth = Self::new(pool);
-        auth.users.check_startup().await?;
-        Ok(auth)
+        Self::open_with_identity(pool, None).await
     }
 
-    fn new(pool: &SqlitePool) -> Self {
+    pub async fn open_with_identity(
+        pool: &SqlitePool,
+        identity: Option<HubIdentity>,
+    ) -> Result<Self, BantoError> {
         let db = Db::Sqlite(pool.clone());
-        let users = UsersService::new(db.clone()).with_permission_catalog(permission_catalog());
         let audit = AuditLogService::new(db.clone());
-        let settings = SettingsService::new(db);
-        let state = user_auth_state(users.clone(), audit.clone());
-        Self {
-            users,
+        let settings = SettingsService::new(db).without_local_accounts();
+        // 参加前・資格を読み取れない起動でも、参加用 migration の必須の行を確かめる。
+        let mode = settings.auth_config().await?;
+        if !mode.disabled && settings.get("auth.disabled_role").await?.is_none() {
+            return Err(BantoError::Other(
+                "設定 auth.disabled_role がありません".into(),
+            ));
+        }
+        let joiner = match identity {
+            Some(identity) if !mode.disabled => {
+                identity.publish_at_startup().await;
+                Some(identity.joiner(audit.clone()))
+            }
+            _ => None,
+        };
+        let state = match &joiner {
+            Some(role) => role.auth_state(),
+            None => {
+                // 初期値 auth.disabled=true でも grant は発行しない。
+                let state = AuthState::new(
+                    |_: String, _: String| Box::pin(async { None }),
+                    SessionValidation::DisabledNoRevocation,
+                );
+                state.switch_auth_mode(AuthMode::NoLogin);
+                state
+            }
+        };
+        Ok(Self {
+            joiner,
             audit,
             settings,
             state,
             api_keys: ApiKeysService::new(pool.clone()),
-        }
+        })
     }
 }
 
-/// banto の管理の口: ログイン・ログアウト（監査つき）・`/api/auth/status`・パスワードの変更・
-/// ユーザー管理（権限の付け外しを含む、admin）・監査ログ（admin）・API キー（admin）。
-/// どれも CSRF（`X-Banto-Client`）を求める（banto の流儀）。API キーでは通らない
-/// （`require_auth` がキーをセッションとして照合して 401）。
+/// ログイン・ログアウト・認証状態・監査ログ・API キー。利用者とパスワードは Hub で管理する。
 pub fn admin_router(auth: &Auth) -> Router {
     let audited_auth_routes =
         auth_routes(auth.state.clone()).layer(middleware::from_fn_with_state(
@@ -180,21 +197,24 @@ pub fn admin_router(auth: &Auth) -> Router {
             },
             audit_logout_middleware,
         ));
+    let status = match &auth.joiner {
+        Some(role) => joiner_auth_status_router(
+            role,
+            Arc::new(GrantRegistry::new()),
+            Some(Arc::new(|| {
+                [("identityEnabled".into(), json!(true))]
+                    .into_iter()
+                    .collect()
+            })),
+        ),
+        None => Router::new().route(
+            "/api/auth/status",
+            axum::routing::get(|| async { Json(json!({"grants": {}, "identityEnabled": false})) }),
+        ),
+    };
     Router::new()
         .merge(audited_auth_routes)
-        .merge(extra_auth_router(
-            auth.users.clone(),
-            auth.state.clone(),
-            auth.audit.clone(),
-            // 閲覧公開・この PC からの接続の grant は持たない（ログインだけ）。
-            Arc::new(GrantRegistry::new()),
-            None,
-        ))
-        .merge(users_router(
-            auth.users.clone(),
-            auth.audit.clone(),
-            auth.state.clone(),
-        ))
+        .merge(status)
         .merge(audit_log_router(
             auth.audit.clone(),
             auth.settings.clone(),
@@ -213,9 +233,9 @@ pub fn admin_router(auth: &Auth) -> Router {
 pub enum Actor {
     /// ログインのセッション（banto の `require_auth` が確かめた物）。
     Session {
-        /// `users.id`（認証の時点のアカウント）。
+        /// 参加側にはローカルの利用者の行が無いので常に None。
         account_id: Option<i64>,
-        /// `users.account_uid`（banto の `Identity.account_id`。使い回さない識別子）。
+        /// 発行元の `sub`（banto の `Identity.account_id`。使い回さない識別子）。
         account_uid: Option<String>,
         /// 利用者名（`Identity.id`）。
         username: String,
@@ -296,10 +316,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Actor {
 /// 監査はそこで残る）。`account_uid` の無いセッションも 403。
 #[derive(Debug, Clone)]
 pub struct AckOperator {
-    /// 押した人のアカウント（`users.id`。この DB の中の参照で、バックアップから戻すと
-    /// 採番が戻りうる）。
-    pub account_id: i64,
-    /// 押した人の使い回さないアカウントの識別子（`users.account_uid`。banto のセッションの
+    /// ローカルの利用者の行は無いので None。
+    pub account_id: Option<i64>,
+    /// 押した人の使い回さないアカウントの識別子（発行元の `sub`。banto のセッションの
     /// `Identity.account_id`）。長期の集約で操作者を同定する鍵。
     pub account_uid: String,
     /// 押した人の利用者名（セッションの物。要求の中の名前ではない）。
@@ -315,14 +334,14 @@ impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
         match parts.extensions.get::<Actor>() {
             Some(
                 actor @ Actor::Session {
-                    account_id: Some(account_id),
+                    account_id: None,
                     account_uid: Some(account_uid),
                     username,
                     audit,
                     ..
                 },
             ) if actor.allows(AlarmPermission::Ack) => Ok(Self {
-                account_id: *account_id,
+                account_id: None,
                 account_uid: account_uid.clone(),
                 username: username.clone(),
                 audit: audit.clone(),
@@ -338,9 +357,9 @@ impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
 /// API キーは 403（適用は人の操作で、誰が適用したかをセッションのアカウントで残すため）。
 #[derive(Debug, Clone)]
 pub struct DefineOperator {
-    /// 適用した人のアカウント（`users.id`）。
-    pub account_id: i64,
-    /// 適用した人の使い回さないアカウントの識別子（`users.account_uid`）。
+    /// ローカルの利用者の行は無いので None。
+    pub account_id: Option<i64>,
+    /// 適用した人の使い回さないアカウントの識別子（発行元の `sub`）。
     pub account_uid: String,
     /// 適用した人の利用者名（セッションの物）。
     pub username: String,
@@ -353,13 +372,13 @@ impl<S: Send + Sync> FromRequestParts<S> for DefineOperator {
         match parts.extensions.get::<Actor>() {
             Some(
                 actor @ Actor::Session {
-                    account_id: Some(account_id),
+                    account_id: None,
                     account_uid: Some(account_uid),
                     username,
                     ..
                 },
             ) if actor.allows(AlarmPermission::Define) => Ok(Self {
-                account_id: *account_id,
+                account_id: None,
                 account_uid: account_uid.clone(),
                 username: username.clone(),
             }),
@@ -513,7 +532,7 @@ async fn attach_session_actor(mut req: Request, next: Next) -> Response {
         return banto_api_keys::unauthorized_response();
     };
     req.extensions_mut().insert(Actor::Session {
-        account_id: session.stamp.map(|stamp| stamp.account_id),
+        account_id: None,
         account_uid: session.identity.account_id.clone(),
         username: session.identity.id.clone(),
         permissions,

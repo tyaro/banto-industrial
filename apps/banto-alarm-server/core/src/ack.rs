@@ -50,13 +50,9 @@
 //!
 //! [`AckOperator`]（`require_auth` が確かめたログインのセッションのアカウント）からだけ
 //! 取る。本文・ヘッダーの利用者名は使わない。イベント（`events` の ACK の行）には、表示用の
-//! 利用者名（banto の `users.username`。`actor`）、この DB の中のアカウントの id（`users.id`。
-//! `actor_account_id`）、使い回さないアカウントの識別子（`users.account_uid`。
-//! `actor_account_uid`）が残る。**長期の集約で操作者を同定する鍵は `actor_account_uid`**
-//! （#1439 P4c-2、2026-12-09 オーナーのレビュー）。`users.id` は `AUTOINCREMENT` でも、古い
-//! バックアップに戻すと採番が戻り、復元の後に作った別人と番号が重なりうる。履歴の id
-//! （`history.history_id`）も復元で新しくなるので、応答の今の履歴の id を、復元の前に記録した
-//! ACK の操作者の発行元としては扱わない。列の前に書いた行は NULL＝不明で、別人と結び付けない。
+//! 利用者名（`actor`）と発行元の証明の `sub`（`actor_account_uid`）が残る。
+//! この DB に利用者の表は無いので `actor_account_id` は NULL。長期の集約では
+//! `actor_account_uid` を使い、旧い記録の NULL は別の利用者に結び付けない。
 //!
 //! ## 判定の task との受け渡し
 //!
@@ -199,7 +195,7 @@ async fn ack_one(input: &InputSender, item: &AckItem, operator: &AckOperator) ->
             occurrence: item.occurrence.clone(),
             recurrence: item.recurrence,
             user: operator.username.clone(),
-            account_id: Some(operator.account_id),
+            account_id: operator.account_id,
             account_uid: Some(operator.account_uid.clone()),
         })
         .await;

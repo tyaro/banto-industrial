@@ -279,8 +279,8 @@ pub enum AlarmInput {
         subscription: u64,
         connection: HubConnection,
     },
-    /// 見ている回の ACK。`user` は押した人の利用者名、`account_id` はそのアカウントの
-    /// `users.id`、`account_uid` は `users.account_uid`（どれも [`crate::ack`] がログインの
+    /// 見ている回の ACK。`user` は押した人の利用者名、`account_id` は共通認証では None、
+    /// `account_uid` は発行元の `sub`（どれも [`crate::ack`] がログインの
     /// セッションから入れる。イベントの `actor`・`actor_account_id`・`actor_account_uid`）。
     Ack {
         condition: String,
@@ -381,7 +381,7 @@ pub enum Precondition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applier {
     pub username: String,
-    pub account_id: i64,
+    pub account_id: Option<i64>,
     pub account_uid: String,
 }
 

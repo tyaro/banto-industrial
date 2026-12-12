@@ -1,6 +1,6 @@
 //! P4a の受入（設計 §10）: 認証なしの status は最小限だけで詳細は 401、`alarm.read` の
-//! 無い利用者は 403、権限を付けたらログインで読める、API キーで読める、`create-admin` が
-//! 働く。認証と権限の層（`auth::protect`）が P4b・P4c の口に使えることを、試験だけの
+//! 無い利用者は 403、権限を付けたらログインで読める、発行元に届かなくても API キーで読める。
+//! 認証と権限の層（`auth::protect`）が P4b・P4c の口に使えることを、試験だけの
 //! ダミーの口で確かめる（ACK の押した人はセッションからだけ取る、キーでは ACK できない）。
 //!
 //! どれも一時のフォルダとポート 0。HTTP は試験のためだけに依存を増やさず手で書く。
@@ -8,19 +8,12 @@
 use std::net::SocketAddr;
 use std::path::Path;
 
-use banto_admin_services::permissions::PermissionKey;
-use banto_admin_services::users::Role;
 use banto_alarm_server_core::auth::{self, AckOperator, Actor, AlarmPermission, Auth};
-use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
-use banto_alarm_server_core::{start, store, Config};
+mod issuer;
+use banto_alarm_server_core::{store, Config};
+use issuer::start;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const ADMIN: NewAdmin<'static> = NewAdmin {
-    username: "owner",
-    password: "owner-password-1",
-    display_name: "管理者",
-};
 
 fn config(dir: &Path) -> Config {
     let mut config = Config::with_data_dir(dir);
@@ -115,54 +108,65 @@ async fn audit_rows(dir: &Path, action: &str) -> Vec<(String, Option<String>, Op
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn create_admin_makes_an_admin_who_can_log_in() {
+async fn issuer_admin_can_manage_keys_without_local_accounts_and_keys_survive_offline() {
     let dir = tempfile::tempdir().unwrap();
-    let user = run_create_admin(dir.path(), ADMIN).await.unwrap();
-    assert_eq!(user.username, "owner");
-    assert_eq!(user.role, Role::Admin);
-    // CLI の監査（組み込みの admin が cli で作った）とログイン必須の行。
-    let created = audit_rows(dir.path(), "create").await;
-    assert_eq!(created.len(), 1, "{created:?}");
-    assert_eq!(created[0].0, "users");
-    assert_eq!(created[0].1.as_deref(), Some("admin"));
-    assert_eq!(audit_rows(dir.path(), "settings_change").await.len(), 1);
-    // 予約名 `admin` は作れない（何も書かない）。
-    let refused = run_create_admin(
-        dir.path(),
-        NewAdmin {
-            username: "admin",
-            ..ADMIN
-        },
-    )
-    .await;
-    assert!(refused.is_err());
-    assert_eq!(audit_rows(dir.path(), "create").await.len(), 1);
-
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();
-    let token = login(addr, "owner", "owner-password-1").await;
+    let token = login(addr, issuer::OWNER, issuer::PASSWORD).await;
     let (code, body) = session_call(addr, "GET", "/api/auth/identity", &token, None).await;
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("owner"), "{body}");
-    // 動いている間は create-admin を断る（データのフォルダの排他）。
-    let running = run_create_admin(
-        dir.path(),
-        NewAdmin {
-            username: "second",
-            ..ADMIN
-        },
+    let (code, _) = session_call(addr, "GET", "/api/users", &token, None).await;
+    assert_eq!(code, 404);
+    let (code, body) = session_call(
+        addr,
+        "POST",
+        "/api/api-keys",
+        &token,
+        Some(&json!({"name":"offline","scopes":["alarm.read"]})),
     )
     .await;
-    assert!(running.is_err());
+    assert_eq!(code, 201, "{body}");
+    let key = serde_json::from_str::<Value>(&body).unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     server.shutdown().await.unwrap();
-    // ログインは監査に残る。
-    assert_eq!(audit_rows(dir.path(), "login").await.len(), 1);
+
+    let server = banto_alarm_server_core::start_with_identity(config(dir.path()), None, None, None)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (code, body) = request(
+        addr,
+        "POST",
+        "/api/auth/login",
+        &[("X-Banto-Client", "banto")],
+        Some(&json!({"username": issuer::OWNER, "password": issuer::PASSWORD})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let refused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refused["success"], false);
+    assert!(refused["token"].is_null());
+    let (code, _) = session_call(addr, "GET", "/api/api-keys", &token, None).await;
+    assert_eq!(code, 401);
+    let bearer = format!("Bearer {key}");
+    let (code, _) = request(
+        addr,
+        "GET",
+        "/api/v1/status/detail",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn status_detail_needs_alarm_read_and_a_session_or_key() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();
 
@@ -183,22 +187,8 @@ async fn status_detail_needs_alarm_read_and_a_session_or_key() {
     let (code, _) = session_call(addr, "GET", "/api/v1/status/detail", &admin, None).await;
     assert_eq!(code, 403);
 
-    // 運転員を作る → 権限なしは 403 → `alarm.read` を付けると同じセッションで読める。
-    let (code, body) = session_call(
-        addr,
-        "POST",
-        "/api/users",
-        &admin,
-        Some(&json!({
-            "username": "op1", "password": "op1-password-1",
-            "displayName": "運転員 1", "role": "viewer",
-        })),
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    let op_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
-        .as_i64()
-        .unwrap();
+    // 発行元で作成した運転員にまだ alarm.read は無い。
+    let op = server.issuer.create("op1", &[]).await;
     let operator = login(addr, "op1", "op1-password-1").await;
     let (code, _) = session_call(addr, "GET", "/api/v1/status/detail", &operator, None).await;
     assert_eq!(code, 403);
@@ -211,17 +201,9 @@ async fn status_detail_needs_alarm_read_and_a_session_or_key() {
                 && detail.as_deref().is_some_and(|d| d.contains("alarm.read"))),
         "{denied:?}"
     );
-    let (code, body) = session_call(
-        addr,
-        "PUT",
-        &format!("/api/users/{op_id}"),
-        &admin,
-        Some(&json!({
-            "displayName": "運転員 1", "role": "viewer", "permissions": ["alarm.read"],
-        })),
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
+    // 権限の更新は見直し、または次のログインで届く。
+    server.issuer.grant(op.id, &["alarm.read"]).await;
+    let operator = login(addr, "op1", "op1-password-1").await;
     let (code, body) = session_call(addr, "GET", "/api/v1/status/detail", &operator, None).await;
     assert_eq!(code, 200, "{body}");
     let detail: Value = serde_json::from_str(&body).unwrap();
@@ -277,13 +259,13 @@ async fn status_detail_needs_alarm_read_and_a_session_or_key() {
     let (code, _) = request(
         addr,
         "GET",
-        "/api/users",
+        "/api/api-keys",
         &[CSRF, ("Authorization", &key_bearer)],
         None,
     )
     .await;
     assert_eq!(code, 401);
-    let (code, _) = session_call(addr, "GET", "/api/users", &operator, None).await;
+    let (code, _) = session_call(addr, "GET", "/api/api-keys", &operator, None).await;
     assert_eq!(code, 403);
     // ほかのアプリのキーの形は 401。
     let (code, _) = request(
@@ -327,6 +309,7 @@ async fn dummy_ack(
     axum::Json(json!({
         "pusher": operator.username,
         "accountId": operator.account_id,
+        "sub": operator.account_uid,
         "claimed": body["username"],
     }))
 }
@@ -343,23 +326,12 @@ async fn dummy_read(actor: Actor) -> axum::Json<Value> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_guard_layer_serves_later_routes_and_ack_takes_the_pusher_from_the_session() {
     let dir = tempfile::tempdir().unwrap();
+    let (issuer, identity) = issuer::Issuer::prepare(dir.path()).await;
     let pool = store::open(dir.path()).await.unwrap();
-    let auth = Auth::open(&pool).await.unwrap();
-    let ack_key = PermissionKey::parse("alarm.ack").unwrap();
-    let read_key = PermissionKey::parse("alarm.read").unwrap();
-    let pusher = auth
-        .users
-        .create_user("op-ack", "op-ack-password", "押す人", Role::Viewer)
+    let auth = Auth::open_with_identity(&pool, Some(identity))
         .await
         .unwrap();
-    auth.users
-        .set_permissions(pusher.id, &[ack_key, read_key], None, "owner")
-        .await
-        .unwrap();
-    auth.users
-        .create_user("op-none", "op-none-password", "権限なし", Role::Admin)
-        .await
-        .unwrap();
+    let pusher = issuer.create("op-ack", &["alarm.read", "alarm.ack"]).await;
     let key = auth
         .api_keys
         .issue("scada", vec!["alarm.read".into()], None)
@@ -390,19 +362,20 @@ async fn the_guard_layer_serves_later_routes_and_ack_takes_the_pusher_from_the_s
     });
 
     let claim = json!({ "username": "someone-else" });
-    let token = login(addr, "op-ack", "op-ack-password").await;
+    let token = login(addr, "op-ack", "op-ack-password-1").await;
     let (code, body) = session_call(addr, "POST", "/dummy/ack", &token, Some(&claim)).await;
     assert_eq!(code, 200, "{body}");
     let acked: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(acked["pusher"], "op-ack");
-    assert_eq!(acked["accountId"], pusher.id);
+    assert_eq!(acked["accountId"], Value::Null);
+    assert_eq!(acked["sub"], pusher.account_uid.unwrap());
     assert_eq!(acked["claimed"], "someone-else");
     let (code, body) = session_call(addr, "GET", "/dummy/read", &token, None).await;
     assert_eq!(code, 200);
     assert!(body.contains("session"), "{body}");
 
     // 権限の無い利用者（管理者でも）は 403。
-    let none = login(addr, "op-none", "op-none-password").await;
+    let none = login(addr, issuer::OWNER, issuer::PASSWORD).await;
     let (code, _) = session_call(addr, "POST", "/dummy/ack", &none, Some(&claim)).await;
     assert_eq!(code, 403);
     // API キーは読めるが ACK はできない。
@@ -455,10 +428,9 @@ async fn the_guard_layer_serves_later_routes_and_ack_takes_the_pusher_from_the_s
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_finishes_with_its_audit_row_even_if_the_client_disconnects() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let admin = login(addr, issuer::OWNER, issuer::PASSWORD).await;
     let (code, body) = session_call(
         addr,
         "POST",
@@ -522,7 +494,7 @@ async fn a_write_finishes_with_its_audit_row_even_if_the_client_disconnects() {
         if !revoked.is_empty() {
             assert_eq!(revoked.len(), 1, "{revoked:?}");
             assert_eq!(revoked[0].0, "api_keys");
-            assert_eq!(revoked[0].1.as_deref(), Some(ADMIN.username));
+            assert_eq!(revoked[0].1.as_deref(), Some(issuer::OWNER));
             break;
         }
         assert!(

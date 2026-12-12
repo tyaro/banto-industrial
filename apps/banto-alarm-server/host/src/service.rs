@@ -169,7 +169,7 @@ fn install_lines(
             )));
             lines.push(ConsoleLine::Stdout(format!(
                 "{LABEL}: 設定ファイル（{}）を %ProgramData%\\{}\\ に置き（管理者のメモ帳で作って編集した後に {} を実行）、\
-                 `{LABEL} create-admin --username <名前>` で最初の管理者を作ってから `Start-Service {SERVICE_NAME}` してください",
+                 `{LABEL} join-identity --aud <アプリの識別子> --username <管理者>` で共通認証に参加してから `Start-Service {SERVICE_NAME}` してください",
                 banto_alarm_server_core::config::CONFIG_FILE_NAME,
                 place::PRODUCT_DIR,
                 place::PREPARE_COMMAND
@@ -565,7 +565,7 @@ mod tests {
         );
         assert!(
             matches!(created.last(), Some(ConsoleLine::Stdout(text))
-                if text.contains("prepare-place") && text.contains("create-admin")
+                if text.contains("prepare-place") && text.contains("join-identity")
                     && text.contains("Start-Service BantoAlarmServer")),
             "{created:?}"
         );

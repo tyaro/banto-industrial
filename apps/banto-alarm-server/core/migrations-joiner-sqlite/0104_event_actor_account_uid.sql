@@ -1,0 +1,12 @@
+-- ACK のイベントに押した人の使い回さないアカウントの識別子を残す（docs/alarm-server/
+-- alarm-server-design.md §6「P4c-1 で決めたこと」・「P4c-2 で決めたこと」、#1439 P4c-2、
+-- 2026-12-09 オーナーのレビュー）。
+--
+-- `actor_account_uid`: 押した人の `users.account_uid`（banto がアカウントを作るときに OS の
+--   乱数から作る 128 ビット＝32 桁の小文字の 16 進。変えず使い回さない）。長期の集約で
+--   操作者を同定する鍵はこれ。`actor_account_id`（`users.id`）はこの DB の中の参照で、古い
+--   バックアップに戻すと採番が戻り、復元の後に作った別人と番号が重なりうるので集約の鍵に
+--   しない。履歴の id（`history.history_id`）は復元で新しくなるので、復元の前に記録した
+--   ACK の操作者の発行元としても扱わない。
+-- この列を足す前の行は NULL のまま＝不明で、別人と結び付けない。
+ALTER TABLE events ADD COLUMN actor_account_uid TEXT;

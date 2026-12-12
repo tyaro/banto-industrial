@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! banto-alarm-server [run] [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
-//! banto-alarm-server create-admin --username <名前> [--display-name <表示名>]
-//!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
+//! banto-alarm-server join-identity --aud <アプリの識別子> --username <管理者>
+//!                    [--data-dir <path>] [--config <path>]
 //! banto-alarm-server restore --from <バックアップのファイル>
 //!                    [--data-dir <path>] [--config <path>] [--allow-unprotected-place]
 //! banto-alarm-server prepare-tls [--dns <名前>]... [--ip <IPv4>]... [--replace | --if-missing]
@@ -30,13 +30,9 @@
 //!   だけが開ける置き場でなければ起動しない（管理者の PowerShell で実行する）。`--data-dir`・
 //!   `--config`（絶対パス）で指した場所にも同じ確かめをかける。開発・試験で普通のフォルダを使う
 //!   ときだけ `--allow-unprotected-place` で確かめを外す（警告を 1 行出す。サービスは外せない）。
-//!   `create-admin`・`restore` も同じ（同じ DB を開くため）。確かめたフォルダは DB を使い終える
-//!   まで握り、開く直前に同じ場所かを確かめ直す（`place::PlaceGuard`。名前の差し替えを防ぐ）。
-//! - `create-admin`: 最初の管理者を作る（P4a、`banto_alarm_server_core::first_admin`。Hub・
-//!   ChronoGazer と同じ形）。標準入力が端末なら**入力を表示せず 2 回**尋ねる（P7a。一致して空で
-//!   なければ使う）。パイプ・ファイルからは 1 行目（UTF-8、先頭の BOM と末尾の改行 1 つは
-//!   取り除き、ほかの空白はパスワードの一部）。`password_input` を参照。警報サーバーを止めてから
-//!   実行する（データのフォルダの排他で確かめる）。
+//!   保護された置き場の握りは DB を使い終えるまで持つ。
+//! - `join-identity`: 停止中に同じ PC の Hub に参加する。保護の確認は外せない。
+//!   標準入力の 1 行目はアプリの秘密、2 行目は運用管理者のパスワード。端末では表示しない。
 //! - `restore`: DB をバックアップのファイルから戻し、**履歴の id を新しくする**（P4c-2、
 //!   `banto_alarm_server_core::restore`）。古い順の追いつきの取り手は `history_changed` を
 //!   受けて新しい履歴として取り込み直す。警報サーバーを止めてから実行する（排他で確かめる）。
@@ -91,7 +87,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use banto_alarm_server_core::config::CliArgs;
-use banto_alarm_server_core::first_admin::{self, NewAdmin};
+use banto_alarm_server_core::join;
 use banto_alarm_server_core::place::{self, PlaceGuard, Protection, ALLOW_UNPROTECTED_ARG};
 use banto_alarm_server_core::restore;
 use banto_alarm_server_core::tls_identity::{
@@ -104,9 +100,9 @@ fn main() {
     let mut raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     let first = raw.first().and_then(|arg| arg.to_str()).map(str::to_owned);
     match first.as_deref() {
-        Some("create-admin") => {
+        Some("join-identity") => {
             raw.remove(0);
-            std::process::exit(create_admin(raw));
+            std::process::exit(join_identity(raw));
         }
         Some("restore") => {
             raw.remove(0);
@@ -244,24 +240,22 @@ fn confirm_place(guard: &PlaceGuard) -> bool {
     }
 }
 
-/// `create-admin` の引数（パスワードは引数に入れない。プロセスの一覧と履歴に残るため）。
+/// `join-identity` の引数（パスワードは引数に入れない。プロセスの一覧と履歴に残るため）。
 #[derive(Debug, Default, PartialEq, Eq)]
-struct CreateAdminArgs {
+struct JoinArgs {
     username: String,
-    display_name: Option<String>,
+    aud: String,
     cli: CliArgs,
-    allow_unprotected: bool,
 }
 
-fn parse_create_admin_args(
-    args: impl IntoIterator<Item = OsString>,
-) -> Result<CreateAdminArgs, String> {
-    let mut parsed = CreateAdminArgs::default();
+fn parse_join_identity_args(args: impl IntoIterator<Item = OsString>) -> Result<JoinArgs, String> {
+    let mut parsed = JoinArgs::default();
     let mut username = None;
+    let mut aud = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some(name @ ("--username" | "--display-name")) => {
+            Some(name @ ("--username" | "--aud")) => {
                 let value = args
                     .next()
                     .and_then(|value| value.into_string().ok())
@@ -269,7 +263,7 @@ fn parse_create_admin_args(
                 let slot = if name == "--username" {
                     &mut username
                 } else {
-                    &mut parsed.display_name
+                    &mut aud
                 };
                 if slot.replace(value).is_some() {
                     return Err(format!("{name} が 2 度あります"));
@@ -283,30 +277,38 @@ fn parse_create_admin_args(
                 let value = args.next().ok_or("--config の後にファイルを書きます")?;
                 set_once(&mut parsed.cli.config, value, "--config")?;
             }
-            Some(ALLOW_UNPROTECTED_ARG) => set_flag(&mut parsed.allow_unprotected)?,
-            _ => return Err(format!("不明な引数です: '{}'", arg.to_string_lossy())),
+            _ => {
+                return Err(
+                    "join-identity の引数が正しくありません。秘密は標準入力から渡してください"
+                        .into(),
+                )
+            }
         }
     }
-    parsed.username = username.ok_or("--username が必要です")?;
+    parsed.username = username
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("--username が必要です")?;
+    parsed.aud = aud
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("--aud が必要です")?;
     Ok(parsed)
 }
 
-/// 新しい管理者のパスワードを読む（モジュール doc の `create-admin`）。
-fn read_new_password() -> Result<String, String> {
+fn read_join_credentials() -> Result<(String, String), String> {
     let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
-        return password_input::read_password_line(&mut stdin.lock());
+    if stdin.is_terminal() {
+        password_input::read_pair_hidden(
+            "アプリの秘密（非表示）: ",
+            "管理者のパスワード（非表示）: ",
+        )
+    } else {
+        password_input::read_pair(&mut stdin.lock())
     }
-    let (first, second) = password_input::read_password_twice_hidden(
-        "パスワード（入力は表示されません）: ",
-        "パスワード（確認のためもう一度）: ",
-    )?;
-    password_input::confirm_new_password(first, &second)
 }
 
-/// `create-admin`。待ち受けずに終わる。終了コードを返す。
-fn create_admin(args: Vec<OsString>) -> i32 {
-    let parsed = match parse_create_admin_args(args) {
+/// `join-identity`。待ち受けずに終わる。終了コードを返す。
+fn join_identity(args: Vec<OsString>) -> i32 {
+    let parsed = match parse_join_identity_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("banto-alarm-server: {message}");
@@ -316,22 +318,16 @@ fn create_admin(args: Vec<OsString>) -> i32 {
     };
     // 確かめた握りはパスワードを尋ねる前から書き終えるまで持つ（尋ねている間にフォルダの名前を
     // 差し替えられないように。#1493 の Codex P1）。
-    let Some((config, place_guard)) =
-        load_config(&parsed.cli, protection_of(parsed.allow_unprotected))
-    else {
+    let Some((config, place_guard)) = load_config(&parsed.cli, Protection::Required) else {
         return 1;
     };
-    let password = match read_new_password() {
-        Ok(password) => password,
+    let (secret, password) = match read_join_credentials() {
+        Ok(credentials) => credentials,
         Err(message) => {
             eprintln!("banto-alarm-server: {message}。DB には触れていません");
             return 1;
         }
     };
-    let display_name = parsed
-        .display_name
-        .clone()
-        .unwrap_or_else(|| parsed.username.clone());
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -342,31 +338,19 @@ fn create_admin(args: Vec<OsString>) -> i32 {
     if !confirm_place(&place_guard) {
         return 1;
     }
-    let created = runtime.block_on(first_admin::run_create_admin(
+    let code = match runtime.block_on(join::join_identity(
         &config.data_dir,
-        NewAdmin {
-            username: &parsed.username,
-            password: &password,
-            display_name: &display_name,
-        },
-    ));
-    let code = match created {
-        Ok(user) => {
-            println!(
-                "banto-alarm-server: 管理者のアカウント {} を作り、ログイン必須にしました（データのフォルダ: {}）。\
-                 警報の権限（alarm.read など）はユーザー管理で付けます",
-                user.username,
-                config.data_dir.display()
-            );
+        parsed.aud,
+        secret,
+        &parsed.username,
+        password,
+    )) {
+        Ok(()) => {
+            println!("banto-alarm-server: 管理者のログインを確認し、共通認証に参加しました");
             0
         }
         Err(err) => {
-            eprintln!(
-                "banto-alarm-server: 管理者のアカウントを作れませんでした: {}\n\
-                 banto-alarm-server: アカウント・ログイン必須・監査ログは変更していません\
-                 （新しい DB の場合、migration は適用済みです）",
-                first_admin::failure_reason(&err)
-            );
+            eprintln!("banto-alarm-server: 参加できませんでした: {err}");
             1
         }
     };
@@ -946,7 +930,7 @@ fn print_usage() {
         "使い方: banto-alarm-server [run] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
     );
     eprintln!(
-        "        banto-alarm-server create-admin --username <名前> [--display-name <表示名>] [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}] [< password.txt]"
+        "        banto-alarm-server join-identity --aud <アプリの識別子> --username <管理者> [--data-dir <path>] [--config <path>]"
     );
     eprintln!(
         "        banto-alarm-server restore --from <バックアップのファイル> [--data-dir <path>] [--config <path>] [{ALLOW_UNPROTECTED_ARG}]"
@@ -974,7 +958,7 @@ fn print_usage() {
         "  {ALLOW_UNPROTECTED_ARG}  置き場の保護を確かめない（開発・試験だけ。--data-dir か --config が要ります）"
     );
     eprintln!(
-        "  create-admin        端末なら入力を表示せず 2 回尋ねます。< password.txt はファイルから（UTF-8、BOM は有無どちらでも可。末尾の改行 1 つは除き、ほかの空白は一部）"
+        "  join-identity       停止中だけ。標準入力にアプリの秘密、管理者のパスワードの順で 1 行ずつ入力します（端末では非表示）"
     );
     eprintln!(
         "  prepare-tls         待ち受けの TLS の鍵と自己署名の証明書を置き場の tls に作り、SHA-256 の指紋を出す（管理者。SAN はコンピューター名と --dns・--ip。既にあれば --replace で置き換え。--if-missing は揃っていれば何も変えず指紋を出す）"
@@ -1080,13 +1064,6 @@ mod tests {
             Protection::Skipped
         );
         assert!(parse(&["--allow-unprotected-place", "--allow-unprotected-place"]).is_err());
-        let create = |args: &[&str]| parse_create_admin_args(args.iter().map(OsString::from));
-        assert!(!create(&["--username", "a"]).unwrap().allow_unprotected);
-        assert!(
-            create(&["--username", "a", "--allow-unprotected-place"])
-                .unwrap()
-                .allow_unprotected
-        );
         let restore = |args: &[&str]| parse_restore_args(args.iter().map(OsString::from));
         assert!(
             restore(&["--from", "b", "--allow-unprotected-place"])
@@ -1096,16 +1073,43 @@ mod tests {
     }
 
     #[test]
-    fn the_create_admin_arguments_are_read() {
-        let parse = |args: &[&str]| parse_create_admin_args(args.iter().map(OsString::from));
-        let args = parse(&["--username", "owner", "--data-dir", "d"]).unwrap();
+    fn the_join_identity_arguments_are_read() {
+        let parse = |args: &[&str]| parse_join_identity_args(args.iter().map(OsString::from));
+        let args = parse(&[
+            "--aud",
+            "alarm:0123456789abcdef",
+            "--username",
+            "owner",
+            "--data-dir",
+            "d",
+        ])
+        .unwrap();
         assert_eq!(args.username, "owner");
-        assert_eq!(args.display_name, None);
+        assert_eq!(args.aud, "alarm:0123456789abcdef");
         assert_eq!(args.cli.data_dir, Some(PathBuf::from("d")));
-        assert!(parse(&[]).is_err());
-        assert!(parse(&["--username"]).is_err());
-        assert!(parse(&["--username", "a", "--username", "b"]).is_err());
-        assert!(parse(&["--username", "a", "--password", "x"]).is_err());
+        for args in [
+            &["--username", "owner"][..],
+            &["--aud", "app"],
+            &["--aud", "app", "--username", "owner", "--username", "other"],
+            &[
+                "--aud",
+                "app",
+                "--username",
+                "owner",
+                "--allow-unprotected-place",
+            ],
+            &[
+                "--aud",
+                "app",
+                "--username",
+                "owner",
+                "--password",
+                "sensitive",
+            ],
+            &["--aud", "app", "--username", "owner", "sensitive"],
+        ] {
+            assert!(!parse(args).unwrap_err().contains("sensitive"));
+        }
     }
 
     #[test]

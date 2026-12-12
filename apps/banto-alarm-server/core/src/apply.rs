@@ -66,7 +66,8 @@
 //!
 //! 適用は人の操作で、誰が適用したかを残す（適用のイベント `definitionsApplied` の `actor`・
 //! `actor_account_id`・`actor_account_uid`、適用済みの写しの `applied_by*`）。押した人は ACK と
-//! 同じくセッションのアカウントからだけ取る（[`DefineOperator`]）。適用の記録の正本は警報
+//! 同じく発行元の証明の `sub` で記録する（[`DefineOperator`]、`actor_account_id` は NULL）。
+//! 適用の記録の正本は警報
 //! サーバーのイベント（写しと同じトランザクション）で、banto の `audit_log` には書かない
 //! （権限の無い要求の `denied` は [`crate::auth::protect`] が残す）。
 

@@ -13,7 +13,9 @@
 #   3. 管理者の PowerShell で `banto-alarm-server prepare-place` を実行し、所有者と ACL を
 #      整えます（メモ帳で保存すると所有者が編集した管理者になり、そのままでは起動しません。
 #      編集のたびに実行してください）。
-#   4. 初回だけ `banto-alarm-server create-admin --username <名前>`（パスワードは非表示で入力）。
+#   4. サービス停止中に `banto-alarm-server join-identity --aud <アプリの識別子> --username <管理者>`。
+#      同じ PC の Hub で発行したアプリの秘密、管理者のパスワードを 1 行ずつ入力します。
+#      参加の資格は保護された identity.json に保存されます。この設定ファイルには書きません。
 #   5. Start-Service BantoAlarmServer
 
 # 平文の待ち受け。ループバックだけ（既定 127.0.0.1:8725）。変えなくて構いません。

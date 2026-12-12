@@ -1,11 +1,10 @@
 //! 実行ファイル `banto-alarm-server` を子プロセスで動かす試験（起動して止まる本体の試験は
 //! `banto-alarm-server-core` の `tests/startup.rs`。ここは起動の前に断る経路と
-//! `create-admin`・`restore` のサブコマンド）。
+//! `join-identity`・`restore` のサブコマンド）。
 //!
 //! 一時のフォルダは保護された置き場ではないので、保護の確かめを試す試験の外は
 //! `--allow-unprotected-place` を付ける（開発・試験の緩め方。P7a）。サービスの登録は試験でしない。
 
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn exe() -> Command {
@@ -85,11 +84,18 @@ fn allowing_an_unprotected_place_still_needs_a_data_dir() {
 }
 
 #[test]
-fn create_admin_refuses_an_unprotected_data_dir_before_reading_the_password() {
+fn join_identity_refuses_an_unprotected_data_dir_before_reading_the_password() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().to_path_buf();
     let output = exe()
-        .args(["create-admin", "--username", "owner", "--data-dir"])
+        .args([
+            "join-identity",
+            "--aud",
+            "alarm:0123456789abcdef",
+            "--username",
+            "owner",
+            "--data-dir",
+        ])
         .arg(&data_dir)
         .stdin(Stdio::null())
         .output()
@@ -99,80 +105,53 @@ fn create_admin_refuses_an_unprotected_data_dir_before_reading_the_password() {
 }
 
 #[test]
-fn create_admin_reads_the_password_from_stdin_and_creates_the_admin() {
-    let dir = tempfile::tempdir().unwrap();
-    let create = |username: &str| {
-        let mut child = exe()
-            .args([
-                "create-admin",
-                "--username",
-                username,
-                UNPROTECTED,
-                "--data-dir",
-            ])
-            .arg(dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"owner-password-1\r\n")
-            .unwrap();
-        child.wait_with_output().unwrap()
-    };
-    let output = create("owner");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("owner"));
-    // 同じ名前は断る（1、何も変えない）。
-    let again = create("owner");
-    assert_eq!(again.status.code(), Some(1));
+fn no_local_admin_or_unprotected_join_and_no_secret_on_the_command_line() {
+    for args in [
+        &["create-admin", "--username", "owner"][..],
+        &[
+            "join-identity",
+            "--aud",
+            "alarm:0123456789abcdef",
+            "--username",
+            "owner",
+            UNPROTECTED,
+        ],
+        &[
+            "join-identity",
+            "--aud",
+            "alarm:0123456789abcdef",
+            "--username",
+            "owner",
+            "--secret",
+            "sensitive",
+        ],
+        &["join-identity", "--username", "owner"],
+    ] {
+        let output = exe().args(args).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("sensitive"));
+    }
 }
 
-#[test]
-fn create_admin_without_a_username_exits_with_2() {
-    let output = exe()
-        .args(["create-admin", "--data-dir", "d"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+// 発行元への接続もサービスの起動もせず、参加用の新規 DB を作る。
+fn fresh_database(data_dir: &std::path::Path) {
+    std::fs::create_dir_all(data_dir).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = banto_alarm_server_core::store::open(data_dir)
+            .await
+            .unwrap();
+        banto_alarm_server_core::store::history_id(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    });
 }
 
 #[test]
 fn restore_replaces_the_db_and_renews_the_history_id_each_time() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
-    let mut child = exe()
-        .args([
-            "create-admin",
-            "--username",
-            "owner",
-            UNPROTECTED,
-            "--data-dir",
-        ])
-        .arg(&data_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"owner-password-1\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    fresh_database(&data_dir);
     // 止まっている警報サーバーの DB の写しをバックアップにする。
     let backup = dir.path().join("backup.db");
     std::fs::copy(data_dir.join("alarm-server.db"), &backup).unwrap();
@@ -419,27 +398,7 @@ fn check_reports_the_migration_plan_and_backup_makes_a_copy_that_restore_takes()
     assert!(text(&none).contains("backup-file=none"));
 
     // この版で作った DB: 当てる migration は無い。
-    let mut child = exe()
-        .args([
-            "create-admin",
-            "--username",
-            "owner",
-            UNPROTECTED,
-            "--data-dir",
-        ])
-        .arg(&data_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"owner-password-1\n")
-        .unwrap();
-    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(0));
+    fresh_database(&data_dir);
     let current = run("check", &[]);
     assert_eq!(current.status.code(), Some(0), "{}", text(&current));
     assert!(
@@ -539,28 +498,8 @@ fn check_after_stop_tells_how_to_roll_back_and_set_aside_db_moves_the_db() {
     assert_eq!(line(&untouched, "rollback"), "exe-only");
     assert_eq!(line(&untouched, "rollback-determined"), "yes");
 
-    // 新しい exe が起動して DB を作った（ここでは create-admin で代わりに作る）。
-    let mut child = exe()
-        .args([
-            "create-admin",
-            "--username",
-            "owner",
-            UNPROTECTED,
-            "--data-dir",
-        ])
-        .arg(&data_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"owner-password-1\n")
-        .unwrap();
-    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(0));
+    // 新しい exe が起動して DB を作った状態。
+    fresh_database(&data_dir);
     let created = run(&["check", "--after-stop", "new-db"]);
     assert_eq!(created.status.code(), Some(0), "{}", text(&created));
     assert_eq!(line(&created, "db-state"), "none");

@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | `GET /api/v1/status` | なし | 死活の確認の最小限: `{"version": "…", "engine": {"state": "running"}}`（[`PublicStatus`]） |
 //! | `GET /api/v1/status/detail` | `alarm.read`（セッションか API キー） | 下の [`Status`] の全部 |
-//! | `/api/auth/*`・`/api/users*`・`/api/permissions`・`/api/audit-log*`・`/api/api-keys*` | banto の流儀（[`crate::auth::admin_router`]） | ログイン・利用者・権限・監査・API キー |
+//! | `/api/auth/*`・`/api/audit-log*`・`/api/api-keys*` | banto の流儀（[`crate::auth::admin_router`]） | 共通認証のログイン・監査・API キー |
 //!
 //! 認証なしで返すのは、版と `engine.state` だけ（P4a）。SCADA がログインの前に「警報
 //! サーバーが動いているか・判定しているか」を出せるように残し、`hub_id`・つないでいる Hub・

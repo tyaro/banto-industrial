@@ -14,9 +14,8 @@ update-test-fixture = []
 [dependencies]
 # 警報の状態機械（P1）。この crate は入力を当てて保存し、書けたら確定するだけ。
 banto-alarm = { path = "../../../crates/banto-alarm" }
-# 設計 §7.1 の SQLite。開き方（WAL・外部キー・無ければ作る）は Hub・ChronoGazer と同じ
-# `banto_storage::connect_sqlite` を使い、migration は `sqlx::migrate!`（Hub の
-# `migrations-sqlite/` と同じ置き方）。
+# 設計 §7.1 の SQLite。開き方は Hub と同じ `banto_storage::connect_sqlite`、
+# migration は共通認証に参加する組（`migrations-joiner-sqlite/`）を使う。
 banto-storage = { workspace = true, features = ["sqlite"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 # データのフォルダごとの二重起動の拒否（Hub・ChronoGazer と同じ共有 crate）。
@@ -63,11 +62,14 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 # Hub の購読（P3b、設計 §3.2）。同じ workspace の crate。
 banto-tagclient = { path = "../../../crates/banto-tagclient" }
 
-# banto の認証（P4a、設計 §6「P4a で決めたこと」）: 利用者・ログインのセッション・権限
-# （banto#697）・監査は Hub・ChronoGazer と同じ banto の部品をそのまま組む。
+# 共通認証 I3。Hub の TLS 証明書と発行元の公開鍵を同じ PC の保護された置き場で確かめる。
 banto-core = { workspace = true }
-banto-server = { workspace = true }
-banto-admin-services = { workspace = true }
+banto-server = { workspace = true, features = ["identity"] }
+banto-admin-services = { workspace = true, features = ["identity"] }
+banto-identity.workspace = true
+banto-identity-trust = { path = "../../../crates/banto-identity-trust" }
+banto-hub-tls-trust = { path = "../../../crates/banto-hub-tls-trust" }
+reqwest = { workspace = true, features = ["rustls"] }
 # API キー（照合・発行・失効）。Hub・ChronoGazer と同じ共有 crate（接頭辞とスコープだけ
 # この app が決める）。
 banto-api-keys = { path = "../../../crates/banto-api-keys" }
@@ -80,6 +82,7 @@ socket2 = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+tower = { workspace = true, features = ["util"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 # Hub を立てる結合の試験（tests/hub_integration.rs と P6a の tests/e2e_plc_sim.rs。立て方は

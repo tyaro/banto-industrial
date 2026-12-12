@@ -5,7 +5,7 @@
 //! - `alarm.ack` を持つログインのセッションだけ（権限なし・API キー・CSRF の印の無い
 //!   セッションは 403、認証なしは 401）。本文の形の誤りは 400 で何も当てない。
 //! - 押した人はセッションのアカウントで、ACK のイベントの `actor`（名前）と
-//!   `actor_account_id`（`users.id`）に残る。消して同じ名前で作り直したアカウントは別の id。
+//!   `actor_account_uid`（発行元の `sub`）に残る。消して同じ名前で作り直したアカウントは別の id。
 //! - 別の Hub を検出している間は `hub_mismatch` で断り、同じ Hub の切断の間は受ける。
 //! - 受理した ACK は配信の `change` に乗る。保存できなければ `store_error` で状態は変わらない。
 //! - 再起動の後も確認済みのまま戻る。相手が途中で切っても ACK とイベントは残る。
@@ -20,20 +20,16 @@ use banto_alarm::{Quality, TagValue};
 use banto_alarm_server_core::ack::{ACK_PATH, MAX_ITEMS};
 use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+mod issuer;
 use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
-use banto_alarm_server_core::{start, store, Config, RunningServer};
+use banto_alarm_server_core::{store, Config};
 use futures_util::StreamExt;
+use issuer::{start, RunningServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-const ADMIN: NewAdmin<'static> = NewAdmin {
-    username: "owner",
-    password: "owner-password-1",
-    display_name: "管理者",
-};
 const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
 /// 1 つの通知・結果を待つ上限（来るはずのものが来ないときに試験を止めるため）。
 const WAIT: Duration = Duration::from_secs(10);
@@ -146,46 +142,15 @@ async fn login(addr: SocketAddr, username: &str, password: &str) -> String {
         .to_owned()
 }
 
-/// viewer の利用者 `username` を作り、`permissions` を付けてログインする。
-async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str]) -> String {
-    user_with_id(addr, admin, username, permissions).await.1
-}
-
-/// [`user`] と同じで、アカウントの id（`users.id`）も返す。
-async fn user_with_id(
-    addr: SocketAddr,
-    admin: &str,
-    username: &str,
-    permissions: &[&str],
-) -> (i64, String) {
-    let password = format!("{username}-password-1");
-    let (code, body) = session_call(
-        addr,
-        "POST",
-        "/api/users",
-        admin,
-        Some(&json!({
-            "username": username, "password": password,
-            "displayName": username, "role": "viewer",
-        })),
+/// 発行元で権限を付けてから警報サーバーにログインする。
+async fn user(server: &RunningServer, username: &str, permissions: &[&str]) -> String {
+    server.issuer.create(username, permissions).await;
+    login(
+        server.local_addr(),
+        username,
+        &format!("{username}-password-1"),
     )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
-        .as_i64()
-        .unwrap();
-    let (code, body) = session_call(
-        addr,
-        "PUT",
-        &format!("/api/users/{id}"),
-        admin,
-        Some(&json!({
-            "displayName": username, "role": "viewer", "permissions": permissions,
-        })),
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    (id, login(addr, username, &password).await)
+    .await
 }
 
 /// `alarm.read` の API キーを発行する。
@@ -267,12 +232,12 @@ async fn ack_events(dir: &Path) -> Vec<(String, Option<String>)> {
 }
 
 /// ACK のイベントの押した人（名前・アカウントの id）。
-async fn ack_actors(dir: &Path) -> Vec<(Option<String>, Option<i64>)> {
+async fn ack_actors(dir: &Path) -> Vec<(Option<String>, Option<String>)> {
     let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
         .await
         .unwrap();
     let rows = sqlx::query_as(
-        "SELECT actor, actor_account_id FROM events WHERE kind = 'acked' ORDER BY seq",
+        "SELECT actor, actor_account_uid FROM events WHERE kind = 'acked' ORDER BY seq",
     )
     .fetch_all(&pool)
     .await
@@ -283,12 +248,11 @@ async fn ack_actors(dir: &Path) -> Vec<(Option<String>, Option<i64>)> {
 
 /// 管理者・`alarm.read`＋`alarm.ack` の運転員 `op1` を用意し、`alarm-1` を発報させる。
 async fn acking_server(dir: &Path) -> (RunningServer, String, String) {
-    run_create_admin(dir, ADMIN).await.unwrap();
     write_definitions(dir).await;
     let server = start(config(dir)).await.unwrap();
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
-    let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    let admin = login(addr, issuer::OWNER, issuer::PASSWORD).await;
+    let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
     let input = server.input().unwrap();
     input
         .request(AlarmInput::connection(0, HubConnection::Live))
@@ -366,6 +330,10 @@ async fn only_the_viewed_occurrence_is_acknowledged_and_each_item_gets_its_own_r
         events[0]["actor"], "op1",
         "押した人はセッションのアカウント"
     );
+    assert_eq!(
+        events[0]["actor_account_uid"],
+        server.issuer.account("op1").await.account_uid.unwrap()
+    );
     assert!(change["version"].as_u64().unwrap() > first["version"].as_u64().unwrap());
     let after = snapshot(addr, &op).await;
     assert_eq!(after["seq"], n + 1);
@@ -386,7 +354,7 @@ async fn ack_needs_a_logged_in_session_with_alarm_ack_and_a_well_formed_body() {
     let (server, admin, op) = acking_server(dir.path()).await;
     let addr = server.local_addr();
     let key = read_key(addr, &admin).await;
-    let reader = user(addr, &admin, "reader", &["alarm.read"]).await;
+    let reader = user(&server, "reader", &["alarm.read"]).await;
     let body = json!({ "items": [viewed(&snapshot(addr, &op).await, "alarm-1")] });
 
     // 認証なしは 401。
@@ -522,11 +490,9 @@ async fn an_acknowledged_alarm_is_restored_as_acknowledged_after_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_definitions_every_item_is_engine_stopped() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
-    let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
     let item = json!({ "id": "alarm-1", "occurrence": "x", "recurrence": 0 });
     assert_eq!(ack(addr, &op, vec![item]).await, ["engine_stopped"]);
     server.shutdown().await.unwrap();
@@ -602,13 +568,11 @@ async fn an_ack_is_kept_with_its_event_even_if_the_client_disconnects() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_recreated_account_with_the_same_name_leaves_a_different_account_id_on_its_ack() {
+async fn a_recreated_account_with_the_same_name_leaves_a_different_subject_on_its_ack() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     write_definitions(dir.path()).await;
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
     let input = server.input().unwrap();
     input
         .request(AlarmInput::connection(0, HubConnection::Live))
@@ -617,7 +581,9 @@ async fn a_recreated_account_with_the_same_name_leaves_a_different_account_id_on
     input.request(bit_value("T2", false)).await.unwrap();
 
     // 利用者 A（op1）で 1 回目を ACK。
-    let (first_id, op) = user_with_id(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
+    let first = server.issuer.account("op1").await;
+    let first_id = first.account_uid.unwrap();
     input.request(bit_value("T1", true)).await.unwrap();
     let viewing = snapshot(addr, &op).await;
     assert_eq!(
@@ -626,17 +592,16 @@ async fn a_recreated_account_with_the_same_name_leaves_a_different_account_id_on
     );
 
     // A を消し、同じ名前で作り直す。
-    let (code, body) = session_call(
-        addr,
-        "DELETE",
-        &format!("/api/users/{first_id}"),
-        &admin,
-        None,
-    )
-    .await;
-    assert!((200..300).contains(&code), "{code} {body}");
-    let (second_id, op) = user_with_id(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
-    assert_ne!(first_id, second_id, "users.id は使い回さない");
+    server
+        .issuer
+        .role
+        .users()
+        .delete_user(first.id, None)
+        .await
+        .unwrap();
+    let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
+    let second_id = server.issuer.account("op1").await.account_uid.unwrap();
+    assert_ne!(first_id, second_id, "発行元の sub は使い回さない");
 
     // 復帰（確認済み → 正常）→ 新しい回を、作り直した A で ACK。
     input.request(bit_value("T1", false)).await.unwrap();

@@ -21,7 +21,7 @@
 //! 2. 渡されたファイルを予約する（`stage_restore_from_bytes`: 一時のファイルに書いて
 //!    整合性・必須の表・この app の migration の履歴を確かめてから
 //!    `backups/alarm-server.db/restore-pending.sqlite3` へ rename）。migration の基準を
-//!    `0101_alarm_init` にするので、警報の表（`history` など）の無い DB は断る。
+//!    参加用の 6 にし、警報の表（`history`）も必須にする。
 //! 3. **予約したファイルの履歴の id を新しい UUID にする**（今の DB には触れていない）。
 //! 4. 適用する（`apply_pending_restore_at_startup`: もう一度確かめ、今の DB を
 //!    `pre-restore-*` に写し、`-wal`・`-shm` を消して、予約を DB の名前へ rename）。
@@ -37,17 +37,19 @@
 use std::path::{Path, PathBuf};
 
 use banto_admin_services::audit::{record_on_sqlite, AuditEntry, ACTOR_KIND_CLI};
-use banto_admin_services::backup::{BackupService, MigrationManifest};
-use banto_admin_services::users::{Role, BUILTIN_ADMIN_USERNAME};
+use banto_admin_services::backup::{
+    BackupService, CandidateCheck, CandidateVerdict, MigrationManifest,
+};
+use banto_core::BantoError;
 use banto_storage::Db;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::{ConnectOptions, Connection};
 
 use crate::store::{self, DB_FILE_NAME};
+use crate::update::{has_local_users, migration_plan_for_file, MigrationPlan, LOCAL_USERS_REASON};
 
-/// 復元の候補が当ててあるべき最後の migration（`0101_alarm_init`。警報の表を作る）。
-/// これより後の migration（0102 以降）は、欠けていても戻した後の `open` が当てる。
-pub const BASELINE_MIGRATION_VERSION: i64 = 101;
+/// 参加用の組を見分ける 6 本。旧版と同じ業務の表（0101 以降）は判定材料にしない。
+pub const BASELINE_MIGRATION_VERSION: i64 = 6;
 
 /// 監査の行の `origin`。
 const ORIGIN_CLI: &str = "cli";
@@ -93,6 +95,20 @@ pub fn migration_manifest() -> MigrationManifest {
             .map(|migration| (migration.version, migration.checksum.to_vec())),
         BASELINE_MIGRATION_VERSION,
     )
+    .with_required_tables(["settings", "audit_log", "ui_settings", "history"])
+    .with_candidate_check(CandidateCheck::new(|path| async move {
+        // 参加用の履歴があっても users が残っていたら、入れ替え後の起動で止まる。
+        // 警報の表を作った 0101 も履歴に必要だが、組を見分ける基準には含めない。
+        match migration_plan_for_file(&path).await {
+            MigrationPlan::Refused(reason) => Ok(CandidateVerdict::Rejected(reason)),
+            MigrationPlan::WillApply(versions) if versions.contains(&101) => Ok(
+                CandidateVerdict::Rejected("警報サーバーの migration 0101 がありません".into()),
+            ),
+            MigrationPlan::Unknown(reason) => Err(BantoError::Storage(reason)),
+            MigrationPlan::NoDb => Err(BantoError::Storage("復元候補がありません".into())),
+            _ => Ok(CandidateVerdict::Accepted),
+        }
+    }))
 }
 
 /// CLI の `restore` の本体（モジュール doc の手順）。
@@ -105,13 +121,42 @@ pub async fn run_restore(data_dir: &Path, from: &Path) -> Result<Restored, Resto
     })?;
     let _lock = crate::lock::acquire(data_dir, crate::lock::HOST_KIND_CONSOLE)
         .map_err(|err| RestoreError::Locked(err.to_string()))?;
+    // 更新の巻き戻しでは、戻した exe が知らない新しい版の DB へ復元する。
+    // 復元先はローカルの利用者の表だけを確かめ、組の判定・破損時の扱いは banto に任せる。
+    let db_path = data_dir.join(DB_FILE_NAME);
+    if db_path.is_file() {
+        let users = async {
+            let mut conn = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .read_only(true)
+                .create_if_missing(false)
+                .connect()
+                .await?;
+            let result = has_local_users(&mut conn).await;
+            let _ = conn.close().await;
+            result
+        }
+        .await;
+        match users {
+            Ok(true) => return Err(RestoreError::NotApplied(LOCAL_USERS_REASON.into())),
+            Ok(false) => {}
+            // 開く時も読む時も、SQLite の基本コードが CORRUPT / NOTADB なら上流で扱う。
+            Err(sqlx::Error::Database(err))
+                if matches!(
+                    err.code()
+                        .and_then(|code| code.parse::<i32>().ok())
+                        .map(|code| code & 0xff),
+                    Some(11 | 26)
+                ) => {}
+            Err(err) => return Err(RestoreError::NotApplied(err.to_string())),
+        }
+    }
     let bytes = tokio::fs::read(from)
         .await
         .map_err(|source| RestoreError::ReadSource {
             path: from.to_path_buf(),
             source,
         })?;
-    let db_path = data_dir.join(DB_FILE_NAME);
     // 予約・取り消しは DB の pool を使わない（SQLite であることの確かめだけ）。今の DB を
     // 開かないよう、メモリの DB を渡す（ChronoGazer の起動時の復旧と同じ）。
     let memory = banto_storage::connect_sqlite_memory()
@@ -228,18 +273,13 @@ async fn after_swap(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|err| after(err.to_string()))?;
-    let builtin_admin_id: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM users WHERE kind = 'builtin' ORDER BY id LIMIT 1")
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| after(err.to_string()))?;
     record_on_sqlite(
         &mut tx,
         &AuditEntry {
-            actor_username: Some(BUILTIN_ADMIN_USERNAME),
-            actor_id: builtin_admin_id,
+            actor_username: None,
+            actor_id: None,
             actor_uid: None,
-            actor_role: Some(Role::Admin.as_str()),
+            actor_role: None,
             actor_kind: Some(ACTOR_KIND_CLI),
             action: "restore_applied",
             resource: "backups",
@@ -257,4 +297,61 @@ async fn after_swap(
     .map_err(|err| after(err.to_string()))?;
     tx.commit().await.map_err(|err| after(err.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rollback_restores_a_joiner_backup_over_a_newer_joiner_database() {
+        let target = tempfile::tempdir().unwrap();
+        let pool = store::open(target.path()).await.unwrap();
+        let previous = store::history_id(&pool).await.unwrap();
+        pool.close().await;
+        let path = target.path().join(DB_FILE_NAME);
+        let backup = target.path().join("before-update.db");
+        std::fs::copy(&path, &backup).unwrap();
+        let pool = store::open(target.path()).await.unwrap();
+        sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+                     VALUES (9999, 'future', 1, X'0123', 1)")
+            .execute(&pool).await.unwrap();
+        pool.close().await;
+        assert!(matches!(
+            migration_plan_for_file(&path).await,
+            MigrationPlan::Refused(_)
+        ));
+        let restored = run_restore(target.path(), &backup).await.unwrap();
+        assert_ne!(restored.history_id, previous);
+        let pool = store::open(target.path()).await.unwrap();
+        assert_eq!(store::history_id(&pool).await.unwrap(), restored.history_id);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn mixed_schema_is_rejected_before_the_destination_is_replaced() {
+        let target = tempfile::tempdir().unwrap();
+        let pool = store::open(target.path()).await.unwrap();
+        let id = store::history_id(&pool).await.unwrap();
+        pool.close().await;
+        let path = target.path().join(DB_FILE_NAME);
+        let before = std::fs::read(&path).unwrap();
+
+        let source = tempfile::tempdir().unwrap();
+        let pool = store::open(source.path()).await.unwrap();
+        sqlx::query("CREATE TABLE Users (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let err = run_restore(target.path(), &source.path().join(DB_FILE_NAME))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RestoreError::Refused(_)), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let pool = store::open(target.path()).await.unwrap();
+        assert_eq!(store::history_id(&pool).await.unwrap(), id);
+        pool.close().await;
+    }
 }

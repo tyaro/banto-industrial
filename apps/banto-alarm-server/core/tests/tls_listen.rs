@@ -19,7 +19,7 @@ use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::api::TlsStatus;
 use banto_alarm_server_core::config::CliArgs;
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+mod issuer;
 use banto_alarm_server_core::place::tls::{listen_identity, TlsLoadError};
 use banto_alarm_server_core::place::{PlaceError, Protection};
 use banto_alarm_server_core::tls_identity::{
@@ -39,11 +39,6 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-const ADMIN: NewAdmin<'static> = NewAdmin {
-    username: "owner",
-    password: "owner-password-1",
-    display_name: "管理者",
-};
 const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
 /// 1 つの応答・通知を待つ上限（来るはずのものが来ないときに試験を止めるため）。
 const WAIT: Duration = Duration::from_secs(10);
@@ -268,11 +263,10 @@ fn token_of(body: &str, field: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tls_port_serves_rest_login_detail_and_the_stream_to_a_pinned_client() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     write_definitions(dir.path()).await;
     let identity = valid_identity();
     let pin = identity.fingerprint;
-    let server = start_with_tls(config(dir.path()), Some(identity.clone()))
+    let server = issuer::joined(config(dir.path()), None, Some(identity.clone()))
         .await
         .unwrap();
     let tls_addr = server.tls_addr().expect("TLS で待ち受けている");
@@ -519,12 +513,11 @@ async fn without_a_usable_identity_the_tls_listen_does_not_start() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_certificate_that_expires_within_30_days_starts_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     let now = now_unix();
     let soon = identity(now - 300 * DAY, now + 10 * DAY);
     assert!(matches!(soon.validity, Validity::ExpiresSoon { .. }));
     let pin = soon.fingerprint;
-    let server = start_with_tls(config(dir.path()), Some(soon))
+    let server = issuer::joined(config(dir.path()), None, Some(soon))
         .await
         .unwrap();
     let tls: &TlsStatus = server.status().tls.as_ref().unwrap();

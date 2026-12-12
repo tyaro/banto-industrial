@@ -19,19 +19,15 @@ use banto_alarm::{Quality, TagValue};
 use banto_alarm_server_core::ack::ACK_PATH;
 use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+mod issuer;
 use banto_alarm_server_core::history::{EVENTS_PATH, HISTORY_PATH, MAX_LIMIT};
 use banto_alarm_server_core::restore;
 use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
-use banto_alarm_server_core::{start, store, Config, RunningServer};
+use banto_alarm_server_core::{store, Config};
+use issuer::{start, RunningServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const ADMIN: NewAdmin<'static> = NewAdmin {
-    username: "owner",
-    password: "owner-password-1",
-    display_name: "管理者",
-};
 const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
 
 fn config(dir: &Path) -> Config {
@@ -142,36 +138,15 @@ async fn login(addr: SocketAddr, username: &str, password: &str) -> String {
         .to_owned()
 }
 
-/// viewer の利用者 `username` を作り、`permissions` を付けてログインする。
-async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str]) -> String {
-    let password = format!("{username}-password-1");
-    let (code, body) = session_call(
-        addr,
-        "POST",
-        "/api/users",
-        admin,
-        Some(&json!({
-            "username": username, "password": password,
-            "displayName": username, "role": "viewer",
-        })),
+/// 発行元で権限を付けてから警報サーバーにログインする。
+async fn user(server: &RunningServer, username: &str, permissions: &[&str]) -> String {
+    server.issuer.create(username, permissions).await;
+    login(
+        server.local_addr(),
+        username,
+        &format!("{username}-password-1"),
     )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
-        .as_i64()
-        .unwrap();
-    let (code, body) = session_call(
-        addr,
-        "PUT",
-        &format!("/api/users/{id}"),
-        admin,
-        Some(&json!({
-            "displayName": username, "role": "viewer", "permissions": permissions,
-        })),
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    login(addr, username, &password).await
+    .await
 }
 
 /// `alarm.read` の API キーを発行する。
@@ -255,12 +230,11 @@ fn seqs(events: &Value) -> Vec<i64> {
 /// 管理者・`alarm.read`＋`alarm.ack` の運転員 `op1` を用意し、発報・復帰・ACK のイベントを
 /// 作る。`(server, admin, op, key)`。
 async fn server_with_events(dir: &Path) -> (RunningServer, String, String, String) {
-    run_create_admin(dir, ADMIN).await.unwrap();
     write_definitions(dir).await;
     let server = start(config(dir)).await.unwrap();
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
-    let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    let admin = login(addr, issuer::OWNER, issuer::PASSWORD).await;
+    let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
     let key = read_key(addr, &admin).await;
     let input = server.input().unwrap();
     input
@@ -512,10 +486,9 @@ async fn the_catch_up_is_oldest_first_and_its_cursor_survives_a_restart() {
 async fn deleted_sequence_numbers_are_a_gap_and_an_empty_or_fresh_history_has_none() {
     // 空の表: 最初からも 0 からも欠けは出ない。
     let empty = tempfile::tempdir().unwrap();
-    run_create_admin(empty.path(), ADMIN).await.unwrap();
     let server = start(config(empty.path())).await.unwrap();
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
+    let admin = login(addr, issuer::OWNER, issuer::PASSWORD).await;
     let key = read_key(addr, &admin).await;
     let page = get(addr, &key, EVENTS_PATH).await;
     let empty_id = page["history_id"].as_str().unwrap().to_owned();
@@ -660,7 +633,7 @@ async fn history_and_catch_up_need_alarm_read_and_a_well_formed_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let (server, admin, op, key) = server_with_events(dir.path()).await;
     let addr = server.local_addr();
-    let nobody = user(addr, &admin, "nobody", &[]).await;
+    let nobody = user(&server, "nobody", &[]).await;
     for path in [HISTORY_PATH, EVENTS_PATH] {
         // 認証なしは 401、`alarm.read` の無い利用者（管理者も既定では持たない）は 403。
         let (code, _) = request(addr, "GET", path, &[], None).await;
@@ -819,7 +792,7 @@ async fn head_middle_and_tail_gaps_are_all_walked_by_following_more() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_history_and_catch_up_carry_the_ack_account_id() {
+async fn the_history_and_catch_up_carry_the_issuer_subject() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _admin, _op, key) = server_with_events(dir.path()).await;
     let addr = server.local_addr();
@@ -833,8 +806,8 @@ async fn the_history_and_catch_up_carry_the_ack_account_id() {
             .unwrap_or_else(|| panic!("{page}"))
             .clone();
         assert_eq!(acked["actor"], "op1");
-        assert!(acked["actor_account_id"].is_i64(), "{acked}");
-        let (_, uid) = account(dir.path(), "op1").await;
+        assert_eq!(acked["actor_account_id"], Value::Null);
+        let uid = server.issuer.account("op1").await.account_uid.unwrap();
         assert_eq!(acked["actor_account_uid"], uid.as_str(), "{acked}");
         let other = page["events"]
             .as_array()
@@ -849,21 +822,6 @@ async fn the_history_and_catch_up_carry_the_ack_account_id() {
     server.shutdown().await.unwrap();
 }
 
-/// 利用者 `username` の (`users.id`, `users.account_uid`)。
-async fn account(dir: &Path, username: &str) -> (i64, String) {
-    let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
-        .await
-        .unwrap();
-    let row = sqlx::query_as("SELECT id, account_uid FROM users WHERE username = ?")
-        .bind(username)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
-    row
-}
-
-/// `alarm-1` を復帰させてから発報し直し（新しい回）、`token` の利用者でその回を ACK する。
 async fn reoccur_and_ack_alarm_1(server: &RunningServer, token: &str) {
     let addr = server.local_addr();
     let input = server.input().unwrap();
@@ -897,7 +855,7 @@ async fn reoccur_and_ack_alarm_1(server: &RunningServer, token: &str) {
 
 /// 追いつきの口で最初から全部取り、ACK のイベントを (通番, actor, actor_account_id,
 /// actor_account_uid) で返す。
-async fn acked_events(addr: SocketAddr, key: &str) -> Vec<(i64, String, i64, String)> {
+async fn acked_events(addr: SocketAddr, key: &str) -> Vec<(i64, String, Option<i64>, String)> {
     let page = get(addr, key, &format!("{EVENTS_PATH}?limit=1000")).await;
     assert_eq!(page["more"], false, "{page}");
     page["events"]
@@ -909,7 +867,7 @@ async fn acked_events(addr: SocketAddr, key: &str) -> Vec<(i64, String, i64, Str
             (
                 e["seq"].as_i64().unwrap(),
                 e["actor"].as_str().unwrap().to_owned(),
-                e["actor_account_id"].as_i64().unwrap(),
+                e["actor_account_id"].as_i64(),
                 e["actor_account_uid"].as_str().unwrap().to_owned(),
             )
         })
@@ -921,7 +879,6 @@ async fn acked_events(addr: SocketAddr, key: &str) -> Vec<(i64, String, i64, Str
 #[tokio::test(flavor = "multi_thread")]
 async fn the_history_filters_auto_acked_events_by_kind() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     let bit = |id: &str, tag: &str, ack_mode: &str| {
         json!({
             "id": id, "name": id, "enabled": true, "severity": "high",
@@ -943,8 +900,8 @@ async fn the_history_filters_auto_acked_events_by_kind() {
     .unwrap();
     let server = start(config(dir.path())).await.unwrap();
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
-    let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+    let admin = login(addr, issuer::OWNER, issuer::PASSWORD).await;
+    let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
     let key = read_key(addr, &admin).await;
     let input = server.input().unwrap();
     input
@@ -989,21 +946,16 @@ async fn the_history_filters_auto_acked_events_by_kind() {
     server.shutdown().await.unwrap();
 }
 
-/// オーナーの引き継ぎ（2026-12-09、#1488 の再レビュー）: 古い DB に戻すと `users.id` の
-/// 採番も戻る。利用者 A で ACK → バックアップ → 利用者 B を作り ACK（`users.id` が N）→
-/// 戻す → 利用者 C を作る（`users.id` が N に重なる）→ C で ACK。B と C の ACK は
-/// `actor_account_id` が同じ N でも `actor_account_uid`（使い回さない識別子）が違い、戻した
-/// 後に元の A の ACK を読み直しても uid は A のまま。長期の集約で操作者を同定する鍵は
-/// `actor_account_uid`（設計 §6「P4c-1 で決めたこと」）。
+/// 警報 DB を戻しても、発行元の利用者と既存の ACK の sub は変わらない。
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restore_rewinds_user_ids_but_the_ack_account_uid_keeps_operators_apart() {
+async fn a_restore_preserves_the_issuer_accounts_and_historical_subjects() {
     let dir = tempfile::tempdir().unwrap();
     let backups = tempfile::tempdir().unwrap();
     let backup = backups.path().join("alarm-a.db");
     // 利用者 A（op1）の ACK は server_with_events の中。
-    let (server, admin, _op, key) = server_with_events(dir.path()).await;
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
     let addr = server.local_addr();
-    let (a_id, a_uid) = account(dir.path(), "op1").await;
+    let a_uid = server.issuer.account("op1").await.account_uid.unwrap();
     assert_eq!(a_uid.len(), 32, "{a_uid}");
     assert!(a_uid
         .bytes()
@@ -1011,19 +963,19 @@ async fn a_restore_rewinds_user_ids_but_the_ack_account_uid_keeps_operators_apar
     let before = acked_events(addr, &key).await;
     assert_eq!(before.len(), 1, "{before:?}");
     let (a_seq, _, _, _) = before[0].clone();
-    assert_eq!(before[0], (a_seq, "op1".to_owned(), a_id, a_uid.clone()));
+    assert_eq!(before[0], (a_seq, "op1".to_owned(), None, a_uid.clone()));
     backup_to(dir.path(), &backup).await;
 
     // 利用者 B（op2）を作って ACK する。取り手はこの ACK を読んで集約した。
-    let op2 = user(addr, &admin, "op2", &["alarm.read", "alarm.ack"]).await;
-    let (b_id, b_uid) = account(dir.path(), "op2").await;
+    let op2 = user(&server, "op2", &["alarm.read", "alarm.ack"]).await;
+    let b_uid = server.issuer.account("op2").await.account_uid.unwrap();
     reoccur_and_ack_alarm_1(&server, &op2).await;
     let b_ack = acked_events(addr, &key)
         .await
         .into_iter()
         .find(|e| e.1 == "op2")
         .expect("B の ACK");
-    assert_eq!((b_ack.2, b_ack.3.clone()), (b_id, b_uid.clone()));
+    assert_eq!((b_ack.2, b_ack.3.clone()), (None, b_uid.clone()));
     server.shutdown().await.unwrap();
 
     // 戻す（B は戻した DB に居ない）。
@@ -1036,12 +988,14 @@ async fn a_restore_rewinds_user_ids_but_the_ack_account_uid_keeps_operators_apar
         .request(AlarmInput::connection(0, HubConnection::Live))
         .await
         .unwrap();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
 
-    // 利用者 C（op3）を作る: 採番が戻り、B と同じ `users.id` になる。
-    let op3 = user(addr, &admin, "op3", &["alarm.read", "alarm.ack"]).await;
-    let (c_id, c_uid) = account(dir.path(), "op3").await;
-    assert_eq!(c_id, b_id, "戻した DB は users.id の採番も戻る");
+    // 発行元で利用者 C を作る。B の登録も残っている。
+    let op3 = user(&server, "op3", &["alarm.read", "alarm.ack"]).await;
+    let c_uid = server.issuer.account("op3").await.account_uid.unwrap();
+    assert_eq!(
+        server.issuer.account("op2").await.account_uid.as_deref(),
+        Some(b_uid.as_str())
+    );
     assert_ne!(c_uid, b_uid);
     reoccur_and_ack_alarm_1(&server, &op3).await;
 
@@ -1052,8 +1006,8 @@ async fn a_restore_rewinds_user_ids_but_the_ack_account_uid_keeps_operators_apar
         .find(|e| e.0 == a_seq)
         .expect("A の ACK")
         .clone();
-    assert_eq!(a_again, (a_seq, "op1".to_owned(), a_id, a_uid.clone()));
-    // C の ACK は B と同じ id でも uid が違う（集約で B と混ざらない）。
+    assert_eq!(a_again, (a_seq, "op1".to_owned(), None, a_uid.clone()));
+    // C の ACK は B の uid と違う（集約で B と混ざらない）。
     let c_ack = after
         .iter()
         .find(|e| e.1 == "op3")
