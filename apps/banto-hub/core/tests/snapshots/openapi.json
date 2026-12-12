@@ -1382,6 +1382,13 @@
               "null"
             ]
           },
+          "actor_uid": {
+            "description": "認可時の利用者の UID。旧行や利用者のいない操作は null。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "actor_username": {
             "description": "誰が（未認証のログイン失敗などは null）。",
             "type": [
@@ -1975,6 +1982,13 @@
           },
           "actor_kind": {
             "description": "認証の方式（`account`・`grant:localAdmin`）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_uid": {
+            "description": "認可時の利用者の UID。旧行・API キー・grant は null。",
             "type": [
               "string",
               "null"

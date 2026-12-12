@@ -80,6 +80,7 @@
 //! - `0116_identity_apps.sql`（共通の認証 I2a）は、発行元が持つ参加アプリの登録と
 //!   権限の一覧。上流の `banto_admin_services::identity::SQLITE_SCHEMA` をそのまま写す。
 //! - `0117_identity_lockdown.sql` は、参加アプリがあればロックダウンを必須にする（D9）。
+//! - `0118_hub_write_audit_actor_uid.sql` は、以後の書き込みに認可時の利用者の UID を残す（I5）。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -521,6 +522,44 @@ mod tests {
         );
     }
 
+    /// 旧行は同じ名前・数値 ID の利用者がいても補完しない。変更の番号も動かない。
+    #[tokio::test]
+    async fn migration_0118_keeps_existing_actors_without_guessing_their_uids() {
+        let pool = banto_storage::connect_sqlite_memory().await.unwrap();
+        let mut migrator = sqlx::migrate!("./migrations-sqlite");
+        migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
+        migrator.run_to(117, &pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO users (username, password_hash, display_name, account_uid)
+               VALUES ('operator', 'hash', 'Operator', 'current-uid');
+             INSERT INTO hub_write_audit (channel, actor_username, actor_id, actor_kind,
+                                          tag_id, external_name_snapshot, action, result)
+               SELECT 'admin_ui', username, id, 'account', 1, 'test', 'write', 'ok'
+                 FROM users WHERE username = 'operator';
+             INSERT INTO hub_write_audit (channel, actor_username, actor_id, actor_kind,
+                                          tag_id, external_name_snapshot, action, result)
+               VALUES ('admin_ui', 'admin', 1, 'grant:localAdmin', 1, 'test', 'write', 'ok');
+             INSERT INTO hub_write_audit (channel, api_key_id, tag_id, external_name_snapshot, action, result)
+               VALUES ('rest', 1, 1, 'test', 'write', 'ok');",
+        ).execute(&pool).await.unwrap();
+        migrator.run_to(118, &pool).await.unwrap();
+        let rows: Vec<(i64, i64, Option<String>)> =
+            sqlx::query_as("SELECT id, change_seq, actor_uid FROM hub_write_audit ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, vec![(1, 1, None), (2, 2, None), (3, 3, None)]);
+        for id in [2_i64, 3] {
+            assert!(
+                sqlx::query("UPDATE hub_write_audit SET actor_uid = 'fake' WHERE id = ?")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
     /// 2 回流しても失敗しない（どの migrator も自分の記録テーブルで適用済みを
     /// 覚えている。`banto_collect` は冪等 DDL）。
     #[tokio::test]
@@ -559,7 +598,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118
             ]
         );
     }
@@ -691,7 +730,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =
@@ -784,6 +823,7 @@ mod tests {
                 || name_text.starts_with("0112_")
                 || name_text.starts_with("0113_")
                 || name_text.starts_with("0115_")
+                || name_text.starts_with("0118_")
             {
                 continue;
             }
@@ -866,6 +906,7 @@ mod tests {
         assert_eq!(
             indexes,
             vec![
+                "idx_hub_write_audit_actor_uid",
                 "idx_hub_write_audit_change_seq",
                 "idx_hub_write_audit_tag",
                 "idx_hub_write_audit_ts"
@@ -900,6 +941,7 @@ mod tests {
                 || name_text.starts_with("0112_")
                 || name_text.starts_with("0113_")
                 || name_text.starts_with("0115_")
+                || name_text.starts_with("0118_")
             {
                 continue;
             }
@@ -962,6 +1004,7 @@ mod tests {
         assert_eq!(
             indexes,
             vec![
+                "idx_hub_write_audit_actor_uid",
                 "idx_hub_write_audit_change_seq",
                 "idx_hub_write_audit_tag",
                 "idx_hub_write_audit_ts"
@@ -987,6 +1030,7 @@ mod tests {
                 || name_text.starts_with("0112_")
                 || name_text.starts_with("0113_")
                 || name_text.starts_with("0115_")
+                || name_text.starts_with("0118_")
             {
                 continue;
             }
@@ -1053,6 +1097,7 @@ mod tests {
             if name_text.starts_with("0112_")
                 || name_text.starts_with("0113_")
                 || name_text.starts_with("0115_")
+                || name_text.starts_with("0118_")
             {
                 continue;
             }
@@ -1180,6 +1225,7 @@ mod tests {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with("0113_")
                 || name.to_string_lossy().starts_with("0115_")
+                || name.to_string_lossy().starts_with("0118_")
             {
                 continue;
             }
@@ -1250,6 +1296,7 @@ mod tests {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with("0113_")
                 || name.to_string_lossy().starts_with("0115_")
+                || name.to_string_lossy().starts_with("0118_")
             {
                 continue;
             }
@@ -1397,6 +1444,7 @@ mod tests {
         assert_eq!(
             indexes,
             vec![
+                "idx_hub_write_audit_actor_uid",
                 "idx_hub_write_audit_change_seq",
                 "idx_hub_write_audit_tag",
                 "idx_hub_write_audit_ts"
@@ -1425,7 +1473,9 @@ mod tests {
         for entry in std::fs::read_dir(&source).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0115_") {
+            if name.to_string_lossy().starts_with("0115_")
+                || name.to_string_lossy().starts_with("0118_")
+            {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -1545,6 +1595,7 @@ mod tests {
         assert_eq!(
             indexes,
             vec![
+                "idx_hub_write_audit_actor_uid",
                 "idx_hub_write_audit_change_seq",
                 "idx_hub_write_audit_tag",
                 "idx_hub_write_audit_ts"
