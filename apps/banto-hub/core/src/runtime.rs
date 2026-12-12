@@ -1168,14 +1168,17 @@ impl HubRuntime {
             auth.clone(),
             events.clone(),
         );
-        let issuer_routes = issuer.map(|role| {
-            with_hub_security_headers(identity::routes(
-                role,
-                audit.clone(),
-                auth.clone(),
-                local_admin.state(),
-            ))
-        });
+        let (issuer_routes, lan_participants) = match issuer {
+            Some(role) => {
+                let (all, participants) =
+                    identity::routes(role, audit.clone(), auth.clone(), local_admin.state());
+                (
+                    Some(with_hub_security_headers(all)),
+                    Some(with_hub_security_headers(participants)),
+                )
+            }
+            None => (None, None),
+        };
         let app = with_hub_security_headers(
             api_router_with_controller(
                 users,
@@ -1358,9 +1361,12 @@ impl HubRuntime {
         // 失敗するのはオプションの OPC UA だけで、Hub 本体は継続する。
         opcua.initialize(&opcua_settings).await;
 
-        // この時点では失敗する起動処理は残っていない。LAN は共通の管理 UI・REST・WS
-        // だけを配信し、固定 loopback TLS の issuer_routes は加えない。
-        let lan_tls_server = lan_tls.map(|pending| pending.serve(app, &listener_writes));
+        // 発行元を開けた保護済みの既定サービスで、8723 も起動できた場合だけ。
+        // シェル・平文には足さず、管理の口は 8723 に残す。
+        let lan_tls_server = lan_tls.map(|pending| {
+            let lan_app = identity::lan_router(app, lan_participants, tls_server.is_some());
+            pending.serve(lan_app, &listener_writes)
+        });
 
         // 背景タスクの順序の約束（#557 のレビュー指摘）: 起動手順のうち失敗しうる
         // ものがすべて済んでから起こす。先に起こしたものは、失敗する経路で

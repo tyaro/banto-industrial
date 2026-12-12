@@ -1,5 +1,5 @@
 //! 共通認証の発行元。鍵は PC に 1 組だけなので、別の DB の利用者で発行させない。
-//! 発行元の Router は通常の Router と別に持ち、サービスの既定の TLS だけに足す。
+//! 発行元の管理は既定の TLS に限り、参加用の口だけを LAN の TLS にも足す。
 
 use std::sync::Arc;
 
@@ -170,12 +170,25 @@ async fn require_account(
     }
 }
 
+/// 既定の TLS の起動に失敗した場合も、LAN は従来どおり通常の機能だけを提供する。
+pub(super) fn lan_router(
+    app: Router,
+    participants: Option<Router>,
+    default_started: bool,
+) -> Router {
+    match participants {
+        Some(routes) if default_started => app.merge(routes),
+        _ => app,
+    }
+}
+
+/// 既定 TLS 用の全経路と、LAN にも出せる参加用の経路。この段階で管理 API を分離する。
 pub(super) fn routes(
     role: IssuerRole,
     audit: AuditLogService,
     auth: AuthState,
     local: LocalAdminState,
-) -> Router {
+) -> (Router, Router) {
     // 管理者のセッションには Hub の CSRF 保護を適用する。参加アプリはアプリ資格で照合し、
     // セッションやブラウザー用のヘッダーを使わない。公開鍵の読み取りは上流どおり公開。
     let admin = role
@@ -185,7 +198,30 @@ pub(super) fn routes(
             require_account,
         ))
         .layer(middleware::from_fn(require_banto_client_header));
-    role.app_router(audit).merge(admin)
+    let issuer = role.issuer().clone();
+    let participants = role.app_router(audit).route(
+        "/api/identity/bootstrap",
+        axum::routing::get(move || async move {
+            // 世代の切り替えをまたがないよう 1 回の写しから公開 3 欄だけを返す。
+            let snapshot = issuer
+                .key_snapshot()
+                .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+            let data = banto_identity_trust::encode_public_keys(
+                &snapshot.iss,
+                &snapshot.key,
+                &snapshot.key_list,
+            )
+            .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok::<_, axum::http::StatusCode>((
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                ],
+                data,
+            ))
+        }),
+    );
+    (participants.clone().merge(admin), participants)
 }
 
 #[cfg(test)]
@@ -345,7 +381,36 @@ mod tests {
             .unwrap();
         let admin = auth.login("owner", PASSWORD).await.unwrap();
         let editor = auth.login("worker", PASSWORD).await.unwrap();
-        let app = routes(role.unwrap(), audit, auth.clone(), local.state());
+        let role = role.unwrap();
+        let snapshot = role.issuer().key_snapshot().unwrap();
+        let (app, participants) = routes(role, audit, auth.clone(), local.state());
+        let bootstrap = "/api/identity/bootstrap";
+        let plain = Router::new();
+        for other in [
+            &plain,
+            &lan_router(plain.clone(), None, true),
+            &lan_router(plain.clone(), Some(participants.clone()), false),
+        ] {
+            assert_eq!(
+                call(other, bootstrap, "", false, None).await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let lan = lan_router(plain.clone(), Some(participants), true);
+        for router in [&app, &lan] {
+            let response = call(router, bootstrap, "", false, None).await;
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(
+                json_body(response).await,
+                json!({"iss":snapshot.iss,"key":snapshot.key,"keyList":snapshot.key_list})
+            );
+            assert_eq!(
+                call(router, "/api/identity/keys", "", false, None)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
         let register = || Some(json!({"aud":"alarm:00112233aabbccdd","label":"Alarm"}));
         assert_eq!(
             call(&app, APPS, &admin, true, register()).await.status(),
@@ -366,6 +431,10 @@ mod tests {
             );
         }
         assert!(!has_apps(&pool).await.unwrap());
+        assert_eq!(
+            call(&lan, APPS, &admin, true, register()).await.status(),
+            StatusCode::NOT_FOUND
+        );
         let registered = json_body(call(&app, APPS, &admin, true, register()).await).await;
         assert!(has_apps(&pool).await.unwrap());
         let secret = registered["secret"].as_str().unwrap();
@@ -395,6 +464,9 @@ mod tests {
             call(&app, path, &admin, false, login()).await.status(),
             StatusCode::UNAUTHORIZED
         );
+        let lan_issued = json_body(call(&lan, path, secret, false, login()).await).await;
+        assert_eq!(lan_issued["result"], "issued");
+        drop(lan);
         let issued = json_body(call(&app, path, secret, false, login()).await).await;
         assert_eq!(issued["result"], "issued");
         // 同じ DB と鍵で開き直す。TLS の無い起動でも登録のある DB の名前の条件は保つ。
@@ -420,7 +492,7 @@ mod tests {
             "127.0.0.1",
         )
         .unwrap();
-        let app = routes(role.unwrap(), audit, auth, local.state());
+        let (app, _) = routes(role.unwrap(), audit, auth, local.state());
         let review = json!({
             "nonce":"f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", "assertion":issued["assertion"]
         });

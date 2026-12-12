@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "remote")]
+pub mod remote;
+
 use banto_hub_tls_trust::{read_identity_public_keys, TlsTrustOps};
 use banto_identity::{KeyList, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -31,7 +34,7 @@ pub enum PublicKeysError {
     VerificationFailed,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct PublicKeys {
     iss: String,
