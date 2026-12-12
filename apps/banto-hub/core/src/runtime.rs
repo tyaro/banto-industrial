@@ -4,6 +4,8 @@
 //! docs/hub/tag-server-design.md §8「常駐」）を、bin 側の composition root から
 //! この lib クレート（`banto_hub_core`）の再利用可能ランタイムへ抽出した
 //! もの。
+//! I6: LAN TLS は明示指定時だけ別の証明書で起動する。DB を開く前に bind し、
+//! ロックダウンと平文の loopback 限定を確認してから通常のルーターを提供する。
 //!
 //! [`HubRuntime::start`] はコンソールモード（`bin/banto-hub.rs`が唯一の
 //! 起動経路であることは変わらない - 設計 §3.1）と Windows サービスモード
@@ -227,6 +229,8 @@ use crate::write_control::{load_startup_decision, WriteControl};
 use crate::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 
 mod identity;
+mod lan;
+pub(crate) use lan::LanTlsStatus;
 
 /// 旧 `BANTO_DB`未設定時の相対既定 DB パス（後方互換・ドキュメント用）。
 /// T17-1（docs/hub/banto-hub-t17-design.md §3「T17-1」・P1）以降、3ホストの
@@ -460,6 +464,15 @@ impl HubRuntime {
         config: HubConfig,
         given_dirs: Option<ProfileDirs>,
     ) -> Result<RunningHub, HubStartError> {
+        let lan_config = lan::Config::from_env(config.host_kind).map_err(HubStartError::Tls)?;
+        Self::start_configured(config, given_dirs, lan_config).await
+    }
+
+    async fn start_configured(
+        config: HubConfig,
+        given_dirs: Option<ProfileDirs>,
+        lan_config: Option<lan::Config>,
+    ) -> Result<RunningHub, HubStartError> {
         let HubConfig {
             drivers,
             db_path,
@@ -548,6 +561,22 @@ impl HubRuntime {
             None => (db_path, None),
         };
 
+        // 固定保管庫と結び付ける DB を確定してから、DB 初期化の前に LAN TLS を検査し bind。
+        // 以後の失敗では Pending が落ちるだけでソケットが閉じる。受付は起動の最後に始める。
+        let lan_tls = match lan_config {
+            Some(config) => Some(
+                config
+                    .bind(
+                        host_kind,
+                        &profile_id,
+                        db_pins.is_some(),
+                        given_dirs.as_ref(),
+                    )
+                    .await
+                    .map_err(HubStartError::Tls)?,
+            ),
+            None => None,
+        };
         let issuer_eligible = identity::issuer_eligible(
             host_kind,
             &profile_id,
@@ -595,6 +624,7 @@ impl HubRuntime {
         // から返るので、上の `?` で握りを落としてよい。
         let started = Self::start_on_db(StartOnDb {
             pool: pool.clone(),
+            lan_tls,
             issuer_eligible,
             #[cfg(windows)]
             tls_keep_alive: profile_lock.clone(),
@@ -646,6 +676,7 @@ impl HubRuntime {
     async fn start_on_db(on_db: StartOnDb<'_>) -> Result<RunningHub, HubStartError> {
         let StartOnDb {
             pool,
+            mut lan_tls,
             issuer_eligible,
             #[cfg(windows)]
             tls_keep_alive,
@@ -833,6 +864,11 @@ impl HubRuntime {
         let local_admin = LocalAdminService::load(settings.clone(), users.clone(), auth.clone())
             .await
             .map_err(HubStartError::LocalAdmin)?;
+        if let Some(pending) = &mut lan_tls {
+            pending
+                .authorize(local_admin.is_locked_down(), &bind)
+                .map_err(HubStartError::Tls)?;
+        }
         identity::check_startup(
             registered,
             issuer.is_some(),
@@ -1163,6 +1199,10 @@ impl HubRuntime {
             .merge(opcua_admin)
             .merge(static_router::<FrontendAssets>()),
         );
+        let app = match &lan_tls {
+            Some(pending) => app.layer(axum::Extension(pending.status.clone())),
+            None => app,
+        };
         let shell_router = app.clone();
 
         // #947（banto ADR-0035 §9、tyaro/banto#981）: 平文・TLS（とその作り直しの世代）の
@@ -1197,7 +1237,7 @@ impl HubRuntime {
             || desktop_tls_initial_status.is_some();
         let tls_server = match tls_config {
             Some(TlsPlan::Explicit(config)) => {
-                match tls_listener::start_sharing(&config, app, &listener_writes).await {
+                match tls_listener::start_sharing(&config, app.clone(), &listener_writes).await {
                     Ok(listener) => Some(listener),
                     Err(err) => {
                         server.stop().await;
@@ -1235,7 +1275,7 @@ impl HubRuntime {
                                     Some(crate::hub_tls_prepare::desktop::watch::spawn(
                                         listener,
                                         config,
-                                        app,
+                                        app.clone(),
                                         serving,
                                         tls_keep_alive.clone(),
                                     ));
@@ -1318,6 +1358,10 @@ impl HubRuntime {
         // 失敗するのはオプションの OPC UA だけで、Hub 本体は継続する。
         opcua.initialize(&opcua_settings).await;
 
+        // この時点では失敗する起動処理は残っていない。LAN は共通の管理 UI・REST・WS
+        // だけを配信し、固定 loopback TLS の issuer_routes は加えない。
+        let lan_tls_server = lan_tls.map(|pending| pending.serve(app, &listener_writes));
+
         // 背景タスクの順序の約束（#557 のレビュー指摘）: 起動手順のうち失敗しうる
         // ものがすべて済んでから起こす。先に起こしたものは、失敗する経路で
         // abort する（上のサーバー起動の失敗側）。
@@ -1384,6 +1428,7 @@ impl HubRuntime {
             sim_registry,
             server,
             tls_server,
+            lan_tls_server,
             listener_writes,
             #[cfg(windows)]
             desktop_tls_monitor,
@@ -1416,6 +1461,7 @@ enum TlsPlan {
 /// [`HubRuntime::start_on_db`] に渡す、設定 DB を開くまでに決めたもの。
 struct StartOnDb<'a> {
     pool: SqlitePool,
+    lan_tls: Option<lan::Pending>,
     issuer_eligible: bool,
     #[cfg(windows)]
     tls_keep_alive: Arc<Option<ProfileLockGuard>>,
@@ -1487,6 +1533,7 @@ pub struct RunningHub {
     sim_registry: Arc<BrokerSimRegistry>,
     server: RunningServer,
     tls_server: Option<RunningTlsServer>,
+    lan_tls_server: Option<RunningTlsServer>,
     /// 平文・TLS（作り直しの世代も）の待ち受けを入れた書き込みの台帳（#947、banto
     /// ADR-0035 §9、tyaro/banto#981）。終了で全部の門を先に閉じ、止めた世代に残った書き込みも待つ。
     listener_writes: WriteLedger,
@@ -1594,6 +1641,13 @@ impl RunningHub {
             return monitor.status().address;
         }
         self.tls_server.as_ref().map(RunningTlsServer::local_addr)
+    }
+
+    /// 管理 UI・REST・WebSocket 用の LAN TLS。固定 loopback TLS と独立している。
+    pub fn lan_tls_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.lan_tls_server
+            .as_ref()
+            .map(RunningTlsServer::local_addr)
     }
 
     /// 8723 の TLS を失効で止める口（#1121 PR2c。サービスの Hub の周期の確かめが使う）。TLS を
@@ -1751,6 +1805,7 @@ impl RunningHub {
         #[cfg(windows)]
         let monitor = self.desktop_tls_monitor.take();
         let tls_server = self.tls_server.take();
+        let lan_tls_server = self.lan_tls_server.take();
         let server = self.server;
         let listener_writes = self.listener_writes.clone();
         let stop_monitor = async {
@@ -1765,9 +1820,15 @@ impl RunningHub {
             }
         };
         let deadline = tokio::time::Instant::now() + banto_server::DETACHED_WRITES_STOP_TIMEOUT;
-        let (_, _, outcome) = tokio::join!(
+        let stop_lan_tls = async {
+            if let Some(listener) = lan_tls_server {
+                listener.stop().await;
+            }
+        };
+        let (_, _, _, outcome) = tokio::join!(
             stop_monitor,
             stop_tls,
+            stop_lan_tls,
             listener_writes.stop_all_until([server], deadline)
         );
         if let Some(remaining) = outcome

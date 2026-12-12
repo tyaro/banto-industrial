@@ -31,11 +31,20 @@ pub(super) fn issuer_eligible(
     dirs: Option<&ProfileDirs>,
     tls: Option<&TlsPlan>,
 ) -> Result<bool, BantoError> {
-    if host != HubHostKind::Service
-        || profile != DEFAULT_PROFILE_ID
-        || !db_pinned
-        || !service_tls(tls)
-    {
+    if !service_tls(tls) {
+        return Ok(false);
+    }
+    protected_service_profile(host, profile, db_pinned, dirs)
+}
+
+/// サービス用の固定保管庫を使える正規の DB とプロファイルか。発行元と LAN TLS の共通条件。
+pub(super) fn protected_service_profile(
+    host: HubHostKind,
+    profile: &str,
+    db_pinned: bool,
+    dirs: Option<&ProfileDirs>,
+) -> Result<bool, BantoError> {
+    if host != HubHostKind::Service || profile != DEFAULT_PROFILE_ID || !db_pinned {
         return Ok(false);
     }
     let Some(dirs) = dirs.filter(|dirs| dirs.checked_access.is_some()) else {
