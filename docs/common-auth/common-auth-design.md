@@ -1,6 +1,6 @@
 # 利用者管理を 1 か所にまとめる設計（共通の認証）
 
-状態: **I1 まで実装（2026-12-12）**。2026-12-11 作成。§12 の D1〜D13 は 2026-12-11 にオーナーが推奨どおりに決定した。上流は banto v13.0.0。次は I2（Hub を発行元にする）。各製品はまだ自前の認証を使う。
+状態: **I2a まで実装（2026-12-12）**。2026-12-11 作成。§12 の D1〜D13 は 2026-12-11 にオーナーが推奨どおりに決定した。上流は banto v13.0.0。Hub に参加アプリの登録用テーブルとロックダウンの制約を追加した。各製品はまだ自前の認証を使う。
 対象: banto-hub・ChronoGazer・banto-alarm-server・temp-scada（scada-host／scada-server）と、土台の banto。
 関連: 警報サーバーの設計書 A8・U1（`docs/alarm-server/alarm-server-design.md:29`・`:567`）、#1527（`:208` 以降）、banto#697（利用者ごとの権限）。
 
@@ -333,6 +333,8 @@ banto 側で要る変更（提案）:
 | B6（任意） | migration を「認証」と「管理の土台」に分ける                                                                                            | 参加のアプリが認証の写しを持たない                                                                                                                                                                                                                                                                                                                                                     |
 
 ### banto-industrial・temp-scada
+
+**I2a（Hub の登録とロックダウン）**。Hub の migration 0116 は上流の `SQLITE_SCHEMA` と同じ 2 表を追加する。既存 DB では登録 0 件で始まり、ログイン設定は変えない。0117 は D9 を DB で守る。ロックダウン前の登録と、登録が 1 件でもある間のロックダウン解除を拒否する。アプリの資格を失効させても登録は残る。管理者がパスワードを忘れたときは、ローカル管理モードへ戻さず `banto-hub-elev reset-password` で復旧する。
 
 上流の #1195 は v12.0.0、#1212 は v13.0.0 で提供された。I3・I4 では参加用の migration を使った新規 DB を用意する。ログイン必須の設定を保存するたびに `JoinerRole::admin_login_probe` から `require_login` を呼ぶ。I4 の Tauri では `AuthState::authenticate_external_with_link` の 1 回の結果から権限と接続状態を返す。
 

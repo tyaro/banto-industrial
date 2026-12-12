@@ -52,6 +52,8 @@
 //! `banto-hub-elev.exe` 経由のみで、REST には一切公開しない - 2026-08-31
 //! に`crate::service_elevated`の`revert-to-local-admin`アクション
 //! （`revert_to_local_admin_with_audit`）から配線済み。
+//! 共通の認証の参加アプリが 1 つでも登録されている間は、DB のトリガ（0117）が
+//! この復帰を断る（D9）。資格が失効したアプリも、登録が残っていれば数える。
 //!
 //! ## loopback 制約
 //!
@@ -396,7 +398,7 @@ impl LocalAdminService {
     /// （2026-10-04 オーナー決定。従来どおり）。
     #[allow(dead_code)]
     pub async fn revert_to_local_admin(&self) -> Result<(), BantoError> {
-        self.settings.set(KEY_LOCKED_DOWN, "false").await?;
+        clear_lockdown(&self.settings).await?;
         self.state.set_locked_down(false);
         Ok(())
     }
@@ -417,7 +419,21 @@ impl LocalAdminService {
 /// この関数を呼び、直後に監査ログへ1行記録する（§5.6 制約4）。
 pub async fn revert_to_local_admin(pool: &sqlx::SqlitePool) -> Result<(), BantoError> {
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
-    settings.set(KEY_LOCKED_DOWN, "false").await
+    clear_lockdown(&settings).await
+}
+
+// 参加アプリの有無は書き込みと同じ時点で判定する。ここでは 0117 の拒否だけを
+// 利用者向けの理由に直し、ほかの DB エラーはそのまま伝える。
+async fn clear_lockdown(settings: &SettingsService) -> Result<(), BantoError> {
+    match settings.set(KEY_LOCKED_DOWN, "false").await {
+        Err(BantoError::Storage(reason)) if reason.ends_with("identity_apps_require_lockdown") => {
+            Err(BantoError::Conflict {
+                message: "共通認証に参加するアプリの登録が残っているため、ロックダウンを解除できません。管理者のパスワードを再設定するには banto-hub-elev.exe reset-password を使ってください。".into(),
+                current: None,
+            })
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +649,56 @@ mod tests {
             .await
             .expect("revert_to_local_admin");
         assert!(!service.is_locked_down());
+    }
+
+    #[tokio::test]
+    async fn identity_registration_and_local_admin_mode_are_mutually_exclusive() {
+        let (settings, users, pool) = services_with_pool().await;
+        // 資格のない登録（secret_hash は NULL）も D9 の対象。
+        const REGISTER: &str = "INSERT INTO identity_apps \
+            (aud, kind, label, created_at, credential_at, credential_igen) \
+            VALUES ('app', 'test', 'test', 1, 1, 1)";
+        for value in [None, Some("false"), Some("TRUE")] {
+            if let Some(value) = value {
+                settings.set(KEY_LOCKED_DOWN, value).await.unwrap();
+            }
+            let err = sqlx::query(REGISTER).execute(&pool).await.unwrap_err();
+            assert!(err.to_string().contains("identity_apps_require_lockdown"));
+        }
+        settings.set(KEY_LOCKED_DOWN, "true").await.unwrap();
+        let service = LocalAdminService::load(settings.clone(), users, auth())
+            .await
+            .unwrap();
+        sqlx::query(REGISTER).execute(&pool).await.unwrap();
+        for err in [
+            service.revert_to_local_admin().await.unwrap_err(),
+            revert_to_local_admin(&pool).await.unwrap_err(),
+        ] {
+            assert!(matches!(err, BantoError::Conflict { .. }));
+            assert!(err.to_string().contains("参加するアプリ"));
+            assert!(err.to_string().contains("reset-password"));
+        }
+        assert!(service.is_locked_down());
+        settings.set("unrelated", "ok").await.unwrap();
+        settings.set(KEY_LOCKED_DOWN, "true").await.unwrap();
+        for sql in [
+            "DELETE FROM settings WHERE key = 'commissioning.locked_down'",
+            "UPDATE settings SET key = 'other' WHERE key = 'commissioning.locked_down'",
+            "INSERT OR REPLACE INTO settings VALUES ('commissioning.locked_down', 'false')",
+            "INSERT OR REPLACE INTO settings (rowid, key, value) \
+             SELECT rowid, 'other', 'false' FROM settings WHERE key = 'commissioning.locked_down'",
+            "UPDATE OR REPLACE settings SET key = 'commissioning.locked_down' WHERE key = 'unrelated'",
+        ] {
+            let err = sqlx::query(sql).execute(&pool).await.unwrap_err();
+            assert!(err.to_string().contains("identity_apps_require_lockdown"));
+            assert!(resolve_locked_down(&settings).await.unwrap());
+        }
+        sqlx::query("DELETE FROM identity_apps")
+            .execute(&pool)
+            .await
+            .unwrap();
+        revert_to_local_admin(&pool).await.unwrap();
+        assert!(!resolve_locked_down(&settings).await.unwrap());
     }
 
     /// ADR-0017 §2・§5: ロックダウンは「保存 → 失効」。発行済みのローカル管理 grant の
