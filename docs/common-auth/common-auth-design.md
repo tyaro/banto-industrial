@@ -1,6 +1,6 @@
 # 利用者管理を 1 か所にまとめる設計（共通の認証）
 
-状態: **I4 まで実装（2026-12-12）**。§12 の D1〜D13 は 2026-12-11 オーナー決定。banto v13.0.0 で同じ PC の Hub が発行元、警報サーバーと ChronoGazer が参加アプリになる。次は I5（Hub の書込み監査など）。
+状態: **I5 まで実装（2026-12-12）**。§12 の D1〜D13 は 2026-12-11 オーナー決定。banto v13.0.0 で同じ PC の Hub が発行元、警報サーバーと ChronoGazer が参加アプリになる。次は I6（Hub の LAN 向け TLS）。
 対象: banto-hub・ChronoGazer・banto-alarm-server・temp-scada（scada-host／scada-server）と、土台の banto。
 関連: 警報サーバーの設計書 A8・U1（`docs/alarm-server/alarm-server-design.md:29`・`:567`）、#1527（`:208` 以降）、banto#697（利用者ごとの権限）。
 
@@ -355,7 +355,7 @@ banto 側で要る変更（提案）:
 | I2         | Hub: 発行元の役（`prepare-identity`・`identity-fingerprint`・鍵の置き場・口を 8723 に）                | Hub 自身は自前のまま。D9 の規則                                                       |
 | I3         | 警報サーバーが Hub に参加（2026-12-12 実装）                                                           | `alarm.*` の一覧を発行元へ。セッションの ACK の押した人は `sub`。設計書 A8・U1 を更新 |
 | I4         | ChronoGazer のデスクトップ版とサービス版で自前／参加を選択（2026-12-12 実装）                          | 実機での起動方式の切り替えは未検証                                                    |
-| I5         | Hub の書込み監査などに `actor_uid`                                                                     | —                                                                                     |
+| I5         | Hub の書込み監査と統合ログに `actor_uid`（2026-12-12 実装）                                            | 0118 より前の書込みは補完しない                                                       |
 | I6         | Hub の LAN の TLS（D7・D8 の前提。別の Issue）                                                         | 警報サーバーの P7b と同じ形                                                           |
 | I7         | 別の PC の参加（指紋の見比べ）                                                                         | I6 の後                                                                               |
 | I8         | temp-scada: scada-host を参加に（`scada.*`）、#1527 の `actorId` に `sub`                              | temp-scada のセッションで                                                             |

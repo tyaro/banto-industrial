@@ -1,7 +1,7 @@
 # Hub の管理画面からの手動書き込みの設計（#1280・段階 2）
 
 作成日: 2026-12-02
-状態: **実装済み（2026-12-03）**。サーバーは PR #1379（PR1a: migration 0113・`WritePrincipal`・grant の admin 化・監査の列）と PR #1381（PR1b: 管理 UI の口・書き込み先の照合・broker の指紋）、画面は PR #1383（PR2）。実装で決めたことは §11（2026-12-02 にオーナーが了承した 4 点を含む）。実機の PLC への書き込みは 2026-12-03 に確認済み（§10）。Tauri での確認は残り（§10）。設計確定は 2026-12-02（§8 の Q1〜Q8 はオーナーが推奨どおりに決めた。PR #1378 のレビューの P2（確認した書き込み先との照合、§4.3）・P3（`uncertain` の注意、§7.2）を反映した）。
+状態: **実装済み（2026-12-12 更新）**。共通認証 I5 で書き込み監査に操作者の識別子を追加した（§5）。サーバーは PR #1379（PR1a: migration 0113・`WritePrincipal`・grant の admin 化・監査の列）と PR #1381（PR1b: 管理 UI の口・書き込み先の照合・broker の指紋）、画面は PR #1383（PR2）。実装で決めたことは §11（2026-12-02 にオーナーが了承した 4 点を含む）。実機の PLC への書き込みは 2026-12-03 に確認済み（§10）。Tauri での確認は残り（§10）。設計確定は 2026-12-02（§8 の Q1〜Q8 はオーナーが推奨どおりに決めた。PR #1378 のレビューの P2（確認した書き込み先との照合、§4.3）・P3（`uncertain` の注意、§7.2）を反映した）。
 
 関連する決定・仕様:
 
@@ -141,13 +141,14 @@ pub enum ExternalChannel { Rest, Grpc, Mcp }
 
 `hub_write_audit` に migration（0113）で列を足し、主体を API キーかセッションのどちらかにする。表は作り直す（CHECK を変えるため。0107・0109 と同じやり方）。
 
-| 列               | 内容                                                |
-| ---------------- | --------------------------------------------------- |
-| `channel`        | `rest` / `grpc` / `mcp` / `admin_ui`。NOT NULL      |
-| `api_key_id`     | NULL を許す。`channel <> 'admin_ui'` のときだけ入る |
-| `actor_username` | 管理 UI の操作者。ログインなしは `admin`（§5.1）    |
-| `actor_id`       | `users.id`。組み込みの `admin` もその行の ID        |
-| `actor_kind`     | `account` か `grant:localAdmin`。認証の方式の区別   |
+| 列               | 内容                                                                         |
+| ---------------- | ---------------------------------------------------------------------------- |
+| `channel`        | `rest` / `grpc` / `mcp` / `admin_ui`。NOT NULL                               |
+| `api_key_id`     | NULL を許す。`channel <> 'admin_ui'` のときだけ入る                          |
+| `actor_username` | 管理 UI の操作者。ログインなしは `admin`（§5.1）                             |
+| `actor_id`       | `users.id`。組み込みの `admin` もその行の ID                                 |
+| `actor_uid`      | 認可時の `users.account_uid`。ログインなし・API キー・0118 より前の行は NULL |
+| `actor_kind`     | `account` か `grant:localAdmin`。認証の方式の区別                            |
 
 - CHECK: `(channel = 'admin_ui') = (api_key_id IS NULL)`。さらに `channel = 'admin_ui'` なら `actor_username` と `actor_kind` が NOT NULL。
 - `api_key_name_snapshot` は NOT NULL を外す（管理 UI の行には無い）。
@@ -162,6 +163,7 @@ Hub の grant（`local_admin_grant_spec`）に `audit_as_builtin_admin = true` �
 
 - これは手動書き込みだけでなく、**banto の `audit_log` に残る grant の操作全部**（タグの編集など）の操作者を `localAdmin` から `admin` に変える。§8 の Q1（立てると決定）。
 - 手動書き込みの行の `actor_*` は、要求に載った `AuditActor` をそのまま写す。
+- [共通認証 I5](../common-auth/common-auth-design.md) で追加した `actor_uid` は、同じアカウントによる操作をアプリ間で照合するために使う。アカウントが削除されても監査の値は残る。書き込みの許可判定には使わない。Hub は `users` を保持するので、一般監査の 0017 と同様に過去の行は補完しない。
 
 ## 6. レート制限
 

@@ -93,6 +93,16 @@ DB の場所は起動と同じ env（`BANTO_HUB_ROOT`・`BANTO_HUB_PROFILE`・`B
 参加アプリの登録にはロックダウン済みの Hub の管理者アカウントが必要。登録がある場合、資格を失効させてもローカル管理モードには戻せない。管理者の復旧には `reset-password` を使う。
 鍵を作り直す `prepare-identity --replace` は通常の準備では使わない。既存の証明を再照合できなくなる。鍵の置き場と切替条件は[共通認証の設計書 §4.2](../../docs/common-auth/common-auth-design.md#42-鍵の配り方と固定)を参照。
 
+## 同じアカウントの操作を調べる
+
+管理者は、書込み監査と操作・認証の監査ログを利用者の識別子で照合できる。識別子は Hub の `users.account_uid` で、共通認証に参加したアプリに渡す `sub` と同じ値になる。利用者名を変えても識別子は変わらず、同じ名前でアカウントを作り直すと別の値になる。
+
+管理画面で監査の行を選び、詳細の「利用者 UID」をコピーする。調べたい監査画面の「利用者 UID（完全一致）」に貼り付けて「UID で絞り込む」を押す。タグや結果などの条件はそのまま残る。「UID を解除」で識別子の条件だけを外せる。
+
+管理 API の `POST /api/write-audit/list` と `POST /api/audit-log/list` では、`filters` 配列に `{"field":"actorUid","op":"eq","value":"調べる識別子"}` を追加する。`GET /api/log-feed` の書込みと操作・認証の行では `actor_uid` として返る。
+
+ログインなしの操作、API キーの書込み、識別子の記録開始前の行には値がない。API キーで渡された操作者の自己申告（`operator_claim`）は別に扱う。
+
 ## OPC UA 外部クライアント smoke
 
 Python `asyncua==1.1.8` の独立クライアントで、実 Hub の OPC UA endpoint を確認する。
