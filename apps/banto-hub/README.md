@@ -44,6 +44,7 @@ fetch を `vite.config.ts` のプロキシ設定で 127.0.0.1:8722 へ中継す�
 | -------------------------------- | -------------------------------------------------------- | ------------------------------------------------------ |
 | 管理UI / REST / WebSocket ポート | `8722`                                                   | 環境変数 `PORT`                                        |
 | 管理UI / REST / WebSocket bind   | `127.0.0.1`                                              | 環境変数 `BANTO_BIND`                                  |
+| LAN 用 HTTPS / WSS               | 無効                                                     | `BANTO_HUB_LAN_TLS_LISTEN`（例 `192.168.11.5:8727`）   |
 | gRPC                             | **既定無効**（有効化時ポート `50051`・bind `127.0.0.1`） | 管理UIの設定画面（gRPC設定、`PUT /api/grpc-settings`） |
 
 gRPC は API キー認証が必須だが TLS が無いため、既定では起動せず、有効化は
@@ -57,7 +58,7 @@ banto v8 から、初回セットアップの画面・`POST /api/auth/setup`・
 bind（既定の `127.0.0.1`）でしか起動しない（LAN の bind では起動を断る）。
 最初の管理者は、**Hub・サービスを止めてから** `banto-hub create-admin` で作る。
 管理者の作成とロックダウン（ログイン必須）を 1 つのトランザクションで行い、
-共通認証の発行元を使わず、参加アプリの登録もなければ、以後は LAN の bind でも起動できる。
+共通認証の発行元を使わず、参加アプリの登録もなく、LAN 用 TLS も無効の場合は、以後は平文の LAN の bind でも起動できる。
 
 ```powershell
 Stop-Service BantoHub            # サービスで動かしているとき（管理者の PowerShell）
@@ -74,6 +75,21 @@ DB の場所は起動と同じ env（`BANTO_HUB_ROOT`・`BANTO_HUB_PROFILE`・`B
 詳細は
 [../../docs/hub/banto-hub-operations.md](../../docs/hub/banto-hub-operations.md)
 の「起動・環境変数」節を参照。
+
+## LAN から HTTPS で利用する
+
+先に最初の管理者を作ってロックダウンし、平文 HTTP は `127.0.0.1` のままにする。LAN 用の待ち受けは明示的に設定したときだけ有効になる。管理 UI・REST・WebSocket を同じポートで提供する。gRPC は対象外。
+
+Windows の既定サービスでは、管理者がサービスを停止して次のコマンドを実行する。DNS 名と IP は接続先に合わせる。
+
+```powershell
+.\banto-hub-elev.exe prepare-lan-tls --dns hub.example.lan --ip 192.168.11.5
+.\banto-hub-elev.exe lan-tls-fingerprint
+```
+
+サービスの起動環境に `BANTO_HUB_LAN_TLS_LISTEN=192.168.11.5:8727` を設定して起動する。証明書を作るだけでは LAN に公開されない。クライアントは管理者が別の経路で伝えた証明書の SHA-256 指紋を照合してから接続する。ブラウザでは接続先の名前に合い、その端末が信頼する証明書を使う。
+
+[運用ガイド §6](../../docs/hub/banto-hub-operations.md#6-tls--リバースプロキシ) に証明書の配備、更新、コンソール版の設定を記載。発行元の API は引き続き同じ PC の既定サービスの 8723 だけで提供する。
 
 ## 共通認証の発行元を準備する（Windows サービス）
 
