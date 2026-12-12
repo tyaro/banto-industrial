@@ -55,6 +55,8 @@ pub async fn create_admin_and_lock_down_on(
 ) -> Result<CreatedAdmin, BantoError> {
     let users = UsersService::new(crate::db::Db::Sqlite(pool.clone()))
         .with_reserved_usernames(crate::local_admin::reserved_usernames());
+    // REST の利用者管理と同じく、証明に載せられない名前を新しく作らない。
+    let users = banto_server::identity::issuer_users(users);
     // BEGIN IMMEDIATE: 最初の文から書き込みのロックを取る。
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
@@ -213,6 +215,14 @@ mod tests {
     #[tokio::test]
     async fn a_refused_account_writes_nothing() {
         let pool = crate::db::init_db_memory().await.unwrap();
+        let invalid = NewAdmin {
+            display_name: "管理\n者",
+            ..OWNER
+        };
+        let err = create_admin_and_lock_down_on(&pool, invalid)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BantoError::Validation { .. }));
         for username in ["admin", "Admin", crate::local_admin::SYNTHETIC_ACTOR_ID] {
             let err = create_admin_and_lock_down_on(&pool, NewAdmin { username, ..OWNER })
                 .await
