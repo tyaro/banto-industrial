@@ -2025,6 +2025,7 @@ dependencies = [
  "libc",
  "parquet",
  "qrcode",
+ "rcgen",
  "reqwest",
  "rust-embed",
  "serde",

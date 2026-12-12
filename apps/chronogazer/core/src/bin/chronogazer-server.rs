@@ -144,6 +144,7 @@ fn main() {
         Mode::Console(options) => run(options),
         Mode::CreateAdmin(parsed) => create_admin::run(parsed),
         Mode::Identity(parsed) => identity::run(parsed),
+        Mode::IdentityProbe(issuer) => identity::probe(&issuer),
         #[cfg(windows)]
         Mode::RunService => service::run_service_dispatcher(),
         #[cfg(windows)]
@@ -169,6 +170,7 @@ enum Mode {
     /// banto v8。どの OS でも使える）。
     CreateAdmin(create_admin::CreateAdminArgs),
     Identity(identity::Args),
+    IdentityProbe(String),
     /// SCM がサービスの開始で呼ぶ（`run-service`）。
     #[cfg(windows)]
     RunService,
@@ -192,6 +194,18 @@ const SERVICE_COMMANDS: [&str; 3] = [
 
 /// 引数の解釈。`Ok(None)` は使い方の表示だけ。
 fn parse_args(args: &[String]) -> Result<Option<Mode>, String> {
+    if args.first().is_some_and(|s| s == "identity-probe") {
+        return match &args[1..] {
+            [flag, issuer]
+                if flag == "--issuer" && !issuer.trim().is_empty() && !issuer.starts_with("--") =>
+            {
+                Ok(Some(Mode::IdentityProbe(issuer.clone())))
+            }
+            _ => {
+                Err("identity-probe には --issuer https://host:port だけを指定してください".into())
+            }
+        };
+    }
     if let Some(command @ ("join-identity" | "leave-identity")) = args.first().map(String::as_str) {
         return identity::parse(command == "join-identity", &args[1..])
             .map(|parsed| Some(Mode::Identity(parsed)));
@@ -287,8 +301,9 @@ fn print_usage() {
         "  データ: 環境変数 {}（絶対パス）、既定 %ProgramData%\\ChronoGazer",
         chronogazer_core::paths::ROOT_ENV
     );
+    eprintln!("  chronogazer-server.exe identity-probe --issuer https://host:port");
     eprintln!("共通認証（Windows。サービス・アプリを止めてから）:");
-    eprintln!("  chronogazer-server.exe join-identity [--desktop] --aud <cg:アプリID> --username <Hub 管理者>");
+    eprintln!("  chronogazer-server.exe join-identity [--desktop] --aud <cg:アプリID> --username <Hub 管理者> [--issuer https://host:port --iss ID --tls-sha256 HEX --key-sha256 HEX]");
     eprintln!("    標準入力の 1 行目はアプリ資格、2 行目は Hub 管理者のパスワードです。");
     eprintln!("    初回は新しい CHRONOGAZER_ROOT を使います。デスクトップ用は --desktop、サービス用は管理者として実行します。");
     eprintln!("  chronogazer-server.exe leave-identity [--desktop]");
@@ -1205,6 +1220,23 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn probe_only_takes_the_public_origin() {
+        let url = "https://hub.test:8727";
+        assert_eq!(
+            parse_args(&args(&["identity-probe", "--issuer", url])),
+            Ok(Some(Mode::IdentityProbe(url.into())))
+        );
+        for bad in [
+            args(&["identity-probe"]),
+            args(&["identity-probe", "--issuer", url, "--issuer", url]),
+            args(&["identity-probe", "--issuer", url, "--secret", "sensitive"]),
+            args(&["identity-probe", "--desktop", "--issuer", url]),
+        ] {
+            assert!(!parse_args(&bad).unwrap_err().contains("sensitive"));
+        }
     }
 
     #[test]

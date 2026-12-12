@@ -1015,7 +1015,15 @@ pub fn sqlite_restore_manifest_joiner(db_path: &Path) -> crate::backup::Migratio
     }))
 }
 
-async fn active_binding(path: &Path) -> Result<Option<(String, String, String)>, BantoError> {
+#[derive(PartialEq, sqlx::FromRow)]
+struct ActiveBinding {
+    iss: String,
+    aud: String,
+    digest: String,
+    remote: Option<String>,
+}
+
+async fn active_binding(path: &Path) -> Result<Option<ActiveBinding>, BantoError> {
     use sqlx::{ConnectOptions, Connection};
     let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
@@ -1024,10 +1032,32 @@ async fn active_binding(path: &Path) -> Result<Option<(String, String, String)>,
         .connect()
         .await
         .map_err(banto_storage::storage_error)?;
-    let binding = sqlx::query_as(
-        "SELECT iss, aud, digest FROM cg_identity_binding WHERE id = 1 AND active = 1",
-    )
-    .fetch_optional(&mut conn)
+    let binding = async {
+        // 0114 より古い同じ PC のバックアップには remote 列がない。
+        // 復元候補の CHECK 制約を信用せず、上限を超えた行は一致候補から外す。
+        let has_remote: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('cg_identity_binding') \
+             WHERE name='remote' COLLATE NOCASE)",
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        if has_remote {
+            sqlx::query_as(
+                "SELECT iss, aud, digest, remote FROM cg_identity_binding \
+                WHERE id=1 AND active=1 AND (remote IS NULL OR (typeof(remote)='text' \
+                AND length(CAST(remote AS BLOB)) BETWEEN 1 AND 65536))",
+            )
+            .fetch_optional(&mut conn)
+            .await
+        } else {
+            sqlx::query_as(
+                "SELECT iss, aud, digest, NULL AS remote FROM cg_identity_binding \
+                WHERE id=1 AND active=1",
+            )
+            .fetch_optional(&mut conn)
+            .await
+        }
+    }
     .await
     .map_err(banto_storage::storage_error);
     let _ = conn.close().await;
@@ -1676,7 +1706,7 @@ mod tests {
         let app = |set: MigrationSet| {
             set.migrator()
                 .iter()
-                .filter(|m| m.version >= 101 && m.version != 113)
+                .filter(|m| m.version >= 101 && !matches!(m.version, 113 | 114))
                 .map(|m| (m.version, m.checksum.to_vec()))
                 .collect::<Vec<_>>()
         };
@@ -1724,6 +1754,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_0114_keeps_the_same_pc_binding_and_limits_bytes() {
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.path().join("cg.sqlite3");
+        let pool = banto_storage::connect_sqlite(&path).await.unwrap();
+        let mut app = MigrationSet::Joiner.migrator();
+        app.dangerous_set_table_name(MIGRATIONS_TABLE);
+        app.run_to(113, &pool).await.unwrap();
+        sqlx::query("INSERT INTO cg_identity_binding(id,iss,aud,digest,active) VALUES(1,'issuer','app','old',1)")
+            .execute(&pool).await.unwrap();
+        let previous = active_binding(&path).await.unwrap().unwrap();
+        assert!(previous.remote.is_none());
+        app.run_to(114, &pool).await.unwrap();
+        assert!(active_binding(&path).await.unwrap().unwrap() == previous);
+        for too_large in ["a".repeat(65537), "あ".repeat(22000)] {
+            assert!(sqlx::query("UPDATE cg_identity_binding SET remote=?")
+                .bind(too_large)
+                .execute(&pool)
+                .await
+                .is_err());
+        }
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn joiner_restore_requires_the_same_active_binding() {
         use crate::backup::BackupService;
         let dir = crate::test_support::TempDir::new();
@@ -1743,7 +1797,16 @@ mod tests {
             .await
             .is_err());
         assert!(backup.pending_restore().await.is_none());
-        sqlx::query("UPDATE cg_identity_binding SET digest='old'")
+        sqlx::query("UPDATE cg_identity_binding SET digest='old', remote='{}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(backup
+            .stage_restore_from_file(&created.file_name)
+            .await
+            .is_err());
+        assert!(backup.pending_restore().await.is_none());
+        sqlx::query("UPDATE cg_identity_binding SET remote=NULL")
             .execute(&pool)
             .await
             .unwrap();

@@ -1,5 +1,5 @@
 //! 共通認証 I4。共通認証の資格は機械用の API キーと独立している。
-//! 通信先は同じ PC のサービス用 TLS だけ。証明とセッションの検証は banto が行う。
+//! 同じ PC はサービス用 TLS、別 PC は参加時に固定した LAN TLS。証明とセッションの検証は banto が行う。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +8,7 @@ use banto_admin_services::audit::{AuditEntry, AuditLogService};
 use banto_admin_services::settings::SettingsService;
 use banto_core::BantoError;
 use banto_identity::{Audience, KeyList};
+use banto_identity_trust::remote::RemoteTrust;
 use banto_server::identity::{
     IssuerMethod, IssuerReply, IssuerRequest, IssuerResponse, IssuerTransport, JoinerConfig,
     JoinerRole, UserManagement,
@@ -59,9 +60,7 @@ fn load_trust() -> Result<(KeyList, Vec<u8>), BantoError> {
 
 #[cfg(not(windows))]
 fn load_trust() -> Result<(KeyList, Vec<u8>), BantoError> {
-    Err(BantoError::Other(
-        "同じ PC の Hub への参加は Windows 専用です".into(),
-    ))
+    Err(BantoError::Other("Hub への参加は Windows 専用です".into()))
 }
 
 /// 通信先を引数で差し替えない。資格はログや Debug に出さない。
@@ -76,13 +75,38 @@ pub struct HubIdentity {
 impl HubIdentity {
     /// 保護された公開鍵と TLS 証明書を読むだけで、起動時に Hub の応答を必要としない。
     pub fn new(aud: String, secret: String) -> Result<Self, BantoError> {
+        Self::from_trust(aud, secret, None)
+    }
+
+    fn from_trust(
+        aud: String,
+        secret: String,
+        remote: Option<&RemoteTrust>,
+    ) -> Result<Self, BantoError> {
         let secret = Zeroizing::new(secret);
         validate_credentials(&aud, &secret)?;
-        let (keys, pem) = load_trust()?;
+        let (origin, keys, pem) = match remote {
+            Some(trust) => trust
+                .verified()
+                .map_err(|_| BantoError::Other("参加時に固定した発行元を確認できません".into()))?,
+            None => {
+                let (keys, pem) = load_trust()?;
+                (
+                    format!(
+                        "https://127.0.0.1:{}",
+                        banto_hub_tls_trust::DEFAULT_TLS_PORT
+                    ),
+                    keys,
+                    String::from_utf8(pem).map_err(|_| {
+                        BantoError::Other("Hub の TLS 証明書を確認できません".into())
+                    })?,
+                )
+            }
+        };
         Ok(Self::from_client(
             keys,
             audience(&aud)?,
-            HubClient::pinned(pem, secret)?,
+            HubClient::pinned(origin, pem, secret)?,
         ))
     }
 
@@ -183,12 +207,12 @@ impl HubIdentity {
 struct HubClient {
     client: Client,
     secret: Zeroizing<String>,
+    origin: String,
 }
 
 impl HubClient {
-    fn pinned(pem: Vec<u8>, secret: Zeroizing<String>) -> Result<Self, BantoError> {
+    fn pinned(origin: String, pem: String, secret: Zeroizing<String>) -> Result<Self, BantoError> {
         let bad_tls = || BantoError::Other("Hub の TLS を準備できません".into());
-        let pem = String::from_utf8(pem).map_err(|_| bad_tls())?;
         let pins = PinnedHubTls::from_pem(&[pem]).map_err(|_| bad_tls())?;
         let client = pins
             .configure_reqwest(Client::builder())
@@ -198,7 +222,11 @@ impl HubClient {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| bad_tls())?;
-        Ok(Self { client, secret })
+        Ok(Self {
+            client,
+            secret,
+            origin,
+        })
     }
 
     async fn exchange(&self, req: IssuerRequest) -> IssuerReply {
@@ -239,9 +267,10 @@ impl HubClient {
         credential: bool,
         body: Vec<u8>,
     ) -> IssuerReply {
-        let port = banto_hub_tls_trust::DEFAULT_TLS_PORT;
-
-        let url = format!("https://127.0.0.1:{port}{path}");
+        if !path.starts_with('/') {
+            return unverified();
+        }
+        let url = format!("{}{path}", self.origin);
         let mut request = self.client.request(method, url);
         if credential {
             request = request.bearer_auth(self.secret.as_str());
@@ -322,26 +351,66 @@ fn unavailable() -> BantoError {
     )
 }
 
+const MAX_REMOTE_BYTES: usize = 64 * 1024;
+
+// 同じ PC の資格は従来の照合値・スロットのまま。別 PC は形式を検査した固定長の
+// 資格と保存した JSON そのものをまとめる。再シリアライズしてから比べない。
+fn binding_digest(secret: &str, remote: Option<&str>) -> String {
+    let mut hash = Sha256::new();
+    if remote.is_some() {
+        hash.update(b"chronogazer/remote-identity/v1\0");
+    }
+    hash.update(secret.as_bytes());
+    if let Some(remote) = remote {
+        hash.update(remote.as_bytes());
+    }
+    hex(&hash.finalize())
+}
+
+#[derive(sqlx::FromRow)]
 struct Binding {
     iss: String,
     aud: String,
     digest: String,
     active: bool,
+    remote: Option<String>,
 }
 
 impl Binding {
     async fn read(pool: &SqlitePool) -> Result<Option<Self>, BantoError> {
-        let row: Option<(String, String, String, bool)> =
-            sqlx::query_as("SELECT iss, aud, digest, active FROM cg_identity_binding WHERE id = 1")
-                .fetch_optional(pool)
-                .await
-                .map_err(storage_error)?;
-        Ok(row.map(|(iss, aud, digest, active)| Self {
-            iss,
-            aud,
-            digest,
-            active,
-        }))
+        let row = sqlx::query_as::<_, Self>(
+            "SELECT iss, aud, digest, active, CASE WHEN remote IS NULL OR \
+             length(CAST(remote AS BLOB)) BETWEEN 1 AND ? THEN remote ELSE '' END AS remote \
+             FROM cg_identity_binding WHERE id = 1",
+        )
+        .bind(MAX_REMOTE_BYTES as i64)
+        .fetch_optional(pool)
+        .await
+        .map_err(storage_error)?;
+        if row
+            .as_ref()
+            .is_some_and(|row| row.remote.as_deref() == Some(""))
+        {
+            return Err(unavailable());
+        }
+        Ok(row)
+    }
+
+    fn identity(&self, secret: Zeroizing<String>) -> Result<HubIdentity, BantoError> {
+        validate_credentials(&self.aud, &secret)?;
+        if !self.active || binding_digest(&secret, self.remote.as_deref()) != self.digest {
+            return Err(unavailable());
+        }
+        let remote = self
+            .remote
+            .as_deref()
+            .map(serde_json::from_str::<RemoteTrust>)
+            .transpose()
+            .map_err(|_| unavailable())?;
+        let identity =
+            HubIdentity::from_trust(self.aud.clone(), secret.to_string(), remote.as_ref())?;
+        self.check_owner(identity.issuer_id(), &self.aud)?;
+        Ok(identity)
     }
 
     fn check_owner(&self, iss: &str, aud: &str) -> Result<(), BantoError> {
@@ -500,11 +569,7 @@ pub async fn open(
         .ok_or_else(unavailable)?;
     let desktop = matches!(host, ChronoGazerHost::Desktop | ChronoGazerHost::Serve);
     let secret = credential::load(&binding.slot(db_path)?, desktop)?;
-    if hex(&Sha256::digest(secret.as_bytes())) != binding.digest {
-        return Err(unavailable());
-    }
-    let identity = HubIdentity::new(binding.aud.clone(), secret.to_string())?;
-    binding.check_owner(identity.issuer_id(), &binding.aud)?;
+    let identity = binding.identity(secret)?;
     identity.publish_at_startup().await;
     Ok(identity.joiner(audit))
 }
@@ -514,6 +579,7 @@ async fn persist(
     pool: &SqlitePool,
     binding: &Binding,
     desktop: bool,
+    remote: Option<&RemoteTrust>,
     save: impl FnOnce() -> Result<(), BantoError>,
 ) -> Result<(), BantoError> {
     let mut tx = pool
@@ -521,14 +587,15 @@ async fn persist(
         .await
         .map_err(storage_error)?;
     let result = sqlx::query(
-        "INSERT INTO cg_identity_binding(id,iss,aud,digest,active) VALUES (1,?,?,?,?) \
-         ON CONFLICT(id) DO UPDATE SET digest=excluded.digest, active=excluded.active \
+        "INSERT INTO cg_identity_binding(id,iss,aud,digest,active,remote) VALUES (1,?,?,?,?,?) \
+         ON CONFLICT(id) DO UPDATE SET digest=excluded.digest, active=excluded.active, remote=excluded.remote \
          WHERE iss=excluded.iss AND aud=excluded.aud",
     )
     .bind(&binding.iss)
     .bind(&binding.aud)
     .bind(&binding.digest)
     .bind(binding.active)
+    .bind(&binding.remote)
     .execute(&mut *tx)
     .await
     .map_err(storage_error)?;
@@ -540,6 +607,12 @@ async fn persist(
     } else {
         "leave-identity"
     };
+    let mut detail = json!({"iss": binding.iss, "via":via, "desktop":desktop});
+    if let Some(trust) = remote {
+        detail["issuer"] = trust.origin().into();
+        detail["tlsSha256"] = trust.tls_sha256().into();
+        detail["keySha256"] = trust.key_sha256().into();
+    }
     crate::audit::record_on_sqlite(
         &mut tx,
         &AuditEntry {
@@ -551,7 +624,7 @@ async fn persist(
             action: "update",
             resource: "identity",
             entity_id: Some(&binding.aud),
-            detail: Some(json!({"iss": binding.iss, "via":via, "desktop":desktop})),
+            detail: Some(detail),
             origin: "cli",
             result: "ok",
         },
@@ -567,6 +640,7 @@ pub enum Change<'a> {
         secret: &'a str,
         username: &'a str,
         password: &'a str,
+        remote: Option<&'a RemoteTrust>,
     },
     Leave,
 }
@@ -624,9 +698,7 @@ fn pin_profile(
 
 #[cfg(not(windows))]
 fn pin_profile(_: &DataLayout, _: bool) -> Result<banto_safe_root::ManagedDir, BantoError> {
-    Err(BantoError::Other(
-        "同じ PC の Hub への参加は Windows 専用です".into(),
-    ))
+    Err(BantoError::Other("Hub への参加は Windows 専用です".into()))
 }
 
 /// 排他を取ったまま両方の起動を止めてから、指定された側の資格を取り除く。
@@ -641,7 +713,7 @@ async fn leave(
     let slot = binding.slot(path)?;
     let mut line = if binding.active {
         binding.active = false;
-        persist(pool, &binding, desktop, || Ok(())).await?;
+        persist(pool, &binding, desktop, None, || Ok(())).await?;
         "この DB の共通認証を両方の起動方式で無効にしました。再利用には join-identity が必要です。自前の認証に戻るには元の CHRONOGAZER_ROOT を指定してください。Hub 側でも参加資格を失効させてください。".to_owned()
     } else {
         "この DB の共通認証は無効のままです。".to_owned()
@@ -681,9 +753,16 @@ pub async fn change(
         }
     }
     let identity = match request {
-        Change::Join { aud, secret, .. } => {
-            Some(HubIdentity::new(aud.to_owned(), secret.to_owned())?)
-        }
+        Change::Join {
+            aud,
+            secret,
+            remote,
+            ..
+        } => Some(HubIdentity::from_trust(
+            aud.to_owned(),
+            secret.to_owned(),
+            remote,
+        )?),
         Change::Leave => None,
     };
     let pinned = root
@@ -697,16 +776,30 @@ pub async fn change(
                 secret,
                 username,
                 password,
+                remote,
             } => {
                 let current = Binding::read(&pool).await?;
                 let identity = identity.ok_or_else(unavailable)?;
                 if let Some(previous) = &current {
                     previous.check_owner(identity.issuer_id(), aud)?;
                 }
+                let record = remote
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|_| unavailable())?;
+                if record
+                    .as_ref()
+                    .is_some_and(|json| json.len() > MAX_REMOTE_BYTES)
+                {
+                    return Err(BantoError::Other(
+                        "発行元の公開情報が 64 KiB を超えています".into(),
+                    ));
+                }
                 let binding = Binding {
                     iss: identity.issuer_id().to_owned(),
                     aud: aud.to_owned(),
-                    digest: hex(&Sha256::digest(secret.as_bytes())),
+                    digest: binding_digest(secret, record.as_deref()),
+                    remote: record,
                     active: true,
                 };
                 let slot = binding.slot(&path)?;
@@ -718,7 +811,7 @@ pub async fn change(
                             "Hub で管理者としてログインできることを確認できませんでした".into(),
                         )
                     })?;
-                persist(&pool, &binding, desktop, || {
+                persist(&pool, &binding, desktop, remote, || {
                     credential::store(&slot, desktop, secret)
                 })
                 .await?;
@@ -741,6 +834,98 @@ pub async fn change(
 mod tests {
     use super::*;
 
+    // 実際の自己署名証明書と署名済み一覧を使い、通信せずに起動時と同じ再検証を行う。
+    fn remote_trust() -> RemoteTrust {
+        let origin = "https://hub.test:8727";
+        let cert = rcgen::generate_simple_self_signed(vec!["hub.test".into()]).unwrap();
+        let leaf = cert
+            .cert
+            .pem()
+            .lines()
+            .filter(|line| !line.starts_with('-'))
+            .collect::<String>();
+        let signing = banto_identity::SigningKey::from_seed(&[22; 32]);
+        let keys = KeyList {
+            iss: "0123456789abcdef0123456789abcdef".into(),
+            current: signing.verifying_key(),
+            next: None,
+        };
+        let encoded = banto_identity_trust::encode_public_keys(
+            &keys.iss,
+            &keys.current.to_hex(),
+            &keys.sign(&signing).unwrap(),
+        )
+        .unwrap();
+        let keys = String::from_utf8(encoded).unwrap();
+        let payload = format!(r#"["{origin}","{leaf}",{keys}]"#);
+        let checksum = hex(&Sha256::digest(payload.as_bytes()));
+        serde_json::from_value(json!({
+            "origin":origin, "leaf":leaf, "keys":serde_json::from_str::<serde_json::Value>(&keys).unwrap(), "checksum":checksum
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_record_and_protected_secret_must_both_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cg.sqlite3");
+        let pool = crate::db::init_db_joiner(&path).await.unwrap();
+        let secret = format!("bis1_{}", "a".repeat(64));
+        let trust = remote_trust();
+        let record = serde_json::to_string(&trust).unwrap();
+        let digest = binding_digest(&secret, Some(&record));
+        assert_eq!(
+            binding_digest(&secret, None),
+            hex(&Sha256::digest(secret.as_bytes()))
+        );
+        assert_ne!(binding_digest(&secret, None), digest);
+        let row = Binding {
+            iss: trust.iss().into(),
+            aud: "cg:0123456789abcdef".into(),
+            active: true,
+            digest,
+            remote: Some(record.clone()),
+        };
+        persist(&pool, &row, true, Some(&trust), || Ok(()))
+            .await
+            .unwrap();
+        let mut binding = Binding::read(&pool).await.unwrap().unwrap();
+        let read = |binding: &Binding| binding.identity(Zeroizing::new(secret.clone()));
+        assert_eq!(read(&binding).unwrap().hub.unwrap().origin, trust.origin());
+        assert!(binding
+            .identity(Zeroizing::new(format!("bis1_{}", "b".repeat(64))))
+            .is_err());
+        let slot = binding.slot(&path).unwrap();
+        for bad in [
+            None,
+            Some(format!("{record} ")),
+            Some(record.replace("hub.test", "other.test")),
+        ] {
+            binding.remote = bad;
+            assert!(read(&binding).is_err());
+        }
+        // 変更後の照合値は別スロット。仮に資格が得られても公開情報の不整合で拒否。
+        binding.digest = binding_digest(&secret, binding.remote.as_deref());
+        assert_ne!(binding.slot(&path).unwrap(), slot);
+        assert!(read(&binding).is_err());
+        binding.remote = Some(record);
+        binding.digest = row.digest;
+        binding.iss = "other".into();
+        assert!(read(&binding).is_err());
+        let detail: String =
+            sqlx::query_scalar("SELECT detail FROM audit_log WHERE resource='identity'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(data["issuer"], trust.origin());
+        assert_eq!(data["keySha256"], trust.key_sha256());
+        assert_eq!(data["tlsSha256"], trust.tls_sha256());
+        assert!(
+            !detail.contains(&secret) && !detail.contains("leaf") && !detail.contains("keyList")
+        );
+        pool.close().await;
+    }
+
     #[tokio::test]
     async fn join_requires_a_stored_secret_and_leaving_keeps_the_issuer_and_owners() {
         let dir = tempfile::tempdir().unwrap();
@@ -754,13 +939,16 @@ mod tests {
             iss: "issuer".into(),
             aud: "app".into(),
             digest: "digest".into(),
+            remote: None,
             active: true,
         };
-        assert!(persist(&pool, &binding, true, || Err(unavailable()))
+        assert!(persist(&pool, &binding, true, None, || Err(unavailable()))
             .await
             .is_err());
         assert!(Binding::read(&pool).await.unwrap().is_none());
-        persist(&pool, &binding, true, || Ok(())).await.unwrap();
+        persist(&pool, &binding, true, None, || Ok(()))
+            .await
+            .unwrap();
         assert!(open(&path, &pool, audit.clone(), ChronoGazerHost::Desktop)
             .await
             .is_err());
@@ -797,7 +985,9 @@ mod tests {
             .is_err());
         binding.iss = "other".into();
         binding.active = true;
-        assert!(persist(&pool, &binding, true, || Ok(())).await.is_err());
+        assert!(persist(&pool, &binding, true, None, || Ok(()))
+            .await
+            .is_err());
         let row = Binding::read(&pool).await.unwrap().unwrap();
         assert!(!row.active);
         assert_eq!(row.iss, "issuer");

@@ -19,7 +19,7 @@ banto-core = { workspace = true }
 banto-storage = { workspace = true, features = ["sqlite"] }
 banto-server = { workspace = true, features = ["identity"] }
 banto-identity.workspace = true
-banto-identity-trust = { path = "../../../crates/banto-identity-trust" }
+banto-identity-trust = { path = "../../../crates/banto-identity-trust", features = ["remote"] }
 banto-hub-tls-trust = { path = "../../../crates/banto-hub-tls-trust" }
 banto-tagclient = { path = "../../../crates/banto-tagclient" }
 reqwest = { workspace = true, features = ["rustls"] }
@@ -124,6 +124,7 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 # R2b-5c: ランプ波つきのワイヤのシミュレータ（`banto_plc::ramp`。`dev_plc` とテストの「対照の実機」）。
 banto-plc = { path = "../../../crates/banto-plc", features = ["simulator"] }
 # 段 4（opcua-client-design.md §6）: `opcua` ドライバでの一巡の結合試験が、本物の OPC UA
