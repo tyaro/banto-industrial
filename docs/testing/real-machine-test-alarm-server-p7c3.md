@@ -281,7 +281,7 @@ $d.engine
 Invoke-RestMethod "$base/api/v1/alarms/snapshot" -Headers $eng | ConvertTo-Json -Depth 8
 # 3) 履歴
 Invoke-RestMethod "$base/api/v1/alarms/history" -Headers $eng | ConvertTo-Json -Depth 8
-# 4) ビットを 0 にして復帰、ACK（ACK は alarm.ack を持つログインのセッションだけ。API キーは不可）
+# 4) ビットを 0 にして復帰、ACK（ここでは alarm.ack を持つログインのセッションを使う。alarm.read だけのキーは不可）
 ```
 
 期待する結果:
