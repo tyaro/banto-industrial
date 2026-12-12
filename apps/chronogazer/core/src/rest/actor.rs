@@ -110,6 +110,7 @@ pub(crate) enum Actor {
         role: String,
         grant: Option<String>,
         account_id: Option<i64>,
+        sub: Option<String>,
         /// 監査の主体の写し（banto v8、ADR-0034 §3）: banto の `require_auth` が認可の時点で
         /// 要求に載せた `AuditActor`。[`Actor::audit_actor`] はこれがあればそのまま使う
         /// （banto の帰属の規則と同じ値。トークンから引き直さない）。無いのは、写しを載せない
@@ -165,6 +166,13 @@ impl Actor {
             Self::Session {
                 username,
                 role,
+                grant: None,
+                sub: Some(sub),
+                ..
+            } => crate::free_trends::FreeTrendActor::from_subject(username, role, Some(sub)),
+            Self::Session {
+                username,
+                role,
                 grant,
                 account_id,
                 ..
@@ -195,6 +203,7 @@ impl Actor {
                 grant,
                 account_id,
                 audit: None,
+                sub,
             } => {
                 let kind = grant
                     .as_deref()
@@ -204,7 +213,7 @@ impl Actor {
                     banto_admin_services::audit::ActorSession {
                         username,
                         account_id: *account_id,
-                        account_uid: None,
+                        account_uid: sub.as_deref(),
                         role,
                         kind: &kind,
                         audit_as_builtin_admin: false,
@@ -270,6 +279,10 @@ impl Actor {
     }
 }
 
+/// 参加用のルーターだけが、セッションの account_id を発行元の sub として使う。
+#[derive(Clone, Copy)]
+pub(super) struct Joined(pub bool);
+
 /// キーで通った要求は [`api_key_gate`] が載せた [`Actor::ApiKey`]、セッションは
 /// banto の `require_auth` が載せた `AuthenticatedSession` から作る。どちらも
 /// 無いのは認証の層を通っていないルーターの設定の誤りなので 401（開く側に
@@ -282,11 +295,24 @@ impl<S: Send + Sync> FromRequestParts<S> for Actor {
             return Ok(actor.clone());
         }
         if let Some(session) = parts.extensions.get::<AuthenticatedSession>() {
+            let joined = parts
+                .extensions
+                .get::<Joined>()
+                .is_some_and(|joined| joined.0);
             return Ok(Actor::Session {
                 username: session.identity.id.clone(),
                 role: session.identity.role.clone(),
                 grant: session.grant.as_ref().map(|kind| kind.as_str().to_string()),
-                account_id: session.stamp.map(|stamp| stamp.account_id),
+                account_id: if joined {
+                    None
+                } else {
+                    session.stamp.map(|stamp| stamp.account_id)
+                },
+                sub: if joined && session.grant.is_none() {
+                    session.identity.account_id.clone()
+                } else {
+                    None
+                },
                 audit: parts.extensions.get::<AuditActor>().cloned(),
             });
         }
@@ -597,6 +623,7 @@ mod tests {
             role: "viewer".into(),
             grant: None,
             account_id: Some(1),
+            sub: None,
             audit: None,
         };
         assert!(viewer.can_read());
@@ -607,6 +634,7 @@ mod tests {
             role: "editor".into(),
             grant: None,
             account_id: Some(1),
+            sub: None,
             audit: None,
         };
         assert!(editor.can_configure());
@@ -616,6 +644,7 @@ mod tests {
             role: "superuser".into(),
             grant: None,
             account_id: Some(1),
+            sub: None,
             audit: None,
         };
         assert!(!unknown.can_read());

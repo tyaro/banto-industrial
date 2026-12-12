@@ -213,6 +213,28 @@ impl ListenPlan {
 
 const LOOPBACK_BIND: &str = "127.0.0.1";
 
+/// 参加中は平文 HTTP でアカウントの資格を LAN に流さない。ホスト名の解決にも頼らない。
+pub(crate) fn validate_joiner_bind(bind: &str) -> Result<(), banto_core::BantoError> {
+    if bind.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        Ok(())
+    } else {
+        Err(banto_core::BantoError::BadRequest(
+            "共通認証に参加中は HTTP の待ち受けにループバック IP を指定してください".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joined_plain_http_requires_a_loopback_address() {
+    for bind in ["127.0.0.1", "127.0.0.2", "::1"] {
+        assert!(validate_joiner_bind(bind).is_ok());
+    }
+    for bind in ["0.0.0.0", "192.168.1.2", "::", "example.local", "localhost"] {
+        assert!(validate_joiner_bind(bind).is_err());
+    }
+}
+
 /// `bind` が loopback そのものか（`127.0.0.0/8`・`localhost`）。
 fn bind_is_loopback(bind: &str) -> bool {
     let bind = bind.trim();

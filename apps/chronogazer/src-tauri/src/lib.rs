@@ -79,7 +79,11 @@ mod keyring_store;
 // #392 B2-4c の後: シェルのライフサイクルの状態機械（終了・切り替え・復旧の判断の表）。
 mod lifecycle;
 // #392 B2-4b（決定 3・O10）: 旧データ（`%APPDATA%`）の 1 回だけの案内。
+mod desktop_join;
 mod legacy_notice;
+#[cfg(test)]
+#[path = "../../core/tests/support/shared_issuer.rs"]
+mod shared_issuer;
 // #392 B2-4c: シェルの配線（3 つの画面・見張り・終了との競合）。
 mod shell;
 // #392（2026-10-12）: 起動に失敗したときの「エラーの窓と対処の選択」。
@@ -164,6 +168,7 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 /// App-wide state managed by Tauri (spec §10, §11).
 struct AppState {
+    join_probe: Option<banto_server::identity::JoinerAdminLoginProbe>,
     /// The webview window's own session identity, set by `auth_login` (and
     /// the no-login mode's synthetic session) and cleared by `auth_logout` -
     /// all called directly via
@@ -189,7 +194,7 @@ struct AppState {
     /// ([`AuthIo::production`]).
     auth_io: AuthIo,
     /// Serializes "read the auth-mode settings, decide, act on the decision"
-    /// (banto PR #264 re-review P2): [`auth_config_apply_body`] holds it from
+    /// (banto PR #264 re-review P2): [`save_auth_config`] holds it from
     /// its first settings read through the save and the session re-bind,
     /// [`logout_body`] holds it around its post-clear re-read and install,
     /// [`install_account_unless_auth_disabled`] around its mode check and
@@ -240,6 +245,8 @@ struct AppState {
 /// can tell whether the session changed without a second round trip.
 #[derive(Debug, Clone, Serialize)]
 struct LoginResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
     success: bool,
     error: Option<String>,
     superseded: bool,
@@ -370,6 +377,10 @@ fn cas_session(state: &AppState, expected_seq: u64, next: Option<DesktopSession>
 
 #[derive(Debug, Clone, Serialize)]
 struct Identity {
+    #[serde(rename = "identityLink", skip_serializing_if = "Option::is_none")]
+    identity_link: Option<banto_server::identity::IdentityLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permissions: Option<Vec<String>>,
     id: String,
     name: String,
     /// Spec M10 RBAC: the account's role, as its lowercase wire string (see
@@ -387,14 +398,26 @@ struct Identity {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AuthStatusResult {}
+struct AuthStatusResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_management: Option<banto_server::identity::UserManagement>,
+}
 
-fn identity_from(user: &UserIdentity) -> Identity {
+fn identity_from(session: &DesktopSession) -> Identity {
+    let user = session.identity();
     // Convention shared with `chronogazer_core::rest` and `banto-serve`:
     // `Identity.id` is the account's `username` (not `UserIdentity.id`'s
     // numeric row id), so any layer holding only an `Identity` can still
     // recover "which account" for things like `change_password`.
     Identity {
+        identity_link: match session {
+            DesktopSession::Joined(account) => Some(account.link),
+            _ => None,
+        },
+        permissions: match session {
+            DesktopSession::Joined(account) => Some(account.permissions.clone()),
+            _ => None,
+        },
         id: user.username.clone(),
         name: user.display_name.clone(),
         role: user.role.to_string(),
@@ -413,14 +436,25 @@ const LOCAL_SESSION_ID: i64 = 0;
 const SUPERSEDED_LOGIN_MESSAGE: &str =
     "別のセッションが先に確定したため、このログインは適用されませんでした";
 
-/// banto v8 (ADR-0034 section 8, Issue #786): whose ui-settings a desktop
-/// session reads and writes - an account by its `users.id`, the no-login
-/// session as `local` (never by name).
-fn desktop_ui_owner(identity: &UserIdentity) -> UiSettingsOwner {
-    if is_local_identity(identity) {
-        UiSettingsOwner::Local
-    } else {
-        UiSettingsOwner::Account(identity.id)
+/// 個人の画面設定を確かめる。発行元の人は同名の別人と共有しないよう、
+/// 名前や数値 ID ではなく、照合済みの証明にある sub だけを使う。
+fn subject_owner(identity: &UserIdentity) -> Result<UiSettingsOwner, BantoError> {
+    identity
+        .account_uid
+        .clone()
+        .filter(|uid| !uid.is_empty())
+        .map(UiSettingsOwner::Subject)
+        .ok_or(BantoError::Unauthorized)
+}
+
+async fn desktop_ui_owner(state: &AppState) -> Result<UiSettingsOwner, BantoError> {
+    match current_session(state)
+        .await?
+        .ok_or(BantoError::Unauthorized)?
+    {
+        DesktopSession::AuthDisabledLocal(_) => Ok(UiSettingsOwner::Local),
+        DesktopSession::Joined(account) => subject_owner(&account.identity),
+        DesktopSession::Account(user) => Ok(UiSettingsOwner::Account(user.id)),
     }
 }
 
@@ -441,15 +475,23 @@ fn is_local_identity(identity: &UserIdentity) -> bool {
 /// `actor_uid` = its `users.account_uid` since banto v12, kind
 /// `account`); the no-login session is the built-in `admin` (`actor_id` = the
 /// built-in row's id read at startup, kind `local`) with the session's own
-/// role - upstream's desktop template does the same.
-fn desktop_audit_actor(identity: &UserIdentity, builtin_admin_id: i64) -> AuditActor {
+/// role. In a joining app there is no built-in row and no numeric actor id.
+fn desktop_audit_actor(identity: &UserIdentity, builtin_admin_id: Option<i64>) -> AuditActor {
     if is_local_identity(identity) {
         AuditActor {
             username: chronogazer_core::users::BUILTIN_ADMIN_USERNAME.to_string(),
-            id: Some(builtin_admin_id),
+            id: builtin_admin_id,
             uid: None,
             role: identity.role.as_str().to_string(),
             kind: chronogazer_core::audit::ACTOR_KIND_LOCAL.to_string(),
+        }
+    } else if builtin_admin_id.is_none() {
+        AuditActor {
+            username: identity.username.clone(),
+            id: None,
+            uid: identity.account_uid.clone(),
+            role: identity.role.as_str().to_string(),
+            kind: chronogazer_core::audit::ACTOR_KIND_ACCOUNT.to_string(),
         }
     } else {
         AuditActor::account(
@@ -471,12 +513,12 @@ fn desktop_audit_username(identity: &UserIdentity) -> &str {
 }
 
 /// `actor_id` of [`desktop_audit_actor`].
-fn desktop_audit_actor_id(identity: &UserIdentity, builtin_admin_id: i64) -> Option<i64> {
-    Some(if is_local_identity(identity) {
+fn desktop_audit_actor_id(identity: &UserIdentity, builtin_admin_id: Option<i64>) -> Option<i64> {
+    if is_local_identity(identity) {
         builtin_admin_id
     } else {
-        identity.id
-    })
+        builtin_admin_id.map(|_| identity.id)
+    }
 }
 
 /// `actor_kind` of [`desktop_audit_actor`].
@@ -494,6 +536,7 @@ fn desktop_audit_actor_kind(identity: &UserIdentity) -> &'static str {
 /// `users` account - and therefore how [`current_session`] re-validates it.
 #[derive(Debug, Clone, PartialEq)]
 enum DesktopSession {
+    Joined(desktop_join::Account),
     /// A `users` account (`auth_login`, autologin): bound to
     /// the row's `id` + `auth_epoch` it was established with and
     /// re-validated against that row on every command.
@@ -509,6 +552,7 @@ enum DesktopSession {
 impl DesktopSession {
     fn identity(&self) -> &UserIdentity {
         match self {
+            Self::Joined(account) => &account.identity,
             Self::Account(identity) | Self::AuthDisabledLocal(identity) => identity,
         }
     }
@@ -559,6 +603,7 @@ async fn read_session_source(
     cached: &DesktopSession,
 ) -> Result<Option<DesktopSession>, BantoError> {
     Ok(match cached {
+        DesktopSession::Joined(account) => account.refresh(state).await?,
         DesktopSession::Account(session) => state
             .services
             .users
@@ -581,6 +626,7 @@ async fn read_session_source(
 /// account, the same row id and `auth_epoch`?
 fn same_binding(a: &DesktopSession, b: &DesktopSession) -> bool {
     match (a, b) {
+        (DesktopSession::Joined(a), DesktopSession::Joined(b)) => a.same_binding(b),
         (DesktopSession::Account(a), DesktopSession::Account(b)) => {
             a.id == b.id && a.auth_epoch == b.auth_epoch
         }
@@ -787,13 +833,16 @@ fn ping() -> &'static str {
     concat!("banto ", env!("CARGO_PKG_VERSION"))
 }
 
-/// `GET`-ish command for the login page. banto v8 (ADR-0034 §5) removed the
-/// first-run setup and with it `initialized`: a new database starts in
-/// no-login mode, and accounts are created from user management. Nothing is
-/// left to report here yet (kept so the command name stays registered).
+/// 自前のときは従来どおり空。参加のときはログイン画面と設定画面に管理先を知らせる。
 #[tauri::command]
-async fn auth_status(_state: State<'_, AppState>) -> Result<AuthStatusResult, BantoError> {
-    Ok(AuthStatusResult {})
+async fn auth_status(state: State<'_, AppState>) -> Result<AuthStatusResult, BantoError> {
+    Ok(AuthStatusResult {
+        user_management: state
+            .services
+            .joiner
+            .as_ref()
+            .and_then(|role| role.user_management().cloned()),
+    })
 }
 
 /// `LoginResult.error` of a login/setup refused because auth-disabled mode is
@@ -808,6 +857,7 @@ const AUTH_DISABLED_LOGIN_MESSAGE: &str =
 /// `seq` and reports nothing (I-19), and the login screen shows `error`.
 fn auth_disabled_login_result(state: &AppState) -> LoginResult {
     LoginResult {
+        kind: None,
         success: false,
         error: Some(AUTH_DISABLED_LOGIN_MESSAGE.to_string()),
         superseded: false,
@@ -849,6 +899,7 @@ fn install_login(state: &AppState, seq_at_entry: u64, session: DesktopSession) -
     let (written, seq) = cas_session(state, seq_at_entry, Some(session));
     if written {
         LoginResult {
+            kind: None,
             success: true,
             error: None,
             superseded: false,
@@ -856,6 +907,7 @@ fn install_login(state: &AppState, seq_at_entry: u64, session: DesktopSession) -
         }
     } else {
         LoginResult {
+            kind: None,
             success: false,
             error: Some(SUPERSEDED_LOGIN_MESSAGE.to_string()),
             superseded: true,
@@ -892,6 +944,9 @@ async fn login_body(
     // [`install_account_unless_auth_disabled`]).
     if state.services.settings.auth_config().await?.disabled {
         return Ok(auth_disabled_login_result(state));
+    }
+    if state.services.joiner.is_some() {
+        return desktop_join::login(state, seq_at_entry, &username, &password).await;
     }
     match (state.auth_io.verify)(username.clone(), password).await? {
         Some(identity) => {
@@ -934,6 +989,7 @@ async fn login_body(
                 })
                 .await;
             Ok(LoginResult {
+                kind: None,
                 success: false,
                 error: Some("ユーザー名またはパスワードが違います".to_string()),
                 superseded: false,
@@ -1058,10 +1114,7 @@ async fn auth_check(state: State<'_, AppState>) -> Result<bool, BantoError> {
 /// banto v1.7.0 #204: the CURRENT identity (role/display name as stored now).
 #[tauri::command]
 async fn auth_identity(state: State<'_, AppState>) -> Result<Option<Identity>, BantoError> {
-    Ok(current_session(&state)
-        .await?
-        .as_ref()
-        .map(|session| identity_from(session.identity())))
+    Ok(current_session(&state).await?.as_ref().map(identity_from))
 }
 
 /// banto #260 (design §5.3): the frontend provider's `resolve()` - the
@@ -1072,13 +1125,13 @@ async fn auth_identity(state: State<'_, AppState>) -> Result<Option<Identity>, B
 /// `current == checked + 1` iff this call cleared a revoked session, and a
 /// slot re-bound meanwhile is reported as `stale` with nothing written.
 #[tauri::command]
-async fn auth_resolve(state: State<'_, AppState>) -> Result<AuthResolveResult, BantoError> {
-    resolve_body(&state).await
+async fn auth_resolve(state: State<'_, AppState>) -> Result<AuthResolveResult, serde_json::Value> {
+    resolve_body(&state).await.map_err(desktop_join::wire_error)
 }
 
 fn session_kind(session: &DesktopSession) -> &'static str {
     match session {
-        DesktopSession::Account(_) => "account",
+        DesktopSession::Joined(_) | DesktopSession::Account(_) => "account",
         DesktopSession::AuthDisabledLocal(_) => "local",
     }
 }
@@ -1111,9 +1164,7 @@ async fn resolve_body(state: &AppState) -> Result<AuthResolveResult, BantoError>
             seq_before,
             seq_after,
         } => AuthResolveResult {
-            identity: session
-                .as_ref()
-                .map(|session| identity_from(session.identity())),
+            identity: session.as_ref().map(identity_from),
             kind: session.as_ref().map(session_kind),
             checked: seq_before,
             current: seq_after,
@@ -1151,11 +1202,16 @@ async fn change_own_password(
     current_password: &str,
     new_password: &str,
 ) -> Result<ChangePasswordResult, BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let identity = match current_session(state).await? {
         Some(DesktopSession::Account(identity)) => identity,
         // The synthetic auth-disabled session owns no credentials: never let
         // it change a real account that happens to be named "local".
-        Some(DesktopSession::AuthDisabledLocal(_)) => return Err(BantoError::Forbidden),
+        Some(DesktopSession::Joined(_) | DesktopSession::AuthDisabledLocal(_)) => {
+            return Err(BantoError::Forbidden)
+        }
         None => return Err(BantoError::Unauthorized),
     };
     let new_epoch = state
@@ -1213,7 +1269,7 @@ async fn auth_change_password(
 
 /// The synthetic identity of auth-disabled mode (spec M11). The ONE
 /// definition shared by `run()`'s bootstrap and [`rebind_local_session`]
-/// (used by [`auth_config_apply_body`] and [`logout_body`]), so they can
+/// (used by [`save_auth_config`] and [`logout_body`]), so they can
 /// never drift apart. `id: 0` is not a
 /// real `users` row - nothing ever looks a synthetic session up by id (no
 /// change-password/self-deletion flows apply to it), so there is no real
@@ -1235,7 +1291,7 @@ fn local_identity(role: Role) -> UserIdentity {
 /// use the app, just without a credential check.
 async fn record_local_login(
     audit: &AuditLogService,
-    builtin_admin_id: i64,
+    builtin_admin_id: Option<i64>,
     identity: &UserIdentity,
 ) {
     record_ok(
@@ -1324,7 +1380,8 @@ fn rebind_local_session(
                 ..local.clone()
             },
         ),
-        Some(DesktopSession::Account(previous)) => {
+        Some(previous) => {
+            let previous = previous.identity();
             let local = local_identity(role);
             (
                 LocalRebind::Replaced {
@@ -1358,6 +1415,17 @@ fn apply_mode_to_session(
     previous: &AuthSettings,
     saved: &AuthSettings,
 ) -> (LocalRebind, Option<UserIdentity>) {
+    if state.services.joiner.is_some() {
+        use banto_server::auth::AuthMode;
+        state
+            .services
+            .rest_auth
+            .switch_auth_mode(if saved.disabled {
+                AuthMode::NoLogin
+            } else {
+                AuthMode::LoginRequired
+            });
+    }
     if saved.disabled {
         let changed =
             (previous.disabled, previous.disabled_role) != (saved.disabled, saved.disabled_role);
@@ -1378,7 +1446,7 @@ fn apply_mode_to_session(
 /// user's logout, whose `detail` is empty).
 async fn record_mode_session_change(
     audit: &AuditLogService,
-    builtin_admin_id: i64,
+    builtin_admin_id: Option<i64>,
     rebind: &LocalRebind,
     ended_local: Option<UserIdentity>,
 ) {
@@ -1422,7 +1490,7 @@ fn end_local_session(state: &AppState) -> Option<UserIdentity> {
 /// session goes on; the apply's `settings_change` records the change).
 async fn record_local_rebind(
     audit: &AuditLogService,
-    builtin_admin_id: i64,
+    builtin_admin_id: Option<i64>,
     outcome: &LocalRebind,
 ) {
     match outcome {
@@ -1455,7 +1523,7 @@ async fn auth_config_get(state: State<'_, AppState>) -> Result<AuthSettings, Ban
 /// Body of [`auth_config_get`] (testable with a plain `&AppState`). Viewer
 /// floor on purpose: a kiosk's `viewer` synthetic session needs it to show
 /// the security screen it uses to turn the mode back off or raise its role
-/// (the ESCAPE HATCH of [`auth_config_apply_body`]).
+/// (the ESCAPE HATCH of [`save_auth_config`]).
 async fn auth_config_get_body(state: &AppState) -> Result<AuthSettings, BantoError> {
     require_role(state, Role::Viewer, "settings").await?;
     state.services.settings.auth_config().await
@@ -1493,10 +1561,12 @@ async fn auth_config_get_body(state: &AppState) -> Result<AuthSettings, BantoErr
 /// Body of [`auth_config_apply`] (spec M14 pattern) so its escape-hatch
 /// authz (the actor may be `None`) + audit behavior is testable with a
 /// plain `&AppState`.
-async fn auth_config_apply_body(
+async fn save_auth_config(
     state: &AppState,
     disabled: bool,
     disabled_role: &str,
+    username: Option<&str>,
+    password: Option<&str>,
 ) -> Result<AuthSettings, BantoError> {
     // banto PR #264 re-review P2: held from the first settings read through the
     // save and the synthetic-session install below (see
@@ -1538,7 +1608,26 @@ async fn auth_config_apply_body(
     let previous = config.clone();
     config.disabled = disabled;
     config.disabled_role = role;
-    if let Err(err) = (state.auth_io.save_auth_config)(config.clone()).await {
+    if state.services.joiner.is_some() {
+        config.autologin_enabled = false;
+        config.autologin_username = None;
+    }
+    let saved = if !disabled && state.services.joiner.is_some() {
+        let probe = state.join_probe.as_ref().ok_or(BantoError::Forbidden)?;
+        probe
+            .require_login(
+                &state.services.settings,
+                &config,
+                None,
+                None,
+                username.ok_or(BantoError::Unauthorized)?,
+                password.ok_or(BantoError::Unauthorized)?,
+            )
+            .await
+    } else {
+        (state.auth_io.save_auth_config)(config.clone()).await
+    };
+    if let Err(err) = saved {
         // Freshness audit of banto #266 (P2-3, S-104): the save is one transaction
         // (`SettingsService::set_auth_config`), but should any save fail
         // part-way, the session must still follow what IS stored: re-read
@@ -1618,8 +1707,17 @@ async fn auth_config_apply(
     state: State<'_, AppState>,
     disabled: bool,
     disabled_role: String,
+    username: Option<String>,
+    password: Option<String>,
 ) -> Result<AuthSettings, BantoError> {
-    auth_config_apply_body(&state, disabled, &disabled_role).await
+    save_auth_config(
+        &state,
+        disabled,
+        &disabled_role,
+        username.as_deref(),
+        password.as_deref(),
+    )
+    .await
 }
 
 /// Enable desktop autologin for `username` (spec M11): verifies the
@@ -1637,6 +1735,9 @@ async fn autologin_enable_body(
     username: &str,
     password: &str,
 ) -> Result<(), BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let actor = require_role(state, Role::Admin, "settings").await?;
 
     if state
@@ -1697,6 +1798,9 @@ async fn autologin_enable(
 /// `autologin_username` is unset (the delete is skipped) and is best-effort
 /// regardless.
 async fn autologin_disable_body(state: &AppState) -> Result<(), BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let actor = require_role(state, Role::Admin, "settings").await?;
 
     // See `autologin_enable_body`: same row as `auth_config_apply`.
@@ -1847,6 +1951,7 @@ async fn server_apply_body(
     // `rest_auth` is in `services`, so tokens outlive a restart.
     let router = || state.services.router(false);
     let ctx = ApplyContext {
+        joined: state.services.joiner.is_some(),
         settings: &state.services.settings,
         audit: &state.services.audit,
         rest_auth: &state.services.rest_auth,
@@ -1961,23 +2066,12 @@ async fn settings_set_body(
 
 // --- M12: per-user UI settings + window vibrancy ----------------------------
 
-/// Read one of the calling user's OWN UI settings (spec M12
-/// SettingsProvider migration: theme mode/preset, dock layout). Any
-/// authenticated role - unlike `settings_get`/`settings_set` these only ever
-/// touch keys namespaced under the caller's own username
-/// (`SettingsService::ui_get`'s `ui.{username}.{key}` scheme), so no
-/// privilege is involved. In auth-disabled mode (spec M11) the synthetic
-/// session's username is `"local"`, so all UI settings share that one
-/// namespace - consistent with that mode's "the whole device is one trusted
-/// user" framing.
+/// 認証済みのどのロールでも、自分の画面設定だけを読み書きできる。
+/// ログイン不要のときは端末で共用する（`UiSettingsOwner::Local`）。
 #[tauri::command]
 async fn ui_settings_get(state: State<'_, AppState>, key: String) -> Result<UiSetting, BantoError> {
-    let identity = require_role(&state, Role::Viewer, "settings").await?;
-    state
-        .services
-        .settings
-        .ui_get(&desktop_ui_owner(&identity), &key)
-        .await
+    let owner = desktop_ui_owner(&state).await?;
+    state.services.settings.ui_get(&owner, &key).await
 }
 
 /// Write one of the calling user's OWN UI settings (spec M12). Any
@@ -1993,16 +2087,11 @@ async fn ui_settings_set(
     value: String,
     if_revision: Option<String>,
 ) -> Result<UiSettingRevision, BantoError> {
-    let identity = require_role(&state, Role::Viewer, "settings").await?;
+    let owner = desktop_ui_owner(&state).await?;
     state
         .services
         .settings
-        .ui_put(
-            &desktop_ui_owner(&identity),
-            &key,
-            &value,
-            if_revision.as_deref(),
-        )
+        .ui_put(&owner, &key, &value, if_revision.as_deref())
         .await
 }
 
@@ -2015,11 +2104,11 @@ async fn ui_settings_delete(
     key: String,
     if_revision: Option<String>,
 ) -> Result<UiSettingRevision, BantoError> {
-    let identity = require_role(&state, Role::Viewer, "settings").await?;
+    let owner = desktop_ui_owner(&state).await?;
     state
         .services
         .settings
-        .ui_delete(&desktop_ui_owner(&identity), &key, if_revision.as_deref())
+        .ui_delete(&owner, &key, if_revision.as_deref())
         .await
 }
 
@@ -2163,6 +2252,9 @@ impl From<UserIdentity> for UserIdentityResult {
 /// `admin`-only (spec M10): the user-management screen's account list.
 #[tauri::command]
 async fn users_list(state: State<'_, AppState>) -> Result<Vec<UserSummary>, BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     require_role(&state, Role::Admin, "users").await?;
     state.services.users.list_users().await
 }
@@ -2187,6 +2279,9 @@ async fn users_create_body(
     display_name: String,
     role: Role,
 ) -> Result<UserIdentityResult, BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let actor = require_role(state, Role::Admin, "users").await?;
     // #600 のレビュー: 合成の identity と同じアカウント名は作らせない（REST と同じ）。
     chronogazer_core::local_grant::check_username_not_reserved(&username)?;
@@ -2239,6 +2334,9 @@ async fn users_update_body(
     display_name: &str,
     role: Role,
 ) -> Result<UserSummary, BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let actor = require_role(state, Role::Admin, "users").await?;
     let updated = state
         .services
@@ -2282,6 +2380,9 @@ async fn users_reset_password_body(
     id: i64,
     new_password: &str,
 ) -> Result<(), BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let actor = require_role(state, Role::Admin, "users").await?;
     state
         .services
@@ -2320,6 +2421,9 @@ async fn users_delete(state: State<'_, AppState>, id: i64) -> Result<(), BantoEr
 
 /// Body of [`users_delete`] (see [`users_update_body`]).
 async fn users_delete_body(state: &AppState, id: i64) -> Result<(), BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let acting = require_role(state, Role::Admin, "users").await?;
     state
         .services
@@ -2974,6 +3078,11 @@ async fn free_trends_session(
             username: account.username,
             role: account.role,
         },
+        DesktopSession::Joined(account) => FreeTrendActor::from_subject(
+            &account.identity.username,
+            account.identity.role.as_str(),
+            account.identity.account_uid.as_deref(),
+        ),
         DesktopSession::AuthDisabledLocal(_) => FreeTrendActor::ReadOnly,
     };
     Ok((identity, actor))
@@ -4784,7 +4893,7 @@ async fn initial_desktop_session(
         record_local_login(audit, services.builtin_admin_id, &local_identity).await;
         return Some(DesktopSession::AuthDisabledLocal(local_identity));
     }
-    if !auth_config.autologin_enabled {
+    if services.joiner.is_some() || !auth_config.autologin_enabled {
         return None;
     }
     let username = auth_config.autologin_username.as_ref()?;
@@ -5056,8 +5165,16 @@ async fn launch_desktop_inner(
             return Err(LaunchError::Settings(err));
         }
     };
-    let autostart = lan_autostart_allowed(&auth_config, &server_config);
-    if server_config.enabled && !autostart {
+    // 参加中は保存済みの設定も検査する。平文のログインを LAN に出さない（D8）。
+    let unsafe_bind = opened.is_joiner()
+        && !server_config
+            .bind
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback());
+    let autostart = !unsafe_bind && lan_autostart_allowed(&auth_config, &server_config);
+    if server_config.enabled && unsafe_bind {
+        eprintln!("banto: 共通認証を使用中は、この PC からだけ接続できるアドレスで起動してください。LAN サーバーの自動起動を停止しました。");
+    } else if server_config.enabled && !autostart {
         eprintln!(
             "banto: 認証無効モードとLANアクセスが閲覧公開なしで同時に有効な不整合な設定を検出したため、LANサーバーの自動起動をスキップしました。設定画面でどちらかを無効にするか、閲覧公開を有効にしてください。"
         );
@@ -5117,6 +5234,10 @@ async fn launch_desktop_inner(
 
     app.manage(AppState {
         auth: Mutex::new(AuthSlot::new(initial_auth)),
+        join_probe: services
+            .joiner
+            .as_ref()
+            .map(|role| role.admin_login_probe(vec![], "tauri")),
         auth_io: AuthIo::production(&services.users, &services.settings),
         auth_config_lock: AsyncMutex::new(()),
         server: Arc::clone(engine.server_slot()),
@@ -5490,6 +5611,14 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    async fn auth_config_apply_body(
+        state: &AppState,
+        disabled: bool,
+        disabled_role: &str,
+    ) -> Result<AuthSettings, BantoError> {
+        save_auth_config(state, disabled, disabled_role, None, None).await
+    }
+
     use super::*;
     use banto_server::AuthState;
 
@@ -5765,43 +5894,67 @@ mod tests {
         db_path: PathBuf,
         data_dir: PathBuf,
     ) -> EngineServices {
-        let settings = SettingsService::new(Db::Sqlite(pool.clone()));
+        test_services(pool, db_path, data_dir, None).await
+    }
+
+    async fn test_services(
+        pool: chronogazer_core::db::DbPool,
+        db_path: PathBuf,
+        data_dir: PathBuf,
+        joiner: Option<banto_server::identity::JoinerRole>,
+    ) -> EngineServices {
         let drivers = EngineConfig::builtin_drivers();
-        // banto v8: 組み込みの `admin` の行（新しい DB に 1 行ある）。本物は
-        // `chronogazer_core::db::startup_check` が返す。
-        let builtin_admin_id: i64 =
-            sqlx::query_scalar("SELECT id FROM users WHERE kind = 'builtin'")
-                .fetch_one(&pool)
+        let users = UsersService::new(Db::Sqlite(pool.clone()));
+        let audit = AuditLogService::new(Db::Sqlite(pool.clone()));
+        let (builtin_admin_id, settings, rest_auth, manifest) = if let Some(role) = &joiner {
+            let auth = role.auth_state();
+            auth.switch_auth_mode(banto_server::AuthMode::NoLogin);
+            (
+                None,
+                SettingsService::new(Db::Sqlite(pool.clone())).without_local_accounts(),
+                auth,
+                chronogazer_core::db::sqlite_restore_manifest_joiner(&db_path),
+            )
+        } else {
+            let settings = SettingsService::new(Db::Sqlite(pool.clone()));
+
+            // banto v8: 組み込みの `admin` の行（新しい DB に 1 行ある）。本物は
+            // `chronogazer_core::db::startup_check` が返す。
+            let builtin_admin_id: i64 =
+                sqlx::query_scalar("SELECT id FROM users WHERE kind = 'builtin'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("組み込みの admin の行");
+            // banto v8 の新しい DB はログインなしで始まる（migration 0015）。ここの試験は前の
+            // 既定（ログイン必須）を前提に書いてあるので、ログイン必須に戻しておく（本物は
+            // `set_auth_config` で切り替え、管理者のアカウントが要る。ログインなしを確かめる
+            // 試験は各自で `disabled: true` にする）。
+            settings
+                .set("auth.disabled", "false")
                 .await
-                .expect("組み込みの admin の行");
-        // banto v8 の新しい DB はログインなしで始まる（migration 0015）。ここの試験は前の
-        // 既定（ログイン必須）を前提に書いてあるので、ログイン必須に戻しておく（本物は
-        // `set_auth_config` で切り替え、管理者のアカウントが要る。ログインなしを確かめる
-        // 試験は各自で `disabled: true` にする）。
-        settings
-            .set("auth.disabled", "false")
-            .await
-            .expect("auth.disabled");
+                .expect("auth.disabled");
+            let auth = chronogazer_core::rest::user_auth_state(users.clone(), audit.clone())
+                .with_builtin_admin_id(builtin_admin_id);
+            (
+                Some(builtin_admin_id),
+                settings,
+                auth,
+                chronogazer_core::db::sqlite_restore_manifest(),
+            )
+        };
         EngineServices {
-            users: UsersService::new(Db::Sqlite(pool.clone())),
+            users,
             settings,
-            audit: AuditLogService::new(Db::Sqlite(pool.clone())),
-            backup: BackupService::new(db_path, Db::Sqlite(pool.clone()))
-                .with_migrations(chronogazer_core::db::sqlite_restore_manifest()),
+            audit,
+            backup: BackupService::new(db_path, Db::Sqlite(pool.clone())).with_migrations(manifest),
             plc_connections: PlcConnectionService::with_registry(pool.clone(), drivers.clone()),
             collection_groups: CollectionGroupService::with_registry(pool.clone(), drivers.clone()),
             tags: TagService::with_registry(pool.clone(), drivers.clone()),
             display_groups: DisplayGroupService::new(pool.clone()),
             collect: CollectorService::new(pool.clone(), data_dir, drivers),
-            // banto v1.7.0 #204: 本番と同じ照合付き（同じ `users`）。REST と
-            // Tauri のセッションが同じアカウントの変更で終わることを、
-            // 両経路をまたいで確かめるテストが使う。
-            rest_auth: chronogazer_core::rest::user_auth_state(
-                UsersService::new(Db::Sqlite(pool.clone())),
-                AuditLogService::new(Db::Sqlite(pool.clone())),
-            )
-            .with_builtin_admin_id(builtin_admin_id),
+            rest_auth,
             builtin_admin_id,
+            joiner,
             events: event_channel(),
             pool,
             host: chronogazer_core::host_info::HostInfo::new(
@@ -5823,10 +5976,116 @@ mod tests {
         AppState {
             auth: Mutex::new(AuthSlot::default()),
             auth_config_lock: AsyncMutex::new(()),
+            join_probe: services
+                .joiner
+                .as_ref()
+                .map(|role| role.admin_login_probe(vec![], "tauri")),
             auth_io: AuthIo::production(&services.users, &services.settings),
             server: Arc::clone(&services.lan_slot),
             services,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joined_desktop_requires_fresh_admin_and_uses_issuer_subject() {
+        use chronogazer_core::identity::HubIdentity;
+        let dir = TempDir::new();
+        let password = "password123";
+        let (keys, aud, transport, sub) =
+            shared_issuer::open(dir.path(), password, chronogazer_core::permission_catalog()).await;
+        let identity = HubIdentity::with_transport(keys, aud, transport);
+        let path = dir.path().join("joined.db");
+        let pool = chronogazer_core::db::init_db_joiner(&path).await.unwrap();
+        let joiner = identity.joiner(AuditLogService::new(Db::Sqlite(pool.clone())));
+        let services = test_services(pool, path, dir.path().to_owned(), Some(joiner)).await;
+        let state = app_state_from(services);
+        let settings = &state.services.settings;
+        let initial = settings.auth_config().await.unwrap();
+        assert!(initial.disabled);
+        state.set_session_for_test(initial_desktop_session(&state.services, &initial).await);
+        assert_eq!(resolve_body(&state).await.unwrap().kind, Some("local"));
+        assert!(matches!(
+            save_auth_config(&state, false, "admin", Some("reader"), Some(password)).await,
+            Err(BantoError::Forbidden)
+        ));
+        assert!(settings.auth_config().await.unwrap().disabled);
+        save_auth_config(&state, false, "admin", Some("owner"), Some(password))
+            .await
+            .unwrap();
+        assert!(resolve_body(&state).await.unwrap().identity.is_none());
+        assert!(
+            login_body(&state, "owner".into(), password.into())
+                .await
+                .unwrap()
+                .success
+        );
+        let resolved = resolve_body(&state).await.unwrap();
+        assert_eq!(resolved.kind, Some("account"));
+        let user = resolved.identity.unwrap();
+        assert_eq!(user.account_id.as_deref(), Some(sub.as_str()));
+        assert!(user.permissions.unwrap().is_empty());
+        assert_eq!(
+            user.identity_link.unwrap().state,
+            banto_server::identity::IdentityLinkState::Verified
+        );
+        let owner = desktop_ui_owner(&state).await.unwrap();
+        settings
+            .ui_put(&owner, "theme", "dark", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            settings
+                .ui_get(&UiSettingsOwner::Subject(sub), "theme")
+                .await
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("dark")
+        );
+        assert!(settings
+            .ui_get(&UiSettingsOwner::Local, "theme")
+            .await
+            .unwrap()
+            .value
+            .is_none());
+        assert!(matches!(
+            users_delete_body(&state, 1).await,
+            Err(BantoError::Forbidden)
+        ));
+        assert!(matches!(
+            change_own_password(&state, password, "password456").await,
+            Err(BantoError::Forbidden)
+        ));
+        assert!(matches!(
+            autologin_enable_body(&state, "owner", password).await,
+            Err(BantoError::Forbidden)
+        ));
+        // 既に管理者でログイン済みでも、再保存のたびに新しいログインが必要。
+        assert!(matches!(
+            save_auth_config(
+                &state,
+                false,
+                "viewer",
+                Some("owner"),
+                Some("wrong-password")
+            )
+            .await,
+            Err(BantoError::Unauthorized)
+        ));
+        assert!(matches!(
+            auth_config_apply_body(&state, false, "viewer").await,
+            Err(BantoError::Unauthorized)
+        ));
+        let saved = auth_config_apply_body(&state, true, "viewer")
+            .await
+            .unwrap();
+        assert!(saved.disabled && !saved.autologin_enabled && saved.autologin_username.is_none());
+        assert_eq!(resolve_body(&state).await.unwrap().kind, Some("local"));
+        assert_eq!(
+            state.services.rest_auth.auth_mode(),
+            banto_server::AuthMode::NoLogin
+        );
+        state.services.pool.close().await;
     }
 
     /// Like [`app_state`], but backed by a REAL on-disk db in a fresh temp
@@ -8089,7 +8348,7 @@ mod tests {
 
     // --- banto v2.0.0 移行: 認証コマンドの監査（admin-template から移植） ---
 
-    /// [`auth_config_apply_body`]'s normal (non-escape-hatch) path records a
+    /// [`save_auth_config`]'s normal (non-escape-hatch) path records a
     /// `settings_change`/`settings` entry attributed to the admin, with an
     /// `{authDisabled}` detail (banto M-review 2026-08 M-5).
     #[tokio::test]

@@ -108,6 +108,8 @@ mod start;
 // と同じファイルを共有する（上流 banto の `banto-serve` の写し。変えるときは両方の bin で効く）。
 #[path = "chronogazer_server/create_admin.rs"]
 mod create_admin;
+#[path = "chronogazer_server/identity.rs"]
+mod identity;
 #[path = "../../../../banto-hub/host/src/bin/banto_hub/password_input.rs"]
 mod password_input;
 
@@ -141,6 +143,7 @@ fn main() {
     let code = match mode {
         Mode::Console(options) => run(options),
         Mode::CreateAdmin(parsed) => create_admin::run(parsed),
+        Mode::Identity(parsed) => identity::run(parsed),
         #[cfg(windows)]
         Mode::RunService => service::run_service_dispatcher(),
         #[cfg(windows)]
@@ -165,6 +168,7 @@ enum Mode {
     /// 最初の管理者を作る（`create-admin --username <名前> [--display-name <表示名>]`。
     /// banto v8。どの OS でも使える）。
     CreateAdmin(create_admin::CreateAdminArgs),
+    Identity(identity::Args),
     /// SCM がサービスの開始で呼ぶ（`run-service`）。
     #[cfg(windows)]
     RunService,
@@ -188,6 +192,10 @@ const SERVICE_COMMANDS: [&str; 3] = [
 
 /// 引数の解釈。`Ok(None)` は使い方の表示だけ。
 fn parse_args(args: &[String]) -> Result<Option<Mode>, String> {
+    if let Some(command @ ("join-identity" | "leave-identity")) = args.first().map(String::as_str) {
+        return identity::parse(command == "join-identity", &args[1..])
+            .map(|parsed| Some(Mode::Identity(parsed)));
+    }
     if args.first().map(String::as_str) == Some(create_admin::CREATE_ADMIN_ARG) {
         return create_admin::parse_create_admin_args(&args[1..])
             .map(|parsed| Some(Mode::CreateAdmin(parsed)));
@@ -279,6 +287,12 @@ fn print_usage() {
         "  データ: 環境変数 {}（絶対パス）、既定 %ProgramData%\\ChronoGazer",
         chronogazer_core::paths::ROOT_ENV
     );
+    eprintln!("共通認証（Windows。サービス・アプリを止めてから）:");
+    eprintln!("  chronogazer-server.exe join-identity [--desktop] --aud <cg:アプリID> --username <Hub 管理者>");
+    eprintln!("    標準入力の 1 行目はアプリ資格、2 行目は Hub 管理者のパスワードです。");
+    eprintln!("    初回は新しい CHRONOGAZER_ROOT を使います。デスクトップ用は --desktop、サービス用は管理者として実行します。");
+    eprintln!("  chronogazer-server.exe leave-identity [--desktop]");
+    eprintln!("    両方の起動方式で参加を無効にし、指定した保存先の資格を削除します。");
     eprintln!("最初の管理者（サービス・アプリを止めてから）:");
     eprintln!("  chronogazer-server.exe create-admin --username <名前> [--display-name <表示名>]");
     eprintln!(

@@ -382,12 +382,21 @@ fn synthetic_identity(role: Role) -> Identity {
     }
 }
 
+// 参加時はこの DB に利用者がいない（発行元の主体は sub で区別する）。
+async fn reserved_locally(users: Option<&UsersService>) -> Result<bool, BantoError> {
+    match users {
+        Some(users) => has_reserved_accounts(users).await,
+        None => Ok(false),
+    }
+}
+
 /// `localDesktop` の grant の仕様（モジュール doc「発行の条件」）。
 pub fn local_desktop_grant_spec(
     access: LocalAccess,
-    users: UsersService,
+    users: impl Into<Option<UsersService>>,
     settings: SettingsService,
 ) -> GrantSpec {
+    let users = users.into();
     let role = access.start.issued_role();
     let enabled: GrantCondition = match (access.may_issue(), access.start) {
         // banto v8: ログインなしで起動したら、ログインなしのまま（同じロール）の間は開く。
@@ -403,7 +412,7 @@ pub fn local_desktop_grant_spec(
                 } else {
                     read_setting(&settings).await? == LocalGrantSetting::Role(started)
                 };
-                Ok(open && !has_reserved_accounts(&users).await?)
+                Ok(open && !reserved_locally(users.as_ref()).await?)
             })
         }),
         (true, LocalGrantStart::Initialized(started)) => Arc::new(move || {
@@ -411,7 +420,7 @@ pub fn local_desktop_grant_spec(
             Box::pin(async move {
                 Ok(!settings.auth_config().await?.disabled
                     && read_setting(&settings).await? == started
-                    && !has_reserved_accounts(&users).await?)
+                    && !reserved_locally(users.as_ref()).await?)
             })
         }),
         _ => Arc::new(|| Box::pin(async { Ok(false) })),
@@ -432,7 +441,7 @@ pub fn local_desktop_grant_spec(
 #[derive(Clone)]
 pub struct LocalAccessState {
     pub access: LocalAccess,
-    pub users: UsersService,
+    pub users: Option<UsersService>,
     pub auth: AuthState,
     pub audit: AuditLogService,
     /// 認証モードと設定 `auth.local_grant` を読む先（発行の条件。モジュール doc の 4.）。
@@ -468,7 +477,7 @@ pub async fn local_access_middleware(
     }
 
     // アカウントを作る経路では予約名を断る（[`RESERVED_USERNAMES`]）。
-    if is_post && path == USERS_PATH {
+    if state.users.is_some() && is_post && path == USERS_PATH {
         let (parts, body) = req.into_parts();
         let bytes = match axum::body::to_bytes(body, ACCOUNT_BODY_LIMIT).await {
             Ok(bytes) => bytes,
@@ -540,7 +549,7 @@ pub async fn local_access_middleware(
     // ログインなしで起動した後にログイン必須へ切り替えた場合も同じなので、起動時の形は
     // 問わない。
     if local && issued_role.is_some() {
-        if let Ok(true) = has_reserved_accounts(&state.users).await {
+        if let Ok(true) = reserved_locally(state.users.as_ref()).await {
             return (
                 StatusCode::CONFLICT,
                 Json(ErrorBody::Other {

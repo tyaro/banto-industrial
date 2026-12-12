@@ -27,7 +27,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 banto-core = { workspace = true }
-banto-server = { workspace = true }
+banto-server = { workspace = true, features = ["identity"] }
 chronogazer-core = { path = "../core" }
 # #392 A2: トレイ常駐（`tray::install`）のために `tray-icon` feature を有効に
 # する（banto-hub-shell と同じ。tray-icon crate は既に Cargo.lock にある）。
@@ -72,6 +72,10 @@ banto-service-elev = { path = "../../../crates/banto-service-elev" }
 # `change_own_password` audit-recording test) - the runtime/macros features
 # are test-only so the production dependency above stays "sync"-only.
 [dev-dependencies]
+# 共通認証の実際の発行元にメモリ上でつなぐ（REST と共有する試験用の配線）。
+banto-admin-services = { workspace = true, features = ["identity"] }
+banto-identity.workspace = true
+banto-storage = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 # Spec M17 backup tests: `BackupService::create`'s `VACUUM INTO` needs a
 # real on-disk pool (see `banto_admin_services::backup`'s test module doc

@@ -2059,19 +2059,20 @@ pub fn api_router(
     grants
         .register(local_desktop_grant_spec(
             host.local,
-            users.clone(),
+            host.joiner.is_none().then(|| users.clone()),
             settings.clone(),
         ))
         .expect("the localDesktop grant registers next to publicViewer");
     let local_access = LocalAccessState {
         access: host.local,
-        users: users.clone(),
+        users: host.joiner.is_none().then(|| users.clone()),
         auth: auth.clone(),
         audit: audit.clone(),
         settings: settings.clone(),
         settings_lock: host.settings_lock.clone(),
     };
     let settings_admin = settings_admin_router(SettingsAdminState {
+        joined: host.joiner.is_some(),
         settings: settings.clone(),
         users: users.clone(),
         audit: audit.clone(),
@@ -2127,18 +2128,17 @@ pub fn api_router(
     // **通さない**集まり。ユーザー管理・サーバー設定・バックアップ・
     // 監査ログ・API キー・認証・UI 設定・SSE。集まり全体の `reject_api_key` が
     // キーの主体を 403（`denied` を記録）で止める。
+    let grants = Arc::new(grants);
+    let accounts = match &host.joiner {
+        Some(role) => banto_server::identity::joiner_auth_status_router(role, grants.clone(), None)
+            .merge(banto_server::grant::grant_router(auth.clone(), grants)),
+        None => extra_auth_router(users.clone(), auth.clone(), audit.clone(), grants, None)
+            .merge(users_router(users, audit.clone(), auth.clone())),
+    };
     let session_only = Router::new()
         .merge(audited_auth_routes)
-        .merge(extra_auth_router(
-            users.clone(),
-            auth.clone(),
-            audit.clone(),
-            Arc::new(grants),
-            // `GET /api/auth/status` に足す app 固有の項目は無い。
-            None,
-        ))
+        .merge(accounts)
         .merge(sse_route(auth.clone(), events))
-        .merge(users_router(users, audit.clone(), auth.clone()))
         .merge(audit_log_router(
             audit.clone(),
             settings.clone(),
@@ -2172,6 +2172,7 @@ pub fn api_router(
 
     session_only
         .merge(key_routes)
+        .layer(axum::Extension(actor::Joined(host.joiner.is_some())))
         // #392 B2-1: Host の確認（status・grant）と、予約名のアカウントがあるときの発行の
         // 断り（`crate::local_grant::local_access_middleware`）。CSRF の確認の内側。
         .layer(middleware::from_fn_with_state(
@@ -2196,6 +2197,7 @@ pub fn api_router(
 /// [`api_router`] に渡す、listener ごとの host の扱い（#392 B2-1）。
 #[derive(Clone)]
 pub struct HostAccess {
+    pub joiner: Option<banto_server::identity::JoinerRole>,
     /// この PC からの接続（`localDesktop`）の開け閉め。
     pub local: LocalAccess,
     /// LAN の listener の入れ物（`/api/settings/server`）。
@@ -2211,6 +2213,7 @@ impl HostAccess {
     /// `PUT /api/settings/server` は断る）。
     pub fn closed() -> Self {
         Self {
+            joiner: None,
             local: LocalAccess::closed(),
             lan: LanControl::detached(),
             settings_lock: Arc::new(tokio::sync::Mutex::new(())),
