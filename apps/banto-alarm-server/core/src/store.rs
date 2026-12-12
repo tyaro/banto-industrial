@@ -5,7 +5,7 @@
 //! `migrations-joiner-sqlite/` の 1 組だけを当てる（共通認証 I3）。
 //!
 //! `0001`〜`0006` は banto `apps/admin-template/core/migrations-joiner-sqlite/` と同じ。
-//! 利用者の表は持たない。`0101`〜`0107` は以前の警報サーバーの業務の表の写し。
+//! 利用者の表は持たない。`0101`〜`0107` は以前の警報サーバーの業務の表の写し。0108 は SCADA の ACK の記録。
 //! `migrations-sqlite/` は旧版の DB を再現する試験にだけ残す。旧版の DB は変換せず、
 //! 別のデータフォルダで新規に始める。
 //!
@@ -208,6 +208,11 @@ pub async fn write_apply(
         actor: Some(applied.actor.to_owned()),
         actor_account_id: applied.actor_account_id,
         actor_account_uid: Some(applied.actor_account_uid.to_owned()),
+        actor_source: None,
+        actor_scada_id: None,
+        actor_terminal: None,
+        actor_api_key_id: None,
+        actor_api_key_label: None,
         project_id: Some(current.project_id.to_owned()),
         project_revision: Some(revision_i64(current.revision)?),
         detail: applied_detail,
@@ -332,8 +337,9 @@ async fn write_states_and_events(
         let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
-             actor_account_uid, project_id, project_revision, detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             actor_account_uid, actor_source, actor_scada_id, actor_terminal, actor_api_key_id, \
+             actor_api_key_label, project_id, project_revision, detail) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -349,6 +355,11 @@ async fn write_states_and_events(
         .bind(&row.actor)
         .bind(row.actor_account_id)
         .bind(&row.actor_account_uid)
+        .bind(&row.actor_source)
+        .bind(&row.actor_scada_id)
+        .bind(&row.actor_terminal)
+        .bind(row.actor_api_key_id)
+        .bind(&row.actor_api_key_label)
         .bind(&row.project_id)
         .bind(row.project_revision)
         .bind(row.detail.to_string())
@@ -382,6 +393,12 @@ pub struct StoredEvent {
     /// 人の使い回さないアカウントの識別子（発行元の `sub`）。長期の集約で操作者を同定する
     /// 鍵。`None` は人の無い出来事か、不明（0104 より前の行）。
     pub actor_account_uid: Option<String>,
+    /// ACK の経路。session は発行元で確認した利用者、scada はキーだけを確認した申告。
+    pub actor_source: Option<String>,
+    pub actor_scada_id: Option<String>,
+    pub actor_terminal: Option<String>,
+    pub actor_api_key_id: Option<i64>,
+    pub actor_api_key_label: Option<String>,
     /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
     /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
     /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
@@ -414,19 +431,10 @@ impl StoredEvent {
             .and_then(|kind| kind.as_str())
             .unwrap_or_default()
             .to_owned();
-        let (judgement, quality, actor) = match &event.kind {
+        let (judgement, quality) = match &event.kind {
             EventKind::Occurred { judgement, .. }
             | EventKind::Reoccurred { judgement, .. }
-            | EventKind::Returned { judgement } => (Some(judgement), Some("good"), None),
-            EventKind::Acked {
-                user,
-                account_id,
-                account_uid,
-            } => (
-                None,
-                None,
-                Some((user.clone(), *account_id, account_uid.clone())),
-            ),
+            | EventKind::Returned { judgement } => (Some(judgement), Some("good")),
             // 始まりだけに品質を残す（終わりは次に good の値が届いたときとは限らない）。
             EventKind::UnavailableStarted { reason } => {
                 let quality = match reason {
@@ -434,15 +442,15 @@ impl StoredEvent {
                     Unavailable::Bad => Some("bad"),
                     _ => None,
                 };
-                (None, quality, None)
+                (None, quality)
             }
-            _ => (None, None, None),
+            _ => (None, None),
         };
         let value = judgement
             .and_then(|judgement| judgement.value.as_ref())
             .map(serde_json::to_value)
             .transpose()?;
-        Ok(Self {
+        let mut row = Self {
             seq: 0,
             event_id,
             wall_time_ms: event.at_wall_ms,
@@ -453,13 +461,39 @@ impl StoredEvent {
             recurrence: event.recurrence.map(i64::from),
             value,
             quality,
-            actor_account_id: actor.as_ref().and_then(|(_, id, _)| *id),
-            actor_account_uid: actor.as_ref().and_then(|(_, _, uid)| uid.clone()),
-            actor: actor.map(|(name, _, _)| name),
+            actor: None,
+            actor_account_id: None,
+            actor_account_uid: None,
+            actor_source: None,
+            actor_scada_id: None,
+            actor_terminal: None,
+            actor_api_key_id: None,
+            actor_api_key_label: None,
             project_id: None,
             project_revision: None,
             detail,
-        })
+        };
+        if let EventKind::Acked {
+            user,
+            account_id,
+            account_uid,
+            actor_source,
+            actor_scada_id,
+            actor_terminal,
+            actor_api_key_id,
+            actor_api_key_label,
+        } = &event.kind
+        {
+            row.actor = Some(user.clone());
+            row.actor_account_id = *account_id;
+            row.actor_account_uid = account_uid.clone();
+            row.actor_source = actor_source.clone();
+            row.actor_scada_id = actor_scada_id.clone();
+            row.actor_terminal = actor_terminal.clone();
+            row.actor_api_key_id = *actor_api_key_id;
+            row.actor_api_key_label = actor_api_key_label.clone();
+        }
+        Ok(row)
     }
 }
 
@@ -593,6 +627,12 @@ pub struct HistoryEvent {
     /// 操作者を同定する鍵（応答の今の `history_id` は、復元の前に記録した ACK の操作者の
     /// 発行元ではない）。0104 より前の行・人の操作でないイベントは `None`。
     pub actor_account_uid: Option<String>,
+    /// ACK の経路。session は発行元で確認した利用者、scada はキーだけを確認した申告。
+    pub actor_source: Option<String>,
+    pub actor_scada_id: Option<String>,
+    pub actor_terminal: Option<String>,
+    pub actor_api_key_id: Option<i64>,
+    pub actor_api_key_label: Option<String>,
     /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
     /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
     /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
@@ -608,6 +648,7 @@ macro_rules! event_columns {
     () => {
         "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
          occurrence, recurrence, value, quality, actor, actor_account_id, actor_account_uid, \
+         actor_source, actor_scada_id, actor_terminal, actor_api_key_id, actor_api_key_label, \
          project_id, project_revision, detail"
     };
 }
@@ -632,6 +673,11 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
         actor: row.try_get("actor")?,
         actor_account_id: row.try_get("actor_account_id")?,
         actor_account_uid: row.try_get("actor_account_uid")?,
+        actor_source: row.try_get("actor_source")?,
+        actor_scada_id: row.try_get("actor_scada_id")?,
+        actor_terminal: row.try_get("actor_terminal")?,
+        actor_api_key_id: row.try_get("actor_api_key_id")?,
+        actor_api_key_label: row.try_get("actor_api_key_label")?,
         project_id: row.try_get("project_id")?,
         project_revision: row.try_get("project_revision")?,
         detail: serde_json::from_str(&detail)?,
@@ -908,6 +954,11 @@ mod tests {
                 user: "op".into(),
                 account_id: None,
                 account_uid: None,
+                actor_source: None,
+                actor_scada_id: None,
+                actor_terminal: None,
+                actor_api_key_id: None,
+                actor_api_key_label: None,
             },
             EventKind::AutoAcked,
             EventKind::UnavailableStarted {
@@ -964,6 +1015,53 @@ mod tests {
         let mut allowed: Vec<String> = EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect();
         allowed.sort();
         assert_eq!(written, allowed);
+    }
+
+    #[tokio::test]
+    async fn migration_0108_marks_only_previous_manual_acks_as_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = banto_storage::connect_sqlite(dir.path().join(DB_FILE_NAME))
+            .await
+            .unwrap();
+        let mut previous = sqlx::migrate!("./migrations-joiner-sqlite");
+        previous.migrations = previous
+            .iter()
+            .filter(|m| m.version < 108)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        previous.run(&pool).await.unwrap();
+        let history = history_id(&pool).await.unwrap();
+        for (kind, actor, uid) in [
+            ("autoAcked", None, None),
+            ("acked", Some("op1"), None),
+            ("acked", Some("op1"), Some("old-sub")),
+        ] {
+            sqlx::query("INSERT INTO events (event_id,wall_time_ms,source,kind,actor,actor_account_uid,detail) VALUES (?,1,'alarmServer',?,?,?,'{}')")
+                .bind(format!("{kind}-{uid:?}")).bind(kind).bind(actor).bind(uid).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let pool = open(dir.path()).await.unwrap();
+        let page = read_history(&pool, &HistoryFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.history_id, history);
+        assert_eq!(page.events.len(), 3);
+        assert_eq!(page.events[0].actor_account_uid.as_deref(), Some("old-sub"));
+        assert!(page.events[1].actor_account_uid.is_none());
+        for event in &page.events {
+            assert_eq!(
+                event.actor_source.as_deref(),
+                (event.kind == "acked").then_some("session")
+            );
+            assert!(
+                event.actor_scada_id.is_none()
+                    && event.actor_api_key_id.is_none()
+                    && event.actor_api_key_label.is_none()
+                    && event.actor_terminal.is_none()
+            );
+        }
+        pool.close().await;
     }
 
     #[test]

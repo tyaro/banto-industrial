@@ -4,9 +4,7 @@
 //! `banto-api-keys`（Hub・ChronoGazer と同じ物）が持つ。ここが決めるのは次の 2 つだけ:
 //!
 //! - 接頭辞 `al`（キーは `al_{prefix}_{secret}`）。
-//! - スコープ: [`SCOPE_READ`]（`alarm.read`。一覧・履歴・status の詳細を読む）だけ。
-//!   **ACK のスコープは作らない**（A8: ACK は押した人のログインのセッションだけで受け、
-//!   キーでは受けない）。定義の適用（P5a）もキーでは受けない（`alarm.define` はセッションだけ）。
+//! - スコープは読み取りと SCADA の ACK を独立に指定する。定義の適用はセッション専用。
 //!
 //! キーの発行・一覧・失効・削除は管理者のセッションだけ（`/api/api-keys*`、ChronoGazer と
 //! 同じ形。[`api_keys_router`]）。
@@ -33,6 +31,8 @@ pub const KEY_PREFIX: &str = "al";
 
 /// 一覧・履歴・status の詳細を読む（利用者の権限 [`crate::auth::PERM_READ`] と同じ名前）。
 pub const SCOPE_READ: &str = "alarm.read";
+/// SCADA が申告する操作者と端末で ACK する。読み取りを含まない。
+pub const SCOPE_ACK: &str = "alarm.ack";
 
 /// 警報サーバーの API キーのサービス。
 pub type ApiKeysService = banto_api_keys::ApiKeysService<AlarmScopes>;
@@ -46,9 +46,9 @@ impl ApiKeyScopes for AlarmScopes {
 
     fn validate_scope(scope: &str) -> Result<(), String> {
         match scope {
-            SCOPE_READ => Ok(()),
+            SCOPE_READ | SCOPE_ACK => Ok(()),
             other => Err(format!(
-                "不明なスコープです: \"{other}\"（使えるのは \"{SCOPE_READ}\" だけです。ACK はキーでは受けません）"
+                "不明なスコープです: \"{other}\"（使えるのは \"{SCOPE_READ}\" と \"{SCOPE_ACK}\" です）"
             )),
         }
     }
@@ -58,13 +58,19 @@ impl ApiKeyScopes for AlarmScopes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyScopes {
     read: bool,
+    ack: bool,
 }
 
 impl KeyScopes {
     pub fn from_strings(scopes: &[String]) -> Self {
         Self {
             read: scopes.iter().any(|scope| scope == SCOPE_READ),
+            ack: scopes.iter().any(|scope| scope == SCOPE_ACK),
         }
+    }
+
+    pub fn can_ack(self) -> bool {
+        self.ack
     }
 
     pub fn can_read(self) -> bool {
@@ -240,9 +246,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_read_scope_is_accepted() {
+    fn read_and_ack_are_independent() {
         assert!(AlarmScopes::validate_scope("alarm.read").is_ok());
-        assert!(AlarmScopes::validate_scope("alarm.ack").is_err());
+        assert!(AlarmScopes::validate_scope("alarm.ack").is_ok());
+        assert!(AlarmScopes::validate_scope("alarm.define").is_err());
+        assert!(KeyScopes::from_strings(&["alarm.ack".into()]).can_ack());
+        assert!(!KeyScopes::from_strings(&["alarm.read".into()]).can_ack());
         assert!(AlarmScopes::validate_scope("read").is_err());
         assert!(KeyScopes::from_strings(&["alarm.read".into()]).can_read());
         assert!(!KeyScopes::from_strings(&["alarm.ack".into()]).can_read());

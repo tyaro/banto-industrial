@@ -29,8 +29,8 @@ use banto_alarm_server_core::hub::{
     HubFeed, HubFeedState, HubIdProbe, HubLink, HubLinkError, HubLinkFactory, TagReading,
 };
 use banto_alarm_server_core::runtime::{
-    self, AlarmInput, AlarmRuntime, Applier, ApplyCommand, ApplyMode, Clock, HubConnection,
-    HubValue, Precondition,
+    self, AckActor, AlarmInput, AlarmRuntime, Applier, ApplyCommand, ApplyMode, Clock,
+    HubConnection, HubValue, Precondition,
 };
 use banto_alarm_server_core::{store, Config};
 use issuer::{start, start_with_hub_links, RunningServer};
@@ -692,9 +692,13 @@ async fn only_a_round_that_is_active_or_unacked_writes_ended_when_definitions_ch
                 condition: id.into(),
                 occurrence: c["occurrence"].as_str().unwrap().into(),
                 recurrence: u32::try_from(c["recurrence"].as_u64().unwrap()).unwrap(),
-                user: "op".into(),
-                account_id: None,
-                account_uid: None,
+                actor: AckActor::Session {
+                    user: "op".into(),
+                    account_id: None,
+                    account_uid: "0123456789abcdef0123456789abcdef".into(),
+                    terminal: None,
+                }
+                .into(),
             })
             .await
             .unwrap();
@@ -775,9 +779,13 @@ async fn ended_with_other_alarms_delay_settled(
             condition: "alarm-1".into(),
             occurrence: c["occurrence"].as_str().unwrap().into(),
             recurrence: u32::try_from(c["recurrence"].as_u64().unwrap()).unwrap(),
-            user: "op".into(),
-            account_id: None,
-            account_uid: None,
+            actor: AckActor::Session {
+                user: "op".into(),
+                account_id: None,
+                account_uid: "0123456789abcdef0123456789abcdef".into(),
+                terminal: None,
+            }
+            .into(),
         })
         .await
         .unwrap();

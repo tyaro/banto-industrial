@@ -78,6 +78,11 @@ fn input(value: &Value) -> Input {
             user: text("user"),
             account_id: value["accountId"].as_i64(),
             account_uid: value["accountUid"].as_str().map(str::to_owned),
+            actor_source: value["actorSource"].as_str().map(str::to_owned),
+            actor_scada_id: value["actorScadaId"].as_str().map(str::to_owned),
+            actor_terminal: value["actorTerminal"].as_str().map(str::to_owned),
+            actor_api_key_id: value["actorApiKeyId"].as_i64(),
+            actor_api_key_label: value["actorApiKeyLabel"].as_str().map(str::to_owned),
         },
         "engine" => Input::EngineAvailability {
             unavailable: serde_json::from_value(value["unavailable"].clone()).unwrap(),

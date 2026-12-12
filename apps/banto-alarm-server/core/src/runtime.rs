@@ -265,6 +265,24 @@ impl HubConnection {
     }
 }
 
+/// ACK の確かめた主体と申告。キーの申告にはセッションの識別子を持たせない。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AckActor {
+    Session {
+        user: String,
+        account_id: Option<i64>,
+        account_uid: String,
+        terminal: Option<String>,
+    },
+    Scada {
+        user: String,
+        scada_id: Option<String>,
+        terminal: String,
+        key_id: i64,
+        key_label: String,
+    },
+}
+
 /// 入力の口が受けるもの。
 ///
 /// 値と通信の状態には、送った購読の世代（`subscription`、[`WatchedSpecs::subscription`]）を
@@ -279,16 +297,12 @@ pub enum AlarmInput {
         subscription: u64,
         connection: HubConnection,
     },
-    /// 見ている回の ACK。`user` は押した人の利用者名、`account_id` は共通認証では None、
-    /// `account_uid` は発行元の `sub`（どれも [`crate::ack`] がログインの
-    /// セッションから入れる。イベントの `actor`・`actor_account_id`・`actor_account_uid`）。
+    /// 一括 ACK の主体を共有し、通常の購読入力では割り当てを増やさない。
     Ack {
         condition: String,
         occurrence: String,
         recurrence: u32,
-        user: String,
-        account_id: Option<i64>,
-        account_uid: Option<String>,
+        actor: Arc<AckActor>,
     },
 }
 
@@ -327,16 +341,45 @@ impl AlarmInput {
                 condition,
                 occurrence,
                 recurrence,
-                user,
-                account_id,
-                account_uid,
-            } => Input::Ack {
-                condition: condition.clone(),
-                occurrence: occurrence.clone(),
-                recurrence: *recurrence,
-                user: user.clone(),
-                account_id: *account_id,
-                account_uid: account_uid.clone(),
+                actor,
+            } => match actor.as_ref() {
+                AckActor::Session {
+                    user,
+                    account_id,
+                    account_uid,
+                    terminal,
+                } => Input::Ack {
+                    condition: condition.clone(),
+                    occurrence: occurrence.clone(),
+                    recurrence: *recurrence,
+                    user: user.clone(),
+                    account_id: *account_id,
+                    account_uid: Some(account_uid.clone()),
+                    actor_source: Some("session".into()),
+                    actor_scada_id: None,
+                    actor_terminal: terminal.clone(),
+                    actor_api_key_id: None,
+                    actor_api_key_label: None,
+                },
+                AckActor::Scada {
+                    user,
+                    scada_id,
+                    terminal,
+                    key_id,
+                    key_label,
+                } => Input::Ack {
+                    condition: condition.clone(),
+                    occurrence: occurrence.clone(),
+                    recurrence: *recurrence,
+                    user: user.clone(),
+                    account_id: None,
+                    account_uid: None,
+                    actor_source: Some("scada".into()),
+                    actor_scada_id: scada_id.clone(),
+                    actor_terminal: Some(terminal.clone()),
+                    actor_api_key_id: Some(*key_id),
+                    actor_api_key_label: Some(key_label.clone()),
+                },
             },
         }
     }

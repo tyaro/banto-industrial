@@ -61,7 +61,7 @@ pub enum Input {
     /// 見ている回の ACK。`user` は表示用の名前、`account_id` は押した人のアカウントの id
     /// （host の利用者の id。分からなければ `None`）、`account_uid` は使い回さないアカウントの
     /// 識別子（host の DB を戻して id の採番が戻っても別人と重ならない物。分からなければ
-    /// `None`）。
+    /// `None`）。SCADA 経由では account_id・account_uid を空にし、申告を actor_* に分ける。
     Ack {
         condition: String,
         occurrence: String,
@@ -69,6 +69,11 @@ pub enum Input {
         user: String,
         account_id: Option<i64>,
         account_uid: Option<String>,
+        actor_source: Option<String>,
+        actor_scada_id: Option<String>,
+        actor_terminal: Option<String>,
+        actor_api_key_id: Option<i64>,
+        actor_api_key_label: Option<String>,
     },
     /// Engine 単位の評価不能の始まり（`Some`）・終わり（`None`）。
     EngineAvailability {
@@ -134,6 +139,16 @@ pub enum EventKind {
         /// 戻して `account_id` の採番が戻っても、別人と取り違えない。`None` は不明。
         #[serde(skip_serializing_if = "Option::is_none")]
         account_uid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor_source: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor_scada_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor_terminal: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor_api_key_id: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor_api_key_label: Option<String>,
     },
     AutoAcked,
     UnavailableStarted {
@@ -412,6 +427,11 @@ impl Engine {
                 user,
                 account_id,
                 account_uid,
+                actor_source,
+                actor_scada_id,
+                actor_terminal,
+                actor_api_key_id,
+                actor_api_key_label,
             } => {
                 let outcome = match settled(&next, condition) {
                     None => AckOutcome::NotFound,
@@ -425,6 +445,11 @@ impl Engine {
                                 user: user.clone(),
                                 account_id: *account_id,
                                 account_uid: account_uid.clone(),
+                                actor_source: actor_source.clone(),
+                                actor_scada_id: actor_scada_id.clone(),
+                                actor_terminal: actor_terminal.clone(),
+                                actor_api_key_id: *actor_api_key_id,
+                                actor_api_key_label: actor_api_key_label.clone(),
                             },
                         );
                         next.insert(condition.clone(), Some(state));

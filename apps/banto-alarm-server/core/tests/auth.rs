@@ -1,7 +1,7 @@
 //! P4a の受入（設計 §10）: 認証なしの status は最小限だけで詳細は 401、`alarm.read` の
 //! 無い利用者は 403、権限を付けたらログインで読める、発行元に届かなくても API キーで読める。
 //! 認証と権限の層（`auth::protect`）が P4b・P4c の口に使えることを、試験だけの
-//! ダミーの口で確かめる（ACK の押した人はセッションからだけ取る、キーでは ACK できない）。
+//! ダミーの口で確かめる（ACK の押した人はセッションからだけ取る、読み取り専用キーでは ACK できない）。
 //!
 //! どれも一時のフォルダとポート 0。HTTP は試験のためだけに依存を増やさず手で書く。
 
@@ -223,13 +223,13 @@ async fn status_detail_needs_alarm_read_and_a_session_or_key() {
     .await;
     assert_eq!(code, 403);
 
-    // API キー: `alarm.read` だけ発行できる（ACK のスコープは無い）。キーは CSRF の印が要らない。
+    // API キーには定義の適用のスコープは無い。キーは CSRF の印が要らない。
     let (code, _) = session_call(
         addr,
         "POST",
         "/api/api-keys",
         &admin,
-        Some(&json!({ "name": "bad", "scopes": ["alarm.ack"] })),
+        Some(&json!({ "name": "bad", "scopes": ["alarm.define"] })),
     )
     .await;
     assert_eq!(code, 422);
@@ -306,10 +306,17 @@ async fn dummy_ack(
     operator: AckOperator,
     axum::Json(body): axum::Json<Value>,
 ) -> axum::Json<Value> {
+    let AckOperator::Session {
+        username,
+        account_uid,
+    } = operator
+    else {
+        panic!("unexpected SCADA key")
+    };
     axum::Json(json!({
-        "pusher": operator.username,
-        "accountId": operator.account_id,
-        "sub": operator.account_uid,
+        "pusher": username,
+        "accountId": null,
+        "sub": account_uid,
         "claimed": body["username"],
     }))
 }
@@ -378,7 +385,7 @@ async fn the_guard_layer_serves_later_routes_and_ack_takes_the_pusher_from_the_s
     let none = login(addr, issuer::OWNER, issuer::PASSWORD).await;
     let (code, _) = session_call(addr, "POST", "/dummy/ack", &none, Some(&claim)).await;
     assert_eq!(code, 403);
-    // API キーは読めるが ACK はできない。
+    // 読み取り専用キーで ACK はできない。
     let key_bearer = format!("Bearer {key}");
     let (code, _) = request(
         addr,

@@ -2,9 +2,10 @@
 //!
 //! - 見ている回だけ受ける（別の回・別の再発報は `other_occurrence`）。確認済み・無い id も
 //!   項目ごとの結果で返し、1 つの要求の中で項目ごとに結果が違ってよい。
-//! - `alarm.ack` を持つログインのセッションだけ（権限なし・API キー・CSRF の印の無い
+//! - `alarm.ack` を持つセッションと SCADA のキー（権限なし・CSRF の印の無い
 //!   セッションは 403、認証なしは 401）。本文の形の誤りは 400 で何も当てない。
-//! - 押した人はセッションのアカウントで、ACK のイベントの `actor`（名前）と
+//! - SCADA は利用者・端末の申告と、照合したキーを記録する。
+//! - セッションでは押した人はアカウントで、ACK のイベントの `actor`（名前）と
 //!   `actor_account_uid`（発行元の `sub`）に残る。消して同じ名前で作り直したアカウントは別の id。
 //! - 別の Hub を検出している間は `hub_mismatch` で断り、同じ Hub の切断の間は受ける。
 //! - 受理した ACK は配信の `change` に乗る。保存できなければ `store_error` で状態は変わらない。
@@ -326,6 +327,15 @@ async fn only_the_viewed_occurrence_is_acknowledged_and_each_item_gets_its_own_r
     let events = change["events"].as_array().unwrap();
     assert_eq!(events.len(), 1, "{change}");
     assert_eq!(events[0]["kind"], "acked");
+    assert_eq!(events[0]["actor_source"], "session");
+    for field in [
+        "actor_terminal",
+        "actor_scada_id",
+        "actor_api_key_id",
+        "actor_api_key_label",
+    ] {
+        assert_eq!(events[0].get(field), Some(&Value::Null));
+    }
     assert_eq!(
         events[0]["actor"], "op1",
         "押した人はセッションのアカウント"
@@ -365,7 +375,7 @@ async fn ack_needs_a_logged_in_session_with_alarm_ack_and_a_well_formed_body() {
         let (code, _) = session_call(addr, "POST", ACK_PATH, token, Some(&body)).await;
         assert_eq!(code, 403);
     }
-    // API キーは `alarm.read` でも ACK できない。
+    // API キーに `alarm.read` だけを付けても ACK できない。
     let key_bearer = format!("Bearer {key}");
     let (code, _) = request(
         addr,
@@ -399,6 +409,12 @@ async fn ack_needs_a_logged_in_session_with_alarm_ack_and_a_well_formed_body() {
         json!({ "items": too_many }),
         json!({ "items": [with_user] }),
         json!({ "items": [item.clone()], "user": "someone-else" }),
+        json!({ "items": [item], "actor": "op1" }),
+        json!({ "items": [item], "actor": null }),
+        json!({ "items": [item], "actorId": "1" }),
+        json!({ "items": [item], "actorId": null }),
+        json!({ "items": [item], "terminal": null }),
+        json!({ "items": [item], "terminal": " 端末" }),
         json!({ "items": [{ "id": "alarm-1" }] }),
         json!("ack"),
     ] {
@@ -685,4 +701,213 @@ async fn next_json(client: &mut Client) -> Value {
             other => panic!("配信が閉じた: {other:?}"),
         }
     }
+}
+
+async fn issue_scada_key(addr: SocketAddr, admin: &str, scopes: &[&str]) -> Value {
+    let (code, body) = session_call(
+        addr,
+        "POST",
+        "/api/api-keys",
+        admin,
+        Some(&json!({"name":"SCADA","scopes":scopes})),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn by_key(addr: SocketAddr, issued: &Value, body: &Value) -> (u16, Value) {
+    let bearer = format!("Bearer {}", issued["key"].as_str().unwrap());
+    let (code, reply) = request(
+        addr,
+        "POST",
+        ACK_PATH,
+        &[("Authorization", &bearer)],
+        Some(body),
+    )
+    .await;
+    (code, serde_json::from_str(&reply).unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scada_ack_keeps_the_first_claim_and_key_after_retry_revocation_and_deletion() {
+    use banto_alarm_server_core::history::{EVENTS_PATH, HISTORY_PATH};
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, op) = acking_server(dir.path()).await;
+    let addr = server.local_addr();
+    let issued = issue_scada_key(addr, &admin, &["alarm.read", "alarm.ack"]).await;
+    let bearer = format!("Bearer {}", issued["key"].as_str().unwrap());
+    let mut ws = format!("ws://{addr}{}", alarms::STREAM_PATH)
+        .into_client_request()
+        .unwrap();
+    ws.headers_mut()
+        .insert("Authorization", bearer.parse().unwrap());
+    let (mut client, _) = tokio_tungstenite::connect_async(ws).await.unwrap();
+    assert_eq!(next_json(&mut client).await["type"], "snapshot");
+    let item = viewed(&snapshot(addr, &op).await, "alarm-1");
+    // 同じ名前・同じ識別子を名乗っても、セッションの利用者には帰属させない。
+    let sub = server.issuer.account("op1").await.account_uid.unwrap();
+    let claim = json!({"actor":"op1","actorId":sub,"terminal":"中央 1","items":[item,item]});
+    let (code, reply) = by_key(addr, &issued, &claim).await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["results"][0]["result"], "accepted");
+    assert_eq!(reply["results"][1]["result"], "already_acknowledged");
+    let change = next_json(&mut client).await;
+    assert_eq!(change["type"], "change", "{change}");
+    let event = &change["events"][0];
+    assert_eq!(event["actor_source"], "scada");
+    assert_eq!(event["actor"], "op1");
+    assert_eq!(event["actor_scada_id"], sub);
+    assert_eq!(event["actor_terminal"], "中央 1");
+    assert_eq!(event["actor_api_key_id"], issued["id"]);
+    assert_eq!(
+        event["actor_api_key_label"],
+        format!("SCADA（{}）", issued["prefix"].as_str().unwrap())
+    );
+    assert_eq!(event["actor_account_id"], Value::Null);
+    assert_eq!(event["actor_account_uid"], Value::Null);
+    assert!(!event.to_string().contains(issued["key"].as_str().unwrap()));
+    drop(client);
+    let other = json!({"actor":"閲覧者","terminal":"別端末","items":[item]});
+    assert_eq!(
+        by_key(addr, &issued, &other).await.1["results"][0]["result"],
+        "already_acknowledged"
+    );
+    let id = issued["id"].as_i64().unwrap();
+    assert_eq!(
+        session_call(
+            addr,
+            "POST",
+            &format!("/api/api-keys/{id}/revoke"),
+            &admin,
+            None
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(by_key(addr, &issued, &claim).await.0, 401);
+    assert_eq!(
+        session_call(addr, "DELETE", &format!("/api/api-keys/{id}"), &admin, None)
+            .await
+            .0,
+        204
+    );
+    for path in [HISTORY_PATH, EVENTS_PATH] {
+        let (code, reply) = session_call(addr, "GET", path, &op, None).await;
+        assert_eq!(code, 200, "{reply}");
+        let page: Value = serde_json::from_str(&reply).unwrap();
+        let acks = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "acked")
+            .collect::<Vec<_>>();
+        assert_eq!(acks.len(), 1);
+        for field in [
+            "actor",
+            "actor_source",
+            "actor_scada_id",
+            "actor_terminal",
+            "actor_api_key_id",
+            "actor_api_key_label",
+            "actor_account_id",
+            "actor_account_uid",
+            "detail",
+        ] {
+            assert_eq!(acks[0].get(field), event.get(field), "{field}");
+        }
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ack_only_key_checks_claim_before_any_item_and_accepts_a_viewer_without_an_id() {
+    use banto_alarm_server_core::history::HISTORY_PATH;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, op) = acking_server(dir.path()).await;
+    let addr = server.local_addr();
+    let issued = issue_scada_key(addr, &admin, &["alarm.ack"]).await;
+    let bearer = format!("Bearer {}", issued["key"].as_str().unwrap());
+    assert_eq!(
+        request(
+            addr,
+            "GET",
+            alarms::SNAPSHOT_PATH,
+            &[("Authorization", &bearer)],
+            None
+        )
+        .await
+        .0,
+        403
+    );
+    let input = server.input().unwrap();
+    input.request(bit_value("T2", true)).await.unwrap();
+    let snap = snapshot(addr, &op).await;
+    let first = viewed(&snap, "alarm-1");
+    let second = viewed(&snap, "alarm-2");
+    let mut claim = json!({"items":[first,second],"actor":"閲覧者","terminal":"盤".repeat(64)});
+    let positional = json!([[first, second], "閲覧者", "id", "盤"]);
+    assert_eq!(by_key(addr, &issued, &positional).await.0, 400);
+    for name in ["actor", "terminal"] {
+        let mut missing = claim.clone();
+        missing.as_object_mut().unwrap().remove(name);
+        assert_eq!(by_key(addr, &issued, &missing).await.0, 400);
+        for bad in [
+            Value::Null,
+            json!(""),
+            json!("a "),
+            json!("あ".repeat(65)),
+            json!("a\u{202e}b"),
+        ] {
+            let mut invalid = claim.clone();
+            invalid[name] = bad;
+            assert_eq!(by_key(addr, &issued, &invalid).await.0, 400, "{invalid}");
+        }
+    }
+    for bad in [
+        Value::Null,
+        json!(1),
+        json!(""),
+        json!("a b"),
+        json!("全角"),
+        json!("x".repeat(65)),
+        json!("a\u{7f}"),
+    ] {
+        let mut invalid = claim.clone();
+        invalid["actorId"] = bad;
+        assert_eq!(by_key(addr, &issued, &invalid).await.0, 400, "{invalid}");
+    }
+    assert!(ack_events(dir.path()).await.is_empty());
+    claim["items"] = json!([first]);
+    assert_eq!(
+        by_key(addr, &issued, &claim).await.1["results"][0]["result"],
+        "accepted"
+    );
+    let session = json!({"items":[second],"terminal":"操作室"});
+    let (code, reply) = session_call(addr, "POST", ACK_PATH, &op, Some(&session)).await;
+    assert_eq!(code, 200, "{reply}");
+    let (_, rows) = session_call(
+        addr,
+        "GET",
+        &format!("{HISTORY_PATH}?kind=acked"),
+        &op,
+        None,
+    )
+    .await;
+    let page: Value = serde_json::from_str(&rows).unwrap();
+    let session = &page["events"][0];
+    assert_eq!(session["actor_source"], "session");
+    assert_eq!(session["actor_terminal"], "操作室");
+    assert_eq!(
+        session["actor_account_uid"],
+        server.issuer.account("op1").await.account_uid.unwrap()
+    );
+    let viewer = &page["events"][1];
+    assert_eq!(viewer["actor_source"], "scada");
+    assert_eq!(viewer["actor"], "閲覧者");
+    assert_eq!(viewer["actor_terminal"], claim["terminal"]);
+    assert_eq!(viewer.get("actor_scada_id"), Some(&Value::Null));
+    assert_eq!(viewer.get("actor_account_uid"), Some(&Value::Null));
+    server.shutdown().await.unwrap();
 }

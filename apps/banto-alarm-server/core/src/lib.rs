@@ -49,8 +49,7 @@
 //!
 //! - **banto の認証**（[`auth`]・[`identity`]）: 同じ PC の Hub の発行元で本人と権限
 //!   （`alarm.read`・`alarm.ack`・`alarm.define`）を確かめる。参加用の DB に利用者の表は無い。
-//! - **API キー**（[`api_keys`]）: 接頭辞 `al`、スコープは `alarm.read` だけ（ACK はキーでは
-//!   受けない、A8）。
+//! - **API キー**（[`api_keys`]）: 接頭辞 `al`、スコープは `alarm.read` と `alarm.ack`。
 //! - **共通認証への参加**（[`join`]）: サービスを停止して `join-identity` で参加する。
 //! - `GET /api/v1/status` は版と `engine.state` だけを認証なしで返し、詳細は
 //!   `GET /api/v1/status/detail`（`alarm.read`）。
@@ -66,10 +65,10 @@
 //!
 //! ## P4c-1 で足したもの（ACK）
 //!
-//! - **ACK の口**（[`ack`]）: `POST /api/v1/alarms/ack`（`alarm.ack` のログインのセッション
-//!   だけ）。見ている回 (`id`・`occurrence`・`recurrence`) の列を受け、判定の task で 1 件
-//!   ずつ当てて、保存を確定した後の結果を項目ごとに返す。押した人はセッションのアカウント
-//!   から取る（設計 §6「P4c-1 で決めたこと」）。
+//! - **ACK の口**（[`ack`]）: `POST /api/v1/alarms/ack`（`alarm.ack` のセッション
+//!   または SCADA のキー）。見ている回 (`id`・`occurrence`・`recurrence`) の列を受け、判定の task で 1 件
+//!   ずつ当てて、保存を確定した後の結果を項目ごとに返す。押した人はセッションのアカウントと
+//!   SCADA が申告した人を区別する（設計 §6「#1527 で決めたこと」）。
 //!
 //! ## P4c-2 で足したもの（履歴と古い順の追いつき）
 //!

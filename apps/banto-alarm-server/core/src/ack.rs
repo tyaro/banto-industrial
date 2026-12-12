@@ -2,7 +2,7 @@
 //!
 //! | 口 | 認証 | 中身 |
 //! | --- | --- | --- |
-//! | `POST /api/v1/alarms/ack` | `alarm.ack` を持つ**ログインのセッション**だけ（API キーは 403） | 下の本文 → 1 件ずつの結果 |
+//! | `POST /api/v1/alarms/ack` | `alarm.ack` を持つログインのセッションまたは SCADA の API キー | 下の本文 → 1 件ずつの結果 |
 //!
 //! ## 本文と結果
 //!
@@ -13,7 +13,7 @@
 //! 項目の名前は snapshot の condition（[`crate::alarms::ConditionView`]）の `id`・
 //! `occurrence`・`recurrence` と同じ。画面は見ている回をそのまま送る（「すべて ACK」も
 //! 見ている回の列）。項目は 1〜[`MAX_ITEMS`] 件。空・上限超え・形の誤り（知らない欄を
-//! 含む。押した人の名前を本文で渡す形を受けないため）は 400 で、どの項目も当てない。
+//! 含む）は 400 で、どの項目も当てない。
 //!
 //! 応答は 200 で、送った順に 1 件ずつの結果:
 //!
@@ -46,13 +46,11 @@
 //! 対応が保証できないため。判定は判定の task が Engine の今の状態で行う
 //! （[`crate::runtime::ProcessError::HubMismatch`]）。
 //!
-//! ## 押した人（A8）
+//! ## 押した人（#1527）
 //!
-//! [`AckOperator`]（`require_auth` が確かめたログインのセッションのアカウント）からだけ
-//! 取る。本文・ヘッダーの利用者名は使わない。イベント（`events` の ACK の行）には、表示用の
-//! 利用者名（`actor`）と発行元の証明の `sub`（`actor_account_uid`）が残る。
-//! この DB に利用者の表は無いので `actor_account_id` は NULL。長期の集約では
-//! `actor_account_uid` を使い、旧い記録の NULL は別の利用者に結び付けない。
+//! セッションは認証済みの名前と発行元の証明の sub を記録する。端末名だけ申告可能。
+//! SCADA の API キーでは確認済みのキーの id・ラベルを残し、本文の actor と terminal を
+//! 必須にする。任意の actorId は SCADA の申告で、セッションの sub とは混ぜない。
 //!
 //! ## 判定の task との受け渡し
 //!
@@ -81,7 +79,8 @@ use banto_core::ErrorBody;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, AckOperator, AlarmPermission, Auth};
-use crate::runtime::{AlarmInput, InputSender, ProcessError, RequestError};
+use crate::runtime::{AckActor, AlarmInput, InputSender, ProcessError, RequestError};
+use std::sync::Arc;
 
 /// ACK の口のパス。
 pub const ACK_PATH: &str = "/api/v1/alarms/ack";
@@ -98,9 +97,101 @@ pub struct AckState {
 
 /// 本文。
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AckRequest {
     pub items: Vec<AckItem>,
+    #[serde(default, deserialize_with = "present_string")]
+    actor: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    actor_id: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    terminal: Option<String>,
+}
+
+// serde の構造体が受け取れる位置指定の配列は使わせない。
+// Value に一度集めると重複した欄を見落とすので、map を直接構造体に渡す。
+struct AckBody(AckRequest);
+
+impl<'de> Deserialize<'de> for AckBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = AckBody;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an ACK object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<AckBody, M::Error> {
+                AckRequest::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(AckBody)
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
+// 欄の省略は None、明示した null は型の誤り。
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn valid_label(value: &str) -> bool {
+    (1..=64).contains(&value.chars().count())
+        && value.trim() == value
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+                    '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+}
+
+/// 確かめた主体と申告を合わせる。全項目を処理する前に 1 回だけ検査する。
+impl AckActor {
+    fn checked(operator: AckOperator, request: &AckRequest) -> Result<Self, &'static str> {
+        let terminal = request.terminal.as_deref();
+        if terminal.is_some_and(|v| !valid_label(v)) {
+            return Err("terminal が正しくありません");
+        }
+        match operator {
+            AckOperator::Session {
+                account_uid,
+                username,
+            } => {
+                if request.actor.is_some() || request.actor_id.is_some() {
+                    return Err("セッションでは actor・actorId は指定できません");
+                }
+                Ok(Self::Session {
+                    user: username,
+                    account_id: None,
+                    account_uid,
+                    terminal: request.terminal.clone(),
+                })
+            }
+            AckOperator::Scada { key_id, key_label } => {
+                let actor = request
+                    .actor
+                    .as_deref()
+                    .filter(|v| valid_label(v))
+                    .ok_or("actor が無いか正しくありません")?;
+                let terminal = terminal.ok_or("terminal が必要です")?;
+                if request.actor_id.as_deref().is_some_and(|v| {
+                    !(1..=64).contains(&v.len()) || !v.bytes().all(|c| c.is_ascii_graphic())
+                }) {
+                    return Err("actorId が正しくありません");
+                }
+                Ok(Self::Scada {
+                    user: actor.to_owned(),
+                    scada_id: request.actor_id.clone(),
+                    terminal: terminal.to_owned(),
+                    key_id,
+                    key_label,
+                })
+            }
+        }
+    }
 }
 
 /// 見ている回の 1 件。
@@ -165,10 +256,10 @@ fn bad_request(message: impl Into<String>) -> Response {
 async fn ack(
     State(state): State<AckState>,
     operator: AckOperator,
-    body: Result<Json<AckRequest>, JsonRejection>,
+    body: Result<Json<AckBody>, JsonRejection>,
 ) -> Response {
     let request = match body {
-        Ok(Json(request)) => request,
+        Ok(Json(AckBody(request))) => request,
         Err(rejection) => return bad_request(rejection.body_text()),
     };
     if request.items.is_empty() {
@@ -177,10 +268,14 @@ async fn ack(
     if request.items.len() > MAX_ITEMS {
         return bad_request(format!("items は {MAX_ITEMS} 件までです"));
     }
+    let actor = match AckActor::checked(operator, &request) {
+        Ok(actor) => Arc::new(actor),
+        Err(message) => return bad_request(message),
+    };
     let mut results = Vec::with_capacity(request.items.len());
     for item in request.items {
         let result = match &state.input {
-            Some(input) => ack_one(input, &item, &operator).await,
+            Some(input) => ack_one(input, &item, actor.clone()).await,
             None => AckResult::EngineStopped,
         };
         results.push(AckItemResult { item, result });
@@ -188,15 +283,13 @@ async fn ack(
     Json(AckResponse { results }).into_response()
 }
 
-async fn ack_one(input: &InputSender, item: &AckItem, operator: &AckOperator) -> AckResult {
+async fn ack_one(input: &InputSender, item: &AckItem, actor: Arc<AckActor>) -> AckResult {
     let answer = input
         .request(AlarmInput::Ack {
             condition: item.id.clone(),
             occurrence: item.occurrence.clone(),
             recurrence: item.recurrence,
-            user: operator.username.clone(),
-            account_id: operator.account_id,
-            account_uid: Some(operator.account_uid.clone()),
+            actor,
         })
         .await;
     match answer {
@@ -218,5 +311,41 @@ async fn ack_one(input: &InputSender, item: &AckItem, operator: &AckOperator) ->
             );
             AckResult::InternalError
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ack_body_requires_an_object_with_unique_named_fields() {
+        for body in [
+            r#"[[], "operator", "id", "terminal"]"#,
+            r#"{"items": [], "items":[]}"#,
+            r#"{"items": [], "actor":"A", "actor":"B"}"#,
+            r#"{"items": [], "terminal":"desk", "terminal":"panel"}"#,
+            r#"{"items": [], "actorId":"one", "actorId":"two"}"#,
+            r#"{"items": [], "actorId":null}"#,
+        ] {
+            assert!(serde_json::from_str::<AckBody>(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn scada_labels_count_scalars_and_refuse_control_characters() {
+        for c in ('\0'..='\u{001f}')
+            .chain('\u{7f}'..='\u{9f}')
+            .chain(['\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}'])
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+        {
+            assert!(!valid_label(&format!("A{c}B")), "{c:?}");
+        }
+        assert!(!valid_label("　A"));
+        assert!(!valid_label("A　"));
+        assert!(valid_label(&"𠮷".repeat(64)));
+        assert!(!valid_label(&"𠮷".repeat(65)));
+        assert!(valid_label("運転員 01"));
     }
 }

@@ -6,7 +6,7 @@
 //! | 権限 | 中身 | API キー |
 //! | --- | --- | --- |
 //! | [`PERM_READ`] `alarm.read` | 一覧・履歴・status の詳細を読む（P4b・P4c の読む口） | スコープ `alarm.read` で可 |
-//! | [`PERM_ACK`] `alarm.ack` | ACK（P4c） | **不可**（A8） |
+//! | [`PERM_ACK`] `alarm.ack` | ACK（P4c） | スコープ `alarm.ack` で可（SCADA の申告） |
 //! | [`PERM_DEFINE`] `alarm.define` | 定義の適用（P5a、[`crate::apply`]） | 不可（P5a。適用は人の操作で、セッションのアカウントを残す） |
 //!
 //! 権限はロールとは別の軸で、ロールからは出ない（banto#697: 管理者も既定では持たない）。
@@ -26,16 +26,10 @@
 //! 4. [`Actor::Session`] を載せる（`require_auth` が確かめたアカウント・権限・監査の主体）。
 //! 5. 口ごとの権限（[`require_alarm_permission`]）: 足りなければ `denied` を監査に残して 403。
 //!
-//! ## ACK の押した人（A8）
+//! ## ACK の押した人（#1527）
 //!
-//! ACK の口（P4c）は [`AckOperator`] を引数に取る。押した人は **banto の `require_auth` が
-//! 確かめたログインのセッション**のアカウント（証明の `sub`・利用者名）
-//! だけから作り、要求の本文・ヘッダーの利用者名は使わない。`account_uid` は banto の
-//! セッションの `Identity.account_id`（発行元の証明で確かめた物）で、無い
-//! セッションは押した人を同定できないので断る（403、閉じる側）。API キーの要求は ACK
-//! できない（403）。SCADA は
-//! 端末の接続（API キーか読むだけのセッション）とは別に、押す人ごとに警報サーバーへ
-//! ログインし、そのトークンで ACK を送る。
+//! セッションは証明の sub と名前を使う。SCADA のキーではキーの id とラベルを確かめ、
+//! そのキーで申告された利用者・端末は別の欄で扱う。
 
 use std::sync::Arc;
 
@@ -67,7 +61,7 @@ use crate::identity::HubIdentity;
 
 /// 一覧・履歴・status の詳細を読む。
 pub const PERM_READ: &str = "alarm.read";
-/// ACK（確認）。押した人のログインのセッションだけで受ける（A8）。
+/// ACK（確認）。セッションと SCADA のキーのどちらも、読み取りとは別に許す。
 pub const PERM_ACK: &str = "alarm.ack";
 /// 定義の適用（P5。P4a では定義だけ）。
 pub const PERM_DEFINE: &str = "alarm.define";
@@ -275,11 +269,15 @@ impl std::fmt::Debug for Actor {
 }
 
 impl Actor {
-    /// `permission` を持つか。API キーは読むだけ（ACK・定義の適用はキーでは受けない）。
+    /// `permission` を持つか。API キーに定義の適用は許さない。
     pub fn allows(&self, permission: AlarmPermission) -> bool {
         match self {
             Self::Session { permissions, .. } => permissions.has(&permission.parsed()),
-            Self::ApiKey { scopes, .. } => permission == AlarmPermission::Read && scopes.can_read(),
+            Self::ApiKey { scopes, .. } => match permission {
+                AlarmPermission::Read => scopes.can_read(),
+                AlarmPermission::Ack => scopes.can_ack(),
+                AlarmPermission::Define => false,
+            },
         }
     }
 
@@ -310,21 +308,17 @@ impl<S: Send + Sync> FromRequestParts<S> for Actor {
     }
 }
 
-/// ACK を押した人（A8、モジュール doc「ACK の押した人」）。P4c の ACK の口が引数に取る。
-/// `alarm.ack` を持つログインのセッションからだけ作れる。API キー・権限の無いセッションは
-/// 403（口に [`AlarmPermission::Ack`] の [`require_alarm_permission`] を掛ければ、拒否の
-/// 監査はそこで残る）。`account_uid` の無いセッションも 403。
+/// 認証の層が確認した ACK の主体。SCADA の利用者名はここでは受け取らない。
 #[derive(Debug, Clone)]
-pub struct AckOperator {
-    /// ローカルの利用者の行は無いので None。
-    pub account_id: Option<i64>,
-    /// 押した人の使い回さないアカウントの識別子（発行元の `sub`。banto のセッションの
-    /// `Identity.account_id`）。長期の集約で操作者を同定する鍵。
-    pub account_uid: String,
-    /// 押した人の利用者名（セッションの物。要求の中の名前ではない）。
-    pub username: String,
-    /// 監査の主体。
-    pub audit: AuditActor,
+pub enum AckOperator {
+    Session {
+        account_uid: String,
+        username: String,
+    },
+    Scada {
+        key_id: i64,
+        key_label: String,
+    },
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
@@ -337,15 +331,20 @@ impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
                     account_id: None,
                     account_uid: Some(account_uid),
                     username,
-                    audit,
                     ..
                 },
-            ) if actor.allows(AlarmPermission::Ack) => Ok(Self {
-                account_id: None,
-                account_uid: account_uid.clone(),
-                username: username.clone(),
-                audit: audit.clone(),
-            }),
+            ) if !account_uid.is_empty() && actor.allows(AlarmPermission::Ack) => {
+                Ok(Self::Session {
+                    account_uid: account_uid.clone(),
+                    username: username.clone(),
+                })
+            }
+            Some(actor @ Actor::ApiKey { id, label, .. }) if actor.allows(AlarmPermission::Ack) => {
+                Ok(Self::Scada {
+                    key_id: *id,
+                    key_label: label.clone(),
+                })
+            }
             Some(_) => Err(forbidden_response()),
             None => Err(banto_api_keys::unauthorized_response()),
         }
@@ -353,7 +352,7 @@ impl<S: Send + Sync> FromRequestParts<S> for AckOperator {
 }
 
 /// 定義を適用する人（P5a、設計 §6「P5a で決めたこと」）。定義の適用の口が引数に取る。
-/// [`AckOperator`] と同じく、`alarm.define` を持つ**ログインのセッション**からだけ作れる。
+/// `alarm.define` を持つ**ログインのセッション**からだけ作れる。
 /// API キーは 403（適用は人の操作で、誰が適用したかをセッションのアカウントで残すため）。
 #[derive(Debug, Clone)]
 pub struct DefineOperator {
@@ -660,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn an_api_key_reads_but_never_acks_or_defines() {
+    fn key_scopes_never_grant_define() {
         let key = Actor::ApiKey {
             id: 1,
             label: "scada（abc）".into(),
@@ -669,5 +668,13 @@ mod tests {
         assert!(key.allows(AlarmPermission::Read));
         assert!(!key.allows(AlarmPermission::Ack));
         assert!(!key.allows(AlarmPermission::Define));
+        let scada = Actor::ApiKey {
+            id: 2,
+            label: "panel".into(),
+            scopes: KeyScopes::from_strings(&["alarm.ack".into(), "alarm.read".into()]),
+        };
+        assert!(scada.allows(AlarmPermission::Ack));
+        assert!(scada.allows(AlarmPermission::Read));
+        assert!(!scada.allows(AlarmPermission::Define));
     }
 }

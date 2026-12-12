@@ -13,7 +13,7 @@ use banto_alarm::{
 };
 use banto_alarm_server_core::api::{EngineState, UnavailableReason};
 use banto_alarm_server_core::runtime::{
-    AlarmInput, AlarmRuntime, HubConnection, HubValue, ProcessError,
+    AckActor, AlarmInput, AlarmRuntime, HubConnection, HubValue, ProcessError,
 };
 use banto_alarm_server_core::store::{self, StoreError};
 use banto_alarm_server_core::SessionInfo;
@@ -72,9 +72,13 @@ fn ack(occurrence: &str, recurrence: u32) -> Input {
         condition: ALARM.to_owned(),
         occurrence: occurrence.to_owned(),
         recurrence,
-        user: "operator".to_owned(),
-        account_id: Some(1),
-        account_uid: Some("0123456789abcdef0123456789abcdef".to_owned()),
+        actor: AckActor::Session {
+            user: "operator".into(),
+            account_id: Some(1),
+            account_uid: "0123456789abcdef0123456789abcdef".into(),
+            terminal: None,
+        }
+        .into(),
     }
     .to_engine_input()
 }
@@ -471,9 +475,13 @@ async fn a_no_op_success_does_not_clear_the_store_error_of_a_dropped_input() {
                 condition: "no-such-alarm".to_owned(),
                 occurrence: "x".to_owned(),
                 recurrence: 0,
-                user: "operator".to_owned(),
-                account_id: Some(1),
-                account_uid: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                actor: AckActor::Session {
+                    user: "operator".into(),
+                    account_id: Some(1),
+                    account_uid: "0123456789abcdef0123456789abcdef".into(),
+                    terminal: None,
+                }
+                .into(),
             }
             .to_engine_input(),
         )
@@ -691,9 +699,13 @@ async fn apply_keeps_a_failed_value_and_clears_the_error_once_it_is_reconciled()
             condition: ALARM.to_owned(),
             occurrence: occ,
             recurrence: rec,
-            user: "operator".to_owned(),
-            account_id: Some(1),
-            account_uid: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            actor: AckActor::Session {
+                user: "operator".into(),
+                account_id: Some(1),
+                account_uid: "0123456789abcdef0123456789abcdef".into(),
+                terminal: None,
+            }
+            .into(),
         },
     )
     .await
