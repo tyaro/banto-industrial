@@ -637,6 +637,7 @@ async fn heartbeat_tag_batch_and_admin_ui_writes_stay_normal() {
     let actor = AuditActor {
         username: "editor1".to_string(),
         id: Some(2),
+        uid: None,
         role: "editor".to_string(),
         kind: "account".to_string(),
     };

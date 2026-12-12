@@ -437,7 +437,8 @@ fn is_local_identity(identity: &UserIdentity) -> bool {
 }
 
 /// banto v8 (ADR-0034 section 3): who the audit log attributes a desktop
-/// command to. An account is itself (`actor_id` = its `users.id`, kind
+/// command to. An account is itself (`actor_id` = its `users.id`,
+/// `actor_uid` = its `users.account_uid` since banto v12, kind
 /// `account`); the no-login session is the built-in `admin` (`actor_id` = the
 /// built-in row's id read at startup, kind `local`) with the session's own
 /// role - upstream's desktop template does the same.
@@ -446,11 +447,17 @@ fn desktop_audit_actor(identity: &UserIdentity, builtin_admin_id: i64) -> AuditA
         AuditActor {
             username: chronogazer_core::users::BUILTIN_ADMIN_USERNAME.to_string(),
             id: Some(builtin_admin_id),
+            uid: None,
             role: identity.role.as_str().to_string(),
             kind: chronogazer_core::audit::ACTOR_KIND_LOCAL.to_string(),
         }
     } else {
-        AuditActor::account(&identity.username, identity.id, identity.role.as_str())
+        AuditActor::account(
+            &identity.username,
+            identity.id,
+            identity.account_uid.as_deref(),
+            identity.role.as_str(),
+        )
     }
 }
 
@@ -715,6 +722,7 @@ async fn require_role(
                 .record(AuditEntry {
                     actor_username: Some(desktop_audit_username(&identity)),
                     actor_id: desktop_audit_actor_id(&identity, state.services.builtin_admin_id),
+                    actor_uid: identity.account_uid.as_deref(),
                     actor_role: Some(identity.role.as_str()),
                     actor_kind: Some(desktop_audit_actor_kind(&identity)),
                     action: "denied",
@@ -914,6 +922,7 @@ async fn login_body(
                         &username,
                     )),
                     actor_id: None,
+                    actor_uid: None,
                     actor_role: None,
                     actor_kind: None,
                     action: "login_failed",
@@ -1579,6 +1588,7 @@ async fn auth_config_apply_body(
             actor_id: actor
                 .as_ref()
                 .and_then(|i| desktop_audit_actor_id(i, state.services.builtin_admin_id)),
+            actor_uid: actor.as_ref().and_then(|i| i.account_uid.as_deref()),
             actor_role: actor.as_ref().map(|i| i.role.as_str()),
             actor_kind: actor.as_ref().map(desktop_audit_actor_kind),
             action: "settings_change",
@@ -2082,6 +2092,7 @@ async fn vibrancy_apply(
             .record(AuditEntry {
                 actor_username: Some(desktop_audit_username(&actor)),
                 actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+                actor_uid: actor.account_uid.as_deref(),
                 actor_role: Some(actor.role.as_str()),
                 actor_kind: Some(desktop_audit_actor_kind(&actor)),
                 action: "settings_change",
@@ -2190,6 +2201,7 @@ async fn users_create_body(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "create",
@@ -2239,6 +2251,7 @@ async fn users_update_body(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "update",
@@ -2281,6 +2294,7 @@ async fn users_reset_password_body(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "password_reset",
@@ -2318,6 +2332,7 @@ async fn users_delete_body(state: &AppState, id: i64) -> Result<(), BantoError> 
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&acting)),
             actor_id: desktop_audit_actor_id(&acting, state.services.builtin_admin_id),
+            actor_uid: acting.account_uid.as_deref(),
             actor_role: Some(acting.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&acting)),
             action: "delete",
@@ -2405,6 +2420,7 @@ async fn plc_connections_create_body(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "create",
@@ -2450,6 +2466,7 @@ async fn plc_connections_update_body(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "update",
@@ -2511,6 +2528,7 @@ async fn plc_connections_delete(state: State<'_, AppState>, id: i64) -> Result<(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "delete",
@@ -2566,6 +2584,7 @@ async fn collection_groups_create(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "create",
@@ -2608,6 +2627,7 @@ async fn collection_groups_update_body(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "update",
@@ -2634,6 +2654,7 @@ async fn collection_groups_delete(state: State<'_, AppState>, id: i64) -> Result
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "delete",
@@ -2681,6 +2702,7 @@ async fn tags_create_body(state: &AppState, input: TagPayload) -> Result<Tag, Ba
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "create",
@@ -2719,6 +2741,7 @@ async fn tags_update_body(state: &AppState, id: i64, input: TagPayload) -> Resul
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "update",
@@ -2752,6 +2775,7 @@ async fn tags_delete_body(state: &AppState, id: i64) -> Result<(), BantoError> {
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "delete",
@@ -2963,6 +2987,7 @@ async fn record_free_trend_denied(state: &AppState, identity: &UserIdentity) {
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(identity)),
             actor_id: desktop_audit_actor_id(identity, state.services.builtin_admin_id),
+            actor_uid: identity.account_uid.as_deref(),
             actor_role: Some(identity.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(identity)),
             action: "denied",
@@ -3504,6 +3529,7 @@ async fn audit_config_apply(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "settings_change",
@@ -3542,6 +3568,7 @@ async fn backups_create_body(state: &AppState) -> Result<BackupInfo, BantoError>
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "backup",
@@ -3631,6 +3658,7 @@ async fn backups_stage_restore_body(state: &AppState, file_name: &str) -> Result
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "restore_staged",
@@ -3674,6 +3702,7 @@ async fn backups_cancel_restore_body(state: &AppState) -> Result<(), BantoError>
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(&actor)),
             actor_id: desktop_audit_actor_id(&actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(&actor)),
             action: "restore_cancelled",
@@ -3762,6 +3791,7 @@ async fn record_collect_operation(
         .record(AuditEntry {
             actor_username: Some(desktop_audit_username(actor)),
             actor_id: desktop_audit_actor_id(actor, state.services.builtin_admin_id),
+            actor_uid: actor.account_uid.as_deref(),
             actor_role: Some(actor.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(actor)),
             action,
@@ -4773,6 +4803,7 @@ async fn initial_desktop_session(
                 .record(AuditEntry {
                     actor_username: Some(desktop_audit_username(&identity)),
                     actor_id: desktop_audit_actor_id(&identity, services.builtin_admin_id),
+                    actor_uid: identity.account_uid.as_deref(),
                     actor_role: Some(identity.role.as_str()),
                     actor_kind: Some(desktop_audit_actor_kind(&identity)),
                     action: "login",
@@ -4809,6 +4840,7 @@ async fn record_autologin_failed(audit: &AuditLogService, username: &str) {
         .record(AuditEntry {
             actor_username: Some(username),
             actor_id: None,
+            actor_uid: None,
             actor_role: None,
             actor_kind: None,
             action: "login_failed",
@@ -6139,6 +6171,7 @@ mod tests {
                 .try_record(AuditEntry {
                     actor_username: Some("owner"),
                     actor_id: None,
+                    actor_uid: None,
                     actor_role: Some("admin"),
                     actor_kind: None,
                     action,
@@ -6208,6 +6241,7 @@ mod tests {
             .await
             .expect("setup_first_user");
         let owner_id = owner.id;
+        let owner_uid = owner.account_uid.clone().expect("account uid");
         state.set_session_for_test(Some(DesktopSession::Account(owner)));
 
         change_own_password(&state, "password123", "newpassword1")
@@ -6226,6 +6260,7 @@ mod tests {
             .find(|r| r.action == "password_change")
             .unwrap_or_else(|| panic!("expected a password_change entry, got {:?}", result.rows));
         assert_eq!(entry.actor_username.as_deref(), Some("owner"));
+        assert_eq!(entry.actor_uid.as_deref(), Some(owner_uid.as_str()));
         assert_eq!(entry.actor_role.as_deref(), Some("admin"));
         assert_eq!(entry.resource, "users");
         assert_eq!(
@@ -6285,6 +6320,7 @@ mod tests {
             .create_user("testadmin", "password123", "管理者", Role::Admin)
             .await
             .expect("create_user");
+        let admin_uid = admin.account_uid.clone().expect("account uid");
         state.set_session_for_test(Some(DesktopSession::Account(admin)));
 
         let info = backups_create_body(&state)
@@ -6309,6 +6345,7 @@ mod tests {
             .find(|r| r.action == "backup")
             .unwrap_or_else(|| panic!("expected a backup entry, got {:?}", audit.rows));
         assert_eq!(entry.actor_username.as_deref(), Some("testadmin"));
+        assert_eq!(entry.actor_uid.as_deref(), Some(admin_uid.as_str()));
         assert_eq!(entry.resource, "backups");
         assert_eq!(entry.entity_id.as_deref(), Some(info.file_name.as_str()));
         assert_eq!(entry.origin, "tauri");

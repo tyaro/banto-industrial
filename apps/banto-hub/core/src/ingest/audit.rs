@@ -415,6 +415,7 @@ async fn record_rows(audit: &AuditLogService, rows: Vec<IngestAuditRow>) {
                 actor_username: None,
                 actor_role: None,
                 actor_id: None,
+                actor_uid: None,
                 actor_kind: None,
                 action: row.action,
                 resource: row.resource,

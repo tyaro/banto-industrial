@@ -87,6 +87,7 @@ pub async fn create_admin_and_lock_down_on(
     let entry = |action: &'static str, resource: &'static str| AuditEntry {
         actor_username: Some(BUILTIN_ADMIN_USERNAME),
         actor_id: builtin_admin_id,
+        actor_uid: None,
         actor_role: Some(Role::Admin.as_str()),
         actor_kind: Some(ACTOR_KIND_CLI),
         action,

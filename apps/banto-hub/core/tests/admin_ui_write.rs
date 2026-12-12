@@ -168,6 +168,7 @@ async fn run() {
     let actor = AuditActor {
         username: "admin".to_string(),
         id: Some(1),
+        uid: None,
         role: "admin".to_string(),
         kind: "grant:localAdmin".to_string(),
     };

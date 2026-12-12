@@ -1137,6 +1137,7 @@ impl OpenedEngine {
                     actor_username: None,
                     actor_role: None,
                     actor_id: None,
+                    actor_uid: None,
                     actor_kind: None,
                     action: "restore_applied",
                     resource: "backups",

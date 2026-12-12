@@ -1705,7 +1705,7 @@ mod tests {
                 &audit,
                 3,
                 ClockTrigger::Manual,
-                Some(&AuditActor::account("testadmin", 1, "admin")),
+                Some(&AuditActor::account("testadmin", 1, None, "admin")),
             )
             .await;
         assert_eq!(record.result, ClockResult::Unavailable);

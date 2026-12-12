@@ -11,7 +11,7 @@
 //! ## スキーマの出所（DB スキーマの整理、2026-10-02 オーナー決定）
 //!
 //! この app 自身のテーブルは banto の admin-template と**同じ形**にする。
-//! `migrations-sqlite/` の `0002`〜`0008`・`0010`・`0012`・`0013` の 9 本は、当面
+//! `migrations-sqlite/` の `0002`〜`0005`・`0007`・`0008`・`0010`・`0012`〜`0015`・`0017` の 12 本は、当面
 //! `banto apps/admin-template/core/migrations-sqlite/<同じファイル名>`
 //! を **byte 等価**でコピーしたもの（`0002`〜`0007` は v2.1.1、`0008` は
 //! v6.5.0 = 監査の保留の `audit_log.pending_id`、banto ADR-0019。ChronoGazer は
@@ -941,7 +941,7 @@ async fn drop_hub_tag_references(pool: &SqlitePool) -> Result<(), BantoError> {
 /// 試験用: banto v7 の版の ChronoGazer が作った DB（v8 への追従の前の形）を `path` に作る
 /// （docs/banto-v8-upgrade-plan.md §5 の 2 の「v7 の実プロファイル」）。記録の表は
 /// [`PRE_V8_MIGRATIONS_TABLE`]、`0003_users.sql`・`0005_audit_log.sql` は v7 の本文
-/// （`tests/fixtures/banto-v7/`。main の写し）、v8 が足した 0014・0015 は無い。
+/// （`tests/fixtures/banto-v7/`。main の写し）、v8 の 0014・0015 と v12 の 0017 は無い。
 /// 作業用の migration の置き場は `path` の隣に作る。WAL を畳んで閉じる。
 #[cfg(test)]
 pub(crate) async fn write_banto_v7_db(path: &Path) {
@@ -951,7 +951,7 @@ pub(crate) async fn write_banto_v7_db(path: &Path) {
     for entry in std::fs::read_dir(manifest.join("migrations-sqlite")).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("0014_") || name.starts_with("0015_") {
+        if name.starts_with("0014_") || name.starts_with("0015_") || name.starts_with("0017_") {
             continue;
         }
         let source = if name.starts_with("0003_") || name.starts_with("0005_") {
@@ -1203,13 +1203,13 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        // 2〜15 は admin-template のコピー（9・11 は除く）、101 からはこの app 固有（#393 の表示グループ、
+        // 2〜17 は admin-template のコピー（6・9・11・16 は除く）、101 からはこの app 固有（#393 の表示グループ、
         // #532 の記録計の側のタグごとの設定、#1161 PR4 の API キー）。
         assert_eq!(
             versions,
             vec![
-                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
+                109, 110, 111, 112
             ]
         );
         let has_auth_epoch: i64 = sqlx::query_scalar(
@@ -1248,7 +1248,7 @@ mod tests {
 
     /// #437: banto v6.5.0 の `0008_audit_log_pending_id.sql` は、`0101`・`0102`
     /// を適用済みの既存 DB にとって「番号が若い後から来た migration」になる。
-    /// `sqlx` 0.9 はそれを拒まずに流すことを、0008 を除いた集合で作った DB を
+    /// `sqlx` 0.9 はそれを拒まずに流すことを、0008 と v12 の 0017 を除いた集合で作った DB を
     /// 今の集合で起動し直して確かめる（banto-hub の同名のテストと同じ）。
     #[tokio::test]
     async fn an_existing_db_without_0008_gets_it_on_the_next_startup() {
@@ -1259,7 +1259,8 @@ mod tests {
         for entry in std::fs::read_dir(&source).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0008_") {
+            let filename = name.to_string_lossy();
+            if filename.starts_with("0008_") || filename.starts_with("0017_") {
                 continue;
             }
             std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
@@ -1283,7 +1284,7 @@ mod tests {
 
         let pool = init_db(&db_path)
             .await
-            .expect("an existing DB must take 0008 after 0101-0102");
+            .expect("an existing DB must take 0008 and 0017 after 0101-0102");
         let versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT version FROM {MIGRATIONS_TABLE} ORDER BY version"
         )))
@@ -1293,8 +1294,8 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-                110, 111, 112
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
+                109, 110, 111, 112
             ]
         );
         let after: i64 = sqlx::query_scalar(

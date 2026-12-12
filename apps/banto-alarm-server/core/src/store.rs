@@ -4,11 +4,11 @@
 //! `banto_storage::connect_sqlite`（無ければ作る・WAL・外部キー）、migration は
 //! `migrations-sqlite/`（`sqlx::migrate!`、Hub と同じ置き方）。
 //!
-//! `migrations-sqlite/` は Hub・ChronoGazer と同じ 2 種類（P4a）: `0002`〜`0015`（settings・
+//! `migrations-sqlite/` は Hub・ChronoGazer と同じ 2 種類（P4a）: `0002`〜`0015`・`0017`（settings・
 //! users・user_roles・audit_log・user_auth_epoch・audit_log_pending_id・audit_record_scope・
-//! users_version・user_permissions・ui_settings・auth_mode_defaults）は banto の
+//! users_version・user_permissions・ui_settings・auth_mode_defaults・audit_log_actor_uid）は banto の
 //! `apps/admin-template/core/migrations-sqlite/` の **byte 等価の写し**（Hub・ChronoGazer の
-//! 物と同じ 11 本。中身を書き換えない。上流を上げるときは同じ名前で写し直す）。警報
+//! 物と同じ 12 本。中身を書き換えない。上流を上げるときは同じ名前で写し直す）。警報
 //! サーバーの表は `0101` から（`0101_alarm_init.sql` は P2・P3 の `0001_init.sql` を P4a で改名した物、
 //! `0102_api_keys.sql` は API キー、`0103_event_actor_account.sql` は ACK のイベントの押した人の
 //! アカウントの id（P4c-1）。
@@ -965,6 +965,35 @@ mod tests {
         let mut allowed: Vec<String> = EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect();
         allowed.sort();
         assert_eq!(written, allowed);
+    }
+
+    #[tokio::test]
+    async fn existing_db_gets_0017_without_backfilling_old_audit_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = banto_storage::connect_sqlite(dir.path().join(DB_FILE_NAME))
+            .await
+            .unwrap();
+        // banto v11 の DB。警報サーバー固有の 0101 以降はすでに適用済み。
+        let mut old = migrator();
+        old.migrations.to_mut().retain(|m| m.version != 17);
+        old.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO audit_log (action, resource, origin, result) \
+             VALUES ('probe', 'test', 'rest', 'ok')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = open(dir.path()).await.unwrap();
+        let uid: Option<String> =
+            sqlx::query_scalar("SELECT actor_uid FROM audit_log WHERE action = 'probe'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(uid, None);
+        pool.close().await;
     }
 
     #[tokio::test]

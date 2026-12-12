@@ -213,6 +213,7 @@ mod tests {
             .record(crate::audit::AuditEntry {
                 actor_username: None,
                 actor_id: None,
+                actor_uid: None,
                 actor_role: None,
                 actor_kind: None,
                 action: "settings_change",

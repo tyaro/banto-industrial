@@ -204,6 +204,7 @@ impl Actor {
                     banto_admin_services::audit::ActorSession {
                         username,
                         account_id: *account_id,
+                        account_uid: None,
                         role,
                         kind: &kind,
                         audit_as_builtin_admin: false,
@@ -214,6 +215,7 @@ impl Actor {
             Self::ApiKey { label, .. } => AuditActor {
                 username: label.clone(),
                 id: None,
+                uid: None,
                 role: API_KEY_ACTOR_ROLE.to_string(),
                 kind: API_KEY_ACTOR_KIND.to_string(),
             },
@@ -443,6 +445,7 @@ async fn verify_own_key(
                         actor_username: None,
                         actor_role: None,
                         actor_id: None,
+                        actor_uid: None,
                         actor_kind: None,
                         action: "denied",
                         resource: API_KEYS_RESOURCE,
