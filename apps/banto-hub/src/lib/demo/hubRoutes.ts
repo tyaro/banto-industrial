@@ -14,6 +14,7 @@ import {
 	type DemoHttpRoute,
 	type DemoRequest
 } from '@banto-industrial/demo-backend';
+import { demoKeyRoutes } from './apiKeys';
 import type { ListParams, ListResult } from '@banto/admin-core';
 import type { PublicationSettings } from '#lib/banto/groupPublication.js';
 import type { HeartbeatEntry } from '#lib/banto/heartbeat.js';
@@ -240,6 +241,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 	// ログイン済みの利用者として入るので、ローカル管理（ロックダウン前）の表示は出さない。
 	const localAdmin: LocalAdminStatus = { lockedDown: true };
 	return [
+		...demoKeyRoutes(),
 		{ method: 'GET', path: '/api/drivers', handle: () => json(registry.drivers) },
 		{ method: 'GET', path: '/api/pending-changes', handle: () => json(pendingChanges) },
 		{ method: 'GET', path: '/api/local-admin/status', handle: () => json(localAdmin) },

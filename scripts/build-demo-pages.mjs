@@ -29,7 +29,12 @@ export const SITE_BASE = '/banto-industrial';
 
 /** 組み立てるアプリ。`routes` は fallback を写す対象のルート（直に開く・読み直す URL）。 */
 export const DEMO_APPS = [
-	{ pkg: 'banto-hub', dir: 'hub', title: 'banto-hub（タグ登録とモニタ）', routes: ['tags'] },
+	{
+		pkg: 'banto-hub',
+		dir: 'hub',
+		title: 'banto-hub（タグ登録・モニタ・APIキー）',
+		routes: ['tags', 'api-keys']
+	},
 	{
 		pkg: 'chronogazer',
 		dir: 'chronogazer',

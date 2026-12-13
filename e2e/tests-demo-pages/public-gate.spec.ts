@@ -20,7 +20,10 @@ const APPS = [
 		name: 'Hub',
 		base: `${SITE}/hub`,
 		entry: '/tags',
-		targets: [{ path: '/tags', heading: 'タグ登録' }]
+		targets: [
+			{ path: '/tags', heading: 'タグ登録' },
+			{ path: '/api-keys', heading: 'APIキー' }
+		]
 	},
 	{
 		name: 'ChronoGazer',
@@ -68,6 +71,13 @@ async function clickOutOfScopeLink(page: Page, href: string): Promise<void> {
 		(document.querySelector('main') ?? document.body).appendChild(a);
 	}, href);
 	await page.locator('#demo-out-of-scope-link').click();
+}
+
+async function clickTarget(page: Page, path: string, selector: string, menubar = true) {
+	if (path === '/api-keys' && menubar) {
+		await page.locator('header nav').getByRole('button', { name: '管理', exact: true }).click();
+	}
+	await page.locator(selector).filter({ visible: true }).first().click();
 }
 
 for (const app of APPS) {
@@ -119,7 +129,12 @@ for (const app of APPS) {
 					const target = app.targets.find((t) => `${app.base}${t.path}` === pathname)!;
 					await open();
 					const before = traffic.documents.length;
-					await page.locator(`${surface.root} a[href="${href}"]`).first().click();
+					await clickTarget(
+						page,
+						target.path,
+						`${surface.root} a[href="${href}"]`,
+						!surface.layout
+					);
 					await expect.poll(() => new URL(page.url()).pathname.replace(/\/$/, '')).toBe(pathname);
 					await expect(
 						page.getByRole('heading', { name: target.heading, exact: true })
@@ -208,12 +223,11 @@ for (const app of APPS) {
 			// 別の画面へ動いてから最初に戻れること（ChronoGazer は 2 画面ある）。
 			const other = app.targets.find((t) => t.path !== app.entry);
 			if (other) {
-				await page
-					.locator(
-						`header a[href^="${app.base}${other.path}"], nav a[href^="${app.base}${other.path}"]`
-					)
-					.first()
-					.click();
+				await clickTarget(
+					page,
+					other.path,
+					`header a[href^="${app.base}${other.path}"], nav a[href^="${app.base}${other.path}"]`
+				);
 				await expect(page.getByRole('heading', { name: other.heading, exact: true })).toBeVisible();
 			}
 

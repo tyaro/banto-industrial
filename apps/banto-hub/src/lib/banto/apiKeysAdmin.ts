@@ -2,7 +2,7 @@
  * `admin` 限定の API キー管理クライアント（新規作成、T0-2 の
  * `apps/banto-hub/core/src/api_keys.rs`/`rest.rs` の `/api/api-keys/*` に
  * 対応）。`usersAdmin.ts`/`tagRegistryAdmin.ts` と同じ httpRequest 雛形を
- * 流用した HTTP 専用クライアント（banto-hub に Tauri/デモモードは無い）。
+ * 流用した HTTP 専用クライアント。
  *
  * `POST /api/api-keys` の応答に含まれる平文 `key` は **この応答限り**
  * （`apps/banto-hub/core/src/api_keys.rs` の doc comment 参照 - DB には
@@ -53,6 +53,7 @@ export {
 
 /** Mirrors `banto_hub_core::api_keys::ApiKeySummary`（wire は camelCase）。 */
 export interface ApiKeySummary {
+	mode: 'published' | 'legacy';
 	id: number;
 	name: string;
 	prefix: string;
@@ -75,6 +76,7 @@ export interface CreateApiKeyInput {
 
 /** Mirrors REST の `IssuedApiKeyResponse` - `key` はこの応答でしか手に入らない平文全体。 */
 export interface IssuedApiKey {
+	mode: 'published';
 	id: number;
 	name: string;
 	prefix: string;

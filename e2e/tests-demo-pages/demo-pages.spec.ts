@@ -25,7 +25,8 @@ const FOREIGN_KEYS = {
 const TARGETS = [
 	{ name: 'Hub /tags', path: `${SITE}/hub/tags`, heading: 'タグ登録' },
 	{ name: 'ChronoGazer /tags', path: `${SITE}/chronogazer/tags`, heading: '記録' },
-	{ name: 'ChronoGazer /monitor', path: `${SITE}/chronogazer/monitor`, heading: '監視' }
+	{ name: 'ChronoGazer /monitor', path: `${SITE}/chronogazer/monitor`, heading: '監視' },
+	{ name: 'Hub /api-keys', path: `${SITE}/hub/api-keys`, heading: 'APIキー' }
 ] as const;
 
 for (const target of TARGETS) {
@@ -77,6 +78,7 @@ for (const target of [TARGETS[0], TARGETS[1]]) {
 test('入口と 404.html', async ({ page }) => {
 	await page.goto(`${SITE}/`);
 	await expect(page.getByRole('link', { name: '/tags' }).first()).toBeVisible();
+	await expect(page.getByRole('link', { name: '/api-keys' })).toBeVisible();
 	await expect(page.getByRole('link', { name: '/monitor' })).toBeVisible();
 
 	// 対象外のパスは SPA として開かず、入口へのリンクだけを出す。

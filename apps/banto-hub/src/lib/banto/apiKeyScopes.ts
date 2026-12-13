@@ -101,3 +101,25 @@ export function describeApiKeyScope(
 	}
 	return `取り込み: ${connection.name}（#${id}）`;
 }
+
+/** 読み書きの制限は旧方式の表示専用。新規発行には追加権限だけを送る。 */
+export function issuanceScopes(admin: boolean, ids: readonly number[]): string[] {
+	return [...(admin ? ['admin'] : []), ...new Set(ids.map(ingestScope))];
+}
+
+export function keyPreset(scopes: readonly string[]) {
+	const ids = scopes.map(parseIngestScope).filter((id): id is number => id !== null);
+	return {
+		admin: scopes.includes('admin'),
+		ids: [...new Set(ids)],
+		obsolete: scopes.some((s) => s === 'read' || s.startsWith('read:') || s.startsWith('write:'))
+	};
+}
+
+export function legacyAccess(scopes: readonly string[]): string {
+	const read = scopes.some((s) => s === 'read' || s.startsWith('read:'));
+	const write = scopes.some((s) => s.startsWith('write:'));
+	if (read && write) return '読取り・書込み';
+	if (read) return '読取り専用';
+	return write ? '書込み専用' : '値の読み書きなし';
+}

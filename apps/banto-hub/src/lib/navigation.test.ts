@@ -103,7 +103,7 @@ describe('navItemHref（#1179 PR3b）', () => {
 
 describe('デモのビルド（docs/demo-pages-design.md §3.4）', () => {
 	it('visibleNavItems は役割によらず対象画面だけを見せる', () => {
-		expect(paths(visibleNavItems({ role: 'admin' }, true))).toEqual(['/tags']);
+		expect(paths(visibleNavItems({ role: 'admin' }, true))).toEqual(['/tags', '/api-keys']);
 		expect(paths(visibleNavItems({ role: 'viewer' }, true))).toEqual(['/tags']);
 	});
 
