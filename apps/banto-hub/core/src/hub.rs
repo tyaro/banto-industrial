@@ -601,6 +601,8 @@ pub struct TagEntry {
 #[derive(Debug, Default)]
 pub struct TagMap {
     by_external: HashMap<String, TagEntry>,
+    /// #1525: 文字列タグだけが持つ書き込み範囲と符号化。公開する TagEntry には足さない。
+    string_formats: HashMap<i64, (Option<i64>, String)>,
     /// Stable display/listing order: connection name, then group name, then
     /// tag name (design's own hub.rs sketch: "catalog の安定順(connection,
     /// group, tag の名前順)"). Each external name appears **once**.
@@ -624,6 +626,16 @@ pub struct TagMap {
 }
 
 impl TagMap {
+    pub(crate) fn matches_string_format(&self, tag: &banto_tags::Tag) -> bool {
+        tag.data_type != banto_tags::STRING_DATA_TYPE
+            || self
+                .string_formats
+                .get(&tag.id)
+                .is_some_and(|(length, encoding)| {
+                    *length == tag.string_length && *encoding == tag.string_encoding
+                })
+    }
+
     fn empty() -> Self {
         Self::default()
     }
@@ -935,7 +947,14 @@ pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_c
         }
     }
 
+    let string_formats = snapshot
+        .tags
+        .iter()
+        .filter(|tag| tag.data_type == banto_tags::STRING_DATA_TYPE)
+        .map(|tag| (tag.id, (tag.string_length, tag.string_encoding.clone())))
+        .collect();
     Ok(TagMap {
+        string_formats,
         by_external,
         ordered,
         collisions,

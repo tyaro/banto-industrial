@@ -820,3 +820,39 @@ async fn a_group_move_not_yet_in_the_catalog_reaches_neither_connection() {
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0].unit_id, "2");
 }
+
+/// #1525: catalog に公開しない書き込み範囲・符号化も、まとめ書きの事前ゲートで照合する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_batch_checks_the_applied_string_format() {
+    let env = env().await;
+    let map = env.manager.tag_map();
+    let name = env.name(env.string_tag_id).await;
+    for (change, matches) in [
+        ("string_length = 4", true),
+        ("string_length = 8", false),
+        ("string_length = 4, string_encoding = 'shift_jis'", false),
+    ] {
+        env.sql(&format!(
+            "UPDATE tags SET {change} WHERE id = {}",
+            env.string_tag_id
+        ))
+        .await;
+        let result = super::prepare_batch_entry(
+            &map,
+            &mut std::collections::HashMap::new(),
+            &env.deps(),
+            None,
+            &name,
+            Some(RequestedValue::Str("AB".into())),
+        )
+        .await;
+        if matches {
+            assert!(result.is_ok());
+        } else {
+            assert!(
+                matches!(result, Err(WriteRejection::WriteTargetChanged(_))),
+                "{change}"
+            );
+        }
+    }
+}
