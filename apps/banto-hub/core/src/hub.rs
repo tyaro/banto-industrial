@@ -598,11 +598,20 @@ pub struct TagEntry {
 
 /// Immutable snapshot of the external-name catalog, rebuilt from scratch on
 /// every [`CollectorManager::commit_catalog`] (design §4.1's "revision" is the
-/// generation counter of exactly this snapshot). Cheap to clone (wrap in
-/// `Arc`) since a REST handler reading the catalog must not block a
+/// generation counter of exactly this snapshot). Cheap to clone (shared
+/// immutable data) since a REST handler reading the catalog must not block a
 /// concurrent catalog commit.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TagMap {
+    data: Arc<CatalogData>,
+    visibility: Option<publication::Visibility>,
+}
+
+#[derive(Debug, Default)]
+struct CatalogData {
+    /// イベントの内部キー → 公開判定。イベントごとの全タグ走査を避ける。
+    group_by_tag: HashMap<i64, i64>,
+    groups: HashSet<i64>,
     by_external: HashMap<String, TagEntry>,
     /// #1525: 文字列タグだけが持つ書き込み範囲と符号化。公開する TagEntry には足さない。
     string_formats: HashMap<i64, (Option<i64>, String)>,
@@ -632,6 +641,7 @@ impl TagMap {
     pub(crate) fn matches_string_format(&self, tag: &banto_tags::Tag) -> bool {
         tag.data_type != banto_tags::STRING_DATA_TYPE
             || self
+                .data
                 .string_formats
                 .get(&tag.id)
                 .is_some_and(|(length, encoding)| {
@@ -644,28 +654,40 @@ impl TagMap {
     }
 
     pub fn get(&self, external_name: &str) -> Option<&TagEntry> {
-        self.by_external.get(external_name)
+        self.data
+            .by_external
+            .get(external_name)
+            .filter(|entry| self.group_visible(entry.ids.1))
     }
 
     /// Every entry, in the stable catalog order.
     pub fn iter(&self) -> impl Iterator<Item = &TagEntry> {
-        self.ordered
+        self.data
+            .ordered
             .iter()
-            .filter_map(move |name| self.by_external.get(name))
+            .filter_map(move |name| self.get(name))
     }
 
     pub fn len(&self) -> usize {
-        self.ordered.len()
+        if self.visibility.is_some() {
+            self.iter().count()
+        } else {
+            self.data.ordered.len()
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ordered.is_empty()
+        self.iter().next().is_none()
     }
 
     /// External names shared by more than one tag (#635). Only the last tag
     /// of each collision (catalog order) is reachable by its external name.
     pub fn collisions(&self) -> &[ExternalNameCollision] {
-        &self.collisions
+        if self.visibility.is_some() {
+            &[]
+        } else {
+            &self.data.collisions
+        }
     }
 
     /// Test-only builder helper: insert one entry directly, bypassing
@@ -676,8 +698,11 @@ impl TagMap {
     /// (production code only ever builds one from the registry).
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, entry: TagEntry) {
-        self.ordered.push(entry.external_name.clone());
-        self.by_external.insert(entry.external_name.clone(), entry);
+        let data = Arc::get_mut(&mut self.data).expect("test builder needs unique ownership");
+        data.group_by_tag.insert(entry.ids.2, entry.ids.1);
+        data.groups.insert(entry.ids.1);
+        data.ordered.push(entry.external_name.clone());
+        data.by_external.insert(entry.external_name.clone(), entry);
     }
 }
 
@@ -925,8 +950,8 @@ pub fn new_external_name_collisions(
 /// lines (the Hub keeps running - 2026-10-17 オーナー決定). A collision
 /// already present in the catalog being replaced is not repeated.
 fn warn_external_name_collisions(old: &TagMap, new: &TagMap) {
-    for collision in &new.collisions {
-        if !old.collisions.contains(collision) {
+    for collision in new.collisions() {
+        if !old.collisions().contains(collision) {
             crate::hub_log::log_err_line(&collision.warning_line());
         }
     }
@@ -957,10 +982,15 @@ pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_c
         .map(|tag| (tag.id, (tag.string_length, tag.string_encoding.clone())))
         .collect();
     Ok(TagMap {
-        string_formats,
-        by_external,
-        ordered,
-        collisions,
+        visibility: None,
+        data: Arc::new(CatalogData {
+            group_by_tag: by_external.values().map(|t| (t.ids.2, t.ids.1)).collect(),
+            groups: by_external.values().map(|t| t.ids.1).collect(),
+            string_formats,
+            by_external,
+            ordered,
+            collisions,
+        }),
     })
 }
 

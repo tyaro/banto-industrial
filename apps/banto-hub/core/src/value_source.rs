@@ -75,7 +75,7 @@ fn effective_simulation_for_tag_inner(
                 .referenced_tags(&entry.external_name)
                 .map(|inputs| {
                     inputs.iter().any(|name| {
-                        map.get(name)
+                        map.computation_input(name)
                             .map(|input| {
                                 effective_simulation_for_tag_inner(
                                     input, runtime, map, computed, visited,

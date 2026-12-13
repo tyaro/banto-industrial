@@ -134,24 +134,20 @@ pub(super) fn effective_simulation_for_connection(
 
 /// `GET /api/v1/tags`・管理系 `GET /api/tag-catalog`（[`admin_tag_catalog`]、
 /// ローカル管理モード対応・設計 §5.6・2026-08-31 オーナー決定「案A」の続き）が
-/// 共有する本体。**API キー・セッション token のいずれでも、収集状態を
-/// 問わず常に全タグを返す**（2026-09-14/15 オーナー決定 #335 - 接続単位の
-/// simulation 設定済み PLC タグも computed タグも、catalog からは一切
-/// 隠さない。「WS/gRPC では購読できるのに catalog からは発見できない」と
-/// いう不整合を解消するための決定であり、以前ここにあった
-/// `api_key_external_output_allowed`（API キー要求だけシミュレーション系
-/// タグを除外していた関数、および呼び出し元だったこの関数の
-/// `api_key_request` 引数）は撤去済み。2026-09-15 オーナー決定（「外部出力を
-/// PLC への出力と勘違いしていた」）でさらに、[`v1_values`]・
-/// [`v1_value_single`]・[`v1_value_read_now`]の run 単位 AllSimulation
-/// ゲートも撤去した - 外部への読み取り出力はシミュレーションで一切
-/// ゲートしない（catalog は元々ゲート対象外だった）。
-///
-/// `map` と `revision` は [`CollectorManager::catalog_with_revision`] で 1 回の
+/// 共有する本体。API キーでは REST で公開したグループだけを列挙する。
+/// read スコープやシミュレーション設定では catalog を絞らない（#335）。
+/// `map` と `revision` は [`CollectorManager::rest_catalog`] で 1 回の
 /// lock から読む（#682 PR-H）- 別々に読むと commit を挟んで（旧 map, 新
 /// revision）の応答になりうる。
-pub(super) fn build_catalog_response(state: &TagSpaceState, query: &TagsQuery) -> CatalogResponse {
-    let (map, revision) = state.manager.catalog_with_revision();
+pub(super) fn build_catalog_response(
+    state: &TagSpaceState,
+    query: &TagsQuery,
+    api_key: bool,
+) -> CatalogResponse {
+    let view = state.manager.rest_catalog(api_key);
+    let map = view.as_map();
+    let revision = view.revision();
+    let restricted = map.restricted();
     let runtime = state.controller.status();
     let tags: Vec<CatalogTagEntry> = map
         .iter()
@@ -169,7 +165,15 @@ pub(super) fn build_catalog_response(state: &TagSpaceState, query: &TagsQuery) -
                 .map(|g| g == entry.group)
                 .unwrap_or(true)
         })
-        .map(|entry| CatalogTagEntry::from_runtime(entry, &runtime, &map, &state.computed))
+        .map(|entry| {
+            let mut tag = CatalogTagEntry::from_runtime(entry, &runtime, map, &state.computed);
+            // 式には非公開の入力名が含まれうる。plan は catalog と別に更新されるため
+            // 参照先の確認に流用せず、公開を制限している間は式の本文を伏せる。
+            if restricted {
+                tag.entry.expression = None;
+            }
+            tag
+        })
         .collect();
     CatalogResponse {
         revision,
@@ -182,13 +186,8 @@ pub(super) fn build_catalog_response(state: &TagSpaceState, query: &TagsQuery) -
 /// `GET /api/v1/tags` ハンドラ本体 - catalog: `{ "revision", "run_id",
 /// "collection_mode", "tags": [CatalogTagEntry...] }`,
 /// optionally filtered by `?connection=`/`?group=` (matched against the
-/// entry's connection/group *name*, design §5.1's route table). API-key
-/// requests see exactly the same tags as session/admin requests（2026-09-14
-/// オーナー決定 #335、[`build_catalog_response`]のdoc comment参照）。
-/// ロジックは[`build_catalog_response`]側にあり、ここでは`ctx`を受け取る
-/// だけ（catalog は API キー・セッションの別を判定しない） - 管理系の
-/// [`admin_tag_catalog`]も同じ関数を呼ぶ（二重管理を避けるための分離、
-/// `compute_status`/[`v1_status`]と同じ構成）。
+/// entry's connection/group *name*, design §5.1's route table).
+/// 管理画面のセッションは全グループを参照できる。
 #[utoipa::path(
     get,
     path = "/api/v1/tags",
@@ -202,9 +201,9 @@ pub(super) fn build_catalog_response(state: &TagSpaceState, query: &TagsQuery) -
 async fn v1_tags(
     State(state): State<TagSpaceState>,
     Query(query): Query<TagsQuery>,
-    _ctx: Option<Extension<ApiKeyContext>>,
+    ctx: Option<Extension<ApiKeyContext>>,
 ) -> Json<CatalogResponse> {
-    Json(build_catalog_response(&state, &query))
+    Json(build_catalog_response(&state, &query, ctx.is_some()))
 }
 
 /// One `/api/v1/values*` entry's wire shape (design §5.1's route table:
@@ -328,10 +327,12 @@ async fn v1_values(
     ctx: Option<Extension<ApiKeyContext>>,
 ) -> Response {
     // #682 PR-H: 応答の `revision` は `map` と同じ lock の読みから取る。
-    let (map, revision) = state.manager.catalog_with_revision();
+    let view = state.manager.rest_catalog(ctx.is_some());
+    let map = view.as_map();
+    let revision = view.revision();
     let runtime = state.controller.status();
 
-    let names = match resolve_value_names(&map, &query) {
+    let names = match resolve_value_names(map, &query) {
         Ok(names) => names,
         Err(unknown) => {
             return (
@@ -361,7 +362,7 @@ async fn v1_values(
     };
 
     Json(build_values_response(
-        &state, &map, revision, &runtime, names,
+        &state, map, revision, &runtime, names,
     ))
     .into_response()
 }
@@ -478,7 +479,8 @@ async fn v1_value_single(
     Path(tag): Path<String>,
     ctx: Option<Extension<ApiKeyContext>>,
 ) -> Response {
-    let map = state.manager.tag_map();
+    let view = state.manager.rest_catalog(ctx.is_some());
+    let map = view.as_map();
     let Some(entry) = map.get(&tag) else {
         return ApiError(BantoError::NotFound {
             resource: "tags".to_string(),
@@ -503,7 +505,7 @@ async fn v1_value_single(
             &server_store,
             now_ms,
             &runtime,
-            &map,
+            map,
             &state.computed,
         ),
         &runtime,
@@ -582,7 +584,8 @@ async fn v1_value_read_now(
     Path(tag): Path<String>,
     ctx: Option<Extension<ApiKeyContext>>,
 ) -> Response {
-    let map = state.manager.tag_map();
+    let view = state.manager.rest_catalog(ctx.is_some());
+    let map = view.as_map();
     if map.get(&tag).is_none() {
         return ApiError(BantoError::NotFound {
             resource: "tags".to_string(),
@@ -595,7 +598,7 @@ async fn v1_value_read_now(
             return forbidden_response();
         }
     }
-    match crate::read_path::execute_read_now(&state.manager, &tag).await {
+    match crate::read_path::execute_read_now_in(&state.manager, &tag, map).await {
         Ok(value) => {
             let now_ms = state.manager.clock().now_ms();
             Json(ReadNowResponse::from_value(tag, value.value, now_ms)).into_response()
@@ -1194,8 +1197,38 @@ pub(crate) async fn compute_status(state: &TagSpaceState) -> Result<StatusRespon
     responses((status = 200, description = "サーバー状態", body = StatusResponse)),
     tag = "tag-space",
 )]
-async fn v1_status(State(state): State<TagSpaceState>) -> Result<Json<StatusResponse>, ApiError> {
-    Ok(Json(compute_status(&state).await?))
+async fn v1_status(
+    State(state): State<TagSpaceState>,
+    ctx: Option<Extension<ApiKeyContext>>,
+) -> Result<Json<StatusResponse>, ApiError> {
+    let mut status = compute_status(&state).await?;
+    let view = state.manager.rest_catalog(ctx.is_some());
+    let map = view.as_map();
+    if map.restricted() {
+        // 接続の稼働情報は残す。グループに帰属できない自由記述は非公開名を含みうる。
+        status.last_runtime_error = None;
+        status.last_config_error = None;
+        for source in &mut status.db_source {
+            source
+                .groups
+                .retain(|group| map.group_visible(group.group_id));
+            for group in &mut source.groups {
+                group.last_error = None;
+            }
+            source.last_error = None;
+            source.last_restart_reason = None;
+        }
+        for ingest in &mut status.ingest {
+            ingest.link_detail = None;
+            ingest.unknown_keys.clear();
+            ingest.sender_status = None;
+        }
+        // Sink の id は収集グループとは別の名前空間。
+        for group in &mut status.sink.groups {
+            group.last_error = None;
+        }
+    }
+    Ok(Json(status))
 }
 
 // --- /api/v1/* 認証: API キー + セッション bearer 併用（設計 §5.6・T0-2） ---

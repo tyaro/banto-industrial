@@ -40,12 +40,59 @@ pub(super) async fn load(pool: &sqlx::SqlitePool) -> Result<Stops, BantoError> {
     Ok(stops)
 }
 
+/// catalog の実体は共有し、購読の tick ごとに絞り込んだ全件を複製しない。
+#[derive(Clone, Debug)]
+pub(super) struct Visibility {
+    stops: Arc<Stops>,
+    route: Route,
+}
+
+impl TagMap {
+    pub(super) fn project(&self, stops: &Arc<Stops>, route: Option<Route>) -> Self {
+        Self {
+            data: self.data.clone(),
+            visibility: route.map(|route| Visibility {
+                stops: stops.clone(),
+                route,
+            }),
+        }
+    }
+
+    pub(crate) fn group_visible(&self, id: i64) -> bool {
+        self.visibility.as_ref().is_none_or(|v| {
+            v.stops
+                .get(&id)
+                .is_some_and(|routes| !routes.contains(&v.route))
+        })
+    }
+
+    /// 内部の計算・シミュレーション判定は非公開の入力も使う。
+    pub(crate) fn computation_input(&self, name: &str) -> Option<&TagEntry> {
+        self.data.by_external.get(name)
+    }
+
+    pub(crate) fn restricted(&self) -> bool {
+        self.visibility.as_ref().is_some_and(|v| {
+            v.stops.values().any(|routes| routes.contains(&v.route))
+                || self.data.groups.iter().any(|id| !self.group_visible(*id))
+        })
+    }
+
+    /// キーから逆引きできない過去のイベントは、非公開グループがあれば外に出さない。
+    pub(crate) fn event_visible(&self, key: Option<&str>) -> bool {
+        key.is_none_or(|key| {
+            key.strip_prefix("tag:")
+                .and_then(|id| id.parse::<i64>().ok())
+                .and_then(|id| self.data.group_by_tag.get(&id))
+                .is_some_and(|id| self.group_visible(*id))
+        })
+    }
+}
+
 /// 取得時点の catalog・公開設定とその版をひと組で保持する。
 #[derive(Clone)]
 pub struct Published {
-    map: Arc<TagMap>,
-    stops: Arc<Stops>,
-    route: Route,
+    map: TagMap,
     revision: u64,
 }
 
@@ -54,28 +101,32 @@ impl Published {
         self.revision
     }
 
-    fn visible(&self, tag: &TagEntry) -> bool {
-        self.stops
-            .get(&tag.ids.1)
-            .is_some_and(|routes| !routes.contains(&self.route))
+    pub(crate) fn as_map(&self) -> &TagMap {
+        &self.map
     }
 
     pub fn get(&self, name: &str) -> Option<&TagEntry> {
-        self.map.get(name).filter(|tag| self.visible(tag))
+        self.map.get(name)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &TagEntry> {
-        self.map.iter().filter(|tag| self.visible(tag))
+        self.map.iter()
     }
 }
 
 impl CollectorManager {
     pub fn published(&self, route: Route) -> Published {
+        self.project_catalog(Some(route))
+    }
+
+    pub(crate) fn rest_catalog(&self, api_key: bool) -> Published {
+        self.project_catalog(api_key.then_some(Route::Rest))
+    }
+
+    fn project_catalog(&self, route: Option<Route>) -> Published {
         let inner = self.inner.lock().expect("hub state lock poisoned");
         Published {
-            map: inner.map.clone(),
-            stops: inner.publication.clone(),
-            route,
+            map: inner.map.project(&inner.publication, route),
             revision: inner.revision,
         }
     }

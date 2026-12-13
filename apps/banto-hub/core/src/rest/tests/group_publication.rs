@@ -1,4 +1,4 @@
-//! 段 1a: 公開設定の管理 API。外部の経路への適用は後続の段で確かめる。
+//! 公開設定の管理 API と外部経路への適用。
 
 use super::common::*;
 use crate::db::Db;
@@ -246,4 +246,119 @@ async fn concurrent_publication_updates_preserve_commit_order_and_delete_leaves_
         admin_get(&env.router, &path, &env.admin_token).await.0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn rest_publication_hides_names_values_and_events_but_not_from_sessions() {
+    let env = test_env().await;
+    let path = fixture(&env).await;
+    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "read", &["read"]).await;
+    let key = issued["key"].as_str().unwrap();
+    let catalog = env.manager.tag_map();
+    let hidden = catalog.get("line1.fast.temp01").unwrap();
+    let shown = catalog.get("line2.slow.press01").unwrap();
+    for entry in [shown, hidden] {
+        sqlx::query("INSERT INTO collect_events(ts,kind,tag_key,value,detail) VALUES (1,'threshold_entered',?,42,'line1.fast.temp01')")
+            .bind(&entry.tag_key).execute(&env.pool).await.unwrap();
+    }
+    assert_eq!(
+        admin_put(&env.router, &path, &env.admin_token, routes(false, true))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let filtered = env.manager.rest_catalog(true);
+    assert_eq!(filtered.as_map().len(), 1);
+    assert!(!filtered.as_map().is_empty());
+    for name in ["tags", "values"] {
+        let url = format!("/api/v1/{name}");
+        let (status, body) = v1_get(&env.router, key, &url).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[name].as_array().unwrap().len(), 1);
+        assert!(body.to_string().contains("line2.slow.press01"));
+        assert!(!body.to_string().contains("line1.fast"));
+        assert_eq!(
+            v1_get(&env.router, &env.admin_token, &url).await.1[name]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+    for suffix in ["", "/read-now"] {
+        let url = format!("/api/v1/values/line1.fast.temp01{suffix}");
+        assert_eq!(
+            v1_get(&env.router, key, &url).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let (status, body) = v1_get(
+        &env.router,
+        key,
+        "/api/v1/values?tags=line2.slow.press01,line1.fast.temp01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({"error":"unknown_tag","tags":["line1.fast.temp01"]})
+    );
+    let (_, events) = v1_get(&env.router, key, "/api/v1/events?limit=1").await;
+    assert_eq!(events["events"].as_array().unwrap().len(), 1);
+    assert_eq!(events["events"][0]["tag_key"], shown.tag_key);
+    assert!(!events.to_string().contains("line1.fast"));
+    assert!(v1_get(&env.router, &env.admin_token, "/api/v1/events")
+        .await
+        .1
+        .to_string()
+        .contains("line1.fast"));
+}
+
+#[tokio::test]
+async fn live_subscription_drops_hidden_ids_and_refeeds_unchanged_values_after_republish() {
+    use crate::subscribe_core::{self, Mode, Subscription, TagPattern};
+    let env = test_env().await;
+    let path = fixture(&env).await;
+    let tag = "line1.fast.temp01";
+    let id = env.manager.tag_map().get(tag).unwrap().ids.2;
+    let store = env.manager.server_store();
+    for pattern in [
+        TagPattern::All,
+        TagPattern::Ids([id].into()),
+        TagPattern::Exact(tag.to_string()),
+    ] {
+        let mut sub = Subscription {
+            patterns: vec![pattern],
+            mode: Mode::OnChange,
+            last: Default::default(),
+            next_due_ms: 0,
+        };
+        let tick = |sub: &mut Subscription| {
+            subscribe_core::evaluate(
+                sub,
+                env.manager.rest_catalog(true).as_map(),
+                None,
+                &store,
+                100,
+                None,
+            )
+        };
+        assert!(tick(&mut sub).unwrap().iter().any(|v| v.id == id));
+        assert_eq!(
+            admin_put(&env.router, &path, &env.admin_token, routes(false, true))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert!(tick(&mut sub).is_none());
+        assert!(!sub.last.contains_key(tag));
+        assert_eq!(
+            admin_put(&env.router, &path, &env.admin_token, routes(true, true))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert!(tick(&mut sub).unwrap().iter().any(|v| v.id == id));
+        assert!(tick(&mut sub).is_none());
+    }
 }

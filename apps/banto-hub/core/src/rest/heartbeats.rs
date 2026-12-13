@@ -153,7 +153,9 @@ pub(super) async fn heartbeats_list(
         Ok(viewer) => viewer,
         Err(resp) => return resp,
     };
-    let map = state.manager.tag_map();
+    let map = state
+        .manager
+        .rest_catalog(matches!(&viewer, Viewer::ApiKey(_)));
     let heartbeats = state.write_audit.heartbeats();
     let mut entries: Vec<HeartbeatEntry> = Vec::new();
     for entry in map

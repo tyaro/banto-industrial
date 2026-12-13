@@ -151,8 +151,16 @@ pub async fn execute_read_now(
     manager: &CollectorManager,
     tag: &str,
 ) -> Result<ReadNowValue, ReadNowRejection> {
+    execute_read_now_in(manager, tag, &manager.tag_map()).await
+}
+
+/// REST は公開・スコープの検証に使った同一の snapshot で解決する。
+pub(crate) async fn execute_read_now_in(
+    manager: &CollectorManager,
+    tag: &str,
+    map: &crate::hub::TagMap,
+) -> Result<ReadNowValue, ReadNowRejection> {
     // gate 1: catalog 解決
-    let map = manager.tag_map();
     let Some(entry) = map.get(tag).cloned() else {
         return Err(ReadNowRejection::NotFound);
     };

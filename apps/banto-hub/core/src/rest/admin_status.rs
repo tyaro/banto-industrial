@@ -617,7 +617,7 @@ async fn admin_tag_catalog(
     State(state): State<TagSpaceState>,
     Query(query): Query<TagsQuery>,
 ) -> Json<AdminCatalogResponse> {
-    Json(build_catalog_response(&state, &query).into())
+    Json(build_catalog_response(&state, &query, false).into())
 }
 
 /// [`admin_status`]・[`admin_values`]・[`admin_tag_catalog`]用ルーター -
@@ -806,11 +806,19 @@ pub(super) struct EventsResponse {
 pub(super) async fn v1_events(
     State(state): State<TagSpaceState>,
     Query(query): Query<EventsQuery>,
+    ctx: Option<axum::Extension<super::ApiKeyContext>>,
 ) -> Result<Json<EventsResponse>, ApiError> {
     let from_ms = query.from_ms.unwrap_or(0);
     let to_ms = query.to_ms.unwrap_or(i64::MAX);
     let limit = query.limit.unwrap_or(100).clamp(1, 1000);
 
+    let view = state.manager.rest_catalog(ctx.is_some());
+    let restricted = view.as_map().restricted();
+    // LIMIT より先に対象を絞る。DB の tags は適用前の可能性があるので、公開済み
+    // snapshot の内部キーをまとめて渡す（SQLite のパラメーター数上限も避ける）。
+    let allowed = restricted.then(|| {
+        serde_json::json!(view.iter().map(|t| &t.tag_key).collect::<Vec<_>>()).to_string()
+    });
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
         i64,
@@ -822,10 +830,14 @@ pub(super) async fn v1_events(
         Option<f64>,
         Option<String>,
     )> = sqlx::query_as(
-        "SELECT id, ts, kind, connection_key, tag_key, level, value, detail          FROM collect_events WHERE ts >= ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT ?",
+        "SELECT id, ts, kind, connection_key, tag_key, level, value, detail
+         FROM collect_events WHERE ts >= ?1 AND ts <= ?2
+         AND (?3 IS NULL OR tag_key IS NULL OR tag_key IN (SELECT value FROM json_each(?3)))
+         ORDER BY ts DESC, id DESC LIMIT ?4",
     )
     .bind(from_ms)
     .bind(to_ms)
+    .bind(allowed)
     .bind(limit)
     .fetch_all(&state.manager.pool())
     .await
@@ -842,7 +854,7 @@ pub(super) async fn v1_events(
                 tag_key,
                 level,
                 value,
-                detail,
+                detail: if restricted { None } else { detail },
             },
         )
         .collect();
