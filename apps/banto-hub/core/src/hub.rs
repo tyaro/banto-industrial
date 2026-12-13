@@ -206,6 +206,9 @@
 //! に移った - このモジュールの doc 冒頭「broker セッションの削除同期
 //! （T7-2）」参照。
 
+pub mod publication;
+pub use publication::{Published, Route};
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -975,6 +978,7 @@ pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_c
 /// different (async-aware) lock.
 struct Inner {
     map: Arc<TagMap>,
+    publication: Arc<publication::Stops>,
     revision: u64,
     running_revision: u64,
     last_error: Option<String>,
@@ -1284,6 +1288,7 @@ impl CollectorManager {
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
                 map: Arc::new(TagMap::empty()),
+                publication: Arc::default(),
                 revision: 0,
                 running_revision: 0,
                 last_error: None,
@@ -2349,6 +2354,13 @@ impl CollectorManager {
             return Err(message);
         }
 
+        // 起動・通常の反映・ロールバックの全てで公開設定も読み直す。
+        // PUT と同じ rebuild_lock の下。読み込み失敗を「全経路公開」にしない。
+        let publication = publication::load(&self.pool).await.map_err(|err| {
+            let message = format!("グループの公開設定を読めません: {err}");
+            self.set_last_error(message.clone());
+            message
+        })?;
         self.computed.commit(computed_plan);
         self.db_source.commit(db_source_plan);
         self.ingest.commit(snapshot);
@@ -2360,6 +2372,7 @@ impl CollectorManager {
                 .observe_catalog(&inner.map, &new_map, self.clock.now_ms());
             warn_external_name_collisions(&inner.map, &new_map);
             inner.map = Arc::new(new_map);
+            inner.publication = Arc::new(publication);
             inner.revision += 1;
             inner.last_error = None;
             inner.revision
@@ -2880,6 +2893,62 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publication_is_scoped_by_route_and_group_id_and_survives_catalog_reload() {
+        let (_dir, manager, pool) = manager_env().await;
+        seed_running_simulation(&pool).await;
+        sqlx::query("UPDATE plc_connections SET name = 'other'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        seed_running_simulation(&pool).await;
+        let snapshot = RegistrySnapshot::load(&pool).await.unwrap();
+        manager.commit_catalog(&snapshot).await.unwrap();
+        let original = manager.published(Route::Rest);
+        assert_eq!(original.iter().count(), 2);
+        let first = original.get("other.g.t").unwrap().ids;
+        let second = original.get("prune.g.t").unwrap().ids;
+
+        sqlx::query(
+            "INSERT INTO hub_group_publication(group_id,route) VALUES(?, 'rest'), (?, 'mqtt')",
+        )
+        .bind(first.1)
+        .bind(second.1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        manager.commit_catalog(&snapshot).await.unwrap();
+        let rest = manager.published(Route::Rest);
+        assert_eq!(rest.revision(), original.revision() + 1);
+        assert_eq!(original.iter().count(), 2, "old view is immutable");
+        assert!(rest.get("other.g.t").is_none());
+        assert_eq!(rest.iter().map(|t| t.ids).collect::<Vec<_>>(), vec![second]);
+        assert!(manager.published(Route::Mqtt).get("prune.g.t").is_none());
+        assert_eq!(manager.published(Route::Grpc).iter().count(), 2);
+        assert_eq!(manager.tag_map().len(), 2, "admin still sees all tags");
+
+        manager
+            .collection_groups()
+            .cascade_delete(first.1)
+            .await
+            .unwrap();
+        manager
+            .plc_connections()
+            .cascade_delete(second.0)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hub_group_publication")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        // 適用失敗で削除前の catalog に戻っても、消えたグループの公開は再開しない。
+        manager.commit_catalog(&snapshot).await.unwrap();
+        assert_eq!(manager.published(Route::Rest).iter().count(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
