@@ -401,6 +401,20 @@ pub(crate) fn collisions_on(dir: &ManagedDir) {
     );
 }
 
+#[test]
+fn protected_atomic_writes_never_fall_back_to_plain_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = open_root(&plain_spec(dir.path().join("root"))).unwrap();
+    let folder = root.as_dir();
+    for result in [
+        folder.write_atomic_service_only("secret", b"x"),
+        folder.write_atomic_users_read("public", b"x"),
+    ] {
+        assert!(matches!(result, Err(SafeRootError::UnsupportedPlatform)));
+    }
+    assert!(folder.list().unwrap().is_empty());
+}
+
 /// 宛先がフォルダなら名前の付け替えは失敗し、一時ファイルを残さない（Plain の `rename` も同じ）。
 #[test]
 fn write_atomic_onto_a_directory_fails_without_leaving_a_temp_file() {

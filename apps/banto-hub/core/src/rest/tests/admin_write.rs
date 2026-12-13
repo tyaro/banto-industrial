@@ -212,6 +212,45 @@ async fn a_login_session_reads_the_target_then_writes_and_is_audited_as_the_acco
         ("rejected", Some("write_target_changed"))
     );
 
+    // 成功も拒否も認可時の UID を持つ。書き込み一覧・統合ログから同じ人の操作を追える。
+    let uid: String =
+        sqlx::query_scalar("SELECT account_uid FROM users WHERE username = 'testadmin'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let (status, list) = admin_post(
+        &env.router,
+        "/api/write-audit/list",
+        &env.admin_token,
+        json!({ "filters": [{"field":"actorUid", "op":"eq", "value":uid}] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["totalCount"], 2, "{list}");
+    let writes = list["rows"].as_array().unwrap();
+    assert_eq!(writes.len(), 2);
+    assert!(writes.iter().all(|row| row["actorUid"] == uid));
+    let (status, feed) = admin_get(&env.router, "/api/log-feed", &env.admin_token).await;
+    assert_eq!(status, StatusCode::OK, "{feed}");
+    let entries = feed["entries"].as_array().unwrap();
+    for row in writes {
+        assert!(
+            entries.iter().any(|entry| entry["source"] == "write"
+                && entry["id"] == row["id"]
+                && entry["actor_uid"] == uid),
+            "{feed}"
+        );
+    }
+    // 受付を有効にした操作の監査にも同じ UID が入っている。
+    assert!(
+        entries.iter().any(|entry| entry["source"] == "operation"
+            && entry["resource"] == "write_control"
+            && entry["action"] == "enable"
+            && entry["actor_username"] == "testadmin"
+            && entry["actor_uid"] == uid),
+        "{feed}"
+    );
+
     // 関門(書き込み不可)は外部の口と同じコードと状態。GET は理由を出す。
     let (status, view) = admin_get(
         &env.router,

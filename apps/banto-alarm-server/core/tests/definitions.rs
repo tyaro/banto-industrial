@@ -23,25 +23,21 @@ use std::time::Duration;
 use banto_alarm::{Quality, TagValue};
 use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+mod issuer;
 use banto_alarm_server_core::hub;
 use banto_alarm_server_core::hub::{
     HubFeed, HubFeedState, HubIdProbe, HubLink, HubLinkError, HubLinkFactory, TagReading,
 };
 use banto_alarm_server_core::runtime::{
-    self, AlarmInput, AlarmRuntime, Applier, ApplyCommand, ApplyMode, Clock, HubConnection,
-    HubValue, Precondition,
+    self, AckActor, AlarmInput, AlarmRuntime, Applier, ApplyCommand, ApplyMode, Clock,
+    HubConnection, HubValue, Precondition,
 };
-use banto_alarm_server_core::{start, start_with_hub_links, store, Config, RunningServer};
+use banto_alarm_server_core::{store, Config};
+use issuer::{start, start_with_hub_links, RunningServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
 
-const ADMIN: NewAdmin<'static> = NewAdmin {
-    username: "owner",
-    password: "owner-password-1",
-    display_name: "管理者",
-};
 const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
 const PATH: &str = "/api/v1/definitions/hub-a";
 const WAIT: Duration = Duration::from_secs(10);
@@ -133,36 +129,15 @@ async fn login(addr: SocketAddr, username: &str, password: &str) -> String {
     reply.body["token"].as_str().unwrap().to_owned()
 }
 
-/// viewer の利用者 `username` を作り、`permissions` を付けてログインする。
-async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str]) -> String {
-    let password = format!("{username}-password-1");
-    let reply = call(
-        addr,
-        "POST",
-        "/api/users",
-        admin,
-        &[],
-        Some(&json!({
-            "username": username, "password": password,
-            "displayName": username, "role": "viewer",
-        })),
+/// 発行元で権限を付けてから警報サーバーにログインする。
+async fn user(server: &RunningServer, username: &str, permissions: &[&str]) -> String {
+    server.issuer.create(username, permissions).await;
+    login(
+        server.local_addr(),
+        username,
+        &format!("{username}-password-1"),
     )
-    .await;
-    assert_eq!(reply.code, 200, "{}", reply.body);
-    let id = reply.body["id"].as_i64().unwrap();
-    let reply = call(
-        addr,
-        "PUT",
-        &format!("/api/users/{id}"),
-        admin,
-        &[],
-        Some(&json!({
-            "displayName": username, "role": "viewer", "permissions": permissions,
-        })),
-    )
-    .await;
-    assert_eq!(reply.code, 200, "{}", reply.body);
-    login(addr, username, &password).await
+    .await
 }
 
 async fn read_key(addr: SocketAddr, admin: &str) -> String {
@@ -181,7 +156,6 @@ async fn read_key(addr: SocketAddr, admin: &str) -> String {
 
 /// 管理者と、`alarm.read`＋`alarm.ack`＋`alarm.define` の `eng`（適用する人）。
 async fn setup(dir: &Path) -> (RunningServer, String, String) {
-    run_create_admin(dir, ADMIN).await.unwrap();
     let server = start(config(dir)).await.unwrap();
     let (admin, eng) = users(&server).await;
     (server, admin, eng)
@@ -189,14 +163,8 @@ async fn setup(dir: &Path) -> (RunningServer, String, String) {
 
 async fn users(server: &RunningServer) -> (String, String) {
     let addr = server.local_addr();
-    let admin = login(addr, ADMIN.username, ADMIN.password).await;
-    let eng = user(
-        addr,
-        &admin,
-        "eng",
-        &["alarm.read", "alarm.ack", "alarm.define"],
-    )
-    .await;
+    let admin = login(addr, issuer::OWNER, issuer::PASSWORD).await;
+    let eng = user(server, "eng", &["alarm.read", "alarm.ack", "alarm.define"]).await;
     (admin, eng)
 }
 
@@ -526,7 +494,7 @@ async fn only_a_session_with_alarm_define_applies_and_another_project_is_refused
     let (server, admin, eng) = setup(dir.path()).await;
     let addr = server.local_addr();
     let key = read_key(addr, &admin).await;
-    let reader = user(addr, &admin, "reader", &["alarm.read"]).await;
+    let reader = user(&server, "reader", &["alarm.read"]).await;
     let first = body("project-a", 1, &json!([bit("alarm-1", "T1")]));
 
     // API キー（alarm.read だけ。定義のスコープは作らない）・alarm.define の無い利用者・
@@ -724,9 +692,13 @@ async fn only_a_round_that_is_active_or_unacked_writes_ended_when_definitions_ch
                 condition: id.into(),
                 occurrence: c["occurrence"].as_str().unwrap().into(),
                 recurrence: u32::try_from(c["recurrence"].as_u64().unwrap()).unwrap(),
-                user: "op".into(),
-                account_id: None,
-                account_uid: None,
+                actor: AckActor::Session {
+                    user: "op".into(),
+                    account_id: None,
+                    account_uid: "0123456789abcdef0123456789abcdef".into(),
+                    terminal: None,
+                }
+                .into(),
             })
             .await
             .unwrap();
@@ -807,9 +779,13 @@ async fn ended_with_other_alarms_delay_settled(
             condition: "alarm-1".into(),
             occurrence: c["occurrence"].as_str().unwrap().into(),
             recurrence: u32::try_from(c["recurrence"].as_u64().unwrap()).unwrap(),
-            user: "op".into(),
-            account_id: None,
-            account_uid: None,
+            actor: AckActor::Session {
+                user: "op".into(),
+                account_id: None,
+                account_uid: "0123456789abcdef0123456789abcdef".into(),
+                terminal: None,
+            }
+            .into(),
         })
         .await
         .unwrap();
@@ -1018,7 +994,6 @@ fn display_of(snap: &Value, id: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_tag_rebuilds_the_subscription_and_the_same_tags_are_sent_again() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     definitions::seed(
         dir.path(),
         "hub-a",
@@ -1100,7 +1075,6 @@ impl HubIdProbe for GatedProbe {
 #[tokio::test(flavor = "multi_thread")]
 async fn rebuilding_the_subscription_first_makes_the_engine_disconnected_and_drops_the_old_delay() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     // alarm-1 は T1 が 1 の間、上限の遅延を待つ（試験の間は満了しない）。
     let mut delayed = bit("alarm-1", "T1");
     delayed["onDelayMs"] = json!(600_000);
@@ -1218,7 +1192,6 @@ async fn wait_until(what: &str, check: impl Fn() -> bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_old_subscription_cannot_feed_the_new_definitions_while_it_closes() {
     let dir = tempfile::tempdir().unwrap();
-    run_create_admin(dir.path(), ADMIN).await.unwrap();
     definitions::seed(
         dir.path(),
         "hub-a",
@@ -1343,7 +1316,7 @@ async fn an_apply_handled_before_the_supervisor_starts_still_builds_the_subscrip
             precondition: Precondition::NoneApplied,
             applier: Applier {
                 username: "eng".into(),
-                account_id: 1,
+                account_id: None,
                 account_uid: "account-1".into(),
             },
             mode: ApplyMode::Apply,
@@ -1479,7 +1452,7 @@ fn command(revision: u64, list: &Value, precondition: Precondition) -> ApplyComm
         precondition,
         applier: Applier {
             username: "eng".into(),
-            account_id: 1,
+            account_id: None,
             account_uid: "account-1".into(),
         },
         mode: ApplyMode::Apply,
@@ -1833,11 +1806,11 @@ async fn a_takeover_ends_every_round_and_judges_the_new_project_from_initial_val
     .await
     .unwrap();
     pool.close().await;
-    assert!(account_id.is_some());
-    assert!(account_uid.is_some_and(|uid| !uid.is_empty()));
+    assert_eq!(account_id, None);
 
     // 再起動の後も新しい Project の定義と回で判定が続く。
     let server = start(config(dir.path())).await.unwrap();
+    assert_eq!(account_uid, server.issuer.account("eng").await.account_uid);
     let addr = server.local_addr();
     let eng = login(addr, "eng", "eng-password-1").await;
     let snap = snapshot(addr, &eng).await;
@@ -1880,7 +1853,7 @@ async fn a_takeover_is_refused_unless_it_names_the_current_project_and_etag() {
     let (server, admin, eng) = setup(dir.path()).await;
     let addr = server.local_addr();
     let key = read_key(addr, &admin).await;
-    let reader = user(addr, &admin, "reader", &["alarm.read"]).await;
+    let reader = user(&server, "reader", &["alarm.read"]).await;
     let list = json!([bit("alarm-1", "T1")]);
     let next = takeover_body("project-a", "project-b", 1, &list);
 
@@ -2007,7 +1980,7 @@ async fn legacy_event(dir: &Path) {
     let pool = banto_storage::connect_sqlite(dir.join(store::DB_FILE_NAME))
         .await
         .unwrap();
-    let mut migrator = sqlx::migrate!("./migrations-sqlite");
+    let mut migrator = sqlx::migrate!("./migrations-joiner-sqlite");
     migrator.migrations = migrator
         .migrations
         .iter()

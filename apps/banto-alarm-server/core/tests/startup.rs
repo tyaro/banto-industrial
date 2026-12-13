@@ -123,7 +123,7 @@ async fn a_non_loopback_listen_is_refused_before_touching_the_data_dir() {
 use banto_alarm::{AckOutcome, Quality, TagValue};
 use banto_alarm_server_core::api::EngineState;
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::runtime::{AlarmInput, HubConnection, HubValue};
+use banto_alarm_server_core::runtime::{AckActor, AlarmInput, HubConnection, HubValue};
 
 /// `alarm-1`（T1）を hub-a に適用済みにする（DB に直接）。
 async fn write_definitions(dir: &std::path::Path, on_delay_ms: u64) {
@@ -244,9 +244,13 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
         condition: "alarm-1".into(),
         occurrence: occurrence.clone(),
         recurrence: u32::try_from(recurrence).unwrap(),
-        user: "operator".into(),
-        account_id: Some(1),
-        account_uid: Some("0123456789abcdef0123456789abcdef".to_owned()),
+        actor: AckActor::Session {
+            user: "operator".into(),
+            account_id: Some(1),
+            account_uid: "0123456789abcdef0123456789abcdef".into(),
+            terminal: None,
+        }
+        .into(),
     };
     assert_eq!(
         input.request(ack(recurrence + 1)).await.unwrap(),

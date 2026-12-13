@@ -25,7 +25,6 @@ import argparse
 import ctypes
 import json
 import os
-import secrets
 import shutil
 import sqlite3
 import sys
@@ -191,7 +190,6 @@ def main() -> int:
 
     work = Path(tempfile.mkdtemp(prefix="alarm-acc-"))
     inst = au.Installer(REGISTERED_EXE, work, DATA_DIR)
-    password = secrets.token_urlsafe(24)
     scenarios: list[Scenario] = []
     evidence = {"scenarios": [], "old_exe": str(args.old_exe), "new_exe": str(args.new_exe),
                 "old_exe_sha256": au.sha256_file(args.old_exe), "new_exe_sha256": au.sha256_file(args.new_exe)}
@@ -210,7 +208,7 @@ def main() -> int:
     def fresh(sc: Scenario, exe: Path, expected: str | None, listen: str = au.DEFAULT_LISTEN, **kw) -> au.UpdateResult:
         reset()
         cur["listen"] = listen
-        res = inst.fresh_install(exe, config_text, password, expected_version=expected, listen=listen, **kw)
+        res = inst.fresh_install(exe, config_text, expected_version=expected, listen=listen, **kw)
         sc.data["fresh_install"] = res.to_json()
         sc.check("新規の手順が成功", res.ok, res.failed_step)
         return res
@@ -332,7 +330,7 @@ def main() -> int:
         sha_checks(sc, res, True)
 
     def new_db_case(sc: Scenario, faults: au.Faults, holder=None):
-        reset_res = fresh(sc, args.old_exe, None, create_admin=False, start=False)
+        reset_res = fresh(sc, args.old_exe, None, start=False)
         sc.check("DB がまだ無い", not (DATA_DIR / "alarm-server.db").exists())
         sc.check("サービスは止まっている", au.scm_state() == "STOPPED", au.scm_state())
         return update_case(sc, faults, db_holder=holder)

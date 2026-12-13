@@ -48,6 +48,7 @@ function write(key: string, ts: number, result: string): WriteLogEntry {
 		operator_claim: null,
 		actor_username: null,
 		actor_id: null,
+		actor_uid: null,
 		actor_kind: null
 	};
 }
@@ -60,6 +61,7 @@ function op(key: string, ts: number, result = 'ok'): LogFeedEntry {
 		ts_ms: ts,
 		origin: 'rest',
 		actor_username: 'admin',
+		actor_uid: 'uid-admin',
 		actor_role: 'admin',
 		action: 'login',
 		resource: 'auth',

@@ -123,9 +123,9 @@
 //!
 //! ## 口と主体 (`channel`・`api_key_*`・`actor_*`、#1280、2026-12-02 オーナー決定)
 //!
-//! 0113(docs/hub/hub-manual-write-design.md §5)で、行の主体は **API キー**
+//! 0113・0118(docs/hub/hub-manual-write-design.md §5)で、行の主体は **API キー**
 //! (`channel` = `rest`/`grpc`/`mcp`、`api_key_*` の列)か **管理 UI のセッション**
-//! (`channel = 'admin_ui'`、`actor_username`・`actor_id`・`actor_kind` の列。要求の
+//! (`channel = 'admin_ui'`、`actor_username`・`actor_id`・`actor_uid`・`actor_kind` の列。要求の
 //! `AuditActor` をそのまま写す)のどちらかになった([`AuditPrincipal`])。`channel = 'api'` は
 //! 口を区別できない API キーの行: 0113 より前の行と、拒否の**あふれの行**(どのキー・
 //! どの口の拒否かを数えない)。拒否の表の組は口も鍵に入れる(同じキーでも口が違えば
@@ -252,11 +252,12 @@ pub enum AuditPrincipal {
         name: String,
         prefix: String,
     },
-    /// 管理 UI のセッション。要求の `AuditActor` の `username`・`id`・`kind` を
+    /// 管理 UI のセッション。要求の `AuditActor` の `username`・`id`・`uid`・`kind` を
     /// そのまま写す(`kind` が認証の方式: `account` か `grant:localAdmin`)。
     AdminUi {
         username: String,
         id: Option<i64>,
+        uid: Option<String>,
         kind: String,
     },
 }
@@ -410,6 +411,8 @@ pub struct WriteAuditEntry {
     pub actor_username: Option<String>,
     /// #1280: 操作者の `users.id`。
     pub actor_id: Option<i64>,
+    /// 認可時の利用者の UID。0118 より前の行・API キー・grant は NULL。
+    pub actor_uid: Option<String>,
     /// #1280: 認証の方式(`account` か `grant:localAdmin`)。
     pub actor_kind: Option<String>,
 }
@@ -420,6 +423,7 @@ fn column_map() -> ColumnMap {
         .column("ts", "ts")
         .column("channel", "channel")
         .column("actorUsername", "actor_username")
+        .column("actorUid", "actor_uid")
         .column("actorKind", "actor_kind")
         .column("apiKeyId", "api_key_id")
         .column("apiKeyNameSnapshot", "api_key_name_snapshot")
@@ -989,10 +993,10 @@ async fn insert_row_in(pool: &SqlitePool, row: &WriteAuditRow) -> Result<i64, Ba
     let query = sqlx::query_scalar(
         "INSERT INTO hub_write_audit (\
             channel, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, \
-            actor_username, actor_id, actor_kind, tag_id, \
+            actor_username, actor_id, actor_uid, actor_kind, tag_id, \
             external_name_snapshot, value_requested, value_requested_text, action, \
             result, detail, correlation_id, operator_claim\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          RETURNING id",
     )
     .bind(row.principal.channel());
@@ -1006,13 +1010,24 @@ async fn insert_row_in(pool: &SqlitePool, row: &WriteAuditRow) -> Result<i64, Ba
             .bind(Some(prefix.as_str()))
             .bind(None::<&str>)
             .bind(None::<i64>)
+            .bind(None::<&str>)
             .bind(None::<&str>),
-        AuditPrincipal::AdminUi { username, id, kind } => query
+        AuditPrincipal::AdminUi {
+            username,
+            id,
+            uid,
+            kind,
+        } => query
             .bind(None::<i64>)
             .bind(None::<&str>)
             .bind(None::<&str>)
             .bind(Some(username.as_str()))
             .bind(*id)
+            .bind(if kind == crate::audit::ACTOR_KIND_ACCOUNT {
+                uid.as_deref()
+            } else {
+                None
+            })
             .bind(Some(kind.as_str())),
     };
     let id: i64 = query
@@ -1555,7 +1570,7 @@ impl WriteAuditService {
         let mut rows_builder: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT id, ts, channel, api_key_id, api_key_name_snapshot, api_key_prefix_snapshot, tag_id, external_name_snapshot, \
              value_requested, value_requested_text, action, result, detail, correlation_id, operator_claim, \
-             actor_username, actor_id, actor_kind FROM hub_write_audit",
+             actor_username, actor_id, actor_uid, actor_kind FROM hub_write_audit",
         );
         banto_storage::list_query::sqlite::apply_list_params(&mut rows_builder, &columns, &params)?;
         let rows: Vec<WriteAuditEntry> = rows_builder
@@ -1615,6 +1630,7 @@ mod tests {
         let row = &result.rows[0];
         assert_eq!(row.channel, "rest");
         assert_eq!(row.api_key_id, Some(1));
+        assert_eq!(row.actor_uid, None);
         assert_eq!(row.api_key_name_snapshot.as_deref(), Some("mes-gateway"));
         assert_eq!(row.tag_id, 10);
         assert_eq!(row.external_name_snapshot, "line1.fast.temp01");
@@ -1637,6 +1653,7 @@ mod tests {
             AuditPrincipal::AdminUi {
                 username: "admin".to_string(),
                 id: Some(1),
+                uid: Some("ignored-for-grants".into()),
                 kind: "grant:localAdmin".to_string(),
             },
             10,
@@ -1671,8 +1688,39 @@ mod tests {
         );
         assert_eq!(row.actor_username.as_deref(), Some("admin"));
         assert_eq!(row.actor_id, Some(1));
+        assert_eq!(row.actor_uid, None);
         assert_eq!(row.actor_kind.as_deref(), Some("grant:localAdmin"));
         assert_eq!(row.result, "suppressed_rate_limited");
+    }
+
+    #[tokio::test]
+    async fn actor_uid_distinguishes_accounts_with_the_same_name() {
+        let svc = service().await;
+        for (id, uid) in [(2, "former"), (3, "current")] {
+            let mut row = sample_row();
+            row.principal = AuditPrincipal::AdminUi {
+                username: "same-name".into(),
+                id: Some(id),
+                uid: Some(uid.into()),
+                kind: "account".into(),
+            };
+            svc.insert_row(&row).await.unwrap();
+        }
+        let listed = svc
+            .list(ListParams {
+                filters: vec![banto_core::FilterState {
+                    field: "actorUid".into(),
+                    op: banto_core::FilterOp::Eq,
+                    value: serde_json::json!("former"),
+                }],
+                ..ListParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.total_count, 1);
+        assert_eq!(listed.rows.len(), 1);
+        assert_eq!(listed.rows[0].actor_id, Some(2));
+        assert_eq!(listed.rows[0].actor_uid.as_deref(), Some("former"));
     }
 
     #[tokio::test]

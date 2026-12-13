@@ -2,17 +2,12 @@
 //!
 //! 置き場は `<data_dir>/alarm-server.db`。開き方は Hub・ChronoGazer と同じ
 //! `banto_storage::connect_sqlite`（無ければ作る・WAL・外部キー）、migration は
-//! `migrations-sqlite/`（`sqlx::migrate!`、Hub と同じ置き方）。
+//! `migrations-joiner-sqlite/` の 1 組だけを当てる（共通認証 I3）。
 //!
-//! `migrations-sqlite/` は Hub・ChronoGazer と同じ 2 種類（P4a）: `0002`〜`0015`・`0017`（settings・
-//! users・user_roles・audit_log・user_auth_epoch・audit_log_pending_id・audit_record_scope・
-//! users_version・user_permissions・ui_settings・auth_mode_defaults・audit_log_actor_uid）は banto の
-//! `apps/admin-template/core/migrations-sqlite/` の **byte 等価の写し**（Hub・ChronoGazer の
-//! 物と同じ 12 本。中身を書き換えない。上流を上げるときは同じ名前で写し直す）。警報
-//! サーバーの表は `0101` から（`0101_alarm_init.sql` は P2・P3 の `0001_init.sql` を P4a で改名した物、
-//! `0102_api_keys.sql` は API キー、`0103_event_actor_account.sql` は ACK のイベントの押した人の
-//! アカウントの id（P4c-1）。
-//! 出す前の版なので、前の DB は作り直す）。
+//! `0001`〜`0006` は banto `apps/admin-template/core/migrations-joiner-sqlite/` と同じ。
+//! 利用者の表は持たない。`0101`〜`0107` は以前の警報サーバーの業務の表の写し。0108 は SCADA の ACK の記録。
+//! `migrations-sqlite/` は旧版の DB を再現する試験にだけ残す。旧版の DB は変換せず、
+//! 別のデータフォルダで新規に始める。
 //!
 //! P2 で読み書きするのは次の 2 つだけ。
 //!
@@ -151,9 +146,9 @@ pub struct AppliedWrite<'a> {
     /// 正規化した定義の列（JSON）。
     pub body: &'a str,
     pub applied_at_ms: i64,
-    /// 適用した人（利用者名・`users.id`・`users.account_uid`）。
+    /// 適用した人（利用者名・ローカルの id は無し・発行元の `sub`）。
     pub actor: &'a str,
-    pub actor_account_id: i64,
+    pub actor_account_id: Option<i64>,
     pub actor_account_uid: &'a str,
     /// 適用の世代（前の世代 + 1。最初の適用は 1）。
     pub generation: u64,
@@ -211,8 +206,13 @@ pub async fn write_apply(
         value: None,
         quality: None,
         actor: Some(applied.actor.to_owned()),
-        actor_account_id: Some(applied.actor_account_id),
+        actor_account_id: applied.actor_account_id,
         actor_account_uid: Some(applied.actor_account_uid.to_owned()),
+        actor_source: None,
+        actor_scada_id: None,
+        actor_terminal: None,
+        actor_api_key_id: None,
+        actor_api_key_label: None,
         project_id: Some(current.project_id.to_owned()),
         project_revision: Some(revision_i64(current.revision)?),
         detail: applied_detail,
@@ -337,8 +337,9 @@ async fn write_states_and_events(
         let inserted = sqlx::query(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
-             actor_account_uid, project_id, project_revision, detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             actor_account_uid, actor_source, actor_scada_id, actor_terminal, actor_api_key_id, \
+             actor_api_key_label, project_id, project_revision, detail) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -354,6 +355,11 @@ async fn write_states_and_events(
         .bind(&row.actor)
         .bind(row.actor_account_id)
         .bind(&row.actor_account_uid)
+        .bind(&row.actor_source)
+        .bind(&row.actor_scada_id)
+        .bind(&row.actor_terminal)
+        .bind(row.actor_api_key_id)
+        .bind(&row.actor_api_key_label)
         .bind(&row.project_id)
         .bind(row.project_revision)
         .bind(row.detail.to_string())
@@ -382,13 +388,17 @@ pub struct StoredEvent {
     pub quality: Option<&'static str>,
     /// 人（ACK した利用者）の表示用の名前。
     pub actor: Option<String>,
-    /// 人のアカウントの id（`users.id`）。この DB の中の参照で、バックアップから戻すと採番が
-    /// 戻りうるので、長期の集約で人を同定する鍵にしない（それは `actor_account_uid`）。
-    /// `None` は人の無い出来事か、id 不明（名前だけの古い行）。
+    /// 旧 API のローカルのアカウント id。共通認証では None。
     pub actor_account_id: Option<i64>,
-    /// 人の使い回さないアカウントの識別子（`users.account_uid`）。長期の集約で操作者を同定する
+    /// 人の使い回さないアカウントの識別子（発行元の `sub`）。長期の集約で操作者を同定する
     /// 鍵。`None` は人の無い出来事か、不明（0104 より前の行）。
     pub actor_account_uid: Option<String>,
+    /// ACK の経路。session は発行元で確認した利用者、scada はキーだけを確認した申告。
+    pub actor_source: Option<String>,
+    pub actor_scada_id: Option<String>,
+    pub actor_terminal: Option<String>,
+    pub actor_api_key_id: Option<i64>,
+    pub actor_api_key_label: Option<String>,
     /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
     /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
     /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
@@ -421,19 +431,10 @@ impl StoredEvent {
             .and_then(|kind| kind.as_str())
             .unwrap_or_default()
             .to_owned();
-        let (judgement, quality, actor) = match &event.kind {
+        let (judgement, quality) = match &event.kind {
             EventKind::Occurred { judgement, .. }
             | EventKind::Reoccurred { judgement, .. }
-            | EventKind::Returned { judgement } => (Some(judgement), Some("good"), None),
-            EventKind::Acked {
-                user,
-                account_id,
-                account_uid,
-            } => (
-                None,
-                None,
-                Some((user.clone(), *account_id, account_uid.clone())),
-            ),
+            | EventKind::Returned { judgement } => (Some(judgement), Some("good")),
             // 始まりだけに品質を残す（終わりは次に good の値が届いたときとは限らない）。
             EventKind::UnavailableStarted { reason } => {
                 let quality = match reason {
@@ -441,15 +442,15 @@ impl StoredEvent {
                     Unavailable::Bad => Some("bad"),
                     _ => None,
                 };
-                (None, quality, None)
+                (None, quality)
             }
-            _ => (None, None, None),
+            _ => (None, None),
         };
         let value = judgement
             .and_then(|judgement| judgement.value.as_ref())
             .map(serde_json::to_value)
             .transpose()?;
-        Ok(Self {
+        let mut row = Self {
             seq: 0,
             event_id,
             wall_time_ms: event.at_wall_ms,
@@ -460,13 +461,39 @@ impl StoredEvent {
             recurrence: event.recurrence.map(i64::from),
             value,
             quality,
-            actor_account_id: actor.as_ref().and_then(|(_, id, _)| *id),
-            actor_account_uid: actor.as_ref().and_then(|(_, _, uid)| uid.clone()),
-            actor: actor.map(|(name, _, _)| name),
+            actor: None,
+            actor_account_id: None,
+            actor_account_uid: None,
+            actor_source: None,
+            actor_scada_id: None,
+            actor_terminal: None,
+            actor_api_key_id: None,
+            actor_api_key_label: None,
             project_id: None,
             project_revision: None,
             detail,
-        })
+        };
+        if let EventKind::Acked {
+            user,
+            account_id,
+            account_uid,
+            actor_source,
+            actor_scada_id,
+            actor_terminal,
+            actor_api_key_id,
+            actor_api_key_label,
+        } = &event.kind
+        {
+            row.actor = Some(user.clone());
+            row.actor_account_id = *account_id;
+            row.actor_account_uid = account_uid.clone();
+            row.actor_source = actor_source.clone();
+            row.actor_scada_id = actor_scada_id.clone();
+            row.actor_terminal = actor_terminal.clone();
+            row.actor_api_key_id = *actor_api_key_id;
+            row.actor_api_key_label = actor_api_key_label.clone();
+        }
+        Ok(row)
     }
 }
 
@@ -474,7 +501,7 @@ impl StoredEvent {
 /// feature `update-test-fixture` のときだけ、試験用の migration 9000001 を末尾に足す（lib.rs 冒頭）。
 pub fn migrator() -> sqlx::migrate::Migrator {
     #[allow(unused_mut)]
-    let mut migrator = sqlx::migrate!("./migrations-sqlite");
+    let mut migrator = sqlx::migrate!("./migrations-joiner-sqlite");
     #[cfg(feature = "update-test-fixture")]
     {
         use sqlx::SqlSafeStr;
@@ -494,6 +521,14 @@ pub fn migrator() -> sqlx::migrate::Migrator {
 
 /// DB を開いて migration を当てる。
 pub async fn open(data_dir: &Path) -> Result<SqlitePool, StoreError> {
+    // SQLx は版 1 の無い旧 DB に新しい版 1 を流し得る。書き込み用に開く前に
+    // 読み取り専用で履歴・利用者の表を調べ、違う組に手を加えない。
+    if let crate::update::MigrationPlan::Refused(reason)
+    | crate::update::MigrationPlan::Unknown(reason) =
+        crate::update::migration_plan(data_dir).await
+    {
+        return Err(StoreError::Open(reason));
+    }
     let pool = banto_storage::connect_sqlite(data_dir.join(DB_FILE_NAME))
         .await
         .map_err(|err| StoreError::Open(err.to_string()))?;
@@ -586,14 +621,18 @@ pub struct HistoryEvent {
     pub value: Option<serde_json::Value>,
     pub quality: Option<String>,
     pub actor: Option<String>,
-    /// ACK を押した人のアカウントの id（`users.id`。この DB の中の参照で、バックアップから
-    /// 戻すと採番が戻りうるので集約の鍵にしない。0103 より前の行・人の操作でないイベントは
-    /// `None`）。
+    /// 旧 API のローカルのアカウント id。共通認証では None。
     pub actor_account_id: Option<i64>,
-    /// ACK を押した人の使い回さないアカウントの識別子（`users.account_uid`）。長期の集約で
+    /// ACK を押した人の使い回さないアカウントの識別子（発行元の `sub`）。長期の集約で
     /// 操作者を同定する鍵（応答の今の `history_id` は、復元の前に記録した ACK の操作者の
     /// 発行元ではない）。0104 より前の行・人の操作でないイベントは `None`。
     pub actor_account_uid: Option<String>,
+    /// ACK の経路。session は発行元で確認した利用者、scada はキーだけを確認した申告。
+    pub actor_source: Option<String>,
+    pub actor_scada_id: Option<String>,
+    pub actor_terminal: Option<String>,
+    pub actor_api_key_id: Option<i64>,
+    pub actor_api_key_label: Option<String>,
     /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
     /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
     /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
@@ -609,6 +648,7 @@ macro_rules! event_columns {
     () => {
         "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
          occurrence, recurrence, value, quality, actor, actor_account_id, actor_account_uid, \
+         actor_source, actor_scada_id, actor_terminal, actor_api_key_id, actor_api_key_label, \
          project_id, project_revision, detail"
     };
 }
@@ -633,6 +673,11 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
         actor: row.try_get("actor")?,
         actor_account_id: row.try_get("actor_account_id")?,
         actor_account_uid: row.try_get("actor_account_uid")?,
+        actor_source: row.try_get("actor_source")?,
+        actor_scada_id: row.try_get("actor_scada_id")?,
+        actor_terminal: row.try_get("actor_terminal")?,
+        actor_api_key_id: row.try_get("actor_api_key_id")?,
+        actor_api_key_label: row.try_get("actor_api_key_label")?,
         project_id: row.try_get("project_id")?,
         project_revision: row.try_get("project_revision")?,
         detail: serde_json::from_str(&detail)?,
@@ -909,6 +954,11 @@ mod tests {
                 user: "op".into(),
                 account_id: None,
                 account_uid: None,
+                actor_source: None,
+                actor_scada_id: None,
+                actor_terminal: None,
+                actor_api_key_id: None,
+                actor_api_key_label: None,
             },
             EventKind::AutoAcked,
             EventKind::UnavailableStarted {
@@ -968,32 +1018,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_db_gets_0017_without_backfilling_old_audit_rows() {
+    async fn migration_0108_marks_only_previous_manual_acks_as_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let pool = banto_storage::connect_sqlite(dir.path().join(DB_FILE_NAME))
             .await
             .unwrap();
-        // banto v11 の DB。警報サーバー固有の 0101 以降はすでに適用済み。
-        let mut old = migrator();
-        old.migrations.to_mut().retain(|m| m.version != 17);
-        old.run(&pool).await.unwrap();
-        sqlx::query(
-            "INSERT INTO audit_log (action, resource, origin, result) \
-             VALUES ('probe', 'test', 'rest', 'ok')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let mut previous = sqlx::migrate!("./migrations-joiner-sqlite");
+        previous.migrations = previous
+            .iter()
+            .filter(|m| m.version < 108)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        previous.run(&pool).await.unwrap();
+        let history = history_id(&pool).await.unwrap();
+        for (kind, actor, uid) in [
+            ("autoAcked", None, None),
+            ("acked", Some("op1"), None),
+            ("acked", Some("op1"), Some("old-sub")),
+        ] {
+            sqlx::query("INSERT INTO events (event_id,wall_time_ms,source,kind,actor,actor_account_uid,detail) VALUES (?,1,'alarmServer',?,?,?,'{}')")
+                .bind(format!("{kind}-{uid:?}")).bind(kind).bind(actor).bind(uid).execute(&pool).await.unwrap();
+        }
         pool.close().await;
-
         let pool = open(dir.path()).await.unwrap();
-        let uid: Option<String> =
-            sqlx::query_scalar("SELECT actor_uid FROM audit_log WHERE action = 'probe'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(uid, None);
+        let page = read_history(&pool, &HistoryFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.history_id, history);
+        assert_eq!(page.events.len(), 3);
+        assert_eq!(page.events[0].actor_account_uid.as_deref(), Some("old-sub"));
+        assert!(page.events[1].actor_account_uid.is_none());
+        for event in &page.events {
+            assert_eq!(
+                event.actor_source.as_deref(),
+                (event.kind == "acked").then_some("session")
+            );
+            assert!(
+                event.actor_scada_id.is_none()
+                    && event.actor_api_key_id.is_none()
+                    && event.actor_api_key_label.is_none()
+                    && event.actor_terminal.is_none()
+            );
+        }
         pool.close().await;
+    }
+
+    #[test]
+    fn migrated_alarm_tables_match_the_previous_schema() {
+        let current = migrator();
+        for old in sqlx::migrate!("./migrations-sqlite")
+            .iter()
+            .filter(|m| (101..=107).contains(&m.version))
+        {
+            let new = current.iter().find(|m| m.version == old.version).unwrap();
+            assert_eq!(new.checksum, old.checksum);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_account_database_is_refused_without_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let pool = banto_storage::connect_sqlite(&path).await.unwrap();
+        sqlx::migrate!("./migrations-sqlite")
+            .run(&pool)
+            .await
+            .unwrap();
+        let _id = history_id(&pool).await.unwrap();
+        pool.close().await;
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            crate::update::migration_plan(dir.path()).await,
+            crate::update::MigrationPlan::Refused(_)
+        ));
+        assert!(matches!(open(dir.path()).await, Err(StoreError::Open(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let other = tempfile::tempdir().unwrap();
+        let pool = open(other.path()).await.unwrap();
+        pool.close().await;
+        assert!(crate::restore::run_restore(other.path(), &path)
+            .await
+            .is_err());
+        assert!(
+            crate::restore::run_restore(dir.path(), &other.path().join(DB_FILE_NAME))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[tokio::test]
@@ -1010,21 +1123,24 @@ mod tests {
         tables.sort();
         // feature `update-test-fixture` の試験用の表は数えない。
         tables.retain(|name| name != "update_test_fixture");
-        // 警報サーバーの表と、P4a の banto の認証の表（上流の写し）・API キー。
+        // 警報サーバーの表と、参加用の banto の表（上流の写し）・API キー。
         assert_eq!(
             tables,
             [
                 "api_keys",
                 "applied_definitions",
+                "attachments",
                 "audit_log",
                 "condition_states",
+                "config_drafts",
+                "config_history",
+                "config_locks",
+                "config_published",
                 "events",
                 "history",
                 "sessions",
                 "settings",
                 "ui_settings",
-                "user_permissions",
-                "users",
             ]
         );
         pool.close().await;

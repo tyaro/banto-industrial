@@ -295,6 +295,7 @@ impl WritePrincipal<'_> {
             WritePrincipal::AdminUi { actor, .. } => AuditPrincipal::AdminUi {
                 username: actor.username.clone(),
                 id: actor.id,
+                uid: actor.uid.clone(),
                 kind: actor.kind.clone(),
             },
         }

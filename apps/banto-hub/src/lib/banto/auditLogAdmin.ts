@@ -28,6 +28,8 @@ export interface AuditLogEntry {
 	id: number;
 	ts: string;
 	actorUsername: string | null;
+	/** 記録した時点の利用者 UID。アカウント以外と旧記録では null。 */
+	actorUid: string | null;
 	actorRole: string | null;
 	action: string;
 	resource: string;
@@ -36,6 +38,11 @@ export interface AuditLogEntry {
 	detail: string | null;
 	origin: string;
 	result: string;
+}
+
+/** 一般監査・書き込み監査で共通。利用者名と異なり、UID は完全一致だけを使う。 */
+export function actorUidFilters(uid: string): { field: 'actorUid'; op: 'eq'; value: string }[] {
+	return uid === '' ? [] : [{ field: 'actorUid', op: 'eq', value: uid }];
 }
 
 const NETWORK_ERROR_MESSAGE = 'サーバーに接続できません';

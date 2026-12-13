@@ -1,0 +1,11 @@
+-- #1324 段 5（docs/chronogazer/opcua-client-design.md §2.3、2026-12-05 オーナー決定）:
+-- Hub 経由のつなぎ（#383 段階3）を消した。ChronoGazer は Hub を OPC UA で読む。
+-- その設定の KV（`hub.record` = Hub への接続先とキーの参照、`hub.installation_id` =
+-- このインストールの ID）を消す。互換は保たない（読む物はもう無い）。
+--
+-- Hub 経由の接続（`plc_connections.protocol = 'hub'`）とその配下は `banto_tags` の
+-- migration 0028 が消し、それを指すペン・しきい値の行は `src/db.rs` の
+-- `drop_hub_tag_references` が 0028 の前に消す（この app の migration は
+-- `banto_tags::migrate` より前に流れ、新しい DB ではこの時点で `tags` が無いので、
+-- ここでは書けない - 0102 の header と同じ事情）。
+DELETE FROM settings WHERE key IN ('hub.record', 'hub.installation_id');

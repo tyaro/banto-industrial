@@ -1,0 +1,14 @@
+-- The foundation-only migration set of a JOINING app (Issue #1195, ADR-0042
+-- 段 B6a/B6c): an app whose accounts live in another app (the issuer), so its
+-- own database has no `users` table. Selected with `db::MIGRATION_SET =
+-- MigrationSet::Joiner`, for a NEW database only - a database of the standard
+-- set (`migrations-sqlite/`) is never converted to this one.
+--
+-- The tables of this set are the foundation tables of the standard set, with
+-- the same columns and indexes (`pnpm verify:architecture`, rule
+-- `foundation-tables-two-sets`, compares the two). The numbering is this
+-- set's own. From now on a change to a foundation table is added to BOTH
+-- sets, as a new migration in each (conventions section 11).
+--
+-- Same table as the standard set's 0002_settings.sql.
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);

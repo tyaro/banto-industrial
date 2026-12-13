@@ -295,9 +295,42 @@ impl From<InitDbError> for BantoError {
 /// `banto_tags`'s, then `banto_collect`'s). Used by the `src-tauri` adapter
 /// with a path under the app's data directory.
 pub async fn init_db(path: impl AsRef<Path>) -> Result<SqlitePool, InitDbError> {
-    let path = path.as_ref();
+    init_path(path.as_ref(), MigrationSet::Standard).await
+}
+
+/// 共通認証用の新しい DB、またはその組で作った DB だけを開く。
+pub async fn init_db_joiner(path: impl AsRef<Path>) -> Result<SqlitePool, InitDbError> {
+    init_path(path.as_ref(), MigrationSet::Joiner).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationSet {
+    Standard,
+    Joiner,
+}
+
+impl MigrationSet {
+    fn migrator(self) -> sqlx::migrate::Migrator {
+        match self {
+            Self::Standard => sqlx::migrate!("./migrations-sqlite"),
+            Self::Joiner => sqlx::migrate!("./migrations-joiner-sqlite"),
+        }
+    }
+
+    fn require(self, actual: Option<Self>) -> Result<(), BantoError> {
+        if actual.is_some_and(|set| set != self) {
+            return Err(BantoError::Other(
+                "自前の認証と共通認証の DB は入れ替えられません。元の DB を残し、別の新しいデータフォルダを指定してください".into()
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn init_path(path: &Path, set: MigrationSet) -> Result<SqlitePool, InitDbError> {
+    set.require(read_set(path).await?)?;
     let pool = banto_storage::connect_sqlite(path).await?;
-    init_db_on(pool, banto_tags::upgrade::Place::Path(path)).await
+    init_db_on(pool, banto_tags::upgrade::Place::Path(path), set).await
 }
 
 /// [`init_db`] の、握った組（[`banto_safe_root::sqlite::PinnedSqlite`]）で開く版（#623 PR2b。
@@ -318,6 +351,25 @@ pub async fn init_db_pinned(
     dir: &banto_safe_root::ManagedDir,
     expected: Option<&banto_safe_root::DirAccess>,
 ) -> Result<SqlitePool, InitDbError> {
+    init_pinned(pinned, dir, expected, MigrationSet::Standard).await
+}
+
+/// 共通認証用の [`init_db_pinned`]。
+pub async fn init_db_pinned_joiner(
+    pinned: &banto_safe_root::sqlite::PinnedSqlite,
+    dir: &banto_safe_root::ManagedDir,
+    expected: Option<&banto_safe_root::DirAccess>,
+) -> Result<SqlitePool, InitDbError> {
+    init_pinned(pinned, dir, expected, MigrationSet::Joiner).await
+}
+
+async fn init_pinned(
+    pinned: &banto_safe_root::sqlite::PinnedSqlite,
+    dir: &banto_safe_root::ManagedDir,
+    expected: Option<&banto_safe_root::DirAccess>,
+    set: MigrationSet,
+) -> Result<SqlitePool, InitDbError> {
+    set.require(read_set(pinned.path()).await?)?;
     let db_name = pinned
         .path()
         .file_name()
@@ -335,6 +387,7 @@ pub async fn init_db_pinned(
     init_db_on(
         pool,
         banto_tags::upgrade::Place::managed(dir, db_name, expected),
+        set,
     )
     .await
 }
@@ -343,30 +396,29 @@ pub async fn init_db_pinned(
 async fn init_db_on(
     pool: SqlitePool,
     place: banto_tags::upgrade::Place<'_>,
+    set: MigrationSet,
 ) -> Result<SqlitePool, InitDbError> {
     // 失敗して戻る経路では必ず pool を閉じてから返す（#392 の起動時の対処:
     // 戻った直後に DB のファイルの名前を変えることがあり、Windows では開いた
     // ままのハンドルが名前の変更を拒む）。
-    let legacy = match is_legacy_schema(&pool).await {
-        Ok(legacy) => legacy,
-        Err(err) => {
-            pool.close().await;
-            return Err(err.into());
-        }
-    };
-    if let Some(kind) = legacy {
+    // 読み取り専用の判定と開く間に入れ替わっても、別の組を migration しない。
+    let check = async {
+        let mut conn = pool.acquire().await.map_err(banto_storage::storage_error)?;
+        let actual = schema_set(&mut conn, &place.db_path()).await?;
+        set.require(actual)?;
+        Ok::<_, InitDbError>(())
+    }
+    .await;
+    if let Err(err) = check {
         pool.close().await;
-        return Err(InitDbError::Legacy(LegacyDatabase {
-            path: place.db_path(),
-            kind,
-        }));
+        return Err(err);
     }
     // R2b-1d（docs/hub/banto-hub-connection-settings-design.md §6.7）: 戻せない migration 0025
     // （`banto_tags::migrate` に入っている）の前に、残り物の掃除とバックアップ。
     // 0028（`hub` 接続の削除）のバックアップは、アプリの migration（`hub` の設定・ペンの削除）
     // より前に取る（0028 が失敗しても、先に確定した削除を戻せるように）。
     let prepared = match prepare_0028(&pool, place).await {
-        Ok(()) => match run_app_migrations(&pool).await {
+        Ok(()) => match run_app_migrations(&pool, set).await {
             Ok(()) => prepare_0025(&pool, place).await,
             Err(err) => Err(err),
         },
@@ -507,51 +559,219 @@ pub(crate) async fn migrate_memory() -> Result<SqlitePool, BantoError> {
     Ok(pool)
 }
 
-/// 旧形式の DB か（モジュール doc「旧形式の DB の拒否」）。読むだけ。
-async fn is_legacy_schema(pool: &SqlitePool) -> Result<Option<LegacyKind>, BantoError> {
-    let mut conn = pool.acquire().await.map_err(banto_storage::storage_error)?;
-    legacy_kind_of(&mut conn).await
+/// 旧式の banto_tags と参加の組は両方とも版 1 を使う。番号だけでなく本文で区別する。
+/// 利用者の表が混ざった参加 DB も両方の起動経路で断る。
+async fn schema_set(
+    conn: &mut sqlx::SqliteConnection,
+    path: &Path,
+) -> Result<Option<MigrationSet>, InitDbError> {
+    let legacy = |kind| {
+        InitDbError::Legacy(LegacyDatabase {
+            path: path.to_owned(),
+            kind,
+        })
+    };
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT lower(name) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(banto_storage::storage_error)?;
+    let has = |name: &str| tables.iter().any(|table| table == name);
+    if has(PRE_V8_MIGRATIONS_TABLE) {
+        return Err(legacy(LegacyKind::BeforeBantoV8));
+    }
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    if !has(MIGRATIONS_TABLE) {
+        return Err(legacy(LegacyKind::BeforeSchemaReset));
+    }
+    let rows: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(banto_storage::storage_error)?;
+    if rows.iter().any(|(version, checksum)| {
+        *version == PRE_V8_USERS_MIGRATION_VERSION && hex_of(checksum) == PRE_V8_USERS_CHECKSUM
+    }) {
+        return Err(legacy(LegacyKind::BeforeBantoV8));
+    }
+    if rows.is_empty() && tables.len() == 1 {
+        return Ok(None);
+    }
+    if let Some((PRE_RESET_BANTO_TAGS_FIRST_VERSION, checksum)) = rows.first() {
+        let migrator = MigrationSet::Joiner.migrator();
+        if !migrator
+            .iter()
+            .any(|m| m.version == 1 && m.checksum.as_ref() == checksum.as_slice())
+        {
+            return Err(legacy(LegacyKind::BeforeSchemaReset));
+        }
+        if has("users")
+            || rows.iter().any(|(version, checksum)| {
+                *version <= JOINER_BASELINE_MIGRATION_VERSION
+                    && !migrator.iter().any(|m| {
+                        m.version == *version && m.checksum.as_ref() == checksum.as_slice()
+                    })
+            })
+        {
+            return Err(BantoError::Other(
+                "共通認証の DB に別の認証方式の表または履歴が混ざっています".into(),
+            )
+            .into());
+        }
+        return Ok(Some(MigrationSet::Joiner));
+    }
+    if has("cg_identity_binding") || has("cg_subjects") || (!has("users") && has("ui_settings")) {
+        return Err(BantoError::Other(
+            "DB の認証方式を確認できません。元の DB を保管してください".into(),
+        )
+        .into());
+    }
+    Ok(Some(MigrationSet::Standard))
 }
 
-/// [`is_legacy_schema`] の本体（読み取り専用の接続でも使う。[`refuse_legacy_profile`]）。
-async fn legacy_kind_of(
-    conn: &mut sqlx::SqliteConnection,
-) -> Result<Option<LegacyKind>, BantoError> {
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, 'users', 'settings')",
-    )
-    .bind(MIGRATIONS_TABLE)
-    .bind(PRE_V8_MIGRATIONS_TABLE)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(banto_storage::storage_error)?;
-    if tables.iter().any(|name| name == PRE_V8_MIGRATIONS_TABLE) {
-        return Ok(Some(LegacyKind::BeforeBantoV8));
+/// 通常は immutable で付随ファイルも作らない。WAL が残る場合だけ写しから確かめる。
+async fn read_set(path: &Path) -> Result<Option<MigrationSet>, InitDbError> {
+    match format_of_file(path).await {
+        FileFormat::Absent => Ok(None),
+        FileFormat::Current(set) => Ok(set),
+        FileFormat::Legacy(kind) => Err(InitDbError::Legacy(LegacyDatabase {
+            path: path.to_owned(),
+            kind,
+        })),
+        FileFormat::SideFiles(_) => read_with_side_files(path).await,
+        FileFormat::Undetermined(reason)
+        | FileFormat::Unreadable(reason)
+        | FileFormat::Orphaned(reason) => Err(BantoError::Storage(reason).into()),
     }
-    if !tables.iter().any(|name| name == MIGRATIONS_TABLE) {
-        return Ok((!tables.is_empty()).then_some(LegacyKind::BeforeSchemaReset));
+}
+
+/// SQLite は read_only でも WAL を読むときに -shm を作る・更新する。
+/// 排他を取った呼び出し側で本体と WAL・journal を保持したまま、SQLite が
+/// -shm を作り直せる場所にだけ写す。復旧失敗時にも元の名前と内容を変えない。
+async fn read_with_side_files(path: &Path) -> Result<Option<MigrationSet>, InitDbError> {
+    let source = path.to_owned();
+    let copy = tokio::task::spawn_blocking(move || InspectionCopy::new(&source))
+        .await
+        .map_err(inspection_error)??;
+    match read_schema(&copy.0.join("profile.db"), false).await {
+        Err(InitDbError::Legacy(legacy)) => Err(InitDbError::Legacy(LegacyDatabase {
+            path: path.to_owned(),
+            kind: legacy.kind,
+        })),
+        other => other,
     }
-    // 表の名前は定数なので、`format!` に外の値は入らない。
-    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT version, checksum FROM {MIGRATIONS_TABLE} WHERE version IN (?, ?)"
-    )))
-    .bind(PRE_RESET_BANTO_TAGS_FIRST_VERSION)
-    .bind(PRE_V8_USERS_MIGRATION_VERSION)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(banto_storage::storage_error)?;
-    if rows
-        .iter()
-        .any(|(version, _)| *version == PRE_RESET_BANTO_TAGS_FIRST_VERSION)
-    {
-        return Ok(Some(LegacyKind::BeforeSchemaReset));
+}
+
+fn inspection_error(err: impl fmt::Display) -> BantoError {
+    BantoError::Other(format!("DB の検査用コピーを作れません: {err}"))
+}
+
+struct InspectionCopy(PathBuf);
+
+impl InspectionCopy {
+    fn new(path: &Path) -> Result<Self, BantoError> {
+        use std::io::Read;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(inspection_error)?;
+        let dir = std::env::temp_dir().join(format!("chronogazer-check-{}", hex_of(&nonce)));
+        #[cfg(windows)]
+        {
+            let access = crate::paths::current_process_dir_access().map_err(inspection_error)?;
+            if !banto_safe_root::acl::create_dir_if_absent(&dir, &access)
+                .map_err(inspection_error)?
+            {
+                return Err(BantoError::Storage(
+                    "DB の検査用フォルダを作れません".into(),
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(inspection_error)?;
+        }
+        let copy = Self(dir);
+        let mut remaining = 256 * 1024 * 1024;
+        for suffix in ["", "-wal", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = match std::fs::File::open(&name) {
+                Ok(file) => file,
+                Err(err) if !suffix.is_empty() && err.kind() == std::io::ErrorKind::NotFound => {
+                    continue
+                }
+                Err(err) => return Err(inspection_error(err)),
+            };
+            let metadata = file.metadata().map_err(inspection_error)?;
+            let size = metadata.len();
+            if !metadata.is_file() || size > remaining {
+                return Err(BantoError::Storage("DB の検査用コピーを作れません。通常のファイルで合計 256 MiB 以下の場合だけ、閉じきっていない変更を確認できます".into()));
+            }
+            remaining -= size;
+            let mut target = std::fs::File::create_new(copy.0.join(format!("profile.db{suffix}")))
+                .map_err(inspection_error)?;
+            if std::io::copy(&mut file.take(size), &mut target).map_err(inspection_error)? != size {
+                return Err(BantoError::Storage(
+                    "DB の検査用コピーを読み終えられません".into(),
+                ));
+            }
+        }
+        Ok(copy)
     }
-    // banto v8（ADR-0034 §9）: 新しい migration を当てる前に、v8 より前の版の DB を
-    // 名前の付いた理由で断る（sqlx の `VersionMismatch` の文言では分からないため）。
-    let v7_users = rows.iter().any(|(version, checksum)| {
-        *version == PRE_V8_USERS_MIGRATION_VERSION && hex_of(checksum) == PRE_V8_USERS_CHECKSUM
-    });
-    Ok(v7_users.then_some(LegacyKind::BeforeBantoV8))
+}
+
+impl Drop for InspectionCopy {
+    fn drop(&mut self) {
+        for suffix in ["-shm", "-wal", "-journal", ""] {
+            let _ = std::fs::remove_file(self.0.join(format!("profile.db{suffix}")));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+async fn read_schema(path: &Path, immutable: bool) -> Result<Option<MigrationSet>, InitDbError> {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .immutable(immutable)
+        .connect()
+        .await
+        .map_err(banto_storage::storage_error)?;
+    let result = schema_set(&mut conn, path).await;
+    let _ = conn.close().await;
+    result
+}
+
+/// 起動時に使う認証方式を、DB を作らずに読む。未作成の通常起動は自前の認証。
+pub async fn is_joiner_profile(path: &Path) -> Result<bool, InitDbError> {
+    // 予約中に本体を確認できない場合は従来どおり、復旧で本体を退ける操作も許さない。
+    if let Ok(pending) = crate::backup::BackupService::pending_restore_file(path) {
+        if tokio::fs::try_exists(&pending).await.unwrap_or(true) {
+            let format = format_of_file(path).await;
+            let db_missing = matches!(format, FileFormat::Orphaned(_));
+            if let FileFormat::Undetermined(reason)
+            | FileFormat::SideFiles(reason)
+            | FileFormat::Orphaned(reason)
+            | FileFormat::Unreadable(reason) = format
+            {
+                return Err(InitDbError::Undetermined(UndeterminedDatabase {
+                    path: path.to_owned(),
+                    pending,
+                    reason,
+                    db_missing,
+                }));
+            }
+        }
+    }
+    Ok(read_set(path).await? == Some(MigrationSet::Joiner))
 }
 
 fn hex_of(bytes: &[u8]) -> String {
@@ -583,6 +803,14 @@ fn hex_of(bytes: &[u8]) -> String {
 /// - **予約が無いとき**: 今の DB が旧形式なら止まり、確かめられないなら飛ばす（今までどおり。
 ///   この後の [`init_db`] が判定し、開けない DB は起動時の対処の窓が扱う）。
 pub async fn refuse_legacy_profile(db_path: &Path) -> Result<(), InitDbError> {
+    refuse_wrong_profile(db_path, MigrationSet::Standard).await
+}
+
+pub async fn refuse_legacy_profile_joiner(db_path: &Path) -> Result<(), InitDbError> {
+    refuse_wrong_profile(db_path, MigrationSet::Joiner).await
+}
+
+async fn refuse_wrong_profile(db_path: &Path, set: MigrationSet) -> Result<(), InitDbError> {
     let pending = crate::backup::BackupService::pending_restore_file(db_path).ok();
     let pending = match pending {
         Some(pending) if tokio::fs::try_exists(&pending).await.unwrap_or(true) => Some(pending),
@@ -593,12 +821,15 @@ pub async fn refuse_legacy_profile(db_path: &Path) -> Result<(), InitDbError> {
         .flatten()
     {
         match format_of_file(&path).await {
-            FileFormat::Absent | FileFormat::Current => {}
+            FileFormat::Absent => {}
+            FileFormat::Current(actual) => set.require(actual)?,
             FileFormat::Legacy(kind) => {
                 return Err(InitDbError::Legacy(LegacyDatabase { path, kind }));
             }
             FileFormat::Unreadable(_) if Some(&path) == pending.as_ref() => {}
-            FileFormat::Undetermined(reason) | FileFormat::Unreadable(reason) => {
+            FileFormat::Undetermined(reason)
+            | FileFormat::SideFiles(reason)
+            | FileFormat::Unreadable(reason) => {
                 if let Some(pending) = &pending {
                     return Err(InitDbError::Undetermined(UndeterminedDatabase {
                         path,
@@ -629,10 +860,12 @@ enum FileFormat {
     /// ファイルが無い。
     Absent,
     /// 旧形式ではない（v8 の DB か、表の無い空の DB）。
-    Current,
+    Current(Option<MigrationSet>),
     /// 旧形式。
     Legacy(LegacyKind),
     /// 空でない `-wal`・`-journal` が隣にあり、`immutable` では確かめられない（理由）。
+    SideFiles(String),
+    /// 本体または付随ファイルの検査に失敗した。
     Undetermined(String),
     /// 本体が無いのに、空でない `-wal`・`-journal` が隣に残っている（理由）。
     Orphaned(String),
@@ -640,10 +873,8 @@ enum FileFormat {
     Unreadable(String),
 }
 
-/// `path` の DB を変えずに開いて [`legacy_kind_of`]（[`refuse_legacy_profile`] の doc）。
+/// `path` の DB を変えずに開いて [`schema_set`]（[`refuse_legacy_profile`] の doc）。
 async fn format_of_file(path: &Path) -> FileFormat {
-    use sqlx::sqlite::SqliteConnectOptions;
-    use sqlx::{ConnectOptions, Connection};
     // 本体の有無より先に隣の `-wal`・`-journal` を見る: 本体だけが移された（消えた）のに
     // 閉じきっていない変更が残っているとき、banto の予約の適用は本体が無くても `-wal`・`-shm` を
     // 消し、`-journal` は見ないので、「無い」として当てると残りの変更を黙って失う・取り違える
@@ -668,7 +899,7 @@ async fn format_of_file(path: &Path) -> FileFormat {
                 ));
             }
             Ok(_) => {
-                return FileFormat::Undetermined(format!(
+                return FileFormat::SideFiles(format!(
                     "閉じきっていない変更 {} が残っています。前に使った ChronoGazer が正常に\
                      終了しなかったときに残ります",
                     side.display()
@@ -686,28 +917,16 @@ async fn format_of_file(path: &Path) -> FileFormat {
     if !present {
         return FileFormat::Absent;
     }
-    let mut conn = match SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .read_only(true)
-        .immutable(true)
-        .connect()
-        .await
-    {
-        Ok(conn) => conn,
-        Err(err) => return FileFormat::Unreadable(format!("開けません: {err}")),
-    };
-    let kind = legacy_kind_of(&mut conn).await;
-    let _ = conn.close().await;
-    match kind {
-        Ok(Some(kind)) => FileFormat::Legacy(kind),
-        Ok(None) => FileFormat::Current,
+    match read_schema(path, true).await {
+        Ok(set) => FileFormat::Current(set),
+        Err(InitDbError::Legacy(legacy)) => FileFormat::Legacy(legacy.kind),
+        Err(InitDbError::Storage(BantoError::Other(reason))) => FileFormat::Undetermined(reason),
         Err(err) => FileFormat::Unreadable(format!("読めません: {err}")),
     }
 }
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
-    run_app_migrations(pool).await?;
+    run_app_migrations(pool, MigrationSet::Standard).await?;
     run_shared_migrations(pool).await
 }
 
@@ -739,6 +958,22 @@ pub async fn startup_check(db: &Db) -> Result<i64, BantoError> {
     Ok(found.builtin_admin_id)
 }
 
+/// 参加 DB では発行元が利用者を管理する。ここでは認証設定の形式だけを確認し、
+/// 実際のアプリ資格は起動側で保護された保存先と突き合わせる。
+pub async fn startup_check_joiner(db: &Db) -> Result<(), BantoError> {
+    let settings =
+        banto_admin_services::settings::SettingsService::new(db.clone()).without_local_accounts();
+    let mode = settings.auth_config().await?;
+    if !mode.disabled && settings.get("auth.disabled_role").await?.is_none() {
+        return Err(BantoError::Other(
+            "設定 auth.disabled_role がありません".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub const JOINER_BASELINE_MIGRATION_VERSION: i64 = 6;
+
 /// banto v8.0.0 の基準の最後の migration（`0014_ui_settings`、ADR-0034 §9）。リストアの
 /// 候補はここまでを全部当ててある必要がある（この app の 0101 以降は後の起動が当てる）。
 pub const BASELINE_MIGRATION_VERSION: i64 = 14;
@@ -752,8 +987,81 @@ pub const BASELINE_MIGRATION_VERSION: i64 = 14;
 /// （`CandidateCheck`。上流 admin-template の `startup::sqlite_restore_manifest` と同じ形）:
 /// 置き換えた後で起動できない候補を、置き換える前に断る。
 pub fn sqlite_restore_manifest() -> crate::backup::MigrationManifest {
-    sqlite_migration_manifest()
-        .with_candidate_check(crate::backup::CandidateCheck::new(check_restore_candidate))
+    sqlite_migration_manifest().with_candidate_check(crate::backup::CandidateCheck::new(|path| {
+        check_restore_candidate(path, None)
+    }))
+}
+
+/// 同じ発行元・宛先・資格を使う参加 DB だけを復元できる。秘密自体は比較に使わない。
+pub fn sqlite_restore_manifest_joiner(db_path: &Path) -> crate::backup::MigrationManifest {
+    let target = db_path.to_owned();
+    crate::backup::MigrationManifest::new(
+        MigrationSet::Joiner
+            .migrator()
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .map(|migration| (migration.version, migration.checksum.to_vec())),
+        JOINER_BASELINE_MIGRATION_VERSION,
+    )
+    .with_required_tables([
+        "settings",
+        "audit_log",
+        "ui_settings",
+        "cg_identity_binding",
+        "cg_subjects",
+    ])
+    .with_candidate_check(crate::backup::CandidateCheck::new(move |path| {
+        check_restore_candidate(path, Some(target.clone()))
+    }))
+}
+
+#[derive(PartialEq, sqlx::FromRow)]
+struct ActiveBinding {
+    iss: String,
+    aud: String,
+    digest: String,
+    remote: Option<String>,
+}
+
+async fn active_binding(path: &Path) -> Result<Option<ActiveBinding>, BantoError> {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .connect()
+        .await
+        .map_err(banto_storage::storage_error)?;
+    let binding = async {
+        // 0114 より古い同じ PC のバックアップには remote 列がない。
+        // 復元候補の CHECK 制約を信用せず、上限を超えた行は一致候補から外す。
+        let has_remote: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('cg_identity_binding') \
+             WHERE name='remote' COLLATE NOCASE)",
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        if has_remote {
+            sqlx::query_as(
+                "SELECT iss, aud, digest, remote FROM cg_identity_binding \
+                WHERE id=1 AND active=1 AND (remote IS NULL OR (typeof(remote)='text' \
+                AND length(CAST(remote AS BLOB)) BETWEEN 1 AND 65536))",
+            )
+            .fetch_optional(&mut conn)
+            .await
+        } else {
+            sqlx::query_as(
+                "SELECT iss, aud, digest, NULL AS remote FROM cg_identity_binding \
+                WHERE id=1 AND active=1",
+            )
+            .fetch_optional(&mut conn)
+            .await
+        }
+    }
+    .await
+    .map_err(banto_storage::storage_error);
+    let _ = conn.close().await;
+    binding
 }
 
 /// [`sqlite_restore_manifest`] の、履歴の一覧だけ（起動時の検査なし）。
@@ -781,10 +1089,31 @@ fn sqlite_migration_manifest() -> crate::backup::MigrationManifest {
 /// 起動できるかの判定は変わらない。
 async fn check_restore_candidate(
     candidate: PathBuf,
+    target: Option<PathBuf>,
 ) -> Result<crate::backup::CandidateVerdict, BantoError> {
+    use crate::backup::CandidateVerdict;
+    let set = if target.is_some() {
+        MigrationSet::Joiner
+    } else {
+        MigrationSet::Standard
+    };
+    match read_set(&candidate).await {
+        Ok(Some(actual)) if actual == set => {}
+        _ => {
+            return Ok(CandidateVerdict::Rejected(
+                "復元候補の認証方式が異なるか、確認できません".into(),
+            ))
+        }
+    }
+    if let Some(target) = target {
+        let binding = active_binding(&target).await?;
+        if binding.is_none() || binding != active_binding(&candidate).await? {
+            return Ok(CandidateVerdict::Rejected("共通認証の発行元・アプリ ID・資格が一致しません。参加中の資格で作成したバックアップを選んでください".into()));
+        }
+    }
     let copy = restore_check_copy_path(&candidate);
     let result = match tokio::fs::copy(&candidate, &copy).await {
-        Ok(_) => check_restore_copy(&copy).await,
+        Ok(_) => check_restore_copy(&copy, set).await,
         Err(err) => Err(BantoError::Other(format!(
             "リストア候補の検査用コピーを作れませんでした: {err}"
         ))),
@@ -799,11 +1128,25 @@ async fn check_restore_candidate(
     result
 }
 
-async fn check_restore_copy(copy: &Path) -> Result<crate::backup::CandidateVerdict, BantoError> {
+async fn check_restore_copy(
+    copy: &Path,
+    set: MigrationSet,
+) -> Result<crate::backup::CandidateVerdict, BantoError> {
     let pool = banto_storage::connect_sqlite(copy).await?;
-    let result = match run_migrations(&pool).await {
-        Ok(()) => match startup_check(&Db::Sqlite(pool.clone())).await {
-            Ok(_) => Ok(crate::backup::CandidateVerdict::Accepted),
+    let migrate = async {
+        run_app_migrations(&pool, set).await?;
+        run_shared_migrations(&pool).await
+    };
+    let db = Db::Sqlite(pool.clone());
+    let startup = async {
+        match set {
+            MigrationSet::Standard => startup_check(&db).await.map(|_| ()),
+            MigrationSet::Joiner => startup_check_joiner(&db).await,
+        }
+    };
+    let result = match migrate.await {
+        Ok(()) => match startup.await {
+            Ok(()) => Ok(crate::backup::CandidateVerdict::Accepted),
             // 読めなかった（判定ではない）。
             Err(err @ BantoError::Storage(_)) => Err(err),
             Err(err) => Ok(crate::backup::CandidateVerdict::Rejected(err.to_string())),
@@ -833,10 +1176,10 @@ fn sidecar_of(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", path.display()))
 }
 
-async fn run_app_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
+async fn run_app_migrations(pool: &SqlitePool, set: MigrationSet) -> Result<(), BantoError> {
     // この app 自身の分（admin-template のコピー）。記録テーブルを分ける理由は
     // モジュール doc 参照。
-    let mut migrator = sqlx::migrate!("./migrations-sqlite");
+    let mut migrator = set.migrator();
     migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
     migrator
         .run(pool)
@@ -1358,6 +1701,152 @@ mod tests {
         pool.close().await;
     }
 
+    #[test]
+    fn joiner_and_standard_use_the_same_application_migrations() {
+        let app = |set: MigrationSet| {
+            set.migrator()
+                .iter()
+                .filter(|m| m.version >= 101 && !matches!(m.version, 113 | 114))
+                .map(|m| (m.version, m.checksum.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(app(MigrationSet::Joiner), app(MigrationSet::Standard));
+    }
+
+    #[tokio::test]
+    async fn joiner_and_standard_are_never_converted_or_restored_over_each_other() {
+        let dir = crate::test_support::TempDir::new();
+        let standard = dir.path().join("standard.sqlite3");
+        let joined = dir.path().join("joined.sqlite3");
+        assert!(!is_joiner_profile(&joined).await.unwrap());
+        assert!(!joined.exists());
+        init_db(&standard).await.unwrap().close().await;
+        let pool = init_db_joiner(&joined).await.unwrap();
+        startup_check_joiner(&Db::Sqlite(pool.clone()))
+            .await
+            .unwrap();
+        let users: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'users')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!users);
+        pool.close().await;
+        for (path, other, joiner) in [(&standard, &joined, false), (&joined, &standard, true)] {
+            let pending = crate::backup::BackupService::pending_restore_file(path).unwrap();
+            std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+            std::fs::copy(other, &pending).unwrap();
+            let before = std::fs::read(path).unwrap();
+            let reservation = std::fs::read(&pending).unwrap();
+            let files = file_names(dir.path());
+            assert_eq!(is_joiner_profile(path).await.unwrap(), joiner);
+            if joiner {
+                assert!(init_db(path).await.is_err());
+                assert!(refuse_legacy_profile_joiner(path).await.is_err());
+            } else {
+                assert!(init_db_joiner(path).await.is_err());
+                assert!(refuse_legacy_profile(path).await.is_err());
+            }
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert_eq!(std::fs::read(&pending).unwrap(), reservation);
+            assert_eq!(file_names(dir.path()), files);
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_0114_keeps_the_same_pc_binding_and_limits_bytes() {
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.path().join("cg.sqlite3");
+        let pool = banto_storage::connect_sqlite(&path).await.unwrap();
+        let mut app = MigrationSet::Joiner.migrator();
+        app.dangerous_set_table_name(MIGRATIONS_TABLE);
+        app.run_to(113, &pool).await.unwrap();
+        sqlx::query("INSERT INTO cg_identity_binding(id,iss,aud,digest,active) VALUES(1,'issuer','app','old',1)")
+            .execute(&pool).await.unwrap();
+        let previous = active_binding(&path).await.unwrap().unwrap();
+        assert!(previous.remote.is_none());
+        app.run_to(114, &pool).await.unwrap();
+        assert!(active_binding(&path).await.unwrap().unwrap() == previous);
+        for too_large in ["a".repeat(65537), "あ".repeat(22000)] {
+            assert!(sqlx::query("UPDATE cg_identity_binding SET remote=?")
+                .bind(too_large)
+                .execute(&pool)
+                .await
+                .is_err());
+        }
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn joiner_restore_requires_the_same_active_binding() {
+        use crate::backup::BackupService;
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.path().join("cg.sqlite3");
+        let pool = init_db_joiner(&path).await.unwrap();
+        sqlx::query("INSERT INTO cg_identity_binding(id,iss,aud,digest,active) VALUES(1,'issuer','app','old',1)")
+            .execute(&pool).await.unwrap();
+        let backup = BackupService::new(path.clone(), Db::Sqlite(pool.clone()))
+            .with_migrations(sqlite_restore_manifest_joiner(&path));
+        let created = backup.create().await.unwrap();
+        sqlx::query("UPDATE cg_identity_binding SET digest='new'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(backup
+            .stage_restore_from_file(&created.file_name)
+            .await
+            .is_err());
+        assert!(backup.pending_restore().await.is_none());
+        sqlx::query("UPDATE cg_identity_binding SET digest='old', remote='{}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(backup
+            .stage_restore_from_file(&created.file_name)
+            .await
+            .is_err());
+        assert!(backup.pending_restore().await.is_none());
+        sqlx::query("UPDATE cg_identity_binding SET remote=NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        backup
+            .stage_restore_from_file(&created.file_name)
+            .await
+            .unwrap();
+        pool.close().await;
+        refuse_legacy_profile_joiner(&path).await.unwrap();
+        BackupService::apply_pending_restore_at_startup(
+            &path,
+            &sqlite_restore_manifest_joiner(&path),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        init_db_joiner(&path).await.unwrap().close().await;
+    }
+
+    #[tokio::test]
+    async fn joiner_refuses_mixed_and_legacy_schemas_without_writes() {
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.path().join("cg.sqlite3");
+        let pool = init_db_joiner(&path).await.unwrap();
+        sqlx::query("CREATE TABLE Users(id INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let legacy = dir.path().join("legacy.sqlite3");
+        write_banto_v7_db(&legacy).await;
+        for path in [&path, &legacy] {
+            let before = std::fs::read(path).unwrap();
+            assert!(is_joiner_profile(path).await.is_err());
+            assert!(init_db(path).await.is_err());
+            assert!(init_db_joiner(path).await.is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+    }
+
     /// 旧形式（記録テーブルが無いのに `users` か `settings` がある）は
     /// [`InitDbError::Legacy`] で拒否され、DB には何も足されない。
     #[tokio::test]
@@ -1453,14 +1942,22 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            is_legacy_schema(&pool).await.unwrap(),
-            Some(LegacyKind::BeforeSchemaReset)
-        );
+        assert!(matches!(
+            schema_set(&mut pool.acquire().await.unwrap(), Path::new("memory")).await,
+            Err(InitDbError::Legacy(LegacyDatabase {
+                kind: LegacyKind::BeforeSchemaReset,
+                ..
+            }))
+        ));
         pool.close().await;
 
         let fresh = init_db_memory().await.unwrap();
-        assert_eq!(is_legacy_schema(&fresh).await.unwrap(), None);
+        assert_eq!(
+            schema_set(&mut fresh.acquire().await.unwrap(), Path::new("memory"))
+                .await
+                .unwrap(),
+            Some(MigrationSet::Standard)
+        );
         fresh.close().await;
     }
 
@@ -1588,7 +2085,9 @@ mod tests {
     /// `modbus-tcp` と、平文のパスワードを持つ `postgres` の行（古い表の列は生の SQL で入れる）。
     async fn db_before_0025(path: &Path, rows: bool) {
         let pool = banto_storage::connect_sqlite(path).await.unwrap();
-        run_app_migrations(&pool).await.unwrap();
+        run_app_migrations(&pool, MigrationSet::Standard)
+            .await
+            .unwrap();
         let dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/banto-tags/migrations");
         let mut tags = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();

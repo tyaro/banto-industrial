@@ -48,6 +48,8 @@ export interface WriteAuditEntry {
 	actorUsername: string | null;
 	/** #1280: 操作者の `users.id`。 */
 	actorId: number | null;
+	/** 記録した時点の利用者 UID。API キー、ログインなし、旧記録では null。 */
+	actorUid: string | null;
 	/** #1280: 認証の方式（`account`・`grant:localAdmin`）。 */
 	actorKind: string | null;
 }

@@ -338,8 +338,6 @@ class Installer:
         self,
         exe_src: Path,
         config_text_for: Callable[[Path, str], str],
-        password: str,
-        create_admin: bool = True,
         start: bool = True,
         expected_version: Optional[str] = None,
         listen: str = DEFAULT_LISTEN,
@@ -372,10 +370,7 @@ class Installer:
             return res
         if not step("5-prepare-place", [exe, "prepare-place"]):
             return res
-        if create_admin and not step(
-            "6-create-admin", [exe, "create-admin", "--username", "acceptance"], stdin_text=password + "\n"
-        ):
-            return res
+        # ⑥ 共通認証への参加は運用管理者が行う。更新試験では利用者のログインを使わない。
         if start:
             if not scm_start():
                 res.failed_step = "7-start"

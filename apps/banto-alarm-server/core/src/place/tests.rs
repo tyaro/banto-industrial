@@ -786,26 +786,17 @@ mod windows {
         assert!(base.join("parent-swapped").join("data").is_dir());
     }
 
-    /// 握ったまま、排他のファイル・DB を開いて管理者を作り、控えから戻せる（握りが警報サーバー
+    /// 握ったまま、排他のファイル・DB を開いてmigration を当て、控えから戻せる（握りが警報サーバー
     /// 自身の DB の操作を妨げない）。管理者でなくても走る。
     #[tokio::test]
-    async fn create_admin_and_restore_work_while_the_data_dir_is_held() {
+    async fn migration_and_restore_work_while_the_data_dir_is_held() {
         let base = tempfile::tempdir().unwrap();
         let data = long(base.path()).join("data");
         std::fs::create_dir(&data).unwrap();
         let hold = hold_of(&data);
 
         hold.confirm(&WindowsPlaceOps, &data).unwrap();
-        crate::first_admin::run_create_admin(
-            &data,
-            crate::first_admin::NewAdmin {
-                username: "operator1",
-                password: "correct horse battery staple",
-                display_name: "operator1",
-            },
-        )
-        .await
-        .unwrap();
+        crate::store::open(&data).await.unwrap().close().await;
 
         // 控えを取って（`VACUUM INTO`）、握ったまま戻す。
         let backup = long(base.path()).join("backup.db");
@@ -826,7 +817,7 @@ mod windows {
     }
 
     /// `prepare-place` の形の置き場を読んだ握りは、DB を使い終えるまで置き場と祖先の名前の
-    /// 変更を断り、握ったまま管理者を作れる（`create-admin` の流れ: 確かめた握りのまま DB を
+    /// 変更を断り、握ったままDB を作れる（`join-identity` の流れ: 確かめた握りのまま DB を
     /// 開く）。管理者でしか走らない（CI）。
     #[tokio::test]
     async fn a_loaded_place_stays_held_until_the_db_work_is_done() {
@@ -846,16 +837,11 @@ mod windows {
         assert!(std::fs::rename(&place, parent.join("swapped")).is_err());
         assert!(std::fs::rename(&parent, base.join("parent-swapped")).is_err());
         hold.confirm(&WindowsPlaceOps, &config.data_dir).unwrap();
-        crate::first_admin::run_create_admin(
-            &config.data_dir,
-            crate::first_admin::NewAdmin {
-                username: "operator1",
-                password: "correct horse battery staple",
-                display_name: "operator1",
-            },
-        )
-        .await
-        .unwrap();
+        crate::store::open(&config.data_dir)
+            .await
+            .unwrap()
+            .close()
+            .await;
         assert!(std::fs::rename(&place, parent.join("swapped")).is_err());
 
         drop(hold);
@@ -1012,6 +998,7 @@ fn the_sensitive_children_follow_the_store_and_the_lock() {
         format!("{db}-shm"),
         format!("{db}-journal"),
         crate::lock::LOCK_FILE_NAME.to_string(),
+        crate::join::FILE.to_string(),
         BACKUPS_DIR.to_string(),
         LOGS_DIR.to_string(),
         crate::tls_identity::TLS_DIR.to_string(),
@@ -1029,6 +1016,7 @@ fn with_children() -> FakeOps {
         format!("{db}-wal"),
         format!("{db}-shm"),
         crate::lock::LOCK_FILE_NAME.to_string(),
+        crate::join::FILE.to_string(),
     ] {
         ops = ops.with_file(place().join(name), "");
     }
@@ -1068,6 +1056,7 @@ fn protected_children_pass_and_every_one_is_checked_before_reading() {
     let db = crate::store::DB_FILE_NAME;
     for child in [
         place().join(db),
+        place().join(crate::join::FILE),
         place().join(format!("{db}-wal")),
         place().join(BACKUPS_DIR).join(db),
         place()
@@ -1089,6 +1078,7 @@ fn every_unprotected_sensitive_child_is_refused_without_reading_the_config() {
     let db = crate::store::DB_FILE_NAME;
     let targets = [
         place().join(db),
+        place().join(crate::join::FILE),
         place().join(format!("{db}-wal")),
         place().join(format!("{db}-shm")),
         place().join(crate::lock::LOCK_FILE_NAME),
@@ -1167,9 +1157,9 @@ fn every_unprotected_sensitive_child_is_refused_without_reading_the_config() {
 }
 
 #[test]
-fn a_readable_db_guides_the_password_change() {
+fn a_readable_credential_guides_rejoining() {
     let mut ops = with_children();
-    entry_mut(&mut ops, &place().join(crate::store::DB_FILE_NAME))
+    entry_mut(&mut ops, &place().join(crate::join::FILE))
         .security
         .dacl
         .aces
@@ -1180,7 +1170,7 @@ fn a_readable_db_guides_the_password_change() {
         .unwrap_err()
         .lines()
         .join("\n");
-    assert!(lines.contains("パスワード"), "{lines}");
+    assert!(lines.contains("join-identity"), "{lines}");
 }
 
 #[test]

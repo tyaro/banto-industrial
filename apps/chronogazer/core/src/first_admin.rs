@@ -63,6 +63,13 @@ pub async fn create_admin_and_require_login_on(
     pool: &SqlitePool,
     admin: NewAdmin<'_>,
 ) -> Result<CreatedAdmin, BantoError> {
+    let joined: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'cg_identity_binding' COLLATE NOCASE)")
+        .fetch_one(pool).await.map_err(banto_storage::storage_error)?;
+    if joined {
+        return Err(BantoError::Other(
+            "共通認証用の DB に管理者は作成できません。利用者は Hub で管理してください".into(),
+        ));
+    }
     let users = UsersService::new(crate::db::Db::Sqlite(pool.clone()))
         .with_reserved_usernames(crate::local_grant::reserved_usernames());
     // BEGIN IMMEDIATE: 最初の文から書き込みのロックを取る。
@@ -170,6 +177,14 @@ pub async fn run_create_admin(
         )
     })?;
     refuse_a_pending_restore(&layout.db_path()).map_err(|err| failure_reason(&err))?;
+    if crate::db::is_joiner_profile(&layout.db_path())
+        .await
+        .map_err(|err| err.to_string())?
+    {
+        return Err(
+            "共通認証用の DB に管理者は作成できません。利用者は Hub で管理してください".into(),
+        );
+    }
     let opened = locked
         .open()
         .await

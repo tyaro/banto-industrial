@@ -26,10 +26,10 @@ use banto_alarm_server_core::ack::ACK_PATH;
 use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::config::HubConfig;
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+mod issuer;
 use banto_alarm_server_core::history::{EVENTS_PATH, HISTORY_PATH};
 use banto_alarm_server_core::hub::tagclient_factory;
-use banto_alarm_server_core::{start_with_hub_links, Config, RunningServer};
+use banto_alarm_server_core::Config;
 use banto_hub_core::broker_glue::HubDrivers;
 use banto_hub_core::controller::{CollectionController, CollectionState, RunMode};
 use banto_plc_sim::{parse_plan, Clock, Runtime};
@@ -38,6 +38,7 @@ use banto_tags::{
     TagInput, TagService,
 };
 use futures_util::StreamExt;
+use issuer::{start_with_hub_links, RunningServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -46,11 +47,6 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 mod common;
 use common::{test_hub, TestHub};
 
-const ADMIN: NewAdmin<'static> = NewAdmin {
-    username: "owner",
-    password: "owner-password-1",
-    display_name: "管理者",
-};
 const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
 /// 1 つの状態を待つ上限（来るはずのものが来ないときに試験を止めるため）。
 const WAIT: Duration = Duration::from_secs(15);
@@ -174,36 +170,15 @@ async fn login(addr: SocketAddr, username: &str, password: &str) -> String {
     body["token"].as_str().unwrap().to_owned()
 }
 
-/// viewer の利用者 `username` を作り、`permissions` を付けてログインする。
-async fn user(addr: SocketAddr, admin: &str, username: &str, permissions: &[&str]) -> String {
-    let password = format!("{username}-password-1");
-    let (code, body) = call(
-        addr,
-        "POST",
-        "/api/users",
-        admin,
-        &[],
-        Some(&json!({
-            "username": username, "password": password,
-            "displayName": username, "role": "viewer",
-        })),
+/// 発行元で権限を付けてから警報サーバーにログインする。
+async fn user(server: &RunningServer, username: &str, permissions: &[&str]) -> String {
+    server.issuer.create(username, permissions).await;
+    login(
+        server.local_addr(),
+        username,
+        &format!("{username}-password-1"),
     )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    let id = body["id"].as_i64().unwrap();
-    let (code, body) = call(
-        addr,
-        "PUT",
-        &format!("/api/users/{id}"),
-        admin,
-        &[],
-        Some(&json!({
-            "displayName": username, "role": "viewer", "permissions": permissions,
-        })),
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    login(addr, username, &password).await
+    .await
 }
 
 async fn read_key(addr: SocketAddr, admin: &str) -> String {
@@ -416,12 +391,11 @@ impl Plant {
         assert_eq!(status.state, CollectionState::Running, "{status:?}");
 
         let dir = tempfile::tempdir().unwrap();
-        run_create_admin(dir.path(), ADMIN).await.unwrap();
         let server = start_alarm(dir.path(), &hub).await;
         let addr = server.local_addr();
-        let admin = login(addr, ADMIN.username, ADMIN.password).await;
-        let eng = user(addr, &admin, "eng", &["alarm.read", "alarm.define"]).await;
-        let op = user(addr, &admin, "op1", &["alarm.read", "alarm.ack"]).await;
+        let admin = login(addr, issuer::OWNER, issuer::PASSWORD).await;
+        let eng = user(&server, "eng", &["alarm.read", "alarm.define"]).await;
+        let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
         let key = read_key(addr, &admin).await;
 
         let list = json!([{

@@ -567,9 +567,28 @@ pub struct Prepared {
     pub set_aside: SetAside,
 }
 
+/// 自前の認証用の復旧操作で参加中の DB を退けると、そのまま自前の認証で
+/// 起動してしまう。読める参加 DB では起動時の検証付きの復元だけを許す。
+async fn require_standard_recovery(path: &Path) -> Result<(), RecoveryError> {
+    match crate::db::is_joiner_profile(path).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(RecoveryError(
+            "共通認証用の DB です。元の DB を保管し、同じ参加資格で起動して復元を予約してください"
+                .into(),
+        )),
+        Err(InitDbError::Storage(err))
+            if classify_storage_message(&err.to_string()) == FailureKind::DatabaseCorrupt =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(RecoveryError(err.to_string())),
+    }
+}
+
 /// 新しく作り直す: 排他を取ってから（取れなければ何も変えない）壊れた DB を退ける。
 pub async fn recreate_database(db_path: &Path, stamp: &str) -> Result<Prepared, RecoveryError> {
     let lock = lock_for_recovery(db_path)?;
+    require_standard_recovery(db_path).await?;
     let set_aside = set_aside_broken_db(db_path, stamp).await?;
     Ok(Prepared { lock, set_aside })
 }
@@ -628,6 +647,7 @@ where
     Fut: std::future::Future<Output = Result<Option<AppliedRestoreInfo>, BantoError>>,
 {
     let mut lock = lock_for_recovery(db_path)?;
+    require_standard_recovery(db_path).await?;
     let pool = banto_storage::connect_sqlite_memory()
         .await
         .map_err(|err| RecoveryError(format!("リストアの準備に失敗しました: {err}")))?;

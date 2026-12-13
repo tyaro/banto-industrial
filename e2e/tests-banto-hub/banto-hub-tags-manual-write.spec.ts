@@ -5,7 +5,8 @@
  * 1. 書き込み不可のタグは、欄に理由が出てボタンが無い。
  * 2. 書き込めるタグ（シミュレーション接続）は、入力 → 「書き込む…」→ 確認のモーダル
  *    （送り先はシミュレータの帯）→ 「書き込む」で ok。監査 ID と、管理者への「履歴を見る」が出て、
- *    `/write-audit?tagId=` が口「管理画面」の行をそのタグだけで見せる。
+ *    `/write-audit?tagId=` が口「管理画面」の行をそのタグだけで見せる。書き込み監査と
+ *    一般監査で、利用者 UID を完全一致で絞り込み、同じ人の記録を確認できる。
  * 3. 確認のモーダルを開いたまま、背後で同じタグの番地を API で変えると、モーダルの
  *    「書き込む」は 409 `write_target_changed` になり、何も書かずに「確認からやり直し」を
  *    出す（読み直した新しい書き込み先でもう一度押せば ok）。
@@ -14,7 +15,13 @@
  * と同じパターン）。ファイル名は `banto-hub-smoke.spec.ts` より辞書順で後。
  */
 import { expect, test, type Page } from '@playwright/test';
-import { CSRF_HEADERS, fetchAuthToken, groupNodeByName, injectAuthToken } from './banto-hub-auth';
+import {
+	CSRF_HEADERS,
+	fetchAuthToken,
+	groupNodeByName,
+	HUB_ADMIN_USERNAME,
+	injectAuthToken
+} from './banto-hub-auth';
 
 const CONNECTION_NAME = 'e2e-mwrite-plc';
 const GROUP_NAME = 'e2e-mwrite-group';
@@ -146,6 +153,45 @@ test.describe.serial('banto-hub 管理画面からの手動書き込み (#1280 P
 		await expect(row.getByTestId('write-audit-channel')).toHaveText('管理画面');
 		await expect(row.getByTestId('write-audit-operator')).not.toHaveText('—');
 		await expect(row).toContainText('成功');
+
+		// 名前ではなく、ログインしたアカウント自身の UID を両方の詳細で確かめる。
+		const response = await page.request.get('/api/auth/identity', {
+			headers: { ...CSRF_HEADERS, Authorization: `Bearer ${token}` }
+		});
+		expect(response.ok()).toBe(true);
+		const { accountId: uid } = (await response.json()) as { accountId: string };
+		expect(uid).toMatch(/^.{2,}$/);
+		const detail = page.getByTestId('audit-actor-uid');
+		await row.click();
+		await expect(detail).toHaveText(uid);
+
+		const uidInput = page.getByLabel('利用者 UID（完全一致）');
+		const apply = page.getByRole('button', { name: 'UID で絞り込む' });
+		const clear = page.getByRole('button', { name: 'UID を解除' });
+		await uidInput.fill(uid.slice(0, -1));
+		await apply.click();
+		await expect(page.getByText('書き込み監査の記録はありません。')).toBeVisible();
+		await expect(detail).toHaveCount(0);
+		await uidInput.fill(uid);
+		await apply.click();
+		await expect(row).toBeVisible();
+		await clear.click();
+		await expect(uidInput).toHaveValue('');
+		await expect(page.getByTestId('write-audit-tag-filter')).toContainText(`${tagWId}`);
+		await expect(row).toBeVisible();
+
+		await page.goto('/audit-log');
+		await uidInput.fill(uid.slice(0, -1));
+		await apply.click();
+		await expect(page.getByText(/^0件の記録があります。/)).toBeVisible();
+		await uidInput.fill(uid);
+		await apply.click();
+		await page.getByRole('row').filter({ hasText: HUB_ADMIN_USERNAME }).first().click();
+		await expect(detail).toHaveText(uid);
+		await clear.click();
+		await expect(uidInput).toHaveValue('');
+		await expect(detail).toHaveCount(0);
+		await expect(page.getByText(/^[1-9][\d,]*件の記録があります。/)).toBeVisible();
 	});
 
 	test('3. 確認の後で書き込み先が変わると、書かずに確認からやり直しを求める', async () => {

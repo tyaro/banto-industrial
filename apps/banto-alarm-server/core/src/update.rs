@@ -168,8 +168,12 @@ fn compare(applied: &[AppliedRow], known: &BTreeMap<i64, Vec<u8>>) -> MigrationP
 /// この版が `data_dir` の DB に migration を当てるかを、DB を書き換えずに判定する（モジュール
 /// doc）。排他は取らない（動いているサービスと両立する）。
 pub async fn migration_plan(data_dir: &Path) -> MigrationPlan {
-    let db_path = data_dir.join(DB_FILE_NAME);
-    match std::fs::symlink_metadata(&db_path) {
+    migration_plan_for_file(&data_dir.join(DB_FILE_NAME)).await
+}
+
+/// 起動前と復元候補の検査で、同じ読み取り専用の判定を使う。
+pub(crate) async fn migration_plan_for_file(db_path: &Path) -> MigrationPlan {
+    match std::fs::symlink_metadata(db_path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => {
             return MigrationPlan::Unknown(format!(
@@ -186,7 +190,7 @@ pub async fn migration_plan(data_dir: &Path) -> MigrationPlan {
         }
     }
     let mut conn = match SqliteConnectOptions::new()
-        .filename(&db_path)
+        .filename(db_path)
         .read_only(true)
         .create_if_missing(false)
         .connect()
@@ -200,12 +204,28 @@ pub async fn migration_plan(data_dir: &Path) -> MigrationPlan {
             ))
         }
     };
+    // 過去の版の利用者を含む DB は履歴が欠けていても参加用 DB に変換しない。
+    match has_local_users(&mut conn).await {
+        Ok(false) => {}
+        Ok(true) => return MigrationPlan::Refused(LOCAL_USERS_REASON.into()),
+        Err(err) => return MigrationPlan::Unknown(format!("利用者の表を確認できません: {err}")),
+    }
     let result = read_applied(&mut conn).await;
     let _ = conn.close().await;
     match result {
         Ok(applied) => compare(&applied, &known_migrations()),
         Err(err) => MigrationPlan::Unknown(format!("migration の記録を読めません: {err}")),
     }
+}
+
+pub(crate) const LOCAL_USERS_REASON: &str = "旧版の利用者の表がある DB は使えません。旧 DB を保管し、新しいデータフォルダで共通認証を設定してください";
+
+pub(crate) async fn has_local_users(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users' COLLATE NOCASE)",
+    ).fetch_one(conn).await
 }
 
 async fn read_applied(conn: &mut sqlx::SqliteConnection) -> Result<Vec<AppliedRow>, sqlx::Error> {
@@ -707,7 +727,7 @@ mod tests {
             .await
             .unwrap();
         // 旧い版: feature で足す migration を含まない一覧。
-        sqlx::migrate!("./migrations-sqlite")
+        sqlx::migrate!("./migrations-joiner-sqlite")
             .run(&pool)
             .await
             .unwrap();

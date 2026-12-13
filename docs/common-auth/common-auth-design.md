@@ -1,10 +1,10 @@
 # 利用者管理を 1 か所にまとめる設計（共通の認証）
 
-状態: **設計（未実装）**。2026-12-11 作成。§12 の D1〜D13 は 2026-12-11 にオーナーが推奨どおりに決定した。次は banto への提案（§13 の B0、ADR）。コードは読んだだけで、ビルド・試験はしていない。
+状態: **I7 まで実装（2026-12-12）**。§12 の D1〜D13 は 2026-12-11 オーナー決定。banto v13.0.0 で同じ PC または別 PC の Hub が発行元、警報サーバーと ChronoGazer が参加アプリになる。
 対象: banto-hub・ChronoGazer・banto-alarm-server・temp-scada（scada-host／scada-server）と、土台の banto。
 関連: 警報サーバーの設計書 A8・U1（`docs/alarm-server/alarm-server-design.md:29`・`:567`）、#1527（`:208` 以降）、banto#697（利用者ごとの権限）。
 
-読んだコードの版: banto は手元の作業ツリー（v11.7.0 の 1 つ先）。ただし下で引いた認証のファイル（`crates/banto-server/src/auth/*`・`routes/users.rs`・`grant.rs`、`crates/banto-admin-services/src/users.rs`・`permissions.rs`）は **v11.4.0 と差分が無い**ことを `git diff --stat v11.4.0 HEAD` で確かめた。行番号は v11.4.0 でも同じ。
+設計時の調査は banto v11.4.0 相当。以下の「今の形」と上流への提案は当時の記録。実装では [ADR-0042](https://github.com/tyaro/banto/blob/v13.0.0/docs/adr/0042-shared-identity-assertion.md) と [参加の手順](https://github.com/tyaro/banto/blob/v13.0.0/docs/recipes/join-shared-identity.md) を参照する。
 
 ---
 
@@ -20,7 +20,7 @@
 
 ---
 
-## 1. 今の形（確かめたこと）
+## 1. 導入前の形（確かめたこと）
 
 ### 1.1 banto の認証の部品
 
@@ -150,6 +150,14 @@ X を推す。**X では、同じ PC の中に限れば署名は TLS の固定�
 
 ### 4.2 鍵の配り方と固定
 
+**I2b の実装（2026-12-12）**。Windows で発行元を準備するときは Hub サービスを停止し、管理者として `banto-hub-elev.exe prepare-identity` を実行する。初回に鍵を作り、再実行では既存の鍵を保つ。`banto-hub-elev.exe identity-fingerprint` は公開情報だけを読み、発行元 ID と現在の公開鍵の SHA-256 指紋を表示する。TLS 証明書の指紋とは別に照合する。
+
+秘密は `identity\issuer-secrets.jsonl` に SYSTEM・Administrators だけが読める状態で保存する。鍵の更新では一時的に旧・新の 2 行を保存し、公開一覧の置換で切り替える。再起動時には公開一覧と一致する 1 行だけを採用する。世代だけを進める場合は秘密の 1 行を原子的に置換する。`prepare-identity --replace` は現在の組を確認できる場合に限り発行元 ID を保って鍵を作り直し、変更前後の指紋を表示する。鍵の紛失や破損からの復旧は未対応。既存ファイルを自動で作り直さない。
+
+**I1 の実装（2026-12-12）**。同じ PC では `banto-identity-trust` が `<ProgramData>\BantoHub\identity\public-keys.json` を読む。`banto-hub-tls-trust` でルート・子フォルダー・ファイルの保護と実パスを確かめ、同じハンドルから最大 64 KiB を読む。TLS 証明書の配置とは独立している。信頼の根はこの置き場の保護にある。
+
+I2 で書く側は `IssuerService::key_snapshot()` を 1 回呼び、`iss`（小文字 16 進 32 桁）・`key`（現在の公開鍵）・`key_list`（署名付き一覧）を `encode_public_keys` に渡す。JSON の欄は `iss`・`key`・`keyList` の 3 つだけ。読み書きの両方で上流の `KeyList::verify` が発行元・現在の鍵・署名を照合する。秘密鍵はこのファイルに含めない。
+
 - **発行元の鍵**: 発行元のアプリの保護した置き場（Hub なら `<ProgramData>\BantoHub\identity\`。SYSTEM・Administrators だけが書ける）に、秘密鍵と「公開鍵の一覧」（`iss`・今の鍵・次の鍵）を置く。**秘密鍵は DB にもバックアップにも入れない**（DB の控えを持ち出しても証明を作れないように）。作るのは管理者のサブコマンド（`prepare-identity`、Hub の `prepare-hub-tls`・警報サーバーの `prepare-tls` と同じ流儀）。
 - **同じ PC のアプリ（設定なし）**: 公開鍵の一覧を、`banto-hub-tls-trust` と同じ確かめ（既知のフォルダから辿らずに開く・所有者・DACL。`lib.rs:16-30`）をしてから読む。置き場が保護されていなければ中身を信じない。これで同じ PC の参加は「発行元がいれば自動」にできる（`banto-hub-bootstrap` の前例）。
 - **別の PC のアプリ**: 管理者が発行元の URL を入れ、アプリが発行元の TLS の指紋と**発行元の鍵の指紋**を見せる。管理者は発行元の画面かサブコマンド（`identity-fingerprint`）の表示と見比べて承認する（警報サーバーと SCADA の指紋の固定と同じ。設計書 `:363`）。固定するのは `iss`・公開鍵・TLS の指紋の 3 つ。
@@ -203,8 +211,8 @@ X を推す。**X では、同じ PC の中に限れば署名は TLS の固定�
 ### 6.3 LAN と TLS
 
 - 発行元の口（証明を出す・見直す・鍵の一覧）は **TLS だけ**。loopback も TLS（Hub の 8723）。
-- 別の PC のアプリの参加は、発行元が LAN で TLS を待ち受けられることが前提。**Hub は今 LAN が平文**なので、Hub に LAN の TLS（警報サーバーの P7b と同じ: 自己署名・指紋の固定）を足すまでは「同じ PC の参加」だけにする。
-- **今もある弱み（この案で重くなる）**: LAN のブラウザが Hub・ChronoGazer に平文でログインしている（閉域 LAN 前提、`tag-server-design.md:1270`）。パスワードが 1 つになると、1 か所で盗み見られたパスワードが全アプリに効く。**共通の利用者に切り替えたアプリは、LAN からのアカウントのログインを TLS の口でだけ受ける**、を条件にすることを推す（§12 の D8）。
+- 別の PC のアプリの参加は、発行元が LAN で TLS を待ち受けられることが前提。I6 は管理 UI・REST・WebSocket の LAN 接続に対応する。I7 では既定サービスで発行元と 8723 が使えるときに限り、参加用 API を LAN 用 TLS に加える。
+- **平文でのログイン（D8）**。共通認証の利用時は平文 HTTP をループバックに限る。Hub の LAN 用 TLS を有効にするときも同じ制約を課す。ChronoGazer の参加時は平文 LAN の待ち受けを拒否する。
 
 ---
 
@@ -283,14 +291,13 @@ banto 側で要る変更（提案）:
 
 ---
 
-## 11. 今の利用者の移し方（互換は保たない）
+## 11. 既存の利用者と DB の扱い
 
-1. **Hub（発行元）**: Hub の今の `users`・`user_permissions` がそのまま正本になる（移す物が無い）。Hub に利用者がいない現場（ローカル管理モードだけで使っていた）は、最初の admin を `create-admin` で作る。
-2. **ほかのアプリの利用者**: 既定は**捨てて、発行元で付け直す**。人数が多い現場のために、管理者のサブコマンド `import-users --from <アプリの DB>` を用意する（利用者名・パスワードのハッシュ〔同じ banto のハッシュなので写せる〕・`account_uid`・ロール・権限を写す。**同じ利用者名が既にあれば写さず一覧に出す**。勝手に混ぜない）。
-3. **警報サーバー**: 配布前で試験の利用者だけなので捨てる。
-4. **切り替え**: アプリごとに管理者のサブコマンド `join-identity`（同じ PC なら引数なし）で参加にする。参加にしたら自分の `users` の表はログインには使わない。表を消す前に、5. の監査の `actor_uid` の書き込みを済ませる（消すのはその後の migration）。戻す（自前に戻す）のも管理者のサブコマンドで、監査に残す。
-5. **古い監査の行**: `audit_log` には旧い表の `actor_id`（数）と利用者名しかなく、`actor_id` → `account_uid` の対応は旧い `users` の表にしか無い。そこで、`users` の表を消す前に、旧い表の `users.id` → `account_uid` で `audit_log.actor_uid`（§13 の B4 の列）を**書き込んでおく**（同じ migration の中で、表を消す前に行う。消した人の行など対応の無い行は NULL＝不明のまま）。**書き込むのは `actor_kind = 'account'`（本人のアカウントのセッション・ログイン）の行だけ**。`AuditActor::attribute`（banto の `banto-admin-services/src/audit.rs:327-350`）は、印の付いたセッション（デスクトップ版のログイン無し＝`local`、`audit_as_builtin_admin` の grant＝`grant:<種類>`）の行にも組み込みの admin の `users.id` を `actor_id` に入れ、主体の種類は `actor_kind` にだけ残す。`actor_id` だけで結合すると、端末の操作に admin の `account_uid` が入り、admin 本人の操作と結び付いてしまう。そこで `local`・`grant:*`・`cli`・アプリ独自の種類（API キーなど）・`actor_kind` が NULL か知らない値の行は、`actor_id` が `users.id` に合っても **`actor_uid` は NULL のまま**にし、`actor_kind`・`actor_id`・利用者名は書き換えない（元の主体の種類を残す）。Hub の `hub_write_audit` など `actor_kind` を持つほかの監査の表（I5）も同じ規則（PR #1529 のオーナーのレビューで直した）。これで `import-users` で `account_uid` を引き継いだ人は前後がつながり、利用者名を使い回した別人と取り違えない。引き継がなかった人も、旧い `account_uid` で旧いアプリの中の行どうしはつながる（発行元の人とはつながらない）。（PR #1529 の Codex のレビューで直した。対応の表を残す案もあるが、列に書き込めば表が要らない）
-6. **migration の写し**: 参加のアプリは `users`・`user_permissions` が要らなくなるが、同じ写しの中の `settings`・`audit_log`・`ui_settings` は要る。**写しは無くならない**（減るのは認証の列の変更に追従する手間）。写しそのものを減らすには、banto が migration を「認証」と「管理の土台」に分けて配る提案が別に要る。
+1. Hub の既存の利用者と権限を発行元で管理する。利用者がいない場合は管理者を用意し、各アプリの利用者と必要な権限を Hub で設定する。利用者の自動移行は行わない。`import-users` は §13 の任意の計画（I9）。
+2. 切替前に旧構成の実行ファイル・設定とデータを保管する。**参加用には別の新しい DB を作る。** 旧 DB の `users` を消したり、旧監査行の `actor_uid` を埋め直したりしない。過去の記録を同名の新しい利用者に結び付けない。
+3. [警報サーバーの切替手順](../alarm-server/alarm-server-design.md#i3-での変更2026-12-12)に従い、参加コマンドと Windows サービスで同じ新しいデータフォルダを使う。旧方式の DB は起動・復元できない。旧版へ戻す場合は保管した旧構成を使う。
+4. [ChronoGazer の参加と復元](../../apps/chronogazer/README.md#hub-の共通認証に参加するwindows)では自前認証を継続することもできる。切り替える場合は新しい参加用フォルダを指定し、利用する方式ごとに資格を登録する。離脱しても参加用 DB が自前認証の DB に変換されることはない。
+5. 参加用の migration は上流の参加アプリ向けの SQL と各アプリ固有の SQL を使う。自前認証用と参加用の履歴を混ぜない。
 
 ---
 
@@ -330,29 +337,66 @@ banto 側で要る変更（提案）:
 
 ### banto-industrial・temp-scada
 
-| 段         | 中身                                                                                                   | 備考                                                                                                              |
-| ---------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| I0         | 設計書（この文書を `docs/` へ、D1〜D13 の決定を日付つきで）                                            | docs だけ                                                                                                         |
-| I1         | 共有 crate: 発行元の公開鍵の一覧を保護した置き場から確かめて読む（`banto-hub-tls-trust` の部品を使う） | 置き場の規則は 1 か所                                                                                             |
-| I2         | Hub: 発行元の役（`prepare-identity`・`identity-fingerprint`・鍵の置き場・口を 8723 に）                | Hub 自身は自前のまま。D9 の規則                                                                                   |
-| I3         | **警報サーバーを参加に**（最初の利用者。配布前で利用者を捨てられる・権限が 3 つで小さい）              | `alarm.*` の一覧を発行元へ。セッションの ACK の押した人は `sub`。U1 の b の実装に当たるので設計書 A8・U1 を改める |
-| I4         | ChronoGazer: 自前／参加の切り替え（`join-identity`）、デスクトップ版・サービス版の両方                 | 実機: 行き来して同じ利用者で入れる                                                                                |
-| I5         | Hub の書込み監査などに `actor_uid`                                                                     | —                                                                                                                 |
-| I6         | Hub の LAN の TLS（D7・D8 の前提。別の Issue）                                                         | 警報サーバーの P7b と同じ形                                                                                       |
-| I7         | 別の PC の参加（指紋の見比べ）                                                                         | I6 の後                                                                                                           |
-| I8         | temp-scada: scada-host を参加に（`scada.*`）、#1527 の `actorId` に `sub`                              | temp-scada のセッションで                                                                                         |
-| I9（任意） | `import-users`                                                                                         | D10 次第                                                                                                          |
+**I2a（Hub の登録とロックダウン）**。Hub の migration 0116 は上流の `SQLITE_SCHEMA` と同じ 2 表を追加する。既存 DB では登録 0 件で始まり、ログイン設定は変えない。0117 は D9 を DB で守る。ロックダウン前の登録と、登録が 1 件でもある間のロックダウン解除を拒否する。アプリの資格を失効させても登録は残る。管理者がパスワードを忘れたときは、ローカル管理モードへ戻さず `banto-hub-elev reset-password` で復旧する。
+
+**I2c（Hub の発行元 API）**。固定の鍵を別の利用者 DB に結び付けないように、Windows サービスの既定のプロファイル・保護を確認した標準の DB・既定の TLS（8723）が揃った経路に限って発行する。発行元が有効な場合、または参加登録がある場合、平文の LAN 待ち受けでは起動しない。管理 API ではロックダウンと管理者アカウントのセッションを要求する。参加アプリは各アプリ専用の資格を使う。公開鍵と引き継ぎの鎖は TLS で資格なしに取得できる。[準備手順](../../apps/banto-hub/README.md)を参照。Windows サービスを使った実機の受入は未実施。
+
+**I3（警報サーバーの参加）**。参加専用の新規 DB を使い、ローカルの利用者管理を外した。参加のたびに権限の一覧を Hub に届け、`JoinerRole::admin_login_probe` の `require_login` で管理者を確認する。セッションの ACK と定義の適用には証明の `sub` を記録する。手順は[警報サーバーの設計書 §6](../alarm-server/alarm-server-design.md#i3-での変更2026-12-12)。管理者権限での Windows サービスの実機受入は未実施。
+
+**I4（ChronoGazer の参加）**。自前の認証は既存 DB で続けられる。共通認証には別の新規フォルダを使う。§11 の切り替えは DB の選択で行い、既存の利用者や監査の行は変換しない。参加用 DB に発行元・宛先・資格の照合値を記録し、離脱後も所有者の対応を残す。フリートレンドは `cg_subjects` で `sub` に一意な番号を対応させ、個人設定は `UiSettingsOwner::Subject` を使う。デスクトップ版とサービス版は同じ DB に対して、それぞれの保存先にアプリの秘密を準備する。共通認証では平文 LAN の待ち受けを拒否する。[参加・離脱手順](../../apps/chronogazer/README.md#hub-の共通認証に参加するwindows)を参照。Windows の実サービスとデスクトップ版の往復は未検証。
+
+上流の #1195 は v12.0.0、#1212 は v13.0.0 で提供された。I3・I4 では参加用の migration を使った新規 DB を用意する。ログイン必須の設定を保存するたびに `JoinerRole::admin_login_probe` から `require_login` を呼ぶ。I4 の Tauri では `AuthState::authenticate_external_with_link` の 1 回の結果から権限と接続状態を返す。
+
+| 段         | 中身                                                                                                   | 備考                                                                                  |
+| ---------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| I0         | 設計書（この文書を `docs/` へ、D1〜D13 の決定を日付つきで）                                            | docs だけ                                                                             |
+| I1         | 共有 crate: 発行元の公開鍵の一覧を保護した置き場から確かめて読む（`banto-hub-tls-trust` の部品を使う） | 置き場の規則は 1 か所                                                                 |
+| I2         | Hub: 発行元の役（`prepare-identity`・`identity-fingerprint`・鍵の置き場・口を 8723 に）                | Hub 自身は自前のまま。D9 の規則                                                       |
+| I3         | 警報サーバーが Hub に参加（2026-12-12 実装）                                                           | `alarm.*` の一覧を発行元へ。セッションの ACK の押した人は `sub`。設計書 A8・U1 を更新 |
+| I4         | ChronoGazer のデスクトップ版とサービス版で自前／参加を選択（2026-12-12 実装）                          | 実機での起動方式の切り替えは未検証                                                    |
+| I5         | Hub の書込み監査と統合ログに `actor_uid`（2026-12-12 実装）                                            | 0118 より前の書込みは補完しない                                                       |
+| I6         | Hub の LAN の TLS（D7・D8 の前提。2026-12-12 実装）                                                    | Windows の既定サービスとコンソール版。発行元 API の公開は I7                          |
+| I7         | 別の PC の参加（指紋の見比べ）                                                                         | 2026-12-12 実装                                                                       |
+| I8         | temp-scada: scada-host を参加に（`scada.*`）、#1527 の `actorId` に `sub`                              | temp-scada のセッションで                                                             |
+| I9（任意） | `import-users`                                                                                         | D10 次第                                                                              |
+
+**I6（Hub の LAN 用 TLS）**。既存の 8723 と別の証明書・秘密鍵・ポートを使う。設定は [Hub の運用ガイド §6](../hub/banto-hub-operations.md#6-tls--リバースプロキシ)。ロックダウンを済ませたときだけ、通常の管理画面と API を HTTPS で提供する。LAN の TLS 接続の確立は同時 32 件、1 件あたり 10 秒まで。書込みの受付枠と停止処理をほかの待ち受けと共有する。共通認証の発行元の管理 API は引き続き同じ PC の保護された既定サービスの 8723 だけで提供する。
 
 順の理由: B1（純粋な部品）は先に固めても誰も困らない。アプリへの適用は、失う物が無い警報サーバーから。Hub の LAN の TLS は量が多いので、同じ PC の構成を先に通す。
 
 ---
 
+### 別 PC から参加する
+
+I7 では警報サーバーと ChronoGazer が別 PC の Hub に参加できる。同じ PC の参加では、従来どおり接続先と指紋の指定を省略する。
+
+1. Hub の Windows 既定サービスで[発行元](../../apps/banto-hub/README.md#共通認証の発行元を準備するwindows-サービス)と [LAN 用 TLS](../hub/banto-hub-operations.md#6-tls--リバースプロキシ) を準備する。LAN 用には `prepare-lan-tls` が作る自己署名証明書を使う。証明書に含まれる DNS 名か IPv4 アドレスで接続する。管理者が Hub 上で `banto-hub-elev.exe lan-tls-fingerprint` と `banto-hub-elev.exe identity-fingerprint` を実行し、LAN 用証明書の指紋、発行元 ID（`iss`）、現在の署名用公開鍵の指紋を確認する。
+2. 同じ PC の 8723 でアプリごとに宛先を登録し、秘密を安全に受け渡す。参加先の準備は[警報サーバー](../alarm-server/alarm-server-design.md#i3-での変更2026-12-12)または [ChronoGazer](../../apps/chronogazer/README.md#hub-の共通認証に参加するwindows) の手順に従う。
+3. 参加する PC で次のうち該当する照会を行う。URL はポート番号までを指定する。末尾のスラッシュは付けない。照会では資格を送信せず、設定も保存しない。
+
+```powershell
+.\banto-alarm-server.exe identity-probe --issuer https://hub.example.lan:8727
+.\chronogazer-server.exe identity-probe --issuer https://hub.example.lan:8727
+```
+
+4. **Hub で確認した 3 項目と照会結果を別経路で照合する。** 1 つでも違えば中止する。照会結果をそのまま承認しない。参加アプリを停止し、次の例の宛先、管理者名、URL と山括弧の値を実際のものに替えて実行する。指紋は 16 進 64 桁で、バイト間のコロンは省略できる。ChronoGazer のデスクトップ用には `--desktop` を付ける。
+
+```powershell
+.\banto-alarm-server.exe join-identity --aud alarm:00112233aabbccdd --username owner --issuer https://hub.example.lan:8727 --iss "<発行元ID>" --tls-sha256 "<LAN証明書の指紋>" --key-sha256 "<公開鍵の指紋>"
+.\chronogazer-server.exe join-identity --aud cg:00112233aabbccdd --username owner --issuer https://hub.example.lan:8727 --iss "<発行元ID>" --tls-sha256 "<LAN証明書の指紋>" --key-sha256 "<公開鍵の指紋>"
+```
+
+5. 参加コマンドは接続先を再照合する。アプリの秘密、Hub 管理者のパスワードの順に標準入力で渡す。どちらもコマンド行には書かない。参加後にアプリを起動し、Hub の利用者でログインできることを確かめる。
+
+初回は証明書の取得だけで TLS 接続を打ち切る。改めて証明書を固定し、名前と有効期間を検証してから `GET /api/identity/bootstrap` で `iss`・`key`・`keyList` を取得し、一覧の署名を検証する。LAN の参加用 API にはアプリの登録や鍵の更新を含めない。LAN 用証明書を更新した場合は参加先ごとに指紋を照合して再参加する。署名鍵の計画更新は上流の引き継ぎ署名で追跡する。引き継ぎを検証できない場合は新しい鍵を自動で信用しない。
+
+警報サーバーでは保護された `identity.json` に接続先と公開情報を含め、ファイル全体の照合値を DB に置く。ChronoGazer では参加用 DB のみ 0114 で `cg_identity_binding.remote` を追加する。同じ PC の既存資格はこの列が NULL のままで、照合値も変わらない。別 PC では保管庫に置く秘密とこの列の全バイトから照合値を計算し、保管庫の項目名にも結び付ける。デスクトップとサービスで DB を共有する場合は、証明書更新後に両方で参加し直す。参加先を検証できなければ同じ PC の Hub に接続し直すことはない。
+
 ## 14. 確かめていないこと・気になる点
 
 - **発行元が取られたときの PLC への書込み**（§6.1）: **決定（2026-12-11 オーナー）: 別の条件は足さない**。「キーを持つ＝書ける」で問題ない（Hub の権限の簡素化の設計 PR #1530 の U-A と同じ）。何に書けるかはタグの `writable`、Hub 全体の書込みの受付・上限・監査で守る。
 
-- banto の `AuthState` に「セッションに証明を添える」口を足す具体の形（`SessionLookup` は利用者名が鍵で、同じ利用者の 2 つのセッションを区別できない。`session.rs:87-93`）。banto の ADR で型を決めるまで、B3 の量は読めない。
-- Hub・ChronoGazer の LAN のログインが実際に平文であること（設計書の記述 `tag-server-design.md:1270` で確かめただけで、待ち受けのコードは読んでいない）。
+- 実機 2 台での証明書の配布・更新と、別の PC からの参加時の指紋の照合（I7）。
 - temp-scada の「管理者・閲覧者・Guest」が banto のロールとどう対応しているか（Issue #1527 の本文で読んだだけ。scada-host の `Role` の使い方は冒頭しか読んでいない）。
 - 発行元の保護した置き場を、一般の利用者のデスクトップ版が**読める**ようにしてよいか（公開鍵の一覧だけ。TLS の証明書は Users の読み取りを許している `banto-hub-tls-trust/src/lib.rs:26-27` ので同じ扱いにできる見込みだが、MSIX の仮想化の下での読み取りは未確認）。
 - 中継の間、パスワードがアプリのメモリを通る（今も各アプリで通っている）。ログ・監査に出さない規則は今の `audited_credential_verifier` と同じにする必要がある。

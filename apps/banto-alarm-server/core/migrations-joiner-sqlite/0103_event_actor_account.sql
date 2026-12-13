@@ -1,0 +1,11 @@
+-- ACK のイベントに押した人のアカウントの id を残す（docs/alarm-server/alarm-server-design.md
+-- §6「P4c-1 で決めたこと」、#1439 P4c-1、2026-12-09 オーナーのレビュー）。
+--
+-- `actor_account_id`: 押した人の `users.id`（banto のアカウント。`AUTOINCREMENT` で消しても
+--   番号を使い回さないので、削除の後に同じ名前で作り直した利用者とも区別できる）。`actor` は
+--   表示用の利用者名のまま。発行元は列に持たず「その行の履歴（`history.history_id`）」とする:
+--   `users` は同じ DB にあり、DB を作り直すと履歴の id も変わるので、(履歴の id,
+--   actor_account_id) で独立した警報サーバーの記録をまとめても取り違えない。
+-- この列を足す前の行（名前だけの ACK）は NULL のまま＝id 不明で、同じ名前の今のアカウントと
+-- 結び付けない。
+ALTER TABLE events ADD COLUMN actor_account_id INTEGER;

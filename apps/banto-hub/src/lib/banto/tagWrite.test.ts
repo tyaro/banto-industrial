@@ -256,6 +256,14 @@ describe('/write-audit の絞り込み', () => {
 			{ field: 'tagId', op: 'eq', value: 5 }
 		]);
 	});
+	it('利用者 UID を完全一致で併用し、UID だけを解除できる', () => {
+		const existing = writeAuditFilters('ok', 5);
+		expect(writeAuditFilters('ok', 5, 'AbC123')).toEqual([
+			...existing,
+			{ field: 'actorUid', op: 'eq', value: 'AbC123' }
+		]);
+		expect(writeAuditFilters('ok', 5, '')).toEqual(existing);
+	});
 });
 
 describe('5xx は「送っていない」と言わない', () => {

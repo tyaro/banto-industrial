@@ -17,12 +17,19 @@ embed-ui = ["dep:rust-embed"]
 [dependencies]
 banto-core = { workspace = true }
 banto-storage = { workspace = true, features = ["sqlite"] }
-banto-server = { workspace = true }
+banto-server = { workspace = true, features = ["identity"] }
+banto-identity.workspace = true
+banto-identity-trust = { path = "../../../crates/banto-identity-trust", features = ["remote"] }
+banto-hub-tls-trust = { path = "../../../crates/banto-hub-tls-trust" }
+banto-tagclient = { path = "../../../crates/banto-tagclient" }
+reqwest = { workspace = true, features = ["rustls"] }
+sha2.workspace = true
+zeroize.workspace = true
 # I2a（2026-10-04）: users/settings/audit/backup の 4 サービスは banto の
 # ものを使う（`src/lib.rs` の re-export。ChronoGazer 固有の設定キーだけ
 # `src/settings.rs` に型付きのラッパとして残す）。argon2/password-hash は
 # この crate から直接は使わなくなった（ハッシュは `UsersService` の中）。
-banto-admin-services = { workspace = true }
+banto-admin-services = { workspace = true, features = ["identity"] }
 # #1161 PR4: API キー（形式・ハッシュ・照合・表への SQL・拒否の応答）は HUB と
 # 共有する crate を使う。接頭辞 `cg` とスコープ（`read`・`config`）は
 # `src/api_keys.rs` が決める（docs/chronogazer/chronogazer-agent-api-design.md §3）。
@@ -100,6 +107,7 @@ qrcode = { workspace = true }
 # 0.61 系（banto-safe-root・banto-instance-lock と同じ版）で、feature を足す
 # だけ（Cargo.lock にノードは増えない）。
 [target.'cfg(windows)'.dependencies]
+keyring.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -116,6 +124,7 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 # R2b-5c: ランプ波つきのワイヤのシミュレータ（`banto_plc::ramp`。`dev_plc` とテストの「対照の実機」）。
 banto-plc = { path = "../../../crates/banto-plc", features = ["simulator"] }
 # 段 4（opcua-client-design.md §6）: `opcua` ドライバでの一巡の結合試験が、本物の OPC UA
@@ -131,9 +140,6 @@ tempfile = { workspace = true }
 # #1306 段 3（archive の試験）: 書き出した生の値の Parquet を読み戻す（banto-tarchive と同じ版）。
 parquet = { workspace = true }
 arrow-array = { workspace = true }
-# テストの HTTP クライアント（`tests/chronogazer_server.rs`・`server_host` のテストなど）。
-reqwest = { workspace = true }
-
 # R1-D の D-4（2026-10-09）: tests/mini_soak.rs の working set の記録
 # （`GetProcessMemoryInfo`）専用。`apps/banto-hub/core` の tests/soak.rs と
 # 同じもの（同じ 0.61 系・同じ feature）で、tokio/mio 等が既に依存木に持って

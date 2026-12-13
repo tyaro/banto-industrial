@@ -33,6 +33,13 @@ pub mod events;
 pub mod first_admin;
 // #392 B1-4: `GET /api/host`（未認証。シェルの probe が別製品・別 DB を見分ける）。
 pub mod host_info;
+pub mod identity;
+
+/// ChronoGazer の人の操作はロールで決める。独立して付ける権限はまだ無い。
+pub fn permission_catalog() -> banto_admin_services::permissions::PermissionCatalog {
+    banto_admin_services::permissions::PermissionCatalog::empty()
+}
+
 // #392 A1: 同じ DB を 2 プロセスで開かないための単一インスタンス排他。
 // デスクトップと `banto-serve` が DB を開く前に呼ぶ。
 pub mod instance_lock;

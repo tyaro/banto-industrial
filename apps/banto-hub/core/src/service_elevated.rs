@@ -9,7 +9,7 @@
 //!
 //! ## 固定アクション（[`ElevatedAction`]）
 //!
-//! `banto-hub-elev.exe <action> [args...]`が受け付けるのは次の11種類のみ -
+//! `banto-hub-elev.exe <action> [args...]`が受け付けるのは次の15種類のみ -
 //! フリーフォームのコマンド文字列は一切受け付けない（UAC 昇格した管理者
 //! プロセスに任意コマンドを渡させないためのセキュリティ境界、実装指示の
 //! 「固定アクション」要求そのもの）。**2026-08-31 追加の2種類
@@ -30,6 +30,10 @@
 //! | `revert-to-local-admin`    | `[profile-id]` - 対象 profile をロックダウン済み→ローカル管理モードへ戻す（[`crate::local_admin::revert_to_local_admin`]、下記「ロックダウン回復アクション」節） |
 //! | `prepare-sink-config`        | 引数なし - banto-hub-sink の設定ファイルの置き場 `%ProgramData%\BantoHub\sink\` を確かめ終えてから SYSTEM・Administrators だけに整え、中の設定ファイルの所有者・ACL を整え直し、`.example` を差し替える（[`crate::sink_config_prepare`]、#630 PR-2） |
 //! | `prepare-hub-tls`            | `[--renew]` - Hub の loopback TLS の鍵と証明書を `%ProgramData%\BantoHub\tls\` に、作るのと同時に保護された DACL を付けて作る。既にあれば確かめて保つ（壊れている・期限切れ・片方だけ・露出していれば断る）。`--renew` で作り直す（[`crate::hub_tls_prepare`]、#644 PR1a） |
+//! | prepare-lan-tls | --dns 名前・--ip IPv4（繰り返し可）と任意の --replace。LAN 専用の自己署名証明書を準備 |
+//! | lan-tls-fingerprint | 引数なし。LAN 専用の証明書の指紋を表示 |
+//! | `prepare-identity`           | `[--replace]` - 共通認証の発行元の鍵を準備する。作り直す場合だけ `--replace` を付ける |
+//! | `identity-fingerprint`       | 引数なし。発行元の公開鍵の指紋を表示する |
 //!
 //! ## ロックダウン回復アクション（`reset-password`/`revert-to-local-admin`、
 //! 2026-08-31 オーナー決定・docs/hub/tag-server-design.md §5.6 制約3/4）
@@ -236,7 +240,7 @@ use thiserror::Error;
 /// `banto-hub-elev.exe <action>`が受け付ける固定アクション。
 ///
 /// フリーフォームの文字列は受け付けない（[`ElevatedAction::parse`]は既知の
-/// 11種類以外`None`を返す）- モジュール doc の「固定アクション」節参照。
+/// 15種類以外`None`を返す）- モジュール doc の「固定アクション」節参照。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevatedAction {
     SetupOperators,
@@ -256,6 +260,14 @@ pub enum ElevatedAction {
     /// #644 PR1a（2026-11-13）: Hub の loopback TLS の鍵と証明書を作る・確かめる
     /// （[`crate::hub_tls_prepare`]）。引数は無しか`--renew`だけ。
     PrepareHubTls,
+    /// LAN 用の独立した TLS 身元を作成する。
+    PrepareLanTls,
+    /// LAN 用の証明書の指紋を確認する。
+    LanTlsFingerprint,
+    /// 共通認証の発行元の鍵を準備する。引数は無しか `--replace`。
+    PrepareIdentity,
+    /// 共通認証の発行元の公開鍵の指紋を表示する。引数なし。
+    IdentityFingerprint,
 }
 
 impl ElevatedAction {
@@ -270,10 +282,14 @@ impl ElevatedAction {
     pub const REVERT_TO_LOCAL_ADMIN: &'static str = "revert-to-local-admin";
     pub const PREPARE_SINK_CONFIG: &'static str = "prepare-sink-config";
     pub const PREPARE_HUB_TLS: &'static str = "prepare-hub-tls";
+    pub const PREPARE_LAN_TLS: &'static str = "prepare-lan-tls";
+    pub const LAN_TLS_FINGERPRINT: &'static str = "lan-tls-fingerprint";
+    pub const PREPARE_IDENTITY: &'static str = "prepare-identity";
+    pub const IDENTITY_FINGERPRINT: &'static str = "identity-fingerprint";
 
     /// [`ElevatedAction::as_str`]が返しうる全文字列 - CLI のヘルプ表示・
     /// エラーメッセージ用（`bin/banto-hub-elev.rs`参照）。
-    pub const ALL_NAMES: [&'static str; 11] = [
+    pub const ALL_NAMES: [&'static str; 15] = [
         Self::SETUP_OPERATORS,
         Self::GRANT_SERVICE_ACL,
         Self::GRANT_PROFILE_ACL,
@@ -285,6 +301,10 @@ impl ElevatedAction {
         Self::REVERT_TO_LOCAL_ADMIN,
         Self::PREPARE_SINK_CONFIG,
         Self::PREPARE_HUB_TLS,
+        Self::PREPARE_LAN_TLS,
+        Self::LAN_TLS_FINGERPRINT,
+        Self::PREPARE_IDENTITY,
+        Self::IDENTITY_FINGERPRINT,
     ];
 
     /// 大文字小文字を区別する完全一致のみ受け付ける（セキュリティ境界 -
@@ -303,6 +323,10 @@ impl ElevatedAction {
             Self::REVERT_TO_LOCAL_ADMIN => Some(Self::RevertToLocalAdmin),
             Self::PREPARE_SINK_CONFIG => Some(Self::PrepareSinkConfig),
             Self::PREPARE_HUB_TLS => Some(Self::PrepareHubTls),
+            Self::PREPARE_LAN_TLS => Some(Self::PrepareLanTls),
+            Self::LAN_TLS_FINGERPRINT => Some(Self::LanTlsFingerprint),
+            Self::PREPARE_IDENTITY => Some(Self::PrepareIdentity),
+            Self::IDENTITY_FINGERPRINT => Some(Self::IdentityFingerprint),
             _ => None,
         }
     }
@@ -320,6 +344,10 @@ impl ElevatedAction {
             Self::RevertToLocalAdmin => Self::REVERT_TO_LOCAL_ADMIN,
             Self::PrepareSinkConfig => Self::PREPARE_SINK_CONFIG,
             Self::PrepareHubTls => Self::PREPARE_HUB_TLS,
+            Self::PrepareLanTls => Self::PREPARE_LAN_TLS,
+            Self::LanTlsFingerprint => Self::LAN_TLS_FINGERPRINT,
+            Self::PrepareIdentity => Self::PREPARE_IDENTITY,
+            Self::IdentityFingerprint => Self::IDENTITY_FINGERPRINT,
         }
     }
 }
@@ -475,6 +503,9 @@ pub enum ElevatedError {
         ElevatedAction::PREPARE_HUB_TLS
     )]
     HubTlsRefused,
+    /// LAN の証明書の読み込み・準備に失敗した。
+    #[error("banto-hub-elev: LAN TLS: {0}")]
+    LanTls(String),
     /// `reset-password`・`revert-to-local-admin`の対象の profile を決められない
     /// （profile-id の許可リスト・マシンの環境のルート。#626 の論点 8）。
     #[error(transparent)]
@@ -1039,7 +1070,7 @@ fn revert_to_local_admin_action(profile_id: Option<&str>) -> Result<(), Elevated
 /// （`username`は省略不可 - モジュール doc「ロックダウン回復アクション」
 /// 節参照。新パスワードは引数ではなく標準入力から読む）、
 /// `revert-to-local-admin`は0〜1個の`[profile-id]`、`prepare-hub-tls`は無しか
-/// `--renew`だけ（[`crate::hub_tls_prepare::parse_args`]）を受け付け、他のアクションは
+/// `--renew`だけ、`prepare-identity` は無しか `--replace` だけ、prepare-lan-tls は DNS/IP と任意の --replace を受け付け、他のアクションは
 /// 追加引数を受け付けない - モジュール doc の action 表参照）。
 #[cfg(windows)]
 pub fn run(action: ElevatedAction, args: &[String]) -> Result<(), ElevatedError> {
@@ -1110,6 +1141,51 @@ pub fn run(action: ElevatedAction, args: &[String]) -> Result<(), ElevatedError>
                 crate::hub_tls_prepare::parse_args(args).map_err(ElevatedError::InvalidArgs)?;
             prepare_hub_tls(renew)
         }
+        ElevatedAction::PrepareLanTls => {
+            let options = crate::lan_tls::parse_args(args).map_err(ElevatedError::InvalidArgs)?;
+            crate::lan_tls::prepare(options).map_err(ElevatedError::LanTls)
+        }
+        ElevatedAction::LanTlsFingerprint => {
+            if !args.is_empty() {
+                return Err(ElevatedError::InvalidArgs(
+                    "lan-tls-fingerprint は引数を受け付けません".into(),
+                ));
+            }
+            let id = crate::lan_tls::load().map_err(ElevatedError::LanTls)?;
+            println!("{}", crate::lan_tls::identity_lines(&id).join("\n"));
+            Ok(())
+        }
+        ElevatedAction::PrepareIdentity | ElevatedAction::IdentityFingerprint => {
+            let output = identity_output(
+                action,
+                args,
+                crate::identity_store::prepare_identity,
+                crate::identity_store::identity_fingerprint,
+            )?;
+            println!("{output}");
+            Ok(())
+        }
+    }
+}
+
+/// 引数をすべて確かめるまでは置き場に触れない。表示に使うのは成功時の公開情報だけ。
+#[cfg(any(windows, test))]
+fn identity_output(
+    action: ElevatedAction,
+    args: &[String],
+    prepare: impl FnOnce(bool) -> Result<String, banto_core::BantoError>,
+    fingerprint: impl FnOnce() -> Result<String, banto_core::BantoError>,
+) -> Result<String, ElevatedError> {
+    match (action, args) {
+        (ElevatedAction::PrepareIdentity, []) => Ok(prepare(false)?),
+        (ElevatedAction::PrepareIdentity, [flag]) if flag == "--replace" => Ok(prepare(true)?),
+        (ElevatedAction::IdentityFingerprint, []) => Ok(fingerprint()?),
+        (ElevatedAction::PrepareIdentity, _) => Err(ElevatedError::InvalidArgs(
+            "prepare-identity は引数なしか --replace だけを指定してください".into(),
+        )),
+        _ => Err(ElevatedError::InvalidArgs(format!(
+            "'{action}' は引数を受け付けません"
+        ))),
     }
 }
 
@@ -1403,6 +1479,83 @@ mod tests {
             ElevatedAction::parse("prepare-hub-tls"),
             Some(ElevatedAction::PrepareHubTls)
         );
+        assert_eq!(
+            ElevatedAction::parse("prepare-identity"),
+            Some(ElevatedAction::PrepareIdentity)
+        );
+        assert_eq!(
+            ElevatedAction::parse("identity-fingerprint"),
+            Some(ElevatedAction::IdentityFingerprint)
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn invalid_lan_arguments_are_refused_before_storage() {
+        for action in [
+            ElevatedAction::PrepareLanTls,
+            ElevatedAction::LanTlsFingerprint,
+        ] {
+            assert!(matches!(
+                run(action, &["--key".into(), "file".into()]),
+                Err(ElevatedError::InvalidArgs(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn identity_actions_print_the_requested_public_information() {
+        use ElevatedAction::{IdentityFingerprint, PrepareIdentity};
+        for (action, args, expected) in [
+            (PrepareIdentity, vec![], "準備済み"),
+            (
+                PrepareIdentity,
+                vec!["--replace".to_owned()],
+                "作り直しました",
+            ),
+            (IdentityFingerprint, vec![], "SHA-256 01:02:03"),
+        ] {
+            let output = identity_output(
+                action,
+                &args,
+                |replace| {
+                    Ok(if replace {
+                        "作り直しました"
+                    } else {
+                        "準備済み"
+                    }
+                    .to_owned())
+                },
+                || Ok("SHA-256 01:02:03".to_owned()),
+            )
+            .unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn identity_actions_reject_invalid_args_before_accessing_the_store() {
+        use ElevatedAction::{IdentityFingerprint, PrepareIdentity};
+        for (action, args) in [
+            (PrepareIdentity, vec!["--renew".into()]),
+            (PrepareIdentity, vec!["--Replace".into()]),
+            (
+                PrepareIdentity,
+                vec!["--replace".into(), "--replace".into()],
+            ),
+            (IdentityFingerprint, vec!["--replace".into()]),
+            (IdentityFingerprint, vec!["path".into()]),
+        ] {
+            let err = identity_output(
+                action,
+                &args,
+                |_| panic!("prepare"),
+                || panic!("fingerprint"),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ElevatedError::InvalidArgs(_)));
+            assert!(failure_line(&err).contains(action.as_str()));
+        }
     }
 
     #[test]
@@ -1434,7 +1587,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), original_len, "ALL_NAMES に重複がある");
-        assert_eq!(original_len, 11, "固定アクションは11種類のはず");
+        assert_eq!(original_len, 15, "固定アクションは15種類のはず");
     }
 
     #[test]

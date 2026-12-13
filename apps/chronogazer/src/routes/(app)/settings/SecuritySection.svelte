@@ -40,6 +40,8 @@
 	import { UnsavedChangesNotice } from '@banto/forms';
 	import { guardUnsavedChanges, UNSAVED_DISCARD, UNSAVED_NOTICE } from '#lib/unsavedChanges.js';
 	import { authSettingsStore } from './authSettingsStore.svelte';
+	import { userSource, readUserSource } from '#lib/banto/identity.svelte.js';
+	import { UserManagementNotice } from '@banto/ui';
 	import { canManageAuthMode, errorMessage } from './shared';
 
 	const tauri = isTauri();
@@ -114,6 +116,9 @@
 	let disabledDraft = $state(false);
 	let disabledRoleDraft = $state<AuthDisabledRole>('admin');
 	let applyingAuth = $state(false);
+	let username = $state('');
+	let password = $state('');
+	const needsAdmin = $derived(userSource.mode === 'joined' && !disabledDraft);
 
 	// banto #214（admin-template と同じ）: 未保存の確認。保存済みの値
 	// （`authSettingsStore.value`）と下書きが違えば未保存。保存が成功すると
@@ -129,6 +134,8 @@
 
 	/** 保存済みの認証設定へ下書きを戻す（「変更を取り消す」）。 */
 	function resetDraftsToSaved(): void {
+		username = '';
+		password = '';
 		const value = authSettingsStore.value;
 		if (!value) return;
 		disabledDraft = value.disabled;
@@ -160,7 +167,13 @@
 
 		applyingAuth = true;
 		try {
-			const next = await applyAuthSettings(disabledDraft, disabledRoleDraft);
+			const saved = applyAuthSettings(
+				disabledDraft,
+				disabledRoleDraft,
+				needsAdmin ? { username, password } : undefined
+			);
+			password = '';
+			const next = await saved;
 			authSettingsStore.apply(next);
 			// banto v2.0.0（#260、S-94/S-96/S-99）: Rust はこの適用の中でデスクトップの
 			// セッションそのものを付け替え、セッションの `seq` を進める（ON にすると
@@ -199,6 +212,19 @@
 		}
 	}
 </script>
+
+{#if userSource.management}
+	<section>
+		<h2>共通認証</h2>
+		<UserManagementNotice management={userSource.management} />
+		{#if server}
+			<p>共通認証への参加はサービスを停止し、管理者が join-identity を実行します。</p>
+		{/if}
+	</section>
+{:else if userSource.mode === 'error'}
+	<p class="error">利用者の管理先を確認できませんでした。</p>
+	<button type="button" onclick={readUserSource}>再試行</button>
+{/if}
 
 {#if server && isAdmin(sessionStore.role) && authSettingsStore.value?.localGrantSupported}
 	<section>
@@ -253,8 +279,14 @@
 			<p class="note" data-testid="local-grant-no-login-note">
 				いまはログインなしの設定のため、この PC
 				からは誰でもログインなしの権限で入れます。ここで保存した権限が効くのは、サービスを止めて
-				<code>chronogazer-server create-admin --username &lt;名前&gt;</code>
-				で最初の管理者を作った後（ログイン必須になった後）からです。
+				{#if userSource.mode === 'joined'}
+					<code>chronogazer-server join-identity</code> で Banto Hub の管理者を確認し、ログイン必須にした後からです。
+				{:else if userSource.mode === 'local'}
+					<code>chronogazer-server create-admin --username &lt;名前&gt;</code>
+					で最初の管理者を作った後（ログイン必須になった後）からです。
+				{:else}
+					ログイン必須にした後からです。
+				{/if}
 			</p>
 		{/if}
 
@@ -271,7 +303,7 @@
 		<p class="status">
 			ログイン不要モード: <strong>
 				{authSettingsStore.value?.disabled ? '有効' : '無効'}
-			</strong>（デスクトップアプリの画面だけに効く設定で、ここからは変更できません）
+			</strong>（ここからは変更できません）
 		</p>
 	</section>
 {/if}
@@ -281,7 +313,13 @@
 		<h2>認証</h2>
 
 		<label class="toggle">
-			<input type="checkbox" bind:checked={disabledDraft} />
+			<input
+				type="checkbox"
+				bind:checked={disabledDraft}
+				onchange={() => {
+					password = '';
+				}}
+			/>
 			ログイン不要モードを有効にする
 		</label>
 
@@ -296,8 +334,35 @@
 			</label>
 		</div>
 
+		{#if needsAdmin}
+			<div class="server-fields">
+				<p>
+					保存のたびに Banto Hub
+					でこのアプリの管理者としてログインできるか確認します。パスワードは保存しません。
+				</p>
+				<label class="field">
+					管理者のユーザー名<input type="text" bind:value={username} autocomplete="username" />
+				</label>
+				<label class="field">
+					管理者のパスワード<input
+						type="password"
+						bind:value={password}
+						autocomplete="current-password"
+					/>
+				</label>
+			</div>
+		{/if}
 		<div class="save-row">
-			<button type="button" onclick={saveAuthSettings} disabled={applyingAuth}>保存して適用</button>
+			<button
+				type="button"
+				onclick={saveAuthSettings}
+				disabled={applyingAuth ||
+					userSource.mode === 'loading' ||
+					userSource.mode === 'error' ||
+					(needsAdmin && (!username || !password))}
+			>
+				保存して適用
+			</button>
 			{#if dirty}
 				<button type="button" onclick={resetDraftsToSaved} disabled={applyingAuth}>
 					{UNSAVED_DISCARD}
@@ -321,7 +386,8 @@
 		{/if}
 
 		<p class="note warning">
-			この端末を完全に信頼できる場合のみ有効化してください。LANアクセスは閲覧公開を有効にした場合のみ併用できます。
+			この端末を完全に信頼できる場合のみ有効化してください。
+			{#if userSource.management}共通認証への参加中は、この PC 以外からの接続は受け付けません。{:else}LANアクセスは閲覧公開を有効にした場合のみ併用できます。{/if}
 		</p>
 	</section>
 {/if}

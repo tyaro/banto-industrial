@@ -101,6 +101,7 @@ async fn fixture_with(
     let (tx, _rx) = broadcast::channel(16);
     let settings_lock = Arc::new(tokio::sync::Mutex::new(()));
     let host = HostAccess {
+        joiner: None,
         local: LocalAccess {
             start,
             always_on_listener,
@@ -1257,7 +1258,7 @@ async fn a_grant_evicted_before_its_audit_is_still_audited_with_its_role() {
         };
         let state = LocalAccessState {
             access,
-            users: f.users.clone(),
+            users: Some(f.users.clone()),
             auth: f.auth.clone(),
             audit: f.audit.clone(),
             settings: f.settings.clone(),
@@ -1375,6 +1376,7 @@ async fn each_auth_put_answers_with_the_value_it_saved() {
         .unwrap();
     let audit = AuditLogService::new(Db::Sqlite(audit_pool.clone()));
     let router = settings_admin_router(SettingsAdminState {
+        joined: false,
         settings: f.settings.clone(),
         users: f.users.clone(),
         audit: audit.clone(),
@@ -1485,4 +1487,150 @@ async fn concurrent_auth_puts_each_answer_with_their_own_value() {
         let (value, restart, answered) = handle.await.unwrap();
         assert_eq!(answered, (value.to_string(), restart), "{value}");
     }
+}
+
+#[path = "../../tests/support/shared_issuer.rs"]
+mod shared_issuer;
+
+/// 参加用の DB には users が無い。発行元は別 DB とし、HTTP の往復だけをテスト用に置き換える。
+#[tokio::test]
+async fn joined_rest_uses_the_issuer_subject_and_keeps_local_grants() {
+    use crate::identity::HubIdentity;
+    let dir = tempfile::tempdir().unwrap();
+    let (keys, aud, transport, sub) =
+        shared_issuer::open(dir.path(), PASSWORD, crate::permission_catalog()).await;
+    let identity = HubIdentity::with_transport(keys, aud, transport);
+    let pool = crate::db::init_db_joiner(dir.path().join("joined.db"))
+        .await
+        .unwrap();
+    let db = Db::Sqlite(pool.clone());
+    let users = UsersService::new(db.clone());
+    let settings = SettingsService::new(db.clone()).without_local_accounts();
+    let audit = AuditLogService::new(db.clone());
+    let joiner = identity.joiner(audit.clone());
+    let auth = joiner.auth_state();
+    let setting = LocalGrantSetting::Role(Role::Viewer);
+    write_setting(&settings, setting).await.unwrap();
+    assert!(identity
+        .require_login(&pool, "owner", "wrong-password")
+        .await
+        .is_err());
+    assert!(settings.auth_config().await.unwrap().disabled);
+    identity
+        .require_login(&pool, "owner", PASSWORD)
+        .await
+        .unwrap();
+    assert!(!settings.auth_config().await.unwrap().disabled);
+    let (tx, _rx) = broadcast::channel(16);
+    let settings_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let host = HostAccess {
+        joiner: Some(joiner),
+        local: LocalAccess {
+            start: LocalGrantStart::Initialized(setting),
+            always_on_listener: true,
+        },
+        lan: LanControl::detached(),
+        settings_lock: settings_lock.clone(),
+        ..HostAccess::closed()
+    };
+    let router = api_router(
+        users.clone(),
+        settings.clone(),
+        audit.clone(),
+        BackupService::new(PathBuf::from("unused-in-tests").join("db.sqlite3"), db),
+        PlcConnectionService::new(pool.clone()),
+        CollectionGroupService::new(pool.clone()),
+        TagService::new(pool.clone()),
+        CollectorService::new(
+            pool.clone(),
+            PathBuf::from("unused-in-tests"),
+            crate::test_support::drivers(),
+        ),
+        DisplayGroupService::new(pool.clone()),
+        auth.clone(),
+        tx,
+        host,
+    );
+
+    let (code, status) = send(
+        &router,
+        "GET",
+        "/api/auth/status",
+        Some(LOCAL),
+        Some(LOCAL_HOST),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{status}");
+    assert!(status["userManagement"].is_object(), "{status}");
+    assert_eq!(status["grants"]["localDesktop"], true);
+    assert_eq!(
+        grant(&router, Some(LAN), Some(LOCAL_HOST)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        grant(&router, Some(LOCAL), Some(LOCAL_HOST)).await.0,
+        StatusCode::OK
+    );
+    let token = login(&router, "owner").await;
+    for path in ["/api/users", "/api/auth/setup"] {
+        let method = if path == "/api/users" { "GET" } else { "POST" };
+        assert_eq!(
+            send(
+                &router,
+                method,
+                path,
+                Some(LOCAL),
+                Some(LOCAL_HOST),
+                Some(&token),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let (code, body) = send(
+        &router,
+        "PUT",
+        "/api/ui-settings/dock.layout",
+        Some(LOCAL),
+        Some(LOCAL_HOST),
+        Some(&token),
+        Some(json!({"value":"one"})),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    let owner: String = sqlx::query_scalar("SELECT owner FROM ui_settings WHERE key='dock.layout'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, format!("sub:{sub}"));
+    let (_, ids) = crate::display_groups::tests::seed_tags(&pool, 1).await;
+    let (code, body) = send(
+        &router,
+        "POST",
+        "/api/free-trends",
+        Some(LOCAL),
+        Some(LOCAL_HOST),
+        Some(&token),
+        Some(json!({"name":"trend", "timeWindowSec":300, "pens":[{"tagId":ids[0]}]})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let owner: String = sqlx::query_scalar(
+        "SELECT s.sub FROM free_trends t JOIN cg_subjects s ON s.id=t.created_by_user_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, sub);
+    let audit: (Option<i64>, String) =
+        sqlx::query_as("SELECT actor_id,actor_uid FROM audit_log WHERE resource='free_trends'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, (None, sub));
+    pool.close().await;
 }

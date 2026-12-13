@@ -13,6 +13,9 @@
 //! ため、重複させずにここへ移した（オーナー決定: 確かめは共有 crate に切り出し、Hub と
 //! ChronoGazer で同じコードを使う）。Hub の判定・順序・文言は移す前と変えない。
 //!
+//! 共通認証の [`read_identity_public_keys`] は同じ手順で `identity\public-keys.json` を
+//! 読む。TLS の置き場や証明書の有無には依存しない。
+//!
 //! ## 何を信じるか
 //!
 //! 一般の利用者は ProgramData に `BantoHub` を先に作って、偽の証明書を置ける。そこで、置き場の
@@ -193,8 +196,8 @@ pub use dacl::{root_dacl_problems, ROOT_TAKEOVER_MASK};
 pub use ops::{FileOpenError, ReadError, TlsDir, TlsFile, TlsTrustOps};
 pub use place::{
     check_cert_exposure, exposure_fault, load_pinned_hub_cert, open_checked_file, open_place,
-    parse_single_certificate, read_checked, CheckedPlace, HubCertPin, PlaceFault, Remedy,
-    Unavailable,
+    parse_single_certificate, read_checked, read_identity_public_keys, CheckedPlace, HubCertPin,
+    PlaceFault, Remedy, Unavailable,
 };
 pub use revocation::{
     lock_user_revocations, read_user_revocations, reconcile_user_revocations,

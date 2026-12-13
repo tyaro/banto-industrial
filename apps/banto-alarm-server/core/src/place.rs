@@ -1,7 +1,7 @@
 //! 既定の置き場と、読む前の保護の確かめ（P7a、設計 §6「P7a で決めたこと」）。
 //!
 //! 設定ファイル `banto-alarm-server.toml` には Hub の API キー（`[hub].api_key`）が平文で入り、
-//! データのフォルダの SQLite には利用者・パスワードの hash・セッションが入る。そこで Hub の
+//! データのフォルダの `identity.json` にはアプリの秘密、SQLite には監査と警報の履歴が入る。そこで Hub の
 //! サイドカー（`banto-hub-sink` の `config::place`、#630）と同じ規則で、**SYSTEM と
 //! Administrators だけが開ける置き場でなければ起動しない**。
 //!
@@ -41,7 +41,7 @@
 //!
 //! 1 と 3 で確かめたフォルダ（設定ファイルのフォルダとデータのフォルダ）のハンドルは閉じずに
 //! 返し、実行ファイルは排他のファイルと DB を**使い終えるまで**持つ（コンソール・サービスは
-//! 止まるまで、`create-admin` はパスワードを尋ねる前から書き終えるまで、`restore` は戻し
+//! 止まるまで、`join-identity` はパスワードを尋ねる前から書き終えるまで、`restore` は戻し
 //! 終えるまで）。ハンドルは共有に削除を含めずに開いている（`pin_dir_read_only`）ので、持って
 //! いる間は**そのフォルダと祖先**の名前の変更・削除が断られる（NTFS は開いたハンドルのある
 //! 木の名前の変更を断る。試験 `a_held_place_and_its_ancestors_cannot_be_renamed_or_removed`）。
@@ -55,9 +55,10 @@
 //!
 //! | 子 | 種類 | 開く物 |
 //! | --- | --- | --- |
-//! | `alarm-server.db` | ファイル | `store::open`（利用者・パスワードの hash・セッション・履歴） |
+//! | `alarm-server.db` | ファイル | `store::open`（API キーの hash・監査・履歴） |
 //! | `alarm-server.db-wal`・`-shm` | ファイル | SQLite（WAL） |
 //! | `alarm-server.db-journal` | ファイル | SQLite（ロールバックの journal。WAL でない開き方で残った物） |
+//! | `identity.json` | ファイル | 共通認証のアプリ資格（DB の控えには含めない） |
 //! | `alarm-server.lock` | ファイル | 二重起動の診断ファイル（`lock`、パスで書く） |
 //! | `backups\`（中のすべて） | 木 | `restore`（`backups\alarm-server.db\` の予約・`pre-restore-*` の控え）・`backup`（同じフォルダの控え）・`set-aside-db`（`backups\set-aside-<時刻>\` へ退避した DB。[`crate::update`]） |
 //! | `logs\`（中のすべて） | 木 | サービスのログ（`logs\banto-alarm-server-service.log`） |
@@ -304,6 +305,7 @@ pub fn sensitive_children() -> Vec<(String, ChildKind)> {
         (format!("{db}-shm"), ChildKind::File),
         (format!("{db}-journal"), ChildKind::File),
         (crate::lock::LOCK_FILE_NAME.to_string(), ChildKind::File),
+        (crate::join::FILE.to_string(), ChildKind::File),
         (BACKUPS_DIR.to_string(), ChildKind::Tree),
         (LOGS_DIR.to_string(), ChildKind::Tree),
         (crate::tls_identity::TLS_DIR.to_string(), ChildKind::Tree),
@@ -386,9 +388,9 @@ impl PlaceError {
                 ));
                 if problems.iter().any(Problem::may_have_leaked) {
                     lines.push(
-                        "ほかの利用者が DB・ログ・バックアップ（パスワードの hash・セッション・警報の履歴）を\
-                         読み書きできた可能性があります。利用者のパスワードの変更と、履歴・監査の確かめを\
-                         検討してください（TLS の鍵なら `prepare-tls --replace` で作り直し、SCADA の固定を新しい\
+                        "ほかの利用者が DB・ログ・バックアップなどを読み書きできた可能性があります。\
+                         履歴・監査を確認してください。identity.json なら Hub でアプリの秘密を作り直し、\
+                         `join-identity` で参加し直してください（TLS の鍵なら `prepare-tls --replace` で作り直し、SCADA の固定を新しい\
                          指紋に更新します）"
                             .to_string(),
                     );
@@ -790,7 +792,7 @@ pub fn check_place<O: PlaceOps>(ops: &O, dir: &Path) -> Result<(), PlaceError> {
 }
 
 /// 確かめた置き場の握り（[`load`] が設定と一緒に返す）。実行ファイルは、排他のファイルと DB を
-/// 使い終えるまで（コンソール・サービスは止まるまで、`create-admin` は書き終えるまで、
+/// 使い終えるまで（コンソール・サービスは止まるまで、`join-identity` は書き終えるまで、
 /// `restore` は戻し終えるまで）これを持ち、開く直前に [`PlaceGuard::confirm_data_dir`] を呼ぶ。
 #[must_use = "DB を使い終えるまで持つ（手放すとフォルダの名前を差し替えられる）"]
 pub struct PlaceGuard {

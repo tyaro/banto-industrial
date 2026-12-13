@@ -47,13 +47,10 @@
 //!
 //! ## P4a で足したもの（認証）
 //!
-//! - **banto の認証**（[`auth`]）: 利用者・ログインのセッション・権限（`alarm.read`・
-//!   `alarm.ack`・`alarm.define`、banto#697）・監査を、Hub・ChronoGazer と同じ banto の部品で
-//!   持つ（設計 U1 の決定 a）。DB は同じ SQLite（`migrations-sqlite/` の `0002`〜`0015`・`0017` は
-//!   上流の写し、警報サーバーの表は `0101` から）。
-//! - **API キー**（[`api_keys`]）: 接頭辞 `al`、スコープは `alarm.read` だけ（ACK はキーでは
-//!   受けない、A8）。
-//! - **最初の管理者**（[`first_admin`]）: 実行ファイルの `create-admin`。
+//! - **banto の認証**（[`auth`]・[`identity`]）: 同じ PC の Hub の発行元で本人と権限
+//!   （`alarm.read`・`alarm.ack`・`alarm.define`）を確かめる。参加用の DB に利用者の表は無い。
+//! - **API キー**（[`api_keys`]）: 接頭辞 `al`、スコープは `alarm.read` と `alarm.ack`。
+//! - **共通認証への参加**（[`join`]）: サービスを停止して `join-identity` で参加する。
 //! - `GET /api/v1/status` は版と `engine.state` だけを認証なしで返し、詳細は
 //!   `GET /api/v1/status/detail`（`alarm.read`）。
 //!
@@ -68,10 +65,10 @@
 //!
 //! ## P4c-1 で足したもの（ACK）
 //!
-//! - **ACK の口**（[`ack`]）: `POST /api/v1/alarms/ack`（`alarm.ack` のログインのセッション
-//!   だけ）。見ている回 (`id`・`occurrence`・`recurrence`) の列を受け、判定の task で 1 件
-//!   ずつ当てて、保存を確定した後の結果を項目ごとに返す。押した人はセッションのアカウント
-//!   から取る（設計 §6「P4c-1 で決めたこと」）。
+//! - **ACK の口**（[`ack`]）: `POST /api/v1/alarms/ack`（`alarm.ack` のセッション
+//!   または SCADA のキー）。見ている回 (`id`・`occurrence`・`recurrence`) の列を受け、判定の task で 1 件
+//!   ずつ当てて、保存を確定した後の結果を項目ごとに返す。押した人はセッションのアカウントと
+//!   SCADA が申告した人を区別する（設計 §6「#1527 で決めたこと」）。
 //!
 //! ## P4c-2 で足したもの（履歴と古い順の追いつき）
 //!
@@ -114,7 +111,7 @@
 //!
 //! 待ち受けのアドレスの確かめ → データのフォルダを作る → 二重起動の排他を取る →
 //! DB を開いて migration → 履歴の id を読む（無ければ決める）→ session を 1 つ進める →
-//! 認証の起動の検査（組み込みの `admin` の行）→ 待ち受けを開く（平文と、`tls_listen` があれば
+//! 参加の設定の確認 → 待ち受けを開く（平文と、`tls_listen` があれば
 //! TLS）。止めるときは逆に、HTTP を閉じ（平文と TLS を並べて。処理中の応答は返し切る。待ち受けは banto の
 //! `BoundServer::serve` で、書き込みは切断から切り離して最後まで走らせ、終わるのを待つ）→ DB を閉じ →
 //! 最後に排他を放す（DB を閉じる前に別のプロセスが同じフォルダを開かないように）。
@@ -139,10 +136,11 @@ pub mod apply;
 pub mod auth;
 pub mod config;
 pub mod definitions;
-pub mod first_admin;
 pub mod history;
 pub mod hub;
+pub mod identity;
 mod ids;
+pub mod join;
 pub mod lock;
 pub mod place;
 pub mod restore;
@@ -156,8 +154,8 @@ pub mod update;
 
 pub use config::{Config, ConfigError, DEFAULT_LISTEN, DEFAULT_PORT, DEFAULT_TLS_PORT};
 pub use server::{
-    run, start, start_with_hub_link, start_with_hub_links, start_with_tls, RunError, RunningServer,
-    StartError,
+    run, start, start_with_hub_link, start_with_hub_links, start_with_identity, start_with_tls,
+    RunError, RunningServer, StartError,
 };
 pub use store::SessionInfo;
 

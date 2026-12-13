@@ -1,10 +1,5 @@
-//! `create-admin` のパスワードの入力（P7a）。
-//!
-//! - パイプ・ファイルからは標準入力の 1 行目（[`read_password_line`]。BOM と末尾の改行の扱いは
-//!   P4a のまま）。
-//! - 端末からは**入力を表示せず 2 回**尋ね（[`read_password_twice_hidden`]）、一致して空でなければ
-//!   使う（[`confirm_new_password`]）。パスワードのファイルを作らずに済むので、平文のファイルを
-//!   残さない（設計 §10 の P7 の受入）。
+//! 共通認証の参加資格を標準入力で受ける。1 行目はアプリの秘密、2 行目は管理者のパスワード。
+//! 端末では 2 行を読む間、表示を止める。
 //!
 //! 端末の表示の切り替え（[`EchoOff`]）は Hub の `banto-hub create-admin`
 //! （`apps/banto-hub/host/src/bin/banto_hub/password_input.rs`、上流 banto v8.0.0 の写し）と同じ
@@ -45,29 +40,31 @@ pub fn read_password_line(input: &mut impl BufRead) -> Result<String, String> {
     Ok(line)
 }
 
-/// 端末で 2 回打った値を確かめる（空・不一致を断る）。純関数。
-pub fn confirm_new_password(first: String, second: &str) -> Result<String, String> {
-    if first.is_empty() {
-        return Err("パスワードが空です".to_string());
+pub fn read_pair(input: &mut impl BufRead) -> Result<(String, String), String> {
+    let secret = read_password_line(input)?;
+    let password = read_password_line(input)?;
+    checked_pair(secret, password)
+}
+
+fn checked_pair(secret: String, password: String) -> Result<(String, String), String> {
+    if secret.is_empty() || password.is_empty() {
+        return Err("アプリの秘密とパスワードを 1 行ずつ入力してください".into());
     }
-    if first != second {
-        return Err("2 回の入力が一致しません".to_string());
-    }
-    Ok(first)
+    Ok((secret, password))
 }
 
 /// 端末で入力を表示せずに 2 回尋ねる。表示は最初の問いを出す**前**に止め、2 行目を読んだ
 /// **後**で戻す（間に打った文字も表示しない）。表示を止められなければ読まずに失敗する
 /// （見える入力に落とさない）。Ctrl+C の後は端末が非表示のまま残りうる（Hub と同じく、
 /// この 1 度きりのコマンドのために割り込みの扱いは持たない）。
-pub fn read_password_twice_hidden(
+pub fn read_pair_hidden(
     first_prompt: &str,
     second_prompt: &str,
 ) -> Result<(String, String), String> {
     let guard = EchoOff::new().map_err(|err| {
         format!(
             "パスワードを非表示で読めませんでした: {err}（Git Bash・MSYS などの疑似端末では使えません。\
-             PowerShell・cmd で実行するか、パスワードをファイルに書いて < password.txt で渡します）"
+             PowerShell・cmd で実行してください）"
         )
     })?;
     let mut stdin = io::stdin().lock();
@@ -79,7 +76,7 @@ pub fn read_password_twice_hidden(
     let second = read_password_line(&mut stdin);
     eprintln!();
     drop(guard);
-    Ok((first, second?))
+    checked_pair(first, second?)
 }
 
 /// 落とすと元のコンソールのモードに戻す。
@@ -166,16 +163,15 @@ mod tests {
     }
 
     #[test]
-    fn the_two_entries_must_match_and_not_be_empty() {
+    fn reads_two_different_nonempty_values_without_echoing_them() {
+        let mut input = io::Cursor::new("secret\r\n pass word \n");
         assert_eq!(
-            confirm_new_password(" a b ".to_string(), " a b ").unwrap(),
-            " a b "
+            read_pair(&mut input).unwrap(),
+            ("secret".into(), " pass word ".into())
         );
-        let err = confirm_new_password("abc".to_string(), "abd").unwrap_err();
-        assert!(err.contains("一致"), "{err}");
-        // 末尾の空白の違いも不一致（空白はパスワードの一部）。
-        assert!(confirm_new_password("abc".to_string(), "abc ").is_err());
-        let err = confirm_new_password(String::new(), "").unwrap_err();
-        assert!(err.contains("空"), "{err}");
+        for text in ["secret\n", "secret\n\n", "\npassword\n"] {
+            let err = read_pair(&mut io::Cursor::new(text)).unwrap_err();
+            assert!(!err.contains("secret") && !err.contains("password"));
+        }
     }
 }

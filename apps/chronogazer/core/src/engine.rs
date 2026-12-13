@@ -628,7 +628,9 @@ pub struct EngineServices {
     pub rest_auth: AuthState,
     /// 組み込みの `admin` の行の id（banto v8、ADR-0034 §3。起動時の検査で 1 回読む）。
     /// デスクトップのコマンドの監査の主体（ログインなしの間）に使う。
-    pub builtin_admin_id: i64,
+    pub builtin_admin_id: Option<i64>,
+    /// 参加時の署名の検証と管理者の確認に使う。利用者は発行元が管理する。
+    pub joiner: Option<banto_server::identity::JoinerRole>,
     pub events: broadcast::Sender<ServerEvent>,
     /// 全サービスが共有する SQLite の pool（終了の最後に閉じる）。
     pub pool: DbPool,
@@ -767,6 +769,7 @@ impl EngineServices {
             Arc::new(move || services.router(false))
         };
         let access = HostAccess {
+            joiner: self.joiner.clone(),
             local: LocalAccess {
                 start: self.local_grant,
                 always_on_listener,
@@ -872,9 +875,15 @@ impl EngineRuntime {
         // 予約のファイルが旧形式でないかを読み取り専用で確かめる。旧形式なら何も変えずに
         // 止まる（予約を適用しない・消さない。`crate::db::refuse_legacy_profile`）。
         // 起動時の対処で適用済みのリストアがあるとき（予約はもう無い）も、今の DB を確かめる。
-        crate::db::refuse_legacy_profile(&cfg.db_path)
+        let joined = crate::db::is_joiner_profile(&cfg.db_path)
             .await
             .map_err(EngineStartError::Database)?;
+        if joined {
+            crate::db::refuse_legacy_profile_joiner(&cfg.db_path).await
+        } else {
+            crate::db::refuse_legacy_profile(&cfg.db_path).await
+        }
+        .map_err(EngineStartError::Database)?;
 
         // Spec M17: リストア予約は pool を作る前に適用する
         // （`BackupService::apply_pending_restore_at_startup` の doc）。失敗しても
@@ -889,7 +898,11 @@ impl EngineRuntime {
             Some(applied) => Some(applied),
             None => match BackupService::apply_pending_restore_at_startup(
                 &cfg.db_path,
-                &crate::db::sqlite_restore_manifest(),
+                &if joined {
+                    crate::db::sqlite_restore_manifest_joiner(&cfg.db_path)
+                } else {
+                    crate::db::sqlite_restore_manifest()
+                },
             )
             .await
             {
@@ -914,12 +927,18 @@ impl EngineRuntime {
             // 握るのは `service_data_root` があり `DbPin::InRoot` のときだけ。
             Some(pinned) => match (cfg.service_data_root.as_deref(), &cfg.db_pin) {
                 (Some(root), DbPin::InRoot { expected }) => {
-                    crate::db::init_db_pinned(pinned, root.as_dir(), expected.as_ref()).await
+                    if joined {
+                        crate::db::init_db_pinned_joiner(pinned, root.as_dir(), expected.as_ref())
+                            .await
+                    } else {
+                        crate::db::init_db_pinned(pinned, root.as_dir(), expected.as_ref()).await
+                    }
                 }
                 _ => Err(InitDbError::Storage(BantoError::Storage(
                     "設定 DB を握ったルートのハンドルがありません".to_string(),
                 ))),
             },
+            None if joined => crate::db::init_db_joiner(&cfg.db_path).await,
             None => init_db(&cfg.db_path).await,
         };
         let pool = match opened {
@@ -932,6 +951,7 @@ impl EngineRuntime {
         };
 
         Ok(OpenedEngine {
+            joined,
             cfg,
             pool,
             db_pins,
@@ -966,6 +986,7 @@ impl LockedEngine {
 /// 接続を同期的に閉じ終えてから排他を返すのは [`OpenedEngine::close`]。#623 PR-3、
 /// 設計 §3.1 の 5 の Fable-2 B-3）。
 pub struct OpenedEngine {
+    joined: bool,
     cfg: EngineConfig,
     pool: DbPool,
     /// 設定 DB の握り（#623 PR2b、[`DbPin::InRoot`] のときだけ）。[`OpenedEngine::close`]・
@@ -988,6 +1009,9 @@ pub struct OpenedEngine {
 }
 
 impl OpenedEngine {
+    pub fn is_joiner(&self) -> bool {
+        self.joined
+    }
     /// 設定 DB のファイル。
     pub fn db_path(&self) -> &Path {
         &self.cfg.db_path
@@ -1022,7 +1046,12 @@ impl OpenedEngine {
 
     /// 開いた DB の設定（`start` の前に LAN の自動起動を判定したい host 用）。
     pub fn settings(&self) -> SettingsService {
-        SettingsService::new(Db::Sqlite(self.pool.clone()))
+        let settings = SettingsService::new(Db::Sqlite(self.pool.clone()));
+        if self.joined {
+            settings.without_local_accounts()
+        } else {
+            settings
+        }
     }
 
     /// 変更通知の放送（`start` より前に購読しておけば、取りこぼさない）。
@@ -1077,7 +1106,9 @@ impl OpenedEngine {
 
     /// 起動の後半（モジュール doc の 4.〜10.）。
     pub async fn start(self) -> Result<RunningEngine, EngineStartError> {
+        let settings = self.settings();
         let OpenedEngine {
+            joined,
             cfg,
             pool,
             mut db_pins,
@@ -1096,9 +1127,25 @@ impl OpenedEngine {
         let db = Db::Sqlite(pool.clone());
         let users = UsersService::new(db.clone())
             .with_reserved_usernames(crate::local_grant::reserved_usernames());
-        let settings = SettingsService::new(db.clone());
+        if joined {
+            let lan = match &cfg.listen {
+                EngineListen::Disabled => None,
+                EngineListen::BestEffort(config) | EngineListen::Required(config) => Some(config),
+            };
+            for listener in lan.into_iter().chain(&loopback).chain(&loopback_fallback) {
+                if let Err(err) = crate::server_host::validate_joiner_bind(&listener.bind) {
+                    close_then_release(&pool, &mut db_pins).await;
+                    return Err(EngineStartError::Database(InitDbError::Storage(err)));
+                }
+            }
+        }
         // banto v8: 起動時の検査（`crate::db::startup_check`）。満たさない DB では起動しない。
-        let builtin_admin_id = match crate::db::startup_check(&db).await {
+        let checked = if joined {
+            crate::db::startup_check_joiner(&db).await.map(|()| None)
+        } else {
+            crate::db::startup_check(&db).await.map(Some)
+        };
+        let builtin_admin_id = match checked {
             Ok(id) => id,
             Err(err) => {
                 close_then_release(&pool, &mut db_pins).await;
@@ -1107,8 +1154,12 @@ impl OpenedEngine {
                 )));
             }
         };
-        let backup = BackupService::new(cfg.db_path.clone(), db.clone())
-            .with_migrations(crate::db::sqlite_restore_manifest());
+        let backup =
+            BackupService::new(cfg.db_path.clone(), db.clone()).with_migrations(if joined {
+                crate::db::sqlite_restore_manifest_joiner(&cfg.db_path)
+            } else {
+                crate::db::sqlite_restore_manifest()
+            });
         // #383 段階2a / R1-B: レジストリ 3 サービス（テーブルは `init_db` が呼ぶ
         // `banto_tags::migrate` で作成済み）。#393: 表示グループ。
         // #1324 段 5: 接続の種別 `hub`（Hub 経由の接続）は消えた（banto-tags の migration 0028）。
@@ -1126,8 +1177,32 @@ impl OpenedEngine {
         flush_at_startup(&audit, label).await;
         // LAN のセッション（spec §8.2）。`login`/`login_failed` を監査に書き、
         // 要求のたびにアカウントを確かめ直す（banto v1.7.0 #204）。
-        let rest_auth =
-            user_auth_state(users.clone(), audit.clone()).with_builtin_admin_id(builtin_admin_id);
+        let (rest_auth, joiner) = match builtin_admin_id {
+            Some(id) => (
+                user_auth_state(users.clone(), audit.clone()).with_builtin_admin_id(id),
+                None,
+            ),
+            None => {
+                let result = async {
+                    let disabled = settings.auth_config().await?.disabled;
+                    let role =
+                        crate::identity::open(&cfg.db_path, &pool, audit.clone(), cfg.host).await?;
+                    let auth = role.auth_state();
+                    if disabled {
+                        auth.switch_auth_mode(banto_server::auth::AuthMode::NoLogin);
+                    }
+                    Ok((auth, Some(role)))
+                }
+                .await;
+                match result {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        close_then_release(&pool, &mut db_pins).await;
+                        return Err(EngineStartError::Database(InitDbError::Storage(err)));
+                    }
+                }
+            }
+        };
 
         // Spec M17: `restore_applied` は監査サービスができた今記録する
         // （適用そのものは pool より前に済んでいる）。
@@ -1184,18 +1259,19 @@ impl OpenedEngine {
         // それより前に作られた DB にあれば警告を出す（アカウントは変えない・起動も
         // 止めない）。その間、初期化後の `localDesktop` の発行は断る（fail closed。
         // `crate::local_grant::has_reserved_accounts`、#600 の Copilot レビュー）。
-        if let Ok(accounts) = users.list_users().await {
-            let reserved = crate::local_grant::reserved_accounts(
-                accounts.iter().map(|account| account.username.as_str()),
-            );
-            if !reserved.is_empty() {
-                eprintln!(
+        if !joined {
+            if let Ok(accounts) = users.list_users().await {
+                let reserved = crate::local_grant::reserved_accounts(
+                    accounts.iter().map(|account| account.username.as_str()),
+                );
+                if !reserved.is_empty() {
+                    eprintln!(
                     "{label}: 警告: アカウント名 {} は、ログインなしのセッション（ログイン不要モード・この PC からの接続・閲覧公開）と同じ名前のため、監査ログで区別できません。解消するまで、この PC からの接続（localDesktop）は発行しません。別の名前のアカウントを作って移り、このアカウントを削除してください",
                     reserved.join("・")
                 );
+                }
             }
         }
-
         // 閲覧公開の種まき（`banto-serve` の `BANTO_VIEWER_PUBLIC`、admin-template
         // v3.0.0 と同じ）。保存済みの設定を読み書きするので `enabled`/bind/port は
         // 残る。失敗しても起動は止めない。
@@ -1416,6 +1492,7 @@ impl OpenedEngine {
 
         let services = EngineServices {
             builtin_admin_id,
+            joiner,
             users,
             settings,
             audit,
@@ -1836,6 +1913,44 @@ mod tests {
             store_config_required: false,
             store_dir_check_required: false,
         }
+    }
+
+    #[tokio::test]
+    async fn joined_profile_rejects_every_plain_lan_listener_and_never_falls_back() {
+        let dir = TempDir::new();
+        let cfg = config(dir.path(), EngineListen::Disabled);
+        crate::db::init_db_joiner(&cfg.db_path)
+            .await
+            .unwrap()
+            .close()
+            .await;
+        let lan = ServerConfig {
+            bind: "0.0.0.0".to_string(),
+            port: 0,
+        };
+        for mode in 0..4 {
+            let opened = EngineRuntime::open(config(dir.path(), EngineListen::Disabled))
+                .await
+                .unwrap();
+            assert!(opened.is_joiner());
+            let opened = match mode {
+                0 => opened.with_listen(EngineListen::Required(lan.clone())),
+                1 => opened.with_listen(EngineListen::BestEffort(lan.clone())),
+                2 => opened.with_loopback(lan.clone()),
+                _ => opened
+                    .with_loopback(loopback_any_port())
+                    .with_loopback_fallback(lan.clone()),
+            };
+            assert!(matches!(opened.start().await,
+                Err(EngineStartError::Database(InitDbError::Storage(BantoError::BadRequest(message)))) if message.contains("ループバック")));
+        }
+        // loopback だけでも資格が無ければ自前の認証に切り替えない。
+        let opened = EngineRuntime::open(cfg).await.unwrap();
+        assert!(opened
+            .with_loopback(loopback_any_port())
+            .start()
+            .await
+            .is_err());
     }
 
     fn loopback_any_port() -> ServerConfig {
@@ -3579,6 +3694,25 @@ mod tests {
         enabled: bool,
         viewer_public: bool,
     ) -> Result<crate::server_admin::ServerStatusView, BantoError> {
+        apply_lan_for_profile(
+            engine,
+            bind,
+            port,
+            enabled,
+            viewer_public,
+            engine.services().joiner.is_some(),
+        )
+        .await
+    }
+
+    async fn apply_lan_for_profile(
+        engine: &RunningEngine,
+        bind: &str,
+        port: u16,
+        enabled: bool,
+        viewer_public: bool,
+        joined: bool,
+    ) -> Result<crate::server_admin::ServerStatusView, BantoError> {
         let services = engine.services();
         let lan = LanControl {
             slot: services.lan_slot.clone(),
@@ -3589,6 +3723,7 @@ mod tests {
         let router = || services.router(false);
         let lock = AsyncMutex::new(());
         let ctx = crate::server_admin::ApplyContext {
+            joined,
             settings: &services.settings,
             audit: &services.audit,
             rest_auth: &services.rest_auth,
@@ -3610,6 +3745,26 @@ mod tests {
             None,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn joined_rebind_rejects_plain_lan_before_stopping_or_saving() {
+        let dir = TempDir::new();
+        let engine = desktop_engine(&dir).await;
+        let port = free_port();
+        apply_lan_for_profile(&engine, "127.0.0.1", port, true, false, true)
+            .await
+            .unwrap();
+        let addr = engine.server_slot().local_addr().await.unwrap();
+        let result = apply_lan_for_profile(&engine, "0.0.0.0", port, true, true, true).await;
+        assert!(
+            matches!(result,Err(BantoError::BadRequest(message)) if message.contains("ループバック"))
+        );
+        assert!(answers(addr).await);
+        let saved = engine.services().settings.server_config().await.unwrap();
+        assert_eq!(saved.bind, "127.0.0.1");
+        assert!(!saved.viewer_public);
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
     }
 
     /// いまの LAN の listener の上で、書き込みを 1 件走っている扱いにする（手放すまで）。

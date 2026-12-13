@@ -1,5 +1,7 @@
 # 警報サーバー P7c-3 実機の受入の手順書（#1439）
 
+> これは共通認証 I3 より前の版の試験記録です。現行版で利用者を設定するときは、§2 の `create-admin` と利用者管理の代わりに[警報サーバーの参加手順](../alarm-server/alarm-server-design.md#i3-での変更2026-12-12)を使ってください。以下の結果には I3 の実機確認は含みません。
+
 作成日: 2026-12-10
 状態: **実施済み（2026-12-10）**。結果は §13。確かめた範囲は、同じ版の exe での置き換え・VM（Hyper-V の Default Switch）からの LAN の接続・PRESHUTDOWN の経路まで。**未確認**: 異なる版への更新、Hub 側の証明書の作り直し（§6 は Hub に触れず pin を替える方法で行った。オーナー決定）、PRESHUTDOWN の 30 秒の判定、実 LAN でのファイアウォールの規則の要否、§10 の handshake の上限の計測（道具が無い）。実施で見つけた手順の誤り（§6 の `prepare-place` の順、§7 の exe の出力の文字コード）は直してある。
 関連: [alarm-server-design.md](../alarm-server/alarm-server-design.md) §6「P7c で決めたこと」（P7c-3 の項と「更新」の手順）、CI の更新・戻しの一巡 `.github/workflows/alarm-server-service-acceptance.yml`（#1499）、[product-structure.md](../product-structure.md)。
@@ -279,7 +281,7 @@ $d.engine
 Invoke-RestMethod "$base/api/v1/alarms/snapshot" -Headers $eng | ConvertTo-Json -Depth 8
 # 3) 履歴
 Invoke-RestMethod "$base/api/v1/alarms/history" -Headers $eng | ConvertTo-Json -Depth 8
-# 4) ビットを 0 にして復帰、ACK（ACK は alarm.ack を持つログインのセッションだけ。API キーは不可）
+# 4) ビットを 0 にして復帰、ACK（ここでは alarm.ack を持つログインのセッションを使う。alarm.read だけのキーは不可）
 ```
 
 期待する結果:

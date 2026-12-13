@@ -349,6 +349,7 @@ pub type ApplyActor<'a> = Option<&'a AuditActor>;
 
 /// [`apply_server_settings`] に要るもの。
 pub struct ApplyContext<'a> {
+    pub joined: bool,
     pub settings: &'a SettingsService,
     pub audit: &'a AuditLogService,
     /// 閲覧公開を OFF にしたときの失効に使う（listener を入れ替えても続く 1 つの状態）。
@@ -428,6 +429,9 @@ pub async fn apply_server_settings(
     config: ServerSettings,
     actor: ApplyActor<'_>,
 ) -> Result<ServerStatusView, BantoError> {
+    if ctx.joined && config.enabled {
+        crate::server_host::validate_joiner_bind(&config.bind)?;
+    }
     let mut slot = ctx.lan.slot.lock().await;
 
     // 許されない認証と LAN の組み合わせは、何かを止める前に断る。
@@ -798,6 +802,7 @@ const AUTH_DISABLED_FIELDS: [&str; 2] = ["disabled", "disabledRole"];
 /// `/api/settings/*` のルーターの状態。
 #[derive(Clone)]
 pub struct SettingsAdminState {
+    pub joined: bool,
     pub settings: SettingsService,
     pub users: UsersService,
     pub audit: AuditLogService,
@@ -914,6 +919,7 @@ async fn server_settings_put(State(state): State<SettingsAdminState>, req: Reque
     let factory = state.lan.router.clone().expect("rest_apply_supported");
     let router = move || factory();
     let ctx = ApplyContext {
+        joined: state.joined,
         settings: &state.settings,
         audit: &state.audit,
         rest_auth: &state.auth,
@@ -982,10 +988,12 @@ async fn auth_settings_put(State(state): State<SettingsAdminState>, req: Request
         .iter()
         .any(|field| body.contains_key(*field))
     {
-        return ApiError(BantoError::BadRequest(
-            "ログイン不要モードは REST からは変更できません（デスクトップの画面の設定から変更してください。サービスではこの PC からの接続（localGrant）を使います。サービスをログイン必須にするには、サービスを止めて chronogazer-server create-admin で最初の管理者を作ります）".to_string(),
-        ))
-        .into_response();
+        let message = if state.joined {
+            "共通認証に参加中のログイン不要モードは REST からは変更できません"
+        } else {
+            "ログイン不要モードは REST からは変更できません（デスクトップの画面の設定から変更してください。サービスではこの PC からの接続（localGrant）を使います。サービスをログイン必須にするには、サービスを止めて chronogazer-server create-admin で最初の管理者を作ります）"
+        };
+        return ApiError(BantoError::BadRequest(message.to_string())).into_response();
     }
     let payload = match serde_json::from_value::<AuthConfigPayload>(serde_json::Value::Object(body))
     {

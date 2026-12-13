@@ -360,6 +360,8 @@ pub(super) struct WriteLogEntry {
     actor_username: Option<String>,
     /// 操作者の `users.id`。
     actor_id: Option<i64>,
+    /// 認可時の利用者の UID。旧行・API キー・grant は null。
+    actor_uid: Option<String>,
     /// 認証の方式（`account`・`grant:localAdmin`）。
     actor_kind: Option<String>,
 }
@@ -385,6 +387,7 @@ struct WriteAuditFeedRow {
     operator_claim: Option<String>,
     actor_username: Option<String>,
     actor_id: Option<i64>,
+    actor_uid: Option<String>,
     actor_kind: Option<String>,
 }
 
@@ -401,6 +404,8 @@ pub(super) struct OperationLogEntry {
     origin: String,
     /// 誰が（未認証のログイン失敗などは null）。
     actor_username: Option<String>,
+    /// 認可時の利用者の UID。旧行や利用者のいない操作は null。
+    actor_uid: Option<String>,
     actor_role: Option<String>,
     /// `create`・`update`・`delete`・`login`・`login_failed`・`logout`・`denied` など。
     action: String,
@@ -632,7 +637,7 @@ async fn fetch_audit(
     let (range, order) = window.clauses("id", "ts", "id");
     let ts_ms = text_ts_ms("ts");
     let sql = format!(
-        "SELECT id, {ts_ms}, actor_username, actor_role, action, resource, entity_id, detail, \
+        "SELECT id, {ts_ms}, actor_username, actor_uid, actor_role, action, resource, entity_id, detail, \
                 origin, result, \
                 (SELECT p.name FROM plc_connections p \
                   WHERE a.origin = 'ingest' AND p.id = CAST(a.entity_id AS INTEGER)) \
@@ -644,6 +649,7 @@ async fn fetch_audit(
         (
             i64,
             i64,
+            Option<String>,
             Option<String>,
             Option<String>,
             String,
@@ -669,6 +675,7 @@ async fn fetch_audit(
         id,
         ts_ms,
         actor_username,
+        actor_uid,
         actor_role,
         action,
         resource,
@@ -717,6 +724,7 @@ async fn fetch_audit(
                 ts_ms,
                 origin,
                 actor_username,
+                actor_uid,
                 actor_role,
                 action,
                 resource,
@@ -751,7 +759,7 @@ async fn fetch_writes(
         "SELECT id, change_seq, {ts_ms} AS ts_ms, action, result, tag_id, external_name_snapshot, \
                 value_requested, value_requested_text, detail, channel, api_key_id, \
                 api_key_name_snapshot, api_key_prefix_snapshot, correlation_id, operator_claim, \
-                actor_username, actor_id, actor_kind \
+                actor_username, actor_id, actor_uid, actor_kind \
          FROM hub_write_audit WHERE {range} {order} LIMIT ?"
     );
     let mut query = sqlx::query_as::<_, WriteAuditFeedRow>(sqlx::AssertSqlSafe(sql));
@@ -789,6 +797,7 @@ async fn fetch_writes(
                     operator_claim: row.operator_claim,
                     actor_username: row.actor_username,
                     actor_id: row.actor_id,
+                    actor_uid: row.actor_uid,
                     actor_kind: row.actor_kind,
                 }),
             )

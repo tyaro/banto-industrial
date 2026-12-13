@@ -831,6 +831,44 @@ fn make_corrupt_db_keeping_backups(dir: &Path) -> PathBuf {
     db_path
 }
 
+/// 閉じきっていない WAL から認証方式を判定するとき、元の -shm を作成・更新しない。
+#[tokio::test]
+async fn recovery_refuses_a_joiner_with_a_live_wal_without_changing_any_files() {
+    let source = TempDir::new();
+    let source_path = source.path().join("live.db");
+    let pool = crate::db::init_db_joiner(&source_path).await.unwrap();
+    sqlx::query("INSERT INTO cg_subjects(sub) VALUES ('probe')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dir = TempDir::new();
+    let path = dir.path().join("chronogazer.sqlite3");
+    std::fs::copy(&source_path, &path).unwrap();
+    let wal = dir.path().join("chronogazer.sqlite3-wal");
+    std::fs::copy(source.path().join("live.db-wal"), &wal).unwrap();
+    assert!(wal.metadata().unwrap().len() > 0);
+    pool.close().await;
+
+    for existing_shm in [false, true] {
+        if existing_shm {
+            std::fs::write(dir.path().join("chronogazer.sqlite3-shm"), b"untouched").unwrap();
+        }
+        let before = snapshot(dir.path());
+        assert!(crate::db::is_joiner_profile(&path).await.unwrap());
+        assert!(crate::db::init_db(&path).await.is_err());
+        let err = recreate_database(&path, "20261012-153005")
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("共通認証"), "{err}");
+        let err = restore_from_backup(&path, "missing.sqlite3", "20261012-153005")
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("共通認証"), "{err}");
+        assert_eq!(snapshot(dir.path()), before);
+        drop(acquire_for_db(&path, ChronoGazerHost::Serve).unwrap());
+    }
+}
+
 /// #594 のレビュー P1（Codex）: 予約は検査を通ったが適用に失敗したら、空の DB で
 /// 続けずに理由を返し、予約を取り消して退けた DB を元の名前に戻す（何も消さない）。
 /// 排他も返る。

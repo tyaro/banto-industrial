@@ -1,13 +1,13 @@
-//! Optional, dedicated loopback TLS transport for the existing Hub router.
-//! The identity comes either from PEM files named by the operator
+//! Optional, separate loopback and LAN TLS transports for the existing Hub router.
+//! The loopback identity comes either from PEM files named by the operator
 //! (`BANTO_HUB_TLS_PORT/CERT/KEY`, read here by path) or, for the Windows
 //! service by default (#644 PR1b), from PEM bytes that the service already
 //! read through pinned handles and checked
 //! (`crate::hub_tls_prepare::load`; the files are created by
 //! `banto-hub-elev prepare-hub-tls`). This module neither creates
 //! certificates nor changes their permissions, and never logs the key.
-//! The listener binds IPv4 127.0.0.1 only; callers should use that literal
-//! address rather than localhost or ::1.
+//! The loopback listener binds IPv4 127.0.0.1 only. The separate LAN listener
+//! uses its own validated identity and an explicit IPv4 socket address.
 //!
 //! ## 失効による停止（#1121 PR2c）
 //!
@@ -109,6 +109,7 @@ use zeroize::Zeroizing;
 pub(crate) const TLS_STOP_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(3);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const LAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PENDING_HANDSHAKES: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -397,6 +398,7 @@ impl AsyncWrite for SeverableTcp {
 }
 
 struct TlsListener {
+    handshake_timeout: Duration,
     tcp: TcpListener,
     acceptor: Arc<RwLock<TlsAcceptor>>,
     severance: Arc<Severance>,
@@ -433,9 +435,9 @@ impl Listener for TlsListener {
                                 continue;
                             };
                             let acceptor = self.acceptor.read().unwrap_or_else(|p| p.into_inner()).clone();
+                            let timeout = self.handshake_timeout;
                             self.handshakes.spawn(async move {
-                                // Idle local peers cannot hold the listener indefinitely.
-                                tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                                tokio::time::timeout(timeout, acceptor.accept(stream))
                                     .await.ok()?.ok().map(|tls| (tls, peer))
                             });
                         }
@@ -847,6 +849,115 @@ pub(crate) async fn start_plain_reserved(
     })
 }
 
+/// DB の確認中はソケットだけを保持し、まだ受付タスクを起こさない。
+pub(crate) struct BoundTls {
+    server: BoundServer<TlsListener>,
+    begin: oneshot::Sender<()>,
+    #[cfg(windows)]
+    acceptor: Arc<RwLock<TlsAcceptor>>,
+    severance: Arc<Severance>,
+    reservation: Option<std::net::TcpListener>,
+}
+
+impl BoundTls {
+    /// LAN は警報サーバー P7b と同じく、検査した証明書と鍵だけを使い、HTTP/1.1 で受ける。
+    pub(crate) async fn lan(
+        address: SocketAddrV4,
+        identity: &crate::lan_tls::CheckedIdentity,
+    ) -> Result<Self, String> {
+        use tokio_rustls::rustls::{
+            self,
+            server::{ClientHello, ResolvesServerCert},
+            sign::CertifiedKey,
+        };
+
+        #[derive(Debug)]
+        struct OneIdentity(Arc<CertifiedKey>);
+        impl ResolvesServerCert for OneIdentity {
+            fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+
+        let mut config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                .map_err(|_| "LAN TLS の設定を作れません".to_owned())?
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(OneIdentity(identity.certified_key.clone())));
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = Arc::new(RwLock::new(TlsAcceptor::from(Arc::new(config))));
+        let bind_error =
+            |err: io::Error| format!("LAN TLS を {address} で待ち受けられません: {err}");
+        let tcp = crate::bind_exclusive::bind_exclusive(address)
+            .await
+            .map_err(bind_error)?;
+        Self::new(tcp, acceptor, None, LAN_HANDSHAKE_TIMEOUT).map_err(bind_error)
+    }
+
+    fn new(
+        tcp: TcpListener,
+        acceptor: Arc<RwLock<TlsAcceptor>>,
+        reservation: Option<std::net::TcpListener>,
+        handshake_timeout: Duration,
+    ) -> io::Result<Self> {
+        let severance = Arc::new(Severance::default());
+        let (begin, begun) = oneshot::channel();
+        let listener = TlsListener {
+            tcp,
+            handshake_timeout,
+            acceptor: acceptor.clone(),
+            severance: severance.clone(),
+            handshakes: JoinSet::new(),
+            begin: Some(begun),
+        };
+        let server = BoundServer::from_listener(listener)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(Self {
+            server,
+            begin,
+            #[cfg(windows)]
+            acceptor,
+            severance,
+            reservation,
+        })
+    }
+
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.server.local_addr()
+    }
+
+    pub(crate) fn serve(self, app: axum::Router, writes: &WriteLedger) -> RunningTlsListener {
+        let (running, begin) = self.serve_waiting(app, writes);
+        let _ = begin.send(());
+        running
+    }
+
+    fn serve_waiting(
+        self,
+        app: axum::Router,
+        writes: &WriteLedger,
+    ) -> (RunningTlsListener, oneshot::Sender<()>) {
+        // #947（banto ADR-0035 §9）: router を `axum::serve` に直に渡さず、banto の `serve` に通す。
+        // 平文の listener と同じ切り離しの層・停止の門・数え上げ・`ConnectInfo<SocketAddr>`（banto が
+        // `tap_io` で `accept` の相手を渡す）が掛かる。`writes` の台帳に入り、枠を平文の listener と
+        // 共有する。台帳への登録は `serve` の中で済む（accept を始める `begin.send` より前）。台帳が
+        // Hub の終了で閉じた後なら、この世代は停止が要求された状態で始まる（終了のラッチ）。
+        let local_addr = self.local_addr();
+        let server = self.server.with_write_ledger(writes).serve(app);
+        let running = RunningTlsListener {
+            #[cfg(windows)]
+            acceptor: Some(self.acceptor),
+            local_addr,
+            server,
+            writes: writes.clone(),
+            severance: self.severance,
+            _reservation: self.reservation,
+        };
+        (running, self.begin)
+    }
+}
+
 async fn start_inner(
     config: &TlsConfig,
     app: axum::Router,
@@ -869,35 +980,9 @@ async fn start_inner(
             None,
         )
     };
-    let local_addr = tcp.local_addr().map_err(TlsError::Bind)?;
-    let severance = Arc::new(Severance::default());
-    // serve と共有停止口への登録の間にも別 worker は動ける。accept は登録後まで待たせる。
-    let (begin, begun) = oneshot::channel();
-    let listener = TlsListener {
-        tcp,
-        acceptor: acceptor.clone(),
-        severance: severance.clone(),
-        handshakes: JoinSet::new(),
-        begin: Some(begun),
-    };
-    // #947（banto ADR-0035 §9）: router を `axum::serve` に直に渡さず、banto の `serve` に通す。
-    // 平文の listener と同じ切り離しの層・停止の門・数え上げ・`ConnectInfo<SocketAddr>`（banto が
-    // `tap_io` で `accept` の相手を渡す）が掛かる。`writes` の台帳に入り、枠を平文の listener と
-    // 共有する。台帳への登録は `serve` の中で済む（accept を始める `begin.send` より前）。台帳が
-    // Hub の終了で閉じた後なら、この世代は停止が要求された状態で始まる（終了のラッチ）。
-    let server = BoundServer::from_listener(listener)
-        .map_err(|err| TlsError::Bind(io::Error::other(err.to_string())))?
-        .with_write_ledger(writes)
-        .serve(app);
-    let running = RunningTlsListener {
-        #[cfg(windows)]
-        acceptor: Some(acceptor),
-        local_addr,
-        server,
-        writes: writes.clone(),
-        severance,
-        _reservation: reservation,
-    };
+    let bound =
+        BoundTls::new(tcp, acceptor, reservation, HANDSHAKE_TIMEOUT).map_err(TlsError::Bind)?;
+    let (running, begin) = bound.serve_waiting(app, writes);
     #[cfg(windows)]
     if let Some((follows, renewed)) = follows {
         if renewed {
@@ -1409,18 +1494,25 @@ mod tests {
     /// `POST /write` が [`WriteProbe`] で止まる TLS の listener（#947）。
     async fn write_server(
         writes: &WriteLedger,
+        lan: bool,
     ) -> (
         RunningTlsListener,
         Arc<tokio_rustls::rustls::ClientConfig>,
         Arc<WriteProbe>,
         tokio::sync::mpsc::UnboundedReceiver<SocketAddr>,
     ) {
-        let key_pair = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let config = TlsConfig::in_memory(
-            0,
-            key_pair.cert.pem().into_bytes(),
-            Zeroizing::new(key_pair.signing_key.serialize_pem().into_bytes()),
-        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let made =
+            crate::lan_tls::generate_identity(now, &crate::lan_tls::loopback_sans()).unwrap();
+        let checked = crate::lan_tls::validate_identity(
+            made.cert_pem.as_bytes(),
+            made.key_pem.as_bytes(),
+            now,
+        )
+        .unwrap();
         let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
         let probe = Arc::new(WriteProbe {
             started,
@@ -1442,9 +1534,21 @@ mod tests {
                 },
             ),
         );
-        let server = start_sharing(&config, app, writes).await.unwrap();
+        let server = if lan {
+            BoundTls::lan("127.0.0.1:0".parse().unwrap(), &checked)
+                .await
+                .unwrap()
+                .serve(app, writes)
+        } else {
+            let config = TlsConfig::in_memory(
+                0,
+                made.cert_pem.into_bytes(),
+                Zeroizing::new(made.key_pem.as_bytes().to_vec()),
+            );
+            start_sharing(&config, app, writes).await.unwrap()
+        };
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        roots.add(key_pair.cert.der().clone()).unwrap();
+        roots.add(checked.cert_der).unwrap();
         let client = Arc::new(
             tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
                 tokio_rustls::rustls::crypto::ring::default_provider(),
@@ -1525,9 +1629,18 @@ Content-Length: 0
     /// 入り、枠を共有する。
     #[tokio::test]
     async fn tls_write_outlives_its_client_and_stop_waits_for_it() {
+        check_write_shutdown(false).await;
+    }
+
+    #[tokio::test]
+    async fn lan_tls_write_outlives_its_client_and_stop_waits_for_it() {
+        check_write_shutdown(true).await;
+    }
+
+    async fn check_write_shutdown(lan: bool) {
         let ledger = WriteLedger::new();
         let plain = plain_in(&ledger).await;
-        let (server, client, probe, mut started) = write_server(&ledger).await;
+        let (server, client, probe, mut started) = write_server(&ledger, lan).await;
         let (tls, _) = send_write(server.local_addr(), client, &mut started).await;
         assert_eq!(
             plain.write_budget().running(),
@@ -1564,7 +1677,7 @@ Content-Length: 0
     async fn revoke_cuts_the_connection_but_lets_an_accepted_write_finish() {
         let ledger = WriteLedger::new();
         let plain = plain_in(&ledger).await;
-        let (server, client, probe, mut started) = write_server(&ledger).await;
+        let (server, client, probe, mut started) = write_server(&ledger, false).await;
         let addr = server.local_addr();
         let (mut tls, _) = send_write(addr, client, &mut started).await;
         server.revoker().revoke();
@@ -1617,7 +1730,7 @@ Content-Length: 0
     async fn a_generation_started_after_close_all_is_closed() {
         let ledger = WriteLedger::new();
         ledger.close_all();
-        let (server, client, _probe, mut started) = write_server(&ledger).await;
+        let (server, client, _probe, mut started) = write_server(&ledger, false).await;
         assert!(!server.is_serving(), "close_all の後の世代が稼働中だった");
         try_write(server.local_addr(), client).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1639,7 +1752,7 @@ Content-Length: 0
     async fn the_final_stop_latches_new_generations_and_waits_for_generations_stopped_meanwhile() {
         let ledger = WriteLedger::new();
         let plain = plain_in(&ledger).await;
-        let (old, client, probe, mut started) = write_server(&ledger).await;
+        let (old, client, probe, mut started) = write_server(&ledger, false).await;
         let (_tls, _) = send_write(old.local_addr(), client, &mut started).await;
         let final_stop = tokio::spawn({
             let ledger = ledger.clone();
@@ -1659,7 +1772,7 @@ Content-Length: 0
         );
         // 終了の最中に作り直した世代: 書き込みを受けない。
         let (renewed, renewed_client, _renewed_probe, mut renewed_started) =
-            write_server(&ledger).await;
+            write_server(&ledger, false).await;
         assert!(
             !renewed.is_serving(),
             "終了の最中に作り直した世代が稼働中だった"

@@ -16,20 +16,16 @@ use std::time::Duration;
 use banto_alarm::{AckMode, ConditionSpec, Input, Now, Quality, Source, TagValue};
 use banto_alarm_server_core::alarms::{self, Step, Update};
 use banto_alarm_server_core::definitions;
-use banto_alarm_server_core::first_admin::{run_create_admin, NewAdmin};
+mod issuer;
 use banto_alarm_server_core::runtime::{AlarmInput, AlarmRuntime, HubConnection, HubValue};
-use banto_alarm_server_core::{start, store, Config, RunningServer};
+use banto_alarm_server_core::{store, Config};
 use futures_util::StreamExt;
+use issuer::{start, RunningServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-const ADMIN: NewAdmin<'static> = NewAdmin {
-    username: "owner",
-    password: "owner-password-1",
-    display_name: "管理者",
-};
 const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
 /// 1 つの通知を待つ上限（来るはずのものが来ないときに試験を止めるため）。
 const WAIT: Duration = Duration::from_secs(10);
@@ -155,35 +151,15 @@ async fn read_key(addr: SocketAddr, admin: &str) -> String {
         .to_owned()
 }
 
-/// viewer の利用者を作ってログインする（`permissions` を付けて）。
-async fn operator(addr: SocketAddr, admin: &str, permissions: &[&str]) -> String {
-    let (code, body) = session_call(
-        addr,
-        "POST",
-        "/api/users",
-        admin,
-        Some(&json!({
-            "username": "op1", "password": "op1-password-1",
-            "displayName": "運転員 1", "role": "viewer",
-        })),
+/// 発行元で権限を付けてから警報サーバーにログインする。
+async fn user(server: &RunningServer, username: &str, permissions: &[&str]) -> String {
+    server.issuer.create(username, permissions).await;
+    login(
+        server.local_addr(),
+        username,
+        &format!("{username}-password-1"),
     )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
-        .as_i64()
-        .unwrap();
-    let (code, body) = session_call(
-        addr,
-        "PUT",
-        &format!("/api/users/{id}"),
-        admin,
-        Some(&json!({
-            "displayName": "運転員 1", "role": "viewer", "permissions": permissions,
-        })),
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    login(addr, "op1", "op1-password-1").await
+    .await
 }
 
 type Client =
@@ -244,7 +220,6 @@ async fn rest_snapshot(addr: SocketAddr, key: &str) -> Value {
 }
 
 async fn admin_server(dir: &Path) -> (RunningServer, String) {
-    run_create_admin(dir, ADMIN).await.unwrap();
     write_definitions(dir).await;
     let server = start(config(dir)).await.unwrap();
     let admin = login(server.local_addr(), "owner", "owner-password-1").await;
@@ -306,7 +281,7 @@ async fn the_snapshot_and_the_stream_need_alarm_read() {
     drop(client);
 
     // ログインのセッション: `alarm.read` を付けた利用者はブラウザの形（subprotocol）で読める。
-    let op = operator(addr, &admin, &["alarm.read"]).await;
+    let op = user(&server, "op1", &["alarm.read"]).await;
     let (code, _) = session_call(addr, "GET", alarms::SNAPSHOT_PATH, &op, None).await;
     assert_eq!(code, 200);
     let mut client = connect(addr, &[("Sec-WebSocket-Protocol", format!("bearer, {op}"))])

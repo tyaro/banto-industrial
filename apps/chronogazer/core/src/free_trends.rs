@@ -143,6 +143,12 @@ impl OwnerKind {
 /// 自由トレンドに対する主体（モジュール doc「権限」）。経路の主体をここに写す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FreeTrendActor {
+    /// 共通認証の利用者。所有権を判定するのは検証済みの sub だけ。
+    Subject {
+        sub: String,
+        username: String,
+        role: Role,
+    },
     /// アカウントのログイン（REST の grant の無いセッション、Tauri のアカウントのセッション）。
     /// `user_id` は認証の時点の `users.id`（REST は `AuthenticatedSession::stamp` の `account_id`、
     /// Tauri は `UserIdentity.id`。モジュール doc「権限」）。`username` は記録の表示用の名前で、判定に
@@ -159,6 +165,17 @@ pub enum FreeTrendActor {
 }
 
 impl FreeTrendActor {
+    pub fn from_subject(username: &str, role: &str, sub: Option<&str>) -> Self {
+        let (Ok(role), Some(sub)) = (Role::from_str(role), sub.filter(|s| !s.is_empty())) else {
+            return Self::ReadOnly;
+        };
+        Self::Subject {
+            sub: sub.to_string(),
+            username: username.to_string(),
+            role,
+        }
+    }
+
     /// REST のセッションの主体から（`grant` は `AuthenticatedSession::grant` の kind。`None` = アカウント。
     /// `account_id` は `AuthenticatedSession::stamp` の `account_id`）。役割が読めないセッションと、
     /// stamp の無いアカウントのセッション（照合の無い `AuthState`）は開くだけにする（閉じる側に倒す。
@@ -190,7 +207,9 @@ impl FreeTrendActor {
 
     fn role(&self) -> Option<Role> {
         match self {
-            Self::Account { role, .. } | Self::LocalDesktop { role } => Some(*role),
+            Self::Subject { role, .. }
+            | Self::Account { role, .. }
+            | Self::LocalDesktop { role } => Some(*role),
             Self::ReadOnly => None,
         }
     }
@@ -232,7 +251,7 @@ impl Owner {
 enum Writer<'a> {
     /// 書ける主体: 作った人としての ID・記録に残す名前・役割。
     Some {
-        owner: Owner,
+        owner: Option<Owner>,
         name: &'a str,
         role: Role,
     },
@@ -250,7 +269,7 @@ impl Writer<'_> {
         match self {
             Self::Some {
                 owner: me, role, ..
-            } => role.at_least(Role::Viewer) && (role.at_least(Role::Editor) || *me == owner),
+            } => role.at_least(Role::Viewer) && (role.at_least(Role::Editor) || *me == Some(owner)),
             Self::None => false,
         }
     }
@@ -262,8 +281,33 @@ impl Writer<'_> {
 async fn writer_on<'a>(
     conn: &mut SqliteConnection,
     actor: &'a FreeTrendActor,
+    creating: bool,
 ) -> Result<Writer<'a>, BantoError> {
     Ok(match actor {
+        FreeTrendActor::Subject {
+            sub,
+            username,
+            role,
+        } => {
+            // 作成の BEGIN IMMEDIATE 内でだけ採番し、閲覧時は DB を変えない。
+            if creating {
+                sqlx::query("INSERT INTO cg_subjects(sub) VALUES(?) ON CONFLICT(sub) DO NOTHING")
+                    .bind(sub)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(storage)?;
+            }
+            let id: Option<i64> = sqlx::query_scalar("SELECT id FROM cg_subjects WHERE sub = ?")
+                .bind(sub)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(storage)?;
+            Writer::Some {
+                owner: id.map(Owner::Account),
+                name: username,
+                role: *role,
+            }
+        }
         FreeTrendActor::Account {
             user_id,
             username,
@@ -276,7 +320,7 @@ async fn writer_on<'a>(
                 .map_err(storage)?;
             match exists {
                 Some(_) => Writer::Some {
-                    owner: Owner::Account(*user_id),
+                    owner: Some(Owner::Account(*user_id)),
                     name: username,
                     role: *role,
                 },
@@ -284,7 +328,7 @@ async fn writer_on<'a>(
             }
         }
         FreeTrendActor::LocalDesktop { role } => Writer::Some {
-            owner: Owner::LocalDesktop,
+            owner: Some(Owner::LocalDesktop),
             name: LOCAL_GRANT_ACTOR_ID,
             role: *role,
         },
@@ -721,7 +765,7 @@ impl FreeTrendService {
     /// 2 つの SELECT の間に更新が入っても、古い版に新しいペンが混ざらない）。
     pub async fn list(&self, actor: &FreeTrendActor) -> Result<Vec<FreeTrend>, BantoError> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        let writer = writer_on(&mut tx, actor).await?;
+        let writer = writer_on(&mut tx, actor, false).await?;
         let rows: Vec<TrendRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TREND_COLUMNS} FROM free_trends ORDER BY name, id"
         )))
@@ -753,7 +797,7 @@ impl FreeTrendService {
     /// 1 つ。
     pub async fn get(&self, actor: &FreeTrendActor, id: i64) -> Result<FreeTrend, BantoError> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        let writer = writer_on(&mut tx, actor).await?;
+        let writer = writer_on(&mut tx, actor, false).await?;
         let trend = get_on(&mut tx, &writer, id).await?;
         tx.commit().await.map_err(storage)?;
         Ok(trend)
@@ -773,9 +817,11 @@ impl FreeTrendService {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let writer = writer_on(&mut tx, actor).await?;
+        let writer = writer_on(&mut tx, actor, true).await?;
         let Writer::Some {
-            owner, name: by, ..
+            owner: Some(owner),
+            name: by,
+            ..
         } = writer
         else {
             return Err(BantoError::Forbidden);
@@ -818,7 +864,7 @@ impl FreeTrendService {
             .await
             .map_err(storage)?;
         let row = row_on(&mut tx, id).await?;
-        let writer = writer_on(&mut tx, actor).await?;
+        let writer = writer_on(&mut tx, actor, false).await?;
         let Writer::Some { name: by, .. } = writer else {
             return Err(BantoError::Forbidden);
         };
@@ -861,7 +907,7 @@ impl FreeTrendService {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let writer = writer_on(&mut tx, actor).await?;
+        let writer = writer_on(&mut tx, actor, false).await?;
         let existing = get_on(&mut tx, &writer, id).await?;
         if !existing.can_edit {
             return Err(BantoError::Forbidden);
@@ -926,6 +972,48 @@ async fn insert_pens(
             .map_err(storage)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn joined_trend_ownership_is_assigned_only_on_create_and_by_sub() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = crate::db::init_db_joiner(dir.path().join("joined.db"))
+        .await
+        .unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let first = FreeTrendActor::from_subject("alice", "viewer", Some("subject1"));
+    let renamed = FreeTrendActor::from_subject("alice2", "viewer", Some("subject1"));
+    let reused = FreeTrendActor::from_subject("alice", "viewer", Some("subject2"));
+    let editor = FreeTrendActor::from_subject("editor", "editor", Some("subject3"));
+    assert!(matches!(
+        writer_on(&mut tx, &first, false).await.unwrap(),
+        Writer::Some { owner: None, .. }
+    ));
+    let Writer::Some {
+        owner: Some(owner), ..
+    } = writer_on(&mut tx, &first, true).await.unwrap()
+    else {
+        panic!("missing owner");
+    };
+    assert!(writer_on(&mut tx, &renamed, false)
+        .await
+        .unwrap()
+        .can_edit(owner));
+    assert!(!writer_on(&mut tx, &reused, false)
+        .await
+        .unwrap()
+        .can_edit(owner));
+    assert!(writer_on(&mut tx, &editor, false)
+        .await
+        .unwrap()
+        .can_edit(owner));
+    assert_eq!(
+        FreeTrendActor::from_subject("alice", "viewer", None),
+        FreeTrendActor::ReadOnly
+    );
+    tx.rollback().await.unwrap();
+    pool.close().await;
 }
 
 #[cfg(test)]

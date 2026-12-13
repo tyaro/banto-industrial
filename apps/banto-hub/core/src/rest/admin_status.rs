@@ -291,6 +291,9 @@ impl From<IngestStatusEntry> for AdminIngestStatusEntry {
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct AdminStatusResponse {
+    /// LAN TLS を明示的に有効化したときだけ。秘密鍵・ファイル名は含めない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lan_tls: Option<crate::runtime::LanTlsStatus>,
     version: String,
     capabilities: Vec<String>,
     revision: u64,
@@ -417,6 +420,7 @@ impl From<SinkStatusEntry> for AdminSinkStatusEntry {
 impl AdminStatusResponse {
     fn new(status: StatusResponse, secret_storage: AdminSecretStorageEntry) -> Self {
         Self {
+            lan_tls: None,
             version: status.version,
             capabilities: status.capabilities,
             revision: status.revision,
@@ -453,10 +457,13 @@ impl AdminStatusResponse {
 /// `secretStorage`（[`AdminSecretStorageEntry`]）を足す。
 async fn admin_status(
     State(state): State<TagSpaceState>,
+    lan_tls: Option<axum::Extension<crate::runtime::LanTlsStatus>>,
 ) -> Result<Json<AdminStatusResponse>, ApiError> {
     let status = compute_status(&state).await?;
     let secret_storage = AdminSecretStorageEntry::load(&state).await?;
-    Ok(Json(AdminStatusResponse::new(status, secret_storage)))
+    let mut response = AdminStatusResponse::new(status, secret_storage);
+    response.lan_tls = lan_tls.map(|axum::Extension(status)| status.refreshed());
+    Ok(Json(response))
 }
 
 /// `GET /api/values`の応答 - [`ValuesResponse`]（`/api/v1/values`）と

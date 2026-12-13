@@ -592,13 +592,31 @@ impl ManagedDir {
     /// と同じ）。所有者を Administrators にできるのは昇格した管理者・SYSTEM だけ（それ以外は
     /// 何も置き換えずに失敗する）。Guarded だけ（Plain は [`SafeRootError::UnsupportedPlatform`]）。
     pub fn write_atomic_users_read(&self, name: &str, contents: &[u8]) -> Result<()> {
+        self.write_atomic_protected(name, contents, true)
+    }
+
+    /// [`ManagedDir::write_atomic`] の秘密ファイル用。作る瞬間から所有者を Administrators に、
+    /// 保護された DACL を SYSTEM・Administrators のフルアクセスだけにする。親が Users に
+    /// 読み取りを許していても、一時ファイルを含めて継承しない。Guarded だけで使える。
+    pub fn write_atomic_service_only(&self, name: &str, contents: &[u8]) -> Result<()> {
+        self.write_atomic_protected(name, contents, false)
+    }
+
+    fn write_atomic_protected(&self, name: &str, contents: &[u8], users_read: bool) -> Result<()> {
         if temp_name(name, 0).is_none() {
             return Err(invalid_name());
         }
         match &self.inner {
             #[cfg(windows)]
             Inner::Guarded(pinned) => {
-                let descriptor = crate::acl::imp::users_read_sd(false)?;
+                let descriptor = if users_read {
+                    crate::acl::imp::users_read_sd(false)?
+                } else {
+                    crate::acl::imp::owned_protected_sd(
+                        &crate::acl::DirAccess::service_only(),
+                        false,
+                    )?
+                };
                 win::write_atomic_with(
                     pinned,
                     &self.display_of(name),
@@ -608,7 +626,7 @@ impl ManagedDir {
                 )
             }
             Inner::Plain => {
-                let _ = contents;
+                let _ = (contents, users_read);
                 Err(SafeRootError::UnsupportedPlatform)
             }
         }

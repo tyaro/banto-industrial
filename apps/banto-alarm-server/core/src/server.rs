@@ -32,6 +32,7 @@ use crate::config::{Config, ConfigError};
 use crate::definitions::{self, DefinitionsError};
 use crate::history::{self, HistoryState};
 use crate::hub::{self, HubLink, HubLinkError, HubLinkFactory, RunningSupervisor};
+use crate::identity::HubIdentity;
 use crate::lock::{self, LockError};
 use crate::runtime::{self, AlarmRuntime, Clock, InputSender, RuntimeError};
 use crate::store::{self, StoreError};
@@ -287,6 +288,37 @@ async fn start_inner(
     factory: Option<HubLinkFactory>,
     tls: Option<CheckedIdentity>,
 ) -> Result<RunningServer, StartError> {
+    start_server(config, factory, tls, IdentitySource::Protected).await
+}
+
+enum IdentitySource {
+    Protected,
+    Injected(Option<Box<HubIdentity>>),
+}
+
+/// 結合試験用。発行元との通信を差し替えた参加の役を渡す。起動の排他と
+/// 平文の loopback 制限は本番と同じ。None なら利用者のログインは受け付けない。
+pub async fn start_with_identity(
+    config: Config,
+    factory: Option<HubLinkFactory>,
+    tls: Option<CheckedIdentity>,
+    identity: Option<HubIdentity>,
+) -> Result<RunningServer, StartError> {
+    start_server(
+        config,
+        factory,
+        tls,
+        IdentitySource::Injected(identity.map(Box::new)),
+    )
+    .await
+}
+
+async fn start_server(
+    config: Config,
+    factory: Option<HubLinkFactory>,
+    tls: Option<CheckedIdentity>,
+    source: IdentitySource,
+) -> Result<RunningServer, StartError> {
     config.validate()?;
     // TLS の身元は DB を開く前に確かめ直す（読んでから起動までの間に切れた物も断る）。
     let tls = match (config.tls_listen, tls) {
@@ -330,8 +362,12 @@ async fn start_inner(
             return Err(err.into());
         }
     };
-    // banto の認証（P4a）。組み込みの `admin` の行の検査を通らない DB は起動を止める。
-    let auth = match Auth::open(&pool).await {
+    // CLI との排他を取ってから参加の設定を読む。発行元が不通でも API キーは独立して扱う。
+    let identity = match source {
+        IdentitySource::Protected => crate::join::load(&config.data_dir, &pool).await,
+        IdentitySource::Injected(identity) => identity.map(|identity| *identity),
+    };
+    let auth = match Auth::open_with_identity(&pool, identity).await {
         Ok(auth) => auth,
         Err(err) => {
             pool.close().await;

@@ -44,6 +44,7 @@ fetch を `vite.config.ts` のプロキシ設定で 127.0.0.1:8722 へ中継す�
 | -------------------------------- | -------------------------------------------------------- | ------------------------------------------------------ |
 | 管理UI / REST / WebSocket ポート | `8722`                                                   | 環境変数 `PORT`                                        |
 | 管理UI / REST / WebSocket bind   | `127.0.0.1`                                              | 環境変数 `BANTO_BIND`                                  |
+| LAN 用 HTTPS / WSS               | 無効                                                     | `BANTO_HUB_LAN_TLS_LISTEN`（例 `192.168.11.5:8727`）   |
 | gRPC                             | **既定無効**（有効化時ポート `50051`・bind `127.0.0.1`） | 管理UIの設定画面（gRPC設定、`PUT /api/grpc-settings`） |
 
 gRPC は API キー認証が必須だが TLS が無いため、既定では起動せず、有効化は
@@ -57,7 +58,7 @@ banto v8 から、初回セットアップの画面・`POST /api/auth/setup`・
 bind（既定の `127.0.0.1`）でしか起動しない（LAN の bind では起動を断る）。
 最初の管理者は、**Hub・サービスを止めてから** `banto-hub create-admin` で作る。
 管理者の作成とロックダウン（ログイン必須）を 1 つのトランザクションで行い、
-以後は LAN の bind でも起動できる。
+共通認証の発行元を使わず、参加アプリの登録もなく、LAN 用 TLS も無効の場合は、以後は平文の LAN の bind でも起動できる。
 
 ```powershell
 Stop-Service BantoHub            # サービスで動かしているとき（管理者の PowerShell）
@@ -74,6 +75,49 @@ DB の場所は起動と同じ env（`BANTO_HUB_ROOT`・`BANTO_HUB_PROFILE`・`B
 詳細は
 [../../docs/hub/banto-hub-operations.md](../../docs/hub/banto-hub-operations.md)
 の「起動・環境変数」節を参照。
+
+## LAN から HTTPS で利用する
+
+先に最初の管理者を作ってロックダウンし、平文 HTTP は `127.0.0.1` のままにする。LAN 用の待ち受けは明示的に設定したときだけ有効になる。管理 UI・REST・WebSocket を同じポートで提供する。gRPC は対象外。
+
+Windows の既定サービスでは、管理者がサービスを停止して次のコマンドを実行する。DNS 名と IP は接続先に合わせる。
+
+```powershell
+.\banto-hub-elev.exe prepare-lan-tls --dns hub.example.lan --ip 192.168.11.5
+.\banto-hub-elev.exe lan-tls-fingerprint
+```
+
+サービスの起動環境に `BANTO_HUB_LAN_TLS_LISTEN=192.168.11.5:8727` を設定して起動する。証明書を作るだけでは LAN に公開されない。クライアントは管理者が別の経路で伝えた証明書の SHA-256 指紋を照合してから接続する。ブラウザでは接続先の名前に合い、その端末が信頼する証明書を使う。
+
+[運用ガイド §6](../../docs/hub/banto-hub-operations.md#6-tls--リバースプロキシ) に証明書の配備、更新、コンソール版の設定を記載。別 PC からの参加は[指紋の照合手順](../../docs/common-auth/common-auth-design.md#別-pc-から参加する)を参照。
+
+## 共通認証の発行元を準備する（Windows サービス）
+
+同じ PC や別 PC のアプリに Hub の利用者でログインするための発行元を準備できる。Hub 自身は従来どおり自前のアカウントでログインする。参加側のアプリを切り替える作業は別途必要。
+
+1. 既定の `default` プロファイルと標準の設定 DB を使い、平文の待ち受けを `127.0.0.1` に限定する。上記の管理者作成とロックダウンを済ませる。
+2. サービスを止め、管理者の PowerShell で以下を実行する。すでに有効な鍵は再利用する。
+
+```powershell
+.\banto-hub-elev.exe prepare-hub-tls
+.\banto-hub-elev.exe prepare-identity
+.\banto-hub-elev.exe identity-fingerprint
+```
+
+3. サービスを起動する。発行元の管理 API はサービスの既定の `https://127.0.0.1:8723/api/identity/` 配下だけで提供する。LAN 用 TLS では参加用 API を提供する。平文の 8722、環境変数で指定した TLS、デスクトップ版の TLS では提供しない。発行元の公開鍵の指紋と TLS 証明書の指紋は別々に扱う。
+
+参加アプリの登録にはロックダウン済みの Hub の管理者アカウントが必要。登録がある場合、資格を失効させてもローカル管理モードには戻せない。管理者の復旧には `reset-password` を使う。
+鍵を作り直す `prepare-identity --replace` は通常の準備では使わない。既存の証明を再照合できなくなる。鍵の置き場と切替条件は[共通認証の設計書 §4.2](../../docs/common-auth/common-auth-design.md#42-鍵の配り方と固定)を参照。
+
+## 同じアカウントの操作を調べる
+
+管理者は、書込み監査と操作・認証の監査ログを利用者の識別子で照合できる。識別子は Hub の `users.account_uid` で、共通認証に参加したアプリに渡す `sub` と同じ値になる。利用者名を変えても識別子は変わらず、同じ名前でアカウントを作り直すと別の値になる。
+
+管理画面で監査の行を選び、詳細の「利用者 UID」をコピーする。調べたい監査画面の「利用者 UID（完全一致）」に貼り付けて「UID で絞り込む」を押す。タグや結果などの条件はそのまま残る。「UID を解除」で識別子の条件だけを外せる。
+
+管理 API の `POST /api/write-audit/list` と `POST /api/audit-log/list` では、`filters` 配列に `{"field":"actorUid","op":"eq","value":"調べる識別子"}` を追加する。`GET /api/log-feed` の書込みと操作・認証の行では `actor_uid` として返る。
+
+ログインなしの操作、API キーの書込み、識別子の記録開始前の行には値がない。API キーで渡された操作者の自己申告（`operator_claim`）は別に扱う。
 
 ## OPC UA 外部クライアント smoke
 
