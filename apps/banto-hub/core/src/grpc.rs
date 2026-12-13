@@ -123,7 +123,7 @@ use crate::api_keys::{
 use crate::audit::{AuditEntry, AuditLogService};
 use crate::computed::ServerTagStore;
 use crate::controller::CollectionController;
-use crate::hub::{read_current, CollectorManager, TagEntry};
+use crate::hub::{read_current, CollectorManager, Route, TagEntry};
 use crate::settings::GrpcSettings;
 use crate::stream::{
     ApiKeyStreamCredential, RecheckVerdict, Revalidator, RevokedReason, StreamRevalidationTiming,
@@ -165,7 +165,7 @@ fn to_proto_quality(quality: Quality) -> ProtoQuality {
     }
 }
 
-fn to_proto_tag_entry(entry: &TagEntry) -> ProtoTagEntry {
+fn to_proto_tag_entry(entry: &TagEntry, restricted: bool) -> ProtoTagEntry {
     let (connection_id, group_id, tag_id) = entry.ids;
     ProtoTagEntry {
         external_name: entry.external_name.clone(),
@@ -183,7 +183,12 @@ fn to_proto_tag_entry(entry: &TagEntry) -> ProtoTagEntry {
         enabled: entry.enabled,
         writable: entry.writable,
         tag_kind: entry.tag_kind.clone(),
-        expression: entry.expression.clone(),
+        // REST と同様に、非公開グループがある間は入力名を含みうる式を伏せる。
+        expression: if restricted {
+            None
+        } else {
+            entry.expression.clone()
+        },
         retain: entry.retain,
     }
 }
@@ -218,21 +223,31 @@ fn tag_value_from_sample(
 /// `optional` フィールドがそのまま「無ければ送らない」を表す。
 async fn to_proto_event(
     event: &banto_collect::CollectEvent,
-    pool: &sqlx::SqlitePool,
-) -> ProtoEvent {
+    manager: &CollectorManager,
+) -> Option<ProtoEvent> {
     let connection = match &event.connection_key {
-        Some(key) => crate::stream::resolve_connection_name(pool, key).await,
+        Some(key) => crate::stream::resolve_connection_name(&manager.pool(), key).await,
         None => None,
     };
-    ProtoEvent {
+    let view = manager.published(Route::Grpc);
+    let map = view.as_map();
+    let restricted = map.restricted();
+    if restricted && !map.event_visible(event.tag_key.as_deref()) {
+        return None;
+    }
+    Some(ProtoEvent {
         kind: event.kind.as_str().to_string(),
         connection,
         tag_key: event.tag_key.clone(),
         level: event.level.map(|l| l.as_str().to_string()),
         value: event.value,
-        detail: event.detail.clone(),
+        detail: if restricted {
+            None
+        } else {
+            event.detail.clone()
+        },
         timestamp_ms: event.ts_ms,
-    }
+    })
 }
 
 fn to_proto_value_batch(
@@ -684,12 +699,14 @@ impl TagServiceTrait for GrpcService {
         self.authenticate(&request, RequireScope::Read).await?;
         let req = request.into_inner();
         // #682 PR-H: 応答の revision は map と同じ lock の読みから取る。
-        let (map, revision) = self.manager.catalog_with_revision();
+        let map = self.manager.published(Route::Grpc);
+        let revision = map.revision();
+        let restricted = map.as_map().restricted();
         let tags = map
             .iter()
             .filter(|entry| req.connection.is_empty() || entry.connection == req.connection)
             .filter(|entry| req.group.is_empty() || entry.group == req.group)
-            .map(to_proto_tag_entry)
+            .map(|entry| to_proto_tag_entry(entry, restricted))
             .collect();
         Ok(Response::new(GetCatalogResponse { revision, tags }))
     }
@@ -701,7 +718,8 @@ impl TagServiceTrait for GrpcService {
         let ctx = self.authenticate(&request, RequireScope::Read).await?;
         let req = request.into_inner();
         // #682 PR-H: 応答の revision は map と同じ lock の読みから取る。
-        let (map, revision) = self.manager.catalog_with_revision();
+        let map = self.manager.published(Route::Grpc);
+        let revision = map.revision();
         let now_ms = self.manager.clock().now_ms();
         let current = self.manager.current_values();
         let server_store = self.manager.server_store();
@@ -783,10 +801,11 @@ impl TagServiceTrait for GrpcService {
             }
         }
 
-        let map = self.manager.tag_map();
+        let view = self.manager.published(Route::Grpc);
+        let map = view.as_map();
         // 設計 §5.2 要件4(WS と同意味論): 未知の具体名が混ざっていたら
         // 購読自体を拒否する。ワイルドカードは0件マッチでもエラーにしない。
-        // H10 ③(Option B): この存在チェックは catalog にのみ照らす(絞らない)
+        // H10 ③(Option B): この存在チェックは公開範囲の catalog に照らす
         // - per-tag read スコープは resolve 段(下の initial_values/evaluate)
         // でのみ交差させる。`crate::stream::handle_subscribe` と同じ判断
         // (同モジュールの doc comment参照)。
@@ -811,7 +830,7 @@ impl TagServiceTrait for GrpcService {
                 }
                 // クランプ採用(WS と同意味論、`crate::subscribe_core`
                 // 参照)。
-                let floor = interval_floor_ms(&patterns, &map);
+                let floor = interval_floor_ms(&patterns, map);
                 Mode::Interval {
                     interval_ms: req.interval_ms.max(floor),
                 }
@@ -833,7 +852,7 @@ impl TagServiceTrait for GrpcService {
         // `Some(&ctx)` を渡しても無フィルタ相当のまま(後方互換)。
         let (initial, last) = subscribe_core::initial_values(
             &patterns,
-            &map,
+            map,
             current.as_ref(),
             &server_store,
             now_ms,
@@ -879,13 +898,14 @@ impl TagServiceTrait for GrpcService {
                     // 2026-09-15 オーナー決定（上記参照）: このストリームは
                     // run mode によらず配信を続ける（AllSimulation でも
                     // 打ち切らない）。
-                    let map = manager.tag_map();
+                    let view = manager.published(Route::Grpc);
+                    let map = view.as_map();
                     let now_ms = manager.clock().now_ms();
                     let current = manager.current_values();
                     let server_store = manager.server_store();
                     if let Some(values) = subscribe_core::evaluate(
                         &mut subscription,
-                        &map,
+                        map,
                         current.as_ref(),
                         &server_store,
                         now_ms,
@@ -917,24 +937,30 @@ impl TagServiceTrait for GrpcService {
         let (_ctx, revalidator) = self.authenticate_stream(&request).await?;
 
         let events_rx = self.manager.subscribe_events();
-        let pool = self.manager.pool();
+        let manager = Arc::downgrade(&self.manager);
         // 送信・切断・再検証は `drive_stream`（#442）。以前は次のイベントを
         // 送ろうとして初めて切断に気づいていたが、`drive_stream` は切断で
         // すぐ終わる（イベントが来ないあいだも照合を続けない）。
-        let source =
-            futures_util::stream::unfold((events_rx, pool), |(mut events_rx, pool)| async move {
+        let source = futures_util::stream::unfold(
+            (events_rx, manager),
+            |(mut events_rx, manager)| async move {
                 loop {
                     match events_rx.recv().await {
                         Ok(event) => {
-                            let proto_event = to_proto_event(&event, &pool).await;
-                            return Some((proto_event, (events_rx, pool)));
+                            let current_manager = manager.upgrade()?;
+                            if let Some(proto_event) =
+                                to_proto_event(&event, &current_manager).await
+                            {
+                                return Some((proto_event, (events_rx, manager)));
+                            }
                         }
                         // WS と同じ「lag はスキップ」(設計 §5.2/§3.5)。
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
-            });
+            },
+        );
 
         let stream = spawn_guarded_stream(None, Box::pin(source), revalidator);
         Ok(Response::new(Box::pin(stream)))

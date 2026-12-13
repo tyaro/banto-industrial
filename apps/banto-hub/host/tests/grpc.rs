@@ -1799,6 +1799,120 @@ async fn seed_two_connections_two_tags(app: &TestApp, sim_port: u16) -> (String,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_publication_filters_grpc_reads_and_live_streams_independently_of_rest() {
+    let app = test_app("grpc-publication").await;
+    let sim = Simulator::start().await;
+    let (hidden, shown) = seed_two_connections_two_tags(&app, sim.addr.port()).await;
+    let catalog = app.manager.tag_map();
+    let group = catalog.get(&hidden).unwrap().ids.1;
+    let (key, _) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (limited, _) = issue_key(
+        &app.router,
+        &app.admin_token,
+        "limited",
+        &[&format!("read:{hidden}")],
+    )
+    .await;
+    let (_, mut client) = start_grpc_and_connect(&app.grpc_server).await;
+    let publish = async |grpc: bool| {
+        let (status, body) = admin_put(
+            &app.router,
+            &format!("/api/collection-groups/{group}/publication"),
+            &app.admin_token,
+            json!({"rest":false,"grpc":grpc,"mcp":true,"mqtt":true,"opcua":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    publish(true).await;
+    let subscribe = |tag: &str, token: &str| {
+        bearer_request(
+            StreamValuesRequest {
+                tags: vec![tag.to_string()],
+                mode: SubscribeMode::Interval as i32,
+                interval_ms: 250,
+            },
+            token,
+        )
+    };
+    let mut live = client
+        .stream_values(subscribe("*", &key))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(live.message().await.unwrap().unwrap().values.len(), 2);
+    publish(false).await;
+    let published = client
+        .get_catalog(bearer_request(GetCatalogRequest::default(), &limited))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(published.revision, app.manager.revision());
+    assert_eq!(published.tags.len(), 1);
+    assert_eq!(published.tags[0].tag_id, catalog.get(&shown).unwrap().ids.2);
+    let values = client
+        .read_values(bearer_request(ReadValuesRequest::default(), &limited))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(values.values.is_empty());
+    let values = client
+        .read_values(bearer_request(ReadValuesRequest::default(), &key))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(values.values.len(), 1);
+    assert_eq!(values.values[0].tag, shown);
+    for name in [&hidden[..], "unknown.tag.name"] {
+        let err = client
+            .read_values(bearer_request(
+                ReadValuesRequest {
+                    tags: vec![shown.clone(), name.to_string()],
+                },
+                &limited,
+            ))
+            .await
+            .unwrap_err();
+        // 未知の具体名はスコープ不足より先に拒否する。
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), format!("unknown_tag: {name}"));
+        let err = client
+            .stream_values(subscribe(name, &key))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), format!("unknown_tag: {name}"));
+    }
+    let mut fresh = client
+        .stream_values(subscribe("*", &key))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = fresh.message().await.unwrap().unwrap();
+    assert_eq!(first.values.len(), 1);
+    assert_eq!(first.values[0].tag, shown);
+    // 切替前に送信済みの interval 応答は読み飛ばす。同じ購読で停止と再開を確認。
+    for count in [1, 2] {
+        if count == 2 {
+            publish(true).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let values = live.message().await.unwrap().unwrap().values;
+                if values.len() == count {
+                    assert!(values.iter().any(|v| v.tag == shown));
+                    assert_eq!(values.iter().any(|v| v.tag == hidden), count == 2);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    sim.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_catalog_with_a_read_colon_key_still_returns_every_tag() {
     let app = test_app("h10-3-catalog").await;
     let sim = Simulator::start().await;

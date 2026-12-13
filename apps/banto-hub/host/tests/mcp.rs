@@ -1153,6 +1153,105 @@ async fn read_only_key_can_list_and_read_but_not_write() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_publication_filters_mcp_value_tools_but_not_admin_configuration() {
+    let app = test_app("mcp-publication").await;
+    let sim = Simulator::start().await;
+    let (id, hidden) = make_tag(
+        &app,
+        "line1",
+        sim.addr.port(),
+        "temp",
+        "D100",
+        "u16",
+        false,
+        true,
+    )
+    .await;
+    let (_, shown) = make_tag(
+        &app,
+        "line2",
+        sim.addr.port(),
+        "press",
+        "D200",
+        "u16",
+        false,
+        true,
+    )
+    .await;
+    let group = app.manager.tag_map().get(&hidden).unwrap().ids.1;
+    let key = issue_key(
+        &app.router,
+        &app.admin_token,
+        "reader-admin",
+        &["read", "admin"],
+    )
+    .await;
+    let scoped = issue_key(
+        &app.router,
+        &app.admin_token,
+        "scoped",
+        &[&format!("read:{hidden}")],
+    )
+    .await;
+    let publish = async |mcp: bool| {
+        let request = HttpRequest::put(format!("/api/collection-groups/{group}/publication"))
+            .header("Authorization", format!("Bearer {}", app.admin_token))
+            .header("X-Banto-Client", "banto")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                json!({"rest":true,"grpc":false,"mcp":mcp,"mqtt":true,"opcua":true}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.router.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+    };
+    let call = async |token: &str, name: &str, args: Value| {
+        let (status, body) = mcp_post(&app.router, Some(token), tools_call(name, args)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (
+            result["isError"].as_bool().unwrap(),
+            serde_json::from_str::<Value>(text).unwrap(),
+        )
+    };
+    publish(false).await;
+    for (name, args, field) in [
+        ("list_tags", json!({}), "tags"),
+        ("read_tag_values", json!({}), "values"),
+        (
+            "read_tag_values",
+            json!({"tags":[hidden,shown,"unknown.tag.name"]}),
+            "values",
+        ),
+    ] {
+        let (error, payload) = call(&key, name, args.clone()).await;
+        assert!(!error, "{payload}");
+        assert_eq!(payload[field].as_array().unwrap().len(), 1);
+        assert!(payload.to_string().contains(&shown));
+        assert!(!payload.to_string().contains(&hidden));
+        let (error, payload) = call(&scoped, name, args).await;
+        assert!(!error, "{payload}");
+        assert_eq!(payload[field], json!([]));
+    }
+    for name in [&hidden[..], "unknown.tag.name"] {
+        assert_eq!(
+            call(&key, "read_tag_now", json!({"tag":name})).await,
+            (true, json!({"error":"not_found"}))
+        );
+    }
+    let (error, config) = call(&key, "get_tag", json!({"id":id})).await;
+    assert!(!error);
+    assert_eq!(config["tag"]["id"], id);
+    publish(true).await;
+    let (_, listed) = call(&scoped, "list_tags", json!({})).await;
+    assert_eq!(listed["tags"][0]["name"], hidden);
+    sim.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn per_tag_read_scope_filters_both_list_tags_and_read_tag_values() {
     let app = test_app("per-tag-read").await;
     let sim = Simulator::start().await;

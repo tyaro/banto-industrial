@@ -1,5 +1,5 @@
 //! 収集グループの経路別の公開設定（hub-access-simplification-design.md §5）。
-//! 管理画面は従来どおり全タグを見る。段 1b は REST・WebSocket と外部書き込みに適用する。
+//! 管理画面は従来どおり全タグを見る。段 1c までで REST・WebSocket・gRPC・MCP に適用する。
 
 use super::{CollectorManager, TagEntry, TagMap};
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
@@ -56,6 +56,10 @@ impl TagMap {
                 route,
             }),
         }
+    }
+
+    pub(crate) fn publication_route(&self) -> Option<Route> {
+        self.visibility.as_ref().map(|v| v.route)
     }
 
     pub(crate) fn group_visible(&self, id: i64) -> bool {
@@ -157,8 +161,8 @@ impl Settings {
     pub(crate) const FILTERS_APPLIED: Self = Self {
         opcua: false,
         rest: true,
-        grpc: false,
-        mcp: false,
+        grpc: true,
+        mcp: true,
         mqtt: false,
     };
 

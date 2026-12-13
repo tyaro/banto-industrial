@@ -154,17 +154,33 @@ pub async fn execute_read_now(
     execute_read_now_in(manager, tag, &manager.tag_map()).await
 }
 
-/// REST は公開・スコープの検証に使った同一の snapshot で解決する。
+/// REST・MCP は経路別の公開範囲で解決し、応答時にも同じタグを公開中か確認する。
 pub(crate) async fn execute_read_now_in(
     manager: &CollectorManager,
     tag: &str,
     map: &crate::hub::TagMap,
 ) -> Result<ReadNowValue, ReadNowRejection> {
     // gate 1: catalog 解決
-    let Some(entry) = map.get(tag).cloned() else {
+    let Some(entry) = map.get(tag) else {
         return Err(ReadNowRejection::NotFound);
     };
 
+    let result = read_resolved(manager, tag, map, entry).await;
+    // broker の応答を待つ間に公開が止まったり、同名の別タグになったときは値を返さない。
+    if let Some(route) = map.publication_route() {
+        if manager.published(route).get(tag).map(|t| t.ids) != Some(entry.ids) {
+            return Err(ReadNowRejection::NotFound);
+        }
+    }
+    result
+}
+
+async fn read_resolved(
+    manager: &CollectorManager,
+    tag: &str,
+    map: &crate::hub::TagMap,
+    entry: &crate::hub::TagEntry,
+) -> Result<ReadNowValue, ReadNowRejection> {
     // gate 2: PLC タグのみ対象(このモジュールの doc comment参照) - internal/
     // computed タグは PLC 接続を経由しないので、その場読みという概念自体が
     // 意味を持たない(cache 読みを使うべき)。
@@ -195,7 +211,7 @@ pub(crate) async fn execute_read_now_in(
     if !map.group_visible(tag_row.collection_group_id) {
         return Err(ReadNowRejection::NotFound);
     }
-    let spec = build_plc_read_spec(manager.registry(), &conn, &entry, &tag_row)?;
+    let spec = build_plc_read_spec(manager.registry(), &conn, entry, &tag_row)?;
 
     // gate 4: non-spawning peek(このモジュールの doc comment参照) - 新規に
     // 実機へダイヤルしない。

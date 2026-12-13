@@ -586,27 +586,15 @@ async fn v1_value_read_now(
 ) -> Response {
     let view = state.manager.rest_catalog(ctx.is_some());
     let map = view.as_map();
-    let Some(entry) = map.get(&tag) else {
+    if map.get(&tag).is_none() {
         return read_now_rejection_response(tag, crate::read_path::ReadNowRejection::NotFound);
-    };
+    }
     if let Some(Extension(ctx)) = &ctx {
         if !ctx.can_read_value(&tag) {
             return forbidden_response();
         }
     }
-    let result = crate::read_path::execute_read_now_in(&state.manager, &tag, map).await;
-    // broker の応答を待つ間に公開が止まったり、同名の別タグになったときは値を返さない。
-    if ctx.is_some()
-        && state
-            .manager
-            .published(crate::hub::Route::Rest)
-            .get(&tag)
-            .map(|t| t.ids)
-            != Some(entry.ids)
-    {
-        return read_now_rejection_response(tag, crate::read_path::ReadNowRejection::NotFound);
-    }
-    match result {
+    match crate::read_path::execute_read_now_in(&state.manager, &tag, map).await {
         Ok(value) => {
             let now_ms = state.manager.clock().now_ms();
             Json(ReadNowResponse::from_value(tag, value.value, now_ms)).into_response()
@@ -1205,32 +1193,38 @@ async fn v1_status(
 ) -> Result<Json<StatusResponse>, ApiError> {
     let mut status = compute_status(&state).await?;
     let view = state.manager.rest_catalog(ctx.is_some());
-    let map = view.as_map();
-    if map.restricted() {
-        // 接続の稼働情報は残す。グループに帰属できない自由記述は非公開名を含みうる。
-        status.last_runtime_error = None;
-        status.last_config_error = None;
-        for source in &mut status.db_source {
-            source
-                .groups
-                .retain(|group| map.group_visible(group.group_id));
-            for group in &mut source.groups {
+    status.apply_publication(view.as_map());
+    Ok(Json(status))
+}
+
+impl StatusResponse {
+    /// 外部の REST と MCP で同じ基準を使い、それぞれの公開範囲で状態を絞る。
+    pub(crate) fn apply_publication(&mut self, map: &TagMap) {
+        if map.restricted() {
+            // 接続の稼働情報は残す。グループに帰属できない自由記述は非公開名を含みうる。
+            self.last_runtime_error = None;
+            self.last_config_error = None;
+            for source in &mut self.db_source {
+                source
+                    .groups
+                    .retain(|group| map.group_visible(group.group_id));
+                for group in &mut source.groups {
+                    group.last_error = None;
+                }
+                source.last_error = None;
+                source.last_restart_reason = None;
+            }
+            for ingest in &mut self.ingest {
+                ingest.link_detail = None;
+                ingest.unknown_keys.clear();
+                ingest.sender_status = None;
+            }
+            // Sink の id は収集グループとは別の名前空間。
+            for group in &mut self.sink.groups {
                 group.last_error = None;
             }
-            source.last_error = None;
-            source.last_restart_reason = None;
-        }
-        for ingest in &mut status.ingest {
-            ingest.link_detail = None;
-            ingest.unknown_keys.clear();
-            ingest.sender_status = None;
-        }
-        // Sink の id は収集グループとは別の名前空間。
-        for group in &mut status.sink.groups {
-            group.last_error = None;
         }
     }
-    Ok(Json(status))
 }
 
 // --- /api/v1/* 認証: API キー + セッション bearer 併用（設計 §5.6・T0-2） ---

@@ -1373,7 +1373,7 @@ fn tool_list_tags(state: &McpState, ctx: &ApiKeyContext) -> Value {
     if !ctx.has_any_read() {
         return tool_error(MISSING_READ_SCOPE);
     }
-    let map = state.manager.tag_map();
+    let map = state.manager.published(crate::hub::Route::Mcp);
     let tags: Vec<Value> = map
         .iter()
         .filter(|entry| ctx.can_read_value(&entry.external_name))
@@ -1427,7 +1427,7 @@ fn tool_read_tag_values(
         }
     };
 
-    let map = state.manager.tag_map();
+    let map = state.manager.published(crate::hub::Route::Mcp);
     let names: Vec<String> = match requested_tags {
         Some(names) => names,
         None => map
@@ -1466,7 +1466,7 @@ fn tool_read_tag_values(
 
 // --- 3. read_tag_now (T20 ①b、docs/hub/banto-hub-t20-design.md §3.1) ---------
 
-/// `read_tag_now` - `crate::read_path::execute_read_now`をそのまま呼ぶだけ
+/// `read_tag_now` - MCP の公開範囲を `crate::read_path::execute_read_now_in` に渡す
 /// (`crate::rest::v1_value_read_now`と全く同じ形で委譲する - ①a の
 /// `write_tag_value`が`execute_write`へ委譲するのと同じ規律、二重実装
 /// しない)。ロックダウンの前後を問わず同じ挙動(このモジュールの doc
@@ -1495,7 +1495,8 @@ async fn tool_read_tag_now(
         )));
     }
 
-    match crate::read_path::execute_read_now(state.manager.as_ref(), &tag).await {
+    let view = state.manager.published(crate::hub::Route::Mcp);
+    match crate::read_path::execute_read_now_in(state.manager.as_ref(), &tag, view.as_map()).await {
         Ok(value) => Ok(tool_ok(json!({
             "tag": value.tag,
             "value": crate::read_path::plc_value_to_json(&value.value),
@@ -1511,7 +1512,9 @@ async fn tool_get_server_status(state: &McpState, ctx: &ApiKeyContext) -> Value 
         return tool_error(MISSING_READ_SCOPE);
     }
     match compute_status(&state.status).await {
-        Ok(status) => {
+        Ok(mut status) => {
+            let view = state.manager.published(crate::hub::Route::Mcp);
+            status.apply_publication(view.as_map());
             let mut value = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
             if let Value::Object(map) = &mut value {
                 // UX-41 実装指示: モデルが「今は本番なので助言に留める」と
