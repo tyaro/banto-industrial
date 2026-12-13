@@ -11,6 +11,162 @@ fn routes(rest: bool, mqtt: bool) -> Value {
     json!({"opcua": true, "rest": rest, "grpc": true, "mcp": true, "mqtt": mqtt})
 }
 
+#[tokio::test]
+async fn mqtt_retain_pending_survives_rename_broker_change_and_repeated_visibility_changes() {
+    let env = test_env().await;
+    let path = fixture(&env).await;
+    let group = env
+        .manager
+        .tag_map()
+        .get("line1.fast.temp01")
+        .unwrap()
+        .ids
+        .1;
+    sqlx::raw_sql(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES
+         ('mqtt.enabled', 'true'), ('mqtt.host', 'current'), ('mqtt.prefix', 'hub');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hub_mqtt_retained_topics(host, port, prefix, topic, group_id) VALUES
+         ('current', 1883, 'hub', 'hub/line1/fast/temp01', ?),
+         ('former', 1883, 'hub', 'hub/line1/fast/temp01', ?)",
+    )
+    .bind(group)
+    .bind(group)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let put = async |mqtt: bool| {
+        let (status, body) =
+            admin_put(&env.router, &path, &env.admin_token, routes(true, mqtt)).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        body
+    };
+    let pending = async || {
+        let (status, body) =
+            admin_get(&env.router, "/api/mqtt-retain-deletions", &env.admin_token).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        body["deletions"].as_array().unwrap().clone()
+    };
+    let hidden = put(false).await;
+    assert_eq!(hidden["mqttRetainedDeletionCount"], 2);
+    assert_eq!(hidden["mqttRetainedUnavailableCount"], 1);
+    let first = pending().await;
+    let current_id = first[0]["id"].as_i64().unwrap();
+    assert_eq!(first[0]["currentDestination"], true);
+    assert_eq!(first[1]["currentDestination"], false);
+    let open = put(true).await;
+    assert_eq!(open["mqttRetainedDeletionCount"], 1);
+    assert_eq!(put(false).await["mqttRetainedDeletionCount"], 2);
+    let second = pending().await;
+    let new_current_id = second[1]["id"].as_i64().unwrap();
+    assert!(new_current_id > current_id);
+    // 古い試行を指す PUBACK は公開し直した後の削除待ちには届かない。
+    let obsolete_ack = sqlx::query(
+        "DELETE FROM hub_mqtt_retained_topics WHERE id = ? AND pending_since IS NOT NULL",
+    )
+    .bind(current_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(obsolete_ack.rows_affected(), 0);
+    let discard = async |id: i64, confirm: bool| {
+        admin_post(
+            &env.router,
+            &format!("/api/mqtt-retain-deletions/{id}/discard"),
+            &env.admin_token,
+            json!({"confirm":confirm}),
+        )
+        .await
+        .0
+    };
+    assert_eq!(discard(new_current_id, true).await, StatusCode::CONFLICT);
+    let former_id = second[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        discard(former_id, false).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(discard(former_id, true).await, StatusCode::NO_CONTENT);
+
+    sqlx::query("UPDATE collection_groups SET name = 'renamed' WHERE id = ?")
+        .bind(group)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    env.manager
+        .commit_catalog(
+            &banto_collect::RegistrySnapshot::load(&env.pool)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put(true).await["mqttRetainedDeletionCount"], 1);
+    let renamed = pending().await;
+    assert_eq!(renamed[0]["topic"], "hub/line1/fast/temp01");
+    assert_eq!(renamed[0]["id"], new_current_id);
+    env.manager
+        .collection_groups()
+        .cascade_delete(group)
+        .await
+        .unwrap();
+    env.manager
+        .commit_catalog(
+            &banto_collect::RegistrySnapshot::load(&env.pool)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending().await, renamed);
+}
+
+#[tokio::test]
+async fn mqtt_retain_upgrade_registers_stopped_groups_on_the_saved_broker_only_once() {
+    let env = test_env().await;
+    let path = fixture(&env).await;
+    let (status, body) = admin_put(&env.router, &path, &env.admin_token, routes(true, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    sqlx::raw_sql(
+        "DELETE FROM settings WHERE key = 'mqtt.retained_inventory_initialized';
+         INSERT OR REPLACE INTO settings(key,value) VALUES
+         ('mqtt.enabled','false'), ('mqtt.host','prior'), ('mqtt.port','1800'), ('mqtt.prefix','old');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let reload = async || {
+        env.manager
+            .commit_catalog(
+                &banto_collect::RegistrySnapshot::load(&env.pool)
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    reload().await;
+    let (status, group) = admin_get(&env.router, &path, &env.admin_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(group["tagCount"], 3);
+    assert_eq!(group["mqttRetainedDeletionCount"], 3);
+    assert_eq!(group["mqttRetainedUnavailableCount"], 3);
+    sqlx::query("UPDATE settings SET value = 'new' WHERE key = 'mqtt.prefix'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    reload().await;
+    let (_, listed) = admin_get(&env.router, "/api/mqtt-retain-deletions", &env.admin_token).await;
+    let rows = listed["deletions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["host"] == "prior"
+        && row["port"] == 1800
+        && row["topic"].as_str().unwrap().starts_with("old/")));
+}
+
 async fn fixture(env: &TestEnv) -> String {
     seed_scope_fixture(&env.router, &env.admin_token).await;
     let id = env

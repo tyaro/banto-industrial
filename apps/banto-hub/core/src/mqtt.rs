@@ -82,6 +82,8 @@
 //! **スロットル・diff を無視**して毎回全タグを送る（retain 初期化という
 //! 別種のイベントであり、「値が変わった」イベントではないため）。
 
+pub(crate) mod retained;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

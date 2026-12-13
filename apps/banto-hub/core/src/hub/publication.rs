@@ -194,6 +194,8 @@ pub(crate) struct GroupPublication {
     configured: Settings,
     tag_count: i64,
     writable_tag_count: i64,
+    mqtt_retained_deletion_count: i64,
+    mqtt_retained_unavailable_count: i64,
 }
 
 async fn read_group(
@@ -221,12 +223,16 @@ async fn read_group(
             .map_err(storage_error)?
             .into_iter()
             .collect();
+    let (mqtt_retained_deletion_count, mqtt_retained_unavailable_count) =
+        crate::mqtt::retained::group_counts(conn, id).await?;
     Ok((
         GroupPublication {
             group_id: id,
             configured: Settings::from_stops(&stops),
             tag_count,
             writable_tag_count,
+            mqtt_retained_deletion_count,
+            mqtt_retained_unavailable_count,
         },
         stops,
     ))
@@ -283,6 +289,26 @@ impl CollectorManager {
             return Ok((result, false));
         }
 
+        let (new_publication, mqtt_catalog) = {
+            let inner = self.inner.lock().expect("hub state lock poisoned");
+            let mut updated = inner.publication.clone();
+            Arc::make_mut(&mut updated).insert(id, stops);
+            let mqtt_catalog = changed
+                .contains(&Route::Mqtt)
+                .then(|| inner.map.project(&updated, Some(Route::Mqtt)));
+            (updated, mqtt_catalog)
+        };
+        if let Some(catalog) = mqtt_catalog {
+            crate::mqtt::retained::reconcile(&mut tx, &catalog).await?;
+            if requested.mqtt {
+                crate::mqtt::retained::cancel_republished(&mut tx, &catalog, id).await?;
+            }
+            (
+                result.mqtt_retained_deletion_count,
+                result.mqtt_retained_unavailable_count,
+            ) = crate::mqtt::retained::group_counts(&mut tx, id).await?;
+        }
+
         let detail = serde_json::json!({
             "changedRoutes": changed, "before": result.configured, "after": requested,
             "tagCount": result.tag_count, "writableTagCount": result.writable_tag_count,
@@ -311,7 +337,7 @@ impl CollectorManager {
                     epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            Arc::make_mut(&mut inner.publication).insert(id, stops);
+            inner.publication = new_publication;
             inner.revision += 1;
             inner.revision
         };

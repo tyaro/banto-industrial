@@ -20,6 +20,7 @@ GET /api/heartbeats
 GET /api/ingest/bridge-config
 GET /api/local-admin/status
 GET /api/log-feed
+GET /api/mqtt-retain-deletions
 GET /api/mqtt-settings
 GET /api/opcua-settings
 GET /api/opcua-status
@@ -74,6 +75,7 @@ POST /api/collection/start
 POST /api/collection/start-all-simulation
 POST /api/collection/stop
 POST /api/local-admin/lock-down
+POST /api/mqtt-retain-deletions/{id}/discard
 POST /api/pending-changes/{id}/apply
 POST /api/pending-changes/{id}/cancel
 POST /api/pending-changes/{id}/requeue

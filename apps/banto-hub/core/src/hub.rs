@@ -2408,6 +2408,15 @@ impl CollectorManager {
             self.set_last_error(message.clone());
             message
         })?;
+        let publication = Arc::new(publication);
+        let mqtt_catalog = new_map.project(&publication, Some(Route::Mqtt));
+        crate::mqtt::retained::catalog_changed(&self.pool, &new_map, &mqtt_catalog)
+            .await
+            .map_err(|err| {
+                let message = format!("MQTT の保持値の削除待ちを更新できません: {err}");
+                self.set_last_error(message.clone());
+                message
+            })?;
         self.computed.commit(computed_plan);
         self.db_source.commit(db_source_plan);
         self.ingest.commit(snapshot);
@@ -2419,7 +2428,7 @@ impl CollectorManager {
                 .observe_catalog(&inner.map, &new_map, self.clock.now_ms());
             warn_external_name_collisions(&inner.map, &new_map);
             inner.map = Arc::new(new_map);
-            inner.publication = Arc::new(publication);
+            inner.publication = publication;
             inner.revision += 1;
             inner.last_error = None;
             inner.revision
