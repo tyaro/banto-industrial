@@ -209,17 +209,13 @@ impl Env {
 
     /// `write:{生存信号のタグ}`・`write:{通常のタグ}` を持つキーを発行する。
     async fn key(&self, name: &str) -> ApiKeyContext {
-        let scopes = vec![
-            format!("write:{}", self.name(self.hb_tag_id)),
-            format!("write:{}", self.name(self.normal_tag_id)),
-        ];
-        let issued = self.api_keys.issue(name, scopes, None).await.unwrap();
+        let issued = self.api_keys.issue(name, vec![], None).await.unwrap();
         ApiKeyContext {
             id: issued.id,
             name: issued.name,
             prefix: issued.prefix,
             scopes: issued.scopes,
-            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
+            mode: Some(banto_api_keys::ApiKeyMode::Published),
             last_used_at_ms: None,
         }
     }

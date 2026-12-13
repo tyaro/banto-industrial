@@ -1,3 +1,6 @@
+//! These ignored live checks require pre-stage-3a issuance of narrowly scoped keys.
+//! Current Hub rejects that request. Do not substitute a published key for this procedure.
+//!
 //! #917: explicitly ignored Hub REST checks of the WASM guest stages against
 //! the R and Q test PLCs (TCP 3108) and the Modbus targets (local ModbusSlave `127.0.0.1:502` or R `192.168.11.200:502`).
 //! The router is in-process (no listener); the database and the API key are

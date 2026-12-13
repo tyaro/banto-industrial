@@ -358,8 +358,7 @@ async fn the_first_read_keeps_the_newest_audit_row_when_an_old_one_arrives_later
 #[tokio::test]
 async fn api_keys_and_anonymous_callers_are_refused() {
     let env = test_env().await;
-    let (status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "feed-probe", &["read"]).await;
+    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "feed-probe", &[]).await;
     assert!(status.is_success(), "{status}: {issued}");
     let key = issued["key"].as_str().expect("key").to_string();
     assert!(key.starts_with("bh_"), "{key}");

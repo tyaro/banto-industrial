@@ -47,6 +47,7 @@ struct ApiKeysAdminState {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreateApiKeyRequest {
     pub(crate) name: String,
+    /// 空配列で通常の公開キー。追加できる権限は admin と ingest:#{接続 id}。旧方式の read・write 指定は 422。
     pub(crate) scopes: Vec<String>,
     /// H10 ①（docs/improvement-plan.md、2026-08-08 オーナー決定）: 任意の
     /// 有効期限（絶対 epoch ミリ秒、wire は `expiresAt` -
@@ -84,6 +85,8 @@ pub(crate) struct IssuedApiKeyResponse {
     id: i64,
     name: String,
     prefix: String,
+    #[schema(value_type=String, example="published")]
+    mode: crate::api_keys::ApiKeyMode,
     scopes: Vec<String>,
     /// 平文キー全体。この応答限りでしか手に入らない（設計: 「key はこの
     /// 応答限り」）。
@@ -96,6 +99,7 @@ impl From<IssuedApiKey> for IssuedApiKeyResponse {
             id: issued.id,
             name: issued.name,
             prefix: issued.prefix,
+            mode: crate::api_keys::ApiKeyMode::Published,
             scopes: issued.scopes,
             key: issued.key,
         }
@@ -146,6 +150,7 @@ async fn api_keys_create(
             Some(json!({
                 "name": issued.name,
                 "scopes": issued.scopes,
+                "mode":crate::api_keys::ApiKeyMode::Published,
                 "expiresAt": body.expires_at,
             })),
         )

@@ -320,31 +320,6 @@ async fn test_app(label: &str) -> TestApp {
     }
 }
 
-/// `POST /api/api-keys` 経由でキーを発行し、平文キー全体(`bh_...`)を返す
-/// (`write.rs::issue_key`と同型 - CSRF ヘッダ必須の管理系エンドポイント)。
-async fn issue_key(router: &Router, admin_token: &str, name: &str, scopes: &[&str]) -> String {
-    let response = router
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/api-keys")
-                .header("Authorization", format!("Bearer {admin_token}"))
-                .header("X-Banto-Client", "banto")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({ "name": name, "scopes": scopes })).unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    body["key"].as_str().unwrap().to_string()
-}
-
 /// MCP の監査・保留中の変更に残る API キーの主体表記 `"{name}（{prefix}）"`
 /// （`ApiKeyContext::actor_label`）。平文キーは `bh_{prefix 8文字}_{secret}`。
 /// #713: 失効キーの削除で名前を再利用できるため、名前だけでは区別できない。
@@ -483,7 +458,7 @@ async fn last_audit_row(app: &TestApp) -> (String, String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initialize_returns_tool_capabilities() {
     let app = test_app("initialize").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -501,7 +476,7 @@ async fn initialize_returns_tool_capabilities() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tools_list_returns_the_thirty_eight_tools() {
     let app = test_app("tools-list").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(&app.router, Some(&key), rpc("tools/list", json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -562,7 +537,7 @@ async fn tools_list_returns_the_thirty_eight_tools() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tag_tool_schemas_do_not_advertise_thresholds() {
     let app = test_app("tools-list-no-thresholds").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(&app.router, Some(&key), rpc("tools/list", json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -607,7 +582,9 @@ async fn tag_tool_schemas_do_not_advertise_thresholds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tag_tools_reject_thresholds_with_values() {
     let app = test_app("s1d-tag-thresholds").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15023).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -685,7 +662,7 @@ async fn tag_tools_reject_thresholds_with_values() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_is_a_json_rpc_error() {
     let app = test_app("unknown-method").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(&app.router, Some(&key), rpc("bogus/method", json!({}))).await;
     assert_eq!(status, StatusCode::OK);
@@ -729,7 +706,7 @@ async fn mcp_post_raw(router: &Router, bearer: &str, body: &'static [u8]) -> (St
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tools_list_snapshot_matches() {
     let app = test_app("tools-list-snapshot").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(&app.router, Some(&key), rpc("tools/list", json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -766,7 +743,7 @@ async fn tools_list_snapshot_matches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initialize_without_protocol_version_uses_the_default() {
     let app = test_app("initialize-default").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(&app.router, Some(&key), rpc("initialize", json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -802,7 +779,7 @@ async fn initialize_without_protocol_version_uses_the_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ping_returns_an_empty_object() {
     let app = test_app("ping-result").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(&app.router, Some(&key), rpc("ping", json!({}))).await;
     assert_eq!(status, StatusCode::OK);
@@ -812,7 +789,7 @@ async fn ping_returns_an_empty_object() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_message_names_the_method() {
     let app = test_app("unknown-method-msg").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (_, body) = mcp_post(&app.router, Some(&key), rpc("bogus/method", json!({}))).await;
     assert_eq!(
@@ -828,7 +805,7 @@ async fn unknown_method_message_names_the_method() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tools_call_envelope_errors_are_invalid_params() {
     let app = test_app("tools-call-envelope").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     // 未知のツール。
     let (status, body) = mcp_post(
@@ -879,7 +856,7 @@ async fn tools_call_envelope_errors_are_invalid_params() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_json_is_a_parse_error_with_http_200() {
     let app = test_app("parse-error").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post_raw(&app.router, &key, b"{ not json").await;
     assert_eq!(status, StatusCode::OK);
@@ -896,7 +873,7 @@ async fn malformed_json_is_a_parse_error_with_http_200() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_envelopes_are_invalid_request_with_http_200() {
     let app = test_app("invalid-request").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     // jsonrpc が "2.0" でない（id は応答に引き継ぐ）。
     let (status, body) = mcp_post(
@@ -948,7 +925,7 @@ async fn invalid_envelopes_are_invalid_request_with_http_200() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notifications_without_id_are_accepted_with_an_empty_body() {
     let app = test_app("notification").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let response = app
         .router
@@ -1093,7 +1070,7 @@ async fn read_only_key_can_list_and_read_but_not_write() {
         true,
     )
     .await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) =
         mcp_post(&app.router, Some(&key), tools_call("list_tags", json!({}))).await;
@@ -1179,20 +1156,12 @@ async fn group_publication_filters_mcp_value_tools_but_not_admin_configuration()
     )
     .await;
     let group = app.manager.tag_map().get(&hidden).unwrap().ids.1;
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-admin",
-        &["read", "admin"],
-    )
-    .await;
-    let scoped = issue_key(
-        &app.router,
-        &app.admin_token,
-        "scoped",
-        &[&format!("read:{hidden}")],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-admin", &["admin"])
+        .await
+        .0;
+    let scoped = common::legacy_key(&app.pool, "scoped", &[&format!("read:{hidden}")])
+        .await
+        .0;
     let publish = async |mcp: bool| {
         let request = HttpRequest::put(format!("/api/collection-groups/{group}/publication"))
             .header("Authorization", format!("Bearer {}", app.admin_token))
@@ -1291,13 +1260,9 @@ async fn per_tag_read_scope_filters_both_list_tags_and_read_tag_values() {
     app.commit_and_start().await;
     let hidden = format!("line1.fast.{}", hidden_tag.name);
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "scoped",
-        &[&format!("read:{visible}")],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "scoped", &[&format!("read:{visible}")])
+        .await
+        .0;
 
     let (_status, body) =
         mcp_post(&app.router, Some(&key), tools_call("list_tags", json!({}))).await;
@@ -1331,13 +1296,9 @@ async fn write_before_lockdown_unknown_tag_reaches_the_gate_as_not_found() {
     // Running であることを要求する（`CollectionNotRunning` ゲート）。
     app.commit_and_start().await;
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:nope.nope.nope"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &["write:nope.nope.nope"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -1390,13 +1351,7 @@ async fn write_before_lockdown_not_writable_tag_reaches_the_gate() {
     )
     .await;
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "writer", &[]).await.0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -1438,13 +1393,9 @@ async fn write_before_lockdown_success_lands_on_the_wire_through_execute_write()
     )
     .await;
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -1500,13 +1451,9 @@ async fn write_tag_value_returns_audit_id_and_rejects_a_bad_correlation_id() {
     )
     .await;
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -1570,13 +1517,9 @@ async fn write_before_lockdown_string_tag_success_lands_utf8_bytes_on_the_wire()
     let (_tag_id, external_name) =
         make_string_tag(&app, "line1", sim.addr.port(), "recipe", "D3000", 5).await;
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.recipe"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &["write:line1.fast.recipe"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -1626,13 +1569,9 @@ async fn write_after_lockdown_is_advisory_only_and_never_calls_execute_write() {
     )
     .await;
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"])
+        .await
+        .0;
 
     app.local_admin
         .lock_down()
@@ -1687,7 +1626,7 @@ async fn write_after_lockdown_is_advisory_only_and_never_calls_execute_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_server_status_reports_locked_down() {
     let app = test_app("status-locked-down").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (_status, body) = mcp_post(
         &app.router,
@@ -1767,13 +1706,13 @@ async fn write_recipe_before_lockdown_writes_multiple_tags_through_execute_write
     let name_b = add_tag_to_first_group(&app, "line1", "b", "D101", "u16", true).await;
 
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "writer",
         &[&format!("write:{name_a}"), &format!("write:{name_b}")],
     )
-    .await;
+    .await
+    .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -1825,13 +1764,9 @@ async fn write_recipe_after_lockdown_is_advisory_only_and_never_calls_execute_wr
     )
     .await;
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"])
+        .await
+        .0;
 
     app.local_admin
         .lock_down()
@@ -1898,13 +1833,9 @@ async fn write_recipe_missing_scope_on_one_entry_rejects_the_whole_batch() {
     app.write_control.enable();
     // キーは a にしか write スコープを持たない - b が事前段で足切りされる
     // ことを確認する。
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &[&format!("write:{name_a}")],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &[&format!("write:{name_a}")])
+        .await
+        .0;
 
     let audit_before = write_audit_row_count(&app).await;
 
@@ -1952,13 +1883,9 @@ async fn write_recipe_missing_scope_on_one_entry_rejects_the_whole_batch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_recipe_over_the_max_entries_is_a_tool_error_without_audit() {
     let app = test_app("recipe-over-max").await;
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "noscope",
-        &["write:other.g.t"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "noscope", &["write:other.g.t"])
+        .await
+        .0;
     let max = banto_hub_core::write_path::MAX_BATCH_WRITE_ENTRIES;
     let audit_before = write_audit_row_count(&app).await;
     let writes: Vec<Value> = (0..=max)
@@ -1996,13 +1923,13 @@ async fn write_recipe_one_bad_entry_aborts_the_whole_batch_with_no_audit_rows_an
     let name_bad = add_tag_to_first_group(&app, "line1", "bad", "D101", "u16", false).await;
 
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "writer",
         &[&format!("write:{name_a}"), &format!("write:{name_bad}")],
     )
-    .await;
+    .await
+    .0;
 
     let audit_before = write_audit_row_count(&app).await;
 
@@ -2110,13 +2037,9 @@ async fn start_collection(router: &Router, admin_token: &str) {
 async fn config_tools_without_admin_scope_are_rejected_and_change_nothing() {
     let app = test_app("config-no-admin").await;
     // read/write は持つが admin は持たないキー。
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
     let before = plc_connections_row_count(&app).await;
 
     let (status, body) = mcp_post(
@@ -2170,7 +2093,9 @@ async fn config_tools_without_admin_scope_are_rejected_and_change_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_connections_returns_created_connections() {
     let app = test_app("config-list").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     PlcConnectionService::new(app.pool.clone())
         .create(slmp_conn_input("line1", 15022))
         .await
@@ -2194,7 +2119,9 @@ async fn list_connections_returns_created_connections() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_connection_with_admin_scope_while_stopped_creates_and_audits() {
     let app = test_app("config-create").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let before_rows = plc_connections_row_count(&app).await;
     let audit_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&app.pool)
@@ -2255,7 +2182,7 @@ async fn create_connection_with_admin_scope_while_stopped_creates_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_audit_actor_distinguishes_a_reissued_key_with_the_same_name() {
     let app = test_app("audit-actor-reissue").await;
-    let old_key = issue_key(&app.router, &app.admin_token, "dup", &["admin"]).await;
+    let old_key = common::published_key(&app.pool, "dup", &["admin"]).await.0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&old_key),
@@ -2302,7 +2229,7 @@ async fn mcp_audit_actor_distinguishes_a_reissued_key_with_the_same_name() {
         );
     }
 
-    let new_key = issue_key(&app.router, &app.admin_token, "dup", &["admin"]).await;
+    let new_key = common::published_key(&app.pool, "dup", &["admin"]).await.0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&new_key),
@@ -2331,7 +2258,9 @@ async fn mcp_audit_actor_distinguishes_a_reissued_key_with_the_same_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_connection_validation_error_includes_field_detail() {
     let app = test_app("config-create-validation").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let before_rows = plc_connections_row_count(&app).await;
 
     let (status, body) = mcp_post(
@@ -2360,7 +2289,9 @@ async fn create_connection_validation_error_includes_field_detail() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_connection_without_confirm_is_rejected_and_connection_remains() {
     let app = test_app("config-delete-no-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn = PlcConnectionService::new(app.pool.clone())
         .create(slmp_conn_input("line1", 15022))
         .await
@@ -2387,7 +2318,9 @@ async fn delete_connection_without_confirm_is_rejected_and_connection_remains() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_connection_with_confirm_deletes_and_audits() {
     let app = test_app("config-delete-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn = PlcConnectionService::new(app.pool.clone())
         .create(slmp_conn_input("line1", 15022))
         .await
@@ -2453,7 +2386,9 @@ async fn delete_connection_with_confirm_deletes_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_connection_while_collection_running_is_queued_not_applied() {
     let app = test_app("config-create-running").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = plc_connections_row_count(&app).await;
@@ -2538,13 +2473,9 @@ async fn create_test_connection(app: &TestApp, name: &str, port: u16) -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_and_update_connection_tools_without_admin_scope_are_rejected_and_change_nothing() {
     let app = test_app("s1c-no-admin").await;
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -2599,7 +2530,9 @@ async fn group_and_update_connection_tools_without_admin_scope_are_rejected_and_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_groups_returns_created_groups() {
     let app = test_app("s1c-list-groups").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -2624,7 +2557,9 @@ async fn list_groups_returns_created_groups() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_with_admin_scope_while_stopped_creates_and_audits() {
     let app = test_app("s1c-create-group").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let before_rows = collection_groups_row_count(&app).await;
     let audit_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
@@ -2679,7 +2614,9 @@ async fn create_group_with_admin_scope_while_stopped_creates_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_group_with_admin_scope_updates_and_audits() {
     let app = test_app("s1c-update-group").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -2745,7 +2682,9 @@ async fn update_group_with_admin_scope_updates_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_connection_with_admin_scope_updates_and_audits() {
     let app = test_app("s1c-update-conn").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let audit_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&app.pool)
@@ -2816,7 +2755,9 @@ async fn update_connection_with_admin_scope_updates_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_connection_missing_field_is_rejected_and_row_unchanged() {
     let app = test_app("s1c-update-conn-missing-field").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let before = PlcConnectionService::new(app.pool.clone())
         .get(conn_id)
@@ -2880,7 +2821,9 @@ async fn update_connection_missing_field_is_rejected_and_row_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_connection_postgres_returns_password_set_without_password_field() {
     let app = test_app("s1-mcp-create-pg").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -2928,7 +2871,9 @@ async fn create_connection_postgres_returns_password_set_without_password_field(
 async fn create_connection_postgres_audit_log_never_stores_the_password() {
     const SECRET: &str = "audit-must-not-see-me";
     let app = test_app("s1-mcp-create-pg-audit").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -2978,7 +2923,9 @@ async fn create_connection_postgres_audit_log_never_stores_the_password() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_connection_password_tri_state_semantics() {
     let app = test_app("s1-mcp-update-pg-password").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let created = PlcConnectionService::new(app.pool.clone())
         .create(banto_tags::PlcConnectionInput {
             name: "erp-db".to_string(),
@@ -3075,7 +3022,9 @@ async fn update_connection_password_tri_state_semantics() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_saved_connection_rejects_non_postgres() {
     let app = test_app("s1-mcp-test-non-pg").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
 
     let (status, body) = mcp_post(
@@ -3108,7 +3057,9 @@ async fn test_saved_connection_against_a_real_postgresql_returns_the_server_vers
         .map(|(_, password)| password.to_string());
 
     let app = test_app("s1-mcp-test-real-pg").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let created = PlcConnectionService::new(app.pool.clone())
         .create(banto_tags::PlcConnectionInput {
             name: "real-pg".to_string(),
@@ -3155,7 +3106,9 @@ async fn test_saved_connection_against_a_real_postgresql_returns_the_server_vers
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_group_without_query_sql_is_rejected_as_a_missing_field() {
     let app = test_app("s2-update-group-missing-query-sql").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -3192,7 +3145,9 @@ async fn update_group_without_query_sql_is_rejected_as_a_missing_field() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_under_a_postgres_connection_requires_query_sql() {
     let app = test_app("s2-create-group-query-sql").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let pg_conn = PlcConnectionService::new(app.pool.clone())
         .create(banto_tags::PlcConnectionInput {
             name: "erp".to_string(),
@@ -3255,7 +3210,9 @@ async fn create_group_under_a_postgres_connection_requires_query_sql() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_name_is_unique_per_connection() {
     let app = test_app("group-name-per-connection").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_a = create_test_connection(&app, "line-a", 15111).await;
     let conn_b = create_test_connection(&app, "line-b", 15112).await;
 
@@ -3298,7 +3255,9 @@ async fn create_group_name_is_unique_per_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_group_missing_field_is_rejected_and_row_unchanged() {
     let app = test_app("s1c-update-group-missing-field").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -3352,7 +3311,9 @@ async fn update_group_missing_field_is_rejected_and_row_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_group_without_confirm_is_rejected_and_group_remains() {
     let app = test_app("s1c-delete-group-no-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -3380,7 +3341,9 @@ async fn delete_group_without_confirm_is_rejected_and_group_remains() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_group_with_confirm_cascades_and_audits() {
     let app = test_app("s1c-delete-group-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -3449,7 +3412,9 @@ async fn delete_group_with_confirm_cascades_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_while_collection_running_is_queued_not_applied() {
     let app = test_app("s1c-create-group-running").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     app.local_admin.lock_down().await.expect("lock_down");
     start_collection(&app.router, &app.admin_token).await;
@@ -3515,7 +3480,9 @@ async fn create_group_while_collection_running_is_queued_not_applied() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_connection_reports_ok_for_a_reachable_modbus_simulator() {
     let app = test_app("s1c-test-conn-ok").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let sim = ModbusSimulator::start().await;
 
     let (status, body) = mcp_post(
@@ -3544,7 +3511,9 @@ async fn test_connection_reports_ok_for_a_reachable_modbus_simulator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_connection_takes_the_settings_shape_and_refuses_simulation_without_dialing() {
     let app = test_app("r2b6b-mcp-test-sim").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let sim = ModbusSimulator::start().await;
     let (status, body) = mcp_post(
         &app.router,
@@ -3586,7 +3555,9 @@ async fn test_connection_takes_the_settings_shape_and_refuses_simulation_without
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_connection_replaces_settings_wholesale_and_refuses_the_flat_keys() {
     let app = test_app("r2b7a-mcp-replace").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
@@ -3669,7 +3640,9 @@ async fn update_connection_replaces_settings_wholesale_and_refuses_the_flat_keys
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_tools_report_only_settings_field_paths() {
     let app = test_app("r2b7b-mcp-fields").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
@@ -3732,7 +3705,9 @@ async fn connection_tools_report_only_settings_field_paths() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_drivers_matches_the_rest_drivers_endpoint() {
     let app = test_app("r2b7a-mcp-list-drivers").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
@@ -3764,7 +3739,7 @@ async fn list_drivers_matches_the_rest_drivers_endpoint() {
     assert_eq!(mcp["drivers"], rest, "{mcp:?}");
     assert_eq!(rest[0]["id"], "slmp", "{rest:?}");
 
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
     let (_, body) = mcp_post(
         &app.router,
         Some(&key),
@@ -3785,7 +3760,9 @@ async fn get_clock_sync_returns_the_settings_and_the_last_result() {
         .create(slmp_conn_input("clock-line", 15401))
         .await
         .unwrap();
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let call = |id: i64| tools_call("get_clock_sync", json!({ "id": id }));
     let (status, body) = mcp_post(&app.router, Some(&admin_key), call(conn.id)).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -3818,7 +3795,7 @@ async fn get_clock_sync_returns_the_settings_and_the_last_result() {
 
     let (_, body) = mcp_post(&app.router, Some(&admin_key), call(9999)).await;
     assert_eq!(body["result"]["isError"], true, "{body:?}");
-    let reader = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let reader = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
     let (_, body) = mcp_post(&app.router, Some(&reader), call(conn.id)).await;
     assert_eq!(body["result"]["isError"], true, "{body:?}");
 }
@@ -3834,7 +3811,9 @@ async fn read_plc_clock_returns_the_rest_shape() {
         .create(slmp_conn_input("clock-read-line", 15402))
         .await
         .unwrap();
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let call = |id: i64| tools_call("read_plc_clock", json!({ "id": id }));
     for _ in 0..2 {
         let (status, body) = mcp_post(&app.router, Some(&admin_key), call(conn.id)).await;
@@ -3852,7 +3831,7 @@ async fn read_plc_clock_returns_the_rest_shape() {
 
     let (_, body) = mcp_post(&app.router, Some(&admin_key), call(9999)).await;
     assert_eq!(body["result"]["isError"], true, "{body:?}");
-    let reader = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let reader = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
     let (_, body) = mcp_post(&app.router, Some(&reader), call(conn.id)).await;
     assert_eq!(body["result"]["isError"], true, "{body:?}");
 }
@@ -3867,7 +3846,9 @@ async fn read_plc_clock_returns_the_rest_shape() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_change_holds_the_clock_sync_until_its_settings_are_saved() {
     let app = test_app("1507-clock-hold").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn = PlcConnectionService::new(app.pool.clone())
         .create(slmp_conn_input("clock-line", 15411))
         .await
@@ -4026,7 +4007,9 @@ async fn admin_post_empty(router: &Router, admin_token: &str, path: &str) -> Sta
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_update_connection_carries_the_settings_and_replaces_on_apply() {
     let app = test_app("r2b7a-mcp-queued-update").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
@@ -4109,7 +4092,9 @@ async fn a_queued_update_connection_carries_the_settings_and_replaces_on_apply()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_connection_tools_reject_bad_protocol_and_stray_secrets_without_queueing() {
     let app = test_app("r2b7a-mcp-queue-precheck").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
@@ -4169,7 +4154,9 @@ async fn queued_connection_tools_reject_bad_protocol_and_stray_secrets_without_q
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_connection_reports_failure_for_an_unreachable_port() {
     let app = test_app("s1c-test-conn-fail").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let closed_port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.local_addr().expect("local_addr").port()
@@ -4202,13 +4189,9 @@ async fn test_connection_reports_failure_for_an_unreachable_port() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_connection_without_admin_scope_is_rejected() {
     let app = test_app("s1c-test-conn-no-admin").await;
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -4279,13 +4262,9 @@ fn full_tag_update_args(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tag_tools_without_admin_scope_are_rejected_and_change_nothing() {
     let app = test_app("s1d-no-admin").await;
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4331,7 +4310,9 @@ async fn tag_tools_without_admin_scope_are_rejected_and_change_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_tag_returns_all_fields_including_revision() {
     let app = test_app("s1d-get-tag").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4364,7 +4345,9 @@ async fn get_tag_returns_all_fields_including_revision() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_and_update_tag_save_the_canonical_address_and_refuse_a_bad_one() {
     let app = test_app("r2b2b-canonical").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4433,7 +4416,9 @@ async fn create_and_update_tag_save_the_canonical_address_and_refuse_a_bad_one()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_tag_with_admin_scope_while_stopped_creates_and_audits() {
     let app = test_app("s1d-create-tag").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4508,7 +4493,9 @@ async fn create_tag_with_admin_scope_while_stopped_creates_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_tag_validation_error_includes_field_detail() {
     let app = test_app("s1d-create-tag-validation").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4547,7 +4534,9 @@ async fn create_tag_validation_error_includes_field_detail() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_tag_with_admin_scope_updates_and_audits() {
     let app = test_app("s1d-update-tag").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4611,7 +4600,9 @@ async fn update_tag_with_admin_scope_updates_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_tag_missing_field_is_rejected_and_row_unchanged() {
     let app = test_app("s1d-update-tag-missing-field").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4666,7 +4657,9 @@ async fn update_tag_missing_field_is_rejected_and_row_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_tag_optimistic_lock_matching_revision_succeeds_then_stale_revision_conflicts() {
     let app = test_app("s1d-update-tag-revision").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4721,7 +4714,9 @@ async fn update_tag_optimistic_lock_matching_revision_succeeds_then_stale_revisi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_tag_without_confirm_is_rejected_and_tag_remains() {
     let app = test_app("s1d-delete-tag-no-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4753,7 +4748,9 @@ async fn delete_tag_without_confirm_is_rejected_and_tag_remains() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_tag_with_confirm_deletes_and_audits() {
     let app = test_app("s1d-delete-tag-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4821,7 +4818,9 @@ async fn delete_tag_with_confirm_deletes_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_tag_while_collection_running_is_queued_not_applied() {
     let app = test_app("s1d-create-tag-running").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -4892,7 +4891,9 @@ async fn create_tag_while_collection_running_is_queued_not_applied() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_connection_while_running_and_local_admin_is_applied_immediately() {
     let app = test_app("config-create-running-local-admin").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = plc_connections_row_count(&app).await;
 
@@ -4932,7 +4933,9 @@ async fn create_connection_while_running_and_local_admin_is_applied_immediately(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_while_running_and_local_admin_is_applied_immediately() {
     let app = test_app("s1c-create-group-running-local-admin").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     start_collection(&app.router, &app.admin_token).await;
     let before_rows = collection_groups_row_count(&app).await;
@@ -4964,7 +4967,9 @@ async fn create_group_while_running_and_local_admin_is_applied_immediately() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_tag_while_running_and_local_admin_is_applied_immediately() {
     let app = test_app("s1d-create-tag-running-local-admin").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let conn_id = create_test_connection(&app, "line1", 15022).await;
     let group = CollectionGroupService::new(app.pool.clone())
         .create(group_input("fast", conn_id, 100))
@@ -5013,13 +5018,9 @@ async fn create_tag_while_running_and_local_admin_is_applied_immediately() {
 async fn runtime_control_tools_without_admin_scope_are_rejected_and_change_nothing() {
     let app = test_app("runtime-no-admin").await;
     // read/write は持つが admin は持たないキー。
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5048,13 +5049,9 @@ async fn runtime_control_tools_without_admin_scope_are_rejected_and_change_nothi
     );
 
     // 収集状態も変化していないことを`get_server_status`(admin+read)で確認する。
-    let admin_read_key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "admin-reader",
-        &["admin", "read"],
-    )
-    .await;
+    let admin_read_key = common::legacy_key(&app.pool, "admin-reader", &["admin", "read"])
+        .await
+        .0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_read_key),
@@ -5073,7 +5070,9 @@ async fn runtime_control_tools_without_admin_scope_are_rejected_and_change_nothi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_collection_start_and_stop_transition_state_and_audit() {
     let app = test_app("runtime-collection-start-stop").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5134,7 +5133,9 @@ async fn set_collection_start_and_stop_transition_state_and_audit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_collection_rejects_an_invalid_action() {
     let app = test_app("runtime-collection-invalid-action").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5152,7 +5153,9 @@ async fn set_collection_rejects_an_invalid_action() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_write_control_enable_and_disable_persist_and_audit() {
     let app = test_app("runtime-write-control").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5219,7 +5222,9 @@ async fn set_write_control_enable_and_disable_persist_and_audit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_write_control_stop_is_audited_once_even_if_the_client_disconnects() {
     let app = test_app("runtime-write-control-disconnect").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
@@ -5308,7 +5313,9 @@ async fn set_write_control_stop_is_audited_once_even_if_the_client_disconnects()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_write_control_enable_returns_tool_error_and_stays_disabled_when_persistence_fails() {
     let app = test_app("write-control-persist-fail-enable").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     assert!(!app.write_control.is_enabled());
 
     sqlx::query("DROP TABLE write_control_state")
@@ -5338,7 +5345,9 @@ async fn set_write_control_enable_returns_tool_error_and_stays_disabled_when_per
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_write_control_disable_returns_tool_error_but_stays_disabled_when_persistence_fails() {
     let app = test_app("write-control-persist-fail-disable").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     app.write_control.enable();
     assert!(app.write_control.is_enabled());
 
@@ -5369,7 +5378,9 @@ async fn set_write_control_disable_returns_tool_error_but_stays_disabled_when_pe
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starting_collection_does_not_change_write_enabled() {
     let app = test_app("runtime-start-does-not-reset-write-control").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5432,13 +5443,9 @@ async fn starting_collection_does_not_change_write_enabled() {
 async fn settings_tools_without_admin_scope_are_rejected_and_change_nothing() {
     let app = test_app("settings-no-admin").await;
     // read/write は持つが admin は持たないキー。
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
 
     let settings = SettingsService::new(Db::Sqlite(app.pool.clone()));
     let grpc_before = settings.grpc_config().await.unwrap();
@@ -5482,7 +5489,9 @@ async fn settings_tools_without_admin_scope_are_rejected_and_change_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_grpc_settings_returns_current_settings() {
     let app = test_app("settings-get-grpc").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5502,7 +5511,9 @@ async fn get_grpc_settings_returns_current_settings() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_mqtt_settings_returns_current_settings_without_password() {
     let app = test_app("settings-get-mqtt").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5527,7 +5538,9 @@ async fn get_mqtt_settings_returns_current_settings_without_password() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_retention_returns_current_settings() {
     let app = test_app("settings-get-retention").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5545,7 +5558,9 @@ async fn get_retention_returns_current_settings() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_retention_persists_and_audits_then_round_trips_through_get() {
     let app = test_app("settings-set-retention").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5600,7 +5615,9 @@ async fn set_retention_persists_and_audits_then_round_trips_through_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_retention_out_of_range_is_rejected_and_unchanged() {
     let app = test_app("settings-retention-range").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let settings = SettingsService::new(Db::Sqlite(app.pool.clone()));
     let before = settings.store_config().await.unwrap();
 
@@ -5622,7 +5639,9 @@ async fn set_retention_out_of_range_is_rejected_and_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_mqtt_settings_persists_and_audits_then_round_trips_through_get() {
     let app = test_app("settings-set-mqtt").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5702,7 +5721,9 @@ async fn set_mqtt_settings_persists_and_audits_then_round_trips_through_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_mqtt_settings_rejects_invalid_qos_and_leaves_settings_unchanged() {
     let app = test_app("settings-mqtt-invalid").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let settings = SettingsService::new(Db::Sqlite(app.pool.clone()));
     let before = settings.mqtt_config().await.unwrap();
 
@@ -5733,7 +5754,9 @@ async fn set_mqtt_settings_rejects_invalid_qos_and_leaves_settings_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_grpc_settings_persists_and_audits_then_round_trips_through_get() {
     let app = test_app("settings-set-grpc").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5794,7 +5817,9 @@ async fn set_grpc_settings_persists_and_audits_then_round_trips_through_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_grpc_settings_rejects_invalid_bind_and_leaves_settings_unchanged() {
     let app = test_app("settings-grpc-invalid").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let settings = SettingsService::new(Db::Sqlite(app.pool.clone()));
     let before = settings.grpc_config().await.unwrap();
 
@@ -5833,13 +5858,9 @@ async fn api_keys_row_count(app: &TestApp) -> i64 {
 async fn api_key_and_lockdown_tools_without_admin_scope_are_rejected_and_change_nothing() {
     let app = test_app("keys-lockdown-no-admin").await;
     // read/write は持つが admin は持たないキー。
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
     let before_rows = api_keys_row_count(&app).await;
 
     let (status, body) = mcp_post(
@@ -5847,7 +5868,7 @@ async fn api_key_and_lockdown_tools_without_admin_scope_are_rejected_and_change_
         Some(&key),
         tools_call(
             "create_api_key",
-            json!({ "name": "should-not-exist", "scopes": ["read"] }),
+            json!({ "name": "should-not-exist", "scopes": [] }),
         ),
     )
     .await;
@@ -5902,14 +5923,16 @@ async fn api_key_and_lockdown_tools_without_admin_scope_are_rejected_and_change_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_api_key_issues_a_usable_key_and_audits() {
     let app = test_app("keys-create").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
         tools_call(
             "create_api_key",
-            json!({ "name": "line1-writer", "scopes": ["read", "write:line1.fast.temp01"] }),
+            json!({ "name": "line1-writer", "scopes": [] }),
         ),
     )
     .await;
@@ -5918,10 +5941,7 @@ async fn create_api_key_issues_a_usable_key_and_audits() {
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
     let payload: Value = serde_json::from_str(text).unwrap();
     assert_eq!(payload["name"], "line1-writer");
-    assert_eq!(
-        payload["scopes"],
-        json!(["read", "write:line1.fast.temp01"])
-    );
+    assert_eq!(payload["scopes"], json!([]));
     let plaintext_key = payload["key"]
         .as_str()
         .expect("plaintext key must be in the create_api_key response")
@@ -5963,7 +5983,9 @@ async fn create_api_key_issues_a_usable_key_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_api_key_allows_issuing_an_admin_scoped_key_without_limit() {
     let app = test_app("keys-create-admin-scope").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -5998,7 +6020,9 @@ async fn create_api_key_allows_issuing_an_admin_scoped_key_without_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_api_key_rejects_an_invalid_scope_and_creates_nothing() {
     let app = test_app("keys-create-invalid-scope").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let before = api_keys_row_count(&app).await;
 
     let (status, body) = mcp_post(
@@ -6023,14 +6047,16 @@ async fn create_api_key_rejects_an_invalid_scope_and_creates_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_api_keys_returns_issued_keys_without_plaintext_or_hash() {
     let app = test_app("keys-list").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
         tools_call(
             "create_api_key",
-            json!({ "name": "line1-writer", "scopes": ["read"] }),
+            json!({ "name": "line1-writer", "scopes": [] }),
         ),
     )
     .await;
@@ -6074,7 +6100,9 @@ async fn list_api_keys_returns_issued_keys_without_plaintext_or_hash() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingest_keys_are_issued_and_listed_with_the_current_connection_name() {
     let app = test_app("keys-ingest").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let connections = PlcConnectionService::new(app.pool.clone());
     let push_input = |name: &str| -> PlcConnectionInput {
@@ -6163,7 +6191,26 @@ async fn ingest_keys_are_issued_and_listed_with_the_current_connection_name() {
         .expect("admin row");
     assert_eq!(admin_row["ingestTargets"], json!([]));
 
-    // 直交性: ingest だけのキーは読めず、構成も触れない。
+    // 新規発行の取り込みキーは公開タグを読める。管理権限は引き続き独立。
+    for tool in [
+        "list_tags",
+        "get_server_status",
+        "list_connections",
+        "list_api_keys",
+    ] {
+        let (status, body) =
+            mcp_post(&app.router, Some(&ingest_key), tools_call(tool, json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["result"]["isError"],
+            matches!(tool, "list_connections" | "list_api_keys"),
+            "{tool}: {body}"
+        );
+    }
+    // 既存キーでは読み書き・構成とも従来の制限を保つ。
+    let ingest_key = common::legacy_key(&app.pool, "old-bridge", &[&scopes[0]])
+        .await
+        .0;
     for (tool, arguments, code) in [
         (
             "list_tags",
@@ -6195,14 +6242,16 @@ async fn ingest_keys_are_issued_and_listed_with_the_current_connection_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_api_key_without_confirm_is_rejected_and_key_remains_valid() {
     let app = test_app("keys-revoke-no-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
         tools_call(
             "create_api_key",
-            json!({ "name": "line1-writer", "scopes": ["read"] }),
+            json!({ "name": "line1-writer", "scopes": [] }),
         ),
     )
     .await;
@@ -6240,14 +6289,16 @@ async fn revoke_api_key_without_confirm_is_rejected_and_key_remains_valid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_api_key_with_confirm_revokes_the_key_and_audits() {
     let app = test_app("keys-revoke-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
         Some(&admin_key),
         tools_call(
             "create_api_key",
-            json!({ "name": "line1-writer", "scopes": ["read"] }),
+            json!({ "name": "line1-writer", "scopes": [] }),
         ),
     )
     .await;
@@ -6302,7 +6353,9 @@ async fn revoke_api_key_with_confirm_revokes_the_key_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_down_without_confirm_is_rejected_and_stays_in_local_admin_mode() {
     let app = test_app("lockdown-no-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -6320,7 +6373,9 @@ async fn lock_down_without_confirm_is_rejected_and_stays_in_local_admin_mode() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_down_with_confirm_locks_the_server_down_and_audits() {
     let app = test_app("lockdown-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -6353,13 +6408,9 @@ async fn lock_down_with_confirm_locks_the_server_down_and_audits() {
     // 別に`admin`+`read`のキーを使う
     // （`runtime_control_tools_without_admin_scope_are_rejected_and_change_nothing`
     // と同じやり方）。
-    let admin_read_key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "admin-reader",
-        &["admin", "read"],
-    )
-    .await;
+    let admin_read_key = common::legacy_key(&app.pool, "admin-reader", &["admin", "read"])
+        .await
+        .0;
     let (_status, body) = mcp_post(
         &app.router,
         Some(&admin_read_key),
@@ -6374,7 +6425,9 @@ async fn lock_down_with_confirm_locks_the_server_down_and_audits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_lock_down_config_tools_still_work_but_writes_become_advisory() {
     let app = test_app("lockdown-config-vs-write").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let sim = Simulator::start().await;
     let (_tag_id, external_name) = make_tag(
         &app,
@@ -6388,13 +6441,9 @@ async fn after_lock_down_config_tools_still_work_but_writes_become_advisory() {
     )
     .await;
     app.write_control.enable();
-    let writer_key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let writer_key = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -6522,13 +6571,9 @@ async fn sink_group_tools_without_admin_scope_are_rejected_and_change_nothing() 
         .create(postgres_conn_input("erp-db"))
         .await
         .unwrap();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader-writer",
-        &["read", "write:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::published_key(&app.pool, "reader-writer", &[])
+        .await
+        .0;
     let before = sink_groups_row_count(&app).await;
 
     let (status, body) = mcp_post(
@@ -6558,7 +6603,9 @@ async fn sink_group_tools_without_admin_scope_are_rejected_and_change_nothing() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sink_group_tools_crud_round_trip_and_are_audited_without_a_password() {
     let app = test_app("sink-crud").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (tag_id, external_name) =
         make_tag(&app, "line1", 15302, "temp01", "D100", "u16", true, true).await;
     let conn = PlcConnectionService::new(app.pool.clone())
@@ -6651,7 +6698,9 @@ async fn sink_group_tools_crud_round_trip_and_are_audited_without_a_password() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_sink_group_requires_every_field() {
     let app = test_app("sink-update-partial").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (tag_id, _) = make_tag(&app, "line1", 15303, "temp01", "D100", "u16", true, true).await;
     let conn = PlcConnectionService::new(app.pool.clone())
         .create(postgres_conn_input("erp-db"))
@@ -6688,7 +6737,9 @@ async fn update_sink_group_requires_every_field() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_sink_group_requires_confirm() {
     let app = test_app("sink-delete-confirm").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let (tag_id, _) = make_tag(&app, "line1", 15304, "temp01", "D100", "u16", true, true).await;
     let conn = PlcConnectionService::new(app.pool.clone())
         .create(postgres_conn_input("erp-db"))
@@ -6726,7 +6777,9 @@ async fn delete_sink_group_requires_confirm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_and_update_connection_reject_the_removed_hub_protocol_before_queueing() {
     let app = test_app("config-hub-protocol").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let existing = PlcConnectionService::new(app.pool.clone())
         .create(slmp_conn_input("line1", 15023))
         .await
@@ -6805,7 +6858,9 @@ async fn create_and_update_connection_reject_the_removed_hub_protocol_before_que
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_tag_rejects_a_dotted_external_name_collision() {
     let app = test_app("635-mcp-collision").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     // 新しい名前の「.」は断られる。旧版の DB に残る名前として SQL で入れる。
     let ab = create_test_connection(&app, "ab", 15091).await;
     sqlx::query("UPDATE plc_connections SET name = 'a.b' WHERE id = ?")
@@ -6944,7 +6999,9 @@ async fn listed_settings(app: &TestApp, key: &str, id: i64) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_connection_push_with_settings_round_trips_through_list() {
     let app = test_app("mcp-push-create").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let db_id = create_bridge_source_postgres(&app, "erp-db").await;
     let settings = push_bridge_settings(db_id, 30_000);
 
@@ -6979,7 +7036,9 @@ async fn create_connection_push_with_settings_round_trips_through_list() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_connection_push_settings_omitted_null_object_and_empty() {
     let app = test_app("mcp-push-update").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let db_id = create_bridge_source_postgres(&app, "erp-db").await;
     let original = push_bridge_settings(db_id, 30_000);
     let created = PlcConnectionService::new(app.pool.clone())
@@ -7073,7 +7132,9 @@ async fn update_connection_push_settings_omitted_null_object_and_empty() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_connection_invalid_settings_are_rejected_and_registry_unchanged() {
     let app = test_app("mcp-push-invalid").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let pg_id = create_bridge_source_postgres(&app, "erp-db").await;
     let slmp_id = create_test_connection(&app, "plc1", 15093).await;
     let missing_id = 99_999;
@@ -7213,7 +7274,7 @@ async fn push_connection_invalid_settings_are_rejected_and_registry_unchanged() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_tool_schemas_advertise_the_settings_shape() {
     let app = test_app("tools-list-push-settings").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(&app.router, Some(&key), rpc("tools/list", json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -7278,7 +7339,9 @@ const MCP_P_QUEUED_UPDATE: &str = "TOPSECRET-mcp-qupdate-73cc";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_connection_passwords_leave_no_plaintext_after_the_upkeep() {
     let app = test_app("r2b1e-mcp-secrets").await;
-    let admin_key = issue_key(&app.router, &app.admin_token, "admin-key", &["admin"]).await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
     let pg_args = |name: &str, password: &str| {
         json!({
             "name": name, "protocol": "postgres",
@@ -7417,7 +7480,7 @@ async fn write_tag_value_missing_scope_rejection_carries_the_correlation_id() {
     )
     .await;
     app.write_control.enable();
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
     let (status, body) = mcp_post(
         &app.router,

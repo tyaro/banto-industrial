@@ -345,6 +345,19 @@ async fn admin_post(router: &Router, path: &str, token: &str, body: Value) -> (S
     (status, json)
 }
 
+async fn published_key(router: &Router, token: &str, name: &str) -> String {
+    let (status, body) = admin_post(
+        router,
+        "/api/api-keys",
+        token,
+        serde_json::json!({"name":name,"scopes":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(body["mode"], "published");
+    body["key"].as_str().unwrap().to_owned()
+}
+
 /// `/api/v1/*` 用（CSRF ヘッダ不要 - 設計 §5.1/§5.6）。
 async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (StatusCode, Value) {
     let response = router
@@ -364,19 +377,6 @@ async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (Sta
         .unwrap();
     let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
-}
-
-/// `POST /api/api-keys` 経由でキーを発行し、平文キー全体(`bh_...`)を返す。
-async fn issue_key(router: &Router, admin_token: &str, name: &str, scopes: &[&str]) -> String {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    body["key"].as_str().unwrap().to_string()
 }
 
 /// タグ・グループ・接続を1本作って catalog の commit と反映まで済ませ、`(connection_id,
@@ -439,13 +439,7 @@ async fn write_after_session_stop_and_join_fails_closed_without_spawning_a_new_s
         "the broker session should reach Connected before we race it"
     );
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let key = published_key(&app.router, &app.admin_token, "writer").await;
 
     // このテストの核心: controller には触れず(Running のまま)、broker
     // セッションだけを直接落とす。
@@ -502,13 +496,7 @@ async fn write_succeeds_via_peek_while_the_session_is_alive() {
         "the broker session should reach Connected"
     );
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let key = published_key(&app.router, &app.admin_token, "writer").await;
 
     let (status, body) = v1_post(
         &app.router,

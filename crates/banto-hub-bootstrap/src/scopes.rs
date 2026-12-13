@@ -15,27 +15,13 @@ use crate::error::{Error, ErrorKind, Result};
 
 /// The only scopes this crate will ever ask banto-hub to issue.
 ///
-/// v1 is exactly `read` (whole-catalog read). Narrowing to
-/// `read:{connection}.{group}.*` later means adding those forms here
-/// deliberately; `admin` and any `write:` form must never be added.
-pub const ISSUABLE_SCOPES: &[&str] = &["read"];
+/// Published Hub keys carry no value scopes. They can write published writable tags.
+/// Administrative and ingest permissions are never requested by this client.
+pub const ISSUABLE_SCOPES: &[&str] = &[];
+pub const DEFAULT_SCOPES: &[&str] = &[];
 
-/// The scopes [`Bootstrapper::connect`](crate::Bootstrapper::connect) asks
-/// for.
-pub const DEFAULT_SCOPES: &[&str] = &["read"];
-
-/// Reject any scope outside [`ISSUABLE_SCOPES`] before a key is issued.
-///
-/// An empty request is refused too: banto-hub would mint a key that
-/// `GET /api/v1/tags` then answers `403` for, which is a confusing state to
-/// create on purpose.
+/// Reject extra permissions and obsolete read/write scopes before any network call.
 pub fn validate_issue_scopes(scopes: &[&str]) -> Result<()> {
-    if scopes.is_empty() {
-        return Err(Error::with_detail(
-            ErrorKind::ForbiddenScope,
-            "スコープが空です",
-        ));
-    }
     for scope in scopes {
         if !ISSUABLE_SCOPES.contains(scope) {
             // The scope string is caller-supplied configuration, never a
@@ -83,20 +69,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_whitelisted_read_scope_passes() {
-        validate_issue_scopes(DEFAULT_SCOPES).unwrap();
-        validate_issue_scopes(&["read"]).unwrap();
-        // Narrower read forms are valid banto-hub scopes but are not on the
-        // whitelist yet - fail closed rather than guess.
-        assert_eq!(
-            validate_issue_scopes(&["read:line1.fast.*"])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::ForbiddenScope
-        );
-        assert_eq!(
-            validate_issue_scopes(&[]).unwrap_err().kind(),
-            ErrorKind::ForbiddenScope
-        );
+    fn only_empty_scopes_pass() {
+        validate_issue_scopes(&[]).unwrap();
+        for scope in ["read", "read:a.b.*", "ingest:#1"] {
+            assert_eq!(
+                validate_issue_scopes(&[scope]).unwrap_err().kind(),
+                ErrorKind::ForbiddenScope
+            );
+        }
     }
 }

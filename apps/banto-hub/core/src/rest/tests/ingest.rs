@@ -112,7 +112,14 @@ async fn bare_push_connection(env: &TestEnv, name: &str) -> i64 {
 }
 
 async fn key_with(env: &TestEnv, name: &str, scopes: &[&str]) -> (i64, String) {
-    let (status, issued) = issue_api_key(&env.router, &env.admin_token, name, scopes).await;
+    let (status, issued) = if scopes
+        .iter()
+        .any(|s| s.starts_with("write:") || *s == "read")
+    {
+        super::common::legacy_api_key(&env.pool, name, scopes).await
+    } else {
+        issue_api_key(&env.router, &env.admin_token, name, scopes).await
+    };
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     (
         issued["id"].as_i64().unwrap(),

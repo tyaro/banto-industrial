@@ -1780,10 +1780,7 @@ mod tests {
     async fn name_and_prefix_stay_readable_after_the_key_is_deleted() {
         let pool = migrate_memory().await.expect("migrate_memory");
         let keys = crate::api_keys::ApiKeysService::new(pool.clone());
-        let issued = keys
-            .issue("gone-soon", vec!["write:c.g.t".into()], None)
-            .await
-            .unwrap();
+        let issued = keys.issue("gone-soon", vec![], None).await.unwrap();
         let svc = WriteAuditService::new(pool);
 
         keys.revoke(issued.id).await.unwrap();

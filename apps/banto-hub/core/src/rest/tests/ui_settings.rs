@@ -84,7 +84,7 @@ async fn ui_settings_need_a_session() {
 #[tokio::test]
 async fn ui_settings_are_not_available_to_api_keys() {
     let env = test_env().await;
-    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "ui", &["read"]).await;
+    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "ui", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued}");
     let key = issued["key"].as_str().unwrap().to_string();
     let (status, _) = get_setting(&env.router, "theme", &key).await;

@@ -391,27 +391,6 @@ async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (Sta
     (status, json)
 }
 
-/// `POST /api/api-keys` 経由でキーを発行し、平文キー全体(`bh_...`)と id を返す。
-async fn issue_key(
-    router: &Router,
-    admin_token: &str,
-    name: &str,
-    scopes: &[&str],
-) -> (String, i64) {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    (
-        body["key"].as_str().unwrap().to_string(),
-        body["id"].as_i64().unwrap(),
-    )
-}
-
 /// SLMP 接続 + 収集グループを1本作り、`(connection_id, group_id)` を返す
 /// 共通フィクスチャ。`tests/write.rs::make_tag` と違い、1接続に複数タグを
 /// 積む必要があるシナリオ（同一ワードを指す複数タグ、など）向けにタグ作成を
@@ -554,13 +533,7 @@ async fn write_to_a_bit_in_word_tag_changes_only_that_bit_and_collection_reads_i
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.flag2"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.flag2"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -729,13 +702,7 @@ async fn a_confirmation_read_mismatch_is_502_and_recorded_in_write_audit() {
     )
     .await;
     app.write_control.enable();
-    let (key, key_id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.flag5"],
-    )
-    .await;
+    let (key, key_id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.flag5"]).await;
 
     let (status, body) = v1_post(
         &app.router,

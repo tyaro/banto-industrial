@@ -114,13 +114,7 @@ async fn rows(pool: &sqlx::SqlitePool) -> i64 {
 async fn api_keys_and_viewers_are_refused_on_both_routes() {
     let env = test_env().await;
     let (a, _) = seed(&env.pool, &env.manager).await;
-    let (status, issued) = issue_api_key(
-        &env.router,
-        &env.admin_token,
-        "writer",
-        &[&format!("write:{MEM_CONNECTION_NAME}.g.a")],
-    )
-    .await;
+    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "writer", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued}");
     let key = issued["key"].as_str().unwrap().to_string();
 
@@ -314,13 +308,7 @@ async fn the_rate_limit_is_shared_but_never_trips_an_api_key() {
     let env = test_env().await;
     let (a, _) = seed(&env.pool, &env.manager).await;
     enable_writes(&env.router, &env.admin_token).await;
-    let (_, issued) = issue_api_key(
-        &env.router,
-        &env.admin_token,
-        "writer",
-        &[&format!("write:{MEM_CONNECTION_NAME}.g.a")],
-    )
-    .await;
+    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "writer", &[]).await;
     let (_, view) = admin_get(
         &env.router,
         &format!("/api/tags/{a}/write-target"),

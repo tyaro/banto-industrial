@@ -1156,7 +1156,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "scopes": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "少なくとも1つ必須。例: [\"read\", \"write:line1.fast.temp01\", \"admin\"]。push 接続へ値を送る取り込みのキーは \"ingest:#{接続 id}\"(例 \"ingest:#12\"。id は list_connections の id、接続名では指定できない。read/write/admin とは直交で、admin も送れない)。",
+                            "description": "通常は空配列。全キーで公開タグを読み、書込可のタグに書けます。追加できるのは admin と ingest:#{接続 id}（例 ingest:#12）です。read・write の指定は拒否します。",
                         },
                         "expiresAt": {
                             "type": "integer",
@@ -3851,6 +3851,7 @@ async fn tool_create_api_key(
         Some(json!({
             "name": issued.name,
             "scopes": issued.scopes,
+                "mode":crate::api_keys::ApiKeyMode::Published,
             "expiresAt": body.expires_at,
         })),
     )

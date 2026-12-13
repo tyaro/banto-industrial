@@ -71,9 +71,8 @@ async fn heartbeats_list_is_all_for_admin_and_scope_filtered_for_api_keys() {
         assert!(row[field].is_null(), "{field}: {row}");
     }
 
-    let (status, scoped) = issue_api_key(
-        router,
-        token,
+    let (status, scoped) = super::common::legacy_api_key(
+        &env.pool,
         "scada",
         &["read", "write:hb-line.g.alive2", "write:hb-line.g.level"],
     )
@@ -89,11 +88,16 @@ async fn heartbeats_list_is_all_for_admin_and_scope_filtered_for_api_keys() {
         .collect();
     assert_eq!(names, vec!["hb-line.g.alive2"]);
 
-    let (status, reader) = issue_api_key(router, token, "reader", &["read"]).await;
+    let (status, reader) = super::common::legacy_api_key(&env.pool, "reader", &["read"]).await;
     assert_eq!(status, StatusCode::CREATED, "{reader:?}");
     let (status, none) = v1_get(router, reader["key"].as_str().unwrap(), "/api/heartbeats").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(none, json!([]));
+    let (status, fresh) = issue_api_key(router, token, "fresh", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, visible) = v1_get(router, fresh["key"].as_str().unwrap(), "/api/heartbeats").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(visible, all);
 
     let (status, _) = admin_get(router, "/api/heartbeats", &env.viewer_token).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

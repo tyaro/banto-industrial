@@ -508,14 +508,14 @@ async fn editor_is_forbidden_by_admin_only_role_guard_and_admin_is_allowed() {
     // ルートへ到達して認可を通過したことを示す 2xx(具体的なステータスまで)
     // を確認する - `apps/banto-hub/core/tests/{write,grpc,mqtt}.rs`の
     // 同エンドポイント向けテストで実際に 2xx が返ることを確認済みの
-    // payload をそのまま借用している(`scopes: ["read"]`は
+    // payload をそのまま借用している(`scopes: []`は
     // `src/api_keys.rs::validate_scope`が唯一トークン無しで許可する
     // スコープ)。
     let cases: Vec<(&str, &str, Value, StatusCode)> = vec![
         (
             "POST",
             "/api/api-keys",
-            json!({ "name": "rbac-admin-key", "scopes": ["read"] }),
+            json!({ "name": "rbac-admin-key", "scopes": [] }),
             StatusCode::CREATED,
         ),
         ("POST", "/api/collection/start", json!({}), StatusCode::OK),

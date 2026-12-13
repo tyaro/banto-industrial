@@ -136,10 +136,7 @@ async fn run() {
         .unwrap();
 
     let keys = ApiKeysService::new(pool.clone());
-    let issued = keys
-        .issue("writer", vec![format!("write:{tag}")], None)
-        .await
-        .unwrap();
+    let issued = keys.issue("writer", vec![], None).await.unwrap();
     let ctx = ApiKeyContext {
         id: issued.id,
         name: "writer".into(),

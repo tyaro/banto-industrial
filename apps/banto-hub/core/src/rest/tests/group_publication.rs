@@ -409,7 +409,7 @@ async fn concurrent_publication_updates_preserve_commit_order_and_delete_leaves_
 async fn rest_publication_hides_names_values_and_events_but_not_from_sessions() {
     let env = test_env().await;
     let path = fixture(&env).await;
-    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "read", &["read"]).await;
+    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "read", &[]).await;
     let key = issued["key"].as_str().unwrap();
     let catalog = env.manager.tag_map();
     let hidden = catalog.get("line1.fast.temp01").unwrap();
@@ -531,7 +531,7 @@ async fn publication_activity_is_route_wide_and_a_stale_confirmation_cannot_over
     assert_eq!(initial["activity"]["restRecentKeys"]["count"], 0);
     assert_eq!(initial["activity"]["mqttConnected"], false);
     assert_eq!(initial["activity"]["grpcRunning"], false);
-    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "reader", &["read"]).await;
+    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "reader", &[]).await;
     let key = issued["key"].as_str().unwrap();
     for url in ["/api/v1/tags", "/api/v1/values"] {
         assert_eq!(v1_get(&env.router, key, url).await.0, StatusCode::OK);

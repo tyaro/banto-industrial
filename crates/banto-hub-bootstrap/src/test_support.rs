@@ -348,7 +348,7 @@ pub fn grant_body(token: &str) -> String {
 
 /// `POST /api/api-keys`'s success body.
 pub fn issued_body(id: i64, name: &str, key: &str) -> String {
-    format!(r#"{{"id":{id},"name":"{name}","prefix":"abcd1234","scopes":["read"],"key":"{key}"}}"#)
+    format!(r#"{{"id":{id},"name":"{name}","prefix":"abcd1234","scopes":[],"key":"{key}"}}"#)
 }
 
 /// banto-hub's duplicate-name rejection (a `validation` error on `name`,

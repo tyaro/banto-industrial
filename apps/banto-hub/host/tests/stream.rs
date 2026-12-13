@@ -652,7 +652,7 @@ async fn api_key_ws_keeps_streaming_normal_output_during_all_simulation() {
 
     let issued = app
         .api_keys
-        .issue("all-simulation-reader", vec!["read".to_string()], None)
+        .issue("all-simulation-reader", vec![], None)
         .await
         .expect("issue should succeed");
     let mut api_key_ws = connect_ws(&app.ws_url("/api/v1/stream"), Some(&issued.key))
@@ -1043,8 +1043,7 @@ async fn stream_requires_auth_and_read_scope() {
         other => panic!("expected an HTTP-level rejection, got {other:?}"),
     }
 
-    let issued = app
-        .api_keys
+    let issued = common::LegacyKeys::new(app.pool.clone())
         .issue(
             "writer-only",
             vec!["write:line1.fast.temp01".to_string()],
@@ -1462,11 +1461,7 @@ async fn api_key_stream_observes_group_publication_while_subscribed() {
         .unwrap();
     let tag = "line1.fast.temp01";
     let group = app.manager.tag_map().get(tag).unwrap().ids.1;
-    let issued = app
-        .api_keys
-        .issue("reader", vec!["read".to_string()], None)
-        .await
-        .unwrap();
+    let issued = app.api_keys.issue("reader", vec![], None).await.unwrap();
     let mut ws = connect_ws(&app.ws_url("/api/v1/stream"), Some(&issued.key))
         .await
         .unwrap();
@@ -1563,8 +1558,7 @@ async fn wildcard_subscription_with_per_tag_read_scope_only_receives_in_scope_ta
         "collector should observe both seeded tags"
     );
 
-    let issued = app
-        .api_keys
+    let issued = common::LegacyKeys::new(app.pool.clone())
         .issue(
             "line1-temp01-reader",
             vec!["read:line1.fast.temp01".to_string()],
@@ -1651,7 +1645,7 @@ async fn wildcard_subscription_with_bare_read_scope_receives_every_tag() {
 
     let issued = app
         .api_keys
-        .issue("bare-reader", vec!["read".to_string()], None)
+        .issue("bare-reader", vec![], None)
         .await
         .expect("issue should succeed");
 
@@ -2000,7 +1994,7 @@ fn now_ms() -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_key_streams_close_within_an_interval_after_revoke_trip_or_expiry() {
     let app = test_app_with_revalidation("revalidate-api-key", TEST_REVALIDATION).await;
-    let read = || vec!["read".to_string()];
+    let read = || vec![];
     let revoked = app.api_keys.issue("revoked", read(), None).await.unwrap();
     let tripped = app.api_keys.issue("tripped", read(), None).await.unwrap();
     let expired = app.api_keys.issue("expired", read(), None).await.unwrap();
@@ -2053,11 +2047,7 @@ async fn api_key_stream_keeps_delivering_while_the_key_store_errors() {
     let app = test_app_with_revalidation("revalidate-db-error", TEST_REVALIDATION).await;
     let sim = Simulator::start().await;
     seed_one_tag(&app, &sim, 11).await;
-    let issued = app
-        .api_keys
-        .issue("db-error", vec!["read".to_string()], None)
-        .await
-        .unwrap();
+    let issued = app.api_keys.issue("db-error", vec![], None).await.unwrap();
     let mut ws = open_interval_stream(&app, &issued.key).await;
 
     // 照合の SELECT が失敗するようにする（`api_keys` の #434 のテストと同じ手）。
@@ -2089,11 +2079,7 @@ async fn api_key_stream_keeps_delivering_while_the_key_check_does_not_return() {
     let app = test_app_with_revalidation("revalidate-db-hang", TEST_REVALIDATION).await;
     let sim = Simulator::start().await;
     seed_one_tag(&app, &sim, 12).await;
-    let issued = app
-        .api_keys
-        .issue("db-hang", vec!["read".to_string()], None)
-        .await
-        .unwrap();
+    let issued = app.api_keys.issue("db-hang", vec![], None).await.unwrap();
     let mut ws = open_interval_stream(&app, &issued.key).await;
 
     // 接続プールを使い切る: 照合は接続の取得で止まり、上限（500ms）で打ち切られる。

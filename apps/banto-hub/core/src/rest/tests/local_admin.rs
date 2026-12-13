@@ -518,7 +518,7 @@ async fn v1_tags_still_works_with_an_api_key_after_the_admin_catalog_split() {
     let env = test_env().await;
     seed_scope_fixture(&env.router, &env.admin_token).await;
     let (status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "catalog-reader", &["read"]).await;
+        issue_api_key(&env.router, &env.admin_token, "catalog-reader", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let key = issued["key"].as_str().expect("key should be present");
 

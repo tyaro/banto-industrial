@@ -476,6 +476,19 @@ async fn admin_post(router: &Router, path: &str, token: &str, body: Value) -> (S
     (status, json)
 }
 
+async fn published_key(router: &Router, token: &str, name: &str) -> String {
+    let (status, body) = admin_post(
+        router,
+        "/api/api-keys",
+        token,
+        serde_json::json!({"name":name,"scopes":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(body["mode"], "published");
+    body["key"].as_str().unwrap().to_owned()
+}
+
 async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (StatusCode, Value) {
     let response = router
         .clone()
@@ -494,18 +507,6 @@ async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (Sta
         .unwrap();
     let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
-}
-
-async fn issue_key(router: &Router, admin_token: &str, name: &str, scopes: &[&str]) -> String {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    body["key"].as_str().unwrap().to_string()
 }
 
 async fn connect_ws(url: &str, token: &str) -> WsStream {
@@ -781,13 +782,13 @@ async fn internal_tag_write_then_read_and_computed_write_is_forbidden() {
 
     app.commit_and_start().await;
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "writer",
         &["write:mem.ui.setpoint1", "write:calc.x.k"],
     )
-    .await;
+    .await
+    .0;
 
     // internal タグへの書き込みは成功し、values/{tag} で読める。
     let (status, body) = v1_post(
@@ -862,13 +863,13 @@ async fn retain_true_restores_the_value_across_a_restart_and_retain_false_starts
         .unwrap();
     app.commit_and_start().await;
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "writer",
         &["write:mem.ui.retained", "write:mem.ui.volatile"],
     )
-    .await;
+    .await
+    .0;
 
     for (name, value) in [("retained", 7.5), ("volatile", 3.0)] {
         let (status, body) = v1_post(
@@ -1261,7 +1262,7 @@ async fn api_key_catalog_and_values_follow_335_contract() {
         .await
         .expect("apply after seeding");
 
-    let key = issue_key(&app.router, &app.admin_token, "sdk", &["read"]).await;
+    let key = published_key(&app.router, &app.admin_token, "sdk").await;
 
     // --- 収集停止中でも catalog は全件見える(既存の維持事項) ---
     app.controller.stop().await;

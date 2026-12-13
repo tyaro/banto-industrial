@@ -53,12 +53,11 @@ async fn issue_api_key_with_expiry(
 #[tokio::test]
 async fn issued_api_key_can_read_api_v1_tags() {
     let env = test_env().await;
-    let (status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "mes-gateway", &["read"]).await;
+    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "mes-gateway", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let key = issued["key"].as_str().expect("key should be present");
     assert!(key.starts_with("bh_"));
-    assert_eq!(issued["scopes"], serde_json::json!(["read"]));
+    assert_eq!(issued["scopes"], serde_json::json!([]));
 
     let response = env
         .router
@@ -79,8 +78,7 @@ async fn issued_api_key_can_read_api_v1_tags() {
 #[tokio::test]
 async fn revoked_api_key_is_401_and_audited() {
     let env = test_env().await;
-    let (_status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "revoke-me", &["read"]).await;
+    let (_status, issued) = issue_api_key(&env.router, &env.admin_token, "revoke-me", &[]).await;
     let key = issued["key"].as_str().unwrap().to_string();
     let id = issued["id"].as_i64().unwrap();
 
@@ -204,7 +202,7 @@ async fn get_with_key(router: &Router, path: &str, key: &str) -> (StatusCode, se
 #[tokio::test]
 async fn api_key_check_failure_is_500_while_invalid_keys_stay_401() {
     let env = test_env().await;
-    let scopes = || vec!["read".to_string(), "admin".to_string()];
+    let scopes = || vec!["admin".to_string()];
     let valid = env
         .api_keys
         .issue("state-valid", scopes(), None)
@@ -295,8 +293,7 @@ async fn api_key_check_failure_is_500_while_invalid_keys_stay_401() {
 async fn unlimited_api_key_still_authenticates_regardless_of_the_clock() {
     let clock = Arc::new(ManualClock::new(1_000_000, 0));
     let env = test_env_with_clock(clock.clone()).await;
-    let (status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "unlimited", &["read"]).await;
+    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "unlimited", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let key = issued["key"].as_str().unwrap().to_string();
 
@@ -329,7 +326,7 @@ async fn expired_api_key_is_401_and_audited() {
         &env.router,
         &env.admin_token,
         "expiring",
-        &["read"],
+        &[],
         Some(expires_at),
     )
     .await;
@@ -426,7 +423,7 @@ async fn creating_an_api_key_with_a_past_expiry_is_rejected() {
         &env.router,
         &env.admin_token,
         "already-expired",
-        &["read"],
+        &[],
         Some(clock.now_ms()), // e <= now_ms(ちょうど今) は拒否
     )
     .await;
@@ -439,13 +436,8 @@ async fn creating_an_api_key_with_a_past_expiry_is_rejected() {
 #[tokio::test]
 async fn write_only_scope_key_reading_api_v1_is_403() {
     let env = test_env().await;
-    let (status, issued) = issue_api_key(
-        &env.router,
-        &env.admin_token,
-        "writer-only",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (status, issued) =
+        super::common::legacy_api_key(&env.pool, "writer-only", &["write:line1.fast.temp01"]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let key = issued["key"].as_str().unwrap();
 
@@ -470,23 +462,22 @@ async fn write_only_scope_key_reading_api_v1_is_403() {
 #[tokio::test]
 async fn issuing_with_invalid_scope_syntax_is_rejected() {
     let env = test_env().await;
-    let (status, body) = issue_api_key(
-        &env.router,
-        &env.admin_token,
-        "bad-scope",
-        &["write:line1.fast.*"],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
-    assert_eq!(body["kind"], "validation");
+    for scope in [
+        "read",
+        "read:line1.fast.*",
+        "read:line1.fast.temp01",
+        "write:line1.fast.temp01",
+        "write:line1.fast.*",
+    ] {
+        let (status, body) =
+            issue_api_key(&env.router, &env.admin_token, "bad-scope", &[scope]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+        assert_eq!(body["kind"], "validation");
+    }
 }
 
-/// R2a-2b（docs/hub/banto-hub-ingest-design.md §5・§11 の監査「直交性」）:
-/// `ingest:#{id}` は REST で発行でき、`ingest:` だけのキーはタグ空間
-/// （catalog・値の読み取り・書き込み）にも、`admin` を要求するサイドカーの
-/// 口にも入れない。接続名で指した `ingest:Bridge1` は発行で断る。
 #[tokio::test]
-async fn ingest_only_key_is_issuable_but_cannot_read_write_or_administer() {
+async fn new_ingest_key_reads_values_but_legacy_ingest_key_cannot() {
     let env = test_env().await;
     seed_scope_fixture(&env.router, &env.admin_token).await;
 
@@ -506,6 +497,19 @@ async fn ingest_only_key_is_issuable_but_cannot_read_write_or_administer() {
     assert_eq!(issued["scopes"], serde_json::json!(["ingest:#12"]));
     let key = issued["key"].as_str().unwrap();
 
+    for path in [
+        "/api/v1/tags",
+        "/api/v1/values",
+        "/api/v1/values/line1.fast.temp01",
+    ] {
+        assert_eq!(v1_get(&env.router, key, path).await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        v1_get(&env.router, key, "/api/sink/config").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, legacy) = super::common::legacy_api_key(&env.pool, "old-bridge", &["ingest:#12"]).await;
+    let key = legacy["key"].as_str().unwrap();
     for path in [
         "/api/v1/tags",
         "/api/v1/values",
@@ -540,6 +544,7 @@ async fn ingest_only_key_is_issuable_but_cannot_read_write_or_administer() {
         .iter()
         .find(|k| k["name"] == "bridge")
         .expect("bridge key row");
+    assert_eq!(row["mode"], "published");
     assert_eq!(row["scopes"], serde_json::json!(["ingest:#12"]));
 }
 
@@ -548,8 +553,7 @@ async fn ingest_only_key_is_issuable_but_cannot_read_write_or_administer() {
 #[tokio::test]
 async fn viewer_role_cannot_issue_api_keys() {
     let env = test_env().await;
-    let (status, _body) =
-        issue_api_key(&env.router, &env.viewer_token, "should-fail", &["read"]).await;
+    let (status, _body) = issue_api_key(&env.router, &env.viewer_token, "should-fail", &[]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -590,7 +594,7 @@ async fn revoke_api_key(router: &Router, token: &str, id: i64) {
 #[tokio::test]
 async fn only_a_revoked_api_key_can_be_deleted_and_its_name_is_reusable() {
     let env = test_env().await;
-    let (_s, issued) = issue_api_key(&env.router, &env.admin_token, "reuse-me", &["read"]).await;
+    let (_s, issued) = issue_api_key(&env.router, &env.admin_token, "reuse-me", &[]).await;
     let id = issued["id"].as_i64().unwrap();
     let prefix = issued["prefix"].as_str().unwrap().to_string();
 
@@ -602,7 +606,7 @@ async fn only_a_revoked_api_key_can_be_deleted_and_its_name_is_reusable() {
     assert_eq!(keys.list().await.unwrap().len(), 1, "active key must stay");
 
     // 名前はまだ使用中。
-    let (status, _) = issue_api_key(&env.router, &env.admin_token, "reuse-me", &["read"]).await;
+    let (status, _) = issue_api_key(&env.router, &env.admin_token, "reuse-me", &[]).await;
     assert_ne!(status, StatusCode::CREATED);
 
     revoke_api_key(&env.router, &env.admin_token, id).await;
@@ -616,7 +620,7 @@ async fn only_a_revoked_api_key_can_be_deleted_and_its_name_is_reusable() {
         StatusCode::NOT_FOUND
     );
 
-    let (status, again) = issue_api_key(&env.router, &env.admin_token, "reuse-me", &["read"]).await;
+    let (status, again) = issue_api_key(&env.router, &env.admin_token, "reuse-me", &[]).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_ne!(again["id"].as_i64().unwrap(), id);
 
@@ -638,7 +642,7 @@ async fn only_a_revoked_api_key_can_be_deleted_and_its_name_is_reusable() {
 #[tokio::test]
 async fn viewer_role_cannot_delete_api_keys() {
     let env = test_env().await;
-    let (_s, issued) = issue_api_key(&env.router, &env.admin_token, "keep-me", &["read"]).await;
+    let (_s, issued) = issue_api_key(&env.router, &env.admin_token, "keep-me", &[]).await;
     let id = issued["id"].as_i64().unwrap();
     revoke_api_key(&env.router, &env.admin_token, id).await;
     assert_eq!(
@@ -950,8 +954,7 @@ async fn session_token_still_reads_api_v1() {
 #[tokio::test]
 async fn last_used_at_is_populated_after_a_request() {
     let env = test_env().await;
-    let (_status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "touch-me", &["read"]).await;
+    let (_status, issued) = issue_api_key(&env.router, &env.admin_token, "touch-me", &[]).await;
     let key = issued["key"].as_str().unwrap();
     let id = issued["id"].as_i64().unwrap();
 
@@ -993,9 +996,9 @@ async fn audit_rows_for(pool: &sqlx::SqlitePool, resource: &str) -> usize {
 #[tokio::test]
 async fn api_key_changes_are_503_after_the_shutdown_closed_them() {
     let env = test_env().await;
-    let (_s, active) = issue_api_key(&env.router, &env.admin_token, "active", &["read"]).await;
+    let (_s, active) = issue_api_key(&env.router, &env.admin_token, "active", &[]).await;
     let active = active["id"].as_i64().unwrap();
-    let (_s, revoked) = issue_api_key(&env.router, &env.admin_token, "revoked", &["read"]).await;
+    let (_s, revoked) = issue_api_key(&env.router, &env.admin_token, "revoked", &[]).await;
     let revoked = revoked["id"].as_i64().unwrap();
     revoke_api_key(&env.router, &env.admin_token, revoked).await;
     let keys_before = serde_json::to_value(env.api_keys.list().await.unwrap()).unwrap();
@@ -1007,7 +1010,7 @@ async fn api_key_changes_are_503_after_the_shutdown_closed_them() {
         &env.router,
         "/api/api-keys",
         &env.admin_token,
-        json!({ "name": "new", "scopes": ["read"] }),
+        json!({ "name": "new", "scopes": [] }),
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "create: {body:?}");

@@ -373,26 +373,6 @@ async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (Sta
     (status, json)
 }
 
-async fn issue_key(
-    router: &Router,
-    admin_token: &str,
-    name: &str,
-    scopes: &[&str],
-) -> (String, i64) {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    (
-        body["key"].as_str().unwrap().to_string(),
-        body["id"].as_i64().unwrap(),
-    )
-}
-
 /// `write-audit/list` の全行数（`hub_write_audit` の総行数の代理 - この
 /// crateのテストに管理系の直接カウント API が無いため一覧の長さで見る）。
 async fn audit_row_count(router: &Router, admin_token: &str) -> usize {
@@ -551,9 +531,8 @@ async fn one_bad_entry_aborts_the_whole_batch_with_no_audit_rows_and_no_wire_wri
     .await;
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[
             &format!("write:{name_a}"),
@@ -671,9 +650,8 @@ async fn range_out_of_bounds_entry_aborts_the_whole_batch_with_no_audit_rows_and
     .await;
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[
             &format!("write:{name_a}"),
@@ -770,9 +748,8 @@ async fn duplicate_tag_in_the_same_batch_aborts_the_whole_batch() {
     .await;
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[&format!("write:{name_a}"), &format!("write:{name_b}")],
     )
@@ -869,17 +846,7 @@ async fn same_connection_batch_lands_all_entries_on_the_wire() {
     .await;
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &[
-            &format!("write:{name_a}"),
-            &format!("write:{name_b}"),
-            &format!("write:{name_c}"),
-        ],
-    )
-    .await;
+    let (key, _id) = common::published_key(&app.pool, "writer", &[]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -945,9 +912,8 @@ async fn a_batch_spanning_two_connections_writes_both() {
     .await;
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[&format!("write:{name_a}"), &format!("write:{name_b}")],
     )
@@ -1014,9 +980,8 @@ async fn writes_disabled_rejects_the_whole_batch_and_audits_each_entry() {
 
     // このテスト用アプリの write_control は `WriteControl::new(false)` で
     // 構築されているため disabled のまま(enable() を呼んでいない)。
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[&format!("write:{name_a}"), &format!("write:{name_b}")],
     )
@@ -1094,9 +1059,8 @@ async fn rate_limit_exceeded_by_one_entry_rejects_the_whole_batch() {
     .await;
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[&format!("write:{name_a}"), &format!("write:{name_b}")],
     )
@@ -1231,13 +1195,7 @@ async fn missing_write_scope_on_one_entry_rejects_the_whole_batch() {
 
     app.write_control.enable();
     // このキーは a への write スコープしか持たない。
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &[&format!("write:{name_a}")],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &[&format!("write:{name_a}")]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1267,13 +1225,7 @@ async fn missing_write_scope_on_one_entry_rejects_the_whole_batch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_with_exactly_the_max_entries_passes_the_size_check() {
     let app = test_app("batch-max-entries").await;
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "noscope",
-        &["write:other.g.t"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "noscope", &["write:other.g.t"]).await;
     let max = banto_hub_core::write_path::MAX_BATCH_WRITE_ENTRIES;
     let writes: Vec<Value> = (0..max)
         .map(|i| json!({ "tag": format!("x.y.t{i}"), "v": 1 }))
@@ -1294,13 +1246,7 @@ async fn batch_with_exactly_the_max_entries_passes_the_size_check() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_over_the_max_entries_is_422_and_records_no_audit_rows() {
     let app = test_app("batch-over-max-entries").await;
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "noscope",
-        &["write:other.g.t"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "noscope", &["write:other.g.t"]).await;
     let max = banto_hub_core::write_path::MAX_BATCH_WRITE_ENTRIES;
     let before = write_audit_total(&app).await;
     let writes: Vec<Value> = (0..=max)
@@ -1414,9 +1360,8 @@ async fn check_internal_batch_budget(delete_tag: bool) {
     let (_tag_d, name_d) = create_internal_tag(&app, group.id, group_name, "d").await;
     let (_tag_e, name_e) = create_internal_tag(&app, group.id, group_name, "e").await;
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[
             &format!("write:{name_p1}"),
@@ -1575,9 +1520,8 @@ async fn a_batch_mixing_a_string_tag_and_a_numeric_tag_lands_both_on_the_wire() 
     .await;
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[&format!("write:{name_num}"), &format!("write:{name_str}")],
     )

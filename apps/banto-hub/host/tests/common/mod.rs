@@ -32,3 +32,28 @@ pub fn hub_drivers() -> banto_hub_core::broker_glue::HubDrivers {
         .expect("host-provided driver ids are distinct from the built-ins");
     banto_hub_core::broker_glue::HubDrivers::new(std::sync::Arc::new(registry))
 }
+
+/// 更新前のキーだけを作るテスト用サービス。Hub の新規発行に旧方式の入口を足さない。
+pub struct BeforeMigration;
+impl banto_api_keys::ApiKeyScopes for BeforeMigration {
+    const KEY_PREFIX: &'static str = "bh";
+    fn validate_scope(_: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+pub type LegacyKeys = banto_api_keys::ApiKeysService<BeforeMigration>;
+
+pub async fn legacy_key(pool: &sqlx::SqlitePool, name: &str, scopes: &[&str]) -> (String, i64) {
+    let key = LegacyKeys::new(pool.clone())
+        .issue(name, scopes.iter().map(|s| s.to_string()).collect(), None)
+        .await
+        .unwrap();
+    (key.key, key.id)
+}
+pub async fn published_key(pool: &sqlx::SqlitePool, name: &str, scopes: &[&str]) -> (String, i64) {
+    let key = banto_hub_core::api_keys::ApiKeysService::new(pool.clone())
+        .issue(name, scopes.iter().map(|s| s.to_string()).collect(), None)
+        .await
+        .unwrap();
+    (key.key, key.id)
+}

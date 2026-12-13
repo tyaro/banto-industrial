@@ -94,11 +94,11 @@ pub enum HubStatus {
     /// Authenticated and the catalog was read. `tag_count` may legitimately
     /// be `0`.
     Connected { tag_count: usize },
-    /// The stored key was rejected (HTTP 401). Reconnecting re-issues one
-    /// while the Hub is still in local_admin mode.
+    /// The saved credential is missing or was rejected (HTTP 401). Only an explicit
+    /// reconnect can request replacement while local administration is enabled.
     AuthFailed,
-    /// The stored key authenticated but carries no usable `read` scope
-    /// (HTTP 403 without `key_tripped`).
+    /// The stored key authenticated but lacks catalog access (e.g. a legacy key
+    /// with no read scope). No automatic replacement on a 403.
     Forbidden,
     /// #446: the stored key is **tripped** - banto-hub answered
     /// `403 {"error": "key_tripped"}` (#435). Unlike [`Self::Forbidden`] and

@@ -102,7 +102,7 @@ async fn the_status_ingest_section_reports_the_sender_without_secrets_or_values(
     .await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let ingest_key = issued["key"].as_str().unwrap().to_string();
-    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "reader", &["read"]).await;
+    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "reader", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let read_key = issued["key"].as_str().unwrap().to_string();
 

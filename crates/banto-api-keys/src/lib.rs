@@ -141,6 +141,8 @@ pub trait ApiKeyScopes: Send + Sync + 'static {
     /// 発行方式を区別するアプリだけが api_keys.mode 列と対応する方式を指定する。
     /// None の製品では従来のスキーマ・応答を使う。
     const ISSUE_MODE: Option<ApiKeyMode> = None;
+    /// 空のスコープを受けるのは明示した製品だけ。
+    const ALLOW_EMPTY_SCOPES: bool = false;
 
     /// スコープ 1 つの構文の確認（発行時だけ）。`Err` の文言はそのまま
     /// 利用者に見せる（`BantoError::Validation` の `scopes` 欄）。
@@ -179,7 +181,7 @@ pub fn is_expired(now_ms: i64, expires_at_ms: Option<i64>) -> bool {
 /// [`ApiKeyScopes::validate_scope`] に掛ける。[`ApiKeysService::issue`] の
 /// 入口で使う。
 fn validate_scopes<S: ApiKeyScopes>(scopes: &[String]) -> Result<(), BantoError> {
-    if scopes.is_empty() {
+    if scopes.is_empty() && !S::ALLOW_EMPTY_SCOPES {
         return Err(BantoError::Validation {
             field_errors: vec![FieldError {
                 field: "scopes".to_string(),
