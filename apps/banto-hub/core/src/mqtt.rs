@@ -295,6 +295,14 @@ impl MqttPublisher {
         *self.connected_tx.borrow()
     }
 
+    pub(crate) async fn running(&self) -> bool {
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| !p.poll_task.is_finished() && !p.eval_task.is_finished())
+    }
+
     /// 現在の設定を即時反映する: 実行中インスタンスがあれば止め、
     /// `settings.enabled`なら新しい設定で起動し直す
     /// （`CollectorManager::apply_run`と同じ「古いタスクを止めて新しいタスク」

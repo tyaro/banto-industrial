@@ -1488,12 +1488,16 @@ async fn api_key_stream_observes_group_publication_while_subscribed() {
                         .to_string(),
                 ))
                 .unwrap();
-        assert_eq!(
-            app.router.clone().oneshot(request).await.unwrap().status(),
-            axum::http::StatusCode::OK
-        );
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["activity"]["restRecentKeys"]["count"], 0);
+        body["activity"]["websocketSubscriptions"].as_u64().unwrap()
     };
-    publish(false).await;
+    assert_eq!(publish(false).await, 1);
     send_json(
         &mut ws,
         json!({"op":"subscribe","id":2,"tags":[tag],"mode":"on_change"}),
@@ -1512,9 +1516,20 @@ async fn api_key_stream_observes_group_publication_while_subscribed() {
         assert_eq!(tick["values"].as_array().unwrap().len(), 1);
         assert_eq!(tick["values"][0]["tag"], "line2.slow.press01");
     }
-    publish(true).await;
+    assert_eq!(publish(true).await, 2);
     let restored = recv_matching(&mut ws, |m| m["op"] == "data" && m["id"] == 1).await;
     assert_eq!(restored["values"][0]["tag"], tag);
+    send_json(&mut ws, json!({"op":"unsubscribe","id":3})).await;
+    send_json(&mut ws, json!({"op":"ping"})).await;
+    recv_matching(&mut ws, |m| m["op"] == "pong").await;
+    assert_eq!(publish(true).await, 1);
+    drop(ws);
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            publish(true).await == 0
+        })
+        .await
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1254,6 +1254,7 @@ impl Env {
                     serde_json::json!({"rest":rest,"grpc":grpc,"mcp":mcp,"mqtt":true,"opcua":true}),
                 )
                 .unwrap(),
+                None,
                 &crate::audit::AuditActor::account("testadmin", 1, None, "admin"),
             )
             .await

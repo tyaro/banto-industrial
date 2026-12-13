@@ -1202,10 +1202,14 @@ async fn group_publication_filters_mcp_value_tools_but_not_admin_configuration()
                 json!({"rest":true,"grpc":false,"mcp":mcp,"mqtt":true,"opcua":true}).to_string(),
             ))
             .unwrap();
-        assert_eq!(
-            app.router.clone().oneshot(request).await.unwrap().status(),
-            StatusCode::OK
-        );
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["activity"]["restRecentKeys"]["count"], 0);
+        body["activity"]["mcpRecentKeys"]["count"].as_u64().unwrap()
     };
     let call = async |token: &str, name: &str, args: Value| {
         let (status, body) = mcp_post(&app.router, Some(token), tools_call(name, args)).await;
@@ -1217,7 +1221,7 @@ async fn group_publication_filters_mcp_value_tools_but_not_admin_configuration()
             serde_json::from_str::<Value>(text).unwrap(),
         )
     };
-    publish(false).await;
+    assert_eq!(publish(false).await, 0);
     for (name, args, field) in [
         ("list_tags", json!({}), "tags"),
         ("read_tag_values", json!({}), "values"),
@@ -1245,7 +1249,7 @@ async fn group_publication_filters_mcp_value_tools_but_not_admin_configuration()
     let (error, config) = call(&key, "get_tag", json!({"id":id})).await;
     assert!(!error);
     assert_eq!(config["tag"]["id"], id);
-    publish(true).await;
+    assert_eq!(publish(true).await, 2);
     let (_, listed) = call(&scoped, "list_tags", json!({})).await;
     assert_eq!(listed["tags"][0]["name"], hidden);
     sim.stop();

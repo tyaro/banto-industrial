@@ -1252,6 +1252,7 @@ pub struct CollectorManager {
     /// 今の状態を書き換えない。設定の識別子（ハッシュ）だけでは、A → B → A と戻したときに
     /// 前の A の状態が見えてしまうため。
     write_target_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) publication_activity: publication::Activity,
     /// 公開変更で待機中の送信を取り消しても、生存信号の履歴はリセットしない。
     dispatch_epochs: HashMap<Route, Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -1335,6 +1336,7 @@ impl CollectorManager {
             diag_log: DiagLog::default(),
             last_sim_warning: std::sync::Mutex::new(None),
             write_target_epoch: Arc::default(),
+            publication_activity: publication::Activity::default(),
             dispatch_epochs: [Route::Rest, Route::Grpc, Route::Mcp]
                 .into_iter()
                 .map(|route| (route, Arc::default()))

@@ -1823,8 +1823,10 @@ async fn group_publication_filters_grpc_reads_and_live_streams_independently_of_
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["activity"]["grpcRunning"], true);
+        body["activity"]["grpcSubscriptions"].as_u64().unwrap()
     };
-    publish(true).await;
+    assert_eq!(publish(true).await, 0);
     let subscribe = |tag: &str, token: &str| {
         bearer_request(
             StreamValuesRequest {
@@ -1841,7 +1843,7 @@ async fn group_publication_filters_grpc_reads_and_live_streams_independently_of_
         .unwrap()
         .into_inner();
     assert_eq!(live.message().await.unwrap().unwrap().values.len(), 2);
-    publish(false).await;
+    assert_eq!(publish(false).await, 1);
     let published = client
         .get_catalog(bearer_request(GetCatalogRequest::default(), &limited))
         .await
@@ -1894,7 +1896,7 @@ async fn group_publication_filters_grpc_reads_and_live_streams_independently_of_
     // 切替前に送信済みの interval 応答は読み飛ばす。同じ購読で停止と再開を確認。
     for count in [1, 2] {
         if count == 2 {
-            publish(true).await;
+            assert_eq!(publish(true).await, 2);
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1909,6 +1911,20 @@ async fn group_publication_filters_grpc_reads_and_live_streams_independently_of_
         .await
         .unwrap();
     }
+    drop(fresh);
+    drop(live);
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let (_, body) = admin_get(
+                &app.router,
+                &format!("/api/collection-groups/{group}/publication"),
+                &app.admin_token,
+            )
+            .await;
+            body["activity"]["grpcSubscriptions"] == 0
+        })
+        .await
+    );
     sim.stop();
 }
 

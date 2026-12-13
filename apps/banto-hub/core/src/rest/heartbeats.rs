@@ -116,6 +116,7 @@ async fn authorize(state: &HeartbeatsState, headers: &HeaderMap) -> Result<Viewe
                         "banto-hub: 生存信号の一覧の API キーの last_used_at 更新に失敗しました: {err}"
                     );
                 }
+                state.manager.publication_activity.rest.record(ctx.id);
                 Ok(Viewer::ApiKey(ctx))
             }
             Err((rejection, _denied)) => Err(api_key_rejection_response(rejection)),

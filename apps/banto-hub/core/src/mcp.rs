@@ -350,6 +350,7 @@ async fn require_mcp_auth(
             {
                 eprintln!("banto-hub: MCP API キーの last_used_at 更新に失敗しました: {err}");
             }
+            state.manager.publication_activity.mcp.record(ctx.id);
             req.extensions_mut().insert(ctx);
             next.run(req).await
         }

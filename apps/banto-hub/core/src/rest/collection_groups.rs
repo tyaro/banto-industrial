@@ -6,7 +6,52 @@
 //! 親の `rest.rs` にある。どちらも `use super::{...}` で使う。外から使われるパス
 //! （`crate::rest::X`）は親の re-export で保つ。
 
-use crate::hub::publication::{GroupPublication, Settings};
+use crate::hub::publication::{Activity, GroupPublication, RecentCount, Settings, RECENT_WINDOW};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) struct PublicationSources {
+    pub(super) mqtt: Arc<crate::mqtt::MqttPublisher>,
+    pub(super) grpc: Arc<crate::grpc::GrpcServer>,
+}
+
+/// 経路全体の目安。タグやキーの名前、接続先やエラーの詳細は渡さない。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RouteActivity {
+    websocket_subscriptions: usize,
+    grpc_subscriptions: usize,
+    rest_recent_keys: RecentCount,
+    mcp_recent_keys: RecentCount,
+    window_seconds: u64,
+    grpc_running: bool,
+    mqtt_running: bool,
+    mqtt_connected: bool,
+    opcua_state: Option<crate::opcua::OpcUaState>,
+}
+
+impl PublicationSources {
+    async fn snapshot(
+        &self,
+        activity: &Activity,
+        opcua: Option<Extension<Arc<crate::opcua::OpcUaPublisher>>>,
+    ) -> RouteActivity {
+        let grpc_running = self.grpc.running().await;
+        let mqtt_running = self.mqtt.running().await;
+        RouteActivity {
+            websocket_subscriptions: activity.websocket.count(),
+            grpc_subscriptions: activity.grpc.count(),
+            rest_recent_keys: activity.rest.count(),
+            mcp_recent_keys: activity.mcp.count(),
+            window_seconds: RECENT_WINDOW.as_secs(),
+            grpc_running,
+            mqtt_running,
+            mqtt_connected: self.mqtt.connected(),
+            opcua_state: opcua.map(|Extension(p)| p.status().state),
+        }
+    }
+}
+
 use banto_core::BantoError;
 
 use super::{
@@ -400,13 +445,18 @@ pub(super) async fn collection_groups_delete(
 pub(super) struct PublicationResponse {
     #[serde(flatten)]
     publication: GroupPublication,
+    activity: RouteActivity,
     filters_applied: Settings,
     write_filters_applied: [crate::hub::Route; 3],
 }
 
-fn publication_response(publication: GroupPublication) -> Json<PublicationResponse> {
+fn publication_response(
+    publication: GroupPublication,
+    activity: RouteActivity,
+) -> Json<PublicationResponse> {
     Json(PublicationResponse {
         publication,
+        activity,
         filters_applied: Settings::FILTERS_APPLIED,
         write_filters_applied: [
             crate::hub::Route::Rest,
@@ -418,15 +468,22 @@ fn publication_response(publication: GroupPublication) -> Json<PublicationRespon
 
 pub(super) async fn publication_get(
     State(state): State<TagRegistryState>,
+    Extension(sources): Extension<PublicationSources>,
+    opcua: Option<Extension<Arc<crate::opcua::OpcUaPublisher>>>,
     Path(id): Path<i64>,
 ) -> Result<Json<PublicationResponse>, ApiError> {
     Ok(publication_response(
         state.manager.group_publication(id).await?,
+        sources
+            .snapshot(&state.manager.publication_activity, opcua)
+            .await,
     ))
 }
 
 pub(super) async fn publication_put(
     State(state): State<TagRegistryState>,
+    Extension(sources): Extension<PublicationSources>,
+    opcua: Option<Extension<Arc<crate::opcua::OpcUaPublisher>>>,
     Path(id): Path<i64>,
     Extension(actor): Extension<AuditActor>,
     headers: HeaderMap,
@@ -442,12 +499,22 @@ pub(super) async fn publication_put(
     )
     .await?;
 
+    let expected = headers
+        .get("x-banto-expected-publication")
+        .map(|header| serde_json::from_slice(header.as_bytes()))
+        .transpose()
+        .map_err(|_| {
+            ApiError(BantoError::BadRequest(
+                "確認時の公開設定が正しくありません".into(),
+            ))
+        })?;
+    let manager = state.manager.clone();
     // 収集の設定は変えない。保留の列や再起動を通さず、切断後も反映・通知まで終える。
     let detached = state.manager.detached().clone();
     let Some(task) = detached.spawn(async move {
         let (publication, changed) = state
             .manager
-            .replace_group_publication(id, settings, &actor)
+            .replace_group_publication(id, settings, expected, &actor)
             .await?;
         if changed {
             state.controller.refresh_status();
@@ -466,5 +533,9 @@ pub(super) async fn publication_put(
             "グループの公開設定の更新タスク: {err}"
         )))
     })??;
-    Ok(publication_response(publication).into_response())
+    Ok(publication_response(
+        publication,
+        sources.snapshot(&manager.publication_activity, opcua).await,
+    )
+    .into_response())
 }

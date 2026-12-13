@@ -519,3 +519,60 @@ async fn live_subscription_drops_hidden_ids_and_refeeds_unchanged_values_after_r
         assert!(tick(&mut sub).is_none());
     }
 }
+
+#[tokio::test]
+async fn publication_activity_is_route_wide_and_a_stale_confirmation_cannot_overwrite_a_change() {
+    let env = test_env().await;
+    let path = fixture(&env).await;
+    let status = async || admin_get(&env.router, &path, &env.viewer_token).await.1;
+    let initial = status().await;
+    assert_eq!(initial["activity"]["websocketSubscriptions"], 0);
+    assert_eq!(initial["activity"]["grpcSubscriptions"], 0);
+    assert_eq!(initial["activity"]["restRecentKeys"]["count"], 0);
+    assert_eq!(initial["activity"]["mqttConnected"], false);
+    assert_eq!(initial["activity"]["grpcRunning"], false);
+    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "reader", &["read"]).await;
+    let key = issued["key"].as_str().unwrap();
+    for url in ["/api/v1/tags", "/api/v1/values"] {
+        assert_eq!(v1_get(&env.router, key, url).await.0, StatusCode::OK);
+    }
+    {
+        let activity = &env.manager.publication_activity;
+        let mut ws = activity.websocket.track(1);
+        ws.set(2);
+        ws.set(2);
+        let _grpc = activity.grpc.track(1);
+        let now = &status().await["activity"];
+        assert_eq!(now["websocketSubscriptions"], 2);
+        assert_eq!(now["grpcSubscriptions"], 1);
+        assert_eq!(now["restRecentKeys"]["count"], 1);
+        assert_eq!(now["mcpRecentKeys"]["count"], 0);
+    }
+    let expected = json!({"configured":initial["configured"],"tagCount":3,"writableTagCount":1});
+    let save = async |before: &Value, after: Value| {
+        let mut request = session_request("PUT", &path, Some(&env.admin_token), Some(after));
+        request.headers_mut().insert(
+            "x-banto-expected-publication",
+            before.to_string().parse().unwrap(),
+        );
+        session_call(&env.router, request).await.0
+    };
+    assert_eq!(save(&expected, routes(false, true)).await, StatusCode::OK);
+    let rev = env.manager.revision();
+    assert_eq!(
+        save(&expected, routes(true, false)).await,
+        StatusCode::CONFLICT
+    );
+    let mut wrong_count = expected;
+    wrong_count["configured"] = routes(false, true);
+    wrong_count["tagCount"] = json!(2);
+    assert_eq!(
+        save(&wrong_count, routes(true, true)).await,
+        StatusCode::CONFLICT
+    );
+    let final_state = status().await;
+    assert_eq!(final_state["configured"], routes(false, true));
+    assert_eq!(final_state["activity"]["websocketSubscriptions"], 0);
+    assert_eq!(final_state["activity"]["grpcSubscriptions"], 0);
+    assert_eq!(env.manager.revision(), rev);
+}

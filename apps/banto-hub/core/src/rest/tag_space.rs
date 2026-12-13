@@ -1327,6 +1327,9 @@ async fn require_tag_space_auth(
                 {
                     eprintln!("banto-hub: API キーの last_used_at 更新に失敗しました: {err}");
                 }
+                if req.uri().path() != "/api/v1/stream" {
+                    state.manager.publication_activity.rest.record(ctx.id);
+                }
                 req.extensions_mut().insert(ctx);
                 // #430: `/api/v1/stream` が接続中も同じキーを照合し直せるよう、
                 // 照合に使う材料を載せる（`crate::stream::ApiKeyStreamCredential`）。

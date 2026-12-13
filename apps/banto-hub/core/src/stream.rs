@@ -556,6 +556,9 @@ pub(crate) async fn handle_socket(
     let mut events = manager.subscribe_events();
     let mut revision_rx = manager.subscribe_revision();
     let mut subscriptions: HashMap<i64, Subscription> = HashMap::new();
+    let mut active = scope
+        .as_ref()
+        .map(|_| manager.publication_activity.websocket.track(0));
 
     let mut tick = tokio::time::interval(Duration::from_millis(EVAL_TICK_MS as u64));
     // Delay（Skip 相当）: タスクが一時的に詰まっても、詰まった分をまとめて
@@ -619,6 +622,9 @@ pub(crate) async fn handle_socket(
                 Err(_) => false,
             },
         };
+        if let Some(active) = &mut active {
+            active.set(subscriptions.len());
+        }
         if !should_continue {
             break;
         }
@@ -627,6 +633,7 @@ pub(crate) async fn handle_socket(
     // `data_tx`/`close_tx` の drop で writer タスクへチャネル終了を伝える -
     // バックプレッシャ切断の場合は既に `close_tx` へ送信済みなので、writer
     // はその close frame を送ってから終了する。
+    drop(active);
     drop(data_tx);
     drop(close_tx);
     let _ = writer.await;

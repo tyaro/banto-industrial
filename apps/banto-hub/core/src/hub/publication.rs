@@ -7,7 +7,115 @@ use banto_core::BantoError;
 use banto_storage::storage_error;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// 経路全体の利用状況（§5.5 D3）。管理画面のセッションとイベント購読は数えない。
+#[derive(Default)]
+pub(crate) struct Activity {
+    pub(crate) rest: RecentKeys,
+    pub(crate) mcp: RecentKeys,
+    pub(crate) websocket: Subscriptions,
+    pub(crate) grpc: Subscriptions,
+}
+
+#[derive(Default)]
+pub(crate) struct Subscriptions(Arc<AtomicUsize>);
+
+impl Subscriptions {
+    pub(crate) fn track(&self, count: usize) -> SubscriptionGuard {
+        self.0.fetch_add(count, Ordering::Relaxed);
+        SubscriptionGuard {
+            total: self.0.clone(),
+            count,
+        }
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// WS は同一 id の購読を上書きできるので差分だけを足す。切断・失効・タスクの中止は Drop で戻す。
+pub(crate) struct SubscriptionGuard {
+    total: Arc<AtomicUsize>,
+    count: usize,
+}
+impl SubscriptionGuard {
+    pub(crate) fn set(&mut self, count: usize) {
+        if count > self.count {
+            self.total.fetch_add(count - self.count, Ordering::Relaxed);
+        } else if count < self.count {
+            self.total.fetch_sub(self.count - count, Ordering::Relaxed);
+        }
+        self.count = count;
+    }
+}
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+pub(crate) const RECENT_WINDOW: Duration = Duration::from_secs(300);
+const MAX_RECENT_KEYS: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct RecentKeys(Mutex<SeenKeys>);
+
+#[derive(Default)]
+struct SeenKeys {
+    last: HashMap<i64, Instant>,
+    skipped: Option<Instant>,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecentCount {
+    count: usize,
+    lower_bound: bool,
+}
+
+impl RecentKeys {
+    /// last_used_at は経路の区別がない。Hub 起動後に認証したキーの ID と単調時刻だけを記録。
+    pub(crate) fn record(&self, id: i64) {
+        self.0
+            .lock()
+            .expect("recent keys lock poisoned")
+            .record(id, Instant::now());
+    }
+    pub(crate) fn count(&self) -> RecentCount {
+        self.0
+            .lock()
+            .expect("recent keys lock poisoned")
+            .count(Instant::now())
+    }
+}
+impl SeenKeys {
+    fn record(&mut self, id: i64, now: Instant) {
+        if self.last.len() >= MAX_RECENT_KEYS && !self.last.contains_key(&id) {
+            self.prune(now);
+            if self.last.len() >= MAX_RECENT_KEYS {
+                self.skipped = Some(now);
+                return;
+            }
+        }
+        self.last.insert(id, now);
+    }
+    fn prune(&mut self, now: Instant) {
+        self.last
+            .retain(|_, time| now.duration_since(*time) < RECENT_WINDOW);
+    }
+    fn count(&mut self, now: Instant) -> RecentCount {
+        self.prune(now);
+        RecentCount {
+            count: self.last.len(),
+            lower_bound: self
+                .skipped
+                .is_some_and(|time| now.duration_since(time) < RECENT_WINDOW),
+        }
+    }
+}
 
 /// REST は WebSocket と共通。MQTT は発行側。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, sqlx::Type)]
@@ -161,7 +269,7 @@ impl CollectorManager {
 }
 
 /// PUT は全経路を指定する。省略や未知の経路を意図せず公開として扱わない。
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     opcua: bool,
@@ -211,6 +319,15 @@ pub(crate) struct GroupPublication {
     writable_tag_count: i64,
     mqtt_retained_deletion_count: i64,
     mqtt_retained_unavailable_count: i64,
+}
+
+/// 画面で確認した設定と件数。購読数など刻々と変わる情報では競合にしない。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExpectedPublication {
+    configured: Settings,
+    tag_count: i64,
+    writable_tag_count: i64,
 }
 
 async fn read_group(
@@ -267,6 +384,7 @@ impl CollectorManager {
         &self,
         id: i64,
         requested: Settings,
+        expected: Option<ExpectedPublication>,
         actor: &AuditActor,
     ) -> Result<(GroupPublication, bool), BantoError> {
         // catalog の再読込と差し替えの順を揃える。グループ削除との競合は
@@ -278,6 +396,13 @@ impl CollectorManager {
             .await
             .map_err(storage_error)?;
         let (mut result, mut stops) = read_group(&mut tx, id).await?;
+        if expected.is_some_and(|saved| {
+            saved.configured != result.configured
+                || saved.tag_count != result.tag_count
+                || saved.writable_tag_count != result.writable_tag_count
+        }) {
+            return Err(BantoError::Conflict {message:"公開設定または対象のタグ数が変わりました。最新の内容を確認してからやり直してください。".into(),current:None});
+        }
         let mut changed = Vec::new();
         for (route, publish) in requested.routes() {
             if publish && stops.remove(&route) {
@@ -359,5 +484,49 @@ impl CollectorManager {
         self.revision_tx.send_replace(revision);
         result.configured = requested;
         Ok((result, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recent_key_counts_are_distinct_bounded_and_expire() {
+        let now = Instant::now();
+        let mut seen = SeenKeys::default();
+        for id in 0..MAX_RECENT_KEYS as i64 {
+            seen.record(id, now);
+        }
+        let later = now + Duration::from_secs(1);
+        seen.record(0, later);
+        assert_eq!(
+            seen.count(later),
+            RecentCount {
+                count: MAX_RECENT_KEYS,
+                lower_bound: false
+            }
+        );
+        seen.record(MAX_RECENT_KEYS as i64, later);
+        assert_eq!(
+            seen.count(later),
+            RecentCount {
+                count: MAX_RECENT_KEYS,
+                lower_bound: true
+            }
+        );
+        assert_eq!(
+            seen.count(now + RECENT_WINDOW),
+            RecentCount {
+                count: 1,
+                lower_bound: true
+            }
+        );
+        assert_eq!(
+            seen.count(later + RECENT_WINDOW),
+            RecentCount {
+                count: 0,
+                lower_bound: false
+            }
+        );
     }
 }

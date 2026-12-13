@@ -879,8 +879,15 @@ impl TagServiceTrait for GrpcService {
         // 250ms ごとに評価し、送るものがあればそれを 1 つ出す。収集の状態の
         // 送り手が消えたら終わる。送信・切断・再検証は `drive_stream`（#442）。
         let source = futures_util::stream::unfold(
-            (tick, runtime_rx, subscription, manager, ctx),
-            |(mut tick, mut runtime_rx, mut subscription, manager, ctx)| async move {
+            (
+                tick,
+                runtime_rx,
+                subscription,
+                manager,
+                ctx,
+                self.manager.publication_activity.grpc.track(1),
+            ),
+            |(mut tick, mut runtime_rx, mut subscription, manager, ctx, active)| async move {
                 loop {
                     tokio::select! {
                         _ = tick.tick() => {}
@@ -912,7 +919,10 @@ impl TagServiceTrait for GrpcService {
                         Some(&ctx),
                     ) {
                         let batch = to_proto_value_batch(now_ms, values);
-                        return Some((batch, (tick, runtime_rx, subscription, manager, ctx)));
+                        return Some((
+                            batch,
+                            (tick, runtime_rx, subscription, manager, ctx, active),
+                        ));
                     }
                 }
             },
@@ -1076,6 +1086,14 @@ impl GrpcServer {
             service,
             running: AsyncMutex::new(None),
         }
+    }
+
+    pub(crate) async fn running(&self) -> bool {
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     /// 現在の設定を即時反映する: 実行中インスタンスがあれば止め、

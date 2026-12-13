@@ -1199,6 +1199,7 @@ impl HubRuntime {
                 rate_limiter,
                 profile_id,
             )
+            .layer(axum::Extension(opcua.clone()))
             .merge(opcua_admin)
             .merge(static_router::<FrontendAssets>()),
         );
@@ -4435,6 +4436,7 @@ mod tests {
                         "opcua":opcua,"rest":true,"grpc":true,"mcp":true,"mqtt":true
                     }))
                     .unwrap(),
+                    None,
                     &crate::audit::AuditActor::account("testadmin", 1, None, "admin"),
                 )
                 .await
