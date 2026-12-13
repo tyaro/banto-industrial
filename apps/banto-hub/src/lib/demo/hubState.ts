@@ -17,6 +17,12 @@ import type {
 	TagDataType,
 	TagInput
 } from '#lib/banto/tagRegistryAdmin.js';
+import {
+	publicationRoutes,
+	publicationExpectation,
+	type GroupPublication,
+	type PublicationSettings
+} from '#lib/banto/groupPublication.js';
 import { demoDrivers } from './hubDrivers';
 import { seedConnections, seedGroups, seedTags } from './hubSeed';
 
@@ -71,6 +77,7 @@ export class HubRegistry {
 	connections: PlcConnection[] = seedConnections();
 	groups: CollectionGroup[] = seedGroups();
 	tags: Tag[] = seedTags();
+	readonly #publication = new Map<number, PublicationSettings>();
 	readonly drivers: DriverInfo[] = demoDrivers();
 	revision = 1;
 	/**
@@ -96,6 +103,52 @@ export class HubRegistry {
 
 	connection(id: number): PlcConnection | undefined {
 		return this.connections.find((c) => c.id === id);
+	}
+
+	publication(id: number): GroupPublication {
+		if (!this.group(id)) throw new DemoNotFoundError('collection-groups', id);
+		const tags = this.tags.filter((t) => t.collectionGroupId === id);
+		const defaults = { rest: true, grpc: true, mcp: true, mqtt: true, opcua: true };
+		return {
+			groupId: id,
+			configured: { ...(this.#publication.get(id) ?? defaults) },
+			filtersApplied: defaults,
+			writeFiltersApplied: ['rest', 'grpc', 'mcp'],
+			tagCount: tags.length,
+			writableTagCount: tags.filter((t) => t.writable).length,
+			mqttRetainedDeletionCount: 0,
+			mqttRetainedUnavailableCount: 0,
+			activity: {
+				websocketSubscriptions: 0,
+				grpcSubscriptions: 0,
+				restRecentKeys: { count: 0, lowerBound: false },
+				mcpRecentKeys: { count: 0, lowerBound: false },
+				windowSeconds: 300,
+				grpcRunning: false,
+				mqttRunning: false,
+				mqttConnected: false,
+				opcuaState: 'stopped'
+			}
+		};
+	}
+
+	setPublication(id: number, next: PublicationSettings, expected: string | null): GroupPublication {
+		const current = this.publication(id);
+		if (
+			!next ||
+			Object.keys(next).length !== publicationRoutes.length ||
+			publicationRoutes.some((route) => typeof next[route] !== 'boolean')
+		)
+			throw new DemoValidationError([
+				{ field: 'configured', message: '5 経路すべてを指定してください' }
+			]);
+		if (expected !== null && expected !== publicationExpectation(current))
+			throw new DemoConflictError('公開設定が変わりました。最新の状態を確認してください。');
+		if (publicationRoutes.some((route) => current.configured[route] !== next[route])) {
+			this.#publication.set(id, { ...next });
+			this.#changed();
+		}
+		return this.publication(id);
 	}
 
 	group(id: number): CollectionGroup | undefined {
@@ -161,6 +214,7 @@ export class HubRegistry {
 		const groupIds = new Set(this.groups.filter((g) => g.plcConnectionId === id).map((g) => g.id));
 		const deletedTags = this.tags.filter((t) => groupIds.has(t.collectionGroupId)).length;
 		this.tags = this.tags.filter((t) => !groupIds.has(t.collectionGroupId));
+		for (const groupId of groupIds) this.#publication.delete(groupId);
 		this.groups = this.groups.filter((g) => !groupIds.has(g.id));
 		this.connections = this.connections.filter((c) => c.id !== id);
 		this.#changed();
@@ -229,6 +283,7 @@ export class HubRegistry {
 		if (!this.group(id)) throw new DemoNotFoundError('collection-groups', id);
 		const deletedTags = this.tags.filter((t) => t.collectionGroupId === id).length;
 		this.tags = this.tags.filter((t) => t.collectionGroupId !== id);
+		this.#publication.delete(id);
 		this.groups = this.groups.filter((g) => g.id !== id);
 		this.#changed();
 		return { deletedTags };
