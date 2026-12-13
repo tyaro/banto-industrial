@@ -154,11 +154,14 @@ temp-scada の段階 3 §4 の形をそのまま使う。
 
 警報サーバーは同じ PC または別 PC の Hub に参加する。利用者とパスワードを管理するのは Hub。警報の判定や API キーの照合は警報サーバーで続ける。
 
-1. 旧版のデータフォルダは保管する。新しいフォルダで始める。参加用の DB は上流の `0001`〜`0006` と警報の `0101`〜`0108` で作る。旧 DB は起動と復元で拒否する。旧版の履歴、定義、API キーは自動移行しない。
-2. [Hub の発行元](../../apps/banto-hub/README.md)を準備し、ロックダウン後に管理者でログインする。既定サービスの TLS で `POST /api/identity/apps` に `{"aud":"alarm:00112233aabbccdd","label":"警報"}` のようにインスタンス固有の宛先を登録する。管理 API にはセッションと `X-Banto-Client` が必要。応答の `secret` は一度だけ受け取れる。
-3. 警報サービスを停止し、管理者として `banto-alarm-server join-identity --aud alarm:00112233aabbccdd --username owner` を実行する。別 PC の Hub では[指紋の照合手順](../common-auth/common-auth-design.md#別-pc-から参加する)に従い、接続先、発行元 ID、2 つの指紋も指定する。宛先と管理者名は現場の値に替える。標準入力にアプリの秘密、Hub の管理者パスワードの順で渡す。引数や設定例に秘密を書かない。管理者の新規ログインを確認し、参加資格を保護されたデータフォルダの `identity.json` に保存する。パスワードは保存しない。
-4. Hub で `GET /api/identity/apps/{aud}/permissions` を確認し、`PUT /api/identity/accounts/{id}/permissions` で対象利用者に `kind` が `alarm` の権限を割り当てる。本文には必要な `permissions` の全一覧と利用者の現在の `version` を含める。管理者にも必要な警報権限を明示する。
-5. 警報サービスを起動する。参加資格と DB の記録が一致しないときは人のログインを停止する。復元後に組が変わった場合は再度参加する。未参加でも匿名の管理者は作らない。LAN からは TLS で接続する。
+1. **切替前に停止して控えを取る。** Windows サービスとコンソールを停止する。登録された実行ファイルのパス、旧版の実行ファイル、既定の設定ファイル、そこから参照する旧データフォルダ全体（DB と付随ファイルを含む）を保護された場所に保存する。旧版の履歴・定義・API キーは自動移行しない。新しい参加用 DB は上流の `0001`〜`0006` と警報の `0101`〜`0108` で作る。旧方式の DB は起動と復元で拒否する。
+2. **サービスと参加先を揃える。** 管理者が空の新規フォルダを用意し、所有者を Administrators、アクセス許可を SYSTEM と Administrators のみにして継承とリンクを避ける。サービスが読む既定の `%ProgramData%\BantoAlarmServer\banto-alarm-server.toml` の先頭（`[hub]` などの表より前）に、例えば `data_dir = 'C:\ProgramData\BantoAlarmServer\joined'` と実際の絶対パスを設定する。既存の `data_dir` があれば置き換える。設定ファイルの保護も維持する。`prepare-place` は任意の `data_dir` を作らない。
+3. **参加前に確認する。** サービス用の新版で `banto-alarm-server check` を実行し、終了コード 0、表示された「データのフォルダ」が新しい場所、`db-state=new-db` であることを確かめる。不一致なら参加せず設定を直す。`check` と `join-identity` はどちらも `--config` と `--data-dir` を付けない。サービスはこれらの引数を引き継がない。
+4. [Hub の発行元](../../apps/banto-hub/README.md)を準備し、ロックダウン後に管理者でログインする。既定サービスの TLS で `POST /api/identity/apps` に `{"aud":"alarm:00112233aabbccdd","label":"警報"}` のようにインスタンス固有の宛先を登録する。管理 API にはセッションと `X-Banto-Client` が必要。応答の `secret` は一度だけ受け取れる。
+5. 警報サービスを停止したまま、管理者として `banto-alarm-server join-identity --aud alarm:00112233aabbccdd --username owner` を実行する。別 PC の Hub では[指紋の照合手順](../common-auth/common-auth-design.md#別-pc-から参加する)に従い、接続先、発行元 ID、2 つの指紋も指定する。宛先と管理者名は現場の値に替える。標準入力にアプリの秘密、Hub の管理者パスワードの順で渡す。引数や設定例に秘密を書かない。管理者の新規ログインを確認し、参加資格を保護されたデータフォルダの `identity.json` に保存する。パスワードは保存しない。
+6. Hub で `GET /api/identity/apps/{aud}/permissions` を確認し、`PUT /api/identity/accounts/{id}/permissions` で対象利用者に `kind` が `alarm` の権限を割り当てる。本文には必要な `permissions` の全一覧と利用者の現在の `version` を含める。管理者にも必要な警報権限を明示する。
+7. 新しいフォルダに `alarm-server.db` と `identity.json` があることと、再度の `check` で同じパスを確認する。登録先が新版であることを確かめてサービスを起動し、Hub の利用者で警報サーバーにログインして `GET /api/auth/identity` の本人と権限を確認する。起動や死活確認だけでは参加の成功は分からない。資格と DB の記録が一致しないときは利用者のログインが停止する。LAN からは TLS で接続する。
+8. 戻す場合はサービスを停止し、新しいデータを別に保管した上で旧版の実行ファイル・旧設定・旧データを一組で元の場所に戻す。登録先と設定が旧構成を指すことを確かめて再起動する。新旧の DB と資格ファイルを組み替えない。
 
 ### P4a の認証と I3 の変更
 
