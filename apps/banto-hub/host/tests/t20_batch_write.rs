@@ -156,10 +156,11 @@ fn internal_tag_input(name: &str, group_id: i64, data_type: &str) -> TagInput {
         data_type: data_type.to_string(),
         string_length: None,
         string_encoding: "utf8".to_string(),
-        raw_lo: None,
-        raw_hi: None,
-        eng_lo: None,
-        eng_hi: None,
+        // internal タグは設定を持てるが工学値をそのまま保存する（#1542）。
+        raw_lo: Some(0.0),
+        raw_hi: Some(100.0),
+        eng_lo: Some(0.0),
+        eng_hi: Some(10.0),
         unit: None,
         decimals: 0,
         enabled: true,
@@ -1344,32 +1345,27 @@ async fn create_internal_tag(
     )
 }
 
-/// 2026-09-05 レビュー対応(修正1)の回帰ガード: commit フェーズに入る前に
-/// バッチの全エントリをまとめて `record` していた旧実装は、`tag_row` 読み
-/// 込み失敗などで実際には書き込みを試みなかったエントリの分まで
-/// レート制限バジェットを消費してしまう false rate limiting だった。この
-/// テストは、バッチ内の1エントリ(`a`)がコミット中に(`insert_pending` の
-/// **前**で)失敗しても、そのエントリの分は `record` されない(=グローバル
-/// カウンタが1件分しか進まない)ことを、他の手段では観測できない
-/// レート制限カウンタの状態を「次の書き込みが通るか」で外部から決定的に
-/// 確認する:
-///
-/// 1. グローバル上限(既定30)をあと2件で埋まる28件まで単票書き込みで消費
-///    しておく。
-/// 2. `a`(このバッチで書けるはずのタグ)の行を DB から直接 DELETE して、
-///    catalog キャッシュ(`tag_map`)には残るが実体は無い状態を作る -
-///    commit フェーズの `tag_row` 読み込み(`TagService::get`)がここで
-///    失敗し、`insert_pending`/`record` に到達しない。
-/// 3. `[a, b]` をバッチ書き込みする - `a` は Internal で失敗、`b` は正常に
-///    成功して record される。
-/// 4. もし record がバッチ全体で2回(a・b 両方分)消費されていたら
-///    グローバルカウンタは 28+2=30 に達し、次の単票書き込み(`d`)は
-///    即座に 429 になる。record が `b` の1回分だけ(正しい実装)なら
-///    28+1=29 のままなので `d` は成功し(29→30)、その次(`e`)で初めて
-///    429 になる。
+/// #1525: catalog に残った削除済みのタグは事前照合で拒否し、全件未消費。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_tag_aborts_the_batch_without_consuming_the_rate_budget() {
+    check_internal_batch_budget(true).await;
+}
+
+/// commit 段階の監査失敗はその項目だけを拒否し、成功した項目の分だけ消費する。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn record_only_happens_for_entries_that_actually_reach_insert_pending() {
-    let app = test_app("record-timing").await;
+    check_internal_batch_budget(false).await;
+}
+
+// どちらも scaling を設定した内部タグを単票・一括で書く。内部タグの catalog は
+// 実効 scaling が常に None なので、DB の設定値をそのまま比べると誤って拒否される。
+async fn check_internal_batch_budget(delete_tag: bool) {
+    let app = test_app(if delete_tag {
+        "missing-tag"
+    } else {
+        "record-timing"
+    })
+    .await;
     app.write_control.enable();
 
     // T6-2: `mem`(internal タグ用の予約接続)は実バイナリが起動時に自動
@@ -1467,13 +1463,23 @@ async fn record_only_happens_for_entries_that_actually_reach_insert_pending() {
         assert_eq!(status, StatusCode::OK, "{body:?}");
     }
 
-    // 2. `a` の行を DB から直接消す(catalog キャッシュには残ったまま) -
-    // commit フェーズの tag_row 読み込みがここで失敗する。
-    sqlx::query("DELETE FROM tags WHERE id = ?")
-        .bind(tag_a)
+    if delete_tag {
+        sqlx::query("DELETE FROM tags WHERE id = ?")
+            .bind(tag_a)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    } else {
+        // テスト専用 DB で a の監査だけ失敗させる。b の監査・書き込みは続く。
+        sqlx::query(
+            "CREATE TRIGGER refuse_a BEFORE INSERT ON hub_write_audit
+             WHEN NEW.external_name_snapshot = 'mem.t20-rate.a'
+             BEGIN SELECT RAISE(ABORT, 'audit failure for a'); END",
+        )
         .execute(&app.pool)
         .await
         .unwrap();
+    }
 
     // 3. [a, b] をバッチ書き込みする。
     let (status, body) = v1_post(
@@ -1492,27 +1498,34 @@ async fn record_only_happens_for_entries_that_actually_reach_insert_pending() {
     let writes = body["writes"].as_array().unwrap();
     assert_eq!(writes[0]["tag"], name_a);
     assert_eq!(writes[0]["ok"], false, "{body:?}");
-    assert_eq!(writes[0]["error"], "internal");
     assert_eq!(writes[1]["tag"], name_b);
-    assert_eq!(writes[1]["ok"], true, "{body:?}");
+    if delete_tag {
+        assert_eq!(writes[0]["error"], "write_target_changed", "{body:?}");
+        assert_eq!(writes[1]["ok"], false);
+        assert_eq!(writes[1]["error"], "batch_aborted");
+    } else {
+        assert_eq!(writes[0]["error"], "audit_write_failed", "{body:?}");
+        assert_eq!(writes[1]["ok"], true, "{body:?}");
+    }
 
-    // 4. record が `b` の1回分だけなら(28+1=29)、`d` はまだ成功する。
-    let (status, body) = v1_post(
-        &app.router,
-        &format!("/api/v1/values/{name_d}"),
-        &key,
-        json!({ "v": 1 }),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "if `a`'s failed commit had also been recorded, the global budget would already be \
-         exhausted here (28 + 2) instead of 28 + 1 - this write proves only `b` was recorded: \
-         {body:?}"
-    );
+    // 28 件から、事前拒否なら 2 件、b だけ成功なら 1 件の余裕が残る。
+    let remaining = if delete_tag {
+        vec![&name_b, &name_d]
+    } else {
+        vec![&name_d]
+    };
+    for name in remaining {
+        let (status, body) = v1_post(
+            &app.router,
+            &format!("/api/v1/values/{name}"),
+            &key,
+            json!({ "v": 1 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body:?}");
+    }
 
-    // 29→30 まで来たので、次の `e` でちょうどグローバル上限に達する。
+    // どちらもここで 30 件。次の書き込みで初めて 429。
     let (status, body) = v1_post(
         &app.router,
         &format!("/api/v1/values/{name_e}"),

@@ -701,6 +701,36 @@ pub enum BrokerError {
     InvalidSettings { connection_id: i64, reason: String },
 }
 
+/// A catalog generation captured when a write was prepared. The publisher
+/// increments the counter before replacing the catalog, including on rollback.
+#[derive(Clone)]
+pub struct WriteGeneration {
+    epoch: Arc<AtomicU64>,
+    observed: u64,
+}
+
+impl WriteGeneration {
+    pub fn capture(epoch: Arc<AtomicU64>) -> Self {
+        let observed = epoch.load(Ordering::SeqCst);
+        Self { epoch, observed }
+    }
+
+    pub fn observed(&self) -> u64 {
+        self.observed
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.epoch.load(Ordering::SeqCst) == self.observed
+    }
+}
+
+/// Constraints checked by the broker at dispatch, after the queue wait.
+/// Some callers explicitly confirm a fixed target independent of catalog changes.
+pub struct WriteExpectation {
+    pub target: WriteTargetFingerprint,
+    pub generation: Option<WriteGeneration>,
+}
+
 /// One thing a broker task can be asked to do, paired with where to send the
 /// result. Read, Diagnose and ReadClock are read-only; this is the read/write safety boundary a
 /// caller relies on: a caller that only ever gets a [`ReadOnlyHandle`] can
@@ -739,11 +769,8 @@ enum Job {
     },
     Write {
         items: Vec<WriteItem>,
-        /// #1280: the write target the caller confirmed
-        /// ([`BrokerHandle::write_expecting_target`]). The task compares it
-        /// with its own session's fingerprint right before handing the items
-        /// to the session; `None` (every external write) is not compared.
-        expected: Option<WriteTargetFingerprint>,
+        /// Checked immediately before handing the entire job to the session.
+        expected: Option<WriteExpectation>,
         respond_to: oneshot::Sender<WriteOutcome>,
     },
     /// Writes the PLC clock, so only a full [`BrokerHandle`] can send it.
@@ -1114,13 +1141,30 @@ impl BrokerHandle {
         items: Vec<WriteItem>,
         expected: WriteTargetFingerprint,
     ) -> WriteOutcome {
+        self.write_checked(
+            items,
+            WriteExpectation {
+                target: expected,
+                generation: None,
+            },
+        )
+        .await
+    }
+
+    /// Like [`Self::write_expecting_target`], with an optional catalog generation.
+    /// A change while the job waits refuses every item, even on the same session.
+    pub async fn write_checked(
+        &self,
+        items: Vec<WriteItem>,
+        expected: WriteExpectation,
+    ) -> WriteOutcome {
         self.submit_write(items, Some(expected)).await
     }
 
     async fn submit_write(
         &self,
         items: Vec<WriteItem>,
-        expected: Option<WriteTargetFingerprint>,
+        expected: Option<WriteExpectation>,
     ) -> WriteOutcome {
         let (respond_to, rx) = oneshot::channel();
         self.tx
@@ -2253,8 +2297,19 @@ async fn run_broker_task(
                     Job::Write { items, expected, respond_to } => {
                         // #1280: compared here, in the task, right before the
                         // session gets the items (module `write_target`).
-                        if expected.is_some() && expected != write_target {
-                            let refused = items.iter().map(|_| Err(target_changed(connection_id))).collect();
+                        let refusal = expected.and_then(|expected| {
+                            if Some(&expected.target) != write_target.as_ref() {
+                                Some(target_changed(connection_id))
+                            } else if expected.generation.is_some_and(|g| !g.is_current()) {
+                                Some(ItemError::TargetChanged(format!(
+                                    "接続 {connection_id} への書き込みを準備した後で設定の反映または運転の切り替えがありました"
+                                )))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(error) = refusal {
+                            let refused = vec![Err(error); items.len()];
                             let _ = respond_to.send(Ok(refused));
                             continue;
                         }
@@ -2977,6 +3032,26 @@ mod tests {
             .await
             .expect("write");
         assert_eq!(sent, vec![Ok(())]);
+        assert_eq!(plc.word("D0"), Some(1));
+
+        // 同じ接続でも、準備したときの catalog が反映済みでなくなれば送らない。
+        let epoch = Arc::new(AtomicU64::new(0));
+        let generation = WriteGeneration::capture(epoch.clone());
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let refused = handle
+            .write_checked(
+                vec![witem("D0", 2.0)],
+                WriteExpectation {
+                    target: old_target.clone(),
+                    generation: Some(generation),
+                },
+            )
+            .await
+            .expect("write");
+        assert!(matches!(
+            refused.as_slice(),
+            [Err(ItemError::TargetChanged(_))]
+        ));
         assert_eq!(plc.word("D0"), Some(1));
 
         // 違う書き込み先: 送らない(項目ごとの TargetChanged、接続は保つ)。
