@@ -2,12 +2,16 @@
 //! 管理画面は従来どおり全タグを見る。外部の各経路への適用は段 1b〜1d。
 
 use super::{CollectorManager, TagEntry, TagMap};
+use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
 use banto_core::BantoError;
+use banto_storage::storage_error;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// REST は WebSocket と共通。MQTT は発行側。
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, sqlx::Type)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "TEXT", rename_all = "lowercase")]
 pub enum Route {
     Opcua,
@@ -74,5 +78,174 @@ impl CollectorManager {
             route,
             revision: inner.revision,
         }
+    }
+}
+
+/// PUT は全経路を指定する。省略や未知の経路を意図せず公開として扱わない。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    opcua: bool,
+    rest: bool,
+    grpc: bool,
+    mcp: bool,
+    mqtt: bool,
+}
+
+impl Settings {
+    // 段 1a は保存のみ。各経路に適用する段でその経路の値を変える。
+    pub(crate) const FILTERS_APPLIED: Self = Self {
+        opcua: false,
+        rest: false,
+        grpc: false,
+        mcp: false,
+        mqtt: false,
+    };
+
+    fn from_stops(stops: &HashSet<Route>) -> Self {
+        Self {
+            opcua: !stops.contains(&Route::Opcua),
+            rest: !stops.contains(&Route::Rest),
+            grpc: !stops.contains(&Route::Grpc),
+            mcp: !stops.contains(&Route::Mcp),
+            mqtt: !stops.contains(&Route::Mqtt),
+        }
+    }
+
+    fn routes(self) -> [(Route, bool); 5] {
+        [
+            (Route::Opcua, self.opcua),
+            (Route::Rest, self.rest),
+            (Route::Grpc, self.grpc),
+            (Route::Mcp, self.mcp),
+            (Route::Mqtt, self.mqtt),
+        ]
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GroupPublication {
+    group_id: i64,
+    configured: Settings,
+    tag_count: i64,
+    writable_tag_count: i64,
+}
+
+async fn read_group(
+    conn: &mut sqlx::SqliteConnection,
+    id: i64,
+) -> Result<(GroupPublication, HashSet<Route>), BantoError> {
+    let (tag_count, writable_tag_count) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(t.id), COUNT(CASE WHEN t.writable = 1 THEN t.id END)
+         FROM collection_groups g LEFT JOIN tags t ON t.collection_group_id = g.id
+         WHERE g.id = ? GROUP BY g.id",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(storage_error)?
+    .ok_or_else(|| BantoError::NotFound {
+        resource: "collection_groups".into(),
+        id: id.to_string(),
+    })?;
+    let stops: HashSet<Route> =
+        sqlx::query_scalar("SELECT route FROM hub_group_publication WHERE group_id = ?")
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(storage_error)?
+            .into_iter()
+            .collect();
+    Ok((
+        GroupPublication {
+            group_id: id,
+            configured: Settings::from_stops(&stops),
+            tag_count,
+            writable_tag_count,
+        },
+        stops,
+    ))
+}
+
+impl CollectorManager {
+    pub(crate) async fn group_publication(&self, id: i64) -> Result<GroupPublication, BantoError> {
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let (result, _) = read_group(&mut tx, id).await?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(result)
+    }
+
+    /// 保存と監査を一緒に確定し、その直後（await なし）に見え方を差し替える。
+    /// 呼び手は切断されても処理が続くように DetachedTasks で実行する。
+    pub(crate) async fn replace_group_publication(
+        &self,
+        id: i64,
+        requested: Settings,
+        actor: &AuditActor,
+    ) -> Result<(GroupPublication, bool), BantoError> {
+        // catalog の再読込と差し替えの順を揃える。グループ削除との競合は
+        // DB の書き手を確保してから存在を確かめ、削除側のトリガーと直列化する。
+        let _guard = self.rebuild_lock.lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage_error)?;
+        let (mut result, mut stops) = read_group(&mut tx, id).await?;
+        let mut changed = Vec::new();
+        for (route, publish) in requested.routes() {
+            if publish && stops.remove(&route) {
+                sqlx::query("DELETE FROM hub_group_publication WHERE group_id = ? AND route = ?")
+                    .bind(id)
+                    .bind(route)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage_error)?;
+            } else if !publish && stops.insert(route) {
+                sqlx::query("INSERT INTO hub_group_publication(group_id, route) VALUES(?, ?)")
+                    .bind(id)
+                    .bind(route)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage_error)?;
+            } else {
+                continue;
+            }
+            changed.push(route);
+        }
+        if changed.is_empty() {
+            tx.commit().await.map_err(storage_error)?;
+            return Ok((result, false));
+        }
+
+        let detail = serde_json::json!({
+            "changedRoutes": changed, "before": result.configured, "after": requested,
+            "tagCount": result.tag_count, "writableTagCount": result.writable_tag_count,
+        });
+        record_on_sqlite(
+            &mut tx,
+            &AuditEntry::by(
+                Some(actor),
+                "rest",
+                "update",
+                "group_publication",
+                Some(&id.to_string()),
+                Some(detail),
+                "ok",
+            ),
+        )
+        .await?;
+        tx.commit().await.map_err(storage_error)?;
+
+        let revision = {
+            let mut inner = self.inner.lock().expect("hub state lock poisoned");
+            Arc::make_mut(&mut inner.publication).insert(id, stops);
+            inner.revision += 1;
+            inner.revision
+        };
+        self.revision_tx.send_replace(revision);
+        result.configured = requested;
+        Ok((result, true))
     }
 }

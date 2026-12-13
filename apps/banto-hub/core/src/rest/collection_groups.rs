@@ -6,6 +6,9 @@
 //! 親の `rest.rs` にある。どちらも `use super::{...}` で使う。外から使われるパス
 //! （`crate::rest::X`）は親の re-export で保つ。
 
+use crate::hub::publication::{GroupPublication, Settings};
+use banto_core::BantoError;
+
 use super::{
     commit_catalog_and_notify, default_payload_enabled, json, preflight_transaction,
     queue_pending_registry_change, record_write, registry_before, registry_change_should_queue,
@@ -389,4 +392,73 @@ pub(super) async fn collection_groups_delete(
         .await
         .map_err(RegistryMutationError::LiveApplyFailed)?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// 公開設定の保存と、実際にその経路での絞り込みを開始したかは分けて返す。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PublicationResponse {
+    #[serde(flatten)]
+    publication: GroupPublication,
+    filters_applied: Settings,
+}
+
+fn publication_response(publication: GroupPublication) -> Json<PublicationResponse> {
+    Json(PublicationResponse {
+        publication,
+        filters_applied: Settings::FILTERS_APPLIED,
+    })
+}
+
+pub(super) async fn publication_get(
+    State(state): State<TagRegistryState>,
+    Path(id): Path<i64>,
+) -> Result<Json<PublicationResponse>, ApiError> {
+    Ok(publication_response(
+        state.manager.group_publication(id).await?,
+    ))
+}
+
+pub(super) async fn publication_put(
+    State(state): State<TagRegistryState>,
+    Path(id): Path<i64>,
+    Extension(actor): Extension<AuditActor>,
+    headers: HeaderMap,
+    Json(settings): Json<Settings>,
+) -> Result<Response, ApiError> {
+    require_editor(
+        &state.auth,
+        &state.audit,
+        &headers,
+        "group_publication",
+        "PUT",
+        "/api/collection-groups/{id}/publication",
+    )
+    .await?;
+
+    // 収集の設定は変えない。保留の列や再起動を通さず、切断後も反映・通知まで終える。
+    let detached = state.manager.detached().clone();
+    let Some(task) = detached.spawn(async move {
+        let (publication, changed) = state
+            .manager
+            .replace_group_publication(id, settings, &actor)
+            .await?;
+        if changed {
+            state.controller.refresh_status();
+            let _ = state
+                .events
+                .send(banto_server::ServerEvent::ResourceChanged {
+                    resource: "collection_groups".into(),
+                });
+        }
+        Ok::<_, BantoError>(publication)
+    }) else {
+        return Ok(super::shutting_down_response());
+    };
+    let publication = task.await.map_err(|err| {
+        ApiError(BantoError::Other(format!(
+            "グループの公開設定の更新タスク: {err}"
+        )))
+    })??;
+    Ok(publication_response(publication).into_response())
 }

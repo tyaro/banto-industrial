@@ -12,6 +12,7 @@ GET /api/auth/identity
 GET /api/auth/status
 GET /api/collection-groups
 GET /api/collection-groups/{id}
+GET /api/collection-groups/{id}/publication
 GET /api/drivers
 GET /api/events
 GET /api/grpc-settings
@@ -104,6 +105,7 @@ POST /api/write-control/enable
 POST /mcp
 PUT /api/audit-log/config
 PUT /api/collection-groups/{id}
+PUT /api/collection-groups/{id}/publication
 PUT /api/collection/mode
 PUT /api/grpc-settings
 PUT /api/mqtt-settings
