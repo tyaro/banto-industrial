@@ -1,5 +1,5 @@
 //! 収集グループの経路別の公開設定（hub-access-simplification-design.md §5）。
-//! 管理画面は従来どおり全タグを見る。段 1c までで REST・WebSocket・gRPC・MCP に適用する。
+//! 管理画面は従来どおり全タグを見る。REST・WebSocket・gRPC・MCP・OPC UA に適用する。
 
 use super::{CollectorManager, TagEntry, TagMap};
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
@@ -159,7 +159,7 @@ pub(crate) struct Settings {
 impl Settings {
     // 読み取りを含めた経路全体への適用状況。
     pub(crate) const FILTERS_APPLIED: Self = Self {
-        opcua: false,
+        opcua: true,
         rest: true,
         grpc: true,
         mcp: true,

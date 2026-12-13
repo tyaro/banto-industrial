@@ -4413,7 +4413,7 @@ mod tests {
         })
         .await;
         let units_id = units_node(node("unitless")).await.expect("units node");
-        match read(units_id, AttributeId::Value).await.value {
+        match read(units_id.clone(), AttributeId::Value).await.value {
             Some(Variant::ExtensionObject(object)) => {
                 let info = object.inner_as::<EUInformation>().expect("EUInformation");
                 assert_eq!(info.display_name.text.as_ref(), "℃");
@@ -4424,6 +4424,80 @@ mod tests {
             read(node("unitless"), AttributeId::Value).await.status() == StatusCode::Good
         })
         .await;
+
+        // (c) 収集グループの公開停止。listener と同じ監視項目を保ったまま、
+        // タグと属性が一覧・読取りから消え、再公開で最新の内部値に戻る。
+        let publish = async |opcua: bool| {
+            hub.manager
+                .replace_group_publication(
+                    group.id,
+                    serde_json::from_value(serde_json::json!({
+                        "opcua":opcua,"rest":true,"grpc":true,"mcp":true,"mqtt":true
+                    }))
+                    .unwrap(),
+                    &crate::audit::AuditActor::account("testadmin", 1, None, "admin"),
+                )
+                .await
+                .expect("update OPC UA publication");
+        };
+        // banto-opcua は再登録時のため空になったフォルダー自体は残す。
+        let children = || async {
+            let result = session
+                .browse(
+                    &[BrowseDescription {
+                        node_id: NodeId::new(namespace, "mem.opcua-group"),
+                        browse_direction: BrowseDirection::Forward,
+                        reference_type_id: ReferenceTypeId::HasComponent.into(),
+                        include_subtypes: false,
+                        result_mask: 63,
+                        ..Default::default()
+                    }],
+                    0,
+                    None,
+                )
+                .await
+                .expect("Browse group");
+            result[0].references.iter().flatten().count()
+        };
+        assert_eq!(children().await, 2);
+        publish(false).await;
+        let removed = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("removal DataChange timeout")
+            .expect("subscription closed");
+        assert_eq!(removed.status(), StatusCode::BadNodeIdUnknown);
+        until("the group is empty", || async { children().await == 0 }).await;
+        for hidden in [node("commented"), node("unitless"), units_id] {
+            assert_eq!(
+                read(hidden, AttributeId::Value).await.status(),
+                StatusCode::BadNodeIdUnknown
+            );
+        }
+        set_values(3.0);
+        assert!(hub
+            .manager
+            .published(crate::hub::Route::Rest)
+            .get("mem.opcua-group.commented")
+            .is_some());
+        // 非公開中に内部で値が動いても、複数の同期周期にわたり監視へは流さない。
+        assert!(
+            tokio::time::timeout(Duration::from_millis(750), receiver.recv())
+                .await
+                .is_err()
+        );
+        publish(true).await;
+        let restored = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("republish DataChange timeout")
+            .expect("subscription closed");
+        assert_eq!(restored.status(), StatusCode::Good);
+        assert_eq!(restored.value, Some(Variant::Double(3.0)));
+        until("both tags return", || async { children().await == 2 }).await;
+        assert_eq!(
+            read(node("commented"), AttributeId::Value).await.value,
+            Some(Variant::Double(3.0))
+        );
+        assert!(units_node(node("unitless")).await.is_some());
 
         session.disconnect().await.expect("disconnect");
         task.abort();

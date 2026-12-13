@@ -63,7 +63,7 @@ async fn editor_replaces_publication_once_without_rebuilding_the_collection() {
     assert_eq!(saved["writeFiltersApplied"], json!(["rest", "grpc", "mcp"]));
     assert_eq!(
         saved["filtersApplied"],
-        json!({"opcua":false,"rest":true,"grpc":true,"mcp":true,"mqtt":false})
+        json!({"opcua":true,"rest":true,"grpc":true,"mcp":true,"mqtt":false})
     );
     assert_eq!(admin_get(&env.router, &path, editor).await.1, saved);
     assert_eq!(*revisions.borrow_and_update(), before + 1);
