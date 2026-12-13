@@ -109,4 +109,34 @@ async fn heartbeats_list_is_all_for_admin_and_scope_filtered_for_api_keys() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let path = format!("/api/collection-groups/{}/publication", group["id"]);
+    let (status, _) = super::common::admin_put(
+        router,
+        &path,
+        token,
+        json!({"rest":false,"grpc":true,"mcp":true,"mqtt":true,"opcua":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        v1_get(router, scoped["key"].as_str().unwrap(), "/api/heartbeats")
+            .await
+            .1,
+        json!([])
+    );
+    assert_eq!(admin_get(router, "/api/heartbeats", token).await.1, all);
+
+    // 公開停止後も write スコープが足りなければ、存在の照合より前に拒否する。
+    for (url, body) in [
+        ("/api/v1/values/hb-line.g.alive2", json!({"v":1})),
+        (
+            "/api/v1/values/batch",
+            json!({"writes":[{"tag":"hb-line.g.alive2","v":1}]}),
+        ),
+    ] {
+        let (status, result) = admin_post(router, url, reader["key"].as_str().unwrap(), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{result}");
+        assert_eq!(result["error"], "missing_write_scope");
+    }
 }

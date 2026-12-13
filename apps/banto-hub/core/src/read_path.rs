@@ -191,6 +191,10 @@ pub(crate) async fn execute_read_now_in(
         .await
         .map_err(map_registry_error)?;
 
+    // catalog の適用待ちで DB 側だけ非公開グループへ移った場合も値を読まない。
+    if !map.group_visible(tag_row.collection_group_id) {
+        return Err(ReadNowRejection::NotFound);
+    }
     let spec = build_plc_read_spec(manager.registry(), &conn, &entry, &tag_row)?;
 
     // gate 4: non-spawning peek(このモジュールの doc comment参照) - 新規に

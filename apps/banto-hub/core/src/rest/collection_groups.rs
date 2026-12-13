@@ -401,12 +401,18 @@ pub(super) struct PublicationResponse {
     #[serde(flatten)]
     publication: GroupPublication,
     filters_applied: Settings,
+    write_filters_applied: [crate::hub::Route; 3],
 }
 
 fn publication_response(publication: GroupPublication) -> Json<PublicationResponse> {
     Json(PublicationResponse {
         publication,
         filters_applied: Settings::FILTERS_APPLIED,
+        write_filters_applied: [
+            crate::hub::Route::Rest,
+            crate::hub::Route::Grpc,
+            crate::hub::Route::Mcp,
+        ],
     })
 }
 

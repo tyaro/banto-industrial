@@ -586,19 +586,27 @@ async fn v1_value_read_now(
 ) -> Response {
     let view = state.manager.rest_catalog(ctx.is_some());
     let map = view.as_map();
-    if map.get(&tag).is_none() {
-        return ApiError(BantoError::NotFound {
-            resource: "tags".to_string(),
-            id: tag,
-        })
-        .into_response();
-    }
+    let Some(entry) = map.get(&tag) else {
+        return read_now_rejection_response(tag, crate::read_path::ReadNowRejection::NotFound);
+    };
     if let Some(Extension(ctx)) = &ctx {
         if !ctx.can_read_value(&tag) {
             return forbidden_response();
         }
     }
-    match crate::read_path::execute_read_now_in(&state.manager, &tag, map).await {
+    let result = crate::read_path::execute_read_now_in(&state.manager, &tag, map).await;
+    // broker の応答を待つ間に公開が止まったり、同名の別タグになったときは値を返さない。
+    if ctx.is_some()
+        && state
+            .manager
+            .published(crate::hub::Route::Rest)
+            .get(&tag)
+            .map(|t| t.ids)
+            != Some(entry.ids)
+    {
+        return read_now_rejection_response(tag, crate::read_path::ReadNowRejection::NotFound);
+    }
+    match result {
         Ok(value) => {
             let now_ms = state.manager.clock().now_ms();
             Json(ReadNowResponse::from_value(tag, value.value, now_ms)).into_response()
@@ -608,13 +616,7 @@ async fn v1_value_read_now(
 }
 
 /// [`v1_value_read_now`]の拒否理由 → HTTP 応答マッピング
-/// (`write_rejection_response`の読み取り版・同じ形)。`NotFound` は
-/// [`v1_value_read_now`]がその場読みを試みる前に自前で 404 返しているので
-/// 通常はここへ来ないが、`crate::read_path::execute_read_now`は
-/// 他の呼び出し元(MCP の `read_tag_now`)からも呼ばれる独立した関数であり、
-/// かつ2回の catalog 参照の間に rebuild が挟まる理論上の競合もあり得るため、
-/// `write_rejection_response`と違って`unreachable!`にはしない(素直に404
-/// を返す)。
+/// その場読みの前後で公開範囲から外れた場合も同じ 404 を返す。
 fn read_now_rejection_response(
     tag: String,
     rejection: crate::read_path::ReadNowRejection,

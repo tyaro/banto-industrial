@@ -1,5 +1,5 @@
 //! 収集グループの経路別の公開設定（hub-access-simplification-design.md §5）。
-//! 管理画面は従来どおり全タグを見る。外部の各経路への適用は段 1b〜1d。
+//! 管理画面は従来どおり全タグを見る。段 1b は REST・WebSocket と外部書き込みに適用する。
 
 use super::{CollectorManager, TagEntry, TagMap};
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
@@ -69,6 +69,15 @@ impl TagMap {
     /// 内部の計算・シミュレーション判定は非公開の入力も使う。
     pub(crate) fn computation_input(&self, name: &str) -> Option<&TagEntry> {
         self.data.by_external.get(name)
+    }
+
+    /// 非公開と存在しないタグは応答で区別せず、拒否の監査だけで区別する。
+    pub(crate) fn hidden_tag_id(&self, name: &str) -> Option<i64> {
+        self.data
+            .by_external
+            .get(name)
+            .filter(|t| !self.group_visible(t.ids.1))
+            .map(|t| t.ids.2)
     }
 
     pub(crate) fn restricted(&self) -> bool {
@@ -144,10 +153,10 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    // 段 1a は保存のみ。各経路に適用する段でその経路の値を変える。
+    // 読み取りを含めた経路全体への適用状況。
     pub(crate) const FILTERS_APPLIED: Self = Self {
         opcua: false,
-        rest: false,
+        rest: true,
         grpc: false,
         mcp: false,
         mqtt: false,
@@ -291,6 +300,13 @@ impl CollectorManager {
 
         let revision = {
             let mut inner = self.inner.lock().expect("hub state lock poisoned");
+            // broker は inner を取らない。設定を差し替えるより先に、該当する経路の
+            // 待機中の API キー書き込み（生存信号を含む）を旧世代にする。
+            for route in changed {
+                if let Some(epoch) = self.dispatch_epochs.get(&route) {
+                    epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             Arc::make_mut(&mut inner.publication).insert(id, stops);
             inner.revision += 1;
             inner.revision

@@ -60,9 +60,10 @@ async fn editor_replaces_publication_once_without_rebuilding_the_collection() {
     let (status, saved) = admin_put(&env.router, &path, editor, requested.clone()).await;
     assert_eq!(status, StatusCode::OK, "{saved:?}");
     assert_eq!(saved["configured"], requested);
+    assert_eq!(saved["writeFiltersApplied"], json!(["rest", "grpc", "mcp"]));
     assert_eq!(
         saved["filtersApplied"],
-        json!({"opcua":false,"rest":false,"grpc":false,"mcp":false,"mqtt":false})
+        json!({"opcua":false,"rest":true,"grpc":false,"mcp":false,"mqtt":false})
     );
     assert_eq!(admin_get(&env.router, &path, editor).await.1, saved);
     assert_eq!(*revisions.borrow_and_update(), before + 1);

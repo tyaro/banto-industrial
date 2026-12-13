@@ -1444,6 +1444,79 @@ async fn seed_two_connections_two_tags(app: &TestApp, sim_port: u16) {
         .unwrap();
 }
 
+/// 公開停止と再公開を同じ WebSocket で見る。タグは catalog だけに反映し、値の変化がなくても
+/// 再公開で差分の基準が作り直されることを確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_key_stream_observes_group_publication_while_subscribed() {
+    use tower::ServiceExt;
+
+    let app = test_app("group-publication").await;
+    seed_two_connections_two_tags(&app, 15101).await;
+    app.manager
+        .commit_catalog(
+            &banto_collect::RegistrySnapshot::load(&app.pool)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tag = "line1.fast.temp01";
+    let group = app.manager.tag_map().get(tag).unwrap().ids.1;
+    let issued = app
+        .api_keys
+        .issue("reader", vec!["read".to_string()], None)
+        .await
+        .unwrap();
+    let mut ws = connect_ws(&app.ws_url("/api/v1/stream"), Some(&issued.key))
+        .await
+        .unwrap();
+    send_json(
+        &mut ws,
+        json!({"op":"subscribe","id":1,"tags":["*"],"mode":"on_change"}),
+    )
+    .await;
+    let initial = recv_matching(&mut ws, |m| m["op"] == "data" && m["id"] == 1).await;
+    assert_eq!(initial["values"].as_array().unwrap().len(), 2);
+    let publish = async |rest: bool| {
+        let request =
+            axum::http::Request::put(format!("/api/collection-groups/{group}/publication"))
+                .header("Authorization", format!("Bearer {}", app.token))
+                .header("X-Banto-Client", "banto")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"rest":rest,"grpc":true,"mcp":true,"mqtt":true,"opcua":true})
+                        .to_string(),
+                ))
+                .unwrap();
+        assert_eq!(
+            app.router.clone().oneshot(request).await.unwrap().status(),
+            axum::http::StatusCode::OK
+        );
+    };
+    publish(false).await;
+    send_json(
+        &mut ws,
+        json!({"op":"subscribe","id":2,"tags":[tag],"mode":"on_change"}),
+    )
+    .await;
+    let denied = recv_matching(&mut ws, |m| m["id"] == 2).await;
+    assert_eq!(denied["code"], "unknown_tag");
+    // 初期値の次の interval 応答までに、購読 1 も非公開の状態で 1 回は評価される。
+    send_json(
+        &mut ws,
+        json!({"op":"subscribe","id":3,"tags":["*"],"mode":"interval","interval_ms":250}),
+    )
+    .await;
+    for _ in 0..2 {
+        let tick = recv_matching(&mut ws, |m| m["op"] == "data" && m["id"] == 3).await;
+        assert_eq!(tick["values"].as_array().unwrap().len(), 1);
+        assert_eq!(tick["values"][0]["tag"], "line2.slow.press01");
+    }
+    publish(true).await;
+    let restored = recv_matching(&mut ws, |m| m["op"] == "data" && m["id"] == 1).await;
+    assert_eq!(restored["values"][0]["tag"], tag);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wildcard_subscription_with_per_tag_read_scope_only_receives_in_scope_tag() {
     let app = test_app("per-tag-read-scope").await;

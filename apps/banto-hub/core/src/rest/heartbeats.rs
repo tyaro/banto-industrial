@@ -139,7 +139,7 @@ async fn authorize(state: &HeartbeatsState, headers: &HeaderMap) -> Result<Viewe
     get,
     path = "/api/heartbeats",
     responses(
-        (status = 200, description = "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは write:{外部名} のスコープを持つタグだけ。状態は Hub のメモリだけにあり、再起動で空に戻る", body = [HeartbeatEntry]),
+        (status = 200, description = "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは REST で公開され、write:{外部名} のスコープを持つタグだけ。状態は Hub のメモリだけにあり、再起動で空に戻る", body = [HeartbeatEntry]),
         (status = 401, description = "トークンが無い・使えない API キー"),
         (status = 403, description = "admin でないセッション / key_tripped"),
     ),

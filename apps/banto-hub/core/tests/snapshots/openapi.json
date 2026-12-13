@@ -2195,7 +2195,7 @@
                 }
               }
             },
-            "description": "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは write:{外部名} のスコープを持つタグだけ。状態は Hub のメモリだけにあり、再起動で空に戻る"
+            "description": "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは REST で公開され、write:{外部名} のスコープを持つタグだけ。状態は Hub のメモリだけにあり、再起動で空に戻る"
           },
           "401": {
             "description": "トークンが無い・使えない API キー"
@@ -2612,7 +2612,7 @@
             "description": "catalog スナップショット"
           }
         },
-        "summary": "`GET /api/v1/tags` ハンドラ本体 - catalog: `{ \"revision\", \"run_id\",\n\"collection_mode\", \"tags\": [CatalogTagEntry...] }`,\noptionally filtered by `?connection=`/`?group=` (matched against the\nentry's connection/group *name*, design §5.1's route table). API-key\nrequests see exactly the same tags as session/admin requests（2026-09-14\nオーナー決定 #335、[`build_catalog_response`]のdoc comment参照）。\nロジックは[`build_catalog_response`]側にあり、ここでは`ctx`を受け取る\nだけ（catalog は API キー・セッションの別を判定しない） - 管理系の\n[`admin_tag_catalog`]も同じ関数を呼ぶ（二重管理を避けるための分離、\n`compute_status`/[`v1_status`]と同じ構成）。",
+        "summary": "`GET /api/v1/tags` ハンドラ本体 - catalog: `{ \"revision\", \"run_id\",\n\"collection_mode\", \"tags\": [CatalogTagEntry...] }`,\noptionally filtered by `?connection=`/`?group=` (matched against the\nentry's connection/group *name*, design §5.1's route table).\n管理画面のセッションは全グループを参照できる。",
         "tags": [
           "tag-space"
         ]

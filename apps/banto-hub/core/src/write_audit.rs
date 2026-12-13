@@ -41,7 +41,7 @@
 //!
 //! ## 定義上の拒否 `rejected` (#711、2026-10-29 オーナー決定)
 //!
-//! 書込み不可(`not_writable`)・catalog に無い(`not_found`)・スコープ外
+//! 書込み不可(`not_writable`)・catalog に無い(`not_found`)・非公開(`not_published`)・スコープ外
 //! (`missing_write_scope`)・タグ無効(`tag_disabled`)・
 //! 事前の書き込み先の不一致(`write_target_changed`)の拒否も、
 //! `action = 'write'`・`result = 'rejected'` の行として残す(不正な試みや
@@ -446,6 +446,8 @@ pub enum WriteRejectionReason {
     NotWritable,
     /// catalog に無い外部名。
     NotFound,
+    /// この公開経路からは見えない。外部の応答では NotFound に統一する。
+    NotPublished,
     /// `write:{タグ}` スコープが無い。
     MissingWriteScope,
     /// 実効 enabled が false。
@@ -459,6 +461,7 @@ impl WriteRejectionReason {
         match self {
             WriteRejectionReason::NotWritable => "not_writable",
             WriteRejectionReason::NotFound => "not_found",
+            WriteRejectionReason::NotPublished => "not_published",
             WriteRejectionReason::MissingWriteScope => "missing_write_scope",
             WriteRejectionReason::TagDisabled => "tag_disabled",
             WriteRejectionReason::WriteTargetChanged => "write_target_changed",

@@ -1240,3 +1240,181 @@ async fn ordinary_api_writes_refuse_a_catalog_swap_after_audit() {
         assert_eq!(env.seen_count(), 1);
     }
 }
+
+impl Env {
+    async fn publication(&self, rest: bool, grpc: bool, mcp: bool) {
+        let group = super::catalog_entry_by_id(&self.manager, self.hb_tag_id)
+            .unwrap()
+            .ids
+            .1;
+        self.manager
+            .replace_group_publication(
+                group,
+                serde_json::from_value(
+                    serde_json::json!({"rest":rest,"grpc":grpc,"mcp":mcp,"mqtt":true,"opcua":true}),
+                )
+                .unwrap(),
+                &crate::audit::AuditActor::account("testadmin", 1, None, "admin"),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publication_hides_writes_by_channel_and_aborts_visible_batch_siblings() {
+    let env = env().await;
+    let group = CollectionGroupService::new(env.pool.clone())
+        .create(CollectionGroupInput {
+            name: "visible".into(),
+            plc_connection_id: env.conn_id,
+            period_ms: 1_000,
+            enabled: true,
+            default_writable: true,
+            query_sql: None,
+        })
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tags SET collection_group_id=? WHERE id=?")
+        .bind(group.id)
+        .bind(env.normal_tag_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    env.commit().await;
+    let k = env.key("scada").await;
+    env.publication(false, false, false).await;
+    for channel in [
+        ExternalChannel::Rest,
+        ExternalChannel::Grpc,
+        ExternalChannel::Mcp,
+    ] {
+        let single = execute_write(
+            &env.deps(),
+            WritePrincipal::ApiKey { ctx: &k, channel },
+            &env.name(env.hb_tag_id),
+            Some(RequestedValue::Num(2.0)),
+            &WriteMeta::default(),
+        )
+        .await;
+        assert!(matches!(single.result, Err(WriteRejection::NotFound)));
+        let batch = execute_write_batch(
+            &env.deps(),
+            &k,
+            channel,
+            [env.normal_tag_id, env.hb_tag_id]
+                .into_iter()
+                .map(|id| (env.name(id), Some(RequestedValue::Num(2.0))))
+                .collect(),
+        )
+        .await;
+        assert!(
+            matches!(batch[0].result, Err(WriteRejection::BatchAborted)),
+            "{batch:?}"
+        );
+        assert!(matches!(batch[1].result, Err(WriteRejection::NotFound)));
+    }
+    assert_eq!(env.seen_count(), 0);
+    // 非公開の項目と巻き添えの公開項目のどちらも通常の予算は 1 回も使わない。
+    {
+        let now = std::time::Instant::now();
+        let mut limiter = env.rate_limiter.lock().await;
+        for id in [env.normal_tag_id, env.hb_tag_id] {
+            for _ in 1..limiter.config().per_tag_max {
+                limiter.record(id, now);
+            }
+            assert!(!limiter.would_exceed(id, now));
+        }
+    }
+    env.write_audit.write_pending().await.unwrap();
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows.iter().all(|(_, result, detail)| result == "rejected"
+            && detail.as_deref().unwrap().starts_with("not_published")),
+        "{rows:?}"
+    );
+    env.publication(false, true, false).await;
+    let allowed = execute_write(
+        &env.deps(),
+        WritePrincipal::ApiKey {
+            ctx: &k,
+            channel: ExternalChannel::Grpc,
+        },
+        &env.name(env.hb_tag_id),
+        Some(RequestedValue::Num(2.0)),
+        &WriteMeta::default(),
+    )
+    .await;
+    assert!(allowed.result.is_ok(), "{:?}", allowed.result);
+    assert!(matches!(
+        env.beat(&k, 2.0).await.result,
+        Err(WriteRejection::NotFound)
+    ));
+    assert_eq!(env.seen_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publication_change_after_audit_invalidates_only_queued_writes_on_that_route() {
+    for kind in ["heartbeat", "single", "batch", "other_route"] {
+        let env = env().await;
+        let key = env.key("scada").await;
+        assert!(env.beat(&key, 1.0).await.result.is_ok());
+        let epoch = env.manager.write_target_epoch();
+        let (reached, resume) =
+            super::test_hooks::pause_after_verify(&format!("api:{:p}", env.manager.as_ref()));
+        let change = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .unwrap()
+                .unwrap();
+            env.publication(kind == "other_route", false, true).await;
+            resume.send(()).unwrap();
+        };
+        let write = async {
+            if kind == "batch" {
+                let results = env.pair(&key).await;
+                assert!(
+                    results.iter().all(|item| matches!(
+                        item.result,
+                        Err(WriteRejection::WriteTargetChanged(_))
+                    )),
+                    "{results:?}"
+                );
+            } else {
+                let out = if kind == "heartbeat" {
+                    env.beat(&key, 2.0).await
+                } else {
+                    env.write(&key, env.normal_tag_id, 2.0).await
+                };
+                if kind == "other_route" {
+                    assert!(out.result.is_ok());
+                } else {
+                    assert!(
+                        matches!(out.result, Err(WriteRejection::WriteTargetChanged(_))),
+                        "{:?}",
+                        out.result
+                    );
+                }
+            }
+        };
+        tokio::join!(change, write);
+        assert_eq!(env.manager.write_target_epoch(), epoch);
+        assert_eq!(env.current_snapshot().await.ok_count, 1);
+        assert_eq!(env.seen_count(), if kind == "other_route" { 2 } else { 1 });
+        let rows = env.rows().await;
+        let failed = rows.iter().filter(|row| row.1 == "failed").count();
+        assert_eq!(
+            failed,
+            match kind {
+                "batch" => 2,
+                "other_route" => 0,
+                _ => 1,
+            },
+            "{rows:?}"
+        );
+        if kind == "heartbeat" {
+            assert_eq!(rows.last().unwrap().0, "heartbeat");
+        }
+    }
+}

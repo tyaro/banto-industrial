@@ -1252,6 +1252,8 @@ pub struct CollectorManager {
     /// 今の状態を書き換えない。設定の識別子（ハッシュ）だけでは、A → B → A と戻したときに
     /// 前の A の状態が見えてしまうため。
     write_target_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// 公開変更で待機中の送信を取り消しても、生存信号の履歴はリセットしない。
+    dispatch_epochs: HashMap<Route, Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// #616: 同じ文面のシミュレーションの注意を、続けて出さない間隔（10 分）。永久には抑えない
@@ -1332,17 +1334,29 @@ impl CollectorManager {
             revision_tx,
             diag_log: DiagLog::default(),
             last_sim_warning: std::sync::Mutex::new(None),
-            write_target_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            write_target_epoch: Arc::default(),
+            dispatch_epochs: [Route::Rest, Route::Grpc, Route::Mcp]
+                .into_iter()
+                .map(|route| (route, Arc::default()))
+                .collect(),
         }
     }
 
-    /// #1525: 適用済みの catalog と broker に渡す世代を同じロックで読む。
-    /// 無関係な設定の反映でも、送信待ちの通常書き込みは安全側に倒してやり直しとする。
-    pub(crate) fn write_catalog(&self) -> (Arc<TagMap>, banto_broker::WriteGeneration) {
+    /// #1525: 適用済みの catalog・公開設定・送信待ちの検証用世代・生存信号の
+    /// 状態用世代を一緒に取る。同一経路なら別グループの公開変更でも再試行とする。
+    pub(crate) fn write_catalog(
+        &self,
+        route: Option<Route>,
+    ) -> (TagMap, banto_broker::WriteGeneration, u64) {
         let inner = self.inner.lock().expect("hub state lock poisoned");
+        let epoch = match route {
+            Some(route) => &self.dispatch_epochs[&route],
+            None => &self.write_target_epoch,
+        };
         (
-            inner.map.clone(),
-            banto_broker::WriteGeneration::capture(self.write_target_epoch.clone()),
+            inner.map.project(&inner.publication, route),
+            banto_broker::WriteGeneration::capture(epoch.clone()),
+            self.write_target_epoch(),
         )
     }
 
@@ -1374,6 +1388,9 @@ impl CollectorManager {
     /// 中では catalog の commit と `apply_run` が呼び、外では運転のモードを選び直したとき
     /// （`crate::controller::CollectionController`）に呼ぶ。
     pub fn advance_write_target_epoch(&self) -> u64 {
+        for epoch in self.dispatch_epochs.values() {
+            epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.write_target_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
