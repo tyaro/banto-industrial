@@ -167,7 +167,7 @@ async fn mqtt_retain_upgrade_registers_stopped_groups_on_the_saved_broker_only_o
         && row["topic"].as_str().unwrap().starts_with("old/")));
 }
 
-async fn fixture(env: &TestEnv) -> String {
+pub(super) async fn fixture(env: &TestEnv) -> String {
     seed_scope_fixture(&env.router, &env.admin_token).await;
     let id = env
         .manager

@@ -881,6 +881,7 @@ fn api_router_with_controller_mode(
             audit.clone(),
             auth.clone(),
             manager.clone(),
+            write_control.clone(),
         ))
         .merge(
             tag_registry_router(

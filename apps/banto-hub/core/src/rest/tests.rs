@@ -13,6 +13,7 @@ mod i3_router;
 mod ingest;
 mod ingest_status;
 mod ingest_ws;
+mod key_upgrade;
 mod local_admin;
 mod log_feed;
 mod parse_addresses;

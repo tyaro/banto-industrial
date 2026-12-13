@@ -6,6 +6,7 @@ DELETE /api/tags/{id}
 DELETE /api/ui-settings/{key}
 DELETE /api/users/{id}
 GET /api/api-keys
+GET /api/api-keys/{id}/upgrade-preview
 GET /api/audit-log/config
 GET /api/auth/check
 GET /api/auth/identity
@@ -62,6 +63,7 @@ GET /api/values
 POST /api/api-keys
 POST /api/api-keys/{id}/clear-trip
 POST /api/api-keys/{id}/revoke
+POST /api/api-keys/{id}/upgrade
 POST /api/audit-log/list
 POST /api/auth/change-password
 POST /api/auth/grant/{kind}
