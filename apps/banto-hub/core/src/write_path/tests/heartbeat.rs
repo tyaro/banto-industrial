@@ -1103,3 +1103,140 @@ async fn heartbeat_takes_fields_outside_the_catalog_from_the_same_db_row_it_bind
     assert_eq!((current.ok_count, current.last_value), (1, Some(2.0)));
     assert_eq!(reason(&env.rows().await.last().unwrap().2), "first");
 }
+
+// #1525: 生存信号と同じ偽セッションで、API キーの通常書き込みとまとめ書きも確かめる。
+impl Env {
+    async fn pair(&self, key: &ApiKeyContext) -> Vec<super::BatchEntryOutcome> {
+        execute_write_batch(
+            &self.deps(),
+            key,
+            ExternalChannel::Rest,
+            [self.normal_tag_id, self.hb_tag_id]
+                .into_iter()
+                .map(|id| (self.name(id), Some(RequestedValue::Num(2.0))))
+                .collect(),
+        )
+        .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_api_writes_reject_unapplied_tags_before_batch_commit() {
+    for change in [
+        "UPDATE tags SET address = '40040' WHERE id = ?",
+        "UPDATE tags SET raw_lo = 0, raw_hi = 100, eng_lo = 0, eng_hi = 10 WHERE id = ?",
+        "UPDATE tags SET write_kind = 'heartbeat' WHERE id = ?",
+        "UPDATE collection_groups SET name = 'renamed' WHERE id = (SELECT collection_group_id FROM tags WHERE id = ?)",
+        "DELETE FROM tags WHERE id = ?",
+    ] {
+        let env = env().await;
+        let k = env.key("scada").await;
+        sqlx::query(change).bind(env.normal_tag_id).execute(&env.pool).await.unwrap();
+
+        let single = env.write(&k, env.normal_tag_id, 2.0).await;
+        assert!(matches!(single.result, Err(WriteRejection::WriteTargetChanged(_))), "{change}: {:?}", single.result);
+        assert!(single.audit_id.is_none());
+        let pair = env.pair(&k).await;
+        assert!(matches!(pair[0].result, Err(WriteRejection::WriteTargetChanged(_))), "{change}: {pair:?}");
+        if change.starts_with("UPDATE collection_groups") {
+            assert!(matches!(pair[1].result, Err(WriteRejection::WriteTargetChanged(_))));
+        } else {
+            assert!(matches!(pair[1].result, Err(WriteRejection::BatchAborted)));
+        }
+        assert_eq!(env.seen_count(), 0);
+        env.write_audit.write_pending().await.unwrap();
+        let rows = env.rows().await;
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|(_, result, detail)| result == "rejected" && detail.as_deref().unwrap().starts_with("write_target_changed")), "{rows:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_api_writes_check_the_live_session_for_every_item() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    sqlx::query(
+        "UPDATE plc_connections SET settings = json_set(settings, '$.unit_id', 2) WHERE id = ?",
+    )
+    .bind(env.conn_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let single = env.write(&k, env.normal_tag_id, 2.0).await;
+    assert!(
+        matches!(single.result, Err(WriteRejection::WriteTargetChanged(_))),
+        "{:?}",
+        single.result
+    );
+    assert!(single.audit_id.is_some());
+    let pair = env.pair(&k).await;
+    assert!(
+        pair.iter()
+            .all(|item| matches!(item.result, Err(WriteRejection::WriteTargetChanged(_)))),
+        "{pair:?}"
+    );
+    assert_eq!(env.seen_count(), 0);
+    let rows = env.rows().await;
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|(action, result, _)| action == "write" && result == "failed"),
+        "{rows:?}"
+    );
+
+    env.manager.sessions().stop_and_join(env.conn_id).await;
+    env.start_session().await;
+    let pair = env.pair(&k).await;
+    assert!(pair.iter().all(|item| item.result.is_ok()), "{pair:?}");
+    assert_eq!(env.seen_count(), 2);
+}
+
+/// 同じ接続で番地だけが反映された場合も、監査後に旧世代の単票・一括を送らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_api_writes_refuse_a_catalog_swap_after_audit() {
+    for batch in [false, true] {
+        let env = env().await;
+        let key = env.key("scada").await;
+        let (reached, resume) =
+            super::test_hooks::pause_after_verify(&format!("api:{:p}", env.manager.as_ref()));
+        let change = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .unwrap()
+                .unwrap();
+            sqlx::query("UPDATE tags SET address = '40040' WHERE id = ?")
+                .bind(env.normal_tag_id)
+                .execute(&env.pool)
+                .await
+                .unwrap();
+            env.commit().await;
+            resume.send(()).unwrap();
+        };
+        let write = async {
+            if batch {
+                let pair = env.pair(&key).await;
+                assert!(
+                    pair.iter().all(|item| matches!(
+                        item.result,
+                        Err(WriteRejection::WriteTargetChanged(_))
+                    )),
+                    "{pair:?}"
+                );
+            } else {
+                let single = env.write(&key, env.normal_tag_id, 2.0).await;
+                assert!(
+                    matches!(single.result, Err(WriteRejection::WriteTargetChanged(_))),
+                    "{:?}",
+                    single.result
+                );
+            }
+        };
+        tokio::join!(change, write);
+        assert_eq!(env.seen_count(), 0);
+        let rows = env.rows().await;
+        assert_eq!(rows.len(), if batch { 2 } else { 1 });
+        assert!(rows.iter().all(|(_, result, _)| result == "failed"));
+        assert!(env.write(&key, env.normal_tag_id, 3.0).await.result.is_ok());
+        assert_eq!(env.seen_count(), 1);
+    }
+}

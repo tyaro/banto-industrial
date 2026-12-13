@@ -601,6 +601,8 @@ pub struct TagEntry {
 #[derive(Debug, Default)]
 pub struct TagMap {
     by_external: HashMap<String, TagEntry>,
+    /// #1525: 文字列タグだけが持つ書き込み範囲と符号化。公開する TagEntry には足さない。
+    string_formats: HashMap<i64, (Option<i64>, String)>,
     /// Stable display/listing order: connection name, then group name, then
     /// tag name (design's own hub.rs sketch: "catalog の安定順(connection,
     /// group, tag の名前順)"). Each external name appears **once**.
@@ -624,6 +626,16 @@ pub struct TagMap {
 }
 
 impl TagMap {
+    pub(crate) fn matches_string_format(&self, tag: &banto_tags::Tag) -> bool {
+        tag.data_type != banto_tags::STRING_DATA_TYPE
+            || self
+                .string_formats
+                .get(&tag.id)
+                .is_some_and(|(length, encoding)| {
+                    *length == tag.string_length && *encoding == tag.string_encoding
+                })
+    }
+
     fn empty() -> Self {
         Self::default()
     }
@@ -935,7 +947,14 @@ pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_c
         }
     }
 
+    let string_formats = snapshot
+        .tags
+        .iter()
+        .filter(|tag| tag.data_type == banto_tags::STRING_DATA_TYPE)
+        .map(|tag| (tag.id, (tag.string_length, tag.string_encoding.clone())))
+        .collect();
     Ok(TagMap {
+        string_formats,
         by_external,
         ordered,
         collisions,
@@ -1198,7 +1217,7 @@ pub struct CollectorManager {
     /// ときの世代にひも付き、今の世代と違う状態は見せず、古い世代で始まった書込みの結果は
     /// 今の状態を書き換えない。設定の識別子（ハッシュ）だけでは、A → B → A と戻したときに
     /// 前の A の状態が見えてしまうため。
-    write_target_epoch: std::sync::atomic::AtomicU64,
+    write_target_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// #616: 同じ文面のシミュレーションの注意を、続けて出さない間隔（10 分）。永久には抑えない
@@ -1278,8 +1297,36 @@ impl CollectorManager {
             revision_tx,
             diag_log: DiagLog::default(),
             last_sim_warning: std::sync::Mutex::new(None),
-            write_target_epoch: std::sync::atomic::AtomicU64::new(0),
+            write_target_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// #1525: 適用済みの catalog と broker に渡す世代を同じロックで読む。
+    /// 無関係な設定の反映でも、送信待ちの通常書き込みは安全側に倒してやり直しとする。
+    pub(crate) fn write_catalog(&self) -> (Arc<TagMap>, banto_broker::WriteGeneration) {
+        let inner = self.inner.lock().expect("hub state lock poisoned");
+        (
+            inner.map.clone(),
+            banto_broker::WriteGeneration::capture(self.write_target_epoch.clone()),
+        )
+    }
+
+    /// 内部タグも監査待ちの間に catalog が入れ替わっていれば書き込まない。
+    /// commit_catalog と同じ inner → server_store の順。retain の永続化はロック外。
+    pub(crate) fn publish_internal_write(
+        &self,
+        generation: Option<&banto_broker::WriteGeneration>,
+        key: &str,
+        value: f64,
+        now_ms: i64,
+    ) -> bool {
+        let _inner = self.inner.lock().expect("hub state lock poisoned");
+        if generation.is_some_and(|g| !g.is_current()) {
+            return false;
+        }
+        self.server_store()
+            .set(key, Some(value), Quality::Good, now_ms);
+        true
     }
 
     /// 今の書込み先の世代（[`CollectorManager`] の `write_target_epoch`）。
@@ -2307,14 +2354,14 @@ impl CollectorManager {
         self.ingest.commit(snapshot);
         let revision = {
             let mut inner = self.inner.lock().expect("hub state lock poisoned");
+            // broker は inner を取らない。新しい設定を公開する前に旧世代を無効にする。
+            self.advance_write_target_epoch();
             self.server_store()
                 .observe_catalog(&inner.map, &new_map, self.clock.now_ms());
             warn_external_name_collisions(&inner.map, &new_map);
             inner.map = Arc::new(new_map);
             inner.revision += 1;
             inner.last_error = None;
-            // #1502 段 1b: catalog を差し替えたのと同じロックの区間で書込み先の世代を進める。
-            self.advance_write_target_epoch();
             inner.revision
         };
         let _ = self.revision_tx.send(revision);

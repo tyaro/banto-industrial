@@ -42,13 +42,14 @@
 //! ## 定義上の拒否 `rejected` (#711、2026-10-29 オーナー決定)
 //!
 //! 書込み不可(`not_writable`)・catalog に無い(`not_found`)・スコープ外
-//! (`missing_write_scope`)・タグ無効(`tag_disabled`)の拒否も、
+//! (`missing_write_scope`)・タグ無効(`tag_disabled`)・
+//! 事前の書き込み先の不一致(`write_target_changed`)の拒否も、
 //! `action = 'write'`・`result = 'rejected'` の行として残す(不正な試みや
 //! 外部システムの設定誤りを追えるように)。理由のコードは `detail` に入る。
 //! catalog に無いタグは `tag_id` を引けないので 0 を入れ、要求された名前を
 //! `external_name_snapshot` に残す。物理書き込みは試みないので pending を経ず、
 //! 下の「拒否の表」に件数を足すだけで完結する([`WriteAuditService::record_rejection`])。
-//! タグが重複したバッチ(`DuplicateTagInBatch`)は 4 つの理由の外なので残らない
+//! タグが重複したバッチ(`DuplicateTagInBatch`)はこれらの理由の外なので残らない
 //! (#945 の総点検 P3-6)。
 //!
 //! ### 拒否の表と周期の書き手 (#945 の総点検、2026-10-30 オーナー決定)
@@ -449,8 +450,7 @@ pub enum WriteRejectionReason {
     MissingWriteScope,
     /// 実効 enabled が false。
     TagDisabled,
-    /// #1280(docs/hub/hub-manual-write-design.md §4.3): 管理画面で確認した書き込み先と、
-    /// 送る前に読んだ書き込み先が違う(管理 UI の経路だけ。拒否の表は通らない)。
+    /// 事前照合で書き込み先が違う。管理 UI は直接記録し、API キーは拒否の表でまとめる。
     WriteTargetChanged,
 }
 
