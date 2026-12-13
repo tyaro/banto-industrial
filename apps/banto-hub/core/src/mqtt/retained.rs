@@ -71,8 +71,7 @@ fn topics(map: &TagMap, prefix: &str) -> HashSet<(String, i64)> {
     map.iter()
         .filter_map(|tag| {
             let topic = super::topic_for(prefix, tag);
-            (topic.len() <= u16::MAX as usize && !topic.contains(['#', '+', '\0']))
-                .then_some((topic, tag.ids.1))
+            super::valid_topic(&topic).then_some((topic, tag.ids.1))
         })
         .collect()
 }
@@ -230,6 +229,62 @@ pub(crate) struct DeletionStatus {
     #[serde(flatten)]
     deletion: Deletion,
     current_destination: bool,
+}
+
+/// 初回発行に先立ち、プロセスを止めても掃除できるよう保持トピックを登録する。
+/// 再接続や宛先の復帰時は、今回の発行で置き換わる削除待ちだけを取り消す。
+pub(super) async fn dispatch_plan(
+    pool: &SqlitePool,
+    destination: &Destination,
+    prepare: Option<&TagMap>,
+) -> Result<Vec<Deletion>, BantoError> {
+    let mut tx = if prepare.is_some() {
+        pool.begin_with("BEGIN IMMEDIATE").await
+    } else {
+        pool.begin().await
+    }
+    .map_err(storage_error)?;
+    if let Some(map) = prepare {
+        let names = topics(map, &destination.prefix);
+        sqlx::query(
+            "INSERT OR REPLACE INTO hub_mqtt_retained_topics(host, port, prefix, topic, group_id)
+             SELECT t.host, t.port, t.prefix, t.topic, t.group_id
+             FROM hub_mqtt_retained_topics t
+             WHERE t.pending_since IS NOT NULL AND t.host = ? AND t.port = ? AND t.prefix = ?
+             AND EXISTS (SELECT 1 FROM json_each(?) s
+                         WHERE json_extract(s.value, '$[0]') = t.topic
+                         AND json_extract(s.value, '$[1]') = t.group_id)",
+        )
+        .bind(&destination.host)
+        .bind(destination.port)
+        .bind(&destination.prefix)
+        .bind(serde_json::json!(names).to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        remember(&mut tx, destination, &names).await?;
+    }
+    let pending = sqlx::query_as(
+        "SELECT id, host, port, prefix, topic, group_id, pending_since
+         FROM hub_mqtt_retained_topics
+         WHERE host = ? AND port = ? AND pending_since IS NOT NULL ORDER BY id",
+    )
+    .bind(&destination.host)
+    .bind(destination.port)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
+    Ok(pending)
+}
+
+pub(super) async fn acknowledge(pool: &SqlitePool, id: i64) -> Result<(), BantoError> {
+    sqlx::query("DELETE FROM hub_mqtt_retained_topics WHERE id = ? AND pending_since IS NOT NULL")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(storage_error)?;
+    Ok(())
 }
 
 pub(crate) async fn list_deletions(

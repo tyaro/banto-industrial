@@ -136,6 +136,21 @@ impl CollectorManager {
         self.project_catalog(api_key.then_some(Route::Rest))
     }
 
+    /// MQTT の catalog と削除待ちを同じ切替点から読む。送信待ちはロック外で行う。
+    pub(crate) async fn lock_publication_update(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.rebuild_lock.lock().await
+    }
+
+    /// MQTT の送信キューへ入れるとき、確認に用いた公開範囲がまだ現行か確かめる。
+    pub(crate) fn if_publication_current<T>(
+        &self,
+        revision: u64,
+        enqueue: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let inner = self.inner.lock().expect("hub state lock poisoned");
+        (inner.revision == revision).then(enqueue)
+    }
+
     fn project_catalog(&self, route: Option<Route>) -> Published {
         let inner = self.inner.lock().expect("hub state lock poisoned");
         Published {
@@ -163,7 +178,7 @@ impl Settings {
         rest: true,
         grpc: true,
         mcp: true,
-        mqtt: false,
+        mqtt: true,
     };
 
     fn from_stops(stops: &HashSet<Route>) -> Self {
