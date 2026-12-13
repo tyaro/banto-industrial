@@ -83,6 +83,7 @@
 //! - `0118_hub_write_audit_actor_uid.sql` は、以後の書き込みに認可時の利用者の UID を残す（I5）。
 //! - `0119_hub_group_publication.sql` はグループごとの公開停止を保持する。
 //! - `0120_hub_mqtt_retained_topics.sql` は MQTT の保持値と削除待ちを記録する。
+//! - `0121_hub_api_key_mode.sql` は既存 API キーを旧方式のまま保持する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -627,6 +628,7 @@ mod tests {
             ("users", "auth_epoch"),
             ("api_keys", "tripped_at"),
             ("api_keys", "expires_at"),
+            ("api_keys", "mode"),
             ("hub_write_audit", "value_requested_text"),
             ("pending_changes", "base_fingerprint"),
         ] {

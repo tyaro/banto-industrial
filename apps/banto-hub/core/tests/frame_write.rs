@@ -240,6 +240,7 @@ async fn run(mode: Mode) {
         name: "writer".into(),
         prefix: "kkkkkkkk".to_string(),
         scopes: vec!["write:line.slow.bit".into()],
+        mode: Some(banto_api_keys::ApiKeyMode::Legacy),
         last_used_at_ms: None,
     };
     assert!(matches!(
@@ -617,6 +618,7 @@ async fn fc22_hint_run() {
         name: "writer".into(),
         prefix: "kkkkkkkk".to_string(),
         scopes: vec!["write:line.slow.bit".into(), "write:line.slow.word".into()],
+        mode: Some(banto_api_keys::ApiKeyMode::Legacy),
         last_used_at_ms: None,
     };
     let audit_rows = || {

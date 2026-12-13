@@ -1419,6 +1419,7 @@ pub(crate) mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: vec!["read".to_string()],
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         };
         let key = || (1, "k".to_string());

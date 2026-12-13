@@ -138,6 +138,10 @@ pub trait ApiKeyScopes: Send + Sync + 'static {
     /// 受ける（ほかは [`ApiKeyLookup::NotFound`]）。
     const KEY_PREFIX: &'static str;
 
+    /// 発行方式を区別するアプリだけが api_keys.mode 列と対応する方式を指定する。
+    /// None の製品では従来のスキーマ・応答を使う。
+    const ISSUE_MODE: Option<ApiKeyMode> = None;
+
     /// スコープ 1 つの構文の確認（発行時だけ）。`Err` の文言はそのまま
     /// 利用者に見せる（`BantoError::Validation` の `scopes` 欄）。
     fn validate_scope(scope: &str) -> Result<(), String>;
@@ -264,6 +268,32 @@ fn parse_key<'a>(app_prefix: &str, token: &'a str) -> Option<(&'a str, &'a str)>
 
 // --- 公開の型 ---------------------------------------------------------------
 
+/// 旧方式のスコープ判定と、公開範囲を使う新方式。モードはスコープの内容から推測しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiKeyMode {
+    Legacy,
+    Published,
+}
+
+impl ApiKeyMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Published => "published",
+        }
+    }
+
+    fn decode(value: Option<String>) -> Result<Option<Self>, BantoError> {
+        match value.as_deref() {
+            Some("legacy") => Ok(Some(Self::Legacy)),
+            Some("published") => Ok(Some(Self::Published)),
+            None => Ok(None),
+            Some(_) => Err(BantoError::Storage("API キーの方式が不正です".into())),
+        }
+    }
+}
+
 /// 発行直後にのみ平文キーを含めて返す応答。DB には `key`（平文）は一切保存
 /// されない（この crate の doc comment 参照）。
 #[derive(Debug, Clone)]
@@ -289,6 +319,8 @@ pub struct ApiKeySummary {
     pub id: i64,
     pub name: String,
     pub prefix: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ApiKeyMode>,
     pub scopes: Vec<String>,
     pub created_at: String,
     pub last_used_at: Option<i64>,
@@ -321,8 +353,9 @@ pub struct ApiKeyContext {
     /// キーを区別できない。監査の主体表記（[`ApiKeyContext::actor_label`]）に
     /// 使う。
     pub prefix: String,
-    /// 発行時に [`ApiKeyScopes::validate_scope`] を通ったスコープの並び。
-    /// 何を許すかの判定はアプリが行う。
+    /// 方式を管理する製品だけが使う。未指定の場合は既存のスコープ判定を行う。
+    pub mode: Option<ApiKeyMode>,
+    /// 保存されているスコープの並び。何を許すかの判定はアプリが行う。
     pub scopes: Vec<String>,
     /// 直近の `last_used_at`（epoch ミリ秒）。[`should_touch_last_used`] に
     /// そのまま渡す。
@@ -509,7 +542,7 @@ impl<S> Clone for ApiKeysService<S> {
 }
 
 /// `(id, name, prefix, scopes, created_at, last_used_at, revoked_at,
-/// tripped_at, expires_at)`（`list`/`fetch_summary` の SELECT 列順と一致させる
+/// tripped_at, expires_at, mode)`（`list`/`fetch_summary` の SELECT 列順と一致させる
 /// こと）。
 type ApiKeyRow = (
     i64,
@@ -521,10 +554,11 @@ type ApiKeyRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 /// [`ApiKeysService::lookup`] の行: `(id, name, key_hash, scopes,
-/// last_used_at, revoked_at, tripped_at, expires_at)` - 意図して
+/// last_used_at, revoked_at, tripped_at, expires_at, mode)` - 意図して
 /// [`ApiKeyRow`] とは別（目的が違うので選ぶ列が違う）。
 type LookupRow = (
     i64,
@@ -535,7 +569,19 @@ type LookupRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
+
+// スコープと方式は同じ行を一度に読む。方式のない製品は NULL を同じ列順で返す。
+macro_rules! key_select {
+    ($app:ty, $columns:literal, $suffix:literal) => {
+        if <$app>::ISSUE_MODE.is_some() {
+            concat!("SELECT ", $columns, ", mode FROM api_keys ", $suffix)
+        } else {
+            concat!("SELECT ", $columns, ", NULL FROM api_keys ", $suffix)
+        }
+    };
+}
 
 fn row_to_summary(row: ApiKeyRow) -> Result<ApiKeySummary, BantoError> {
     let (
@@ -548,6 +594,7 @@ fn row_to_summary(row: ApiKeyRow) -> Result<ApiKeySummary, BantoError> {
         revoked_at,
         tripped_at,
         expires_at,
+        mode,
     ) = row;
     let scopes: Vec<String> = serde_json::from_str(&scopes_json).map_err(|err| {
         BantoError::Other(format!("スコープのデシリアライズに失敗しました: {err}"))
@@ -557,6 +604,7 @@ fn row_to_summary(row: ApiKeyRow) -> Result<ApiKeySummary, BantoError> {
         name,
         prefix,
         scopes,
+        mode: ApiKeyMode::decode(mode)?,
         created_at,
         last_used_at: last_used_at.and_then(|value| value.parse::<i64>().ok()),
         revoked_at,
@@ -626,18 +674,28 @@ impl<S: ApiKeyScopes> ApiKeysService<S> {
             BantoError::Other(format!("スコープのシリアライズに失敗しました: {err}"))
         })?;
 
-        let id: i64 = sqlx::query_scalar(
+        let statement = if S::ISSUE_MODE.is_some() {
+            "INSERT INTO api_keys (name, prefix, key_hash, scopes, expires_at, mode) \
+             VALUES (?, ?, ?, ?, ?, ?) RETURNING id"
+        } else {
             "INSERT INTO api_keys (name, prefix, key_hash, scopes, expires_at) \
-             VALUES (?, ?, ?, ?, ?) RETURNING id",
-        )
-        .bind(name)
-        .bind(&prefix)
-        .bind(&key_hash)
-        .bind(&scopes_json)
-        .bind(expires_at.map(|value| value.to_string()))
-        .fetch_one(&self.pool)
-        .await
-        .map_err(banto_storage::storage_error)?;
+             VALUES (?, ?, ?, ?, ?) RETURNING id"
+        };
+        let query = sqlx::query_scalar(statement)
+            .bind(name)
+            .bind(&prefix)
+            .bind(&key_hash)
+            .bind(&scopes_json)
+            .bind(expires_at.map(|value| value.to_string()));
+        let query = if let Some(mode) = S::ISSUE_MODE {
+            query.bind(mode.as_str())
+        } else {
+            query
+        };
+        let id: i64 = query
+            .fetch_one(&self.pool)
+            .await
+            .map_err(banto_storage::storage_error)?;
 
         Ok(IssuedApiKey {
             id,
@@ -650,10 +708,12 @@ impl<S: ApiKeyScopes> ApiKeysService<S> {
 
     /// 発行済みキーの一覧（`key_hash` は返さない）。作成順。
     pub async fn list(&self) -> Result<Vec<ApiKeySummary>, BantoError> {
-        let rows: Vec<ApiKeyRow> = sqlx::query_as(
-            "SELECT id, name, prefix, scopes, created_at, last_used_at, revoked_at, tripped_at, \
-             expires_at FROM api_keys ORDER BY id",
-        )
+        let rows: Vec<ApiKeyRow> = sqlx::query_as(key_select!(
+            S,
+            "id, name, prefix, scopes, created_at, last_used_at, revoked_at, tripped_at, \
+             expires_at",
+            "ORDER BY id"
+        ))
         .fetch_all(&self.pool)
         .await
         .map_err(banto_storage::storage_error)?;
@@ -731,10 +791,12 @@ impl<S: ApiKeyScopes> ApiKeysService<S> {
     /// 「更新後の行を読み直して `ApiKeySummary` にする」処理。`id` が
     /// 存在しない場合のみ `NotFound`。
     async fn fetch_summary(&self, id: i64) -> Result<ApiKeySummary, BantoError> {
-        let row: Option<ApiKeyRow> = sqlx::query_as(
-            "SELECT id, name, prefix, scopes, created_at, last_used_at, revoked_at, tripped_at, \
-             expires_at FROM api_keys WHERE id = ?",
-        )
+        let row: Option<ApiKeyRow> = sqlx::query_as(key_select!(
+            S,
+            "id, name, prefix, scopes, created_at, last_used_at, revoked_at, tripped_at, \
+             expires_at",
+            "WHERE id = ?"
+        ))
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -766,10 +828,12 @@ impl<S: ApiKeyScopes> ApiKeysService<S> {
             return Ok(ApiKeyLookup::NotFound);
         };
 
-        let row: Option<LookupRow> = sqlx::query_as(
-            "SELECT id, name, key_hash, scopes, last_used_at, revoked_at, tripped_at, \
-             expires_at FROM api_keys WHERE prefix = ?",
-        )
+        let row: Option<LookupRow> = sqlx::query_as(key_select!(
+            S,
+            "id, name, key_hash, scopes, last_used_at, revoked_at, tripped_at, \
+             expires_at",
+            "WHERE prefix = ?"
+        ))
         .bind(prefix)
         .fetch_optional(&self.pool)
         .await
@@ -784,6 +848,7 @@ impl<S: ApiKeyScopes> ApiKeysService<S> {
             revoked_at,
             tripped_at,
             expires_at,
+            mode,
         )) = row
         else {
             return Ok(ApiKeyLookup::NotFound);
@@ -817,6 +882,7 @@ impl<S: ApiKeyScopes> ApiKeysService<S> {
             name,
             prefix: prefix.to_string(),
             scopes,
+            mode: ApiKeyMode::decode(mode)?,
             last_used_at_ms,
         }))
     }

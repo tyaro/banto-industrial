@@ -145,6 +145,7 @@ async fn run() {
         name: "writer".into(),
         prefix: issued.prefix.clone(),
         scopes: vec![format!("write:{tag}")],
+        mode: Some(banto_api_keys::ApiKeyMode::Legacy),
         last_used_at_ms: None,
     };
     let audit = WriteAuditService::new(pool.clone());

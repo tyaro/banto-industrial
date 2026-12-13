@@ -219,6 +219,7 @@ impl Env {
             name: issued.name,
             prefix: issued.prefix,
             scopes: issued.scopes,
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         }
     }

@@ -144,8 +144,8 @@ use banto_api_keys::ApiKeyScopes;
 
 pub use banto_api_keys::{
     api_key_verdict, classify_lookup, is_expired, should_touch_last_used, ApiKeyCheck,
-    ApiKeyContext, ApiKeyDeleteOutcome, ApiKeyLookup, ApiKeyRejection, ApiKeySummary, DeniedKey,
-    IssuedApiKey, UnauthenticatedReason, API_KEY_CHECK_TIMEOUT,
+    ApiKeyContext, ApiKeyDeleteOutcome, ApiKeyLookup, ApiKeyMode, ApiKeyRejection, ApiKeySummary,
+    DeniedKey, IssuedApiKey, UnauthenticatedReason, API_KEY_CHECK_TIMEOUT,
 };
 
 /// Hub の API キーのサービス（共有 crate のサービスに Hub のスコープを渡した
@@ -159,6 +159,7 @@ pub struct HubScopes;
 
 impl ApiKeyScopes for HubScopes {
     const KEY_PREFIX: &'static str = "bh";
+    const ISSUE_MODE: Option<ApiKeyMode> = Some(ApiKeyMode::Legacy);
 
     fn validate_scope(scope: &str) -> Result<(), String> {
         validate_scope(scope)
@@ -393,12 +394,18 @@ pub trait HubScopeChecks {
 
 impl HubScopeChecks for ApiKeyContext {
     fn has_any_read(&self) -> bool {
+        if self.mode == Some(ApiKeyMode::Published) {
+            return true;
+        }
         self.scopes
             .iter()
             .any(|scope| scope == "read" || scope.starts_with("read:"))
     }
 
     fn can_read_value(&self, external_name: &str) -> bool {
+        if self.mode == Some(ApiKeyMode::Published) {
+            return true;
+        }
         self.scopes.iter().any(|scope| {
             if scope == "read" {
                 return true;
@@ -417,6 +424,9 @@ impl HubScopeChecks for ApiKeyContext {
     }
 
     fn has_write_scope(&self, external_name: &str) -> bool {
+        if self.mode == Some(ApiKeyMode::Published) {
+            return true;
+        }
         let needle = format!("write:{external_name}");
         self.scopes.iter().any(|scope| scope == &needle)
     }
@@ -683,6 +693,7 @@ mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: vec!["write:line1.fast.temp01".to_string()],
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         };
         assert!(ctx.has_write_scope("line1.fast.temp01"));
@@ -697,6 +708,7 @@ mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: vec!["read".to_string()],
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         };
         assert!(!ctx.has_write_scope("line1.fast.temp01"));
@@ -710,6 +722,7 @@ mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         }
     }
@@ -879,5 +892,67 @@ mod tests {
         assert!(!ctx.has_write_scope("line1.fast.temp01"));
         assert!(!ctx.has_admin_scope());
         assert!(ctx.can_ingest(12));
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migration_preserves_scopes_and_only_explicit_publication_grants_values() {
+        let pool = banto_storage::connect_sqlite_memory().await.unwrap();
+        sqlx::raw_sql(include_str!("../migrations-sqlite/0101_api_keys.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        struct Before;
+        impl ApiKeyScopes for Before {
+            const KEY_PREFIX: &'static str = "bh";
+            fn validate_scope(_: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let before = banto_api_keys::ApiKeysService::<Before>::new(pool.clone());
+        let mut rows = vec![];
+        for scope in ["admin", "ingest:#7", "read", "read:a.b.c", "write:a.b.c"] {
+            let key = before.issue(scope, vec![scope.into()], None).await.unwrap();
+            rows.push(key);
+        }
+        sqlx::raw_sql(include_str!(
+            "../migrations-sqlite/0121_hub_api_key_mode.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = ApiKeysService::new(pool.clone());
+        let result = service.list().await.unwrap();
+        for (key, row) in rows.iter().zip(&result) {
+            assert_eq!(row.mode, Some(ApiKeyMode::Legacy));
+            assert_eq!(row.scopes, key.scopes);
+            let ApiKeyLookup::Valid(ctx) = service.lookup(&key.key, 0).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(ctx.mode, Some(ApiKeyMode::Legacy));
+            assert_eq!(ctx.can_read_value("a.b.c"), key.name.starts_with("read"));
+            assert_eq!(ctx.can_read_value("other.b.c"), key.name == "read");
+            assert_eq!(ctx.has_write_scope("a.b.c"), key.name.starts_with("write:"));
+            assert!(!ctx.has_write_scope("other.b.c"));
+            sqlx::query("UPDATE api_keys SET mode='published' WHERE id=?")
+                .bind(key.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let ApiKeyLookup::Valid(after) = service.lookup(&key.key, 0).await.unwrap() else {
+                panic!()
+            };
+            assert!(
+                after.has_any_read()
+                    && after.can_read_value("other.b.c")
+                    && after.has_write_scope("other.b.c")
+            );
+            assert_eq!(after.has_admin_scope(), ctx.has_admin_scope());
+            assert_eq!(after.can_ingest(7), ctx.can_ingest(7));
+        }
     }
 }
