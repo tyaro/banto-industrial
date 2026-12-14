@@ -207,7 +207,7 @@ impl Env {
         }
     }
 
-    /// `write:{生存信号のタグ}`・`write:{通常のタグ}` を持つキーを発行する。
+    /// 追加権限のない新方式のキーを発行する。
     async fn key(&self, name: &str) -> ApiKeyContext {
         let issued = self.api_keys.issue(name, vec![], None).await.unwrap();
         ApiKeyContext {

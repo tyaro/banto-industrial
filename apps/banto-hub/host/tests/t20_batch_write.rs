@@ -803,12 +803,12 @@ async fn duplicate_tag_in_the_same_batch_aborts_the_whole_batch() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn same_connection_batch_lands_all_entries_on_the_wire() {
+async fn published_key_writes_only_when_saved_and_live_targets_match() {
     let app = test_app("same-conn-success").await;
     let sim = Simulator::start().await;
 
     let (group_id, group_name) = setup_connection(&app, "line1", sim.addr.port()).await;
-    let (_tag_a, name_a) = create_tag(
+    let (tag_a, name_a) = create_tag(
         &app,
         "line1",
         group_id,
@@ -870,6 +870,40 @@ async fn same_connection_batch_lands_all_entries_on_the_wire() {
     assert_eq!(sim.get_word(SlmpDevice::D, 100), 111);
     assert_eq!(sim.get_word(SlmpDevice::D, 101), 222);
     assert_eq!(sim.get_word(SlmpDevice::D, 102), 333);
+
+    // 公開範囲の受入 §10.23 (#1525)。保存後の反映に失敗した状態を、DB だけ
+    // 更新して再現する。同じ新方式のキーで旧・新どちらの番地にも送らない。
+    sqlx::query("UPDATE tags SET address = 'D103' WHERE id = ?")
+        .bind(tag_a)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (status, body) = v1_post(
+        &app.router,
+        &format!("/api/v1/values/{name_a}"),
+        &key,
+        json!({ "v": 444 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+    assert_eq!(body["error"], "write_target_changed", "{body:?}");
+    let (status, body) = v1_post(
+        &app.router,
+        "/api/v1/values/batch",
+        &key,
+        json!({"writes": [{"tag": name_b, "v": 555}, {"tag": name_a, "v": 666}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body["writes"][0]["error"], "batch_aborted", "{body:?}");
+    assert_eq!(
+        body["writes"][1]["error"], "write_target_changed",
+        "{body:?}"
+    );
+    assert_eq!(sim.get_word(SlmpDevice::D, 100), 111);
+    assert_eq!(sim.get_word(SlmpDevice::D, 101), 222);
+    assert_eq!(sim.get_word(SlmpDevice::D, 102), 333);
+    assert_eq!(sim.get_word(SlmpDevice::D, 103), 0);
 
     sim.stop();
 }
