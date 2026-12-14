@@ -49,7 +49,8 @@ hub_url = "https://127.0.0.1:8723"
 # Never retrieve a pin from the URL above.
 hub_tls_pinned_certs = []
 
-# 必須。Hub の管理 UI で発行した API キー。スコープは `admin` と
-# `read` の両方が必要（admin だけでは /api/v1/{tags,values,stream} が
-# 403 になる）。このファイルに平文で置かれる - 置き場の ACL で守る。
+# 必須。Hub の管理 UI で `admin` を付けて発行した API キー。
+# DB ブリッジを使うときは対象の `ingest:#{接続 id}` も指定する。
+# 保存対象のタグは収集グループの設定で REST・WebSocket に公開する。
+# キーはこのファイルに平文で置かれる - 置き場の ACL で守る。
 api_key = ""

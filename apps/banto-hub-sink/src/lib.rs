@@ -84,7 +84,7 @@
 //!   Hub が止まっている間に一般の利用者がループバックのポートを先に取ると、キーを
 //!   送ってしまう穴はこの ACL では塞がらない（#644）。
 //! - DB ブリッジ（[`source`]）は同じキーに `ingest:#{id}` のスコープを足して使う
-//!   （`admin` + `read` + `ingest:#12` …）。`GET /api/ingest/bridge-config` も読む DB の
+//!   （`admin` + `ingest:#12` …）。`GET /api/ingest/bridge-config` も読む DB の
 //!   パスワードを平文で返す（同じループバックの前提）。スコープの無い接続は動かさない。
 //! - API キーと DB パスワードは**ログにも Hub への status push にも
 //!   出さない**。sqlx のエラーは [`status::sanitize_db_error`] で

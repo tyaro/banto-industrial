@@ -44,7 +44,7 @@
 //! hub_tls_pinned_certs = ['''-----BEGIN CERTIFICATE-----
 //! ...verified Hub certificate...
 //! -----END CERTIFICATE-----''']
-//! # 必須。Hub で発行した API キー。スコープは `admin` と `read` の両方
+//! # 必須。Hub で `admin` を付けて発行した API キー
 //! # （下記「API キーに必要なスコープ」参照）。**このファイルに平文で
 //! # 置かれる** - v1 は MQTT のパスワードと同じ前提（§2.2・§6-3）なので、
 //! # 置き場の ACL で守る（上の「置き場」）。
@@ -78,16 +78,14 @@
 //!
 //! ## API キーに必要なスコープ（実装上の注意）
 //!
-//! 設計 §5.2 は「サイドカー専用に発行した **admin** キー」と書いているが、
-//! `banto_hub_core::api_keys` の `admin` スコープは read/write と**直交**で、
-//! `admin` だけのキーでは `/api/v1/{tags,values,stream}`（SDK の購読経路）が
-//! 403 になる。したがってサイドカーのキーは **`admin` と `read` の両方**を
-//! 持つ必要がある（`["admin", "read"]` で発行する）。この 1 本を
-//! `api_key` に書く。DB ブリッジ（[`crate::source`]、R2a-3b）を動かすときは、同じキーに
-//! ブリッジの `push` 接続ごとの `ingest:#{接続 id}` も足す（`admin` + `read` +
-//! `ingest:#12` …。docs/hub/banto-hub-ingest-design.md §10.3）。スコープの無い接続のブリッジは
-//! 動かさない。`config_refresh_secs` はブリッジの設定（`GET /api/ingest/bridge-config`）の
-//! 取得の間隔にも使う（項目は増やさない）。
+//! 設定取得と状態通知のために、新しいサイドカー専用キーは `admin` を付けて発行し、
+//! `api_key` に書く。保存対象のタグは収集グループの設定で REST・WebSocket に公開する。
+//! 新方式のキーはその経路の公開範囲で値を購読できる。使用中の旧方式のキーでは、
+//! 同じ公開設定に加えて従来の読み取りスコープが適用される。
+//! DB ブリッジ（[`crate::source`]、R2a-3b）を動かすときは、キーの発行時に
+//! 対象の `push` 接続ごとの `ingest:#{接続 id}` も指定する（例: `["admin", "ingest:#12"]`。
+//! docs/hub/banto-hub-ingest-design.md §10.3）。スコープの無い接続のブリッジは動かさない。
+//! `config_refresh_secs` はブリッジの設定（`GET /api/ingest/bridge-config`）の取得の間隔にも使う。
 
 pub mod place;
 
@@ -214,7 +212,7 @@ fn env_line() -> String {
 }
 
 /// キーの失効・再発行の案内。
-const REISSUE_LINE: &str = "Hub の管理画面の「API キー」でこのキーを失効し、admin と read のスコープで新しいキーを発行して書き換えてください";
+const REISSUE_LINE: &str = "Hub の管理画面の「API キー」でこのキーを失効し、admin を付けた新しいキーに書き換えてください。DB ブリッジを使う場合は対象の ingest スコープも指定してください";
 
 impl ConfigError {
     /// 利用者に出す行（1 行 1 理由。頭の `banto-hub-sink: ` は呼ぶ側が付ける）。
@@ -390,7 +388,7 @@ pub struct SidecarConfig {
     /// non-loopback HTTP retains the existing compatibility mode.
     /// Userinfo, query and fragment are rejected when loading the config.
     pub hub_url: String,
-    /// `admin` + `read` スコープの API キー（このモジュールの doc comment
+    /// `admin` と必要な `ingest:#{接続 id}` スコープの API キー（このモジュールの doc comment
     /// 「API キーに必要なスコープ」参照）。**ログ禁止**。
     pub api_key: String,
     /// Configured only for the loopback HTTPS transport.
@@ -470,7 +468,7 @@ impl SidecarConfig {
         if api_key.is_empty() {
             return Err(ConfigError::Invalid {
                 field: "api_key",
-                message: "空です。Hub で admin と read のスコープを持つ API キーを発行して設定してください".to_string(),
+                message: "空です。Hub で admin を付けた API キーを発行して設定してください。DB ブリッジを使う場合は対象の ingest スコープも指定してください".to_string(),
             });
         }
         // SDK の `SecretApiKey` と同じ受け入れ条件（bearer ヘッダに載る

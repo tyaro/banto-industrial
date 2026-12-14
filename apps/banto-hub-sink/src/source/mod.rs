@@ -46,7 +46,7 @@
 //! false` = 「権限なし」）、参照先の DB 接続が Hub で無効、クエリが 1 本も無い。どれも
 //! 状態（[`BridgeSupervisor::statuses`]）に理由を出し、ログに 1 回だけ warn して、DB にも
 //! Hub の送信口にも繋がない（§11 の R2a-3b の監査「スコープの無い接続を動かさない」）。
-//! API キーは今の Sink の 1 本に `ingest:#{id}` を足す（`admin` + `read` + `ingest:#12` …、
+//! Sink の API キーの発行時に `ingest:#{id}` も指定する（`admin` + `ingest:#12` …、
 //! §10.3）。Hub は `ingestAllowed: false` の source のパスワードを返さない。
 //!
 //! 取得の失敗（Hub 未起動・キーの失効など）では動いている source を止めない（WS の側で
