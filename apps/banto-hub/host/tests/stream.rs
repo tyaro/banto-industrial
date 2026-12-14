@@ -652,7 +652,7 @@ async fn api_key_ws_keeps_streaming_normal_output_during_all_simulation() {
 
     let issued = app
         .api_keys
-        .issue("all-simulation-reader", vec!["read".to_string()], None)
+        .issue("all-simulation-reader", vec![], None)
         .await
         .expect("issue should succeed");
     let mut api_key_ws = connect_ws(&app.ws_url("/api/v1/stream"), Some(&issued.key))
@@ -1043,8 +1043,7 @@ async fn stream_requires_auth_and_read_scope() {
         other => panic!("expected an HTTP-level rejection, got {other:?}"),
     }
 
-    let issued = app
-        .api_keys
+    let issued = common::LegacyKeys::new(app.pool.clone())
         .issue(
             "writer-only",
             vec!["write:line1.fast.temp01".to_string()],
@@ -1444,6 +1443,90 @@ async fn seed_two_connections_two_tags(app: &TestApp, sim_port: u16) {
         .unwrap();
 }
 
+/// 公開停止と再公開を同じ WebSocket で見る。タグは catalog だけに反映し、値の変化がなくても
+/// 再公開で差分の基準が作り直されることを確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_key_stream_observes_group_publication_while_subscribed() {
+    use tower::ServiceExt;
+
+    let app = test_app("group-publication").await;
+    seed_two_connections_two_tags(&app, 15101).await;
+    app.manager
+        .commit_catalog(
+            &banto_collect::RegistrySnapshot::load(&app.pool)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tag = "line1.fast.temp01";
+    let group = app.manager.tag_map().get(tag).unwrap().ids.1;
+    let issued = app.api_keys.issue("reader", vec![], None).await.unwrap();
+    let mut ws = connect_ws(&app.ws_url("/api/v1/stream"), Some(&issued.key))
+        .await
+        .unwrap();
+    send_json(
+        &mut ws,
+        json!({"op":"subscribe","id":1,"tags":["*"],"mode":"on_change"}),
+    )
+    .await;
+    let initial = recv_matching(&mut ws, |m| m["op"] == "data" && m["id"] == 1).await;
+    assert_eq!(initial["values"].as_array().unwrap().len(), 2);
+    let publish = async |rest: bool| {
+        let request =
+            axum::http::Request::put(format!("/api/collection-groups/{group}/publication"))
+                .header("Authorization", format!("Bearer {}", app.token))
+                .header("X-Banto-Client", "banto")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"rest":rest,"grpc":true,"mcp":true,"mqtt":true,"opcua":true})
+                        .to_string(),
+                ))
+                .unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["activity"]["restRecentKeys"]["count"], 0);
+        body["activity"]["websocketSubscriptions"].as_u64().unwrap()
+    };
+    assert_eq!(publish(false).await, 1);
+    send_json(
+        &mut ws,
+        json!({"op":"subscribe","id":2,"tags":[tag],"mode":"on_change"}),
+    )
+    .await;
+    let denied = recv_matching(&mut ws, |m| m["id"] == 2).await;
+    assert_eq!(denied["code"], "unknown_tag");
+    // 初期値の次の interval 応答までに、購読 1 も非公開の状態で 1 回は評価される。
+    send_json(
+        &mut ws,
+        json!({"op":"subscribe","id":3,"tags":["*"],"mode":"interval","interval_ms":250}),
+    )
+    .await;
+    for _ in 0..2 {
+        let tick = recv_matching(&mut ws, |m| m["op"] == "data" && m["id"] == 3).await;
+        assert_eq!(tick["values"].as_array().unwrap().len(), 1);
+        assert_eq!(tick["values"][0]["tag"], "line2.slow.press01");
+    }
+    assert_eq!(publish(true).await, 2);
+    let restored = recv_matching(&mut ws, |m| m["op"] == "data" && m["id"] == 1).await;
+    assert_eq!(restored["values"][0]["tag"], tag);
+    send_json(&mut ws, json!({"op":"unsubscribe","id":3})).await;
+    send_json(&mut ws, json!({"op":"ping"})).await;
+    recv_matching(&mut ws, |m| m["op"] == "pong").await;
+    assert_eq!(publish(true).await, 1);
+    drop(ws);
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            publish(true).await == 0
+        })
+        .await
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wildcard_subscription_with_per_tag_read_scope_only_receives_in_scope_tag() {
     let app = test_app("per-tag-read-scope").await;
@@ -1475,8 +1558,7 @@ async fn wildcard_subscription_with_per_tag_read_scope_only_receives_in_scope_ta
         "collector should observe both seeded tags"
     );
 
-    let issued = app
-        .api_keys
+    let issued = common::LegacyKeys::new(app.pool.clone())
         .issue(
             "line1-temp01-reader",
             vec!["read:line1.fast.temp01".to_string()],
@@ -1563,7 +1645,7 @@ async fn wildcard_subscription_with_bare_read_scope_receives_every_tag() {
 
     let issued = app
         .api_keys
-        .issue("bare-reader", vec!["read".to_string()], None)
+        .issue("bare-reader", vec![], None)
         .await
         .expect("issue should succeed");
 
@@ -1912,7 +1994,7 @@ fn now_ms() -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_key_streams_close_within_an_interval_after_revoke_trip_or_expiry() {
     let app = test_app_with_revalidation("revalidate-api-key", TEST_REVALIDATION).await;
-    let read = || vec!["read".to_string()];
+    let read = || vec![];
     let revoked = app.api_keys.issue("revoked", read(), None).await.unwrap();
     let tripped = app.api_keys.issue("tripped", read(), None).await.unwrap();
     let expired = app.api_keys.issue("expired", read(), None).await.unwrap();
@@ -1965,11 +2047,7 @@ async fn api_key_stream_keeps_delivering_while_the_key_store_errors() {
     let app = test_app_with_revalidation("revalidate-db-error", TEST_REVALIDATION).await;
     let sim = Simulator::start().await;
     seed_one_tag(&app, &sim, 11).await;
-    let issued = app
-        .api_keys
-        .issue("db-error", vec!["read".to_string()], None)
-        .await
-        .unwrap();
+    let issued = app.api_keys.issue("db-error", vec![], None).await.unwrap();
     let mut ws = open_interval_stream(&app, &issued.key).await;
 
     // 照合の SELECT が失敗するようにする（`api_keys` の #434 のテストと同じ手）。
@@ -2001,11 +2079,7 @@ async fn api_key_stream_keeps_delivering_while_the_key_check_does_not_return() {
     let app = test_app_with_revalidation("revalidate-db-hang", TEST_REVALIDATION).await;
     let sim = Simulator::start().await;
     seed_one_tag(&app, &sim, 12).await;
-    let issued = app
-        .api_keys
-        .issue("db-hang", vec!["read".to_string()], None)
-        .await
-        .unwrap();
+    let issued = app.api_keys.issue("db-hang", vec![], None).await.unwrap();
     let mut ws = open_interval_stream(&app, &issued.key).await;
 
     // 接続プールを使い切る: 照合は接続の取得で止まり、上限（500ms）で打ち切られる。

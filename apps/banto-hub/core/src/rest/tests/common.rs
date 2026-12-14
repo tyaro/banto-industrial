@@ -258,6 +258,29 @@ pub(super) async fn router_with_token() -> (Router, String, tempfile::TempDir) {
     (env.router, env.admin_token, env._dir)
 }
 
+/// 更新前の発行経路をテスト内だけで再現。DB の既定値で legacy になる。
+pub(super) async fn legacy_api_key(
+    pool: &sqlx::SqlitePool,
+    name: &str,
+    scopes: &[&str],
+) -> (StatusCode, serde_json::Value) {
+    struct PreMigration;
+    impl banto_api_keys::ApiKeyScopes for PreMigration {
+        const KEY_PREFIX: &'static str = "bh";
+        fn validate_scope(_: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let issued = banto_api_keys::ApiKeysService::<PreMigration>::new(pool.clone())
+        .issue(name, scopes.iter().map(|s| s.to_string()).collect(), None)
+        .await
+        .unwrap();
+    (
+        StatusCode::CREATED,
+        serde_json::json!({"id":issued.id,"key":issued.key,"prefix":issued.prefix,"name":issued.name,"scopes":issued.scopes}),
+    )
+}
+
 /// `POST /api/api-keys` through the admin surface (bearer + CSRF +
 /// admin RBAC). Returns the parsed JSON body (`{ id, name, prefix,
 /// scopes, key }` on success).

@@ -8,7 +8,7 @@
 //! ```text
 //! GET /api/local-admin/status          -> still in local_admin?
 //!   yes -> POST /api/auth/grant/localAdmin     -> admin grant bearer (loopback only)
-//!          POST /api/api-keys  (scopes: ["read"], under the grant) -> plaintext key, once
+//!          POST /api/api-keys  (scopes: [], under the grant) -> plaintext key, once
 //!          POST /api/auth/logout (the grant)       -> the grant is dropped
 //!          KeyStore::set                           -> OS keyring
 //!          GET /api/v1/tags (via banto-tagclient)  -> proof it works
@@ -45,7 +45,7 @@
 //!
 //! # 固定していること
 //!
-//! * Issuing is whitelisted to [`ISSUABLE_SCOPES`] (v1: `read`). `admin` and
+//! * Issuing is whitelisted to [`ISSUABLE_SCOPES`] (empty; published writable tags can be written). `admin` and
 //!   every `write:` form are refused in code, before any network call - a
 //!   self-issued `admin` key would outlive lockdown through the MCP surface
 //!   and amount to a permanent bypass of it.

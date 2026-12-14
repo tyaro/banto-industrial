@@ -1018,11 +1018,7 @@ impl Fixture {
         let api_key = issue_key(
             &app,
             "bridge",
-            &[
-                "admin".to_string(),
-                "read".to_string(),
-                format!("ingest:#{}", push.id),
-            ],
+            &["admin".to_string(), format!("ingest:#{}", push.id)],
         )
         .await;
         collection(&app, "start").await;
@@ -1983,11 +1979,7 @@ async fn parity_9_three_queries_at_the_registration_limit() {
     let api_key = issue_key(
         &app,
         "bridge-limit",
-        &[
-            "admin".to_string(),
-            "read".to_string(),
-            format!("ingest:#{}", push.id),
-        ],
+        &["admin".to_string(), format!("ingest:#{}", push.id)],
     )
     .await;
     collection(&app, "start").await;

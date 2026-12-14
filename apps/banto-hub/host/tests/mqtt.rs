@@ -931,6 +931,316 @@ async fn retain_delivers_last_value_to_a_fresh_subscriber() {
     );
 }
 
+async fn retained_group(pool: &SqlitePool, controller: &CollectionController, port: u16) -> i64 {
+    let connection = PlcConnectionService::new(pool.clone())
+        .create(conn_input("line1", port))
+        .await
+        .unwrap();
+    let group = CollectionGroupService::new(pool.clone())
+        .create(group_input("fast", connection.id, 100))
+        .await
+        .unwrap();
+    TagService::new(pool.clone())
+        .create(tag_input("temp01", group.id, "40001", "i16"))
+        .await
+        .unwrap();
+    controller.commit_catalog_and_apply_live().await.unwrap();
+    assert_eq!(
+        controller.start(RunMode::Configured).await.unwrap().state,
+        CollectionState::Running
+    );
+    group.id
+}
+
+async fn publish_group(router: &Router, token: &str, group: i64, mqtt: bool) -> Value {
+    let (status, body) = write_json(
+        router,
+        "PUT",
+        &format!("/api/collection-groups/{group}/publication"),
+        token,
+        json!({"opcua":true,"rest":true,"grpc":true,"mcp":true,"mqtt":mqtt}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    body
+}
+
+async fn pending_retained_count(router: &Router, token: &str, group: i64) -> i64 {
+    let (status, body) = get_json_admin(
+        router,
+        &format!("/api/collection-groups/{group}/publication"),
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    body["mqttRetainedDeletionCount"].as_i64().unwrap()
+}
+
+async fn assert_no_retained_value(port: u16, topic: &str) {
+    let options = MqttOptions::new("after-hide", "127.0.0.1", port);
+    let (client, mut events) = AsyncClient::new(options, 8);
+    client.subscribe(topic, QoS::AtLeastOnce).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match events.poll().await.unwrap() {
+                Event::Incoming(Packet::SubAck(_)) => break,
+                Event::Incoming(Packet::Publish(value)) => panic!("unexpected value: {value:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("subscriber must connect and receive SUBACK");
+    let observed = tokio::time::timeout(Duration::from_millis(800), async {
+        loop {
+            if let Event::Incoming(Packet::Publish(value)) = events.poll().await.unwrap() {
+                return value;
+            }
+        }
+    })
+    .await;
+    assert!(observed.is_err(), "unexpected retained value: {observed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_publication_clears_mqtt_retention_and_republishes_the_latest_value() {
+    let broker_port = start_test_broker().await;
+    let app = test_app("pub-retain-live").await;
+    let sim = Simulator::start().await;
+    sim.set_holding_register(0, 42);
+    let group = retained_group(&app.pool, &app.controller, sim.addr.port()).await;
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            app.manager
+                .current_values()
+                .and_then(|c| c.get("tag:1"))
+                .and_then(|s| s.value)
+                == Some(42.0)
+        })
+        .await
+    );
+    let topic = "banto/line1/fast/temp01";
+    // 通常の値は QoS 0 でも、削除は同じ経路で QoS 1 の確認を待つ。
+    let (status, _) = write_json(
+        &app.router,
+        "PUT",
+        "/api/mqtt-settings",
+        &app.token,
+        json!({
+            "enabled": true, "host": "127.0.0.1", "port": broker_port,
+            "clientId": "pub-retain-live", "prefix": "banto", "qos": 0,
+            "minIntervalMs": 0,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first =
+        collect_messages(broker_port, "before-hide", topic, 1, Duration::from_secs(6)).await;
+    assert_eq!(payload_json(&first, topic).unwrap()["v"], 42.0);
+    assert_eq!(
+        publish_group(&app.router, &app.token, group, false).await["mqttRetainedDeletionCount"],
+        1
+    );
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            pending_retained_count(&app.router, &app.token, group).await == 0
+        })
+        .await
+    );
+    sim.set_holding_register(0, 43);
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            app.manager
+                .current_values()
+                .and_then(|c| c.get("tag:1"))
+                .and_then(|s| s.value)
+                == Some(43.0)
+        })
+        .await
+    );
+    assert_no_retained_value(broker_port, topic).await;
+    publish_group(&app.router, &app.token, group, true).await;
+    let restored = collect_messages(
+        broker_port,
+        "after-restore",
+        topic,
+        1,
+        Duration::from_secs(6),
+    )
+    .await;
+    assert_eq!(payload_json(&restored, topic).unwrap()["v"], 43.0);
+}
+
+/// ACK を任意の時点で止められる試験用ブローカー。ローカル TCP だけを使う。
+async fn mqtt_test_packet(socket: &mut tokio::net::TcpStream) -> Packet {
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut bytes = vec![socket.read_u8().await.unwrap()];
+        let mut remaining = 0;
+        for shift in [0, 7, 14, 21] {
+            let byte = socket.read_u8().await.unwrap();
+            bytes.push(byte);
+            remaining |= usize::from(byte & 127) << shift;
+            if byte & 128 == 0 {
+                let header = bytes.len();
+                bytes.resize(header + remaining, 0);
+                socket.read_exact(&mut bytes[header..]).await.unwrap();
+                let mut buffer = bytes.as_slice().into();
+                return Packet::read(&mut buffer, 64 * 1024).unwrap();
+            }
+        }
+        panic!("malformed MQTT packet")
+    })
+    .await
+    .expect("timed out reading a packet from Hub")
+}
+
+async fn accept_mqtt_test_connection(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let mut socket = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("Hub did not connect")
+        .unwrap()
+        .0;
+    assert!(matches!(
+        mqtt_test_packet(&mut socket).await,
+        Packet::Connect(_)
+    ));
+    socket.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+    socket
+}
+
+async fn mqtt_test_publish(socket: &mut tokio::net::TcpStream, topic: &str) -> rumqttc::Publish {
+    use tokio::io::AsyncWriteExt;
+
+    for _ in 0..20 {
+        match mqtt_test_packet(socket).await {
+            Packet::Publish(publish) if publish.topic == topic => return publish,
+            Packet::Publish(publish) if publish.qos == QoS::AtLeastOnce => {
+                acknowledge_mqtt_test(socket, publish.pkid).await;
+            }
+            Packet::Publish(_) => {}
+            Packet::PingReq => socket.write_all(&[0xD0, 0]).await.unwrap(),
+            packet => panic!("unexpected MQTT packet: {packet:?}"),
+        }
+    }
+    panic!("Hub did not publish {topic}")
+}
+
+async fn acknowledge_mqtt_test(socket: &mut tokio::net::TcpStream, id: u16) {
+    use tokio::io::AsyncWriteExt;
+    let [hi, lo] = id.to_be_bytes();
+    socket.write_all(&[0x40, 2, hi, lo]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mqtt_retained_deletion_waits_for_puback_across_disconnect_and_publisher_restart() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let broker_port = listener.local_addr().unwrap().port();
+    let app = all_simulation_test_app("pub-retain-retry").await;
+    let sim = Simulator::start().await;
+    let group = retained_group(&app.pool, &app.controller, sim.addr.port()).await;
+    let topic = "banto/line1/fast/temp01";
+    let apply = async |enabled: bool| {
+        let (status, body) = put_mqtt_settings(
+            &app.router,
+            &app.token,
+            broker_port,
+            "pub-retain-retry",
+            0,
+            enabled,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    };
+    apply(true).await;
+    let mut socket = accept_mqtt_test_connection(&listener).await;
+    let initial = mqtt_test_publish(&mut socket, topic).await;
+    assert!(initial.retain && !initial.payload.is_empty());
+    acknowledge_mqtt_test(&mut socket, initial.pkid).await;
+    app.controller.stop().await;
+    assert_eq!(app.controller.status().state, CollectionState::Stopped);
+    apply(false).await;
+    drop(socket);
+    let disabled = publish_group(&app.router, &app.token, group, false).await;
+    assert_eq!(disabled["mqttRetainedUnavailableCount"], 1);
+
+    // MQTT が停止している間に保存した削除待ちを、新しい publisher で送る。
+    apply(true).await;
+    let mut socket = accept_mqtt_test_connection(&listener).await;
+    let failed = mqtt_test_publish(&mut socket, topic).await;
+    assert!(failed.retain && failed.payload.is_empty());
+    assert_eq!(failed.qos, QoS::AtLeastOnce);
+    assert_eq!(
+        pending_retained_count(&app.router, &app.token, group).await,
+        1
+    );
+    drop(socket); // PUBACK の前に切断。
+
+    let mut socket = accept_mqtt_test_connection(&listener).await;
+    let retried = mqtt_test_publish(&mut socket, topic).await;
+    assert!(retried.retain && retried.payload.is_empty());
+    assert_eq!(retried.qos, QoS::AtLeastOnce);
+    assert_eq!(
+        pending_retained_count(&app.router, &app.token, group).await,
+        1
+    );
+    // 古い PUBACK を保留したまま再公開し、値を送る前にもう一度非公開にする。
+    assert_eq!(
+        publish_group(&app.router, &app.token, group, true).await["mqttRetainedDeletionCount"],
+        0
+    );
+    assert_eq!(
+        publish_group(&app.router, &app.token, group, false).await["mqttRetainedDeletionCount"],
+        1
+    );
+    let replacement = mqtt_test_publish(&mut socket, topic).await;
+    assert!(replacement.payload.is_empty());
+    assert_ne!(replacement.pkid, retried.pkid);
+    acknowledge_mqtt_test(&mut socket, retried.pkid).await;
+    acknowledge_mqtt_test(&mut socket, replacement.pkid).await;
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            pending_retained_count(&app.router, &app.token, group).await == 0
+        })
+        .await
+    );
+
+    publish_group(&app.router, &app.token, group, true).await;
+    assert_eq!(
+        app.controller
+            .start(RunMode::Configured)
+            .await
+            .unwrap()
+            .state,
+        CollectionState::Running
+    );
+    let resumed = mqtt_test_publish(&mut socket, topic).await;
+    assert!(!resumed.payload.is_empty());
+    acknowledge_mqtt_test(&mut socket, resumed.pkid).await;
+    publish_group(&app.router, &app.token, group, false).await;
+    let outstanding = loop {
+        let item = mqtt_test_publish(&mut socket, topic).await;
+        if item.payload.is_empty() {
+            break item;
+        }
+        acknowledge_mqtt_test(&mut socket, item.pkid).await;
+    };
+    // 削除の PUBACK を待たずに再公開しても、同じ接続の後の発行が保持値になる。
+    assert_eq!(
+        publish_group(&app.router, &app.token, group, true).await["mqttRetainedDeletionCount"],
+        0
+    );
+    let fresh = mqtt_test_publish(&mut socket, topic).await;
+    assert!(fresh.retain && !fresh.payload.is_empty());
+    acknowledge_mqtt_test(&mut socket, outstanding.pkid).await;
+    acknowledge_mqtt_test(&mut socket, fresh.pkid).await;
+}
+
 // ---------------------------------------------------------------------------
 // 4. スロットル: min_interval_ms 内の連続変化は抑止され、明けに最新値が届く
 // ---------------------------------------------------------------------------

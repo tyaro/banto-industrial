@@ -110,7 +110,7 @@ export const NAV_GROUP_LABELS: Record<NavGroupKey, string> = { [ADMIN_GROUP_KEY]
  * アプリの中から着いた場合は `DemoOutOfScope.svelte` の案内を出す（直に開く・読み直すは
  * 静的な配信の 404）。ビルドの時点で定数なので、製品のビルドでは分岐ごと消える。
  */
-export const DEMO_NAV_PATHS: readonly AppPath[] = ['/tags'];
+export const DEMO_NAV_PATHS: readonly AppPath[] = ['/tags', '/api-keys'];
 
 /** このビルドがデモか（ビルド時の定数）。純粋関数には引数で渡す（試験で切り替えられる）。 */
 export const IS_DEMO_BUILD: boolean = import.meta.env.VITE_BANTO_DEMO === '1';

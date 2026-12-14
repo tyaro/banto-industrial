@@ -401,6 +401,19 @@ async fn admin_post(router: &Router, path: &str, token: &str, body: Value) -> (S
     (status, json)
 }
 
+async fn published_key(router: &Router, token: &str, name: &str) -> String {
+    let (status, body) = admin_post(
+        router,
+        "/api/api-keys",
+        token,
+        serde_json::json!({"name":name,"scopes":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(body["mode"], "published");
+    body["key"].as_str().unwrap().to_owned()
+}
+
 async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (StatusCode, Value) {
     let response = router
         .clone()
@@ -419,18 +432,6 @@ async fn v1_post(router: &Router, path: &str, bearer: &str, body: Value) -> (Sta
         .unwrap();
     let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
-}
-
-async fn issue_key(router: &Router, admin_token: &str, name: &str, scopes: &[&str]) -> String {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    body["key"].as_str().unwrap().to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -584,13 +585,13 @@ async fn read_now_round_trips_a_utf8_string_written_via_write_path() {
     .await;
     app.write_control.enable();
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "rw",
         &["write:line1.fast.recipe", "read:line1.fast.recipe"],
     )
-    .await;
+    .await
+    .0;
 
     let (status, body) = v1_post(
         &app.router,
@@ -633,13 +634,13 @@ async fn read_now_round_trips_a_shift_jis_string_written_via_write_path() {
     .await;
     app.write_control.enable();
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "rw",
         &["write:line1.fast.recipe", "read:line1.fast.recipe"],
     )
-    .await;
+    .await
+    .0;
 
     let (status, body) = v1_post(
         &app.router,
@@ -681,13 +682,9 @@ async fn read_now_applies_the_same_scaling_as_a_cache_read() {
 
     sim.set_word(SlmpDevice::D, 100, 500);
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader",
-        &["read:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "reader", &["read:line1.fast.temp01"])
+        .await
+        .0;
 
     let (status, body) = get_json(
         &app.router,
@@ -721,13 +718,9 @@ async fn read_now_returns_a_bit_value() {
 
     sim.set_bit(SlmpDevice::M, 50, true);
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader",
-        &["read:line1.fast.alarm"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "reader", &["read:line1.fast.alarm"])
+        .await
+        .0;
 
     let (status, body) = get_json(
         &app.router,
@@ -770,13 +763,13 @@ async fn read_now_returns_a_value_the_collection_cache_never_had() {
     .await;
     app.write_control.enable();
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "rw",
         &["write:line1.fast.recipe", "read:line1.fast.recipe"],
     )
-    .await;
+    .await
+    .0;
 
     let (status, body) = v1_post(
         &app.router,
@@ -835,7 +828,7 @@ async fn read_now_returns_a_value_the_collection_cache_never_had() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_now_is_404_for_an_unknown_tag() {
     let app = test_app("read-now-404").await;
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = published_key(&app.router, &app.admin_token, "reader").await;
 
     let (status, _body) =
         get_json(&app.router, "/api/v1/values/nope.nope.nope/read-now", &key).await;
@@ -860,13 +853,9 @@ async fn read_now_is_403_for_a_tag_outside_the_keys_read_scope() {
     )
     .await;
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader",
-        &["read:line1.fast.other_tag"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "reader", &["read:line1.fast.other_tag"])
+        .await
+        .0;
 
     let (status, _body) = get_json(
         &app.router,
@@ -887,7 +876,7 @@ async fn read_now_is_422_for_an_internal_tag() {
     let app = test_app("read-now-internal-422").await;
     let external_name = make_internal_tag(&app, "counter01").await;
 
-    let key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = published_key(&app.router, &app.admin_token, "reader").await;
 
     let (status, body) = get_json(
         &app.router,
@@ -938,13 +927,9 @@ async fn read_now_is_503_when_the_broker_session_is_gone() {
     assert!(app.sessions.stop_and_join(conn_id).await);
     assert_eq!(app.sessions.connection_count(), 0);
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader",
-        &["read:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "reader", &["read:line1.fast.temp01"])
+        .await
+        .0;
 
     let (status, body) = get_json(
         &app.router,
@@ -1020,13 +1005,13 @@ async fn mcp_read_tag_now_round_trips_a_string_value() {
     .await;
     app.write_control.enable();
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "rw",
         &["write:line1.fast.recipe", "read:line1.fast.recipe"],
     )
-    .await;
+    .await
+    .0;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1071,13 +1056,9 @@ async fn mcp_read_tag_now_denies_missing_read_scope() {
     )
     .await;
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader",
-        &["read:line1.fast.other_tag"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "reader", &["read:line1.fast.other_tag"])
+        .await
+        .0;
 
     let (status, body) = mcp_post(
         &app.router,
@@ -1167,7 +1148,9 @@ async fn read_now_is_422_for_an_address_the_modbus_driver_refuses() {
     let app = test_app("read-now-bad-modbus").await;
     let (_id, name) =
         make_hand_edited_string_tag(&app, modbus_conn_input("m1"), "40001", "D3000").await;
-    let key = issue_key(&app.router, &app.admin_token, "r", &["read:m1.fast.recipe"]).await;
+    let key = common::legacy_key(&app.pool, "r", &["read:m1.fast.recipe"])
+        .await
+        .0;
     let sessions_before = app.sessions.connection_count();
     let (status, body) = get_json(
         &app.router,
@@ -1198,13 +1181,13 @@ async fn read_now_and_write_are_422_and_send_the_broker_nothing_for_a_refused_ad
         .await
     );
     app.write_control.enable();
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
         "rw",
         &["read:line1.fast.recipe", "write:line1.fast.recipe"],
     )
-    .await;
+    .await
+    .0;
     let reads_before = sim.read_command_count();
     let writes_before = sim.write_command_count();
 
@@ -1272,13 +1255,9 @@ async fn read_now_reads_a_tag_stored_in_a_pre_canonical_spelling() {
         })
         .await
     );
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "r",
-        &["read:line1.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "r", &["read:line1.fast.temp01"])
+        .await
+        .0;
     let (status, body) = get_json(
         &app.router,
         &format!("/api/v1/values/{name}/read-now"),

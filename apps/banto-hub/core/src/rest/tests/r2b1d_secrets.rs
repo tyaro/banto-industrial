@@ -258,7 +258,7 @@ async fn bridge_config_lists_a_source_apart(reason: &str) {
         &env.router,
         &env.admin_token,
         "bridge",
-        &["admin", "read", scope.as_str()],
+        &["admin", scope.as_str()],
     )
     .await;
     let key = issued["key"].as_str().unwrap();

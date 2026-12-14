@@ -60,6 +60,7 @@
 	const rejectionReasonLabels: Record<string, string> = {
 		not_writable: '書込み不可のタグ',
 		not_found: 'タグが存在しない',
+		not_published: 'この経路では非公開のタグ',
 		missing_write_scope: '書込みスコープがない',
 		tag_disabled: 'タグが無効',
 		// #1280: 管理画面の書き込みで、確認した後に書き込み先が変わった。

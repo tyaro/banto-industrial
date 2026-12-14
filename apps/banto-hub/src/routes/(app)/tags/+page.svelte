@@ -129,6 +129,7 @@
 	import ConnectionTree from '#lib/components/ConnectionTree.svelte';
 	import TreeContextMenu from '#lib/components/TreeContextMenu.svelte';
 	import ConnectionDrawer from '#lib/components/ConnectionDrawer.svelte';
+	import GroupPublicationPanel from '#lib/components/GroupPublicationPanel.svelte';
 	import CollectionGroupDrawer from '#lib/components/CollectionGroupDrawer.svelte';
 	import type { ConnectionTreeNodeData } from '#lib/components/connectionTreeTypes.js';
 	import {
@@ -8529,8 +8530,7 @@
 	実装をそのまま使う。保存・削除の後は Drawer と同じ `reload()`。削除で対象が
 	消えると、URL から状態を決める `$effect` が「すべて」へ戻す。
 	接続先の設定には、配下の収集グループの一覧（押すとそのグループの「設定」へ）と
-	「収集グループを追加」（既存の作成のモーダル）を付ける。グループの公開の
-	トグル（§外部公開）はまだ無い。
+	「収集グループを追加」（既存の作成のモーダル）を付ける。グループの公開設定はフォームと独立して保存する。
 -->
 <!-- #1253: 下のログのパネル（`ThreePaneDock` の追加パネル `log`。タグモニタと同じ部品）。 -->
 <!--
@@ -8645,6 +8645,13 @@
 				onSaved={handleGroupDrawerSaved}
 				onDeleted={handleGroupDrawerDeleted}
 			/>
+			{#key settingsGroup.id}
+				<GroupPublicationPanel
+					groupId={settingsGroup.id}
+					groupName={settingsGroup.name}
+					{canWrite}
+				/>
+			{/key}
 		{:else}
 			<p class="loading">読み込み中…</p>
 		{/if}

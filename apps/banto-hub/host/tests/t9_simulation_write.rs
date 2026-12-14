@@ -375,18 +375,6 @@ async fn get_json(router: &Router, path: &str, bearer: &str) -> (StatusCode, Val
     (status, json)
 }
 
-async fn issue_key(router: &Router, admin_token: &str, scopes: &[&str]) -> String {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": "writer", "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    body["key"].as_str().unwrap().to_string()
-}
-
 /// `hub_write_audit` の最新行のうち `tag_id` に一致するものの `detail`。
 async fn audit_detail(app: &TestApp, tag_id: i64) -> String {
     let (status, listed) = admin_post(
@@ -503,9 +491,9 @@ async fn simulated_connection_write_is_applied_and_held(
     assert_eq!(status.state, CollectionState::Running, "{status:?}");
     app.write_control.enable();
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
+        "writer",
         &[
             "write:simline.fast.held",
             "write:simline.fast.flag",
@@ -514,7 +502,8 @@ async fn simulated_connection_write_is_applied_and_held(
             "read:simline.fast.neighbour",
         ],
     )
-    .await;
+    .await
+    .0;
 
     // 生成値が読めるまで待つ（値が読めない状態で書いても意味が無い）。
     assert!(
@@ -685,12 +674,13 @@ async fn all_simulation_run_applies_writes_to_the_simulator_too() {
     assert_eq!(status.mode, RunMode::AllSimulation);
     app.write_control.enable();
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
+    let key = common::legacy_key(
+        &app.pool,
+        "writer",
         &["write:realline.fast.held", "read:realline.fast.held"],
     )
-    .await;
+    .await
+    .0;
 
     assert!(
         wait_until(Duration::from_secs(10), || async {
@@ -792,12 +782,9 @@ async fn a_real_connection_write_still_fails_and_is_audited_as_plc() {
     assert_eq!(status.state, CollectionState::Running, "{status:?}");
     app.write_control.enable();
 
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        &["write:realline.fast.temp01"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "writer", &["write:realline.fast.temp01"])
+        .await
+        .0;
     let (status, body) = v1_post(
         &app.router,
         "/api/v1/values/realline.fast.temp01",

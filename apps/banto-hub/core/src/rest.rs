@@ -881,19 +881,26 @@ fn api_router_with_controller_mode(
             audit.clone(),
             auth.clone(),
             manager.clone(),
+            write_control.clone(),
         ))
-        .merge(tag_registry_router(
-            plc_connections.clone(),
-            collection_groups.clone(),
-            tags.clone(),
-            pending_changes.clone(),
-            audit.clone(),
-            auth.clone(),
-            local_admin_state.clone(),
-            manager.clone(),
-            controller.clone(),
-            events.clone(),
-        ))
+        .merge(
+            tag_registry_router(
+                plc_connections.clone(),
+                collection_groups.clone(),
+                tags.clone(),
+                pending_changes.clone(),
+                audit.clone(),
+                auth.clone(),
+                local_admin_state.clone(),
+                manager.clone(),
+                controller.clone(),
+                events.clone(),
+            )
+            .layer(Extension(collection_groups::PublicationSources {
+                mqtt: mqtt.clone(),
+                grpc: grpc_server.clone(),
+            })),
+        )
         // 外部 DB 連携 S4（design §5.2・§6-13）: `hub_sink_groups`の CRUD -
         // `tag_registry_router`と同じ認可（require_editor 書き込み・viewer
         // 読み取り）だが pending queue には載らない

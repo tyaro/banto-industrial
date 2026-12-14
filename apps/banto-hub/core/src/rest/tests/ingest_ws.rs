@@ -322,8 +322,7 @@ async fn the_upgrade_happens_only_after_auth() {
     let off = off["id"].as_i64().unwrap();
     let (_, key_a) = ingest_key(env, "a", a).await;
     let (_, key_off) = ingest_key(env, "off", off).await;
-    let (status, read_admin) =
-        issue_api_key(&env.router, &env.admin_token, "ra", &["read", "admin"]).await;
+    let (status, read_admin) = issue_api_key(&env.router, &env.admin_token, "ra", &["admin"]).await;
     assert_eq!(status, StatusCode::CREATED);
     let key_read_admin = read_admin["key"].as_str().unwrap().to_string();
     let protocol_header = format!("bearer, {key_a}");

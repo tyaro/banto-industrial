@@ -94,6 +94,7 @@
 	import { isProviderError } from '@banto/admin-core';
 	import { Drawer, Modal } from '@banto/ui';
 	import { toastStore } from '#lib/toast.svelte.js';
+	import { resolveAppPath } from '#lib/navigation.js';
 	import { isAdmin } from '#lib/permissions.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { listPendingChanges, type PendingChange } from '#lib/banto/pendingChangesAdmin.js';
@@ -1348,6 +1349,16 @@
 				送り手の API キーは「API キー」の画面で、取り込み（この接続）を選んで発行します（スコープ
 				{endpoints.scope}）。URL とスコープは接続の id で決まるので、名前を変えても変わりません。
 				構成パッケージで別の Hub に移すと id が変わり、キーも移りません。
+				新しいキーは公開タグを読め、書込み可のタグには書き込めます。
+				{#if isAdmin(sessionStore.role)}
+					<a
+						href={resolveAppPath('/api-keys') +
+							'?presetScopes=' +
+							encodeURIComponent(endpoints.scope)}
+					>
+						この接続を選んで API キー発行画面を開く
+					</a>
+				{/if}
 			</p>
 		{:else}
 			<p class="hint">

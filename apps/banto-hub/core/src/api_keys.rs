@@ -24,22 +24,11 @@
 //! 監査の書き方、`/api/v1/*`・MCP・gRPC の配線、照合できないときのログ
 //! （`crate::rest::api_key_rejection_response`）。
 //!
-//! ## スコープ構文検証（設計 §5.6・T0-2 スコープ外の明示、H10 ③・T21 で拡張）
+//! ## スコープ構文検証
 //!
-//! `read`・`read:{connection}.{group}.{tag}`・`read:{connection}.{group}.*`・
-//! `write:{connection}.{group}.{tag}`・`admin`・`ingest:#{id}`（R2a-2b、下の
-//! 「取り込み」）のみを許可する。write
-//! スコープはワイルドカード不可・3セグメントちょうど・各セグメント非空を
-//! 発行時に検証するが、**実際の書き込み検査（T2）はここでは行わない**
-//! （書き込み API 自体が T0-2 の時点でまだ存在しない）。
-//!
-//! `admin`（T21 S1-a、docs/hub/banto-hub-t21-design.md §3.1）は、MCP から行う
-//! 構成操作（接続/グループ/タグ CRUD・設定・API キー発行等）専用の独立
-//! スコープ。read/write のタグ値アクセスとは**意図的に直交**しており、
-//! `admin` だけを持つキーはタグの値を一切読み書きできない
-//! （[`HubScopeChecks::has_admin_scope`] 参照）。T21 S1-b で MCP 構成補助
-//! ツール（接続 CRUD: create/delete/list_connections）が既に `admin` を
-//! 要求する形で配線済み。以降のスライスでグループ/タグ/設定へ拡張予定。
+//! 新規発行では空、admin、ingest:#{id} のみを許す。新方式の全キーで
+//! 公開グループの値を読め、書込可のタグに書ける。管理と取り込みには
+//! 引き続きそれぞれのスコープが必要。旧方式の値アクセスは従来のまま。
 //!
 //! ### 取り込み `ingest:#{id}`（R2a-2b、docs/hub/banto-hub-ingest-design.md §5・
 //! §12 Q9、2026-10-21 オーナー決定）
@@ -55,18 +44,9 @@
 //!   削除して同じ名前で作り直しても古いキーは通らない。`#` は「名前ではなく
 //!   id」であることを文字列の上で示す。接続名は `#` で始まりうるので、
 //!   **`ingest:` の後ろに名前を置く形は今後も足さない**（足すなら別の接頭辞）。
-//! - **read / write / admin と直交**（設計 §5「判定」）: `ingest:` だけの
-//!   キーは [`HubScopeChecks::has_any_read`]・[`HubScopeChecks::can_read_value`]・
-//!   [`HubScopeChecks::has_write_scope`]・[`HubScopeChecks::has_admin_scope`] が
-//!   すべて false（タグの値を読めず、PLC へ書けず、構成も触れない）。逆に
-//!   `read` / `write:` / `admin` のキーは `can_ingest` が false で、**`admin` も
-//!   送れない**（`admin` は `ingest:` を含意しない）。どの判定も接頭辞
-//!   （`read` / `read:` / `write:` / `admin`）の一致で見るので、`ingest:` の
-//!   文字列が他の判定に当たることは無い。
-//! - 送信口（`/api/v1/ingest/{id}/…`、R2a-2c / 2d）はまだ無い。`can_ingest`
-//!   はその認証層が、パスの id とこのスコープを照合するために使う。
+//! - admin だけでは取り込み不可。取り込みのスコープは管理権限を与えない。
 //!
-//! ### read のタグ単位化（H10 ③、Option B、2026-08-08 オーナー決定・
+//! ### 旧方式の read のタグ単位化（H10 ③、Option B、2026-08-08 オーナー決定・
 //! docs/archive/h10-3-read-scope-proposal.md §5 S1・§6）
 //!
 //! read は write と**意図的に非対称**: write の完全一致に加え、read に
@@ -144,8 +124,8 @@ use banto_api_keys::ApiKeyScopes;
 
 pub use banto_api_keys::{
     api_key_verdict, classify_lookup, is_expired, should_touch_last_used, ApiKeyCheck,
-    ApiKeyContext, ApiKeyDeleteOutcome, ApiKeyLookup, ApiKeyRejection, ApiKeySummary, DeniedKey,
-    IssuedApiKey, UnauthenticatedReason, API_KEY_CHECK_TIMEOUT,
+    ApiKeyContext, ApiKeyDeleteOutcome, ApiKeyLookup, ApiKeyMode, ApiKeyRejection, ApiKeySummary,
+    DeniedKey, IssuedApiKey, UnauthenticatedReason, API_KEY_CHECK_TIMEOUT,
 };
 
 /// Hub の API キーのサービス（共有 crate のサービスに Hub のスコープを渡した
@@ -159,6 +139,8 @@ pub struct HubScopes;
 
 impl ApiKeyScopes for HubScopes {
     const KEY_PREFIX: &'static str = "bh";
+    const ISSUE_MODE: Option<ApiKeyMode> = Some(ApiKeyMode::Published);
+    const ALLOW_EMPTY_SCOPES: bool = true;
 
     fn validate_scope(scope: &str) -> Result<(), String> {
         validate_scope(scope)
@@ -205,98 +187,17 @@ pub fn ingest_scope(connection_id: i64) -> String {
     format!("{INGEST_SCOPE_PREFIX}{connection_id}")
 }
 
-/// 1つのスコープ文字列の構文検証（設計 §5.6、H10 ③ で read 側を拡張 -
-/// このモジュールの doc comment「スコープ構文検証」参照）。
-///
-/// - `"read"`: そのまま許可（全タグ、従来どおり）。
-/// - `"read:{connection}.{group}.{tag}"`: [`validate_read_scope`] へ委譲
-///   （完全一致、`write:` と対称）。
-/// - `"read:{connection}.{group}.*"`: [`validate_read_scope`] へ委譲
-///   （グループ・ワイルドカード、read に限り許可）。
-/// - `"write:{connection}.{group}.{tag}"`: ワイルドカード（`*`）禁止・
-///   ピリオド区切りでちょうど3セグメント・各セグメント非空。
-/// - `"admin"`: そのまま許可（T21 S1-a、構成操作専用 - このモジュールの
-///   doc comment「スコープ構文検証」参照。read/write とは直交で、
-///   データアクセスは付与しない）。
-/// - `"ingest:#{id}"`: [`parse_ingest_scope`] の正規形だけ（R2a-2b、この
-///   モジュールの doc comment「取り込み」参照）。`ingest:` の後ろが `#` で
-///   始まらない（名前など）ものは別の文言で断る。
-/// - それ以外は全て不正。
-///
-/// **実際の読み取り/書き込み可否判定（値ハンドラ側）はここでは行わない**
-/// — ここは発行時の構文チェックのみ。
+/// 新規発行で付与できる追加権限。旧方式の読み書きの指定は黙って捨てない。
 fn validate_scope(scope: &str) -> Result<(), String> {
-    if scope == "read" {
-        return Ok(());
-    }
     if scope == "admin" {
         return Ok(());
-    }
-    if let Some(pattern) = scope.strip_prefix("read:") {
-        return validate_read_scope(pattern, scope);
     }
     if let Some(target) = scope.strip_prefix("ingest:") {
         return validate_ingest_scope(target, scope);
     }
-    let Some(pattern) = scope.strip_prefix("write:") else {
-        return Err(format!(
-            "不明なスコープです（'read'、'read:{{connection}}.{{group}}.{{tag}}'、\
-             'read:{{connection}}.{{group}}.*'、'write:{{connection}}.{{group}}.{{tag}}'、\
-             'admin'、'ingest:#{{接続 id}}' のいずれかのみ許可）: {scope}"
-        ));
-    };
-    if pattern.contains('*') {
-        return Err(format!(
-            "write スコープにワイルドカードは使えません（明示列挙のみ）: {scope}"
-        ));
-    }
-    let segments: Vec<&str> = pattern.split('.').collect();
-    if segments.len() != 3 || segments.iter().any(|segment| segment.is_empty()) {
-        return Err(format!(
-            "write スコープは {{connection}}.{{group}}.{{tag}} の3セグメントで指定してください: {scope}"
-        ));
-    }
-    Ok(())
-}
-
-/// `"read:"` の後半（`pattern`）の構文検証（H10 ③ S1、
-/// docs/archive/h10-3-read-scope-proposal.md §5・§6）。`scope` は元のスコープ文字列
-/// 全体 - エラーメッセージにそのまま出す。
-///
-/// 2つの形を許可する:
-/// - グループ・ワイルドカード `{connection}.{group}.*`: ちょうど3セグメント・
-///   先頭2つ（connection/group）が非空・3番目が「`*`」の1文字ちょうど
-///   （タグ名の一部だけを `*` にする「`temp*`」等は不可 - 末尾セグメント全体が
-///   リテラルの `*` である場合のみワイルドカードとして認める）。
-/// - 完全一致 `{connection}.{group}.{tag}`: `write:` と同じ厳密さ
-///   （ワイルドカード禁止・ちょうど3セグメント・各セグメント非空）。
-///
-/// read/write が意図的に非対称である理由はこのモジュールの doc comment
-/// 「read のタグ単位化」参照。
-fn validate_read_scope(pattern: &str, scope: &str) -> Result<(), String> {
-    let segments: Vec<&str> = pattern.split('.').collect();
-    if segments.len() == 3
-        && segments[2] == "*"
-        && !segments[0].is_empty()
-        && !segments[1].is_empty()
-    {
-        return Ok(());
-    }
-    // グループ・ワイルドカードの形に当てはまらなければ、write と同じ
-    // 厳密さ（ワイルドカード禁止・完全一致3セグメント）を要求する。
-    if pattern.contains('*') {
-        return Err(format!(
-            "read スコープのワイルドカードは {{connection}}.{{group}}.* の形のみ許可されています\
-             （タグ名の一部だけを * にはできません）: {scope}"
-        ));
-    }
-    if segments.len() != 3 || segments.iter().any(|segment| segment.is_empty()) {
-        return Err(format!(
-            "read スコープは {{connection}}.{{group}}.{{tag}}（完全一致）または \
-             {{connection}}.{{group}}.*（グループ単位）の3セグメントで指定してください: {scope}"
-        ));
-    }
-    Ok(())
+    Err(format!(
+        "新規発行では空のスコープ一覧、admin、ingest:#{{接続 id}} のみ指定できます: {scope}"
+    ))
 }
 
 /// `"ingest:"` の後半（`target`）の構文検証（R2a-2b）。判定そのものは
@@ -323,6 +224,7 @@ fn validate_ingest_scope(target: &str, scope: &str) -> Result<(), String> {
 
 /// Hub のスコープの判定（`ApiKeyContext` は共有 crate の型なので、inherent の
 /// メソッドではなくこの拡張 trait で足す。判定の中身は移す前と同じ）。
+/// 読取り・書込みのスコープ制限は旧方式だけ。新方式も公開範囲や書込可否は別に判定する。
 pub trait HubScopeChecks {
     /// H10 ③（Option B、docs/archive/h10-3-read-scope-proposal.md §6）: 認証層の
     /// 「`/api/v1/*` の read 系ルートに入れるか」のゲート。素の `read` か、
@@ -393,12 +295,18 @@ pub trait HubScopeChecks {
 
 impl HubScopeChecks for ApiKeyContext {
     fn has_any_read(&self) -> bool {
+        if self.mode == Some(ApiKeyMode::Published) {
+            return true;
+        }
         self.scopes
             .iter()
             .any(|scope| scope == "read" || scope.starts_with("read:"))
     }
 
     fn can_read_value(&self, external_name: &str) -> bool {
+        if self.mode == Some(ApiKeyMode::Published) {
+            return true;
+        }
         self.scopes.iter().any(|scope| {
             if scope == "read" {
                 return true;
@@ -417,6 +325,9 @@ impl HubScopeChecks for ApiKeyContext {
     }
 
     fn has_write_scope(&self, external_name: &str) -> bool {
+        if self.mode == Some(ApiKeyMode::Published) {
+            return true;
+        }
         let needle = format!("write:{external_name}");
         self.scopes.iter().any(|scope| scope == &needle)
     }
@@ -454,101 +365,19 @@ mod tests {
     // --- スコープ構文検証 ----------------------------------------------
 
     #[test]
-    fn validate_scope_accepts_read_and_well_formed_write() {
-        assert!(validate_scope("read").is_ok());
-        assert!(validate_scope("write:line1.fast.temp01").is_ok());
-    }
-
-    #[test]
-    fn validate_scope_rejects_wildcard() {
-        assert!(validate_scope("write:line1.fast.*").is_err());
-        assert!(validate_scope("write:*").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_wrong_segment_count() {
-        assert!(validate_scope("write:line1.fast").is_err());
-        assert!(validate_scope("write:line1.fast.temp01.extra").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_empty_segment() {
-        assert!(validate_scope("write:line1..temp01").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_unknown_kind() {
-        assert!(validate_scope("unknown").is_err());
-        assert!(validate_scope("").is_err());
-    }
-
-    // --- T21 S1-a: admin スコープ -------------------------------------------
-
-    #[test]
-    fn validate_scope_accepts_admin() {
+    fn validate_scope_accepts_only_additive_permissions() {
         assert!(validate_scope("admin").is_ok());
-    }
-
-    // --- H10 ③: read のタグ単位スコープ構文（S1） -----------------------
-
-    #[test]
-    fn validate_scope_accepts_exact_read_scope() {
-        assert!(validate_scope("read:line1.fast.temp01").is_ok());
-    }
-
-    #[test]
-    fn validate_scope_accepts_group_wildcard_read_scope() {
-        assert!(validate_scope("read:line1.fast.*").is_ok());
-    }
-
-    /// write と違い、read はグループ・ワイルドカードに限り許可される
-    /// （このモジュールの doc comment「read のタグ単位化」参照）。
-    #[test]
-    fn validate_scope_still_rejects_wildcard_in_write() {
-        assert!(validate_scope("write:line1.fast.*").is_err());
-        assert!(validate_scope("write:*").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_read_wildcard_with_wrong_segment_count() {
-        // "read:a.*" - ちょうど2セグメントで、グループ・ワイルドカードの
-        // 3セグメント形に当てはまらない。
-        assert!(validate_scope("read:a.*").is_err());
-        // 4セグメント(末尾がワイルドカードでも不可)。
-        assert!(validate_scope("read:line1.fast.group.*").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_read_with_wrong_segment_count() {
-        assert!(validate_scope("read:a.b.c.d").is_err());
-        assert!(validate_scope("read:line1.fast").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_empty_read_scope() {
-        assert!(validate_scope("read:").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_read_with_empty_tag_segment() {
-        assert!(validate_scope("read:a.b.").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_read_with_empty_connection_or_group_segment() {
-        assert!(validate_scope("read:.fast.temp01").is_err());
-        assert!(validate_scope("read:line1..temp01").is_err());
-        // ワイルドカード形でも先頭2セグメントは非空が必須。
-        assert!(validate_scope("read:.fast.*").is_err());
-        assert!(validate_scope("read:line1..*").is_err());
-    }
-
-    #[test]
-    fn validate_scope_rejects_partial_wildcard_in_read_tag_segment() {
-        // 末尾セグメント丸ごとが `*` の場合のみワイルドカード - タグ名の
-        // 一部だけを `*` にはできない。
-        assert!(validate_scope("read:line1.fast.te*mp").is_err());
-        assert!(validate_scope("read:line1.fast.*temp01").is_err());
+        for scope in [
+            "read",
+            "read:a.b.c",
+            "read:a.b.*",
+            "write:a.b.c",
+            "write:a.b.*",
+            "",
+            "unknown",
+        ] {
+            assert!(validate_scope(scope).is_err(), "{scope}");
+        }
     }
 
     // --- R2a-2b: ingest:#{id} の文法 -----------------------------------------
@@ -637,7 +466,7 @@ mod tests {
     async fn issue_then_lookup_round_trips() {
         let svc = service().await;
         let issued = svc
-            .issue("mes-gateway", vec!["read".to_string()], None)
+            .issue("mes-gateway", vec![], None)
             .await
             .expect("issue should succeed");
         assert!(issued.key.starts_with("bh_"));
@@ -650,6 +479,8 @@ mod tests {
             ApiKeyLookup::Valid(ctx) => {
                 assert_eq!(ctx.id, issued.id);
                 assert_eq!(ctx.name, "mes-gateway");
+                assert_eq!(ctx.mode, Some(ApiKeyMode::Published));
+                assert!(ctx.has_write_scope("line.g.t"));
                 assert!(ctx.has_any_read());
                 assert_eq!(ctx.last_used_at_ms, None);
             }
@@ -683,6 +514,7 @@ mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: vec!["write:line1.fast.temp01".to_string()],
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         };
         assert!(ctx.has_write_scope("line1.fast.temp01"));
@@ -697,6 +529,7 @@ mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: vec!["read".to_string()],
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         };
         assert!(!ctx.has_write_scope("line1.fast.temp01"));
@@ -710,6 +543,7 @@ mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         }
     }
@@ -879,5 +713,67 @@ mod tests {
         assert!(!ctx.has_write_scope("line1.fast.temp01"));
         assert!(!ctx.has_admin_scope());
         assert!(ctx.can_ingest(12));
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migration_preserves_scopes_and_only_explicit_publication_grants_values() {
+        let pool = banto_storage::connect_sqlite_memory().await.unwrap();
+        sqlx::raw_sql(include_str!("../migrations-sqlite/0101_api_keys.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        struct Before;
+        impl ApiKeyScopes for Before {
+            const KEY_PREFIX: &'static str = "bh";
+            fn validate_scope(_: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let before = banto_api_keys::ApiKeysService::<Before>::new(pool.clone());
+        let mut rows = vec![];
+        for scope in ["admin", "ingest:#7", "read", "read:a.b.c", "write:a.b.c"] {
+            let key = before.issue(scope, vec![scope.into()], None).await.unwrap();
+            rows.push(key);
+        }
+        sqlx::raw_sql(include_str!(
+            "../migrations-sqlite/0121_hub_api_key_mode.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = ApiKeysService::new(pool.clone());
+        let result = service.list().await.unwrap();
+        for (key, row) in rows.iter().zip(&result) {
+            assert_eq!(row.mode, Some(ApiKeyMode::Legacy));
+            assert_eq!(row.scopes, key.scopes);
+            let ApiKeyLookup::Valid(ctx) = service.lookup(&key.key, 0).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(ctx.mode, Some(ApiKeyMode::Legacy));
+            assert_eq!(ctx.can_read_value("a.b.c"), key.name.starts_with("read"));
+            assert_eq!(ctx.can_read_value("other.b.c"), key.name == "read");
+            assert_eq!(ctx.has_write_scope("a.b.c"), key.name.starts_with("write:"));
+            assert!(!ctx.has_write_scope("other.b.c"));
+            sqlx::query("UPDATE api_keys SET mode='published' WHERE id=?")
+                .bind(key.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let ApiKeyLookup::Valid(after) = service.lookup(&key.key, 0).await.unwrap() else {
+                panic!()
+            };
+            assert!(
+                after.has_any_read()
+                    && after.can_read_value("other.b.c")
+                    && after.has_write_scope("other.b.c")
+            );
+            assert_eq!(after.has_admin_scope(), ctx.has_admin_scope());
+            assert_eq!(after.can_ingest(7), ctx.can_ingest(7));
+        }
     }
 }

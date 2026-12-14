@@ -471,7 +471,7 @@ async fn ok_expression_returns_result_type_refs_and_evaluated_preview() {
         .unwrap();
     app.commit_and_start().await;
 
-    let key = issue_key(&app.router, &app.admin_token, "writer", &["write:mem.x.a"]).await;
+    let key = issue_key(&app.router, &app.admin_token, "writer", &[]).await;
     let (status, body) = v1_post(
         &app.router,
         "/api/v1/values/mem.x.a",
@@ -696,7 +696,7 @@ async fn mcp_check_expression_matches_rest_for_ok_and_syntax_error() {
         .unwrap();
     app.commit_and_start().await;
 
-    let write_key = issue_key(&app.router, &app.admin_token, "writer", &["write:mem.x.a"]).await;
+    let write_key = issue_key(&app.router, &app.admin_token, "writer", &[]).await;
     let (status, body) = v1_post(
         &app.router,
         "/api/v1/values/mem.x.a",
@@ -750,11 +750,11 @@ async fn mcp_check_expression_matches_rest_for_ok_and_syntax_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_check_expression_without_admin_scope_is_rejected() {
     let app = test_app("mcp-no-admin").await;
-    let read_key = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let key = issue_key(&app.router, &app.admin_token, "non-admin", &[]).await;
 
     let (status, body) = mcp_post(
         &app.router,
-        Some(&read_key),
+        Some(&key),
         tools_call("check_expression", json!({ "expression": "1 + 1" })),
     )
     .await;

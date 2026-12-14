@@ -1,3 +1,4 @@
+import { issuanceScopes, keyPreset, legacyAccess } from './apiKeyScopes.js';
 /**
  * R2a-2b（docs/hub/banto-hub-ingest-design.md §5・§11）: `apiKeyScopes.ts` の
  * `ingest:#{id}` の組み立て・読み取りと、一覧の表示（今の名前の解決・削除
@@ -117,5 +118,26 @@ describe('reconcileIngestSelection', () => {
 		const scopes = reconciled.map(ingestScope);
 		expect(reconciled).toEqual([]);
 		expect(scopes).not.toContain('ingest:#12');
+	});
+});
+
+describe('公開範囲で判定するキーの発行', () => {
+	it('追加権限なしのキーを発行でき、旧ブックマークの read・write を送らない', () => {
+		expect(issuanceScopes(false, [])).toEqual([]);
+		const preset = keyPreset([
+			'admin',
+			'read',
+			'read:a.b.*',
+			'write:a.b.c',
+			'ingest:#12',
+			'ingest:#012'
+		]);
+		expect(preset.obsolete).toBe(true);
+		expect(issuanceScopes(preset.admin, preset.ids)).toEqual(['admin', 'ingest:#12']);
+	});
+	it('旧方式の値アクセスは読み書きのスコープだけで示す', () => {
+		expect(legacyAccess(['read:a.b.*', 'admin'])).toBe('読取り専用');
+		expect(legacyAccess(['ingest:#1'])).toBe('値の読み書きなし');
+		expect(legacyAccess(['write:a.b.c'])).toBe('書込み専用');
 	});
 });

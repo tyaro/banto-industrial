@@ -556,6 +556,9 @@ pub(crate) async fn handle_socket(
     let mut events = manager.subscribe_events();
     let mut revision_rx = manager.subscribe_revision();
     let mut subscriptions: HashMap<i64, Subscription> = HashMap::new();
+    let mut active = scope
+        .as_ref()
+        .map(|_| manager.publication_activity.websocket.track(0));
 
     let mut tick = tokio::time::interval(Duration::from_millis(EVAL_TICK_MS as u64));
     // Delay（Skip 相当）: タスクが一時的に詰まっても、詰まった分をまとめて
@@ -606,7 +609,7 @@ pub(crate) async fn handle_socket(
                 evaluate(&manager, &mut subscriptions, &data_tx, &close_tx, scope.as_ref())
             },
             event = events.recv() => match event {
-                Ok(event) => send_event(&event, &manager.pool(), &data_tx, &close_tx).await,
+                Ok(event) => send_event(&event, &manager,scope.is_some(), &data_tx, &close_tx).await,
                 // broadcast の遅延受信者はスキップするだけ（設計 §5.2/§3.5
                 // 「lag はスキップ」）。
                 Err(broadcast::error::RecvError::Lagged(_)) => true,
@@ -619,6 +622,9 @@ pub(crate) async fn handle_socket(
                 Err(_) => false,
             },
         };
+        if let Some(active) = &mut active {
+            active.set(subscriptions.len());
+        }
         if !should_continue {
             break;
         }
@@ -627,6 +633,7 @@ pub(crate) async fn handle_socket(
     // `data_tx`/`close_tx` の drop で writer タスクへチャネル終了を伝える -
     // バックプレッシャ切断の場合は既に `close_tx` へ送信済みなので、writer
     // はその close frame を送ってから終了する。
+    drop(active);
     drop(data_tx);
     drop(close_tx);
     let _ = writer.await;
@@ -813,13 +820,14 @@ async fn handle_subscribe(
         patterns.push(TagPattern::Ids(msg.ids.iter().copied().collect()));
     }
 
-    let map = manager.tag_map();
+    let view = manager.rest_catalog(scope.is_some());
+    let map = view.as_map();
 
     // 設計 §5.2 要件4: 未知の**具体名**（ワイルドカードでない）が混ざって
     // いたら購読自体を拒否する（REST `?tags=` と同じ「部分成功で誤解させ
     // ない」規律）。ワイルドカードは0件マッチでもエラーにしない。
     //
-    // H10 ③(Option B): この存在チェックは catalog(絞らない)にのみ照らす
+    // H10 ③(Option B): この存在チェックは 公開範囲内の catalogにのみ照らす
     // - per-tag read スコープはここでは見ない。スコープ外の具体名を挙げた
     // subscribe 自体は成立させ、値は resolve 段(下の initial_values/
     // evaluate)で単に「常に0件マッチ」として扱う - 単一/バルクの明示
@@ -863,7 +871,7 @@ async fn handle_subscribe(
             }
             // クランプ採用（下回る指定を invalid_request で拒否しない）-
             // このモジュールの doc comment「interval の下限クランプ」参照。
-            let floor = interval_floor_ms(&patterns, &map);
+            let floor = interval_floor_ms(&patterns, map);
             Mode::Interval {
                 interval_ms: requested.max(floor),
             }
@@ -875,7 +883,7 @@ async fn handle_subscribe(
     let server_store = manager.server_store();
     let (initial, last) = subscribe_core::initial_values(
         &patterns,
-        &map,
+        map,
         current.as_ref(),
         &server_store,
         now_ms,
@@ -919,14 +927,15 @@ fn evaluate(
         return true;
     }
 
-    let map = manager.tag_map();
+    let view = manager.rest_catalog(scope.is_some());
+    let map = view.as_map();
     let now_ms = manager.clock().now_ms();
     let current = manager.current_values();
     let server_store = manager.server_store();
 
     for (&id, sub) in subscriptions.iter_mut() {
         if let Some(values) =
-            subscribe_core::evaluate(sub, &map, current.as_ref(), &server_store, now_ms, scope)
+            subscribe_core::evaluate(sub, map, current.as_ref(), &server_store, now_ms, scope)
         {
             let values: Vec<ValueWire> = values.into_iter().map(ValueWire::from).collect();
             if !send_data(id, now_ms, values, data_tx, close_tx) {
@@ -1077,14 +1086,21 @@ pub(crate) async fn resolve_connection_name(
 
 async fn send_event(
     event: &CollectEvent,
-    pool: &SqlitePool,
+    manager: &CollectorManager,
+    api_key: bool,
     data_tx: &mpsc::Sender<Message>,
     close_tx: &mpsc::Sender<CloseFrame>,
 ) -> bool {
     let connection = match &event.connection_key {
-        Some(key) => resolve_connection_name(pool, key).await,
+        Some(key) => resolve_connection_name(&manager.pool(), key).await,
         None => None,
     };
+    let view = manager.rest_catalog(api_key);
+    let map = view.as_map();
+    let restricted = map.restricted();
+    if restricted && !map.event_visible(event.tag_key.as_deref()) {
+        return true;
+    }
     let wire = EventWire {
         op: "event",
         kind: event.kind.as_str(),
@@ -1092,7 +1108,11 @@ async fn send_event(
         tag: event.tag_key.clone(),
         level: event.level.map(|l| l.as_str()),
         value: event.value,
-        detail: event.detail.clone(),
+        detail: if restricted {
+            None
+        } else {
+            event.detail.clone()
+        },
         t: event.ts_ms,
     };
     send_json(&wire, data_tx, close_tx)
@@ -1399,6 +1419,7 @@ pub(crate) mod tests {
             name: "k".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: vec!["read".to_string()],
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         };
         let key = || (1, "k".to_string());

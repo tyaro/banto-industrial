@@ -401,8 +401,7 @@ async fn sink_config_get_requires_admin_and_carries_password_and_stable_ids() {
     let (status, body) = v1_get(&env.router, admin_key, "/api/sink/config").await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
 
-    let (status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "reader-only", &["read"]).await;
+    let (status, issued) = issue_api_key(&env.router, &env.admin_token, "reader-only", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let read_key = issued["key"].as_str().unwrap();
     let (status, body) = v1_get(&env.router, read_key, "/api/sink/config").await;
@@ -449,7 +448,7 @@ async fn bridge_config_requires_admin_and_returns_the_password_only_with_the_ing
     assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
     let ingest_scope = format!("ingest:#{bridge}");
     for (name, scopes) in [
-        ("read-only", vec!["read"]),
+        ("read-only", vec![]),
         ("ingest-only", vec![ingest_scope.as_str()]),
     ] {
         let (status, issued) = issue_api_key(&env.router, &env.admin_token, name, &scopes).await;
@@ -478,7 +477,7 @@ async fn bridge_config_requires_admin_and_returns_the_password_only_with_the_ing
         &env.router,
         &env.admin_token,
         "bridge",
-        &["admin", "read", ingest_scope.as_str()],
+        &["admin", ingest_scope.as_str()],
     )
     .await;
     let (status, body) = v1_get(&env.router, issued["key"].as_str().unwrap(), path).await;

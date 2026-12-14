@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::common::LegacyKeys as ApiKeysService;
 use banto_driver_api::{DataType, TagKind, TagSpec, Value, WriteItem};
-use banto_hub_core::api_keys::ApiKeysService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

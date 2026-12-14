@@ -140,7 +140,7 @@
 
 	// --- サイドカー用 API キー（設計 §5.2・実装指示3） ---
 	const SINK_API_KEY_PRESET_NAME = 'banto-hub-sink';
-	const sinkApiKeyIssueHref = `${resolveAppPath('/api-keys')}?presetName=${encodeURIComponent(SINK_API_KEY_PRESET_NAME)}&presetScopes=admin,read`;
+	const sinkApiKeyIssueHref = `${resolveAppPath('/api-keys')}?presetName=${encodeURIComponent(SINK_API_KEY_PRESET_NAME)}&presetScopes=admin`;
 </script>
 
 <div class="page">
@@ -222,11 +222,13 @@
 			<p class="note">
 				<code>banto-hub-sink</code> サイドカーは <code>GET /api/sink/config</code>（DB
 				接続のパスワードを含む設定取得）と <code>PUT /api/sink/status</code>（状態 push）の両方を
-				呼ぶため、発行する API キーには <strong>admin と read の両方のスコープ</strong>
-				が必要です（admin だけでは <code>/api/v1/*</code> の購読が 403 になります、2026-09-06訂正）。
+				呼ぶため、<strong>
+					admin 権限
+				</strong>が必要です。新方式のキーは公開されたタグを読み、書込み可のタグに書き込めます。旧方式のキーを使い続ける場合は、購読用の
+				read も必要です。
 			</p>
 			<a class="issue-key-button" href={sinkApiKeyIssueHref}>
-				APIキー発行画面を開く（admin + read プリセット済み）
+				APIキー発行画面を開く（admin 選択済み）
 			</a>
 			<p class="note">
 				発行直後の画面にしか平文キーは表示されません。コピーしたら

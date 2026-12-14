@@ -240,21 +240,10 @@ pub(super) struct WriteState {
 
 /// `POST /api/v1/values/{tag}` - 書き込み(設計 §5.1・§6 全体)。
 ///
-/// このハンドラ自身が担うのは REST 固有の前段だけ:
-///
-/// 事前段(番号なし、§6-8「認証」): `crate::rest::require_tag_space_auth`
-/// を通過した時点で「有効な `bh_` API キー」であることは確定しているが、
-/// このハンドラ自身がさらに (a) セッション token では到達できない
-/// (ミドルウェア側で弾く - `ctx` extension が無ければ 403)、(b)
-/// `write:{tag}` スコープの完全一致、の2つを検査する。
-///
-/// body の `v` を [`parse_requested_value`] で工学値へ正規化した後は、
-/// ゲート1〜8の本体(catalog 解決・writable・実効 enabled・プロトコル対応・
-/// 受付トグル・レート制限・値変換・log-before-write)を
-/// `crate::write_path::execute_write` へそのまま委譲する(T4、実装指示
-/// 「二重実装は絶対に不可」) - 結果を [`write_rejection_response`] で
-/// HTTP ステータス + JSON へ変換するだけ。ゲートの詳細な番号・意味論は
-/// `crate::write_path::execute_write` の doc comment を参照。
+/// API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。
+/// 旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。
+/// Hub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証やレート制限などは
+/// どちらの方式にも適用される（`crate::write_path::execute_write`）。
 #[utoipa::path(
     post,
     path = "/api/v1/values/{tag}",
@@ -262,9 +251,9 @@ pub(super) struct WriteState {
     request_body = WriteValueRequest,
     responses(
         (status = 200, description = "書き込み成功(`audit_id` = 監査の行の id。生存信号のタグで監査の行を残さなかった成功には無い。`correlation_id` は要求で受けたときだけ)", body = WriteValueResponse),
-        (status = 403, description = "not_writable / missing_write_scope / session_token_cannot_write / key_tripped"),
+        (status = 403, description = "not_writable / missing_write_scope（旧方式） / session_token_cannot_write / key_tripped"),
         (status = 404, description = "catalog に存在しない外部名"),
-        (status = 409, description = "tag_disabled"),
+        (status = 409, description = "tag_disabled / write_target_changed"),
         (status = 422, description = "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of(後ろ 2 つは監査に残さず、PLC へも送らない)"),
         (status = 429, description = "rate_limited"),
         (status = 501, description = "write_unsupported_protocol"),
@@ -290,7 +279,7 @@ pub(super) async fn v1_write_value(
         Ok(meta) => meta,
         Err(rejection) => return write_rejection_response(tag, rejection, None, None),
     };
-    // 事前段(b): write:{tag} スコープの完全一致(read スコープでは書けない)。
+    // 事前段(b): 旧方式では write:{tag} スコープの完全一致(read スコープでは書けない)。
     if !ctx.has_write_scope(&tag) {
         // #711: スコープ外の拒否も書込み監査に残す。
         crate::write_path::record_missing_write_scope(
@@ -440,19 +429,12 @@ pub(super) struct BatchWriteValuesResponse {
 
 /// `POST /api/v1/values/batch` - レシピ一括書き込み（T20-3a）。
 ///
-/// 事前段(a): セッション token では書けない([`v1_write_value`]と同じ)。
-/// 事前段(b): **各エントリの** `write:{tag}` スコープを検査する - 1件でも
-/// スコープ不足なら(事前ゲート all-or-nothing の思想を認証にも適用)
-/// **全体を拒否**して 403 `missing_write_scope` を返し、1件も書かない
-/// (`crate::write_path::execute_write_batch` へは進まない)。
-///
-/// 事前段(0): エントリ数が `crate::write_path::MAX_BATCH_WRITE_ENTRIES` を超えたら
-/// スコープ検査より**前**に 422（validation）で断る(#954 - 仕事量が件数に比例する)。
-/// 何も書かず、監査行も残さない。
-///
-/// スコープを通過した後は、`v` の正規化(単票と同じ
-/// [`parse_requested_value`])を済ませ、ゲート1〜8の本体をまるごと
-/// `crate::write_path::execute_write_batch` へ委譲する。
+/// 単一タグの書込みと同じく API キー専用。REST に公開された書込み可のタグが対象。
+/// 新方式では追加権限は不要。旧方式では全件で `write:{tag}` の完全一致が必要で、
+/// 1 件でも不足すると 403 `missing_write_scope` を返し、1 件も書かない。
+/// スコープ検査を通過後、非公開のタグは未知のタグと同じ扱いになる。
+/// 事前検査で失敗すると他の書込みも中止する（`crate::write_path::execute_write_batch`）。
+/// 件数の上限はスコープの検査より先に判定する。
 #[utoipa::path(
     post,
     path = "/api/v1/values/batch",
@@ -460,7 +442,7 @@ pub(super) struct BatchWriteValuesResponse {
     responses(
         (status = 200, description = "常に200 - per-entry の ok/error は writes[] を参照", body = BatchWriteValuesResponse),
         (status = 422, description = "writes が上限（1000 件）を超えた（何も書かず、監査も残さない）"),
-        (status = 403, description = "missing_write_scope（1件でもスコープ不足）/ session_token_cannot_write"),
+        (status = 403, description = "missing_write_scope（旧方式で1件でもスコープ不足）/ session_token_cannot_write"),
     ),
     tag = "tag-space",
 )]

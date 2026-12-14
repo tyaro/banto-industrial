@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use banto_hub_core::api_keys::ApiKeysService;
+use crate::common::LegacyKeys as ApiKeysService;
 use banto_hub_core::controller::{CollectionState, RunMode};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;

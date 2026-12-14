@@ -114,7 +114,7 @@ pub async fn test_hub(drivers: HubDrivers) -> TestHub {
     let mqtt = Arc::new(banto_hub_core::mqtt::MqttPublisher::new(manager.clone()));
     let api_keys = ApiKeysService::new(pool.clone());
     let api_key = api_keys
-        .issue("alarm-server-it", vec!["read".into()], None)
+        .issue("alarm-server-it", vec![], None)
         .await
         .unwrap()
         .key;

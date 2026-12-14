@@ -1168,6 +1168,7 @@ name = "banto-hub-host"
 version = "0.3.0-alpha.7"
 dependencies = [
  "axum 0.8.9",
+ "banto-api-keys",
  "banto-broker",
  "banto-collect",
  "banto-core",

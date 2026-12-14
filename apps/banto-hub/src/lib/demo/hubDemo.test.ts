@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DemoSocketConnection } from '@banto-industrial/demo-backend';
-import { HubRegistry, DemoValidationError, DemoRevisionConflictError } from './hubState';
+import { publicationExpectation, routeState, stopMessage } from '#lib/banto/groupPublication.js';
+import {
+	HubRegistry,
+	DemoConflictError,
+	DemoValidationError,
+	DemoRevisionConflictError
+} from './hubState';
 import { createHubSocketRoute } from './hubStream';
 import { createHubRoutes } from './hubRoutes';
 import { classifyLogFeedResponse } from '#lib/banto/logFeed.js';
@@ -23,6 +29,27 @@ describe('HubRegistry（模擬の登録）', () => {
 		expect(r.tags).toHaveLength(20);
 		const types = new Set(r.tags.map((t) => t.dataType));
 		expect(types.has('bit') && types.has('f32') && types.has('string')).toBe(true);
+	});
+
+	it('公開停止の確認で購読数と直近のキー件数を区別し、取得できない件数をゼロと表示しない', () => {
+		const info = new HubRegistry().publication(2);
+		Object.assign(info.activity, {
+			websocketSubscriptions: 3,
+			grpcSubscriptions: 2,
+			restRecentKeys: { count: 4, lowerBound: true },
+			mcpRecentKeys: { count: 1, lowerBound: false }
+		});
+		const rest = stopMessage('rest', '試験', info);
+		expect(rest).toContain('WebSocket の購読数は 3 件');
+		expect(rest).toContain('直近 5 分間に利用した API キーは 4 件以上');
+		expect(stopMessage('mcp', '試験', info)).toContain('キーは 1 件です');
+		expect(stopMessage('grpc', '試験', info)).toContain('値の購読数は 2 件');
+		expect(stopMessage('opcua', '試験', info)).toContain('セッション数は取得できません');
+		expect(routeState('mqtt', info)).toBe('停止中');
+		info.activity.mqttRunning = true;
+		expect(routeState('mqtt', info)).toBe('ブローカーに未接続');
+		info.activity.mqttConnected = true;
+		expect(routeState('mqtt', info)).toBe('ブローカーに接続済み');
 	});
 
 	it('登録・編集・削除が revision を進め、catalog に出る', () => {
@@ -435,7 +462,7 @@ describe('HubRegistry.offsetAddress（模擬のアドレス移動）', () => {
 describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 	const call = async (
 		routes: ReturnType<typeof createHubRoutes>,
-		method: 'GET' | 'POST',
+		method: 'GET' | 'POST' | 'PUT',
 		path: string,
 		body?: unknown
 	) => {
@@ -452,6 +479,26 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 			json: async () => body as never
 		});
 	};
+
+	it('公開設定はグループ単位で保存し、確認後の更新と不完全な設定を拒否する', async () => {
+		const registry = new HubRegistry();
+		const routes = createHubRoutes(registry);
+		const path = '/api/collection-groups/2/publication';
+		const initial = registry.publication(2);
+		expect(await (await call(routes, 'GET', path)).json()).toEqual(initial);
+		const next = { ...initial.configured, mqtt: false };
+		const changed = await call(routes, 'PUT', path, next);
+		expect(await changed.json()).toMatchObject({ configured: next });
+		const revision = registry.revision;
+		await call(routes, 'PUT', path, next);
+		expect(registry.revision).toBe(revision);
+		expect(registry.publication(1).configured.mqtt).toBe(true);
+		expect(() =>
+			registry.setPublication(2, initial.configured, publicationExpectation(initial))
+		).toThrow(DemoConflictError);
+		expect((await call(routes, 'PUT', path, { rest: false })).ok).toBe(false);
+		expect(await (await call(routes, 'GET', path)).json()).toMatchObject({ configured: next });
+	});
 
 	it('書き込み不可のタグは理由を返し、書き込めるタグは ok で現在値に反映する', async () => {
 		const registry = new HubRegistry();

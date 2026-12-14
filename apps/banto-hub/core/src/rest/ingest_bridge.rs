@@ -439,6 +439,7 @@ mod tests {
             name: "bridge".to_string(),
             prefix: "kkkkkkkk".to_string(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            mode: Some(banto_api_keys::ApiKeyMode::Legacy),
             last_used_at_ms: None,
         }
     }

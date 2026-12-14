@@ -17,7 +17,7 @@
 //!    `POST /api/auth/grant/localAdmin` は **loopback の peer にだけ**
 //!    `{ success, token }` を返し（LAN の peer・peer 不明は 403）、
 //!    `GET /api/auth/status` の `grants.localAdmin` も同じ判定。
-//! 4. grant の bearer で `POST /api/api-keys` が `read` スコープのキーを発行し、
+//! 4. grant の bearer で `POST /api/api-keys` が 追加権限のないキーを発行し、
 //!    平文 `key` を一度だけ返す。同名は `validation`（409 ではない）。
 //!    `POST /api/auth/logout` で grant は無効になる（以後 401）。
 //! 5. そのキーで `GET /api/v1/tags` が **タグ 0 件でも 200 + `tags: []`** を
@@ -356,7 +356,7 @@ async fn the_local_admin_grant_is_issued_to_loopback_only() {
         &app.router,
         "POST",
         "/api/api-keys",
-        Some(json!({ "name": "chronogazer-inst-0", "scopes": ["read"] })),
+        Some(json!({ "name": "chronogazer-inst-0", "scopes": [] })),
     )
     .await;
     assert_eq!(
@@ -416,7 +416,7 @@ async fn the_local_admin_grant_is_issued_to_loopback_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_self_issued_read_key_reads_an_empty_catalog_as_200_with_no_tags() {
+async fn a_self_issued_published_key_reads_an_empty_catalog_as_200_with_no_tags() {
     let app = test_app("issue").await;
     let grant = loopback_grant(&app.router).await;
 
@@ -424,13 +424,13 @@ async fn a_self_issued_read_key_reads_an_empty_catalog_as_200_with_no_tags() {
         &app.router,
         "POST",
         "/api/api-keys",
-        Some(json!({ "name": "chronogazer-inst-1", "scopes": ["read"] })),
+        Some(json!({ "name": "chronogazer-inst-1", "scopes": [] })),
         Some(&grant),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{issued}");
-    assert_eq!(issued["scopes"], json!(["read"]));
+    assert_eq!(issued["scopes"], json!([]));
     assert!(issued["id"].is_i64(), "an id is needed to revoke later");
     let key = issued["key"].as_str().expect("plaintext key").to_owned();
 
@@ -452,7 +452,7 @@ async fn a_self_issued_read_key_reads_an_empty_catalog_as_200_with_no_tags() {
         &app.router,
         "POST",
         "/api/api-keys",
-        Some(json!({ "name": "chronogazer-inst-1", "scopes": ["read"] })),
+        Some(json!({ "name": "chronogazer-inst-1", "scopes": [] })),
         Some(&grant),
         None,
     )
@@ -477,7 +477,7 @@ async fn a_self_issued_read_key_reads_an_empty_catalog_as_200_with_no_tags() {
         &app.router,
         "POST",
         "/api/api-keys",
-        Some(json!({ "name": "chronogazer-inst-after-logout", "scopes": ["read"] })),
+        Some(json!({ "name": "chronogazer-inst-after-logout", "scopes": [] })),
         Some(&grant),
         None,
     )
@@ -515,7 +515,7 @@ async fn locking_down_closes_the_self_issuing_window() {
         &app.router,
         "POST",
         "/api/api-keys",
-        Some(json!({ "name": "chronogazer-inst-2", "scopes": ["read"] })),
+        Some(json!({ "name": "chronogazer-inst-2", "scopes": [] })),
     )
     .await;
     assert_eq!(
@@ -543,7 +543,7 @@ async fn locking_down_closes_the_self_issuing_window() {
         &app.router,
         "POST",
         "/api/api-keys",
-        Some(json!({ "name": "chronogazer-inst-3", "scopes": ["read"] })),
+        Some(json!({ "name": "chronogazer-inst-3", "scopes": [] })),
         Some(&earlier_grant),
         None,
     )

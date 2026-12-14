@@ -1,3 +1,6 @@
+//! These ignored live checks require pre-stage-3a issuance of narrowly scoped keys.
+//! Current Hub rejects that request. Do not substitute a published key for this procedure.
+//!
 //! Opt-in Hub API test for the approved R test PLC's D3010/u16 only.
 //! The router is in-process; its database and API key are temporary.
 

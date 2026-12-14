@@ -280,18 +280,6 @@ async fn admin_post(router: &Router, path: &str, token: &str, body: Value) -> (S
     (status, json)
 }
 
-async fn issue_key(router: &Router, admin_token: &str, name: &str, scopes: &[&str]) -> String {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    body["key"].as_str().unwrap().to_string()
-}
-
 /// JSON の数値は整数・小数の別を問わず値で比べる（キャッシュ読みは `7.0` で返る）。
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a.as_f64(), b.as_f64()) {
@@ -384,13 +372,9 @@ impl Scene {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{group:?}");
-        let key = issue_key(
-            &app.router,
-            &app.admin_token,
-            "reader",
-            &["read:line1.fast.*"],
-        )
-        .await;
+        let key = common::legacy_key(&app.pool, "reader", &["read:line1.fast.*"])
+            .await
+            .0;
         Scene {
             group_id: group["id"].as_i64().unwrap(),
             app,
@@ -828,7 +812,9 @@ async fn a_128_word_zr_row_goes_in_one_1401_through_the_batch_and_a_non_writable
     let mut scopes: Vec<String> = (0..128).map(|i| format!("write:line1.fast.z{i}")).collect();
     scopes.push("write:line1.fast.zro".to_string());
     let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
-    let writer = issue_key(&scene.app.router, &scene.app.admin_token, "writer", &scopes).await;
+    let writer = common::legacy_key(&scene.app.pool, "writer", &scopes)
+        .await
+        .0;
 
     // 書込み可でないタグ: hub が断り、PLC へは何も送らない。
     let before = scene.sim.write_command_count();
@@ -946,7 +932,9 @@ async fn labels_against_gx3sim_read_good_and_a_missing_name_is_bad() {
         let scope = format!("read:{conn_name}.fast.*");
         keys.push((
             format!("/api/v1/values/{conn_name}.fast.{tag_name}"),
-            issue_key(&app.router, &app.admin_token, conn_name, &[scope.as_str()]).await,
+            common::legacy_key(&app.pool, conn_name, &[scope.as_str()])
+                .await
+                .0,
         ));
     }
     app.commit_and_start().await;
@@ -1034,13 +1022,9 @@ async fn a_label_written_through_the_hub_reads_back_from_gx3sim() {
         assert_eq!(status, StatusCode::OK, "{body:?}");
         ids.push(body["id"].as_i64().expect("tag id"));
     }
-    let key = issue_key(
-        &app.router,
-        &app.admin_token,
-        "reader",
-        &["read:line1.fast.*"],
-    )
-    .await;
+    let key = common::legacy_key(&app.pool, "reader", &["read:line1.fast.*"])
+        .await
+        .0;
     app.commit_and_start().await;
     let (status, body) = rest_post(&app, "/api/write-control/enable", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");

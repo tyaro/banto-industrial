@@ -3,7 +3,7 @@
 //! Reuse an already-issued key if there is one; otherwise ask the Hub
 //! whether it is still in local_admin mode and, only then, take the
 //! local_admin grant (`POST /api/auth/grant/localAdmin`, banto v3.0.0
-//! ADR-0017), mint exactly one `read` key for this installation under it,
+//! ADR-0017), mint one published key with no extra scopes for this installation under it,
 //! log the grant out, hand the plaintext straight to the [`KeyStore`], and
 //! prove the result by reading the catalog through `banto-tagclient`.
 
@@ -210,8 +210,9 @@ impl Bootstrapper {
         CredentialIdentity(self.identity_seed.hash_one((endpoint, key)))
     }
 
-    /// Connect to `endpoint`, issuing a `read` key if this installation does
-    /// not already have a working one.
+    /// Connect to the saved Hub. At initial setup, the new key can read published tags
+    /// and write published writable tags. For a configured Hub, only an explicit
+    /// settings action via [Self::reconnect] may replace a missing or rejected key.
     ///
     /// Reusing an existing key is the first thing tried, so restarting the
     /// app does not mint a key per launch. A key is only ever issued when
@@ -228,13 +229,27 @@ impl Bootstrapper {
 
     /// [`connect`](Self::connect) with an explicit scope request.
     ///
-    /// The scopes pass through [`validate_issue_scopes`] **before** any
-    /// network call, so there is no code path in this crate that can issue
-    /// an `admin` or `write:` key - not even by mistake in a future caller.
+    /// Only the empty scope list is accepted. New keys still have access to published
+    /// values, including writes to writable tags. Admin and ingest are never requested.
     pub async fn connect_with_scopes(
         &self,
         endpoint: &str,
         scopes: &[&str],
+    ) -> Result<HubConnection> {
+        self.connect_inner(endpoint, scopes, false).await
+    }
+
+    /// An explicit settings reset by the user may replace a missing or unusable key.
+    /// The new key can write to published writable tags. Never call on startup or retry.
+    pub async fn reconnect(&self, endpoint: &str) -> Result<HubConnection> {
+        self.connect_inner(endpoint, DEFAULT_SCOPES, true).await
+    }
+
+    async fn connect_inner(
+        &self,
+        endpoint: &str,
+        scopes: &[&str],
+        replace: bool,
     ) -> Result<HubConnection> {
         validate_issue_scopes(scopes)?;
         let admin = self.admin_for(endpoint)?;
@@ -267,10 +282,13 @@ impl Bootstrapper {
                 // it and issuing another would throw away exactly what the
                 // screen tells the operator to keep.
                 HubStatus::KeyTripped => return Ok(connection),
-                // The stored key is invalid or unusable - fall through and
-                // re-issue (that is what "再接続で再発行" means on screen).
+                // Authentication failures and legacy read restrictions never trigger
+                // a silent replacement with a broader key.
+                _ if !replace => return Ok(connection),
                 _ => {}
             }
+        } else if previous.is_some() && !replace {
+            return Ok(HubConnection::failed(HubStatus::AuthFailed));
         }
 
         // 2. LocalAdmin gate. An unknown answer is never treated as
@@ -1096,11 +1114,7 @@ mod tests {
             .into_iter()
             .find(|request| request.route() == ISSUE_ROUTE)
             .expect("the key must have been issued");
-        assert!(
-            issue.body.contains(r#""scopes":["read"]"#),
-            "{}",
-            issue.body
-        );
+        assert!(issue.body.contains(r#""scopes":[]"#), "{}", issue.body);
         assert!(issue.body.contains(&format!("{APP_ID}-{INSTALLATION}-")));
         assert_eq!(issue.banto_client.as_deref(), Some("banto"));
         // banto v3.0.0: the issue runs under the local_admin grant's bearer
@@ -1282,10 +1296,10 @@ mod tests {
         assert_ne!(candidate.judged, Some(k1));
         assert_eq!(bootstrapper.stored_credential().unwrap(), Some(k1));
 
-        // `connect` re-issues (the stored key is rejected): the new key is
+        // `reconnect` re-issues (the stored key is rejected): the new key is
         // stored **before** its own check, and the verdict is about it even
         // though that check fails here.
-        let connected = bootstrapper.connect(&hub.endpoint()).await.unwrap();
+        let connected = bootstrapper.reconnect(&hub.endpoint()).await.unwrap();
         assert_eq!(connected.status, HubStatus::AuthFailed);
         let k2 = bootstrapper.stored_credential().unwrap().unwrap();
         assert_ne!(k2, k1);
@@ -1346,7 +1360,7 @@ mod tests {
         for (status, expected) in [(401, HubStatus::AuthFailed), (403, HubStatus::Forbidden)] {
             let hub = MockHub::start(routes(vec![(
                 TAGS_ROUTE,
-                vec![(status, String::from("{}"))],
+                vec![(status, String::from("{}")); 2],
             )]));
             let keys = Arc::new(MemoryKeyStore::new());
             keys.set(&account_for(&hub), &key()).unwrap();
@@ -1354,6 +1368,11 @@ mod tests {
             let bootstrapper = harness(keys, state);
 
             assert_eq!(bootstrapper.status().await.unwrap(), expected);
+            assert_eq!(
+                bootstrapper.connect(&hub.endpoint()).await.unwrap().status,
+                expected
+            );
+            assert_eq!(hub.hit_count(ISSUE_ROUTE), 0);
         }
     }
 
@@ -1410,7 +1429,12 @@ mod tests {
         let state = Arc::new(MemoryState::seeded(previous.clone()));
         let bootstrapper = harness(Arc::clone(&keys), Arc::clone(&state));
 
-        let connection = bootstrapper.connect(&hub.endpoint()).await.unwrap();
+        assert_eq!(
+            bootstrapper.connect(&hub.endpoint()).await.unwrap().status,
+            HubStatus::AuthFailed
+        );
+        assert_eq!(hub.hit_count(ISSUE_ROUTE), 0);
+        let connection = bootstrapper.reconnect(&hub.endpoint()).await.unwrap();
 
         assert_eq!(connection.status, HubStatus::Connected { tag_count: 1 });
         assert_eq!(
@@ -1573,7 +1597,7 @@ mod tests {
         let bootstrapper = harness(keys, Arc::clone(&state));
 
         let connection = bootstrapper
-            .connect(&format!("{}/", hub.endpoint()))
+            .reconnect(&format!("{}/", hub.endpoint()))
             .await
             .unwrap();
 
@@ -1633,6 +1657,8 @@ mod tests {
 
         for scopes in [
             vec!["admin"],
+            vec!["read"],
+            vec!["ingest:#1"],
             vec!["write:line1.fast.temp01"],
             vec!["read", "admin"],
         ] {
@@ -2065,7 +2091,7 @@ mod tests {
                 then: Box::new(then),
             });
 
-            let connection = bootstrapper.connect(&port.https_url()).await.unwrap();
+            let connection = bootstrapper.reconnect(&port.https_url()).await.unwrap();
             assert_eq!(
                 connection.status,
                 HubStatus::unreachable(UnreachableCause::Transport)

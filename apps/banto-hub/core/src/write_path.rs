@@ -249,6 +249,16 @@ use banto_broker::WriteTargetFingerprint;
 
 pub use crate::write_audit::ExternalChannel;
 
+impl ExternalChannel {
+    fn publication_route(self) -> crate::hub::Route {
+        match self {
+            Self::Rest => crate::hub::Route::Rest,
+            Self::Grpc => crate::hub::Route::Grpc,
+            Self::Mcp => crate::hub::Route::Mcp,
+        }
+    }
+}
+
 /// #1280(docs/hub/hub-manual-write-design.md §4.2): 書き込みの呼び手。
 ///
 /// 関門 1〜3・5・6(このモジュールの doc の gate 1〜5・7・8)は呼び手で変わらない。
@@ -1517,14 +1527,21 @@ async fn prepare_batch_entry(
     })
 }
 
-/// #711(2026-10-29 オーナー決定): 定義上の拒否(catalog に無い・書込み不可・
+/// #711(2026-10-29 オーナー決定): 定義上の拒否(catalog に無い・非公開・書込み不可・
 /// タグ無効・書き込み先の不一致)を書込み監査へ `rejected` として残す。以前は「監査不要」として
 /// 残していなかった。同じ(キー, タグ, 理由)は窓の中で 1 行にまとまる
 /// ([`WriteAuditService::record_rejection`])。監査の書込みに失敗しても
 /// 応答は変えない(ログのみ)。ほかの拒否理由(値の型・範囲・受付 off など)
 /// は対象外。
-fn gate_rejection_reason(rejection: &WriteRejection) -> Option<WriteRejectionReason> {
+fn gate_rejection_reason(
+    rejection: &WriteRejection,
+    map: &TagMap,
+    tag: &str,
+) -> Option<WriteRejectionReason> {
     match rejection {
+        WriteRejection::NotFound if map.hidden_tag_id(tag).is_some() => {
+            Some(WriteRejectionReason::NotPublished)
+        }
         WriteRejection::NotFound => Some(WriteRejectionReason::NotFound),
         WriteRejection::NotWritable => Some(WriteRejectionReason::NotWritable),
         WriteRejection::TagDisabled => Some(WriteRejectionReason::TagDisabled),
@@ -1534,14 +1551,15 @@ fn gate_rejection_reason(rejection: &WriteRejection) -> Option<WriteRejectionRea
 }
 
 async fn record_gate_rejection(
+    map: &TagMap,
     deps: &WriteDeps<'_>,
     principal: WritePrincipal<'_>,
     tag: &str,
     rejection: &WriteRejection,
     meta: &WriteMeta,
 ) {
-    if let Some(reason) = gate_rejection_reason(rejection) {
-        let tag_id = rejection_tag_id(&deps.manager.tag_map(), tag);
+    if let Some(reason) = gate_rejection_reason(rejection, map, tag) {
+        let tag_id = rejection_tag_id(map, tag);
         match principal {
             WritePrincipal::ApiKey { ctx, channel } => deps.write_audit.record_rejection_claimed(
                 rejecting_key(ctx, channel),
@@ -1638,7 +1656,10 @@ fn rejecting_key(ctx: &ApiKeyContext, channel: ExternalChannel) -> RejectingKey<
 
 /// 拒否の監査の `tag_id`(catalog に無ければ 0)。
 fn rejection_tag_id(map: &TagMap, tag: &str) -> i64 {
-    map.get(tag).map(|entry| entry.ids.2).unwrap_or(0)
+    map.get(tag)
+        .map(|entry| entry.ids.2)
+        .or_else(|| map.hidden_tag_id(tag))
+        .unwrap_or(0)
 }
 
 /// 書き込みゲート1〜8の本体(このモジュールの doc comment 参照)。
@@ -1674,7 +1695,14 @@ async fn execute_write_gated(
     // #1502 段 1b(PR #1524 のレビュー P2): 生存信号の状態は、この書込みを**始めたとき**の
     // 書込み先の世代にひも付ける。運転の状態より前に catalog と一緒に読むので、途中で
     // 切り替わったら古い世代の結果になり、切り替えの後の状態を書き換えない(安全側)。
-    let (map, generation) = deps.manager.write_catalog();
+    let channel = match principal {
+        WritePrincipal::AdminUi { .. } => None,
+        WritePrincipal::ApiKey { channel, .. } => Some(channel),
+    };
+    let (map, generation, heartbeat_epoch) = deps
+        .manager
+        .write_catalog(channel.map(ExternalChannel::publication_route));
+    let generation = channel.map(|_| generation);
     let collection_mode = if let Some(controller) = deps.collection_controller {
         let status = controller.status();
         let state = status.state;
@@ -1689,7 +1717,7 @@ async fn execute_write_gated(
     let resolved = match resolve_write_target(&map, deps, collection_mode, tag, requested).await {
         Ok(resolved) => resolved,
         Err(rejection) => {
-            record_gate_rejection(deps, principal, tag, &rejection, meta).await;
+            record_gate_rejection(&map, deps, principal, tag, &rejection, meta).await;
             return Err(rejection);
         }
     };
@@ -1699,7 +1727,7 @@ async fn execute_write_gated(
         WritePrincipal::ApiKey { .. } if resolved.entry.heartbeat => {} // 専用の失敗監査は後段
         WritePrincipal::ApiKey { .. } => {
             if let Err(rejection) = resolved.verify_api_target(&map) {
-                record_gate_rejection(deps, principal, tag, &rejection, meta).await;
+                record_gate_rejection(&map, deps, principal, tag, &rejection, meta).await;
                 return Err(rejection);
             }
         }
@@ -1854,15 +1882,12 @@ async fn execute_write_gated(
             &set.tag_row,
             set.target,
             set.all_simulation,
-            generation.observed(),
+            heartbeat_epoch,
         )
     });
     let tag_row = &set.tag_row;
-    // #1525: 管理 UI は確認済みの固定の一組、生存信号は専用の世代管理を保つ。
-    // 通常書き込みは、監査や broker のキューで待つ間に旧世代になれば送らない。
-    let generation = (matches!(principal, WritePrincipal::ApiKey { .. })
-        && heartbeat_writer.is_none())
-    .then_some(generation);
+    // #1525: 管理 UI は確認済みの固定の一組。API キーでは生存信号も含め、
+    // 監査や broker のキューで待つ間に公開範囲や対象が変われば送らない。
     let expected_target = set.connection_fingerprint().map(|target| WriteExpectation {
         target,
         generation: generation.clone(),
@@ -2143,7 +2168,9 @@ pub async fn execute_write_batch(
     }
 
     // 1. collection-running チェック(バッチ全体で1回)。
-    let (map, generation) = deps.manager.write_catalog();
+    let (map, generation, _) = deps
+        .manager
+        .write_catalog(Some(channel.publication_route()));
     let collection_mode = if let Some(controller) = deps.collection_controller {
         let status = controller.status();
         let state = status.state;
@@ -2177,13 +2204,13 @@ pub async fn execute_write_batch(
         )
         .await;
         if let Err(rejection) = &prepared {
-            if let Some(reason) = gate_rejection_reason(rejection) {
+            if let Some(reason) = gate_rejection_reason(rejection, &map, tag) {
                 rejected.push((tag.as_str(), reason));
             }
         }
         prepare_results.push(prepared);
     }
-    // 拒否の監査は、`tag_map()` を 1 回だけ取り、表を 1 回だけ lock して全件を足す
+    // 拒否の監査は、同じ公開範囲の snapshot を使い、表を 1 回だけ lock して全件を足す
     // (DB を待たない。#945 の総点検)。
     if !rejected.is_empty() {
         deps.write_audit.record_rejections(

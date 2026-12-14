@@ -2170,7 +2170,7 @@
     }
   },
   "info": {
-    "description": "banto-hub の /api/v1/* API（docs/hub/tag-server-design.md §5.1）。catalog（/api/v1/tags）はクライアントとの互換性契約である（§4.1）: 外部名・安定 ID・revision を用いたバインディングを前提に、フィールド名や JSON 形はこのスキーマとコードが常に一致するよう utoipa で自動生成している。書き込み（POST /api/v1/values/{tag}、T2-4・§6）は writable タグのみ・write:{tag} スコープの API キー限定。取り込み（POST /api/v1/ingest/{id}/values、docs/hub/banto-hub-ingest-design.md §6.2）は push 接続へ値を送る口で、ingest:#{id} スコープの API キー限定。PLC の時計合わせ（/api/plc-connections/{id}/clock-sync、H2）と時計の読取り（/api/plc-connections/{id}/clock、H3）は管理系の REST で、editor のセッションと X-Banto-Client ヘッダが要る。下のログのパネルの取得の口（GET /api/log-feed、#1253）は画面のセッションと X-Banto-Client ヘッダが要り、API キーでは使えない。管理者未満には接続の行だけを返す。生存信号の状態の一覧（GET /api/heartbeats、#1502）は admin のセッションか API キーで読め、API キーには write:{外部名} のスコープを持つタグだけが見える。",
+    "description": "banto-hub の /api/v1/* API（docs/hub/tag-server-design.md §5.1）。catalog（/api/v1/tags）はクライアントとの互換性契約である（§4.1）: 外部名・安定 ID・revision を用いたバインディングを前提に、フィールド名や JSON 形はこのスキーマとコードが常に一致するよう utoipa で自動生成している。API キーには REST で公開されたグループだけが見える。新方式（published）は追加権限なしで公開タグを読め、Hub の書込み受付、タグの書込み可否、書込み先の照合などの共通条件を満たすと書き込める。旧方式（legacy）はさらに読取りに read または read:{対象}、書込みに write:{外部名} のスコープが必要。取り込み（POST /api/v1/ingest/{id}/values、docs/hub/banto-hub-ingest-design.md §6.2）は push 接続へ値を送る口で、ingest:#{id} スコープの API キー限定。PLC の時計合わせ（/api/plc-connections/{id}/clock-sync、H2）と時計の読取り（/api/plc-connections/{id}/clock、H3）は管理系の REST で、editor のセッションと X-Banto-Client ヘッダが要る。下のログのパネルの取得の口（GET /api/log-feed、#1253）は画面のセッションと X-Banto-Client ヘッダが要り、API キーでは使えない。管理者未満には接続の行だけを返す。生存信号の状態の一覧（GET /api/heartbeats、#1502）は admin のセッションか API キーで読め、API キーには REST で公開された生存信号のタグが見える。旧方式では write:{外部名} のスコープも必要。",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -2195,7 +2195,7 @@
                 }
               }
             },
-            "description": "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは write:{外部名} のスコープを持つタグだけ。状態は Hub のメモリだけにあり、再起動で空に戻る"
+            "description": "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは REST で公開されたタグだけ。旧方式のキーはさらに write:{外部名} の完全一致が必要。状態は Hub のメモリだけにあり、再起動で空に戻る"
           },
           "401": {
             "description": "トークンが無い・使えない API キー"
@@ -2612,7 +2612,7 @@
             "description": "catalog スナップショット"
           }
         },
-        "summary": "`GET /api/v1/tags` ハンドラ本体 - catalog: `{ \"revision\", \"run_id\",\n\"collection_mode\", \"tags\": [CatalogTagEntry...] }`,\noptionally filtered by `?connection=`/`?group=` (matched against the\nentry's connection/group *name*, design §5.1's route table). API-key\nrequests see exactly the same tags as session/admin requests（2026-09-14\nオーナー決定 #335、[`build_catalog_response`]のdoc comment参照）。\nロジックは[`build_catalog_response`]側にあり、ここでは`ctx`を受け取る\nだけ（catalog は API キー・セッションの別を判定しない） - 管理系の\n[`admin_tag_catalog`]も同じ関数を呼ぶ（二重管理を避けるための分離、\n`compute_status`/[`v1_status`]と同じ構成）。",
+        "summary": "`GET /api/v1/tags` ハンドラ本体 - catalog: `{ \"revision\", \"run_id\",\n\"collection_mode\", \"tags\": [CatalogTagEntry...] }`,\noptionally filtered by `?connection=`/`?group=` (matched against the\nentry's connection/group *name*, design §5.1's route table).\nAPI キーでは REST に公開されたタグだけを返す。旧方式では読取り権限が必要だが、\n値の読取りと違い一覧は個々の read スコープで絞らない。\n管理画面のセッションは全グループを参照できる。",
         "tags": [
           "tag-space"
         ]
@@ -2620,11 +2620,11 @@
     },
     "/api/v1/values": {
       "get": {
-        "description": "An unknown name in `?tags=` is a `400` enumerating every unresolved name\n(design instructions: 「未知の名前が混ざったら...部分成功で誤解させない」),\nnever a per-row `bad`/`unknown_tag` - the request as a whole is rejected\nso the caller cannot mistake \"misspelled tag\" for \"tag exists but is\ncurrently bad\". (This error body stays a raw `serde_json::Value` - only\nthe *successful* `/api/v1/*` bodies were in scope for the T0-2 typed-struct\nconversion.)\n\nH10 ③(Option B、docs/archive/h10-3-read-scope-proposal.md §5 S4): API キー起因\nの読み取り(`ctx` あり)だけがタグ単位スコープで絞られる。`?tags=`\n省略(暗黙の全件)はスコープ外を**黙って除いた**集合を返す(「聞いても\nいないのに403」を避ける)。`?tags=` で明示的にスコープ外タグを挙げたら\n[`v1_value_single`] と同じ**403**(存在は catalog 経由で既知なので\n404 ではない)。セッション token(`ctx` 無し)は従来どおり全件(管理 UI\n不変)。2026-09-15 オーナー決定（#335 追補、「外部出力を PLC への出力と\n勘違いしていた」）: simulation / derived_simulation / computed をタグ\n単位で除外することはもう無く、run が AllSimulation 中でも無条件で\n値を返す - 外部への**読み取り**出力（REST/WS/gRPC/MQTT）はシミュレー\nションでゲートしない。呼び出し側は`value_source`/`collectionMode`で\n判別する。旧 T15-3 の`test_output`opt-in 機構は #362 で撤去済み\n（`docs/hub/tag-server-design.md` §6.3参照）。",
+        "description": "API キーでは REST に公開されたタグが対象。新方式では追加権限は不要。\n旧方式ではさらに read スコープで絞る。管理画面のセッションでは全件が対象。\n`?tags=` で未知または非公開のタグを指定すると 400、旧方式で公開タグの\n読取り権限が不足すると 403。いずれも部分成功としては返さない。\nシミュレーション中も値を返す。値の由来は `value_source` と `collection_mode` を参照。",
         "operationId": "v1_values",
         "parameters": [
           {
-            "description": "カンマ区切りの外部名。省略時は全タグ",
+            "description": "カンマ区切りの外部名。省略時は読取り可能な全タグ",
             "in": "query",
             "name": "tags",
             "required": false,
@@ -2648,7 +2648,7 @@
             "description": "?tags= に未知の外部名が含まれる"
           },
           "403": {
-            "description": "?tags= に per-tag read スコープ外の外部名が含まれる(API キー、H10 ③)"
+            "description": "旧方式のキーで読取り権限がない"
           }
         },
         "summary": "`GET /api/v1/values` - full or partial (`?tags=a,b,c`) snapshot.",
@@ -2659,7 +2659,7 @@
     },
     "/api/v1/values/batch": {
       "post": {
-        "description": "事前段(a): セッション token では書けない([`v1_write_value`]と同じ)。\n事前段(b): **各エントリの** `write:{tag}` スコープを検査する - 1件でも\nスコープ不足なら(事前ゲート all-or-nothing の思想を認証にも適用)\n**全体を拒否**して 403 `missing_write_scope` を返し、1件も書かない\n(`crate::write_path::execute_write_batch` へは進まない)。\n\n事前段(0): エントリ数が `crate::write_path::MAX_BATCH_WRITE_ENTRIES` を超えたら\nスコープ検査より**前**に 422（validation）で断る(#954 - 仕事量が件数に比例する)。\n何も書かず、監査行も残さない。\n\nスコープを通過した後は、`v` の正規化(単票と同じ\n[`parse_requested_value`])を済ませ、ゲート1〜8の本体をまるごと\n`crate::write_path::execute_write_batch` へ委譲する。",
+        "description": "単一タグの書込みと同じく API キー専用。REST に公開された書込み可のタグが対象。\n新方式では追加権限は不要。旧方式では全件で `write:{tag}` の完全一致が必要で、\n1 件でも不足すると 403 `missing_write_scope` を返し、1 件も書かない。\nスコープ検査を通過後、非公開のタグは未知のタグと同じ扱いになる。\n事前検査で失敗すると他の書込みも中止する（`crate::write_path::execute_write_batch`）。\n件数の上限はスコープの検査より先に判定する。",
         "operationId": "v1_write_values_batch",
         "requestBody": {
           "content": {
@@ -2683,7 +2683,7 @@
             "description": "常に200 - per-entry の ok/error は writes[] を参照"
           },
           "403": {
-            "description": "missing_write_scope（1件でもスコープ不足）/ session_token_cannot_write"
+            "description": "missing_write_scope（旧方式で1件でもスコープ不足）/ session_token_cannot_write"
           },
           "422": {
             "description": "writes が上限（1000 件）を超えた（何も書かず、監査も残さない）"
@@ -2697,7 +2697,7 @@
     },
     "/api/v1/values/{tag}": {
       "get": {
-        "description": "H10 ③(Option B、docs/archive/h10-3-read-scope-proposal.md §5 S3): タグは\ncatalog に見えている(=存在は既知)ので、per-tag read スコープ外は 404\nではなく**403**(`forbidden_response`)。API キー起因の読み取り\n(`ctx` あり)だけがこの判定を受ける - セッション token(`ctx` 無し)は\n従来どおり全アクセス(管理 UI 不変)。2026-09-15 オーナー決定（#335 追補）:\nsimulation / derived_simulation / computed をタグ単位で隠すことはもう\n無く、run が AllSimulation 中でも無条件で値を返す（外部への読み取り\n出力はシミュレーションでゲートしない - `value_source`で判別させる）。",
+        "description": "API キーでは REST 非公開のタグも 404。旧方式では公開タグの読取りに\nread スコープが必要。管理画面のセッションは公開範囲による制限を受けない。\nシミュレーション中も値を返す。値の由来は `value_source` を参照。",
         "operationId": "v1_value_single",
         "parameters": [
           {
@@ -2722,19 +2722,19 @@
             "description": "単一タグの現在値"
           },
           "403": {
-            "description": "per-tag read スコープ外(API キー、H10 ③)"
+            "description": "旧方式のキーで読取り権限がない"
           },
           "404": {
             "description": "catalog に存在しない外部名"
           }
         },
-        "summary": "`GET /api/v1/values/{tag}` - single tag. `404` only when the external\nname is not in the catalog at all (design: 「404 になるのは定義が存在\nしない外部名のみ」) - an undefined-but-uncollected tag is `200` with\n`q: \"bad\"`.",
+        "summary": "`GET /api/v1/values/{tag}` - 単一タグの現在値。未収集なら 200 で `q: \"bad\"`。",
         "tags": [
           "tag-space"
         ]
       },
       "post": {
-        "description": "このハンドラ自身が担うのは REST 固有の前段だけ:\n\n事前段(番号なし、§6-8「認証」): `crate::rest::require_tag_space_auth`\nを通過した時点で「有効な `bh_` API キー」であることは確定しているが、\nこのハンドラ自身がさらに (a) セッション token では到達できない\n(ミドルウェア側で弾く - `ctx` extension が無ければ 403)、(b)\n`write:{tag}` スコープの完全一致、の2つを検査する。\n\nbody の `v` を [`parse_requested_value`] で工学値へ正規化した後は、\nゲート1〜8の本体(catalog 解決・writable・実効 enabled・プロトコル対応・\n受付トグル・レート制限・値変換・log-before-write)を\n`crate::write_path::execute_write` へそのまま委譲する(T4、実装指示\n「二重実装は絶対に不可」) - 結果を [`write_rejection_response`] で\nHTTP ステータス + JSON へ変換するだけ。ゲートの詳細な番号・意味論は\n`crate::write_path::execute_write` の doc comment を参照。",
+        "description": "API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。\n旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。\nHub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証やレート制限などは\nどちらの方式にも適用される（`crate::write_path::execute_write`）。",
         "operationId": "v1_write_value",
         "parameters": [
           {
@@ -2769,13 +2769,13 @@
             "description": "書き込み成功(`audit_id` = 監査の行の id。生存信号のタグで監査の行を残さなかった成功には無い。`correlation_id` は要求で受けたときだけ)"
           },
           "403": {
-            "description": "not_writable / missing_write_scope / session_token_cannot_write / key_tripped"
+            "description": "not_writable / missing_write_scope（旧方式） / session_token_cannot_write / key_tripped"
           },
           "404": {
             "description": "catalog に存在しない外部名"
           },
           "409": {
-            "description": "tag_disabled"
+            "description": "tag_disabled / write_target_changed"
           },
           "422": {
             "description": "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of(後ろ 2 つは監査に残さず、PLC へも送らない)"
@@ -2801,7 +2801,7 @@
     },
     "/api/v1/values/{tag}/read-now": {
       "get": {
-        "description": "認証は [`v1_value_single`]と同じ read ルート規律(`ctx.has_any_read()`\nはミドルウェア`require_tag_space_auth`、per-tag `ctx.can_read_value(tag)`\nはこのハンドラ自身)。エラーマッピングの詳細は\n[`crate::read_path::execute_read_now`]/[`read_now_rejection_response`]\n参照。2026-09-15 オーナー決定（#335 追補）: タグ単位の simulation /\nderived_simulation / computed 除外も、run 単位の AllSimulation ゲートも\n撤去済み - 外部への読み取り出力はシミュレーションで一切ゲートしない。",
+        "description": "通常の読取りと同じく API キーでは REST 非公開のタグも 404。\n旧方式ではさらに read スコープが必要。シミュレーション設定では絞り込まない。\n詳細は `crate::read_path::execute_read_now` と `read_now_rejection_response` を参照。",
         "operationId": "v1_value_read_now",
         "parameters": [
           {
@@ -2826,7 +2826,7 @@
             "description": "その場読みの結果(v は数値・真偽値・文字列のいずれか)"
           },
           "403": {
-            "description": "per-tag read スコープ外(API キー、H10 ③と同じ規律)"
+            "description": "旧方式のキーで読取り権限がない"
           },
           "404": {
             "description": "catalog に存在しない外部名"

@@ -14,8 +14,8 @@
 //! ## 認証（U1、2026-12-11 オーナー決定）
 //!
 //! - admin ロールのセッション: 全部の生存信号のタグ。
-//! - API キー（`bh_`）: そのキーが `write:{外部名}` のスコープを**ちょうど**持っている生存信号の
-//!   タグだけ（SCADA が自分の生存信号が届いているかを Hub から確かめるため）。持っていなければ
+//! - API キー（`bh_`）: REST で公開された生存信号のタグだけ。
+//!   旧方式ではさらに `write:{外部名}` の完全一致が必要。該当しなければ
 //!   空の一覧（200）。使えないキーの応答はタグ空間と同じ（失効・期限切れ・存在しないは 401、
 //!   トリップは 403 `key_tripped`）。
 //! - それ以外のセッションは 403、トークンが無ければ 401。
@@ -94,7 +94,7 @@ pub(crate) struct HeartbeatEntry {
 enum Viewer {
     /// admin ロールのセッション: 全部。
     Admin,
-    /// API キー: `write:{外部名}` を持つタグだけ。
+    /// API キー: REST 公開中。旧方式はさらに `write:{外部名}` が必要。
     ApiKey(crate::api_keys::ApiKeyContext),
 }
 
@@ -116,6 +116,7 @@ async fn authorize(state: &HeartbeatsState, headers: &HeaderMap) -> Result<Viewe
                         "banto-hub: 生存信号の一覧の API キーの last_used_at 更新に失敗しました: {err}"
                     );
                 }
+                state.manager.publication_activity.rest.record(ctx.id);
                 Ok(Viewer::ApiKey(ctx))
             }
             Err((rejection, _denied)) => Err(api_key_rejection_response(rejection)),
@@ -139,7 +140,7 @@ async fn authorize(state: &HeartbeatsState, headers: &HeaderMap) -> Result<Viewe
     get,
     path = "/api/heartbeats",
     responses(
-        (status = 200, description = "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは write:{外部名} のスコープを持つタグだけ。状態は Hub のメモリだけにあり、再起動で空に戻る", body = [HeartbeatEntry]),
+        (status = 200, description = "生存信号のタグ（write_kind = heartbeat）の状態の一覧。admin のセッションは全部、API キーは REST で公開されたタグだけ。旧方式のキーはさらに write:{外部名} の完全一致が必要。状態は Hub のメモリだけにあり、再起動で空に戻る", body = [HeartbeatEntry]),
         (status = 401, description = "トークンが無い・使えない API キー"),
         (status = 403, description = "admin でないセッション / key_tripped"),
     ),
@@ -153,7 +154,9 @@ pub(super) async fn heartbeats_list(
         Ok(viewer) => viewer,
         Err(resp) => return resp,
     };
-    let map = state.manager.tag_map();
+    let map = state
+        .manager
+        .rest_catalog(matches!(&viewer, Viewer::ApiKey(_)));
     let heartbeats = state.write_audit.heartbeats();
     let mut entries: Vec<HeartbeatEntry> = Vec::new();
     for entry in map

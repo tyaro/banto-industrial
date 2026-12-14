@@ -202,7 +202,7 @@ async def run(binary: Path):
                 external_name = "mem.interop.number"
                 rest.expect("POST", "/api/collection/start", {})
                 issued = rest.expect("POST", "/api/api-keys", {
-                    "name": "interop smoke key", "scopes": [f"write:{external_name}"],
+                    "name": "interop smoke key", "scopes": [],
                 })
                 api_key = issued["key"]
                 rest.expect("POST", f"/api/v1/values/{external_name}", {"v": 12.5}, admin=False, key=api_key)

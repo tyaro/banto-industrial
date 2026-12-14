@@ -549,7 +549,7 @@ async fn contiguous_four_word_range_is_one_frame_with_ordered_covers_and_readbac
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_RANGE_WRITE_COMPONENT_WASM to the reviewed range-write component"]
 async fn hub_rest_range_batch_keeps_scope_audit_and_one_broker_frame() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let fixture = Fixture::start(Peer::R).await;
     let component =
@@ -986,20 +986,17 @@ async fn hub_write_gates_and_audit_still_wrap_the_controlled_guest() {
     .unwrap();
 
     let path = "/api/v1/values/slmp-write-fixture-line.slmp-write-group.word";
-    let (status, key_json) = super::admin_write(
-        &app.router,
-        "POST",
-        "/api/api-keys",
-        &app.admin_token,
-        serde_json::json!({"name":"fixture-writer","scopes":[
+    let (key, _) = crate::common::legacy_key(
+        &app.pool,
+        "fixture-writer",
+        &[
             "write:slmp-write-fixture-line.slmp-write-group.word",
             "write:slmp-write-fixture-line.slmp-write-group.readonly",
-            "write:slmp-write-fixture-line.slmp-write-group.disabled"
-        ]}),
+            "write:slmp-write-fixture-line.slmp-write-group.disabled",
+        ],
     )
     .await;
-    assert_eq!(status, super::StatusCode::CREATED, "{key_json:?}");
-    let key = key_json["key"].as_str().unwrap();
+    let key = key.as_str();
     let (status, body) =
         super::admin_write(&app.router, "POST", path, key, serde_json::json!({"v":9})).await;
     assert_eq!(status, super::StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
@@ -1028,16 +1025,13 @@ async fn hub_write_gates_and_audit_still_wrap_the_controlled_guest() {
             .iter()
             .any(|(command, _)| *command == 0x1401));
     }
-    let (status, no_scope_json) = super::admin_write(
-        &app.router,
-        "POST",
-        "/api/api-keys",
-        &app.admin_token,
-        serde_json::json!({"name":"fixture-reader","scopes":["read:slmp-write-fixture-line.slmp-write-group.word"]}),
+    let (no_scope_key, _) = crate::common::legacy_key(
+        &app.pool,
+        "fixture-reader",
+        &["read:slmp-write-fixture-line.slmp-write-group.word"],
     )
     .await;
-    assert_eq!(status, super::StatusCode::CREATED, "{no_scope_json:?}");
-    let no_scope_key = no_scope_json["key"].as_str().unwrap();
+    let no_scope_key = no_scope_key.as_str();
     let (status, body) = super::admin_write(
         &app.router,
         "POST",
@@ -1082,7 +1076,8 @@ async fn hub_write_gates_and_audit_still_wrap_the_controlled_guest() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_WRITE_COMPONENT_WASM to the pinned write-v1 component"]
 async fn hub_api_timeout_then_explicit_recovery_and_revoked_key_rejection() {
-    use banto_hub_core::api_keys::{ApiKeyLookup, ApiKeysService};
+    use crate::common::LegacyKeys as ApiKeysService;
+    use banto_hub_core::api_keys::ApiKeyLookup;
 
     let mut fixture = Fixture::start(Peer::TimeoutOnce).await;
     let component =

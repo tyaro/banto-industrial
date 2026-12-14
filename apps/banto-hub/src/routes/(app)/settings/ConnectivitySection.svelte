@@ -1,4 +1,5 @@
 <script lang="ts">
+	import MqttDeletionPanel from './MqttDeletionPanel.svelte';
 	/**
 	 * 接続カテゴリ（MQTT 発行・gRPC）（#359 段階1、PR #371 の Copilot
 	 * レビュー是正で段階2改修）。元 `+page.svelte` の「MQTT 発行」「gRPC」
@@ -361,12 +362,12 @@
 					サーバーに平文で保存されます(閉域 LAN 前提)。
 				</p>
 			</form>
+			<MqttDeletionPanel />
 		{:else}
 			<p class="note">読み込み中...</p>
 		{/if}
 	</section>
 {/if}
-
 {#if canManageGrpc}
 	<section>
 		<h2>

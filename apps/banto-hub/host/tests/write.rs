@@ -448,27 +448,6 @@ async fn admin_post_empty(router: &Router, path: &str, token: &str) -> (StatusCo
     (status, json)
 }
 
-/// `POST /api/api-keys` 経由でキーを発行し、平文キー全体(`bh_...`)と id を返す。
-async fn issue_key(
-    router: &Router,
-    admin_token: &str,
-    name: &str,
-    scopes: &[&str],
-) -> (String, i64) {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    (
-        body["key"].as_str().unwrap().to_string(),
-        body["id"].as_i64().unwrap(),
-    )
-}
-
 /// タグ・グループ・接続を1本作って収集開始まで済ませ、`(tag_id,
 /// external_name)` を返す共通フィクスチャ。
 #[allow(clippy::too_many_arguments)]
@@ -531,13 +510,7 @@ async fn e2e_write_then_collection_reads_the_value_back_through_the_same_broker_
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -622,13 +595,7 @@ async fn e2e_modbus_write_then_collection_reads_the_value_back() {
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -749,9 +716,8 @@ async fn simulated_modbus_connection_write_lands_on_the_in_process_simulator_and
          trying to dial the unreachable real host/port"
     );
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &["write:line1.fast.temp01", "read:line1.fast.temp01"],
     )
@@ -828,13 +794,7 @@ async fn rejected_rows(app: &TestApp) -> Vec<(String, i64, String)> {
 async fn gate_undefined_tag_is_404() {
     let app = test_app("gate-404").await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:nope.nope.nope"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:nope.nope.nope"]).await;
 
     let (status, _body) = v1_post(
         &app.router,
@@ -868,13 +828,7 @@ async fn gate_writable_false_is_403_not_writable() {
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::published_key(&app.pool, "writer", &[]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -924,13 +878,7 @@ async fn gate_disabled_tag_is_409_tag_disabled() {
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -982,13 +930,7 @@ async fn gate_modbus_connection_now_passes_the_protocol_gate_and_fails_only_at_t
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1048,13 +990,7 @@ async fn gate_unsupported_broker_protocol_is_501_write_unsupported_protocol() {
         .expect("commit catalog after hand-edit");
 
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1084,13 +1020,7 @@ async fn gate_writes_disabled_is_503_and_audited() {
     )
     .await;
     // write_control は既定 disabled のまま(app.write_control.enable() を呼ばない)。
-    let (key, key_id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, key_id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1150,13 +1080,7 @@ async fn gate_writes_disabled_wins_over_a_type_mismatched_value_and_stays_503() 
     )
     .await;
     // write_control は既定 disabled のまま(app.write_control.enable() を呼ばない)。
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     // "temp01" は数値タグ(u16)だが、真偽値(型不一致 - 単体なら 422 の原因)
     // を送る。write_control が off の間は、値の型を見るより先に 503 で
@@ -1194,7 +1118,7 @@ async fn gate_read_only_scope_key_cannot_write() {
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1265,13 +1189,7 @@ async fn gate_mismatched_write_scope_is_403() {
     .await;
     app.write_control.enable();
     // このキーは別タグへの write スコープしか持たない。
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.other"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.other"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1306,13 +1224,7 @@ async fn gate_numeric_value_to_a_bit_tag_is_422() {
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.flag"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.flag"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1345,13 +1257,7 @@ async fn gate_bool_value_to_a_numeric_tag_is_422() {
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1387,13 +1293,7 @@ async fn gate_bool_value_to_a_bit_tag_is_ok() {
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.flag"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.flag"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1431,13 +1331,8 @@ async fn per_tag_rate_limit_trips_the_key_and_admin_clear_trip_recovers() {
     )
     .await;
     app.write_control.enable();
-    let (key, key_id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01", "read"],
-    )
-    .await;
+    let (key, key_id) =
+        common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01", "read"]).await;
 
     // 既定 per_tag_max=10: 最初の10件は通る。
     for i in 0..10 {
@@ -1513,9 +1408,8 @@ async fn global_rate_limit_trips_across_tags() {
     app.commit_and_start().await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
+    let (key, _id) = common::legacy_key(
+        &app.pool,
         "writer",
         &[
             "write:line1.fast.a",
@@ -1577,13 +1471,7 @@ async fn successful_write_leaves_an_ok_audit_row() {
     )
     .await;
     app.write_control.enable();
-    let (key, key_id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, key_id) = common::published_key(&app.pool, "writer", &[]).await;
 
     let (status, _body) = v1_post(
         &app.router,
@@ -1643,13 +1531,7 @@ async fn write_while_broker_is_down_is_502_and_audit_stays_failed() {
     )
     .await;
     app.write_control.enable();
-    let (key, key_id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, key_id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1939,13 +1821,7 @@ async fn string_tag_write_lands_utf8_bytes_on_the_wire() {
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.recipe"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.recipe"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1986,13 +1862,7 @@ async fn string_tag_write_lands_shift_jis_bytes_on_the_wire() {
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.recipe"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.recipe"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -2030,13 +1900,7 @@ async fn string_tag_rejects_a_numeric_value_as_422() {
         make_string_tag(&app, "line1", sim.addr.port(), "recipe", "D3000", 4, "utf8").await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.recipe"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.recipe"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -2071,13 +1935,7 @@ async fn numeric_tag_rejects_a_string_value_as_422() {
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -2105,13 +1963,7 @@ async fn string_tag_write_over_capacity_is_a_value_out_of_range_error() {
         make_string_tag(&app, "line1", sim.addr.port(), "recipe", "D3000", 1, "utf8").await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.recipe"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.recipe"]).await;
 
     // Seed the word so we can prove it was never touched.
     sim.set_word(SlmpDevice::D, 3000, 0xBEEF);
@@ -2328,7 +2180,7 @@ async fn the_stop_audit_written_while_the_db_is_down_lands_exactly_once_after_re
     app.write_control.enable();
     // The status API is read with an API key: the session check needs
     // `users`, which is about to go away (`api_keys` stays).
-    let (reader, _) = issue_key(&app.router, &app.admin_token, "status-reader", &["read"]).await;
+    let (reader, _) = common::legacy_key(&app.pool, "status-reader", &["read"]).await;
     assert!(spooled_files(&app.data_dir).is_empty());
 
     rename_table(&app.pool, "audit_log", "audit_log_away").await;
@@ -2660,13 +2512,7 @@ async fn write_with_correlation_id_returns_audit_id_and_leaves_the_claims_in_the
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -2721,13 +2567,7 @@ async fn invalid_correlation_id_or_on_behalf_of_is_422_and_leaves_no_audit_row()
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
     let before = audit_row_count(&app).await;
 
     let long_id = "a".repeat(65);
@@ -2789,13 +2629,7 @@ async fn a_failure_after_sending_carries_the_audit_id_and_correlation_id() {
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -2833,13 +2667,7 @@ async fn a_rejection_before_sending_has_no_audit_id_and_keeps_the_first_claim_in
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
     for id in ["first", "second", "third"] {
         let (status, body) = v1_post(
             &app.router,
@@ -2872,13 +2700,7 @@ async fn a_rejection_before_sending_has_no_audit_id_and_keeps_the_first_claim_in
 async fn a_404_for_an_unknown_tag_keeps_its_shape_and_carries_the_correlation_id() {
     let app = test_app("correlation-404").await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:nope.nope.nope"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:nope.nope.nope"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -2909,7 +2731,7 @@ async fn a_404_for_an_unknown_tag_keeps_its_shape_and_carries_the_correlation_id
 async fn a_missing_write_scope_403_carries_the_correlation_id() {
     let app = test_app("correlation-403").await;
     app.write_control.enable();
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -2961,13 +2783,7 @@ async fn heartbeat_loop_audits_only_first_failures_and_recovery() {
     app.commit_and_start().await;
     app.write_control.enable();
     let external_name = "line1.fast.alive";
-    let (key, key_id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "scada",
-        &["write:line1.fast.alive"],
-    )
-    .await;
+    let (key, key_id) = common::legacy_key(&app.pool, "scada", &["write:line1.fast.alive"]).await;
 
     // 12 回(5・6 回目は終了コードで断られる)。上限は 1 秒に 2 回なので 550 ms あける。
     for n in 1..=12u16 {

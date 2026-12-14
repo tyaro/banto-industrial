@@ -430,27 +430,6 @@ async fn admin_get(router: &Router, path: &str, token: &str) -> (StatusCode, Jso
     (status, json)
 }
 
-/// `POST /api/api-keys` 経由でキーを発行し、平文キー全体(`bh_...`)と id を返す。
-async fn issue_key(
-    router: &Router,
-    admin_token: &str,
-    name: &str,
-    scopes: &[&str],
-) -> (String, i64) {
-    let (status, body) = admin_post(
-        router,
-        "/api/api-keys",
-        admin_token,
-        json!({ "name": name, "scopes": scopes }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    (
-        body["key"].as_str().unwrap().to_string(),
-        body["id"].as_i64().unwrap(),
-    )
-}
-
 /// タグ・グループ・接続を1本作って catalog の commit と反映まで済ませ、`(tag_id,
 /// external_name)` を返す共通フィクスチャ(`tests/write.rs`の`make_tag`と
 /// 同型 - SLMP 固定でよい、gRPC 自体はプロトコルを意識しない)。
@@ -596,7 +575,7 @@ async fn e2e_get_catalog_and_read_values_match_rest_semantics() {
         "collector should have picked up the seeded value"
     );
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let catalog = client
@@ -686,7 +665,7 @@ async fn stream_values_sends_initial_snapshot_then_on_change() {
         "collector should have picked up the seeded value"
     );
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let mut stream = client
@@ -769,7 +748,7 @@ async fn stream_values_keeps_streaming_when_all_simulation_starts() {
         "collector should have picked up the seeded value"
     );
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
     let mut stream = client
         .stream_values(bearer_request(
@@ -883,7 +862,7 @@ async fn stream_values_succeeds_and_continues_during_all_simulation() {
     assert_eq!(status.state, CollectionState::Running);
     assert_eq!(status.mode, RunMode::AllSimulation);
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let mut stream = client
@@ -947,7 +926,7 @@ async fn stream_values_does_not_auto_end_on_collection_stop() {
         .await
         .expect("収集を開始できる");
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let mut stream = client
@@ -1009,7 +988,7 @@ async fn stream_values_wildcard_picks_up_a_tag_added_after_config_changed() {
         .await
         .expect("apply (no tags yet)");
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let mut stream = client
@@ -1087,7 +1066,7 @@ async fn stream_events_relays_plc_disconnected() {
         "collector should be connected before we subscribe (avoids racing plc_connected)"
     );
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let mut stream = client
@@ -1139,13 +1118,7 @@ async fn write_value_happy_path_reaches_the_simulator() {
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::published_key(&app.pool, "writer", &[]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let response = client
@@ -1194,13 +1167,7 @@ async fn write_value_not_writable_is_permission_denied() {
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::published_key(&app.pool, "writer", &[]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let err = client
@@ -1259,13 +1226,7 @@ async fn write_value_writes_disabled_is_failed_precondition_and_audited() {
     // (#340 で「起動時は必ず disabled」という一般ルールは撤回されたが、
     // ここでは明示的に false で構築しているので disabled のままになる)。
 
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let err = client
@@ -1319,7 +1280,7 @@ async fn write_value_without_write_scope_is_permission_denied() {
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let err = client
@@ -1356,7 +1317,7 @@ async fn write_value_missing_scope_rejection_carries_the_correlation_id_metadata
     .await;
     app.write_control.enable();
 
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let err = client
@@ -1403,13 +1364,7 @@ async fn write_value_failure_after_sending_carries_audit_id_and_correlation_id_m
     )
     .await;
     app.write_control.enable();
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "writer",
-        &["write:line1.fast.temp01"],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let err = client
@@ -1468,7 +1423,7 @@ async fn a_key_check_failure_is_unavailable_while_invalid_keys_stay_unauthentica
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let service = ApiKeysService::new(app.pool.clone());
-    let scopes = || vec!["read".to_string()];
+    let scopes = || vec![];
     let valid = service.issue("state-valid", scopes(), None).await.unwrap();
     let revoked = service
         .issue("state-revoked", scopes(), None)
@@ -1592,7 +1547,7 @@ async fn grpc_disabled_by_default_put_enables_it() {
 
     // `/api/v1/status`にも反映される(実装指示「/api/v1/status に
     // grpc: { enabled, port } を追加」)。
-    let (key, _id) = issue_key(&app.router, &app.admin_token, "reader", &["read"]).await;
+    let (key, _id) = common::legacy_key(&app.pool, "reader", &["read"]).await;
     let response = app
         .router
         .clone()
@@ -1799,6 +1754,130 @@ async fn seed_two_connections_two_tags(app: &TestApp, sim_port: u16) -> (String,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_publication_filters_grpc_reads_and_live_streams_independently_of_rest() {
+    let app = test_app("grpc-publication").await;
+    let sim = Simulator::start().await;
+    let (hidden, shown) = seed_two_connections_two_tags(&app, sim.addr.port()).await;
+    let catalog = app.manager.tag_map();
+    let group = catalog.get(&hidden).unwrap().ids.1;
+    let (key, _) = common::published_key(&app.pool, "reader", &[]).await;
+    let (limited, _) = common::legacy_key(&app.pool, "limited", &[&format!("read:{hidden}")]).await;
+    let (_, mut client) = start_grpc_and_connect(&app.grpc_server).await;
+    let publish = async |grpc: bool| {
+        let (status, body) = admin_put(
+            &app.router,
+            &format!("/api/collection-groups/{group}/publication"),
+            &app.admin_token,
+            json!({"rest":false,"grpc":grpc,"mcp":true,"mqtt":true,"opcua":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["activity"]["grpcRunning"], true);
+        body["activity"]["grpcSubscriptions"].as_u64().unwrap()
+    };
+    assert_eq!(publish(true).await, 0);
+    let subscribe = |tag: &str, token: &str| {
+        bearer_request(
+            StreamValuesRequest {
+                tags: vec![tag.to_string()],
+                mode: SubscribeMode::Interval as i32,
+                interval_ms: 250,
+            },
+            token,
+        )
+    };
+    let mut live = client
+        .stream_values(subscribe("*", &key))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(live.message().await.unwrap().unwrap().values.len(), 2);
+    assert_eq!(publish(false).await, 1);
+    let published = client
+        .get_catalog(bearer_request(GetCatalogRequest::default(), &limited))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(published.revision, app.manager.revision());
+    assert_eq!(published.tags.len(), 1);
+    assert_eq!(published.tags[0].tag_id, catalog.get(&shown).unwrap().ids.2);
+    let values = client
+        .read_values(bearer_request(ReadValuesRequest::default(), &limited))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(values.values.is_empty());
+    let values = client
+        .read_values(bearer_request(ReadValuesRequest::default(), &key))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(values.values.len(), 1);
+    assert_eq!(values.values[0].tag, shown);
+    for name in [&hidden[..], "unknown.tag.name"] {
+        let err = client
+            .read_values(bearer_request(
+                ReadValuesRequest {
+                    tags: vec![shown.clone(), name.to_string()],
+                },
+                &limited,
+            ))
+            .await
+            .unwrap_err();
+        // 未知の具体名はスコープ不足より先に拒否する。
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), format!("unknown_tag: {name}"));
+        let err = client
+            .stream_values(subscribe(name, &key))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), format!("unknown_tag: {name}"));
+    }
+    let mut fresh = client
+        .stream_values(subscribe("*", &key))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = fresh.message().await.unwrap().unwrap();
+    assert_eq!(first.values.len(), 1);
+    assert_eq!(first.values[0].tag, shown);
+    // 切替前に送信済みの interval 応答は読み飛ばす。同じ購読で停止と再開を確認。
+    for count in [1, 2] {
+        if count == 2 {
+            assert_eq!(publish(true).await, 2);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let values = live.message().await.unwrap().unwrap().values;
+                if values.len() == count {
+                    assert!(values.iter().any(|v| v.tag == shown));
+                    assert_eq!(values.iter().any(|v| v.tag == hidden), count == 2);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    drop(fresh);
+    drop(live);
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let (_, body) = admin_get(
+                &app.router,
+                &format!("/api/collection-groups/{group}/publication"),
+                &app.admin_token,
+            )
+            .await;
+            body["activity"]["grpcSubscriptions"] == 0
+        })
+        .await
+    );
+    sim.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_catalog_with_a_read_colon_key_still_returns_every_tag() {
     let app = test_app("h10-3-catalog").await;
     let sim = Simulator::start().await;
@@ -1806,13 +1885,7 @@ async fn get_catalog_with_a_read_colon_key_still_returns_every_tag() {
     let (name1, name2) = seed_two_connections_two_tags(&app, sim.addr.port()).await;
 
     let scope = format!("read:{name1}");
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "line1-reader",
-        &[scope.as_str()],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "line1-reader", &[scope.as_str()]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let catalog = client
@@ -1869,13 +1942,7 @@ async fn read_values_with_a_read_colon_key_is_limited_to_the_in_scope_tag() {
     );
 
     let scope = format!("read:{name1}");
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "line1-reader",
-        &[scope.as_str()],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "line1-reader", &[scope.as_str()]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     // 明示指定: 自分のタグは読める。
@@ -1944,13 +2011,7 @@ async fn stream_values_with_a_read_colon_key_only_resolves_the_in_scope_tag() {
     );
 
     let scope = format!("read:{name1}");
-    let (key, _id) = issue_key(
-        &app.router,
-        &app.admin_token,
-        "line1-reader",
-        &[scope.as_str()],
-    )
-    .await;
+    let (key, _id) = common::legacy_key(&app.pool, "line1-reader", &[scope.as_str()]).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
 
     let mut stream = client
@@ -2110,7 +2171,7 @@ async fn grpc_streams_end_within_an_interval_after_revoke_trip_or_expiry() {
     let app = test_app_with_revalidation("revalidate-api-key", TEST_REVALIDATION).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
     let service = ApiKeysService::new(app.pool.clone());
-    let read = || vec!["read".to_string()];
+    let read = || vec![];
     let revoked = service.issue("revoked", read(), None).await.unwrap();
     let tripped = service.issue("tripped", read(), None).await.unwrap();
     let expired = service.issue("expired", read(), None).await.unwrap();
@@ -2172,10 +2233,7 @@ async fn grpc_streams_keep_delivering_while_the_key_store_errors() {
     let app = test_app_with_revalidation("revalidate-db-error", TEST_REVALIDATION).await;
     let (_port, mut client) = start_grpc_and_connect(&app.grpc_server).await;
     let service = ApiKeysService::new(app.pool.clone());
-    let issued = service
-        .issue("db-error", vec!["read".to_string()], None)
-        .await
-        .unwrap();
+    let issued = service.issue("db-error", vec![], None).await.unwrap();
     let mut values = open_values(&mut client, &issued.key).await;
     let mut events = open_events(&mut client, &issued.key).await;
     receive_batches(&mut values, 1).await;

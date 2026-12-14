@@ -76,7 +76,7 @@ use serde::Serialize;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 
-use crate::hub::{read_current_view, CollectorManager, CurrentView, TagEntry};
+use crate::hub::{read_current_view, CollectorManager, CurrentView, Route, TagEntry};
 use crate::hub_log::log_err_line;
 use crate::settings::OpcUaSettings;
 
@@ -576,7 +576,10 @@ impl OpcUaPublisher {
         let Some(server) = inner.server.as_ref() else {
             return;
         };
-        let map = self.manager.tag_map();
+        // 公開を止めたタグは desired から外し、値や属性の更新に先立って削除する。
+        // remove_tag は監視中の項目に BadNodeIdUnknown を送り、同じ NodeId の
+        // 再登録で通知を再開する。Hub 内部の現在値と他の経路は変更しない。
+        let map = self.manager.published(Route::Opcua);
         let collect = self.manager.current_values();
         let store = self.manager.server_store();
         let now_ms = self.manager.clock().now_ms();

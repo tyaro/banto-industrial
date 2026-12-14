@@ -14,7 +14,9 @@ import {
 	type DemoHttpRoute,
 	type DemoRequest
 } from '@banto-industrial/demo-backend';
+import { demoKeyRoutes } from './apiKeys';
 import type { ListParams, ListResult } from '@banto/admin-core';
+import type { PublicationSettings } from '#lib/banto/groupPublication.js';
 import type { HeartbeatEntry } from '#lib/banto/heartbeat.js';
 import type { LocalAdminStatus } from '#lib/banto/localAdmin.js';
 import type { RawStatusResponse } from '#lib/banto/hubStatus.js';
@@ -239,6 +241,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 	// ログイン済みの利用者として入るので、ローカル管理（ロックダウン前）の表示は出さない。
 	const localAdmin: LocalAdminStatus = { lockedDown: true };
 	return [
+		...demoKeyRoutes(registry),
 		{ method: 'GET', path: '/api/drivers', handle: () => json(registry.drivers) },
 		{ method: 'GET', path: '/api/pending-changes', handle: () => json(pendingChanges) },
 		{ method: 'GET', path: '/api/local-admin/status', handle: () => json(localAdmin) },
@@ -302,6 +305,25 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		},
 
 		// --- 収集グループ ---
+		{ method: 'GET', path: '/api/mqtt-retain-deletions', handle: () => json({ deletions: [] }) },
+		{
+			method: 'GET',
+			path: '/api/collection-groups/:id/publication',
+			handle: guarded((req) => json(registry.publication(idOf(req))))
+		},
+		{
+			method: 'PUT',
+			path: '/api/collection-groups/:id/publication',
+			handle: guarded(async (req) =>
+				json(
+					registry.setPublication(
+						idOf(req),
+						await req.json<PublicationSettings>(),
+						req.headers.get('X-Banto-Expected-Publication')
+					)
+				)
+			)
+		},
 		{ method: 'GET', path: '/api/collection-groups', handle: () => json(registry.groups) },
 		{
 			method: 'POST',

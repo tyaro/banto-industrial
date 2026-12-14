@@ -1,6 +1,6 @@
 use super::super::*;
 use super::common::{
-    admin_get, admin_post, admin_put, issue_api_key, seed_scope_fixture, test_env,
+    admin_get, admin_post, admin_put, legacy_api_key, seed_scope_fixture, test_env,
     test_env_unlocked, v1_get, CLIENT_HEADER,
 };
 use crate::pending_changes::PendingChangeState;
@@ -18,9 +18,8 @@ use tower::ServiceExt;
 async fn exact_read_scope_key_sees_full_catalog_but_only_its_own_tag_value() {
     let env = test_env().await;
     seed_scope_fixture(&env.router, &env.admin_token).await;
-    let (status, issued) = issue_api_key(
-        &env.router,
-        &env.admin_token,
+    let (status, issued) = legacy_api_key(
+        &env.pool,
         "line1-temp01-reader",
         &["read:line1.fast.temp01"],
     )
@@ -74,13 +73,8 @@ async fn exact_read_scope_key_sees_full_catalog_but_only_its_own_tag_value() {
 async fn group_wildcard_read_scope_key_reads_every_tag_in_its_group_but_not_others() {
     let env = test_env().await;
     seed_scope_fixture(&env.router, &env.admin_token).await;
-    let (status, issued) = issue_api_key(
-        &env.router,
-        &env.admin_token,
-        "line1-fast-reader",
-        &["read:line1.fast.*"],
-    )
-    .await;
+    let (status, issued) =
+        legacy_api_key(&env.pool, "line1-fast-reader", &["read:line1.fast.*"]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let key = issued["key"].as_str().unwrap();
 
@@ -110,8 +104,7 @@ async fn group_wildcard_read_scope_key_reads_every_tag_in_its_group_but_not_othe
 async fn bare_read_scope_key_still_reads_every_tag_value() {
     let env = test_env().await;
     seed_scope_fixture(&env.router, &env.admin_token).await;
-    let (status, issued) =
-        issue_api_key(&env.router, &env.admin_token, "bare-reader", &["read"]).await;
+    let (status, issued) = legacy_api_key(&env.pool, "bare-reader", &["read"]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let key = issued["key"].as_str().unwrap();
 

@@ -2699,7 +2699,7 @@ async fn rest_session_without_api_key_cannot_send_an_operational_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_OPERATIONAL_WRITE_COMPONENT_WASM to the reviewed component"]
 async fn rest_scoped_write_and_denied_spans_are_audited_without_extra_frames() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     for peer in [Peer::R, Peer::Q] {
         let fixture = Fixture::start(peer, 4000, false).await;
@@ -3048,7 +3048,7 @@ async fn new_guest_frame_3e_handshake_collection_and_read_now_use_only_3e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_NEW_COMPONENT_WASM to the pinned #58 component"]
 async fn new_guest_frame_3e_write_is_one_3e_frame_and_audited() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let fixture = Fixture::start(Peer::R, 4000, false).await;
     let app = super::test_app_with_operational_write_manifest(
@@ -3807,7 +3807,7 @@ async fn new_guest_word_bit_confirm_mismatch_and_read_refusal_reach_the_hub() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_NEW_COMPONENT_WASM to the pinned #61 component"]
 async fn new_guest_rest_word_bit_writes_are_audited_by_outcome() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let fixture = Fixture::start(Peer::R, 4000, false).await;
     let app = super::test_app_with_operational_write_manifest(
@@ -4314,7 +4314,7 @@ async fn new_guest_saved_udp_connection_is_collected_and_read_now_over_udp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_NEW_COMPONENT_WASM to the pinned #63 component"]
 async fn new_guest_saved_d_and_w_strings_are_written_audited_and_read_back_over_rest() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let fixture = Fixture::start(Peer::R, 4000, false).await;
     let app = super::test_app_with_operational_write_manifest(
@@ -4762,7 +4762,7 @@ type UnitBufferTag<'a> = (
 /// own module. On Q the CPU buffer `U3E0` and a span past 0xFFFFFF stay Bad
 /// and are never sent. A write to a U\G tag with an API key sends nothing.
 async fn unit_buffer_tags_register_collect_and_read_now(r: bool) {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let model = if r { "r" } else { "q" };
     let peer = UnitBufferPeer::start(
@@ -5891,7 +5891,7 @@ async fn new_guest_saved_fx5_over_4e_or_another_station_is_never_good() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_NEW_COMPONENT_WASM to the pinned #73 component"]
 async fn new_guest_fx5_3e_d_write_is_one_1401_and_r_is_never_written() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let peer = Fx5Peer::start(("FX5S-30MR/ES", 0x4b4e)).await;
     let (app, connection_id, _, group_id) = fx5_app(
@@ -6485,7 +6485,7 @@ async fn new_guest_saved_label_tags_are_collected_and_read_now_on_standard_r() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_NEW_COMPONENT_WASM to the pinned #74 component"]
 async fn new_guest_rest_label_write_is_one_041c_and_one_141b_and_outside_is_never_sent() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let peer = LabelPeer::start(("R08CPU", 0x4801)).await;
     let (app, connection_id, ids) = label_app(
@@ -6656,7 +6656,7 @@ async fn new_guest_rest_label_write_is_one_041c_and_one_141b_and_outside_is_neve
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set BANTO_SLMP_NEW_COMPONENT_WASM to the pinned #74 component"]
 async fn new_guest_saved_label_tags_on_standard_q_are_never_sent() {
-    use banto_hub_core::api_keys::ApiKeysService;
+    use crate::common::LegacyKeys as ApiKeysService;
 
     let peer = LabelPeer::start(("Q06HCPU", 0x0042)).await;
     let (app, connection_id, ids) = label_app(

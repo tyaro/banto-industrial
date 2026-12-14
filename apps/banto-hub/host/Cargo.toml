@@ -78,6 +78,7 @@ windows-sys = { version = "0.61", features = [
 # `tests/common/mod.rs` は core の `tests/common/mod.rs` を `#[path]` で読み、
 # `hub_drivers()`（`builtin()`）だけを足す。
 [dev-dependencies]
+banto-api-keys = { path = "../../../crates/banto-api-keys" }
 sha2 = { workspace = true }
 tempfile = "3"
 # H2: `tests/t12_slmp_wasm_clock` が時計合わせに渡す現地時刻を差し替える（core と

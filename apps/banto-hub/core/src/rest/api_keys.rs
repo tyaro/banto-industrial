@@ -17,6 +17,7 @@ use super::{
     SessionRoleGuard, State, StatusCode, ToSchema,
 };
 use crate::api_keys::ApiKeyDeleteOutcome;
+mod upgrade;
 use axum::routing::delete;
 
 // --- API キー管理 (docs/hub/tag-server-design.md §5.6・T0-2 実装指示 §1「管理
@@ -34,6 +35,7 @@ struct ApiKeysAdminState {
     /// 等）が `manager` を持つのと同じ規約 - テストでは
     /// `ManualClock` に差し替えられる。
     manager: Arc<CollectorManager>,
+    write_control: Arc<crate::write_control::WriteControl>,
 }
 
 // T21 S3（docs/hub/banto-hub-t21-design.md、構成補助 MCP の
@@ -47,6 +49,7 @@ struct ApiKeysAdminState {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreateApiKeyRequest {
     pub(crate) name: String,
+    /// 空配列で通常の公開キー。追加できる権限は admin と ingest:#{接続 id}。旧方式の read・write 指定は 422。
     pub(crate) scopes: Vec<String>,
     /// H10 ①（docs/improvement-plan.md、2026-08-08 オーナー決定）: 任意の
     /// 有効期限（絶対 epoch ミリ秒、wire は `expiresAt` -
@@ -84,6 +87,8 @@ pub(crate) struct IssuedApiKeyResponse {
     id: i64,
     name: String,
     prefix: String,
+    #[schema(value_type=String, example="published")]
+    mode: crate::api_keys::ApiKeyMode,
     scopes: Vec<String>,
     /// 平文キー全体。この応答限りでしか手に入らない（設計: 「key はこの
     /// 応答限り」）。
@@ -96,6 +101,7 @@ impl From<IssuedApiKey> for IssuedApiKeyResponse {
             id: issued.id,
             name: issued.name,
             prefix: issued.prefix,
+            mode: crate::api_keys::ApiKeyMode::Published,
             scopes: issued.scopes,
             key: issued.key,
         }
@@ -146,6 +152,7 @@ async fn api_keys_create(
             Some(json!({
                 "name": issued.name,
                 "scopes": issued.scopes,
+                "mode":crate::api_keys::ApiKeyMode::Published,
                 "expiresAt": body.expires_at,
             })),
         )
@@ -296,17 +303,21 @@ pub(super) fn api_keys_router(
     audit: AuditLogService,
     auth: AuthState,
     manager: Arc<CollectorManager>,
+    write_control: Arc<crate::write_control::WriteControl>,
 ) -> Router {
     let state = ApiKeysAdminState {
         api_keys,
         audit: audit.clone(),
         manager,
+        write_control,
     };
     Router::new()
         .route("/api/api-keys", get(api_keys_list).post(api_keys_create))
         .route("/api/api-keys/{id}", delete(api_keys_delete))
         .route("/api/api-keys/{id}/revoke", post(api_keys_revoke))
         .route("/api/api-keys/{id}/clear-trip", post(api_keys_clear_trip))
+        .route("/api/api-keys/{id}/upgrade-preview", get(upgrade::preview))
+        .route("/api/api-keys/{id}/upgrade", post(upgrade::upgrade))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             SessionRoleGuard {

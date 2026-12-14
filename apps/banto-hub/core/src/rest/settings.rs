@@ -190,6 +190,49 @@ async fn mqtt_settings_put(
     Ok(Json(config.into()))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MqttRetainQuery {
+    after_id: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn mqtt_retain_list(
+    State(state): State<MqttSettingsAdminState>,
+    axum::extract::Query(query): axum::extract::Query<MqttRetainQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rows = crate::mqtt::retained::list_deletions(
+        &state.manager.pool(),
+        query.after_id.unwrap_or(0),
+        query.limit.unwrap_or(100).clamp(1, 1_000),
+    )
+    .await?;
+    Ok(Json(json!({ "deletions": rows })))
+}
+
+#[derive(Deserialize)]
+struct DiscardMqttRetain {
+    confirm: bool,
+}
+
+async fn mqtt_retain_discard(
+    State(state): State<MqttSettingsAdminState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    Extension(actor): Extension<AuditActor>,
+    Json(body): Json<DiscardMqttRetain>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    if !body.confirm {
+        return Err(ApiError(BantoError::Validation {
+            field_errors: vec![FieldError {
+                field: "confirm".into(),
+                message: "保持値を削除できたか確認し、破棄を明示してください".into(),
+            }],
+        }));
+    }
+    crate::mqtt::retained::discard(&state.manager.pool(), id, &actor).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 pub(super) fn mqtt_settings_router(
     manager: Arc<CollectorManager>,
     mqtt: Arc<MqttPublisher>,
@@ -207,6 +250,11 @@ pub(super) fn mqtt_settings_router(
         .route(
             "/api/mqtt-settings",
             get(mqtt_settings_get).put(mqtt_settings_put),
+        )
+        .route("/api/mqtt-retain-deletions", get(mqtt_retain_list))
+        .route(
+            "/api/mqtt-retain-deletions/{id}/discard",
+            post(mqtt_retain_discard),
         )
         .with_state(state)
         .layer(middleware::from_fn_with_state(

@@ -58,35 +58,23 @@
 //! `subscribe_revision` を**読むだけ**の消費者で、収集エンジン側には一切
 //! 書き込まない（`crate::stream` と同じ立ち位置）。1インスタンス = 2タスク:
 //!
-//! - **poll タスク**（[`run_eventloop`]）: `rumqttc::EventLoop::poll` を
-//!   回し続け、接続確立/断を検知して `connected` watch へ反映する。
-//!   **再接続は rumqttc の自動再接続に任せる**（実装指示どおり）—
-//!   `poll()` がエラーを返した後、次の `poll()` 呼び出しで rumqttc が内部の
-//!   `MqttOptions` を使って自動的に再接続を試みる。ここでの
-//!   `sleep`（[`RECONNECT_POLL_BACKOFF_MS`]）はその再接続ロジック自体では
-//!   なく、ブローカー不通時に `poll()` をタイトループさせないための
-//!   ウェイトに過ぎない。
-//! - **eval タスク**（[`run_eval_loop`]）: `crate::stream` と同じ **250ms
-//!   固定**の評価タイマ（[`EVAL_TICK_MS`]）で on_change の diff を検出し、
-//!   `AsyncClient::publish`（`retain=true`）で発行する。`AsyncClient` は
-//!   `Clone` なので poll タスクとは独立に呼べる - `publish().await` が
-//!   ブローカー不調で詰まっても、詰まるのはこの eval タスクだけで
-//!   `CollectorManager`/収集自体には一切影響しない。
+//! - **poll タスク**（[`lane::run`]）は、接続ごとに rumqttc の event loop を持つ。
+//!   切断前の要求は引き継がず、保持値の削除を確認できた番号だけ eval に返す。
+//! - **eval タスク**（[`run_eval_loop`]）は、収集を止めていても削除待ちを処理する。
+//!   収集中は 250 ms ごとに公開中の値を比較し、非同期の送信待ちをせずキューに入れる。
+//!   接続・公開対象・運転状態が変わったときは直近値の比較をリセットする。
 //!
-//! 2つのタスクは容量1の `resync` チャネル（[`RESYNC_CHANNEL_CAPACITY`]）で
-//! 結ばれる: poll タスクが `ConnAck` を受け取ったら（初回接続・再接続の
-//! どちらも）`try_send` で eval タスクへ「全タグ一斉発行して」と伝える
-//! （設計 §5.3「接続時は全タグの現在値を一斉発行(retain の初期化)」）。同じ
-//! 一斉発行は `revision` watch の変化（config_changed 相当）でも起きる
-//! （設計「revision 変化時は新 catalog で同様に一斉発行」）。一斉発行は
-//! **スロットル・diff を無視**して毎回全タグを送る（retain 初期化という
-//! 別種のイベントであり、「値が変わった」イベントではないため）。
+//! 削除待ちは [`retained`] の DB に残し、再接続では未確認分を空の保持値として
+//! 送る。通常の値と同じ送信経路で順序を保ち、キューが満杯なら次の評価で再試行する。
 
-use std::collections::HashMap;
+mod lane;
+pub(crate) mod retained;
+
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rumqttc::{AsyncClient, EventLoop, LastWill, MqttOptions, QoS};
+use rumqttc::{LastWill, MqttOptions, QoS};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
@@ -95,7 +83,7 @@ use tokio::time::MissedTickBehavior;
 use banto_collect::Quality;
 
 use crate::controller::{CollectionController, CollectionState, CollectionStatus, RunMode};
-use crate::hub::{quality_str, read_current, CollectorManager, TagEntry};
+use crate::hub::{quality_str, read_current, CollectorManager, Published, Route, TagEntry};
 use crate::settings::MqttSettings;
 use crate::value_source::value_source_for_tag;
 
@@ -116,11 +104,6 @@ const RECONNECT_POLL_BACKOFF_MS: u64 = 1000;
 /// keep-alive 秒数。設定項目としては実装指示に無いため固定値とした
 /// （実装判断: 頻繁な発行がある運用を想定し、一般的な既定値を採用）。
 const KEEP_ALIVE_SECS: u64 = 30;
-
-/// poll タスク → eval タスクの「今すぐ全タグ一斉発行して」信号チャネルの
-/// 容量。1で十分 - 複数回シグナルが積もっても「一斉発行」自体は冪等
-/// （retain の再発行）なので `try_send` の `Full` は無視してよい。
-const RESYNC_CHANNEL_CAPACITY: usize = 1;
 
 const STATE_TOPIC_SUFFIX: &str = "$state";
 const ONLINE_PAYLOAD: &str = "online";
@@ -168,6 +151,10 @@ fn topic_for(prefix: &str, entry: &TagEntry) -> String {
     )
 }
 
+fn valid_topic(topic: &str) -> bool {
+    !topic.is_empty() && topic.len() <= u16::MAX as usize && !topic.contains(['#', '+', '\0'])
+}
+
 fn state_topic(prefix: &str) -> String {
     format!("{prefix}/{STATE_TOPIC_SUFFIX}")
 }
@@ -183,13 +170,6 @@ struct PublishTarget;
 impl PublishTarget {
     fn topic(&self, prefix: &str, entry: &TagEntry) -> String {
         topic_for(prefix, entry)
-    }
-
-    /// 設計 §5.3の既存挙動どおり常に`true`（実装指示「Out of scope:
-    /// Changing normal-topic retain behavior」- この既存挙動はそもそも
-    /// 変えない）。
-    fn retain(&self) -> bool {
-        true
     }
 
     fn payload_bytes(
@@ -315,6 +295,14 @@ impl MqttPublisher {
         *self.connected_tx.borrow()
     }
 
+    pub(crate) async fn running(&self) -> bool {
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| !p.poll_task.is_finished() && !p.eval_task.is_finished())
+    }
+
     /// 現在の設定を即時反映する: 実行中インスタンスがあれば止め、
     /// `settings.enabled`なら新しい設定で起動し直す
     /// （`CollectorManager::apply_run`と同じ「古いタスクを止めて新しいタスク」
@@ -322,7 +310,7 @@ impl MqttPublisher {
     /// `PUT /api/mqtt-settings`の両方から呼ばれる。
     pub async fn apply(&self, settings: &MqttSettings) {
         let mut guard = self.running.lock().await;
-        Self::stop_locked(&mut guard, &self.connected_tx);
+        Self::stop_locked(&mut guard, &self.connected_tx).await;
         if settings.enabled {
             *guard = Some(self.spawn(settings.clone()));
         }
@@ -331,13 +319,16 @@ impl MqttPublisher {
     /// プロセス終了時の停止（`bin/banto-hub.rs`のシャットダウン配線）。
     pub async fn shutdown(&self) {
         let mut guard = self.running.lock().await;
-        Self::stop_locked(&mut guard, &self.connected_tx);
+        Self::stop_locked(&mut guard, &self.connected_tx).await;
     }
 
-    fn stop_locked(guard: &mut Option<RunningPublisher>, connected_tx: &watch::Sender<bool>) {
+    async fn stop_locked(guard: &mut Option<RunningPublisher>, connected_tx: &watch::Sender<bool>) {
         if let Some(running) = guard.take() {
             running.poll_task.abort();
             running.eval_task.abort();
+            // 次の設定で接続する前に古い送信を止め、宛先が同じ場合の順序を守る。
+            let _ = running.eval_task.await;
+            let _ = running.poll_task.await;
         }
         // 起動していなかった場合も含め、停止後は必ず false - `apply`が
         // enabled=false で呼ばれた場合の「即座に disabled 表示になる」を
@@ -358,6 +349,7 @@ impl MqttPublisher {
             settings.port,
         );
         options.set_keep_alive(Duration::from_secs(KEEP_ALIVE_SECS));
+        options.set_clean_session(true);
         if let Some(username) = settings.username.clone() {
             options.set_credentials(username, settings.password.clone().unwrap_or_default());
         }
@@ -368,26 +360,26 @@ impl MqttPublisher {
         // offline(Last Will)」。
         options.set_last_will(LastWill::new(will_topic, OFFLINE_PAYLOAD, qos, true));
 
-        let (client, eventloop) = AsyncClient::new(options, OUTGOING_CHANNEL_CAPACITY);
-        let (resync_tx, resync_rx) = mpsc::channel::<()>(RESYNC_CHANNEL_CAPACITY);
+        let (lane_tx, lane_rx) = watch::channel(None);
+        let (ack_tx, ack_rx) = mpsc::channel(OUTGOING_CHANNEL_CAPACITY);
 
-        let poll_task = tokio::spawn(run_eventloop(
-            eventloop,
-            client.clone(),
+        let poll_task = tokio::spawn(lane::run(
+            options,
             self.connected_tx.clone(),
+            lane_tx,
             state_topic(&settings.prefix),
             qos,
-            resync_tx,
+            ack_tx,
         ));
 
         let eval_task = tokio::spawn(run_eval_loop(
             self.manager.clone(),
             self.controller.clone(),
-            client,
-            settings.prefix,
+            retained::Destination::from(&settings),
             qos,
             settings.min_interval_ms,
-            resync_rx,
+            lane_rx,
+            ack_rx,
         ));
 
         RunningPublisher {
@@ -397,278 +389,311 @@ impl MqttPublisher {
     }
 }
 
-/// poll タスク本体 - このモジュールの doc comment「タスク構成」参照。
-async fn run_eventloop(
-    mut eventloop: EventLoop,
-    client: AsyncClient,
-    connected_tx: watch::Sender<bool>,
-    state_topic: String,
-    qos: QoS,
-    resync_tx: mpsc::Sender<()>,
-) {
-    loop {
-        match eventloop.poll().await {
-            Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))) => {
-                // `send`ではなく`send_replace` - `MqttPublisher::stop_locked`
-                // の doc comment参照(受信側が1人もいない状態でも確実に値を
-                // 反映させる必要がある)。
-                connected_tx.send_replace(true);
-                // 設計 §5.3「online(接続時発行)」。publish 自体の失敗は次回
-                // 再接続時にもう一度試みられるので、ここでは best-effort。
-                if let Err(err) = client
-                    .publish(&state_topic, qos, true, ONLINE_PAYLOAD)
-                    .await
-                {
-                    eprintln!("banto-hub: MQTT online 状態の発行に失敗しました: {err}");
-                }
-                // 設計 §5.3「接続時は全タグの現在値を一斉発行」- Full
-                // (既に1件溜まっている)は無視してよい(冪等)。
-                let _ = resync_tx.try_send(());
-            }
-            Ok(_) => {}
-            Err(err) => {
-                connected_tx.send_replace(false);
-                eprintln!("banto-hub: MQTT イベントループでエラーが発生しました(再接続は rumqttc が自動で試行します): {err}");
-                // このモジュールの doc comment「タスク構成」参照 - 再接続
-                // ロジックそのものではなく、次の poll() 呼び出しまでの
-                // タイトループ防止。
-                tokio::time::sleep(Duration::from_millis(RECONNECT_POLL_BACKOFF_MS)).await;
-            }
+/// PUBACK が送信順と違っても、全件の再読込み・詰め直しなしで確認分だけ外す。
+/// 旧版では名前に / が使えたため、異なるグループの削除が同じトピックを
+/// 指し得る。最後の確認まで新しい値の発行を待つ。
+struct Pending {
+    by_id: BTreeMap<i64, String>,
+    blocked: HashMap<String, usize>,
+}
+
+impl Pending {
+    fn new(rows: Vec<(i64, String)>) -> Self {
+        let mut blocked = HashMap::new();
+        for (_, topic) in &rows {
+            *blocked.entry(topic.clone()).or_default() += 1;
+        }
+        Self {
+            by_id: rows.into_iter().collect(),
+            blocked,
+        }
+    }
+
+    fn remove(&mut self, id: i64) {
+        let Some(topic) = self.by_id.remove(&id) else {
+            return; // 切替前の確認、または同じ番号の再送分。
+        };
+        let count = self.blocked.get_mut(&topic).expect("pending MQTT topic");
+        *count -= 1;
+        if *count == 0 {
+            self.blocked.remove(&topic);
         }
     }
 }
 
-/// eval タスク本体 - このモジュールの doc comment「タスク構成」参照。
-///
-/// `last_active_target`は「いま発行している[`PublishTarget`]」を追跡し、
-/// これが変わった瞬間（新しい run が始まった・`AllSimulation`へ切り替わった
-/// 等）だけ[`publish_all`]（diff・スロットル無視の一斉発行）を呼ぶ - それ
-/// 以外の tick では[`publish_changed`]（diff + スロットル）を呼ぶ。
+#[derive(Default)]
+struct Evaluation {
+    revision: Option<u64>,
+    target: Option<PublishTarget>,
+    registered: bool,
+    pending: Option<Pending>,
+    next_index: usize,
+    last: HashMap<String, PublishedState>,
+}
+
+impl Evaluation {
+    async fn acknowledge(
+        &mut self,
+        pool: &sqlx::SqlitePool,
+        ids: &[i64],
+    ) -> Result<(), banto_core::BantoError> {
+        retained::acknowledge(pool, ids).await?;
+        if let Some(pending) = &mut self.pending {
+            for &id in ids {
+                pending.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self, catalog: &Published, target: Option<PublishTarget>) {
+        if self.revision != Some(catalog.revision()) || self.target != target {
+            *self = Self {
+                revision: Some(catalog.revision()),
+                target,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+/// 公開範囲・収集の状態・MQTT 接続は独立して変わる。削除待ちは収集が停止中でも処理する。
 #[allow(clippy::too_many_arguments)]
 async fn run_eval_loop(
     manager: Arc<CollectorManager>,
     controller: Option<Arc<CollectionController>>,
-    client: AsyncClient,
-    prefix: String,
+    destination: retained::Destination,
     qos: QoS,
     min_interval_ms: i64,
-    mut resync_rx: mpsc::Receiver<()>,
+    mut lane_rx: watch::Receiver<Option<Arc<lane::Lane>>>,
+    mut acknowledgments: mpsc::Receiver<lane::Acknowledged>,
 ) {
     let mut revision_rx = manager.subscribe_revision();
     let mut runtime_rx = controller.map(|controller| controller.subscribe_status());
-    let mut last_active_target: Option<PublishTarget> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(EVAL_TICK_MS));
-    // `crate::stream`と同じ理由(評価ループは「だいたい250msおき」でよく、
-    // 詰まった分を積み上げて連射する必要はない)。
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-    let mut last: HashMap<String, PublishedState> = HashMap::new();
+    let pool = manager.pool();
+    let mut eval = Evaluation::default();
+    let mut batch = Vec::with_capacity(OUTGOING_CHANNEL_CAPACITY);
+    let mut active_lane: Option<Arc<lane::Lane>> = None;
 
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                let status = current_status(runtime_rx.as_ref());
-                match eval_target(&status) {
-                    None => {
-                        last.clear();
-                        last_active_target = None;
-                    }
-                    Some(target) => {
-                        if last_active_target != Some(target) {
-                            last.clear();
-                            last_active_target = Some(target);
-                            publish_all(&manager, &client, target, &status, &prefix, qos, &mut last).await;
-                        } else {
-                            publish_changed(&manager, &client, target, &status, &prefix, qos, min_interval_ms, &mut last).await;
-                        }
-                    }
-                }
+            _ = tick.tick() => {}
+            changed = revision_rx.changed() => {
+                if changed.is_err() { break; }
             }
             changed = async {
                 match runtime_rx.as_mut() {
-                    Some(receiver) => receiver.changed().await.map(|_| true).map_err(|_| ()),
-                    None => revision_rx.changed().await.map(|_| false).map_err(|_| ()),
+                    Some(receiver) => receiver.changed().await,
+                    None => std::future::pending().await,
                 }
             } => {
-                let Ok(running_notification) = changed else { break; };
-                if running_notification {
-                    let status = current_status(runtime_rx.as_ref());
-                    match eval_target(&status) {
-                        None => {
-                            last.clear();
-                            last_active_target = None;
-                        }
-                        Some(target) if last_active_target != Some(target) => {
-                            last.clear();
-                            last_active_target = Some(target);
-                            publish_all(&manager, &client, target, &status, &prefix, qos, &mut last).await;
-                        }
-                        Some(_) => {}
-                    }
-                } else {
-                    // Compatibility path for test/legacy callers that do not
-                    // inject a lifecycle controller.
-                    let status = current_status(None);
-                    publish_all(&manager, &client, PublishTarget, &status, &prefix, qos, &mut last).await;
-                }
+                if changed.is_err() { break; }
             }
-            signal = resync_rx.recv() => {
-                if signal.is_none() {
-                    // poll タスクが終了した(abort による停止シーケンス) -
-                    // このタスクも畳む。
-                    break;
+            changed = lane_rx.changed() => {
+                if changed.is_err() { break; }
+            }
+            count = acknowledgments.recv_many(&mut batch, OUTGOING_CHANNEL_CAPACITY) => {
+                if count == 0 { break; }
+                let ids: Vec<_> = batch.iter().map(|item| item.deletion_id).collect();
+                if let Err(err) = eval.acknowledge(&pool, &ids).await {
+                    eprintln!("banto-hub: MQTT 保持値の削除確認を保存できません: {err}");
                 }
-                let status = current_status(runtime_rx.as_ref());
-                match eval_target(&status) {
-                    None => {
-                        last.clear();
-                        last_active_target = None;
-                    }
-                    Some(target) => {
-                        last_active_target = Some(target);
-                        publish_all(&manager, &client, target, &status, &prefix, qos, &mut last).await;
-                    }
+                // 保存失敗時も送信中の印は外す。削除待ちは残っているので再送できる。
+                for item in batch.drain(..) {
+                    item.lane.complete(item.deletion_id);
                 }
             }
         }
+
+        let Some(lane) = lane_rx.borrow().clone() else {
+            active_lane = None;
+            continue;
+        };
+        if active_lane
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &lane))
+        {
+            active_lane = Some(lane.clone());
+            eval = Evaluation::default();
+        }
+        let status = current_status(runtime_rx.as_ref());
+        let target = eval_target(&status);
+        let mut catalog = manager.published(Route::Mqtt);
+        eval.refresh(&catalog, target);
+        if eval.pending.is_none() {
+            // DB の削除待ちと catalog は同じ切替点から読む。切替処理は DB を
+            // commit してから catalog を差し替える。どちらか片方だけを見ない。
+            let _update = manager.lock_publication_update().await;
+            catalog = manager.published(Route::Mqtt);
+            eval.refresh(&catalog, target);
+            let prepare = (target.is_some() && !eval.registered).then(|| catalog.as_map());
+            match retained::dispatch_plan(&pool, &destination, prepare).await {
+                Ok(pending) => {
+                    eval.pending = Some(Pending::new(pending));
+                    eval.registered |= prepare.is_some();
+                }
+                Err(err) => {
+                    eprintln!("banto-hub: MQTT 保持値の発行準備に失敗しました: {err}");
+                    continue;
+                }
+            }
+        }
+
+        let pending = eval.pending.as_ref().expect("MQTT dispatch plan");
+        for (&id, topic) in &pending.by_id {
+            let submitted = manager.if_publication_current(catalog.revision(), || {
+                lane.submit(topic.clone(), QoS::AtLeastOnce, Vec::new(), Some(id))
+            });
+            if matches!(submitted, None | Some(lane::Submitted::Unavailable)) {
+                break;
+            }
+        }
+        let Some(target) = target else {
+            continue;
+        };
+        publish_changed(
+            &manager,
+            &lane,
+            target,
+            &status,
+            &destination.prefix,
+            qos,
+            min_interval_ms,
+            &catalog,
+            &pending.blocked,
+            &mut eval.last,
+            &mut eval.next_index,
+        );
     }
 }
 
-/// 250ms tick 本体: on_change の diff を検出し、スロットル
-/// （`min_interval_ms`）を満たしたタグだけ発行する。
-///
-/// スロットル抑止中のタグは`last`を更新しない（発行できていないので直近の
-/// 発行状態は変わっていない）- 次の tick でも現在値と`last`を比較し続け、
-/// スロットル窓が明けた最初の tick でその時点の最新値を送る（設計
-/// §5.3「抑止された最新値はスロットル明け最初の tick で発行」）。`runtime`
-/// は呼び出し元（[`current_status`]）が1 tick につき1回だけ取得したものを
-/// 受け取る - タグごとに取り直さない（[`current_status`]のdoc comment
-/// 参照）。
+/// diff とスロットルを確認し、現行版の要求だけを詰める。送信キューの空き待ちで
+/// 止まらないように、満杯時は次回の評価を未送信の位置から再開する。
 #[allow(clippy::too_many_arguments)]
-async fn publish_changed(
+fn publish_changed(
     manager: &CollectorManager,
-    client: &AsyncClient,
+    lane: &lane::Lane,
     target: PublishTarget,
     runtime: &CollectionStatus,
     prefix: &str,
     qos: QoS,
     min_interval_ms: i64,
+    catalog: &Published,
+    blocked: &HashMap<String, usize>,
     last: &mut HashMap<String, PublishedState>,
+    next_index: &mut usize,
 ) {
-    let map = manager.tag_map();
     let computed = manager.computed_engine();
     let now_ms = manager.clock().now_ms();
     let current = manager.current_values();
     let server_store = manager.server_store();
-
-    for entry in map.iter() {
-        let (value, quality, ts_ms) = read_current(entry, current.as_ref(), &server_store, now_ms);
-
-        let due = match last.get(entry.external_name.as_str()) {
-            // 初出のタグ(このインスタンスでまだ一度も発行していない) -
-            // スロットル対象がないので即座に発行してよい(`crate::stream`の
-            // on_change「新規にマッチしたタグは初回として必ず1回送る」と
-            // 同じ判断)。
-            None => true,
-            Some(state) => {
-                let changed = state.value != value || state.quality != quality;
-                changed && now_ms.saturating_sub(state.published_at_ms) >= min_interval_ms
-            }
-        };
-        if !due {
+    let start = *next_index;
+    let entries = catalog
+        .iter()
+        .enumerate()
+        .skip(start)
+        .chain(catalog.iter().enumerate().take(start));
+    for (index, entry) in entries {
+        let topic = target.topic(prefix, entry);
+        if blocked.contains_key(topic.as_str()) {
             continue;
         }
-
-        let value_source = value_source_for_tag(entry, runtime, &map, &computed);
-        publish_one(
-            client,
-            target.topic(prefix, entry),
-            qos,
-            target.retain(),
-            target.payload_bytes(value, quality, ts_ms, value_source),
-        )
-        .await;
-        last.insert(
-            entry.external_name.clone(),
-            PublishedState {
-                value,
-                quality,
-                published_at_ms: now_ms,
-            },
-        );
-    }
-}
-
-/// 一斉発行: diff・スロットルを無視して catalog の全タグを発行する（設計
-/// §5.3「接続時は全タグの現在値を一斉発行(retain の初期化)」「revision
-/// 変化...時は新 catalog で同様に一斉発行」の共通実装）。無効化されている
-/// タグ（`TagEntry::enabled == false`）も含めて全件発行する -
-/// `effective_sample`が`(None, Quality::Bad, ...)`を返すので、REST/WS と
-/// 同じ「欠測を隠さない」規律のまま`q: "bad"`が飛ぶ（`hub.rs`の
-/// `effective_sample`doc comment参照）。`runtime`は[`publish_changed`]と
-/// 同じ規律 - 呼び出し元が1回だけ取得したものを受け取る。
-#[allow(clippy::too_many_arguments)]
-async fn publish_all(
-    manager: &CollectorManager,
-    client: &AsyncClient,
-    target: PublishTarget,
-    runtime: &CollectionStatus,
-    prefix: &str,
-    qos: QoS,
-    last: &mut HashMap<String, PublishedState>,
-) {
-    let map = manager.tag_map();
-    let computed = manager.computed_engine();
-    let now_ms = manager.clock().now_ms();
-    let current = manager.current_values();
-    let server_store = manager.server_store();
-
-    for entry in map.iter() {
         let (value, quality, ts_ms) = read_current(entry, current.as_ref(), &server_store, now_ms);
-        let value_source = value_source_for_tag(entry, runtime, &map, &computed);
-        publish_one(
-            client,
-            target.topic(prefix, entry),
-            qos,
-            target.retain(),
-            target.payload_bytes(value, quality, ts_ms, value_source),
-        )
-        .await;
-        last.insert(
-            entry.external_name.clone(),
-            PublishedState {
-                value,
-                quality,
-                published_at_ms: now_ms,
-            },
-        );
+        if let Some(previous) = last.get(entry.external_name.as_str()) {
+            let changed = previous.value != value || previous.quality != quality;
+            if !changed || now_ms.saturating_sub(previous.published_at_ms) < min_interval_ms {
+                continue;
+            }
+        }
+        let source = value_source_for_tag(entry, runtime, catalog.as_map(), &computed);
+        let payload = target.payload_bytes(value, quality, ts_ms, source);
+        match manager.if_publication_current(catalog.revision(), || {
+            lane.submit(topic, qos, payload, None)
+        }) {
+            Some(lane::Submitted::SentToQueue) => {
+                last.insert(
+                    entry.external_name.clone(),
+                    PublishedState {
+                        value,
+                        quality,
+                        published_at_ms: now_ms,
+                    },
+                );
+            }
+            Some(lane::Submitted::InvalidTopic) => {}
+            _ => {
+                *next_index = index;
+                return;
+            }
+        }
     }
-}
-
-/// `retain`を呼び出し元(`target.retain()`)から受け取る - 現在は
-/// [`PublishTarget::retain`]が常に`true`を返す（旧`Test`列挙子の
-/// `retain=false`は撤去済み、このモジュールの doc comment参照）。
-async fn publish_one(
-    client: &AsyncClient,
-    topic: String,
-    qos: QoS,
-    retain: bool,
-    payload: Vec<u8>,
-) {
-    // `publish().await`はブローカー側の送信バッファ(`AsyncClient::new`の
-    // cap引数)が詰まっていると待つ - このモジュールの doc comment
-    // 「タスク構成」参照の通り、詰まるのはこの eval タスクだけで
-    // `CollectorManager`/収集には一切波及しない(設計 §3.4)。エラーは
-    // ログのみ(次の tick か resync で再試行される)。
-    if let Err(err) = client.publish(topic, qos, retain, payload).await {
-        eprintln!("banto-hub: MQTT タグ値の発行に失敗しました: {err}");
-    }
+    *next_index = 0;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::controller::RunMode;
+
+    #[tokio::test]
+    async fn pubacks_advance_the_cached_plan_only_after_persistence() {
+        let pool = crate::db::migrate_memory().await.unwrap();
+        let dest = retained::Destination::from(&MqttSettings::default());
+        // 最初の 2 行は、所有者が違う同じトピック。3 行目は再公開で番号が変わった想定。
+        sqlx::query(
+            "INSERT INTO hub_mqtt_retained_topics (id, host, port, prefix, topic, group_id, pending_since)
+             SELECT value, ?, ?, ?, CASE WHEN value <= 2 THEN 'shared' ELSE 'new' END, value, 'now'
+             FROM json_each('[1,2,4]')",
+        )
+        .bind(&dest.host)
+        .bind(dest.port)
+        .bind(&dest.prefix)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let plan = retained::dispatch_plan(&pool, &dest, None).await.unwrap();
+        let mut eval = Evaluation {
+            pending: Some(Pending::new(plan)),
+            ..Evaluation::default()
+        };
+
+        // 順不同・重複・以前の番号の ACK が混ざっても再読込みを要求しない。
+        eval.acknowledge(&pool, &[2, 2, 3]).await.unwrap();
+        let pending = eval.pending.as_ref().unwrap();
+        assert_eq!(pending.by_id.keys().copied().collect::<Vec<_>>(), [1, 4]);
+        assert_eq!(pending.blocked["shared"], 1);
+        assert_eq!(pending.blocked["new"], 1);
+
+        // 確認の保存に失敗したら、同じ計画で再送する。先に通常値を送らない。
+        sqlx::query(
+            "CREATE TRIGGER reject_ack BEFORE DELETE ON hub_mqtt_retained_topics
+             WHEN OLD.id = 4 BEGIN SELECT RAISE(ABORT, 'ack failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(eval.acknowledge(&pool, &[1, 4]).await.is_err());
+        let pending = eval.pending.as_ref().unwrap();
+        assert_eq!(pending.blocked.len(), 2);
+        assert_eq!(
+            retained::dispatch_plan(&pool, &dest, None).await.unwrap(),
+            pending.by_id.clone().into_iter().collect::<Vec<_>>()
+        );
+        sqlx::query("DROP TRIGGER reject_ack")
+            .execute(&pool)
+            .await
+            .unwrap();
+        eval.acknowledge(&pool, &[4, 1]).await.unwrap();
+        let pending = eval.pending.as_ref().unwrap();
+        assert!(pending.by_id.is_empty());
+        assert!(pending.blocked.is_empty());
+        assert!(retained::dispatch_plan(&pool, &dest, None)
+            .await
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn topic_for_joins_connection_group_name_with_prefix() {
@@ -703,14 +728,6 @@ mod tests {
     fn state_topic_appends_dollar_state() {
         assert_eq!(state_topic("banto"), "banto/$state");
         assert_eq!(state_topic("factory1"), "factory1/$state");
-    }
-
-    /// 2026-09-15 オーナー決定（#335 追補）: 通常トピックの retain=true は
-    /// 変えない(実装指示「Out of scope: 通常トピックの retain 挙動変更」、
-    /// これは旧 T15-3 の時点から変わっていない)。
-    #[test]
-    fn publish_target_retain_is_always_true() {
-        assert!(PublishTarget.retain());
     }
 
     /// 2026-09-15 オーナー決定: payload に`simulation`/`run_id`が混入する

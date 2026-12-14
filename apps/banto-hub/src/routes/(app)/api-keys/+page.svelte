@@ -1,70 +1,26 @@
 <script lang="ts">
-	/**
-	 * APIキー管理画面（`admin` 限定、新規作成）。`/api/v1/*`
-	 * を叩く機械クライアント向けキーの発行・一覧・失効
-	 * （設計 §5.6・T0-2 `apps/banto-hub/core/src/api_keys.rs`）。
-	 *
-	 * 発行直後の応答にのみ平文キー全体（`bh_...`）が入っており、二度と
-	 * 取得できない（サーバーはハッシュしか保存しない）。実装指示どおり:
-	 * 「この画面を閉じると二度と表示されません」という明示的な警告と、
-	 * コピーボタンを必須にしている。`issuedKey` は画面遷移/リロードで
-	 * 消える一時状態（永続化しない）。
-	 *
-	 * スコープ入力: `read`（全タグ）は常設チェックボックス、
-	 * `write:{connection}.{group}.{tag}` と `read:{connection}.{group}.{tag}`
-	 * / `read:{connection}.{group}.*`（H10 ③、Option B、2026-08-08 オーナー
-	 * 決定・docs/archive/h10-3-read-scope-proposal.md）はそれぞれ改行/カンマ区切りの
-	 * テキストエリアで複数指定できるようにし（`write:`/`read:` プレフィックス
-	 * は自動付与）、送信直前に配列へ組み立てる（`apiKeysAdmin.ts` の
-	 * `CreateApiKeyInput.scopes` は `string[]` - サーバー側の文法は
-	 * `apps/banto-hub/core/src/api_keys.rs` の `validate_scope` 参照）。
-	 * per-tag read スコープは catalog（`GET /api/v1/tags`）を絞らない -
-	 * 絞るのは値の読み取り（単一・バルク・ストリーム）のみ（案 B、「発見 ≠
-	 * 値アクセス」）。
-	 *
-	 * H10 ①（docs/improvement-plan.md、2026-08-08 オーナー決定）: 有効期限
-	 * は `<input type="date">` で日付のみ受け取り、送信直前にその日の
-	 * ローカル終わり（23:59:59）の epoch ミリ秒へ変換する（「その日いっぱい
-	 * 有効」という直感に合わせるため - 0時にすると当日選択がほぼ確実に
-	 * 「現在時刻より未来」のサーバー側検証に落ちてしまう）。未入力なら
-	 * `null`（無期限、既定・動作不変）。一覧の警告バッジは
-	 * `apiKeysAdmin.ts` の `apiKeyWarnings`（純関数）で判定する。
-	 *
-	 * **S6（docs/hub/banto-hub-external-db-design.md §5.2・§7 row S6、
-	 * 実装指示3）追記**: DB Sink サイドカー用キーの発行導線として、
-	 * `admin` スコープのチェックボックス（従来 UI に無かった - `admin` は
-	 * `create_sink_group`等の T21 系構成操作専用スコープで、通常の運用者は
-	 * ほぼ使わない）と、クエリパラメータ経由のプリセット
-	 * （`?presetName=...&presetScopes=admin,read`）を追加した。
-	 * `sink/+page.svelte`の「サイドカー用 API キー」セクションがこの画面へ
-	 * プリセット付きで遷移し、名前・スコープを開いた時点で埋めておく
-	 * （実際の発行操作自体はこの画面で行う - キー全体はこの画面の応答
-	 * でしか手に入らないため、遷移元に平文キーを持ち帰らせない設計は
-	 * 変えていない）。
-	 *
-	 * **R2a-2b（docs/hub/banto-hub-ingest-design.md §5・§12 Q9）**: 取り込みの
-	 * スコープ `ingest:#{接続 id}` は、`push` 接続の一覧からチェックで選ばせて
-	 * id を詰める（名前ではなく id で縛る - 改名してもキーは通り、削除した
-	 * id は再利用されない）。一覧・発行直後の表示は `describeApiKeyScope` で
-	 * 今の接続名に直し、接続が無ければ「（削除済み #12）」と出す。接続の
-	 * 一覧（`GET /api/plc-connections`）を読めなかったときは削除済みとは
-	 * 言わず「接続の一覧を読めませんでした」と出す（`connections = null`）。
-	 * `ingest` は read / write / admin と直交（`admin` でも送れない、`ingest`
-	 * だけのキーは値を読めない）。
+	/** キーの平文は発行直後の応答にだけ含まれる。画面以外には保存しない。
+	 * 新規発行は公開範囲で判定し、旧方式のスコープは一覧で確認できる。
 	 */
+	import { issuanceScopes, keyPreset, legacyAccess } from '#lib/banto/apiKeyScopes.js';
+	import { IS_DEMO_BUILD } from '#lib/navigation.js';
+	import { onMount, tick } from 'svelte';
+	import KeyUpgradeDialog from './KeyUpgradeDialog.svelte';
+
 	import { page } from '$app/state';
 	import { isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
 	import {
 		listApiKeys,
+		getKeyPreview,
+		type KeyPreview,
 		createApiKey,
 		revokeApiKey,
 		deleteApiKey,
 		clearTripApiKey,
 		apiKeyWarnings,
 		describeApiKeyScope,
-		ingestScope,
 		pushConnectionOptions,
 		reconcileIngestSelection,
 		type ApiKeySummary,
@@ -87,6 +43,7 @@
 
 	let keys: ApiKeySummary[] = $state([]);
 	let loading = $state(false);
+	let legacyCount = $derived(keys.filter((key) => key.mode === 'legacy').length);
 
 	/** H10 ①: 一覧の警告バッジ（`apiKeyWarnings`）の判定基準時刻。ティッカー
 	 *  は持たず、一覧を読み直すたび（`reload()`）に更新する - 「今まさに
@@ -102,9 +59,10 @@
 		loading = true;
 		try {
 			const [keysResult, connectionsResult] = await Promise.allSettled([
-				listApiKeys(),
+				listApiKeys(lifetime.signal),
 				listPlcConnections()
 			]);
+			if (lifetime.signal.aborted) return;
 			if (connectionsResult.status === 'fulfilled') {
 				connections = connectionsResult.value;
 			} else {
@@ -132,27 +90,57 @@
 		return scopes.map((scope) => describeApiKeyScope(scope, connections)).join(', ');
 	}
 
-	$effect(() => {
+	const lifetime = new AbortController();
+	onMount(() => {
 		void reload();
+		return () => lifetime.abort();
 	});
-
+	let review = $state<{ source: ApiKeySummary; initial?: KeyPreview; notice?: string } | null>(
+		null
+	);
+	let replacement = $state<KeyPreview | null>(null);
+	let replacementNote = $state('');
+	let nameInput: HTMLInputElement;
+	function resetForm() {
+		name = '';
+		adminScope = false;
+		oldPreset = false;
+		ingestConnectionIds = [];
+		expiresAtInput = '';
+		createErrors = {};
+		replacement = null;
+		replacementNote = '';
+	}
+	function prepareReplacement(p: KeyPreview) {
+		const preset = keyPreset(p.retainedScopes);
+		const keep = replacement?.id === p.id;
+		if (!keep) {
+			resetForm();
+			name = p.name + '-更新';
+		}
+		adminScope = preset.admin;
+		ingestConnectionIds = reconcileIngestSelection(preset.ids, connections);
+		const missing = preset.ids.filter((id) => !ingestConnectionIds.includes(id));
+		replacementNote = !missing.length
+			? ''
+			: (connections ? '現在選択できないため' : '接続一覧を取得できないため') +
+				'、次の取り込み先は引き継いでいません。' +
+				missing.map((id) => '#' + id).join('、');
+		replacement = p;
+		review = null;
+		void tick().then(() => {
+			nameInput?.focus();
+		});
+	}
+	function upgraded() {
+		review = null;
+		if (replacement) resetForm();
+		toastStore.push('success', 'このキーを新方式に切り替えました');
+		void reload();
+	}
 	// --- create ---
 	let name = $state('');
-	let readScope = $state(true);
-	/**
-	 * S6（実装指示3）: `admin`スコープ（T21系構成操作専用、DB Sink
-	 * サイドカーが`GET /api/sink/config`・`PUT /api/sink/status`を叩くのに
-	 * 必要 - `docs/hub/banto-hub-external-db-design.md`§5.2「サイドカー用 API
-	 * キーには`admin`に加えて`read`スコープも必要」）。既定 `false` -
-	 * 通常の運用者が誤って強い権限を付与しないよう、明示的なチェックを
-	 * 要求する。
-	 */
 	let adminScope = $state(false);
-	/** H10 ③（Option B）: `read:{connection}.{group}.{tag}` /
-	 *  `read:{connection}.{group}.*` の per-tag read スコープ（任意、`read`
-	 *  チェックボックスとは独立に併用できる）。 */
-	let readScopesText = $state('');
-	let writeScopesText = $state('');
 	/** R2a-2b: 取り込み（`ingest:#{id}`）で選んだ `push` 接続の id。 */
 	let ingestConnectionIds: number[] = $state([]);
 	/** H10 ①: `"YYYY-MM-DD"` または空文字（空 = 無期限）。 */
@@ -160,30 +148,15 @@
 	let createErrors: Record<string, string> = $state({});
 	let creating = $state(false);
 
-	/**
-	 * S6（実装指示3）: `sink/+page.svelte`からの遷移
-	 * （`?presetName=...&presetScopes=admin,read`）を1回だけ読み取り、
-	 * 発行フォームへ反映する。`presetScopes`はカンマ区切りで
-	 * `admin`/`read`のみ認識する（他のスコープ種別はプリセット対象外 -
-	 * per-tag read/write はテキスト欄が必要で URL プリセットに向かない）。
-	 * ページ内で再度呼ばれても副作用が無いよう、フォームの初期値設定のみ
-	 * 行う（読み込み後にユーザーが編集した内容を上書きしない）。
-	 */
-	function applyPresetFromQuery(): void {
+	// 保存済みの古いリンクも受ける。読み書きの指定は送信せず、変更を画面に示す。
+	let oldPreset = $state(false);
+	function applyPresetFromQuery() {
 		const params = page.url.searchParams;
-		const presetName = params.get('presetName');
-		if (presetName) name = presetName;
-		const presetScopes = params.get('presetScopes');
-		if (presetScopes) {
-			const scopes = new Set(
-				presetScopes
-					.split(',')
-					.map((s) => s.trim())
-					.filter((s) => s !== '')
-			);
-			readScope = scopes.has('read');
-			adminScope = scopes.has('admin');
-		}
+		name = params.get('presetName') ?? '';
+		const preset = keyPreset((params.get('presetScopes') ?? '').split(',').map((s) => s.trim()));
+		adminScope = preset.admin;
+		ingestConnectionIds = preset.ids;
+		oldPreset = preset.obsolete;
 	}
 	applyPresetFromQuery();
 
@@ -201,53 +174,53 @@
 	let issuedKey: IssuedApiKey | null = $state(null);
 	let copied = $state(false);
 
-	function parseScopes(): string[] {
-		const scopes: string[] = [];
-		if (readScope) scopes.push('read');
-		if (adminScope) scopes.push('admin');
-		// H10 ③（Option B）: read:{connection}.{group}.{tag} / read:{connection}.
-		// {group}.* - 完全一致・グループ・ワイルドカードどちらも許可（サーバー
-		// 側の文法検証は api_keys.rs::validate_scope、この入力欄はワイルドカード
-		// も禁止しない点が下の write 欄と異なる）。
-		for (const line of readScopesText.split(/[\n,]/)) {
-			const trimmed = line.trim();
-			if (trimmed === '') continue;
-			scopes.push(trimmed.startsWith('read:') ? trimmed : `read:${trimmed}`);
-		}
-		for (const line of writeScopesText.split(/[\n,]/)) {
-			const trimmed = line.trim();
-			if (trimmed === '') continue;
-			scopes.push(trimmed.startsWith('write:') ? trimmed : `write:${trimmed}`);
-		}
-		// R2a-2b: 選んだ push 接続の id を詰める（名前は使わない）。画面に見えて
-		// いる接続（reload 後の一覧にある push）だけを対象にする。
-		for (const id of reconcileIngestSelection(ingestConnectionIds, connections)) {
-			scopes.push(ingestScope(id));
-		}
-		return scopes;
-	}
-
 	async function handleCreate(): Promise<void> {
+		if (busy || issuedKey || review) return;
 		creating = true;
 		createErrors = {};
+		const payload = {
+			name,
+			scopes: issuanceScopes(adminScope, ingestConnectionIds),
+			expiresAt: expiresAtMs()
+		};
 		try {
-			const scopes = parseScopes();
-			if (scopes.length === 0) {
-				createErrors = { scopes: '少なくとも1つのスコープを指定してください' };
-				return;
+			if (replacement) {
+				// 別のキーの発行には切替用の条件付き POST を使えない。直前に再確認し、変化があれば発行を止める。
+				const fresh = await getKeyPreview(replacement.id, lifetime.signal);
+				if (lifetime.signal.aborted) return;
+				if (fresh.expectedToken !== replacement.expectedToken) {
+					const source = keys.find((k) => k.id === fresh.id);
+					if (source)
+						review = {
+							source,
+							initial: fresh,
+							notice:
+								'発行の準備後に権限が変わりました。発行を止めたので、最新の内容を確認し直してください。'
+						};
+					return;
+				}
 			}
-			issuedKey = await createApiKey({ name, scopes, expiresAt: expiresAtMs() });
+			issuedKey = await createApiKey(payload, lifetime.signal);
+			if (lifetime.signal.aborted) return;
 			copied = false;
 			toastStore.push('success', '発行しました');
-			name = '';
-			readScope = true;
-			adminScope = false;
-			readScopesText = '';
-			writeScopesText = '';
-			ingestConnectionIds = [];
-			expiresAtInput = '';
+			resetForm();
 			await reload();
 		} catch (err) {
+			if (lifetime.signal.aborted) return;
+			if (
+				replacement &&
+				isProviderError(err) &&
+				['conflict', 'not_found'].includes(err.body.kind)
+			) {
+				toastStore.push(
+					'error',
+					'元のキーの状態が変わりました。発行を止めました。一覧を確認してください。'
+				);
+				resetForm();
+				await reload();
+				return;
+			}
 			const fieldErrors = applyFieldErrors(err);
 			if (fieldErrors) createErrors = fieldErrors;
 			else toastStore.push('error', errorMessage(err));
@@ -328,6 +301,9 @@
 		}
 	}
 
+	let busy = $derived(
+		loading || creating || revokingId !== null || deletingId !== null || clearingTripId !== null
+	);
 	function formatLastUsed(ms: number | null): string {
 		return ms === null ? '未使用' : new Date(ms).toLocaleString('ja-JP');
 	}
@@ -342,6 +318,9 @@
 
 <div class="page">
 	<h2>APIキー</h2>
+	{#if IS_DEMO_BUILD}<p class="note">
+			デモ用のキーです。実際の Hub では使えません。変更はこのタブ内だけに保存されます。
+		</p>{/if}
 
 	{#if issuedKey}
 		<section class="issued">
@@ -354,53 +333,52 @@
 				<button type="button" onclick={copyIssuedKey}>{copied ? 'コピー済み' : 'コピー'}</button>
 			</div>
 			<p class="note">
-				プレフィックス: {issuedKey.prefix} ・ スコープ: {describeScopes(issuedKey.scopes)}
+				プレフィックス: {issuedKey.prefix} ・ 追加権限: {describeScopes(issuedKey.scopes) || 'なし'}
 			</p>
 			<button type="button" class="secondary" onclick={dismissIssuedKey}>閉じる</button>
 		</section>
 	{/if}
 
 	<section class="create">
-		<h3>新規発行</h3>
+		<h3>{replacement ? '別のキーを発行' : '新規発行'}</h3>
+		{#if replacement}
+			<p class="note">
+				「{replacement.name}」の代わりに、別の名前で発行します。新しいキーを配布した後、古いキーが不要になったら失効させてください。{replacementNote}
+			</p>
+			<button type="button" class="secondary" disabled={busy} onclick={resetForm}>
+				発行の準備を取り消す
+			</button>
+		{/if}
+		<p class="impact">
+			新しいキーは、各経路に公開されたグループのタグを読めます。<strong>
+				Hub が書込みを受け付けているときは、書込み可のタグに書き込めます。
+			</strong>追加権限がなくても同じです。公開範囲は各グループの「設定」で変更できます。
+		</p>
+		{#if oldPreset}<p class="note">
+				リンクに含まれる旧方式の読取り・書込みの指定は適用できません。新方式の権限を確認してください。
+			</p>{/if}
+		{#if replacement?.expiresAt != null}
+			<p class="impact">
+				元のキーの有効期限は {new Date(replacement.expiresAt).toLocaleString('ja-JP')} です。期限は自動で引き継がれません。{#if !expiresAtInput}<strong>
+						このまま発行すると無期限になります。
+					</strong>{/if}
+			</p>
+		{/if}
 		<div class="form-grid">
 			<label class="field">
 				名前
-				<input type="text" bind:value={name} placeholder="MES連携用" />
+				<input
+					type="text"
+					bind:this={nameInput}
+					disabled={busy}
+					bind:value={name}
+					placeholder="MES連携用"
+				/>
 				{#if createErrors.name}<span class="err">{createErrors.name}</span>{/if}
 			</label>
 			<label class="field checkbox">
-				<input type="checkbox" bind:checked={readScope} />
-				read（全タグの現在値・状態の読み取り）
-			</label>
-			<label class="field checkbox">
-				<input type="checkbox" bind:checked={adminScope} />
-				admin（構成操作。DB Sink サイドカー用キーはこれと read の両方が必要）
-			</label>
-			<label class="field wide">
-				read
-				スコープ（任意、1行または1カンマにつき1つ、"&lbrace;接続&rbrace;.&lbrace;グループ&rbrace;.&lbrace;タグ&rbrace;"
-				または "&lbrace;接続&rbrace;.&lbrace;グループ&rbrace;.*" 形式）
-				<textarea
-					bind:value={readScopesText}
-					rows="3"
-					placeholder="例: line1.fast.temp01, line1.fast.*"></textarea>
-				<span class="hint">
-					catalog（タグ一覧・PLCアドレス）は上の read
-					と同様に絞られません。ここで指定したタグ以外は値の読み取りのみ403になります。上の read
-					にチェックすると、ここでの指定に関わらず全タグを読めます。
-				</span>
-			</label>
-			<label class="field wide">
-				write
-				スコープ（任意、1行または1カンマにつき1つ、"&lbrace;接続&rbrace;.&lbrace;グループ&rbrace;.&lbrace;タグ&rbrace;"
-				形式）
-				<textarea
-					bind:value={writeScopesText}
-					rows="3"
-					placeholder="例: line1.press.temp, line1.press.pressure"></textarea>
-				<span class="hint">
-					ワイルドカードは使えません（タグを明示列挙）。実際の書き込みAPI自体は本スライスの範囲外です。
-				</span>
+				<input type="checkbox" disabled={busy} bind:checked={adminScope} />
+				admin（構成の管理・DB Sink 用）
 			</label>
 			<fieldset class="field wide ingest">
 				<legend>取り込み（任意、push 接続へ値を送る。接続を選ぶと id で縛ります）</legend>
@@ -411,30 +389,43 @@
 				{:else}
 					{#each pushConnections as connection (connection.id)}
 						<label class="checkbox">
-							<input type="checkbox" value={connection.id} bind:group={ingestConnectionIds} />
+							<input
+								type="checkbox"
+								value={connection.id}
+								disabled={busy}
+								bind:group={ingestConnectionIds}
+							/>
 							{connection.name}（#{connection.id}）
 						</label>
 					{/each}
 				{/if}
 				<span class="hint">
-					スコープは ingest:#&lbrace;接続 id&rbrace;
-					になり、接続を改名しても使い続けられます。取り込みのスコープだけではタグの値を読めず、read・admin
-					のスコープでは送れません（それぞれ別に付けます）。
+					選択した接続への送信を追加で許可します。接続を改名しても有効です。送り手のキーでも公開タグの読み書きができます。
 				</span>
 			</fieldset>
 			{#if createErrors.scopes}<span class="err">{createErrors.scopes}</span>{/if}
 			<label class="field">
 				有効期限（任意）
-				<input type="date" bind:value={expiresAtInput} />
+				<input type="date" disabled={busy} bind:value={expiresAtInput} />
 				{#if createErrors.expiresAt}<span class="err">{createErrors.expiresAt}</span>{/if}
 				<span class="hint">未入力なら無期限（既定）。指定した日の終わりまで有効です。</span>
 			</label>
 		</div>
-		<button type="button" onclick={handleCreate} disabled={creating}>発行</button>
+		<button type="button" onclick={handleCreate} disabled={busy || !!issuedKey || !!review}>
+			発行
+		</button>
+		{#if issuedKey}<span class="hint">
+				発行済みのキーをコピーしてから表示を閉じてください。
+			</span>{/if}
 	</section>
 
 	<section class="list">
 		<h3>一覧</h3>
+		{#if keys.length}
+			<p class="note">
+				旧方式 {legacyCount} 件（失効済みを含む）。旧方式はスコープと公開範囲の両方で判定します。従来の制限を保つ場合は、そのまま利用できます。
+			</p>
+		{/if}
 		{#if loading && keys.length === 0}
 			<p class="loading">読み込み中…</p>
 		{:else if keys.length === 0}
@@ -445,7 +436,7 @@
 					<tr>
 						<th>名前</th>
 						<th>プレフィックス</th>
-						<th>スコープ</th>
+						<th>判定方式</th><th>スコープ</th>
 						<th>作成日時</th>
 						<th>最終使用</th>
 						<th>有効期限</th>
@@ -459,7 +450,12 @@
 						<tr class:revoked={key.revokedAt !== null} class:tripped={key.trippedAt !== null}>
 							<td>{key.name}</td>
 							<td><code>{key.prefix}</code></td>
-							<td>{describeScopes(key.scopes)}</td>
+							<td>
+								{#if key.mode === 'legacy'}旧方式（スコープで判定）<small>
+										{legacyAccess(key.scopes)}
+									</small>{:else if key.mode === 'published'}新方式（公開範囲で判定）{:else}方式不明{/if}
+							</td>
+							<td>{describeScopes(key.scopes) || '追加権限なし'}</td>
 							<td>{formatSqliteUtc(key.createdAt)}</td>
 							<td>
 								{formatLastUsed(key.lastUsedAt)}
@@ -476,7 +472,13 @@
 								{/if}
 							</td>
 							<td>
-								{key.revokedAt === null ? '有効' : `失効済み（${formatSqliteUtc(key.revokedAt)}）`}
+								{key.revokedAt === null
+									? apiKeyWarnings(key, nowMs).expired
+										? '期限切れ'
+										: key.trippedAt
+											? '一時停止'
+											: '有効'
+									: `失効済み（${formatSqliteUtc(key.revokedAt)}）`}
 							</td>
 							<td>
 								{#if key.trippedAt === null}
@@ -486,12 +488,22 @@
 								{/if}
 							</td>
 							<td class="actions">
+								{#if key.mode === 'legacy'}
+									<button
+										type="button"
+										class="secondary"
+										onclick={() => (review = { source: key })}
+										disabled={busy || !!review || !!issuedKey || !!replacement}
+									>
+										権限を確認
+									</button>
+								{/if}
 								{#if key.trippedAt !== null}
 									<button
 										type="button"
 										class="secondary"
 										onclick={() => handleClearTrip(key)}
-										disabled={clearingTripId === key.id}
+										disabled={busy || !!review}
 									>
 										トリップ解除
 									</button>
@@ -501,7 +513,7 @@
 										type="button"
 										class="danger"
 										onclick={() => handleRevoke(key)}
-										disabled={revokingId === key.id}
+										disabled={busy || !!review}
 									>
 										失効
 									</button>
@@ -510,7 +522,7 @@
 										type="button"
 										class="danger"
 										onclick={() => handleDelete(key)}
-										disabled={deletingId === key.id}
+										disabled={busy || !!review}
 									>
 										削除
 									</button>
@@ -524,12 +536,22 @@
 	</section>
 </div>
 
+{#if review}
+	<KeyUpgradeDialog
+		{...review}
+		onclose={() => (review = null)}
+		onupgraded={upgraded}
+		onreplace={prepareReplacement}
+	/>
+{/if}
+
 <style>
 	.page {
 		display: flex;
 		flex-direction: column;
 		gap: 1rem;
-		max-width: 960px;
+		max-width: 84rem;
+		min-width: 0;
 	}
 
 	h2 {
@@ -549,6 +571,30 @@
 		font-size: 0.95rem;
 	}
 
+	.list {
+		overflow-x: auto;
+	}
+	.impact {
+		font-size: 0.9rem;
+		line-height: 1.6;
+		border-left: 3px solid var(--banto-primary);
+		padding: 0.5rem 0.8rem;
+		background: color-mix(in srgb, var(--banto-primary) 6%, transparent);
+	}
+	td small {
+		display: block;
+		color: var(--banto-text-muted);
+	}
+	td {
+		overflow-wrap: anywhere;
+	}
+	td:first-child,
+	td:nth-child(3) {
+		min-width: 7rem;
+	}
+	td:last-child {
+		min-width: 7rem;
+	}
 	.issued {
 		border-color: var(--banto-primary);
 	}
@@ -615,8 +661,7 @@
 		gap: 0.4rem;
 	}
 
-	.field input,
-	.field textarea {
+	.field input {
 		padding: 0.4rem 0.5rem;
 		border: 1px solid var(--banto-border);
 		border-radius: var(--banto-radius);

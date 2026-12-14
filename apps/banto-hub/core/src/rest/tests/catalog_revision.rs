@@ -90,7 +90,7 @@ async fn catalog_and_values_responses_never_pair_an_old_map_with_a_new_revision(
             let values_query: ValuesQuery = serde_json::from_value(json!({})).unwrap();
             let mut torn = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                let catalog = build_catalog_response(&state, &tags_query);
+                let catalog = build_catalog_response(&state, &tags_query, false);
                 let has_probe = catalog
                     .tags
                     .iter()

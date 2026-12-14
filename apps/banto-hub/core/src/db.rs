@@ -81,6 +81,9 @@
 //!   権限の一覧。上流の `banto_admin_services::identity::SQLITE_SCHEMA` をそのまま写す。
 //! - `0117_identity_lockdown.sql` は、参加アプリがあればロックダウンを必須にする（D9）。
 //! - `0118_hub_write_audit_actor_uid.sql` は、以後の書き込みに認可時の利用者の UID を残す（I5）。
+//! - `0119_hub_group_publication.sql` はグループごとの公開停止を保持する。
+//! - `0120_hub_mqtt_retained_topics.sql` は MQTT の保持値と削除待ちを記録する。
+//! - `0121_hub_api_key_mode.sql` は既存 API キーを旧方式のまま保持する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -432,6 +435,18 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     // `_sqlx_migrations_banto_tags`, so it no longer collides with this
     // app's migrator.
     banto_tags::migrate(pool).await?;
+    // 0119: Hub の migration 時点では collection_groups がまだ無い場合がある。
+    // 共有テーブルの作り直しにも備え、共有 migration 後に Hub だけで用意する。
+    // 保留からの適用・接続の一括削除も、グループを消す同じ transaction で掃除する。
+    sqlx::query(
+        "CREATE TRIGGER IF NOT EXISTS hub_group_publication_cleanup
+         AFTER DELETE ON collection_groups BEGIN
+           DELETE FROM hub_group_publication WHERE group_id = OLD.id;
+         END",
+    )
+    .execute(pool)
+    .await
+    .map_err(banto_storage::storage_error)?;
     // I3b: banto-collect's one table (`collect_events`), applied via its own
     // idempotent `CREATE TABLE IF NOT EXISTS` (no bookkeeping table - see
     // banto-collect's `lib.rs` doc comment).
@@ -598,7 +613,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121
             ]
         );
     }
@@ -613,6 +628,7 @@ mod tests {
             ("users", "auth_epoch"),
             ("api_keys", "tripped_at"),
             ("api_keys", "expires_at"),
+            ("api_keys", "mode"),
             ("hub_write_audit", "value_requested_text"),
             ("pending_changes", "base_fingerprint"),
         ] {
@@ -730,7 +746,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =
@@ -1643,5 +1659,41 @@ mod tests {
             assert_eq!(tables.len(), 1, "nothing may be added: {tables:?}");
             pool.close().await;
         }
+    }
+    #[tokio::test]
+    async fn publication_upgrades_existing_groups_without_creating_stop_rows() {
+        let pool = banto_storage::connect_sqlite_memory().await.unwrap();
+        let mut old = sqlx::migrate!("./migrations-sqlite");
+        old.dangerous_set_table_name(MIGRATIONS_TABLE);
+        old.run_to(118, &pool).await.unwrap();
+        banto_tags::migrate(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO plc_connections (name, protocol) VALUES ('p', 'virtual');
+             INSERT INTO collection_groups (name, plc_connection_id, period_ms) VALUES ('g', 1, 100);",
+        ).execute(&pool).await.unwrap();
+
+        run_migrations(&pool).await.unwrap();
+        let count = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hub_group_publication")
+                .fetch_one(&pool)
+        };
+        assert_eq!(count().await.unwrap(), 0);
+        assert!(
+            sqlx::query("INSERT INTO hub_group_publication(group_id,route) VALUES(1,'ws')")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        sqlx::query("INSERT INTO hub_group_publication(group_id,route) VALUES(1,'rest')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_migrations(&pool).await.unwrap();
+        assert_eq!(count().await.unwrap(), 1);
+        sqlx::query("DELETE FROM collection_groups WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count().await.unwrap(), 0);
     }
 }

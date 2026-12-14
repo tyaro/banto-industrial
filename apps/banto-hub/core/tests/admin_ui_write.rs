@@ -136,15 +136,13 @@ async fn run() {
         .unwrap();
 
     let keys = ApiKeysService::new(pool.clone());
-    let issued = keys
-        .issue("writer", vec![format!("write:{tag}")], None)
-        .await
-        .unwrap();
+    let issued = keys.issue("writer", vec![], None).await.unwrap();
     let ctx = ApiKeyContext {
         id: issued.id,
         name: "writer".into(),
         prefix: issued.prefix.clone(),
         scopes: vec![format!("write:{tag}")],
+        mode: Some(banto_api_keys::ApiKeyMode::Legacy),
         last_used_at_ms: None,
     };
     let audit = WriteAuditService::new(pool.clone());

@@ -24,6 +24,12 @@ import {
 	type ListResult
 } from '@banto/admin-core';
 import { mapLiveReconfigureFailure } from './liveReconfigure';
+import {
+	publicationExpectation,
+	type GroupPublication,
+	type PublicationRoute,
+	type RetainedDeletion
+} from './groupPublication';
 import { CSRF_HEADER } from './setup';
 import { deferredDelete } from './deferredDelete.svelte';
 import {
@@ -551,6 +557,7 @@ interface HttpInit {
 	method: string;
 	body?: unknown;
 	expectNoContent?: boolean;
+	expectedPublication?: string;
 	/**
 	 * `true` なら変更系のメソッド（POST）でも、タグ削除の取り消し猶予を打ち切らない
 	 * （`deferredDelete.flush()` を呼ばない）。副作用の無い読み取りの POST
@@ -593,6 +600,7 @@ async function httpRequest<T>(path: string, init: HttpInit): Promise<T> {
 
 	const hasBody = init.body !== undefined;
 	const headers: Record<string, string> = { ...CSRF_HEADER };
+	if (init.expectedPublication) headers['X-Banto-Expected-Publication'] = init.expectedPublication;
 	if (hasBody) headers['Content-Type'] = 'application/json';
 	const token = currentToken();
 	if (token) headers.Authorization = `Bearer ${token}`;
@@ -1291,5 +1299,40 @@ export async function readPlcClock(id: number): Promise<ClockReadView> {
 	return httpRequest<ClockReadView>(`/api/plc-connections/${id}/clock`, {
 		method: 'GET',
 		mapErrorBody: mapClockUnavailable('saved')
+	});
+}
+
+export function getGroupPublication(id: number, signal: AbortSignal) {
+	return httpRequest<GroupPublication>('/api/collection-groups/' + id + '/publication', {
+		method: 'GET',
+		signal
+	});
+}
+
+export function toggleGroupPublication(
+	info: GroupPublication,
+	route: PublicationRoute,
+	signal: AbortSignal
+) {
+	return httpRequest<GroupPublication>('/api/collection-groups/' + info.groupId + '/publication', {
+		method: 'PUT',
+		body: { ...info.configured, [route]: !info.configured[route] },
+		signal,
+		expectedPublication: publicationExpectation(info)
+	});
+}
+
+export function listRetainedDeletions(afterId: number, limit: number) {
+	return httpRequest<{ deletions: RetainedDeletion[] }>(
+		'/api/mqtt-retain-deletions?afterId=' + afterId + '&limit=' + limit,
+		{ method: 'GET' }
+	);
+}
+
+export function discardRetainedDeletion(id: number) {
+	return httpRequest<void>('/api/mqtt-retain-deletions/' + id + '/discard', {
+		method: 'POST',
+		body: { confirm: true },
+		expectNoContent: true
 	});
 }

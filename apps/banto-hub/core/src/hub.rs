@@ -206,6 +206,9 @@
 //! に移った - このモジュールの doc 冒頭「broker セッションの削除同期
 //! （T7-2）」参照。
 
+pub mod publication;
+pub use publication::{Published, Route};
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -595,11 +598,20 @@ pub struct TagEntry {
 
 /// Immutable snapshot of the external-name catalog, rebuilt from scratch on
 /// every [`CollectorManager::commit_catalog`] (design §4.1's "revision" is the
-/// generation counter of exactly this snapshot). Cheap to clone (wrap in
-/// `Arc`) since a REST handler reading the catalog must not block a
+/// generation counter of exactly this snapshot). Cheap to clone (shared
+/// immutable data) since a REST handler reading the catalog must not block a
 /// concurrent catalog commit.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TagMap {
+    data: Arc<CatalogData>,
+    visibility: Option<publication::Visibility>,
+}
+
+#[derive(Debug, Default)]
+struct CatalogData {
+    /// イベントの内部キー → 公開判定。イベントごとの全タグ走査を避ける。
+    group_by_tag: HashMap<i64, i64>,
+    groups: HashSet<i64>,
     by_external: HashMap<String, TagEntry>,
     /// #1525: 文字列タグだけが持つ書き込み範囲と符号化。公開する TagEntry には足さない。
     string_formats: HashMap<i64, (Option<i64>, String)>,
@@ -629,6 +641,7 @@ impl TagMap {
     pub(crate) fn matches_string_format(&self, tag: &banto_tags::Tag) -> bool {
         tag.data_type != banto_tags::STRING_DATA_TYPE
             || self
+                .data
                 .string_formats
                 .get(&tag.id)
                 .is_some_and(|(length, encoding)| {
@@ -641,28 +654,40 @@ impl TagMap {
     }
 
     pub fn get(&self, external_name: &str) -> Option<&TagEntry> {
-        self.by_external.get(external_name)
+        self.data
+            .by_external
+            .get(external_name)
+            .filter(|entry| self.group_visible(entry.ids.1))
     }
 
     /// Every entry, in the stable catalog order.
     pub fn iter(&self) -> impl Iterator<Item = &TagEntry> {
-        self.ordered
+        self.data
+            .ordered
             .iter()
-            .filter_map(move |name| self.by_external.get(name))
+            .filter_map(move |name| self.get(name))
     }
 
     pub fn len(&self) -> usize {
-        self.ordered.len()
+        if self.visibility.is_some() {
+            self.iter().count()
+        } else {
+            self.data.ordered.len()
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ordered.is_empty()
+        self.iter().next().is_none()
     }
 
     /// External names shared by more than one tag (#635). Only the last tag
     /// of each collision (catalog order) is reachable by its external name.
     pub fn collisions(&self) -> &[ExternalNameCollision] {
-        &self.collisions
+        if self.visibility.is_some() {
+            &[]
+        } else {
+            &self.data.collisions
+        }
     }
 
     /// Test-only builder helper: insert one entry directly, bypassing
@@ -673,8 +698,11 @@ impl TagMap {
     /// (production code only ever builds one from the registry).
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, entry: TagEntry) {
-        self.ordered.push(entry.external_name.clone());
-        self.by_external.insert(entry.external_name.clone(), entry);
+        let data = Arc::get_mut(&mut self.data).expect("test builder needs unique ownership");
+        data.group_by_tag.insert(entry.ids.2, entry.ids.1);
+        data.groups.insert(entry.ids.1);
+        data.ordered.push(entry.external_name.clone());
+        data.by_external.insert(entry.external_name.clone(), entry);
     }
 }
 
@@ -922,8 +950,8 @@ pub fn new_external_name_collisions(
 /// lines (the Hub keeps running - 2026-10-17 オーナー決定). A collision
 /// already present in the catalog being replaced is not repeated.
 fn warn_external_name_collisions(old: &TagMap, new: &TagMap) {
-    for collision in &new.collisions {
-        if !old.collisions.contains(collision) {
+    for collision in new.collisions() {
+        if !old.collisions().contains(collision) {
             crate::hub_log::log_err_line(&collision.warning_line());
         }
     }
@@ -954,10 +982,15 @@ pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_c
         .map(|tag| (tag.id, (tag.string_length, tag.string_encoding.clone())))
         .collect();
     Ok(TagMap {
-        string_formats,
-        by_external,
-        ordered,
-        collisions,
+        visibility: None,
+        data: Arc::new(CatalogData {
+            group_by_tag: by_external.values().map(|t| (t.ids.2, t.ids.1)).collect(),
+            groups: by_external.values().map(|t| t.ids.1).collect(),
+            string_formats,
+            by_external,
+            ordered,
+            collisions,
+        }),
     })
 }
 
@@ -975,6 +1008,7 @@ pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_c
 /// different (async-aware) lock.
 struct Inner {
     map: Arc<TagMap>,
+    publication: Arc<publication::Stops>,
     revision: u64,
     running_revision: u64,
     last_error: Option<String>,
@@ -1218,6 +1252,9 @@ pub struct CollectorManager {
     /// 今の状態を書き換えない。設定の識別子（ハッシュ）だけでは、A → B → A と戻したときに
     /// 前の A の状態が見えてしまうため。
     write_target_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) publication_activity: publication::Activity,
+    /// 公開変更で待機中の送信を取り消しても、生存信号の履歴はリセットしない。
+    dispatch_epochs: HashMap<Route, Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// #616: 同じ文面のシミュレーションの注意を、続けて出さない間隔（10 分）。永久には抑えない
@@ -1284,6 +1321,7 @@ impl CollectorManager {
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
                 map: Arc::new(TagMap::empty()),
+                publication: Arc::default(),
                 revision: 0,
                 running_revision: 0,
                 last_error: None,
@@ -1297,17 +1335,30 @@ impl CollectorManager {
             revision_tx,
             diag_log: DiagLog::default(),
             last_sim_warning: std::sync::Mutex::new(None),
-            write_target_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            write_target_epoch: Arc::default(),
+            publication_activity: publication::Activity::default(),
+            dispatch_epochs: [Route::Rest, Route::Grpc, Route::Mcp]
+                .into_iter()
+                .map(|route| (route, Arc::default()))
+                .collect(),
         }
     }
 
-    /// #1525: 適用済みの catalog と broker に渡す世代を同じロックで読む。
-    /// 無関係な設定の反映でも、送信待ちの通常書き込みは安全側に倒してやり直しとする。
-    pub(crate) fn write_catalog(&self) -> (Arc<TagMap>, banto_broker::WriteGeneration) {
+    /// #1525: 適用済みの catalog・公開設定・送信待ちの検証用世代・生存信号の
+    /// 状態用世代を一緒に取る。同一経路なら別グループの公開変更でも再試行とする。
+    pub(crate) fn write_catalog(
+        &self,
+        route: Option<Route>,
+    ) -> (TagMap, banto_broker::WriteGeneration, u64) {
         let inner = self.inner.lock().expect("hub state lock poisoned");
+        let epoch = match route {
+            Some(route) => &self.dispatch_epochs[&route],
+            None => &self.write_target_epoch,
+        };
         (
-            inner.map.clone(),
-            banto_broker::WriteGeneration::capture(self.write_target_epoch.clone()),
+            inner.map.project(&inner.publication, route),
+            banto_broker::WriteGeneration::capture(epoch.clone()),
+            self.write_target_epoch(),
         )
     }
 
@@ -1339,6 +1390,9 @@ impl CollectorManager {
     /// 中では catalog の commit と `apply_run` が呼び、外では運転のモードを選び直したとき
     /// （`crate::controller::CollectionController`）に呼ぶ。
     pub fn advance_write_target_epoch(&self) -> u64 {
+        for epoch in self.dispatch_epochs.values() {
+            epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.write_target_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
@@ -2349,6 +2403,22 @@ impl CollectorManager {
             return Err(message);
         }
 
+        // 起動・通常の反映・ロールバックの全てで公開設定も読み直す。
+        // PUT と同じ rebuild_lock の下。読み込み失敗を「全経路公開」にしない。
+        let publication = publication::load(&self.pool).await.map_err(|err| {
+            let message = format!("グループの公開設定を読めません: {err}");
+            self.set_last_error(message.clone());
+            message
+        })?;
+        let publication = Arc::new(publication);
+        let mqtt_catalog = new_map.project(&publication, Some(Route::Mqtt));
+        crate::mqtt::retained::catalog_changed(&self.pool, &new_map, &mqtt_catalog)
+            .await
+            .map_err(|err| {
+                let message = format!("MQTT の保持値の削除待ちを更新できません: {err}");
+                self.set_last_error(message.clone());
+                message
+            })?;
         self.computed.commit(computed_plan);
         self.db_source.commit(db_source_plan);
         self.ingest.commit(snapshot);
@@ -2360,6 +2430,7 @@ impl CollectorManager {
                 .observe_catalog(&inner.map, &new_map, self.clock.now_ms());
             warn_external_name_collisions(&inner.map, &new_map);
             inner.map = Arc::new(new_map);
+            inner.publication = publication;
             inner.revision += 1;
             inner.last_error = None;
             inner.revision
@@ -2880,6 +2951,62 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publication_is_scoped_by_route_and_group_id_and_survives_catalog_reload() {
+        let (_dir, manager, pool) = manager_env().await;
+        seed_running_simulation(&pool).await;
+        sqlx::query("UPDATE plc_connections SET name = 'other'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        seed_running_simulation(&pool).await;
+        let snapshot = RegistrySnapshot::load(&pool).await.unwrap();
+        manager.commit_catalog(&snapshot).await.unwrap();
+        let original = manager.published(Route::Rest);
+        assert_eq!(original.iter().count(), 2);
+        let first = original.get("other.g.t").unwrap().ids;
+        let second = original.get("prune.g.t").unwrap().ids;
+
+        sqlx::query(
+            "INSERT INTO hub_group_publication(group_id,route) VALUES(?, 'rest'), (?, 'mqtt')",
+        )
+        .bind(first.1)
+        .bind(second.1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        manager.commit_catalog(&snapshot).await.unwrap();
+        let rest = manager.published(Route::Rest);
+        assert_eq!(rest.revision(), original.revision() + 1);
+        assert_eq!(original.iter().count(), 2, "old view is immutable");
+        assert!(rest.get("other.g.t").is_none());
+        assert_eq!(rest.iter().map(|t| t.ids).collect::<Vec<_>>(), vec![second]);
+        assert!(manager.published(Route::Mqtt).get("prune.g.t").is_none());
+        assert_eq!(manager.published(Route::Grpc).iter().count(), 2);
+        assert_eq!(manager.tag_map().len(), 2, "admin still sees all tags");
+
+        manager
+            .collection_groups()
+            .cascade_delete(first.1)
+            .await
+            .unwrap();
+        manager
+            .plc_connections()
+            .cascade_delete(second.0)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hub_group_publication")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        // 適用失敗で削除前の catalog に戻っても、消えたグループの公開は再開しない。
+        manager.commit_catalog(&snapshot).await.unwrap();
+        assert_eq!(manager.published(Route::Rest).iter().count(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

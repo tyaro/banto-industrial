@@ -329,4 +329,52 @@ test.describe.serial('banto-hub タグ登録: 中央のタブと URL の状態 (
 			await expect(input).toBeDisabled();
 		}
 	});
+
+	test('9. 外部公開の停止はキャンセルでき、確定すると保存され MQTT の削除待ちを区別する', async () => {
+		const path = '/api/collection-groups/' + groupId + '/publication';
+		let puts = 0;
+		await page.route(path, async (route) => {
+			const updating = route.request().method() === 'PUT';
+			if (updating) puts++;
+			const response = await route.fetch();
+			if (updating && response.ok()) {
+				// 設定の保存は実サーバーに通し、接続先変更後の保持値の削除待ちだけを模擬する。
+				await route.fulfill({
+					response,
+					json: {
+						...(await response.json()),
+						mqttRetainedDeletionCount: 2,
+						mqttRetainedUnavailableCount: 1
+					}
+				});
+			} else await route.fulfill({ response });
+		});
+		try {
+			await page.goto('/tags?target=group:' + groupId + '&tab=settings');
+			const panel = page.getByRole('region', { name: '外部公開' });
+			await expect(panel.getByRole('switch')).toHaveCount(5);
+			const mqtt = panel.getByRole('switch', { name: 'MQTT の公開' });
+			await expect(mqtt).toBeChecked();
+			await mqtt.click();
+			const dialog = page.getByRole('alertdialog', { name: 'MQTT の公開を停止しますか？' });
+			await expect(dialog).toContainText('タグ 1 件（書込み可 0 件）');
+			await expect(dialog).toContainText('経路全体の利用状況');
+			await dialog.getByRole('button', { name: 'キャンセル' }).click();
+			await expect(dialog).toBeHidden();
+			await expect(mqtt).toBeChecked();
+			expect(puts).toBe(0);
+			await mqtt.click();
+			await dialog.getByRole('button', { name: '公開を停止' }).click();
+			await expect(mqtt).not.toBeChecked();
+			await expect(panel).toContainText('保持値の削除待ち 2 件');
+			await expect(panel).toContainText('うち 1 件');
+			expect(puts).toBe(1);
+			const stored = await page.request.get(path, { headers });
+			expect(await stored.json()).toMatchObject({
+				configured: { mqtt: false, rest: true, grpc: true, mcp: true, opcua: true }
+			});
+		} finally {
+			await page.unroute(path);
+		}
+	});
 });
