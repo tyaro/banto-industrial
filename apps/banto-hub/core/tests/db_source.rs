@@ -433,15 +433,15 @@ async fn write_json(
 }
 
 /// `/api/v1/*` への書き込みはセッショントークンでは行えない
-/// （`session_token_cannot_write`）ので、write スコープ付きの API キーを
+/// （`session_token_cannot_write`）ので、追加権限のない新方式の API キーを
 /// 発行する - `apps/banto-hub/host/tests/computed.rs` の同名ヘルパと同じ。
-async fn issue_key(app: &TestApp, name: &str, scopes: &[&str]) -> String {
+async fn issue_key(app: &TestApp, name: &str) -> String {
     let (status, body) = write_json(
         &app.router,
         "POST",
         "/api/api-keys",
         &app.token,
-        json!({ "name": name, "scopes": scopes }),
+        json!({ "name": name, "scopes": [] }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body:?}");
@@ -1016,10 +1016,10 @@ async fn status_exposes_the_db_source_section_and_writes_are_rejected() {
     assert_eq!(tag["tag_kind"], json!("db"));
     assert_eq!(tag["writable"], json!(false));
 
-    // §6-10「v1 は読み取り専用」: write スコープ付きの API キーでも 403
+    // §6-10「v1 は読み取り専用」: 新方式の API キーでも 403
     // （`db` タグは `writable = false` に正規化されており、write_path の
     // gate 2 と S2 で足した明示ゲートの両方が拒否する）。
-    let key = issue_key(&app, "writer", &["write:erp.q1.a"]).await;
+    let key = issue_key(&app, "writer").await;
     let (status, body) = write_json(
         &app.router,
         "POST",

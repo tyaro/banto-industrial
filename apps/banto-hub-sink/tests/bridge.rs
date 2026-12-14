@@ -699,11 +699,7 @@ async fn bridge_delivers_values_and_follows_collection_ws_and_db_outages() {
     let api_key = issue_key(
         &app,
         "bridge",
-        &[
-            "admin".to_string(),
-            "read".to_string(),
-            format!("ingest:#{}", push.id),
-        ],
+        &["admin".to_string(), format!("ingest:#{}", push.id)],
     )
     .await;
 
@@ -942,12 +938,7 @@ async fn a_bridge_without_the_ingest_scope_never_runs() {
         .await
         .expect("catalog commit after seeding");
     collection(&app, "start").await;
-    let api_key = issue_key(
-        &app,
-        "sink-only",
-        &["admin".to_string(), "read".to_string()],
-    )
-    .await;
+    let api_key = issue_key(&app, "sink-only", &["admin".to_string()]).await;
 
     // Hub の応答: ingestAllowed false・パスワードなし。
     let (status, body) = request_json(
@@ -1048,11 +1039,7 @@ async fn an_unreachable_db_sends_bad_and_reports_it() {
     let api_key = issue_key(
         &app,
         "bridge-unreachable",
-        &[
-            "admin".to_string(),
-            "read".to_string(),
-            format!("ingest:#{}", push.id),
-        ],
+        &["admin".to_string(), format!("ingest:#{}", push.id)],
     )
     .await;
     let bridge = spawn_bridge(&app, &api_key);

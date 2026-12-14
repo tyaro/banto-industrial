@@ -654,17 +654,15 @@ fn sink_group_entry(sink: &Value, group_id: i64) -> Option<Value> {
         .cloned()
 }
 
-/// サイドカー専用の API キー: `admin`（`/api/sink/*`）と `read`
-/// （SDK の `/api/v1/*` 購読）の両方が要る - `banto_hub_core::api_keys` の
-/// `admin` は read/write と直交しているため（`banto_hub_sink::config` の
-/// モジュール doc「API キーに必要なスコープ」）。
+/// 新方式のキーは公開タグを購読できる。サイドカー用に `/api/sink/*` の
+/// 呼び出しに必要な `admin` を追加する。
 async fn issue_sidecar_key(app: &TestApp) -> String {
     let (status, body) = write_json(
         &app.router,
         "POST",
         "/api/api-keys",
         &app.token,
-        json!({ "name": "sidecar", "scopes": ["admin", "read"] }),
+        json!({ "name": "sidecar", "scopes": ["admin"] }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body:?}");
