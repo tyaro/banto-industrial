@@ -1,7 +1,7 @@
 # ブラウザで触れるデモ（GitHub Pages）の設計
 
 作成日: 2026-11-22
-状態: **実装中**（2026-12-03、デモのトークンの置き方を banto v10.2.0 の `storage: 'memory'` ＋模擬の `POST /api/auth/login` に置き換えた（回り道の専用キーを廃止）。以前: 2026-11-23、§6 の 6 = README から入口への案内（#1315）と初回の配信（2026-11-23、`ref=main`）。配信した画面で見つけた Hub の `/api/log-feed` の 501 を #1316 で直して配信し直し、README を公開済みの表記にした（本 PR）。§6 の 2 を 2a・2b に分けた。2a = 共通パッケージ `packages/demo-backend`・両アプリのデモ用の起動とログイン無し・対象のルートごとの静的な入口・静的な配信の上の E2E（#1308 でマージ済み）。2b-1 = `deploy-demo.yml`・普段の CI の `e2e-demo-pages` ジョブ・implementation-checklist の 1 行（#1309 でマージ済み）。2b-2 = 公開の関門（メニューを対象だけに・対象外の案内・「デモを最初から」・`public-gate.spec.ts`。#1310 でマージ済み）。§6 の 3 = Hub の `/tags` の中身（登録・編集・削除と WebSocket の値。#1311 でマージ済み）。§6 の 4 を 4a・4b に分けた。4a = ChronoGazer の旧 demo モードを消す（#1312）。4b = ChronoGazer の `/tags` の模擬（#1313 でマージ済み）。§6 の 5 = ChronoGazer の `/monitor` の履歴の模擬（#1314 でマージ済み））。2026-11-22 オーナー決定（目的・範囲・配信の契機・ログイン無し）を記録し、作りの案を置いた。同日、オーナーのレビュー（#1301）で、直に開く・読み直すことの保証（§3.5）と、本物の API に出ないことの制約（§3.1・§3.2）を足した。実装は §6 の順に小さな PR で進める。
+状態: **実装中**（2026-12-14、Hub の API キー管理を追加。発行するキーはデモ専用の文字列で、一覧・方式の切り替えはタブのメモリ上で動く。2026-12-03、デモのトークンの置き方を banto v10.2.0 の `storage: 'memory'` ＋模擬の `POST /api/auth/login` に置き換えた（回り道の専用キーを廃止）。以前: 2026-11-23、§6 の 6 = README から入口への案内（#1315）と初回の配信（2026-11-23、`ref=main`）。配信した画面で見つけた Hub の `/api/log-feed` の 501 を #1316 で直して配信し直し、README を公開済みの表記にした（本 PR）。§6 の 2 を 2a・2b に分けた。2a = 共通パッケージ `packages/demo-backend`・両アプリのデモ用の起動とログイン無し・対象のルートごとの静的な入口・静的な配信の上の E2E（#1308 でマージ済み）。2b-1 = `deploy-demo.yml`・普段の CI の `e2e-demo-pages` ジョブ・implementation-checklist の 1 行（#1309 でマージ済み）。2b-2 = 公開の関門（メニューを対象だけに・対象外の案内・「デモを最初から」・`public-gate.spec.ts`。#1310 でマージ済み）。§6 の 3 = Hub の `/tags` の中身（登録・編集・削除と WebSocket の値。#1311 でマージ済み）。§6 の 4 を 4a・4b に分けた。4a = ChronoGazer の旧 demo モードを消す（#1312）。4b = ChronoGazer の `/tags` の模擬（#1313 でマージ済み）。§6 の 5 = ChronoGazer の `/monitor` の履歴の模擬（#1314 でマージ済み））。2026-11-22 オーナー決定（目的・範囲・配信の契機・ログイン無し）を記録し、作りの案を置いた。同日、オーナーのレビュー（#1301）で、直に開く・読み直すことの保証（§3.5）と、本物の API に出ないことの制約（§3.1・§3.2）を足した。実装は §6 の順に小さな PR で進める。
 
 関連: banto の `deploy-demo.yml`（admin-template を InMemory で配信）、temp-scada の `pages.yml`・`docs/guides/demo-pages.md`（模擬値の画面を配信）。
 
@@ -9,7 +9,7 @@
 
 banto・temp-scada と同じく、インストールせずにブラウザで画面を触れるデモを GitHub Pages に置く。
 
-- **範囲**: Hub は**タグ登録とモニタ**（`/tags`。#1255 でモニタは `/tags` に吸収済み）。ChronoGazer は**タグ登録とトレンドの模擬**（`/tags` と `/monitor`）。ほかの画面はデモの対象外。
+- **範囲**: Hub は**タグ登録とモニタ**（`/tags`）および **API キー管理**（`/api-keys`）。ChronoGazer は**タグ登録とトレンドの模擬**（`/tags` と `/monitor`）。ほかの画面はデモの対象外。
 - **ログイン無し**: 開いたらすぐ画面に入る。ログイン画面・初回の管理者作成は出さない。
 - **配信の契機**: PR・main への push では配信しない。**リリースのたびに手で回す**（`workflow_dispatch`）。
 - banto v8 で部品の口が変わる見込みがあるので、基盤は v8 の影響を受けにくい場所（§3）に置く。
@@ -67,7 +67,7 @@ banto・temp-scada と同じく、インストールせずにブラウザで画�
 
 ### 3.4 対象外の画面
 
-- **決定（2026-11-23、2b-2）**: 両方やる。メニュー（メニューバー・サイドバー・ドック・コマンドパレット）には対象の画面だけを出す（各アプリの `navigation.ts` の `DEMO_NAV_PATHS`。Hub は `/tags`、ChronoGazer は `/tags`・`/monitor`）。それでも対象外の画面へアプリの中から着いたとき（履歴・画面内のリンク）は、`(app)/+layout.svelte` が中身を描かず「この画面はデモでは使えません」と対象の画面へのリンクを出す（中身を描けば、その画面が模擬に無い `/api` を呼ぶ）。直に開く・読み直すは §3.5 の 404。Hub の `/` は `/tags` へ入る。
+- **決定（2026-11-23、2b-2）**: 両方やる。メニュー（メニューバー・サイドバー・ドック・コマンドパレット）には対象の画面だけを出す（各アプリの `navigation.ts` の `DEMO_NAV_PATHS`。Hub は `/tags`・`/api-keys`、ChronoGazer は `/tags`・`/monitor`）。それでも対象外の画面へアプリの中から着いたとき（履歴・画面内のリンク）は、`(app)/+layout.svelte` が中身を描かず「この画面はデモでは使えません」と対象の画面へのリンクを出す（中身を描けば、その画面が模擬に無い `/api` を呼ぶ）。直に開く・読み直すは §3.5 の 404。Hub の `/` は `/tags` へ入る。
 - **ログアウトは出さない**（ログイン画面にデモの模擬が無く、戻れなくなるため）。ヘッダーを「デモを最初から」に替え、入口を読み込み直す（状態は全部メモリなので最初に戻る）。コマンドパレットのログアウトと構成パッケージの口も出さない。
 - 試験は `e2e/tests-demo-pages/public-gate.spec.ts`（組み立てた成果物で、メニューの全リンクが対象だけ・押して読み直しても出る・案内・「デモを最初から」・送信 0 件）。配信のワークフローがこの試験を名指しで走らせる。製品のビルドには入らない（`import.meta.env.VITE_BANTO_DEMO` の分岐）。
 - 対象外の口は 501 と `{ "error": "demo_unsupported" }` を返す。画面の上にデモであることを示す帯を出す。
@@ -81,10 +81,10 @@ banto・temp-scada と同じく、インストールせずにブラウザで画�
 
 **対象の URL を直に開く・読み直すことも、配信物で保証する**（2026-11-22 オーナーのレビュー）。両アプリは SPA の fallback（`index.html`）で作っているが、GitHub Pages は無いパスをサブディレクトリの `index.html` へ回さない。無いパスにはサイトの最上位の `404.html` を返すだけ（[GitHub Pages の 404 の仕様](https://docs.github.com/en/pages/getting-started-with-github-pages/creating-a-custom-404-page-for-your-github-pages-site)）。
 
-- 対象のルートごとに静的な入口を作る。組み立ての後に fallback の `index.html` を `hub/tags/index.html`・`chronogazer/tags/index.html`・`chronogazer/monitor/index.html`（と各アプリの最上位・入口）へ写す。写した先でも資産を読めるよう、デモのビルドでは資産のパスを絶対パス（`paths.relative: false`）にする。
+- 対象のルートごとに静的な入口を作る。組み立ての後に fallback の `index.html` を `hub/tags/index.html`・`hub/api-keys/index.html`・`chronogazer/tags/index.html`・`chronogazer/monitor/index.html`（と各アプリの最上位・入口）へ写す。写した先でも資産を読めるよう、デモのビルドでは資産のパスを絶対パス（`paths.relative: false`）にする。
 - Pages は `/hub/tags` を `/hub/tags/` へ転送する。SvelteKit の `trailingSlash` と行き来して転送が止まらない、ということが無いかを確かめ、要るならデモのビルドだけ `trailingSlash: 'always'` にする。
 - サイトの最上位の `404.html` は、入口へのリンクを出すだけにする（対象外のパスを SPA として開かない）。
-- **確かめ方**: 開発サーバーではなく、組み立てた Pages の成果物を、fallback の無い静的なサーバーで配って確かめる。Hub の `/tags`、ChronoGazer の `/tags`・`/monitor` を、それぞれ直に開き、読み直す。
+- **確かめ方**: 開発サーバーではなく、組み立てた Pages の成果物を、fallback の無い静的なサーバーで配って確かめる。Hub の `/tags`・`/api-keys`、ChronoGazer の `/tags`・`/monitor` を、それぞれ直に開き、読み直す。
 
 **本物の API への送信が 0 件であることを試験で確かめる**（§3.1 の制約の検査）。同じ静的な配信の上で Playwright を走らせ、ページの全部の要求と WebSocket を記録する。起動・タグの追加・値の購読・履歴の表示・対象外の操作のそれぞれで、`/api` への本物の要求・WebSocket の接続・ほかのオリジンへの要求が 0 件であること、対象の画面に値が出ることを確かめる。配信の前にこれを通す。
 

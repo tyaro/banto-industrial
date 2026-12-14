@@ -187,6 +187,8 @@ pub(super) fn build_catalog_response(
 /// "collection_mode", "tags": [CatalogTagEntry...] }`,
 /// optionally filtered by `?connection=`/`?group=` (matched against the
 /// entry's connection/group *name*, design §5.1's route table).
+/// API キーでは REST に公開されたタグだけを返す。旧方式では読取り権限が必要だが、
+/// 値の読取りと違い一覧は個々の read スコープで絞らない。
 /// 管理画面のセッションは全グループを参照できる。
 #[utoipa::path(
     get,
@@ -287,37 +289,21 @@ impl SingleValueResponse {
 
 /// `GET /api/v1/values` - full or partial (`?tags=a,b,c`) snapshot.
 ///
-/// An unknown name in `?tags=` is a `400` enumerating every unresolved name
-/// (design instructions: 「未知の名前が混ざったら...部分成功で誤解させない」),
-/// never a per-row `bad`/`unknown_tag` - the request as a whole is rejected
-/// so the caller cannot mistake "misspelled tag" for "tag exists but is
-/// currently bad". (This error body stays a raw `serde_json::Value` - only
-/// the *successful* `/api/v1/*` bodies were in scope for the T0-2 typed-struct
-/// conversion.)
-///
-/// H10 ③(Option B、docs/archive/h10-3-read-scope-proposal.md §5 S4): API キー起因
-/// の読み取り(`ctx` あり)だけがタグ単位スコープで絞られる。`?tags=`
-/// 省略(暗黙の全件)はスコープ外を**黙って除いた**集合を返す(「聞いても
-/// いないのに403」を避ける)。`?tags=` で明示的にスコープ外タグを挙げたら
-/// [`v1_value_single`] と同じ**403**(存在は catalog 経由で既知なので
-/// 404 ではない)。セッション token(`ctx` 無し)は従来どおり全件(管理 UI
-/// 不変)。2026-09-15 オーナー決定（#335 追補、「外部出力を PLC への出力と
-/// 勘違いしていた」）: simulation / derived_simulation / computed をタグ
-/// 単位で除外することはもう無く、run が AllSimulation 中でも無条件で
-/// 値を返す - 外部への**読み取り**出力（REST/WS/gRPC/MQTT）はシミュレー
-/// ションでゲートしない。呼び出し側は`value_source`/`collectionMode`で
-/// 判別する。旧 T15-3 の`test_output`opt-in 機構は #362 で撤去済み
-/// （`docs/hub/tag-server-design.md` §6.3参照）。
+/// API キーでは REST に公開されたタグが対象。新方式では追加権限は不要。
+/// 旧方式ではさらに read スコープで絞る。管理画面のセッションでは全件が対象。
+/// `?tags=` で未知または非公開のタグを指定すると 400、旧方式で公開タグの
+/// 読取り権限が不足すると 403。いずれも部分成功としては返さない。
+/// シミュレーション中も値を返す。値の由来は `value_source` と `collection_mode` を参照。
 #[utoipa::path(
     get,
     path = "/api/v1/values",
     params(
-        ("tags" = Option<String>, Query, description = "カンマ区切りの外部名。省略時は全タグ"),
+        ("tags" = Option<String>, Query, description = "カンマ区切りの外部名。省略時は読取り可能な全タグ"),
     ),
     responses(
         (status = 200, description = "現在値スナップショット", body = ValuesResponse),
         (status = 400, description = "?tags= に未知の外部名が含まれる"),
-        (status = 403, description = "?tags= に per-tag read スコープ外の外部名が含まれる(API キー、H10 ③)"),
+        (status = 403, description = "旧方式のキーで読取り権限がない"),
     ),
     tag = "tag-space",
 )]
@@ -368,7 +354,7 @@ async fn v1_values(
 }
 
 /// `GET /api/v1/values`・管理系`GET /api/values`([`admin_values`])が共有
-/// する`?tags=`解決: 省略時は全タグ、指定時はカンマ区切りをパースする。
+/// する`?tags=`解決: 省略時は読取り可能な全タグ、指定時はカンマ区切りをパースする。
 /// 未知の外部名を1つでも含む場合は`Err(unknown)`（外部名のリスト、呼び出し
 /// 元が400を組み立てる）を返す。API キーのper-tagスコープ判定（`ctx`）は
 /// ここに含めない - 管理系にはその概念が無く、`v1_values`側だけが追加で
@@ -450,26 +436,18 @@ pub(super) fn build_values_response(
     }
 }
 
-/// `GET /api/v1/values/{tag}` - single tag. `404` only when the external
-/// name is not in the catalog at all (design: 「404 になるのは定義が存在
-/// しない外部名のみ」) - an undefined-but-uncollected tag is `200` with
-/// `q: "bad"`.
+/// `GET /api/v1/values/{tag}` - 単一タグの現在値。未収集なら 200 で `q: "bad"`。
 ///
-/// H10 ③(Option B、docs/archive/h10-3-read-scope-proposal.md §5 S3): タグは
-/// catalog に見えている(=存在は既知)ので、per-tag read スコープ外は 404
-/// ではなく**403**(`forbidden_response`)。API キー起因の読み取り
-/// (`ctx` あり)だけがこの判定を受ける - セッション token(`ctx` 無し)は
-/// 従来どおり全アクセス(管理 UI 不変)。2026-09-15 オーナー決定（#335 追補）:
-/// simulation / derived_simulation / computed をタグ単位で隠すことはもう
-/// 無く、run が AllSimulation 中でも無条件で値を返す（外部への読み取り
-/// 出力はシミュレーションでゲートしない - `value_source`で判別させる）。
+/// API キーでは REST 非公開のタグも 404。旧方式では公開タグの読取りに
+/// read スコープが必要。管理画面のセッションは公開範囲による制限を受けない。
+/// シミュレーション中も値を返す。値の由来は `value_source` を参照。
 #[utoipa::path(
     get,
     path = "/api/v1/values/{tag}",
     params(("tag" = String, Path, description = "外部名 {connection}.{group}.{tag}")),
     responses(
         (status = 200, description = "単一タグの現在値", body = SingleValueResponse),
-        (status = 403, description = "per-tag read スコープ外(API キー、H10 ③)"),
+        (status = 403, description = "旧方式のキーで読取り権限がない"),
         (status = 404, description = "catalog に存在しない外部名"),
     ),
     tag = "tag-space",
@@ -557,20 +535,16 @@ impl ReadNowResponse {
 /// (`crate::read_path`のモジュール doc comment参照)。収集パイプラインから
 /// 意図的に除外されている文字列タグを読める唯一の GET エンドポイント。
 ///
-/// 認証は [`v1_value_single`]と同じ read ルート規律(`ctx.has_any_read()`
-/// はミドルウェア`require_tag_space_auth`、per-tag `ctx.can_read_value(tag)`
-/// はこのハンドラ自身)。エラーマッピングの詳細は
-/// [`crate::read_path::execute_read_now`]/[`read_now_rejection_response`]
-/// 参照。2026-09-15 オーナー決定（#335 追補）: タグ単位の simulation /
-/// derived_simulation / computed 除外も、run 単位の AllSimulation ゲートも
-/// 撤去済み - 外部への読み取り出力はシミュレーションで一切ゲートしない。
+/// 通常の読取りと同じく API キーでは REST 非公開のタグも 404。
+/// 旧方式ではさらに read スコープが必要。シミュレーション設定では絞り込まない。
+/// 詳細は `crate::read_path::execute_read_now` と `read_now_rejection_response` を参照。
 #[utoipa::path(
     get,
     path = "/api/v1/values/{tag}/read-now",
     params(("tag" = String, Path, description = "外部名 {connection}.{group}.{tag}")),
     responses(
         (status = 200, description = "その場読みの結果(v は数値・真偽値・文字列のいずれか)", body = ReadNowResponse),
-        (status = 403, description = "per-tag read スコープ外(API キー、H10 ③と同じ規律)"),
+        (status = 403, description = "旧方式のキーで読取り権限がない"),
         (status = 404, description = "catalog に存在しない外部名"),
         (status = 422, description = "internal/computed タグ(PLC 接続を持たない)、またはアドレス不正"),
         (status = 501, description = "接続のプロトコルに broker ドライバが未対応"),
@@ -1248,12 +1222,9 @@ struct TagSpaceAuthState {
 ///   comment 参照）。それも失敗すれば 401
 /// - 値が `bh_` で始まる → API キーとして
 ///   [`crate::api_keys::ApiKeysService::lookup`] で照合:
-///   - [`ApiKeyLookup::Valid`] → `POST /api/v1/values/{tag}`（書き込み、
-///     T2-4）以外は `read` スコープを要求する（`write:` のみのキー等は
-///     403 - 認証はできたが権限がない、という区別のため 401 ではなく
-///     403）。書き込みルートは `read` を要求せず、代わりに
-///     [`v1_write_value`] 自身が `write:{tag}` の完全一致を検査する
-///     （リクエスト path の `{tag}` はここではまだ分からないため）。
+///   - [`ApiKeyLookup::Valid`] → 旧方式では読取りに read スコープを要求し、
+///     書込みは各ハンドラで write:{tag} の完全一致を確認する。新方式はこれらの
+///     スコープを必要としない。各経路の公開範囲はどちらにも適用する。
 ///     いずれの場合も通過時は [`ApiKeyContext`] をリクエスト
 ///     extensions に載せて次段へ渡す（[`v1_write_value`] がスコープ
 ///     検査と監査行の `api_key_id`/`api_key_name_snapshot` に使う）。
@@ -1474,7 +1445,7 @@ pub(super) fn tag_space_router(
         .route("/api/v1/status", get(v1_status))
         .route("/api/v1/events", get(v1_events))
         // T1（設計 §5.2・§5.6の9番）: 認証は他の /api/v1/* と同一の
-        // require_tag_space_auth（read スコープ必須）- アップグレード
+        // require_tag_space_auth（旧方式は read スコープ必須）- アップグレード
         // リクエスト自体が普通の HTTP GET なので、この `.layer` がそのまま
         // 効く（`crate::stream` 側の doc comment 参照）。
         .route("/api/v1/stream", get(crate::stream::ws_upgrade))
