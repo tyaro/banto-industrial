@@ -237,7 +237,7 @@ pub(super) async fn dispatch_plan(
     pool: &SqlitePool,
     destination: &Destination,
     prepare: Option<&TagMap>,
-) -> Result<Vec<Deletion>, BantoError> {
+) -> Result<Vec<(i64, String)>, BantoError> {
     let mut tx = if prepare.is_some() {
         pool.begin_with("BEGIN IMMEDIATE").await
     } else {
@@ -265,7 +265,7 @@ pub(super) async fn dispatch_plan(
         remember(&mut tx, destination, &names).await?;
     }
     let pending = sqlx::query_as(
-        "SELECT id, host, port, prefix, topic, group_id, pending_since
+        "SELECT id, topic
          FROM hub_mqtt_retained_topics
          WHERE host = ? AND port = ? AND pending_since IS NOT NULL ORDER BY id",
     )
@@ -278,12 +278,17 @@ pub(super) async fn dispatch_plan(
     Ok(pending)
 }
 
-pub(super) async fn acknowledge(pool: &SqlitePool, id: i64) -> Result<(), BantoError> {
-    sqlx::query("DELETE FROM hub_mqtt_retained_topics WHERE id = ? AND pending_since IS NOT NULL")
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(storage_error)?;
+/// 再公開時は INSERT OR REPLACE で新しい番号になる。古い PUBACK で
+/// 同じトピックの次の削除待ちを消さないよう、再利用しない番号でまとめて消す。
+pub(super) async fn acknowledge(pool: &SqlitePool, ids: &[i64]) -> Result<(), BantoError> {
+    sqlx::query(
+        "DELETE FROM hub_mqtt_retained_topics
+         WHERE id IN (SELECT value FROM json_each(?)) AND pending_since IS NOT NULL",
+    )
+    .bind(serde_json::json!(ids).to_string())
+    .execute(pool)
+    .await
+    .map_err(storage_error)?;
     Ok(())
 }
 

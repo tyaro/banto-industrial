@@ -70,7 +70,7 @@
 mod lane;
 pub(crate) mod retained;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -389,17 +389,63 @@ impl MqttPublisher {
     }
 }
 
+/// PUBACK が送信順と違っても、全件の再読込み・詰め直しなしで確認分だけ外す。
+/// 旧版では名前に / が使えたため、異なるグループの削除が同じトピックを
+/// 指し得る。最後の確認まで新しい値の発行を待つ。
+struct Pending {
+    by_id: BTreeMap<i64, String>,
+    blocked: HashMap<String, usize>,
+}
+
+impl Pending {
+    fn new(rows: Vec<(i64, String)>) -> Self {
+        let mut blocked = HashMap::new();
+        for (_, topic) in &rows {
+            *blocked.entry(topic.clone()).or_default() += 1;
+        }
+        Self {
+            by_id: rows.into_iter().collect(),
+            blocked,
+        }
+    }
+
+    fn remove(&mut self, id: i64) {
+        let Some(topic) = self.by_id.remove(&id) else {
+            return; // 切替前の確認、または同じ番号の再送分。
+        };
+        let count = self.blocked.get_mut(&topic).expect("pending MQTT topic");
+        *count -= 1;
+        if *count == 0 {
+            self.blocked.remove(&topic);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Evaluation {
     revision: Option<u64>,
     target: Option<PublishTarget>,
     registered: bool,
-    pending: Option<Vec<retained::Deletion>>,
+    pending: Option<Pending>,
     next_index: usize,
     last: HashMap<String, PublishedState>,
 }
 
 impl Evaluation {
+    async fn acknowledge(
+        &mut self,
+        pool: &sqlx::SqlitePool,
+        ids: &[i64],
+    ) -> Result<(), banto_core::BantoError> {
+        retained::acknowledge(pool, ids).await?;
+        if let Some(pending) = &mut self.pending {
+            for &id in ids {
+                pending.remove(id);
+            }
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self, catalog: &Published, target: Option<PublishTarget>) {
         if self.revision != Some(catalog.revision()) || self.target != target {
             *self = Self {
@@ -428,6 +474,7 @@ async fn run_eval_loop(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let pool = manager.pool();
     let mut eval = Evaluation::default();
+    let mut batch = Vec::with_capacity(OUTGOING_CHANNEL_CAPACITY);
     let mut active_lane: Option<Arc<lane::Lane>> = None;
 
     loop {
@@ -447,14 +494,16 @@ async fn run_eval_loop(
             changed = lane_rx.changed() => {
                 if changed.is_err() { break; }
             }
-            item = acknowledgments.recv() => {
-                let Some(item) = item else { break; };
-                if let Err(err) = retained::acknowledge(&pool, item.deletion_id).await {
+            count = acknowledgments.recv_many(&mut batch, OUTGOING_CHANNEL_CAPACITY) => {
+                if count == 0 { break; }
+                let ids: Vec<_> = batch.iter().map(|item| item.deletion_id).collect();
+                if let Err(err) = eval.acknowledge(&pool, &ids).await {
                     eprintln!("banto-hub: MQTT 保持値の削除確認を保存できません: {err}");
                 }
-                item.lane.complete(item.deletion_id);
-                // ACK の記録に失敗した場合も一旦再読込し、行が残っていれば再送する。
-                eval.pending = None;
+                // 保存失敗時も送信中の印は外す。削除待ちは残っているので再送できる。
+                for item in batch.drain(..) {
+                    item.lane.complete(item.deletion_id);
+                }
             }
         }
 
@@ -482,7 +531,7 @@ async fn run_eval_loop(
             let prepare = (target.is_some() && !eval.registered).then(|| catalog.as_map());
             match retained::dispatch_plan(&pool, &destination, prepare).await {
                 Ok(pending) => {
-                    eval.pending = Some(pending);
+                    eval.pending = Some(Pending::new(pending));
                     eval.registered |= prepare.is_some();
                 }
                 Err(err) => {
@@ -492,15 +541,10 @@ async fn run_eval_loop(
             }
         }
 
-        let pending = eval.pending.as_deref().expect("MQTT dispatch plan");
-        for item in pending {
+        let pending = eval.pending.as_ref().expect("MQTT dispatch plan");
+        for (&id, topic) in &pending.by_id {
             let submitted = manager.if_publication_current(catalog.revision(), || {
-                lane.submit(
-                    item.topic.clone(),
-                    QoS::AtLeastOnce,
-                    Vec::new(),
-                    Some(item.id),
-                )
+                lane.submit(topic.clone(), QoS::AtLeastOnce, Vec::new(), Some(id))
             });
             if matches!(submitted, None | Some(lane::Submitted::Unavailable)) {
                 break;
@@ -509,9 +553,6 @@ async fn run_eval_loop(
         let Some(target) = target else {
             continue;
         };
-        // 旧版では区切りの / を含む名前が登録できるため、トピックが同じでも
-        // グループが異なる可能性がある。その場合、旧い保持値を消すまで発行を待つ。
-        let blocked: HashSet<&str> = pending.iter().map(|item| item.topic.as_str()).collect();
         publish_changed(
             &manager,
             &lane,
@@ -521,7 +562,7 @@ async fn run_eval_loop(
             qos,
             min_interval_ms,
             &catalog,
-            &blocked,
+            &pending.blocked,
             &mut eval.last,
             &mut eval.next_index,
         );
@@ -540,7 +581,7 @@ fn publish_changed(
     qos: QoS,
     min_interval_ms: i64,
     catalog: &Published,
-    blocked: &HashSet<&str>,
+    blocked: &HashMap<String, usize>,
     last: &mut HashMap<String, PublishedState>,
     next_index: &mut usize,
 ) {
@@ -556,7 +597,7 @@ fn publish_changed(
         .chain(catalog.iter().enumerate().take(start));
     for (index, entry) in entries {
         let topic = target.topic(prefix, entry);
-        if blocked.contains(topic.as_str()) {
+        if blocked.contains_key(topic.as_str()) {
             continue;
         }
         let (value, quality, ts_ms) = read_current(entry, current.as_ref(), &server_store, now_ms);
@@ -595,6 +636,64 @@ fn publish_changed(
 mod tests {
     use super::*;
     use crate::controller::RunMode;
+
+    #[tokio::test]
+    async fn pubacks_advance_the_cached_plan_only_after_persistence() {
+        let pool = crate::db::migrate_memory().await.unwrap();
+        let dest = retained::Destination::from(&MqttSettings::default());
+        // 最初の 2 行は、所有者が違う同じトピック。3 行目は再公開で番号が変わった想定。
+        sqlx::query(
+            "INSERT INTO hub_mqtt_retained_topics (id, host, port, prefix, topic, group_id, pending_since)
+             SELECT value, ?, ?, ?, CASE WHEN value <= 2 THEN 'shared' ELSE 'new' END, value, 'now'
+             FROM json_each('[1,2,4]')",
+        )
+        .bind(&dest.host)
+        .bind(dest.port)
+        .bind(&dest.prefix)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let plan = retained::dispatch_plan(&pool, &dest, None).await.unwrap();
+        let mut eval = Evaluation {
+            pending: Some(Pending::new(plan)),
+            ..Evaluation::default()
+        };
+
+        // 順不同・重複・以前の番号の ACK が混ざっても再読込みを要求しない。
+        eval.acknowledge(&pool, &[2, 2, 3]).await.unwrap();
+        let pending = eval.pending.as_ref().unwrap();
+        assert_eq!(pending.by_id.keys().copied().collect::<Vec<_>>(), [1, 4]);
+        assert_eq!(pending.blocked["shared"], 1);
+        assert_eq!(pending.blocked["new"], 1);
+
+        // 確認の保存に失敗したら、同じ計画で再送する。先に通常値を送らない。
+        sqlx::query(
+            "CREATE TRIGGER reject_ack BEFORE DELETE ON hub_mqtt_retained_topics
+             WHEN OLD.id = 4 BEGIN SELECT RAISE(ABORT, 'ack failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(eval.acknowledge(&pool, &[1, 4]).await.is_err());
+        let pending = eval.pending.as_ref().unwrap();
+        assert_eq!(pending.blocked.len(), 2);
+        assert_eq!(
+            retained::dispatch_plan(&pool, &dest, None).await.unwrap(),
+            pending.by_id.clone().into_iter().collect::<Vec<_>>()
+        );
+        sqlx::query("DROP TRIGGER reject_ack")
+            .execute(&pool)
+            .await
+            .unwrap();
+        eval.acknowledge(&pool, &[4, 1]).await.unwrap();
+        let pending = eval.pending.as_ref().unwrap();
+        assert!(pending.by_id.is_empty());
+        assert!(pending.blocked.is_empty());
+        assert!(retained::dispatch_plan(&pool, &dest, None)
+            .await
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn topic_for_joins_connection_group_name_with_prefix() {
