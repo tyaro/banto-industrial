@@ -241,7 +241,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 	// ログイン済みの利用者として入るので、ローカル管理（ロックダウン前）の表示は出さない。
 	const localAdmin: LocalAdminStatus = { lockedDown: true };
 	return [
-		...demoKeyRoutes(),
+		...demoKeyRoutes(registry),
 		{ method: 'GET', path: '/api/drivers', handle: () => json(registry.drivers) },
 		{ method: 'GET', path: '/api/pending-changes', handle: () => json(pendingChanges) },
 		{ method: 'GET', path: '/api/local-admin/status', handle: () => json(localAdmin) },

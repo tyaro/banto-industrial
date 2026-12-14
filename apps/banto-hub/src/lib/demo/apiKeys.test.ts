@@ -44,4 +44,43 @@ describe('API キーのデモ', () => {
 		const scopes = ['admin', 'ingest:#4'];
 		expect(await (await call('POST', '', { name: 'db', scopes })).json()).toMatchObject({ scopes });
 	});
+	it('公開範囲が変わった確認は無効にし、改めて同意したキーだけを一度切り替える', async () => {
+		const { call, registry } = setup();
+		const preview = async () => (await call('GET', '/4/upgrade-preview')).json();
+		const old = await preview();
+		expect(old.legacyReadOnlyKeys).toEqual(['デモ・記録計', 'デモ・警報']);
+		expect(old.readGroupCount).toBeGreaterThan(0);
+		expect(old.writeEnabled).toBe(false);
+		const id = old.readGroups[0].groupId;
+		registry.setPublication(id, { ...registry.publication(id).configured, rest: false }, null);
+		const upgrade = (expectedToken: string, confirm = true) =>
+			call('POST', '/4/upgrade', { confirm, expectedToken });
+		expect((await upgrade(old.expectedToken)).status).toBe(409);
+		const fresh = await preview();
+		expect(fresh.readGroups[0].routes).toEqual(['grpc', 'mcp']);
+		expect((await upgrade(fresh.expectedToken, false)).status).toBe(422);
+		expect(await (await upgrade(fresh.expectedToken)).json()).toEqual({
+			id: 4,
+			mode: 'published',
+			scopes: ['admin']
+		});
+		expect((await upgrade(fresh.expectedToken)).status).toBe(409);
+		expect((await call('GET', '/1/upgrade-preview')).ok).toBe(true);
+	});
+	it('書込みの増分を確認できる。失効後はプレビューのみ可能', async () => {
+		const { call, registry } = setup();
+		const tag = registry.tags[0];
+		tag.writable = true;
+		await call('POST', '/1/revoke');
+		const p = await (await call('GET', '/1/upgrade-preview')).json();
+		expect(p.revokedAt).toBeTruthy();
+		expect(p.writeTags).toContainEqual({
+			tagId: tag.id,
+			externalName: registry.externalName(tag),
+			routes: ['rest', 'grpc', 'mcp']
+		});
+		expect(
+			(await call('POST', '/1/upgrade', { confirm: true, expectedToken: p.expectedToken })).status
+		).toBe(409);
+	});
 });

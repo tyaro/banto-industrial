@@ -30,6 +30,7 @@
  * 画面の側）。
  */
 import { getAuthProvider, ProviderError, type ErrorBody } from '@banto/admin-core';
+import type { PublicationRoute } from './groupPublication.js';
 import { CSRF_HEADER } from './setup';
 
 export {
@@ -108,6 +109,7 @@ function currentToken(): string | null {
 }
 
 interface HttpInit {
+	signal?: AbortSignal;
 	method: string;
 	body?: unknown;
 	/** DELETE の 204 応答を JSON パースしない（`sinkGroupsAdmin.ts` と同じ規約）。 */
@@ -125,6 +127,7 @@ async function httpRequest<T>(path: string, init: HttpInit): Promise<T> {
 	try {
 		response = await fetch(path, {
 			method: init.method,
+			...(init.signal ? { signal: init.signal } : {}),
 			headers,
 			body: hasBody ? JSON.stringify(init.body) : undefined
 		});
@@ -153,13 +156,16 @@ async function httpRequest<T>(path: string, init: HttpInit): Promise<T> {
 	return (await response.json()) as T;
 }
 
-export async function listApiKeys(): Promise<ApiKeySummary[]> {
-	return httpRequest<ApiKeySummary[]>('/api/api-keys', { method: 'GET' });
+export async function listApiKeys(signal?: AbortSignal): Promise<ApiKeySummary[]> {
+	return httpRequest<ApiKeySummary[]>('/api/api-keys', { method: 'GET', signal });
 }
 
 /** 発行 - 応答の `key` はこの呼び出し限りでしか手に入らない（呼び出し側は必ずその場で表示すること）。 */
-export async function createApiKey(input: CreateApiKeyInput): Promise<IssuedApiKey> {
-	return httpRequest<IssuedApiKey>('/api/api-keys', { method: 'POST', body: input });
+export async function createApiKey(
+	input: CreateApiKeyInput,
+	signal?: AbortSignal
+): Promise<IssuedApiKey> {
+	return httpRequest<IssuedApiKey>('/api/api-keys', { method: 'POST', body: input, signal });
 }
 
 /** 失効（冪等）。行は残り、`revokedAt` が立つ（物理削除は `deleteApiKey`）。 */
@@ -178,4 +184,41 @@ export async function deleteApiKey(id: number): Promise<void> {
 /** T2-4: トリップ解除（冪等）。`revoke` と違い再び通常どおり使えるようになる。 */
 export async function clearTripApiKey(id: number): Promise<ApiKeySummary> {
 	return httpRequest<ApiKeySummary>(`/api/api-keys/${id}/clear-trip`, { method: 'POST' });
+}
+export interface KeyPreview {
+	id: number;
+	name: string;
+	prefix: string;
+	scopes: string[];
+	retainedScopes: string[];
+	expiresAt: number | null;
+	revokedAt: string | null;
+	trippedAt: string | null;
+	expired: boolean;
+	readGroupCount: number;
+	readGroups: {
+		groupId: number;
+		connection: string;
+		group: string;
+		routes: PublicationRoute[];
+		additionalTagCount: number;
+	}[];
+	writeTagCount: number;
+	writeTags: { tagId: number; externalName: string; routes: PublicationRoute[] }[];
+	legacyReadOnlyKeys: string[];
+	writeEnabled: boolean;
+	writeTargetCheckEnabled: boolean;
+	expectedToken: string;
+}
+export function getKeyPreview(id: number, signal: AbortSignal) {
+	return httpRequest<KeyPreview>('/api/api-keys/' + id + '/upgrade-preview', {
+		method: 'GET',
+		signal
+	});
+}
+export function upgradeKey(preview: KeyPreview, signal: AbortSignal) {
+	return httpRequest<Pick<ApiKeySummary, 'id' | 'mode' | 'scopes'>>(
+		'/api/api-keys/' + preview.id + '/upgrade',
+		{ method: 'POST', body: { confirm: true, expectedToken: preview.expectedToken }, signal }
+	);
 }

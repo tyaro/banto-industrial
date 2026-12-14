@@ -4,12 +4,17 @@
 	 */
 	import { issuanceScopes, keyPreset, legacyAccess } from '#lib/banto/apiKeyScopes.js';
 	import { IS_DEMO_BUILD } from '#lib/navigation.js';
+	import { onMount, tick } from 'svelte';
+	import KeyUpgradeDialog from './KeyUpgradeDialog.svelte';
+
 	import { page } from '$app/state';
 	import { isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
 	import {
 		listApiKeys,
+		getKeyPreview,
+		type KeyPreview,
 		createApiKey,
 		revokeApiKey,
 		deleteApiKey,
@@ -54,9 +59,10 @@
 		loading = true;
 		try {
 			const [keysResult, connectionsResult] = await Promise.allSettled([
-				listApiKeys(),
+				listApiKeys(lifetime.signal),
 				listPlcConnections()
 			]);
+			if (lifetime.signal.aborted) return;
 			if (connectionsResult.status === 'fulfilled') {
 				connections = connectionsResult.value;
 			} else {
@@ -84,10 +90,54 @@
 		return scopes.map((scope) => describeApiKeyScope(scope, connections)).join(', ');
 	}
 
-	$effect(() => {
+	const lifetime = new AbortController();
+	onMount(() => {
 		void reload();
+		return () => lifetime.abort();
 	});
-
+	let review = $state<{ source: ApiKeySummary; initial?: KeyPreview; notice?: string } | null>(
+		null
+	);
+	let replacement = $state<KeyPreview | null>(null);
+	let replacementNote = $state('');
+	let nameInput: HTMLInputElement;
+	function resetForm() {
+		name = '';
+		adminScope = false;
+		oldPreset = false;
+		ingestConnectionIds = [];
+		expiresAtInput = '';
+		createErrors = {};
+		replacement = null;
+		replacementNote = '';
+	}
+	function prepareReplacement(p: KeyPreview) {
+		const preset = keyPreset(p.retainedScopes);
+		const keep = replacement?.id === p.id;
+		if (!keep) {
+			resetForm();
+			name = p.name + '-更新';
+		}
+		adminScope = preset.admin;
+		ingestConnectionIds = reconcileIngestSelection(preset.ids, connections);
+		const missing = preset.ids.filter((id) => !ingestConnectionIds.includes(id));
+		replacementNote = !missing.length
+			? ''
+			: (connections ? '現在選択できないため' : '接続一覧を取得できないため') +
+				'、次の取り込み先は引き継いでいません。' +
+				missing.map((id) => '#' + id).join('、');
+		replacement = p;
+		review = null;
+		void tick().then(() => {
+			nameInput?.focus();
+		});
+	}
+	function upgraded() {
+		review = null;
+		if (replacement) resetForm();
+		toastStore.push('success', 'このキーを新方式に切り替えました');
+		void reload();
+	}
 	// --- create ---
 	let name = $state('');
 	let adminScope = $state(false);
@@ -125,21 +175,52 @@
 	let copied = $state(false);
 
 	async function handleCreate(): Promise<void> {
-		if (creating || loading || issuedKey) return;
+		if (busy || issuedKey || review) return;
 		creating = true;
 		createErrors = {};
+		const payload = {
+			name,
+			scopes: issuanceScopes(adminScope, ingestConnectionIds),
+			expiresAt: expiresAtMs()
+		};
 		try {
-			const scopes = issuanceScopes(adminScope, ingestConnectionIds);
-			issuedKey = await createApiKey({ name, scopes, expiresAt: expiresAtMs() });
+			if (replacement) {
+				// 別のキーの発行には切替用の条件付き POST を使えない。直前に再確認し、変化があれば発行を止める。
+				const fresh = await getKeyPreview(replacement.id, lifetime.signal);
+				if (lifetime.signal.aborted) return;
+				if (fresh.expectedToken !== replacement.expectedToken) {
+					const source = keys.find((k) => k.id === fresh.id);
+					if (source)
+						review = {
+							source,
+							initial: fresh,
+							notice:
+								'発行の準備後に権限が変わりました。発行を止めたので、最新の内容を確認し直してください。'
+						};
+					return;
+				}
+			}
+			issuedKey = await createApiKey(payload, lifetime.signal);
+			if (lifetime.signal.aborted) return;
 			copied = false;
 			toastStore.push('success', '発行しました');
-			name = '';
-			adminScope = false;
-			oldPreset = false;
-			ingestConnectionIds = [];
-			expiresAtInput = '';
+			resetForm();
 			await reload();
 		} catch (err) {
+			if (lifetime.signal.aborted) return;
+			if (
+				replacement &&
+				isProviderError(err) &&
+				['conflict', 'not_found'].includes(err.body.kind)
+			) {
+				toastStore.push(
+					'error',
+					'元のキーの状態が変わりました。発行を止めました。一覧を確認してください。'
+				);
+				resetForm();
+				await reload();
+				return;
+			}
 			const fieldErrors = applyFieldErrors(err);
 			if (fieldErrors) createErrors = fieldErrors;
 			else toastStore.push('error', errorMessage(err));
@@ -220,6 +301,9 @@
 		}
 	}
 
+	let busy = $derived(
+		loading || creating || revokingId !== null || deletingId !== null || clearingTripId !== null
+	);
 	function formatLastUsed(ms: number | null): string {
 		return ms === null ? '未使用' : new Date(ms).toLocaleString('ja-JP');
 	}
@@ -256,7 +340,15 @@
 	{/if}
 
 	<section class="create">
-		<h3>新規発行</h3>
+		<h3>{replacement ? '別のキーを発行' : '新規発行'}</h3>
+		{#if replacement}
+			<p class="note">
+				「{replacement.name}」の代わりに、別の名前で発行します。新しいキーを配布した後、古いキーが不要になったら失効させてください。{replacementNote}
+			</p>
+			<button type="button" class="secondary" disabled={busy} onclick={resetForm}>
+				発行の準備を取り消す
+			</button>
+		{/if}
 		<p class="impact">
 			新しいキーは、各経路に公開されたグループのタグを読めます。<strong>
 				Hub が書込みを受け付けているときは、書込み可のタグに書き込めます。
@@ -265,14 +357,27 @@
 		{#if oldPreset}<p class="note">
 				リンクに含まれる旧方式の読取り・書込みの指定は適用できません。新方式の権限を確認してください。
 			</p>{/if}
+		{#if replacement?.expiresAt != null}
+			<p class="impact">
+				元のキーの有効期限は {new Date(replacement.expiresAt).toLocaleString('ja-JP')} です。期限は自動で引き継がれません。{#if !expiresAtInput}<strong>
+						このまま発行すると無期限になります。
+					</strong>{/if}
+			</p>
+		{/if}
 		<div class="form-grid">
 			<label class="field">
 				名前
-				<input type="text" bind:value={name} placeholder="MES連携用" />
+				<input
+					type="text"
+					bind:this={nameInput}
+					disabled={busy}
+					bind:value={name}
+					placeholder="MES連携用"
+				/>
 				{#if createErrors.name}<span class="err">{createErrors.name}</span>{/if}
 			</label>
 			<label class="field checkbox">
-				<input type="checkbox" bind:checked={adminScope} />
+				<input type="checkbox" disabled={busy} bind:checked={adminScope} />
 				admin（構成の管理・DB Sink 用）
 			</label>
 			<fieldset class="field wide ingest">
@@ -284,7 +389,12 @@
 				{:else}
 					{#each pushConnections as connection (connection.id)}
 						<label class="checkbox">
-							<input type="checkbox" value={connection.id} bind:group={ingestConnectionIds} />
+							<input
+								type="checkbox"
+								value={connection.id}
+								disabled={busy}
+								bind:group={ingestConnectionIds}
+							/>
 							{connection.name}（#{connection.id}）
 						</label>
 					{/each}
@@ -296,12 +406,12 @@
 			{#if createErrors.scopes}<span class="err">{createErrors.scopes}</span>{/if}
 			<label class="field">
 				有効期限（任意）
-				<input type="date" bind:value={expiresAtInput} />
+				<input type="date" disabled={busy} bind:value={expiresAtInput} />
 				{#if createErrors.expiresAt}<span class="err">{createErrors.expiresAt}</span>{/if}
 				<span class="hint">未入力なら無期限（既定）。指定した日の終わりまで有効です。</span>
 			</label>
 		</div>
-		<button type="button" onclick={handleCreate} disabled={creating || loading || !!issuedKey}>
+		<button type="button" onclick={handleCreate} disabled={busy || !!issuedKey || !!review}>
 			発行
 		</button>
 		{#if issuedKey}<span class="hint">
@@ -378,12 +488,22 @@
 								{/if}
 							</td>
 							<td class="actions">
+								{#if key.mode === 'legacy'}
+									<button
+										type="button"
+										class="secondary"
+										onclick={() => (review = { source: key })}
+										disabled={busy || !!review || !!issuedKey || !!replacement}
+									>
+										権限を確認
+									</button>
+								{/if}
 								{#if key.trippedAt !== null}
 									<button
 										type="button"
 										class="secondary"
 										onclick={() => handleClearTrip(key)}
-										disabled={clearingTripId === key.id}
+										disabled={busy || !!review}
 									>
 										トリップ解除
 									</button>
@@ -393,7 +513,7 @@
 										type="button"
 										class="danger"
 										onclick={() => handleRevoke(key)}
-										disabled={revokingId === key.id}
+										disabled={busy || !!review}
 									>
 										失効
 									</button>
@@ -402,7 +522,7 @@
 										type="button"
 										class="danger"
 										onclick={() => handleDelete(key)}
-										disabled={deletingId === key.id}
+										disabled={busy || !!review}
 									>
 										削除
 									</button>
@@ -415,6 +535,15 @@
 		{/if}
 	</section>
 </div>
+
+{#if review}
+	<KeyUpgradeDialog
+		{...review}
+		onclose={() => (review = null)}
+		onupgraded={upgraded}
+		onreplace={prepareReplacement}
+	/>
+{/if}
 
 <style>
 	.page {
