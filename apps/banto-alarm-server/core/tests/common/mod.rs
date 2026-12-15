@@ -22,7 +22,6 @@ use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::UsersService;
 use banto_hub_core::write_audit::WriteAuditService;
 use banto_hub_core::write_control::WriteControl;
-use banto_hub_core::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 use banto_server::{AuthState, Identity, ServerConfig, SessionValidation};
 use banto_tags::{CollectionGroupService, PlcConnectionService, TagService};
 use tokio::sync::broadcast;
@@ -118,17 +117,12 @@ pub async fn test_hub(drivers: HubDrivers) -> TestHub {
         .await
         .unwrap()
         .key;
-    let rate_limiter = Arc::new(tokio::sync::Mutex::new(WriteRateLimiter::new(
-        WriteRateLimitConfig::default(),
-    )));
     let grpc_server = Arc::new(GrpcServer::new(GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     )));
     let local_admin = LocalAdminService::load(
         SettingsService::new(Db::Sqlite(pool.clone())),
@@ -152,7 +146,6 @@ pub async fn test_hub(drivers: HubDrivers) -> TestHub {
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         // 実運用の `default` プロファイルを名乗らない。
         format!("alarm-server-it-{}", std::process::id()),
     );

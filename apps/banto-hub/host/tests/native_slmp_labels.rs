@@ -31,7 +31,6 @@ use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::UsersService;
 use banto_hub_core::write_audit::WriteAuditService;
 use banto_hub_core::write_control::WriteControl;
-use banto_hub_core::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 use banto_plc::slmp::address::SlmpDevice;
 use banto_plc_write::slmp::simulator::Simulator;
 use banto_server::{AuthState, Identity};
@@ -184,17 +183,12 @@ async fn test_app(label: &str) -> TestApp {
     let write_audit = WriteAuditService::new(pool.clone());
     let mqtt = Arc::new(banto_hub_core::mqtt::MqttPublisher::new(manager.clone()));
     let api_keys = ApiKeysService::new(pool.clone());
-    let rate_limiter = Arc::new(tokio::sync::Mutex::new(WriteRateLimiter::new(
-        WriteRateLimitConfig::default(),
-    )));
     let grpc_service = GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     );
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
 
@@ -224,7 +218,6 @@ async fn test_app(label: &str) -> TestApp {
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
 

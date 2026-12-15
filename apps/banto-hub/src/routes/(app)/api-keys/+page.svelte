@@ -285,7 +285,7 @@
 		}
 	}
 
-	// --- clear-trip (T2-4、設計 §6-4: レート制限ブレーカのトリップ解除) ---
+	// --- clear-trip (T2-4、設計 §6-4: トリップ解除。2026-12-16 からレート制限では自動でトリップしない) ---
 	let clearingTripId: number | null = $state(null);
 
 	async function handleClearTrip(key: ApiKeySummary): Promise<void> {

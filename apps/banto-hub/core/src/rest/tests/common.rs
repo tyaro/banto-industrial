@@ -184,20 +184,14 @@ async fn test_env_on_pool(
     let write_control = Arc::new(crate::write_control::WriteControl::new(false));
     let write_audit = crate::write_audit::WriteAuditService::new(pool.clone());
     let mqtt = Arc::new(crate::mqtt::MqttPublisher::new(manager.clone()));
-    // T4: REST/gRPC で共有する1個の rate_limiter（`tag_space_router`の
-    // フィールド doc comment参照）と `GrpcServer`（`crate::grpc`のテストで
+    // T4: `GrpcServer`（`crate::grpc`のテストで
     // 直接叩かない限り listen はしない - `apply`を呼ばないため）。
-    let rate_limiter = Arc::new(AsyncMutex::new(WriteRateLimiter::new(
-        crate::write_rate::WriteRateLimitConfig::default(),
-    )));
     let grpc_service = crate::grpc::GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        tx.clone(),
     );
     let grpc_server = Arc::new(crate::grpc::GrpcServer::new(grpc_service));
 
@@ -237,7 +231,6 @@ async fn test_env_on_pool(
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         crate::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
     TestEnv {

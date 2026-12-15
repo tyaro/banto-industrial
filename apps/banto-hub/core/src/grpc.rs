@@ -106,7 +106,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use banto_collect::Quality;
-use banto_server::ServerEvent;
 use futures_util::StreamExt;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
@@ -134,7 +133,6 @@ use crate::subscribe_core::{
 use crate::write_audit::WriteAuditService;
 use crate::write_control::WriteControl;
 use crate::write_path::{self, WriteRejection};
-use crate::write_rate::WriteRateLimiter;
 
 /// `build.rs`(`tonic-prost-build`)が生成した型一式。proto のパッケージ名
 /// `tagserver.v1` をそのままモジュール名にする(prost の既定の命名規則)。
@@ -543,8 +541,6 @@ pub struct GrpcService {
     audit: AuditLogService,
     write_audit: WriteAuditService,
     write_control: Arc<WriteControl>,
-    rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
-    events: broadcast::Sender<ServerEvent>,
     /// #442: ストリーミングの再検証の間隔と上限（本番は 15 秒 / 5 秒）。
     revalidation: StreamRevalidationTiming,
 }
@@ -557,8 +553,6 @@ impl GrpcService {
         audit: AuditLogService,
         write_audit: WriteAuditService,
         write_control: Arc<WriteControl>,
-        rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
-        events: broadcast::Sender<ServerEvent>,
     ) -> Self {
         Self {
             manager,
@@ -567,8 +561,6 @@ impl GrpcService {
             audit,
             write_audit,
             write_control,
-            rate_limiter,
-            events,
             revalidation: StreamRevalidationTiming::default(),
         }
     }
@@ -1023,11 +1015,8 @@ impl TagServiceTrait for GrpcService {
         let deps = write_path::WriteDeps {
             manager: self.manager.as_ref(),
             collection_controller: self.collection_controller.as_deref(),
-            api_keys: &self.api_keys,
             write_audit: &self.write_audit,
             write_control: self.write_control.as_ref(),
-            rate_limiter: self.rate_limiter.as_ref(),
-            events: &self.events,
         };
 
         let outcome = write_path::execute_write(

@@ -235,7 +235,6 @@ const REJECTION_TEXTS: Record<string, string> = {
 	value_out_of_range: '値が範囲外です。',
 	invalid_address: 'タグのアドレスが不正です。',
 	unsupported_value_type: 'このタグの型に合わない値です。',
-	rate_limited: '書き込みの回数の上限に達しました。少し待ってからやり直してください。',
 	writes_disabled: '書き込みが停止されています（write_enabled が切れています）。',
 	collection_not_running: '収集が止まっているため書き込めません。',
 	api_key_cannot_use_admin_write: 'API キーでは管理画面の書き込みは使えません。',

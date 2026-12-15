@@ -1,15 +1,15 @@
 //! 書き込みの共有実装 (docs/hub/tag-server-design.md §6「書き込み経路の安全設計」・
 //! T4 実装指示「WriteValue: REST の POST /api/v1/values/{tag} と同一のゲート・
-//! 監査・レート制限を通す...二重実装は絶対に不可」)。
+//! 監査を通す...二重実装は絶対に不可」)。
 //!
 //! ## 抽出の経緯
 //!
 //! T2-4 は `crate::rest::v1_write_value` 1本にゲート1〜8（catalog 解決 →
-//! writable → 実効 enabled → プロトコル対応 → 受付トグル → レート制限 →
+//! writable → 実効 enabled → プロトコル対応 → 受付トグル → 生存信号の上限 →
 //! 値変換 → log-before-write）を直接実装していた。T4（gRPC の
 //! `WriteValue`）はこの安全ゲート列を**REST と一言一句同じ意味論**で通す
 //! 必要があり（§6 全体は「受付経路は REST と gRPC の2つのみ」という前提の
-//! 上に成り立つ安全設計 - 認証・監査・レート制限が2系統に割れることは
+//! 上に成り立つ安全設計 - 認証・監査が2系統に割れることは
 //! 許容されない）、この関数 [`execute_write`] へ切り出して両方が呼ぶ形に
 //! リファクタリングした。`crate::rest::v1_write_value`/`crate::grpc`
 //! の `write_value` ハンドラは、**この関数に来る前の transport 固有の前段**
@@ -50,8 +50,10 @@
 //!    `ItemError::Unsupported` にする）
 //! 5. write_enabled(受付)off → [`WriteRejection::WritesDisabled`] +
 //!    write_audit に `suppressed_disabled`
-//! 6. レート制限 would_exceed → [`WriteRejection::RateLimited`] + キー
-//!    trip + `rate_limit_tripped` 記録
+//! 6. **生存信号の上限だけ**(API キーの単発の書込みで、タグが生存信号のとき。
+//!    タグごとに 1 秒に 2 回)→ [`WriteRejection::RateLimited`]。キーは止めず、
+//!    拒否の表に `rate_limited` としてまとめて残す。通常の書込みには頻度の上限が
+//!    無く(2026-12-16 オーナー決定)、この関門は何もしない
 //! 7. 値変換: まず [`RequestedValue`] の種別と data_type の対称性を検査する
 //!    (bit タグには bool のみ、数値タグには数値のみ、string タグには文字列
 //!    のみ - 暗黙の型変換はしない。2026-08-06 追加、§4.2 の「タグ種別を
@@ -86,7 +88,7 @@
 //!   書き込みは他の接続とまったく同じ応答形になる。
 //! - **実機向けの護りは一切変わらない**: per-tag `writable`(gate 2)、
 //!   API キーの `write` スコープ(呼び出し元)、実効 enabled(gate 3)、
-//!   プロトコル(gate 4)、`write_enabled`(gate 5)、レート制限とトリップ
+//!   プロトコル(gate 4)、`write_enabled`(gate 5)、生存信号の上限
 //!   (gate 6)、値変換・レンジ検査(gate 7)、log-before-write(gate 8)は
 //!   シミュレーション書き込みにもそのまま適用される。変わったのは
 //!   「シミュレーション中は拒否」の1段だけ。
@@ -104,7 +106,7 @@
 //! ### T15-4: gate 8 は broker セッションを新規に張らない(no-spawn peek)
 //!
 //! gate 8 に達するまでの区間(レジストリからのタグ/接続行の再読み込み、
-//! 監査行 insert、レート制限の record など)はすべて `.await` を含み、
+//! 監査行 insert など)はすべて `.await` を含み、
 //! `CollectionController::stop()` の `stop_and_join`(収集停止時に broker
 //! セッションを止めて join する)と時間的に競合しうる。外側の gate
 //! (`CollectionNotRunning`)は `execute_write` 呼び出し**前**の一点で
@@ -123,11 +125,9 @@
 //! [`WriteRejection::WriteFailed`] で fail closed する
 //! (`crate::broker_glue::HubSessions::write_handle_for`の doc comment参照)。
 //!
-//! gate 6 の「would_exceed」判定(peek)と、gate 8 直前の実際の
-//! `record`(消費)は別々のロック区間 - 「ゲート通過後・物理書き込み前」の
-//! 意味論を守るため、gate 7(値変換・拒否になりうる)の**後**、gate 8 の
-//! broker 呼び出しの**前**に record する(`crate::write_rate` のモジュール
-//! doc comment参照)。
+//! gate 6 は生存信号の専用の上限だけ。通常の書込み(手動・SCADA の action・
+//! ハンドシェイク)には Hub の頻度の上限が無い(2026-12-16 オーナー決定)。
+//! 書込みの意味を知っているのは書き手なので、頻度の責任は書き手が持つ。
 //!
 //! ## T20 ①a: 文字列タグへの書き込み(docs/hub/banto-hub-t20-design.md §3.1、案A)
 //!
@@ -220,20 +220,16 @@
 //! 後者は接続ごとの送信時の検査になる。
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use banto_broker::{WriteExpectation, WriteGeneration};
 use banto_core::BantoError;
 use banto_driver_api::{ItemError, TagKind, TagSpec, Value, WriteItem};
 use banto_plc::DataType;
 use banto_plc_write::StringEncoding;
-use banto_server::ServerEvent;
 use banto_tags::{unscale, Scaling, PLC_TAG_KIND, STRING_DATA_TYPE};
 use serde_json::json;
-use tokio::sync::broadcast;
-use tokio::sync::Mutex as AsyncMutex;
 
-use crate::api_keys::{ApiKeyContext, ApiKeysService};
+use crate::api_keys::ApiKeyContext;
 use crate::audit::AuditActor;
 use crate::computed::upsert_retained_value;
 use crate::controller::{CollectionController, CollectionState, RunMode};
@@ -243,7 +239,6 @@ use crate::write_audit::{
     WriteAuditService, WriteRejectionReason,
 };
 use crate::write_control::WriteControl;
-use crate::write_rate::WriteRateLimiter;
 use crate::write_target::{AdminWriteConnection, AdminWriteScaling, AdminWriteTarget};
 use banto_broker::WriteTargetFingerprint;
 
@@ -262,12 +257,9 @@ impl ExternalChannel {
 /// #1280(docs/hub/hub-manual-write-design.md §4.2): 書き込みの呼び手。
 ///
 /// 関門 1〜3・5・6(このモジュールの doc の gate 1〜5・7・8)は呼び手で変わらない。
-/// 違うのは 2 つだけ:
+/// 頻度の上限はどちらにも無い(2026-12-16 オーナー決定。生存信号の専用の上限は `ApiKey` の
+/// 単発だけ)。違うのは次の 1 つ:
 ///
-/// - **レート制限**(§6): どちらも同じ `WriteRateLimiter` に数える。超えたとき、
-///   `ApiKey` はキーを止め(`api_keys.trip`)、`rate_limit_tripped` の行を残す(今までと
-///   同じ)。`AdminUi` は止めるキーが無いので `trip` を呼ばず、`action = 'write'`・
-///   `result = 'suppressed_rate_limited'` の行だけを残す。どちらも `RateLimited` を返す。
 /// - **監査の列**(§5): `ApiKey` は `channel` と `api_key_*`、`AdminUi` は
 ///   `channel = 'admin_ui'` と `actor_*`(要求の `AuditActor` をそのまま写す)。
 ///   定義上の拒否(`rejected`)も、`ApiKey` は拒否の表でまとめ、`AdminUi` は 1 件ごとに
@@ -290,11 +282,6 @@ pub enum WritePrincipal<'a> {
         expected_target: &'a str,
     },
 }
-
-/// #1280: 管理 UI の書き込みがレート制限を超えたときの `suppressed_rate_limited` の行の
-/// `detail`(API キーを止めないことを残す)。
-const ADMIN_UI_RATE_LIMITED_DETAIL: &str =
-    "レート制限を超過したため書き込みませんでした(管理画面の書き込みは API キーを止めません)";
 
 impl WritePrincipal<'_> {
     /// 監査の行の主体。
@@ -527,7 +514,7 @@ pub enum WriteRejection {
     UnsupportedProtocol,
     /// gate 5: 書き込み受付 off(REST: 503, gRPC: FAILED_PRECONDITION)。
     WritesDisabled,
-    /// gate 6: レート制限超過(REST: 429, gRPC: RESOURCE_EXHAUSTED)。
+    /// gate 6: 生存信号の上限の超過(REST: 429, gRPC: RESOURCE_EXHAUSTED)。通常の書込みでは起きない。
     RateLimited,
     /// body/request の値が型として受理できない、または文字列タグ
     /// (REST: 422, gRPC: INVALID_ARGUMENT)。
@@ -574,14 +561,14 @@ pub enum WriteRejection {
     BatchAborted,
     /// T20-3a(2026-09-05 監査対応): バッチ内に同じ外部名が2回以上現れた
     /// (=同じタグに2つの値を書けと言われた・どちらが最終値か曖昧なユーザー
-    /// 誤り)。DB にもレート制限にも一切触れない、最も安価な事前ゲートで
+    /// 誤り)。DB にも監査にも一切触れない、最も安価な事前ゲートで
     /// 全エントリを拒否する([`execute_write_batch`]のモジュール doc
     /// comment「契約」の0番参照)。値は重複していた外部名そのもの。
     /// `execute_write`(単票)からは絶対に返らない([`BatchAborted`]と同じ
     /// 理由でREST/gRPCの変換に `unreachable!` を置く)。
     DuplicateTagInBatch(String),
     /// #954: バッチのエントリ数が [`MAX_BATCH_WRITE_ENTRIES`] を超えた。
-    /// DB・監査・レート制限のどれにも触れずに全エントリを拒否する
+    /// DB・監査のどれにも触れずに全エントリを拒否する
     /// ([`execute_write_batch`] の最初のゲート。transport 側の入口検査(スコープ検査より前、
     /// `execute_write`(単票)からは絶対に返らない。
     BatchTooLarge,
@@ -609,14 +596,8 @@ pub struct WriteDeps<'a> {
     /// `GrpcService::new` behavior; production wiring supplies the controller
     /// so stopped writes fail closed before any broker ensure/spawn path.
     pub collection_controller: Option<&'a CollectionController>,
-    pub api_keys: &'a ApiKeysService,
     pub write_audit: &'a WriteAuditService,
     pub write_control: &'a WriteControl,
-    /// タグ毎+全体の2段レート制限(設計 §6-4)。複数リクエストが並行して
-    /// 飛んでくるため`tokio::sync::Mutex`で包んで共有する - `crate::rest`の
-    /// `WriteState`のモジュール doc comment参照。
-    pub rate_limiter: &'a AsyncMutex<WriteRateLimiter>,
-    pub events: &'a broadcast::Sender<ServerEvent>,
 }
 
 /// 値変換ゲート(§6 実装指示 §5の7番「範囲チェックで422」)の数値範囲検査。
@@ -749,7 +730,7 @@ fn map_registry_error(err: BantoError) -> WriteRejection {
 /// 保つ必要があり、gate 7 の実行タイミングを呼び出し元に委ねるため)。
 ///
 /// 単票・バッチの両方がこれを組み立ててから先へ進む - ここまでの区間は
-/// **DB からの読み取りのみ**で、監査 insert・レート制限の trip/record・
+/// **DB からの読み取りのみ**で、監査 insert・
 /// broker への書き込みはまだ一切発生していない。
 struct ResolvedWrite {
     set: WriteSet,
@@ -1253,7 +1234,7 @@ pub(crate) mod test_hooks {
 }
 
 /// 書き込みゲート1〜4・値型 present の本体(このモジュールの doc comment
-/// 参照)。**副作用は一切無い**(監査行 insert・レート制限の trip/record・
+/// 参照)。**副作用は一切無い**(監査行 insert・
 /// broker への書き込みのいずれも行わない - DB からの読み取り
 /// [`read_write_set`]のみ)。T20-3a(docs/hub/banto-hub-t20-design.md
 /// §3.3)でバッチの事前ゲート all-or-nothing を実現するために
@@ -1262,7 +1243,7 @@ pub(crate) mod test_hooks {
 ///
 /// **gate 7(値変換・[`convert_value`])はここに含まない**(2026-09-05
 /// 監査対応)。理由: 単票 [`execute_write`] の元実装は gate 7 を gate 5
-/// (受付トグル)・gate 6(レート制限)の**後**で行っており、「write_control
+/// (受付トグル)・gate 6 の**後**で行っており、「write_control
 /// off ＋ 型不一致の値」は 422(型エラー)ではなく 503(writes_disabled)を
 /// 返す。gate 7 を副作用の無いゲートとして早出しした最初の実装
 /// (T20-3a 初版)はこの順序を壊し、単票の外部挙動を変えてしまっていた
@@ -1347,7 +1328,7 @@ async fn resolve_write_target(
     // `writable == false` が、banto_tags 側で computed タグには常に
     // `writable = false` を強制する登録時検証と噛み合って、§4.2 表の
     // 「書き込み: 不可(値は式が決まる)」を特別扱いなしに成立させている。
-    // writable opt-in・write スコープ・レート制限・write_enabled・監査は
+    // writable opt-in・write スコープ・write_enabled・監査は
     // `internal` タグにもそのまま一様に適用する - タグ種別で緩めない保守的
     // な一様ルール(プロトコルゲートだけがタグ種別で分岐する唯一の例外)。
     let set = read_write_set(deps.manager, tag_id, collection_mode).await?;
@@ -1798,76 +1779,24 @@ async fn execute_write_gated(
         _ => None,
     };
 
-    // gate 6: レート制限(peek のみ - 実際の消費は gate 7 通過後)。
-    // gate 7 より**前** - 元実装と同じ順序。
+    // gate 6: 生存信号の専用の上限だけ(通常の書込みには頻度の上限が無い。2026-12-16
+    // オーナー決定、モジュール doc 参照)。
     //
-    // #1502 段 1b(§5): 生存信号は通常の窓に数えず(peek も record もしない)、専用の上限
-    // (タグごとに 1 秒で 2 回)で、確かめと枠の確保を 1 つのロックの中で行う。取った枠は
-    // この後の関門で断っても返さない。超えたときの扱い(429・`trip`・`rate_limit_tripped`)は
-    // 通常と同じ下の分岐。
-    let now = Instant::now();
-    let would_exceed = if heartbeat_writer.is_some() {
-        !deps.write_audit.heartbeats().try_reserve(resolved.tag_id)
-    } else {
-        let mut limiter = deps.rate_limiter.lock().await;
-        limiter.would_exceed(resolved.tag_id, now)
-    };
-    if would_exceed {
-        // #1280(§6): 管理 UI の書き込みは止める API キーが無い。`trip` を呼ばず、
-        // `rate_limit_tripped` の行も残さない(`suppressed_rate_limited` の行だけ)。
-        let WritePrincipal::ApiKey { ctx, .. } = principal else {
-            let row = WriteAuditRow::new(
-                principal.audit(),
+    // #1502 段 1b(§5): タグごとに 1 秒で 2 回。確かめと枠の確保を 1 つのロックの中で行う。
+    // 取った枠はこの後の関門で断っても返さない。超えたら 429 で断り、キーは止めない。
+    // 生存信号は成功を 1 件ずつ監査に残さない特別な書込みなので、超過は拒否の表に
+    // `rate_limited` として 60 秒に 1 行(件数つき)でまとめる。
+    if let (Some(ctx), WritePrincipal::ApiKey { channel, .. }) = (heartbeat_writer, principal) {
+        if !deps.write_audit.heartbeats().try_reserve(resolved.tag_id) {
+            deps.write_audit.record_rejection_claimed(
+                rejecting_key(ctx, channel),
                 resolved.tag_id,
-                resolved.tag_name.clone(),
-                WriteAuditAction::Write,
-                WriteAuditResult::SuppressedRateLimited,
-            )
-            .with_value_requested_opt(resolved.requested.as_audit_value())
-            .with_value_requested_text(resolved.requested.as_audit_text())
-            .with_claim(&claim)
-            .with_detail(ADMIN_UI_RATE_LIMITED_DETAIL);
-            if let Err(err) = deps.write_audit.insert_row(&row).await {
-                eprintln!(
-                    "banto-hub: 書き込み監査(suppressed_rate_limited、管理画面)の記録に失敗しました: {err}"
-                );
-            }
+                &resolved.tag_name,
+                WriteRejectionReason::RateLimited,
+                &claim,
+            );
             return Err(WriteRejection::RateLimited);
-        };
-        let trip_result = deps.api_keys.trip(ctx.id).await;
-        let detail = match trip_result {
-            Ok(_) => "レート制限を超過したため API キーをトリップしました".to_string(),
-            Err(err) => {
-                format!("レート制限を超過しましたが、API キーのトリップに失敗しました: {err}")
-            }
-        };
-        let row = WriteAuditRow::new(
-            principal.audit(),
-            resolved.tag_id,
-            resolved.tag_name.clone(),
-            WriteAuditAction::RateLimitTripped,
-            WriteAuditResult::SuppressedRateLimited,
-        )
-        .with_value_requested_opt(resolved.requested.as_audit_value())
-        .with_value_requested_text(resolved.requested.as_audit_text())
-        .with_claim(&claim)
-        .with_detail(detail);
-        if let Err(err) = deps.write_audit.insert_row(&row).await {
-            eprintln!("banto-hub: 書き込み監査(rate_limit_tripped)の記録に失敗しました: {err}");
         }
-        // collect_events には書かない(T2-4 の設計判断、`crate::rest`の
-        // 元コメント参照) - 管理 UI 向けの SSE のみで通知する。
-        let _ = deps.events.send(ServerEvent::Notice {
-            level: "warning".to_string(),
-            message: format!(
-                "書き込みレート制限を超過したため API キー '{}' をトリップしました(タグ: {tag})",
-                ctx.name
-            ),
-        });
-        let _ = deps.events.send(ServerEvent::ResourceChanged {
-            resource: "api_keys".to_string(),
-        });
-        return Err(WriteRejection::RateLimited);
     }
 
     // gate 7: 値変換(元の位置 - gate 5/6 の後)。
@@ -1900,7 +1829,6 @@ async fn execute_write_gated(
     //
     // #1502 段 1b(§4.2): 生存信号は書く前の行を作らない(成功の行を残さないので)。
     // 書いた後に、節目か失敗のときだけ 1 行を足す(下の `record_heartbeat_outcome`)。
-    // 通常の窓の record もしない(§5)。
     let audit_id = if heartbeat_writer.is_some() {
         None
     } else {
@@ -1922,13 +1850,6 @@ async fn execute_write_gated(
             }
         };
         *audit_id_out = Some(audit_id);
-
-        // record はゲート通過後・物理書き込み前(§6 実装指示、
-        // `crate::write_rate` のモジュール doc comment 参照)。
-        {
-            let mut limiter = deps.rate_limiter.lock().await;
-            limiter.record(resolved.tag_id, now);
-        }
         Some(audit_id)
     };
 
@@ -2076,10 +1997,7 @@ pub struct BatchEntryOutcome {
 /// 0. **重複タグは全体拒否**(2026-09-05 監査対応): 同じバッチ内に同じ
 ///    外部名が2回以上現れたら、DB へは一切触れずに全エントリを拒否する
 ///    ([`WriteRejection::DuplicateTagInBatch`])。レシピで同一タグに2つの
-///    値を書くのは曖昧(どちらが最終値か不定)なユーザー誤りであり、かつ
-///    これを禁止すると「1バッチ内で同じタグの `record` が複数回起きる」
-///    ケースが構造的に無くなるため、gate 6(レート制限)peek の粒度問題
-///    (後述)も解消される。
+///    値を書くのは、どちらが最終値か決まらないユーザー誤りであるため。
 /// 1. **collection-running チェックは1回**(バッチ全体で)。停止中なら
 ///    全エントリを [`WriteRejection::CollectionNotRunning`] にして返す -
 ///    1件も書かない。
@@ -2095,27 +2013,20 @@ pub struct BatchEntryOutcome {
 /// 3. **gate 5(write_control off)は全エントリで1回だけ判定**: off なら
 ///    全エントリを拒否する。各エントリに単票と同じ流儀で
 ///    `suppressed_disabled` 監査行を残す(1件も PLC へ書かない)。
-/// 4. **gate 6(レート制限)は全エントリを先に peek**(peek だけ、この時点
-///    では `record` しない): 1件でも would_exceed なら API キーを1回だけ
-///    trip し、**全エントリを拒否**する(would_exceed だった当該エントリ
-///    にのみ `rate_limit_tripped` 監査行を残す - 単票が「その1件が
-///    トリップの原因になった」ときだけ監査するのと同じ意味論をバッチへ
-///    一般化した)。項目0の重複禁止によりバッチ内で同じ tag_id が複数回
-///    peek されることは無いので、この peek は単票の逐次呼び出しと同じ
-///    精度を保つ。
-/// 5. **gate 8(commit)は同一接続=1ジョブ、`record` は per-entry**:
+/// 4. **gate 6 は何もしない**: まとめ書きには頻度の上限の判定が無い(2026-12-16
+///    オーナー決定。生存信号の上限も単票の API キーの書込みだけ)。
+/// 5. **gate 8(commit)は同一接続=1ジョブ**:
 ///    事前ゲートで照合したタグ・接続の行だけを使う。単票と同じく、各エントリの
-///    `insert_pending` 監査が成功した**直後**(物理書き込みを試みる**前**)
-///    に、そのエントリの分だけ `record` する。internal タグは単票と同じ
+///    `insert_pending` 監査が成功した**直後**に物理書き込みを試みる。internal タグは単票と同じ
 ///    `write_internal_tag` を1件ずつ、PLC タグは接続 id ごとにグルーピング
-///    し、グループ内で `insert_pending` 成功のたびに record したエントリ
+///    し、グループ内で `insert_pending` が成功したエントリ
 ///    だけを集めて [`build_plc_write_item`] で組み立てた
 ///    `Vec<WriteItem>` を `BrokerHandle::write_checked` へ**1回**渡す →
 ///    返ってきた `Vec<Result<(), ItemError>>`(入力順)を各エントリへ割り当てて
 ///    `set_result` で確定する。broker セッションが無い接続は、そのグループ
 ///    の全エントリを単票と同じ fail-closed(`WriteFailed`)にする(この
-///    エントリ達はすでに record 済み - 単票が broker 呼び出し失敗時も
-///    record 済みのまま戻すのと同じ)。
+///    エントリ達はすでに `insert_pending` 済みで、`set_result` で失敗として確定する -
+///    単票が broker 呼び出し失敗時にそうするのと同じ)。
 /// 6. **per-entry 結果を入力順で返す**。
 ///
 /// 一括は API キーだけを受ける。生存信号のタグも通常の書き込みとして照合する。
@@ -2126,7 +2037,7 @@ pub async fn execute_write_batch(
     entries: Vec<(String, Option<RequestedValue>)>,
 ) -> Vec<BatchEntryOutcome> {
     // -1. 件数上限(#954、多層防御)。transport の入口検査(REST/MCP)を通った後は
-    // 到達しないはずだが、他の呼び出し元が増えても DB・監査・レート制限に
+    // 到達しないはずだが、他の呼び出し元が増えても DB・監査に
     // 一切触れずに全件を断る。
     if entries.len() > MAX_BATCH_WRITE_ENTRIES {
         return entries
@@ -2139,7 +2050,7 @@ pub async fn execute_write_batch(
     }
 
     // 0. 重複タグ検出(2026-09-05 監査対応、このモジュール doc comment
-    // 「契約」の0番参照)。DB にもレート制限にも一切触れない、最も安価な
+    // 「契約」の0番参照)。DB にも監査にも一切触れない、最も安価な
     // 事前ゲート - 同じ外部名が2回以上現れたら全エントリを拒否する。
     // 重複していたタグには理由を特定できる
     // [`WriteRejection::DuplicateTagInBatch`]、それ以外は
@@ -2269,62 +2180,8 @@ pub async fn execute_write_batch(
             .collect();
     }
 
-    // 4. gate 6: 全エントリの tag を先に peek する(record はまだしない)。
-    let now = Instant::now();
-    let exceeded: Vec<bool> = {
-        let mut limiter = deps.rate_limiter.lock().await;
-        prepared
-            .iter()
-            .map(|p| limiter.would_exceed(p.tag_id, now))
-            .collect()
-    };
-    if exceeded.iter().any(|&x| x) {
-        let trip_result = deps.api_keys.trip(ctx.id).await;
-        let detail = match trip_result {
-            Ok(_) => "レート制限を超過したため API キーをトリップしました".to_string(),
-            Err(err) => {
-                format!("レート制限を超過しましたが、API キーのトリップに失敗しました: {err}")
-            }
-        };
-        for (p, &was_exceeded) in prepared.iter().zip(&exceeded) {
-            if !was_exceeded {
-                continue;
-            }
-            let row = WriteAuditRow::new(
-                AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
-                p.tag_id,
-                p.tag_name.clone(),
-                WriteAuditAction::RateLimitTripped,
-                WriteAuditResult::SuppressedRateLimited,
-            )
-            .with_value_requested_opt(p.value.as_audit_value())
-            .with_value_requested_text(p.value.as_audit_text())
-            .with_detail(detail.clone());
-            if let Err(err) = deps.write_audit.insert_row(&row).await {
-                eprintln!(
-                    "banto-hub: 書き込み監査(rate_limit_tripped、バッチ)の記録に失敗しました: {err}"
-                );
-            }
-        }
-        let _ = deps.events.send(ServerEvent::Notice {
-            level: "warning".to_string(),
-            message: format!(
-                "書き込みレート制限を超過したため API キー '{}' をトリップしました(バッチ書き込み)",
-                ctx.name
-            ),
-        });
-        let _ = deps.events.send(ServerEvent::ResourceChanged {
-            resource: "api_keys".to_string(),
-        });
-        return prepared
-            .into_iter()
-            .map(|p| BatchEntryOutcome {
-                tag: p.tag_name,
-                result: Err(WriteRejection::RateLimited),
-            })
-            .collect();
-    }
-    // まだ record しない。各項目の insert_pending 成功直後にだけ消費する。
+    // 4. gate 6: まとめ書きには頻度の上限の判定が無い(2026-12-16 オーナー決定)。
+    // 生存信号の上限は単票の API キーの書込みだけ。
 
     // 5. gate 8 commit: internal は1件ずつ、PLC は接続 id ごとにグルーピング。
     let mut outcomes: Vec<Option<BatchEntryOutcome>> = vec![None; prepared.len()];
@@ -2377,12 +2234,6 @@ pub async fn execute_write_batch(
                 continue;
             }
         };
-        // record は単票と同じタイミング: insert_pending 成功直後・
-        // 物理書き込みの直前(このモジュール doc comment「契約」の5番参照)。
-        {
-            let mut limiter = deps.rate_limiter.lock().await;
-            limiter.record(p.tag_id, now);
-        }
         let outcome = write_internal_tag(
             deps,
             &p.entry,
@@ -2430,15 +2281,6 @@ pub async fn execute_write_batch(
             .with_value_requested_text(p.value.as_audit_text());
             match deps.write_audit.insert_pending(&pending_row).await {
                 Ok(audit_id) => {
-                    // record は単票と同じタイミング: insert_pending 成功
-                    // 直後・物理書き込みの直前(このモジュール doc comment
-                    // 「契約」の5番参照) - グループ全体の handle.write では
-                    // なく、このエントリの insert_pending が成功した時点で
-                    // 個別に record する。
-                    {
-                        let mut limiter = deps.rate_limiter.lock().await;
-                        limiter.record(p.tag_id, now);
-                    }
                     committed.push((i, audit_id));
                 }
                 Err(err) => {

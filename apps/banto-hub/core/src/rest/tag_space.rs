@@ -8,17 +8,17 @@
 //! 外から使われるパス（`crate::rest::X`）は親の re-export で保つ。
 
 use super::{
-    api_key_rejection_response, api_key_verdict, bearer_token, broadcast,
-    connections_with_collected_groups, effective_simulation_for_tag, extract_ws_protocol_token,
-    forbidden_response, get, json, middleware, post, session_token_cannot_write_response,
-    unauthorized_response, v1_events, v1_write_value, v1_write_values_batch, value_source_for_tag,
-    ApiError, ApiKeyContext, ApiKeysService, ApplyReport, Arc, AsyncMutex, AuditEntry,
-    AuditLogService, AuthState, BantoError, BrokerConnectionStatus, CollectionController,
-    CollectionState, CollectionStatus, CollectorManager, ComputedEngine, ConnectionStatus, Db,
-    Deserialize, Extension, HubSettingsExt, IntoResponse, Json, ListParams, Method, MqttPublisher,
-    Path, Query, Response, Router, RunMode, Serialize, ServerEvent, SettingsService,
-    SinkStatusSnapshot, SinkStatusStore, State, StatusCode, SystemInfoSampler, SystemInfoSnapshot,
-    TagEntry, TagMap, ToSchema, WriteAuditService, WriteControl, WriteRateLimiter, WriteState,
+    api_key_rejection_response, api_key_verdict, bearer_token, connections_with_collected_groups,
+    effective_simulation_for_tag, extract_ws_protocol_token, forbidden_response, get, json,
+    middleware, post, session_token_cannot_write_response, unauthorized_response, v1_events,
+    v1_write_value, v1_write_values_batch, value_source_for_tag, ApiError, ApiKeyContext,
+    ApiKeysService, ApplyReport, Arc, AuditEntry, AuditLogService, AuthState, BantoError,
+    BrokerConnectionStatus, CollectionController, CollectionState, CollectionStatus,
+    CollectorManager, ComputedEngine, ConnectionStatus, Db, Deserialize, Extension, HubSettingsExt,
+    IntoResponse, Json, ListParams, Method, MqttPublisher, Path, Query, Response, Router, RunMode,
+    Serialize, SettingsService, SinkStatusSnapshot, SinkStatusStore, State, StatusCode,
+    SystemInfoSampler, SystemInfoSnapshot, TagEntry, TagMap, ToSchema, WriteAuditService,
+    WriteControl, WriteState,
 };
 use crate::api_keys::HubScopeChecks;
 
@@ -1385,16 +1385,7 @@ pub(super) fn tag_space_router(
     audit: AuditLogService,
     write_control: Arc<WriteControl>,
     write_audit: WriteAuditService,
-    events: broadcast::Sender<ServerEvent>,
     mqtt: Arc<MqttPublisher>,
-    // T4（設計 §5.4 実装指示「二重実装は絶対に不可」）: `crate::grpc::GrpcService`
-    // と**同じ** `Arc` を受け取る - ここで新規に構築しない。書き込みゲート
-    // (`crate::write_path::execute_write`)を REST/gRPC で共有していても、
-    // レート制限のバジェット(`crate::write_rate::WriteRateLimiter`)が別
-    // インスタンスなら「タグ毎+全体の書き込み上限」が実質2倍緩む抜け道に
-    // なる - 呼び出し元（[`api_router`]）が1個だけ構築し、REST・gRPC 両方の
-    // `WriteState`/`GrpcService` へ同じ `Arc` を配る。
-    rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     enforce_collection_state: bool,
     // T19 S3-b（docs/hub/banto-hub-t19-design.md §3.9、UX-46）: `GET
     // /api/v1/status` の `system` のため - `admin_status_router`/
@@ -1425,11 +1416,8 @@ pub(super) fn tag_space_router(
     let write_state = WriteState {
         manager: manager.clone(),
         collection_controller: enforce_collection_state.then_some(controller.clone()),
-        api_keys,
         write_audit,
         write_control,
-        rate_limiter,
-        events,
     };
 
     let read_router = Router::new()

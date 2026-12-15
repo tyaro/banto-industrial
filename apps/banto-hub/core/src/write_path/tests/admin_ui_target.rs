@@ -16,21 +16,18 @@ use banto_driver_api::{
 use banto_tags::{
     CollectionGroupInput, CollectionGroupService, PlcConnectionInput, TagInput, TagService,
 };
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 use super::test_hooks::pause_after_verify;
 use super::{
     admin_write_target, execute_write, RequestedValue, WriteDeps, WriteMeta, WritePrincipal,
     WriteRejection,
 };
-use crate::api_keys::ApiKeysService;
 use crate::audit::AuditActor;
 use crate::broker_glue::{BrokerSimRegistry, HubDrivers, HubSessions};
 use crate::hub::CollectorManager;
 use crate::test_support::FakePlcDriver;
 use crate::write_audit::WriteAuditService;
 use crate::write_control::WriteControl;
-use crate::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 
 /// 偽のセッションが受け取った 1 件(どの `unit_id` のセッションに、どの番地へ、どの値)。
 #[derive(Debug, Clone, PartialEq)]
@@ -144,11 +141,8 @@ struct Env {
     pool: sqlx::SqlitePool,
     manager: Arc<CollectorManager>,
     seen: Arc<Mutex<Vec<Seen>>>,
-    api_keys: ApiKeysService,
     write_audit: WriteAuditService,
     write_control: WriteControl,
-    rate_limiter: AsyncMutex<WriteRateLimiter>,
-    events: broadcast::Sender<banto_server::ServerEvent>,
     conn_id: i64,
     /// 数値のタグ(`40001`、生 0〜1000 ↔ 工学値 0〜100)。
     tag_id: i64,
@@ -162,11 +156,8 @@ impl Env {
         WriteDeps {
             manager: &self.manager,
             collection_controller: None,
-            api_keys: &self.api_keys,
             write_audit: &self.write_audit,
             write_control: &self.write_control,
-            rate_limiter: &self.rate_limiter,
-            events: &self.events,
         }
     }
 
@@ -354,11 +345,8 @@ async fn env() -> Env {
         pool: pool.clone(),
         manager,
         seen,
-        api_keys: ApiKeysService::new(pool.clone()),
         write_audit: WriteAuditService::new(pool.clone()),
         write_control: WriteControl::new(true),
-        rate_limiter: AsyncMutex::new(WriteRateLimiter::new(WriteRateLimitConfig::default())),
-        events: broadcast::channel(16).0,
         conn_id: conn.id,
         tag_id: numeric.id,
         string_tag_id: string.id,

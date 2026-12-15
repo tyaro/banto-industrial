@@ -332,7 +332,7 @@ pub(super) struct WriteLogEntry {
     ts_ms: i64,
     /// 変更の番号（続きの位置。大きいほど新しい版）。
     change_seq: i64,
-    /// `write`・`rate_limit_tripped`。
+    /// `write`・過去の `rate_limit_tripped`（2026-12-16 から新しくは書かない）。
     action: String,
     /// `ok`・`failed`・`uncertain`・`rejected`・`suppressed_disabled`・`suppressed_rate_limited`。
     result: String,

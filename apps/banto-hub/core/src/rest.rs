@@ -151,7 +151,6 @@ use crate::users::{Role, UsersService};
 use crate::value_source::{effective_simulation_for_tag, value_source_for_tag};
 use crate::write_audit::{WriteAuditEntry, WriteAuditService};
 use crate::write_control::{WriteControl, WriteControlChange};
-use crate::write_rate::WriteRateLimiter;
 
 // --- shared helpers -------------------------------------------------------
 //
@@ -783,11 +782,6 @@ fn api_router_with_controller_mode(
     // または各テストのセットアップで一度だけ構築する）。`/api/grpc-settings`
     // の `PUT` がこの `GrpcServer::apply` を呼んで即時適用する。
     grpc_server: Arc<crate::grpc::GrpcServer>,
-    // T4（実装指示「二重実装は絶対に不可」）: `crate::grpc::GrpcService` の
-    // 構築にも**同じ** `Arc` を渡すこと(呼び出し元の責務) -
-    // `tag_space_router` のフィールド doc comment参照。ここで新規に
-    // 構築すると REST/gRPC でレート制限のバジェットが分裂してしまう。
-    rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     // 互換ルーター（`api_router`、自前の `CollectionController` を内部で
     // 作る既存の埋め込み先/テスト向け）として組み立てるか。
     //
@@ -946,16 +940,13 @@ fn api_router_with_controller_mode(
         ))
         // #1280: 管理画面からの手動書き込み（セッションだけ・Editor 以上、CSRF の内側）。
         // 外部の口（`tag_space_router` の `WriteState`）と同じ `manager`・`write_control`・
-        // `write_audit`・`rate_limiter`（レート制限を口をまたいで数える、設計 §6）。
+        // `write_audit`。
         .merge(admin_write::admin_write_router(
             WriteState {
                 manager: manager.clone(),
                 collection_controller: (!legacy_compat_router).then_some(controller.clone()),
-                api_keys: api_keys.clone(),
                 write_audit: write_audit.clone(),
                 write_control: write_control.clone(),
-                rate_limiter: rate_limiter.clone(),
-                events: events.clone(),
             },
             auth.clone(),
             audit.clone(),
@@ -1039,7 +1030,6 @@ fn api_router_with_controller_mode(
             api_keys.clone(),
             write_audit.clone(),
             write_control.clone(),
-            rate_limiter.clone(),
             events.clone(),
             // 外部 DB 連携 S4: `sink_admin_router`（下）でも使うため
             // `.clone()`にする（従来は最後の使用箇所だったので bare move
@@ -1134,9 +1124,7 @@ fn api_router_with_controller_mode(
             audit,
             write_control,
             write_audit,
-            events,
             mqtt,
-            rate_limiter,
             !legacy_compat_router,
             system_info,
             sink_status,
@@ -1290,7 +1278,6 @@ pub fn api_router_with_controller(
     write_audit: WriteAuditService,
     mqtt: Arc<MqttPublisher>,
     grpc_server: Arc<crate::grpc::GrpcServer>,
-    rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     // T16-2 第三スライス: `api_router_with_controller_mode`のフィールド doc
     // comment 参照。
     profile_id: String,
@@ -1313,7 +1300,6 @@ pub fn api_router_with_controller(
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         false,
         profile_id,
     )
@@ -1340,7 +1326,6 @@ pub fn api_router(
     write_audit: WriteAuditService,
     mqtt: Arc<MqttPublisher>,
     grpc_server: Arc<crate::grpc::GrpcServer>,
-    rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     // T16-2 第三スライス: `api_router_with_controller_mode`のフィールド doc
     // comment 参照。
     profile_id: String,
@@ -1366,7 +1351,6 @@ pub fn api_router(
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         true,
         profile_id,
     )

@@ -64,7 +64,6 @@ use banto_hub_core::stream::StreamRevalidationTiming;
 use banto_hub_core::users::UsersService;
 use banto_hub_core::write_audit::WriteAuditService;
 use banto_hub_core::write_control::WriteControl;
-use banto_hub_core::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 use banto_plc::slmp::address::SlmpDevice;
 use banto_plc_write::slmp::simulator::Simulator;
 use banto_server::{AuthState, Identity};
@@ -76,7 +75,6 @@ use banto_tstore::SystemClock;
 use serde_json::{json, Value as JsonValue};
 use sqlx::SqlitePool;
 use tokio::sync::broadcast;
-use tokio::sync::Mutex as AsyncMutex;
 use tonic::transport::Channel;
 use tower::ServiceExt;
 
@@ -288,9 +286,6 @@ async fn test_app_with(label: &str, revalidation: Option<StreamRevalidationTimin
     let write_audit_handle = write_audit.clone();
     let mqtt = Arc::new(banto_hub_core::mqtt::MqttPublisher::new(manager.clone()));
     let api_keys = ApiKeysService::new(pool.clone());
-    let rate_limiter = Arc::new(AsyncMutex::new(WriteRateLimiter::new(
-        WriteRateLimitConfig::default(),
-    )));
     let controller = Arc::new(CollectionController::new(manager.clone()));
     let status = controller
         .start(RunMode::Configured)
@@ -304,8 +299,6 @@ async fn test_app_with(label: &str, revalidation: Option<StreamRevalidationTimin
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     )
     .with_controller(controller.clone());
     let grpc_service = match revalidation {
@@ -338,7 +331,6 @@ async fn test_app_with(label: &str, revalidation: Option<StreamRevalidationTimin
         write_audit,
         mqtt,
         grpc_server.clone(),
-        rate_limiter,
         banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
 

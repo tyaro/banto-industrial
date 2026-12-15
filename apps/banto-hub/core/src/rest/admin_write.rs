@@ -4,7 +4,7 @@
 //!   （`target`）、書けるか（書けなければ `reason`）。何も書かない。
 //! - `POST /api/tags/{id}/write`: 本文 `{ "v", "expectedTarget", "correlationId"? }`。
 //!   `crate::write_path::execute_write` を `WritePrincipal::AdminUi` で呼ぶ（関門は外部の口と
-//!   同じ。違うのはレート制限と監査の列、それに書き込み先の照合だけ。`crate::write_path` の
+//!   同じ。違うのは監査の列、それに書き込み先の照合だけ。`crate::write_path` の
 //!   モジュール doc）。`on_behalf_of` は受けない（操作者は認証されたセッションそのもの）。
 //!
 //! 認可: セッションだけ（`require_session`）で、Editor 以上（`require_session_role`）。
@@ -58,11 +58,8 @@ fn deps(state: &WriteState) -> crate::write_path::WriteDeps<'_> {
     crate::write_path::WriteDeps {
         manager: state.manager.as_ref(),
         collection_controller: state.collection_controller.as_deref(),
-        api_keys: &state.api_keys,
         write_audit: &state.write_audit,
         write_control: state.write_control.as_ref(),
-        rate_limiter: state.rate_limiter.as_ref(),
-        events: &state.events,
     }
 }
 
