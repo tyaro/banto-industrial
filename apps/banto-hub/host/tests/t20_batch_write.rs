@@ -45,7 +45,6 @@ use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::UsersService;
 use banto_hub_core::write_audit::WriteAuditService;
 use banto_hub_core::write_control::WriteControl;
-use banto_hub_core::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 use banto_plc::slmp::address::SlmpDevice;
 use banto_plc_write::slmp::simulator::Simulator;
 use banto_server::{AuthState, Identity};
@@ -277,17 +276,12 @@ async fn test_app(label: &str) -> TestApp {
     let write_audit_handle = write_audit.clone();
     let mqtt = Arc::new(banto_hub_core::mqtt::MqttPublisher::new(manager.clone()));
     let api_keys = ApiKeysService::new(pool.clone());
-    let rate_limiter = Arc::new(tokio::sync::Mutex::new(WriteRateLimiter::new(
-        WriteRateLimitConfig::default(),
-    )));
     let grpc_service = GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     );
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
 
@@ -315,7 +309,6 @@ async fn test_app(label: &str) -> TestApp {
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
 
@@ -1053,21 +1046,18 @@ async fn writes_disabled_rejects_the_whole_batch_and_audits_each_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. レート制限
+// 6. 頻度の上限は無い(2026-12-16 オーナー決定)
 // ---------------------------------------------------------------------------
 
-/// タグ a を単票書き込みで per_tag_max(既定10)ちょうどまで消費させた後、
-/// `[a, b]` のバッチを送る - a は peek で既に超過、b は初めての書き込みだが
-/// 「1件でも超過なら全体拒否」でどちらも拒否される。監査は超過した a のみ
-/// (§3.3 の設計判断、`crate::write_path::execute_write_batch`のdoc
-/// comment参照)。
+/// タグ a を単票で 150 回書いた後でも、`[a, b]` のバッチは全部通る。キーは止まらず、
+/// 拒否の行も残らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rate_limit_exceeded_by_one_entry_rejects_the_whole_batch() {
-    let app = test_app("rate-limit-batch").await;
+async fn batches_are_never_limited_by_frequency() {
+    let app = test_app("no-rate-limit-batch").await;
     let sim = Simulator::start().await;
 
     let (group_id, group_name) = setup_connection(&app, "line1", sim.addr.port()).await;
-    let (tag_a, name_a) = create_tag(
+    let (_tag_a, name_a) = create_tag(
         &app,
         "line1",
         group_id,
@@ -1079,7 +1069,7 @@ async fn rate_limit_exceeded_by_one_entry_rejects_the_whole_batch() {
         true,
     )
     .await;
-    let (tag_b, name_b) = create_tag(
+    let (_tag_b, name_b) = create_tag(
         &app,
         "line1",
         group_id,
@@ -1093,15 +1083,14 @@ async fn rate_limit_exceeded_by_one_entry_rejects_the_whole_batch() {
     .await;
 
     app.write_control.enable();
-    let (key, _id) = common::legacy_key(
+    let (key, key_id) = common::legacy_key(
         &app.pool,
         "writer",
         &[&format!("write:{name_a}"), &format!("write:{name_b}")],
     )
     .await;
 
-    // 既定 per_tag_max=10: 単票で a をちょうど10件消費する。
-    for i in 0..10 {
+    for i in 0..150 {
         let (status, body) = v1_post(
             &app.router,
             &format!("/api/v1/values/{name_a}"),
@@ -1111,7 +1100,6 @@ async fn rate_limit_exceeded_by_one_entry_rejects_the_whole_batch() {
         .await;
         assert_eq!(status, StatusCode::OK, "seed write {i}: {body:?}");
     }
-    let audit_before = audit_row_count(&app.router, &app.admin_token).await;
 
     let (status, body) = v1_post(
         &app.router,
@@ -1127,34 +1115,28 @@ async fn rate_limit_exceeded_by_one_entry_rejects_the_whole_batch() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let writes = body["writes"].as_array().unwrap();
-    assert_eq!(writes[0]["ok"], false);
-    assert_eq!(writes[0]["error"], "rate_limited");
-    assert_eq!(writes[1]["ok"], false);
-    assert_eq!(writes[1]["error"], "rate_limited");
+    assert_eq!(writes[0]["ok"], true, "{body:?}");
+    assert_eq!(writes[1]["ok"], true, "{body:?}");
+    assert_eq!(sim.get_word(SlmpDevice::D, 100), 999);
+    assert_eq!(sim.get_word(SlmpDevice::D, 101), 1);
 
-    // tag b は1件も書かれていない(レジスタは初期値のまま)。
-    assert_eq!(sim.get_word(SlmpDevice::D, 101), 0);
-
-    // 監査: トリップの原因になった a には rate_limit_tripped が1行増える
-    // が、b には増えない(このモジュールの doc comment 参照)。
-    // 拒否の監査は周期の書き手が書く(#945 の総点検)。読む前に今すぐ 1 周期ぶん書く。
     app.write_audit
         .write_pending()
         .await
         .expect("write pending rejections");
-    let audit_after = audit_row_count(&app.router, &app.admin_token).await;
-    assert_eq!(audit_after, audit_before + 1);
-    let rows_b = audit_rows_for_tag(&app.router, &app.admin_token, tag_b).await;
-    assert!(
-        rows_b.is_empty(),
-        "tag b never exceeded on its own peek, so it should get no audit row: {rows_b:?}"
-    );
-    let rows_a = audit_rows_for_tag(&app.router, &app.admin_token, tag_a).await;
-    let tripped_for_a = rows_a
-        .iter()
-        .filter(|r| r["action"] == "rate_limit_tripped")
-        .count();
-    assert_eq!(tripped_for_a, 1);
+    let rejected: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM hub_write_audit WHERE result = 'rejected'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(rejected, 0);
+    let tripped: Option<String> =
+        sqlx::query_scalar("SELECT tripped_at FROM api_keys WHERE id = ?")
+            .bind(key_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(tripped, None, "the key is not tripped");
 
     sim.stop();
 }
@@ -1325,21 +1307,21 @@ async fn create_internal_tag(
     )
 }
 
-/// #1525: catalog に残った削除済みのタグは事前照合で拒否し、全件未消費。
+/// #1525: catalog に残った削除済みのタグは事前照合で拒否し、全件を中止する。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missing_tag_aborts_the_batch_without_consuming_the_rate_budget() {
-    check_internal_batch_budget(true).await;
+async fn a_missing_tag_aborts_the_whole_batch() {
+    check_internal_batch_entries(true).await;
 }
 
-/// commit 段階の監査失敗はその項目だけを拒否し、成功した項目の分だけ消費する。
+/// commit 段階の監査失敗はその項目だけを拒否し、ほかの項目は書く。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn record_only_happens_for_entries_that_actually_reach_insert_pending() {
-    check_internal_batch_budget(false).await;
+async fn an_audit_failure_rejects_only_that_entry() {
+    check_internal_batch_entries(false).await;
 }
 
 // どちらも scaling を設定した内部タグを単票・一括で書く。内部タグの catalog は
 // 実効 scaling が常に None なので、DB の設定値をそのまま比べると誤って拒否される。
-async fn check_internal_batch_budget(delete_tag: bool) {
+async fn check_internal_batch_entries(delete_tag: bool) {
     let app = test_app(if delete_tag {
         "missing-tag"
     } else {
@@ -1386,61 +1368,15 @@ async fn check_internal_batch_budget(delete_tag: bool) {
         .await
         .unwrap();
 
-    let (_p1, name_p1) = create_internal_tag(&app, group.id, group_name, "p1").await;
-    let (_p2, name_p2) = create_internal_tag(&app, group.id, group_name, "p2").await;
-    let (_p3, name_p3) = create_internal_tag(&app, group.id, group_name, "p3").await;
     let (tag_a, name_a) = create_internal_tag(&app, group.id, group_name, "a").await;
     let (_tag_b, name_b) = create_internal_tag(&app, group.id, group_name, "b").await;
-    let (_tag_d, name_d) = create_internal_tag(&app, group.id, group_name, "d").await;
-    let (_tag_e, name_e) = create_internal_tag(&app, group.id, group_name, "e").await;
 
     let (key, _id) = common::legacy_key(
         &app.pool,
         "writer",
-        &[
-            &format!("write:{name_p1}"),
-            &format!("write:{name_p2}"),
-            &format!("write:{name_p3}"),
-            &format!("write:{name_a}"),
-            &format!("write:{name_b}"),
-            &format!("write:{name_d}"),
-            &format!("write:{name_e}"),
-        ],
+        &[&format!("write:{name_a}"), &format!("write:{name_b}")],
     )
     .await;
-
-    // 1. グローバル上限(既定30)を28まで単票で埋める(per_tag_max=10 を
-    // 個々のタグで超えないよう3タグに分散 - 10+10+8=28)。
-    for _ in 0..10 {
-        let (status, body) = v1_post(
-            &app.router,
-            &format!("/api/v1/values/{name_p1}"),
-            &key,
-            json!({ "v": 1 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
-    }
-    for _ in 0..10 {
-        let (status, body) = v1_post(
-            &app.router,
-            &format!("/api/v1/values/{name_p2}"),
-            &key,
-            json!({ "v": 1 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
-    }
-    for _ in 0..8 {
-        let (status, body) = v1_post(
-            &app.router,
-            &format!("/api/v1/values/{name_p3}"),
-            &key,
-            json!({ "v": 1 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
-    }
 
     if delete_tag {
         sqlx::query("DELETE FROM tags WHERE id = ?")
@@ -1486,34 +1422,6 @@ async fn check_internal_batch_budget(delete_tag: bool) {
         assert_eq!(writes[0]["error"], "audit_write_failed", "{body:?}");
         assert_eq!(writes[1]["ok"], true, "{body:?}");
     }
-
-    // 28 件から、事前拒否なら 2 件、b だけ成功なら 1 件の余裕が残る。
-    let remaining = if delete_tag {
-        vec![&name_b, &name_d]
-    } else {
-        vec![&name_d]
-    };
-    for name in remaining {
-        let (status, body) = v1_post(
-            &app.router,
-            &format!("/api/v1/values/{name}"),
-            &key,
-            json!({ "v": 1 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{name}: {body:?}");
-    }
-
-    // どちらもここで 30 件。次の書き込みで初めて 429。
-    let (status, body) = v1_post(
-        &app.router,
-        &format!("/api/v1/values/{name_e}"),
-        &key,
-        json!({ "v": 1 }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body:?}");
-    assert_eq!(body["error"], "rate_limited");
 }
 
 // ---------------------------------------------------------------------------

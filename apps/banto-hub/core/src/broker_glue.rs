@@ -427,8 +427,7 @@ impl HubSessions {
     /// `execute_write` の gate 8 は「`CollectionController::stop`(→
     /// `CollectorManager::stop`→この directory の `stop_and_join`)完了後は
     /// `CollectionNotRunning` を返す」という外側のゲートでガードしているが、
-    /// `execute_write` 自身は非同期(レジストリ再読み込み・監査行 insert・
-    /// レート制限)で、その `.await` の間に**別の**タスクが `stop_and_join`
+    /// `execute_write` 自身は非同期(レジストリ再読み込み・監査行 insert)で、その `.await` の間に**別の**タスクが `stop_and_join`
     /// を完了させてしまう競合が理論上あり得る(=外側ゲートを通過した後、
     /// 物理書き込み直前にセッションが止まっている)。もし従来どおり
     /// `ensure_connection` を使っていた場合、そこでセッションが無い(=消えた)

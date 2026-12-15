@@ -6,7 +6,7 @@ use banto_driver_conformance::{
     frame::{Reply, Responder},
 };
 use banto_hub_core::{
-    api_keys::{ApiKeyContext, ApiKeysService},
+    api_keys::ApiKeyContext,
     broker_glue::{BrokerSimRegistry, HubDrivers, HubSessions},
     computed::{ComputedEngine, ServerTagStore},
     db::init_db,
@@ -17,7 +17,6 @@ use banto_hub_core::{
         execute_write, ExternalChannel, RequestedValue, WriteDeps, WriteMeta, WritePrincipal,
         WriteRejection,
     },
-    write_rate::{WriteRateLimitConfig, WriteRateLimiter},
 };
 
 use banto_tags::{
@@ -26,7 +25,7 @@ use banto_tags::{
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{broadcast, mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot},
 };
 
 /// 外部の口(REST)の API キーの呼び手。
@@ -221,19 +220,13 @@ async fn run(mode: Mode) {
     .unwrap()
     .unwrap();
     assert_eq!(wire_rx.recv().await.unwrap().0[1], b'H');
-    let keys = ApiKeysService::new(pool.clone());
     let audit = WriteAuditService::new(pool.clone());
     let control = WriteControl::new(false);
-    let limiter = Mutex::new(WriteRateLimiter::new(WriteRateLimitConfig::default()));
-    let (events, _) = broadcast::channel(16);
     let deps = WriteDeps {
         manager: &manager,
         collection_controller: None,
-        api_keys: &keys,
         write_audit: &audit,
         write_control: &control,
-        rate_limiter: &limiter,
-        events: &events,
     };
     let ctx = ApiKeyContext {
         id: 1,
@@ -598,20 +591,14 @@ async fn fc22_hint_run() {
         .unwrap();
     };
     connected(handle.clone()).await;
-    let keys = ApiKeysService::new(pool.clone());
     let audit = WriteAuditService::new(pool.clone());
     let control = WriteControl::new(false);
     control.enable();
-    let limiter = Mutex::new(WriteRateLimiter::new(WriteRateLimitConfig::default()));
-    let (events, _) = broadcast::channel(16);
     let deps = WriteDeps {
         manager: &manager,
         collection_controller: None,
-        api_keys: &keys,
         write_audit: &audit,
         write_control: &control,
-        rate_limiter: &limiter,
-        events: &events,
     };
     let ctx = ApiKeyContext {
         id: 1,

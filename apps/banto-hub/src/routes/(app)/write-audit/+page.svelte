@@ -44,7 +44,7 @@
 
 	const actionLabels: Record<string, string> = {
 		write: '書き込み',
-		rate_limit_tripped: 'レート制限トリップ'
+		rate_limit_tripped: 'レート制限トリップ（過去の記録）'
 	};
 
 	const resultLabels: Record<string, string> = {
@@ -64,7 +64,9 @@
 		missing_write_scope: '書込みスコープがない',
 		tag_disabled: 'タグが無効',
 		// #1280: 管理画面の書き込みで、確認した後に書き込み先が変わった。
-		write_target_changed: '確認の後で書き込み先が変わった'
+		write_target_changed: '確認の後で書き込み先が変わった',
+		// 2026-12-16: 生存信号の上限（タグごとに 1 秒に 2 回）を超えた。API キーは止まらない。
+		rate_limited: '生存信号の上限を超えた（キーは止まらない）'
 	};
 
 	/**

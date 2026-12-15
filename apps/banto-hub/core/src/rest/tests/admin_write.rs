@@ -303,12 +303,13 @@ async fn a_login_session_reads_the_target_then_writes_and_is_audited_as_the_acco
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// 管理画面からの手動書込みには頻度の上限が無い(2026-12-16 オーナー決定)。31 回以上続けて
+/// 書いても全部通り、`suppressed_rate_limited` の行は残らない。
 #[tokio::test]
-async fn the_rate_limit_is_shared_but_never_trips_an_api_key() {
+async fn admin_ui_writes_have_no_frequency_limit() {
     let env = test_env().await;
     let (a, _) = seed(&env.pool, &env.manager).await;
     enable_writes(&env.router, &env.admin_token).await;
-    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "writer", &[]).await;
     let (_, view) = admin_get(
         &env.router,
         &format!("/api/tags/{a}/write-target"),
@@ -316,8 +317,7 @@ async fn the_rate_limit_is_shared_but_never_trips_an_api_key() {
     )
     .await;
     let body = json!({ "v": 1, "expectedTarget": view["target"] });
-    let per_tag = crate::write_rate::WriteRateLimitConfig::default().per_tag_max;
-    for _ in 0..per_tag {
+    for i in 0..40 {
         let (status, ok) = admin_post(
             &env.router,
             &format!("/api/tags/{a}/write"),
@@ -325,29 +325,15 @@ async fn the_rate_limit_is_shared_but_never_trips_an_api_key() {
             body.clone(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{ok}");
+        assert_eq!(status, StatusCode::OK, "write {i}: {ok}");
     }
-    let (status, limited) = admin_post(
-        &env.router,
-        &format!("/api/tags/{a}/write"),
-        &env.admin_token,
-        body,
+    let limited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hub_write_audit WHERE result = 'suppressed_rate_limited'",
     )
-    .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}");
-    assert_eq!(limited["error"], "rate_limited");
-    let row = last_row(&env.pool).await;
-    assert_eq!(
-        (row.0.as_str(), row.1.as_str()),
-        ("admin_ui", "suppressed_rate_limited")
-    );
-    let tripped: Option<String> =
-        sqlx::query_scalar("SELECT tripped_at FROM api_keys WHERE id = ?")
-            .bind(issued["id"].as_i64().unwrap())
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
-    assert_eq!(tripped, None);
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(limited, 0);
 }
 
 /// grant(同じ PC のローカル管理)の書き込みは、組み込みの `admin` に結びつき、認証の方式は

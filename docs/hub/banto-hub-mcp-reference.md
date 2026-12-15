@@ -80,7 +80,7 @@ MCP は REST/gRPC と**同じ `execute_write` / `execute_write_batch` を通り�
    `set_write_control {enabled:true}` または `POST /api/write-control/enable`
    で有効化する。
 4. 各書き込みは per-tag の `writable` フラグ、write スコープ、プロトコル、
-   レート制限、値変換（型対称性・レンジ）を通る。詳細は tag-server-design.md §6。
+   値変換（型対称性・レンジ）を通る（通常の書込みに頻度の上限は無い。生存信号のタグだけ API キーの単発に 1 秒 2 回の上限がある）。詳細は tag-server-design.md §6。
 5. **シミュレーション中の書き込みは拒否されない**（2026-09-15 オーナー決定
    #363、v0.2.0-alpha.11 - 旧挙動「シミュレーション接続配下・全 PLC
    シミュレーション運転中のタグへの書き込みを拒否する」は撤回）。値は PC 上の

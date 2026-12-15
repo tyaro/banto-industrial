@@ -47,7 +47,7 @@ export interface WriteLogEntry {
 	key: string;
 	ts_ms: number;
 	change_seq: number;
-	/** `write`・`rate_limit_tripped`。 */
+	/** `write`・過去の `rate_limit_tripped`（2026-12-16 から新しくは書かない）。 */
 	action: string;
 	/** `ok`・`failed`・`uncertain`・`rejected`・`suppressed_disabled`・`suppressed_rate_limited`。 */
 	result: string;

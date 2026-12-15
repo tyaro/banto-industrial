@@ -193,7 +193,6 @@ use banto_tags::{
 use banto_tstore::{LocalDate, SystemClock};
 use sqlx::SqlitePool;
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -226,7 +225,6 @@ use crate::tls_listener::{self, TlsConfig};
 use crate::users::UsersService;
 use crate::write_audit::{RejectionWriter, WriteAuditService};
 use crate::write_control::{load_startup_decision, WriteControl};
-use crate::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 
 mod identity;
 mod lan;
@@ -1118,22 +1116,13 @@ impl HubRuntime {
 
         // T4 (docs/hub/tag-server-design.md §5.4): gRPC は既定
         // disabled(§8「grpc.enabled(既定 false)」) - MqttPublisher と同じ
-        // 「停止状態で構築 → 永続設定を apply」パターン。`rate_limiter` は
-        // REST の書き込みハンドラ (`crate::rest::WriteState`)と**同一の**
-        // `Arc` を共有する必要がある (`crate::rest::tag_space_router`の
-        // フィールド doc comment参照 - 別インスタンスだとタグ毎+全体の
-        // レート制限バジェットが実質2倍緩む)。
-        let rate_limiter = Arc::new(AsyncMutex::new(WriteRateLimiter::new(
-            WriteRateLimitConfig::default(),
-        )));
+        // 「停止状態で構築 → 永続設定を apply」パターン。
         let grpc_service = GrpcService::new(
             manager.clone(),
             api_keys.clone(),
             audit.clone(),
             write_audit.clone(),
             write_control.clone(),
-            rate_limiter.clone(),
-            events.clone(),
         )
         .with_controller(controller.clone());
         let grpc_server = Arc::new(GrpcServer::new(grpc_service));
@@ -1196,7 +1185,6 @@ impl HubRuntime {
                 write_audit.clone(),
                 mqtt.clone(),
                 grpc_server.clone(),
-                rate_limiter,
                 profile_id,
             )
             .layer(axum::Extension(opcua.clone()))

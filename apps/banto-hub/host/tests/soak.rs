@@ -131,7 +131,6 @@ use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::UsersService;
 use banto_hub_core::write_audit::WriteAuditService;
 use banto_hub_core::write_control::WriteControl;
-use banto_hub_core::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 use banto_plc::modbus::simulator::Simulator;
 use banto_server::{start, AuthState, Identity, ServerConfig};
 use banto_tags::{
@@ -143,7 +142,7 @@ use futures_util::{SinkExt, StreamExt};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -570,17 +569,12 @@ async fn test_app(label: &str) -> TestApp {
     let write_control = Arc::new(WriteControl::new(false));
     let write_audit = WriteAuditService::new(pool.clone());
     let mqtt = Arc::new(MqttPublisher::new(manager.clone()));
-    let rate_limiter = Arc::new(AsyncMutex::new(WriteRateLimiter::new(
-        WriteRateLimitConfig::default(),
-    )));
     let grpc_service = GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     );
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
@@ -612,7 +606,6 @@ async fn test_app(label: &str) -> TestApp {
         // ここでは使えない)。
         mqtt.clone(),
         grpc_server,
-        rate_limiter,
         banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
 

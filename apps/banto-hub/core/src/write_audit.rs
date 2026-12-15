@@ -34,8 +34,8 @@
 //! `uncertain` でも自動では再送しない(broker の約束のまま)。
 //!
 //! 一方、**物理書き込みを一切試みない抑制**(受付 off による
-//! `suppressed_disabled`、レート制限超過による `rate_limit_tripped`/
-//! `suppressed_rate_limited`)は最初から確定結果を持つので
+//! `suppressed_disabled`。過去の `rate_limit_tripped`/`suppressed_rate_limited` は
+//! 2026-12-16 から新しくは書かない)は最初から確定結果を持つので
 //! [`insert_row`] 1回で完結する(pending 経由にする理由がない -
 //! そもそも broker を呼んでいない)。
 //!
@@ -43,7 +43,8 @@
 //!
 //! 書込み不可(`not_writable`)・catalog に無い(`not_found`)・非公開(`not_published`)・スコープ外
 //! (`missing_write_scope`)・タグ無効(`tag_disabled`)・
-//! 事前の書き込み先の不一致(`write_target_changed`)の拒否も、
+//! 事前の書き込み先の不一致(`write_target_changed`)・生存信号の上限の超過
+//! (`rate_limited`、2026-12-16。キーは止めない)の拒否も、
 //! `action = 'write'`・`result = 'rejected'` の行として残す(不正な試みや
 //! 外部システムの設定誤りを追えるように)。理由のコードは `detail` に入る。
 //! catalog に無いタグは `tag_id` を引けないので 0 を入れ、要求された名前を
@@ -160,8 +161,9 @@ use utoipa::ToSchema;
 pub enum WriteAuditAction {
     /// 実際の物理書き込みの試行(成功/失敗いずれも log-before-write を通る)。
     Write,
-    /// §6-4 のレート制限ブレーカがトリップしたこと自体の記録
-    /// (物理書き込みは試みない)。
+    /// 過去にレート制限でキーがトリップしたことの記録(物理書き込みは試みない)。
+    /// 2026-12-16 から上限超過ではトリップしないので新しくは書かない。DB の CHECK・
+    /// 過去の行・画面の表示のために残す。
     RateLimitTripped,
     /// #1502 段 1b(docs/hub/hub-heartbeat-write-design.md §4.1): 生存信号のタグへの
     /// API キーの単発の書込みの節目(最初の成功・回復・書き手の変化)と失敗。成功の
@@ -194,7 +196,8 @@ pub enum WriteAuditResult {
     Uncertain,
     /// 書き込み受付(§6-6)が off だったため、物理書き込みを一切試みず抑制した。
     SuppressedDisabled,
-    /// レート制限(§6-4)を超過するため、物理書き込みを一切試みず抑制した。
+    /// レート制限(§6-4)を超過するため、物理書き込みを一切試みず抑制した。2026-12-16 から
+    /// 新しくは書かない(過去の行を読むために残す)。
     SuppressedRateLimited,
     /// #711(2026-10-29 オーナー決定): 定義上の拒否(書込み不可・catalog に
     /// 無い・スコープ外・タグ無効)。理由のコードは `detail` に入る
@@ -454,6 +457,10 @@ pub enum WriteRejectionReason {
     TagDisabled,
     /// 事前照合で書き込み先が違う。管理 UI は直接記録し、API キーは拒否の表でまとめる。
     WriteTargetChanged,
+    /// 生存信号の上限(タグごとに 1 秒に 2 回)を超えた。API キーは止めない。生存信号は
+    /// 成功を 1 件ずつ監査に残さない特別な書込みなので、超過は拒否の表で 60 秒に 1 行へ
+    /// まとめる(通常の書込みには頻度の上限が無い。2026-12-16)。
+    RateLimited,
 }
 
 impl WriteRejectionReason {
@@ -465,6 +472,7 @@ impl WriteRejectionReason {
             WriteRejectionReason::MissingWriteScope => "missing_write_scope",
             WriteRejectionReason::TagDisabled => "tag_disabled",
             WriteRejectionReason::WriteTargetChanged => "write_target_changed",
+            WriteRejectionReason::RateLimited => "rate_limited",
         }
     }
 }
@@ -1517,7 +1525,7 @@ impl WriteAuditService {
     }
 
     /// 完結した1行をそのまま挿入する(抑制系: `suppressed_disabled`/
-    /// `rate_limit_tripped`)。新しい `id` を返す。
+    /// 過去の `suppressed_rate_limited`)。新しい `id` を返す。
     pub async fn insert_row(&self, row: &WriteAuditRow) -> Result<i64, BantoError> {
         insert_row_in(&self.pool, row).await
     }

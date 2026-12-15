@@ -66,8 +66,6 @@
 //! - [`write_control`]: T2-4（設計 §6-6）。書き込み受付フラグ - 既定で
 //!   有効、プロセス再起動では永続値を復元し、収集操作では変わらない
 //!   （非常停止スイッチ。2026-09-09 オーナー決定 #340）
-//! - [`write_rate`]: T2-4（設計 §6-4）。タグ毎 + 全体の2段書き込み
-//!   レート制限（relay-wright の rate_limiter をタグ単位に読み替え）
 //! - [`write_audit`]: T2-4（設計 §6-3）。`hub_write_audit` の
 //!   log-before-write アクセス経路
 //! - [`mqtt`]: T3（設計 §5.3）。外部 MQTT ブローカーへ接続するクライアント
@@ -296,7 +294,6 @@ pub(crate) mod value_source;
 pub mod write_audit;
 pub mod write_control;
 pub mod write_path;
-pub mod write_rate;
 /// #1280（docs/hub/hub-manual-write-design.md §4.3）: 管理画面からの手動書き込みの
 /// 書き込み先の識別子と、確認のモーダルに見せる書き込み先。
 pub mod write_target;

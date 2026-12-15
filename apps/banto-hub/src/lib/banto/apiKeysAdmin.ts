@@ -9,8 +9,8 @@
  * ハッシュしか保存されない）。削除は失効済みのキーだけ（#713、2026-10-29
  * オーナー決定。有効なキーは 409 で断られる）。
  *
- * T2-4（設計 §6-4）: `trippedAt`/`clearTripApiKey` はレート制限ブレーカが
- * トリップさせたキーの状態と手動解除 - `revoke`（不可逆）とは別の
+ * T2-4（設計 §6-4）: `trippedAt`/`clearTripApiKey` は以前のレート制限で
+ * トリップしたキーの状態と解除（今は新しくトリップしない） - `revoke`（不可逆）とは別の
  * 解除可能な状態（`apps/banto-hub/core/src/api_keys.rs` のモジュール doc
  * comment「トリップ」参照）。
  *
@@ -62,7 +62,7 @@ export interface ApiKeySummary {
 	createdAt: string;
 	lastUsedAt: number | null;
 	revokedAt: string | null;
-	/** T2-4: レート制限超過でトリップした日時（ISO 文字列）、未トリップは null。 */
+	/** T2-4: トリップした日時（2026-12-16 より前のレート制限超過で止まったキーだけ。今は新しくトリップしない）（ISO 文字列）、未トリップは null。 */
 	trippedAt: string | null;
 	/** H10 ①: 任意の有効期限（epoch ミリ秒）。`null` = 無期限（既定）。 */
 	expiresAt: number | null;

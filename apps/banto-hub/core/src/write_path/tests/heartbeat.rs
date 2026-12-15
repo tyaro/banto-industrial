@@ -13,7 +13,6 @@ use banto_driver_api::{
 use banto_tags::{
     CollectionGroupInput, CollectionGroupService, PlcConnectionInput, TagInput, TagService,
 };
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 use super::{
     admin_write_target, execute_write, execute_write_batch, ExternalChannel, RequestedValue,
@@ -27,7 +26,6 @@ use crate::hub::CollectorManager;
 use crate::test_support::FakePlcDriver;
 use crate::write_audit::WriteAuditService;
 use crate::write_control::WriteControl;
-use crate::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 
 /// この値を書くと、確かな失敗(機器の拒否)になる。
 const FAIL_RAW: f64 = 990.0;
@@ -145,8 +143,6 @@ struct Env {
     api_keys: ApiKeysService,
     write_audit: WriteAuditService,
     write_control: WriteControl,
-    rate_limiter: AsyncMutex<WriteRateLimiter>,
-    events: broadcast::Sender<banto_server::ServerEvent>,
     conn_id: i64,
     /// 生存信号のタグ(`40020`、u16、スケーリングなし)。
     hb_tag_id: i64,
@@ -160,11 +156,8 @@ impl Env {
         WriteDeps {
             manager: &self.manager,
             collection_controller: None,
-            api_keys: &self.api_keys,
             write_audit: &self.write_audit,
             write_control: &self.write_control,
-            rate_limiter: &self.rate_limiter,
-            events: &self.events,
         }
     }
 
@@ -352,8 +345,6 @@ async fn env() -> Env {
         write_audit: WriteAuditService::new(pool.clone())
             .with_heartbeats(HeartbeatRegistry::with_clock(clock)),
         write_control: WriteControl::new(true),
-        rate_limiter: AsyncMutex::new(WriteRateLimiter::new(WriteRateLimitConfig::default())),
-        events: broadcast::channel(16).0,
         conn_id: conn.id,
         hb_tag_id: hb.id,
         normal_tag_id: normal.id,
@@ -461,36 +452,61 @@ async fn heartbeat_audits_only_milestones_and_failures() {
     assert_eq!(env.seen_count(), 12);
 }
 
-/// 1 秒ごとに 60 回書いても通常の窓(タグごと 10 回)に当たらない。1 秒に 3 回目は 429・
-/// キーの `trip`・`rate_limit_tripped` の行。
+/// 1 秒ごとに 200 回書いても断られない(通常の書込みには頻度の上限が無い)。1 秒に 3 回目は 429・
+/// 拒否の表の `rate_limited`。キーは止めない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn heartbeat_has_its_own_limit_of_two_per_second() {
     let env = env().await;
     let k = env.key("scada").await;
-    for v in 0..60 {
+    for v in 0..200 {
         let outcome = env.beat(&k, f64::from(v)).await;
         assert!(outcome.result.is_ok(), "write {v}: {:?}", outcome.result);
     }
     // 窓の中の 2 回目までは通る。
-    assert!(env.write(&k, env.hb_tag_id, 60.0).await.result.is_ok());
-    let third = env.write(&k, env.hb_tag_id, 61.0).await;
+    assert!(env.write(&k, env.hb_tag_id, 200.0).await.result.is_ok());
+    let third = env.write(&k, env.hb_tag_id, 201.0).await;
     assert_eq!(third.result, Err(WriteRejection::RateLimited));
     assert_eq!(third.audit_id, None);
-    assert!(env.tripped(k.id).await, "the key is tripped");
+    assert!(!env.tripped(k.id).await, "the key is not tripped");
+    env.write_audit.write_pending().await.unwrap();
     let rows = env.rows().await;
-    assert_eq!(rows.len(), 2, "first + rate_limit_tripped: {rows:?}");
+    assert_eq!(rows.len(), 2, "first + rate_limited: {rows:?}");
     assert_eq!(
-        (rows[1].0.as_str(), rows[1].1.as_str()),
-        ("rate_limit_tripped", "suppressed_rate_limited")
+        (rows[1].0.as_str(), rows[1].1.as_str(), rows[1].2.as_deref()),
+        ("write", "rejected", Some("rate_limited"))
     );
-    assert_eq!(env.seen_count(), 61);
-    // 通常の窓は生存信号を数えていない(通常のタグは、別のキーで今すぐ書ける)。
+    assert_eq!(env.seen_count(), 201);
+    // 同じキーは枠が空けばまた書ける(1 秒進める)。
+    env.clock.advance(Duration::from_secs(1));
+    assert!(env.write(&k, env.hb_tag_id, 202.0).await.result.is_ok());
+    // 通常のタグは、別のキーで今すぐ書ける。
     let other = env.key("other").await;
     assert!(env
         .write(&other, env.normal_tag_id, 1.0)
         .await
         .result
         .is_ok());
+}
+
+/// 通常のタグには頻度の上限が無い: 同じタグへ API キーで 150 回続けて書いても全部通り、
+/// キーは止まらず、拒否の行も残らない。タグを変えて 40 タグ続けても同じ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_normal_tag_has_no_frequency_limit() {
+    let env = env().await;
+    let k = env.key("scada").await;
+    for v in 0..150 {
+        let outcome = env.write(&k, env.normal_tag_id, f64::from(v)).await;
+        assert!(outcome.result.is_ok(), "write {v}: {:?}", outcome.result);
+    }
+    assert!(!env.tripped(k.id).await, "the key is not tripped");
+    env.write_audit.write_pending().await.unwrap();
+    let rejected = env
+        .rows()
+        .await
+        .into_iter()
+        .filter(|(_, result, _)| result == "rejected")
+        .count();
+    assert_eq!(rejected, 0);
 }
 
 /// 同じタグに同時に 3 件の正しい要求が来ても、PLC へ送るのは 2 件まで。残りは 429 で
@@ -513,13 +529,17 @@ async fn heartbeat_concurrent_requests_never_exceed_the_limit() {
         .count();
     assert_eq!((ok, limited), (2, 1), "{results:?}");
     assert_eq!(env.seen_count(), 2, "only two reached the PLC");
-    let tripped_rows = env
+    assert!(!env.tripped(k.id).await, "the key is not tripped");
+    env.write_audit.write_pending().await.unwrap();
+    let limited_rows = env
         .rows()
         .await
         .into_iter()
-        .filter(|(action, _, _)| action == "rate_limit_tripped")
+        .filter(|(_, result, detail)| {
+            result == "rejected" && detail.as_deref() == Some("rate_limited")
+        })
         .count();
-    assert_eq!(tripped_rows, 1);
+    assert_eq!(limited_rows, 1);
 }
 
 /// 関門 5(受付が無効)は生存信号でも毎回 `suppressed_disabled` を 1 行(U2)。関門 3・
@@ -1313,17 +1333,6 @@ async fn publication_hides_writes_by_channel_and_aborts_visible_batch_siblings()
         assert!(matches!(batch[1].result, Err(WriteRejection::NotFound)));
     }
     assert_eq!(env.seen_count(), 0);
-    // 非公開の項目と巻き添えの公開項目のどちらも通常の予算は 1 回も使わない。
-    {
-        let now = std::time::Instant::now();
-        let mut limiter = env.rate_limiter.lock().await;
-        for id in [env.normal_tag_id, env.hb_tag_id] {
-            for _ in 1..limiter.config().per_tag_max {
-                limiter.record(id, now);
-            }
-            assert!(!limiter.would_exceed(id, now));
-        }
-    }
     env.write_audit.write_pending().await.unwrap();
     let rows = env.rows().await;
     assert_eq!(rows.len(), 3, "{rows:?}");

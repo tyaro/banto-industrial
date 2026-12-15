@@ -1969,7 +1969,7 @@
         "description": "書き込みの監査の行（管理者だけ）。\n\n**同じ `id`（`key`）の行が、後から更新版として届く**: 書き込みの前に暫定の\n`result: \"failed\"` で入り、結果が出ると同じ行が `ok`・`failed`・`uncertain` に\n確定する（log-before-write）。拒否の行も数が `detail` に書き足される。画面は同じ\n`key` の行を置き換える（暫定のまま失敗と出し続けない）。",
         "properties": {
           "action": {
-            "description": "`write`・`rate_limit_tripped`。",
+            "description": "`write`・過去の `rate_limit_tripped`（2026-12-16 から新しくは書かない）。",
             "type": "string"
           },
           "actor_id": {
@@ -2734,7 +2734,7 @@
         ]
       },
       "post": {
-        "description": "API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。\n旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。\nHub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証やレート制限などは\nどちらの方式にも適用される（`crate::write_path::execute_write`）。",
+        "description": "API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。\n旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。\nHub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証、生存信号の上限などは\nどちらの方式にも適用される（`crate::write_path::execute_write`）。",
         "operationId": "v1_write_value",
         "parameters": [
           {
@@ -2781,7 +2781,7 @@
             "description": "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of(後ろ 2 つは監査に残さず、PLC へも送らない)"
           },
           "429": {
-            "description": "rate_limited"
+            "description": "rate_limited（生存信号のタグの上限: タグごとに 1 秒に 2 回。通常のタグには上限が無い）"
           },
           "501": {
             "description": "write_unsupported_protocol"

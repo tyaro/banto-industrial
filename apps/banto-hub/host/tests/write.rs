@@ -42,7 +42,6 @@ use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::UsersService;
 use banto_hub_core::write_audit::WriteAuditService;
 use banto_hub_core::write_control::{self, WriteControl};
-use banto_hub_core::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 use banto_plc::slmp::address::SlmpDevice;
 use banto_plc_write::slmp::simulator::Simulator;
 use banto_server::{AuthState, Identity};
@@ -302,20 +301,14 @@ async fn test_app(label: &str) -> TestApp {
     let mqtt = Arc::new(banto_hub_core::mqtt::MqttPublisher::new(manager.clone()));
     let api_keys = ApiKeysService::new(pool.clone());
     // T4: `tests/grpc.rs` が gRPC 経由の書き込みゲートを検証するので、この
-    // ファイルは REST 経路のみ - ただし `api_router` の T4 引数（REST/gRPC
-    // で共有する rate_limiter・`GrpcServer`)は必須のため構築だけする
+    // ファイルは REST 経路のみ - ただし `api_router` の T4 引数（`GrpcServer`)は必須のため構築だけする
     // (`apply`は呼ばない = listen しない)。
-    let rate_limiter = Arc::new(tokio::sync::Mutex::new(WriteRateLimiter::new(
-        WriteRateLimitConfig::default(),
-    )));
     let grpc_service = GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     );
     let grpc_server = Arc::new(GrpcServer::new(grpc_service));
 
@@ -343,7 +336,6 @@ async fn test_app(label: &str) -> TestApp {
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
 
@@ -1312,11 +1304,11 @@ async fn gate_bool_value_to_a_bit_tag_is_ok() {
 // 3. レート制限
 // ---------------------------------------------------------------------------
 
-/// per_tag 超過(既定 10) -> 429 + キーが tripped -> 以後 read も 403
-/// key_tripped -> admin が clear-trip -> 復帰。
+/// 通常のタグには頻度の上限が無い(2026-12-16 オーナー決定): 同じタグへ API キーで 150 回
+/// 続けて書いても全部通り、キーは止まらず、同じキーの読取りも通る。拒否の行も残らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn per_tag_rate_limit_trips_the_key_and_admin_clear_trip_recovers() {
-    let app = test_app("rate-per-tag").await;
+async fn repeated_writes_to_one_tag_are_never_limited_or_tripped() {
+    let app = test_app("no-rate-limit").await;
     let sim = Simulator::start().await;
     let (_tag_id, external_name) = make_tag(
         &app,
@@ -1334,8 +1326,7 @@ async fn per_tag_rate_limit_trips_the_key_and_admin_clear_trip_recovers() {
     let (key, key_id) =
         common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01", "read"]).await;
 
-    // 既定 per_tag_max=10: 最初の10件は通る。
-    for i in 0..10 {
+    for i in 0..150 {
         let (status, body) = v1_post(
             &app.router,
             &format!("/api/v1/values/{external_name}"),
@@ -1345,49 +1336,34 @@ async fn per_tag_rate_limit_trips_the_key_and_admin_clear_trip_recovers() {
         .await;
         assert_eq!(status, StatusCode::OK, "write {i} should succeed: {body:?}");
     }
+    assert_eq!(sim.get_word(SlmpDevice::D, 100), 149);
 
-    // 11件目は超過 -> 429 + トリップ。
-    let (status, body) = v1_post(
-        &app.router,
-        &format!("/api/v1/values/{external_name}"),
-        &key,
-        json!({ "v": 999 }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body:?}");
-    assert_eq!(body["error"], "rate_limited");
-
-    // 以後、read スコープも持つ同じキーで /api/v1/tags を読もうとしても
-    // 403 key_tripped(read/write いずれも拒否)。
     let (status, body) = get_json(&app.router, "/api/v1/tags", &key).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "key_tripped");
-
-    // admin が clear-trip すると復帰する。
-    let (status, cleared) = admin_post_empty(
-        &app.router,
-        &format!("/api/api-keys/{key_id}/clear-trip"),
-        &app.admin_token,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{cleared:?}");
-    assert!(cleared["trippedAt"].is_null());
-
-    let (status, _body) = get_json(&app.router, "/api/v1/tags", &key).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "key should read again after clear-trip"
-    );
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let tripped: Option<String> =
+        sqlx::query_scalar("SELECT tripped_at FROM api_keys WHERE id = ?")
+            .bind(key_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(tripped, None, "the key must not be tripped");
+    app.write_audit
+        .write_pending()
+        .await
+        .expect("write pending rejections");
+    let rejected: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM hub_write_audit WHERE result = 'rejected'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(rejected, 0);
 
     sim.stop();
 }
 
-/// global_max(既定 30)超過: 3タグに10件ずつ(各タグの per_tag_max=10 は
-/// 超えない)書き込んだ後、4本目のタグへの1件目が global cap で弾かれる
-/// ことを確認する(per_tag ではなく global が効いていることの証明)。
+/// 全体の上限もない: 40 個のタグへ 1 回ずつ書いても全部通る(以前は 31 個目で止まった)。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn global_rate_limit_trips_across_tags() {
+async fn there_is_no_global_rate_limit_across_tags() {
     let app = test_app("rate-global").await;
     let sim = Simulator::start().await;
 
@@ -1400,52 +1376,34 @@ async fn global_rate_limit_trips_across_tags() {
         .await
         .unwrap();
     let tags = TagService::new(app.pool.clone());
-    for (name, addr) in [("a", "D100"), ("b", "D101"), ("c", "D102"), ("d", "D103")] {
-        tags.create(tag_input(name, group.id, addr, "u16", true, true))
-            .await
-            .unwrap();
+    let scopes_owned: Vec<String> = (0..40).map(|i| format!("write:line1.fast.t{i}")).collect();
+    for i in 0..40 {
+        tags.create(tag_input(
+            &format!("t{i}"),
+            group.id,
+            &format!("D{}", 100 + i),
+            "u16",
+            true,
+            true,
+        ))
+        .await
+        .unwrap();
     }
     app.commit_and_start().await;
     app.write_control.enable();
+    let scopes: Vec<&str> = scopes_owned.iter().map(String::as_str).collect();
+    let (key, _id) = common::legacy_key(&app.pool, "writer", &scopes).await;
 
-    let (key, _id) = common::legacy_key(
-        &app.pool,
-        "writer",
-        &[
-            "write:line1.fast.a",
-            "write:line1.fast.b",
-            "write:line1.fast.c",
-            "write:line1.fast.d",
-        ],
-    )
-    .await;
-
-    // 3タグ x 10件 = 30件(global_max ちょうど)、いずれも per_tag_max(10)
-    // 以内なので個別には超過しない。
-    for tag_name in ["a", "b", "c"] {
-        for i in 0..10 {
-            let (status, body) = v1_post(
-                &app.router,
-                &format!("/api/v1/values/line1.fast.{tag_name}"),
-                &key,
-                json!({ "v": i }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{tag_name}#{i}: {body:?}");
-        }
+    for i in 0..40 {
+        let (status, body) = v1_post(
+            &app.router,
+            &format!("/api/v1/values/line1.fast.t{i}"),
+            &key,
+            json!({ "v": 1 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "t{i}: {body:?}");
     }
-
-    // 4本目のタグは初めての書き込みだが、global が既に30に達しているので
-    // 429 になる。
-    let (status, body) = v1_post(
-        &app.router,
-        "/api/v1/values/line1.fast.d",
-        &key,
-        json!({ "v": 1 }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body:?}");
-    assert_eq!(body["error"], "rate_limited");
 
     sim.stop();
 }

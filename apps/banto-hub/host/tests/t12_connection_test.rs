@@ -57,7 +57,6 @@ use banto_hub_core::settings::SettingsService;
 use banto_hub_core::users::{Role, UsersService};
 use banto_hub_core::write_audit::WriteAuditService;
 use banto_hub_core::write_control::WriteControl;
-use banto_hub_core::write_rate::{WriteRateLimitConfig, WriteRateLimiter};
 use banto_plc::modbus::simulator::Simulator as ModbusSimulator;
 use banto_plc::slmp::simulator::Simulator as SlmpSimulator;
 use banto_server::{AuthState, Identity};
@@ -500,7 +499,6 @@ async fn test_app_with_drivers_and_options(
     wasm_component: Option<WasmFixture<'_>>,
     options: CollectorOptions,
 ) -> TestApp {
-    let controlled_r_test = matches!(&wasm_component, Some(WasmFixture::ControlledRTest { .. }));
     let with_sim_controller = matches!(
         &wasm_component,
         Some(WasmFixture::OperationalWriteSimController { .. })
@@ -598,12 +596,6 @@ async fn test_app_with_drivers_and_options(
     let write_audit = WriteAuditService::new(pool.clone());
     let mqtt = Arc::new(banto_hub_core::mqtt::MqttPublisher::new(manager.clone()));
     let api_keys = ApiKeysService::new(pool.clone());
-    let mut write_limit = WriteRateLimitConfig::default();
-    if controlled_r_test {
-        write_limit.global_max = 2;
-        write_limit.per_tag_max = 2;
-    }
-    let rate_limiter = Arc::new(tokio::sync::Mutex::new(WriteRateLimiter::new(write_limit)));
     let controller =
         with_sim_controller.then(|| Arc::new(CollectionController::new(manager.clone())));
     let runner = controller
@@ -615,8 +607,6 @@ async fn test_app_with_drivers_and_options(
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     );
     if let Some(controller) = &controller {
         grpc_service = grpc_service.with_controller(controller.clone());
@@ -649,7 +639,6 @@ async fn test_app_with_drivers_and_options(
             write_audit,
             mqtt,
             grpc_server,
-            rate_limiter,
             banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
         )
     } else {
@@ -668,7 +657,6 @@ async fn test_app_with_drivers_and_options(
             write_audit,
             mqtt,
             grpc_server,
-            rate_limiter,
             banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
         )
     };

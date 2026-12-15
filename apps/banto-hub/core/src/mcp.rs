@@ -25,14 +25,14 @@
 //! **そのまま**呼ぶ - `crate::rest::v1_write_value`（REST）・
 //! `crate::grpc`（gRPC）と全く同じ形で [`crate::write_path::WriteDeps`] を
 //! 組み立てて委譲するだけで、catalog 解決・writable・実効 enabled・
-//! シミュレーション・プロトコル対応・受付トグル・レート制限・値変換・
+//! シミュレーション・プロトコル対応・受付トグル・生存信号の上限・値変換・
 //! log-before-write のどれ一つとしてこのファイルには存在しない
 //! （`crate::write_path`のモジュール doc「二重実装は絶対に不可」を
 //! そのまま踏襲）。`parse_requested_value`（REST の `{"v": ...}` 変換と
 //! 同じ関数、`crate::rest`から`pub(crate)`で借りる）も共有する。
 //!
 //! `write_recipe` ツール（T20 機能③b、レシピ一括書き込み）も同じ規律 -
-//! ゲート本体（重複タグ検出・事前ゲート all-or-nothing・レート制限・
+//! ゲート本体（重複タグ検出・事前ゲート all-or-nothing・
 //! commit）を一切再実装せず、`crate::rest::v1_write_values_batch`（REST の
 //! `/api/v1/values/batch`）と全く同じ形で
 //! [`crate::write_path::execute_write_batch`] へ委譲するだけ（[`tool_write_recipe`]
@@ -47,7 +47,7 @@
 //!   `write_tag_value`/`write_recipe` は書き込み対象タグそれぞれの
 //!   `ctx.has_write_scope(tag)` を検査した後、通常どおり
 //!   `execute_write`/`execute_write_batch` を実行する（REST と同じゲート・
-//!   監査・レート制限）。
+//!   監査）。
 //! - **ロックダウン後**（本番、`true`）: `write_tag_value`/`write_recipe` は
 //!   **`execute_write`/`execute_write_batch` を一切呼ばない**。安全方向に
 //!   のみ倒し、「何を書き込むべきか」を助言する `isError` の `tools/call`
@@ -83,7 +83,6 @@ use axum::routing::post;
 use axum::{middleware, Router};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
-use tokio::sync::Mutex as AsyncMutex;
 
 use banto_core::ListParams;
 use banto_mcp::{
@@ -122,7 +121,6 @@ use crate::write_control::{WriteControl, WriteControlChange};
 use crate::write_path::{
     execute_write, execute_write_batch, ExternalChannel, WriteDeps, WritePrincipal,
 };
-use crate::write_rate::WriteRateLimiter;
 use banto_server::routes::{record_write_as, AuditActor};
 use banto_server::ServerEvent;
 
@@ -158,7 +156,6 @@ struct McpState {
     api_keys: ApiKeysService,
     write_audit: WriteAuditService,
     write_control: Arc<WriteControl>,
-    rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     events: broadcast::Sender<ServerEvent>,
     local_admin: LocalAdminState,
     /// `get_server_status`専用 - `crate::rest::compute_status`をそのまま
@@ -225,9 +222,9 @@ struct McpState {
 
 /// `POST /mcp`のルーターを組み立てる。呼び出し元
 /// （`crate::rest::api_router_with_controller_mode`）は他の共有 `Arc`
-/// （`manager`/`controller`/`write_control`/`write_audit`/`rate_limiter`/
+/// （`manager`/`controller`/`write_control`/`write_audit`/
 /// `events`/`mqtt`/`system_info`）と**同じインスタンス**を
-/// 渡すこと - `current_values`/レート制限/監査/`compute_status`が REST と
+/// 渡すこと - `current_values`/監査/`compute_status`が REST と
 /// 一貫するために必須（`crate::rest::tag_space_router`の同種の引数と同じ
 /// 共有規律）。
 #[allow(clippy::too_many_arguments)]
@@ -237,7 +234,6 @@ pub(crate) fn mcp_router(
     api_keys: ApiKeysService,
     write_audit: WriteAuditService,
     write_control: Arc<WriteControl>,
-    rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
     events: broadcast::Sender<ServerEvent>,
     local_admin: LocalAdminState,
     mqtt: Arc<MqttPublisher>,
@@ -299,7 +295,6 @@ pub(crate) fn mcp_router(
         api_keys: api_keys.clone(),
         write_audit,
         write_control,
-        rate_limiter,
         events,
         local_admin,
         status,
@@ -1601,11 +1596,8 @@ async fn tool_write_tag_value(
     let deps = WriteDeps {
         manager: state.manager.as_ref(),
         collection_controller: state.collection_controller.as_deref(),
-        api_keys: &state.api_keys,
         write_audit: &state.write_audit,
         write_control: state.write_control.as_ref(),
-        rate_limiter: state.rate_limiter.as_ref(),
-        events: &state.events,
     };
 
     // §3.7・実装指示 「絶対」: ゲート(catalog/writable/enabled/simulation/
@@ -1761,11 +1753,8 @@ async fn tool_write_recipe(
     let deps = WriteDeps {
         manager: state.manager.as_ref(),
         collection_controller: state.collection_controller.as_deref(),
-        api_keys: &state.api_keys,
         write_audit: &state.write_audit,
         write_control: state.write_control.as_ref(),
-        rate_limiter: state.rate_limiter.as_ref(),
-        events: &state.events,
     };
 
     // §3.7・実装指示「絶対」: ゲート本体(重複タグ検出・事前ゲート

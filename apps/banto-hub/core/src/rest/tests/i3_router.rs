@@ -27,17 +27,12 @@ async fn banto_wiring_env() -> (Router, sqlx::SqlitePool, UsersService, tempfile
     let write_control = Arc::new(crate::write_control::WriteControl::new(false));
     let write_audit = crate::write_audit::WriteAuditService::new(pool.clone());
     let mqtt = Arc::new(crate::mqtt::MqttPublisher::new(manager.clone()));
-    let rate_limiter = Arc::new(AsyncMutex::new(WriteRateLimiter::new(
-        crate::write_rate::WriteRateLimitConfig::default(),
-    )));
     let grpc_service = crate::grpc::GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        tx.clone(),
     );
     let grpc_server = Arc::new(crate::grpc::GrpcServer::new(grpc_service));
     let local_admin = LocalAdminService::load(
@@ -62,7 +57,6 @@ async fn banto_wiring_env() -> (Router, sqlx::SqlitePool, UsersService, tempfile
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         crate::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
     (router, pool, users, dir)

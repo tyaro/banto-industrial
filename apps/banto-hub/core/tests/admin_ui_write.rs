@@ -21,13 +21,11 @@ use banto_hub_core::{
         admin_write_target, execute_write, ExternalChannel, RequestedValue, WriteDeps, WriteMeta,
         WritePrincipal, WriteRejection,
     },
-    write_rate::{WriteRateLimitConfig, WriteRateLimiter},
 };
 use banto_tags::{
     CollectionGroupInput, CollectionGroupService, PlcConnectionInput, PlcConnectionService,
     TagInput, TagService, MEM_CONNECTION_NAME, VIRTUAL_PROTOCOL,
 };
-use tokio::sync::{broadcast, Mutex};
 
 /// 監査の行のうち、この試験が見る列。
 #[derive(Debug, PartialEq, sqlx::FromRow)]
@@ -53,7 +51,7 @@ async fn last_row(pool: &sqlx::SqlitePool) -> Row {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_ui_writes_share_the_gates_and_differ_only_in_rate_limit_and_audit() {
+async fn admin_ui_writes_share_the_gates_and_differ_only_in_audit() {
     tokio::time::timeout(Duration::from_secs(30), run())
         .await
         .unwrap();
@@ -147,21 +145,11 @@ async fn run() {
     };
     let audit = WriteAuditService::new(pool.clone());
     let control = WriteControl::new(false);
-    // 1 タグ 1 回で埋まる制限(2 回目で超える)。
-    let limiter = Mutex::new(WriteRateLimiter::new(WriteRateLimitConfig {
-        window: Duration::from_secs(60),
-        global_max: 30,
-        per_tag_max: 1,
-    }));
-    let (events, _) = broadcast::channel(16);
     let deps = WriteDeps {
         manager: &manager,
         collection_controller: None,
-        api_keys: &keys,
         write_audit: &audit,
         write_control: &control,
-        rate_limiter: &limiter,
-        events: &events,
     };
     let actor = AuditActor {
         username: "admin".to_string(),
@@ -267,67 +255,30 @@ async fn run() {
         .unwrap();
     assert_eq!(id, audit_id);
 
-    // 同じ `WriteRateLimiter` に数える: 2 回目は 429 相当。API キーは止めず、
-    // `rate_limit_tripped` の行も残さない(`suppressed_rate_limited` の行だけ)。
-    let outcome = write(&deps, admin_ui, tag.clone()).await;
-    assert!(
-        matches!(outcome.result, Err(WriteRejection::RateLimited)),
-        "{:?}",
-        outcome.result
-    );
-    assert_eq!(outcome.audit_id, None);
-    let row = last_row(&pool).await;
-    assert_eq!(
-        (
-            row.channel.as_str(),
-            row.action.as_str(),
-            row.result.as_str()
-        ),
-        ("admin_ui", "write", "suppressed_rate_limited")
-    );
-    assert_eq!(row.api_key_id, None);
-    assert_eq!(row.actor_username.as_deref(), Some("admin"));
-    let tripped: Option<String> =
-        sqlx::query_scalar("SELECT tripped_at FROM api_keys WHERE id = ?")
-            .bind(issued.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(tripped, None, "an admin UI write never trips an API key");
-    let tripped_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM hub_write_audit WHERE action = 'rate_limit_tripped'",
+    // 頻度の上限は無い(2026-12-16 オーナー決定): 管理画面から続けて書いても全部通り、
+    // `suppressed_rate_limited` の行は残らない。API キーの書込みも同じで、キーは止まらない。
+    for _ in 0..40 {
+        let outcome = write(&deps, admin_ui, tag.clone()).await;
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    }
+    for _ in 0..40 {
+        let outcome = write(&deps, rest, tag.clone()).await;
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    }
+    let limited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hub_write_audit WHERE result IN ('suppressed_rate_limited') OR action = 'rate_limit_tripped'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(tripped_rows, 0);
-
-    // 数は共有する: 人の書き込みで埋まった後の API キーの書き込みは、今までどおり
-    // キーを止めて `rate_limit_tripped` を残す(外部の口の挙動は変わらない)。
-    let outcome = write(&deps, rest, tag.clone()).await;
-    assert!(
-        matches!(outcome.result, Err(WriteRejection::RateLimited)),
-        "{:?}",
-        outcome.result
-    );
-    let row = last_row(&pool).await;
-    assert_eq!(
-        (
-            row.channel.as_str(),
-            row.action.as_str(),
-            row.result.as_str()
-        ),
-        ("rest", "rate_limit_tripped", "suppressed_rate_limited")
-    );
-    assert_eq!(row.api_key_id, Some(issued.id));
-    assert_eq!(row.actor_username, None);
+    assert_eq!(limited, 0);
     let tripped: Option<String> =
         sqlx::query_scalar("SELECT tripped_at FROM api_keys WHERE id = ?")
             .bind(issued.id)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(tripped.is_some(), "an API key write still trips the key");
+    assert_eq!(tripped, None, "an API key write never trips the key");
 
     common::shutdown_test_app(&manager, &pool);
 }

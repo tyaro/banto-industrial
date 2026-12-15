@@ -7,26 +7,20 @@
 //! 親の re-export で保つ。
 
 use super::{
-    broadcast, missing_write_scope_response, session_token_cannot_write_response, ApiError,
-    ApiKeyContext, ApiKeysService, Arc, AsyncMutex, BantoError, CollectionController,
-    CollectorManager, Deserialize, Extension, IntoResponse, Json, Path, Response, Serialize,
-    ServerEvent, State, StatusCode, ToSchema, WriteAuditService, WriteControl, WriteRateLimiter,
+    missing_write_scope_response, session_token_cannot_write_response, ApiError, ApiKeyContext,
+    Arc, BantoError, CollectionController, CollectorManager, Deserialize, Extension, IntoResponse,
+    Json, Path, Response, Serialize, State, StatusCode, ToSchema, WriteAuditService, WriteControl,
 };
 use crate::api_keys::HubScopeChecks;
 
 // --- 書き込みエンドポイント (T2-4、設計 §5.1「POST /api/v1/values/{tag}」・
 // §6 全体) -------------------------------------------------------------
 //
-// ゲート順・監査・レート制限・受付トグルの規律は relay-wright の
+// ゲート順・監査・受付トグルの規律は relay-wright の
 // `engine/writer.rs` を直接の下敷きにしている（§6 実装指示: 「参考実装は
-// relay-wright の engine/{writer,rate_limiter,arming,write_audit}.rs（設計は
-// 流用、コードは hub 語彙で書き直し）」）。hub 固有の差分は主に3点:
-// - relay-wright の `Writer` はルールエンジンが生成する `PendingWrite` を
-//   1タスクが順に処理する専有構造だが、hub は複数の REST/gRPC リクエストが
-//   並行に飛んでくるので、[`WriteRateLimiter`] を `tokio::sync::Mutex` で
-//   包んで共有する（peek→exceed 判定→(ゲート通過なら)record を1つの
-//   ロック区間に収めず、ロックは短時間だけ握って離す - 詳細は
-//   `crate::write_path::execute_write` 本体のコメント参照）。
+// relay-wright の engine/{writer,arming,write_audit}.rs（設計は
+// 流用、コードは hub 語彙で書き直し）」）。hub 固有の差分は主に2点
+// （通常の書込みには頻度の上限が無い。2026-12-16 オーナー決定、`crate::write_path` 参照）:
 // - relay-wright の disarm は「ルールエンジン全体」を止めるが、hub の
 //   `WriteControl` は書き込みエンドポイントの受付可否のみを制御する
 //   （収集自体は止めない）。
@@ -35,7 +29,7 @@ use crate::api_keys::HubScopeChecks;
 //
 // **T4（設計 §5.4）でゲート1〜8の本体を `crate::write_path::execute_write`
 // へ抽出した** - gRPC の `WriteValue`（`crate::grpc`）が REST と同一の
-// ゲート・監査・レート制限を通る必要があり（実装指示「二重実装は絶対に
+// ゲート・監査を通る必要があり（実装指示「二重実装は絶対に
 // 不可」）、以降このモジュールに残るのは REST 固有の前段（セッション token
 // 拒否・JSON body のパース）と、`WriteRejection` を HTTP ステータス + JSON
 // へ変換する [`write_rejection_response`] のみ。
@@ -208,7 +202,7 @@ pub(super) fn write_rejection_status(rejection: &crate::write_path::WriteRejecti
     }
 }
 
-/// [`v1_write_value`] とその周辺(レート制限・受付・監査)が必要とする状態
+/// [`v1_write_value`] とその周辺(受付・監査)が必要とする状態
 /// 一式。`TagSpaceState`とは別の型にしているのは、axum のルーターは
 /// 1つの `State<T>` にしか `.with_state` できないため -
 /// [`tag_space_router`] は GET 系ハンドラ用の `TagSpaceState` の
@@ -225,24 +219,15 @@ pub(super) fn write_rejection_status(rejection: &crate::write_path::WriteRejecti
 pub(super) struct WriteState {
     pub(super) manager: Arc<CollectorManager>,
     pub(super) collection_controller: Option<Arc<CollectionController>>,
-    pub(super) api_keys: ApiKeysService,
     pub(super) write_audit: WriteAuditService,
     pub(super) write_control: Arc<WriteControl>,
-    /// タグ毎+全体の2段レート制限(設計 §6-4)。複数リクエストが並行して
-    /// 飛んでくるため`tokio::sync::Mutex`で包んで共有する - relay-wright
-    /// の `Writer` が単一タスク専有だったのと違い、hub はこの1個の
-    /// リミッタを複数リクエストが取り合う。ロックは「peek」「record」の
-    /// 各操作の間だけ短時間握る(`crate::write_path::execute_write` 本体の
-    /// コメント参照)。
-    pub(super) rate_limiter: Arc<AsyncMutex<WriteRateLimiter>>,
-    pub(super) events: broadcast::Sender<ServerEvent>,
 }
 
 /// `POST /api/v1/values/{tag}` - 書き込み(設計 §5.1・§6 全体)。
 ///
 /// API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。
 /// 旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。
-/// Hub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証やレート制限などは
+/// Hub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証、生存信号の上限などは
 /// どちらの方式にも適用される（`crate::write_path::execute_write`）。
 #[utoipa::path(
     post,
@@ -255,7 +240,7 @@ pub(super) struct WriteState {
         (status = 404, description = "catalog に存在しない外部名"),
         (status = 409, description = "tag_disabled / write_target_changed"),
         (status = 422, description = "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of(後ろ 2 つは監査に残さず、PLC へも送らない)"),
-        (status = 429, description = "rate_limited"),
+        (status = 429, description = "rate_limited（生存信号のタグの上限: タグごとに 1 秒に 2 回。通常のタグには上限が無い）"),
         (status = 501, description = "write_unsupported_protocol"),
         (status = 502, description = "write_failed(送って失敗が確定した)または write_uncertain(送ったあとで結果が分からない。効いているかもしれないので自動で再送しない)。監査の行を作った後の失敗なので、本文に `audit_id` が付く"),
         (status = 503, description = "writes_disabled / collection_not_running"),
@@ -308,11 +293,8 @@ pub(super) async fn v1_write_value(
     let deps = crate::write_path::WriteDeps {
         manager: state.manager.as_ref(),
         collection_controller: state.collection_controller.as_deref(),
-        api_keys: &state.api_keys,
         write_audit: &state.write_audit,
         write_control: state.write_control.as_ref(),
-        rate_limiter: state.rate_limiter.as_ref(),
-        events: &state.events,
     };
 
     let outcome = crate::write_path::execute_write(
@@ -496,11 +478,8 @@ pub(super) async fn v1_write_values_batch(
     let deps = crate::write_path::WriteDeps {
         manager: state.manager.as_ref(),
         collection_controller: state.collection_controller.as_deref(),
-        api_keys: &state.api_keys,
         write_audit: &state.write_audit,
         write_control: state.write_control.as_ref(),
-        rate_limiter: state.rate_limiter.as_ref(),
-        events: &state.events,
     };
 
     let outcomes = crate::write_path::execute_write_batch(

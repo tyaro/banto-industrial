@@ -67,10 +67,11 @@
 //! ## トリップ（T2-4、設計 §6-4・2026-08-05 決定）
 //!
 //! `tripped_at` は `revoked_at`（T0-2、不可逆の失効）とは**別の解除可能な
-//! 状態**。書き込みレート制限（`crate::write_rate`）を超過したキーは
-//! `crate::rest` の書き込みハンドラが [`ApiKeysService::trip`] を呼んで
-//! トリップさせ、admin が管理 UI から [`ApiKeysService::clear_trip`] で
-//! 手動解除する。[`ApiKeysService::lookup`] の判定順は
+//! 状態**。2026-12-16 から、Hub は通常の書込みの頻度を制限せず、新しく
+//! トリップすることは無い（トリップさせる API も画面も無い。
+//! [`ApiKeysService::trip`] は共有 crate の口として残り、試験だけが使う）。
+//! 残るのは以前のレート制限で止まったキーだけで、admin が管理 UI から
+//! [`ApiKeysService::clear_trip`] で解除する。[`ApiKeysService::lookup`] の判定順は
 //! **ハッシュ一致 → revoked → tripped → expired**（
 //! 共有 crate の「照合の順」の情報漏洩防止の理由付けと同じ順序 - T0-2 の
 //! revoked チェックがハッシュ一致より先に来てはならないのと同じ理由で、

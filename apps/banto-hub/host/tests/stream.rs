@@ -299,21 +299,14 @@ async fn test_app_with(
     let mqtt = std::sync::Arc::new(banto_hub_core::mqtt::MqttPublisher::new(manager.clone()));
     // T4: this file exercises the WebSocket subscription surface only
     // (`tests/grpc.rs` covers gRPC's `StreamValues`) - `api_router`'s T4
-    // arguments (the REST/gRPC-shared rate_limiter and `GrpcServer`) are
-    // still required, so construct them without ever calling `apply`.
-    let rate_limiter = std::sync::Arc::new(tokio::sync::Mutex::new(
-        banto_hub_core::write_rate::WriteRateLimiter::new(
-            banto_hub_core::write_rate::WriteRateLimitConfig::default(),
-        ),
-    ));
+    // argument (`GrpcServer`) is still required, so construct it without
+    // ever calling `apply`.
     let grpc_service = banto_hub_core::grpc::GrpcService::new(
         manager.clone(),
         api_keys.clone(),
         audit.clone(),
         write_audit.clone(),
         write_control.clone(),
-        rate_limiter.clone(),
-        events_tx.clone(),
     );
     let grpc_server = std::sync::Arc::new(banto_hub_core::grpc::GrpcServer::new(grpc_service));
     let settings = SettingsService::new(Db::Sqlite(pool.clone()));
@@ -343,7 +336,6 @@ async fn test_app_with(
         write_audit,
         mqtt,
         grpc_server,
-        rate_limiter,
         banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
     let router = match revalidation {
