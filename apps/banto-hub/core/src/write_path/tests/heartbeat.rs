@@ -190,6 +190,11 @@ impl Env {
             .await
             .unwrap();
         let handle = self.manager.sessions().ensure_connection(&conn).unwrap();
+        Self::wait_connected(&handle).await;
+    }
+
+    /// セッションは裏で接続するので、つながるまで待つ(未接続の間の書込みは断られる)。
+    async fn wait_connected(handle: &banto_broker::BrokerHandle) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while handle.read(Vec::new()).await.is_err() {
             assert!(
@@ -707,7 +712,8 @@ impl Env {
                 .get(self.conn_id)
                 .await
                 .unwrap();
-            self.manager
+            let handle = self
+                .manager
                 .sessions()
                 .ensure_simulated_connection(
                     &conn,
@@ -715,6 +721,7 @@ impl Env {
                     banto_broker::SimDevice::new(),
                 )
                 .unwrap();
+            Self::wait_connected(&handle).await;
         } else {
             self.start_session().await;
         }
@@ -768,8 +775,10 @@ async fn heartbeat_state_starts_over_when_the_write_target_changes() {
     assert_eq!(before.target, Some("simulator"));
     assert_eq!((before.last_ok_at.as_deref(), before.ok_count), (None, 0));
 
-    assert!(env.beat(&k, 1.0).await.result.is_ok());
-    assert!(env.beat(&k, 2.0).await.result.is_ok());
+    for value in [1.0, 2.0] {
+        let outcome = env.beat(&k, value).await;
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    }
     // シミュレータは偽の機器の `FAIL_RAW` を断らないので、範囲外の値(u16)で失敗させる。
     assert!(env.beat(&k, 70_000.0).await.audit_id.is_some());
     let on_sim = env.current_snapshot().await;

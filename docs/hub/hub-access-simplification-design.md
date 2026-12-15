@@ -347,6 +347,11 @@ CREATE TABLE hub_group_publication (
 - Hub コアの結合試験 9 件が合格。ローカル管理で新方式のキーを発行して空のカタログを読めること、管理画面の書込み、管理者とその他のロールの認可を確認した。
 - §10.23 は `published_key_writes_only_when_saved_and_live_targets_match` で再確認した（`f69afa47`）。有効な設定で書けた同じ新方式のキーを使い、保存した番地と稼働中の番地が食い違う場合に、単発は 409 `write_target_changed`、一括は対象の `write_target_changed` と同じ要求内の `batch_aborted` を返した。旧・新両方の番地と同じ要求内の他の番地が、模擬 PLC で変化していないことを確認した。
 
+### 頻度の上限をやめた後の受入（2026-12-16）
+
+- alpha.7 で作った DB とキーを引き継ぎ、実物の Hub と模擬 PLC で §10.11〜13・15〜20・22 を確認した。ロックダウンの前と後の 2 構成で各 64 項目が合格。同じタグへの 150 回の連続書込みが順に全部届き、旧方式のキー・まとめ書き・管理画面用の API の各 40 回も通った。alpha.7 の上限で止まったキーは更新後も止まったままで、解除すると使えた。切り替えの確かめと実行は API で行い、画面は 2026-12-14 の Playwright による。
+- **模擬 PLC では、連続書込みの間の収集周期と操作の応答を測っていない**。自動の書込みがある既存の設備へ配布する条件として、実際の PLC でタグの更新間隔と通常の操作の応答を確かめ、結果をここに残す（PR #1547 のレビュー。手順は [運用書](banto-hub-operations.md#書込みの頻度とトリップの解除)）。SCADA の自動の action の上限は tyaro/temp-scada#561 で扱う。
+
 ### temp-scada の Hub 接続
 
 2026-12-14、temp-scada の `work`（`cfb0a538`）を確認。Hub SDK は `2fdca231` を参照している。段 3a・3b を含む industrial の参照可能な同一リビジョンへ、`banto-hub-bootstrap` と `banto-tagclient` の依存をまとめて更新する。対象はルート、`crates/scada-host`、`apps/banto-scada/src-tauri` の依存定義と、ルート・Tauri の `Cargo.lock`。
