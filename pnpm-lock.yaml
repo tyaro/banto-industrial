@@ -46,16 +46,16 @@ importers:
         version: link:../../packages/demo-backend
       '@banto/admin-core':
         specifier: github:tyaro/banto#v13.1.0&path:packages/admin-core
-        version: https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/admin-core
+        version: git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/admin-core
       '@banto/charts':
         specifier: github:tyaro/banto#v13.1.0&path:packages/charts
-        version: https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/charts
+        version: git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/charts
       '@banto/dock-svelte':
         specifier: github:tyaro/banto#v13.1.0&path:packages/dock-svelte
         version: https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/dock-svelte
       '@banto/forms':
         specifier: github:tyaro/banto#v13.1.0&path:packages/forms
-        version: https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/forms
+        version: git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/forms
       '@banto/grid-svelte':
         specifier: github:tyaro/banto#v13.1.0&path:packages/grid-svelte
         version: https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/grid-svelte
@@ -74,10 +74,10 @@ importers:
     devDependencies:
       '@sveltejs/adapter-static':
         specifier: ^4.0.1
-        version: 4.0.1(@sveltejs/kit@3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0)))
+        version: 4.0.1(@sveltejs/kit@3.5.2(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0)))
       '@sveltejs/kit':
-        specifier: ^3.4.1
-        version: 3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))
+        specifier: ^3.5.2
+        version: 3.5.2(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.3.2
         version: 7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0))
@@ -141,10 +141,10 @@ importers:
     devDependencies:
       '@sveltejs/adapter-static':
         specifier: ^4.0.1
-        version: 4.0.1(@sveltejs/kit@3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0)))
+        version: 4.0.1(@sveltejs/kit@3.5.2(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0)))
       '@sveltejs/kit':
-        specifier: ^3.4.1
-        version: 3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))
+        specifier: ^3.5.2
+        version: 3.5.2(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.3.2
         version: 7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0))
@@ -209,8 +209,16 @@ importers:
 
 packages:
 
+  '@banto/admin-core@git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/admin-core':
+    resolution: {commit: f53b8f4350941bd9df676c1be3a4d9caeea014e2, path: packages/admin-core, repo: git@github.com:tyaro/banto.git, type: git}
+    version: 13.1.0
+
   '@banto/admin-core@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/admin-core':
     resolution: {path: packages/admin-core, tarball: https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2}
+    version: 13.1.0
+
+  '@banto/charts@git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/charts':
+    resolution: {commit: f53b8f4350941bd9df676c1be3a4d9caeea014e2, path: packages/charts, repo: git@github.com:tyaro/banto.git, type: git}
     version: 13.1.0
 
   '@banto/charts@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/charts':
@@ -219,6 +227,10 @@ packages:
 
   '@banto/dock-svelte@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/dock-svelte':
     resolution: {path: packages/dock-svelte, tarball: https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2}
+    version: 13.1.0
+
+  '@banto/forms@git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/forms':
+    resolution: {commit: f53b8f4350941bd9df676c1be3a4d9caeea014e2, path: packages/forms, repo: git@github.com:tyaro/banto.git, type: git}
     version: 13.1.0
 
   '@banto/forms@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/forms':
@@ -450,11 +462,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@rolldown/pluginutils@1.0.1':
-    resolution: {integrity: sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==}
-
-  '@rolldown/pluginutils@1.1.1':
-    resolution: {integrity: sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA==}
+  '@rolldown/pluginutils@1.1.2':
+    resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
 
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
@@ -469,15 +478,15 @@ packages:
     peerDependencies:
       '@sveltejs/kit': ^3.0.0-next.0
 
-  '@sveltejs/kit@3.4.1':
-    resolution: {integrity: sha512-AQwy6NVRJYPuMJdz27jehqD8o2u1wn3nyMV0+RqiZuLNSHqVkihfoHcjzI2295CUiAVJL8I1mK1bJxTWtTX1kg==}
+  '@sveltejs/kit@3.5.2':
+    resolution: {integrity: sha512-NOUA60hur0QRbMbIRtBklUuhm6X4h3xi206E675OEiShd6X1rQvBgvmJm8ERpkV/DMt4hTGdqPgMklPAaH0gjw==}
     engines: {node: '>=22.17'}
     hasBin: true
     peerDependencies:
       '@opentelemetry/api': ^1.0.0
       '@sveltejs/vite-plugin-svelte': ^7.0.0
       svelte: ^5.57.1
-      typescript: ^6.0.0
+      typescript: ^6.0.0 || ^7.1.0
       vite: ^8.0.12
     peerDependenciesMeta:
       '@opentelemetry/api':
@@ -838,9 +847,6 @@ packages:
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
-
-  devalue@5.9.4:
-    resolution: {integrity: sha512-sPAT4pztbu6586/hrhOnMKS17IJrvg12mXiSPSS3W5qDeN2RGgvZ0diZCm31dBbnevfVmujNO3IM2wrS4Y2Rhg==}
 
   devalue@6.0.4:
     resolution: {integrity: sha512-8L3d5HaKt6/wnWKRtwmJu7qrLM6YiGb6mxktIFfgjQzQzIAR5vAZdHioZv/252Pp4SN/xu47oxe7RlwoZzWTTA==}
@@ -1501,11 +1507,17 @@ packages:
 
 snapshots:
 
+  '@banto/admin-core@git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/admin-core': {}
+
   '@banto/admin-core@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/admin-core': {}
+
+  '@banto/charts@git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/charts': {}
 
   '@banto/charts@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/charts': {}
 
   '@banto/dock-svelte@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/dock-svelte': {}
+
+  '@banto/forms@git+https://git@github.com:tyaro/banto.git#f53b8f4350941bd9df676c1be3a4d9caeea014e2&path:packages/forms': {}
 
   '@banto/forms@https://codeload.github.com/tyaro/banto/tar.gz/f53b8f4350941bd9df676c1be3a4d9caeea014e2#path:packages/forms': {}
 
@@ -1668,9 +1680,7 @@ snapshots:
   '@rolldown/binding-win32-x64-msvc@1.3.4':
     optional: true
 
-  '@rolldown/pluginutils@1.0.1': {}
-
-  '@rolldown/pluginutils@1.1.1': {}
+  '@rolldown/pluginutils@1.1.2': {}
 
   '@standard-schema/spec@1.1.0': {}
 
@@ -1678,18 +1688,18 @@ snapshots:
     dependencies:
       acorn: 8.19.0
 
-  '@sveltejs/adapter-static@4.0.1(@sveltejs/kit@3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0)))':
+  '@sveltejs/adapter-static@4.0.1(@sveltejs/kit@3.5.2(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0)))':
     dependencies:
-      '@sveltejs/kit': 3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))
+      '@sveltejs/kit': 3.5.2(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))
 
-  '@sveltejs/kit@3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))':
+  '@sveltejs/kit@3.5.2(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0)))(svelte@5.60.0(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.1(jiti@2.7.0))':
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
-      '@rolldown/pluginutils': 1.0.1
+      '@rolldown/pluginutils': 1.1.2
       '@standard-schema/spec': 1.1.0
       '@sveltejs/vite-plugin-svelte': 7.3.2(svelte@5.60.0(@typescript-eslint/types@8.74.0))(vite@8.4.1(jiti@2.7.0))
       cookie: 2.0.2
-      devalue: 5.9.4
+      devalue: 6.0.4
       esm-env: 1.2.2
       magic-string: 1.4.5
       mrmime: 2.0.1
@@ -2005,8 +2015,6 @@ snapshots:
   deepmerge@4.3.1: {}
 
   detect-libc@2.1.2: {}
-
-  devalue@5.9.4: {}
 
   devalue@6.0.4: {}
 
@@ -2384,7 +2392,7 @@ snapshots:
   rolldown@1.3.4:
     dependencies:
       '@oxc-project/types': 0.160.0
-      '@rolldown/pluginutils': 1.1.1
+      '@rolldown/pluginutils': 1.1.2
     optionalDependencies:
       '@rolldown/binding-android-arm-eabi': 1.3.4
       '@rolldown/binding-android-arm64': 1.3.4
