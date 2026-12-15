@@ -37,6 +37,7 @@ GET /api/openapi.json
 GET /api/permissions
 GET /api/plc-connections
 GET /api/plc-connections/{id}
+GET /api/postgres-backups
 GET /api/reports
 GET /api/reports/{id}
 GET /api/reports/{id}/daily
@@ -69,6 +70,7 @@ POST /api/collection-groups
 POST /api/display-groups
 POST /api/free-trends
 POST /api/plc-connections
+POST /api/postgres-backups
 POST /api/reports
 POST /api/reports/{id}/duplicate
 POST /api/tags

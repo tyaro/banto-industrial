@@ -299,7 +299,7 @@ impl fmt::Display for HubApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unauthorized => f.write_str(
-                "Hub に拒否されました（401/403）。API キーのスコープ（admin と read）と有効性を確認してください",
+                "Hub に拒否されました（401/403）。API キーの有効性と admin スコープを確認してください",
             ),
             Self::Status(code) => write!(f, "Hub が想定外のステータスを返しました: HTTP {code}"),
             Self::Transport => f.write_str("Hub へ接続できません（未起動・ポート・ファイアウォール）"),

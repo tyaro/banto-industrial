@@ -78,7 +78,7 @@ $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate
 $cert.NotBefore; $cert.NotAfter; $cert.Thumbprint   # 期限が試験の間に切れないこと
 ```
 
-- Hub の管理画面で `read` のスコープの API キーを発行して控える（警報サーバーの設定の `[hub] api_key` に使う。値は記録しない）。
+- [Hub の購読キーの手順](../alarm-server/alarm-server-design.md#32-hub-からの値の取り方)で、警報サーバーの設定の `[hub].api_key` を用意する。キーの値は試験記録に残さない。
 - Hub の `hub_id` を管理画面で確かめる。
 - ビットを変える試験用のタグを Hub に 1 つ登録しておく（§5 で使う）。
 

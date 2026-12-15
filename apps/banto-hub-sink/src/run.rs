@@ -737,7 +737,7 @@ impl Engine {
                 let delay = backoff_delay(self.subscription_attempt);
                 self.subscription_retry_at = Some(Instant::now() + delay);
                 log_err_line(&format!(
-                    "banto-hub-sink: warn: Hub の購読が終了しました（{:.0} 秒後に張り直します。API キーのスコープに read が含まれているか確認してください）",
+                    "banto-hub-sink: warn: Hub の購読が終了しました（{:.0} 秒後に張り直します。API キーの有効性、対象グループの REST・WebSocket 公開、旧方式のキーでは読み取りスコープも確認してください）",
                     delay.as_secs_f64()
                 ));
                 return;

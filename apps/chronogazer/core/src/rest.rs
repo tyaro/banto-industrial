@@ -37,6 +37,8 @@
 //! | POST   | `/api/backups/{fileName}/restore` | -   | 204 (admin)             |
 //! | GET    | `/api/backups/pending-restore` | -      | `PendingRestoreInfo \| null` (admin) |
 //! | DELETE | `/api/backups/pending-restore` | -      | 204 (admin)             |
+//! | POST   | `/api/postgres-backups` | -             | always an error here: the router comes from banto v13.1.0, but this app stays on SQLite and never configures a PostgreSQL backup (admin) |
+//! | GET    | `/api/postgres-backups` | -             | `available: false` with an empty history, for the same reason (admin) |
 //! | GET    | `/api/plc-connections`      | -              | `PlcConnectionResponse[]` (viewer+, #383 段階2a/R1-B) |
 //! | POST   | `/api/plc-connections`      | `PlcConnectionPayload` | `PlcConnectionResponse` (editor+) |
 //! | GET    | `/api/plc-connections/{id}` | -              | `PlcConnectionResponse` (viewer+) |
