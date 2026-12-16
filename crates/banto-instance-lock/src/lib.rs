@@ -271,7 +271,7 @@ fn acquire_mutex_windows(
     use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
 
     /// `OpenMutexW` の `dwDesiredAccess` — Win32 `SYNCHRONIZE`（0x0010_0000）。
-    /// windows-sys 0.61 の既定 feature セットに定数 export が無いためリテラル化。
+    /// windows-sys の既定 feature セットに定数 export が無いためリテラル化。
     const MUTEX_SYNCHRONIZE: u32 = 0x0010_0000;
 
     let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();

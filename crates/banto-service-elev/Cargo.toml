@@ -10,8 +10,8 @@ publish.workspace = true
 thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# 既存の 0.61 系（banto-hub-core・banto-hub-shell・banto-service-control と
-# 同じ版）。新しい crate は増えず、feature を足すだけ（どれも banto-hub-core と
+# banto-hub-core・banto-hub-shell・banto-service-control と同じ 0.101 系。
+# feature を足すだけ（どれも banto-hub-core と
 # banto-hub-shell が #392 B3-3a まで持っていたもの）:
 # - Win32_NetworkManagement_NetManagement: NetLocalGroupAdd /
 #   NetLocalGroupAddMembers（ローカルグループの作成・メンバーの追加）
@@ -24,7 +24,7 @@ thiserror = { workspace = true }
 # - Win32_UI_Shell / Win32_UI_WindowsAndMessaging / Win32_System_Registry:
 #   ShellExecuteExW（verb "runas"）。`SHELLEXECUTEINFOW` は `hkeyClass: HKEY`
 #   を持つので Win32_System_Registry が要る
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Security",

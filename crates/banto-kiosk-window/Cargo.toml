@@ -15,8 +15,8 @@ banto-instance-lock = { path = "../banto-instance-lock" }
 
 [target.'cfg(windows)'.dependencies]
 # 無操作の測定（`GetLastInputInfo`）と HKCU\...\Run の登録（レジストリ API）。
-# banto-instance-lock と同じ 0.61 系。
-windows-sys = { version = "0.61", features = [
+# banto-instance-lock と同じ 0.101 系。
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

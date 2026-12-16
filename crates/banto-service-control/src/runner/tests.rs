@@ -161,7 +161,8 @@ fn service_exit_maps_to_scm_exit_codes() {
 #[test]
 fn service_exit_maps_to_windows_exit_codes() {
     use windows_service::service::ServiceExitCode;
-    use windows_sys::Win32::System::Services::SERVICE_STATUS;
+    // `windows-service` が取るのは windows-sys 0.61 の型（Cargo.toml の dev-dependencies 参照）。
+    use windows_sys_061::Win32::System::Services::SERVICE_STATUS;
     for exit in [
         ServiceExit::Success,
         ServiceExit::Specific(1),
