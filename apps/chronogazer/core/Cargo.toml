@@ -103,12 +103,11 @@ qrcode = { workspace = true }
 
 # #392 B1-5: `chronogazer-server`（bin）のコンソールの扱い - Ctrl の受け取り
 # （`SetConsoleCtrlHandler`）と、標準出力・標準エラー出力のログファイルへの
-# 向け直し（`CreatePipe`・`SetStdHandle`・`ReadFile`・`WriteConsoleW`）。既存の
-# 0.61 系（banto-safe-root・banto-instance-lock と同じ版）で、feature を足す
-# だけ（Cargo.lock にノードは増えない）。
+# 向け直し（`CreatePipe`・`SetStdHandle`・`ReadFile`・`WriteConsoleW`）。banto-safe-root・
+# banto-instance-lock と同じ 0.101 系で、feature を足すだけ。
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -142,10 +141,9 @@ parquet = { workspace = true }
 arrow-array = { workspace = true }
 # R1-D の D-4（2026-10-09）: tests/mini_soak.rs の working set の記録
 # （`GetProcessMemoryInfo`）専用。`apps/banto-hub/core` の tests/soak.rs と
-# 同じもの（同じ 0.61 系・同じ feature）で、tokio/mio 等が既に依存木に持って
-# いるので Cargo.lock にノードは増えない。
+# 同じもの（同じ 0.101 系・同じ feature）。
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

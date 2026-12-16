@@ -35,13 +35,13 @@ banto-service-elev = { path = "../../../crates/banto-service-elev" }
 banto-instance-lock = { path = "../../../crates/banto-instance-lock" }
 
 [target.'cfg(windows)'.dependencies]
-# 既存の 0.61 系（新しい crate は増えない）:
+# 0.101 系:
 # - Win32_System_LibraryLoader: SetDefaultDllDirectories（main の先頭で DLL の
 #   探し先を System32 に限る。監査 C4）
 # マシンの環境変数（RegGetValueW）・既知のフォルダ（SHGetKnownFolderPath）の読み取りは
 # #626 PR-A で `banto_safe_root::guard::win` へ移した（その feature は
 # banto-safe-root が持つ）。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
 ] }
@@ -57,9 +57,9 @@ tempfile = { workspace = true }
 
 # #642: `src/win.rs` のテストの反証（ルートを作る直前に、確かめた親をその場で
 # `FSCTL_SET_REPARSE_POINT` でジャンクションにする - `CreateFileW`・`DeviceIoControl`）。
-# 本番には足さない。既存の 0.61 系（新しい crate は増えない）。
+# 本番には足さない。0.101 系。
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

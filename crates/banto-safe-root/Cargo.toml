@@ -21,8 +21,8 @@ sqlx = { workspace = true, optional = true, features = ["runtime-tokio", "sqlite
 libsqlite3-sys = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-# 既存の 0.61 系（banto-hub-core・banto-instance-lock と同じ版）。新しい crate は
-# 増えず、feature を足すだけ（`banto-secret-store` から移したときの内訳）:
+# banto-hub-core・banto-instance-lock と同じ 0.101 系。
+# feature を足すだけ（`banto-secret-store` から移したときの内訳）:
 # - Win32_Security / Win32_Security_Authorization: SDDL からの記述子の作成、
 #   DACL の読み戻し（GetNamedSecurityInfoW・GetAce）、SID の文字列化、
 #   DACL の書き直し（SetNamedSecurityInfoW）、SetSecurityInfo（ハンドルで DACL と
@@ -42,7 +42,7 @@ libsqlite3-sys = { workspace = true, optional = true }
 # - Win32_System_SystemServices: `PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY`（#623 の (3b)、
 #   `redirection::enable_redirection_guard`。`SetProcessMitigationPolicy` は
 #   Win32_System_Threading）
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
@@ -68,7 +68,7 @@ banto-service-elev = { path = "../banto-service-elev" }
 # テストで、pin を持ったままフォルダをその場でジャンクションにする反証（#392 B3-3b の
 # 監査 Must 2）に DeviceIoControl / FSCTL_SET_REPARSE_POINT を使う。本番には足さない
 # （feature だけで新しい crate は増えない）。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
 ] }

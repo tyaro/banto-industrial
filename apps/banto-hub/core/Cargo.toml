@@ -90,7 +90,7 @@ banto-tagclient = { path = "../../../crates/banto-tagclient" }
 # 以前は ACL の部品のために `banto-safe-root` だけに依存していた。`banto-secret-store` に
 # 付いてくる workspace の crate は `banto-hub-bootstrap`・`banto-tagclient`（KeyStore の
 # アダプタ用。この crate からは使わない）で、その外の依存（reqwest・tungstenite・sha2・hex・
-# zeroize・windows-sys 0.61）はこの crate が既に持つもの。Cargo.lock に新しい crate は
+# zeroize・windows-sys 0.101）はこの crate が既に持つもの。Cargo.lock に新しい crate は
 # 増えない（この crate の依存の行が増えるだけ）。CI の変更判定（`.github/scripts/ci-changes.mjs`
 # の依存グラフ）では、`banto-secret-store`・`banto-hub-bootstrap`・`banto-tagclient` の変更で
 # hub 側も走るようになる（`ci-changes.test.mjs` の G と表を合わせた）。非 Windows でも
@@ -269,16 +269,15 @@ banto-driver-conformance = { path = "../../../crates/banto-driver-conformance", 
 # T5-4（docs/archive/t5-handoff.md §3「ソークテスト」）: tests/soak.rs の RSS
 # サンプリング（`GetProcessMemoryInfo`）専用だった（R2b-0 で tests/soak.rs は
 # `banto-hub-host` へ移り、`Win32_System_ProcessStatus` は向こうでも持つ。Windows で
-# 確かめるまでここからは外していない）。新規の依存ノードは増えない -
-# tokio/mio/tempfile 等が既に windows-sys 0.61 系を依存木に持っている
-# （Cargo.lock 参照）ので、同じバージョン系列を明示するだけ。テストコードの
+# 確かめるまでここからは外していない）。自分たちの windows-sys は
+# 0.101 系（tokio/mio/tempfile 等は 0.61 系のままで、Cargo.lock に両方ある）。テストコードの
 # みが使うので dev-dependency。
 #
 # #626（2026-10-16）: `src/profile_grant/win/tests.rs`の反証（その場の
 # すり替え）で、書き直しの直前にフォルダを`FSCTL_SET_REPARSE_POINT`で
 # ジャンクションにする（`CreateFileW`・`DeviceIoControl`）。本番には足さない。
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
@@ -304,8 +303,8 @@ socket2 = "0.6"
 # `GetLastError`/`ERROR_ALREADY_EXISTS`）で Desktop/Service 間の排他を取る。
 # `CreateMutexW`系 API は`Win32_Security`feature を要求する
 # （`SECURITY_ATTRIBUTES`引数の型のため - null を渡すだけで実際には使わない）。
-# 既に`[target.'cfg(windows)'.dev-dependencies]`が同じ 0.61 系を使っている
-# （tests/soak.rs）ので新規バージョン系列は増えない。
+# 既に`[target.'cfg(windows)'.dev-dependencies]`が同じ 0.101 系を使っている
+# （tests/soak.rs）。
 #
 # T17-2 スライス2（docs/hub/banto-hub-t17-design.md §3「T17-2」）: `service_elevated.rs`
 # が UAC 昇格ヘルパー用に4 feature 追加した -
@@ -334,8 +333,8 @@ socket2 = "0.6"
 # `service_elevated.rs`の`reset-password`/`revert-to-local-admin`）:
 # `Win32_System_Console`を追加した - `GetStdHandle`/`GetConsoleMode`/
 # `SetConsoleMode`/`ENABLE_ECHO_INPUT`（`reset-password`が新しいパスワードを
-# 標準入力から読む際、コンソールのエコーを一時的に止めるため。新しい
-# クレートは増えず、既存の`windows-sys`0.61系列に feature を足すだけ）。
+# 標準入力から読む際、コンソールのエコーを一時的に止めるため。既存の
+# `windows-sys`0.101系列に feature を足すだけ）。
 #
 # #392 B3-3b（監査 C4）で足した`Win32_System_LibraryLoader`（`banto-hub-elev`の
 # `main`の`SetDefaultDllDirectories`）は、R1-7a で bin と一緒に`banto-hub-host`へ移した。
@@ -348,7 +347,7 @@ socket2 = "0.6"
 # を追加した - `profile_grant::win::owner_lookup`が記録の SID を照会し
 # （`ConvertStringSidToSidW`・`LookupAccountSidW`）、名前を解けなければこの PC のアカウントの
 # ドメインの SID（`LsaOpenPolicy`・`LsaQueryInformationPolicy`・`ConvertSidToStringSidW`）と比べる。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_Security",

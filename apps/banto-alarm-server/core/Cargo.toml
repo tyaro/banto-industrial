@@ -79,9 +79,9 @@ banto-api-keys = { path = "../../../crates/banto-api-keys" }
 [target.'cfg(windows)'.dependencies]
 # TLS の待ち受けを bind の前に `SO_EXCLUSIVEADDRUSE` で排他にする（P7b-3、`tls_listen`。Hub の
 # `bind_exclusive` と同じ。socket2 0.6 に専用の関数が無いので windows-sys の `setsockopt`）。
-# どちらも Cargo.lock に既にある版（socket2 0.6 は tokio、windows-sys 0.61 は Hub）。
+# socket2 0.6 は Cargo.lock に既にある版（tokio）。windows-sys 0.101 は Hub と同じ版（tokio などは 0.61 のまま）。
 socket2 = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

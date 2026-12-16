@@ -2293,9 +2293,9 @@ pub(crate) mod imp {
                 buffer.as_mut_ptr().cast(),
                 (buffer.len() * 8) as u32,
                 FileIdExtdDirectoryInformation,
-                true,
+                1,
                 &mask,
-                true,
+                1,
             )
         };
         if status == STATUS_NO_SUCH_FILE || status == STATUS_NO_MORE_FILES {
@@ -3529,7 +3529,7 @@ pub(crate) mod imp {
         use windows_sys::Win32::Storage::FileSystem::{
             FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
         };
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: `handle` は DELETE を持つ有効なハンドル。`info` は呼び出しの間生きている。
         let ok = unsafe {
             SetFileInformationByHandle(

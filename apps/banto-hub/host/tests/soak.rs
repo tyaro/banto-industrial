@@ -64,9 +64,8 @@
 //! （`--nocapture`で可視）。banto-hub は Windows 専用前提（tag-server-design.md
 //! §8「Windows 専用前提は tstore と同じ」）なので Win32
 //! `GetProcessMemoryInfo`を直接呼ぶ薄い FFI ラッパーとし、新規 crate
-//! 依存は追加していない（tokio/mio/tempfile 等が既に`windows-sys 0.61`を
-//! 依存木に持っているため、`[target.'cfg(windows)'.dev-dependencies]`への
-//! 追加は新しい依存ノードを増やさない - `Cargo.toml`のコメント参照）。
+//! 依存は追加していない（`windows-sys`は自分たちの 0.101 系を使う。
+//! `Cargo.toml`のコメント参照）。
 //! 非 Windows ビルド（`cargo check --workspace`等のクロスプラットフォーム
 //! カバレッジ用）は`None`を返すフォールバックにしてある。
 //!
