@@ -12,6 +12,8 @@ publish.workspace = true
 update-test-fixture = []
 
 [dependencies]
+# TLS の暗号の実装を選ぶ 1 か所（ring のまま。非推奨の呼び出しをここに閉じ込める）。
+banto-tls-provider = { path = "../../../crates/banto-tls-provider" }
 # 警報の状態機械（P1）。この crate は入力を当てて保存し、書けたら確定するだけ。
 banto-alarm = { path = "../../../crates/banto-alarm" }
 # 設計 §7.1 の SQLite。開き方は Hub と同じ `banto_storage::connect_sqlite`、

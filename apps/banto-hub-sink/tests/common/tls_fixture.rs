@@ -66,7 +66,7 @@ impl TlsFixture {
         let key = PrivateKeyDer::from_pem_file(&self.key).unwrap();
         Arc::new(
             tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::ring::default_provider(),
+                banto_tls_provider::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

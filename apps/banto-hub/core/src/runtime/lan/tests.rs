@@ -177,13 +177,12 @@ async fn lan_login_and_status_use_the_hub_router() {
     assert_ne!(addr, running.local_addr());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(checked.cert_der).unwrap();
-    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client =
+        rustls::ClientConfig::builder_with_provider(Arc::new(banto_tls_provider::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let tls = TlsConnector::from(Arc::new(client));
     assert_eq!(request(&tls, addr, "/api/status", None, None).await.0, 401);
     let (status, login) = request(

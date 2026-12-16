@@ -265,14 +265,13 @@ impl TlsConfig {
             return Err(TlsError::Certificate);
         }
         let key = key.map_err(|_| TlsError::PrivateKey)?;
-        let config = ServerConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| TlsError::InvalidIdentity)?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|_| TlsError::InvalidIdentity)?;
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(banto_tls_provider::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| TlsError::InvalidIdentity)?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|_| TlsError::InvalidIdentity)?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 }
@@ -880,7 +879,7 @@ impl BoundTls {
         }
 
         let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ServerConfig::builder_with_provider(Arc::new(banto_tls_provider::ring_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
                 .map_err(|_| "LAN TLS の設定を作れません".to_owned())?
                 .with_no_client_auth()
@@ -1252,7 +1251,7 @@ mod tests {
         };
         let client_config = Arc::new(
             tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::ring::default_provider(),
+                banto_tls_provider::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1378,7 +1377,7 @@ mod tests {
         roots.add(key_pair.cert.der().clone()).unwrap();
         let client = Arc::new(
             tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::ring::default_provider(),
+                banto_tls_provider::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1551,7 +1550,7 @@ mod tests {
         roots.add(checked.cert_der).unwrap();
         let client = Arc::new(
             tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::ring::default_provider(),
+                banto_tls_provider::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

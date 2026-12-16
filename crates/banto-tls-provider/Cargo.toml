@@ -1,0 +1,11 @@
+[package]
+name = "banto-tls-provider"
+description = "The one place that picks rustls's crypto provider (ring) for Banto's TLS clients and servers"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# 暗号の実装は ring のまま。各 crate の rustls と同じ版・feature（tls12 は呼び手の側で決める）。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

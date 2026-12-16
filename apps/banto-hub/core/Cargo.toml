@@ -20,6 +20,8 @@ default = []
 embed-ui = ["dep:rust-embed"]
 
 [dependencies]
+# TLS の暗号の実装を選ぶ 1 か所（ring のまま。非推奨の呼び出しをここに閉じ込める）。
+banto-tls-provider = { path = "../../../crates/banto-tls-provider" }
 tower = { workspace = true, features = ["util"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 banto-opcua-server = { workspace = true }

@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# TLS の暗号の実装を選ぶ 1 か所（ring のまま。非推奨の呼び出しをここに閉じ込める）。
+banto-tls-provider = { path = "../banto-tls-provider" }
 # 待受・中継・記録のための非同期 I/O。banto-tagclient と同じ workspace の版で、
 # 新しい package は Cargo.lock に増えない。呼び出し側の `#[tokio::test]` の実行環境に乗る。
 tokio = { workspace = true, features = ["net", "time", "sync", "macros", "rt", "io-util"] }

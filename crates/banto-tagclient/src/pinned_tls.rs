@@ -55,7 +55,7 @@ impl PinnedHubTls {
                 .map_err(|_| Error::new(ErrorKind::InvalidEndpoint))?;
             pinned.push(certs[0].as_ref().to_vec());
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(banto_tls_provider::ring_provider());
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
@@ -198,7 +198,7 @@ mod tests {
                 .unwrap();
             let key = rustls::pki_types::PrivateKeyDer::from_pem_file(&key).unwrap();
             let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                banto_tls_provider::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

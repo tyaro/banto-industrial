@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# TLS の暗号の実装を選ぶ 1 か所（ring のまま。非推奨の呼び出しをここに閉じ込める）。
+banto-tls-provider = { path = "../banto-tls-provider" }
 futures-util = { workspace = true, features = ["sink"] }
 reqwest = { workspace = true, features = ["rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

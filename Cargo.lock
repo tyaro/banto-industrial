@@ -840,6 +840,7 @@ dependencies = [
  "banto-storage",
  "banto-tagclient",
  "banto-tags",
+ "banto-tls-provider",
  "banto-tstore",
  "futures-util",
  "getrandom 0.4.3",
@@ -1084,6 +1085,7 @@ version = "0.1.0"
 dependencies = [
  "banto-hub-squat-harness",
  "banto-tagclient",
+ "banto-tls-provider",
  "reqwest",
  "rustls",
  "serde",
@@ -1126,6 +1128,7 @@ dependencies = [
  "banto-storage",
  "banto-tagclient",
  "banto-tags",
+ "banto-tls-provider",
  "banto-tstore",
  "base64 0.23.1",
  "chrono",
@@ -1243,6 +1246,7 @@ dependencies = [
  "banto-service-elev",
  "banto-tagclient",
  "banto-tags",
+ "banto-tls-provider",
  "banto-tstore",
  "futures-util",
  "reqwest",
@@ -1263,6 +1267,7 @@ dependencies = [
 name = "banto-hub-squat-harness"
 version = "0.1.0"
 dependencies = [
+ "banto-tls-provider",
  "rcgen",
  "rustls",
  "tokio",
@@ -1299,6 +1304,7 @@ dependencies = [
  "banto-hub-tls-trust",
  "banto-identity",
  "banto-tagclient",
+ "banto-tls-provider",
  "base64 0.23.1",
  "hex",
  "rcgen",
@@ -1533,6 +1539,7 @@ name = "banto-tagclient"
 version = "0.3.0-alpha.8"
 dependencies = [
  "banto-hub-squat-harness",
+ "banto-tls-provider",
  "futures-util",
  "reqwest",
  "rustls",
@@ -1589,6 +1596,13 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-plugin",
+]
+
+[[package]]
+name = "banto-tls-provider"
+version = "0.1.0"
+dependencies = [
+ "rustls",
 ]
 
 [[package]]
@@ -6418,9 +6432,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.47"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
