@@ -108,7 +108,7 @@ qrcode = { workspace = true }
 # だけ（Cargo.lock にノードは増えない）。
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -145,7 +145,7 @@ arrow-array = { workspace = true }
 # 同じもの（同じ 0.61 系・同じ feature）で、tokio/mio 等が既に依存木に持って
 # いるので Cargo.lock にノードは増えない。
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

@@ -24,7 +24,7 @@ thiserror = { workspace = true }
 # - Win32_UI_Shell / Win32_UI_WindowsAndMessaging / Win32_System_Registry:
 #   ShellExecuteExW（verb "runas"）。`SHELLEXECUTEINFOW` は `hkeyClass: HKEY`
 #   を持つので Win32_System_Registry が要る
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Security",

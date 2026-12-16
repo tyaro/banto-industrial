@@ -21,7 +21,7 @@ windows-service = "0.8.1"
 # 同じ 0.61 系（`windows-service` が既に依存している）に feature を足す。
 # `Win32_System_Registry` はサービスごとの設定値（`Parameters` の REG_SZ、
 # `parameters`、#392 B3-2a）。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Registry",
     "Win32_System_Services",

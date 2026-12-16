@@ -79,7 +79,7 @@ banto-api-keys = { path = "../../../crates/banto-api-keys" }
 # `bind_exclusive` と同じ。socket2 0.6 に専用の関数が無いので windows-sys の `setsockopt`）。
 # どちらも Cargo.lock に既にある版（socket2 0.6 は tokio、windows-sys 0.61 は Hub）。
 socket2 = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

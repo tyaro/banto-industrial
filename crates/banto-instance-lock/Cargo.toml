@@ -23,7 +23,7 @@ banto-safe-root = { path = "../banto-safe-root" }
 [target.'cfg(windows)'.dependencies]
 # banto-hub-core が `profile_lock.rs` で使っていたのと同じ 0.61 系・同じ
 # feature（`CreateMutexW`/`OpenMutexW` は `Win32_Security` を要求する）。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",
@@ -38,4 +38,4 @@ tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 # テストで 8.3 の短い名前を作る（`GetShortPathNameW`）。本番には要らない。
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }

@@ -41,7 +41,7 @@ banto-instance-lock = { path = "../../../crates/banto-instance-lock" }
 # マシンの環境変数（RegGetValueW）・既知のフォルダ（SHGetKnownFolderPath）の読み取りは
 # #626 PR-A で `banto_safe_root::guard::win` へ移した（その feature は
 # banto-safe-root が持つ）。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
 ] }
@@ -59,7 +59,7 @@ tempfile = { workspace = true }
 # `FSCTL_SET_REPARSE_POINT` でジャンクションにする - `CreateFileW`・`DeviceIoControl`）。
 # 本番には足さない。既存の 0.61 系（新しい crate は増えない）。
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
