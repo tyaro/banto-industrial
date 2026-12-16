@@ -137,7 +137,7 @@ impl RemoteTrust {
         let cert = CertificateDer::from(der);
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.clone()).map_err(|_| INVALID_TLS)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(banto_tls_provider::ring_provider());
         let verifier =
             rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
@@ -195,7 +195,7 @@ impl ServerCertVerifier for ObserveLeaf {
         ))
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        banto_tls_provider::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -203,14 +203,13 @@ impl ServerCertVerifier for ObserveLeaf {
 
 async fn observe(host: &str, port: u16) -> Result<String, String> {
     let observer = Arc::new(ObserveLeaf::default());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| INVALID_TLS)?
-    .dangerous()
-    .with_custom_certificate_verifier(observer.clone())
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(banto_tls_provider::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| INVALID_TLS)?
+            .dangerous()
+            .with_custom_certificate_verifier(observer.clone())
+            .with_no_client_auth();
     let stream = tokio::net::TcpStream::connect((host, port))
         .await
         .map_err(|_| "発行元に接続できません")?;

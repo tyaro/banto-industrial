@@ -426,7 +426,7 @@ pub fn keys_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), String> {
 fn certified_key(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertifiedKey, String> {
     let cert = parse_single_certificate(cert_pem)?;
     let key = parse_single_key(key_pem)?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = banto_tls_provider::ring_provider();
     let signing = provider.key_provider.load_private_key(key).map_err(|_| {
         "秘密鍵を読めません（RSA・ECDSA P-256/P-384・Ed25519 のどれかの鍵）".to_string()
     })?;

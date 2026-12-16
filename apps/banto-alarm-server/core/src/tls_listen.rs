@@ -74,7 +74,7 @@ impl ResolvesServerCert for OneIdentity {
 /// 確かめた身元から rustls の受け手を作る（モジュール doc「TLS の形」）。
 pub fn acceptor(identity: &CheckedIdentity) -> Result<TlsAcceptor, String> {
     let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(banto_tls_provider::ring_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|err| format!("TLS の設定を作れません: {err}"))?
             .with_no_client_auth()

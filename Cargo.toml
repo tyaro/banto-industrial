@@ -100,6 +100,7 @@ members = [
     "crates/banto-hub-tls-trust",
     "crates/banto-identity-trust",
     "crates/banto-hub-squat-harness",
+    "crates/banto-tls-provider",
     "crates/banto-instance-lock",
     "crates/banto-desktop-tray",
     "crates/banto-kiosk-window",

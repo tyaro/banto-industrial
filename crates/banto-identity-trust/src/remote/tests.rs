@@ -66,17 +66,16 @@ struct Mock {
 async fn serve(name: &str, status: u16, body: String, n: usize) -> Mock {
     let key = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     let pin = fingerprint(key.cert.der().as_ref());
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![key.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
+    let server =
+        rustls::ServerConfig::builder_with_provider(Arc::new(banto_tls_provider::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![key.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", listener.local_addr().unwrap());
     let acceptor = TlsAcceptor::from(Arc::new(server));

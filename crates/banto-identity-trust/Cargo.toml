@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-remote = ["dep:banto-tagclient", "dep:base64", "dep:hex", "dep:reqwest", "dep:sha2", "dep:tokio", "dep:tokio-rustls"]
+remote = ["dep:banto-tagclient", "dep:base64", "dep:hex", "dep:reqwest", "dep:sha2", "dep:tokio", "dep:tokio-rustls", "dep:banto-tls-provider"]
 
 [dependencies]
 banto-identity.workspace = true
@@ -22,6 +22,8 @@ reqwest = { workspace = true, features = ["rustls"], optional = true }
 sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "time"], optional = true }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"], optional = true }
+# remote の TLS。TLS の暗号の実装を選ぶ 1 か所（ring のまま。非推奨の呼び出しをここに閉じ込める）。
+banto-tls-provider = { path = "../banto-tls-provider", optional = true }
 
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }

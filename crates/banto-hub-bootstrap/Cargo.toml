@@ -28,6 +28,8 @@ tracing = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# TLS の暗号の実装を選ぶ 1 か所（ring のまま。非推奨の呼び出しをここに閉じ込める）。
+banto-tls-provider = { path = "../banto-tls-provider" }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
 tempfile = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

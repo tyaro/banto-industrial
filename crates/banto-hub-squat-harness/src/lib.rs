@@ -50,7 +50,7 @@ impl TestIdentity {
         .expect("generate test certificate");
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()));
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            banto_tls_provider::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
