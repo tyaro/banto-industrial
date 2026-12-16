@@ -49,7 +49,7 @@ banto-safe-root = { path = "../../../crates/banto-safe-root" }
 # 読んだ証明書の解析は Hub と同じ x509-cert、鍵と証明書の対の確かめは rustls の `CertifiedKey`
 # （`banto-tagclient` と同じ 0.23・`ring`）、期限の型は rcgen と同じ time 0.3、鍵のバイト列の
 # 消去は zeroize。どれも Cargo.lock に既にあり、新しいパッケージは増えない。
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 x509-cert = { version = "0.3.0" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 time = { version = "0.3", default-features = false }
