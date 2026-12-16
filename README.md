@@ -59,6 +59,7 @@ SvelteKit / Tauri のフロントで構成する。
 - `banto-tagclient`: Hub を読む（と単一タグを書く）クライアント
 - `banto-hub-bootstrap`: 設定なしで Hub に接続するための API キー取得の部品
 - `banto-hub-tls-trust`: Hub の loopback TLS の置き場を、書き込みせずに検証する
+- `banto-tls-provider`: TLS の暗号の実装（rustls の ring）を選ぶ 1 か所
 - `banto-hub-squat-harness`: ポートの横取りでも資格情報が漏れないことの試験用の道具
 - `banto-api-keys`: 機械クライアント向け API キー（発行・失効・照合）の共有部分
 - `banto-mcp`: MCP サーバーの骨組み
