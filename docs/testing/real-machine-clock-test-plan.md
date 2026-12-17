@@ -130,7 +130,7 @@ CPU の型名とファームの版、GX Works の版、Hub の版とコミット
 時計合わせの前後の動き（設計 §4）:
 
 - **`handshake`**: 依頼・完了が OFF なのを確かめる → D3500〜D3506 を書く → M1000 を ON → 200 ms ごとに M1001 を見る → M1000 を OFF → M1001 が OFF に戻るまで見る。
-- **`special_relay`**: SM210・SM211 を読む（SM210 が ON なら書かずに `rejected`。SM211 は見ない）→ SD210〜SD216 を書く → SM210 を ON → 100 ms ごとに最大 3 回読む（SM211 が ON なら `device`・code 211、SM210 が OFF なら `ok`、3 回とも ON なら `verificationFailed`）。
+- **`special_relay`**: SM210〜SM213 を読む（SM210 か SM213 が ON なら書かずに `rejected`。SM211 は見ない）→ SD210〜SD216 を書く → SM210 を ON → 100 ms ごとに最大 3 回読む（SM211 が ON なら `device`・code 211、SM210 が OFF なら `ok`、3 回とも ON なら `verificationFailed`）。
 - **`special_relay` の読取り**: SM213 が OFF、または SM210 が ON なら `rejected`。
 - **Q の `special_relay`**: 時計合わせも読取りも、何も送らずに `unsupported`。
 
@@ -158,7 +158,7 @@ CPU の型名とファームの版、GX Works の版、Hub の版とコミット
 
 ### C2: SM213 が ON のまま合わせる（H3-2 → H-5。最優先）
 
-**2026-12-17 に R08ENCPU で実施済み**（[記録](real-machine-clock-2026-12.md)）。5 回とも、時計が変わらないのに `ok` になった。`special_relay` を直した後に、もう一度行う。
+**2026-12-17 に R08ENCPU で実施済み**（[記録](real-machine-clock-2026-12.md)）。5 回とも、時計が変わらないのに `ok` になった。直した版（SM213 が ON なら、何も書かずに `rejected`）で、もう一度行う。直した版での期待は、5 回とも `rejected` で、SD210〜SD216 と時計が変わらないこと。
 
 前提: RUN。SM210・SM211 が OFF。M1003 を ON にして、SM213 を ON にする。
 
