@@ -445,61 +445,6 @@ async fn with_a_running_writer_only_the_exported_aged_out_file_is_deleted() {
     writer.close().await.unwrap();
 }
 
-/// 本番の口（収集サービス経由、収集は止まっている）も同じ条件: 書き出していない日は消さない。
-#[tokio::test]
-async fn the_collector_path_without_a_writer_keeps_unexported_files() {
-    let data = tempfile::tempdir().unwrap();
-    write_day(data.path(), DAY1_MS, 3).await;
-    let pool = crate::db::migrate_memory().await.expect("migrate_memory");
-    let collect = CollectorService::new(
-        pool,
-        data.path().to_path_buf(),
-        crate::test_support::drivers(),
-    );
-    let now = T0 + 2 * DAY_MS;
-    let report = prune_archived(&collect, 0, today_at(now), now)
-        .await
-        .unwrap();
-    assert_eq!(report.held, held(D1_FILE, Hold::NotExported));
-    assert!(data.path().join(D1_FILE).exists());
-
-    close_at(&place(data.path()), T0).await;
-    let report = prune_archived(&collect, 0, today_at(now), now)
-        .await
-        .unwrap();
-    assert_eq!(report.deleted, vec![data.path().join(D1_FILE)]);
-    // 消さずに、退避した時刻を名前に入れて退避へ移す（#1306 ⑤b）。
-    let evacuated = data.path().join(EVACUATED_DIR);
-    assert!(gone(data.path(), D1_FILE));
-    assert_eq!(
-        names_in(&evacuated),
-        vec![banto_tstore::evacuated_name(D1_FILE, now)]
-    );
-}
-
-/// 本番の口（`pruner_for`）は有効（#1306 ⑤b）: 有効な印から 24 時間たった元を、消さずに退避へ移す。
-#[tokio::test]
-async fn the_production_pruner_evacuates_instead_of_deleting() {
-    let data = tempfile::tempdir().unwrap();
-    write_day(data.path(), DAY1_MS, 3).await;
-    close_at(&place(data.path()), T0).await;
-    let pool = crate::db::migrate_memory().await.expect("migrate_memory");
-    let collect = CollectorService::new(
-        pool,
-        data.path().to_path_buf(),
-        crate::test_support::drivers(),
-    );
-    let now = T0 + 2 * DAY_MS;
-    let clock = Arc::new(ManualClock::new(now, OFFSET_MS));
-    let pruner = crate::retention::pruner_for(collect, clock);
-    assert_eq!(pruner(0, today_at(now)).await, Ok(1));
-    assert!(gone(data.path(), D1_FILE));
-    assert_eq!(
-        names_in(&data.path().join(EVACUATED_DIR)),
-        vec![banto_tstore::evacuated_name(D1_FILE, now)]
-    );
-}
-
 /// 書き手の無い退避を `now_ms` で回す（保持期間 0 日）。`sweep` なら本番の [`prune_archived`] と
 /// 同じく、続けて退避の掃除を回す（偽なら移した直後に止まった形）。
 async fn evacuate_at_with(place: &DataPlace, now_ms: i64, sweep: bool) -> ArchivedPrune {

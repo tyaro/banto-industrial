@@ -1,6 +1,6 @@
 //! 保持期間（`retention.days`）で古い時系列データファイルを消す（#538）。
 //!
-//! 以前は設定値（[`crate::settings::StoreSettings::retention_days`]）を持つ
+//! 以前は設定値（ChronoGazer の `StoreSettings::retention_days`。今は [`RetentionDays`] で読む）を持つ
 //! だけで、どこも削除を行わなかった（`collect` のモジュール doc に「別途実装
 //! する」とあった）ため、データファイルは増え続けていつかディスクを埋めた。
 //! ここがその実装で、`banto-hub` の `runtime::prune_once` と同じ考え方に揃える。
@@ -15,7 +15,7 @@
 //!   （次の日付の変わり目、または再起動）から効く。変更の保存では消さない
 //!   （保存で不可逆な削除を起こさない。banto-hub と同じ約束）。
 //! * 削除は [`Pruner`]（本番は [`pruner_for`] = [`crate::archive::prune::prune_archived`] →
-//!   [`CollectorService::prune_data_files_checked`]）を通す。収集が走っていれば**書き手（`TsWriter`）のロックの下で**消し、
+//!   [`StoreOwner::prune_data_files_checked_as`]）を通す。収集が走っていれば**書き手（`TsWriter`）のロックの下で**消し、
 //!   書き手が今開いている日付のファイルは古くても消さない（flush の失敗で
 //!   日付の切り替えができず、古い日付のファイルと未書き込みの行を抱えたままの
 //!   間に、保持日数が小さい設定で消すと行き先が無くなる。#538 レビュー）。
@@ -29,7 +29,7 @@
 //!   SQLite を、`-wal` を書き戻した本体 1 つだけで `<data.dir>/archive-evacuated`
 //!   （[`crate::archive::prune::EVACUATED_DIR`]）へ、退避した時刻を入れた名前
 //!   `<元の名前>.evacuated-<epoch ms>` で移し、その時刻から 30 日
-//!   （[`crate::archive::prune::EVACUATED_KEEP_MS`]）を過ぎたら同じ巡回で退避からも消す。復旧の手順は `apps/chronogazer/README.md`。
+//!   （[`crate::archive::prune::EVACUATED_KEEP_MS`]）を過ぎたら同じ巡回で退避からも消す。復旧の手順は ChronoGazer の `apps/chronogazer/README.md`（ホスト側）。
 //! * **2 段目に書き出していない日は消さない（移さない）**（#1306 段 3 の ②、2026-12-06）。
 //!   保持期間を過ぎても、2 段目の完了の印が今の元と一致し、印の `written_at_ms` から 24 時間
 //!   たち、削除の巡回で読み直して有効なときだけ移す。版の数を持たない古い元（`noid`）は移さずに
@@ -78,7 +78,7 @@
 //! 掃除が終わるまで排他は返らないので、別のプロセスが同じ DB を開いて
 //! いる間に裏でこの掃除が DB に触れることはない（PR #597 のレビュー）。
 //!
-//! abort しない理由: 掃除は最初に [`store_config`] で設定 DB を読み、その
+//! abort しない理由: 掃除は最初に [`RetentionDays`]（ChronoGazer では設定 DB の読み取り）を呼び、その
 //! `pool.acquire()` は新しい接続を開くことが多い。sqlx（sqlite）の接続の確立は
 //! 別の OS スレッドで進むので、確立の途中で future を落とすと、そのスレッドは
 //! 呼び出し側がいなくなっても DB を開いたまま続き、**pool の勘定の外で**自分で
@@ -93,12 +93,20 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use banto_tstore::{Clock, LocalDate, SystemClock};
+use banto_tstore::{Clock, LocalDate};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::collect::CollectorService;
-use crate::settings::{store_config, SettingsService};
+use crate::StoreOwner;
+
+/// 今の保持日数を読む口（ホストが設定から作る。ChronoGazer は設定 DB から）。**掃除のたびに 1 回**
+/// 呼ぶ（設定を変えたら次の掃除から効く）。`Ok(None)` は**無制限**（利用者が「消さない」を選んだ）で、
+/// 「未設定」ではない（未設定の既定値はホストが解決して `Ok(Some(..))` で返す）。読めなかったとき
+/// （DB のロック・I/O エラー）は `Err` を返す: [`sweep_once`] は何も消さず、日付を記録せず、次の確認で
+/// やり直す（[`SweepOutcome::SettingsUnreadable`]。既定値には倒さない）。
+pub type RetentionDays = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Option<i64>, String>> + Send>> + Send + Sync,
+>;
 
 /// 削除の実行役: `(保持日数, 今日)` を受けて、消したファイルの数（失敗は文言）
 /// を返す。本番は [`pruner_for`]。テストは差し替えられる。
@@ -109,10 +117,10 @@ pub type Pruner = Arc<
 >;
 
 /// 収集サービス経由の [`Pruner`]。判定つきの削除（2 段目に書き出して 24 時間たち、読み直して有効な
-/// 日だけを消す。[`crate::archive::prune::prune_archived`]、#1306 段 3 の ②）は、2 段目の読み出しへの
-/// 配線まで**本番では無効**で、何も消さない（[`crate::archive::prune::ARCHIVE_PRUNE_ENABLED`]。
-/// オーナーのレビュー #1442）。印の経過時間は `clock` の今で測る。
-pub fn pruner_for(collect: CollectorService, clock: Arc<dyn Clock>) -> Pruner {
+/// 日だけを消す。[`crate::archive::prune::prune_archived`]、#1306 段 3 の ②）で、
+/// 本番では有効（[`crate::archive::prune::ARCHIVE_PRUNE_ENABLED`] は true）。消す代わりに退避へ移す
+/// （⑤b、オーナー決定 2026-12-08）。印の経過時間は `clock` の今で測る。
+pub fn pruner_for<S: StoreOwner>(collect: S, clock: Arc<dyn Clock>) -> Pruner {
     Arc::new(move |days, today| {
         let (collect, clock) = (collect.clone(), Arc::clone(&clock));
         Box::pin(async move {
@@ -140,7 +148,7 @@ pub enum SweepPlan {
     Prune(u32),
 }
 
-/// 設定値（[`crate::settings::StoreSettings::retention_days`]）→ [`SweepPlan`]。
+/// 設定値（[`RetentionDays`] が返す日数）→ [`SweepPlan`]。
 pub fn plan_sweep(retention_days: Option<i64>) -> SweepPlan {
     match retention_days {
         None => SweepPlan::Unlimited,
@@ -175,18 +183,18 @@ pub enum SweepOutcome {
     SettingsUnreadable(String),
 }
 
-/// 掃除を 1 回行う。保持日数は `settings` から**今**読む。読めなければ
+/// 掃除を 1 回行う。保持日数は `retention_days` から**今**読む。読めなければ
 /// **何も消さず** [`SweepOutcome::SettingsUnreadable`] を返す（未設定は既定値
 /// だが、読み取りの失敗は既定値ではない）。`today` は `clock` のローカル日付。
 pub async fn sweep_once(
-    settings: &SettingsService,
+    retention_days: &RetentionDays,
     prune: &Pruner,
     clock: &dyn Clock,
 ) -> SweepOutcome {
-    let retention_days = match store_config(settings).await {
-        Ok(config) => config.retention_days,
+    let retention_days = match retention_days().await {
+        Ok(days) => days,
         Err(err) => {
-            let outcome = SweepOutcome::SettingsUnreadable(err.to_string());
+            let outcome = SweepOutcome::SettingsUnreadable(err);
             log_outcome(&outcome);
             return outcome;
         }
@@ -235,14 +243,14 @@ fn sweep_is_done(outcome: &SweepOutcome) -> bool {
 /// `Sender` が drop されるまで。止め方はモジュール doc「止め方」）。呼び出し側が
 /// spawn する（`src-tauri` は新規依存を持たない規約なので、`tokio::spawn`
 /// ではなく future を返す形にして、ランタイムは呼ぶ側が選ぶ）。
-pub async fn run(
-    settings: SettingsService,
-    collect: CollectorService,
+pub async fn run<S: StoreOwner>(
+    retention_days: RetentionDays,
+    collect: S,
+    clock: Arc<dyn Clock>,
     stop: watch::Receiver<bool>,
 ) {
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     run_with(
-        settings,
+        retention_days,
         pruner_for(collect, Arc::clone(&clock)),
         clock,
         CHECK_INTERVAL,
@@ -257,7 +265,7 @@ pub async fn run(
 /// 合図と競わせない = 途中で止めない）→ `interval` か合図（または `Sender` の
 /// drop）のどちらか早い方まで待つ」。
 pub async fn run_with(
-    settings: SettingsService,
+    retention_days: RetentionDays,
     prune: Pruner,
     clock: Arc<dyn Clock>,
     interval: Duration,
@@ -276,7 +284,7 @@ pub async fn run_with(
         if needs_sweep(last_swept, today) {
             // 掃除は合図と競わせない（`select!` に入れない）。DB の読み取りと
             // 削除の途中で止めると、sqlx の接続が pool の外に残る（モジュール doc）。
-            let outcome = sweep_once(&settings, &prune, clock.as_ref()).await;
+            let outcome = sweep_once(&retention_days, &prune, clock.as_ref()).await;
             // 設定を読めなかったときは日付を記録せず、次の確認でやり直す。
             // それ以外は失敗しても同じ日に掃除し直さない（毎分のログ溢れを避ける）。
             // 次の日付の変わり目か再起動で、もう一度試す。
@@ -310,7 +318,7 @@ pub struct RetentionTask {
 
 impl RetentionTask {
     /// 止める合図を受ける future を作って、今のランタイムに spawn する。
-    pub(crate) fn spawn_with<F, Fut>(make: F) -> Self
+    pub fn spawn_with<F, Fut>(make: F) -> Self
     where
         F: FnOnce(watch::Receiver<bool>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
@@ -353,7 +361,7 @@ impl RetentionTask {
 /// **ループが終わるまで**タスクに持たせる。エンジンは A1 の排他（の `Arc`）を
 /// 渡す: 終了が時間切れで返り、エンジンが drop された後も、掃除が DB に
 /// 触れている間は排他を返さない（モジュール doc「止め方」、PR #597 のレビュー）。
-pub(crate) fn spawn_holding<H, F, Fut>(hold: H, make: F) -> RetentionTask
+pub fn spawn_holding<H, F, Fut>(hold: H, make: F) -> RetentionTask
 where
     H: Send + 'static,
     F: FnOnce(watch::Receiver<bool>) -> Fut,
@@ -371,11 +379,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{migrate_memory, Db};
-    use crate::settings::{set_store_config, StoreSettings};
-    use crate::test_support::TempDir;
     use banto_tstore::ManualClock;
     use std::path::{Path, PathBuf};
+    use tempfile::{tempdir, TempDir};
 
     const OFFSET_MS: i64 = 9 * 3_600_000;
     /// 2026-07-12T00:00:00Z（= 日本時間 09:00）。
@@ -405,37 +411,9 @@ mod tests {
         })
     }
 
-    async fn settings_with(retention_days: Option<i64>) -> SettingsService {
-        let pool = migrate_memory().await.expect("migrate_memory");
-        let svc = SettingsService::new(Db::Sqlite(pool));
-        set_store_config(
-            &svc,
-            &StoreSettings {
-                data_dir: "./data".to_string(),
-                retention_days,
-            },
-        )
-        .await
-        .unwrap();
-        svc
-    }
-
-    /// 設定を読めない（DB が使えない）ときは、既定の 90 日に倒さず何も消さない。
-    /// 設定が 365 日でも 90 日で消してしまうことを防ぐ。
-    #[tokio::test]
-    async fn an_unreadable_setting_deletes_nothing_instead_of_falling_back_to_default() {
-        let dir = TempDir::new();
-        let ancient = touch(&dir, date(-1000));
-        let pool = migrate_memory().await.expect("migrate_memory");
-        let svc = SettingsService::new(Db::Sqlite(pool.clone()));
-        pool.close().await; // 以後の読み取りはすべて失敗する
-        let clock = ManualClock::new(DAY1_MS, OFFSET_MS);
-        let outcome = sweep_once(&svc, &dir_pruner(dir.path()), &clock).await;
-        assert!(
-            matches!(outcome, SweepOutcome::SettingsUnreadable(_)),
-            "{outcome:?}"
-        );
-        assert!(ancient.exists(), "読めなかったら消さない");
+    /// 固定の保持日数を返す [`RetentionDays`]。
+    fn fixed_days(retention_days: Option<i64>) -> RetentionDays {
+        Arc::new(move || Box::pin(async move { Ok(retention_days) }))
     }
 
     /// 設定を読めなかった掃除は「その日は済んだ」と記録しない（次の確認で
@@ -452,27 +430,6 @@ mod tests {
             deleted: 0
         }));
         assert!(sweep_is_done(&SweepOutcome::Failed("x".into())));
-    }
-
-    /// 収集が走っていないときは、サービス経由でもそのまま消せる。
-    #[tokio::test]
-    async fn the_service_prunes_when_collection_is_not_running() {
-        let dir = TempDir::new();
-        let old = touch(&dir, date(0));
-        let today_file = touch(&dir, date(100));
-        let pool = migrate_memory().await.expect("migrate_memory");
-        let collect = CollectorService::new(
-            pool,
-            dir.path().to_path_buf(),
-            crate::test_support::drivers(),
-        );
-        let report = collect
-            .prune_data_files_checked(7, date(100), |_| async { true })
-            .await
-            .unwrap();
-        assert_eq!(report.deleted, vec![old.clone()]);
-        assert!(!old.exists());
-        assert!(today_file.exists());
     }
 
     #[test]
@@ -505,7 +462,7 @@ mod tests {
     /// 残る。データファイルの形でないものには触らない。
     #[tokio::test]
     async fn sweep_deletes_old_files_but_keeps_today_and_strangers() {
-        let dir = TempDir::new();
+        let dir = tempdir().unwrap();
         let today = date(100);
         let old = touch(&dir, date(100 - 91));
         let edge = touch(&dir, date(100 - 90));
@@ -514,7 +471,7 @@ mod tests {
         let stranger = dir.path().join("notes.txt");
         std::fs::write(&stranger, b"x").unwrap();
 
-        let svc = settings_with(Some(90)).await;
+        let svc = fixed_days(Some(90));
         let clock = ManualClock::new(DAY1_MS + 100 * DAY_MS, OFFSET_MS);
         let outcome = sweep_once(&svc, &dir_pruner(dir.path()), &clock).await;
 
@@ -536,11 +493,11 @@ mod tests {
     /// ファイル）は残る。
     #[tokio::test]
     async fn sweep_with_one_day_keeps_today_and_yesterday() {
-        let dir = TempDir::new();
+        let dir = tempdir().unwrap();
         let two_ago = touch(&dir, date(98));
         let yesterday = touch(&dir, date(99));
         let today_file = touch(&dir, date(100));
-        let svc = settings_with(Some(1)).await;
+        let svc = fixed_days(Some(1));
         let clock = ManualClock::new(DAY1_MS + 100 * DAY_MS, OFFSET_MS);
         sweep_once(&svc, &dir_pruner(dir.path()), &clock).await;
         assert!(!two_ago.exists());
@@ -551,9 +508,9 @@ mod tests {
     /// 無制限・想定外の値では 1 つも消さない。
     #[tokio::test]
     async fn sweep_unlimited_deletes_nothing() {
-        let dir = TempDir::new();
+        let dir = tempdir().unwrap();
         let ancient = touch(&dir, date(-1000));
-        let svc = settings_with(None).await;
+        let svc = fixed_days(None);
         let clock = ManualClock::new(DAY1_MS, OFFSET_MS);
         assert_eq!(
             sweep_once(&svc, &dir_pruner(dir.path()), &clock).await,
@@ -565,8 +522,8 @@ mod tests {
     /// データディレクトリがまだ無い（まだ何も書いていない）のは失敗ではない。
     #[tokio::test]
     async fn sweep_with_missing_data_dir_is_not_a_failure() {
-        let dir = TempDir::new();
-        let svc = settings_with(Some(90)).await;
+        let dir = tempdir().unwrap();
+        let svc = fixed_days(Some(90));
         let clock = ManualClock::new(DAY1_MS, OFFSET_MS);
         let outcome = sweep_once(&svc, &dir_pruner(&dir.path().join("nope")), &clock).await;
         assert_eq!(
@@ -578,41 +535,14 @@ mod tests {
         );
     }
 
-    /// 設定を変えたら次の掃除から効く: 90 日では残った 30 日前のファイルが、
-    /// 7 日に変えたあとの掃除で消える。
-    #[tokio::test]
-    async fn a_changed_setting_takes_effect_on_the_next_sweep() {
-        let dir = TempDir::new();
-        let thirty_ago = touch(&dir, date(70));
-        let svc = settings_with(Some(90)).await;
-        let clock = ManualClock::new(DAY1_MS + 100 * DAY_MS, OFFSET_MS);
-
-        sweep_once(&svc, &dir_pruner(dir.path()), &clock).await;
-        assert!(thirty_ago.exists(), "90 日設定では残る");
-
-        set_store_config(
-            &svc,
-            &StoreSettings {
-                data_dir: "./data".to_string(),
-                retention_days: Some(7),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(thirty_ago.exists(), "設定の保存だけでは消さない");
-
-        sweep_once(&svc, &dir_pruner(dir.path()), &clock).await;
-        assert!(!thirty_ago.exists(), "次の掃除で 7 日設定が効く");
-    }
-
     /// 常駐ループ: 起動時に掃除し、日付が変わるまで再掃除せず、変わったら
     /// 掃除する。時間は止めず、間隔を短くして実時間で回す（`start_paused`
     /// だと SQLite プールの待ち時間まで進んでしまう）。
     #[tokio::test]
     async fn run_sweeps_at_startup_and_again_only_after_the_date_changes() {
-        let dir = TempDir::new();
+        let dir = tempdir().unwrap();
         let day0 = touch(&dir, date(0));
-        let svc = settings_with(Some(7)).await;
+        let svc = fixed_days(Some(7));
         let clock = Arc::new(ManualClock::new(DAY1_MS + 100 * DAY_MS, OFFSET_MS));
         let task = {
             let (svc, prune, clock) = (svc.clone(), dir_pruner(dir.path()), clock.clone());
@@ -716,7 +646,7 @@ mod tests {
                 })
             })
         };
-        let svc = settings_with(Some(7)).await;
+        let svc = fixed_days(Some(7));
         let clock = Arc::new(ManualClock::new(DAY1_MS, OFFSET_MS));
         let task =
             RetentionTask::spawn_with(move |stop| run_with(svc, prune, clock, LONG_INTERVAL, stop));
@@ -803,7 +733,7 @@ mod tests {
     #[tokio::test]
     async fn stop_while_waiting_returns_promptly() {
         let swept = Arc::new(tokio::sync::Notify::new());
-        let svc = settings_with(Some(7)).await;
+        let svc = fixed_days(Some(7));
         let clock = Arc::new(ManualClock::new(DAY1_MS, OFFSET_MS));
         let prune = notifying_pruner(swept.clone());
         let task =
@@ -830,7 +760,7 @@ mod tests {
                 Box::pin(async { Ok(0) })
             })
         };
-        let svc = settings_with(Some(7)).await;
+        let svc = fixed_days(Some(7));
         let clock = Arc::new(ManualClock::new(DAY1_MS, OFFSET_MS));
         let (sender, receiver) = watch::channel(false);
         drop(sender);
@@ -851,7 +781,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_sender_stops_the_loop() {
         let swept = Arc::new(tokio::sync::Notify::new());
-        let svc = settings_with(Some(7)).await;
+        let svc = fixed_days(Some(7));
         let clock = Arc::new(ManualClock::new(DAY1_MS, OFFSET_MS));
         let (sender, receiver) = watch::channel(false);
         let handle = tokio::spawn(run_with(

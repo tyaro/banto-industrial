@@ -7,9 +7,6 @@
 // #1161 PR4: ChronoGazer の API キー（接頭辞 `cg`、スコープ `read`・`config`）。
 // 仕組みは共有 crate `banto-api-keys`、ここはスコープの書式と意味だけ。
 pub mod api_keys;
-// #1306 段 3: 締めた日の tstore のファイルを 2 段目（Parquet・集計・完了の印）へ書き出す
-// （置き場がパスのときだけ。起動時 + 翌日の 1 時）。
-pub mod archive;
 pub mod assets;
 // #437: 監査の保留（banto ADR-0019）の配線。`banto-serve` と Tauri の両方が通る。
 pub mod audit_spool;
@@ -33,6 +30,9 @@ pub mod events;
 pub mod first_admin;
 // #392 B1-4: `GET /api/host`（未認証。シェルの probe が別製品・別 DB を見分ける）。
 pub mod host_info;
+// #1554 H1: 2 段目の締め・片付けと保持期間の掃除は crate `banto-historian` へ移した。
+// ここは収集サービスと設定 DB をその継ぎ目に合わせる薄いつなぎだけ。
+pub mod historian;
 pub mod identity;
 
 /// ChronoGazer の人の操作はロールで決める。独立して付ける権限はまだ無い。
@@ -75,9 +75,6 @@ mod service_data_dir;
 // #392 B2-4a: シェルがサービスの health を確かめる probe（`run\endpoint.json` →
 // `GET /api/host`、O8 の条件）。std の TCP だけで、Tauri に依存しない。
 pub mod service_probe;
-// #538: 保持期間（`retention.days`）を過ぎた時系列データファイルの削除
-// （起動時 + 日付が変わるたび）。`tauri`/`axum` に依存しない future を返す。
-pub mod retention;
 // #393 / #525: 楽観ロックの食い違いの表し方（タグ・表示グループ共通）。
 pub mod revision;
 pub mod settings;

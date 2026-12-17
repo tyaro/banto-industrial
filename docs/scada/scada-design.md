@@ -1592,7 +1592,7 @@ banto-hub（現在値 / catalog）
 共有する資産:
 
 - Hub 経由購読ドライバ（banto-tagclient の世代管理、未解決タグの扱い）
-- banto-tstore / banto-tsquery / banto-tarchive（2 段目）と、配線を受ける `banto-historian`（H1 で新設予定、2026-12-09 決定。SCADA Host はこの部品を組み込み、ChronoGazer の製品は使わない。[product-structure.md](../product-structure.md)）
+- banto-tstore / banto-tsquery / banto-tarchive（2 段目）と、配線を受ける `banto-historian`（#1554 H1 で新設、2026-12-17。SCADA Host はこの部品を組み込み、ChronoGazer の製品は使わない。[product-structure.md](../product-structure.md)）
 - トレンド UI（LineChart ストリーミング、`read_decimated` の初期窓 → append、
   null を 0 と区別する規律。r1-plan.md R1-D）
 

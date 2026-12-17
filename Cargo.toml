@@ -90,6 +90,7 @@ members = [
     "crates/banto-plc-write",
     "crates/banto-tstore",
     "crates/banto-tarchive",
+    "crates/banto-historian",
     "crates/banto-collect",
     "crates/banto-tsquery",
     "crates/banto-broker",
@@ -329,7 +330,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # 生の値を横持ちの zstd の Parquet に書く。`default-features = false` で、使う
 # `arrow`（RecordBatch で書く）と `zstd` だけを有効にする（既定の snap・brotli・lz4・
 # flate2 は使わない）。arrow-array・arrow-schema は parquet と同じ版にそろえる。
-# `crates/banto-tarchive` のみが使う。
+# `crates/banto-tarchive`（と banto-historian の試験）だけが使う。
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 arrow-array = "60"
 arrow-schema = "60"

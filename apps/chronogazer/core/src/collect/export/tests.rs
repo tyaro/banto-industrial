@@ -429,7 +429,7 @@ async fn archived_days(managed: Option<banto_safe_root::Mode>, days: i64) -> Arc
             (data, place, None)
         }
         Some(mode) => {
-            let (root, held) = crate::archive::managed_dir::tests::held_data(dir.path(), mode);
+            let (root, held) = banto_historian::test_support::held_data(dir.path(), mode);
             let data = held.final_path().to_path_buf();
             let place = banto_tstore::DataPlace::Managed {
                 dir: held,
@@ -466,7 +466,7 @@ async fn archived_days(managed: Option<banto_safe_root::Mode>, days: i64) -> Arc
     writer.close().await.unwrap();
 
     let (_tx, stop) = tokio::sync::watch::channel(false);
-    let report = crate::archive::close_pass(
+    let report = banto_historian::archive::close_pass(
         &place,
         &ManualClock::new(CLOSE_AT_MS + (days - 1) * DAY_MS, OFFSET_MS),
         &[],
@@ -521,7 +521,7 @@ impl Archived {
     /// 2 段目の生の値の Parquet のファイル名（`archive/` 以下の全部）。
     fn parquet_names(&self) -> Vec<String> {
         let mut names = Vec::new();
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();
@@ -538,7 +538,7 @@ impl Archived {
     /// 2 段目の生の値の Parquet のうち、名前に `needle` を含むものを消す（印は残る）。
     fn delete_parquet_containing(&self, needle: &str) -> usize {
         let mut count = 0;
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();
@@ -558,7 +558,7 @@ impl Archived {
     /// 2 段目の生の値の成果物を、同じ大きさのまま壊す。
     fn corrupt_artifacts(&self) -> usize {
         let mut count = 0;
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();
@@ -595,7 +595,7 @@ fn rows_of(data: &CollectExport) -> Vec<(i64, Vec<Option<f64>>)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_and_interval_read_a_closed_day_from_the_second_tier_after_sqlite_is_gone() {
     let mut cases = vec![("Path", None)];
-    for mode in crate::archive::managed_dir::tests::modes() {
+    for mode in banto_historian::test_support::modes() {
         cases.push(("Managed", Some(mode)));
     }
     for (label, managed) in cases {
@@ -907,7 +907,7 @@ async fn a_unit_changed_between_bins_is_exported_with_the_current_unit_and_unit_
         if label != "tstore" {
             let place = banto_tstore::DataPlace::Path(data.clone());
             let (_tx, stop) = tokio::sync::watch::channel(false);
-            let report = crate::archive::close_pass(
+            let report = banto_historian::archive::close_pass(
                 &place,
                 &ManualClock::new(CLOSE_AT_MS + DAY_MS, OFFSET_MS),
                 &[],

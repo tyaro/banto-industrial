@@ -119,9 +119,8 @@ pub(super) fn places(
         place(&path_data),
         None,
     )];
-    for mode in super::managed_dir::tests::modes() {
-        let (root, data) =
-            super::managed_dir::tests::held_data(&parent.join(format!("{mode:?}")), mode);
+    for mode in crate::test_support::modes() {
+        let (root, data) = crate::test_support::held_data(&parent.join(format!("{mode:?}")), mode);
         out.push((
             format!("Managed {mode:?}"),
             data.final_path().to_path_buf(),
@@ -945,7 +944,7 @@ async fn the_task_runs_on_a_managed_place() {
 async fn the_archive_tree_passes_scan_and_survives_close_and_relax() {
     use banto_safe_root::{AbortReason, Mode, ModeAccess, StopSignal};
     let temp = tempfile::tempdir().unwrap();
-    let (root, data) = super::managed_dir::tests::held_data(temp.path(), Mode::Guarded);
+    let (root, data) = crate::test_support::held_data(temp.path(), Mode::Guarded);
     let data_path = data.final_path().to_path_buf();
     let place = DataPlace::Managed {
         dir: data.clone(),

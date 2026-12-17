@@ -171,7 +171,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Semaphore;
 
 use super::{CollectorService, Readout};
-use crate::archive::archive_root;
+use banto_historian::archive::archive_root;
 
 /// 1 回の要求で読めるタグの本数の上限（重複を除いた数）。トレンドのペンの
 /// 本数の想定（表示グループ 1 つ分、[`crate::display_groups::MAX_PENS_PER_GROUP`]）に
@@ -855,7 +855,7 @@ impl CollectorService {
         // 本体・`-wal`・`-shm` を握ってから読み取り専用で開く（リンクにされた名前は断る）。
         // デスクトップ・`data.dir` が外のときはパス（[`super::CollectorContext::data_place`]）。
         // 締めた日は 2 段目（Parquet）からも読む（#1306 読み出し ③c-2a。期間 CSV と同じ組み立て:
-        // デスクトップはパス、サービスは握ったフォルダ。`crate::archive::archive_root`）。
+        // デスクトップはパス、サービスは握ったフォルダ。`banto_historian::archive::archive_root`）。
         let place = ctx.data_place();
         let query = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
         let (limit, outcome) = if request.is_long() {

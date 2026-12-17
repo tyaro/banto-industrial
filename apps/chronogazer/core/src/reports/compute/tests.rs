@@ -1,6 +1,6 @@
 //! 帳票の日報の計算（#1232 段 2b-2）の試験。データファイルは tstore にじかに書く
 //! （`TsWriter` + `ManualClock`。日報・期間 CSV の試験と同じ道具）。締めた後は本物の締める巡回
-//! （`crate::archive::close_pass`）で書き出し、SQLite を消して 2 段目だけから読む。
+//! （`banto_historian::archive::close_pass`）で書き出し、SQLite を消して 2 段目だけから読む。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,11 +9,11 @@ use banto_tstore::{DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, 
 use serde_json::{json, Value};
 
 use super::*;
-use crate::archive::archive_root;
 use crate::reports::tests::{fixture, report_payload, Fixture};
 use crate::rest::{CollectionGroupPayload, TagPayload};
 use crate::tag_integration::{TagIntegrationPayload, TagIntegrationService};
 use crate::test_support::TempDir;
+use banto_historian::archive::archive_root;
 use banto_tags::CollectionGroupService;
 
 const H: i64 = HOUR_MS;
@@ -164,9 +164,13 @@ impl Env {
     /// `at_ms` に締める巡回を 1 回回す。
     async fn close_at(&self, at_ms: i64) {
         let (_tx, stop) = tokio::sync::watch::channel(false);
-        let report =
-            crate::archive::close_pass(&self.place, &ManualClock::new(at_ms, JST), &[], &stop)
-                .await;
+        let report = banto_historian::archive::close_pass(
+            &self.place,
+            &ManualClock::new(at_ms, JST),
+            &[],
+            &stop,
+        )
+        .await;
         assert!(report.failed.is_empty(), "{:?}", report.failed);
     }
 
@@ -182,7 +186,7 @@ impl Env {
     /// 2 段目の、名前が `prefix` で始まる成果物（`.parquet`）を消す。
     fn remove_parquets(&self, prefix: &str) -> usize {
         let mut removed = 0;
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();

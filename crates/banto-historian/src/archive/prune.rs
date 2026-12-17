@@ -105,7 +105,7 @@ use banto_tstore::{
 
 use super::file_stamp::{stamp_of, FileStamp};
 use super::{archive_root, blocking, file_name_of, open_marker_dir, read_markers, source_of};
-use crate::collect::CollectorService;
+use crate::StoreOwner;
 
 /// 印の `written_at_ms` から元を消してよくなるまでの時間（オーナー決定 2026-12-06）。
 pub const DELETE_AFTER_MS: i64 = 24 * 3_600_000;
@@ -458,8 +458,8 @@ pub const ARCHIVE_PRUNE_ENABLED: bool = true;
 
 /// 本番の削除の口（[`crate::retention::pruner_for`]）。[`ARCHIVE_PRUNE_ENABLED`] が true なら
 /// [`prune_archived`]（消す代わりに退避へ移し、退避の 30 日の掃除もする）。
-pub async fn prune_for_production(
-    collect: &CollectorService,
+pub async fn prune_for_production<S: StoreOwner>(
+    collect: &S,
     retention_days: u32,
     today: LocalDate,
     now_ms: i64,
@@ -472,8 +472,8 @@ pub async fn prune_for_production(
 }
 
 /// 保持期間を過ぎた元を数えてログに 1 行出すだけで、何も消さない（書き手のロックも取らない）。
-async fn hold_all(
-    collect: &CollectorService,
+async fn hold_all<S: StoreOwner>(
+    collect: &S,
     retention_days: u32,
     today: LocalDate,
 ) -> Result<ArchivedPrune, String> {
@@ -496,8 +496,8 @@ async fn hold_all(
 /// （[`EVACUATED_DIR`]）へ、退避した時刻を名前に入れて移す（[`prune_for_production`] が有効の
 /// とき）。続けて退避の掃除（[`sweep_evacuated`]）を回す。`now_ms` は判定の今（印の経過時間・
 /// 退避した時刻・退避の経過時間）。
-pub async fn prune_archived(
-    collect: &CollectorService,
+pub async fn prune_archived<S: StoreOwner>(
+    collect: &S,
     retention_days: u32,
     today: LocalDate,
     now_ms: i64,

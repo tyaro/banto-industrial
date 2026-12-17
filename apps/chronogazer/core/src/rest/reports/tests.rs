@@ -393,9 +393,13 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
     writer.close().await.unwrap();
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let place = DataPlace::Path(data.clone());
-    let report =
-        crate::archive::close_pass(&place, &ManualClock::new(day_utc + 60 * H, JST), &[], &stop)
-            .await;
+    let report = banto_historian::archive::close_pass(
+        &place,
+        &ManualClock::new(day_utc + 60 * H, JST),
+        &[],
+        &stop,
+    )
+    .await;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     for entry in std::fs::read_dir(&data).unwrap() {
         let p = entry.unwrap().path();
@@ -404,7 +408,7 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
         }
     }
     let mut removed = 0;
-    let mut stack = vec![data.join(crate::archive::ARCHIVE_DIR)];
+    let mut stack = vec![data.join(banto_historian::archive::ARCHIVE_DIR)];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).unwrap() {
             let p = entry.unwrap().path();
@@ -689,9 +693,13 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
     writer.close().await.unwrap();
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let place = DataPlace::Path(data.clone());
-    let report =
-        crate::archive::close_pass(&place, &ManualClock::new(day_utc + 60 * H, JST), &[], &stop)
-            .await;
+    let report = banto_historian::archive::close_pass(
+        &place,
+        &ManualClock::new(day_utc + 60 * H, JST),
+        &[],
+        &stop,
+    )
+    .await;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     for entry in std::fs::read_dir(&data).unwrap() {
         let p = entry.unwrap().path();
@@ -700,7 +708,7 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
         }
     }
     let mut removed = 0;
-    let mut stack = vec![data.join(crate::archive::ARCHIVE_DIR)];
+    let mut stack = vec![data.join(banto_historian::archive::ARCHIVE_DIR)];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).unwrap() {
             let p = entry.unwrap().path();

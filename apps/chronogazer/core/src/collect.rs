@@ -624,7 +624,7 @@
 //! `crate::settings::StoreSettings` が `data.dir` / `retention.days` を持つ。
 //! **このモジュールのコードはファイルを一切削除しない**（収集と削除は別の
 //! 責務）。期限超過ファイルの自動削除（docs/chronogazer/recorder-requirements.md §3.4）は
-//! [`crate::retention`] が行う（#538。起動時と日付が変わるたびに
+//! [`banto_historian::retention`] が行う（#538。起動時と日付が変わるたびに
 //! `banto_tstore::prune_files`）。`src-tauri` と `banto-serve` が、この
 //! サービスと同じ `data.dir` を渡して起動する。
 
@@ -2348,8 +2348,8 @@ impl CollectorService {
     }
 
     /// 保持期間を過ぎたデータファイルのうち、`may_delete` が真を返したものだけを消す
-    /// （[`crate::retention`] 用、#538。#1306 段 3 の ② で判定つきに変えた。判定は
-    /// [`crate::archive::prune`] が組み立てる「2 段目に書き出して 24 時間たった日だけ」）。
+    /// （[`banto_historian::retention`] 用、#538。#1306 段 3 の ② で判定つきに変えた。判定は
+    /// [`banto_historian::archive::prune`] が組み立てる「2 段目に書き出して 24 時間たった日だけ」）。
     /// 収集が走っていれば、**書き手のロックの下で**判定と削除を続けて行う
     /// （[`banto_tstore::TsWriter::prune_files_checked`]。書き手が今開いている日付・未書き込みの
     /// 行がある日付のファイルは候補にもならない）。走っていなければ書き手が無いので、置き場で
@@ -2376,7 +2376,7 @@ impl CollectorService {
 
     /// [`Self::prune_data_files_checked`] の、真になった候補を `action` で片付ける版（#1306 ⑤b。
     /// 本番の保持の削除は [`banto_tstore::PruneAction::Evacuate`] で、消す代わりに退避へ移す。
-    /// [`crate::archive::prune`]）。
+    /// [`banto_historian::archive::prune`]）。
     pub async fn prune_data_files_checked_as<F, Fut>(
         &self,
         retention_days: u32,

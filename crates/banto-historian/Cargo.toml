@@ -1,0 +1,32 @@
+[package]
+name = "banto-historian"
+description = "ヒストリアンの収集と別の働き: 2 段目の締め・直し・片付けと、保持期間の掃除（docs/product-structure.md、docs/chronogazer/historian-archive-design.md、#1554 H1）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# 試験の補助（`test_support`: 握り方の一覧と、握ったフォルダを作る関数）を公開する。呼ぶ側
+# （chronogazer-core）の試験が dev-dependency でだけ有効にする。製品のビルドでは有効にしない。
+test-support = []
+
+# Hub・ドライバ・設定 DB・banto-* のサービスには依存しない（lib.rs 冒頭）。置き場（banto-tstore）・
+# 書き出しの共通部品（banto-tarchive）・握ったフォルダ（banto-safe-root）と、タスクの道具だけ。
+[dependencies]
+banto-tstore = { path = "../banto-tstore" }
+banto-tarchive = { path = "../banto-tarchive" }
+banto-safe-root = { path = "../banto-safe-root" }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+tempfile = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
+parquet = { workspace = true }
+arrow-array = { workspace = true }
