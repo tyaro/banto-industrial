@@ -638,7 +638,7 @@ Hub と ChronoGazer の両方が同じ PLC へ SLMP・Modbus で直に読みに�
 
 - それより多いときは、同じ周期でも**設備・工程ごとにグループを分ける**。1 つの画面（トレンドのペン・日報）で一緒に
   見るタグは、なるべく同じグループに入れる（ペンが多くのグループに散らばると、グループごとの読みの手間が足される）。
-- 根拠（合成データでの計測。設計書 [historian-archive-design.md](../../docs/chronogazer/historian-archive-design.md)
+- 根拠（合成データでの計測。設計書 [historian-archive-design.md](../../docs/historian/historian-archive-design.md)
   §12 の 4）: Core Ultra 7 155H で、1 秒周期・1 日分を SQLite から読む読み出しの部品（`TsQuery`）だけの時間は、
   100 タグの表から 16 タグの間引きで約 0.3〜0.4 秒、500 タグの表からだと約 2〜3 秒、500 タグ全部だと 50 秒を
   超えた。**日報・期間 CSV の応答全体、画面の描画、同時に来る要求は含まない**ので、画面全体が 1 秒に収まる保証では
@@ -676,7 +676,7 @@ Parquet（2 段目）として書き出す。保持日数（`retention.days`、�
    衝突しない）。戻すのは本体のファイル 1 つだけでよい（`-wal` は無い）。
 3. **成果物が同じ大きさのまま壊れている場合**は、その世代の印（`archive\YYYY\MM\` の `<YYYYMMDD-NNN>.<id>.g<世代>.manifest.json`）
    と、同じ世代の成果物の Parquet をまとめて `data.dir` の外の別の場所へ退避する（印だけを消すと、同じ世代の
-   名前で書こうとして衝突しうる。設計書 [historian-archive-design.md](../../docs/chronogazer/historian-archive-design.md) §8）。
+   名前で書こうとして衝突しうる。設計書 [historian-archive-design.md](../../docs/historian/historian-archive-design.md) §8）。
    成果物が欠けているだけなら、この手順は要らない。
 4. **起動して、読み出しが戻ったことを確かめる**: その日のトレンド・日報・期間 CSV が読めること（戻した SQLite から読む）。
 5. **次の締める巡回（翌日 1 時ごろ・起動時）で書き出し直される**。書き出し直した世代から 24 時間たつと、保持期間を

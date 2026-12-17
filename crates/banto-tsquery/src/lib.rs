@@ -19,7 +19,7 @@
 //! Optionally ([`TsQuery::with_archive`] - without it nothing changes),
 //! [`TsQuery::read_range`], [`TsQuery::read_decimated`] and [`TsQuery::read_binned_stats`] also read the historian's second tier
 //! (`banto-tarchive`: closed days exported to Parquet under
-//! `<root>/archive/<YYYY>/<MM>`, docs/chronogazer/historian-archive-design.md
+//! `<root>/archive/<YYYY>/<MM>`, docs/historian/historian-archive-design.md
 //! §6). Per source (tstore file name + id) it reads the archive when that
 //! source has a valid marker (current version, every listed file present),
 //! the tstore file otherwise, and nothing (a gap) when only an invalid marker

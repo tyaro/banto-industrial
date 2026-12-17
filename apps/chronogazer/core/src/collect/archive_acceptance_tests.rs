@@ -1,5 +1,5 @@
 //! #1306 ⑤a の受入（オーナーの宿題、2026-12-06・#1459 のレビュー。設計書
-//! `docs/chronogazer/historian-archive-design.md` の §8・§12 の 4）。
+//! `docs/historian/historian-archive-design.md` の §8・§12 の 4）。
 //!
 //! 1. 締めた日のトレンド（`history`）・期間 CSV（`export`）・日報（`daily_report`）が、tstore の
 //!    SQLite を**保持の削除の口で実際に消した後**も、消す前と同じ結果を返す。削除の口は

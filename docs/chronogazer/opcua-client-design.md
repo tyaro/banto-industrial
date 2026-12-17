@@ -9,7 +9,7 @@
 ChronoGazer（記録計）が、Hub にも他社の OPC UA サーバーにも、同じ OPC UA のクライアントでつないで記録できるようにする。OPC UA のクライアントは Hub 専用にせず、共有のドライバ（`crates/banto-drivers` に登録する組み込みのドライバ）として作り、Hub と ChronoGazer の両方が使う。
 
 - 対象: OPC UA のクライアントのドライバの形（置き場所・アドレス・設定・型・品質と時刻・再接続・読み方）、ChronoGazer での使い方（接続・記録項目・表示グループ・REST・MCP）、セキュリティの段階、段取り、Hub 経由の今のつなぎを消す範囲。
-- 対象外: banto-opcua の部品の中身（tyaro/banto-opcua の ADR）、Hub の OPC UA サーバーの作り（[tag-server-design.md](../hub/tag-server-design.md) §5.5）、2 段目の保存（[historian-archive-design.md](historian-archive-design.md)）、ChronoGazer から機器への書き込み（ChronoGazer は書かない）。
+- 対象外: banto-opcua の部品の中身（tyaro/banto-opcua の ADR）、Hub の OPC UA サーバーの作り（[tag-server-design.md](../hub/tag-server-design.md) §5.5）、2 段目の保存（[historian-archive-design.md](../historian/historian-archive-design.md)）、ChronoGazer から機器への書き込み（ChronoGazer は書かない）。
 
 ### 1.1 決まったこと
 

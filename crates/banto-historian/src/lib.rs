@@ -1,5 +1,5 @@
 //! banto-historian: ヒストリアンの収集と別の働き（2 段目の締め・直し・片付けと、保持期間の掃除）
-//! （docs/product-structure.md §5、docs/chronogazer/historian-archive-design.md、#1554 H1）。
+//! （docs/product-structure.md §5、docs/historian/historian-archive-design.md、#1554 H1）。
 //!
 //! 以前は `apps/chronogazer/core` の `archive`・`retention` だった物を、そのまま（動きを変えずに）
 //! 移した crate。製品の分け方（ロガー・ヒストリアン・帳票・警報サーバー）で、ヒストリアンが

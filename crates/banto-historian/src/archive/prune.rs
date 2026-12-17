@@ -1,5 +1,5 @@
 //! tstore（1 段目）の保持の削除の条件（#1306 段 3 の ②・⑤b。設計書
-//! `docs/chronogazer/historian-archive-design.md` の §8・§12 の 3・4）。本番は消す代わりに退避へ
+//! `docs/historian/historian-archive-design.md` の §8・§12 の 3・4）。本番は消す代わりに退避へ
 //! 移す（下の「消す代わりに退避へ移す」）。
 //!
 //! 保持期間を過ぎた日付のファイルでも、**2 段目に書き出してあり、その完了の印の

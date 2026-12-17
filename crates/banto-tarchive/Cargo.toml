@@ -1,6 +1,6 @@
 [package]
 name = "banto-tarchive"
-description = "ヒストリアンの 2 段目（締めた日の書き出し）の共通部品: 完了の印・世代・読み分け・重なり・保持の判断 (docs/chronogazer/historian-archive-design.md、#1306)"
+description = "ヒストリアンの 2 段目（締めた日の書き出し）の共通部品: 完了の印・世代・読み分け・重なり・保持の判断 (docs/historian/historian-archive-design.md、#1306)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

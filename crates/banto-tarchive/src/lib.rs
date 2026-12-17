@@ -1,5 +1,5 @@
 //! banto-tarchive: ヒストリアンの 2 段目（締めた日の書き出し）の共通部品
-//! （docs/chronogazer/historian-archive-design.md、#1306）。
+//! （docs/historian/historian-archive-design.md、#1306）。
 //!
 //! 1 段目の banto-tstore（SQLite の 1 日 1 ファイル）は置き換えず、締めた日のファイルを
 //! 変わらないファイル（Parquet と集計）へ書き出して年単位で残す。この crate は、その書き出しを

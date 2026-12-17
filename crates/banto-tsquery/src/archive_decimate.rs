@@ -1,5 +1,5 @@
 //! [`crate::TsQuery::read_decimated`]'s second-tier path (#1306 読み出し ③a・③b-1,
-//! docs/chronogazer/historian-archive-design.md §12): used only when the
+//! docs/historian/historian-archive-design.md §12): used only when the
 //! handle was given an archive root ([`crate::TsQuery::with_archive`]);
 //! without one, `read_decimated` stays the plain tstore path in
 //! [`crate::decimate`].
