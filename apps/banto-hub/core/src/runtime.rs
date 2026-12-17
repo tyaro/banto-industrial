@@ -106,6 +106,10 @@
 //! broker が止まれば `TaskGone`（結果不明）で戻り、監査を書いて終わる。DB を触るので
 //! abort しない（docs/implementation-checklist.md §5）。
 //!
+//! **書込み監査の剪定**（#1546、`crate::write_audit::retention`）: 時計合わせと同じく冒頭で
+//! 止める合図だけを出し、拒否の監査の書き切りの前・pool を閉じる前に終わりを待つ（上限
+//! [`WRITE_AUDIT_PRUNE_STOP_TIMEOUT`]）。DB を触るので abort しない。
+//!
 //! **切り離したタスク**（`crate::detached`、`manager.detached()`）: REST・MCP・取り込みの
 //! handler が接続の切断に備えて `tokio::spawn` で切り離した保存・監査のタスク。冒頭
 //! （`begin_shutdown` の直後）で受付を閉じ（以後の API キーの変更・OPC UA 設定の PUT・
@@ -1099,16 +1103,8 @@ impl HubRuntime {
         // 拒否の書き手）はすべてこの行より後で作る・起こすので、いま DB にある行は前の
         // プロセスのもの（結果待ちの暫定行は無い）。以後の行は guard より新しく、次の回まで消えない。
         let write_audit_prune_guard = write_audit.max_id().await;
-
-        // #1546: 書込み監査の保持の剪定。専用の 1 時間周期のタスク（最初の回もこの中で行い、
-        // 起動を待たせない）。上の `prune_handle` と同じ場所で止める。
-        let write_audit_prune_handle: JoinHandle<()> = crate::write_audit::retention::spawn(
-            crate::write_audit::retention::RetentionPruner::new(
-                write_audit.clone(),
-                settings.clone(),
-                write_audit_prune_guard,
-            ),
-        );
+        // #1546: 書込み監査の保持の剪定の起こしは、失敗しうる起動手順がすべて済んだ後
+        // （`spawn_rejection_writer` の隣）。guard は上のとおり書込みの受付の前に読んである。
 
         // T3 (docs/hub/tag-server-design.md §5.3): construct stopped, then
         // apply the persisted settings - `enabled` comes straight from
@@ -1229,7 +1225,6 @@ impl HubRuntime {
                 // タスクは止まらない。#557 のレビュー指摘）。
                 eval_handle.abort();
                 prune_handle.abort();
-                write_audit_prune_handle.abort();
                 mqtt.shutdown().await;
                 grpc_server.shutdown().await;
                 opcua.shutdown().await;
@@ -1251,7 +1246,6 @@ impl HubRuntime {
                         server.stop().await;
                         eval_handle.abort();
                         prune_handle.abort();
-                        write_audit_prune_handle.abort();
                         mqtt.shutdown().await;
                         grpc_server.shutdown().await;
                         opcua.shutdown().await;
@@ -1386,6 +1380,16 @@ impl HubRuntime {
         // 書き手が起きる前の拒否も表に残り、最初の周期で書かれる（書き手を起こすまでは
         // 「書き手が止まっている」のログも出さない）。
         let rejection_writer = write_audit.spawn_rejection_writer();
+        // #1546: 書込み監査の保持の剪定。専用の 1 時間周期のタスク（最初の回もこの中で行い、
+        // 起動を待たせない）。失敗しうる起動手順がすべて済んでから起こす（起動の失敗で
+        // 残さない）。止めるのは合図（`shutdown_and_report`。DB を触るので abort しない）。
+        let write_audit_prune_task = crate::write_audit::retention::spawn(
+            crate::write_audit::retention::RetentionPruner::new(
+                write_audit.clone(),
+                settings.clone(),
+                write_audit_prune_guard,
+            ),
+        );
         // H2（tyaro/banto-industrial#1053、`crate::clock_sync`）: PLC の時計合わせの
         // スケジューラ。上の約束どおり、失敗しうる起動手順がすべて済んでから起こす。
         // 止めるのは合図（`RunningHub::shutdown_and_report`。DB を触るので abort しない）。
@@ -1448,7 +1452,7 @@ impl HubRuntime {
             desktop_tls_initial_status,
             eval_handle,
             prune_handle,
-            write_audit_prune_handle,
+            write_audit_prune_task,
             audit_spool_handle,
             pool,
             write_audit,
@@ -1559,8 +1563,8 @@ pub struct RunningHub {
     eval_handle: JoinHandle<()>,
     /// tstore 剪定24hループの `JoinHandle`（同上）。
     prune_handle: JoinHandle<()>,
-    /// #1546: 書込み監査の保持の剪定（1 時間周期）の `JoinHandle`。
-    write_audit_prune_handle: JoinHandle<()>,
+    /// #1546: 書込み監査の保持の剪定（1 時間周期）のタスク。止めるのは合図（abort しない）。
+    write_audit_prune_task: crate::write_audit::retention::RetentionTask,
     /// #437: 監査の保留の定期の流し込み（`AuditLogService::spawn_spool_flusher`、
     /// `crate::audit_spool`）の `JoinHandle`。保留を開けなかったときは `None`。
     /// タスクは監査サービス（延いては DB の pool）の複製を持つので、
@@ -1616,6 +1620,10 @@ pub const DB_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 終了のとき、拒否の監査の書き手を止めて表を書き切るのを待つ上限（#945 の総点検）。
 pub const WRITE_AUDIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 終了のとき、書込み監査の剪定のタスクの終わりを待つ上限（#1546）。合図の後は
+/// 走っている 1 文だけを待つ。
+pub const WRITE_AUDIT_PRUNE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 終了のとき、時計合わせのスケジューラの終わりを待つ上限（H2）。broker を止めた
 /// 後に待つので、走っている回（全部を待つ）は監査を書くだけで終わる。
@@ -1747,6 +1755,8 @@ impl RunningHub {
         let _ = self.controller.begin_shutdown();
         // H2: 時計合わせの新しい回を出さない（待たない。終わりは broker を止めた後に待つ）。
         self.clock_sync_scheduler.signal_stop();
+        // #1546: 書込み監査の剪定にも止める合図だけを出す（待つのは pool を閉じる前）。
+        self.write_audit_prune_task.signal_stop();
         // handler が切り離す保存・監査のタスク（時計合わせの PUT・POST も）の受付を閉じる
         // （以後は 503 で何もしない）。走っているものは `server.stop()` の後・pool を閉じる
         // 前に待つ（このモジュール doc の「シャットダウン順序」節「切り離したタスク」）。
@@ -1768,7 +1778,6 @@ impl RunningHub {
         // の読み取り専用消費者だから。
         self.eval_handle.abort();
         self.prune_handle.abort();
-        self.write_audit_prune_handle.abort();
         // #437: 監査の保留の定期の流し込みも、上の 2 本と同じく止める。流し込みの
         // 途中で止めても、ファイルは行が入ってから消すので失われない（次の起動で
         // 同じ `pending_id` で流し直し、`ON CONFLICT` で 1 行になる）。
@@ -1878,6 +1887,18 @@ impl RunningHub {
                 "banto-hub: [WARN] 切り離した保存・監査のタスクが {} 秒のうちに終わりませんでした（{} 件が残ったまま終了へ進みます）",
                 detached_stop_timeout.as_secs_f64(),
                 detached.pending()
+            ));
+        }
+        // #1546: 書込み監査の剪定の終わりを、pool を閉じる前に待つ（合図は冒頭で出してある。
+        // 上限を過ぎても abort しない）。
+        if !self
+            .write_audit_prune_task
+            .stop_and_join(WRITE_AUDIT_PRUNE_STOP_TIMEOUT)
+            .await
+        {
+            log_err_line(&format!(
+                "banto-hub: [WARN] 書込み監査の剪定のタスクが {} 秒のうちに止まりませんでした",
+                WRITE_AUDIT_PRUNE_STOP_TIMEOUT.as_secs()
             ));
         }
         // #945 の総点検: 書込みの入口（REST・gRPC・MCP）が止まったので、拒否の監査の

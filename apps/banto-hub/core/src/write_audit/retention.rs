@@ -23,12 +23,17 @@
 //!   残る行だけの束で 0 行になって早く止まる）。
 //! - 日数の軸は `idx_hub_write_audit_ts` を、行数の軸は主キーの範囲を使う。行数は「新しい順に N 行を
 //!   残す境界の id」を回の初めに 1 回だけ引き、`COUNT(*)` を束ごとに走らせない。
+//! - **止め方は合図**（[`RetentionTask`]）。`abort` はしない（DB を触る背景タスク。sqlx が接続を
+//!   開く途中で future を落とすと、その接続が pool の外で生き残る）。合図は周期の待ち・DB 操作と
+//!   操作の間・束の間の休みで見る。DB 操作の future は途中で落とさず、走っている 1 文は終わるまで待つ。
+//!   止まったときは、それまでに消した行数を普通に返す。
 //! - 失敗はログに 1 行出して次の回へ（Hub は止めない）。設定を読めない回は消さない。
 //!   消した行が 0 より多い回は 1 行ログに出す。
 
 use std::time::Duration;
 
 use banto_core::BantoError;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -92,12 +97,27 @@ impl WriteAuditService {
         rows: Option<i64>,
         guard: i64,
     ) -> Result<u64, BantoError> {
+        self.prune_retention_until(days, rows, guard, None).await
+    }
+
+    /// [`Self::prune_retention`] の、止める合図を見る版。合図は DB 操作と操作の間と束の間の休みで
+    /// 見て、走っている 1 文は途中で落とさない。止まったときは、それまでに消した行数を返す。
+    pub async fn prune_retention_until(
+        &self,
+        days: Option<i64>,
+        rows: Option<i64>,
+        guard: i64,
+        stop: Option<&watch::Receiver<bool>>,
+    ) -> Result<u64, BantoError> {
         let days = days.filter(|d| (1..=MAX_WRITE_AUDIT_RETENTION_DAYS).contains(d));
         let rows = rows.filter(|r| (1..=MAX_WRITE_AUDIT_RETENTION_ROWS).contains(r));
         let mut deleted = 0u64;
 
         // 行数の軸: 新しい順に N 行目の id が、残す側の最も古い id。それより小さい id を消す。
         if let Some(rows) = rows {
+            if is_stopped(stop) {
+                return Ok(deleted);
+            }
             let keep_from: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM hub_write_audit ORDER BY id DESC LIMIT 1 OFFSET ?",
             )
@@ -106,17 +126,23 @@ impl WriteAuditService {
             .await
             .map_err(banto_storage::storage_error)?;
             if let Some(keep_from) = keep_from {
-                deleted += self.delete_batches(Axis::Rows { keep_from }, guard).await?;
+                deleted += self
+                    .delete_batches(Axis::Rows { keep_from }, guard, stop)
+                    .await?;
             }
         }
         // 日数の軸: `ts` は UTC の `YYYY-MM-DD HH:MM:SS`。
         if let Some(days) = days {
+            if is_stopped(stop) {
+                return Ok(deleted);
+            }
             deleted += self
                 .delete_batches(
                     Axis::Days {
                         modifier: format!("-{days} days"),
                     },
                     guard,
+                    stop,
                 )
                 .await?;
         }
@@ -125,13 +151,21 @@ impl WriteAuditService {
 
     /// 軸の条件に合う行（`id <= guard`、`change_seq` 最大の行を除く）を、[`BATCH_ROWS`] 行ずつ
     /// 1 文（自動コミット）で消す。束が満たなければ終わり。
-    async fn delete_batches(&self, axis: Axis, guard: i64) -> Result<u64, BantoError> {
+    async fn delete_batches(
+        &self,
+        axis: Axis,
+        guard: i64,
+        stop: Option<&watch::Receiver<bool>>,
+    ) -> Result<u64, BantoError> {
         let sql = match &axis {
             Axis::Rows { .. } => DELETE_OVERFLOW_BY_ROWS,
             Axis::Days { .. } => DELETE_EXPIRED_BY_DAYS,
         };
         let mut total = 0u64;
         loop {
+            if is_stopped(stop) {
+                return Ok(total);
+            }
             let query = sqlx::query(sql);
             let query = match &axis {
                 Axis::Rows { keep_from } => query.bind(*keep_from),
@@ -148,8 +182,41 @@ impl WriteAuditService {
             if n < BATCH_ROWS as u64 {
                 return Ok(total);
             }
-            tokio::time::sleep(BATCH_PAUSE).await;
+            if pause_or_stop(stop).await {
+                return Ok(total);
+            }
         }
+    }
+}
+
+/// 止める合図が出ているか（合図を渡されていなければ `false`）。
+fn is_stopped(stop: Option<&watch::Receiver<bool>>) -> bool {
+    stop.is_some_and(|rx| *rx.borrow())
+}
+
+/// 合図が出る（または送り手が無くなる）まで待つ。キャンセルしても安全。
+async fn stop_requested(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 束の間の休み。合図で切り上げる（止まったなら `true`）。
+async fn pause_or_stop(stop: Option<&watch::Receiver<bool>>) -> bool {
+    let Some(rx) = stop else {
+        tokio::time::sleep(BATCH_PAUSE).await;
+        return false;
+    };
+    let mut rx = rx.clone();
+    tokio::select! {
+        biased;
+        () = stop_requested(&mut rx) => true,
+        () = tokio::time::sleep(BATCH_PAUSE) => false,
     }
 }
 
@@ -204,6 +271,14 @@ impl RetentionPruner {
 
     /// 1 回分。消した行数を返す（剪定しなかった回は 0）。失敗はログに出して返す。
     pub async fn run_once(&mut self) -> u64 {
+        self.run_once_until(None).await
+    }
+
+    /// [`Self::run_once`] の、止める合図を見る版（DB 操作と操作の間で見る）。
+    pub async fn run_once_until(&mut self, stop: Option<&watch::Receiver<bool>>) -> u64 {
+        if is_stopped(stop) {
+            return 0;
+        }
         // 次の回の guard は、この回の初めの `MAX(id)`。読めなければ guard は進めず、剪定もしない。
         let next = match self.service.max_id().await {
             Ok(max) => max,
@@ -221,6 +296,9 @@ impl RetentionPruner {
         let Some(guard) = guard else {
             return 0;
         };
+        if is_stopped(stop) {
+            return 0;
+        }
         let config = match self.settings.write_audit_retention().await {
             Ok(config) => config,
             Err(err) => {
@@ -232,7 +310,7 @@ impl RetentionPruner {
         };
         match self
             .service
-            .prune_retention(config.retention_days, config.retention_rows, guard)
+            .prune_retention_until(config.retention_days, config.retention_rows, guard, stop)
             .await
         {
             Ok(deleted) => {
@@ -257,18 +335,52 @@ impl RetentionPruner {
     }
 }
 
-/// 専用の周期タスク。最初の回は起動直後にこのタスクの中で走る。`HubRuntime` が
-/// `prune_handle` と同じ場所で `abort` する。
-pub fn spawn(pruner: RetentionPruner) -> JoinHandle<()> {
+/// 動いている剪定のタスク（[`spawn`]）。止めるのは合図（[`Self::signal_stop`]）で、`abort` しない
+/// （DB を触る背景タスク、docs/implementation-checklist.md §5）。`Drop` も合図を送るだけで、
+/// 待たない（終わりを待つなら [`Self::stop_and_join`]）。
+pub struct RetentionTask {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl RetentionTask {
+    /// 止める合図を出す（待たない）。
+    pub fn signal_stop(&self) {
+        let _ = self.stop.send(true);
+    }
+
+    /// 合図を出し、タスクの終わりを `limit` まで待つ。待ちきれなければ `false`
+    /// （タスクは `abort` せず、handle はこの値に残す。呼び出し側はログに残すだけでよい）。
+    pub async fn stop_and_join(&mut self, limit: Duration) -> bool {
+        self.signal_stop();
+        tokio::time::timeout(limit, &mut self.task).await.is_ok()
+    }
+}
+
+impl Drop for RetentionTask {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+/// 専用の周期タスク。最初の回は起動直後にこのタスクの中で走る。止めるのは
+/// [`RetentionTask`] の合図（`abort` しない）。
+pub fn spawn(pruner: RetentionPruner) -> RetentionTask {
     let mut pruner = pruner;
-    tokio::spawn(async move {
+    let (stop, mut stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(PRUNE_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
-            pruner.run_once().await;
+            tokio::select! {
+                biased;
+                () = stop_requested(&mut stop_rx) => return,
+                _ = interval.tick() => {}
+            }
+            pruner.run_once_until(Some(&stop_rx)).await;
         }
-    })
+    });
+    RetentionTask { stop, task }
 }
 
 #[cfg(test)]
@@ -677,5 +789,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(p.run_once().await, 0);
+    }
+
+    /// 周期の待ちの間に合図すると、すぐ終わる（`Known(None)` の初回は消すものが無い）。
+    #[tokio::test]
+    async fn a_stop_signal_ends_the_task_while_it_waits_for_the_next_round() {
+        let (svc, pool) = service().await;
+        let mut task = spawn(pruner(&svc, &pool, Ok(None)).await);
+        tokio::task::yield_now().await;
+        assert!(task.stop_and_join(Duration::from_secs(10)).await);
+    }
+
+    /// 多数の束の途中で合図すると、残りを消し切らずに終わる。停止の後は pool を閉じられ、
+    /// 行数はその後変わらない。時間の絶対値では判定しない。
+    #[tokio::test]
+    async fn a_stop_signal_in_the_middle_of_many_batches_leaves_the_rest() {
+        let (svc, pool) = service().await;
+        let total: i64 = 60_000;
+        sqlx::query(
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < ?) \
+             INSERT INTO hub_write_audit \
+               (ts, channel, api_key_id, tag_id, external_name_snapshot, action, result) \
+             SELECT datetime('now', '-200 days'), 'rest', 1, 1, 'x', 'write', 'ok' FROM c",
+        )
+        .bind(total)
+        .execute(&pool)
+        .await
+        .unwrap();
+        SettingsService::new(Db::Sqlite(pool.clone()))
+            .set_write_audit_retention(&crate::settings::WriteAuditRetention {
+                retention_days: Some(90),
+                retention_rows: None,
+            })
+            .await
+            .unwrap();
+        let guard = svc.max_id().await;
+        let mut task = spawn(pruner(&svc, &pool, guard).await);
+
+        let count = |pool: SqlitePool| async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM hub_write_audit")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        // 少し消えたのを見てから合図する。
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while count(pool.clone()).await == total {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("deleting should start");
+        assert!(task.stop_and_join(Duration::from_secs(30)).await);
+
+        let left = count(pool.clone()).await;
+        assert!(left < total, "some rows were deleted");
+        assert!(left > 1, "the rest was not deleted ({left} rows left)");
+        pool.close().await;
+        assert!(pool.is_closed());
+    }
+
+    /// 合図を渡した版は、合図が出ていれば何も消さずに 0 を返す（エラーにしない）。
+    #[tokio::test]
+    async fn prune_with_a_raised_signal_returns_without_deleting() {
+        let (svc, pool) = service().await;
+        for _ in 0..3 {
+            insert_aged(&svc, "-100 days").await;
+        }
+        let guard = svc.max_id().await.unwrap().unwrap();
+        let (tx, rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        let n = svc
+            .prune_retention_until(Some(90), Some(1), guard, Some(&rx))
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(ids(&pool).await.len(), 3);
+    }
+
+    /// `Drop` も止める合図を送る（タスクは自分で終わる。abort はしない）。
+    #[tokio::test]
+    async fn dropping_the_task_handle_sends_the_stop_signal() {
+        let (svc, pool) = service().await;
+        let mut task = spawn(pruner(&svc, &pool, Ok(None)).await);
+        let inner = std::mem::replace(&mut task.task, tokio::spawn(async {}));
+        drop(task);
+        tokio::time::timeout(Duration::from_secs(10), inner)
+            .await
+            .expect("the task ends after the drop")
+            .expect("not aborted, not panicked");
     }
 }
