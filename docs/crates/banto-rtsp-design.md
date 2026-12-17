@@ -1,7 +1,7 @@
 # banto-rtsp 基礎クレート設計
 
 作成日: 2026-08-13
-状態: Draft（Phase 1 実装は main にマージ済み。実機/配布確認待ち。アプリへの統合（Tauri の配線・配布）の計画は [#1211](https://github.com/tyaro/banto-industrial/issues/1211)、2026-11-19）
+状態: Draft（Phase 1 実装は main にマージ済み。**当面、このリポジトリのアプリには組み込まない**（2026-12-17 オーナー決定、[#1211](https://github.com/tyaro/banto-industrial/issues/1211)。使うとしたら SCADA〔tyaro/temp-scada〕）。実機と配布は未確認）
 最終検証日: 2026-09-06
 
 ## 位置づけ
@@ -287,6 +287,9 @@ Tauri binary IPC、縦回転UIは未完了である。次工程はprivate Tauri�
 この public repository へ実機設定や資格情報を追加しない。
 
 ## 次の設計判断
+
+**2026-12-17 オーナー決定（[#1211](https://github.com/tyaro/banto-industrial/issues/1211)）**: Hub・ChronoGazer には組み込まない。使うとしたら
+SCADA（別リポジトリ tyaro/temp-scada）で、時期は決めていない。下の判断は、SCADA で映像が要ると決まったときに行う。
 
 FFmpeg sidecarの最終配布元・バージョン・ライセンス、実機接続/切断/長時間稼働、Windows
 protected ACL、Tauri binary IPC adapterと縦回転UIは、privateアプリの配布・運用要件を
