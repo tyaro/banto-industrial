@@ -18,6 +18,7 @@
 	import { commandPaletteStore } from '#lib/commandPalette.svelte.js';
 	import { APP_NAME } from '#lib/appName.js';
 	import ShellMenubar from './ShellMenubar.svelte';
+	import RunBar from './RunBar.svelte';
 
 	let { pendingCount = 0 }: { pendingCount?: number } = $props();
 
@@ -164,6 +165,11 @@
 		</div>
 	{/if}
 
+	{#if import.meta.env.VITE_BANTO_DEMO !== '1'}
+		<!-- 共通運転バー（#1210）。デモの模擬は収集の開始・停止に答えないので出さない。 -->
+		<RunBar />
+	{/if}
+
 	<button
 		type="button"
 		class="icon-button"
@@ -208,8 +214,12 @@
 
 	h1 {
 		margin: 0;
+		min-width: 0;
 		font-size: 1rem;
 		font-weight: 600;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	/* ページ名は残し、メニューバーに幅を譲って省略記号で切る（D6）。 */

@@ -1,7 +1,7 @@
 # banto-hub アプリ／サービス運転計画（T14〜）
 
 作成日: 2026-08-09
-状態: **2026-12-03 試運転モード→ローカル管理モードの改名を反映（#1389）。計画確定。2026-10-24: §9.7 の T15-2 のプリフライトは R2b-5c で削除済み（注記）。2026-10-16: §11 の profile owner ACL を #626 の作り直し（保護された DACL・利用者のアカウントだけ・マシンの環境のルート）に合わせて注記を更新。T14・T15 完了。T16 詳細設計は [banto-hub-t16-design.md](banto-hub-t16-design.md)（P1〜P3 承認済み）。T16-0（薄いシェル `banto-hub-shell`）・T16-1（トレイ状態表示）マージ済み。T16-2 は T17（サービス管理・profile・mutex）依存のため後回し。2026-08-10: T17 詳細設計 [banto-hub-t17-design.md](banto-hub-t17-design.md) を追加し、同日オーナーが P1〜P6 を承認（設計確定）。同日 T17-0（`ServiceManager` trait / `MockServiceManager` / `WindowsServiceManager`、`apps/banto-hub/core/src/service_manager.rs`）を実装済み（既存 CLI 挙動不変、P4 Demand 化は T17-4）。T16-2 は同書 §4 / P5 の契約を消費する形で着手可（実機確認は後続）。続く `cursor/t17-1-profile-mutex-e3cb` で T17-1（profile path 一本化＋mutex/排他、`apps/banto-hub/core/src/profile_paths.rs`・`profile_lock.rs`）を実装済み（詳細は banto-hub-t17-design.md §8。3ホスト共通の絶対パス解決＋`HubRuntime::start`冒頭の profile 排他 - Windows は named mutex、非 Windows は flock 自体を排他の実体にする）。続く `cursor/t17-3-switch-txn-e3cb` で T17-3（Desktop↔Service 切替トランザクション、`apps/banto-hub/core/src/hub_health.rs`・`host_switch.rs`）を実装済み（詳細は banto-hub-t17-design.md §9。設計 §4 の `HubHealthProbe` を実装し、切替の各段階と失敗到達を `host_switch::HostSwitchEngine`/`SwitchPhase`/`FaultStage` で型として固定、T17-2 の Operators 権限確認は `can_operate_service: bool` のスタブで受け取る）。**2026-08-10: T17-1 Windows 実機検証済み**（[banto-hub-t17-design.md](banto-hub-t17-design.md) §8 — Session 0 サービス install/起動、profile mutex 二重起動拒否、SLMP `192.168.11.200:5200` で banto-hub 収集1本・PLC TCP 1本確認。`crates/banto-broker/examples/real_plc_verify.rs` を main 移植、`625401c`）。cross-session 時の mutex 診断（`Io` vs `AlreadyHeld`）改善は [improvement-plan.md](../improvement-plan.md) §6 バックログ。**2026-08-10: T17-2 スライス1〜2実装済み**（`service_operators` /
+状態: **2026-12-18 共通運転バーをヘッダーに実装（#1210、§9.7 の冒頭。Windows 実機は未確認）。2026-12-03 試運転モード→ローカル管理モードの改名を反映（#1389）。計画確定。2026-10-24: §9.7 の T15-2 のプリフライトは R2b-5c で削除済み（注記）。2026-10-16: §11 の profile owner ACL を #626 の作り直し（保護された DACL・利用者のアカウントだけ・マシンの環境のルート）に合わせて注記を更新。T14・T15 完了。T16 詳細設計は [banto-hub-t16-design.md](banto-hub-t16-design.md)（P1〜P3 承認済み）。T16-0（薄いシェル `banto-hub-shell`）・T16-1（トレイ状態表示）マージ済み。T16-2 は T17（サービス管理・profile・mutex）依存のため後回し。2026-08-10: T17 詳細設計 [banto-hub-t17-design.md](banto-hub-t17-design.md) を追加し、同日オーナーが P1〜P6 を承認（設計確定）。同日 T17-0（`ServiceManager` trait / `MockServiceManager` / `WindowsServiceManager`、`apps/banto-hub/core/src/service_manager.rs`）を実装済み（既存 CLI 挙動不変、P4 Demand 化は T17-4）。T16-2 は同書 §4 / P5 の契約を消費する形で着手可（実機確認は後続）。続く `cursor/t17-1-profile-mutex-e3cb` で T17-1（profile path 一本化＋mutex/排他、`apps/banto-hub/core/src/profile_paths.rs`・`profile_lock.rs`）を実装済み（詳細は banto-hub-t17-design.md §8。3ホスト共通の絶対パス解決＋`HubRuntime::start`冒頭の profile 排他 - Windows は named mutex、非 Windows は flock 自体を排他の実体にする）。続く `cursor/t17-3-switch-txn-e3cb` で T17-3（Desktop↔Service 切替トランザクション、`apps/banto-hub/core/src/hub_health.rs`・`host_switch.rs`）を実装済み（詳細は banto-hub-t17-design.md §9。設計 §4 の `HubHealthProbe` を実装し、切替の各段階と失敗到達を `host_switch::HostSwitchEngine`/`SwitchPhase`/`FaultStage` で型として固定、T17-2 の Operators 権限確認は `can_operate_service: bool` のスタブで受け取る）。**2026-08-10: T17-1 Windows 実機検証済み**（[banto-hub-t17-design.md](banto-hub-t17-design.md) §8 — Session 0 サービス install/起動、profile mutex 二重起動拒否、SLMP `192.168.11.200:5200` で banto-hub 収集1本・PLC TCP 1本確認。`crates/banto-broker/examples/real_plc_verify.rs` を main 移植、`625401c`）。cross-session 時の mutex 診断（`Io` vs `AlreadyHeld`）改善は [improvement-plan.md](../improvement-plan.md) §6 バックログ。**2026-08-10: T17-2 スライス1〜2実装済み**（`service_operators` /
 `service_elevated` / `service_install` / `banto-hub-elev.exe`、詳細は
 [banto-hub-t17-design.md](banto-hub-t17-design.md) §10。Operators 委任の
 実機受け入れの一部（Operators 作成・ACL・setup-operators 冪等）と
@@ -1628,6 +1628,24 @@ MQTT/gRPC 部分・残り部分の再配置先は、本計画（運転/設定/�
 停止操作は畳まない。
 
 ### 9.7 共通運転バーと運転画面
+
+> **2026-12-17 オーナー決定・2026-12-18 実装（#1210）**: 既存のヘッダーの中に、状態（アイコンと
+> 文字。押すと状態画面）と、ボタンを 2 組だけ置く。1 つは「運転／停止」（収集の開始・停止）、
+> もう 1 つは「サービス運転／サービス停止」（運用モードと設定モードの切り替え）。**全 PLC
+> シミュレーションの開始は置かず、状態画面だけに残す**（運転中の警告と「停止」は出す）。
+>
+> - 運転／停止は管理者だけ。サービスの組はデスクトップのシェルの管理者だけで、必ず確認を挟む。
+>   確認文・API・操作中の状態は状態画面と共有し、二重に操作できない。
+> - Hub の状態を取れないときは「状態を取得できません」と出し、運転／停止を消す。サービス停止は
+>   残す（サービスの Hub が応答しないときに設定モードへ戻す道）。
+>   直前に全 PLC シミュレーションの運転中と分かっていたときは、今は不明と断った上で
+>   「最終確認: 全PLCシミュレーション」を警告の色で残す。
+> - 700px 以下では状態をアイコンだけにし、サービスの組は畳む（状態画面で操作する）。
+> - 下の図にある実機／SIM の接続数は出さない。ホスト（アプリ／サービス）は文字では出さず、
+>   シェルではサービスの組のどちらが出ているかで分かる。遠隔のブラウザでは出ない。
+> - Windows 実機でのサービスの切り替えと、WebView2 での見え方は未確認。
+>
+> 以下は 2026-08-09 の計画の図と文で、食い違う所は上の決定が正。
 
 共通運転バーは全画面の同じ位置に置き、色だけでなくアイコンと文字を併記する。
 

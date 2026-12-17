@@ -42,6 +42,13 @@ class SessionStore {
 
 	readonly role: Role = $derived(parseRole(this.identity));
 
+	/**
+	 * セッションの世代（`SessionSnapshot.generation`）。利用者・役割・種類が変わるか、ログアウトを
+	 * 挟むと進む（同じ利用者のログインし直しでも別の値）。await をまたぐ操作が「押した人のまま」かを
+	 * 確かめるのに使う。トークンではない。
+	 */
+	readonly generation: number = $derived(getSessionController().snapshot.generation);
+
 	/** banto-hub には Tauri のログイン不要モードが無いため常に false。 */
 	readonly authDisabled: boolean = false;
 

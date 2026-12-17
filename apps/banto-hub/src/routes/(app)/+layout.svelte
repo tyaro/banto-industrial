@@ -28,6 +28,7 @@
 	import { mobileNavStore } from '#lib/mobileNav.svelte.js';
 	import { isAdmin } from '#lib/permissions.js';
 	import { sessionStore } from '#lib/session.svelte.js';
+	import { runControl } from '#lib/banto/runControl.svelte.js';
 
 	let { children, data } = $props();
 	let pendingCount = $state(0);
@@ -200,6 +201,10 @@
 
 		mobileNavStore.closeNav();
 	});
+
+	// 共通運転バー（#1210）と状態画面が読む運転の状態を、このレイアウトの寿命で 3 秒ごとに取る。
+	// デモ（VITE_BANTO_DEMO）の模擬も `GET /api/status` には答えるので、状態画面のために取る。
+	$effect(() => runControl.acquire());
 
 	$effect(() => {
 		if (!hubAdmin) {
