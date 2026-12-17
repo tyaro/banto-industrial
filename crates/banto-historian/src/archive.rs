@@ -822,12 +822,11 @@ fn retry_due(at_ms: Option<i64>, now_ms: i64, retry: Duration) -> bool {
 
 /// 起動時 + 締める日付の境が変わるたびに巡回し続ける（止め方はモジュール doc）。呼び出し側が
 /// spawn する（[`crate::retention::spawn_holding`]）。
-pub async fn run<S: StoreOwner>(
-    collect: S,
-    place: DataPlace,
-    clock: Arc<dyn Clock>,
-    stop: watch::Receiver<bool>,
-) {
+///
+/// 置き場は持ち主（`StoreOwner`）から取る。締めるファイルと除外する日付が別の置き場を指さない
+/// ため。差し替えるのは [`run_with`]。
+pub async fn run<S: StoreOwner>(collect: S, clock: Arc<dyn Clock>, stop: watch::Receiver<bool>) {
+    let place = collect.data_place();
     run_with(
         place,
         pinned_for(collect),

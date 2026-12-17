@@ -1471,14 +1471,9 @@ impl OpenedEngine {
         // サービスの握ったフォルダ（`DataPlace::Managed`、①b-2。握った根の下に辿らずに
         // `archive` を作る）でも同じに起こす（`banto_historian::archive::archive_root`）。
         let archive = {
-            let (collect, place) = (collect.clone(), collect.data_place());
+            let collect = collect.clone();
             Some(Arc::new(spawn_retention(&instance_lock, move |stop| {
-                banto_historian::archive::run(
-                    collect,
-                    place,
-                    Arc::new(banto_tstore::SystemClock),
-                    stop,
-                )
+                banto_historian::archive::run(collect, Arc::new(banto_tstore::SystemClock), stop)
             })))
         };
 
