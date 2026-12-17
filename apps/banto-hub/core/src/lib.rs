@@ -227,6 +227,7 @@
 pub mod api_keys;
 pub mod assets;
 pub mod audit_spool;
+pub mod background_task;
 mod bind_exclusive;
 pub mod broker_glue;
 pub mod clock_read;

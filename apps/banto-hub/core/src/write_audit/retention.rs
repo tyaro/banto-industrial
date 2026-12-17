@@ -23,7 +23,8 @@
 //!   残る行だけの束で 0 行になって早く止まる）。
 //! - 日数の軸は `idx_hub_write_audit_ts` を、行数の軸は主キーの範囲を使う。行数は「新しい順に N 行を
 //!   残す境界の id」を回の初めに 1 回だけ引き、`COUNT(*)` を束ごとに走らせない。
-//! - **止め方は合図**（[`RetentionTask`]）。`abort` はしない（DB を触る背景タスク。sqlx が接続を
+//! - **止め方は合図**（[`RetentionTask`]、実体は `crate::background_task::SignalledTask`）。
+//!   `abort` はしない（DB を触る背景タスク。sqlx が接続を
 //!   開く途中で future を落とすと、その接続が pool の外で生き残る）。合図は周期の待ち・DB 操作と
 //!   操作の間・束の間の休みで見る。DB 操作の future は途中で落とさず、走っている 1 文は終わるまで待つ。
 //!   止まったときは、それまでに消した行数を普通に返す。
@@ -57,10 +58,10 @@ use banto_core::BantoError;
 use banto_tstore::Clock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use super::WriteAuditService;
+use crate::background_task::{next_tick_or_stop, sleep_or_stop, SignalledTask};
 use crate::hub_log::{log_err_line, log_line};
 use crate::settings::{
     SettingsService, StoredWriteAuditRetention, WriteAuditRetention, KEY_WRITE_AUDIT_PRUNE_CLOCK,
@@ -256,30 +257,13 @@ fn is_stopped(stop: Option<&watch::Receiver<bool>>) -> bool {
     stop.is_some_and(|rx| *rx.borrow())
 }
 
-/// 合図が出る（または送り手が無くなる）まで待つ。キャンセルしても安全。
-async fn stop_requested(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow_and_update() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
 /// 束の間の休み。合図で切り上げる（止まったなら `true`）。
 async fn pause_or_stop(stop: Option<&watch::Receiver<bool>>) -> bool {
     let Some(rx) = stop else {
         tokio::time::sleep(BATCH_PAUSE).await;
         return false;
     };
-    let mut rx = rx.clone();
-    tokio::select! {
-        biased;
-        () = stop_requested(&mut rx) => true,
-        () = tokio::time::sleep(BATCH_PAUSE) => false,
-    }
+    sleep_or_stop(rx, BATCH_PAUSE).await
 }
 
 /// 1 回の剪定の内容。回の初めに決め、途中で変えない。
@@ -645,52 +629,21 @@ impl RetentionPruner {
     }
 }
 
-/// 動いている剪定のタスク（[`spawn`]）。止めるのは合図（[`Self::signal_stop`]）で、`abort` しない
-/// （DB を触る背景タスク、docs/implementation-checklist.md §5）。`Drop` も合図を送るだけで、
-/// 待たない（終わりを待つなら [`Self::stop_and_join`]）。
-pub struct RetentionTask {
-    stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
-}
-
-impl RetentionTask {
-    /// 止める合図を出す（待たない）。
-    pub fn signal_stop(&self) {
-        let _ = self.stop.send(true);
-    }
-
-    /// 合図を出し、タスクの終わりを `limit` まで待つ。待ちきれなければ `false`
-    /// （タスクは `abort` せず、handle はこの値に残す。呼び出し側はログに残すだけでよい）。
-    pub async fn stop_and_join(&mut self, limit: Duration) -> bool {
-        self.signal_stop();
-        tokio::time::timeout(limit, &mut self.task).await.is_ok()
-    }
-}
-
-impl Drop for RetentionTask {
-    fn drop(&mut self) {
-        self.signal_stop();
-    }
-}
+/// 動いている剪定のタスク（[`spawn`]）。止めるのは合図で、`abort` しない
+/// （DB を触る背景タスク、docs/implementation-checklist.md §5）。
+pub type RetentionTask = SignalledTask;
 
 /// 専用の周期タスク。最初の回は起動直後にこのタスクの中で走る。止めるのは
 /// [`RetentionTask`] の合図（`abort` しない）。
 pub fn spawn(pruner: RetentionPruner) -> RetentionTask {
     let mut pruner = pruner;
-    let (stop, mut stop_rx) = watch::channel(false);
-    let task = tokio::spawn(async move {
+    SignalledTask::spawn(move |mut stop_rx| async move {
         let mut interval = tokio::time::interval(PRUNE_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                () = stop_requested(&mut stop_rx) => return,
-                _ = interval.tick() => {}
-            }
+        while next_tick_or_stop(&mut interval, &mut stop_rx).await {
             pruner.run_once_until(Some(&stop_rx)).await;
         }
-    });
-    RetentionTask { stop, task }
+    })
 }
 
 #[cfg(test)]
@@ -1212,19 +1165,6 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert_eq!(ids(&pool).await.len(), 3);
-    }
-
-    /// `Drop` も止める合図を送る（タスクは自分で終わる。abort はしない）。
-    #[tokio::test]
-    async fn dropping_the_task_handle_sends_the_stop_signal() {
-        let (svc, pool) = service().await;
-        let mut task = spawn(pruner(&svc, &pool, Ok(None)).await);
-        let inner = std::mem::replace(&mut task.task, tokio::spawn(async {}));
-        drop(task);
-        tokio::time::timeout(Duration::from_secs(10), inner)
-            .await
-            .expect("the task ends after the drop")
-            .expect("not aborted, not panicked");
     }
 
     // --- 設定の変更（束の間）---

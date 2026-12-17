@@ -127,6 +127,13 @@
 //! オーナー決定）。閉じる手順と `ingest_disconnected`（`reason: server_shutdown`）の記録は
 //! 残りの停止と並んで進み、この待ちが終わりを待つ。
 //!
+//! **24 時間の剪定と監査の保留の流し込み**（`spawn_prune_task`・`crate::audit_spool::spawn_flusher`、
+//! いずれも `crate::background_task::SignalledTask`）: 冒頭で止める合図だけを出し、書込み監査の
+//! 剪定と並べて（`join!`）pool を閉じる前に終わりを待つ（上限 [`BACKGROUND_TASK_STOP_TIMEOUT`]）。
+//! DB・ファイルを触るので abort しない。剪定は `manager.shutdown()` の**後**に待つ
+//! （`prune_data_files` は `writer_gate` で停止と直列なので重なっても固まらず、収集の停止を剪定の
+//! 完了待ちで遅らせない）。流し込みは切り離したタスクの待ちの後に待つ。
+//!
 //! **DB Source の位置**（S2、docs/hub/banto-hub-external-db-design.md §4.2）:
 //! eval/prune ループの abort と同じ「消費者を先に止める」区画に置く -
 //! DB Source のタスクは `ServerTagStore`（`manager` が
@@ -154,19 +161,14 @@
 //!
 //! ## T14-1 での唯一の挙動変化（設計 §3・§9「D7」）
 //!
-//! 旧 `hub_run::run`は computed 250ms 評価ループ（`tokio::spawn`した
-//! `JoinHandle`を捨てていた）と tstore 剪定24hループ（同様）を「プロセス
-//! 終了任せ」で止めていた。T14-1 はこの2本の `JoinHandle`を[`RunningHub`]
-//! に保持し、[`RunningHub::shutdown`]の**冒頭**（"shutting down" ログの
-//! 直後、`mqtt.shutdown()`より前）で `abort()` する - ライブラリとして
-//! 呼び出し側に確実な clean shutdown を保証するために必要な変更（設計
-//! §3「D1」）。**これが T14-1 で許容される唯一の挙動変化**であり、他は
-//! 一切変えていない。外部から観測できる収集/IF の挙動は不変 - 両ループは
-//! `manager.tag_map()/current_values()`や settings/data_dir を読むだけの
-//! read-only ループで、副作用を持たない（設計 §9「D7」決定事項）。
-//! abort の位置を「消費者を先に止める」既存シャットダウン方針（mqtt/gRPC を
-//! `manager`より先に、のくだり）と揃えたのも同じ理由 - eval ループは
-//! `manager`の、prune ループは settings/data_dir の読み取り専用消費者。
+//! 旧 `hub_run::run`は computed 250ms 評価ループ（`tokio::spawn`した `JoinHandle`を捨てていた）を
+//! 「プロセス終了任せ」で止めていた。T14-1 はその `JoinHandle`を[`RunningHub`]に保持し、
+//! [`RunningHub::shutdown`]の**冒頭**（"shutting down" ログの直後、`mqtt.shutdown()`より前）で
+//! `abort()` する - ライブラリとして呼び出し側に確実な clean shutdown を保証するために必要な
+//! 変更（設計 §3「D1」）。評価ループは `manager.tag_map()/current_values()`を読むだけで DB・
+//! ファイルを触らず、副作用を持たない（設計 §9「D7」決定事項）ので abort で止める。位置は
+//! 「消費者を先に止める」既存方針と揃える（`manager`の読み取り専用消費者）。tstore 剪定 24h
+//! ループは削除を行う（DB・ファイルを触る）ので abort せず、合図で止める（上の節）。
 
 //! #644 exception: the optional TLS listener reads BANTO_HUB_TLS_PORT,
 //! BANTO_HUB_TLS_CERT and BANTO_HUB_TLS_KEY here so all Hub hosts retain
@@ -203,6 +205,7 @@ use tokio::time::MissedTickBehavior;
 use crate::api_keys::ApiKeysService;
 use crate::assets::FrontendAssets;
 use crate::audit::AuditLogService;
+use crate::background_task::{next_tick_or_stop, SignalledTask};
 use crate::broker_glue::{BrokerSimRegistry, HubSessions};
 use crate::computed::{load_retained_values, ComputedEngine, ServerTagStore};
 use crate::controller::CollectionController;
@@ -850,7 +853,7 @@ impl HubRuntime {
                 "banto-hub: [WARN] 監査の保留ディレクトリを読めませんでした: {err}"
             )),
         }
-        // 定期の流し込み（`spawn_spool_flusher`）は、ここでは起こさない。以降にも
+        // 定期の流し込み（`crate::audit_spool::spawn_flusher`）は、ここでは起こさない。以降にも
         // 失敗しうる起動手順（ローカル管理モードの読み込み・bind 検査・サーバー起動）が
         // あり、そこで失敗して戻ると `JoinHandle` が捨てられて「止まらないまま
         // 残る」ため（デスクトップのトレイ再試行で起動のたびに積み上がる。#557 の
@@ -1013,6 +1016,8 @@ impl HubRuntime {
         // discarded - see this module's doc comment ("T14-1 での唯一の
         // 挙動変化"). Still runs for the process/runtime lifetime otherwise
         // (not tied to any collection start/stop - design §9 "D7").
+        // 停止は `abort()` のまま: このループは `manager` のメモリ上の値を評価するだけで、
+        // DB・ファイルを触らない（sqlx の接続を途中で落とす恐れが無い）ので、合図で止める形にしない。
         let eval_handle: JoinHandle<()> = {
             let eval_manager = manager.clone();
             let eval_engine = computed_engine.clone();
@@ -1031,9 +1036,7 @@ impl HubRuntime {
 
         // Retention sweep (design §3.3: 既定7日、起動時+日次). Best-effort:
         // a prune failure must never stop the server from starting or
-        // running. T14-1: the `JoinHandle` is now captured (`prune_handle`)
-        // instead of discarded - see this module's doc comment ("T14-1 での
-        // 唯一の挙動変化").
+        // running. 24h の周期のタスクは `spawn_prune_task`（起動手順がすべて済んだ後に起こす）。
         prune_once(&settings, &manager, clock.as_ref()).await;
 
         // Audit-log retention sweep (docs/hub/banto-hub-remaining-plan.md
@@ -1044,22 +1047,6 @@ impl HubRuntime {
         // relay-wright. Best-effort: a failure here must never stop the
         // server from starting.
         audit_prune_once(&settings, &audit).await;
-
-        let prune_handle: JoinHandle<()> = {
-            let prune_settings = settings.clone();
-            let prune_manager = manager.clone();
-            let prune_clock = clock.clone();
-            let prune_audit = audit.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(PRUNE_INTERVAL);
-                interval.tick().await; // first tick fires immediately; startup sweeps above already ran
-                loop {
-                    interval.tick().await;
-                    prune_once(&prune_settings, &prune_manager, prune_clock.as_ref()).await;
-                    audit_prune_once(&prune_settings, &prune_audit).await;
-                }
-            })
-        };
 
         // R2b-1d（設計 §4.2）: Hub の入口（REST・MCP・未適用キューの適用・Sink とブリッジの
         // 設定）の接続のサービスはレジストリつき。`manager.plc_connections()` と同じもの。
@@ -1161,6 +1148,7 @@ impl HubRuntime {
         let audit_for_spool = audit.clone();
         // H2: 時計合わせのスケジューラの監査（REST と同じ監査サービス）。
         let audit_for_clock_sync = audit.clone();
+        let audit_for_prune = audit.clone();
         let opcua_admin = opcua_settings_router(
             manager.clone(),
             opcua.clone(),
@@ -1224,7 +1212,6 @@ impl HubRuntime {
                 // ここまでに起こした背景タスクを残さない（`JoinHandle` を捨てても
                 // タスクは止まらない。#557 のレビュー指摘）。
                 eval_handle.abort();
-                prune_handle.abort();
                 mqtt.shutdown().await;
                 grpc_server.shutdown().await;
                 opcua.shutdown().await;
@@ -1245,7 +1232,6 @@ impl HubRuntime {
                     Err(err) => {
                         server.stop().await;
                         eval_handle.abort();
-                        prune_handle.abort();
                         mqtt.shutdown().await;
                         grpc_server.shutdown().await;
                         opcua.shutdown().await;
@@ -1371,7 +1357,9 @@ impl HubRuntime {
         // 背景タスクの順序の約束（#557 のレビュー指摘）: 起動手順のうち失敗しうる
         // ものがすべて済んでから起こす。先に起こしたものは、失敗する経路で
         // abort する（上のサーバー起動の失敗側）。
-        let audit_spool_handle: Option<JoinHandle<()>> = audit_for_spool.spawn_spool_flusher();
+        // 流し込みの周期は Hub の側で持つ（banto のものは止める合図の口が無い。
+        // `crate::audit_spool`）。止めるのは合図（abort しない）。
+        let audit_spool_task = crate::audit_spool::spawn_flusher(&audit_for_spool);
         // #945 の総点検: 拒否の監査を周期で DB へ書く書き手。終了のときに止めて書き切る
         // （`shutdown_and_report`）。#945 のレビュー: 上の約束どおり、失敗しうる起動手順が
         // すべて済んでから起こす（先に起こすと、起動の失敗で `RejectionWriter` が捨て
@@ -1390,6 +1378,14 @@ impl HubRuntime {
                 write_audit_prune_guard,
                 clock.clone(),
             ),
+        );
+        // tstore・監査ログの 24 時間ごとの剪定。同じく起動手順がすべて済んでから起こす
+        // （起動の失敗で残さない）。止めるのは合図（abort しない。`shutdown_and_report`）。
+        let prune_task = spawn_prune_task(
+            settings.clone(),
+            manager.clone(),
+            clock.clone(),
+            audit_for_prune,
         );
         // H2（tyaro/banto-industrial#1053、`crate::clock_sync`）: PLC の時計合わせの
         // スケジューラ。上の約束どおり、失敗しうる起動手順がすべて済んでから起こす。
@@ -1452,9 +1448,9 @@ impl HubRuntime {
             #[cfg(windows)]
             desktop_tls_initial_status,
             eval_handle,
-            prune_handle,
+            prune_task,
             write_audit_prune_task,
-            audit_spool_handle,
+            audit_spool_task,
             pool,
             write_audit,
             rejection_writer,
@@ -1562,15 +1558,15 @@ pub struct RunningHub {
     /// computed 250ms 評価ループの `JoinHandle`（T14-1 で捕捉。このモジュール
     /// doc の「T14-1 での唯一の挙動変化」節参照）。
     eval_handle: JoinHandle<()>,
-    /// tstore 剪定24hループの `JoinHandle`（同上）。
-    prune_handle: JoinHandle<()>,
+    /// tstore・監査ログの剪定 24h ループ（[`spawn_prune_task`]）。止めるのは合図（abort しない。
+    /// ファイルと DB を消す）。
+    prune_task: SignalledTask,
     /// #1546: 書込み監査の保持の剪定（1 時間周期）のタスク。止めるのは合図（abort しない）。
     write_audit_prune_task: crate::write_audit::retention::RetentionTask,
-    /// #437: 監査の保留の定期の流し込み（`AuditLogService::spawn_spool_flusher`、
-    /// `crate::audit_spool`）の `JoinHandle`。保留を開けなかったときは `None`。
-    /// タスクは監査サービス（延いては DB の pool）の複製を持つので、
-    /// [`RunningHub::shutdown`] で abort する。
-    audit_spool_handle: Option<JoinHandle<()>>,
+    /// #437: 監査の保留の定期の流し込み（[`crate::audit_spool::spawn_flusher`]）。
+    /// 監査サービス（延いては DB の pool）の複製を持つので、pool を閉じる前に終わりを待つ。
+    /// 止めるのは合図（abort しない）。保留が無い構成でも回る（何もしない）。
+    audit_spool_task: SignalledTask,
     /// 外部 DB 連携 S2: DB Source のポーリングエンジン
     /// （`crate::hub::CollectorManager` が所有する `Arc` の複製 -
     /// [`RunningHub::shutdown`] が接続タスクを止めるために持つ）。
@@ -1625,6 +1621,8 @@ pub const WRITE_AUDIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// 終了のとき、書込み監査の剪定のタスクの終わりを待つ上限（#1546）。合図の後は
 /// 走っている 1 文だけを待つ。
 pub const WRITE_AUDIT_PRUNE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 24 時間の剪定（tstore・監査ログ）と監査の保留の流し込みの終わりを待つ上限（abort しない）。
+pub const BACKGROUND_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 終了のとき、時計合わせのスケジューラの終わりを待つ上限（H2）。broker を止めた
 /// 後に待つので、走っている回（全部を待つ）は監査を書くだけで終わる。
@@ -1758,6 +1756,9 @@ impl RunningHub {
         self.clock_sync_scheduler.signal_stop();
         // #1546: 書込み監査の剪定にも止める合図だけを出す（待つのは pool を閉じる前）。
         self.write_audit_prune_task.signal_stop();
+        // 24 時間の剪定と監査の流し込みにも合図だけを出す（終わりは pool を閉じる前に待つ）。
+        self.prune_task.signal_stop();
+        self.audit_spool_task.signal_stop();
         // handler が切り離す保存・監査のタスク（時計合わせの PUT・POST も）の受付を閉じる
         // （以後は 503 で何もしない）。走っているものは `server.stop()` の後・pool を閉じる
         // 前に待つ（このモジュール doc の「シャットダウン順序」節「切り離したタスク」）。
@@ -1768,23 +1769,12 @@ impl RunningHub {
         // `ingest::ws::WRITER_DRAIN_TIMEOUT`）と切断の監査を残りの停止と並べて進め、下の
         // 切り離したタスクの待ちより前に終わらせるため（再接続して来たブリッジも断られる）。
         self.manager.ingest_hub().shutdown();
-        // T14-1（このモジュール doc の「T14-1 での唯一の挙動変化」節・設計
-        // §3「D1」・§9「D7」）: 旧 `hub_run::run`はこの2本のループの
-        // `JoinHandle`を捨てて「プロセス終了任せ」で止めていた - ここが
-        // T14-1 で唯一許容される挙動変化（他は一切不変）。両ループは
-        // read-only（`manager`/settings・data_dir を読むだけ、副作用なし）
-        // なので abort しても外部から観測できる収集/IF の挙動は変わらない。
-        // 位置は「消費者を先に止める」既存方針と揃え、`mqtt.shutdown()`より
-        // 前 - eval ループは `manager`の、prune ループは settings/data_dir
-        // の読み取り専用消費者だから。
+        // T14-1（このモジュール doc の「T14-1 での唯一の挙動変化」節・設計 §3「D1」・§9「D7」）:
+        // computed 評価ループは DB・ファイルを触らないので abort で止める。位置は「消費者を先に
+        // 止める」既存方針と揃え、`mqtt.shutdown()` より前（`manager` の読み取り専用消費者）。
+        // 24 時間の剪定と監査の流し込みは DB・ファイルを触るので abort せず、冒頭で合図だけを
+        // 出した（終わりは pool を閉じる前に待つ）。
         self.eval_handle.abort();
-        self.prune_handle.abort();
-        // #437: 監査の保留の定期の流し込みも、上の 2 本と同じく止める。流し込みの
-        // 途中で止めても、ファイルは行が入ってから消すので失われない（次の起動で
-        // 同じ `pending_id` で流し直し、`ON CONFLICT` で 1 行になる）。
-        if let Some(handle) = &self.audit_spool_handle {
-            handle.abort();
-        }
         // 外部 DB 連携 S2: DB Source の接続タスクは `ServerTagStore` への
         // 書き手なので、`manager.shutdown()` より前で止める（このモジュール
         // doc の「シャットダウン順序」節「DB Source の位置」参照）。
@@ -1890,16 +1880,39 @@ impl RunningHub {
                 detached.pending()
             ));
         }
-        // #1546: 書込み監査の剪定の終わりを、pool を閉じる前に待つ（合図は冒頭で出してある。
-        // 上限を過ぎても abort しない）。
-        if !self
-            .write_audit_prune_task
-            .stop_and_join(WRITE_AUDIT_PRUNE_STOP_TIMEOUT)
-            .await
-        {
+        // 背景の剪定・流し込みの終わりを、pool を閉じる前に並べて待つ（合図は冒頭で出してある。
+        // 足し算にならないよう `join!`。上限を過ぎても abort しない）。
+        // - #1546 書込み監査の剪定。
+        // - 24 時間の剪定: `manager.prune_data_files` は `writer_gate` で `manager.shutdown()` と
+        //   直列なので、重なっても固まらない。待つのを `manager.shutdown()` の後にするのは、
+        //   収集の停止を剪定の完了待ちで遅らせないため。停止後に走る回は収集が無い状態（開いて
+        //   いるファイルが無い）で保持日数より古いファイルだけを消す普段の剪定と同じで、
+        //   消すべきでない物は消さない。合図が先なので、新しい回は始まらない。
+        // - 監査の流し込み: 監査を書く切り離したタスクの待ちの後。流し込みは行が入ってから
+        //   ファイルを消すので、途中で上限を過ぎても失われない（次の起動で流し直す）。
+        let (write_audit_prune_done, prune_done, spool_done) = tokio::join!(
+            self.write_audit_prune_task
+                .stop_and_join(WRITE_AUDIT_PRUNE_STOP_TIMEOUT),
+            self.prune_task.stop_and_join(BACKGROUND_TASK_STOP_TIMEOUT),
+            self.audit_spool_task
+                .stop_and_join(BACKGROUND_TASK_STOP_TIMEOUT),
+        );
+        if !write_audit_prune_done {
             log_err_line(&format!(
                 "banto-hub: [WARN] 書込み監査の剪定のタスクが {} 秒のうちに止まりませんでした",
                 WRITE_AUDIT_PRUNE_STOP_TIMEOUT.as_secs()
+            ));
+        }
+        if !prune_done {
+            log_err_line(&format!(
+                "banto-hub: [WARN] tstore・監査ログの剪定のタスクが {} 秒のうちに止まりませんでした",
+                BACKGROUND_TASK_STOP_TIMEOUT.as_secs()
+            ));
+        }
+        if !spool_done {
+            log_err_line(&format!(
+                "banto-hub: [WARN] 監査の保留の流し込みのタスクが {} 秒のうちに止まりませんでした",
+                BACKGROUND_TASK_STOP_TIMEOUT.as_secs()
             ));
         }
         // #945 の総点検: 書込みの入口（REST・gRPC・MCP）が止まったので、拒否の監査の
@@ -2020,6 +2033,40 @@ async fn ensure_virtual_connection(
     }
 }
 
+/// tstore・監査ログの 24 時間ごとの剪定のタスク（起動時の 1 回目は呼び出し側が済ませる）。
+/// 止めるのは合図（abort しない。ファイルと DB を消すので、途中で落とさない）。
+fn spawn_prune_task(
+    settings: SettingsService,
+    manager: Arc<CollectorManager>,
+    clock: Arc<dyn banto_tstore::Clock>,
+    audit: AuditLogService,
+) -> SignalledTask {
+    spawn_prune_task_every(settings, manager, clock, audit, PRUNE_INTERVAL)
+}
+
+/// [`spawn_prune_task`] の周期を指定する版。合図は周期の待ちと、2 つの剪定の間で見る
+/// （剪定の future は `select!` に入れず、走っている回は終わるまで待つ）。
+fn spawn_prune_task_every(
+    settings: SettingsService,
+    manager: Arc<CollectorManager>,
+    clock: Arc<dyn banto_tstore::Clock>,
+    audit: AuditLogService,
+    period: Duration,
+) -> SignalledTask {
+    SignalledTask::spawn(move |mut stop| async move {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        interval.tick().await; // 最初の tick は即時。起動時の剪定は済んでいる
+        while next_tick_or_stop(&mut interval, &mut stop).await {
+            prune_once(&settings, &manager, clock.as_ref()).await;
+            if *stop.borrow() {
+                break;
+            }
+            audit_prune_once(&settings, &audit).await;
+        }
+    })
+}
+
 /// One retention sweep (design §3.3): read the configured retention days
 /// and delete tstore files older than that, today computed from `clock`.
 /// Errors are logged, never fatal. If the settings read itself fails the
@@ -2099,7 +2146,7 @@ async fn prune_once(
 /// rides along on it instead of inventing a second timer:
 /// - once at startup ([`HubRuntime::start`]),
 /// - every tick of the existing 24h tstore retention loop
-///   ([`HubRuntime::start`]'s `prune_handle`), and
+///   ([`HubRuntime::start`]'s `prune_task`), and
 /// - opportunistically before every `POST /api/audit-log/list` without
 ///   `asOfId` (the list handler of banto's
 ///   `banto_server::routes::audit_log_router`, I3') - kept for low-latency
@@ -4956,7 +5003,7 @@ Host: {addr}
     /// P3-a 追補（2026-08-12、docs/hub/banto-hub-remaining-plan.md）:
     /// [`audit_prune_once`] is the exact function [`HubRuntime::start`]
     /// calls both once at startup and on every tick of the 24h
-    /// `prune_handle` loop (see that closure's body above) - the periodic
+    /// [`spawn_prune_task`] loop - the periodic
     /// interval itself cannot be waited out in a test, so this pins down
     /// the shared function the loop actually invokes: given a retention
     /// policy that caps rows below the seeded count, calling it once
@@ -4995,6 +5042,75 @@ Host: {addr}
             .await
             .unwrap();
         assert_eq!(remaining, 2);
+    }
+
+    /// 剪定のタスク: 周期で回り（監査ログの保持の行数に収まる）、合図が先に出ていれば次の回を
+    /// 始めない。
+    #[tokio::test]
+    async fn the_prune_task_runs_each_round_and_a_raised_signal_prevents_the_next() {
+        let pool = crate::db::migrate_memory().await.expect("migrate_memory");
+        let settings = SettingsService::new(Db::Sqlite(pool.clone()));
+        let audit = AuditLogService::new(Db::Sqlite(pool.clone()));
+        let dir = crate::test_support::TempDir::new("prune-task");
+        let clock = manual_clock_at(LocalDate::new(2026, 7, 12));
+        let manager = Arc::new(test_manager(&pool, &dir.path().join("data"), clock.clone()));
+        settings
+            .set_audit_config(&crate::settings::AuditSettings {
+                retention_days: None,
+                retention_rows: Some(2),
+            })
+            .await
+            .expect("set_audit_config");
+        let insert = |n: i32| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO audit_log (actor_username, actor_role, action, resource, entity_id, detail, origin, result) \
+                     VALUES ('admin', 'admin', 'create', 'items', ?, NULL, 'rest', 'ok')",
+                )
+                .bind(n.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        for i in 0..5 {
+            insert(i).await;
+        }
+        let mut task = spawn_prune_task_every(
+            settings.clone(),
+            manager.clone(),
+            clock.clone(),
+            audit.clone(),
+            Duration::from_millis(10),
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while count().await != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a periodic round prunes the audit log");
+        assert!(task.stop_and_join(Duration::from_secs(10)).await);
+
+        // 止めた後は、周期が来ても次の回を始めない。
+        for i in 5..8 {
+            insert(i).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count().await, 5, "no round after the stop");
+
+        // 合図が先に出ているタスクは、1 回も回さない。
+        let mut task =
+            spawn_prune_task_every(settings, manager, clock, audit, Duration::from_millis(1));
+        assert!(task.stop_and_join(Duration::from_secs(10)).await);
+        assert_eq!(count().await, 5);
     }
 
     /// A settings read failure (simulated here by a plain misconfigured
