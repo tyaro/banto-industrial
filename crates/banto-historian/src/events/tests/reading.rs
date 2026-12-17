@@ -1092,6 +1092,51 @@ async fn a_gap_shrunk_by_a_clock_gone_back_returns_when_the_clock_is_right() {
     }
 }
 
+/// 縮めている間に元と同じ欠けを送り直しても、2 行目は入らず、日の版も進まない。
+#[tokio::test]
+async fn resending_a_gap_while_it_is_shrunk_adds_no_row() {
+    const YEAR_2000: i64 = 946_684_800_000;
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    let by_days = NewGap {
+        count: Some(3),
+        ..days_gap(LOCAL_PRODUCER, "20261218", "20261221", Some((5, 7)))
+    };
+    let by_time = NewGap {
+        producer: LOCAL_PRODUCER.into(),
+        reason: GapReason::Dropped,
+        range: GapRange::Time {
+            from_ms: T0 + 2 * DAY,
+            to_ms: T0 + 3 * DAY,
+        },
+        count: Some(2),
+    };
+    store.write_gap(&by_days).await.unwrap();
+    store.write_gap(&by_time).await.unwrap();
+    let mut right = gap_ranges(&store).await;
+    right.sort();
+    assert_eq!(right.len(), 2);
+
+    clock.set_now_ms(YEAR_2000);
+    store.mark_alive(None).await.unwrap();
+    let shrunk_rows = count(&store, COUNT_SHRUNK).await;
+    assert_eq!(shrunk_rows, 2);
+    let shrunk = days(&store).await;
+    store.write_gap(&by_days).await.unwrap();
+    store.write_gap(&by_time).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
+    assert_eq!(days(&store).await, shrunk);
+
+    clock.set_now_ms(T0 + DAY);
+    store.mark_alive(None).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
+    let mut back = gap_ranges(&store).await;
+    back.sort();
+    assert_eq!(back, right);
+    store.close().await.unwrap();
+}
+
 /// 先へ飛んだ時計で書いた欠けは、直った後に何日たっても、最初に縮めた終わりのまま。
 #[tokio::test]
 async fn a_gap_written_by_a_clock_gone_ahead_does_not_grow_each_day() {

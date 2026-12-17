@@ -111,6 +111,8 @@ CREATE INDEX event_gaps_by_day ON event_gaps (first_day, last_day);
 CREATE INDEX event_gaps_by_recorded ON event_gaps (recorded_at_ms);
 CREATE INDEX event_gaps_by_shrunk ON event_gaps (recorded_at_ms)
     WHERE original_last_day IS NOT NULL;
+CREATE INDEX event_gaps_by_original_day ON event_gaps (original_first_day, original_last_day)
+    WHERE original_last_day IS NOT NULL;
 CREATE INDEX event_gaps_by_event_id ON event_gaps (producer, producer_event_id)
     WHERE producer_event_id IS NOT NULL;
 
@@ -148,13 +150,14 @@ PRAGMA user_version = 1;
 ";
 
 /// 版 1 に在るはずの物（SQLite が自分で作る `sqlite_*` は除く）。欠けていれば壊れているとみなす。
-pub(super) const OBJECTS_V1: [&str; 24] = [
+pub(super) const OBJECTS_V1: [&str; 25] = [
     "event_days",
     "event_feeds",
     "event_feeds_one_open",
     "event_gaps",
     "event_gaps_by_day",
     "event_gaps_by_event_id",
+    "event_gaps_by_original_day",
     "event_gaps_by_recorded",
     "event_gaps_by_shrunk",
     "event_producers",

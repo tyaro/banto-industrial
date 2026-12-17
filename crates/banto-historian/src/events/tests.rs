@@ -114,6 +114,7 @@ async fn unobserved(store: &EventStore) -> Vec<(String, String, i64, i64)> {
 const COUNT_EVENTS: &str = "SELECT COUNT(*) FROM events";
 const COUNT_ABNORMAL: &str = "SELECT COUNT(*) FROM events WHERE kind = 'abnormal_end'";
 const COUNT_GAPS: &str = "SELECT COUNT(*) FROM event_gaps";
+const COUNT_SHRUNK: &str = "SELECT COUNT(*) FROM event_gaps WHERE original_last_day IS NOT NULL";
 
 // ---- 表 ----
 
@@ -1569,6 +1570,11 @@ async fn gap_lookups_use_their_indexes() {
             6,
         ),
         (super::feed::GAP_EXISTS_BY_ALL, "event_gaps_by_day", 11),
+        (
+            super::feed::GAP_EXISTS_BY_ALL,
+            "event_gaps_by_original_day",
+            11,
+        ),
     ] {
         let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")));
         for _ in 0..params {

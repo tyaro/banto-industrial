@@ -321,13 +321,20 @@ pub(super) const GAP_EXISTS_BY_EVENT_ID: &str = "SELECT EXISTS (SELECT 1 FROM ev
        AND COALESCE(original_from_ms, from_ms) IS ?5 \
        AND COALESCE(original_to_ms, to_ms) IS ?6)";
 
-/// 全部の列が同じ欠けが在るか（時計に合わせて縮めた欠けの仮の範囲とは同じとみなさない）。索引
-/// `event_gaps_by_day` で引く。
+/// 全部の列が同じ欠けが在るか。縮めていない行は今の範囲（日・時刻）で、時計に合わせて縮めた行は
+/// 元の範囲で比べる（縮めている間に元と同じ欠けを送り直しても 2 行にしない）。縮めた行の仮の範囲とは
+/// 同じとみなさない。索引 `event_gaps_by_day`（縮めていない側）と `event_gaps_by_original_day`
+/// （縮めた側）で引く。
 pub(super) const GAP_EXISTS_BY_ALL: &str = "SELECT EXISTS (SELECT 1 FROM event_gaps \
      WHERE first_day = ?1 AND last_day = ?2 AND producer = ?3 AND reason = ?4 \
        AND from_seq IS ?5 AND to_seq IS ?6 AND from_ms IS ?7 AND to_ms IS ?8 \
        AND missing_count IS ?9 AND producer_event_id IS ?10 AND detail IS ?11 \
-       AND original_last_day IS NULL)";
+       AND original_last_day IS NULL) \
+     OR EXISTS (SELECT 1 FROM event_gaps \
+     WHERE original_first_day = ?1 AND original_last_day = ?2 AND producer = ?3 AND reason = ?4 \
+       AND from_seq IS ?5 AND to_seq IS ?6 AND original_from_ms IS ?7 AND original_to_ms IS ?8 \
+       AND missing_count IS ?9 AND producer_event_id IS ?10 AND detail IS ?11 \
+       AND original_last_day IS NOT NULL)";
 
 /// 欠けの行を足す。同じ欠けが在れば何も書かず、版も進めない。
 ///
