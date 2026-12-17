@@ -26,11 +26,12 @@
 //!    0 = Sunday; BIN). 5. SM210 ON.
 //! 6. Every [`CONFIRM_INTERVAL`] (`SendAfter`, the first read too) read
 //!    SM210-SM213, at most [`CONFIRM_READS`] times: SM211 ON is
-//!    `Device` with code 211 (the clock data was wrong); SM210 OFF with
-//!    SM213 ON is `VerificationFailed` (SM213 came ON meanwhile, so whether
-//!    the clock changed is unknown; an SM213 that was ON only briefly and
-//!    went back cannot be told); SM210 OFF is otherwise `Ok`; SM210 still ON
-//!    at the last read is `VerificationFailed`.
+//!    `Device` with code 211 (the clock data was wrong); SM210 OFF is
+//!    `VerificationFailed` when SM213 was ON at this read or at any earlier
+//!    confirm read (SM213 came ON meanwhile, so whether the clock changed is
+//!    unknown; an SM213 that was ON only between two reads cannot be told),
+//!    and `Ok` otherwise; SM210 still ON at the last read is
+//!    `VerificationFailed`.
 //!
 //! An end code at any step is `Device` and nothing more is sent (no
 //! withdrawal: the PLC turns SM210 OFF itself). A broken response is fatal.
@@ -79,8 +80,10 @@ pub(crate) enum Run {
     Data,
     /// 5: SM210 ON.
     Set,
-    /// 6: the `n`-th confirm read.
-    Confirm(u16),
+    /// 6: the `n`-th confirm read. `sm213_seen`: SM213 was ON at an earlier
+    /// confirm read (kept even while SM210 was still ON, so a later read
+    /// with SM210 OFF is not taken for a clean set).
+    Confirm { n: u16, sm213_seen: bool },
 }
 
 /// Where a clock read is between two calls.
@@ -144,9 +147,13 @@ impl Relay<'_> {
     }
 
     /// The confirm read `n` (after [`CONFIRM_INTERVAL`]).
-    fn confirm(&self, n: u16) -> Result<(Option<Run>, ClockProgress), FatalError> {
+    fn confirm(
+        &self,
+        n: u16,
+        sm213_seen: bool,
+    ) -> Result<(Option<Run>, ClockProgress), FatalError> {
         Ok((
-            Some(Run::Confirm(n)),
+            Some(Run::Confirm { n, sm213_seen }),
             ClockProgress::SendAfter(CONFIRM_INTERVAL, self.read_step(&status(4))?),
         ))
     }
@@ -213,9 +220,9 @@ impl Relay<'_> {
             },
             Run::Set => match frame::write_ack(self.route, response)? {
                 Answer::Refused(code) => done(Err(crate::frame_conn::refusal(code)?)),
-                Answer::Data(_) => self.confirm(1),
+                Answer::Data(_) => self.confirm(1, false),
             },
-            Run::Confirm(n) => {
+            Run::Confirm { n, sm213_seen } => {
                 let points = match self.got(response)? {
                     Got::Refused(err) => return done(Err(err)),
                     Got::Data(data) => frame::bits(data, 4)?,
@@ -230,9 +237,9 @@ impl Relay<'_> {
                     ))));
                 }
                 if !points[0] {
-                    if points[3] {
+                    if sm213_seen || points[3] {
                         return done(Err(ItemError::VerificationFailed(
-                            "SM213（時計データの読み出しの依頼）が途中で ON になりました。SD210〜SD216 が PLC の今の時計の値で上書きされた可能性があり、時計が変わったかは分かりません"
+                            "SM213（時計データの読み出しの依頼）が確かめの間に ON になっていました。SD210〜SD216 が PLC の今の時計の値で上書きされた可能性があり、時計が変わったかは分かりません"
                                 .into(),
                         )));
                     }
@@ -244,7 +251,7 @@ impl Relay<'_> {
                         CONFIRM_INTERVAL.as_millis()
                     ))));
                 }
-                self.confirm(n + 1)
+                self.confirm(n + 1, sm213_seen || points[3])
             }
         }
     }
@@ -541,6 +548,46 @@ mod tests {
         assert_eq!(steps, success());
         assert!(
             matches!(&result, Err(ItemError::VerificationFailed(m)) if m.contains("SM213")),
+            "{result:?}"
+        );
+    }
+
+    /// SM213 seen ON at a confirm read while SM210 was still ON is kept: a
+    /// later read with SM210 OFF and SM213 OFF is still verification failed.
+    #[test]
+    fn sm213_seen_at_an_earlier_confirm_read_is_remembered() {
+        let (steps, result) = drive(
+            &mut conn("R"),
+            TIME,
+            &[
+                bits(&[false, false, false, false]),
+                ack(),
+                ack(),
+                bits(&[true, false, false, true]),
+                bits(&[false, false, false, false]),
+            ],
+        );
+        let mut want = success();
+        want.push(status_read(WAIT));
+        assert_eq!(steps, want, "two confirm reads");
+        assert!(
+            matches!(&result, Err(ItemError::VerificationFailed(m)) if m.contains("SM213")),
+            "{result:?}"
+        );
+        // SM211 ON at the second read is still `Device`.
+        let (_, result) = drive(
+            &mut conn("R"),
+            TIME,
+            &[
+                bits(&[false, false, false, false]),
+                ack(),
+                ack(),
+                bits(&[true, false, false, true]),
+                bits(&[false, true, false, false]),
+            ],
+        );
+        assert!(
+            matches!(&result, Err(ItemError::Device(e)) if e.code == 211),
             "{result:?}"
         );
     }
