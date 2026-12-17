@@ -1571,18 +1571,34 @@ impl CollectorManager {
         retention_days: u32,
         today: banto_tstore::LocalDate,
     ) -> Result<banto_tstore::PruneReport, banto_tstore::TstoreError> {
+        self.prune_data_files_until(retention_days, today, || false)
+            .await
+    }
+
+    /// [`Self::prune_data_files`] の、日付ファイルの間で止められる版（定期の剪定）。`stop` が
+    /// 真を返したら残りを消さずに戻ってロックを放すので、同じロックを待つ [`Self::shutdown`] を
+    /// 残りのファイルの数だけ待たせない（残りは次の回で消える）。`stop` は同期の削除の中から
+    /// 呼ぶ。
+    pub async fn prune_data_files_until(
+        &self,
+        retention_days: u32,
+        today: banto_tstore::LocalDate,
+        stop: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<banto_tstore::PruneReport, banto_tstore::TstoreError> {
         let _gate = self.writer_gate.lock().await;
         let guard = self.collector.lock().await;
         if let Some(collector) = guard.as_ref() {
             let writer = collector.writer_handle().borrow().clone();
-            let result = writer.prune_files(retention_days, today).await;
+            let result = writer.prune_files_until(retention_days, today, &stop).await;
             drop(writer);
             return result;
         }
         drop(guard);
         let place = self.place.clone();
-        match tokio::task::spawn_blocking(move || place.prune_files(retention_days, today, &[]))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            place.prune_files_until(retention_days, today, &[], &stop)
+        })
+        .await
         {
             Ok(result) => result,
             Err(err) => Err(banto_tstore::TstoreError::Storage(format!(
@@ -3327,6 +3343,80 @@ mod tests {
         let report = manager.prune_data_files(7, today).await.expect("prune");
         assert_eq!(report.deleted, vec![old.clone()]);
         assert!(!old.exists());
+    }
+
+    /// 収集していないときの削除も、合図が出れば次のファイルの前で止まる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prune_without_a_collector_stops_between_files() {
+        let (dir, manager, _pool) = manager_env().await;
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let old = ["20200101-001.sqlite3", "20200102-001.sqlite3"].map(|n| data_dir.join(n));
+        for path in &old {
+            std::fs::write(path, b"").unwrap();
+        }
+        let today = local_today(manager.clock().as_ref());
+
+        let first = old[0].clone();
+        let report = manager
+            .prune_data_files_until(7, today, move || !first.exists())
+            .await
+            .expect("prune");
+        assert_eq!(report.deleted, vec![old[0].clone()]);
+        assert!(old[1].exists());
+
+        let report = manager.prune_data_files(7, today).await.expect("prune");
+        assert_eq!(report.deleted, vec![old[1].clone()]);
+    }
+
+    /// 収集中の削除の途中で合図が出ると、残りを消さずにロックを放し、重なった停止が進む。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopped_prune_lets_an_overlapping_shutdown_proceed() {
+        let (dir, manager, pool) = manager_env().await;
+        seed_running_simulation(&pool).await;
+        commit_and_apply(&manager).await.expect("commit and apply");
+        let manager = Arc::new(manager);
+        let data_dir = dir.path().join("data");
+        let old = ["20200101-001.sqlite3", "20200102-001.sqlite3"].map(|n| data_dir.join(n));
+        for path in &old {
+            std::fs::write(path, b"").unwrap();
+        }
+        let today = local_today(manager.clock().as_ref());
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = old[0].clone();
+        let pruning = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .prune_data_files_until(7, today, move || {
+                        if first.exists() {
+                            return false;
+                        }
+                        // 1 つ目を消した後: 合図が出るまでロックを持ったまま留まる。
+                        let _ = reached_tx.send(());
+                        while !*stop_rx.borrow() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        true
+                    })
+                    .await
+            }
+        });
+        reached_rx.recv().await.expect("1 つ目を消した");
+        let shutdown = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.shutdown().await }
+        });
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), shutdown)
+            .await
+            .expect("剪定が止まれば停止は進む")
+            .unwrap();
+        let report = pruning.await.unwrap().expect("prune");
+        assert_eq!(report.deleted, vec![old[0].clone()]);
+        assert!(old[1].exists(), "残りは消さない");
     }
 
     /// 収集中の削除は書き手を通して古いファイルを消し、開いている今日の

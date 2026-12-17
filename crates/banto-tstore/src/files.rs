@@ -194,19 +194,40 @@ pub fn prune_files(
     retention_days: u32,
     today: LocalDate,
 ) -> Result<PruneReport, TstoreError> {
-    prune_files_excluding(data_dir, retention_days, today, &[])
+    prune_files_excluding(data_dir, retention_days, today, &[], &|| false)
 }
 
-/// [`prune_files`] that never deletes a file dated in `pinned`.
+/// [`prune_files`] that never deletes a file dated in `pinned`, and that stops
+/// between files once `stop` returns true ([`remove_planned`]).
 pub(crate) fn prune_files_excluding(
     data_dir: &Path,
     retention_days: u32,
     today: LocalDate,
     pinned: &[LocalDate],
+    stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<PruneReport, TstoreError> {
     let plan = plan_prune_excluding(data_dir, retention_days, today, pinned)?;
-    for path in &plan.deleted {
-        fs::remove_file(path)?;
+    remove_planned(plan, stop, |path| Ok(fs::remove_file(path)?))
+}
+
+/// Remove the files `plan` marked as `deleted`, one `remove` call per data
+/// file. `stop` is asked before each file (never in the middle of one); once
+/// it returns true, the files not yet removed are left on disk and reported
+/// in `kept` - the next prune deletes them.
+pub(crate) fn remove_planned(
+    mut plan: PruneReport,
+    stop: &(dyn Fn() -> bool + Sync),
+    mut remove: impl FnMut(&Path) -> Result<(), TstoreError>,
+) -> Result<PruneReport, TstoreError> {
+    let mut stopped = false;
+    for path in std::mem::take(&mut plan.deleted) {
+        stopped = stopped || stop();
+        if stopped {
+            plan.kept.push(path);
+        } else {
+            remove(&path)?;
+            plan.deleted.push(path);
+        }
     }
     Ok(plan)
 }
@@ -372,6 +393,30 @@ mod tests {
 
         let report = prune_files(dir.path(), 90, today).expect("prune should succeed");
         assert_eq!(report.deleted.len(), 1);
+    }
+
+    /// 止める合図は次のファイルの前で効き、消さなかった分は `kept` に入って次の回で消える。
+    #[test]
+    fn a_stop_between_files_leaves_the_rest_for_the_next_prune() {
+        let dir = TempDir::new("prune-stop");
+        let today = LocalDate::new(2026, 7, 12);
+        let names = ["20260101-001.sqlite3", "20260102-001.sqlite3"];
+        for name in names {
+            dir.touch(name);
+        }
+        let paths = names.map(|name| dir.path().join(name));
+
+        let first = paths[0].clone();
+        let stop = move || !first.exists();
+        let report = prune_files_excluding(dir.path(), 0, today, &[], &stop).expect("prune");
+        assert_eq!(report.deleted, vec![paths[0].clone()]);
+        assert_eq!(report.kept, vec![paths[1].clone()]);
+        assert!(!paths[0].exists());
+        assert!(paths[1].exists());
+
+        let report = prune_files(dir.path(), 0, today).expect("prune");
+        assert_eq!(report.deleted, vec![paths[1].clone()]);
+        assert!(!paths[1].exists());
     }
 
     #[test]

@@ -631,6 +631,32 @@ fn an_unclosed_db_keeps_the_profile_tight_with_5() {
     assert!(!has(&lines, "緩め始めます"), "{lines:#?}");
 }
 
+/// 設定 DB は閉じても、ファイル・DB を扱うタスクが残れば、緩めずに 5（ランタイムは終える）。
+#[test]
+fn a_leftover_task_keeps_the_profile_tight_with_5() {
+    let fx = Fixture::new("tasks", loose(), None);
+    let program = fx.program();
+    program
+        .fake_tasks_not_finished
+        .store(true, Ordering::SeqCst);
+    let running = spawn(program);
+    running.wait_running();
+    running.send(ScmControlKind::Stop);
+    assert_eq!(running.join(), Some(ServiceExit::Specific(5)));
+    let lines = fx.lines();
+    assert_in_order(
+        &lines,
+        &[
+            DB_CLOSED_LINE,
+            RUNTIME_FINISHED_LINE,
+            "タスクが停止の上限の中で終わらなかった",
+        ],
+    );
+    assert!(!has(&lines, "設定 DB を閉じ切れなかった"), "{lines:#?}");
+    assert!(!has(&lines, "acl:relax"), "{lines:#?}");
+    assert!(!has(&lines, "緩め始めます"), "{lines:#?}");
+}
+
 /// Hub の起動が設定 DB を開いた後に失敗したら、Hub を動かさずに緩め直して 3。
 #[test]
 fn a_hub_start_failure_relaxes_back_with_3() {

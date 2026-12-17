@@ -296,12 +296,25 @@ impl DataPlace {
         today: LocalDate,
         pinned: &[LocalDate],
     ) -> Result<PruneReport, TstoreError> {
+        self.prune_files_until(retention_days, today, pinned, &|| false)
+    }
+
+    /// [`Self::prune_files`] の、途中で止められる版。`stop` を日付ファイル 1 つごとの前に呼び、
+    /// 真なら残りを消さずに、それまでに消した分を `deleted`、消さなかった分を `kept` に入れて
+    /// 返す（残りは次の削除で消える）。付随と本体の組の途中では止めない。
+    pub fn prune_files_until(
+        &self,
+        retention_days: u32,
+        today: LocalDate,
+        pinned: &[LocalDate],
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PruneReport, TstoreError> {
         match self {
             DataPlace::Path(path) => {
-                crate::files::prune_files_excluding(path, retention_days, today, pinned)
+                crate::files::prune_files_excluding(path, retention_days, today, pinned, stop)
             }
             DataPlace::Managed { dir, .. } => {
-                prune_managed_files_with(dir, retention_days, today, pinned, &|_| {})
+                prune_managed_files_until(dir, retention_days, today, pinned, &|_| {}, stop)
             }
         }
     }
@@ -790,15 +803,27 @@ pub fn prune_managed_files_with(
     pinned: &[LocalDate],
     before_remove: &dyn Fn(&str),
 ) -> Result<PruneReport, TstoreError> {
+    prune_managed_files_until(dir, retention_days, today, pinned, before_remove, &|| false)
+}
+
+/// [`prune_managed_files_with`] の、日付ファイルの間で止められる版
+/// （[`DataPlace::prune_files_until`]）。
+fn prune_managed_files_until(
+    dir: &ManagedDir,
+    retention_days: u32,
+    today: LocalDate,
+    pinned: &[LocalDate],
+    before_remove: &dyn Fn(&str),
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<PruneReport, TstoreError> {
     let plan = plan_prune_candidates(list_managed(dir)?, retention_days, today, pinned);
-    for path in &plan.deleted {
+    crate::files::remove_planned(plan, stop, |path| {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .expect("一覧から選んだ名前は UTF-8");
-        remove_managed_data_file(dir, name, path, before_remove)?;
-    }
-    Ok(plan)
+        remove_managed_data_file(dir, name, path, before_remove)
+    })
 }
 
 /// 握ったフォルダの日付のファイル 1 つを「`-wal` → `-shm` → `-journal` → 本体」の順に消す

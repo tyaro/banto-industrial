@@ -326,11 +326,16 @@ pub fn exit_after_relax_back(relaxed: bool, if_relaxed: u32) -> u32 {
     }
 }
 
-/// STOP で緩めてよいか: 設定 DB を閉じ終え（`db_closed`）、Hub の tokio ランタイムを上限の
-/// 中で終えた（`runtime_finished`）ときだけ。どちらかが欠ければ締めたまま 5（残った接続・
-/// タスクが、緩めた後に利用者の書ける木へ書くのを防ぐ）。
-pub fn relax_allowed_after_shutdown(db_closed: bool, runtime_finished: bool) -> bool {
-    db_closed && runtime_finished
+/// STOP で緩めてよいか: 設定 DB を閉じ終え（`db_closed`）、ファイル・DB を扱うタスクが上限の
+/// 中ですべて終わり（`tasks_finished`）、Hub の tokio ランタイムを上限の中で終えた
+/// （`runtime_finished`）ときだけ。どれかが欠ければ締めたまま 5（残った接続・タスクが、
+/// 緩めた後に利用者の書ける木へ書くのを防ぐ）。
+pub fn relax_allowed_after_shutdown(
+    db_closed: bool,
+    tasks_finished: bool,
+    runtime_finished: bool,
+) -> bool {
+    db_closed && tasks_finished && runtime_finished
 }
 
 // --- 文言 ------------------------------------------------------------------------------
@@ -491,6 +496,13 @@ pub fn acl_changed_line(what: &str) -> String {
 pub fn db_not_closed_keeps_tight_line() -> String {
     format!(
         "{LABEL}: 設定 DB を閉じ切れなかった（返らない接続がある）ため、ACL を緩めずに終わります（終了コード {HUB_EXIT_LEFT_TIGHT}。運用モードの形のまま）。{REPAIR_HINT}"
+    )
+}
+
+/// ファイル・DB を扱うタスクが停止の上限の中で終わらなかったので緩めずに終わる行。
+pub fn tasks_not_finished_keeps_tight_line() -> String {
+    format!(
+        "{LABEL}: ファイル・DB を扱うタスクが停止の上限の中で終わらなかったため、ACL を緩めずに終わります（終了コード {HUB_EXIT_LEFT_TIGHT}。運用モードの形のまま）。{REPAIR_HINT}"
     )
 }
 
@@ -748,9 +760,14 @@ mod tests {
         assert!(after_close_abort(&AbortReason::Stopped(TreeStop::Stop)).relax_back);
         assert_eq!(exit_after_relax_back(true, 4), 4);
         assert_eq!(exit_after_relax_back(false, 0), HUB_EXIT_LEFT_TIGHT);
-        assert!(relax_allowed_after_shutdown(true, true));
-        assert!(!relax_allowed_after_shutdown(false, true));
-        assert!(!relax_allowed_after_shutdown(true, false));
+        for bits in 0..8 {
+            let (db, tasks, runtime) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert_eq!(
+                relax_allowed_after_shutdown(db, tasks, runtime),
+                bits == 7,
+                "db={db} tasks={tasks} runtime={runtime}"
+            );
+        }
         assert_eq!(
             after_marker_error(&MarkerError::Io(
                 banto_safe_root::SafeRootError::UnsupportedPlatform

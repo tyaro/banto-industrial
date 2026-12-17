@@ -798,6 +798,36 @@ async fn an_evacuation_that_cannot_move_the_body_leaves_it_whole() {
     }
 }
 
+/// 握ったフォルダの削除は日付ファイルの間で止まり、1 つ目は付随ごと消え、2 つ目は付随ごと
+/// 残る。既定の削除は残りを全部消す。
+#[tokio::test]
+async fn a_stop_between_managed_files_keeps_the_next_set_whole() {
+    let held = held(Mode::Plain);
+    let names = ["20200101-001.sqlite3", "20200102-001.sqlite3"];
+    for name in names {
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::write(held.data_path.join(format!("{name}{suffix}")), b"").unwrap();
+        }
+    }
+    let today = LocalDate::new(2026, 7, 12);
+    // 1 つ目の組の最初の付随が消えた時点で真になる（組の途中で見ていれば本体が残る）。
+    let first_wal = held.data_path.join(format!("{}-wal", names[0]));
+    let stop = move || !first_wal.exists();
+    let report = held
+        .place()
+        .prune_files_until(0, today, &[], &stop)
+        .unwrap();
+    assert_eq!(report.deleted.len(), 1);
+    assert_eq!(report.kept.len(), 1);
+    assert_eq!(
+        held.names(),
+        ["", "-shm", "-wal"].map(|suffix| format!("{}{suffix}", names[1]))
+    );
+    let report = held.place().prune_files(0, today, &[]).unwrap();
+    assert_eq!(report.deleted.len(), 1);
+    assert!(held.names().is_empty(), "{:?}", held.names());
+}
+
 /// 付随が消せなければ本体を残して `Err`（次の削除でやり直せる）。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
