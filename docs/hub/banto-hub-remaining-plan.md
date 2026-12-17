@@ -141,10 +141,11 @@ Phase 0 マージ後の main を実機で確認。テスト PLC の複数ポー�
 
 ### Phase 4 — リリースゲート（T5 の唯一の残り）
 
-- **P4-a**: 72h soak 出荷判定の記録テンプレート整備（[banto-hub-operations.md](banto-hub-operations.md)
-  §12 が未定義）。
+- **P4-a**: 72h soak 出荷判定の記録テンプレート整備。**済（2026-12-17）**:
+  [hub-soak-72h-record-template.md](../testing/hub-soak-72h-record-template.md)。
 - **P4-b**: T5-5 / H7① = テスト PLC を使った 72h soak 実行 + 実機最終サインオフ。
-  ハーネス `tests/soak.rs`（`#[ignore]`、`SOAK_DURATION_SECS=259200`）は完備、実行のみ残。
+  ハーネス `tests/soak.rs`（`#[ignore]`、`SOAK_DURATION_SECS=259200`）は模擬の Modbus だけが
+  相手で、実 PLC にはつながらない。実 PLC の運転には、欠測を数える道具が要る（2026-12-17 に判明）。
 
 ### 別途スケジュール（未着手スライス・オーナー起票判断）
 
