@@ -12,7 +12,7 @@
 //!    #1306 ⑤b）へ移す。削除の後に成果物が欠けた・壊れた日を、退避から SQLite を置き場へ戻し
 //!    （壊れた世代は印と成果物を退避し）、締める巡回で書き出し直すと読み出しが戻る。
 //!
-//! [`prune_for_production`]: crate::archive::prune::prune_for_production
+//! [`prune_for_production`]: banto_historian::archive::prune::prune_for_production
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,9 +26,11 @@ use super::{
     validate_daily_report_request, validate_export_request, validate_history_request,
     CollectDailyReport, CollectExport, CollectHistory, CollectorService, DailyReportStat, Readout,
 };
-use crate::archive::prune::{prune_archived, ArchivedPrune, DELETE_AFTER_MS, EVACUATED_DIR};
 use crate::db::init_db_memory;
 use crate::test_support::TempDir;
+use banto_historian::archive::prune::{
+    prune_archived, ArchivedPrune, DELETE_AFTER_MS, EVACUATED_DIR,
+};
 
 const H: i64 = 3_600_000;
 /// 日 D のローカルの 0:00（BASE_MS は D の 12:00 +09:00）。
@@ -86,7 +88,7 @@ async fn two_days(managed: Option<banto_safe_root::Mode>) -> TwoDays {
             (data.clone(), DataPlace::Path(data), None)
         }
         Some(mode) => {
-            let (root, held) = crate::archive::managed_dir::tests::held_data(dir.path(), mode);
+            let (root, held) = banto_historian::test_support::held_data(dir.path(), mode);
             let data = held.final_path().to_path_buf();
             let place = DataPlace::Managed {
                 dir: held,
@@ -198,7 +200,7 @@ impl TwoDays {
     /// `at_ms` に締める巡回を 1 回回し、書き出した元の数を返す。
     async fn close_at(&self, at_ms: i64) -> usize {
         let (_tx, stop) = tokio::sync::watch::channel(false);
-        let report = crate::archive::close_pass(
+        let report = banto_historian::archive::close_pass(
             &self.place,
             &ManualClock::new(at_ms, OFFSET_MS),
             &[],
@@ -287,7 +289,7 @@ impl TwoDays {
     /// 2 段目の Parquet のうち、名前が `prefix` で始まり `suffix` で終わるもの。
     fn parquets(&self, prefix: &str, suffix: &str) -> Vec<PathBuf> {
         let mut found = Vec::new();
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();
@@ -307,7 +309,7 @@ impl TwoDays {
     fn move_aside(&self, prefix: &str, to: &Path) -> usize {
         std::fs::create_dir_all(to).unwrap();
         let mut moved = 0;
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();
@@ -432,7 +434,7 @@ fn assert_archive_422(result: Result<Readout<CollectDailyReport>, BantoError>, l
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trend_csv_and_daily_report_read_the_same_after_the_prune_deletes_sqlite() {
     let mut cases = vec![("Path".to_string(), None)];
-    for mode in crate::archive::managed_dir::tests::modes() {
+    for mode in banto_historian::test_support::modes() {
         cases.push((format!("Managed {mode:?}"), Some(mode)));
     }
     for (label, managed) in cases {
@@ -624,7 +626,7 @@ async fn a_broken_footer_at_the_day_boundary_fails_only_the_reads_that_meet_its_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_evacuated_sqlite_restores_the_readings_and_is_exported_again() {
     let mut cases = vec![None];
-    for mode in crate::archive::managed_dir::tests::modes() {
+    for mode in banto_historian::test_support::modes() {
         cases.push(Some(mode));
     }
     for (kind, managed) in ["missing", "corrupted"]

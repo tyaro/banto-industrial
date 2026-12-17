@@ -198,4 +198,4 @@ impl ArchiveDir for ManagedArchiveDir {
 
 #[cfg(test)]
 #[path = "managed_dir_tests.rs"]
-pub(crate) mod tests;
+mod tests;

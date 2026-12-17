@@ -56,7 +56,7 @@
 //!    から、bind だけを前に出した。serve は下の 9.）。
 //! 8. `collect.autostart()`（spawn して投げっぱなし。
 //!    失敗しても起動は止めず、理由は状態に残る）、保持期間の掃除
-//!    （[`crate::retention`]）、2 段目への書き出し（[`crate::archive`]、#1306 段 3。置き場が
+//!    （[`banto_historian::retention`]）、2 段目への書き出し（[`banto_historian::archive`]、#1306 段 3。置き場が
 //!    パスでも握ったフォルダでも。止め方と終わりを待つ位置〔下の 6.〕は保持の掃除と同じ）。
 //! 9. bind 済みの listener で serve を始め、[`ServerSlot`] に置く（loopback は
 //!    入れ替えない別の slot、LAN は入れ替えられる slot）。
@@ -101,7 +101,7 @@
 //!    移した）。掃除の途中なら、その掃除が終わってから止まる。掃除は設定 DB を
 //!    読むので pool より前で、abort はしない（接続の確立の途中で落とすと、その
 //!    接続が pool の外に残り、7. の後で WAL を本体へ書き戻す。理由は
-//!    [`crate::retention`] の「止め方」）。#597 の約束は「終了の後に DB に触れない」
+//!    [`banto_historian::retention`] の「止め方」）。#597 の約束は「終了の後に DB に触れない」
 //!    （= pool を閉じる前に掃除が終わっている）なので、待つ位置が pool を閉じる
 //!    直前でも守れる。**収集の停止より後に置くのは**、掃除の待ち（設定の読み取り・
 //!    次の確認までの待ちを含む）が最終 flush の予算を食わないようにするため
@@ -240,7 +240,6 @@ use crate::instance_lock::{acquire_for_db, ChronoGazerHost, InstanceGuard, Insta
 use crate::leftover_writes::LeftoverWrites;
 use crate::local_grant::{LocalAccess, LocalGrantStart};
 use crate::rest::{api_router, user_auth_state, HostAccess};
-use crate::retention::RetentionTask;
 use crate::server_admin::{
     lan_listener_router, AlwaysOnListener, LanControl, LanRouterFactory, LanStatusCache,
 };
@@ -249,6 +248,7 @@ use crate::settings::{data_dir_value_unreadable, store_config, ServerSettings, S
 use crate::startup_recovery::{check_writable_dir, RecoveryLock, RecoveryNote};
 use crate::users::UsersService;
 use crate::{CollectionGroupService, PlcConnectionService, TagService};
+use banto_historian::retention::RetentionTask;
 
 /// LAN（REST・SSE・静的 UI）の待ち受けをどうするか。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1458,17 +1458,22 @@ impl OpenedEngine {
         let retention = {
             let (settings, collect) = (settings.clone(), collect.clone());
             spawn_retention(&instance_lock, move |stop| {
-                crate::retention::run(settings, collect, stop)
+                banto_historian::retention::run(
+                    crate::historian::retention_days_from(settings),
+                    collect,
+                    Arc::new(banto_tstore::SystemClock),
+                    stop,
+                )
             })
         };
         // #1306 段 3 の ①a: 締めた日の tstore のファイルを 2 段目へ書き出す（起動時 + 翌日の
         // 1 時）。保持の掃除と同じ止め方で、A1 の排他も持たせる。置き場がパス（デスクトップ）でも
         // サービスの握ったフォルダ（`DataPlace::Managed`、①b-2。握った根の下に辿らずに
-        // `archive` を作る）でも同じに起こす（`crate::archive::archive_root`）。
+        // `archive` を作る）でも同じに起こす（`banto_historian::archive::archive_root`）。
         let archive = {
-            let (collect, place) = (collect.clone(), collect.data_place());
+            let collect = collect.clone();
             Some(Arc::new(spawn_retention(&instance_lock, move |stop| {
-                crate::archive::run(collect, place, stop)
+                banto_historian::archive::run(collect, Arc::new(banto_tstore::SystemClock), stop)
             })))
         };
 
@@ -1574,19 +1579,19 @@ where
     F: FnOnce(tokio::sync::watch::Receiver<bool>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    crate::retention::spawn_holding(instance_lock.clone(), make)
+    banto_historian::retention::spawn_holding(instance_lock.clone(), make)
 }
 
 /// 終了で止める背景タスク。監査の保留の流し込みは abort、保持期間の掃除は
 /// 止める合図を送って終わりを待つ（モジュール doc「終了の順序」の 2.・3.）。
 /// 掃除は終わりを取れるまで**取り出さない**: 終了が時間切れで手順 3. の
 /// 待ちを落としても、もう一度の `shutdown` がまだ走っている掃除を待つ
-/// （[`crate::retention`] の「止め方」、PR #597 のレビュー）。
+/// （[`banto_historian::retention`] の「止め方」、PR #597 のレビュー）。
 struct BackgroundTasks {
     spool_flusher: Option<JoinHandle<()>>,
     retention: Arc<RetentionTask>,
     /// 2 段目への書き出し（#1306 段 3。置き場がパスでも握ったフォルダでも起こす）。止め方は保持の掃除と同じで、
-    /// 終わりを待つのも同じ手順 6.（[`crate::archive`]）。
+    /// 終わりを待つのも同じ手順 6.（[`banto_historian::archive`]）。
     archive: Option<Arc<RetentionTask>>,
 }
 

@@ -2,7 +2,7 @@
 //!
 //! 設計書 `docs/chronogazer/report-design.md` 段 3 の受入「100 項目の年報の読みの時間とピークのメモリ」を
 //! 測る。#1455 の `archive_read_bench` を手本に、本番と同じ書き手（`banto_tstore::TsWriter`）で行を書き、
-//! `chronogazer_core::archive::close_pass` で 2 段目へ書き出し、計算は本番の口
+//! `banto_historian::archive::close_pass` で 2 段目へ書き出し、計算は本番の口
 //! （`chronogazer_core::reports::compute::{daily, monthly, yearly}` と
 //! `TsQuery::with_place(..).with_archive(archive_root(..))`）だけを使う。
 //! **製品コード（`src/`）はこの example を知らない。**
@@ -63,12 +63,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use banto_historian::archive::{archive_root, close_pass, ARCHIVE_DIR};
 use banto_tags::{CollectionGroupService, PlcConnectionService, TagService};
 use banto_tsquery::TsQuery;
 use banto_tstore::{
     DataPlace, GroupConfig, LocalDate, ManualClock, StoreConfig, TagColumn, TsWriter, WriterOptions,
 };
-use chronogazer_core::archive::{archive_root, close_pass, ARCHIVE_DIR};
 use chronogazer_core::collect::CollectorService;
 use chronogazer_core::reports::compute::{daily, monthly, yearly, ComputedPage, FixedZone};
 use chronogazer_core::reports::{ReportPayload, ReportService};

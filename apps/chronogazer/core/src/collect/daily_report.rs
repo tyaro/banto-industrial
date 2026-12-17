@@ -59,7 +59,7 @@
 //!
 //! # 2 段目（#1306 読み出し ④）
 //!
-//! 締めた日は 2 段目（Parquet、[`crate::archive`]）からも読む（`TsQuery::with_archive(archive_root(..))`。
+//! 締めた日は 2 段目（Parquet、[`banto_historian::archive`]）からも読む（`TsQuery::with_archive(archive_root(..))`。
 //! 期間 CSV・トレンドと同じ組み立てで、デスクトップはパス、サービスは握ったフォルダ）。
 //! `read_binned_stats` は同じ元・読み分けで、和は生の値から補償付きで寄せる（#1453）。tstore の
 //! SQLite を消した後も、締めた日の日報は同じ値で出る。
@@ -82,12 +82,12 @@ use banto_core::{BantoError, FieldError};
 use banto_tsquery::{TagStat, TsQuery, TsQueryError};
 use banto_tstore::LocalDate;
 
-use crate::archive::archive_root;
 use crate::reports::compute::{
     daily, monthly, yearly, DailyReportTable, LocalZone, MonthlyReportTable, ReportComputeError,
     SystemZone, YearlyReportTable,
 };
 use crate::reports::{KIND_MONTHLY, KIND_YEARLY};
+use banto_historian::archive::archive_root;
 
 use super::history::{public_unit_spans, HistoryUnitSpan};
 use serde::Serialize;

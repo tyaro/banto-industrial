@@ -86,10 +86,10 @@ use banto_tarchive::{
     CheckedManifest, ContentHasher, DirProbe, GroupWriter, Manifest, PathDir, RawColumn, RawGroup,
     RawParquetError, RawRow, SourceRef, SourceVersion, TstoreFile, MANIFEST_FORMAT_VERSION,
 };
-use banto_tstore::{Clock, DataFileInfo, DataPlace, LocalDate, SystemClock, TsReader};
+use banto_tstore::{Clock, DataFileInfo, DataPlace, LocalDate, TsReader};
 use tokio::sync::watch;
 
-use crate::collect::CollectorService;
+use crate::StoreOwner;
 
 mod cleanup;
 mod correct;
@@ -122,7 +122,7 @@ pub type PinnedDates =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Vec<LocalDate>> + Send>> + Send + Sync>;
 
 /// 収集の書き手から締めない日付を読む [`PinnedDates`]（走っていなければ空）。
-pub fn pinned_for(collect: CollectorService) -> PinnedDates {
+pub fn pinned_for<S: StoreOwner>(collect: S) -> PinnedDates {
     Arc::new(move || {
         let collect = collect.clone();
         Box::pin(async move { collect.pinned_data_dates().await })
@@ -822,11 +822,15 @@ fn retry_due(at_ms: Option<i64>, now_ms: i64, retry: Duration) -> bool {
 
 /// 起動時 + 締める日付の境が変わるたびに巡回し続ける（止め方はモジュール doc）。呼び出し側が
 /// spawn する（[`crate::retention::spawn_holding`]）。
-pub async fn run(collect: CollectorService, place: DataPlace, stop: watch::Receiver<bool>) {
+///
+/// 置き場は持ち主（`StoreOwner`）から取る。締めるファイルと除外する日付が別の置き場を指さない
+/// ため。差し替えるのは [`run_with`]。
+pub async fn run<S: StoreOwner>(collect: S, clock: Arc<dyn Clock>, stop: watch::Receiver<bool>) {
+    let place = collect.data_place();
     run_with(
         place,
         pinned_for(collect),
-        Arc::new(SystemClock),
+        clock,
         CHECK_INTERVAL,
         RETRY_AFTER,
         DEFERRED_RETRY,

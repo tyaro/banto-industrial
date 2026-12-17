@@ -46,7 +46,7 @@
 //!
 //! # 2 段目（#1306 読み出し ②・③b-3）
 //!
-//! `raw`・`interval` のどちらも 2 段目（締めた日の Parquet、[`crate::archive`]）も読む
+//! `raw`・`interval` のどちらも 2 段目（締めた日の Parquet、[`banto_historian::archive`]）も読む
 //! （`TsQuery::with_archive(archive_root(..))`。デスクトップはパス、サービスは握ったフォルダ）。
 //! `raw` は `read_range`（読み出し ②）、`interval` は `read_binned_stats`（読み出し ③b-3: 同じ
 //! 元・読み分けで、区間の幅は `intervalMs` のまま）。`interval` の `avg` は和を生の値から補償付きで
@@ -101,7 +101,7 @@ use super::history::{public_unit_spans, HistoryUnitSpan};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
-use crate::archive::archive_root;
+use banto_historian::archive::archive_root;
 
 use super::history::{
     field_error, run_long_read, tag_placements, LongReadStop, TagPlacement,

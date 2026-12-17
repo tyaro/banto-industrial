@@ -1,7 +1,7 @@
 //! 2 段目（Parquet）の読み出しの重さを測る道具（#1306 読み出し ③c の前、2026-12-07）。
 //!
 //! 画面へつなぐ前に、本番に近い量のデータで **読みの時間とプロセスのピークのメモリ**を測る。
-//! 本番と同じ書き手（`banto_tstore::TsWriter`）で行を書き、`chronogazer_core::archive` の締める巡回で
+//! 本番と同じ書き手（`banto_tstore::TsWriter`）で行を書き、`banto_historian::archive` の締める巡回で
 //! 2 段目へ書き出し、読みは本番の口（`TsQuery::with_place(..).with_archive(archive_root(..))`。
 //! 期間 CSV と同じ組み立て）だけを使う。**製品コード（`src/`）はこの example を知らない。**
 //!
@@ -39,11 +39,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use banto_historian::archive::{archive_root, close_pass};
 use banto_tsquery::TsQuery;
 use banto_tstore::{
     DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter, WriterOptions,
 };
-use chronogazer_core::archive::{archive_root, close_pass};
 use tokio::sync::watch;
 
 const DAY_MS: i64 = 86_400_000;

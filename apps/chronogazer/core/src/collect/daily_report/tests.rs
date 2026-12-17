@@ -466,7 +466,7 @@ async fn written(managed: Option<banto_safe_root::Mode>, files: &[&[(i64, f64)]]
             (data, place, None)
         }
         Some(mode) => {
-            let (root, held) = crate::archive::managed_dir::tests::held_data(dir.path(), mode);
+            let (root, held) = banto_historian::test_support::held_data(dir.path(), mode);
             let data = held.final_path().to_path_buf();
             let place = banto_tstore::DataPlace::Managed {
                 dir: held,
@@ -530,7 +530,7 @@ impl Archived {
     /// 翌日 1 時に締めて、BASE_MS の日を 2 段目へ書き出す。
     async fn close(&self) {
         let (_tx, stop) = tokio::sync::watch::channel(false);
-        let report = crate::archive::close_pass(
+        let report = banto_historian::archive::close_pass(
             &self.place,
             &ManualClock::new(CLOSE_AT_MS, OFFSET_MS),
             &[],
@@ -558,7 +558,7 @@ impl Archived {
     /// 2 段目の生の値の Parquet すべてに `f` を当て、当てた数を返す。
     fn each_parquet(&self, mut f: impl FnMut(&std::path::Path)) -> usize {
         let mut count = 0;
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();
@@ -594,7 +594,7 @@ fn assert_archive_422(err: BantoError) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_day_reads_the_same_from_the_second_tier_after_sqlite_is_gone() {
     let mut cases = vec![("Path", None)];
-    for mode in crate::archive::managed_dir::tests::modes() {
+    for mode in banto_historian::test_support::modes() {
         cases.push(("Managed", Some(mode)));
     }
     let rows: &[(i64, f64)] = &[(0, 10.0), (1_000, 20.0), (H, 30.0), (2 * H + 5_000, -4.5)];

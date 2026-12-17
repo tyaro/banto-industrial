@@ -1046,7 +1046,7 @@ async fn archived_history(managed: Option<banto_safe_root::Mode>) -> ArchivedHis
             (data, place, None)
         }
         Some(mode) => {
-            let (root, held) = crate::archive::managed_dir::tests::held_data(dir.path(), mode);
+            let (root, held) = banto_historian::test_support::held_data(dir.path(), mode);
             let data = held.final_path().to_path_buf();
             let place = banto_tstore::DataPlace::Managed {
                 dir: held,
@@ -1084,7 +1084,7 @@ async fn archived_history(managed: Option<banto_safe_root::Mode>) -> ArchivedHis
     }
 
     let (_tx, stop) = tokio::sync::watch::channel(false);
-    let report = crate::archive::close_pass(
+    let report = banto_historian::archive::close_pass(
         &place,
         &ManualClock::new(BASE_MS + 13 * 3_600_000 + DAY_MS, OFFSET_MS),
         &[],
@@ -1139,7 +1139,7 @@ impl ArchivedHistory {
     /// 2 段目の Parquet（`archive/` 以下の全部）のパス。
     fn parquets(&self) -> Vec<std::path::PathBuf> {
         let mut found = Vec::new();
-        let mut stack = vec![self.data.join(crate::archive::ARCHIVE_DIR)];
+        let mut stack = vec![self.data.join(banto_historian::archive::ARCHIVE_DIR)];
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let p = entry.unwrap().path();
@@ -1169,7 +1169,7 @@ fn file_name(path: &std::path::Path) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_day_reads_the_same_points_from_the_second_tier_with_unit_spans() {
     let mut cases = vec![("Path", None)];
-    for mode in crate::archive::managed_dir::tests::modes() {
+    for mode in banto_historian::test_support::modes() {
         cases.push(("Managed", Some(mode)));
     }
     for (label, managed) in cases {

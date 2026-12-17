@@ -91,10 +91,10 @@ fn parse_retention(raw: Option<String>, default: Option<i64>) -> Option<i64> {
 ///   （docs/chronogazer/recorder-requirements.md §3.4）。`None` は「無制限」
 ///   （[`AuditSettings`] と同じ約束 - [`parse_retention`]）。
 ///
-/// # 削除は `crate::retention` が行う
+/// # 削除は `banto_historian::retention` が行う
 ///
 /// 期限超過ファイルの自動削除（要件 §3.4）は #538 で実装した
-/// （[`crate::retention`]。起動時と日付が変わるたびに、**その時点の**
+/// （[`banto_historian::retention`]。起動時と日付が変わるたびに、**その時点の**
 /// `retention_days` で消す。設定を保存しただけでは消さず、次の掃除から効く）。
 /// 設定の読み書き（このモジュール）は削除を行わない。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -48,7 +48,9 @@ banto-tags = { path = "../../../crates/banto-tags", features = ["openapi"] }
 utoipa = { workspace = true }
 banto-plc = { path = "../../../crates/banto-plc" }
 banto-tstore = { path = "../../../crates/banto-tstore" }
-banto-tarchive = { path = "../../../crates/banto-tarchive" }
+# #1554 H1: 2 段目の締め・片付けと保持期間の掃除（`src/historian.rs` が収集サービス・設定 DB との
+# 継ぎ目）。書き出しの共通部品 banto-tarchive はこの crate が使うので、ここでは直接持たない。
+banto-historian = { path = "../../../crates/banto-historian" }
 banto-collect = { path = "../../../crates/banto-collect" }
 # R2b-3a-3（docs/hub/driver/banto-hub-driver-io-design.md §8）: 収集も broker を通す。計画と
 # セッションのダイヤルに使うドライバの登録簿（`EngineConfig::drivers`）の型と、
@@ -136,9 +138,9 @@ banto-opcua-server = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 tempfile = { workspace = true }
-# #1306 段 3（archive の試験）: 書き出した生の値の Parquet を読み戻す（banto-tarchive と同じ版）。
-parquet = { workspace = true }
-arrow-array = { workspace = true }
+# #1554 H1: 収集の試験が握ったフォルダを握り方ごとに作る補助（`banto_historian::test_support`）。
+# 製品のビルドでは有効にしない。
+banto-historian = { path = "../../../crates/banto-historian", features = ["test-support"] }
 # R1-D の D-4（2026-10-09）: tests/mini_soak.rs の working set の記録
 # （`GetProcessMemoryInfo`）専用。`apps/banto-hub/core` の tests/soak.rs と
 # 同じもの（同じ 0.101 系・同じ feature）。

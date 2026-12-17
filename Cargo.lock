@@ -1080,6 +1080,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "banto-historian"
+version = "0.3.0-alpha.8"
+dependencies = [
+ "arrow-array",
+ "banto-safe-root",
+ "banto-tarchive",
+ "banto-tstore",
+ "parquet",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "banto-hub-bootstrap"
 version = "0.1.0"
 dependencies = [
@@ -2010,7 +2026,6 @@ dependencies = [
 name = "chronogazer-core"
 version = "0.3.0-alpha.8"
 dependencies = [
- "arrow-array",
  "axum 0.8.9",
  "banto-admin-services",
  "banto-api-keys",
@@ -2019,6 +2034,7 @@ dependencies = [
  "banto-driver-api",
  "banto-drivers",
  "banto-exit-once",
+ "banto-historian",
  "banto-hub-tls-trust",
  "banto-identity",
  "banto-identity-trust",
@@ -2032,14 +2048,12 @@ dependencies = [
  "banto-storage",
  "banto-tagclient",
  "banto-tags",
- "banto-tarchive",
  "banto-tsquery",
  "banto-tstore",
  "futures-util",
  "getrandom 0.4.3",
  "keyring",
  "libc",
- "parquet",
  "qrcode",
  "rcgen",
  "reqwest",

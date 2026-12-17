@@ -3,50 +3,7 @@
 //! （`banto_tarchive::dir`）と同じ約束を確かめる。
 
 use super::*;
-use banto_safe_root::{open_root, ManagedSpec, Mode, RootSpec, SafeRoot};
-use std::path::Path;
-
-/// 試す握り方（Plain はどの OS でも、Windows は Guarded も）。
-pub(crate) fn modes() -> Vec<Mode> {
-    let mut modes = vec![Mode::Plain];
-    if cfg!(windows) {
-        modes.push(Mode::Guarded);
-    }
-    modes
-}
-
-/// `parent` の下の `root\data` を `mode` で握る（無ければ作る）。返す [`SafeRoot`] は握りを
-/// 保つために持ち続ける。`data` は `parent.join("root").join("data")`。
-pub(crate) fn held_data(parent: &Path, mode: Mode) -> (SafeRoot, Arc<ManagedDir>) {
-    let owners = match mode {
-        #[cfg(windows)]
-        Mode::Guarded => vec![banto_safe_root::acl::current_user_sid().expect("今の利用者の SID")],
-        _ => Vec::new(),
-    };
-    std::fs::create_dir_all(parent).unwrap();
-    let root = open_root(&RootSpec {
-        expected: parent.join("root"),
-        known: banto_safe_root::guard::KnownFolders::default(),
-        owners,
-        create_access: None,
-        create: true,
-        mode,
-    })
-    .expect("ルートを握る");
-    let mut set = root
-        .open_managed(
-            &[ManagedSpec {
-                key: "data",
-                parent: None,
-                name: "data",
-                create: true,
-            }],
-            None,
-        )
-        .expect("data を握る");
-    let data = Arc::new(set.take("data").unwrap());
-    (root, data)
-}
+use crate::test_support::{held_data, modes};
 
 #[test]
 fn names_with_more_than_one_element_are_refused() {
