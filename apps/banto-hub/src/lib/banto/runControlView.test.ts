@@ -89,6 +89,34 @@ describe('runBarIndicator', () => {
 		expect(i.label).not.toContain('運転中');
 	});
 
+	it('全PLCシミュレーション運転中に取得が失敗したら、警告（⚠）を残して今は不明だと断る', () => {
+		const i = runBarIndicator(st('running', 'all_simulation'), true);
+		expect(i.icon).toBe('⚠');
+		expect(i.tone).toBe('warn');
+		expect(i.label).toBe('状態を取得できません（最終確認: 全PLCシミュレーション）');
+		expect(i.title).toContain('実PLCへは接続していません');
+		expect(i.title).toContain('今の状態は不明');
+		expect(i.title).toContain('再試行');
+	});
+
+	it('取得の失敗から回復して別の状態が取れたら、普通の表示に戻る', () => {
+		const i = runBarIndicator(st('stopped'), false);
+		expect(i.label).toBe('収集停止');
+		expect(i.tone).toBe('muted');
+		expect(runBarIndicator(st('running', 'all_simulation'), false).label).toBe(
+			'全PLCシミュレーション運転中'
+		);
+	});
+
+	it('設定どおり運転中・停止などの失敗は無色の「状態を取得できません」のまま（古い運転中を出さない）', () => {
+		for (const s of ['running', 'stopped', 'faulted', 'starting'] as const) {
+			const i = runBarIndicator(st(s), true);
+			expect(i.label).toBe('状態を取得できません');
+			expect(i.icon).toBe('？');
+			expect(i.tone).toBe('muted');
+		}
+	});
+
 	it('まだ取れていなければ確認中', () => {
 		expect(runBarIndicator(null, false).label).toBe('状態を確認中');
 	});

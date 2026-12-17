@@ -132,13 +132,27 @@ export type RunBarIndicator = {
 
 /**
  * ヘッダーに出す状態の表示。取得に失敗しているとき（`failed`）は古い「運転中」を出さず、
- * 「状態を取得できません」にする。まだ一度も取れていないときは「状態を確認中」。
+ * 「状態を取得できません」にする。ただし直前に確かめた状態が全 PLC シミュレーション運転中
+ * だったときだけは、警告の色と ⚠ を残し、今は不明だと断った上で最後に確かめた状態を添える
+ * （実 PLC へつないでいない警告を、通信の失敗で消さない）。まだ一度も取れていないときは
+ * 「状態を確認中」。
  */
 export function runBarIndicator(
 	status: CollectionStatusInput | null,
 	failed: boolean
 ): RunBarIndicator {
 	if (failed) {
+		if (status?.collection_state === 'running' && status.collection_mode === 'all_simulation') {
+			return {
+				icon: '⚠',
+				label: '状態を取得できません（最終確認: 全PLCシミュレーション）',
+				title:
+					'Hub の状態を取得できません。最後に確認したときは全PLCシミュレーション運転中で、' +
+					'実PLCへは接続していませんでした。今の状態は不明です。再試行しています。' +
+					'押すと状態画面を開きます。',
+				tone: 'warn'
+			};
+		}
 		return {
 			icon: '？',
 			label: '状態を取得できません',

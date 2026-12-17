@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const sessionMock = vi.hoisted(() => ({ role: 'admin' }));
+const sessionMock = vi.hoisted(() => ({ role: 'admin', generation: 1 }));
 vi.mock('#lib/session.svelte.js', () => ({ sessionStore: sessionMock }));
 vi.mock('#lib/toast.svelte.js', () => ({ toastStore: { push: vi.fn() } }));
 vi.mock('./hubStatus', () => ({ getHubStatus: vi.fn() }));
@@ -85,6 +85,7 @@ let confirmSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
 	sessionMock.role = 'admin';
+	sessionMock.generation = 1;
 	vi.mocked(getHubStatus).mockReset();
 	vi.mocked(listPlcConnections).mockReset().mockResolvedValue([]);
 	vi.mocked(startCollection)
@@ -194,6 +195,87 @@ describe('収集の操作', () => {
 		gate.resolve([]);
 		await a;
 		expect(startCollection).toHaveBeenCalledTimes(1);
+	});
+
+	describe('接続一覧を待つ間に押した人が変わったら、確認も開始要求も出さない', () => {
+		async function pending() {
+			const store = new RunControlStore();
+			vi.mocked(getHubStatus).mockResolvedValue(status('stopped'));
+			await store.refresh();
+			const gate = deferred<never[]>();
+			vi.mocked(listPlcConnections).mockReturnValueOnce(gate.promise as never);
+			const op = store.startCollectionWithConfirm();
+			return { store, gate, op };
+		}
+
+		it('(a) 寿命が変わった（release / acquire）', async () => {
+			vi.mocked(listenHostSwitchProgress).mockResolvedValue(vi.fn());
+			const { store, gate, op } = await pending();
+			const release = store.acquire();
+			release();
+			store.acquire();
+			gate.resolve([]);
+			await op;
+			expect(confirmSpy).not.toHaveBeenCalled();
+			expect(startCollection).not.toHaveBeenCalled();
+			expect(store.collectionBusy).toBe(false);
+		});
+
+		it('(a2) release しただけ（次の acquire がまだ）でも中止', async () => {
+			const { store, gate, op } = await pending();
+			store.acquire()();
+			gate.resolve([]);
+			await op;
+			expect(confirmSpy).not.toHaveBeenCalled();
+			expect(startCollection).not.toHaveBeenCalled();
+		});
+
+		it('(b) 寿命は同じでセッションだけ変わった（別の管理者がログイン）', async () => {
+			const { store, gate, op } = await pending();
+			sessionMock.generation = 2;
+			gate.resolve([]);
+			await op;
+			expect(confirmSpy).not.toHaveBeenCalled();
+			expect(startCollection).not.toHaveBeenCalled();
+			expect(store.collectionBusy).toBe(false);
+		});
+
+		it('(b2) 管理者でなくなった', async () => {
+			const { gate, op } = await pending();
+			sessionMock.role = 'viewer';
+			gate.resolve([]);
+			await op;
+			expect(confirmSpy).not.toHaveBeenCalled();
+			expect(startCollection).not.toHaveBeenCalled();
+		});
+
+		it('(c) 確認の最中にセッションが変わったら、承認されても POST しない', async () => {
+			const { gate, op } = await pending();
+			confirmSpy.mockImplementationOnce(() => {
+				sessionMock.generation = 2;
+				return true;
+			});
+			gate.resolve([]);
+			await op;
+			expect(confirmSpy).toHaveBeenCalledTimes(1);
+			expect(startCollection).not.toHaveBeenCalled();
+		});
+
+		it('(d) 一覧の取得の失敗は、変わっていたらトーストを出さない', async () => {
+			const { gate, op } = await pending();
+			sessionMock.generation = 2;
+			gate.reject(new Error('down'));
+			await op;
+			expect(toastStore.push).not.toHaveBeenCalled();
+		});
+
+		it('変わらなければ今までどおり確認して送る', async () => {
+			const { gate, op } = await pending();
+			gate.resolve([]);
+			await op;
+			expect(confirmSpy).toHaveBeenCalledTimes(1);
+			expect(startCollection).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	it('失敗は toast に出して busy を戻す', async () => {

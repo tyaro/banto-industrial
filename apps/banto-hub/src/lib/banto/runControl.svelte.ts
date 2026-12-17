@@ -268,6 +268,8 @@ export class RunControlStore {
 	}
 
 	#stop(): void {
+		// 寿命も進める（次の `#start()` を待たず、止めた時点で待機中の操作を中止にする）。
+		this.#lifetime += 1;
 		// 止めた後に決着した古い応答は適用しない。
 		this.#requestSeq += 1;
 		this.#hostRequestSeq += 1;
@@ -302,10 +304,29 @@ export class RunControlStore {
 		return true;
 	}
 
+	/**
+	 * 押した時点の寿命とセッションの身元（`generation` は利用者・役割・種類が変わるか、ログアウト
+	 * を挟むと進む。同じ利用者のログインし直しも別になる。トークンは使わない）。
+	 */
+	#captureContext(): { lifetime: number; generation: number | undefined } {
+		return { lifetime: this.#lifetime, generation: sessionStore.generation };
+	}
+
+	/** 押した時点と同じ寿命・同じセッションで、今も管理者か。違えば await の後の続きをやめる。 */
+	#sameContext(ctx: { lifetime: number; generation: number | undefined }): boolean {
+		return (
+			ctx.lifetime === this.#lifetime && ctx.generation === sessionStore.generation && this.isAdmin
+		);
+	}
+
 	async startCollectionWithConfirm(): Promise<void> {
 		if (!this.#beginCollection()) return;
+		// 接続一覧を待つ間にログアウト・別の管理者のログインがありうるので、前の人の操作の続きを
+		// 後の人の認証で実行しない（確認の前と、確認の後の POST の直前の両方で確かめる）。
+		const ctx = this.#captureContext();
 		try {
 			const connections = await listPlcConnections();
+			if (!this.#sameContext(ctx)) return;
 			const active = connections.filter((c) => c.enabled && !isVirtualConnection(c));
 			const ok = window.confirm(
 				startCollectionConfirmText({
@@ -314,12 +335,13 @@ export class RunControlStore {
 					writeEnabled: this.status?.write_enabled === true
 				})
 			);
-			if (!ok) return;
+			if (!ok || !this.#sameContext(ctx)) return;
 			await startCollection();
 			toastStore.push('success', '収集を開始しました');
 			await this.refresh();
 		} catch (err) {
-			toastStore.push('error', errorMessage(err));
+			// 一覧の取得の失敗でも、操作の主が変わっていたら別の人に見せない。
+			if (this.#sameContext(ctx)) toastStore.push('error', errorMessage(err));
 		} finally {
 			this.collectionBusy = false;
 		}

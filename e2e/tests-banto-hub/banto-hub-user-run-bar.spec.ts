@@ -15,6 +15,76 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CSRF_HEADERS, ensureLoggedIn, fetchAuthToken } from './banto-hub-auth';
 
+/** ヘッダーの各要素の位置を測る（はみ出し・重なり・右端・状態と停止ボタンが残るか）。 */
+async function measureHeader(p: Page) {
+	return p.evaluate(() => {
+		const rect = (el: Element) => {
+			const r = el.getBoundingClientRect();
+			return { l: r.left, r: r.right, t: r.top, b: r.bottom };
+		};
+		const q = (sel: string) => Array.from(document.querySelectorAll(sel));
+		const header = document.querySelector('header')!;
+		const named: Record<string, Element[]> = {
+			state: q('[data-testid="run-bar-state"]'),
+			collection: q('[data-testid="run-bar-collection"]'),
+			service: q('[data-testid="run-bar-service"]'),
+			progress: q('.run-progress'),
+			menubar: q('header .menubar'),
+			headerButton: q('header > button, header > a, header > .pending-pill')
+		};
+		const items = Object.entries(named).flatMap(([name, els]) =>
+			els.filter((el) => el.getBoundingClientRect().width > 0).map((el) => ({ name, ...rect(el) }))
+		);
+		// メニューバーの中身（はみ出して見える項目）も対象にする。
+		const menuItems = q('header .menubar > *')
+			.filter((el) => el.getBoundingClientRect().width > 0)
+			.map((el) => ({ name: 'menu-item', ...rect(el) }));
+		const all = [...items, ...menuItems];
+		const overlaps: string[] = [];
+		for (let i = 0; i < all.length; i++) {
+			for (let j = i + 1; j < all.length; j++) {
+				const a = all[i];
+				const b = all[j];
+				if (a.name === 'menubar' && b.name === 'menu-item') continue;
+				if (a.name === 'menu-item' && b.name === 'menubar') continue;
+				const w = Math.min(a.r, b.r) - Math.max(a.l, b.l);
+				const h = Math.min(a.b, b.b) - Math.max(a.t, b.t);
+				if (w > 1 && h > 1) overlaps.push(`${a.name}/${b.name}`);
+			}
+		}
+		const hr = header.getBoundingClientRect();
+		const rightmost = Math.max(...all.map((x) => x.r));
+		return {
+			docScrollWidth: document.documentElement.scrollWidth,
+			viewport: window.innerWidth,
+			headerScrollWidth: header.scrollWidth,
+			headerClientWidth: header.clientWidth,
+			headerRight: hr.right,
+			rightmost,
+			overlaps,
+			stateVisible: named.state.length > 0 && named.state[0].getBoundingClientRect().width > 0,
+			collectionVisible: named.collection.length > 0
+		};
+	});
+}
+
+function expectNoBreakage(
+	width: number,
+	m: Awaited<ReturnType<typeof measureHeader>>,
+	opts: { collection: boolean }
+): void {
+	expect(m.docScrollWidth, `${width}px: 横にはみ出さない`).toBeLessThanOrEqual(m.viewport);
+	expect(m.headerScrollWidth, `${width}px: ヘッダーが溢れない`).toBeLessThanOrEqual(
+		m.headerClientWidth
+	);
+	expect(m.overlaps, `${width}px: 要素が重ならない`).toEqual([]);
+	expect(m.rightmost, `${width}px: 画面の右に収まる`).toBeLessThanOrEqual(m.viewport);
+	expect(m.stateVisible, `${width}px: 状態のアイコンが残る`).toBe(true);
+	if (opts.collection) {
+		expect(m.collectionVisible, `${width}px: 停止ボタンが残る`).toBe(true);
+	}
+}
+
 test.describe.serial('banto-hub 共通運転バー (#1210)', () => {
 	let page: Page;
 	let token: string;
@@ -197,67 +267,9 @@ test.describe.serial('banto-hub 共通運転バー (#1210)', () => {
 				);
 				await expect(shell.locator('.run-progress')).toBeVisible();
 				await shell.screenshot({ path: path.join(outDir, `shell-${width}.png`) });
-				const m = await shell.evaluate(() => {
-					const rect = (el: Element) => {
-						const r = el.getBoundingClientRect();
-						return { l: r.left, r: r.right, t: r.top, b: r.bottom };
-					};
-					const q = (sel: string) => Array.from(document.querySelectorAll(sel));
-					const header = document.querySelector('header')!;
-					const named: Record<string, Element[]> = {
-						state: q('[data-testid="run-bar-state"]'),
-						collection: q('[data-testid="run-bar-collection"]'),
-						service: q('[data-testid="run-bar-service"]'),
-						progress: q('.run-progress'),
-						menubar: q('header .menubar'),
-						headerButton: q('header > button, header > a, header > .pending-pill')
-					};
-					const items = Object.entries(named).flatMap(([name, els]) =>
-						els
-							.filter((el) => el.getBoundingClientRect().width > 0)
-							.map((el) => ({ name, ...rect(el) }))
-					);
-					// メニューバーの中身（はみ出して見える項目）も対象にする。
-					const menuItems = q('header .menubar > *')
-						.filter((el) => el.getBoundingClientRect().width > 0)
-						.map((el) => ({ name: 'menu-item', ...rect(el) }));
-					const all = [...items, ...menuItems];
-					const overlaps: string[] = [];
-					for (let i = 0; i < all.length; i++) {
-						for (let j = i + 1; j < all.length; j++) {
-							const a = all[i];
-							const b = all[j];
-							if (a.name === 'menubar' && b.name === 'menu-item') continue;
-							if (a.name === 'menu-item' && b.name === 'menubar') continue;
-							const w = Math.min(a.r, b.r) - Math.max(a.l, b.l);
-							const h = Math.min(a.b, b.b) - Math.max(a.t, b.t);
-							if (w > 1 && h > 1) overlaps.push(`${a.name}/${b.name}`);
-						}
-					}
-					const hr = header.getBoundingClientRect();
-					const rightmost = Math.max(...all.map((x) => x.r));
-					return {
-						docScrollWidth: document.documentElement.scrollWidth,
-						viewport: window.innerWidth,
-						headerScrollWidth: header.scrollWidth,
-						headerClientWidth: header.clientWidth,
-						headerRight: hr.right,
-						rightmost,
-						overlaps,
-						stateVisible:
-							named.state.length > 0 && named.state[0].getBoundingClientRect().width > 0,
-						collectionVisible: named.collection.length > 0
-					};
-				});
+				const m = await measureHeader(shell);
 				console.log(`shell-${width}`, JSON.stringify(m));
-				expect(m.docScrollWidth, `${width}px: 横にはみ出さない`).toBeLessThanOrEqual(m.viewport);
-				expect(m.headerScrollWidth, `${width}px: ヘッダーが溢れない`).toBeLessThanOrEqual(
-					m.headerClientWidth
-				);
-				expect(m.overlaps, `${width}px: 要素が重ならない`).toEqual([]);
-				expect(m.rightmost, `${width}px: 画面の右に収まる`).toBeLessThanOrEqual(m.viewport);
-				expect(m.stateVisible, `${width}px: 状態のアイコンが残る`).toBe(true);
-				expect(m.collectionVisible, `${width}px: 停止ボタンが残る`).toBe(true);
+				expectNoBreakage(width, m, { collection: true });
 				// 進行の文を消して（done）次の幅へ。
 				await shell.evaluate(() =>
 					(window as unknown as { __emitProgress: (p: unknown) => void }).__emitProgress({
@@ -268,6 +280,40 @@ test.describe.serial('banto-hub 共通運転バー (#1210)', () => {
 					})
 				);
 			}
+
+			// 取得に失敗している間も、長くなった文（⚠ 付き）がサービスのボタンと一緒に収まる。
+			await shell.evaluate(() =>
+				(window as unknown as { __emitProgress: (p: unknown) => void }).__emitProgress({
+					phase: 'done',
+					message: '',
+					done: true,
+					error: null
+				})
+			);
+			await shell.route('**/api/status', (route) => route.fulfill({ status: 500, body: 'down' }));
+			const lostState = shellBar.getByTestId('run-bar-state');
+			await expect(lostState).toContainText(
+				'状態を取得できません（最終確認: 全PLCシミュレーション）',
+				{
+					timeout: 15_000
+				}
+			);
+			await expect(lostState.locator('.run-icon')).toHaveText('⚠');
+			await expect(serviceButton).toBeVisible();
+			await expect(shellBar.getByTestId('run-bar-collection')).toHaveCount(0);
+			for (const width of widths) {
+				await shell.setViewportSize({ width, height: 800 });
+				await shell.screenshot({ path: path.join(outDir, `lost-${width}.png`) });
+				const m = await measureHeader(shell);
+				const clipped = await lostState.evaluate((el) => {
+					const label = el.querySelector('.run-label') as HTMLElement | null;
+					return label ? { scroll: label.scrollWidth, client: label.clientWidth } : null;
+				});
+				console.log(`lost-${width}`, JSON.stringify({ ...m, labelClip: clipped }));
+				expectNoBreakage(width, m, { collection: false });
+				await expect(lostState.locator('.run-icon')).toBeVisible();
+			}
+			await shell.unroute('**/api/status');
 		} finally {
 			await shell.close();
 		}
