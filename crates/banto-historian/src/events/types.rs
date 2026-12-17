@@ -202,6 +202,8 @@ pub enum GapReason {
     RetentionExpired,
     /// 相手の履歴が作り直された。
     HistoryRecreated,
+    /// 引き取りで出来事が断られた（1 件ごと。id と理由は DB に残る）。
+    Rejected,
 }
 
 impl GapReason {
@@ -212,6 +214,7 @@ impl GapReason {
             Self::Unobserved => "unobserved",
             Self::RetentionExpired => "retention_expired",
             Self::HistoryRecreated => "history_recreated",
+            Self::Rejected => "rejected",
         }
     }
 }

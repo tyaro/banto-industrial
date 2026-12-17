@@ -7,7 +7,7 @@ use sqlx::Row;
 use super::types::check_time;
 use super::{
     write, Appended, EventRejection, EventStore, EventStoreError, FeedCommit, FeedState, GapRange,
-    NewGap, Now,
+    GapReason, NewEvent, NewGap, Now,
 };
 
 impl EventStore {
@@ -28,19 +28,28 @@ impl EventStore {
         Ok(())
     }
 
-    /// 書き手を使うのをやめる。今日が最後の日になる。既にやめていれば何もしない。
+    /// 書き手を使うのをやめる。今日が最後の日になる（使い始めが先なら、その日）。既にやめていれば
+    /// 何もしない。終えた時に、最後の日より後で行のある日の版を進める。
     pub async fn retire_producer(&self, producer: &str) -> Result<(), EventStoreError> {
         let mut tx = self.begin().await?;
         let now = super::read_clock(self.clock.as_ref())?;
         require_producer(&mut tx, producer).await?;
-        sqlx::query(
+        let retired = sqlx::query(
             "UPDATE event_producers SET last_day = MAX(first_day, ?) \
-             WHERE producer = ? AND last_day IS NULL",
+             WHERE producer = ? AND last_day IS NULL RETURNING last_day",
         )
         .bind(now.today().to_yyyymmdd())
         .bind(producer)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        if let Some(row) = retired {
+            // 時計が先へ飛んで作られた、最後の日より後の行は、有効でなくなる。
+            let last_day: String = row.try_get(0)?;
+            sqlx::query("UPDATE event_days SET version = version + 1 WHERE day > ?")
+                .bind(last_day)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -99,8 +108,9 @@ impl EventStore {
     /// 取った 1 回分（出来事・カーソル・取り終えた日・欠け）を 1 つのトランザクションで確定する。
     ///
     /// 断った出来事の扱いは [`EventStore::append`] と同じで、**残りとカーソルは進む**（1 件のために
-    /// 引き取りを止めない）。呼ぶ側は結果を見ること。書き手が履歴と違う出来事・欠けや、正しくない
-    /// 欠け・カーソル・日は、全部を断る。
+    /// 引き取りを止めない）。断った件は、同じトランザクションで 1 件ごとに欠け（`rejected`）として
+    /// 残るので、呼ぶ側が別に欠けを書く必要は無い。結果は件ごとに返す。書き手が履歴と違う出来事・欠けや、
+    /// 正しくない欠け・カーソル・日は、全部を断る。
     pub async fn advance_feed(
         &self,
         feed_id: i64,
@@ -150,6 +160,11 @@ impl EventStore {
         }
 
         let results = write::append_all(&mut tx, &commit.events, now).await?;
+        for (event, result) in commit.events.iter().zip(&results) {
+            if let Err(rejection) = result {
+                insert_rejected_gap(&mut tx, &feed, event, rejection, now).await?;
+            }
+        }
         for gap in &commit.gaps {
             insert_gap(&mut tx, gap, now).await?;
         }
@@ -195,9 +210,9 @@ async fn require_producer(
     }
 }
 
-/// 書き手を足すか、使い直す。新しく有効になる日（足すなら今日から、使い直すならやめた日の次から。
-/// 使い始めの日が今日より後なら、今日から使い始めた日の手前まで）の版を進める。使い始めの日が今日
-/// より後なのは、時計が先へ飛んでいたときに登録した場合で、今日に直す。
+/// 書き手を足すか、使い直す。新しく有効になる日の版を進める。足すなら今日から。使い直すなら、新しい
+/// 使い始めの日（古い使い始めの日と今日の早い方）以降で、古い使い始めの日より前か、やめた日より後の
+/// 日。使い始めの日が今日より後なのは、時計が先へ飛んでいたときに登録した場合で、今日に直す。
 pub(super) async fn register(
     conn: &mut SqliteConnection,
     producer: &str,
@@ -229,11 +244,12 @@ pub(super) async fn register(
             if last_day.is_none() && old_first <= today {
                 return Ok(());
             }
+            let new_first = old_first.clone().min(today);
             sqlx::query(
                 "UPDATE event_days SET version = version + 1 \
                  WHERE day >= ?1 AND (day < ?2 OR (?3 IS NOT NULL AND day > ?3))",
             )
-            .bind(&today)
+            .bind(new_first)
             .bind(old_first)
             .bind(last_day)
         }
@@ -271,36 +287,127 @@ pub(super) async fn insert_gap(
             (first_day.min(last_day), first_day.max(last_day), seq, None)
         }
     };
-    let (first_day, last_day) = (first_day.to_yyyymmdd(), last_day.to_yyyymmdd());
+    let row = GapRow {
+        producer: &gap.producer,
+        reason: gap.reason,
+        first_day: first_day.to_yyyymmdd(),
+        last_day: last_day.to_yyyymmdd(),
+        seq,
+        ms,
+        count: gap.count,
+        producer_event_id: None,
+        detail: None,
+    };
+    insert_gap_row(conn, &row, now).await
+}
+
+/// 欠けの行（日の範囲は `YYYYMMDD`）。
+struct GapRow<'a> {
+    producer: &'a str,
+    reason: GapReason,
+    first_day: String,
+    last_day: String,
+    seq: Option<(i64, i64)>,
+    ms: Option<(i64, i64)>,
+    count: Option<i64>,
+    producer_event_id: Option<&'a str>,
+    detail: Option<&'a str>,
+}
+
+async fn insert_gap_row(
+    conn: &mut SqliteConnection,
+    gap: &GapRow<'_>,
+    now: Now,
+) -> Result<(), EventStoreError> {
     let inserted = sqlx::query(
         "INSERT INTO event_gaps (producer, reason, first_day, last_day, from_seq, to_seq, \
-           from_ms, to_ms, missing_count, recorded_at_ms) \
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 \
+           from_ms, to_ms, missing_count, producer_event_id, detail, recorded_at_ms) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 \
          WHERE NOT EXISTS (SELECT 1 FROM event_gaps WHERE first_day = ?3 AND last_day = ?4 \
            AND producer = ?1 AND reason = ?2 AND from_seq IS ?5 AND to_seq IS ?6 \
-           AND from_ms IS ?7 AND to_ms IS ?8 AND missing_count IS ?9)",
+           AND from_ms IS ?7 AND to_ms IS ?8 AND missing_count IS ?9 \
+           AND producer_event_id IS ?10 AND detail IS ?11)",
     )
-    .bind(&gap.producer)
+    .bind(gap.producer)
     .bind(gap.reason.as_str())
-    .bind(&first_day)
-    .bind(&last_day)
-    .bind(seq.map(|s| s.0))
-    .bind(seq.map(|s| s.1))
-    .bind(ms.map(|m| m.0))
-    .bind(ms.map(|m| m.1))
+    .bind(&gap.first_day)
+    .bind(&gap.last_day)
+    .bind(gap.seq.map(|s| s.0))
+    .bind(gap.seq.map(|s| s.1))
+    .bind(gap.ms.map(|m| m.0))
+    .bind(gap.ms.map(|m| m.1))
     .bind(gap.count)
+    .bind(gap.producer_event_id)
+    .bind(gap.detail)
     .bind(now.ms)
     .execute(&mut *conn)
     .await?
     .rows_affected();
     if inserted > 0 {
         sqlx::query("UPDATE event_days SET version = version + 1 WHERE day BETWEEN ? AND ?")
-            .bind(first_day)
-            .bind(last_day)
+            .bind(&gap.first_day)
+            .bind(&gap.last_day)
             .execute(conn)
             .await?;
     }
     Ok(())
+}
+
+/// 断った出来事 1 件を欠けとして残す。時刻が扱えるなら、その時刻と日。扱えないなら、時刻は無しで、
+/// 日は書き手が取り終えた日（今日より前）の翌日（無ければ使い始めの日）から今日まで。
+async fn insert_rejected_gap(
+    conn: &mut SqliteConnection,
+    feed: &FeedState,
+    event: &NewEvent,
+    rejection: &EventRejection,
+    now: Now,
+) -> Result<(), EventStoreError> {
+    let time_ms = event.body.time_ms;
+    let (first_day, last_day, ms) = if check_time("出来事の時刻", time_ms).is_ok() {
+        let day = now.day_of(time_ms).to_yyyymmdd();
+        (day.clone(), day, Some((time_ms, time_ms)))
+    } else {
+        let today = now.today().to_yyyymmdd();
+        let done: Option<String> = sqlx::query(
+            "SELECT MAX(complete_through_day) FROM event_feeds WHERE producer = ?1 \
+               AND complete_through_day < ?2",
+        )
+        .bind(&feed.producer)
+        .bind(&today)
+        .fetch_one(&mut *conn)
+        .await?
+        .try_get(0)?;
+        let start = match done {
+            Some(done) => {
+                let done = LocalDate::parse_yyyymmdd(&done).ok_or_else(|| {
+                    EventStoreError::Corrupt(format!("取り終えた日が読めません: {done}"))
+                })?;
+                let next = (done.to_days_since_epoch() + 1) * 86_400_000;
+                LocalDate::from_epoch_ms(next, 0).to_yyyymmdd()
+            }
+            None => sqlx::query("SELECT first_day FROM event_producers WHERE producer = ?")
+                .bind(&feed.producer)
+                .fetch_one(&mut *conn)
+                .await?
+                .try_get(0)?,
+        };
+        (start.min(today.clone()), today, None)
+    };
+    let detail = rejection.to_string();
+    let row = GapRow {
+        producer: &feed.producer,
+        reason: GapReason::Rejected,
+        first_day,
+        last_day,
+        seq: None,
+        ms,
+        count: Some(1),
+        producer_event_id: Some(&event.producer_event_id)
+            .filter(|id| !id.is_empty())
+            .map(|s| s.as_str()),
+        detail: Some(&detail),
+    };
+    insert_gap_row(conn, &row, now).await
 }
 
 /// 取り終えた日を進め、新しく取り終えた日の版を進める。書き手が取り終えた日は、その書き手の履歴

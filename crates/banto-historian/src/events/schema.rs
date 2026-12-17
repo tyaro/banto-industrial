@@ -85,6 +85,9 @@ CREATE TABLE event_gaps (
     from_ms        INTEGER,
     to_ms          INTEGER,
     missing_count  INTEGER,
+    -- 断った出来事の、書き手の側の id と理由（`rejected` の欠けだけ）。
+    producer_event_id TEXT,
+    detail         TEXT,
     recorded_at_ms INTEGER NOT NULL
 );
 CREATE INDEX event_gaps_by_day ON event_gaps (first_day, last_day);

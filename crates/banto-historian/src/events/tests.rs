@@ -1460,3 +1460,157 @@ async fn a_producer_registered_during_a_clock_jump_starts_today_after_it() {
     assert_bumped(&before, &days(&store).await, &["20261219"]);
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn re_registering_a_retired_producer_bumps_the_days_between() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    store.register_producer("p", "炉").await.unwrap();
+    append_ok(&store, &event("a", T0)).await;
+    store.retire_producer("p").await.unwrap();
+    for n in 1..=3 {
+        append_ok(&store, &event(&format!("b{n}"), T0 + n * DAY)).await;
+    }
+    clock.advance_ms(3 * DAY);
+    let before = days(&store).await;
+    store.register_producer("p", "炉").await.unwrap();
+    assert_bumped(
+        &before,
+        &days(&store).await,
+        &["20261219", "20261220", "20261221"],
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retiring_bumps_the_days_after_the_last_day_only_the_first_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    store.register_producer("p", "炉").await.unwrap();
+    append_ok(&store, &event("a", T0)).await;
+    append_ok(&store, &event("b", T0 + 2 * DAY)).await;
+    let before = days(&store).await;
+    store.retire_producer("p").await.unwrap();
+    let after = days(&store).await;
+    assert_bumped(&before, &after, &["20261220"]);
+    store.retire_producer("p").await.unwrap();
+    assert_eq!(days(&store).await, after);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_events_in_a_feed_commit_stay_as_gaps() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    store.register_producer("alarm-1", "炉").await.unwrap();
+    let feed = store.start_feed("alarm-1", "h1", None).await.unwrap();
+    let first = FeedCommit {
+        events: vec![event_of("alarm-1", "k", T0)],
+        cursor: Some(1),
+        ..FeedCommit::default()
+    };
+    store.advance_feed(feed.feed_id, &first).await.unwrap();
+    append_ok(&store, &event("local", T0 + 2 * DAY)).await;
+    clock.advance_ms(3 * DAY);
+
+    let mut changed = event_of("alarm-1", "k", T0);
+    changed.body.text = Some("別の中身".into());
+    let commit = FeedCommit {
+        events: vec![
+            changed,
+            event_of("alarm-1", "bad", i64::MAX),
+            event_of("alarm-1", "g", T0 + DAY),
+        ],
+        cursor: Some(5),
+        ..FeedCommit::default()
+    };
+
+    // 最後の書き込み（カーソル）で失敗すると、欠けもカーソルも残らない。
+    let before = days(&store).await;
+    sql(
+        &store,
+        "CREATE TRIGGER boom BEFORE UPDATE OF cursor ON event_feeds \
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .await
+    .unwrap();
+    assert!(store.advance_feed(feed.feed_id, &commit).await.is_err());
+    assert_eq!(count(&store, COUNT_GAPS).await, 0);
+    assert_eq!(days(&store).await, before);
+    assert_eq!(
+        store.open_feed("alarm-1").await.unwrap().unwrap().cursor,
+        Some(1)
+    );
+    sql(&store, "DROP TRIGGER boom").await.unwrap();
+
+    let results = store.advance_feed(feed.feed_id, &commit).await.unwrap();
+    assert!(matches!(
+        &results[..],
+        [
+            Err(EventRejection::Conflict { .. }),
+            Err(EventRejection::Invalid(_)),
+            Ok(a)
+        ] if !a.duplicate
+    ));
+    assert_eq!(
+        store.open_feed("alarm-1").await.unwrap().unwrap().cursor,
+        Some(5)
+    );
+    let after = days(&store).await;
+    // 扱えない時刻の欠け（12-18〜12-21）が、行のある 12-20 の版を進める。
+    let version_of = |list: &[(String, i64)], d: &str| list.iter().find(|x| x.0 == d).unwrap().1;
+    assert_eq!(
+        version_of(&after, "20261220"),
+        version_of(&before, "20261220") + 1
+    );
+
+    let rows = |store: &EventStore| {
+        let pool = store.pool.clone();
+        async move {
+            sqlx::query(
+                "SELECT reason, producer_event_id, detail, first_day, last_day, from_ms, to_ms, \
+                   missing_count FROM event_gaps ORDER BY gap_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let gaps = rows(&store).await;
+    assert_eq!(gaps.len(), 2);
+    let g = &gaps[0];
+    assert_eq!(g.get::<String, _>(0), "rejected");
+    assert_eq!(g.get::<Option<String>, _>(1).as_deref(), Some("k"));
+    assert!(g.get::<Option<String>, _>(2).unwrap().contains("同じ鍵"));
+    assert_eq!(
+        (g.get::<String, _>(3), g.get::<String, _>(4)),
+        ("20261218".to_string(), "20261218".to_string())
+    );
+    assert_eq!(
+        (g.get::<Option<i64>, _>(5), g.get::<Option<i64>, _>(6)),
+        (Some(T0), Some(T0))
+    );
+    assert_eq!(g.get::<Option<i64>, _>(7), Some(1));
+    let g = &gaps[1];
+    assert_eq!(g.get::<Option<String>, _>(1).as_deref(), Some("bad"));
+    assert_eq!(
+        (g.get::<String, _>(3), g.get::<String, _>(4)),
+        ("20261218".to_string(), "20261221".to_string())
+    );
+    assert_eq!(g.get::<Option<i64>, _>(5), None);
+    assert_eq!(g.get::<Option<i64>, _>(7), Some(1));
+
+    // 同じまとめの送り直しでは、欠けも日の版も増えない。
+    store.advance_feed(feed.feed_id, &commit).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
+    assert_eq!(days(&store).await, after);
+
+    // 開き直しても残っている。
+    store.close().await.unwrap();
+    let store = open(temp.path(), &clock).await;
+    assert_eq!(rows(&store).await.len(), 2);
+    store.close().await.unwrap();
+}
