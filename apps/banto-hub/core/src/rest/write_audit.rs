@@ -32,6 +32,7 @@ async fn write_audit_list(
 
 #[derive(Clone)]
 struct WriteAuditConfigState {
+    write_audit: WriteAuditService,
     settings: SettingsService,
     audit: AuditLogService,
 }
@@ -41,7 +42,7 @@ struct WriteAuditConfigState {
 async fn write_audit_config_get(
     State(state): State<WriteAuditConfigState>,
 ) -> Result<Json<WriteAuditRetention>, ApiError> {
-    Ok(Json(state.settings.write_audit_retention().await?))
+    Ok(Json(state.write_audit.retention().await?))
 }
 
 /// `PUT /api/write-audit/config`（#1546）: 書込み監査の保持を保存する。本文は
@@ -85,7 +86,7 @@ async fn write_audit_config_put(
         retention_days: body.retention_days.filter(|d| *d > 0),
         retention_rows: body.retention_rows.filter(|r| *r > 0),
     };
-    let before = state.settings.write_audit_retention().await?;
+    let before = state.write_audit.retention().await?;
     state.settings.set_write_audit_retention(&config).await?;
     record_write(
         &state.audit,
@@ -106,7 +107,7 @@ async fn write_audit_config_put(
         })),
     )
     .await;
-    Ok(Json(state.settings.write_audit_retention().await?))
+    Ok(Json(state.write_audit.retention().await?))
 }
 
 /// `/api/write-audit/list`（`crate::audit`の `audit_log_router` と同型:
@@ -118,7 +119,9 @@ pub(super) fn write_audit_router(
     audit: AuditLogService,
     auth: AuthState,
 ) -> Router {
-    let state = WriteAuditAdminState { write_audit };
+    let state = WriteAuditAdminState {
+        write_audit: write_audit.clone(),
+    };
     let list = Router::new()
         .route("/api/write-audit/list", post(write_audit_list))
         .with_state(state)
@@ -137,6 +140,7 @@ pub(super) fn write_audit_router(
             get(write_audit_config_get).put(write_audit_config_put),
         )
         .with_state(WriteAuditConfigState {
+            write_audit,
             settings,
             audit: audit.clone(),
         })

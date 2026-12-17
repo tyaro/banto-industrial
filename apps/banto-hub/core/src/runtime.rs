@@ -1388,6 +1388,7 @@ impl HubRuntime {
                 write_audit.clone(),
                 settings.clone(),
                 write_audit_prune_guard,
+                clock.clone(),
             ),
         );
         // H2（tyaro/banto-industrial#1053、`crate::clock_sync`）: PLC の時計合わせの
