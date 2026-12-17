@@ -1,7 +1,7 @@
 # 製品の構成（ロガー・ヒストリアン・帳票・警報サーバー）の方針
 
 作成日: 2026-12-09
-状態: **決定（2026-12-09 のオーナー決定を記録）**。2026-12-17: H1 のうち `crates/banto-historian` への移設を実装した（#1554。動きは変えていない。文書の `docs/historian/` への移動は別の PR）。H2 以降は未着手（§5）。
+状態: **決定（2026-12-09 のオーナー決定を記録）**。2026-12-17: H1 を実装した（#1554。配線を `crates/banto-historian` へ、文書を `docs/historian/` へ移した。動きは変えていない）。H2 以降は未着手（§5）。
 印の意味: 【確】= ファイル・GitHub で確かめた事実、【推】= 推測・私の判断、【知】= 一般の製品・規格についての知識の範囲（確かめていない）。
 
 関連: [#1306](https://github.com/tyaro/banto-industrial/issues/1306)（ヒストリアン）、[#1232](https://github.com/tyaro/banto-industrial/issues/1232)（帳票）、[#1439](https://github.com/tyaro/banto-industrial/issues/1439)・[#725](https://github.com/tyaro/banto-industrial/issues/725)（警報サーバー、設計書 PR #1479）、[#1209](https://github.com/tyaro/banto-industrial/issues/1209)（SCADA 本体と Host）。

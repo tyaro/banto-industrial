@@ -1,5 +1,5 @@
 //! 締めた日の tstore のファイルを 2 段目（Parquet・集計・完了の印）へ書き出す（#1306 段 3 の ①a。
-//! 設計書 `docs/chronogazer/historian-archive-design.md` の §4.1・§4.3・§6・§7・§12 の 3）。
+//! 設計書 `docs/historian/historian-archive-design.md` の §4.1・§4.3・§6・§7・§12 の 3）。
 //!
 //! 部品（印・名前・世代・書き出し・読み分けの述語）は共通の crate `banto-tarchive` にあり、
 //! ここはそれを ChronoGazer の置き場と時計につなぐだけ。2 段目のフォルダの操作は

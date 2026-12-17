@@ -1,5 +1,5 @@
 //! 時刻の重なる組の補正の集計を、締める巡回から作る（#1306 段 3 ③b-1・③b-2。設計書
-//! `docs/chronogazer/historian-archive-design.md` の §7「時刻の重なり」・§12 の 3）。
+//! `docs/historian/historian-archive-design.md` の §7「時刻の重なり」・§12 の 3）。
 //!
 //! 部品（組の決め方・突き合わせ・補正の集計の書き出し・補正の印と有効の判定・公開）は
 //! `banto-tarchive` の `correction`・`correction_manifest`・`publish` にあり、ここはそれを締める巡回

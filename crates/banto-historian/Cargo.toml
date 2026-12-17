@@ -1,6 +1,6 @@
 [package]
 name = "banto-historian"
-description = "ヒストリアンの収集と別の働き: 2 段目の締め・直し・片付けと、保持期間の掃除（docs/product-structure.md、docs/chronogazer/historian-archive-design.md、#1554 H1）"
+description = "ヒストリアンの収集と別の働き: 2 段目の締め・直し・片付けと、保持期間の掃除（docs/product-structure.md、docs/historian/historian-archive-design.md、#1554 H1）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

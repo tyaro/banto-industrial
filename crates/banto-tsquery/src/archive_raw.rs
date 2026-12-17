@@ -1,5 +1,5 @@
 //! [`crate::TsQuery::read_range`]'s second-tier path (#1306 読み出し ①,
-//! docs/chronogazer/historian-archive-design.md §6 / §12): used only when the
+//! docs/historian/historian-archive-design.md §6 / §12): used only when the
 //! handle was given an archive root ([`crate::TsQuery::with_archive`]);
 //! without one, `read_range` stays the plain tstore concatenation in
 //! [`crate::raw`].

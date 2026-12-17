@@ -1,5 +1,5 @@
 //! 記録計の側のタグごとの積算の設定（#1306 段 2b ②、2026-12-06 オーナー決定。
-//! docs/chronogazer/historian-archive-design.md §5「段 2b の規則」）。
+//! docs/historian/historian-archive-design.md §5「段 2b の規則」）。
 //!
 //! ヒストリアンの集計（`banto-tarchive`）は設定に依らない統計だけを持ち、積算の
 //! 見方は読み手がこの設定を当てて決める。設定は自分の DB の
