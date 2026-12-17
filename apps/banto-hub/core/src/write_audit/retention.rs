@@ -23,7 +23,8 @@
 //!   残る行だけの束で 0 行になって早く止まる）。
 //! - 日数の軸は `idx_hub_write_audit_ts` を、行数の軸は主キーの範囲を使う。行数は「新しい順に N 行を
 //!   残す境界の id」を回の初めに 1 回だけ引き、`COUNT(*)` を束ごとに走らせない。
-//! - **止め方は合図**（[`RetentionTask`]）。`abort` はしない（DB を触る背景タスク。sqlx が接続を
+//! - **止め方は合図**（[`RetentionTask`]、実体は `crate::background_task::SignalledTask`）。
+//!   `abort` はしない（DB を触る背景タスク。sqlx が接続を
 //!   開く途中で future を落とすと、その接続が pool の外で生き残る）。合図は周期の待ち・DB 操作と
 //!   操作の間・束の間の休みで見る。DB 操作の future は途中で落とさず、走っている 1 文は終わるまで待つ。
 //!   止まったときは、それまでに消した行数を普通に返す。
@@ -57,10 +58,10 @@ use banto_core::BantoError;
 use banto_tstore::Clock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use super::WriteAuditService;
+use crate::background_task::{next_tick_or_stop, sleep_or_stop, SignalledTask};
 use crate::hub_log::{log_err_line, log_line};
 use crate::settings::{
     SettingsService, StoredWriteAuditRetention, WriteAuditRetention, KEY_WRITE_AUDIT_PRUNE_CLOCK,
@@ -256,30 +257,13 @@ fn is_stopped(stop: Option<&watch::Receiver<bool>>) -> bool {
     stop.is_some_and(|rx| *rx.borrow())
 }
 
-/// 合図が出る（または送り手が無くなる）まで待つ。キャンセルしても安全。
-async fn stop_requested(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow_and_update() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
 /// 束の間の休み。合図で切り上げる（止まったなら `true`）。
 async fn pause_or_stop(stop: Option<&watch::Receiver<bool>>) -> bool {
     let Some(rx) = stop else {
         tokio::time::sleep(BATCH_PAUSE).await;
         return false;
     };
-    let mut rx = rx.clone();
-    tokio::select! {
-        biased;
-        () = stop_requested(&mut rx) => true,
-        () = tokio::time::sleep(BATCH_PAUSE) => false,
-    }
+    sleep_or_stop(rx, BATCH_PAUSE).await
 }
 
 /// 1 回の剪定の内容。回の初めに決め、途中で変えない。
@@ -645,52 +629,21 @@ impl RetentionPruner {
     }
 }
 
-/// 動いている剪定のタスク（[`spawn`]）。止めるのは合図（[`Self::signal_stop`]）で、`abort` しない
-/// （DB を触る背景タスク、docs/implementation-checklist.md §5）。`Drop` も合図を送るだけで、
-/// 待たない（終わりを待つなら [`Self::stop_and_join`]）。
-pub struct RetentionTask {
-    stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
-}
-
-impl RetentionTask {
-    /// 止める合図を出す（待たない）。
-    pub fn signal_stop(&self) {
-        let _ = self.stop.send(true);
-    }
-
-    /// 合図を出し、タスクの終わりを `limit` まで待つ。待ちきれなければ `false`
-    /// （タスクは `abort` せず、handle はこの値に残す。呼び出し側はログに残すだけでよい）。
-    pub async fn stop_and_join(&mut self, limit: Duration) -> bool {
-        self.signal_stop();
-        tokio::time::timeout(limit, &mut self.task).await.is_ok()
-    }
-}
-
-impl Drop for RetentionTask {
-    fn drop(&mut self) {
-        self.signal_stop();
-    }
-}
+/// 動いている剪定のタスク（[`spawn`]）。止めるのは合図で、`abort` しない
+/// （DB を触る背景タスク、docs/implementation-checklist.md §5）。
+pub type RetentionTask = SignalledTask;
 
 /// 専用の周期タスク。最初の回は起動直後にこのタスクの中で走る。止めるのは
 /// [`RetentionTask`] の合図（`abort` しない）。
 pub fn spawn(pruner: RetentionPruner) -> RetentionTask {
     let mut pruner = pruner;
-    let (stop, mut stop_rx) = watch::channel(false);
-    let task = tokio::spawn(async move {
+    SignalledTask::spawn(move |mut stop_rx| async move {
         let mut interval = tokio::time::interval(PRUNE_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                () = stop_requested(&mut stop_rx) => return,
-                _ = interval.tick() => {}
-            }
+        while next_tick_or_stop(&mut interval, &mut stop_rx).await {
             pruner.run_once_until(Some(&stop_rx)).await;
         }
-    });
-    RetentionTask { stop, task }
+    })
 }
 
 #[cfg(test)]
@@ -968,47 +921,74 @@ mod tests {
         assert_eq!(ids(&pool).await, vec![next]);
     }
 
-    /// 剪定と並行した `insert_pending`/`set_result` は失敗しない（実ファイルの SQLite）。
-    /// 時間の絶対値では判定しない。
+    /// 剪定と並行した `insert_pending`/`set_result` は失敗しない（実ファイルの SQLite）。書込みは
+    /// 剪定が終わるまで続け、剪定の間に進んだことを確かめる。剪定の側は書込みに負けてロックを
+    /// 取れないことがある（SQLite のロック待ちは先着順ではなく、遅いディスクでは `busy_timeout` を
+    /// 過ぎる。製品では次の回に回す）ので、回数の上限つきでやり直す。
     #[tokio::test]
     async fn concurrent_writes_do_not_fail_during_a_prune() {
+        const OLD_ROWS: i64 = 20_000;
+        const PRUNE_ATTEMPTS: usize = 5;
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::init_db(dir.path().join("hub.sqlite3"))
             .await
             .expect("init_db");
         let svc = WriteAuditService::new(pool.clone());
         sqlx::query(
-            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5000) \
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < ?) \
              INSERT INTO hub_write_audit \
                (ts, channel, api_key_id, tag_id, external_name_snapshot, action, result) \
              SELECT datetime('now', '-200 days'), 'rest', 1, 1, 'x', 'write', 'ok' FROM c",
         )
+        .bind(OLD_ROWS)
         .execute(&pool)
         .await
         .unwrap();
         let guard = svc.max_id().await.unwrap().unwrap();
 
+        let (stop, stopped) = watch::channel(false);
+        let (written_tx, mut written) = watch::channel(0i64);
         let writer = {
             let svc = svc.clone();
             tokio::spawn(async move {
-                for _ in 0..200 {
+                while !*stopped.borrow() {
                     let id = svc.insert_pending(&row()).await.expect("insert_pending");
                     svc.set_result(id, WriteAuditResult::Ok, None)
                         .await
                         .expect("set_result");
+                    written_tx.send_modify(|n| *n += 1);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             })
         };
-        let pruned = svc.prune_retention(Some(90), None, guard).await.unwrap();
-        writer.await.unwrap();
+        // 1 件書けてから始める（`change_seq` 最大が新しい行に移り、古い行は全部が対象になる）。
+        written.wait_for(|n| *n > 0).await.expect("the writer runs");
 
-        // 5,000 行のうち `change_seq` 最大の行は書込みの挿入で動くので、全部が消える。
-        assert_eq!(pruned, 5000);
+        let before = *written.borrow();
+        let mut last_error = None;
+        for _ in 0..PRUNE_ATTEMPTS {
+            last_error = match svc.prune_retention(Some(90), None, guard).await {
+                Ok(_) => None,
+                Err(err) if err.to_string().contains("database is locked") => Some(err),
+                Err(err) => panic!("prune: {err}"),
+            };
+            if last_error.is_none() {
+                break;
+            }
+        }
+        let during = *written.borrow() - before;
+        stop.send(true).unwrap();
+        writer.await.expect("the writes do not fail");
+        if let Some(err) = last_error {
+            panic!("the prune got no lock in {PRUNE_ATTEMPTS} attempts: {err}");
+        }
+        assert!(during > 0, "no write finished while the prune was running");
+
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_write_audit")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(left, 200);
+        assert_eq!(left, *written.borrow(), "only the new rows are left");
         pool.close().await;
     }
 
@@ -1212,19 +1192,6 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert_eq!(ids(&pool).await.len(), 3);
-    }
-
-    /// `Drop` も止める合図を送る（タスクは自分で終わる。abort はしない）。
-    #[tokio::test]
-    async fn dropping_the_task_handle_sends_the_stop_signal() {
-        let (svc, pool) = service().await;
-        let mut task = spawn(pruner(&svc, &pool, Ok(None)).await);
-        let inner = std::mem::replace(&mut task.task, tokio::spawn(async {}));
-        drop(task);
-        tokio::time::timeout(Duration::from_secs(10), inner)
-            .await
-            .expect("the task ends after the drop")
-            .expect("not aborted, not panicked");
     }
 
     // --- 設定の変更（束の間）---

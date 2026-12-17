@@ -20,7 +20,11 @@
 //!
 //! 流し込みのきっかけは 3 つ: 起動時（`crate::runtime::HubRuntime::start` が
 //! マイグレーションの後に 1 回 `flush_spool` を呼ぶ）、監査の書き込みの成功、
-//! 定期実行（`spawn_spool_flusher`、既定 30 秒ごと）。
+//! 定期実行（[`spawn_flusher`]、`SpoolConfig::flush_interval`（既定 30 秒）ごと）。
+//!
+//! 定期実行は banto の `AuditLogService::spawn_spool_flusher` を使わず Hub の側で持つ。banto の
+//! ものは止める合図の口が無く `abort()` で止めるしかないが、流し込みは DB を触るので途中で
+//! 落とせない（`crate::background_task`）。公開の `flush_spool()` を周期で呼び、合図で止める。
 //!
 //! ## 置き場所
 //!
@@ -60,7 +64,12 @@
 
 use std::path::{Path, PathBuf};
 
+use std::time::Duration;
+
+use tokio::time::MissedTickBehavior;
+
 use crate::audit::{AuditLogService, SpoolConfig};
+use crate::background_task::{next_tick_or_stop, SignalledTask};
 use crate::db::Db;
 use crate::hub_log::log_err_line;
 
@@ -83,7 +92,7 @@ pub fn spool_dir(data_dir: &Path) -> PathBuf {
 /// （[`SpoolConfig::default`]: 3 秒・10,000 件・30 秒）。保留を開けなければ
 /// `[WARN]` をログに出して保留なしで返す（モジュール doc「作れなかったとき」）。
 ///
-/// 起動時の流し込み（`flush_spool`）と定期実行（`spawn_spool_flusher`）は
+/// 起動時の流し込み（`flush_spool`）と定期実行（[`spawn_flusher`]）は
 /// 呼び出し側（`crate::runtime::HubRuntime::start`）が行う。
 pub fn build_audit_service(db: Db, data_dir: &Path) -> AuditLogService {
     let dir = spool_dir(data_dir);
@@ -106,6 +115,32 @@ pub fn build_audit_service(db: Db, data_dir: &Path) -> AuditLogService {
     }
 }
 
+/// 監査の保留の定期の流し込み（既定の周期）。止めるのは合図（`abort` しない）。
+pub fn spawn_flusher(audit: &AuditLogService) -> SignalledTask {
+    spawn_flusher_every(audit, SpoolConfig::default().flush_interval)
+}
+
+/// [`spawn_flusher`] の周期を指定する版。最初の即時の tick は捨てる（起動時の流し込みは
+/// 呼び出し側が済ませる）。保留の無い構成では `flush_spool` が何もしないので、そのまま回す。
+/// `flush_spool` の中は、流し込んだ件数・中断をログに出す（banto の `flush_locked`）ので、
+/// ここは `Err`（保留ディレクトリを読めない）だけを出す。banto の `flush_spool_if_idle` と同じ文言。
+/// 走っている流し込みは途中で落とさない。
+pub fn spawn_flusher_every(audit: &AuditLogService, period: Duration) -> SignalledTask {
+    let audit = audit.clone();
+    SignalledTask::spawn(move |mut stop| async move {
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tick.tick().await; // 最初の tick は即時
+        while next_tick_or_stop(&mut tick, &mut stop).await {
+            if let Err(err) = audit.flush_spool().await {
+                log_err_line(&format!(
+                    "banto: 監査ログの保留分を流し込めませんでした: {err}"
+                ));
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,10 +152,6 @@ mod tests {
         let audit = build_audit_service(Db::Sqlite(pool), dir.path());
         assert!(dir.path().join(SPOOL_DIR_NAME).is_dir());
         assert_eq!(audit.spool_backlog().count, 0);
-        assert!(audit.spawn_spool_flusher().is_some_and(|h| {
-            h.abort();
-            true
-        }));
     }
 
     /// 保留ディレクトリを作れない（同名のファイルがある）ときは、起動を
@@ -134,6 +165,69 @@ mod tests {
         std::fs::write(dir.path().join(SPOOL_DIR_NAME), b"not a directory").unwrap();
         let pool = crate::db::init_db_memory().await.unwrap();
         let audit = build_audit_service(Db::Sqlite(pool), dir.path());
-        assert!(audit.spawn_spool_flusher().is_none(), "no spool");
+        assert!(audit.spool_backlog().count == 0, "no spool");
+    }
+
+    /// 保留ファイルが定期の回で DB に入り、合図で止まる。
+    #[tokio::test]
+    async fn the_periodic_flush_writes_spooled_entries_and_stops_on_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::init_db_memory().await.unwrap();
+        let audit = build_audit_service(Db::Sqlite(pool.clone()), dir.path());
+        // INSERT を失敗させて保留へ回す（表を一時的に改名）。
+        sqlx::query("ALTER TABLE audit_log RENAME TO audit_log_away")
+            .execute(&pool)
+            .await
+            .unwrap();
+        audit
+            .record(crate::audit::AuditEntry {
+                actor_username: Some("t"),
+                actor_id: None,
+                actor_uid: None,
+                actor_role: None,
+                actor_kind: None,
+                action: "spool_test",
+                resource: "test",
+                entity_id: None,
+                detail: None,
+                origin: "rest",
+                result: "ok",
+            })
+            .await;
+        assert_eq!(audit.spool_backlog().count, 1, "the entry was spooled");
+        sqlx::query("ALTER TABLE audit_log_away RENAME TO audit_log")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut task = spawn_flusher_every(&audit, Duration::from_millis(20));
+        let count = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'spool_test'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while count().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the spooled entry reaches the DB");
+        assert!(task.stop_and_join(Duration::from_secs(10)).await);
+        pool.close().await;
+        assert!(pool.is_closed());
+    }
+
+    /// 保留が無い構成でも回り、合図で止まる。
+    #[tokio::test]
+    async fn the_flusher_without_a_spool_stops_on_signal() {
+        let pool = crate::db::init_db_memory().await.unwrap();
+        let audit = AuditLogService::new(Db::Sqlite(pool));
+        let mut task = spawn_flusher_every(&audit, Duration::from_millis(5));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(task.stop_and_join(Duration::from_secs(10)).await);
     }
 }

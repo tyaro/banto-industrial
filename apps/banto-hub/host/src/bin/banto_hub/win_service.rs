@@ -109,8 +109,9 @@
 //!     書き直す。見張りと同じく、Hub を止める前・緩める前に必ず止める。環境変数で TLS を
 //!     設定したとき・TLS 無しで起動したときは立てない。
 //!
-//! STOP（設定モードへ）: Hub を止めて設定 DB を閉じる（`shutdown_and_report`。閉じ切れなければ
-//! 緩めずに 5）→ tokio ランタイムを Stopped の報告の前に終える（上限 [`RUNTIME_SHUTDOWN_WAIT`]。
+//! STOP（設定モードへ）: Hub を止めて設定 DB を閉じる（`shutdown_and_report`。閉じ切れないか、
+//! ファイル・DB を扱うタスクが残れば緩めずに 5）→
+//! tokio ランタイムを Stopped の報告の前に終える（上限 [`RUNTIME_SHUTDOWN_WAIT`]。
 //! 終わらなければ緩めずに 5）→ 最後の行「緩め始めます」→ サービスログを閉じる → `relax_tree`
 //! → 0／5。**PRESHUTDOWN（OS の終了）・異常終了では緩めない**（運用モードは再起動をまたいで
 //! 続き、次の開始は記録の相手で締め直して動く）。
@@ -145,8 +146,8 @@ use banto_hub_core::profile_mode::{
     plan_relax_only, preshutdown_keeps_tight_line, record_unusable_line, redirection_guard_line,
     relax_allowed_after_shutdown, relax_back_begin_line, relax_begin_line, relax_only_begin_line,
     relax_only_left_tight_line, relax_only_nothing_line, runtime_still_busy_keeps_tight_line,
-    scan_refused_lines, tampered_line, unknown_start_arg_line, OwnersPlan, RelaxOnlyPlan,
-    StartArgs,
+    scan_refused_lines, tampered_line, tasks_not_finished_keeps_tight_line, unknown_start_arg_line,
+    OwnersPlan, RelaxOnlyPlan, StartArgs,
 };
 use banto_hub_core::profile_owners::owners_location;
 use banto_hub_core::profile_paths::{
@@ -634,6 +635,9 @@ pub(crate) struct HubProgram {
     /// 失敗では、設定 DB も閉じ終えられなかった `HubStartError::DbLeftOpen` として扱う）。
     #[cfg(test)]
     fake_db_not_closed: std::sync::atomic::AtomicBool,
+    /// テスト専用: `shutdown_and_report` の `tasks_finished` を `false` に偽る。
+    #[cfg(test)]
+    fake_tasks_not_finished: std::sync::atomic::AtomicBool,
 }
 
 /// [`HubProgram::new`] に渡す部品の組（本番とテストで差し替える物）。
@@ -710,6 +714,8 @@ impl HubProgram {
             tls_recheck_interval: SERVICE_TLS_RECHECK_INTERVAL,
             #[cfg(test)]
             fake_db_not_closed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fake_tasks_not_finished: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -827,7 +833,7 @@ impl HubProgram {
         mut engine: Engine,
         stopping: bool,
     ) -> Result<(), u32> {
-        let db_closed = match engine.hub.take() {
+        let (db_closed, tasks_finished) = match engine.hub.take() {
             Some(hub) => {
                 let report = engine.runtime.block_on(hub.shutdown_and_report());
                 #[cfg(test)]
@@ -836,11 +842,16 @@ impl HubProgram {
                         && !self
                             .fake_db_not_closed
                             .load(std::sync::atomic::Ordering::SeqCst),
+                    tasks_finished: report.tasks_finished
+                        && !self
+                            .fake_tasks_not_finished
+                            .load(std::sync::atomic::Ordering::SeqCst),
                 };
-                report.db_closed
+                (report.db_closed, report.tasks_finished)
             }
-            // 起動の失敗で閉じ切れなかった分（握りはプロセスの終わりまで残っている）。
-            None => !engine.db_left_open,
+            // 起動の失敗で閉じ切れなかった分（握りはプロセスの終わりまで残っている）。背景の
+            // タスクは、失敗しうる起動手順がすべて済んでから起こすので残らない。
+            None => (!engine.db_left_open, true),
         };
         if db_closed {
             self.say(DB_CLOSED_LINE);
@@ -859,11 +870,13 @@ impl HubProgram {
         if runtime_finished {
             self.say(RUNTIME_FINISHED_LINE);
         }
-        if relax_allowed_after_shutdown(db_closed, runtime_finished) {
+        if relax_allowed_after_shutdown(db_closed, tasks_finished, runtime_finished) {
             return Ok(());
         }
         if !db_closed {
             self.say(&db_not_closed_keeps_tight_line());
+        } else if !tasks_finished {
+            self.say(&tasks_not_finished_keeps_tight_line());
         } else {
             self.say(&runtime_still_busy_keeps_tight_line(
                 self.runtime_shutdown_wait,

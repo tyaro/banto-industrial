@@ -469,10 +469,22 @@ impl TsWriter {
         retention_days: u32,
         today: LocalDate,
     ) -> Result<PruneReport, TstoreError> {
+        self.prune_files_until(retention_days, today, &|| false)
+            .await
+    }
+
+    /// [`Self::prune_files`] の、日付ファイルの間で止められる版
+    /// （[`DataPlace::prune_files_until`]）。`stop` は書き手のロックの下で同期に呼ぶ。
+    pub async fn prune_files_until(
+        &self,
+        retention_days: u32,
+        today: LocalDate,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PruneReport, TstoreError> {
         let inner = self.inner.lock().await;
         inner
             .place
-            .prune_files(retention_days, today, &inner.pinned_dates())
+            .prune_files_until(retention_days, today, &inner.pinned_dates(), stop)
     }
 
     /// Run an alternative directory-backed prune while holding the same
