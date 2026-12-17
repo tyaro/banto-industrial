@@ -12,6 +12,8 @@
 //!   握ったフォルダの実装 [`archive::ManagedArchiveDir`]。
 //! - [`retention`]: 保持期間の掃除の常駐ループ（日付が変わるたびに 1 回）と、止め方
 //!   （abort せず、合図で止めて終わりを待つ。A1 の排他をタスクが持つ [`retention::spawn_holding`]）。
+//! - [`events`]: 出来事の正本の DB（#1554 H2）。値とは別に長く残す、専用の SQLite 1 つ。まだ
+//!   どこにも配線していない。
 //!
 //! ## ホストから受けるもの（継ぎ目）
 //!
@@ -20,20 +22,23 @@
 //! - 置き場の持ち主 [`StoreOwner`]: 時系列データの置き場の持ち主（収集サービス）。置き場・書き手が開いている日付・
 //!   書き手のロックの下での判定つきの片付けを、この trait の 3 つのメソッドで受ける。
 //! - 保持日数の読み口 [`retention::RetentionDays`]: 今の保持日数を読む口（掃除のたびに 1 回）。
-//! - 時計 `Arc<dyn banto_tstore::Clock>`（[`archive::run`]・[`retention::run`]）。本番は `SystemClock`。
+//! - 時計 `Arc<dyn banto_tstore::Clock>`（[`archive::run`]・[`retention::run`]・
+//!   [`events::EventStore::open`]）。本番は `SystemClock`。
 //! - 止める合図（`tokio::sync::watch`）と、排他を持たせる `hold`（[`retention::spawn_holding`]）。
 //!
 //! ## 依存しないもの
 //!
 //! Hub（banto-hub・banto-tagclient）、ドライバ（banto-driver-*・banto-plc）、設定 DB（sqlx の
 //! 設定のテーブル）、banto の `*-services`・認証。置き場の banto-tstore、書き出しの共通部品の
-//! banto-tarchive、握ったフォルダの banto-safe-root だけを使う。
+//! banto-tarchive、握ったフォルダの banto-safe-root、プロセス間の排他の banto-instance-lock だけを
+//! 使う。sqlx は出来事の正本（[`events`]）のためだけに使う。
 
 use std::future::Future;
 
 use banto_tstore::{DataFileInfo, DataPlace, LocalDate, PruneAction, PruneReport, TstoreError};
 
 pub mod archive;
+pub mod events;
 pub mod retention;
 
 #[cfg(any(test, feature = "test-support"))]

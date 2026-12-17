@@ -1,0 +1,426 @@
+//! 書き手・外の書き手の履歴・欠け。日の版に効く表なので、書くのはこのモジュールの関数だけ。
+
+use banto_tstore::LocalDate;
+use sqlx::sqlite::{SqliteConnection, SqliteRow};
+use sqlx::Row;
+
+use super::types::check_time;
+use super::{
+    write, Appended, EventRejection, EventStore, EventStoreError, FeedCommit, FeedState, GapRange,
+    NewGap, Now,
+};
+
+impl EventStore {
+    /// 書き手を使い始める（警報サーバーは履歴ではなく設備ごとに 1 つ）。既に使っていれば名前だけを
+    /// 合わせる。やめた書き手なら、やめた日を消して続きとして使う（間の日も有効になる）。
+    pub async fn register_producer(
+        &self,
+        producer: &str,
+        label: &str,
+    ) -> Result<(), EventStoreError> {
+        if producer.is_empty() {
+            return Err(EventStoreError::InvalidInput("書き手の id が空です".into()));
+        }
+        let mut tx = self.begin().await?;
+        let now = super::read_clock(self.clock.as_ref())?;
+        register(&mut tx, producer, label, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 書き手を使うのをやめる。今日が最後の日になる。既にやめていれば何もしない。
+    pub async fn retire_producer(&self, producer: &str) -> Result<(), EventStoreError> {
+        let mut tx = self.begin().await?;
+        let now = super::read_clock(self.clock.as_ref())?;
+        require_producer(&mut tx, producer).await?;
+        sqlx::query(
+            "UPDATE event_producers SET last_day = MAX(first_day, ?) \
+             WHERE producer = ? AND last_day IS NULL",
+        )
+        .bind(now.today().to_yyyymmdd())
+        .bind(producer)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 欠けを残し、範囲の中で行のある日の版を進める（行の無い日は作らない）。全く同じ欠けが既に
+    /// 在れば何もしない（送り直しで増やさない）。
+    pub async fn write_gap(&self, gap: &NewGap) -> Result<(), EventStoreError> {
+        let mut tx = self.begin().await?;
+        let now = super::read_clock(self.clock.as_ref())?;
+        insert_gap(&mut tx, gap, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 書き手の、開いている履歴（引き取りを続きから始めるため）。
+    pub async fn open_feed(&self, producer: &str) -> Result<Option<FeedState>, EventStoreError> {
+        let mut conn = self.pool.acquire().await?;
+        find_open_feed(&mut conn, producer).await
+    }
+
+    /// 外の書き手の履歴を始める。同じ履歴が開いていれば、それをそのまま返す（`cursor` は見ない）。
+    /// 別の履歴が開いていれば断る（先に [`EventStore::close_feed`]）。
+    pub async fn start_feed(
+        &self,
+        producer: &str,
+        history_id: &str,
+        cursor: Option<i64>,
+    ) -> Result<FeedState, EventStoreError> {
+        let mut tx = self.begin().await?;
+        let now = super::read_clock(self.clock.as_ref())?;
+        require_producer(&mut tx, producer).await?;
+        if let Some(open) = find_open_feed(&mut tx, producer).await? {
+            if open.history_id == history_id {
+                return Ok(open);
+            }
+            return Err(EventStoreError::AnotherFeedOpen {
+                feed_id: open.feed_id,
+                history_id: open.history_id,
+            });
+        }
+        let row = sqlx::query(
+            "INSERT INTO event_feeds (producer, history_id, cursor, started_at_ms) \
+             VALUES (?, ?, ?, ?) RETURNING *",
+        )
+        .bind(producer)
+        .bind(history_id)
+        .bind(cursor)
+        .bind(now.ms)
+        .fetch_one(&mut *tx)
+        .await?;
+        let feed = read_feed(&row)?;
+        tx.commit().await?;
+        Ok(feed)
+    }
+
+    /// 取った 1 回分（出来事・カーソル・取り終えた日・欠け）を 1 つのトランザクションで確定する。
+    ///
+    /// 断った出来事の扱いは [`EventStore::append`] と同じで、**残りとカーソルは進む**（1 件のために
+    /// 引き取りを止めない）。呼ぶ側は結果を見ること。書き手が履歴と違う出来事・欠けや、正しくない
+    /// 欠け・カーソル・日は、全部を断る。
+    pub async fn advance_feed(
+        &self,
+        feed_id: i64,
+        commit: &FeedCommit,
+    ) -> Result<Vec<Result<Appended, EventRejection>>, EventStoreError> {
+        self.commit_feed(feed_id, commit, None).await
+    }
+
+    /// 履歴を閉じる（相手の履歴が作り直された・使うのをやめた）。最後の 1 回分と欠けも一緒に
+    /// 確定する。
+    pub async fn close_feed(
+        &self,
+        feed_id: i64,
+        last: &FeedCommit,
+        reason: &str,
+    ) -> Result<Vec<Result<Appended, EventRejection>>, EventStoreError> {
+        self.commit_feed(feed_id, last, Some(reason)).await
+    }
+
+    async fn commit_feed(
+        &self,
+        feed_id: i64,
+        commit: &FeedCommit,
+        close_reason: Option<&str>,
+    ) -> Result<Vec<Result<Appended, EventRejection>>, EventStoreError> {
+        let mut tx = self.begin().await?;
+        let now = super::read_clock(self.clock.as_ref())?;
+        let row =
+            sqlx::query("SELECT * FROM event_feeds WHERE feed_id = ? AND closed_at_ms IS NULL")
+                .bind(feed_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(EventStoreError::FeedNotOpen(feed_id))?;
+        let feed = read_feed(&row)?;
+        let events = commit.events.iter().map(|e| &e.producer);
+        let gaps = commit.gaps.iter().map(|g| &g.producer);
+        if let Some(other) = events.chain(gaps).find(|p| **p != feed.producer) {
+            return Err(EventStoreError::InvalidInput(format!(
+                "書き手 {other} は、この履歴の書き手（{}）ではありません",
+                feed.producer
+            )));
+        }
+        if let (Some(current), Some(given)) = (feed.cursor, commit.cursor) {
+            if given < current {
+                return Err(EventStoreError::CursorWentBack { current, given });
+            }
+        }
+
+        let results = write::append_all(&mut tx, &commit.events, now).await?;
+        for gap in &commit.gaps {
+            insert_gap(&mut tx, gap, now).await?;
+        }
+        if let Some(day) = commit.complete_through_day {
+            complete_through(&mut tx, &feed, day, now).await?;
+        }
+        sqlx::query(
+            "UPDATE event_feeds SET cursor = COALESCE(?1, cursor), close_reason = ?2, \
+               closed_at_ms = CASE WHEN ?2 IS NULL THEN NULL ELSE ?3 END \
+             WHERE feed_id = ?4",
+        )
+        .bind(commit.cursor)
+        .bind(close_reason)
+        .bind(now.ms)
+        .bind(feed_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        write::log_conflicts(&commit.events, &results);
+        Ok(results)
+    }
+}
+
+pub(super) async fn producer_exists(
+    conn: &mut SqliteConnection,
+    producer: &str,
+) -> Result<bool, EventStoreError> {
+    let found = sqlx::query("SELECT 1 FROM event_producers WHERE producer = ?")
+        .bind(producer)
+        .fetch_optional(conn)
+        .await?;
+    Ok(found.is_some())
+}
+
+async fn require_producer(
+    conn: &mut SqliteConnection,
+    producer: &str,
+) -> Result<(), EventStoreError> {
+    if producer_exists(conn, producer).await? {
+        Ok(())
+    } else {
+        Err(EventRejection::UnknownProducer(producer.into()).into())
+    }
+}
+
+/// 書き手を足すか、使い直す。新しく有効になる日（足すなら今日から、使い直すならやめた日の次から。
+/// 使い始めの日が今日より後なら、今日から使い始めた日の手前まで）の版を進める。使い始めの日が今日
+/// より後なのは、時計が先へ飛んでいたときに登録した場合で、今日に直す。
+pub(super) async fn register(
+    conn: &mut SqliteConnection,
+    producer: &str,
+    label: &str,
+    now: Now,
+) -> Result<(), EventStoreError> {
+    let today = now.today().to_yyyymmdd();
+    let found = sqlx::query("SELECT first_day, last_day FROM event_producers WHERE producer = ?")
+        .bind(producer)
+        .fetch_optional(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO event_producers (producer, label, first_day) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (producer) DO UPDATE SET label = excluded.label, last_day = NULL, \
+           first_day = MIN(first_day, excluded.first_day)",
+    )
+    .bind(producer)
+    .bind(label)
+    .bind(&today)
+    .execute(&mut *conn)
+    .await?;
+    let newly_active = match found {
+        None => {
+            sqlx::query("UPDATE event_days SET version = version + 1 WHERE day >= ?1").bind(&today)
+        }
+        Some(row) => {
+            let old_first: String = row.try_get(0)?;
+            let last_day: Option<String> = row.try_get(1)?;
+            if last_day.is_none() && old_first <= today {
+                return Ok(());
+            }
+            sqlx::query(
+                "UPDATE event_days SET version = version + 1 \
+                 WHERE day >= ?1 AND (day < ?2 OR (?3 IS NOT NULL AND day > ?3))",
+            )
+            .bind(&today)
+            .bind(old_first)
+            .bind(last_day)
+        }
+    };
+    newly_active.execute(conn).await?;
+    Ok(())
+}
+
+/// 欠けを残し、範囲の中で行のある日の版を進める。
+pub(super) async fn insert_gap(
+    conn: &mut SqliteConnection,
+    gap: &NewGap,
+    now: Now,
+) -> Result<(), EventStoreError> {
+    let invalid = EventStoreError::InvalidInput;
+    require_producer(conn, &gap.producer).await?;
+    if gap.count.is_some_and(|count| count < 0) {
+        return Err(invalid("欠けの件数が負です".into()));
+    }
+    let (first_day, last_day, seq, ms) = match gap.range {
+        GapRange::Time { from_ms, to_ms } => {
+            check_time("欠けの始まり", from_ms).map_err(invalid)?;
+            check_time("欠けの終わり", to_ms).map_err(invalid)?;
+            let (from, to) = (from_ms.min(to_ms), from_ms.max(to_ms));
+            (now.day_of(from), now.day_of(to), None, Some((from, to)))
+        }
+        GapRange::Days {
+            first_day,
+            last_day,
+            seq,
+        } => {
+            check_day(first_day)?;
+            check_day(last_day)?;
+            let seq = seq.map(|(a, b)| (a.min(b), a.max(b)));
+            (first_day.min(last_day), first_day.max(last_day), seq, None)
+        }
+    };
+    let (first_day, last_day) = (first_day.to_yyyymmdd(), last_day.to_yyyymmdd());
+    let inserted = sqlx::query(
+        "INSERT INTO event_gaps (producer, reason, first_day, last_day, from_seq, to_seq, \
+           from_ms, to_ms, missing_count, recorded_at_ms) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 \
+         WHERE NOT EXISTS (SELECT 1 FROM event_gaps WHERE first_day = ?3 AND last_day = ?4 \
+           AND producer = ?1 AND reason = ?2 AND from_seq IS ?5 AND to_seq IS ?6 \
+           AND from_ms IS ?7 AND to_ms IS ?8 AND missing_count IS ?9)",
+    )
+    .bind(&gap.producer)
+    .bind(gap.reason.as_str())
+    .bind(&first_day)
+    .bind(&last_day)
+    .bind(seq.map(|s| s.0))
+    .bind(seq.map(|s| s.1))
+    .bind(ms.map(|m| m.0))
+    .bind(ms.map(|m| m.1))
+    .bind(gap.count)
+    .bind(now.ms)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted > 0 {
+        sqlx::query("UPDATE event_days SET version = version + 1 WHERE day BETWEEN ? AND ?")
+            .bind(first_day)
+            .bind(last_day)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 取り終えた日を進め、新しく取り終えた日の版を進める。書き手が取り終えた日は、その書き手の履歴
+/// （閉じた物も含む）の中でいちばん後の日とみなす。履歴が作り直されて新しい行が前の日からたどり
+/// 直しても、既に取り終えた日の版は進まない。書き手を使い始める前の日も進まない。
+///
+/// 今日以降の日が入っている行は、時計が先へ飛んでいたときの誤りなので、`day`（今日より前の残りの
+/// 最大のほうが後ならそれ）に直す。取り終えたことでなくなる日の版も進める。
+async fn complete_through(
+    conn: &mut SqliteConnection,
+    feed: &FeedState,
+    day: LocalDate,
+    now: Now,
+) -> Result<(), EventStoreError> {
+    check_day(day)?;
+    if day >= now.today() {
+        return Err(EventStoreError::InvalidInput(format!(
+            "まだ終わっていない日は取り終えられません: {}",
+            day.to_yyyymmdd()
+        )));
+    }
+    let today = now.today().to_yyyymmdd();
+    let day = day.to_yyyymmdd();
+    let max_all: Option<String> =
+        sqlx::query("SELECT MAX(complete_through_day) FROM event_feeds WHERE producer = ?")
+            .bind(&feed.producer)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get(0)?;
+    let good_max: Option<String> = sqlx::query(
+        "SELECT MAX(complete_through_day) FROM event_feeds WHERE producer = ?1 \
+           AND complete_through_day < ?2",
+    )
+    .bind(&feed.producer)
+    .bind(&today)
+    .fetch_one(&mut *conn)
+    .await?
+    .try_get(0)?;
+    let good_max = good_max.unwrap_or_default();
+    let new_max = day.clone().max(good_max.clone());
+    // 誤りの日（今日以降）まで取り終えたことになっていた分は、直すと取り終えていない日に戻る。
+    let wrong_max = max_all.filter(|m| *m >= today).unwrap_or_default();
+    sqlx::query(
+        "UPDATE event_days SET version = version + 1 \
+         WHERE (day <= ?1 \
+                AND day >= (SELECT first_day FROM event_producers WHERE producer = ?2) \
+                AND day > ?3) \
+            OR (day > ?4 AND day <= ?5)",
+    )
+    .bind(&day)
+    .bind(&feed.producer)
+    .bind(&good_max)
+    .bind(&new_max)
+    .bind(&wrong_max)
+    .execute(&mut *conn)
+    .await?;
+    if !wrong_max.is_empty() {
+        sqlx::query(
+            "UPDATE event_feeds SET complete_through_day = ?1 \
+             WHERE producer = ?2 AND complete_through_day >= ?3",
+        )
+        .bind(&new_max)
+        .bind(&feed.producer)
+        .bind(&today)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE event_feeds \
+         SET complete_through_day = MAX(COALESCE(complete_through_day, ''), ?) \
+         WHERE feed_id = ?",
+    )
+    .bind(&day)
+    .bind(feed.feed_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// 暦に在る、4 桁の年の日付か（`LocalDate` は月日の範囲を確かめない）。
+fn check_day(day: LocalDate) -> Result<(), EventStoreError> {
+    let in_calendar = (1..=9999).contains(&day.year)
+        && (1..=12).contains(&day.month)
+        && (1..=31).contains(&day.day)
+        && LocalDate::from_epoch_ms(day.to_days_since_epoch() * 86_400_000, 0) == day;
+    if in_calendar {
+        Ok(())
+    } else {
+        Err(EventStoreError::InvalidInput(format!(
+            "暦に無い日付です: {day:?}"
+        )))
+    }
+}
+
+async fn find_open_feed(
+    conn: &mut SqliteConnection,
+    producer: &str,
+) -> Result<Option<FeedState>, EventStoreError> {
+    sqlx::query("SELECT * FROM event_feeds WHERE producer = ? AND closed_at_ms IS NULL")
+        .bind(producer)
+        .fetch_optional(conn)
+        .await?
+        .map(|row| read_feed(&row))
+        .transpose()
+}
+
+fn read_feed(row: &SqliteRow) -> Result<FeedState, EventStoreError> {
+    let day: Option<String> = row.try_get("complete_through_day")?;
+    let complete_through_day = day
+        .map(|day| {
+            LocalDate::parse_yyyymmdd(&day)
+                .ok_or_else(|| EventStoreError::Corrupt(format!("取り終えた日が読めません: {day}")))
+        })
+        .transpose()?;
+    Ok(FeedState {
+        feed_id: row.try_get("feed_id")?,
+        producer: row.try_get("producer")?,
+        history_id: row.try_get("history_id")?,
+        cursor: row.try_get("cursor")?,
+        started_at_ms: row.try_get("started_at_ms")?,
+        complete_through_day,
+    })
+}
