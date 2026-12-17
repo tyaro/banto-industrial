@@ -922,7 +922,9 @@ mod tests {
     }
 
     /// 剪定と並行した `insert_pending`/`set_result` は失敗しない（実ファイルの SQLite）。
-    /// 時間の絶対値では判定しない。
+    /// 時間の絶対値では判定しない。剪定の側は、休みなく続く書込みに負けてロックを取れないことがある
+    /// （SQLite のロック待ちは先着順ではなく、遅いディスクでは `busy_timeout` を過ぎる）。製品では
+    /// ログに出して次の回に回すので、ここでもやり直す。
     #[tokio::test]
     async fn concurrent_writes_do_not_fail_during_a_prune() {
         let dir = tempfile::tempdir().unwrap();
@@ -952,11 +954,18 @@ mod tests {
                 }
             })
         };
-        let pruned = svc.prune_retention(Some(90), None, guard).await.unwrap();
+        loop {
+            match svc.prune_retention(Some(90), None, guard).await {
+                Ok(_) => break,
+                Err(err) if err.to_string().contains("database is locked") => {}
+                Err(err) => panic!("prune: {err}"),
+            }
+        }
         writer.await.unwrap();
+        // 書込みが入る前に剪定が終わっていると、`change_seq` 最大の古い行が 1 つ残る。書込みの後に
+        // もう一度剪定すれば、最大は新しい行に移っているので、古い 5,000 行は全部が消える。
+        svc.prune_retention(Some(90), None, guard).await.unwrap();
 
-        // 5,000 行のうち `change_seq` 最大の行は書込みの挿入で動くので、全部が消える。
-        assert_eq!(pruned, 5000);
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_write_audit")
             .fetch_one(&pool)
             .await
