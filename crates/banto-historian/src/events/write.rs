@@ -25,6 +25,8 @@ struct Stored {
 struct NewRow<'a> {
     event_id: Option<&'a str>,
     revision: i64,
+    /// 置き換える版（前の版）の `seq`。版 1 なら `None`。
+    replaces_seq: Option<i64>,
     producer: &'a str,
     producer_event_id: &'a str,
     day: LocalDate,
@@ -134,6 +136,7 @@ impl EventStore {
         let row = NewRow {
             event_id: Some(event_id),
             revision: latest + 1,
+            replaces_seq: Some(base.seq),
             producer: &next.producer,
             producer_event_id,
             day: base.day,
@@ -176,6 +179,7 @@ pub(super) async fn append_one(
     let row = NewRow {
         event_id: None,
         revision: 1,
+        replaces_seq: None,
         producer: &event.producer,
         producer_event_id: &event.producer_event_id,
         day: now.day_of(event.body.time_ms),
@@ -322,9 +326,9 @@ async fn insert(
         "INSERT INTO events (event_id, revision, producer, producer_event_id, category, kind, \
            time_ms, end_ms, day, recorded_at_ms, tag_key, tag_name, connection_key, \
            connection_name, level, value, limit_value, unit, text, actor_uid, actor_name, \
-           voided, payload, internal_detail) \
+           voided, payload, internal_detail, replaces_seq) \
          VALUES (COALESCE(?, lower(hex(randomblob(16)))), \
-           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          RETURNING seq, event_id",
     )
     .bind(row.event_id)
@@ -351,6 +355,7 @@ async fn insert(
     .bind(row.voided)
     .bind(body.payload.as_ref().map(|p| p.to_string()))
     .bind(&body.internal_detail)
+    .bind(row.replaces_seq)
     .fetch_one(conn)
     .await?;
     Ok(Appended {

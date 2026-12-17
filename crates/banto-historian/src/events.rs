@@ -18,6 +18,7 @@
 //! - `events` は追記だけ。直す・取り消すは次の版を足す。
 //! - 日の版（`event_days.version`）は、その日の出来事・欠け・取り終えた日・有効な書き手が変わると、
 //!   同じトランザクションで進む。行があるのは、出来事か [`EventStore::mark_alive`] のあった日だけ。
+//! - 読む関数（`read.rs`）は書き込みのロックを取らず、書く関数を待たせない。
 //! - DB を触る future は途中で捨てない（タスクを `abort()` しない）。
 //!
 //! ## 前回の異常終了
@@ -35,10 +36,16 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 use sqlx::{Row, Sqlite, Transaction};
 
 mod feed;
+mod read;
 mod schema;
 mod types;
 mod write;
 
+pub use read::{
+    DayActivity, DayCompletion, DayProducer, DayRecord, DayRecords, EventCursor, EventFilter,
+    EventGap, EventGaps, EventList, EventOrder, EventPage, EventPeriod, EventRecord, MAX_COUNT,
+    MAX_DAYS, MAX_PAGE,
+};
 pub use schema::SCHEMA_VERSION;
 pub use types::{
     Appended, EventBody, EventCategory, EventRejection, EventRevision, EventStoreError, EventVoid,
@@ -158,19 +165,24 @@ impl EventStore {
         drop(held);
     }
 
-    /// 生きている印（1 分ごと）。今日の「動いていた時間」を進め、無ければ今日の行を作る。日の版は
-    /// 進めない。動いていた分は、最後の印より後の分が来たときだけ数えるので、時計が戻っている間は
+    /// 生きている印（1 分ごと）。今日の「動いていた時間」を進め、無ければ今日の行を作る。これでは
+    /// 日の版を進めない。動いていた分は、最後の印より後の分が来たときだけ数えるので、時計が戻っている間は
     /// 増えない。
     ///
     /// `confirmed_through_ms` は、**その時刻までの出来事と欠けを全部確定した**と呼ぶ側が言える時刻
     /// （言えなければ `None`）。今より先は今までとする。前の値より前でもそのまま入れる（戻すと
     /// 前回の異常終了の欠けが広がるだけで、時計が先へ飛んだ後に直ったときも欠けが今を越えない）。
+    ///
+    /// 今日より先まで延びている欠けがあれば、終わりを今までに縮める（元の範囲は控える）。縮めた欠けの
+    /// 書いた時刻が今以前になれば（時計が直れば）、元の範囲に戻す。掛かる日の版は進む。開いたときにも
+    /// 同じことをする。
     pub async fn mark_alive(
         &self,
         confirmed_through_ms: Option<i64>,
     ) -> Result<(), EventStoreError> {
         let mut tx = self.begin().await?;
         let now = read_clock(self.clock.as_ref())?;
+        feed::follow_clock_for_gaps(&mut tx, now).await?;
         sqlx::query(
             "INSERT INTO event_days (day, version, first_alive_ms, last_alive_ms, alive_minutes) \
              VALUES (?1, 1, ?2, ?2, 1) \
@@ -294,6 +306,7 @@ async fn begin_run(pool: &SqlitePool, clock: &dyn Clock) -> Result<(String, i64)
     let now = read_clock(clock)?;
     let store_id = schema::create_or_check(&mut tx, now.ms).await?;
     feed::register(&mut tx, LOCAL_PRODUCER, "この PC", now).await?;
+    feed::follow_clock_for_gaps(&mut tx, now).await?;
 
     let unsettled = sqlx::query(
         "SELECT run_id, opened_at_ms, confirmed_through_ms FROM event_runs \

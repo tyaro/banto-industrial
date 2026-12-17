@@ -314,16 +314,20 @@ struct GapRow<'a> {
     detail: Option<&'a str>,
 }
 
-/// 書き手の側の id がある欠けが在るか。索引 `event_gaps_by_event_id` で引く。
+/// 書き手の側の id がある欠けが在るか（時刻は、縮めてあれば元の時刻と比べる）。索引
+/// `event_gaps_by_event_id` で引く。
 pub(super) const GAP_EXISTS_BY_EVENT_ID: &str = "SELECT EXISTS (SELECT 1 FROM event_gaps \
      WHERE producer = ?1 AND producer_event_id = ?2 AND reason = ?3 AND detail IS ?4 \
-       AND from_ms IS ?5 AND to_ms IS ?6)";
+       AND COALESCE(original_from_ms, from_ms) IS ?5 \
+       AND COALESCE(original_to_ms, to_ms) IS ?6)";
 
-/// 全部の列が同じ欠けが在るか。索引 `event_gaps_by_day` で引く。
+/// 全部の列が同じ欠けが在るか（時計に合わせて縮めた欠けの仮の範囲とは同じとみなさない）。索引
+/// `event_gaps_by_day` で引く。
 pub(super) const GAP_EXISTS_BY_ALL: &str = "SELECT EXISTS (SELECT 1 FROM event_gaps \
      WHERE first_day = ?1 AND last_day = ?2 AND producer = ?3 AND reason = ?4 \
        AND from_seq IS ?5 AND to_seq IS ?6 AND from_ms IS ?7 AND to_ms IS ?8 \
-       AND missing_count IS ?9 AND producer_event_id IS ?10 AND detail IS ?11)";
+       AND missing_count IS ?9 AND producer_event_id IS ?10 AND detail IS ?11 \
+       AND original_last_day IS NULL)";
 
 /// 欠けの行を足す。同じ欠けが在れば何も書かず、版も進めない。
 ///
@@ -393,6 +397,86 @@ async fn insert_gap_row(
             .bind(&gap.last_day)
             .execute(conn)
             .await?;
+    }
+    Ok(())
+}
+
+/// 時計が先へ飛んでいた間に書いたとみなす欠けのうち、今日より先まで延びていて、まだ縮めていない物
+/// （索引 `event_gaps_by_recorded` で引く。普段は 0 件）。`?1` は今、`?2` は今日。
+pub(super) const FUTURE_GAPS: &str =
+    "g.recorded_at_ms > ?1 AND g.last_day > ?2 AND g.original_last_day IS NULL";
+
+/// 縮めてあって、書いた時刻が今以前になった欠け（索引 `event_gaps_by_shrunk` で引く。普段は 0 件）。
+/// `?1` は今。
+pub(super) const RESTORABLE_GAPS: &str =
+    "g.original_last_day IS NOT NULL AND g.recorded_at_ms <= ?1";
+
+/// 欠けの範囲を、今の時計に合わせる。
+///
+/// - [`FUTURE_GAPS`] は、終わりを今までに縮める（始まりが今より後なら、始まりも今にする）。元の範囲は
+///   `original_*` に控え、縮めた行は 2 度は縮めない。
+/// - [`RESTORABLE_GAPS`] は、控えた元の範囲に戻し、`original_*` を空にする。
+///
+/// どちらも、掛かる日（元の範囲と縮めた範囲、縮めるときは今日も）のうち行のある日の版を 1 回進める。
+/// 該当が無ければ何も書かない。時計が誤って過去へ戻った間は、正しく書いた欠けも縮むが、時計が直れば
+/// 戻る（event-store-design §9）。
+pub(super) async fn follow_clock_for_gaps(
+    conn: &mut SqliteConnection,
+    now: Now,
+) -> Result<(), EventStoreError> {
+    let today = now.today().to_yyyymmdd();
+    let (shrink, restore): (bool, bool) = {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM event_gaps g WHERE {FUTURE_GAPS}), \
+                    EXISTS (SELECT 1 FROM event_gaps g WHERE {RESTORABLE_GAPS})"
+        )))
+        .bind(now.ms)
+        .bind(&today)
+        .fetch_one(&mut *conn)
+        .await?;
+        (row.try_get(0)?, row.try_get(1)?)
+    };
+    if restore {
+        for statement in [
+            format!(
+                "UPDATE event_days SET version = version + 1 \
+                 WHERE EXISTS (SELECT 1 FROM event_gaps g WHERE {RESTORABLE_GAPS} \
+                   AND (event_days.day BETWEEN g.first_day AND g.last_day \
+                     OR event_days.day BETWEEN g.original_first_day AND g.original_last_day))"
+            ),
+            format!(
+                "UPDATE event_gaps AS g SET first_day = original_first_day, \
+                   last_day = original_last_day, from_ms = original_from_ms, \
+                   to_ms = original_to_ms, original_first_day = NULL, original_last_day = NULL, \
+                   original_from_ms = NULL, original_to_ms = NULL WHERE {RESTORABLE_GAPS}"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(now.ms)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    if shrink {
+        for statement in [
+            format!(
+                "UPDATE event_days SET version = version + 1 \
+                 WHERE day = ?2 OR EXISTS (SELECT 1 FROM event_gaps g \
+                   WHERE {FUTURE_GAPS} AND event_days.day BETWEEN g.first_day AND g.last_day)"
+            ),
+            format!(
+                "UPDATE event_gaps AS g SET original_first_day = first_day, \
+                   original_last_day = last_day, original_from_ms = from_ms, \
+                   original_to_ms = to_ms, from_ms = MIN(from_ms, ?1), to_ms = MIN(to_ms, ?1), \
+                   first_day = MIN(first_day, ?2), last_day = ?2 WHERE {FUTURE_GAPS}"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(now.ms)
+                .bind(&today)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     Ok(())
 }
@@ -534,7 +618,7 @@ async fn complete_through(
 }
 
 /// 暦に在る、4 桁の年の日付か（`LocalDate` は月日の範囲を確かめない）。
-fn check_day(day: LocalDate) -> Result<(), EventStoreError> {
+pub(super) fn check_day(day: LocalDate) -> Result<(), EventStoreError> {
     let in_calendar = (1..=9999).contains(&day.year)
         && (1..=12).contains(&day.month)
         && (1..=31).contains(&day.day)

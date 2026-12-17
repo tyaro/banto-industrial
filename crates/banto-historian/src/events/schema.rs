@@ -55,12 +55,24 @@ CREATE TABLE events (
     voided            INTEGER NOT NULL CHECK (voided IN (0, 1)),
     payload           TEXT,
     internal_detail   TEXT,
+    -- 置き換えた版（前の版）の `seq`。版 1 だけ空。
+    replaces_seq      INTEGER CHECK ((replaces_seq IS NULL) = (revision = 1)),
     UNIQUE (event_id, revision),
     UNIQUE (producer, producer_event_id, revision)
 );
-CREATE INDEX events_by_time ON events (time_ms, seq);
 CREATE INDEX events_by_day ON events (day, seq);
-CREATE INDEX events_by_tag ON events (tag_key, time_ms) WHERE tag_key IS NOT NULL;
+-- 読む口の枝（`read.rs`）。どれも `(time_ms, seq)` の順にたどれ、数えるだけなら表を読まない。
+CREATE INDEX events_by_time ON events (time_ms, seq, category, voided, kind);
+CREATE INDEX events_by_category ON events (category, time_ms, seq, voided);
+CREATE INDEX events_by_tag ON events (tag_key, time_ms, seq, voided) WHERE tag_key IS NOT NULL;
+CREATE INDEX events_by_connection ON events (connection_key, time_ms, seq, voided)
+    WHERE connection_key IS NOT NULL;
+CREATE INDEX events_by_outside_producer ON events (producer, time_ms, seq, voided)
+    WHERE producer <> 'local';
+CREATE INDEX events_by_span
+    ON events (MAX(time_ms, end_ms), MIN(time_ms, end_ms), time_ms) WHERE end_ms IS NOT NULL;
+-- 新しい版がある行を見分ける。
+CREATE UNIQUE INDEX events_replaced ON events (replaces_seq) WHERE replaces_seq IS NOT NULL;
 
 CREATE TABLE event_feeds (
     feed_id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,9 +100,17 @@ CREATE TABLE event_gaps (
     -- 断った出来事の、書き手の側の id と理由（`rejected` の欠けだけ）。
     producer_event_id TEXT,
     detail         TEXT,
-    recorded_at_ms INTEGER NOT NULL
+    recorded_at_ms INTEGER NOT NULL,
+    -- 時計が過去へ戻ったとき、先に書いた欠けを今までに縮める。縮める前の範囲（縮めていなければ全部 NULL）。
+    original_first_day TEXT,
+    original_last_day  TEXT,
+    original_from_ms   INTEGER,
+    original_to_ms     INTEGER
 );
 CREATE INDEX event_gaps_by_day ON event_gaps (first_day, last_day);
+CREATE INDEX event_gaps_by_recorded ON event_gaps (recorded_at_ms);
+CREATE INDEX event_gaps_by_shrunk ON event_gaps (recorded_at_ms)
+    WHERE original_last_day IS NOT NULL;
 CREATE INDEX event_gaps_by_event_id ON event_gaps (producer, producer_event_id)
     WHERE producer_event_id IS NOT NULL;
 
@@ -128,24 +148,31 @@ PRAGMA user_version = 1;
 ";
 
 /// 版 1 に在るはずの物（SQLite が自分で作る `sqlite_*` は除く）。欠けていれば壊れているとみなす。
-pub(super) const OBJECTS_V1: [&str; 17] = [
+pub(super) const OBJECTS_V1: [&str; 24] = [
     "event_days",
     "event_feeds",
     "event_feeds_one_open",
     "event_gaps",
     "event_gaps_by_day",
     "event_gaps_by_event_id",
+    "event_gaps_by_recorded",
+    "event_gaps_by_shrunk",
     "event_producers",
     "event_runs",
     "event_runs_unsettled",
     "event_store_meta",
     "events",
     "events_bump_day",
+    "events_by_category",
+    "events_by_connection",
     "events_by_day",
+    "events_by_outside_producer",
+    "events_by_span",
     "events_by_tag",
     "events_by_time",
     "events_no_delete",
     "events_no_update",
+    "events_replaced",
 ];
 
 /// 空なら作り、版 1 ならそのまま使う。正本の id を返す。呼ぶ側の `BEGIN IMMEDIATE` の中で呼ぶ。
