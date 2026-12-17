@@ -921,56 +921,74 @@ mod tests {
         assert_eq!(ids(&pool).await, vec![next]);
     }
 
-    /// 剪定と並行した `insert_pending`/`set_result` は失敗しない（実ファイルの SQLite）。
-    /// 時間の絶対値では判定しない。剪定の側は、休みなく続く書込みに負けてロックを取れないことがある
-    /// （SQLite のロック待ちは先着順ではなく、遅いディスクでは `busy_timeout` を過ぎる）。製品では
-    /// ログに出して次の回に回すので、ここでもやり直す。
+    /// 剪定と並行した `insert_pending`/`set_result` は失敗しない（実ファイルの SQLite）。書込みは
+    /// 剪定が終わるまで続け、剪定の間に進んだことを確かめる。剪定の側は書込みに負けてロックを
+    /// 取れないことがある（SQLite のロック待ちは先着順ではなく、遅いディスクでは `busy_timeout` を
+    /// 過ぎる。製品では次の回に回す）ので、回数の上限つきでやり直す。
     #[tokio::test]
     async fn concurrent_writes_do_not_fail_during_a_prune() {
+        const OLD_ROWS: i64 = 20_000;
+        const PRUNE_ATTEMPTS: usize = 5;
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::init_db(dir.path().join("hub.sqlite3"))
             .await
             .expect("init_db");
         let svc = WriteAuditService::new(pool.clone());
         sqlx::query(
-            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5000) \
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < ?) \
              INSERT INTO hub_write_audit \
                (ts, channel, api_key_id, tag_id, external_name_snapshot, action, result) \
              SELECT datetime('now', '-200 days'), 'rest', 1, 1, 'x', 'write', 'ok' FROM c",
         )
+        .bind(OLD_ROWS)
         .execute(&pool)
         .await
         .unwrap();
         let guard = svc.max_id().await.unwrap().unwrap();
 
+        let (stop, stopped) = watch::channel(false);
+        let (written_tx, mut written) = watch::channel(0i64);
         let writer = {
             let svc = svc.clone();
             tokio::spawn(async move {
-                for _ in 0..200 {
+                while !*stopped.borrow() {
                     let id = svc.insert_pending(&row()).await.expect("insert_pending");
                     svc.set_result(id, WriteAuditResult::Ok, None)
                         .await
                         .expect("set_result");
+                    written_tx.send_modify(|n| *n += 1);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             })
         };
-        loop {
-            match svc.prune_retention(Some(90), None, guard).await {
-                Ok(_) => break,
-                Err(err) if err.to_string().contains("database is locked") => {}
+        // 1 件書けてから始める（`change_seq` 最大が新しい行に移り、古い行は全部が対象になる）。
+        written.wait_for(|n| *n > 0).await.expect("the writer runs");
+
+        let before = *written.borrow();
+        let mut last_error = None;
+        for _ in 0..PRUNE_ATTEMPTS {
+            last_error = match svc.prune_retention(Some(90), None, guard).await {
+                Ok(_) => None,
+                Err(err) if err.to_string().contains("database is locked") => Some(err),
                 Err(err) => panic!("prune: {err}"),
+            };
+            if last_error.is_none() {
+                break;
             }
         }
-        writer.await.unwrap();
-        // 書込みが入る前に剪定が終わっていると、`change_seq` 最大の古い行が 1 つ残る。書込みの後に
-        // もう一度剪定すれば、最大は新しい行に移っているので、古い 5,000 行は全部が消える。
-        svc.prune_retention(Some(90), None, guard).await.unwrap();
+        let during = *written.borrow() - before;
+        stop.send(true).unwrap();
+        writer.await.expect("the writes do not fail");
+        if let Some(err) = last_error {
+            panic!("the prune got no lock in {PRUNE_ATTEMPTS} attempts: {err}");
+        }
+        assert!(during > 0, "no write finished while the prune was running");
 
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_write_audit")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(left, 200);
+        assert_eq!(left, *written.borrow(), "only the new rows are left");
         pool.close().await;
     }
 
