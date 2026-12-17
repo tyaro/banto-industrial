@@ -935,6 +935,7 @@ fn api_router_with_controller_mode(
         ))
         .merge(write_audit_router(
             write_audit.clone(),
+            SettingsService::new(Db::Sqlite(manager.pool())),
             audit.clone(),
             auth.clone(),
         ))

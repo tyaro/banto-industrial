@@ -60,6 +60,7 @@ GET /api/v1/values
 GET /api/v1/values/{tag}
 GET /api/v1/values/{tag}/read-now
 GET /api/values
+GET /api/write-audit/config
 POST /api/api-keys
 POST /api/api-keys/{id}/clear-trip
 POST /api/api-keys/{id}/revoke
@@ -122,3 +123,4 @@ PUT /api/store-settings
 PUT /api/tags/{id}
 PUT /api/ui-settings/{key}
 PUT /api/users/{id}
+PUT /api/write-audit/config

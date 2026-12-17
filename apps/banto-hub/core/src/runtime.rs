@@ -1094,6 +1094,21 @@ impl HubRuntime {
         });
         let controller = Arc::new(CollectionController::new(manager.clone()));
         let write_audit = WriteAuditService::new(pool.clone());
+        // #1546: 書込み監査の剪定の最初の guard（`MAX(id)`）。**書込みの受付が始まる前**に読む:
+        // `write_audit` の複製を持つ口（gRPC の `apply`・REST・MCP・管理画面の書込み・
+        // 拒否の書き手）はすべてこの行より後で作る・起こすので、いま DB にある行は前の
+        // プロセスのもの（結果待ちの暫定行は無い）。以後の行は guard より新しく、次の回まで消えない。
+        let write_audit_prune_guard = write_audit.max_id().await;
+
+        // #1546: 書込み監査の保持の剪定。専用の 1 時間周期のタスク（最初の回もこの中で行い、
+        // 起動を待たせない）。上の `prune_handle` と同じ場所で止める。
+        let write_audit_prune_handle: JoinHandle<()> = crate::write_audit::retention::spawn(
+            crate::write_audit::retention::RetentionPruner::new(
+                write_audit.clone(),
+                settings.clone(),
+                write_audit_prune_guard,
+            ),
+        );
 
         // T3 (docs/hub/tag-server-design.md §5.3): construct stopped, then
         // apply the persisted settings - `enabled` comes straight from
@@ -1214,6 +1229,7 @@ impl HubRuntime {
                 // タスクは止まらない。#557 のレビュー指摘）。
                 eval_handle.abort();
                 prune_handle.abort();
+                write_audit_prune_handle.abort();
                 mqtt.shutdown().await;
                 grpc_server.shutdown().await;
                 opcua.shutdown().await;
@@ -1235,6 +1251,7 @@ impl HubRuntime {
                         server.stop().await;
                         eval_handle.abort();
                         prune_handle.abort();
+                        write_audit_prune_handle.abort();
                         mqtt.shutdown().await;
                         grpc_server.shutdown().await;
                         opcua.shutdown().await;
@@ -1431,6 +1448,7 @@ impl HubRuntime {
             desktop_tls_initial_status,
             eval_handle,
             prune_handle,
+            write_audit_prune_handle,
             audit_spool_handle,
             pool,
             write_audit,
@@ -1541,6 +1559,8 @@ pub struct RunningHub {
     eval_handle: JoinHandle<()>,
     /// tstore 剪定24hループの `JoinHandle`（同上）。
     prune_handle: JoinHandle<()>,
+    /// #1546: 書込み監査の保持の剪定（1 時間周期）の `JoinHandle`。
+    write_audit_prune_handle: JoinHandle<()>,
     /// #437: 監査の保留の定期の流し込み（`AuditLogService::spawn_spool_flusher`、
     /// `crate::audit_spool`）の `JoinHandle`。保留を開けなかったときは `None`。
     /// タスクは監査サービス（延いては DB の pool）の複製を持つので、
@@ -1748,6 +1768,7 @@ impl RunningHub {
         // の読み取り専用消費者だから。
         self.eval_handle.abort();
         self.prune_handle.abort();
+        self.write_audit_prune_handle.abort();
         // #437: 監査の保留の定期の流し込みも、上の 2 本と同じく止める。流し込みの
         // 途中で止めても、ファイルは行が入ってから消すので失われない（次の起動で
         // 同じ `pending_id` で流し直し、`ON CONFLICT` で 1 行になる）。
