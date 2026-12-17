@@ -67,40 +67,23 @@
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { localAdminState } from '#lib/banto/localAdminState.svelte.js';
 	import { isAdmin } from '#lib/permissions.js';
-	import { getHubStatus, type StatusResponse } from '#lib/banto/hubStatus.js';
 	import { formatBytes, formatPercent } from '#lib/banto/systemInfoFormat.js';
 	import { connectionStatusView } from '#lib/banto/connectionStatusView.js';
-	import { listPlcConnections, isVirtualConnection } from '#lib/banto/tagRegistryAdmin.js';
 	import { enableWriteControl, disableWriteControl } from '#lib/banto/writeControlAdmin.js';
 	import { auditSpoolWarning } from '#lib/banto/auditSpoolWarning.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
 	import { secretStorageWarnings } from '#lib/banto/secretStorageView.js';
+	import { runControl } from '#lib/banto/runControl.svelte.js';
 	import {
-		startCollection,
-		startAllSimulationCollection,
-		stopCollection
-	} from '#lib/banto/collectionControlAdmin.js';
-	import {
-		canSwitchToDesktop,
-		canSwitchToService,
-		canRestoreSettingMode,
-		canToggleAutostart,
-		fallbackNotice,
-		hostSwitchDisabledReason,
-		PAUSE_NOTE,
-		type HostSwitchGateInput
-	} from '#lib/banto/hostSwitchGate.js';
+		collectionStateClass as collectionStateClassOf,
+		collectionStateLabel as collectionStateLabelOf,
+		statusFailureToast
+	} from '#lib/banto/runControlView.js';
+	import { PAUSE_NOTE } from '#lib/banto/hostSwitchGate.js';
 	import {
 		describeInvokeError,
-		getHostSwitchStatus,
 		isLocalShell,
-		listenHostSwitchProgress,
-		restoreSettingMode,
-		setServiceAutostart,
-		switchToDesktop,
-		switchToService,
-		type HostSwitchProgress,
-		type HostSwitchStatus
+		setServiceAutostart
 	} from '#lib/banto/hostSwitchShell.js';
 	import {
 		getSinkServiceStatus,
@@ -206,9 +189,10 @@
 		return 'state-bad';
 	}
 
-	let status: StatusResponse | null = $state(null);
+	// 取得は `runControl`（(app) のレイアウトの寿命で 3 秒ごと）。ここは pending changes だけ取る。
+	const status = $derived(runControl.status);
 	let pendingChanges = $state<PendingChange[]>([]);
-	let loading = $state(true);
+	const loading = $derived(!runControl.statusSettled);
 	let lastErrorShownAt = 0;
 	let pendingActionId = $state<number | null>(null);
 
@@ -216,35 +200,47 @@
 	// 直近のエラー表示から一定時間は再表示を抑制する。
 	const ERROR_TOAST_THROTTLE_MS = 15000;
 
-	async function poll(): Promise<void> {
-		try {
-			const [nextStatus, nextPending] = await Promise.all([
-				getHubStatus(),
-				hubAdmin ? listPendingChanges() : Promise.resolve<PendingChange[]>([])
-			]);
-			status = nextStatus;
-			pendingChanges = nextPending;
-		} catch (err) {
-			const now = Date.now();
-			if (now - lastErrorShownAt > ERROR_TOAST_THROTTLE_MS) {
-				lastErrorShownAt = now;
-				toastStore.push('error', errorMessage(err));
-			}
-		} finally {
-			loading = false;
+	function toastThrottled(message: string): void {
+		const now = Date.now();
+		if (now - lastErrorShownAt > ERROR_TOAST_THROTTLE_MS) {
+			lastErrorShownAt = now;
+			toastStore.push('error', message);
 		}
 	}
 
+	async function pollPending(): Promise<void> {
+		try {
+			pendingChanges = hubAdmin ? await listPendingChanges() : [];
+		} catch (err) {
+			toastThrottled(errorMessage(err));
+		}
+	}
+
+	// 状態の取得に失敗したとき（回数が増えたとき）に、従来どおりトーストを出す。
+	let lastSeenFailureSeq = 0;
+	$effect(() => {
+		const seq = runControl.statusFailureSeq;
+		const message = statusFailureToast(lastSeenFailureSeq, {
+			failed: runControl.statusFailed,
+			seq,
+			error: runControl.statusError
+		});
+		lastSeenFailureSeq = seq;
+		if (message !== null) toastThrottled(message);
+	});
+
+	/** 操作の直後の取り直し（状態 + pending changes）。 */
+	async function poll(): Promise<void> {
+		await Promise.all([runControl.refresh(), pollPending()]);
+	}
+
 	// T19 S1-d（UX-44、docs/hub/banto-hub-t19-design.md、2026-09-03）: T18-2d の
-	// 初回チェックリスト（`registrySnapshot`/`onboardingDone`/`pollRegistry`/
-	// `onboardingSteps` とそれを完了させる `$effect`）を撤去した（2026-09-02
-	// オーナー決定「起動直後は何も出さない」）。`listPlcConnections` は
-	// `handleStartCollection` が確認ダイアログ用に個別で呼ぶため引き続き
-	// import している。
+	// 初回チェックリストを撤去した（2026-09-02 オーナー決定「起動直後は何も出さない」）。
+	// `listPlcConnections` は収集開始の確認ダイアログ用に `runControl` が個別で呼ぶ。
 
 	$effect(() => {
-		void poll();
-		const timer = setInterval(() => void poll(), POLL_INTERVAL_MS);
+		void pollPending();
+		const timer = setInterval(() => void pollPending(), POLL_INTERVAL_MS);
 		return () => clearInterval(timer);
 	});
 
@@ -314,135 +310,31 @@
 	// なので、書き込み受付トグルと同じく操作ボタンは `canManageWriteControl`
 	// （= admin）でだけ出す。状態表示自体（現在の運転状態）は「サーバー状態」
 	// と同じ「読み取り専用・ロール不問」の扱いにする。
-	let collectionActionBusy = $state(false);
+	// 判定・ラベル・確認文・操作は #1210 でヘッダーの運転バーと共有する形に移した
+	// （`runControlView.ts` / `runControl.svelte.ts`）。
+	const collectionActionBusy = $derived(runControl.collectionDisabled);
+	const isCollectionTransitioning = $derived(runControl.transitioning);
+	const canStartCollection = $derived(runControl.canStart);
+	const canStopCollection = $derived(runControl.canStop);
 
-	// 関数越しに読む理由: `status?.collection_state` を `$derived(...)` へ直接
-	// 書くと svelte-check（TS の制御フロー解析）が誤って `status` を `never`
-	// と推論するケースがある - このファイルの他の `$derived`
-	// （`gate`/`disabledReason`等）もすべて関数呼び出し越しに読む形にして
-	// 回避している、それに倣う。
-	function computeIsCollectionTransitioning(): boolean {
-		return status?.collection_state === 'starting' || status?.collection_state === 'stopping';
-	}
-	const isCollectionTransitioning = $derived(computeIsCollectionTransitioning());
-
-	// faulted も「開始」で再試行できるようにする（専用の再試行 API は無く、
-	// `start` を再度叩くのが唯一の回復手段 - `controller.rs` 参照）。
-	function computeCanStartCollection(): boolean {
-		return (
-			!isCollectionTransitioning &&
-			(status?.collection_state === 'stopped' || status?.collection_state === 'faulted')
-		);
-	}
-	const canStartCollection = $derived(computeCanStartCollection());
-
-	function computeCanStopCollection(): boolean {
-		return !isCollectionTransitioning && status?.collection_state === 'running';
-	}
-	const canStopCollection = $derived(computeCanStopCollection());
-
-	const collectionStateLabels: Record<string, string> = {
-		stopped: '収集停止',
-		starting: '開始中',
-		stopping: '停止処理中',
-		faulted: '異常停止'
-	};
-
-	/** desktop-plan §9.7 の状態表示（`running` は mode で「設定どおり運転」/
-	 * 「全PLCシミュレーション」に分ける）。 */
 	function collectionStateLabel(): string {
-		if (!status) return '-';
-		if (status.collection_state === 'running') {
-			return status.collection_mode === 'all_simulation'
-				? '全PLCシミュレーション運転中'
-				: '設定どおり運転中';
-		}
-		return collectionStateLabels[status.collection_state] ?? status.collection_state;
+		return collectionStateLabelOf(status);
 	}
 
 	function collectionStateClass(): string {
-		if (!status) return '';
-		if (status.collection_state === 'running') {
-			return status.collection_mode === 'all_simulation' ? 'warn' : 'ok';
-		}
-		if (status.collection_state === 'faulted') return 'bad';
-		return '';
+		return collectionStateClassOf(status);
 	}
 
-	/**
-	 * desktop-plan §9.7「確認・エラー文言の基準」: 「開始」は実機/SIM接続の
-	 * 内訳をボタン直前に示す。ここでの内訳は `registrySnapshot`（チェック
-	 * リスト完了後は更新が止まる、冒頭 doc comment参照）に頼らず、確認直前に
-	 * 毎回 `listPlcConnections` を取り直して正確な件数にする - 収集開始は
-	 * 頻繁に押す操作ではないので追加の一覧取得コストは無視できる。
-	 */
-	async function handleStartCollection(): Promise<void> {
-		collectionActionBusy = true;
-		try {
-			const connections = await listPlcConnections();
-			const active = connections.filter((c) => c.enabled && !isVirtualConnection(c));
-			const realCount = active.filter((c) => !c.simulation).length;
-			const simCount = active.filter((c) => c.simulation).length;
-			const writeLine = status?.write_enabled
-				? 'PLC書き込み: 有効（書き込みを受け付けています）'
-				: 'PLC書き込み: OFF';
-			const ok = window.confirm(
-				'設定どおり収集を開始しますか。\n\n' +
-					`実PLC: ${realCount}接続 / 接続別SIM: ${simCount}接続\n` +
-					'履歴: 実機由来値を記録 / 通常外部出力: 設定どおり\n' +
-					writeLine
-			);
-			if (!ok) return;
-			await startCollection();
-			toastStore.push('success', '収集を開始しました');
-			await poll();
-		} catch (err) {
-			toastStore.push('error', errorMessage(err));
-		} finally {
-			collectionActionBusy = false;
-		}
+	function handleStartCollection(): Promise<void> {
+		return runControl.startCollectionWithConfirm();
 	}
 
-	/**
-	 * 全PLCシミュレーション開始 - 主動線ではなく副次的な選択肢
-	 * （2026-08-31 オーナー指摘、`collectionControlAdmin.ts` 冒頭のdoc
-	 * comment参照）。desktop-plan §9.7 の確認文言基準どおり「実PLCへ接続
-	 * しない」「実機履歴・通常外部出力へ記録しない」を確認する。
-	 */
-	async function handleStartAllSimulation(): Promise<void> {
-		collectionActionBusy = true;
-		try {
-			const ok = window.confirm(
-				'全PLCシミュレーションを開始しますか。\n\n' +
-					'実PLCには接続しません。実機履歴と通常外部出力へは記録しません。'
-			);
-			if (!ok) return;
-			await startAllSimulationCollection();
-			toastStore.push('success', '全PLCシミュレーションを開始しました');
-			await poll();
-		} catch (err) {
-			toastStore.push('error', errorMessage(err));
-		} finally {
-			collectionActionBusy = false;
-		}
+	function handleStartAllSimulation(): Promise<void> {
+		return runControl.startAllSimulationWithConfirm();
 	}
 
-	/** desktop-plan §9.7 の確認文言基準どおりの文言。 */
-	async function handleStopCollection(): Promise<void> {
-		collectionActionBusy = true;
-		try {
-			const ok = window.confirm(
-				'収集を停止します。履歴を flush し、PLC接続と通常の外部出力を停止します。\n\nよろしいですか？'
-			);
-			if (!ok) return;
-			await stopCollection();
-			toastStore.push('success', '収集を停止しました');
-			await poll();
-		} catch (err) {
-			toastStore.push('error', errorMessage(err));
-		} finally {
-			collectionActionBusy = false;
-		}
+	function handleStopCollection(): Promise<void> {
+		return runControl.stopCollectionWithConfirm();
 	}
 
 	// --- 書き込み受付トグル (T2-4、設計 §6-6、admin 限定) --------------------
@@ -477,14 +369,12 @@
 	}
 
 	// --- Windows サービスカード（desktop-plan §9.7、ローカルシェル限定） -----
-	let hostSwitch: HostSwitchStatus | null = $state(null);
-	let hostSwitchBusy = $state(false);
-	let hostProgress: HostSwitchProgress | null = $state(null);
-	let hostSwitchError: string | null = $state(null);
+	// 状態・busy・進行は `runControl`（ヘッダーの運転バーと共有）。
+	const hostSwitch = $derived(runControl.hostSwitch);
+	const hostSwitchBusy = $derived(runControl.hostSwitchBusy);
+	const hostProgress = $derived(runControl.hostProgress);
+	const hostSwitchError = $derived(runControl.hostSwitchError);
 	let autostartBusy = $state(false);
-	// #661 661-5: 最後に終わった切替・見張りが知らせた Fallback の理由（`leftTight` など）。
-	// シェルの状態（`hostSwitch.fallbackCause`）が来たらそちらを正とする。
-	let hostFallbackCause: string | null = $state(null);
 
 	// --- サービス一覧（S6、docs/hub/banto-hub-external-db-design.md §5.5・§7 row
 	// S6、ローカルシェル限定）: BantoHub は上の hostSwitch カードが持つ状態
@@ -568,105 +458,28 @@
 		return scmStateLabels[raw] ?? raw;
 	}
 
-	function gateInput(): HostSwitchGateInput {
-		const viewRaw = hostSwitch?.view ?? 'fallback';
-		const view =
-			viewRaw === 'desktop' || viewRaw === 'service' || viewRaw === 'fallback'
-				? viewRaw
-				: 'fallback';
-		return {
-			isLocalShell: localShell,
-			isAdmin: hubAdmin,
-			canOperate: hostSwitch?.canOperate ?? false,
-			view,
-			switching: hostSwitchBusy || hostSwitch?.switching === true,
-			lastConfigError: status?.last_config_error ?? null,
-			hasRevision: status != null && typeof status.revision === 'number'
-		};
-	}
+	const disabledReason = $derived(runControl.disabledReason);
+	const allowSwitchToService = $derived(runControl.allowSwitchToService);
+	const allowSwitchToDesktop = $derived(runControl.allowSwitchToDesktop);
+	const allowAutostart = $derived(runControl.allowAutostart);
 
-	const gate = $derived(gateInput());
-	const disabledReason = $derived(hostSwitchDisabledReason(gate));
-	const allowSwitchToService = $derived(canSwitchToService(gate));
-	const allowSwitchToDesktop = $derived(canSwitchToDesktop(gate));
-	const allowAutostart = $derived(canToggleAutostart(gate));
-
-	async function refreshHostSwitch(): Promise<void> {
-		if (!localShell) {
-			hostSwitch = null;
-			return;
-		}
-		try {
-			hostSwitch = await getHostSwitchStatus();
-			hostFallbackCause = hostSwitch.fallbackCause ?? null;
-		} catch (err) {
-			hostSwitchError = describeInvokeError(err);
-		}
-	}
-
+	// BantoHubSink の状態は状態画面だけが持つ。ホストの切替の状態・進行イベントの listen は
+	// `runControl`（(app) のレイアウトの寿命）にある。
 	$effect(() => {
 		if (!localShell) return;
-		void refreshHostSwitch();
 		void refreshSinkService();
 		const timer = setInterval(() => {
-			if (!hostSwitchBusy) void refreshHostSwitch();
 			if (!sinkServiceBusy) void refreshSinkService();
 		}, POLL_INTERVAL_MS);
-		let unlisten: (() => void) | undefined;
-		void listenHostSwitchProgress((ev) => {
-			hostProgress = ev;
-			if (ev.error) hostSwitchError = ev.error;
-			if (ev.done) {
-				hostFallbackCause = ev.fallbackCause ?? null;
-				hostSwitchBusy = false;
-				void refreshHostSwitch();
-				void poll();
-			} else {
-				hostSwitchBusy = true;
-			}
-		}).then((fn) => {
-			unlisten = fn;
-		});
-		return () => {
-			clearInterval(timer);
-			unlisten?.();
-		};
+		return () => clearInterval(timer);
 	});
 
-	async function handleSwitchToService(): Promise<void> {
-		hostSwitchBusy = true;
-		hostSwitchError = null;
-		hostProgress = {
-			phase: 'starting',
-			message: '運用モードへの切り替えを始めています…',
-			done: false,
-			error: null
-		};
-		try {
-			await switchToService();
-		} catch (err) {
-			hostSwitchBusy = false;
-			hostSwitchError = describeInvokeError(err);
-			toastStore.push('error', hostSwitchError);
-		}
+	function handleSwitchToService(): Promise<void> {
+		return runControl.switchToService();
 	}
 
-	async function handleSwitchToDesktop(): Promise<void> {
-		hostSwitchBusy = true;
-		hostSwitchError = null;
-		hostProgress = {
-			phase: 'starting',
-			message: '設定モードへの切り替えを始めています…',
-			done: false,
-			error: null
-		};
-		try {
-			await switchToDesktop();
-		} catch (err) {
-			hostSwitchBusy = false;
-			hostSwitchError = describeInvokeError(err);
-			toastStore.push('error', hostSwitchError);
-		}
+	function handleSwitchToDesktop(): Promise<void> {
+		return runControl.switchToDesktop();
 	}
 
 	async function handleAutostartChange(enabled: boolean): Promise<void> {
@@ -678,53 +491,31 @@
 				`続行すると Windows の管理者昇格（UAC）が求められます。`
 		);
 		if (!ok) {
-			await refreshHostSwitch();
+			await runControl.refreshHostSwitch();
 			return;
 		}
 		autostartBusy = true;
-		hostSwitchError = null;
+		runControl.hostSwitchError = null;
 		try {
 			await setServiceAutostart(enabled);
 			toastStore.push('success', enabled ? '自動起動を有効にしました' : '自動起動を無効にしました');
-			await refreshHostSwitch();
+			await runControl.refreshHostSwitch();
 		} catch (err) {
-			hostSwitchError = describeInvokeError(err);
-			toastStore.push('error', hostSwitchError);
-			await refreshHostSwitch();
+			const message = describeInvokeError(err);
+			runControl.hostSwitchError = message;
+			toastStore.push('error', message);
+			await runControl.refreshHostSwitch();
 		} finally {
 			autostartBusy = false;
 		}
 	}
 
 	// #661 661-5: 締まったまま止まっているときの [設定モードに戻す]。
-	const hostNotice = $derived(fallbackNotice(hostFallbackCause));
-	const allowRestoreSetting = $derived(canRestoreSettingMode(gate, hostFallbackCause));
+	const hostNotice = $derived(runControl.hostNotice);
+	const allowRestoreSetting = $derived(runControl.allowRestoreSetting);
 
-	async function handleRestoreSettingMode(): Promise<void> {
-		const ok = window.confirm(
-			`profile のファイルの保護を外し、設定モード（このアプリで Hub を動かす形）に戻します。
-
-` +
-				`${PAUSE_NOTE}
-` +
-				`戻らないときは、続けて Windows の管理者の許可（UAC）が求められます。`
-		);
-		if (!ok) return;
-		hostSwitchBusy = true;
-		hostSwitchError = null;
-		hostProgress = {
-			phase: 'starting',
-			message: '設定モードに戻しています…',
-			done: false,
-			error: null
-		};
-		try {
-			await restoreSettingMode();
-		} catch (err) {
-			hostSwitchBusy = false;
-			hostSwitchError = describeInvokeError(err);
-			toastStore.push('error', hostSwitchError);
-		}
+	function handleRestoreSettingMode(): Promise<void> {
+		return runControl.restoreSettingMode();
 	}
 </script>
 
