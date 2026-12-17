@@ -314,19 +314,63 @@ struct GapRow<'a> {
     detail: Option<&'a str>,
 }
 
+/// 書き手の側の id がある欠けが在るか。索引 `event_gaps_by_event_id` で引く。
+pub(super) const GAP_EXISTS_BY_EVENT_ID: &str = "SELECT EXISTS (SELECT 1 FROM event_gaps \
+     WHERE producer = ?1 AND producer_event_id = ?2 AND reason = ?3 AND detail IS ?4 \
+       AND from_ms IS ?5 AND to_ms IS ?6)";
+
+/// 全部の列が同じ欠けが在るか。索引 `event_gaps_by_day` で引く。
+pub(super) const GAP_EXISTS_BY_ALL: &str = "SELECT EXISTS (SELECT 1 FROM event_gaps \
+     WHERE first_day = ?1 AND last_day = ?2 AND producer = ?3 AND reason = ?4 \
+       AND from_seq IS ?5 AND to_seq IS ?6 AND from_ms IS ?7 AND to_ms IS ?8 \
+       AND missing_count IS ?9 AND producer_event_id IS ?10 AND detail IS ?11)";
+
+/// 欠けの行を足す。同じ欠けが在れば何も書かず、版も進めない。
+///
+/// 書き手の側の id がある `rejected` の欠けは、同じ件の送り直しで日の範囲（処理した日・取り終えた日で
+/// 決まる）が変わっても 1 行のままにするため、日の範囲と件数を見ず、書き手・理由・id・詳細・出来事の
+/// 時刻だけで同じかを決める。初めに書いた範囲が残る。それ以外は全部の列で決める。
 async fn insert_gap_row(
     conn: &mut SqliteConnection,
     gap: &GapRow<'_>,
     now: Now,
 ) -> Result<(), EventStoreError> {
+    let from_ms = gap.ms.map(|m| m.0);
+    let to_ms = gap.ms.map(|m| m.1);
+    let exists: bool = match gap.producer_event_id {
+        Some(id) if gap.reason == GapReason::Rejected => sqlx::query(GAP_EXISTS_BY_EVENT_ID)
+            .bind(gap.producer)
+            .bind(id)
+            .bind(gap.reason.as_str())
+            .bind(gap.detail)
+            .bind(from_ms)
+            .bind(to_ms)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get(0)?,
+        _ => sqlx::query(GAP_EXISTS_BY_ALL)
+            .bind(&gap.first_day)
+            .bind(&gap.last_day)
+            .bind(gap.producer)
+            .bind(gap.reason.as_str())
+            .bind(gap.seq.map(|s| s.0))
+            .bind(gap.seq.map(|s| s.1))
+            .bind(from_ms)
+            .bind(to_ms)
+            .bind(gap.count)
+            .bind(gap.producer_event_id)
+            .bind(gap.detail)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get(0)?,
+    };
+    if exists {
+        return Ok(());
+    }
     let inserted = sqlx::query(
         "INSERT INTO event_gaps (producer, reason, first_day, last_day, from_seq, to_seq, \
            from_ms, to_ms, missing_count, producer_event_id, detail, recorded_at_ms) \
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 \
-         WHERE NOT EXISTS (SELECT 1 FROM event_gaps WHERE first_day = ?3 AND last_day = ?4 \
-           AND producer = ?1 AND reason = ?2 AND from_seq IS ?5 AND to_seq IS ?6 \
-           AND from_ms IS ?7 AND to_ms IS ?8 AND missing_count IS ?9 \
-           AND producer_event_id IS ?10 AND detail IS ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )
     .bind(gap.producer)
     .bind(gap.reason.as_str())
@@ -353,8 +397,9 @@ async fn insert_gap_row(
     Ok(())
 }
 
-/// 断った出来事 1 件を欠けとして残す。時刻が扱えるなら、その時刻と日。扱えないなら、時刻は無しで、
-/// 日は書き手が取り終えた日（今日より前）の翌日（無ければ使い始めの日）から今日まで。
+/// 断った出来事 1 件を欠けとして残す（id のある件は、送り直しても 1 行のまま）。時刻が扱えるなら、
+/// その時刻と日。扱えないなら、時刻は無しで、日は書き手が取り終えた日（今日より前）の翌日（無ければ
+/// 使い始めの日）から今日まで。
 async fn insert_rejected_gap(
     conn: &mut SqliteConnection,
     feed: &FeedState,
@@ -401,7 +446,8 @@ async fn insert_rejected_gap(
         last_day,
         seq: None,
         ms,
-        count: Some(1),
+        // id が空の件は同じ件かを見分けられないので、件数は不明にする。
+        count: (!event.producer_event_id.is_empty()).then_some(1),
         producer_event_id: Some(&event.producer_event_id)
             .filter(|id| !id.is_empty())
             .map(|s| s.as_str()),

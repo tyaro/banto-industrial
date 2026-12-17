@@ -91,6 +91,8 @@ CREATE TABLE event_gaps (
     recorded_at_ms INTEGER NOT NULL
 );
 CREATE INDEX event_gaps_by_day ON event_gaps (first_day, last_day);
+CREATE INDEX event_gaps_by_event_id ON event_gaps (producer, producer_event_id)
+    WHERE producer_event_id IS NOT NULL;
 
 CREATE TABLE event_days (
     day            TEXT PRIMARY KEY NOT NULL,
@@ -126,12 +128,13 @@ PRAGMA user_version = 1;
 ";
 
 /// 版 1 に在るはずの物（SQLite が自分で作る `sqlite_*` は除く）。欠けていれば壊れているとみなす。
-pub(super) const OBJECTS_V1: [&str; 16] = [
+pub(super) const OBJECTS_V1: [&str; 17] = [
     "event_days",
     "event_feeds",
     "event_feeds_one_open",
     "event_gaps",
     "event_gaps_by_day",
+    "event_gaps_by_event_id",
     "event_producers",
     "event_runs",
     "event_runs_unsettled",

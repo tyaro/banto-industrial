@@ -1501,6 +1501,140 @@ async fn retiring_bumps_the_days_after_the_last_day_only_the_first_time() {
 }
 
 #[tokio::test]
+async fn a_resent_rejected_event_stays_one_gap_across_days() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    store.register_producer("alarm-1", "炉").await.unwrap();
+    let feed = store.start_feed("alarm-1", "h1", None).await.unwrap();
+    store
+        .advance_feed(
+            feed.feed_id,
+            &FeedCommit {
+                events: vec![event_of("alarm-1", "k", T0)],
+                cursor: Some(1),
+                ..FeedCommit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut changed = event_of("alarm-1", "k", T0);
+    changed.body.text = Some("別の中身".into());
+    let resend = FeedCommit {
+        events: vec![changed, event_of("alarm-1", "bad", i64::MAX)],
+        cursor: Some(5),
+        ..FeedCommit::default()
+    };
+    store.advance_feed(feed.feed_id, &resend).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
+
+    // 翌日になり、取り終えた日が進んでから、同じ出来事を同じカーソルで送り直す。
+    clock.advance_ms(DAY);
+    store.mark_alive(None).await.unwrap();
+    store
+        .advance_feed(
+            feed.feed_id,
+            &FeedCommit {
+                cursor: Some(5),
+                complete_through_day: Some(day("20261218")),
+                ..FeedCommit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before = days(&store).await;
+    store.advance_feed(feed.feed_id, &resend).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
+    assert_eq!(days(&store).await, before);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn gap_lookups_use_their_indexes() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    for (query, index, params) in [
+        (
+            super::feed::GAP_EXISTS_BY_EVENT_ID,
+            "event_gaps_by_event_id",
+            6,
+        ),
+        (super::feed::GAP_EXISTS_BY_ALL, "event_gaps_by_day", 11),
+    ] {
+        let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")));
+        for _ in 0..params {
+            plan = plan.bind(None::<i64>);
+        }
+        let rows = plan.fetch_all(&store.pool).await.unwrap();
+        let text: Vec<String> = rows.iter().map(|r| r.get::<String, _>(3)).collect();
+        assert!(
+            text.iter().any(|t| t.contains(index)),
+            "{index} が使われない: {text:?}"
+        );
+        assert!(
+            text.iter().all(|t| !t.contains("SCAN event_gaps")),
+            "全走査している: {text:?}"
+        );
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_event_with_a_day_cursor_in_one_commit_resends_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    store.register_producer("alarm-1", "炉").await.unwrap();
+    let feed = store.start_feed("alarm-1", "h1", None).await.unwrap();
+    for d in 0..4 {
+        append_ok(&store, &event(&format!("l{d}"), T0 + d * DAY)).await;
+    }
+    clock.advance_ms(3 * DAY);
+    let commit = FeedCommit {
+        events: vec![event_of("alarm-1", "bad", i64::MAX)],
+        cursor: Some(1),
+        complete_through_day: Some(day("20261220")),
+        ..FeedCommit::default()
+    };
+    store.advance_feed(feed.feed_id, &commit).await.unwrap();
+    let gaps = count(&store, COUNT_GAPS).await;
+    assert_eq!(gaps, 1);
+    let before = days(&store).await;
+    store.advance_feed(feed.feed_id, &commit).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, gaps);
+    assert_eq!(days(&store).await, before);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_event_without_an_id_has_an_unknown_count() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    store.register_producer("alarm-1", "炉").await.unwrap();
+    let feed = store.start_feed("alarm-1", "h1", None).await.unwrap();
+    store
+        .advance_feed(
+            feed.feed_id,
+            &FeedCommit {
+                events: vec![event_of("alarm-1", "", i64::MAX)],
+                cursor: Some(1),
+                ..FeedCommit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let row = sqlx::query("SELECT missing_count, producer_event_id FROM event_gaps")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<Option<i64>, _>(0), None);
+    assert_eq!(row.get::<Option<String>, _>(1), None);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn rejected_events_in_a_feed_commit_stay_as_gaps() {
     let temp = tempfile::tempdir().unwrap();
     let clock = clock();
