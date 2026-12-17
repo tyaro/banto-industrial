@@ -1577,7 +1577,7 @@ impl CollectorManager {
 
     /// [`Self::prune_data_files`] の、日付ファイルの間で止められる版（定期の剪定）。`stop` が
     /// 真を返したら残りを消さずに戻ってロックを放すので、同じロックを待つ [`Self::shutdown`] を
-    /// 残りのファイルの数だけ待たせない（残りは次の回で消える）。`stop` は同期の削除の中から
+    /// 残りの削除の分だけ待たせない（残りは次の回で消える。削除の前に対象の一覧を作る間は見ない）。`stop` は同期の削除の中から
     /// 呼ぶ。
     pub async fn prune_data_files_until(
         &self,
