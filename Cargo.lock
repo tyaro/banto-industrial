@@ -1084,6 +1084,7 @@ name = "banto-historian"
 version = "0.3.0-alpha.8"
 dependencies = [
  "arrow-array",
+ "banto-instance-lock",
  "banto-safe-root",
  "banto-tarchive",
  "banto-tstore",
@@ -1091,6 +1092,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.101.0",
 ]
