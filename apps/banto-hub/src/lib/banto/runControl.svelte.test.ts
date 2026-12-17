@@ -34,7 +34,11 @@ vi.mock('./hostSwitchShell', async () => {
 import { toastStore } from '#lib/toast.svelte.js';
 import { getHubStatus, type StatusResponse } from './hubStatus';
 import { listPlcConnections } from './tagRegistryAdmin';
-import { startCollection, stopCollection } from './collectionControlAdmin';
+import {
+	startAllSimulationCollection,
+	startCollection,
+	stopCollection
+} from './collectionControlAdmin';
 import {
 	getHostSwitchStatus,
 	listenHostSwitchProgress,
@@ -287,6 +291,85 @@ describe('収集の操作', () => {
 		expect(toastStore.push).toHaveBeenCalledWith('error', expect.stringContaining('nope'));
 		expect(store.collectionBusy).toBe(false);
 	});
+});
+
+describe('収集の操作と寿命（決着しない要求のままログアウト・再ログイン）', () => {
+	type Kind = 'start' | 'startAll' | 'stop';
+	const kinds: Kind[] = ['start', 'startAll', 'stop'];
+
+	function api(kind: Kind) {
+		return kind === 'start'
+			? vi.mocked(listPlcConnections)
+			: kind === 'startAll'
+				? vi.mocked(startAllSimulationCollection)
+				: vi.mocked(stopCollection);
+	}
+	function run(store: RunControlStore, kind: Kind): Promise<void> {
+		return kind === 'start'
+			? store.startCollectionWithConfirm()
+			: kind === 'startAll'
+				? store.startAllSimulationWithConfirm()
+				: store.stopCollectionWithConfirm();
+	}
+	async function ready(): Promise<RunControlStore> {
+		vi.mocked(listenHostSwitchProgress).mockResolvedValue(vi.fn());
+		vi.mocked(startAllSimulationCollection)
+			.mockReset()
+			.mockResolvedValue({} as never);
+		vi.mocked(getHubStatus).mockResolvedValue(status('stopped'));
+		const store = new RunControlStore();
+		await store.refresh();
+		return store;
+	}
+	/** 最初の操作を保留にしてから release → acquire（ログアウト → 再ログイン相当）する。 */
+	async function relogin(store: RunControlStore, kind: Kind) {
+		const gate = deferred<never>();
+		api(kind).mockReturnValueOnce(gate.promise as never);
+		const old = run(store, kind);
+		expect(store.collectionBusy).toBe(true);
+		store.acquire()();
+		const release = store.acquire();
+		sessionMock.generation = 2;
+		return { gate, old, release };
+	}
+
+	for (const kind of kinds) {
+		describe(kind, () => {
+			it('決着しない要求のまま release → acquire したら busy が下り、次の操作を始められる', async () => {
+				const store = await ready();
+				await relogin(store, kind);
+				expect(store.collectionBusy).toBe(false);
+				api(kind)
+					.mockReset()
+					.mockResolvedValue((kind === 'start' ? [] : {}) as never);
+				const before = confirmSpy.mock.calls.length;
+				await run(store, kind);
+				expect(confirmSpy).toHaveBeenCalledTimes(before + 1);
+				expect(store.collectionBusy).toBe(false);
+			});
+
+			for (const outcome of ['resolve', 'reject'] as const) {
+				it(`次の操作の最中に古い要求が${outcome === 'resolve' ? '成功' : '失敗'}しても、新しい busy を下ろさず、トーストも出さない`, async () => {
+					const store = await ready();
+					const { gate, old } = await relogin(store, kind);
+					const next = deferred<never>();
+					api(kind).mockReturnValueOnce(next.promise as never);
+					const second = run(store, kind);
+					expect(store.collectionBusy).toBe(true);
+					const refreshes = vi.mocked(getHubStatus).mock.calls.length;
+					if (outcome === 'resolve') gate.resolve((kind === 'start' ? [] : {}) as never);
+					else gate.reject(new Error('stale'));
+					await old;
+					expect(store.collectionBusy).toBe(true);
+					expect(toastStore.push).not.toHaveBeenCalled();
+					expect(vi.mocked(getHubStatus).mock.calls.length).toBe(refreshes);
+					next.resolve((kind === 'start' ? [] : {}) as never);
+					await second;
+					expect(store.collectionBusy).toBe(false);
+				});
+			}
+		});
+	}
 });
 
 describe('サービス切替', () => {

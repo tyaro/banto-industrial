@@ -94,6 +94,8 @@ export class RunControlStore {
 	#hostRequestSeq = 0;
 	/** acquire の寿命の世代（寿命をまたいだ古い失敗で、新しい寿命の busy を下ろさない）。 */
 	#lifetime = 0;
+	/** 収集の操作の所有の印。`#start()` と操作の開始で進み、finally は自分の印のときだけ busy を下ろす。 */
+	#collectionOwner = 0;
 
 	// --- 派生 ------------------------------------------------------------
 
@@ -239,6 +241,9 @@ export class RunControlStore {
 		this.statusFailureSeq = 0;
 		this.hostSwitch = null;
 		this.hostSwitchBusy = false;
+		// 前の寿命の収集の操作が決着しなくても、busy を持ち越さない（所有も無効にする）。
+		this.#collectionOwner += 1;
+		this.collectionBusy = false;
 		this.hostProgress = null;
 		this.hostSwitchError = null;
 		this.hostFallbackCause = null;
@@ -297,13 +302,6 @@ export class RunControlStore {
 
 	// --- 収集の操作（状態画面の handleStart/Stop と同じ確認文・API） -------------
 
-	/** 収集を操作できるか（二重に始めない）。 */
-	#beginCollection(): boolean {
-		if (this.collectionDisabled) return false;
-		this.collectionBusy = true;
-		return true;
-	}
-
 	/**
 	 * 押した時点の寿命とセッションの身元（`generation` は利用者・役割・種類が変わるか、ログアウト
 	 * を挟むと進む。同じ利用者のログインし直しも別になる。トークンは使わない）。
@@ -319,12 +317,46 @@ export class RunControlStore {
 		);
 	}
 
-	async startCollectionWithConfirm(): Promise<void> {
-		if (!this.#beginCollection()) return;
-		// 接続一覧を待つ間にログアウト・別の管理者のログインがありうるので、前の人の操作の続きを
-		// 後の人の認証で実行しない（確認の前と、確認の後の POST の直前の両方で確かめる）。
+	/**
+	 * 収集の操作の共通の枠。二重に始めず、busy は「今の所有者」だけが下ろす（`#start()` が所有を
+	 * 無効にするので、寿命をまたいだ古い操作の完了が新しい寿命の busy を下ろさない）。失敗の
+	 * トーストも、押した時点と同じ寿命・セッションのときだけ出す。
+	 */
+	async #runCollectionOp(
+		run: (ctx: { lifetime: number; generation: number | undefined }) => Promise<void>
+	): Promise<void> {
+		if (this.collectionDisabled) return;
+		const owner = ++this.#collectionOwner;
+		this.collectionBusy = true;
 		const ctx = this.#captureContext();
 		try {
+			await run(ctx);
+		} catch (err) {
+			if (this.#sameContext(ctx)) toastStore.push('error', errorMessage(err));
+		} finally {
+			if (owner === this.#collectionOwner) this.collectionBusy = false;
+		}
+	}
+
+	/** 確認 → API → 成功のトーストと取り直し。API の後に主が変わっていたら何も出さない。 */
+	#runSimpleCollectionOp(
+		confirmText: string,
+		call: () => Promise<unknown>,
+		successMessage: string
+	): Promise<void> {
+		return this.#runCollectionOp(async (ctx) => {
+			if (!window.confirm(confirmText)) return;
+			await call();
+			if (!this.#sameContext(ctx)) return;
+			toastStore.push('success', successMessage);
+			await this.refresh();
+		});
+	}
+
+	startCollectionWithConfirm(): Promise<void> {
+		// 接続一覧を待つ間にログアウト・別の管理者のログインがありうるので、前の人の操作の続きを
+		// 後の人の認証で実行しない（確認の前と、確認の後の POST の直前の両方で確かめる）。
+		return this.#runCollectionOp(async (ctx) => {
 			const connections = await listPlcConnections();
 			if (!this.#sameContext(ctx)) return;
 			const active = connections.filter((c) => c.enabled && !isVirtualConnection(c));
@@ -337,42 +369,26 @@ export class RunControlStore {
 			);
 			if (!ok || !this.#sameContext(ctx)) return;
 			await startCollection();
+			if (!this.#sameContext(ctx)) return;
 			toastStore.push('success', '収集を開始しました');
 			await this.refresh();
-		} catch (err) {
-			// 一覧の取得の失敗でも、操作の主が変わっていたら別の人に見せない。
-			if (this.#sameContext(ctx)) toastStore.push('error', errorMessage(err));
-		} finally {
-			this.collectionBusy = false;
-		}
+		});
 	}
 
-	async startAllSimulationWithConfirm(): Promise<void> {
-		if (!this.#beginCollection()) return;
-		try {
-			if (!window.confirm(START_ALL_SIMULATION_CONFIRM_TEXT)) return;
-			await startAllSimulationCollection();
-			toastStore.push('success', '全PLCシミュレーションを開始しました');
-			await this.refresh();
-		} catch (err) {
-			toastStore.push('error', errorMessage(err));
-		} finally {
-			this.collectionBusy = false;
-		}
+	startAllSimulationWithConfirm(): Promise<void> {
+		return this.#runSimpleCollectionOp(
+			START_ALL_SIMULATION_CONFIRM_TEXT,
+			startAllSimulationCollection,
+			'全PLCシミュレーションを開始しました'
+		);
 	}
 
-	async stopCollectionWithConfirm(): Promise<void> {
-		if (!this.#beginCollection()) return;
-		try {
-			if (!window.confirm(STOP_COLLECTION_CONFIRM_TEXT)) return;
-			await stopCollection();
-			toastStore.push('success', '収集を停止しました');
-			await this.refresh();
-		} catch (err) {
-			toastStore.push('error', errorMessage(err));
-		} finally {
-			this.collectionBusy = false;
-		}
+	stopCollectionWithConfirm(): Promise<void> {
+		return this.#runSimpleCollectionOp(
+			STOP_COLLECTION_CONFIRM_TEXT,
+			stopCollection,
+			'収集を停止しました'
+		);
 	}
 
 	// --- サービス切替（状態画面の handleSwitchTo* と同じ処理。確認はヘッダーだけが渡す） ----
