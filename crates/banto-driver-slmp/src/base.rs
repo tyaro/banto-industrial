@@ -84,7 +84,7 @@ pub(crate) const CPU_TYPE_HELP: &str = "MELSEC のフレーム形式です。QJ7
 pub(crate) const WORD_ORDER_HELP: &str = "32bit値（u32/f32等）の上位/下位ワードの並び。既定は MELSEC/SLMP が low_high（MELSEC標準）、Modbus が high_low（Modbus/IEEE慣習）。機種のマニュアルで確認してください。間違えると値が化けます（上位/下位が入れ替わります）。";
 
 /// The clock-method field's help (#1501 段 ①-b).
-pub(crate) const CLOCK_METHOD_HELP: &str = "PLC の時計を Hub の PC の時刻に合わせる方式です。handshake は PLC の回路（DATEWR・DATERD）が時計を扱い、Hub は下の番地で時刻と依頼・完了をやりとりします。handshake では時刻のワード・依頼・完了・PLC の時刻のワードの番地が要ります。special_relay は特殊リレー SM210・SD210〜SD216 を直に扱い（iQ-R だけ。Q では時計合わせ・読取りとも使えないと答えます）、下の番地は使いません。";
+pub(crate) const CLOCK_METHOD_HELP: &str = "PLC の時計を Hub の PC の時刻に合わせる方式です。handshake は PLC の回路（DATEWR・DATERD）が時計を扱い、Hub は下の番地で時刻と依頼・完了をやりとりします。handshake では時刻のワード・依頼・完了・PLC の時刻のワードの番地が要ります。special_relay は特殊リレー SM210・SD210〜SD216 を直に扱い（iQ-R だけ。Q では時計合わせ・読取りとも使えないと答えます）、下の番地は使いません。special_relay は SM213（時計データの読み出しの依頼）が ON の間は PLC が SD210〜SD216 を今の時計の値で上書きするので時計を合わせられず（断ります）、Hub から PLC の時計を読むには SM213 を ON にしておく必要があります。";
 
 /// `tagAddressHelp.ts` `addressHelpFor('slmp', ..).placeholder`.
 pub(crate) const PLACEHOLDER: &str = "D100（ビット指定: D100.5）";

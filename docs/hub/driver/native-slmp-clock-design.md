@@ -46,6 +46,8 @@ SLMP の設定の schema に詳細の項目として足す。REST と画面は s
 
 ### 4.1 回路の方式（`handshake`、iQ-R と Q で同じ）
 
+成功と答えた後の `after` の読取りが PC と 5 秒を超えてずれていたら、Hub が `verificationFailed` にする（回路が完了を返しても時計が写っていない場合。§4.2 の末尾）。
+
 時計合わせ:
 
 1. 暦と曜日を確かめる。だめなら何も送らずに `rejected`。
@@ -82,15 +84,16 @@ SLMP の設定の schema に詳細の項目として足す。REST と画面は s
 
 ### 4.2 特殊リレーの方式（`special_relay`、比べる元）
 
-ゲスト（`clock-v1`）と同じバイト列にする（`docs/hub/driver/banto-hub-driver-plugin-design.md` の H・H3）。
+ゲスト（`clock-v1`）と同じバイト列にする（`docs/hub/driver/banto-hub-driver-plugin-design.md` の H・H3）。ただし時計合わせの状態の読みは SM210〜SM213 の 4 点にする（ゲストは SM210〜SM211 の 2 点。下の SM213 の確かめのため。2026-12-17、#1162）。
 
-- 時計合わせ: SM210〜SM211 を読む（SM210 が ON なら `rejected`）→ SD210〜SD216 を書く → SM210 を ON → 100 ms ごとに最大 3 回の確かめの読み（SM211 が ON なら `device`、SM210 が 3 回とも ON なら `verificationFailed`）。
+- 時計合わせ: SM210〜SM213 を読む（SM210 が ON なら `rejected`。次に **SM213 が ON なら `rejected`**、何も書かない）→ SD210〜SD216 を書く → SM210 を ON → 100 ms ごとに最大 3 回の確かめの読み（SM210〜SM213。SM211 が ON なら `device`、SM210 が OFF でも SM213 が ON なら `verificationFailed`、SM210 が 3 回とも ON なら `verificationFailed`）。
+  - SM213 の確かめ（2026-12-17、#1162）: R08 の実機で、SM213 が ON だと PLC が SD210〜SD216 を今の時計の値で上書きし続けるので、書いた時刻は残らず、SM210 は OFF に戻り SM211 も OFF のまま、ドライバは `ok` と答えていた（5/5 回。Hub の `after` にはずれが出ていた）。そのため始めに SM213 が ON なら断る（文言に、書いた時刻は上書きされること・何も書いていないこと・SM213 を OFF にするか `handshake` を使うことを入れる）。確かめの読みで SM213 が途中から ON になっていたら、時計が変わったかは分からないので `verificationFailed`。SM213 が一瞬だけ ON になって戻った場合は見分けられない。Hub から時計を**読む**には SM213 が ON である必要があるので、この方式で読みと合わせを両方使うには、読みのときだけ ON にする運用が要る（合わせるときは OFF）。
 - 読取り: SM210〜SM213 を読み、SM213 が OFF か SM210 が ON なら `rejected`。その後 SD210〜SD216 を読む。
 - **段 ① は iQ-R だけ**（2026-12-10 オーナー）。Q は `unsupported`。必要になったら後で足す。
 - 実装（段 ①-c、`crates/banto-driver-slmp/src/clock/relay.rs`）: 送るバイト列は `crates/banto-driver-wasm/tests/slmp_h_clock.rs`（正常・SM210・SM211・終了コード）と `slmp_h3_clock_read.rs`（iQ-R の正常・SM213・SM210・暦）の期待値と同じで、単体の試験がそれを写して比べる。確かめの読みは 3 回とも `SendAfter` の 100 ms の後に送る（ゲストは待たずに送る。バイト列は同じ）。番地のキーと `clock_timeout_ms` は使わず、検証も番地を見ない（`clock_timeout_ms` の形だけは `none` と同じく確かめる）。
 - Q の扱い: 設定の検証では断らず（後で `cpu_type` を変えても壊れない）、時計合わせ・読取りとも何も送らずに `unsupported`。ゲストは時計合わせは標準 Q で同じく `unsupported` だが、読取りは標準 Q の SD210〜SD213（BCD）を読む。ネイティブは読取りも Q で `unsupported`。
 
-合わせた後の確かめは、hub の今の前後の読取り（`before`・`after`）をそのまま使う。
+合わせた後の確かめは、hub の今の前後の読取り（`before`・`after`）を使う。2026-12-17（#1162）から、ドライバが `ok` と答えても、`after` が読めて PLC と PC の差（`offsetSeconds`）の絶対値が 5 秒（`AFTER_TOLERANCE_SECONDS`）を超えていたら、Hub は `verificationFailed`（文に残っているずれの秒数と、時計が合っていないこと）にして、監査の結果の列も `failed` にする。`after` が読めなかったときは `ok` のまま、文に「確かめていません」を足す。ドライバの結果が `ok` 以外のときは変えない。この見直しは Hub の `ClockSync::run` で行い、ドライバ・方式を問わない（`handshake` も同じ）。
 
 ## 5. 試験
 

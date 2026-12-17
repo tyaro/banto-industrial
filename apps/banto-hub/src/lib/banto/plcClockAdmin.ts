@@ -162,7 +162,7 @@ export function clockSyncResultLabel(result: ClockSyncResultKind): string {
 		case 'device':
 			return '機器のエラー';
 		case 'verificationFailed':
-			return '確かめられなかった';
+			return '確かめられなかった・合っていない';
 		case 'timeout':
 			return '時間切れ（時計が変わったかは不明）';
 		case 'circuitError':

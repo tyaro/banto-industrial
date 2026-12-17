@@ -4,7 +4,10 @@
 //! requests are byte for byte the WASM SLMP guest's (`clock-v1` and
 //! `clock-read-v1`, the expected bytes of
 //! `crates/banto-driver-wasm/tests/slmp_h_clock.rs` and
-//! `slmp_h3_clock_read.rs`, which the tests below copy).
+//! `slmp_h3_clock_read.rs`, which the tests below copy) except the state
+//! reads of the clock set: this driver reads SM210-SM213 (4 points, like the
+//! clock read) where the guest reads SM210-SM211, so that an SM213 ON can be
+//! seen (below).
 //!
 //! ## The clock set ([`Relay::start`] / [`Relay::next`])
 //!
@@ -13,14 +16,21 @@
 //!    breaks nothing. (The guest also answers a standard Q `unsupported`.)
 //! 2. The calendar and the years 1980-2079 (as `handshake`); otherwise
 //!    `Rejected` with nothing sent.
-//! 3. Read SM210-SM211 (bits). SM210 ON (a clock set still pending):
-//!    `Rejected`, nothing written. SM211 is not looked at here.
+//! 3. Read SM210-SM213 (bits). SM210 ON (a clock set still pending):
+//!    `Rejected`, nothing written. Then SM213 ON (clock data read request):
+//!    `Rejected`, nothing written: while it is ON the PLC keeps overwriting
+//!    SD210-SD216 with its own clock, so the time written in 4
+//!    would be lost and SM210 would still go OFF (a false `Ok`, seen on an
+//!    R08 5 of 5). SM211 is not looked at here.
 //! 4. Write SD210-SD216 (year, month, day, hour, minute, second, weekday
 //!    0 = Sunday; BIN). 5. SM210 ON.
 //! 6. Every [`CONFIRM_INTERVAL`] (`SendAfter`, the first read too) read
-//!    SM210-SM211, at most [`CONFIRM_READS`] times: SM211 ON is
-//!    `Device` with code 211 (the clock data was wrong); SM210 OFF is `Ok`;
-//!    SM210 still ON at the last read is `VerificationFailed`.
+//!    SM210-SM213, at most [`CONFIRM_READS`] times: SM211 ON is
+//!    `Device` with code 211 (the clock data was wrong); SM210 OFF with
+//!    SM213 ON is `VerificationFailed` (SM213 came ON meanwhile, so whether
+//!    the clock changed is unknown; an SM213 that was ON only briefly and
+//!    went back cannot be told); SM210 OFF is otherwise `Ok`; SM210 still ON
+//!    at the last read is `VerificationFailed`.
 //!
 //! An end code at any step is `Device` and nothing more is sent (no
 //! withdrawal: the PLC turns SM210 OFF itself). A broken response is fatal.
@@ -63,7 +73,7 @@ pub(crate) const SM211_CODE: u32 = 211;
 /// Where a clock set is between two calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Run {
-    /// 3: the read of SM210-SM211.
+    /// 3: the read of SM210-SM213.
     Status,
     /// 4: SD210-SD216.
     Data,
@@ -137,7 +147,7 @@ impl Relay<'_> {
     fn confirm(&self, n: u16) -> Result<(Option<Run>, ClockProgress), FatalError> {
         Ok((
             Some(Run::Confirm(n)),
-            ClockProgress::SendAfter(CONFIRM_INTERVAL, self.read_step(&status(2))?),
+            ClockProgress::SendAfter(CONFIRM_INTERVAL, self.read_step(&status(4))?),
         ))
     }
 
@@ -154,7 +164,7 @@ impl Relay<'_> {
         }
         Ok((
             Some(Run::Status),
-            ClockProgress::Send(self.read_step(&status(2))?),
+            ClockProgress::Send(self.read_step(&status(4))?),
         ))
     }
 
@@ -170,11 +180,17 @@ impl Relay<'_> {
             Run::Status => {
                 let points = match self.got(response)? {
                     Got::Refused(err) => return done(Err(err)),
-                    Got::Data(data) => frame::bits(data, 2)?,
+                    Got::Data(data) => frame::bits(data, 4)?,
                 };
                 if points[0] {
                     return done(Err(ItemError::Rejected(
                         "始める前に SM210（時計データの設定の依頼）が ON のままです（前の時計合わせが終わっていない）。何も書いていません"
+                            .into(),
+                    )));
+                }
+                if points[3] {
+                    return done(Err(ItemError::Rejected(
+                        "SM213（時計データの読み出しの依頼）が ON の間は、書いた時刻が PLC の今の時計の値で上書きされるので、時計を合わせられません。何も書いていません。SM213 を OFF にするか、handshake（PLC の回路とのやりとり）の方式を使ってください"
                             .into(),
                     )));
                 }
@@ -202,7 +218,7 @@ impl Relay<'_> {
             Run::Confirm(n) => {
                 let points = match self.got(response)? {
                     Got::Refused(err) => return done(Err(err)),
-                    Got::Data(data) => frame::bits(data, 2)?,
+                    Got::Data(data) => frame::bits(data, 4)?,
                 };
                 if points[1] {
                     return done(Err(ItemError::Device(DeviceError::new(
@@ -214,6 +230,12 @@ impl Relay<'_> {
                     ))));
                 }
                 if !points[0] {
+                    if points[3] {
+                        return done(Err(ItemError::VerificationFailed(
+                            "SM213（時計データの読み出しの依頼）が途中で ON になりました。SD210〜SD216 が PLC の今の時計の値で上書きされた可能性があり、時計が変わったかは分かりません"
+                                .into(),
+                        )));
+                    }
                     return done(Ok(()));
                 }
                 if n >= CONFIRM_READS {
@@ -315,8 +337,9 @@ mod tests {
     // From `crates/banto-driver-wasm/tests/slmp_h_clock.rs` (the guest's
     // `slmp-runtime/tests/clock.rs`): 2026-11-07 (a Saturday) 09:05:30.
     const TIME: CivilTime = CivilTime::new(2026, 11, 7, 9, 5, 30);
-    /// 0401 subcommand 0003 (bit, iQ-R) of SM210, two points.
-    const STATUS_BODY: [u8; 12] = [1, 4, 3, 0, 0xd2, 0, 0, 0, SM, 0, 2, 0];
+    /// 0401 subcommand 0003 (bit, iQ-R) of SM210, four points (the guest's
+    /// reads two: this driver also looks at SM213).
+    const STATUS_BODY: [u8; 12] = [1, 4, 3, 0, 0xd2, 0, 0, 0, SM, 0, 4, 0];
     /// 1401 subcommand 0002 (word) of SD210-SD216: 2026, 11, 7, 9, 5, 30, 6.
     const DATA_BODY: [u8; 26] = [
         1, 0x14, 2, 0, 0xd2, 0, 0, 0, SD, 0, 7, 0, 0xea, 0x07, 11, 0, 7, 0, 9, 0, 5, 0, 30, 0, 6, 0,
@@ -401,14 +424,24 @@ mod tests {
         let (steps, result) = drive(
             &mut c,
             TIME,
-            &[bits(&[false, false]), ack(), ack(), bits(&[false, false])],
+            &[
+                bits(&[false, false, false, false]),
+                ack(),
+                ack(),
+                bits(&[false, false, false, false]),
+            ],
         );
         assert_eq!((steps, result), (success(), Ok(())));
         // A second run starts again from the status read.
         let (steps, result) = drive(
             &mut c,
             TIME,
-            &[bits(&[false, true]), ack(), ack(), bits(&[false, false])],
+            &[
+                bits(&[false, true, false, false]),
+                ack(),
+                ack(),
+                bits(&[false, false, false, false]),
+            ],
         );
         assert_eq!((steps, result), (success(), Ok(())));
     }
@@ -417,7 +450,7 @@ mod tests {
     #[test]
     fn sm210_and_sm211_outcomes() {
         // SM210 ON at the start: the one read, nothing written.
-        let (steps, result) = drive(&mut conn("R"), TIME, &[bits(&[true, false])]);
+        let (steps, result) = drive(&mut conn("R"), TIME, &[bits(&[true, false, false, false])]);
         assert_eq!(steps, vec![status_read(None)]);
         assert!(
             matches!(&result, Err(ItemError::Rejected(m)) if m.contains("SM210")),
@@ -428,7 +461,12 @@ mod tests {
         let (steps, result) = drive(
             &mut conn("R"),
             TIME,
-            &[bits(&[false, false]), ack(), ack(), bits(&[false, true])],
+            &[
+                bits(&[false, false, false, false]),
+                ack(),
+                ack(),
+                bits(&[false, true, false, false]),
+            ],
         );
         assert_eq!(steps, success());
         assert!(
@@ -441,12 +479,12 @@ mod tests {
             &mut conn("R"),
             TIME,
             &[
-                bits(&[false, false]),
+                bits(&[false, false, false, false]),
                 ack(),
                 ack(),
-                bits(&[true, false]),
-                bits(&[true, false]),
-                bits(&[true, false]),
+                bits(&[true, false, false, false]),
+                bits(&[true, false, false, false]),
+                bits(&[true, false, false, false]),
             ],
         );
         let mut want = success();
@@ -462,15 +500,49 @@ mod tests {
             &mut conn("R"),
             TIME,
             &[
-                bits(&[false, false]),
+                bits(&[false, false, false, false]),
                 ack(),
                 ack(),
-                bits(&[true, false]),
-                bits(&[false, false]),
+                bits(&[true, false, false, false]),
+                bits(&[false, false, false, false]),
             ],
         );
         assert_eq!(steps.len(), 5);
         assert_eq!(result, Ok(()));
+    }
+
+    /// SM213 ON at the start: the one read, nothing written. SM213 coming ON
+    /// during the confirm reads: verification failed.
+    #[test]
+    fn sm213_on_refuses_the_clock_set() {
+        let (steps, result) = drive(&mut conn("R"), TIME, &[bits(&[false, false, false, true])]);
+        assert_eq!(steps, vec![status_read(None)], "only the status, no write");
+        assert!(
+            matches!(&result, Err(ItemError::Rejected(m)) if m.contains("SM213") && m.contains("何も書いていません")),
+            "{result:?}"
+        );
+        // SM210 ON is still looked at first.
+        let (_, result) = drive(&mut conn("R"), TIME, &[bits(&[true, false, false, true])]);
+        assert!(
+            matches!(&result, Err(ItemError::Rejected(m)) if m.contains("SM210")),
+            "{result:?}"
+        );
+        // SM213 came ON after the set: SM210 is OFF but the clock is unknown.
+        let (steps, result) = drive(
+            &mut conn("R"),
+            TIME,
+            &[
+                bits(&[false, false, false, false]),
+                ack(),
+                ack(),
+                bits(&[false, false, false, true]),
+            ],
+        );
+        assert_eq!(steps, success());
+        assert!(
+            matches!(&result, Err(ItemError::VerificationFailed(m)) if m.contains("SM213")),
+            "{result:?}"
+        );
     }
 
     /// `an_end_code_is_a_device_error_and_stops_sending` (step 2), and the
@@ -478,7 +550,12 @@ mod tests {
     #[test]
     fn an_end_code_is_device_and_stops_sending() {
         for failing in 1..=4 {
-            let mut answers = vec![bits(&[false, false]), ack(), ack(), bits(&[false, false])];
+            let mut answers = vec![
+                bits(&[false, false, false, false]),
+                ack(),
+                ack(),
+                bits(&[false, false, false, false]),
+            ];
             answers.truncate(failing);
             answers[failing - 1] = refused(0xC051);
             let (steps, result) = drive(&mut conn("R"), TIME, &answers);
