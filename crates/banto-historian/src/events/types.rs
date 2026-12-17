@@ -6,7 +6,8 @@ use thiserror::Error;
 
 /// 受ける時刻の範囲（0001-01-02 から 9999-12-31 の UTC の 0 時まで）。どの時差でも日付が
 /// 4 桁の年の `YYYYMMDD` に収まる。
-const TIME_RANGE_MS: std::ops::RangeInclusive<i64> = -62_135_510_400_000..=253_402_214_400_000;
+pub(super) const TIME_RANGE_MS: std::ops::RangeInclusive<i64> =
+    -62_135_510_400_000..=253_402_214_400_000;
 
 pub(super) fn check_time(what: &str, ms: i64) -> Result<(), String> {
     if TIME_RANGE_MS.contains(&ms) {
@@ -34,7 +35,7 @@ pub enum EventCategory {
 }
 
 impl EventCategory {
-    const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Collection,
         Self::Threshold,
         Self::Note,
@@ -207,6 +208,14 @@ pub enum GapReason {
 }
 
 impl GapReason {
+    const ALL: [Self; 5] = [
+        Self::Dropped,
+        Self::Unobserved,
+        Self::RetentionExpired,
+        Self::HistoryRecreated,
+        Self::Rejected,
+    ];
+
     /// DB に書く名前。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -216,6 +225,10 @@ impl GapReason {
             Self::HistoryRecreated => "history_recreated",
             Self::Rejected => "rejected",
         }
+    }
+
+    pub(super) fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s)
     }
 }
 

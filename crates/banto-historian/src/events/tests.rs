@@ -8,6 +8,8 @@ use banto_tstore::ManualClock;
 use super::*;
 use crate::test_support::{held_data, modes};
 
+mod reading;
+
 const MIN: i64 = 60_000;
 const DAY: i64 = 86_400_000;
 const JST: i64 = 9 * 3_600_000;
@@ -112,6 +114,7 @@ async fn unobserved(store: &EventStore) -> Vec<(String, String, i64, i64)> {
 const COUNT_EVENTS: &str = "SELECT COUNT(*) FROM events";
 const COUNT_ABNORMAL: &str = "SELECT COUNT(*) FROM events WHERE kind = 'abnormal_end'";
 const COUNT_GAPS: &str = "SELECT COUNT(*) FROM event_gaps";
+const COUNT_SHRUNK: &str = "SELECT COUNT(*) FROM event_gaps WHERE original_last_day IS NOT NULL";
 
 // ---- 表 ----
 
@@ -935,14 +938,20 @@ async fn each_abnormal_end_is_recorded_once_with_the_unobserved_range() {
     let store = open(temp.path(), &clock).await;
     // 確かだった時刻（second）が今より先なので、記録した時刻のうち今以下の物は無く、欠けは今だけ。
     let second_gap = ("20261217".into(), "20261217".into(), third, third);
-    assert_eq!(unobserved(&store).await, [first_gap, second_gap]);
+    // 初めの欠けは今より先に書いた物なので、時計が先へ飛んでいたとみなして今までに直り、同じ範囲になる。
+    assert_eq!(unobserved(&store).await.last(), Some(&second_gap));
     assert_eq!(count(&store, COUNT_ABNORMAL).await, 2);
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
     store.close().await.unwrap();
 
     // 始末した回は、二度と残さない。
     let store = open(temp.path(), &clock).await;
     assert_eq!(count(&store, COUNT_ABNORMAL).await, 2);
     assert_eq!(count(&store, COUNT_GAPS).await, 2);
+    // 時計が直ると、縮めた初めの欠けは元の範囲に戻り、2 つ目の欠けも残る。
+    clock.set_now_ms(second + MIN);
+    store.mark_alive(None).await.unwrap();
+    assert_eq!(unobserved(&store).await, [first_gap, second_gap]);
     store.close().await.unwrap();
 }
 
@@ -1561,6 +1570,11 @@ async fn gap_lookups_use_their_indexes() {
             6,
         ),
         (super::feed::GAP_EXISTS_BY_ALL, "event_gaps_by_day", 11),
+        (
+            super::feed::GAP_EXISTS_BY_ALL,
+            "event_gaps_by_original_day",
+            11,
+        ),
     ] {
         let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")));
         for _ in 0..params {
@@ -1604,6 +1618,41 @@ async fn a_rejected_event_with_a_day_cursor_in_one_commit_resends_unchanged() {
     store.advance_feed(feed.feed_id, &commit).await.unwrap();
     assert_eq!(count(&store, COUNT_GAPS).await, gaps);
     assert_eq!(days(&store).await, before);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_gap_shrunk_by_the_clock_is_not_added_again_on_resend() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    store.register_producer("alarm-1", "炉").await.unwrap();
+    let feed = store.start_feed("alarm-1", "h1", None).await.unwrap();
+    clock.set_now_ms(FAR);
+    let first = FeedCommit {
+        events: vec![event_of("alarm-1", "k", FAR)],
+        cursor: Some(1),
+        ..FeedCommit::default()
+    };
+    store.advance_feed(feed.feed_id, &first).await.unwrap();
+    // 時刻が使えない件と、在る鍵と中身の違う件（時刻は先の時計の物）を断る。
+    let mut changed = event_of("alarm-1", "k", FAR);
+    changed.body.text = Some("別の中身".into());
+    let commit = FeedCommit {
+        events: vec![changed, event_of("alarm-1", "bad", i64::MAX)],
+        cursor: Some(2),
+        ..FeedCommit::default()
+    };
+    store.advance_feed(feed.feed_id, &commit).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
+    clock.set_now_ms(T0);
+    store.mark_alive(None).await.unwrap();
+    let shrunk = "SELECT COUNT(*) FROM event_gaps WHERE original_last_day IS NOT NULL";
+    assert_eq!(count(&store, shrunk).await, 2);
+    let timed = "SELECT COUNT(*) FROM event_gaps WHERE original_from_ms IS NOT NULL";
+    assert_eq!(count(&store, timed).await, 1);
+    store.advance_feed(feed.feed_id, &commit).await.unwrap();
+    assert_eq!(count(&store, COUNT_GAPS).await, 2);
     store.close().await.unwrap();
 }
 
