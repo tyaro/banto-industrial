@@ -123,6 +123,11 @@
 //! 終わらせる)、表の残りをすべて書き切る(上限 `WRITE_AUDIT_FLUSH_TIMEOUT` = 5 秒)。
 //! 時間切れなら、書けなかった件数を 1 行のログにまとめて先へ進む。
 //!
+//! ## 保持 (#1546、2026-12-17 オーナー決定)
+//!
+//! 既定 90 日・2,000,000 行で古い行を消す専用の 1 時間周期のタスクは [`retention`] モジュール
+//! (guard・`change_seq` 最大の行の保護・束の消し方はそこの doc)。
+//!
 //! ## 口と主体 (`channel`・`api_key_*`・`actor_*`、#1280、2026-12-02 オーナー決定)
 //!
 //! 0113・0118(docs/hub/hub-manual-write-design.md §5)で、行の主体は **API キー**
@@ -155,6 +160,8 @@ use banto_storage::ColumnMap;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use utoipa::ToSchema;
+
+pub mod retention;
 
 /// `hub_write_audit.action` の値 (`db.rs` の SQL `CHECK` と対応)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

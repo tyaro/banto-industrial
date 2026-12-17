@@ -71,6 +71,7 @@
 use std::future::Future;
 
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
 
 use banto_core::BantoError;
 
@@ -80,6 +81,12 @@ const KEY_SERVER_BIND: &str = "server.bind";
 const KEY_SERVER_PORT: &str = "server.port";
 const KEY_DATA_DIR: &str = "data.dir";
 const KEY_RETENTION_DAYS: &str = "retention.days";
+pub(crate) const KEY_WRITE_AUDIT_RETENTION_DAYS: &str = "write_audit.retention_days";
+pub(crate) const KEY_WRITE_AUDIT_RETENTION_ROWS: &str = "write_audit.retention_rows";
+
+/// 書込み監査の剪定が最後に正常と見た時刻（JSON、`crate::write_audit::retention`）。
+/// 利用者の設定ではない。
+pub(crate) const KEY_WRITE_AUDIT_PRUNE_CLOCK: &str = "write_audit.prune_clock";
 
 const KEY_MQTT_ENABLED: &str = "mqtt.enabled";
 const KEY_MQTT_HOST: &str = "mqtt.host";
@@ -122,6 +129,16 @@ fn parse_retention(raw: Option<String>, default: Option<i64>) -> Option<i64> {
 pub const DEFAULT_PORT: u16 = 8722;
 /// tstore 保持期間の既定日数（§3.3 (a) 決定: 「保持期間は既定7日」）。
 pub const DEFAULT_RETENTION_DAYS: i64 = 7;
+
+/// 書込み監査（`hub_write_audit`）の保持の既定（#1546、2026-12-17 オーナー決定）:
+/// 90 日・2,000,000 行。
+pub const DEFAULT_WRITE_AUDIT_RETENTION_DAYS: i64 = 90;
+pub const DEFAULT_WRITE_AUDIT_RETENTION_ROWS: i64 = 2_000_000;
+/// 保持日数の上限（100 年）。SQLite の日付計算が範囲を超えて NULL を返し、剪定の条件が
+/// 黙って無効になるのを避けるため、これを超える設定は REST で断る。
+pub const MAX_WRITE_AUDIT_RETENTION_DAYS: i64 = 36_500;
+/// 保持行数の上限（10 億）。
+pub const MAX_WRITE_AUDIT_RETENTION_ROWS: i64 = 1_000_000_000;
 
 /// MQTT ブローカーの既定ポート（設計 §5.3）。
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
@@ -185,6 +202,60 @@ impl Default for StoreSettings {
         Self {
             data_dir: "./data".to_string(),
             retention_days: Some(DEFAULT_RETENTION_DAYS),
+        }
+    }
+}
+
+/// 書込み監査（`hub_write_audit`）の保持（#1546）。`audit_log`（[`AuditSettings`]）の保持とは
+/// 別のキー（`write_audit.*`）で、規約は同じ: 独立した 2 軸で先に当たったほうで消し、
+/// `None`・0 以下はその軸が無制限。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteAuditRetention {
+    pub retention_days: Option<i64>,
+    pub retention_rows: Option<i64>,
+}
+
+impl Default for WriteAuditRetention {
+    fn default() -> Self {
+        Self {
+            retention_days: Some(DEFAULT_WRITE_AUDIT_RETENTION_DAYS),
+            retention_rows: Some(DEFAULT_WRITE_AUDIT_RETENTION_ROWS),
+        }
+    }
+}
+
+/// [`WriteAuditRetention`] の保存値そのもの（未設定は `None`）。剪定は、これが今も同じことを
+/// DELETE 文の中で確かめる（`crate::write_audit::retention`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredWriteAuditRetention {
+    pub days: Option<String>,
+    pub rows: Option<String>,
+}
+
+impl StoredWriteAuditRetention {
+    /// 2 つの値を 1 つの SELECT で読む（保存の前後の値が混ざらない）。[`SettingsService`] には
+    /// 複数のキーを一度に読む口も pool を取り出す口も無いので、pool から直に読む。
+    pub async fn read(pool: &SqlitePool) -> Result<Self, BantoError> {
+        let (days, rows) = sqlx::query_as(
+            "SELECT (SELECT value FROM settings WHERE key = ?1), \
+                    (SELECT value FROM settings WHERE key = ?2)",
+        )
+        .bind(KEY_WRITE_AUDIT_RETENTION_DAYS)
+        .bind(KEY_WRITE_AUDIT_RETENTION_ROWS)
+        .fetch_one(pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
+        Ok(Self { days, rows })
+    }
+
+    /// 未設定は [`WriteAuditRetention::default`]（90 日・2,000,000 行）、`0` 以下は無制限
+    /// （[`parse_retention`]）。
+    pub fn config(&self) -> WriteAuditRetention {
+        let defaults = WriteAuditRetention::default();
+        WriteAuditRetention {
+            retention_days: parse_retention(self.days.clone(), defaults.retention_days),
+            retention_rows: parse_retention(self.rows.clone(), defaults.retention_rows),
         }
     }
 }
@@ -333,6 +404,13 @@ pub trait HubSettingsExt {
     /// なければ空でも保存してよい」入力）と対称にするため。
     fn mqtt_config(&self) -> impl Future<Output = Result<MqttSettings, BantoError>> + Send;
 
+    /// #1546: 書込み監査の保持を保存する。`None` は `"0"` として保存する
+    /// （`set_store_config` と同じ）。読むほうは [`StoredWriteAuditRetention::read`]。
+    fn set_write_audit_retention(
+        &self,
+        config: &WriteAuditRetention,
+    ) -> impl Future<Output = Result<(), BantoError>> + Send;
+
     fn set_mqtt_config(
         &self,
         config: &MqttSettings,
@@ -394,6 +472,19 @@ impl HubSettingsExt for SettingsService {
         self.set_many(&[
             (KEY_DATA_DIR, config.data_dir.as_str()),
             (KEY_RETENTION_DAYS, retention_days.as_str()),
+        ])
+        .await
+    }
+
+    async fn set_write_audit_retention(
+        &self,
+        config: &WriteAuditRetention,
+    ) -> Result<(), BantoError> {
+        let days = config.retention_days.unwrap_or(0).to_string();
+        let rows = config.retention_rows.unwrap_or(0).to_string();
+        self.set_many(&[
+            (KEY_WRITE_AUDIT_RETENTION_DAYS, days.as_str()),
+            (KEY_WRITE_AUDIT_RETENTION_ROWS, rows.as_str()),
         ])
         .await
     }
@@ -813,5 +904,91 @@ mod tests {
 
         let config = svc.audit_config().await.unwrap();
         assert_eq!(config.retention_days, None);
+    }
+
+    // --- 書込み監査の保持（#1546）---
+
+    async fn service_and_pool() -> (SettingsService, SqlitePool) {
+        let pool = migrate_memory().await.expect("migrate_memory");
+        (SettingsService::new(Db::Sqlite(pool.clone())), pool)
+    }
+
+    async fn read_write_audit(pool: &SqlitePool) -> WriteAuditRetention {
+        StoredWriteAuditRetention::read(pool)
+            .await
+            .unwrap()
+            .config()
+    }
+
+    #[tokio::test]
+    async fn write_audit_retention_defaults_to_90_days_and_2_million_rows() {
+        let (_svc, pool) = service_and_pool().await;
+        let config = read_write_audit(&pool).await;
+        assert_eq!(config, WriteAuditRetention::default());
+        assert_eq!(config.retention_days, Some(90));
+        assert_eq!(config.retention_rows, Some(2_000_000));
+    }
+
+    #[tokio::test]
+    async fn write_audit_retention_round_trips_including_unlimited() {
+        let (svc, pool) = service_and_pool().await;
+        let config = WriteAuditRetention {
+            retention_days: Some(30),
+            retention_rows: None,
+        };
+        svc.set_write_audit_retention(&config).await.unwrap();
+        assert_eq!(read_write_audit(&pool).await, config);
+
+        let both_none = WriteAuditRetention {
+            retention_days: None,
+            retention_rows: None,
+        };
+        svc.set_write_audit_retention(&both_none).await.unwrap();
+        assert_eq!(read_write_audit(&pool).await, both_none);
+    }
+
+    /// 直に書かれた `0`・負の値は、その軸が無制限（既定には戻らない）。
+    #[tokio::test]
+    async fn write_audit_retention_non_positive_stored_value_is_unlimited() {
+        let (svc, pool) = service_and_pool().await;
+        svc.set(KEY_WRITE_AUDIT_RETENTION_DAYS, "0").await.unwrap();
+        svc.set(KEY_WRITE_AUDIT_RETENTION_ROWS, "-3").await.unwrap();
+        let config = read_write_audit(&pool).await;
+        assert_eq!(config.retention_days, None);
+        assert_eq!(config.retention_rows, None);
+    }
+
+    /// `audit_log` の保持・tstore の `retention.days` とは別のキーで、書いても読んでも
+    /// 混ざらない。
+    #[tokio::test]
+    async fn write_audit_retention_is_independent_of_other_retention_settings() {
+        let (svc, pool) = service_and_pool().await;
+        svc.set_audit_config(&AuditSettings {
+            retention_days: Some(11),
+            retention_rows: Some(22),
+        })
+        .await
+        .unwrap();
+        svc.set_store_config(&StoreSettings {
+            data_dir: "./d".to_owned(),
+            retention_days: Some(33),
+        })
+        .await
+        .unwrap();
+        svc.set_write_audit_retention(&WriteAuditRetention {
+            retention_days: Some(44),
+            retention_rows: Some(55),
+        })
+        .await
+        .unwrap();
+
+        let audit = svc.audit_config().await.unwrap();
+        assert_eq!(
+            (audit.retention_days, audit.retention_rows),
+            (Some(11), Some(22))
+        );
+        assert_eq!(svc.store_config().await.unwrap().retention_days, Some(33));
+        let wa = read_write_audit(&pool).await;
+        assert_eq!((wa.retention_days, wa.retention_rows), (Some(44), Some(55)));
     }
 }
