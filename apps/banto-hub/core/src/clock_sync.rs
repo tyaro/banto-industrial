@@ -91,8 +91,14 @@
 //!
 //! - **前後の読取り（H3）**: 送る直前と直後に、同じハンドルで PLC の時計を新しく読み
 //!   （`BrokerHandle::read_clock`、`crate::clock_read`。使い回さない）、記録の
-//!   `before`・`after` に載せる。読取りの結果が何であっても時計合わせは止めず、
-//!   `result` も変えない。時計合わせが `unknown` などで接続が落ちていても直後の
+//!   `before`・`after` に載せる。読取りの結果が何であっても時計合わせは止めない
+//!   （`before` の失敗で送らないことはしない）。`after` は結果を見直すのに使う
+//!   （[`confirm_with_after`]。実機 R08 で、ドライバは `ok` と言うのに時計が変わって
+//!   いない例が 5/5 回あった）: `result` が `ok` のときだけ、`after` が読めて
+//!   PLC と PC の差の絶対値が [`AFTER_TOLERANCE_SECONDS`] を超えていれば
+//!   `verificationFailed`（`code` は変えない）、読めなければ `ok` のまま文に
+//!   「確かめていません」を足す。`ok` 以外の結果は変えない。どのドライバ・方式にも
+//!   同じく当たる。時計合わせが `unknown` などで接続が落ちていても直後の
 //!   読取りは試みる（`unavailable` などがそのまま残る）。`busy`・セッション無し・
 //!   切断中は前後とも `None`。実行の後は、その接続の GET の使い回しを捨てる。
 //!
@@ -166,7 +172,9 @@ use utoipa::ToSchema;
 
 use crate::audit::{AuditActor, AuditEntry, AuditLogService};
 use crate::broker_glue::HubSessions;
-use crate::clock_read::{reading_from, unavailable, ClockReadCache, ClockReadView, ClockReading};
+use crate::clock_read::{
+    reading_from, unavailable, ClockReadCache, ClockReadResult, ClockReadView, ClockReading,
+};
 use crate::hub::CollectorManager;
 
 /// 監査の `resource`。
@@ -304,16 +312,21 @@ pub enum ClockTrigger {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ClockResult {
-    /// 合わせた。
+    /// 合わせた。ドライバが成功と言い、直後の読取りでもずれが
+    /// [`AFTER_TOLERANCE_SECONDS`] 秒以内（直後の読取りが読めなかったときも `ok` だが、
+    /// 文に「確かめていません」が付く）。
     Ok,
     /// ドライバ・機種が扱わない（標準 Q など）。何も変えていない。
     Unsupported,
-    /// ドライバが送る前に断った（ゲストの `clock_set` が無効、SM210 が残っている
-    /// など）。
+    /// ドライバが送る前に断った（ゲストの `clock_set` が無効、SM210 が残っている、
+    /// 特殊リレーの方式で SM213 が ON で時刻が上書きされるなど）。
     Rejected,
     /// 機器の終了コード（`code`）。
     Device,
-    /// 確かめられなかった（SM210 が ON のまま）。時計が変わったかは分からない。
+    /// 確かめられなかった・合っていない。ドライバが完了を確かめられなかった
+    /// （SM210 が ON のままなど。時計が変わったかは分からない）か、ドライバは
+    /// 成功と言ったが直後の読取りで PLC の時計が PC と [`AFTER_TOLERANCE_SECONDS`]
+    /// 秒を超えてずれていた（[`confirm_with_after`]。時計は合っていない）。
     VerificationFailed,
     /// #1501 段 ①-b（#1505）: PLC の回路とのやりとりで、完了が時間内に来ない・依頼を
     /// OFF にした後に戻らない（`ItemError::TimedOut`）。時計が変わったかは分からない。
@@ -409,6 +422,42 @@ pub fn classify(outcome: &ClockOutcome) -> (ClockResult, Option<u32>, String) {
             ClockResult::Unknown,
             None,
             format!("結果不明（時計が変わったかは分かりません。自動では再送しません）: {err}"),
+        ),
+    }
+}
+
+/// 直後の読取りの差（`plcTime − pcTime`）で `ok` を見直すときの許容の秒。両方とも
+/// 秒に切り捨てなので ±1 s の誤差と、読取りの往復の遅れを見込む。
+pub const AFTER_TOLERANCE_SECONDS: i64 = 5;
+
+/// 直後の読取り `after` で `result` を見直す（純関数。モジュール doc「前後の読取り」）。
+/// `result` が `ok` のときだけ働く: `after` が読めて差の絶対値が
+/// [`AFTER_TOLERANCE_SECONDS`] を超えれば `verificationFailed`、許容内ならそのまま、
+/// 読めなければ `ok` のまま文に確かめていないことを足す。`code` は変えない。
+pub fn confirm_with_after(
+    result: ClockResult,
+    message: String,
+    after: &ClockReading,
+) -> (ClockResult, String) {
+    if result != ClockResult::Ok {
+        return (result, message);
+    }
+    match (after.result, after.offset_seconds) {
+        (ClockReadResult::Ok, Some(offset)) => {
+            if offset.unsigned_abs() > AFTER_TOLERANCE_SECONDS.unsigned_abs() {
+                (
+                    ClockResult::VerificationFailed,
+                    format!(
+                        "ドライバは成功と答えましたが、合わせた後の PLC の時計は PC と {offset:+} 秒ずれています（許容は ±{AFTER_TOLERANCE_SECONDS} 秒）。時計は合っていません"
+                    ),
+                )
+            } else {
+                (result, message)
+            }
+        }
+        _ => (
+            result,
+            format!("{message}（合わせた後の時計は読めず、確かめていません）"),
         ),
     }
 }
@@ -984,6 +1033,8 @@ impl ClockSync {
         // `unavailable`）。
         let connected = *handle.status_watch().borrow() == BrokerConnectionStatus::Connected;
         let after = self.read_via(connected, handle.read_clock()).await;
+        // ドライバが `ok` でも、直後の読取りで大きくずれていれば失敗にする。
+        let (result, message) = confirm_with_after(result, message, &after);
         ClockSyncRecord {
             at: utc_now_rfc3339(),
             trigger,
@@ -1517,6 +1568,82 @@ mod tests {
         assert_eq!(time, CivilTime::new(2026, 11, 7, 9, 5, 30));
         assert_eq!(civil_time_text(&time), "2026-11-07T09:05:30");
         assert_eq!(truncate_to_minute(now), at(2026, 11, 7, 9, 5, 0));
+    }
+
+    fn reading(result: ClockReadResult, offset: Option<i64>) -> ClockReading {
+        ClockReading {
+            at: "2026-12-17T00:00:00Z".into(),
+            result,
+            code: None,
+            message: String::new(),
+            plc_time: offset.map(|_| "2026-12-17T09:00:00".into()),
+            pc_time: "2026-12-17T09:00:00".into(),
+            offset_seconds: offset,
+        }
+    }
+
+    #[test]
+    fn the_after_reading_reviews_only_an_ok() {
+        let go = |result, offset| {
+            confirm_with_after(
+                result,
+                "合わせました".into(),
+                &reading(ClockReadResult::Ok, offset),
+            )
+        };
+        // 境目: ±5 は ok、±6 は verificationFailed。
+        for offset in [0, 1, -5, 5] {
+            assert_eq!(
+                go(ClockResult::Ok, Some(offset)),
+                (ClockResult::Ok, "合わせました".to_string()),
+                "{offset}"
+            );
+        }
+        for offset in [6, -6, 300, i64::MIN, i64::MAX] {
+            let (result, message) = go(ClockResult::Ok, Some(offset));
+            assert_eq!(result, ClockResult::VerificationFailed, "{offset}");
+            assert!(message.contains("時計は合っていません"), "{message}");
+        }
+        let (_, message) = go(ClockResult::Ok, Some(-300));
+        assert!(message.contains("-300 秒"), "{message}");
+        let (_, message) = go(ClockResult::Ok, Some(300));
+        assert!(message.contains("+300 秒"), "{message}");
+        // 読めなかった（Ok 以外、または差が無い）: ok のまま、確かめていないと足す。
+        for after in [
+            reading(ClockReadResult::Rejected, None),
+            reading(ClockReadResult::Unavailable, None),
+            reading(ClockReadResult::Unknown, None),
+            reading(ClockReadResult::Ok, None),
+        ] {
+            let (result, message) =
+                confirm_with_after(ClockResult::Ok, "合わせました".into(), &after);
+            assert_eq!(result, ClockResult::Ok);
+            assert!(message.starts_with("合わせました"), "{message}");
+            assert!(message.contains("確かめていません"), "{message}");
+        }
+        // ok 以外は変えない（大きなずれでも読めなくても）。
+        for result in [
+            ClockResult::Unsupported,
+            ClockResult::Rejected,
+            ClockResult::Device,
+            ClockResult::VerificationFailed,
+            ClockResult::Timeout,
+            ClockResult::CircuitError,
+            ClockResult::Unavailable,
+            ClockResult::Unknown,
+            ClockResult::NotOffered,
+            ClockResult::Busy,
+        ] {
+            for after in [
+                reading(ClockReadResult::Ok, Some(300)),
+                reading(ClockReadResult::Unavailable, None),
+            ] {
+                assert_eq!(
+                    confirm_with_after(result, "元の文".into(), &after),
+                    (result, "元の文".to_string())
+                );
+            }
+        }
     }
 
     #[test]

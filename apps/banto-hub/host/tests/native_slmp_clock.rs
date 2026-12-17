@@ -41,9 +41,14 @@ enum Mode {
     ForceError = 1,
     /// 回路が止まっている（時計は進むが、依頼にも完了にも触らない）。
     Stalled = 2,
+    /// 依頼には完了を返すが、時刻を写さない（DATEWRP が効いていない回路。ドライバは
+    /// `ok` と言うが、後の読取りでずれが見える）。
+    IgnoreSet = 3,
 }
 
-/// 模擬の時計（毎スキャン 1 秒進む）と 3 本の回路を動かすタスク。
+/// 模擬の時計（実時間どおりに進む）と 3 本の回路を動かすタスク。時計の進みを実時間に
+/// 近くしてあるのは、Hub が合わせた後の読取りのずれ（PC の時刻との差）を許容の 5 秒で
+/// 見るため（以前の 1 スキャンごとに 1 秒は、30 ms で 1 秒進み許容を超える）。
 struct Circuit {
     mode: Arc<AtomicU8>,
     clock: Arc<Mutex<NaiveDateTime>>,
@@ -59,13 +64,21 @@ impl Circuit {
             let mut previous = false;
             let mut error = false;
             let mut interval = tokio::time::interval(TICK);
+            let mut last = tokio::time::Instant::now();
+            let mut carry_ms: u128 = 0;
             loop {
                 interval.tick().await;
-                // SM400 → DATERD D3010: 毎スキャン、模擬の時計を出す（その後 1 秒進める）。
+                // 実時間の経過を秒に直して時計を進める（端数は次の回へ）。
+                let t = tokio::time::Instant::now();
+                carry_ms += t.duration_since(last).as_millis();
+                last = t;
+                let secs = (carry_ms / 1000) as i64;
+                carry_ms %= 1000;
+                // SM400 → DATERD D3010: 毎スキャン、模擬の時計を出す（その後、経過の秒だけ進める）。
                 let now = {
                     let mut guard = c.lock().unwrap();
                     let now = *guard;
-                    *guard = now + ChronoDuration::seconds(1);
+                    *guard = now + ChronoDuration::seconds(secs);
                     now
                 };
                 let weekday = now.weekday().num_days_from_sunday() as u16;
@@ -91,8 +104,10 @@ impl Circuit {
                     let parsed = NaiveDate::from_ymd_opt(word(0) as i32, word(1), word(2))
                         .and_then(|d| d.and_hms_opt(word(3), word(4), word(5)));
                     match parsed {
+                        Some(_) if m.load(Ordering::SeqCst) == Mode::IgnoreSet as u8 => {}
                         Some(time) if m.load(Ordering::SeqCst) != Mode::ForceError as u8 => {
                             *c.lock().unwrap() = time;
+                            carry_ms = 0;
                         }
                         _ => error = true,
                     }
@@ -254,7 +269,7 @@ async fn a_clock_sync_through_the_circuit_sets_the_plc_clock_and_is_audited() {
     // その後も D3010〜D3016 が合わせた時刻から進み続ける。
     let sec_now = || *circuit.clock.lock().unwrap();
     let first = sec_now();
-    wait_until(|| sec_now() > first + ChronoDuration::seconds(3)).await;
+    wait_until(|| sec_now() > first + ChronoDuration::seconds(2)).await;
     assert!(first >= target);
     assert_eq!(sim.get_word(SlmpDevice::D, READ), 2026);
 
@@ -309,6 +324,35 @@ async fn a_circuit_that_never_completes_times_out_and_the_request_goes_back_off(
     let audit = rig.audit().await;
     assert_eq!(audit.len(), 1, "{audit:?}");
     assert_eq!(audit[0].1["result"], "timeout");
+
+    rig.sessions.shutdown().await;
+    circuit.stop().await;
+}
+
+/// 実機 R08 の不具合（2026-12-17、#1162）: ドライバが `ok` と言っても、直後の読取りで PLC の
+/// 時計が大きくずれていれば、Hub は `verificationFailed`・監査は `failed` にする。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ok_from_the_driver_with_a_far_off_clock_afterwards_is_verification_failed() {
+    let sim = Arc::new(Simulator::start().await);
+    let circuit = Circuit::spawn(sim.clone(), at(2020, 1, 1, 0, 0, 0));
+    circuit.set_mode(Mode::IgnoreSet);
+    let rig = Rig::start(
+        &clock_conn("127.0.0.1", sim.addr.port(), true),
+        at(2026, 12, 10, 13, 45, 10),
+    )
+    .await;
+
+    let record = rig.run().await;
+    assert_eq!(record.result, ClockResult::VerificationFailed, "{record:?}");
+    assert!(record.message.contains("ずれ"), "{}", record.message);
+    // 回路は時計を写さなかった。
+    assert_eq!(circuit.clock.lock().unwrap().year(), 2020);
+    let after = record.after.as_ref().expect("after");
+    assert!(after.offset_seconds.expect("offset") < -5);
+    let audit = rig.audit().await;
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert_eq!(audit[0].0, "failed");
+    assert_eq!(audit[0].1["result"], "verificationFailed");
 
     rig.sessions.shutdown().await;
     circuit.stop().await;

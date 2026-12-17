@@ -101,7 +101,7 @@ describe('結果のラベル', () => {
 		['unsupported', 'この機種は非対応'],
 		['rejected', 'ドライバが断った'],
 		['device', '機器のエラー'],
-		['verificationFailed', '確かめられなかった'],
+		['verificationFailed', '確かめられなかった・合っていない'],
 		['timeout', '時間切れ（時計が変わったかは不明）'],
 		['circuitError', 'PLC の回路がエラーを返した'],
 		['unavailable', '送っていない（未接続など）'],
