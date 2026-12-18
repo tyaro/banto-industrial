@@ -41,7 +41,7 @@
 //!    監査の保留の起動時の流し込み、`restore_applied` の記録、監査ログの剪定、
 //!    （`banto-serve` だけ）閲覧公開の種まき。
 //! 5. （欠番。#1324 段 5 で Hub 経由のつなぎ（`HubService`）を消した。番号は保つ）
-//! 6. 収集サービスを組み（保存設定 `data.dir` を読めないとき、
+//! 6. 収集の保存先を確かめる（保存設定 `data.dir` を読めないとき、
 //!    [`EngineConfig::store_config_required`] なら pool を閉じてから
 //!    [`EngineStartError::StoreConfig`]、そうでなければ既定値で続行。保存先がこの DB の
 //!    世代のものでなければ、どの host でも保存先に書かずに
@@ -54,7 +54,8 @@
 //!    失敗する**ので、失敗して戻る経路に収集・保持期間の掃除の
 //!    タスクが残らない（計画書の順序「resume/autostart/retention → listener」
 //!    から、bind だけを前に出した。serve は下の 9.）。
-//! 8. `collect.autostart()`（spawn して投げっぱなし。
+//! 8. 出来事の正本を開き、収集サービスを組む（H2）。正本が開けなくても収集を続ける。
+//!    `collect.autostart()`（spawn して投げっぱなし。
 //!    失敗しても起動は止めず、理由は状態に残る）、保持期間の掃除
 //!    （[`banto_historian::retention`]）、2 段目への書き出し（[`banto_historian::archive`]、#1306 段 3。置き場が
 //!    パスでも握ったフォルダでも。止め方と終わりを待つ位置〔下の 6.〕は保持の掃除と同じ）。
@@ -88,7 +89,7 @@
 //!    [`ShutdownReport::listener_stop_abandoned`]）。**順序の約束（消費者 → 書き手 →
 //!    生産者 → DB）は変わらない**: 新しい接続は停止の合図で受け付けなくなり、残った
 //!    要求が収集を始めることは 1. の取り消せない印が断る。残った要求が DB を触っても
-//!    pool はまだ開いている（7. で閉じる。閉じた後に届いた要求は DB のエラーになる
+//!    pool はまだ開いている（8. で閉じる。閉じた後に届いた要求は DB のエラーになる
 //!    だけで、記録は失わない）。デスクトップ（5 秒）・Ctrl-C（15 秒）の経路も同じ。
 //!    待つのをやめた停止のタスクは、lock が空き次第そのとき slot にあるもの（適用が
 //!    置いた新しい listener を含む）を止めるので、終了の後に listener を残さない。
@@ -96,11 +97,11 @@
 //!    lock を持つことが、並行する適用の直列化と、状態の表示が停止〜再起動の隙間を
 //!    見ないための約束（banto #287・#294 の形）で、崩すと途中の状態が見えるため。
 //! 4. **収集の停止**（最終 flush）。消費者（LAN）の後・DB の前。
-//! 5. （欠番。#1324 段 5 で Hub の購読の停止を外した。番号は保つ）
+//! 5. **出来事の書き込みを流し込む**（H2）。この先でも正本は開いたままとする。
 //! 6. **保持期間の掃除の終わりを待つ**（#597、2026-10-13。#598 で収集の停止の後へ
 //!    移した）。掃除の途中なら、その掃除が終わってから止まる。掃除は設定 DB を
 //!    読むので pool より前で、abort はしない（接続の確立の途中で落とすと、その
-//!    接続が pool の外に残り、7. の後で WAL を本体へ書き戻す。理由は
+//!    接続が pool の外に残り、8. の後で WAL を本体へ書き戻す。理由は
 //!    [`banto_historian::retention`] の「止め方」）。#597 の約束は「終了の後に DB に触れない」
 //!    （= pool を閉じる前に掃除が終わっている）なので、待つ位置が pool を閉じる
 //!    直前でも守れる。**収集の停止より後に置くのは**、掃除の待ち（設定の読み取り・
@@ -118,15 +119,17 @@
 //!    待ち、終わっていなければ [`ShutdownStep::RetentionStopped`] を報告せず、
 //!    **pool も閉じずに**時間切れを返す（PR #597 のレビュー。以前は handle を
 //!    取り出していたので、2 回目は掃除の途中でも素通りして pool を閉じていた）。
-//! 7. **SQLite の pool を閉じる**（`-wal`/`-shm` を畳む。[`DbPin::InRoot`] なら閉じ終えた後に
+//! 7. **出来事の正本を閉じる**。締める巡回も終了した後に最後の流し込みを行う。
+//!    時間切れでも閉じるタスクは中断せず、終了まで正本の排他を持たせる。
+//! 8. **設定 DB の pool を閉じる**（`-wal`/`-shm` を畳む。[`DbPin::InRoot`] なら閉じ終えた後に
 //!    設定 DB の握りを離す - #623 PR2b）。
 //!
 //! 残りの危険: 監査の保留の定期の流し込み（banto の `spawn_spool_flusher`）は
 //! 止める口が abort しかないので abort のままにしてある。30 秒ごとの流し込みの
-//! 最中に終了が重なると、保持期間の掃除と同じく pool の外の接続が 7. の後で
+//! 最中に終了が重なると、保持期間の掃除と同じく pool の外の接続が 8. の後で
 //! DB を書き戻しうる。banto 側に止める合図を足すのが筋（ここでは直していない）。
 //!
-//! 3.〜7. は呼び出し側が渡す予算（デスクトップは 5 秒、`banto-serve` は 15 秒）
+//! 3.〜8. は呼び出し側が渡す予算（デスクトップは 5 秒、`banto-serve` は 15 秒）
 //! の中で行い、切れたら途中で切り上げて [`ShutdownReport::timed_out`] を立てる
 //! （終了で固まるより後始末の一部を失う方がよい。理由はデスクトップの
 //! `EXIT_CLEANUP_BUDGET` の doc）。どこまで済んだかは
@@ -231,7 +234,7 @@ use crate::assets::FrontendAssets;
 use crate::audit::{AuditEntry, AuditLogService};
 use crate::audit_spool::{build_audit_service, flush_at_startup};
 use crate::backup::{AppliedRestoreInfo, BackupService};
-use crate::collect::{resolve_data_dir, CollectorService};
+use crate::collect::{resolve_data_dir, CollectorEvents, CollectorService};
 use crate::db::{init_db, Db, DbPool, InitDbError};
 use crate::display_groups::DisplayGroupService;
 use crate::events::event_channel;
@@ -1374,23 +1377,6 @@ impl OpenedEngine {
                 });
             }
         }
-        let collect = match service_data_dir {
-            // #623 PR4: tstore の日付ファイルは、設定 DB と同じ記述子の形（`DbPin::InRoot` の
-            // `expected`。サービスの本番は運用モードの形で、`open_relative_operation_dir` が
-            // `data.dir` を確かめた形と同じ）で握る。`DbPin::Off` なら確かめずに握る。
-            Some(held) => CollectorService::new_for_service(
-                pool.clone(),
-                collect_data_dir,
-                cfg.drivers.clone(),
-                held,
-                match &cfg.db_pin {
-                    DbPin::InRoot { expected } => expected.clone(),
-                    DbPin::Off => None,
-                },
-            ),
-            None => CollectorService::new(pool.clone(), collect_data_dir, cfg.drivers.clone()),
-        };
-
         // 7. listener の bind（ポートの確保だけ）。収集を始める前に失敗を決める
         // （モジュール doc の 7.）。常時の loopback（必須）が先。
         // 開けなければ代わり（`with_loopback_fallback`）を試し、理由を残す。
@@ -1443,6 +1429,54 @@ impl OpenedEngine {
                 }
             },
         };
+
+        // H2: 世代の一致と必須 listener の確保が済んでから、収集・配信の開始より先に
+        // 出来事の正本を開く。値の収集とは独立なので、開けなくても値の収集は続ける。
+        // サービスは tstore と同じ握った data.dir と記述子の形で events/ を開く。
+        let service_data_dir = service_data_dir.map(|dir| {
+            let expected = match &cfg.db_pin {
+                DbPin::InRoot { expected } => expected.clone(),
+                DbPin::Off => None,
+            };
+            (dir, expected)
+        });
+        let event_place = match &service_data_dir {
+            Some((dir, expected)) => banto_tstore::DataPlace::Managed {
+                dir: dir.clone(),
+                expected: expected.clone(),
+            },
+            None => banto_tstore::DataPlace::Path(collect_data_dir.clone()),
+        };
+        let clock: Arc<dyn banto_tstore::Clock> = Arc::new(banto_tstore::SystemClock);
+        let event_history = match banto_historian::events::EventStore::open(
+            &event_place,
+            clock.clone(),
+            cfg.host.as_str(),
+        )
+        .await
+        {
+            Ok(store) => {
+                if let Some(warning) = store.lock_warning() {
+                    eprintln!("{label}: 出来事の記録の排他情報を保存できませんでした: {warning}");
+                }
+                CollectorEvents::Historian(crate::historian::event_writer::EventWriter::spawn(
+                    Arc::new(store),
+                    clock.clone(),
+                ))
+            }
+            Err(err) => {
+                eprintln!("{label}: 出来事の記録を開けなかったため、過去の出来事は読み書きできません: {err}");
+                CollectorEvents::Unavailable
+            }
+        };
+        let collect = CollectorService::with_event_history(
+            pool.clone(),
+            collect_data_dir,
+            cfg.drivers.clone(),
+            service_data_dir,
+            clock,
+            event_history,
+        );
 
         // 8. 自動開始は spawn して投げっぱなし（失敗しても起動は止めず、
         // 理由は状態に残る）。レジストリを後から編集しても自動では再起動しない
@@ -1562,6 +1596,7 @@ impl OpenedEngine {
                 retention: Arc::new(retention),
                 archive,
             }),
+            event_finish: AsyncMutex::new(None),
             #[cfg(test)]
             observations: std::sync::Mutex::new(None),
             db_pins: std::sync::Mutex::new(db_pins.holding_lock(&instance_lock)),
@@ -1609,9 +1644,13 @@ pub enum ShutdownStep {
     ListenerStopped,
     /// 収集を止めた（最終 flush。失敗は [`ShutdownReport::collect_stop_error`]）。
     CollectStopped,
+    /// 収集から受け取った出来事と欠けの記録を流し込む処理が終わった。
+    EventsDrained,
     /// 保持期間の掃除が終わった（掃除の途中なら終わってから）。収集の停止の後
     /// （モジュール doc の 6.）。
     RetentionStopped,
+    /// 出来事の正本を閉じ終えた。
+    EventStoreClosed,
     /// SQLite の pool を閉じた。
     PoolClosed,
 }
@@ -1647,6 +1686,8 @@ pub struct RunningEngine {
     log_label: &'static str,
     listen_error: Option<String>,
     background: std::sync::Mutex<BackgroundTasks>,
+    /// 正本を閉じる処理は予算切れで中断せず、次の shutdown でも待ち直せる。
+    event_finish: AsyncMutex<Option<JoinHandle<Result<(), String>>>>,
     /// テスト専用: `Some` なら、終了の各手順の直前の状態を記録する。
     #[cfg(test)]
     observations: std::sync::Mutex<Option<Vec<ShutdownObservation>>>,
@@ -1806,11 +1847,27 @@ impl RunningEngine {
             // 4. 書き手（収集）。走っていなければ何もしない（冪等）。失敗しても
             // 終了は止めない。
             self.observe(ShutdownStep::CollectStopped);
-            if let Err(err) = services.collect.stop().await {
-                eprintln!("{label}: 終了時の収集の停止に失敗しました: {err}");
-                collect_stop_error = Some(err.to_string());
+            loop {
+                match services.collect.stop().await {
+                    Ok(result) if result.pending => continue,
+                    Ok(_) => break,
+                    Err(err) => {
+                        eprintln!("{label}: 終了時の収集の停止に失敗しました: {err}");
+                        collect_stop_error = Some(err.to_string());
+                        break;
+                    }
+                }
             }
             completed.push(ShutdownStep::CollectStopped);
+
+            // 5. 収集から受け取った出来事と欠けを確定する。正本はまだ閉じない。
+            self.observe(ShutdownStep::EventsDrained);
+            if let CollectorEvents::Historian(writer) = services.collect.event_history() {
+                if let Err(err) = writer.drain().await {
+                    eprintln!("{label}: 終了時の出来事の記録の流し込みに失敗しました: {err}");
+                }
+            }
+            completed.push(ShutdownStep::EventsDrained);
 
             // 6. 保持期間の掃除の終わり（abort しない。設定 DB を読むので pool より前。
             // 収集の停止の後に待つ - モジュール doc の 6.）。前回の終了が時間切れで
@@ -1825,7 +1882,26 @@ impl RunningEngine {
             retention.stop().await;
             completed.push(ShutdownStep::RetentionStopped);
 
-            // 7. みんなが書き込む先（DB）。
+            // 7. 締める処理も止まった後に、最後の書き込みと正常終了の印を確定して閉じる。
+            self.observe(ShutdownStep::EventStoreClosed);
+            if let CollectorEvents::Historian(writer) = services.collect.event_history() {
+                let mut finish = self.event_finish.lock().await;
+                let handle = finish.get_or_insert_with(|| {
+                    let writer = writer.clone();
+                    tokio::spawn(async move { writer.finish().await })
+                });
+                match handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        eprintln!("{label}: 出来事の記録を正常終了できませんでした: {err}")
+                    }
+                    Err(err) => eprintln!("{label}: 出来事の記録の終了処理に失敗しました: {err}"),
+                }
+                *finish = None;
+            }
+            completed.push(ShutdownStep::EventStoreClosed);
+
+            // 8. みんなが書き込む先（設定 DB）。
             self.observe(ShutdownStep::PoolClosed);
             services.pool.close().await;
             // #623 PR2b: 閉じ終えたので設定 DB の握りを離す（予算が切れてここまで来なければ
@@ -2185,7 +2261,6 @@ mod tests {
         let dir = TempDir::new();
         let sim = ramp::start(RampProtocol::ModbusTcp).await;
         let cfg = config(dir.path(), EngineListen::Required(loopback_any_port()));
-        let db_path = cfg.db_path.clone();
         let opened = EngineRuntime::open(cfg).await.expect("open");
         register_modbus(opened.pool(), sim.addr().port()).await;
         let engine = opened.start().await.expect("start");
@@ -2228,22 +2303,13 @@ mod tests {
         })
         .await;
 
+        let data_dir = engine.services().collect.data_dir().to_path_buf();
         drop(engine);
-        let pool = init_db(&db_path).await.expect("開き直す");
-        let reader = CollectorService::new(
-            pool.clone(),
-            dir.path().join("data"),
-            crate::test_support::drivers(),
-        );
-        let rows: Vec<CollectEventRow> = match reader.events(EventPage::default()).await {
-            Readout::Ready { data } => data.rows,
-            other => panic!("イベントが読めない: {}", other.as_str()),
-        };
+        let rows = reopen_event_rows(data_dir).await;
         assert_eq!(
             rows.first().map(|row| row.kind.as_str()),
             Some("collection_stopped")
         );
-        pool.close().await;
     }
 
     /// listener の停止を待つ上限は予算の 4 分の 1、最大 1 秒（最終 flush の予算を残す）。
@@ -2452,6 +2518,7 @@ mod tests {
                     ShutdownStep::BackgroundTasksStopRequested,
                     ShutdownStep::ListenerStopped,
                     ShutdownStep::CollectStopped,
+                    ShutdownStep::EventsDrained,
                 ],
                 "{attempt} 回目: 掃除が終わっていないのに先へ進んだ"
             );
@@ -2655,6 +2722,128 @@ mod tests {
             .expect("タグ");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_are_in_the_historian_and_filter_period_with_gaps() {
+        use banto_historian::events::{
+            EventBody, EventCategory, GapRange, GapReason, NewEvent, NewGap, LOCAL_PRODUCER,
+        };
+        use banto_tstore::Clock;
+        let dir = TempDir::new();
+        let sim = ramp::start(RampProtocol::ModbusTcp).await;
+        let opened = EngineRuntime::open(config(dir.path(), EngineListen::Disabled))
+            .await
+            .unwrap();
+        register_modbus(opened.pool(), sim.addr().port()).await;
+        sqlx::query("INSERT INTO collect_events (ts, kind) VALUES (1, 'legacy')")
+            .execute(opened.pool())
+            .await
+            .unwrap();
+        let engine = opened.start().await.unwrap();
+        let collect = &engine.services().collect;
+        wait_until("収集が自動開始する", || {
+            matches!(collect.state(), CollectorState::Running { .. })
+        })
+        .await;
+        collect.stop().await.unwrap();
+        let CollectorEvents::Historian(writer) = collect.event_history() else {
+            panic!("出来事の正本を開けていない");
+        };
+        writer.drain().await.unwrap();
+        let old = banto_tstore::SystemClock.now_ms() - 86_400_000;
+        let store = writer.store();
+        store
+            .append(&[NewEvent {
+                producer: LOCAL_PRODUCER.into(),
+                producer_event_id: "test-note".into(),
+                body: EventBody::new(EventCategory::Note, "note", old),
+            }])
+            .await
+            .unwrap()[0]
+            .as_ref()
+            .unwrap();
+        store
+            .write_gap(&NewGap {
+                producer: LOCAL_PRODUCER.into(),
+                reason: GapReason::Dropped,
+                range: GapRange::Time {
+                    from_ms: old,
+                    to_ms: old,
+                },
+                count: Some(1),
+            })
+            .await
+            .unwrap();
+        let Readout::Ready { data } = collect.events(EventPage::default()).await else {
+            panic!("停止中の収集イベントを読めない");
+        };
+        assert!(data.rows.iter().any(|row| row.kind == "collection_started"));
+        assert!(data.rows.iter().any(|row| row.kind == "collection_stopped"));
+        assert!(!data
+            .rows
+            .iter()
+            .any(|row| row.kind == "note" || row.kind == "legacy"));
+        assert!(data.gap_in_period);
+        let Readout::Ready { data } = collect
+            .events(EventPage::default().in_period(Some(old), Some(old)))
+            .await
+        else {
+            panic!("期間を絞った出来事を読めない");
+        };
+        assert_eq!(data.total_count, 0);
+        assert!(data.rows.is_empty());
+        assert!(data.gap_in_period, "欠けを含む 0 件を知らせない");
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unavailable_event_store_does_not_stop_collection_or_live_events() {
+        let dir = TempDir::new();
+        let sim = ramp::start(RampProtocol::ModbusTcp).await;
+        let cfg = config(dir.path(), EngineListen::Disabled);
+        let data_dir = resolve_data_dir(
+            &cfg.data_base,
+            &crate::settings::StoreSettings::default().data_dir,
+        );
+        let opened = EngineRuntime::open(cfg).await.unwrap();
+        let generation = crate::store_generation::db_generation(&opened.settings())
+            .await
+            .unwrap();
+        crate::store_generation::claim_dir(&data_dir, &generation).unwrap();
+        std::fs::write(data_dir.join("events"), b"not a directory").unwrap();
+        register_modbus(opened.pool(), sim.addr().port()).await;
+        let engine = opened.start().await.unwrap();
+        let collect = &engine.services().collect;
+        wait_until(
+            "出来事の正本を開けなくても収集が開始する",
+            || matches!(collect.state(), CollectorState::Running { .. }),
+        )
+        .await;
+        let mut events = collect.subscribe_events();
+        collect.stop().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if events.recv().await.unwrap().kind == banto_collect::EventKind::CollectionStopped
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            collect.events(EventPage::default()).await,
+            Readout::Unavailable
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM collect_events")
+                .fetch_one(&engine.services().pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+    }
+
     /// 終了の順序: 印 → 背景タスク → 保持期間の掃除の終わり → listener → 収集
     /// → pool。シミュレータ
     /// 相手に**本当に収集している**エンジンで、各手順の直前の実際の状態を見る。
@@ -2664,8 +2853,6 @@ mod tests {
         let dir = TempDir::new();
         let sim = ramp::start(RampProtocol::ModbusTcp).await;
         let cfg = config(dir.path(), EngineListen::Required(loopback_any_port()));
-        let db_path = cfg.db_path.clone();
-
         let opened = EngineRuntime::open(cfg).await.expect("open");
         register_modbus(opened.pool(), sim.addr().port()).await;
         let engine = opened.start().await.expect("start");
@@ -2694,7 +2881,9 @@ mod tests {
                 ShutdownStep::BackgroundTasksStopRequested,
                 ShutdownStep::ListenerStopped,
                 ShutdownStep::CollectStopped,
+                ShutdownStep::EventsDrained,
                 ShutdownStep::RetentionStopped,
+                ShutdownStep::EventStoreClosed,
                 ShutdownStep::PoolClosed,
             ]
         );
@@ -2737,9 +2926,17 @@ mod tests {
             // 収集が止まり、保持期間の掃除の終わりを待つ前。
             ShutdownObservation {
                 marked: true,
+                ..obs(ShutdownStep::EventsDrained)
+            },
+            ShutdownObservation {
+                marked: true,
                 ..obs(ShutdownStep::RetentionStopped)
             },
             // 掃除が終わり、pool はまだ開いている。
+            ShutdownObservation {
+                marked: true,
+                ..obs(ShutdownStep::EventStoreClosed)
+            },
             ShutdownObservation {
                 marked: true,
                 ..obs(ShutdownStep::PoolClosed)
@@ -2755,24 +2952,39 @@ mod tests {
         assert!(engine.services().collect.start().await.is_err());
 
         // 最終 flush が通った: 別に開き直した DB に `collection_stopped` が残る。
+        let data_dir = engine.services().collect.data_dir().to_path_buf();
         drop(engine);
-        let pool = init_db(&db_path).await.expect("開き直す");
-        let reader = CollectorService::new(
-            pool.clone(),
-            dir.path().join("data"),
-            crate::test_support::drivers(),
-        );
-        let rows: Vec<CollectEventRow> = match reader.events(EventPage::default()).await {
-            Readout::Ready { data } => data.rows,
-            other => panic!("イベントが読めない: {}", other.as_str()),
-        };
+        let rows = reopen_event_rows(data_dir).await;
         assert_eq!(
             rows.first().map(|row| row.kind.as_str()),
             Some("collection_stopped"),
             "最新のイベントが collection_stopped でない: {:?}",
             rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>()
         );
-        pool.close().await;
+    }
+
+    async fn reopen_event_rows(data_dir: PathBuf) -> Vec<banto_historian::events::EventRecord> {
+        use banto_historian::events::{EventFilter, EventOrder, EventStore};
+        let store = EventStore::open(
+            &banto_tstore::DataPlace::Path(data_dir),
+            Arc::new(banto_tstore::SystemClock),
+            "test",
+        )
+        .await
+        .expect("出来事の正本を開き直す");
+        let page = store
+            .list_events(
+                &EventFilter::default(),
+                EventOrder::NewestFirst,
+                0,
+                50,
+                None,
+            )
+            .await
+            .expect("出来事が読める");
+        assert!(!page.gap_in_period, "正常終了後に欠けが残った");
+        store.close().await.expect("正常終了");
+        page.events
     }
 
     // --- #392 B2-1: この PC からの接続と LAN の入れ替え（本物の TCP） -------------

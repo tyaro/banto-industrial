@@ -20,10 +20,15 @@
 //! 打ち切る（計測は event-store-design §6）。
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use banto_tstore::LocalDate;
-use sqlx::sqlite::{SqliteConnection, SqliteRow};
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::sqlite::{SqliteConnection, SqlitePool, SqliteRow};
+use sqlx::{Connection, QueryBuilder, Row, Sqlite};
 
 use super::types::{check_time, TIME_RANGE_MS};
 use super::{EventCategory, EventStore, EventStoreError, GapReason, Now, LOCAL_PRODUCER};
@@ -38,12 +43,34 @@ pub const MAX_DAYS: i64 = 366;
 const MAX_SEARCH_CHARS: usize = 200;
 /// `kinds` の数の上限。
 const MAX_KINDS: usize = 100;
+/// 一覧を読む時間の上限（接続を待つ時間も含む）。
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// SQLite の中断を確かめる間隔（仮想マシンの命令数）。
+const PROGRESS_OPS: i32 = 1_000;
 
 /// 読む期間（両端を含む。`None` は端なし）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EventPeriod {
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
+}
+
+impl EventPeriod {
+    /// DB に触れずに期間を検査する。読み取る前の要求の検査にも使う。
+    pub fn validate(self) -> Result<(), String> {
+        if let Some(ms) = self.from_ms {
+            check_time("期間の始まり", ms)?;
+        }
+        if let Some(ms) = self.to_ms {
+            check_time("期間の終わり", ms)?;
+        }
+        match (self.from_ms, self.to_ms) {
+            (Some(from), Some(to)) if from > to => {
+                Err(format!("期間の始まりが終わりより後です: {from} から {to}"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// 絞り込み。既定は全部。最新の版の中身に対して効く（直す前の中身には当たらない）。
@@ -267,6 +294,7 @@ impl EventStore {
     ///
     /// `offset` は [`MAX_COUNT`] より後でも読むが、深いほど遅い。文字で絞るときは、件数のために当たりを
     /// 探し続けるので、[`EventStore::read_events`] を使う。
+    /// 10 秒で打ち切る。待つのをやめた場合も SQLite の処理を中断する。
     pub async fn list_events(
         &self,
         filter: &EventFilter,
@@ -278,31 +306,36 @@ impl EventStore {
         check_filter(filter)?;
         check_limit(limit)?;
         let now = super::read_clock(self.clock.as_ref())?;
-        let mut tx = self.pool.begin().await?;
-        let as_of_seq = match as_of_seq {
-            Some(seq) => seq,
-            None => latest_seq(&mut tx).await?,
-        };
-        let selection = Selection {
-            filter,
-            order,
-            as_of_seq,
-            after: None,
-        };
-        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        let counted: i64 = selection
-            .count_query()
-            .build()
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
-        Ok(EventList {
-            events: fetch(&mut tx, &selection, i64::from(limit), offset).await?,
-            as_of_seq,
-            total_count: counted.min(MAX_COUNT).unsigned_abs(),
-            count_capped: counted > MAX_COUNT,
-            gap_in_period: gap_exists(&mut tx, filter, now).await?,
+        let filter = filter.clone();
+        bounded_read(&self.pool, LIST_TIMEOUT, move |conn| {
+            Box::pin(async move {
+                let as_of_seq = match as_of_seq {
+                    Some(seq) => seq,
+                    None => latest_seq(conn).await?,
+                };
+                let selection = Selection {
+                    filter: &filter,
+                    order,
+                    as_of_seq,
+                    after: None,
+                };
+                let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+                let counted: i64 = selection
+                    .count_query()
+                    .build()
+                    .fetch_one(&mut *conn)
+                    .await?
+                    .try_get(0)?;
+                Ok(EventList {
+                    events: fetch(conn, &selection, i64::from(limit), offset).await?,
+                    as_of_seq,
+                    total_count: counted.min(MAX_COUNT).unsigned_abs(),
+                    count_capped: counted > MAX_COUNT,
+                    gap_in_period: gap_exists(conn, &filter, now).await?,
+                })
+            })
         })
+        .await
     }
 
     /// 1 つの出来事の版を古い順に、`after_revision` より後（初めからなら 0）の `limit` 件まで返す。
@@ -419,19 +452,71 @@ impl EventStore {
 }
 
 fn check_period(period: EventPeriod) -> Result<(), EventStoreError> {
-    let invalid = EventStoreError::InvalidInput;
-    if let Some(ms) = period.from_ms {
-        check_time("期間の始まり", ms).map_err(invalid)?;
+    period.validate().map_err(EventStoreError::InvalidInput)
+}
+
+/// 呼ぶ側が Future を捨てても、SQLite の処理と接続の片付けは別のタスクで続ける。
+struct CancelRead(Arc<AtomicBool>);
+
+impl Drop for CancelRead {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
-    if let Some(ms) = period.to_ms {
-        check_time("期間の終わり", ms).map_err(invalid)?;
-    }
-    match (period.from_ms, period.to_ms) {
-        (Some(from), Some(to)) if from > to => Err(invalid(format!(
-            "期間の始まりが終わりより後です: {from} から {to}"
-        ))),
-        _ => Ok(()),
-    }
+}
+
+fn list_timeout() -> EventStoreError {
+    EventStoreError::Storage("出来事の一覧の読取りが時間切れになりました".into())
+}
+
+async fn bounded_read<T, F>(
+    pool: &SqlitePool,
+    timeout: Duration,
+    read: F,
+) -> Result<T, EventStoreError>
+where
+    T: Send + 'static,
+    F: for<'a> FnOnce(
+            &'a mut SqliteConnection,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T, EventStoreError>> + Send + 'a>>
+        + Send
+        + 'static,
+{
+    let deadline = Instant::now() + timeout;
+    let mut conn = tokio::time::timeout_at(deadline.into(), pool.acquire())
+        .await
+        .map_err(|_| list_timeout())??;
+    let cancel = CancelRead(Arc::new(AtomicBool::new(false)));
+    let interrupted = cancel.0.clone();
+    let task = tokio::spawn(async move {
+        let mut tx = conn.begin().await?;
+        tx.lock_handle()
+            .await?
+            .set_progress_handler(PROGRESS_OPS, move || {
+                !interrupted.load(Ordering::Relaxed) && Instant::now() < deadline
+            });
+
+        let result = read(&mut tx).await;
+        // 中断した接続をそのままプールに戻さない。ROLLBACK も中断されないよう、先にハンドラを外す。
+        let removed = tx
+            .lock_handle()
+            .await
+            .map(|mut handle| handle.remove_progress_handler());
+        let rolled_back = tx.rollback().await;
+        if removed.is_err() || rolled_back.is_err() {
+            conn.close_on_drop();
+        }
+        removed?;
+        rolled_back?;
+        if Instant::now() >= deadline {
+            return Err(list_timeout());
+        }
+        result
+    });
+    tokio::time::timeout_at(deadline.into(), task)
+        .await
+        .map_err(|_| list_timeout())?
+        .map_err(|err| EventStoreError::Storage(err.to_string()))?
 }
 
 fn check_filter(filter: &EventFilter) -> Result<(), EventStoreError> {
@@ -871,6 +956,8 @@ async fn fetch_gaps(
 
 fn read_gap(row: &SqliteRow) -> Result<EventGap, EventStoreError> {
     let reason: String = row.try_get("reason")?;
+    let reason = GapReason::parse(&reason)
+        .ok_or_else(|| EventStoreError::Corrupt(format!("欠けの理由が読めません: {reason}")))?;
     let pair = |a: &str, b: &str| -> Result<Option<(i64, i64)>, EventStoreError> {
         let (a, b): (Option<i64>, Option<i64>) = (row.try_get(a)?, row.try_get(b)?);
         Ok(a.zip(b))
@@ -878,14 +965,18 @@ fn read_gap(row: &SqliteRow) -> Result<EventGap, EventStoreError> {
     Ok(EventGap {
         gap_id: row.try_get("gap_id")?,
         producer: row.try_get("producer")?,
-        reason: GapReason::parse(&reason)
-            .ok_or_else(|| EventStoreError::Corrupt(format!("欠けの理由が読めません: {reason}")))?,
+        reason,
         first_day: read_day(row, "first_day")?,
         last_day: read_day(row, "last_day")?,
         seq: pair("from_seq", "to_seq")?,
         time_ms: pair("from_ms", "to_ms")?,
         count: row.try_get("missing_count")?,
-        producer_event_id: row.try_get("producer_event_id")?,
+        // 捨てた件数を再送するための id は内部の控えなので、外には出さない。
+        producer_event_id: if reason == GapReason::Rejected {
+            row.try_get("producer_event_id")?
+        } else {
+            None
+        },
         detail: row.try_get("detail")?,
         recorded_at_ms: row.try_get("recorded_at_ms")?,
     })
@@ -952,4 +1043,83 @@ async fn fetch_producers(
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    const SLOW_QUERY: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL \
+        SELECT x+1 FROM n WHERE x < 1000000000) SELECT max(x) FROM n";
+
+    async fn pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TEMP TABLE marker (id INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    async fn assert_reusable(pool: &SqlitePool) {
+        // 同じ接続を再利用する。残ったハンドラがあればこの SQL も中断される。
+        let count: i64 = tokio::time::timeout(
+            Duration::from_secs(3),
+            sqlx::query_scalar(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL \
+                SELECT x+1 FROM n WHERE x < 10000) SELECT count(*) FROM n",
+            )
+            .fetch_one(pool),
+        )
+        .await
+        .expect("中断した接続がプールに戻らない")
+        .unwrap();
+        assert_eq!(count, 10_000);
+        sqlx::query("INSERT INTO marker VALUES (1)")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deadline_interrupts_sql_and_cleans_up_connection() {
+        let pool = pool().await;
+        let result = bounded_read(&pool, Duration::from_millis(100), |conn| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar::<_, i64>(SLOW_QUERY)
+                    .fetch_one(conn)
+                    .await?)
+            })
+        })
+        .await;
+        assert!(matches!(result, Err(EventStoreError::Storage(msg)) if msg.contains("時間切れ")));
+        assert_reusable(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_waiter_interrupts_sql_and_cleans_up_connection() {
+        let pool = pool().await;
+        let reader_pool = pool.clone();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            bounded_read(&reader_pool, Duration::from_secs(30), move |conn| {
+                Box::pin(async move {
+                    started.send(()).unwrap();
+                    Ok(sqlx::query_scalar::<_, i64>(SLOW_QUERY)
+                        .fetch_one(conn)
+                        .await?)
+                })
+            })
+            .await
+        });
+        running.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_reusable(&pool).await;
+    }
 }

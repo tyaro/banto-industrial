@@ -113,6 +113,46 @@ test.describe.serial('chronogazer イベント一覧の「再読み込み」（#
 		await page.close();
 	});
 
+	test('期間で絞り直し、件数打ち切りと欠けのある空の一覧を区別する', async () => {
+		await page.unrouteAll({ behavior: 'ignoreErrors' });
+		await page.route('**/api/collect/events*', async (route) => {
+			const query = new URL(route.request().url()).searchParams;
+			const filtered = query.has('fromMs') && query.has('toMs');
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					state: 'ready',
+					data: {
+						rows: filtered
+							? []
+							: Array.from({ length: Number(query.get('limit') ?? 50) }, (_, i) =>
+									stubRow(100_000 - Number(query.get('offset') ?? 0) - i, 'conn:recorded')
+								),
+						totalCount: filtered ? 0 : 100_000,
+						asOfId: 100_001,
+						countCapped: !filtered,
+						gapInPeriod: filtered
+					}
+				})
+			});
+		});
+		await page.goto('/events');
+		await expect(page.getByText('100,000 件を超えています。')).toBeVisible();
+		await page.getByLabel('開始日').fill('2026-12-01');
+		await page.getByLabel('終了日').fill('2026-12-02');
+		const filteredRequest = page.waitForRequest((request) => {
+			const url = new URL(request.url());
+			return url.pathname === '/api/collect/events' && url.searchParams.has('fromMs');
+		});
+		await page.getByRole('button', { name: '期間で絞る' }).click();
+		const query = new URL((await filteredRequest).url()).searchParams;
+		expect(query.has('asOfId')).toBe(false);
+		expect(query.has('toMs')).toBe(true);
+		await expect(page.getByText('記録を確認できない期間が含まれています。')).toBeVisible();
+		await expect(page.getByText('イベントはまだ1件も記録されていません。')).toHaveCount(0);
+	});
+
 	test('1. 0 件で正常に読めた後も「再読み込み」が出て、押すと後から記録されたイベントが入る', async () => {
 		const calls = await stubEvents(page, [
 			{ rows: [], totalCount: 0, asOfId: 0 },

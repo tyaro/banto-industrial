@@ -227,8 +227,10 @@ export interface CollectEventRow {
 	kind: string;
 	/** `conn:<id>`。収集エンジン全体のイベントでは `null`。 */
 	connectionKey: string | null;
+	connectionName?: string;
 	/** `tag:<id>`。`threshold_*` だけ非 `null`。 */
 	tagKey: string | null;
+	tagName?: string;
 	/** `H`/`HH`/`L`/`LL`（`threshold_*` だけ）。 */
 	level: string | null;
 	value: number | null;
@@ -252,6 +254,8 @@ export interface CollectEventRow {
  */
 export interface CollectEventList extends ListResult<CollectEventRow> {
 	asOfId: number;
+	countCapped?: boolean;
+	gapInPeriod?: boolean;
 }
 
 /**
@@ -607,16 +611,21 @@ export async function listCollectEvents(
 	offset: number,
 	limit: number,
 	asOfId: number | null,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	period?: { fromMs?: number; toMs?: number }
 ): Promise<Readout<CollectEventList>> {
 	if (getBantoMode() === 'tauri')
 		return invokeCommand<Readout<CollectEventList>>('collect_events_list', {
 			offset,
 			limit,
-			asOfId
+			asOfId,
+			fromMs: period?.fromMs,
+			toMs: period?.toMs
 		});
 	const query = new URLSearchParams({ offset: String(offset), limit: String(limit) });
 	if (asOfId !== null) query.set('asOfId', String(asOfId));
+	if (period?.fromMs !== undefined) query.set('fromMs', String(period.fromMs));
+	if (period?.toMs !== undefined) query.set('toMs', String(period.toMs));
 	return httpJson<Readout<CollectEventList>>(`/api/collect/events?${query}`, 'GET', signal);
 }
 
@@ -1260,7 +1269,7 @@ export interface EventsView {
  * - 注記: いちばん前のブロックの**読めなかった**失敗（[`EventsReadoutError`]）が
  *   あればその `Readout` の文言。無ければ、まだ一度も読めていない
  *   （`totalCount === null`）うちは「読み込んでいます」- **0 件と言い切らない**。
- *   読めていれば件数。
+ *   読めていれば件数・件数の打ち切り・記録の欠けの注記。
  * - 赤字: いちばん前のブロックの**それ以外の**失敗（往復の失敗・上限切れ・
  *   境界の食い違い・応答の形の不正）の文言。
  * - 注記と赤字は**両方出ることがある**（別のブロックが別の理由で失敗したとき）。
@@ -1269,6 +1278,8 @@ export function eventsView(state: {
 	failures: readonly SnapshotListFailure[];
 	totalCount: number | null;
 	expired: boolean;
+	countCapped?: boolean;
+	gapInPeriod?: boolean;
 }): EventsView {
 	let readout: Exclude<ReadoutState, 'ready'> | null = null;
 	let errorText: string | null = null;
@@ -1286,7 +1297,11 @@ export function eventsView(state: {
 			? collectEventsNote(readout, state.totalCount ?? 0)
 			: state.totalCount === null
 				? EVENTS_LOADING_NOTE
-				: collectEventsNote('ready', state.totalCount);
+				: state.countCapped
+					? '100,000 件を超えています。期間を絞ると以前の記録も確認できます。'
+					: state.gapInPeriod && state.totalCount === 0
+						? '記録を確認できない期間が含まれています。'
+						: collectEventsNote('ready', state.totalCount);
 	return {
 		note,
 		errorText,

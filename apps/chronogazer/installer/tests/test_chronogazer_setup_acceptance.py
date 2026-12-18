@@ -206,6 +206,39 @@ class DbSentinelTests(unittest.TestCase):
                 c.read_db_sentinel(db)
 
 
+class EventStoreProofTests(unittest.TestCase):
+    def test_observes_store_identity_runs_and_abnormal_ends(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "events.sqlite3"
+            con = sqlite3.connect(db)
+            con.executescript("""
+                CREATE TABLE event_store_meta(id INTEGER, store_id TEXT);
+                INSERT INTO event_store_meta VALUES(1, 'same-store');
+                CREATE TABLE event_runs(run_id INTEGER, opened_at_ms INTEGER, closed_at_ms INTEGER, abnormal_found_at_ms INTEGER);
+                INSERT INTO event_runs VALUES(1, 1000, 2000, NULL), (2, 3000, NULL, 4000);
+                CREATE TABLE events(kind TEXT);
+                INSERT INTO events VALUES('abnormal_end'), ('collection_started');
+            """)
+            con.close()
+            self.assertEqual(c.read_event_store(db), {
+                "store_id": "same-store",
+                "runs": [(1, 1000, 2000, None), (2, 3000, None, 4000)],
+                "abnormal_ends": 1,
+                "integrity": [("ok",)],
+            })
+
+    def test_missing_store_is_not_created(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "events.sqlite3"
+            with self.assertRaises(sqlite3.OperationalError):
+                c.read_event_store(db)
+            self.assertFalse(db.exists())
+
+
 class FaultHelperTests(unittest.TestCase):
     def test_sdshow(self):
         out = "\r\nD:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)\r\n"

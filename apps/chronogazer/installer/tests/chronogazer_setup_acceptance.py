@@ -69,6 +69,7 @@ ELSEWHERE = Path(r"C:\ChronoGazerElsewhere")
 DATA_ROOT = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ChronoGazer"
 DB_FILE_NAME = "chronogazer.sqlite3"  # apps/chronogazer/core/src/paths.rs の DB_FILE_NAME
 DB_PATH = DATA_ROOT / DB_FILE_NAME
+EVENT_DB_PATH = DATA_ROOT / "data" / "history" / "events" / "events.sqlite3"
 ENDPOINT_FILE = DATA_ROOT / "run" / "endpoint.json"  # DataLayout::endpoint_file
 SENTINEL = DATA_ROOT / "banto-973-sentinel.txt"
 SERVICE = "ChronoGazer"
@@ -260,7 +261,7 @@ def write_db_sentinel(db: Path, value: str) -> None:
 
 def read_db_sentinel(db: Path) -> list[str]:
     """読み取り専用で番兵の値を読む。表が無い・行が無いは例外（空の観測を「一致」と誤判定させない）。"""
-    uri = "file:" + str(db).replace("\\", "/") + "?mode=ro"
+    uri = db.resolve().as_uri() + "?mode=ro"
     con = sqlite3.connect(uri, uri=True, timeout=30)
     try:
         rows = [r[0] for r in con.execute(f"SELECT v FROM {SENTINEL_TABLE}")]
@@ -269,6 +270,19 @@ def read_db_sentinel(db: Path) -> list[str]:
     if not rows:
         raise RuntimeError("番兵の表に行が無い")
     return rows
+
+
+def read_event_store(db: Path) -> dict:
+    """停止したサービスの出来事 DB を、作成や変更をせずに読む。"""
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        store_id = con.execute("SELECT store_id FROM event_store_meta WHERE id=1").fetchone()
+        runs = list(con.execute("SELECT run_id, opened_at_ms, closed_at_ms, abnormal_found_at_ms FROM event_runs ORDER BY run_id"))
+        abnormal = con.execute("SELECT count(*) FROM events WHERE kind='abnormal_end'").fetchone()[0]
+        integrity = con.execute("PRAGMA quick_check").fetchall()
+    finally:
+        con.close()
+    return {"store_id": store_id[0] if store_id else None, "runs": runs, "abnormal_ends": abnormal, "integrity": integrity}
 
 
 def parse_sc_sdshow(returncode: int, stdout: str, stderr: str) -> str:
@@ -1118,6 +1132,11 @@ def phase_fresh(c: Ctx) -> None:
 
 def phase_start_seed(c: Ctx) -> None:
     p = "3_start_seed"
+    qc = run(["sc", "qc", SERVICE], check=True)
+    account = re.search(r"SERVICE_START_NAME\s*:\s*(.+)", qc.stdout)
+    service_account = account.group(1).strip() if account else None
+    obs(p, "service_account", service_account)
+    expect(p, service_account == "LocalSystem", "service is not configured for LocalSystem", service_account)
     run(["sc", "start", SERVICE])
     obs(p, "running", wait_state(SERVICE, "RUNNING"))
     health = wait_healthy()
@@ -1125,6 +1144,11 @@ def phase_start_seed(c: Ctx) -> None:
     # 番兵の DB 書込みは、サービスが DB を開いていない間に行う。
     run(["sc", "stop", SERVICE])
     wait_state(SERVICE, "STOPPED")
+    first = read_event_store(EVENT_DB_PATH)
+    obs(p, "event_store_after_first_stop", first)
+    expect(p, bool(first["store_id"]) and len(first["runs"]) == 1, "first service start did not open a fresh event store", first)
+    expect(p, first["runs"][0][2] is not None and first["runs"][0][3] is None, "first event run not closed cleanly", first)
+    expect(p, first["abnormal_ends"] == 0 and first["integrity"] == [("ok",)], "first event store inconsistent", first)
     expect(p, DB_PATH.is_file(), "chronogazer.sqlite3 missing after the first start", str(DB_PATH))
     write_db_sentinel(DB_PATH, c.db_sentinel)
     expect(p, read_db_sentinel(DB_PATH) == [c.db_sentinel], "sentinel row not readable after write")
@@ -1137,6 +1161,19 @@ def phase_start_seed(c: Ctx) -> None:
     wait_state(SERVICE, "RUNNING")
     obs(p, "health_after", wait_healthy())
     _expect_data_intact(p, c)
+    # H2 PR3: SCM の本物の LocalSystem で ACL 付きの events/ を開き直し、
+    # 正常終了までの 2 回目の run が同じ DB に残ることを確認する。
+    run(["sc", "stop", SERVICE])
+    wait_state(SERVICE, "STOPPED")
+    second = read_event_store(EVENT_DB_PATH)
+    obs(p, "event_store_after_second_stop", second)
+    expect(p, second["store_id"] == first["store_id"], "event store identity changed across service restart", second)
+    expect(p, len(second["runs"]) == 2 and second["runs"][0] == first["runs"][0], "first event run lost or second run not recorded", second)
+    expect(p, second["runs"][1][2] is not None and second["runs"][1][3] is None, "second event run not closed cleanly", second)
+    expect(p, second["abnormal_ends"] == 0 and second["integrity"] == [("ok",)], "reopened event store inconsistent", second)
+    run(["sc", "start", SERVICE])
+    wait_state(SERVICE, "RUNNING")
+    obs(p, "health_after_event_store_reopen", wait_healthy())
 
 
 def _expect_data_intact(p: str, c: Ctx) -> None:
@@ -2494,6 +2531,7 @@ def main(argv=None) -> int:
     global PROOF_DIR
     ap = argparse.ArgumentParser()
     ap.add_argument("--cleanup-only", action="store_true")
+    ap.add_argument("--event-store-only", action="store_true", help="Run fresh setup and LocalSystem event-store reopen phases only")
     args = ap.parse_args(argv)
     problems = guard_problems(os.environ, sys.platform, is_admin() if sys.platform == "win32" else False)
     if problems:
@@ -2518,7 +2556,9 @@ def main(argv=None) -> int:
     save_evidence()
     ctx = Ctx(setup, version, dist)
     try:
-        for ph in PHASES:
+        phases = PHASES[:3] if args.event_store_only else PHASES
+        EVIDENCE["scope"] = "event-store-only" if args.event_store_only else "full"
+        for ph in phases:
             print(f"== {ph.__name__}")
             EVIDENCE["phases"].setdefault(ph.__name__, {})
             ph(ctx)

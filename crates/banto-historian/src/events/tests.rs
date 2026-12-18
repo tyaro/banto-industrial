@@ -38,6 +38,47 @@ fn day(yyyymmdd: &str) -> LocalDate {
     LocalDate::parse_yyyymmdd(yyyymmdd).unwrap()
 }
 
+#[tokio::test]
+async fn identified_dropped_gaps_count_separate_losses_and_retry_idempotently() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    let gap = NewGap {
+        producer: LOCAL_PRODUCER.into(),
+        reason: GapReason::Dropped,
+        range: GapRange::Time {
+            from_ms: T0,
+            to_ms: T0,
+        },
+        count: Some(2),
+    };
+    store.write_dropped_gap("first", &gap).await.unwrap();
+    // A retry after a timezone change still refers to the original loss.
+    clock.set_utc_offset_ms(-JST);
+    store.write_dropped_gap("first", &gap).await.unwrap();
+    clock.set_utc_offset_ms(JST);
+    let changed = NewGap {
+        count: Some(3),
+        ..gap.clone()
+    };
+    assert!(store.write_dropped_gap("first", &changed).await.is_err());
+    // A different batch with exactly the same times and count is another gap.
+    store.write_dropped_gap("second", &gap).await.unwrap();
+    // The pre-existing unkeyed API retains its own idempotent semantics.
+    store.write_gap(&gap).await.unwrap();
+    store.write_gap(&gap).await.unwrap();
+    let rows = store
+        .gaps_in_period(EventPeriod::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(rows.gaps.len(), 3);
+    assert!(rows
+        .gaps
+        .iter()
+        .all(|row| row.count == Some(2) && row.producer_event_id.is_none()));
+    store.close().await.unwrap();
+}
+
 fn event(id: &str, time_ms: i64) -> NewEvent {
     event_of(LOCAL_PRODUCER, id, time_ms)
 }
@@ -1228,7 +1269,7 @@ async fn a_held_folder_with_an_expected_acl_creates_and_checks_the_child() {
     let clock = clock();
     for existing in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let (_root, data) = held_data(temp.path(), banto_safe_root::Mode::Guarded);
+        let (root, data) = held_data(temp.path(), banto_safe_root::Mode::Guarded);
         let db = db_path(data.final_path());
         if existing {
             std::fs::create_dir(data.final_path().join(EVENTS_DIR)).unwrap();
@@ -1237,6 +1278,18 @@ async fn a_held_folder_with_an_expected_acl_creates_and_checks_the_child() {
             dir: data,
             expected: Some(access.clone()),
         };
+        // 本番ではエンジンより先にこの見張りを起こす（サービス起動の手順 11・12）。
+        // 前の作業の通知を吸い取り、新しい events/ の作成が DACL の変更と通知されないかを見る。
+        use banto_safe_root::mode::WatchEvent;
+        let mut watch = root.pinned().unwrap().watch_security().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match watch.wait(Duration::from_millis(500)).unwrap() {
+                WatchEvent::Timeout => break,
+                _ if std::time::Instant::now() > deadline => panic!("通知が止まらない"),
+                _ => continue,
+            }
+        }
         let opened = EventStore::open(&place, clock.clone(), "service").await;
         if existing {
             assert!(matches!(opened, Err(EventStoreError::Storage(_))));
@@ -1247,6 +1300,11 @@ async fn a_held_folder_with_an_expected_acl_creates_and_checks_the_child() {
             // 「変更」の利用者は、作った後の `events/` を所有者を変える権利では開き直せない
             // （本番は LocalSystem）ので、昇格なしではもう一度は開かない。
             store.close().await.unwrap();
+            assert_eq!(
+                watch.wait(Duration::from_millis(1500)).unwrap(),
+                WatchEvent::Timeout,
+                "events/ の作成・書き込み・正常終了で SECURITY の通知が来た"
+            );
         }
     }
 }
