@@ -41,6 +41,56 @@ fn durations(result: &StateIntervals) -> Vec<(Option<i64>, i64)> {
 }
 
 #[tokio::test]
+async fn rejects_zero_or_understated_max_period() {
+    let tmp = TempDir::new("state-bad-period");
+    let query = TsQuery::new(tmp.path());
+    write(tmp.path(), "bit", 120_000, &[(0, Some(1.0))]).await;
+    for bound in [0, 119_999] {
+        assert!(matches!(
+            query
+                .read_state_intervals("g1", "state", S, S + 1, &[1], bound)
+                .await,
+            Err(TsQueryError::InvalidInput(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn long_period_carries_in_a_sample_over_ninety_seconds_before_start() {
+    let tmp = TempDir::new("state-long-lookback");
+    write(
+        tmp.path(),
+        "bit",
+        120_000,
+        &[(0, Some(1.0)), (120_000, Some(0.0))],
+    )
+    .await;
+    let result = TsQuery::new(tmp.path())
+        .read_state_intervals("g1", "state", S + 100_000, S + 130_000, &[1], 120_000)
+        .await
+        .unwrap();
+    assert_eq!(durations(&result), [(Some(1), 20_000), (Some(0), 10_000)]);
+}
+
+#[tokio::test]
+async fn long_period_jitter_needs_a_sample_over_ninety_seconds_after_end() {
+    let tmp = TempDir::new("state-long-lookahead");
+    // 240 秒周期の 1.5 倍未満。終了の 100 秒後の記録も見ないと末尾 10 秒が欠測になる。
+    write(
+        tmp.path(),
+        "bit",
+        240_000,
+        &[(0, Some(1.0)), (350_000, Some(0.0))],
+    )
+    .await;
+    let result = TsQuery::new(tmp.path())
+        .read_state_intervals("g1", "state", S, S + 250_000, &[1], 240_000)
+        .await
+        .unwrap();
+    assert_eq!(durations(&result), [(Some(1), 250_000)]);
+}
+
+#[tokio::test]
 async fn jitter_null_exact_cutoff_and_final_sample() {
     let tmp = TempDir::new("state-time");
     write(
@@ -58,7 +108,7 @@ async fn jitter_null_exact_cutoff_and_final_sample() {
     .await;
     let query = TsQuery::new(tmp.path());
     let result = query
-        .read_state_intervals("g1", "state", S + 500, S + 5150, &[2, 1, 2])
+        .read_state_intervals("g1", "state", S + 500, S + 5150, &[2, 1, 2], 60_000)
         .await
         .unwrap();
     assert_eq!(
@@ -98,14 +148,14 @@ async fn both_margins_keep_subwindows_consistent_and_ignore_irrelevant_old_types
     let query = TsQuery::new(tmp.path());
     for (a, b) in [(10_000, 99_999), (70_001, 85_000), (85_000, 99_999)] {
         let result = query
-            .read_state_intervals("g1", "state", S + a, S + b, &[1])
+            .read_state_intervals("g1", "state", S + a, S + b, &[1], 60_000)
             .await
             .unwrap();
         assert_eq!(durations(&result), [(Some(1), b - a)]);
     }
     assert!(matches!(
         query
-            .read_state_intervals("g1", "state", S, S + 1000, &[1])
+            .read_state_intervals("g1", "state", S, S + 1000, &[1], 60_000)
             .await,
         Err(TsQueryError::InvalidInput(_))
     ));
@@ -131,7 +181,7 @@ async fn overlap_winner_sets_period_and_overrides_even_with_null_across_tiers() 
     .await;
     let query = TsQuery::new(dir).with_archive(PathDir::shared(dir));
     let expected = query
-        .read_state_intervals("g1", "state", S, S + 4000, &[1])
+        .read_state_intervals("g1", "state", S, S + 4000, &[1], 60_000)
         .await
         .unwrap();
     assert_eq!(
@@ -151,7 +201,7 @@ async fn overlap_winner_sets_period_and_overrides_even_with_null_across_tiers() 
         remove_tstore_file(dir, name);
         assert_eq!(
             query
-                .read_state_intervals("g1", "state", S, S + 4000, &[1])
+                .read_state_intervals("g1", "state", S, S + 4000, &[1], 60_000)
                 .await
                 .unwrap(),
             expected
@@ -175,7 +225,7 @@ async fn single_parquet_stream_keeps_nulls_and_jitter() {
     remove_tstore_file(dir, name);
     let result = TsQuery::new(dir)
         .with_archive(PathDir::shared(dir))
-        .read_state_intervals("g1", "state", S, S + 3500, &[1])
+        .read_state_intervals("g1", "state", S, S + 3500, &[1], 60_000)
         .await
         .unwrap();
     assert_eq!(
@@ -193,7 +243,7 @@ async fn a_missing_archive_does_not_revive_an_older_value() {
     make_missing(dir, &tstore_names(dir)[1]).await;
     let result = TsQuery::new(dir)
         .with_archive(PathDir::shared(dir))
-        .read_state_intervals("g1", "state", S, S + 3000, &[1])
+        .read_state_intervals("g1", "state", S, S + 3000, &[1], 60_000)
         .await
         .unwrap();
     assert_eq!(durations(&result), [(Some(1), 500), (None, 2500)]);
@@ -204,7 +254,7 @@ async fn rejects_inexact_states_and_bad_ranges_but_reports_unrecorded_time() {
     let tmp = TempDir::new("state-invalid");
     let query = TsQuery::new(tmp.path());
     let empty = query
-        .read_state_intervals("g1", "state", S, S + 31 * DAY_MS, &[])
+        .read_state_intervals("g1", "state", S, S + 31 * DAY_MS, &[], 60_000)
         .await
         .unwrap();
     assert_eq!(durations(&empty), [(None, 31 * DAY_MS)]);
@@ -223,7 +273,9 @@ async fn rejects_inexact_states_and_bad_ranges_but_reports_unrecorded_time() {
         (i64::MIN, i64::MAX),
     ] {
         assert!(matches!(
-            query.read_state_intervals("g1", "state", a, b, &[]).await,
+            query
+                .read_state_intervals("g1", "state", a, b, &[], 60_000)
+                .await,
             Err(TsQueryError::InvalidInput(_))
         ));
     }
@@ -251,13 +303,13 @@ async fn a_day_at_100_ms_streams_beyond_the_raw_limit_and_caps_the_output() {
     writer.close().await.unwrap();
     let query = TsQuery::new(tmp.path());
     let result = query
-        .read_state_intervals("g1", "steady", S, S + DAY_MS, &[1])
+        .read_state_intervals("g1", "steady", S, S + DAY_MS, &[1], 60_000)
         .await
         .unwrap();
     assert_eq!(durations(&result), [(Some(1), DAY_MS)]);
     assert!(matches!(
         query
-            .read_state_intervals("g1", "toggle", S, S + DAY_MS, &[1])
+            .read_state_intervals("g1", "toggle", S, S + DAY_MS, &[1], 60_000)
             .await,
         Err(TsQueryError::InvalidInput(_))
     ));

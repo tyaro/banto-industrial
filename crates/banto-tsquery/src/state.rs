@@ -15,7 +15,6 @@ use crate::{
 };
 
 const MAX_SPAN: i64 = 31 * 86_400_000;
-const MARGIN: i64 = 90_000; // 最長周期 60 秒の 1.5 倍
 const MAX_INTERVALS: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -52,6 +51,10 @@ impl TsQuery {
     /// 記録済みの bit・整数タグを [from_ms, to_ms) の状態区間にする。
     /// 次の記録までの間隔が記録周期の 1.5 倍未満ならその時刻まで、それ以外は
     /// 1 周期までとする。NULL で直ちに不明になる。最大 31 日、10 万区間。
+    ///
+    /// `max_period_ms` は過去の設定も含めて呼び出し側が保証するグループの最大周期。
+    /// その 1.5 倍を前後に読み足す。読み取った元がこの上限を超えれば拒否するが、
+    /// 読み足した範囲の外だけにある長周期の記録は検出できない。
     pub async fn read_state_intervals(
         &self,
         group_key: &str,
@@ -59,6 +62,7 @@ impl TsQuery {
         from_ms: i64,
         to_ms: i64,
         running_values: &[i64],
+        max_period_ms: u32,
     ) -> Result<StateIntervals, TsQueryError> {
         if group_key.is_empty() || tag_key.is_empty() {
             return Err(TsQueryError::InvalidInput(
@@ -70,8 +74,14 @@ impl TsQuery {
                 "状態の読み取り期間は 0 より長く 31 日以内にしてください".into(),
             ));
         }
-        let lo = from_ms.saturating_sub(MARGIN);
-        let hi = to_ms.saturating_add(MARGIN);
+        if max_period_ms == 0 {
+            return Err(TsQueryError::InvalidInput(
+                "最大記録周期は正の値を指定してください".into(),
+            ));
+        }
+        let margin = i64::from(max_period_ms) + i64::from(max_period_ms.div_ceil(2));
+        let lo = from_ms.saturating_sub(margin);
+        let hi = to_ms.saturating_add(margin);
         let (sources, markers) = match &self.archive {
             Some(root) => load(&self.place, root, lo, hi).await?,
             None => (
@@ -96,6 +106,14 @@ impl TsQuery {
             budgets: Default::default(),
         };
         let pieces = query.collect_pieces().await?;
+        if pieces
+            .iter()
+            .any(|p| p.period_ms > i64::from(max_period_ms))
+        {
+            return Err(TsQueryError::InvalidInput(format!(
+                "保存された記録周期が指定した上限 {max_period_ms} ms を超えています"
+            )));
+        }
         let spans = query.spans(&pieces);
         let mut builder = Builder {
             from_ms,

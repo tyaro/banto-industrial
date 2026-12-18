@@ -118,7 +118,7 @@ fn validate(
 }
 
 impl CollectorService {
-    /// 開始を含み終了を含まない状態区間。停止中も読める。長い読み出しは履歴と同じ同時実行枠を使う。
+    /// 開始を含み終了を含まない状態区間。停止中も読める。短期間も履歴の長い読み出しと同じ同時実行枠を使う。
     pub async fn state_intervals(
         &self,
         tag_id: i64,
@@ -154,6 +154,13 @@ impl CollectorService {
                     return Ok(Readout::Unavailable);
                 }
             };
+            // 設定変更前の記録も読むので、現在の周期ではなく許容周期の最大を使う。
+            let max_period_ms = banto_tags::ALLOWED_PERIOD_MS
+                .iter()
+                .copied()
+                .max()
+                .and_then(|period| u32::try_from(period).ok())
+                .expect("許容する記録周期は 1 つ以上あり、u32 に収まる");
             let result = query
                 .read_state_intervals(
                     &format!("grp:{group}"),
@@ -161,6 +168,7 @@ impl CollectorService {
                     from_ms,
                     to_ms,
                     &running_values,
+                    max_period_ms,
                 )
                 .await;
             match result {
@@ -174,19 +182,14 @@ impl CollectorService {
                 }
             }
         };
-        if to_ms - from_ms > HISTORY_LONG_READ_THRESHOLD_MS {
-            run_long_read(
-                &self.inner.history_long_reads,
-                HISTORY_LONG_READ_TIMEOUT,
-                read,
-            )
+        let timeout = if to_ms - from_ms > HISTORY_LONG_READ_THRESHOLD_MS {
+            HISTORY_LONG_READ_TIMEOUT
+        } else {
+            HISTORY_READ_TIMEOUT
+        };
+        run_long_read(&self.inner.history_long_reads, timeout, read)
             .await
             .unwrap_or(Ok(Readout::Unavailable))
-        } else {
-            tokio::time::timeout(HISTORY_READ_TIMEOUT, read)
-                .await
-                .unwrap_or(Ok(Readout::Unavailable))
-        }
     }
 }
 
@@ -221,6 +224,27 @@ mod tests {
             assert!(validate(1, from, to, &[1]).is_err());
         }
         assert!(validate(0, 0, 1, &[1]).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_state_query_waits_for_history_permit() {
+        let dir = TempDir::new();
+        let pool = crate::db::init_db_memory().await.unwrap();
+        let conn = connection(&pool, "plc", false).await;
+        let group = group(&pool, "line", conn, 1000).await;
+        let tag = tag(&pool, "mode", group).await;
+        let svc = CollectorService::new(pool, dir.path().to_path_buf(), drivers());
+        let gate = &svc.inner.history_long_reads;
+        let count = gate.available_permits();
+        let held = gate.acquire_many(count as u32).await.unwrap();
+        let read = svc.state_intervals(tag, BASE_MS, BASE_MS + 1000, vec![1]);
+        tokio::pin!(read);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        // 処理時間ではなく、解放した札が待機中の読み出しに 1 枚渡ることで確かめる。
+        drop(held);
+        assert_eq!(gate.available_permits(), count - 1);
+        assert_eq!(read.await.unwrap().data().unwrap().unknown_ms, 1000);
+        assert_eq!(gate.available_permits(), count);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
