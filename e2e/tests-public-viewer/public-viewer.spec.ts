@@ -30,6 +30,7 @@
  *
  * No `waitForTimeout`/`sleep`: every wait is a locator auto-retry.
  */
+import { randomUUID } from 'node:crypto';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
 const ADMIN_USERNAME = 'pv-admin';
@@ -271,6 +272,14 @@ test.describe.serial('ChronoGazer viewer-public mode', () => {
 				pens: [scaled.id, unset.id].map((tagId) => ({ tagId, colorSlot: null }))
 			});
 		}
+		// #1323: 別セッションの管理者が残したメモを、公開閲覧者が読めることを確かめる。
+		const noteText = '試運転の開始';
+		await postJson(page.request, headers, '/api/trend-notes', {
+			requestId: randomUUID(),
+			tagId: scaled.id,
+			timeMs: Date.now() - 10_000,
+			text: noteText
+		});
 		const start = await page.request.post('/api/collect/start', { headers });
 		expect(start.ok(), `POST /api/collect/start が ${start.status()}`).toBe(true);
 
@@ -294,6 +303,15 @@ test.describe.serial('ChronoGazer viewer-public mode', () => {
 					await expect(trend.locator('.bi-trend__line').first()).toHaveAttribute('d', /L/, {
 						timeout: 20_000
 					});
+					const note = trend.getByRole('button', { name: new RegExp(noteText) });
+					await expect(note).toBeVisible();
+					await expect(trend.getByRole('button', { name: 'メモを追加' })).toHaveCount(0);
+					await note.click();
+					const history = viewer.getByRole('dialog', { name: 'トレンドのメモ' });
+					await expect(history.locator('article p')).toHaveText(noteText);
+					await expect(history.locator('article small')).toContainText('第 1 版');
+					await expect(history.getByRole('button', { name: /訂正する|取り消す/ })).toHaveCount(0);
+					await history.getByRole('button', { name: '閉じる' }).click();
 				} else if (kind === 'gauge') {
 					await expect(cell(PV_TAG_SCALED).locator('[role="img"]')).toHaveAttribute(
 						'aria-label',

@@ -26,6 +26,9 @@
 	import { TrendChart, type TimeRange, type TrendData } from '@banto-industrial/trend';
 	import type { DisplayGroup } from '#lib/banto/displayGroupsAdmin.js';
 	import { trendDescription, trendWindowLabel, type TrendPenInfo } from './trendLogic';
+	import TrendNotes from './TrendNotes.svelte';
+	import NoteOverlay from './NoteOverlay.svelte';
+	import { sessionStore } from '#lib/session.svelte.js';
 	import { toTrendPens } from './trendPens';
 	import { gapTimeBands, type HistoryGapTag } from '#lib/historical/historyLogic.js';
 
@@ -120,19 +123,39 @@
 
 	<p class="sr-only">{description}</p>
 
-	<TrendChart
-		label={`${group.name} のトレンド`}
-		{range}
-		pens={trendPens}
-		{data}
-		{timeBands}
-		height={320}
-		emptyMessage="表示できる値はまだありません"
-		bind:width
-		nowMs={nowMs ?? undefined}
-		{onRangeChange}
-		legendLabel="ペン"
-	/>
+	{#key JSON.stringify( [sessionStore.identity?.accountId, sessionStore.localDesktop, sessionStore.authDisabled, sessionStore.publicViewer, sessionStore.role, group.name, pens.map((p) => p.tagId)] )}
+		<TrendNotes {pens} {view} {following}>
+			{#snippet chart(notes, mode, show, onPickTime)}
+				<TrendChart
+					{onPickTime}
+					label={`${group.name} のトレンド`}
+					{range}
+					pens={trendPens}
+					{data}
+					{timeBands}
+					height={320}
+					emptyMessage="表示できる値はまだありません"
+					bind:width
+					nowMs={nowMs ?? undefined}
+					{onRangeChange}
+					legendLabel="ペン"
+				>
+					{#snippet plotOverlay(plotWidth, plotHeight, yAt)}
+						<NoteOverlay
+							{notes}
+							{mode}
+							{range}
+							{show}
+							{yAt}
+							width={plotWidth}
+							height={plotHeight}
+							tagIds={pens.map((p) => p.tagId)}
+						/>
+					{/snippet}
+				</TrendChart>
+			{/snippet}
+		</TrendNotes>
+	{/key}
 </section>
 
 <style>

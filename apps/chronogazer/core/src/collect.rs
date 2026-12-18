@@ -2122,6 +2122,10 @@ impl CollectorService {
         &self.inner.ctx.event_history
     }
 
+    pub(crate) fn note_pool(&self) -> &SqlitePool {
+        &self.inner.ctx.pool
+    }
+
     /// 計画を組むドライバ（`/tags` の除外の印も同じもので判定する、
     /// [`registry_exclusions`]）。
     pub fn drivers(&self) -> &Arc<banto_driver_api::DriverRegistry> {

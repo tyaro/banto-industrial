@@ -66,6 +66,9 @@ test('ChronoGazer /monitor: 直に開くとトレンドに線が描かれ、時�
 	});
 	expect(gapRatio).toBeLessThan(0.05);
 
+	// 模擬に対応していないメモは、時間窓の変更後も操作欄を出さず照会もしない。
+	await expect(page.getByRole('combobox', { name: 'メモ', exact: true })).toHaveCount(0);
+	await expect(page.getByRole('button', { name: /メモを追加|メモ一覧/ })).toHaveCount(0);
 	expect(traffic.unsupported).toEqual([]);
 	await expect(page.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
 	expect(traffic.forbidden()).toEqual([]);

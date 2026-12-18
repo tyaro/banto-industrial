@@ -115,6 +115,10 @@
 		legendLabel?: string;
 		/** 凡例の項目の末尾に足す、利用側の印。 */
 		legendBadge?: Snippet<[TrendPen]>;
+		/** プロットと同じ座標で注釈を重ねる。y は指定ペンの軸かビット帯の中央。 */
+		plotOverlay?: Snippet<[number, number, (penIndex: number, value: number | null) => number]>;
+		/** 指定中だけ、カーソル配置の代わりにクリックまたは Enter で時刻を選ぶ。 */
+		onPickTime?: (timeMs: number, values: (number | null)[]) => void;
 		/**
 		 * 時刻の軸の罫線の刻み（ms）。null は自動。`TIME_TICK_STEPS_MS` の値だけ受け、細かすぎて
 		 * 罫線が `MIN_GRID_PX` 未満で並ぶとき・候補に無い値は自動に戻す。ラベルは `minLabelPx`（80）
@@ -148,6 +152,8 @@
 		selectedPenId = null,
 		legendLabel = '凡例',
 		legendBadge,
+		plotOverlay,
+		onPickTime,
 		timeStepMs = null,
 		onTimeGrid
 	}: Props = $props();
@@ -433,7 +439,24 @@
 		if (px !== null && px >= 0 && px <= plotWidth) cursorMs = timeAt(e.clientX);
 		else if (!drag) cursorMs = null;
 	}
+	function overlayY(index: number, value: number | null) {
+		const band = bitLayout.bands.find((b) => b.penIndex === index);
+		if (band) return band.y + band.height / 2;
+		if (value === null || !domains[index]) return 0;
+		return linearScale(domains[index], [analogHeight, 0])(value);
+	}
+
+	function pick(t: number) {
+		const ms = Math.min(Math.round(t), Math.ceil(range.endMs) - 1);
+		// 包絡の幅がある場合、1 値と誤認させないよう高さだけを未指定にする。
+		const values = cursorReadout(pens, drawable.series, ms, drawable.effective, snapMs).map((v) =>
+			v.min === v.max ? v.min : null
+		);
+		onPickTime?.(ms, values);
+	}
+
 	function onpointerdown(e: PointerEvent) {
+		if ((e.target as Element).closest('.bi-trend__overlay')) return;
 		if (e.button !== 0 || !isValidRange(range)) return;
 		drag = {
 			pointerId: e.pointerId,
@@ -460,7 +483,9 @@
 		endDrag(e);
 		if (!click || !downInPlot || !inPlotArea(e.clientX, e.clientY)) return;
 		const t = timeAt(e.clientX);
-		if (t !== null) place(t);
+		if (t === null) return;
+		if (onPickTime) pick(t);
+		else place(t);
 	}
 	function endDrag(e: PointerEvent) {
 		if (!drag || drag.pointerId !== e.pointerId) return;
@@ -473,6 +498,12 @@
 	}
 
 	function onkeydown(e: KeyboardEvent) {
+		if (e.target !== e.currentTarget) return;
+		if (e.key === 'Enter' && onPickTime && valid) {
+			e.preventDefault();
+			pick((range.startMs + range.endMs) / 2);
+			return;
+		}
 		if (e.key === 'Escape') {
 			if (cursorMs !== null || fixed.a !== null || fixed.b !== null) {
 				if (fixed.a !== null || fixed.b !== null) announce = 'カーソルを消しました';
@@ -812,6 +843,17 @@
 				{/if}
 			</g>
 		</svg>
+		{#if plotOverlay && valid}
+			<div
+				class="bi-trend__overlay"
+				style:left="{marginLeft}px"
+				style:top="{MARGIN_TOP}px"
+				style:width="{plotWidth}px"
+				style:height="{plotHeight}px"
+			>
+				{@render plotOverlay(plotWidth, plotHeight, overlayY)}
+			</div>
+		{/if}
 	</div>
 
 	<p id="{uid}-summary" class="bi-trend__sr">{label}。{summary}</p>
@@ -892,6 +934,10 @@
 		background: var(--banto-surface);
 		touch-action: pan-y;
 		user-select: none;
+	}
+	.bi-trend__overlay {
+		position: absolute;
+		pointer-events: none;
 	}
 	.bi-trend__plot--interactive {
 		cursor: grab;
