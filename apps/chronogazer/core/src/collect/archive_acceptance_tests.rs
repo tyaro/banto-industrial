@@ -11,6 +11,7 @@
 //! 3. §8 の退避からの書き出し直し: 保持の削除は SQLite を消さずに退避（[`EVACUATED_DIR`]、
 //!    #1306 ⑤b）へ移す。削除の後に成果物が欠けた・壊れた日を、退避から SQLite を置き場へ戻し
 //!    （壊れた世代は印と成果物を退避し）、締める巡回で書き出し直すと読み出しが戻る。
+//! 4. H2 の出来事の印と Parquet が同じ日付にあっても、値の補正・読み出し・削除が通る。
 //!
 //! [`prune_for_production`]: banto_historian::archive::prune::prune_for_production
 
@@ -74,6 +75,10 @@ type OneFile = (
 );
 
 async fn two_days(managed: Option<banto_safe_root::Mode>) -> TwoDays {
+    two_days_with_overlap(managed, false).await
+}
+
+async fn two_days_with_overlap(managed: Option<banto_safe_root::Mode>, overlap: bool) -> TwoDays {
     let dir = TempDir::new();
     let pool = init_db_memory().await.expect("init_db_memory");
     let conn = connection(&pool, "real", false).await;
@@ -109,7 +114,12 @@ async fn two_days(managed: Option<banto_safe_root::Mode>) -> TwoDays {
             12 * H,
             Some("u1"),
             &[(13 * H, 4.0), (24 * H - 1000, 5.0)],
-            &[(14 * H, 20.0)],
+            // 補正を試すときだけ、構成を変えていない B の 2 時を新しい元で上書きする。
+            if overlap {
+                &[(2 * H, 11.0), (14 * H, 20.0)]
+            } else {
+                &[(14 * H, 20.0)]
+            },
         ),
         (
             24 * H,
@@ -456,6 +466,57 @@ async fn trend_csv_and_daily_report_read_the_same_after_the_prune_deletes_sqlite
 
         let after = days.readings().await;
         assert_eq!(after, before, "{label}: 削除の後も 2 段目から同じ結果");
+        days.pool.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_markers_coexist_with_correction_reads_and_pruning() {
+    use banto_historian::archive::{close_event_pass, close_pass};
+    use banto_historian::events::{EventBody, EventCategory, EventStore, NewEvent, LOCAL_PRODUCER};
+
+    let mut cases = vec![None];
+    cases.extend(banto_historian::test_support::modes().into_iter().map(Some));
+    for managed in cases {
+        let days = two_days_with_overlap(managed, true).await;
+        let before = days.readings().await;
+        assert_eq!(stat_of(&before.daily[0].day[1]), Some(st(11.0, 20.0, 2)));
+        let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
+        let store = EventStore::open(&days.place, clock.clone(), "test")
+            .await
+            .unwrap();
+        let event = NewEvent {
+            producer: LOCAL_PRODUCER.into(),
+            producer_event_id: "overlap".into(),
+            body: EventBody::new(EventCategory::Note, "memo", BASE_MS),
+        };
+        store.append(&[event]).await.unwrap().remove(0).unwrap();
+        clock.set_now_ms(CLOSE_AT_MS);
+        let (_tx, stop) = tokio::sync::watch::channel(false);
+        let events = close_event_pass(&store, &days.place, clock.as_ref(), &stop).await;
+        assert!(events.failed.is_empty(), "{managed:?}: {events:?}");
+        let prefix = format!("{}.events.g", date_of(L0));
+        let markers = days.parquets(&prefix, ".events.json");
+        let files = days.parquets(&prefix, ".parquet");
+        assert_eq!(markers.len(), 1);
+        assert_eq!(files.len(), 1);
+
+        let values = close_pass(&days.place, clock.as_ref(), &[], &stop).await;
+        assert!(values.failed.is_empty(), "{managed:?}: {values:?}");
+        assert_eq!(values.corrections.len(), 1, "{managed:?}: {values:?}");
+        assert_eq!(days.readings().await, before, "{managed:?}: 補正後");
+        let report = days.prune_at(PRUNE_AT_MS).await;
+        assert!(report.held.is_empty(), "{managed:?}: {:?}", report.held);
+        assert_eq!(report.deleted.len(), 3);
+        assert!(days.sqlite_files().is_empty());
+        assert_eq!(
+            days.readings().await,
+            before,
+            "{managed:?}: 値の SQLite を削除後"
+        );
+        assert_eq!(days.parquets(&prefix, ".events.json"), markers);
+        assert_eq!(days.parquets(&prefix, ".parquet"), files);
+        store.close().await.unwrap();
         days.pool.close().await;
     }
 }
