@@ -139,11 +139,11 @@ use chronogazer_core::reports::{
     audit_detail as report_audit_detail, Report, ReportDuplicatePayload, ReportPayload,
     ReportService, ReportSummary, AUDIT_RESOURCE as REPORTS_RESOURCE,
 };
-use chronogazer_core::rest::report_finals;
 use chronogazer_core::rest::{
     plc_connection_audit_detail, update_plc_connection, CollectionGroupPayload,
     PlcConnectionPayload, PlcConnectionResponse, TagPayload,
 };
+use chronogazer_core::rest::{report_finals, report_print};
 use chronogazer_core::settings::{
     lan_autostart_allowed, AuditSettings, AuthSettings, ServerSettings, SettingsService,
 };
@@ -3467,6 +3467,60 @@ async fn reports_final_status(
 }
 
 #[tauri::command]
+async fn reports_print_overview(
+    state: State<'_, AppState>,
+) -> Result<chronogazer_core::reports::print::Overview, BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
+    let (_, actor) = trend_session(&state, report_print::RESOURCE).await?;
+    report_print::overview_as(&state.services.pool, &actor).await
+}
+
+#[tauri::command]
+async fn reports_print_configure(
+    state: State<'_, AppState>,
+    report_id: i64,
+    printer: serde_json::Value,
+) -> Result<(), BantoError> {
+    // 引数の欠落で印刷設定を消さないように、明示的な null と文字列だけを許可。
+    let printer = match &printer {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.as_str()),
+        _ => {
+            return Err(BantoError::Validation {
+                field_errors: vec![banto_core::FieldError {
+                    field: "printer".into(),
+                    message: "プリンター名または null を指定してください".into(),
+                }],
+            })
+        }
+    };
+    reports_print_configure_body(&state, report_id, printer).await
+}
+
+async fn reports_print_configure_body(
+    state: &AppState,
+    report_id: i64,
+    printer: Option<&str>,
+) -> Result<(), BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
+    let (identity, actor) = trend_session(state, report_print::RESOURCE).await?;
+    report_print::configure_as(
+        &state.services.pool,
+        &state.services.audit,
+        &desktop_audit_actor(&identity, state.services.builtin_admin_id),
+        &actor,
+        "tauri",
+        report_id,
+        printer,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn reports_complete(
     state: State<'_, AppState>,
     request: CompleteRequest,
@@ -5675,6 +5729,8 @@ pub fn run() {
             reports_final_get,
             reports_final_status,
             reports_complete,
+            reports_print_overview,
+            reports_print_configure,
             config_exclusions_list,
             collect_status,
             collect_start,
@@ -6149,6 +6205,10 @@ mod tests {
         assert_eq!(resolved.kind, Some("account"));
         let user = resolved.identity.unwrap();
         assert_eq!(user.account_id.as_deref(), Some(sub.as_str()));
+        assert!(matches!(
+            reports_print_configure_body(&state, 999, Some("事務所")).await,
+            Err(BantoError::Forbidden)
+        ));
         assert!(user.permissions.unwrap().is_empty());
         assert_eq!(
             user.identity_link.unwrap().state,
@@ -11432,6 +11492,51 @@ mod tests {
             "expectedRevision": revision,
         }))
         .expect("ReportPayload")
+    }
+
+    #[tokio::test]
+    async fn reports_print_rejects_editor_and_auth_disabled_admin() {
+        let state = app_state().await;
+        let editor = state
+            .services
+            .users
+            .create_user("writer", "password123", "編集者", Role::Editor)
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::Account(editor)));
+        assert!(matches!(
+            reports_print_configure_body(&state, 999, None).await,
+            Err(BantoError::Forbidden)
+        ));
+        let admin = state
+            .services
+            .users
+            .create_user("printer", "password123", "管理者", Role::Admin)
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::Account(admin)));
+        assert!(matches!(
+            reports_print_configure_body(&state, 999, None).await,
+            Err(BantoError::NotFound { .. })
+        ));
+        let config = state.services.settings.auth_config().await.unwrap();
+        state
+            .services
+            .settings
+            .set_auth_config(&AuthSettings {
+                disabled: true,
+                disabled_role: Role::Admin,
+                ..config
+            })
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::AuthDisabledLocal(local_identity(
+            Role::Admin,
+        ))));
+        assert!(matches!(
+            reports_print_configure_body(&state, 999, None).await,
+            Err(BantoError::Forbidden)
+        ));
     }
 
     #[tokio::test]

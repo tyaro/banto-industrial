@@ -1471,6 +1471,32 @@ name = "banto-register-codec"
 version = "0.3.0-alpha.9"
 
 [[package]]
+name = "banto-reports"
+version = "0.3.0-alpha.9"
+dependencies = [
+ "banto-admin-services",
+ "banto-core",
+ "banto-historian",
+ "banto-safe-root",
+ "banto-storage",
+ "banto-tags",
+ "banto-tsquery",
+ "banto-tstore",
+ "calamine",
+ "getrandom 0.4.3",
+ "rust_xlsxwriter",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "utoipa",
+ "zip",
+]
+
+[[package]]
 name = "banto-rtsp"
 version = "0.3.0-alpha.9"
 dependencies = [
@@ -2084,6 +2110,7 @@ dependencies = [
  "banto-mcp",
  "banto-opcua-server",
  "banto-plc",
+ "banto-reports",
  "banto-safe-root",
  "banto-server",
  "banto-service-control",
@@ -2102,19 +2129,16 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rust-embed",
- "rust_xlsxwriter",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
- "time",
  "tokio",
  "tower",
  "utoipa",
  "windows-sys 0.101.0",
  "zeroize",
- "zip",
 ]
 
 [[package]]

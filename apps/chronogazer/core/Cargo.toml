@@ -15,7 +15,7 @@ default = []
 embed-ui = ["dep:rust-embed"]
 
 [dependencies]
-rust_xlsxwriter = { version = "0.106.0", default-features = false }
+banto-reports = { path = "../../../crates/banto-reports" }
 tempfile = { workspace = true }
 banto-core = { workspace = true }
 banto-storage = { workspace = true, features = ["sqlite"] }
@@ -62,10 +62,6 @@ banto-collect = { path = "../../../crates/banto-collect" }
 banto-driver-api = { path = "../../../crates/banto-driver-api", version = "0.3.0" }
 banto-drivers = { path = "../../../crates/banto-drivers" }
 banto-tsquery = { path = "../../../crates/banto-tsquery" }
-# #1232 段 2b-2: 帳票の 1 日の区切り（ローカルの 0 時を日ごとに UTC へ。夏時間の日も）に、OS の
-# その時刻のずれを引く（`reports::compute::SystemZone`）。banto-tstore と同じ版・feature で、
-# Cargo.lock にノードは増えない。
-time = { version = "0.3", default-features = false, features = ["local-offset"] }
 # #392 A1: 同じ DB を 2 プロセスで開かないための単一インスタンス排他
 # （`crate::instance_lock`）。banto-hub の profile_lock と共有の仕組み。
 banto-instance-lock = { path = "../../../crates/banto-instance-lock" }
@@ -129,7 +125,7 @@ libc = "0.2"
 
 [dev-dependencies]
 calamine = { version = "0.40", default-features = false }
-zip = { version = "9.1", default-features = false, features = ["deflate"] }
+banto-reports = { path = "../../../crates/banto-reports", features = ["test-support"] }
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 # R2b-5c: ランプ波つきのワイヤのシミュレータ（`banto_plc::ramp`。`dev_plc` とテストの「対照の実機」）。
 banto-plc = { path = "../../../crates/banto-plc", features = ["simulator"] }

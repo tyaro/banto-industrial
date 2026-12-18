@@ -76,8 +76,6 @@ mod service_data_dir;
 // #392 B2-4a: シェルがサービスの health を確かめる probe（`run\endpoint.json` →
 // `GET /api/host`、O8 の条件）。std の TCP だけで、Tauri に依存しない。
 pub mod service_probe;
-// #393 / #525: 楽観ロックの食い違いの表し方（タグ・表示グループ共通）。
-pub mod revision;
 pub mod settings;
 // #392 B2-4a: シェルの起動判定（サービスへつなぐ・プロセスの中で動かす・fallback）の
 // 純関数。Tauri にも SCM にも触れない（観測は呼び出し側）- モジュール doc 参照。
@@ -98,10 +96,14 @@ pub mod tag_address;
 // #532: 記録計の側のタグごとのしきい値（タグ定義の外の設定）。検証・保存は
 // REST と Tauri の両方が同じサービスを使い、収集の開始がここから判定値を読む。
 pub mod tag_thresholds;
-// #1306 段 2b ②: 積算の設定（率・リングカウンタ）。集計の読み出しだけが使う。
-pub mod tag_integration;
-// #1232 段 1a: 帳票（日報・月報・年報）の定義の保存・検証。計算・画面は後の段。
-pub mod reports;
+// #1232 段6: 既存の REST・Tauri と同じ経路で共通の帳票処理を参照できるようにする。
+pub use banto_reports::{reports, revision};
+pub mod tag_integration {
+    pub use banto_reports::tag_integration::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 #[cfg(test)]
 pub(crate) mod test_support;
 

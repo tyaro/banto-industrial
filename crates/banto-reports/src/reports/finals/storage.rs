@@ -246,6 +246,7 @@ pub(super) async fn append(
          .bind(s.created_at_ms).bind(&s.actor).bind(&s.reason).bind(s.automatic).bind(s.missing)
          .bind(&s.xlsx_filename).bind(definition).bind(table).bind(sources)
          .execute(&mut *tx).await.map_err(storage)?;
+    crate::reports::print::on_final(&mut tx, k, s.revision).await?;
     tx.commit().await.map_err(storage)
 }
 
@@ -271,6 +272,9 @@ pub(super) async fn mark_changed(
         Some(&reasons),
     )
     .await?;
+    if inserted && revision == 1 {
+        crate::reports::print::cancel_period(&mut tx, k).await?;
+    }
     tx.commit().await.map_err(storage)?;
     Ok(inserted)
 }
@@ -433,7 +437,7 @@ pub(in crate::reports) async fn dispatch_while(
 mod tests {
     use super::*;
     use crate::reports::{
-        tests::{fixture, fixture_on, valid_payload, Fixture},
+        test_support::{fixture, fixture_on, valid_payload, Fixture},
         ReportService,
     };
     use crate::revision::is_revision_conflict;
@@ -506,9 +510,18 @@ mod tests {
     #[tokio::test]
     async fn concurrent_first_version_and_rebuild_leave_immutable_history_even_after_deletion() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::init_db_joiner(dir.path().join("joined.sqlite3"))
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.path().join("joined.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!("../../apps/chronogazer/core/migrations-joiner-sqlite")
+            .run(&pool)
             .await
             .unwrap();
+        banto_tags::migrate(&pool).await.unwrap();
         let f = fixture_on(pool.clone()).await;
         let first = snapshot(&f).await;
         let k = &first.key;
@@ -673,5 +686,89 @@ mod tests {
         assert!(page.events[1].text.as_deref().unwrap().contains("記録なし"));
         assert_eq!(latest(pool, k).await.unwrap(), Some(saved));
         store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn print_first_only_once_and_never_retry_after_claim() {
+        use crate::reports::print;
+        let f = fixture().await;
+        let pool = &f.pool;
+        let mut s = snapshot(&f).await;
+        let id = s.key.report_id;
+        append(pool, &s, 0).await.unwrap();
+        assert!(print::configure(pool, id, Some(" ")).await.is_err());
+        assert!(print::configure(pool, -1, Some("A")).await.is_err());
+        print::configure(pool, id, Some("A")).await.unwrap();
+        assert!(print::overview(pool).await.unwrap().jobs.is_empty());
+
+        s.key.period = "2026-12-18".into();
+        s.automatic = false;
+        s.reason = Some("点検".into());
+        append(pool, &s, 0).await.unwrap();
+        print::configure(pool, id, Some("A")).await.unwrap();
+        assert!(print::claim(pool, "B").await.unwrap().is_none());
+        let (a, b) = tokio::join!(print::claim(pool, "A"), print::claim(pool, "A"));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_ne!(a.is_some(), b.is_some());
+        let c = a.or(b).unwrap();
+        assert_eq!(c.job.state, "processing");
+        assert_eq!(c.job.period, s.key.period);
+        assert!(print::finish(pool, c.job.id, "invalid", true)
+            .await
+            .is_err());
+        print::configure(pool, id, None).await.unwrap();
+        let overview = print::overview(pool).await.unwrap();
+        assert!(overview.settings.is_empty());
+        assert!(!serde_json::to_string(&overview).unwrap().contains(&c.token));
+        print::finish(pool, c.job.id, &c.token, false)
+            .await
+            .unwrap();
+        assert!(print::finish(pool, c.job.id, &c.token, true).await.is_err());
+        assert_eq!(print::overview(pool).await.unwrap().jobs[0].state, "failed");
+        assert!(print::claim(pool, "A").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_waiting_print_when_invalidated() {
+        use crate::reports::print;
+        let f = fixture().await;
+        let pool = &f.pool;
+        let mut s = snapshot(&f).await;
+        let id = s.key.report_id;
+        print::configure(pool, id, Some("A")).await.unwrap();
+        append(pool, &s, 0).await.unwrap();
+        let second = FinalSnapshot {
+            revision: 2,
+            automatic: false,
+            reason: Some("訂正".into()),
+            ..s.clone()
+        };
+        append(pool, &second, 1).await.unwrap();
+        assert!(print::claim(pool, "A").await.unwrap().is_none());
+        s.key.period = "2026-12-18".into();
+        append(pool, &s, 0).await.unwrap();
+        let changes = [SourceChange {
+            start_ms: s.from_ms,
+            end_ms: s.to_ms,
+            name: "追加".into(),
+            file_id: None,
+            reason: ChangeReason::Added {
+                current: SourceRead::Unreadable,
+            },
+        }];
+        assert!(mark_changed(pool, &s.key, 1, T0 + 500, &changes)
+            .await
+            .unwrap());
+        assert!(print::claim(pool, "A").await.unwrap().is_none());
+        s.key.period = "2026-12-19".into();
+        append(pool, &s, 0).await.unwrap();
+        print::configure(pool, id, Some("B")).await.unwrap();
+        s.key.period = "2026-12-20".into();
+        append(pool, &s, 0).await.unwrap();
+        ReportService::new(pool.clone()).delete(id).await.unwrap();
+        let overview = print::overview(pool).await.unwrap();
+        assert!(overview.settings.is_empty());
+        assert_eq!(overview.jobs.len(), 4);
+        assert!(overview.jobs.iter().all(|j| j.state == "cancelled"));
     }
 }

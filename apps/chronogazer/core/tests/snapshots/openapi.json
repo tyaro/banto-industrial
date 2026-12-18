@@ -5090,6 +5090,75 @@
         ]
       }
     },
+    "/api/report-finals/{id}/{kind}/{period}/{revision}/xlsx": {
+      "get": {
+        "operationId": "reports_final_xlsx",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "daily / monthly / yearly",
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "YYYY-MM-DD / YYYY-MM / YYYY",
+            "in": "path",
+            "name": "period",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "完成版の Excel"
+          },
+          "401": {
+            "description": "認証が必要"
+          },
+          "404": {
+            "description": "該当の版なし"
+          },
+          "422": {
+            "description": "種類・期間・版が不正"
+          }
+        },
+        "summary": "指定した完成版の保存時の表から Excel を取得する",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/reports": {
       "get": {
         "description": "帳票（日報・月報・年報）の定義の一覧（名前順）。読み取り（`read` キーで足りる）。",

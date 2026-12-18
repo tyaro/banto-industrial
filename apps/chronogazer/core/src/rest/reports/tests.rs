@@ -1,7 +1,7 @@
 //! `/api/reports/*` の REST の経路（権限・監査・`409`・`422`・`404`・写し・タグの削除の
 //! 拒否）。検証の総当たりは `crate::reports` のテスト。
 
-use crate::reports::tests::fixture_on;
+use crate::reports::test_support::fixture_on;
 use crate::rest::tests::router_with_role_tokens_and_pool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -767,6 +767,38 @@ async fn report_finals_allow_reads_but_reject_viewer_grant_and_config_key() {
         .await
         .unwrap()
         .key;
+    // 同じ LocalDesktop の管理者でもサーバーが共通認証参加版なら印刷できない。
+    let joined = crate::rest::report_print::router(
+        pool.clone(),
+        crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone())),
+        auth.clone(),
+    )
+    .layer(axum::Extension(crate::rest::actor::Joined(true)));
+    assert_eq!(
+        send(&router, "GET", "/api/report-print", &local, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    for (method, path, body) in [
+        ("GET", "/api/report-print", None),
+        ("PUT", "/api/report-print/1", Some(json!({"printer":"A"}))),
+        (
+            "POST",
+            "/api/report-print/claim",
+            Some(json!({"printer":"A"})),
+        ),
+        (
+            "POST",
+            "/api/report-print/1/finish",
+            Some(json!({"token":"x","submitted":true})),
+        ),
+    ] {
+        assert_eq!(
+            send(&joined, method, path, &local, body).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
     let body = json!({"reportId":1,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"acceptMissing":true,"confirmationId":"stale","reason":"確認"});
     for token in [&viewer, &local, &key] {
         assert_eq!(
@@ -805,7 +837,7 @@ async fn report_finals_sealed_missing_manual_rebuild_and_audit() {
     use crate::{audit::AuditLogService, db::Db, rest::report_finals, users::UsersService};
     use banto_tstore::{DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
     use std::sync::Arc;
-    let (_, _, _, _, pool) = router_with_role_tokens_and_pool().await;
+    let (api, _, _, api_viewer, pool) = router_with_role_tokens_and_pool().await;
     let f = fixture_on(pool.clone()).await;
     let db = Db::Sqlite(pool.clone());
     let audit = AuditLogService::new(db.clone());
@@ -963,4 +995,148 @@ async fn report_finals_sealed_missing_manual_rebuild_and_audit() {
         "SELECT actor_uid FROM audit_log WHERE resource='report_finals' AND origin='tauri' AND action='rebuild' AND result='ok'",
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(uid, "sub-1");
+
+    // 定義の削除後も完成版は残る。出力先が存在しなくても旧版そのものを配布できる。
+    let path = format!("/api/reports/{id}");
+    assert_eq!(
+        send(&router, "DELETE", &path, &editor, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_excel_download(&api, &api_viewer, pool, &base).await;
+}
+
+async fn assert_excel_download(api: &Router, viewer: &str, pool: sqlx::SqlitePool, base: &str) {
+    use calamine::{Reader, Xlsx};
+    use std::io::Cursor;
+
+    let key = crate::api_keys::ApiKeysService::new(pool)
+        .issue("scada", vec!["read".into()], None)
+        .await
+        .unwrap();
+    let path = format!("{base}/1/xlsx");
+    for token in [viewer, key.key.as_str()] {
+        let mut req = Request::builder()
+            .uri(&path)
+            .header("Authorization", format!("Bearer {token}"));
+        if token == viewer {
+            req = req.header("X-Banto-Client", "banto");
+        }
+        let response = api
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(
+            headers["content-type"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(
+            headers["content-disposition"],
+            "attachment; filename=\"report.xlsx\""
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut workbook = Xlsx::new(Cursor::new(bytes)).unwrap();
+        let sheet = workbook.worksheet_range_at(0).unwrap().unwrap();
+        assert!(sheet
+            .cells()
+            .any(|(_, _, cell)| cell.to_string().contains("完成版 1　")));
+    }
+    for (version, expected) in [
+        (0, StatusCode::UNPROCESSABLE_ENTITY),
+        (4, StatusCode::NOT_FOUND),
+    ] {
+        let uri = format!("{base}/{version}/xlsx");
+        assert_eq!(send(api, "GET", &uri, viewer, None).await.0, expected);
+    }
+    let anonymous = Request::builder()
+        .uri(path)
+        .header("X-Banto-Client", "banto")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        api.clone().oneshot(anonymous).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn report_print_admin_configure_claim_and_finish() {
+    use crate::reports::{test_support::valid_payload, ReportService};
+    let (router, admin, editor, viewer, pool) = router_with_role_tokens_and_pool().await;
+    let f = fixture_on(pool.clone()).await;
+    let id = ReportService::new(pool.clone())
+        .create(&valid_payload(&f, "自動印刷"))
+        .await
+        .unwrap()
+        .id;
+    let path = format!("/api/report-print/{id}");
+    let printer = json!({"printer":"事務所"});
+    for token in [&viewer, &editor] {
+        for (method, url, body) in [
+            ("GET", "/api/report-print", None),
+            ("PUT", &path, Some(printer.clone())),
+            ("POST", "/api/report-print/claim", Some(printer.clone())),
+            (
+                "POST",
+                "/api/report-print/1/finish",
+                Some(json!({"token":"x","submitted":true})),
+            ),
+        ] {
+            assert_eq!(
+                send(&router, method, url, token, body).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    assert_eq!(
+        send(&router, "PUT", &path, &admin, Some(printer.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&router, "PUT", &path, &admin, Some(json!({}))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (_, overview) = send(&router, "GET", "/api/report-print", &admin, None).await;
+    assert_eq!(
+        overview["settings"],
+        json!([{"reportId":id,"printer":"事務所"}])
+    );
+    let count:i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE resource='report_print' AND origin='rest' AND action='configure'").fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
+
+    sqlx::query("INSERT INTO report_finals(report_id,kind,period,revision,definition_revision,from_ms,to_ms,utc_offset_ms,created_at_ms,actor,automatic,missing,definition_json,table_json,sources_json)
+        VALUES (?,'daily','2026-12-01',1,1,0,1,0,1,'system',1,0,'{}','{}','{}')")
+        .bind(id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO report_print_jobs(report_id,kind,period,revision,printer,state,updated_at_ms) VALUES (?,'daily','2026-12-01',1,'事務所','queued',1)")
+        .bind(id).execute(&pool).await.unwrap();
+    let claim = "/api/report-print/claim";
+    let (status, body) = send(&router, "POST", claim, &admin, Some(printer.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["job"]["reportId"], id);
+    assert_eq!(
+        send(&router, "POST", claim, &admin, Some(printer)).await,
+        (StatusCode::OK, Value::Null)
+    );
+    let finish = format!("/api/report-print/{}/finish", body["job"]["id"]);
+    let result = json!({"token":body["token"],"submitted":true});
+    assert_eq!(
+        send(&router, "POST", &finish, &admin, Some(result)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&router, "PUT", &path, &admin, Some(json!({"printer":null})))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, overview) = send(&router, "GET", "/api/report-print", &admin, None).await;
+    assert_eq!(overview["settings"], json!([]));
+    assert_eq!(overview["jobs"][0]["state"], "submitted");
 }

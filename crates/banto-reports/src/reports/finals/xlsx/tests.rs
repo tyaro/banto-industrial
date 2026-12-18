@@ -39,7 +39,7 @@ fn names_are_single_components_and_disambiguate_reports_and_revisions() {
 
 #[test]
 fn distinct_ids_survive_case_folding_and_id_like_names() {
-    let base = crate::test_support::TempDir::new();
+    let base = tempfile::tempdir().unwrap();
     let place = DataPlace::Path(base.path().to_owned());
     let mut names = std::collections::BTreeSet::new();
     for (report_id, name) in [
@@ -62,7 +62,7 @@ fn distinct_ids_survive_case_folding_and_id_like_names() {
 #[test]
 fn managed_publish_never_replaces_and_cleans_up_on_failure() {
     use banto_safe_root::{open_root, Mode, RootSpec};
-    let base = crate::test_support::TempDir::new();
+    let base = tempfile::tempdir().unwrap();
     #[cfg(windows)]
     let (mode, owners) = (
         Mode::Guarded,

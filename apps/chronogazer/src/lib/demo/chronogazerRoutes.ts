@@ -352,6 +352,18 @@ export function createChronoGazerRoutes(
 			)
 		},
 
+		// 印刷先だけを模擬。印刷待ちを作らず、補助アプリへの引き渡しもしない。
+		{ method: 'GET', path: '/api/report-print', handle: () => json(registry.printOverview()) },
+		{
+			method: 'PUT',
+			path: '/api/report-print/:id',
+			handle: guarded(async (req) => {
+				const body = await req.json<{ printer?: unknown }>();
+				registry.configurePrint(idOf(req), body?.printer);
+				return json(null);
+			})
+		},
+
 		// --- 帳票の定義（#1232 段 1b）---
 		{ method: 'GET', path: '/api/reports', handle: () => json(registry.reportSummaries()) },
 		{

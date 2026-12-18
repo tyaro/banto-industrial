@@ -1007,3 +1007,62 @@ fn pen_limits_non_finite_and_order() {
     }];
     assert_eq!(shape_fields(&p), vec!["pens[0].limitHh", "pens[0].limitLl"]);
 }
+
+/// §9 段 1 の受入: 項目が参照するタグの削除は、表示グループと同じく断る（参照元の帳票の
+/// 名前を並べる）。外せば消せる。
+#[tokio::test]
+async fn deleting_a_tag_used_by_a_report_is_refused_with_the_report_names() {
+    use crate::reports::{
+        test_support::{fixture_on, item, report_payload, valid_payload},
+        ReportService, TAG_REFERENCED_FIELD,
+    };
+    let f = fixture_on(crate::db::init_db_memory().await.unwrap()).await;
+    let svc = ReportService::new(f.pool.clone());
+    let groups = DisplayGroupService::new(f.pool.clone());
+    let a = svc.create(&valid_payload(&f, "日報A")).await.unwrap();
+    svc.create(&report_payload(
+        "月報B",
+        "monthly",
+        vec![vec![item(f.numeric, "average", None)]],
+    ))
+    .await
+    .unwrap();
+
+    let err = groups
+        .delete_tag_unless_referenced(&f.tags, f.numeric)
+        .await
+        .expect_err("帳票が使うタグが消せてしまった");
+    let BantoError::Validation { field_errors } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(field_errors.len(), 1);
+    assert_eq!(field_errors[0].field, TAG_REFERENCED_FIELD);
+    assert!(
+        field_errors[0].message.contains("「日報A」「月報B」"),
+        "{}",
+        field_errors[0].message
+    );
+    assert!(f.tags.get(f.numeric).await.is_ok(), "タグは残っている");
+    // 積算の設定の行も残る（削除は全体が断られる）。
+    assert!(f.tags.get(f.rate).await.is_ok());
+
+    // 外せば消せる（帳票を更新して項目から外す）。
+    let mut edit = report_payload(
+        "日報A",
+        "daily",
+        vec![vec![item(f.rate, "integral", Some("m3"))]],
+    );
+    edit.expected_revision = Some(a.revision);
+    svc.update(a.id, &edit).await.unwrap();
+    let b_id = svc.list().await.unwrap()[1].id;
+    svc.delete(b_id).await.unwrap();
+    groups
+        .delete_tag_unless_referenced(&f.tags, f.numeric)
+        .await
+        .expect("外せば消せる");
+    // 使われているタグ（rate）はまだ断られる。
+    assert!(groups
+        .delete_tag_unless_referenced(&f.tags, f.rate)
+        .await
+        .is_err());
+}

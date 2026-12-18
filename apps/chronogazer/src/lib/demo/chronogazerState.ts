@@ -105,6 +105,34 @@ export class ChronoGazerRegistry {
 	integrations: TagIntegration[] = [];
 	displayGroups: DisplayGroup[] = seedDisplayGroups();
 	reports: Report[] = [];
+	private readonly printers = new Map<number, string>();
+
+	printOverview() {
+		return {
+			settings: Array.from(this.printers, ([reportId, printer]) => ({ reportId, printer })),
+			jobs: []
+		};
+	}
+
+	configurePrint(id: number, printer: unknown) {
+		this.report(id);
+		if (printer === null) {
+			this.printers.delete(id);
+			return;
+		}
+		if (
+			typeof printer !== 'string' ||
+			!printer ||
+			printer !== printer.trim() ||
+			Array.from(printer).length > 255 ||
+			/\p{Cc}/u.test(printer)
+		) {
+			throw new DemoValidationError([
+				{ field: 'printer', message: 'プリンター名を1〜255文字で指定してください' }
+			]);
+		}
+		this.printers.set(id, printer);
+	}
 	readonly drivers: DriverInfo[] = demoDrivers();
 	#nextConnectionId = 1 + Math.max(0, ...this.connections.map((c) => c.id));
 	#nextGroupId = 1 + Math.max(0, ...this.groups.map((g) => g.id));
@@ -436,7 +464,7 @@ export class ChronoGazerRegistry {
 	}
 
 	// --- 帳票の定義（#1232 段 1b）-------------------------------------------
-	// 本物（`apps/chronogazer/core/src/reports.rs`）の要点だけ: 名前（必須・一意）、種類、
+	// 本物（`crates/banto-reports/src/reports.rs`）の要点だけ: 名前（必須・一意）、種類、
 	// ページに項目 1 つ以上、タグの存在、版（更新は `expectedRevision` 必須）。集計とタグの型の
 	// 組み合わせなど細かい検証は再現しない。
 
@@ -720,6 +748,7 @@ export class ChronoGazerRegistry {
 
 	deleteReport(id: number): void {
 		this.report(id);
+		this.printers.delete(id);
 		this.reports = this.reports.filter((r) => r.id !== id);
 	}
 

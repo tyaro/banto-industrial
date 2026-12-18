@@ -37,7 +37,7 @@
 //!   タグだけを 1 回の `read_rows` にまとめる**（集合が違えば別々に呼ぶ）。`read_rows` の読めない
 //!   元（`TagRows::unreadable`）は呼び出しで求めた全部のグループの分をどのタグにも付けるので、
 //!   全項目の候補を一律に合わせると、別の項目だけが使うグループの読めない元がほかのタグにまで
-//!   広がるため（[`read_tag_rows`]）。呼び出しは分けても、1 回の帳票の計算の全部の `read_rows` は
+//!   広がるため（`read_tag_rows`）。呼び出しは分けても、1 回の帳票の計算の全部の `read_rows` は
 //!   1 つの `TsQuery::rows_session` を通し、同じ窓の元の一覧（候補の SQLite の版・印）を集め直さない
 //!   （年報の計測、2026-12-08。鮮度は `banto_tsquery` の `rows` の「セッションと鮮度」）。
 //! - 候補が空のタグ（今の所属も履歴も無い）は読まず、全部の行を記録なしにする。
@@ -749,7 +749,7 @@ fn check_hour_aligned(bounds: &[(i64, i64)], field: &str) -> Result<(), ReportCo
 /// 帳票 `report_id`（月報）の `year` 年 `month` 月（ローカル）の表を計算する。行は各日（各日の
 /// ローカルの 0 時と翌日の 0 時を個別に UTC へ変換。夏時間の日は 23・25 時間）。行の値は日の区間
 /// をそのまま `read_rows` へ渡して求める（日報の時の行を足し上げない。積算の継ぎ目は `read_rows`
-/// が行の境で続ける）。ほかの規則は日報と同じ（[`compute_pages`]）。
+/// が行の境で続ける）。ほかの規則は日報と同じ（`compute_pages`）。
 pub async fn monthly(
     pool: &SqlitePool,
     query: &TsQuery,

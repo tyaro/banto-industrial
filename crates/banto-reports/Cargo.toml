@@ -1,0 +1,37 @@
+[package]
+name = "banto-reports"
+description = "日報・月報・年報の定義、集計、完成判定、Excel 出力と印刷待ち"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+banto-admin-services = { workspace = true }
+banto-core = { workspace = true }
+banto-storage = { workspace = true, features = ["sqlite"] }
+banto-tags = { path = "../banto-tags" }
+banto-historian = { path = "../banto-historian" }
+banto-tstore = { path = "../banto-tstore" }
+banto-tsquery = { path = "../banto-tsquery" }
+banto-safe-root = { path = "../banto-safe-root" }
+getrandom.workspace = true
+rust_xlsxwriter = { version = "0.106.0", default-features = false }
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "macros"] }
+tempfile.workspace = true
+time = { version = "0.3", default-features = false, features = ["local-offset"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+utoipa.workspace = true
+
+[dev-dependencies]
+calamine = { version = "0.40", default-features = false }
+sqlx = { workspace = true, features = ["migrate"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }

@@ -5,7 +5,7 @@
 //! 帳票・ページ・項目の 3 つの表。計算は [`compute`]、完成版の固定と元の見直しは
 //! [`finals`]（段 4b）。
 //!
-//! - **検証はこのモジュールの [`validate_report`] 1 か所**（REST・Tauri 共通。MCP には
+//! - **検証はこのモジュールの `validate_report` 1 か所**（REST・Tauri 共通。MCP には
 //!   足さない - 設計書 §10 の 13）。誤りはすべて `field_errors` に並べ、`field` は
 //!   `pages[0].items[2].aggregation` のように、どの項目か分かるパスにする。
 //!   - 名前: 前後の空白を除いて空でない・[`MAX_NAME_CHARS`] 文字まで・一意。
@@ -45,7 +45,8 @@
 
 pub mod compute;
 pub mod finals;
-pub(crate) mod sweep;
+pub mod print;
+pub mod sweep;
 
 use banto_core::{BantoError, FieldError};
 use serde::{Deserialize, Serialize};
@@ -765,7 +766,7 @@ async fn delete_pages_on(conn: &mut SqliteConnection, report_id: i64) -> Result<
 
 /// `tag_id` を項目が参照している帳票（名前順）。呼び出し側のトランザクションの中で読む
 /// （`DisplayGroupService::delete_tag_unless_referenced`）。
-pub(crate) async fn referrers_on(
+pub async fn referrers_on(
     conn: &mut SqliteConnection,
     tag_id: i64,
 ) -> Result<Vec<ReportRef>, BantoError> {
@@ -907,6 +908,7 @@ impl ReportService {
             return Err(not_found(id));
         };
         delete_pages_on(&mut tx, id).await?;
+        print::disable(&mut tx, id).await?;
         sqlx::query("DELETE FROM reports WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -964,4 +966,7 @@ impl ReportService {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

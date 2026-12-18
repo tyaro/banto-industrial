@@ -277,6 +277,7 @@ mod tag_integration;
 pub(crate) use tag_integration::TagIntegrationOps;
 // #1232 段 1a: 帳票の定義（MCP には出さない）。
 pub mod report_finals;
+pub mod report_print;
 mod reports;
 use crate::reports::ReportService;
 mod tag_thresholds;
@@ -2061,6 +2062,11 @@ pub fn api_router(
             .merge(users_router(users, audit.clone(), auth.clone())),
     };
     let session_only = Router::new()
+        .merge(report_print::router(
+            display_groups.pool().clone(),
+            audit.clone(),
+            auth.clone(),
+        ))
         .merge(report_finals::writes(
             collect.clone(),
             audit.clone(),

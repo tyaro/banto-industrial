@@ -18,7 +18,7 @@ const PAGE: usize = 64;
 const AUTO_BATCH: usize = 16;
 const AUTO_PAUSE: Duration = Duration::from_secs(5);
 
-pub(crate) async fn run(
+pub async fn run(
     pool: SqlitePool,
     place: DataPlace,
     events: Option<Arc<EventStore>>,

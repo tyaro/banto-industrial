@@ -8,12 +8,14 @@ use std::io::{ErrorKind, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
+use banto_core::BantoError;
 use banto_safe_root::{guard::is_plain_child_name, SafeRootError};
 use banto_tstore::{Clock, DataPlace};
 use sqlx::SqlitePool;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::Instant;
 
+use super::actions::{self, FinalTarget};
 use super::storage::{self, FinalKey};
 use crate::reports::compute;
 
@@ -24,6 +26,25 @@ const INVALID: &str = "完成版の内容を読み取れません。";
 const RENDER: &str = "完成版を Excel に変換できません。";
 type Result<T> = std::result::Result<T, &'static str>;
 const RETRY_MS: i64 = 300_000;
+
+/// 配布用は出力先のファイルを開かず、指定版を DB から読み直す。出力状態も変えない。
+pub async fn download(
+    pool: &SqlitePool,
+    target: FinalTarget,
+    revision: i64,
+) -> std::result::Result<Vec<u8>, BantoError> {
+    // 大きな表の読み込み前から同時実行数を絞る。切断後も変換が終わるまで枠を保持する。
+    static SLOTS: Semaphore = Semaphore::const_new(2);
+    let failed = || BantoError::Storage(RENDER.into());
+    let permit = SLOTS.acquire().await.map_err(|_| failed())?;
+    let snapshot = actions::load(pool, target, revision).await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        render::render(&snapshot).map_err(|_| failed())
+    })
+    .await
+    .map_err(|_| failed())?
+}
 
 // DB には再起動をまたげる時刻を残すが、稼働中の待ち時間に壁時計の補正を反映しない。
 pub(super) struct RetryClock {
@@ -64,7 +85,7 @@ impl RetryClock {
     }
 }
 
-pub(crate) async fn run(
+pub async fn run(
     pool: SqlitePool,
     place: DataPlace,
     clock: Arc<dyn Clock>,

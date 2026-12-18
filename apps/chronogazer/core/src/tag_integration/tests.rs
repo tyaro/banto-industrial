@@ -5,7 +5,9 @@ use super::*;
 use crate::display_groups::tests::seed_tags;
 use crate::display_groups::DisplayGroupService;
 use crate::revision::is_revision_conflict;
+use banto_core::BantoError;
 use banto_tags::TagService;
+use sqlx::SqlitePool;
 
 async fn service_with_tags(n: usize) -> (TagIntegrationService, TagService, Vec<i64>, SqlitePool) {
     let pool = crate::db::init_db_memory().await.expect("init_db_memory");

@@ -239,6 +239,29 @@ describe('createChronoGazerRoutes（口）', () => {
 		throw new Error(`口が無い: ${method} ${path}`);
 	}
 
+	it('印刷先はタブ内だけで保持し、解除・帳票削除で消える。ジョブは作らない', async () => {
+		const routes = createChronoGazerRoutes();
+		const path = '/api/report-print';
+		const overview = async (target = routes) => (await call(target, 'GET', path)).json();
+		const set = (printer: string | null) => call(routes, 'PUT', path + '/1', { printer });
+		expect((await set('事務所')).status).toBe(404);
+		await call(routes, 'POST', '/api/reports', {
+			name: '日報',
+			kind: 'daily',
+			stampLabels: [],
+			pages: [{ items: [{ tagId: 2, aggregation: 'average' }] }]
+		});
+		expect((await set('事務所')).status).toBe(200);
+		expect((await call(routes, 'PUT', path + '/1', {})).status).toBe(422);
+		expect(await overview()).toEqual({ settings: [{ reportId: 1, printer: '事務所' }], jobs: [] });
+		expect(await overview(createChronoGazerRoutes())).toEqual({ settings: [], jobs: [] });
+		await set(null);
+		expect(await overview()).toEqual({ settings: [], jobs: [] });
+		await set('事務所');
+		await call(routes, 'DELETE', '/api/reports/1');
+		expect(await overview()).toEqual({ settings: [], jobs: [] });
+	});
+
 	it('POST /api/tags は 201、検証の誤りは 422 kind validation、無い id は 404', async () => {
 		const routes = createChronoGazerRoutes();
 		const created = await call(routes, 'POST', '/api/tags', NEW_TAG);

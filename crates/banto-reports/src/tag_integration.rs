@@ -4,7 +4,7 @@
 //! ヒストリアンの集計（`banto-tarchive`）は設定に依らない統計だけを持ち、積算の
 //! 見方は読み手がこの設定を当てて決める。設定は自分の DB の
 //! `recorder_tag_integration`（`migrations-sqlite/0111_recorder_tag_integration.sql`）に持つ。
-//! しきい値（`recorder_tag_settings`、[`crate::tag_thresholds`]）とは**別の表・別の版**
+//! しきい値（`recorder_tag_settings`、`tag_thresholds`）とは**別の表・別の版**
 //! （しきい値の PUT は全項目置換で、行を共有すると古い画面の保存が巻き込み合うため）。
 //!
 //! - `kind`: [`KIND_NONE`]（積算しない）| [`KIND_RATE`]（率を時間で積算する。
@@ -322,10 +322,7 @@ async fn tag_on(
 
 /// タグの削除と一緒に、そのタグの積算の設定の行を消す。タグの削除と**同じ
 /// トランザクション**の中で呼ぶ（`DisplayGroupService::delete_tag_unless_referenced`）。
-pub(crate) async fn delete_for_tag_on(
-    conn: &mut SqliteConnection,
-    tag_id: i64,
-) -> Result<(), BantoError> {
+pub async fn delete_for_tag_on(conn: &mut SqliteConnection, tag_id: i64) -> Result<(), BantoError> {
     sqlx::query("DELETE FROM recorder_tag_integration WHERE tag_id = ?")
         .bind(tag_id)
         .execute(&mut *conn)
@@ -413,6 +410,3 @@ impl TagIntegrationService {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

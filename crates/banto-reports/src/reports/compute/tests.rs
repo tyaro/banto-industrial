@@ -9,12 +9,12 @@ use banto_tstore::{DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, 
 use serde_json::{json, Value};
 
 use super::*;
-use crate::reports::tests::{fixture, report_payload, Fixture};
-use crate::rest::{CollectionGroupPayload, TagPayload};
+use crate::reports::test_support::{fixture, report_payload, Fixture};
 use crate::tag_integration::{TagIntegrationPayload, TagIntegrationService};
-use crate::test_support::TempDir;
 use banto_historian::archive::archive_root;
 use banto_tags::CollectionGroupService;
+use banto_tags::{CollectionGroupInput, TagInput};
+use tempfile::TempDir;
 
 const H: i64 = HOUR_MS;
 const HALF: i64 = 30 * 60_000;
@@ -94,7 +94,7 @@ struct Env {
 async fn env() -> Env {
     let f = fixture().await;
     let group = f.tags.get(f.numeric).await.unwrap().collection_group_id;
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     Env {
@@ -137,15 +137,14 @@ impl Env {
                 .await
                 .unwrap();
         CollectionGroupService::new(self.f.pool.clone())
-            .create(
-                CollectionGroupPayload {
-                    name: format!("g{period_ms}"),
-                    plc_connection_id: conn,
-                    period_ms,
-                    enabled: true,
-                }
-                .into(),
-            )
+            .create(CollectionGroupInput {
+                name: format!("g{period_ms}"),
+                plc_connection_id: conn,
+                period_ms,
+                enabled: true,
+                default_writable: true,
+                query_sql: None,
+            })
             .await
             .expect("収集グループを作れる")
             .id
@@ -809,11 +808,11 @@ async fn an_unreadable_source_of_another_items_group_does_not_spread_to_other_ta
     let e = env().await;
     let a = e.f.numeric;
     let g2 = e.new_group(1_000).await;
-    let b: TagPayload = serde_json::from_value(json!({
-        "name": "b", "collectionGroupId": g2, "address": "40002", "dataType": "u16",
+    let b: TagInput = serde_json::from_value(json!({
+        "name": "b", "collection_group_id": g2, "address": "40002", "data_type": "u16",
     }))
     .unwrap();
-    let b = e.f.tags.create(b.into()).await.unwrap().id;
+    let b = e.f.tags.create(b).await.unwrap().id;
     let l0 = l0_of(day_d());
     write(
         &e.data,
