@@ -23,21 +23,21 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+use banto_historian::events::{EVENTS_DB_FILE, EVENTS_DIR};
 use banto_plc::ramp::{self, RampProtocol};
 use banto_tags::{
     CollectionGroupInput, CollectionGroupService, PlcConnectionInput, PlcConnectionService,
     TagInput, TagService,
 };
 use banto_tstore::{list_data_files, TsReader};
-use chronogazer_core::collect::{CollectEventRow, CollectorService, EventPage, Readout};
 use chronogazer_core::db::{init_db, Db};
 use chronogazer_core::endpoint::read_endpoint;
 use chronogazer_core::instance_lock::{acquire_for_db, ChronoGazerHost};
 use chronogazer_core::paths::DataLayout;
 use chronogazer_core::settings::SettingsService;
+use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
 
 const WAIT_LIMIT: Duration = Duration::from_secs(40);
 const POLL: Duration = Duration::from_millis(100);
@@ -346,21 +346,47 @@ async fn register(
         .expect("タグ");
 }
 
-/// 止めた後の DB の最新のイベントの種類。
-async fn latest_event(sandbox: &Sandbox) -> Option<String> {
-    let layout = sandbox.layout();
-    let pool = init_db(layout.db_path()).await.expect("開き直す");
-    let reader = CollectorService::new(
-        pool.clone(),
-        layout.store_dir(),
-        chronogazer_core::engine::EngineConfig::builtin_drivers(),
+fn event_db_path(sandbox: &Sandbox) -> PathBuf {
+    sandbox
+        .layout()
+        .store_dir()
+        .join(EVENTS_DIR)
+        .join(EVENTS_DB_FILE)
+}
+
+/// 正常終了した正本を読み取り専用で確認する。EventStore::open で新しい回を
+/// 作ったり、異常終了の判定を動かしたりしない。
+async fn assert_events_closed_cleanly(sandbox: &Sandbox) {
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(event_db_path(sandbox))
+            .read_only(true),
+    )
+    .await
+    .expect("出来事の正本を読み取り専用で開く");
+    let latest: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM events ORDER BY time_ms DESC, seq DESC LIMIT 1")
+            .fetch_optional(&mut db)
+            .await
+            .expect("最新の出来事を読む");
+    assert_eq!(
+        latest.as_deref(),
+        Some("collection_stopped"),
+        "最新のイベントが collection_stopped でない"
     );
-    let rows: Vec<CollectEventRow> = match reader.events(EventPage::default()).await {
-        Readout::Ready { data } => data.rows,
-        other => panic!("イベントが読めない: {}", other.as_str()),
-    };
-    pool.close().await;
-    rows.first().map(|row| row.kind.clone())
+    let runs: Vec<(i64, Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT opened_at_ms, closed_at_ms, abnormal_found_at_ms FROM event_runs")
+            .fetch_all(&mut db)
+            .await
+            .expect("正本の回を読む");
+    assert_eq!(runs.len(), 1, "起動回数: {runs:?}");
+    let (opened_at_ms, closed_at_ms, abnormal_found_at_ms) = runs[0];
+    assert!(
+        closed_at_ms.is_some_and(|closed| closed >= opened_at_ms),
+        "正常終了の印が無い: {runs:?}"
+    );
+    assert_eq!(abnormal_found_at_ms, None, "異常終了の印がある: {runs:?}");
+    db.close().await.expect("読み取り接続を閉じる");
 }
 
 /// データファイルの行数（全グループ）。
@@ -489,11 +515,7 @@ async fn assert_stopped_cleanly(sandbox: &Sandbox) {
         !sandbox.layout().endpoint_file().exists(),
         "endpoint.json が残った"
     );
-    assert_eq!(
-        latest_event(sandbox).await.as_deref(),
-        Some("collection_stopped"),
-        "最新のイベントが collection_stopped でない"
-    );
+    assert_events_closed_cleanly(sandbox).await;
     assert!(stored_row_count(sandbox).await > 0, "行が残っていない");
     sandbox.assert_profile_untouched();
 }
@@ -726,23 +748,6 @@ async fn spawn_paused_before_open(sandbox: &Sandbox) -> Server {
     server
 }
 
-/// 止めた後の DB のイベントの種類（新しい順）。
-async fn event_kinds(sandbox: &Sandbox) -> Vec<String> {
-    let layout = sandbox.layout();
-    let pool = init_db(layout.db_path()).await.expect("開き直す");
-    let reader = CollectorService::new(
-        pool.clone(),
-        layout.store_dir(),
-        chronogazer_core::engine::EngineConfig::builtin_drivers(),
-    );
-    let rows: Vec<CollectEventRow> = match reader.events(EventPage::default()).await {
-        Readout::Ready { data } => data.rows,
-        other => panic!("イベントが読めない: {}", other.as_str()),
-    };
-    pool.close().await;
-    rows.into_iter().map(|row| row.kind).collect()
-}
-
 /// #598 監査 F1: 起動の失敗（壊れた DB）の最中にコンソールのウィンドウを閉じても、
 /// 理由と対処が日次ログに残る（起動の終わりを待つハンドラーは、main がログを
 /// 書き出し終えてから起きる）。
@@ -784,11 +789,7 @@ async fn a_stop_during_the_start_aborts_it(stop_line: &str) {
         !sandbox.layout().endpoint_file().exists(),
         "endpoint.json を書いた"
     );
-    let kinds = event_kinds(&sandbox).await;
-    assert!(
-        !kinds.iter().any(|kind| kind == "collection_started"),
-        "収集を始めた: {kinds:?}"
-    );
+    assert!(!event_db_path(&sandbox).exists(), "出来事の正本を開いた");
     #[cfg(windows)]
     {
         let log = log_text(&sandbox);
