@@ -246,6 +246,13 @@ async fn daily_route_returns_the_table_and_maps_request_errors() {
     assert_eq!(status, StatusCode::OK, "{created}");
     let id = created["id"].as_i64().unwrap();
 
+    // 表示グループから直接集計する旧経路は廃止。日報は定義 ID を指定する。
+    assert_eq!(
+        send(&router, "GET", "/api/collect/daily-report", &viewer, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+    );
     // viewer で読める。表の形（camelCase）。
     let path = format!("/api/reports/{id}/daily?date=2026-12-01");
     let (status, table) = send(&router, "GET", &path, &viewer, None).await;

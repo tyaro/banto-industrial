@@ -82,6 +82,19 @@ pub(crate) fn report_payload(name: &str, kind: &str, pages: Vec<Vec<Value>>) -> 
     .expect("ReportPayload")
 }
 
+/// 履歴と同じタグを帳票の経路でも読む受入試験用。項目は各時の平均。
+pub(crate) async fn create_daily_report(pool: &SqlitePool, tag_ids: &[i64]) -> i64 {
+    let items = tag_ids
+        .iter()
+        .map(|&id| item(id, AGG_AVERAGE, None))
+        .collect();
+    ReportService::new(pool.clone())
+        .create(&report_payload("受入日報", KIND_DAILY, vec![items]))
+        .await
+        .expect("日報を登録できる")
+        .id
+}
+
 pub(crate) fn valid_payload(f: &Fixture, name: &str) -> ReportPayload {
     report_payload(
         name,

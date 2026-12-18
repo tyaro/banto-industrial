@@ -1,8 +1,8 @@
 /**
- * CSV 出力・日報に出すペンの選択（#1207・#1231 PR 5a、trend-design.md §6）の純関数。
+ * CSV に出すペンの選択（#1207・#1231 PR 5a、trend-design.md §6）の純関数。
  *
- * トレンドの履歴の口は 1 表示グループ 16 ペンまで読めるが、期間 CSV と日報は 8 本のまま
- * （`EXPORT_MAX_TAGS`・`DAILY_REPORT_MAX_TAGS`）。9 本以上のペンを持つグループを出すときは、
+ * トレンドの履歴の口は 1 表示グループ 16 ペンまで読めるが、期間 CSV は 8 本のまま
+ * （`EXPORT_MAX_TAGS`）。9 本以上のペンを持つグループを出すときは、
  * 先頭の 8 本に黙って絞らず、ペンのチェックの一覧から選ばせる。
  *
  * - 選んだ状態は画面の中だけで持ち、URL には入れない。持つのは「選んだタグ ID」か `null`
@@ -11,8 +11,8 @@
  * - 上限を超えては選べない（超えるチェックは無視する）。
  */
 
-/** CSV・日報の案内文（trend-design.md §6 の文言）。 */
-export const PEN_SELECTION_NOTICE = 'CSV・日報は 8 本までです。出すペンを選んでください';
+/** CSV の案内文（trend-design.md §6 の文言）。 */
+export const PEN_SELECTION_NOTICE = 'CSV は 8 本までです。出すペンを選んでください';
 
 /** タグ ID の重複を除く（先に出た順）。読み出しの口は同じタグを 1 本に数えるので、数えるのはこの列。 */
 export function uniqueTagIds(tagIds: readonly number[]): number[] {

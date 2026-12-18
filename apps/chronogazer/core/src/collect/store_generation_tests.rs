@@ -1,7 +1,7 @@
 //! 保存先の世代（`crate::store_generation`、docs/banto-v8-upgrade-plan.md §5 の 1）の筋書きの試験。
 //!
 //! DB を作り直して同じ id が別のタグに付いても、前の DB の時系列ファイルの値が履歴・日報・
-//! 期間 CSV（`/api/collect/history`・`daily-report`・`export` と同じ `CollectorService` の読み出し）
+//! 期間 CSV（`/api/collect/history`・`/api/reports/{id}/daily`・`/api/collect/export` と同じ `CollectorService` の読み出し）
 //! に混ざらないこと、前の DB の保存先・v8 より前の保存先では起動が止まりファイルが変わらない
 //! ことを、エンジンの起動（デスクトップの設定）で確かめる。
 
@@ -14,8 +14,7 @@ use banto_tstore::{ManualClock, StoreConfig, TsWriter};
 
 use crate::collect::history::tests::{connection, group, group_config, tag, BASE_MS, OFFSET_MS};
 use crate::collect::{
-    validate_daily_report_request, validate_export_request, validate_history_request,
-    CollectorService, Readout,
+    validate_export_request, validate_history_request, CollectorService, Readout,
 };
 use crate::engine::{EngineConfig, EngineListen, EngineRuntime, EngineStartError, RunningEngine};
 use crate::instance_lock::ChronoGazerHost;
@@ -82,7 +81,7 @@ async fn write_old_history(store: &Path, grp: i64, tag_id: i64) {
 }
 
 /// 履歴・日報・期間 CSV で `tag_id` の値を全部集める。
-async fn values_read(svc: &CollectorService, tag_id: i64) -> Vec<f64> {
+async fn values_read(svc: &CollectorService, tag_id: i64, report_id: i64) -> Vec<f64> {
     let mut values = Vec::new();
     let history = validate_history_request(&[tag_id], BASE_MS, BASE_MS + 59_999, 60).unwrap();
     let Readout::Ready { data } = svc.history(&history).await else {
@@ -91,15 +90,19 @@ async fn values_read(svc: &CollectorService, tag_id: i64) -> Vec<f64> {
     for series in data.series {
         values.extend(series.points.iter().filter_map(|point| point.max));
     }
-    let hour = crate::collect::DAILY_REPORT_BIN_MS;
-    let from = BASE_MS - BASE_MS.rem_euclid(hour);
-    let daily = validate_daily_report_request(&[tag_id], from, from + 24 * hour).unwrap();
-    let Readout::Ready { data } = svc.daily_report(&daily).await.unwrap() else {
-        panic!("日報を読める");
-    };
-    for hour in data.hours {
-        values.extend(hour.values.iter().flatten().map(|stat| stat.max));
-    }
+    let date = banto_tstore::LocalDate::from_epoch_ms(BASE_MS, OFFSET_MS);
+    let daily = svc
+        .clone()
+        .with_report_clock_for_test(BASE_MS + 86_400_000, OFFSET_MS)
+        .report_daily(report_id, date)
+        .await
+        .expect("日報を読める");
+    values.extend(
+        daily.pages[0].items[0]
+            .cells
+            .iter()
+            .filter_map(|cell| cell.value),
+    );
     let export =
         validate_export_request(&[tag_id], BASE_MS, BASE_MS + 59_999, "raw", None, None).unwrap();
     let Readout::Ready { data } = svc.export(&export).await.unwrap() else {
@@ -191,8 +194,10 @@ async fn a_recreated_db_does_not_mix_the_previous_history_into_reused_ids() {
         .expect("新しい保存先で起動できる");
     let (grp, tag_id) = register(&engine).await;
     assert_eq!((grp, tag_id), (old_grp, old_tag), "id が使い回される筋書き");
+    let report_id =
+        crate::reports::tests::create_daily_report(&engine.services().pool, &[tag_id]).await;
     assert_eq!(
-        values_read(&engine.services().collect, tag_id).await,
+        values_read(&engine.services().collect, tag_id, report_id).await,
         Vec::<f64>::new(),
         "前の DB の値が新しいタグに混ざった"
     );
@@ -205,7 +210,9 @@ async fn a_recreated_db_does_not_mix_the_previous_history_into_reused_ids() {
         store.clone(),
         crate::test_support::drivers(),
     );
-    assert!(values_read(&leaky, tag_id).await.contains(&OLD_VALUE));
+    assert!(values_read(&leaky, tag_id, report_id)
+        .await
+        .contains(&OLD_VALUE));
     stop(engine).await;
 }
 
@@ -250,8 +257,10 @@ async fn a_pre_v8_store_is_refused_and_the_new_default_leaves_it_alone() {
         .expect("新しい既定の保存先で起動できる");
     let (_, tag_id) = register(&engine).await;
     assert_eq!(tag_id, 1, "旧い保存先と同じ id");
+    let report_id =
+        crate::reports::tests::create_daily_report(&engine.services().pool, &[tag_id]).await;
     assert_eq!(
-        values_read(&engine.services().collect, tag_id).await,
+        values_read(&engine.services().collect, tag_id, report_id).await,
         Vec::<f64>::new()
     );
     stop(engine).await;

@@ -175,8 +175,8 @@ use banto_historian::archive::archive_root;
 
 /// 1 回の要求で読めるタグの本数の上限（重複を除いた数）。トレンドのペンの
 /// 本数の想定（表示グループ 1 つ分、[`crate::display_groups::MAX_PENS_PER_GROUP`]）に
-/// 合わせた 16（#1207・#1231 PR 5a、trend-design.md §6）。期間 CSV・日報は
-/// この定数を使わず、それぞれ 8 本のまま（`EXPORT_MAX_TAGS`・`DAILY_REPORT_MAX_TAGS`）。
+/// 合わせた 16（#1207・#1231 PR 5a、trend-design.md §6）。期間 CSV は別に
+/// `EXPORT_MAX_TAGS` で 8 本に制限する。
 pub const HISTORY_MAX_TAGS: usize = 16;
 
 /// 1 回の要求で読める期間の幅の上限（ミリ秒、31 日）。ヒストリカル画面の 1 回の
@@ -444,13 +444,13 @@ pub fn parse_tag_ids(raw: &str) -> Result<Vec<i64>, BantoError> {
 pub(super) struct TagPlacement {
     pub(super) group_id: i64,
     pub(super) simulation: bool,
-    /// タグの今の単位（空文字・未設定は `None`。期間 CSV の見出しと日報の単位、#1306 の
+    /// タグの今の単位（空文字・未設定は `None`。期間 CSV の見出し、#1306 の
     /// 2026-12-07 オーナー決定: 後から付けた今の単位が正しい）。
     pub(super) unit: Option<String>,
 }
 
 /// `banto-tsquery` の単位の区間（`RawRange::unit_spans`・`BinnedStats::unit_spans` の 1 タグ分）を
-/// 公開する形にする（期間 CSV・日報の注記の材料。時刻・単位はそのまま）。
+/// 公開する形にする（期間 CSV の注記の材料。時刻・単位はそのまま）。
 pub(super) fn public_unit_spans(spans: Option<&Vec<UnitSpan>>) -> Vec<HistoryUnitSpan> {
     spans
         .into_iter()

@@ -330,8 +330,6 @@ export interface CollectHistory {
 export const HISTORY_MAX_TAGS = 16;
 /** 期間 CSV に出せるタグの本数の上限（`EXPORT_MAX_TAGS`。8 のまま）。 */
 export const EXPORT_MAX_TAGS = 8;
-/** 日報に載せるタグの本数の上限（`DAILY_REPORT_MAX_TAGS`。8 のまま）。 */
-export const DAILY_REPORT_MAX_TAGS = 8;
 /** 履歴 1 回で読める期間の幅の上限（ミリ秒、31 日、`HISTORY_MAX_WINDOW_MS`）。 */
 export const HISTORY_MAX_WINDOW_MS = 31 * 24 * 3_600_000;
 /**
@@ -376,7 +374,7 @@ export type ExportMode = 'raw' | 'interval';
 export type ExportStat = 'avg' | 'min' | 'max';
 
 /**
- * 期間 CSV・日報の列（`chronogazer_core::collect::ExportTag`・`DailyReportTag`）。`unit` はタグの
+ * 期間 CSV の列（`chronogazer_core::collect::ExportTag`）。`unit` はタグの
  * 今の単位（空・未設定は `null`）、`unitSpans` は値を出した元の保存時の単位の区間。
  */
 export interface ReportColumnTag {
@@ -427,45 +425,6 @@ export function collectExportQuery(params: CollectExportParams): string {
 		if (params.stat !== undefined) query.set('stat', params.stat);
 	}
 	return query.toString();
-}
-
-/** 日報の 1 区間（1 時間、または 1 日）の統計。サンプルが無い区間は `null`（この型ではなく）。 */
-export interface DailyReportStat {
-	min: number;
-	max: number;
-	avg: number;
-	count: number;
-}
-
-/** 日報の読み出しの結果（`chronogazer_core::collect::daily_report`）。`hours`・`day` の `values` は `tags` と同じ並び。 */
-export interface CollectDailyReport {
-	fromMs: number;
-	toMs: number;
-	intervalMs: number;
-	/**
-	 * 列。`unit`・`unitSpans` は期間 CSV と同じ（`unitSpans` は時間の区間の頭の時刻）。日の途中で
-	 * 単位を変えても日報は断らない。
-	 */
-	tags: ReportColumnTag[];
-	unknownTagIds: number[];
-	hours: { tMs: number; values: (DailyReportStat | null)[] }[];
-	day: (DailyReportStat | null)[];
-}
-
-/** [`getCollectDailyReport`] の引数。 */
-export interface CollectDailyReportParams {
-	tagIds: readonly number[];
-	fromMs: number;
-	toMs: number;
-}
-
-/** `GET /api/collect/daily-report` のクエリ文字列（上限の検証はサーバー）。 */
-export function collectDailyReportQuery(params: CollectDailyReportParams): string {
-	return new URLSearchParams({
-		tagIds: params.tagIds.join(','),
-		fromMs: String(params.fromMs),
-		toMs: String(params.toMs)
-	}).toString();
 }
 
 const ERROR_KINDS = new Set([
@@ -680,27 +639,6 @@ export async function getCollectExport(
 		});
 	return httpJson<Readout<CollectExport>>(
 		`/api/collect/export?${collectExportQuery(params)}`,
-		'GET',
-		signal
-	);
-}
-
-/**
- * 日報の材料（`viewer` 以上）。1 時間ごとの統計と 1 日の統計を、タグごとに返す。
- * 窓は 1〜25 時間・タグ 8 本まで（外れると `validation`）。収集の操作キューを通らない。
- */
-export async function getCollectDailyReport(
-	params: CollectDailyReportParams,
-	signal?: AbortSignal
-): Promise<Readout<CollectDailyReport>> {
-	if (getBantoMode() === 'tauri')
-		return invokeCommand<Readout<CollectDailyReport>>('collect_daily_report', {
-			tagIds: [...params.tagIds],
-			fromMs: params.fromMs,
-			toMs: params.toMs
-		});
-	return httpJson<Readout<CollectDailyReport>>(
-		`/api/collect/daily-report?${collectDailyReportQuery(params)}`,
 		'GET',
 		signal
 	);

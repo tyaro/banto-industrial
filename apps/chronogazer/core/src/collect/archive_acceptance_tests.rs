@@ -1,7 +1,7 @@
 //! #1306 ⑤a の受入（オーナーの宿題、2026-12-06・#1459 のレビュー。設計書
 //! `docs/historian/historian-archive-design.md` の §8・§12 の 4）。
 //!
-//! 1. 締めた日のトレンド（`history`）・期間 CSV（`export`）・日報（`daily_report`）が、tstore の
+//! 1. 締めた日のトレンド（`history`）・期間 CSV（`export`）・日報（`report_daily`）が、tstore の
 //!    SQLite を**保持の削除の口で実際に消した後**も、消す前と同じ結果を返す。削除の口は
 //!    `ARCHIVE_PRUNE_ENABLED` を経ない [`prune_archived`]（本番の [`prune_for_production`] が
 //!    有効のときに呼ぶものと同じ）。日報はローカルの 1 日（+09:00 の 0:00〜翌 0:00、翌 0:00 は
@@ -24,10 +24,11 @@ use sqlx::SqlitePool;
 
 use super::history::tests::{connection, group, group_config, tag, BASE_MS, OFFSET_MS};
 use super::{
-    validate_daily_report_request, validate_export_request, validate_history_request,
-    CollectDailyReport, CollectExport, CollectHistory, CollectorService, DailyReportStat, Readout,
+    validate_export_request, validate_history_request, CollectExport, CollectHistory,
+    CollectorService, Readout,
 };
 use crate::db::init_db_memory;
+use crate::reports::compute::DailyReportTable;
 use crate::test_support::TempDir;
 use banto_historian::archive::prune::{
     prune_archived, ArchivedPrune, DELETE_AFTER_MS, EVACUATED_DIR,
@@ -61,6 +62,7 @@ struct TwoDays {
     svc: CollectorService,
     place: DataPlace,
     data: PathBuf,
+    report_id: i64,
     a1: i64,
     b1: i64,
     _keep: (TempDir, Option<banto_safe_root::SafeRoot>),
@@ -168,8 +170,9 @@ async fn two_days_with_overlap(managed: Option<banto_safe_root::Mode>, overlap: 
         ),
     };
     let days = TwoDays {
+        report_id: crate::reports::tests::create_daily_report(&pool, &[a1, b1]).await,
         pool,
-        svc,
+        svc: svc.with_report_clock_for_test(CLOSE_AT_MS, OFFSET_MS),
         place,
         data,
         a1,
@@ -193,7 +196,7 @@ async fn two_days_with_overlap(managed: Option<banto_safe_root::Mode>, overlap: 
 struct Readings {
     history: Vec<CollectHistory>,
     export: Vec<CollectExport>,
-    daily: Vec<CollectDailyReport>,
+    daily: Vec<DailyReportTable>,
 }
 
 impl TwoDays {
@@ -233,13 +236,9 @@ impl TwoDays {
         .expect("prune")
     }
 
-    fn day_request(&self, day: i64) -> super::DailyReportRequest {
-        let from = L0 + day * 24 * H;
-        validate_daily_report_request(&[self.a1, self.b1], from, from + 24 * H).unwrap()
-    }
-
-    async fn daily(&self, day: i64) -> Result<Readout<CollectDailyReport>, BantoError> {
-        self.svc.daily_report(&self.day_request(day)).await
+    async fn daily(&self, day: i64) -> Result<DailyReportTable, BantoError> {
+        let date = LocalDate::from_epoch_ms(L0 + day * 24 * H, OFFSET_MS);
+        self.svc.report_daily(self.report_id, date).await
     }
 
     async fn readings(&self) -> Readings {
@@ -284,10 +283,7 @@ impl TwoDays {
         }
         let mut daily = Vec::new();
         for day in [0, 1] {
-            match self.daily(day).await.expect("日報は誤りにしない") {
-                Readout::Ready { data } => daily.push(data),
-                other => panic!("日報が読めるはず: {other:?}"),
-            }
+            daily.push(self.daily(day).await.expect("日報を読める"));
         }
         Readings {
             history,
@@ -371,12 +367,13 @@ impl TwoDays {
     }
 }
 
-fn st(min: f64, max: f64, count: i64) -> (f64, f64, i64) {
-    (min, max, count)
-}
-
-fn stat_of(stat: &Option<DailyReportStat>) -> Option<(f64, f64, i64)> {
-    stat.as_ref().map(|s| (s.min, s.max, s.count))
+fn hourly(table: &DailyReportTable, item: usize) -> Vec<(usize, f64)> {
+    table.pages[0].items[item]
+        .cells
+        .iter()
+        .enumerate()
+        .filter_map(|(hour, cell)| cell.value.map(|value| (hour, value)))
+        .collect()
 }
 
 /// 試験のデータが意図どおりに読めている（同じ結果の比べが空振りしない）裏づけ。
@@ -384,33 +381,16 @@ fn assert_shape(readings: &Readings, label: &str) {
     let [d, d1] = &readings.daily[..] else {
         panic!("2 日分")
     };
-    assert_eq!(d.hours.len(), 24, "{label}: ローカルの 1 日は 24 区間");
-    // D: 0:00 ちょうどは入り、翌 0:00 ちょうど（100）は入らない。
+    assert_eq!(d.rows.len(), 24, "{label}: ローカルの 1 日は 24 区間");
+    // D: 0:00 ちょうどは入り、翌 0:00 ちょうど（100）は翌日の最初の欄に入る。
     assert_eq!(
-        d.day.iter().map(stat_of).collect::<Vec<_>>(),
-        vec![Some(st(1.0, 5.0, 5)), Some(st(10.0, 20.0, 2))],
+        hourly(d, 0),
+        vec![(0, 1.0), (1, 2.0), (5, 3.0), (13, 4.0), (23, 5.0)],
         "{label}"
     );
-    assert_eq!(
-        stat_of(&d.hours[0].values[0]),
-        Some(st(1.0, 1.0, 1)),
-        "{label}"
-    );
-    assert_eq!(
-        stat_of(&d.hours[13].values[0]),
-        Some(st(4.0, 4.0, 1)),
-        "{label}"
-    );
-    assert_eq!(
-        stat_of(&d.hours[23].values[0]),
-        Some(st(5.0, 5.0, 1)),
-        "{label}"
-    );
-    assert_eq!(
-        d1.day.iter().map(stat_of).collect::<Vec<_>>(),
-        vec![Some(st(100.0, 101.0, 2)), Some(st(30.0, 30.0, 1))],
-        "{label}"
-    );
+    assert_eq!(hourly(d, 1), vec![(2, 10.0), (14, 20.0)], "{label}");
+    assert_eq!(hourly(d1, 0), vec![(0, 100.0), (1, 101.0)], "{label}");
+    assert_eq!(hourly(d1, 1), vec![(2, 30.0)], "{label}");
     for history in &readings.history {
         for series in &history.series {
             assert!(!series.unreadable, "{label}: {series:?}");
@@ -421,11 +401,11 @@ fn assert_shape(readings: &Readings, label: &str) {
     assert_eq!(readings.export[0].rows.len(), 10, "{label}");
 }
 
-fn assert_archive_422(result: Result<Readout<CollectDailyReport>, BantoError>, label: &str) {
+fn assert_archive_422(result: Result<DailyReportTable, BantoError>, label: &str) {
     match result {
         Err(BantoError::Validation { field_errors }) => {
             assert_eq!(field_errors.len(), 1, "{label}");
-            assert_eq!(field_errors[0].field, "fromMs", "{label}");
+            assert_eq!(field_errors[0].field, "date", "{label}");
             assert!(
                 field_errors[0].message.contains("2 段目"),
                 "{label}: {}",
@@ -440,7 +420,7 @@ fn assert_archive_422(result: Result<Readout<CollectDailyReport>, BantoError>, l
 /// 間と、保持の削除の口で SQLite を消した後で同じ。パスと握ったフォルダの両方。
 ///
 /// 反証: どれかの読み出しが 2 段目を読まない（置き場を渡さない）と、消した後の値が `null`・0 行に
-/// なって落ちる。日報の幅を `toMs` を含む形で読むと D の日の合計に翌 0:00 の 100 が入って落ちる。
+/// なって落ちる。日報の幅を `toMs` を含む形で読むと D の最後の欄に翌 0:00 の 100 が入って落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trend_csv_and_daily_report_read_the_same_after_the_prune_deletes_sqlite() {
     let mut cases = vec![("Path".to_string(), None)];
@@ -480,7 +460,7 @@ async fn event_markers_coexist_with_correction_reads_and_pruning() {
     for managed in cases {
         let days = two_days_with_overlap(managed, true).await;
         let before = days.readings().await;
-        assert_eq!(stat_of(&before.daily[0].day[1]), Some(st(11.0, 20.0, 2)));
+        assert_eq!(hourly(&before.daily[0], 1), vec![(2, 11.0), (14, 20.0)]);
         let clock = Arc::new(ManualClock::new(BASE_MS, OFFSET_MS));
         let store = EventStore::open(&days.place, clock.clone(), "test")
             .await
@@ -547,7 +527,7 @@ fn damage_artifact(path: &Path, damage: &str) {
 /// 壊れたら、ほかの時間帯（1 つ目の元）やグループ B が正常でも、D の日報は全体が 422。D+1 は
 /// 前と同じに読める。
 ///
-/// 反証: 欠けた元を空として読み飛ばすと、D の日報が一部の値で `Ready` になって落ちる。
+/// 反証: 欠けた元を空として読み飛ばすと、D の日報が一部の値で成功 になって落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_missing_or_corrupted_source_makes_the_whole_day_report_a_422() {
     for damage in ["missing", "corrupted", "footer"] {
@@ -562,14 +542,11 @@ async fn one_missing_or_corrupted_source_makes_the_whole_day_report_a_422() {
             damage_artifact(path, damage);
         }
         assert_archive_422(days.daily(0).await, damage);
-        match days
-            .daily(1)
-            .await
-            .unwrap_or_else(|err| panic!("{damage}: 隣の日は読める: {err:?}"))
-        {
-            Readout::Ready { data } => assert_eq!(data, before.daily[1], "{damage}"),
-            other => panic!("{damage}: {other:?}"),
-        }
+        assert_eq!(
+            days.daily(1).await.expect("隣の日は読める"),
+            before.daily[1],
+            "{damage}"
+        );
         days.pool.close().await;
     }
 }
@@ -643,10 +620,7 @@ async fn a_broken_footer_at_the_day_boundary_fails_only_the_reads_that_meet_its_
             .iter()
             .all(|s| !s.unreadable && !s.points.is_empty()));
     }
-    match (days.daily(1).await.expect("D+1 の日報"), before_daily) {
-        (Readout::Ready { data: got }, Readout::Ready { data: want }) => assert_eq!(got, want),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(days.daily(1).await.expect("D+1 の日報"), before_daily);
 
     // D に掛かる読み・両方の日にまたがる読み: A は読めない、B は読める、期間 CSV は 422。
     assert_archive_422(days.daily(0).await, "D の日報");
