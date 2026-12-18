@@ -35,6 +35,7 @@ const DEV_PLC_PORT = 8803;
 
 const CONNECTION_NAME = 'E2E-FT-PLC';
 const COLLECTION_GROUP_NAME = 'E2E-FT-収集';
+const NOTE_GROUP = 'E2E-FT-メモ';
 const TAG_RAMP = 'E2E-FT-ランプ';
 const TAG_SECOND = 'E2E-FT-第2';
 const TAG_NAMES = [TAG_RAMP, TAG_SECOND];
@@ -139,6 +140,9 @@ async function cleanupFixtures(request: APIRequestContext, headers: ApiHeaders):
 	await attempt(failures, '自由トレンドの削除', () =>
 		deleteWhere('/api/free-trends', (name) => name.startsWith(FREE_TREND_PREFIX))
 	);
+	await attempt(failures, 'メモ用表示グループの削除', () =>
+		deleteWhere('/api/display-groups', (name) => name === NOTE_GROUP)
+	);
 	await attempt(failures, 'タグの削除', () =>
 		deleteWhere('/api/tags', (name) => TAG_NAMES.includes(name))
 	);
@@ -153,6 +157,7 @@ async function cleanupFixtures(request: APIRequestContext, headers: ApiHeaders):
 
 test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR 8b1）', () => {
 	let page: Page;
+	let noteGroupId: number;
 	let headers: ApiHeaders;
 	let disabledByUs: ConnectionRow[] = [];
 	const trends: Record<string, FreeTrendRow> = {};
@@ -197,6 +202,14 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		tagIds[TAG_RAMP] = ramp.id;
 		tagIds[TAG_SECOND] = second.id;
 		const pen = (id: number) => ({ tagId: id });
+		noteGroupId = (
+			await postJson<NamedRow>(page.request, headers, '/api/display-groups', {
+				name: NOTE_GROUP,
+				kind: 'trend',
+				attributes: {},
+				pens: [pen(ramp.id)]
+			})
+		).id;
 		trends[FT_ONE] = await postJson<FreeTrendRow>(page.request, headers, '/api/free-trends', {
 			name: FT_ONE,
 			timeWindowSec: 300,
@@ -247,6 +260,53 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		const trend = page.getByRole('region', { name: `${FT_ONE} のトレンド表示` });
 		await expect(trend).toBeVisible({ timeout: 20_000 });
 		await expect(trend.locator('.bi-trend__line').first()).toBeVisible({ timeout: 20_000 });
+	});
+
+	test('#1323. グラフの同じ位置にメモを追加し、監視でも訂正・取消と履歴を確認できる', async () => {
+		const plot = page.locator('.bi-trend__plot');
+		const dialog = page.getByRole('dialog', { name: 'トレンドのメモ' });
+		const marker = plot.locator('.sticky');
+		const mode = page.getByRole('combobox', { name: 'メモ', exact: true });
+		const button = (name: string) => page.getByRole('button', { name, exact: true });
+		async function save(text: string) {
+			await dialog.locator('textarea').fill(text);
+			await dialog.getByRole('button', { name: '保存', exact: true }).click();
+			await expect(dialog).toBeHidden();
+		}
+		await button('メモを追加').click();
+		await plot.click();
+		await save('定期点検');
+		await expect(marker).toHaveText('定期点検');
+		await mode.selectOption('compact');
+		await expect(marker).toHaveText('✎');
+		await mode.selectOption('hidden');
+		await expect(marker).toHaveCount(0);
+		await mode.selectOption('full');
+		await button('メモを追加').click();
+		await plot.press('Enter');
+		await save('運転再開');
+		await expect(button('メモ 2 件を表示')).toBeVisible();
+
+		await page.goto('/monitor?group=' + noteGroupId);
+		await button('メモ 2 件を表示').click();
+		await dialog.getByRole('button', { name: /定期点検/ }).click();
+		await button('訂正する').click();
+		await save('臨時点検');
+		await button('メモ 2 件を表示').click();
+		await dialog.getByRole('button', { name: /臨時点検/ }).click();
+		await expect(dialog.locator('article p')).toHaveText(['臨時点検', '定期点検']);
+		await button('取り消す').click();
+		await button('取消を確定').click();
+		await expect(marker).toHaveText('運転再開');
+
+		await page.goto('/free-trends?id=' + trends[FT_ONE].id);
+		await expect(marker).toHaveText('運転再開');
+		await button('メモ一覧（2）').click();
+		await dialog.getByRole('button', { name: /取消済み/ }).click();
+		await expect(dialog.locator('article')).toHaveCount(3);
+		await expect(dialog.locator('article').first()).toContainText('取消済み');
+		await expect(button('訂正する')).toHaveCount(0);
+		await button('閉じる').click();
 	});
 
 	test('3. 選択を替えると ?id= が替わる。一覧に無い ?id= は断る', async () => {
