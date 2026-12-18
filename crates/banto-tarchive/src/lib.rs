@@ -136,8 +136,9 @@ pub use manifest::{
 pub use overlap::{find_overlaps, Overlap, SourceSpans};
 pub use publish::{
     ensure_archive_dir, next_correction_generation, next_generation, open_archive_dir,
-    publish_correction, publish_generation, publish_steps, read_correction, read_manifest,
-    resync_archive_dir, PublishError, PublishStep, ReadManifestError,
+    publish_correction, publish_event_generation, publish_generation, publish_steps,
+    read_correction, read_manifest, resync_archive_dir, PublishError, PublishStep,
+    ReadManifestError,
 };
 pub use raw_parquet::{
     file_column_names, sha256_hex_of, ContentHasher, FileSha256, RawColumn, RawColumnMetadata,
