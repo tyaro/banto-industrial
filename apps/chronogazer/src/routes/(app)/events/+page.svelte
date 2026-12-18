@@ -153,7 +153,9 @@
 		eventsView({
 			failures: events.failures,
 			totalCount: events.totalCount,
-			expired: events.expired
+			expired: events.expired,
+			countCapped,
+			gapInPeriod
 		})
 	);
 
@@ -211,13 +213,7 @@
 			「読めなかった」「0 件」「まだ一度も読めていない」を別々に出す。
 			まだ一度も読めていないうちは件数を言わない（0 件と言い切らない）。
 		-->
-	<p class="note">
-		{countCapped
-			? '100,000 件を超えています。期間を絞ると以前の記録も確認できます。'
-			: gapInPeriod && events.totalCount === 0
-				? '記録を確認できない期間が含まれています。'
-				: view.note}
-	</p>
+	<p class="note">{view.note}</p>
 	{#if gapInPeriod && events.totalCount !== 0}
 		<p class="note">記録を確認できない期間が含まれています。</p>
 	{/if}

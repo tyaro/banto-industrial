@@ -283,6 +283,25 @@ describe('eventsView', () => {
 		expect(view.errorText).toBe('接続できません');
 	});
 
+	it('件数の打ち切りや欠けがあってもブロックの読み取り失敗を優先する', () => {
+		const capped = { totalCount: 100_000, countCapped: true };
+		const gapped = { totalCount: 0, gapInPeriod: true };
+		for (const state of [capped, gapped]) {
+			const view = eventsView({
+				...state,
+				failures: [errorFailure(1, unavailable)],
+				expired: false
+			});
+			expect(view.note).toBe(collectEventsNote('unavailable', state.totalCount));
+		}
+		expect(eventsView({ ...capped, failures: [], expired: false }).note).toContain(
+			'100,000 件を超えています。'
+		);
+		expect(eventsView({ ...gapped, failures: [], expired: false }).note).toBe(
+			'記録を確認できない期間が含まれています。'
+		);
+	});
+
 	it('失効は別の案内で出す（失敗の expired 項目は赤字にしない）', () => {
 		const view = eventsView({
 			failures: [{ block: 1, kind: 'expired' }],
@@ -433,6 +452,14 @@ describe('createCollectEventsResource（本物の SnapshotListResource）', () =
 				expect(events.failures).toHaveLength(1);
 				expect(events.failures[0]?.block).toBe(1);
 				expect(eventsView(events).note).toBe(collectEventsNote('unavailable', BLOCK_SIZE * 3));
+				expect(
+					eventsView({
+						failures: events.failures,
+						totalCount: events.totalCount,
+						expired: events.expired,
+						countCapped: true
+					}).note
+				).toBe(collectEventsNote('unavailable', BLOCK_SIZE * 3));
 				expect(events.loading).toBe(false);
 				// 件数も行も消さない。
 				expect(events.totalCount).toBe(BLOCK_SIZE * 3);
