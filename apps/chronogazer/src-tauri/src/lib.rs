@@ -120,6 +120,9 @@ use chronogazer_core::free_trends::{
     audit_detail as free_trend_audit_detail, FreeTrend, FreeTrendActor, FreeTrendPayload,
     FreeTrendService, AUDIT_RESOURCE as FREE_TRENDS_RESOURCE,
 };
+use chronogazer_core::trend_notes::{
+    NoteCreate, NoteEdit, NoteList, NoteQuery, NoteVoid, TrendNote, TrendNoteService,
+};
 // #392 B1-2: 起動と終了は `banto-serve` と共有のエンジン。
 use chronogazer_core::engine::{
     EngineConfig, EngineListen, EngineRuntime, EngineServices, RunningEngine, ServerSlot,
@@ -3054,21 +3057,22 @@ fn free_trends_service(state: &AppState) -> FreeTrendService {
     FreeTrendService::new(state.services.pool.clone())
 }
 
-/// 自由トレンドの操作の主体（`chronogazer_core::free_trends` のモジュール doc「権限」）。
+/// 自由トレンドとメモの操作の主体（`chronogazer_core::free_trends` のモジュール doc「権限」）。
 /// viewer 以上のセッションが要り（無ければ `Unauthorized`、足りなければ `denied` を監査して
 /// `Forbidden` - [`require_role`] と同じ）、主体の種類は**デスクトップのセッションの種類**で
 /// 決める: アカウント（[`DesktopSession::Account`]）は作れて、作った人か editor 以上が変えられる。
 /// ログイン不要モードの合成のセッション（[`DesktopSession::AuthDisabledLocal`]）は役割に
 /// 関わらず開くだけ（名前の `local` では見分けない。同じ名前のアカウントがありうるため）。
-async fn free_trends_session(
+async fn trend_session(
     state: &AppState,
+    resource: &str,
 ) -> Result<(UserIdentity, FreeTrendActor), BantoError> {
     let Some(session) = current_session(state).await? else {
         return Err(BantoError::Unauthorized);
     };
     let identity = session.identity().clone();
     if !identity.role.at_least(Role::Viewer) {
-        record_free_trend_denied(state, &identity).await;
+        record_trend_denied(state, &identity, resource).await;
         return Err(BantoError::Forbidden);
     }
     let actor = match session {
@@ -3089,7 +3093,7 @@ async fn free_trends_session(
 }
 
 /// 断った書き込みの `denied`（[`require_role`] と同じ形、`origin: "tauri"`）。
-async fn record_free_trend_denied(state: &AppState, identity: &UserIdentity) {
+async fn record_trend_denied(state: &AppState, identity: &UserIdentity, resource: &str) {
     state
         .services
         .audit
@@ -3100,7 +3104,7 @@ async fn record_free_trend_denied(state: &AppState, identity: &UserIdentity) {
             actor_role: Some(identity.role.as_str()),
             actor_kind: Some(desktop_audit_actor_kind(identity)),
             action: "denied",
-            resource: FREE_TRENDS_RESOURCE,
+            resource,
             entity_id: None,
             detail: None,
             origin: "tauri",
@@ -3117,9 +3121,92 @@ async fn free_trend_denied_on_forbidden<T>(
     result: Result<T, BantoError>,
 ) -> Result<T, BantoError> {
     if matches!(result, Err(BantoError::Forbidden)) {
-        record_free_trend_denied(state, identity).await;
+        record_trend_denied(state, identity, FREE_TRENDS_RESOURCE).await;
     }
     result
+}
+
+const TREND_NOTES_RESOURCE: &str = "trend_notes";
+
+fn trend_notes_service(state: &AppState) -> TrendNoteService {
+    TrendNoteService::new(state.services.collect.clone())
+}
+
+#[tauri::command]
+async fn trend_notes_list(
+    state: State<'_, AppState>,
+    query: NoteQuery,
+) -> Result<NoteList, BantoError> {
+    let (_, actor) = trend_session(&state, TREND_NOTES_RESOURCE).await?;
+    trend_notes_service(&state).list(&actor, &query).await
+}
+
+#[tauri::command]
+async fn trend_notes_history(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<TrendNote>, BantoError> {
+    let (_, actor) = trend_session(&state, TREND_NOTES_RESOURCE).await?;
+    trend_notes_service(&state).history(&actor, &id).await
+}
+
+/// 本文と値は監査に複製せず、どのメモの何版を操作したかだけを残す。
+async fn audit_note_change(
+    state: &AppState,
+    identity: &UserIdentity,
+    action: &str,
+    result: Result<TrendNote, BantoError>,
+) -> Result<TrendNote, BantoError> {
+    match &result {
+        Ok(note) => {
+            record_ok(
+                &state.services.audit,
+                &desktop_audit_actor(identity, state.services.builtin_admin_id),
+                action,
+                TREND_NOTES_RESOURCE,
+                Some(&note.id),
+                Some(serde_json::json!({"revision": note.revision, "tagId": note.tag_id})),
+            )
+            .await
+        }
+        Err(BantoError::Forbidden) => {
+            record_trend_denied(state, identity, TREND_NOTES_RESOURCE).await
+        }
+        Err(_) => {}
+    }
+    result
+}
+
+#[tauri::command]
+async fn trend_notes_create(
+    state: State<'_, AppState>,
+    input: NoteCreate,
+) -> Result<TrendNote, BantoError> {
+    let (identity, actor) = trend_session(&state, TREND_NOTES_RESOURCE).await?;
+    let result = trend_notes_service(&state).create(&actor, &input).await;
+    audit_note_change(&state, &identity, "create", result).await
+}
+
+#[tauri::command]
+async fn trend_notes_edit(
+    state: State<'_, AppState>,
+    id: String,
+    input: NoteEdit,
+) -> Result<TrendNote, BantoError> {
+    let (identity, actor) = trend_session(&state, TREND_NOTES_RESOURCE).await?;
+    let result = trend_notes_service(&state).edit(&actor, &id, &input).await;
+    audit_note_change(&state, &identity, "update", result).await
+}
+
+#[tauri::command]
+async fn trend_notes_void(
+    state: State<'_, AppState>,
+    id: String,
+    input: NoteVoid,
+) -> Result<TrendNote, BantoError> {
+    let (identity, actor) = trend_session(&state, TREND_NOTES_RESOURCE).await?;
+    let result = trend_notes_service(&state).void(&actor, &id, &input).await;
+    audit_note_change(&state, &identity, "void", result).await
 }
 
 /// `viewer`+: 自由トレンドの一覧（名前順。各件に今の主体の `canEdit`）。
@@ -3129,7 +3216,7 @@ async fn free_trends_list(state: State<'_, AppState>) -> Result<Vec<FreeTrend>, 
 }
 
 async fn free_trends_list_body(state: &AppState) -> Result<Vec<FreeTrend>, BantoError> {
-    let (_, actor) = free_trends_session(state).await?;
+    let (_, actor) = trend_session(state, FREE_TRENDS_RESOURCE).await?;
     free_trends_service(state).list(&actor).await
 }
 
@@ -3140,7 +3227,7 @@ async fn free_trends_get(state: State<'_, AppState>, id: i64) -> Result<FreeTren
 }
 
 async fn free_trends_get_body(state: &AppState, id: i64) -> Result<FreeTrend, BantoError> {
-    let (_, actor) = free_trends_session(state).await?;
+    let (_, actor) = trend_session(state, FREE_TRENDS_RESOURCE).await?;
     free_trends_service(state).get(&actor, id).await
 }
 
@@ -3157,7 +3244,7 @@ async fn free_trends_create_body(
     state: &AppState,
     input: FreeTrendPayload,
 ) -> Result<FreeTrend, BantoError> {
-    let (identity, actor) = free_trends_session(state).await?;
+    let (identity, actor) = trend_session(state, FREE_TRENDS_RESOURCE).await?;
     let result = free_trends_service(state).create(&actor, &input).await;
     let created = free_trend_denied_on_forbidden(state, &identity, result).await?;
     record_ok(
@@ -3187,7 +3274,7 @@ async fn free_trends_update_body(
     id: i64,
     input: FreeTrendPayload,
 ) -> Result<FreeTrend, BantoError> {
-    let (identity, actor) = free_trends_session(state).await?;
+    let (identity, actor) = trend_session(state, FREE_TRENDS_RESOURCE).await?;
     let result = free_trends_service(state).update(&actor, id, &input).await;
     let updated = free_trend_denied_on_forbidden(state, &identity, result).await?;
     record_ok(
@@ -3209,7 +3296,7 @@ async fn free_trends_delete(state: State<'_, AppState>, id: i64) -> Result<(), B
 }
 
 async fn free_trends_delete_body(state: &AppState, id: i64) -> Result<(), BantoError> {
-    let (identity, actor) = free_trends_session(state).await?;
+    let (identity, actor) = trend_session(state, FREE_TRENDS_RESOURCE).await?;
     let result = free_trends_service(state).delete(&actor, id).await;
     let deleted = free_trend_denied_on_forbidden(state, &identity, result).await?;
     record_ok(
@@ -5536,6 +5623,11 @@ pub fn run() {
             free_trends_create,
             free_trends_update,
             free_trends_delete,
+            trend_notes_list,
+            trend_notes_history,
+            trend_notes_create,
+            trend_notes_edit,
+            trend_notes_void,
             tag_thresholds_list,
             tag_thresholds_get,
             tag_thresholds_update,
@@ -11498,6 +11590,57 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trend_notes_disabled_login_is_read_only_and_denials_are_audited() {
+        let state = app_state().await;
+        let mut config = state.services.settings.auth_config().await.unwrap();
+        config.disabled = true;
+        config.disabled_role = Role::Admin;
+        state
+            .services
+            .settings
+            .set_auth_config(&config)
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::AuthDisabledLocal(UserIdentity {
+            id: LOCAL_SESSION_ID,
+            username: "local".into(),
+            display_name: "ローカルユーザー".into(),
+            role: Role::Admin,
+            auth_epoch: 0,
+            account_uid: None,
+        })));
+        let (identity, actor) = trend_session(&state, TREND_NOTES_RESOURCE).await.unwrap();
+        assert!(matches!(actor, FreeTrendActor::ReadOnly));
+        let input = NoteCreate {
+            request_id: "a1bcde00-0000-4000-8000-000000000001".into(),
+            tag_id: 1,
+            time_ms: 1,
+            end_ms: None,
+            value: None,
+            text: "試料採取".into(),
+        };
+        let result = trend_notes_service(&state).create(&actor, &input).await;
+        assert!(matches!(
+            audit_note_change(&state, &identity, "create", result).await,
+            Err(BantoError::Forbidden)
+        ));
+        let audit = state
+            .services
+            .audit
+            .list(ListParams::default())
+            .await
+            .unwrap();
+        let row = audit
+            .rows
+            .iter()
+            .find(|r| r.resource == "trend_notes")
+            .unwrap();
+        assert_eq!(row.origin, "tauri");
+        assert_eq!(row.result, "denied");
+        assert!(row.detail.is_none());
     }
 
     fn free_trend_input(name: &str, tag_ids: &[i64], revision: Option<i64>) -> FreeTrendPayload {
