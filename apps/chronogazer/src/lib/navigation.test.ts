@@ -14,12 +14,11 @@ import {
 const paths = (items: NavItem[]) => items.map((item) => item.path);
 
 describe('navItems の並び（改善案の順、#1159）', () => {
-	it('監視 / 自由トレンド / ヒストリカル / 日報 / 帳票 / イベント / 記録 / 表示グループ / 管理 / 設定', () => {
+	it('監視 / 自由トレンド / ヒストリカル / 帳票 / イベント / 記録 / 表示グループ / 管理 / 設定', () => {
 		expect(navItems.map((item) => item.label)).toEqual([
 			'監視',
 			'自由トレンド',
 			'ヒストリカル',
-			'日報',
 			'帳票',
 			'イベント',
 			'記録',
@@ -44,7 +43,6 @@ describe('visibleNavItems', () => {
 			'/monitor',
 			'/free-trends',
 			'/historical',
-			'/daily-report',
 			'/reports',
 			'/events',
 			'/tags',
@@ -57,18 +55,12 @@ describe('visibleNavItems', () => {
 		for (const role of ['admin', 'editor', 'viewer'] as const) {
 			expect(paths(visibleNavItems({ role, publicViewer: true }))).toEqual(paths(publicNavItems()));
 		}
-		expect(paths(publicNavItems())).toEqual([
-			'/monitor',
-			'/free-trends',
-			'/historical',
-			'/daily-report',
-			'/events'
-		]);
+		expect(paths(publicNavItems())).toEqual(['/monitor', '/free-trends', '/historical', '/events']);
 	});
 });
 
 describe('navBarEntries', () => {
-	it('admin: 監視 / 自由トレンド / ヒストリカル / 日報 / 帳票 / イベント / 記録 / 表示グループ / 管理(グループ) / 設定 の並び', () => {
+	it('admin: 監視 / 自由トレンド / ヒストリカル / 帳票 / イベント / 記録 / 表示グループ / 管理(グループ) / 設定 の並び', () => {
 		const entries = navBarEntries(visibleNavItems({ role: 'admin' }));
 		expect(
 			entries.map((entry) => (entry.kind === 'item' ? entry.item.label : `[${entry.key}]`))
@@ -76,7 +68,6 @@ describe('navBarEntries', () => {
 			'監視',
 			'自由トレンド',
 			'ヒストリカル',
-			'日報',
 			'帳票',
 			'イベント',
 			'記録',
@@ -95,17 +86,16 @@ describe('navBarEntries', () => {
 	it('admin 以外にはグループごと出さない', () => {
 		const entries = navBarEntries(visibleNavItems({ role: 'viewer' }));
 		expect(entries.every((entry) => entry.kind === 'item')).toBe(true);
-		expect(entries).toHaveLength(9);
+		expect(entries).toHaveLength(8);
 	});
 
-	it('閲覧公開: 5 項目の単独リンクだけ（グループも設定も無い）', () => {
+	it('閲覧公開: 4 項目の単独リンクだけ（グループも設定も無い）', () => {
 		const entries = navBarEntries(visibleNavItems({ role: 'viewer', publicViewer: true }));
 		expect(entries.every((entry) => entry.kind === 'item')).toBe(true);
 		expect(entries.map((entry) => entry.kind === 'item' && entry.item.label)).toEqual([
 			'監視',
 			'自由トレンド',
 			'ヒストリカル',
-			'日報',
 			'イベント'
 		]);
 	});
@@ -138,6 +128,13 @@ describe('isNavItemActive', () => {
 		expect(isNavItemActive(settings, '/settings/data')).toBe(true);
 		expect(isNavItemActive(settings, '/settings')).toBe(true);
 		expect(isNavItemActive(settings, '/settingsx')).toBe(false);
+	});
+
+	it('日報は帳票から開き、日報の画面でも帳票を現在地にする', () => {
+		const items = visibleNavItems({ role: 'viewer' });
+		expect(paths(items)).not.toContain('/daily-report');
+		const reports = items.find((item) => item.path === '/reports') as NavItem;
+		expect(isNavItemActive(reports, '/reports/daily')).toBe(true);
 	});
 
 	it('通常の項目は path の前方一致', () => {

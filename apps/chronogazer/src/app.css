@@ -1,6 +1,5 @@
 @import 'tailwindcss';
 @import '@banto/theme/css';
-@import '@banto/report/print.css';
 
 body {
 	margin: 0;
@@ -11,16 +10,16 @@ body {
 	background-attachment: fixed;
 }
 
-/* 固定日報・帳票・トレンドの印刷では外枠と操作部を隠す。自由トレンド内の .main は残す。 */
+/* 帳票・トレンドの印刷では外枠と操作部を隠す。自由トレンド内の .main は残す。 */
 @media print {
-	body:is(.banto-report-active, :has(.report-preview, .trend-panel)) .shell > :not(.main),
-	body:is(.banto-report-active, :has(.report-preview, .trend-panel)) .shell > .main > :not(main),
+	body:has(.report-preview, .trend-panel) .shell > :not(.main),
+	body:has(.report-preview, .trend-panel) .shell > .main > :not(main),
 	body .report-preview .no-print,
 	body .report-preview .back {
 		display: none;
 	}
 
-	body:is(.banto-report-active, :has(.report-preview, .trend-panel)) .shell > .main > main {
+	body:has(.report-preview, .trend-panel) .shell > .main > main {
 		padding: 0;
 	}
 }

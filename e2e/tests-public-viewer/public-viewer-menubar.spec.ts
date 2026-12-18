@@ -38,10 +38,18 @@ test('viewer-public: メニューバーは許可リストの項目だけで、�
 			.evaluateAll((links) =>
 				links.map((link) => new URL((link as HTMLAnchorElement).href).pathname)
 			);
-		for (const allowed of ['/monitor', '/free-trends', '/historical', '/daily-report', '/events']) {
+		for (const allowed of ['/monitor', '/free-trends', '/historical', '/events']) {
 			expect(paths).toContain(allowed);
 		}
-		for (const hidden of ['/tags', '/groups', '/users', '/audit-log', '/settings/appearance']) {
+		for (const hidden of [
+			'/daily-report',
+			'/reports',
+			'/tags',
+			'/groups',
+			'/users',
+			'/audit-log',
+			'/settings/appearance'
+		]) {
 			expect(paths).not.toContain(hidden);
 		}
 	} finally {

@@ -32,59 +32,6 @@ test.beforeEach(async ({ page }) => {
 	});
 });
 
-test('固定日報は結果に残った列のメモを印刷し、表示グループを替えると前のメモを消す', async ({
-	page
-}) => {
-	await page.route('**/api/display-groups', (route) =>
-		route.fulfill({
-			json: [1, 2].map((id) => ({
-				id,
-				name: `日報試験${id}`,
-				bundle: null,
-				sortOrder: id,
-				kind: 'trend',
-				attributes: {},
-				pens: [{ tagId: 99 }, { tagId: id }],
-				revision: 1
-			}))
-		})
-	);
-	await page.route('**/api/collect/daily-report?*', (route) => {
-		const query = new URL(route.request().url()).searchParams;
-		const fromMs = Number(query.get('fromMs'));
-		const toMs = Number(query.get('toMs'));
-		const tagId = Number(
-			query
-				.get('tagIds')
-				?.split(',')
-				.find((id) => id !== '99')
-		);
-		return route.fulfill({
-			json: {
-				state: 'ready',
-				data: {
-					fromMs,
-					toMs,
-					intervalMs: 3600000,
-					unknownTagIds: [99],
-					tags: [{ tagId, simulation: false, unit: null, unitSpans: [] }],
-					hours: [{ tMs: fromMs, values: [null] }],
-					day: [null]
-				}
-			}
-		});
-	});
-	const first = page.getByText('脚注の点検記録1');
-	await page.goto('/daily-report?group=1&date=2025-01-01');
-	await expect(first).toBeVisible();
-	await page.emulateMedia({ media: 'print' });
-	await expect(first).toBeVisible();
-	await page.emulateMedia({ media: 'screen' });
-	await page.getByRole('tab', { name: '日報試験2' }).click();
-	await expect(page.getByText('脚注の点検記録2')).toBeVisible();
-	await expect(first).toHaveCount(0);
-});
-
 const start = Date.parse('2025-04-01T00:00:00+09:00');
 const hour = 3600000;
 const day = 24 * hour;

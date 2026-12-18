@@ -1,6 +1,6 @@
 <script lang="ts">
 	/**
-	 * CSV 出力・日報に出すペンの選択（trend-design.md §6）。判断は `penSelectionLogic.ts`。
+	 * CSV に出すペンの選択（trend-design.md §6）。判断は `penSelectionLogic.ts`。
 	 * 上限（8 本）を超えるペンを持つグループのときだけ、呼び出し側が出す。
 	 */
 	import {

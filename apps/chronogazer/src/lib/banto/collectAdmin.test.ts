@@ -19,14 +19,12 @@ import {
 	COLLECT_POLL_FAILURE_LIMIT,
 	COLLECT_UI_TIMEOUT_MS,
 	collectActionLabel,
-	collectDailyReportQuery,
 	collectExportQuery,
 	collectHistoryQuery,
 	HISTORY_MAX_BINS,
 	HISTORY_MAX_POINTS,
 	HISTORY_MAX_TAGS,
 	EXPORT_MAX_TAGS,
-	DAILY_REPORT_MAX_TAGS,
 	collectConnectionsNote,
 	collectExclusions,
 	collectExclusionsHeadline,
@@ -588,17 +586,6 @@ describe('collectExportQuery（#1207 R3）', () => {
 	});
 });
 
-describe('collectDailyReportQuery（#1207 R3 日報）', () => {
-	it('tagIds をカンマ区切り、期間をミリ秒のまま載せる', () => {
-		const parsed = new URLSearchParams(
-			collectDailyReportQuery({ tagIds: [3, 1], fromMs: 1000, toMs: 87_401_000 })
-		);
-		expect(parsed.get('tagIds')).toBe('3,1');
-		expect(parsed.get('fromMs')).toBe('1000');
-		expect(parsed.get('toMs')).toBe('87401000');
-	});
-});
-
 describe('履歴の上限（Rust の定数の写し）', () => {
 	it('HISTORY_MAX_BINS・HISTORY_MAX_POINTS が Rust と同じ値（16 ペンなら 1 本 2000 区間）', () => {
 		expect(HISTORY_MAX_BINS).toBe(2000);
@@ -607,8 +594,7 @@ describe('履歴の上限（Rust の定数の写し）', () => {
 		expect(Math.floor(HISTORY_MAX_POINTS / HISTORY_MAX_TAGS)).toBe(2000);
 	});
 
-	it('CSV・日報の上限は 8 本のまま（トレンドの 16 本と分けてある）', () => {
+	it('CSV の上限は 8 本のまま（トレンドの 16 本と分けてある）', () => {
 		expect(EXPORT_MAX_TAGS).toBe(8);
-		expect(DAILY_REPORT_MAX_TAGS).toBe(8);
 	});
 });
