@@ -324,11 +324,29 @@ pub fn file_column_names(columns: &[RawColumn]) -> Vec<String> {
         .collect()
 }
 
-/// 書きながら大きさと SHA-256 を数える（生の値と集計で共有する）。
-pub(crate) struct HashingFile {
+/// 書きながら大きさと SHA-256 を数える（生の値・集計・出来事で共有する）。
+pub struct HashingFile {
     file: File,
     hasher: Sha256,
     size: u64,
+}
+
+impl HashingFile {
+    /// 新しく作った空のファイルに、先頭から順に書く。
+    pub fn new(file: File) -> Self {
+        Self {
+            file,
+            hasher: Sha256::new(),
+            size: 0,
+        }
+    }
+
+    /// ディスクへ確定して、大きさ（バイト）と SHA-256 の 16 進を返す。
+    pub fn finish(mut self) -> io::Result<(u64, String)> {
+        self.flush()?;
+        self.file.sync_all()?;
+        Ok((self.size, hex::encode(self.hasher.finalize())))
+    }
 }
 
 impl Write for HashingFile {
@@ -380,11 +398,7 @@ pub(crate) fn create_parquet(
         path: dir.display_path().join(name),
         source,
     })?;
-    let sink = HashingFile {
-        file,
-        hasher: Sha256::new(),
-        size: 0,
-    };
+    let sink = HashingFile::new(file);
     Ok(ArrowWriter::try_new(sink, schema, Some(props))?)
 }
 
@@ -395,22 +409,20 @@ pub(crate) fn finish_parquet(
     dir: &dyn ArchiveDir,
     name: &str,
 ) -> Result<(u64, String), RawParquetError> {
-    let mut sink = match writer.into_inner() {
+    let sink = match writer.into_inner() {
         Ok(sink) => sink,
         Err(error) => {
             let _ = dir.remove(name);
             return Err(error.into());
         }
     };
-    if let Err(source) = sink.flush().and_then(|()| sink.file.sync_all()) {
-        drop(sink);
+    sink.finish().map_err(|source| {
         let _ = dir.remove(name);
-        return Err(RawParquetError::Io {
+        RawParquetError::Io {
             path: dir.display_path().join(name),
             source,
-        });
-    }
-    Ok((sink.size, hex::encode(sink.hasher.finalize())))
+        }
+    })
 }
 
 /// 書き終えた成果物 1 つ。

@@ -1,8 +1,10 @@
 //! 締めた日の tstore のファイルを 2 段目（Parquet・集計・完了の印）へ書き出す（#1306 段 3 の ①a。
 //! 設計書 `docs/historian/historian-archive-design.md` の §4.1・§4.3・§6・§7・§12 の 3）。
+//! [`run_with_events`] では値の全体巡回に続いて出来事の控えも書き出す
+//! （`docs/historian/event-store-design.md` §4）。出来事の正本は書き出し後も残す。
 //!
 //! 部品（印・名前・世代・書き出し・読み分けの述語）は共通の crate `banto-tarchive` にあり、
-//! ここはそれを ChronoGazer の置き場と時計につなぐだけ。2 段目のフォルダの操作は
+//! ここでホストの置き場と時計につなぐ。出来事の列と印もここで定める。2 段目のフォルダの操作は
 //! `banto_tarchive::ArchiveDir` を通す（①b-1）。置き場の根は [`archive_root`] が置き場の形で選ぶ:
 //! パス（[`DataPlace::Path`]、デスクトップ版）は `PathDir`、サービスの握ったフォルダ
 //! （[`DataPlace::Managed`]）は [`ManagedArchiveDir`]（①b-2。握ったハンドルの下に 1 段ずつ辿らずに
@@ -89,14 +91,18 @@ use banto_tarchive::{
 use banto_tstore::{Clock, DataFileInfo, DataPlace, LocalDate, TsReader};
 use tokio::sync::watch;
 
+use crate::events::EventStore;
 use crate::StoreOwner;
 
 mod cleanup;
 mod correct;
+mod event_export;
+mod event_parquet;
 mod file_stamp;
 pub mod managed_dir;
 pub mod prune;
 
+pub use event_export::{event_day_state, EventDayState};
 pub use managed_dir::ManagedArchiveDir;
 
 /// 締める猶予: D 日を締めるのは翌日の 1 時（§4.1。定数）。
@@ -194,6 +200,26 @@ pub fn archive_root(place: &DataPlace) -> Arc<dyn ArchiveDir> {
         DataPlace::Path(path) => PathDir::shared(path.clone()),
         DataPlace::Managed { dir, .. } => ManagedArchiveDir::shared(Arc::clone(dir)),
     }
+}
+
+/// 出来事だけを 1 回締める。`place` は正本を開いたときと同じ置き場を渡す。
+pub async fn close_event_pass(
+    store: &EventStore,
+    place: &DataPlace,
+    clock: &dyn Clock,
+    stop: &watch::Receiver<bool>,
+) -> PassReport {
+    let mut report = PassReport::default();
+    event_export::close_pass(
+        store,
+        &archive_root(place),
+        closing_cutoff(clock),
+        clock,
+        stop,
+        &mut report,
+    )
+    .await;
+    report
 }
 
 /// 締める巡回を 1 回行う（モジュール doc「1 ファイルの扱い」）。`place` は tstore の置き場
@@ -826,14 +852,27 @@ fn retry_due(at_ms: Option<i64>, now_ms: i64, retry: Duration) -> bool {
 /// 置き場は持ち主（`StoreOwner`）から取る。締めるファイルと除外する日付が別の置き場を指さない
 /// ため。差し替えるのは [`run_with`]。
 pub async fn run<S: StoreOwner>(collect: S, clock: Arc<dyn Clock>, stop: watch::Receiver<bool>) {
+    run_with_events(collect, None, clock, stop).await
+}
+
+/// 全体の巡回では値の後に同じ置き場の出来事を締める。見送った値だけの再巡回には含めない。
+pub async fn run_with_events<S: StoreOwner>(
+    collect: S,
+    events: Option<Arc<EventStore>>,
+    clock: Arc<dyn Clock>,
+    stop: watch::Receiver<bool>,
+) {
     let place = collect.data_place();
-    run_with(
+    run_scheduled(
         place,
         pinned_for(collect),
+        events,
         clock,
-        CHECK_INTERVAL,
-        RETRY_AFTER,
-        DEFERRED_RETRY,
+        Schedule {
+            interval: CHECK_INTERVAL,
+            retry_after: RETRY_AFTER,
+            deferred_retry: DEFERRED_RETRY,
+        },
         stop,
     )
     .await
@@ -847,6 +886,39 @@ pub async fn run_with(
     interval: Duration,
     retry_after: Duration,
     deferred_retry: Duration,
+    stop: watch::Receiver<bool>,
+) {
+    run_scheduled(
+        place,
+        pinned,
+        None,
+        clock,
+        Schedule {
+            interval,
+            retry_after,
+            deferred_retry,
+        },
+        stop,
+    )
+    .await
+}
+
+struct Schedule {
+    interval: Duration,
+    retry_after: Duration,
+    deferred_retry: Duration,
+}
+
+async fn run_scheduled(
+    place: DataPlace,
+    pinned: PinnedDates,
+    events: Option<Arc<EventStore>>,
+    clock: Arc<dyn Clock>,
+    Schedule {
+        interval,
+        retry_after,
+        deferred_retry,
+    }: Schedule,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut last_cutoff: Option<LocalDate> = None;
@@ -867,11 +939,28 @@ pub async fn run_with(
             retry_after,
         ) {
             let pinned_dates = pinned().await;
-            let report = close_pass(&place, clock.as_ref(), &pinned_dates, &stop).await;
-            if report.stopped {
+            let mut report = close_pass(&place, clock.as_ref(), &pinned_dates, &stop).await;
+            if report.stopped || stop_requested(&stop) {
                 return;
             }
-            last_cutoff = Some(cutoff);
+            let mut visited_until = cutoff;
+            if let Some(store) = events.as_deref() {
+                // 値の巡回中に時計が戻った場合も、開始時の境まで候補を調べる。
+                // 見送った日を覚えておけば、次の時計確認までに元の境に戻っても拾える。
+                visited_until = event_export::close_pass(
+                    store,
+                    &archive_root(&place),
+                    cutoff,
+                    clock.as_ref(),
+                    &stop,
+                    &mut report,
+                )
+                .await;
+                if report.stopped {
+                    return;
+                }
+            }
+            last_cutoff = Some(visited_until);
             retry_at_ms = (!report.failed.is_empty())
                 .then(|| clock.now_ms().saturating_add(after_ms(retry_after)));
             // 全体の巡回は見送りも含むので、その結果で置き換える。

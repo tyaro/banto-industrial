@@ -14,13 +14,16 @@ test-support = []
 
 # Hub・ドライバ・設定 DB・banto-* のサービスには依存しない（lib.rs 冒頭）。置き場（banto-tstore）・
 # 書き出しの共通部品（banto-tarchive）・握ったフォルダ（banto-safe-root）・プロセス間の排他
-# （banto-instance-lock）・出来事の正本の SQLite（sqlx）と、タスクの道具だけ。
+# （banto-instance-lock）・出来事の正本の SQLite（sqlx）と日ごとの Parquet・タスクの道具だけ。
 [dependencies]
 banto-tstore = { path = "../banto-tstore" }
 banto-tarchive = { path = "../banto-tarchive" }
 banto-safe-root = { path = "../banto-safe-root", features = ["sqlite"] }
 banto-instance-lock = { path = "../banto-instance-lock" }
 thiserror = { workspace = true }
+parquet = { workspace = true }
+arrow-array = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
@@ -31,5 +34,3 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storag
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = { workspace = true }
-parquet = { workspace = true }
-arrow-array = { workspace = true }

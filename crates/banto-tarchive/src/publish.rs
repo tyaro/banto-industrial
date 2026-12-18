@@ -36,7 +36,7 @@ use crate::correction_manifest::CorrectionManifest;
 use crate::dir::ArchiveDir;
 use crate::manifest::{ArtifactEntry, Manifest, ManifestError};
 use crate::naming;
-use crate::source::SourceRef;
+use crate::source::{SourceDate, SourceRef};
 
 /// 世代を公開する手順の 1 歩。名前はどれも同じフォルダの中のファイル名。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,17 +51,23 @@ pub enum PublishStep {
 
 /// 印の一覧から、公開の手順を順に並べる（純関数）。成果物の改名が全部先で、印が最後。
 pub fn publish_steps(manifest: &Manifest) -> Vec<PublishStep> {
-    steps_for(manifest.file_name(), &manifest.files)
+    steps_for(manifest.file_name(), entries(&manifest.files))
+}
+
+fn entries(files: &[ArtifactEntry]) -> impl Iterator<Item = (&str, u64)> + Clone {
+    files.iter().map(|file| (file.path.as_str(), file.size))
 }
 
 /// 印の名前 `manifest_name` と一覧 `files` の公開の手順（元の印と補正の印で共有する）。
-fn steps_for(manifest_name: String, files: &[ArtifactEntry]) -> Vec<PublishStep> {
+fn steps_for<'a>(
+    manifest_name: String,
+    files: impl Iterator<Item = (&'a str, u64)>,
+) -> Vec<PublishStep> {
     let manifest_temp = naming::temp_file_name(&manifest_name);
     files
-        .iter()
-        .map(|file| PublishStep::RenameArtifact {
-            from: naming::temp_file_name(&file.path),
-            to: file.path.clone(),
+        .map(|(path, _)| PublishStep::RenameArtifact {
+            from: naming::temp_file_name(path),
+            to: path.to_string(),
         })
         .chain([
             PublishStep::WriteManifestTemp {
@@ -201,7 +207,7 @@ pub fn resync_archive_dir(root: &dyn ArchiveDir, source: &SourceRef) -> Result<(
 /// 一時の名前の印の残りも同じく消してから作り直す。
 pub fn publish_generation(dir: &dyn ArchiveDir, manifest: &Manifest) -> Result<(), PublishError> {
     let bytes = manifest.to_json()?;
-    publish_entries(dir, manifest.file_name(), &bytes, &manifest.files)
+    publish_entries(dir, manifest.file_name(), &bytes, entries(&manifest.files))
 }
 
 /// 補正の印の世代を公開する（[`publish_generation`] と同じ順序・同じ約束。補正の集計を一時の名前で
@@ -212,15 +218,33 @@ pub fn publish_correction(
     manifest: &CorrectionManifest,
 ) -> Result<(), PublishError> {
     let bytes = manifest.to_json()?;
-    publish_entries(dir, manifest.file_name(), &bytes, &manifest.files)
+    publish_entries(dir, manifest.file_name(), &bytes, entries(&manifest.files))
 }
 
-/// [`publish_generation`]・[`publish_correction`] の中身。
-fn publish_entries(
+/// 出来事の日の印と、件数が 1 以上なら一時の名前で書き終えた Parquet を公開する。
+/// 印の形式と中身の検査は呼ぶ側が受け持つ。操作する名前は日付と世代だけから決める。
+pub fn publish_event_generation(
+    dir: &dyn ArchiveDir,
+    date: SourceDate,
+    generation: u32,
+    bytes: &[u8],
+    size: Option<u64>,
+) -> Result<(), PublishError> {
+    let (marker, parquet) = naming::event_file_names(date, generation);
+    publish_entries(
+        dir,
+        marker,
+        bytes,
+        size.map(|size| (parquet.as_str(), size)).into_iter(),
+    )
+}
+
+/// 値・補正・出来事の共通の公開処理。
+fn publish_entries<'a>(
     dir: &dyn ArchiveDir,
     manifest_name: String,
     bytes: &[u8],
-    files: &[ArtifactEntry],
+    files: impl Iterator<Item = (&'a str, u64)> + Clone,
 ) -> Result<(), PublishError> {
     let io_error = |name: &str| {
         let name = name.to_string();
@@ -234,14 +258,14 @@ fn publish_entries(
             name: manifest_name,
         });
     }
-    for file in files {
-        let name = naming::temp_file_name(&file.path);
+    for (path, expected) in files.clone() {
+        let name = naming::temp_file_name(path);
         match dir.file_size(&name) {
-            Ok(Some(size)) if size == file.size => {}
+            Ok(Some(size)) if size == expected => {}
             Ok(Some(actual)) => {
                 return Err(PublishError::TempSizeMismatch {
                     name,
-                    expected: file.size,
+                    expected,
                     actual,
                 });
             }

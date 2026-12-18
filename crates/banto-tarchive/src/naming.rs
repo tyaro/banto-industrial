@@ -49,6 +49,12 @@ pub fn archive_subdir(source: &SourceRef) -> [String; 2] {
     [format!("{:04}", date.year), format!("{:02}", date.month)]
 }
 
+/// 出来事の印と Parquet の名前。値の読み手が拾わないよう印の末尾を分ける。
+pub fn event_file_names(date: crate::SourceDate, generation: u32) -> (String, String) {
+    let stem = format!("{date}.events.g{generation:04}");
+    (format!("{stem}.events.json"), format!("{stem}.parquet"))
+}
+
 fn generation_prefix(source: &SourceRef, generation: u32) -> String {
     format!(
         "{}.{}.g{:04}",

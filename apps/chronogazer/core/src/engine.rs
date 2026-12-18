@@ -1506,8 +1506,17 @@ impl OpenedEngine {
         // `archive` を作る）でも同じに起こす（`banto_historian::archive::archive_root`）。
         let archive = {
             let collect = collect.clone();
+            let events = match collect.event_history() {
+                CollectorEvents::Historian(writer) => Some(writer.store().clone()),
+                CollectorEvents::Legacy | CollectorEvents::Unavailable => None,
+            };
             Some(Arc::new(spawn_retention(&instance_lock, move |stop| {
-                banto_historian::archive::run(collect, Arc::new(banto_tstore::SystemClock), stop)
+                banto_historian::archive::run_with_events(
+                    collect,
+                    events,
+                    Arc::new(banto_tstore::SystemClock),
+                    stop,
+                )
             })))
         };
 
