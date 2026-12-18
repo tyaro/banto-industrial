@@ -1456,6 +1456,16 @@ impl EventPage {
             ..self
         }
     }
+
+    /// 記録の有無や DB の状態にかかわらず、要求の期間を検査する。
+    pub fn validate_period(self) -> Result<(), BantoError> {
+        banto_historian::events::EventPeriod {
+            from_ms: self.from_ms,
+            to_ms: self.to_ms,
+        }
+        .validate()
+        .map_err(BantoError::BadRequest)
+    }
 }
 
 impl Default for EventPage {

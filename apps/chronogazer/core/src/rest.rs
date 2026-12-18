@@ -63,7 +63,7 @@
 //! | POST   | `/api/collect/start\|stop\|restart` | -     | `CollectOutcome` (editor+) |
 //! | GET    | `/api/collect/values` | -                   | `Readout<{[tagKey]: CurrentSampleView}>` + `serverNowMs` (viewer+, C-3a / D-3b) |
 //! | GET    | `/api/collect/connections` | -              | `Readout<{[connKey]: ConnectionView}>` (viewer+, C-3a / `simulation` = #413) |
-//! | GET    | `/api/collect/events?offset=&limit=&asOfId=` | -    | `Readout<CollectEventList>` (viewer+, C-3a / `asOfId` = #409) |
+//! | GET    | `/api/collect/events?offset=&limit=&asOfId=&fromMs=&toMs=` | -    | `Readout<CollectEventList>` (viewer+, C-3a / `asOfId` = #409) |
 //! | GET    | `/api/collect/history?tagIds=&fromMs=&toMs=&bins=` | - | `Readout<CollectHistory>` (viewer+, R1-D の D-3a。締めた日は 2 段目からも読み、系列ごとに `unreadable`・`gaps`・`unitSpans`、#1306 読み出し ③c-2a。欠測の範囲は `gaps` が正で、一部だけ欠測の区間の点は読めた値の包絡、画面は `gaps` で線を切り、欠測のある系列を注記する ③c-2b。単位が混ざった区間も値は保存したまま、点は両方の単位の区間に入る ③c-2) |
 //! | GET    | `/api/collect/daily-report?tagIds=&fromMs=&toMs=` | - | `Readout<CollectDailyReport>` (viewer+, #1207 R3。日報: 1 時間ごと・1 日全体の最小/最大/平均/件数。日は `[fromMs, toMs)`、期間 1〜25 時間。締めた日は 2 段目からも読み、読めない元は 422) |
 //! | GET    | `/api/collect/export?tagIds=&fromMs=&toMs=&mode=&intervalMs=` | - | `Readout<CollectExport>` (viewer+, #1207 R3。期間指定 CSV 出力の値。行数超過は 422) |
@@ -447,7 +447,7 @@ async fn collect_connections_handler(
     Json(state.collect.connections().await)
 }
 
-/// `GET /api/collect/events?offset=&limit=&asOfId=` のクエリ（C-3a。
+/// `GET /api/collect/events?offset=&limit=&asOfId=&fromMs=&toMs=` のクエリ（C-3a。
 /// `asOfId` は #409 レビュー P2-2）。
 ///
 /// どれも省略可（既定は先頭から `crate::collect::COLLECT_EVENTS_DEFAULT_LIMIT`
@@ -455,6 +455,7 @@ async fn collect_connections_handler(
 /// 丸める - 拒否しないのは、画面のページャが素直に使えるようにするため。
 /// `asOfId` はスナップショット境界（[`EventPage`] の doc）で、画面は世代の
 /// 最初の応答で返ってきた値を後続ブロックに渡す。
+/// `fromMs` / `toMs` は両端を含む。扱える時刻の範囲外や逆順は 400。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(utoipa::IntoParams)]
@@ -498,6 +499,7 @@ struct CollectEventsQuery {
     params(CollectEventsQuery),
     responses(
         (status = 200, description = "イベントの 1 ページ", body = Readout<CollectEventList>),
+        (status = 400, description = "期間の指定が不正"),
         (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
         (status = 403, description = "ロールが足りない"),
     ),
@@ -506,17 +508,12 @@ struct CollectEventsQuery {
 async fn collect_events_handler(
     State(state): State<CollectState>,
     Query(query): Query<CollectEventsQuery>,
-) -> Json<Readout<CollectEventList>> {
-    Json(
-        state
-            .collect
-            .events(
-                EventPage::new(query.offset, query.limit)
-                    .as_of(query.as_of_id)
-                    .in_period(query.from_ms, query.to_ms),
-            )
-            .await,
-    )
+) -> Result<Json<Readout<CollectEventList>>, ApiError> {
+    let page = EventPage::new(query.offset, query.limit)
+        .as_of(query.as_of_id)
+        .in_period(query.from_ms, query.to_ms);
+    page.validate_period()?;
+    Ok(Json(state.collect.events(page).await))
 }
 
 /// `GET /api/collect/history?tagIds=1,2&fromMs=&toMs=&bins=` のクエリ
@@ -5946,6 +5943,41 @@ mod tests {
         );
         assert_eq!(events["data"]["rows"].as_array().unwrap().len(), 0);
         assert_eq!(events["data"]["totalCount"], 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collect_event_period_validation_preserves_the_reader_guard() {
+        let (router, _audit, _admin, _editor, viewer) = router_with_role_tokens_and_audit().await;
+        for query in [
+            "fromMs=2&toMs=1",
+            "fromMs=-62135510400001",
+            "toMs=253402214400001",
+        ] {
+            let path = format!("/api/collect/events?{query}");
+            let anonymous = router.clone().oneshot(get(&path)).await.unwrap();
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+            let response = router
+                .clone()
+                .oneshot(get_auth(&path, &viewer))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body_json(response).await["kind"], "bad_request");
+        }
+        for query in [
+            "fromMs=2&toMs=2",
+            "fromMs=-62135510400000",
+            "toMs=253402214400000",
+        ] {
+            let path = format!("/api/collect/events?{query}");
+            let response = router
+                .clone()
+                .oneshot(get_auth(&path, &viewer))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            assert_eq!(body_json(response).await["state"], "ready");
+        }
     }
 
     /// R1-D の D-3a: 履歴（`GET /api/collect/history`）も**読み取りと同じ床**

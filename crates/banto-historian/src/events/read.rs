@@ -55,6 +55,24 @@ pub struct EventPeriod {
     pub to_ms: Option<i64>,
 }
 
+impl EventPeriod {
+    /// DB に触れずに期間を検査する。読み取る前の要求の検査にも使う。
+    pub fn validate(self) -> Result<(), String> {
+        if let Some(ms) = self.from_ms {
+            check_time("期間の始まり", ms)?;
+        }
+        if let Some(ms) = self.to_ms {
+            check_time("期間の終わり", ms)?;
+        }
+        match (self.from_ms, self.to_ms) {
+            (Some(from), Some(to)) if from > to => {
+                Err(format!("期間の始まりが終わりより後です: {from} から {to}"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// 絞り込み。既定は全部。最新の版の中身に対して効く（直す前の中身には当たらない）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventFilter {
@@ -434,19 +452,7 @@ impl EventStore {
 }
 
 fn check_period(period: EventPeriod) -> Result<(), EventStoreError> {
-    let invalid = EventStoreError::InvalidInput;
-    if let Some(ms) = period.from_ms {
-        check_time("期間の始まり", ms).map_err(invalid)?;
-    }
-    if let Some(ms) = period.to_ms {
-        check_time("期間の終わり", ms).map_err(invalid)?;
-    }
-    match (period.from_ms, period.to_ms) {
-        (Some(from), Some(to)) if from > to => Err(invalid(format!(
-            "期間の始まりが終わりより後です: {from} から {to}"
-        ))),
-        _ => Ok(()),
-    }
+    period.validate().map_err(EventStoreError::InvalidInput)
 }
 
 /// 呼ぶ側が Future を捨てても、SQLite の処理と接続の片付けは別のタスクで続ける。

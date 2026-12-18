@@ -4067,6 +4067,7 @@ async fn collect_events_list_body(
     page: EventPage,
 ) -> Result<Readout<CollectEventList>, BantoError> {
     require_collect_reader(state).await?;
+    page.validate_period()?;
     Ok(state.services.collect.events(page).await)
 }
 
@@ -7071,6 +7072,41 @@ mod tests {
         let page = events.data().expect("ready");
         assert!(page.rows.is_empty());
         assert_eq!(page.total_count, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collect_event_period_validation_preserves_the_reader_guard() {
+        let state = app_state().await;
+        let reversed = EventPage::default().in_period(Some(2), Some(1));
+        assert!(matches!(
+            collect_events_list_body(&state, reversed).await,
+            Err(BantoError::Unauthorized)
+        ));
+        let viewer = state
+            .services
+            .users
+            .create_user("viewer", "password123", "閲覧者", Role::Viewer)
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::Account(viewer)));
+        for page in [
+            reversed,
+            EventPage::default().in_period(Some(-62_135_510_400_001), None),
+            EventPage::default().in_period(None, Some(253_402_214_400_001)),
+        ] {
+            assert!(matches!(
+                collect_events_list_body(&state, page).await,
+                Err(BantoError::BadRequest(_))
+            ));
+        }
+        for page in [
+            EventPage::default().in_period(Some(2), Some(2)),
+            EventPage::default().in_period(Some(-62_135_510_400_000), None),
+            EventPage::default().in_period(None, Some(253_402_214_400_000)),
+        ] {
+            let events = collect_events_list_body(&state, page).await.unwrap();
+            assert_eq!(events.as_str(), "ready");
+        }
     }
 
     /// R1-D の D-3a: 履歴も**読み取りと同じ床**（`viewer` 以上・セッションが
