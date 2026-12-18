@@ -616,16 +616,11 @@ pub async fn daily(
     date: LocalDate,
     now_ms: i64,
 ) -> Result<DailyReportTable, ReportComputeError> {
-    let report = ReportService::new(pool.clone())
-        .get(report_id)
-        .await
-        .map_err(ReportComputeError::Request)?;
-    if report.kind != KIND_DAILY {
-        return Err(ReportComputeError::Request(validation(
-            "reportId",
-            "日報の帳票ではありません",
-        )));
-    }
+    let report = load_report(pool, report_id, KIND_DAILY, "日報の帳票ではありません").await?;
+    daily_table(pool, &query.rows_session(), zone, &report, date, now_ms).await
+}
+
+fn check_day(date: LocalDate) -> Result<(), ReportComputeError> {
     let days = date.to_days_since_epoch();
     if LocalDate::from_epoch_ms(days * DAY_MS, 0) != date {
         return Err(ReportComputeError::Request(validation(
@@ -633,6 +628,18 @@ pub async fn daily(
             "日付が正しくありません",
         )));
     }
+    Ok(())
+}
+
+async fn daily_table(
+    pool: &SqlitePool,
+    session: &RowsSession<'_>,
+    zone: &dyn LocalZone,
+    report: &Report,
+    date: LocalDate,
+    now_ms: i64,
+) -> Result<DailyReportTable, ReportComputeError> {
+    check_day(date)?;
     let (from_ms, to_ms) = day_bounds(zone, date);
     if from_ms.rem_euclid(HOUR_MS) != 0 || to_ms.rem_euclid(HOUR_MS) != 0 || to_ms <= from_ms {
         return Err(ReportComputeError::Request(validation(
@@ -657,7 +664,8 @@ pub async fn daily(
             label: format!("{} 時", h.local_hour),
         })
         .collect();
-    let (pages, notes) = compute_pages(pool, query, &report, &spans, now_ms).await?;
+    let ComputedPages { pages, notes, .. } =
+        compute_pages(pool, session, report, &spans, now_ms).await?;
 
     Ok(DailyReportTable {
         report_id: report.id,
@@ -749,12 +757,38 @@ pub async fn monthly(
     now_ms: i64,
 ) -> Result<MonthlyReportTable, ReportComputeError> {
     let report = load_report(pool, report_id, KIND_MONTHLY, "月報の帳票ではありません").await?;
+    monthly_table(
+        pool,
+        &query.rows_session(),
+        zone,
+        &report,
+        year,
+        month,
+        now_ms,
+    )
+    .await
+}
+
+fn check_month(year: i32, month: u32) -> Result<(), ReportComputeError> {
     if !(1..=12).contains(&month) || !(MIN_YEAR..=MAX_YEAR).contains(&year) {
         return Err(ReportComputeError::Request(validation(
             "month",
             "年月が正しくありません",
         )));
     }
+    Ok(())
+}
+
+async fn monthly_table(
+    pool: &SqlitePool,
+    session: &RowsSession<'_>,
+    zone: &dyn LocalZone,
+    report: &Report,
+    year: i32,
+    month: u32,
+    now_ms: i64,
+) -> Result<MonthlyReportTable, ReportComputeError> {
+    check_month(year, month)?;
     let (next_year, next_month) = next_month(year, month);
     let from_ms = month_start(zone, year, month);
     let to_ms = month_start(zone, next_year, next_month);
@@ -784,7 +818,8 @@ pub async fn monthly(
             label: format!("{} 日", d.day),
         })
         .collect();
-    let (pages, notes) = compute_pages(pool, query, &report, &spans, now_ms).await?;
+    let ComputedPages { pages, notes, .. } =
+        compute_pages(pool, session, report, &spans, now_ms).await?;
     Ok(MonthlyReportTable {
         report_id: report.id,
         name: report.name.clone(),
@@ -814,6 +849,19 @@ pub async fn yearly(
     now_ms: i64,
 ) -> Result<YearlyReportTable, ReportComputeError> {
     let report = load_report(pool, report_id, KIND_YEARLY, "年報の帳票ではありません").await?;
+    Ok(yearly_table(
+        pool,
+        &query.rows_session(),
+        zone,
+        &report,
+        fiscal_year,
+        now_ms,
+    )
+    .await?
+    .0)
+}
+
+fn fiscal_start(report: &Report, fiscal_year: i32) -> Result<u32, ReportComputeError> {
     // 年度の終わり（始まりの月が 1 でなければ翌年）まで範囲に収める。
     if !(MIN_YEAR..=MAX_YEAR).contains(&fiscal_year) {
         return Err(ReportComputeError::Request(validation(
@@ -830,6 +878,18 @@ pub async fn yearly(
         .ok_or_else(|| {
             ReportComputeError::Request(validation("year", "年度の始まりの月が正しくありません"))
         })?;
+    Ok(start_month)
+}
+
+async fn yearly_table(
+    pool: &SqlitePool,
+    session: &RowsSession<'_>,
+    zone: &dyn LocalZone,
+    report: &Report,
+    fiscal_year: i32,
+    now_ms: i64,
+) -> Result<(YearlyReportTable, Vec<TagRead>), ReportComputeError> {
+    let start_month = fiscal_start(report, fiscal_year)?;
     let months: Vec<(i32, u32)> = (0..12_u32)
         .map(|i| {
             let index = start_month - 1 + i;
@@ -863,23 +923,30 @@ pub async fn yearly(
             label: format!("{month} 月"),
         })
         .collect();
-    let (pages, notes) = compute_pages(pool, query, &report, &spans, now_ms).await?;
-    let from_ms = bounds[0].0;
-    Ok(YearlyReportTable {
-        report_id: report.id,
-        name: report.name.clone(),
-        title: report.title.clone().unwrap_or_else(|| report.name.clone()),
-        stamp_labels: report.stamp_labels.clone(),
-        revision: report.revision,
-        fiscal_year,
-        start_month,
-        from_ms,
-        to_ms: bounds[11].1,
-        utc_offset_ms: zone.offset_at_ms(from_ms),
-        rows,
+    let ComputedPages {
         pages,
         notes,
-    })
+        reads,
+    } = compute_pages(pool, session, report, &spans, now_ms).await?;
+    let from_ms = bounds[0].0;
+    Ok((
+        YearlyReportTable {
+            report_id: report.id,
+            name: report.name.clone(),
+            title: report.title.clone().unwrap_or_else(|| report.name.clone()),
+            stamp_labels: report.stamp_labels.clone(),
+            revision: report.revision,
+            fiscal_year,
+            start_month,
+            from_ms,
+            to_ms: bounds[11].1,
+            utc_offset_ms: zone.offset_at_ms(from_ms),
+            rows,
+            pages,
+            notes,
+        },
+        reads,
+    ))
 }
 
 /// 行の区間と見出し（注記の文に入る。日報「3 時」・月報「5 日」・年報「4 月」）。
@@ -890,15 +957,22 @@ struct Span {
     label: String,
 }
 
+struct ComputedPages {
+    pages: Vec<ComputedPage>,
+    notes: Vec<ReportNote>,
+    // 年報の完成判定には計算と同じグループの候補・積算の設定を使う。
+    reads: Vec<TagRead>,
+}
+
 /// 日報・月報・年報に共通の計算: 行の区間 `spans` を `read_rows` で読み、ページごとの表と注記を作る
 /// （モジュール doc「読み」「値」「欠測」）。`daily`・`monthly`・`yearly` はこれを呼ぶだけ。
 async fn compute_pages(
     pool: &SqlitePool,
-    query: &TsQuery,
+    session: &RowsSession<'_>,
     report: &Report,
     spans: &[Span],
     now_ms: i64,
-) -> Result<(Vec<ComputedPage>, Vec<ReportNote>), ReportComputeError> {
+) -> Result<ComputedPages, ReportComputeError> {
     let ranges: Vec<RowRange> = spans
         .iter()
         .map(|s| RowRange {
@@ -946,29 +1020,7 @@ async fn compute_pages(
     }
     reads.sort_by_key(|r| r.tag_id);
 
-    // 1 回の帳票の計算につき 1 つのセッション（要求の外へ持ち出さない）。
-    let session = query.rows_session();
-    let read = read_tag_rows(&session, &reads, &ranges)
-        .await
-        .map_err(|err| match err {
-            err @ TsQueryError::Archive { .. } => ReportComputeError::Unreadable(err.to_string()),
-            err => ReportComputeError::Unavailable(err.to_string()),
-        })?;
-    // 読めない元が 1 つでもあれば、件数 0 の項目しか無くても帳票全体を誤りにする（§6.4）。
-    let mut unreadable: Vec<String> = Vec::new();
-    for (tag_id, tag_rows) in &read {
-        for gap in &tag_rows.unreadable {
-            unreadable.push(format!(
-                "tag:{tag_id} {}[{}, {})",
-                gap.source, gap.start_ms, gap.end_ms
-            ));
-        }
-    }
-    if !unreadable.is_empty() {
-        unreadable.sort();
-        unreadable.dedup();
-        return Err(ReportComputeError::Unreadable(unreadable.join(" ")));
-    }
+    let read = checked_rows(session, &reads, &ranges).await?;
 
     let mut notes: Vec<ReportNote> = Vec::new();
     let pages = report
@@ -996,7 +1048,50 @@ async fn compute_pages(
                 .collect(),
         })
         .collect();
-    Ok((pages, notes))
+    Ok(ComputedPages {
+        pages,
+        notes,
+        reads,
+    })
+}
+
+async fn checked_rows(
+    session: &RowsSession<'_>,
+    reads: &[TagRead],
+    ranges: &[RowRange],
+) -> Result<HashMap<i64, TagRows>, ReportComputeError> {
+    let read = read_tag_rows(session, reads, ranges)
+        .await
+        .map_err(|err| match err {
+            err @ TsQueryError::Archive { .. } => ReportComputeError::Unreadable(err.to_string()),
+            err => ReportComputeError::Unavailable(err.to_string()),
+        })?;
+    // 読めない元が 1 つでもあれば、件数 0 の項目しか無くても帳票全体を誤りにする（§6.4）。
+    let mut unreadable: Vec<String> = Vec::new();
+    for (tag_id, tag_rows) in &read {
+        for gap in &tag_rows.unreadable {
+            unreadable.push(format!(
+                "tag:{tag_id} {}[{}, {})",
+                gap.source, gap.start_ms, gap.end_ms
+            ));
+        }
+    }
+    if !unreadable.is_empty() {
+        unreadable.sort();
+        unreadable.dedup();
+        return Err(ReportComputeError::Unreadable(unreadable.join(" ")));
+    }
+    Ok(read)
+}
+
+fn row_value(item: &ReportItem, b: &banto_tsquery::RolledBucket) -> Option<f64> {
+    match item.aggregation.as_str() {
+        AGG_AVERAGE => b.numeric_mean,
+        AGG_INTEGRAL => b.integral.or(b.counter_delta),
+        AGG_ON_TIME => b.on_ms.map(|ms| ms as f64),
+        _ => None,
+    }
+    .filter(|v| v.is_finite())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1077,14 +1172,7 @@ fn compute_item(
                 let rolled = rows
                     .and_then(|t| t.rows.get(r))
                     .and_then(|v| v.rolled.as_ref());
-                let value = rolled
-                    .and_then(|b| match item.aggregation.as_str() {
-                        AGG_AVERAGE => b.numeric_mean,
-                        AGG_INTEGRAL => b.integral.or(b.counter_delta),
-                        AGG_ON_TIME => b.on_ms.map(|ms| ms as f64),
-                        _ => None,
-                    })
-                    .filter(|v| v.is_finite());
+                let value = rolled.and_then(|b| row_value(item, b));
                 // 項目の集計に当てはまる型の行だけで、覆った時間を数える（途中で型が変わっても
                 // 1 だった時間は bool の行、平均・積算は数値の行の分だけ）。
                 let valid_ms = rolled.map_or(0, |b| match item.aggregation.as_str() {
@@ -1237,6 +1325,185 @@ fn tail_of(item: &ReportItem, cells: &[ReportCell]) -> ReportTail {
         ),
         sum: cell(item.tail_sum, sum, sum.is_none()),
     }
+}
+
+/// 完成判定の材料（#1232 段 4b）。締め残しや元の変更の確認と保存は呼び出し側で行う。
+#[derive(Debug)]
+pub struct Completion {
+    /// 途中経過と同じ、丸める前の表・末尾の行・注記。
+    pub table: serde_json::Value,
+    /// 本体とカウンタのさかのぼりを含む、実際に計算したセッションの元。
+    pub used: banto_tsquery::UsedSources,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub utc_offset_ms: i64,
+    /// 対象のローカル日（YYYYMMDD、昇順）。さかのぼりの日は含めない。
+    pub days: Vec<String>,
+    /// 「記録なし」の行がある（年報は日の行も含む）。
+    pub missing: bool,
+    /// 「このまま完成」でも確定できない。
+    pub unusable: bool,
+}
+
+/// 対象の暦日を `[初日, 翌期間の初日)` の通日で持つ。UTC で 24 時間ずつ進めない。
+fn calendar(report: &Report, period: &str) -> Result<std::ops::Range<i64>, ReportComputeError> {
+    let (start, end) = match report.kind.as_str() {
+        KIND_DAILY => {
+            let date = parse_report_date(period).map_err(ReportComputeError::Request)?;
+            check_day(date)?;
+            let day = date.to_days_since_epoch();
+            return Ok(day..day + 1);
+        }
+        KIND_MONTHLY => {
+            let (year, month) = parse_report_month(period).map_err(ReportComputeError::Request)?;
+            check_month(year, month)?;
+            let (y, m) = next_month(year, month);
+            (LocalDate::new(year, month, 1), LocalDate::new(y, m, 1))
+        }
+        KIND_YEARLY => {
+            let year = parse_report_year(period).map_err(ReportComputeError::Request)?;
+            let month = fiscal_start(report, year)?;
+            (
+                LocalDate::new(year, month, 1),
+                LocalDate::new(year + 1, month, 1),
+            )
+        }
+        _ => {
+            return Err(ReportComputeError::Request(validation(
+                "kind",
+                "帳票の種類が正しくありません",
+            )))
+        }
+    };
+    Ok(start.to_days_since_epoch()..end.to_days_since_epoch())
+}
+
+/// 読み出しができないときにも使える、対象期間の UTC の両端（終端は含まない）。
+pub(crate) fn completion_bounds(
+    zone: &dyn LocalZone,
+    report: &Report,
+    period: &str,
+) -> Result<(i64, i64), ReportComputeError> {
+    let days = calendar(report, period)?;
+    let bounds = (
+        local_to_utc_ms(zone, days.start * DAY_MS),
+        local_to_utc_ms(zone, days.end * DAY_MS),
+    );
+    check_hour_aligned(&[bounds], "period")?;
+    Ok(bounds)
+}
+
+/// 年報の表では 1 日の記録なしを「一部欠け」としか判定できない。完成時だけ、月の行と
+/// 同じ読みの設定・同じ窓で日ごとの集計も確かめる（§5.5）。表の値は日から合成しない。
+async fn missing_day(
+    session: &RowsSession<'_>,
+    zone: &dyn LocalZone,
+    report: &Report,
+    reads: &[TagRead],
+    dates: &[LocalDate],
+) -> Result<bool, ReportComputeError> {
+    let bounds: Vec<_> = dates.iter().map(|d| day_bounds(zone, *d)).collect();
+    check_hour_aligned(&bounds, "year")?;
+    let ranges: Vec<_> = bounds
+        .into_iter()
+        .map(|(start_ms, end_ms)| RowRange { start_ms, end_ms })
+        .collect();
+    let read = checked_rows(session, reads, &ranges).await?;
+    Ok(report.pages.iter().flat_map(|p| &p.items).any(|item| {
+        let rows = read.get(&item.tag_id);
+        (0..ranges.len()).any(|index| {
+            rows.and_then(|r| r.rows.get(index))
+                .and_then(|r| r.rolled.as_ref())
+                .and_then(|b| row_value(item, b))
+                .is_none()
+        })
+    }))
+}
+
+/// 指定された定義の写しで計算する。途中で定義を読み直さず、全ての読みが終わってから
+/// そのセッションの元を受け取る。読めない元は「記録なし」にせず誤りのまま返す。
+pub async fn completion(
+    pool: &SqlitePool,
+    query: &TsQuery,
+    zone: &dyn LocalZone,
+    report: &Report,
+    period: &str,
+    now_ms: i64,
+) -> Result<Completion, ReportComputeError> {
+    let dates: Vec<_> = calendar(report, period)?
+        .map(|day| LocalDate::from_epoch_ms(day * DAY_MS, 0))
+        .collect();
+    let first = dates[0];
+    let session = query.rows_session();
+    let (table, pages, from_ms, to_ms, utc_offset_ms, annual_reads) = match report.kind.as_str() {
+        KIND_DAILY => {
+            let t = daily_table(pool, &session, zone, report, first, now_ms).await?;
+            (
+                serde_json::to_value(&t),
+                t.pages,
+                t.from_ms,
+                t.to_ms,
+                t.utc_offset_ms,
+                None,
+            )
+        }
+        KIND_MONTHLY => {
+            let t = monthly_table(
+                pool,
+                &session,
+                zone,
+                report,
+                first.year,
+                first.month,
+                now_ms,
+            )
+            .await?;
+            (
+                serde_json::to_value(&t),
+                t.pages,
+                t.from_ms,
+                t.to_ms,
+                t.utc_offset_ms,
+                None,
+            )
+        }
+        KIND_YEARLY => {
+            let (t, reads) = yearly_table(pool, &session, zone, report, first.year, now_ms).await?;
+            (
+                serde_json::to_value(&t),
+                t.pages,
+                t.from_ms,
+                t.to_ms,
+                t.utc_offset_ms,
+                Some(reads),
+            )
+        }
+        _ => unreachable!("calendar で検証済み"),
+    };
+    let mut missing = false;
+    let mut unusable = now_ms < to_ms;
+    for item in pages.iter().flat_map(|p| &p.items) {
+        for cell in &item.cells {
+            match cell.state {
+                CellState::Pending | CellState::NotApplicable => unusable = true,
+                CellState::NoRecord => missing = true,
+                CellState::Partial | CellState::Ok => {}
+            }
+        }
+    }
+    if let Some(reads) = annual_reads.filter(|_| !missing && !unusable) {
+        missing = missing_day(&session, zone, report, &reads, &dates).await?;
+    }
+    Ok(Completion {
+        table: table.map_err(|err| ReportComputeError::Unavailable(err.to_string()))?,
+        used: session.used_sources(),
+        from_ms,
+        to_ms,
+        utc_offset_ms,
+        days: dates.into_iter().map(LocalDate::to_yyyymmdd).collect(),
+        missing,
+        unusable,
+    })
 }
 
 #[cfg(test)]
