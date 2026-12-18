@@ -13,6 +13,7 @@ import {
 	parseMonth,
 	parseYear,
 	progressPercent,
+	reportNoteTagIds,
 	resolveMonth,
 	resolveYearParam,
 	rowCellView,
@@ -32,6 +33,28 @@ const item: ComputedItem = {
 	tail: { max: null, min: null, avg: null, sum: null }
 };
 const row = { startMs: 1000, endMs: 5000 };
+
+describe('帳票のメモの対象', () => {
+	it('全ページの計算結果を使い、同じタグをまとめ、削除済みのタグだけを除く', () => {
+		const missing: ReportNote = {
+			page: 1,
+			item: 0,
+			kind: 'tagMissing',
+			row: null,
+			percent: null,
+			storedUnits: [],
+			message: 'タグがありません'
+		};
+		const pages = [
+			{ heading: null, items: [item] },
+			{ heading: null, items: [{ ...item, tagId: 2 }, item, { ...item, tagId: 3 }] }
+		];
+		expect(
+			reportNoteTagIds(pages, [missing, { ...missing, kind: 'noIntegration', item: 2 }])
+		).toEqual([1, 3]);
+		expect(reportNoteTagIds([pages[0]], [{ ...missing, page: 0 }])).toEqual([]);
+	});
+});
 
 function cell(over: Partial<ReportCell>): ReportCell {
 	return { value: 1.5, state: 'partial', validMs: 1000, ...over };

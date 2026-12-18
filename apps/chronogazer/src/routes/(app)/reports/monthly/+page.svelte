@@ -107,7 +107,7 @@
 	}
 </script>
 
-<section class="period-view" data-testid="report-monthly-view">
+<section class="period-view report-preview" data-testid="report-monthly-view">
 	<p class="back"><a href={resolveAppPath('/reports')}>← 帳票の一覧へ</a></p>
 
 	{#if id === null}
@@ -169,6 +169,8 @@
 				headLabel="日"
 				labels={dayRowLabels(table.rows)}
 				rows={table.rows}
+				fromMs={table.fromMs}
+				toMs={table.toMs}
 				pages={table.pages}
 				notes={table.notes}
 				{nowMs}

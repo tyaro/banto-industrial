@@ -93,6 +93,26 @@
 			data
 		})
 	);
+
+	const liveChart = $derived({
+		range,
+		pens: trendPens,
+		data,
+		timeBands,
+		nowMs,
+		description,
+		notices
+	});
+	let printChart = $state.raw<typeof liveChart | null>(null);
+	const displayed = $derived(printChart ?? liveChart);
+	// メモ照会中も収集は継続する。印刷開始時だけ描画入力をまとめて複製する。
+	function freezeForPrint(period: TimeRange) {
+		const snapshot = $state.snapshot({ ...liveChart, range: period });
+		printChart = snapshot;
+		return () => {
+			if (printChart === snapshot) printChart = null;
+		};
+	}
 </script>
 
 <section class="trend-panel" aria-label={`${group.name} のトレンド表示`}>
@@ -101,6 +121,7 @@
 			時間窓
 			<select
 				value={String(windowSec)}
+				disabled={!!printChart}
 				onchange={(event) => onWindowChange(Number(event.currentTarget.value))}
 			>
 				{#each windowOptions as option (option)}
@@ -109,7 +130,9 @@
 			</select>
 		</label>
 		{#if !following}
-			<button type="button" class="latest" onclick={onFollowLatest}>最新へ</button>
+			<button type="button" class="latest" disabled={!!printChart} onclick={onFollowLatest}>
+				最新へ
+			</button>
 			<span class="paused" role="status">追従を止めています</span>
 		{/if}
 		{#if historyLoading}
@@ -117,34 +140,34 @@
 		{/if}
 	</div>
 
-	{#each notices as notice (notice)}
+	{#each displayed.notices as notice (notice)}
 		<p class="note warn" role="status">{notice}</p>
 	{/each}
 
-	<p class="sr-only">{description}</p>
+	<p class="sr-only">{displayed.description}</p>
 
 	{#key JSON.stringify( [sessionStore.identity?.accountId, sessionStore.localDesktop, sessionStore.authDisabled, sessionStore.publicViewer, sessionStore.role, group.name, pens.map((p) => p.tagId)] )}
-		<TrendNotes {pens} {view} {following}>
+		<TrendNotes {freezeForPrint} {pens} {view} {following}>
 			{#snippet chart(notes, mode, show, onPickTime)}
 				<TrendChart
 					{onPickTime}
 					label={`${group.name} のトレンド`}
-					{range}
-					pens={trendPens}
-					{data}
-					{timeBands}
+					range={displayed.range}
+					pens={displayed.pens}
+					data={displayed.data}
+					timeBands={displayed.timeBands}
 					height={320}
 					emptyMessage="表示できる値はまだありません"
 					bind:width
-					nowMs={nowMs ?? undefined}
-					{onRangeChange}
+					nowMs={displayed.nowMs ?? undefined}
+					onRangeChange={printChart ? undefined : onRangeChange}
 					legendLabel="ペン"
 				>
 					{#snippet plotOverlay(plotWidth, plotHeight, yAt)}
 						<NoteOverlay
 							{notes}
 							{mode}
-							{range}
+							range={displayed.range}
 							{show}
 							{yAt}
 							width={plotWidth}
@@ -220,5 +243,16 @@
 		clip: rect(0, 0, 0, 0);
 		white-space: nowrap;
 		border: 0;
+	}
+	@media print {
+		.toolbar {
+			display: none;
+		}
+		.trend-panel {
+			display: block;
+		}
+		.trend-panel :global(.bi-trend__overlay) {
+			display: none;
+		}
 	}
 </style>

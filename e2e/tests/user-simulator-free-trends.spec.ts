@@ -24,6 +24,7 @@
  * 名前から掃除する。自由トレンドが使うタグは消せないので、自由トレンド → タグ → 収集グループ →
  * 接続の順。他のスペックの有効な接続は一時的に無効にする（`user-simulator-monitor.spec.ts` と同じ）。
  */
+import { readFile } from 'node:fs/promises';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
 const ADMIN_USERNAME = 'e2e-admin';
@@ -306,7 +307,100 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		await expect(dialog.locator('article')).toHaveCount(3);
 		await expect(dialog.locator('article').first()).toContainText('取消済み');
 		await expect(button('訂正する')).toHaveCount(0);
+		// ダイアログではブラウザの印刷ショートカットを横取りしない。
+		expect(
+			await dialog.evaluate((el) =>
+				el.dispatchEvent(
+					new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true, cancelable: true })
+				)
+			)
+		).toBe(true);
 		await button('閉じる').click();
+
+		// グラフでメモを非表示にしても、印刷は取消済みを除く全件を照会する。
+		await mode.selectOption('hidden');
+		await page.evaluate(() => {
+			window.print = () => {
+				const notes = document.querySelector('[aria-label="トレンドのメモ（脚注）"]');
+				document.body.dataset.printedNotes = notes?.textContent ?? '';
+				document.body.dataset.printedLine =
+					document.querySelector('.bi-trend__line')?.getAttribute('d') ?? '';
+			};
+		});
+		const printed = page.locator('body');
+		const endpoint = '**/api/trend-notes/query';
+		// メモの応答を保留して収集の更新を待ち、印刷開始時の線と操作制限を確認する。
+		let resume!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			resume = resolve;
+		});
+		await page.route(
+			endpoint,
+			async (route) => {
+				await pending;
+				await route.continue();
+			},
+			{ times: 1 }
+		);
+		const windowPicker = page.locator('.trend-panel').getByRole('combobox', { name: '時間窓' });
+		const line = plot.locator('.bi-trend__line').first();
+		await expect(line).toHaveAttribute('d', /L/);
+		await button('表示期間を印刷').click();
+		let frozen: string;
+		try {
+			await expect(windowPicker).toBeDisabled();
+			frozen = (await line.getAttribute('d')) ?? '';
+			await plot.press('ArrowLeft');
+			await page.waitForResponse('**/api/collect/values*', { timeout: 5000 });
+			await expect(button('最新へ')).toHaveCount(0);
+			await expect(line).toHaveAttribute('d', frozen);
+		} finally {
+			resume();
+		}
+		await expect(printed).toHaveAttribute('data-printed-line', frozen);
+		await expect(windowPicker).toBeEnabled();
+		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
+		await expect(printed).toHaveAttribute('data-printed-notes', /作成者/);
+		await expect(printed).not.toHaveAttribute('data-printed-notes', /点検/);
+		await page.evaluate(() => {
+			delete document.body.dataset.printedNotes;
+		});
+		await page.keyboard.press('Control+p');
+		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
+
+		// 追従中の印刷用照会に失敗した後、過去に移動した別の期間の紙面を確認する。
+		await page.route(
+			endpoint,
+			(route) => route.fulfill({ json: { notes: [], more: true, canCreate: false } }),
+			{ times: 1 }
+		);
+		await button('表示期間を印刷').click();
+		const failure = page.getByRole('alert').filter({ hasText: '出力期間を短く' });
+		await expect(failure).toBeVisible();
+		await mode.selectOption('full');
+		await expect(marker).toHaveText('運転再開');
+		await plot.press('ArrowLeft');
+		await expect(button('最新へ')).toBeVisible();
+		await page.emulateMedia({ media: 'print' });
+		await expect(failure).toBeHidden();
+		await expect(page.getByRole('region', { name: 'トレンドのメモ（脚注）' })).toContainText(
+			'運転再開'
+		);
+		await page.emulateMedia({ media: 'screen' });
+
+		await page.goto('/historical?group=' + noteGroupId);
+		await expect(button('CSV 出力')).toBeVisible();
+		const [download] = await Promise.all([
+			page.waitForEvent('download'),
+			button('メモ CSV').click()
+		]);
+		expect(download.suggestedFilename()).toContain(NOTE_GROUP + '-メモ-');
+		const csv = await readFile(await download.path(), 'utf8');
+		expect(csv).toMatch(/^\uFEFF開始時刻,終了時刻,/);
+		expect(csv).toContain(TAG_RAMP);
+		expect(csv).toContain('運転再開');
+		expect(csv).not.toMatch(/定期点検|臨時点検/);
+		await page.goto('/free-trends?id=' + trends[FT_ONE].id);
 	});
 
 	test('3. 選択を替えると ?id= が替わる。一覧に無い ?id= は断る', async () => {

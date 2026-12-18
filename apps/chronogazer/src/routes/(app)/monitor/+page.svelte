@@ -635,4 +635,13 @@
 	.empty-hint a {
 		color: var(--banto-primary);
 	}
+	/* 複数ページの脚注を画面高やスクロール枠で切らない。 */
+	@media print {
+		.page,
+		.panel {
+			height: auto;
+			overflow: visible;
+			display: block;
+		}
+	}
 </style>

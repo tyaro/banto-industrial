@@ -1,21 +1,25 @@
 <script lang="ts">
-	import { untrack, type Snippet } from 'svelte';
+	import { onDestroy, tick, untrack, type Snippet } from 'svelte';
 	import type { TimeRange } from '@banto-industrial/trend';
 	import { isDemoBuild } from '#lib/banto/environment.js';
 	import { loadPanelNotes, trendNotes, type TrendNote } from '#lib/banto/trendNotes.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import type { TrendPenInfo } from './trendLogic';
+	import NoteFootnotes from './NoteFootnotes.svelte';
+	import { loadOutputNotes, noteOutputMessage } from './noteOutput';
 	import { operationId, visibleNotes, type PickTime, type NoteMode } from './noteLayout';
 
 	let {
 		pens,
 		view,
 		following,
+		freezeForPrint,
 		chart
 	}: {
 		pens: readonly TrendPenInfo[];
 		view: TimeRange | null;
 		following: boolean;
+		freezeForPrint: (period: TimeRange) => () => void;
 		chart: Snippet<[TrendNote[], NoteMode, (notes: TrendNote[]) => void, PickTime | undefined]>;
 	} = $props();
 
@@ -28,6 +32,7 @@
 	let more = $state(false);
 	let readError = $state(false);
 	let reload = $state(0);
+	let loadedRange = $state<TimeRange | null>(null);
 	const showing = $derived(view ? visibleNotes(records, view) : []);
 	const canWrite = $derived(
 		permission &&
@@ -52,6 +57,7 @@
 
 	$effect(() => {
 		const key = request;
+		loadedRange = null;
 		if (!key) {
 			records = [];
 			permission = false;
@@ -74,6 +80,7 @@
 					toMs: Math.ceil(range.endMs) - 1
 				});
 				if (!current) return;
+				loadedRange = range;
 				records = result.notes;
 				more = result.more;
 				permission = result.canCreate;
@@ -83,6 +90,7 @@
 				records = [];
 				more = false;
 				permission = false;
+				loadedRange = null;
 				readError = true;
 				picking = false;
 			}
@@ -240,13 +248,100 @@
 			saving = false;
 		}
 	}
+
+	// 印刷は付箋の表示設定とは独立。取得中はグラフの時刻も固定し、紙面と同じ範囲で再照会する。
+	let printRange = $state<TimeRange | null>(null);
+	let printNotes = $state<TrendNote[] | null>(null);
+	let printError = $state<{ range: TimeRange; following: boolean; message: string } | null>(null);
+	// 紙面は対象の範囲が一致する失敗だけを示す。追従で右端が動いても画面には直前の失敗を残す。
+	const failedHere = $derived(
+		view &&
+			printError &&
+			view.startMs === printError.range.startMs &&
+			view.endMs === printError.range.endMs
+	);
+	const failedWhileFollowing = $derived(
+		following &&
+			printError?.following &&
+			view &&
+			view.endMs - view.startMs === printError.range.endMs - printError.range.startMs
+	);
+	const outputRange = $derived(printRange ?? view);
+	let releaseChart: (() => void) | undefined;
+	let destroyed = false;
+	onDestroy(() => {
+		destroyed = true;
+		releaseChart?.();
+		releaseChart = undefined;
+	});
+	const canUsePanel = $derived(
+		view &&
+			loadedRange &&
+			!more &&
+			view.startMs === loadedRange.startMs &&
+			view.endMs === loadedRange.endMs
+	);
+	const footnotes = $derived(
+		printNotes ??
+			(canUsePanel && !printRange
+				? showing.filter((n) => !n.voided).sort((a, b) => a.timeMs - b.timeMs)
+				: null)
+	);
+
+	async function printPeriod() {
+		if (!view || printRange || demo || panel?.open) return;
+		const range = { ...view };
+		const wasFollowing = following;
+		printRange = range;
+		printError = null;
+		try {
+			releaseChart = freezeForPrint(range);
+			const notes = await loadOutputNotes(
+				tags.map((t) => t.tagId),
+				range.startMs,
+				range.endMs
+			);
+			if (destroyed) return;
+			printNotes = notes;
+			await tick();
+			if (!destroyed) window.print();
+		} catch (error) {
+			if (!destroyed)
+				printError = { range, following: wasFollowing, message: noteOutputMessage(error) };
+		} finally {
+			releaseChart?.();
+			releaseChart = undefined;
+			printNotes = null;
+			printRange = null;
+		}
+	}
+	function printShortcut(event: KeyboardEvent) {
+		if (
+			demo ||
+			event.defaultPrevented ||
+			!(event.ctrlKey || event.metaKey) ||
+			event.altKey ||
+			event.shiftKey ||
+			event.key.toLowerCase() !== 'p'
+		)
+			return;
+		// 印刷準備中の二重起動だけは抑止し、未表示・ダイアログ操作中はブラウザに任せる。
+		if (!printRange && (!view || panel?.open)) return;
+		event.preventDefault();
+		if (!event.repeat && !printRange) void printPeriod();
+	}
 </script>
+
+<svelte:window onkeydown={printShortcut} />
 
 {#if !demo}
 	<div class="tools">
+		<button type="button" disabled={!view || !!printRange} onclick={printPeriod}>
+			表示期間を印刷
+		</button>
 		<label>
 			メモ
-			<select bind:value={mode}>
+			<select bind:value={mode} disabled={!!printRange}>
 				<option value="full">付箋</option><option value="compact">印のみ</option><option
 					value="hidden"
 				>
@@ -256,11 +351,20 @@
 		</label>
 		{#if mode !== 'hidden'}
 			{#if canWrite}
-				<button type="button" aria-pressed={picking} onclick={() => (picking = !picking)}>
+				<button
+					type="button"
+					disabled={!!printRange}
+					aria-pressed={picking}
+					onclick={() => (picking = !picking)}
+				>
 					{picking ? '時刻選択をやめる' : 'メモを追加'}
 				</button>
 			{/if}
-			<button type="button" disabled={!showing.length} onclick={() => show(showing)}>
+			<button
+				type="button"
+				disabled={!showing.length || !!printRange}
+				onclick={() => show(showing)}
+			>
 				メモ一覧（{showing.length}）
 			</button>
 			{#if picking}<span role="status">
@@ -277,7 +381,36 @@
 	</div>
 {/if}
 
-{@render chart(showing, mode, show, picking && canWrite ? add : undefined)}
+{@render chart(
+	showing,
+	printRange ? 'hidden' : mode,
+	show,
+	!printRange && picking && canWrite ? add : undefined
+)}
+
+{#if !demo}
+	{#if printError && (failedHere || failedWhileFollowing)}
+		<p role="alert" class:previous={!failedHere}>
+			印刷対象（{date(printError.range.startMs)} 〜 {date(printError.range.endMs)}） {printError.message}
+		</p>
+	{/if}
+	{#if printRange && !printNotes}
+		<p role="status">印刷用のメモを取得中です。取得完了後に印刷してください。</p>
+	{:else if !failedHere}
+		<div class="paper">
+			{#if footnotes && outputRange}
+				<NoteFootnotes
+					tagIds={tags.map((t) => t.tagId)}
+					fromMs={outputRange.startMs}
+					toExclusiveMs={outputRange.endMs}
+					notes={footnotes}
+				/>
+			{:else}
+				<p>メモは未取得です。「表示期間を印刷」でメモを含めて印刷してください。</p>
+			{/if}
+		</div>
+	{/if}
+{/if}
 
 <dialog
 	bind:this={panel}
@@ -374,6 +507,12 @@
 </dialog>
 
 <style>
+	@media screen {
+		.paper {
+			display: none;
+		}
+	}
+
 	.tools,
 	.heading {
 		display: flex;
@@ -459,5 +598,12 @@
 	}
 	[role='alert'] {
 		color: var(--banto-danger);
+	}
+	@media print {
+		.tools,
+		.previous,
+		dialog {
+			display: none;
+		}
 	}
 </style>

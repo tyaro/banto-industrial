@@ -25,6 +25,8 @@ export interface NoteQuery {
 	toMs: number;
 	tagIds: number[];
 	includeVoided?: boolean;
+	/** 出力時は取消済みを含めず、先頭 500 件より先も取得する。 */
+	forOutput?: boolean;
 }
 
 export interface NoteList {

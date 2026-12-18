@@ -142,7 +142,7 @@
 	}
 </script>
 
-<section class="period-view" data-testid="report-yearly-view">
+<section class="period-view report-preview" data-testid="report-yearly-view">
 	<p class="back"><a href={resolveAppPath('/reports')}>← 帳票の一覧へ</a></p>
 
 	{#if id === null}
@@ -214,6 +214,8 @@
 				headLabel="月"
 				labels={monthRowLabels(table.rows)}
 				rows={table.rows}
+				fromMs={table.fromMs}
+				toMs={table.toMs}
 				pages={table.pages}
 				notes={table.notes}
 				{nowMs}
