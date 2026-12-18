@@ -13,14 +13,14 @@
 		pens,
 		view,
 		following,
+		freezeForPrint,
 		chart
 	}: {
 		pens: readonly TrendPenInfo[];
 		view: TimeRange | null;
 		following: boolean;
-		chart: Snippet<
-			[TrendNote[], NoteMode, (notes: TrendNote[]) => void, PickTime | undefined, TimeRange | null]
-		>;
+		freezeForPrint: (period: TimeRange) => () => void;
+		chart: Snippet<[TrendNote[], NoteMode, (notes: TrendNote[]) => void, PickTime | undefined]>;
 	} = $props();
 
 	// Pages の模擬サーバーにメモ API はない。非表示に固定して一覧の照会も止める。
@@ -266,9 +266,13 @@
 			view &&
 			view.endMs - view.startMs === printError.range.endMs - printError.range.startMs
 	);
+	const outputRange = $derived(printRange ?? view);
+	let releaseChart: (() => void) | undefined;
 	let destroyed = false;
 	onDestroy(() => {
 		destroyed = true;
+		releaseChart?.();
+		releaseChart = undefined;
 	});
 	const canUsePanel = $derived(
 		view &&
@@ -291,6 +295,7 @@
 		printRange = range;
 		printError = null;
 		try {
+			releaseChart = freezeForPrint(range);
 			const notes = await loadOutputNotes(
 				tags.map((t) => t.tagId),
 				range.startMs,
@@ -301,8 +306,11 @@
 			await tick();
 			if (!destroyed) window.print();
 		} catch (error) {
-			printError = { range, following: wasFollowing, message: noteOutputMessage(error) };
+			if (!destroyed)
+				printError = { range, following: wasFollowing, message: noteOutputMessage(error) };
 		} finally {
+			releaseChart?.();
+			releaseChart = undefined;
 			printNotes = null;
 			printRange = null;
 		}
@@ -333,7 +341,7 @@
 		</button>
 		<label>
 			メモ
-			<select bind:value={mode}>
+			<select bind:value={mode} disabled={!!printRange}>
 				<option value="full">付箋</option><option value="compact">印のみ</option><option
 					value="hidden"
 				>
@@ -343,11 +351,20 @@
 		</label>
 		{#if mode !== 'hidden'}
 			{#if canWrite}
-				<button type="button" aria-pressed={picking} onclick={() => (picking = !picking)}>
+				<button
+					type="button"
+					disabled={!!printRange}
+					aria-pressed={picking}
+					onclick={() => (picking = !picking)}
+				>
 					{picking ? '時刻選択をやめる' : 'メモを追加'}
 				</button>
 			{/if}
-			<button type="button" disabled={!showing.length} onclick={() => show(showing)}>
+			<button
+				type="button"
+				disabled={!showing.length || !!printRange}
+				onclick={() => show(showing)}
+			>
 				メモ一覧（{showing.length}）
 			</button>
 			{#if picking}<span role="status">
@@ -364,7 +381,12 @@
 	</div>
 {/if}
 
-{@render chart(showing, mode, show, picking && canWrite ? add : undefined, printRange)}
+{@render chart(
+	showing,
+	printRange ? 'hidden' : mode,
+	show,
+	!printRange && picking && canWrite ? add : undefined
+)}
 
 {#if !demo}
 	{#if printError && (failedHere || failedWhileFollowing)}
@@ -376,11 +398,11 @@
 		<p role="status">印刷用のメモを取得中です。取得完了後に印刷してください。</p>
 	{:else if !failedHere}
 		<div class="paper">
-			{#if footnotes && view}
+			{#if footnotes && outputRange}
 				<NoteFootnotes
 					tagIds={tags.map((t) => t.tagId)}
-					fromMs={(printRange ?? view).startMs}
-					toExclusiveMs={(printRange ?? view).endMs}
+					fromMs={outputRange.startMs}
+					toExclusiveMs={outputRange.endMs}
 					notes={footnotes}
 				/>
 			{:else}

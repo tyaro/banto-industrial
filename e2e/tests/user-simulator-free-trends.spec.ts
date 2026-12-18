@@ -323,10 +323,42 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 			window.print = () => {
 				const notes = document.querySelector('[aria-label="トレンドのメモ（脚注）"]');
 				document.body.dataset.printedNotes = notes?.textContent ?? '';
+				document.body.dataset.printedLine =
+					document.querySelector('.bi-trend__line')?.getAttribute('d') ?? '';
 			};
 		});
 		const printed = page.locator('body');
+		const endpoint = '**/api/trend-notes/query';
+		// メモの応答を保留して収集の更新を待ち、印刷開始時の線と操作制限を確認する。
+		let resume!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			resume = resolve;
+		});
+		await page.route(
+			endpoint,
+			async (route) => {
+				await pending;
+				await route.continue();
+			},
+			{ times: 1 }
+		);
+		const windowPicker = page.locator('.trend-panel').getByRole('combobox', { name: '時間窓' });
+		const line = plot.locator('.bi-trend__line').first();
+		await expect(line).toHaveAttribute('d', /L/);
 		await button('表示期間を印刷').click();
+		let frozen: string;
+		try {
+			await expect(windowPicker).toBeDisabled();
+			frozen = (await line.getAttribute('d')) ?? '';
+			await plot.press('ArrowLeft');
+			await page.waitForResponse('**/api/collect/values*', { timeout: 5000 });
+			await expect(button('最新へ')).toHaveCount(0);
+			await expect(line).toHaveAttribute('d', frozen);
+		} finally {
+			resume();
+		}
+		await expect(printed).toHaveAttribute('data-printed-line', frozen);
+		await expect(windowPicker).toBeEnabled();
 		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
 		await expect(printed).toHaveAttribute('data-printed-notes', /作成者/);
 		await expect(printed).not.toHaveAttribute('data-printed-notes', /点検/);
@@ -337,7 +369,6 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
 
 		// 追従中の印刷用照会に失敗した後、過去に移動した別の期間の紙面を確認する。
-		const endpoint = '**/api/trend-notes/query';
 		await page.route(
 			endpoint,
 			(route) => route.fulfill({ json: { notes: [], more: true, canCreate: false } }),
