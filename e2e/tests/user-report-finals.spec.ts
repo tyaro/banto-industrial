@@ -12,8 +12,12 @@ const row = {
 	changedAtMs: toMs + 500,
 	missing: true,
 	automatic: false,
+	xlsxPath: null,
+	xlsxError: null,
 	message: null
 };
+const firstPath = 'reports/daily/2025/保存した日報_20250401.xlsx';
+const collision = '同じ名前のファイルがあります。';
 function table(name: string) {
 	return {
 		reportId: 7,
@@ -59,7 +63,12 @@ test.beforeEach(async ({ page }) => {
 		const name = '保存時' + revision;
 		return route.fulfill({
 			json: {
-				row: { ...row, revision },
+				row: {
+					...row,
+					revision,
+					xlsxPath: revision === 1 ? firstPath : null,
+					xlsxError: revision === 2 ? collision : null
+				},
 				definition: { name, title: '', stampLabels: ['確認'] },
 				table: table(name),
 				changes: ['元の世代が変わりました'],
@@ -122,6 +131,20 @@ test('記録なしの確認と理由の両方が揃ってから手動で完成�
 	const post = page.waitForRequest(
 		(req) => req.method() === 'POST' && req.url().endsWith('/api/report-finals')
 	);
+	await page.route(
+		'**/api/report-finals/7/daily/2025-04-01/1',
+		(route) =>
+			route.fulfill({
+				json: {
+					row: { ...row, revision: 1 },
+					definition: { name: '保存時1', title: '', stampLabels: [] },
+					table: table('保存時1'),
+					changes: [],
+					reason: '定期点検'
+				}
+			}),
+		{ times: 1 }
+	);
 	await submit.click();
 	expect((await post).postDataJSON()).toEqual({
 		...target,
@@ -131,7 +154,11 @@ test('記録なしの確認と理由の両方が揃ってから手動で完成�
 		confirmationId: 'confirmed',
 		reason: '定期点検'
 	});
-	await expect(page.getByTestId('report-final-detail')).toContainText('保存時1の集計');
+	const detail = page.getByTestId('report-final-detail');
+	await expect(detail).toContainText('保存時1の集計');
+	await expect(detail).toContainText('Excel 出力待ち');
+	await detail.getByRole('button', { name: 'この版を再読み込み' }).click();
+	await expect(detail).toContainText(firstPath);
 	await expect(submit).toHaveCount(0);
 });
 
@@ -140,7 +167,7 @@ test('定義の削除後も完成版の旧版と元の変更理由を読める',
 	await page.route('**/api/report-finals?*', (route) =>
 		route.fulfill({
 			json: [
-				row,
+				{ ...row, xlsxError: collision },
 				{ ...row, revision: 0, reportId: 9, changedAtMs: null, message: '締めを確認してください' }
 			]
 		})
@@ -150,12 +177,18 @@ test('定義の削除後も完成版の旧版と元の変更理由を読める',
 	const list = page.getByTestId('report-final-list');
 	await expect(list).toContainText('締めを確認してください');
 	await expect(list).toContainText('元のデータが変わりました');
+	await expect(list.getByRole('row').filter({ hasText: '未完成' })).toContainText('対象外');
+	await expect(list.getByRole('row').filter({ hasText: '第2版' })).toContainText(collision);
 	await expect(list.getByRole('link', { name: '途中経過を見る' })).toHaveCount(0);
 	await list.getByRole('button', { name: '開く' }).click();
 	const detail = page.getByTestId('report-final-detail');
 	await expect(detail).toContainText('保存時2の集計');
 	await expect(detail).toContainText('元の世代が変わりました');
+	await expect(detail).toContainText(collision);
 	await detail.getByRole('button', { name: '前の版' }).click();
 	await expect(detail).toContainText('保存時1の集計');
 	await expect(detail).not.toContainText('保存時2の集計');
+	await expect(detail).toContainText('Excel 出力済み');
+	await expect(detail).toContainText(firstPath);
+	await expect(detail).not.toContainText(collision);
 });
