@@ -170,7 +170,7 @@ async fn two_days_with_overlap(managed: Option<banto_safe_root::Mode>, overlap: 
         ),
     };
     let days = TwoDays {
-        report_id: crate::reports::tests::create_daily_report(&pool, &[a1, b1]).await,
+        report_id: crate::reports::test_support::create_daily_report(&pool, &[a1, b1]).await,
         pool,
         svc: svc.with_report_clock_for_test(CLOSE_AT_MS, OFFSET_MS),
         place,

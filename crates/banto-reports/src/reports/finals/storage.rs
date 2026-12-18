@@ -437,7 +437,7 @@ pub(in crate::reports) async fn dispatch_while(
 mod tests {
     use super::*;
     use crate::reports::{
-        tests::{fixture, fixture_on, valid_payload, Fixture},
+        test_support::{fixture, fixture_on, valid_payload, Fixture},
         ReportService,
     };
     use crate::revision::is_revision_conflict;
@@ -510,9 +510,18 @@ mod tests {
     #[tokio::test]
     async fn concurrent_first_version_and_rebuild_leave_immutable_history_even_after_deletion() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::init_db_joiner(dir.path().join("joined.sqlite3"))
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.path().join("joined.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!("../../apps/chronogazer/core/migrations-joiner-sqlite")
+            .run(&pool)
             .await
             .unwrap();
+        banto_tags::migrate(&pool).await.unwrap();
         let f = fixture_on(pool.clone()).await;
         let first = snapshot(&f).await;
         let k = &first.key;

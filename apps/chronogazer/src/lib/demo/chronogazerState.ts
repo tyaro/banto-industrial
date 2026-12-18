@@ -436,7 +436,7 @@ export class ChronoGazerRegistry {
 	}
 
 	// --- 帳票の定義（#1232 段 1b）-------------------------------------------
-	// 本物（`apps/chronogazer/core/src/reports.rs`）の要点だけ: 名前（必須・一意）、種類、
+	// 本物（`crates/banto-reports/src/reports.rs`）の要点だけ: 名前（必須・一意）、種類、
 	// ページに項目 1 つ以上、タグの存在、版（更新は `expectedRevision` 必須）。集計とタグの型の
 	// 組み合わせなど細かい検証は再現しない。
 

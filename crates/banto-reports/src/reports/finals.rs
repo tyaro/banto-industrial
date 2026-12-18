@@ -8,7 +8,7 @@ pub mod actions;
 pub mod storage;
 #[cfg(test)]
 mod tests;
-pub(crate) mod xlsx;
+pub mod xlsx;
 
 use std::collections::BTreeSet;
 
@@ -20,7 +20,7 @@ use sqlx::SqlitePool;
 use super::compute::{self, local_to_utc_ms, LocalZone, ReportComputeError, DAY_MS, HOUR_MS};
 use super::{field_error, Report, ReportService};
 use crate::revision::{is_revision_conflict, revision_conflict_error};
-use crate::users::Role;
+use banto_admin_services::users::Role;
 use storage::{FinalKey, FinalSnapshot};
 
 /// 操作者と権限は呼び出し側の認証結果から渡す。初回は 0、作り直しは確認した完成版の番号。
@@ -154,7 +154,7 @@ impl FinalService<'_> {
         self.save(&snapshot, snapshot.revision - 1).await
     }
 
-    pub(crate) async fn manual_snapshot(
+    pub async fn manual_snapshot(
         &self,
         report_id: i64,
         period: &str,

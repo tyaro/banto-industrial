@@ -28,7 +28,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 const RETRY_MS: i64 = 300_000;
 
 /// 配布用は出力先のファイルを開かず、指定版を DB から読み直す。出力状態も変えない。
-pub(crate) async fn download(
+pub async fn download(
     pool: &SqlitePool,
     target: FinalTarget,
     revision: i64,
@@ -85,7 +85,7 @@ impl RetryClock {
     }
 }
 
-pub(crate) async fn run(
+pub async fn run(
     pool: SqlitePool,
     place: DataPlace,
     clock: Arc<dyn Clock>,

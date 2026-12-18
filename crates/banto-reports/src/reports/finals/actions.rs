@@ -211,11 +211,7 @@ pub async fn get(
 }
 
 impl FinalService<'_> {
-    pub(crate) async fn status(
-        &self,
-        target: FinalTarget,
-        now: i64,
-    ) -> Result<FinalStatus, BantoError> {
+    pub async fn status(&self, target: FinalTarget, now: i64) -> Result<FinalStatus, BantoError> {
         let key = target.key()?;
         let report = ReportService::new(self.pool.clone())
             .get(key.report_id)
@@ -268,7 +264,7 @@ impl FinalService<'_> {
 }
 
 /// 長い読み出しの時間制限を抜けてから保存する。成功後に再読込の失敗で結果を失わない。
-pub(crate) async fn commit(pool: &SqlitePool, s: FinalSnapshot) -> Result<FinalRow, BantoError> {
+pub async fn commit(pool: &SqlitePool, s: FinalSnapshot) -> Result<FinalRow, BantoError> {
     storage::append(pool, &s, s.revision - 1).await?;
     Ok(summary(&s))
 }

@@ -195,7 +195,7 @@ async fn a_recreated_db_does_not_mix_the_previous_history_into_reused_ids() {
     let (grp, tag_id) = register(&engine).await;
     assert_eq!((grp, tag_id), (old_grp, old_tag), "id が使い回される筋書き");
     let report_id =
-        crate::reports::tests::create_daily_report(&engine.services().pool, &[tag_id]).await;
+        crate::reports::test_support::create_daily_report(&engine.services().pool, &[tag_id]).await;
     assert_eq!(
         values_read(&engine.services().collect, tag_id, report_id).await,
         Vec::<f64>::new(),
@@ -258,7 +258,7 @@ async fn a_pre_v8_store_is_refused_and_the_new_default_leaves_it_alone() {
     let (_, tag_id) = register(&engine).await;
     assert_eq!(tag_id, 1, "旧い保存先と同じ id");
     let report_id =
-        crate::reports::tests::create_daily_report(&engine.services().pool, &[tag_id]).await;
+        crate::reports::test_support::create_daily_report(&engine.services().pool, &[tag_id]).await;
     assert_eq!(
         values_read(&engine.services().collect, tag_id, report_id).await,
         Vec::<f64>::new()

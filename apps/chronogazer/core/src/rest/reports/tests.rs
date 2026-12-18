@@ -1,7 +1,7 @@
 //! `/api/reports/*` の REST の経路（権限・監査・`409`・`422`・`404`・写し・タグの削除の
 //! 拒否）。検証の総当たりは `crate::reports` のテスト。
 
-use crate::reports::tests::fixture_on;
+use crate::reports::test_support::fixture_on;
 use crate::rest::tests::router_with_role_tokens_and_pool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -1034,7 +1034,7 @@ async fn assert_excel_download(api: &Router, viewer: &str, pool: sqlx::SqlitePoo
 
 #[tokio::test]
 async fn report_print_admin_configure_claim_and_finish() {
-    use crate::reports::{tests::valid_payload, ReportService};
+    use crate::reports::{test_support::valid_payload, ReportService};
     let (router, admin, editor, viewer, pool) = router_with_role_tokens_and_pool().await;
     let f = fixture_on(pool.clone()).await;
     let id = ReportService::new(pool.clone())

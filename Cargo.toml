@@ -91,6 +91,7 @@ members = [
     "crates/banto-tstore",
     "crates/banto-tarchive",
     "crates/banto-historian",
+    "crates/banto-reports",
     "crates/banto-collect",
     "crates/banto-tsquery",
     "crates/banto-broker",

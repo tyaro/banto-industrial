@@ -14,9 +14,9 @@ use sqlx::Connection;
 
 use super::*;
 use crate::reports::compute::FixedZone;
-use crate::reports::tests::{fixture, report_payload};
+use crate::reports::test_support::{fixture, report_payload};
 use crate::reports::ReportPayload;
-use crate::test_support::TempDir;
+use tempfile::TempDir;
 
 const DAY: &str = "2026-12-01";
 const JST: i64 = 9 * HOUR_MS;
@@ -185,7 +185,7 @@ impl Env {
             .execute(&f.pool)
             .await
             .unwrap();
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir(&data).unwrap();
         let place = DataPlace::Path(data.clone());
