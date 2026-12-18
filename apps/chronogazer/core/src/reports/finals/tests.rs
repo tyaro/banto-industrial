@@ -420,6 +420,149 @@ async fn sweep_isolates_broken_definition_and_catches_up_across_a_gap_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_delivers_before_old_backlog_and_stops_during_cooldown() {
+    use crate::reports::sweep::sweep_with_pause;
+    use tokio::time::{sleep, timeout, Duration};
+
+    // 新しい 16 日は未完成。17 件目だけは完成できる。1 回目の通知で停止する。
+    let e = Env::setup(None).await;
+    let now = due() + 16 * DAY_MS;
+    e.seal(now).await;
+    let clock = ManualClock::new(now, JST);
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let service = e.service();
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            sweep_with_pause(&service, &clock, &stop, Duration::from_secs(60)),
+            async {
+                loop {
+                    let sent = sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM report_final_notices WHERE sent=1",
+                    )
+                    .fetch_one(&e.pool)
+                    .await
+                    .unwrap();
+                    if sent > 0 {
+                        stop_tx.send(true).unwrap();
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }
+        );
+    })
+    .await
+    .unwrap();
+    assert!(storage::latest(&e.pool, &e.key).await.unwrap().is_none());
+    assert!(!e.reports().await.is_empty());
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_resumes_at_next_candidate_and_retries_old_day_after_sealing() {
+    use crate::reports::sweep::sweep_with_pause;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::{timeout, Duration};
+    struct Count(AtomicUsize);
+    impl banto_tstore::Clock for Count {
+        fn now_ms(&self) -> i64 {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            due() + 17 * DAY_MS
+        }
+        fn utc_offset_ms(&self) -> i64 {
+            JST
+        }
+    }
+    let e = Env::setup(None).await;
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    for sealed in [false, true] {
+        if sealed {
+            e.seal(due() + 17 * DAY_MS).await;
+        }
+        let clock = Count(AtomicUsize::new(0));
+        timeout(
+            Duration::from_secs(10),
+            sweep_with_pause(&e.service(), &clock, &stop, Duration::from_millis(1)),
+        )
+        .await
+        .unwrap();
+        // 締めの境の取得 1 回と 18 期間。再開で新しい 16 期間をやり直さない。
+        assert_eq!(clock.0.load(Ordering::SeqCst), 19);
+        assert_eq!(
+            storage::latest(&e.pool, &e.key).await.unwrap().is_some(),
+            sealed
+        );
+    }
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_retries_unchanged_no_record_then_completes_only_the_resealed_old_day() {
+    use crate::reports::sweep::sweep_with_pause;
+    use tokio::time::Duration;
+
+    let offsets: Vec<_> = (0..18).collect();
+    let e = Env::setup_days(Some(5), &offsets).await;
+    let now = due() + 17 * DAY_MS;
+    assert_eq!(e.seal(now).await.exported.len(), 18);
+    assert_eq!(
+        e.auto(due()).await,
+        CompletionOutcome::Pending(PendingReason::NoRecord)
+    );
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let clock = ManualClock::new(now, JST);
+    for _ in 0..2 {
+        sweep_with_pause(&e.service(), &clock, &stop, Duration::from_millis(1)).await;
+        // どの日も 5 時台の記録が欠けている。期限を過ぎた 11 日は各 1 回だけ通知。
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM report_finals")
+                .fetch_one(&e.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM report_final_notices WHERE revision=0 AND sent=1"
+            )
+            .fetch_one(&e.pool)
+            .await
+            .unwrap(),
+            11
+        );
+    }
+
+    // 2 巡目の後に最古の日だけを補い、元の版が変わった状態で締め直す。
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(e.data.join("20261201-001.sqlite3"));
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO samples_1 (ptime,c1) VALUES (?, 5)")
+        .bind(start() + 5 * HOUR_MS)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let pass = e.seal(now + HOUR_MS).await;
+    assert_eq!(pass.exported.len(), 1);
+    assert_eq!(pass.exported[0].1, 2);
+    clock.set_now_ms(now + HOUR_MS);
+    sweep_with_pause(&e.service(), &clock, &stop, Duration::from_millis(1)).await;
+    let saved = storage::list(&e.pool, e.key.report_id, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].key, e.key);
+    assert!(!saved[0].missing);
+    assert_eq!(
+        e.latest().await.table["pages"][0]["items"][0]["cells"][5]["value"],
+        5.0
+    );
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sweep_waits_for_pass_and_honors_shutdown_with_queued_pass() {
     use crate::reports::sweep::listen;
     let e = Env::setup(None).await;

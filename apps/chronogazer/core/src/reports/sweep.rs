@@ -2,6 +2,7 @@
 //! 作業中に複数回締めた場合も次の 1 回で全期間を見るため、通知をまとめられる。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use banto_historian::{archive::archive_root, events::EventStore};
 use banto_tsquery::TsQuery;
@@ -14,6 +15,8 @@ use super::finals::{storage::FinalKey, FinalService};
 use super::{DEFAULT_FISCAL_YEAR_START_MONTH, KIND_DAILY, KIND_MONTHLY, KIND_YEARLY};
 
 const PAGE: usize = 64;
+const AUTO_BATCH: usize = 16;
+const AUTO_PAUSE: Duration = Duration::from_secs(5);
 
 pub(crate) async fn run(
     pool: SqlitePool,
@@ -71,16 +74,27 @@ pub(super) async fn sweep(
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
 ) {
-    // 1 件ごとに未送信一覧を引き直さず、通知は巡回の最後にまとめる。
+    sweep_with_pause(service, clock, stop, AUTO_PAUSE).await;
+}
+
+pub(super) async fn sweep_with_pause(
+    service: &FinalService<'_>,
+    clock: &dyn Clock,
+    stop: &watch::Receiver<bool>,
+    pause: Duration,
+) {
+    // 長期間の未完成分よりも既存の完成版の見直しを優先する。
+    // この後に新しく完成した版は保存時に照合済みなので、次の巡回から見直す。
     let queue = FinalService {
         events: None,
         ..*service
     };
-    if let Err(error) = complete(&queue, clock, stop).await {
-        eprintln!("banto: 未完成の帳票を検索できません: {error}");
-    }
     if let Err(error) = recheck(&queue, clock, stop).await {
         eprintln!("banto: 見直す帳票を検索できません: {error}");
+    }
+    deliver(service, stop).await;
+    if let Err(error) = complete(service, clock, stop, pause).await {
+        eprintln!("banto: 未完成の帳票を検索できません: {error}");
     }
     if !stopped(stop) {
         deliver(service, stop).await;
@@ -139,7 +153,13 @@ async fn complete(
     service: &FinalService<'_>,
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
+    pause: Duration,
 ) -> Result<(), sqlx::Error> {
+    let queue = FinalService {
+        events: None,
+        ..*service
+    };
+    let mut attempts = 0;
     let now = clock.now_ms();
     // 計算が扱えない時計では、膨大な期間を列挙しない。
     if !(0..LocalDate::new(9002, 1, 1).to_days_since_epoch() * DAY_MS).contains(&now) {
@@ -193,6 +213,18 @@ async fn complete(
                     if done.binary_search(&period).is_ok() {
                         continue;
                     }
+                    // DB のページ数ではなく、全帳票を通した実際の計算依頼数で区切る。
+                    // ここでは接続を持たず、次の期間と反復位置だけを保って再開する。
+                    if attempts == AUTO_BATCH {
+                        deliver(service, stop).await;
+                        let mut halt = stop.clone();
+                        tokio::select! {
+                            biased;
+                            _ = halt.wait_for(|&value| value) => return Ok(()),
+                            _ = tokio::time::sleep(pause) => {}
+                        }
+                        attempts = 0;
+                    }
                     // 長い巡回中に時計が戻っても、開始時刻で 7 日超過を確定しない。
                     // 締めの境も戻ったら未来の候補をまとめて飛ばし、古い未完成分は拾う。
                     let at = clock.now_ms();
@@ -204,7 +236,8 @@ async fn complete(
                             continue 'pages;
                         }
                     }
-                    match service.automatic(id, &period, at).await {
+                    attempts += 1;
+                    match queue.automatic(id, &period, at).await {
                         Ok(super::finals::CompletionOutcome::Ineligible) => break 'pages,
                         Err(error) => eprintln!(
                             "banto: 帳票 {id} {period} の自動完成に失敗しました: {error:?}"
