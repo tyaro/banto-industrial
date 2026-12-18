@@ -4,6 +4,8 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+- ChronoGazer の旧「日報」（`/daily-report`）と `GET /api/collect/daily-report`、Tauri `collect_daily_report` を廃止しました。日報は「帳票」で定義を選んでください。API は `GET /api/reports/{id}/daily?date=YYYY-MM-DD`、Tauri は `reports_daily` を使用します。末尾の集計方法が変わります。[移行手順](apps/chronogazer/README.md#旧日報からの移行)をご確認ください。
+
 - Banto の Rust クレートと `@banto/*` パッケージを v14.0.0 に更新しました。
 
 ## v0.3.0-alpha.9 — 2026-12-18（アルファ）

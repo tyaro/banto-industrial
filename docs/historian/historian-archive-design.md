@@ -99,7 +99,7 @@ ChronoGazer（記録計）が、収集した値を**年単位で**残し、長�
 - タグごとに持つ統計量: 最小・最大・平均・最初・最後・件数（欠測を除く）。
 - **積算**: #1232 の「集計の種類（平均か積算か）」をタグの属性として持つ。カウンタは区間の差分（巻き戻りを考える）、流量などの率は時間で足し合わせた値。属性の置き場は、しきい値と同じく記録計の側の設定（`recorder_tag_settings` の考え方）にするかを実装の時に決める。
 - bool のタグは、区間の中で 1 だった割合と、切り替わりの回数を持つ（運転時間の積算に使える）。
-- 1 時間の集計は、今の日報の読み出しの口（`GET /api/collect/daily-report`、1 時間ごとの最小・最大・平均・件数）の裏づけにも使える。
+- 1 時間の集計は、[帳票](../chronogazer/report-design.md) の日報・月報・年報で `read_rows` を通して使う。
 - 集計も生の値と同じく **tstore のファイル × グループごと**に作り、同じ完了の印の一覧に入れる。同じタグが同じ区間に複数のファイル・グループに現れる（構成の変更の前後など）ので、読む側で合わせられるよう、平均は**和と件数**で持つ（最小・最大・件数・和はそのまま合わせられ、最初・最後は時刻で選ぶ）。
   - この合わせ方が正しいのは、合わせる集計どうしの**生の値の時刻が重ならない**ときだけ。普段は重ならない（構成の変更で分かれたファイルは時刻が前後に並び、タグはその時に 1 つのグループにだけ入る）。重なるのは時計が戻ったときで、**どのファイルどうしでも起こりうる**（例: 12 時に構成を変えて連番のファイルが替わった後に時計が 11 時に戻ると、tstore の書き手は新しい方のファイルに書き続けるので、前のファイルと時刻が重なる。`writer.rs` の `resolve_file` は一番大きい連番を使う。確定した日へ後から書き込まれたとき（§7）も同じ）。そこで、**重なりの扱いはファイルの種類によらず 1 つの規則**にする（§7 の「時刻の重なり」）。
   - そのため、完了の印にはグループごとの `ptime` の最小と最大も残し、重なりを見つけられるようにする。
@@ -347,6 +347,7 @@ tstore は時計が戻ると、過去の時刻を上書きする（壁時計を�
      - **日報**（`collect/daily_report.rs`）: 単位の混ざりの 422（`fromMs`、`DAILY_REPORT_DAY_FIELD`）をやめた。`DailyReportTag` に `unit`（今の単位）と `unitSpans`（保存時の単位の区間、時間の区間の頭の時刻）を足した。画面（`dailyReportLogic.ts` の `dailyReportUnitNotes`）は見出しの単位を応答の今の単位から付け、注記「…値はそのまま集計しています。」を画面に出し、**帳票の「注記」の節にも入れる**（印刷に残る。注記が無ければ節ごと出さない）。
      - 比べ方: 注記の相手は**タグの今の単位**（ペンの上書きではない）。空文字と `null` は同じ「単位なし」（`historyLogic.ts` の `normalizeUnit`・`storedUnitsOtherThan`・`unitMismatchesOf`・`unitMismatchNotes`。トレンドの注記と同じ関数）。
      - 試験: `banto-tsquery` の `tests/archive_binned_stats.rs` の `two_units_in_the_range_are_returned_as_unit_spans`（日の境で単位を変えた 2 日を、置き場なし・tstore・2 段目で、1 区間・日ごと・1 時間・格子にそろわない始めの `read_binned_stats`・`read_binned_min_max` と `read_range` が誤りを返さず値をそのまま返し、t1 の区間が MPa → kPa。1 日だけならその日の単位だけ）、`units.rs` の単体、ChronoGazer の `collect::export::tests::a_unit_changed_between_bins_is_exported_with_the_current_unit_and_unit_spans`（tstore・SQLite を消した後で `raw`・`interval`〔`avg`・`max`〕が 200、見出しの単位は今の `kPa`、区間に MPa・kPa、値は 1 と 2000、空文字の単位は `null`）、`collect::daily_report::tests::a_unit_changed_within_the_day_is_reported_with_unit_spans`、画面の `exportCsv.test.ts`・`dailyReportLogic.test.ts`（印刷の HTML に注記の節）。
+   - **2026-12-18 更新（#1232）**。下記の ④ は旧固定日報の実装記録。現在は `collect/report_reads.rs` の `report_daily` から帳票定義を使って読む。⑤a の保持削除後の比較と読めない元を区別する検証も現行の日報に移した。
    - **読み出し ④ 日報は済**（2026-12-08、`apps/chronogazer/core/src/collect/daily_report.rs`・`apps/chronogazer/src/lib/dailyReport/dailyReportLogic.ts`）:
      - **2 段目も読む**: `CollectorService::daily_report` の `TsQuery` を期間 CSV・トレンドと同じく `with_archive(archive_root(..))`（デスクトップはパス、サービスは握ったフォルダ）にした。1 時間の区間は `read_binned_stats`（③b-3、和は生の値から補償付き）のまま。tstore の SQLite を消した後も、締めた日の日報は同じ値で出る。
      - **読めない 2 段目の元**: `TsQueryError::Archive`、または誤りにならなかった欠測 `BinnedStats::gaps` が空でないときは、空の結果や `unavailable` にせず **422（`fromMs`）**「この日の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため日報を作れません。日付を変えるか、管理者に確認してください」で区別する（期間 CSV〔読み出し ②〕と同じ形、文言もそろえた。#1449 のオーナーのレビューの宿題）。画面は `fromMs` の 422 ならサーバーの文言をそのまま出す（ほかの 422 は今までどおり上限の案内）。記録の無い日は今までどおり `ready` で全部 `null`。
