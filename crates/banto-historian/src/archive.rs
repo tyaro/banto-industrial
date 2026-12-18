@@ -882,6 +882,19 @@ pub async fn run_with_events<S: StoreOwner>(
     clock: Arc<dyn Clock>,
     stop: watch::Receiver<bool>,
 ) {
+    run_with_pass_notifications(collect, events, clock, stop, None).await
+}
+
+/// 起動時を含む全体の巡回と、見送り分を締められた部分巡回の後に知らせる。
+/// 失敗した元があっても他の元は使える。受け手は全体を調べるので、処理中の
+/// 複数の通知は watch でまとめ、締める側では受け手を待たない。
+pub async fn run_with_pass_notifications<S: StoreOwner>(
+    collect: S,
+    events: Option<Arc<EventStore>>,
+    clock: Arc<dyn Clock>,
+    stop: watch::Receiver<bool>,
+    passes: Option<watch::Sender<()>>,
+) {
     let place = collect.data_place();
     run_scheduled(
         place,
@@ -894,6 +907,7 @@ pub async fn run_with_events<S: StoreOwner>(
             deferred_retry: DEFERRED_RETRY,
         },
         stop,
+        passes,
     )
     .await
 }
@@ -919,6 +933,7 @@ pub async fn run_with(
             deferred_retry,
         },
         stop,
+        None,
     )
     .await
 }
@@ -940,6 +955,7 @@ async fn run_scheduled(
         deferred_retry,
     }: Schedule,
     mut stop: watch::Receiver<bool>,
+    passes: Option<watch::Sender<()>>,
 ) {
     let mut last_cutoff: Option<LocalDate> = None;
     let mut retry_at_ms: Option<i64> = None;
@@ -1000,6 +1016,12 @@ async fn run_scheduled(
             deferred = report.deferred;
             deferred_at_ms = (!deferred.is_empty())
                 .then(|| clock.now_ms().saturating_add(after_ms(deferred_retry)));
+            if stop_requested(&stop) {
+                return;
+            }
+            if let Some(tx) = &passes {
+                tx.send_replace(());
+            }
             #[cfg(test)]
             tests::after_pass_hook();
         } else if !deferred.is_empty() && retry_due(deferred_at_ms, clock.now_ms(), deferred_retry)
@@ -1024,6 +1046,16 @@ async fn run_scheduled(
                 // 再巡回より後ろへずらさない（早い方を残す）。
                 let new_at = clock.now_ms().saturating_add(after_ms(retry_after));
                 retry_at_ms = Some(retry_at_ms.map_or(new_at, |at| at.min(new_at)));
+            }
+            // まだ書き手が開いたままの間は、5 分ごとに全体を再計算させない。
+            if stop_requested(&stop) {
+                return;
+            }
+            if let Some(tx) = passes
+                .as_ref()
+                .filter(|_| !report.exported.is_empty() || report.up_to_date > 0)
+            {
+                tx.send_replace(());
             }
             deferred = report.deferred;
             deferred_at_ms = (!deferred.is_empty())

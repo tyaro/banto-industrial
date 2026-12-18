@@ -1474,7 +1474,7 @@ impl OpenedEngine {
             collect_data_dir,
             cfg.drivers.clone(),
             service_data_dir,
-            clock,
+            clock.clone(),
             event_history,
         );
 
@@ -1506,18 +1506,29 @@ impl OpenedEngine {
         // `archive` を作る）でも同じに起こす（`banto_historian::archive::archive_root`）。
         let archive = {
             let collect = collect.clone();
+            let pool = pool.clone();
             let events = match collect.event_history() {
                 CollectorEvents::Historian(writer) => Some(writer.store().clone()),
                 CollectorEvents::Legacy | CollectorEvents::Unavailable => None,
             };
-            Some(Arc::new(spawn_retention(&instance_lock, move |stop| {
-                banto_historian::archive::run_with_events(
-                    collect,
-                    events,
-                    Arc::new(banto_tstore::SystemClock),
-                    stop,
-                )
-            })))
+            // #1232 段 4c。締めを帳票の計算待ちにせず、終了時は両方が終わるまで
+            // 同じ排他と pool を保持する。起動直後の巡回より先に受け口を作る。
+            Some(Arc::new(spawn_retention(
+                &instance_lock,
+                move |stop| async move {
+                    let (tx, passes) = tokio::sync::watch::channel(());
+                    tokio::join!(
+                        banto_historian::archive::run_with_pass_notifications(
+                            collect,
+                            events.clone(),
+                            clock.clone(),
+                            stop.clone(),
+                            Some(tx),
+                        ),
+                        crate::reports::sweep::run(pool, event_place, events, clock, passes, stop),
+                    );
+                },
+            )))
         };
 
         // #392 B2-1: この PC からの接続（`localDesktop`）の発行の形。常時の listener を
@@ -2732,6 +2743,75 @@ mod tests {
             .await
             .expect("タグ")
             .id
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_archive_pass_rechecks_finals_and_delivers_queued_report_notices() {
+        use banto_tsquery::{SourceRead, SourceVersion, UsedSource, UsedSources, UsedWindow};
+        use banto_tstore::Clock;
+        let dir = TempDir::new();
+        let opened = EngineRuntime::open(config(dir.path(), EngineListen::Disabled))
+            .await
+            .unwrap();
+        // 過去の UTC 日を使った完成版。定義も元ファイルも既に消えている。
+        let end = 86_400_000;
+        let sources = UsedSources {
+            windows: vec![UsedWindow {
+                start_ms: 0,
+                end_ms: end,
+                group_keys: vec!["line".into()],
+                sources: vec![UsedSource {
+                    name: "19700101-001".into(),
+                    file_id: None,
+                    created_at_ms: Some(0),
+                    group_keys: vec!["line".into()],
+                    read: SourceRead::Archive {
+                        source_version: SourceVersion::DataVersion(1),
+                        generation: 1,
+                    },
+                }],
+            }],
+        };
+        sqlx::query(
+            "INSERT INTO report_finals
+             (report_id, kind, period, revision, definition_revision, from_ms, to_ms,
+              utc_offset_ms, created_at_ms, actor, automatic, missing, definition_json, table_json, sources_json)
+             VALUES (1,'daily','1970-01-01',1,1,0,?,0,?,'system',1,0,'{}','{}',?)",
+        )
+        .bind(end)
+        .bind(end + 3_600_000)
+        .bind(serde_json::to_string(&sources).unwrap())
+        .execute(opened.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO report_final_notices (report_id,kind,period,revision,at_ms,message)
+             VALUES (2,'daily','1970-01-02',0,?,'前回の未送信分')",
+        )
+        .bind(banto_tstore::SystemClock.now_ms())
+        .execute(opened.pool())
+        .await
+        .unwrap();
+        let engine = opened.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let sent: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM report_final_notices WHERE sent=1 AND
+                     ((report_id=1 AND revision=1 AND changes_json IS NOT NULL) OR
+                      (report_id=2 AND revision=0))",
+                )
+                .fetch_one(&engine.services().pool)
+                .await
+                .unwrap();
+                if sent == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("起動時の締め後に完成版の印と未送信分を H2 へ送る");
+        assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
