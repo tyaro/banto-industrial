@@ -86,6 +86,10 @@ use crate::reports::compute::{
     daily, monthly, yearly, DailyReportTable, LocalZone, MonthlyReportTable, ReportComputeError,
     SystemZone, YearlyReportTable,
 };
+use crate::reports::finals::{
+    actions::{self, CompleteRequest, FinalRow, FinalStatus, FinalTarget},
+    FinalService, ManualCompletion,
+};
 use crate::reports::{KIND_MONTHLY, KIND_YEARLY};
 use banto_historian::archive::archive_root;
 
@@ -580,6 +584,72 @@ impl CollectorService {
             },
         )
         .await
+    }
+
+    /// 自動完成や通知予約を伴わない、手動操作の可否の確認。
+    pub async fn report_final_status(
+        &self,
+        target: FinalTarget,
+    ) -> Result<FinalStatus, BantoError> {
+        let (now, zone) = self.report_clock();
+        self.run_report(
+            "帳票の完成判定",
+            ReportComputeError::unreadable_error,
+            move |pool, query| async move {
+                FinalService {
+                    pool: &pool,
+                    query: &query,
+                    events: None,
+                    zone: &*zone,
+                }
+                .status(target, now)
+                .await
+                .map_err(ReportComputeError::Request)
+            },
+        )
+        .await
+    }
+
+    /// 呼び出し側で editor 以上を確認し、認証結果から得た操作者を渡す。
+    /// 時間制限を掛けるのは読み出しまで。中断した計算が後で完成版を書き込むことはない。
+    pub(crate) async fn report_complete(
+        &self,
+        request: CompleteRequest,
+        actor: String,
+        role: crate::users::Role,
+    ) -> Result<FinalRow, BantoError> {
+        let (now, zone) = self.report_clock();
+        let snapshot = self
+            .run_report(
+                "帳票の完成",
+                ReportComputeError::unreadable_error,
+                move |pool, query| async move {
+                    FinalService {
+                        pool: &pool,
+                        query: &query,
+                        events: None,
+                        zone: &*zone,
+                    }
+                    .manual_snapshot(
+                        request.report_id,
+                        &request.period,
+                        now,
+                        ManualCompletion {
+                            actor: &actor,
+                            role,
+                            reason: &request.reason,
+                            expected_revision: request.expected_revision,
+                            expected_definition_revision: request.expected_definition_revision,
+                            kind: &request.kind,
+                            accept_missing: request.accept_missing,
+                        },
+                    )
+                    .await
+                    .map_err(ReportComputeError::Request)
+                },
+            )
+            .await?;
+        actions::commit(&self.inner.ctx.pool, snapshot).await
     }
 
     /// 帳票の計算 3 種の共通の外側。長い読み出しの絞りを通し、[`ReportComputeError`] を
