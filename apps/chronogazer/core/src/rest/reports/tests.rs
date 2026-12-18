@@ -767,6 +767,38 @@ async fn report_finals_allow_reads_but_reject_viewer_grant_and_config_key() {
         .await
         .unwrap()
         .key;
+    // 同じ LocalDesktop の管理者でもサーバーが共通認証参加版なら印刷できない。
+    let joined = crate::rest::report_print::router(
+        pool.clone(),
+        crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone())),
+        auth.clone(),
+    )
+    .layer(axum::Extension(crate::rest::actor::Joined(true)));
+    assert_eq!(
+        send(&router, "GET", "/api/report-print", &local, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    for (method, path, body) in [
+        ("GET", "/api/report-print", None),
+        ("PUT", "/api/report-print/1", Some(json!({"printer":"A"}))),
+        (
+            "POST",
+            "/api/report-print/claim",
+            Some(json!({"printer":"A"})),
+        ),
+        (
+            "POST",
+            "/api/report-print/1/finish",
+            Some(json!({"token":"x","submitted":true})),
+        ),
+    ] {
+        assert_eq!(
+            send(&joined, method, path, &local, body).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
     let body = json!({"reportId":1,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"acceptMissing":true,"confirmationId":"stale","reason":"確認"});
     for token in [&viewer, &local, &key] {
         assert_eq!(

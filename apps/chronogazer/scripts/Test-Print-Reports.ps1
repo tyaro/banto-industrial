@@ -40,7 +40,7 @@ function Invoke-ReportApi($Client, $Path, $Payload = $null, [switch]$Excel) {
 }
 
 function Get-ReportPrinter([string]$Name) {
-    if ($case -eq 'changedPort') { return "$Name on Ne05:" }
+    if ($case -eq 'beforeClaim' -or ($case -eq 'changedPort' -and $claims -gt 0)) { return "$Name on Ne05:" }
     return "$Name on Ne04:"
 }
 
@@ -87,12 +87,16 @@ foreach ($url in @('https://example.com', 'http://127.0.0.1@host', 'http://127.0
     Assert-Condition $denied $url
 }
 
-foreach ($case in @('empty', 'success', 'wrongJob', 'rebuild', 'changedPort', 'wrongPort', 'printError', 'lostAck')) {
+foreach ($case in @('beforeClaim', 'empty', 'success', 'wrongJob', 'rebuild', 'changedPort', 'wrongPort', 'printError', 'lostAck')) {
     $downloads = $claims = $finishes = $sent = $closed = $quit = 0
     $opened = $result = $null
     $failed = $disabled = $false
     try { Invoke-ReportPoll $null '事務所' '事務所 on Ne04:' } catch { $failed = $true }
     Assert-Condition ($failed -eq ($case -notin 'empty','success')) "$case 終了"
+    if ($case -eq 'beforeClaim') {
+        Assert-Condition ($claims -eq 0 -and $downloads -eq 0 -and $finishes -eq 0 -and $sent -eq 0) "$case 印刷待ちは未取得"
+        continue
+    }
     Assert-Condition ($claims -eq 1) "$case 取得回数"
     Assert-Condition ($sent -eq [int]($case -in 'success','printError','lostAck')) "$case 送信回数"
     Assert-Condition ($finishes -eq [int]($case -ne 'empty')) "$case 完了通知回数"

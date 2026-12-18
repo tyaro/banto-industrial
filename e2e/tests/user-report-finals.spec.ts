@@ -78,6 +78,25 @@ test.beforeEach(async ({ page }) => {
 	});
 });
 
+test('共通認証参加版では自動印刷の制限理由を案内し、設定を取得しない', async ({ page }) => {
+	await page.route('**/api/auth/status', async (route) => {
+		const response = await route.fetch();
+		await route.fulfill({
+			response,
+			json: { ...(await response.json()), userManagement: { name: 'Hub' } }
+		});
+	});
+	let requests = 0;
+	await page.route('**/api/report-print', (route) => {
+		requests++;
+		return route.abort();
+	});
+	await page.goto('/reports');
+	await expect(page.getByText(/印刷補助に必要なローカルログイン/)).toBeVisible();
+	await expect(page.getByText('自動印刷の設定と履歴')).toHaveCount(0);
+	expect(requests).toBe(0);
+});
+
 test('帳票ごとに印刷先を設定・変更・解除し、失敗と結果未確認を区別する', async ({ page }) => {
 	const report = { id: 7, name: row.name, kind: target.kind, enabled: true, itemCount: 1 };
 	let printer: string | null = null;

@@ -26,9 +26,6 @@ fn authorize(session: &FreeTrendActor) -> Result<(), BantoError> {
         FreeTrendActor::Account {
             role: Role::Admin, ..
         }
-        | FreeTrendActor::Subject {
-            role: Role::Admin, ..
-        }
         | FreeTrendActor::LocalDesktop { role: Role::Admin } => Ok(()),
         _ => Err(BantoError::Forbidden),
     }
@@ -136,6 +133,18 @@ async fn finish(
     Ok(Json(()))
 }
 
+/// 印刷補助はローカルログイン専用。参加版では LocalDesktop の grant でも扱わない。
+async fn require_local(
+    axum::Extension(joined): axum::Extension<super::actor::Joined>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Result<axum::response::Response, ApiError> {
+    if joined.0 {
+        return Err(BantoError::Forbidden.into());
+    }
+    Ok(next.run(request).await)
+}
+
 pub(super) fn router(pool: SqlitePool, audit: AuditLogService, auth: AuthState) -> Router {
     Router::new()
         .route("/api/report-print", get(overview))
@@ -143,5 +152,6 @@ pub(super) fn router(pool: SqlitePool, audit: AuditLogService, auth: AuthState) 
         .route("/api/report-print/claim", post(claim))
         .route("/api/report-print/{id}/finish", post(finish))
         .with_state((pool, audit))
+        .layer(middleware::from_fn(require_local))
         .layer(middleware::from_fn_with_state(auth, require_auth))
 }

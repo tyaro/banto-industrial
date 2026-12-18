@@ -105,6 +105,34 @@ export class ChronoGazerRegistry {
 	integrations: TagIntegration[] = [];
 	displayGroups: DisplayGroup[] = seedDisplayGroups();
 	reports: Report[] = [];
+	private readonly printers = new Map<number, string>();
+
+	printOverview() {
+		return {
+			settings: Array.from(this.printers, ([reportId, printer]) => ({ reportId, printer })),
+			jobs: []
+		};
+	}
+
+	configurePrint(id: number, printer: unknown) {
+		this.report(id);
+		if (printer === null) {
+			this.printers.delete(id);
+			return;
+		}
+		if (
+			typeof printer !== 'string' ||
+			!printer ||
+			printer !== printer.trim() ||
+			Array.from(printer).length > 255 ||
+			/\p{Cc}/u.test(printer)
+		) {
+			throw new DemoValidationError([
+				{ field: 'printer', message: 'プリンター名を1〜255文字で指定してください' }
+			]);
+		}
+		this.printers.set(id, printer);
+	}
 	readonly drivers: DriverInfo[] = demoDrivers();
 	#nextConnectionId = 1 + Math.max(0, ...this.connections.map((c) => c.id));
 	#nextGroupId = 1 + Math.max(0, ...this.groups.map((g) => g.id));
@@ -720,6 +748,7 @@ export class ChronoGazerRegistry {
 
 	deleteReport(id: number): void {
 		this.report(id);
+		this.printers.delete(id);
 		this.reports = this.reports.filter((r) => r.id !== id);
 	}
 

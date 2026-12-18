@@ -89,6 +89,7 @@ function Send-ReportWorkbook($File, $Name, $FullName, [ref]$Sent) {
 }
 
 function Invoke-ReportPoll($Client, $Name, $FullName) {
+    if ((Get-ReportPrinter $Name) -cne $FullName) { throw '印刷先が変わったため、印刷待ちを取得せず停止します。' }
     $claim = Invoke-ReportApi $Client '/api/report-print/claim' @{ printer = $Name }
     if ($null -eq $claim) { return }
     $job = $claim.job

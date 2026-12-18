@@ -3470,6 +3470,9 @@ async fn reports_final_status(
 async fn reports_print_overview(
     state: State<'_, AppState>,
 ) -> Result<chronogazer_core::reports::print::Overview, BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let (_, actor) = trend_session(&state, report_print::RESOURCE).await?;
     report_print::overview_as(&state.services.pool, &actor).await
 }
@@ -3501,6 +3504,9 @@ async fn reports_print_configure_body(
     report_id: i64,
     printer: Option<&str>,
 ) -> Result<(), BantoError> {
+    if state.services.joiner.is_some() {
+        return Err(BantoError::Forbidden);
+    }
     let (identity, actor) = trend_session(state, report_print::RESOURCE).await?;
     report_print::configure_as(
         &state.services.pool,
@@ -6199,6 +6205,10 @@ mod tests {
         assert_eq!(resolved.kind, Some("account"));
         let user = resolved.identity.unwrap();
         assert_eq!(user.account_id.as_deref(), Some(sub.as_str()));
+        assert!(matches!(
+            reports_print_configure_body(&state, 999, Some("事務所")).await,
+            Err(BantoError::Forbidden)
+        ));
         assert!(user.permissions.unwrap().is_empty());
         assert_eq!(
             user.identity_link.unwrap().state,
