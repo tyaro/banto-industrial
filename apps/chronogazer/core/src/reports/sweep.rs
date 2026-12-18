@@ -149,6 +149,23 @@ fn periods(
     })
 }
 
+// 日報は今回の締めから 7 日超過の初日までの 8 回分。月報・年報は直近 1 回分。
+// 境は巡回開始時に固定し、巡回中に日付が変わっても重複や取りこぼしを作らない。
+fn priority_start(kind: &str, fiscal: u32, until: LocalDate) -> LocalDate {
+    match kind {
+        KIND_DAILY => LocalDate::from_epoch_ms((until.to_days_since_epoch() - 8) * DAY_MS, 0),
+        KIND_MONTHLY => {
+            let previous = LocalDate::from_epoch_ms(
+                (LocalDate::new(until.year, until.month, 1).to_days_since_epoch() - 1) * DAY_MS,
+                0,
+            );
+            LocalDate::new(previous.year, previous.month, 1)
+        }
+        KIND_YEARLY => LocalDate::new(until.year - i32::from(until.month < fiscal) - 1, fiscal, 1),
+        _ => until,
+    }
+}
+
 async fn complete(
     service: &FinalService<'_>,
     clock: &dyn Clock,
@@ -159,93 +176,108 @@ async fn complete(
         events: None,
         ..*service
     };
-    let mut attempts = 0;
     let now = clock.now_ms();
     // 計算が扱えない時計では、膨大な期間を列挙しない。
     if !(0..LocalDate::new(9002, 1, 1).to_days_since_epoch() * DAY_MS).contains(&now) {
         return Ok(());
     }
-    let mut until = cutoff(service.zone, now);
-    let mut cursor = 0_i64;
-    while !stopped(stop) {
-        let rows: Vec<(i64, String, Option<i64>, Option<i64>)> = sqlx::query_as(
-            "SELECT id,kind,fiscal_year_start_month,unixepoch(created_at)*1000
+    let initial = cutoff(service.zone, now);
+    let mut until = initial;
+    // 全定義の直近分を先に回し、過去分だけに待ち時間を設ける。
+    for recent in [true, false] {
+        let mut attempts = 0;
+        let mut cursor = 0_i64;
+        while !stopped(stop) {
+            let rows: Vec<(i64, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT id,kind,fiscal_year_start_month,unixepoch(created_at)*1000
              FROM reports WHERE enabled=1 AND id>? ORDER BY id LIMIT ?",
-        )
-        .bind(cursor)
-        .bind(PAGE as i64)
-        .fetch_all(service.pool)
-        .await?;
-        if rows.is_empty() {
-            break;
-        }
-        for (id, kind, fiscal, created) in rows {
-            if stopped(stop) {
-                return Ok(());
+            )
+            .bind(cursor)
+            .bind(PAGE as i64)
+            .fetch_all(service.pool)
+            .await?;
+            if rows.is_empty() {
+                break;
             }
-            cursor = id;
-            let Some(created) = created.filter(|&t| t >= 0 && t <= now) else {
-                continue;
-            };
-            let first = LocalDate::from_epoch_ms(created, service.zone.offset_at_ms(created));
-            let fiscal = fiscal.unwrap_or(DEFAULT_FISCAL_YEAR_START_MONTH) as u32;
-            let mut candidates = periods(&kind, fiscal, first, until);
-            'pages: while !stopped(stop) {
-                let page: Vec<_> = candidates.by_ref().take(PAGE).collect();
-                let (Some(newest), Some(oldest)) = (page.first(), page.last()) else {
-                    break;
+            for (id, kind, fiscal, created) in rows {
+                if stopped(stop) {
+                    return Ok(());
+                }
+                cursor = id;
+                let Some(created) = created.filter(|&t| t >= 0 && t <= now) else {
+                    continue;
                 };
-                // 既存の版は表や使用元の JSON を開かずに飛ばす。計算中は接続を保持しない。
-                let done: Vec<String> = sqlx::query_scalar(
-                    "SELECT DISTINCT period FROM report_finals
+                let first = LocalDate::from_epoch_ms(created, service.zone.offset_at_ms(created));
+                let fiscal = fiscal.unwrap_or(DEFAULT_FISCAL_YEAR_START_MONTH) as u32;
+                let split = priority_start(&kind, fiscal, initial);
+                let first = if recent { first.max(split) } else { first };
+                let upper = |end: LocalDate| if recent { end } else { end.min(split) };
+                let mut candidates = periods(&kind, fiscal, first, upper(until));
+                'pages: while !stopped(stop) {
+                    let page: Vec<_> = candidates.by_ref().take(PAGE).collect();
+                    let (Some(newest), Some(oldest)) = (page.first(), page.last()) else {
+                        break;
+                    };
+                    // 既存の版は表や使用元の JSON を開かずに飛ばす。計算中は接続を保持しない。
+                    let done: Vec<String> = sqlx::query_scalar(
+                        "SELECT DISTINCT period FROM report_finals
                      WHERE report_id=? AND kind=? AND period BETWEEN ? AND ? ORDER BY period",
-                )
-                .bind(id)
-                .bind(&kind)
-                .bind(oldest)
-                .bind(newest)
-                .fetch_all(service.pool)
-                .await?;
-                for period in page {
-                    if stopped(stop) {
-                        return Ok(());
-                    }
-                    if done.binary_search(&period).is_ok() {
-                        continue;
-                    }
-                    // DB のページ数ではなく、全帳票を通した実際の計算依頼数で区切る。
-                    // ここでは接続を持たず、次の期間と反復位置だけを保って再開する。
-                    if attempts == AUTO_BATCH {
-                        deliver(service, stop).await;
-                        let mut halt = stop.clone();
-                        tokio::select! {
-                            biased;
-                            _ = halt.wait_for(|&value| value) => return Ok(()),
-                            _ = tokio::time::sleep(pause) => {}
+                    )
+                    .bind(id)
+                    .bind(&kind)
+                    .bind(oldest)
+                    .bind(newest)
+                    .fetch_all(service.pool)
+                    .await?;
+                    for period in page {
+                        if stopped(stop) {
+                            return Ok(());
                         }
-                        attempts = 0;
-                    }
-                    // 長い巡回中に時計が戻っても、開始時刻で 7 日超過を確定しない。
-                    // 締めの境も戻ったら未来の候補をまとめて飛ばし、古い未完成分は拾う。
-                    let at = clock.now_ms();
-                    if at < now {
-                        let revised = cutoff(service.zone, at.max(0));
-                        if revised < until {
-                            until = revised;
-                            candidates = periods(&kind, fiscal, first, until);
-                            continue 'pages;
+                        if done.binary_search(&period).is_ok() {
+                            continue;
                         }
-                    }
-                    attempts += 1;
-                    match queue.automatic(id, &period, at).await {
-                        Ok(super::finals::CompletionOutcome::Ineligible) => break 'pages,
-                        Err(error) => eprintln!(
-                            "banto: 帳票 {id} {period} の自動完成に失敗しました: {error:?}"
-                        ),
-                        _ => {}
+                        // DB のページ数ではなく、全帳票を通した実際の計算依頼数で区切る。
+                        // ここでは接続を持たず、次の期間と反復位置だけを保って再開する。
+                        if attempts == AUTO_BATCH {
+                            deliver(service, stop).await;
+                            if stopped(stop) {
+                                return Ok(());
+                            }
+                            if !recent {
+                                let mut halt = stop.clone();
+                                tokio::select! {
+                                    biased;
+                                    _ = halt.wait_for(|&value| value) => return Ok(()),
+                                    _ = tokio::time::sleep(pause) => {}
+                                }
+                            }
+                            attempts = 0;
+                        }
+                        // 長い巡回中に時計が戻っても、開始時刻で 7 日超過を確定しない。
+                        // 締めの境も戻ったら未来の候補をまとめて飛ばし、古い未完成分は拾う。
+                        let at = clock.now_ms();
+                        if at < now {
+                            let revised = cutoff(service.zone, at.max(0));
+                            if revised < until {
+                                until = revised;
+                                candidates = periods(&kind, fiscal, first, upper(until));
+                                continue 'pages;
+                            }
+                        }
+                        attempts += 1;
+                        match queue.automatic(id, &period, at).await {
+                            Ok(super::finals::CompletionOutcome::Ineligible) => break 'pages,
+                            Err(error) => eprintln!(
+                                "banto: 帳票 {id} {period} の自動完成に失敗しました: {error:?}"
+                            ),
+                            _ => {}
+                        }
                     }
                 }
             }
+        }
+        if recent {
+            deliver(service, stop).await;
         }
     }
     Ok(())

@@ -424,9 +424,9 @@ async fn sweep_delivers_before_old_backlog_and_stops_during_cooldown() {
     use crate::reports::sweep::sweep_with_pause;
     use tokio::time::{sleep, timeout, Duration};
 
-    // 新しい 16 日は未完成。17 件目だけは完成できる。1 回目の通知で停止する。
+    // 直近 8 日と過去 16 日は未完成。25 件目だけは完成できる。過去分の最初の休止で停止する。
     let e = Env::setup(None).await;
-    let now = due() + 16 * DAY_MS;
+    let now = due() + 24 * DAY_MS;
     e.seal(now).await;
     let clock = ManualClock::new(now, JST);
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
@@ -442,7 +442,7 @@ async fn sweep_delivers_before_old_backlog_and_stops_during_cooldown() {
                     .fetch_one(&e.pool)
                     .await
                     .unwrap();
-                    if sent > 0 {
+                    if sent == 17 {
                         stop_tx.send(true).unwrap();
                         break;
                     }
@@ -459,6 +459,76 @@ async fn sweep_delivers_before_old_backlog_and_stops_during_cooldown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_prioritizes_next_report_and_its_seven_day_notice_before_backlog_pause() {
+    use crate::reports::sweep::sweep_with_pause;
+    use tokio::time::{sleep, timeout, Duration};
+    let mut e = Env::setup(None).await;
+    let now = due();
+    e.seal(now).await;
+    // 先頭は 1000 日分、2 番目は 8 日分。12/1 だけに締めた記録がある。
+    e.payload.name = "次の日報".into();
+    let second = ReportService::new(e.pool.clone())
+        .create(&e.payload)
+        .await
+        .unwrap();
+    for (id, days) in [(e.key.report_id, 999), (second.id, 7)] {
+        sqlx::query("UPDATE reports SET created_at=datetime(?, 'unixepoch') WHERE id=?")
+            .bind((start() - days * DAY_MS) / 1000)
+            .bind(id)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+    let clock = ManualClock::new(now, JST);
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let service = e.service();
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            sweep_with_pause(&service, &clock, &stop, Duration::from_secs(60)),
+            async {
+                loop {
+                    let sent = sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM report_final_notices WHERE report_id=? AND sent=1",
+                    )
+                    .bind(e.key.report_id)
+                    .fetch_one(&e.pool)
+                    .await
+                    .unwrap();
+                    if sent >= 17 {
+                        stop_tx.send(true).unwrap();
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }
+        );
+    })
+    .await
+    .unwrap();
+    let second_key = FinalKey {
+        report_id: second.id,
+        ..e.key.clone()
+    };
+    assert_eq!(
+        storage::latest(&e.pool, &second_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    let periods: Vec<String> = sqlx::query_scalar(
+        "SELECT period FROM report_final_notices WHERE report_id=? AND revision=0 AND sent=1",
+    )
+    .bind(second.id)
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(periods, ["2026-11-24"]);
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sweep_resumes_at_next_candidate_and_retries_old_day_after_sealing() {
     use crate::reports::sweep::sweep_with_pause;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -467,7 +537,7 @@ async fn sweep_resumes_at_next_candidate_and_retries_old_day_after_sealing() {
     impl banto_tstore::Clock for Count {
         fn now_ms(&self) -> i64 {
             self.0.fetch_add(1, Ordering::SeqCst);
-            due() + 17 * DAY_MS
+            due() + 25 * DAY_MS
         }
         fn utc_offset_ms(&self) -> i64 {
             JST
@@ -477,7 +547,7 @@ async fn sweep_resumes_at_next_candidate_and_retries_old_day_after_sealing() {
     let (_tx, stop) = tokio::sync::watch::channel(false);
     for sealed in [false, true] {
         if sealed {
-            e.seal(due() + 17 * DAY_MS).await;
+            e.seal(due() + 25 * DAY_MS).await;
         }
         let clock = Count(AtomicUsize::new(0));
         timeout(
@@ -486,8 +556,8 @@ async fn sweep_resumes_at_next_candidate_and_retries_old_day_after_sealing() {
         )
         .await
         .unwrap();
-        // 締めの境の取得 1 回と 18 期間。再開で新しい 16 期間をやり直さない。
-        assert_eq!(clock.0.load(Ordering::SeqCst), 19);
+        // 締めの境の取得 1 回と 26 期間。再開で直近 8 日と過去 16 日をやり直さない。
+        assert_eq!(clock.0.load(Ordering::SeqCst), 27);
         assert_eq!(
             storage::latest(&e.pool, &e.key).await.unwrap().is_some(),
             sealed

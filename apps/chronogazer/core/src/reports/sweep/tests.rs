@@ -2,6 +2,27 @@ use super::*;
 use crate::reports::compute::FixedZone;
 
 #[test]
+fn priority_covers_eight_daily_periods_or_one_closed_month_or_year() {
+    let jan = LocalDate::new(2027, 1, 1);
+    assert_eq!(
+        priority_start(KIND_DAILY, 4, jan),
+        LocalDate::new(2026, 12, 24)
+    );
+    assert_eq!(
+        priority_start(KIND_MONTHLY, 4, jan),
+        LocalDate::new(2026, 12, 1)
+    );
+    assert_eq!(
+        priority_start(KIND_YEARLY, 4, jan),
+        LocalDate::new(2025, 4, 1)
+    );
+    assert_eq!(
+        priority_start(KIND_YEARLY, 4, LocalDate::new(2027, 4, 1)),
+        LocalDate::new(2026, 4, 1)
+    );
+}
+
+#[test]
 fn next_local_one_is_inclusive_for_leap_day_month_and_fiscal_year() {
     let zone = FixedZone(9 * HOUR_MS);
     let day = LocalDate::new(2024, 3, 1);
