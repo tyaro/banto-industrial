@@ -24,7 +24,6 @@ use banto_tags::{
     TagInput, TagService,
 };
 use banto_tstore::{list_data_files, TsReader};
-use chronogazer_core::collect::{CollectEventRow, CollectorService, EventPage, Readout};
 use chronogazer_core::db::{init_db, Db};
 use chronogazer_core::endpoint::read_endpoint;
 use chronogazer_core::settings::SettingsService;
@@ -453,18 +452,30 @@ async fn prepare_root_db(layout: &DataLayout, plc_port: Option<u16>) {
 }
 
 async fn latest_event(layout: &DataLayout) -> Option<String> {
-    let pool = init_db(layout.db_path()).await.expect("開き直す");
-    let reader = CollectorService::new(
-        pool.clone(),
-        layout.store_dir(),
-        chronogazer_core::engine::EngineConfig::builtin_drivers(),
-    );
-    let rows: Vec<CollectEventRow> = match reader.events(EventPage::default()).await {
-        Readout::Ready { data } => data.rows,
-        other => panic!("イベントが読めない: {}", other.as_str()),
-    };
-    pool.close().await;
-    rows.first().map(|row| row.kind.clone())
+    use banto_historian::events::{EVENTS_DB_FILE, EVENTS_DIR};
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+    use sqlx::Connection;
+
+    // 正常停止を観測するため、正本を新しい run として開かずに読み取り専用で読む。
+    let path = layout.store_dir().join(EVENTS_DIR).join(EVENTS_DB_FILE);
+    let mut conn =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path).read_only(true))
+            .await
+            .expect("出来事の正本を開き直す");
+    let runs: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(CASE WHEN closed_at_ms IS NOT NULL AND abnormal_found_at_ms IS NULL THEN 1 END) FROM event_runs",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .expect("run の正常終了を確認できる");
+    assert_eq!(runs, (1, 1));
+    let kind =
+        sqlx::query_scalar("SELECT kind FROM events ORDER BY time_ms DESC, seq DESC LIMIT 1")
+            .fetch_optional(&mut conn)
+            .await
+            .expect("イベントが読める");
+    conn.close().await.expect("出来事の正本を閉じる");
+    kind
 }
 
 async fn stored_row_count(layout: &DataLayout) -> usize {
