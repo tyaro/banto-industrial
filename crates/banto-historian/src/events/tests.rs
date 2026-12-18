@@ -8,6 +8,7 @@ use banto_tstore::ManualClock;
 use super::*;
 use crate::test_support::{held_data, modes};
 
+mod alarm;
 mod reading;
 
 const MIN: i64 = 60_000;
@@ -1215,20 +1216,20 @@ async fn an_unknown_version_is_refused_without_touching_the_file() {
     let store = open(temp.path(), &clock).await;
     append_ok(&store, &event("a", T0)).await;
     store.close().await.unwrap();
-    with_raw(temp.path(), "PRAGMA user_version = 2").await;
+    with_raw(temp.path(), "PRAGMA user_version = 3").await;
     let before = std::fs::read(db_path(temp.path())).unwrap();
     for _ in 0..2 {
         assert!(matches!(
             open_at(temp.path(), &clock).await,
             Err(EventStoreError::UnsupportedVersion {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: 2
             })
         ));
     }
     assert!(std::fs::read(db_path(temp.path())).unwrap() == before);
     // 断った後は排他も残らない。
-    with_raw(temp.path(), "PRAGMA user_version = 1").await;
+    with_raw(temp.path(), "PRAGMA user_version = 2").await;
     open(temp.path(), &clock).await.close().await.unwrap();
 }
 

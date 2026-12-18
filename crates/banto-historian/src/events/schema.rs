@@ -7,7 +7,15 @@ use sqlx::Row;
 use super::EventStoreError;
 
 /// `PRAGMA user_version` に書く形式の版。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+
+// 同じ通番の空ページ同士でも古い応答を断る。復元後の共通部分は events に再度書かれない
+// ので、次の欠けを挟む直前の日を正本の挿入順から推測せず、履歴ごとに持つ。
+const UPGRADE_V2: &str = "
+ALTER TABLE event_feeds ADD COLUMN page_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE event_feeds ADD COLUMN last_event_day TEXT;
+PRAGMA user_version = 2;
+";
 
 /// 版 1 の表・索引・トリガ。
 ///
@@ -178,7 +186,7 @@ pub(super) const OBJECTS_V1: [&str; 25] = [
     "events_replaced",
 ];
 
-/// 空なら作り、版 1 ならそのまま使う。正本の id を返す。呼ぶ側の `BEGIN IMMEDIATE` の中で呼ぶ。
+/// 空なら作り、版 1 なら版 2 に移行する。正本の id を返す。呼ぶ側の `BEGIN IMMEDIATE` の中で呼ぶ。
 /// 知らない版・別の DB・物の欠けは、何も変えずに誤りを返す。
 pub(super) async fn create_or_check(
     conn: &mut SqliteConnection,
@@ -212,7 +220,7 @@ pub(super) async fn create_or_check(
                 "形式の版が無いのに表があります（出来事の置き場ではない DB）".into(),
             ))
         }
-        SCHEMA_VERSION => {
+        1 | SCHEMA_VERSION => {
             if let Some(missing) = OBJECTS_V1.iter().find(|o| !names.iter().any(|n| n == *o)) {
                 return Err(EventStoreError::Corrupt(format!("{missing} がありません")));
             }
@@ -223,6 +231,21 @@ pub(super) async fn create_or_check(
                 supported: SCHEMA_VERSION,
             })
         }
+    }
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('event_feeds')")
+            .fetch_all(&mut *conn)
+            .await?;
+    if ["page_version", "last_event_day"]
+        .iter()
+        .any(|field| columns.iter().any(|c| c == field) != (version == SCHEMA_VERSION))
+    {
+        return Err(EventStoreError::Corrupt(
+            "event_feeds の列が形式の版と一致しません".into(),
+        ));
+    }
+    if version < SCHEMA_VERSION {
+        sqlx::raw_sql(UPGRADE_V2).execute(&mut *conn).await?;
     }
     let row = sqlx::query("SELECT store_id FROM event_store_meta WHERE id = 1")
         .fetch_optional(&mut *conn)
