@@ -2028,6 +2028,13 @@ struct Channels {
     reads: mpsc::Sender<ReadCommand>,
 }
 
+/// 収集の動作設定とクライアント生成口。通常は既定値を使い、テストで差し替える。
+#[derive(Default)]
+struct CollectorTuning {
+    options: CollectorOptions,
+    factory_override: Option<ClientFactory>,
+}
+
 /// 収集エンジンのサービス層。`src-tauri` の `collect_*` コマンドと
 /// `crate::rest` の `/api/collect*` ルーターが共有する - 他のサービスと同じ
 /// 「service 層は tauri も axum も知らない」規約。
@@ -2057,9 +2064,8 @@ impl CollectorService {
             pool.clone(),
             data_dir,
             Arc::new(SystemClock),
-            CollectorOptions::default(),
             drivers,
-            None,
+            CollectorTuning::default(),
             None,
             CollectorEvents::Legacy,
         )
@@ -2082,9 +2088,8 @@ impl CollectorService {
             pool,
             data_dir,
             Arc::new(SystemClock),
-            CollectorOptions::default(),
             drivers,
-            None,
+            CollectorTuning::default(),
             Some((held, expected)),
             CollectorEvents::Legacy,
         )
@@ -2106,9 +2111,8 @@ impl CollectorService {
             pool,
             data_dir,
             clock,
-            CollectorOptions::default(),
             drivers,
-            None,
+            CollectorTuning::default(),
             service_data_dir,
             event_history,
         )
@@ -2134,9 +2138,8 @@ impl CollectorService {
         pool: SqlitePool,
         data_dir: PathBuf,
         clock: Arc<dyn Clock>,
-        options: CollectorOptions,
         drivers: Arc<banto_driver_api::DriverRegistry>,
-        factory_override: Option<ClientFactory>,
+        tuning: CollectorTuning,
         service_data_dir: Option<(
             Arc<banto_safe_root::root::ManagedDir>,
             Option<banto_safe_root::DirAccess>,
@@ -2162,10 +2165,10 @@ impl CollectorService {
             clock,
             events,
             event_history,
-            options,
+            options: tuning.options,
             drivers,
             sessions: OnceLock::new(),
-            factory_override,
+            factory_override: tuning.factory_override,
             published: Mutex::new(Published {
                 state: CollectorState::Stopped,
                 current: None,
@@ -2856,9 +2859,11 @@ impl CollectorService {
             pool,
             data_dir,
             Arc::new(SystemClock),
-            options,
             crate::test_support::drivers(),
-            Some(factory),
+            CollectorTuning {
+                options,
+                factory_override: Some(factory),
+            },
             None,
             CollectorEvents::Legacy,
         )
@@ -2889,9 +2894,11 @@ impl CollectorService {
             pool,
             data_dir,
             Arc::new(SystemClock),
-            options,
             crate::test_support::drivers(),
-            Some(factory),
+            CollectorTuning {
+                options,
+                factory_override: Some(factory),
+            },
             None,
             CollectorEvents::Legacy,
         );
@@ -2925,9 +2932,8 @@ impl CollectorService {
             pool,
             data_dir,
             Arc::new(SystemClock),
-            CollectorOptions::default(),
             crate::test_support::drivers(),
-            None,
+            CollectorTuning::default(),
             None,
             CollectorEvents::Legacy,
         );
