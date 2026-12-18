@@ -15,6 +15,7 @@ default = []
 embed-ui = ["dep:rust-embed"]
 
 [dependencies]
+rust_xlsxwriter = { version = "0.106.0", default-features = false }
 banto-core = { workspace = true }
 banto-storage = { workspace = true, features = ["sqlite"] }
 banto-server = { workspace = true, features = ["identity"] }
@@ -126,6 +127,8 @@ windows-sys = { version = "0.101", features = [
 libc = "0.2"
 
 [dev-dependencies]
+calamine = { version = "0.40", default-features = false }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 # R2b-5c: ランプ波つきのワイヤのシミュレータ（`banto_plc::ramp`。`dev_plc` とテストの「対照の実機」）。
 banto-plc = { path = "../../../crates/banto-plc", features = ["simulator"] }
