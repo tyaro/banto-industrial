@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadOutputNotes } from './noteOutput';
+import { loadOutputNotes, NoteOutputError } from './noteOutput';
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), demo: false }));
 vi.mock('#lib/banto/trendNotes.js', () => ({ trendNotes: { list: mocks.list } }));
@@ -53,6 +53,34 @@ describe('出力用メモ', () => {
 				10
 			)
 		).rejects.toThrow('5000 件');
+	});
+	it('途中の組で 10 秒経過したら全体を打ち切り、遅れた応答でも次の組へ進まない', async () => {
+		vi.useFakeTimers();
+		try {
+			const response = { notes: [{ id: 'one', timeMs: 1, tagId: 1 }], more: false };
+			let resolveLate!: (value: typeof response) => void;
+			const late = new Promise<typeof response>((resolve) => {
+				resolveLate = resolve;
+			});
+			mocks.list.mockResolvedValueOnce(response).mockReturnValueOnce(late);
+			const output = loadOutputNotes(
+				Array.from({ length: 33 }, (_, i) => i + 1),
+				0,
+				10
+			);
+			const rejected = expect(output).rejects.toThrow(NoteOutputError);
+			await vi.advanceTimersByTimeAsync(9999);
+			expect(vi.getTimerCount()).toBe(1);
+			await vi.advanceTimersByTimeAsync(1);
+			await rejected;
+			await expect(output).rejects.toThrow('タイムアウト');
+			resolveLate(response);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(mocks.list).toHaveBeenCalledTimes(2);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 	it('空の範囲、タグなし、Pages デモでは照会しない', async () => {
 		expect(await loadOutputNotes([], 10, 20)).toEqual([]);

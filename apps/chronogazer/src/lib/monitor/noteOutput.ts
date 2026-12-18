@@ -1,8 +1,11 @@
 import { isDemoBuild } from '#lib/banto/environment.js';
+import { runWithLimit } from '#lib/banto/pollLimits.js';
 import { trendNotes, type TrendNote } from '#lib/banto/trendNotes.js';
 
 const batchSize = 16;
 const maxOutput = 5000;
+// サーバー側の読み取り上限 5 秒に通信・応答処理の時間を加える。
+const batchTimeoutMs = 10_000;
 
 export class NoteOutputError extends Error {}
 
@@ -22,13 +25,23 @@ export async function loadOutputNotes(
 	const notes: TrendNote[] = [];
 	for (let i = 0; i < ids.length; i += batchSize) {
 		const batch = ids.slice(i, i + batchSize);
-		const response = await trendNotes.list({
-			tagIds: batch,
-			fromMs: start,
-			toMs: end - 1,
-			includeVoided: false,
-			forOutput: true
-		});
+		const outcome = await runWithLimit(
+			() =>
+				trendNotes.list({
+					tagIds: batch,
+					fromMs: start,
+					toMs: end - 1,
+					includeVoided: false,
+					forOutput: true
+				}),
+			batchTimeoutMs
+		);
+		if (outcome.kind === 'timedOut')
+			throw new NoteOutputError(
+				'メモの取得がタイムアウトしました。時間をおいて、もう一度お試しください。'
+			);
+		if (outcome.kind === 'failed') throw outcome.error;
+		const response = outcome.value;
 		if (response.more || notes.length + response.notes.length > maxOutput)
 			throw new NoteOutputError(
 				'出力できるメモは 5000 件までです。出力期間を短くするか、タグを絞ってください。'

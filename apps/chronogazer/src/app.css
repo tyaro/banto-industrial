@@ -11,16 +11,16 @@ body {
 	background-attachment: fixed;
 }
 
-/* 固定日報と帳票の途中経過を印刷するときは、シェル・操作部を隠して表と脚注を残す。 */
+/* 固定日報・帳票・トレンドの印刷では外枠と操作部を隠す。自由トレンド内の .main は残す。 */
 @media print {
-	body:is(.banto-report-active, :has(.report-preview)) .shell > :not(.main),
-	body:is(.banto-report-active, :has(.report-preview)) .shell .main > :not(main),
+	body:is(.banto-report-active, :has(.report-preview, .trend-panel)) .shell > :not(.main),
+	body:is(.banto-report-active, :has(.report-preview, .trend-panel)) .shell > .main > :not(main),
 	body .report-preview .no-print,
 	body .report-preview .back {
 		display: none;
 	}
 
-	body:is(.banto-report-active, :has(.report-preview)) .shell main {
+	body:is(.banto-report-active, :has(.report-preview, .trend-panel)) .shell > .main > main {
 		padding: 0;
 	}
 }
