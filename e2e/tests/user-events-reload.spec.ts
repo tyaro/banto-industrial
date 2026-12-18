@@ -113,6 +113,95 @@ test.describe.serial('chronogazer イベント一覧の「再読み込み」（#
 		await page.close();
 	});
 
+	test('警報設定で接続先を変えるとキーの再入力が必要で、停止時に保存済みキーを送らない', async () => {
+		await page.unrouteAll({ behavior: 'ignoreErrors' });
+		const settings = {
+			enabled: true,
+			producer: 'alarm-01',
+			baseUrl: 'https://alarm.example.com',
+			caPem: '',
+			hasKey: true,
+			state: 'current',
+			lastSuccessMs: null
+		};
+		const puts: unknown[] = [];
+		await page.route('**/api/alarm-feed', (route) => {
+			if (route.request().method() === 'PUT') {
+				const input = route.request().postDataJSON();
+				puts.push(input);
+				settings.enabled = input.enabled;
+				settings.baseUrl = input.baseUrl;
+				settings.state = input.enabled ? 'connecting' : 'disabled';
+			}
+			return route.fulfill({ json: settings });
+		});
+		await page.goto('/settings/connectivity');
+		const section = page.getByRole('region', { name: '警報サーバー' });
+		const save = section.getByRole('button', { name: '警報設定を保存' });
+		const key = section.getByLabel(/警報サーバーの API キー/);
+		await expect(key).toHaveValue('');
+		await section.getByLabel('警報履歴を取り込む').uncheck();
+		await save.click();
+		await expect(section.getByText(/停止中/)).toBeVisible();
+		expect(puts).toEqual([
+			{ enabled: false, producer: settings.producer, baseUrl: settings.baseUrl, caPem: '' }
+		]);
+		await section.getByLabel('接続先 URL').fill('https://backup.example.com');
+		await section.getByLabel('警報履歴を取り込む').check();
+		await expect(save).toBeDisabled();
+		await key.fill('dummy-key');
+		await save.click();
+		await expect(section.getByText(/接続中/)).toBeVisible();
+		await expect(key).toHaveValue('');
+		expect(puts[1]).toMatchObject({
+			enabled: true,
+			baseUrl: 'https://backup.example.com',
+			apiKey: 'dummy-key'
+		});
+	});
+
+	test('警報発生と欠けの範囲を表示し、世代を切り替えると前の欠けを消す', async () => {
+		const first = {
+			asOfId: 1,
+			totalCount: 1,
+			rows: [
+				{
+					...stubRow(1, ''),
+					kind: 'alarm:occurred',
+					connectionName: 'site-A',
+					tagName: 'high-temp'
+				}
+			],
+			alarmGaps: [
+				{
+					producer: 'site-A',
+					reason: 'retention_expired',
+					firstDay: '2026-12-01',
+					lastDay: '2026-12-03',
+					seq: [2, 8],
+					count: 7
+				}
+			],
+			alarmGapsMore: true
+		};
+		await stubEvents(page, [
+			first,
+			{ asOfId: 2, totalCount: 1, rows: [stubRow(2, 'conn:after-alarm')] }
+		]);
+		await page.goto('/events');
+		await expect(page.getByText('警報発生', { exact: true })).toBeVisible();
+		await expect(page.getByText('high-temp', { exact: true })).toBeVisible();
+		await expect(
+			page.getByText(
+				'site-A ・ 2026-12-01〜2026-12-03 ・ 警報履歴の保存期限切れ ・ 通番 2〜8 ・ 7 件'
+			)
+		).toBeVisible();
+		await expect(page.getByText(/ほかにも欠けがあります/)).toBeVisible();
+		await page.getByRole('button', { name: '再読み込み' }).click();
+		await expect(page.getByText('conn:after-alarm', { exact: true })).toBeVisible();
+		await expect(page.getByText('警報履歴の欠け')).toHaveCount(0);
+	});
+
 	test('接続や項目を持たない置き場のイベントにも日本語の種類を表示する', async () => {
 		const rows = ['abnormal_end', 'archive_rewritten', 'archive_failed'].map((kind, i) => ({
 			...stubRow(3 - i, ''),

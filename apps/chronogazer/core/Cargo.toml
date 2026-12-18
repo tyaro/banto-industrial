@@ -52,7 +52,7 @@ banto-plc = { path = "../../../crates/banto-plc" }
 banto-tstore = { path = "../../../crates/banto-tstore" }
 # #1554 H1: 2 段目の締め・片付けと保持期間の掃除（`src/historian.rs` が収集サービス・設定 DB との
 # 継ぎ目）。書き出しの共通部品 banto-tarchive はこの crate が使うので、ここでは直接持たない。
-banto-historian = { path = "../../../crates/banto-historian" }
+banto-historian = { path = "../../../crates/banto-historian", features = ["alarm-http"] }
 banto-collect = { path = "../../../crates/banto-collect" }
 # R2b-3a-3（docs/hub/driver/banto-hub-driver-io-design.md §8）: 収集も broker を通す。計画と
 # セッションのダイヤルに使うドライバの登録簿（`EngineConfig::drivers`）の型と、
