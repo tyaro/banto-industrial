@@ -16,6 +16,7 @@
 
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// Default live-channel capacity. `broadcast` drops the oldest buffered
@@ -221,15 +222,31 @@ impl CollectEvent {
     }
 }
 
+/// An application-provided destination for collected events.
+///
+/// Submission must return without waiting for storage or queue capacity. The
+/// destination is responsible for sending the event to `live` after committing
+/// it, or after a terminal failure. It can clone `live` to retain it for a
+/// background writer. It must still publish dropped events so that an unavailable
+/// store does not silence the live feed.
+pub trait EventDestination: Send + Sync {
+    fn submit(&self, event: CollectEvent, live: &broadcast::Sender<CollectEvent>);
+}
+
+#[derive(Clone)]
+enum Persistence {
+    Sqlite(SqlitePool),
+    Destination(Arc<dyn EventDestination>),
+}
+
 /// The event delivery seam handed to [`crate::Collector::start`]. Cloneable
-/// (cheap - an `Arc` inside a `broadcast::Sender` plus an `Arc`-backed
-/// `SqlitePool`) so every per-connection task holds its own handle. Build
+/// so every per-connection task holds its own handle. Build
 /// one with [`EventSink::new`], subscribe live consumers with
 /// [`EventSink::subscribe`].
 #[derive(Clone)]
 pub struct EventSink {
     tx: broadcast::Sender<CollectEvent>,
-    pool: SqlitePool,
+    persistence: Persistence,
 }
 
 impl EventSink {
@@ -244,26 +261,46 @@ impl EventSink {
     /// As [`EventSink::new`] but with an explicit broadcast buffer capacity.
     pub fn with_capacity(pool: SqlitePool, capacity: usize) -> Self {
         let (tx, _rx) = broadcast::channel(capacity);
-        Self { tx, pool }
+        Self {
+            tx,
+            persistence: Persistence::Sqlite(pool),
+        }
+    }
+
+    /// Create a sink whose destination owns persistence and live publication.
+    pub fn with_destination(destination: Arc<dyn EventDestination>) -> Self {
+        let (tx, _rx) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+        Self {
+            tx,
+            persistence: Persistence::Destination(destination),
+        }
     }
 
     /// Subscribe a live consumer. Each receiver sees every event emitted
     /// after it subscribed (a `broadcast` receiver does not replay history -
-    /// the durable `collect_events` table is where past events live).
+    /// the configured durable destination is where past events live).
     pub fn subscribe(&self) -> broadcast::Receiver<CollectEvent> {
         self.tx.subscribe()
     }
 
-    /// Emit one event: persist it (best-effort) and broadcast it live.
+    /// Emit one event to the configured destination.
     ///
     /// Neither output can stop collection (recorder-requirements.md §3.5's
     /// "発行失敗（broadcast の受信者ゼロ等）は収集を止めない"): a DB insert
     /// failure is swallowed (the live feed still gets the event), and
     /// `broadcast::Sender::send` returning `Err` because there are currently
     /// no subscribers is the normal case, not an error. Persistence is
-    /// attempted first so a subscriber reacting to the live event can rely on
-    /// the row already existing.
+    /// attempted first by the default SQLite destination. A custom destination
+    /// is responsible for broadcasting after committing or terminal failure,
+    /// without holding up the collector.
     pub(crate) async fn emit(&self, event: CollectEvent) {
+        let pool = match &self.persistence {
+            Persistence::Sqlite(pool) => pool,
+            Persistence::Destination(destination) => {
+                destination.submit(event, &self.tx);
+                return;
+            }
+        };
         let _ = sqlx::query(
             "INSERT INTO collect_events \
              (ts, kind, connection_key, tag_key, level, value, limit_value, detail) \
@@ -277,9 +314,92 @@ impl EventSink {
         .bind(event.value)
         .bind(event.limit_value)
         .bind(&event.detail)
-        .execute(&self.pool)
+        .execute(pool)
         .await;
 
         let _ = self.tx.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn default_sink_persists_before_publication_and_broadcasts_on_failure() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::migrate(&pool).await.unwrap();
+        let sink = EventSink::with_capacity(pool.clone(), 4);
+        let mut live = sink.subscribe();
+        let event = CollectEvent::lifecycle(123, EventKind::CollectionStarted);
+
+        // Force the insert to wait for the single connection. Poll submission
+        // once before releasing it, so an early broadcast cannot go unnoticed.
+        let held = pool.acquire().await.unwrap();
+        let clone = sink.clone();
+        let emitting = clone.emit(event.clone());
+        tokio::pin!(emitting);
+        tokio::select! {
+            biased;
+            _ = &mut emitting => panic!("insert unexpectedly finished"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(matches!(
+            live.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        drop(held);
+        emitting.await;
+        assert_eq!(live.try_recv().unwrap(), event);
+        let persisted: (i64, String) = sqlx::query_as("SELECT ts, kind FROM collect_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(persisted, (123, "collection_started".to_owned()));
+
+        pool.close().await;
+        let event = CollectEvent::lifecycle(456, EventKind::CollectionStopped);
+        sink.emit(event.clone()).await;
+        assert_eq!(live.try_recv().unwrap(), event);
+    }
+
+    struct QueuedDestination {
+        queue: mpsc::UnboundedSender<(CollectEvent, broadcast::Sender<CollectEvent>)>,
+    }
+
+    impl EventDestination for QueuedDestination {
+        fn submit(&self, event: CollectEvent, live: &broadcast::Sender<CollectEvent>) {
+            self.queue.send((event, live.clone())).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_destination_controls_deferred_publication() {
+        let (queue, mut pending) = mpsc::unbounded_channel();
+        let sink = EventSink::with_destination(Arc::new(QueuedDestination { queue }));
+        let mut live = sink.subscribe();
+        let event = CollectEvent::lifecycle(123, EventKind::CollectionStarted);
+
+        // The collector completes submission even if the destination has not
+        // persisted anything. Only the background writer publishes the event.
+        sink.clone().emit(event.clone()).await;
+        assert!(matches!(
+            live.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let (queued, publisher) = pending.try_recv().unwrap();
+        assert_eq!(queued, event);
+        publisher.send(queued).unwrap();
+        assert_eq!(live.try_recv().unwrap(), event);
+        assert!(matches!(
+            live.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 }

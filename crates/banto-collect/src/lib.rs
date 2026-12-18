@@ -110,7 +110,8 @@ pub use current::{
 };
 pub use error::CollectError;
 pub use event::{
-    CollectEvent, EventKind, EventSink, ThresholdLevel, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    CollectEvent, EventDestination, EventKind, EventSink, ThresholdLevel,
+    DEFAULT_EVENT_CHANNEL_CAPACITY,
 };
 pub use external::{
     ExternalLink, ExternalQuality, ExternalReading, ExternalSnapshot, ExternalSource,
