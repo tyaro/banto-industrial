@@ -1552,7 +1552,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112
+                109, 110, 111, 112, 115
             ]
         );
         let has_auth_epoch: i64 = sqlx::query_scalar(
@@ -1638,7 +1638,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112
+                109, 110, 111, 112, 115
             ]
         );
         let after: i64 = sqlx::query_scalar(
@@ -1704,7 +1704,13 @@ mod tests {
     #[test]
     fn joiner_and_standard_use_the_same_application_migrations() {
         let app = |set: MigrationSet| {
-            set.migrator()
+            let migrator = set.migrator();
+            let versions: Vec<_> = migrator.iter().map(|m| m.version).collect();
+            assert!(
+                versions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{set:?}: {versions:?}"
+            );
+            migrator
                 .iter()
                 .filter(|m| m.version >= 101 && !matches!(m.version, 113 | 114))
                 .map(|m| (m.version, m.checksum.to_vec()))
