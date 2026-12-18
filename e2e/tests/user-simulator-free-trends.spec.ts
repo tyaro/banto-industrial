@@ -307,6 +307,14 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		await expect(dialog.locator('article')).toHaveCount(3);
 		await expect(dialog.locator('article').first()).toContainText('取消済み');
 		await expect(button('訂正する')).toHaveCount(0);
+		// ダイアログではブラウザの印刷ショートカットを横取りしない。
+		expect(
+			await dialog.evaluate((el) =>
+				el.dispatchEvent(
+					new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true, cancelable: true })
+				)
+			)
+		).toBe(true);
 		await button('閉じる').click();
 
 		// グラフでメモを非表示にしても、印刷は取消済みを除く全件を照会する。
@@ -327,6 +335,27 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		});
 		await page.keyboard.press('Control+p');
 		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
+
+		// 追従中の印刷用照会に失敗した後、過去に移動した別の期間の紙面を確認する。
+		const endpoint = '**/api/trend-notes/query';
+		await page.route(
+			endpoint,
+			(route) => route.fulfill({ json: { notes: [], more: true, canCreate: false } }),
+			{ times: 1 }
+		);
+		await button('表示期間を印刷').click();
+		const failure = page.getByRole('alert').filter({ hasText: '出力期間を短く' });
+		await expect(failure).toBeVisible();
+		await mode.selectOption('full');
+		await expect(marker).toHaveText('運転再開');
+		await plot.press('ArrowLeft');
+		await expect(button('最新へ')).toBeVisible();
+		await page.emulateMedia({ media: 'print' });
+		await expect(failure).toBeHidden();
+		await expect(page.getByRole('region', { name: 'トレンドのメモ（脚注）' })).toContainText(
+			'運転再開'
+		);
+		await page.emulateMedia({ media: 'screen' });
 
 		await page.goto('/historical?group=' + noteGroupId);
 		await expect(button('CSV 出力')).toBeVisible();

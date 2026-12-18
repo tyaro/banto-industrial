@@ -252,7 +252,20 @@
 	// 印刷は付箋の表示設定とは独立。取得中はグラフの時刻も固定し、紙面と同じ範囲で再照会する。
 	let printRange = $state<TimeRange | null>(null);
 	let printNotes = $state<TrendNote[] | null>(null);
-	let printError = $state('');
+	let printError = $state<{ range: TimeRange; following: boolean; message: string } | null>(null);
+	// 紙面は対象の範囲が一致する失敗だけを示す。追従で右端が動いても画面には直前の失敗を残す。
+	const failedHere = $derived(
+		view &&
+			printError &&
+			view.startMs === printError.range.startMs &&
+			view.endMs === printError.range.endMs
+	);
+	const failedWhileFollowing = $derived(
+		following &&
+			printError?.following &&
+			view &&
+			view.endMs - view.startMs === printError.range.endMs - printError.range.startMs
+	);
 	let destroyed = false;
 	onDestroy(() => {
 		destroyed = true;
@@ -274,8 +287,9 @@
 	async function printPeriod() {
 		if (!view || printRange || demo || panel?.open) return;
 		const range = { ...view };
+		const wasFollowing = following;
 		printRange = range;
-		printError = '';
+		printError = null;
 		try {
 			const notes = await loadOutputNotes(
 				tags.map((t) => t.tagId),
@@ -287,7 +301,7 @@
 			await tick();
 			if (!destroyed) window.print();
 		} catch (error) {
-			printError = noteOutputMessage(error);
+			printError = { range, following: wasFollowing, message: noteOutputMessage(error) };
 		} finally {
 			printNotes = null;
 			printRange = null;
@@ -303,8 +317,10 @@
 			event.key.toLowerCase() !== 'p'
 		)
 			return;
+		// 印刷準備中の二重起動だけは抑止し、未表示・ダイアログ操作中はブラウザに任せる。
+		if (!printRange && (!view || panel?.open)) return;
 		event.preventDefault();
-		if (!event.repeat) void printPeriod();
+		if (!event.repeat && !printRange) void printPeriod();
 	}
 </script>
 
@@ -351,11 +367,14 @@
 {@render chart(showing, mode, show, picking && canWrite ? add : undefined, printRange)}
 
 {#if !demo}
-	{#if printError}
-		<p role="alert">{printError}</p>
-	{:else if printRange && !printNotes}
+	{#if printError && (failedHere || failedWhileFollowing)}
+		<p role="alert" class:previous={!failedHere}>
+			印刷対象（{date(printError.range.startMs)} 〜 {date(printError.range.endMs)}） {printError.message}
+		</p>
+	{/if}
+	{#if printRange && !printNotes}
 		<p role="status">印刷用のメモを取得中です。取得完了後に印刷してください。</p>
-	{:else}
+	{:else if !failedHere}
 		<div class="paper">
 			{#if footnotes && view}
 				<NoteFootnotes
@@ -560,6 +579,7 @@
 	}
 	@media print {
 		.tools,
+		.previous,
 		dialog {
 			display: none;
 		}
