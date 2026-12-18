@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 use std::{collections::BTreeSet, sync::Arc};
 
 const KIND: &str = "trend_note";
+const MAX_OUTPUT: usize = 5_000;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +27,9 @@ pub struct NoteQuery {
     pub tag_ids: Vec<i64>,
     #[serde(default)]
     pub include_voided: bool,
+    /// 印刷・ファイル出力用。取消済みを除いて続きも読む。
+    #[serde(default)]
+    pub for_output: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -271,7 +275,6 @@ impl TrendNoteService {
         let writer = writer(&self.pool, actor).await?;
         let mut rows = Vec::new();
         let mut more = false;
-        // 各タグの先頭 500 件で全体の先頭 500 件が決まる。メモリには上位だけを残す。
         for tag in q.tag_ids.iter().collect::<BTreeSet<_>>() {
             let filter = EventFilter {
                 categories: vec![EventCategory::Note],
@@ -282,17 +285,42 @@ impl TrendNoteService {
                     to_ms: Some(q.to_ms),
                 },
                 tag_key: Some(format!("tag:{tag}")),
-                include_voided: q.include_voided,
+                include_voided: q.include_voided && !q.for_output,
                 ..Default::default()
             };
-            let page = store
-                .read_events(&filter, EventOrder::NewestFirst, MAX_PAGE, None)
-                .await
-                .map_err(map_error)?;
-            rows.extend(page.events);
+            let mut cursor = None;
+            loop {
+                let page = store
+                    .read_events(&filter, EventOrder::NewestFirst, MAX_PAGE, cursor)
+                    .await
+                    .map_err(map_error)?;
+                if !q.for_output {
+                    // 各タグの先頭 500 件で全体の先頭 500 件が決まる。
+                    rows.extend(page.events);
+                    rows.sort_unstable_by_key(|r| std::cmp::Reverse((r.time_ms, r.seq)));
+                    more |= page.next.is_some() || rows.len() > MAX_PAGE as usize;
+                    rows.truncate(MAX_PAGE as usize);
+                    break;
+                }
+                // 出力では同時刻のメモも漏らさないよう、タグごとに読み始めた時点の続きから読む。
+                let count = rows.len() + page.events.len();
+                if count > MAX_OUTPUT || (count == MAX_OUTPUT && page.next.is_some()) {
+                    // 上限超過は部分的な出力を避けるため、一覧を渡さず more で知らせる。
+                    return Ok(NoteList {
+                        notes: vec![],
+                        more: true,
+                        can_create: writer.is_some(),
+                    });
+                }
+                rows.extend(page.events);
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        if q.for_output {
             rows.sort_unstable_by_key(|r| std::cmp::Reverse((r.time_ms, r.seq)));
-            more |= page.next.is_some() || rows.len() > MAX_PAGE as usize;
-            rows.truncate(MAX_PAGE as usize);
         }
         let notes = rows
             .into_iter()

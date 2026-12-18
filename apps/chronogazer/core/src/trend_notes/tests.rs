@@ -56,6 +56,7 @@ fn query() -> NoteQuery {
         to_ms: 222,
         tag_ids: vec![1],
         include_voided: false,
+        for_output: false,
     }
 }
 #[tokio::test]
@@ -134,6 +135,18 @@ async fn only_owner_or_editor_can_change_and_retries_preserve_history() {
         ..query()
     };
     assert_eq!(s.list(&public, &all).await.unwrap().notes[0].revision, 3);
+    assert!(s
+        .list(
+            &public,
+            &NoteQuery {
+                for_output: true,
+                ..all
+            }
+        )
+        .await
+        .unwrap()
+        .notes
+        .is_empty());
     let h = s.history(&public, id).await.unwrap();
     assert_eq!(h.len(), 3);
     assert_eq!(h[0].text, "元の記録");
@@ -224,6 +237,67 @@ async fn local_notes_are_filtered_by_tag_and_overlap_and_isolated_from_store_eve
         Err(BantoError::NotFound { .. })
     ));
     s.store().unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn output_reads_same_timestamp_across_pages_and_refuses_partial_results() {
+    let dir = TempDir::new();
+    let s = setup(&dir).await;
+    let store = s.store().unwrap();
+    let actor = FreeTrendActor::ReadOnly;
+    let panel: NoteQuery =
+        serde_json::from_value(json!({"fromMs":222,"toMs":222,"tagIds":[1]})).unwrap();
+    assert!(!panel.for_output);
+    let output = NoteQuery {
+        for_output: true,
+        ..query()
+    };
+    let events = (0..=MAX_OUTPUT)
+        .map(|i| {
+            let mut body = EventBody::new(EventCategory::Note, KIND, 222);
+            body.text = Some(i.to_string());
+            body.actor_name = Some("viewer".into());
+            body.actor_uid = Some("account:first".into());
+            body.payload = Some(json!({"owner":"account:first"}));
+            body.tag_key = Some(if i == MAX_OUTPUT { "tag:2" } else { "tag:1" }.into());
+            body.tag_name = Some("温度".into());
+            NewEvent {
+                producer: LOCAL_PRODUCER.into(),
+                producer_event_id: key(&request(i)).unwrap(),
+                body,
+            }
+        })
+        .collect::<Vec<_>>();
+    for batch in events.chunks(500) {
+        let results = store.append(batch).await.unwrap();
+        assert!(results.iter().all(Result::is_ok));
+    }
+    let first = s.list(&actor, &panel).await.unwrap();
+    assert_eq!(first.notes.len(), MAX_PAGE as usize);
+    assert!(first.more);
+    let all = s.list(&actor, &output).await.unwrap();
+    assert!(!all.more);
+    assert_eq!(all.notes.len(), MAX_OUTPUT);
+    assert_eq!(
+        all.notes
+            .iter()
+            .map(|n| &n.id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        MAX_OUTPUT
+    );
+    let overflow = s
+        .list(
+            &actor,
+            &NoteQuery {
+                tag_ids: vec![1, 2],
+                ..output
+            },
+        )
+        .await
+        .unwrap();
+    assert!(overflow.more && overflow.notes.is_empty());
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
