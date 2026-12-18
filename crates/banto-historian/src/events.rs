@@ -1,7 +1,7 @@
 //! 出来事の正本（docs/historian/event-store-design.md §3、#1554 H2）。
 //!
 //! 接続の切断と復帰・収集の開始と停止・上下限の超過・メモ・警報などを、値とは別に長く残す SQLite
-//! （`<時系列データの置き場>/events/events.sqlite3`）。**まだどこにも配線していない**。
+//! （`<時系列データの置き場>/events/events.sqlite3`）。[`crate::archive`] が日ごとの控えを作る。
 //!
 //! ## 開く・閉じる
 //!
@@ -40,6 +40,8 @@ mod read;
 mod schema;
 mod types;
 mod write;
+
+pub(crate) use read::snapshot::{EventSnapshot, SnapshotRow};
 
 pub use read::{
     DayActivity, DayCompletion, DayProducer, DayRecord, DayRecords, EventCursor, EventFilter,

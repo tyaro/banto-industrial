@@ -799,6 +799,104 @@ async fn gaps_are_cut_at_the_page_size_but_the_days_still_know() {
     let has_gap: Vec<bool> = records.days.iter().map(|d| d.has_gap).collect();
     assert_eq!(has_gap, [true, false, true]);
     assert!(records.gaps.more);
+    // 印には一覧の上限を超えた欠けも含める。
+    append_ok(&store, &event("late", T0 - 17 * DAY)).await;
+    store
+        .write_gap(&gap(i64::from(MAX_PAGE), "20261201"))
+        .await
+        .unwrap();
+    let snapshot = store
+        .archive_snapshot(day("20261201"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.gaps.len(), MAX_PAGE as usize + 1);
+    drop(snapshot);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_snapshot_keeps_the_day_version_and_all_rows_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(temp.path(), &clock()).await;
+    let today = day("20261218");
+    let first = append_ok(&store, &event("a", T0)).await;
+    append_ok(&store, &event("later", T0 + 3 * DAY)).await;
+    assert!(store
+        .archive_snapshot(day("20261219"))
+        .await
+        .unwrap()
+        .is_none());
+    let mut before = store.archive_snapshot(today).await.unwrap().unwrap();
+    assert_eq!(
+        store.archive_days(day("20261221")).await.unwrap(),
+        [(today, before.activity)]
+    );
+    let second = store
+        .revise(&revision(&first, "rev", &event("fixed", T0).body))
+        .await
+        .unwrap();
+    store.void(&void(&second, "cancel")).await.unwrap();
+    let rows = before.next_chunk().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].is_latest);
+    assert!(before.next_chunk().await.unwrap().is_empty());
+    let version = before.activity.version;
+    drop(before);
+
+    let mut after = store.archive_snapshot(today).await.unwrap().unwrap();
+    assert!(after.activity.version > version);
+    let records = store.day_records(today, today).await.unwrap();
+    assert_eq!(Some(after.activity), records.days[0].activity);
+    assert_eq!(after.producers, records.days[0].producers);
+    let rows = after.next_chunk().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.record.revision, r.record.voided, r.is_latest))
+            .collect::<Vec<_>>(),
+        [(1, false, false), (2, false, false), (3, true, true)]
+    );
+    drop(after);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_snapshot_finds_a_revision_across_the_chunk_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(temp.path(), &clock()).await;
+    let first = append_ok(&store, &event("original", T0)).await;
+    // 最初の塊を埋め、先頭の出来事の次の版だけを 2 つ目の塊に置く。
+    sql(
+        &store,
+        "WITH RECURSIVE n (i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 8192) \
+         INSERT INTO events (event_id, revision, producer, producer_event_id, category, kind, \
+           time_ms, day, recorded_at_ms, voided) \
+         SELECT 'e' || i, 1, 'local', 'p' || i, 'threshold', 'k', \
+           1797552000000, '20261218', 1797552000000, 0 FROM n",
+    )
+    .await
+    .unwrap();
+    store
+        .revise(&revision(&first, "rev", &event("fixed", T0).body))
+        .await
+        .unwrap();
+    let mut snapshot = store
+        .archive_snapshot(day("20261218"))
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = snapshot.next_chunk().await.unwrap();
+    assert_eq!(rows.len(), 8192);
+    for (seq, row) in (1..=8192).zip(rows) {
+        assert_eq!((row.record.seq, row.is_latest), (seq, seq != 1));
+    }
+    let tail = snapshot.next_chunk().await.unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].record.seq, 8193);
+    assert_eq!(tail[0].record.event_id, first.event_id);
+    assert!(tail[0].is_latest);
+    assert!(snapshot.next_chunk().await.unwrap().is_empty());
+    drop(snapshot);
     store.close().await.unwrap();
 }
 

@@ -33,6 +33,8 @@ use sqlx::{Connection, QueryBuilder, Row, Sqlite};
 use super::types::{check_time, TIME_RANGE_MS};
 use super::{EventCategory, EventStore, EventStoreError, GapReason, Now, LOCAL_PRODUCER};
 
+pub(crate) mod snapshot;
+
 /// 1 回に返す件数（出来事・版・欠け）の上限。
 pub const MAX_PAGE: u32 = 500;
 /// 数える件数の上限。これより多ければ「[`MAX_COUNT`] 件以上」とする。
@@ -408,15 +410,7 @@ impl EventStore {
             .fetch_all(&mut *tx)
             .await?
             .iter()
-            .map(|row| {
-                let activity = DayActivity {
-                    version: row.try_get("version")?,
-                    first_alive_ms: row.try_get("first_alive_ms")?,
-                    last_alive_ms: row.try_get("last_alive_ms")?,
-                    alive_minutes: row.try_get("alive_minutes")?,
-                };
-                Ok((read_day(row, "day")?, activity))
-            })
+            .map(|row| Ok((read_day(row, "day")?, read_activity(row)?)))
             .collect::<Result<BTreeMap<_, _>, EventStoreError>>()?;
         let producers = fetch_producers(&mut tx, &first_key, &last_key, today).await?;
         let gap_days = sqlx::query(
@@ -872,6 +866,15 @@ fn read_record(row: &SqliteRow) -> Result<EventRecord, EventStoreError> {
         payload: payload
             .map(|p| serde_json::from_str(&p).map_err(|_| corrupt("payload")))
             .transpose()?,
+    })
+}
+
+fn read_activity(row: &SqliteRow) -> Result<DayActivity, EventStoreError> {
+    Ok(DayActivity {
+        version: row.try_get("version")?,
+        first_alive_ms: row.try_get("first_alive_ms")?,
+        last_alive_ms: row.try_get("last_alive_ms")?,
+        alive_minutes: row.try_get("alive_minutes")?,
     })
 }
 

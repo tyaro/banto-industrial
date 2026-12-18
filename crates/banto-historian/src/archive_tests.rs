@@ -589,6 +589,69 @@ async fn a_deferred_date_is_picked_up_within_the_same_day_without_a_duplicate() 
         .unwrap();
 }
 
+async fn wait_for_pass(what: &str, n: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while passes_done() < n {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_events_retry_with_the_full_pass_and_not_deferred_values() {
+    use crate::events::{EventBody, EventCategory, NewEvent, LOCAL_PRODUCER};
+
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 2).await;
+    let day = LocalDate::new(2026, 7, 12);
+    let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
+    let place = place(data.path());
+    let store = Arc::new(
+        EventStore::open(&place, clock.clone(), "test")
+            .await
+            .unwrap(),
+    );
+    let event = NewEvent {
+        producer: LOCAL_PRODUCER.into(),
+        producer_event_id: "test".into(),
+        body: EventBody::new(EventCategory::Note, "memo", DAY1_MS),
+    };
+    assert!(store.append(&[event]).await.unwrap()[0].is_ok());
+    // 値は見送り、出来事だけが失敗する。値の書き出しの失敗で再巡回しないようにする。
+    let archive = data.path().join(ARCHIVE_DIR);
+    std::fs::write(&archive, b"blocked").unwrap();
+    let (tx, stop) = stop_rx();
+    let task = tokio::spawn(run_scheduled(
+        place,
+        Arc::new(move || Box::pin(async move { vec![day] })),
+        Some(store.clone()),
+        clock.clone(),
+        Schedule {
+            interval: Duration::from_millis(10),
+            retry_after: RETRY_AFTER,
+            deferred_retry: DEFERRED_RETRY,
+        },
+        stop,
+    ));
+    wait_for_pass("起動時の巡回が終わらない", 1).await;
+    std::fs::rename(&archive, data.path().join("blocker")).unwrap();
+    clock.advance_ms(5 * 60_000);
+    wait_for_pass("見送った値の再巡回が走らない", 2).await;
+    let month = archive.join("2026").join("07");
+    let marker = month.join("20260712.events.g0001.events.json");
+    assert!(!marker.exists());
+    clock.advance_ms(55 * 60_000);
+    wait_for_pass("出来事の失敗で全体を再巡回しない", 3).await;
+    assert!(marker.is_file());
+    assert!(month.join("20260712.events.g0001.parquet").is_file());
+    tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("止まる")
+        .unwrap();
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_partial_pass_does_not_push_back_the_full_retry() {
     let data = tempfile::tempdir().unwrap();
@@ -618,22 +681,15 @@ async fn a_failed_partial_pass_does_not_push_back_the_full_retry() {
         DEFERRED_RETRY,
         stop,
     ));
-    let wait = |what: &'static str, n: usize| async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while passes_done() < n {
-            assert!(tokio::time::Instant::now() < deadline, "{what}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
     // 01:00 の全体の巡回（A が失敗、全体の再巡回は 02:00）。
-    wait("01:00 の巡回が終わらない", 1).await;
+    wait_for_pass("01:00 の巡回が終わらない", 1).await;
     // B を解放して 01:05 に部分巡回（B も失敗するが、再巡回は 02:05 へずらさない）。
     held.lock().unwrap().clear();
     clock.set_now_ms(t0 + 5 * 60_000);
-    wait("見送った日付の巡回が走らない", 2).await;
+    wait_for_pass("見送った日付の巡回が走らない", 2).await;
     // 02:00 ちょうどに全体の再巡回が走る（02:05 まで待たない）。
     clock.set_now_ms(t0 + HOUR_MS);
-    wait("02:00 の全体の再巡回が走らない", 3).await;
+    wait_for_pass("02:00 の全体の再巡回が走らない", 3).await;
     tx.send_replace(true);
     tokio::time::timeout(Duration::from_secs(30), task)
         .await
