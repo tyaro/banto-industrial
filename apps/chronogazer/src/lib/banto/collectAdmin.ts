@@ -535,6 +535,40 @@ async function httpJson<T>(path: string, method: string, signal?: AbortSignal): 
 
 // --- 読み取り（viewer 以上） ------------------------------------------------
 
+export interface StateIntervalQuery {
+	tagId: number;
+	fromMs: number;
+	toMs: number;
+	runningValues: number[];
+}
+
+export interface StateIntervals {
+	simulation: boolean;
+	fromMs: number;
+	toMs: number;
+	intervals: { fromMs: number; toMs: number; value: number | null; durationMs: number }[];
+	totals: { value: number; durationMs: number }[];
+	runningMs: number;
+	stoppedMs: number;
+	unknownMs: number;
+}
+
+/** 記録値を半開区間で読む。トレンド描画用の間引いた値は使わない。 */
+export async function getStateIntervals(
+	query: StateIntervalQuery,
+	signal?: AbortSignal
+): Promise<Readout<StateIntervals>> {
+	if (getBantoMode() === 'tauri')
+		return invokeCommand<Readout<StateIntervals>>('collect_state_intervals', { ...query });
+	const qs = new URLSearchParams({
+		tagId: String(query.tagId),
+		fromMs: String(query.fromMs),
+		toMs: String(query.toMs),
+		runningValues: query.runningValues.join(',')
+	});
+	return httpJson<Readout<StateIntervals>>(`/api/collect/state-intervals?${qs}`, 'GET', signal);
+}
+
 /**
  * 収集の状態（`viewer` 以上）。**ネットワークもディスクも DB もキューも
  * 通らない**ので、画面はこれをポーリングしてよい。
