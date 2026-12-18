@@ -65,6 +65,7 @@
 //! | GET    | `/api/collect/connections` | -              | `Readout<{[connKey]: ConnectionView}>` (viewer+, C-3a / `simulation` = #413) |
 //! | GET    | `/api/collect/events?offset=&limit=&asOfId=&fromMs=&toMs=` | -    | `Readout<CollectEventList>` (viewer+, C-3a / `asOfId` = #409) |
 //! | GET    | `/api/collect/history?tagIds=&fromMs=&toMs=&bins=` | - | `Readout<CollectHistory>` (viewer+, R1-D の D-3a。締めた日は 2 段目からも読み、系列ごとに `unreadable`・`gaps`・`unitSpans`、#1306 読み出し ③c-2a。欠測の範囲は `gaps` が正で、一部だけ欠測の区間の点は読めた値の包絡、画面は `gaps` で線を切り、欠測のある系列を注記する ③c-2b。単位が混ざった区間も値は保存したまま、点は両方の単位の区間に入る ③c-2) |
+//! | GET    | `/api/collect/state-intervals?tagId=&fromMs=&toMs=&runningValues=` | - | `Readout<StateIntervals>` (viewer+, #1554。ビット・整数タグの状態区間と稼働・停止・不明の時間。開始以上・終了未満、最長31日、最大10万区間) |
 //! | GET    | `/api/collect/export?tagIds=&fromMs=&toMs=&mode=&intervalMs=` | - | `Readout<CollectExport>` (viewer+, #1207 R3。期間指定 CSV 出力の値。行数超過は 422) |
 //! | GET    | `/api/settings/server` | -                  | `ServerStatusView` (admin, #392 B2-1。表は `crate::server_admin` の doc) |
 //! | PUT    | `/api/settings/server` | `{enabled,bind,port,viewerPublic}` | `ServerStatusView` (admin、この PC からの要求だけ、`chronogazer-server` だけ) |
@@ -295,13 +296,13 @@ mod audit_spool_tests;
 // #392 B2-1: この PC からの接続（`localDesktop`）と設定の REST（`/api/settings/*`）。
 #[cfg(test)]
 mod local_grant_tests;
-use crate::collect::ExclusionView;
 use crate::collect::{
     parse_tag_ids, validate_export_request, validate_history_request, CollectEventList,
     CollectExport, CollectHistory, CollectOutcome, CollectorService, CollectorStateView,
     ConnectionView, EventPage, ExportRequest, HistoryRequest, Readout, ValuesResponse,
     COLLECT_AUDIT_RESOURCE, COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
 };
+use crate::collect::{ExclusionView, StateIntervals};
 use crate::ops::{CollectOperation, CollectOps, RegistryOps, Via};
 use crate::settings::SettingsService;
 use crate::tag_address::is_revision_conflict;
@@ -603,6 +604,70 @@ async fn collect_history_handler(
     Ok(Json(state.collect.history(&request).await))
 }
 
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in=Query)]
+struct StateIntervalsQuery {
+    #[param(required = true)]
+    tag_id: Option<i64>,
+    #[param(required = true)]
+    from_ms: Option<i64>,
+    #[param(required = true)]
+    to_ms: Option<i64>,
+    /// 稼働とみなす整数をカンマで区切る（1〜256個）。
+    #[param(required = true)]
+    running_values: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path="/api/collect/state-intervals",
+    tag="collect",
+    operation_id="collect_state_intervals",
+    summary="状態区間と稼働・停止・不明の時間",
+    description="現在のビット・整数タグ1点を開始以上・終了未満で集計する。最長31日、最大10万区間。",
+    params(StateIntervalsQuery),
+    responses(
+        (status=200,description="状態区間",body=Readout<StateIntervals>),
+        (status=401,description="認証が必要"),
+        (status=403,description="権限不足"),
+        (status=422,description="入力の検証エラー")
+    ),
+    security(("api_key"=[]))
+)]
+async fn collect_state_intervals_handler(
+    State(state): State<CollectState>,
+    Query(q): Query<StateIntervalsQuery>,
+) -> Result<Json<Readout<StateIntervals>>, ApiError> {
+    let invalid = |field: &str, message: &str| BantoError::Validation {
+        field_errors: vec![FieldError {
+            field: field.into(),
+            message: message.into(),
+        }],
+    };
+    let tag = q.tag_id.ok_or_else(|| invalid("tagId", "必須です"))?;
+    let from = q.from_ms.ok_or_else(|| invalid("fromMs", "必須です"))?;
+    let to = q.to_ms.ok_or_else(|| invalid("toMs", "必須です"))?;
+    let values = q
+        .running_values
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .take(257)
+        .map(|s| {
+            s.trim().parse::<i64>().map_err(|_| {
+                invalid(
+                    "runningValues",
+                    "稼働値の整数をカンマで区切って指定してください",
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(
+        state.collect.state_intervals(tag, from, to, values).await?,
+    ))
+}
+
 /// `GET /api/collect/export?tagIds=1,2&fromMs=&toMs=&mode=raw|interval&intervalMs=`
 /// のクエリ（#1207 R3）。欠けている値と上限外は [`export_request_from_query`] が
 /// `BantoError::Validation`（422）にする。
@@ -837,6 +902,10 @@ fn collect_router(collect: CollectorService, audit: AuditLogService, auth: AuthS
         .route("/api/collect/events", get(collect_events_handler))
         // R1-D の D-3a: 直近の履歴。同じ床・監査しない・キューを通らない。
         .route("/api/collect/history", get(collect_history_handler))
+        .route(
+            "/api/collect/state-intervals",
+            get(collect_state_intervals_handler),
+        )
         // #1207 R3: 期間指定 CSV 出力の値。同じ床・監査しない・キューを通らない。
         .route("/api/collect/export", get(collect_export_handler))
         .with_state(state.clone())
@@ -5919,6 +5988,48 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{query}");
             assert_eq!(body_json(response).await["state"], "ready");
+        }
+    }
+
+    #[tokio::test]
+    async fn state_intervals_are_viewer_readable_and_require_running_values() {
+        let (router, _, _, viewer, pool) = router_with_role_tokens_and_pool().await;
+        let (_, tags) = crate::display_groups::tests::seed_tags(&pool, 1).await;
+        let base = format!(
+            "/api/collect/state-intervals?tagId={}&fromMs=0&toMs=1000",
+            tags[0]
+        );
+        let path = format!("{base}&runningValues=1%2C2");
+        let anonymous = router.clone().oneshot(get(&path)).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let response = router
+            .clone()
+            .oneshot(get_auth(&path, &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["state"], "ready");
+        assert_eq!(body["data"]["unknownMs"], 1000);
+        assert_eq!(body["data"]["runningMs"], 0);
+        assert_eq!(body["data"]["stoppedMs"], 0);
+        assert_eq!(body["data"]["simulation"], false);
+        for suffix in [
+            "",
+            "&runningValues=",
+            "&runningValues=1,,2",
+            "&runningValues=9007199254740992",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(get_auth(&format!("{base}{suffix}"), &viewer))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                body_json(response).await["field_errors"][0]["field"],
+                "runningValues"
+            );
         }
     }
 

@@ -160,6 +160,17 @@ async fn a_read_key_reads_config_and_collect_state_without_the_csrf_header() {
         let (status, body) = fx.send(key_req("GET", path, &key, None)).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
+    // 登録されていないタグは、読取キーの認可後に検証で断る。
+    let (status, body) = fx
+        .send(key_req(
+            "GET",
+            "/api/collect/state-intervals?tagId=42&fromMs=0&toMs=1000&runningValues=1",
+            &key,
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["field_errors"][0]["field"], "tagId");
 }
 
 /// §8: `read` のキーでは変えられない（403 と、キーの主体での `denied` の監査）。
