@@ -36,6 +36,7 @@ fn editor(expected_revision: i64) -> ManualCompletion<'static> {
         expected_definition_revision: 1,
         kind: "daily",
         accept_missing: true,
+        confirmation_id: "",
     }
 }
 
@@ -146,6 +147,20 @@ impl Env {
             .await
             .unwrap()
     }
+    async fn status(&self) -> actions::FinalStatus {
+        self.service()
+            .status(
+                actions::FinalTarget {
+                    report_id: self.key.report_id,
+                    kind: "daily".into(),
+                    period: DAY.into(),
+                },
+                due() + 9 * DAY_MS,
+            )
+            .await
+            .unwrap()
+    }
+
     async fn manual(&self, request: ManualCompletion<'_>) -> Result<CompletionOutcome, BantoError> {
         self.service()
             .manual(self.key.report_id, DAY, due() + 9 * DAY_MS, request)
@@ -267,7 +282,12 @@ async fn a_missing_hour_requires_audited_manual_acceptance_and_notifies_once() {
         Err(BantoError::Validation { .. })
     ));
     assert_eq!(
-        e.manual(editor(0)).await.unwrap(),
+        e.manual(ManualCompletion {
+            confirmation_id: &e.status().await.confirmation_id.unwrap(),
+            ..editor(0)
+        })
+        .await
+        .unwrap(),
         CompletionOutcome::Created { revision: 1 }
     );
     let first = e.latest().await;
@@ -793,7 +813,12 @@ async fn a_changed_version_marks_once_rebuild_keeps_v1_and_cleanup_does_not_mark
     let pass = e.seal(due() + HOUR_MS).await;
     assert_eq!(pass.exported[0].1, 2);
     assert_eq!(
-        e.manual(updated(1)).await.unwrap(),
+        e.manual(ManualCompletion {
+            confirmation_id: &e.status().await.confirmation_id.unwrap(),
+            ..updated(1)
+        })
+        .await
+        .unwrap(),
         CompletionOutcome::Created { revision: 2 }
     );
     let second = e.latest().await;
@@ -836,6 +861,47 @@ async fn a_changed_version_marks_once_rebuild_keeps_v1_and_cleanup_does_not_mark
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirming_a_missing_hour_does_not_accept_another_missing_hour_after_reseal() {
+    let e = Env::setup(Some(5)).await;
+    e.seal(due()).await;
+    let first = e.status().await;
+    assert!(first.missing_fields[0].contains("5時"));
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(e.sqlite());
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM samples_1 WHERE ptime=?")
+        .bind(start() + HOUR_MS)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    e.seal(due() + HOUR_MS).await;
+    let second = e.status().await;
+    assert!(second.missing_fields[0].contains("1時"));
+    assert_ne!(first.confirmation_id, second.confirmation_id);
+    assert!(is_revision_conflict(
+        &e.manual(ManualCompletion {
+            confirmation_id: &first.confirmation_id.unwrap(),
+            ..editor(0)
+        })
+        .await
+        .unwrap_err()
+    ));
+    assert!(storage::latest(&e.pool, &e.key).await.unwrap().is_none());
+    assert_eq!(
+        e.manual(ManualCompletion {
+            confirmation_id: &second.confirmation_id.unwrap(),
+            ..editor(0)
+        })
+        .await
+        .unwrap(),
+        CompletionOutcome::Created { revision: 1 }
+    );
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_status_is_read_only_and_requires_explicit_missing_confirmation() {
     let e = Env::setup(Some(5)).await;
     let target = actions::FinalTarget {
@@ -864,7 +930,9 @@ async fn manual_status_is_read_only_and_requires_explicit_missing_confirmation()
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].revision, 0);
     assert!(rows[0].message.is_some());
+    let confirmation_id = status.confirmation_id.unwrap();
     let no_ack = |n| ManualCompletion {
+        confirmation_id: &confirmation_id,
         accept_missing: false,
         ..editor(n)
     };
@@ -879,7 +947,15 @@ async fn manual_status_is_read_only_and_requires_explicit_missing_confirmation()
     ));
     let draft = e
         .service()
-        .manual_snapshot(e.key.report_id, DAY, now, editor(0))
+        .manual_snapshot(
+            e.key.report_id,
+            DAY,
+            now,
+            ManualCompletion {
+                confirmation_id: &confirmation_id,
+                ..editor(0)
+            },
+        )
         .await
         .unwrap();
     let row = actions::commit(&e.pool, draft).await.unwrap();

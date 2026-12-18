@@ -760,7 +760,7 @@ async fn report_finals_allow_reads_but_reject_viewer_grant_and_config_key() {
         .await
         .unwrap()
         .key;
-    let body = json!({"reportId":1,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"acceptMissing":true,"reason":"確認"});
+    let body = json!({"reportId":1,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"acceptMissing":true,"confirmationId":"stale","reason":"確認"});
     for token in [&viewer, &local, &key] {
         assert_eq!(
             send(
@@ -831,7 +831,7 @@ async fn report_finals_sealed_missing_manual_rebuild_and_audit() {
     assert_eq!(status, StatusCode::OK, "{created}");
     let id = created["id"].as_i64().unwrap();
     let base = format!("/api/report-finals/{id}/daily/2026-12-01");
-    let mut request = json!({"reportId":id,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"reason":"点検で停止","acceptMissing":true});
+    let mut request = json!({"reportId":id,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"reason":"点検で停止","acceptMissing":true,"confirmationId":"stale"});
     let post = |payload| {
         send(
             &router,
@@ -891,6 +891,9 @@ async fn report_finals_sealed_missing_manual_rebuild_and_audit() {
     assert_eq!(code, StatusCode::OK, "{check}");
     assert_eq!(check["missing"], true);
     assert_eq!(check["canComplete"], true);
+    assert_eq!(post(request.clone()).await.0, StatusCode::CONFLICT);
+    assert!(!check["missingFields"].as_array().unwrap().is_empty());
+    request["confirmationId"] = check["confirmationId"].clone();
     request["acceptMissing"] = json!(false);
     assert_eq!(
         post(request.clone()).await.0,

@@ -77,6 +77,8 @@ test('記録なしの確認と理由の両方が揃ってから手動で完成�
 				definitionRevision: 3,
 				revision: 0,
 				canComplete: true,
+				confirmationId: 'confirmed',
+				missingFields: ['1ページ 1列目 温度：5時（6行目）'],
 				missing: true,
 				message: '記録なしがあります'
 			}
@@ -88,11 +90,35 @@ test('記録なしの確認と理由の両方が揃ってから手動で完成�
 	await page.goto('/reports/daily?id=7&date=2025-04-01');
 	await page.getByRole('button', { name: '完成状況を確認' }).click();
 	const submit = page.getByTestId('report-final-submit');
+	await expect(page.getByLabel('記録なしの欄', { exact: true })).toContainText('温度：5時');
 	await expect(submit).toHaveText('このまま完成');
 	await expect(submit).toBeDisabled();
 	await page.getByLabel('完成の理由').fill('定期点検');
 	await expect(submit).toBeDisabled();
 	await page.getByLabel('記録なしの欄を含めて完成することを確認しました').check();
+	await page.route(
+		'**/api/report-finals',
+		(route) =>
+			route.fulfill({
+				status: 409,
+				json: {
+					kind: 'validation',
+					field_errors: [{ field: 'expectedRevision', message: '確認後に集計結果が変わりました。' }]
+				}
+			}),
+		{ times: 1 }
+	);
+	await submit.click();
+	await expect(page.getByTestId('report-final-status')).toContainText(
+		'確認後に集計結果が変わりました。'
+	);
+	await expect(submit).toHaveCount(0);
+	await page.getByRole('button', { name: '完成状況を確認' }).click();
+	const ack = page.getByLabel('記録なしの欄を含めて完成することを確認しました');
+	await expect(ack).not.toBeChecked();
+	await page.getByLabel('完成の理由').fill('定期点検');
+	await expect(submit).toBeDisabled();
+	await ack.check();
 	const post = page.waitForRequest(
 		(req) => req.method() === 'POST' && req.url().endsWith('/api/report-finals')
 	);
@@ -102,6 +128,7 @@ test('記録なしの確認と理由の両方が揃ってから手動で完成�
 		expectedRevision: 0,
 		expectedDefinitionRevision: 3,
 		acceptMissing: true,
+		confirmationId: 'confirmed',
 		reason: '定期点検'
 	});
 	await expect(page.getByTestId('report-final-detail')).toContainText('保存時1の集計');

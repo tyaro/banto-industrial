@@ -1303,6 +1303,12 @@
           "canComplete": {
             "type": "boolean"
           },
+          "confirmationId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "definitionRevision": {
             "format": "int64",
             "type": "integer"
@@ -1313,6 +1319,12 @@
           "missing": {
             "type": "boolean"
           },
+          "missingFields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "revision": {
             "format": "int64",
             "type": "integer"
@@ -1322,6 +1334,7 @@
           "definitionRevision",
           "revision",
           "canComplete",
+          "missingFields",
           "missing",
           "message"
         ],

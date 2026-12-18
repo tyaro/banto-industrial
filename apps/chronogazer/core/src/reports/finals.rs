@@ -31,6 +31,7 @@ pub struct ManualCompletion<'a> {
     pub expected_definition_revision: i64,
     pub kind: &'a str,
     pub accept_missing: bool,
+    pub confirmation_id: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,19 @@ impl PendingReason {
             Self::SourceChanged => "計算中に元が変わりました。もう一度計算してください。",
         }
     }
+}
+
+// 確認時と保存時に同じ順序で集計する。時刻や操作者は含めず、元ファイル名は外へ出さない。
+fn confirmation_id(completed: &compute::Completion) -> Result<String, BantoError> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let bytes = serde_json::to_vec(&(&completed.table, &completed.used, &completed.missing_fields))
+        .map_err(|_| BantoError::Storage("確認用の集計結果を取得できません。".into()))?;
+    let mut id = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(id, "{byte:02x}").expect("String write");
+    }
+    Ok(id)
 }
 
 fn invalid(field: &str, message: &str) -> BantoError {
@@ -176,6 +190,9 @@ impl FinalService<'_> {
             .assess(&report, period, now_ms, previous.as_ref(), true)
             .await?
             .map_err(|reason| invalid("period", reason.message()))?;
+        if confirmation_id(&completed)? != request.confirmation_id {
+            return Err(revision_conflict_error("確認後に元のデータまたは集計結果が変わりました。記録なしの欄を含め、完成状況をもう一度確認してください。"));
+        }
         if completed.missing && !request.accept_missing {
             return Err(invalid("acceptMissing", PendingReason::NoRecord.message()));
         }

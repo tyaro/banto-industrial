@@ -11474,6 +11474,7 @@ mod tests {
             expected_definition_revision: 1,
             reason: "確認済み".into(),
             accept_missing: false,
+            confirmation_id: "test".into(),
         };
         state.set_session_for_test(None);
         assert!(matches!(

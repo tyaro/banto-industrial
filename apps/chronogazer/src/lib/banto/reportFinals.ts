@@ -18,6 +18,7 @@ export interface CompleteRequest extends FinalTarget {
 	expectedDefinitionRevision: number;
 	reason: string;
 	acceptMissing: boolean;
+	confirmationId: string;
 }
 export interface FinalRow extends FinalTarget {
 	name: string;
@@ -41,6 +42,8 @@ export interface FinalStatus {
 	definitionRevision: number;
 	revision: number;
 	canComplete: boolean;
+	confirmationId: string | null;
+	missingFields: string[];
 	missing: boolean;
 	message: string;
 }

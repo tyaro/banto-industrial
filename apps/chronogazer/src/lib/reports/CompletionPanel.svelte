@@ -5,7 +5,6 @@
 		type FinalStatus,
 		type FinalTarget
 	} from '#lib/banto/reportFinals.js';
-	import { isRevisionConflict } from '#lib/banto/revisionConflict.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { canWriteResources } from '#lib/permissions.js';
 	import { resolveAppPath } from '#lib/navigation.js';
@@ -28,6 +27,7 @@
 	let saved = $state(0);
 	const ready = $derived(
 		status?.canComplete &&
+			status.confirmationId &&
 			editor &&
 			status.definitionRevision === definitionRevision &&
 			reason.trim() !== '' &&
@@ -41,13 +41,14 @@
 		status = null;
 		saved = 0;
 		try {
-			if (save && checked) {
+			if (save && checked?.confirmationId) {
 				const row = await completeReport({
 					...target,
 					expectedRevision: checked.revision,
 					expectedDefinitionRevision: checked.definitionRevision,
 					reason: reason.trim(),
-					acceptMissing: checked.missing && accepted
+					acceptMissing: checked.missing && accepted,
+					confirmationId: checked.confirmationId
 				});
 				saved = row.revision;
 			} else {
@@ -60,11 +61,7 @@
 					? '完成版の保存結果を確認できませんでした。完成状況を確認してください。'
 					: '完成状況を確認できませんでした。'
 			);
-			error = isRevisionConflict(err)
-				? '帳票または完成版が更新されました。再読み込みして確認してください。'
-				: issue.kind === 'notFound'
-					? '帳票が見つかりません。'
-					: issue.message;
+			error = issue.kind === 'notFound' ? '帳票が見つかりません。' : issue.message;
 		} finally {
 			busy = false;
 			reason = '';
@@ -85,6 +82,13 @@
 		<FinalDetailView {target} latest={saved} />
 	{:else if status}
 		<p role="status">{status.message}</p>
+		{#if status.missing}
+			<ul aria-label="記録なしの欄">
+				{#each status.missingFields as field, i (i)}
+					<li>{field}</li>
+				{/each}
+			</ul>
+		{/if}
 		{#if status.definitionRevision !== definitionRevision}
 			<p role="alert">定義が変わりました。途中経過を再読み込みしてください。</p>
 		{:else if status.canComplete && editor}
@@ -128,6 +132,9 @@
 		align-items: center;
 		gap: 1rem;
 		flex-wrap: wrap;
+	}
+	li {
+		overflow-wrap: anywhere;
 	}
 	p {
 		margin: 0;

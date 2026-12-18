@@ -642,6 +642,7 @@ impl CollectorService {
                             expected_definition_revision: request.expected_definition_revision,
                             kind: &request.kind,
                             accept_missing: request.accept_missing,
+                            confirmation_id: &request.confirmation_id,
                         },
                     )
                     .await

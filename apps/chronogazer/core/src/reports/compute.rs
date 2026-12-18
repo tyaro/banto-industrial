@@ -1341,6 +1341,8 @@ pub struct Completion {
     pub days: Vec<String>,
     /// 「記録なし」の行がある（年報は日の行も含む）。
     pub missing: bool,
+    /// 手動確認用。年報では月の表に表れない欠測日も含める。
+    pub missing_fields: Vec<String>,
     /// 「このまま完成」でも確定できない。
     pub unusable: bool,
 }
@@ -1395,13 +1397,13 @@ pub(crate) fn completion_bounds(
 
 /// 年報の表では 1 日の記録なしを「一部欠け」としか判定できない。完成時だけ、月の行と
 /// 同じ読みの設定・同じ窓で日ごとの集計も確かめる（§5.5）。表の値は日から合成しない。
-async fn missing_day(
+async fn missing_days(
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
     report: &Report,
     reads: &[TagRead],
     dates: &[LocalDate],
-) -> Result<bool, ReportComputeError> {
+) -> Result<Vec<Vec<String>>, ReportComputeError> {
     let bounds: Vec<_> = dates.iter().map(|d| day_bounds(zone, *d)).collect();
     check_hour_aligned(&bounds, "year")?;
     let ranges: Vec<_> = bounds
@@ -1409,15 +1411,26 @@ async fn missing_day(
         .map(|(start_ms, end_ms)| RowRange { start_ms, end_ms })
         .collect();
     let read = checked_rows(session, reads, &ranges).await?;
-    Ok(report.pages.iter().flat_map(|p| &p.items).any(|item| {
+    let mut fields = Vec::new();
+    for item in report.pages.iter().flat_map(|p| &p.items) {
         let rows = read.get(&item.tag_id);
-        (0..ranges.len()).any(|index| {
-            rows.and_then(|r| r.rows.get(index))
+        let mut days = Vec::new();
+        for (index, date) in dates.iter().enumerate() {
+            if rows
+                .and_then(|r| r.rows.get(index))
                 .and_then(|r| r.rolled.as_ref())
                 .and_then(|b| row_value(item, b))
                 .is_none()
-        })
-    }))
+            {
+                days.push(format!(
+                    "{:04}-{:02}-{:02}",
+                    date.year, date.month, date.day
+                ));
+            }
+        }
+        fields.push(days);
+    }
+    Ok(fields)
 }
 
 /// 指定された定義の写しで計算する。途中で定義を読み直さず、全ての読みが終わってから
@@ -1480,28 +1493,56 @@ pub async fn completion(
         }
         _ => unreachable!("calendar で検証済み"),
     };
-    let mut missing = false;
-    let mut unusable = now_ms < to_ms;
-    for item in pages.iter().flat_map(|p| &p.items) {
-        for cell in &item.cells {
-            match cell.state {
-                CellState::Pending | CellState::NotApplicable => unusable = true,
-                CellState::NoRecord => missing = true,
-                CellState::Partial | CellState::Ok => {}
+    let table = table.map_err(|err| ReportComputeError::Unavailable(err.to_string()))?;
+    let unusable = now_ms < to_ms
+        || pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .flat_map(|i| &i.cells)
+            .any(|cell| matches!(cell.state, CellState::Pending | CellState::NotApplicable));
+    let mut days = match annual_reads.filter(|_| !unusable) {
+        Some(reads) => missing_days(&session, zone, report, &reads, &dates).await?,
+        None => Vec::new(),
+    }
+    .into_iter();
+    let mut missing_fields = Vec::new();
+    for (page_index, page) in pages.iter().enumerate() {
+        for (column, item) in page.items.iter().enumerate() {
+            let mut labels = Vec::new();
+            for (index, cell) in item.cells.iter().enumerate() {
+                if cell.state != CellState::NoRecord {
+                    continue;
+                }
+                let row = &table["rows"][index];
+                labels.push(match report.kind.as_str() {
+                    KIND_DAILY => format!("{}時（{}行目）", row["localHour"], index + 1),
+                    KIND_MONTHLY => format!("{}日", index + 1),
+                    _ => format!("{}年{}月", row["year"], row["month"]),
+                });
+            }
+            if let Some(dates) = days.next() {
+                labels.extend(dates);
+            }
+            if !labels.is_empty() {
+                missing_fields.push(format!(
+                    "{}ページ {}列目 {}：{}",
+                    page_index + 1,
+                    column + 1,
+                    item.heading,
+                    labels.join("、")
+                ));
             }
         }
     }
-    if let Some(reads) = annual_reads.filter(|_| !missing && !unusable) {
-        missing = missing_day(&session, zone, report, &reads, &dates).await?;
-    }
     Ok(Completion {
-        table: table.map_err(|err| ReportComputeError::Unavailable(err.to_string()))?,
+        table,
         used: session.used_sources(),
         from_ms,
         to_ms,
         utc_offset_ms,
         days: dates.into_iter().map(LocalDate::to_yyyymmdd).collect(),
-        missing,
+        missing: !missing_fields.is_empty(),
+        missing_fields,
         unusable,
     })
 }

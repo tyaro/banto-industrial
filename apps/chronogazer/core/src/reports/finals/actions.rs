@@ -50,6 +50,8 @@ pub struct CompleteRequest {
     pub expected_definition_revision: i64,
     pub reason: String,
     pub accept_missing: bool,
+    /// 完成状況の確認時に返された集計結果の識別子。
+    pub confirmation_id: String,
 }
 #[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +86,8 @@ pub struct FinalStatus {
     pub definition_revision: i64,
     pub revision: i64,
     pub can_complete: bool,
+    pub confirmation_id: Option<String>,
+    pub missing_fields: Vec<String>,
     pub missing: bool,
     pub message: String,
 }
@@ -207,12 +211,22 @@ impl FinalService<'_> {
             ));
         }
         let old = storage::latest(self.pool, &key).await?;
+        let mut confirmation = None;
+        let mut missing_fields = Vec::new();
         let (can_complete, missing, message) = match self
             .assess(&report, &key.period, now, old.as_ref(), true)
             .await
         {
-            Ok(Ok(c)) if c.missing => (true, true, PendingReason::NoRecord.message().to_owned()),
-            Ok(Ok(_)) => (true, false, "締めを確認しました。".to_owned()),
+            Ok(Ok(c)) => {
+                confirmation = Some(confirmation_id(&c)?);
+                missing_fields = c.missing_fields;
+                let message = if c.missing {
+                    PendingReason::NoRecord.message()
+                } else {
+                    "締めを確認しました。"
+                };
+                (true, c.missing, message.to_owned())
+            }
             Ok(Err(reason)) => (false, false, reason.message().to_owned()),
             Err(BantoError::Validation { field_errors }) => (
                 false,
@@ -229,6 +243,8 @@ impl FinalService<'_> {
             definition_revision: report.revision,
             revision: old.map_or(0, |s| s.revision),
             can_complete,
+            confirmation_id: confirmation,
+            missing_fields,
             missing,
             message,
         })

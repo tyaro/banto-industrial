@@ -15,7 +15,8 @@ const request = {
 	expectedRevision: 1,
 	expectedDefinitionRevision: 4,
 	reason: '点検',
-	acceptMissing: true
+	acceptMissing: true,
+	confirmationId: 'confirmed'
 };
 describe('帳票の完成版', () => {
 	it('REST は期間と版を区別し、理由と確認済みの版を渡す', async () => {
