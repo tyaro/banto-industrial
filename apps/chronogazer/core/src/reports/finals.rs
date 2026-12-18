@@ -17,7 +17,7 @@ use sqlx::SqlitePool;
 
 use super::compute::{self, local_to_utc_ms, LocalZone, ReportComputeError, DAY_MS, HOUR_MS};
 use super::{field_error, Report, ReportService};
-use crate::revision::revision_conflict_error;
+use crate::revision::{is_revision_conflict, revision_conflict_error};
 use crate::users::Role;
 use storage::{FinalKey, FinalSnapshot};
 
@@ -141,6 +141,15 @@ impl FinalService<'_> {
             .await
     }
 
+    async fn eligible(&self, report: &Report, to_ms: i64) -> Result<bool, BantoError> {
+        let created: Option<i64> = sqlx::query_scalar("SELECT unixepoch(?) * 1000")
+            .bind(&report.created_at)
+            .fetch_one(self.pool)
+            .await
+            .map_err(super::storage)?;
+        Ok(report.enabled && created.is_some_and(|t| t < to_ms))
+    }
+
     async fn complete(
         &self,
         report_id: i64,
@@ -154,15 +163,8 @@ impl FinalService<'_> {
                 ReportComputeError::Request(error) => error,
                 _ => BantoError::Storage("帳票の対象期間を取得できません。".into()),
             })?;
-        if manual.is_none() {
-            let created: Option<i64> = sqlx::query_scalar("SELECT unixepoch(?) * 1000")
-                .bind(&report.created_at)
-                .fetch_one(self.pool)
-                .await
-                .map_err(super::storage)?;
-            if !report.enabled || created.is_none_or(|t| t >= to) {
-                return Ok(CompletionOutcome::Ineligible);
-            }
+        if manual.is_none() && !self.eligible(&report, to).await? {
+            return Ok(CompletionOutcome::Ineligible);
         }
         let key = FinalKey {
             report_id,
@@ -242,8 +244,52 @@ impl FinalService<'_> {
             changed_at_ms: None,
             changes: vec![],
         };
-        storage::append(self.pool, &snapshot, expected).await?;
-        Ok(CompletionOutcome::Created { revision })
+        self.save(&snapshot, expected).await
+    }
+
+    // 同時に走った別の巡回が同じ期間を完成させていれば成功扱いにする。
+    // 手動操作の競合は、確認した版が古くなったことを必ず操作者に返す。
+    async fn save(
+        &self,
+        snapshot: &FinalSnapshot,
+        expected: i64,
+    ) -> Result<CompletionOutcome, BantoError> {
+        let conflict = match storage::append(self.pool, snapshot, expected).await {
+            Ok(()) => {
+                return Ok(CompletionOutcome::Created {
+                    revision: snapshot.revision,
+                })
+            }
+            Err(BantoError::NotFound { .. }) if snapshot.automatic => {
+                return Ok(CompletionOutcome::Ineligible);
+            }
+            Err(error) if snapshot.automatic && is_revision_conflict(&error) => error,
+            Err(error) => return Err(error),
+        };
+        let key = &snapshot.key;
+        let current = match ReportService::new(self.pool.clone())
+            .get(key.report_id)
+            .await
+        {
+            Ok(report) => report,
+            Err(BantoError::NotFound { .. }) => return Ok(CompletionOutcome::Ineligible),
+            Err(error) => return Err(error),
+        };
+        if current.kind != key.kind || !self.eligible(&current, snapshot.to_ms).await? {
+            return Ok(CompletionOutcome::Ineligible);
+        }
+        let bounds = (snapshot.from_ms, snapshot.to_ms);
+        if compute::completion_bounds(self.zone, &current, &key.period).ok() == Some(bounds)
+            && storage::latest(self.pool, key)
+                .await?
+                .is_some_and(|latest| {
+                    (latest.from_ms, latest.to_ms) == bounds
+                        && latest.utc_offset_ms == snapshot.utc_offset_ms
+                })
+        {
+            return Ok(CompletionOutcome::AlreadyComplete);
+        }
+        Err(conflict)
     }
 
     async fn prepare(

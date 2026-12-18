@@ -271,6 +271,57 @@ async fn a_missing_hour_requires_audited_manual_acceptance_and_notifies_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_automatic_completion_creates_once_without_a_revision_conflict() {
+    use CompletionOutcome::{AlreadyComplete, Created};
+    let e = Env::setup(None).await;
+    e.seal(due()).await;
+    let results = tokio::join!(e.auto(due()), e.auto(due()));
+    assert!(matches!(
+        results,
+        (Created { revision: 1 }, AlreadyComplete) | (AlreadyComplete, Created { revision: 1 })
+    ));
+    assert!(crate::revision::is_revision_conflict(
+        &e.manual(editor(0)).await.unwrap_err()
+    ));
+    assert_eq!(e.latest().await.revision, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM report_finals")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_or_deleted_while_computing_is_ineligible_at_automatic_save() {
+    let mut e = Env::setup(None).await;
+    e.seal(due()).await;
+    assert_eq!(
+        e.auto(due()).await,
+        CompletionOutcome::Created { revision: 1 }
+    );
+    // もう一方の巡回が持つ計算済みの内容。書き込むまでに定義が変わる。
+    let pending = e.latest().await;
+    let reports = ReportService::new(e.pool.clone());
+    e.payload.expected_revision = Some(pending.definition_revision);
+    e.payload.enabled = Some(false);
+    reports.update(e.key.report_id, &e.payload).await.unwrap();
+    assert_eq!(
+        e.service().save(&pending, 0).await.unwrap(),
+        CompletionOutcome::Ineligible
+    );
+    reports.delete(e.key.report_id).await.unwrap();
+    assert_eq!(
+        e.service().save(&pending, 0).await.unwrap(),
+        CompletionOutcome::Ineligible
+    );
+    assert_eq!(e.latest().await, pending);
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_checks_eligibility_and_waits_for_real_archive_even_for_manual() {
     let e = Env::setup(None).await;
     assert_eq!(
