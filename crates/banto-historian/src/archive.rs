@@ -943,12 +943,14 @@ async fn run_scheduled(
             if report.stopped || stop_requested(&stop) {
                 return;
             }
+            let mut visited_until = cutoff;
             if let Some(store) = events.as_deref() {
-                // 値の書き出し中に時計が戻っていれば、今より先の日を締めない。
-                event_export::close_pass(
+                // 値の巡回中に時計が戻った場合も、開始時の境まで候補を調べる。
+                // 見送った日を覚えておけば、次の時計確認までに元の境に戻っても拾える。
+                visited_until = event_export::close_pass(
                     store,
                     &archive_root(&place),
-                    closing_cutoff(clock.as_ref()),
+                    cutoff,
                     clock.as_ref(),
                     &stop,
                     &mut report,
@@ -958,7 +960,7 @@ async fn run_scheduled(
                     return;
                 }
             }
-            last_cutoff = Some(cutoff);
+            last_cutoff = Some(visited_until);
             retry_at_ms = (!report.failed.is_empty())
                 .then(|| clock.now_ms().saturating_add(after_ms(retry_after)));
             // 全体の巡回は見送りも含むので、その結果で置き換える。

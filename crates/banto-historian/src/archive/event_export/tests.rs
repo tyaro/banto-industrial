@@ -28,6 +28,10 @@ pub(super) fn before_publish() {
     }
 }
 
+pub(in crate::archive) fn on_next_publish(hook: impl FnOnce() + 'static) {
+    BEFORE_PUBLISH.set(Some(Box::new(hook)));
+}
+
 #[tokio::test]
 async fn stop_or_clock_rollback_after_the_final_chunk_leaves_no_files_and_can_retry() {
     let temp = tempfile::tempdir().unwrap();
@@ -44,14 +48,14 @@ async fn stop_or_clock_rollback_after_the_final_chunk_leaves_no_files_and_can_re
         let at_publish = clock.clone();
         let signal = tx.clone();
         let month = dir.clone();
-        BEFORE_PUBLISH.set(Some(Box::new(move || {
+        on_next_publish(move || {
             assert!(month.join("20261218.events.g0001.parquet.tmp").exists());
             if stopping {
                 signal.send_replace(true);
             } else {
                 at_publish.set_now_ms(START - DAY);
             }
-        })));
+        });
         let report = close_event_pass(&store, &place, &*clock, &stop).await;
         assert_eq!(report.stopped, stopping);
         assert!(report.failed.is_empty());

@@ -19,7 +19,7 @@ use marker::{generations, Marker};
 
 mod marker;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// 動いていた時間と欠けは [`DayRecord`] も併せて見る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +101,8 @@ pub async fn event_day_state(
     }
 }
 
+/// 巡回した範囲の境（その日は含まない）を返す。時計が戻ったときは最初に見送った日。
+/// 書き出しの失敗は従来どおり report.failed で再試行するので、境を戻さない。
 pub(super) async fn close_pass(
     store: &EventStore,
     data_root: &Arc<dyn ArchiveDir>,
@@ -108,40 +110,42 @@ pub(super) async fn close_pass(
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
     report: &mut PassReport,
-) {
+) -> LocalDate {
     if report.stopped || stop_requested(stop) {
         report.stopped = true;
-        return;
+        return cutoff;
     }
     let days = match store.archive_days(cutoff).await {
         Ok(days) => days,
         Err(err) => {
             eprintln!("banto: 出来事の締める日を読めません: {err}");
             report.failed.push(("event_days".into(), err.to_string()));
-            return;
+            return cutoff;
         }
     };
     for (day, activity) in days {
-        // 古い順なので、列挙後に時計が戻って締められない日以降は次の巡回に任せる。
-        if day >= closing_cutoff(clock) {
-            break;
-        }
         if stop_requested(stop) {
             report.stopped = true;
             break;
         }
-        let name = format!("{}.events", day.to_yyyymmdd());
-        let result = close_day(store, data_root.clone(), day, activity, clock, stop, report).await;
-        if let Err(err) = result {
-            eprintln!("banto: {name} を締められません（後でやり直します）: {err}");
-            report.failed.push((name, err));
+        // 古い順なので、時計が戻って締められない日以降は次の巡回に任せる。
+        if day >= closing_cutoff(clock) {
+            return day;
         }
-        if report.stopped {
-            break;
+        let name = format!("{}.events", day.to_yyyymmdd());
+        match close_day(store, data_root.clone(), day, activity, clock, stop, report).await {
+            Ok(true) => {}
+            Ok(false) => return day,
+            Err(err) => {
+                eprintln!("banto: {name} を締められません（後でやり直します）: {err}");
+                report.failed.push((name, err));
+            }
         }
     }
+    cutoff
 }
 
+/// 印が最新か公開できたら true、停止か時計の巻き戻しで中断したら false。
 async fn close_day(
     store: &EventStore,
     root: Arc<dyn ArchiveDir>,
@@ -150,7 +154,7 @@ async fn close_day(
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
     report: &mut PassReport,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let date = date_of(day)?;
     let now = clock.now_ms();
     let store_id = store.store_id().to_string();
@@ -176,7 +180,7 @@ async fn close_day(
     }
     if latest.is_some_and(|m| m.matches(store.store_id(), activity)) {
         report.up_to_date += 1;
-        return Ok(());
+        return Ok(true);
     }
     let generation = latest_number
         .checked_add(1)
@@ -207,7 +211,7 @@ async fn close_day(
     } else {
         report.exported.push((name, generation));
     }
-    published.map(|_| ())
+    published
 }
 
 /// 最初の行が来るまではファイルを作らない。読み終えたら公開前に読み取りを解く。

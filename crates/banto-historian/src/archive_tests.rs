@@ -598,6 +598,65 @@ async fn wait_for_pass(what: &str, n: usize) {
 }
 
 #[tokio::test]
+async fn scheduler_retries_events_after_rollback_during_event_publication() {
+    check_event_retry_after_rollback(false).await;
+}
+
+#[tokio::test]
+async fn scheduler_retries_events_after_rollback_during_value_publication() {
+    check_event_retry_after_rollback(true).await;
+}
+
+async fn check_event_retry_after_rollback(during_values: bool) {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    let clock = Arc::new(ManualClock::new(DAY1_MS, OFFSET_MS));
+    let store = Arc::new(
+        EventStore::open(&place, clock.clone(), "test")
+            .await
+            .unwrap(),
+    );
+    store.mark_alive(None).await.unwrap();
+    let closing_time = NEXT_MIDNIGHT_MS + HOUR_MS;
+    clock.set_now_ms(closing_time);
+    let at_publish = clock.clone();
+    let rewind = move || at_publish.set_now_ms(closing_time - 1);
+    if during_values {
+        write_day(data.path(), DAY1_MS, 2).await;
+        BEFORE_PUBLISH.set(Some(Box::new(rewind)));
+    } else {
+        event_export::tests::on_next_publish(rewind);
+    }
+    let (tx, stop) = stop_rx();
+    let task = tokio::spawn(run_scheduled(
+        place,
+        no_pinned(),
+        Some(store.clone()),
+        clock.clone(),
+        Schedule {
+            // 次の時計確認は下の watch の通知で起こす。
+            interval: Duration::from_secs(3600),
+            retry_after: RETRY_AFTER,
+            deferred_retry: DEFERRED_RETRY,
+        },
+        stop,
+    ));
+    wait_for_pass("起動時の巡回が終わらない", 1).await;
+    BEFORE_PUBLISH.set(None);
+    let marker = month_dir(data.path()).join("20260712.events.g0001.events.json");
+    assert_eq!(clock.now_ms(), closing_time - 1);
+    assert!(!marker.exists());
+    // 次の確認より前に開始時と同じ境に戻る。翌日や失敗の再試行を待たずに締め直す。
+    clock.set_now_ms(closing_time);
+    tx.send_replace(false);
+    wait_for_pass("時計の巻き戻しで見送った出来事を締め直さない", 2).await;
+    assert!(marker.is_file());
+    tx.send_replace(true);
+    task.await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_events_retry_with_the_full_pass_and_not_deferred_values() {
     use crate::events::{EventBody, EventCategory, NewEvent, LOCAL_PRODUCER};
 
