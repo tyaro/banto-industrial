@@ -743,7 +743,8 @@ async fn value_failure_is_recorded_once_per_day_without_paths_and_survives_a_clo
         .await
         .unwrap();
     let (_tx, stop) = stop_rx();
-    write_day(data.path(), DAY1_MS, 2).await;
+    let source = data.path().join(D1_FILE);
+    std::fs::write(&source, b"not a sqlite database").unwrap();
     std::fs::write(data.path().join(ARCHIVE_DIR), b"blocked").unwrap();
     let pass = || {
         close_pass_with_budget(
@@ -760,10 +761,19 @@ async fn value_failure_is_recorded_once_per_day_without_paths_and_survives_a_clo
         )
     };
     let detected = clock.now_ms();
-    for delta in [0, HOUR_MS, DAY_MS] {
-        clock.advance_ms(delta);
-        assert_eq!(pass().await.failed.len(), 1);
-    }
+    // 初回は元を開けず、1 時間後は元を開けても書き出し先を開けない。
+    // 判明した元の id や世代によらず、同じ日の同じ名前の値の失敗は 1 件だけ。
+    let first = pass().await;
+    assert_eq!(first.failed.len(), 1);
+    std::fs::rename(&source, data.path().join("broken")).unwrap();
+    write_day(data.path(), DAY1_MS, 2).await;
+    clock.advance_ms(HOUR_MS);
+    let retry = pass().await;
+    assert_eq!(retry.failed.len(), 1);
+    assert_ne!(first.failed[0].1, retry.failed[0].1);
+    assert_eq!(recorded(&store).await.len(), 1);
+    clock.advance_ms(DAY_MS);
+    assert_eq!(pass().await.failed.len(), 1);
     let events = recorded(&store).await;
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].time_ms, detected);
@@ -772,8 +782,10 @@ async fn value_failure_is_recorded_once_per_day_without_paths_and_survives_a_clo
         assert_eq!(event.kind, KIND_ARCHIVE_FAILED);
         let payload = event.payload.unwrap();
         assert_eq!(payload["stage"], "values");
-        assert_eq!(payload["target"]["source"], D1_FILE);
-        assert!(payload["target"]["file_id"].is_string());
+        assert_eq!(
+            payload["target"],
+            serde_json::json!({"day": "20260712", "source": D1_FILE})
+        );
         let folder = data.path().file_name().unwrap().to_str().unwrap();
         assert!(!payload.to_string().contains(folder));
         assert!(!event.text.unwrap().contains(folder));

@@ -322,12 +322,7 @@ async fn close_pass_with_budget(
             break;
         }
         let name = file_name_of(&info);
-        let mut target = ValueTarget {
-            name: &name,
-            file_id: None,
-            generation: None,
-        };
-        match close_file(place, &data_root, &mut target, clock, stop).await {
+        match close_file(place, &data_root, &name, clock, stop).await {
             Ok((FileOutcome::UpToDate, done)) => {
                 closed.extend(done);
                 report.up_to_date += 1;
@@ -362,12 +357,12 @@ async fn close_pass_with_budget(
                 eprintln!(
                     "banto: 時系列データファイル {name} の 2 段目への書き出しに失敗しました（後でやり直します）: {err}"
                 );
+                // 元を開けない回もあるため、失敗の対象には元の id や世代を使わない。
                 log.failed(
                     "values",
                     &format!("値（{name}）"),
                     serde_json::json!({
                         "day": info.date.to_yyyymmdd(), "source": name,
-                        "file_id": target.file_id, "generation": target.generation,
                     }),
                 )
                 .await;
@@ -546,25 +541,18 @@ async fn blocking<T: Send + 'static>(
         .map_err(|err| format!("書き出しの処理が異常終了しました: {err}"))
 }
 
-/// 途中で失敗した場合にも、判明した範囲で対象を区別して記録する。
-struct ValueTarget<'a> {
-    name: &'a str,
-    file_id: Option<String>,
-    generation: Option<u32>,
-}
-
 /// 1 ファイルを締める（モジュール doc「1 ファイルの扱い」）。
 async fn close_file(
     place: &DataPlace,
     data_root: &Arc<dyn ArchiveDir>,
-    target: &mut ValueTarget<'_>,
+    name: &str,
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
 ) -> Result<(FileOutcome, Option<correct::ClosedSource>), String> {
-    let reader = TsReader::open_in(place, target.name)
+    let reader = TsReader::open_in(place, name)
         .await
         .map_err(|err| err.to_string())?;
-    let result = close_open_file(&reader, data_root, target, clock, stop).await;
+    let result = close_open_file(&reader, data_root, name, clock, stop).await;
     reader.close().await;
     result
 }
@@ -572,13 +560,11 @@ async fn close_file(
 async fn close_open_file(
     reader: &TsReader,
     data_root: &Arc<dyn ArchiveDir>,
-    target: &mut ValueTarget<'_>,
+    name: &str,
     clock: &dyn Clock,
     stop: &watch::Receiver<bool>,
 ) -> Result<(FileOutcome, Option<correct::ClosedSource>), String> {
-    let name = target.name;
     let source = source_of(reader, name)?;
-    target.file_id = source.file_id().map(str::to_owned);
     let groups = raw_groups(reader)?;
     let (checked, unreadable) = {
         let (data_root, source) = (Arc::clone(data_root), source.clone());
@@ -600,7 +586,6 @@ async fn close_open_file(
         content_hash,
     };
     if let Some(valid) = valid_manifest(&source, Some(&current), &checked, &unreadable) {
-        target.generation = Some(valid.manifest().generation);
         let done = correct::ClosedSource::new(name, valid.manifest().clone());
         // 有効な印が読めても、改名の後のフォルダの確定に失敗した回の残りかもしれない。
         // 確定をやり直し、失敗したら UpToDate にしない（次のやり直しの対象）。
@@ -617,7 +602,6 @@ async fn close_open_file(
         checked.iter().map(CheckedManifest::manifest),
         &unreadable,
     );
-    target.generation = Some(generation);
     match export(reader, data_root, &source, generation, &groups, clock, stop).await? {
         Some(manifest) => Ok((
             FileOutcome::Exported {

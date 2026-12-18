@@ -45,6 +45,7 @@ impl StoreLog<'_> {
     }
 
     /// エラー文字列や置き場のパスを受け取らず、公開できる対象と処理の種類だけを残す。
+    /// `target` は失敗箇所が変わっても同じ対象なら同じ値になる項目だけで構成する。
     pub async fn failed(self, stage: &str, subject: &str, target: Value) {
         let text = format!("{subject}の書き出しに失敗しました。次の巡回でやり直します。");
         // 同じ対象・段階の失敗は検知したローカル日ごとに 1 件。翌日も続けば改めて残す。
