@@ -24,6 +24,7 @@
  * 名前から掃除する。自由トレンドが使うタグは消せないので、自由トレンド → タグ → 収集グループ →
  * 接続の順。他のスペックの有効な接続は一時的に無効にする（`user-simulator-monitor.spec.ts` と同じ）。
  */
+import { readFile } from 'node:fs/promises';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
 const ADMIN_USERNAME = 'e2e-admin';
@@ -326,6 +327,20 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		});
 		await page.keyboard.press('Control+p');
 		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
+
+		await page.goto('/historical?group=' + noteGroupId);
+		await expect(button('CSV 出力')).toBeVisible();
+		const [download] = await Promise.all([
+			page.waitForEvent('download'),
+			button('メモ CSV').click()
+		]);
+		expect(download.suggestedFilename()).toContain(NOTE_GROUP + '-メモ-');
+		const csv = await readFile(await download.path(), 'utf8');
+		expect(csv).toMatch(/^\uFEFF開始時刻,終了時刻,/);
+		expect(csv).toContain(TAG_RAMP);
+		expect(csv).toContain('運転再開');
+		expect(csv).not.toMatch(/定期点検|臨時点検/);
+		await page.goto('/free-trends?id=' + trends[FT_ONE].id);
 	});
 
 	test('3. 選択を替えると ?id= が替わる。一覧に無い ?id= は断る', async () => {

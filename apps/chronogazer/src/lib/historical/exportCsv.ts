@@ -13,6 +13,7 @@
  * - Excel で開く前提: 数式として読まれる見出しは先頭に `'` を付け（`formulaSafe`）、BOM を付ける。
  */
 import { csvFilename, csvForExcel, toCsv, type GridColumn } from '@banto/grid-svelte';
+import type { TrendNote } from '../banto/trendNotes';
 import type { CollectExport, CollectExportParams, ExportStat } from '../banto/collectAdmin';
 import {
 	normalizeUnit,
@@ -322,4 +323,35 @@ export function exportFileBase(groupName: string, choice: ExportChoice): string 
 
 export function exportFileName(groupName: string, choice: ExportChoice, now?: Date): string {
 	return csvFilename(exportFileBase(groupName, choice), now);
+}
+
+export function noteCsvFileName(groupName: string, now?: Date): string {
+	return csvFilename(`${sanitize(groupName)}-メモ`, now);
+}
+
+/** formulaSafe に加え、空白・制御文字を読み飛ばす表計算ソフトにも備える。 */
+function noteCell(text: string | null): string | null {
+	return text && /^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠\t\r\n]/u.test(text) ? `'${text}` : text;
+}
+
+/** 測定値の表は変えず、取消を除いた最新版を 1 件 1 行で出力する。 */
+export function buildNoteCsv(notes: TrendNote[]): string {
+	const column = (
+		id: string,
+		accessor: (note: TrendNote) => string | number | null
+	): GridColumn<TrendNote> => ({ id, header: id, accessor });
+	const columns = [
+		column('開始時刻', (n) => exportTimeLabel(n.timeMs, true)),
+		column('終了時刻', (n) => (n.endMs === null ? null : exportTimeLabel(n.endMs, true))),
+		column('タグID', (n) => n.tagId),
+		column('タグ名', (n) => noteCell(n.tagName)),
+		column('値', (n) => n.value),
+		column('メモ', (n) => noteCell(n.text)),
+		column('作成者', (n) => noteCell(n.creator)),
+		column('最終操作者', (n) => noteCell(n.author)),
+		column('最終記録時刻', (n) => exportTimeLabel(n.recordedAtMs, true)),
+		column('版', (n) => n.revision),
+		column('メモID', (n) => noteCell(n.id))
+	];
+	return csvForExcel(toCsv(columns, notes, { formulaSafe: true }));
 }

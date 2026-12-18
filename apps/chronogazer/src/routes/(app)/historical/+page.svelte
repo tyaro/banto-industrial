@@ -32,7 +32,11 @@
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { canWriteResources } from '#lib/permissions.js';
 	import { resolveAppPath } from '#lib/navigation.js';
-	import { getCollectHistory } from '#lib/banto/collectAdmin.js';
+	import { getCollectHistory, saveCsvFile } from '#lib/banto/collectAdmin.js';
+	import { isDemoBuild } from '#lib/banto/environment.js';
+	import { toastStore } from '#lib/toast.svelte.js';
+	import { loadOutputNotes, noteOutputMessage } from '#lib/monitor/noteOutput.js';
+	import { buildNoteCsv, exportKey, noteCsvFileName } from '#lib/historical/exportCsv.js';
 	import {
 		listCollectionGroups,
 		listTags,
@@ -377,6 +381,49 @@
 	const canExport = $derived(
 		penTagIds.length > 0 && checkRange(range).ok && request !== null && !loading
 	);
+
+	const demo = isDemoBuild();
+	const noteKey = $derived(selectedGroup && exportKey(selectedGroup.name, range, penTagIds));
+	let savingNotes = $state(false);
+	// 表示を切り替えて戻した場合も、前の読み込み結果は保存しない。
+	let generation = 0;
+	$effect(() => {
+		void noteKey;
+		void selectedGroup?.id;
+		void sessionStore.identity;
+		savingNotes = false;
+		return () => {
+			generation++;
+		};
+	});
+
+	async function exportNotes() {
+		if (demo || !canExport || !selectedGroup || savingNotes) return;
+		const started = generation;
+		const name = noteCsvFileName(selectedGroup.name);
+		savingNotes = true;
+		try {
+			const { startMs, endMs } = toTimeRange(range);
+			const notes = await loadOutputNotes([...penTagIds], startMs, endMs);
+			if (started !== generation) return;
+			if (!notes.length) {
+				toastStore.push('info', '表示期間に出力できるメモはありません');
+				return;
+			}
+			try {
+				const result = await saveCsvFile(name, buildNoteCsv(notes));
+				if (started === generation && result.saved) {
+					toastStore.push('success', `メモ ${notes.length} 件を CSV に出力しました`);
+				}
+			} catch {
+				if (started === generation) toastStore.push('error', 'メモ CSV を保存できませんでした');
+			}
+		} catch (error) {
+			if (started === generation) toastStore.push('error', noteOutputMessage(error));
+		} finally {
+			if (started === generation) savingNotes = false;
+		}
+	}
 	function exportTagInfo(tagId: number): { name: string; unit: string | null } {
 		const pen = pens.find((p) => p.tagId === tagId);
 		return pen ? { name: pen.name, unit: pen.unit } : { name: `タグ ID ${tagId}`, unit: null };
@@ -537,6 +584,16 @@
 					</div>
 					<button type="button" onclick={() => (exportOpen = true)} disabled={!canExport}>
 						CSV 出力
+					</button>
+					<button
+						type="button"
+						onclick={exportNotes}
+						disabled={demo || !canExport || savingNotes}
+						title={demo
+							? 'デモではメモを出力できません'
+							: '表示中のタグ・期間のメモを出力（取消済みを除く）'}
+					>
+						{savingNotes ? 'メモを出力中…' : 'メモ CSV'}
 					</button>
 				</div>
 				{#if rangeError !== null}

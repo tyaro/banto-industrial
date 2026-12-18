@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { HISTORY_MAX_WINDOW_MS, type CollectExport } from '../banto/collectAdmin';
 import {
 	buildExportCsv,
+	buildNoteCsv,
+	noteCsvFileName,
 	buildUnitNotesCsv,
 	exportFileBase,
 	exportFileName,
@@ -16,6 +18,60 @@ import {
 } from './exportCsv';
 
 const BOM = '﻿';
+
+describe('メモ CSV', () => {
+	const note = {
+		id: 'note-id',
+		revision: 2,
+		tagId: 4,
+		tagName: '圧力',
+		timeMs: 123,
+		endMs: 234,
+		value: -2.5,
+		text: '運転再開',
+		creator: '作業者',
+		author: '班長',
+		recordedAtMs: 345,
+		voided: false,
+		canEdit: true
+	};
+
+	it('測定値とは別名にし、時刻をミリ秒まで、負の値を数値として出す', () => {
+		expect(noteCsvFileName('ライン/1', new Date(2026, 0, 1, 9, 5))).toBe(
+			'ライン_1-メモ-20260101-0905.csv'
+		);
+		const [header, row, point] = buildNoteCsv([
+			note,
+			{ ...note, endMs: null, value: null, creator: null }
+		]).split('\r\n');
+		expect(header).toBe(
+			BOM + '開始時刻,終了時刻,タグID,タグ名,値,メモ,作成者,最終操作者,最終記録時刻,版,メモID'
+		);
+		expect(row).toBe(
+			[
+				exportTimeLabel(123, true),
+				exportTimeLabel(234, true),
+				4,
+				'圧力',
+				-2.5,
+				'運転再開',
+				'作業者',
+				'班長',
+				exportTimeLabel(345, true),
+				2,
+				'note-id'
+			].join(',')
+		);
+		expect(point).toContain(',,4,圧力,,運転再開,,班長,');
+	});
+
+	it('空白・改行の後の式も無効化し、引用符・カンマ・改行を保つ', () => {
+		const csv = buildNoteCsv([
+			{ ...note, tagName: '　＋1', creator: ' @a', author: '\t-2', text: ' \r\n=SUM(1,2)"確認"' }
+		]);
+		expect(csv).toContain(',\'　＋1,-2.5,"\' \r\n=SUM(1,2)""確認""",\' @a,\'\t-2,');
+	});
+});
 
 function result(partial: Partial<CollectExport>): CollectExport {
 	return {
