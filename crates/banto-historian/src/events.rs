@@ -67,6 +67,10 @@ pub const EVENTS_LOCK_FILE: &str = "events.lock";
 pub const LOCAL_PRODUCER: &str = "local";
 /// 異常終了の出来事の `kind`（分類は [`EventCategory::Store`]）。
 pub const KIND_ABNORMAL_END: &str = "abnormal_end";
+/// 締めた日の値に後から書き込みがあり、締め直した。
+pub const KIND_ARCHIVE_REWRITTEN: &str = "archive_rewritten";
+/// 2 段目への書き出しに失敗した。
+pub const KIND_ARCHIVE_FAILED: &str = "archive_failed";
 
 /// 開いた正本。`&self` で並行に書ける（SQLite が 1 つずつにする）。
 pub struct EventStore {

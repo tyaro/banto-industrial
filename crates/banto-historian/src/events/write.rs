@@ -6,7 +6,7 @@ use sqlx::Row;
 
 use super::{
     Appended, EventBody, EventCategory, EventRejection, EventRevision, EventStore, EventStoreError,
-    EventVoid, NewEvent, Now,
+    EventVoid, NewEvent, Now, KIND_ARCHIVE_FAILED, KIND_ARCHIVE_REWRITTEN, LOCAL_PRODUCER,
 };
 
 /// 在る版 1 つ。
@@ -35,6 +35,38 @@ struct NewRow<'a> {
 }
 
 impl EventStore {
+    /// 締める巡回が同じ対象・理由（同じ id）を再び検知しても、初回の時刻と日で 1 件だけ残す。
+    /// 検知時刻以外は通常の書き込みと同様に照合する。照合と初回の書き込みは同じ排他の中で行う。
+    pub(crate) async fn append_store_once(&self, event: &NewEvent) -> Result<(), EventStoreError> {
+        if event.producer != LOCAL_PRODUCER
+            || event.body.category != EventCategory::Store
+            || !matches!(
+                event.body.kind.as_str(),
+                KIND_ARCHIVE_FAILED | KIND_ARCHIVE_REWRITTEN
+            )
+        {
+            return Err(EventStoreError::InvalidInput(
+                "締める処理の出来事ではありません".into(),
+            ));
+        }
+        event.check()?;
+        let mut tx = self.begin().await?;
+        if let Some(found) = find_key(&mut tx, LOCAL_PRODUCER, &event.producer_event_id, 1).await? {
+            let original_time = EventBody {
+                time_ms: found.body.time_ms,
+                ..event.body.clone()
+            };
+            let result = resent(&found, &original_time, false);
+            log_conflicts(std::slice::from_ref(event), std::slice::from_ref(&result));
+            result?;
+        } else {
+            let now = super::read_clock(self.clock.as_ref())?;
+            append_first(&mut tx, event, now).await??;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 新しい出来事をまとめて書く。結果は渡した順。
     ///
     /// 同じ鍵（`producer`・`producer_event_id`）が同じ中身で在れば、何も書かずに成功とする
@@ -173,6 +205,15 @@ pub(super) async fn append_one(
     if let Some(found) = find_key(conn, &event.producer, &event.producer_event_id, 1).await? {
         return Ok(resent(&found, &event.body, false));
     }
+    append_first(conn, event, now).await
+}
+
+/// 中身を確かめ、同じ鍵の版 1 が無いと分かった後に呼ぶ。
+async fn append_first(
+    conn: &mut SqliteConnection,
+    event: &NewEvent,
+    now: Now,
+) -> Result<Result<Appended, EventRejection>, EventStoreError> {
     if !super::feed::producer_exists(conn, &event.producer).await? {
         return Ok(Err(EventRejection::UnknownProducer(event.producer.clone())));
     }
