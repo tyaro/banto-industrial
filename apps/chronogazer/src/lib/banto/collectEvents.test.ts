@@ -38,6 +38,8 @@ import {
 	EVENTS_MESSAGES,
 	EVENTS_SNAPSHOT_EXPIRED_MESSAGE,
 	EventsReadoutError,
+	alarmGapLabel,
+	eventKindLabel,
 	collectEventsNote,
 	createCollectEventsFetcher,
 	createCollectEventsResource,
@@ -51,6 +53,37 @@ import {
 } from './collectAdmin';
 
 const BLOCK_SIZE = 200;
+
+describe('警報の種類と欠け', () => {
+	it('警報サーバーの各種別を日本語で表示する', () => {
+		for (const kind of [
+			'occurred',
+			'reoccurred',
+			'returned',
+			'acked',
+			'autoAcked',
+			'unavailableStarted',
+			'unavailableEnded',
+			'engineUnavailableStarted',
+			'engineUnavailableEnded',
+			'ended',
+			'definitionsApplied',
+			'projectTakenOver'
+		]) {
+			expect(eventKindLabel('alarm:' + kind)).toMatch(/^警報/);
+		}
+		expect(eventKindLabel('alarm:future')).toBe('alarm:future');
+	});
+	it('通番・件数が不明なら推定せず、拒否したイベントの ID を示す', () => {
+		const gap = { producer: 'A', firstDay: '2026-12-01', lastDay: '2026-12-01' };
+		expect(alarmGapLabel({ ...gap, reason: 'history_recreated', seq: null, count: null })).toBe(
+			'A ・ 2026-12-01 ・ 警報履歴の再作成'
+		);
+		expect(alarmGapLabel({ ...gap, reason: 'rejected', eventId: 'event-42' })).toBe(
+			'A ・ 2026-12-01 ・ 取り込み拒否 ・ イベント ID event-42'
+		);
+	});
+});
 
 // --- 足場 -------------------------------------------------------------------
 

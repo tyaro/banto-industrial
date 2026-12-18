@@ -234,6 +234,7 @@ impl Modify for SecurityAddon {
         CurrentSampleView,
         ConnectionStatusView,
         ConnectionView,
+        crate::collect::AlarmGapSummary,
         CollectEventRow,
         CollectEventList,
         ValuesResponse,

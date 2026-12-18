@@ -113,17 +113,7 @@ impl EventStore {
                 history_id: open.history_id,
             });
         }
-        let row = sqlx::query(
-            "INSERT INTO event_feeds (producer, history_id, cursor, started_at_ms) \
-             VALUES (?, ?, ?, ?) RETURNING *",
-        )
-        .bind(producer)
-        .bind(history_id)
-        .bind(cursor)
-        .bind(now.ms)
-        .fetch_one(&mut *tx)
-        .await?;
-        let feed = read_feed(&row)?;
+        let feed = create(&mut tx, producer, history_id, cursor, now).await?;
         tx.commit().await?;
         Ok(feed)
     }
@@ -168,47 +158,80 @@ impl EventStore {
                 .await?
                 .ok_or(EventStoreError::FeedNotOpen(feed_id))?;
         let feed = read_feed(&row)?;
-        let events = commit.events.iter().map(|e| &e.producer);
-        let gaps = commit.gaps.iter().map(|g| &g.producer);
-        if let Some(other) = events.chain(gaps).find(|p| **p != feed.producer) {
-            return Err(EventStoreError::InvalidInput(format!(
-                "書き手 {other} は、この履歴の書き手（{}）ではありません",
-                feed.producer
-            )));
-        }
-        if let (Some(current), Some(given)) = (feed.cursor, commit.cursor) {
-            if given < current {
-                return Err(EventStoreError::CursorWentBack { current, given });
-            }
-        }
-
-        let results = write::append_all(&mut tx, &commit.events, now).await?;
-        for (event, result) in commit.events.iter().zip(&results) {
-            if let Err(rejection) = result {
-                insert_rejected_gap(&mut tx, &feed, event, rejection, now).await?;
-            }
-        }
-        for gap in &commit.gaps {
-            insert_gap(&mut tx, gap, now).await?;
-        }
-        if let Some(day) = commit.complete_through_day {
-            complete_through(&mut tx, &feed, day, now).await?;
-        }
-        sqlx::query(
-            "UPDATE event_feeds SET cursor = COALESCE(?1, cursor), close_reason = ?2, \
-               closed_at_ms = CASE WHEN ?2 IS NULL THEN NULL ELSE ?3 END \
-             WHERE feed_id = ?4",
-        )
-        .bind(commit.cursor)
-        .bind(close_reason)
-        .bind(now.ms)
-        .bind(feed_id)
-        .execute(&mut *tx)
-        .await?;
+        let results = apply(&mut tx, &feed, commit, close_reason, now).await?;
         tx.commit().await?;
         write::log_conflicts(&commit.events, &results);
         Ok(results)
     }
+}
+
+pub(super) async fn create(
+    conn: &mut SqliteConnection,
+    producer: &str,
+    history_id: &str,
+    cursor: Option<i64>,
+    now: Now,
+) -> Result<FeedState, EventStoreError> {
+    let row = sqlx::query(
+        "INSERT INTO event_feeds (producer, history_id, cursor, started_at_ms) \
+             VALUES (?, ?, ?, ?) RETURNING *",
+    )
+    .bind(producer)
+    .bind(history_id)
+    .bind(cursor)
+    .bind(now.ms)
+    .fetch_one(conn)
+    .await?;
+    read_feed(&row)
+}
+
+/// 履歴切替時は旧履歴を閉じ、新履歴を作って最初のページを書くまで同じトランザクションにする。
+pub(super) async fn apply(
+    conn: &mut SqliteConnection,
+    feed: &FeedState,
+    commit: &FeedCommit,
+    close_reason: Option<&str>,
+    now: Now,
+) -> Result<Vec<Result<Appended, EventRejection>>, EventStoreError> {
+    let events = commit.events.iter().map(|e| &e.producer);
+    let gaps = commit.gaps.iter().map(|g| &g.producer);
+    if let Some(other) = events.chain(gaps).find(|p| **p != feed.producer) {
+        return Err(EventStoreError::InvalidInput(format!(
+            "書き手 {other} は、この履歴の書き手（{}）ではありません",
+            feed.producer
+        )));
+    }
+    if let (Some(current), Some(given)) = (feed.cursor, commit.cursor) {
+        if given < current {
+            return Err(EventStoreError::CursorWentBack { current, given });
+        }
+    }
+
+    let results = write::append_all(conn, &commit.events, now).await?;
+    for (event, result) in commit.events.iter().zip(&results) {
+        if let Err(rejection) = result {
+            insert_rejected_gap(conn, feed, event, rejection, now).await?;
+        }
+    }
+    for gap in &commit.gaps {
+        insert_gap(conn, gap, now).await?;
+    }
+    if let Some(day) = commit.complete_through_day {
+        complete_through(conn, feed, day, now).await?;
+    }
+    sqlx::query(
+        "UPDATE event_feeds SET cursor = COALESCE(?1, cursor), close_reason = ?2, \
+               page_version = page_version + 1, \
+               closed_at_ms = CASE WHEN ?2 IS NULL THEN NULL ELSE ?3 END \
+             WHERE feed_id = ?4",
+    )
+    .bind(commit.cursor)
+    .bind(close_reason)
+    .bind(now.ms)
+    .bind(feed.feed_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(results)
 }
 
 pub(super) async fn producer_exists(
@@ -290,7 +313,7 @@ pub(super) async fn insert_gap(
     insert_gap_with_id(conn, gap, now, None).await
 }
 
-async fn insert_gap_with_id(
+pub(super) async fn insert_gap_with_id(
     conn: &mut SqliteConnection,
     gap: &NewGap,
     now: Now,
@@ -707,7 +730,7 @@ async fn find_open_feed(
         .transpose()
 }
 
-fn read_feed(row: &SqliteRow) -> Result<FeedState, EventStoreError> {
+pub(super) fn read_feed(row: &SqliteRow) -> Result<FeedState, EventStoreError> {
     let day: Option<String> = row.try_get("complete_through_day")?;
     let complete_through_day = day
         .map(|day| {

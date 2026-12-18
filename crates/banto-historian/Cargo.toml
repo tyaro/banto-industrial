@@ -8,6 +8,8 @@ publish.workspace = true
 
 [features]
 default = []
+# 警報履歴を HTTP で取りに行くホストだけが有効にする。
+alarm-http = ["dep:reqwest"]
 # 試験の補助（`test_support`: 握り方の一覧と、握ったフォルダを作る関数）を公開する。呼ぶ側
 # （chronogazer-core）の試験が dev-dependency でだけ有効にする。製品のビルドでは有効にしない。
 test-support = []
@@ -16,6 +18,7 @@ test-support = []
 # 書き出しの共通部品（banto-tarchive）・握ったフォルダ（banto-safe-root）・プロセス間の排他
 # （banto-instance-lock）・出来事の正本の SQLite（sqlx）と日ごとの Parquet・タスクの道具だけ。
 [dependencies]
+reqwest = { workspace = true, optional = true, features = ["rustls"] }
 banto-tstore = { path = "../banto-tstore" }
 banto-tarchive = { path = "../banto-tarchive" }
 banto-safe-root = { path = "../banto-safe-root", features = ["sqlite"] }
@@ -32,5 +35,8 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+banto-tls-provider = { path = "../banto-tls-provider" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 tempfile = { workspace = true }

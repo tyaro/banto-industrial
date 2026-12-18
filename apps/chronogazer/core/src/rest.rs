@@ -276,6 +276,7 @@ use crate::tag_thresholds::TagThresholdService;
 mod tag_integration;
 pub(crate) use tag_integration::TagIntegrationOps;
 // #1232 段 1a: 帳票の定義（MCP には出さない）。
+pub mod alarm_feed;
 pub mod report_finals;
 pub mod report_print;
 mod reports;
@@ -2062,6 +2063,11 @@ pub fn api_router(
             .merge(users_router(users, audit.clone(), auth.clone())),
     };
     let session_only = Router::new()
+        .merge(alarm_feed::router(
+            host.alarm_feed,
+            audit.clone(),
+            auth.clone(),
+        ))
         .merge(report_print::router(
             display_groups.pool().clone(),
             audit.clone(),
@@ -2138,6 +2144,7 @@ pub fn api_router(
 /// [`api_router`] に渡す、listener ごとの host の扱い（#392 B2-1）。
 #[derive(Clone)]
 pub struct HostAccess {
+    pub alarm_feed: crate::alarm_feed::Service,
     pub joiner: Option<banto_server::identity::JoinerRole>,
     /// この PC からの接続（`localDesktop`）の開け閉め。
     pub local: LocalAccess,
@@ -2154,6 +2161,7 @@ impl HostAccess {
     /// `PUT /api/settings/server` は断る）。
     pub fn closed() -> Self {
         Self {
+            alarm_feed: Default::default(),
             joiner: None,
             local: LocalAccess::closed(),
             lan: LanControl::detached(),

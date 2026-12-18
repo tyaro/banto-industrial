@@ -8,6 +8,7 @@ DELETE /api/reports/{id}
 DELETE /api/tags/{id}
 DELETE /api/ui-settings/{key}
 DELETE /api/users/{id}
+GET /api/alarm-feed
 GET /api/api-keys
 GET /api/audit-log/config
 GET /api/audit-log/spool
@@ -88,6 +89,7 @@ POST /api/trend-notes/{id}/void
 POST /api/users
 POST /api/users/{id}/reset-password
 POST /mcp
+PUT /api/alarm-feed
 PUT /api/audit-log/config
 PUT /api/collection-groups/{id}
 PUT /api/display-groups/order

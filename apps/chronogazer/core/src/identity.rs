@@ -439,12 +439,12 @@ impl Binding {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(windows)]
-mod credential {
+pub(crate) mod credential {
     use super::*;
     use banto_safe_root::{
         acl,
@@ -483,7 +483,7 @@ mod credential {
         keyring::Entry::new("ChronoGazer-Identity", slot).map_err(|_| unavailable())
     }
 
-    pub(super) fn store(slot: &str, desktop: bool, secret: &str) -> Result<(), BantoError> {
+    pub(crate) fn store(slot: &str, desktop: bool, secret: &str) -> Result<(), BantoError> {
         if desktop {
             entry(slot)?
                 .set_password(secret)
@@ -500,7 +500,7 @@ mod credential {
         Ok(())
     }
 
-    pub(super) fn load(slot: &str, desktop: bool) -> Result<Zeroizing<String>, BantoError> {
+    pub(crate) fn load(slot: &str, desktop: bool) -> Result<Zeroizing<String>, BantoError> {
         if desktop {
             return entry(slot)?
                 .get_password()
@@ -526,7 +526,7 @@ mod credential {
         Ok(secret)
     }
 
-    pub(super) fn remove(slot: &str, desktop: bool) -> Result<(), BantoError> {
+    pub(crate) fn remove(slot: &str, desktop: bool) -> Result<(), BantoError> {
         if desktop {
             match entry(slot)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -543,15 +543,15 @@ mod credential {
 }
 
 #[cfg(not(windows))]
-mod credential {
+pub(crate) mod credential {
     use super::*;
-    pub(super) fn store(_: &str, _: bool, _: &str) -> Result<(), BantoError> {
+    pub(crate) fn store(_: &str, _: bool, _: &str) -> Result<(), BantoError> {
         Err(unavailable())
     }
-    pub(super) fn load(_: &str, _: bool) -> Result<Zeroizing<String>, BantoError> {
+    pub(crate) fn load(_: &str, _: bool) -> Result<Zeroizing<String>, BantoError> {
         Err(unavailable())
     }
-    pub(super) fn remove(_: &str, _: bool) -> Result<(), BantoError> {
+    pub(crate) fn remove(_: &str, _: bool) -> Result<(), BantoError> {
         Err(unavailable())
     }
 }

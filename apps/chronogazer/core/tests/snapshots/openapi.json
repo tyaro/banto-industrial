@@ -1,6 +1,52 @@
 {
   "components": {
     "schemas": {
+      "AlarmGapSummary": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "eventId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "firstDay": {
+            "type": "string"
+          },
+          "lastDay": {
+            "type": "string"
+          },
+          "producer": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "seq": {
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "producer",
+          "reason",
+          "firstDay",
+          "lastDay"
+        ],
+        "type": "object"
+      },
       "Axis": {
         "enum": [
           "left",
@@ -27,6 +73,15 @@
       },
       "CollectEventList": {
         "properties": {
+          "alarmGaps": {
+            "items": {
+              "$ref": "#/components/schemas/AlarmGapSummary"
+            },
+            "type": "array"
+          },
+          "alarmGapsMore": {
+            "type": "boolean"
+          },
           "asOfId": {
             "format": "int64",
             "type": "integer"
@@ -54,7 +109,8 @@
           "totalCount",
           "asOfId",
           "countCapped",
-          "gapInPeriod"
+          "gapInPeriod",
+          "alarmGapsMore"
         ],
         "type": "object"
       },
@@ -2028,6 +2084,15 @@
             "properties": {
               "data": {
                 "properties": {
+                  "alarmGaps": {
+                    "items": {
+                      "$ref": "#/components/schemas/AlarmGapSummary"
+                    },
+                    "type": "array"
+                  },
+                  "alarmGapsMore": {
+                    "type": "boolean"
+                  },
                   "asOfId": {
                     "format": "int64",
                     "type": "integer"
@@ -2055,7 +2120,8 @@
                   "totalCount",
                   "asOfId",
                   "countCapped",
-                  "gapInPeriod"
+                  "gapInPeriod",
+                  "alarmGapsMore"
                 ],
                 "type": "object"
               },

@@ -301,6 +301,8 @@ async fn a_key_cannot_enter_the_routes_that_do_not_take_keys() {
         ("GET", "/api/events", None),
         ("POST", "/api/report-finals", Some(json!({}))),
         ("GET", "/api/report-print", None),
+        ("GET", "/api/alarm-feed", None),
+        ("PUT", "/api/alarm-feed", Some(json!({}))),
         ("PUT", "/api/report-print/1", Some(json!({"printer":null}))),
         (
             "POST",

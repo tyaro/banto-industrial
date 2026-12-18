@@ -1491,6 +1491,38 @@ pub struct CollectEventList {
     pub as_of_id: i64,
     pub count_capped: bool,
     pub gap_in_period: bool,
+    /// 最初の応答だけに含める。警報の引き取りを断った内部の理由は含めない。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alarm_gaps: Vec<AlarmGapSummary>,
+    pub alarm_gaps_more: bool,
+}
+
+/// 警報履歴の欠け。通番と件数が分からないときは推定しない。
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AlarmGapSummary {
+    pub producer: String,
+    pub reason: String,
+    pub first_day: String,
+    pub last_day: String,
+    pub seq: Option<[i64; 2]>,
+    pub count: Option<i64>,
+    pub event_id: Option<String>,
+}
+
+impl From<banto_historian::events::EventGap> for AlarmGapSummary {
+    fn from(gap: banto_historian::events::EventGap) -> Self {
+        let day = |d: banto_tstore::LocalDate| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day);
+        Self {
+            producer: gap.producer,
+            reason: gap.reason.as_str().to_owned(),
+            first_day: day(gap.first_day),
+            last_day: day(gap.last_day),
+            seq: gap.seq.map(|(from, to)| [from, to]),
+            count: gap.count,
+            event_id: gap.producer_event_id,
+        }
+    }
 }
 
 /// ライフサイクルタスクへの**操作**の依頼。応答はそれぞれの `oneshot` に返す。
@@ -2641,9 +2673,7 @@ impl CollectorService {
         store: &banto_historian::events::EventStore,
         page: EventPage,
     ) -> Result<CollectEventList, banto_historian::events::EventStoreError> {
-        use banto_historian::events::{
-            EventCategory, EventFilter, EventOrder, EventPeriod, LOCAL_PRODUCER,
-        };
+        use banto_historian::events::{EventCategory, EventFilter, EventOrder, EventPeriod};
         let filter = EventFilter {
             period: EventPeriod {
                 from_ms: page.from_ms,
@@ -2653,8 +2683,9 @@ impl CollectorService {
                 EventCategory::Collection,
                 EventCategory::Threshold,
                 EventCategory::Store,
+                EventCategory::Alarm,
             ],
-            producer: Some(LOCAL_PRODUCER.to_owned()),
+            local_or_alarm: true,
             ..Default::default()
         };
         let list = store
@@ -2666,27 +2697,59 @@ impl CollectorService {
                 page.as_of_id,
             )
             .await?;
+        let (alarm_gaps, alarm_gaps_more) = if page.as_of_id.is_none() && list.gap_in_period {
+            let gaps = store.alarm_gaps_in_period(filter.period).await?;
+            (
+                gaps.gaps.into_iter().map(AlarmGapSummary::from).collect(),
+                gaps.more,
+            )
+        } else {
+            (Vec::new(), false)
+        };
         Ok(CollectEventList {
             rows: list
                 .events
                 .into_iter()
-                .map(|event| CollectEventRow {
-                    id: event.seq,
-                    ts_ms: event.time_ms,
-                    kind: event.kind,
-                    connection_key: event.connection_key,
-                    connection_name: event.connection_name,
-                    tag_key: event.tag_key,
-                    tag_name: event.tag_name,
-                    level: event.level,
-                    value: event.value,
-                    limit_value: event.limit_value,
+                .map(|event| {
+                    if event.category == EventCategory::Alarm {
+                        return CollectEventRow {
+                            id: event.seq,
+                            ts_ms: event.time_ms,
+                            kind: format!("alarm:{}", event.kind),
+                            connection_key: None,
+                            connection_name: Some(event.producer),
+                            tag_key: None,
+                            tag_name: event
+                                .payload
+                                .as_ref()
+                                .and_then(|payload| payload.get("alarm_id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                            level: None,
+                            value: event.value,
+                            limit_value: event.limit_value,
+                        };
+                    }
+                    CollectEventRow {
+                        id: event.seq,
+                        ts_ms: event.time_ms,
+                        kind: event.kind,
+                        connection_key: event.connection_key,
+                        connection_name: event.connection_name,
+                        tag_key: event.tag_key,
+                        tag_name: event.tag_name,
+                        level: event.level,
+                        value: event.value,
+                        limit_value: event.limit_value,
+                    }
                 })
                 .collect(),
             total_count: list.total_count,
             as_of_id: list.as_of_seq,
             count_capped: list.count_capped,
             gap_in_period: list.gap_in_period,
+            alarm_gaps,
+            alarm_gaps_more,
         })
     }
 
@@ -2745,6 +2808,8 @@ impl CollectorService {
             as_of_id,
             count_capped: false,
             gap_in_period: false,
+            alarm_gaps: Vec::new(),
+            alarm_gaps_more: false,
         })
     }
 
@@ -5597,6 +5662,142 @@ mod tests {
         let keys = simulated_connection_keys(&snapshot);
         let expected: HashSet<String> = ["conn:2".to_string()].into_iter().collect();
         assert_eq!(keys, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alarm_history_and_gaps_are_scoped_before_paging_and_hide_internal_details() {
+        use banto_historian::events::{
+            EventBody, EventCategory, EventStore, FeedCommit, GapRange, GapReason, NewEvent,
+            NewGap, LOCAL_PRODUCER,
+        };
+        use banto_tstore::{DataPlace, LocalDate, ManualClock};
+        let dir = TempDir::new();
+        let store = EventStore::open(
+            &DataPlace::Path(dir.path().to_path_buf()),
+            Arc::new(ManualClock::new(172_800_000, 0)),
+            "test",
+        )
+        .await
+        .unwrap();
+        store.register_producer("plant-A", "設備").await.unwrap();
+        let feed = store
+            .start_feed("plant-A", "history-A", None)
+            .await
+            .unwrap();
+        let event = |producer: &str, id: &str, category, kind: &str, at| NewEvent {
+            producer: producer.to_owned(),
+            producer_event_id: id.to_owned(),
+            body: EventBody::new(category, kind, at),
+        };
+        for result in store
+            .append(&[
+                event(
+                    LOCAL_PRODUCER,
+                    "one",
+                    EventCategory::Threshold,
+                    "threshold_entered",
+                    100,
+                ),
+                event(LOCAL_PRODUCER, "two", EventCategory::Alarm, "occurred", 300),
+                event(
+                    "plant-A",
+                    "external",
+                    EventCategory::Collection,
+                    "plc_connected",
+                    400,
+                ),
+            ])
+            .await
+            .unwrap()
+        {
+            result.unwrap();
+        }
+        let mut alarm = event("plant-A", "alarm", EventCategory::Alarm, "occurred", 200);
+        alarm.body.payload =
+            Some(serde_json::json!({"alarm_id":"high-temp","detail":"private-value"}));
+        alarm.body.actor_name = Some("private-actor".into());
+        let day = LocalDate::new(1970, 1, 1);
+        let results = store
+            .advance_feed(
+                feed.feed_id,
+                &FeedCommit {
+                    events: vec![
+                        alarm,
+                        event("plant-A", "bad-id", EventCategory::Alarm, "", 210),
+                    ],
+                    gaps: vec![
+                        NewGap {
+                            producer: "plant-A".into(),
+                            reason: GapReason::RetentionExpired,
+                            range: GapRange::Days {
+                                first_day: day,
+                                last_day: day,
+                                seq: Some((1, 4)),
+                            },
+                            count: Some(4),
+                        },
+                        NewGap {
+                            producer: "plant-A".into(),
+                            reason: GapReason::HistoryRecreated,
+                            range: GapRange::Days {
+                                first_day: day,
+                                last_day: LocalDate::new(1970, 1, 2),
+                                seq: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(results[0].is_ok() && results[1].is_err());
+        let first = CollectorService::read_event_store(&store, EventPage::new(None, Some(1)))
+            .await
+            .unwrap();
+        assert_eq!(first.total_count, 2);
+        assert_eq!(first.rows[0].kind, "alarm:occurred");
+        assert_eq!(first.rows[0].connection_name.as_deref(), Some("plant-A"));
+        assert_eq!(first.rows[0].tag_name.as_deref(), Some("high-temp"));
+        assert!(first.gap_in_period && !first.alarm_gaps_more);
+        let wire = serde_json::to_value(&first).unwrap();
+        assert!(!wire.to_string().contains("private-"));
+        assert!(!wire.to_string().contains("detail"));
+        let gaps = wire["alarmGaps"].as_array().unwrap();
+        assert_eq!(gaps.len(), 3);
+        assert_eq!(gaps[0]["reason"], "rejected");
+        assert_eq!(gaps[0]["eventId"], "bad-id");
+        assert_eq!(gaps[1]["reason"], "retention_expired");
+        assert_eq!(gaps[1]["seq"], serde_json::json!([1, 4]));
+        assert_eq!(gaps[1]["count"], 4);
+        assert_eq!(gaps[2]["reason"], "history_recreated");
+        assert_eq!(gaps[2]["firstDay"], "1970-01-01");
+        assert_eq!(gaps[2]["lastDay"], "1970-01-02");
+        assert!(gaps[2]["count"].is_null() && gaps[2]["seq"].is_null());
+        let next = CollectorService::read_event_store(
+            &store,
+            EventPage {
+                as_of_id: Some(first.as_of_id),
+                ..EventPage::new(Some(1), Some(1))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.rows[0].kind, "threshold_entered");
+        assert!(next.gap_in_period && next.alarm_gaps.is_empty());
+        let later = CollectorService::read_event_store(
+            &store,
+            EventPage {
+                from_ms: Some(172_800_000),
+                ..EventPage::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(later.total_count, 0);
+        assert!(!later.gap_in_period && later.alarm_gaps.is_empty());
+        store.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

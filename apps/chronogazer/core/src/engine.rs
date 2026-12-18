@@ -617,6 +617,7 @@ impl ServerSlot {
 /// B1-2 でデスクトップの `AppState` がそのまま受け取る。
 #[derive(Clone)]
 pub struct EngineServices {
+    pub alarm_feed: crate::alarm_feed::Service,
     pub users: UsersService,
     pub settings: SettingsService,
     pub audit: AuditLogService,
@@ -772,6 +773,7 @@ impl EngineServices {
             Arc::new(move || services.router(false))
         };
         let access = HostAccess {
+            alarm_feed: self.alarm_feed.clone(),
             joiner: self.joiner.clone(),
             local: LocalAccess {
                 start: self.local_grant,
@@ -1504,6 +1506,7 @@ impl OpenedEngine {
         // 1 時）。保持の掃除と同じ止め方で、A1 の排他も持たせる。置き場がパス（デスクトップ）でも
         // サービスの握ったフォルダ（`DataPlace::Managed`、①b-2。握った根の下に辿らずに
         // `archive` を作る）でも同じに起こす（`banto_historian::archive::archive_root`）。
+        let (alarm_feed, controller) = crate::alarm_feed::channel(cfg.db_path.clone(), cfg.host);
         let archive = {
             let collect = collect.clone();
             let pool = pool.clone();
@@ -1518,6 +1521,8 @@ impl OpenedEngine {
                 move |stop| async move {
                     let (tx, passes) = tokio::sync::watch::channel(());
                     tokio::join!(
+                        // 収集の開始・停止とは独立。終了時は EventStore を閉じる前に待つ。
+                        controller.run(pool.clone(), events.clone(), stop.clone()),
                         banto_historian::archive::run_with_pass_notifications(
                             collect,
                             events.clone(),
@@ -1556,6 +1561,7 @@ impl OpenedEngine {
         });
 
         let services = EngineServices {
+            alarm_feed,
             builtin_admin_id,
             joiner,
             users,
@@ -2004,6 +2010,7 @@ mod tests {
     use banto_tags::{CollectionGroupInput, PlcConnectionInput, TagInput};
     use std::time::Instant;
 
+    mod alarm_acceptance;
     mod event_acceptance;
 
     fn config(dir: &Path, listen: EngineListen) -> EngineConfig {

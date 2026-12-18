@@ -256,6 +256,35 @@ export interface CollectEventList extends ListResult<CollectEventRow> {
 	asOfId: number;
 	countCapped?: boolean;
 	gapInPeriod?: boolean;
+	alarmGaps?: AlarmGap[];
+	alarmGapsMore?: boolean;
+}
+
+export interface AlarmGap {
+	producer: string;
+	reason: string;
+	firstDay: string;
+	lastDay: string;
+	seq?: [number, number] | null;
+	count?: number | null;
+	eventId?: string | null;
+}
+
+export function alarmGapLabel(gap: AlarmGap): string {
+	const reason =
+		gap.reason === 'retention_expired'
+			? '警報履歴の保存期限切れ'
+			: gap.reason === 'history_recreated'
+				? '警報履歴の再作成'
+				: gap.reason === 'rejected'
+					? '取り込み拒否'
+					: '理由不明';
+	const days = gap.firstDay === gap.lastDay ? gap.firstDay : gap.firstDay + '〜' + gap.lastDay;
+	const parts = [gap.producer, days, reason];
+	if (gap.seq) parts.push('通番 ' + gap.seq.join('〜'));
+	if (gap.count != null) parts.push(gap.count + ' 件');
+	if (gap.eventId) parts.push('イベント ID ' + gap.eventId);
+	return parts.join(' ・ ');
 }
 
 /**
@@ -1340,7 +1369,20 @@ const eventKindLabels: Record<string, string> = {
 	append_failure_cleared: '書き込み復帰',
 	abnormal_end: '異常終了',
 	archive_rewritten: 'アーカイブ再作成',
-	archive_failed: 'アーカイブ作成失敗'
+	archive_failed: 'アーカイブ作成失敗',
+	// 警報サーバーの store::EVENT_KINDS。
+	'alarm:occurred': '警報発生',
+	'alarm:reoccurred': '警報再発',
+	'alarm:returned': '警報復帰',
+	'alarm:acked': '警報確認',
+	'alarm:autoAcked': '警報自動確認',
+	'alarm:unavailableStarted': '警報判定不能',
+	'alarm:unavailableEnded': '警報判定再開',
+	'alarm:engineUnavailableStarted': '警報エンジン利用不可',
+	'alarm:engineUnavailableEnded': '警報エンジン復旧',
+	'alarm:ended': '警報終了',
+	'alarm:definitionsApplied': '警報定義適用',
+	'alarm:projectTakenOver': '警報プロジェクト引継ぎ'
 };
 
 export function eventKindLabel(kind: string): string {

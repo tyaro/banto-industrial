@@ -33,6 +33,8 @@ pub mod first_admin;
 pub mod host_info;
 // #1554 H1: 2 段目の締め・片付けと保持期間の掃除は crate `banto-historian` へ移した。
 // ここは収集サービスと設定 DB をその継ぎ目に合わせる薄いつなぎだけ。
+pub mod alarm_feed;
+mod alarm_poll;
 pub mod historian;
 pub mod identity;
 

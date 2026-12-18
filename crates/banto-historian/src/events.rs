@@ -35,6 +35,7 @@ use banto_tstore::{Clock, DataPlace, LocalDate};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use sqlx::{Row, Sqlite, Transaction};
 
+mod alarm;
 mod feed;
 mod read;
 mod schema;
@@ -43,6 +44,7 @@ mod write;
 
 pub(crate) use read::snapshot::{EventSnapshot, SnapshotRow};
 
+pub use alarm::{AlarmCursor, AlarmPageResult, AlarmReset};
 pub use read::{
     DayActivity, DayCompletion, DayProducer, DayRecord, DayRecords, EventCursor, EventFilter,
     EventGap, EventGaps, EventList, EventOrder, EventPage, EventPeriod, EventRecord, MAX_COUNT,

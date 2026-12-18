@@ -44,6 +44,8 @@
 	import { untrack } from 'svelte';
 	import { BantoGrid, GridState, type GridColumn } from '@banto/grid-svelte';
 	import {
+		alarmGapLabel,
+		type AlarmGap,
 		collectTimeLabel,
 		createCollectEventsResource,
 		eventKindLabel,
@@ -87,20 +89,20 @@
 			id: 'kind',
 			header: '種類',
 			accessor: 'kind',
-			width: 140,
+			width: 185,
 			sortable: false,
 			format: (value) => eventKindLabel(String(value))
 		},
 		{
 			id: 'connectionKey',
-			header: '接続',
+			header: '接続・設備 ID',
 			accessor: (row) => row.connectionName ?? resolveKeyLabel(row.connectionKey, keyNames),
 			width: 160,
 			sortable: false
 		},
 		{
 			id: 'tagKey',
-			header: 'タグ',
+			header: 'タグ・警報 ID',
 			accessor: (row) => row.tagName ?? resolveKeyLabel(row.tagKey, keyNames),
 			width: 160,
 			sortable: false
@@ -139,11 +141,17 @@
 	let periodError = $state(false);
 	let countCapped = $state(false);
 	let gapInPeriod = $state(false);
+	let alarmGaps = $state.raw<AlarmGap[]>([]);
+	let alarmGapsMore = $state(false);
 	const events = createCollectEventsResource(async (offset, limit, asOfId, signal) => {
 		const result = await listCollectEvents(offset, limit, asOfId, signal, period);
 		if (!signal?.aborted && result.state === 'ready') {
 			countCapped = result.data.countCapped === true;
-			gapInPeriod = result.data.gapInPeriod === true;
+			if (asOfId === null) {
+				alarmGaps = result.data.alarmGaps ?? [];
+				alarmGapsMore = result.data.alarmGapsMore === true;
+			}
+			gapInPeriod = result.data.gapInPeriod === true || alarmGaps.length > 0 || alarmGapsMore;
 		}
 		return result;
 	});
@@ -185,6 +193,8 @@
 	function reload(): void {
 		countCapped = false;
 		gapInPeriod = false;
+		alarmGaps = [];
+		alarmGapsMore = false;
 		events.refresh();
 		void refreshKeyNames();
 	}
@@ -214,6 +224,17 @@
 			まだ一度も読めていないうちは件数を言わない（0 件と言い切らない）。
 		-->
 	<p class="note">{view.note}</p>
+	{#if alarmGaps.length || alarmGapsMore}
+		<details open class="alarm-gaps">
+			<summary>警報履歴の欠け</summary>
+			<ul>
+				{#each alarmGaps as gap (gap)}
+					<li>{alarmGapLabel(gap)}</li>
+				{/each}
+			</ul>
+			{#if alarmGapsMore}<p>ほかにも欠けがあります。期間を絞って確認してください。</p>{/if}
+		</details>
+	{/if}
 	{#if gapInPeriod && events.totalCount !== 0}
 		<p class="note">記録を確認できない期間が含まれています。</p>
 	{/if}
@@ -320,5 +341,19 @@
 	.grid-wrap {
 		flex: 1;
 		min-height: 0;
+	}
+	.alarm-gaps {
+		max-height: 22vh;
+		overflow: auto;
+		overflow-wrap: anywhere;
+		font-size: 0.875rem;
+	}
+	.alarm-gaps summary {
+		cursor: pointer;
+		color: var(--banto-danger);
+	}
+	.alarm-gaps ul {
+		margin: 0.25rem 0;
+		padding-left: 1.5rem;
 	}
 </style>

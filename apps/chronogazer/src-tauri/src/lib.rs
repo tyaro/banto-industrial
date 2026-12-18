@@ -139,11 +139,11 @@ use chronogazer_core::reports::{
     audit_detail as report_audit_detail, Report, ReportDuplicatePayload, ReportPayload,
     ReportService, ReportSummary, AUDIT_RESOURCE as REPORTS_RESOURCE,
 };
+use chronogazer_core::rest::{alarm_feed, report_finals, report_print};
 use chronogazer_core::rest::{
     plc_connection_audit_detail, update_plc_connection, CollectionGroupPayload,
     PlcConnectionPayload, PlcConnectionResponse, TagPayload,
 };
-use chronogazer_core::rest::{report_finals, report_print};
 use chronogazer_core::settings::{
     lan_autostart_allowed, AuditSettings, AuthSettings, ServerSettings, SettingsService,
 };
@@ -3467,6 +3467,31 @@ async fn reports_final_status(
 }
 
 #[tauri::command]
+async fn get_alarm_feed(
+    state: State<'_, AppState>,
+) -> Result<chronogazer_core::alarm_feed::Status, BantoError> {
+    let (_, actor) = trend_session(&state, alarm_feed::RESOURCE).await?;
+    alarm_feed::get_as(&state.services.alarm_feed, &actor).await
+}
+
+#[tauri::command]
+async fn set_alarm_feed(
+    state: State<'_, AppState>,
+    input: serde_json::Value,
+) -> Result<chronogazer_core::alarm_feed::Status, BantoError> {
+    let (identity, actor) = trend_session(&state, alarm_feed::RESOURCE).await?;
+    alarm_feed::set_as(
+        &state.services.alarm_feed,
+        &state.services.audit,
+        &desktop_audit_actor(&identity, state.services.builtin_admin_id),
+        &actor,
+        "tauri",
+        input,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn reports_print_overview(
     state: State<'_, AppState>,
 ) -> Result<chronogazer_core::reports::print::Overview, BantoError> {
@@ -5729,6 +5754,8 @@ pub fn run() {
             reports_final_get,
             reports_final_status,
             reports_complete,
+            get_alarm_feed,
+            set_alarm_feed,
             reports_print_overview,
             reports_print_configure,
             config_exclusions_list,
@@ -6125,6 +6152,7 @@ mod tests {
             )
         };
         EngineServices {
+            alarm_feed: Default::default(),
             users,
             settings,
             audit,
