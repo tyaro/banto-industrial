@@ -19,6 +19,8 @@ use std::sync::Arc;
 use crate::collect::CollectorService;
 use crate::settings::{store_config, SettingsService};
 
+pub mod event_writer;
+
 impl StoreOwner for CollectorService {
     // 固有のメソッドを明示して呼ぶ（`self.data_place()` と書くと、同じ名前のこの trait の
     // メソッドへ戻って再帰しうるので、`CollectorService::…(self)` の形にする）。
