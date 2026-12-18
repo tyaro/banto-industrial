@@ -157,6 +157,7 @@ export interface ReportTail {
 }
 
 export interface ComputedItem {
+	tagName?: string | null;
 	tagId: number;
 	heading: string;
 	aggregation: ReportAggregation;

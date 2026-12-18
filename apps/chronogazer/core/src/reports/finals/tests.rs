@@ -40,6 +40,119 @@ fn editor(expected_revision: i64) -> ManualCompletion<'static> {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xlsx_conflict_is_visible_and_does_not_block_another_revision() {
+    let e = Env::setup(None).await;
+    let place = DataPlace::Path(e.data.clone());
+    e.seal(due()).await;
+    assert_eq!(
+        e.auto(due()).await,
+        CompletionOutcome::Created { revision: 1 }
+    );
+    let dir = e.data.join("reports/daily/2026");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stem = format!("最初の日報_id{}_20261201", e.key.report_id);
+    let first = dir.join(format!("{stem}.xlsx"));
+    std::fs::write(&first, b"existing").unwrap();
+    let now = due() + 10 * DAY_MS;
+    assert!(xlsx::next(&e.pool, &place, now).await.unwrap());
+    let list = actions::list(&e.pool, Default::default()).await.unwrap();
+    assert!(list[0].xlsx_path.is_none());
+    assert!(list[0].xlsx_error.as_ref().unwrap().contains("上書き"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"existing");
+    assert!(!xlsx::next(&e.pool, &place, now).await.unwrap());
+    assert_eq!(
+        e.manual(ManualCompletion {
+            confirmation_id: &e.status().await.confirmation_id.unwrap(),
+            ..editor(1)
+        })
+        .await
+        .unwrap(),
+        CompletionOutcome::Created { revision: 2 }
+    );
+    assert!(xlsx::next(&e.pool, &place, now).await.unwrap());
+    assert_eq!(
+        e.latest().await.xlsx_filename,
+        Some(format!("reports/daily/2026/{stem}_r2.xlsx"))
+    );
+    std::fs::remove_file(&first).unwrap();
+    assert!(xlsx::next(&e.pool, &place, now + 300_000).await.unwrap());
+    assert!(!xlsx::next(&e.pool, &place, now + 600_000).await.unwrap());
+    assert!(std::fs::read(&first).unwrap().starts_with(b"PK"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let detail = actions::get(
+        &e.pool,
+        actions::FinalTarget {
+            report_id: e.key.report_id,
+            kind: "daily".into(),
+            period: DAY.into(),
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(detail.row.xlsx_error.is_none());
+    assert_eq!(
+        detail.row.xlsx_path,
+        Some(format!("reports/daily/2026/{stem}.xlsx"))
+    );
+    e.close().await;
+}
+
+#[tokio::test]
+async fn xlsx_rollback_and_restart_do_not_extend_retry_delay() {
+    async fn elapse(seconds: u64) {
+        // SQLx の接続取得中は時刻を止めず、単調時計だけを進める。
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
+    let e = Env::setup(None).await;
+    let place = DataPlace::Path(e.data.clone());
+    e.seal(due()).await;
+    assert_eq!(
+        e.auto(due()).await,
+        CompletionOutcome::Created { revision: 1 }
+    );
+    let dir = e.data.join("reports/daily/2026");
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join(format!("最初の日報_id{}_20261201.xlsx", e.key.report_id));
+    std::fs::write(&first, b"existing").unwrap();
+    let wall = ManualClock::new(due() + 10 * DAY_MS, JST);
+    let mut worker = xlsx::RetryClock::new(&wall);
+    assert!(worker.next(&e.pool, &place).await.unwrap());
+    wall.advance_ms(-DAY_MS);
+    elapse(240).await;
+    assert!(!worker.next(&e.pool, &place).await.unwrap());
+    elapse(60).await;
+    // まだ衝突中でも壁時計の巻き戻しによらず再試行する。
+    assert!(worker.next(&e.pool, &place).await.unwrap());
+    assert!(!worker.next(&e.pool, &place).await.unwrap());
+
+    // 再起動時、最初の期限調整が失敗しても起動時点からの 5 分が上限。
+    let mut restarted = xlsx::RetryClock::new(&wall);
+    sqlx::query(
+        "CREATE TRIGGER fail_cap BEFORE UPDATE OF xlsx_retry_at ON report_finals
+        BEGIN SELECT RAISE(ABORT,'cap failed'); END",
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    assert!(restarted.next(&e.pool, &place).await.is_err());
+    sqlx::query("DROP TRIGGER fail_cap")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(&first).unwrap();
+    elapse(240).await;
+    assert!(!restarted.next(&e.pool, &place).await.unwrap());
+    elapse(60).await;
+    assert!(restarted.next(&e.pool, &place).await.unwrap());
+    assert!(std::fs::read(&first).unwrap().starts_with(b"PK"));
+    e.close().await;
+}
+
 struct Env {
     pool: SqlitePool,
     events: EventStore,

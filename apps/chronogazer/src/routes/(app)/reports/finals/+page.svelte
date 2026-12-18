@@ -5,6 +5,7 @@
 	import { listReports, type ReportSummary } from '#lib/banto/reportsAdmin.js';
 	import { kindLabel, viewLink } from '#lib/reports/reportsLogic.js';
 	import FinalDetailView from '#lib/reports/FinalDetailView.svelte';
+	import { excelStatus } from '#lib/reports/reportExcelView.js';
 
 	const size = 20;
 	let rows = $state.raw<FinalRow[]>([]);
@@ -45,6 +46,7 @@
 	<h2>完成版と未完成の一覧</h2>
 	<p>
 		各期間の最新版と、締めから7日たっても完成しなかった期間を表示します。定義を削除した後も完成版は開けます。
+		完成版は順次 Excel に出力します。出力待ちの場合は、しばらくしてから再読み込みしてください。
 	</p>
 	<div class="controls">
 		<button type="button" disabled={loading} onclick={() => load(offset)}>再読み込み</button>
@@ -72,7 +74,11 @@
 		<div class="scroll">
 			<table>
 				<thead>
-					<tr><th>期間</th><th>帳票名</th><th>状態</th><th>作成・通知日時</th><th>操作</th></tr>
+					<tr>
+						<th>期間</th><th>帳票名</th><th>状態</th><th>Excel 出力</th><th>作成・通知日時</th><th>
+							操作
+						</th>
+					</tr>
 				</thead>
 				<tbody>
 					{#each rows.slice(0, size) as row (JSON.stringify([row.reportId, row.kind, row.period]))}
@@ -83,6 +89,13 @@
 								{#if row.revision}第{row.revision}版{row.missing ? '・記録なしを含む' : ''}
 									{#if row.changedAtMs !== null}<strong>元のデータが変わりました</strong>{/if}
 								{:else}<strong>未完成</strong>{row.message}{/if}
+							</td>
+							<td>
+								{#if row.revision && row.xlsxError}
+									<strong>{excelStatus(row)}</strong>{row.xlsxError}
+								{:else}
+									{excelStatus(row)}
+								{/if}
 							</td>
 							<td>{new Date(row.createdAtMs).toLocaleString('ja-JP')}</td>
 							<td>
@@ -156,7 +169,8 @@
 		white-space: nowrap;
 	}
 	td:nth-child(2),
-	td:nth-child(3) {
+	td:nth-child(3),
+	td:nth-child(4) {
 		overflow-wrap: anywhere;
 		min-width: 10rem;
 	}

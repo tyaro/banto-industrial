@@ -4,6 +4,7 @@
 	import { dayRowLabels, monthRowLabels, fiscalPeriodLabel } from './reportPeriodView.js';
 	import ReportTableView from './ReportTableView.svelte';
 	import { kindLabel } from './reportsLogic.js';
+	import { excelStatus } from './reportExcelView.js';
 
 	let { target, latest }: { target: FinalTarget; latest: number } = $props();
 	let revision = $derived(latest);
@@ -58,6 +59,21 @@
 		</p>
 		{#if 'fiscalYear' in table}<p>{fiscalPeriodLabel(table.fiscalYear, table.rows)}</p>{/if}
 		{#if detail.reason}<p class="reason">作成理由 {detail.reason}</p>{/if}
+		<div class="controls">
+			<p class:changed={!!row.xlsxError}>
+				Excel {excelStatus(row)}
+				{#if row.xlsxError}
+					{row.xlsxError}
+				{:else if row.xlsxPath}
+					（データフォルダ内）<code>{row.xlsxPath}</code>
+				{:else}
+					しばらくしてから再読み込みしてください。
+				{/if}
+			</p>
+			{#if !row.xlsxPath}
+				<button type="button" onclick={() => retry++}>この版を再読み込み</button>
+			{/if}
+		</div>
 		{#if row.changedAtMs !== null}
 			<p class="changed">
 				元のデータが変わりました（{new Date(row.changedAtMs).toLocaleString('ja-JP')} 検出）。この版の値は保存時のままです。

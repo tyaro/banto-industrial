@@ -29,6 +29,9 @@ export interface FinalRow extends FinalTarget {
 	changedAtMs: number | null;
 	missing: boolean;
 	automatic: boolean;
+	/** 出力時点のデータフォルダからの相対パス。 */
+	xlsxPath: string | null;
+	xlsxError: string | null;
 	message: string | null;
 }
 export interface FinalDetail {

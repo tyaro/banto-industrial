@@ -38,6 +38,7 @@ pub struct FinalSnapshot {
     pub automatic: bool,
     pub missing: bool,
     pub xlsx_filename: Option<String>,
+    pub xlsx_error: Option<String>,
     pub changed_at_ms: Option<i64>,
     pub changes: Vec<SourceChange>,
 }
@@ -145,6 +146,7 @@ async fn read(
         reason: row.try_get("reason").map_err(storage)?,
         automatic: row.try_get("automatic").map_err(storage)?,
         xlsx_filename: row.try_get("xlsx_filename").map_err(storage)?,
+        xlsx_error: row.try_get("xlsx_error").map_err(storage)?,
         definition: serde_json::from_str(row.try_get("definition_json").map_err(storage)?)
             .map_err(json_error)?,
         table: serde_json::from_str(row.try_get("table_json").map_err(storage)?)
@@ -472,6 +474,7 @@ mod tests {
             automatic: true,
             missing: false,
             xlsx_filename: None,
+            xlsx_error: None,
             changed_at_ms: None,
             changes: vec![],
         }
