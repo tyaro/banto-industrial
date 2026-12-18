@@ -86,6 +86,7 @@ mod files;
 mod plan;
 mod raw;
 mod rows;
+mod state;
 mod stats;
 mod types;
 mod units;
@@ -100,6 +101,7 @@ pub use banto_tarchive::{Integration, PrevValue, RolledBucket, RollupError};
 pub use decimate::MAX_TARGET_BINS;
 pub use error::TsQueryError;
 pub use raw::DEFAULT_MAX_RAW_ROWS;
+pub use state::{StateInterval, StateIntervals, StateTotal};
 pub use stats::{MAX_STAT_BINS, MAX_STAT_CELLS};
 pub use types::{
     Bin, BinValue, BinnedStats, Catalog, DecimatedRange, GroupCatalogEntry, RawGap, RawRange,

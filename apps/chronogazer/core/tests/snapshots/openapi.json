@@ -2482,6 +2482,103 @@
           }
         ]
       },
+      "Readout_StateIntervals": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "enum": [
+                  "notRunning"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "enum": [
+                  "unavailable"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "properties": {
+                  "fromMs": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "intervals": {
+                    "items": {
+                      "$ref": "#/components/schemas/StateInterval"
+                    },
+                    "type": "array"
+                  },
+                  "runningMs": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "simulation": {
+                    "type": "boolean"
+                  },
+                  "stoppedMs": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "toMs": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "totals": {
+                    "items": {
+                      "$ref": "#/components/schemas/StateTotal"
+                    },
+                    "type": "array"
+                  },
+                  "unknownMs": {
+                    "format": "int64",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "simulation",
+                  "fromMs",
+                  "toMs",
+                  "intervals",
+                  "totals",
+                  "runningMs",
+                  "stoppedMs",
+                  "unknownMs"
+                ],
+                "type": "object"
+              },
+              "state": {
+                "enum": [
+                  "ready"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ReorderPayload": {
         "properties": {
           "ids": {
@@ -3012,6 +3109,102 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "StateInterval": {
+        "properties": {
+          "durationMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fromMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "toMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "value": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "fromMs",
+          "toMs",
+          "durationMs"
+        ],
+        "type": "object"
+      },
+      "StateIntervals": {
+        "properties": {
+          "fromMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "intervals": {
+            "items": {
+              "$ref": "#/components/schemas/StateInterval"
+            },
+            "type": "array"
+          },
+          "runningMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "simulation": {
+            "type": "boolean"
+          },
+          "stoppedMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "toMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "totals": {
+            "items": {
+              "$ref": "#/components/schemas/StateTotal"
+            },
+            "type": "array"
+          },
+          "unknownMs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "simulation",
+          "fromMs",
+          "toMs",
+          "intervals",
+          "totals",
+          "runningMs",
+          "stoppedMs",
+          "unknownMs"
+        ],
+        "type": "object"
+      },
+      "StateTotal": {
+        "properties": {
+          "durationMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "value": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value",
+          "durationMs"
+        ],
         "type": "object"
       },
       "Tag": {
@@ -3895,6 +4088,80 @@
           }
         ],
         "summary": "収集の開始",
+        "tags": [
+          "collect"
+        ]
+      }
+    },
+    "/api/collect/state-intervals": {
+      "get": {
+        "description": "現在のビット・整数タグ1点を開始以上・終了未満で集計する。最長31日、最大10万区間。",
+        "operationId": "collect_state_intervals",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tagId",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "fromMs",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "toMs",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "稼働とみなす整数をカンマで区切る（1〜256個）。",
+            "in": "query",
+            "name": "runningValues",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readout_StateIntervals"
+                }
+              }
+            },
+            "description": "状態区間"
+          },
+          "401": {
+            "description": "認証が必要"
+          },
+          "403": {
+            "description": "権限不足"
+          },
+          "422": {
+            "description": "入力の検証エラー"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "状態区間と稼働・停止・不明の時間",
         "tags": [
           "collect"
         ]

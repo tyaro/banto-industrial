@@ -607,6 +607,29 @@ test.describe.serial('chronogazer 開発用 PLC 相手の収集の一巡（R1-C 
 		expect(dataFiles(dataDir)).toEqual(expect.arrayContaining(writtenFiles));
 	});
 
+	test('停止後も開発用 PLC の整数タグから状態区間を集計できる', async () => {
+		const tag = (await getList<NamedRow>(page.request, apiHeaders, '/api/tags')).find(
+			(row) => row.name === TAG_NAME
+		);
+		if (!tag) throw new Error('試験タグが見つかりません');
+		await page.goto('/historical');
+		await page.getByRole('button', { name: '状態区間・稼働時間' }).click();
+		await page.getByRole('combobox', { name: '記録タグ' }).selectOption(String(tag.id));
+		const reading = page.waitForResponse(
+			(response) => new URL(response.url()).pathname === '/api/collect/state-intervals'
+		);
+		await page.getByRole('button', { name: '集計する' }).click();
+		const response = await reading;
+		expect(response.ok()).toBe(true);
+		const result = await response.json();
+		expect(result.state).toBe('ready');
+		const { runningMs, stoppedMs, unknownMs, fromMs, toMs } = result.data;
+		expect(runningMs + stoppedMs).toBeGreaterThan(0);
+		expect(runningMs + stoppedMs + unknownMs).toBe(toMs - fromMs);
+		await expect(page.getByRole('table', { name: '記録値別の合計' })).toBeVisible();
+		await expect(page.getByRole('table', { name: '状態区間' })).toBeVisible();
+	});
+
 	test('6. 保存時の検証より前に入った不正なタグがあっても開始でき、「除外あり」と一覧が出る', async () => {
 		// 正常なアドレスで作ってから、DB の行を直接書き換える（REST は #418 で
 		// 拒否するので、検証をくぐった既存データはこうしてしか作れない）。

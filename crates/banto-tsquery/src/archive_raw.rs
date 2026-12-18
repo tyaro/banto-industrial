@@ -290,7 +290,7 @@ pub(crate) struct TstoreSource {
 
 /// Look at every candidate tstore file one at a time (open, take its id and
 /// version, close at once - also on an error), so at most one is open.
-async fn list_tstore_files(
+pub(crate) async fn list_tstore_files(
     place: &DataPlace,
     from_ms: i64,
     to_ms: i64,

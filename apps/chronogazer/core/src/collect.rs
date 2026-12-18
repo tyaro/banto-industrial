@@ -656,11 +656,13 @@ mod store_generation_tests;
 // R1-D の D-3a: 直近の履歴の読み出し（`GET /api/collect/history` /
 // `collect_history`）。操作キューを通らない読み出しで、本体は子モジュール。
 mod history;
+mod state_intervals;
 pub use history::{
     parse_tag_ids, validate_history_request, CollectHistory, HistoryGap, HistoryPoint,
     HistoryRequest, HistorySeries, HistoryUnitSpan, HISTORY_MAX_BINS, HISTORY_MAX_POINTS,
     HISTORY_MAX_TAGS, HISTORY_MAX_WINDOW_MS, HISTORY_READ_TIMEOUT,
 };
+pub use state_intervals::{StateInterval, StateIntervals, StateTotal};
 
 // #1207 R3: 期間指定 CSV 出力のための読み出し（`GET /api/collect/export` /
 // `collect_export`）。履歴の双子で、本体は子モジュール。

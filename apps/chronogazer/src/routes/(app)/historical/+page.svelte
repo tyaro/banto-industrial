@@ -56,6 +56,7 @@
 	} from '#lib/monitor/monitorLogic.js';
 	import { penLegendLabel, tagUnitOf, trendPenInfos } from '#lib/monitor/trendLogic.js';
 	import ExportDialog from '#lib/historical/ExportDialog.svelte';
+	import StateIntervalsPanel from '#lib/historical/StateIntervalsPanel.svelte';
 	import {
 		HISTORY_DEBOUNCE_MS,
 		HISTORY_EMPTY_MESSAGE,
@@ -235,6 +236,7 @@
 	// --- タグ情報（単位・小数桁・しきい値。監視画面と同じ読み方） -----------------
 
 	let tagMeta = $state(INITIAL_TAG_META);
+	let tagsLoading = $state(true);
 	const tags = $derived(tagsForDisplay(tagMeta));
 	const tagMetaNoticeLines = $derived(tagMetaNotices(tagMeta));
 
@@ -243,6 +245,7 @@
 	}
 
 	async function loadTagMeta(): Promise<void> {
+		tagsLoading = true;
 		const metaLoad: Promise<LoadResult<{ tags: Tag[]; collectionGroups: CollectionGroup[] }>> =
 			Promise.all([listTags(), listCollectionGroups()]).then(
 				([tagRows, groupRows]) => ({
@@ -257,6 +260,7 @@
 		);
 		const [meta, thresholds] = await Promise.all([metaLoad, thresholdsLoad]);
 		tagMeta = applyTagMetaLoad(tagMeta, meta, thresholds);
+		tagsLoading = false;
 	}
 
 	async function reload(): Promise<void> {
@@ -383,6 +387,7 @@
 	);
 
 	const demo = isDemoBuild();
+	let showIntervals = $state(false);
 	const noteKey = $derived(selectedGroup && exportKey(selectedGroup.name, range, penTagIds));
 	let savingNotes = $state(false);
 	// 表示を切り替えて戻した場合も、前の読み込み結果は保存しない。
@@ -471,9 +476,25 @@
 <div class="page">
 	<div class="page-header">
 		<h2>ヒストリカル</h2>
+		{#if !demo}
+			<button type="button" onclick={() => (showIntervals = !showIntervals)}>
+				{showIntervals ? 'トレンドに戻る' : '状態区間・稼働時間'}
+			</button>
+		{/if}
 	</div>
 
-	{#if groups === null && displayGroupCatalog.error !== null}
+	{#if showIntervals}
+		{#if tagsLoading}
+			<p role="status">記録タグを読み込んでいます。</p>
+		{:else if tagMeta.tagsError !== null}
+			<div class="empty-state" role="alert">
+				<p>タグの一覧を読み込めませんでした。</p>
+				<button type="button" onclick={() => void loadTagMeta()}>再読み込み</button>
+			</div>
+		{:else}
+			<StateIntervalsPanel tags={tagMeta.tags} initial={view} />
+		{/if}
+	{:else if groups === null && displayGroupCatalog.error !== null}
 		<div class="empty-state" role="alert">
 			<p class="empty-message">表示グループを読み込めませんでした</p>
 			<p class="empty-hint">{displayGroupCatalog.error}</p>
@@ -682,6 +703,11 @@
 
 	.page-header {
 		flex: 0 0 auto;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem;
 	}
 
 	.page-header h2 {
@@ -759,6 +785,7 @@
 		border-radius: var(--banto-radius-md);
 	}
 
+	.page-header button,
 	.range-bar button,
 	.note button,
 	.empty-state button {
@@ -780,6 +807,7 @@
 		cursor: not-allowed;
 	}
 
+	.page-header button:hover,
 	.range-bar button:hover:not(:disabled),
 	.note button:hover:not(:disabled),
 	.empty-state button:hover:not(:disabled) {

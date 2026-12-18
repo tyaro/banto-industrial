@@ -107,8 +107,8 @@ use chronogazer_core::ui_settings::{UiSetting, UiSettingRevision, UiSettingsOwne
 use chronogazer_core::collect::{
     registry_exclusions, validate_export_request, validate_history_request, CollectEventList,
     CollectExport, CollectHistory, CollectOutcome, CollectorStateView, ConnectionView, EventPage,
-    ExclusionView, Readout, ValuesResponse, COLLECT_AUDIT_RESOURCE, COLLECT_OPERATION_ROLE,
-    COLLECT_READ_ROLE,
+    ExclusionView, Readout, StateIntervals, ValuesResponse, COLLECT_AUDIT_RESOURCE,
+    COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
 };
 // #393: 表示グループ。検証・保存は REST と同じ `DisplayGroupService`。
 use chronogazer_core::display_groups::{
@@ -4368,6 +4368,32 @@ async fn collect_history(
     collect_history_body(&state, tag_ids, from_ms, to_ms, bins).await
 }
 
+async fn collect_state_intervals_body(
+    state: &AppState,
+    tag_id: i64,
+    from_ms: i64,
+    to_ms: i64,
+    running_values: Vec<i64>,
+) -> Result<Readout<StateIntervals>, BantoError> {
+    require_collect_reader(state).await?;
+    state
+        .services
+        .collect
+        .state_intervals(tag_id, from_ms, to_ms, running_values)
+        .await
+}
+
+#[tauri::command]
+async fn collect_state_intervals(
+    state: State<'_, AppState>,
+    tag_id: i64,
+    from_ms: i64,
+    to_ms: i64,
+    running_values: Vec<i64>,
+) -> Result<Readout<StateIntervals>, BantoError> {
+    collect_state_intervals_body(&state, tag_id, from_ms, to_ms, running_values).await
+}
+
 /// Body of [`collect_export`]（spec M14 split-function pattern）。床を先に見る
 /// （[`collect_history_body`] と同じ順）。
 async fn collect_export_body(
@@ -5767,6 +5793,7 @@ pub fn run() {
             collect_connections,
             collect_events_list,
             collect_history,
+            collect_state_intervals,
             collect_export,
             save_csv_file,
         ])
@@ -7336,6 +7363,10 @@ mod tests {
         collect_history_body(&state, vec![1], 0, 1000, 10)
             .await
             .expect_err("未認証で履歴が読めている");
+        let denied = collect_state_intervals_body(&state, 1, 0, 1000, vec![])
+            .await
+            .unwrap_err();
+        assert!(!matches!(denied, BantoError::Validation { .. }));
 
         let viewer = state
             .services
@@ -7348,6 +7379,10 @@ mod tests {
         let history = collect_history_body(&state, vec![42], 0, 60_000, 60)
             .await
             .expect("viewer は履歴を読めること");
+        let invalid = collect_state_intervals_body(&state, 1, 0, 1000, vec![])
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid, BantoError::Validation { .. }));
         let data = history.data().expect("走っていなくても ready");
         assert!(data.series.is_empty());
         assert_eq!(data.unknown_tag_ids, vec![42]);

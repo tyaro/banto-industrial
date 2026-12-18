@@ -23,6 +23,7 @@ GET /api/collect/connections
 GET /api/collect/events
 GET /api/collect/export
 GET /api/collect/history
+GET /api/collect/state-intervals
 GET /api/collect/values
 GET /api/collection-groups
 GET /api/collection-groups/{id}
