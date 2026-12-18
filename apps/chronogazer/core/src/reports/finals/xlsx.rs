@@ -12,6 +12,7 @@ use banto_safe_root::{guard::is_plain_child_name, SafeRootError};
 use banto_tstore::{Clock, DataPlace};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::storage::{self, FinalKey};
 use crate::reports::compute;
@@ -22,6 +23,46 @@ const IO: &str = "Excel ファイルを保存できません。保存先の空�
 const INVALID: &str = "完成版の内容を読み取れません。";
 const RENDER: &str = "完成版を Excel に変換できません。";
 type Result<T> = std::result::Result<T, &'static str>;
+const RETRY_MS: i64 = 300_000;
+
+// DB には再起動をまたげる時刻を残すが、稼働中の待ち時間に壁時計の補正を反映しない。
+pub(super) struct RetryClock {
+    origin_ms: i64,
+    started: Instant,
+    initialized: bool,
+}
+
+impl RetryClock {
+    pub(super) fn new(clock: &dyn Clock) -> Self {
+        Self {
+            origin_ms: clock.now_ms(),
+            started: Instant::now(),
+            initialized: false,
+        }
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        pool: &SqlitePool,
+        place: &DataPlace,
+    ) -> std::result::Result<bool, sqlx::Error> {
+        if !self.initialized {
+            // 旧プロセスと時計がずれていても起動から 5 分を上限とする。
+            // DB が一時的に使えない場合にも期限を先送りせず同じ上限で再試行する。
+            let cap = self.origin_ms.saturating_add(RETRY_MS);
+            sqlx::query(
+                "UPDATE report_finals SET xlsx_retry_at=?1
+                WHERE xlsx_filename IS NULL AND xlsx_retry_at>?1 AND xlsx_error IS NOT NULL",
+            )
+            .bind(cap)
+            .execute(pool)
+            .await?;
+            self.initialized = true;
+        }
+        let elapsed = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        next(pool, place, self.origin_ms.saturating_add(elapsed)).await
+    }
+}
 
 pub(crate) async fn run(
     pool: SqlitePool,
@@ -29,8 +70,9 @@ pub(crate) async fn run(
     clock: Arc<dyn Clock>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let mut retries = RetryClock::new(clock.as_ref());
     while !*stop.borrow() && stop.has_changed().is_ok() {
-        match next(&pool, &place, clock.now_ms()).await {
+        match retries.next(&pool, &place).await {
             Ok(true) => continue,
             Ok(false) => (),
             Err(e) => eprintln!("banto: 帳票の Excel 出力状態を更新できません: {e}"),
@@ -70,7 +112,7 @@ pub(super) async fn next(
             if old_error.as_deref() != Some(message) {
                 eprintln!("banto: 帳票 {key:?} 第 {revision} 版の Excel 出力: {message}");
             }
-            (None, Some(message), now.saturating_add(300_000))
+            (None, Some(message), now.saturating_add(RETRY_MS))
         }
     };
     sqlx::query(
@@ -100,21 +142,7 @@ async fn export(
         .map_err(|_| INVALID)?
         .ok_or(INVALID)?;
     let name = snapshot.definition["name"].as_str().ok_or(INVALID)?;
-    let mut target = Target::new(key, revision, name, false)?;
-    // 定義名は一意でも、旧名の再利用や禁止文字の置換で同名になり得る。
-    // 別帳票の出力と分かる場合だけ id を付加する。手置きファイルは衝突として扱う。
-    let duplicate: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM report_finals
-        WHERE xlsx_filename=? COLLATE NOCASE AND report_id<>?)",
-    )
-    .bind(target.relative())
-    .bind(key.report_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|_| INVALID)?;
-    if duplicate {
-        target = Target::new(key, revision, name, true)?;
-    }
+    let target = Target::new(key, revision, name)?;
     let place = place.clone();
     tokio::task::spawn_blocking(move || {
         let bytes = render::render(&snapshot).map_err(|_| RENDER)?;
@@ -131,7 +159,7 @@ struct Target {
 }
 
 impl Target {
-    fn new(key: &FinalKey, revision: i64, name: &str, duplicate: bool) -> Result<Self> {
+    fn new(key: &FinalKey, revision: i64, name: &str) -> Result<Self> {
         let date = &key.period;
         let stamp = match key.kind.as_str() {
             "daily" if compute::parse_report_date(date).is_ok() => date.replace('-', ""),
@@ -156,17 +184,13 @@ impl Target {
         }
         let stem = stem.trim_matches([' ', '.']);
         let stem = if stem.is_empty() { "帳票" } else { stem };
-        let id = if duplicate {
-            format!("_{}", key.report_id)
-        } else {
-            String::new()
-        };
         let rev = if revision > 1 {
             format!("_r{revision}")
         } else {
             String::new()
         };
-        let mut file = format!("{stem}{id}_{stamp}{rev}.xlsx");
+        // ファイルシステムの大文字・小文字の扱いに関係なく、別帳票は常に別名にする。
+        let mut file = format!("{stem}_id{}_{stamp}{rev}.xlsx", key.report_id);
         if !is_plain_child_name(&file) {
             file.insert(0, '_');
         }

@@ -13,12 +13,12 @@ fn names_are_single_components_and_disambiguate_reports_and_revisions() {
     let month = key("monthly", "2026-02");
     let year = key("yearly", "2026");
     assert_eq!(
-        Target::new(&month, 1, "温度", false).unwrap().relative(),
-        "reports/monthly/2026/温度_202602.xlsx"
+        Target::new(&month, 1, "温度").unwrap().relative(),
+        "reports/monthly/2026/温度_id42_202602.xlsx"
     );
     assert_eq!(
-        Target::new(&year, 2, "温度", true).unwrap().relative(),
-        "reports/yearly/2026/温度_42_FY2026_r2.xlsx"
+        Target::new(&year, 2, "温度").unwrap().relative(),
+        "reports/yearly/2026/温度_id42_FY2026_r2.xlsx"
     );
     for name in [
         "../..",
@@ -28,13 +28,35 @@ fn names_are_single_components_and_disambiguate_reports_and_revisions() {
         "x\n\0",
         &"あ".repeat(200),
     ] {
-        let target = Target::new(&year, 1, name, false).unwrap();
+        let target = Target::new(&year, 1, name).unwrap();
         assert!(is_plain_child_name(&target.file));
         assert!(target.file.len() < 256);
         assert_eq!(target.relative().split('/').count(), 4);
     }
-    assert!(Target::new(&key("yearly", "../bad"), 1, "x", false).is_err());
-    assert!(Target::new(&key("../bad", "2026"), 1, "x", false).is_err());
+    assert!(Target::new(&key("yearly", "../bad"), 1, "x").is_err());
+    assert!(Target::new(&key("../bad", "2026"), 1, "x").is_err());
+}
+
+#[test]
+fn distinct_ids_survive_case_folding_and_id_like_names() {
+    let base = crate::test_support::TempDir::new();
+    let place = DataPlace::Path(base.path().to_owned());
+    let mut names = std::collections::BTreeSet::new();
+    for (report_id, name) in [
+        (41, "Ａ"),
+        (42, "ａ"),
+        (43, "ａ_42"),
+        (44, "ａ_id42"),
+        (45, "Ａ"),
+    ] {
+        let k = FinalKey {
+            report_id,
+            ..key("monthly", "2026-02")
+        };
+        let t = Target::new(&k, 1, name).unwrap();
+        assert!(names.insert(t.relative().to_uppercase()));
+        t.save(&place, b"x").unwrap();
+    }
 }
 
 #[test]
@@ -62,7 +84,7 @@ fn managed_publish_never_replaces_and_cleans_up_on_failure() {
         dir: Arc::new(dir),
         expected: None,
     };
-    let target = Target::new(&key("daily", "2026-12-01"), 1, "日報", false).unwrap();
+    let target = Target::new(&key("daily", "2026-12-01"), 1, "日報").unwrap();
     target.save(&place, b"first").unwrap();
     assert!(target.save(&place, b"second").is_err());
     let file = base.path().join("data").join(target.relative());
