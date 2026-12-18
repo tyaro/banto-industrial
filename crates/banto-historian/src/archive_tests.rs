@@ -644,6 +644,7 @@ async fn check_event_retry_after_rollback(during_values: bool) {
             deferred_retry: DEFERRED_RETRY,
         },
         stop,
+        None,
     ));
     wait_for_pass("起動時の巡回が終わらない", 1).await;
     BEFORE_PUBLISH.set(None);
@@ -700,6 +701,7 @@ async fn deferred_rewrite_records_the_new_generation_at_detection_time() {
             Box::pin(async move { held.lock().unwrap().clone() })
         })
     };
+    let (passes, mut rx) = watch::channel(());
     let task = tokio::spawn(run_scheduled(
         place,
         pinned,
@@ -711,15 +713,21 @@ async fn deferred_rewrite_records_the_new_generation_at_detection_time() {
             deferred_retry: DEFERRED_RETRY,
         },
         stop,
+        Some(passes),
     ));
     wait_for_pass("初回の巡回", 1).await;
+    assert!(rx.has_changed().unwrap());
+    rx.borrow_and_update();
     assert!(recorded(&store).await.is_empty());
     held.lock().unwrap().clear();
     clock.advance_ms(5 * 60_000);
     wait_for_pass("部分巡回", 2).await;
+    assert!(rx.has_changed().unwrap());
+    rx.borrow_and_update();
     let detected = clock.now_ms();
     clock.advance_ms(DAY_MS);
     wait_for_pass("翌日の巡回", 3).await;
+    assert!(rx.has_changed().unwrap());
     tx.send_replace(true);
     task.await.unwrap();
     let events = recorded(&store).await;
@@ -821,6 +829,7 @@ async fn failed_events_retry_with_the_full_pass_and_not_deferred_values() {
     let archive = data.path().join(ARCHIVE_DIR);
     std::fs::write(&archive, b"blocked").unwrap();
     let (tx, stop) = stop_rx();
+    let (passes, mut rx) = watch::channel(());
     let task = tokio::spawn(run_scheduled(
         place,
         Arc::new(move || Box::pin(async move { vec![day] })),
@@ -832,16 +841,21 @@ async fn failed_events_retry_with_the_full_pass_and_not_deferred_values() {
             deferred_retry: DEFERRED_RETRY,
         },
         stop,
+        Some(passes),
     ));
     wait_for_pass("起動時の巡回が終わらない", 1).await;
+    assert!(rx.has_changed().unwrap());
+    rx.borrow_and_update();
     std::fs::rename(&archive, data.path().join("blocker")).unwrap();
     clock.advance_ms(5 * 60_000);
     wait_for_pass("見送った値の再巡回が走らない", 2).await;
+    assert!(!rx.has_changed().unwrap());
     let month = archive.join("2026").join("07");
     let marker = month.join("20260712.events.g0001.events.json");
     assert!(!marker.exists());
     clock.advance_ms(55 * 60_000);
     wait_for_pass("出来事の失敗で全体を再巡回しない", 3).await;
+    assert!(rx.has_changed().unwrap());
     assert!(marker.is_file());
     assert!(month.join("20260712.events.g0001.parquet").is_file());
     let failures = recorded(&store).await;
