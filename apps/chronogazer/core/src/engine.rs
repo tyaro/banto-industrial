@@ -2207,7 +2207,9 @@ mod tests {
         });
         locked_rx.await.expect("lock を取った");
 
-        let budget = Duration::from_secs(3);
+        // 実際のヘッドレスの終了と同じ予算で、listener の lock は終了後まで保持する。
+        // listener の待機上限自体は別の単体試験で確かめる。ここでは最終 flush を確かめる。
+        let budget = Duration::from_secs(15);
         let report = engine.shutdown(budget).await;
         assert!(!report.timed_out, "{report:?}");
         assert!(report.listener_stop_abandoned);
