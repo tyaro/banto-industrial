@@ -40,6 +40,64 @@ fn editor(expected_revision: i64) -> ManualCompletion<'static> {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xlsx_conflict_is_visible_and_does_not_block_another_revision() {
+    let e = Env::setup(None).await;
+    let place = DataPlace::Path(e.data.clone());
+    e.seal(due()).await;
+    assert_eq!(
+        e.auto(due()).await,
+        CompletionOutcome::Created { revision: 1 }
+    );
+    let dir = e.data.join("reports/daily/2026");
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("最初の日報_20261201.xlsx");
+    std::fs::write(&first, b"existing").unwrap();
+    let now = due() + 10 * DAY_MS;
+    assert!(xlsx::next(&e.pool, &place, now).await.unwrap());
+    let list = actions::list(&e.pool, Default::default()).await.unwrap();
+    assert!(list[0].xlsx_path.is_none());
+    assert!(list[0].xlsx_error.as_ref().unwrap().contains("上書き"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"existing");
+    assert!(!xlsx::next(&e.pool, &place, now).await.unwrap());
+    assert_eq!(
+        e.manual(ManualCompletion {
+            confirmation_id: &e.status().await.confirmation_id.unwrap(),
+            ..editor(1)
+        })
+        .await
+        .unwrap(),
+        CompletionOutcome::Created { revision: 2 }
+    );
+    assert!(xlsx::next(&e.pool, &place, now).await.unwrap());
+    assert_eq!(
+        e.latest().await.xlsx_filename.as_deref(),
+        Some("reports/daily/2026/最初の日報_20261201_r2.xlsx")
+    );
+    std::fs::remove_file(&first).unwrap();
+    assert!(xlsx::next(&e.pool, &place, now + 300_000).await.unwrap());
+    assert!(!xlsx::next(&e.pool, &place, now + 600_000).await.unwrap());
+    assert!(std::fs::read(&first).unwrap().starts_with(b"PK"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let detail = actions::get(
+        &e.pool,
+        actions::FinalTarget {
+            report_id: e.key.report_id,
+            kind: "daily".into(),
+            period: DAY.into(),
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(detail.row.xlsx_error.is_none());
+    assert_eq!(
+        detail.row.xlsx_path.as_deref(),
+        Some("reports/daily/2026/最初の日報_20261201.xlsx")
+    );
+    e.close().await;
+}
+
 struct Env {
     pool: SqlitePool,
     events: EventStore,

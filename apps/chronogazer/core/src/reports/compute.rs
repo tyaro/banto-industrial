@@ -299,6 +299,9 @@ pub struct ComputedPage {
 #[serde(rename_all = "camelCase")]
 pub struct ComputedItem {
     pub tag_id: i64,
+    /// 項目名とは別に計算時の名前を残す。段 4 までの完成版には無い。
+    #[serde(default)]
+    pub tag_name: Option<String>,
     /// 項目名（定義の見出し、無ければタグの名前）。
     pub heading: String,
     /// `average` | `integral` | `on_time`。
@@ -1247,6 +1250,7 @@ fn compute_item(
     let tail = tail_of(item, &cells);
     ComputedItem {
         tag_id: item.tag_id,
+        tag_name: info.map(|i| i.name.clone()),
         heading,
         aggregation: item.aggregation.clone(),
         unit,

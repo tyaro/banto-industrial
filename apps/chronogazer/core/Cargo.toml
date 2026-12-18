@@ -16,6 +16,7 @@ embed-ui = ["dep:rust-embed"]
 
 [dependencies]
 rust_xlsxwriter = { version = "0.106.0", default-features = false }
+tempfile = { workspace = true }
 banto-core = { workspace = true }
 banto-storage = { workspace = true, features = ["sqlite"] }
 banto-server = { workspace = true, features = ["identity"] }
@@ -143,7 +144,6 @@ tokio = { workspace = true, features = ["rt", "macros", "test-util", "process"] 
 # H2: 強制終了した試験プロセスの再開後、一覧と日ごとの実ファイルを照合する。
 parquet = { workspace = true }
 tower = { workspace = true, features = ["util"] }
-tempfile = { workspace = true }
 # #1554 H1: 収集の試験が握ったフォルダを握り方ごとに作る補助（`banto_historian::test_support`）。
 # 製品のビルドでは有効にしない。
 banto-historian = { path = "../../../crates/banto-historian", features = ["test-support"] }

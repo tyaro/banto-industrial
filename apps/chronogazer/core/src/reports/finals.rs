@@ -8,6 +8,7 @@ pub mod actions;
 pub mod storage;
 #[cfg(test)]
 mod tests;
+pub(crate) mod xlsx;
 
 use std::collections::BTreeSet;
 
@@ -312,6 +313,7 @@ impl FinalService<'_> {
             missing: completed.missing,
             reason: manual.map(|m| m.reason.trim().to_owned()),
             xlsx_filename: None,
+            xlsx_error: None,
             changed_at_ms: None,
             changes: vec![],
         };

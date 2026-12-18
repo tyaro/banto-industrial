@@ -68,6 +68,10 @@ pub struct FinalRow {
     pub missing: bool,
     pub automatic: bool,
     pub message: Option<String>,
+    /// 出力済みのときだけ、データフォルダからの相対名。
+    pub xlsx_path: Option<String>,
+    /// 未出力で前回の試行が失敗した場合の案内。
+    pub xlsx_error: Option<String>,
 }
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -97,13 +101,13 @@ pub async fn list(pool: &SqlitePool, filter: FinalFilter) -> Result<Vec<FinalRow
     let rows = sqlx::query(
         "SELECT f.report_id,f.kind,f.period,json_extract(f.definition_json,'$.name') AS name,
  f.revision,f.definition_revision,f.created_at_ms,n.at_ms AS changed_at_ms,
- f.missing,f.automatic,n.message
+ f.missing,f.automatic,n.message,f.xlsx_filename,f.xlsx_error
  FROM report_finals f LEFT JOIN report_final_notices n USING(report_id,kind,period,revision)
  WHERE (?1 IS NULL OR f.report_id=?1)
  AND f.revision=(SELECT max(revision) FROM report_finals
  WHERE report_id=f.report_id AND kind=f.kind AND period=f.period)
  UNION ALL
- SELECT n.report_id,n.kind,n.period,r.name,0,r.revision,n.at_ms,NULL,0,0,n.message
+ SELECT n.report_id,n.kind,n.period,r.name,0,r.revision,n.at_ms,NULL,0,0,n.message,NULL,NULL
  FROM report_final_notices n JOIN reports r ON r.id=n.report_id AND r.kind=n.kind
  WHERE n.revision=0 AND (?1 IS NULL OR n.report_id=?1)
  AND NOT EXISTS (SELECT 1 FROM report_finals f
@@ -130,6 +134,8 @@ pub async fn list(pool: &SqlitePool, filter: FinalFilter) -> Result<Vec<FinalRow
                 missing: row.try_get("missing")?,
                 automatic: row.try_get("automatic")?,
                 message: row.try_get("message")?,
+                xlsx_path: row.try_get("xlsx_filename")?,
+                xlsx_error: row.try_get("xlsx_error")?,
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()
@@ -148,6 +154,8 @@ fn summary(s: &FinalSnapshot) -> FinalRow {
         changed_at_ms: s.changed_at_ms,
         missing: s.missing,
         automatic: s.automatic,
+        xlsx_path: s.xlsx_filename.clone(),
+        xlsx_error: s.xlsx_error.clone(),
         message: s
             .changed_at_ms
             .map(|_| "完成版の元のデータが変わりました。".to_owned()),

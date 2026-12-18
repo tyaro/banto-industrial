@@ -591,6 +591,12 @@
             "format": "int64",
             "type": "integer"
           },
+          "tagName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "tail": {
             "$ref": "#/components/schemas/ReportTail"
           },
@@ -1283,6 +1289,18 @@
           "revision": {
             "format": "int64",
             "type": "integer"
+          },
+          "xlsxError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "xlsxPath": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

@@ -1525,6 +1525,12 @@ impl OpenedEngine {
                             stop.clone(),
                             Some(tx),
                         ),
+                        crate::reports::finals::xlsx::run(
+                            pool.clone(),
+                            event_place.clone(),
+                            clock.clone(),
+                            stop.clone()
+                        ),
                         crate::reports::sweep::run(pool, event_place, events, clock, passes, stop),
                     );
                 },
