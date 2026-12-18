@@ -108,7 +108,8 @@ pub struct FinalService<'a> {
     pub pool: &'a SqlitePool,
     pub query: &'a TsQuery,
     pub zone: &'a dyn LocalZone,
-    pub events: &'a EventStore,
+    /// H2 を開けなかったときも通知を設定 DB に予約し、次の起動で送る。
+    pub events: Option<&'a EventStore>,
 }
 
 impl FinalService<'_> {
@@ -394,7 +395,10 @@ impl FinalService<'_> {
 
     /// 完成版・印と通知予約のコミット後。配信失敗時は予約を残して次回に再送する。
     pub async fn dispatch(&self) -> Result<u64, BantoError> {
-        storage::dispatch(self.pool, self.events).await
+        match self.events {
+            Some(store) => storage::dispatch(self.pool, store).await,
+            None => Ok(0),
+        }
     }
 
     async fn retry_delivery(&self) {

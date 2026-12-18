@@ -45,6 +45,7 @@
 
 pub mod compute;
 pub mod finals;
+pub(crate) mod sweep;
 
 use banto_core::{BantoError, FieldError};
 use serde::{Deserialize, Serialize};

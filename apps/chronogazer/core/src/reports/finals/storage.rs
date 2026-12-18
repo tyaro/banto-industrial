@@ -336,11 +336,20 @@ async fn enqueue(
 /// H2 の commit と送信済みの記録の間に停止しても、同じ ID と同じ内容で再送できる。
 /// 送信済みの行も印・重複防止のため消さない。H2 を待つ間は設定 DB をロックしない。
 pub async fn dispatch(pool: &SqlitePool, store: &EventStore) -> Result<u64, BantoError> {
+    dispatch_while(pool, store, || true).await
+}
+
+/// 停止要求は 100 件ごとの送信済み記録を終えたところで受け、残りは次の起動に回す。
+pub(in crate::reports) async fn dispatch_while(
+    pool: &SqlitePool,
+    store: &EventStore,
+    should_continue: impl Fn() -> bool,
+) -> Result<u64, BantoError> {
     let mut sent = 0;
     // VACUUM で振り直され得る rowid ではなく、送信済みの更新と同じ複合キーで続きを読む。
     let mut cursor = (0_i64, String::new(), String::new(), 0_i64);
     let mut rejected = false;
-    loop {
+    while should_continue() {
         let rows = sqlx::query(
             "SELECT report_id,kind,period,revision,at_ms,message
              FROM report_final_notices WHERE sent=0 AND (report_id,kind,period,revision)>(?,?,?,?)
@@ -567,6 +576,38 @@ mod tests {
         assert!(latest(pool, k).await.unwrap().is_none());
         s.reason = Some("欠測を確認".into());
         append(pool, &s, 0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopped_delivery_leaves_the_next_batch_pending() {
+        let f = fixture().await;
+        sqlx::query(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<101)
+             INSERT INTO report_final_notices(report_id,kind,period,revision,at_ms,message)
+             SELECT n,'daily','2026-12-17',0,?,'未完成' FROM ids",
+        )
+        .bind(T0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let store = EventStore::open(
+            &DataPlace::Path(temp.path().into()),
+            Arc::new(ManualClock::new(T0, 0)),
+            "test",
+        )
+        .await
+        .unwrap();
+        let first = std::cell::Cell::new(true);
+        assert_eq!(
+            dispatch_while(&f.pool, &store, || first.replace(false))
+                .await
+                .unwrap(),
+            100
+        );
+        assert_eq!(dispatch(&f.pool, &store).await.unwrap(), 1);
+        assert_eq!(dispatch(&f.pool, &store).await.unwrap(), 0);
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
