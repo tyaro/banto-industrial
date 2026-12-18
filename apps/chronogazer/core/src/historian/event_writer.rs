@@ -602,6 +602,177 @@ mod tests {
         reopened.close().await.unwrap();
     }
 
+    const CRASH_TEST_DAY_MS: i64 = 86_400_000;
+
+    // Invoked in an isolated subprocess so killing it cannot terminate the test runner.
+    #[tokio::test]
+    async fn child_with_blocked_event_writer() {
+        use banto_historian::events::{EVENTS_DB_FILE, EVENTS_DIR};
+        use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+
+        let Some(root) = std::env::var_os("CHRONOGAZER_EVENT_WRITER_KILL_TEST_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let clock = Arc::new(ManualClock::new(T0, 0));
+        let store = Arc::new(
+            EventStore::open(&DataPlace::Path(root.clone()), clock.clone(), "test")
+                .await
+                .unwrap(),
+        );
+        let writer = EventWriter::spawn_with_capacity(store.clone(), clock.clone(), 2);
+        let (live, mut receiver) = broadcast::channel(8);
+        writer.submit(threshold(T0), &live);
+        writer.drain().await.unwrap();
+        assert_eq!(receiver.try_recv().unwrap().ts_ms, T0);
+        store.mark_alive(Some(T0)).await.unwrap();
+
+        // An independent SQLite connection holds a write lock, just as a temporarily
+        // unavailable store would. Neither the real clock nor a real data root is touched.
+        let mut blocker = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(root.join(EVENTS_DIR).join(EVENTS_DB_FILE)),
+        )
+        .await
+        .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        clock.set_now_ms(T0 + 1);
+        writer.submit(threshold(T0 + 1), &live);
+        writer.submit(threshold(T0 + 2), &live);
+        writer.submit(threshold(T0 + 3), &live);
+        assert_eq!(receiver.try_recv().unwrap().ts_ms, T0 + 3);
+        clock.set_now_ms(T0 + CRASH_TEST_DAY_MS);
+        writer.submit(threshold(T0 + CRASH_TEST_DAY_MS), &live);
+        assert_eq!(receiver.try_recv().unwrap().ts_ms, T0 + CRASH_TEST_DAY_MS);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), writer.drain())
+                .await
+                .is_err()
+        );
+        assert!(!writer.worker.state().is_empty());
+        std::fs::write(root.join("ready"), b"").unwrap();
+        // Keep the lock and writer alive until the parent kills this process.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn blocked_writer_killed_across_midnight_reports_unknown_previous_day() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "historian::event_writer::tests::child_with_blocked_event_writer",
+            ])
+            .env("CHRONOGAZER_EVENT_WRITER_KILL_TEST_ROOT", temp.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if temp.path().join("ready").exists() {
+                    return true;
+                }
+                if child.try_wait().unwrap().is_some() {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        let killed = child.kill();
+        let status = child.wait().unwrap();
+        assert!(ready, "child could not establish blocked writes");
+        killed.unwrap();
+        assert!(!status.success());
+
+        let reopen_ms = T0 + CRASH_TEST_DAY_MS;
+        let place = DataPlace::Path(temp.path().into());
+        let clock = Arc::new(ManualClock::new(reopen_ms, 0));
+        let store = EventStore::open(&place, clock.clone(), "test")
+            .await
+            .unwrap();
+        let period = EventPeriod {
+            from_ms: Some(T0 + 1),
+            to_ms: Some(reopen_ms - 1),
+        };
+        let gaps = store
+            .gaps_in_period(period, Some(LOCAL_PRODUCER))
+            .await
+            .unwrap();
+        assert_eq!(gaps.gaps.len(), 1);
+        let gap = &gaps.gaps[0];
+        assert_eq!(gap.reason, GapReason::Unobserved);
+        assert_eq!(gap.time_ms, Some((T0, reopen_ms)));
+        assert_eq!(gap.count, None);
+        assert_eq!(gap.first_day.to_yyyymmdd(), "20261218");
+        assert_eq!(gap.last_day.to_yyyymmdd(), "20261219");
+        let list = store
+            .list_events(
+                &EventFilter {
+                    period,
+                    ..Default::default()
+                },
+                EventOrder::OldestFirst,
+                0,
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.total_count, 0);
+        assert!(list.events.is_empty());
+        assert!(list.gap_in_period, "empty day must be reported as unknown");
+        let all = store
+            .list_events(
+                &EventFilter::default(),
+                EventOrder::OldestFirst,
+                0,
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            all.events
+                .iter()
+                .filter(|row| row.kind == "threshold_entered")
+                .count(),
+            1
+        );
+        assert_eq!(
+            all.events
+                .iter()
+                .filter(|row| row.kind == "abnormal_end")
+                .count(),
+            1
+        );
+        store.close().await.unwrap();
+        let store = EventStore::open(&place, clock, "test").await.unwrap();
+        let all = store
+            .list_events(
+                &EventFilter::default(),
+                EventOrder::OldestFirst,
+                0,
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            all.events
+                .iter()
+                .filter(|row| row.kind == "abnormal_end")
+                .count(),
+            1
+        );
+        store.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn dropping_writer_drains_then_releases_store_without_clean_mark() {
         let temp = tempfile::tempdir().unwrap();
