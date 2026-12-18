@@ -286,6 +286,7 @@ use crate::free_trends::FreeTrendService;
 mod free_trends;
 #[cfg(test)]
 mod free_trends_tests;
+mod trend_notes;
 // #437: 監査の保留の REST の経路（保留・流し込み・状態の口）のテスト。
 #[cfg(test)]
 mod audit_spool_tests;
@@ -2143,6 +2144,11 @@ pub fn api_router(
             .merge(users_router(users, audit.clone(), auth.clone())),
     };
     let session_only = Router::new()
+        .merge(trend_notes::router(
+            collect.clone(),
+            audit.clone(),
+            auth.clone(),
+        ))
         .merge(audited_auth_routes)
         .merge(accounts)
         .merge(sse_route(auth.clone(), events))
