@@ -469,6 +469,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrounded_cell_and_tail_values_survive_storage_bit_for_bit() {
+        let f = fixture().await;
+        let mut s = snapshot(&f).await;
+        let integral = 9_100_000_000_000.025_f64;
+        let average = 1.0_f64 / 11.0;
+        s.table = json!({"pages": [{"items": [{
+            "cells": [{"value": integral}],
+            "tail": {"avg": {"value": average}}
+        }]}]});
+        append(&f.pool, &s, 0).await.unwrap();
+
+        let stored = get(&f.pool, &s.key, 1).await.unwrap().unwrap();
+        let item = &stored.table["pages"][0]["items"][0];
+        assert_eq!(
+            [
+                item["cells"][0]["value"].as_f64().unwrap().to_bits(),
+                item["tail"]["avg"]["value"].as_f64().unwrap().to_bits(),
+            ],
+            [integral.to_bits(), average.to_bits()]
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_first_version_and_rebuild_leave_immutable_history_even_after_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::init_db_joiner(dir.path().join("joined.sqlite3"))

@@ -80,7 +80,8 @@ banto-exit-once = { path = "../../../crates/banto-exit-once" }
 banto-service-control = { path = "../../../crates/banto-service-control" }
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# 完成版の帳票を JSON から読み戻しても、丸める前の f64 の値を変えない。
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 axum = { workspace = true }
 # （`fs` は I2a で外した: 使っていたのは `crate::backup` だけで、バックアップ
 # は banto の `BackupService` に移った。）
