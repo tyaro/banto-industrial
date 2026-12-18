@@ -62,6 +62,21 @@ async fn stop_or_clock_rollback_after_the_final_chunk_leaves_no_files_and_can_re
         assert!(report.exported.is_empty());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
+    // 時計が戻ったままなら、その境で巡回を完了し、次の確認では繰り返さない。
+    let (_tx, stop) = watch::channel(false);
+    let cutoff = closing_cutoff(&*clock);
+    let mut report = PassReport::default();
+    let visited = close_pass(
+        &store,
+        &archive_root(&place),
+        cutoff,
+        &*clock,
+        &stop,
+        &mut report,
+    )
+    .await;
+    assert_eq!(visited, cutoff);
+    assert_eq!(report, PassReport::default());
     clock.set_now_ms(START + DAY + HOUR);
     assert_eq!(pass(&store, &place, &clock).await.exported[0].1, 1);
     store.close().await.unwrap();
