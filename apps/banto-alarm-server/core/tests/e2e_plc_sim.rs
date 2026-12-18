@@ -238,6 +238,8 @@ struct Taker {
     conditions: BTreeMap<String, Value>,
     /// change で受けたイベント（受けた順）。
     events: Vec<Value>,
+    /// 直近の change に含まれるイベントの開始位置。
+    last_change_start: usize,
 }
 
 impl Taker {
@@ -267,6 +269,7 @@ impl Taker {
                 .map(|c| (c["id"].as_str().unwrap().to_owned(), c.clone()))
                 .collect(),
             events: Vec::new(),
+            last_change_start: 0,
         }
     }
 
@@ -295,6 +298,7 @@ impl Taker {
                 for id in message["removed"].as_array().unwrap() {
                     self.conditions.remove(id.as_str().unwrap());
                 }
+                self.last_change_start = self.events.len();
                 self.events
                     .extend(message["events"].as_array().unwrap().iter().cloned());
             }
@@ -778,16 +782,39 @@ async fn a_plc_that_stops_answering_makes_the_alarm_unavailable_and_it_resumes_a
         history_kinds(addr, &plant.key).await,
         ["occurred", "returned"]
     );
-    // 戻った後の 2 回目の遷移は判定できる間の変化なので、印は付かない。
-    let returned = taker
-        .events
+    // 負荷の高い runner では PLC が答えていても Good の更新間隔が延び、stale に
+    // 入り直すことがある。復帰が評価不能の解消と同じ change で届いたかを配信から
+    // 照合する（途中で Good に戻っただけの change で解消した場合には印は付かない）。
+    let returned = taker.events[taker.last_change_start..]
         .iter()
         .find(|e| e["kind"] == "returned")
         .expect("復帰のイベント");
-    assert!(
-        returned["detail"].get("changedWhileUnavailable").is_none(),
-        "{returned}"
-    );
+    let ended = taker.events[taker.last_change_start..].iter().find(|e| {
+        e["alarm_id"] == ALARM
+            && e["kind"] == "unavailableEnded"
+            && e["seq"].as_u64().unwrap() < returned["seq"].as_u64().unwrap()
+    });
+    if let Some(ended) = ended {
+        assert!(
+            taker.events.iter().any(|e| {
+                e["alarm_id"] == ALARM
+                    && e["kind"] == "unavailableStarted"
+                    && e["seq"].as_u64().unwrap() > occurred["seq"].as_u64().unwrap()
+                    && e["seq"].as_u64().unwrap() < ended["seq"].as_u64().unwrap()
+            }),
+            "発報の後で再び評価不能に入った通知がない: {:?}",
+            taker.events
+        );
+        assert_eq!(
+            returned["detail"]["changedWhileUnavailable"], true,
+            "{returned}"
+        );
+    } else {
+        assert!(
+            returned["detail"].get("changedWhileUnavailable").is_none(),
+            "{returned}"
+        );
+    }
     taker.close().await;
     plant.shutdown().await;
 }
