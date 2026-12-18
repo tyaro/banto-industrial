@@ -40,6 +40,7 @@ GET /api/postgres-backups
 GET /api/report-finals
 GET /api/report-finals/{id}/{kind}/{period}/status
 GET /api/report-finals/{id}/{kind}/{period}/{revision}
+GET /api/report-finals/{id}/{kind}/{period}/{revision}/xlsx
 GET /api/reports
 GET /api/reports/{id}
 GET /api/reports/{id}/daily

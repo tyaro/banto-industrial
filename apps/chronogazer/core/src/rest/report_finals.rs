@@ -12,7 +12,9 @@ use crate::{
 };
 use axum::{
     extract::{Path, Query, State},
+    http::header,
     middleware,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -116,6 +118,45 @@ pub(super) async fn detail(
     ))
 }
 
+#[derive(utoipa::ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub(super) struct ExcelFile(Vec<u8>);
+
+impl IntoResponse for ExcelFile {
+    fn into_response(self) -> axum::response::Response {
+        let headers = [
+            (
+                header::CONTENT_TYPE,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"report.xlsx\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ];
+        (headers, self.0).into_response()
+    }
+}
+
+#[utoipa::path(get,path="/api/report-finals/{id}/{kind}/{period}/{revision}/xlsx",tag="reports",operation_id="reports_final_xlsx",
+    summary="指定した完成版の保存時の表から Excel を取得する",
+    params(("id"=i64,Path),("kind"=String,Path,description="daily / monthly / yearly"),("period"=String,Path,description="YYYY-MM-DD / YYYY-MM / YYYY"),("revision"=i64,Path)),
+    responses((status=200,description="完成版の Excel",body=inline(ExcelFile),content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (status=401,description="認証が必要"),(status=404,description="該当の版なし"),(status=422,description="種類・期間・版が不正")))]
+pub(super) async fn xlsx(
+    State((pool, _)): State<(SqlitePool, CollectorService)>,
+    Path((report_id, kind, period, revision)): Path<(i64, String, String, i64)>,
+) -> Result<ExcelFile, ApiError> {
+    let target = FinalTarget {
+        report_id,
+        kind,
+        period,
+    };
+    let bytes = crate::reports::finals::xlsx::download(&pool, target, revision).await?;
+    Ok(ExcelFile(bytes))
+}
+
 #[utoipa::path(get,path="/api/report-finals/{id}/{kind}/{period}/status",tag="reports",operation_id="reports_final_status",
     summary="指定期間の完成可否と理由を確認する（保存なし）",
     params(("id"=i64,Path),("kind"=String,Path,description="daily / monthly / yearly"),("period"=String,Path,description="YYYY-MM-DD / YYYY-MM / YYYY")),
@@ -163,6 +204,10 @@ pub(super) fn reads(pool: SqlitePool, collect: CollectorService, auth: AuthState
         .route(
             "/api/report-finals/{id}/{kind}/{period}/{revision}",
             get(detail),
+        )
+        .route(
+            "/api/report-finals/{id}/{kind}/{period}/{revision}/xlsx",
+            get(xlsx),
         )
         .with_state((pool, collect))
         .layer(middleware::from_fn_with_state(

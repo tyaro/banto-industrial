@@ -299,6 +299,7 @@ async fn a_key_cannot_enter_the_routes_that_do_not_take_keys() {
         ("POST", "/api/auth/logout", None),
         ("GET", "/api/ui-settings/theme", None),
         ("GET", "/api/events", None),
+        ("POST", "/api/report-finals", Some(json!({}))),
     ];
     for (method, path, body) in cases {
         let (status, response) = fx.send(key_req(method, path, &key, body.clone())).await;

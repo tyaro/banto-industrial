@@ -198,6 +198,7 @@ impl Modify for SecurityAddon {
         reports::yearly,
         report_finals::list,
         report_finals::detail,
+        report_finals::xlsx,
         report_finals::status,
         tag_integration::list,
         tag_integration::get_one,

@@ -161,21 +161,29 @@ fn summary(s: &FinalSnapshot) -> FinalRow {
             .map(|_| "完成版の元のデータが変わりました。".to_owned()),
     }
 }
+pub(super) async fn load(
+    pool: &SqlitePool,
+    target: FinalTarget,
+    revision: i64,
+) -> Result<FinalSnapshot, BantoError> {
+    if revision < 1 {
+        return Err(invalid("revision", "版は 1 以上で指定してください。"));
+    }
+    let key = target.key()?;
+    storage::get(pool, &key, revision)
+        .await?
+        .ok_or_else(|| BantoError::NotFound {
+            resource: "report_finals".into(),
+            id: format!("{}:{}:{revision}", key.report_id, key.period),
+        })
+}
+
 pub async fn get(
     pool: &SqlitePool,
     target: FinalTarget,
     revision: i64,
 ) -> Result<FinalDetail, BantoError> {
-    if revision < 1 {
-        return Err(invalid("revision", "版は 1 以上で指定してください。"));
-    }
-    let key = target.key()?;
-    let s = storage::get(pool, &key, revision)
-        .await?
-        .ok_or_else(|| BantoError::NotFound {
-            resource: "report_finals".into(),
-            id: format!("{}:{}:{revision}", key.report_id, key.period),
-        })?;
+    let s = load(pool, target, revision).await?;
     let changes = s
         .changes
         .iter()

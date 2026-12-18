@@ -805,7 +805,7 @@ async fn report_finals_sealed_missing_manual_rebuild_and_audit() {
     use crate::{audit::AuditLogService, db::Db, rest::report_finals, users::UsersService};
     use banto_tstore::{DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
     use std::sync::Arc;
-    let (_, _, _, _, pool) = router_with_role_tokens_and_pool().await;
+    let (api, _, _, api_viewer, pool) = router_with_role_tokens_and_pool().await;
     let f = fixture_on(pool.clone()).await;
     let db = Db::Sqlite(pool.clone());
     let audit = AuditLogService::new(db.clone());
@@ -963,4 +963,71 @@ async fn report_finals_sealed_missing_manual_rebuild_and_audit() {
         "SELECT actor_uid FROM audit_log WHERE resource='report_finals' AND origin='tauri' AND action='rebuild' AND result='ok'",
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(uid, "sub-1");
+
+    // 定義の削除後も完成版は残る。出力先が存在しなくても旧版そのものを配布できる。
+    let path = format!("/api/reports/{id}");
+    assert_eq!(
+        send(&router, "DELETE", &path, &editor, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_excel_download(&api, &api_viewer, pool, &base).await;
+}
+
+async fn assert_excel_download(api: &Router, viewer: &str, pool: sqlx::SqlitePool, base: &str) {
+    use calamine::{Reader, Xlsx};
+    use std::io::Cursor;
+
+    let key = crate::api_keys::ApiKeysService::new(pool)
+        .issue("scada", vec!["read".into()], None)
+        .await
+        .unwrap();
+    let path = format!("{base}/1/xlsx");
+    for token in [viewer, key.key.as_str()] {
+        let mut req = Request::builder()
+            .uri(&path)
+            .header("Authorization", format!("Bearer {token}"));
+        if token == viewer {
+            req = req.header("X-Banto-Client", "banto");
+        }
+        let response = api
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(
+            headers["content-type"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(
+            headers["content-disposition"],
+            "attachment; filename=\"report.xlsx\""
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut workbook = Xlsx::new(Cursor::new(bytes)).unwrap();
+        let sheet = workbook.worksheet_range_at(0).unwrap().unwrap();
+        assert!(sheet
+            .cells()
+            .any(|(_, _, cell)| cell.to_string().contains("完成版 1　")));
+    }
+    for (version, expected) in [
+        (0, StatusCode::UNPROCESSABLE_ENTITY),
+        (4, StatusCode::NOT_FOUND),
+    ] {
+        let uri = format!("{base}/{version}/xlsx");
+        assert_eq!(send(api, "GET", &uri, viewer, None).await.0, expected);
+    }
+    let anonymous = Request::builder()
+        .uri(path)
+        .header("X-Banto-Client", "banto")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        api.clone().oneshot(anonymous).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
