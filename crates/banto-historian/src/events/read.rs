@@ -86,6 +86,8 @@ pub struct EventFilter {
     /// 空なら全部の種類。
     pub kinds: Vec<String>,
     pub producer: Option<String>,
+    /// 警報は外の書き手、それ以外はこの PC の行だけに絞る。分類の指定と併用する。
+    pub local_or_alarm: bool,
     pub tag_key: Option<String>,
     pub connection_key: Option<String>,
     /// 本文・タグの名前・接続の名前のどれかに含まれる文字（`%` と `_` も文字どおり。英字の
@@ -385,6 +387,20 @@ impl EventStore {
         fetch_gaps(&mut conn, query).await
     }
 
+    /// 警報の引き取りで生じた欠け。ほかの欠けでページが埋まらないよう上限の前に絞る。
+    pub async fn alarm_gaps_in_period(
+        &self,
+        period: EventPeriod,
+    ) -> Result<EventGaps, EventStoreError> {
+        check_period(period)?;
+        let now = super::read_clock(self.clock.as_ref())?;
+        let mut conn = self.pool.acquire().await?;
+        let mut query = QueryBuilder::new("SELECT *");
+        push_gaps_in_period(&mut query, period, None, now);
+        query.push(" AND producer <> 'local' AND reason IN ('retention_expired','history_recreated','rejected')");
+        fetch_gaps(&mut conn, query).await
+    }
+
     /// `first` から `last` まで（両端を含み、[`MAX_DAYS`] 日まで）の日ごとの情報。欠けは日の範囲で
     /// 引く（日の版が進む範囲と同じ）。
     pub async fn day_records(
@@ -670,6 +686,10 @@ impl<'a> Selection<'a> {
         }
         if !matches!(arm, Arm::Category(_)) {
             self.push_categories(query);
+        }
+        // 行を数えるときも同じ条件を使う。取得後に除くとページ境界がずれる。
+        if filter.local_or_alarm {
+            query.push(" AND ((e.producer = 'local' AND e.category <> 'alarm') OR (e.producer <> 'local' AND e.category = 'alarm'))");
         }
         if !filter.kinds.is_empty() {
             push_in(query, "e.kind", filter.kinds.iter().cloned());
