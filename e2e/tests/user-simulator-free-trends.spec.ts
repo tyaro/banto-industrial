@@ -307,6 +307,25 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		await expect(dialog.locator('article').first()).toContainText('取消済み');
 		await expect(button('訂正する')).toHaveCount(0);
 		await button('閉じる').click();
+
+		// グラフでメモを非表示にしても、印刷は取消済みを除く全件を照会する。
+		await mode.selectOption('hidden');
+		await page.evaluate(() => {
+			window.print = () => {
+				const notes = document.querySelector('[aria-label="トレンドのメモ（脚注）"]');
+				document.body.dataset.printedNotes = notes?.textContent ?? '';
+			};
+		});
+		const printed = page.locator('body');
+		await button('表示期間を印刷').click();
+		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
+		await expect(printed).toHaveAttribute('data-printed-notes', /作成者/);
+		await expect(printed).not.toHaveAttribute('data-printed-notes', /点検/);
+		await page.evaluate(() => {
+			delete document.body.dataset.printedNotes;
+		});
+		await page.keyboard.press('Control+p');
+		await expect(printed).toHaveAttribute('data-printed-notes', /運転再開/);
 	});
 
 	test('3. 選択を替えると ?id= が替わる。一覧に無い ?id= は断る', async () => {

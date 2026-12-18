@@ -1,10 +1,12 @@
 <script lang="ts">
-	import { untrack, type Snippet } from 'svelte';
+	import { onDestroy, tick, untrack, type Snippet } from 'svelte';
 	import type { TimeRange } from '@banto-industrial/trend';
 	import { isDemoBuild } from '#lib/banto/environment.js';
 	import { loadPanelNotes, trendNotes, type TrendNote } from '#lib/banto/trendNotes.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import type { TrendPenInfo } from './trendLogic';
+	import NoteFootnotes from './NoteFootnotes.svelte';
+	import { loadOutputNotes, noteOutputMessage } from './noteOutput';
 	import { operationId, visibleNotes, type PickTime, type NoteMode } from './noteLayout';
 
 	let {
@@ -16,7 +18,9 @@
 		pens: readonly TrendPenInfo[];
 		view: TimeRange | null;
 		following: boolean;
-		chart: Snippet<[TrendNote[], NoteMode, (notes: TrendNote[]) => void, PickTime | undefined]>;
+		chart: Snippet<
+			[TrendNote[], NoteMode, (notes: TrendNote[]) => void, PickTime | undefined, TimeRange | null]
+		>;
 	} = $props();
 
 	// Pages の模擬サーバーにメモ API はない。非表示に固定して一覧の照会も止める。
@@ -28,6 +32,7 @@
 	let more = $state(false);
 	let readError = $state(false);
 	let reload = $state(0);
+	let loadedRange = $state<TimeRange | null>(null);
 	const showing = $derived(view ? visibleNotes(records, view) : []);
 	const canWrite = $derived(
 		permission &&
@@ -52,6 +57,7 @@
 
 	$effect(() => {
 		const key = request;
+		loadedRange = null;
 		if (!key) {
 			records = [];
 			permission = false;
@@ -74,6 +80,7 @@
 					toMs: Math.ceil(range.endMs) - 1
 				});
 				if (!current) return;
+				loadedRange = range;
 				records = result.notes;
 				more = result.more;
 				permission = result.canCreate;
@@ -83,6 +90,7 @@
 				records = [];
 				more = false;
 				permission = false;
+				loadedRange = null;
 				readError = true;
 				picking = false;
 			}
@@ -240,10 +248,73 @@
 			saving = false;
 		}
 	}
+
+	// 印刷は付箋の表示設定とは独立。取得中はグラフの時刻も固定し、紙面と同じ範囲で再照会する。
+	let printRange = $state<TimeRange | null>(null);
+	let printNotes = $state<TrendNote[] | null>(null);
+	let printError = $state('');
+	let destroyed = false;
+	onDestroy(() => {
+		destroyed = true;
+	});
+	const canUsePanel = $derived(
+		view &&
+			loadedRange &&
+			!more &&
+			view.startMs === loadedRange.startMs &&
+			view.endMs === loadedRange.endMs
+	);
+	const footnotes = $derived(
+		printNotes ??
+			(canUsePanel && !printRange
+				? showing.filter((n) => !n.voided).sort((a, b) => a.timeMs - b.timeMs)
+				: null)
+	);
+
+	async function printPeriod() {
+		if (!view || printRange || demo || panel?.open) return;
+		const range = { ...view };
+		printRange = range;
+		printError = '';
+		try {
+			const notes = await loadOutputNotes(
+				tags.map((t) => t.tagId),
+				range.startMs,
+				range.endMs
+			);
+			if (destroyed) return;
+			printNotes = notes;
+			await tick();
+			if (!destroyed) window.print();
+		} catch (error) {
+			printError = noteOutputMessage(error);
+		} finally {
+			printNotes = null;
+			printRange = null;
+		}
+	}
+	function printShortcut(event: KeyboardEvent) {
+		if (
+			demo ||
+			event.defaultPrevented ||
+			!(event.ctrlKey || event.metaKey) ||
+			event.altKey ||
+			event.shiftKey ||
+			event.key.toLowerCase() !== 'p'
+		)
+			return;
+		event.preventDefault();
+		if (!event.repeat) void printPeriod();
+	}
 </script>
+
+<svelte:window onkeydown={printShortcut} />
 
 {#if !demo}
 	<div class="tools">
+		<button type="button" disabled={!view || !!printRange} onclick={printPeriod}>
+			表示期間を印刷
+		</button>
 		<label>
 			メモ
 			<select bind:value={mode}>
@@ -277,7 +348,28 @@
 	</div>
 {/if}
 
-{@render chart(showing, mode, show, picking && canWrite ? add : undefined)}
+{@render chart(showing, mode, show, picking && canWrite ? add : undefined, printRange)}
+
+{#if !demo}
+	{#if printError}
+		<p role="alert">{printError}</p>
+	{:else if printRange && !printNotes}
+		<p role="status">印刷用のメモを取得中です。取得完了後に印刷してください。</p>
+	{:else}
+		<div class="paper">
+			{#if footnotes && view}
+				<NoteFootnotes
+					tagIds={tags.map((t) => t.tagId)}
+					fromMs={(printRange ?? view).startMs}
+					toExclusiveMs={(printRange ?? view).endMs}
+					notes={footnotes}
+				/>
+			{:else}
+				<p>メモは未取得です。「表示期間を印刷」でメモを含めて印刷してください。</p>
+			{/if}
+		</div>
+	{/if}
+{/if}
 
 <dialog
 	bind:this={panel}
@@ -374,6 +466,12 @@
 </dialog>
 
 <style>
+	@media screen {
+		.paper {
+			display: none;
+		}
+	}
+
 	.tools,
 	.heading {
 		display: flex;
@@ -459,5 +557,11 @@
 	}
 	[role='alert'] {
 		color: var(--banto-danger);
+	}
+	@media print {
+		.tools,
+		dialog {
+			display: none;
+		}
 	}
 </style>

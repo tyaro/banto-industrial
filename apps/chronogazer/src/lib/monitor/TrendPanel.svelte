@@ -125,11 +125,11 @@
 
 	{#key JSON.stringify( [sessionStore.identity?.accountId, sessionStore.localDesktop, sessionStore.authDisabled, sessionStore.publicViewer, sessionStore.role, group.name, pens.map((p) => p.tagId)] )}
 		<TrendNotes {pens} {view} {following}>
-			{#snippet chart(notes, mode, show, onPickTime)}
+			{#snippet chart(notes, mode, show, onPickTime, printRange)}
 				<TrendChart
 					{onPickTime}
 					label={`${group.name} のトレンド`}
-					{range}
+					range={printRange ?? range}
 					pens={trendPens}
 					{data}
 					{timeBands}
@@ -144,7 +144,7 @@
 						<NoteOverlay
 							{notes}
 							{mode}
-							{range}
+							range={printRange ?? range}
 							{show}
 							{yAt}
 							width={plotWidth}
@@ -220,5 +220,16 @@
 		clip: rect(0, 0, 0, 0);
 		white-space: nowrap;
 		border: 0;
+	}
+	@media print {
+		.toolbar {
+			display: none;
+		}
+		.trend-panel {
+			display: block;
+		}
+		.trend-panel :global(.bi-trend__overlay) {
+			display: none;
+		}
 	}
 </style>

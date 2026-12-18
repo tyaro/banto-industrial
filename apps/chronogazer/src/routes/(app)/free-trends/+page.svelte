@@ -1488,4 +1488,18 @@
 			padding-top: 0.75rem;
 		}
 	}
+	/* 複数ページの脚注を画面高やスクロール枠で切らない。 */
+	@media print {
+		.page,
+		.body,
+		.main,
+		.panel {
+			height: auto;
+			overflow: visible;
+			display: block;
+		}
+		.edit-pane {
+			display: none;
+		}
+	}
 </style>
