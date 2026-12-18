@@ -120,7 +120,7 @@ async fn no_redirect_or_oversized_body_and_auth_is_distinct() {
         ("401 Unauthorized", FetchError::Auth),
         ("403 Forbidden", FetchError::Auth),
         ("302 Found\r\nLocation: /other", FetchError::Unavailable),
-        ("200 OK\r\nContent-Length: 8388609", FetchError::Unavailable),
+        ("200 OK\r\nContent-Length: 8388609", FetchError::TooLarge),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =

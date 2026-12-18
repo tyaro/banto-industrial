@@ -20,6 +20,8 @@ const states = new Map([
 	['current', '同期済み'],
 	['catching_up', '過去の警報を取り込み中'],
 	['unavailable', '警報サーバーに接続できません'],
+	['response_error', '警報サーバーの応答が不正です。履歴の取り込みを再試行します。'],
+	['storage_error', '警報履歴の保存先を読み書きできません'],
 	['auth_error', '認証に失敗しました。API キーと権限を確認してください。'],
 	['config_error', '接続設定を確認してください']
 ]);

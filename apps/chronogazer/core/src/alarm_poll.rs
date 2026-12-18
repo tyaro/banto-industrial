@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use banto_historian::{
     alarm_http::{AlarmClient, FetchError},
-    events::EventStore,
+    events::{EventStore, EventStoreError},
 };
 use banto_tstore::{Clock, SystemClock};
 use tokio::sync::watch;
@@ -52,13 +52,20 @@ pub(crate) async fn run(
         }
         let fetch = async {
             if !registered {
-                return Err(FetchError::Unavailable);
+                return Err("storage_error");
             }
             let cursor = store
                 .alarm_cursor(&producer)
                 .await
-                .map_err(|_| FetchError::Unavailable)?;
-            client.fetch(cursor, &api_key).await
+                .map_err(|_| "storage_error")?;
+            client
+                .fetch(cursor, &api_key)
+                .await
+                .map_err(|error| match error {
+                    FetchError::Auth => "auth_error",
+                    FetchError::Unavailable => "unavailable",
+                    FetchError::TooLarge => "response_error",
+                })
         };
         let page = tokio::select! {
             biased;
@@ -66,10 +73,10 @@ pub(crate) async fn run(
             result = fetch => result,
         };
         let result = match page {
-            Ok(page) => page
-                .commit(&store)
-                .await
-                .map_err(|_| FetchError::Unavailable),
+            Ok(page) => page.commit(&store).await.map_err(|error| match error {
+                EventStoreError::InvalidInput(_) => "response_error",
+                _ => "storage_error",
+            }),
             Err(error) => Err(error),
         };
         let (state, delay) = match result {
@@ -82,11 +89,7 @@ pub(crate) async fn run(
                     ("current", INTERVAL)
                 }
             }
-            Err(error) => {
-                let state = match error {
-                    FetchError::Auth => "auth_error",
-                    FetchError::Unavailable => "unavailable",
-                };
+            Err(state) => {
                 let delay = retry;
                 retry = (retry * 2).min(MAX_RETRY);
                 (state, delay)
@@ -111,6 +114,79 @@ mod tests {
     use axum::{extract::RawQuery, http::HeaderMap, routing::get, Router};
     use banto_tstore::{DataPlace, ManualClock};
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn inconsistent_success_response_keeps_cursor_and_is_distinct_from_storage_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            EventStore::open(
+                &DataPlace::Path(root.path().into()),
+                Arc::new(ManualClock::new(1_797_552_000_000, 0)),
+                "test",
+            )
+            .await
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        // 最初のページは正常。続きは通番 2 なのに next が 3 を示す。
+        let router = Router::new().route(
+            "/api/v1/alarms/events",
+            get(|RawQuery(query): RawQuery| async move {
+                let first = query.as_deref() == Some("limit=100");
+                let seq = if first { 1 } else { 2 };
+                axum::Json(serde_json::json!({
+                    "history_id": "h", "reset": false, "reset_reason": null, "gap": null,
+                    "events": [{"seq": seq, "event_id": format!("id-{seq}"),
+                        "wall_time_ms": 1797552000000_i64, "kind": "occurred",
+                        "source": "alarmServer", "detail": {"kind": "occurred"}}],
+                    "next": if first { "h:1" } else { "h:3" }, "more": first
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for expected in ["response_error", "storage_error"] {
+            let (stop, rx) = watch::channel(false);
+            let (progress, mut status) = watch::channel(Progress {
+                state: "connecting",
+                last_success_ms: None,
+            });
+            let task = tokio::spawn(run(
+                store.clone(),
+                "alarm".into(),
+                origin.clone(),
+                String::new(),
+                Zeroizing::new("test".into()),
+                progress,
+                rx,
+            ));
+            let result = *timeout(
+                INTERVAL,
+                status.wait_for(|p| !matches!(p.state, "connecting" | "catching_up")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            stop.send(true).unwrap();
+            task.await.unwrap();
+            assert_eq!(result.state, expected);
+            if expected == "response_error" {
+                assert!(result.last_success_ms.is_some());
+                assert_eq!(
+                    store
+                        .alarm_cursor("alarm")
+                        .await
+                        .unwrap()
+                        .after()
+                        .as_deref(),
+                    Some("h:1")
+                );
+                // 次の起動では書き手の登録に失敗させる。
+                store.close().await.unwrap();
+            }
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn loopback_polls_next_page_immediately_and_stops_while_current() {

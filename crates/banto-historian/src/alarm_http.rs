@@ -51,11 +51,12 @@ pub struct AlarmClient {
     endpoint: Url,
 }
 
-/// 認証エラーと通信失敗を区別し、どちらもカーソルは変更しない。
+/// 認証エラー・通信失敗・応答サイズ超過を区別し、いずれもカーソルは変更しない。
 #[derive(Debug, PartialEq, Eq)]
 pub enum FetchError {
     Auth,
     Unavailable,
+    TooLarge,
 }
 
 /// 通信を終えたページ。取得に使ったカーソルと一緒に確定する。
@@ -104,7 +105,7 @@ impl AlarmClient {
 
     /// 通信中はいつでもキャンセルできる。本文は長さの申告が無くても上限を守る。
     pub async fn fetch(&self, cursor: AlarmCursor, key: &str) -> Result<Page, FetchError> {
-        use FetchError::{Auth, Unavailable};
+        use FetchError::{Auth, TooLarge, Unavailable};
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Auth);
         }
@@ -130,12 +131,12 @@ impl AlarmClient {
             .content_length()
             .is_some_and(|len| len > MAX_BODY as u64)
         {
-            return Err(Unavailable);
+            return Err(TooLarge);
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
             if chunk.len() > MAX_BODY - body.len() {
-                return Err(Unavailable);
+                return Err(TooLarge);
             }
             body.extend_from_slice(&chunk);
         }

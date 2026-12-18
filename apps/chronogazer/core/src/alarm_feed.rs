@@ -265,7 +265,9 @@ struct Connection {
 impl Connection {
     fn status(&self) -> Status {
         let mut progress = *self.progress.borrow();
-        if self.worker.as_ref().is_some_and(|w| w.task.is_finished()) {
+        if progress.state != "config_error"
+            && self.worker.as_ref().is_some_and(|w| w.task.is_finished())
+        {
             progress.state = "unavailable";
         }
         Status {
@@ -299,7 +301,7 @@ impl Connection {
         } else if !self.has_key || cfg.validate().is_err() {
             "config_error"
         } else if self.store.is_none() {
-            "unavailable"
+            "storage_error"
         } else {
             "connecting"
         };
@@ -462,6 +464,26 @@ mod tests {
             ca_pem: String::new(),
             api_key: Some(format!("al_abcdefgh_{}", "x".repeat(43))),
         }
+    }
+
+    #[test]
+    fn missing_event_store_reports_storage_error() {
+        let (config, key) = Config::default().updated(input()).unwrap();
+        let mut connection = Connection {
+            config,
+            store: None,
+            path: None,
+            desktop: false,
+            progress: watch::channel(Progress {
+                state: "disabled",
+                last_success_ms: None,
+            })
+            .1,
+            worker: None,
+            has_key: false,
+        };
+        connection.start(key);
+        assert_eq!(connection.status().progress.state, "storage_error");
     }
 
     #[test]
