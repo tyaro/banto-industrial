@@ -838,6 +838,7 @@ dependencies = [
  "banto-collect",
  "banto-core",
  "banto-drivers",
+ "banto-historian",
  "banto-hub-core",
  "banto-hub-tls-trust",
  "banto-identity",

@@ -94,6 +94,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-
 banto-hub-core = { path = "../../banto-hub/core" }
 banto-tags = { path = "../../../crates/banto-tags" }
 banto-tstore = { path = "../../../crates/banto-tstore" }
+banto-historian = { path = "../../../crates/banto-historian", features = ["alarm-http"] }
 banto-collect = { path = "../../../crates/banto-collect" }
 banto-broker = { path = "../../../crates/banto-broker" }
 # 模擬 PLC → Hub → 警報サーバー → 取り手の一巡の試験（tests/e2e_plc_sim.rs、P6a）。

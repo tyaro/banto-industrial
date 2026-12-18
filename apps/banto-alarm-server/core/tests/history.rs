@@ -274,6 +274,74 @@ async fn server_with_events(dir: &Path) -> (RunningServer, String, String, Strin
     (server, admin, op, key)
 }
 
+/// H3 の取り手を実際の警報履歴の口につなぐ。続きを取り直しても同じ警報を増やさない。
+#[tokio::test(flavor = "multi_thread")]
+async fn historian_preserves_alarm_identity_and_resumes_at_the_tail() {
+    use banto_historian::{
+        alarm_http::AlarmClient,
+        events::{EventCategory, EventFilter, EventOrder, EventStore},
+    };
+    use banto_tstore::{DataPlace, SystemClock};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, _op, key) = server_with_events(dir.path()).await;
+    let addr = server.local_addr();
+    let wire = get(addr, &key, EVENTS_PATH).await;
+    let events = wire["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "acked"));
+
+    let root = tempfile::tempdir().unwrap();
+    let store = EventStore::open(
+        &DataPlace::Path(root.path().into()),
+        Arc::new(SystemClock),
+        "test",
+    )
+    .await
+    .unwrap();
+    let producer = "station-a";
+    store.register_producer(producer, producer).await.unwrap();
+    let client = AlarmClient::new(&format!("http://{addr}"), "").unwrap();
+    for expected in [events.len(), 0, 0] {
+        let cursor = store.alarm_cursor(producer).await.unwrap();
+        let page = client.fetch(cursor, &key).await.unwrap();
+        let saved = page.commit(&store).await.unwrap();
+        assert!(!saved.more && saved.reset_reason.is_none() && saved.gap.is_none());
+        assert_eq!(saved.next.after().as_deref(), wire["next"].as_str());
+        assert_eq!(saved.results.len(), expected);
+        for result in saved.results {
+            assert!(!result.unwrap().duplicate);
+        }
+    }
+
+    let filter = EventFilter {
+        producer: Some(producer.into()),
+        ..Default::default()
+    };
+    let page = store
+        .read_events(&filter, EventOrder::OldestFirst, 100, None)
+        .await
+        .unwrap();
+    assert!(page.next.is_none());
+    assert_eq!(page.events.len(), events.len());
+    for event in events {
+        let id = event["event_id"].as_str().unwrap();
+        let row = page
+            .events
+            .iter()
+            .find(|e| e.producer_event_id == id)
+            .unwrap();
+        assert_eq!(row.category, EventCategory::Alarm);
+        assert_eq!(row.kind, event["kind"].as_str().unwrap());
+        assert_eq!(row.time_ms, event["wall_time_ms"].as_i64().unwrap());
+        if event["kind"] == "acked" {
+            assert_eq!(row.actor_name.as_deref(), Some("op1"));
+        }
+    }
+    store.close().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_history_is_newest_first_filtered_and_continues_with_the_cursor() {
     let dir = tempfile::tempdir().unwrap();
