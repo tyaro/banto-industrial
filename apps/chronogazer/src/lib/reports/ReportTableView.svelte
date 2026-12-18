@@ -6,11 +6,13 @@
 	 * 取った値）。進行中の行の見せ方は `reportPeriodView.ts`。押印の欄は完成版のものなので出さない。
 	 */
 	import type { ComputedPage, ReportNote } from '#lib/banto/reportsAdmin.js';
+	import NoteFootnotes from '#lib/monitor/NoteFootnotes.svelte';
 	import { LEGEND, TAIL_ROWS, itemHeading, tailCellView } from '#lib/reports/reportDailyView.js';
 	import {
 		IN_PROGRESS_LEGEND,
 		TAIL_MARK_NOTE,
 		noteView,
+		reportNoteTagIds,
 		rowCellView
 	} from '#lib/reports/reportPeriodView.js';
 
@@ -18,6 +20,8 @@
 		/** 行見出しの列の見出し（「時」「日」「月」）。 */
 		headLabel: string;
 		labels: string[];
+		fromMs: number;
+		toMs: number;
 		rows: { startMs: number; endMs: number }[];
 		pages: ComputedPage[];
 		notes: ReportNote[];
@@ -25,7 +29,8 @@
 		nowMs: number;
 	}
 
-	let { headLabel, labels, rows, pages, notes, nowMs }: Props = $props();
+	let { headLabel, labels, fromMs, toMs, rows, pages, notes, nowMs }: Props = $props();
+	const noteTags = $derived(reportNoteTagIds(pages, notes));
 
 	const noteViews = $derived(notes.map((n) => noteView(n, pages, rows, nowMs, labels)));
 	const pastNotes = $derived(noteViews.filter((n) => !n.inProgress));
@@ -121,6 +126,10 @@
 	</section>
 {/if}
 
+{#if noteTags.length}
+	<NoteFootnotes tagIds={noteTags} {fromMs} toExclusiveMs={toMs} />
+{/if}
+
 <style>
 	.page-block h3,
 	.notes h3 {
@@ -135,6 +144,11 @@
 		overflow-x: auto;
 		border: 1px solid var(--banto-border);
 		border-radius: var(--banto-radius-md);
+	}
+	@media print {
+		.table-scroll {
+			overflow: visible;
+		}
 	}
 	table {
 		border-collapse: collapse;

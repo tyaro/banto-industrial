@@ -19,6 +19,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ReportView } from '@banto/report';
+	import NoteFootnotes from '#lib/monitor/NoteFootnotes.svelte';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { canWriteResources } from '#lib/permissions.js';
 	import { resolveAppPath } from '#lib/navigation.js';
@@ -252,6 +253,12 @@
 	});
 
 	const outcome = $derived(current?.outcome ?? null);
+	// 読み出しで除外されたタグや選択外のペンを含めず、印刷する列だけを対象にする。
+	const noteTags = $derived(
+		outcome?.state === 'ready'
+			? outcome.data.tags.slice(0, DAILY_REPORT_MAX_TAGS).map((tag) => tag.tagId)
+			: []
+	);
 	// タグ情報が日報の応答より後に届いても、名前・桁を引き直して帳票を作り直す。
 	const built = $derived(
 		outcome?.state === 'ready' && selectedGroup
@@ -446,6 +453,15 @@
 							title={`日報_${date}`}
 							orientation={built.tagCount > 4 ? 'landscape' : 'portrait'}
 						/>
+						{#if outcome?.state === 'ready'}
+							{#key dataKey}
+								<NoteFootnotes
+									tagIds={noteTags}
+									fromMs={outcome.data.fromMs}
+									toExclusiveMs={outcome.data.toMs}
+								/>
+							{/key}
+						{/if}
 					{/if}
 				{/if}
 			</div>
@@ -613,7 +629,7 @@
 		color: var(--banto-primary);
 	}
 
-	/* 印刷: この画面の操作部・案内は出さず、帳票（ReportView の紙面）だけにする。 */
+	/* 印刷には帳票と期間内のメモを残す。 */
 	@media print {
 		.no-print {
 			display: none;

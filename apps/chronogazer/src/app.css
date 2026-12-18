@@ -11,16 +11,16 @@ body {
 	background-attachment: fixed;
 }
 
-/* 日報（@banto/report の ReportView、#1207 R3）: 帳票のあるページを印刷するときは、シェル
-   （サイドバー・ドック・ヘッダー・案内帯）を隠して帳票の紙面だけにする。ReportView が
-   表示中だけ body に `banto-report-active` を付ける（他のページの印刷には影響しない）。 */
+/* 固定日報と帳票の途中経過を印刷するときは、シェル・操作部を隠して表と脚注を残す。 */
 @media print {
-	body.banto-report-active .shell > :not(.main),
-	body.banto-report-active .shell .main > :not(main) {
+	body:is(.banto-report-active, :has(.report-preview)) .shell > :not(.main),
+	body:is(.banto-report-active, :has(.report-preview)) .shell .main > :not(main),
+	body .report-preview .no-print,
+	body .report-preview .back {
 		display: none;
 	}
 
-	body.banto-report-active .shell main {
+	body:is(.banto-report-active, :has(.report-preview)) .shell main {
 		padding: 0;
 	}
 }

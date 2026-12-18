@@ -18,6 +18,20 @@ import type {
 } from '#lib/banto/reportsAdmin.js';
 import { cellView, itemHeading, noteText, parseDate, type CellView } from './reportDailyView';
 
+/** 計算時の全ページの列からタグを拾う。同じタグの別の集計列はまとめ、削除済みの列は除く。 */
+export function reportNoteTagIds(pages: readonly ComputedPage[], notes: readonly ReportNote[]) {
+	const missing = new Set(
+		notes.filter((n) => n.kind === 'tagMissing').map((n) => pages[n.page]?.items[n.item]?.tagId)
+	);
+	const ids = new Set<number>();
+	for (const page of pages) {
+		for (const item of page.items) {
+			if (!missing.has(item.tagId)) ids.add(item.tagId);
+		}
+	}
+	return [...ids];
+}
+
 // --- 進行中の行 --------------------------------------------------------------
 
 export const IN_PROGRESS_MARK = '途中';
