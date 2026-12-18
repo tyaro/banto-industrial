@@ -2,6 +2,10 @@
 //! 巡回の結果を印と Parquet から確かめる。
 
 use super::*;
+use crate::events::{
+    EventCategory, EventFilter, EventOrder, EventRecord, KIND_ARCHIVE_FAILED,
+    KIND_ARCHIVE_REWRITTEN,
+};
 use banto_tarchive::CheckedManifest;
 use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
 use std::cell::RefCell;
@@ -656,6 +660,131 @@ async fn check_event_retry_after_rollback(during_values: bool) {
     store.close().await.unwrap();
 }
 
+pub(super) async fn recorded(store: &EventStore) -> Vec<EventRecord> {
+    store
+        .list_events(
+            &EventFilter::default(),
+            EventOrder::OldestFirst,
+            0,
+            100,
+            None,
+        )
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.category == EventCategory::Store)
+        .collect()
+}
+
+#[tokio::test]
+async fn deferred_rewrite_records_the_new_generation_at_detection_time() {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
+    let store = Arc::new(
+        EventStore::open(&place, clock.clone(), "test")
+            .await
+            .unwrap(),
+    );
+    let (tx, stop) = stop_rx();
+    write_day(data.path(), DAY1_MS, 2).await;
+    let first = close_pass(&place, &*clock, &[], &stop).await;
+    assert_eq!(first.exported, [(D1_FILE.into(), 1)]);
+    write_day(data.path(), DAY1_MS, 3).await;
+    let held = Arc::new(Mutex::new(vec![LocalDate::new(2026, 7, 12)]));
+    let pinned: PinnedDates = {
+        let held = held.clone();
+        Arc::new(move || {
+            let held = held.clone();
+            Box::pin(async move { held.lock().unwrap().clone() })
+        })
+    };
+    let task = tokio::spawn(run_scheduled(
+        place,
+        pinned,
+        Some(store.clone()),
+        clock.clone(),
+        Schedule {
+            interval: Duration::from_millis(10),
+            retry_after: RETRY_AFTER,
+            deferred_retry: DEFERRED_RETRY,
+        },
+        stop,
+    ));
+    wait_for_pass("初回の巡回", 1).await;
+    assert!(recorded(&store).await.is_empty());
+    held.lock().unwrap().clear();
+    clock.advance_ms(5 * 60_000);
+    wait_for_pass("部分巡回", 2).await;
+    let detected = clock.now_ms();
+    clock.advance_ms(DAY_MS);
+    wait_for_pass("翌日の巡回", 3).await;
+    tx.send_replace(true);
+    task.await.unwrap();
+    let events = recorded(&store).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, KIND_ARCHIVE_REWRITTEN);
+    assert_eq!(events[0].time_ms, detected);
+    let target = events[0].payload.as_ref().unwrap();
+    assert_eq!(target["source"], D1_FILE);
+    assert_eq!(target["day"], "20260712");
+    assert_eq!(target["generation"], 2);
+    assert!(target["file_id"].is_string());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn value_failure_is_recorded_once_per_day_without_paths_and_survives_a_closed_log() {
+    let data = tempfile::tempdir().unwrap();
+    let place = place(data.path());
+    let clock = Arc::new(ManualClock::new(NEXT_MIDNIGHT_MS + HOUR_MS, OFFSET_MS));
+    let store = EventStore::open(&place, clock.clone(), "test")
+        .await
+        .unwrap();
+    let (_tx, stop) = stop_rx();
+    write_day(data.path(), DAY1_MS, 2).await;
+    std::fs::write(data.path().join(ARCHIVE_DIR), b"blocked").unwrap();
+    let pass = || {
+        close_pass_with_budget(
+            &place,
+            archive_root(&place),
+            StoreLog {
+                clock: &*clock,
+                store: Some(&store),
+            },
+            &[],
+            &stop,
+            None,
+            correct::CORRECTION_VALUE_BUDGET,
+        )
+    };
+    let detected = clock.now_ms();
+    for delta in [0, HOUR_MS, DAY_MS] {
+        clock.advance_ms(delta);
+        assert_eq!(pass().await.failed.len(), 1);
+    }
+    let events = recorded(&store).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].time_ms, detected);
+    assert_eq!(events[1].time_ms, clock.now_ms());
+    for event in events {
+        assert_eq!(event.kind, KIND_ARCHIVE_FAILED);
+        let payload = event.payload.unwrap();
+        assert_eq!(payload["stage"], "values");
+        assert_eq!(payload["target"]["source"], D1_FILE);
+        assert!(payload["target"]["file_id"].is_string());
+        let folder = data.path().file_name().unwrap().to_str().unwrap();
+        assert!(!payload.to_string().contains(folder));
+        assert!(!event.text.unwrap().contains(folder));
+    }
+    store.close().await.unwrap();
+    let report = pass().await;
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, D1_FILE);
+    assert!(!report.stopped);
+}
+
 #[tokio::test]
 async fn failed_events_retry_with_the_full_pass_and_not_deferred_values() {
     use crate::events::{EventBody, EventCategory, NewEvent, LOCAL_PRODUCER};
@@ -703,6 +832,12 @@ async fn failed_events_retry_with_the_full_pass_and_not_deferred_values() {
     wait_for_pass("出来事の失敗で全体を再巡回しない", 3).await;
     assert!(marker.is_file());
     assert!(month.join("20260712.events.g0001.parquet").is_file());
+    let failures = recorded(&store).await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].kind, KIND_ARCHIVE_FAILED);
+    let payload = failures[0].payload.as_ref().unwrap();
+    assert_eq!(payload["stage"], "events");
+    assert_eq!(payload["target"]["day"], "20260712");
     tx.send_replace(true);
     tokio::time::timeout(Duration::from_secs(30), task)
         .await

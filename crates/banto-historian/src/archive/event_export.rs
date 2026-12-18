@@ -111,6 +111,10 @@ pub(super) async fn close_pass(
     stop: &watch::Receiver<bool>,
     report: &mut PassReport,
 ) -> LocalDate {
+    let log = super::StoreLog {
+        clock,
+        store: Some(store),
+    };
     if report.stopped || stop_requested(stop) {
         report.stopped = true;
         return cutoff;
@@ -119,6 +123,8 @@ pub(super) async fn close_pass(
         Ok(days) => days,
         Err(err) => {
             eprintln!("banto: 出来事の締める日を読めません: {err}");
+            log.failed("event_list", "出来事の日一覧", serde_json::Value::Null)
+                .await;
             report.failed.push(("event_days".into(), err.to_string()));
             return cutoff;
         }
@@ -138,6 +144,14 @@ pub(super) async fn close_pass(
             Ok(false) => return day,
             Err(err) => {
                 eprintln!("banto: {name} を締められません（後でやり直します）: {err}");
+                log.failed(
+                    "events",
+                    &format!("出来事（{}）", day.to_yyyymmdd()),
+                    serde_json::json!({
+                        "day": day.to_yyyymmdd(), "version": activity.version,
+                    }),
+                )
+                .await;
                 report.failed.push((name, err));
             }
         }

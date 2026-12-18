@@ -197,16 +197,40 @@ async fn overlapping_files_get_a_correction_once_and_a_second_pass_keeps_generat
 async fn a_changed_source_gets_a_new_generation_and_a_new_correction() {
     let data = tempfile::tempdir().unwrap();
     write_overlapping_pair(data.path()).await;
-    let clock = closing_clock();
+    let clock = Arc::new(closing_clock());
     let (_tx, stop) = stop_rx();
-    close_pass(&place(data.path()), &clock, &[], &stop).await;
+    let place = place(data.path());
+    let store = crate::events::EventStore::open(&place, clock.clone(), "test")
+        .await
+        .unwrap();
+    let pass = || {
+        close_pass_with_budget(
+            &place,
+            archive_root(&place),
+            StoreLog {
+                clock: &*clock,
+                store: Some(&store),
+            },
+            &[],
+            &stop,
+            None,
+            CORRECTION_VALUE_BUDGET,
+        )
+    };
+    pass().await;
+    assert!(super::super::tests::recorded(&store).await.is_empty());
     let first = correction_names(data.path());
     assert_eq!(first.len(), 1);
 
     // B に書き足す（同じ構成なので同じ連番 2 のファイルへ。版が進む）。
     write_rows(data.path(), variant(1), DAY1_MS + 2 * HOUR_MS, &[20], 100.0).await;
     clock.advance_ms(HOUR_MS);
-    let report = close_pass(&place(data.path()), &clock, &[], &stop).await;
+    let report = pass().await;
+    let events = super::super::tests::recorded(&store).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, crate::events::KIND_ARCHIVE_REWRITTEN);
+    assert_eq!(events[0].payload.as_ref().unwrap()["source"], FILE_2);
+    store.close().await.unwrap();
     assert_no_failure(&report);
     assert_eq!(report.exported, vec![(FILE_2.to_string(), 2)]);
     assert_eq!(report.corrections.len(), 1, "{report:?}");
@@ -404,7 +428,7 @@ async fn a_group_with_a_gone_source_is_corrected_from_the_archived_raw_values() 
 #[tokio::test]
 async fn a_corrupted_archived_raw_file_fails_the_pass_without_a_correction() {
     let data = tempfile::tempdir().unwrap();
-    let clock = closing_clock();
+    let clock = Arc::new(closing_clock());
     let (_tx, stop) = stop_rx();
     let place = place(data.path());
     let gone = close_then_recreate(
@@ -428,7 +452,24 @@ async fn a_corrupted_archived_raw_file_fails_the_pass_without_a_correction() {
     std::fs::write(&path, &bytes).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().len(), entry.size);
 
-    let report = close_pass(&place, &clock, &[], &stop).await;
+    let store = crate::events::EventStore::open(&place, clock.clone(), "test")
+        .await
+        .unwrap();
+    let pass = || {
+        close_pass_with_budget(
+            &place,
+            archive_root(&place),
+            StoreLog {
+                clock: &*clock,
+                store: Some(&store),
+            },
+            &[],
+            &stop,
+            None,
+            CORRECTION_VALUE_BUDGET,
+        )
+    };
+    let report = pass().await;
     assert!(report.corrections.is_empty(), "{report:?}");
     assert!(report.corrections_skipped.is_empty(), "{report:?}");
     assert_eq!(report.failed.len(), 1, "{report:?}");
@@ -436,6 +477,19 @@ async fn a_corrupted_archived_raw_file_fails_the_pass_without_a_correction() {
     assert!(label.contains(FILE_1), "{label}");
     assert!(reason.contains("壊れたか差し替わった"), "{reason}");
     assert!(correction_names(data.path()).is_empty());
+    clock.advance_ms(HOUR_MS);
+    assert_eq!(pass().await.failed.len(), 1);
+    let events = super::super::tests::recorded(&store).await;
+    // 同じ名前の別 id は値の締めと補正で二重に残さず、補正の失敗は別に残す。
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].kind, crate::events::KIND_ARCHIVE_REWRITTEN);
+    let target = events[0].payload.as_ref().unwrap();
+    assert_eq!(target["source"], FILE_1);
+    assert_eq!(target["generation"], 1);
+    assert_ne!(target["file_id"].as_str(), gone.source.file_id());
+    assert_eq!(events[1].kind, crate::events::KIND_ARCHIVE_FAILED);
+    assert_eq!(events[1].payload.as_ref().unwrap()["stage"], "correction");
+    store.close().await.unwrap();
 }
 
 /// 消えた元 `gone` の g1 の生の値の Parquet のパス。
@@ -692,8 +746,19 @@ async fn a_gone_source_over_the_value_budget_is_skipped_without_failing_the_pass
         &[5, 6, 7],
     )
     .await;
-    let report =
-        close_pass_with_budget(&place, archive_root(&place), &clock, &[], &stop, None, 30).await;
+    let report = close_pass_with_budget(
+        &place,
+        archive_root(&place),
+        StoreLog {
+            clock: &clock,
+            store: None,
+        },
+        &[],
+        &stop,
+        None,
+        30,
+    )
+    .await;
     assert_no_failure(&report);
     assert!(report.corrections.is_empty(), "{report:?}");
     assert_eq!(report.corrections_skipped.len(), 1, "{report:?}");
@@ -811,7 +876,10 @@ async fn a_group_over_the_value_budget_is_skipped_and_the_next_group_is_still_co
     let report = close_pass_with_budget(
         &place(data.path()),
         archive_root(&place(data.path())),
-        &closing_clock(),
+        StoreLog {
+            clock: &closing_clock(),
+            store: None,
+        },
         &[],
         &stop,
         None,
@@ -897,7 +965,10 @@ async fn a_group_whose_merged_size_exceeds_the_budget_is_skipped() {
     let report = close_pass_with_budget(
         &place(data.path()),
         archive_root(&place(data.path())),
-        &closing_clock(),
+        StoreLog {
+            clock: &closing_clock(),
+            store: None,
+        },
         &[],
         &stop,
         None,
