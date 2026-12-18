@@ -602,3 +602,175 @@ async fn admin_tag_catalog_carries_the_same_information_as_v1_tags() {
     );
     assert_eq!(admin_first["valueSource"], v1_first["value_source"]);
 }
+
+/// #1470: 本番の境界を、実際に LAN で待ち受けずに通す。
+#[tokio::test]
+async fn local_admin_limits_remote_peers_and_tracks_lockdown() {
+    use super::common::{session_call, session_request};
+    use axum::extract::ConnectInfo;
+
+    let env = test_env_unlocked().await;
+    let (_, issued) = issue_api_key(&env.router, &env.admin_token, "owner", &["admin"]).await;
+    let key = issued["key"].as_str().unwrap();
+    let app = with_local_admin_boundary(env.router, env.local);
+    let local = app.clone().layer(Extension(ConnectInfo(LOOPBACK_PEER)));
+    let lan = app.clone().layer(Extension(ConnectInfo(LAN_PEER)));
+    let admin = env.admin_token.as_str();
+    let grant = local_admin_grant(&local).await;
+    assert_eq!(
+        admin_get(&local, "/api/users", admin).await.0,
+        StatusCode::OK
+    );
+
+    for remote in [&lan, &app] {
+        for (method, path) in [
+            ("GET", "/api/users"),
+            ("GET", "/api/status"),
+            ("GET", "/api/tag-stream"),
+            ("GET", "/api/ingest/bridge-config"),
+            ("GET", "/api/sink/config"),
+            ("POST", "/api/auth/login"),
+            ("POST", "/api/auth/grant/localAdmin"),
+            ("POST", "/api/local-admin/lock-down"),
+            ("POST", "/mcp"),
+        ] {
+            for token in [admin, grant.as_str(), key] {
+                let mut req = session_request(method, path, Some(token), None);
+                req.headers_mut()
+                    .insert("Host", "127.0.0.1".parse().unwrap());
+                req.headers_mut()
+                    .insert("X-Forwarded-For", "127.0.0.1".parse().unwrap());
+                assert_eq!(
+                    session_call(remote, req).await.0,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/openapi.json",
+            "/api/auth/status",
+            "/api/v1/swagger-ui/",
+        ] {
+            let req = session_request("GET", path, None, None);
+            assert_eq!(
+                remote.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        for path in [
+            "/api/v1/tags",
+            "/api/v1/values",
+            "/api/v1/status",
+            "/api/v1/events",
+            "/api/heartbeats",
+        ] {
+            for (token, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some(admin), StatusCode::FORBIDDEN),
+                (Some(key), StatusCode::OK),
+            ] {
+                let req = session_request("GET", path, token, None);
+                assert_eq!(
+                    remote.clone().oneshot(req).await.unwrap().status(),
+                    expected,
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        admin_post(&local, "/api/local-admin/lock-down", &grant, json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(admin_get(&lan, "/api/users", admin).await.0, StatusCode::OK);
+    assert_eq!(
+        admin_get(&lan, "/api/v1/tags", admin).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        admin_get(&lan, "/api/users", &grant).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn lan_delivery_keeps_the_data_route_checks() {
+    use super::common::{session_call, session_request};
+    use axum::extract::ConnectInfo;
+
+    let env = test_env_unlocked().await;
+    let admin = env.admin_token.as_str();
+    let (_, issued) = issue_api_key(&env.router, admin, "client", &[]).await;
+    let key = issued["key"].as_str().unwrap();
+    let lan =
+        with_local_admin_boundary(env.router, env.local).layer(Extension(ConnectInfo(LAN_PEER)));
+
+    // 空のカタログでキーの要求だけがタグ照合まで到達する。
+    for path in ["/api/v1/values/absent", "/api/v1/values/absent/read-now"] {
+        assert_eq!(admin_get(&lan, path, admin).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(admin_get(&lan, path, key).await.0, StatusCode::NOT_FOUND);
+    }
+    for path in ["/api/v1/values/absent", "/api/v1/values/batch"] {
+        assert_eq!(
+            admin_post(&lan, path, admin, json!({})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        // 実機への書込みはせず、キー認証を経て必須欄の検証で止める。
+        assert_eq!(
+            admin_post(&lan, path, key, json!({})).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    // upgrade ヘッダーのない要求は、認証を通ったときだけ WS 層の 400 になる。
+    for (bearer, protocol, expected) in [
+        (None, key, StatusCode::BAD_REQUEST),
+        (None, admin, StatusCode::FORBIDDEN),
+        (Some(admin), key, StatusCode::FORBIDDEN),
+        (Some(key), admin, StatusCode::BAD_REQUEST),
+        (Some("bh_bad"), key, StatusCode::UNAUTHORIZED),
+    ] {
+        let mut req = session_request("GET", "/api/v1/stream", bearer, None);
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("bearer, {protocol}").parse().unwrap(),
+        );
+        assert_eq!(session_call(&lan, req).await.0, expected);
+    }
+}
+
+/// IPv6 の待ち受けに来た IPv4 接続でも、管理の境界と grant の判定を揃える。
+#[tokio::test]
+async fn local_admin_boundary_recognizes_ipv4_mapped_loopback() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let env = test_env_unlocked().await;
+    let app = with_local_admin_boundary(env.router, env.local);
+    for address in ["127.0.0.1:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
+        let peer = address.parse::<SocketAddr>().unwrap();
+        let (status, body) = grant_request(&app, Some(peer)).await;
+        assert_eq!(status, StatusCode::OK, "{address}");
+        let grant = body["token"].as_str().expect("grant token");
+        let local = app.clone().layer(Extension(ConnectInfo(peer)));
+        assert_eq!(
+            admin_get(&local, "/api/status", grant).await.0,
+            StatusCode::OK,
+            "{address}"
+        );
+    }
+    let remote = "[::ffff:192.168.1.20]:40000".parse::<SocketAddr>().unwrap();
+    assert_eq!(
+        grant_request(&app, Some(remote)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let lan = app.layer(Extension(ConnectInfo(remote)));
+    assert_eq!(
+        admin_get(&lan, "/api/status", &env.admin_token).await.0,
+        StatusCode::FORBIDDEN
+    );
+}

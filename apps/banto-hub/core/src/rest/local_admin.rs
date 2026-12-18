@@ -119,3 +119,70 @@ pub(super) fn local_admin_router(
 
     status_route.merge(lock_down_route)
 }
+
+/// LAN から読むときはセッションへの切り替えを許さない。API キーの検証・
+/// 権限判定・監査は各経路の本来の認証処理に任せる。
+#[derive(Clone, Copy)]
+pub(super) struct ApiKeyOnly;
+
+/// #1470: 静的 UI・管理の追加経路を含むホストの組み立ての最後に掛ける。
+/// 未ロックダウン時の管理は TCP の接続元で制限する。Host・転送ヘッダーは見ない。
+pub(crate) fn with_local_admin_boundary(
+    router: Router,
+    local: crate::local_admin::LocalAdminState,
+) -> Router {
+    router.layer(middleware::from_fn_with_state(local, restrict_lan))
+}
+
+async fn restrict_lan(
+    State(local): State<crate::local_admin::LocalAdminState>,
+    mut request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::extract::{ConnectInfo, MatchedPath};
+    use axum::http::Method;
+
+    if local.is_locked_down()
+        || request
+            .extensions()
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| banto_server::is_loopback_peer(peer.0))
+    {
+        return next.run(request).await;
+    }
+    // 生の URL の前方一致にせず、ルーターが選んだ経路とメソッドの組だけ許す。
+    // 経路不明（静的 UI の fallback を含む）や今後追加する管理経路は閉じる。
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("", MatchedPath::as_str);
+    match (request.method(), path) {
+        (
+            &Method::GET | &Method::HEAD,
+            "/api/auth/status"
+            | "/api/v1/openapi.json"
+            | "/api/v1/swagger-ui"
+            | "/api/v1/swagger-ui/"
+            | "/api/v1/swagger-ui/{*rest}",
+        ) => {}
+        // 取込は専用の認証がもともと API キーのみを許可する。
+        (&Method::GET, "/api/v1/ingest/{id}/stream")
+        | (&Method::POST, "/api/v1/ingest/{id}/values") => {}
+        (
+            &Method::GET | &Method::HEAD,
+            "/api/heartbeats"
+            | "/api/v1/status"
+            | "/api/v1/events"
+            | "/api/v1/tags"
+            | "/api/v1/values"
+            | "/api/v1/values/{tag}"
+            | "/api/v1/values/{tag}/read-now"
+            | "/api/v1/stream",
+        )
+        | (&Method::POST, "/api/v1/values/{tag}" | "/api/v1/values/batch") => {
+            request.extensions_mut().insert(ApiKeyOnly);
+        }
+        _ => return super::forbidden_response(),
+    }
+    next.run(request).await
+}

@@ -87,12 +87,10 @@
 //!
 //! # 同一 PC 限定
 //!
-//! banto-hub refuses to start on a non-loopback bind while local_admin is
-//! open (`enforce_loopback_when_local_admin`, tag-server-design.md §5.6),
-//! and the local_admin grant is issued only to a loopback peer
-//! (`require_loopback_peer`, ADR-0017). Self-issuing is therefore limited to
-//! an app running on the same machine as the Hub - a third party on the LAN
-//! cannot reach the open window at all. An app on another machine uses
+//! During local administration the Hub can deliver data over the LAN, but
+//! management operations require a loopback connection. The local_admin grant
+//! is issued only to a loopback peer (`require_loopback_peer`, ADR-0017).
+//! Only an app on the Hub machine can self-issue. An app on another machine uses
 //! [`Bootstrapper::adopt_manual_key`] with a key an administrator issued.
 
 mod admin;

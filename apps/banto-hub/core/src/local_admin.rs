@@ -35,14 +35,8 @@
 //! そのものを撤回した - 単純に「フラグが立っていなければローカル管理モード」で
 //! よい、という単純化）。
 //!
-//! 単純化後も安全性が保たれる理由: 代わりに[`enforce_loopback_when_local_admin`]
-//! （制約1「非 loopback バインドでは未ロックダウンの起動を拒否」）が
-//! 効く。既存の LAN バインド環境がこの機能を含むバージョンへアップデート
-//! して再起動した場合、ユーザーの有無によらずフラグは未設定＝ローカル管理
-//! モードだが、非 loopback バインドのままなら**起動そのものが明確な
-//! エラーで拒否される** - 「黙って無防備になる」のではなく「起動時に
-//! 気づく」形の安全網になる。loopback バインド（開発機・現場での立ち上げ）
-//! のみ、フラグ未設定＝ローカル管理モードのまま起動できる。
+//! #1470: LAN 配信と管理操作を分ける。未ロックダウンのまま LAN で待ち受ける
+//! 場合も管理にはこの PC の loopback 接続が必要。
 //!
 //! ## 遷移
 //!
@@ -54,11 +48,6 @@
 //! （`revert_to_local_admin_with_audit`）から配線済み。
 //! 共通の認証の参加アプリが 1 つでも登録されている間は、DB のトリガ（0117）が
 //! この復帰を断る（D9）。資格が失効したアプリも、登録が残っていれば数える。
-//!
-//! ## loopback 制約
-//!
-//! [`is_loopback_bind`]/[`enforce_loopback_when_local_admin`]参照
-//! （`crate::runtime::HubRuntime::start`が起動時に一度だけ呼ぶ）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -144,9 +133,7 @@ pub fn local_admin_grant_kind() -> GrantKind {
 ///   要求ごとにプロセス内のフラグを読むだけで DB は読まない。失敗しない）。
 /// - `require_loopback_peer: true`: 発行は loopback の peer だけ。peer 不明
 ///   （`ConnectInfo` の無い起動経路・`tower::oneshot` のテスト）も 403
-///   （fail closed）。ローカル管理モードは loopback バインドでしか起動できない
-///   （[`enforce_loopback_when_local_admin`]）が、ロックダウン後に LAN へ
-///   出してから elev でローカル管理へ戻した構成でも、LAN の第三者が admin 相当の
+///   （fail closed）。LAN 配信時にも LAN の第三者が admin 相当の
 ///   トークンを得られないようにする（ADR-0017「注意点 2」）。同一ホストの
 ///   リバースプロキシ配下では peer が常にプロキシなので守れない - 運用条件
 ///   （ADR-0017 §6、運用ガイド §6・§19）。
@@ -227,10 +214,7 @@ pub async fn resolve_locked_down(settings: &SettingsService) -> Result<bool, Ban
 /// 判定は保守的（安全側）: `IpAddr`としてパースできて`is_loopback()`が
 /// `true`のとき、または大文字小文字を無視して文字列が`"localhost"`と
 /// 一致するときだけ loopback とみなす。それ以外（`"0.0.0.0"`・`"::"`・
-/// 任意の LAN IP・パース不能な文字列）は非 loopback 扱いにする - 実装指示
-/// 「迷ったら安全側（認証を要求する側）に倒すこと」のとおり、未知の
-/// 入力を loopback だと誤認してローカル管理モードの起動を許してしまう方向の
-/// 間違いは絶対に避ける。
+/// 任意の LAN IP・パース不能な文字列）は非 loopback 扱いにする。
 pub fn is_loopback_bind(bind: &str) -> bool {
     if bind.eq_ignore_ascii_case("localhost") {
         return true;
@@ -240,38 +224,15 @@ pub fn is_loopback_bind(bind: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 設計 §5.6 制約1「ローカル管理モードは loopback バインド時のみ許可する」の
-/// 起動時ガード。`crate::runtime::HubRuntime::start`が bind アドレスと
-/// ロックダウン状態の両方を解決した直後に一度だけ呼ぶ - コンソール
-/// （`bin/banto-hub.rs`）・Windows サービス（`bin/banto_hub/win_service.rs`）
-/// ・デスクトップシェル（`apps/banto-hub/src-tauri`）は全て
-/// `HubRuntime::start`のこの1箇所を経由するので（`runtime.rs`のモジュール
-/// doc「起動シーケンス」参照）、ここに置くだけで3ホストすべて、特に
-/// 実装指示が名指しした`bin/banto-hub.rs`の起動経路にも確実に効く -
-/// ホストごとの env 読み取り（`build_hub_config_from_env`等）側にこの
-/// チェックを置くと、ホストを追加/変更するたびに個別にガードし直す必要が
-/// 生まれ、抜け道になり得る。
-///
-/// 認証なしの状態（ローカル管理モード）がネットワークへ露出する経路を原理的に
-/// 塞ぐのが目的 - ローカル管理はハブが動いている機械の前で行う前提（設計
-/// §5.6）なので、LAN/外部に公開した状態でローカル管理モードのまま起動する
-/// ことを起動時エラーで拒否する。2026-08-30 の単純化（ロックダウン状態が
-/// フラグのみで決まるようになった変更）により、この制約の重要度は
-/// むしろ上がっている - 既存の LAN バインド環境がアップデートしただけで
-/// 黙って無防備になるのではなく、ここで確実に起動を止める安全網になる。
-pub fn enforce_loopback_when_local_admin(bind: &str, locked_down: bool) -> Result<(), String> {
-    if locked_down || is_loopback_bind(bind) {
-        return Ok(());
-    }
-    Err(format!(
-        "banto-hub: ローカル管理モード（未ロックダウン）のまま非 loopback バインド（{bind}）で\
-         起動することはできません。対処: (a) Hub・サービスを止めて \
-         `banto-hub create-admin --username <名前>`（パスワードは標準入力）で最初の管理者を\
-         作る（同時にロックダウンします）か、loopback で起動して管理 UI からロックダウンを\
-         実行してから起動し直すか、(b) server.bind / BANTO_BIND を 127.0.0.1 等の loopback \
-         アドレスに変更してください。（docs/hub/tag-server-design.md §5.6「ローカル管理モードとロックダウン」\
-         制約1: 認証なしの状態をネットワークへ露出させないための安全装置です）"
-    ))
+/// 全ホスト共通の起動時の案内。バインド先から個々の要求の権限は決めない。
+pub(crate) fn lan_delivery_warning(
+    bind: &str,
+    lan_tls: bool,
+    locked_down: bool,
+) -> Option<&'static str> {
+    (!locked_down && (lan_tls || !is_loopback_bind(bind))).then_some(
+        "banto-hub: [WARN] ローカル管理モードで LAN 配信を有効にしています。管理操作にはこの PC からの loopback 接続（127.0.0.1 等）が必要です。",
+    )
 }
 
 /// ロックダウン実行時に「管理者アカウントが1件も無い」場合のエラー。
@@ -391,10 +352,7 @@ impl LocalAdminService {
     /// 行うだけなので、テストで実行中プロセスの状態遷移として検証する用途で
     /// 残してある）。
     ///
-    /// 呼び出し元は、戻した直後に「非 loopback バインドのままだと次回
-    /// 起動が拒否される」（[`enforce_loopback_when_local_admin`]、設計
-    /// §5.6「復帰させた場合は制約1が再び効く」・意図した副作用）ことを
-    /// 利用者に案内する責務を持つ。既存のアカウントのトークンは失効させない
+    /// 既存のアカウントのトークンは失効させない
     /// （2026-10-04 オーナー決定。従来どおり）。
     #[allow(dead_code)]
     pub async fn revert_to_local_admin(&self) -> Result<(), BantoError> {
@@ -806,19 +764,18 @@ mod tests {
     }
 
     #[test]
-    fn enforce_loopback_when_local_admin_allows_loopback_while_unlocked() {
-        assert!(enforce_loopback_when_local_admin("127.0.0.1", false).is_ok());
-    }
-
-    #[test]
-    fn enforce_loopback_when_local_admin_allows_any_bind_once_locked_down() {
-        assert!(enforce_loopback_when_local_admin("0.0.0.0", true).is_ok());
-    }
-
-    #[test]
-    fn enforce_loopback_when_local_admin_rejects_non_loopback_while_unlocked() {
-        let err = enforce_loopback_when_local_admin("0.0.0.0", false)
-            .expect_err("non-loopback + unlocked must be rejected");
-        assert!(err.contains("loopback"));
+    fn warn_only_for_lan_delivery_in_local_admin_mode() {
+        for bind in ["0.0.0.0", "::", "192.168.1.10"] {
+            let warning = lan_delivery_warning(bind, false, false).unwrap();
+            assert!(
+                warning.contains("LAN 配信") && warning.contains("この PC からの loopback 接続")
+            );
+            assert!(lan_delivery_warning(bind, false, true).is_none());
+        }
+        for bind in ["127.0.0.1", "::1", "localhost"] {
+            assert!(lan_delivery_warning(bind, false, false).is_none());
+            assert!(lan_delivery_warning(bind, true, false).is_some());
+            assert!(lan_delivery_warning(bind, true, true).is_none());
+        }
     }
 }

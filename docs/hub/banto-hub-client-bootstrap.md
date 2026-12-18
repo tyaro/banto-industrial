@@ -245,15 +245,11 @@ Hub が止まっている間に、その loopback のポートを別のプロセ
 
 ## 7. 同一 PC 限定である理由
 
-banto-hub は**未ロックダウンのまま非 loopback バインドで起動することを拒否する**
-（`local_admin::enforce_loopback_when_local_admin`、[tag-server-design.md](tag-server-design.md) §5.6 制約1）。
-したがって自己発行の窓が開いている間、Hub はネットワークに露出していない。加えて
-ローカル管理の grant は **loopback の接続元にしか発行されない**（banto v3.0.0 ADR-0017、
-`require_loopback_peer`）。
-
-- 利点: 「LAN 越しに第三者が勝手にキーを取る」は起動時点で構造的に不可能。
-- 限界: **別 PC の Banto アプリはこの方式ではカバーされない**。別 PC からは、管理者が Hub の
-  管理画面で発行したキーを `adopt_manual_key`（画面の「このキーを採用」）で渡す。
+ローカル管理中でも LAN への配信ができる。キーの自己発行には同じ PC からの接続が必要で、
+ローカル管理の grant は **loopback の接続元にしか発行されない**（`require_loopback_peer`）。
+管理 API でも接続元を確認する（[tag-server-design.md](tag-server-design.md) §5.6 制約1）。
+別 PC のアプリには管理者が Hub の管理画面で発行したキーを
+`adopt_manual_key`（画面の「このキーを採用」）で渡す。
 
 ロックダウンは**この機能のためにも、解除も無認証化もしない**。ロックダウン済み Hub に対しては
 自己発行を試みることすらせず `NeedsPairing` を返す。

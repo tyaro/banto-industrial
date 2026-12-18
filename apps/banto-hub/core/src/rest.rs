@@ -307,6 +307,7 @@ mod openapi;
 pub(crate) use expression::evaluate_expression_check;
 use expression::{tags_expression_check, tags_expression_functions};
 use local_admin::local_admin_router;
+pub(crate) use local_admin::with_local_admin_boundary;
 use openapi::openapi_router;
 #[cfg(test)]
 use openapi::ApiDoc;

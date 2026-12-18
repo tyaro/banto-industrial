@@ -1,5 +1,5 @@
 //! LAN TLS は明示指定のときだけ開く。loopback の発行元・シェルとは別の身元で、
-//! 起動前に検査と bind まで済ませ、DB のロックダウンが確認できるまで受け付けない。
+//! 起動前に検査と bind まで済ませ、平文の待ち受けが loopback IP であることを確認する。
 
 use super::{identity, log_err_line, log_line, HubHostKind, ProfileDirs, WriteLedger};
 use crate::lan_tls::{self, CheckedIdentity, Validity, MAX_PEM_BYTES};
@@ -173,10 +173,7 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn authorize(&mut self, locked_down: bool, plain: &str) -> Result<(), String> {
-        if !locked_down {
-            return Err("LAN TLS はロックダウンを完了してから有効にしてください".into());
-        }
+    pub(super) fn authorize(&mut self, plain: &str) -> Result<(), String> {
         if !plain.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
             return Err(
                 "LAN TLS を使うときは平文の待ち受けに loopback IP を指定してください".into(),

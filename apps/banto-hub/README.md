@@ -54,11 +54,9 @@ gRPC は API キー認証が必須だが TLS が無いため、既定では起�
 ## 初回セットアップ
 
 banto v8 から、初回セットアップの画面・`POST /api/auth/setup`・
-`BANTO_ALLOW_SETUP` は無い。新しい DB の Hub はローカル管理モードで、loopback の
-bind（既定の `127.0.0.1`）でしか起動しない（LAN の bind では起動を断る）。
+`BANTO_ALLOW_SETUP` は無い。新しい DB ではローカル管理モードで起動する。既定の待ち受けは `127.0.0.1`。
 最初の管理者は、**Hub・サービスを止めてから** `banto-hub create-admin` で作る。
-管理者の作成とロックダウン（ログイン必須）を 1 つのトランザクションで行い、
-共通認証の発行元を使わず、参加アプリの登録もなく、LAN 用 TLS も無効の場合は、以後は平文の LAN の bind でも起動できる。
+管理者の作成とロックダウン（ログイン必須）を 1 つのトランザクションで行う。
 
 ```powershell
 Stop-Service BantoHub            # サービスで動かしているとき（管理者の PowerShell）
@@ -76,9 +74,15 @@ DB の場所は起動と同じ env（`BANTO_HUB_ROOT`・`BANTO_HUB_PROFILE`・`B
 [../../docs/hub/banto-hub-operations.md](../../docs/hub/banto-hub-operations.md)
 の「起動・環境変数」節を参照。
 
+## ローカル管理中の LAN 配信
+
+Hub と同じ PC からループバックで管理画面を開き、別 PC のアプリに渡す API キーを発行する。別 PC ではキーの権限とタグの公開設定に従い、REST の参照・即時読出し・書き込み、WebSocket の購読（`/api/v1/stream`）、専用キーでの取込ができる。管理画面用の `/api/tag-stream`、設定変更、MCP は同じ PC からのみ利用できる。
+
+LAN には下記の HTTPS / WSS を推奨する。平文 HTTP / WS を選ぶ場合は、共通認証の発行元・参加登録・LAN 用 TLS がない構成で `BANTO_BIND` を明示する。平文ではキーや値が暗号化されない。待ち受けの選び方と管理画面への接続は[運用ガイド §19](../../docs/hub/banto-hub-operations.md#ローカル管理中の-lan-配信)を参照。
+
 ## LAN から HTTPS で利用する
 
-先に最初の管理者を作ってロックダウンし、平文 HTTP は `127.0.0.1` のままにする。LAN 用の待ち受けは明示的に設定したときだけ有効になる。管理 UI・REST・WebSocket を同じポートで提供する。gRPC は対象外。
+平文 HTTP は `127.0.0.1` のままにする。LAN 用の待ち受けは明示的に設定したときだけ有効になる。ローカル管理中も配信でき、ロックダウン後は LAN から管理 UI にログインできる。gRPC は対象外。
 
 Windows の既定サービスでは、管理者がサービスを停止して次のコマンドを実行する。DNS 名と IP は接続先に合わせる。
 

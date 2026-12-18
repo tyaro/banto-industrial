@@ -99,7 +99,11 @@ enum Viewer {
 }
 
 #[allow(clippy::result_large_err)]
-async fn authorize(state: &HeartbeatsState, headers: &HeaderMap) -> Result<Viewer, Response> {
+async fn authorize(
+    state: &HeartbeatsState,
+    headers: &HeaderMap,
+    key_only: bool,
+) -> Result<Viewer, Response> {
     let Some(token) = bearer_token(headers) else {
         return Err(unauthorized_response());
     };
@@ -121,6 +125,8 @@ async fn authorize(state: &HeartbeatsState, headers: &HeaderMap) -> Result<Viewe
             }
             Err((rejection, _denied)) => Err(api_key_rejection_response(rejection)),
         }
+    } else if key_only {
+        Err(forbidden_response())
     } else {
         match actor_for_token(headers, &state.auth) {
             Some(identity)
@@ -148,9 +154,10 @@ async fn authorize(state: &HeartbeatsState, headers: &HeaderMap) -> Result<Viewe
 )]
 pub(super) async fn heartbeats_list(
     State(state): State<HeartbeatsState>,
+    key_only: Option<axum::Extension<super::local_admin::ApiKeyOnly>>,
     headers: HeaderMap,
 ) -> Response {
-    let viewer = match authorize(&state, &headers).await {
+    let viewer = match authorize(&state, &headers, key_only.is_some()).await {
         Ok(viewer) => viewer,
         Err(resp) => return resp,
     };
