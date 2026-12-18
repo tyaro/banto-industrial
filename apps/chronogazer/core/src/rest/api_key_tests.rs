@@ -300,6 +300,18 @@ async fn a_key_cannot_enter_the_routes_that_do_not_take_keys() {
         ("GET", "/api/ui-settings/theme", None),
         ("GET", "/api/events", None),
         ("POST", "/api/report-finals", Some(json!({}))),
+        ("GET", "/api/report-print", None),
+        ("PUT", "/api/report-print/1", Some(json!({"printer":null}))),
+        (
+            "POST",
+            "/api/report-print/claim",
+            Some(json!({"printer":"A"})),
+        ),
+        (
+            "POST",
+            "/api/report-print/1/finish",
+            Some(json!({"token":"x","submitted":true})),
+        ),
     ];
     for (method, path, body) in cases {
         let (status, response) = fx.send(key_req(method, path, &key, body.clone())).await;

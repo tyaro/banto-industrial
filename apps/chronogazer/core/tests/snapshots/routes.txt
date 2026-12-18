@@ -41,6 +41,7 @@ GET /api/report-finals
 GET /api/report-finals/{id}/{kind}/{period}/status
 GET /api/report-finals/{id}/{kind}/{period}/{revision}
 GET /api/report-finals/{id}/{kind}/{period}/{revision}/xlsx
+GET /api/report-print
 GET /api/reports
 GET /api/reports/{id}
 GET /api/reports/{id}/daily
@@ -76,6 +77,8 @@ POST /api/free-trends
 POST /api/plc-connections
 POST /api/postgres-backups
 POST /api/report-finals
+POST /api/report-print/claim
+POST /api/report-print/{id}/finish
 POST /api/reports
 POST /api/reports/{id}/duplicate
 POST /api/tags
@@ -91,6 +94,7 @@ PUT /api/display-groups/order
 PUT /api/display-groups/{id}
 PUT /api/free-trends/{id}
 PUT /api/plc-connections/{id}
+PUT /api/report-print/{id}
 PUT /api/reports/{id}
 PUT /api/settings/auth
 PUT /api/settings/server

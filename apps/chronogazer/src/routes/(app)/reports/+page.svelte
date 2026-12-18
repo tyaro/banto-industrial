@@ -19,7 +19,8 @@
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { resolveAppPath } from '#lib/navigation.js';
-	import { canWriteResources } from '#lib/permissions.js';
+	import { canWriteResources, isAdmin } from '#lib/permissions.js';
+	import PrintPanel from '#lib/reports/PrintPanel.svelte';
 	import { isRevisionConflict } from '#lib/banto/revisionConflict.js';
 	import { listTags, type Tag } from '#lib/banto/tagRegistryAdmin.js';
 	import { listTagIntegrations, type IntegrationKind } from '#lib/banto/tagIntegrationAdmin.js';
@@ -352,6 +353,12 @@
 		日報・月報・年報の定義（どのタグを、どの集計で、どの順に載せるか）を保存します。
 		{canWrite ? '' : '閲覧のみです（編集には editor 以上の権限が必要です）。'}
 	</p>
+
+	{#if reports && isAdmin(sessionStore.role) && !sessionStore.publicViewer && !sessionStore.authDisabled}
+		{#key sessionStore.identity}
+			<PrintPanel {reports} />
+		{/key}
+	{/if}
 
 	<div class="frame">
 		<section class="list-pane" aria-label="帳票の一覧" data-testid="report-list">

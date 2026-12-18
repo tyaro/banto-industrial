@@ -1031,3 +1031,80 @@ async fn assert_excel_download(api: &Router, viewer: &str, pool: sqlx::SqlitePoo
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn report_print_admin_configure_claim_and_finish() {
+    use crate::reports::{tests::valid_payload, ReportService};
+    let (router, admin, editor, viewer, pool) = router_with_role_tokens_and_pool().await;
+    let f = fixture_on(pool.clone()).await;
+    let id = ReportService::new(pool.clone())
+        .create(&valid_payload(&f, "自動印刷"))
+        .await
+        .unwrap()
+        .id;
+    let path = format!("/api/report-print/{id}");
+    let printer = json!({"printer":"事務所"});
+    for token in [&viewer, &editor] {
+        for (method, url, body) in [
+            ("GET", "/api/report-print", None),
+            ("PUT", &path, Some(printer.clone())),
+            ("POST", "/api/report-print/claim", Some(printer.clone())),
+            (
+                "POST",
+                "/api/report-print/1/finish",
+                Some(json!({"token":"x","submitted":true})),
+            ),
+        ] {
+            assert_eq!(
+                send(&router, method, url, token, body).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    assert_eq!(
+        send(&router, "PUT", &path, &admin, Some(printer.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&router, "PUT", &path, &admin, Some(json!({}))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (_, overview) = send(&router, "GET", "/api/report-print", &admin, None).await;
+    assert_eq!(
+        overview["settings"],
+        json!([{"reportId":id,"printer":"事務所"}])
+    );
+    let count:i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE resource='report_print' AND origin='rest' AND action='configure'").fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
+
+    sqlx::query("INSERT INTO report_finals(report_id,kind,period,revision,definition_revision,from_ms,to_ms,utc_offset_ms,created_at_ms,actor,automatic,missing,definition_json,table_json,sources_json)
+        VALUES (?,'daily','2026-12-01',1,1,0,1,0,1,'system',1,0,'{}','{}','{}')")
+        .bind(id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO report_print_jobs(report_id,kind,period,revision,printer,state,updated_at_ms) VALUES (?,'daily','2026-12-01',1,'事務所','queued',1)")
+        .bind(id).execute(&pool).await.unwrap();
+    let claim = "/api/report-print/claim";
+    let (status, body) = send(&router, "POST", claim, &admin, Some(printer.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["job"]["reportId"], id);
+    assert_eq!(
+        send(&router, "POST", claim, &admin, Some(printer)).await,
+        (StatusCode::OK, Value::Null)
+    );
+    let finish = format!("/api/report-print/{}/finish", body["job"]["id"]);
+    let result = json!({"token":body["token"],"submitted":true});
+    assert_eq!(
+        send(&router, "POST", &finish, &admin, Some(result)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&router, "PUT", &path, &admin, Some(json!({"printer":null})))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, overview) = send(&router, "GET", "/api/report-print", &admin, None).await;
+    assert_eq!(overview["settings"], json!([]));
+    assert_eq!(overview["jobs"][0]["state"], "submitted");
+}
