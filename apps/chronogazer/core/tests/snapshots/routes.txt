@@ -51,6 +51,7 @@ GET /api/tag-thresholds
 GET /api/tag-thresholds/{tag_id}
 GET /api/tags
 GET /api/tags/{id}
+GET /api/trend-notes/{id}/history
 GET /api/ui-settings/{key}
 GET /api/users
 POST /api/api-keys
@@ -74,6 +75,9 @@ POST /api/postgres-backups
 POST /api/reports
 POST /api/reports/{id}/duplicate
 POST /api/tags
+POST /api/trend-notes
+POST /api/trend-notes/query
+POST /api/trend-notes/{id}/void
 POST /api/users
 POST /api/users/{id}/reset-password
 POST /mcp
@@ -89,5 +93,6 @@ PUT /api/settings/server
 PUT /api/tag-integration/{tag_id}
 PUT /api/tag-thresholds/{tag_id}
 PUT /api/tags/{id}
+PUT /api/trend-notes/{id}
 PUT /api/ui-settings/{key}
 PUT /api/users/{id}
