@@ -71,7 +71,9 @@ pub struct FinalRow {
 #[serde(rename_all = "camelCase")]
 pub struct FinalDetail {
     pub row: FinalRow,
+    #[schema(value_type = Report)]
     pub definition: Value,
+    #[schema(value_type = Object)]
     pub table: Value,
     pub changes: Vec<String>,
     pub reason: Option<String>,

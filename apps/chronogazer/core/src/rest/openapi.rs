@@ -48,7 +48,7 @@ use super::{
     __path_tags_delete, __path_tags_get, __path_tags_list, __path_tags_update,
     CollectionGroupPayload, PlcConnectionPayload, PlcConnectionResponse, TagPayload,
 };
-use super::{display_groups, free_trends, reports, tag_integration, tag_thresholds};
+use super::{display_groups, free_trends, report_finals, reports, tag_integration, tag_thresholds};
 use crate::collect::{
     CollectDailyReport, CollectEventList, CollectEventRow, CollectExport, CollectHistory,
     CollectOutcome, CollectorState, CollectorStateView, ConnectionStatusView, ConnectionView,
@@ -198,6 +198,9 @@ impl Modify for SecurityAddon {
         reports::daily,
         reports::monthly,
         reports::yearly,
+        report_finals::list,
+        report_finals::detail,
+        report_finals::status,
         tag_integration::list,
         tag_integration::get_one,
         tag_integration::update,
@@ -278,6 +281,9 @@ impl Modify for SecurityAddon {
         ReportPagePayload,
         ReportItemPayload,
         ReportDuplicatePayload,
+        crate::reports::finals::actions::FinalRow,
+        crate::reports::finals::actions::FinalDetail,
+        crate::reports::finals::actions::FinalStatus,
         TagIntegration,
         TagIntegrationPayload,
         TagThresholds,

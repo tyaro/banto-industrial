@@ -132,10 +132,14 @@ use chronogazer_core::instance_lock::ChronoGazerHost;
 use chronogazer_core::reports::compute::{
     parse_report_date, parse_report_month, DailyReportTable, MonthlyReportTable, YearlyReportTable,
 };
+use chronogazer_core::reports::finals::actions::{
+    self as finals, CompleteRequest, FinalDetail, FinalFilter, FinalRow, FinalStatus, FinalTarget,
+};
 use chronogazer_core::reports::{
     audit_detail as report_audit_detail, Report, ReportDuplicatePayload, ReportPayload,
     ReportService, ReportSummary, AUDIT_RESOURCE as REPORTS_RESOURCE,
 };
+use chronogazer_core::rest::report_finals;
 use chronogazer_core::rest::{
     plc_connection_audit_detail, update_plc_connection, CollectionGroupPayload,
     PlcConnectionPayload, PlcConnectionResponse, TagPayload,
@@ -3434,6 +3438,58 @@ async fn tag_integration_update_body(
 
 // --- #1232 段 1a: 帳票（日報・月報・年報）の定義 ---------------------------------
 
+#[tauri::command]
+async fn reports_finals_list(
+    state: State<'_, AppState>,
+    filter: FinalFilter,
+) -> Result<Vec<FinalRow>, BantoError> {
+    require_role(&state, Role::Viewer, report_finals::RESOURCE).await?;
+    finals::list(&state.services.pool, filter).await
+}
+
+#[tauri::command]
+async fn reports_final_get(
+    state: State<'_, AppState>,
+    target: FinalTarget,
+    revision: i64,
+) -> Result<FinalDetail, BantoError> {
+    require_role(&state, Role::Viewer, report_finals::RESOURCE).await?;
+    finals::get(&state.services.pool, target, revision).await
+}
+
+#[tauri::command]
+async fn reports_final_status(
+    state: State<'_, AppState>,
+    target: FinalTarget,
+) -> Result<FinalStatus, BantoError> {
+    require_role(&state, Role::Viewer, report_finals::RESOURCE).await?;
+    state.services.collect.report_final_status(target).await
+}
+
+#[tauri::command]
+async fn reports_complete(
+    state: State<'_, AppState>,
+    request: CompleteRequest,
+) -> Result<FinalRow, BantoError> {
+    reports_complete_body(&state, request).await
+}
+
+async fn reports_complete_body(
+    state: &AppState,
+    request: CompleteRequest,
+) -> Result<FinalRow, BantoError> {
+    let (identity, actor) = trend_session(state, report_finals::RESOURCE).await?;
+    report_finals::complete_as(
+        &state.services.collect,
+        &state.services.audit,
+        &desktop_audit_actor(&identity, state.services.builtin_admin_id),
+        &actor,
+        "tauri",
+        request,
+    )
+    .await
+}
+
 /// 帳票のサービス（`tag_integration_service` と同じく `AppState` の pool から都度組む）。
 fn reports_service(state: &AppState) -> ReportService {
     ReportService::new(state.services.pool.clone())
@@ -5643,6 +5699,10 @@ pub fn run() {
             reports_daily,
             reports_monthly,
             reports_yearly,
+            reports_finals_list,
+            reports_final_get,
+            reports_final_status,
+            reports_complete,
             config_exclusions_list,
             collect_status,
             collect_start,
@@ -11401,6 +11461,80 @@ mod tests {
             "expectedRevision": revision,
         }))
         .expect("ReportPayload")
+    }
+
+    #[tokio::test]
+    async fn reports_complete_requires_a_real_editor_and_audits_denials() {
+        let state = app_state().await;
+        let request = || CompleteRequest {
+            report_id: 999,
+            kind: "daily".into(),
+            period: "2026-12-01".into(),
+            expected_revision: 0,
+            expected_definition_revision: 1,
+            reason: "確認済み".into(),
+            accept_missing: false,
+        };
+        state.set_session_for_test(None);
+        assert!(matches!(
+            reports_complete_body(&state, request()).await,
+            Err(BantoError::Unauthorized)
+        ));
+        let viewer = state
+            .services
+            .users
+            .create_user("reader", "password123", "閲覧者", Role::Viewer)
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::Account(viewer)));
+        assert!(matches!(
+            reports_complete_body(&state, request()).await,
+            Err(BantoError::Forbidden)
+        ));
+        let editor = state
+            .services
+            .users
+            .create_user("writer", "password123", "編集者", Role::Editor)
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::Account(editor)));
+        assert!(matches!(
+            reports_complete_body(&state, request()).await,
+            Err(BantoError::NotFound { .. })
+        ));
+        let config = state.services.settings.auth_config().await.unwrap();
+        state
+            .services
+            .settings
+            .set_auth_config(&AuthSettings {
+                disabled: true,
+                disabled_role: Role::Admin,
+                ..config
+            })
+            .await
+            .unwrap();
+        state.set_session_for_test(Some(DesktopSession::AuthDisabledLocal(local_identity(
+            Role::Admin,
+        ))));
+        assert!(matches!(
+            reports_complete_body(&state, request()).await,
+            Err(BantoError::Forbidden)
+        ));
+        let page = state
+            .services
+            .audit
+            .list(ListParams::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            page.rows
+                .iter()
+                .filter(|row| row.resource == report_finals::RESOURCE
+                    && row.origin == "tauri"
+                    && row.result == "denied")
+                .count(),
+            2
+        );
     }
 
     /// **#1232 段 1a（Tauri 経路）**: REST と同じサービス・同じ検証・同じ監査の形。viewer は

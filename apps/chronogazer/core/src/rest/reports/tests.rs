@@ -734,3 +734,223 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
     }
     pool.close().await;
 }
+
+#[tokio::test]
+async fn report_finals_allow_reads_but_reject_viewer_grant_and_config_key() {
+    use banto_server::{GrantSpec, Identity};
+    use std::sync::Arc;
+    let (router, _, _, viewer, pool, auth) =
+        crate::rest::tests::router_with_role_tokens_pool_and_auth().await;
+    let kind = crate::local_grant::local_desktop_grant_kind();
+    let spec = GrantSpec::new(
+        kind.clone(),
+        Identity {
+            id: "localDesktop".into(),
+            name: "localDesktop".into(),
+            role: "admin".into(),
+            account_id: None,
+        },
+        Arc::new(|| Box::pin(async { Ok(true) })),
+    );
+    let local = auth
+        .issue_grant_token(&spec, auth.grant_generation(&kind))
+        .unwrap();
+    let key = crate::api_keys::ApiKeysService::new(pool.clone())
+        .issue("writer", vec!["config".into()], None)
+        .await
+        .unwrap()
+        .key;
+    let body = json!({"reportId":1,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"acceptMissing":true,"reason":"確認"});
+    for token in [&viewer, &local, &key] {
+        assert_eq!(
+            send(
+                &router,
+                "GET",
+                "/api/report-finals?limit=10&offset=0",
+                token,
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                "/api/report-finals",
+                token,
+                Some(body.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE resource='report_finals' AND origin='rest' AND result='denied'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 2); // API キーは手前の reject_api_key が別途記録する。
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_finals_sealed_missing_manual_rebuild_and_audit() {
+    use crate::{audit::AuditLogService, db::Db, rest::report_finals, users::UsersService};
+    use banto_tstore::{DataPlace, GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter};
+    use std::sync::Arc;
+    let (_, _, _, _, pool) = router_with_role_tokens_and_pool().await;
+    let f = fixture_on(pool.clone()).await;
+    let db = Db::Sqlite(pool.clone());
+    let audit = AuditLogService::new(db.clone());
+    let auth = crate::rest::user_auth_state(UsersService::new(db), audit.clone());
+    let editor = auth.login("editor", "password123").await.unwrap();
+    let viewer = auth.login("viewer", "password123").await.unwrap();
+    let dir = crate::test_support::TempDir::new();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let collect = crate::collect::CollectorService::new(
+        pool.clone(),
+        data.clone(),
+        crate::test_support::drivers(),
+    )
+    .with_fixed_report_clock_for_test();
+    let router = super::reports_router(
+        crate::reports::ReportService::new(pool.clone()),
+        collect.clone(),
+        audit.clone(),
+        auth.clone(),
+    )
+    .merge(report_finals::reads(
+        pool.clone(),
+        collect.clone(),
+        auth.clone(),
+    ))
+    .merge(report_finals::writes(collect.clone(), audit.clone(), auth));
+    let body = json!({"name":"締め確認","kind":"daily","pages":[{"items":[{"tagId":f.numeric,"aggregation":"average"}]}]});
+    let (status, created) = send(&router, "POST", "/api/reports", &editor, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let base = format!("/api/report-finals/{id}/daily/2026-12-01");
+    let mut request = json!({"reportId":id,"kind":"daily","period":"2026-12-01","expectedRevision":0,"expectedDefinitionRevision":1,"reason":"点検で停止","acceptMissing":true});
+    let post = |payload| {
+        send(
+            &router,
+            "POST",
+            "/api/report-finals",
+            &editor,
+            Some(payload),
+        )
+    };
+    assert_eq!(
+        post(request.clone()).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    const H: i64 = 3_600_000;
+    let t = 20_788 * 86_400_000_i64;
+    let key = format!(
+        "grp:{}",
+        f.tags.get(f.numeric).await.unwrap().collection_group_id
+    );
+    let group = GroupConfig {
+        key: key.clone(),
+        name: "設備".into(),
+        period_ms: 1000,
+        tags: vec![TagColumn {
+            key: format!("tag:{}", f.numeric),
+            name: "温度".into(),
+            data_type: "f32".into(),
+            unit: None,
+            decimals: 0,
+        }],
+    };
+    let writer = TsWriter::open(
+        &data,
+        StoreConfig {
+            groups: vec![group],
+        },
+        Arc::new(ManualClock::new(t, 9 * H)),
+    )
+    .await
+    .unwrap();
+    writer.append(&key, t, &[Some(1.0)]).await.unwrap();
+    writer.close().await.unwrap();
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        banto_historian::archive::close_pass(
+            &DataPlace::Path(data),
+            &ManualClock::new(t + 60 * H, 9 * H),
+            &[],
+            &stop
+        )
+        .await
+        .exported
+        .len(),
+        1
+    );
+    let (code, check) = send(&router, "GET", &format!("{base}/status"), &viewer, None).await;
+    assert_eq!(code, StatusCode::OK, "{check}");
+    assert_eq!(check["missing"], true);
+    assert_eq!(check["canComplete"], true);
+    request["acceptMissing"] = json!(false);
+    assert_eq!(
+        post(request.clone()).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    request["acceptMissing"] = json!(true);
+    let (code, row) = post(request.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{row}");
+    assert_eq!(row["revision"], 1);
+    assert_eq!(post(request.clone()).await.0, StatusCode::CONFLICT);
+    request["expectedRevision"] = json!(1);
+    assert_eq!(post(request.clone()).await.1["revision"], 2);
+    let (_, list) = send(
+        &router,
+        "GET",
+        &format!("/api/report-finals?reportId={id}"),
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(list[0]["revision"], 2);
+    let (_, detail) = send(&router, "GET", &format!("{base}/1"), &viewer, None).await;
+    assert_eq!(detail["row"]["revision"], 1);
+    assert_eq!(detail["reason"], "点検で停止");
+    assert!(detail.get("actor").is_none());
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT action,actor_uid,detail FROM audit_log WHERE resource='report_finals' AND origin='rest' AND result='ok' ORDER BY id",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    for ((action, uid, detail), expected) in rows.into_iter().zip(["complete", "rebuild"]) {
+        assert_eq!(action, expected);
+        assert!(!uid.is_empty());
+        let detail: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["missing"], true);
+        assert_eq!(detail["reason"], "点検で停止");
+    }
+    // Tauri の参加用セッションも同じ操作と監査を通る。ローカルの数値 ID は持たない。
+    let actor = banto_server::routes::AuditActor {
+        username: "joined".into(),
+        id: None,
+        uid: Some("sub-1".into()),
+        role: "editor".into(),
+        kind: "account".into(),
+    };
+    let session =
+        crate::free_trends::FreeTrendActor::from_subject("joined", "editor", Some("sub-1"));
+    request["expectedRevision"] = json!(2);
+    let row = report_finals::complete_as(
+        &collect,
+        &audit,
+        &actor,
+        &session,
+        "tauri",
+        serde_json::from_value(request).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(row.revision, 3);
+    let uid: String=sqlx::query_scalar(
+        "SELECT actor_uid FROM audit_log WHERE resource='report_finals' AND origin='tauri' AND action='rebuild' AND result='ok'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(uid, "sub-1");
+}

@@ -38,6 +38,9 @@ GET /api/permissions
 GET /api/plc-connections
 GET /api/plc-connections/{id}
 GET /api/postgres-backups
+GET /api/report-finals
+GET /api/report-finals/{id}/{kind}/{period}/status
+GET /api/report-finals/{id}/{kind}/{period}/{revision}
 GET /api/reports
 GET /api/reports/{id}
 GET /api/reports/{id}/daily
@@ -72,6 +75,7 @@ POST /api/display-groups
 POST /api/free-trends
 POST /api/plc-connections
 POST /api/postgres-backups
+POST /api/report-finals
 POST /api/reports
 POST /api/reports/{id}/duplicate
 POST /api/tags
