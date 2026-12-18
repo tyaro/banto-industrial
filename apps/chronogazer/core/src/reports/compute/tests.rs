@@ -659,6 +659,28 @@ async fn a_moved_ring_counter_finds_its_previous_value_in_the_old_group() {
     assert_eq!(values(it)[..3], [Some(10.0), Some(5.0), None]);
     assert!(table.notes.is_empty(), "{:?}", table.notes);
 
+    // 完成版に渡す元は、旧グループにさかのぼった分も含む。締める対象の日は当日だけ。
+    let report = ReportService::new(e.f.pool.clone()).get(id).await.unwrap();
+    let result = completion(
+        &e.f.pool,
+        &e.query(),
+        &FixedZone(JST),
+        &report,
+        "2026-12-01",
+        i64::MAX,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.table, serde_json::to_value(&table).unwrap());
+    assert!(result.missing && !result.unusable);
+    assert_eq!(result.days, ["20261201"]);
+    assert!(result
+        .used
+        .windows
+        .iter()
+        .any(|w| w.end_ms <= l0 && !w.sources.is_empty()));
+    assert!(!result.used.all_from_archive());
+
     let table = e
         .compute(&FixedZone(JST), id, later, i64::MAX)
         .await
@@ -956,6 +978,111 @@ async fn period_report(e: &Env, kind: &str, start_month: Option<i64>, items: Vec
         .await
         .expect("帳票を保存できる")
         .id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_uses_the_supplied_definition_local_calendar_and_unrounded_rows() {
+    let e = env().await;
+    let id = e.report(vec![item(e.f.numeric, "average", None)]).await;
+    let mut report = ReportService::new(e.f.pool.clone()).get(id).await.unwrap();
+    report.title = Some("保存する定義の表題".into());
+    let zone = spring();
+    let (from, to) = day_bounds(&zone, LocalDate::new(2026, 3, 8));
+    assert_eq!(
+        completion_bounds(&zone, &report, "2026-03-08").unwrap(),
+        (from, to)
+    );
+    assert!(completion_bounds(&zone, &report, "2026-02-29").is_err());
+    assert!(completion_bounds(&zone, &report, "2026-3-08").is_err());
+    let rows: Vec<_> = (0..23)
+        .map(|i| (e.group, from + i * H, vec![Some(1.125)]))
+        .collect();
+    write(
+        &e.data,
+        from,
+        zone.before_ms,
+        vec![gc(e.group, 1000, vec![col(e.f.numeric, "f32", None)])],
+        &rows,
+    )
+    .await;
+    let query = e.query();
+    let compute = |now| completion(&e.f.pool, &query, &zone, &report, "2026-03-08", now);
+    let result = compute(to).await.unwrap();
+    assert_eq!(result.days, ["20260308"]);
+    assert_eq!(result.to_ms - result.from_ms, 23 * H);
+    assert_eq!(result.utc_offset_ms, zone.before_ms);
+    assert_eq!(result.table["title"], "保存する定義の表題");
+    assert_eq!(
+        result.table["pages"][0]["items"][0]["cells"][0]["value"],
+        1.125
+    );
+    assert!(!result.missing && !result.unusable, "一部欠けは完成可能");
+    assert!(compute(to - H).await.unwrap().unusable);
+    report.pages[0].items[0].tag_id = i64::MAX;
+    let result = completion(&e.f.pool, &query, &zone, &report, "2026-03-08", to)
+        .await
+        .unwrap();
+    assert!(
+        result.unusable,
+        "削除済みのタグを記録なしとして完成させない"
+    );
+    e.f.pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_detects_a_missing_day_even_with_values_in_every_fiscal_month() {
+    let e = env().await;
+    let id = period_report(
+        &e,
+        KIND_YEARLY,
+        Some(4),
+        vec![item(e.f.numeric, "average", None)],
+    )
+    .await;
+    let report = ReportService::new(e.f.pool.clone()).get(id).await.unwrap();
+    let zone = FixedZone(JST);
+    let first = l0_of(LocalDate::new(2023, 4, 1));
+    let end = l0_of(LocalDate::new(2024, 4, 1));
+    assert_eq!(
+        completion_bounds(&zone, &report, "2023").unwrap(),
+        (first, end)
+    );
+    assert!(completion_bounds(&zone, &report, "2023-04").is_err());
+    // 年度内の各月に記録があるが、うるう日の分だけない。
+    let skipped = l0_of(LocalDate::new(2024, 2, 29));
+    let config = || vec![gc(e.group, 1000, vec![col(e.f.numeric, "f32", None)])];
+    // tstore はその日のファイルにだけ書き込める。1 日ごとに時計と書き手を切り替える。
+    for t in (first..end)
+        .step_by(DAY_MS as usize)
+        .filter(|&t| t != skipped)
+    {
+        write(&e.data, t, JST, config(), &[(e.group, t, vec![Some(1.0)])]).await;
+    }
+    let preview = yearly_at(&e, &zone, id, 2023).await.unwrap();
+    assert!(states(&preview.pages[0].items[0])
+        .iter()
+        .all(|s| *s == CellState::Partial));
+    let result = completion(&e.f.pool, &e.query(), &zone, &report, "2023", end)
+        .await
+        .unwrap();
+    assert_eq!(result.table, serde_json::to_value(preview).unwrap());
+    assert_eq!(result.days.len(), 366);
+    assert_eq!(result.days[0], "20230401");
+    assert_eq!(result.days[365], "20240331");
+    assert!(result.missing && !result.unusable);
+    write(
+        &e.data,
+        skipped,
+        JST,
+        config(),
+        &[(e.group, skipped, vec![Some(1.0)])],
+    )
+    .await;
+    let filled = completion(&e.f.pool, &e.query(), &zone, &report, "2023", end)
+        .await
+        .unwrap();
+    assert!(!filled.missing && !filled.unusable);
+    e.f.pool.close().await;
 }
 
 async fn monthly_at(
