@@ -72,6 +72,7 @@ pub(super) fn test_manager_with_clock(
 /// keys directly instead of only through REST), and the owning temp dir.
 pub(super) struct TestEnv {
     pub(super) router: Router,
+    pub(super) local: LocalAdminState,
     pub(super) admin_token: String,
     pub(super) viewer_token: String,
     pub(super) api_keys: ApiKeysService,
@@ -216,6 +217,7 @@ async fn test_env_on_pool(
             .expect("lock_down the shared test environment");
     }
 
+    let local = local_admin.state();
     let router = api_router(
         users,
         audit,
@@ -235,6 +237,7 @@ async fn test_env_on_pool(
     );
     TestEnv {
         router,
+        local,
         admin_token,
         viewer_token,
         api_keys,

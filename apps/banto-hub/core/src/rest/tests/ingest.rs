@@ -838,3 +838,33 @@ async fn key_denials_are_capped_per_key_and_flushed_by_a_later_success() {
     assert_eq!(ingest_audit_rows(&env).await.len(), 102);
     assert_eq!(env.manager.ingest_hub().tracked_key_denials(), 1);
 }
+
+#[tokio::test]
+async fn lan_delivery_preserves_ingest_authorization() {
+    let env = test_env_unlocked().await;
+    let id = push_connection(&env, "Bridge", true).await;
+    let (_, key) = key_with(&env, "push", &[&format!("ingest:#{id}")]).await;
+    let (_, other) = key_with(&env, "reader", &[]).await;
+    let peer: std::net::SocketAddr = "192.0.2.20:1234".parse().unwrap();
+    let lan = with_local_admin_boundary(env.router, env.local)
+        .layer(Extension(axum::extract::ConnectInfo(peer)));
+    for (token, rest, ws) in [
+        (
+            env.admin_token.as_str(),
+            StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
+        ),
+        (other.as_str(), StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+        (key.as_str(), StatusCode::OK, StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(send_json(&lan, id, token, one_item()).await.status, rest);
+        // WS の upgrade ヘッダーは送らず、認証を通った後の 400 まで確認。
+        let req = session_request(
+            "GET",
+            &format!("/api/v1/ingest/{id}/stream"),
+            Some(token),
+            None,
+        );
+        assert_eq!(session_call(&lan, req).await.0, ws);
+    }
+}

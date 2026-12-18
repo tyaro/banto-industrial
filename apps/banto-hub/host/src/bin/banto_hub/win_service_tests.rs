@@ -344,13 +344,11 @@ impl Fixture {
     }
 
     fn program(&self) -> HubProgram {
-        self.program_binding("127.0.0.1")
+        self.program_on_port(0)
     }
 
-    /// `bind` で待ち受ける Hub の本体（`0.0.0.0` なら、ローカル管理モードのままの新しい設定 DB を
-    /// 開いた後に `UnsafeLocalAdminBind` で起動が失敗する）。
-    fn program_binding(&self, bind: &str) -> HubProgram {
-        let bind = bind.to_string();
+    /// 起動失敗の試験では、設定 DB を開いた後に使用中のポートで失敗させる。
+    fn program_on_port(&self, port: u16) -> HubProgram {
         let paths = self.paths.clone();
         let read = self.stored.clone();
         let write = self.stored.clone();
@@ -360,8 +358,8 @@ impl Fixture {
                 let config = HubConfig {
                     drivers: crate::hub_drivers(),
                     db_path: paths.db_path.to_string_lossy().into_owned(),
-                    port_override: Some(0),
-                    bind_override: Some(bind.clone()),
+                    port_override: Some(port),
+                    bind_override: Some("127.0.0.1".to_string()),
                     data_dir_override: Some(paths.data_dir.clone()),
                     profile_id: paths.profile_id.clone(),
                     host_kind: HubHostKind::Service,
@@ -661,7 +659,8 @@ fn a_leftover_task_keeps_the_profile_tight_with_5() {
 #[test]
 fn a_hub_start_failure_relaxes_back_with_3() {
     let fx = Fixture::new("start-fail", loose(), None);
-    let running = spawn(fx.program_binding("0.0.0.0"));
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let running = spawn(fx.program_on_port(holder.local_addr().unwrap().port()));
     assert_eq!(running.join(), Some(ServiceExit::Specific(3)));
     let lines = fx.lines();
     assert!(has(&lines, "起動に失敗しました"), "{lines:#?}");
@@ -674,7 +673,8 @@ fn a_hub_start_failure_relaxes_back_with_3() {
 #[test]
 fn a_hub_start_failure_with_an_unclosed_db_keeps_the_profile_tight_with_5() {
     let fx = Fixture::new("start-fail-db", loose(), None);
-    let program = fx.program_binding("0.0.0.0");
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let program = fx.program_on_port(holder.local_addr().unwrap().port());
     program.fake_db_not_closed.store(true, Ordering::SeqCst);
     let running = spawn(program);
     assert_eq!(running.join(), Some(ServiceExit::Specific(5)));
@@ -939,7 +939,7 @@ fn describe_start_failure_reports_profile_lock_with_unknown_owner() {
 
 #[test]
 fn describe_start_failure_reports_generic_code_for_other_start_errors() {
-    let err = HubStartError::UnsafeLocalAdminBind("test diagnostic message".to_string());
+    let err = HubStartError::Tls("test diagnostic message".to_string());
 
     let (exit_code, message) = describe_start_failure(&err);
 

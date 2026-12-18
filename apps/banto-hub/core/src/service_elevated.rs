@@ -84,9 +84,8 @@
 //! 2アクションは実行前に何が起きるかを表示し、y/N の確認を求める
 //! （[`windows_impl::confirm`]）- 既存の慣習からは外れるが、「パスワード
 //! 再設定」「認証を外す」という取り返しにくい操作の性質上、実装指示が
-//! 明示的に要求している。`revert-to-local-admin`はさらに「復帰後は
-//! loopback バインドでないと次回起動できなくなる」（制約1が再び効く）
-//! ことも確認プロンプトの前に警告表示する。
+//! 明示的に要求している。`revert-to-local-admin` は復帰後の管理に同じ PC からの
+//! loopback 接続が必要になることも確認プロンプトの前に警告表示する。
 //!
 //! **profile-id の扱い**: 両アクションとも末尾に任意の`[profile-id]`引数を
 //! 取り、省略時は`grant-profile-acl`と同じく
@@ -784,7 +783,7 @@ pub async fn revert_to_local_admin_with_audit(
             entity_id: None,
             detail: Some(serde_json::json!({
                 "via": "banto-hub-elev.exe",
-                "note": "ロックダウン済み→ローカル管理モードへ復帰（要 loopback バインド）",
+                "note": "ロックダウン済み→ローカル管理モードへ復帰（管理には loopback 接続が必要）",
             })),
             // REST 経由の操作は`crate::rest`が一律`"rest"`を使うが、これは
             // 別プロセス・UAC 昇格経由の操作なので区別できる値にする
@@ -1022,9 +1021,8 @@ fn reset_password_action(username: &str, profile_id: Option<&str>) -> Result<(),
     })
 }
 
-/// [`ElevatedAction::RevertToLocalAdmin`]の本体。実行前に「認証が不要に
-/// なる」「loopback バインドでないと次回起動できなくなる」（§5.6 制約1が
-/// 再び効く）ことを警告表示して確認を求め、承諾されたら
+/// [`ElevatedAction::RevertToLocalAdmin`]の本体。復帰後の管理操作の
+/// 条件を警告表示して確認を求め、承諾されたら
 /// [`revert_to_local_admin_with_audit`]を呼ぶ（`actor`は
 /// [`windows_impl::current_user_name`]で解決したローカル OS ユーザー名 -
 /// モジュール doc「監査ログ」節参照）。
@@ -1038,14 +1036,11 @@ fn revert_to_local_admin_action(profile_id: Option<&str>) -> Result<(), Elevated
         paths.profile_id
     );
     println!(
-        "banto-hub-elev: 警告: 復帰後は管理 UI / 管理 REST のログインが不要になります。\
-         改造・再設定以外の目的では実行しないでください。"
+        "banto-hub-elev: 警告: 復帰後の管理操作はこの PC からの loopback 接続（127.0.0.1 等）に限り、\
+         ログインが不要になります。改造・再設定以外の目的では実行しないでください。"
     );
     println!(
-        "banto-hub-elev: 警告: 復帰後も server.bind / BANTO_BIND が loopback（127.0.0.1 等）\
-         でないままだと、次回起動時に banto-hub は起動を拒否します\
-         （docs/hub/tag-server-design.md §5.6 制約1）。先に loopback へ変更するか、\
-         復帰直後に変更してください。"
+        "banto-hub-elev: LAN 配信を続ける場合も、管理用に loopback 接続できる設定を確認してください。"
     );
     if !windows_impl::confirm("本当にローカル管理モードへ戻しますか？")? {
         return Err(ElevatedError::ConfirmationDeclined);

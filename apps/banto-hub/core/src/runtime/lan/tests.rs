@@ -107,18 +107,31 @@ async fn access_checks_and_failed_start_drop_the_socket() {
         .await
         .unwrap();
     let addr = pending.bound.local_addr();
-    assert!(pending.authorize(false, "127.0.0.1").is_err());
-    assert!(pending.authorize(true, "0.0.0.0").is_err());
-    assert!(pending.authorize(true, "localhost").is_err());
-    pending.authorize(true, "127.0.0.1").unwrap();
+    assert!(pending.authorize("0.0.0.0").is_err());
+    assert!(pending.authorize("localhost").is_err());
+    pending.authorize("127.0.0.1").unwrap();
     pending.checked.not_after_unix = now() - 1;
-    assert!(pending.authorize(true, "127.0.0.1").is_err());
+    assert!(pending.authorize("127.0.0.1").is_err());
     drop(pending);
     let (mut config, _) = files(dir.path(), now());
     config.listen.set_port(addr.port());
-    let result = HubRuntime::start_configured(hub(dir.path()), None, Some(config)).await;
-    assert!(matches!(result,Err(HubStartError::Tls(message)) if message.contains("ロックダウン")));
+    let mut invalid_plain = hub(dir.path());
+    invalid_plain.bind_override = Some("localhost".into());
+    let result = HubRuntime::start_configured(invalid_plain, None, Some(config)).await;
+    assert!(matches!(result,Err(HubStartError::Tls(message)) if message.contains("loopback IP")));
     TcpListener::bind(addr).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_admin_can_start_lan_tls_with_loopback_plain_listener() {
+    let dir = TempDir::new("hub-lan-local-admin");
+    let (config, _) = files(dir.path(), now());
+    let running = HubRuntime::start_configured(hub(dir.path()), None, Some(config))
+        .await
+        .unwrap();
+    assert!(running.local_addr().ip().is_loopback());
+    assert!(running.lan_tls_local_addr().unwrap().ip().is_loopback());
+    running.shutdown().await;
 }
 
 async fn request(

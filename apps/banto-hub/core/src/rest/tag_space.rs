@@ -1341,6 +1341,12 @@ async fn require_tag_space_auth(
                 api_key_rejection_response(rejection)
             }
         }
+    } else if req
+        .extensions()
+        .get::<super::local_admin::ApiKeyOnly>()
+        .is_some()
+    {
+        forbidden_response()
     } else {
         // banto v1.7.0 #204: セッション token もアカウントと照合する
         // （`require_session` と同じ判断: 失効は 401、DB が

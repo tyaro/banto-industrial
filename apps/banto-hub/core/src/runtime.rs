@@ -5,7 +5,7 @@
 //! この lib クレート（`banto_hub_core`）の再利用可能ランタイムへ抽出した
 //! もの。
 //! I6: LAN TLS は明示指定時だけ別の証明書で起動する。DB を開く前に bind し、
-//! ロックダウンと平文の loopback 限定を確認してから通常のルーターを提供する。
+//! 平文の loopback IP 限定と証明書の有効期限を確認してから通常のルーターを提供する。
 //!
 //! [`HubRuntime::start`] はコンソールモード（`bin/banto-hub.rs`が唯一の
 //! 起動経路であることは変わらない - 設計 §3.1）と Windows サービスモード
@@ -394,12 +394,6 @@ pub enum HubStartError {
     /// - `settings`テーブルへのアクセス自体が壊れているのと同種の異常）。
     #[error("banto-hub: ローカル管理モード/ロックダウン状態の読み取りに失敗しました: {0}")]
     LocalAdmin(BantoError),
-    /// ローカル管理モードとロックダウン（設計 §5.6 制約1）:
-    /// `crate::local_admin::enforce_loopback_when_local_admin`が非
-    /// loopback バインド + 未ロックダウンを検出した - 起動そのものを
-    /// 拒否する（メッセージ自体に対処法を含む、同関数の doc comment参照）。
-    #[error("{0}")]
-    UnsafeLocalAdminBind(String),
     /// #623 PR2a のレビュー（P1）: 設定 DB を開いた後に起動が失敗し（中身は元の失敗）、続く
     /// pool の close も [`DB_CLOSE_TIMEOUT`] のうちに終わらなかった（返らない接続が残って
     /// いる）。停止の [`HubShutdownReport::db_closed`] が `false` のときと同じで、設定 DB の
@@ -876,9 +870,7 @@ impl HubRuntime {
             .await
             .map_err(HubStartError::LocalAdmin)?;
         if let Some(pending) = &mut lan_tls {
-            pending
-                .authorize(local_admin.is_locked_down(), &bind)
-                .map_err(HubStartError::Tls)?;
+            pending.authorize(&bind).map_err(HubStartError::Tls)?;
         }
         identity::check_startup(
             registered,
@@ -888,20 +880,13 @@ impl HubRuntime {
         )
         .map_err(HubStartError::LocalAdmin)?;
 
-        // 制約1（設計 §5.6）: 非 loopback バインド（`bind`が`0.0.0.0`等）
-        // かつ未ロックダウンの構成は起動そのものを拒否する -
-        // `crate::local_admin::enforce_loopback_when_local_admin`の
-        // doc comment参照。**`HubRuntime::start`はコンソール
-        // （`bin/banto-hub.rs`）・Windows サービス（`win_service.rs`）・
-        // デスクトップシェル（`apps/banto-hub/src-tauri`）の全ホストが
-        // 唯一経由するこの1箇所**（このモジュール doc「起動シーケンス」・
-        // `HubRuntime::start`自身の doc comment参照）なので、ここに置くだけで
-        // 実装指示が名指しした`bin/banto-hub.rs`の起動経路を含む全ホストに
-        // 確実に効く - ホスト側の env 読み取り（`build_hub_config_from_env`
-        // 等）にこのチェックを置いてしまうと、ホストを追加・変更するたびに
-        // 個別にガードし直す必要が生まれ、抜け道になり得る。
-        crate::local_admin::enforce_loopback_when_local_admin(&bind, local_admin.is_locked_down())
-            .map_err(HubStartError::UnsafeLocalAdminBind)?;
+        if let Some(warning) = crate::local_admin::lan_delivery_warning(
+            &bind,
+            lan_tls.is_some(),
+            local_admin.is_locked_down(),
+        ) {
+            log_line(warning);
+        }
 
         // 起動ログへの警告（実装指示5・設計 §5.6「未ロックダウンの間は…
         // 起動ログにも出す」）: 未ロックダウンで起動したときは、ローカル管理
@@ -1162,18 +1147,21 @@ impl HubRuntime {
             auth.clone(),
             events.clone(),
         );
+        let local = local_admin.state();
         let (issuer_routes, lan_participants) = match issuer {
             Some(role) => {
                 let (all, participants) =
                     identity::routes(role, audit.clone(), auth.clone(), local_admin.state());
                 (
                     Some(with_hub_security_headers(all)),
-                    Some(with_hub_security_headers(participants)),
+                    Some(with_hub_security_headers(
+                        crate::rest::with_local_admin_boundary(participants, local.clone()),
+                    )),
                 )
             }
             None => (None, None),
         };
-        let app = with_hub_security_headers(
+        let app = with_hub_security_headers(crate::rest::with_local_admin_boundary(
             api_router_with_controller(
                 users,
                 audit,
@@ -1195,7 +1183,8 @@ impl HubRuntime {
             .layer(axum::Extension(opcua.clone()))
             .merge(opcua_admin)
             .merge(static_router::<FrontendAssets>()),
-        );
+            local,
+        ));
         let app = match &lan_tls {
             Some(pending) => app.layer(axum::Extension(pending.status.clone())),
             None => app,
@@ -2545,8 +2534,8 @@ mod tests {
     /// #623 PR2a のレビュー（P2）: Guarded の profile で、設定 DB を開いた後に起動が失敗した
     /// ら、`Err` が返った時点で接続も握りも残っていない（本体・`-wal`・`-shm` を消せる。
     /// PERSIST_WAL の接続が開いたままなら `-wal` は消せない）。`legacy` なら DB の初期化の
-    /// 中（旧形式の DB → `LegacyDatabase`）、でなければ初期化の後（ローカル管理モードのまま
-    /// 非 loopback に bind → `UnsafeLocalAdminBind`）で失敗させる。
+    /// 中（旧形式の DB → `LegacyDatabase`）、でなければ初期化の後
+    /// （使用中の loopback ポート → `ServerStart`）で失敗させる。
     #[cfg(windows)]
     async fn guarded_start_failure_releases_the_db(id: &str, legacy: bool) -> HubStartError {
         let (err, files, _dir) = guarded_start_failure(id, legacy, false).await;
@@ -2591,11 +2580,12 @@ mod tests {
                 .final_path()
                 .join(format!("{DB_FILE_NAME}{suffix}"))
         });
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a port");
         let config = HubConfig {
             drivers: crate::test_support::test_drivers(),
             db_path: db.to_string_lossy().into_owned(),
-            port_override: Some(0),
-            bind_override: Some(if legacy { "127.0.0.1" } else { "0.0.0.0" }.to_string()),
+            port_override: Some(holder.local_addr().unwrap().port()),
+            bind_override: Some("127.0.0.1".to_string()),
             data_dir_override: Some(dirs.data.path().to_path_buf()),
             profile_id: id.to_string(),
             host_kind: HubHostKind::Console,
@@ -2631,7 +2621,7 @@ mod tests {
         assert!(err.db_left_open(), "{err:?}");
         match &err {
             HubStartError::DbLeftOpen(inner) => assert!(
-                matches!(**inner, HubStartError::UnsafeLocalAdminBind(_)),
+                matches!(**inner, HubStartError::ServerStart { .. }),
                 "{inner:?}"
             ),
             other => panic!("DbLeftOpen のはず: {other:?}"),
@@ -2837,10 +2827,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guarded_start_failure_after_db_init_releases_the_db() {
         let err = guarded_start_failure_releases_the_db("fail-after", false).await;
-        assert!(
-            matches!(err, HubStartError::UnsafeLocalAdminBind(_)),
-            "{err:?}"
-        );
+        assert!(matches!(err, HubStartError::ServerStart { .. }), "{err:?}");
     }
 
     /// #947（banto ADR-0035 §9、tyaro/banto#981）: Hub の終了は、作り直しで前に止めた待ち受けの
@@ -5030,57 +5017,7 @@ Host: {addr}
         }
     }
 
-    /// ローカル管理モードとロックダウン（設計 §5.6 制約1・2026-08-30 オーナー決定）:
-    /// 非 loopback バインド（`0.0.0.0`）+ 未ロックダウン（フラグ未設定の
-    /// フレッシュ DB）は`HubRuntime::start`が起動そのものを拒否する -
-    /// `HubStartError::UnsafeLocalAdminBind`で、DB を開いた後に検出
-    /// されるが、`banto_server::start`（実バインド）より前に短絡する
-    /// （このテストは`local_addr`を一切呼ばずに`Err`を確認することで、
-    /// 実際にソケットを bind していないことを間接的に裏付ける）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn start_rejects_non_loopback_bind_when_not_locked_down() {
-        let dir = crate::test_support::TempDir::new("hub-runtime-local-admin-reject");
-        let db_path = dir
-            .path()
-            .join("registry.sqlite3")
-            .to_string_lossy()
-            .into_owned();
-        let data_dir = dir.path().join("data");
-
-        let config = HubConfig {
-            drivers: crate::test_support::test_drivers(),
-            db_path,
-            port_override: Some(0),
-            bind_override: Some("0.0.0.0".to_string()),
-            data_dir_override: Some(data_dir),
-            profile_id: "test-local-admin-reject".to_string(),
-            host_kind: HubHostKind::Console,
-            skip_profile_lock: true,
-            default_tls: None,
-        };
-
-        match HubRuntime::start(config).await {
-            Err(HubStartError::UnsafeLocalAdminBind(message)) => {
-                assert!(message.contains("loopback"));
-            }
-            Err(other) => panic!("expected UnsafeLocalAdminBind, got: {other}"),
-            Ok(hub) => {
-                hub.shutdown().await;
-                panic!(
-                    "expected HubRuntime::start to refuse a non-loopback bind while \
-                     not locked down"
-                );
-            }
-        }
-    }
-
-    /// ローカル管理モードとロックダウン（設計 §5.6 制約1）: loopback バインド
-    /// （`127.0.0.1`）+ 未ロックダウン（フレッシュ DB）は制約1に抵触しない
-    /// ため、通常どおり起動できる - ローカル管理は「Hub が動いている機械の前」
-    /// （loopback）で行う前提なので、これが許可される唯一の未ロックダウン
-    /// 構成。`start_local_addr_then_shutdown_round_trip`と実質同じ前提
-    /// （フレッシュ DB = 未ロックダウン）だが、このテストは名前と doc
-    /// comment でこの安全制約の「許可される側」を明示的に固定する。
+    /// 未ロックダウンでも既定の loopback で起動できる。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_succeeds_with_loopback_bind_when_not_locked_down() {
         let dir = crate::test_support::TempDir::new("hub-runtime-local-admin-allow");

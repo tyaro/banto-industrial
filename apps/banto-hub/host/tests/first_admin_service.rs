@@ -5,11 +5,10 @@
 //! 上流の `0015_auth_mode_defaults.sql` は、新しい DB に `auth.disabled = true`
 //! （ログインなし・`admin`）を入れる。Hub はこの設定を読まない（`AuthState` は banto の
 //! 既定のログイン必須のまま）。新しい DB はローカル管理モード（`commissioning.locked_down` が
-//! 未設定）で、ローカル管理は loopback の bind でしか起動できない（`enforce_loopback_when_local_admin`）。
+//! 未設定）で、管理操作はこの PC からの loopback 接続に限る。
 //! ここで確かめること:
 //!
-//! 1. `create-admin` の前: LAN の bind（`0.0.0.0`）では起動を断り、文言が `create-admin` を
-//!    案内する。loopback の bind では起動し、資格情報なしの要求（管理 REST・`/mcp`・
+//! 1. `create-admin` の前: 資格情報なしの要求（管理 REST・`/mcp`・
 //!    WebSocket の `/api/v1/stream`）は 401、組み込みの `admin` でもログインできない。
 //!    loopback の peer だけがローカル管理の grant を受け取れ、その grant は本番の `AuthState` の
 //!    経路で ui-settings を読み書きできる（§6 の 2）。
@@ -17,13 +16,9 @@
 //!    `build_hub_config_from_env(HubHostKind::Console, ..)` → `run_create_admin`）は、
 //!    何も書かずに失敗する。
 //! 3. 止めてからの `create-admin` の後: 起動するとローカル管理の grant は閉じ（loopback からも
-//!    403）、資格情報なしの要求は 401、作った管理者ではログインできる。LAN の bind の
-//!    起動も断られなくなる（ロックダウン済み）。
+//!    403）、資格情報なしの要求は 401、作った管理者ではログインできる。
 //!
-//! 実際の待ち受けは 127.0.0.1 だけ（LAN の bind で待ち受けると Windows のファイアウォールの
-//! 確認が出うるので、LAN の bind は「断られる」側だけを本当に起動し、ロックダウン後の LAN の
-//! bind は起動の検査の関数で確かめる）。loopback の peer でさえ通らないものは、LAN の peer
-//! でも通らない（ローカル管理の grant の LAN の peer の拒否は `banto-hub-core` の
+//! 実際の待ち受けは 127.0.0.1 だけ（LAN の peer への grant 発行拒否は `banto-hub-core` の
 //! `rest::tests::local_admin` が確かめる）。
 //!
 //! env（`BANTO_HUB_ROOT` など）を書き換えるので、このファイルの試験は 1 本にまとめる
@@ -37,7 +32,7 @@ use std::path::Path;
 use banto_hub_core::first_admin::{run_create_admin, NewAdmin};
 use banto_hub_core::profile_lock::HubHostKind;
 use banto_hub_core::profile_paths::build_hub_config_from_env;
-use banto_hub_core::runtime::{HubConfig, HubRuntime, HubStartError};
+use banto_hub_core::runtime::{HubConfig, HubRuntime};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -46,11 +41,11 @@ const ADMIN: &str = "owner";
 const PASSWORD: &str = "password123";
 
 /// サービス・CLI が読む env を、この試験の一時の root に向ける（ほかの env は外す）。
-fn point_env_at(root: &Path, bind: &str) {
+fn point_env_at(root: &Path) {
     std::env::set_var("BANTO_HUB_ROOT", root);
     std::env::set_var("BANTO_HUB_PROFILE", PROFILE_ID);
     std::env::set_var("PORT", "0");
-    std::env::set_var("BANTO_BIND", bind);
+    std::env::set_var("BANTO_BIND", "127.0.0.1");
     for key in [
         "BANTO_DB",
         "BANTO_HUB_DATA",
@@ -214,24 +209,16 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
     let root = dir.path().join("root");
 
     // --- 1. create-admin の前 ---------------------------------------------------------
-    // LAN の bind は起動を断る（DB は開いて migration を当てるが、待ち受けない）。
-    point_env_at(&root, "0.0.0.0");
+    point_env_at(&root);
     let config = service_config();
     let db_path = config.db_path.clone();
     assert!(
         Path::new(&db_path).starts_with(&root),
         "the service DB lives in the profile: {db_path}"
     );
-    match HubRuntime::start(config).await {
-        Err(HubStartError::UnsafeLocalAdminBind(message)) => {
-            assert!(message.contains("create-admin"), "{message}");
-        }
-        Err(other) => panic!("expected UnsafeLocalAdminBind, got: {other}"),
-        Ok(hub) => {
-            hub.shutdown().await;
-            panic!("a new DB must not start on a LAN bind");
-        }
-    }
+    let hub = HubRuntime::start(config)
+        .await
+        .expect("a new DB starts on a loopback bind");
 
     // 新しい DB は 0015 で `auth.disabled = true`（ログインなし）・ローカル管理モード。
     let pool = open_db(&db_path).await;
@@ -242,11 +229,6 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
     assert_eq!(settings_row(&pool, "commissioning.locked_down").await, None);
     pool.close().await;
 
-    // loopback の bind では起動する。
-    point_env_at(&root, "127.0.0.1");
-    let hub = HubRuntime::start(service_config())
-        .await
-        .expect("a new DB starts on a loopback bind");
     let addr = hub.local_addr();
     assert!(addr.ip().is_loopback(), "{addr}");
     assert_closed_without_credentials(addr, "before create-admin").await;
@@ -316,10 +298,6 @@ async fn a_new_db_stays_closed_to_the_network_until_create_admin_and_then_requir
         Some("false")
     );
     pool.close().await;
-    // ロックダウン済みなので、LAN の bind も起動の検査を通る（実際には待ち受けない。
-    // モジュール doc）。
-    banto_hub_core::local_admin::enforce_loopback_when_local_admin("0.0.0.0", true)
-        .expect("a locked-down DB may start on a LAN bind");
 
     let hub = HubRuntime::start(service_config())
         .await
