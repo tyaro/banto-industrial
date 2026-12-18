@@ -71,7 +71,7 @@ const LOCKED_DOWN_PORT = 8802;
 const LOCKED_DOWN_BASE_URL = `http://127.0.0.1:${LOCKED_DOWN_PORT}`;
 
 // banto v8 追従: **ローカル管理モード専用の 3 台目**。`create-admin` を通さずに起動した
-// 新しい DB の Hub はローカル管理モード（loopback だけ・ログインなしの admin の grant）で
+// 新しい DB の Hub はローカル管理モード（管理操作と grant 発行は loopback 接続限定）で
 // 始まる。`banto-hub-lockdown-by-grant.spec.ts` が「grant で UI からアカウントを作る →
 // UI でロックダウン → ログイン画面へ」の流れを見るのに使う。8798〜8808 のどれとも
 // 衝突しない 8809。
@@ -271,8 +271,7 @@ export default defineConfig({
 			timeout: 30_000,
 			env: {
 				PORT: String(LOCKED_DOWN_PORT),
-				// create-admin でロックダウン済みだが、loopback のままでよい
-				// （ローカル管理モードの 3 台目は loopback 必須。`enforce_loopback_when_local_admin`、設計 §5.6）。
+				// ロックダウン後もテスト用サーバーはこの PC だけで待ち受ける。
 				BANTO_BIND: '127.0.0.1',
 				BANTO_DB: lockedDownDbPath,
 				// 上記 `lockedDownRoot` のコメント参照（profile 排他ロックを
@@ -285,14 +284,14 @@ export default defineConfig({
 		{
 			// banto v8 追従: ローカル管理モード専用（`chromium-local-admin` プロジェクト）。
 			// `create-admin` を通さず banto-hub を直接起動する（新しい DB の Hub は
-			// ローカル管理モードで始まり、loopback だけ・ログインなしの admin の grant）。
+			// ローカル管理モードで始まり、管理操作と grant 発行は loopback 接続限定）。
 			command: `"${bantoHubBin}"`,
 			url: LOCAL_ADMIN_BASE_URL,
 			reuseExistingServer: false,
 			timeout: 30_000,
 			env: {
 				PORT: String(LOCAL_ADMIN_PORT),
-				// ローカル管理モードなので loopback 必須。
+				// 管理操作と grant 発行を loopback 接続で確認する。
 				BANTO_BIND: '127.0.0.1',
 				BANTO_DB: localAdminDbPath,
 				BANTO_HUB_ROOT: localAdminRoot,

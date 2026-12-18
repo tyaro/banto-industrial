@@ -3,10 +3,8 @@
 	// admin-template から写した。下の「3 本の配線」）。
 	// T19 S1-d（UX-45、docs/hub/banto-hub-t19-design.md §3.6、2026-09-03）:
 	// `LocalAdminBanner`（ローカル管理モードの常時表示バナー）を撤去した
-	// （2026-09-02 オーナー決定「常時表示しない」）。安全性は損なわれない -
-	// ローカル管理モード中は非 loopback バインドが構造的に拒否される
-	// （`enforce_loopback_when_local_admin`）ため、ローカル管理の grant を出す
-	// 接続元は loopback に限られる（banto v3.0.0）。状態を知る手段は
+	// （2026-09-02 オーナー決定「常時表示しない」）。ローカル管理モード中は
+	// LAN 配信時も管理操作と grant 発行を loopback 接続に限る。状態を知る手段は
 	// `status/+page.svelte` の「サーバー状態」に事実として残した。
 	import { untrack } from 'svelte';
 	import { afterNavigate, goto, refreshAll } from '$app/navigation';
