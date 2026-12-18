@@ -2057,6 +2057,7 @@ dependencies = [
  "getrandom 0.4.3",
  "keyring",
  "libc",
+ "parquet",
  "qrcode",
  "rcgen",
  "reqwest",
