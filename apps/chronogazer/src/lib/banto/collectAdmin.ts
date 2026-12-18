@@ -1372,19 +1372,18 @@ export function collectOperationDisplay(
 }
 
 /**
- * `banto_collect::EventKind::as_str`（`crates/banto-collect/src/event.rs`）の
- * 綴り → 日本語（イベント一覧画面 `routes/(app)/events/+page.svelte` の
- * 「種類」列。#415）。**語彙を決めているのは `banto-collect`**
- * なので、知らない種類が来たら**綴りをそのまま出す**（落としも失敗もしない。
+ * 収集・しきい値（`banto_collect::EventKind`）と置き場（`banto-historian`）の
+ * 種類をイベント一覧画面の「種類」列に日本語で出す（#415）。
+ * 知らない種類が来たら**綴りをそのまま出す**（落としも失敗もしない。
  * 監査ログ画面の `actionLabel` と同じ作法）。
  *
  * `clock_regression_*` は H4（時計逆行の検出/復帰、
  * docs/improvement-plan.md）で、既存の「〜超過/〜復帰」「書き込み失敗/
  * 書き込み復帰」の命名に揃えて「時刻逆行」「時刻逆行復帰」とした。
  *
- * **Rust 側に `EventKind` の種類を足したらここも足す**（このテストは
+ * **Rust 側に種類を足したらここも足す**（このテストは
  * `EVENT_KINDS` に列挙された種類のラベル漏れを検出する。Rust の種類追加は
- * 自動では検出しないため、`EventKind` を更新したら `EVENT_KINDS` と
+ * 自動では検出しないため、種類を更新したら `EVENT_KINDS` と
  * ラベル表を両方更新する）。
  */
 const eventKindLabels: Record<string, string> = {
@@ -1400,7 +1399,10 @@ const eventKindLabels: Record<string, string> = {
 	clock_regression_entered: '時刻逆行',
 	clock_regression_cleared: '時刻逆行復帰',
 	append_failure_entered: '書き込み失敗',
-	append_failure_cleared: '書き込み復帰'
+	append_failure_cleared: '書き込み復帰',
+	abnormal_end: '異常終了',
+	archive_rewritten: 'アーカイブ再作成',
+	archive_failed: 'アーカイブ作成失敗'
 };
 
 export function eventKindLabel(kind: string): string {

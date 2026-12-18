@@ -93,6 +93,7 @@ use tokio::sync::watch;
 
 use crate::events::EventStore;
 use crate::StoreOwner;
+use store_events::StoreLog;
 
 mod cleanup;
 mod correct;
@@ -101,6 +102,7 @@ mod event_parquet;
 mod file_stamp;
 pub mod managed_dir;
 pub mod prune;
+mod store_events;
 
 pub use event_export::{event_day_state, EventDayState};
 pub use managed_dir::ManagedArchiveDir;
@@ -154,8 +156,8 @@ pub fn is_closable(date: LocalDate, cutoff: LocalDate, pinned: &[LocalDate]) -> 
 pub enum FileOutcome {
     /// 今の版と一致する有効な印がもうある。
     UpToDate,
-    /// 新しい世代を書いた。`rewritten` は、同じ元にそろった印があったのに版が合わなかった
-    /// （確定した日へ書き込みが起きた）とき。
+    /// 新しい世代を書いた。`rewritten` は、同じ名前のそろった印があり、版が変わったか
+    /// 別の id で作り直された（確定した日へ書き込みが起きた）とき。
     Exported { generation: u32, rewritten: bool },
     /// 止める合図で途中でやめた（公開していない）。
     Stopped,
@@ -258,7 +260,7 @@ async fn close_pass_in(
     close_pass_with_budget(
         place,
         data_root,
-        clock,
+        StoreLog { clock, store: None },
         pinned,
         stop,
         only,
@@ -272,12 +274,13 @@ async fn close_pass_in(
 async fn close_pass_with_budget(
     place: &DataPlace,
     data_root: Arc<dyn ArchiveDir>,
-    clock: &dyn Clock,
+    log: StoreLog<'_>,
     pinned: &[LocalDate],
     stop: &watch::Receiver<bool>,
     only: Option<&[LocalDate]>,
     correction_budget: usize,
 ) -> PassReport {
+    let clock = log.clock;
     let mut report = PassReport::default();
     let cutoff = closing_cutoff(clock);
     let place_name = place.path().display().to_string();
@@ -286,10 +289,14 @@ async fn close_pass_with_budget(
         match tokio::task::spawn_blocking(move || place.list_data_files()).await {
             Ok(Ok(files)) => files,
             Ok(Err(err)) => {
+                log.failed("value_list", "値の元一覧", serde_json::Value::Null)
+                    .await;
                 report.failed.push((place_name, err.to_string()));
                 return report;
             }
             Err(err) => {
+                log.failed("value_list", "値の元一覧", serde_json::Value::Null)
+                    .await;
                 report
                     .failed
                     .push((place_name, format!("一覧の処理が異常終了しました: {err}")));
@@ -327,8 +334,10 @@ async fn close_pass_with_budget(
                 },
                 done,
             )) => {
-                closed.extend(done);
                 if rewritten {
+                    if let Some(source) = &done {
+                        log.rewritten(&source.manifest).await;
+                    }
                     eprintln!(
                         "banto: 締めた日の時系列データファイル {name} が書き出しの後に変わっていました（確定した日への書き込み。時計の異常のしるし）。世代 {generation} として書き出し直しました"
                     );
@@ -337,6 +346,7 @@ async fn close_pass_with_budget(
                         "banto: 時系列データファイル {name} を 2 段目へ書き出しました（世代 {generation}）"
                     );
                 }
+                closed.extend(done);
                 report.exported.push((name, generation));
             }
             Ok((FileOutcome::Stopped, _)) => {
@@ -347,6 +357,15 @@ async fn close_pass_with_budget(
                 eprintln!(
                     "banto: 時系列データファイル {name} の 2 段目への書き出しに失敗しました（後でやり直します）: {err}"
                 );
+                // 元を開けない回もあるため、失敗の対象には元の id や世代を使わない。
+                log.failed(
+                    "values",
+                    &format!("値（{name}）"),
+                    serde_json::json!({
+                        "day": info.date.to_yyyymmdd(), "source": name,
+                    }),
+                )
+                .await;
                 report.failed.push((name, err));
             }
         }
@@ -358,7 +377,7 @@ async fn close_pass_with_budget(
         correct::correction_pass(
             place,
             &data_root,
-            clock,
+            log,
             &closed,
             &listed,
             stop,
@@ -574,9 +593,10 @@ async fn close_open_file(
         blocking(move || resync_marker_dirs(&*data_root, &source)).await??;
         return Ok((FileOutcome::UpToDate, Some(done)));
     }
+    // 同名でも id が違えば別の元として世代を振る。以前に締めた日への後書きではある。
     let rewritten = checked
         .iter()
-        .any(|c| c.manifest().source.same_source(&source) && c.is_complete());
+        .any(|c| c.manifest().source.file_name() == source.file_name() && c.is_complete());
     let generation = next_generation(
         &source,
         checked.iter().map(CheckedManifest::manifest),
@@ -925,6 +945,10 @@ async fn run_scheduled(
     let mut retry_at_ms: Option<i64> = None;
     let mut deferred: Vec<LocalDate> = Vec::new();
     let mut deferred_at_ms: Option<i64> = None;
+    let log = StoreLog {
+        clock: clock.as_ref(),
+        store: events.as_deref(),
+    };
     let after_ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
     loop {
         if stop.has_changed().is_err() || *stop.borrow_and_update() {
@@ -939,7 +963,16 @@ async fn run_scheduled(
             retry_after,
         ) {
             let pinned_dates = pinned().await;
-            let mut report = close_pass(&place, clock.as_ref(), &pinned_dates, &stop).await;
+            let mut report = close_pass_with_budget(
+                &place,
+                archive_root(&place),
+                log,
+                &pinned_dates,
+                &stop,
+                None,
+                correct::CORRECTION_VALUE_BUDGET,
+            )
+            .await;
             if report.stopped || stop_requested(&stop) {
                 return;
             }
@@ -973,12 +1006,14 @@ async fn run_scheduled(
         {
             // 見送った日付だけ（書き手が解放したかもしれない）。
             let pinned_dates = pinned().await;
-            let report = close_pass_for(
+            let report = close_pass_with_budget(
                 &place,
-                clock.as_ref(),
+                archive_root(&place),
+                log,
                 &pinned_dates,
                 &stop,
                 Some(&deferred),
+                correct::CORRECTION_VALUE_BUDGET,
             )
             .await;
             if report.stopped {

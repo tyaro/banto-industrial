@@ -135,7 +135,9 @@ banto-opcua-server = { workspace = true }
 # `tokio::time::pause()`（`#[tokio::test(start_paused = true)]`）で
 # **実時間を待たずに**決定的に回すため。tokio 自身の feature なので
 # Cargo.lock にノードは増えない。
-tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "test-util", "process"] }
+# H2: 強制終了した試験プロセスの再開後、一覧と日ごとの実ファイルを照合する。
+parquet = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tempfile = { workspace = true }
 # #1554 H1: 収集の試験が握ったフォルダを握り方ごとに作る補助（`banto_historian::test_support`）。

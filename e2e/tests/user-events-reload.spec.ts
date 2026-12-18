@@ -113,6 +113,19 @@ test.describe.serial('chronogazer イベント一覧の「再読み込み」（#
 		await page.close();
 	});
 
+	test('接続や項目を持たない置き場のイベントにも日本語の種類を表示する', async () => {
+		const rows = ['abnormal_end', 'archive_rewritten', 'archive_failed'].map((kind, i) => ({
+			...stubRow(3 - i, ''),
+			kind,
+			connectionKey: null
+		}));
+		await stubEvents(page, [{ rows, totalCount: rows.length, asOfId: 3 }]);
+		await page.goto('/events');
+		for (const label of ['異常終了', 'アーカイブ再作成', 'アーカイブ作成失敗']) {
+			await expect(page.getByText(label, { exact: true })).toBeVisible();
+		}
+	});
+
 	test('期間で絞り直し、件数打ち切りと欠けのある空の一覧を区別する', async () => {
 		await page.unrouteAll({ behavior: 'ignoreErrors' });
 		await page.route('**/api/collect/events*', async (route) => {

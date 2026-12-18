@@ -209,6 +209,75 @@ async fn triggers_refuse_updates_and_deletes_of_events() {
 // ---- 書く ----
 
 #[tokio::test]
+async fn archive_retries_keep_the_first_detection_across_restarts_and_still_check_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    let mut failure = event("archive:failure:source:1", T0);
+    failure.body = EventBody::new(EventCategory::Store, KIND_ARCHIVE_FAILED, T0);
+    failure.body.internal_detail = Some("private diagnostic".into());
+    store.append_store_once(&failure).await.unwrap();
+    store.close().await.unwrap();
+
+    clock.advance_ms(DAY);
+    let store = open(temp.path(), &clock).await;
+    failure.body.time_ms += DAY;
+    store.append_store_once(&failure).await.unwrap();
+    let page = store
+        .read_events(&EventFilter::default(), EventOrder::OldestFirst, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].time_ms, T0);
+    assert!(!format!("{:?}", page.events[0]).contains("private diagnostic"));
+    // 同じ種類でも通常の口では時刻が違えば衝突する。
+    assert!(matches!(
+        store.append(std::slice::from_ref(&failure)).await.unwrap()[0],
+        Err(EventRejection::Conflict { .. })
+    ));
+    failure.body.internal_detail = None;
+    assert!(matches!(
+        store.append_store_once(&failure).await,
+        Err(EventStoreError::Rejected(EventRejection::Conflict { .. }))
+    ));
+    assert_eq!(days(&store).await, versions(&[("20261218", 1)]));
+    assert_eq!(count(&store, COUNT_GAPS).await, 0);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_archive_detections_are_atomic_and_only_for_local_archive_kinds() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(temp.path(), &clock()).await;
+    let mut first = event("archive:rewrite:source:2", T0);
+    first.body = EventBody::new(EventCategory::Store, KIND_ARCHIVE_REWRITTEN, T0);
+    let mut second = first.clone();
+    second.body.time_ms += MIN;
+    let (a, b) = tokio::join!(
+        store.append_store_once(&first),
+        store.append_store_once(&second)
+    );
+    a.unwrap();
+    b.unwrap();
+    let changes: [fn(&mut NewEvent); 3] = [
+        |e| e.producer = "external".into(),
+        |e| e.body.category = EventCategory::Note,
+        |e| e.body.kind = KIND_ABNORMAL_END.into(),
+    ];
+    for change in changes {
+        let mut other = first.clone();
+        change(&mut other);
+        assert!(matches!(
+            store.append_store_once(&other).await,
+            Err(EventStoreError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(count(&store, COUNT_EVENTS).await, 1);
+    assert_eq!(days(&store).await, versions(&[("20261218", 1)]));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_resend_stays_one_event_and_different_content_is_refused() {
     let temp = tempfile::tempdir().unwrap();
     let clock = clock();

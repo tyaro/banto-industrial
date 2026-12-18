@@ -1987,6 +1987,8 @@ mod tests {
     use banto_tags::{CollectionGroupInput, PlcConnectionInput, TagInput};
     use std::time::Instant;
 
+    mod event_acceptance;
+
     fn config(dir: &Path, listen: EngineListen) -> EngineConfig {
         let db_path = dir.join("chronogazer.sqlite3");
         EngineConfig {
@@ -2674,7 +2676,7 @@ mod tests {
 
     /// レジストリに「シミュレータの Modbus TCP 接続 1 / グループ 1 / タグ 1」を
     /// 入れる（`tests/collect_roundtrip.rs` の `register` と同じ形）。
-    async fn register_modbus(pool: &DbPool, port: u16) {
+    async fn register_modbus(pool: &DbPool, port: u16) -> i64 {
         let conn = PlcConnectionService::new(pool.clone())
             .create(PlcConnectionInput {
                 name: "engine-sim".to_string(),
@@ -2728,7 +2730,8 @@ mod tests {
                 expected_revision: None,
             })
             .await
-            .expect("タグ");
+            .expect("タグ")
+            .id
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

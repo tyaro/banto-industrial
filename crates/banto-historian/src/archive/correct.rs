@@ -124,6 +124,7 @@ use banto_tarchive::{read_raw_rows, ArtifactEntry, ArtifactKind, RawRead, RawRea
 use banto_tstore::{Clock, DataPlace, LocalDate, TsReader, TsSnapshot};
 use tokio::sync::watch;
 
+use super::store_events::{digest, source_target, StoreLog};
 use super::{
     blocking, ensure_marker_dir, open_marker_dir, raw_groups, read_markers_where,
     resync_marker_dirs, source_of, stop_requested, to_raw_rows, PassReport, ARCHIVE_DIR,
@@ -139,7 +140,7 @@ pub(super) struct ClosedSource {
     /// tstore のファイル名。
     name: String,
     /// 有効な元ごとの印（範囲と版）。
-    manifest: Manifest,
+    pub(super) manifest: Manifest,
     /// 印の版を今の版とした tstore のファイル（補正の印の有効の判定に渡す）。
     file: TstoreFile,
 }
@@ -312,19 +313,26 @@ enum GroupOutcome {
 /// 前の補正の印からの作り直しの中身（モジュール冒頭の 6）。
 struct Rewrite {
     previous: String,
-    changed: Vec<String>,
-    added: Vec<String>,
+    changed: Vec<SourceRef>,
+    added: Vec<SourceRef>,
 }
 
 impl Rewrite {
     /// ログの「版の変わった元」「新しく加わった元」（あるものだけ）。
     fn details(&self) -> String {
+        let labels = |sources: &[SourceRef]| {
+            sources
+                .iter()
+                .map(source_label)
+                .collect::<Vec<_>>()
+                .join("・")
+        };
         let mut out = String::new();
         if !self.changed.is_empty() {
-            out.push_str(&format!("、版の変わった元: {}", self.changed.join("・")));
+            out.push_str(&format!("、版の変わった元: {}", labels(&self.changed)));
         }
         if !self.added.is_empty() {
-            out.push_str(&format!("、新しく加わった元: {}", self.added.join("・")));
+            out.push_str(&format!("、新しく加わった元: {}", labels(&self.added)));
         }
         out
     }
@@ -332,6 +340,13 @@ impl Rewrite {
     /// 確定した日への書き込みの形か。
     fn is_late_write(&self) -> bool {
         !self.changed.is_empty() || !self.added.is_empty()
+    }
+
+    fn affected(&self, source: &SourceRef) -> bool {
+        self.changed
+            .iter()
+            .chain(&self.added)
+            .any(|s| s.same_source(source))
     }
 }
 
@@ -374,13 +389,14 @@ fn merged_cells<'a>(inputs: impl IntoIterator<Item = (&'a RawGroup, &'a [RawRow]
 pub(super) async fn correction_pass(
     place: &DataPlace,
     data_root: &Arc<dyn ArchiveDir>,
-    clock: &dyn Clock,
+    log: StoreLog<'_>,
     closed: &[ClosedSource],
     listed: &[String],
     stop: &watch::Receiver<bool>,
     value_budget: usize,
     report: &mut PassReport,
 ) {
+    let clock = log.clock;
     if closed.is_empty() {
         return;
     }
@@ -395,6 +411,8 @@ pub(super) async fn correction_pass(
                 eprintln!(
                     "banto: 補正の集計の元の一覧（tstore の消えた元の印）を読めません（後でやり直します）: {err}"
                 );
+                log.failed("correction_list", "補正の元一覧", serde_json::Value::Null)
+                    .await;
                 report.failed.push((ARCHIVE_DIR.to_string(), err));
                 return;
             }
@@ -404,6 +422,13 @@ pub(super) async fn correction_pass(
     // 掛かる組は下で見送り、組ごとには重ねて載せない。ほかの組は続ける）。
     for unknown in &archived.unknown {
         eprintln!("banto: {}", unknown.reason);
+        // 読めない印の名前は正しい形式とは限らないので、そのまま公開しない。
+        log.failed(
+            "correction_source",
+            "補正の元の印",
+            serde_json::json!({"marker_hash":digest(&unknown.name)}),
+        )
+        .await;
         report
             .failed
             .push((unknown.name.clone(), unknown.reason.clone()));
@@ -484,13 +509,22 @@ pub(super) async fn correction_pass(
         };
         // 2. 印だけの元と tstore のある元の組は確定した日への書き込み（有効な印があれば出さない）。
         if let Some(note) = &late_write {
-            if !matches!(outcome, Ok(GroupOutcome::UpToDate)) {
+            if !matches!(outcome, Ok(GroupOutcome::UpToDate | GroupOutcome::Stopped)) {
                 eprintln!("banto: 確定した日への書き込みがありました（時計の異常のしるし）。{label}: {note}");
+                for member in members.iter().filter(|m| m.closed.is_some()) {
+                    log.rewritten(member.manifest).await;
+                }
             }
         }
         match outcome {
             Ok(GroupOutcome::UpToDate) => report.corrections_up_to_date += 1,
             Ok(GroupOutcome::Written { file_name, rewrite }) => {
+                // 印だけの元との重なりは上で記録した。通常の初回の重なりは後書きに含めない。
+                if let Some(change) = rewrite.as_ref().filter(|_| late_write.is_none()) {
+                    for member in members.iter().filter(|m| change.affected(m.source())) {
+                        log.rewritten(member.manifest).await;
+                    }
+                }
                 match &rewrite {
                     Some(rewrite) if rewrite.is_late_write() => eprintln!(
                         "banto: 確定した日への書き込みがありました（時計の異常のしるし）。{label} の補正の集計を作り直しました（{file_name}。前の補正の印 {} から{}）",
@@ -517,6 +551,17 @@ pub(super) async fn correction_pass(
             }
             Err(err) => {
                 eprintln!("banto: {label} の補正の集計に失敗しました（後でやり直します）: {err}");
+                let mut sources: Vec<_> =
+                    members.iter().map(|m| source_target(m.manifest)).collect();
+                sources.sort_by_cached_key(|source| source.to_string());
+                log.failed(
+                    "correction",
+                    "補正の集計",
+                    serde_json::json!({
+                        "sources": sources, "group_hash": digest(plan.group_key),
+                    }),
+                )
+                .await;
                 report.failed.push((label, err));
             }
         }
@@ -842,10 +887,10 @@ fn rewrite_of(previous: &CorrectionManifest, members: &[Known<'_>]) -> Rewrite {
     for member in members {
         match previous.records(member.source()) {
             Some(recorded) if !member.version().is_at(&recorded.source_version) => {
-                changed.push(source_label(member.source()));
+                changed.push(member.source().clone());
             }
             Some(_) => {}
-            None => added.push(source_label(member.source())),
+            None => added.push(member.source().clone()),
         }
     }
     Rewrite {

@@ -60,10 +60,8 @@ import {
 } from './collectAdmin';
 
 /**
- * `crates/banto-collect/src/event.rs` の `EventKind::as_str` が返す全 11 種を
- * ここに列挙して固定する（#415）。このテストは `EVENT_KINDS` に列挙された
- * 種類のラベル漏れを検出する。Rust 側（`crates/banto-collect/src/event.rs`
- * の `EventKind`）の種類追加は自動では検出しないため、`EventKind` を更新したら
+ * 収集・しきい値と置き場の種類をここに列挙して固定する（#415）。
+ * Rust 側の種類追加は自動では検出しないため、種類を更新したら
  * `EVENT_KINDS` とラベル表を両方更新する。
  */
 const EVENT_KINDS = [
@@ -77,7 +75,10 @@ const EVENT_KINDS = [
 	'clock_regression_entered',
 	'clock_regression_cleared',
 	'append_failure_entered',
-	'append_failure_cleared'
+	'append_failure_cleared',
+	'abnormal_end',
+	'archive_rewritten',
+	'archive_failed'
 ] as const;
 
 const ALL_STATES: CollectorStateView[] = [
@@ -374,7 +375,7 @@ describe('collectTimeLabel', () => {
 });
 
 describe('eventKindLabel', () => {
-	it('EventKind の全 11 種にラベルがある（空文字・原文のままは無い）', () => {
+	it('収集・しきい値・置き場の全種類にラベルがある（空文字・原文のままは無い）', () => {
 		for (const kind of EVENT_KINDS) {
 			const label = eventKindLabel(kind);
 			expect(label.length).toBeGreaterThan(0);
