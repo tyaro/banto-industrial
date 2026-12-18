@@ -36,6 +36,8 @@ use std::future::Future;
 
 use banto_tstore::{DataFileInfo, DataPlace, LocalDate, PruneAction, PruneReport, TstoreError};
 
+#[cfg(feature = "alarm-http")]
+pub mod alarm_http;
 pub mod archive;
 pub mod events;
 pub mod retention;
