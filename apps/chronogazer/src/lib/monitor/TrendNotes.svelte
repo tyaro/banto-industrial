@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack, type Snippet } from 'svelte';
 	import type { TimeRange } from '@banto-industrial/trend';
+	import { isDemoBuild } from '#lib/banto/environment.js';
 	import { trendNotes, type TrendNote } from '#lib/banto/trendNotes.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import type { TrendPenInfo } from './trendLogic';
@@ -18,7 +19,9 @@
 		chart: Snippet<[TrendNote[], NoteMode, (notes: TrendNote[]) => void, PickTime | undefined]>;
 	} = $props();
 
-	let mode = $state<NoteMode>('full');
+	// Pages の模擬サーバーにメモ API はない。非表示に固定して一覧の照会も止める。
+	const demo = isDemoBuild();
+	let mode = $state<NoteMode>(demo ? 'hidden' : 'full');
 	let picking = $state(false);
 	let records = $state<TrendNote[]>([]);
 	let permission = $state(false);
@@ -240,38 +243,40 @@
 	}
 </script>
 
-<div class="tools">
-	<label>
-		メモ
-		<select bind:value={mode}>
-			<option value="full">付箋</option><option value="compact">印のみ</option><option
-				value="hidden"
-			>
-				非表示
-			</option>
-		</select>
-	</label>
-	{#if mode !== 'hidden'}
-		{#if canWrite}
-			<button type="button" aria-pressed={picking} onclick={() => (picking = !picking)}>
-				{picking ? '時刻選択をやめる' : 'メモを追加'}
+{#if !demo}
+	<div class="tools">
+		<label>
+			メモ
+			<select bind:value={mode}>
+				<option value="full">付箋</option><option value="compact">印のみ</option><option
+					value="hidden"
+				>
+					非表示
+				</option>
+			</select>
+		</label>
+		{#if mode !== 'hidden'}
+			{#if canWrite}
+				<button type="button" aria-pressed={picking} onclick={() => (picking = !picking)}>
+					{picking ? '時刻選択をやめる' : 'メモを追加'}
+				</button>
+			{/if}
+			<button type="button" disabled={!showing.length} onclick={() => show(showing)}>
+				メモ一覧（{showing.length}）
 			</button>
+			{#if picking}<span role="status">
+					グラフ上の時刻を選択。グラフで Enter を押すと中央の時刻で入力できます。
+				</span>{/if}
+			{#if more}<span role="status">
+					メモの一部だけを表示しています。時間窓を狭めてください。
+				</span>{/if}
+			{#if readError}
+				<span role="status">メモを取得できませんでした。</span>
+				<button type="button" onclick={() => reload++}>メモを再読み込み</button>
+			{/if}
 		{/if}
-		<button type="button" disabled={!showing.length} onclick={() => show(showing)}>
-			メモ一覧（{showing.length}）
-		</button>
-		{#if picking}<span role="status">
-				グラフ上の時刻を選択。グラフで Enter を押すと中央の時刻で入力できます。
-			</span>{/if}
-		{#if more}<span role="status">
-				メモの一部だけを表示しています。時間窓を狭めてください。
-			</span>{/if}
-		{#if readError}
-			<span role="status">メモを取得できませんでした。</span>
-			<button type="button" onclick={() => reload++}>メモを再読み込み</button>
-		{/if}
-	{/if}
-</div>
+	</div>
+{/if}
 
 {@render chart(showing, mode, show, picking && canWrite ? add : undefined)}
 
