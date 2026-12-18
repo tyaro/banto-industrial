@@ -97,7 +97,7 @@ CREATE TABLE event_gaps (
     from_ms        INTEGER,
     to_ms          INTEGER,
     missing_count  INTEGER,
-    -- 断った出来事の、書き手の側の id と理由（`rejected` の欠けだけ）。
+    -- 書き手の側の id（`rejected`、または id 付きの `dropped`）と、断った理由（`rejected`）。
     producer_event_id TEXT,
     detail         TEXT,
     recorded_at_ms INTEGER NOT NULL,

@@ -950,6 +950,8 @@ async fn fetch_gaps(
 
 fn read_gap(row: &SqliteRow) -> Result<EventGap, EventStoreError> {
     let reason: String = row.try_get("reason")?;
+    let reason = GapReason::parse(&reason)
+        .ok_or_else(|| EventStoreError::Corrupt(format!("欠けの理由が読めません: {reason}")))?;
     let pair = |a: &str, b: &str| -> Result<Option<(i64, i64)>, EventStoreError> {
         let (a, b): (Option<i64>, Option<i64>) = (row.try_get(a)?, row.try_get(b)?);
         Ok(a.zip(b))
@@ -957,14 +959,18 @@ fn read_gap(row: &SqliteRow) -> Result<EventGap, EventStoreError> {
     Ok(EventGap {
         gap_id: row.try_get("gap_id")?,
         producer: row.try_get("producer")?,
-        reason: GapReason::parse(&reason)
-            .ok_or_else(|| EventStoreError::Corrupt(format!("欠けの理由が読めません: {reason}")))?,
+        reason,
         first_day: read_day(row, "first_day")?,
         last_day: read_day(row, "last_day")?,
         seq: pair("from_seq", "to_seq")?,
         time_ms: pair("from_ms", "to_ms")?,
         count: row.try_get("missing_count")?,
-        producer_event_id: row.try_get("producer_event_id")?,
+        // 捨てた件数を再送するための id は内部の控えなので、外には出さない。
+        producer_event_id: if reason == GapReason::Rejected {
+            row.try_get("producer_event_id")?
+        } else {
+            None
+        },
         detail: row.try_get("detail")?,
         recorded_at_ms: row.try_get("recorded_at_ms")?,
     })

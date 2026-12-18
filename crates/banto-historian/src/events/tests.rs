@@ -38,6 +38,47 @@ fn day(yyyymmdd: &str) -> LocalDate {
     LocalDate::parse_yyyymmdd(yyyymmdd).unwrap()
 }
 
+#[tokio::test]
+async fn identified_dropped_gaps_count_separate_losses_and_retry_idempotently() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    let gap = NewGap {
+        producer: LOCAL_PRODUCER.into(),
+        reason: GapReason::Dropped,
+        range: GapRange::Time {
+            from_ms: T0,
+            to_ms: T0,
+        },
+        count: Some(2),
+    };
+    store.write_dropped_gap("first", &gap).await.unwrap();
+    // A retry after a timezone change still refers to the original loss.
+    clock.set_utc_offset_ms(-JST);
+    store.write_dropped_gap("first", &gap).await.unwrap();
+    clock.set_utc_offset_ms(JST);
+    let changed = NewGap {
+        count: Some(3),
+        ..gap.clone()
+    };
+    assert!(store.write_dropped_gap("first", &changed).await.is_err());
+    // A different batch with exactly the same times and count is another gap.
+    store.write_dropped_gap("second", &gap).await.unwrap();
+    // The pre-existing unkeyed API retains its own idempotent semantics.
+    store.write_gap(&gap).await.unwrap();
+    store.write_gap(&gap).await.unwrap();
+    let rows = store
+        .gaps_in_period(EventPeriod::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(rows.gaps.len(), 3);
+    assert!(rows
+        .gaps
+        .iter()
+        .all(|row| row.count == Some(2) && row.producer_event_id.is_none()));
+    store.close().await.unwrap();
+}
+
 fn event(id: &str, time_ms: i64) -> NewEvent {
     event_of(LOCAL_PRODUCER, id, time_ms)
 }

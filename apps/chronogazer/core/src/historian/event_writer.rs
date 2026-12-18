@@ -43,6 +43,12 @@ struct Loss {
     count: i64,
 }
 
+#[derive(Clone)]
+struct IdentifiedLoss {
+    id: String,
+    loss: Loss,
+}
+
 fn merge_loss(loss: &mut Option<Loss>, incoming: Loss) {
     match loss {
         Some(existing) => {
@@ -87,10 +93,31 @@ struct State {
     names: EventNames,
     queue: VecDeque<QueuedEvent>,
     loss: Option<Loss>,
+    pending_loss: Option<IdentifiedLoss>,
     busy: bool,
     sealed: bool,
     abandoned: bool,
     done: Option<Result<(), String>>,
+}
+
+impl State {
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty() && self.loss.is_none() && self.pending_loss.is_none()
+    }
+
+    /// Freeze the payload before the first attempt. A failed/ambiguous
+    /// commit must be retried with these same bytes; new losses accumulate
+    /// separately for the next ID.
+    fn prepare_gap(&mut self) -> Result<Option<IdentifiedLoss>, getrandom::Error> {
+        if let (None, Some(loss)) = (&self.pending_loss, self.loss) {
+            self.pending_loss = Some(IdentifiedLoss {
+                id: random_id()?,
+                loss,
+            });
+            self.loss = None;
+        }
+        Ok(self.pending_loss.clone())
+    }
 }
 
 struct Worker {
@@ -164,7 +191,7 @@ impl EventWriter {
                 if let Some(result) = &state.done {
                     return result.clone();
                 }
-                if !state.busy && state.queue.is_empty() && state.loss.is_none() {
+                if !state.busy && state.is_empty() {
                     return Ok(());
                 }
             }
@@ -189,7 +216,7 @@ impl EventWriter {
             let state = self.worker.state();
             if let Some(Err(error)) = &state.done {
                 Err(error.clone())
-            } else if state.loss.is_some() || !state.queue.is_empty() {
+            } else if !state.is_empty() {
                 Err("書き終えていない出来事または欠けがあります".into())
             } else {
                 state
@@ -221,9 +248,13 @@ impl Drop for EventWriter {
     }
 }
 
-fn new_row(event: &CollectEvent, names: &EventNames) -> Result<NewEvent, getrandom::Error> {
+fn random_id() -> Result<String, getrandom::Error> {
     let mut id = [0u8; 16];
     getrandom::fill(&mut id)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(id)))
+}
+
+fn new_row(event: &CollectEvent, names: &EventNames) -> Result<NewEvent, getrandom::Error> {
     let category = match event.kind {
         EventKind::ThresholdEntered | EventKind::ThresholdCleared => EventCategory::Threshold,
         _ => EventCategory::Collection,
@@ -244,10 +275,9 @@ fn new_row(event: &CollectEvent, names: &EventNames) -> Result<NewEvent, getrand
     body.value = event.value;
     body.limit_value = event.limit_value;
     body.internal_detail = event.detail.clone();
-    let producer_event_id = format!("{:032x}", u128::from_be_bytes(id));
     Ok(NewEvent {
         producer: LOCAL_PRODUCER.into(),
-        producer_event_id,
+        producer_event_id: random_id()?,
         body,
     })
 }
@@ -321,7 +351,7 @@ async fn run(worker: Arc<Worker>) {
             // us while the preceding events/gaps are still unconfirmed.
             let confirmed = {
                 let state = worker.state();
-                (state.queue.is_empty() && state.loss.is_none()).then(|| worker.clock.now_ms())
+                state.is_empty().then(|| worker.clock.now_ms())
             };
             if let Err(error) = worker.store.mark_alive(confirmed).await {
                 eprintln!("ChronoGazer: 出来事の稼働記録に失敗しました: {error}");
@@ -332,15 +362,15 @@ async fn run(worker: Arc<Worker>) {
             let mut state = worker.state();
             let count = state.queue.len().min(BATCH_SIZE);
             let batch: Vec<_> = state.queue.drain(..count).collect();
-            let loss = state.loss.take();
-            state.busy = !batch.is_empty() || loss.is_some();
+            let loss = state.prepare_gap();
+            state.busy = !batch.is_empty() || !state.is_empty();
             let done = !state.busy && state.sealed;
             if done {
                 state.done = Some(Ok(()));
             }
             (batch, loss, done, state.abandoned)
         };
-        if batch.is_empty() && pending_loss.is_none() {
+        if batch.is_empty() && matches!(pending_loss, Ok(None)) {
             worker.changed();
             if done {
                 if abandoned {
@@ -357,50 +387,53 @@ async fn run(worker: Arc<Worker>) {
         if !batch.is_empty() {
             write_batch(&worker, batch).await;
         }
-        if let Some(loss) = pending_loss {
-            let mut last_error = None;
-            for attempt in 0..ATTEMPTS {
-                match worker.store.write_gap(&loss.gap()).await {
-                    Ok(()) => {
-                        last_error = None;
-                        break;
-                    }
-                    Err(error) => {
-                        last_error = Some(error.to_string());
-                        if attempt + 1 < ATTEMPTS {
-                            tokio::time::sleep(RETRY_DELAY).await;
-                        }
-                    }
-                }
-            }
-            if let Some(error) = last_error {
-                eprintln!("ChronoGazer: 出来事の欠けを書き込めませんでした: {error}");
-                let (done, abandoned) = {
-                    let mut state = worker.state();
-                    merge_loss(&mut state.loss, loss);
-                    let done = state.sealed && state.queue.is_empty();
-                    if done {
-                        state.done = Some(Err(error));
-                    }
-                    (done, state.abandoned)
-                };
+        let error = match pending_loss {
+            Ok(Some(loss)) => write_loss(&worker, &loss).await.err(),
+            Ok(None) => None,
+            Err(error) => Some(error.to_string()),
+        };
+        let failed = error.is_some();
+        if let Some(error) = error {
+            eprintln!("ChronoGazer: 出来事の欠けを書き込めませんでした: {error}");
+            let (done, abandoned) = {
+                let mut state = worker.state();
+                let done = state.sealed && state.queue.is_empty();
                 if done {
-                    worker.changed();
-                    if abandoned {
-                        worker.store.close_without_mark().await;
-                    }
-                    return;
+                    state.done = Some(Err(error));
                 }
+                (done, state.abandoned)
+            };
+            if done {
+                worker.changed();
+                if abandoned {
+                    worker.store.close_without_mark().await;
+                }
+                return;
             }
         }
         worker.state().busy = false;
         worker.changed();
         // A failed gap remains a pending item. Avoid an IO retry spin even
         // when further live events keep arriving.
-        if worker.state().loss.is_some() {
+        if failed {
             tokio::time::sleep(RETRY_DELAY).await;
         }
     }
+}
+
+async fn write_loss(worker: &Worker, pending: &IdentifiedLoss) -> Result<(), String> {
+    let gap = pending.loss.gap();
+    for attempt in 0..ATTEMPTS {
+        match worker.store.write_dropped_gap(&pending.id, &gap).await {
+            Ok(()) => {
+                worker.state().pending_loss = None;
+                return Ok(());
+            }
+            Err(error) if attempt + 1 == ATTEMPTS => return Err(error.to_string()),
+            Err(_) => tokio::time::sleep(RETRY_DELAY).await,
+        }
+    }
+    unreachable!("ATTEMPTS is positive")
 }
 
 #[cfg(test)]
@@ -423,6 +456,52 @@ mod tests {
             limit_value: Some(10.0),
             detail: Some("internal".into()),
         }
+    }
+
+    #[test]
+    fn retry_retains_loss_id_and_payload_while_new_losses_accumulate() {
+        let clock = ManualClock::new(T0, 0);
+        let mut state = State {
+            loss: Some(Loss::one(T0, &clock)),
+            ..State::default()
+        };
+        let first = state.prepare_gap().unwrap().unwrap();
+        // The attempt failed, possibly after commit. A new loss arrived.
+        merge_loss(&mut state.loss, Loss::one(T0 + 1, &clock));
+        let retried = state.prepare_gap().unwrap().unwrap();
+        assert_eq!(retried.id, first.id);
+        assert_eq!(retried.loss.gap(), first.loss.gap());
+        // A successful retry clears only the frozen loss, not the new one.
+        state.pending_loss = None;
+        let next = state.prepare_gap().unwrap().unwrap();
+        assert_ne!(next.id, first.id);
+        assert_eq!(next.loss.from_ms, T0 + 1);
+        assert_eq!(next.loss.count, 1);
+    }
+
+    #[tokio::test]
+    async fn separate_overflows_at_same_timestamp_each_leave_a_gap() {
+        let temp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(T0, 0));
+        let store = Arc::new(
+            EventStore::open(&DataPlace::Path(temp.path().into()), clock.clone(), "test")
+                .await
+                .unwrap(),
+        );
+        let writer = EventWriter::spawn_with_capacity(store.clone(), clock, 0);
+        let (live, _) = broadcast::channel(8);
+        for _ in 0..2 {
+            writer.submit(threshold(T0), &live);
+            writer.drain().await.unwrap();
+        }
+        let rows = store
+            .gaps_in_period(EventPeriod::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(rows.gaps.len(), 2);
+        assert_ne!(rows.gaps[0].gap_id, rows.gaps[1].gap_id);
+        assert!(rows.gaps.iter().all(|row| row.count == Some(1)));
+        writer.finish().await.unwrap();
     }
 
     #[tokio::test]

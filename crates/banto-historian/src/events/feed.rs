@@ -64,6 +64,29 @@ impl EventStore {
         Ok(())
     }
 
+    /// 収集の待ち行列から捨てた分を、書き手が採番した id 付きで残す。
+    /// 違う id なら範囲・件数が同じでも別の欠け。同じ id と内容の送り直しは何もせず、
+    /// 同じ id で内容が変わったときは断る。id と内容は書けるまで変えなくてよい。
+    pub async fn write_dropped_gap(
+        &self,
+        loss_id: &str,
+        gap: &NewGap,
+    ) -> Result<(), EventStoreError> {
+        if loss_id.is_empty()
+            || gap.reason != GapReason::Dropped
+            || !matches!(gap.range, GapRange::Time { .. })
+        {
+            return Err(EventStoreError::InvalidInput(
+                "id 付きの欠けは、空でない id と捨てた出来事の時刻範囲が必要です".into(),
+            ));
+        }
+        let mut tx = self.begin().await?;
+        let now = super::read_clock(self.clock.as_ref())?;
+        insert_gap_with_id(&mut tx, gap, now, Some(loss_id)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 書き手の、開いている履歴（引き取りを続きから始めるため）。
     pub async fn open_feed(&self, producer: &str) -> Result<Option<FeedState>, EventStoreError> {
         let mut conn = self.pool.acquire().await?;
@@ -264,6 +287,15 @@ pub(super) async fn insert_gap(
     gap: &NewGap,
     now: Now,
 ) -> Result<(), EventStoreError> {
+    insert_gap_with_id(conn, gap, now, None).await
+}
+
+async fn insert_gap_with_id(
+    conn: &mut SqliteConnection,
+    gap: &NewGap,
+    now: Now,
+    loss_id: Option<&str>,
+) -> Result<(), EventStoreError> {
     let invalid = EventStoreError::InvalidInput;
     require_producer(conn, &gap.producer).await?;
     if gap.count.is_some_and(|count| count < 0) {
@@ -295,7 +327,7 @@ pub(super) async fn insert_gap(
         seq,
         ms,
         count: gap.count,
-        producer_event_id: None,
+        producer_event_id: loss_id,
         detail: None,
     };
     insert_gap_row(conn, &row, now).await
@@ -340,7 +372,8 @@ pub(super) const GAP_EXISTS_BY_ALL: &str = "SELECT EXISTS (SELECT 1 FROM event_g
 ///
 /// 書き手の側の id がある `rejected` の欠けは、同じ件の送り直しで日の範囲（処理した日・取り終えた日で
 /// 決まる）が変わっても 1 行のままにするため、日の範囲と件数を見ず、書き手・理由・id・詳細・出来事の
-/// 時刻だけで同じかを決める。初めに書いた範囲が残る。それ以外は全部の列で決める。
+/// 時刻だけで同じかを決める。初めに書いた範囲が残る。id 付きの `dropped` は書き手・id・理由で
+/// 同じ受け取りを引き、元の時刻範囲と件数を照合する。それ以外は全部の列で決める。
 async fn insert_gap_row(
     conn: &mut SqliteConnection,
     gap: &GapRow<'_>,
@@ -349,6 +382,29 @@ async fn insert_gap_row(
     let from_ms = gap.ms.map(|m| m.0);
     let to_ms = gap.ms.map(|m| m.1);
     let exists: bool = match gap.producer_event_id {
+        Some(id) if gap.reason == GapReason::Dropped => {
+            let same: Option<bool> = sqlx::query_scalar(
+                "SELECT COALESCE(original_from_ms, from_ms) IS ?3 \
+                     AND COALESCE(original_to_ms, to_ms) IS ?4 AND missing_count IS ?5 \
+                 FROM event_gaps WHERE producer = ?1 AND producer_event_id = ?2 AND reason = 'dropped'",
+            )
+            .bind(gap.producer)
+            .bind(id)
+            .bind(from_ms)
+            .bind(to_ms)
+            .bind(gap.count)
+            .fetch_optional(&mut *conn)
+            .await?;
+            match same {
+                Some(false) => {
+                    return Err(EventStoreError::InvalidInput(
+                        "同じ id の欠けが違う中身で既にあります".into(),
+                    ))
+                }
+                Some(true) => true,
+                None => false,
+            }
+        }
         Some(id) if gap.reason == GapReason::Rejected => sqlx::query(GAP_EXISTS_BY_EVENT_ID)
             .bind(gap.producer)
             .bind(id)
