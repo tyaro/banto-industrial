@@ -742,3 +742,35 @@ async fn lan_delivery_keeps_the_data_route_checks() {
         assert_eq!(session_call(&lan, req).await.0, expected);
     }
 }
+
+/// IPv6 の待ち受けに来た IPv4 接続でも、管理の境界と grant の判定を揃える。
+#[tokio::test]
+async fn local_admin_boundary_recognizes_ipv4_mapped_loopback() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let env = test_env_unlocked().await;
+    let app = with_local_admin_boundary(env.router, env.local);
+    for address in ["127.0.0.1:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
+        let peer = address.parse::<SocketAddr>().unwrap();
+        let (status, body) = grant_request(&app, Some(peer)).await;
+        assert_eq!(status, StatusCode::OK, "{address}");
+        let grant = body["token"].as_str().expect("grant token");
+        let local = app.clone().layer(Extension(ConnectInfo(peer)));
+        assert_eq!(
+            admin_get(&local, "/api/status", grant).await.0,
+            StatusCode::OK,
+            "{address}"
+        );
+    }
+    let remote = "[::ffff:192.168.1.20]:40000".parse::<SocketAddr>().unwrap();
+    assert_eq!(
+        grant_request(&app, Some(remote)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let lan = app.layer(Extension(ConnectInfo(remote)));
+    assert_eq!(
+        admin_get(&lan, "/api/status", &env.admin_token).await.0,
+        StatusCode::FORBIDDEN
+    );
+}

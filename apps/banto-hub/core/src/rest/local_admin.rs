@@ -146,7 +146,7 @@ async fn restrict_lan(
         || request
             .extensions()
             .get::<ConnectInfo<std::net::SocketAddr>>()
-            .is_some_and(|peer| peer.0.ip().is_loopback())
+            .is_some_and(|peer| banto_server::is_loopback_peer(peer.0))
     {
         return next.run(request).await;
     }
