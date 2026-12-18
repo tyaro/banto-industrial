@@ -45,6 +45,7 @@
 
 pub mod compute;
 pub mod finals;
+pub mod print;
 pub(crate) mod sweep;
 
 use banto_core::{BantoError, FieldError};
@@ -907,6 +908,7 @@ impl ReportService {
             return Err(not_found(id));
         };
         delete_pages_on(&mut tx, id).await?;
+        print::disable(&mut tx, id).await?;
         sqlx::query("DELETE FROM reports WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
