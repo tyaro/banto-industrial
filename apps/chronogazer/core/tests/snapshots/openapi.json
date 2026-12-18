@@ -89,6 +89,12 @@
             "format": "int64",
             "type": "integer"
           },
+          "countCapped": {
+            "type": "boolean"
+          },
+          "gapInPeriod": {
+            "type": "boolean"
+          },
           "rows": {
             "items": {
               "$ref": "#/components/schemas/CollectEventRow"
@@ -104,13 +110,21 @@
         "required": [
           "rows",
           "totalCount",
-          "asOfId"
+          "asOfId",
+          "countCapped",
+          "gapInPeriod"
         ],
         "type": "object"
       },
       "CollectEventRow": {
         "properties": {
           "connectionKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connectionName": {
             "type": [
               "string",
               "null"
@@ -137,6 +151,12 @@
             ]
           },
           "tagKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tagName": {
             "type": [
               "string",
               "null"
@@ -2105,6 +2125,12 @@
                     "format": "int64",
                     "type": "integer"
                   },
+                  "countCapped": {
+                    "type": "boolean"
+                  },
+                  "gapInPeriod": {
+                    "type": "boolean"
+                  },
                   "rows": {
                     "items": {
                       "$ref": "#/components/schemas/CollectEventRow"
@@ -2120,7 +2146,9 @@
                 "required": [
                   "rows",
                   "totalCount",
-                  "asOfId"
+                  "asOfId",
+                  "countCapped",
+                  "gapInPeriod"
                 ],
                 "type": "object"
               },
@@ -3676,6 +3704,24 @@
           {
             "in": "query",
             "name": "asOfId",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "fromMs",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "toMs",
             "required": false,
             "schema": {
               "format": "int64",

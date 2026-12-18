@@ -1228,7 +1228,7 @@ async fn a_held_folder_with_an_expected_acl_creates_and_checks_the_child() {
     let clock = clock();
     for existing in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let (_root, data) = held_data(temp.path(), banto_safe_root::Mode::Guarded);
+        let (root, data) = held_data(temp.path(), banto_safe_root::Mode::Guarded);
         let db = db_path(data.final_path());
         if existing {
             std::fs::create_dir(data.final_path().join(EVENTS_DIR)).unwrap();
@@ -1237,6 +1237,18 @@ async fn a_held_folder_with_an_expected_acl_creates_and_checks_the_child() {
             dir: data,
             expected: Some(access.clone()),
         };
+        // 本番ではエンジンより先にこの見張りを起こす（サービス起動の手順 11・12）。
+        // 前の作業の通知を吸い取り、新しい events/ の作成が DACL の変更と通知されないかを見る。
+        use banto_safe_root::mode::WatchEvent;
+        let mut watch = root.pinned().unwrap().watch_security().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match watch.wait(Duration::from_millis(500)).unwrap() {
+                WatchEvent::Timeout => break,
+                _ if std::time::Instant::now() > deadline => panic!("通知が止まらない"),
+                _ => continue,
+            }
+        }
         let opened = EventStore::open(&place, clock.clone(), "service").await;
         if existing {
             assert!(matches!(opened, Err(EventStoreError::Storage(_))));
@@ -1247,6 +1259,11 @@ async fn a_held_folder_with_an_expected_acl_creates_and_checks_the_child() {
             // 「変更」の利用者は、作った後の `events/` を所有者を変える権利では開き直せない
             // （本番は LocalSystem）ので、昇格なしではもう一度は開かない。
             store.close().await.unwrap();
+            assert_eq!(
+                watch.wait(Duration::from_millis(1500)).unwrap(),
+                WatchEvent::Timeout,
+                "events/ の作成・書き込み・正常終了で SECURITY の通知が来た"
+            );
         }
     }
 }

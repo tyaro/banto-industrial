@@ -1364,8 +1364,12 @@ pub struct CollectEventRow {
     pub kind: String,
     /// `conn:<id>`。収集エンジン全体のイベント（開始・停止）では `None`。
     pub connection_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_name: Option<String>,
     /// `tag:<id>`。`threshold_*` だけ `Some`。
     pub tag_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_name: Option<String>,
     /// `H` / `HH` / `L` / `LL`（`threshold_*` だけ）。
     pub level: Option<String>,
     /// しきい値を跨いだ値（`threshold_*` だけ）。
@@ -1389,9 +1393,8 @@ pub struct CollectEventRow {
 ///
 /// 監査ログ一覧と**違う**のは 2 点で、どちらも `GET` にしたことの帰結:
 ///
-/// * 並べ替え・絞り込みは受け取らない（`POST .../list` + `ListParams` では
-///   ないので、列名を渡す口が無い）。要るようになったら
-///   `crate::audit` と同じ `ColumnMap` + `ListParams` の形に寄せること。
+/// * 並べ替えは固定。H2 の出来事の正本は件数を 10 万件で打ち切るので、
+///   絞り込み期間を指定してそれ以前の記録を読めるようにする。
 /// * **取得件数に上限を掛ける**（[`COLLECT_EVENTS_MAX_LIMIT`]）。`?limit=` は
 ///   URL に誰でも書けるので、`limit` を素通しにすると 1 リクエストで表全体を
 ///   読み出せてしまう。`crate::audit` の `POST` は `admin` 限定だが、この口は
@@ -1409,6 +1412,8 @@ pub struct EventPage {
     pub offset: u64,
     pub limit: u64,
     pub as_of_id: Option<i64>,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
 }
 
 impl EventPage {
@@ -1430,6 +1435,8 @@ impl EventPage {
                 .unwrap_or(COLLECT_EVENTS_DEFAULT_LIMIT)
                 .clamp(1, COLLECT_EVENTS_MAX_LIMIT),
             as_of_id: None,
+            from_ms: None,
+            to_ms: None,
         }
     }
 
@@ -1439,6 +1446,15 @@ impl EventPage {
     /// 範囲は広がらない。
     pub fn as_of(self, as_of_id: Option<i64>) -> Self {
         Self { as_of_id, ..self }
+    }
+
+    /// 絞り込み期間。両端を含む。
+    pub fn in_period(self, from_ms: Option<i64>, to_ms: Option<i64>) -> Self {
+        Self {
+            from_ms,
+            to_ms,
+            ..self
+        }
     }
 }
 
@@ -1470,6 +1486,8 @@ pub struct CollectEventList {
     pub rows: Vec<CollectEventRow>,
     pub total_count: u64,
     pub as_of_id: i64,
+    pub count_capped: bool,
+    pub gap_in_period: bool,
 }
 
 /// ライフサイクルタスクへの**操作**の依頼。応答はそれぞれの `oneshot` に返す。
@@ -1754,6 +1772,7 @@ struct CollectorContext {
     /// start/stop をまたいで生き続ける（banto-hub の `CollectorManager` が
     /// rebuild をまたいで `EventSink` を使い回しているのと同じ理由）。
     events: EventSink,
+    event_history: CollectorEvents,
     options: CollectorOptions,
     /// 計画を組むドライバと、broker のセッションがダイヤルするドライバ
     /// （R2b-3a-3、docs/hub/driver/banto-hub-driver-io-design.md §8。host が
@@ -1795,6 +1814,22 @@ struct CollectorContext {
     /// あるので、ここに入れるしかない。
     #[cfg(test)]
     start_gate: Option<Arc<StartGate>>,
+}
+
+/// 収集イベントの保存先。正本を開けなかった場合も収集と live 通知は続ける。
+#[derive(Clone)]
+pub(crate) enum CollectorEvents {
+    Legacy,
+    Unavailable,
+    Historian(Arc<crate::historian::event_writer::EventWriter>),
+}
+
+struct UnavailableEventDestination;
+
+impl banto_collect::EventDestination for UnavailableEventDestination {
+    fn submit(&self, event: CollectEvent, live: &broadcast::Sender<CollectEvent>) {
+        let _ = live.send(event);
+    }
 }
 
 /// **テスト専用**: [`CollectorContext::start_gate`] の実体。`entered` で
@@ -2016,6 +2051,7 @@ impl CollectorService {
             drivers,
             None,
             None,
+            CollectorEvents::Legacy,
         )
     }
 
@@ -2040,7 +2076,36 @@ impl CollectorService {
             drivers,
             None,
             Some((held, expected)),
+            CollectorEvents::Legacy,
         )
+    }
+
+    /// ホストの共通起動口。正本を開いてから収集を組み立てる。
+    pub(crate) fn with_event_history(
+        pool: SqlitePool,
+        data_dir: PathBuf,
+        drivers: Arc<banto_driver_api::DriverRegistry>,
+        service_data_dir: Option<(
+            Arc<banto_safe_root::root::ManagedDir>,
+            Option<banto_safe_root::DirAccess>,
+        )>,
+        clock: Arc<dyn Clock>,
+        event_history: CollectorEvents,
+    ) -> Self {
+        Self::build(
+            pool,
+            data_dir,
+            clock,
+            CollectorOptions::default(),
+            drivers,
+            None,
+            service_data_dir,
+            event_history,
+        )
+    }
+
+    pub(crate) fn event_history(&self) -> &CollectorEvents {
+        &self.inner.ctx.event_history
     }
 
     /// 計画を組むドライバ（`/tags` の除外の印も同じもので判定する、
@@ -2066,8 +2131,15 @@ impl CollectorService {
             Arc<banto_safe_root::root::ManagedDir>,
             Option<banto_safe_root::DirAccess>,
         )>,
+        event_history: CollectorEvents,
     ) -> Self {
-        let events = EventSink::new(pool.clone());
+        let events = match &event_history {
+            CollectorEvents::Legacy => EventSink::new(pool.clone()),
+            CollectorEvents::Unavailable => {
+                EventSink::with_destination(Arc::new(UnavailableEventDestination))
+            }
+            CollectorEvents::Historian(writer) => EventSink::with_destination(writer.clone()),
+        };
         let (service_data_dir, service_data_expected) = match service_data_dir {
             Some((dir, expected)) => (Some(dir), expected),
             None => (None, None),
@@ -2079,6 +2151,7 @@ impl CollectorService {
             service_data_expected,
             clock,
             events,
+            event_history,
             options,
             drivers,
             sessions: OnceLock::new(),
@@ -2483,8 +2556,8 @@ impl CollectorService {
     }
 
     /// **収集イベント一覧**（`GET /api/collect/events` /
-    /// `collect_events_list`）: `collect_events` の 1 ページを**新しい順**で
-    /// 返す。総件数は [`CollectEventList::total_count`]（`crate::audit` の一覧と
+    /// `collect_events_list`）: 出来事の正本の収集・上下限イベントの 1 ページを
+    /// **新しい順**で返す。総件数は [`CollectEventList::total_count`]（`crate::audit` の一覧と
     /// 同じ綴り）。
     ///
     /// * 読めた → [`Readout::Ready`]（**0 件でも `Ready`**）、
@@ -2521,6 +2594,23 @@ impl CollectorService {
     /// この一覧の取得方法を見直すこと。今は何も消さないので、この問題は
     /// 起きない。
     pub async fn events(&self, page: EventPage) -> Readout<CollectEventList> {
+        match self.event_history() {
+            CollectorEvents::Unavailable => return Readout::Unavailable,
+            CollectorEvents::Historian(writer) => {
+                match tokio::time::timeout(
+                    COLLECT_READ_TIMEOUT,
+                    Self::read_event_store(writer.store(), page),
+                )
+                .await
+                {
+                    Ok(Ok(data)) => return Readout::Ready { data },
+                    Ok(Err(err)) => eprintln!("banto: 収集イベントの読み出しに失敗しました: {err}"),
+                    Err(_) => eprintln!("banto: 収集イベントの読み出しが時間切れになりました"),
+                }
+                return Readout::Unavailable;
+            }
+            CollectorEvents::Legacy => {}
+        }
         match tokio::time::timeout(COLLECT_READ_TIMEOUT, self.read_events(page)).await {
             Ok(Ok(result)) => Readout::Ready { data: result },
             Ok(Err(err)) => {
@@ -2535,6 +2625,55 @@ impl CollectorService {
                 Readout::Unavailable
             }
         }
+    }
+
+    async fn read_event_store(
+        store: &banto_historian::events::EventStore,
+        page: EventPage,
+    ) -> Result<CollectEventList, banto_historian::events::EventStoreError> {
+        use banto_historian::events::{
+            EventCategory, EventFilter, EventOrder, EventPeriod, LOCAL_PRODUCER,
+        };
+        let filter = EventFilter {
+            period: EventPeriod {
+                from_ms: page.from_ms,
+                to_ms: page.to_ms,
+            },
+            categories: vec![EventCategory::Collection, EventCategory::Threshold],
+            producer: Some(LOCAL_PRODUCER.to_owned()),
+            ..Default::default()
+        };
+        let list = store
+            .list_events(
+                &filter,
+                EventOrder::NewestFirst,
+                page.offset,
+                page.limit as u32,
+                page.as_of_id,
+            )
+            .await?;
+        Ok(CollectEventList {
+            rows: list
+                .events
+                .into_iter()
+                .map(|event| CollectEventRow {
+                    id: event.seq,
+                    ts_ms: event.time_ms,
+                    kind: event.kind,
+                    connection_key: event.connection_key,
+                    connection_name: event.connection_name,
+                    tag_key: event.tag_key,
+                    tag_name: event.tag_name,
+                    level: event.level,
+                    value: event.value,
+                    limit_value: event.limit_value,
+                })
+                .collect(),
+            total_count: list.total_count,
+            as_of_id: list.as_of_seq,
+            count_capped: list.count_capped,
+            gap_in_period: list.gap_in_period,
+        })
     }
 
     /// [`Self::events`] の DB 側。**`SELECT` に `detail` が無い**のは意図で、
@@ -2561,10 +2700,15 @@ impl CollectorService {
                 .unwrap_or(0),
         };
         let rows = sqlx::query_as::<_, CollectEventRow>(
-            "SELECT id, ts AS ts_ms, kind, connection_key, tag_key, level, value, limit_value \
-             FROM collect_events WHERE id <= ? ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            "SELECT id, ts AS ts_ms, kind, connection_key, NULL AS connection_name, tag_key, NULL AS tag_name, level, value, limit_value \
+             FROM collect_events WHERE id <= ? AND (? IS NULL OR ts >= ?) AND (? IS NULL OR ts <= ?) \
+             ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
         )
         .bind(as_of_id)
+        .bind(page.from_ms)
+        .bind(page.from_ms)
+        .bind(page.to_ms)
+        .bind(page.to_ms)
         .bind(page.limit as i64)
         .bind(page.offset as i64)
         .fetch_all(&mut *tx)
@@ -2572,8 +2716,12 @@ impl CollectorService {
         // 総件数は**ページングの前**の件数（`crate::audit::AuditLogService::list`
         // と同じ形）で、**同じ境界で絞る**。画面のページャがこれを使う。
         let total_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM collect_events WHERE id <= ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM collect_events WHERE id <= ? AND (? IS NULL OR ts >= ?) AND (? IS NULL OR ts <= ?)")
                 .bind(as_of_id)
+                .bind(page.from_ms)
+                .bind(page.from_ms)
+                .bind(page.to_ms)
+                .bind(page.to_ms)
                 .fetch_one(&mut *tx)
                 .await?;
         tx.commit().await?;
@@ -2581,6 +2729,8 @@ impl CollectorService {
             rows,
             total_count: total_count as u64,
             as_of_id,
+            count_capped: false,
+            gap_in_period: false,
         })
     }
 
@@ -2700,6 +2850,7 @@ impl CollectorService {
             crate::test_support::drivers(),
             Some(factory),
             None,
+            CollectorEvents::Legacy,
         )
     }
 
@@ -2732,6 +2883,7 @@ impl CollectorService {
             crate::test_support::drivers(),
             Some(factory),
             None,
+            CollectorEvents::Legacy,
         );
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_DEPTH);
         let (reads, read_rx) = mpsc::channel(READ_QUEUE_DEPTH);
@@ -2767,6 +2919,7 @@ impl CollectorService {
             crate::test_support::drivers(),
             None,
             None,
+            CollectorEvents::Legacy,
         );
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_DEPTH);
         let (reads, read_rx) = mpsc::channel(READ_QUEUE_DEPTH);
@@ -2823,6 +2976,7 @@ impl CollectorService {
             service_data_expected: None,
             clock: Arc::new(SystemClock),
             events,
+            event_history: CollectorEvents::Legacy,
             options,
             drivers: crate::test_support::drivers(),
             sessions: OnceLock::new(),
@@ -3017,6 +3171,30 @@ impl Lifecycle {
         let groups = config.group_count();
         let tags = config.tag_count();
         let tag_keys = config.tag_keys();
+        // 計画と同じ開始時点のスナップショットから、当時の名称・単位を控える。
+        if let CollectorEvents::Historian(writer) = &self.ctx.event_history {
+            use crate::historian::event_writer::{EventNames, TagName};
+            writer.set_names(EventNames {
+                connections: snapshot
+                    .connections
+                    .iter()
+                    .map(|connection| (format!("conn:{}", connection.id), connection.name.clone()))
+                    .collect(),
+                tags: snapshot
+                    .tags
+                    .iter()
+                    .map(|tag| {
+                        (
+                            format!("tag:{}", tag.id),
+                            TagName {
+                                name: tag.name.clone(),
+                                unit: tag.unit.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+            });
+        }
         // R2b-3a-3（docs/hub/driver/banto-hub-driver-io-design.md §8）: PLC の接続は broker の
         // セッションを通して読む。計画のどの接続にもセッションを用意し（シミュレーション
         // の接続はシミュレータのアドレスへ。banto-hub の `BrokerSimRegistry` と同じ形）、
@@ -5663,7 +5841,9 @@ mod tests {
             EventPage {
                 offset: 0,
                 limit: COLLECT_EVENTS_DEFAULT_LIMIT,
-                as_of_id: None
+                as_of_id: None,
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert_eq!(

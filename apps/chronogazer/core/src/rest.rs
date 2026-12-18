@@ -466,14 +466,18 @@ struct CollectEventsQuery {
     limit: Option<u64>,
     #[serde(default)]
     as_of_id: Option<i64>,
+    #[serde(default)]
+    from_ms: Option<i64>,
+    #[serde(default)]
+    to_ms: Option<i64>,
 }
 
-/// `GET /api/collect/events`（**`viewer` 以上**、C-3a）: `collect_events` の
-/// 1 ページ（**新しい順**）。
+/// `GET /api/collect/events`（**`viewer` 以上**、C-3a）: 収集・上下限の出来事の
+/// 1 ページ（**新しい順**）。期間つきの要求も受け付ける。
 ///
 /// **監査ログ一覧（`POST /api/audit-log/list`）の流儀に倣う** - 総件数は
 /// `ListResult::total_count`（`totalCount`）で返し、既定の取得件数も同じ 50。
-/// 違うのは `GET` + クエリ文字列にしたこと（並べ替え・絞り込みは持たない）と、
+/// 違うのは `GET` + クエリ文字列にしたこと（並べ替えは固定）と、
 /// **取得件数に上限を掛けた**こと（この口は `viewer` にも開いているため -
 /// `crate::collect::COLLECT_EVENTS_MAX_LIMIT`）。
 ///
@@ -506,7 +510,11 @@ async fn collect_events_handler(
     Json(
         state
             .collect
-            .events(EventPage::new(query.offset, query.limit).as_of(query.as_of_id))
+            .events(
+                EventPage::new(query.offset, query.limit)
+                    .as_of(query.as_of_id)
+                    .in_period(query.from_ms, query.to_ms),
+            )
             .await,
     )
 }

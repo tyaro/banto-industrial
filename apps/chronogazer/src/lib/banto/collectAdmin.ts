@@ -227,8 +227,10 @@ export interface CollectEventRow {
 	kind: string;
 	/** `conn:<id>`。収集エンジン全体のイベントでは `null`。 */
 	connectionKey: string | null;
+	connectionName?: string;
 	/** `tag:<id>`。`threshold_*` だけ非 `null`。 */
 	tagKey: string | null;
+	tagName?: string;
 	/** `H`/`HH`/`L`/`LL`（`threshold_*` だけ）。 */
 	level: string | null;
 	value: number | null;
@@ -252,6 +254,8 @@ export interface CollectEventRow {
  */
 export interface CollectEventList extends ListResult<CollectEventRow> {
 	asOfId: number;
+	countCapped?: boolean;
+	gapInPeriod?: boolean;
 }
 
 /**
@@ -607,16 +611,21 @@ export async function listCollectEvents(
 	offset: number,
 	limit: number,
 	asOfId: number | null,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	period?: { fromMs?: number; toMs?: number }
 ): Promise<Readout<CollectEventList>> {
 	if (getBantoMode() === 'tauri')
 		return invokeCommand<Readout<CollectEventList>>('collect_events_list', {
 			offset,
 			limit,
-			asOfId
+			asOfId,
+			fromMs: period?.fromMs,
+			toMs: period?.toMs
 		});
 	const query = new URLSearchParams({ offset: String(offset), limit: String(limit) });
 	if (asOfId !== null) query.set('asOfId', String(asOfId));
+	if (period?.fromMs !== undefined) query.set('fromMs', String(period.fromMs));
+	if (period?.toMs !== undefined) query.set('toMs', String(period.toMs));
 	return httpJson<Readout<CollectEventList>>(`/api/collect/events?${query}`, 'GET', signal);
 }
 

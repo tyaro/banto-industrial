@@ -4064,19 +4064,13 @@ async fn collect_connections(
 /// Body of [`collect_events_list`]（spec M14 split-function pattern）。
 async fn collect_events_list_body(
     state: &AppState,
-    offset: Option<u64>,
-    limit: Option<u64>,
-    as_of_id: Option<i64>,
+    page: EventPage,
 ) -> Result<Readout<CollectEventList>, BantoError> {
     require_collect_reader(state).await?;
-    Ok(state
-        .services
-        .collect
-        .events(EventPage::new(offset, limit).as_of(as_of_id))
-        .await)
+    Ok(state.services.collect.events(page).await)
 }
 
-/// `GET`-ish command: `collect_events` の 1 ページ（**新しい順**）。
+/// `GET`-ish command: 収集・上下限の出来事の 1 ページ（**新しい順**）。
 /// **`viewer` 以上**。
 ///
 /// 総件数は `totalCount` で返す - [`audit_log_list`]（監査ログ
@@ -4104,8 +4098,16 @@ async fn collect_events_list(
     offset: Option<u64>,
     limit: Option<u64>,
     as_of_id: Option<i64>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
 ) -> Result<Readout<CollectEventList>, BantoError> {
-    collect_events_list_body(&state, offset, limit, as_of_id).await
+    collect_events_list_body(
+        &state,
+        EventPage::new(offset, limit)
+            .as_of(as_of_id)
+            .in_period(from_ms, to_ms),
+    )
+    .await
 }
 
 /// Body of [`collect_history`]（spec M14 split-function pattern）。
@@ -7028,7 +7030,7 @@ mod tests {
         collect_connections_body(&state)
             .await
             .expect_err("未認証で接続状態が読めている");
-        collect_events_list_body(&state, None, None, None)
+        collect_events_list_body(&state, EventPage::default())
             .await
             .expect_err("未認証でイベント一覧が読めている");
 
@@ -7058,7 +7060,7 @@ mod tests {
         assert_eq!(connections, Readout::NotRunning, "{connections:?}");
 
         // イベント一覧は走っていなくても読める（0 件という事実が返る）。
-        let events = collect_events_list_body(&state, None, None, None)
+        let events = collect_events_list_body(&state, EventPage::default())
             .await
             .expect("viewer はイベント一覧を読めること");
         assert_eq!(

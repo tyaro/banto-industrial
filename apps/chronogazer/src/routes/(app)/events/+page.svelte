@@ -49,6 +49,7 @@
 		eventKindLabel,
 		eventLevelLabel,
 		eventsView,
+		listCollectEvents,
 		type CollectEventRow
 	} from '#lib/banto/collectAdmin.js';
 	import {
@@ -93,14 +94,14 @@
 		{
 			id: 'connectionKey',
 			header: '接続',
-			accessor: (row) => resolveKeyLabel(row.connectionKey, keyNames),
+			accessor: (row) => row.connectionName ?? resolveKeyLabel(row.connectionKey, keyNames),
 			width: 160,
 			sortable: false
 		},
 		{
 			id: 'tagKey',
 			header: 'タグ',
-			accessor: (row) => resolveKeyLabel(row.tagKey, keyNames),
+			accessor: (row) => row.tagName ?? resolveKeyLabel(row.tagKey, keyNames),
 			width: 160,
 			sortable: false
 		},
@@ -132,7 +133,20 @@
 	 * 無応答**の相手でも `loading` が降り、失敗として残る。上限・失敗の
 	 * 持ち方・世代違いの応答の破棄・新しい世代での中断はリソース側が行う。
 	 */
-	const events = createCollectEventsResource();
+	let fromDate = $state('');
+	let toDate = $state('');
+	let period: { fromMs?: number; toMs?: number } = {};
+	let periodError = $state(false);
+	let countCapped = $state(false);
+	let gapInPeriod = $state(false);
+	const events = createCollectEventsResource(async (offset, limit, asOfId, signal) => {
+		const result = await listCollectEvents(offset, limit, asOfId, signal, period);
+		if (!signal?.aborted && result.state === 'ready') {
+			countCapped = result.data.countCapped === true;
+			gapInPeriod = result.data.gapInPeriod === true;
+		}
+		return result;
+	});
 
 	// 注記・赤字・失効の案内（`failures` はブロック順。いちばん前の失敗を出す）。
 	const view = $derived(
@@ -167,8 +181,24 @@
 	 * 中断され、新しい世代の要求に置き換わる。
 	 */
 	function reload(): void {
+		countCapped = false;
+		gapInPeriod = false;
 		events.refresh();
 		void refreshKeyNames();
+	}
+
+	function applyPeriod(): void {
+		const fromMs = fromDate ? new Date(`${fromDate}T00:00:00`).getTime() : undefined;
+		const end = toDate ? new Date(`${toDate}T00:00:00`) : undefined;
+		if (end) end.setDate(end.getDate() + 1);
+		const toMs = end ? end.getTime() - 1 : undefined;
+		periodError =
+			(fromMs !== undefined && !Number.isFinite(fromMs)) ||
+			(toMs !== undefined && !Number.isFinite(toMs)) ||
+			(fromMs !== undefined && toMs !== undefined && fromMs > toMs);
+		if (periodError) return;
+		period = { fromMs, toMs };
+		reload();
 	}
 </script>
 
@@ -181,7 +211,16 @@
 			「読めなかった」「0 件」「まだ一度も読めていない」を別々に出す。
 			まだ一度も読めていないうちは件数を言わない（0 件と言い切らない）。
 		-->
-	<p class="note">{view.note}</p>
+	<p class="note">
+		{countCapped
+			? '100,000 件を超えています。期間を絞ると以前の記録も確認できます。'
+			: gapInPeriod && events.totalCount === 0
+				? '記録を確認できない期間が含まれています。'
+				: view.note}
+	</p>
+	{#if gapInPeriod && events.totalCount !== 0}
+		<p class="note">記録を確認できない期間が含まれています。</p>
+	{/if}
 
 	{#if view.errorText}
 		<p class="error">{view.errorText}</p>
@@ -209,8 +248,14 @@
 			**処理中でも押せる**（2026-10-06 オーナー決定。監査ログ画面と同じ）。
 		-->
 	<div class="actions">
+		<label>開始日 <input type="date" bind:value={fromDate} /></label>
+		<label>終了日 <input type="date" bind:value={toDate} /></label>
+		<button type="button" onclick={applyPeriod}>期間で絞る</button>
 		<button type="button" onclick={reload}>再読み込み</button>
 	</div>
+	{#if periodError}
+		<p class="error">開始日と終了日を確認してください。</p>
+	{/if}
 
 	<section class="grid-wrap">
 		<BantoGrid
@@ -259,6 +304,10 @@
 
 	.actions {
 		flex: 0 0 auto;
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.5rem;
 	}
 
 	.actions button {
