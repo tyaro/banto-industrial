@@ -1203,3 +1203,89 @@ async fn a_backup_taken_by_this_version_is_restored_on_the_next_start() {
     assert_eq!(audit_rows(&engine, "restore_applied").await.len(), 1);
     stop(engine).await;
 }
+
+/// 設定のバックアップを戻しても、同じ世代の出来事の正本は戻らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_settings_preserves_events_written_after_the_backup() {
+    use crate::collect::CollectorEvents;
+    use banto_historian::events::{
+        EventBody, EventCategory, EventFilter, EventOrder, NewEvent, LOCAL_PRODUCER,
+    };
+    use banto_tstore::{Clock, SystemClock};
+
+    let dir = TempDir::new();
+    let engine = start(dir.path()).await;
+    let services = engine.services();
+    let generation = crate::store_generation::db_generation(&services.settings)
+        .await
+        .unwrap();
+    let CollectorEvents::Historian(writer) = services.collect.event_history() else {
+        panic!("出来事の正本を開けていない");
+    };
+    let store = writer.store();
+    let store_id = store.store_id().to_owned();
+    let event = |id: &str| NewEvent {
+        producer: LOCAL_PRODUCER.into(),
+        producer_event_id: id.into(),
+        body: EventBody::new(EventCategory::Note, "note", SystemClock.now_ms()),
+    };
+    store.append(&[event("before-backup")]).await.unwrap()[0]
+        .as_ref()
+        .unwrap();
+    services.settings.set("probe", "at-backup").await.unwrap();
+    let backup = services.backup.create().await.expect("backup");
+    services
+        .settings
+        .set("probe", "after-backup")
+        .await
+        .unwrap();
+    store.append(&[event("after-backup")]).await.unwrap()[0]
+        .as_ref()
+        .unwrap();
+    let filter = EventFilter {
+        categories: vec![EventCategory::Note],
+        ..EventFilter::default()
+    };
+    let before = store
+        .list_events(&filter, EventOrder::OldestFirst, 0, 50, None)
+        .await
+        .unwrap()
+        .events;
+    assert_eq!(before.len(), 2);
+    services
+        .backup
+        .stage_restore_from_file(&backup.file_name)
+        .await
+        .expect("予約できる");
+    stop(engine).await;
+
+    let engine = start(dir.path()).await;
+    let services = engine.services();
+    assert_eq!(
+        services.settings.get("probe").await.unwrap().as_deref(),
+        Some("at-backup")
+    );
+    assert_eq!(
+        crate::store_generation::db_generation(&services.settings)
+            .await
+            .unwrap(),
+        generation
+    );
+    assert!(services.backup.pending_restore().await.is_none());
+    let CollectorEvents::Historian(writer) = services.collect.event_history() else {
+        panic!("復元後に出来事の正本を開けていない");
+    };
+    let store = writer.store();
+    assert_eq!(store.store_id(), store_id);
+    let after = store
+        .list_events(&filter, EventOrder::OldestFirst, 0, 50, None)
+        .await
+        .unwrap()
+        .events;
+    assert_eq!(after, before);
+    store.append(&[event("after-restore")]).await.unwrap()[0]
+        .as_ref()
+        .unwrap();
+    assert_eq!(audit_rows(&engine, "restore_applied").await.len(), 1);
+    stop(engine).await;
+}
