@@ -11,6 +11,8 @@ export interface TrendNote {
 	endMs: number | null;
 	value: number | null;
 	text: string;
+	/** 初版の作成者名。旧形式で不明の場合は null。 */
+	creator: string | null;
 	/** この版を記録した人。変更権限はサーバーが初版の書き手を基に判定する。 */
 	author: string;
 	recordedAtMs: number;
@@ -50,6 +52,19 @@ export interface NoteEdit extends NoteVoid {
 }
 
 const base = '/api/trend-notes';
+
+/** 一覧に取消済みを残しながら、グラフの有効なメモにも 1 ページ分を確保する。 */
+export async function loadPanelNotes(query: Omit<NoteQuery, 'includeVoided'>): Promise<NoteList> {
+	const all = await trendNotes.list({ ...query, includeVoided: true });
+	if (!all.more || !all.notes.some((n) => n.voided)) return all;
+
+	// 2 回の照会の間に取り消されたメモを印に戻さない。有効な版は後の応答だけを使う。
+	const active = await trendNotes.list({ ...query, includeVoided: false });
+	const ids = new Set(active.notes.map((n) => n.id));
+	const cancelled = all.notes.filter((n) => n.voided && !ids.has(n.id));
+	const notes = [...active.notes, ...cancelled].sort((a, b) => b.timeMs - a.timeMs);
+	return { notes, more: true, canCreate: active.canCreate };
+}
 
 export const trendNotes = {
 	async list(query: NoteQuery): Promise<NoteList> {

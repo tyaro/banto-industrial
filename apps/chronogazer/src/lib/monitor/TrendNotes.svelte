@@ -2,7 +2,7 @@
 	import { untrack, type Snippet } from 'svelte';
 	import type { TimeRange } from '@banto-industrial/trend';
 	import { isDemoBuild } from '#lib/banto/environment.js';
-	import { trendNotes, type TrendNote } from '#lib/banto/trendNotes.js';
+	import { loadPanelNotes, trendNotes, type TrendNote } from '#lib/banto/trendNotes.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import type { TrendPenInfo } from './trendLogic';
 	import { operationId, visibleNotes, type PickTime, type NoteMode } from './noteLayout';
@@ -68,11 +68,10 @@
 		async function refresh() {
 			if (!range) return;
 			try {
-				const result = await trendNotes.list({
+				const result = await loadPanelNotes({
 					tagIds,
 					fromMs: Math.floor(range.startMs),
-					toMs: Math.ceil(range.endMs) - 1,
-					includeVoided: true
+					toMs: Math.ceil(range.endMs) - 1
 				});
 				if (!current) return;
 				records = result.notes;
@@ -305,7 +304,9 @@
 	{#if page === 'list'}
 		{#each list as n (n.id)}
 			<button class="row" type="button" onclick={() => inspect(n)}>
-				<small>{period(n)} · {n.tagName} · {n.author}</small>
+				<small>
+					{period(n)} · {n.tagName} · {n.creator ? `作成者 ${n.creator}` : `最終操作者 ${n.author}`}
+				</small>
 				<span>{n.voided ? '【取消済み】' : ''}{n.text}</span>
 			</button>
 		{/each}

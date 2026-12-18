@@ -11,6 +11,7 @@ const note: TrendNote = {
 	endMs: null,
 	value: 20,
 	text: '点検',
+	creator: '担当',
 	author: '担当',
 	recordedAtMs: 300,
 	voided: false,

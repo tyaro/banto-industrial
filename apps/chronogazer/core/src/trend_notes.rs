@@ -61,6 +61,8 @@ pub struct TrendNote {
     pub end_ms: Option<i64>,
     pub value: Option<f64>,
     pub text: String,
+    /// 初版の作成者名。作成者名を保存していない旧形式の訂正・取消は不明。
+    pub creator: Option<String>,
     pub author: String,
     pub recorded_at_ms: i64,
     pub voided: bool,
@@ -192,6 +194,18 @@ fn view(row: EventRecord, actor: Option<&Writer>) -> Result<TrendNote, BantoErro
         .and_then(|key| key.strip_prefix("tag:"))
         .and_then(|id| id.parse().ok())
         .ok_or_else(unavailable)?;
+    let creator = row
+        .payload
+        .as_ref()
+        .and_then(|p| p["creator"].as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            if row.revision == 1 {
+                row.actor_name.clone()
+            } else {
+                None
+            }
+        });
     Ok(TrendNote {
         id: row.event_id,
         revision: row.revision,
@@ -201,6 +215,7 @@ fn view(row: EventRecord, actor: Option<&Writer>) -> Result<TrendNote, BantoErro
         end_ms: row.end_ms,
         value: row.value,
         text: row.text.ok_or_else(unavailable)?,
+        creator,
         author: row.actor_name.ok_or_else(unavailable)?,
         recorded_at_ms: row.recorded_at_ms,
         voided: row.voided,
@@ -344,7 +359,8 @@ impl TrendNoteService {
         body.value = input.value;
         body.actor_name = Some(user.name.clone());
         body.actor_uid = Some(user.uid.clone());
-        body.payload = Some(json!({"owner":user.uid}));
+        // 訂正と取消はこの payload を保ち、各版の操作者は actor_name に残す。
+        body.payload = Some(json!({"owner":user.uid, "creator":user.name}));
         body.tag_key = Some(format!("tag:{}", input.tag_id));
         body.tag_name = Some(
             sqlx::query_scalar::<_, String>("SELECT name FROM tags WHERE id=?")

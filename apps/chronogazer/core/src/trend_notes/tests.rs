@@ -107,8 +107,12 @@ async fn only_owner_or_editor_can_change_and_retries_preserve_history() {
         let revised = s.edit(&editor, id, &edit).await.unwrap();
         assert_eq!(revised.revision, 2);
         assert_eq!(revised.author, "editor");
+        assert_eq!(revised.creator.as_deref(), Some("viewer"));
     }
-    assert!(s.list(&user, &query()).await.unwrap().notes[0].can_edit);
+    let listed = s.list(&user, &query()).await.unwrap();
+    assert!(listed.notes[0].can_edit);
+    assert_eq!(listed.notes[0].creator.as_deref(), Some("viewer"));
+    assert_eq!(listed.notes[0].author, "editor");
     let stale = NoteEdit {
         request_id: request(4),
         ..edit
@@ -121,7 +125,7 @@ async fn only_owner_or_editor_can_change_and_retries_preserve_history() {
         Err(BantoError::Forbidden)
     ));
     for _ in 0..2 {
-        let removed = s.void(&user, id, &cancel).await.unwrap();
+        let removed = s.void(&editor, id, &cancel).await.unwrap();
         assert!(removed.voided && !removed.can_edit);
     }
     assert!(s.list(&public, &query()).await.unwrap().notes.is_empty());
@@ -134,13 +138,27 @@ async fn only_owner_or_editor_can_change_and_retries_preserve_history() {
     assert_eq!(h.len(), 3);
     assert_eq!(h[0].text, "元の記録");
     assert_eq!(h[1].text, "訂正後");
-    assert_eq!(h[2].author, "viewer");
+    assert_eq!(h[2].author, "editor");
     for n in h {
+        assert_eq!(n.creator.as_deref(), Some("viewer"));
         assert_eq!(n.tag_name, "温度");
         assert_eq!(n.value, Some(12.5));
         assert_eq!(n.end_ms, Some(222));
         assert!(!n.can_edit);
         assert!(serde_json::to_value(n).unwrap().get("owner").is_none());
+    }
+    // 旧形式の初版は記録者が作成者。以降の版の記録者を作成者と推測しない。
+    for (revision, expected) in [(1, Some("viewer")), (2, None), (3, None)] {
+        let mut legacy = s.version(id, revision).await.unwrap();
+        legacy
+            .payload
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("creator");
+        let note = view(legacy, None).unwrap();
+        assert_eq!(note.creator.as_deref(), expected);
     }
     s.store().unwrap().close().await.unwrap();
 }
