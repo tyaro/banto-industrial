@@ -2,7 +2,7 @@
 	/**
 	 * 日報の途中経過（#1232 段 2c-2、docs/chronogazer/report-design.md §5.4・§5.5・§9）。
 	 * `/reports/daily?id=<帳票 id>&date=YYYY-MM-DD` で、帳票の定義に従った 1 日の表を今の値から
-	 * 計算して出す。**完成版ではなく、保存もされない**（完成版の固定は段 4）。
+	 * 計算して出す。表示時は読み取りだけ。完成状況の確認と手動の保存は CompletionPanel で行う。
 	 *
 	 * - 日付は `type="date"`・前日/翌日・今日。変えたら URL を `replaceState` で合わせる。
 	 * - 再読み込みは手動だけ（自動の更新は無い）。古い応答は連番で捨て、読み込み中は前の表を消す。
@@ -10,13 +10,15 @@
 	 * - 欄の状態（一部欠け・記録なし・まだ・当てられない）と末尾の行の印は文字でも区別し、凡例を
 	 *   表の近くに出す。表示の規則は `reportDailyView.ts`。
 	 * - 誤り: 404 は一覧へ戻る案内、422 はサーバーの文言、それ以外は固定の文言。古い表は残さない。
-	 * - viewer も見られる（読むだけ）。印刷・CSV・xlsx は無い。押印の欄は完成版のものなので出さない。
+	 * - viewer も見られる（読むだけ）。押印の欄は完成版にだけ出す。
 	 */
 	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import ReportTableView from '#lib/reports/ReportTableView.svelte';
+	import CompletionPanel from '#lib/reports/CompletionPanel.svelte';
+	import { sessionStore } from '#lib/session.svelte.js';
 	import { createRequestGuard } from '#lib/reports/requestGuard.js';
 	import { getDailyReport, type DailyReportTable } from '#lib/banto/reportsAdmin.js';
 	import {
@@ -121,7 +123,9 @@
 		<header class="head">
 			<h2>{table ? table.title || table.name : '日報の途中経過'}</h2>
 			<p class="note">
-				<strong>途中経過です。</strong>完成版ではなく、保存もされません。{#if table}帳票:
+				<strong>
+					途中経過です。
+				</strong>表示だけでは保存しません。完成版は「完成状況を確認」から開けます。{#if table}帳票:
 					{table.name}・{table.date}{/if}
 			</p>
 		</header>
@@ -166,6 +170,15 @@
 		{:else if error}
 			<p class="error" role="alert">{error.message}</p>
 		{:else if table}
+			{#key table}
+				{#key sessionStore.identity}
+					<CompletionPanel
+						target={{ reportId: table.reportId, kind: 'daily', period: table.date }}
+						definitionRevision={table.revision}
+					/>
+				{/key}
+			{/key}
+			<h3>途中経過</h3>
 			<ReportTableView
 				headLabel="時"
 				labels={rowLabels(table.rows)}

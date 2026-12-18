@@ -4,6 +4,7 @@
 //! 計算中は DB の書き込みを占有せず、保存時に定義と完成版の両方の版を検査する。
 //! 2 段目は DB と同時にロックできない。固定直前と以降の巡回で同じ比較を行う。
 
+pub mod actions;
 pub mod storage;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,10 @@ pub struct ManualCompletion<'a> {
     pub role: Role,
     pub reason: &'a str,
     pub expected_revision: i64,
+    pub expected_definition_revision: i64,
+    pub kind: &'a str,
+    pub accept_missing: bool,
+    pub confirmation_id: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +69,19 @@ impl PendingReason {
             Self::SourceChanged => "計算中に元が変わりました。もう一度計算してください。",
         }
     }
+}
+
+// 確認時と保存時に同じ順序で集計する。時刻や操作者は含めず、元ファイル名は外へ出さない。
+fn confirmation_id(completed: &compute::Completion) -> Result<String, BantoError> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let bytes = serde_json::to_vec(&(&completed.table, &completed.used, &completed.missing_fields))
+        .map_err(|_| BantoError::Storage("確認用の集計結果を取得できません。".into()))?;
+    let mut id = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(id, "{byte:02x}").expect("String write");
+    }
+    Ok(id)
 }
 
 fn invalid(field: &str, message: &str) -> BantoError {
@@ -119,7 +137,7 @@ impl FinalService<'_> {
         period: &str,
         now_ms: i64,
     ) -> Result<CompletionOutcome, BantoError> {
-        self.complete(report_id, period, now_ms, None).await
+        self.complete(report_id, period, now_ms).await
     }
 
     pub async fn manual(
@@ -129,6 +147,19 @@ impl FinalService<'_> {
         now_ms: i64,
         request: ManualCompletion<'_>,
     ) -> Result<CompletionOutcome, BantoError> {
+        let snapshot = self
+            .manual_snapshot(report_id, period, now_ms, request)
+            .await?;
+        self.save(&snapshot, snapshot.revision - 1).await
+    }
+
+    pub(crate) async fn manual_snapshot(
+        &self,
+        report_id: i64,
+        period: &str,
+        now_ms: i64,
+        request: ManualCompletion<'_>,
+    ) -> Result<FinalSnapshot, BantoError> {
         if !request.role.at_least(Role::Editor) || request.actor.trim().is_empty() {
             return Err(BantoError::Forbidden);
         }
@@ -138,8 +169,34 @@ impl FinalService<'_> {
         {
             return Err(invalid("reason", "理由は 1〜1000 文字で入力してください。"));
         }
-        self.complete(report_id, period, now_ms, Some(request))
-            .await
+        let report = ReportService::new(self.pool.clone()).get(report_id).await?;
+        if report.revision != request.expected_definition_revision || report.kind != request.kind {
+            return Err(revision_conflict_error(
+                "帳票の定義が変わりました。読み直してください。",
+            ));
+        }
+        let key = FinalKey {
+            report_id,
+            kind: report.kind.clone(),
+            period: period.into(),
+        };
+        let previous = storage::latest(self.pool, &key).await?;
+        if previous.as_ref().map_or(0, |p| p.revision) != request.expected_revision {
+            return Err(revision_conflict_error(
+                "完成版が変わりました。最新の番号を確認してください。",
+            ));
+        }
+        let completed = self
+            .assess(&report, period, now_ms, previous.as_ref(), true)
+            .await?
+            .map_err(|reason| invalid("period", reason.message()))?;
+        if confirmation_id(&completed)? != request.confirmation_id {
+            return Err(revision_conflict_error("確認後に元のデータまたは集計結果が変わりました。記録なしの欄を含め、完成状況をもう一度確認してください。"));
+        }
+        if completed.missing && !request.accept_missing {
+            return Err(invalid("acceptMissing", PendingReason::NoRecord.message()));
+        }
+        Self::snapshot(key, &report, completed, now_ms, Some(request))
     }
 
     async fn eligible(&self, report: &Report, to_ms: i64) -> Result<bool, BantoError> {
@@ -151,20 +208,43 @@ impl FinalService<'_> {
         Ok(report.enabled && created.is_some_and(|t| t < to_ms))
     }
 
+    fn bounds(&self, report: &Report, period: &str) -> Result<(i64, i64), BantoError> {
+        compute::completion_bounds(self.zone, report, period).map_err(|err| match err {
+            ReportComputeError::Request(error) => error,
+            _ => BantoError::Storage("帳票の対象期間を取得できません。".into()),
+        })
+    }
+
+    fn local_close(&self, to: i64) -> i64 {
+        (to + self.zone.offset_at_ms(to)).div_euclid(DAY_MS) * DAY_MS + HOUR_MS
+    }
+
+    // 画面の判定、手動保存、自動作成で締めの条件を共有する。DB への書き込みは行わない。
+    async fn assess(
+        &self,
+        report: &Report,
+        period: &str,
+        now_ms: i64,
+        previous: Option<&FinalSnapshot>,
+        manual: bool,
+    ) -> Result<Result<compute::Completion, PendingReason>, BantoError> {
+        let bounds = self.bounds(report, period)?;
+        if now_ms < local_to_utc_ms(self.zone, self.local_close(bounds.1)) {
+            return Ok(Err(PendingReason::BeforeClose));
+        }
+        self.prepare(report, period, now_ms, previous, bounds, manual)
+            .await
+    }
+
     async fn complete(
         &self,
         report_id: i64,
         period: &str,
         now_ms: i64,
-        manual: Option<ManualCompletion<'_>>,
     ) -> Result<CompletionOutcome, BantoError> {
         let report = ReportService::new(self.pool.clone()).get(report_id).await?;
-        let (from, to) =
-            compute::completion_bounds(self.zone, &report, period).map_err(|err| match err {
-                ReportComputeError::Request(error) => error,
-                _ => BantoError::Storage("帳票の対象期間を取得できません。".into()),
-            })?;
-        if manual.is_none() && !self.eligible(&report, to).await? {
+        let (_, to) = self.bounds(&report, period)?;
+        if !self.eligible(&report, to).await? {
             return Ok(CompletionOutcome::Ineligible);
         }
         let key = FinalKey {
@@ -172,34 +252,12 @@ impl FinalService<'_> {
             kind: report.kind.clone(),
             period: period.into(),
         };
-        let previous = storage::latest(self.pool, &key).await?;
-        if previous.is_some() && manual.is_none() {
+        if storage::latest(self.pool, &key).await?.is_some() {
             return Ok(CompletionOutcome::AlreadyComplete);
         }
-        let expected = manual.as_ref().map_or(0, |m| m.expected_revision);
-        if previous.as_ref().map_or(0, |p| p.revision) != expected {
-            return Err(revision_conflict_error(
-                "完成版が変わりました。最新の番号を確認してください。",
-            ));
-        }
-        // 締めの翌日 1 時、さらに 7 日後の 1 時ともローカルの暦から求める（夏時間）。
-        let local_close = (to + self.zone.offset_at_ms(to)).div_euclid(DAY_MS) * DAY_MS + HOUR_MS;
-        let result = if now_ms < local_to_utc_ms(self.zone, local_close) {
-            Err(PendingReason::BeforeClose)
-        } else {
-            self.prepare(
-                &report,
-                period,
-                now_ms,
-                previous.as_ref(),
-                (from, to),
-                manual.is_some(),
-            )
-            .await?
-        };
-        let completed = match result {
+        let local_close = self.local_close(to);
+        let completed = match self.assess(&report, period, now_ms, None, false).await? {
             Ok(result) => result,
-            Err(reason) if manual.is_some() => return Err(invalid("period", reason.message())),
             Err(reason) => {
                 if now_ms >= local_to_utc_ms(self.zone, local_close + 7 * DAY_MS) {
                     if storage::overdue(
@@ -222,6 +280,18 @@ impl FinalService<'_> {
                 return Ok(CompletionOutcome::Pending(reason));
             }
         };
+        let snapshot = Self::snapshot(key, &report, completed, now_ms, None)?;
+        self.save(&snapshot, 0).await
+    }
+
+    fn snapshot(
+        key: FinalKey,
+        report: &Report,
+        completed: compute::Completion,
+        now_ms: i64,
+        manual: Option<ManualCompletion<'_>>,
+    ) -> Result<FinalSnapshot, BantoError> {
+        let expected = manual.as_ref().map_or(0, |r| r.expected_revision);
         let revision = expected
             .checked_add(1)
             .ok_or_else(|| invalid("expectedRevision", "完成版の番号が上限に達しました。"))?;
@@ -229,7 +299,7 @@ impl FinalService<'_> {
             key,
             revision,
             definition_revision: report.revision,
-            definition: serde_json::to_value(&report)
+            definition: serde_json::to_value(report)
                 .map_err(|_| BantoError::Storage("帳票の定義を保存できません。".into()))?,
             table: completed.table,
             sources: completed.used,
@@ -245,7 +315,7 @@ impl FinalService<'_> {
             changed_at_ms: None,
             changes: vec![],
         };
-        self.save(&snapshot, expected).await
+        Ok(snapshot)
     }
 
     // 同時に走った別の巡回が同じ期間を完成させていれば成功扱いにする。

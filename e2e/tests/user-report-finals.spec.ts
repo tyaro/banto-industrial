@@ -1,0 +1,161 @@
+import { expect, test } from '@playwright/test';
+
+const target = { reportId: 7, kind: 'daily', period: '2025-04-01' };
+const fromMs = Date.parse('2025-04-01T00:00:00+09:00');
+const toMs = fromMs + 3600000;
+const row = {
+	...target,
+	name: '保存した日報',
+	revision: 2,
+	definitionRevision: 3,
+	createdAtMs: toMs,
+	changedAtMs: toMs + 500,
+	missing: true,
+	automatic: false,
+	message: null
+};
+function table(name: string) {
+	return {
+		reportId: 7,
+		name,
+		title: '',
+		revision: 3,
+		date: target.period,
+		fromMs,
+		toMs,
+		utcOffsetMs: 32400000,
+		stampLabels: [],
+		rows: [{ localHour: 0, startMs: fromMs, endMs: toMs }],
+		notes: [],
+		pages: [
+			{
+				heading: name + 'の集計',
+				items: [
+					{
+						tagId: 42,
+						heading: '温度',
+						unit: null,
+						decimals: 1,
+						aggregation: 'average',
+						cells: [{ value: 24.1, state: 'ok', validMs: 3600000 }],
+						tail: { max: null, min: null, avg: null, sum: null }
+					}
+				]
+			}
+		]
+	};
+}
+test.beforeEach(async ({ page }) => {
+	await page.goto('/login');
+	await page.getByLabel('ユーザー名').fill('e2e-admin');
+	await page.getByLabel('パスワード').fill('E2eAdminPass1');
+	await page.getByRole('button', { name: 'ログイン' }).click();
+	await expect(page).toHaveURL(/\/monitor$/);
+	await page.route('**/api/trend-notes/query', (route) =>
+		route.fulfill({ json: { notes: [], more: false, canCreate: false } })
+	);
+	await page.route(/\/api\/report-finals\/7\/daily\/2025-04-01\/[12]$/, (route) => {
+		const revision = Number(route.request().url().slice(-1));
+		const name = '保存時' + revision;
+		return route.fulfill({
+			json: {
+				row: { ...row, revision },
+				definition: { name, title: '', stampLabels: ['確認'] },
+				table: table(name),
+				changes: ['元の世代が変わりました'],
+				reason: '定期点検'
+			}
+		});
+	});
+});
+
+test('記録なしの確認と理由の両方が揃ってから手動で完成する', async ({ page }) => {
+	await page.route('**/api/reports/7/daily?*', (route) => route.fulfill({ json: table('現在') }));
+	await page.route('**/api/report-finals/7/daily/2025-04-01/status', (route) =>
+		route.fulfill({
+			json: {
+				definitionRevision: 3,
+				revision: 0,
+				canComplete: true,
+				confirmationId: 'confirmed',
+				missingFields: ['1ページ 1列目 温度：5時（6行目）'],
+				missing: true,
+				message: '記録なしがあります'
+			}
+		})
+	);
+	await page.route('**/api/report-finals', (route) =>
+		route.fulfill({ json: { ...row, revision: 1 } })
+	);
+	await page.goto('/reports/daily?id=7&date=2025-04-01');
+	await page.getByRole('button', { name: '完成状況を確認' }).click();
+	const submit = page.getByTestId('report-final-submit');
+	await expect(page.getByLabel('記録なしの欄', { exact: true })).toContainText('温度：5時');
+	await expect(submit).toHaveText('このまま完成');
+	await expect(submit).toBeDisabled();
+	await page.getByLabel('完成の理由').fill('定期点検');
+	await expect(submit).toBeDisabled();
+	await page.getByLabel('記録なしの欄を含めて完成することを確認しました').check();
+	await page.route(
+		'**/api/report-finals',
+		(route) =>
+			route.fulfill({
+				status: 409,
+				json: {
+					kind: 'validation',
+					field_errors: [{ field: 'expectedRevision', message: '確認後に集計結果が変わりました。' }]
+				}
+			}),
+		{ times: 1 }
+	);
+	await submit.click();
+	await expect(page.getByTestId('report-final-status')).toContainText(
+		'確認後に集計結果が変わりました。'
+	);
+	await expect(submit).toHaveCount(0);
+	await page.getByRole('button', { name: '完成状況を確認' }).click();
+	const ack = page.getByLabel('記録なしの欄を含めて完成することを確認しました');
+	await expect(ack).not.toBeChecked();
+	await page.getByLabel('完成の理由').fill('定期点検');
+	await expect(submit).toBeDisabled();
+	await ack.check();
+	const post = page.waitForRequest(
+		(req) => req.method() === 'POST' && req.url().endsWith('/api/report-finals')
+	);
+	await submit.click();
+	expect((await post).postDataJSON()).toEqual({
+		...target,
+		expectedRevision: 0,
+		expectedDefinitionRevision: 3,
+		acceptMissing: true,
+		confirmationId: 'confirmed',
+		reason: '定期点検'
+	});
+	await expect(page.getByTestId('report-final-detail')).toContainText('保存時1の集計');
+	await expect(submit).toHaveCount(0);
+});
+
+test('定義の削除後も完成版の旧版と元の変更理由を読める', async ({ page }) => {
+	await page.route('**/api/reports', (route) => route.fulfill({ json: [] }));
+	await page.route('**/api/report-finals?*', (route) =>
+		route.fulfill({
+			json: [
+				row,
+				{ ...row, revision: 0, reportId: 9, changedAtMs: null, message: '締めを確認してください' }
+			]
+		})
+	);
+	await page.goto('/reports');
+	await page.getByRole('link', { name: '完成版と未完成の一覧' }).click();
+	const list = page.getByTestId('report-final-list');
+	await expect(list).toContainText('締めを確認してください');
+	await expect(list).toContainText('元のデータが変わりました');
+	await expect(list.getByRole('link', { name: '途中経過を見る' })).toHaveCount(0);
+	await list.getByRole('button', { name: '開く' }).click();
+	const detail = page.getByTestId('report-final-detail');
+	await expect(detail).toContainText('保存時2の集計');
+	await expect(detail).toContainText('元の世代が変わりました');
+	await detail.getByRole('button', { name: '前の版' }).click();
+	await expect(detail).toContainText('保存時1の集計');
+	await expect(detail).not.toContainText('保存時2の集計');
+});

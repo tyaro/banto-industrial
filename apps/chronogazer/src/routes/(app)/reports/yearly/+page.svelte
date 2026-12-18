@@ -2,7 +2,7 @@
 	/**
 	 * 年報の途中経過（#1232 段 3c、docs/chronogazer/report-design.md §5.2・§9）。
 	 * `/reports/yearly?id=<帳票 id>&year=YYYY` で、帳票の定義に従った 1 年度（1 行 = 1 か月）の表を
-	 * 今の値から計算して出す。**完成版ではなく、保存もされない**（完成版の固定は段 4）。
+	 * 今の値から計算して出す。表示時は読み取りだけ。完成状況の確認と手動の保存は CompletionPanel で行う。
 	 *
 	 * - 年度は「始まりの月がある年」（4 月始まりの 2026 年度 = 2026-04〜2027-03）。`type="number"`・
 	 *   前年度/翌年度・今年度。変えたら URL を `replaceState` で合わせる。
@@ -17,6 +17,8 @@
 	import { page } from '$app/state';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import ReportTableView from '#lib/reports/ReportTableView.svelte';
+	import CompletionPanel from '#lib/reports/CompletionPanel.svelte';
+	import { sessionStore } from '#lib/session.svelte.js';
 	import { createRequestGuard } from '#lib/reports/requestGuard.js';
 	import { getReport, getYearlyReport, type YearlyReportTable } from '#lib/banto/reportsAdmin.js';
 	import {
@@ -155,7 +157,9 @@
 		<header class="head">
 			<h2>{table ? table.title || table.name : '年報の途中経過'}</h2>
 			<p class="note">
-				<strong>途中経過です。</strong>完成版ではなく、保存もされません。{#if table}帳票:
+				<strong>
+					途中経過です。
+				</strong>表示だけでは保存しません。完成版は「完成状況を確認」から開けます。{#if table}帳票:
 					{table.name}{/if}
 			</p>
 			{#if table}
@@ -210,6 +214,15 @@
 		{:else if error}
 			<p class="error" role="alert">{error.message}</p>
 		{:else if table}
+			{#key table}
+				{#key sessionStore.identity}
+					<CompletionPanel
+						target={{ reportId: table.reportId, kind: 'yearly', period: String(table.fiscalYear) }}
+						definitionRevision={table.revision}
+					/>
+				{/key}
+			{/key}
+			<h3>途中経過</h3>
 			<ReportTableView
 				headLabel="月"
 				labels={monthRowLabels(table.rows)}

@@ -33,6 +33,10 @@ fn editor(expected_revision: i64) -> ManualCompletion<'static> {
         role: Role::Editor,
         reason: "保全記録を確認",
         expected_revision,
+        expected_definition_revision: 1,
+        kind: "daily",
+        accept_missing: true,
+        confirmation_id: "",
     }
 }
 
@@ -143,6 +147,20 @@ impl Env {
             .await
             .unwrap()
     }
+    async fn status(&self) -> actions::FinalStatus {
+        self.service()
+            .status(
+                actions::FinalTarget {
+                    report_id: self.key.report_id,
+                    kind: "daily".into(),
+                    period: DAY.into(),
+                },
+                due() + 9 * DAY_MS,
+            )
+            .await
+            .unwrap()
+    }
+
     async fn manual(&self, request: ManualCompletion<'_>) -> Result<CompletionOutcome, BantoError> {
         self.service()
             .manual(self.key.report_id, DAY, due() + 9 * DAY_MS, request)
@@ -264,7 +282,12 @@ async fn a_missing_hour_requires_audited_manual_acceptance_and_notifies_once() {
         Err(BantoError::Validation { .. })
     ));
     assert_eq!(
-        e.manual(editor(0)).await.unwrap(),
+        e.manual(ManualCompletion {
+            confirmation_id: &e.status().await.confirmation_id.unwrap(),
+            ..editor(0)
+        })
+        .await
+        .unwrap(),
         CompletionOutcome::Created { revision: 1 }
     );
     let first = e.latest().await;
@@ -771,11 +794,31 @@ async fn a_changed_version_marks_once_rebuild_keeps_v1_and_cleanup_does_not_mark
     assert!(e.service().recheck(&e.key, 1, due() + 1).await.unwrap());
     assert!(!e.service().recheck(&e.key, 1, due() + 2).await.unwrap());
     assert_eq!(e.reports().await, ["report_source_changed"]);
-    assert!(e.manual(editor(1)).await.is_err());
+    assert!(is_revision_conflict(
+        &e.manual(editor(1)).await.unwrap_err()
+    ));
+    let updated = |revision| ManualCompletion {
+        expected_definition_revision: 2,
+        ..editor(revision)
+    };
+    assert!(e.manual(updated(1)).await.is_err());
+    let target = actions::FinalTarget {
+        report_id: e.key.report_id,
+        kind: "daily".into(),
+        period: DAY.into(),
+    };
+    let changed = actions::get(&e.pool, target.clone(), 1).await.unwrap();
+    assert!(!changed.changes.is_empty());
+    assert!(changed.row.changed_at_ms.is_some());
     let pass = e.seal(due() + HOUR_MS).await;
     assert_eq!(pass.exported[0].1, 2);
     assert_eq!(
-        e.manual(editor(1)).await.unwrap(),
+        e.manual(ManualCompletion {
+            confirmation_id: &e.status().await.confirmation_id.unwrap(),
+            ..updated(1)
+        })
+        .await
+        .unwrap(),
         CompletionOutcome::Created { revision: 2 }
     );
     let second = e.latest().await;
@@ -796,8 +839,136 @@ async fn a_changed_version_marks_once_rebuild_keeps_v1_and_cleanup_does_not_mark
     assert!(!e.service().recheck(&e.key, 2, later).await.unwrap());
     // 保持期限でアーカイブも無くなったときは作り直せない。
     std::fs::rename(e.data.join(ARCHIVE_DIR), e.data.join("retired")).unwrap();
-    assert!(e.manual(editor(2)).await.is_err());
+    assert!(e.manual(updated(2)).await.is_err());
     assert_eq!(e.latest().await.revision, 2);
+    let blocked = e.service().status(target.clone(), later).await.unwrap();
+    assert!(!blocked.can_complete);
+    ReportService::new(e.pool.clone())
+        .delete(e.key.report_id)
+        .await
+        .unwrap();
+    let rows = actions::list(&e.pool, actions::FinalFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].revision, 2);
+    assert_eq!(rows[0].name, "変更後");
+    assert_eq!(
+        actions::get(&e.pool, target, 1).await.unwrap().table,
+        first.table
+    );
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirming_a_missing_hour_does_not_accept_another_missing_hour_after_reseal() {
+    let e = Env::setup(Some(5)).await;
+    e.seal(due()).await;
+    let first = e.status().await;
+    assert!(first.missing_fields[0].contains("5時"));
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(e.sqlite());
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM samples_1 WHERE ptime=?")
+        .bind(start() + HOUR_MS)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    e.seal(due() + HOUR_MS).await;
+    let second = e.status().await;
+    assert!(second.missing_fields[0].contains("1時"));
+    assert_ne!(first.confirmation_id, second.confirmation_id);
+    assert!(is_revision_conflict(
+        &e.manual(ManualCompletion {
+            confirmation_id: &first.confirmation_id.unwrap(),
+            ..editor(0)
+        })
+        .await
+        .unwrap_err()
+    ));
+    assert!(storage::latest(&e.pool, &e.key).await.unwrap().is_none());
+    assert_eq!(
+        e.manual(ManualCompletion {
+            confirmation_id: &second.confirmation_id.unwrap(),
+            ..editor(0)
+        })
+        .await
+        .unwrap(),
+        CompletionOutcome::Created { revision: 1 }
+    );
+    e.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_status_is_read_only_and_requires_explicit_missing_confirmation() {
+    let e = Env::setup(Some(5)).await;
+    let target = actions::FinalTarget {
+        report_id: e.key.report_id,
+        kind: "daily".into(),
+        period: DAY.into(),
+    };
+    let now = due() + 8 * DAY_MS;
+    let waiting = e.service().status(target.clone(), now).await.unwrap();
+    assert!(!waiting.can_complete);
+    e.seal(now).await;
+    let status = e.service().status(target.clone(), now).await.unwrap();
+    assert!(status.can_complete && status.missing);
+    assert_eq!(status.revision, 0);
+    assert_eq!(status.definition_revision, 1);
+    assert!(actions::list(&e.pool, actions::FinalFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
+    e.auto(now).await;
+    let filter = actions::FinalFilter {
+        report_id: Some(e.key.report_id),
+        ..Default::default()
+    };
+    let rows = actions::list(&e.pool, filter.clone()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].revision, 0);
+    assert!(rows[0].message.is_some());
+    let confirmation_id = status.confirmation_id.unwrap();
+    let no_ack = |n| ManualCompletion {
+        confirmation_id: &confirmation_id,
+        accept_missing: false,
+        ..editor(n)
+    };
+    assert!(e.manual(no_ack(0)).await.is_err());
+    assert!(is_revision_conflict(
+        &e.manual(ManualCompletion {
+            kind: "monthly",
+            ..editor(0)
+        })
+        .await
+        .unwrap_err()
+    ));
+    let draft = e
+        .service()
+        .manual_snapshot(
+            e.key.report_id,
+            DAY,
+            now,
+            ManualCompletion {
+                confirmation_id: &confirmation_id,
+                ..editor(0)
+            },
+        )
+        .await
+        .unwrap();
+    let row = actions::commit(&e.pool, draft).await.unwrap();
+    assert!(row.missing && !row.automatic);
+    assert!(e.manual(no_ack(1)).await.is_err());
+    let rows = actions::list(&e.pool, filter).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].revision, 1);
+    let detail = actions::get(&e.pool, target, 1).await.unwrap();
+    assert_eq!(detail.reason.as_deref(), Some(editor(0).reason));
+    let body = serde_json::to_string(&detail).unwrap();
+    assert!(!body.contains(editor(0).actor));
+    assert!(!body.contains(".sqlite3"));
     e.close().await;
 }
 
