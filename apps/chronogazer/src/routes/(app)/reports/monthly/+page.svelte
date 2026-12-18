@@ -2,7 +2,7 @@
 	/**
 	 * 月報の途中経過（#1232 段 3c、docs/chronogazer/report-design.md §5.2・§9）。
 	 * `/reports/monthly?id=<帳票 id>&month=YYYY-MM` で、帳票の定義に従った 1 か月（1 行 = 1 日）の
-	 * 表を今の値から計算して出す。**完成版ではなく、保存もされない**（完成版の固定は段 4）。
+	 * 表を今の値から計算して出す。表示時は読み取りだけ。完成状況の確認と手動の保存は CompletionPanel で行う。
 	 *
 	 * - 月は `type="month"`・前月/翌月・今月。変えたら URL を `replaceState` で合わせる。`month` の
 	 *   省略は端末のローカルの今月。明示した不正な値は API を呼ばず誤りを出す。
@@ -15,6 +15,8 @@
 	import { page } from '$app/state';
 	import { resolveAppPath } from '#lib/navigation.js';
 	import ReportTableView from '#lib/reports/ReportTableView.svelte';
+	import CompletionPanel from '#lib/reports/CompletionPanel.svelte';
+	import { sessionStore } from '#lib/session.svelte.js';
 	import { createRequestGuard } from '#lib/reports/requestGuard.js';
 	import { getMonthlyReport, type MonthlyReportTable } from '#lib/banto/reportsAdmin.js';
 	import {
@@ -120,7 +122,9 @@
 		<header class="head">
 			<h2>{table ? table.title || table.name : '月報の途中経過'}</h2>
 			<p class="note">
-				<strong>途中経過です。</strong>完成版ではなく、保存もされません。{#if table}帳票:
+				<strong>
+					途中経過です。
+				</strong>表示だけでは保存しません。完成版は「完成状況を確認」から開けます。{#if table}帳票:
 					{table.name}・{table.month}{/if}
 			</p>
 		</header>
@@ -165,6 +169,15 @@
 		{:else if error}
 			<p class="error" role="alert">{error.message}</p>
 		{:else if table}
+			{#key table}
+				{#key sessionStore.identity}
+					<CompletionPanel
+						target={{ reportId: table.reportId, kind: 'monthly', period: table.month }}
+						definitionRevision={table.revision}
+					/>
+				{/key}
+			{/key}
+			<h3>途中経過</h3>
 			<ReportTableView
 				headLabel="日"
 				labels={dayRowLabels(table.rows)}
