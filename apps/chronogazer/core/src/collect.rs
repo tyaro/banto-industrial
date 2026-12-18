@@ -2652,7 +2652,11 @@ impl CollectorService {
                 from_ms: page.from_ms,
                 to_ms: page.to_ms,
             },
-            categories: vec![EventCategory::Collection, EventCategory::Threshold],
+            categories: vec![
+                EventCategory::Collection,
+                EventCategory::Threshold,
+                EventCategory::Store,
+            ],
             producer: Some(LOCAL_PRODUCER.to_owned()),
             ..Default::default()
         };
@@ -5596,6 +5600,47 @@ mod tests {
         let keys = simulated_connection_keys(&snapshot);
         let expected: HashSet<String> = ["conn:2".to_string()].into_iter().collect();
         assert_eq!(keys, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn store_events_are_listed_without_internal_details() {
+        use banto_historian::events::{
+            EventBody, EventCategory, EventStore, NewEvent, LOCAL_PRODUCER,
+        };
+        let dir = TempDir::new();
+        let store = EventStore::open(
+            &banto_tstore::DataPlace::Path(dir.path().to_path_buf()),
+            Arc::new(banto_tstore::SystemClock),
+            "test",
+        )
+        .await
+        .unwrap();
+        let kinds = ["archive_failed", "archive_rewritten", "abnormal_end"];
+        let events = kinds.map(|kind| {
+            let mut body = EventBody::new(EventCategory::Store, kind, 100);
+            body.internal_detail = Some("private-file-name".into());
+            NewEvent {
+                producer: LOCAL_PRODUCER.into(),
+                producer_event_id: kind.into(),
+                body,
+            }
+        });
+        for row in store.append(&events).await.unwrap() {
+            row.unwrap();
+        }
+        let page = CollectorService::read_event_store(&store, EventPage::default())
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, 3);
+        assert!(page
+            .rows
+            .iter()
+            .map(|row| row.kind.as_str())
+            .eq(kinds.into_iter().rev()));
+        assert!(!serde_json::to_string(&page)
+            .unwrap()
+            .contains("private-file-name"));
+        store.close().await.unwrap();
     }
 
     /// `collect_events` に 1 行入れる。**`detail` を呼び出し側が決められる**
