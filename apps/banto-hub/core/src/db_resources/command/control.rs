@@ -252,6 +252,38 @@ pub(crate) async fn set_command_acceptance(
     command_status(manager).await
 }
 
+#[derive(sqlx::FromRow)]
+struct ExistingCase {
+    id: i64,
+    audit_id: i64,
+    source_id: Option<String>,
+    correlation_id: String,
+    request_id: Option<i64>,
+    closed: bool,
+}
+
+// 新規報告で保持期限を過ぎた元監査は仮監査を作って扱う。後付けの紐付けには実在が必須。
+async fn hold_original(
+    db: &mut SqliteConnection,
+    request: i64,
+    correlation: &str,
+) -> Result<Option<i64>, Error> {
+    let held=sqlx::query("UPDATE hub_db_audit SET held=1 WHERE id=? AND category='command'
+        AND action='execute' AND correlation_id=? AND result<>'pending' AND held=0 AND closed_at IS NULL")
+        .bind(request).bind(correlation).execute(&mut *db).await?;
+    if held.rows_affected() == 1 {
+        return Ok(Some(request));
+    }
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM hub_db_audit WHERE id=?)")
+        .bind(request)
+        .fetch_one(db)
+        .await?
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(None)
+}
+
 pub(crate) async fn open_investigation(
     manager: &CollectorManager,
     actor: &str,
@@ -278,47 +310,67 @@ pub(crate) async fn open_investigation(
     sqlx::query("UPDATE hub_db_command_control SET enabled=0")
         .execute(&mut *tx)
         .await?;
-    let existing = sqlx::query_as::<_, (i64, Option<String>, String, Option<i64>)>(
-        "SELECT id,source_id,correlation_id,request_id FROM hub_db_investigations
-        WHERE request_id=? OR (source_id=? AND correlation_id=?)",
+    let existing = sqlx::query_as::<_, ExistingCase>(
+        "SELECT id,audit_id,source_id,correlation_id,request_id,closed_at IS NOT NULL AS closed
+         FROM hub_db_investigations WHERE request_id=? OR (source_id=? AND correlation_id=?)",
     )
     .bind(input.request_id)
     .bind(&input.source_id)
     .bind(&input.correlation_id)
     .fetch_all(&mut *tx)
     .await?;
-    if let Some((id, source, correlation, request)) = existing.first() {
+    if let Some(case) = existing.first() {
         if existing.len() != 1
-            || *correlation != input.correlation_id
-            || source.as_ref().is_some_and(|s| *s != input.source_id)
-            || input.request_id.is_some() && *request != input.request_id
+            || case.closed
+            || case.correlation_id != input.correlation_id
+            || case
+                .source_id
+                .as_ref()
+                .is_some_and(|s| *s != input.source_id)
+            || case
+                .request_id
+                .zip(input.request_id)
+                .is_some_and(|(a, b)| a != b)
         {
             return Err(Error::Conflict);
         }
-        sqlx::query("UPDATE hub_db_investigations SET source_id=? WHERE id=?")
-            .bind(&input.source_id)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-    } else {
-        let original = sqlx::query_as::<_, (i64, String, String, Option<String>, String)>(
-            "SELECT id,category,action,correlation_id,result FROM hub_db_audit WHERE id=?",
-        )
-        .bind(input.request_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let audit_id = if let Some((id, category, action, correlation, result)) = original {
-            if category != "command"
-                || action != "execute"
-                || correlation.as_ref() != Some(&input.correlation_id)
-                || result == "pending"
-            {
+        if let (None, Some(request)) = (case.request_id, input.request_id) {
+            // SCADA の報告に元監査を追記する。案件の起票者・起票日時・調査 ID は変えない。
+            let original = hold_original(&mut tx, request, &input.correlation_id)
+                .await?
+                .ok_or(Error::Conflict)?;
+            let linked=sqlx::query("UPDATE hub_db_investigations SET audit_id=?,request_id=?
+                WHERE id=? AND request_id IS NULL AND closed_at IS NULL AND source_id=? AND correlation_id=?")
+                .bind(original).bind(request).bind(case.id).bind(&input.source_id).bind(&input.correlation_id)
+                .execute(&mut *tx).await?;
+            if linked.rows_affected() != 1 {
                 return Err(Error::Conflict);
             }
-            sqlx::query("UPDATE hub_db_audit SET held=1 WHERE id=?")
-                .bind(id)
+            // 参照を移してから仮監査だけを除く。held=1 のままなので保持枠に加算されない。
+            let removed = sqlx::query(
+                "DELETE FROM hub_db_audit WHERE id=? AND category='command'
+                AND action='external_report' AND held=1 AND result='unknown' AND correlation_id=?",
+            )
+            .bind(case.audit_id)
+            .bind(&input.correlation_id)
+            .execute(&mut *tx)
+            .await?;
+            if removed.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+        } else if case.source_id.is_none() {
+            sqlx::query("UPDATE hub_db_investigations SET source_id=? WHERE id=?")
+                .bind(&input.source_id)
+                .bind(case.id)
                 .execute(&mut *tx)
                 .await?;
+        }
+    } else {
+        let original = match input.request_id {
+            Some(request) => hold_original(&mut tx, request, &input.correlation_id).await?,
+            None => None,
+        };
+        let audit_id = if let Some(id) = original {
             id
         } else {
             sqlx::query(

@@ -305,6 +305,8 @@ impl Execution {
                 Err(oneshot::error::TryRecvError::Empty)
             )
         {
+            // 受付前に待機期限を過ぎた場合や呼出元を失った場合は pending を作らない。
+            let _ = command_rejected(&pool, "execute", Timeout.code()).await;
             return Err(Timeout);
         }
         let receipt = begin(
@@ -419,6 +421,7 @@ pub(crate) async fn command_execute(
     };
     let (_client, cancelled) = oneshot::channel();
     let Some(work) = manager.detached().spawn(request.run(cancelled)) else {
+        let _ = timeout_at(deadline, command_rejected(&pool, "execute", Stopped.code())).await;
         return response(Err(Stopped), identity);
     };
     let result = match timeout_at(deadline, work).await {

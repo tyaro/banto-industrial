@@ -119,6 +119,184 @@ async fn command_schema_and_stopped_registration() {
 }
 
 #[tokio::test]
+async fn cancelled_expired_and_shutdown_before_start_record_only_rejections() {
+    for expired in [false, true] {
+        let (m, c, key) = setup().await;
+        resume(&m).await.unwrap();
+        let (client, cancelled) = oneshot::channel();
+        let now = Instant::now();
+        let request = Execution {
+            manager: m.clone(),
+            command: c,
+            secret: key,
+            body: json!({"correlationId":"batch-1"}),
+            deadline: if expired {
+                now
+            } else {
+                now + Duration::from_secs(5)
+            },
+            progress: Arc::new(Mutex::new(Progress::default())),
+        };
+        if !expired {
+            drop(client);
+        }
+        assert_eq!(request.run(cancelled).await, Err(Timeout));
+        assert_rejected_only(&m, "timeout").await;
+    }
+    let (m, c, key) = setup().await;
+    resume(&m).await.unwrap();
+    m.detached().close();
+    let body = json!({"contractVersion":c.version,"correlationId":"batch-1","recordName":"result",
+        "batchId":"42","triggeredAt":"2026-01-01T00:00:00Z","values":{"rpm":42}})
+    .to_string();
+    let (status, reply) = command_execute(
+        &m,
+        &key,
+        "batch",
+        body.as_bytes(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(status, 503);
+    assert_eq!(reply["code"], "registration_stopped");
+    assert_rejected_only(&m, "registration_stopped").await;
+}
+
+async fn assert_rejected_only(m: &CollectorManager, reason: &str) {
+    let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT category,result,reason FROM hub_db_audit WHERE action='execute'",
+    )
+    .fetch_all(&m.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            "dataset".to_string(),
+            "rejected".to_string(),
+            Some(reason.to_owned())
+        )]
+    );
+    let status = command_status(m).await.unwrap();
+    assert_eq!(status["pending"], 0);
+    assert_eq!(status["inFlight"], 0);
+    assert_eq!(status["unresolved"], 0);
+}
+
+#[tokio::test]
+async fn scada_report_can_link_a_late_hub_id_without_replaying_or_double_counting() {
+    let (m, c, _) = setup().await;
+    let db = m.pool();
+    resume(&m).await.unwrap();
+    let receipt = begin(&m, &c, "batch-1").await.unwrap();
+    let status = open_investigation(&m, "operator", report("line1", None))
+        .await
+        .unwrap();
+    let first = &status["investigations"][0];
+    let case = first["id"].as_i64().unwrap();
+    let request = status["recent"][0]["id"].as_i64().unwrap();
+    let link = || open_investigation(&m, "reviewer", report("line1", Some(request)));
+    assert_eq!(link().await.unwrap_err(), Error::Conflict); // pending
+    finish(&m, receipt, Ok(()), Duration::ZERO, false).await;
+    let retained = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT retained FROM hub_db_audit_limits WHERE category='command'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(retained().await, 1);
+    let placeholder =
+        sqlx::query_scalar::<_, i64>("SELECT audit_id FROM hub_db_investigations WHERE id=?")
+            .bind(case)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        open_investigation(&m, "reviewer", report("line1", Some(placeholder)))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let mut other = report("line1", Some(request));
+    other.correlation_id = "different".into();
+    assert_eq!(
+        open_investigation(&m, "reviewer", other).await.unwrap_err(),
+        Error::Conflict
+    );
+    // 参照変更後の仮監査除去に失敗しても、元監査の保持と参照変更を両方戻す。
+    sqlx::query(
+        "CREATE TRIGGER keep_report BEFORE DELETE ON hub_db_audit WHEN OLD.action='external_report'
+        BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(link().await.is_err());
+    assert_eq!(retained().await, 1);
+    assert_eq!(
+        command_status(&m).await.unwrap()["investigations"][0],
+        *first
+    );
+    sqlx::query("DROP TRIGGER keep_report")
+        .execute(&db)
+        .await
+        .unwrap();
+    let linked = link().await.unwrap();
+    assert_eq!(linked["unresolved"], 1);
+    let item = &linked["investigations"][0];
+    assert_eq!(item["id"], case);
+    assert_eq!(item["openedAt"], first["openedAt"]);
+    assert_eq!(item["result"], "success");
+    assert_eq!(item["requestId"], request);
+    assert_eq!(link().await.unwrap()["unresolved"], 1);
+    assert_eq!(retained().await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT opened_by FROM hub_db_investigations WHERE id=?")
+            .bind(case)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        "operator"
+    );
+    assert_eq!(
+        open_investigation(&m, "reviewer", report("line2", Some(request)))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        open_investigation(&m, "reviewer", report("line1", Some(placeholder)))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    close_investigation(&m, "reviewer", case, resolution(true))
+        .await
+        .unwrap();
+    assert_eq!(retained().await, 1);
+    assert_eq!(link().await.unwrap_err(), Error::Conflict);
+    assert_eq!(
+        open_investigation(&m, "reviewer", report("line1", None))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let saved = sqlx::query_as::<_, (i64, String, String, i64)>(
+        "SELECT id,action,result,held FROM hub_db_audit WHERE category='command'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        vec![(request, "execute".to_owned(), "success".to_owned(), 0)]
+    );
+    resume(&m).await.unwrap();
+}
+
+#[tokio::test]
 async fn restart_preserves_identity_and_unconfirmed_never_becomes_success() {
     let (m, c, _) = setup().await;
     resume(&m).await.unwrap();
