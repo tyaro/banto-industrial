@@ -9,13 +9,14 @@ pub struct LanConfig {
     origin: Url,
     start: String,
     paths: BTreeSet<String>,
+    api_paths: BTreeSet<String>,
     pin: [u8; 32],
 }
 
 impl fmt::Debug for LanConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LanConfig")
-            .field("path_count", &self.paths.len())
+            .field("path_count", &(self.paths.len() + self.api_paths.len()))
             .finish_non_exhaustive()
     }
 }
@@ -38,6 +39,7 @@ impl LanConfig {
             origin,
             start: start_path.into(),
             paths: BTreeSet::from([target.path().to_owned()]),
+            api_paths: BTreeSet::new(),
             pin,
         })
     }
@@ -45,11 +47,26 @@ impl LanConfig {
     /// クエリを含まないパスを 1 件追加する。子パス・前方一致は許可しない。
     /// パスに使える文字は ASCII 英数字と / - . _ ~ に限る。
     pub fn allow_path(mut self, path: &str) -> Result<Self, LanError> {
-        if resolve(&self.origin, path)?.query().is_some() {
+        if resolve(&self.origin, path)?.query().is_some() || self.api_paths.contains(path) {
             return Err(LanError::InvalidPath);
         }
         self.paths.insert(path.into());
         Ok(self)
+    }
+
+    /// 読み取り API のパスを完全一致で許可する。窓はこの API の 4xx・5xx を
+    /// 表示画面へ返す。クエリ付きの登録や開始画面・資産との兼用はできない。
+    pub fn allow_api(mut self, path: &str) -> Result<Self, LanError> {
+        if resolve(&self.origin, path)?.query().is_some() || self.paths.contains(path) {
+            return Err(LanError::InvalidPath);
+        }
+        self.api_paths.insert(path.into());
+        Ok(self)
+    }
+
+    pub(super) fn is_api(&self, path: &str) -> bool {
+        self.api_paths
+            .contains(path.split_once('?').map_or(path, |(p, _)| p))
     }
 
     /// 最初の表示用パス（設定したクエリを含む）。
@@ -59,7 +76,7 @@ impl LanConfig {
 
     pub(crate) fn target(&self, path_and_query: &str) -> Result<Url, LanError> {
         let url = resolve(&self.origin, path_and_query)?;
-        if !self.paths.contains(url.path()) {
+        if !self.paths.contains(url.path()) && !self.is_api(url.path()) {
             return Err(LanError::Denied);
         }
         Ok(url)
@@ -247,6 +264,33 @@ mod tests {
     }
 
     #[test]
+    fn api_paths_are_exact_and_cannot_double_as_pages_or_assets() {
+        let c = LanConfig::new("https://panel", "/live?line=1", PIN)
+            .unwrap()
+            .allow_path("/view.js")
+            .unwrap()
+            .allow_api("/data")
+            .unwrap();
+        for path in ["/data", "/data?line=2", "/data?value=/view.js"] {
+            assert!(c.is_api(path));
+            assert!(c.target(path).is_ok());
+        }
+        for path in ["/data/", "/Data", "/data/child"] {
+            assert!(!c.is_api(path));
+            assert!(matches!(c.target(path), Err(LanError::Denied)));
+        }
+        assert!(!c.is_api(c.start_path()));
+        assert!(!c.is_api("/view.js?path=/data"));
+        for path in ["/live", "/view.js", "/data?line=2", "/other?"] {
+            assert!(matches!(
+                c.clone().allow_api(path),
+                Err(LanError::InvalidPath)
+            ));
+        }
+        assert!(matches!(c.allow_path("/data"), Err(LanError::InvalidPath)));
+    }
+
+    #[test]
     fn same_checks_for_start_allowlist_and_request_before_and_after_resolution() {
         let origin = "https://panel";
         let c = LanConfig::new(origin, "/live", PIN).unwrap();
@@ -278,6 +322,7 @@ mod tests {
         ] {
             assert!(LanConfig::new(origin, path, PIN).is_err(), "{path:?}");
             assert!(c.clone().allow_path(path).is_err(), "{path:?}");
+            assert!(c.clone().allow_api(path).is_err(), "{path:?}");
             assert!(c.target(path).is_err(), "{path:?}");
         }
     }

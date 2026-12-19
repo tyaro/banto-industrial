@@ -1,5 +1,5 @@
 //! Windows 専用の表示窓。LAN の URL は一度も WebView に渡さない。
-use super::{guard, LanClient, LanError};
+use super::{guard, LanClient, LanError, LanResponse};
 use std::{
     sync::{mpsc, Arc, Mutex},
     time::Duration,
@@ -47,27 +47,46 @@ fn denied() -> Response<Vec<u8>> {
     response(403, "text/plain", Vec::new())
 }
 
+fn relay(result: Result<LanResponse, LanError>, api: bool) -> Result<Response<Vec<u8>>, LanError> {
+    let reply = result?;
+    match reply.status {
+        200..=299 => {
+            let mime = reply
+                .content_type
+                .as_deref()
+                .unwrap_or("application/octet-stream");
+            Ok(response(reply.status, mime, reply.body))
+        }
+        // API のエラー本文は HTML 等を含み得るため、状態だけをページへ返す。
+        400..=599 if api => Ok(response(reply.status, "text/plain", Vec::new())),
+        _ => Err(LanError::Transport),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Failed(LanError),
+    Closed,
+}
+
 struct Generation {
-    window: WebviewWindow,
-    failure: mpsc::Sender<LanError>,
+    label: String,
+    end: mpsc::Sender<End>,
 }
 type Active = Arc<Mutex<Option<Generation>>>;
 
-// 失敗判定と応答引き渡しを直列化。古い世代の失敗で新しい窓を閉じない。
-fn retire(active: &Active, label: &str, reason: LanError) {
-    let mut current = active.lock().unwrap();
-    if current.as_ref().is_some_and(|g| g.window.label() == label) {
-        let old = current.take().unwrap();
-        drop(current);
-        let _ = old.window.hide();
-        // 見張り側が定期確認の応答を待っていても、この世代は直ちに破棄する。
-        let _ = old.window.destroy();
-        let _ = old.failure.send(reason);
+// 終了理由の確定と応答引き渡しを直列化。窓の破棄は通知を受けた見張り側で行う。
+// その Destroyed 通知や古い世代の遅延応答では終了理由を上書きできない。
+fn retire(active: &Active, label: &str, reason: End) {
+    let mut live = active.lock().unwrap();
+    if current(&live, label) {
+        let old = live.take().unwrap();
+        let _ = old.end.send(reason);
     }
 }
 
 fn current(active: &Option<Generation>, label: &str) -> bool {
-    active.as_ref().is_some_and(|g| g.window.label() == label)
+    active.as_ref().is_some_and(|g| g.label == label)
 }
 
 /// 専用アプリで使う LAN 窓。設定側の窓と Tauri の操作権限を割り当てないこと。
@@ -110,22 +129,16 @@ pub fn init(client: LanClient) -> TauriPlugin<Wry> {
             let client = client.clone();
             let path = path.to_owned();
             tauri::async_runtime::spawn(async move {
-                let result = client.get(&path).await;
-                match result {
-                    Ok(reply) if (200..300).contains(&reply.status) => {
+                match relay(client.get(&path).await, client.config.is_api(&path)) {
+                    Ok(reply) => {
                         let live = active.lock().unwrap();
                         if current(&live, &label) {
-                            let mime = reply
-                                .content_type
-                                .as_deref()
-                                .unwrap_or("application/octet-stream");
-                            return send.respond(response(reply.status, mime, reply.body));
+                            return send.respond(reply);
                         }
                     }
-                    result => {
-                        let err = result.err().unwrap_or(LanError::Transport);
+                    Err(err) => {
                         eprintln!("banto-kiosk-window: LAN 本文・資産の取得失敗 ({err})");
-                        retire(&active, &label, err);
+                        retire(&active, &label, End::Failed(err));
                     }
                 }
                 send.respond(denied());
@@ -224,8 +237,10 @@ fn open(app: &AppHandle, label: &str) -> Result<Panel, &'static str> {
     Ok(panel)
 }
 
-fn probe(client: &LanClient) -> Result<(), LanError> {
-    tauri::async_runtime::block_on(client.get(client.start_path()))
+async fn probe(client: &LanClient) -> Result<(), LanError> {
+    client
+        .get(client.start_path())
+        .await
         .and_then(|reply| {
             if reply.status == 200 {
                 Ok(())
@@ -234,6 +249,46 @@ fn probe(client: &LanClient) -> Result<(), LanError> {
             }
         })
         .inspect_err(|err| eprintln!("banto-kiosk-window: LAN 到達確認失敗 ({err})"))
+}
+
+fn watch(
+    client: &LanClient,
+    active: &Active,
+    label: &str,
+    events: mpsc::Receiver<End>,
+) -> Result<End, &'static str> {
+    let mut pending: Option<tauri::async_runtime::JoinHandle<()>> = None;
+    loop {
+        match events.recv_timeout(INTERVAL) {
+            Ok(reason) => {
+                if let Some(task) = pending {
+                    task.abort();
+                }
+                return Ok(reason);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("監視の切断"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // 到達確認が遅くても失敗や手動終了の通知を受け続ける。同時に 1 件だけ。
+                if pending
+                    .as_ref()
+                    .is_some_and(|task| !task.inner().is_finished())
+                {
+                    continue;
+                }
+                let client = client.clone();
+                let active = active.clone();
+                let label = label.to_owned();
+                pending = Some(tauri::async_runtime::spawn(async move {
+                    if !current(&active.lock().unwrap(), &label) {
+                        return;
+                    }
+                    if let Err(err) = probe(&client).await {
+                        retire(&active, &label, End::Failed(err));
+                    }
+                }));
+            }
+        }
+    }
 }
 
 fn run(app: &AppHandle, client: LanClient, active: Active) -> Result<(), &'static str> {
@@ -249,15 +304,22 @@ fn run(app: &AppHandle, client: LanClient, active: Active) -> Result<(), &'stati
         if app.get_webview_window(STATUS).is_none() {
             break;
         }
-        let reason = match probe(&client) {
+        let reason = match tauri::async_runtime::block_on(probe(&client)) {
             Err(err) => err,
             Ok(()) => {
                 let label = format!("banto-kiosk-lan-{generation}");
                 let panel = open(app, &label)?;
-                let (failure, errors) = mpsc::channel();
+                let (end, events) = mpsc::channel();
                 *active.lock().unwrap() = Some(Generation {
-                    window: panel.window.clone(),
-                    failure,
+                    label: label.clone(),
+                    end,
+                });
+                let on_close = active.clone();
+                let closing_label = label.clone();
+                panel.window.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
+                        retire(&on_close, &closing_label, End::Closed);
+                    }
                 });
                 *panel.navigation.lock().unwrap() = Some(start.clone());
                 panel.window.show().map_err(|_| "表示窓の表示")?;
@@ -266,19 +328,12 @@ fn run(app: &AppHandle, client: LanClient, active: Active) -> Result<(), &'stati
                     .window
                     .navigate(start.clone())
                     .map_err(|_| "開始画面への遷移")?;
-                loop {
-                    match errors.recv_timeout(INTERVAL) {
-                        Ok(err) => break err,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return Err("監視の切断"),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if app.get_webview_window(&label).is_none() {
-                                active.lock().unwrap().take();
-                                return Ok(());
-                            }
-                            if let Err(err) = probe(&client) {
-                                retire(&active, &label, err);
-                            }
-                        }
+                match watch(&client, &active, &label, events)? {
+                    End::Failed(err) => err,
+                    End::Closed => {
+                        // 隠れた状態画面だけがアプリを生かし続けないようにする。
+                        app.exit(0);
+                        return Ok(());
                     }
                 }
             }
@@ -299,4 +354,67 @@ fn run(app: &AppHandle, client: LanClient, active: Active) -> Result<(), &'stati
         std::thread::sleep(INTERVAL);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_end_reason_wins_even_when_destroyed_and_probe_failure_race() {
+        let active = Active::default();
+        let (end, events) = mpsc::channel();
+        *active.lock().unwrap() = Some(Generation {
+            label: "first".into(),
+            end,
+        });
+        retire(&active, "first", End::Failed(LanError::Tls));
+        assert!(!current(&active.lock().unwrap(), "first"));
+        retire(&active, "first", End::Closed);
+        assert_eq!(events.try_recv().unwrap(), End::Failed(LanError::Tls));
+        assert!(events.try_recv().is_err());
+
+        let (end, events) = mpsc::channel();
+        *active.lock().unwrap() = Some(Generation {
+            label: "second".into(),
+            end,
+        });
+        retire(&active, "first", End::Failed(LanError::Transport));
+        assert!(current(&active.lock().unwrap(), "second"));
+        retire(&active, "second", End::Closed);
+        retire(&active, "second", End::Failed(LanError::Transport));
+        assert_eq!(events.try_recv().unwrap(), End::Closed);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_api_http_errors_keep_the_window_and_do_not_expose_the_server_body() {
+        let reply = |status| {
+            Ok(LanResponse {
+                status,
+                content_type: Some("text/html".into()),
+                body: b"private".to_vec(),
+            })
+        };
+        for status in [400, 401, 404, 429, 500, 503, 599] {
+            let api = relay(reply(status), true).unwrap();
+            assert_eq!(api.status().as_u16(), status);
+            assert!(api.body().is_empty());
+            assert_eq!(api.headers()["content-type"], "text/plain");
+            assert_eq!(api.headers()["cache-control"], "no-store");
+            assert!(relay(reply(status), false).is_err());
+        }
+        for api in [false, true] {
+            assert_eq!(relay(reply(200), api).unwrap().body(), b"private");
+            assert!(relay(reply(302), api).is_err());
+            for error in [
+                LanError::Tls,
+                LanError::Transport,
+                LanError::Redirect,
+                LanError::TooLarge,
+            ] {
+                assert_eq!(relay(Err(error), api).unwrap_err(), error);
+            }
+        }
+    }
 }

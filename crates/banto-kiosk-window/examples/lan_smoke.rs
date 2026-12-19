@@ -36,7 +36,11 @@ mod smoke {
     // 別ポートへの試行が拒否された後も同じページが実行され続けることを、
     // API で取得した文字列を使う確認 GET で判定する。
     const JS: &str = r#"(async () => {
-        const phase = await (await fetch('/api')).text();
+        const unavailable = await fetch('/api');
+        if (unavailable.status !== 503 || (await unavailable.arrayBuffer()).byteLength !== 0) return;
+        const retry = await fetch('/api?retry=503');
+        if (retry.status !== 200) return;
+        const phase = await retry.text();
         document.title = 'LAN ' + phase;
         const other = 'https://127.0.0.1:PORT/';
         fetch(other + 'fetch').catch(() => {});
@@ -84,6 +88,7 @@ mod smoke {
         let mut switch = false;
         let mut phase = "first";
         let mut script = false;
+        let mut retry_pending = false;
         let mut api = false;
         loop {
             let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
@@ -124,13 +129,22 @@ mod smoke {
                 .ok_or("GET 以外の要求")?;
             eprintln!("A GET {path}");
             let mut done = false;
+            let mut status = "200 OK";
             let (mime, body) = match path {
                 "/panel" => ("text/html", HTML),
-                "/panel.js" => {
+                "/panel.js" if !script => {
                     script = true;
                     ("application/javascript", js.as_str())
                 }
-                "/api" if script => {
+                // エラー本文を含む 503 を返す。同じ JS が空の本文と 503 を確認した
+                // ときだけ再試行する。途中で窓を作り直すと JS の再取得で失敗する。
+                "/api" if script && !retry_pending && !api => {
+                    retry_pending = true;
+                    status = "503 Service Unavailable";
+                    ("text/plain", "server-only diagnostic")
+                }
+                "/api?retry=503" if retry_pending => {
+                    retry_pending = false;
                     api = true;
                     ("text/plain", phase)
                 }
@@ -141,7 +155,7 @@ mod smoke {
                 }
                 _ => return Err(format!("想定外の要求 {path}")),
             };
-            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             stream
                 .write_all(reply.as_bytes())
                 .await
@@ -174,7 +188,8 @@ mod smoke {
         let (b, _) = site(&ca, 2);
         let origin = format!("https://{}", listener.local_addr().unwrap());
         let mut config = LanConfig::new(&origin, "/panel", &pin).unwrap();
-        for path in ["/panel.js", "/api", "/done", "/probe"] {
+        config = config.allow_api("/api").unwrap();
+        for path in ["/panel.js", "/done", "/probe"] {
             config = config.allow_path(path).unwrap();
         }
         let client = LanClient::with_trusted_pem(config, ca.pem().as_bytes()).unwrap();
