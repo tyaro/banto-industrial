@@ -83,6 +83,7 @@
 pub mod broker_sim;
 pub mod client;
 pub mod collector;
+pub mod committed;
 pub mod config;
 pub mod current;
 pub mod error;
