@@ -1,5 +1,7 @@
-//! #1584 Hub 1 台分の設定宣言。保存済みの親・所有者・公開範囲との照合は次段で行う。
+//! #1584 Hub 1 台分の設定宣言。宣言単体の検査の後、保存済み設定との差分を計算する。
+pub(crate) mod diff;
 mod input;
+pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -24,10 +26,54 @@ pub struct Bundle {
     version: u8,
     pub(crate) bundle: String,
     pub(crate) prune: bool,
+    #[serde(serialize_with = "ordered")]
     pub(crate) connections: Vec<Connection>,
+    #[serde(serialize_with = "ordered")]
     pub(crate) groups: Vec<Group>,
+    #[serde(serialize_with = "ordered")]
     pub(crate) tags: Vec<Tag>,
+    #[serde(serialize_with = "ordered")]
     pub(crate) word_blocks: Vec<WordBlock>,
+}
+
+// 保存済みの親を調べる段階でも元の行番号でエラーを返せるよう、並べるのは出力時だけ。
+trait Resource: Serialize {
+    const KIND: &'static str;
+    fn key(&self) -> (&str, &str, &str);
+}
+
+fn ordered<T: Resource, S: serde::Serializer>(
+    rows: &[T],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut sorted: Vec<_> = rows.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    sorted.serialize(serializer)
+}
+
+impl Resource for Connection {
+    const KIND: &'static str = "connection";
+    fn key(&self) -> (&str, &str, &str) {
+        ("", "", &self.name)
+    }
+}
+impl Resource for Group {
+    const KIND: &'static str = "group";
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.connection, "", &self.name)
+    }
+}
+impl Resource for Tag {
+    const KIND: &'static str = "tag";
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.connection, &self.group, &self.name)
+    }
+}
+impl Resource for WordBlock {
+    const KIND: &'static str = "wordBlock";
+    fn key(&self) -> (&str, &str, &str) {
+        ("", "", &self.name)
+    }
 }
 
 impl std::fmt::Debug for Bundle {
@@ -267,12 +313,5 @@ pub fn parse(registry: &DriverRegistry, body: &[u8]) -> Result<Bundle, FieldErro
             ));
         }
     }
-    b.connections.sort_by(|a, b| a.name.cmp(&b.name));
-    b.groups
-        .sort_by(|a, b| (&a.connection, &a.name).cmp(&(&b.connection, &b.name)));
-    b.tags.sort_by(|a, b| {
-        (&a.connection, &a.group, &a.name).cmp(&(&b.connection, &b.group, &b.name))
-    });
-    b.word_blocks.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(b)
 }

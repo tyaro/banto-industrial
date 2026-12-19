@@ -289,7 +289,7 @@ impl Settings {
         mqtt: true,
     };
 
-    fn from_stops(stops: &HashSet<Route>) -> Self {
+    pub(crate) fn from_stops(stops: &HashSet<Route>) -> Self {
         Self {
             opcua: !stops.contains(&Route::Opcua),
             rest: !stops.contains(&Route::Rest),

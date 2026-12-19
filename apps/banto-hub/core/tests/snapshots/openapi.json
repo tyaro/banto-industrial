@@ -3484,6 +3484,68 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/config-bundle": {
+      "put": {
+        "operationId": "preview",
+        "parameters": [
+          {
+            "description": "true のみ指定可能",
+            "in": "query",
+            "name": "dryRun",
+            "required": true,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "差分・保存版・適用を妨げる条件",
+            "headers": {
+              "ETag": {
+                "description": "この Hub・保存版・正規化した宣言と確認結果に対応する強いタグ",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "管理セッションが必要"
+          },
+          "403": {
+            "description": "管理者権限または CSRF ヘッダーが必要"
+          },
+          "415": {
+            "description": "application/json が必要"
+          },
+          "422": {
+            "description": "宣言または確認モードの指定が不正"
+          }
+        },
+        "summary": "管理者セッションと X-Banto-Client が必要。設定宣言 v1 の確認専用。\nadd/change/remove は保存済み設定との差分。反映版は未追跡のため\nappliedRevision は null、applied は false を返す。",
+        "tags": [
+          "config-bundle"
+        ]
+      }
+    },
     "/api/db-command-acceptance": {
       "get": {
         "operationId": "command_status",
