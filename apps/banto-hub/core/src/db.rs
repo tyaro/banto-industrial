@@ -89,6 +89,7 @@
 //! - `0124_db_commands.sql` は DB 登録の受付・調査記録と監査保持を追加する。
 //! - `0125_word_blocks.sql` はワード列の定義と未完了の範囲書込みの印を追加する。
 //! - `0126_config_bundle_owners.sql` は束が作成した行とその定義の指紋を記録する。
+//! - `0127_config_bundle_recovery.sql` は反映待ちの保存版と是正前の保全情報を記録する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -440,6 +441,9 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     // `_sqlx_migrations_banto_tags`, so it no longer collides with this
     // app's migrator.
     banto_tags::migrate(pool).await?;
+    install_recovery_guards(pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
     // 共有テーブルの作成後に登録。手動削除・親からの連鎖削除でも所有権を残さない。
     sqlx::raw_sql(
         "CREATE TRIGGER IF NOT EXISTS hub_bundle_drop_connection AFTER DELETE ON plc_connections
@@ -487,6 +491,39 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
         .await
         .map_err(|err| BantoError::Storage(err.to_string()))?;
     Ok(())
+}
+
+/// #1584 REST の入口を通過して SQLite の書込待ちになった個別編集も、
+/// 保存版を変更できないようにする。是正だけは同一取引内で印を入れ替える。
+async fn install_recovery_guards(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for table in [
+        "plc_connections",
+        "plc_connection_secrets",
+        "collection_groups",
+        "tags",
+        "hub_group_publication",
+        "hub_word_blocks",
+        "hub_sink_groups",
+        "hub_sink_group_tags",
+        "hub_clock_sync",
+        "hub_db_resources",
+        "hub_db_resource_versions",
+        "hub_db_command_connections",
+        "pending_changes",
+        "hub_config_bundle_owners",
+    ] {
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER IF NOT EXISTS hub_pending_{table}_{op}
+                 BEFORE {op} ON {table} WHEN EXISTS(SELECT 1 FROM hub_config_bundle_pending)
+                 BEGIN SELECT RAISE(ABORT, 'hub_bundle: reflection pending'); END"
+            )))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await
 }
 
 #[cfg(test)]
@@ -647,7 +684,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126
+                125, 126, 127
             ]
         );
     }
@@ -781,7 +818,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126
+                125, 126, 127
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =

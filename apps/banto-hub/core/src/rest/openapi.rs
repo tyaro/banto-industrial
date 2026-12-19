@@ -76,6 +76,7 @@ use crate::clock_sync::{
         db_resources::issue,
         db_resources::revoke,
         config_bundle::preview,
+        config_bundle::correction,
         word_block_admin::list,
         word_block_admin::create,
         word_block_admin::remove,

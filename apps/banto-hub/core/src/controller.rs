@@ -390,6 +390,11 @@ impl CollectionController {
         self.status_tx.send_replace(self.status());
     }
 
+    /// サービス起動時も是正操作用の管理画面を開き、収集は開始しない。
+    pub fn bundle_pending(&self) -> bool {
+        self.manager.bundle_pending()
+    }
+
     /// #341（オーナー決定 2026-09-09 / 2026-09-14、`docs/hub/tag-server-design.md`
     /// §4.3）: 直前にコミットされたレジストリ変更を catalog へ反映し、収集が
     /// 実際に `Running` なら**収集を止めずに実行構成へも反映する** -
@@ -503,6 +508,9 @@ impl CollectionController {
         let _reset = LiveApplyFlagGuard(&self.live_apply_in_progress);
         let _guard = self.transition.lock().await;
         // ロックを取った**後**に読み直す（上の「古い snapshot の窓」）。
+        if self.bundle_pending() {
+            return Err("設定の再反映が必要です".into());
+        }
         // `RegistrySnapshot::load` は読み取りだけなので、失敗しても catalog・
         // 実行構成のどちらにも副作用は無い。
         let snapshot = RegistrySnapshot::load(&self.manager.pool())
@@ -669,6 +677,9 @@ impl CollectionController {
     }
 
     async fn start_locked(&self, mode: RunMode) -> Result<CollectionStatus, QuitInProgress> {
+        if self.bundle_pending() {
+            return Ok(self.status());
+        }
         {
             let mut state = self
                 .state

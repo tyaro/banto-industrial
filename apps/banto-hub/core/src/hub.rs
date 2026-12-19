@@ -1007,6 +1007,7 @@ pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_c
 /// [`CollectorManager::collector`]'s own field doc comment for why it needs a
 /// different (async-aware) lock.
 struct Inner {
+    bundle_pending: bool,
     map: Arc<TagMap>,
     publication: Arc<publication::Stops>,
     revision: u64,
@@ -1336,6 +1337,7 @@ impl CollectorManager {
             command_halted: Default::default(),
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
+                bundle_pending: false,
                 map: Arc::new(TagMap::empty()),
                 publication: Arc::default(),
                 revision: 0,
@@ -1372,7 +1374,7 @@ impl CollectorManager {
             None => &self.write_target_epoch,
         };
         (
-            inner.map.project(&inner.publication, route),
+            inner.visible_map().project(&inner.publication, route),
             banto_broker::WriteGeneration::capture(epoch.clone()),
             self.write_target_epoch(),
         )
@@ -2286,8 +2288,7 @@ impl CollectorManager {
         self.inner
             .lock()
             .expect("hub state lock poisoned")
-            .map
-            .clone()
+            .visible_map()
     }
 
     /// 今の catalog（`map`）とその `revision` を、`inner` の lock を 1 回だけ
@@ -2300,7 +2301,7 @@ impl CollectorManager {
     /// （`crate::rest::build_catalog_response` / `build_values_response`、gRPC の `get_catalog` / `read_values`）。
     pub fn catalog_with_revision(&self) -> (Arc<TagMap>, u64) {
         let inner = self.inner.lock().expect("hub state lock poisoned");
-        (inner.map.clone(), inner.revision)
+        (inner.visible_map(), inner.revision)
     }
 
     /// Snapshot the applied registry, not an in-flight database edit. This
@@ -2605,6 +2606,9 @@ impl CollectorManager {
 
     /// [`Self::apply_run`] の本体（`rebuild_lock` を握った後）。
     async fn apply_run_locked(&self, mode: crate::controller::RunMode) -> Result<(), String> {
+        if self.bundle_pending() {
+            return Err("設定の再反映が必要です".into());
+        }
         // #341 レビュー対応（2026-09-14）: 検証失敗も必ず `last_error`
         // （`/api/v1/status` の `last_config_error`）へ残す - 以前はここだけ
         // `map_err(..)?` で素通りしていて、`crate::rest::commit_catalog_and_notify`

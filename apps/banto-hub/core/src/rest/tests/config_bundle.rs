@@ -585,3 +585,5 @@ async fn concurrent_apply_consumes_one_confirmation_and_audits_only_the_summary(
     assert_eq!(summary["changeCount"], 0);
     assert_eq!(summary["removeCount"], 0);
 }
+
+mod recovery;

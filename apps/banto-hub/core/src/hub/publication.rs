@@ -237,7 +237,38 @@ impl Published {
     }
 }
 
+impl super::Inner {
+    pub(super) fn visible_map(&self) -> Arc<TagMap> {
+        if self.bundle_pending {
+            Arc::default()
+        } else {
+            self.map.clone()
+        }
+    }
+}
+
 impl CollectorManager {
+    pub(crate) fn bundle_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("hub state lock poisoned")
+            .bundle_pending
+    }
+
+    /// #1584 保存直前から全体の反映確認まで、旧版と新版の両方を非公開にする。
+    /// 開閉時は通常の公開変更と同様に、購読・書込双方の世代を進める。
+    pub(crate) fn set_bundle_pending(&self, pending: bool) {
+        let mut inner = self.inner.lock().expect("hub state lock poisoned");
+        if inner.bundle_pending != pending {
+            self.advance_write_target_epoch();
+            inner.bundle_pending = pending;
+            inner.revision += 1;
+            let revision = inner.revision;
+            drop(inner);
+            self.revision_tx.send_replace(revision);
+        }
+    }
+
     pub fn published(&self, route: Route) -> Published {
         self.project_catalog(Some(route))
     }
@@ -258,13 +289,13 @@ impl CollectorManager {
         enqueue: impl FnOnce() -> T,
     ) -> Option<T> {
         let inner = self.inner.lock().expect("hub state lock poisoned");
-        (inner.revision == revision).then(enqueue)
+        (!inner.bundle_pending && inner.revision == revision).then(enqueue)
     }
 
     fn project_catalog(&self, route: Option<Route>) -> Published {
         let inner = self.inner.lock().expect("hub state lock poisoned");
         Published {
-            map: inner.map.project(&inner.publication, route),
+            map: inner.visible_map().project(&inner.publication, route),
             revision: inner.revision,
         }
     }

@@ -135,6 +135,7 @@ PUT /api/collection-groups/{id}
 PUT /api/collection-groups/{id}/publication
 PUT /api/collection/mode
 PUT /api/config-bundle
+PUT /api/config-bundle/correction
 PUT /api/db-command-acceptance
 PUT /api/db-resources/{id}
 PUT /api/grpc-settings

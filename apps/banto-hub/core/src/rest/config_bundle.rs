@@ -19,8 +19,11 @@ use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use tokio::sync::broadcast;
 
+mod recovery;
+use recovery::{Correction, Pending};
 #[derive(Clone)]
-struct Admin {
+pub(super) struct Admin {
+    reflecting: Arc<tokio::sync::Mutex<()>>,
     manager: Arc<CollectorManager>,
     controller: Arc<CollectionController>,
     applied: Arc<Mutex<Option<(String, u64)>>>,
@@ -28,25 +31,31 @@ struct Admin {
     instance: Option<[u8; 32]>,
 }
 
-pub(super) fn router(
-    manager: Arc<CollectorManager>,
-    controller: Arc<CollectionController>,
-    events: broadcast::Sender<ServerEvent>,
-    auth: AuthState,
-    audit: AuditLogService,
-) -> Router {
-    // 別 Hub・再起動後に同一内容でも以前の確認結果を使い回せないようにする。
-    let mut nonce = [0; 32];
-    let instance = getrandom::fill(&mut nonce).ok().map(|()| nonce);
-    Router::new()
-        .route("/api/config-bundle", put(preview))
-        .with_state(Admin {
+impl Admin {
+    pub(super) fn new(
+        manager: Arc<CollectorManager>,
+        controller: Arc<CollectionController>,
+        events: broadcast::Sender<ServerEvent>,
+    ) -> Self {
+        // ETag を別 Hub・再起動後に使い回させない。
+        let mut nonce = [0; 32];
+        let instance = getrandom::fill(&mut nonce).ok().map(|()| nonce);
+        Self {
             manager,
             controller,
-            applied: Arc::default(),
             events,
             instance,
-        })
+            applied: Arc::default(),
+            reflecting: Arc::default(),
+        }
+    }
+}
+
+pub(super) fn router(admin: Admin, auth: AuthState, audit: AuditLogService) -> Router {
+    Router::new()
+        .route("/api/config-bundle", put(preview))
+        .route("/api/config-bundle/correction", put(correction))
+        .with_state(admin)
         .layer(middleware::from_fn_with_state(
             SessionRoleGuard {
                 auth: auth.clone(),
@@ -123,6 +132,44 @@ async fn preview(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    request(admin, actor, mode, headers, body, false).await
+}
+
+/// 未反映の設定を同じ束の新しい宣言で是正する。
+#[utoipa::path(put, path="/api/config-bundle/correction", tag="config-bundle",
+    params(("dryRun"=bool, Query, description="true で差分確認、false で是正"),
+           ("If-Match"=Option<String>, Header, description="是正確認で得た ETag")),
+    request_body=Object,
+    responses(
+        (status=200, body=Object, description="是正理由・失敗版・宣言を照合した結果"),
+        (status=401,description="管理セッションが必要"),
+        (status=403,description="管理者権限または CSRF ヘッダーが必要"),
+        (status=409,description="未反映の対象束でない、または停止・整合性の条件を満たさない"),
+        (status=412,description="保存版または確認内容の不一致"),
+        (status=415,description="application/json が必要"),
+        (status=422,description="是正理由・版・宣言または確認モードが不正"),
+        (status=428,description="If-Match が必要"),
+        (status=500,description="保全・保存または監査に失敗")
+    )
+)]
+async fn correction(
+    State(admin): State<Admin>,
+    Extension(actor): Extension<AuditActor>,
+    mode: Result<Query<Mode>, QueryRejection>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    request(admin, actor, mode, headers, body, true).await
+}
+
+async fn request(
+    admin: Admin,
+    actor: AuditActor,
+    mode: Result<Query<Mode>, QueryRejection>,
+    headers: HeaderMap,
+    body: Bytes,
+    correct: bool,
+) -> Result<Response, ApiError> {
     let Ok(Query(Mode { dry_run })) = mode else {
         return Err(invalid(FieldError {
             field: "dryRun".into(),
@@ -138,7 +185,13 @@ async fn preview(
         return Ok(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
     }
     let registry = admin.manager.registry();
-    let desired = parse(registry, &body).map_err(invalid)?;
+    let (desired, correction) = if correct {
+        let correction = Correction::decode(&body)?;
+        let bytes = serde_json::to_vec(&correction.configuration).map_err(|_| unavailable())?;
+        (parse(registry, &bytes).map_err(invalid)?, Some(correction))
+    } else {
+        (parse(registry, &body).map_err(invalid)?, None)
+    };
     if !dry_run {
         let mut tags = headers.get_all(header::IF_MATCH).iter();
         let Some(tag) = tags.next() else {
@@ -148,9 +201,10 @@ async fn preview(
             return Ok(StatusCode::PRECONDITION_FAILED.into_response());
         }
         let manager = admin.manager.clone();
-        let Some(task) = manager
-            .detached()
-            .spawn(apply(admin, actor, desired, tag.clone()))
+        let Some(task) =
+            manager
+                .detached()
+                .spawn(apply(admin, actor, desired, tag.clone(), correction))
         else {
             return Ok(super::shutting_down_response());
         };
@@ -165,8 +219,20 @@ async fn preview(
     let saved = snapshot::load(&mut tx, registry)
         .await
         .map_err(|_| unavailable())?;
+    let pending = Pending::read(&mut tx).await?;
     tx.rollback().await.map_err(|_| unavailable())?;
-    let (reply, etag) = comparison(&admin, &saved, &desired)?;
+    if let Err(code) =
+        admin.check_correction(correction.as_ref(), pending.as_ref(), &saved, &desired)
+    {
+        return Ok(code.into_response());
+    }
+    let (reply, etag) = comparison(
+        &admin,
+        &saved,
+        &desired,
+        pending.as_ref(),
+        correction.as_ref(),
+    )?;
     Ok((
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -185,6 +251,8 @@ fn comparison(
     admin: &Admin,
     saved: &snapshot::Snapshot,
     desired: &Bundle,
+    pending: Option<&Pending>,
+    correction: Option<&Correction>,
 ) -> Result<(Preview, String), ApiError> {
     let diff = diff::compare(saved, desired).map_err(invalid)?;
     let mut blockers = Vec::new();
@@ -200,25 +268,40 @@ fn comparison(
     if diff.prune_blocked() {
         blockers.push("pruneBlocked");
     }
-    let applied_revision = admin
-        .applied
-        .lock()
-        .map_err(|_| unavailable())?
-        .as_ref()
-        .filter(|(_, generation)| *generation == admin.manager.configured_revision())
-        .map(|(revision, _)| revision.clone());
+    if pending.is_some() && correction.is_none() {
+        blockers.push(if admin.reflecting.try_lock().is_err() {
+            "reflectionInProgress"
+        } else {
+            "reflectionPending"
+        });
+    }
+    let applied_revision = if let Some(pending) = pending {
+        pending.applied_revision.clone()
+    } else {
+        admin
+            .applied
+            .lock()
+            .map_err(|_| unavailable())?
+            .as_ref()
+            .filter(|(_, generation)| *generation == admin.manager.configured_revision())
+            .map(|(revision, _)| revision.clone())
+    };
     let reply = Preview {
         dry_run: true,
         saved: false,
         saved_revision: saved.revision.clone(),
-        applied: applied_revision.as_ref() == Some(&saved.revision),
+        applied: pending.is_none() && applied_revision.as_ref() == Some(&saved.revision),
         applied_revision,
         diff,
         blockers,
     };
     let bytes = serde_json::to_vec(&reply).map_err(|_| unavailable())?;
     // 固定長の起動識別子と宣言ダイジェストに、保存版を含む実際の応答バイト列を結び付ける。
-    let canonical = serde_json::to_vec(desired).map_err(|_| unavailable())?;
+    let canonical = serde_json::to_vec(&(
+        desired,
+        correction.map(|c| ("correct", &c.expected_saved_revision, &c.reason)),
+    ))
+    .map_err(|_| unavailable())?;
     let digest = Sha256::new()
         .chain_update(admin.instance.ok_or_else(unavailable)?)
         .chain_update(Sha256::digest(canonical))
@@ -244,6 +327,7 @@ async fn apply(
     actor: AuditActor,
     desired: Bundle,
     tag: header::HeaderValue,
+    correction: Option<Correction>,
 ) -> Result<Response, ApiError> {
     // 差分ゼロなら稼働中でも書き込みなしで完了できる。変更時だけ停止保持を必須にする。
     let stopped = admin.controller.try_hold_stopped();
@@ -258,7 +342,19 @@ async fn apply(
     let before = snapshot::load(&mut tx, registry)
         .await
         .map_err(|_| unavailable())?;
-    let mut reply = match comparison(&admin, &before, &desired) {
+    let pending = Pending::read(&mut tx).await?;
+    if let Err(code) =
+        admin.check_correction(correction.as_ref(), pending.as_ref(), &before, &desired)
+    {
+        return Ok(code.into_response());
+    }
+    let mut reply = match comparison(
+        &admin,
+        &before,
+        &desired,
+        pending.as_ref(),
+        correction.as_ref(),
+    ) {
         Ok((reply, etag)) if tag.as_bytes() == etag.as_bytes() => reply,
         // 確認後の親削除などで比較自体が成立しない場合も再確認を求める。
         Ok(_) | Err(ApiError(BantoError::Validation { .. })) => {
@@ -280,6 +376,10 @@ async fn apply(
     if !reply.blockers.is_empty() {
         return Ok((StatusCode::CONFLICT, cache, Json(reply)).into_response());
     }
+    let _reflecting = admin.reflecting.lock().await;
+    if let Some(c) = &correction {
+        c.archive(&mut tx, &before).await?;
+    }
     let old = super::registry_before(&mut tx, registry)
         .await
         .map_err(|_| unavailable())?;
@@ -297,7 +397,7 @@ async fn apply(
     let catalog = super::preflight_transaction(&mut tx, &old)
         .await
         .map_err(|e| save_error(e.0))?;
-    let prepared = manager
+    manager
         .prepare_bundle_catalog(&mut tx, &catalog, mqtt_stopped)
         .await
         .map_err(save_error)?;
@@ -307,7 +407,14 @@ async fn apply(
     if changed(&diff::compare(&after, &desired).map_err(|_| unavailable())?) {
         return Err(unavailable());
     }
-    let detail = json!({
+    Pending::insert(
+        &mut tx,
+        &desired,
+        &after.revision,
+        reply.applied_revision.as_deref(),
+    )
+    .await?;
+    let mut detail = json!({
         "bundle": desired.bundle,
         "beforeRevision": before.revision,
         "afterRevision": after.revision,
@@ -315,12 +422,19 @@ async fn apply(
         "changeCount": reply.diff.change.len(),
         "removeCount": reply.diff.remove.len()
     });
+    if let Some(c) = &correction {
+        detail["reason"] = json!(c.reason);
+    }
     record_on_sqlite(
         &mut tx,
         &AuditEntry::by(
             Some(&actor),
             "rest",
-            "apply",
+            if correction.is_some() {
+                "correct"
+            } else {
+                "apply"
+            },
             "config_bundle",
             Some(&desired.bundle),
             Some(detail),
@@ -329,18 +443,34 @@ async fn apply(
     )
     .await
     .map_err(|_| unavailable())?;
-    tx.commit().await.map_err(|_| unavailable())?;
-    // COMMIT 後は await や再読込を挟まず、停止と公開更新の排他を保ったまま公開する。
-    let generation = manager.publish_catalog(&catalog, prepared);
-    *admin.applied.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((after.revision.clone(), generation));
+    manager.set_bundle_pending(true);
+    if tx.commit().await.is_err() {
+        // SQLite の確定に失敗した場合も永続状態を確かめるまで外部利用を閉じる。
+        if matches!(
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM hub_config_bundle_pending)")
+                .fetch_one(&pool)
+                .await,
+            Ok(false)
+        ) {
+            manager.set_bundle_pending(false);
+        }
+        return Err(unavailable());
+    }
+    let reflected = matches!(
+        admin.reflect(&after.revision, None).await,
+        Ok(recovery::Reflection::Complete)
+    );
     admin.controller.refresh_status();
     let _ = admin.events.send(ServerEvent::ResourceChanged {
         resource: "config_bundle".into(),
     });
     reply.saved_revision = after.revision.clone();
-    reply.applied_revision = Some(after.revision);
-    reply.applied = true;
+    if reflected {
+        reply.applied_revision = Some(after.revision);
+    } else {
+        reply.blockers.push("reflectionPending");
+    }
+    reply.applied = reflected;
     reply.saved = true;
     Ok((cache, Json(reply)).into_response())
 }

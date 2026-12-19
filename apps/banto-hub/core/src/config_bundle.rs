@@ -1,6 +1,7 @@
 //! #1584 Hub 1 台分の設定宣言。宣言単体の検査の後、保存済み設定との差分を計算する。
 pub(crate) mod diff;
 mod input;
+pub(crate) use input::Checked;
 pub(crate) mod ownership;
 pub(crate) mod save;
 pub(crate) mod snapshot;

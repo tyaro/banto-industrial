@@ -3577,6 +3577,84 @@
         ]
       }
     },
+    "/api/config-bundle/correction": {
+      "put": {
+        "operationId": "correction",
+        "parameters": [
+          {
+            "description": "true で差分確認、false で是正",
+            "in": "query",
+            "name": "dryRun",
+            "required": true,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "是正確認で得た ETag",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "是正理由・失敗版・宣言を照合した結果"
+          },
+          "401": {
+            "description": "管理セッションが必要"
+          },
+          "403": {
+            "description": "管理者権限または CSRF ヘッダーが必要"
+          },
+          "409": {
+            "description": "未反映の対象束でない、または停止・整合性の条件を満たさない"
+          },
+          "412": {
+            "description": "保存版または確認内容の不一致"
+          },
+          "415": {
+            "description": "application/json が必要"
+          },
+          "422": {
+            "description": "是正理由・版・宣言または確認モードが不正"
+          },
+          "428": {
+            "description": "If-Match が必要"
+          },
+          "500": {
+            "description": "保全・保存または監査に失敗"
+          }
+        },
+        "summary": "未反映の設定を同じ束の新しい宣言で是正する。",
+        "tags": [
+          "config-bundle"
+        ]
+      }
+    },
     "/api/db-command-acceptance": {
       "get": {
         "operationId": "command_status",

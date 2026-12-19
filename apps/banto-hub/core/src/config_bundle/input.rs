@@ -6,7 +6,7 @@ use serde::{
     Deserialize, Deserializer,
 };
 
-struct Checked(Value);
+pub(crate) struct Checked(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for Checked {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
