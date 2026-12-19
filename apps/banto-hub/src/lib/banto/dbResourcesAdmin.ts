@@ -1,5 +1,6 @@
 import { getAuthProvider } from '@banto/admin-core';
 import { CSRF_HEADER } from './setup';
+import type { CommandStatus, Resolution } from './dbCommandControl';
 
 export type DbKind = 'dataset' | 'command';
 export interface DbColumn {
@@ -110,4 +111,26 @@ export function issueDbKey(body: IssueKey) {
 }
 export function revokeDbKey(id: number) {
 	return request<void>(keys + '/' + id, 'DELETE');
+}
+
+const acceptance = '/api/db-command-acceptance';
+const investigations = '/api/db-command-investigations';
+export function readCommandStatus() {
+	return request<CommandStatus>(acceptance);
+}
+export function setCommandAcceptance(
+	input:
+		{ enabled: false } | { enabled: true; transactionsEnded: boolean; replayPrevented: boolean }
+) {
+	return request<CommandStatus>(acceptance, 'PUT', input);
+}
+export function reportInvestigation(input: {
+	sourceId: string;
+	correlationId: string;
+	requestId: number | null;
+}) {
+	return request<CommandStatus>(investigations, 'POST', input);
+}
+export function resolveInvestigation(id: number, input: Resolution) {
+	return request<CommandStatus>(investigations + '/' + id + '/close', 'POST', input);
 }

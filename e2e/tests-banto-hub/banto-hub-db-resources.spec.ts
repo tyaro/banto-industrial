@@ -1,5 +1,110 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Route } from '@playwright/test';
 import { ensureLoggedIn } from './banto-hub-auth';
+
+test('DB 登録受付を停止し、調査を閉じてから確認付きで再開する', async ({ page }) => {
+	await page.goto('/login');
+	await ensureLoggedIn(page);
+	// 共有 Hub の受付状態を変えないよう、この試験の管理 API のみ差し替える。
+	let enabled = true;
+	let investigating = false;
+	const at = '2026-12-19 00:00:00';
+	const report = { sourceId: 'line_A', correlationId: 'run-1', requestId: 42 };
+	const mutations: string[] = [];
+	await page.route('**/api/db-command-*', (route) => respond(route));
+	await page.route('**/api/db-command-investigations/*/close', (route) => respond(route));
+	async function respond(route: Route) {
+		const req = route.request();
+		const pathname = new URL(req.url()).pathname;
+		if (req.method() === 'PUT') {
+			const body = req.postDataJSON();
+			enabled = body.enabled;
+			expect(body).toEqual(
+				enabled
+					? { enabled: true, transactionsEnded: true, replayPrevented: true }
+					: { enabled: false }
+			);
+			mutations.push(enabled ? 'resume' : 'stop');
+		} else if (req.method() === 'POST') {
+			if (pathname.endsWith('/7/close')) {
+				expect(req.postDataJSON()).toEqual({
+					transactionsEnded: true,
+					resolution: 'unprovable',
+					comparison: 'match',
+					evidence: 'database'
+				});
+				investigating = false;
+				mutations.push('close');
+			} else {
+				expect(req.postDataJSON()).toEqual(report);
+				investigating = true;
+				enabled = false;
+				mutations.push('open');
+			}
+		}
+		await route.fulfill({
+			json: {
+				enabled,
+				inFlight: 0,
+				pending: 0,
+				unresolved: investigating ? 1 : 0,
+				auditFailed: false,
+				investigations: investigating
+					? [{ ...report, id: 7, openedAt: at, result: 'unknown' }]
+					: [],
+				recent: [
+					{
+						id: 42,
+						at,
+						correlationId: 'run-1',
+						result: 'unknown',
+						reason: 'timeout',
+						resourceId: 3,
+						contractVersion: 'batch-v1'
+					}
+				],
+				retention: [{ category: 'command', count: 1, oldestAt: at }]
+			}
+		});
+	}
+	await page.goto('/db-resources');
+	const button = (name: string) => page.getByRole('button', { name, exact: true });
+	const accept = () => page.once('dialog', (dialog) => dialog.accept());
+	await expect(page.getByText(/PLC 書き込み受付 ・/)).toBeVisible();
+	await button('DB 登録受付を停止').click();
+	await expect(page.getByText('DB 登録受付 ・ 停止中')).toBeVisible();
+	await page.getByText('直近の登録結果と監査の保持状況').click();
+	await expect(page.getByRole('row').filter({ hasText: 'batch-v1' })).toContainText(
+		'結果不明 ・ timeout'
+	);
+	await page.getByText('送信元での応答喪失を報告').click();
+	await page.getByLabel('相関 ID', { exact: true }).fill('run-1');
+	await page.getByLabel('要求 ID（任意）').fill('42');
+	await expect(button('調査を登録')).toBeDisabled();
+	await page.getByLabel('送信元 ID').fill('line_A');
+	accept();
+	await button('調査を登録').click();
+	await expect(page.getByText('調査中 1 件')).toBeVisible();
+	const resume = page.getByText('DB 登録受付の再開条件を確認');
+	await expect(resume).toHaveCount(0);
+	await button('照合結果を入力').click();
+	await page.getByLabel('照合区分').selectOption('match');
+	await page.getByRole('combobox', { name: '根拠' }).selectOption('database');
+	await page.getByLabel('保存判定').selectOption('stored');
+	await page.getByLabel('この案件の外部 DB 取引が終了したことを確認した').check();
+	await expect(button('調査を終了')).toBeDisabled();
+	await page.getByLabel('保存判定').selectOption('unprovable');
+	accept();
+	await button('調査を終了').click();
+	await resume.click();
+	await expect(button('DB 登録受付を再開')).toBeDisabled();
+	await page.getByLabel(/切断した接続を含め/).check();
+	await expect(button('DB 登録受付を再開')).toBeDisabled();
+	await page.getByLabel(/元の要求が再実行されない/).check();
+	accept();
+	await button('DB 登録受付を再開').click();
+	await expect(page.getByText('DB 登録受付 ・ 受付中')).toBeVisible();
+	expect(mutations).toEqual(['stop', 'open', 'close', 'resume']);
+});
 
 test('DB連携の下書きを検証・有効化し、その版の専用キーを発行して失効する', async ({ page }) => {
 	await page.goto('/login');

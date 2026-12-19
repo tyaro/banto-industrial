@@ -25,6 +25,7 @@
 		selection
 	} from '#lib/banto/dbResourceForm.js';
 	import DefinitionEditor from './DefinitionEditor.svelte';
+	import CommandControl from './CommandControl.svelte';
 
 	const admin = $derived(!IS_DEMO_BUILD && isAdmin(sessionStore.role));
 	let rows = $state<DbResource[]>([]);
@@ -166,9 +167,9 @@
 	{:else}
 		<p>
 			PostgreSQL
-			の表・ビューを定義し、検証してから有効化します。外部アプリは専用キーで有効版のレシピを照会できます。用途が未指定の照会は非公開です。一覧照会とバッチ登録の実行
-			API は準備中です。
+			の表・ビューを定義し、検証してから有効化します。外部アプリは専用キーでレシピ照会とバッチ登録を実行できます。用途が未指定の照会は非公開です。
 		</p>
+		<section><CommandControl /></section>
 		{#if error}<p role="alert">{error}</p>{/if}
 		<fieldset disabled={busy}>
 			<div class="fields">
