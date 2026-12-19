@@ -390,6 +390,19 @@
 					{configPackageInspection.counts.sinkGroups.create} 追加 /
 					{configPackageInspection.counts.sinkGroups.update} 更新。
 				</p>
+				{#if configPackageData.dbResources?.length}
+					<p class="note">
+						DB 定義 {configPackageData.dbResources.length} 件を無効な下書きとして追加します。DB 専用キー、許可、開発用の平文通信の例外は移行しません。取り込み後に接続を確認し、検証・有効化してキーを発行してください。
+					</p>
+					{#each configPackageData.dbResources as resource (resource.name)}
+						{#if resource.kind === 'command'}
+							<p class="note">
+								「{resource.name}」の接続「{resource.dbConnectionName}」は DB Command
+								専用になります。定義を削除しても専用のままです。他の用途に使うには接続を削除して作り直してください。
+							</p>
+						{/if}
+					{/each}
+				{/if}
 				<p class="note">
 					MQTT は
 					{configPackageInspection.mqttSettings.enabled ? '有効' : '無効'} / gRPC は {configPackageInspection
@@ -454,6 +467,8 @@
 						{configPackageImportSummary.counts.tags.update} 更新、sink group
 						{configPackageImportSummary.counts.sinkGroups.create} 追加 /
 						{configPackageImportSummary.counts.sinkGroups.update} 更新。
+						{#if configPackageImportSummary.counts.dbResources}DB 定義 {configPackageImportSummary
+								.counts.dbResources.create} 件の下書きを追加しました。{/if}
 					</p>
 					{#if configPackageImportSummary.ingestConnections.length > 0}
 						<div class="note warning" data-testid="config-package-ingest-keys-result">

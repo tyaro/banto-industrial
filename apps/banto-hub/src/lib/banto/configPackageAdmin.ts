@@ -48,6 +48,7 @@ import {
 	type ConfigPackageInspection
 } from './configPackage';
 import { dottedNameError } from './dottedName';
+import { listDbResources, saveDbResource } from './dbResourcesAdmin';
 
 /**
  * 監査③（2026-08-12）是正: `settings/+page.svelte` は import 実行前に
@@ -236,15 +237,25 @@ function resolveMqttCredentials(
 }
 
 export async function loadConfigPackage(): Promise<ConfigPackage> {
-	const [plcConnections, collectionGroups, tags, sinkGroups, mqtt, grpc] = await Promise.all([
-		listPlcConnections(),
-		listCollectionGroups(),
-		listTags(),
-		listSinkGroups(),
-		getMqttSettings(),
-		getGrpcSettings()
-	]);
-	return buildConfigPackage({ plcConnections, collectionGroups, tags, sinkGroups, mqtt, grpc });
+	const [plcConnections, collectionGroups, tags, sinkGroups, mqtt, grpc, dbResources] =
+		await Promise.all([
+			listPlcConnections(),
+			listCollectionGroups(),
+			listTags(),
+			listSinkGroups(),
+			getMqttSettings(),
+			getGrpcSettings(),
+			listDbResources()
+		]);
+	return buildConfigPackage({
+		plcConnections,
+		collectionGroups,
+		tags,
+		sinkGroups,
+		mqtt,
+		grpc,
+		dbResources
+	});
 }
 
 /**
@@ -286,6 +297,50 @@ export async function exportConfigPackageToDownload(): Promise<void> {
 	}
 }
 
+// 確認時と適用直前の両方で検査する。その後の競合も POST の一意制約で拒否される。
+async function checkDbImports(
+	pkg: ConfigPackage,
+	connections: PlcConnection[],
+	groups: CollectionGroup[],
+	sinks: SinkGroup[]
+) {
+	if (!pkg.dbResources?.length) return;
+	const existing = await listDbResources();
+	for (const resource of pkg.dbResources) {
+		if (existing.some((row) => row.name === resource.name))
+			throw new ConfigPackageParseError(
+				'同名の DB 定義を上書きできません（' + resource.name + '）'
+			);
+		const conn = connections.find((c) => c.name === resource.dbConnectionName);
+		if (!conn) continue;
+		if (
+			conn.protocol !== 'postgres' ||
+			existing.some(
+				(r) =>
+					r.draft.connectionId === conn.id && (r.kind !== resource.kind || r.activeVersion !== null)
+			)
+		) {
+			throw new ConfigPackageParseError(
+				'取込先の接続の用途または有効な DB 定義を確認してください（' + conn.name + '）'
+			);
+		}
+		if (
+			resource.kind === 'command' &&
+			(groups.some((g) => g.plcConnectionId === conn.id) ||
+				sinks.some((g) => g.dbConnectionId === conn.id) ||
+				connections.some(
+					(c) =>
+						c.protocol === 'push' &&
+						(c.settings.bridge as { db_connection_id?: number } | undefined)?.db_connection_id ===
+							conn.id
+				))
+		)
+			throw new ConfigPackageParseError(
+				'使用中の接続は DB Command 専用に変更できません（' + conn.name + '）'
+			);
+	}
+}
+
 export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPackageInspection> {
 	const [
 		currentConnections,
@@ -308,6 +363,7 @@ export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPa
 	// 画面に進む前（読み込みのエラーとして）に出す。
 	checkConfigPackageConnectionFields(pkg, drivers);
 	checkConfigPackageDottedNames(pkg, currentConnections, currentGroups);
+	await checkDbImports(pkg, currentConnections, currentGroups, currentSinkGroups);
 
 	const keys = registryKeys(currentConnections, currentGroups);
 	const currentConnectionNames = collectConnectionNames(currentConnections, pkg);
@@ -380,6 +436,7 @@ export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPa
 			},
 			collectionGroups: { create: groupPlans.create.length, update: groupPlans.update.length },
 			tags: { create: tagPlans.create.length, update: tagPlans.update.length },
+			...(pkg.dbResources?.length ? { dbResources: { create: pkg.dbResources.length } } : {}),
 			sinkGroups: { create: sinkGroupPlans.create.length, update: sinkGroupPlans.update.length }
 		},
 		warnings: uniqueWarnings(warnings),
@@ -461,6 +518,7 @@ async function applyConfigPackageInner(
 	// （確認の後にドライバの構成が変わっても、欠けた欄を既定で埋めて書き込まない）。
 	checkConfigPackageConnectionFields(pkg, drivers);
 	checkConfigPackageDottedNames(pkg, currentConnections, currentGroups);
+	await checkDbImports(pkg, currentConnections, currentGroups, currentSinkGroups);
 
 	const warnings: string[] = [];
 	const connectionByName = buildConnectionMap(currentConnections);
@@ -504,6 +562,16 @@ async function applyConfigPackageInner(
 			: await createPlcConnection(connection);
 		connectionByName.set(saved.name, saved);
 		if (saved.protocol === 'push') ingestConnections.push({ name: saved.name, id: saved.id });
+	}
+	for (const { name, kind, dbConnectionName, ...definition } of pkg.dbResources ?? []) {
+		const connection = connectionByName.get(dbConnectionName);
+		if (connection?.protocol !== 'postgres')
+			throw new ConfigPackageParseError('DB 接続が見つかりません（' + dbConnectionName + '）');
+		await saveDbResource(null, name, kind, {
+			...definition,
+			connectionId: connection.id,
+			allowInsecureLoopback: false
+		});
 	}
 
 	// 版 2: 現在の環境のグループ・タグをパッケージと同じキーで引く。接続名は
@@ -693,7 +761,8 @@ async function applyConfigPackageInner(
 				update: pkg.sinkGroups.filter((group) =>
 					currentSinkGroups.some((current) => current.name === group.name)
 				).length
-			}
+			},
+			...(pkg.dbResources?.length ? { dbResources: { create: pkg.dbResources.length } } : {})
 		},
 		mqttApplied: true,
 		grpcApplied: true,
