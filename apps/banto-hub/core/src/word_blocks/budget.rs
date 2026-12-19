@@ -159,7 +159,10 @@ impl Reservation {
         let current = manager.current_values();
         let mut deadline = self.deadline;
         let mut fastest = None;
-        for tag in catalog.iter().filter(|tag| tag.enabled && tag.ids.0 == id) {
+        // banto-collect と同じく文字列は周期採取しない。数値・ビットの未受信は拒否する。
+        for tag in catalog.iter().filter(|tag| {
+            tag.enabled && tag.ids.0 == id && tag.data_type != banto_tags::STRING_DATA_TYPE
+        }) {
             let timing = self.block.block.timing.ok_or_else(busy)?;
             let interval = u32::try_from(tag.period_ms).map_err(|_| Error::Conflict)?;
             fastest = Some(fastest.map_or(interval, |n: u32| n.min(interval)));
@@ -200,7 +203,7 @@ impl Reservation {
                 )?);
             }
         }
-        // 有効グループがあるのに完了時刻を確定できない場合は余裕を仮定しない。
+        // 保存設定とカタログで周期採取の最短周期が食い違えば、余裕を仮定しない。
         if period != fastest {
             return Err(busy());
         }

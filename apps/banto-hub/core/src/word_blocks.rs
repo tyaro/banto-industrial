@@ -238,9 +238,13 @@ pub(crate) async fn connection_ids(pool: &SqlitePool) -> Result<HashSet<i64>, Er
 
 pub(crate) async fn period_ms(pool: &SqlitePool, connection_id: i64) -> Result<Option<u32>, Error> {
     let period: Option<i64> = sqlx::query_scalar(
-        "SELECT min(period_ms) FROM collection_groups WHERE enabled=1 AND plc_connection_id=?",
+        "SELECT min(g.period_ms) FROM collection_groups g
+         WHERE g.enabled=1 AND g.plc_connection_id=? AND EXISTS (
+             SELECT 1 FROM tags t WHERE t.collection_group_id=g.id AND t.enabled=1 AND t.data_type<>?
+         )",
     )
     .bind(connection_id)
+    .bind(banto_tags::STRING_DATA_TYPE)
     .fetch_one(pool)
     .await?;
     period

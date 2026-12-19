@@ -86,7 +86,7 @@ async fn names_guards_and_identity_survive_mixed_use() {
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(period_ms(&db, 1).await.unwrap(), Some(500));
+    assert_eq!(period_ms(&db, 1).await.unwrap(), None);
     assert_eq!(list(&db).await.unwrap(), vec![block()]);
     assert_eq!(lookup(&db, &r.block.name).await.unwrap(), Some(r.clone()));
     let mut other = block();
@@ -226,6 +226,23 @@ async fn mixed_connection_needs_a_fresh_collection_and_heartbeat_for_each_reserv
         .execute(&db)
         .await
         .unwrap();
+    // 空・文字列のみ・無効タグのみの短周期グループは採取されない。
+    sqlx::query(
+        "INSERT INTO collection_groups(id,name,plc_connection_id,period_ms)
+        VALUES(3,'empty',1,100),(4,'text',1,200),(5,'disabled',1,100)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tags(id,name,collection_group_id,address,data_type,string_length,enabled)
+        VALUES(3,'message',4,'D10','string',8,1),(4,'note',1,'D20','string',8,1),
+              (5,'unused',5,'D30','i16',NULL,0)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(period_ms(&db, 1).await.unwrap(), None);
     sqlx::query(
         "INSERT INTO tags(id,name,collection_group_id,address,data_type,writable,write_kind)
         VALUES(1,'alive',1,'D1','i16',1,'heartbeat'),(2,'other',1,'D2','i16',0,'normal')",
@@ -239,6 +256,7 @@ async fn mixed_connection_needs_a_fresh_collection_and_heartbeat_for_each_reserv
         reserve_ms: 50,
         step_ms: 10,
     });
+    assert_eq!(period_ms(&db, 1).await.unwrap(), Some(500));
     let r = create(&db, &actor(), b).await.unwrap();
     let manager = Arc::new(crate::hub::CollectorManager::new(
         db.clone(),

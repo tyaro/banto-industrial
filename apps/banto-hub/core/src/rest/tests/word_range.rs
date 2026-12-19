@@ -320,7 +320,7 @@ async fn word_read_refuses_shared_connection_without_timing() {
         &env.router,
         "/api/collection-groups",
         &env.admin_token,
-        json!({"name":"fast","plcConnectionId":id,"periodMs":100}),
+        json!({"name":"fast","plcConnectionId":id,"periodMs":100,"enabled":true}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{group}");
@@ -328,11 +328,21 @@ async fn word_read_refuses_shared_connection_without_timing() {
         &env.router,
         "/api/tags",
         &env.admin_token,
-        json!({"name":"temp","collectionGroupId":group["id"],"address":"D0","dataType":"i16"}),
+        json!({"name":"temp","collectionGroupId":group["id"],"address":"D0","dataType":"i16","enabled":true}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{tag}");
     start(&env, id).await;
+    // 即時読出しは無効タグでも成功し得る。周期採取が実際に成功してから timing 不足を検査する。
+    let current = env.manager.current_values().unwrap();
+    let key = format!("tag:{}", tag["id"].as_i64().unwrap());
+    timeout(Duration::from_secs(4), async {
+        while current.received_good_at(&key).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the shared connection must collect the enabled numeric tag");
     assert_eq!(
         v1_get(
             &env.router,
