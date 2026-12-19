@@ -2,14 +2,20 @@
 //! ループバック窓の接続先・probe には使用しない。
 
 mod config;
+#[cfg(windows)]
+mod guard;
 #[cfg(test)]
 mod tests;
 mod tls;
+#[cfg(windows)]
+mod window;
 
 pub use config::LanConfig;
 use reqwest::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_TYPE};
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::{fmt, sync::Arc, time::Duration};
+#[cfg(windows)]
+pub use window::init;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 

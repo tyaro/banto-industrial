@@ -30,7 +30,8 @@ impl LanConfig {
             return Err(LanError::InvalidPin);
         }
         let mut pin = [0; 32];
-        for (dest, pair) in pin.iter_mut().zip(fingerprint.as_bytes().chunks_exact(2)) {
+        let (pairs, _) = fingerprint.as_bytes().as_chunks::<2>();
+        for (dest, pair) in pin.iter_mut().zip(pairs) {
             *dest = hex_pair(pair).ok_or(LanError::InvalidPin)?;
         }
         Ok(Self {
