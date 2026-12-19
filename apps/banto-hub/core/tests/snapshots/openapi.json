@@ -498,6 +498,58 @@
         ],
         "type": "string"
       },
+      "Column": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "dataType": {
+            "type": "string"
+          },
+          "maxBytes": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "nullable": {
+            "type": "boolean"
+          },
+          "precision": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "scale": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "column",
+          "dataType",
+          "nullable",
+          "role"
+        ],
+        "type": "object"
+      },
       "ConnectionLogEntry": {
         "description": "接続の行（`collect_events` の PLC の接続・切断・復帰と、受け入れの切断）。",
         "properties": {
@@ -615,6 +667,26 @@
         ],
         "type": "object"
       },
+      "CreateResource": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/Definition"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "definition"
+        ],
+        "type": "object"
+      },
       "DbSourceGroupStatusEntry": {
         "description": "[`DbSourceStatusEntry`] のグループ1件分。",
         "properties": {
@@ -714,6 +786,62 @@
         ],
         "type": "object"
       },
+      "Definition": {
+        "additionalProperties": false,
+        "properties": {
+          "allowInsecureLoopback": {
+            "description": "開発用。接続先がループバック IP の場合にだけ許可する。",
+            "type": "boolean"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/Column"
+            },
+            "type": "array"
+          },
+          "connectionId": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "recordName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "uniqueConstraint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "connectionId",
+          "schema",
+          "table",
+          "columns"
+        ],
+        "type": "object"
+      },
+      "EditResource": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/Definition"
+          }
+        },
+        "required": [
+          "definition"
+        ],
+        "type": "object"
+      },
       "EventEntry": {
         "description": "`GET /api/v1/events` の `events` 配列1件分\n(`crates/banto-collect/migrations/0001_collect_events.sql`'s columns)。",
         "properties": {
@@ -779,6 +907,30 @@
         },
         "required": [
           "events"
+        ],
+        "type": "object"
+      },
+      "Grant": {
+        "additionalProperties": false,
+        "properties": {
+          "contractVersion": {
+            "type": "string"
+          },
+          "operations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resourceId": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "resourceId",
+          "contractVersion",
+          "operations"
         ],
         "type": "object"
       },
@@ -1219,6 +1371,75 @@
         ],
         "type": "object"
       },
+      "IssueKey": {
+        "additionalProperties": false,
+        "properties": {
+          "expiresAt": {
+            "type": "string"
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "expiresAt",
+          "grants"
+        ],
+        "type": "object"
+      },
+      "IssuedKey": {
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/Key"
+          },
+          "secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "secret"
+        ],
+        "type": "object"
+      },
+      "Key": {
+        "properties": {
+          "expiresAt": {
+            "type": "string"
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "expiresAt",
+          "revoked",
+          "grants"
+        ],
+        "type": "object"
+      },
       "LastApplyEntry": {
         "description": "`GET /api/v1/status` の `last_apply`（T7-2、設計 §4.3実装指示「ApplyReport\nの内容を...`/api/v1/status` に出す」）: 直近の `apply_config` 呼び出しの\n結果 - どの接続が追加/削除/入れ替え/無変更だったか、tstore writer が\nローテートしたか。[`banto_collect::ApplyReport`] のワイヤ表現（同クレート\n側は `ToSchema`/`Serialize` を持たない内部型のため、ここで DTO 化する -\nこのファイルの他の DTO（[`ConnectionStatusEntry`] 等）と同じ流儀）。",
         "properties": {
@@ -1470,6 +1691,57 @@
           "v",
           "q",
           "t"
+        ],
+        "type": "object"
+      },
+      "Resource": {
+        "properties": {
+          "activeVersion": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "contractVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "draft": {
+            "$ref": "#/components/schemas/Definition"
+          },
+          "draftVersion": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "generation": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "validated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "generation",
+          "draft",
+          "validated",
+          "draftVersion"
         ],
         "type": "object"
       },
@@ -2180,6 +2452,392 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/db-keys": {
+      "get": {
+        "operationId": "keys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Key"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "DB 専用キーの一覧。管理者セッション・X-Banto-Client 必須"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      },
+      "post": {
+        "operationId": "issue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedKey"
+                }
+              }
+            },
+            "description": "DB 専用キーを発行。秘密値を返すのはこの応答だけ"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      }
+    },
+    "/api/db-keys/{id}": {
+      "delete": {
+        "operationId": "revoke",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "DB 専用キーを失効"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      }
+    },
+    "/api/db-resources": {
+      "get": {
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Resource"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "管理者セッション・X-Banto-Client 必須。更新には各行の generation を使用"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      },
+      "post": {
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateResource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            },
+            "description": "下書きを登録"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      }
+    },
+    "/api/db-resources/{id}": {
+      "delete": {
+        "operationId": "delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "二重引用符で囲った対象の更新世代",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "削除"
+          },
+          "412": {
+            "description": "更新世代の不一致"
+          },
+          "428": {
+            "description": "If-Match なし"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      },
+      "get": {
+        "operationId": "get_resource",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            },
+            "description": "定義と更新世代の ETag"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      },
+      "put": {
+        "operationId": "update",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "二重引用符で囲った対象の更新世代",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditResource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            },
+            "description": "下書きを更新"
+          },
+          "412": {
+            "description": "更新世代の不一致"
+          },
+          "428": {
+            "description": "If-Match なし"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      }
+    },
+    "/api/db-resources/{id}/activate": {
+      "post": {
+        "operationId": "activate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "二重引用符で囲った対象の更新世代",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            },
+            "description": "検証した版を有効化"
+          },
+          "412": {
+            "description": "更新世代の不一致"
+          },
+          "428": {
+            "description": "If-Match なし"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      }
+    },
+    "/api/db-resources/{id}/disable": {
+      "post": {
+        "operationId": "disable",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "二重引用符で囲った対象の更新世代",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            },
+            "description": "無効化"
+          },
+          "412": {
+            "description": "更新世代の不一致"
+          },
+          "428": {
+            "description": "If-Match なし"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      }
+    },
+    "/api/db-resources/{id}/validate": {
+      "post": {
+        "operationId": "validate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "二重引用符で囲った対象の更新世代",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            },
+            "description": "下書きの接続・列・制約を検証"
+          },
+          "412": {
+            "description": "更新世代の不一致"
+          },
+          "428": {
+            "description": "If-Match なし"
+          }
+        },
+        "tags": [
+          "db-admin"
+        ]
+      }
+    },
     "/api/heartbeats": {
       "get": {
         "operationId": "heartbeats_list",

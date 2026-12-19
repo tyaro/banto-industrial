@@ -1,5 +1,7 @@
 DELETE /api/api-keys/{id}
 DELETE /api/collection-groups/{id}
+DELETE /api/db-keys/{id}
+DELETE /api/db-resources/{id}
 DELETE /api/plc-connections/{id}
 DELETE /api/sink/groups/{id}
 DELETE /api/tags/{id}
@@ -14,6 +16,9 @@ GET /api/auth/status
 GET /api/collection-groups
 GET /api/collection-groups/{id}
 GET /api/collection-groups/{id}/publication
+GET /api/db-keys
+GET /api/db-resources
+GET /api/db-resources/{id}
 GET /api/drivers
 GET /api/events
 GET /api/grpc-settings
@@ -77,6 +82,11 @@ POST /api/collection/reapply
 POST /api/collection/start
 POST /api/collection/start-all-simulation
 POST /api/collection/stop
+POST /api/db-keys
+POST /api/db-resources
+POST /api/db-resources/{id}/activate
+POST /api/db-resources/{id}/disable
+POST /api/db-resources/{id}/validate
 POST /api/local-admin/lock-down
 POST /api/mqtt-retain-deletions/{id}/discard
 POST /api/pending-changes/{id}/apply
@@ -112,6 +122,7 @@ PUT /api/audit-log/config
 PUT /api/collection-groups/{id}
 PUT /api/collection-groups/{id}/publication
 PUT /api/collection/mode
+PUT /api/db-resources/{id}
 PUT /api/grpc-settings
 PUT /api/mqtt-settings
 PUT /api/opcua-settings
