@@ -1,6 +1,6 @@
 # Hub 設定の宣言的一括適用
 
-2026-12-19 設計案。[#1584](https://github.com/tyaro/banto-industrial/issues/1584)・[LEAPS 連携](../leaps-integration.md)。[Hub core](../../apps/banto-hub/core/src/config_bundle.rs) で宣言内の入力検証と正規化を実装。保存済みの設定との照合、差分確認、一括 API、管理範囲の記録は未実装。
+2026-12-19 [#1584](https://github.com/tyaro/banto-industrial/issues/1584)・[LEAPS 連携](../leaps-integration.md)。[Hub core](../../apps/banto-hub/core/src/config_bundle.rs) の宣言検証・正規化と、[管理 REST](../../apps/banto-hub/core/src/rest/config_bundle.rs) の保存済み設定との照合・差分確認まで実装。一括保存、管理範囲の記録、稼働への反映と是正は後続の設計。
 
 宣言だけで確定できる項目を先に検査する。例えばグループの周期が許可値か、同じ外部名をタグとワード列の両方に使っていないかを確認する。接続やグループが宣言にない場合は保存済みの設定を参照できるため、この段階で参照切れとは判定しない。保存前には既存設定と合わせて §3・§4 の検査を行う必要がある。
 
@@ -78,6 +78,18 @@ LEAPS が案件設定から **Hub 1 台分** の必要な設定を作り、管�
 - 初版の作成・更新対象はネイティブ SLMP 接続とその PLC タグ。既存の他方式の設定は残す。グループの周期は [許可値](../../crates/banto-tags/src/collection_group.rs) のミリ秒、公開は 5 経路すべてを明示する。経路の公開はサーバーの起動や利用権の付与を伴わない。束にない既存タグも同じグループの公開・周期変更の影響を受けるので、対象数と書込可能数を確認画面に示す。
 - タグの型・番地・書込可否・書込みの種類を明示する。`heartbeat` は書込可のときだけ許す。状態を更新するのは [既存の生存信号の単発書込み](banto-hub-operations.md) で、束の適用では PLC に書き込まない。
 - [#1583](https://github.com/tyaro/banto-industrial/issues/1583) の `wordBlocks` はネイティブ SLMP 専用。名前は完全な外部名で通常タグと名前空間を共有する。周期収集の対象外でグループ不要。明示登録で REST 公開となるため、既存の利用キーにも権限が及ぶことを追加時に示す。書込みには `writable` と既存の書込み許可条件が必要。機能未対応の Hub は空でない配列を含む束全体を拒否する。
+
+### 現在利用できる差分確認
+
+管理者セッションで `X-Banto-Client` と `Content-Type: application/json` を指定する。`dryRun=true` の明示が必要で、省略・`false` は 422。確認には保存済みの設定を同一の読み取りトランザクションで使う。設定・管理範囲・未適用キューを変更せず、PLC への接続や書き込みも行わない。
+
+- `add` は新規登録案、`change` は変更される項目ごとの変更前後の値。所有権を記録する機能を導入するまでは保存済みの設定を手動登録として扱う。`prune: true` でも削除権はなく `remove` は空になる。
+- 既存設定の変更には `manual: true` を付ける。接続やグループに属する宣言外タグの数は `undeclaredTagCount`、そのうち書き込み可能な数は `undeclaredWritableTagCount` で示す。接続に紐づく既存のワード列数は `wordBlockCount`、ワード列の REST 公開は `restPublished` で確認できる。公開経路ごとの変更は `publication.rest`、接続先のポート変更は `settings.port` のように項目を分ける。
+- `blockers` は収集中など停止が未確認の場合に `collectionRunning`、未適用の変更がある場合に `pendingChanges`、既存ワード列の保護により変更できない場合に `wordBlockInUse` を含む。空でも本適用はまだ利用できない。
+- `savedRevision` は保存内容を照合するための文字列。反映の追跡は未実装のため、差分ゼロでも `appliedRevision: null`、`applied: false` となる。現在の運転状態はこの値で判定しない。
+- 強い `ETag` は Hub の起動単位、正規化した宣言、保存版を含む応答に対応する。配列の並べ替えだけでは変わらない。別の Hub や再起動後には再確認する。
+
+### 本適用を含む完成時の応答例
 
 周期だけが 500 ms から 1000 ms に変わる場合の応答例。差分は対象種別、名前、項目順に安定させ、変更しない項目や内部 ID は返さない。
 
