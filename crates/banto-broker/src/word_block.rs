@@ -20,6 +20,8 @@ pub struct WordLimits {
     pub deadline: Instant,
     pub step: Duration,
     pub cancelled: oneshot::Receiver<()>,
+    /// Optional synchronous liveness check immediately before each transfer.
+    pub connected: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Relative to the first requested word. The preflight hook may refuse
@@ -90,6 +92,7 @@ pub(super) struct Request {
     input: Input,
     limits: WordLimits,
     hook: Hook,
+    status: watch::Receiver<super::BrokerConnectionStatus>,
     started: oneshot::Sender<()>,
     reply: Reply,
     _slot: OwnedSemaphorePermit,
@@ -131,7 +134,7 @@ impl BrokerHandle {
     {
         let result = if !(1..=MAX_WORDS).contains(&items.len()) || items.iter().any(|i| {
             !matches!(i.spec.kind, TagKind::Numeric(DataType::U16))
-                || !matches!(i.value,Value::F64(n) if n.fract()==0. && (0.0..=65535.).contains(&n))
+                || !matches!(i.value, Value::F64(n) if n.fract() == 0.0 && (0.0..=65535.0).contains(&n))
         }) {
             Err(WordFailure::Invalid)
         } else {
@@ -173,6 +176,12 @@ impl BrokerHandle {
             return Err(Busy);
         }
         limits.start_by = start_by;
+        // A reconnect between acceptance and dispatch invalidates the job,
+        // even if the new connection has identical settings.
+        let mut status = self.status_rx.clone();
+        if *status.borrow_and_update() != super::BrokerConnectionStatus::Connected {
+            return Err(Disconnected);
+        }
         let slot = self
             .word_slot
             .clone()
@@ -184,6 +193,7 @@ impl BrokerHandle {
             input,
             limits,
             hook: Box::new(move |step| Box::pin(hook(step))),
+            status,
             started,
             reply: Reply {
                 sender: Some(sender),
@@ -227,6 +237,7 @@ impl Request {
             input,
             mut limits,
             mut hook,
+            status,
             started,
             mut reply,
             _slot,
@@ -239,7 +250,7 @@ impl Request {
             reply.finish(Some(Disconnected));
             return false;
         };
-        if target != Some(&limits.expected.target) {
+        if !matches!(status.has_changed(), Ok(false)) || target != Some(&limits.expected.target) {
             reply.finish(Some(Changed));
             return false;
         }
@@ -251,9 +262,18 @@ impl Request {
             _=sender.closed()=>Err(Cancelled),
             Ok(())=&mut limits.cancelled=>Err(Cancelled),
             _=tokio::time::sleep_until(limits.deadline)=>Err(Timeout),
-            result=execute(session.as_mut(),input,&limits.expected,limits.deadline,limits.step,&mut hook,&mut reply.outcome)=>result,
+            result=execute(session.as_mut(),input,|| {
+                if limits.connected.as_ref().is_some_and(|alive| !alive()) {
+                    return Err(Cancelled);
+                }
+                check(&limits.expected,limits.deadline)
+            },limits.deadline,limits.step,&mut hook,&mut reply.outcome)=>result,
         };
         let fatal = matches!(result, Err(Timeout | Cancelled | Disconnected));
+        // Release the hooks' reservation and the block slot before waking a
+        // caller that may immediately submit another request.
+        drop(hook);
+        drop(_slot);
         reply.finish(result.err());
         fatal
     }
@@ -290,7 +310,7 @@ async fn transfer<T>(
 async fn execute(
     session: &mut dyn Session,
     input: Input,
-    expected: &WriteExpectation,
+    preflight: impl Fn() -> Result<(), WordFailure> + Send,
     deadline: Instant,
     step: Duration,
     hook: &mut Hook,
@@ -311,12 +331,12 @@ async fn execute(
             words,
             confirmed: false,
         };
-        check(expected, deadline)?;
+        preflight()?;
         if !hook(before).await {
             return Err(Hook);
         }
         tokio::task::yield_now().await;
-        check(expected, deadline)?;
+        preflight()?;
         let range = offset..offset + words;
         match &input {
             Input::Read(specs) => {

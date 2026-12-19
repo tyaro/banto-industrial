@@ -22,6 +22,7 @@ fn limits() -> WordLimits {
         deadline: Instant::now() + Duration::from_secs(5),
         step: Duration::from_secs(1),
         cancelled: oneshot::channel().1,
+        connected: None,
     }
 }
 
@@ -135,6 +136,47 @@ async fn failed_progress_record_stops_before_next_chunk() {
     );
     assert_eq!(plc.word("D959"), Some(959));
     assert_eq!(plc.word("D960"), None);
+    dir.stop_and_join(7).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_timeout_never_dispatches_late() {
+    let (dir, handle, plc) = setup().await;
+    plc.set_behaviour(Behaviour::Steps {
+        steps: 1,
+        phase: Duration::from_millis(150),
+        deadline: Duration::from_secs(1),
+    });
+    let prior = handle.clone();
+    let ordinary = tokio::spawn(async move { prior.read(vec![rspec("D2", DataType::U16)]).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let result = handle
+        .write_word_block(items(32), limits(), |_| async { true })
+        .await;
+    assert_eq!(result.failure, Some(WordFailure::Busy));
+    assert!(ordinary.await.unwrap().is_ok());
+    plc.set_behaviour(Behaviour::Prompt);
+    handle.read(vec![rspec("D0", DataType::U16)]).await.unwrap();
+    assert_eq!(plc.word("D0"), None);
+    dir.stop_and_join(7).await;
+}
+
+#[tokio::test]
+async fn disconnected_after_preflight_does_not_send() {
+    let (dir, handle, plc) = setup().await;
+    let mut l = limits();
+    let state = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let connected = state.clone();
+    l.connected = Some(Box::new(move || connected.load(Ordering::SeqCst)));
+    let result = handle
+        .write_word_block(items(32), l, move |_| {
+            state.store(false, Ordering::SeqCst);
+            std::future::ready(true)
+        })
+        .await;
+    assert_eq!(result.failure, Some(WordFailure::Cancelled));
+    assert_eq!(result.unknown, 0);
+    assert_eq!(plc.word("D0"), None);
     dir.stop_and_join(7).await;
 }
 
