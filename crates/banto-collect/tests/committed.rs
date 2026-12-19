@@ -1,8 +1,8 @@
 //! #1209 SCADA Host 受入計画②。正本から取り出した断面を未公開の世代へ書き、
 //! 既存の TsReader が読む実績と付随記録の両方を照合する。
 use banto_collect::committed::{
-    read_day, stage_day, Day, Gap, Mapping, Observation, Quality, Reason, Source, SourceEpoch,
-    Value, ValueType,
+    read_day, stage_day, Day, Gap, Mapping, Observation, Quality, Reason, SessionMember, Source,
+    SourceEpoch, Value, ValueType,
 };
 use banto_tstore::{
     list_data_files, GroupConfig, LocalDate, Sample, StoreConfig, TagColumn, TsReader,
@@ -67,6 +67,14 @@ fn fixture(columns: &[(&str, Source, ValueType)]) -> (StoreConfig, Day) {
         utc_offset_ms: JST,
         from_ms: midnight,
         to_ms: midnight + 24 * HOUR,
+        session_members: mappings
+            .iter()
+            .map(|m| SessionMember {
+                session_id: "session-A".into(),
+                series_id: m.series_id.clone(),
+                segment_id: m.segment_id.clone(),
+            })
+            .collect(),
         mappings,
         observations: Vec::new(),
         gaps: Vec::new(),
@@ -265,6 +273,8 @@ async fn skipped_periods_unknown_coverage_and_individual_null_are_distinct() {
         observed_at_ms: last.sample_time_ms,
         reason: "missed_periods".into(),
     });
+    // run はこのセッションの転記対象外であり、欠測範囲も不明。
+    day.session_members.remove(1);
     day.unknown_coverage.push(day.mappings[1].series_id.clone());
     day.observations = vec![first, last];
     let dir = tempfile::tempdir().unwrap();
@@ -283,6 +293,61 @@ async fn skipped_periods_unknown_coverage_and_individual_null_are_distinct() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn shared_gap_missing_a_member_is_rejected_before_staging() {
+    let (config, mut day) = fixture(&[
+        ("level", Source::Real, ValueType::Number),
+        ("run", Source::Real, ValueType::Bool),
+    ]);
+    for (column, value) in [Value::Number(5.0), Value::Bool(true)]
+        .into_iter()
+        .enumerate()
+    {
+        let before = point(&day, column, 0, value);
+        let mut after = point(&day, column, 3, value);
+        after.sequence = 2;
+        after.commit_version = 3;
+        if column == 0 {
+            // 同じセッションの run にも及ぶ欠測なのに level の行しかない。
+            day.gaps.push(Gap {
+                session_id: before.session_id.clone(),
+                gap_id: "missed-1".into(),
+                commit_version: 2,
+                series_id: before.series_id.clone(),
+                segment_id: before.segment_id.clone(),
+                clock_epoch: before.clock_epoch.clone(),
+                from_ms: before.sample_time_ms + 1000,
+                to_ms: after.sample_time_ms,
+                observed_at_ms: after.sample_time_ms,
+                reason: "samplingMissed".into(),
+            });
+        }
+        day.observations.extend([before, after]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incomplete");
+    assert!(stage_day(&path, date(), &config, &day).await.is_err());
+    assert!(!path.exists());
+
+    // 観測がない系列の欠落も明示した対象一覧から検出する。
+    day.observations.retain(|o| o.series_id == "series-level");
+    assert!(stage_day(&path, date(), &config, &day).await.is_err());
+    assert!(!path.exists());
+
+    // 同じ欠測 ID でも別セッションならそのセッションの対象だけを照合する。
+    day.session_members[1].session_id = "session-B".into();
+    day.gaps.push(Gap {
+        session_id: "session-B".into(),
+        series_id: "series-run".into(),
+        segment_id: "segment-run".into(),
+        commit_version: 4,
+        ..day.gaps[0].clone()
+    });
+    let separate = dir.path().join("separate");
+    stage_day(&separate, date(), &config, &day).await.unwrap();
+    assert_eq!(read_day(&separate, date()).await.unwrap(), day);
 }
 
 #[tokio::test]
@@ -313,6 +378,21 @@ async fn one_gap_can_cover_multiple_members_only_with_consistent_committed_evide
     assert_eq!(read_day(&path, date()).await.unwrap(), day);
 
     for (index, change) in [
+        |d: &mut Day| d.session_members.clear(),
+        |d: &mut Day| d.session_members.push(d.session_members[0].clone()),
+        |d: &mut Day| d.session_members[0].segment_id = "not-mapped".into(),
+        |d: &mut Day| d.observations[0].session_id = "undeclared".into(),
+        |d: &mut Day| d.gaps[1].session_id = "undeclared".into(),
+        |d: &mut Day| {
+            // 1 件目の欠測が全員分あっても、別の欠測 ID に転用できない。
+            let mut next = d.gaps[0].clone();
+            next.gap_id = "missed-2".into();
+            next.commit_version = 3;
+            next.from_ms += 5000;
+            next.to_ms += 5000;
+            next.observed_at_ms += 5000;
+            d.gaps.push(next);
+        },
         |d: &mut Day| d.plan_id.clear(),
         |d: &mut Day| d.plan_version = 0,
         |d: &mut Day| d.commit_limit = 1,
@@ -330,7 +410,6 @@ async fn one_gap_can_cover_multiple_members_only_with_consistent_committed_evide
             d.mappings.push(segment);
         },
         |d: &mut Day| {
-            d.gaps.remove(0);
             d.observations[0].sample_time_ms = d.gaps[0].from_ms;
         },
         |d: &mut Day| {
@@ -362,6 +441,10 @@ async fn rejects_conflicting_replays_and_out_of_snapshot_points_before_staging()
     day.observations.push(first.clone());
     let mut other_session = first.clone();
     other_session.session_id = "session-B".into();
+    day.session_members.push(SessionMember {
+        session_id: other_session.session_id.clone(),
+        ..day.session_members[0].clone()
+    });
     other_session.commit_version = 2;
     let mut content = first.clone();
     content.value = Some(Value::Number(6.0));

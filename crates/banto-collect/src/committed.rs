@@ -111,6 +111,14 @@ pub struct Gap {
     pub reason: String,
 }
 
+/// 正本の固定メンバーのうちこの断面へ転記する対象。観測が一件もない対象も含める。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMember {
+    pub session_id: String,
+    pub series_id: String,
+    pub segment_id: String,
+}
+
 /// 時間範囲は開始を含み終了を含まない UTC ミリ秒。unknown_coverage は範囲を
 /// 確定できない系列 ID。未公開で保存するが締め可能とはみなさない。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,6 +134,7 @@ pub struct Day {
     pub from_ms: i64,
     pub to_ms: i64,
     pub mappings: Vec<Mapping>,
+    pub session_members: Vec<SessionMember>,
     pub observations: Vec<Observation>,
     pub gaps: Vec<Gap>,
     pub unknown_coverage: Vec<String>,
@@ -142,7 +151,7 @@ pub enum Error {
 }
 
 /// 付随記録の形式。対応表や記録計画の版とは独立。
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,10 +272,30 @@ fn columns<'a>(day: &'a Day, config: &StoreConfig) -> Result<Columns<'a>, Error>
 #[derive(Default)]
 struct Sessions<'a> {
     clocks: HashMap<&'a str, &'a str>,
-    members: HashMap<(&'a str, &'a str), &'a str>,
+    members: HashMap<&'a str, HashMap<&'a str, &'a str>>,
 }
 
 impl<'a> Sessions<'a> {
+    fn new(day: &'a Day, columns: &Columns<'_>) -> Result<Self, Error> {
+        let mut sessions = Self::default();
+        for m in &day.session_members {
+            if blank(&m.session_id)
+                || !columns.contains_key(&(m.series_id.as_str(), m.segment_id.as_str()))
+                || sessions
+                    .members
+                    .entry(&m.session_id)
+                    .or_default()
+                    .insert(&m.series_id, &m.segment_id)
+                    .is_some()
+            {
+                return Err(Invalid(
+                    "転記対象のセッション・系列・区間が不正または重複しています",
+                ));
+            }
+        }
+        Ok(sessions)
+    }
+
     fn check(
         &mut self,
         session: &'a str,
@@ -274,20 +303,24 @@ impl<'a> Sessions<'a> {
         series: &'a str,
         segment: &'a str,
     ) -> Result<(), Error> {
-        if blank(session)
-            || blank(clock)
+        if self
+            .members
+            .get(session)
+            .and_then(|m| m.get(series))
+            .copied()
+            != Some(segment)
+        {
+            return Err(Invalid(
+                "観測または欠測が転記対象のセッション・系列・区間と一致しません",
+            ));
+        }
+        if blank(clock)
             || self
                 .clocks
                 .insert(session, clock)
                 .is_some_and(|old| old != clock)
-            || self
-                .members
-                .insert((session, series), segment)
-                .is_some_and(|old| old != segment)
         {
-            return Err(Invalid(
-                "固定メンバーの記録中に時計の世代または系列の区間が変わりました",
-            ));
+            return Err(Invalid("固定メンバーの記録中に時計の世代が変わりました"));
         }
         Ok(())
     }
@@ -303,7 +336,6 @@ type Intervals<'a> = BTreeMap<(Scope<'a>, i64), i64>;
 
 fn gaps<'a>(
     day: &'a Day,
-    columns: &Columns<'_>,
     sessions: &mut Sessions<'a>,
     gap_commits: &mut HashSet<u64>,
 ) -> Result<Intervals<'a>, Error> {
@@ -312,8 +344,7 @@ fn gaps<'a>(
     for gap in &day.gaps {
         let id = gap.series_id.as_str();
         sessions.check(&gap.session_id, &gap.clock_epoch, id, &gap.segment_id)?;
-        if !columns.contains_key(&(id, gap.segment_id.as_str()))
-            || blank(&gap.gap_id)
+        if blank(&gap.gap_id)
             || !(1..=day.commit_limit).contains(&gap.commit_version)
             || blank(&gap.reason)
             || gap.from_ms < day.from_ms
@@ -335,16 +366,28 @@ fn gaps<'a>(
             gap.observed_at_ms,
             &gap.reason,
         );
-        if let Some(previous) = receipts.insert((&gap.session_id, &gap.gap_id), facts) {
-            if previous != facts {
-                return Err(Invalid("同じ欠測 ID に異なる内容があります"));
-            }
-        } else if !gap_commits.insert(gap.commit_version)
-            || intervals
-                .insert((Scope::Session(&gap.session_id), gap.from_ms), gap.to_ms)
-                .is_some()
+        let (previous, count) = receipts
+            .entry((gap.session_id.as_str(), &gap.gap_id))
+            .or_insert((facts, 0usize));
+        if *previous != facts {
+            return Err(Invalid("同じ欠測 ID に異なる内容があります"));
+        }
+        if *count == 0
+            && (!gap_commits.insert(gap.commit_version)
+                || intervals
+                    .insert((Scope::Session(&gap.session_id), gap.from_ms), gap.to_ms)
+                    .is_some())
         {
             return Err(Invalid("欠測の確定位置または区間が重複しています"));
+        }
+        *count += 1;
+    }
+    // 対象外の系列は check で、同一系列の二重計上は開始時刻の重複で拒否済み。
+    for ((session, _), (_, count)) in receipts {
+        if sessions.members[session].len() != count {
+            return Err(Invalid(
+                "セッション共通の欠測が転記対象の全系列に展開されていません",
+            ));
         }
     }
     let mut last = None;
@@ -441,9 +484,9 @@ pub async fn stage_day(
 
 fn prepare(day: &Day, config: &StoreConfig) -> Result<(Vec<StagedRow>, Vec<u8>), Error> {
     let columns = columns(day, config)?;
-    let mut sessions = Sessions::default();
+    let mut sessions = Sessions::new(day, &columns)?;
     let mut gap_commits = HashSet::new();
-    let gaps = gaps(day, &columns, &mut sessions, &mut gap_commits)?;
+    let gaps = gaps(day, &mut sessions, &mut gap_commits)?;
     let mut ids = HashMap::new();
     let mut times = HashSet::new();
     let mut ticks = HashMap::new();
