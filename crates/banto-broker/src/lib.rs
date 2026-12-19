@@ -230,9 +230,11 @@ mod fake;
 #[cfg(test)]
 mod frame_tests;
 mod session;
+mod word_block;
 mod write_target;
 
 pub use session::{Connector, NoSecretOpener, SecretOpener};
+pub use word_block::{WordFailure, WordLimits, WordProgress, WordStep};
 pub use write_target::{
     canonical_json, canonical_json_without, WriteTargetFingerprint, CONNECTION_EXCLUDED_FIELDS,
 };
@@ -736,6 +738,7 @@ pub struct WriteExpectation {
 /// caller relies on: a caller that only ever gets a [`ReadOnlyHandle`] can
 /// never construct a `Write` or `SetClock` job.
 enum Job {
+    WordBlock(Box<word_block::Request>),
     RefreshDiagnostic {
         respond_to: oneshot::Sender<Result<(), BrokerError>>,
     },
@@ -906,6 +909,7 @@ pub enum BrokerConnectionStatus {
 /// enforced entirely by which handle type a function accepts.
 #[derive(Clone)]
 pub struct BrokerHandle {
+    word_slot: Arc<tokio::sync::Semaphore>,
     connection_id: i64,
     tx: mpsc::Sender<Job>,
     /// See [`Self::status_watch`].
@@ -1364,6 +1368,7 @@ pub fn spawn_test_handle_with_status(
     let task = tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
             match job {
+                Job::WordBlock(request) => request.refuse(),
                 Job::RefreshDiagnostic { respond_to } => {
                     let _ = respond_to.send(Ok(()));
                 }
@@ -1410,6 +1415,7 @@ pub fn spawn_test_handle_with_status(
     });
     (
         BrokerHandle {
+            word_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             connection_id,
             tx,
             status_rx,
@@ -2017,6 +2023,7 @@ fn spawn_task_with_connector_limit(
     ));
     (
         BrokerHandle {
+            word_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             connection_id,
             tx,
             status_rx,
@@ -2193,6 +2200,9 @@ async fn run_broker_task(
                 // `state` from ending mid-await from ever overlapping with the
                 // reassignment below.
                 let fatal = match job {
+                    Job::WordBlock(request) => request.run(
+                        &mut state, write_target.as_ref(), shutdown_rx.clone(), stop_rx.clone()
+                    ).await,
                     Job::RefreshDiagnostic { respond_to } => {
                         if respond_to.is_closed() {
                             continue;
@@ -2457,6 +2467,8 @@ mod tests {
 
     use super::*;
     use crate::fake::{self, Behaviour, FakeDriver, FakePlc};
+
+    mod word_blocks;
 
     const ID: &str = "fake";
 

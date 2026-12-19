@@ -41,6 +41,7 @@ use crate::api_keys::HubScopeChecks;
 /// `bool`/`number`/`string` を1つの Rust 型に素直にマップする serde 表現が
 /// なく、utoipa の untagged enum サポートも弱いため、検証はハンドラ内で行う。
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct WriteValueRequest {
     /// 書き込む工学値。数値タグには数値、bit タグには真偽値、string タグ
     /// には文字列（T20 ①a）。（2026-08-06〜: 型が data_type と一致しない
@@ -223,27 +224,45 @@ pub(super) struct WriteState {
     pub(super) write_control: Arc<WriteControl>,
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(untagged)]
+pub(super) enum ImmediateWrite {
+    Words(super::word_range::WordWrite),
+    Single(WriteValueRequest),
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum ImmediateWriteResponse {
+    Words(super::word_range::WordResult),
+    Single(WriteValueResponse),
+}
+
 /// `POST /api/v1/values/{tag}` - 書き込み(設計 §5.1・§6 全体)。
 ///
 /// API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。
 /// 旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。
 /// Hub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証、生存信号の上限などは
 /// どちらの方式にも適用される（`crate::write_path::execute_write`）。
+/// 登録済みワード列には `offset` と `values` を指定し、通常タグ用の `v` は併記しない。
+/// 複数通信の一括反映は保証しない。応答消失や部分失敗時は監査と再読取で確認し、自動再送しない。
 #[utoipa::path(
     post,
     path = "/api/v1/values/{tag}",
-    params(("tag" = String, Path, description = "外部名 {connection}.{group}.{tag}")),
-    request_body = WriteValueRequest,
+    params(("tag" = String, Path, description = "通常タグまたはワード列の外部名")),
+    request_body = ImmediateWrite,
     responses(
-        (status = 200, description = "書き込み成功(`audit_id` = 監査の行の id。生存信号のタグで監査の行を残さなかった成功には無い。`correlation_id` は要求で受けたときだけ)", body = WriteValueResponse),
+        (status = 200, description = "書き込み成功(`audit_id` = 監査の行の id。生存信号のタグで監査の行を残さなかった成功には無い。`correlation_id` は要求で受けたときだけ)", body = ImmediateWriteResponse),
+        (status = 504, description = "ワード列の期限超過。区間別の語数を照合し、自動再送しない",body=super::word_range::WordResult),
         (status = 403, description = "not_writable / missing_write_scope（旧方式） / session_token_cannot_write / key_tripped"),
         (status = 404, description = "catalog に存在しない外部名"),
-        (status = 409, description = "tag_disabled / write_target_changed"),
-        (status = 422, description = "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of(後ろ 2 つは監査に残さず、PLC へも送らない)"),
+        (status = 409, description = "tag_disabled / write_target_changed / word_block_changed"),
+        (status = 422, description = "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of / invalid_word_range"),
         (status = 429, description = "rate_limited（生存信号のタグの上限: タグごとに 1 秒に 2 回。通常のタグには上限が無い）"),
         (status = 501, description = "write_unsupported_protocol"),
         (status = 502, description = "write_failed(送って失敗が確定した)または write_uncertain(送ったあとで結果が分からない。効いているかもしれないので自動で再送しない)。監査の行を作った後の失敗なので、本文に `audit_id` が付く"),
-        (status = 503, description = "writes_disabled / collection_not_running"),
+        (status = 503, description = "受付停止・収集停止・ワード列の余裕不足・切断・監査保存失敗"),
     ),
     tag = "tag-space",
 )]
@@ -251,7 +270,9 @@ pub(super) async fn v1_write_value(
     State(state): State<WriteState>,
     Path(tag): Path<String>,
     ctx: Option<Extension<ApiKeyContext>>,
-    Json(body): Json<WriteValueRequest>,
+    uri: axum::http::Uri,
+    extensions: axum::http::Extensions,
+    Json(input): Json<ImmediateWrite>,
 ) -> Response {
     // 事前段(a): セッション token では書けない(§6-8) - require_tag_space_auth
     // は API キー・セッション token どちらでもここまで到達させるので、
@@ -259,6 +280,15 @@ pub(super) async fn v1_write_value(
     let Some(Extension(ctx)) = ctx else {
         return session_token_cannot_write_response();
     };
+    let body = match input {
+        ImmediateWrite::Words(words) => {
+            return super::word_range::write(state, tag, ctx, words, extensions, &uri).await
+        }
+        ImmediateWrite::Single(input) => input,
+    };
+    if super::word_range::has_range(&uri) {
+        return super::word_range::invalid();
+    }
     // #1201: 自己申告の 2 つの形を入口で検証する(不正なら 422、監査に残さない)。
     let meta = match crate::write_path::WriteMeta::parse(body.correlation_id, body.on_behalf_of) {
         Ok(meta) => meta,
@@ -289,6 +319,14 @@ pub(super) async fn v1_write_value(
         };
     }
 
+    if state.manager.tag_map().get(&tag).is_none()
+        && matches!(
+            crate::word_blocks::lookup(&state.manager.pool(), &tag).await,
+            Ok(Some(_))
+        )
+    {
+        return super::word_range::invalid();
+    }
     let requested = parse_requested_value(&body.v);
     let deps = crate::write_path::WriteDeps {
         manager: state.manager.as_ref(),

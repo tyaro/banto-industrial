@@ -1191,6 +1191,7 @@ pub struct CollectorManager {
     detached: DetachedTasks,
     pub(crate) command_state: tokio::sync::Mutex<crate::db_resources::CommandState>,
     pub(crate) page_cursors: crate::db_resources::PageCursors,
+    pub(crate) word_slots: crate::word_blocks::WordSlots,
     pub(crate) command_halted: std::sync::atomic::AtomicBool,
     /// The running `Collector` itself (`None` when nothing is enabled to
     /// collect - a normal state, not an error, see
@@ -1323,6 +1324,7 @@ impl CollectorManager {
             detached: DetachedTasks::new(),
             command_state: Default::default(),
             page_cursors: Default::default(),
+            word_slots: Default::default(),
             command_halted: Default::default(),
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
@@ -1366,6 +1368,10 @@ impl CollectorManager {
             banto_broker::WriteGeneration::capture(epoch.clone()),
             self.write_target_epoch(),
         )
+    }
+
+    pub(crate) fn word_block_generation(&self) -> banto_broker::WriteGeneration {
+        banto_broker::WriteGeneration::capture(self.write_target_epoch.clone())
     }
 
     /// 内部タグも監査待ちの間に catalog が入れ替わっていれば書き込まない。
@@ -1943,13 +1949,11 @@ impl CollectorManager {
     /// `banto_collect::broker_client_factory` routes on.
     ///
     /// **T19 S2-a (UX-48, docs/hub/banto-hub-t19-design.md §3.8)**: a connection
-    /// with nothing to collect - no *enabled* [`banto_tags::CollectionGroup`]
-    /// under it at all - is no longer in the wanted set either, so it gets
-    /// no broker session pre-synced here. This mirrors `banto-collect`'s own
-    /// `build_config_from` skip rule exactly ("A connection with no
-    /// collected groups gets no task and no socket") via the shared
-    /// [`banto_collect::connections_with_collected_groups`] predicate - same
-    /// input snapshot, same rule, so the two can never silently disagree.
+    /// with nothing to collect and no explicit word block (#1583)
+    /// is no longer in the wanted set either, so it gets
+    /// no broker session pre-synced here. Collection still uses the shared
+    /// [`banto_collect::connections_with_collected_groups`] predicate.
+    /// Explicit word blocks need a session but no periodic task.
     /// Before this, EVERY enabled+broker-managed-protocol connection got a
     /// session regardless of tag count, which is what made a "registered but
     /// still empty" connection sit in `reconnecting` on the status screen
@@ -2008,6 +2012,15 @@ impl CollectorManager {
         // have anything to collect", shared via banto-collect so the two
         // definitions of "tagless connection" cannot drift apart.
         let collectible_connection_ids = connections_with_collected_groups(&snapshot.groups);
+        // #1583: 登録済みのワード列は周期タスクを作らず、即時要求のための
+        // セッションだけを共有する。台帳の取得失敗時は通常収集だけを継続する。
+        let block_ids = crate::word_blocks::connection_ids(&self.pool)
+            .await
+            .unwrap_or_else(|_| {
+                self.diag_log
+                    .err_line("banto-hub: ワード列の接続一覧を取得できませんでした");
+                HashSet::new()
+            });
         // #131 (2026-09-01): every connection whose protocol the broker has a
         // driver for - not just SLMP - gets a session synced here (needed for
         // write/status routing, `crate::write_path`/`CollectorManager::broker_status`).
@@ -2020,7 +2033,8 @@ impl CollectorManager {
         for conn in snapshot.connections.iter().filter(|c| {
             c.enabled
                 && self.sessions.is_broker_managed(&c.protocol)
-                && collectible_connection_ids.contains(&c.id)
+                && (collectible_connection_ids.contains(&c.id)
+                    || (c.protocol == "slmp" && !c.simulation && block_ids.contains(&c.id)))
         }) {
             // T9-2: resolve the session's target (the real driver, or the
             // value layer's `SimDevice` when `conn.simulation`, R2b-5b)

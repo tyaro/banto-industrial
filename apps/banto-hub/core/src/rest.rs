@@ -199,6 +199,7 @@ mod datasets;
 mod db_access;
 mod db_commands;
 mod db_resources;
+pub(crate) mod word_block_admin;
 pub(crate) use db_access::DatasetTls;
 mod write_audit;
 mod write_control;
@@ -274,6 +275,7 @@ mod admin_status;
 // #1280: 管理画面からの手動書き込みの口（`/api/tags/{id}/write-target`・`/api/tags/{id}/write`）。
 mod admin_write;
 mod tag_space;
+mod word_range;
 mod write;
 use admin_status::{
     __path_v1_events, admin_status_router, admin_tag_stream_router, v1_events, EventEntry,
@@ -878,6 +880,12 @@ fn api_router_with_controller_mode(
         ))
         .merge(db_resources::router(
             manager.clone(),
+            auth.clone(),
+            audit.clone(),
+        ))
+        .merge(word_block_admin::router(
+            manager.clone(),
+            controller.clone(),
             auth.clone(),
             audit.clone(),
         ))

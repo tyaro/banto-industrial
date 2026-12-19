@@ -8,6 +8,107 @@ use axum::body::Body;
 use axum::http::Request as HttpRequest;
 use tower::ServiceExt;
 
+/// The old per-tag read would pass the 250 ms stale boundary between
+/// the two fast tags. Use the actual response builder without yielding
+/// between arming the clock and rendering the response.
+#[tokio::test]
+async fn bulk_values_use_one_instant_for_all_selected_plc_samples() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    const TICK: i64 = 1_800_000_000_000;
+    struct AdvancingClock(AtomicI64);
+    impl banto_tstore::Clock for AdvancingClock {
+        fn now_ms(&self) -> i64 {
+            let elapsed = self
+                .0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    (n >= 0).then_some(n + 200)
+                })
+                .unwrap_or(0);
+            TICK + elapsed
+        }
+        fn utc_offset_ms(&self) -> i64 {
+            0
+        }
+    }
+    let clock = Arc::new(AdvancingClock(AtomicI64::new(-1)));
+    let env = super::common::test_env_with_clock(clock.clone()).await;
+    // seed_scope_fixture intentionally only needs a catalog. Its tags
+    // default to disabled, so create enabled PLC tags for live samples.
+    let (status, conn) = admin_post(
+        &env.router,
+        "/api/plc-connections",
+        &env.admin_token,
+        json!({"protocol":"modbus-tcp","name":"line1","enabled":true,
+            "settings":{"host":"127.0.0.1","port":15101}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conn:?}");
+    let (status, group) = admin_post(
+        &env.router,
+        "/api/collection-groups",
+        &env.admin_token,
+        json!({"name":"fast","plcConnectionId":conn["id"],"periodMs":100,"enabled":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group:?}");
+    for (name, address) in [("temp01", "40001"), ("temp02", "40003")] {
+        let (status, tag) = admin_post(
+            &env.router,
+            "/api/tags",
+            &env.admin_token,
+            json!({"name":name,"collectionGroupId":group["id"],"address":address,
+                "dataType":"i16","enabled":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tag:?}");
+    }
+    let manager = &env.manager;
+    let controller = Arc::new(CollectionController::new(manager.clone()));
+    let runtime = controller.start(RunMode::AllSimulation).await.unwrap();
+    assert_eq!(runtime.state, CollectionState::Running, "{runtime:?}");
+    let (map, revision) = manager.catalog_with_revision();
+    let names = ["line1.fast.temp02", "line1.fast.temp01"];
+    let current = manager.current_values().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !names.iter().all(|name| {
+            current
+                .get(&map.get(name).unwrap().tag_key)
+                .is_some_and(|sample| sample.quality == banto_collect::Quality::Good)
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = TagSpaceState {
+        manager: manager.clone(),
+        controller,
+        write_control: Arc::new(crate::write_control::WriteControl::new(false)),
+        mqtt: Arc::new(crate::mqtt::MqttPublisher::new(manager.clone())),
+        system_info: Arc::new(SystemInfoSampler::new()),
+        sink_status: SinkStatusStore::new(),
+        computed: manager.computed_engine(),
+        audit: AuditLogService::new(Db::Sqlite(env.pool.clone())),
+    };
+    clock.0.store(0, Ordering::SeqCst);
+    let response = build_values_response(
+        &state,
+        &map,
+        revision,
+        &runtime,
+        names.map(String::from).to_vec(),
+    );
+    assert_eq!(clock.0.swap(-1, Ordering::SeqCst), 200);
+    manager.shutdown().await;
+    assert_eq!(response.t, TICK);
+    let values = serde_json::to_value(response.values).unwrap();
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(values[i]["tag"], *name);
+        assert_eq!(values[i]["t"], TICK);
+        assert_eq!(values[i]["q"], "good");
+    }
+}
+
 // --- H10 ③: per-tag read スコープ(Option B、
 // docs/archive/h10-3-read-scope-proposal.md §5・§6) ------------------------------
 

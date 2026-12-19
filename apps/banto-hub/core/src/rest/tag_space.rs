@@ -235,13 +235,24 @@ pub(super) fn value_entry(
     map: &TagMap,
     computed: &ComputedEngine,
 ) -> ValueEntry {
-    let (v, q, t) = crate::hub::read_current(entry, current, server_store, now_ms);
+    format_value(
+        external_name,
+        crate::hub::read_current(entry, current, server_store, now_ms),
+        value_source_for_tag(entry, runtime, map, computed),
+    )
+}
+
+fn format_value(
+    external_name: &str,
+    (v, q, t): (Option<f64>, banto_collect::Quality, i64),
+    source: &str,
+) -> ValueEntry {
     ValueEntry {
         tag: external_name.to_string(),
         v,
         q: crate::hub::quality_str(q).to_string(),
         t,
-        value_source: value_source_for_tag(entry, runtime, map, computed).to_string(),
+        value_source: source.to_string(),
     }
 }
 
@@ -410,19 +421,33 @@ pub(super) fn build_values_response(
     let current = state.manager.current_values();
     let server_store = state.manager.server_store();
 
-    let values: Vec<ValueEntry> = names
+    let entries: Vec<_> = names
         .iter()
         .filter_map(|name| map.get(name).map(|entry| (name, entry)))
+        .collect();
+    // A group can advance while a response is being formatted. Copy only
+    // the selected PLC samples together before reading other stores.
+    let mut samples = current.map(|cache| {
+        let keys: Vec<_> = entries
+            .iter()
+            .filter(|(_, entry)| entry.tag_kind == banto_tags::PLC_TAG_KIND)
+            .map(|(_, entry)| entry.tag_key.as_str())
+            .collect();
+        cache.samples_at(&keys, now_ms).into_iter()
+    });
+    let values = entries
+        .into_iter()
         .map(|(name, entry)| {
-            value_entry(
+            let reading = if entry.tag_kind == banto_tags::PLC_TAG_KIND {
+                let sample = samples.as_mut().and_then(Iterator::next).flatten();
+                crate::hub::effective_sample(entry, sample, now_ms)
+            } else {
+                crate::hub::read_current(entry, None, &server_store, now_ms)
+            };
+            format_value(
                 name,
-                entry,
-                current.as_ref(),
-                &server_store,
-                now_ms,
-                runtime,
-                map,
-                &state.computed,
+                reading,
+                value_source_for_tag(entry, runtime, map, &state.computed),
             )
         })
         .collect();
@@ -527,6 +552,14 @@ impl ReadNowResponse {
     }
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum ImmediateRead {
+    Single(ReadNowResponse),
+    Words(super::word_range::Words),
+}
+
 /// `GET /api/v1/values/{tag}/read-now` - T20 ①b(案A、
 /// docs/hub/banto-hub-t20-design.md §3.1「その場読み」)。`GET
 /// /api/v1/values/{tag}`(cache 読み、[`v1_value_single`]、
@@ -541,15 +574,20 @@ impl ReadNowResponse {
 #[utoipa::path(
     get,
     path = "/api/v1/values/{tag}/read-now",
-    params(("tag" = String, Path, description = "外部名 {connection}.{group}.{tag}")),
+    params(("tag" = String, Path, description = "通常タグまたはワード列の外部名"),
+        ("offset" = Option<u32>, Query, description = "ワード列のみ必須。先頭を 0 とする語位置"),
+        ("wordCount" = Option<u32>, Query, description = "ワード列のみ必須。1〜8192 語。複数通信の同時性は保証しない"),
+        ("waitMs" = Option<u32>, Query, minimum = 0, maximum = 2000, description = "ワード列の読み取り専用。収集・生存信号の次の成功で余裕ができるまで待つ上限（ミリ秒）。既定 0 は待たない")),
     responses(
-        (status = 200, description = "その場読みの結果(v は数値・真偽値・文字列のいずれか)", body = ReadNowResponse),
+        (status = 200, description = "その場読みの結果。ワード列は要求した全語の読み取りに成功した場合だけ返す", body = ImmediateRead),
         (status = 403, description = "旧方式のキーで読取り権限がない"),
         (status = 404, description = "catalog に存在しない外部名"),
-        (status = 422, description = "internal/computed タグ(PLC 接続を持たない)、またはアドレス不正"),
+        (status = 409, description = "ワード列の接続または設定が変更された"),
+        (status = 422, description = "internal/computed タグ、アドレス・範囲不正、通常タグへの範囲指定"),
+        (status = 504, description = "ワード列の実行期限超過"),
         (status = 501, description = "接続のプロトコルに broker ドライバが未対応"),
         (status = 502, description = "PLC からの読み取りに失敗"),
-        (status = 503, description = "収集セッションが無い(新規にはダイヤルしない)"),
+        (status = 503, description = "収集セッションが無い、ワード列の予約競合・余裕不足・受付待ち切れ"),
     ),
     tag = "tag-space",
 )]
@@ -557,16 +595,20 @@ async fn v1_value_read_now(
     State(state): State<TagSpaceState>,
     Path(tag): Path<String>,
     ctx: Option<Extension<ApiKeyContext>>,
+    request: axum::extract::Request,
 ) -> Response {
     let view = state.manager.rest_catalog(ctx.is_some());
     let map = view.as_map();
     if map.get(&tag).is_none() {
-        return read_now_rejection_response(tag, crate::read_path::ReadNowRejection::NotFound);
+        return super::word_range::read(state, tag, ctx, request).await;
     }
     if let Some(Extension(ctx)) = &ctx {
         if !ctx.can_read_value(&tag) {
             return forbidden_response();
         }
+    }
+    if super::word_range::has_range(request.uri()) {
+        return super::word_range::invalid();
     }
     match crate::read_path::execute_read_now_in(&state.manager, &tag, map).await {
         Ok(value) => {
@@ -579,7 +621,7 @@ async fn v1_value_read_now(
 
 /// [`v1_value_read_now`]の拒否理由 → HTTP 応答マッピング
 /// その場読みの前後で公開範囲から外れた場合も同じ 404 を返す。
-fn read_now_rejection_response(
+pub(super) fn read_now_rejection_response(
     tag: String,
     rejection: crate::read_path::ReadNowRejection,
 ) -> Response {
@@ -894,11 +936,13 @@ impl From<SinkStatusSnapshot> for SinkStatusEntry {
 /// - `write_contract_v1`: #1201 の書き込みの契約。`correlation_id`・
 ///   `on_behalf_of` を受け、`audit_id` を応答に返し、結果が不明なときは
 ///   502 `write_uncertain`、確実に失敗したときは `write_failed` と区別する。
+/// - `word_blocks_v1`: #1583 の登録済み SLMP ワード列の範囲指定。
+///   書込失敗時は確認済み、拒否、結果不明、未送信の語数を返す。
 ///
 /// 一度出荷した名前は消さず、別の意味にも使い回さない。契約を変えるときは
 /// 新しい名前（例: `write_contract_v2`）を足す。古い Hub はこの欄自体を
 /// 返さないので、欄が無い＝未対応として扱う。
-pub(crate) const HUB_CAPABILITIES: &[&str] = &["write_contract_v1"];
+pub(crate) const HUB_CAPABILITIES: &[&str] = &["write_contract_v1", "word_blocks_v1"];
 
 /// `GET /api/v1/status` の応答。T19 S5: `crate::mcp`の`get_server_status`
 /// ツールが[`compute_status`]をそのまま呼んで`serde_json::to_value`で
@@ -1435,7 +1479,10 @@ pub(super) fn tag_space_router(
         // `{tag}`より深い階層なので `/api/v1/values/{tag}` とは衝突しない
         // (T20-3a の `/api/v1/values/batch` と同じ「静的セグメント優先」の
         // 理屈)。
-        .route("/api/v1/values/{tag}/read-now", get(v1_value_read_now))
+        .route(
+            "/api/v1/values/{tag}/read-now",
+            get(v1_value_read_now).layer(Extension(write_state.write_audit.clone())),
+        )
         .route("/api/v1/status", get(v1_status))
         .route("/api/v1/events", get(v1_events))
         // T1（設計 §5.2・§5.6の9番）: 認証は他の /api/v1/* と同一の
@@ -1446,7 +1493,10 @@ pub(super) fn tag_space_router(
         .with_state(state);
 
     let write_router = Router::new()
-        .route("/api/v1/values/{tag}", post(v1_write_value))
+        .route(
+            "/api/v1/values/{tag}",
+            post(v1_write_value).layer(Extension(controller.clone())),
+        )
         // T20-3a: 静的セグメント `batch` は axum(matchit)のルーティングで
         // `{tag}` パラメータより優先して一致する - `"batch"`という外部名の
         // タグは作れない(`banto_tags`のタグ名バリデーションに依存しない、

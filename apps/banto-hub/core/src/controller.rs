@@ -361,6 +361,12 @@ impl CollectionController {
             .refuses_starts()
     }
 
+    /// 収集停止中だけ許す設定変更を開始と直列化する。変更の確定まで保持する。
+    pub(crate) fn try_hold_stopped(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.transition.try_lock().ok()?;
+        (self.status().state == CollectionState::Stopped).then_some(guard)
+    }
+
     /// Return the current state without waiting for an in-flight transition.
     pub fn status(&self) -> CollectionStatus {
         let mut status = self

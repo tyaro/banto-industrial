@@ -145,6 +145,10 @@ pub struct CurrentReading {
 /// needed to derive Stale on read.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
+    /// 最新の採取が正常だった場合だけ、受け取った単調時計の時刻を残す。
+    received_good: Option<std::time::Instant>,
+    /// PLC タスクの周期位相から求めた次回予定。受信が遅れても先送りしない。
+    next_fire: Option<std::time::Instant>,
     value: Option<f64>,
     ptime_ms: i64,
     /// Good or Bad for a PLC tag (its Stale is a read-time derivation) except
@@ -208,6 +212,14 @@ pub struct CurrentValuesHandle {
     good_history: GoodHistory,
 }
 
+/// One tag in a group tick. Time and sampling period are shared by the group.
+pub(crate) struct CurrentUpdate<'a> {
+    pub key: &'a str,
+    pub value: Option<f64>,
+    pub quality: Quality,
+    pub source_time_ms: Option<i64>,
+}
+
 impl CurrentValuesHandle {
     /// Build an empty cache. `clock` is the same clock the rest of the
     /// engine uses, so Stale derivation and the sample timestamps agree on
@@ -247,6 +259,7 @@ impl CurrentValuesHandle {
             let was_bad = entry.stored_quality == Quality::Bad;
             entry.value = None;
             entry.stored_quality = Quality::Bad;
+            entry.received_good = None;
             if !was_bad {
                 entry.quality_since_ms = now_ms;
             }
@@ -274,6 +287,7 @@ impl CurrentValuesHandle {
     /// [`Self::set`] with the device's time of a Good sample
     /// ([`CurrentReading::source_time_ms`]); `None` falls back to `ptime_ms`.
     /// Ignored unless the sample is usable (Good, finite).
+    #[cfg(test)]
     pub(crate) fn set_with_source_time(
         &self,
         tag_key: &str,
@@ -283,51 +297,101 @@ impl CurrentValuesHandle {
         period_ms: u32,
         source_time_ms: Option<i64>,
     ) {
+        self.publish_group(
+            ptime_ms,
+            period_ms,
+            None,
+            [CurrentUpdate {
+                key: tag_key,
+                value,
+                quality: stored_quality,
+                source_time_ms,
+            }],
+        );
+    }
+
+    /// Publish all samples before any reader can see the new tick. The
+    /// iterator only projects fields from the already classified readings.
+    pub(crate) fn publish_group<'a>(
+        &self,
+        ptime_ms: i64,
+        period_ms: u32,
+        next_fire: Option<std::time::Instant>,
+        updates: impl IntoIterator<Item = CurrentUpdate<'a>>,
+    ) {
         let mut map = self
             .map
             .write()
             .expect("current-value cache lock poisoned (a writer panicked)");
-        let usable = stored_quality == Quality::Good && value.is_some_and(f64::is_finite);
-        let (last_good_ms, source_time_ms) = if usable {
-            // Lock order (module doc): map, then history.
-            self.good_history.record(tag_key);
-            (Some(ptime_ms), Some(source_time_ms.unwrap_or(ptime_ms)))
-        } else {
-            map.get(tag_key)
-                .map_or((None, None), |p| (p.last_good_ms, p.source_time_ms))
-        };
-        let effective_quality = if stored_quality == Quality::Good && !usable {
-            Quality::Bad
-        } else {
-            stored_quality
-        };
-        let quality_since_ms = map.get(tag_key).map_or(ptime_ms, |previous| {
-            let reading = Self::reading(previous, self.clock.now_ms());
-            let previous_quality = if previous.stored_quality == Quality::Good
-                && !previous.value.is_some_and(f64::is_finite)
-            {
+        let now_ms = self.clock.now_ms();
+        let received = std::time::Instant::now();
+        for CurrentUpdate {
+            key: tag_key,
+            value,
+            quality: stored_quality,
+            source_time_ms,
+        } in updates
+        {
+            let usable = stored_quality == Quality::Good && value.is_some_and(f64::is_finite);
+            let (last_good_ms, source_time_ms) = if usable {
+                // Lock order (module doc): map, then history.
+                self.good_history.record(tag_key);
+                (Some(ptime_ms), Some(source_time_ms.unwrap_or(ptime_ms)))
+            } else {
+                map.get(tag_key)
+                    .map_or((None, None), |p| (p.last_good_ms, p.source_time_ms))
+            };
+            let effective_quality = if stored_quality == Quality::Good && !usable {
                 Quality::Bad
             } else {
-                reading.sample.quality
+                stored_quality
             };
-            if previous_quality == effective_quality {
-                reading.quality_since_ms.unwrap_or(ptime_ms)
-            } else {
-                ptime_ms
-            }
-        });
-        map.insert(
-            tag_key.to_string(),
-            Entry {
-                value,
-                ptime_ms,
-                stored_quality,
-                period_ms,
-                last_good_ms,
-                source_time_ms,
-                quality_since_ms,
-            },
+            let quality_since_ms = map.get(tag_key).map_or(ptime_ms, |previous| {
+                let reading = Self::reading(previous, now_ms);
+                let previous_quality = if previous.stored_quality == Quality::Good
+                    && !previous.value.is_some_and(f64::is_finite)
+                {
+                    Quality::Bad
+                } else {
+                    reading.sample.quality
+                };
+                if previous_quality == effective_quality {
+                    reading.quality_since_ms.unwrap_or(ptime_ms)
+                } else {
+                    ptime_ms
+                }
+            });
+            map.insert(
+                tag_key.to_string(),
+                Entry {
+                    received_good: usable.then_some(received),
+                    next_fire,
+                    value,
+                    ptime_ms,
+                    stored_quality,
+                    period_ms,
+                    last_good_ms,
+                    source_time_ms,
+                    quality_since_ms,
+                },
+            );
+        }
+    }
+
+    /// Read only the requested keys at one clock instant under one lock.
+    /// Preserve order, duplicates and missing samples. Different groups may
+    /// legitimately have different attempt times in this snapshot.
+    pub fn samples_at(&self, keys: &[&str], now_ms: i64) -> Vec<Option<CurrentSample>> {
+        let mut samples = Vec::with_capacity(keys.len());
+        let map = self
+            .map
+            .read()
+            .expect("current-value cache lock poisoned (a writer panicked)");
+        samples.extend(
+            keys.iter()
+                .map(|key| map.get(*key).map(|entry| Self::derive(entry, now_ms))),
         );
+        samples
     }
 
     fn derive(entry: &Entry, now_ms: i64) -> CurrentSample {
@@ -374,6 +438,46 @@ impl CurrentValuesHandle {
             last_good_ms: entry.last_good_ms,
             source_time_ms: entry.source_time_ms,
             quality_since_ms: Some(quality_since_ms),
+        }
+    }
+
+    /// 最新の正常な採取の完了時刻。直近が異常・未受信なら過去の成功で代用しない。
+    /// 周期の残り時間は呼び出し側が単調時計で計算する。
+    pub fn received_good_at(&self, tag_key: &str) -> Option<std::time::Instant> {
+        self.map
+            .read()
+            .expect("current-value cache lock poisoned (a writer panicked)")
+            .get(tag_key)?
+            .received_good
+    }
+
+    /// 同じ周期から得た正常受信と次回採取の予定を一緒に読む。周期が異なる場合や、
+    /// タスクの置換直後・異常時・予定が不明な場合は空き時間を推定しない。
+    pub fn collection_window(
+        &self,
+        tag_key: &str,
+        period_ms: u32,
+    ) -> Option<(std::time::Instant, std::time::Instant)> {
+        let map = self
+            .map
+            .read()
+            .expect("current-value cache lock poisoned (a writer panicked)");
+        let entry = map.get(tag_key)?;
+        if entry.period_ms != period_ms {
+            return None;
+        }
+        Some((entry.received_good?, entry.next_fire?))
+    }
+
+    pub(crate) fn clear_schedule<'a>(&self, keys: impl Iterator<Item = &'a str>) {
+        let mut map = self
+            .map
+            .write()
+            .expect("current-value cache lock poisoned (a writer panicked)");
+        for key in keys {
+            if let Some(entry) = map.get_mut(key) {
+                entry.next_fire = None;
+            }
         }
     }
 
@@ -474,9 +578,101 @@ mod tests {
     }
 
     #[test]
+    fn selected_samples_keep_order_and_group_specific_age() {
+        let (cache, _) = handle_at(1_000);
+        cache.set("slow", Some(1.0), 900, Quality::Good, 1_000);
+        cache.set("fast", Some(2.0), 1_000, Quality::Good, 100);
+        let samples = cache.samples_at(&["fast", "missing", "slow", "fast"], 2_000);
+        assert_eq!(samples[0], samples[3]);
+        assert_eq!(samples[1], None);
+        let fast = samples[0].unwrap();
+        let slow = samples[2].unwrap();
+        assert_eq!((fast.ptime_ms, fast.quality), (1_000, Quality::Stale));
+        assert_eq!((slow.ptime_ms, slow.quality), (900, Quality::Good));
+    }
+
+    #[test]
+    fn concurrent_group_snapshots_never_mix_ticks() {
+        let (cache, _) = handle_at(1_000);
+        let publish = |time| {
+            cache.publish_group(
+                time,
+                100,
+                None,
+                ["a", "b"].into_iter().map(|key| CurrentUpdate {
+                    key,
+                    value: Some(time as f64),
+                    quality: Quality::Good,
+                    source_time_ms: None,
+                }),
+            );
+        };
+        publish(1_000);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                barrier.wait();
+                for time in 1_001..3_001 {
+                    publish(time);
+                }
+            });
+            barrier.wait();
+            for _ in 0..2_000 {
+                let samples = cache.samples_at(&["a", "b", "a"], 1_000);
+                assert_eq!(samples[0], samples[1]);
+                assert_eq!(samples[1], samples[2]);
+            }
+            writer.join().unwrap();
+        });
+    }
+
+    #[test]
     fn unknown_tag_is_none() {
         let (handle, _clock) = handle_at(0);
         assert_eq!(handle.get("nope"), None);
+    }
+
+    #[test]
+    fn collection_window_requires_a_good_tick_with_its_own_schedule() {
+        let (cache, _) = handle_at(1000);
+        let next = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let publish = |quality| {
+            cache.publish_group(
+                1000,
+                500,
+                Some(next),
+                [CurrentUpdate {
+                    key: "tag",
+                    value: Some(1.0),
+                    quality,
+                    source_time_ms: None,
+                }],
+            );
+        };
+        cache.set("tag", Some(1.0), 1000, Quality::Good, 500);
+        assert!(cache.collection_window("tag", 500).is_none());
+        publish(Quality::Good);
+        assert_eq!(cache.collection_window("tag", 500).unwrap().1, next);
+        assert!(cache.collection_window("tag", 100).is_none());
+        cache.clear_schedule(["tag"].into_iter());
+        assert!(cache.collection_window("tag", 500).is_none());
+        publish(Quality::Good);
+        cache.mark_outside_bad("tag");
+        assert!(cache.collection_window("tag", 500).is_none());
+        publish(Quality::Bad);
+        assert!(cache.collection_window("tag", 500).is_none());
+    }
+
+    #[test]
+    fn receipt_time_uses_only_latest_usable_sample() {
+        let (handle, _) = handle_at(1_000);
+        assert!(handle.received_good_at("tag").is_none());
+        handle.set("tag", Some(1.0), 1000, Quality::Good, 1000);
+        assert!(handle.received_good_at("tag").is_some());
+        handle.set("tag", None, 900, Quality::Bad, 1000);
+        assert!(handle.received_good_at("tag").is_none());
+        handle.set("tag", Some(f64::NAN), 1100, Quality::Good, 1000);
+        assert!(handle.received_good_at("tag").is_none());
     }
 
     #[test]

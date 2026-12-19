@@ -42,6 +42,8 @@ use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 mod common;
+#[path = "native_slmp_labels/word_blocks.rs"]
+mod word_blocks;
 use common::TempEnv;
 
 const TEMP_ENV_PREFIX: &str = "banto-hub-native-slmp-labels-it";

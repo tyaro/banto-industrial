@@ -87,6 +87,7 @@
 //! - `0122_db_resources.sql` は外部 DB の定義・専用キー・監査を追加する。
 //! - `0123_dataset_audit.sql` は照会監査と区分別の保持を追加する。
 //! - `0124_db_commands.sql` は DB 登録の受付・調査記録と監査保持を追加する。
+//! - `0125_word_blocks.sql` はワード列の定義と未完了の範囲書込みの印を追加する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -438,6 +439,9 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     // `_sqlx_migrations_banto_tags`, so it no longer collides with this
     // app's migrator.
     banto_tags::migrate(pool).await?;
+    crate::word_blocks::initialize(pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
     crate::db_resources::install_guards(pool)
         .await
         .map_err(banto_storage::storage_error)?;
@@ -630,7 +634,8 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
+                125
             ]
         );
     }
@@ -763,7 +768,8 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
+                125
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =
@@ -835,6 +841,27 @@ mod tests {
         pool.close().await;
     }
 
+    // 監査表の作り直しより後の列やトリガを先に導入すると、再構築でそれらを
+    // 失っても適用済みの記録だけが残る。対象版より古い移行だけで旧 DB を作る。
+    fn migrations_before(dir: &Path, version: i64) -> PathBuf {
+        let old_set = dir.join(format!("migrations-before-{version:04}"));
+        std::fs::create_dir(&old_set).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let file = name.to_str().unwrap();
+            if !file.ends_with(".sql") {
+                continue;
+            }
+            let (number, _) = file.split_once('_').unwrap();
+            if number.parse::<i64>().unwrap() < version {
+                std::fs::copy(entry.path(), old_set.join(name)).unwrap();
+            }
+        }
+        old_set
+    }
+
     /// #898: `0107` は `hub_write_audit` を作り直して CHECK に `uncertain` を
     /// 足す。0106 までを適用済みの DB（＝今ある DB）が次の起動で 0107 を取り、
     /// 既存の行と AUTOINCREMENT の続き番号と索引が残ること、新しい CHECK が
@@ -842,26 +869,7 @@ mod tests {
     #[tokio::test]
     async fn an_existing_audit_row_survives_the_0107_rebuild() {
         let dir = tempfile::tempdir().unwrap();
-        let old_set = dir.path().join("migrations-before-0107");
-        std::fs::create_dir(&old_set).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.starts_with("0107_")
-                || name_text.starts_with("0108_")
-                || name_text.starts_with("0109_")
-                || name_text.starts_with("0111_")
-                || name_text.starts_with("0112_")
-                || name_text.starts_with("0113_")
-                || name_text.starts_with("0115_")
-                || name_text.starts_with("0118_")
-            {
-                continue;
-            }
-            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
-        }
+        let old_set = migrations_before(dir.path(), 107);
 
         let db_path = dir.path().join("registry.sqlite3");
         let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
@@ -961,25 +969,7 @@ mod tests {
     #[tokio::test]
     async fn an_existing_audit_row_and_key_prefix_survive_the_0109_rebuild() {
         let dir = tempfile::tempdir().unwrap();
-        let old_set = dir.path().join("migrations-before-0109");
-        std::fs::create_dir(&old_set).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            // 0111 は 0109 の作り直しより後に当てる(先に当てると列が写らず消える)。
-            let name_text = name.to_string_lossy();
-            if name_text.starts_with("0109_")
-                || name_text.starts_with("0111_")
-                || name_text.starts_with("0112_")
-                || name_text.starts_with("0113_")
-                || name_text.starts_with("0115_")
-                || name_text.starts_with("0118_")
-            {
-                continue;
-            }
-            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
-        }
+        let old_set = migrations_before(dir.path(), 109);
 
         let db_path = dir.path().join("registry.sqlite3");
         let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
@@ -1052,23 +1042,7 @@ mod tests {
     #[tokio::test]
     async fn an_existing_audit_row_survives_the_0111_columns() {
         let dir = tempfile::tempdir().unwrap();
-        let old_set = dir.path().join("migrations-before-0111");
-        std::fs::create_dir(&old_set).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.starts_with("0111_")
-                || name_text.starts_with("0112_")
-                || name_text.starts_with("0113_")
-                || name_text.starts_with("0115_")
-                || name_text.starts_with("0118_")
-            {
-                continue;
-            }
-            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
-        }
+        let old_set = migrations_before(dir.path(), 111);
 
         let db_path = dir.path().join("registry.sqlite3");
         let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
@@ -1120,22 +1094,7 @@ mod tests {
     #[tokio::test]
     async fn an_existing_audit_row_gets_a_change_seq_from_0112() {
         let dir = tempfile::tempdir().unwrap();
-        let old_set = dir.path().join("migrations-before-0112");
-        std::fs::create_dir(&old_set).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.starts_with("0112_")
-                || name_text.starts_with("0113_")
-                || name_text.starts_with("0115_")
-                || name_text.starts_with("0118_")
-            {
-                continue;
-            }
-            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
-        }
+        let old_set = migrations_before(dir.path(), 112);
 
         let db_path = dir.path().join("registry.sqlite3");
         let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
@@ -1197,6 +1156,7 @@ mod tests {
         assert_eq!(
             triggers,
             vec![
+                "hub_word_preserve_pending",
                 "trg_hub_write_audit_change_seq_insert",
                 "trg_hub_write_audit_change_seq_update"
             ]
@@ -1250,20 +1210,7 @@ mod tests {
     /// 1 行入れたときの `id` を返す（AUTOINCREMENT の上限の引き継ぎの試験用）。
     async fn next_audit_id_after_0113(delete_sql: &'static str) -> i64 {
         let dir = tempfile::tempdir().unwrap();
-        let old_set = dir.path().join("migrations-before-0113");
-        std::fs::create_dir(&old_set).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0113_")
-                || name.to_string_lossy().starts_with("0115_")
-                || name.to_string_lossy().starts_with("0118_")
-            {
-                continue;
-            }
-            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
-        }
+        let old_set = migrations_before(dir.path(), 113);
         let db_path = dir.path().join("registry.sqlite3");
         let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
         let mut old = sqlx::migrate::Migrator::new(old_set.as_path())
@@ -1321,20 +1268,7 @@ mod tests {
     #[tokio::test]
     async fn existing_audit_rows_become_api_rows_in_the_0113_rebuild() {
         let dir = tempfile::tempdir().unwrap();
-        let old_set = dir.path().join("migrations-before-0113");
-        std::fs::create_dir(&old_set).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0113_")
-                || name.to_string_lossy().starts_with("0115_")
-                || name.to_string_lossy().starts_with("0118_")
-            {
-                continue;
-            }
-            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
-        }
+        let old_set = migrations_before(dir.path(), 113);
 
         let db_path = dir.path().join("registry.sqlite3");
         let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
@@ -1500,19 +1434,7 @@ mod tests {
     #[tokio::test]
     async fn existing_audit_rows_survive_the_0115_rebuild_and_heartbeat_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
-        let old_set = dir.path().join("migrations-before-0115");
-        std::fs::create_dir(&old_set).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("0115_")
-                || name.to_string_lossy().starts_with("0118_")
-            {
-                continue;
-            }
-            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
-        }
+        let old_set = migrations_before(dir.path(), 115);
 
         let db_path = dir.path().join("registry.sqlite3");
         let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();

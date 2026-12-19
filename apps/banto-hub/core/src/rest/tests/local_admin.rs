@@ -106,7 +106,7 @@ async fn local_admin_mode_requires_the_grant_instead_of_passing_everyone() {
     );
 
     let token = local_admin_grant(&env.router).await;
-    for path in ["/api/db-resources", "/api/db-keys"] {
+    for path in ["/api/db-resources", "/api/db-keys", "/api/word-blocks"] {
         assert_eq!(
             unauthenticated_status(&env.router, path).await,
             StatusCode::UNAUTHORIZED

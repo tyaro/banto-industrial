@@ -314,15 +314,13 @@ impl banto_driver_api::DriverBase for FakePlcDriver {
             }
         }
         .map_err(|err| banto_driver_api::AddressError::new(err.to_string()))?;
-        // R2b-2d: the Modbus stand-in reports the real area and its writability
-        // (what the parse API returns), SLMP stays a generic writable area.
-        let (area, writable, bit) = match parsed.as_modbus_ref() {
-            Some((area, _, bit)) => (area.to_string(), area.is_writable(), bit),
-            None => (
-                "area".to_string(),
-                true,
-                parsed.as_slmp().and_then(|(_, _, bit)| bit),
-            ),
+        // SLMP のワード列は実ドライバと同じくデバイス名と数値位置を参照する。
+        let (area, writable, bit, index) = match parsed.as_modbus_ref() {
+            Some((area, _, bit)) => (area.to_string(), area.is_writable(), bit, None),
+            None => {
+                let (device, number, bit) = parsed.as_slmp().expect("fake SLMP grammar");
+                (device.to_string(), true, bit, Some(u64::from(number)))
+            }
         };
         let address = banto_driver_api::DriverAddress::new(
             id.clone(),
@@ -331,6 +329,10 @@ impl banto_driver_api::DriverBase for FakePlcDriver {
             writable,
             kind.word_count(),
         );
+        let address = match index {
+            Some(index) => address.with_index(index),
+            None => address,
+        };
         Ok(match bit {
             Some(bit) => address.with_bit(bit),
             None => address,

@@ -83,11 +83,12 @@ pub const TOLERANCE_WHILE_RUNNING: Duration = Duration::from_secs(10 * 60);
 /// 保留のままこの時間だけ動き続けたら、今の時刻を受け入れる。
 pub const ACCEPT_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// 行を選ぶ副問い合わせの中の除外: `change_seq` が最大の行（行が無ければ何も除かない）。
+/// 未完了の範囲書込みは削除防止トリガで束全体が失敗するため、両軸とも候補から外す。
+/// 同じく `change_seq` が最大の行も残す。
 /// `sqlx::query` は静的な文字列だけを受けるので、`concat!` で組むためのマクロにしている。
-macro_rules! keep_max_change_seq {
+macro_rules! deletable_rows {
     () => {
-        "id <> COALESCE((SELECT id FROM hub_write_audit ORDER BY change_seq DESC LIMIT 1), -1)"
+        "word_pending = 0 AND id <> COALESCE((SELECT id FROM hub_write_audit ORDER BY change_seq DESC LIMIT 1), -1)"
     };
 }
 
@@ -106,7 +107,7 @@ macro_rules! limit_if_setting_unchanged {
 const DELETE_OVERFLOW_BY_ROWS: &str = concat!(
     "DELETE FROM hub_write_audit WHERE id IN (",
     "SELECT id FROM hub_write_audit WHERE id < ?1 AND id <= ?2 AND ",
-    keep_max_change_seq!(),
+    deletable_rows!(),
     " ORDER BY id",
     limit_if_setting_unchanged!()
 );
@@ -116,7 +117,7 @@ const DELETE_OVERFLOW_BY_ROWS: &str = concat!(
 const DELETE_EXPIRED_BY_DAYS: &str = concat!(
     "DELETE FROM hub_write_audit WHERE id IN (",
     "SELECT id FROM hub_write_audit WHERE ts < ?1 AND id <= ?2 AND ",
-    keep_max_change_seq!(),
+    deletable_rows!(),
     " ORDER BY ts",
     limit_if_setting_unchanged!()
 );
@@ -702,6 +703,29 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn both_axes_skip_pending_word_writes_and_prune_completed_neighbors() {
+        for (days, rows) in [(Some(90), None), (None, Some(1))] {
+            let (svc, pool) = service().await;
+            insert_aged(&svc, "-110 days").await;
+            let pending = insert_aged(&svc, "-105 days").await;
+            sqlx::query("UPDATE hub_write_audit SET word_pending = 1 WHERE id = ?")
+                .bind(pending)
+                .execute(&pool)
+                .await
+                .unwrap();
+            insert_aged(&svc, "-100 days").await;
+            let latest = svc.insert_row(&row()).await.unwrap();
+            assert_eq!(svc.prune_retention(days, rows, latest).await.unwrap(), 2);
+            assert_eq!(ids(&pool).await, vec![pending, latest]);
+            assert!(sqlx::query("DELETE FROM hub_write_audit WHERE id = ?")
+                .bind(pending)
+                .execute(&pool)
+                .await
+                .is_err());
+        }
     }
 
     /// 日数の軸。期限（90 日 = 2,160 時間）の前後 1 時間の行で判定する（「ちょうど」を秒で比べると、行を

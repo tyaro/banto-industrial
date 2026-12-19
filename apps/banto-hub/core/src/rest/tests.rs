@@ -32,4 +32,6 @@ mod store_retention;
 mod tag_list_query;
 mod tag_read_scope;
 mod ui_settings;
+mod word_block_admin;
+mod word_range;
 mod write_audit_retention;

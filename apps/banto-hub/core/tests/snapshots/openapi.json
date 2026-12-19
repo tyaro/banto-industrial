@@ -1730,6 +1730,36 @@
         ],
         "type": "object"
       },
+      "ImmediateRead": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ReadNowResponse"
+          },
+          {
+            "$ref": "#/components/schemas/Words"
+          }
+        ]
+      },
+      "ImmediateWrite": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/WordWrite"
+          },
+          {
+            "$ref": "#/components/schemas/WriteValueRequest"
+          }
+        ]
+      },
+      "ImmediateWriteResponse": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/WordResult"
+          },
+          {
+            "$ref": "#/components/schemas/WriteValueResponse"
+          }
+        ]
+      },
       "IngestItem": {
         "description": "1 件の値。",
         "properties": {
@@ -3025,6 +3055,213 @@
         ],
         "type": "object"
       },
+      "WordBlock": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "timing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WordTiming"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wordCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "writable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "connection",
+          "address",
+          "wordCount",
+          "writable"
+        ],
+        "type": "object"
+      },
+      "WordResult": {
+        "properties": {
+          "confirmedWords": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejectedWords": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "success / partial / unknown / failed。応答不明の語があれば unknown を優先。",
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "unknownWords": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unsentWords": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wordCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tag",
+          "offset",
+          "wordCount",
+          "confirmedWords",
+          "result"
+        ],
+        "type": "object"
+      },
+      "WordTiming": {
+        "additionalProperties": false,
+        "properties": {
+          "deadlineMs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reserveMs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stepMs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deadlineMs",
+          "reserveMs",
+          "stepMs"
+        ],
+        "type": "object"
+      },
+      "WordWrite": {
+        "additionalProperties": false,
+        "properties": {
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset": {
+            "description": "登録したワード列の先頭から数えた語位置。先頭は 0。",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "on_behalf_of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "values": {
+            "description": "番地順の符号なし 16 ビット整数（0〜65535）。",
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 8192,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "offset",
+          "values"
+        ],
+        "type": "object"
+      },
+      "Words": {
+        "properties": {
+          "offset": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "wordCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tag",
+          "offset",
+          "wordCount",
+          "values"
+        ],
+        "type": "object"
+      },
       "WriteLogEntry": {
         "description": "書き込みの監査の行（管理者だけ）。\n\n**同じ `id`（`key`）の行が、後から更新版として届く**: 書き込みの前に暫定の\n`result: \"failed\"` で入り、結果が出ると同じ行が `ok`・`failed`・`uncertain` に\n確定する（log-before-write）。拒否の行も数が `detail` に書き足される。画面は同じ\n`key` の行を置き換える（暫定のまま失敗と出し続けない）。",
         "properties": {
@@ -3166,6 +3403,7 @@
         "type": "object"
       },
       "WriteValueRequest": {
+        "additionalProperties": false,
         "description": "`POST /api/v1/values/{tag}` の request body（設計 §5.1「body\n`{ \"v\": <number|bool> }`」、T20 ①a で文字列を追加 - docs/hub/banto-hub-t20-design.md\n§3.1）。`v` は `serde_json::Value` のまま保持し、[`parse_requested_value`]\nで数値/真偽値/文字列のみを受理する（配列・オブジェクトは 422）—\n`bool`/`number`/`string` を1つの Rust 型に素直にマップする serde 表現が\nなく、utoipa の untagged enum サポートも弱いため、検証はハンドラ内で行う。",
         "properties": {
           "correlation_id": {
@@ -4873,11 +5111,11 @@
         ]
       },
       "post": {
-        "description": "API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。\n旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。\nHub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証、生存信号の上限などは\nどちらの方式にも適用される（`crate::write_path::execute_write`）。",
+        "description": "API キー専用。REST に公開された書込み可のタグが対象。新方式では追加権限は不要。\n旧方式では `write:{tag}` の完全一致が必要。スコープ検査を通過後、非公開のタグは未知のタグと同じ扱い。\nHub 全体の書込み受付、実効 enabled、書込み先の照合、値の検証、生存信号の上限などは\nどちらの方式にも適用される（`crate::write_path::execute_write`）。\n登録済みワード列には `offset` と `values` を指定し、通常タグ用の `v` は併記しない。\n複数通信の一括反映は保証しない。応答消失や部分失敗時は監査と再読取で確認し、自動再送しない。",
         "operationId": "v1_write_value",
         "parameters": [
           {
-            "description": "外部名 {connection}.{group}.{tag}",
+            "description": "通常タグまたはワード列の外部名",
             "in": "path",
             "name": "tag",
             "required": true,
@@ -4890,7 +5128,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/WriteValueRequest"
+                "$ref": "#/components/schemas/ImmediateWrite"
               }
             }
           },
@@ -4901,7 +5139,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/WriteValueResponse"
+                  "$ref": "#/components/schemas/ImmediateWriteResponse"
                 }
               }
             },
@@ -4914,10 +5152,10 @@
             "description": "catalog に存在しない外部名"
           },
           "409": {
-            "description": "tag_disabled / write_target_changed"
+            "description": "tag_disabled / write_target_changed / word_block_changed"
           },
           "422": {
-            "description": "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of(後ろ 2 つは監査に残さず、PLC へも送らない)"
+            "description": "unsupported_value_type / value_out_of_range / invalid_correlation_id / invalid_on_behalf_of / invalid_word_range"
           },
           "429": {
             "description": "rate_limited（生存信号のタグの上限: タグごとに 1 秒に 2 回。通常のタグには上限が無い）"
@@ -4929,7 +5167,17 @@
             "description": "write_failed(送って失敗が確定した)または write_uncertain(送ったあとで結果が分からない。効いているかもしれないので自動で再送しない)。監査の行を作った後の失敗なので、本文に `audit_id` が付く"
           },
           "503": {
-            "description": "writes_disabled / collection_not_running"
+            "description": "受付停止・収集停止・ワード列の余裕不足・切断・監査保存失敗"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WordResult"
+                }
+              }
+            },
+            "description": "ワード列の期限超過。区間別の語数を照合し、自動再送しない"
           }
         },
         "summary": "`POST /api/v1/values/{tag}` - 書き込み(設計 §5.1・§6 全体)。",
@@ -4944,12 +5192,46 @@
         "operationId": "v1_value_read_now",
         "parameters": [
           {
-            "description": "外部名 {connection}.{group}.{tag}",
+            "description": "通常タグまたはワード列の外部名",
             "in": "path",
             "name": "tag",
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "ワード列のみ必須。先頭を 0 とする語位置",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ワード列のみ必須。1〜8192 語。複数通信の同時性は保証しない",
+            "in": "query",
+            "name": "wordCount",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ワード列の読み取り専用。収集・生存信号の次の成功で余裕ができるまで待つ上限（ミリ秒）。既定 0 は待たない",
+            "in": "query",
+            "name": "waitMs",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "maximum": 2000,
+              "minimum": 0,
+              "type": "integer"
             }
           }
         ],
@@ -4958,11 +5240,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReadNowResponse"
+                  "$ref": "#/components/schemas/ImmediateRead"
                 }
               }
             },
-            "description": "その場読みの結果(v は数値・真偽値・文字列のいずれか)"
+            "description": "その場読みの結果。ワード列は要求した全語の読み取りに成功した場合だけ返す"
           },
           "403": {
             "description": "旧方式のキーで読取り権限がない"
@@ -4970,8 +5252,11 @@
           "404": {
             "description": "catalog に存在しない外部名"
           },
+          "409": {
+            "description": "ワード列の接続または設定が変更された"
+          },
           "422": {
-            "description": "internal/computed タグ(PLC 接続を持たない)、またはアドレス不正"
+            "description": "internal/computed タグ、アドレス・範囲不正、通常タグへの範囲指定"
           },
           "501": {
             "description": "接続のプロトコルに broker ドライバが未対応"
@@ -4980,12 +5265,102 @@
             "description": "PLC からの読み取りに失敗"
           },
           "503": {
-            "description": "収集セッションが無い(新規にはダイヤルしない)"
+            "description": "収集セッションが無い、ワード列の予約競合・余裕不足・受付待ち切れ"
+          },
+          "504": {
+            "description": "ワード列の実行期限超過"
           }
         },
         "summary": "`GET /api/v1/values/{tag}/read-now` - T20 ①b(案A、\ndocs/hub/banto-hub-t20-design.md §3.1「その場読み」)。`GET\n/api/v1/values/{tag}`(cache 読み、[`v1_value_single`]、\ncurrent_values/tstore 経由)とは別経路 - **この経路は毎回 PLC から直接\n読み、収集キャッシュ(current_values/tstore)には一切触れない**\n(`crate::read_path`のモジュール doc comment参照)。収集パイプラインから\n意図的に除外されている文字列タグを読める唯一の GET エンドポイント。",
         "tags": [
           "tag-space"
+        ]
+      }
+    },
+    "/api/word-blocks": {
+      "get": {
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WordBlock"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "ワード列の定義一覧。管理者セッション・X-Banto-Client 必須"
+          }
+        },
+        "tags": [
+          "word-block-admin"
+        ]
+      },
+      "post": {
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WordBlock"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WordBlock"
+                }
+              }
+            },
+            "description": "収集停止中に管理者が登録した定義"
+          },
+          "409": {
+            "description": "停止中でないか定義の競合"
+          },
+          "422": {
+            "description": "定義の誤り"
+          }
+        },
+        "summary": "登録により REST の即時読み書きに公開する。周期収集・生存信号と共用する\n接続の timing には deadlineMs、reserveMs、stepMs をミリ秒で指定する。",
+        "tags": [
+          "word-block-admin"
+        ]
+      }
+    },
+    "/api/word-blocks/{name}": {
+      "delete": {
+        "operationId": "remove",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "収集停止中に管理者が削除した定義"
+          },
+          "404": {
+            "description": "指定の外部名がない"
+          },
+          "409": {
+            "description": "停止中でないか定義の競合"
+          }
+        },
+        "tags": [
+          "word-block-admin"
         ]
       }
     }
