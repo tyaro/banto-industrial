@@ -145,6 +145,8 @@ pub struct CurrentReading {
 /// needed to derive Stale on read.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
+    /// 最新の採取が正常だった場合だけ、受け取った単調時計の時刻を残す。
+    received_good: Option<std::time::Instant>,
     value: Option<f64>,
     ptime_ms: i64,
     /// Good or Bad for a PLC tag (its Stale is a read-time derivation) except
@@ -319,6 +321,7 @@ impl CurrentValuesHandle {
         map.insert(
             tag_key.to_string(),
             Entry {
+                received_good: usable.then(std::time::Instant::now),
                 value,
                 ptime_ms,
                 stored_quality,
@@ -375,6 +378,16 @@ impl CurrentValuesHandle {
             source_time_ms: entry.source_time_ms,
             quality_since_ms: Some(quality_since_ms),
         }
+    }
+
+    /// 最新の正常な採取の完了時刻。直近が異常・未受信なら過去の成功で代用しない。
+    /// 周期の残り時間は呼び出し側が単調時計で計算する。
+    pub fn received_good_at(&self, tag_key: &str) -> Option<std::time::Instant> {
+        self.map
+            .read()
+            .expect("current-value cache lock poisoned (a writer panicked)")
+            .get(tag_key)?
+            .received_good
     }
 
     /// Read a sample and its timestamps under one lock and one clock instant.
@@ -477,6 +490,18 @@ mod tests {
     fn unknown_tag_is_none() {
         let (handle, _clock) = handle_at(0);
         assert_eq!(handle.get("nope"), None);
+    }
+
+    #[test]
+    fn receipt_time_uses_only_latest_usable_sample() {
+        let (handle, _) = handle_at(1_000);
+        assert!(handle.received_good_at("tag").is_none());
+        handle.set("tag", Some(1.0), 1000, Quality::Good, 1000);
+        assert!(handle.received_good_at("tag").is_some());
+        handle.set("tag", None, 900, Quality::Bad, 1000);
+        assert!(handle.received_good_at("tag").is_none());
+        handle.set("tag", Some(f64::NAN), 1100, Quality::Good, 1000);
+        assert!(handle.received_good_at("tag").is_none());
     }
 
     #[test]
