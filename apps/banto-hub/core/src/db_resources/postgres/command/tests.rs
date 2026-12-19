@@ -1,3 +1,4 @@
+use super::super::Column;
 use super::*;
 use serde_json::json;
 

@@ -1,7 +1,10 @@
 //! DB 資源の接続枠と読み取り専用のカタログ照合。照会時にも同一取引で再確認する。
 pub(crate) mod command;
+mod page;
 mod recipe;
+mod value;
 use super::model::{validate_definition, Column, Definition};
+pub(crate) use page::{page_rows, valid_page_value};
 pub(crate) use recipe::recipe_rows;
 use sqlx::{
     postgres::{PgConnectOptions, PgSslMode},
@@ -311,10 +314,13 @@ impl From<String> for CatalogError {
 }
 
 async fn check_catalog(pg: &mut PgConnection, kind: &str, d: &Definition) -> Result<(), String> {
-    inspect(pg, kind, d, None).await.map_err(|e| match e {
-        CatalogError::Mismatch(message) => message,
-        _ => CATALOG_ERROR.into(),
-    })
+    inspect(pg, kind, d, None)
+        .await
+        .map(|_| ())
+        .map_err(|e| match e {
+            CatalogError::Mismatch(message) => message,
+            _ => CATALOG_ERROR.into(),
+        })
 }
 
 // 0 は PostgreSQL で無制限。1 ms に満たない場合は次の文を開始しない。
@@ -344,7 +350,7 @@ async fn inspect(
     kind: &str,
     d: &Definition,
     deadline: Option<Instant>,
-) -> Result<(), CatalogError> {
+) -> Result<bool, CatalogError> {
     statement_budget(pg, deadline).await?;
     let command = kind == "command";
     let row:Option<(i64,String,bool,bool,bool)>=sqlx::query_as(
@@ -399,7 +405,11 @@ async fn inspect(
         }
     }
     if !command {
-        return Ok(());
+        if d.mode.as_deref() == Some("page") && !view {
+            statement_budget(pg, deadline).await?;
+            page::check_key(pg, d, oid).await?;
+        }
+        return Ok(view);
     }
     if attrs
         .iter()
@@ -427,7 +437,7 @@ async fn inspect(
     if !unique {
         return Err("記録名とバッチ識別子だけの遅延不可の一意制約を指定してください".into());
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

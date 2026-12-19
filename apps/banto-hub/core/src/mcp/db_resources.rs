@@ -25,13 +25,33 @@ pub(super) fn register(
             "maxBytes":optional_number,"precision":optional_number,"scale":optional_number
         }
     });
+    let rule = json!({
+        "type":"object","additionalProperties":false,"required":["column","ops"],
+        "properties":{"column":{"type":"string"},"ops":{"type":"array","minItems":1,"maxItems":7,"uniqueItems":true,
+            "items":{"enum":["eq","lt","lte","gt","gte","isNull","isNotNull"]}}}
+    });
+    let sort = json!({
+        "type":"object","additionalProperties":false,"required":["column","direction"],
+        "properties":{"column":{"type":"string"},"direction":{"enum":["asc","desc"]}}
+    });
+    let page = json!({
+        "type":["object","null"],"additionalProperties":false,"required":["key","filters","sorts","maxPageSize"],
+        "description":"一覧の公開列名で指定。行キーは非 NULL・一意・不変を保証する。先頭の並べ方が既定。非 NULL 列に限り、不足する行キーは末尾に昇順で補う。",
+        "properties":{
+            "key":{"type":"array","minItems":1,"maxItems":200,"uniqueItems":true,"items":{"type":"string"}},
+            "filters":{"type":"array","maxItems":200,"items":rule},
+            "sorts":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"array","minItems":1,"maxItems":200,"items":sort}},
+            "maxPageSize":{"type":"integer","minimum":1,"maximum":500}
+        }
+    });
     let definition = json!({
         "type":"object","additionalProperties":false,
         "required":["connectionId","schema","table","columns"],
         "properties":{
             "connectionId":id,"schema":{"type":"string"},"table":{"type":"string"},
             "columns":{"type":"array","items":column,"minItems":1,"maxItems":456},
-            "mode":{"enum":["zeroOrOne",null],"description":"レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。"},
+            "mode":{"enum":["zeroOrOne","page",null],"description":"一覧は page と page 設定を指定。レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。"},
+            "page":page,
             "recordName":{"type":["string","null"]},"uniqueConstraint":{"type":["string","null"]},
             "allowInsecureLoopback":{"type":"boolean","default":false,"description":"開発用のループバック IP だけで平文接続を許す。"}
         }

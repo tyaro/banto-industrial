@@ -224,14 +224,29 @@ async fn queued_requests_recheck_revocation_and_switch_waits_for_reader() {
     );
 }
 
+fn manager(pool: SqlitePool) -> Arc<crate::hub::CollectorManager> {
+    let sessions = Arc::new(crate::broker_glue::HubSessions::new(
+        banto_broker::BackoffConfig::default(),
+        crate::test_support::test_drivers(),
+    ));
+    let computed = Arc::new(crate::computed::ComputedEngine::new(Arc::new(
+        crate::computed::ServerTagStore::new(),
+    )));
+    Arc::new(crate::hub::CollectorManager::new(
+        pool,
+        Default::default(),
+        Arc::new(banto_tstore::SystemClock),
+        banto_collect::CollectorOptions::default(),
+        sessions,
+        Arc::new(crate::broker_glue::BrokerSimRegistry::new()),
+        computed,
+    ))
+}
+
 #[tokio::test]
 async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
-    let tasks = crate::detached::DetachedTasks::new();
     let (db, r, k) = setup().await;
-    let service = banto_tags::PlcConnectionService::with_registry(
-        db.clone(),
-        crate::test_support::test_drivers().registry,
-    );
+    let manager = manager(db.clone());
     let body = serde_json::to_vec(
         &json!({"contractVersion":r.contract_version,"correlationId":"late","args":{"number":42}}),
     )
@@ -245,7 +260,7 @@ async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
     };
     let before = timeouts();
     assert_eq!(
-        dataset_rows(&db, &service, &tasks, &k.secret, "recipe", &body, deadline)
+        dataset_rows(&manager, &k.secret, "recipe", &body, deadline)
             .await
             .unwrap_err(),
         Timeout
@@ -260,12 +275,8 @@ async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
 
 #[tokio::test]
 async fn audit_failure_and_invalid_requests_stop_before_postgres() {
-    let tasks = crate::detached::DetachedTasks::new();
     let (db, r, k) = setup().await;
-    let service = banto_tags::PlcConnectionService::with_registry(
-        db.clone(),
-        crate::test_support::test_drivers().registry,
-    );
+    let manager = manager(db.clone());
     let request = |version: &str| {
         serde_json::to_vec(
             &json!({"contractVersion":version,"correlationId":"test_1","args":{"number":1234567}}),
@@ -274,36 +285,20 @@ async fn audit_failure_and_invalid_requests_stop_before_postgres() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     assert_eq!(
-        dataset_rows(
-            &db,
-            &service,
-            &tasks,
-            &k.secret,
-            "recipe",
-            &request("old"),
-            deadline
-        )
-        .await
-        .unwrap_err(),
+        dataset_rows(&manager, &k.secret, "recipe", &request("old"), deadline)
+            .await
+            .unwrap_err(),
         ContractChanged
     );
     let schema = issue(&db, "admin", grant(&r, "schema")).await.unwrap();
     assert_eq!(
-        dataset_rows(
-            &db,
-            &service,
-            &tasks,
-            &schema.secret,
-            "recipe",
-            b"bad",
-            deadline
-        )
-        .await
-        .unwrap_err(),
+        dataset_rows(&manager, &schema.secret, "recipe", b"bad", deadline)
+            .await
+            .unwrap_err(),
         Forbidden
     );
     assert_eq!(
-        dataset_rows(&db, &service, &tasks, &k.secret, "recipe", b"bad", deadline)
+        dataset_rows(&manager, &k.secret, "recipe", b"bad", deadline)
             .await
             .unwrap_err(),
         Invalid
@@ -317,7 +312,7 @@ async fn audit_failure_and_invalid_requests_stop_before_postgres() {
     .unwrap();
     let body = request(r.contract_version.as_deref().unwrap());
     assert_eq!(
-        dataset_rows(&db, &service, &tasks, &k.secret, "recipe", &body, deadline)
+        dataset_rows(&manager, &k.secret, "recipe", &body, deadline)
             .await
             .unwrap_err(),
         Storage

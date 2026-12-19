@@ -6586,6 +6586,11 @@ async fn db_resource_tools_only_manage_drafts_with_admin_scope() {
     let id = created["resource"]["id"].as_i64().unwrap();
     let generation = created["resource"]["generation"].as_i64().unwrap();
     definition["table"] = json!("recipes_new");
+    definition["mode"] = json!("page");
+    definition["page"] = json!({
+        "key":["rpm"],"filters":[{"column":"rpm","ops":["gte"]}],
+        "sorts":[[{"column":"rpm","direction":"desc"}]],"maxPageSize":100
+    });
     let args = json!({"id":id,"generation":generation,"definition":definition});
     let (status, body) = mcp_post(
         &app.router,
@@ -6595,6 +6600,8 @@ async fn db_resource_tools_only_manage_drafts_with_admin_scope() {
     .await;
     let updated = tool_ok_payload(status, &body);
     assert_eq!(updated["resource"]["draft"]["table"], "recipes_new");
+    assert_eq!(updated["resource"]["draft"]["mode"], "page");
+    assert_eq!(updated["resource"]["draft"]["page"], definition["page"]);
     assert!(updated["resource"]["contractVersion"].is_null());
     assert_eq!(updated["resource"]["validated"], false);
     // 古い世代は検証時も外部 DB に接続する前に拒否される。

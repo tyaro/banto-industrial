@@ -1235,13 +1235,13 @@ jobs:
       # 含む - こちらも BANTO_TEST_PG_URL があるときだけ実 DB を触る）。
       - name: test (db_source unit)
         run: cargo test -p banto-hub-core --lib db_source
-      - name: test (DB resource catalog, recipe lookup and batch commands, real PostgreSQL)
+      - name: test (DB resource catalog, recipes, pages and batch commands, real PostgreSQL)
         shell: bash
         run: |
           set -euo pipefail
           test -n "$BANTO_TEST_PG_URL"
-          cargo test -p banto-hub-core --lib -- postgres_resource_catalog_never_writes postgres_saved_connection_through_db_key_revocation postgres_recipe_rows_contract postgres_batch_command_execution_and_duplicate postgres_command_roundtrip --nocapture 2>&1 | tee "$RUNNER_TEMP/pg-catalog.log"
-          grep -q 'test result: ok. 5 passed' "$RUNNER_TEMP/pg-catalog.log"
+          cargo test -p banto-hub-core --lib -- postgres_resource_catalog_never_writes postgres_saved_connection_through_db_key_revocation postgres_recipe_rows_contract postgres_batch_command_execution_and_duplicate postgres_command_roundtrip postgres_dataset_page_roundtrip postgres_page_rows_contract --nocapture 2>&1 | tee "$RUNNER_TEMP/pg-catalog.log"
+          grep -q 'test result: ok. 7 passed' "$RUNNER_TEMP/pg-catalog.log"
           if grep -q 'skipped: BANTO_TEST_PG_URL unset' "$RUNNER_TEMP/pg-catalog.log"; then echo "::error::database test skipped"; exit 1; fi
       # `BANTO_TEST_PG_URL` が無いと skip する試験で、これまで CI のどこでも実 DB で走って
       # いなかった（2026-11-23 に足した）。`--exact` は 0 件一致でも緑になるので、1 件走った

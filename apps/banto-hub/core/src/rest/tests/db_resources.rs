@@ -101,6 +101,54 @@ async fn draft(env: &TestEnv) -> (i64, Value, String) {
 }
 
 #[tokio::test]
+async fn page_draft_can_be_read_and_recreated_for_another_connection() {
+    let env = test_env().await;
+    let (id, mut definition, tag) = draft(&env).await;
+    definition["mode"] = json!("page");
+    definition["page"] = json!({"key":["rpm"],"filters":[{"column":"rpm","ops":["gte"]}],
+        "sorts":[[{"column":"rpm","direction":"desc"}]],"maxPageSize":50});
+    let path = format!("/api/db-resources/{id}");
+    request(
+        &env,
+        "PUT",
+        &path,
+        Some(&tag),
+        json!({"definition":definition}),
+        StatusCode::OK,
+    )
+    .await;
+    let (row, _) = request(&env, "GET", &path, None, Value::Null, StatusCode::OK).await;
+    assert_eq!(row["draft"]["page"], definition["page"]);
+    let (status, conn) = admin_post(
+        &env.router,
+        "/api/plc-connections",
+        &env.admin_token,
+        json!({
+            "name":"destination","protocol":"postgres","enabled":true,"simulation":false,
+            "settings":{"host":"127.0.0.1","port":5432,"database":"other","username":"reader"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut copied = row["draft"].clone();
+    copied["connectionId"] = conn["id"].clone();
+    let (result, _) = request(
+        &env,
+        "POST",
+        "/api/db-resources",
+        None,
+        json!({
+            "name":"recipes_copy","kind":"dataset","definition":copied
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(result["draft"], copied);
+    assert_eq!(result["validated"], false);
+    assert!(result["contractVersion"].is_null());
+}
+
+#[tokio::test]
 async fn draft_changes_require_current_strong_etag() {
     let env = test_env().await;
     let (id, mut definition, tag) = draft(&env).await;

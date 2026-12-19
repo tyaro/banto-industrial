@@ -1,6 +1,6 @@
 //! バッチ登録。再送・暗黙の再試行を行わず、COMMIT の前後で失敗の扱いを分ける。
 mod params;
-use super::{inspect, options_for, slots, statement_budget, CatalogError, Column, Definition};
+use super::{inspect, options_for, slots, statement_budget, CatalogError, Definition};
 use crate::db_resources::{command::CommandCancellation, CommandError as Error};
 use serde_json::Value;
 use sqlx::{
@@ -168,19 +168,7 @@ fn statement(d: &Definition) -> Result<sqlx::SqlStr, Error> {
     let mut placeholders = Vec::with_capacity(columns.len());
     for (i, c) in d.columns.iter().enumerate() {
         // パラメーターを text としてバインドし、検査済みの値を指定の PostgreSQL 型へ変換。
-        let ty = match c.data_type.as_str() {
-            "string" => "text",
-            "decimal" => "numeric",
-            "timestamp" => "timestamptz",
-            "bool" => "bool",
-            "int16" => "int2",
-            "int32" => "int4",
-            "int64" => "int8",
-            "float32" => "float4",
-            "float64" => "float8",
-            _ => return Err(Error::SchemaChanged),
-        };
-        placeholders.push(format!("${}::text::{ty}", i + 1));
+        placeholders.push(super::value::placeholder(c, i + 1).ok_or(Error::SchemaChanged)?);
     }
     let constraint = d.unique_constraint.as_deref().ok_or(Error::SchemaChanged)?;
     Ok(AssertSqlSafe(format!(

@@ -1,6 +1,10 @@
-//! レシピ照会。操作の許可はキーと有効版を同じ SQLite スナップショットで判定する。
+//! レシピと一覧の照会。操作の許可はキーと有効版を同じ SQLite スナップショットで判定する。
 pub(super) mod audit;
+mod cursor;
 mod input;
+mod page;
+pub(crate) use cursor::PageCursors;
+pub(crate) use page::{PageFilter, PageQuery};
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +28,7 @@ pub(crate) enum DatasetError {
     Unauthorized,
     Forbidden,
     ContractChanged,
+    CursorExpired,
     Invalid,
     InvalidValue,
     MultipleRows,
@@ -41,6 +46,7 @@ impl DatasetError {
             Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
             Self::ContractChanged => "contract_changed",
+            Self::CursorExpired => "cursor_expired",
             Self::Invalid => "invalid_request",
             Self::InvalidValue => "invalid_value",
             Self::MultipleRows => "multiple_rows",
@@ -118,7 +124,7 @@ async fn resolve(
     let (id, version, raw) = sqlx::query_as::<_, (i64, String, String)>(
         "SELECT r.id,r.contract_version,v.definition FROM hub_db_resources r
          JOIN hub_db_resource_versions v ON v.resource_id=r.id AND v.version=r.active
-         WHERE r.name=? AND r.kind='dataset' AND json_extract(v.definition,'$.mode')='zeroOrOne'",
+         WHERE r.name=? AND r.kind='dataset' AND json_extract(v.definition,'$.mode') IN ('zeroOrOne','page')",
     )
     .bind(name)
     .fetch_optional(&mut *tx)
@@ -159,7 +165,7 @@ pub(crate) async fn dataset_list(pool: &SqlitePool, secret: &str) -> Result<Valu
         let rows=sqlx::query_as::<_,(i64,String,String)>(
             "SELECT r.id,r.name,r.contract_version FROM hub_db_resources r
              JOIN hub_db_resource_versions v ON v.resource_id=r.id AND v.version=r.active
-             WHERE r.kind='dataset' AND json_extract(v.definition,'$.mode')='zeroOrOne' ORDER BY r.name")
+             WHERE r.kind='dataset' AND json_extract(v.definition,'$.mode') IN ('zeroOrOne','page') ORDER BY r.name")
             .fetch_all(&mut *tx).await?;
         tx.commit().await?;
         audit.pending().await?;
@@ -195,8 +201,14 @@ pub(crate) async fn dataset_schema(
         let r=resolve(pool,secret,name,"schema",&mut audit).await?;
         audit.pending().await?;
         let columns=|role:&str|r.definition.columns.iter().filter(|c|c.role==role).map(public_column).collect::<Vec<_>>();
-        bounded(json!({"name":name,"contractVersion":r.version,"mode":"zeroOrOne",
-            "args":columns("argument"),"columns":columns("output"),"operations":r.operations,"maxRows":1}))
+        let mut schema=json!({"name":name,"contractVersion":r.version,"mode":r.definition.mode,
+            "args":columns("argument"),"columns":columns("output"),"operations":r.operations,"maxRows":1});
+        if let Some(page)=&r.definition.page {
+            schema["page"]=json!(page);
+            schema["maxRows"]=json!(page.max_page_size);
+            schema["maxFilters"]=json!(page::MAX_FILTERS);
+        }
+        bounded(schema)
     }.await;
     audit.finish(result).await
 }
@@ -214,10 +226,13 @@ async fn recheck(
     Ok(())
 }
 
+enum Query {
+    Recipe(Value),
+    Page(PageQuery),
+}
+
 pub(crate) async fn dataset_rows(
-    pool: &SqlitePool,
-    connections: &banto_tags::PlcConnectionService,
-    tasks: &crate::detached::DetachedTasks,
+    manager: &Arc<crate::hub::CollectorManager>,
     secret: &str,
     name: &str,
     body: &[u8],
@@ -232,11 +247,19 @@ pub(crate) async fn dataset_rows(
             Ok(())
         }
     };
+    let pool = &manager.pool();
     let mut audit = Audit::new(pool, "rows");
     let result = async {
         check_time()?;
         let r = resolve(pool, secret, name, "rows", &mut audit).await?;
-        let (correlation, arg) = input::parse(body, &r)?;
+        let (correlation, query, continuation) = if r.definition.page.is_some() {
+            let key_id = audit.key_id.ok_or(DatasetError::Unauthorized)?;
+            let (id, q, next) = page::parse(body, &r, key_id, &manager.page_cursors)?;
+            (id, Query::Page(q), Some(next))
+        } else {
+            let (id, arg) = input::parse(body, &r)?;
+            (id, Query::Recipe(arg), None)
+        };
         audit.correlation = Some(correlation);
         audit.pending().await?;
         check_time()?;
@@ -246,39 +269,62 @@ pub(crate) async fn dataset_rows(
         // 送信側は応答待ちと同じ寿命。切断されるとタスクに中断を通知する。
         let (_caller, cancelled) = tokio::sync::oneshot::channel();
         let pool = pool.clone();
-        let connections = connections.clone();
+        let connections = manager.plc_connections();
         let secret = secret.to_owned();
         let name = name.to_owned();
         let version = r.version.clone();
-        let work = tasks
+        let work = manager
+            .detached()
             .spawn(async move {
                 let guard = OnceCell::new();
-                postgres::recipe_rows(
-                    &connections,
-                    &r.definition,
-                    &arg,
-                    deadline,
-                    cancelled,
-                    || async {
-                        guard
-                            .get_or_try_init(|| async {
-                                lock.clone()
-                                    .try_read_owned()
-                                    .map_err(|_| DatasetError::Busy)
-                            })
-                            .await?;
-                        recheck(&pool, &secret, &name, &r).await?;
-                        check_time()
-                    },
-                )
-                .await
+                let check = || async {
+                    guard
+                        .get_or_try_init(|| async {
+                            lock.clone()
+                                .try_read_owned()
+                                .map_err(|_| DatasetError::Busy)
+                        })
+                        .await?;
+                    recheck(&pool, &secret, &name, &r).await?;
+                    check_time()
+                };
+                match query {
+                    Query::Recipe(arg) => {
+                        postgres::recipe_rows(
+                            &connections,
+                            &r.definition,
+                            &arg,
+                            deadline,
+                            cancelled,
+                            check,
+                        )
+                        .await
+                    }
+                    Query::Page(q) => {
+                        postgres::page_rows(
+                            &connections,
+                            &r.definition,
+                            &q,
+                            deadline,
+                            cancelled,
+                            check,
+                        )
+                        .await
+                    }
+                }
             })
             .ok_or(DatasetError::Busy)?;
-        let rows = tokio::time::timeout_at(deadline, work)
+        let mut rows = tokio::time::timeout_at(deadline, work)
             .await
             .map_err(|_| DatasetError::Timeout)?
             .map_err(|_| DatasetError::Database)??;
-        if rows.len() > 1 {
+        if let Some(next) = continuation {
+            if rows.len() > next.limit {
+                rows.truncate(next.limit);
+                audit.count = Some(rows.len() as i64);
+                return next.issue(&manager.page_cursors, &version, rows);
+            }
+        } else if rows.len() > 1 {
             return Err(DatasetError::MultipleRows);
         }
         audit.count = Some(rows.len() as i64);

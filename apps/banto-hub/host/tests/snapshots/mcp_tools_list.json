@@ -1268,10 +1268,104 @@
                 "type": "integer"
               },
               "mode": {
-                "description": "レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。",
+                "description": "一覧は page と page 設定を指定。レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。",
                 "enum": [
                   "zeroOrOne",
+                  "page",
                   null
+                ]
+              },
+              "page": {
+                "additionalProperties": false,
+                "description": "一覧の公開列名で指定。行キーは非 NULL・一意・不変を保証する。先頭の並べ方が既定。非 NULL 列に限り、不足する行キーは末尾に昇順で補う。",
+                "properties": {
+                  "filters": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "column": {
+                          "type": "string"
+                        },
+                        "ops": {
+                          "items": {
+                            "enum": [
+                              "eq",
+                              "lt",
+                              "lte",
+                              "gt",
+                              "gte",
+                              "isNull",
+                              "isNotNull"
+                            ]
+                          },
+                          "maxItems": 7,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        }
+                      },
+                      "required": [
+                        "column",
+                        "ops"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 200,
+                    "type": "array"
+                  },
+                  "key": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 200,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "maxPageSize": {
+                    "maximum": 500,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "sorts": {
+                    "items": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "column": {
+                            "type": "string"
+                          },
+                          "direction": {
+                            "enum": [
+                              "asc",
+                              "desc"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "column",
+                          "direction"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 200,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "maxItems": 200,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "key",
+                  "filters",
+                  "sorts",
+                  "maxPageSize"
+                ],
+                "type": [
+                  "object",
+                  "null"
                 ]
               },
               "recordName": {
@@ -1414,10 +1508,104 @@
                 "type": "integer"
               },
               "mode": {
-                "description": "レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。",
+                "description": "一覧は page と page 設定を指定。レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。",
                 "enum": [
                   "zeroOrOne",
+                  "page",
                   null
+                ]
+              },
+              "page": {
+                "additionalProperties": false,
+                "description": "一覧の公開列名で指定。行キーは非 NULL・一意・不変を保証する。先頭の並べ方が既定。非 NULL 列に限り、不足する行キーは末尾に昇順で補う。",
+                "properties": {
+                  "filters": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "column": {
+                          "type": "string"
+                        },
+                        "ops": {
+                          "items": {
+                            "enum": [
+                              "eq",
+                              "lt",
+                              "lte",
+                              "gt",
+                              "gte",
+                              "isNull",
+                              "isNotNull"
+                            ]
+                          },
+                          "maxItems": 7,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        }
+                      },
+                      "required": [
+                        "column",
+                        "ops"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 200,
+                    "type": "array"
+                  },
+                  "key": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 200,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "maxPageSize": {
+                    "maximum": 500,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "sorts": {
+                    "items": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "column": {
+                            "type": "string"
+                          },
+                          "direction": {
+                            "enum": [
+                              "asc",
+                              "desc"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "column",
+                          "direction"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 200,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "maxItems": 200,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "key",
+                  "filters",
+                  "sorts",
+                  "maxPageSize"
+                ],
+                "type": [
+                  "object",
+                  "null"
                 ]
               },
               "recordName": {
