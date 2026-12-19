@@ -235,6 +235,7 @@ pub mod clock_sync;
 pub mod computed;
 pub mod controller;
 pub mod db;
+pub mod db_resources;
 pub mod db_source;
 pub mod desktop_log;
 pub mod detached;

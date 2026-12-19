@@ -324,10 +324,15 @@ async fn build_response(state: &BridgeConfigState, caller: Option<&ApiKeyContext
     // PR #777 review P2: the connections and the secret rows come from one read
     // transaction (a password update committing between two separate reads would make
     // the source's DB connection read as `missing`).
-    let (connections, secret_rows) = match state.plc_connections.list_with_secret_rows().await {
+    let (mut connections, secret_rows) = match state.plc_connections.list_with_secret_rows().await {
         Ok(pair) => pair,
         Err(err) => return ApiError(err).into_response(),
     };
+    let reserved = match crate::db_resources::command_connections(&state.manager.pool()).await {
+        Ok(ids) => ids,
+        Err(err) => return ApiError(err).into_response(),
+    };
+    connections.retain(|conn| !reserved.contains(&conn.id));
     let built = build_sources(&connections, &secret_rows, caller);
     for warning in built.warnings {
         eprintln!("banto-hub: warn: GET {BRIDGE_CONFIG_PATH}: {warning}");

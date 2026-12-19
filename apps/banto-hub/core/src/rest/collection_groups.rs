@@ -176,6 +176,7 @@ pub(super) async fn collection_groups_describe(
         .plc_connections
         .get_with_secret_rows(group.plc_connection_id)
         .await?;
+    crate::db_resources::check_other_use(&state.manager.pool(), std::iter::once(conn.id)).await?;
     if !conn.is_db_source() {
         return Ok((
             StatusCode::BAD_REQUEST,

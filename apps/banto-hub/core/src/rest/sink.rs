@@ -358,6 +358,8 @@ async fn build_sink_config_response(
             .plc_connections
             .get_with_secret_rows(connection_id)
             .await?;
+        crate::db_resources::check_other_use(&state.manager.pool(), std::iter::once(conn.id))
+            .await?;
         let password = match crate::secrets::open_connection_secret(
             &crate::secrets::ConnectionSecrets::platform_default(),
             &conn,
