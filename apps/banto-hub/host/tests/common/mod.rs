@@ -15,6 +15,7 @@
 //! A change to that file is a change under `apps/banto-hub/core`, which
 //! already selects this package in CI (`banto-hub-host` depends on core).
 #![allow(dead_code)]
+pub mod http;
 
 #[path = "../../../core/tests/common/mod.rs"]
 mod core_common;
