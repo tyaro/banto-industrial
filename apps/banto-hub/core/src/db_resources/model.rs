@@ -12,6 +12,8 @@ pub struct Definition {
     /// 旧定義の引数から実行方式を推測しない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageDefinition>,
     pub record_name: Option<String>,
     pub unique_constraint: Option<String>,
     /// 開発用。接続先がループバック IP の場合にだけ許可する。
@@ -30,6 +32,29 @@ pub struct Column {
     pub max_bytes: Option<u32>,
     pub precision: Option<u32>,
     pub scale: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PageDefinition {
+    pub key: Vec<String>,
+    pub filters: Vec<FilterRule>,
+    pub sorts: Vec<Vec<PageSort>>,
+    pub max_page_size: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FilterRule {
+    pub column: String,
+    pub ops: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageSort {
+    pub column: String,
+    pub direction: String,
 }
 
 // 物理名は引用符で囲む前の識別子 1 個。PostgreSQL 既定の 63 バイトでの切り詰めを避ける。
@@ -72,10 +97,13 @@ pub fn validate_definition(kind: &str, definition: &Definition) -> Result<(), St
     if d.columns.len() > if command { 259 } else { 456 } {
         return Err("列の数が上限を超えています".into());
     }
-    if let Some(mode) = d.mode.as_deref() {
-        if command || mode != "zeroOrOne" {
-            return Err("mode は Dataset の zeroOrOne のみ指定できます".into());
-        }
+    if d.page.is_some() != (d.mode.as_deref() == Some("page"))
+        || (command && d.mode.is_some())
+        || !matches!(d.mode.as_deref(), None | Some("page" | "zeroOrOne"))
+    {
+        return Err("Dataset の mode は zeroOrOne または page とし、page の場合のみ一覧設定を指定してください".into());
+    }
+    if d.mode.as_deref() == Some("zeroOrOne") {
         let mut arguments = d.columns.iter().filter(|c| c.role == "argument");
         if !arguments.next().is_some_and(|c| {
             !c.nullable && matches!(c.data_type.as_str(), "int16" | "int32" | "int64" | "string")
@@ -151,7 +179,69 @@ pub fn validate_definition(kind: &str, definition: &Definition) -> Result<(), St
     } else if !(1..=200).contains(&outputs) || args > 256 {
         return Err("公開列を 1〜200 列、引数を 256 個以内で指定してください".into());
     }
+    if let Some(page) = &d.page {
+        page.validate(&d.columns)?;
+    }
     Ok(())
+}
+
+impl PageDefinition {
+    fn validate(&self, columns: &[Column]) -> Result<(), String> {
+        let output = |name: &str| {
+            columns
+                .iter()
+                .find(|c| c.role == "output" && c.name == name)
+        };
+        let stable = |name: &str| output(name).is_some_and(|c| !c.nullable);
+        if !(1..=500).contains(&self.max_page_size) {
+            return Err("一覧のページ上限を 1〜500 件で指定してください".into());
+        }
+        let mut keys = HashSet::new();
+        if self.key.is_empty()
+            || self
+                .key
+                .iter()
+                .any(|name| !stable(name) || !keys.insert(name))
+        {
+            return Err("行キーは NULL 不可の公開列を重複なく指定してください".into());
+        }
+        let mut filters = HashSet::new();
+        for rule in &self.filters {
+            let mut ops = HashSet::new();
+            if output(&rule.column).is_none()
+                || !filters.insert(&rule.column)
+                || rule.ops.is_empty()
+                || rule.ops.iter().any(|op| {
+                    !matches!(
+                        op.as_str(),
+                        "eq" | "lt" | "lte" | "gt" | "gte" | "isNull" | "isNotNull"
+                    ) || !ops.insert(op)
+                })
+            {
+                return Err("フィルターの公開列・演算子と重複を確認してください".into());
+            }
+        }
+        if !(1..=200).contains(&self.sorts.len()) {
+            return Err("一覧の並べ方を 1〜200 組指定してください".into());
+        }
+        let mut sorts = HashSet::new();
+        for sort in &self.sorts {
+            let mut names = HashSet::new();
+            if sort.is_empty()
+                || !sorts.insert(sort)
+                || sort.iter().any(|s| {
+                    !stable(&s.column)
+                        || !names.insert(&s.column)
+                        || !matches!(s.direction.as_str(), "asc" | "desc")
+                })
+            {
+                return Err(
+                    "並べ方は NULL 不可の公開列と昇順・降順を重複なく指定してください".into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

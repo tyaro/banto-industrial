@@ -1,4 +1,4 @@
-//! #1581: レシピ照会の公開 API。HTTP 境界は登録と共通。
+//! #577・#1581: 一覧・レシピ照会の公開 API。HTTP 境界は登録と共通。
 use super::db_access::{Input, MAX_RESULT};
 use super::{
     get, post, Arc, CollectorManager, Extension, IntoResponse, Json, Path, Response, Router, State,
@@ -40,6 +40,7 @@ fn error_response(err: DatasetError) -> Response {
         Unauthorized => StatusCode::UNAUTHORIZED,
         Forbidden => StatusCode::FORBIDDEN,
         ContractChanged | MultipleRows | SchemaChanged => StatusCode::CONFLICT,
+        CursorExpired => StatusCode::GONE,
         Invalid | InvalidValue | TooLarge => StatusCode::UNPROCESSABLE_ENTITY,
         Busy | Storage => StatusCode::SERVICE_UNAVAILABLE,
         Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -88,9 +89,24 @@ struct DatasetSchema {
     contract_version: String,
     mode: String,
     max_rows: u32,
+    /// 一覧で指定できる追加の絞り込み条件数。
+    max_filters: Option<u32>,
     operations: Vec<String>,
     args: Vec<DatasetField>,
     columns: Vec<DatasetField>,
+    /// page のみ。公開名による行キー、絞り込み、許可した並べ方（先頭が既定）と件数上限。
+    page: Option<db::PageDefinition>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct DatasetFilter {
+    column: String,
+    #[schema(pattern = "^(eq|lt|lte|gt|gte|isNull|isNotNull)$")]
+    op: String,
+    /// isNull / isNotNull では省略、その他は公開型の非 NULL 値。
+    #[schema(required = false)]
+    value: Value,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -101,15 +117,27 @@ struct DatasetRequest {
     correlation_id: String,
     /// schema の全引数を名前ごとに一度ずつ指定する。
     args: BTreeMap<String, Value>,
+    /// page のみ。登録済みの条件を AND で結ぶ。
+    #[schema(required = false, max_items = 256)]
+    filters: Vec<DatasetFilter>,
+    /// page のみ。登録済みの並べ方の一つを指定。省略時は先頭。
+    #[schema(required = false, min_items = 1)]
+    sort: Vec<db::PageSort>,
+    /// page のみ。定義の上限以下。
+    #[schema(required = false, minimum = 1, maximum = 500)]
+    page_size: u32,
+    /// page の続きだけに指定。前ページと同じキー・版・引数・条件・並べ方・件数が必要。
+    #[schema(required = false)]
+    cursor: String,
 }
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct DatasetResult {
     contract_version: String,
-    #[schema(max_items = 1)]
+    #[schema(max_items = 500)]
     rows: Vec<BTreeMap<String, Value>>,
-    /// zeroOrOne では常に null。
+    /// 最終ページと zeroOrOne は null。続きの有効期間は最長 5 分。
     #[schema(required)]
     next_cursor: Option<String>,
 }
@@ -128,7 +156,7 @@ async fn list_datasets(
     response(db::dataset_list(&manager.pool(), &input.secret).await)
 }
 
-/// レシピの版、公開列と引数を返す。DB 専用キーの schema 権限が必要。
+/// 一覧・レシピの版、公開列、引数と照会条件を返す。DB 専用キーの schema 権限が必要。
 #[utoipa::path(get,path="/api/v1/datasets/{name}/schema",tag="datasets",security(("dbKey"=[])),
     params(("name"=String,Path)),
     responses((status=200,body=DatasetSchema,description="公開契約"),
@@ -146,13 +174,15 @@ async fn dataset_schema(
     response(db::dataset_schema(&manager.pool(), &input.secret, &name).await)
 }
 
-/// DB 専用キーの rows 権限でレシピを照会する。0 件は空配列、2 件以上はエラー。
+/// DB 専用キーの rows 権限で照会。page はページごとに読み取るため途中の更新で重複や抜けが生じ得る。
+/// zeroOrOne は追加条件・ページ指定不可。0 件は空配列、2 件以上はエラー。
 #[utoipa::path(post,path="/api/v1/datasets/{name}/rows",tag="datasets",security(("dbKey"=[])),
     params(("name"=String,Path)),request_body=DatasetRequest,
-    responses((status=200,body=DatasetResult,description="レシピの照会結果"),
+    responses((status=200,body=DatasetResult,description="一覧の 1 ページまたはレシピの照会結果"),
         (status=401,body=DatasetFailure,description="DB 専用キーが必要"),
         (status=403,body=DatasetFailure,description="権限なし、または LAN で HTTPS なし"),
         (status=409,body=DatasetFailure,description="contract_changed / schema_changed / multiple_rows"),
+        (status=410,body=DatasetFailure,description="cursor_expired。期限切れ、追い出しまたは再起動。先頭から再取得"),
         (status=413,body=DatasetFailure,description="要求が 1 MiB 超"),
         (status=422,body=DatasetFailure,description="入力不正、公開型で表せない取得値（invalid_value）、またはサイズ超過"),
         (status=502,body=DatasetFailure,description="DB エラー"),
@@ -164,16 +194,5 @@ async fn dataset_rows(
     path: Result<Path<String>, PathRejection>,
 ) -> Response {
     let name = path.map(|Path(name)| name).unwrap_or_default();
-    response(
-        db::dataset_rows(
-            &manager.pool(),
-            &manager.plc_connections(),
-            manager.detached(),
-            &input.secret,
-            &name,
-            &input.body,
-            input.deadline,
-        )
-        .await,
-    )
+    response(db::dataset_rows(&manager, &input.secret, &name, &input.body, input.deadline).await)
 }

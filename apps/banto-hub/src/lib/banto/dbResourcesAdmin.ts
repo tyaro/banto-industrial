@@ -13,8 +13,16 @@ export interface DbColumn {
 	precision?: number | null;
 	scale?: number | null;
 }
+export type FilterOp = 'eq' | 'lt' | 'lte' | 'gt' | 'gte' | 'isNull' | 'isNotNull';
+export interface DbPage {
+	key: string[];
+	filters: { column: string; ops: FilterOp[] }[];
+	sorts: { column: string; direction: 'asc' | 'desc' }[][];
+	maxPageSize: number;
+}
 export interface DbDefinition {
-	mode?: 'zeroOrOne';
+	mode?: 'zeroOrOne' | 'page';
+	page?: DbPage;
 	connectionId: number;
 	schema: string;
 	table: string;
@@ -33,7 +41,7 @@ export interface DbResource {
 	contractVersion: string | null;
 	draftVersion: number;
 	activeVersion: number | null;
-	activeMode?: 'zeroOrOne' | null;
+	activeMode?: DbDefinition['mode'] | null;
 	activeConnectionId: number | null;
 }
 export type DbOperation = 'schema' | 'rows' | 'execute';

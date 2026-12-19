@@ -21,6 +21,23 @@ fn sample() -> Definition {
 }
 
 #[test]
+fn only_recipe_allows_year_zero() {
+    let first_ad = -63_082_281_600_000_000;
+    assert_eq!(
+        timestamp(first_ad - 1, Mode::Page),
+        Err(Error::InvalidValue)
+    );
+    assert_eq!(
+        timestamp(first_ad - 1, Mode::Recipe).unwrap(),
+        "0000-12-31T23:59:59.999999Z"
+    );
+    assert_eq!(
+        timestamp(first_ad, Mode::Page).unwrap(),
+        "0001-01-01T00:00:00Z"
+    );
+}
+
+#[test]
 fn individual_identifiers_are_quoted_and_nonfinite_values_are_rejected() {
     assert_eq!(ident("a.b\"c"), "\"a.b\"\"c\"");
     for n in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {

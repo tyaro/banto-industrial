@@ -774,6 +774,26 @@
         ],
         "type": "object"
       },
+      "DatasetFilter": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "op": {
+            "pattern": "^(eq|lt|lte|gt|gte|isNull|isNotNull)$",
+            "type": "string"
+          },
+          "value": {
+            "description": "isNull / isNotNull では省略、その他は公開型の非 NULL 値。"
+          }
+        },
+        "required": [
+          "column",
+          "op"
+        ],
+        "type": "object"
+      },
       "DatasetRequest": {
         "additionalProperties": false,
         "properties": {
@@ -791,6 +811,33 @@
           "correlationId": {
             "pattern": "^[A-Za-z0-9_-]{1,128}$",
             "type": "string"
+          },
+          "cursor": {
+            "description": "page の続きだけに指定。前ページと同じキー・版・引数・条件・並べ方・件数が必要。",
+            "type": "string"
+          },
+          "filters": {
+            "description": "page のみ。登録済みの条件を AND で結ぶ。",
+            "items": {
+              "$ref": "#/components/schemas/DatasetFilter"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "pageSize": {
+            "description": "page のみ。定義の上限以下。",
+            "format": "int32",
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sort": {
+            "description": "page のみ。登録済みの並べ方の一つを指定。省略時は先頭。",
+            "items": {
+              "$ref": "#/components/schemas/PageSort"
+            },
+            "minItems": 1,
+            "type": "array"
           }
         },
         "required": [
@@ -806,7 +853,7 @@
             "type": "string"
           },
           "nextCursor": {
-            "description": "zeroOrOne では常に null。",
+            "description": "最終ページと zeroOrOne は null。続きの有効期間は最長 5 分。",
             "type": [
               "string",
               "null"
@@ -820,7 +867,7 @@
               },
               "type": "object"
             },
-            "maxItems": 1,
+            "maxItems": 500,
             "type": "array"
           }
         },
@@ -848,6 +895,15 @@
           "contractVersion": {
             "type": "string"
           },
+          "maxFilters": {
+            "description": "一覧で指定できる追加の絞り込み条件数。",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "maxRows": {
             "format": "int32",
             "minimum": 0,
@@ -864,6 +920,17 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "page": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PageDefinition",
+                "description": "page のみ。公開名による行キー、絞り込み、許可した並べ方（先頭が既定）と件数上限。"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1347,6 +1414,16 @@
               "null"
             ]
           },
+          "page": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PageDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "recordName": {
             "type": [
               "string",
@@ -1451,6 +1528,25 @@
         },
         "required": [
           "events"
+        ],
+        "type": "object"
+      },
+      "FilterRule": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "ops": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "column",
+          "ops"
         ],
         "type": "object"
       },
@@ -2231,6 +2327,59 @@
           "action",
           "resource",
           "result"
+        ],
+        "type": "object"
+      },
+      "PageDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "filters": {
+            "items": {
+              "$ref": "#/components/schemas/FilterRule"
+            },
+            "type": "array"
+          },
+          "key": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "maxPageSize": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sorts": {
+            "items": {
+              "items": {
+                "$ref": "#/components/schemas/PageSort"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "filters",
+          "sorts",
+          "maxPageSize"
+        ],
+        "type": "object"
+      },
+      "PageSort": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "column",
+          "direction"
         ],
         "type": "object"
       },
@@ -3974,7 +4123,7 @@
                 }
               }
             },
-            "description": "レシピの照会結果"
+            "description": "一覧の 1 ページまたはレシピの照会結果"
           },
           "401": {
             "content": {
@@ -4005,6 +4154,16 @@
               }
             },
             "description": "contract_changed / schema_changed / multiple_rows"
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "cursor_expired。期限切れ、追い出しまたは再起動。先頭から再取得"
           },
           "413": {
             "content": {
@@ -4062,7 +4221,7 @@
             "dbKey": []
           }
         ],
-        "summary": "DB 専用キーの rows 権限でレシピを照会する。0 件は空配列、2 件以上はエラー。",
+        "summary": "DB 専用キーの rows 権限で照会。page はページごとに読み取るため途中の更新で重複や抜けが生じ得る。\nzeroOrOne は追加条件・ページ指定不可。0 件は空配列、2 件以上はエラー。",
         "tags": [
           "datasets"
         ]
@@ -4138,7 +4297,7 @@
             "dbKey": []
           }
         ],
-        "summary": "レシピの版、公開列と引数を返す。DB 専用キーの schema 権限が必要。",
+        "summary": "一覧・レシピの版、公開列、引数と照会条件を返す。DB 専用キーの schema 権限が必要。",
         "tags": [
           "datasets"
         ]

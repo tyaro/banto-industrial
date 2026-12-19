@@ -7,10 +7,44 @@ import {
 	grantsFor,
 	selection,
 	recipeError,
+	pageError,
+	newPage,
 	purpose
 } from './dbResourceForm';
 
 describe('DB連携管理', () => {
+	it('一覧の行キーと並べ方は NULL 不可の公開列に限定し、用途変更後は一覧設定を送らない', () => {
+		const d = newDefinition('dataset');
+		d.mode = 'page';
+		d.columns = [
+			newColumn('output', 'id'),
+			{ ...newColumn('output', 'note'), nullable: true },
+			newColumn('argument', 'line')
+		];
+		const page = newPage();
+		d.page = page;
+		expect(purpose('dataset', d.mode)).toBe('一覧照会');
+		expect(pageError(d.columns, page)).toContain('行キー');
+		page.key = ['id'];
+		page.sorts = [[{ column: 'id', direction: 'desc' }]];
+		page.filters = [{ column: 'note', ops: ['isNull'] }];
+		expect(pageError(d.columns, page)).toBe('');
+		expect(forSave(d).page).toEqual(page);
+		for (const key of [['line'], ['note'], ['id', 'id'], ['removed']])
+			expect(pageError(d.columns, { ...page, key })).toContain('行キー');
+		expect(
+			pageError(d.columns, { ...page, sorts: [[{ column: 'note', direction: 'asc' }]] })
+		).toContain('並べ方');
+		expect(pageError(d.columns, { ...page, sorts: [...page.sorts, ...page.sorts] })).toContain(
+			'並べ方'
+		);
+		expect(pageError(d.columns, { ...page, filters: [{ column: 'note', ops: [] }] })).toContain(
+			'絞り込み'
+		);
+		expect(pageError(d.columns, { ...page, maxPageSize: 501 })).toContain('上限');
+		d.mode = 'zeroOrOne';
+		expect(forSave(d).page).toBeUndefined();
+	});
 	it('引数から用途を推測せず、レシピでは番号1列と公開列1〜200列だけを許す', () => {
 		const d = newDefinition('dataset');
 		const arg = newColumn('argument', 'number');

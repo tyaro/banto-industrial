@@ -13,10 +13,11 @@ mod tests;
 
 pub(crate) use command::*;
 pub(crate) use dataset::{
-    dataset_list, dataset_rejected, dataset_rows, dataset_schema, DatasetError,
+    dataset_list, dataset_rejected, dataset_rows, dataset_schema, DatasetError, PageCursors,
+    PageFilter, PageQuery,
 };
 pub use keys::*;
-pub use model::{validate_definition, Column, Definition};
+pub use model::{validate_definition, Column, Definition, FilterRule, PageDefinition, PageSort};
 pub use postgres::validate_postgres;
 pub use store::*;
 

@@ -97,6 +97,38 @@ test('DB連携の照会を下書き保存し、再読込・編集・削除する
 		});
 		await row.getByRole('button', { name: '編集' }).click();
 		await expect(page.getByLabel('照会の用途')).toHaveValue('zeroOrOne');
+		await page.getByLabel('照会の用途').selectOption('page');
+		await expect(save).toBeDisabled();
+		await page.getByLabel('1ページの上限（件）').fill('40');
+		await page.getByLabel('行キー 1').selectOption('rpm');
+		await page.getByRole('button', { name: '絞り込み列を追加' }).click();
+		await page.getByLabel('絞り込み列 1').selectOption('rpm');
+		await page.getByLabel('以上', { exact: true }).check();
+		await page.getByLabel('並べる列 1').selectOption('rpm');
+		await page.getByLabel('方向').selectOption('desc');
+		await save.click();
+		await expect(row).toContainText('v3 ・ 未検証');
+		await page.reload();
+		await expect(row).toContainText('一覧照会');
+		expect(await findDraft()).toMatchObject({
+			draftVersion: 3,
+			activeVersion: null,
+			draft: {
+				mode: 'page',
+				page: {
+					key: ['rpm'],
+					filters: [{ column: 'rpm', ops: ['gte'] }],
+					sorts: [[{ column: 'rpm', direction: 'desc' }]],
+					maxPageSize: 40
+				}
+			}
+		});
+		await row.getByRole('button', { name: '編集' }).click();
+		await expect(page.getByLabel('照会の用途')).toHaveValue('page');
+		await expect(page.getByLabel('1ページの上限（件）')).toHaveValue('40');
+		await expect(page.getByLabel('行キー 1')).toHaveValue('rpm');
+		await expect(page.getByLabel('以上', { exact: true })).toBeChecked();
+		await expect(page.getByLabel('方向')).toHaveValue('desc');
 		await page.getByRole('button', { name: 'キャンセル', exact: true }).click();
 		page.once('dialog', (dialog) => dialog.accept());
 		await row.getByRole('button', { name: '削除', exact: true }).click();
