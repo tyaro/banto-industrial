@@ -1003,6 +1003,21 @@ impl HubRuntime {
         // #1295: Hub の id を起動時に 1 回だけ読む（無ければ作る）。壊れた値は起動を止める。
         manager.hub_id().await.map_err(HubStartError::InitDb)?;
 
+        // 再起動で未反映の印を失わない。起動直後の通常のカタログ読込は行うが、
+        // 版を確認した管理者の再反映・是正が完了するまで公開しない。
+        let pending: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_config_bundle_pending)")
+                .fetch_one(&pool)
+                .await
+                .map_err(banto_storage::storage_error)
+                .map_err(HubStartError::InitDb)?;
+        manager.set_bundle_pending(pending);
+        if pending {
+            log_err_line(
+                "banto-hub: 設定が未反映です。収集と公開を停止して再反映または是正を待ちます",
+            );
+        }
+
         // T14-3: startup commits the catalog/preflight only. The desktop host
         // remains stopped; the Windows service host explicitly starts
         // Configured mode through `RunningHub::controller()`.
@@ -2416,6 +2431,65 @@ mod tests {
         assert_eq!(addr.ip().to_string(), "127.0.0.1");
         assert_ne!(addr.port(), 0, "the OS should have assigned a real port");
 
+        hub.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_bundle_pending_survives_restart_and_blocks_edits_and_collection() {
+        use crate::controller::{CollectionState, RunMode};
+        let dir = crate::test_support::TempDir::new("hub-runtime-config-bundle");
+        let config = || HubConfig {
+            drivers: crate::test_support::test_drivers(),
+            db_path: dir
+                .path()
+                .join("registry.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            port_override: Some(0),
+            bind_override: Some("127.0.0.1".to_string()),
+            data_dir_override: Some(dir.path().join("data")),
+            profile_id: "test".to_string(),
+            host_kind: HubHostKind::Console,
+            skip_profile_lock: true,
+            default_tls: None,
+        };
+        let hub = HubRuntime::start(config()).await.unwrap();
+        let revision = {
+            let mut conn = hub.pool.acquire().await.unwrap();
+            crate::config_bundle::snapshot::load(&mut conn, hub.manager.registry())
+                .await
+                .unwrap()
+                .revision
+        };
+        sqlx::query("INSERT INTO hub_config_bundle_pending(id,hub_version,bundle,revision,declaration) VALUES(1,?,'test',?,'{}')")
+            .bind(env!("CARGO_PKG_VERSION"))
+            .bind(revision)
+            .execute(&hub.pool).await.unwrap();
+        // REST を既に通過して DB を待っていた編集でも設定を変更できない。
+        let error = sqlx::query("UPDATE plc_connections SET name=name")
+            .execute(&hub.pool)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("reflection pending"), "{error}");
+        hub.shutdown().await;
+
+        let hub = HubRuntime::start(config()).await.unwrap();
+        assert!(hub.controller.bundle_pending());
+        assert!(hub
+            .controller
+            .commit_catalog_and_apply_live()
+            .await
+            .is_err());
+        for mode in [RunMode::Configured, RunMode::AllSimulation] {
+            let status = hub.controller.start(mode).await.unwrap();
+            assert_eq!(status.state, CollectionState::Stopped);
+            assert_eq!(status.run_id, None);
+        }
+        assert!(hub.manager.sessions().connection_ids().is_empty());
+        assert!(hub
+            .manager
+            .if_publication_current(hub.manager.revision(), || ())
+            .is_none());
         hub.shutdown().await;
     }
 

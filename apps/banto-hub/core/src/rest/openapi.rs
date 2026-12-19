@@ -14,7 +14,7 @@ use super::{
     Router, SingleValueResponse, State, StatusResponse, SwaggerUi, TagEntry, ValueEntry,
     ValuesResponse, WriteValueRequest, WriteValueResponse,
 };
-use super::{datasets, db_commands, db_resources, word_block_admin};
+use super::{config_bundle, datasets, db_commands, db_resources, word_block_admin};
 // #1253: 下のログのパネルの取得の口（GET /api/log-feed、画面のセッションだけ）。
 use super::{
     __path_log_feed, ConnectionLogEntry, LogFeedEntry, LogFeedResponse, OperationLogEntry,
@@ -75,6 +75,8 @@ use crate::clock_sync::{
         db_resources::keys,
         db_resources::issue,
         db_resources::revoke,
+        config_bundle::preview,
+        config_bundle::correction,
         word_block_admin::list,
         word_block_admin::create,
         word_block_admin::remove,

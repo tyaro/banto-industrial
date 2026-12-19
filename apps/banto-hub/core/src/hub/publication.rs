@@ -133,7 +133,9 @@ pub enum Route {
 /// 適用失敗で catalog が削除前に戻っても、削除済みのタグを再公開しない。
 pub(super) type Stops = HashMap<i64, HashSet<Route>>;
 
-pub(super) async fn load(pool: &sqlx::SqlitePool) -> Result<Stops, BantoError> {
+pub(super) async fn load<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+) -> Result<Stops, BantoError> {
     let rows = sqlx::query_as::<_, (i64, Option<Route>)>(
         "SELECT g.id, p.route FROM collection_groups g
          LEFT JOIN hub_group_publication p ON p.group_id = g.id",
@@ -235,7 +237,38 @@ impl Published {
     }
 }
 
+impl super::Inner {
+    pub(super) fn visible_map(&self) -> Arc<TagMap> {
+        if self.bundle_pending {
+            Arc::default()
+        } else {
+            self.map.clone()
+        }
+    }
+}
+
 impl CollectorManager {
+    pub(crate) fn bundle_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("hub state lock poisoned")
+            .bundle_pending
+    }
+
+    /// #1584 保存直前から全体の反映確認まで、旧版と新版の両方を非公開にする。
+    /// 開閉時は通常の公開変更と同様に、購読・書込双方の世代を進める。
+    pub(crate) fn set_bundle_pending(&self, pending: bool) {
+        let mut inner = self.inner.lock().expect("hub state lock poisoned");
+        if inner.bundle_pending != pending {
+            self.advance_write_target_epoch();
+            inner.bundle_pending = pending;
+            inner.revision += 1;
+            let revision = inner.revision;
+            drop(inner);
+            self.revision_tx.send_replace(revision);
+        }
+    }
+
     pub fn published(&self, route: Route) -> Published {
         self.project_catalog(Some(route))
     }
@@ -256,13 +289,13 @@ impl CollectorManager {
         enqueue: impl FnOnce() -> T,
     ) -> Option<T> {
         let inner = self.inner.lock().expect("hub state lock poisoned");
-        (inner.revision == revision).then(enqueue)
+        (!inner.bundle_pending && inner.revision == revision).then(enqueue)
     }
 
     fn project_catalog(&self, route: Option<Route>) -> Published {
         let inner = self.inner.lock().expect("hub state lock poisoned");
         Published {
-            map: inner.map.project(&inner.publication, route),
+            map: inner.visible_map().project(&inner.publication, route),
             revision: inner.revision,
         }
     }
@@ -289,7 +322,7 @@ impl Settings {
         mqtt: true,
     };
 
-    fn from_stops(stops: &HashSet<Route>) -> Self {
+    pub(crate) fn from_stops(stops: &HashSet<Route>) -> Self {
         Self {
             opcua: !stops.contains(&Route::Opcua),
             rest: !stops.contains(&Route::Rest),
@@ -297,6 +330,44 @@ impl Settings {
             mcp: !stops.contains(&Route::Mcp),
             mqtt: !stops.contains(&Route::Mqtt),
         }
+    }
+
+    pub(crate) fn stops(self) -> HashSet<Route> {
+        self.routes()
+            .into_iter()
+            .filter_map(|(route, publish)| (!publish).then_some(route))
+            .collect()
+    }
+
+    /// 変更のある経路だけを保存する。MQTT の後処理・監査・反映は呼び出し側の責務。
+    pub(crate) async fn save_tx(
+        self,
+        conn: &mut sqlx::SqliteConnection,
+        id: i64,
+        stops: &mut HashSet<Route>,
+    ) -> Result<Vec<Route>, BantoError> {
+        let mut changed = Vec::new();
+        for (route, publish) in self.routes() {
+            if publish && stops.remove(&route) {
+                sqlx::query("DELETE FROM hub_group_publication WHERE group_id = ? AND route = ?")
+                    .bind(id)
+                    .bind(route)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(storage_error)?;
+            } else if !publish && stops.insert(route) {
+                sqlx::query("INSERT INTO hub_group_publication(group_id, route) VALUES(?, ?)")
+                    .bind(id)
+                    .bind(route)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(storage_error)?;
+            } else {
+                continue;
+            }
+            changed.push(route);
+        }
+        Ok(changed)
     }
 
     fn routes(self) -> [(Route, bool); 5] {
@@ -403,27 +474,7 @@ impl CollectorManager {
         }) {
             return Err(BantoError::Conflict {message:"公開設定または対象のタグ数が変わりました。最新の内容を確認してからやり直してください。".into(),current:None});
         }
-        let mut changed = Vec::new();
-        for (route, publish) in requested.routes() {
-            if publish && stops.remove(&route) {
-                sqlx::query("DELETE FROM hub_group_publication WHERE group_id = ? AND route = ?")
-                    .bind(id)
-                    .bind(route)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(storage_error)?;
-            } else if !publish && stops.insert(route) {
-                sqlx::query("INSERT INTO hub_group_publication(group_id, route) VALUES(?, ?)")
-                    .bind(id)
-                    .bind(route)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(storage_error)?;
-            } else {
-                continue;
-            }
-            changed.push(route);
-        }
+        let changed = requested.save_tx(&mut tx, id, &mut stops).await?;
         if changed.is_empty() {
             tx.commit().await.map_err(storage_error)?;
             return Ok((result, false));

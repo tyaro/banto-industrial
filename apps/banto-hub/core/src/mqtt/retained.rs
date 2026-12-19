@@ -107,6 +107,15 @@ pub(crate) async fn catalog_changed(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(storage_error)?;
+    catalog_changed_tx(&mut tx, full, published).await?;
+    tx.commit().await.map_err(storage_error)
+}
+
+pub(crate) async fn catalog_changed_tx(
+    tx: &mut SqliteConnection,
+    full: &TagMap,
+    published: &TagMap,
+) -> Result<(), BantoError> {
     let inserted = sqlx::query("INSERT OR IGNORE INTO settings(key, value) VALUES(?, 'true')")
         .bind(INVENTORY_INITIALIZED)
         .execute(&mut *tx)
@@ -115,14 +124,13 @@ pub(crate) async fn catalog_changed(
         .rows_affected()
         != 0;
     if inserted {
-        let cfg = configured(&mut tx).await?;
+        let cfg = configured(tx).await?;
         if !cfg.destination.host.is_empty() {
             let names = topics(full, &cfg.destination.prefix);
-            remember(&mut tx, &cfg.destination, &names).await?;
+            remember(tx, &cfg.destination, &names).await?;
         }
     }
-    reconcile(&mut tx, published).await?;
-    tx.commit().await.map_err(storage_error)
+    reconcile(tx, published).await
 }
 
 /// 削除・改名・非公開でなくなる組を削除待ちにする。トピック文字列を残すので、

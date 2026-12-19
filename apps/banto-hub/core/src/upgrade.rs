@@ -201,6 +201,13 @@ impl std::fmt::Display for PreflightRefusal {
 /// 起動時の移行の前後処理の失敗。どれも起動を止める。`Display` が利用者向けの説明。
 #[derive(Debug, thiserror::Error)]
 pub enum UpgradeError {
+    /// 保存版の照合には保存時のドライバーの既定値を含む。
+    #[error("未反映の設定があるため更新できません。保存時の Hub（{version}）で再反映または是正を完了してから更新してください")]
+    PendingBundle { version: String },
+    #[error("未反映の設定があり、同じ Hub 版でも DB の移行台帳がこの実行ファイルの定義と一致しません。保存時の実行ファイルに戻して再反映または是正を完了してから更新してください")]
+    BundleMigrationMismatch,
+    #[error("未反映の設定の保存版が一致しません。ドライバーの既定値や復元した DB を確認し、保存時と同じ Hub・ドライバーで再反映または是正を完了してから更新してください")]
+    BundleRevisionMismatch,
     /// 前の起動の残り物（予行の写し・作りかけのバックアップ。平文を含みうる）を消せない。
     #[error(
         "前回の起動で残ったファイル {path} を消せません（パスワードの平文を含みうるため、\
@@ -245,6 +252,107 @@ pub enum UpgradeError {
 
 fn storage(err: impl std::fmt::Display) -> UpgradeError {
     UpgradeError::Storage(err.to_string())
+}
+
+/// 0127 より前（新規を含む）には未反映を記録する表自体がない。
+async fn pending_bundle(pool: &SqlitePool) -> Result<Option<(String, String)>, UpgradeError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_config_bundle_pending')",
+    ).fetch_one(pool).await.map_err(storage)?;
+    if !exists {
+        return Ok(None);
+    }
+    // 0127 のみの版では保存時の Hub を識別できない。列追加後に現在の版を
+    // 当てはめてしまわず、そのビルドで未反映を解消してから移行してもらう。
+    let has_version: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hub_config_bundle_pending') WHERE name='hub_version')",
+    ).fetch_one(pool).await.map_err(storage)?;
+    if !has_version {
+        return sqlx::query_as("SELECT '0127 の旧ビルド',revision FROM hub_config_bundle_pending")
+            .fetch_optional(pool)
+            .await
+            .map_err(storage);
+    }
+    sqlx::query_as("SELECT hub_version,revision FROM hub_config_bundle_pending")
+        .fetch_optional(pool)
+        .await
+        .map_err(storage)
+}
+
+/// SQLx の run は台帳作成や移行を伴うため、ここでは読み取りだけで全件照合する。
+/// 最大版だけの比較では、過去の欠番に追加された移行を見落とす。
+async fn migrations_match(
+    conn: &mut sqlx::SqliteConnection,
+    table: &'static str,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<bool, UpgradeError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+    )
+    .bind(table)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(storage)?;
+    if !exists {
+        return Ok(false);
+    }
+    // table は各 migrator の定数のみ。失敗行、余分な版、checksum 差も拒否する。
+    let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT version, success, checksum FROM {table} ORDER BY version"
+    )))
+    .fetch_all(conn)
+    .await
+    .map_err(storage)?;
+    Ok(migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| (m.version, 1_i64, m.checksum.as_ref()))
+        .eq(rows
+            .iter()
+            .map(|(version, success, checksum)| (*version, *success, checksum.as_slice()))))
+}
+
+/// 同版の復旧起動と認証復旧用のヘルパーを維持する。Hub 起動時は同じ版番号の
+/// 別ビルド・ドライバーでも未反映の保存版を再現できることを移行前に確かめる。
+pub(crate) async fn check_pending_bundle(
+    pool: &SqlitePool,
+    registry: Option<&Arc<DriverRegistry>>,
+) -> Result<(), UpgradeError> {
+    let Some((version, revision)) = pending_bundle(pool).await? else {
+        return Ok(());
+    };
+    if version != env!("CARGO_PKG_VERSION") {
+        return Err(UpgradeError::PendingBundle { version });
+    }
+    // registry のない昇格ヘルパーも移行を実行するため、どちらの入口でも
+    // Hub・banto-tags 両方の台帳を最初の移行より前に確認する。banto-collect は
+    // 台帳を持たない。banto-tags は非公開の migrator と同じ SQL 群を埋め込む。
+    let mut tx = pool.begin().await.map_err(storage)?;
+    if !migrations_match(
+        &mut tx,
+        crate::db::MIGRATIONS_TABLE,
+        &crate::db::hub_migrator(),
+    )
+    .await?
+        || !migrations_match(
+            &mut tx,
+            banto_tags::MIGRATIONS_TABLE,
+            &sqlx::migrate!("../../../crates/banto-tags/migrations"),
+        )
+        .await?
+    {
+        return Err(UpgradeError::BundleMigrationMismatch);
+    }
+    if let Some(registry) = registry {
+        let saved = crate::config_bundle::snapshot::load(&mut tx, registry)
+            .await
+            .map_err(storage)?;
+        if saved.revision != revision {
+            return Err(UpgradeError::BundleRevisionMismatch);
+        }
+    }
+    tx.rollback().await.map_err(storage)?;
+    Ok(())
 }
 
 /// `banto_tags::upgrade` の失敗は同じ文言の変種へ写す（Hub の起動の失敗の型は変えない）。
@@ -391,6 +499,9 @@ pub async fn dry_run_and_preflight<'a>(
     place: impl Into<Place<'a>>,
     registry: &Arc<DriverRegistry>,
 ) -> Result<PreflightReport, UpgradeError> {
+    if let Some((version, _)) = pending_bundle(pool).await? {
+        return Err(UpgradeError::PendingBundle { version });
+    }
     let name = format!("{DRYRUN_PREFIX}{}{DRYRUN_SUFFIX}", random_hex(8)?);
     let copy = TempFile::create(place.into(), &name)
         .map_err(|err| UpgradeError::DryRun(err.to_string()))?;

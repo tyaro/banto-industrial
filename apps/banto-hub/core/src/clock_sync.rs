@@ -1321,6 +1321,9 @@ pub fn spawn_scheduler_with(
             let manager = manager.clone();
             let audit = audit.clone();
             async move {
+                if manager.bundle_pending() {
+                    return;
+                }
                 manager
                     .clock_sync()
                     .run(manager.sessions(), &audit, id, ClockTrigger::Schedule, None)
