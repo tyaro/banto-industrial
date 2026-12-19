@@ -25,6 +25,11 @@ fn block() -> WordBlock {
     }
 }
 
+async fn register(db: &SqlitePool, input: WordBlock) -> Result<Resolved, Error> {
+    let drivers = crate::test_support::test_drivers();
+    create(db, &drivers.registry, &actor(), input).await
+}
+
 async fn setup() -> SqlitePool {
     let db = crate::db::init_db_memory().await.unwrap();
     sqlx::query(
@@ -46,15 +51,21 @@ async fn setup() -> SqlitePool {
 
 #[test]
 fn validate_full_span_and_checked_timing() {
+    let registry = crate::test_support::test_drivers().registry;
     let mut b = block();
-    validate(&mut b).unwrap();
-    for invalid in ["ZR16777215", "X10", "D0.1", "label", "U3E0\\G100"] {
+    assert!(validate(&DriverRegistry::new(), &mut b).is_err());
+    validate(&registry, &mut b).unwrap();
+    assert_eq!(
+        word_origin(registry.get("slmp").unwrap().base(), "W1A"),
+        Some((SlmpDevice::W, 26))
+    );
+    for invalid in ["ZR16777215", "X10", "D0.1", "label", "@label", "U3E0\\G100"] {
         b.address = invalid.into();
-        assert!(validate(&mut b).is_err());
+        assert!(validate(&registry, &mut b).is_err());
     }
     let mut b = block();
     b.word_count = 0;
-    assert!(validate(&mut b).is_err());
+    assert!(validate(&registry, &mut b).is_err());
     let mut b = block();
     for (deadline_ms, reserve_ms, step_ms) in [
         (0, 1, 1),
@@ -69,14 +80,14 @@ fn validate_full_span_and_checked_timing() {
             reserve_ms,
             step_ms,
         });
-        assert!(validate(&mut b).is_err());
+        assert!(validate(&registry, &mut b).is_err());
     }
 }
 
 #[tokio::test]
 async fn names_guards_and_identity_survive_mixed_use() {
     let db = setup().await;
-    let r = create(&db, &actor(), block()).await.unwrap();
+    let r = register(&db, block()).await.unwrap();
     sqlx::query("UPDATE plc_connections SET enabled=0 WHERE id=1")
         .execute(&db)
         .await
@@ -92,7 +103,7 @@ async fn names_guards_and_identity_survive_mixed_use() {
     let mut other = block();
     other.name = "line1.plan.extra".into();
     other.timing = None;
-    assert_eq!(create(&db, &actor(), other).await, Err(Error::Conflict));
+    assert_eq!(register(&db, other).await, Err(Error::Conflict));
     for sql in [
         "UPDATE plc_connections SET simulation=1 WHERE id=1",
         "INSERT INTO tags(name,collection_group_id,address,data_type) VALUES('rows',1,'D0','i16')",
@@ -111,9 +122,9 @@ async fn names_guards_and_identity_survive_mixed_use() {
         .is_err());
     let mut collision = block();
     collision.name = "line2.plan.rows".into();
-    assert_eq!(create(&db, &actor(), collision).await, Err(Error::Conflict));
+    assert_eq!(register(&db, collision).await, Err(Error::Conflict));
     assert!(delete(&db, &actor(), &r.block.name).await.unwrap());
-    let replacement = create(&db, &actor(), block()).await.unwrap();
+    let replacement = register(&db, block()).await.unwrap();
     assert_ne!(replacement.id, r.id);
     assert_eq!(recheck(&db, &r).await, Err(Error::Conflict));
 }
@@ -123,7 +134,7 @@ async fn audit_failure_rolls_back_registration() {
     let db = setup().await;
     sqlx::query("CREATE TRIGGER fail_word_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'failed'); END")
         .execute(&db).await.unwrap();
-    assert_eq!(create(&db, &actor(), block()).await, Err(Error::Storage));
+    assert_eq!(register(&db, block()).await, Err(Error::Storage));
     assert!(list(&db).await.unwrap().is_empty());
 }
 
@@ -139,7 +150,7 @@ async fn detail(db: &SqlitePool) -> serde_json::Value {
 #[tokio::test]
 async fn restart_keeps_confirmed_unknown_and_unsent_in_one_row() {
     let db = setup().await;
-    let r = create(&db, &actor(), block()).await.unwrap();
+    let r = register(&db, block()).await.unwrap();
     let a = begin(
         &db,
         7,
@@ -180,7 +191,7 @@ async fn restart_keeps_confirmed_unknown_and_unsent_in_one_row() {
 #[tokio::test]
 async fn confirmed_write_and_validation_rejection_are_distinct_requests() {
     let db = setup().await;
-    let r = create(&db, &actor(), block()).await.unwrap();
+    let r = register(&db, block()).await.unwrap();
     let first = begin(
         &db,
         7,
@@ -260,7 +271,7 @@ async fn mixed_connection_needs_a_fresh_collection_and_heartbeat_for_each_reserv
         step_ms: 10,
     });
     assert_eq!(period_ms(&db, 1).await.unwrap(), Some(500));
-    let r = create(&db, &actor(), b).await.unwrap();
+    let r = register(&db, b).await.unwrap();
     let manager = Arc::new(crate::hub::CollectorManager::new(
         db.clone(),
         dir.path().to_owned(),
@@ -342,7 +353,7 @@ async fn mixed_connection_needs_a_fresh_collection_and_heartbeat_for_each_reserv
 async fn explicit_refusal_and_restart_between_frames() {
     for interrupted in [true, false] {
         let db = setup().await;
-        let r = create(&db, &actor(), block()).await.unwrap();
+        let r = register(&db, block()).await.unwrap();
         let a = begin(&db, 7, &r.block.name, Some(&r), 0, 2048, None, None)
             .await
             .unwrap();

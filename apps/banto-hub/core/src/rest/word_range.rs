@@ -18,7 +18,7 @@ use axum::{
 };
 use banto_broker::{WordFailure, WordLimits, WriteExpectation};
 use banto_driver_api::{DataType, TagKind, TagSpec};
-use banto_plc::{slmp::address, Address};
+use banto_plc::slmp::address;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -98,15 +98,11 @@ fn specs(
     {
         return Err(Invalid);
     }
-    let Some((device, base, None)) = Address::parse_slmp(&block.block.address)
-        .ok()
-        .and_then(|a| a.as_slmp())
-    else {
-        return Err(Invalid);
-    };
+    let driver = manager.registry().get("slmp").ok_or(WordFailure::Hook)?;
+    let (device, base) =
+        word_blocks::word_origin(driver.base(), &block.block.address).ok_or(Invalid)?;
     let first = base.checked_add(range.offset).ok_or(Invalid)?;
     address::check_word_span(device, first, range.word_count).map_err(|_| Invalid)?;
-    let driver = manager.registry().get("slmp").ok_or(WordFailure::Hook)?;
     let kind = TagKind::numeric(DataType::U16);
     (0..range.word_count)
         .map(|i| {

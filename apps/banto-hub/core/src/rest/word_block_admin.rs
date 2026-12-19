@@ -93,15 +93,10 @@ async fn create(
             "ワード列の定義を確認してください",
         );
     };
-    if !native_slmp(&admin.manager) {
-        return problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "SLMP ドライバが登録されていません",
-        );
-    }
+    let registry = admin.manager.registry().clone();
     let pool = admin.manager.pool();
     change(admin, async move {
-        let row = word_blocks::create(&pool, &actor, block).await?;
+        let row = word_blocks::create(&pool, &registry, &actor, block).await?;
         Ok((StatusCode::CREATED, Json(row.block)).into_response())
     })
     .await

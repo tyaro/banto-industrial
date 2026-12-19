@@ -6,7 +6,8 @@ pub(crate) use budget::{reserve, reserve_until, Reservation, WordSlots};
 mod tests;
 use crate::audit::AuditActor;
 pub(crate) use audit::{begin, Audit};
-use banto_plc::{slmp::address, Address};
+use banto_driver_api::{DataType, DriverBase, DriverRegistry, TagKind};
+use banto_plc::{slmp::address, SlmpDevice};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
@@ -72,7 +73,22 @@ pub(crate) async fn initialize(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-fn validate(input: &mut WordBlock) -> Result<(), Error> {
+// 登録時と実行時で同じドライバの解釈を使う。ラベルには数値位置がない。
+pub(crate) fn word_origin(driver: &dyn DriverBase, text: &str) -> Option<(SlmpDevice, u32)> {
+    let parsed = driver
+        .parse_address(text, &TagKind::numeric(DataType::U16))
+        .ok()?;
+    if parsed.bit.is_some() || parsed.word_count != 1 {
+        return None;
+    }
+    let device = SlmpDevice::all()
+        .iter()
+        .copied()
+        .find(|device| device.mnemonic() == parsed.area)?;
+    Some((device, u32::try_from(parsed.index?).ok()?))
+}
+
+fn validate(registry: &DriverRegistry, input: &mut WordBlock) -> Result<(), Error> {
     if input.name.trim().is_empty()
         || input.name.trim() != input.name
         || input.name.chars().count() > 302
@@ -96,10 +112,10 @@ fn validate(input: &mut WordBlock) -> Result<(), Error> {
             ));
         }
     }
-    let Some((device, start, None)) = Address::parse_slmp(&input.address)
-        .ok()
-        .and_then(|a| a.as_slmp())
-    else {
+    let driver = registry
+        .get("slmp")
+        .ok_or_else(|| Error::Invalid("SLMP ドライバが登録されていません".into()))?;
+    let Some((device, start)) = word_origin(driver.base(), &input.address) else {
         return Err(Error::Invalid(
             "SLMP のワード先頭番地を指定してください".into(),
         ));
@@ -126,10 +142,11 @@ async fn record(
 
 pub(crate) async fn create(
     pool: &SqlitePool,
+    registry: &DriverRegistry,
     actor: &AuditActor,
     mut input: WordBlock,
 ) -> Result<Resolved, Error> {
-    validate(&mut input)?;
+    validate(registry, &mut input)?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let connection_id=sqlx::query_scalar::<_,i64>("SELECT id FROM plc_connections WHERE name=? AND protocol='slmp' AND enabled=1 AND simulation=0")
         .bind(&input.connection).fetch_optional(&mut *tx).await?
