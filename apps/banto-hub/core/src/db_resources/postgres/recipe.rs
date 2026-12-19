@@ -16,17 +16,16 @@ pub(crate) async fn recipe_rows<Fut>(
     d: &Definition,
     arg: &Value,
     deadline: Instant,
+    mut cancelled: tokio::sync::oneshot::Receiver<()>,
     recheck: impl Fn() -> Fut + Send + Sync,
 ) -> Result<Vec<Value>, Error>
 where
     Fut: Future<Output = Result<(), Error>> + Send,
 {
-    timeout_at(deadline, async {
-        let local = slots(d.connection_id).map_err(|_| Error::Busy)?;
-        let _permits = local.reserve("dataset").await.map_err(|_| Error::Busy)?;
-        // Source と別枠。操作の終了・タイムアウト・キャンセルで必ずソケットを破棄し、
-        // 変更前の認証や未完了の取引を別の要求に引き継がない。
-        let mut pg = timeout(Duration::from_secs(1), async {
+    let local = slots(d.connection_id).map_err(|_| Error::Busy)?;
+    let connect = async {
+        let permits = local.reserve("dataset").await.map_err(|_| Error::Busy)?;
+        let pg = timeout(Duration::from_secs(1), async {
             let options = options_for(connections, d, "banto-hub-recipe")
                 .await
                 .map_err(|_| Error::Storage)?
@@ -37,8 +36,25 @@ where
         .await
         .map_err(|_| Error::Timeout)??;
         recheck().await?;
+        Ok::<_, Error>((permits, pg))
+    };
+    // 待ち行列・接続中なら即座に取り消す。取引に入った後は応答側とは別に
+    // 実行枠を保持し、送信済みの文の終了と ROLLBACK を待つ。
+    let (_permits, mut pg) = tokio::select! {
+        biased;
+        _=&mut cancelled=>return Err(Error::Timeout),
+        result=timeout_at(deadline,connect)=>result.map_err(|_|Error::Timeout)??,
+    };
+    // 通信断で応答が来ない場合も、最後に送信できた文の statement_timeout
+    // （最大 3 秒）と後始末の猶予を過ぎたら専用接続を破棄する。
+    timeout_at(deadline + Duration::from_secs(4), async {
         let mut tx = pg.begin_with("BEGIN READ ONLY").await.map_err(db_error)?;
-        let result = select(&mut tx, d, arg, deadline).await;
+        let result = tokio::select! {
+            biased;
+            _=&mut cancelled=>Err(Error::Timeout),
+            _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
+            result=select(&mut tx, d, arg, deadline)=>result,
+        };
         tx.rollback().await.map_err(db_error)?;
         result
     })
@@ -173,7 +189,7 @@ fn decode(row: &PgRow, i: usize, c: &Column) -> Result<Value, Error> {
         return if c.nullable {
             Ok(Value::Null)
         } else {
-            Err(Error::SchemaChanged)
+            Err(Error::InvalidValue)
         };
     }
     Ok(match c.data_type.as_str() {
@@ -197,7 +213,7 @@ fn decode(row: &PgRow, i: usize, c: &Column) -> Result<Value, Error> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'))
             {
-                return Err(Error::SchemaChanged);
+                return Err(Error::InvalidValue);
             }
             Value::String(text)
         }
@@ -209,7 +225,7 @@ fn decode(row: &PgRow, i: usize, c: &Column) -> Result<Value, Error> {
                 .checked_add(946_684_800_000_000)
                 .and_then(DateTime::from_timestamp_micros)
                 .filter(|dt| (0..=9999).contains(&dt.year()))
-                .ok_or(Error::SchemaChanged)?;
+                .ok_or(Error::InvalidValue)?;
             Value::String(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
         }
         _ => return Err(Error::SchemaChanged),
@@ -219,7 +235,7 @@ fn decode(row: &PgRow, i: usize, c: &Column) -> Result<Value, Error> {
 fn finite(number: f64) -> Result<Value, Error> {
     serde_json::Number::from_f64(number)
         .map(Value::Number)
-        .ok_or(Error::SchemaChanged)
+        .ok_or(Error::InvalidValue)
 }
 
 #[cfg(test)]

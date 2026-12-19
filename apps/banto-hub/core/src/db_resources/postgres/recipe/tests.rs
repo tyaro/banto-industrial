@@ -24,7 +24,7 @@ fn sample() -> Definition {
 fn individual_identifiers_are_quoted_and_nonfinite_values_are_rejected() {
     assert_eq!(ident("a.b\"c"), "\"a.b\"\"c\"");
     for n in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-        assert_eq!(finite(n), Err(Error::SchemaChanged));
+        assert_eq!(finite(n), Err(Error::InvalidValue));
     }
 }
 
@@ -87,7 +87,7 @@ async fn postgres_recipe_rows_contract() {
     );
     assert_eq!(rows(&mut tx, &d, json!(43)).await, Err(Error::TooLarge));
     for n in 44..=46 {
-        assert_eq!(rows(&mut tx, &d, json!(n)).await, Err(Error::SchemaChanged));
+        assert_eq!(rows(&mut tx, &d, json!(n)).await, Err(Error::InvalidValue));
     }
     for (index, arg) in [
         (2, json!(-123)),

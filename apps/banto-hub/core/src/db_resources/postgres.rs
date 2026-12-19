@@ -46,6 +46,11 @@ static TOTAL: Slots = Slots::new(8, 4, 32);
 static PER_CONNECTION: LazyLock<Mutex<HashMap<i64, Weak<Slots>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(test)]
+pub(crate) fn available_read_slots(id: i64) -> usize {
+    slots(id).unwrap().read.available_permits()
+}
+
 fn slots(id: i64) -> Result<Arc<Slots>, String> {
     let mut entries = PER_CONNECTION.lock().map_err(|_| BUSY)?;
     entries.retain(|_, weak| weak.strong_count() > 0);

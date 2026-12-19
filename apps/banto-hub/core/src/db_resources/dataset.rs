@@ -25,6 +25,7 @@ pub(crate) enum DatasetError {
     Forbidden,
     ContractChanged,
     Invalid,
+    InvalidValue,
     MultipleRows,
     TooLarge,
     Busy,
@@ -41,6 +42,7 @@ impl DatasetError {
             Self::Forbidden => "forbidden",
             Self::ContractChanged => "contract_changed",
             Self::Invalid => "invalid_request",
+            Self::InvalidValue => "invalid_value",
             Self::MultipleRows => "multiple_rows",
             Self::TooLarge => "result_too_large",
             Self::Busy => "busy",
@@ -85,18 +87,12 @@ fn gate(version: &str) -> Result<Arc<Gate>, Error> {
 }
 
 pub(super) async fn switch(
-    pool: &SqlitePool,
-    id: i64,
-    generation: i64,
+    current: &super::Resource,
 ) -> Result<Option<OwnedRwLockWriteGuard<()>>, Error> {
-    let current = super::get(pool, id).await?;
-    if current.generation != generation {
-        return Err(Error::Precondition);
-    }
-    let Some(version) = current.contract_version else {
+    let Some(version) = &current.contract_version else {
         return Ok(None);
     };
-    timeout(Duration::from_secs(5), gate(&version)?.write_owned())
+    timeout(Duration::from_secs(5), gate(version)?.write_owned())
         .await
         .map(Some)
         .map_err(|_| Error::Conflict)
@@ -221,6 +217,7 @@ async fn recheck(
 pub(crate) async fn dataset_rows(
     pool: &SqlitePool,
     connections: &banto_tags::PlcConnectionService,
+    tasks: &crate::detached::DetachedTasks,
     secret: &str,
     name: &str,
     body: &[u8],
@@ -228,7 +225,7 @@ pub(crate) async fn dataset_rows(
 ) -> Result<Value, DatasetError> {
     // 本文受信や認可の時間も含めた受付時の期限から、監査確定用の時間を残す。
     let deadline = request_deadline - Duration::from_millis(200);
-    let check_time = || {
+    let check_time = move || {
         if Instant::now() >= deadline {
             Err(DatasetError::Timeout)
         } else {
@@ -245,25 +242,47 @@ pub(crate) async fn dataset_rows(
         check_time()?;
         let lock = gate(&r.version).map_err(|_| DatasetError::Storage)?;
         // 枠待ち中は切替を妨げない。接続開始直前から読取完了まで同じ版を保持する。
-        let guard = OnceCell::new();
-        let rows = postgres::recipe_rows(connections, &r.definition, &arg, deadline, || async {
-            guard
-                .get_or_try_init(|| async {
-                    lock.clone()
-                        .try_read_owned()
-                        .map_err(|_| DatasetError::Busy)
-                })
-                .await?;
-            recheck(pool, secret, name, &r).await?;
-            check_time()
-        })
-        .await?;
-        drop(guard);
+        // HTTP 側の中断時も、実行中の取引が閉じるまでは枠と版を離さない。
+        // 送信側は応答待ちと同じ寿命。切断されるとタスクに中断を通知する。
+        let (_caller, cancelled) = tokio::sync::oneshot::channel();
+        let pool = pool.clone();
+        let connections = connections.clone();
+        let secret = secret.to_owned();
+        let name = name.to_owned();
+        let version = r.version.clone();
+        let work = tasks
+            .spawn(async move {
+                let guard = OnceCell::new();
+                postgres::recipe_rows(
+                    &connections,
+                    &r.definition,
+                    &arg,
+                    deadline,
+                    cancelled,
+                    || async {
+                        guard
+                            .get_or_try_init(|| async {
+                                lock.clone()
+                                    .try_read_owned()
+                                    .map_err(|_| DatasetError::Busy)
+                            })
+                            .await?;
+                        recheck(&pool, &secret, &name, &r).await?;
+                        check_time()
+                    },
+                )
+                .await
+            })
+            .ok_or(DatasetError::Busy)?;
+        let rows = tokio::time::timeout_at(deadline, work)
+            .await
+            .map_err(|_| DatasetError::Timeout)?
+            .map_err(|_| DatasetError::Database)??;
         if rows.len() > 1 {
             return Err(DatasetError::MultipleRows);
         }
         audit.count = Some(rows.len() as i64);
-        bounded(json!({"contractVersion":r.version,"rows":rows,"nextCursor":null}))
+        bounded(json!({"contractVersion":version,"rows":rows,"nextCursor":null}))
     }
     .await;
     audit.finish(result).await

@@ -159,6 +159,31 @@ async fn published_schema_only_and_no_metadata_leaks() {
 }
 
 #[tokio::test]
+async fn unvalidated_draft_is_rejected_without_waiting_for_the_active_reader() {
+    let (db, r, _) = setup().await;
+    let g = gate(r.contract_version.as_deref().unwrap()).unwrap();
+    let _reader = g.read().await;
+    let draft = update(
+        &db,
+        "admin",
+        r.id,
+        r.generation,
+        EditResource {
+            definition: r.draft,
+        },
+    )
+    .await
+    .unwrap();
+    let result = timeout(
+        Duration::from_millis(500),
+        crate::db_resources::activate(&db, "admin", draft.id, draft.generation),
+    )
+    .await;
+    assert_eq!(result.unwrap().unwrap_err(), Error::Conflict);
+    assert!(g.try_read().is_ok());
+}
+
+#[tokio::test]
 async fn queued_requests_recheck_revocation_and_switch_waits_for_reader() {
     let (db, r, k) = setup().await;
     let pending = resolve(
@@ -201,6 +226,7 @@ async fn queued_requests_recheck_revocation_and_switch_waits_for_reader() {
 
 #[tokio::test]
 async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
+    let tasks = crate::detached::DetachedTasks::new();
     let (db, r, k) = setup().await;
     let service = banto_tags::PlcConnectionService::with_registry(
         db.clone(),
@@ -213,7 +239,7 @@ async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
     // 本文受信で 4.9 秒を使った場合、残る 100 ms は監査用。接続設定は読まない。
     let deadline = Instant::now() + Duration::from_millis(100);
     assert_eq!(
-        dataset_rows(&db, &service, &k.secret, "recipe", &body, deadline)
+        dataset_rows(&db, &service, &tasks, &k.secret, "recipe", &body, deadline)
             .await
             .unwrap_err(),
         Timeout
@@ -227,6 +253,7 @@ async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
 
 #[tokio::test]
 async fn audit_failure_and_invalid_requests_stop_before_postgres() {
+    let tasks = crate::detached::DetachedTasks::new();
     let (db, r, k) = setup().await;
     let service = banto_tags::PlcConnectionService::with_registry(
         db.clone(),
@@ -243,6 +270,7 @@ async fn audit_failure_and_invalid_requests_stop_before_postgres() {
         dataset_rows(
             &db,
             &service,
+            &tasks,
             &k.secret,
             "recipe",
             &request("old"),
@@ -254,13 +282,21 @@ async fn audit_failure_and_invalid_requests_stop_before_postgres() {
     );
     let schema = issue(&db, "admin", grant(&r, "schema")).await.unwrap();
     assert_eq!(
-        dataset_rows(&db, &service, &schema.secret, "recipe", b"bad", deadline)
-            .await
-            .unwrap_err(),
+        dataset_rows(
+            &db,
+            &service,
+            &tasks,
+            &schema.secret,
+            "recipe",
+            b"bad",
+            deadline
+        )
+        .await
+        .unwrap_err(),
         Forbidden
     );
     assert_eq!(
-        dataset_rows(&db, &service, &k.secret, "recipe", b"bad", deadline)
+        dataset_rows(&db, &service, &tasks, &k.secret, "recipe", b"bad", deadline)
             .await
             .unwrap_err(),
         Invalid
@@ -274,7 +310,7 @@ async fn audit_failure_and_invalid_requests_stop_before_postgres() {
     .unwrap();
     let body = request(r.contract_version.as_deref().unwrap());
     assert_eq!(
-        dataset_rows(&db, &service, &k.secret, "recipe", &body, deadline)
+        dataset_rows(&db, &service, &tasks, &k.secret, "recipe", &body, deadline)
             .await
             .unwrap_err(),
         Storage

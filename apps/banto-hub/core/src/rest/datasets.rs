@@ -152,7 +152,7 @@ fn error_response(err: DatasetError) -> Response {
         Unauthorized => StatusCode::UNAUTHORIZED,
         Forbidden => StatusCode::FORBIDDEN,
         ContractChanged | MultipleRows | SchemaChanged => StatusCode::CONFLICT,
-        Invalid | TooLarge => StatusCode::UNPROCESSABLE_ENTITY,
+        Invalid | InvalidValue | TooLarge => StatusCode::UNPROCESSABLE_ENTITY,
         Busy | Storage => StatusCode::SERVICE_UNAVAILABLE,
         Timeout => StatusCode::GATEWAY_TIMEOUT,
         Database => StatusCode::BAD_GATEWAY,
@@ -266,7 +266,7 @@ async fn dataset_schema(
         (status=403,body=DatasetFailure,description="権限なし、または LAN で HTTPS なし"),
         (status=409,body=DatasetFailure,description="contract_changed / schema_changed / multiple_rows"),
         (status=413,body=DatasetFailure,description="要求が 1 MiB 超"),
-        (status=422,body=DatasetFailure,description="入力不正、または照会結果が 4 MiB 超"),
+        (status=422,body=DatasetFailure,description="入力不正、公開型で表せない取得値（invalid_value）、またはサイズ超過"),
         (status=502,body=DatasetFailure,description="DB エラー"),
         (status=503,body=DatasetFailure,description="処理枠不足、または監査不可"),
         (status=504,body=DatasetFailure,description="時間切れ")))]
@@ -280,6 +280,7 @@ async fn dataset_rows(
         db::dataset_rows(
             &manager.pool(),
             &manager.plc_connections(),
+            manager.detached(),
             &input.secret,
             &name,
             &input.body,

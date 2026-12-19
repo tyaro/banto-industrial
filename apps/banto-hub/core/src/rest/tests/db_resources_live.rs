@@ -114,6 +114,7 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         assert_eq!(access.key_id,issued["key"]["id"].as_i64().unwrap());
         let app=env.router.clone().layer(Extension(ConnectInfo(std::net::SocketAddr::from(([127,0,0,1],3000)))));
         exercise_recipe(&mut pg,&app,secret,version,&schema,&role).await;
+        detached_recipe(&mut pg,&app,secret,version,&schema,&role,conn["id"].as_i64().unwrap()).await;
         let path=format!("/api/db-keys/{}",access.key_id);
         assert_eq!(admin_delete(&env.router,&path,&env.admin_token).await.0,StatusCode::NO_CONTENT);
         assert_eq!(authorize(&env.pool,secret,"recipes","rows",Some(version)).await.unwrap_err(),AuthorizationError::Unauthorized);
@@ -202,6 +203,74 @@ async fn exercise_recipe(
         call(app, key, ROWS, body(42), StatusCode::CONFLICT).await["code"],
         "schema_changed"
     );
+}
+
+/// 切断後もサーバーで動いている実際の SELECT が終了するまで枠を返さない。
+async fn detached_recipe(
+    pg: &mut PgConnection,
+    app: &Router,
+    secret: &str,
+    version: &str,
+    schema: &str,
+    role: &str,
+    id: i64,
+) {
+    use crate::db_resources::postgres::available_read_slots;
+    use tokio::time::{sleep, timeout, Duration};
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {schema}.recipes RENAME TO source_rows;
+         CREATE VIEW {schema}.recipes AS
+           SELECT 42::integer AS product_no,800::integer AS speed,NULL::text AS memo FROM pg_sleep(1.5)
+           UNION ALL SELECT 44,NULL::integer,NULL::text;
+         GRANT SELECT ON {schema}.recipes TO {role};"
+    ))).execute(&mut *pg).await.unwrap();
+    let body = |number: i32| {
+        json!({"contractVersion":version,"correlationId":"disconnect","args":{"number":number}})
+            .to_string()
+    };
+    let mut request = Box::pin(call(app, Some(secret), ROWS, body(42), StatusCode::OK));
+    let sleeping = async {
+        loop {
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                WHERE usename=$1 AND application_name='banto-hub-recipe' AND wait_event='PgSleep')",
+            )
+            .bind(role)
+            .fetch_one(&mut *pg)
+            .await
+            .unwrap();
+            if active {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        _=&mut request=>panic!("長い照会の開始前に応答が完了しました"),
+        started=timeout(Duration::from_secs(4),sleeping)=>started.unwrap(),
+    }
+    assert_eq!(available_read_slots(id), 1);
+    drop(request);
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(available_read_slots(id), 1);
+    timeout(Duration::from_secs(4), async {
+        while available_read_slots(id) != 2 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // ビューでは NULL 制約をカタログから判断できない。値の異常は版変更と区別する。
+    let invalid = call(
+        app,
+        Some(secret),
+        ROWS,
+        body(44),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(invalid["code"], "invalid_value");
 }
 
 async fn transition(env: &TestEnv, row: &Value, action: &str) -> Value {

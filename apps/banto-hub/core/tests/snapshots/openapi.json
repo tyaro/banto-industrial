@@ -3443,7 +3443,7 @@
                 }
               }
             },
-            "description": "入力不正、または照会結果が 4 MiB 超"
+            "description": "入力不正、公開型で表せない取得値（invalid_value）、またはサイズ超過"
           },
           "502": {
             "content": {

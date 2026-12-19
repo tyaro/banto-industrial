@@ -311,20 +311,36 @@ pub(super) async fn finish_validation(
     Ok(out)
 }
 
+async fn activatable(
+    conn: &mut SqliteConnection,
+    id: i64,
+    generation: i64,
+) -> Result<Resource, Error> {
+    let r = get_in(conn, id).await?;
+    check_generation(&r, generation)?;
+    if !r.validated {
+        return Err(Error::Conflict);
+    }
+    check_connection(conn, &r.kind, r.draft.connection_id, true).await?;
+    Ok(r)
+}
+
 pub async fn activate(
     pool: &SqlitePool,
     actor: &str,
     id: i64,
     generation: i64,
 ) -> Result<Resource, Error> {
-    let _switch = super::dataset::switch(pool, id, generation).await?;
+    // 不成立の要求で現行版の読取りを止めない。待機中の変更は取得後にも確かめる。
+    let current = {
+        let mut tx = pool.begin().await?;
+        let r = activatable(&mut tx, id, generation).await?;
+        tx.rollback().await?;
+        r
+    };
+    let _switch = super::dataset::switch(&current).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let r = get_in(&mut tx, id).await?;
-    check_generation(&r, generation)?;
-    if !r.validated {
-        return Err(Error::Conflict);
-    }
-    check_connection(&mut tx, &r.kind, r.draft.connection_id, true).await?;
+    activatable(&mut tx, id, generation).await?;
     sqlx::query("UPDATE hub_db_resources SET generation=generation+1,active=draft,contract_version=? WHERE id=?")
         .bind(random_hex()?).bind(id).execute(&mut *tx).await?;
     audit(
@@ -348,7 +364,12 @@ pub async fn disable(
     id: i64,
     generation: i64,
 ) -> Result<Resource, Error> {
-    let _switch = super::dataset::switch(pool, id, generation).await?;
+    let current = get(pool, id).await?;
+    check_generation(&current, generation)?;
+    if current.active_version.is_none() {
+        return Err(Error::Conflict);
+    }
+    let _switch = super::dataset::switch(&current).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let r = get_in(&mut tx, id).await?;
     check_generation(&r, generation)?;
