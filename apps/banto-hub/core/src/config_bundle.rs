@@ -1,6 +1,8 @@
 //! #1584 Hub 1 台分の設定宣言。宣言単体の検査の後、保存済み設定との差分を計算する。
 pub(crate) mod diff;
 mod input;
+pub(crate) mod ownership;
+pub(crate) mod save;
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -82,7 +84,7 @@ impl std::fmt::Debug for Bundle {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Connection {
     pub(crate) name: String,
@@ -92,7 +94,7 @@ pub(crate) struct Connection {
     pub(crate) settings: Map<String, Value>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Group {
     pub(crate) connection: String,
@@ -102,7 +104,7 @@ pub(crate) struct Group {
     pub(crate) publication: Settings,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Tag {
     pub(crate) connection: String,

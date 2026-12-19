@@ -1280,6 +1280,14 @@ pub fn sim_warning_due(last: Option<&(String, i64)>, text: &str, now_ms: i64) ->
     }
 }
 
+/// DB の確定前に検証・構築を完了し、確定後は待たずに一式を公開する。
+pub(crate) struct PreparedCatalog {
+    map: TagMap,
+    computed: computed::ComputedPlan,
+    source: db_source::DbSourcePlan,
+    publication: Arc<publication::Stops>,
+}
+
 impl CollectorManager {
     /// `clock` is shared with the store (rotation) and the current-value
     /// cache (staleness) - pass `Arc::new(SystemClock)` in production, a
@@ -2425,41 +2433,11 @@ impl CollectorManager {
     /// session, or simulator is started or stopped by this method.
     pub async fn commit_catalog(&self, snapshot: &RegistrySnapshot) -> Result<u64, String> {
         let _guard = self.rebuild_lock.lock().await;
-        let new_map = match build_catalog_from(snapshot) {
-            Ok(map) => map,
-            Err(err) => {
-                let message = format!("catalog の検証に失敗しました: {err}");
-                self.set_last_error(message.clone());
-                return Err(message);
-            }
-        };
-        let computed_plan = match computed::build_plan(&new_map) {
-            Ok(plan) => plan,
-            Err(err) => {
-                let message = format!("演算タグの検証に失敗しました: {err}");
-                self.set_last_error(message.clone());
-                return Err(message);
-            }
-        };
         // 外部 DB 連携 S2: `Self::apply_run` と同じ位置・同じ理由
         // （§4.5「Source の task は `commit_catalog` の完了を受けて配下の
         // グループ集合を再読込する」- 稼働中の pending queue 適用がここを
         // 通るので、走行中の DB Source もこの1点で追従する）。
         self.check_source_connections(snapshot).await?;
-        let db_source_plan = match db_source::build_plan(snapshot, self.registry()) {
-            Ok(plan) => plan,
-            Err(err) => {
-                let message = format!("DB Source の検証に失敗しました: {err}");
-                self.set_last_error(message.clone());
-                return Err(message);
-            }
-        };
-        if let Err(err) = build_hub_config(snapshot, self.registry()) {
-            let message = err.to_string();
-            self.set_last_error(message.clone());
-            return Err(message);
-        }
-
         // 起動・通常の反映・ロールバックの全てで公開設定も読み直す。
         // PUT と同じ rebuild_lock の下。読み込み失敗を「全経路公開」にしない。
         let publication = publication::load(&self.pool).await.map_err(|err| {
@@ -2467,17 +2445,88 @@ impl CollectorManager {
             self.set_last_error(message.clone());
             message
         })?;
-        let publication = Arc::new(publication);
-        let mqtt_catalog = new_map.project(&publication, Some(Route::Mqtt));
-        crate::mqtt::retained::catalog_changed(&self.pool, &new_map, &mqtt_catalog)
+        let prepared = self
+            .prepare_catalog(snapshot, publication)
+            .inspect_err(|message| self.set_last_error(message.clone()))?;
+        let mqtt_catalog = prepared
+            .map
+            .project(&prepared.publication, Some(Route::Mqtt));
+        crate::mqtt::retained::catalog_changed(&self.pool, &prepared.map, &mqtt_catalog)
             .await
             .map_err(|err| {
                 let message = format!("MQTT の保持値の削除待ちを更新できません: {err}");
                 self.set_last_error(message.clone());
                 message
             })?;
-        self.computed.commit(computed_plan);
-        self.db_source.commit(db_source_plan);
+        Ok(self.publish_catalog(snapshot, prepared))
+    }
+
+    fn prepare_catalog(
+        &self,
+        snapshot: &RegistrySnapshot,
+        stops: publication::Stops,
+    ) -> Result<PreparedCatalog, String> {
+        let map = build_catalog_from(snapshot)
+            .map_err(|e| format!("catalog の検証に失敗しました: {e}"))?;
+        let computed =
+            computed::build_plan(&map).map_err(|e| format!("演算タグの検証に失敗しました: {e}"))?;
+        let source = db_source::build_plan(snapshot, self.registry())
+            .map_err(|e| format!("DB Source の検証に失敗しました: {e}"))?;
+        build_hub_config(snapshot, self.registry()).map_err(|e| e.to_string())?;
+        Ok(PreparedCatalog {
+            map,
+            computed,
+            source,
+            publication: Arc::new(stops),
+        })
+    }
+
+    /// #1584: 呼出側が停止・公開設定の両ロックを保持。保存と同じ接続だけを使う。
+    pub(crate) async fn prepare_bundle_catalog(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        snapshot: &RegistrySnapshot,
+        mqtt_stopped: Vec<i64>,
+    ) -> Result<PreparedCatalog, banto_core::BantoError> {
+        crate::db_resources::check_other_use(
+            &mut *conn,
+            snapshot.groups.iter().map(|g| g.plc_connection_id),
+        )
+        .await?;
+        let stops = publication::load(&mut *conn).await?;
+        let prepared = self
+            .prepare_catalog(snapshot, stops)
+            .map_err(banto_core::BantoError::Storage)?;
+        let mqtt = prepared
+            .map
+            .project(&prepared.publication, Some(Route::Mqtt));
+        crate::mqtt::retained::catalog_changed_tx(conn, &prepared.map, &mqtt).await?;
+        for id in mqtt_stopped {
+            if prepared
+                .publication
+                .get(&id)
+                .is_some_and(|routes| !routes.contains(&Route::Mqtt))
+            {
+                crate::mqtt::retained::cancel_republished(conn, &mqtt, id).await?;
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// rebuild_lock を保持したまま、準備に使ったスナップショットを公開する。
+    pub(crate) fn publish_catalog(
+        &self,
+        snapshot: &RegistrySnapshot,
+        prepared: PreparedCatalog,
+    ) -> u64 {
+        let PreparedCatalog {
+            map: new_map,
+            computed,
+            source,
+            publication,
+        } = prepared;
+        self.computed.commit(computed);
+        self.db_source.commit(source);
         self.ingest.commit(snapshot);
         let revision = {
             let mut inner = self.inner.lock().expect("hub state lock poisoned");
@@ -2493,7 +2542,7 @@ impl CollectorManager {
             inner.revision
         };
         let _ = self.revision_tx.send(revision);
-        Ok(revision)
+        revision
     }
 
     /// Apply a fresh registry snapshot to a collection run. The saved

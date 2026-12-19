@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const PATH: &str = "/api/config-bundle?dryRun=true";
+const APPLY: &str = "/api/config-bundle?dryRun=false";
 
 fn declaration() -> Value {
     json!({"version":1,"bundle":"leaps-main","connections":[{
@@ -31,8 +32,20 @@ async fn preview(env: &TestEnv, body: Value) -> (String, Value) {
     (etag.into(), serde_json::from_slice(&bytes).unwrap())
 }
 
+async fn submit(env: &TestEnv, body: &Value, etag: &str) -> (StatusCode, Value) {
+    let mut req = session_request("PUT", APPLY, Some(&env.admin_token), Some(body.clone()));
+    req.headers_mut().insert("if-match", etag.parse().unwrap());
+    session_call(&env.router, req).await
+}
+
+async fn apply(env: &TestEnv, body: &Value, etag: &str, expected: StatusCode) -> Value {
+    let (status, reply) = submit(env, body, etag).await;
+    assert_eq!(status, expected, "{reply}");
+    reply
+}
+
 #[tokio::test]
-async fn preview_only_accepts_explicit_dry_run_from_admin_session() {
+async fn bundle_requires_admin_session_and_explicit_mode() {
     let env = test_env().await;
     let router = &env.router;
     let admin = &env.admin_token;
@@ -48,18 +61,21 @@ async fn preview_only_accepts_explicit_dry_run_from_admin_session() {
         (env.viewer_token.as_str(), StatusCode::FORBIDDEN),
         (key["key"].as_str().unwrap(), StatusCode::UNAUTHORIZED),
     ] {
-        assert_eq!(
-            admin_put(router, PATH, token, declaration()).await.0,
-            expected
-        );
+        for mode in [PATH, APPLY] {
+            assert_eq!(
+                admin_put(router, mode, token, declaration()).await.0,
+                expected
+            );
+        }
     }
     let request = || session_request("PUT", PATH, Some(admin), Some(declaration()));
-    let mut csrf = request();
-    csrf.headers_mut().remove(CLIENT_HEADER.0);
-    assert_eq!(session_call(router, csrf).await.0, StatusCode::FORBIDDEN);
+    for mode in [PATH, APPLY] {
+        let mut csrf = session_request("PUT", mode, Some(admin), Some(declaration()));
+        csrf.headers_mut().remove(CLIENT_HEADER.0);
+        assert_eq!(session_call(router, csrf).await.0, StatusCode::FORBIDDEN);
+    }
     for path in [
         "/api/config-bundle",
-        "/api/config-bundle?dryRun=false",
         "/api/config-bundle?dryRun=true&dryRun=false",
     ] {
         let (status, reply) = admin_put(router, path, admin, declaration()).await;
@@ -234,6 +250,13 @@ async fn unchanged_diff_still_detects_publication_and_group_recreation() {
         assert_ne!(reply["savedRevision"], initial["savedRevision"]);
         assert_ne!(tag, first);
     }
+    apply(
+        &env,
+        &declaration(),
+        &first,
+        StatusCode::PRECONDITION_FAILED,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -247,6 +270,7 @@ async fn preview_reports_running_and_pending_without_enqueuing() {
     );
     let (running, reply) = preview(&env, declaration()).await;
     assert_eq!(reply["blockers"], json!(["collectionRunning"]));
+    apply(&env, &declaration(), &running, StatusCode::CONFLICT).await;
     assert_eq!(
         post(
             "/api/plc-connections",
@@ -268,4 +292,213 @@ async fn preview_reports_running_and_pending_without_enqueuing() {
         post("/api/collection/stop", json!({})).await.0,
         StatusCode::OK
     );
+    let (stopped, reply) = preview(&env, declaration()).await;
+    assert_eq!(reply["blockers"], json!(["pendingChanges"]));
+    apply(&env, &declaration(), &stopped, StatusCode::CONFLICT).await;
+    assert_eq!(counts_and_revision(&env).await.1, before.1);
+}
+
+fn full_bundle() -> Value {
+    let mut body = declaration();
+    body["groups"] = json!([{
+        "connection":"line1","name":"fast","periodMs":1000,"enabled":true,
+        "publication":{"rest":false,"grpc":true,"opcua":true,"mcp":true,"mqtt":true}
+    }]);
+    body["tags"] = json!([{
+        "connection":"line1","group":"fast","name":"alive","address":"D101",
+        "dataType":"i16","enabled":true,"writable":true,"writeKind":"heartbeat"
+    }]);
+    body["wordBlocks"] = json!([{
+        "name":"line1.plan.rows","connection":"line1","address":"ZR100000",
+        "wordCount":320016,"writable":true,"timing":{"deadlineMs":2000,"reserveMs":200,"stepMs":35}
+    }]);
+    body
+}
+
+async fn successes(env: &TestEnv) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE resource='config_bundle' AND result='ok'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn apply_requires_a_single_fresh_strong_confirmation_of_this_body() {
+    let env = test_env().await;
+    let body = declaration();
+    let before = counts_and_revision(&env).await;
+    let (etag, _) = preview(&env, body.clone()).await;
+    assert_eq!(
+        admin_put(&env.router, APPLY, &env.admin_token, body.clone())
+            .await
+            .0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    for invalid in [
+        "*".to_owned(),
+        format!("W/{etag}"),
+        format!("{etag}, {etag}"),
+    ] {
+        apply(&env, &body, &invalid, StatusCode::PRECONDITION_FAILED).await;
+    }
+    let mut changed = body.clone();
+    changed["connections"][0]["settings"]["port"] = json!(5010);
+    apply(&env, &changed, &etag, StatusCode::PRECONDITION_FAILED).await;
+    assert_eq!(counts_and_revision(&env).await.0, before.0);
+    assert_eq!(successes(&env).await, 0);
+}
+
+#[tokio::test]
+async fn audit_failure_rolls_back_bundle_then_retry_and_noop_record_only_one_success() {
+    let env = test_env().await;
+    let body = full_bundle();
+    let (etag, diff) = preview(&env, body.clone()).await;
+    assert_eq!(diff["add"].as_array().unwrap().len(), 4);
+    let before = counts_and_revision(&env).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_bundle BEFORE INSERT ON audit_log
+        WHEN NEW.resource = 'config_bundle' BEGIN SELECT RAISE(ABORT,'test'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    apply(&env, &body, &etag, StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_eq!(counts_and_revision(&env).await, before);
+    assert_eq!(
+        preview(&env, body.clone()).await,
+        (etag.clone(), diff.clone())
+    );
+    assert!(env.manager.tag_map().get("line1.fast.alive").is_none());
+    sqlx::query("DROP TRIGGER fail_bundle")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let saved = apply(&env, &body, &etag, StatusCode::OK).await;
+    assert_eq!(saved["saved"], true);
+    assert_eq!(saved["applied"], true);
+    assert_ne!(saved["savedRevision"], diff["savedRevision"]);
+    for field in ["add", "change", "remove"] {
+        assert_eq!(saved[field], diff[field]);
+    }
+    let catalog = env.manager.tag_map();
+    let tag = catalog.get("line1.fast.alive").unwrap();
+    assert!(tag.writable && tag.heartbeat);
+    assert!(env
+        .manager
+        .published(crate::hub::Route::Rest)
+        .get("line1.fast.alive")
+        .is_none());
+    assert!(env.manager.sessions().connection_ids().is_empty());
+    apply(&env, &body, &etag, StatusCode::PRECONDITION_FAILED).await;
+    let after = counts_and_revision(&env).await;
+    let (fresh, identical) = preview(&env, body.clone()).await;
+    assert_ne!(etag, fresh);
+    assert_eq!(identical["savedRevision"], saved["savedRevision"]);
+    assert_eq!(identical["appliedRevision"], saved["savedRevision"]);
+    for field in ["add", "change", "remove"] {
+        assert_eq!(identical[field], json!([]), "{identical}");
+    }
+    let noop = apply(&env, &body, &fresh, StatusCode::OK).await;
+    assert_eq!(noop["saved"], false);
+    assert_eq!(noop["savedRevision"], saved["savedRevision"]);
+    assert_eq!(preview(&env, body).await, (fresh, identical));
+    assert_eq!(counts_and_revision(&env).await, after);
+    assert_eq!(successes(&env).await, 1);
+}
+
+#[tokio::test]
+async fn protected_block_rejects_the_whole_update_and_tag_metadata_survives_valid_update() {
+    let env = test_env().await;
+    let mut body = full_bundle();
+    let (first, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &first, StatusCode::OK).await;
+    let name = "line1.fast.alive";
+    let ids = env.manager.tag_map().get(name).unwrap().ids;
+    // A field not managed by the bundle, already present in the database.
+    sqlx::query("UPDATE tags SET comment='keep' WHERE id=?")
+        .bind(ids.2)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    body["groups"][0]["periodMs"] = json!(500);
+    body["groups"][0]["publication"]["rest"] = json!(true);
+    body["tags"][0]["address"] = json!("D102");
+    let mut protected = body.clone();
+    protected["wordBlocks"][0]["address"] = json!("ZR200000");
+    let (etag, diff) = preview(&env, protected.clone()).await;
+    assert_eq!(diff["blockers"], json!(["wordBlockInUse"]));
+    apply(&env, &protected, &etag, StatusCode::CONFLICT).await;
+    assert_eq!(preview(&env, protected).await, (etag, diff));
+    assert_eq!(successes(&env).await, 1);
+    let (fresh, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &fresh, StatusCode::OK).await;
+    let published = env.manager.published(crate::hub::Route::Rest);
+    let tag = published.get(name).unwrap();
+    assert_eq!(tag.ids, ids);
+    assert_eq!(tag.address, "D102");
+    assert_eq!(tag.period_ms, 500);
+    let comment: String = sqlx::query_scalar("SELECT comment FROM tags WHERE id=?")
+        .bind(ids.2)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(comment, "keep");
+    assert_eq!(successes(&env).await, 2);
+}
+
+#[tokio::test]
+async fn prune_with_changes_is_rejected_without_partial_additions() {
+    let env = test_env().await;
+    let mut body = full_bundle();
+    body["prune"] = json!(true);
+    let before = counts_and_revision(&env).await;
+    let (etag, diff) = preview(&env, body.clone()).await;
+    assert_eq!(diff["add"].as_array().unwrap().len(), 4);
+    apply(&env, &body, &etag, StatusCode::CONFLICT).await;
+    assert_eq!(preview(&env, body).await, (etag, diff));
+    assert_eq!(counts_and_revision(&env).await, before);
+}
+
+#[tokio::test]
+async fn concurrent_apply_consumes_one_confirmation_and_audits_only_the_summary() {
+    let env = test_env().await;
+    let body = full_bundle();
+    let (etag, diff) = preview(&env, body.clone()).await;
+    let (one, two) = tokio::join!(submit(&env, &body, &etag), submit(&env, &body, &etag));
+    let (winner, loser) = if one.0 == StatusCode::OK {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert_eq!(winner.0, StatusCode::OK, "{winner:?}");
+    assert_eq!(loser.0, StatusCode::PRECONDITION_FAILED, "{loser:?}");
+    let (fresh, current) = preview(&env, body).await;
+    assert_ne!(etag, fresh);
+    assert_eq!(winner.1["savedRevision"], current["savedRevision"]);
+    assert_eq!(successes(&env).await, 1);
+    let (actor,detail):(String,String)=sqlx::query_as(
+        "SELECT actor_username,detail FROM audit_log WHERE resource='config_bundle' AND result='ok'"
+    ).fetch_one(&env.pool).await.unwrap();
+    assert_eq!(actor, "testadmin");
+    for private in [
+        "192.0.2.10",
+        "D101",
+        "ZR100000",
+        "line1.plan.rows",
+        "connections",
+        "wordBlocks",
+    ] {
+        assert!(
+            !detail.contains(private),
+            "unexpected configuration in audit: {private}"
+        );
+    }
+    let summary: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(summary["beforeRevision"], diff["savedRevision"]);
+    assert_eq!(summary["afterRevision"], current["savedRevision"]);
+    assert_eq!(summary["addCount"], 4);
+    assert_eq!(summary["changeCount"], 0);
+    assert_eq!(summary["removeCount"], 0);
 }

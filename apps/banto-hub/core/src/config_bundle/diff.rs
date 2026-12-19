@@ -1,5 +1,5 @@
 //! 保存済みと宣言を名前で重ね、残る設定への影響も含めて比較する。
-//! 所有管理の導入前は既存行をすべて手動登録として扱い、prune でも削除しない。
+//! 他の束の定義は一致参照だけを許す。削除はまだ行わない。
 #[cfg(test)]
 mod tests;
 use super::{
@@ -61,7 +61,14 @@ impl Diff {
         self.in_use
     }
 
-    fn record<T: Resource>(&mut self, new: &T, old: Option<&T>, impact: Option<&Impact>) {
+    fn record<T: Resource>(
+        &mut self,
+        new: &T,
+        old: Option<&T>,
+        impact: Option<&Impact>,
+        owner: Option<&str>,
+        bundle: &str,
+    ) -> Result<(), FieldError> {
         let (connection, group, name) = new.key();
         let mut entry = json!({"kind":T::KIND,"name":name});
         if !connection.is_empty() {
@@ -83,7 +90,7 @@ impl Diff {
         let Some(old) = old else {
             entry["after"] = json!(new);
             self.add.push(entry);
-            return;
+            return Ok(());
         };
         let mut before = fields(old);
         let mut after = fields(new);
@@ -96,6 +103,12 @@ impl Diff {
             if prior == v {
                 continue;
             }
+            if owner.is_some_and(|name| name != bundle) {
+                return Err(error(
+                    "bundle",
+                    "別の束が管理する定義は同一内容でのみ参照できます",
+                ));
+            }
             let mut change = entry.clone();
             // #1583 の不変・参照保護トリガー。手動登録の削除・再作成は行わない。
             if T::KIND == "wordBlock"
@@ -105,12 +118,13 @@ impl Diff {
                 self.in_use = true;
                 change["blockedBy"] = json!("wordBlockInUse");
             }
-            change["manual"] = json!(true);
+            change["manual"] = json!(owner.is_none());
             change["field"] = json!(field);
             change["before"] = prior;
             change["after"] = v;
             self.change.push(change);
         }
+        Ok(())
     }
 }
 
@@ -253,7 +267,9 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
             c,
             connections.get(&key).copied(),
             Some(effects.get(&(c.name.as_str(), "")).unwrap_or(&zero)),
-        );
+            snapshot.ownership.owner(c),
+            &desired.bundle,
+        )?;
     }
     for (key, g) in new_groups {
         diff.record(
@@ -264,13 +280,27 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
                     .get(&(g.connection.as_str(), g.name.as_str()))
                     .unwrap_or(&zero),
             ),
-        );
+            snapshot.ownership.owner(g),
+            &desired.bundle,
+        )?;
     }
     for (key, t) in new_tags {
-        diff.record(t, tags.get(&key).copied(), None);
+        diff.record(
+            t,
+            tags.get(&key).copied(),
+            None,
+            snapshot.ownership.owner(t),
+            &desired.bundle,
+        )?;
     }
     for (key, w) in new_blocks {
-        diff.record(w, blocks.get(&key).copied(), None);
+        diff.record(
+            w,
+            blocks.get(&key).copied(),
+            None,
+            snapshot.ownership.owner(w),
+            &desired.bundle,
+        )?;
     }
     Ok(diff)
 }

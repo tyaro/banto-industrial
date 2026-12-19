@@ -25,6 +25,7 @@ fn block() -> Value {
 }
 fn snapshot() -> Snapshot {
     Snapshot {
+        ownership: Default::default(),
         saved: declaration(
             json!({"connections":[connection()],"groups":[group()],"tags":[tag("a"),tag("b")],"wordBlocks":[block()]}),
         ),

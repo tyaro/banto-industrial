@@ -88,6 +88,7 @@
 //! - `0123_dataset_audit.sql` は照会監査と区分別の保持を追加する。
 //! - `0124_db_commands.sql` は DB 登録の受付・調査記録と監査保持を追加する。
 //! - `0125_word_blocks.sql` はワード列の定義と未完了の範囲書込みの印を追加する。
+//! - `0126_config_bundle_owners.sql` は束が作成した行とその定義の指紋を記録する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -439,6 +440,17 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     // `_sqlx_migrations_banto_tags`, so it no longer collides with this
     // app's migrator.
     banto_tags::migrate(pool).await?;
+    // 共有テーブルの作成後に登録。手動削除・親からの連鎖削除でも所有権を残さない。
+    sqlx::raw_sql(
+        "CREATE TRIGGER IF NOT EXISTS hub_bundle_drop_connection AFTER DELETE ON plc_connections
+         BEGIN DELETE FROM hub_config_bundle_owners WHERE kind='connection' AND resource_id=OLD.id; END;
+         CREATE TRIGGER IF NOT EXISTS hub_bundle_drop_group AFTER DELETE ON collection_groups
+         BEGIN DELETE FROM hub_config_bundle_owners WHERE kind='group' AND resource_id=OLD.id; END;
+         CREATE TRIGGER IF NOT EXISTS hub_bundle_drop_tag AFTER DELETE ON tags
+         BEGIN DELETE FROM hub_config_bundle_owners WHERE kind='tag' AND resource_id=OLD.id; END;
+         CREATE TRIGGER IF NOT EXISTS hub_bundle_drop_block AFTER DELETE ON hub_word_blocks
+         BEGIN DELETE FROM hub_config_bundle_owners WHERE kind='wordBlock' AND resource_id=OLD.id; END;"
+    ).execute(pool).await.map_err(banto_storage::storage_error)?;
     crate::word_blocks::initialize(pool)
         .await
         .map_err(banto_storage::storage_error)?;
@@ -635,7 +647,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125
+                125, 126
             ]
         );
     }
@@ -769,7 +781,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125
+                125, 126
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =

@@ -1,5 +1,6 @@
 //! 呼出側の読み取り取引だけを使う。個別サービスから別の接続を借りない。
 use super::{external_name, Bundle, Connection, Group, Settings, Tag, WordBlock, ALLOWED, SLMP};
+use super::{ownership::Ownership, Resource};
 use crate::hub::publication::Route;
 use banto_driver_api::{DriverRegistry, FieldKind};
 use banto_tags::PLC_TAG_KIND;
@@ -9,6 +10,7 @@ use sqlx::{Error, Row, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct Snapshot {
+    pub(super) ownership: Ownership,
     pub(crate) saved: Bundle,
     pub(crate) non_plc: HashSet<String>,
     pub(crate) pending: bool,
@@ -21,6 +23,20 @@ fn record(hash: &mut Sha256, row: impl serde::Serialize) -> Result<(), Error> {
     hash.update(serde_json::to_vec(&row).map_err(|e| Error::Decode(Box::new(e)))?);
     hash.update(b"\n");
     Ok(())
+}
+
+fn definition<T: Resource>(
+    hash: &mut Sha256,
+    ownership: &mut Ownership,
+    item: &T,
+    id: i64,
+    extra: impl serde::Serialize,
+) -> Result<(), Error> {
+    let bytes =
+        serde_json::to_vec(&(T::KIND, id, extra, item)).map_err(|e| Error::Decode(Box::new(e)))?;
+    let digest = hex::encode(Sha256::digest(bytes));
+    let owner = ownership.track(item, id, digest.clone());
+    record(hash, (digest, owner))
 }
 
 fn slmp_settings(registry: &DriverRegistry, raw: &str) -> Result<Map<String, Value>, Error> {
@@ -45,6 +61,7 @@ pub(crate) async fn load(
     registry: &DriverRegistry,
 ) -> Result<Snapshot, Error> {
     let mut hash = Sha256::new();
+    let mut ownership = Ownership::load(conn).await?;
     let mut saved = Bundle {
         version: 1,
         bundle: String::new(),
@@ -78,15 +95,12 @@ pub(crate) async fn load(
             simulation: r.try_get("simulation")?,
             settings,
         };
-        record(
+        definition(
             &mut hash,
-            (
-                "connection",
-                r.try_get::<i64, _>("id")?,
-                r.try_get::<i64, _>("settings_version")?,
-                raw,
-                &c,
-            ),
+            &mut ownership,
+            &c,
+            r.try_get("id")?,
+            (r.try_get::<i64, _>("settings_version")?, raw),
         )?;
         saved.connections.push(c);
     }
@@ -110,11 +124,11 @@ pub(crate) async fn load(
             period_ms: r.try_get("period_ms")?, enabled: r.try_get("enabled")?,
             publication: stops.get(&id).map_or(Settings::FILTERS_APPLIED,Settings::from_stops),
         };
-        record(&mut hash, ("group",r.try_get::<&str,_>("extra")?,&g))?;
+        definition(&mut hash,&mut ownership,&g,id,r.try_get::<&str,_>("extra")?)?;
         saved.groups.push(g);
     }
 
-    for r in sqlx::query("SELECT c.name AS conn,g.name AS grp,t.name,t.address,t.data_type,t.enabled,
+    for r in sqlx::query("SELECT t.id,c.name AS conn,g.name AS grp,t.name,t.address,t.data_type,t.enabled,
                          t.writable,t.write_kind,t.tag_kind,
                          json_array(t.id,t.collection_group_id,t.revision,t.tag_kind,t.expression,t.retain,
                            t.string_length,t.string_encoding,t.raw_lo,t.raw_hi,t.eng_lo,t.eng_hi,
@@ -132,7 +146,7 @@ pub(crate) async fn load(
         if r.try_get::<&str,_>("tag_kind")? != PLC_TAG_KIND {
             non_plc.insert(external_name(&t.connection,&t.group,&t.name));
         }
-        record(&mut hash, ("tag",r.try_get::<&str,_>("extra")?,&t))?;
+        definition(&mut hash,&mut ownership,&t,r.try_get("id")?,r.try_get::<&str,_>("extra")?)?;
         saved.tags.push(t);
     }
 
@@ -155,14 +169,12 @@ pub(crate) async fn load(
                 .transpose()
                 .map_err(|e| Error::Decode(Box::new(e)))?,
         };
-        record(
+        definition(
             &mut hash,
-            (
-                "block",
-                r.try_get::<i64, _>("id")?,
-                r.try_get::<i64, _>("connection_id")?,
-                &b,
-            ),
+            &mut ownership,
+            &b,
+            r.try_get("id")?,
+            r.try_get::<i64, _>("connection_id")?,
         )?;
         saved.word_blocks.push(b);
     }
@@ -187,6 +199,7 @@ pub(crate) async fn load(
     .await?;
     record(&mut hash, ("pending", &pending))?;
     Ok(Snapshot {
+        ownership,
         saved,
         non_plc,
         pending: !pending.is_empty(),

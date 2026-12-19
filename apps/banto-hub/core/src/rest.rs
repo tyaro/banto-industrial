@@ -887,6 +887,7 @@ fn api_router_with_controller_mode(
         .merge(config_bundle::router(
             manager.clone(),
             controller.clone(),
+            events.clone(),
             auth.clone(),
             audit.clone(),
         ))

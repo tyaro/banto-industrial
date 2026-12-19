@@ -165,8 +165,19 @@ pub(crate) async fn create(
 ) -> Result<Resolved, Error> {
     validate(registry, &mut input).map_err(|e| Error::Invalid(e.message))?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let created = insert_tx(&mut tx, input).await?;
+    record(&mut tx, actor, "create", created.id, &created.block.name).await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// 検証済みの定義を保存する。監査と確定は単独登録または設定一括適用の呼び出し側が行う。
+pub(crate) async fn insert_tx(
+    conn: &mut SqliteConnection,
+    input: WordBlock,
+) -> Result<Resolved, Error> {
     let connection_id=sqlx::query_scalar::<_,i64>("SELECT id FROM plc_connections WHERE name=? AND protocol='slmp' AND enabled=1 AND simulation=0")
-        .bind(&input.connection).fetch_optional(&mut *tx).await?
+        .bind(&input.connection).fetch_optional(&mut *conn).await?
         .ok_or_else(||Error::Invalid("有効な非模擬 SLMP 接続を指定してください".into()))?;
     let timing = input
         .timing
@@ -183,10 +194,8 @@ pub(crate) async fn create(
     .bind(i64::from(input.word_count))
     .bind(input.writable)
     .bind(timing)
-    .fetch_one(&mut *tx)
+    .fetch_one(conn)
     .await?;
-    record(&mut tx, actor, "create", id, &input.name).await?;
-    tx.commit().await?;
     Ok(Resolved {
         id,
         connection_id,
