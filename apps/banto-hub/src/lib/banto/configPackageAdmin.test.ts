@@ -503,6 +503,31 @@ describe('DB 定義の取込', () => {
 			expect.objectContaining({ connectionId: 98, allowInsecureLoopback: false, mode: 'zeroOrOne' })
 		);
 	});
+	it('一覧照会を新しい接続 ID に結び直し、許可した順序を保つ', async () => {
+		const page = {
+			key: ['rpm'],
+			filters: [],
+			sorts: [[{ column: 'rpm', direction: 'desc' as const }]],
+			maxPageSize: 20
+		};
+		const pkg: ConfigPackage = {
+			...incoming,
+			dbResources: incoming.dbResources?.map((r) => ({ ...r, mode: 'page', page }))
+		};
+		vi.mocked(createPlcConnection).mockResolvedValue({ ...connection, id: 98 });
+		await applyConfigPackage(pkg);
+		expect(saveDbResource).toHaveBeenCalledWith(
+			null,
+			'recipe',
+			'dataset',
+			expect.objectContaining({
+				connectionId: 98,
+				allowInsecureLoopback: false,
+				mode: 'page',
+				page
+			})
+		);
+	});
 	const active: DbResource = {
 		id: 2,
 		name: 'recipe',

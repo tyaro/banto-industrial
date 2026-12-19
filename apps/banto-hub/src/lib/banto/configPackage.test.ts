@@ -192,6 +192,64 @@ function makePackage(): ConfigPackage {
 }
 
 describe('configPackage', () => {
+	it('一覧照会の列、許可条件、並べ方を往復し、未知の項目や無効な指定を拒否する', () => {
+		const page = {
+			key: ['id'],
+			filters: [{ column: 'id', ops: ['eq' as const] }],
+			sorts: [[{ column: 'id', direction: 'desc' as const }]],
+			maxPageSize: 40
+		};
+		const pkg = buildConfigPackage({
+			plcConnections: [DB_CONNECTION],
+			collectionGroups: [],
+			tags: [],
+			mqtt: MQTT,
+			grpc: GRPC,
+			dbResources: [
+				{
+					id: 12,
+					name: 'batches',
+					kind: 'dataset',
+					generation: 4,
+					validated: true,
+					activeVersion: 1,
+					activeConnectionId: 3,
+					activeMode: 'page',
+					draftVersion: 2,
+					contractVersion: 'active',
+					draft: {
+						connectionId: 3,
+						schema: 'public',
+						table: 'batches',
+						allowInsecureLoopback: true,
+						mode: 'page',
+						page,
+						columns: [
+							{ name: 'id', column: 'row_id', role: 'output', dataType: 'int32', nullable: false }
+						]
+					}
+				}
+			]
+		});
+		const resource = parseConfigPackage(serializeConfigPackage(pkg)).dbResources?.[0];
+		expect(resource).toMatchObject({ mode: 'page', page, dbConnectionName: 'pg-a' });
+		expect(resource).not.toHaveProperty('allowInsecureLoopback');
+		for (const patch of [
+			{ page: undefined },
+			{ mode: undefined },
+			{ mode: 'zeroOrOne' },
+			{ kind: 'command' },
+			{ page: { ...page, key: ['row_id'] } },
+			{ page: { ...page, filters: [{ column: 'id', ops: ['sql'] }] } },
+			{ page: { ...page, sorts: [[{ column: 'id', direction: 'asc', sql: 'invalid' }]] } },
+			{ page: { ...page, filters: [{ column: 'id', ops: ['eq'], value: 1 }] } },
+			{ page: { ...page, cursor: 'not-transferable' } }
+		]) {
+			expect(() =>
+				parseConfigPackage(JSON.stringify({ ...pkg, dbResources: [{ ...resource, ...patch }] }))
+			).toThrow(/dbResources/);
+		}
+	});
 	it('DB 定義は接続名と下書きの内容だけを移し、ID・権限・開発用例外の持込を拒否する', () => {
 		const pkg = buildConfigPackage({
 			plcConnections: [DB_CONNECTION],

@@ -4,6 +4,8 @@ import type {
 	DbDefinition,
 	DbGrant,
 	DbOperation,
+	DbPage,
+	FilterOp,
 	DbResource
 } from './dbResourcesAdmin';
 
@@ -18,6 +20,7 @@ export const roleNames = {
 export const operationNames = { schema: '定義取得', rows: '行取得', execute: '登録' };
 export function purpose(kind: DbKind, mode?: DbDefinition['mode'] | null) {
 	if (kind === 'command') return 'バッチ登録';
+	if (mode === 'page') return '一覧照会';
 	return mode === 'zeroOrOne' ? 'レシピ照会' : '照会 API 非公開';
 }
 export const recipeTypes = ['int32', 'int16', 'int64', 'string'];
@@ -33,6 +36,10 @@ export function recipeError(columns: DbColumn[]): string {
 		return '引数の型を int16・int32・int64・string のいずれかに変更してください。';
 	if (args[0].nullable) return '引数の「NULL 可」を外してください。';
 	if (outputs.length < 1 || outputs.length > 200) return '公開列を1〜200列指定してください。';
+	return columnError(columns);
+}
+
+function columnError(columns: DbColumn[]): string {
 	for (const col of columns) {
 		if (!typesFor(col.role).includes(col.dataType)) return '未対応の列の型です。';
 		if (col.dataType === 'string') {
@@ -53,6 +60,76 @@ export function recipeError(columns: DbColumn[]): string {
 			return '精度・小数桁は decimal だけに指定できます。';
 	}
 	return '';
+}
+export const filterLabels: Record<FilterOp, string> = {
+	eq: '等しい',
+	lt: '未満',
+	lte: '以下',
+	gt: '超える',
+	gte: '以上',
+	isNull: 'NULL',
+	isNotNull: 'NULL 以外'
+};
+export const filterOps = Object.keys(filterLabels) as FilterOp[];
+export function newPage(): DbPage {
+	return { key: [''], filters: [], sorts: [[{ column: '', direction: 'asc' }]], maxPageSize: 100 };
+}
+
+export function pageError(columns: DbColumn[], page: DbPage): string {
+	const outputs = columns.filter((c) => c.role === 'output');
+	const args = columns.filter((c) => c.role === 'argument');
+	if (
+		outputs.length + args.length !== columns.length ||
+		outputs.length < 1 ||
+		outputs.length > 200 ||
+		args.length > 256
+	)
+		return '一覧照会には公開列を1〜200列、引数を256列以内で指定してください。';
+	for (const group of [outputs, args]) {
+		if (
+			new Set(group.map((c) => c.name)).size !== group.length ||
+			new Set(group.map((c) => c.column)).size !== group.length
+		)
+			return '公開列同士、引数同士で外部名や DB 列名が重複しています。';
+	}
+	const stable = new Set(outputs.filter((c) => !c.nullable && c.name).map((c) => c.name));
+	if (!Number.isInteger(page.maxPageSize) || page.maxPageSize < 1 || page.maxPageSize > 500)
+		return '1ページの上限は1〜500件の整数で指定してください。';
+	if (
+		!page.key.length ||
+		page.key.some((name) => !stable.has(name)) ||
+		new Set(page.key).size !== page.key.length
+	)
+		return '行キーには NULL 不可の公開列を重複なく指定してください。';
+	if (
+		new Set(page.filters.map((rule) => rule.column)).size !== page.filters.length ||
+		page.filters.some(
+			(rule) =>
+				!rule.column ||
+				!outputs.some((c) => c.name === rule.column) ||
+				!rule.ops.length ||
+				new Set(rule.ops).size !== rule.ops.length ||
+				rule.ops.some((op) => !filterOps.includes(op))
+		)
+	)
+		return '絞り込みの公開列を重複なく選び、許可する条件を1つ以上選択してください。';
+	if (
+		!page.sorts.length ||
+		page.sorts.length > 200 ||
+		page.sorts.some(
+			(sort) =>
+				!sort.length ||
+				new Set(sort.map((s) => s.column)).size !== sort.length ||
+				sort.some((s) => !stable.has(s.column) || !['asc', 'desc'].includes(s.direction))
+		)
+	)
+		return '並べ方を1〜200組指定し、各組には NULL 不可の公開列を重複なく指定してください。';
+	if (
+		new Set(page.sorts.map((sort) => JSON.stringify(sort.map((s) => [s.column, s.direction]))))
+			.size !== page.sorts.length
+	)
+		return '同じ並べ方が複数登録されています。';
+	return columnError(columns);
 }
 export function typesFor(role: DbColumn['role']) {
 	switch (role) {
@@ -109,6 +186,7 @@ export function newDefinition(kind: DbKind): DbDefinition {
 export function forSave(d: DbDefinition): DbDefinition {
 	return {
 		...d,
+		page: d.mode === 'page' ? d.page : undefined,
 		columns: d.columns.map((c) => ({
 			...c,
 			maxBytes: c.dataType === 'string' ? c.maxBytes : null,

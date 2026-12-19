@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import PageEditor from './PageEditor.svelte';
 	import type { PlcConnection } from '#lib/banto/tagRegistryAdmin.js';
 	import type { DbResource, DbDefinition, DbKind } from '#lib/banto/dbResourcesAdmin.js';
 	import {
 		roleNames,
 		recipeError,
+		newPage,
+		pageError,
 		recipeTypes,
 		typesFor,
 		newColumn,
@@ -34,7 +37,15 @@
 	);
 	const namePattern = '[a-z][a-z0-9_]{0,62}';
 	const recipe = $derived(draft.mode === 'zeroOrOne');
-	const problem = $derived(recipe ? recipeError(forSave(draft).columns) : '');
+	let page = $state(untrack(() => draft.page ?? newPage()));
+	const prepared = $derived(forSave({ ...draft, page }));
+	const problem = $derived(
+		recipe
+			? recipeError(prepared.columns)
+			: draft.mode === 'page'
+				? pageError(prepared.columns, page)
+				: ''
+	);
 	const args = $derived(draft.columns.filter((c) => c.role === 'argument').length);
 	const outputs = $derived(draft.columns.filter((c) => c.role === 'output').length);
 	function submit(event: SubmitEvent) {
@@ -46,7 +57,7 @@
 			!confirm('この接続は下書き保存時に登録専用になります。保存しますか？')
 		)
 			return;
-		save(name, forSave(draft));
+		save(name, prepared);
 	}
 </script>
 
@@ -62,6 +73,7 @@
 			照会の用途<select bind:value={draft.mode}>
 				<option value={undefined}>未指定（照会 API 非公開）</option>
 				<option value="zeroOrOne">レシピ照会（0件または1件）</option>
+				<option value="page">一覧照会（ページ単位）</option>
 			</select>
 		</label>
 		{#if recipe}
@@ -172,6 +184,9 @@
 			</button>
 		{/if}
 	</div>
+	{#if draft.mode === 'page'}
+		<PageEditor bind:page columns={draft.columns} />
+	{/if}
 	<div class="fields">
 		{#if problem}<span class="warning" role="alert">{problem}</span>{/if}
 		<button class="primary" type="submit" disabled={!draft.connectionId || !!problem}>

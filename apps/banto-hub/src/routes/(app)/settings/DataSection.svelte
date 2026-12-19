@@ -46,6 +46,7 @@
 		type ConfigPackageInspection,
 		type ConfigPackageImportSummary
 	} from '#lib/banto/configPackage.js';
+	import { purpose } from '#lib/banto/dbResourceForm.js';
 	import { errorMessage } from './shared';
 	import { mqttSettingsStore } from './mqttSettingsStore.svelte';
 	import { grpcSettingsStore } from './grpcSettingsStore.svelte';
@@ -400,9 +401,12 @@
 								「{resource.name}」の接続「{resource.dbConnectionName}」は DB Command
 								専用になります。定義を削除しても専用のままです。他の用途に使うには接続を削除して作り直してください。
 							</p>
-						{:else if resource.mode === 'zeroOrOne'}
+						{:else if resource.mode}
 							<p class="note">
-								「{resource.name}」の用途はレシピ照会です。検証・有効化後に専用キーで照会できます。
+								「{resource.name}」の用途は{purpose(
+									resource.kind,
+									resource.mode
+								)}です。検証・有効化後に専用キーで照会できます。
 							</p>
 						{:else}
 							<p class="note">

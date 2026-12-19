@@ -19,8 +19,8 @@ import type {
 import type { GrpcSettings } from './grpcSettingsAdmin';
 import type { MqttSettings } from './mqttSettingsAdmin';
 import type { SinkGroup, SinkGroupMode } from './sinkGroupsAdmin';
-import type { DbColumn, DbResource, DbKind, DbDefinition } from './dbResourcesAdmin';
-import { recipeError } from './dbResourceForm';
+import type { DbColumn, DbResource, DbKind, DbDefinition, DbPage } from './dbResourcesAdmin';
+import { recipeError, pageError, filterOps } from './dbResourceForm';
 
 /**
  * 版 3（R2b-6b-3、docs/hub/driver/banto-hub-driver-ui-design.md §5・§7.1、Q11 (a)）: 接続を REST と
@@ -691,6 +691,7 @@ export function buildConfigPackage(input: {
 							kind,
 							dbConnectionName: connectionNameById.get(draft.connectionId),
 							mode: draft.mode,
+							page: draft.page,
 							schema: draft.schema,
 							table: draft.table,
 							columns: draft.columns,
@@ -1119,6 +1120,46 @@ function dbFields(value: unknown, path: string, allowed: string[]) {
 	return row;
 }
 
+function parseDbPage(raw: unknown, path: string, columns: DbColumn[]): DbPage {
+	const p = dbFields(raw, path, ['key', 'filters', 'sorts', 'maxPageSize']);
+	function array(value: unknown, field: string): unknown[] {
+		if (!Array.isArray(value) || value.length > 200)
+			throw new ConfigPackageParseError(
+				path + '.' + field + ' は200個以内の配列で指定してください'
+			);
+		return value;
+	}
+	const page: DbPage = {
+		maxPageSize: expectInteger(p.maxPageSize, path + '.maxPageSize'),
+		key: array(p.key, 'key').map((name) => expectString(name, path + '.key')),
+		filters: array(p.filters, 'filters').map((item) => {
+			const rule = dbFields(item, path + '.filters', ['column', 'ops']);
+			return {
+				column: expectString(rule.column, path + '.filters.column'),
+				ops: array(rule.ops, 'filters.ops').map((value) => {
+					const op = filterOps.find((item) => item === value);
+					if (!op) throw new ConfigPackageParseError(path + '.filters.ops が不正です');
+					return op;
+				})
+			};
+		}),
+		sorts: array(p.sorts, 'sorts').map((group) =>
+			array(group, 'sorts').map((item) => {
+				const entry = dbFields(item, path + '.sorts', ['column', 'direction']);
+				if (entry.direction !== 'asc' && entry.direction !== 'desc')
+					throw new ConfigPackageParseError(path + '.sorts.direction が不正です');
+				return {
+					column: expectString(entry.column, path + '.sorts.column'),
+					direction: entry.direction
+				};
+			})
+		)
+	};
+	const problem = pageError(columns, page);
+	if (problem) throw new ConfigPackageParseError(path + ' ' + problem);
+	return page;
+}
+
 function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 	if (!Array.isArray(raw))
 		throw new ConfigPackageParseError('dbResources は配列で指定してください');
@@ -1129,6 +1170,7 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 			'kind',
 			'dbConnectionName',
 			'mode',
+			'page',
 			'schema',
 			'table',
 			'recordName',
@@ -1137,8 +1179,15 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 		]);
 		if (row.kind !== 'dataset' && row.kind !== 'command')
 			throw new ConfigPackageParseError(path + '.kind が不正です');
-		if (row.mode !== undefined && (row.kind !== 'dataset' || row.mode !== 'zeroOrOne'))
-			throw new ConfigPackageParseError(path + '.mode は照会の zeroOrOne だけに対応しています');
+		if (
+			row.mode !== undefined &&
+			(row.kind !== 'dataset' || (row.mode !== 'zeroOrOne' && row.mode !== 'page'))
+		)
+			throw new ConfigPackageParseError(
+				path + '.mode は照会の zeroOrOne または page に対応しています'
+			);
+		if (row.mode !== 'page' && row.page !== undefined)
+			throw new ConfigPackageParseError(path + '.page は一覧照会だけに指定できます');
 		if (!Array.isArray(row.columns) || !row.columns.length)
 			throw new ConfigPackageParseError(path + '.columns を指定してください');
 		const columns = row.columns.map((column, i): DbColumn => {
@@ -1177,9 +1226,9 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 		const name = expectString(row.name, path + '.name');
 		if (!/^[a-z][a-z0-9_]{0,62}$/.test(name))
 			throw new ConfigPackageParseError(path + '.name が不正です');
+		if (row.mode !== undefined && (row.recordName != null || row.uniqueConstraint != null))
+			throw new ConfigPackageParseError(path + ' に登録用の項目は指定できません');
 		if (row.mode === 'zeroOrOne') {
-			if (row.recordName != null || row.uniqueConstraint != null)
-				throw new ConfigPackageParseError(path + ' に登録用の項目は指定できません');
 			const problem = recipeError(columns);
 			if (problem) throw new ConfigPackageParseError(path + '.columns ' + problem);
 		}
@@ -1187,6 +1236,9 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 			name,
 			kind: row.kind,
 			...(row.mode === 'zeroOrOne' ? { mode: 'zeroOrOne' as const } : {}),
+			...(row.mode === 'page'
+				? { mode: 'page' as const, page: parseDbPage(row.page, path + '.page', columns) }
+				: {}),
 			dbConnectionName: expectString(row.dbConnectionName, path + '.dbConnectionName'),
 			schema: expectString(row.schema, path + '.schema'),
 			table: expectString(row.table, path + '.table'),
