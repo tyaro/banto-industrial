@@ -10,6 +10,7 @@ use sqlx::{
 use std::{
     collections::HashMap,
     net::IpAddr,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
@@ -43,7 +44,78 @@ impl Slots {
     }
 }
 
-static TOTAL: Slots = Slots::new(8, 4, 32);
+const READ_CAPACITY: usize = 8;
+const WRITE_CAPACITY: usize = 4;
+static TOTAL: Slots = Slots::new(READ_CAPACITY, WRITE_CAPACITY, 32);
+static READ_STATS: Usage = Usage::new();
+static WRITE_STATS: Usage = Usage::new();
+
+struct Usage {
+    waiting: AtomicUsize,
+    timeouts: AtomicU64,
+}
+
+impl Usage {
+    const fn new() -> Self {
+        Self {
+            waiting: AtomicUsize::new(0),
+            timeouts: AtomicU64::new(0),
+        }
+    }
+    fn enter_queue(&self) -> Waiting<'_> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        Waiting(self)
+    }
+    fn snapshot(&self, kind: &'static str, capacity: usize, slots: &Slots) -> SlotStatus {
+        SlotStatus {
+            kind,
+            capacity,
+            in_use: capacity - slots.for_kind(kind).available_permits(),
+            waiting: self.waiting.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// 待機中に呼出元が切断した場合も、待機枠を返すのと同時に計数を戻す。
+struct Waiting<'a>(&'a Usage);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SlotStatus {
+    kind: &'static str,
+    capacity: usize,
+    /// 管理側の検証と、通信終了後の後始末も含む全体枠の使用数。
+    in_use: usize,
+    waiting: usize,
+    /// 起動後に rows / execute が timeout を返した要求数（結果不明も含む）。
+    /// 受付前の HTTP 期限、管理検証、枠の待ち切れ（busy）は除く。
+    timeouts: u64,
+}
+
+pub(super) fn slot_status() -> [SlotStatus; 2] {
+    [
+        READ_STATS.snapshot("dataset", READ_CAPACITY, &TOTAL),
+        WRITE_STATS.snapshot("command", WRITE_CAPACITY, &TOTAL),
+    ]
+}
+
+fn usage(kind: &str) -> &'static Usage {
+    if kind == "command" {
+        &WRITE_STATS
+    } else {
+        &READ_STATS
+    }
+}
+
+pub(super) fn record_timeout(kind: &str) {
+    usage(kind).timeouts.fetch_add(1, Ordering::Relaxed);
+}
 static PER_CONNECTION: LazyLock<Mutex<HashMap<i64, Weak<Slots>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -68,8 +140,17 @@ impl Slots {
         &self,
         kind: &str,
     ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'static>), &'static str> {
+        self.reserve_counted(kind, usage(kind)).await
+    }
+
+    async fn reserve_counted(
+        &self,
+        kind: &str,
+        stats: &Usage,
+    ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'static>), &'static str> {
         let _queued = TOTAL.waiting.try_acquire().map_err(|_| BUSY)?;
         let _local_queue = self.waiting.try_acquire().map_err(|_| BUSY)?;
+        let _waiting = stats.enter_queue();
         timeout(Duration::from_millis(500), async {
             let local = self.for_kind(kind).acquire().await.map_err(|_| BUSY)?;
             let global = TOTAL.for_kind(kind).acquire().await.map_err(|_| BUSY)?;

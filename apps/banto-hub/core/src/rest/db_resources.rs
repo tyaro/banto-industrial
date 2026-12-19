@@ -419,6 +419,9 @@ struct DbCommandStatus {
     pending: i64,
     unresolved: i64,
     audit_failed: bool,
+    /// 今回の起動後に発生した最後の DB 登録監査障害（UTC）。復旧後も保持する。
+    last_audit_failure_at: Option<String>,
+    slots: Vec<crate::db_resources::postgres::SlotStatus>,
     investigations: Vec<DbCommandInvestigation>,
     recent: Vec<DbCommandAudit>,
     retention: Vec<DbAuditRetention>,

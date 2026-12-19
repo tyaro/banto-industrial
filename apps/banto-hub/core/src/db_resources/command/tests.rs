@@ -63,6 +63,18 @@ fn resolution(stored: bool) -> ResolutionInput {
 }
 
 #[test]
+fn status_counts_unknown_timeouts_as_timeouts() {
+    let count = || {
+        json!(postgres::slot_status())[1]["timeouts"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = count();
+    assert_eq!(response(Err(UnknownTimeout), Some(("v1", "run"))).0, 504);
+    assert!(count() > before);
+}
+
+#[test]
 fn strict_object_and_correlation_validation() {
     for bad in [
         r#"{"correlationId":"x","contractVersion":"v","recordName":"r","batchId":"1","triggeredAt":"t","values":{"a":1,"\u0061":2}}"#,
@@ -182,6 +194,11 @@ async fn audit_write_failure_only_retries_the_same_receipt() {
     assert_eq!(state["pending"], 1);
     assert_eq!(state["enabled"], false);
     assert_eq!(state["auditFailed"], true);
+    assert!(state["lastAuditFailureAt"].is_string());
+    assert_eq!(state["slots"][0]["kind"], "dataset");
+    assert_eq!(state["slots"][0]["capacity"], 8);
+    assert_eq!(state["slots"][1]["kind"], "command");
+    assert_eq!(state["slots"][1]["capacity"], 4);
     assert!(resume(&m).await.is_err());
     assert!(set_command_acceptance(&m, "admin", acceptance(false))
         .await
@@ -197,6 +214,7 @@ async fn audit_write_failure_only_retries_the_same_receipt() {
     assert_eq!(fixed["recent"][0]["result"], "success");
     assert_eq!(fixed["pending"], 0);
     assert_eq!(fixed["auditFailed"], false);
+    assert!(fixed["lastAuditFailureAt"].is_string());
     resume(&m).await.unwrap();
 }
 

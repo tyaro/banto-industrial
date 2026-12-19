@@ -1177,6 +1177,13 @@
             },
             "type": "array"
           },
+          "lastAuditFailureAt": {
+            "description": "今回の起動後に発生した最後の DB 登録監査障害（UTC）。復旧後も保持する。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pending": {
             "format": "int64",
             "type": "integer"
@@ -1193,6 +1200,12 @@
             },
             "type": "array"
           },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/SlotStatus"
+            },
+            "type": "array"
+          },
           "unresolved": {
             "format": "int64",
             "type": "integer"
@@ -1204,6 +1217,7 @@
           "pending",
           "unresolved",
           "auditFailed",
+          "slots",
           "investigations",
           "recent",
           "retention"
@@ -2458,6 +2472,40 @@
         "required": [
           "sidecar",
           "groups"
+        ],
+        "type": "object"
+      },
+      "SlotStatus": {
+        "properties": {
+          "capacity": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inUse": {
+            "description": "管理側の検証と、通信終了後の後始末も含む全体枠の使用数。",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "timeouts": {
+            "description": "起動後に rows / execute が timeout を返した要求数（結果不明も含む）。\n受付前の HTTP 期限、管理検証、枠の待ち切れ（busy）は除く。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waiting": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "capacity",
+          "inUse",
+          "waiting",
+          "timeouts"
         ],
         "type": "object"
       },

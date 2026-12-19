@@ -285,5 +285,9 @@ pub(crate) async fn dataset_rows(
         bounded(json!({"contractVersion":version,"rows":rows,"nextCursor":null}))
     }
     .await;
-    audit.finish(result).await
+    let result = audit.finish(result).await;
+    if matches!(result, Err(DatasetError::Timeout)) {
+        postgres::record_timeout("dataset");
+    }
+    result
 }

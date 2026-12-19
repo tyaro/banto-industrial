@@ -15,6 +15,7 @@ pub(crate) struct CommandState {
     pub(super) epoch: u64,
     in_flight: usize,
     audit_failed: bool,
+    last_audit_failure_at: Option<String>,
     // DB 障害後に再試行するのは監査の UPDATE のみ。要求の業務値は保持しない。
     retry: Vec<Completion>,
 }
@@ -27,6 +28,8 @@ impl CommandState {
     fn failure(&mut self) {
         self.stop();
         self.audit_failed = true;
+        self.last_audit_failure_at =
+            Some(chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
         eprintln!("banto-hub: DB 登録の監査に失敗しました。登録受付を停止します");
     }
 }
@@ -424,6 +427,8 @@ pub(crate) async fn command_status(manager: &CollectorManager) -> Result<Value, 
     })).collect();
     Ok(
         json!({"enabled":state.enabled&&!manager.command_halted.load(Ordering::SeqCst),"inFlight":state.in_flight,"pending":pending,"unresolved":unresolved,
-        "auditFailed":state.audit_failed,"investigations":investigations,"recent":recent,"retention":retention}),
+        "auditFailed":state.audit_failed,"lastAuditFailureAt":state.last_audit_failure_at,
+        "slots":crate::db_resources::postgres::slot_status(),
+        "investigations":investigations,"recent":recent,"retention":retention}),
     )
 }

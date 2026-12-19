@@ -224,6 +224,9 @@ pub(crate) async fn command_schema(
 }
 
 fn response(result: Outcome, identity: Option<(&str, &str)>) -> (u16, Value) {
+    if matches!(result, Err(Timeout | UnknownTimeout)) {
+        postgres::record_timeout("command");
+    }
     let mut reply = json!({"outcome":outcome(result)});
     if let Err(e) = result {
         reply["code"] = json!(e.code())

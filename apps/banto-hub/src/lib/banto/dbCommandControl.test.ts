@@ -13,12 +13,15 @@ describe('DB 登録受付', () => {
 		pending: 0,
 		unresolved: 0,
 		auditFailed: false,
+		lastAuditFailureAt: null,
+		slots: [],
 		investigations: [],
 		recent: [],
 		retention: []
 	};
 	it('処理中・保留・調査中・監査障害が一つでもあると再開を許さない', () => {
 		expect(canResume(stopped)).toBe(true);
+		expect(canResume({ ...stopped, lastAuditFailureAt: '2026-12-19 00:00:00' })).toBe(true);
 		for (const issue of [
 			{ enabled: true },
 			{ inFlight: 1 },

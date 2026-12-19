@@ -166,6 +166,16 @@
 		<span class:warning={snapshot.auditFailed}>
 			監査 ・ {snapshot.auditFailed ? '書き込み障害' : '正常'}
 		</span>
+		<span>
+			登録監査の最終障害（起動後） ・
+			{#if snapshot.lastAuditFailureAt}
+				<time datetime={snapshot.lastAuditFailureAt.replace(' ', 'T') + 'Z'}>
+					{formatSqliteUtc(snapshot.lastAuditFailureAt)}
+				</time>
+			{:else}
+				なし
+			{/if}
+		</span>
 	</div>
 	{#if snapshot.auditFailed}
 		<p role="alert" class="warning">
@@ -239,6 +249,30 @@
 			</form>
 		</details>
 	</fieldset>
+	<details>
+		<summary>用途別の実行枠と時間切れ</summary>
+		<div class="scroll">
+			<table>
+				<thead>
+					<tr><th>用途</th><th>使用中 / 上限</th><th>待機中</th><th>起動後の時間切れ</th></tr>
+				</thead>
+				<tbody>
+					{#each snapshot.slots as slot (slot.kind)}
+						<tr>
+							<th scope="row">{slot.kind === 'dataset' ? '照会' : '登録'}</th>
+							<td>{slot.inUse} / {slot.capacity}</td>
+							<td>{slot.waiting} 件</td>
+							<td>{slot.timeouts} 件</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
+		<p>
+			使用中・待機中には管理画面の検証を含みます。時間切れは行取得・登録実行の処理が時間切れと判定した応答数です。結果不明を含み、枠待ちの混雑、検証、HTTP
+			受付時の時間切れは除きます。
+		</p>
+	</details>
 	<details>
 		<summary>直近の登録結果と監査の保持状況</summary>
 		{#if snapshot.recent.length}

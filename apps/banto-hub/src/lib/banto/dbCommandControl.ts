@@ -12,6 +12,14 @@ export interface CommandStatus {
 	pending: number;
 	unresolved: number;
 	auditFailed: boolean;
+	lastAuditFailureAt: string | null;
+	slots: {
+		kind: 'dataset' | 'command';
+		capacity: number;
+		inUse: number;
+		waiting: number;
+		timeouts: number;
+	}[];
 	investigations: Investigation[];
 	recent: {
 		id: number;

@@ -48,6 +48,11 @@ test('DB 登録受付を停止し、調査を閉じてから確認付きで再�
 				pending: 0,
 				unresolved: investigating ? 1 : 0,
 				auditFailed: false,
+				lastAuditFailureAt: at,
+				slots: [
+					{ kind: 'dataset', capacity: 8, inUse: 3, waiting: 2, timeouts: 4 },
+					{ kind: 'command', capacity: 4, inUse: 0, waiting: 0, timeouts: 1 }
+				],
 				investigations: investigating
 					? [{ ...report, id: 7, openedAt: at, result: 'unknown' }]
 					: [],
@@ -72,6 +77,10 @@ test('DB 登録受付を停止し、調査を閉じてから確認付きで再�
 	await expect(page.getByText(/PLC 書き込み受付 ・/)).toBeVisible();
 	await button('DB 登録受付を停止').click();
 	await expect(page.getByText('DB 登録受付 ・ 停止中')).toBeVisible();
+	await expect(page.locator('time[datetime="2026-12-19T00:00:00Z"]')).toBeVisible();
+	await page.getByText('用途別の実行枠と時間切れ').click();
+	await expect(page.getByRole('row', { name: '照会 3 / 8 2 件 4 件' })).toBeVisible();
+	await expect(page.getByRole('row', { name: '登録 0 / 4 0 件 1 件' })).toBeVisible();
 	await page.getByText('直近の登録結果と監査の保持状況').click();
 	await expect(page.getByRole('row').filter({ hasText: 'batch-v1' })).toContainText(
 		'結果不明 ・ timeout'
