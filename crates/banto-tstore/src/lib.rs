@@ -53,6 +53,9 @@
 //! [`writer`][]: [`writer::TsWriter`] - 追記・バッファリング・自動
 //! ローテーション。
 //!
+//! [`staged`]: 未公開の作業領域へ確定行と付随記録を一括出力する。
+//! 通常の追記と異なり、同じグループ内で記録時刻が重複したら拒否する。
+//!
 //! [`reader`][]: [`reader::TsReader`] - 1ファイル単位の最小限の読み出し
 //! （範囲クエリ・間引きは I4 の仕事）。
 //!
@@ -85,6 +88,7 @@ pub mod meta;
 pub mod place;
 pub mod reader;
 pub mod schema;
+pub mod staged;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod writer;

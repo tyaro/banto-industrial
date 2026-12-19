@@ -139,7 +139,7 @@ pub(crate) const TEST_FAIL_CREATE_KEY: &str = "__fail_create_schema__";
 /// Create every table (`tstore_meta`/`tstore_groups`/`tstore_columns` +
 /// one `samples_<n>` per group) and populate the two metadata tables, all in
 /// one transaction - `config` must already have passed [`StoreConfig::validate`]
-/// (this crate's two callers, both in `writer.rs`, always validate first).
+/// (callers in `writer.rs` and `staged.rs` validate first).
 ///
 /// #1304: 空のファイルにだけ作る。`BEGIN IMMEDIATE` で書き込みのロックを先に取り（WAL でも
 /// 書き手は 1 つだけになる。待ちは接続の busy_timeout）、同じトランザクションの中で
@@ -155,6 +155,21 @@ pub(crate) async fn create_schema(
     date: LocalDate,
     created_at_ms: i64,
 ) -> Result<SchemaInit, TstoreError> {
+    let Some(tx) = begin_schema(pool, config, config_hash, date, created_at_ms).await? else {
+        return Ok(SchemaInit::AlreadyInitialized);
+    };
+    tx.commit().await?;
+    Ok(SchemaInit::Created)
+}
+
+/// 未公開ファイルに限り、行と付随記録も同じ作成取引に含める。初期化済みなら None。
+pub(crate) async fn begin_schema(
+    pool: &SqlitePool,
+    config: &StoreConfig,
+    config_hash: &str,
+    date: LocalDate,
+    created_at_ms: i64,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Sqlite>>, TstoreError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     let has_any_object = sqlx::query("SELECT name FROM sqlite_master LIMIT 1")
@@ -163,7 +178,7 @@ pub(crate) async fn create_schema(
         .is_some();
     if has_any_object {
         tx.rollback().await?;
-        return Ok(SchemaInit::AlreadyInitialized);
+        return Ok(None);
     }
 
     sqlx::query("CREATE TABLE tstore_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -293,8 +308,7 @@ pub(crate) async fn create_schema(
         }
     }
 
-    tx.commit().await?;
-    Ok(SchemaInit::Created)
+    Ok(Some(tx))
 }
 
 /// Read a file's `tstore_meta`/`tstore_groups`/`tstore_columns` back into a
