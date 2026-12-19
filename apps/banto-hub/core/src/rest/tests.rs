@@ -6,6 +6,7 @@ mod catalog_revision;
 mod clock_read;
 mod clock_sync;
 mod common;
+mod datasets;
 mod db_resources;
 mod db_resources_live;
 mod general;

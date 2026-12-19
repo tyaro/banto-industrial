@@ -1,9 +1,11 @@
 //! 隔離 PostgreSQL 専用。検証が別接続を開くため、試験用のスキーマとロールを
 //! 準備時に一度コミットし、試験本体のアサーションに失敗しても後始末する。
 use super::common::{admin_delete, admin_post, test_env, TestEnv, CLIENT_HEADER};
+use super::datasets::{call, LIST, ROWS, SCHEMA};
 use crate::db_resources::{authorize, AuthorizationError};
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
+use axum::{extract::ConnectInfo, Extension, Router};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
@@ -65,9 +67,10 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         END;
         $setup$;
         CREATE SCHEMA {schema};
-        CREATE TABLE {schema}.recipes(rpm integer NOT NULL);
+        CREATE TABLE {schema}.recipes(product_no integer NOT NULL, speed integer NOT NULL, memo text);
+        INSERT INTO {schema}.recipes VALUES (42,800,NULL),(43,200,'first'),(43,300,'second');
         GRANT USAGE ON SCHEMA {schema} TO {role};
-        GRANT SELECT(rpm) ON {schema}.recipes TO {role};
+        GRANT SELECT(product_no,speed,memo) ON {schema}.recipes TO {role};
     "
     )))
     .execute(&mut *tx)
@@ -87,8 +90,12 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         let (status,draft)=admin_post(&env.router,"/api/db-resources",&env.admin_token,json!({
             "name":"recipes","kind":"dataset",
             "definition":{"connectionId":conn["id"],"schema":schema,"table":"recipes",
-                "allowInsecureLoopback":local,
-                "columns":[{"name":"rpm","column":"rpm","role":"output","dataType":"int32","nullable":false}]}
+                "allowInsecureLoopback":local,"mode":"zeroOrOne",
+                "columns":[
+                    {"name":"number","column":"product_no","role":"argument","dataType":"int32","nullable":false},
+                    {"name":"rpm","column":"speed","role":"output","dataType":"int32","nullable":false},
+                    {"name":"note","column":"memo","role":"output","dataType":"string","nullable":true,"maxBytes":128}
+                ]}
         })).await;
         assert_eq!(status,StatusCode::CREATED,"{draft}");
         let validated=transition(&env,&draft,"validate").await;
@@ -98,16 +105,19 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         let version=active["contractVersion"].as_str().unwrap();
         let (status,issued)=admin_post(&env.router,"/api/db-keys",&env.admin_token,json!({
             "name":"recipes-reader","expiresAt":"2099-01-01T00:00:00Z",
-            "grants":[{"resourceId":draft["id"],"contractVersion":version,"operations":["rows"]}]
+            "grants":[{"resourceId":draft["id"],"contractVersion":version,"operations":["schema","rows"]}]
         })).await;
         assert_eq!(status,StatusCode::CREATED);
         let secret=issued["secret"].as_str().unwrap();
         let access=authorize(&env.pool,secret,"recipes","rows",Some(version)).await.unwrap();
         assert_eq!(access.resource_id,draft["id"].as_i64().unwrap());
         assert_eq!(access.key_id,issued["key"]["id"].as_i64().unwrap());
+        let app=env.router.clone().layer(Extension(ConnectInfo(std::net::SocketAddr::from(([127,0,0,1],3000)))));
+        exercise_recipe(&mut pg,&app,secret,version,&schema,&role).await;
         let path=format!("/api/db-keys/{}",access.key_id);
         assert_eq!(admin_delete(&env.router,&path,&env.admin_token).await.0,StatusCode::NO_CONTENT);
         assert_eq!(authorize(&env.pool,secret,"recipes","rows",Some(version)).await.unwrap_err(),AuthorizationError::Unauthorized);
+        call(&app,Some(secret),ROWS,"{}",StatusCode::UNAUTHORIZED).await;
     }).catch_unwind().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA {schema} CASCADE; DROP ROLE {role};"
@@ -118,6 +128,80 @@ async fn postgres_saved_connection_through_db_key_revocation() {
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+async fn exercise_recipe(
+    pg: &mut PgConnection,
+    app: &Router,
+    secret: &str,
+    version: &str,
+    schema: &str,
+    role: &str,
+) {
+    let key = Some(secret);
+    assert_eq!(
+        call(app, key, LIST, "", StatusCode::OK).await,
+        json!([{"name":"recipes","contractVersion":version}])
+    );
+    let contract = call(app, key, SCHEMA, "", StatusCode::OK).await;
+    assert_eq!(
+        contract["args"],
+        json!([{"name":"number","type":"int32","nullable":false}])
+    );
+    assert_eq!(contract["columns"][1]["maxBytes"], 128);
+    assert!(!contract.to_string().contains(schema));
+    assert!(!contract.to_string().contains("product_no"));
+    let body = |number: i32| {
+        json!({"contractVersion":version,"correlationId":"live-1","args":{"number":number}})
+            .to_string()
+    };
+    assert_eq!(
+        call(app, key, ROWS, body(41), StatusCode::OK).await,
+        json!({"contractVersion":version,"rows":[],"nextCursor":null})
+    );
+    assert_eq!(
+        call(app, key, ROWS, body(42), StatusCode::OK).await,
+        json!({"contractVersion":version,"rows":[{"rpm":800,"note":null}],"nextCursor":null})
+    );
+    assert_eq!(
+        call(app, key, ROWS, body(43), StatusCode::CONFLICT).await["code"],
+        "multiple_rows"
+    );
+
+    // 試験側のロックによる待ち時間超過。解放後は新しい照会が成功する。
+    let mut lock = pg.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {schema}.recipes IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+    let timeout = call(app, key, ROWS, body(42), StatusCode::GATEWAY_TIMEOUT).await;
+    lock.rollback().await.unwrap();
+    assert_eq!(timeout["code"], "timeout");
+    call(app, key, ROWS, body(42), StatusCode::OK).await;
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE SELECT(speed) ON {schema}.recipes FROM {role}"
+    )))
+    .execute(&mut *pg)
+    .await
+    .unwrap();
+    assert_eq!(
+        call(app, key, ROWS, body(42), StatusCode::CONFLICT).await["code"],
+        "schema_changed"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT SELECT(speed) ON {schema}.recipes TO {role};
+        ALTER TABLE {schema}.recipes ALTER COLUMN speed TYPE bigint"
+    )))
+    .execute(&mut *pg)
+    .await
+    .unwrap();
+    assert_eq!(
+        call(app, key, ROWS, body(42), StatusCode::CONFLICT).await["code"],
+        "schema_changed"
+    );
 }
 
 async fn transition(env: &TestEnv, row: &Value, action: &str) -> Value {

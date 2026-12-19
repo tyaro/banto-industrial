@@ -161,6 +161,46 @@ pub struct Access {
     pub contract_version: String,
 }
 
+pub(super) struct Principal {
+    pub id: i64,
+    pub grants: Vec<Grant>,
+}
+
+impl Principal {
+    pub fn grant(&self, id: i64, version: &str, operation: &str) -> Option<&Grant> {
+        self.grants.iter().find(|g| {
+            g.resource_id == id
+                && g.contract_version == version
+                && g.operations.iter().any(|op| op == operation)
+        })
+    }
+}
+
+pub(super) async fn authenticate(
+    conn: &mut sqlx::SqliteConnection,
+    secret: &str,
+) -> Result<Principal, AuthorizationError> {
+    use AuthorizationError::*;
+    if secret.len() != 68 || !secret.starts_with("bdb_") {
+        return Err(Unauthorized);
+    }
+    let (id, raw, expiry) = sqlx::query_as::<_, (i64, String, i64)>(
+        "SELECT id,grants,expires_at FROM hub_db_keys WHERE secret_hash=? AND revoked=0",
+    )
+    .bind(Sha256::digest(secret.as_bytes()).to_vec())
+    .fetch_optional(conn)
+    .await
+    .map_err(|_| Storage)?
+    .ok_or(Unauthorized)?;
+    if expiry <= Utc::now().timestamp_millis() {
+        return Err(Unauthorized);
+    }
+    Ok(Principal {
+        id,
+        grants: serde_json::from_str(&raw).map_err(|_| Storage)?,
+    })
+}
+
 /// 受付時と実行枠取得後に呼ぶ。現在の許可を確認するまで要求版の違いを開示しない。
 pub async fn authorize(
     pool: &SqlitePool,
@@ -170,43 +210,20 @@ pub async fn authorize(
     requested_version: Option<&str>,
 ) -> Result<Access, AuthorizationError> {
     use AuthorizationError::*;
-    if secret.len() != 68 || !secret.starts_with("bdb_") {
-        return Err(Unauthorized);
-    }
-    let (key_id, raw, expiry, id, version, kind) = sqlx::query_as::<
-        _,
-        (
-            i64,
-            String,
-            i64,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
-        "SELECT k.id,k.grants,k.expires_at,r.id,r.contract_version,r.kind FROM hub_db_keys k
-        LEFT JOIN hub_db_resources r ON r.name=? AND r.active IS NOT NULL
-        WHERE k.secret_hash=? AND k.revoked=0",
+    let mut tx = pool.begin().await.map_err(|_| Storage)?;
+    let key = authenticate(&mut tx, secret).await?;
+    let (resource_id, contract_version, kind) = sqlx::query_as::<_, (i64, String, String)>(
+        "SELECT id,contract_version,kind FROM hub_db_resources WHERE name=? AND active IS NOT NULL",
     )
     .bind(name)
-    .bind(Sha256::digest(secret.as_bytes()).to_vec())
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|_| Storage)?
-    .ok_or(Unauthorized)?;
-    if expiry <= Utc::now().timestamp_millis() {
-        return Err(Unauthorized);
-    }
-    let (Some(resource_id), Some(contract_version), Some(kind)) = (id, version, kind) else {
-        return Err(Forbidden);
-    };
-    let grants: Vec<Grant> = serde_json::from_str(&raw).map_err(|_| Storage)?;
+    .ok_or(Forbidden)?;
     if !allowed(&kind, operation)
-        || !grants.iter().any(|g| {
-            g.resource_id == resource_id
-                && g.contract_version == contract_version
-                && g.operations.iter().any(|op| op == operation)
-        })
+        || key
+            .grant(resource_id, &contract_version, operation)
+            .is_none()
     {
         return Err(Forbidden);
     }
@@ -214,7 +231,7 @@ pub async fn authorize(
         return Err(ContractChanged);
     }
     Ok(Access {
-        key_id,
+        key_id: key.id,
         resource_id,
         contract_version,
     })

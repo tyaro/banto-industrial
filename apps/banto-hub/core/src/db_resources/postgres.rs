@@ -1,6 +1,7 @@
-//! 登録時の読み取り専用のカタログ照合。入力の識別子も SQL に埋め込まない。
-//! 検証済みの版でも、実行側は実際のトランザクションで再確認する。
+//! DB 資源の接続枠と読み取り専用のカタログ照合。照会時にも同一取引で再確認する。
+mod recipe;
 use super::model::{validate_definition, Column, Definition};
+pub(crate) use recipe::recipe_rows;
 use sqlx::{
     postgres::{PgConnectOptions, PgSslMode},
     Connection, PgConnection,
@@ -11,7 +12,10 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::{timeout, Instant},
+};
 
 const BUSY: &str = "DB 検証が混み合っています";
 const CATALOG_ERROR: &str = "PostgreSQL の定義と権限を確認できませんでした";
@@ -53,6 +57,77 @@ fn slots(id: i64) -> Result<Arc<Slots>, String> {
     Ok(slots)
 }
 
+impl Slots {
+    async fn reserve(
+        &self,
+        kind: &str,
+    ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'static>), &'static str> {
+        let _queued = TOTAL.waiting.try_acquire().map_err(|_| BUSY)?;
+        let _local_queue = self.waiting.try_acquire().map_err(|_| BUSY)?;
+        timeout(Duration::from_millis(500), async {
+            let local = self.for_kind(kind).acquire().await.map_err(|_| BUSY)?;
+            let global = TOTAL.for_kind(kind).acquire().await.map_err(|_| BUSY)?;
+            Ok((local, global))
+        })
+        .await
+        .map_err(|_| BUSY)?
+    }
+}
+
+async fn options_for(
+    connections: &banto_tags::PlcConnectionService,
+    definition: &Definition,
+    application: &str,
+) -> Result<PgConnectOptions, String> {
+    let (conn, rows) = connections
+        .get_with_secret_rows(definition.connection_id)
+        .await
+        .map_err(|_| "接続設定を読み取れません")?;
+    if conn.protocol != "postgres" || !conn.enabled || conn.simulation {
+        return Err("有効な PostgreSQL の実接続を指定してください".into());
+    }
+    let host = conn.setting_str("host").unwrap_or_default();
+    let mode = ssl_mode(host, definition.allow_insecure_loopback)?;
+    let port = conn
+        .setting_i64("port")
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .ok_or("ポート番号が不正です")?;
+    let user = conn
+        .setting_str("username")
+        .filter(|v| !v.is_empty())
+        .ok_or("DB ユーザーを指定してください")?;
+    let db = conn
+        .setting_str("database")
+        .filter(|v| !v.is_empty())
+        .ok_or("DB 名を指定してください")?;
+    let password = crate::secrets::open_connection_secret(
+        &crate::secrets::ConnectionSecrets::platform_default(),
+        &conn,
+        banto_tags::PASSWORD_KEY,
+        &rows,
+    )
+    .map_err(|_| "接続のパスワードを開けません")?
+    .unwrap_or_default();
+    // SQLx の環境変数で接続先を差し替えない。特に開発用の平文接続は IP と接続先の両方を固定する。
+    if std::env::var_os("PGHOSTADDR").is_some() {
+        return Err("DB 検証では PGHOSTADDR の指定を外してください".into());
+    }
+    Ok(PgConnectOptions::new_without_pgpass()
+        .host(host)
+        .port(port)
+        .database(db)
+        .username(user)
+        .password(&password)
+        .application_name(application)
+        .ssl_mode(mode)
+        .options([
+            ("default_transaction_read_only", "on"),
+            ("statement_timeout", "3000ms"),
+            ("lock_timeout", "500ms"),
+            ("search_path", "pg_catalog"),
+        ]))
+}
 /// Source と別の枠を使う。呼出し中の SQLite の書込ロックは不要。
 pub async fn validate_postgres(
     connections: &banto_tags::PlcConnectionService,
@@ -62,65 +137,8 @@ pub async fn validate_postgres(
     validate_definition(kind, definition)?;
     timeout(Duration::from_secs(5), async {
         let local = slots(definition.connection_id)?;
-        let queued = TOTAL.waiting.try_acquire().map_err(|_| BUSY)?;
-        let local_queue = local.waiting.try_acquire().map_err(|_| BUSY)?;
-        let (_per_connection, _total) = timeout(Duration::from_millis(500), async {
-            let a = local.for_kind(kind).acquire().await.map_err(|_| BUSY)?;
-            let b = TOTAL.for_kind(kind).acquire().await.map_err(|_| BUSY)?;
-            Ok::<_, &str>((a, b))
-        })
-        .await
-        .map_err(|_| BUSY)??;
-        drop((queued, local_queue));
-
-        let (conn, rows) = connections
-            .get_with_secret_rows(definition.connection_id)
-            .await
-            .map_err(|_| "接続設定を読み取れません")?;
-        if conn.protocol != "postgres" || !conn.enabled || conn.simulation {
-            return Err("有効な PostgreSQL の実接続を指定してください".into());
-        }
-        let host = conn.setting_str("host").unwrap_or_default();
-        let mode = ssl_mode(host, definition.allow_insecure_loopback)?;
-        let port = conn
-            .setting_i64("port")
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p > 0)
-            .ok_or("ポート番号が不正です")?;
-        let user = conn
-            .setting_str("username")
-            .filter(|v| !v.is_empty())
-            .ok_or("DB ユーザーを指定してください")?;
-        let db = conn
-            .setting_str("database")
-            .filter(|v| !v.is_empty())
-            .ok_or("DB 名を指定してください")?;
-        let password = crate::secrets::open_connection_secret(
-            &crate::secrets::ConnectionSecrets::platform_default(),
-            &conn,
-            banto_tags::PASSWORD_KEY,
-            &rows,
-        )
-        .map_err(|_| "接続のパスワードを開けません")?
-        .unwrap_or_default();
-        // SQLx の環境変数で接続先を差し替えない。特に開発用の平文接続は IP と接続先の両方を固定する。
-        if std::env::var_os("PGHOSTADDR").is_some() {
-            return Err("DB 検証では PGHOSTADDR の指定を外してください".into());
-        }
-        let options = PgConnectOptions::new_without_pgpass()
-            .host(host)
-            .port(port)
-            .database(db)
-            .username(user)
-            .password(&password)
-            .application_name("banto-hub-db-validate")
-            .ssl_mode(mode)
-            .options([
-                ("default_transaction_read_only", "on"),
-                ("statement_timeout", "3000ms"),
-                ("lock_timeout", "500ms"),
-                ("search_path", "pg_catalog"),
-            ]);
+        let _slots = local.reserve(kind).await?;
+        let options = options_for(connections, definition, "banto-hub-db-validate").await?;
         let mut pg = timeout(Duration::from_secs(1), PgConnection::connect_with(&options))
             .await
             .map_err(|_| "DB 接続が時間切れです")?
@@ -188,7 +206,58 @@ impl Attribute {
     }
 }
 
+enum CatalogError {
+    Mismatch(String),
+    Query(sqlx::Error),
+    Deadline,
+}
+impl From<&str> for CatalogError {
+    fn from(message: &str) -> Self {
+        Self::Mismatch(message.to_owned())
+    }
+}
+impl From<String> for CatalogError {
+    fn from(message: String) -> Self {
+        Self::Mismatch(message)
+    }
+}
+
 async fn check_catalog(pg: &mut PgConnection, kind: &str, d: &Definition) -> Result<(), String> {
+    inspect(pg, kind, d, None).await.map_err(|e| match e {
+        CatalogError::Mismatch(message) => message,
+        _ => CATALOG_ERROR.into(),
+    })
+}
+
+// 0 は PostgreSQL で無制限。1 ms に満たない場合は次の文を開始しない。
+async fn statement_budget(
+    pg: &mut PgConnection,
+    deadline: Option<Instant>,
+) -> Result<(), CatalogError> {
+    if let Some(end) = deadline {
+        let ms = end
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(3000);
+        if ms == 0 {
+            return Err(CatalogError::Deadline);
+        }
+        sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+            .bind(ms.to_string())
+            .execute(pg)
+            .await
+            .map_err(CatalogError::Query)?;
+    }
+    Ok(())
+}
+
+async fn inspect(
+    pg: &mut PgConnection,
+    kind: &str,
+    d: &Definition,
+    deadline: Option<Instant>,
+) -> Result<(), CatalogError> {
+    statement_budget(pg, deadline).await?;
     let command = kind == "command";
     let row:Option<(i64,String,bool,bool,bool)>=sqlx::query_as(
         "SELECT c.oid::bigint, c.relkind::text, has_schema_privilege(n.oid,'USAGE'),
@@ -197,7 +266,7 @@ async fn check_catalog(pg: &mut PgConnection, kind: &str, d: &Definition) -> Res
          OR EXISTS (SELECT FROM pg_rewrite r WHERE r.ev_class=c.oid)
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname::text=$1 AND c.relname::text=$2")
-        .bind(&d.schema).bind(&d.table).fetch_optional(&mut *pg).await.map_err(|_|CATALOG_ERROR)?;
+        .bind(&d.schema).bind(&d.table).fetch_optional(&mut *pg).await.map_err(CatalogError::Query)?;
     let (oid, relkind, usage, owner, unsafe_insert) =
         row.ok_or("指定した表またはビューがありません")?;
     if !usage || owner {
@@ -212,6 +281,7 @@ async fn check_catalog(pg: &mut PgConnection, kind: &str, d: &Definition) -> Res
     if !command && !view && relkind != "r" && relkind != "p" {
         return Err("照会には表またはビューを指定してください".into());
     }
+    statement_budget(pg, deadline).await?;
     let attrs:Vec<Attribute>=sqlx::query_as(
         "SELECT a.attname::text AS name, COALESCE(t.typname::text,'') AS type_name, a.atttypmod AS modifier,
                 a.attnotnull AS not_null, a.attgenerated='' AND a.attidentity<>'a' AS writable,
@@ -219,7 +289,7 @@ async fn check_catalog(pg: &mut PgConnection, kind: &str, d: &Definition) -> Res
                 has_column_privilege(a.attrelid,a.attnum,$2::text) AS permitted
          FROM pg_attribute a LEFT JOIN pg_type t ON t.oid=a.atttypid AND t.typnamespace='pg_catalog'::regnamespace
          WHERE a.attrelid=$1::bigint::oid AND a.attnum>0 AND NOT a.attisdropped")
-        .bind(oid).bind(if command {"INSERT"} else {"SELECT"}).fetch_all(&mut *pg).await.map_err(|_|CATALOG_ERROR)?;
+        .bind(oid).bind(if command {"INSERT"} else {"SELECT"}).fetch_all(&mut *pg).await.map_err(CatalogError::Query)?;
     for col in &d.columns {
         let attr = attrs
             .iter()
@@ -232,10 +302,7 @@ async fn check_catalog(pg: &mut PgConnection, kind: &str, d: &Definition) -> Res
             return Err("自動生成列には登録できません".into());
         }
         if !attr.matches(col) || (!view && attr.not_null == col.nullable) {
-            return Err(format!(
-                "{} の型または NULL 条件が登録内容と異なります",
-                col.name
-            ));
+            return Err(format!("{} の型または NULL 条件が登録内容と異なります", col.name).into());
         }
     }
     if !command {
@@ -262,7 +329,7 @@ async fn check_catalog(pg: &mut PgConnection, kind: &str, d: &Definition) -> Res
     .bind(physical("batchId"))
     .fetch_one(&mut *pg)
     .await
-    .map_err(|_| CATALOG_ERROR)?;
+    .map_err(CatalogError::Query)?;
     if !unique {
         return Err("記録名とバッチ識別子だけの遅延不可の一意制約を指定してください".into());
     }

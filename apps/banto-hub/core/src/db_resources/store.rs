@@ -17,6 +17,7 @@ pub struct Resource {
     pub active_version: Option<i64>,
     /// 下書きが別の接続を参照していても、有効版が保護する接続を返す。
     pub active_connection_id: Option<i64>,
+    pub active_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -45,6 +46,7 @@ struct Row {
     draft: i64,
     active: Option<i64>,
     active_connection_id: Option<i64>,
+    active_mode: Option<String>,
 }
 impl Row {
     fn resource(self) -> Result<Resource, Error> {
@@ -59,11 +61,12 @@ impl Row {
             draft_version: self.draft,
             active_version: self.active,
             active_connection_id: self.active_connection_id,
+            active_mode: self.active_mode,
         })
     }
 }
 const SELECT: &str = "SELECT r.id,r.name,r.kind,r.generation,r.contract_version,r.draft,r.active,
- v.definition,v.validated,a.connection_id AS active_connection_id
+ v.definition,v.validated,a.connection_id AS active_connection_id,json_extract(a.definition,'$.mode') AS active_mode
  FROM hub_db_resources r JOIN hub_db_resource_versions v ON v.resource_id=r.id AND v.version=r.draft
  LEFT JOIN hub_db_resource_versions a ON a.resource_id=r.id AND a.version=r.active";
 
@@ -314,6 +317,7 @@ pub async fn activate(
     id: i64,
     generation: i64,
 ) -> Result<Resource, Error> {
+    let _switch = super::dataset::switch(pool, id, generation).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let r = get_in(&mut tx, id).await?;
     check_generation(&r, generation)?;
@@ -344,6 +348,7 @@ pub async fn disable(
     id: i64,
     generation: i64,
 ) -> Result<Resource, Error> {
+    let _switch = super::dataset::switch(pool, id, generation).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let r = get_in(&mut tx, id).await?;
     check_generation(&r, generation)?;

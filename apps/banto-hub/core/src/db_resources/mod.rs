@@ -2,6 +2,7 @@
 //! 変換しない。外部 DB の検証中に Hub の書込ロックを保持しない。
 //! docs/hub/db-resources-design.md §3, §4
 
+mod dataset;
 mod keys;
 pub mod model;
 pub mod postgres;
@@ -9,6 +10,9 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use dataset::{
+    dataset_list, dataset_rejected, dataset_rows, dataset_schema, DatasetError,
+};
 pub use keys::*;
 pub use model::{validate_definition, Column, Definition};
 pub use postgres::validate_postgres;

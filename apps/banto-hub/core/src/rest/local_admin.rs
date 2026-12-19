@@ -165,6 +165,9 @@ async fn restrict_lan(
             | "/api/v1/swagger-ui/"
             | "/api/v1/swagger-ui/{*rest}",
         ) => {}
+        // DB 照会は専用キーと TLS を経路内で別途確認する。管理経路は開けない。
+        (&Method::GET, "/api/v1/datasets" | "/api/v1/datasets/{name}/schema")
+        | (&Method::POST, "/api/v1/datasets/{name}/rows") => {}
         // 取込は専用の認証がもともと API キーのみを許可する。
         (&Method::GET, "/api/v1/ingest/{id}/stream")
         | (&Method::POST, "/api/v1/ingest/{id}/values") => {}

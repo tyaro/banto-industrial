@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-async fn pool() -> SqlitePool {
+pub(super) async fn pool() -> SqlitePool {
     let db = crate::db::init_db_memory().await.unwrap();
     sqlx::query("INSERT INTO plc_connections(id,name,protocol) VALUES (901,'test-db','postgres')")
         .execute(&db)
@@ -10,7 +10,7 @@ async fn pool() -> SqlitePool {
     db
 }
 
-fn dataset() -> CreateResource {
+pub(super) fn dataset() -> CreateResource {
     serde_json::from_value(json!({"kind":"dataset","name":"recipe","definition":{
         "connectionId":901,"schema":"public","table":"recipes","columns":[
             {"name":"rpm","column":"rpm","dataType":"int32","nullable":false,"role":"output"}
@@ -31,14 +31,14 @@ fn command() -> CreateResource {
 }
 
 // ここでは外部 DB に接続せず、検証結果の受取りから確認する。
-async fn publish(db: &SqlitePool, r: Resource) -> Resource {
+pub(super) async fn publish(db: &SqlitePool, r: Resource) -> Resource {
     let r = store::finish_validation(db, "admin", r.id, r.generation, Ok(()))
         .await
         .unwrap();
     activate(db, "admin", r.id, r.generation).await.unwrap()
 }
 
-fn grant(r: &Resource, op: &str) -> IssueKey {
+pub(super) fn grant(r: &Resource, op: &str) -> IssueKey {
     IssueKey {
         name: "line".into(),
         expires_at: "2099-01-01T00:00:00Z".into(),

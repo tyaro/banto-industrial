@@ -9,6 +9,9 @@ pub struct Definition {
     pub schema: String,
     pub table: String,
     pub columns: Vec<Column>,
+    /// 旧定義の引数から実行方式を推測しない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub record_name: Option<String>,
     pub unique_constraint: Option<String>,
     /// 開発用。接続先がループバック IP の場合にだけ許可する。
@@ -68,6 +71,20 @@ pub fn validate_definition(kind: &str, definition: &Definition) -> Result<(), St
     };
     if d.columns.len() > if command { 259 } else { 456 } {
         return Err("列の数が上限を超えています".into());
+    }
+    if let Some(mode) = d.mode.as_deref() {
+        if command || mode != "zeroOrOne" {
+            return Err("mode は Dataset の zeroOrOne のみ指定できます".into());
+        }
+        let mut arguments = d.columns.iter().filter(|c| c.role == "argument");
+        if !arguments.next().is_some_and(|c| {
+            !c.nullable && matches!(c.data_type.as_str(), "int16" | "int32" | "int64" | "string")
+        }) || arguments.next().is_some()
+        {
+            return Err(
+                "zeroOrOne は NULL 不可の整数または文字列の引数を 1 列指定してください".into(),
+            );
+        }
     }
     if command {
         if !d.unique_constraint.as_deref().is_some_and(identifier) {
