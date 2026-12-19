@@ -1,0 +1,209 @@
+//! バッチ登録。再送・暗黙の再試行を行わず、COMMIT の前後で失敗の扱いを分ける。
+mod params;
+use super::{inspect, options_for, slots, statement_budget, CatalogError, Column, Definition};
+use crate::db_resources::CommandError as Error;
+use serde_json::Value;
+use sqlx::{
+    postgres::{PgDatabaseError, PgSeverity},
+    AssertSqlSafe, ConnectOptions, Connection, Executor, PgConnection, SqlSafeStr, Statement,
+};
+use std::{future::Future, time::Duration};
+use tokio::{
+    sync::oneshot,
+    time::{timeout, timeout_at, Instant},
+};
+
+pub(crate) fn validate(d: &Definition, body: &Value) -> bool {
+    params::parse(d, body).is_some()
+}
+
+pub(crate) async fn execute<Fut>(
+    connections: &banto_tags::PlcConnectionService,
+    d: &Definition,
+    body: &Value,
+    deadline: Instant,
+    mut cancelled: oneshot::Receiver<()>,
+    recheck: impl Fn() -> Fut + Send + Sync,
+) -> Result<(), Error>
+where
+    Fut: Future<Output = Result<(), Error>> + Send,
+{
+    let params = params::parse(d, body).ok_or(Error::Invalid)?;
+    let local = slots(d.connection_id).map_err(|_| Error::Busy)?;
+    let connect = async {
+        let permits = local.reserve("command").await.map_err(|_| Error::Busy)?;
+        let pg = timeout(Duration::from_secs(1), async {
+            let options = options_for(connections, d, "banto-hub-command")
+                .await
+                .map_err(|_| Error::Storage)?
+                .disable_statement_logging();
+            recheck().await?;
+            PgConnection::connect_with(&options).await.map_err(db_error)
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        recheck().await?;
+        Ok::<_, Error>((permits, pg))
+    };
+    let (_permits, mut pg) = tokio::select! {
+        biased;
+        _=&mut cancelled=>return Err(Error::Timeout),
+        result=timeout_at(deadline,connect)=>result.map_err(|_|Error::Timeout)??,
+    };
+    transaction(&mut pg, d, params, deadline, cancelled).await
+}
+
+async fn transaction(
+    pg: &mut PgConnection,
+    d: &Definition,
+    params: params::Params<'_>,
+    deadline: Instant,
+    mut cancelled: oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    // default_transaction_read_only を変えるのはこの 1 取引だけ。
+    let mut tx = timeout_at(
+        deadline,
+        pg.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"),
+    )
+    .await
+    .map_err(|_| Error::Timeout)?
+    .map_err(db_error)?;
+    let result = tokio::select! {
+        biased;
+        _=&mut cancelled=>Err(Error::Timeout),
+        _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
+        result=insert(&mut tx,d,params,deadline)=>result,
+    };
+    // 実行中の文の終了・後始末まで枠を保持する。通信が戻らなければ操作専用の接続を破棄。
+    let cleanup = deadline + Duration::from_secs(4);
+    if let Err(reason) = result.and_then(|_| {
+        if Instant::now() >= deadline
+            || !matches!(
+                cancelled.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            )
+        {
+            Err(Error::Timeout)
+        } else {
+            Ok(())
+        }
+    }) {
+        timeout_at(cleanup, tx.rollback())
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(db_error)?;
+        return Err(reason);
+    }
+    // ここから先はクライアントの切断で待機を取りやめない。
+    timeout_at(cleanup, tx.commit())
+        .await
+        .map_err(|_| Error::UnknownTimeout)?
+        .map_err(commit_error)
+}
+
+fn commit_error(e: sqlx::Error) -> Error {
+    if let sqlx::Error::Database(ref db) = e {
+        // 遅延制約違反・直列化失敗等はサーバーが取引の失敗を明示した場合だけ確定。
+        if let Some(pg) = db.try_downcast_ref::<PgDatabaseError>() {
+            if pg.severity() == PgSeverity::Error
+                && !pg.code().starts_with("08")
+                && pg.code() != "40003"
+            {
+                return db_error(e);
+            }
+        }
+    }
+    Error::Unknown
+}
+
+fn db_error(e: sqlx::Error) -> Error {
+    match e.as_database_error().and_then(|db| db.code()).as_deref() {
+        Some("55P03" | "57014") => Error::Timeout,
+        Some(
+            "42501" | "42P01" | "42703" | "3F000" | "42883" | "42804" | "42704" | "42P10" | "42809",
+        ) => Error::SchemaChanged,
+        // 23505 は別の一意制約違反。指定制約での重複とみなさない。
+        _ => Error::Database,
+    }
+}
+fn catalog_error(e: CatalogError) -> Error {
+    match e {
+        CatalogError::Mismatch(_) => Error::SchemaChanged,
+        CatalogError::Deadline => Error::Timeout,
+        CatalogError::Query(e) => db_error(e),
+    }
+}
+
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn statement(d: &Definition) -> Result<sqlx::SqlStr, Error> {
+    let columns = d
+        .columns
+        .iter()
+        .map(|c| quote(&c.column))
+        .collect::<Vec<_>>();
+    let mut placeholders = Vec::with_capacity(columns.len());
+    for (i, c) in d.columns.iter().enumerate() {
+        // パラメーターを text としてバインドし、検査済みの値を指定の PostgreSQL 型へ変換。
+        let ty = match c.data_type.as_str() {
+            "string" => "text",
+            "decimal" => "numeric",
+            "timestamp" => "timestamptz",
+            "bool" => "bool",
+            "int16" => "int2",
+            "int32" => "int4",
+            "int64" => "int8",
+            "float32" => "float4",
+            "float64" => "float8",
+            _ => return Err(Error::SchemaChanged),
+        };
+        placeholders.push(format!("${}::text::{ty}", i + 1));
+    }
+    let constraint = d.unique_constraint.as_deref().ok_or(Error::SchemaChanged)?;
+    Ok(AssertSqlSafe(format!(
+        "INSERT INTO {}.{} ({}) VALUES ({}) ON CONFLICT ON CONSTRAINT {} DO NOTHING RETURNING 1",
+        quote(&d.schema),
+        quote(&d.table),
+        columns.join(","),
+        placeholders.join(","),
+        quote(constraint)
+    ))
+    .into_sql_str())
+}
+
+async fn insert(
+    pg: &mut PgConnection,
+    d: &Definition,
+    params: params::Params<'_>,
+    deadline: Instant,
+) -> Result<(), Error> {
+    statement_budget(pg, Some(deadline))
+        .await
+        .map_err(catalog_error)?;
+    // LOCK TABLE は表単位の権限が必要。Parse/Describe で INSERT の RowExclusiveLock を
+    // 先に取り、列権限だけで同じ取引中の DDL を防ぐ。ここではまだ実行しない。
+    let prepared = pg.prepare(statement(d)?).await.map_err(db_error)?;
+    inspect(pg, "command", d, Some(deadline))
+        .await
+        .map_err(catalog_error)?;
+    let mut query = prepared.query();
+    for p in &params {
+        query = query.bind(p.as_deref());
+    }
+    statement_budget(pg, Some(deadline))
+        .await
+        .map_err(catalog_error)?;
+    let result = query.fetch_all(&mut *pg).await.map_err(db_error)?;
+    match result.len() {
+        0 => Err(Error::Duplicate),
+        1 => statement_budget(pg, Some(deadline))
+            .await
+            .map_err(catalog_error),
+        _ => Err(Error::Database),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -87,6 +87,11 @@ async fn postgres_resource_catalog_never_writes() {
         SET LOCAL ROLE hub_db_probe_client;
     ").execute(&mut *tx).await.unwrap();
     let mut d = batch();
+    assert!(check_catalog(&mut tx, "command", &d)
+        .await
+        .unwrap_err()
+        .contains("SELECT"));
+    sqlx::raw_sql("RESET ROLE; GRANT SELECT(record,batch) ON hub_db_probe_fixture.batches TO hub_db_probe_client; SET LOCAL ROLE hub_db_probe_client;").execute(&mut *tx).await.unwrap();
     check_catalog(&mut tx, "command", &d).await.unwrap();
     d.unique_constraint = Some("other_key".into());
     assert!(check_catalog(&mut tx, "command", &d)
@@ -111,7 +116,7 @@ async fn postgres_resource_catalog_never_writes() {
     read.record_name = None;
     read.unique_constraint = None;
     check_catalog(&mut tx, "dataset", &read).await.unwrap();
-    read.columns[0].column = "batch".into();
+    read.columns[0].column = "extra".into();
     assert!(check_catalog(&mut tx, "dataset", &read)
         .await
         .unwrap_err()

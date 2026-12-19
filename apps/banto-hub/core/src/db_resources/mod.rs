@@ -2,6 +2,7 @@
 //! 変換しない。外部 DB の検証中に Hub の書込ロックを保持しない。
 //! docs/hub/db-resources-design.md §3, §4
 
+mod command;
 mod dataset;
 mod keys;
 pub mod model;
@@ -10,6 +11,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use command::*;
 pub(crate) use dataset::{
     dataset_list, dataset_rejected, dataset_rows, dataset_schema, DatasetError,
 };

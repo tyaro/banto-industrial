@@ -196,8 +196,10 @@ pub(crate) use settings::{
 mod api_keys;
 mod collection_control;
 mod datasets;
+mod db_access;
+mod db_commands;
 mod db_resources;
-pub(crate) use datasets::DatasetTls;
+pub(crate) use db_access::DatasetTls;
 mod write_audit;
 mod write_control;
 use api_keys::api_keys_router;
@@ -1010,8 +1012,8 @@ fn api_router_with_controller_mode(
         .layer(middleware::from_fn(require_banto_client_header));
 
     admin
-        // DB 照会は専用の Bearer キーだけ。セッションとタグ API の認証は通さない。
-        .merge(datasets::router(manager.clone()))
+        // DB 照会・登録は専用の Bearer キーだけ。セッションとタグ API の認証は通さない。
+        .merge(db_access::router(manager.clone()))
         // `admin_tag_stream_router`（`/api/tag-stream`）は意図的に上の
         // `admin`（CSRF レイヤー適用済み）へ`tag_space_router`と同じ形で
         // `.merge()`する - CSRF レイヤーの**外側**に置く必要がある理由は

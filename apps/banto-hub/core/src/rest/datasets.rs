@@ -1,134 +1,22 @@
-//! #1581: レシピ照会専用の HTTP 境界。DB 操作の認証・認可・監査は
-//! db_resources に統一し、セッションやタグ用キーへの切替を行わない。
+//! #1581: レシピ照会の公開 API。HTTP 境界は登録と共通。
+use super::db_access::{Input, MAX_RESULT};
 use super::{
-    bearer_token, get, middleware, post, Arc, CollectorManager, Extension, IntoResponse, Json,
-    Path, Response, Router, State, StatusCode,
+    get, post, Arc, CollectorManager, Extension, IntoResponse, Json, Path, Response, Router, State,
+    StatusCode,
 };
 use crate::db_resources::{self as db, DatasetError};
-use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::rejection::PathRejection;
-use axum::extract::{ConnectInfo, MatchedPath, Request};
-use axum::http::{header, HeaderValue, Method};
+use axum::http::header;
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
-use tokio::time::{timeout_at, Instant};
+use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
-const MAX_REQUEST: usize = 1024 * 1024;
-const MAX_RESULT: usize = 4 * 1024 * 1024;
-
-/// 実際の TLS 待受だけが付与する。Host と転送ヘッダーは使わない。
-#[derive(Clone, Copy)]
-pub(crate) struct DatasetTls;
-
-#[derive(Clone)]
-struct Input {
-    secret: String,
-    body: Bytes,
-    deadline: Instant,
-}
-
-pub(super) fn router(manager: Arc<CollectorManager>) -> Router {
+pub(super) fn routes() -> Router<Arc<CollectorManager>> {
     Router::new()
         .route("/api/v1/datasets", get(list_datasets))
         .route("/api/v1/datasets/{name}/schema", get(dataset_schema))
         .route("/api/v1/datasets/{name}/rows", post(dataset_rows))
-        .layer(middleware::from_fn_with_state(manager.pool(), boundary))
-        .with_state(manager)
-}
-
-async fn boundary(
-    State(pool): State<sqlx::SqlitePool>,
-    request: Request,
-    next: middleware::Next,
-) -> Response {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut response = timeout_at(deadline, dispatch(&pool, request, next, deadline))
-        .await
-        .unwrap_or_else(|_| error_response(DatasetError::Timeout));
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-async fn dispatch(
-    pool: &sqlx::SqlitePool,
-    request: Request,
-    next: middleware::Next,
-    deadline: Instant,
-) -> Response {
-    let (mut parts, body) = request.into_parts();
-    let action = match parts
-        .extensions
-        .get::<MatchedPath>()
-        .map(MatchedPath::as_str)
-    {
-        Some("/api/v1/datasets") => "list",
-        Some("/api/v1/datasets/{name}/schema") => "schema",
-        Some("/api/v1/datasets/{name}/rows") => "rows",
-        _ => return failure(StatusCode::NOT_FOUND, "not_found"),
-    };
-    let loopback = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|peer| banto_server::is_loopback_peer(peer.0));
-    if !loopback && parts.extensions.get::<DatasetTls>().is_none() {
-        return rejected(pool, action, StatusCode::FORBIDDEN, "https_required").await;
-    }
-    // axum の GET に付随する HEAD も契約外。
-    let expected = if action == "rows" {
-        Method::POST
-    } else {
-        Method::GET
-    };
-    if parts.method != expected {
-        return rejected(
-            pool,
-            action,
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-        )
-        .await;
-    }
-    let Some(secret) = bearer_token(&parts.headers)
-        .filter(|s| {
-            s.starts_with("bdb_")
-                && s.len() == 68
-                && parts.headers.get_all(header::AUTHORIZATION).iter().count() == 1
-        })
-        .map(str::to_owned)
-    else {
-        return rejected(pool, action, StatusCode::UNAUTHORIZED, "unauthorized").await;
-    };
-    // serde の Value へ変換すると重複キーが失われる。受信バイトをそのまま渡す。
-    let Ok(body) = to_bytes(body, MAX_REQUEST).await else {
-        return rejected(
-            pool,
-            action,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request_too_large",
-        )
-        .await;
-    };
-    parts.extensions.insert(Input {
-        secret,
-        body,
-        deadline,
-    });
-    next.run(Request::from_parts(parts, Body::empty())).await
-}
-
-async fn rejected(
-    pool: &sqlx::SqlitePool,
-    action: &str,
-    status: StatusCode,
-    code: &'static str,
-) -> Response {
-    // 監査障害でも認証拒否を維持する。
-    let _ = db::dataset_rejected(pool, action, code).await;
-    failure(status, code)
 }
 
 #[derive(Serialize, ToSchema)]

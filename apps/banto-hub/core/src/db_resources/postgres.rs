@@ -1,4 +1,5 @@
 //! DB 資源の接続枠と読み取り専用のカタログ照合。照会時にも同一取引で再確認する。
+pub(crate) mod command;
 mod recipe;
 use super::model::{validate_definition, Column, Definition};
 pub(crate) use recipe::recipe_rows;
@@ -184,6 +185,7 @@ struct Attribute {
     writable: bool,
     required: bool,
     permitted: bool,
+    readable: bool,
 }
 impl Attribute {
     fn matches(&self, c: &Column) -> bool {
@@ -291,7 +293,8 @@ async fn inspect(
         "SELECT a.attname::text AS name, COALESCE(t.typname::text,'') AS type_name, a.atttypmod AS modifier,
                 a.attnotnull AS not_null, a.attgenerated='' AND a.attidentity<>'a' AS writable,
                 a.attnotnull AND NOT a.atthasdef AND a.attidentity='' AND a.attgenerated='' AS required,
-                has_column_privilege(a.attrelid,a.attnum,$2::text) AS permitted
+                has_column_privilege(a.attrelid,a.attnum,$2::text) AS permitted,
+                has_column_privilege(a.attrelid,a.attnum,'SELECT') AS readable
          FROM pg_attribute a LEFT JOIN pg_type t ON t.oid=a.atttypid AND t.typnamespace='pg_catalog'::regnamespace
          WHERE a.attrelid=$1::bigint::oid AND a.attnum>0 AND NOT a.attisdropped")
         .bind(oid).bind(if command {"INSERT"} else {"SELECT"}).fetch_all(&mut *pg).await.map_err(CatalogError::Query)?;
@@ -302,6 +305,10 @@ async fn inspect(
             .ok_or("対象列がないか、未対応の型です")?;
         if !attr.permitted {
             return Err("対象列の権限がありません".into());
+        }
+        // ON CONFLICT ON CONSTRAINT は衝突判定に使う両列の SELECT も要求する。
+        if command && matches!(col.role.as_str(), "recordName" | "batchId") && !attr.readable {
+            return Err("記録名とバッチ識別子の両列に SELECT 権限が必要です".into());
         }
         if command && !attr.writable {
             return Err("自動生成列には登録できません".into());
@@ -320,6 +327,7 @@ async fn inspect(
         return Err("値の指定が必要な列が不足しています".into());
     }
     let physical = |role: &str| d.columns.iter().find(|c| c.role == role).map(|c| &c.column);
+    statement_budget(pg, deadline).await?;
     let unique: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM pg_constraint c
          JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attname::text=$3
