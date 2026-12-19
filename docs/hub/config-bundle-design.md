@@ -63,7 +63,8 @@ LEAPS が案件設定から **Hub 1 台分** の必要な設定を作り、管�
 			"connection": "line1",
 			"address": "ZR100000",
 			"wordCount": 320016,
-			"writable": true
+			"writable": true,
+			"timing": { "deadlineMs": 1000, "reserveMs": 300, "stepMs": 50 }
 		}
 	]
 }
