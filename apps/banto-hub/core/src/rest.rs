@@ -195,6 +195,7 @@ pub(crate) use settings::{
 // re-export して保つ（`crate::mcp` が使う）。
 mod api_keys;
 mod collection_control;
+mod config_bundle;
 mod datasets;
 mod db_access;
 mod db_commands;
@@ -809,6 +810,8 @@ fn api_router_with_controller_mode(
     profile_id: String,
 ) -> Router {
     let local_admin_state = local_admin.state();
+    let bundle_admin =
+        config_bundle::Admin::new(manager.clone(), controller.clone(), events.clone());
     // T19 S3-b（docs/hub/banto-hub-t19-design.md §3.9、UX-46）: 1プロセスにつき
     // 1個だけ構築し、`admin_status_router`・`admin_tag_stream_router`・
     // `tag_space_router`の3者へ同じ `Arc` を配る - `mqtt`/`write_control`
@@ -883,6 +886,11 @@ fn api_router_with_controller_mode(
             auth.clone(),
             audit.clone(),
         ))
+        .merge(config_bundle::router(
+            bundle_admin.clone(),
+            auth.clone(),
+            audit.clone(),
+        ))
         .merge(word_block_admin::router(
             manager.clone(),
             controller.clone(),
@@ -947,6 +955,7 @@ fn api_router_with_controller_mode(
             events.clone(),
         ))
         .merge(collection_control_router(
+            bundle_admin,
             controller.clone(),
             audit.clone(),
             auth.clone(),
@@ -1139,7 +1148,7 @@ fn api_router_with_controller_mode(
             auth.clone(),
         ))
         .merge(tag_space_router(
-            manager,
+            manager.clone(),
             controller,
             auth,
             api_keys,
@@ -1152,6 +1161,38 @@ fn api_router_with_controller_mode(
             sink_status,
         ))
         .merge(openapi_router(profile_id))
+        .layer(middleware::from_fn_with_state(
+            manager,
+            guard_bundle_recovery,
+        ))
+}
+
+/// #1584 管理者がログインして確認・復旧できる経路を維持する。
+/// 通過済みの編集と競合する場合にも DB のガードが構成変更を拒否する。
+async fn guard_bundle_recovery(
+    State(manager): State<Arc<CollectorManager>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if manager.bundle_pending() {
+        let path = req.uri().path();
+        let recovery = path.starts_with("/api/auth/")
+            || matches!(
+                path,
+                "/api/config-bundle"
+                    | "/api/config-bundle/correction"
+                    | "/api/collection/reapply"
+                    | "/api/collection/stop"
+            );
+        let read_admin = req.method() == Method::GET
+            && path.starts_with("/api/")
+            && !path.starts_with("/api/v1/")
+            && !req.headers().contains_key("upgrade");
+        if !recovery && !read_admin {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({"kind":"reflectionPending","message":"設定の再反映が必要です"}))).into_response();
+        }
+    }
+    next.run(req).await
 }
 
 /// Run the collector/computed preflight against a registry snapshot read from

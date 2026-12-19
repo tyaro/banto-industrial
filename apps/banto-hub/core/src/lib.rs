@@ -233,6 +233,7 @@ pub mod broker_glue;
 pub mod clock_read;
 pub mod clock_sync;
 pub mod computed;
+pub mod config_bundle;
 pub mod controller;
 pub mod db;
 pub mod db_resources;

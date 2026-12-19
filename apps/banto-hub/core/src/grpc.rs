@@ -228,6 +228,9 @@ async fn to_proto_event(
         None => None,
     };
     let view = manager.published(Route::Grpc);
+    if manager.bundle_pending() || view.revision() != manager.revision() {
+        return None;
+    }
     let map = view.as_map();
     let restricted = map.restricted();
     if restricted && !map.event_visible(event.tag_key.as_deref()) {
@@ -625,6 +628,9 @@ impl GrpcService {
                 // comment「read のタグ単位化」参照)。
                 if require == RequireScope::Read && !ctx.has_any_read() {
                     return Err(Status::permission_denied("read スコープが必要です"));
+                }
+                if self.manager.bundle_pending() {
+                    return Err(Status::unavailable("設定の再反映が必要です"));
                 }
                 if let Err(err) = self
                     .api_keys

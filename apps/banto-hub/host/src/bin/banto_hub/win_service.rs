@@ -1252,13 +1252,18 @@ impl HubProgram {
         engine.hub = Some(hub);
         // 終了の受付（#392 A2 レビュー）の印を立てるのは `shutdown_and_report` だけで、それは
         // この開始より後に呼ばれるため、ここで `Err` になる経路は今は無い。
-        let collect = match engine
-            .runtime
-            .block_on(controller.start(RunMode::Configured))
-        {
-            Ok(status) if status.state == CollectionState::Running => None,
-            Ok(status) => Some(format!("{:?}", status.last_error)),
-            Err(refused) => Some(refused.to_string()),
+        let collect = if controller.bundle_pending() {
+            self.say("banto-hub: 設定が未反映のため、収集を停止して管理者の復旧を待ちます");
+            None
+        } else {
+            match engine
+                .runtime
+                .block_on(controller.start(RunMode::Configured))
+            {
+                Ok(status) if status.state == CollectionState::Running => None,
+                Ok(status) => Some(format!("{:?}", status.last_error)),
+                Err(refused) => Some(refused.to_string()),
+            }
         };
         if let Some(reason) = collect {
             self.say(&format!(

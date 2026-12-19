@@ -526,6 +526,9 @@ async fn run_eval_loop(
             // DB の削除待ちと catalog は同じ切替点から読む。切替処理は DB を
             // commit してから catalog を差し替える。どちらか片方だけを見ない。
             let _update = manager.lock_publication_update().await;
+            if manager.bundle_pending() {
+                continue;
+            }
             catalog = manager.published(Route::Mqtt);
             eval.refresh(&catalog, target);
             let prepare = (target.is_some() && !eval.registered).then(|| catalog.as_map());

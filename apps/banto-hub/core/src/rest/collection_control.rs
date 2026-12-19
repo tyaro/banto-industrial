@@ -46,6 +46,7 @@ struct CollectionModeRequest {
 
 #[derive(Clone)]
 struct CollectionAdminState {
+    bundle: super::config_bundle::Admin,
     controller: Arc<CollectionController>,
     audit: AuditLogService,
     events: broadcast::Sender<ServerEvent>,
@@ -148,7 +149,11 @@ async fn collection_stop(
 async fn collection_reapply(
     State(state): State<CollectionAdminState>,
     Extension(actor): Extension<AuditActor>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    if let Some(response) = state.bundle.reapply(&headers, &actor).await {
+        return response;
+    }
     match state.controller.commit_catalog_and_apply_live().await {
         Ok(()) => {
             let status = state.controller.status();
@@ -219,12 +224,14 @@ async fn collection_set_mode(
 }
 
 pub(super) fn collection_control_router(
+    bundle: super::config_bundle::Admin,
     controller: Arc<CollectionController>,
     audit: AuditLogService,
     auth: AuthState,
     events: broadcast::Sender<ServerEvent>,
 ) -> Router {
     let state = CollectionAdminState {
+        bundle,
         controller,
         audit: audit.clone(),
         events,

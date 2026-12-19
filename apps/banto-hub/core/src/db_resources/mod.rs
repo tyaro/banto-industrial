@@ -24,8 +24,8 @@ pub use store::*;
 use sqlx::{SqliteConnection, SqlitePool};
 
 /// 設定保存時の制約に加え、稼働用の設定や秘密値を取り出す側でも拒否する。
-pub(crate) async fn command_connections(
-    pool: &SqlitePool,
+pub(crate) async fn command_connections<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
 ) -> Result<std::collections::HashSet<i64>, banto_core::BantoError> {
     Ok(
         sqlx::query_scalar("SELECT connection_id FROM hub_db_command_connections")
@@ -37,8 +37,8 @@ pub(crate) async fn command_connections(
     )
 }
 
-pub(crate) async fn check_other_use(
-    pool: &SqlitePool,
+pub(crate) async fn check_other_use<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     ids: impl Iterator<Item = i64>,
 ) -> Result<(), banto_core::BantoError> {
     let reserved = command_connections(pool).await?;

@@ -1096,6 +1096,9 @@ async fn send_event(
         None => None,
     };
     let view = manager.rest_catalog(api_key);
+    if manager.bundle_pending() || view.revision() != manager.revision() {
+        return true;
+    }
     let map = view.as_map();
     let restricted = map.restricted();
     if restricted && !map.event_visible(event.tag_key.as_deref()) {
