@@ -75,6 +75,7 @@
 
 mod autostart;
 mod decide;
+pub mod lan;
 mod probe;
 
 use std::sync::atomic::{AtomicBool, Ordering};
