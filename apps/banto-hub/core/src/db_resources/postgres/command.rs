@@ -95,10 +95,43 @@ async fn transaction(
         return Err(reason);
     }
     // ここから先はクライアントの切断で待機を取りやめない。
-    timeout_at(cleanup, tx.commit())
+    let result = timeout_at(cleanup, tx.commit())
         .await
-        .map_err(|_| Error::UnknownTimeout)?
-        .map_err(commit_error)
+        .map_err(|_| Error::UnknownTimeout)?;
+    #[cfg(test)]
+    let result = result.and_then(|()| lost_reply::after_commit(&d.schema));
+    result.map_err(commit_error)
+}
+
+// 実 PostgreSQL で COMMIT が済んだ後、呼び出し側だけが応答を受け取れなかった
+// 状況を作る。実行タスクは別に起動されるため、試験ごとに生成したスキーマで区別する。
+#[cfg(test)]
+pub(crate) mod lost_reply {
+    use std::{collections::BTreeSet, sync::Mutex};
+
+    static ARMED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    pub(crate) struct Once<'a>(&'a str);
+
+    impl Drop for Once<'_> {
+        fn drop(&mut self) {
+            ARMED.lock().unwrap().remove(self.0);
+        }
+    }
+
+    pub(crate) fn arm(schema: &str) -> Once<'_> {
+        assert!(schema.starts_with("hub_test_"));
+        let inserted = ARMED.lock().unwrap().insert(schema.to_owned());
+        assert!(inserted);
+        Once(schema)
+    }
+
+    pub(super) fn after_commit(schema: &str) -> Result<(), sqlx::Error> {
+        if ARMED.lock().unwrap().remove(schema) {
+            return Err(sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()));
+        }
+        Ok(())
+    }
 }
 
 fn commit_error(e: sqlx::Error) -> Error {

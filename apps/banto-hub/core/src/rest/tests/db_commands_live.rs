@@ -1,5 +1,5 @@
 //! 実 PostgreSQL で登録先を作るのは試験の管理者だけ。Hub は専用の非所有ロール。
-use super::common::{admin_get, admin_put, TestEnv};
+use super::common::{admin_get, admin_post, admin_put, TestEnv};
 use super::db_commands::{batch, call, enable, issue, publish, CONTROL, EXECUTE, SCHEMA};
 use super::db_resources_live::with_postgres;
 use crate::rest::{with_local_admin_boundary, DatasetTls};
@@ -147,6 +147,227 @@ async fn exercise_batch(
     concurrent(pg, &app, schema, &secret, version).await;
     disconnected(pg, env, &app, schema, &secret, version).await;
     audit_recovery(pg, env, &app, schema, &secret, version).await;
+    lost_commit_reply(pg, env, &app, schema, role, &secret, version).await;
+    scada_report_before_and_after_retention(pg, env, schema).await;
+}
+
+async fn scada_report_before_and_after_retention(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    schema: &str,
+) {
+    let before = row_count(pg, schema).await;
+    let (status, state) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+    assert_eq!(status, StatusCode::OK);
+    let request_id = state["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["correlationId"] == "first" && row["result"] == "success")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let report = json!({"sourceId":"scada-A","correlationId":"first","requestId":request_id});
+    let stored = json!({"transactionsEnded":true,"comparison":"match","resolution":"stored","evidence":"audit"});
+    let (status, opened) = admin_post(
+        &env.router,
+        "/api/db-command-investigations",
+        &env.admin_token,
+        report.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(opened["enabled"], false);
+    assert_eq!(opened["unresolved"], 1);
+    let first = &opened["investigations"][0];
+    assert_eq!(first["requestId"], request_id);
+    assert_eq!(first["result"], "success");
+    let id = first["id"].as_i64().unwrap();
+    let close = format!("/api/db-command-investigations/{id}/close");
+    let (status, closed) = admin_post(&env.router, &close, &env.admin_token, stored.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["unresolved"], 0);
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hub_db_investigations
+        WHERE id=? AND request_id=? AND audit_id=? AND resolution='stored'
+        AND comparison='match' AND evidence='audit' AND closed_at IS NOT NULL)",
+    )
+    .bind(id)
+    .bind(request_id)
+    .bind(request_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(confirmed);
+    assert_eq!(row_count(pg, schema).await, before);
+    assert_eq!(
+        admin_put(&env.router, CONTROL, &env.admin_token, enable())
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    // この試験の成功監査 1 件だけを保持切れとする。終了した調査記録も一緒に消える。
+    let removed = sqlx::query(
+        "DELETE FROM hub_db_audit WHERE id=? AND category='command'
+        AND action='execute' AND result='success' AND held=0 AND closed_at IS NOT NULL",
+    )
+    .bind(request_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+    let (status, opened) = admin_post(
+        &env.router,
+        "/api/db-command-investigations",
+        &env.admin_token,
+        report,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(opened["enabled"], false);
+    assert_eq!(opened["unresolved"], 1);
+    let expired = &opened["investigations"][0];
+    assert_eq!(expired["requestId"], request_id);
+    assert_eq!(expired["result"], "unknown");
+    let new_id = expired["id"].as_i64().unwrap();
+    assert_ne!(new_id, id);
+    let close = format!("/api/db-command-investigations/{new_id}/close");
+    // 同じ申告で保存行が残っていても、成功の証跡が失われた後は保存確認にできない。
+    assert_eq!(
+        admin_post(&env.router, &close, &env.admin_token, stored)
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        admin_put(&env.router, CONTROL, &env.admin_token, enable())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let unprovable = json!({"transactionsEnded":true,"comparison":"unavailable","resolution":"unprovable","evidence":"none"});
+    let (status, closed) = admin_post(&env.router, &close, &env.admin_token, unprovable).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["enabled"], false);
+    assert_eq!(closed["unresolved"], 0);
+    let unresolved_result:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_db_investigations i
+        JOIN hub_db_audit a ON a.id=i.audit_id WHERE i.id=? AND i.request_id=? AND a.id<>i.request_id
+        AND i.comparison='unavailable' AND i.resolution='unprovable' AND i.closed_at IS NOT NULL
+        AND a.action='external_report' AND a.result='unknown')")
+        .bind(new_id).bind(request_id).fetch_one(&env.pool).await.unwrap();
+    assert!(unresolved_result);
+    let (status, resumed) = admin_put(&env.router, CONTROL, &env.admin_token, enable()).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["enabled"], true);
+    assert_eq!(row_count(pg, schema).await, before);
+    let attempts: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT last_value FROM {schema}.attempts"
+    )))
+    .fetch_one(pg)
+    .await
+    .unwrap();
+    assert_eq!(attempts, 1);
+}
+
+async fn lost_commit_reply(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    app: &Router,
+    schema: &str,
+    role: &str,
+    secret: &str,
+    version: &str,
+) {
+    // 既存行を採番しないよう、試験用の列を追加した後に既定値を設定する。
+    // 再 INSERT が一意制約で無視されても nextval は進むので、行数だけでなく実行回数も検査できる。
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE SEQUENCE {schema}.attempts;
+         GRANT USAGE ON SEQUENCE {schema}.attempts TO {role};
+         ALTER TABLE {schema}.private_batches ADD COLUMN attempt bigint;
+         ALTER TABLE {schema}.private_batches ALTER COLUMN attempt SET DEFAULT nextval('{schema}.attempts');"
+    ))).execute(&mut *pg).await.unwrap();
+    let before = row_count(pg, schema).await;
+    let (status, body) = {
+        let _fault = crate::db_resources::postgres::command::lost_reply::arm(schema);
+        call(
+            app,
+            Some(secret),
+            EXECUTE,
+            payload(version, "lost-reply", "unknown", 6),
+        )
+        .await
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body,
+        json!({"contractVersion":version,"correlationId":"lost-reply","outcome":"unknown","code":"database_error"})
+    );
+    assert_eq!(row_count(pg, schema).await, before + 1);
+    let stored: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.private_batches
+         WHERE record_name='line1' AND batch_id='unknown' AND gross_weight=11.25
+           AND triggered_at='2026-12-19T02:00:06Z'::timestamptz AND attempt=1"
+    )))
+    .fetch_one(&mut *pg)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
+
+    let (status, stopped) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped["enabled"], false);
+    assert_eq!(stopped["unresolved"], 1);
+    let case = &stopped["investigations"][0];
+    assert_eq!(case["result"], "unknown");
+    assert_eq!(case["correlationId"], "lost-reply");
+    let request_id = case["requestId"].as_i64().unwrap();
+    assert_eq!(
+        admin_put(&env.router, CONTROL, &env.admin_token, enable())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let close = format!(
+        "/api/db-command-investigations/{}/close",
+        case["id"].as_i64().unwrap()
+    );
+    // 行の一致だけでは今回の成功とは証明できない。成功監査のない「保存確認」は拒否する。
+    assert_eq!(admin_post(&env.router,&close,&env.admin_token,json!({
+        "transactionsEnded":true,"comparison":"match","resolution":"stored","evidence":"audit"
+    })).await.0,StatusCode::UNPROCESSABLE_ENTITY);
+    let (status,closed)=admin_post(&env.router,&close,&env.admin_token,json!({
+        "transactionsEnded":true,"comparison":"match","resolution":"unprovable","evidence":"database"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["enabled"], false);
+    assert_eq!(closed["unresolved"], 0);
+    let (status, resumed) = admin_put(&env.router, CONTROL, &env.admin_token, enable()).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["enabled"], true);
+    let retained = resumed["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == request_id)
+        .unwrap();
+    assert_eq!(retained["result"], "unknown");
+    let resolution: String = sqlx::query_scalar(
+        "SELECT resolution FROM hub_db_investigations WHERE request_id=? AND closed_at IS NOT NULL",
+    )
+    .bind(request_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(resolution, "unprovable");
+    assert_eq!(row_count(pg, schema).await, before + 1);
+    let attempts: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT last_value FROM {schema}.attempts"
+    )))
+    .fetch_one(pg)
+    .await
+    .unwrap();
+    assert_eq!(attempts, 1);
 }
 
 async fn row_count(pg: &mut PgConnection, schema: &str) -> i64 {
