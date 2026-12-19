@@ -143,7 +143,7 @@ use tokio::time::Instant;
 
 use crate::client::{ClientFactory, CollectClient, ReadBatchDetailed};
 use crate::config::{ConnectionPlan, GroupPlan};
-use crate::current::{CurrentValuesHandle, Quality};
+use crate::current::{CurrentUpdate, CurrentValuesHandle, Quality};
 use crate::event::{CollectEvent, EventKind, EventSink, ThresholdLevel};
 use crate::external::{
     classify_external, ExternalLink, ExternalSnapshot, ExternalSource, LinkEdge, LinkTracker,
@@ -816,18 +816,26 @@ async fn record_ticks(
     threshold_state: &mut [Option<ThresholdLevel>],
     append_health: &mut AppendHealth,
 ) {
+    // Threshold delivery and tstore may await I/O. Make the whole tick
+    // visible first and release the cache lock before either can run.
+    ctx.current.publish_group(
+        ptime_ms,
+        group.period_ms,
+        group
+            .tags
+            .iter()
+            .zip(ticks)
+            .map(|(tag, tick)| CurrentUpdate {
+                key: &tag.key,
+                value: tick.shown,
+                quality: tick.quality,
+                source_time_ms: tick.source_time_ms,
+            }),
+    );
     let mut values: Vec<Option<f64>> = Vec::with_capacity(group.tags.len());
 
     for (idx, (tag, tick)) in group.tags.iter().zip(ticks).enumerate() {
         values.push(tick.recorded);
-        ctx.current.set_with_source_time(
-            &tag.key,
-            tick.shown,
-            ptime_ms,
-            tick.quality,
-            group.period_ms,
-            tick.source_time_ms,
-        );
 
         // Judged on a Good value only - a Stale (external) value is not a new
         // reading, and a Bad one has none.
@@ -2011,6 +2019,24 @@ mod tests {
         assert_eq!(r["g"].sample.quality, Quality::Good);
         assert!(live.try_recv().is_err(), "Uncertain above H must not fire");
 
+        // Observe the cache synchronously from the first tag's threshold
+        // event. A per-tag publisher still exposes g's old timestamp here.
+        struct Observe(CurrentValuesHandle);
+        impl crate::event::EventDestination for Observe {
+            fn submit(
+                &self,
+                event: CollectEvent,
+                live: &tokio::sync::broadcast::Sender<CollectEvent>,
+            ) {
+                let snapshot = self.0.samples_at(&["u", "g"], event.ts_ms);
+                assert_eq!(snapshot[0].unwrap().ptime_ms, event.ts_ms);
+                assert_eq!(snapshot[1].unwrap().ptime_ms, event.ts_ms);
+                live.send(event).unwrap();
+            }
+        }
+        let events = EventSink::with_destination(Arc::new(Observe(ctx.current.clone())));
+        let mut live = events.subscribe();
+        let ctx = TaskContext { events, ..ctx };
         record_group(
             &group,
             Some(&batch_of(ReadQuality::Good, 90.0)),

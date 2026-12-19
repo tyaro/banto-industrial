@@ -210,6 +210,14 @@ pub struct CurrentValuesHandle {
     good_history: GoodHistory,
 }
 
+/// One tag in a group tick. Time and sampling period are shared by the group.
+pub(crate) struct CurrentUpdate<'a> {
+    pub key: &'a str,
+    pub value: Option<f64>,
+    pub quality: Quality,
+    pub source_time_ms: Option<i64>,
+}
+
 impl CurrentValuesHandle {
     /// Build an empty cache. `clock` is the same clock the rest of the
     /// engine uses, so Stale derivation and the sample timestamps agree on
@@ -276,6 +284,7 @@ impl CurrentValuesHandle {
     /// [`Self::set`] with the device's time of a Good sample
     /// ([`CurrentReading::source_time_ms`]); `None` falls back to `ptime_ms`.
     /// Ignored unless the sample is usable (Good, finite).
+    #[cfg(test)]
     pub(crate) fn set_with_source_time(
         &self,
         tag_key: &str,
@@ -285,52 +294,98 @@ impl CurrentValuesHandle {
         period_ms: u32,
         source_time_ms: Option<i64>,
     ) {
+        self.publish_group(
+            ptime_ms,
+            period_ms,
+            [CurrentUpdate {
+                key: tag_key,
+                value,
+                quality: stored_quality,
+                source_time_ms,
+            }],
+        );
+    }
+
+    /// Publish all samples before any reader can see the new tick. The
+    /// iterator only projects fields from the already classified readings.
+    pub(crate) fn publish_group<'a>(
+        &self,
+        ptime_ms: i64,
+        period_ms: u32,
+        updates: impl IntoIterator<Item = CurrentUpdate<'a>>,
+    ) {
         let mut map = self
             .map
             .write()
             .expect("current-value cache lock poisoned (a writer panicked)");
-        let usable = stored_quality == Quality::Good && value.is_some_and(f64::is_finite);
-        let (last_good_ms, source_time_ms) = if usable {
-            // Lock order (module doc): map, then history.
-            self.good_history.record(tag_key);
-            (Some(ptime_ms), Some(source_time_ms.unwrap_or(ptime_ms)))
-        } else {
-            map.get(tag_key)
-                .map_or((None, None), |p| (p.last_good_ms, p.source_time_ms))
-        };
-        let effective_quality = if stored_quality == Quality::Good && !usable {
-            Quality::Bad
-        } else {
-            stored_quality
-        };
-        let quality_since_ms = map.get(tag_key).map_or(ptime_ms, |previous| {
-            let reading = Self::reading(previous, self.clock.now_ms());
-            let previous_quality = if previous.stored_quality == Quality::Good
-                && !previous.value.is_some_and(f64::is_finite)
-            {
+        let now_ms = self.clock.now_ms();
+        let received = std::time::Instant::now();
+        for CurrentUpdate {
+            key: tag_key,
+            value,
+            quality: stored_quality,
+            source_time_ms,
+        } in updates
+        {
+            let usable = stored_quality == Quality::Good && value.is_some_and(f64::is_finite);
+            let (last_good_ms, source_time_ms) = if usable {
+                // Lock order (module doc): map, then history.
+                self.good_history.record(tag_key);
+                (Some(ptime_ms), Some(source_time_ms.unwrap_or(ptime_ms)))
+            } else {
+                map.get(tag_key)
+                    .map_or((None, None), |p| (p.last_good_ms, p.source_time_ms))
+            };
+            let effective_quality = if stored_quality == Quality::Good && !usable {
                 Quality::Bad
             } else {
-                reading.sample.quality
+                stored_quality
             };
-            if previous_quality == effective_quality {
-                reading.quality_since_ms.unwrap_or(ptime_ms)
-            } else {
-                ptime_ms
-            }
-        });
-        map.insert(
-            tag_key.to_string(),
-            Entry {
-                received_good: usable.then(std::time::Instant::now),
-                value,
-                ptime_ms,
-                stored_quality,
-                period_ms,
-                last_good_ms,
-                source_time_ms,
-                quality_since_ms,
-            },
+            let quality_since_ms = map.get(tag_key).map_or(ptime_ms, |previous| {
+                let reading = Self::reading(previous, now_ms);
+                let previous_quality = if previous.stored_quality == Quality::Good
+                    && !previous.value.is_some_and(f64::is_finite)
+                {
+                    Quality::Bad
+                } else {
+                    reading.sample.quality
+                };
+                if previous_quality == effective_quality {
+                    reading.quality_since_ms.unwrap_or(ptime_ms)
+                } else {
+                    ptime_ms
+                }
+            });
+            map.insert(
+                tag_key.to_string(),
+                Entry {
+                    received_good: usable.then_some(received),
+                    value,
+                    ptime_ms,
+                    stored_quality,
+                    period_ms,
+                    last_good_ms,
+                    source_time_ms,
+                    quality_since_ms,
+                },
+            );
+        }
+    }
+
+    /// Read only the requested keys at one clock instant under one lock.
+    /// Preserve order, duplicates and missing samples. Different groups may
+    /// legitimately have different attempt times in this snapshot.
+    pub fn samples_at(&self, keys: &[&str], now_ms: i64) -> Vec<Option<CurrentSample>> {
+        let mut samples = Vec::with_capacity(keys.len());
+        let map = self
+            .map
+            .read()
+            .expect("current-value cache lock poisoned (a writer panicked)");
+        samples.extend(
+            keys.iter()
+                .map(|key| map.get(*key).map(|entry| Self::derive(entry, now_ms))),
         );
+        samples
     }
 
     fn derive(entry: &Entry, now_ms: i64) -> CurrentSample {
@@ -484,6 +539,54 @@ mod tests {
     fn handle_at(now_ms: i64) -> (CurrentValuesHandle, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new(now_ms, 0));
         (CurrentValuesHandle::new(clock.clone()), clock)
+    }
+
+    #[test]
+    fn selected_samples_keep_order_and_group_specific_age() {
+        let (cache, _) = handle_at(1_000);
+        cache.set("slow", Some(1.0), 900, Quality::Good, 1_000);
+        cache.set("fast", Some(2.0), 1_000, Quality::Good, 100);
+        let samples = cache.samples_at(&["fast", "missing", "slow", "fast"], 2_000);
+        assert_eq!(samples[0], samples[3]);
+        assert_eq!(samples[1], None);
+        let fast = samples[0].unwrap();
+        let slow = samples[2].unwrap();
+        assert_eq!((fast.ptime_ms, fast.quality), (1_000, Quality::Stale));
+        assert_eq!((slow.ptime_ms, slow.quality), (900, Quality::Good));
+    }
+
+    #[test]
+    fn concurrent_group_snapshots_never_mix_ticks() {
+        let (cache, _) = handle_at(1_000);
+        let publish = |time| {
+            cache.publish_group(
+                time,
+                100,
+                ["a", "b"].into_iter().map(|key| CurrentUpdate {
+                    key,
+                    value: Some(time as f64),
+                    quality: Quality::Good,
+                    source_time_ms: None,
+                }),
+            );
+        };
+        publish(1_000);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                barrier.wait();
+                for time in 1_001..3_001 {
+                    publish(time);
+                }
+            });
+            barrier.wait();
+            for _ in 0..2_000 {
+                let samples = cache.samples_at(&["a", "b", "a"], 1_000);
+                assert_eq!(samples[0], samples[1]);
+                assert_eq!(samples[1], samples[2]);
+            }
+            writer.join().unwrap();
+        });
     }
 
     #[test]

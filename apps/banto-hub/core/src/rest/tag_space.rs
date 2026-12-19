@@ -235,13 +235,24 @@ pub(super) fn value_entry(
     map: &TagMap,
     computed: &ComputedEngine,
 ) -> ValueEntry {
-    let (v, q, t) = crate::hub::read_current(entry, current, server_store, now_ms);
+    format_value(
+        external_name,
+        crate::hub::read_current(entry, current, server_store, now_ms),
+        value_source_for_tag(entry, runtime, map, computed),
+    )
+}
+
+fn format_value(
+    external_name: &str,
+    (v, q, t): (Option<f64>, banto_collect::Quality, i64),
+    source: &str,
+) -> ValueEntry {
     ValueEntry {
         tag: external_name.to_string(),
         v,
         q: crate::hub::quality_str(q).to_string(),
         t,
-        value_source: value_source_for_tag(entry, runtime, map, computed).to_string(),
+        value_source: source.to_string(),
     }
 }
 
@@ -410,19 +421,33 @@ pub(super) fn build_values_response(
     let current = state.manager.current_values();
     let server_store = state.manager.server_store();
 
-    let values: Vec<ValueEntry> = names
+    let entries: Vec<_> = names
         .iter()
         .filter_map(|name| map.get(name).map(|entry| (name, entry)))
+        .collect();
+    // A group can advance while a response is being formatted. Copy only
+    // the selected PLC samples together before reading other stores.
+    let mut samples = current.map(|cache| {
+        let keys: Vec<_> = entries
+            .iter()
+            .filter(|(_, entry)| entry.tag_kind == banto_tags::PLC_TAG_KIND)
+            .map(|(_, entry)| entry.tag_key.as_str())
+            .collect();
+        cache.samples_at(&keys, now_ms).into_iter()
+    });
+    let values = entries
+        .into_iter()
         .map(|(name, entry)| {
-            value_entry(
+            let reading = if entry.tag_kind == banto_tags::PLC_TAG_KIND {
+                let sample = samples.as_mut().and_then(Iterator::next).flatten();
+                crate::hub::effective_sample(entry, sample, now_ms)
+            } else {
+                crate::hub::read_current(entry, None, &server_store, now_ms)
+            };
+            format_value(
                 name,
-                entry,
-                current.as_ref(),
-                &server_store,
-                now_ms,
-                runtime,
-                map,
-                &state.computed,
+                reading,
+                value_source_for_tag(entry, runtime, map, &state.computed),
             )
         })
         .collect();
