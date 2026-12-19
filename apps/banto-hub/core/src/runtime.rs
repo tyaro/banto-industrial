@@ -2454,7 +2454,16 @@ mod tests {
             default_tls: None,
         };
         let hub = HubRuntime::start(config()).await.unwrap();
-        sqlx::query("INSERT INTO hub_config_bundle_pending(id,bundle,revision,declaration) VALUES(1,'test','42','{}')")
+        let revision = {
+            let mut conn = hub.pool.acquire().await.unwrap();
+            crate::config_bundle::snapshot::load(&mut conn, hub.manager.registry())
+                .await
+                .unwrap()
+                .revision
+        };
+        sqlx::query("INSERT INTO hub_config_bundle_pending(id,hub_version,bundle,revision,declaration) VALUES(1,?,'test',?,'{}')")
+            .bind(env!("CARGO_PKG_VERSION"))
+            .bind(revision)
             .execute(&hub.pool).await.unwrap();
         // REST を既に通過して DB を待っていた編集でも設定を変更できない。
         let error = sqlx::query("UPDATE plc_connections SET name=name")

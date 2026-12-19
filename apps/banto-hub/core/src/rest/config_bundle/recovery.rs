@@ -105,9 +105,10 @@ impl Pending {
     ) -> Result<(), ApiError> {
         let declaration = serde_json::to_string(desired).map_err(|_| unavailable())?;
         let result = sqlx::query(
-            "INSERT INTO hub_config_bundle_pending(id,bundle,revision,applied_revision,declaration)
-            VALUES (1,?,?,?,?)",
+            "INSERT INTO hub_config_bundle_pending(id,hub_version,bundle,revision,applied_revision,declaration)
+            VALUES (1,?,?,?,?,?)",
         )
+        .bind(env!("CARGO_PKG_VERSION"))
         .bind(&desired.bundle)
         .bind(revision)
         .bind(applied)

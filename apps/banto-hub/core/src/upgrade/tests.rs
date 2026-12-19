@@ -176,6 +176,148 @@ async fn pending_0025_is_true_only_for_a_database_before_the_migration() {
     pool.close().await;
 }
 
+#[tokio::test]
+async fn config_bundle_upgrade_accepts_databases_before_0127() {
+    let dir = TempDir::new("bundle-before-0127");
+    let path = dir.path().join("registry.sqlite3");
+    let pool = banto_storage::connect_sqlite(&path).await.unwrap();
+    check_pending_bundle(&pool, Some(&registry()))
+        .await
+        .unwrap();
+    let mut hub = sqlx::migrate!("./migrations-sqlite");
+    hub.dangerous_set_table_name(crate::db::MIGRATIONS_TABLE);
+    hub.run_to(126, &pool).await.unwrap();
+    assert!(pending_bundle(&pool).await.unwrap().is_none());
+    pool.close().await;
+
+    let upgraded = crate::db::init_db_with_registry(&path, &registry())
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM hub_config_bundle_pending")
+        .fetch_one(&upgraded)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    upgraded.close().await;
+}
+
+#[tokio::test]
+async fn config_bundle_0127_requires_recovery_before_upgrading() {
+    let dir = TempDir::new("bundle-0127");
+    let path = dir.path().join("registry.sqlite3");
+    let pool = banto_storage::connect_sqlite(&path).await.unwrap();
+    let mut hub = sqlx::migrate!("./migrations-sqlite");
+    hub.dangerous_set_table_name(crate::db::MIGRATIONS_TABLE);
+    hub.run_to(127, &pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO hub_config_bundle_pending(id,bundle,revision,declaration)
+        VALUES(1,'line','saved','{}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let err = crate::db::init_db_with_registry(&path, &registry())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::db::InitDbError::Upgrade(UpgradeError::PendingBundle { .. })
+    ));
+    assert!(err.to_string().contains("0127 の旧ビルド"));
+    let pool = banto_storage::connect_sqlite(&path).await.unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations_banto_hub")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, 127);
+    // 旧ビルドで再反映を完了した状態を再現する。
+    let cleared = sqlx::query("DELETE FROM hub_config_bundle_pending WHERE revision='saved'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cleared.rows_affected(), 1);
+    pool.close().await;
+    let upgraded = crate::db::init_db_with_registry(&path, &registry())
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(hub_version) FROM hub_config_bundle_pending")
+        .fetch_one(&upgraded)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    upgraded.close().await;
+}
+
+#[tokio::test]
+async fn config_bundle_pending_refuses_upgrade_before_any_migration_or_backup() {
+    let dir = TempDir::new("bundle-upgrade-refused");
+    let path = dir.path().join("registry.sqlite3");
+    let pool = crate::db::init_db_with_registry(&path, &registry())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO hub_config_bundle_pending(id,hub_version,bundle,revision,declaration)
+        VALUES(1,'older-hub','line','saved','{}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refusal = dry_run_and_preflight(&pool, &path, &registry())
+        .await
+        .unwrap_err();
+    assert!(matches!(refusal, UpgradeError::PendingBundle { .. }));
+    assert!(refusal.to_string().contains("再反映または是正"));
+    assert!(refusal.to_string().contains("older-hub"));
+    // このまま移行を開始すれば 0128 の二重適用になる。版の検査が必ず先。
+    sqlx::query("DELETE FROM _sqlx_migrations_banto_hub WHERE version=128")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let before = sha256_of(&path);
+    for registry in [Some(registry()), None] {
+        let result = match registry {
+            Some(registry) => crate::db::init_db_with_registry(&path, &registry).await,
+            None => crate::db::init_db(&path).await,
+        };
+        assert!(matches!(
+            result,
+            Err(crate::db::InitDbError::Upgrade(
+                UpgradeError::PendingBundle { .. }
+            ))
+        ));
+        assert_eq!(sha256_of(&path), before);
+    }
+}
+
+#[tokio::test]
+async fn config_bundle_same_version_requires_the_saved_revision_to_be_reproducible() {
+    let dir = TempDir::new("bundle-same-version");
+    let path = dir.path().join("registry.sqlite3");
+    let pool = crate::db::init_db_with_registry(&path, &registry())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO hub_config_bundle_pending(id,hub_version,bundle,revision,declaration)
+        VALUES(1,?,'line','different-revision','{}')",
+    )
+    .bind(env!("CARGO_PKG_VERSION"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let err = crate::db::init_db_with_registry(&path, &registry())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::db::InitDbError::Upgrade(UpgradeError::BundleRevisionMismatch)
+    ));
+    assert!(err.to_string().contains("既定値"));
+}
+
 /// §6.3: 予行は写しだけを変え（DB 本体の 0025 は未適用のまま）、写しを残さない。`hub` の
 /// 行と捨てる値（slmp の unit_id 3）は報告だけで、通る。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

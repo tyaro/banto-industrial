@@ -90,6 +90,7 @@
 //! - `0125_word_blocks.sql` はワード列の定義と未完了の範囲書込みの印を追加する。
 //! - `0126_config_bundle_owners.sql` は束が作成した行とその定義の指紋を記録する。
 //! - `0127_config_bundle_recovery.sql` は反映待ちの保存版と是正前の保全情報を記録する。
+//! - `0128_config_bundle_version.sql` は再反映・是正に必要な Hub の版を記録する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -241,7 +242,7 @@ pub async fn init_db(path: impl AsRef<Path>) -> Result<SqlitePool, InitDbError> 
 /// [`init_db`] for the Hub's start (`crate::runtime::HubRuntime::start`), with the Hub's
 /// driver registry (`HubConfig.drivers.registry`): design §6.1's 2-a → 2-b → 2-c.
 ///
-/// 1. (2-a) connect, refuse the old format, this app's own migrator;
+/// 1. (2-a) connect, refuse the old format and incompatible pending bundles, this app's own migrator;
 /// 2. (2-b) [`crate::upgrade::remove_leftovers`] (every start: the dry-run copies and
 ///    unfinished backups a crash may have left - they can hold plaintext passwords; a
 ///    file that cannot be deleted stops the start), then, only while `0025` is
@@ -326,6 +327,11 @@ async fn init_db_on(
             path: place.db_path(),
             kind,
         }));
+    }
+    // #1584 新版の migration を一つでも適用すると旧版で復旧できなくなる。
+    if let Err(err) = crate::upgrade::check_pending_bundle(&pool, registry).await {
+        pool.close().await;
+        return Err(InitDbError::Upgrade(err));
     }
     if let Err(err) = run_hub_migrations(&pool).await {
         pool.close().await;
@@ -684,7 +690,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126, 127
+                125, 126, 127, 128
             ]
         );
     }
@@ -818,7 +824,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126, 127
+                125, 126, 127, 128
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =
