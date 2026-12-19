@@ -7,6 +7,7 @@ DELETE /api/sink/groups/{id}
 DELETE /api/tags/{id}
 DELETE /api/ui-settings/{key}
 DELETE /api/users/{id}
+DELETE /api/word-blocks/{name}
 GET /api/api-keys
 GET /api/api-keys/{id}/upgrade-preview
 GET /api/audit-log/config
@@ -70,6 +71,7 @@ GET /api/v1/values
 GET /api/v1/values/{tag}
 GET /api/v1/values/{tag}/read-now
 GET /api/values
+GET /api/word-blocks
 GET /api/write-audit/config
 POST /api/api-keys
 POST /api/api-keys/{id}/clear-trip
@@ -123,6 +125,7 @@ POST /api/v1/db-commands/{name}/execute
 POST /api/v1/ingest/{id}/values
 POST /api/v1/values/batch
 POST /api/v1/values/{tag}
+POST /api/word-blocks
 POST /api/write-audit/list
 POST /api/write-control/disable
 POST /api/write-control/enable

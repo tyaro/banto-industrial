@@ -293,6 +293,7 @@ pub mod upgrade;
 /// を `crate::rest` と `crate::mqtt` が共有するための crate 内限定モジュール
 /// （`pub(crate) mod`）。
 pub(crate) mod value_source;
+pub(crate) mod word_blocks;
 pub mod write_audit;
 pub mod write_control;
 pub mod write_path;
