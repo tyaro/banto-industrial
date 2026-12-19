@@ -33,20 +33,45 @@ pub(crate) async fn save(
     desired: &Bundle,
 ) -> Result<(), BantoError> {
     let saved = &before.saved;
-    save_connections(
-        conn,
-        &PlcConnectionService::with_registry(pool.clone(), registry.clone()),
-        saved,
-        desired,
-    )
-    .await?;
-    save_groups(
-        conn,
-        &CollectionGroupService::with_registry(pool.clone(), registry.clone()),
-        saved,
-        desired,
-    )
-    .await?;
+    let connections = PlcConnectionService::with_registry(pool.clone(), registry.clone());
+    let groups = CollectionGroupService::with_registry(pool.clone(), registry.clone());
+    if desired.prune {
+        let plan = super::diff::compare(before, desired).map_err(|_| conflict())?;
+        if plan.prune_blocked() {
+            return Err(conflict());
+        }
+        // 親の削除時も子が 0 件であることを再検査する。巻き込み削除は禁止。
+        for (kind, sql) in [
+            (
+                "tag",
+                "DELETE FROM tags WHERE id IN (SELECT value FROM json_each(?))",
+            ),
+            (
+                "wordBlock",
+                "DELETE FROM hub_word_blocks WHERE id IN (SELECT value FROM json_each(?))",
+            ),
+        ] {
+            if let Some(ids) = plan.deletions.get(kind) {
+                let result = sqlx::query(sql)
+                    .bind(serde_json::to_string(ids).map_err(|_| conflict())?)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(storage_error)?;
+                if result.rows_affected() != ids.len() as u64 {
+                    return Err(conflict());
+                }
+            }
+        }
+        // 個別削除の参照保護（push ブリッジを含む）・秘密参照の後始末も共有する。
+        for &id in plan.deletions.get("group").into_iter().flatten() {
+            groups.delete_tx(conn, id).await?;
+        }
+        for &id in plan.deletions.get("connection").into_iter().flatten() {
+            connections.delete_tx(conn, id).await?;
+        }
+    }
+    save_connections(conn, &connections, saved, desired).await?;
+    save_groups(conn, &groups, saved, desired).await?;
     save_tags(
         conn,
         &TagService::with_registry(pool.clone(), registry.clone()),

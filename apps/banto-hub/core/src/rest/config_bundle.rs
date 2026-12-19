@@ -108,7 +108,7 @@ fn unavailable() -> ApiError {
             headers(("ETag"=String,description="確認時に返す、この Hub・保存版・正規化した宣言と確認結果に対応する強いタグ"))),
         (status=401,description="管理セッションが必要"),
         (status=403,description="管理者権限または CSRF ヘッダーが必要"),
-        (status=409,body=Object,description="収集中・未適用変更あり・保護された設定または未対応の削除指定"),
+        (status=409,body=Object,description="収集中・未適用変更あり・保護された設定または参照の残る削除指定"),
         (status=412,description="再確認が必要"),
         (status=415,description="application/json が必要"),
         (status=422,description="宣言または確認モードの指定が不正"),
@@ -197,8 +197,8 @@ fn comparison(
     if diff.word_block_in_use() {
         blockers.push("wordBlockInUse");
     }
-    if desired.prune && changed(&diff) {
-        blockers.push("pruneUnsupported");
+    if diff.prune_blocked() {
+        blockers.push("pruneBlocked");
     }
     let applied_revision = admin
         .applied

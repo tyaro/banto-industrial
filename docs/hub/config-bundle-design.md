@@ -1,6 +1,6 @@
 # Hub 設定の宣言的一括適用
 
-2026-12-19 [#1584](https://github.com/tyaro/banto-industrial/issues/1584)・[LEAPS 連携](../leaps-integration.md)。[Hub core](../../apps/banto-hub/core/src/config_bundle.rs) の宣言検証・正規化と、[管理 REST](../../apps/banto-hub/core/src/rest/config_bundle.rs) の差分確認・条件付き一括保存・監査・管理元の記録まで実装。限定削除、再反映・是正の専用 API は後続の設計。
+2026-12-19 [#1584](https://github.com/tyaro/banto-industrial/issues/1584)・[LEAPS 連携](../leaps-integration.md)。[Hub core](../../apps/banto-hub/core/src/config_bundle.rs) の宣言検証・正規化と、[管理 REST](../../apps/banto-hub/core/src/rest/config_bundle.rs) の差分確認・条件付き一括保存・監査・管理元の記録・限定削除まで実装。再反映・是正の専用 API は後続の設計。
 
 宣言だけで確定できる項目を先に検査する。例えばグループの周期が許可値か、同じ外部名をタグとワード列の両方に使っていないかを確認する。接続やグループが宣言にない場合は保存済みの設定を参照できるため、この段階で参照切れとは判定しない。保存前には既存設定と合わせて §3・§4 の検査を行う必要がある。
 
@@ -88,7 +88,8 @@ LEAPS が案件設定から **Hub 1 台分** の必要な設定を作り、管�
 
 - `add` は新規登録案、`change` は項目ごとの変更前後の値。移行 0126 で管理元の記録を追加し、束が作成した分だけを種別と内部 ID で管理する。既存の手動設定は変更しても管理元を取得しない。別の束の設定は同じ内容の参照だけを許す。
 - 手動設定の変更には `manual: true` を付ける。接続やグループに属する宣言外タグの数は `undeclaredTagCount`、そのうち書き込み可能な数は `undeclaredWritableTagCount` で示す。接続に紐づく既存のワード列数は `wordBlockCount`、ワード列の REST 公開は `restPublished` で確認できる。公開経路ごとの変更は `publication.rest`、接続先のポート変更は `settings.port` のように項目を分ける。
-- `blockers` に収集停止を確認できない場合は `collectionRunning`、未適用の変更がある場合は `pendingChanges`、既存ワード列の保護により変更できない場合は `wordBlockInUse` を返す。限定削除は未実装で `remove` は空。変更を保存するときは `prune` を省略するか `false` にする。 変更を伴う `prune: true` は `pruneUnsupported`、停止状態の排他を取得できない場合は `collectionTransition` を返す。適用を妨げる条件が残る場合は 409 で保存しない。
+- `blockers` に収集停止を確認できない場合は `collectionRunning`、未適用の変更がある場合は `pendingChanges`、既存ワード列の保護により変更できない場合は `wordBlockInUse` を返す。停止状態の排他を取得できない場合は `collectionTransition` を返す。適用を妨げる条件が残る場合は 409 で保存しない。
+- `prune: true` では `connections`、`groups`、`tags`、`wordBlocks` をすべて指定する。空配列はその種別の管理対象をすべて省略する指定になる。`remove` で候補を確認し、残すものは宣言に戻す。手動登録・手動変更・別の束の設定・削除後に同名で再作成した設定は削除しない。残る設定からの参照は候補の `blockedBy` に示し、`blockers` に `pruneBlocked` があれば追加や変更も含めて保存を拒否する。
 - `savedRevision` は保存内容を照合する不透明な文字列。確認と保存の間に設定や公開範囲が変わると再確認が必要になる。配列の並べ替えだけでは確認結果は変わらない。
 - 変更のある本適用が成功すると `saved: true`、`applied: true` と保存後の版、確認した変更内訳を返す。この版での `applied` は、停止中の Hub のカタログ・公開設定への反映を示す。PLC の稼働や MQTT の削除配信完了を示す値ではない。反映に必要な検証と準備を DB 確定前に済ませ、確定直後に準備したカタログを公開する。現在の起動中に反映を確認できていないときや、個別編集などでカタログ世代が変わったときは `appliedRevision: null`、`applied: false` を返す。
 

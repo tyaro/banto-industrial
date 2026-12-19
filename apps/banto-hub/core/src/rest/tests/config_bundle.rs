@@ -449,16 +449,99 @@ async fn protected_block_rejects_the_whole_update_and_tag_metadata_survives_vali
 }
 
 #[tokio::test]
-async fn prune_with_changes_is_rejected_without_partial_additions() {
+async fn prune_only_removes_unchanged_owned_rows_after_reference_check() {
     let env = test_env().await;
     let mut body = full_bundle();
     body["prune"] = json!(true);
-    let before = counts_and_revision(&env).await;
     let (etag, diff) = preview(&env, body.clone()).await;
     assert_eq!(diff["add"].as_array().unwrap().len(), 4);
+    apply(&env, &body, &etag, StatusCode::OK).await;
+    let mut empty = json!({"version":1,"bundle":"leaps-main","prune":true,
+        "connections":[],"groups":[],"tags":[],"wordBlocks":[]});
+    let (etag, diff) = preview(&env, empty.clone()).await;
+    assert_eq!(diff["remove"].as_array().unwrap().len(), 4);
+    empty["bundle"] = json!("other");
+    assert_eq!(preview(&env, empty.clone()).await.1["remove"], json!([]));
+    empty["bundle"] = json!("leaps-main");
+    sqlx::query("UPDATE tags SET comment='edited' WHERE name='alive'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    apply(&env, &empty, &etag, StatusCode::PRECONDITION_FAILED).await;
+    let (blocked, diff) = preview(&env, empty.clone()).await;
+    assert_eq!(diff["remove"].as_array().unwrap().len(), 3);
+    assert!(diff["remove"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["kind"] == "group" && v["blockedBy"][0]["name"] == "alive"));
+    apply(&env, &empty, &blocked, StatusCode::CONFLICT).await;
+    empty["connections"] = body["connections"].clone();
+    empty["groups"] = body["groups"].clone();
+    let (fresh, diff) = preview(&env, empty.clone()).await;
+    assert_eq!(diff["remove"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["remove"][0]["kind"], "wordBlock");
+    apply(&env, &empty, &fresh, StatusCode::OK).await;
+    assert_eq!(preview(&env, empty).await.1["remove"], json!([]));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT comment FROM tags WHERE name='alive'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap(),
+        "edited"
+    );
+}
+
+#[tokio::test]
+async fn prune_reports_computed_and_sink_references_even_if_disabled() {
+    let env = test_env().await;
+    let mut body = full_bundle();
+    let (etag, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &etag, StatusCode::OK).await;
+    body["prune"] = json!(true);
+    body["tags"] = json!([]);
+    let (confirmed, _) = preview(&env, body.clone()).await;
+    sqlx::query("INSERT INTO tags(name,collection_group_id,address,data_type,enabled,tag_kind,expression)
+        SELECT 'calculated',id,'','f64',0,'computed','line1.fast.alive + 1' FROM collection_groups WHERE name='fast'")
+        .execute(&env.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO hub_sink_groups(id,name,db_connection_id,mode,interval_ms,table_name,enabled)
+        VALUES(33,'archive',999,'interval',1000,'history',0)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO hub_sink_group_tags(sink_group_id,tag_id) SELECT 33,id FROM tags WHERE name='alive'")
+        .execute(&env.pool).await.unwrap();
+    apply(&env, &body, &confirmed, StatusCode::PRECONDITION_FAILED).await;
+    let (etag, diff) = preview(&env, body.clone()).await;
+    assert_eq!(
+        diff["remove"][0]["blockedBy"],
+        json!([
+            {"kind":"computed","name":"line1.fast.calculated"},{"kind":"sink","id":33}
+        ])
+    );
     apply(&env, &body, &etag, StatusCode::CONFLICT).await;
-    assert_eq!(preview(&env, body).await, (etag, diff));
-    assert_eq!(counts_and_revision(&env).await, before);
+    assert_eq!(successes(&env).await, 1);
+}
+
+#[tokio::test]
+async fn prune_deletes_children_before_parents_and_is_idempotent() {
+    let env = test_env().await;
+    let body = full_bundle();
+    let (etag, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &etag, StatusCode::OK).await;
+    let empty = json!({"version":1,"bundle":"leaps-main","prune":true,
+        "connections":[],"groups":[],"tags":[],"wordBlocks":[]});
+    let (etag, _) = preview(&env, empty.clone()).await;
+    let result = apply(&env, &empty, &etag, StatusCode::OK).await;
+    assert_eq!(result["remove"].as_array().unwrap().len(), 4);
+    assert_eq!(preview(&env, empty).await.1["remove"], json!([]));
+    assert_eq!(
+        preview(&env, body).await.1["add"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(successes(&env).await, 2);
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! 保存済みと宣言を名前で重ね、残る設定への影響も含めて比較する。
-//! 他の束の定義は一致参照だけを許す。削除はまだ行わない。
+//! 他の束の定義は一致参照だけを許す。削除は管理範囲内の未変更行だけ。
+mod prune;
 #[cfg(test)]
 mod tests;
 use super::{
@@ -16,6 +17,8 @@ pub(crate) struct Diff {
     pub(crate) remove: Vec<Value>,
     #[serde(skip)]
     in_use: bool,
+    #[serde(skip)]
+    pub(super) deletions: BTreeMap<&'static str, Vec<i64>>,
 }
 
 #[derive(Default)]
@@ -57,6 +60,10 @@ fn fields(row: &impl Resource) -> BTreeMap<String, Value> {
 }
 
 impl Diff {
+    pub(crate) fn prune_blocked(&self) -> bool {
+        self.remove.iter().any(|v| v.get("blockedBy").is_some())
+    }
+
     pub(crate) fn word_block_in_use(&self) -> bool {
         self.in_use
     }
@@ -148,6 +155,10 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
     let new_groups = index(&desired.groups);
     let new_tags = index(&desired.tags);
     let new_blocks = index(&desired.word_blocks);
+    let mut diff = Diff::default();
+    if desired.prune {
+        prune::plan(snapshot, desired, &mut diff)?;
+    }
     let resolve = |name: &str| {
         new_connections
             .get(&("", "", name))
@@ -181,7 +192,9 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
     let mut counts = HashMap::new();
     let mut external = HashSet::new();
     for t in &saved.tags {
-        if new_tags.contains_key(&t.key()) {
+        if new_tags.contains_key(&t.key())
+            || (desired.prune && snapshot.ownership.removable(t, &desired.bundle).is_some())
+        {
             continue;
         }
         external.insert(external_name(&t.connection, &t.group, &t.name));
@@ -235,6 +248,12 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
     }
     let mut timings = HashMap::new();
     for w in &saved.word_blocks {
+        if desired.prune
+            && !new_blocks.contains_key(&w.key())
+            && snapshot.ownership.removable(w, &desired.bundle).is_some()
+        {
+            continue;
+        }
         effects
             .entry((w.connection.as_str(), ""))
             .or_default()
@@ -260,7 +279,6 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
             ));
         }
     }
-    let mut diff = Diff::default();
     let zero = Impact::default();
     for (key, c) in new_connections {
         diff.record(

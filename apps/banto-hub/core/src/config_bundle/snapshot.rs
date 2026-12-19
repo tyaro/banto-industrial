@@ -10,6 +10,8 @@ use sqlx::{Error, Row, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct Snapshot {
+    pub(super) references: HashMap<(&'static str, i64), Vec<Value>>,
+    pub(super) expressions: Vec<(String, String)>,
     pub(super) ownership: Ownership,
     pub(crate) saved: Bundle,
     pub(crate) non_plc: HashSet<String>,
@@ -128,7 +130,8 @@ pub(crate) async fn load(
         saved.groups.push(g);
     }
 
-    for r in sqlx::query("SELECT t.id,c.name AS conn,g.name AS grp,t.name,t.address,t.data_type,t.enabled,
+    let mut expressions = Vec::new();
+    for r in sqlx::query("SELECT t.id,c.name AS conn,g.name AS grp,t.name,t.address,t.data_type,t.enabled,t.expression,
                          t.writable,t.write_kind,t.tag_kind,
                          json_array(t.id,t.collection_group_id,t.revision,t.tag_kind,t.expression,t.retain,
                            t.string_length,t.string_encoding,t.raw_lo,t.raw_hi,t.eng_lo,t.eng_hi,
@@ -144,6 +147,9 @@ pub(crate) async fn load(
             write_kind: r.try_get("write_kind")?,
         };
         if r.try_get::<&str,_>("tag_kind")? != PLC_TAG_KIND {
+            if let Some(source) = r.try_get::<Option<String>,_>("expression")? {
+                expressions.push((external_name(&t.connection,&t.group,&t.name),source));
+            }
             non_plc.insert(external_name(&t.connection,&t.group,&t.name));
         }
         definition(&mut hash,&mut ownership,&t,r.try_get("id")?,r.try_get::<&str,_>("extra")?)?;
@@ -179,15 +185,34 @@ pub(crate) async fn load(
         saved.word_blocks.push(b);
     }
 
+    let mut references = HashMap::<_, Vec<Value>>::new();
     for reference in sqlx::query_scalar::<_,String>(
         "SELECT json_array('sink',s.id,s.db_connection_id,t.tag_id)
          FROM hub_sink_groups s LEFT JOIN hub_sink_group_tags t ON t.sink_group_id=s.id
          UNION ALL SELECT json_array('clock',connection_id,enabled,schedule_kind,hour,minute) FROM hub_clock_sync
          UNION ALL SELECT json_array('db',id,kind,connection_id,active) FROM hub_db_refs
          UNION ALL SELECT json_array('command',connection_id) FROM hub_db_command_connections
+         UNION ALL SELECT json_array('push',id,json_extract(settings,'$.bridge.db_connection_id'))
+            FROM plc_connections WHERE protocol='push' AND json_extract(settings,'$.bridge.db_connection_id') IS NOT NULL
          ORDER BY 1")
         .fetch_all(&mut *conn).await? {
-        record(&mut hash, ("reference",reference))?;
+        record(&mut hash, ("reference",&reference))?;
+        let row:Value=serde_json::from_str(&reference).map_err(|e| Error::Decode(Box::new(e)))?;
+        let (id,source) = match row[0].as_str() {
+            Some("sink") => {
+                if let Some(tag) = row[3].as_i64() {
+                    references.entry(("tag",tag)).or_default().push(serde_json::json!({"kind":"sink","id":row[1]}));
+                }
+                (&row[2],serde_json::json!({"kind":"sink","id":row[1]}))
+            }
+            Some("db") => (&row[3],serde_json::json!({"kind":"db","id":row[1]})),
+            Some("push") => (&row[2],serde_json::json!({"kind":"push","id":row[1]})),
+            _ => (&row[1],serde_json::json!({"kind":row[0]})),
+        };
+        if let Some(id) = id.as_i64() {
+            let list = references.entry(("connection",id)).or_default();
+            if list.last()!=Some(&source) {list.push(source);}
+        }
     }
 
     // 未適用の範囲は upgrade と同じ。payload には秘密が入り得る。再試行でも ID は不変。
@@ -199,6 +224,8 @@ pub(crate) async fn load(
     .await?;
     record(&mut hash, ("pending", &pending))?;
     Ok(Snapshot {
+        references,
+        expressions,
         ownership,
         saved,
         non_plc,

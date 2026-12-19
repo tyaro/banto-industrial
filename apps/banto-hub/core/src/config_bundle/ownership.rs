@@ -23,6 +23,12 @@ pub(super) struct Ownership {
 }
 
 impl Ownership {
+    pub(super) fn removable<T: Resource>(&self, row: &T, bundle: &str) -> Option<i64> {
+        let (id, hash) = self.rows.get(&key(row))?;
+        let (owner, baseline) = self.owners.get(&(T::KIND.to_owned(), *id))?;
+        (owner == bundle && hash == baseline).then_some(*id)
+    }
+
     pub(super) async fn load(conn: &mut SqliteConnection) -> Result<Self, sqlx::Error> {
         let rows = sqlx::query_as::<_, (String, i64, String, String)>(
             "SELECT kind,resource_id,bundle,definition_hash FROM hub_config_bundle_owners",
