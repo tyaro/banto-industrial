@@ -12,8 +12,24 @@ tauri = { version = "2" }
 thiserror = { workspace = true }
 # 単一起動（`single_instance`）。
 banto-instance-lock = { path = "../banto-instance-lock" }
+# LAN 専用。既定のループバック窓はこのクライアントへ接続しない。
+banto-tls-provider = { path = "../banto-tls-provider" }
+hex = { workspace = true }
+sha2 = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+tempfile = "3"
 # 無操作の測定（`GetLastInputInfo`）と HKCU\...\Run の登録（レジストリ API）。
 # banto-instance-lock と同じ 0.101 系。
 windows-sys = { version = "0.101", features = [

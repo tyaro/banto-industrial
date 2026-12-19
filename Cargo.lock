@@ -1370,8 +1370,20 @@ name = "banto-kiosk-window"
 version = "0.1.0"
 dependencies = [
  "banto-instance-lock",
+ "banto-tls-provider",
+ "hex",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "sha2 0.11.3",
  "tauri",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "webview2-com",
+ "windows-core 0.62.2",
  "windows-sys 0.101.0",
 ]
 
