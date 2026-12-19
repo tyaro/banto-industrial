@@ -257,12 +257,17 @@ pub(super) async fn select(
                     .iter()
                     .position(|c| c.name == s.column)
                     .ok_or(Error::SchemaChanged)?;
-                recipe::decode(&row, i, outputs[i])?;
+                recipe::decode(&row, i, outputs[i], recipe::Mode::Page)?;
             }
             rows.push(Value::Null);
         } else {
             bytes += usize::from(!rows.is_empty());
-            rows.push(recipe::decode_row(&row, &outputs, &mut bytes)?);
+            rows.push(recipe::decode_row(
+                &row,
+                &outputs,
+                &mut bytes,
+                recipe::Mode::Page,
+            )?);
         }
     }
     Ok(rows)

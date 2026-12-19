@@ -193,22 +193,29 @@ async fn select(
     let rows = bound.fetch_all(&mut *pg).await.map_err(db_error)?;
     match rows.as_slice() {
         [] => Ok(vec![]),
-        [row] => Ok(vec![decode_row(row, &outputs, &mut 0)?]),
+        [row] => Ok(vec![decode_row(row, &outputs, &mut 0, Mode::Recipe)?]),
         _ => Err(Error::MultipleRows),
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Recipe,
+    Page,
 }
 
 pub(super) fn decode_row(
     row: &PgRow,
     outputs: &[&Column],
     bytes: &mut usize,
+    mode: Mode,
 ) -> Result<Value, Error> {
     let mut object = Map::new();
     // 公開名は ASCII 英数字と下線。引用符・コロン・区切りも含め、エスケープ後の
     // JSON サイズで数える。契約版など外側を含めた最終判定は応答を作る側が行う。
     *bytes += 2;
     for (index, c) in outputs.iter().enumerate() {
-        let value = decode(row, index, c)?;
+        let value = decode(row, index, c, mode)?;
         *bytes += usize::from(index > 0)
             + c.name.len()
             + 3
@@ -223,7 +230,7 @@ pub(super) fn decode_row(
     Ok(Value::Object(object))
 }
 
-pub(super) fn decode(row: &PgRow, i: usize, c: &Column) -> Result<Value, Error> {
+pub(super) fn decode(row: &PgRow, i: usize, c: &Column, mode: Mode) -> Result<Value, Error> {
     let invalid = |_: sqlx::Error| Error::SchemaChanged;
     if row.try_get_raw(i).map_err(invalid)?.is_null() {
         return if c.nullable {
@@ -261,15 +268,26 @@ pub(super) fn decode(row: &PgRow, i: usize, c: &Column) -> Result<Value, Error> 
             // PostgreSQL の日時バイナリは 2000-01-01 UTC からの符号付きマイクロ秒。
             let data: &[u8] = row.try_get(i).map_err(invalid)?;
             let micros = i64::from_be_bytes(data.try_into().map_err(|_| Error::SchemaChanged)?);
-            let dt = micros
-                .checked_add(946_684_800_000_000)
-                .and_then(DateTime::from_timestamp_micros)
-                .filter(|dt| (0..=9999).contains(&dt.year()))
-                .ok_or(Error::InvalidValue)?;
-            Value::String(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+            timestamp(micros, mode)?
         }
         _ => return Err(Error::SchemaChanged),
     })
+}
+
+fn timestamp(micros: i64, mode: Mode) -> Result<Value, Error> {
+    // 一覧では次ページの検索条件として再入力できない年 0 を初回から拒否する。
+    let first_year = match mode {
+        Mode::Recipe => 0,
+        Mode::Page => 1,
+    };
+    let dt = micros
+        .checked_add(946_684_800_000_000)
+        .and_then(DateTime::from_timestamp_micros)
+        .filter(|dt| (first_year..=9999).contains(&dt.year()))
+        .ok_or(Error::InvalidValue)?;
+    Ok(Value::String(
+        dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+    ))
 }
 
 fn finite(number: f64) -> Result<Value, Error> {

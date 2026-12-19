@@ -98,6 +98,9 @@ async fn postgres_page_rows_contract() {
           UNION ALL SELECT * FROM hub_page_fixture."production.log" WHERE line=1 AND "batch""id"=1;
         CREATE VIEW hub_page_fixture.nullable AS
           SELECT NULL::smallint AS line,"batch""id",weight,plant,note FROM hub_page_fixture."production.log";
+        CREATE VIEW hub_page_fixture.year_zero AS
+          SELECT *, TIMESTAMPTZ '0001-01-01 00:00:00+00 BC' AS recorded
+          FROM hub_page_fixture."production.log";
         GRANT USAGE ON SCHEMA hub_page_fixture TO hub_page_reader;
         GRANT SELECT ON ALL TABLES IN SCHEMA hub_page_fixture TO hub_page_reader;
         SET LOCAL ROLE hub_page_reader;
@@ -141,6 +144,14 @@ async fn postgres_page_rows_contract() {
         d.table = view.into();
         assert_eq!(read(&mut tx, &d, &q).await, Err(Error::InvalidValue));
     }
+    d.table = "year_zero".into();
+    d.columns.push(serde_json::from_value(json!({
+        "role":"output","name":"recorded","column":"recorded","dataType":"timestamp","nullable":false
+    })).unwrap());
+    d.page.as_mut().unwrap().sorts[0][0].column = "recorded".into();
+    let mut by_time = query();
+    by_time.sort[0].column = "recorded".into();
+    assert_eq!(read(&mut tx, &d, &by_time).await, Err(Error::InvalidValue));
     q.page_size = 500;
     q.args.insert("plant".into(), json!("wide"));
     assert_eq!(read(&mut tx, &definition(), &q).await, Err(Error::TooLarge));
