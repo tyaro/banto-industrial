@@ -161,6 +161,137 @@ async fn queue_timeout_never_dispatches_late() {
     dir.stop_and_join(7).await;
 }
 
+fn range_read() -> Vec<TagSpec> {
+    (6000..=14191)
+        .map(|i| rspec(&format!("D{i}"), DataType::U16))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_read_at_submission_keeps_the_heartbeat_session() {
+    let (dir, handle, plc) = setup().await;
+    let epoch = handle.session_epoch().unwrap();
+    let (reads, writes) = plc.batch_counts();
+    let expired = WordLimits {
+        deadline: Instant::now(),
+        ..limits()
+    };
+    let result = handle
+        .read_word_block(range_read(), expired, |_| async {
+            panic!("unexpected dispatch")
+        })
+        .await;
+    assert_eq!(result, Err(WordFailure::Timeout));
+    assert_eq!(
+        handle.write(vec![witem("D14192", 1.)]).await,
+        Ok(vec![Ok(())])
+    );
+    assert_eq!(plc.batch_counts(), (reads, writes + 1));
+    assert_eq!(plc.word("D14192"), Some(1));
+    assert!(epoch.is_current(&handle.read_only()));
+    dir.stop_and_join(7).await;
+}
+
+/// #1596 調査用。受付後・ドライバー呼出し前に全体期限が切れた場合の接続を観測する。
+/// 切断の有無は改善対象なので合否の条件にしない。
+#[tokio::test(start_paused = true)]
+#[ignore = "#1596 観測専用。--ignored --nocapture で接続世代を確認"]
+async fn observe_read_deadline_in_pre_send_hook() {
+    let (dir, handle, plc) = setup().await;
+    let epoch = handle.session_epoch().unwrap();
+    let before = plc.batch_counts();
+    let (entered, mut started) = mpsc::unbounded_channel();
+    let result = handle
+        .read_word_block(range_read(), limits(), move |step| {
+            entered.send(step.offset).unwrap();
+            std::future::pending()
+        })
+        .await;
+    assert_eq!(result, Err(WordFailure::Timeout));
+    assert_eq!(started.try_recv(), Ok(0));
+    assert_eq!(plc.batch_counts(), before);
+    eprintln!(
+        "#1596 pre-send timeout: read batches=0, old session current={}, status={:?}",
+        epoch.is_current(&handle.read_only()),
+        *handle.status_watch().borrow(),
+    );
+    dir.stop_and_join(7).await;
+}
+
+/// #1596: the second read chunk was sent but its answer did not arrive before
+/// the step deadline. Never use the old session for the next heartbeat.
+#[tokio::test(start_paused = true)]
+async fn read_response_timeout_drops_the_session_and_never_replays_a_heartbeat() {
+    let (dir, handle, plc) = setup().await;
+    let epoch = handle.session_epoch().unwrap();
+    let mut status = handle.status_watch();
+    let (reads, writes) = plc.batch_counts();
+    // Hold the broker in backoff until we explicitly allow the next dial.
+    plc.refuse_connections(true);
+    let device = plc.clone();
+    let result = handle
+        .read_word_block(
+            range_read(),
+            WordLimits {
+                step: Duration::from_millis(100),
+                ..limits()
+            },
+            move |step| {
+                if step.offset == 480 {
+                    device.set_behaviour(Behaviour::Steps {
+                        steps: 1,
+                        phase: Duration::from_millis(60),
+                        deadline: Duration::from_secs(1),
+                    });
+                }
+                std::future::ready(true)
+            },
+        )
+        .await;
+    assert_eq!(result, Err(WordFailure::Timeout));
+    assert_eq!(plc.completed_phases(), 1, "sent but no response");
+    assert_eq!(plc.batch_counts(), (reads + 2, writes));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(
+            |s| matches!(s, BrokerConnectionStatus::Reconnecting { attempt } if *attempt >= 2),
+        ),
+    )
+    .await
+    .expect("the old session must be discarded")
+    .unwrap();
+    assert!(!epoch.is_current(&handle.read_only()));
+    plc.set_behaviour(Behaviour::Prompt);
+    assert_eq!(
+        handle.write(vec![witem("D14192", 1.)]).await,
+        Err(BrokerError::Disconnected { connection_id: 7 })
+    );
+    plc.refuse_connections(false);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status.wait_for(|s| *s == BrokerConnectionStatus::Connected),
+    )
+    .await
+    .expect("reconnect after lifting refusal")
+    .unwrap();
+    assert!(!epoch.is_current(&handle.read_only()));
+    // A normal read acts as a queue barrier after reconnect. Neither the
+    // failed heartbeat nor the interrupted range should have been replayed.
+    handle
+        .read(vec![rspec("D3000", DataType::U16)])
+        .await
+        .unwrap();
+    assert_eq!(plc.batch_counts(), (reads + 3, writes));
+    assert_eq!(plc.word("D14192"), None);
+    assert_eq!(
+        handle.write(vec![witem("D14192", 0.)]).await,
+        Ok(vec![Ok(())])
+    );
+    assert_eq!(plc.batch_counts(), (reads + 3, writes + 1));
+    assert_eq!(plc.word("D14192"), Some(0));
+    dir.stop_and_join(7).await;
+}
+
 #[tokio::test]
 async fn disconnected_after_preflight_does_not_send() {
     let (dir, handle, plc) = setup().await;
