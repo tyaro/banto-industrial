@@ -184,6 +184,35 @@ async fn hour_is_bucketed_by_sample_time_and_replay_keeps_one_copy() {
 }
 
 #[tokio::test]
+async fn excluded_values_require_a_reason_before_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    for (quality, source) in [
+        (Some(Quality::Bad), Some(Source::Real)),
+        (Some(Quality::Stale), Some(Source::Real)),
+        (Some(Quality::Unknown), Some(Source::Real)),
+        (None, Some(Source::Real)),
+        (Some(Quality::Good), Some(Source::Simulation)),
+        (Some(Quality::Good), Some(Source::DerivedSimulation)),
+        (Some(Quality::Good), Some(Source::Unknown)),
+        (Some(Quality::Good), None),
+        (None, None),
+    ] {
+        let (config, mut day) =
+            fixture(&[("level", source.unwrap_or(Source::Real), ValueType::Number)]);
+        let mut obs = point(&day, 0, 0, Value::Number(999.0));
+        obs.quality = quality;
+        obs.source = source;
+        day.observations.push(obs);
+        let path = dir.path().join("rejected");
+        assert!(
+            stage_day(&path, date(), &config, &day).await.is_err(),
+            "除外理由なしで保存されました: {quality:?}, {source:?}"
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test]
 async fn simulated_and_unknown_sources_never_become_actuals() {
     let (config, mut day) = fixture(&[
         ("sim", Source::Simulation, ValueType::Number),

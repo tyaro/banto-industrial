@@ -369,7 +369,10 @@ impl Observation {
 
     fn reason_matches(&self, observed: bool) -> bool {
         match self.reason {
-            None => self.value.is_some(),
+            // 除外する値を理由のない NULL にすると正本の欠測証拠を復元できない。
+            None => {
+                self.value.is_some() && self.quality == Some(Quality::Good) && self.actual_source()
+            }
             Some(Reason::Bad) => self.quality == Some(Quality::Bad),
             Some(Reason::Stale) => self.quality == Some(Quality::Stale),
             Some(Reason::UnknownQuality) => self.quality == Some(Quality::Unknown),
@@ -411,7 +414,7 @@ impl Observation {
             _ => return Err(Invalid("値の型または有限性が不正です")),
         };
         // 品質不良時の直前値や模擬値を、数値が付いているだけで実績にしない。
-        if self.reason.is_some() || self.quality != Some(Quality::Good) || !self.actual_source() {
+        if self.reason.is_some() {
             return Ok(None);
         }
         if self.source_time_ms.is_none() {
