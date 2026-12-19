@@ -400,11 +400,13 @@ macro_rules! async1 {
     };
 }
 
+mod db_resources;
+
 /// ツール表を組み立てる。各ツールの定義（`tools/list` にそのまま載る JSON）の
 /// 直後に処理を置く。並びが `tools/list` の順になる
 /// （`tests/snapshots/mcp_tools_list.json` で固定）。
 fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
-    ToolRegistry::new("banto-hub", env!("CARGO_PKG_VERSION"))
+    let registry = ToolRegistry::new("banto-hub", env!("CARGO_PKG_VERSION"))
         .tool(
             json!({
                 "name": "list_tags",
@@ -1355,7 +1357,8 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                 },
             }),
             async1!(tool_delete_sink_group),
-        )
+        );
+    db_resources::register(registry)
 }
 
 // --- tools/call 結果の組み立て ---------------------------------------------

@@ -1148,6 +1148,332 @@
         "type": "object"
       },
       "name": "delete_sink_group"
+    },
+    {
+      "description": "DB 定義と更新世代を一覧にする。admin スコープ必須。実データは取得しない。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_db_resources"
+    },
+    {
+      "description": "ID で DB 定義の下書き、検証状態、更新世代、有効版の番号を取得する。admin スコープ必須。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "get_db_resource"
+    },
+    {
+      "description": "PostgreSQL の DB 定義を下書きで作成する。dataset は output と任意の argument、command は recordName、batchId、triggeredAt、value と記録名・一意制約を指定。string は maxBytes、decimal は precision と scale が必須。admin スコープ必須。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "additionalProperties": false,
+            "properties": {
+              "allowInsecureLoopback": {
+                "default": false,
+                "description": "開発用のループバック IP だけで平文接続を許す。",
+                "type": "boolean"
+              },
+              "columns": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "column": {
+                      "description": "PostgreSQL の列名",
+                      "type": "string"
+                    },
+                    "dataType": {
+                      "enum": [
+                        "int16",
+                        "int32",
+                        "int64",
+                        "bool",
+                        "string",
+                        "decimal",
+                        "float32",
+                        "float64",
+                        "timestamp"
+                      ],
+                      "type": "string"
+                    },
+                    "maxBytes": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "description": "公開名",
+                      "type": "string"
+                    },
+                    "nullable": {
+                      "type": "boolean"
+                    },
+                    "precision": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "role": {
+                      "enum": [
+                        "argument",
+                        "output",
+                        "recordName",
+                        "batchId",
+                        "triggeredAt",
+                        "value"
+                      ],
+                      "type": "string"
+                    },
+                    "scale": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "column",
+                    "dataType",
+                    "nullable",
+                    "role"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 456,
+                "minItems": 1,
+                "type": "array"
+              },
+              "connectionId": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "recordName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "schema": {
+                "type": "string"
+              },
+              "table": {
+                "type": "string"
+              },
+              "uniqueConstraint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "connectionId",
+              "schema",
+              "table",
+              "columns"
+            ],
+            "type": "object"
+          },
+          "kind": {
+            "enum": [
+              "dataset",
+              "command"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "definition"
+        ],
+        "type": "object"
+      },
+      "name": "create_db_resource"
+    },
+    {
+      "description": "DB 定義の下書きを全項目で置き換える。有効版は変えない。admin スコープ必須。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "additionalProperties": false,
+            "properties": {
+              "allowInsecureLoopback": {
+                "default": false,
+                "description": "開発用のループバック IP だけで平文接続を許す。",
+                "type": "boolean"
+              },
+              "columns": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "column": {
+                      "description": "PostgreSQL の列名",
+                      "type": "string"
+                    },
+                    "dataType": {
+                      "enum": [
+                        "int16",
+                        "int32",
+                        "int64",
+                        "bool",
+                        "string",
+                        "decimal",
+                        "float32",
+                        "float64",
+                        "timestamp"
+                      ],
+                      "type": "string"
+                    },
+                    "maxBytes": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "description": "公開名",
+                      "type": "string"
+                    },
+                    "nullable": {
+                      "type": "boolean"
+                    },
+                    "precision": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "role": {
+                      "enum": [
+                        "argument",
+                        "output",
+                        "recordName",
+                        "batchId",
+                        "triggeredAt",
+                        "value"
+                      ],
+                      "type": "string"
+                    },
+                    "scale": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "column",
+                    "dataType",
+                    "nullable",
+                    "role"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 456,
+                "minItems": 1,
+                "type": "array"
+              },
+              "connectionId": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "recordName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "schema": {
+                "type": "string"
+              },
+              "table": {
+                "type": "string"
+              },
+              "uniqueConstraint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "connectionId",
+              "schema",
+              "table",
+              "columns"
+            ],
+            "type": "object"
+          },
+          "generation": {
+            "description": "get_db_resource で取得した更新世代。変更されていれば拒否。",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "id": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "generation",
+          "definition"
+        ],
+        "type": "object"
+      },
+      "name": "update_db_resource"
+    },
+    {
+      "description": "DB 定義の下書きについて接続、列、制約、権限を検証する。登録も有効化もしない。検証後は更新世代を再取得する。admin スコープ必須。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "description": "get_db_resource で取得した更新世代。変更されていれば拒否。",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "id": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "generation"
+        ],
+        "type": "object"
+      },
+      "name": "validate_db_resource"
     }
   ]
 }
