@@ -138,6 +138,7 @@ export const navItems: NavItem[] = [
 	{ path: '/users', label: 'ユーザー管理', icon: '👤', adminOnly: true },
 	{ path: '/audit-log', label: '監査ログ', icon: '🧾', adminOnly: true },
 	{ path: '/write-audit', label: '書き込み監査', icon: '✍️', adminOnly: true },
+	{ path: '/db-resources', label: 'DB連携', icon: '🗃️', adminOnly: true },
 	{ path: '/settings/appearance', label: '設定', icon: '⚙️', activeMatch: '/settings' }
 ];
 

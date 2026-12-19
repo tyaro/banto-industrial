@@ -192,6 +192,65 @@ function makePackage(): ConfigPackage {
 }
 
 describe('configPackage', () => {
+	it('DB 定義は接続名と下書きの内容だけを移し、ID・権限・開発用例外の持込を拒否する', () => {
+		const pkg = buildConfigPackage({
+			plcConnections: [DB_CONNECTION],
+			collectionGroups: [],
+			tags: [],
+			mqtt: MQTT,
+			grpc: GRPC,
+			dbResources: [
+				{
+					id: 12,
+					name: 'recipes',
+					kind: 'dataset',
+					generation: 4,
+					validated: true,
+					activeVersion: 1,
+					activeConnectionId: 3,
+					draftVersion: 2,
+					contractVersion: 'active',
+					draft: {
+						connectionId: 3,
+						schema: 'public',
+						table: 'recipe',
+						allowInsecureLoopback: true,
+						columns: [
+							{ name: 'rpm', column: 'rpm', dataType: 'int32', role: 'output', nullable: false }
+						]
+					}
+				}
+			]
+		});
+		const result = parseConfigPackage(serializeConfigPackage(pkg));
+		expect(result.dbResources).toEqual(pkg.dbResources);
+		const resource = result.dbResources?.[0];
+		expect(resource?.dbConnectionName).toBe('pg-a');
+		for (const field of [
+			'id',
+			'contractVersion',
+			'activeVersion',
+			'activeConnectionId',
+			'validated',
+			'generation',
+			'grants',
+			'allowInsecureLoopback',
+			'connectionId',
+			'password'
+		]) {
+			expect(resource).not.toHaveProperty(field);
+			expect(() =>
+				parseConfigPackage(
+					JSON.stringify({ ...pkg, dbResources: [{ ...resource, [field]: true }] })
+				)
+			).toThrow(/dbResources/);
+		}
+		expect(() =>
+			parseConfigPackage(
+				JSON.stringify({ ...pkg, dbResources: [{ ...resource, dbConnectionName: 'missing' }] })
+			)
+		).toThrow(/PostgreSQL/);
+	});
 	it('buildConfigPackage は秘密情報を除外し、virtual 接続は出力しない', () => {
 		const pkg = makePackage();
 		expect(pkg.schemaVersion).toBe(CONFIG_PACKAGE_SCHEMA_VERSION);

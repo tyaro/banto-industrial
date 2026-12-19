@@ -4,6 +4,8 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+- **Hub（0.3.0-alpha.10 開発版）** に PostgreSQL の照会・登録定義を管理する画面と DB 操作専用キーを追加しました。接続先の列・権限・一意制約を検証し、有効版ごとに操作を許可します。登録用の接続は下書き保存から接続削除まで専用になります。下流からの照会と登録は後続です（[設計と手順](docs/hub/db-resources-design.md)、#577・#1581・#1580）。
+
 - ChronoGazer の旧「日報」（`/daily-report`）と `GET /api/collect/daily-report`、Tauri `collect_daily_report` を廃止しました。日報は「帳票」で定義を選んでください。API は `GET /api/reports/{id}/daily?date=YYYY-MM-DD`、Tauri は `reports_daily` を使用します。末尾の集計方法が変わります。[移行手順](apps/chronogazer/README.md#旧日報からの移行)をご確認ください。
 
 - Banto の Rust クレートと `@banto/*` パッケージを v14.0.0 に更新しました。

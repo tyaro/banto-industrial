@@ -1492,6 +1492,26 @@ impl CollectorManager {
         self.pool.clone()
     }
 
+    async fn check_source_connections(&self, snapshot: &RegistrySnapshot) -> Result<(), String> {
+        if !snapshot
+            .connections
+            .iter()
+            .any(|c| c.protocol == banto_tags::POSTGRES_PROTOCOL)
+        {
+            return Ok(());
+        }
+        crate::db_resources::check_other_use(
+            &self.pool,
+            snapshot.groups.iter().map(|g| g.plc_connection_id),
+        )
+        .await
+        .map_err(|err| {
+            let message = format!("DB Source の検証に失敗しました: {err}");
+            self.set_last_error(message.clone());
+            message
+        })
+    }
+
     /// T12(docs/archive/ux-plan.md §4)の接続テストAPIが、broker経由SLMP接続の既存
     /// セッションを覗くために使う - `HubSessions::handle_for`参照。
     pub fn sessions(&self) -> &Arc<HubSessions> {
@@ -2405,6 +2425,7 @@ impl CollectorManager {
         // （§4.5「Source の task は `commit_catalog` の完了を受けて配下の
         // グループ集合を再読込する」- 稼働中の pending queue 適用がここを
         // 通るので、走行中の DB Source もこの1点で追従する）。
+        self.check_source_connections(snapshot).await?;
         let db_source_plan = match db_source::build_plan(snapshot, self.registry()) {
             Ok(plan) => plan,
             Err(err) => {
@@ -2548,6 +2569,7 @@ impl CollectorManager {
         // `commit_catalog_and_notify` の legacy live reconfigure）からも
         // 呼ばれるので、ここを起動点にすると停止中でも DB へ繋いでしまう
         // （controller の `db_source` フィールド doc comment 参照）。
+        self.check_source_connections(&snapshot).await?;
         db_source::build_plan(&snapshot, self.registry()).map_err(|err| {
             let message = format!("DB Source の検証に失敗しました: {err}");
             self.set_last_error(message.clone());

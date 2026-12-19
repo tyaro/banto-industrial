@@ -195,6 +195,7 @@ pub(crate) use settings::{
 // re-export して保つ（`crate::mcp` が使う）。
 mod api_keys;
 mod collection_control;
+mod db_resources;
 mod write_audit;
 mod write_control;
 use api_keys::api_keys_router;
@@ -870,6 +871,11 @@ fn api_router_with_controller_mode(
             audit.clone(),
             SettingsService::new(Db::Sqlite(manager.pool())),
             auth.clone(),
+        ))
+        .merge(db_resources::router(
+            manager.clone(),
+            auth.clone(),
+            audit.clone(),
         ))
         .merge(api_keys_router(
             api_keys.clone(),

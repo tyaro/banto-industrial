@@ -97,6 +97,8 @@ import {
 import { getGrpcSettings, saveGrpcSettings } from './grpcSettingsAdmin';
 import { getMqttSettings, saveMqttSettings } from './mqttSettingsAdmin';
 import { listSinkGroups, createSinkGroup, updateSinkGroup } from './sinkGroupsAdmin';
+vi.mock('./dbResourcesAdmin', () => ({ listDbResources: vi.fn(), saveDbResource: vi.fn() }));
+import { listDbResources, saveDbResource, type DbResource } from './dbResourcesAdmin';
 import {
 	applyConfigPackage,
 	inspectConfigPackage,
@@ -226,6 +228,8 @@ function registryTag(id: number, name: string, collectionGroupId: number): Tag {
 }
 
 beforeEach(() => {
+	vi.mocked(listDbResources).mockReset().mockResolvedValue([]);
+	vi.mocked(saveDbResource).mockReset();
 	vi.mocked(listDrivers).mockReset().mockResolvedValue(TEST_DRIVERS);
 	vi.mocked(listPlcConnections).mockReset().mockResolvedValue([]);
 	vi.mocked(createPlcConnection).mockReset();
@@ -452,6 +456,97 @@ describe('applyConfigPackage: 全件成功する通常の import（回帰ガー�
 // （`configPackage.test.ts`側で export 自体を固定済み）ので、import 経路
 // （`applyConfigPackage`）が実際に「パスワード無しで作成する」呼び出しに
 // なることをここで固定する。
+
+describe('DB 定義の取込', () => {
+	const connection = {
+		name: 'pg1',
+		protocol: 'postgres',
+		enabled: true,
+		simulation: false,
+		settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
+	};
+	const incoming: ConfigPackage = {
+		...pkg,
+		plcConnections: [connection],
+		collectionGroups: [],
+		tags: [],
+		dbResources: [
+			{
+				name: 'recipe',
+				kind: 'dataset',
+				dbConnectionName: 'pg1',
+				schema: 'public',
+				table: 'recipe',
+				columns: [
+					{ name: 'rpm', column: 'rpm', role: 'output', dataType: 'int32', nullable: false }
+				]
+			}
+		]
+	};
+	it('取込先の接続 ID で平文例外なしの下書きを作る', async () => {
+		vi.mocked(createPlcConnection).mockResolvedValue({ ...connection, id: 98 });
+		expect((await inspectConfigPackage(incoming)).counts.dbResources).toEqual({ create: 1 });
+		const result = await applyConfigPackage(incoming);
+		expect(result.counts.dbResources).toEqual({ create: 1 });
+		expect(saveDbResource).toHaveBeenCalledWith(
+			null,
+			'recipe',
+			'dataset',
+			expect.objectContaining({ connectionId: 98, allowInsecureLoopback: false })
+		);
+	});
+	const active: DbResource = {
+		id: 2,
+		name: 'recipe',
+		kind: 'dataset',
+		generation: 3,
+		draft: {
+			connectionId: 21,
+			schema: 'public',
+			table: 't',
+			columns: [],
+			allowInsecureLoopback: false
+		},
+		draftVersion: 2,
+		activeVersion: 1,
+		activeConnectionId: 98,
+		contractVersion: 'active',
+		validated: false
+	};
+	it('確認後に同名の有効版ができた場合も接続を書き換える前に中止する', async () => {
+		await inspectConfigPackage(incoming);
+		vi.mocked(listDbResources).mockResolvedValue([active]);
+		await expect(applyConfigPackage(incoming)).rejects.toThrow('同名');
+		expect(createPlcConnection).not.toHaveBeenCalled();
+		expect(saveDbResource).not.toHaveBeenCalled();
+	});
+	it('旧形式でも有効版が使う接続の更新を検出し、その前の接続も書き込まない', async () => {
+		const legacy: ConfigPackage = {
+			...pkg,
+			plcConnections: [...pkg.plcConnections, { ...connection, name: 'new' }, connection]
+		};
+		vi.mocked(listPlcConnections).mockResolvedValue([
+			plcConnection(1, 'plc1'),
+			{ ...connection, id: 98 }
+		]);
+		await inspectConfigPackage(legacy);
+		vi.mocked(listDbResources).mockResolvedValue([active]);
+		const conflict = /pg1.*recipe.*先に.*無効化/;
+		await expect(applyConfigPackage(legacy)).rejects.toThrow(conflict);
+		await expect(inspectConfigPackage(legacy)).rejects.toThrow(conflict);
+		await expect(inspectConfigPackage({ ...legacy, dbResources: [] })).rejects.toThrow(conflict);
+		expect(updatePlcConnection).not.toHaveBeenCalled();
+		expect(createPlcConnection).not.toHaveBeenCalled();
+	});
+	it('同じ用途の下書きだけが使う接続は別接続の有効版に妨げられない', async () => {
+		vi.mocked(listPlcConnections).mockResolvedValue([{ ...connection, id: 21 }]);
+		vi.mocked(listDbResources).mockResolvedValue([{ ...active, name: 'other' }]);
+		vi.mocked(updatePlcConnection).mockResolvedValue({ ...connection, id: 21 });
+		expect((await inspectConfigPackage(incoming)).counts.plcConnections.update).toBe(1);
+		await applyConfigPackage(incoming);
+		expect(updatePlcConnection).toHaveBeenCalledOnce();
+	});
+});
 
 describe('applyConfigPackage: postgres（DB Source）接続の import はパスワード無しで作成する', () => {
 	it('createPlcConnection にはパッケージの settings（host・port・database・username）だけを渡し、password キー自体を渡さない', async () => {

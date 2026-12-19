@@ -19,6 +19,7 @@ import type {
 import type { GrpcSettings } from './grpcSettingsAdmin';
 import type { MqttSettings } from './mqttSettingsAdmin';
 import type { SinkGroup, SinkGroupMode } from './sinkGroupsAdmin';
+import type { DbColumn, DbResource, DbKind, DbDefinition } from './dbResourcesAdmin';
 
 /**
  * 版 3（R2b-6b-3、docs/hub/driver/banto-hub-driver-ui-design.md §5・§7.1、Q11 (a)）: 接続を REST と
@@ -198,6 +199,16 @@ export interface ConfigPackageSinkGroup {
 	tags: ConfigPackageTagRef[];
 }
 
+/** 接続先は名前で解決する。開発用の平文例外は移行しない。 */
+export interface ConfigPackageDbResource extends Omit<
+	DbDefinition,
+	'connectionId' | 'allowInsecureLoopback'
+> {
+	name: string;
+	kind: DbKind;
+	dbConnectionName: string;
+}
+
 export interface ConfigPackage {
 	schemaVersion: typeof CONFIG_PACKAGE_SCHEMA_VERSION;
 	product: typeof CONFIG_PACKAGE_PRODUCT;
@@ -213,9 +224,11 @@ export interface ConfigPackage {
 	 * 空配列を書く）。項目が無いパッケージは `parseSinkGroups` が断る。
 	 */
 	sinkGroups: ConfigPackageSinkGroup[];
+	dbResources?: ConfigPackageDbResource[];
 }
 
 export interface ConfigPackageInspectionCounts {
+	dbResources?: { create: number };
 	plcConnections: { create: number; update: number };
 	collectionGroups: { create: number; update: number };
 	tags: { create: number; update: number };
@@ -595,6 +608,7 @@ function sanitizeSinkGroup(
 }
 
 export function buildConfigPackage(input: {
+	dbResources?: readonly DbResource[];
 	plcConnections: readonly PlcConnection[];
 	collectionGroups: readonly CollectionGroup[];
 	tags: readonly Tag[];
@@ -668,6 +682,22 @@ export function buildConfigPackage(input: {
 		collectionGroups,
 		tags,
 		sinkGroups,
+		...(input.dbResources?.length
+			? {
+					dbResources: parseDbResources(
+						input.dbResources.map(({ name, kind, draft }) => ({
+							name,
+							kind,
+							dbConnectionName: connectionNameById.get(draft.connectionId),
+							schema: draft.schema,
+							table: draft.table,
+							columns: draft.columns,
+							recordName: draft.recordName,
+							uniqueConstraint: draft.uniqueConstraint
+						}))
+					)
+				}
+			: {}),
 		mqtt: {
 			enabled: input.mqtt.enabled,
 			host: input.mqtt.host,
@@ -1080,8 +1110,104 @@ function ensureUniqueKeys<T>(
 	});
 }
 
+function dbFields(value: unknown, path: string, allowed: string[]) {
+	const row = expectRecord(value, path);
+	if (Object.keys(row).some((k) => !allowed.includes(k)))
+		throw new ConfigPackageParseError(path + ' に定義以外の項目があります');
+	return row;
+}
+
+function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
+	if (!Array.isArray(raw))
+		throw new ConfigPackageParseError('dbResources は配列で指定してください');
+	return raw.map((item, index) => {
+		const path = 'dbResources[' + index + ']';
+		const row = dbFields(item, path, [
+			'name',
+			'kind',
+			'dbConnectionName',
+			'schema',
+			'table',
+			'recordName',
+			'uniqueConstraint',
+			'columns'
+		]);
+		if (row.kind !== 'dataset' && row.kind !== 'command')
+			throw new ConfigPackageParseError(path + '.kind が不正です');
+		if (!Array.isArray(row.columns) || !row.columns.length)
+			throw new ConfigPackageParseError(path + '.columns を指定してください');
+		const columns = row.columns.map((column, i): DbColumn => {
+			const p = path + '.columns[' + i + ']';
+			const c = dbFields(column, p, [
+				'name',
+				'column',
+				'dataType',
+				'role',
+				'nullable',
+				'maxBytes',
+				'precision',
+				'scale'
+			]);
+			const role = c.role;
+			if (
+				role !== 'output' &&
+				role !== 'argument' &&
+				role !== 'recordName' &&
+				role !== 'batchId' &&
+				role !== 'triggeredAt' &&
+				role !== 'value'
+			)
+				throw new ConfigPackageParseError(p + '.role が不正です');
+			return {
+				name: expectString(c.name, p + '.name'),
+				column: expectString(c.column, p + '.column'),
+				dataType: expectString(c.dataType, p + '.dataType'),
+				role,
+				nullable: expectBoolean(c.nullable, p + '.nullable'),
+				maxBytes: c.maxBytes == null ? null : expectInteger(c.maxBytes, p + '.maxBytes'),
+				precision: c.precision == null ? null : expectInteger(c.precision, p + '.precision'),
+				scale: c.scale == null ? null : expectInteger(c.scale, p + '.scale')
+			};
+		});
+		const name = expectString(row.name, path + '.name');
+		if (!/^[a-z][a-z0-9_]{0,62}$/.test(name))
+			throw new ConfigPackageParseError(path + '.name が不正です');
+		return {
+			name,
+			kind: row.kind,
+			dbConnectionName: expectString(row.dbConnectionName, path + '.dbConnectionName'),
+			schema: expectString(row.schema, path + '.schema'),
+			table: expectString(row.table, path + '.table'),
+			recordName: expectNullableString(row.recordName ?? null, path + '.recordName'),
+			uniqueConstraint: expectNullableString(
+				row.uniqueConstraint ?? null,
+				path + '.uniqueConstraint'
+			),
+			columns
+		};
+	});
+}
+
 function validateReferences(pkg: ConfigPackage): void {
 	ensureUniqueNames(pkg.plcConnections, 'plcConnections');
+	const resources = pkg.dbResources ?? [];
+	ensureUniqueNames(resources, 'dbResources');
+	for (const { kind, dbConnectionName: name } of resources) {
+		if (!pkg.plcConnections.some((c) => c.name === name && c.protocol === 'postgres'))
+			throw new ConfigPackageParseError(
+				'DB 定義の PostgreSQL 接続が見つかりません（' + name + '）'
+			);
+		if (
+			kind === 'command' &&
+			(resources.some((r) => r.kind === 'dataset' && r.dbConnectionName === name) ||
+				pkg.collectionGroups.some((g) => g.plcConnectionName === name) ||
+				pkg.sinkGroups.some((g) => g.dbConnectionName === name) ||
+				pkg.plcConnections.some((c) => configPackagePushBridge(c)?.dbConnectionName === name))
+		)
+			throw new ConfigPackageParseError(
+				'DB Command 専用接続は他の用途と兼用できません（' + name + '）'
+			);
+	}
 	// 2026-10-19 オーナー決定: グループ名は接続内で一意、タグ名はグループ内で一意。
 	ensureUniqueKeys(
 		pkg.collectionGroups,
@@ -1191,6 +1317,7 @@ export function parseConfigPackage(text: string): ConfigPackage {
 		collectionGroups: parseCollectionGroups(root.collectionGroups),
 		tags: parseTags(root.tags),
 		sinkGroups: parseSinkGroups(root.sinkGroups),
+		...(root.dbResources === undefined ? {} : { dbResources: parseDbResources(root.dbResources) }),
 		mqtt: parseMqtt(root.mqtt),
 		grpc: parseGrpc(root.grpc)
 	};

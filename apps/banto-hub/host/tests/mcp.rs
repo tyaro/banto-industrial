@@ -467,7 +467,7 @@ async fn initialize_returns_tool_capabilities() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tools_list_returns_the_thirty_eight_tools() {
+async fn tools_list_returns_only_the_expected_tools() {
     let app = test_app("tools-list").await;
     let key = common::legacy_key(&app.pool, "reader", &["read"]).await.0;
 
@@ -482,6 +482,7 @@ async fn tools_list_returns_the_thirty_eight_tools() {
             "check_expression",
             "create_api_key",
             "create_connection",
+            "create_db_resource",
             "create_group",
             "create_sink_group",
             "create_tag",
@@ -490,6 +491,7 @@ async fn tools_list_returns_the_thirty_eight_tools() {
             "delete_sink_group",
             "delete_tag",
             "get_clock_sync",
+            "get_db_resource",
             "get_grpc_settings",
             "get_mqtt_settings",
             "get_retention",
@@ -498,6 +500,7 @@ async fn tools_list_returns_the_thirty_eight_tools() {
             "get_tag",
             "list_api_keys",
             "list_connections",
+            "list_db_resources",
             "list_drivers",
             "list_groups",
             "list_sink_groups",
@@ -515,9 +518,11 @@ async fn tools_list_returns_the_thirty_eight_tools() {
             "test_connection",
             "test_saved_connection",
             "update_connection",
+            "update_db_resource",
             "update_group",
             "update_sink_group",
             "update_tag",
+            "validate_db_resource",
             "write_recipe",
             "write_tag_value",
         ]
@@ -6533,6 +6538,138 @@ fn postgres_conn_input(name: &str) -> PlcConnectionInput {
         .expect("seal the test password"),
         settings: None,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_resource_tools_only_manage_drafts_with_admin_scope() {
+    use banto_hub_core::db_resources as db;
+
+    let app = test_app("db-resource-draft").await;
+    let reader = common::published_key(&app.pool, "reader", &[]).await.0;
+    for name in [
+        "list_db_resources",
+        "get_db_resource",
+        "create_db_resource",
+        "update_db_resource",
+        "validate_db_resource",
+    ] {
+        let (status, body) =
+            mcp_post(&app.router, Some(&reader), tools_call(name, json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], true, "{name}: {body}");
+        assert!(body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("admin"));
+    }
+    let admin = common::published_key(&app.pool, "db-admin", &["admin"])
+        .await
+        .0;
+    let conn = PlcConnectionService::new(app.pool.clone())
+        .create(postgres_conn_input("recipes-db"))
+        .await
+        .unwrap();
+    let mut definition = json!({"connectionId":conn.id,"schema":"public","table":"recipes",
+        "columns":[{"name":"rpm","column":"rpm","role":"output","dataType":"int32","nullable":false}]});
+    let (status, body) = mcp_post(
+        &app.router,
+        Some(&admin),
+        tools_call(
+            "create_db_resource",
+            json!({
+                "name":"recipes","kind":"dataset","definition":definition
+            }),
+        ),
+    )
+    .await;
+    let created = tool_ok_payload(status, &body);
+    let id = created["resource"]["id"].as_i64().unwrap();
+    let generation = created["resource"]["generation"].as_i64().unwrap();
+    definition["table"] = json!("recipes_new");
+    let args = json!({"id":id,"generation":generation,"definition":definition});
+    let (status, body) = mcp_post(
+        &app.router,
+        Some(&admin),
+        tools_call("update_db_resource", args.clone()),
+    )
+    .await;
+    let updated = tool_ok_payload(status, &body);
+    assert_eq!(updated["resource"]["draft"]["table"], "recipes_new");
+    assert!(updated["resource"]["contractVersion"].is_null());
+    assert_eq!(updated["resource"]["validated"], false);
+    // 古い世代は検証時も外部 DB に接続する前に拒否される。
+    for (name, arguments) in [
+        ("update_db_resource", args),
+        (
+            "validate_db_resource",
+            json!({"id":id,"generation":generation}),
+        ),
+    ] {
+        let (_, body) = mcp_post(&app.router, Some(&admin), tools_call(name, arguments)).await;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("更新世代"));
+    }
+    let (status, body) = mcp_post(
+        &app.router,
+        Some(&admin),
+        tools_call("get_db_resource", json!({"id":id})),
+    )
+    .await;
+    assert_eq!(tool_ok_payload(status, &body), updated);
+    let (status, body) = mcp_post(
+        &app.router,
+        Some(&admin),
+        tools_call("list_db_resources", json!({})),
+    )
+    .await;
+    assert!(!body.to_string().contains("s3cret"));
+    assert_eq!(
+        tool_ok_payload(status, &body)["resources"],
+        json!([updated["resource"]])
+    );
+    // MCP 外で有効化・発行した DB 専用キーでも MCP の認証は通らない。
+    // 実 PostgreSQL への通信は行わず、テスト用 DB の検証結果だけを用意する。
+    sqlx::query(
+        "UPDATE hub_db_resource_versions SET validated=1 WHERE resource_id=? AND version=?",
+    )
+    .bind(id)
+    .bind(updated["resource"]["draftVersion"].as_i64().unwrap())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let active = db::activate(
+        &app.pool,
+        "admin",
+        id,
+        updated["resource"]["generation"].as_i64().unwrap(),
+    )
+    .await
+    .unwrap();
+    let issued = db::issue(
+        &app.pool,
+        "admin",
+        db::IssueKey {
+            name: "recipes-reader".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            grants: vec![db::Grant {
+                resource_id: id,
+                contract_version: active.contract_version.unwrap(),
+                operations: vec!["schema".into()],
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let (status, _) = mcp_post(
+        &app.router,
+        Some(&issued.secret),
+        tools_call("list_db_resources", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 fn sink_group_arguments(db_connection_id: i64, tag_id: i64) -> Value {

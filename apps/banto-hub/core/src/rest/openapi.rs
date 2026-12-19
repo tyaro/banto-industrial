@@ -5,6 +5,7 @@
 //! utoipa が生成する `__path_<fn>` は親の `rest.rs` が `rest/{tag_space,admin_status,write}.rs`
 //! から取り込んでおり、ここでは `use super::{...}` で名前解決する（derive の本文は無変更）。
 
+use super::db_resources;
 use super::{
     __path_v1_events, __path_v1_status, __path_v1_tags, __path_v1_value_read_now,
     __path_v1_value_single, __path_v1_values, __path_v1_write_value, __path_v1_write_values_batch,
@@ -53,6 +54,17 @@ use crate::clock_sync::{
         description = "banto-hub の /api/v1/* API（docs/hub/tag-server-design.md §5.1）。catalog（/api/v1/tags）はクライアントとの互換性契約である（§4.1）: 外部名・安定 ID・revision を用いたバインディングを前提に、フィールド名や JSON 形はこのスキーマとコードが常に一致するよう utoipa で自動生成している。API キーには REST で公開されたグループだけが見える。新方式（published）は追加権限なしで公開タグを読め、Hub の書込み受付、タグの書込み可否、書込み先の照合などの共通条件を満たすと書き込める。旧方式（legacy）はさらに読取りに read または read:{対象}、書込みに write:{外部名} のスコープが必要。取り込み（POST /api/v1/ingest/{id}/values、docs/hub/banto-hub-ingest-design.md §6.2）は push 接続へ値を送る口で、ingest:#{id} スコープの API キー限定。PLC の時計合わせ（/api/plc-connections/{id}/clock-sync、H2）と時計の読取り（/api/plc-connections/{id}/clock、H3）は管理系の REST で、editor のセッションと X-Banto-Client ヘッダが要る。下のログのパネルの取得の口（GET /api/log-feed、#1253）は画面のセッションと X-Banto-Client ヘッダが要り、API キーでは使えない。管理者未満には接続の行だけを返す。生存信号の状態の一覧（GET /api/heartbeats、#1502）は admin のセッションか API キーで読め、API キーには REST で公開された生存信号のタグが見える。旧方式では write:{外部名} のスコープも必要。"
     ),
     paths(
+        db_resources::list,
+        db_resources::get_resource,
+        db_resources::create,
+        db_resources::update,
+        db_resources::validate,
+        db_resources::activate,
+        db_resources::disable,
+        db_resources::delete,
+        db_resources::keys,
+        db_resources::issue,
+        db_resources::revoke,
         v1_tags,
         v1_values,
         v1_value_single,

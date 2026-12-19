@@ -1235,6 +1235,13 @@ jobs:
       # 含む - こちらも BANTO_TEST_PG_URL があるときだけ実 DB を触る）。
       - name: test (db_source unit)
         run: cargo test -p banto-hub-core --lib db_source
+      - name: test (DB resource catalog, real PostgreSQL)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$BANTO_TEST_PG_URL"
+          cargo test -p banto-hub-core --lib -- postgres_resource_catalog_never_writes postgres_saved_connection_through_db_key_revocation | tee "$RUNNER_TEMP/pg-catalog.log"
+          grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/pg-catalog.log"
       # `BANTO_TEST_PG_URL` が無いと skip する試験で、これまで CI のどこでも実 DB で走って
       # いなかった（2026-11-23 に足した）。`--exact` は 0 件一致でも緑になるので、1 件走った
       # ことと skip の分岐を通っていないことを出力で確かめる。
