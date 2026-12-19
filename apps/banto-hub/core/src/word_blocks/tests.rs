@@ -154,9 +154,12 @@ async fn restart_keeps_confirmed_unknown_and_unsent_in_one_row() {
     .unwrap();
     a.sending(960).await.unwrap();
     assert!(a.sending(960).await.is_err());
-    assert!(a.confirmed(1).await.is_err());
-    a.confirmed(960).await.unwrap();
+    assert!(a.confirmed(0, 1).await.is_err());
+    assert!(a.confirmed(1, 960).await.is_err());
+    a.confirmed(0, 960).await.unwrap();
+    a.confirmed(0, 960).await.unwrap();
     a.sending(960).await.unwrap();
+    assert!(a.confirmed(0, 960).await.is_err());
     assert!(a.finish("partial", "timeout", 0, 0, 1920).await.is_err());
     assert!(delete(&db, &actor(), &r.block.name).await.is_err());
     assert!(sqlx::query("DELETE FROM hub_write_audit")
@@ -170,7 +173,7 @@ async fn restart_keeps_confirmed_unknown_and_unsent_in_one_row() {
     assert_eq!(d["unknownWords"], 960);
     assert_eq!(d["unsentWords"], 128);
     assert_eq!(d["blockId"], r.id);
-    assert!(a.confirmed(960).await.is_err());
+    assert!(a.confirmed(960, 960).await.is_err());
     assert!(delete(&db, &actor(), &r.block.name).await.unwrap());
 }
 
@@ -191,7 +194,7 @@ async fn confirmed_write_and_validation_rejection_are_distinct_requests() {
     .await
     .unwrap();
     first.sending(32).await.unwrap();
-    first.confirmed(32).await.unwrap();
+    first.confirmed(0, 32).await.unwrap();
     first.finish("ok", "ok", 0, 0, 32).await.unwrap();
     let next = begin(&db, 7, &r.block.name, Some(&r), 0, 8193, None, None)
         .await
@@ -338,7 +341,7 @@ async fn explicit_refusal_and_restart_between_frames() {
             .await
             .unwrap();
         a.sending(960).await.unwrap();
-        a.confirmed(960).await.unwrap();
+        a.confirmed(0, 960).await.unwrap();
         if !interrupted {
             a.sending(960).await.unwrap();
             a.finish("partial", "rejected", 960, 0, 960).await.unwrap();

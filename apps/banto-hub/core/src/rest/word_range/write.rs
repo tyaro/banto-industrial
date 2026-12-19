@@ -88,13 +88,49 @@ struct Gate {
     run_id: Option<u64>,
     count: u32,
     failure: Mutex<Option<Problem>>,
+    confirming: Mutex<Option<WordStep>>,
+    #[cfg(test)]
+    pause: Option<super::PauseConfirmation>,
 }
 
 impl Gate {
+    // Broker が正常応答を受け取った直後に監査保存だけが期限切れになった場合、
+    // その一分割を監査上で確定する。PLC には再送しない。
+    async fn reconcile(&self, progress: &WordProgress) -> Result<(), Problem> {
+        let chunk = *self.confirming.lock().expect("word gate poisoned");
+        if let Some(chunk) = chunk {
+            if chunk.offset + chunk.words != progress.confirmed
+                || progress.unknown != 0
+                || progress.rejected != 0
+            {
+                return Err(AUDIT);
+            }
+            self.audit
+                .confirmed(chunk.offset as u32, chunk.words as u32)
+                .await
+                .map_err(|_| AUDIT)?;
+        }
+        Ok(())
+    }
+
     async fn check(&self, chunk: WordStep) -> Result<(), Problem> {
         let n = chunk.words as u32;
         if chunk.confirmed {
-            return self.audit.confirmed(n).await.map_err(|_| AUDIT);
+            *self.confirming.lock().expect("word gate poisoned") = Some(chunk);
+            #[cfg(test)]
+            if matches!(self.pause, Some(super::PauseConfirmation::BeforeSave)) {
+                std::future::pending::<()>().await;
+            }
+            self.audit
+                .confirmed(chunk.offset as u32, n)
+                .await
+                .map_err(|_| AUDIT)?;
+            #[cfg(test)]
+            if matches!(self.pause, Some(super::PauseConfirmation::AfterSave)) {
+                std::future::pending::<()>().await;
+            }
+            *self.confirming.lock().expect("word gate poisoned") = None;
+            return Ok(());
         }
         if self.disconnect.has_changed().is_err() || self.caller.has_changed().is_err() {
             return Err(DISCONNECTED);
@@ -229,6 +265,9 @@ async fn dispatch(
         run_id: current.run_id,
         count: range.word_count,
         failure: Mutex::new(None),
+        confirming: Mutex::new(None),
+        #[cfg(test)]
+        pause: extensions.remove::<super::PauseConfirmation>(),
     });
     let checks = gate.clone();
     let progress = handle
@@ -243,7 +282,7 @@ async fn dispatch(
             }
         })
         .await;
-    let problem = (*gate.failure.lock().expect("word gate poisoned")).or_else(|| {
+    let mut problem = (*gate.failure.lock().expect("word gate poisoned")).or_else(|| {
         progress.failure.map(|reason| match reason {
             WordFailure::Disconnected | WordFailure::Rejected => {
                 (StatusCode::BAD_GATEWAY, "word_write_failed")
@@ -251,6 +290,9 @@ async fn dispatch(
             other => rejection(other),
         })
     });
+    if problem.is_some() && problem != Some(AUDIT) && gate.reconcile(&progress).await.is_err() {
+        problem = Some(AUDIT);
+    }
     Ok((progress, problem, gate))
 }
 
@@ -351,9 +393,9 @@ async fn execute(
     let unknown = progress.unknown as u32;
     let result = if unknown != 0 {
         "unknown"
-    } else if confirmed == range.word_count && confirmed != 0 {
+    } else if problem.is_none() && confirmed == range.word_count && confirmed != 0 {
         "ok"
-    } else if confirmed != 0 {
+    } else if confirmed != 0 && confirmed < range.word_count {
         "partial"
     } else {
         "failed"
@@ -380,7 +422,11 @@ async fn execute(
             rejected_words: error.map(|_| rejected),
             unknown_words: error.map(|_| unknown),
             unsent_words: error.map(|_| range.word_count - confirmed - rejected - unknown),
-            result: if result == "ok" { "success" } else { result },
+            result: match (result, error) {
+                ("ok", None) => "success",
+                ("ok", Some(_)) => "failed",
+                _ => result,
+            },
             correlation_id: correlation.map(str::to_owned),
             error,
         }),

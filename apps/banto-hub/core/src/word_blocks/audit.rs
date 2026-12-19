@@ -64,17 +64,30 @@ impl Audit {
         checked(changes.rows_affected())
     }
 
-    pub(crate) async fn confirmed(&self, n: u32) -> Result<(), Error> {
+    // Broker の正常応答に対応する一分割だけを確定する。期限で await が中断されても
+    // SQLite の更新は完了し得るので、再照合時は同じ範囲の確定済みも受け入れる。
+    pub(crate) async fn confirmed(&self, offset: u32, n: u32) -> Result<(), Error> {
         let changes = sqlx::query(
             "UPDATE hub_write_audit SET detail=json_set(detail,'$.unknownWords',0,
-            '$.confirmedWords',json_extract(detail,'$.confirmedWords')+?1)
-            WHERE id=?2 AND word_pending=1 AND ?1>0 AND json_extract(detail,'$.unknownWords')=?1",
+            '$.confirmedWords',?3+?1)
+            WHERE id=?2 AND word_pending=1 AND ?1 BETWEEN 1 AND 960
+            AND json_extract(detail,'$.confirmedWords')=?3 AND json_extract(detail,'$.unknownWords')=?1
+            AND json_extract(detail,'$.wordCount')=json_extract(detail,'$.unsentWords')+?3+?1",
         )
         .bind(i64::from(n))
         .bind(self.id)
+        .bind(i64::from(offset))
         .execute(&self.pool)
         .await?;
-        checked(changes.rows_affected())
+        if changes.rows_affected() == 1 {
+            return Ok(());
+        }
+        sqlx::query("SELECT 1 FROM hub_write_audit WHERE id=?1 AND word_pending=1 AND ?3 BETWEEN 1 AND 960
+            AND json_extract(detail,'$.confirmedWords')=?2+?3 AND json_extract(detail,'$.unknownWords')=0
+            AND json_extract(detail,'$.wordCount')=json_extract(detail,'$.unsentWords')+?2+?3")
+            .bind(self.id).bind(i64::from(offset)).bind(i64::from(n))
+            .fetch_one(&self.pool).await?;
+        Ok(())
     }
 
     pub(crate) async fn finish(

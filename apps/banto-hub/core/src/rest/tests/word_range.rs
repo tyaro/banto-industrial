@@ -11,13 +11,22 @@ use tokio::{
 const READ: &str = "/api/v1/values/line.plan.rows/read-now";
 
 async fn block(env: &TestEnv, listener: &TcpListener) -> i64 {
+    block_with_timing(env, listener, serde_json::Value::Null).await
+}
+
+async fn block_with_timing(
+    env: &TestEnv,
+    listener: &TcpListener,
+    timing: serde_json::Value,
+) -> i64 {
     let (status,conn)=admin_post(&env.router,"/api/plc-connections",&env.admin_token,json!({
         "name":"line","protocol":"slmp","enabled":true,"simulation":false,
         "settings":{"host":"127.0.0.1","port":listener.local_addr().unwrap().port(),"cpu_type":"R"}
     })).await;
     assert_eq!(status, StatusCode::OK, "{conn}");
     let (status,created)=admin_post(&env.router,"/api/word-blocks",&env.admin_token,json!({
-        "name":"line.plan.rows","connection":"line","address":"ZR100000","wordCount":320016,"writable":true
+        "name":"line.plan.rows","connection":"line","address":"ZR100000","wordCount":320016,"writable":true,
+        "timing":timing
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     conn["id"].as_i64().unwrap()
@@ -149,6 +158,10 @@ async fn start(env: &TestEnv, id: i64) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    wait_connected(env, id).await;
+}
+
+async fn wait_connected(env: &TestEnv, id: i64) {
     timeout(Duration::from_secs(4), async {
         while !matches!(
             env.manager.broker_status(id),
@@ -302,6 +315,113 @@ async fn word_write_confirms_chunks_in_one_audit_and_requires_a_live_peer() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], "client_disconnected");
     assert_eq!(detail(&env, "lost").await["unsentWords"], 1);
+    admin_post(
+        &env.router,
+        "/api/collection/stop",
+        &env.admin_token,
+        json!({}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn word_write_reconciles_only_the_acknowledged_chunk_after_audit_timeout() {
+    use crate::{rest::word_range::PauseConfirmation, runtime::connections::Connections};
+    use axum::{extract::ConnectInfo, Extension};
+
+    let env = test_env().await;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = block_with_timing(
+        &env,
+        &socket,
+        json!({"deadlineMs":600, "reserveMs":100, "stepMs":50}),
+    )
+    .await;
+    let (_, published) = issue_api_key(&env.router, &env.admin_token, "write", &[]).await;
+    let token = published["key"].as_str().unwrap();
+    let (status, body) = admin_post(
+        &env.router,
+        "/api/write-control/enable",
+        &env.admin_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    start(&env, id).await;
+    let peer = socket.local_addr().unwrap();
+    let router = env
+        .router
+        .clone()
+        .layer(Extension(Connections::test_peer(peer)))
+        .layer(Extension(ConnectInfo(peer)));
+
+    // 模擬 PLC の正常応答は届く。監査の保存直前と保存直後だけを保留し、
+    // Broker 本来の期限で hook が破棄される両方の順序を検査する。
+    for (pause, correlation, words, result) in [
+        (PauseConfirmation::BeforeSave, "before", 961usize, "partial"),
+        (PauseConfirmation::AfterSave, "after", 32, "failed"),
+    ] {
+        let paused = router.clone().layer(Extension(pause));
+        let (status, body) = admin_post(
+            &paused,
+            WRITE,
+            token,
+            json!({"offset":16,"values":vec![7;words],"correlation_id":correlation}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert_eq!(body["error"], "word_block_timeout");
+        let row = detail(&env, correlation).await;
+        assert_eq!(row["reason"], "word_block_timeout");
+        for record in [&body, &row] {
+            assert_eq!(record["result"], result);
+            assert_eq!(record["confirmedWords"], words.min(960));
+            assert_eq!(record["unknownWords"], 0);
+            assert_eq!(record["rejectedWords"], 0);
+            assert_eq!(record["unsentWords"], words.saturating_sub(960));
+        }
+        wait_connected(&env, id).await;
+        let (status, next) = admin_post(
+            &router,
+            WRITE,
+            token,
+            json!({"offset":4096,"values":[2],"correlation_id":format!("next-{correlation}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_eq!(next["result"], "success");
+    }
+
+    // 保存自体の失敗は中断と異なる。成功扱いせず、保留行を残して同じ接続を止める。
+    sqlx::query(
+        "CREATE TRIGGER fail_confirmation BEFORE UPDATE ON hub_write_audit
+        WHEN NEW.correlation_id='storage' AND json_extract(NEW.detail,'$.confirmedWords')>0
+        BEGIN SELECT RAISE(ABORT,'test storage error'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    for (correlation, confirmed) in [("storage", 1), ("blocked", 0)] {
+        let (status, body) = admin_post(
+            &router,
+            WRITE,
+            token,
+            json!({"offset":5000,"values":[8],"correlation_id":correlation}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], "word_audit_unavailable");
+        assert_eq!(body["result"], "failed");
+        assert_eq!(body["confirmedWords"], confirmed);
+    }
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM hub_write_audit WHERE correlation_id='storage'
+        AND word_pending=1 AND json_extract(detail,'$.unknownWords')=1",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1);
     admin_post(
         &env.router,
         "/api/collection/stop",

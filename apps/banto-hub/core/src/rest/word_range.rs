@@ -29,6 +29,13 @@ use tokio::{sync::oneshot, time::Instant};
 use utoipa::ToSchema;
 pub(super) use write::{write, WordResult, WordWrite};
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum PauseConfirmation {
+    BeforeSave,
+    AfterSave,
+}
+
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Words {
