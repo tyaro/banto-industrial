@@ -1,0 +1,44 @@
+# SCADA Host へのロガー・ヒストリアン・帳票の組み込み
+
+2026-12-19 設計案。[#1209](https://github.com/tyaro/banto-industrial/issues/1209)。下流の確認基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
+
+## 1. 決定済みの構成と今回の提案
+
+**決定済み**。[製品の構成 §6](product-structure.md) に従い、SCADA Host にロガー、ヒストリアン、`banto-reports` を部品として組み込む。ロガーは tstore の書き手、ヒストリアンは締め・保持・読み出し・出来事と警報の引き取り、帳票は定義・集計・完成版・Excel・印刷待ちを担当する。ChronoGazer の起動や独立したヒストリアンサービスは不要。
+
+**提案**。SCADA の記録計画・購読・周期採取と SQLite 履歴を維持する。帳票用 tstore は同じ Host 内で確定済みの記録から作り直せる派生データとする。Host が対象系列と期間を明示して有効にするまで既定で無効。帳票のための Hub 再購読、PLC への別接続、既存記録の二重書きは行わない。
+
+```text
+Hub → SCADA の記録用 SDK → Recorder → scada-historian の SQLite（正本）
+                                     ├→ HistoryHost → 既存の履歴画面
+                                     └→ 確定分の読み出し → 共通ロガー → 帳票用 tstore
+                                                                         ↓
+                                                      banto-historian → tsquery → banto-reports
+```
+
+下段は追加する経路。記録の確定を帳票側の処理待ちにせず、派生側の停止中も既存の記録・履歴照会を続ける。警報の長期履歴は警報サーバーからヒストリアンが別途引き取る。
+
+SQLite を直接読めば派生分の容量は不要だが、帳票集計を全面的に変更し、締めや元データの変更判定も SCADA 向けに実装する必要がある。別購読なら既存の収集ループを使えるが、通信負荷が増え、採取時刻や欠測が SCADA の画面とずれる。派生案は保管領域と再生成の処理時間を要するが、SCADA と同じ観測を基に共通の集計・帳票を使える。
+
+## 2. 現行の履歴で保存される意味
+
+[RecordingRuntime](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/crates/scada-host/src/recording_runtime.rs) は記録 DB を開き、書き手を RecordingSupervisor に、履歴の読み手を HistoryHost に渡す。[ライブ表示](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/crates/scada-host/src/live_trend.rs) は確定後の通知を使うが、キュー超過で古い通知を落とす。取り込みの起点は正本のコミットとする。
+
+- **系列と世代**。[保存形式 8](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/crates/scada-historian/src/store/schema.sql) は Hub 個体とタグの incarnation で系列を識別し、区間ごとの記述を segment に保存する。観測元の世代（Hub 個体・run・カタログ版・SDK 世代）、時計の `clock_epoch`、[記録管理の所有者世代](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/crates/scada-host/src/recording_epoch.rs) は別々の情報。同名タグの再作成や再接続で過去の属性を置き換えない。
+- **品質と SIM**。値を持てるのは Good で由来が real・computed・internal・db の有限数値または真偽値。Bad・Stale・品質不明、SIM・派生 SIM の除外、未解決などは理由付きの無値として区別する。[SDK 側](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/docs/design/runtime/historian-sdk-source.md) で固定した由来との不一致を検出するとグループの記録自体が止まる場合もある。
+- **時刻と欠測**。[Recorder](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/crates/scada-historian/src/recorder.rs) は単調時計で周期を管理し、採取完了時の UTC ミリ秒を `sample_time_ms` と `ingested_at_ms` に記録する。値の `source_time_ms` は別に残す。飛ばした周期の明示的な欠測区間 `[from,to)`、個々の無値、[範囲を確定できない unknownCoverage](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/docs/design/runtime/historian-coverage-projection.md) は別扱い。値があるだけで期間全体の連続性は証明できない。
+- **確定と重複**。[SQLite の書き手](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/crates/scada-historian/src/store/mod.rs) は WAL・同期 FULL を使い、固定メンバーの 1 回分を原子的に確定する。同一 session・sequence の[再送](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/docs/design/runtime/historian-atomic-store.md) は論理内容が一致するときだけ同じ受領結果を返す。[履歴照会](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/crates/scada-historian/src/store/query/mod.rs) は系列ごとに採取時刻・session・sequence 順で、同じミリ秒の別観測を保持できる。
+
+一方、[banto-collect の ExternalSource](../crates/banto-collect/src/external.rs) は最新値を自分の周期で再採取する。外部の Good は由来を問わず記録し、Stale や Bad は NULL になる。[tstore](../crates/banto-tstore/src/schema.rs) はグループごとに時刻を主キーとし、各列は REAL または NULL。[TsWriter](../crates/banto-tstore/src/writer.rs) は同時刻で後の行を優先し、現在のローカル日付でファイルを切り替える。append はバッファ受理で、書き込み失敗が続くと行を失い得る。このままでは過去の確定分の再生、観測の識別、欠測理由の復元を保証できない。
+
+## 3. 確定分の取り込みと再生成（提案）
+
+以下は両リポジトリで必要な拡張。正本の書き手と既存の収集 API は維持する。
+
+1. **一貫した読み出し**。SCADA 側に、同じ読み取りスナップショットから対象範囲の観測・計画・世代・欠測証拠とコミット上限を取り出す口を設ける。公開の [履歴検索](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/docs/design/runtime/historian-query-snapshot.md) では観測元の内部世代を返さず、複数要求で同じ断面を再利用できない。保持処理と調整し、読み出し中に断面を維持できなければやり直す。
+2. **共通ロガーの取り込み口**。周期採取を経由せず、確定済みの行を指定した日付・構成の作業領域へ書けるようにする。帳票の時刻は採取時刻。系列・segment と帳票のタグ・型の対応を版管理し、真偽値は型を残して 0/1 にする。無値は NULL とし、品質・由来・理由・各時刻・世代・欠測区間と元の観測 ID を同じ世代の付随記録に残す。集計で無値をゼロや前値で補わない。必要な区別を読み出し・集計まで保てない系列や期間は有効にしない。
+3. **日ごとの締め判定**。初版では SCADA の記録側に、日ごとに対象系列・計画版・時刻範囲（開始を含み終了を除く）・確定位置・欠測証拠を固定し、締められるかを返す機能を新設する。`last_commit` だけでは判定しない。予定した採取がすべて記録済みか明示的な欠測なら、欠けを残して締められる。処理中の採取がある日や対象範囲を確定できない日は未確定とし、Host は公開を待つ。
+4. **再開と公開**。配置とストアの ID、元の確定範囲、対応表の版を記録する。同一系列・session・sequence の同内容は一度だけ反映する。内容違い、または別観測が同一系列・同一採取時刻で衝突した場合は対象範囲の公開を止める。時刻をずらしたり後勝ちにしたりしない。書き込み完了・転記漏れゼロ・件数と内容の照合後にファイル群と進捗を一つの世代として公開する。中断時は未公開分を破棄し、最後の公開済み地点から再開する。
+5. **旧履歴・遅着・復元**。既存履歴は移動せず、必要な証拠が残る指定期間だけ初回に取り込む。日をまたぐ遅着・時計の巻き戻りや、固定時と公開時の計画版・対応表の版違いがあれば、関係する日ごとに締め判定をやり直す。影響する日と締め済みの集計を別世代に再生成し、照合後に公開を再判定する。復元や正本の入れ替えで連続性を証明できなければ進捗を流用しない。完成帳票は維持して元データの変更を表示する。[保持による本文削除](https://github.com/tyaro/temp-scada/blob/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6/docs/design/runtime/historian-retention-compaction.md) 後や旧形式で証拠が足りない範囲は再生成不可と明示する。必要な再生成期間を正本の保持期間内に収める。
+
+続きは [Host 内の配線](scada-host-wiring.md) と [段階別の受入と切り戻し](scada-host-acceptance.md)。
