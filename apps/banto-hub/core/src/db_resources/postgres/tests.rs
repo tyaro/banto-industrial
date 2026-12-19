@@ -53,6 +53,24 @@ fn verify_full_unless_explicit_literal_loopback() {
 }
 
 #[tokio::test]
+async fn usage_counts_waiting_until_cancel_and_in_use_until_release() {
+    let local = Slots::new(1, 1, 2);
+    let stats = Usage::new();
+    let first = local.reserve_counted("command", &stats).await.unwrap();
+    let view = || stats.snapshot("command", 1, &local);
+    assert_eq!(view().in_use, 1);
+    assert_eq!(view().waiting, 0);
+    let mut blocked = Box::pin(local.reserve_counted("command", &stats));
+    assert!(futures_util::poll!(&mut blocked).is_pending());
+    assert_eq!(view().waiting, 1);
+    drop(blocked);
+    assert_eq!(view().waiting, 0);
+    assert_eq!(view().timeouts, 0);
+    drop(first);
+    assert_eq!(view().in_use, 0);
+}
+
+#[tokio::test]
 async fn a_connection_reserves_separate_slots_for_read_and_write() {
     let a = slots(i64::MAX).unwrap();
     let b = slots(i64::MAX).unwrap();
@@ -87,6 +105,11 @@ async fn postgres_resource_catalog_never_writes() {
         SET LOCAL ROLE hub_db_probe_client;
     ").execute(&mut *tx).await.unwrap();
     let mut d = batch();
+    assert!(check_catalog(&mut tx, "command", &d)
+        .await
+        .unwrap_err()
+        .contains("SELECT"));
+    sqlx::raw_sql("RESET ROLE; GRANT SELECT(record,batch) ON hub_db_probe_fixture.batches TO hub_db_probe_client; SET LOCAL ROLE hub_db_probe_client;").execute(&mut *tx).await.unwrap();
     check_catalog(&mut tx, "command", &d).await.unwrap();
     d.unique_constraint = Some("other_key".into());
     assert!(check_catalog(&mut tx, "command", &d)
@@ -111,7 +134,7 @@ async fn postgres_resource_catalog_never_writes() {
     read.record_name = None;
     read.unique_constraint = None;
     check_catalog(&mut tx, "dataset", &read).await.unwrap();
-    read.columns[0].column = "batch".into();
+    read.columns[0].column = "extra".into();
     assert!(check_catalog(&mut tx, "dataset", &read)
         .await
         .unwrap_err()

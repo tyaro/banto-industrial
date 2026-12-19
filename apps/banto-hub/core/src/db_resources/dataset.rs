@@ -1,5 +1,5 @@
 //! レシピ照会。操作の許可はキーと有効版を同じ SQLite スナップショットで判定する。
-mod audit;
+pub(super) mod audit;
 mod input;
 #[cfg(test)]
 mod tests;
@@ -72,10 +72,10 @@ impl From<AuthorizationError> for DatasetError {
 
 // 管理側は版切替前に書込権を待つ。待機中は新しい照会の try_read が失敗する。
 // 同一プロセスの別の Hub が同じ内部 ID を持つ場合も、契約版は有効化ごとに異なる。
-type Gate = RwLock<()>;
+pub(super) type Gate = RwLock<()>;
 static GATES: LazyLock<Mutex<HashMap<String, Weak<Gate>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-fn gate(version: &str) -> Result<Arc<Gate>, Error> {
+pub(super) fn gate(version: &str) -> Result<Arc<Gate>, Error> {
     let mut gates = GATES.lock().map_err(|_| Error::Storage)?;
     gates.retain(|_, weak| weak.strong_count() > 0);
     if let Some(lock) = gates.get(version).and_then(Weak::upgrade) {
@@ -171,7 +171,7 @@ pub(crate) async fn dataset_list(pool: &SqlitePool, secret: &str) -> Result<Valu
     audit.finish(result).await
 }
 
-fn public_column(c: &Column) -> Value {
+pub(super) fn public_column(c: &Column) -> Value {
     let mut column = json!({"name":c.name,"type":c.data_type,"nullable":c.nullable});
     for (name, limit) in [
         ("maxBytes", c.max_bytes),
@@ -285,5 +285,9 @@ pub(crate) async fn dataset_rows(
         bounded(json!({"contractVersion":version,"rows":rows,"nextCursor":null}))
     }
     .await;
-    audit.finish(result).await
+    let result = audit.finish(result).await;
+    if matches!(result, Err(DatasetError::Timeout)) {
+        postgres::record_timeout("dataset");
+    }
+    result
 }

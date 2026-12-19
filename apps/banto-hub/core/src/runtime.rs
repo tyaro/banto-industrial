@@ -193,10 +193,11 @@ use std::time::Duration;
 
 use banto_collect::{CollectorOptions, Quality, RegistrySnapshot};
 use banto_core::BantoError;
+#[cfg(test)]
+use banto_server::bind as bind_server;
 use banto_server::{
-    bind as bind_server, lan_urls_for_bind, request_is_loopback_local, static_router,
-    with_security_headers_using, RunningServer, SecurityHeaders, ServerConfig, WriteLedger,
-    TAURI_IPC_CONNECT_SRC,
+    lan_urls_for_bind, request_is_loopback_local, static_router, with_security_headers_using,
+    RunningServer, SecurityHeaders, ServerConfig, WriteLedger, TAURI_IPC_CONNECT_SRC,
 };
 use banto_tags::{
     CollectionGroupService, ConnectionSettingsInput, PlcConnectionService, TagService,
@@ -239,9 +240,27 @@ use crate::users::UsersService;
 use crate::write_audit::{RejectionWriter, WriteAuditService};
 use crate::write_control::{load_startup_decision, WriteControl};
 
+pub(crate) mod connections;
 mod identity;
 mod lan;
 pub(crate) use lan::LanTlsStatus;
+
+/// banto_server::bind と同じアドレスに bind し、待受の I/O にだけ切断通知を足す。
+pub(crate) async fn serve_plain(
+    config: ServerConfig,
+    app: axum::Router,
+    writes: &WriteLedger,
+) -> Result<RunningServer, BantoError> {
+    let addr = format!("{}:{}", config.bind, config.port);
+    let tcp = tokio::net::TcpListener::bind(&addr).await.map_err(|err| BantoError::Other(format!(
+        "サーバの起動に失敗しました（{addr}）: {err}。ポート番号を変更するか、他のプロセスがそのポートを使用していないか確認してください。"
+    )))?;
+    let connections = connections::Connections::default();
+    let bound = banto_server::BoundServer::from_listener(connections.listener(tcp))?;
+    Ok(bound
+        .with_write_ledger(writes)
+        .serve(connections.attach(app, writes)))
+}
 
 /// 旧 `BANTO_DB`未設定時の相対既定 DB パス（後方互換・ドキュメント用）。
 /// T17-1（docs/hub/banto-hub-t17-design.md §3「T17-1」・P1）以降、3ホストの
@@ -1196,13 +1215,17 @@ impl HubRuntime {
         // 世代に残った書き込みも待つ（`crate::tls_listener` のモジュール doc「書き込みの切り離し」）。
         let listener_writes = WriteLedger::new();
         // Plain listener keeps the configured port; shell UI uses its own HTTPS origin.
-        let server = match bind_server(ServerConfig {
-            bind: bind.clone(),
-            port,
-        })
+        let server = match serve_plain(
+            ServerConfig {
+                bind: bind.clone(),
+                port,
+            },
+            app.clone(),
+            &listener_writes,
+        )
         .await
         {
-            Ok(bound) => bound.with_write_ledger(&listener_writes).serve(app.clone()),
+            Ok(server) => server,
             Err(err) => {
                 // ここまでに起こした背景タスクを残さない（`JoinHandle` を捨てても
                 // タスクは止まらない。#557 のレビュー指摘）。

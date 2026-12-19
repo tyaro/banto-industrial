@@ -280,6 +280,7 @@ impl TlsConfig {
 /// モジュール doc「失効による停止」。
 #[derive(Default)]
 pub(crate) struct Severance {
+    connections: crate::runtime::connections::Connections,
     severed: AtomicBool,
     next_id: AtomicU64,
     sockets: Mutex<HashMap<u64, std::net::TcpStream>>,
@@ -292,6 +293,7 @@ impl Severance {
 
     /// 印を立て、登録したすべての接続を OS の上で閉じる（`shutdown(Both)`）。何度呼んでもよい。
     fn sever(&self) {
+        self.connections.sever();
         let mut sockets = self.sockets();
         self.severed.store(true, Ordering::SeqCst);
         for (_, socket) in sockets.drain() {
@@ -835,7 +837,8 @@ pub(crate) async fn start_plain_reserved(
     // TLS の口と同じく banto の `serve` に通す（#947。モジュール doc「書き込みの切り離し」）。
     // shell の口なので台帳は自分だけで持つ（[`start_reserved`]）。
     let writes = WriteLedger::new();
-    let server = BoundServer::from_listener(listener)
+    let app = severance.connections.attach(app, &writes);
+    let server = BoundServer::from_listener(severance.connections.listener(listener))
         .map_err(|err| TlsError::Bind(io::Error::other(err.to_string())))?
         .with_write_ledger(&writes)
         .serve(app);
@@ -850,7 +853,7 @@ pub(crate) async fn start_plain_reserved(
 
 /// DB の確認中はソケットだけを保持し、まだ受付タスクを起こさない。
 pub(crate) struct BoundTls {
-    server: BoundServer<TlsListener>,
+    server: BoundServer<crate::runtime::connections::Tracked<TlsListener>>,
     begin: oneshot::Sender<()>,
     #[cfg(windows)]
     acceptor: Arc<RwLock<TlsAcceptor>>,
@@ -910,7 +913,7 @@ impl BoundTls {
             handshakes: JoinSet::new(),
             begin: Some(begun),
         };
-        let server = BoundServer::from_listener(listener)
+        let server = BoundServer::from_listener(severance.connections.listener(listener))
             .map_err(|err| io::Error::other(err.to_string()))?;
         Ok(Self {
             server,
@@ -945,6 +948,7 @@ impl BoundTls {
         let local_addr = self.local_addr();
         // 実際に TLS を終端する待受だけが付ける。平文の shell や転送ヘッダーは対象外。
         let app = app.layer(axum::Extension(crate::rest::DatasetTls));
+        let app = self.severance.connections.attach(app, writes);
         let server = self.server.with_write_ledger(writes).serve(app);
         let running = RunningTlsListener {
             #[cfg(windows)]

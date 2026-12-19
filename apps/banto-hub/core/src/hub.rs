@@ -1189,6 +1189,8 @@ pub struct CollectorManager {
     /// 終了の冒頭で閉じ、pool を閉じる前に待つ（`crate::runtime` の「シャットダウン順序」）。
     /// handler の state が持つ `manager` から届くので、この manager に置く。
     detached: DetachedTasks,
+    pub(crate) command_state: tokio::sync::Mutex<crate::db_resources::CommandState>,
+    pub(crate) command_halted: std::sync::atomic::AtomicBool,
     /// The running `Collector` itself (`None` when nothing is enabled to
     /// collect - a normal state, not an error, see
     /// [`CollectorManager::apply_run`]). **`tokio::sync::Mutex`, not
@@ -1318,6 +1320,8 @@ impl CollectorManager {
             db_source,
             ingest,
             detached: DetachedTasks::new(),
+            command_state: Default::default(),
+            command_halted: Default::default(),
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
                 map: Arc::new(TagMap::empty()),

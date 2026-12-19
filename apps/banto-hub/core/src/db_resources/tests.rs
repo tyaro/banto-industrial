@@ -19,7 +19,7 @@ pub(super) fn dataset() -> CreateResource {
     .unwrap()
 }
 
-fn command() -> CreateResource {
+pub(super) fn command() -> CreateResource {
     serde_json::from_value(json!({"kind":"command","name":"batch","definition":{
         "connectionId":901,"schema":"public","table":"batches","recordName":"result","uniqueConstraint":"batch_unique","columns":[
             {"name":"record","column":"record","dataType":"string","maxBytes":64,"nullable":false,"role":"recordName"},

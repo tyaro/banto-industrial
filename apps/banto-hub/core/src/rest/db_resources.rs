@@ -27,6 +27,15 @@ pub(super) fn router(
         .route("/api/db-resources/{id}/disable", post(disable))
         .route("/api/db-keys", get(keys).post(issue))
         .route("/api/db-keys/{id}", axum::routing::delete(revoke))
+        .route(
+            "/api/db-command-acceptance",
+            get(command_status).put(set_command_acceptance),
+        )
+        .route("/api/db-command-investigations", post(open_investigation))
+        .route(
+            "/api/db-command-investigations/{id}/close",
+            post(close_investigation),
+        )
         .layer(middleware::from_fn_with_state(
             manager.pool(),
             audit_rejection,
@@ -76,6 +85,9 @@ async fn audit_rejection(
         ("POST", "/api/db-resources/{id}/disable") => "disable",
         ("POST", "/api/db-keys") => "issue",
         ("DELETE", "/api/db-keys/{id}") => "revoke",
+        ("PUT", "/api/db-command-acceptance") => "acceptance",
+        ("POST", "/api/db-command-investigations") => "investigation_open",
+        ("POST", "/api/db-command-investigations/{id}/close") => "investigation_close",
         _ => return next.run(request).await,
     };
     let id = request
@@ -86,6 +98,9 @@ async fn audit_rejection(
         .and_then(|s| s.parse::<i64>().ok());
     let (resource, key) = if action == "revoke" {
         (None, id)
+    } else if action == "investigation_close" {
+        // 調査 ID は資源 ID とは別の番号。
+        (None, None)
     } else {
         (id, None)
     };
@@ -392,6 +407,116 @@ async fn revoke(
     change(&manager, async move {
         db::revoke(&pool, &actor.username, id).await?;
         Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct DbCommandStatus {
+    enabled: bool,
+    in_flight: i64,
+    pending: i64,
+    unresolved: i64,
+    audit_failed: bool,
+    /// 今回の起動後に発生した最後の DB 登録監査障害（UTC）。復旧後も保持する。
+    last_audit_failure_at: Option<String>,
+    slots: Vec<crate::db_resources::postgres::SlotStatus>,
+    investigations: Vec<DbCommandInvestigation>,
+    recent: Vec<DbCommandAudit>,
+    retention: Vec<DbAuditRetention>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct DbCommandInvestigation {
+    id: i64,
+    result: String,
+    source_id: Option<String>,
+    request_id: Option<i64>,
+    correlation_id: String,
+    opened_at: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct DbCommandAudit {
+    id: i64,
+    at: String,
+    correlation_id: String,
+    result: String,
+    reason: Option<String>,
+    resource_id: i64,
+    contract_version: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct DbAuditRetention {
+    category: String,
+    count: i64,
+    oldest_at: Option<String>,
+}
+
+/// DB 登録の受付状態と照合待ちの案件を確認する。管理者セッションと X-Banto-Client が必要。
+#[utoipa::path(get,path="/api/db-command-acceptance",tag="db-admin",
+    responses((status=200,body=DbCommandStatus,description="受付状態・調査・直近の結果・監査保持状況")))]
+async fn command_status(State(manager): State<Arc<CollectorManager>>) -> Reply {
+    Ok(Json(db::command_status(&manager).await?).into_response())
+}
+
+/// PLC 書き込みとは独立に DB 登録を停止・再開する。
+#[utoipa::path(put,path="/api/db-command-acceptance",tag="db-admin",request_body=db::AcceptanceInput,
+    responses((status=200,body=DbCommandStatus,description="変更後の状態"),(status=409,description="調査中、監査未確定など")))]
+async fn set_command_acceptance(
+    State(manager): State<Arc<CollectorManager>>,
+    Extension(actor): Extension<AuditActor>,
+    body: Body<db::AcceptanceInput>,
+) -> Reply {
+    let input = input(body)?;
+    let service = manager.clone();
+    change(&manager, async move {
+        Ok(
+            Json(db::set_command_acceptance(&service, &actor.username, input).await?)
+                .into_response(),
+        )
+    })
+    .await
+}
+
+/// SCADA 側だけで結果不明となった案件の調査を開始する。再送はしない。
+#[utoipa::path(post,path="/api/db-command-investigations",tag="db-admin",request_body=db::InvestigationInput,
+    responses((status=200,body=DbCommandStatus,description="調査を反映した受付状態"),(status=409,description="開始条件が未成立")))]
+async fn open_investigation(
+    State(manager): State<Arc<CollectorManager>>,
+    Extension(actor): Extension<AuditActor>,
+    body: Body<db::InvestigationInput>,
+) -> Reply {
+    let input = input(body)?;
+    let service = manager.clone();
+    change(&manager, async move {
+        Ok(Json(db::open_investigation(&service, &actor.username, input).await?).into_response())
+    })
+    .await
+}
+
+/// 取引終了確認後に照合結果を記録し調査を終了する。元の応答は変更しない。
+#[utoipa::path(post,path="/api/db-command-investigations/{id}/close",tag="db-admin",request_body=db::ResolutionInput,
+    params(("id"=i64,Path)),responses((status=200,body=DbCommandStatus,description="調査終了後の状態"),
+        (status=409,description="終了条件が未成立"),(status=422,description="照合結果・根拠が不正")))]
+async fn close_investigation(
+    State(manager): State<Arc<CollectorManager>>,
+    Extension(actor): Extension<AuditActor>,
+    Path(id): Path<i64>,
+    body: Body<db::ResolutionInput>,
+) -> Reply {
+    let input = input(body)?;
+    let service = manager.clone();
+    change(&manager, async move {
+        Ok(
+            Json(db::close_investigation(&service, &actor.username, id, input).await?)
+                .into_response(),
+        )
     })
     .await
 }

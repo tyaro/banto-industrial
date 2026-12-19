@@ -86,6 +86,7 @@
 //! - `0121_hub_api_key_mode.sql` は既存 API キーを旧方式のまま保持する。
 //! - `0122_db_resources.sql` は外部 DB の定義・専用キー・監査を追加する。
 //! - `0123_dataset_audit.sql` は照会監査と区分別の保持を追加する。
+//! - `0124_db_commands.sql` は DB 登録の受付・調査記録と監査保持を追加する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -440,6 +441,9 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     crate::db_resources::install_guards(pool)
         .await
         .map_err(banto_storage::storage_error)?;
+    crate::db_resources::recover_commands(pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
     // 読取専用の照会は再起動時に再実行しない。登録の結果不明とは区別する。
     sqlx::query(
         "UPDATE hub_db_audit SET result='interrupted',reason='restart'
@@ -626,7 +630,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124
             ]
         );
     }
@@ -759,7 +763,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =

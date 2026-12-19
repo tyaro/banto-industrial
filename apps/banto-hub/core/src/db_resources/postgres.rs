@@ -1,4 +1,5 @@
 //! DB 資源の接続枠と読み取り専用のカタログ照合。照会時にも同一取引で再確認する。
+pub(crate) mod command;
 mod recipe;
 use super::model::{validate_definition, Column, Definition};
 pub(crate) use recipe::recipe_rows;
@@ -9,6 +10,7 @@ use sqlx::{
 use std::{
     collections::HashMap,
     net::IpAddr,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
@@ -42,7 +44,78 @@ impl Slots {
     }
 }
 
-static TOTAL: Slots = Slots::new(8, 4, 32);
+const READ_CAPACITY: usize = 8;
+const WRITE_CAPACITY: usize = 4;
+static TOTAL: Slots = Slots::new(READ_CAPACITY, WRITE_CAPACITY, 32);
+static READ_STATS: Usage = Usage::new();
+static WRITE_STATS: Usage = Usage::new();
+
+struct Usage {
+    waiting: AtomicUsize,
+    timeouts: AtomicU64,
+}
+
+impl Usage {
+    const fn new() -> Self {
+        Self {
+            waiting: AtomicUsize::new(0),
+            timeouts: AtomicU64::new(0),
+        }
+    }
+    fn enter_queue(&self) -> Waiting<'_> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        Waiting(self)
+    }
+    fn snapshot(&self, kind: &'static str, capacity: usize, slots: &Slots) -> SlotStatus {
+        SlotStatus {
+            kind,
+            capacity,
+            in_use: capacity - slots.for_kind(kind).available_permits(),
+            waiting: self.waiting.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// 待機中に呼出元が切断した場合も、待機枠を返すのと同時に計数を戻す。
+struct Waiting<'a>(&'a Usage);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SlotStatus {
+    kind: &'static str,
+    capacity: usize,
+    /// 管理側の検証と、通信終了後の後始末も含む全体枠の使用数。
+    in_use: usize,
+    waiting: usize,
+    /// 起動後に rows / execute が timeout を返した要求数（結果不明も含む）。
+    /// 受付前の HTTP 期限、管理検証、枠の待ち切れ（busy）は除く。
+    timeouts: u64,
+}
+
+pub(super) fn slot_status() -> [SlotStatus; 2] {
+    [
+        READ_STATS.snapshot("dataset", READ_CAPACITY, &TOTAL),
+        WRITE_STATS.snapshot("command", WRITE_CAPACITY, &TOTAL),
+    ]
+}
+
+fn usage(kind: &str) -> &'static Usage {
+    if kind == "command" {
+        &WRITE_STATS
+    } else {
+        &READ_STATS
+    }
+}
+
+pub(super) fn record_timeout(kind: &str) {
+    usage(kind).timeouts.fetch_add(1, Ordering::Relaxed);
+}
 static PER_CONNECTION: LazyLock<Mutex<HashMap<i64, Weak<Slots>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -67,8 +140,17 @@ impl Slots {
         &self,
         kind: &str,
     ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'static>), &'static str> {
+        self.reserve_counted(kind, usage(kind)).await
+    }
+
+    async fn reserve_counted(
+        &self,
+        kind: &str,
+        stats: &Usage,
+    ) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'static>), &'static str> {
         let _queued = TOTAL.waiting.try_acquire().map_err(|_| BUSY)?;
         let _local_queue = self.waiting.try_acquire().map_err(|_| BUSY)?;
+        let _waiting = stats.enter_queue();
         timeout(Duration::from_millis(500), async {
             let local = self.for_kind(kind).acquire().await.map_err(|_| BUSY)?;
             let global = TOTAL.for_kind(kind).acquire().await.map_err(|_| BUSY)?;
@@ -184,6 +266,7 @@ struct Attribute {
     writable: bool,
     required: bool,
     permitted: bool,
+    readable: bool,
 }
 impl Attribute {
     fn matches(&self, c: &Column) -> bool {
@@ -291,7 +374,8 @@ async fn inspect(
         "SELECT a.attname::text AS name, COALESCE(t.typname::text,'') AS type_name, a.atttypmod AS modifier,
                 a.attnotnull AS not_null, a.attgenerated='' AND a.attidentity<>'a' AS writable,
                 a.attnotnull AND NOT a.atthasdef AND a.attidentity='' AND a.attgenerated='' AS required,
-                has_column_privilege(a.attrelid,a.attnum,$2::text) AS permitted
+                has_column_privilege(a.attrelid,a.attnum,$2::text) AS permitted,
+                has_column_privilege(a.attrelid,a.attnum,'SELECT') AS readable
          FROM pg_attribute a LEFT JOIN pg_type t ON t.oid=a.atttypid AND t.typnamespace='pg_catalog'::regnamespace
          WHERE a.attrelid=$1::bigint::oid AND a.attnum>0 AND NOT a.attisdropped")
         .bind(oid).bind(if command {"INSERT"} else {"SELECT"}).fetch_all(&mut *pg).await.map_err(CatalogError::Query)?;
@@ -302,6 +386,10 @@ async fn inspect(
             .ok_or("対象列がないか、未対応の型です")?;
         if !attr.permitted {
             return Err("対象列の権限がありません".into());
+        }
+        // ON CONFLICT ON CONSTRAINT は衝突判定に使う両列の SELECT も要求する。
+        if command && matches!(col.role.as_str(), "recordName" | "batchId") && !attr.readable {
+            return Err("記録名とバッチ識別子の両列に SELECT 権限が必要です".into());
         }
         if command && !attr.writable {
             return Err("自動生成列には登録できません".into());
@@ -320,6 +408,7 @@ async fn inspect(
         return Err("値の指定が必要な列が不足しています".into());
     }
     let physical = |role: &str| d.columns.iter().find(|c| c.role == role).map(|c| &c.column);
+    statement_budget(pg, deadline).await?;
     let unique: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM pg_constraint c
          JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attname::text=$3

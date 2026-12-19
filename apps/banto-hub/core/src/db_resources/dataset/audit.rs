@@ -3,7 +3,7 @@ use sqlx::SqlitePool;
 use std::time::Instant;
 
 /// 要求 ID は hub_db_audit.id。引数・検索結果や外部エラーの文字列は渡さない。
-pub(super) struct Audit<'a> {
+pub(in crate::db_resources) struct Audit<'a> {
     pool: &'a SqlitePool,
     action: &'static str,
     start: Instant,

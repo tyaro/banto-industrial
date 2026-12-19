@@ -13,8 +13,9 @@ use sqlx::{Connection, PgConnection};
 use std::{net::IpAddr, panic::AssertUnwindSafe};
 use tower::ServiceExt;
 
-#[tokio::test]
-async fn postgres_saved_connection_through_db_key_revocation() {
+pub(super) async fn with_postgres(
+    run: impl AsyncFnOnce(&mut PgConnection, &TestEnv, i64, &str, &str, bool),
+) {
     let Ok(url) = std::env::var("BANTO_TEST_PG_URL") else {
         eprintln!("skipped: BANTO_TEST_PG_URL unset");
         return;
@@ -48,7 +49,7 @@ async fn postgres_saved_connection_through_db_key_revocation() {
     getrandom::fill(&mut bytes).unwrap();
     let suffix = hex::encode(&bytes[..12]);
     let schema = format!("hub_test_{suffix}");
-    let role = format!("hub_reader_{suffix}");
+    let role = format!("hub_client_{suffix}");
     getrandom::fill(&mut bytes).unwrap();
     let password = hex::encode(bytes);
     let mut tx = pg.begin().await.unwrap();
@@ -67,10 +68,7 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         END;
         $setup$;
         CREATE SCHEMA {schema};
-        CREATE TABLE {schema}.recipes(product_no integer NOT NULL, speed integer NOT NULL, memo text);
-        INSERT INTO {schema}.recipes VALUES (42,800,NULL),(43,200,'first'),(43,300,'second');
         GRANT USAGE ON SCHEMA {schema} TO {role};
-        GRANT SELECT(product_no,speed,memo) ON {schema}.recipes TO {role};
     "
     )))
     .execute(&mut *tx)
@@ -87,9 +85,30 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         assert_eq!(status,StatusCode::OK);
         assert!(!conn.to_string().contains(&password));
         assert_eq!(conn["settings"]["password"]["$secret"],"set");
+        run(&mut pg,&env,conn["id"].as_i64().unwrap(),&schema,&role,local).await;
+    }).catch_unwind().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {schema} CASCADE; DROP ROLE {role};"
+    )))
+    .execute(&mut pg)
+    .await
+    .expect("試験用スキーマとロールの削除");
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn postgres_saved_connection_through_db_key_revocation() {
+    with_postgres(async |pg,env,connection_id,schema,role,local|{
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE {schema}.recipes(product_no integer NOT NULL, speed integer NOT NULL, memo text);
+             INSERT INTO {schema}.recipes VALUES (42,800,NULL),(43,200,'first'),(43,300,'second');
+             GRANT SELECT(product_no,speed,memo) ON {schema}.recipes TO {role};"
+        ))).execute(&mut *pg).await.unwrap();
         let (status,draft)=admin_post(&env.router,"/api/db-resources",&env.admin_token,json!({
             "name":"recipes","kind":"dataset",
-            "definition":{"connectionId":conn["id"],"schema":schema,"table":"recipes",
+            "definition":{"connectionId":connection_id,"schema":schema,"table":"recipes",
                 "allowInsecureLoopback":local,"mode":"zeroOrOne",
                 "columns":[
                     {"name":"number","column":"product_no","role":"argument","dataType":"int32","nullable":false},
@@ -98,10 +117,10 @@ async fn postgres_saved_connection_through_db_key_revocation() {
                 ]}
         })).await;
         assert_eq!(status,StatusCode::CREATED,"{draft}");
-        let validated=transition(&env,&draft,"validate").await;
+        let validated=transition(env,&draft,"validate").await;
         assert_eq!(validated["validated"],true);
         assert!(validated["contractVersion"].is_null());
-        let active=transition(&env,&validated,"activate").await;
+        let active=transition(env,&validated,"activate").await;
         let version=active["contractVersion"].as_str().unwrap();
         let (status,issued)=admin_post(&env.router,"/api/db-keys",&env.admin_token,json!({
             "name":"recipes-reader","expiresAt":"2099-01-01T00:00:00Z",
@@ -113,22 +132,13 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         assert_eq!(access.resource_id,draft["id"].as_i64().unwrap());
         assert_eq!(access.key_id,issued["key"]["id"].as_i64().unwrap());
         let app=env.router.clone().layer(Extension(ConnectInfo(std::net::SocketAddr::from(([127,0,0,1],3000)))));
-        exercise_recipe(&mut pg,&app,secret,version,&schema,&role).await;
-        detached_recipe(&mut pg,&app,secret,version,&schema,&role,conn["id"].as_i64().unwrap()).await;
+        exercise_recipe(pg,&app,secret,version,schema,role).await;
+        detached_recipe(pg,&app,secret,version,schema,role,connection_id).await;
         let path=format!("/api/db-keys/{}",access.key_id);
         assert_eq!(admin_delete(&env.router,&path,&env.admin_token).await.0,StatusCode::NO_CONTENT);
         assert_eq!(authorize(&env.pool,secret,"recipes","rows",Some(version)).await.unwrap_err(),AuthorizationError::Unauthorized);
         call(&app,Some(secret),ROWS,"{}",StatusCode::UNAUTHORIZED).await;
-    }).catch_unwind().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA {schema} CASCADE; DROP ROLE {role};"
-    )))
-    .execute(&mut pg)
-    .await
-    .expect("試験用スキーマとロールの削除");
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
+    }).await;
 }
 
 async fn exercise_recipe(
@@ -273,7 +283,7 @@ async fn detached_recipe(
     assert_eq!(invalid["code"], "invalid_value");
 }
 
-async fn transition(env: &TestEnv, row: &Value, action: &str) -> Value {
+pub(super) async fn transition(env: &TestEnv, row: &Value, action: &str) -> Value {
     let path = format!("/api/db-resources/{}/{action}", row["id"]);
     let request = Request::post(path)
         .header("Authorization", format!("Bearer {}", env.admin_token))

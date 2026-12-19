@@ -238,6 +238,12 @@ async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
     .unwrap();
     // 本文受信で 4.9 秒を使った場合、残る 100 ms は監査用。接続設定は読まない。
     let deadline = Instant::now() + Duration::from_millis(100);
+    let timeouts = || {
+        json!(postgres::slot_status())[0]["timeouts"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = timeouts();
     assert_eq!(
         dataset_rows(&db, &service, &tasks, &k.secret, "recipe", &body, deadline)
             .await
@@ -249,6 +255,7 @@ async fn elapsed_request_budget_prevents_postgres_even_before_http_timeout() {
         .await
         .unwrap();
     assert_eq!(reason, "timeout");
+    assert!(timeouts() > before);
 }
 
 #[tokio::test]

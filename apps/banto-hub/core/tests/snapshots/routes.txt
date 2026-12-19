@@ -16,6 +16,7 @@ GET /api/auth/status
 GET /api/collection-groups
 GET /api/collection-groups/{id}
 GET /api/collection-groups/{id}/publication
+GET /api/db-command-acceptance
 GET /api/db-keys
 GET /api/db-resources
 GET /api/db-resources/{id}
@@ -54,6 +55,8 @@ GET /api/ui-settings/{key}
 GET /api/users
 GET /api/v1/datasets
 GET /api/v1/datasets/{name}/schema
+GET /api/v1/db-commands
+GET /api/v1/db-commands/{name}/schema
 GET /api/v1/events
 GET /api/v1/ingest/{id}/stream
 GET /api/v1/openapi.json
@@ -84,6 +87,8 @@ POST /api/collection/reapply
 POST /api/collection/start
 POST /api/collection/start-all-simulation
 POST /api/collection/stop
+POST /api/db-command-investigations
+POST /api/db-command-investigations/{id}/close
 POST /api/db-keys
 POST /api/db-resources
 POST /api/db-resources/{id}/activate
@@ -114,6 +119,7 @@ POST /api/tags/{id}/write
 POST /api/users
 POST /api/users/{id}/reset-password
 POST /api/v1/datasets/{name}/rows
+POST /api/v1/db-commands/{name}/execute
 POST /api/v1/ingest/{id}/values
 POST /api/v1/values/batch
 POST /api/v1/values/{tag}
@@ -125,6 +131,7 @@ PUT /api/audit-log/config
 PUT /api/collection-groups/{id}
 PUT /api/collection-groups/{id}/publication
 PUT /api/collection/mode
+PUT /api/db-command-acceptance
 PUT /api/db-resources/{id}
 PUT /api/grpc-settings
 PUT /api/mqtt-settings
