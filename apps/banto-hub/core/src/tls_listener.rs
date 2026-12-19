@@ -943,6 +943,8 @@ impl BoundTls {
         // 共有する。台帳への登録は `serve` の中で済む（accept を始める `begin.send` より前）。台帳が
         // Hub の終了で閉じた後なら、この世代は停止が要求された状態で始まる（終了のラッチ）。
         let local_addr = self.local_addr();
+        // 実際に TLS を終端する待受だけが付ける。平文の shell や転送ヘッダーは対象外。
+        let app = app.layer(axum::Extension(crate::rest::DatasetTls));
         let server = self.server.with_write_ledger(writes).serve(app);
         let running = RunningTlsListener {
             #[cfg(windows)]
@@ -1220,7 +1222,19 @@ mod tests {
             Err(TlsError::InvalidIdentity)
         ));
 
-        let app = Router::new().route("/probe", get(|| async { "hub-route" }));
+        // 同じルーターを複製しても TLS の印は平文の待受に付かない。
+        let app = Router::new().route(
+            "/probe",
+            get(
+                |tls: Option<axum::Extension<crate::rest::DatasetTls>>| async move {
+                    if tls.is_some() {
+                        "hub-route-tls"
+                    } else {
+                        "hub-route-plain"
+                    }
+                },
+            ),
+        );
         let plain = banto_server::start(
             banto_server::ServerConfig {
                 bind: "127.0.0.1".to_string(),
@@ -1294,17 +1308,17 @@ mod tests {
         tls.read_to_end(&mut response).await.unwrap();
         let response = String::from_utf8(response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("hub-route"));
+        assert!(response.contains("hub-route-tls"));
 
         let mut http = TcpStream::connect(plain.local_addr()).await.unwrap();
-        http.write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        http.write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut http_response = Vec::new();
         http.read_to_end(&mut http_response).await.unwrap();
-        assert!(String::from_utf8(http_response)
-            .unwrap()
-            .starts_with("HTTP/1.1 200"));
+        let http_response = String::from_utf8(http_response).unwrap();
+        assert!(http_response.starts_with("HTTP/1.1 200"));
+        assert!(http_response.contains("hub-route-plain"));
         server.stop().await;
         plain.stop().await;
     }
@@ -1522,7 +1536,9 @@ mod tests {
         let app = Router::new().route(
             "/write",
             axum::routing::post(
-                move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>| {
+                // LAN・ループバックともに、書き込みの切り離し後も TLS の印が残る。
+                move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+                      _: axum::Extension<crate::rest::DatasetTls>| {
                     let probe = handler_probe.clone();
                     async move {
                         let _ = probe.started.send(peer);

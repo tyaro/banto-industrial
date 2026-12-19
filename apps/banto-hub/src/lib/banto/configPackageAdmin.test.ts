@@ -477,7 +477,15 @@ describe('DB 定義の取込', () => {
 				dbConnectionName: 'pg1',
 				schema: 'public',
 				table: 'recipe',
+				mode: 'zeroOrOne',
 				columns: [
+					{
+						name: 'number',
+						column: 'recipe_no',
+						role: 'argument',
+						dataType: 'int32',
+						nullable: false
+					},
 					{ name: 'rpm', column: 'rpm', role: 'output', dataType: 'int32', nullable: false }
 				]
 			}
@@ -492,7 +500,7 @@ describe('DB 定義の取込', () => {
 			null,
 			'recipe',
 			'dataset',
-			expect.objectContaining({ connectionId: 98, allowInsecureLoopback: false })
+			expect.objectContaining({ connectionId: 98, allowInsecureLoopback: false, mode: 'zeroOrOne' })
 		);
 	});
 	const active: DbResource = {

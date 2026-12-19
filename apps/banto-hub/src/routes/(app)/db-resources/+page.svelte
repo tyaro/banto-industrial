@@ -19,6 +19,7 @@
 	} from '#lib/banto/dbResourcesAdmin.js';
 	import {
 		grantsFor,
+		purpose,
 		operationNames,
 		operationsFor,
 		selection
@@ -164,8 +165,9 @@
 		<p>管理者のみ利用できます。</p>
 	{:else}
 		<p>
-			PostgreSQL の既設表・ビューを定義し、検証してから有効化します。下流アプリからの照会・登録 API
-			は準備中です。
+			PostgreSQL
+			の表・ビューを定義し、検証してから有効化します。外部アプリは専用キーで有効版のレシピを照会できます。用途が未指定の照会は非公開です。一覧照会とバッチ登録の実行
+			API は準備中です。
 		</p>
 		{#if error}<p role="alert">{error}</p>{/if}
 		<fieldset disabled={busy}>
@@ -216,12 +218,15 @@
 													: 'バッチ登録'}
 											</td>
 											<td>
-												v{row.draftVersion} ・ {row.validated ? '検証済み' : '未検証'}<br
-												/>{connections.find((c) => c.id === row.draft.connectionId)?.name ??
-													'#' + row.draft.connectionId} / {row.draft.schema}.{row.draft.table}
+												{purpose(row.kind, row.draft.mode)}<br />v{row.draftVersion} ・ {row.validated
+													? '検証済み'
+													: '未検証'}<br />{connections.find((c) => c.id === row.draft.connectionId)
+													?.name ?? '#' + row.draft.connectionId} / {row.draft.schema}.{row.draft
+													.table}
 											</td>
 											<td>
-												{#if row.activeVersion !== null}v{row.activeVersion}<br /><code>
+												{#if row.activeVersion !== null}{purpose(row.kind, row.activeMode)}<br
+													/>v{row.activeVersion}<br /><code>
 														{row.contractVersion}
 													</code>{:else}無効{/if}
 											</td>
@@ -272,7 +277,9 @@
 							{#each rows as row (row.id)}
 								{#if row.activeVersion !== null}
 									<div class="fields">
-										<strong>{row.name} v{row.activeVersion}</strong>
+										<strong>
+											{row.name} v{row.activeVersion} ・ {purpose(row.kind, row.activeMode)}
+										</strong>
 										{#each operationsFor(row.kind) as op (op)}
 											<label>
 												<input

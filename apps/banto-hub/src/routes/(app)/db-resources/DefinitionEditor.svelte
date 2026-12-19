@@ -4,6 +4,8 @@
 	import type { DbResource, DbDefinition, DbKind } from '#lib/banto/dbResourcesAdmin.js';
 	import {
 		roleNames,
+		recipeError,
+		recipeTypes,
 		typesFor,
 		newColumn,
 		newDefinition,
@@ -31,8 +33,13 @@
 		)
 	);
 	const namePattern = '[a-z][a-z0-9_]{0,62}';
+	const recipe = $derived(draft.mode === 'zeroOrOne');
+	const problem = $derived(recipe ? recipeError(forSave(draft).columns) : '');
+	const args = $derived(draft.columns.filter((c) => c.role === 'argument').length);
+	const outputs = $derived(draft.columns.filter((c) => c.role === 'output').length);
 	function submit(event: SubmitEvent) {
 		event.preventDefault();
+		if (problem) return;
 		if (
 			kind === 'command' &&
 			draft.connectionId !== original?.draft.connectionId &&
@@ -50,6 +57,20 @@
 		<p class="warning">
 			下書きを保存すると、選んだ接続はバッチ登録専用になります。定義を削除しても専用のままです。解除には接続自体の削除が必要です。
 		</p>
+	{:else}
+		<label>
+			照会の用途<select bind:value={draft.mode}>
+				<option value={undefined}>未指定（照会 API 非公開）</option>
+				<option value="zeroOrOne">レシピ照会（0件または1件）</option>
+			</select>
+		</label>
+		{#if recipe}
+			<p>
+				レシピ番号の引数は整数または文字列で NULL
+				不可です。番号に一致する行が2件以上ある場合は照会エラーになります。
+			</p>
+		{/if}
+		<p>下書きを保存しても有効版の用途は変わりません。検証後に有効化すると切り替わります。</p>
 	{/if}
 	<div class="fields">
 		<label>
@@ -89,7 +110,14 @@
 			<label>DB 列名<input required bind:value={col.column} /></label>
 			<label>
 				型<select bind:value={col.dataType}>
-					{#each typesFor(col.role) as type (type)}<option value={type}>{type}</option>{/each}
+					{#each typesFor(col.role) as type (type)}
+						<option
+							value={type}
+							disabled={recipe && col.role === 'argument' && !recipeTypes.includes(type)}
+						>
+							{type}
+						</option>
+					{/each}
 				</select>
 			</label>
 			{#if col.dataType === 'string'}
@@ -111,17 +139,31 @@
 				</label>
 			{/if}
 			{#if !fixed}
-				<label><input type="checkbox" bind:checked={col.nullable} /> NULL 可</label>
+				<label>
+					<input
+						type="checkbox"
+						disabled={recipe && col.role === 'argument' && !col.nullable}
+						bind:checked={col.nullable}
+					/> NULL 可
+				</label>
 				<button type="button" onclick={() => draft.columns.splice(i, 1)}>列を削除</button>
 			{/if}
 		</div>
 	{/each}
 	<div class="fields">
 		{#if kind === 'dataset'}
-			<button type="button" onclick={() => draft.columns.push(newColumn('output'))}>
+			<button
+				type="button"
+				disabled={outputs >= 200}
+				onclick={() => draft.columns.push(newColumn('output'))}
+			>
 				公開列を追加
 			</button>
-			<button type="button" onclick={() => draft.columns.push(newColumn('argument'))}>
+			<button
+				type="button"
+				disabled={args >= (recipe ? 1 : 256)}
+				onclick={() => draft.columns.push(newColumn('argument'))}
+			>
 				引数を追加
 			</button>
 		{:else}
@@ -131,7 +173,10 @@
 		{/if}
 	</div>
 	<div class="fields">
-		<button class="primary" type="submit" disabled={!draft.connectionId}>下書きを保存</button>
+		{#if problem}<span class="warning" role="alert">{problem}</span>{/if}
+		<button class="primary" type="submit" disabled={!draft.connectionId || !!problem}>
+			下書きを保存
+		</button>
 		<button type="button" onclick={cancel}>キャンセル</button>
 	</div>
 </form>

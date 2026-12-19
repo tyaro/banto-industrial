@@ -1267,6 +1267,13 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "mode": {
+                "description": "レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。",
+                "enum": [
+                  "zeroOrOne",
+                  null
+                ]
+              },
               "recordName": {
                 "type": [
                   "string",
@@ -1405,6 +1412,13 @@
               "connectionId": {
                 "minimum": 1,
                 "type": "integer"
+              },
+              "mode": {
+                "description": "レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。",
+                "enum": [
+                  "zeroOrOne",
+                  null
+                ]
               },
               "recordName": {
                 "type": [

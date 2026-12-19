@@ -687,6 +687,178 @@
         ],
         "type": "object"
       },
+      "DatasetEntry": {
+        "properties": {
+          "contractVersion": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "contractVersion"
+        ],
+        "type": "object"
+      },
+      "DatasetFailure": {
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "DatasetField": {
+        "properties": {
+          "maxBytes": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "nullable": {
+            "type": "boolean"
+          },
+          "precision": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scale": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type",
+          "nullable"
+        ],
+        "type": "object"
+      },
+      "DatasetRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "additionalProperties": {},
+            "description": "schema の全引数を名前ごとに一度ずつ指定する。",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "contractVersion": {
+            "type": "string"
+          },
+          "correlationId": {
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "contractVersion",
+          "correlationId",
+          "args"
+        ],
+        "type": "object"
+      },
+      "DatasetResult": {
+        "properties": {
+          "contractVersion": {
+            "type": "string"
+          },
+          "nextCursor": {
+            "description": "zeroOrOne では常に null。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "maxItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "contractVersion",
+          "rows",
+          "nextCursor"
+        ],
+        "type": "object"
+      },
+      "DatasetSchema": {
+        "properties": {
+          "args": {
+            "items": {
+              "$ref": "#/components/schemas/DatasetField"
+            },
+            "type": "array"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/DatasetField"
+            },
+            "type": "array"
+          },
+          "contractVersion": {
+            "type": "string"
+          },
+          "maxRows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "operations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "contractVersion",
+          "mode",
+          "maxRows",
+          "operations",
+          "args",
+          "columns"
+        ],
+        "type": "object"
+      },
       "DbSourceGroupStatusEntry": {
         "description": "[`DbSourceStatusEntry`] のグループ1件分。",
         "properties": {
@@ -802,6 +974,13 @@
           "connectionId": {
             "format": "int64",
             "type": "integer"
+          },
+          "mode": {
+            "description": "旧定義の引数から実行方式を推測しない。",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "recordName": {
             "type": [
@@ -1704,6 +1883,12 @@
               "null"
             ]
           },
+          "activeMode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "activeVersion": {
             "format": "int64",
             "type": [
@@ -2447,6 +2632,12 @@
         ],
         "type": "object"
       }
+    },
+    "securitySchemes": {
+      "dbKey": {
+        "scheme": "bearer",
+        "type": "http"
+      }
     }
   },
   "info": {
@@ -3098,6 +3289,277 @@
         "summary": "接続の時計合わせの設定を変える（保留キューを通さず即時）。",
         "tags": [
           "clock-sync"
+        ]
+      }
+    },
+    "/api/v1/datasets": {
+      "get": {
+        "operationId": "list_datasets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DatasetEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "許可された名前と版"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "DB 専用キーが必要"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "LAN は HTTPS 必須"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "監査不可"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "時間切れ"
+          }
+        },
+        "security": [
+          {
+            "dbKey": []
+          }
+        ],
+        "summary": "DB 専用 Bearer キーの schema 権限で参照できる Dataset 一覧。LAN は HTTPS のみ。",
+        "tags": [
+          "datasets"
+        ]
+      }
+    },
+    "/api/v1/datasets/{name}/rows": {
+      "post": {
+        "operationId": "dataset_rows",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DatasetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetResult"
+                }
+              }
+            },
+            "description": "レシピの照会結果"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "DB 専用キーが必要"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "権限なし、または LAN で HTTPS なし"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "contract_changed / schema_changed / multiple_rows"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "要求が 1 MiB 超"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "入力不正、公開型で表せない取得値（invalid_value）、またはサイズ超過"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "DB エラー"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "処理枠不足、または監査不可"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "時間切れ"
+          }
+        },
+        "security": [
+          {
+            "dbKey": []
+          }
+        ],
+        "summary": "DB 専用キーの rows 権限でレシピを照会する。0 件は空配列、2 件以上はエラー。",
+        "tags": [
+          "datasets"
+        ]
+      }
+    },
+    "/api/v1/datasets/{name}/schema": {
+      "get": {
+        "operationId": "dataset_schema",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetSchema"
+                }
+              }
+            },
+            "description": "公開契約"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "DB 専用キーが必要"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "権限なし、または LAN で HTTPS なし"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "監査不可"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetFailure"
+                }
+              }
+            },
+            "description": "時間切れ"
+          }
+        },
+        "security": [
+          {
+            "dbKey": []
+          }
+        ],
+        "summary": "レシピの版、公開列と引数を返す。DB 専用キーの schema 権限が必要。",
+        "tags": [
+          "datasets"
         ]
       }
     },

@@ -85,6 +85,7 @@
 //! - `0120_hub_mqtt_retained_topics.sql` は MQTT の保持値と削除待ちを記録する。
 //! - `0121_hub_api_key_mode.sql` は既存 API キーを旧方式のまま保持する。
 //! - `0122_db_resources.sql` は外部 DB の定義・専用キー・監査を追加する。
+//! - `0123_dataset_audit.sql` は照会監査と区分別の保持を追加する。
 //!
 //! ## なぜ `sqlx::migrate!` に戻せたか
 //!
@@ -439,6 +440,14 @@ async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     crate::db_resources::install_guards(pool)
         .await
         .map_err(banto_storage::storage_error)?;
+    // 読取専用の照会は再起動時に再実行しない。登録の結果不明とは区別する。
+    sqlx::query(
+        "UPDATE hub_db_audit SET result='interrupted',reason='restart'
+        WHERE category='dataset' AND result='pending'",
+    )
+    .execute(pool)
+    .await
+    .map_err(banto_storage::storage_error)?;
     // 0119: Hub の migration 時点では collection_groups がまだ無い場合がある。
     // 共有テーブルの作り直しにも備え、共有 migration 後に Hub だけで用意する。
     // 保留からの適用・接続の一括削除も、グループを消す同じ transaction で掃除する。
@@ -617,7 +626,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123
             ]
         );
     }
@@ -750,7 +759,7 @@ mod tests {
             versions,
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122
+                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =

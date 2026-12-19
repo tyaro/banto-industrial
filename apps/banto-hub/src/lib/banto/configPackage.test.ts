@@ -208,6 +208,7 @@ describe('configPackage', () => {
 					validated: true,
 					activeVersion: 1,
 					activeConnectionId: 3,
+					activeMode: null,
 					draftVersion: 2,
 					contractVersion: 'active',
 					draft: {
@@ -215,7 +216,15 @@ describe('configPackage', () => {
 						schema: 'public',
 						table: 'recipe',
 						allowInsecureLoopback: true,
+						mode: 'zeroOrOne',
 						columns: [
+							{
+								name: 'number',
+								column: 'recipe_no',
+								role: 'argument',
+								dataType: 'int32',
+								nullable: false
+							},
 							{ name: 'rpm', column: 'rpm', dataType: 'int32', role: 'output', nullable: false }
 						]
 					}
@@ -226,7 +235,24 @@ describe('configPackage', () => {
 		expect(result.dbResources).toEqual(pkg.dbResources);
 		const resource = result.dbResources?.[0];
 		expect(resource?.dbConnectionName).toBe('pg-a');
+		expect(resource?.mode).toBe('zeroOrOne');
+		const parse = (patch: Record<string, unknown>) =>
+			parseConfigPackage(JSON.stringify({ ...pkg, dbResources: [{ ...resource, ...patch }] }));
+		expect(parse({ mode: undefined }).dbResources?.[0]).not.toHaveProperty('mode');
+		for (const patch of [
+			{ mode: null },
+			{ mode: 'list' },
+			{ mode: true },
+			{ kind: 'command' },
+			{ recordName: 'batch' },
+			{ columns: resource?.columns.filter((c) => c.role === 'output') },
+			{ columns: resource?.columns.map((c) => ({ ...c, nullable: true })) },
+			{ columns: resource?.columns.map((c) => ({ ...c, dataType: 'bool' })) }
+		]) {
+			expect(() => parse(patch)).toThrow(/dbResources/);
+		}
 		for (const field of [
+			'activeMode',
 			'id',
 			'contractVersion',
 			'activeVersion',

@@ -56,21 +56,48 @@ test('DB連携の照会を下書き保存し、再読込・編集・削除する
 		await expect(row).toContainText('public.recipe');
 		await page.reload();
 		await expect(row).toContainText('v1 ・ 未検証');
+		await expect(row).toContainText('照会 API 非公開');
 		await expect(row.getByRole('button', { name: '有効化', exact: true })).toBeDisabled();
 		await row.getByRole('button', { name: '編集' }).click();
 		await expect(page.getByLabel('DB 列名')).toHaveValue('speed');
 		await page.getByLabel('表・ビュー').fill('updated_recipe');
 		await page.getByLabel('DB 列名').fill('new_speed');
+		await page.getByLabel('照会の用途').selectOption('zeroOrOne');
+		await expect(save).toBeDisabled();
+		await expect(
+			page.getByText('レシピ番号と照合する引数を1列だけ指定してください。')
+		).toBeVisible();
+		await page.getByRole('button', { name: '引数を追加' }).click();
+		await expect(page.getByRole('button', { name: '引数を追加' })).toBeDisabled();
+		await page.getByLabel('列の外部名').last().fill('number');
+		await page.getByLabel('DB 列名').last().fill('recipe_no');
+		await expect(page.getByLabel('NULL 可').last()).toBeDisabled();
 		await save.click();
 		await expect(row).toContainText('v2 ・ 未検証');
 		await page.reload();
 		await expect(row).toContainText('public.updated_recipe');
+		await expect(row).toContainText('レシピ照会');
 		expect(await findDraft()).toMatchObject({
 			draftVersion: 2,
 			activeVersion: null,
 			activeConnectionId: null,
-			draft: { columns: [{ name: 'rpm', column: 'new_speed' }] }
+			draft: {
+				mode: 'zeroOrOne',
+				columns: [
+					{ name: 'rpm', column: 'new_speed' },
+					{
+						name: 'number',
+						column: 'recipe_no',
+						role: 'argument',
+						dataType: 'int32',
+						nullable: false
+					}
+				]
+			}
 		});
+		await row.getByRole('button', { name: '編集' }).click();
+		await expect(page.getByLabel('照会の用途')).toHaveValue('zeroOrOne');
+		await page.getByRole('button', { name: 'キャンセル', exact: true }).click();
 		page.once('dialog', (dialog) => dialog.accept());
 		await row.getByRole('button', { name: '削除', exact: true }).click();
 		await expect(row).toHaveCount(0);
