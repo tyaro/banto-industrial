@@ -293,6 +293,77 @@ async fn config_bundle_pending_refuses_upgrade_before_any_migration_or_backup() 
 }
 
 #[tokio::test]
+async fn config_bundle_same_version_refuses_pending_hub_or_tags_migrations_before_writing() {
+    // 設定の保存版は変えず、移行台帳だけに未適用を作る。
+    // 最新の番号は残し、MAX(version) だけの照合では検出できない場合も試す。
+    for (source, omit) in [
+        (
+            "hub",
+            "DELETE FROM _sqlx_migrations_banto_hub WHERE version=126",
+        ),
+        (
+            "tags",
+            "DELETE FROM _sqlx_migrations_banto_tags WHERE version=29",
+        ),
+    ] {
+        let dir = TempDir::new("bundle-same-version-pending-migration");
+        let path = dir.path().join("registry.sqlite3");
+        let drivers = registry();
+        let pool = crate::db::init_db_with_registry(&path, &drivers)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let saved = crate::config_bundle::snapshot::load(&mut tx, &drivers)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO hub_config_bundle_pending(id,hub_version,bundle,revision,declaration)
+             VALUES(1,?,'line',?,'{\"version\":1,\"bundle\":\"line\"}')",
+        )
+        .bind(env!("CARGO_PKG_VERSION"))
+        .bind(&saved.revision)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        // 同じビルドで台帳が揃っていれば、未反映でも復旧のために開ける。
+        check_pending_bundle(&pool, Some(&drivers)).await.unwrap();
+        check_pending_bundle(&pool, None).await.unwrap();
+        let removed = sqlx::query(omit).execute(&pool).await.unwrap();
+        assert_eq!(removed.rows_affected(), 1, "{source}");
+        pool.close().await;
+
+        let before = sha256_of(&path);
+        let files = names(dir.path());
+        for with_registry in [true, false] {
+            let err = if with_registry {
+                crate::db::init_db_with_registry(&path, &drivers).await
+            } else {
+                crate::db::init_db(&path).await
+            }
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    crate::db::InitDbError::Upgrade(UpgradeError::BundleMigrationMismatch)
+                ),
+                "{source}, registry={with_registry}: {err}"
+            );
+            assert_eq!(
+                sha256_of(&path),
+                before,
+                "{source}, registry={with_registry}"
+            );
+            assert_eq!(
+                names(dir.path()),
+                files,
+                "{source}, registry={with_registry}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn config_bundle_same_version_requires_the_saved_revision_to_be_reproducible() {
     let dir = TempDir::new("bundle-same-version");
     let path = dir.path().join("registry.sqlite3");

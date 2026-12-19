@@ -428,13 +428,17 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     run_shared_migrations(pool).await
 }
 
-/// 設計 §6.1 の 2-a の migrator: この app 自身の分だけ。
-async fn run_hub_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
+/// 起動前の照合と設計 §6.1 の 2-a の適用に共通の定義を使う。
+pub(crate) fn hub_migrator() -> sqlx::migrate::Migrator {
     // この app 自身の分（admin-template のコピー + 0101 以降の Hub 固有）。
     // 記録テーブルを分ける理由はモジュール doc 参照。
     let mut migrator = sqlx::migrate!("./migrations-sqlite");
     migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
     migrator
+}
+
+async fn run_hub_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
+    hub_migrator()
         .run(pool)
         .await
         .map_err(|err| BantoError::Storage(err.to_string()))

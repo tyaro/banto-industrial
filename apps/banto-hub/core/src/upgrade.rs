@@ -204,6 +204,8 @@ pub enum UpgradeError {
     /// 保存版の照合には保存時のドライバーの既定値を含む。
     #[error("未反映の設定があるため更新できません。保存時の Hub（{version}）で再反映または是正を完了してから更新してください")]
     PendingBundle { version: String },
+    #[error("未反映の設定があり、同じ Hub 版でも DB の移行台帳がこの実行ファイルの定義と一致しません。保存時の実行ファイルに戻して再反映または是正を完了してから更新してください")]
+    BundleMigrationMismatch,
     #[error("未反映の設定の保存版が一致しません。ドライバーの既定値や復元した DB を確認し、保存時と同じ Hub・ドライバーで再反映または是正を完了してから更新してください")]
     BundleRevisionMismatch,
     /// 前の起動の残り物（予行の写し・作りかけのバックアップ。平文を含みうる）を消せない。
@@ -277,6 +279,39 @@ async fn pending_bundle(pool: &SqlitePool) -> Result<Option<(String, String)>, U
         .map_err(storage)
 }
 
+/// SQLx の run は台帳作成や移行を伴うため、ここでは読み取りだけで全件照合する。
+/// 最大版だけの比較では、過去の欠番に追加された移行を見落とす。
+async fn migrations_match(
+    conn: &mut sqlx::SqliteConnection,
+    table: &'static str,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<bool, UpgradeError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+    )
+    .bind(table)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(storage)?;
+    if !exists {
+        return Ok(false);
+    }
+    // table は各 migrator の定数のみ。失敗行、余分な版、checksum 差も拒否する。
+    let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT version, success, checksum FROM {table} ORDER BY version"
+    )))
+    .fetch_all(conn)
+    .await
+    .map_err(storage)?;
+    Ok(migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| (m.version, 1_i64, m.checksum.as_ref()))
+        .eq(rows
+            .iter()
+            .map(|(version, success, checksum)| (*version, *success, checksum.as_slice()))))
+}
+
 /// 同版の復旧起動と認証復旧用のヘルパーを維持する。Hub 起動時は同じ版番号の
 /// 別ビルド・ドライバーでも未反映の保存版を再現できることを移行前に確かめる。
 pub(crate) async fn check_pending_bundle(
@@ -289,16 +324,34 @@ pub(crate) async fn check_pending_bundle(
     if version != env!("CARGO_PKG_VERSION") {
         return Err(UpgradeError::PendingBundle { version });
     }
+    // registry のない昇格ヘルパーも移行を実行するため、どちらの入口でも
+    // Hub・banto-tags 両方の台帳を最初の移行より前に確認する。banto-collect は
+    // 台帳を持たない。banto-tags は非公開の migrator と同じ SQL 群を埋め込む。
+    let mut tx = pool.begin().await.map_err(storage)?;
+    if !migrations_match(
+        &mut tx,
+        crate::db::MIGRATIONS_TABLE,
+        &crate::db::hub_migrator(),
+    )
+    .await?
+        || !migrations_match(
+            &mut tx,
+            banto_tags::MIGRATIONS_TABLE,
+            &sqlx::migrate!("../../../crates/banto-tags/migrations"),
+        )
+        .await?
+    {
+        return Err(UpgradeError::BundleMigrationMismatch);
+    }
     if let Some(registry) = registry {
-        let mut tx = pool.begin().await.map_err(storage)?;
         let saved = crate::config_bundle::snapshot::load(&mut tx, registry)
             .await
             .map_err(storage)?;
-        tx.rollback().await.map_err(storage)?;
         if saved.revision != revision {
             return Err(UpgradeError::BundleRevisionMismatch);
         }
     }
+    tx.rollback().await.map_err(storage)?;
     Ok(())
 }
 
