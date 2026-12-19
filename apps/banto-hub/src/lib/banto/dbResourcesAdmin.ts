@@ -13,6 +13,7 @@ export interface DbColumn {
 	scale?: number | null;
 }
 export interface DbDefinition {
+	mode?: 'zeroOrOne';
 	connectionId: number;
 	schema: string;
 	table: string;
@@ -31,6 +32,7 @@ export interface DbResource {
 	contractVersion: string | null;
 	draftVersion: number;
 	activeVersion: number | null;
+	activeMode?: 'zeroOrOne' | null;
 	activeConnectionId: number | null;
 }
 export type DbOperation = 'schema' | 'rows' | 'execute';

@@ -31,6 +31,7 @@ pub(super) fn register(
         "properties":{
             "connectionId":id,"schema":{"type":"string"},"table":{"type":"string"},
             "columns":{"type":"array","items":column,"minItems":1,"maxItems":456},
+            "mode":{"enum":["zeroOrOne",null],"description":"レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。"},
             "recordName":{"type":["string","null"]},"uniqueConstraint":{"type":["string","null"]},
             "allowInsecureLoopback":{"type":"boolean","default":false,"description":"開発用のループバック IP だけで平文接続を許す。"}
         }

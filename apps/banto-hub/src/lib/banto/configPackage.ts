@@ -20,6 +20,7 @@ import type { GrpcSettings } from './grpcSettingsAdmin';
 import type { MqttSettings } from './mqttSettingsAdmin';
 import type { SinkGroup, SinkGroupMode } from './sinkGroupsAdmin';
 import type { DbColumn, DbResource, DbKind, DbDefinition } from './dbResourcesAdmin';
+import { recipeError } from './dbResourceForm';
 
 /**
  * 版 3（R2b-6b-3、docs/hub/driver/banto-hub-driver-ui-design.md §5・§7.1、Q11 (a)）: 接続を REST と
@@ -689,6 +690,7 @@ export function buildConfigPackage(input: {
 							name,
 							kind,
 							dbConnectionName: connectionNameById.get(draft.connectionId),
+							mode: draft.mode,
 							schema: draft.schema,
 							table: draft.table,
 							columns: draft.columns,
@@ -1126,6 +1128,7 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 			'name',
 			'kind',
 			'dbConnectionName',
+			'mode',
 			'schema',
 			'table',
 			'recordName',
@@ -1134,6 +1137,8 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 		]);
 		if (row.kind !== 'dataset' && row.kind !== 'command')
 			throw new ConfigPackageParseError(path + '.kind が不正です');
+		if (row.mode !== undefined && (row.kind !== 'dataset' || row.mode !== 'zeroOrOne'))
+			throw new ConfigPackageParseError(path + '.mode は照会の zeroOrOne だけに対応しています');
 		if (!Array.isArray(row.columns) || !row.columns.length)
 			throw new ConfigPackageParseError(path + '.columns を指定してください');
 		const columns = row.columns.map((column, i): DbColumn => {
@@ -1172,9 +1177,16 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 		const name = expectString(row.name, path + '.name');
 		if (!/^[a-z][a-z0-9_]{0,62}$/.test(name))
 			throw new ConfigPackageParseError(path + '.name が不正です');
+		if (row.mode === 'zeroOrOne') {
+			if (row.recordName != null || row.uniqueConstraint != null)
+				throw new ConfigPackageParseError(path + ' に登録用の項目は指定できません');
+			const problem = recipeError(columns);
+			if (problem) throw new ConfigPackageParseError(path + '.columns ' + problem);
+		}
 		return {
 			name,
 			kind: row.kind,
+			...(row.mode === 'zeroOrOne' ? { mode: 'zeroOrOne' as const } : {}),
 			dbConnectionName: expectString(row.dbConnectionName, path + '.dbConnectionName'),
 			schema: expectString(row.schema, path + '.schema'),
 			table: expectString(row.table, path + '.table'),

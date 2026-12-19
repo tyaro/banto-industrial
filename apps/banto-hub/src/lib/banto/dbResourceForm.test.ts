@@ -1,8 +1,36 @@
 import { describe, it, expect } from 'vitest';
 import type { DbResource } from './dbResourcesAdmin';
-import { newDefinition, forSave, grantsFor, selection } from './dbResourceForm';
+import {
+	newDefinition,
+	newColumn,
+	forSave,
+	grantsFor,
+	selection,
+	recipeError,
+	purpose
+} from './dbResourceForm';
 
 describe('DB連携管理', () => {
+	it('引数から用途を推測せず、レシピでは番号1列と公開列1〜200列だけを許す', () => {
+		const d = newDefinition('dataset');
+		const arg = newColumn('argument', 'number');
+		d.columns.push(arg);
+		expect(forSave(d).mode).toBeUndefined();
+		expect(purpose('dataset', d.mode)).toBe('照会 API 非公開');
+		for (const dataType of ['int16', 'int32', 'int64', 'string']) {
+			expect(
+				recipeError([
+					newColumn('output'),
+					{ ...arg, dataType, maxBytes: dataType === 'string' ? 12 : null }
+				])
+			).toBe('');
+		}
+		expect(recipeError([arg])).toContain('公開列');
+		expect(recipeError([...d.columns, arg])).toContain('引数');
+		const wide = Array.from({ length: 200 }, (_, index) => newColumn('output', 'c' + index));
+		expect(recipeError([arg, ...wide])).toBe('');
+		expect(recipeError([...d.columns, ...wide])).toContain('公開列');
+	});
 	it('登録定義には制約対象の列と時刻・計測値を用意し、平文接続は既定で許さない', () => {
 		const d = newDefinition('command');
 		expect(d.allowInsecureLoopback).toBe(false);
