@@ -186,6 +186,21 @@ pub(crate) async fn load(
     }
 
     let mut references = HashMap::<_, Vec<Value>>::new();
+    // word_blocks/guards.sql と同じ削除条件。書込みの進捗は設定版に含めず、
+    // 該当する削除候補の blockedBy を通じて確認用 ETag にだけ反映する。
+    // 監査の本文や操作者は読み出さない。
+    for id in sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT b.id FROM hub_write_audit a JOIN hub_word_blocks b
+         ON json_extract(a.detail,'$.blockId')=b.id WHERE a.word_pending=1",
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    {
+        references.insert(
+            ("wordBlock", id),
+            vec![serde_json::json!({"kind":"unfinishedWrite"})],
+        );
+    }
     for reference in sqlx::query_scalar::<_,String>(
         "SELECT json_array('sink',s.id,s.db_connection_id,t.tag_id)
          FROM hub_sink_groups s LEFT JOIN hub_sink_group_tags t ON t.sink_group_id=s.id

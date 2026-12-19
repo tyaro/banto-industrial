@@ -90,6 +90,7 @@ LEAPS が案件設定から **Hub 1 台分** の必要な設定を作り、管�
 - 手動設定の変更には `manual: true` を付ける。接続やグループに属する宣言外タグの数は `undeclaredTagCount`、そのうち書き込み可能な数は `undeclaredWritableTagCount` で示す。接続に紐づく既存のワード列数は `wordBlockCount`、ワード列の REST 公開は `restPublished` で確認できる。公開経路ごとの変更は `publication.rest`、接続先のポート変更は `settings.port` のように項目を分ける。
 - `blockers` に収集停止を確認できない場合は `collectionRunning`、未適用の変更がある場合は `pendingChanges`、既存ワード列の保護により変更できない場合は `wordBlockInUse` を返す。停止状態の排他を取得できない場合は `collectionTransition` を返す。適用を妨げる条件が残る場合は 409 で保存しない。
 - `prune: true` では `connections`、`groups`、`tags`、`wordBlocks` をすべて指定する。空配列はその種別の管理対象をすべて省略する指定になる。`remove` で候補を確認し、残すものは宣言に戻す。手動登録・手動変更・別の束の設定・削除後に同名で再作成した設定は削除しない。残る設定からの参照は候補の `blockedBy` に示し、`blockers` に `pruneBlocked` があれば追加や変更も含めて保存を拒否する。
+- 削除予定のワード列と同じ外部名を、新しい PLC タグに同じ取引で引き継げる。残るワード列との名前の重複は 422。ワード列への書き込みが未完了なら、対象の `remove[].blockedBy` に `{"kind":"unfinishedWrite"}` を返す。未完了の状態が確認後に変われば、古い `If-Match` では 412 になる。書き込み結果を確認し、改めて dry-run する。
 - `savedRevision` は保存内容を照合する不透明な文字列。確認と保存の間に設定や公開範囲が変わると再確認が必要になる。配列の並べ替えだけでは確認結果は変わらない。
 - 変更のある本適用が成功すると `saved: true`、`applied: true` と保存後の版、確認した変更内訳を返す。この版での `applied` は、停止中の Hub のカタログ・公開設定への反映を示す。PLC の稼働や MQTT の削除配信完了を示す値ではない。保存時に反映待ちの印と MQTT の後処理予約も確定する。保存後に全体を再読込し、版の一致、カタログ反映、後処理予約の整合を確認してから印を消す。反映に失敗したときは `saved: true`、`applied: false` となる。現在の起動中に反映を確認できていないときや、個別編集などでカタログ世代が変わったときは `appliedRevision: null`、`applied: false` を返す。
 

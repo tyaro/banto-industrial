@@ -150,7 +150,7 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
     let connections = index(&saved.connections);
     let groups = index(&saved.groups);
     let tags = index(&saved.tags);
-    let blocks = index(&saved.word_blocks);
+    let mut blocks = index(&saved.word_blocks);
     let new_connections = index(&desired.connections);
     let new_groups = index(&desired.groups);
     let new_tags = index(&desired.tags);
@@ -158,6 +158,12 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
     let mut diff = Diff::default();
     if desired.prune {
         prune::plan(snapshot, desired, &mut diff)?;
+        // 外部名の衝突・時間設定・親の保護は全て削除後に残るワード列で判定する。
+        // 削除を妨げる未完了の書込みは plan が remove[].blockedBy に残す。
+        blocks.retain(|key, w| {
+            new_blocks.contains_key(key)
+                || snapshot.ownership.removable(*w, &desired.bundle).is_none()
+        });
     }
     let resolve = |name: &str| {
         new_connections
@@ -247,13 +253,7 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
         }
     }
     let mut timings = HashMap::new();
-    for w in &saved.word_blocks {
-        if desired.prune
-            && !new_blocks.contains_key(&w.key())
-            && snapshot.ownership.removable(w, &desired.bundle).is_some()
-        {
-            continue;
-        }
+    for w in blocks.values() {
         effects
             .entry((w.connection.as_str(), ""))
             .or_default()

@@ -493,6 +493,92 @@ async fn prune_only_removes_unchanged_owned_rows_after_reference_check() {
 }
 
 #[tokio::test]
+async fn prune_can_replace_an_owned_word_block_with_a_tag_of_the_same_external_name() {
+    let env = test_env().await;
+    let mut body = full_bundle();
+    body["wordBlocks"][0]["name"] = json!("line1.fast.rows");
+    let (etag, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &etag, StatusCode::OK).await;
+
+    body["wordBlocks"] = json!([]);
+    body["tags"].as_array_mut().unwrap().push(json!({
+        "connection":"line1","group":"fast","name":"rows","address":"D102",
+        "dataType":"i16","enabled":true,"writable":false,"writeKind":"normal"
+    }));
+    // 省略だけならワード列が残るので、外部名の重複を引き続き拒否する。
+    let req = session_request("PUT", PATH, Some(&env.admin_token), Some(body.clone()));
+    let (status, reply) = session_call(&env.router, req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["field_errors"][0]["field"], "tags[1].name");
+
+    body["prune"] = json!(true);
+    let (etag, diff) = preview(&env, body.clone()).await;
+    assert_eq!(diff["blockers"], json!([]));
+    assert_eq!(diff["remove"][0]["kind"], "wordBlock");
+    assert_eq!(diff["remove"][0]["name"], "line1.fast.rows");
+    assert_eq!(diff["add"][0]["kind"], "tag");
+    assert_eq!(diff["add"][0]["name"], "rows");
+    let result = apply(&env, &body, &etag, StatusCode::OK).await;
+    assert_eq!(result["applied"], true);
+    let (_, diff) = preview(&env, body).await;
+    for field in ["add", "change", "remove", "blockers"] {
+        assert_eq!(diff[field], json!([]), "{diff}");
+    }
+}
+
+#[tokio::test]
+async fn prune_rechecks_unfinished_word_writes_and_invalidates_old_confirmations() {
+    use crate::word_blocks;
+
+    let env = test_env().await;
+    let mut body = full_bundle();
+    let (etag, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &etag, StatusCode::OK).await;
+    let name = "line1.plan.rows";
+    let block = word_blocks::lookup(&env.pool, name).await.unwrap().unwrap();
+    let (status, _) = issue_api_key(&env.router, &env.admin_token, "prune", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let key = sqlx::query_scalar("SELECT id FROM api_keys WHERE name='prune'")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    body["prune"] = json!(true);
+    body["wordBlocks"] = json!([]);
+    let (before, _) = preview(&env, body.clone()).await;
+
+    // 実際の監査開始だけで word_pending と detail.blockId を設定。PLC には送信しない。
+    let audit = word_blocks::begin(&env.pool, key, name, Some(&block), 0, 32, None, None)
+        .await
+        .unwrap();
+    apply(&env, &body, &before, StatusCode::PRECONDITION_FAILED).await;
+    let (blocked, diff) = preview(&env, body.clone()).await;
+    assert_eq!(diff["remove"][0]["kind"], "wordBlock");
+    assert_eq!(diff["remove"][0]["name"], name);
+    assert_eq!(
+        diff["remove"][0]["blockedBy"],
+        json!([{"kind":"unfinishedWrite"}])
+    );
+    assert_eq!(diff["blockers"], json!(["pruneBlocked"]));
+    apply(&env, &body, &blocked, StatusCode::CONFLICT).await;
+    assert_eq!(
+        word_blocks::lookup(&env.pool, name).await.unwrap(),
+        Some(block)
+    );
+    assert_eq!(successes(&env).await, 1);
+
+    audit.finish("failed", "range", 0, 0, 0).await.unwrap();
+    apply(&env, &body, &blocked, StatusCode::PRECONDITION_FAILED).await;
+    let (fresh, diff) = preview(&env, body.clone()).await;
+    assert_eq!(diff["blockers"], json!([]));
+    apply(&env, &body, &fresh, StatusCode::OK).await;
+    assert!(word_blocks::lookup(&env.pool, name)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(successes(&env).await, 2);
+}
+
+#[tokio::test]
 async fn prune_reports_computed_and_sink_references_even_if_disabled() {
     let env = test_env().await;
     let mut body = full_bundle();
