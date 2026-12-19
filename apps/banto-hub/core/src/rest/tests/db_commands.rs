@@ -193,12 +193,19 @@ async fn command_lan_requires_tls_and_separate_db_grants() {
     let writer = issue(&env, &active, "writer", &["execute"]).await;
     let (_, tag) = issue_api_key(&env.router, &env.admin_token, "owner", &["admin"]).await;
     let app = with_local_admin_boundary(env.router.clone(), env.local.clone());
-    let plain = app.clone().layer(Extension(ConnectInfo(SocketAddr::from((
-        [192, 168, 1, 2],
-        3000,
-    )))));
-    let tls = plain.clone().layer(Extension(DatasetTls));
+    let peer = SocketAddr::from(([192, 168, 1, 2], 3000));
+    let plain = app.clone().layer(Extension(ConnectInfo(peer)));
+    let untracked = plain.clone().layer(Extension(DatasetTls));
+    let tls = untracked.clone().layer(Extension(
+        crate::runtime::connections::Connections::test_peer(peer),
+    ));
     let key = Some(writer.as_str());
+    let (status, body) = call(&untracked, key, EXECUTE, "{}").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        json!({"code":"client_disconnected","outcome":"failed","started":false})
+    );
     let schema = Some(reader.as_str());
     for path in [LIST, SCHEMA, EXECUTE] {
         let (status, body) = call(&plain, key, path, "").await;

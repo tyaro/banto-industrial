@@ -23,6 +23,7 @@ pub(super) struct Input {
     pub(super) secret: String,
     pub(super) body: Bytes,
     pub(super) deadline: Instant,
+    pub(super) disconnect: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 pub(super) fn router(manager: Arc<CollectorManager>) -> Router {
@@ -88,10 +89,24 @@ async fn dispatch(pool: &sqlx::SqlitePool, request: Request, next: middleware::N
         let body = to_bytes(body, MAX_REQUEST)
             .await
             .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"))?;
+        // BoundServer が切り離す POST のうち、DB 登録だけは接続が特定できる場合に限る。
+        let disconnect = if action == "execute" {
+            Some(
+                parts
+                    .extensions
+                    .get::<crate::runtime::connections::Connections>()
+                    .zip(parts.extensions.get::<ConnectInfo<SocketAddr>>())
+                    .and_then(|(connections, peer)| connections.subscribe(peer.0))
+                    .ok_or((StatusCode::SERVICE_UNAVAILABLE, "client_disconnected"))?,
+            )
+        } else {
+            None
+        };
         Ok(Input {
             secret,
             body,
             deadline,
+            disconnect,
         })
     };
     let input = match timeout_at(deadline - Duration::from_millis(200), receive)

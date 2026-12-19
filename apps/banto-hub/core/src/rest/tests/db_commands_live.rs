@@ -36,11 +36,12 @@ async fn exercise_batch(
     let version = active["contractVersion"].as_str().unwrap();
     let secret = issue(env, &active, "batch-writer", &["schema", "execute"]).await;
     let key = Some(secret.as_str());
+    let peer = SocketAddr::from(([192, 168, 1, 10], 3000));
     let app = with_local_admin_boundary(env.router.clone(), env.local.clone())
-        .layer(Extension(ConnectInfo(SocketAddr::from((
-            [192, 168, 1, 10],
-            3000,
-        )))))
+        .layer(Extension(ConnectInfo(peer)))
+        .layer(Extension(
+            crate::runtime::connections::Connections::test_peer(peer),
+        ))
         .layer(Extension(DatasetTls));
     let (status, contract) = call(&app, key, SCHEMA, "").await;
     assert_eq!(status, StatusCode::OK);
@@ -145,7 +146,7 @@ async fn exercise_batch(
     .await
     .unwrap();
     concurrent(pg, &app, schema, &secret, version).await;
-    disconnected(pg, env, &app, schema, &secret, version).await;
+    disconnected(pg, env, schema, &secret, version).await;
     audit_recovery(pg, env, &app, schema, &secret, version).await;
     lost_commit_reply(pg, env, &app, schema, role, &secret, version).await;
     scada_report_before_and_after_retention(pg, env, schema).await;
@@ -427,14 +428,45 @@ async fn concurrent(
 async fn disconnected(
     pg: &mut PgConnection,
     env: &TestEnv,
-    app: &Router,
     schema: &str,
     secret: &str,
     version: &str,
 ) {
+    use axum::middleware::{from_fn, Next};
+    use banto_server::{ServerConfig, WriteLedger};
+    use std::sync::Arc;
+    use tokio::{io::AsyncWriteExt, net::TcpStream, sync::Notify};
+
     let before = row_count(pg, schema).await;
-    // ハンドラの呼び出し元を切断する。時間の推量に頼らず PG で対象表の
-    // ロック待ちを観測してから要求を破棄し、COMMIT に進まないことを確認。
+    // BoundServer は POST を TCP 接続から切り離す。通常の Router::oneshot
+    // だけでは再現しないため、本番と同じ待受から呼び、応答側の終了を観測する。
+    let disconnected = Arc::new(Notify::new());
+    let observed = disconnected.clone();
+    let app = with_local_admin_boundary(env.router.clone(), env.local.clone()).layer(from_fn(
+        move |req: axum::extract::Request, next: Next| {
+            let observed = observed.clone();
+            async move {
+                let response = next.run(req).await;
+                if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    observed.notify_one();
+                }
+                response
+            }
+        },
+    ));
+    let writes = WriteLedger::new();
+    let server = crate::runtime::serve_plain(
+        ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+        },
+        app,
+        &writes,
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
     let mut lock = pg.begin().await.unwrap();
     sqlx::raw_sql(AssertSqlSafe(format!(
         "LOCK TABLE {schema}.private_batches IN ACCESS EXCLUSIVE MODE"
@@ -442,12 +474,9 @@ async fn disconnected(
     .execute(&mut *lock)
     .await
     .unwrap();
-    let mut request = Box::pin(call(
-        app,
-        Some(secret),
-        EXECUTE,
-        payload(version, "disconnect", "disconnect", 3),
-    ));
+    let body = payload(version, "disconnect", "disconnect", 3);
+    let request=format!("POST {EXECUTE} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    stream.write_all(request.as_bytes()).await.unwrap();
     let waiting = async {
         loop {
             let blocked: bool = sqlx::query_scalar(
@@ -464,17 +493,27 @@ async fn disconnected(
             sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::select! {
-        result=&mut request=>panic!("ロック待ちを観測する前に要求が完了しました {result:?}"),
-        started=timeout(Duration::from_secs(4),waiting)=>started.unwrap(),
-    }
-    drop(request);
+    timeout(Duration::from_secs(4), waiting)
+        .await
+        .expect("TCP の登録要求が PG のロック待ちに入りません");
+    drop(stream);
+    // lock_timeout による失敗を切断成功と誤認しない。ロックを保持したまま
+    // HTTP 側の切断応答を確認してから、PG 側の後処理を進める。
+    timeout(Duration::from_secs(2), disconnected.notified())
+        .await
+        .expect("POST の切断が登録処理に伝わりません");
     lock.rollback().await.unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             let (status, summary) = admin_get(&env.router, CONTROL, &env.admin_token).await;
             assert_eq!(status, StatusCode::OK);
-            if summary["inFlight"] == 0 {
+            let slot = summary["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["kind"] == "command")
+                .unwrap();
+            if summary["inFlight"] == 0 && slot["inUse"] == 0 && slot["waiting"] == 0 {
                 assert_eq!(summary["pending"], 0);
                 assert_eq!(summary["enabled"], true);
                 let record = summary["recent"]
@@ -491,6 +530,7 @@ async fn disconnected(
     })
     .await
     .expect("切断後の後処理が完了しません");
+    server.stop().await;
     assert_eq!(row_count(pg, schema).await, before);
 }
 
