@@ -84,8 +84,23 @@ async fn audit(
     before: Option<i64>,
     after: Option<i64>,
 ) -> Result<(), Error> {
-    sqlx::query("INSERT INTO hub_db_audit(actor,action,resource_id,key_id,previous_generation,generation,result)
-    VALUES(?,?,?,?,?,?,'ok')").bind(actor).bind(action).bind(resource).bind(key).bind(before).bind(after).execute(conn).await?;
+    let (action, result) = match action {
+        "validation_failed" => ("validate", "failed"),
+        other => (other, "ok"),
+    };
+    sqlx::query(
+        "INSERT INTO hub_db_audit(actor,action,resource_id,key_id,previous_generation,generation,result)
+         VALUES(?,?,?,?,?,?,?)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(resource)
+    .bind(key)
+    .bind(before)
+    .bind(after)
+    .bind(result)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

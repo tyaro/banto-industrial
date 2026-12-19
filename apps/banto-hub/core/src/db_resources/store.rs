@@ -175,8 +175,8 @@ async fn save(
     Ok(())
 }
 
-/// 設定取込では呼出側が BEGIN IMMEDIATE で一括確定する。エラー時は全体を戻す。
-pub async fn create_in(
+/// 1 定義の作成と接続の専用化、監査を同一のトランザクションで確定する。
+async fn create_in(
     conn: &mut SqliteConnection,
     actor: &str,
     input: CreateResource,

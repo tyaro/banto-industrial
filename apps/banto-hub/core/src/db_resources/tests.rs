@@ -176,6 +176,24 @@ async fn dedicated_keys_expire_revoke_and_never_return_secret_in_list() {
 }
 
 #[tokio::test]
+async fn rejected_validation_is_a_failure_in_the_audit_log() {
+    let db = pool().await;
+    let r = create(&db, "admin", dataset()).await.unwrap();
+    let error = store::finish_validation(&db, "admin", r.id, r.generation, Err("型不一致".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)));
+    let result: String = sqlx::query_scalar(
+        "SELECT result FROM hub_db_audit WHERE resource_id=? AND action='validate'",
+    )
+    .bind(r.id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(result, "failed");
+}
+
+#[tokio::test]
 async fn connection_changes_invalidate_in_flight_and_saved_checks() {
     let db = pool().await;
     let r = create(&db, "admin", dataset()).await.unwrap();
