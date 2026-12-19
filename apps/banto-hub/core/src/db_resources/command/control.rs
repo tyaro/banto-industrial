@@ -284,6 +284,32 @@ async fn hold_original(
     Ok(None)
 }
 
+// 送信元の仮調査が先に作られ、同じ要求が後から結果不明になった場合に限る。
+// 保持中の元監査は残し、明示された要求 ID の自動調査だけを参照の付替え前に外す。
+async fn take_automatic_case(
+    db: &mut SqliteConnection,
+    automatic: &ExistingCase,
+    request: i64,
+    correlation: &str,
+) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "DELETE FROM hub_db_investigations
+         WHERE id=? AND request_id=? AND audit_id=request_id AND correlation_id=?
+           AND closed_at IS NULL AND source_id IS NULL AND opened_by IN ('hub','restart')
+           AND EXISTS(SELECT 1 FROM hub_db_audit a WHERE a.id=hub_db_investigations.audit_id
+               AND a.category='command' AND a.action='execute' AND a.correlation_id=?
+               AND a.held=1 AND a.result<>'pending' AND a.closed_at IS NULL)
+         RETURNING audit_id",
+    )
+    .bind(automatic.id)
+    .bind(request)
+    .bind(correlation)
+    .bind(correlation)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error::Conflict)
+}
+
 pub(crate) async fn open_investigation(
     manager: &CollectorManager,
     actor: &str,
@@ -310,17 +336,19 @@ pub(crate) async fn open_investigation(
     sqlx::query("UPDATE hub_db_command_control SET enabled=0")
         .execute(&mut *tx)
         .await?;
+    // 一意制約で最大 2 件。2 件なら、送信元が起票した未紐付けの調査を先にする。
     let existing = sqlx::query_as::<_, ExistingCase>(
         "SELECT id,audit_id,source_id,correlation_id,request_id,closed_at IS NOT NULL AS closed
-         FROM hub_db_investigations WHERE request_id=? OR (source_id=? AND correlation_id=?)",
+         FROM hub_db_investigations WHERE request_id=? OR (source_id=? AND correlation_id=?)
+         ORDER BY request_id IS NOT NULL",
     )
     .bind(input.request_id)
     .bind(&input.source_id)
     .bind(&input.correlation_id)
     .fetch_all(&mut *tx)
     .await?;
-    if let Some(case) = existing.first() {
-        if existing.len() != 1
+    if let Some((case, others)) = existing.split_first() {
+        if (!others.is_empty() && case.request_id.is_some())
             || case.closed
             || case.correlation_id != input.correlation_id
             || case
@@ -336,9 +364,15 @@ pub(crate) async fn open_investigation(
         }
         if let (None, Some(request)) = (case.request_id, input.request_id) {
             // SCADA の報告に元監査を追記する。案件の起票者・起票日時・調査 ID は変えない。
-            let original = hold_original(&mut tx, request, &input.correlation_id)
-                .await?
-                .ok_or(Error::Conflict)?;
+            let original = match others {
+                [] => hold_original(&mut tx, request, &input.correlation_id)
+                    .await?
+                    .ok_or(Error::Conflict)?,
+                [automatic] => {
+                    take_automatic_case(&mut tx, automatic, request, &input.correlation_id).await?
+                }
+                _ => return Err(Error::Conflict),
+            };
             let linked=sqlx::query("UPDATE hub_db_investigations SET audit_id=?,request_id=?
                 WHERE id=? AND request_id IS NULL AND closed_at IS NULL AND source_id=? AND correlation_id=?")
                 .bind(original).bind(request).bind(case.id).bind(&input.source_id).bind(&input.correlation_id)

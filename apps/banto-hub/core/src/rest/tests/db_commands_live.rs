@@ -147,6 +147,7 @@ async fn exercise_batch(
     .unwrap();
     concurrent(pg, &app, schema, &secret, version).await;
     disconnected(pg, env, schema, &secret, version).await;
+    disconnect_during_insert_and_commit(pg, env, schema, &secret, version).await;
     audit_recovery(pg, env, &app, schema, &secret, version).await;
     lost_commit_reply(pg, env, &app, schema, role, &secret, version).await;
     scada_report_before_and_after_retention(pg, env, schema).await;
@@ -523,6 +524,7 @@ async fn disconnected(
                     .find(|v| v["correlationId"] == "disconnect")
                     .unwrap();
                 assert_eq!(record["result"], "failed");
+                assert_eq!(record["reason"], "client_disconnected");
                 break;
             }
             sleep(Duration::from_millis(20)).await;
@@ -532,6 +534,129 @@ async fn disconnected(
     .expect("切断後の後処理が完了しません");
     server.stop().await;
     assert_eq!(row_count(pg, schema).await, before);
+}
+
+/// 前半は INSERT を同じ一意キーで待たせ、後半は遅延外部キーで COMMIT を待たせる。
+/// PG に届いた文を見てから切断するので、タイマーや REST 側の実行順に依存しない。
+async fn disconnect_during_insert_and_commit(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    schema: &str,
+    secret: &str,
+    version: &str,
+) {
+    use crate::runtime::connections::Connections;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.lines(name varchar(32) PRIMARY KEY);
+         INSERT INTO {schema}.lines VALUES ('line1');
+         ALTER TABLE {schema}.private_batches ADD CONSTRAINT line_fk
+         FOREIGN KEY(record_name) REFERENCES {schema}.lines(name) DEFERRABLE INITIALLY DEFERRED;"
+    )))
+    .execute(&mut *pg)
+    .await
+    .unwrap();
+    for (operation, correlation, second) in
+        [("INSERT", "watch-before", 7), ("COMMIT", "watch-after", 8)]
+    {
+        let before = row_count(pg, schema).await;
+        let mut lock = pg.begin().await.unwrap();
+        let committing = operation == "COMMIT";
+        let blocker = if committing {
+            format!("SELECT name FROM {schema}.lines WHERE name='line1' FOR UPDATE")
+        } else {
+            format!(
+                "INSERT INTO {schema}.private_batches(record_name,batch_id,triggered_at)
+                     VALUES ('line1','watch-before','2026-12-19T02:00:09Z')"
+            )
+        };
+        sqlx::raw_sql(AssertSqlSafe(blocker))
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 3000));
+        let connections = Connections::test_peer(peer);
+        let app = with_local_admin_boundary(env.router.clone(), env.local.clone())
+            .layer(Extension(ConnectInfo(peer)))
+            .layer(Extension(connections.clone()));
+        let mut request = Box::pin(call(
+            &app,
+            Some(secret),
+            EXECUTE,
+            payload(version, correlation, correlation, second),
+        ));
+        let waiting = async {
+            loop {
+                sqlx::query("SELECT pg_stat_clear_snapshot()")
+                    .execute(&mut *lock)
+                    .await
+                    .unwrap();
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity a
+                      WHERE pg_backend_pid()=ANY(pg_blocking_pids(a.pid))
+                        AND a.application_name='banto-hub-command' AND a.query LIKE $1)",
+                )
+                .bind(format!("{operation}%"))
+                .fetch_one(&mut *lock)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _=&mut request=>panic!("{operation} の待機を観測する前に応答が完了しました"),
+            started=timeout(Duration::from_secs(4),waiting)=>started.expect("PG ロック待ちを観測できません"),
+        }
+        connections.sever();
+        // INSERT 時は REST future を生かしたまま poll せず、watch の閉鎖だけを
+        // PG タスクが直接観測することを確認する。COMMIT 時は応答側を先に破棄する。
+        let held = if committing {
+            drop(request);
+            None
+        } else {
+            Some(request)
+        };
+        lock.rollback().await.unwrap();
+        let entry = timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, summary) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+                assert_eq!(status, StatusCode::OK);
+                if summary["inFlight"] == 0 {
+                    assert_eq!(summary["pending"], 0);
+                    assert_eq!(summary["enabled"], true);
+                    assert_eq!(summary["unresolved"], 0);
+                    break summary["recent"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|v| v["correlationId"] == correlation)
+                        .unwrap()
+                        .clone();
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("切断後の監査が未確定です");
+        drop(held);
+        if committing {
+            assert_eq!(entry["result"], "success");
+            assert!(entry["reason"].is_null());
+            assert_eq!(row_count(pg, schema).await, before + 1);
+        } else {
+            assert_eq!(entry["result"], "failed");
+            assert_eq!(entry["reason"], "client_disconnected");
+            assert_eq!(row_count(pg, schema).await, before);
+        }
+    }
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "ALTER TABLE {schema}.private_batches DROP CONSTRAINT line_fk; DROP TABLE {schema}.lines"
+    )))
+    .execute(pg)
+    .await
+    .unwrap();
 }
 
 async fn audit_recovery(

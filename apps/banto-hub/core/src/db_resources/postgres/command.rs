@@ -1,33 +1,31 @@
 //! バッチ登録。再送・暗黙の再試行を行わず、COMMIT の前後で失敗の扱いを分ける。
 mod params;
 use super::{inspect, options_for, slots, statement_budget, CatalogError, Column, Definition};
-use crate::db_resources::CommandError as Error;
+use crate::db_resources::{command::CommandCancellation, CommandError as Error};
 use serde_json::Value;
 use sqlx::{
     postgres::{PgDatabaseError, PgSeverity},
     AssertSqlSafe, ConnectOptions, Connection, Executor, PgConnection, SqlSafeStr, Statement,
 };
 use std::{future::Future, time::Duration};
-use tokio::{
-    sync::oneshot,
-    time::{timeout, timeout_at, Instant},
-};
+use tokio::time::{timeout, timeout_at, Instant};
 
 pub(crate) fn validate(d: &Definition, body: &Value) -> bool {
     params::parse(d, body).is_some()
 }
 
-pub(crate) async fn execute<Fut>(
+pub(in crate::db_resources) async fn execute<Fut>(
     connections: &banto_tags::PlcConnectionService,
     d: &Definition,
     body: &Value,
     deadline: Instant,
-    mut cancelled: oneshot::Receiver<()>,
+    mut cancelled: CommandCancellation,
     recheck: impl Fn() -> Fut + Send + Sync,
 ) -> Result<(), Error>
 where
     Fut: Future<Output = Result<(), Error>> + Send,
 {
+    cancelled.check(deadline)?;
     let params = params::parse(d, body).ok_or(Error::Invalid)?;
     let local = slots(d.connection_id).map_err(|_| Error::Busy)?;
     let connect = async {
@@ -47,7 +45,7 @@ where
     };
     let (_permits, mut pg) = tokio::select! {
         biased;
-        _=&mut cancelled=>return Err(Error::Timeout),
+        _=cancelled.disconnected()=>return Err(Error::ClientDisconnected),
         result=timeout_at(deadline,connect)=>result.map_err(|_|Error::Timeout)??,
     };
     transaction(&mut pg, d, params, deadline, cancelled).await
@@ -58,40 +56,30 @@ async fn transaction(
     d: &Definition,
     params: params::Params<'_>,
     deadline: Instant,
-    mut cancelled: oneshot::Receiver<()>,
+    mut cancelled: CommandCancellation,
 ) -> Result<(), Error> {
     // default_transaction_read_only を変えるのはこの 1 取引だけ。
-    let mut tx = timeout_at(
-        deadline,
-        pg.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"),
-    )
-    .await
-    .map_err(|_| Error::Timeout)?
-    .map_err(db_error)?;
+    let mut tx = tokio::select! {
+        biased;
+        _ = cancelled.disconnected() => return Err(Error::ClientDisconnected),
+        result = timeout_at(deadline, pg.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")) =>
+            result.map_err(|_| Error::Timeout)?.map_err(db_error)?,
+    };
     let result = tokio::select! {
         biased;
-        _=&mut cancelled=>Err(Error::Timeout),
+        _=cancelled.disconnected()=>Err(Error::ClientDisconnected),
         _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
         result=insert(&mut tx,d,params,deadline)=>result,
     };
     // 実行中の文の終了・後始末まで枠を保持する。通信が戻らなければ操作専用の接続を破棄。
     let cleanup = deadline + Duration::from_secs(4);
-    if let Err(reason) = result.and_then(|_| {
-        if Instant::now() >= deadline
-            || !matches!(
-                cancelled.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            )
-        {
-            Err(Error::Timeout)
-        } else {
-            Ok(())
+    // INSERT と切断が同時に完了しても、COMMIT の直前に両方の通知を再検査する。
+    if let Err(reason) = result.and_then(|_| cancelled.check(deadline)) {
+        let rollback = timeout_at(cleanup, tx.rollback()).await;
+        // COMMIT は送っていない。切断で取り消した操作を後始末の時間切れに数えない。
+        if reason != Error::ClientDisconnected {
+            rollback.map_err(|_| Error::Timeout)?.map_err(db_error)?;
         }
-    }) {
-        timeout_at(cleanup, tx.rollback())
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(db_error)?;
         return Err(reason);
     }
     // ここから先はクライアントの切断で待機を取りやめない。

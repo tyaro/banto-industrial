@@ -63,13 +63,15 @@ fn resolution(stored: bool) -> ResolutionInput {
 }
 
 #[test]
-fn status_counts_unknown_timeouts_as_timeouts() {
+fn status_counts_unknown_timeouts_but_not_disconnects() {
     let count = || {
         json!(postgres::slot_status())[1]["timeouts"]
             .as_u64()
             .unwrap()
     };
     let before = count();
+    assert_eq!(response(Err(ClientDisconnected), None).0, 503);
+    assert_eq!(count(), before);
     assert_eq!(response(Err(UnknownTimeout), Some(("v1", "run"))).0, 504);
     assert!(count() > before);
 }
@@ -106,11 +108,20 @@ async fn command_schema_and_stopped_registration() {
         "batchId":"42","triggeredAt":"2026-01-01T00:00:00Z","values":{"rpm":1234567}})
     .to_string();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let (status, reply) = command_execute(&m, &key, "batch", body.as_bytes(), deadline).await;
+    let (_socket, transport) = watch::channel(());
+    let (status, reply) = command_execute(
+        &m,
+        &key,
+        "batch",
+        body.as_bytes(),
+        deadline,
+        transport.clone(),
+    )
+    .await;
     assert_eq!(status, 503);
     assert_eq!(reply["code"], "registration_stopped");
     assert_eq!(reply["correlationId"], "batch-1");
-    let (_, denied) = command_execute(&m, "tag", "batch", b"{}", deadline).await;
+    let (_, denied) = command_execute(&m, "tag", "batch", b"{}", deadline, transport).await;
     assert_eq!(denied["started"], false);
     let mut invalid = acceptance(true);
     invalid.replay_prevented = false;
@@ -120,10 +131,16 @@ async fn command_schema_and_stopped_registration() {
 
 #[tokio::test]
 async fn cancelled_expired_and_shutdown_before_start_record_only_rejections() {
-    for expired in [false, true] {
+    for (expired, drop_handler, reason) in [
+        (false, true, ClientDisconnected),
+        (false, false, ClientDisconnected),
+        (true, false, Timeout),
+    ] {
         let (m, c, key) = setup().await;
         resume(&m).await.unwrap();
-        let (client, cancelled) = oneshot::channel();
+        let (client, caller) = oneshot::channel();
+        let (socket, transport) = watch::channel(());
+        let cancelled = CommandCancellation { caller, transport };
         let now = Instant::now();
         let request = Execution {
             manager: m.clone(),
@@ -137,11 +154,13 @@ async fn cancelled_expired_and_shutdown_before_start_record_only_rejections() {
             },
             progress: Arc::new(Mutex::new(Progress::default())),
         };
-        if !expired {
+        if drop_handler {
             drop(client);
+        } else if !expired {
+            drop(socket);
         }
-        assert_eq!(request.run(cancelled).await, Err(Timeout));
-        assert_rejected_only(&m, "timeout").await;
+        assert_eq!(request.run(cancelled).await, Err(reason));
+        assert_rejected_only(&m, reason.code()).await;
     }
     let (m, c, key) = setup().await;
     resume(&m).await.unwrap();
@@ -149,17 +168,39 @@ async fn cancelled_expired_and_shutdown_before_start_record_only_rejections() {
     let body = json!({"contractVersion":c.version,"correlationId":"batch-1","recordName":"result",
         "batchId":"42","triggeredAt":"2026-01-01T00:00:00Z","values":{"rpm":42}})
     .to_string();
+    let (_socket, transport) = watch::channel(());
     let (status, reply) = command_execute(
         &m,
         &key,
         "batch",
         body.as_bytes(),
         Instant::now() + Duration::from_secs(5),
+        transport,
     )
     .await;
     assert_eq!(status, 503);
     assert_eq!(reply["code"], "registration_stopped");
     assert_rejected_only(&m, "registration_stopped").await;
+}
+
+#[tokio::test]
+async fn transport_closure_prevents_commit_before_http_handler_resumes() {
+    let (client, caller) = oneshot::channel();
+    let (socket, transport) = watch::channel(());
+    let mut cancelled = CommandCancellation { caller, transport };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(cancelled.check(deadline), Ok(()));
+    // 取引の中で INSERT が先に完了し、HTTP 側の select! はまだ再開していない。
+    drop(socket);
+    assert_eq!(cancelled.check(deadline), Err(ClientDisconnected));
+    assert!(!client.is_closed());
+    let (status, reply) = response(Err(ClientDisconnected), Some(("v1", "run")));
+    assert_eq!(status, 503);
+    assert_eq!(reply["code"], "client_disconnected");
+    assert_eq!(reply["outcome"], "failed");
+    tokio::time::timeout_at(deadline, cancelled.disconnected())
+        .await
+        .unwrap();
 }
 
 async fn assert_rejected_only(m: &CollectorManager, reason: &str) {
@@ -294,6 +335,104 @@ async fn scada_report_can_link_a_late_hub_id_without_replaying_or_double_countin
         vec![(request, "execute".to_owned(), "success".to_owned(), 0)]
     );
     resume(&m).await.unwrap();
+}
+
+#[tokio::test]
+async fn scada_placeholder_merges_with_completion_investigation_by_explicit_request() {
+    merge_after_pending_report(false).await;
+}
+
+#[tokio::test]
+async fn scada_placeholder_merges_with_recovery_investigation_by_explicit_request() {
+    merge_after_pending_report(true).await;
+}
+
+async fn merge_after_pending_report(restart: bool) {
+    let (m, c, _) = setup().await;
+    let db = m.pool();
+    resume(&m).await.unwrap();
+    let receipt = begin(&m, &c, "batch-1").await.unwrap();
+    let opened = open_investigation(&m, "operator", report("line1", None))
+        .await
+        .unwrap();
+    let request = opened["recent"][0]["id"].as_i64().unwrap();
+    let case = opened["investigations"][0]["id"].as_i64().unwrap();
+    // 別送信元の同じ相関 ID も独立した案件のまま残す。
+    let other = open_investigation(&m, "operator", report("line2", None))
+        .await
+        .unwrap()["investigations"][1]
+        .clone();
+    let m = if restart {
+        recover_commands(&db).await.unwrap();
+        manager(db.clone())
+    } else {
+        finish(&m, receipt, Err(Unknown), Duration::ZERO, true).await;
+        m
+    };
+    let before = open_investigation(&m, "reviewer", report("line1", None))
+        .await
+        .unwrap();
+    assert_eq!(before["unresolved"], 3);
+    assert_eq!(before["recent"][0]["result"], "unknown");
+    let mut wrong = report("line1", Some(request));
+    wrong.correlation_id = "another".into();
+    assert_eq!(
+        open_investigation(&m, "reviewer", wrong).await.unwrap_err(),
+        Error::Conflict
+    );
+    let link = || open_investigation(&m, "reviewer", report("line1", Some(request)));
+    // 自動調査を外した後に失敗した場合も、両方の調査と元監査を戻す。
+    sqlx::query(
+        "CREATE TRIGGER block_merge BEFORE UPDATE OF audit_id ON hub_db_investigations
+        BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(link().await.is_err());
+    assert_eq!(
+        command_status(&m).await.unwrap()["investigations"],
+        before["investigations"]
+    );
+    sqlx::query("DROP TRIGGER block_merge")
+        .execute(&db)
+        .await
+        .unwrap();
+    let linked = link().await.unwrap();
+    assert_eq!(linked["unresolved"], 2);
+    assert_eq!(linked["investigations"][1], other);
+    let item = &linked["investigations"][0];
+    assert_eq!(item["id"], case);
+    assert_eq!(item["sourceId"], "line1");
+    assert_eq!(item["requestId"], request);
+    assert_eq!(item["result"], "unknown");
+    assert_eq!(item["openedAt"], opened["investigations"][0]["openedAt"]);
+    assert_eq!(linked["recent"], before["recent"]);
+    assert_eq!(
+        link().await.unwrap()["investigations"],
+        linked["investigations"]
+    );
+    assert_eq!(
+        open_investigation(&m, "reviewer", report("line2", Some(request)))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+        "SELECT retained,(SELECT count(*) FROM hub_db_audit WHERE category='command' AND held=1)
+         FROM hub_db_audit_limits WHERE category='command'",
+    ).fetch_one(&db)
+    };
+    assert_eq!(counts().await.unwrap(), (0, 2));
+    let closed = close_investigation(&m, "reviewer", case, resolution(false))
+        .await
+        .unwrap();
+    assert_eq!(closed["unresolved"], 1);
+    assert_eq!(closed["recent"], before["recent"]);
+    assert_eq!(counts().await.unwrap(), (1, 1));
+    assert_eq!(link().await.unwrap_err(), Error::Conflict);
+    assert_eq!(resume(&m).await.unwrap_err(), Error::Conflict);
 }
 
 #[tokio::test]

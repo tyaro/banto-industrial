@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, OnceCell},
+    sync::{oneshot, watch, OnceCell},
     time::{timeout_at, Instant},
 };
 
@@ -33,6 +33,7 @@ pub(crate) enum CommandError {
     TooLarge,
     Busy,
     Timeout,
+    ClientDisconnected,
     Database,
     Storage,
     SchemaChanged,
@@ -50,7 +51,7 @@ impl CommandError {
             ContractChanged | SchemaChanged | Duplicate => 409,
             Invalid | TooLarge => 422,
             Timeout | UnknownTimeout => 504,
-            Busy | Database | Storage | Stopped | Unknown => 503,
+            Busy | Database | Storage | Stopped | Unknown | ClientDisconnected => 503,
         }
     }
     pub(crate) fn code(self) -> &'static str {
@@ -62,6 +63,7 @@ impl CommandError {
             Busy => "busy",
             TooLarge => "result_too_large",
             Timeout | UnknownTimeout => "timeout",
+            ClientDisconnected => "client_disconnected",
             Database | Unknown => "database_error",
             Storage => "audit_unavailable",
             SchemaChanged => "schema_changed",
@@ -285,6 +287,35 @@ impl Progress {
     }
 }
 
+// HTTP ハンドラの drop と I/O の EOF は独立して届く。どちらが先でも登録を中止する。
+pub(super) struct CommandCancellation {
+    caller: oneshot::Receiver<()>,
+    transport: watch::Receiver<()>,
+}
+
+impl CommandCancellation {
+    pub(super) fn check(&mut self, deadline: Instant) -> Outcome {
+        if !matches!(
+            self.caller.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ) || !matches!(self.transport.has_changed(), Ok(false))
+        {
+            Err(ClientDisconnected)
+        } else if Instant::now() >= deadline {
+            Err(Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) async fn disconnected(&mut self) {
+        tokio::select! {
+            _ = &mut self.caller => {},
+            _ = self.transport.changed() => {},
+        }
+    }
+}
+
 struct Execution {
     manager: Arc<CollectorManager>,
     command: Command,
@@ -295,19 +326,14 @@ struct Execution {
 }
 
 impl Execution {
-    async fn run(self, mut cancelled: oneshot::Receiver<()>) -> Outcome {
+    async fn run(self, mut cancelled: CommandCancellation) -> Outcome {
         let start = Instant::now();
         let c = &self.command;
         let pool = self.manager.pool();
-        if start >= self.deadline
-            || !matches!(
-                cancelled.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            )
-        {
+        if let Err(reason) = cancelled.check(self.deadline) {
             // 受付前に待機期限を過ぎた場合や呼出元を失った場合は pending を作らない。
-            let _ = command_rejected(&pool, "execute", Timeout.code()).await;
-            return Err(Timeout);
+            let _ = command_rejected(&pool, "execute", reason.code()).await;
+            return Err(reason);
         }
         let receipt = begin(
             &self.manager,
@@ -373,6 +399,7 @@ pub(crate) async fn command_execute(
     name: &str,
     body: &[u8],
     deadline: Instant,
+    transport: watch::Receiver<()>,
 ) -> (u16, Value) {
     let pool = manager.pool();
     let pg_deadline = deadline - Duration::from_millis(200);
@@ -419,7 +446,8 @@ pub(crate) async fn command_execute(
         deadline: pg_deadline,
         progress: progress.clone(),
     };
-    let (_client, cancelled) = oneshot::channel();
+    let (_client, caller) = oneshot::channel();
+    let cancelled = CommandCancellation { caller, transport };
     let Some(work) = manager.detached().spawn(request.run(cancelled)) else {
         let _ = timeout_at(deadline, command_rejected(&pool, "execute", Stopped.code())).await;
         return response(Err(Stopped), identity);

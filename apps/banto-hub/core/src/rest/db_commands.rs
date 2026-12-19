@@ -167,11 +167,14 @@ async fn command_execute(
     };
     // 切断時は呼出側だけを drop する。登録タスクは COMMIT 前なら中止し、
     // 送信済みなら結果を確かめ、どちらも監査の確定まで続行する。
+    // I/O が切断を検知しても、このハンドラが直ちに再開するとは限らない。
+    // 登録タスクにも同じ通知を渡して COMMIT 可否を直接判断させる。
+    let transport = disconnect.clone();
     let (status, value) = tokio::select! {
         biased;
         _ = disconnect.changed() => return (StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"code":"client_disconnected","outcome":"unknown"}))).into_response(),
-        response = db::command_execute(&manager, &input.secret, &name, &input.body, input.deadline) => response,
+        response = db::command_execute(&manager, &input.secret, &name, &input.body, input.deadline, transport) => response,
     };
     (
         StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
