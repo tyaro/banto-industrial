@@ -1,7 +1,7 @@
 //! #1583 周期収集とは別に範囲で扱う SLMP ワード列。定義 ID は削除しても再利用しない。
 mod audit;
 mod budget;
-pub(crate) use budget::{reserve, Reservation, WordSlots};
+pub(crate) use budget::{reserve, reserve_until, Reservation, WordSlots};
 #[cfg(test)]
 mod tests;
 use crate::audit::AuditActor;

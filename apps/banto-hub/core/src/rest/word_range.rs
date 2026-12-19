@@ -50,13 +50,15 @@ pub(super) struct Words {
 struct Range {
     offset: u32,
     word_count: u32,
+    #[serde(default)]
+    wait_ms: u32,
 }
 
 pub(super) fn has_range(uri: &Uri) -> bool {
     Query::<Vec<(String, String)>>::try_from_uri(uri).map_or(true, |fields| {
         fields
             .iter()
-            .any(|(name, _)| matches!(name.as_str(), "offset" | "wordCount" | "values"))
+            .any(|(name, _)| matches!(name.as_str(), "offset" | "wordCount" | "values" | "waitMs"))
     })
 }
 
@@ -171,6 +173,10 @@ pub(super) async fn read(
     let Ok(Query(range)) = Query::<Range>::try_from_uri(&parts.uri) else {
         return invalid();
     };
+    if range.wait_ms > 2000 {
+        return invalid();
+    }
+    let wait_until = started + Duration::from_millis(u64::from(range.wait_ms));
     if !super::word_block_admin::native_slmp(&manager) {
         return failure(WordFailure::Hook);
     }
@@ -191,12 +197,13 @@ pub(super) async fn read(
     let Some(audit) = parts.extensions.remove::<super::WriteAuditService>() else {
         return failure(WordFailure::Hook);
     };
-    let reservation = match word_blocks::reserve(
+    let reservation = match word_blocks::reserve_until(
         &manager,
         Some(&state.controller),
         &audit,
         &block,
         range.word_count.div_ceil(480),
+        wait_until,
     )
     .await
     {
@@ -215,7 +222,7 @@ pub(super) async fn read(
             target,
             generation: Some(generation),
         },
-        start_by: started + Duration::from_millis(100),
+        start_by: wait_until.min(Instant::now()) + Duration::from_millis(100),
         deadline: reservation.deadline(),
         step: step(&block),
         cancelled,

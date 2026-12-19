@@ -116,8 +116,23 @@ pub(crate) async fn reserve(
     block: &Resolved,
     steps: u32,
 ) -> Result<Reservation, Error> {
+    reserve_until(manager, controller, audit, block, steps, Instant::now()).await
+}
+
+pub(crate) async fn reserve_until(
+    manager: &Arc<CollectorManager>,
+    controller: Option<&Arc<CollectionController>>,
+    audit: &WriteAuditService,
+    block: &Resolved,
+    steps: u32,
+    wait_until: Instant,
+) -> Result<Reservation, Error> {
     let started = Instant::now();
     let lease = manager.word_slots.acquire(block.connection_id)?;
+    let window = ms(block
+        .block
+        .timing
+        .map_or(60_000, |t| t.deadline_ms.saturating_sub(t.reserve_ms)));
     let mut reservation = Reservation {
         manager: manager.clone(),
         controller: controller.cloned(),
@@ -125,14 +140,12 @@ pub(crate) async fn reserve(
         block: block.clone(),
         lease,
         epoch: manager.write_target_epoch(),
-        deadline: started
-            + ms(block
-                .block
-                .timing
-                .map_or(60_000, |t| t.deadline_ms.saturating_sub(t.reserve_ms))),
+        // 次の周期を待つ時間も、接続を予約できる総時間に含める。
+        deadline: (started + ms(60_000)).min(wait_until.max(started) + window),
     };
-    reservation.deadline = reservation.available(steps).await?;
-    if Instant::now() >= started + ms(100) {
+    reservation.deadline = reservation.available(steps, wait_until).await?;
+    reservation.deadline = reservation.deadline.min(Instant::now() + window);
+    if Instant::now() >= wait_until + ms(100) {
         return Err(busy());
     }
     Ok(reservation)
@@ -144,74 +157,107 @@ impl Reservation {
     }
 
     pub(crate) async fn check(&self, remaining_steps: u32) -> Result<(), Error> {
-        self.available(remaining_steps).await?;
+        self.available(remaining_steps, Instant::now()).await?;
         self.lease.used.store(true, Ordering::Release);
         Ok(())
     }
 
-    async fn available(&self, steps: u32) -> Result<Instant, Error> {
+    async fn available(&self, steps: u32, wait_until: Instant) -> Result<Instant, Error> {
         let manager = &self.manager;
         let pool = manager.pool();
         let id = self.block.connection_id;
         super::recheck(&pool, &self.block).await?;
         let period = super::period_ms(&pool, id).await?;
         let (catalog, _) = manager.catalog_with_revision();
-        let current = manager.current_values();
-        let mut deadline = self.deadline;
         let mut fastest = None;
-        // banto-collect と同じく文字列は周期採取しない。数値・ビットの未受信は拒否する。
+        let mut sources = Vec::new();
+        // 期限や設定の不備は次の採取でも改善しない。待機前に必ず検査する。
+        // banto-collect と同じく文字列は周期採取しない。
         for tag in catalog.iter().filter(|tag| {
             tag.enabled && tag.ids.0 == id && tag.data_type != banto_tags::STRING_DATA_TYPE
         }) {
             let timing = self.block.block.timing.ok_or_else(busy)?;
             let interval = u32::try_from(tag.period_ms).map_err(|_| Error::Conflict)?;
             fastest = Some(fastest.map_or(interval, |n: u32| n.min(interval)));
-            let observed = current
-                .as_ref()
-                .and_then(|cache| cache.received_good_at(&tag.tag_key))
-                .ok_or_else(busy)?;
-            deadline = deadline.min(cutoff(
-                observed.into(),
-                interval,
-                timing,
-                self.lease.previous,
-            )?);
-            if tag.heartbeat {
-                let target = crate::write_path::heartbeat_current_target(
-                    manager,
-                    self.controller.as_deref(),
-                    tag.ids.2,
+            let now = Instant::now();
+            fits(
+                now,
+                cutoff(now, interval, timing, None)?,
+                Some(timing),
+                steps,
+            )?;
+            let target = if tag.heartbeat {
+                Some(
+                    crate::write_path::heartbeat_current_target(
+                        manager,
+                        self.controller.as_deref(),
+                        tag.ids.2,
+                    )
+                    .await
+                    .ok_or(Error::Conflict)?,
                 )
-                .await;
-                let sampled = Instant::now();
-                let snapshot = self
-                    .audit
-                    .heartbeats()
-                    .snapshot_for(tag.ids.2, target.as_ref());
-                if snapshot.consecutive_failures != 0 {
-                    return Err(busy());
-                }
-                let age =
-                    Duration::try_from_secs_f64(snapshot.seconds_since_last_ok.ok_or_else(busy)?)
-                        .map_err(|_| busy())?;
-                let success = sampled.checked_sub(age).ok_or_else(busy)?;
-                deadline = deadline.min(cutoff(
-                    success,
-                    timing.deadline_ms,
-                    timing,
-                    self.lease.previous,
-                )?);
-            }
+            } else {
+                None
+            };
+            sources.push((tag, interval, timing, target));
         }
-        // 保存設定とカタログで周期採取の最短周期が食い違えば、余裕を仮定しない。
         if period != fastest {
             return Err(busy());
         }
-        if manager.write_target_epoch() != self.epoch {
-            return Err(Error::Conflict);
+        // 同じ予約のままメモリ上の成功時刻だけを再確認する。DB と Broker は保持しない。
+        // 実行直前・各分割では check から再度 DB と送信先を照合し、そこでは待たない。
+        let ready = || -> Result<Instant, Error> {
+            let current = manager.current_values();
+            let mut deadline = self.deadline;
+            for (tag, interval, timing, target) in &sources {
+                let observed = current
+                    .as_ref()
+                    .and_then(|cache| cache.received_good_at(&tag.tag_key))
+                    .ok_or_else(busy)?;
+                deadline = deadline.min(cutoff(
+                    observed.into(),
+                    *interval,
+                    *timing,
+                    self.lease.previous,
+                )?);
+                if let Some(target) = target {
+                    let sampled = Instant::now();
+                    let snapshot = self
+                        .audit
+                        .heartbeats()
+                        .snapshot_for(tag.ids.2, Some(target));
+                    if snapshot.consecutive_failures != 0 {
+                        return Err(busy());
+                    }
+                    let age = Duration::try_from_secs_f64(
+                        snapshot.seconds_since_last_ok.ok_or_else(busy)?,
+                    )
+                    .map_err(|_| busy())?;
+                    let success = sampled.checked_sub(age).ok_or_else(busy)?;
+                    deadline = deadline.min(cutoff(
+                        success,
+                        timing.deadline_ms,
+                        *timing,
+                        self.lease.previous,
+                    )?);
+                }
+            }
+            fits(Instant::now(), deadline, self.block.block.timing, steps)?;
+            Ok(deadline)
+        };
+        loop {
+            if manager.write_target_epoch() != self.epoch {
+                return Err(Error::Conflict);
+            }
+            let result = ready();
+            if result.is_ok() || sources.is_empty() || Instant::now() >= wait_until {
+                return result;
+            }
+            tokio::time::sleep_until((Instant::now() + ms(15)).min(wait_until)).await;
+            if Instant::now() >= wait_until {
+                return Err(busy());
+            }
         }
-        fits(Instant::now(), deadline, self.block.block.timing, steps)?;
-        Ok(deadline)
     }
 }
 

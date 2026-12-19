@@ -339,6 +339,7 @@ async fn execute(
     let range = Range {
         offset: input.offset,
         word_count: input.values.len() as u32,
+        wait_ms: 0,
     };
     let meta = WriteMeta::parse(input.correlation_id, input.on_behalf_of);
     let correlation = meta.as_ref().ok().and_then(WriteMeta::correlation_id);

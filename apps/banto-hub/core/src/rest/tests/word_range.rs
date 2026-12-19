@@ -49,6 +49,10 @@ async fn read_now_checks_word_range_and_access_before_broker_dispatch() {
         "?offset=4294967295&wordCount=1",
         "?offset=1&offset=1&wordCount=1",
         "?offset=0&wordCount=1&wordCount=1",
+        "?offset=0&wordCount=1&waitMs=2001",
+        "?offset=0&wordCount=1&waitMs=-1",
+        "?offset=0&wordCount=1&waitMs=1.5",
+        "?offset=0&wordCount=1&waitMs=0&waitMs=1",
         "?offset=0&wordCount=2&v=1",
     ] {
         assert_eq!(
@@ -59,7 +63,12 @@ async fn read_now_checks_word_range_and_access_before_broker_dispatch() {
             "{suffix}"
         );
     }
-    for query in ["offset=0", "wordCount=1", "%6fffset=0&wordCount=1"] {
+    for query in [
+        "offset=0",
+        "wordCount=1",
+        "%6fffset=0&wordCount=1",
+        "waitMs=0",
+    ] {
         assert_eq!(
             v1_get(
                 &env.router,
@@ -187,6 +196,7 @@ async fn word_write_rejects_invalid_ranges_and_audits_refusals() {
         json!({"values":[1]}),
         json!({"offset":0}),
         json!({"offset":0,"values":[1],"v":2}),
+        json!({"offset":0,"values":[1],"waitMs":1}),
         json!({"offset":0,"values":[]}),
         json!({"offset":-1,"values":[1]}),
         json!({"offset":320015,"values":[1,2]}),
@@ -203,6 +213,7 @@ async fn word_write_rejects_invalid_ranges_and_audits_refusals() {
     for path in [
         "/api/v1/values/line1.fast.temp01",
         "/api/v1/values/line.plan.rows?offset=0",
+        "/api/v1/values/line.plan.rows?waitMs=0",
     ] {
         assert_eq!(
             admin_post(&env.router, path, token, data.clone()).await.0,
@@ -432,6 +443,71 @@ async fn word_write_reconciles_only_the_acknowledged_chunk_after_audit_timeout()
 }
 
 #[tokio::test]
+async fn word_read_waits_for_next_poll_without_yielding_its_reservation() {
+    let env = test_env().await;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = block_with_timing(
+        &env,
+        &socket,
+        json!({"deadlineMs":2000,"reserveMs":400,"stepMs":20}),
+    )
+    .await;
+    let token = &env.admin_token;
+    let (status, group) = admin_post(
+        &env.router,
+        "/api/collection-groups",
+        token,
+        json!({"name":"fast","plcConnectionId":id,"periodMs":1000,"enabled":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    let (status, tag) = admin_post(&env.router,"/api/tags",token,
+        json!({"name":"temp","collectionGroupId":group["id"],"address":"D0","dataType":"i16","enabled":true})).await;
+    assert_eq!(status, StatusCode::OK, "{tag}");
+    start(&env, id).await;
+    let router = &env.router;
+    let read = |wait: u32| async move {
+        v1_get(
+            router,
+            token,
+            &format!("{READ}?offset=0&wordCount=1&waitMs={wait}"),
+        )
+        .await
+    };
+    let (status, body) = read(2000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let current = env.manager.current_values().unwrap();
+    let key = format!("tag:{}", tag["id"]);
+    let before = current.received_good_at(&key).unwrap();
+    assert_eq!(read(0).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let start = tokio::time::Instant::now();
+    assert_eq!(read(40).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(start.elapsed() >= Duration::from_millis(40));
+    let waiting = read(2000);
+    tokio::pin!(waiting);
+    tokio::select! {
+        early=&mut waiting=>panic!("previous tick was reused: {early:?}"),
+        _=tokio::time::sleep(Duration::from_millis(60))=>{}
+    }
+    // 後続要求は同じ待ち時間を指定しても予約済みの接続で並ばない。
+    let (status, _) = timeout(Duration::from_millis(300), read(2000))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // 通常の即時読み出しは、範囲読み出しの受付待ち中にも Broker を使える。
+    assert_eq!(
+        v1_get(&env.router, token, "/api/v1/values/line.fast.temp/read-now")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) = waiting.await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(current.received_good_at(&key).unwrap() > before);
+    admin_post(&env.router, "/api/collection/stop", token, json!({})).await;
+}
+
+#[tokio::test]
 async fn word_read_refuses_shared_connection_without_timing() {
     let env = test_env().await;
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -463,6 +539,14 @@ async fn word_read_refuses_shared_connection_without_timing() {
     })
     .await
     .expect("the shared connection must collect the enabled numeric tag");
+    let path = format!("{READ}?offset=0&wordCount=1&waitMs=2000");
+    let (status, _) = timeout(
+        Duration::from_millis(500),
+        v1_get(&env.router, &env.admin_token, &path),
+    )
+    .await
+    .expect("missing timing cannot be repaired by waiting");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         v1_get(
             &env.router,

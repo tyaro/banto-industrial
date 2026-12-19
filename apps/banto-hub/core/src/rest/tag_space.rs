@@ -576,7 +576,8 @@ enum ImmediateRead {
     path = "/api/v1/values/{tag}/read-now",
     params(("tag" = String, Path, description = "通常タグまたはワード列の外部名"),
         ("offset" = Option<u32>, Query, description = "ワード列のみ必須。先頭を 0 とする語位置"),
-        ("wordCount" = Option<u32>, Query, description = "ワード列のみ必須。1〜8192 語。複数通信の同時性は保証しない")),
+        ("wordCount" = Option<u32>, Query, description = "ワード列のみ必須。1〜8192 語。複数通信の同時性は保証しない"),
+        ("waitMs" = Option<u32>, Query, minimum = 0, maximum = 2000, description = "ワード列の読み取り専用。収集・生存信号の次の成功で余裕ができるまで待つ上限（ミリ秒）。既定 0 は待たない")),
     responses(
         (status = 200, description = "その場読みの結果。ワード列は要求した全語の読み取りに成功した場合だけ返す", body = ImmediateRead),
         (status = 403, description = "旧方式のキーで読取り権限がない"),
@@ -586,7 +587,7 @@ enum ImmediateRead {
         (status = 504, description = "ワード列の実行期限超過"),
         (status = 501, description = "接続のプロトコルに broker ドライバが未対応"),
         (status = 502, description = "PLC からの読み取りに失敗"),
-        (status = 503, description = "収集セッションが無い(新規にはダイヤルしない)"),
+        (status = 503, description = "収集セッションが無い、ワード列の予約競合・余裕不足・受付待ち切れ"),
     ),
     tag = "tag-space",
 )]

@@ -325,8 +325,14 @@ async fn mixed_connection_needs_a_fresh_collection_and_heartbeat_for_each_reserv
     assert!(reserve(&manager, None, &audit, &r, 1).await.is_err());
     wait_tick(std::time::Instant::now()).await;
     assert!(reserve(&manager, None, &audit, &r, 1).await.is_err());
-    beat();
-    let second = reserve(&manager, None, &audit, &r, 1).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let waiting = reserve_until(&manager, None, &audit, &r, 1, deadline);
+    tokio::pin!(waiting);
+    tokio::select! {
+        _=&mut waiting=>panic!("the previous heartbeat must not be reused"),
+        _=tokio::time::sleep(Duration::from_millis(30))=>beat(),
+    }
+    let second = waiting.await.unwrap();
     second.check(1).await.unwrap();
     drop(second);
     manager.stop().await;

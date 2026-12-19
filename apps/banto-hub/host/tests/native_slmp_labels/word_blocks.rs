@@ -1,4 +1,4 @@
-//! #1583: ワード列だけの接続。切断通知を含む実際の HTTP 経路を通す。
+//! #1583: ワード列の専用接続と周期収集との共用接続。切断通知を含む実際の HTTP 経路を通す。
 use super::{common, init_db, json, wait_until, Duration, Simulator, SlmpDevice, Value};
 use banto_hub_core::{
     profile_lock::HubHostKind,
@@ -72,9 +72,13 @@ async fn audit(pool: &sqlx::SqlitePool, correlation: &str, expected: &str, reply
     assert!(detail.get("values").is_none());
 }
 
-#[tokio::test]
-async fn word_block_roundtrip_and_audit_on_native_slmp() {
-    let dir = tempfile::tempdir().unwrap();
+async fn start_hub(
+    dir: &tempfile::TempDir,
+) -> (
+    banto_hub_core::runtime::RunningHub,
+    sqlx::SqlitePool,
+    String,
+) {
     let db_path = dir.path().join("registry.sqlite3");
     let pool = init_db(&db_path).await.unwrap();
     let key = common::published_key(&pool, "leaps", &[]).await.0;
@@ -91,6 +95,13 @@ async fn word_block_roundtrip_and_audit_on_native_slmp() {
     })
     .await
     .unwrap();
+    (hub, pool, key)
+}
+
+#[tokio::test]
+async fn word_block_roundtrip_and_audit_on_native_slmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, pool, key) = start_hub(&dir).await;
     let addr = hub.local_addr();
     let sim = Simulator::start().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -219,6 +230,146 @@ async fn word_block_roundtrip_and_audit_on_native_slmp() {
         audit(&pool, correlation, result, &reply).await;
     }
     relay.await.unwrap();
+    hub.shutdown().await;
+    pool.close().await;
+    sim.stop();
+}
+
+// A fresh marker in the simulator ties the test to a real collection tick.
+// The group's first attempt may be Bad while the broker connects.
+async fn sampled_group(addr: SocketAddr, key: &str) -> Option<(i64, u64, u64)> {
+    let (status, body) = http(
+        addr,
+        "GET",
+        "/api/v1/values?tags=line1.fast.alive,line1.fast.marker",
+        Some(key),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let values = body["values"].as_array().unwrap();
+    assert_eq!(values.len(), 2);
+    let get = |name: &str| values.iter().find(|v| v["tag"] == name).unwrap();
+    let alive = get("line1.fast.alive");
+    let marker = get("line1.fast.marker");
+    if alive["q"] != "good" || marker["q"] != "good" {
+        return None;
+    }
+    assert_eq!(alive["t"], marker["t"], "mixed collection ticks: {body}");
+    Some((
+        alive["t"].as_i64().unwrap(),
+        alive["v"].as_f64().unwrap() as u64,
+        marker["v"].as_f64().unwrap() as u64,
+    ))
+}
+
+async fn write_heartbeat(addr: SocketAddr, key: &str, word: u16) {
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/api/v1/values/line1.fast.alive",
+        Some(key),
+        Some(json!({"v":word})),
+    )
+    .await;
+    assert_eq!(status, 200, "heartbeat: {body}");
+}
+
+#[tokio::test]
+async fn shared_word_read_waits_for_next_tick_without_blocking_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, pool, key) = start_hub(&dir).await;
+    let addr = hub.local_addr();
+    let sim = Simulator::start().await;
+    sim.set_word(SlmpDevice::ZR, 100000, 123);
+    sim.set_word(SlmpDevice::ZR, 108191, 456);
+    let (status, grant) = http(addr, "POST", "/api/auth/grant/localAdmin", None, None).await;
+    assert_eq!(status, 200);
+    let admin = grant["token"].as_str().unwrap();
+    let post = async |path: &str, body: Value, expected: u16| {
+        let (status, reply) = http(addr, "POST", path, Some(admin), Some(body)).await;
+        assert_eq!(status, expected, "{path}: {reply}");
+        reply
+    };
+    let connection=post("/api/plc-connections",json!({
+        "name":"line1","protocol":"slmp","enabled":true,"simulation":false,
+        "settings":{"host":"127.0.0.1","port":sim.addr.port(),"cpu_type":"R","word_order":"low_high"}
+    }),200).await;
+    let group = post(
+        "/api/collection-groups",
+        json!({
+            "name":"fast","plcConnectionId":connection["id"],"periodMs":1000
+        }),
+        200,
+    )
+    .await;
+    for (name, address, kind) in [("alive", "D0", "heartbeat"), ("marker", "D1", "normal")] {
+        post(
+            "/api/tags",
+            json!({
+                "collectionGroupId":group["id"],"name":name,"address":address,
+                "dataType":"u16","enabled":true,"writable":kind=="heartbeat","writeKind":kind
+            }),
+            200,
+        )
+        .await;
+    }
+    post("/api/word-blocks",json!({
+        "name":NAME,"connection":"line1","address":"ZR100000","wordCount":320016,"writable":true,
+        "timing":{"deadlineMs":2000,"reserveMs":200,"stepMs":35}
+    }),201).await;
+    post("/api/collection/start", json!({}), 200).await;
+    post("/api/write-control/enable", json!({}), 200).await;
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            sampled_group(addr, &key).await.is_some()
+        })
+        .await
+    );
+    sim.set_word(SlmpDevice::D, 1, 11);
+    let first = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some((t, _, 11)) = sampled_group(addr, &key).await {
+                break t;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    write_heartbeat(addr, &key, 1).await;
+    // 18 × 35 ms + 200 ms leaves only 170 ms after a fresh 1 s tick.
+    // Enter well past that boundary, with ample time before the next tick.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let path = format!("{PATH}/read-now?offset=0&wordCount=8192");
+    let before = sim.read_command_count();
+    let (status, busy) = http(addr, "GET", &path, Some(&key), None).await;
+    assert_eq!(status, 503, "{busy}");
+    assert_eq!(busy["error"], "word_block_busy");
+    assert_eq!(sim.read_command_count(), before);
+    let waiting_path = format!("{path}&waitMs=1500");
+    let read = http(addr, "GET", &waiting_path, Some(&key), None);
+    tokio::pin!(read);
+    tokio::select! {
+        early=&mut read=>panic!("read returned before heartbeat: {}",early.0),
+        _=async{
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            sim.set_word(SlmpDevice::D,1,22);
+            write_heartbeat(addr,&key,2).await;
+            assert_eq!(sim.get_word(SlmpDevice::D,0),2);
+        }=>{}
+    }
+    let (status, body) = tokio::time::timeout(Duration::from_secs(4), &mut read)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let words = body["values"].as_array().unwrap();
+    assert_eq!(words.len(), 8192);
+    assert_eq!(words[0], 123);
+    assert_eq!(words[8191], 456);
+    let (next, alive, marker) = sampled_group(addr, &key).await.unwrap();
+    assert!(next > first);
+    assert_eq!((alive, marker), (2, 22));
     hub.shutdown().await;
     pool.close().await;
     sim.stop();
