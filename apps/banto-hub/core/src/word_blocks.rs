@@ -88,7 +88,14 @@ pub(crate) fn word_origin(driver: &dyn DriverBase, text: &str) -> Option<(SlmpDe
     Some((device, u32::try_from(parsed.index?).ok()?))
 }
 
-fn validate(registry: &DriverRegistry, input: &mut WordBlock) -> Result<(), Error> {
+pub(crate) fn validate(
+    registry: &DriverRegistry,
+    input: &mut WordBlock,
+) -> Result<(), banto_core::FieldError> {
+    let invalid = |field: &str, message: String| banto_core::FieldError {
+        field: field.into(),
+        message,
+    };
     if input.name.trim().is_empty()
         || input.name.trim() != input.name
         || input.name.chars().count() > 302
@@ -98,7 +105,7 @@ fn validate(registry: &DriverRegistry, input: &mut WordBlock) -> Result<(), Erro
             .any(|c| c.is_control() || matches!(c, '/' | '?' | '#' | '*' | '\\'))
         || matches!(input.name.as_str(), "." | ".." | "batch")
     {
-        return Err(Error::Invalid("有効な外部名を指定してください".into()));
+        return Err(invalid("name", "有効な外部名を指定してください".into()));
     }
     if let Some(t) = input.timing {
         let minimum = u64::from(t.step_ms) + u64::from(t.reserve_ms);
@@ -107,21 +114,31 @@ fn validate(registry: &DriverRegistry, input: &mut WordBlock) -> Result<(), Erro
             || t.reserve_ms == 0
             || minimum > u64::from(t.deadline_ms)
         {
-            return Err(Error::Invalid(
+            return Err(invalid(
+                "timing",
                 "期限は 1〜60000 ms、分割時間と余裕はともに正で合計を期限以内にしてください".into(),
             ));
         }
     }
     let driver = registry
         .get("slmp")
-        .ok_or_else(|| Error::Invalid("SLMP ドライバが登録されていません".into()))?;
+        .ok_or_else(|| invalid("connection", "SLMP ドライバが登録されていません".into()))?;
     let Some((device, start)) = word_origin(driver.base(), &input.address) else {
-        return Err(Error::Invalid(
+        return Err(invalid(
+            "address",
             "SLMP のワード先頭番地を指定してください".into(),
         ));
     };
-    address::check_word_span(device, start, input.word_count)
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+    address::check_word_span(device, start, input.word_count).map_err(|e| {
+        invalid(
+            if input.word_count == 0 {
+                "wordCount"
+            } else {
+                "address"
+            },
+            e.to_string(),
+        )
+    })?;
     input.address = address::format(device, start, None);
     Ok(())
 }
@@ -146,7 +163,7 @@ pub(crate) async fn create(
     actor: &AuditActor,
     mut input: WordBlock,
 ) -> Result<Resolved, Error> {
-    validate(registry, &mut input)?;
+    validate(registry, &mut input).map_err(|e| Error::Invalid(e.message))?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let connection_id=sqlx::query_scalar::<_,i64>("SELECT id FROM plc_connections WHERE name=? AND protocol='slmp' AND enabled=1 AND simulation=0")
         .bind(&input.connection).fetch_optional(&mut *tx).await?
