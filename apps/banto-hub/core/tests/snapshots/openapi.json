@@ -1696,6 +1696,14 @@
       },
       "Resource": {
         "properties": {
+          "activeConnectionId": {
+            "description": "下書きが別の接続を参照していても、有効版が保護する接続を返す。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "activeVersion": {
             "format": "int64",
             "type": [

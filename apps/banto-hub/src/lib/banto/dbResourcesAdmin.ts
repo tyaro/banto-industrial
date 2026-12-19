@@ -31,6 +31,7 @@ export interface DbResource {
 	contractVersion: string | null;
 	draftVersion: number;
 	activeVersion: number | null;
+	activeConnectionId: number | null;
 }
 export type DbOperation = 'schema' | 'rows' | 'execute';
 export interface DbGrant {

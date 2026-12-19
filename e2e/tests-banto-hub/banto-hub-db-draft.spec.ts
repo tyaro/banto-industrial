@@ -68,6 +68,7 @@ test('DB連携の照会を下書き保存し、再読込・編集・削除する
 		expect(await findDraft()).toMatchObject({
 			draftVersion: 2,
 			activeVersion: null,
+			activeConnectionId: null,
 			draft: { columns: [{ name: 'rpm', column: 'new_speed' }] }
 		});
 		page.once('dialog', (dialog) => dialog.accept());

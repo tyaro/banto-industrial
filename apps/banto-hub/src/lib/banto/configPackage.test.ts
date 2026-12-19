@@ -207,6 +207,7 @@ describe('configPackage', () => {
 					generation: 4,
 					validated: true,
 					activeVersion: 1,
+					activeConnectionId: 3,
 					draftVersion: 2,
 					contractVersion: 'active',
 					draft: {
@@ -229,6 +230,7 @@ describe('configPackage', () => {
 			'id',
 			'contractVersion',
 			'activeVersion',
+			'activeConnectionId',
 			'validated',
 			'generation',
 			'grants',

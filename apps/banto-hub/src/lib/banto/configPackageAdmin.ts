@@ -304,21 +304,38 @@ async function checkDbImports(
 	groups: CollectionGroup[],
 	sinks: SinkGroup[]
 ) {
-	if (!pkg.dbResources?.length) return;
+	// DB 定義を含まない旧パッケージでも、既存接続の更新は有効版に影響する。
+	const byName = buildConnectionMap(connections);
+	const updates = new Map<number, string>();
+	for (const incoming of pkg.plcConnections) {
+		const current = byName.get(incoming.name);
+		if (current && !isVirtualConnection(incoming)) updates.set(current.id, current.name);
+	}
+	if (!updates.size && !pkg.dbResources?.length) return;
 	const existing = await listDbResources();
-	for (const resource of pkg.dbResources) {
+	for (const row of existing) {
+		if (row.activeConnectionId === null) continue;
+		const name = updates.get(row.activeConnectionId);
+		if (name !== undefined) {
+			throw new ConfigPackageParseError(
+				'接続「' +
+					name +
+					'」は DB 定義「' +
+					row.name +
+					'」の有効版が使用中です。先にその定義を無効化してください。'
+			);
+		}
+	}
+	for (const resource of pkg.dbResources ?? []) {
 		if (existing.some((row) => row.name === resource.name))
 			throw new ConfigPackageParseError(
 				'同名の DB 定義を上書きできません（' + resource.name + '）'
 			);
-		const conn = connections.find((c) => c.name === resource.dbConnectionName);
+		const conn = byName.get(resource.dbConnectionName);
 		if (!conn) continue;
 		if (
 			conn.protocol !== 'postgres' ||
-			existing.some(
-				(r) =>
-					r.draft.connectionId === conn.id && (r.kind !== resource.kind || r.activeVersion !== null)
-			)
+			existing.some((r) => r.draft.connectionId === conn.id && r.kind !== resource.kind)
 		) {
 			throw new ConfigPackageParseError(
 				'取込先の接続の用途または有効な DB 定義を確認してください（' + conn.name + '）'

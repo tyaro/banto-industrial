@@ -15,6 +15,8 @@ pub struct Resource {
     pub contract_version: Option<String>,
     pub draft_version: i64,
     pub active_version: Option<i64>,
+    /// 下書きが別の接続を参照していても、有効版が保護する接続を返す。
+    pub active_connection_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -42,6 +44,7 @@ struct Row {
     contract_version: Option<String>,
     draft: i64,
     active: Option<i64>,
+    active_connection_id: Option<i64>,
 }
 impl Row {
     fn resource(self) -> Result<Resource, Error> {
@@ -55,11 +58,14 @@ impl Row {
             contract_version: self.contract_version,
             draft_version: self.draft,
             active_version: self.active,
+            active_connection_id: self.active_connection_id,
         })
     }
 }
-const SELECT:&str="SELECT r.id,r.name,r.kind,r.generation,r.contract_version,r.draft,r.active,v.definition,v.validated
- FROM hub_db_resources r JOIN hub_db_resource_versions v ON v.resource_id=r.id AND v.version=r.draft";
+const SELECT: &str = "SELECT r.id,r.name,r.kind,r.generation,r.contract_version,r.draft,r.active,
+ v.definition,v.validated,a.connection_id AS active_connection_id
+ FROM hub_db_resources r JOIN hub_db_resource_versions v ON v.resource_id=r.id AND v.version=r.draft
+ LEFT JOIN hub_db_resource_versions a ON a.resource_id=r.id AND a.version=r.active";
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Resource>, Error> {
     let mut conn = pool.acquire().await?;

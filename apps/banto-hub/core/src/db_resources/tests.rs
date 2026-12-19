@@ -51,6 +51,45 @@ fn grant(r: &Resource, op: &str) -> IssueKey {
 }
 
 #[tokio::test]
+async fn active_connection_follows_published_version_independently_of_draft() {
+    let db = pool().await;
+    sqlx::query("INSERT INTO plc_connections(id,name,protocol) VALUES (902,'next-db','postgres')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let r = create(&db, "admin", dataset()).await.unwrap();
+    assert_eq!(r.active_connection_id, None);
+    let r = publish(&db, r).await;
+    let mut definition = r.draft;
+    definition.connection_id = 902;
+    let edited = update(
+        &db,
+        "admin",
+        r.id,
+        r.generation,
+        EditResource { definition },
+    )
+    .await
+    .unwrap();
+    for row in [
+        list(&db).await.unwrap().remove(0),
+        get(&db, r.id).await.unwrap(),
+    ] {
+        assert_eq!(row.draft.connection_id, 902);
+        assert_eq!(
+            serde_json::to_value(row).unwrap()["activeConnectionId"],
+            901
+        );
+    }
+    let next = publish(&db, edited).await;
+    assert_eq!(next.active_connection_id, Some(902));
+    let disabled = disable(&db, "admin", next.id, next.generation)
+        .await
+        .unwrap();
+    assert_eq!(disabled.active_connection_id, None);
+}
+
+#[tokio::test]
 async fn grants_match_the_active_internal_id_version_and_operation() {
     use AuthorizationError::*;
     let db = pool().await;

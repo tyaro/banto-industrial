@@ -31,6 +31,7 @@ describe('DB連携管理', () => {
 			validated: true,
 			draftVersion: 1,
 			activeVersion: 1,
+			activeConnectionId: 9,
 			contractVersion: 'v1'
 		};
 		const cmd: DbResource = { ...row, id: 8, kind: 'command', draft: newDefinition('command') };
@@ -48,7 +49,7 @@ describe('DB連携管理', () => {
 			grantsFor(
 				[
 					{ ...row, contractVersion: 'v2' },
-					{ ...cmd, activeVersion: null }
+					{ ...cmd, activeVersion: null, activeConnectionId: null }
 				],
 				selected
 			)

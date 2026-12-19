@@ -27,6 +27,7 @@ test('DB連携の下書きを検証・有効化し、その版の専用キーを
 		draftVersion: 1,
 		validated: false,
 		activeVersion: null as number | null,
+		activeConnectionId: null as number | null,
 		contractVersion: null as string | null,
 		draft: null as unknown
 	};
@@ -54,6 +55,7 @@ test('DB連携の下書きを検証・有効化し、その版の専用キーを
 			if (req.url().endsWith('/41/validate')) resource.validated = true;
 			if (req.url().endsWith('/41/activate')) {
 				resource.activeVersion = 1;
+				resource.activeConnectionId = 9;
 				resource.contractVersion = 'v1';
 			}
 		}
