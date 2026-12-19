@@ -147,6 +147,8 @@ pub struct CurrentReading {
 struct Entry {
     /// 最新の採取が正常だった場合だけ、受け取った単調時計の時刻を残す。
     received_good: Option<std::time::Instant>,
+    /// PLC タスクの周期位相から求めた次回予定。受信が遅れても先送りしない。
+    next_fire: Option<std::time::Instant>,
     value: Option<f64>,
     ptime_ms: i64,
     /// Good or Bad for a PLC tag (its Stale is a read-time derivation) except
@@ -257,6 +259,7 @@ impl CurrentValuesHandle {
             let was_bad = entry.stored_quality == Quality::Bad;
             entry.value = None;
             entry.stored_quality = Quality::Bad;
+            entry.received_good = None;
             if !was_bad {
                 entry.quality_since_ms = now_ms;
             }
@@ -297,6 +300,7 @@ impl CurrentValuesHandle {
         self.publish_group(
             ptime_ms,
             period_ms,
+            None,
             [CurrentUpdate {
                 key: tag_key,
                 value,
@@ -312,6 +316,7 @@ impl CurrentValuesHandle {
         &self,
         ptime_ms: i64,
         period_ms: u32,
+        next_fire: Option<std::time::Instant>,
         updates: impl IntoIterator<Item = CurrentUpdate<'a>>,
     ) {
         let mut map = self
@@ -360,6 +365,7 @@ impl CurrentValuesHandle {
                 tag_key.to_string(),
                 Entry {
                     received_good: usable.then_some(received),
+                    next_fire,
                     value,
                     ptime_ms,
                     stored_quality,
@@ -443,6 +449,36 @@ impl CurrentValuesHandle {
             .expect("current-value cache lock poisoned (a writer panicked)")
             .get(tag_key)?
             .received_good
+    }
+
+    /// 同じ周期から得た正常受信と次回採取の予定を一緒に読む。周期が異なる場合や、
+    /// タスクの置換直後・異常時・予定が不明な場合は空き時間を推定しない。
+    pub fn collection_window(
+        &self,
+        tag_key: &str,
+        period_ms: u32,
+    ) -> Option<(std::time::Instant, std::time::Instant)> {
+        let map = self
+            .map
+            .read()
+            .expect("current-value cache lock poisoned (a writer panicked)");
+        let entry = map.get(tag_key)?;
+        if entry.period_ms != period_ms {
+            return None;
+        }
+        Some((entry.received_good?, entry.next_fire?))
+    }
+
+    pub(crate) fn clear_schedule<'a>(&self, keys: impl Iterator<Item = &'a str>) {
+        let mut map = self
+            .map
+            .write()
+            .expect("current-value cache lock poisoned (a writer panicked)");
+        for key in keys {
+            if let Some(entry) = map.get_mut(key) {
+                entry.next_fire = None;
+            }
+        }
     }
 
     /// Read a sample and its timestamps under one lock and one clock instant.
@@ -562,6 +598,7 @@ mod tests {
             cache.publish_group(
                 time,
                 100,
+                None,
                 ["a", "b"].into_iter().map(|key| CurrentUpdate {
                     key,
                     value: Some(time as f64),
@@ -593,6 +630,37 @@ mod tests {
     fn unknown_tag_is_none() {
         let (handle, _clock) = handle_at(0);
         assert_eq!(handle.get("nope"), None);
+    }
+
+    #[test]
+    fn collection_window_requires_a_good_tick_with_its_own_schedule() {
+        let (cache, _) = handle_at(1000);
+        let next = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let publish = |quality| {
+            cache.publish_group(
+                1000,
+                500,
+                Some(next),
+                [CurrentUpdate {
+                    key: "tag",
+                    value: Some(1.0),
+                    quality,
+                    source_time_ms: None,
+                }],
+            );
+        };
+        cache.set("tag", Some(1.0), 1000, Quality::Good, 500);
+        assert!(cache.collection_window("tag", 500).is_none());
+        publish(Quality::Good);
+        assert_eq!(cache.collection_window("tag", 500).unwrap().1, next);
+        assert!(cache.collection_window("tag", 100).is_none());
+        cache.clear_schedule(["tag"].into_iter());
+        assert!(cache.collection_window("tag", 500).is_none());
+        publish(Quality::Good);
+        cache.mark_outside_bad("tag");
+        assert!(cache.collection_window("tag", 500).is_none());
+        publish(Quality::Bad);
+        assert!(cache.collection_window("tag", 500).is_none());
     }
 
     #[test]

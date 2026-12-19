@@ -632,6 +632,13 @@ impl Collector {
         // --- 5. Spawn tasks for added/replaced connections ------------------
         for key in added.iter().chain(replaced.iter()) {
             let plan = new_map[key.as_str()];
+            // 同じタグを残す場合も、新タスクの最初の採取までは旧位相を使わない。
+            self.current.clear_schedule(
+                plan.groups
+                    .iter()
+                    .flat_map(|g| g.tags.iter())
+                    .map(|t| t.key.as_str()),
+            );
             let ctx = TaskContext {
                 writer_rx: self.writer_tx.subscribe(),
                 clock: self.clock.clone(),

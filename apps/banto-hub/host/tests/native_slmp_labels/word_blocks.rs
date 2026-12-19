@@ -275,14 +275,7 @@ async fn write_heartbeat(addr: SocketAddr, key: &str, word: u16) {
     assert_eq!(status, 200, "heartbeat: {body}");
 }
 
-#[tokio::test]
-async fn shared_word_read_waits_for_next_tick_without_blocking_heartbeat() {
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, pool, key) = start_hub(&dir).await;
-    let addr = hub.local_addr();
-    let sim = Simulator::start().await;
-    sim.set_word(SlmpDevice::ZR, 100000, 123);
-    sim.set_word(SlmpDevice::ZR, 108191, 456);
+async fn start_shared_collection(addr: SocketAddr, port: u16) {
     let (status, grant) = http(addr, "POST", "/api/auth/grant/localAdmin", None, None).await;
     assert_eq!(status, 200);
     let admin = grant["token"].as_str().unwrap();
@@ -291,10 +284,15 @@ async fn shared_word_read_waits_for_next_tick_without_blocking_heartbeat() {
         assert_eq!(status, expected, "{path}: {reply}");
         reply
     };
-    let connection=post("/api/plc-connections",json!({
-        "name":"line1","protocol":"slmp","enabled":true,"simulation":false,
-        "settings":{"host":"127.0.0.1","port":sim.addr.port(),"cpu_type":"R","word_order":"low_high"}
-    }),200).await;
+    let connection = post(
+        "/api/plc-connections",
+        json!({
+            "name":"line1","protocol":"slmp","enabled":true,"simulation":false,
+            "settings":{"host":"127.0.0.1","port":port,"cpu_type":"R","word_order":"low_high"}
+        }),
+        200,
+    )
+    .await;
     let group = post(
         "/api/collection-groups",
         json!({
@@ -320,6 +318,87 @@ async fn shared_word_read_waits_for_next_tick_without_blocking_heartbeat() {
     }),201).await;
     post("/api/collection/start", json!({}), 200).await;
     post("/api/write-control/enable", json!({}), 200).await;
+}
+
+#[tokio::test]
+async fn delayed_collection_reply_does_not_shift_the_next_word_read_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, pool, key) = start_hub(&dir).await;
+    let addr = hub.local_addr();
+    let sim = Simulator::start().await;
+    sim.set_word(SlmpDevice::D, 1, 11);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let device_addr = sim.addr;
+    let (sent, delayed) = tokio::sync::oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let (mut hub, _) = listener.accept().await.unwrap();
+        let mut device = TcpStream::connect(device_addr).await.unwrap();
+        let mut first = Some(sent);
+        while let Ok(request) = frame(&mut hub).await {
+            device.write_all(&request).await.unwrap();
+            let response = frame(&mut device).await.unwrap();
+            // Only the first collection read (0401, D0/D1) is delayed.
+            if request.get(15..17) == Some(&[1, 4][..]) {
+                if let Some(sent) = first.take() {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    sent.send(tokio::time::Instant::now()).unwrap();
+                }
+            }
+            hub.write_all(&response).await.unwrap();
+        }
+    });
+    start_shared_collection(addr, port).await;
+    let released = tokio::time::timeout(Duration::from_secs(5), delayed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || async {
+            matches!(sampled_group(addr, &key).await, Some((_, _, 11)))
+        })
+        .await
+    );
+    write_heartbeat(addr, &key, 1).await;
+    // 17 × 35 ms + 200 ms fits a fresh second with 205 ms to spare.
+    // The scheduled next collection is already at most 550 ms away.
+    let path = format!("{PATH}/read-now?offset=0&wordCount=8160");
+    let before = sim.read_command_count();
+    let (status, busy) = http(addr, "GET", &path, Some(&key), None).await;
+    assert_eq!(status, 503, "{busy}");
+    assert_eq!(busy["error"], "word_block_busy");
+    assert!(
+        released.elapsed() < Duration::from_millis(205),
+        "missed the regression window"
+    );
+    assert_eq!(sim.read_command_count(), before);
+    // Same request and permissions, with an undelayed tick.
+    sim.set_word(SlmpDevice::D, 1, 22);
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            matches!(sampled_group(addr, &key).await, Some((_, 1, 22)))
+        })
+        .await
+    );
+    write_heartbeat(addr, &key, 2).await;
+    let (status, reply) = http(addr, "GET", &path, Some(&key), None).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["values"].as_array().unwrap().len(), 8160);
+    hub.shutdown().await;
+    relay.abort();
+    pool.close().await;
+    sim.stop();
+}
+
+#[tokio::test]
+async fn shared_word_read_waits_for_next_tick_without_blocking_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, pool, key) = start_hub(&dir).await;
+    let addr = hub.local_addr();
+    let sim = Simulator::start().await;
+    sim.set_word(SlmpDevice::ZR, 100000, 123);
+    sim.set_word(SlmpDevice::ZR, 108191, 456);
+    start_shared_collection(addr, sim.addr.port()).await;
     assert!(
         wait_until(Duration::from_secs(6), || async {
             sampled_group(addr, &key).await.is_some()

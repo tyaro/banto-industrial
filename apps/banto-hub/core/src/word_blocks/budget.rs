@@ -95,6 +95,20 @@ fn cutoff(
     Ok(last + ms(allowance))
 }
 
+// 受信からの許容間隔とタスクの次回予定の早い方を守る。前回だけ遅れた場合も
+// 次回の採取は元の位相で実行されるので、遅れた分を転送に使うことはできない。
+fn collection_cutoff(
+    (received, next_fire): (Instant, Instant),
+    interval: u32,
+    timing: WordTiming,
+    previous: Option<Instant>,
+) -> Result<Instant, Error> {
+    let scheduled = next_fire
+        .checked_sub(ms(timing.reserve_ms))
+        .ok_or_else(busy)?;
+    Ok(scheduled.min(cutoff(received, interval, timing, previous)?))
+}
+
 fn fits(
     now: Instant,
     deadline: Instant,
@@ -210,12 +224,12 @@ impl Reservation {
             let current = manager.current_values();
             let mut deadline = self.deadline;
             for (tag, interval, timing, target) in &sources {
-                let observed = current
+                let (observed, next_fire) = current
                     .as_ref()
-                    .and_then(|cache| cache.received_good_at(&tag.tag_key))
+                    .and_then(|cache| cache.collection_window(&tag.tag_key, *interval))
                     .ok_or_else(busy)?;
-                deadline = deadline.min(cutoff(
-                    observed.into(),
+                deadline = deadline.min(collection_cutoff(
+                    (observed.into(), next_fire.into()),
                     *interval,
                     *timing,
                     self.lease.previous,
@@ -269,6 +283,25 @@ mod tests {
         reserve_ms: 100,
         step_ms: 40,
     };
+
+    #[test]
+    fn delayed_poll_does_not_move_next_collection_deadline() {
+        let phase = Instant::now();
+        let received = phase + ms(320);
+        let scheduled = phase + ms(500);
+        assert!(fits(
+            received,
+            cutoff(received, 500, TIMING, None).unwrap(),
+            Some(TIMING),
+            5
+        )
+        .is_ok());
+        let deadline = collection_cutoff((received, scheduled), 500, TIMING, None).unwrap();
+        assert_eq!(deadline, phase + ms(400));
+        assert!(fits(received, deadline, Some(TIMING), 2).is_ok());
+        assert!(fits(received, deadline, Some(TIMING), 5).is_err());
+        assert!(fits(scheduled, deadline, Some(TIMING), 1).is_err());
+    }
 
     #[test]
     fn budget_keeps_reserve_and_checks_remaining_frames() {

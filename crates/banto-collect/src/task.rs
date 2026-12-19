@@ -589,7 +589,7 @@ pub(crate) async fn run_connection(
                             record_group(
                                 &plan.groups[i],
                                 Some(&results),
-                                ptime_ms,
+                                (ptime_ms, Some(next_fire[i])),
                                 &ctx,
                                 &conn_key,
                                 &mut threshold_state[i],
@@ -604,7 +604,7 @@ pub(crate) async fn run_connection(
                             record_group(
                                 &plan.groups[i],
                                 None,
-                                ptime_ms,
+                                (ptime_ms, Some(next_fire[i])),
                                 &ctx,
                                 &conn_key,
                                 &mut threshold_state[i],
@@ -642,7 +642,7 @@ pub(crate) async fn run_connection(
                             record_group(
                                 &plan.groups[i],
                                 None,
-                                ptime_ms,
+                                (ptime_ms, Some(next_fire[i])),
                                 &ctx,
                                 &conn_key,
                                 &mut threshold_state[i],
@@ -743,7 +743,7 @@ fn classify_plc(
 async fn record_group(
     group: &GroupPlan,
     results: Option<&[Result<Reading, ItemError>]>,
-    ptime_ms: i64,
+    time: (i64, Option<Instant>),
     ctx: &TaskContext,
     conn_key: &str,
     threshold_state: &mut [Option<ThresholdLevel>],
@@ -758,7 +758,7 @@ async fn record_group(
     record_ticks(
         group,
         &ticks,
-        ptime_ms,
+        time,
         ctx,
         conn_key,
         threshold_state,
@@ -795,7 +795,7 @@ async fn record_external_group(
     record_ticks(
         group,
         &ticks,
-        ptime_ms,
+        (ptime_ms, None),
         ctx,
         conn_key,
         threshold_state,
@@ -810,7 +810,7 @@ async fn record_external_group(
 async fn record_ticks(
     group: &GroupPlan,
     ticks: &[TagTick],
-    ptime_ms: i64,
+    (ptime_ms, next_fire): (i64, Option<Instant>),
     ctx: &TaskContext,
     conn_key: &str,
     threshold_state: &mut [Option<ThresholdLevel>],
@@ -821,6 +821,7 @@ async fn record_ticks(
     ctx.current.publish_group(
         ptime_ms,
         group.period_ms,
+        next_fire.map(Instant::into_std),
         group
             .tags
             .iter()
@@ -1438,7 +1439,7 @@ mod tests {
             record_group(
                 &group,
                 Some(&reading),
-                T0_MS + offset,
+                (T0_MS + offset, None),
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
@@ -1580,7 +1581,7 @@ mod tests {
         record_group(
             &group,
             Some(&good),
-            T0_MS + 900,
+            (T0_MS + 900, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1599,7 +1600,7 @@ mod tests {
         record_group(
             &group,
             Some(&good),
-            T0_MS + 1_000,
+            (T0_MS + 1_000, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1620,7 +1621,7 @@ mod tests {
         record_group(
             &group,
             Some(&good),
-            T0_MS + 1_100,
+            (T0_MS + 1_100, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1662,7 +1663,7 @@ mod tests {
         record_group(
             &group,
             Some(&good),
-            T0_MS + 1_200,
+            (T0_MS + 1_200, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1684,7 +1685,7 @@ mod tests {
         record_group(
             &group,
             Some(&good),
-            T0_MS + 1_300,
+            (T0_MS + 1_300, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1765,7 +1766,7 @@ mod tests {
         record_group(
             &group,
             Some(&value(1.0)),
-            manual.now_ms(),
+            (manual.now_ms(), None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1781,7 +1782,7 @@ mod tests {
         record_group(
             &group,
             Some(&value(2.0)),
-            stale_ptime,
+            (stale_ptime, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1811,7 +1812,7 @@ mod tests {
         record_group(
             &group,
             Some(&value(3.0)),
-            fresh_ptime,
+            (fresh_ptime, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -1829,7 +1830,7 @@ mod tests {
         record_group(
             &group,
             Some(&value(4.0)),
-            fresh_ptime + 100,
+            (fresh_ptime + 100, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -2004,7 +2005,7 @@ mod tests {
             record_group(
                 &group,
                 Some(&batch_of(q, v)),
-                T0_MS + at,
+                (T0_MS + at, None),
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
@@ -2040,7 +2041,7 @@ mod tests {
         record_group(
             &group,
             Some(&batch_of(ReadQuality::Good, 90.0)),
-            T0_MS + 300,
+            (T0_MS + 300, None),
             &ctx,
             "conn:1",
             &mut threshold_state,
@@ -2195,7 +2196,7 @@ mod tests {
             record_group(
                 &group,
                 Some(&batch),
-                T0_MS + off,
+                (T0_MS + off, None),
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
