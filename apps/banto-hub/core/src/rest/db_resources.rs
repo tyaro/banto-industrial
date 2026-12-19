@@ -288,10 +288,11 @@ async fn validate(
     let generation = generation(&headers)?;
 
     let pool = manager.pool();
+    let connections = manager.plc_connections();
     change(&manager, async move {
         Ok(resource(
             StatusCode::OK,
-            db::validate(&pool, &actor.username, id, generation).await?,
+            db::validate(&pool, &connections, &actor.username, id, generation).await?,
         ))
     })
     .await

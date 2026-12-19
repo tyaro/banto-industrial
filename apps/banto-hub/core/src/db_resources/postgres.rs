@@ -3,7 +3,7 @@
 use super::model::{validate_definition, Column, Definition};
 use sqlx::{
     postgres::{PgConnectOptions, PgSslMode},
-    Connection, PgConnection, SqlitePool,
+    Connection, PgConnection,
 };
 use std::{
     collections::HashMap,
@@ -55,7 +55,7 @@ fn slots(id: i64) -> Result<Arc<Slots>, String> {
 
 /// Source と別の枠を使う。呼出し中の SQLite の書込ロックは不要。
 pub async fn validate_postgres(
-    pool: &SqlitePool,
+    connections: &banto_tags::PlcConnectionService,
     kind: &str,
     definition: &Definition,
 ) -> Result<(), String> {
@@ -73,7 +73,7 @@ pub async fn validate_postgres(
         .map_err(|_| BUSY)??;
         drop((queued, local_queue));
 
-        let (conn, rows) = banto_tags::PlcConnectionService::new(pool.clone())
+        let (conn, rows) = connections
             .get_with_secret_rows(definition.connection_id)
             .await
             .map_err(|_| "接続設定を読み取れません")?;

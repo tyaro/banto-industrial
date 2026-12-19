@@ -180,9 +180,10 @@ async fn validate(
     }
     let Validate { id, generation } = parse(args)?;
     let pool = state.manager.pool();
+    let connections = state.manager.plc_connections();
     let actor = ctx.actor_label();
     Ok(change(state, ctx, "validate", async move {
-        db::validate(&pool, &actor, id, generation).await
+        db::validate(&pool, &connections, &actor, id, generation).await
     })
     .await)
 }

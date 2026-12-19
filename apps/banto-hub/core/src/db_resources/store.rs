@@ -251,6 +251,7 @@ pub async fn update(
 
 pub async fn validate(
     pool: &SqlitePool,
+    connections: &banto_tags::PlcConnectionService,
     actor: &str,
     id: i64,
     generation: i64,
@@ -260,7 +261,7 @@ pub async fn validate(
     check_generation(&r, generation)?;
     check_connection(&mut tx, &r.kind, r.draft.connection_id, true).await?;
     tx.commit().await?;
-    let result = validate_postgres(pool, &r.kind, &r.draft).await;
+    let result = validate_postgres(connections, &r.kind, &r.draft).await;
     finish_validation(pool, actor, id, generation, result).await
 }
 
