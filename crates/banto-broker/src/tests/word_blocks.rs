@@ -192,30 +192,92 @@ async fn expired_read_at_submission_keeps_the_heartbeat_session() {
     dir.stop_and_join(7).await;
 }
 
-/// #1596 調査用。受付後・ドライバー呼出し前に全体期限が切れた場合の接続を観測する。
-/// 切断の有無は改善対象なので合否の条件にしない。
-#[tokio::test(start_paused = true)]
-#[ignore = "#1596 観測専用。--ignored --nocapture で接続世代を確認"]
-async fn observe_read_deadline_in_pre_send_hook() {
-    let (dir, handle, plc) = setup().await;
-    let epoch = handle.session_epoch().unwrap();
-    let before = plc.batch_counts();
+async fn expire_before_send(handle: &BrokerHandle, write: bool, offset: usize) {
     let (entered, mut started) = mpsc::unbounded_channel();
-    let result = handle
-        .read_word_block(range_read(), limits(), move |step| {
-            entered.send(step.offset).unwrap();
-            std::future::pending()
-        })
-        .await;
-    assert_eq!(result, Err(WordFailure::Timeout));
-    assert_eq!(started.try_recv(), Ok(0));
-    assert_eq!(plc.batch_counts(), before);
-    eprintln!(
-        "#1596 pre-send timeout: read batches=0, old session current={}, status={:?}",
-        epoch.is_current(&handle.read_only()),
-        *handle.status_watch().borrow(),
-    );
-    dir.stop_and_join(7).await;
+    let hold = move |step: WordStep| {
+        let wait = step.offset == offset && !step.confirmed;
+        if wait {
+            entered.send(()).unwrap();
+        }
+        async move {
+            if wait {
+                std::future::pending::<()>().await;
+            }
+            true
+        }
+    };
+    if write {
+        assert_eq!(
+            handle.write_word_block(items(961), limits(), hold).await,
+            WordProgress {
+                confirmed: offset,
+                unknown: 0,
+                rejected: 0,
+                failure: Some(WordFailure::Timeout),
+            }
+        );
+    } else {
+        assert_eq!(
+            handle.read_word_block(range_read(), limits(), hold).await,
+            Err(WordFailure::Timeout)
+        );
+    }
+    assert_eq!(started.try_recv(), Ok(()));
+}
+
+/// #1596 最初の送信前に全体期限が切れても、同じ接続で生存信号を送れる。
+#[tokio::test(start_paused = true)]
+async fn pre_send_deadline_keeps_the_heartbeat_session() {
+    for write in [false, true] {
+        let (dir, handle, plc) = setup().await;
+        let epoch = handle.session_epoch().unwrap();
+        let (reads, writes) = plc.batch_counts();
+        plc.refuse_connections(true);
+        expire_before_send(&handle, write, 0).await;
+        assert_eq!(plc.batch_counts(), (reads, writes));
+        assert_eq!(
+            handle.write(vec![witem("D14192", 1.)]).await,
+            Ok(vec![Ok(())])
+        );
+        assert_eq!(plc.batch_counts(), (reads, writes + 1));
+        assert_eq!(plc.word("D14192"), Some(1));
+        assert!(epoch.is_current(&handle.read_only()));
+        dir.stop_and_join(7).await;
+    }
+}
+
+/// 第 2 分割の送信前でも、第 1 分割は既に機器へ送ったので旧接続を破棄する。
+#[tokio::test(start_paused = true)]
+async fn deadline_between_chunks_discards_session_without_another_transfer() {
+    for write in [false, true] {
+        let (dir, handle, plc) = setup().await;
+        let epoch = handle.session_epoch().unwrap();
+        let mut status = handle.status_watch();
+        let (reads, writes) = plc.batch_counts();
+        plc.refuse_connections(true);
+        expire_before_send(&handle, write, if write { 960 } else { 480 }).await;
+        if write {
+            assert_eq!(plc.word("D959"), Some(959));
+            assert_eq!(plc.word("D960"), None);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            status.wait_for(|s| matches!(s, BrokerConnectionStatus::Reconnecting { .. })),
+        )
+        .await
+        .expect("the old session must be discarded")
+        .unwrap();
+        assert!(!epoch.is_current(&handle.read_only()));
+        assert_eq!(
+            plc.batch_counts(),
+            if write {
+                (reads, writes + 1)
+            } else {
+                (reads + 1, writes)
+            }
+        );
+        dir.stop_and_join(7).await;
+    }
 }
 
 /// #1596: the second read chunk was sent but its answer did not arrive before

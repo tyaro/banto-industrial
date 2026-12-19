@@ -65,6 +65,8 @@ type Hook = Box<dyn FnMut(WordStep) -> Pin<Box<dyn Future<Output = bool> + Send>
 struct Outcome {
     progress: WordProgress,
     values: Vec<u16>,
+    // Keep this set across chunks, even if the outer deadline drops execute().
+    driver_started: bool,
 }
 
 struct Reply {
@@ -269,7 +271,10 @@ impl Request {
                 check(&limits.expected,limits.deadline)
             },limits.deadline,limits.step,&mut hook,&mut reply.outcome)=>result,
         };
-        let fatal = matches!(result, Err(Timeout | Cancelled | Disconnected));
+        // #1596: only an expiry before the first driver call is known to have
+        // left the session untouched. This covers both preflight and select!.
+        let fatal = matches!(result, Err(Cancelled | Disconnected))
+            || (matches!(result, Err(Timeout)) && reply.outcome.driver_started);
         // Release the hooks' reservation and the block slot before waking a
         // caller that may immediately submit another request.
         drop(hook);
@@ -338,6 +343,7 @@ async fn execute(
         tokio::task::yield_now().await;
         preflight()?;
         let range = offset..offset + words;
+        outcome.driver_started = true;
         match &input {
             Input::Read(specs) => {
                 let results =
