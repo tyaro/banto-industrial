@@ -11,6 +11,7 @@ import statistics
 import sys
 
 from ..soak_report.__main__ import markdown, report
+from . import heartbeat
 
 
 PRODUCTS = {"hub": "Hub", "chrono": "ChronoGazer"}
@@ -28,6 +29,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("directory", type=Path, help="回収ディレクトリ")
     parser.add_argument("--duration-secs", type=int, default=86400, help="両製品の集計秒数")
+    parser.add_argument("--estimated-starts", action="store_true", help="暖機中の記録から推定した起点を使用")
     parser.add_argument("--late-ms", required=True, type=int, help="遅延の境界 (ms)")
     for role in PRODUCTS:
         parser.add_argument(f"--{role}-start-ms", required=True, type=int, help="初回予定 UTC epoch ms")
@@ -139,6 +141,9 @@ def build(args):
     start, end = meta["start_ms"], meta["end_ms"]
     duration = meta["duration_seconds"] * 1000
     alerts = []
+    if args.estimated_starts:
+        alerts.append("参考集計。暖機中の記録を起点の推定に使用したため、"
+                      "Hub・ChronoGazer の周期枠と遅延は参考値です")
     if args.duration_secs < 86400:
         alerts.append("短縮集計。24 時間の運転結果として扱えません")
     if meta["status"] != "completed" or meta["elapsed_ms"] < duration or end - start < duration:
@@ -168,6 +173,14 @@ def build(args):
                                     start_ms=origin, end_ms=stop, late_ms=args.late_ms)
         groups = {key: 1000 for key in getattr(args, f"{role}_group")}
         data = report(params, groups, [])
+        for group in groups:
+            counter = heartbeat.summarize(params.data, group, origin, stop)
+            if counter is None:
+                alerts.append(f"{name} {group} の D10001 は未測定")
+            else:
+                changes, longest = counter
+                sections.append(f"{group} の D10001 は {changes} 回変化。最長同値期間 {longest} ms"
+                                "（欠測枠・NULL をまたがず、65535 → 0 も通常の変化）。")
         if data["event_source"] not in (None, name.lower()):
             raise ValueError("製品とイベント DB が一致しません")
         if data["connection_status"] != "observed":

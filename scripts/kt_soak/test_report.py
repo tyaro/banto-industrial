@@ -34,7 +34,7 @@ class ReportTest(unittest.TestCase):
             make(folder / "events.sqlite3", [(start, "conn:1", "plc_disconnected"),
                                             (start + 300, "conn:1", "plc_reconnected")])
 
-    def cli(self, seconds=86400, expected=0):
+    def cli(self, seconds=86400, expected=0, estimated=False):
         (self.folder / "measurement.json").write_text(json.dumps(self.meta), encoding="utf-8-sig")
         with (self.folder / "resources.csv").open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(self.rows[0]))
@@ -43,7 +43,8 @@ class ReportTest(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, "-X", "utf8", "-B", "-m", "scripts.kt_soak.report", self.folder,
              "--hub-group", "grp:1", "--chrono-group", "grp:1", "--hub-start-ms", "1000",
-             "--chrono-start-ms", "1500", "--late-ms", "100", "--duration-secs", str(seconds)],
+             "--chrono-start-ms", "1500", "--late-ms", "100", "--duration-secs", str(seconds),
+             *(["--estimated-starts"] if estimated else [])],
             cwd=Path(__file__).resolve().parents[2], encoding="utf-8", capture_output=True,
         )
         self.assertEqual(proc.returncode, expected, proc.stderr)
@@ -72,6 +73,11 @@ class ReportTest(unittest.TestCase):
                      "時計変更", "監視に欠け", "接続イベントが未測定", "最大間隔 120000"):
             self.assertIn(text, result)
         self.assertNotIn("secret-message", result)
+
+    def test_estimated_origins_are_labeled_in_summary(self):
+        summary = self.cli(estimated=True).split("## 資源監視")[0]
+        self.assertIn("周期枠と遅延は参考値", summary)
+        self.assertIn("D10001 は未測定", summary)
 
     def test_out_of_range_is_not_silently_truncated(self):
         result = self.cli(86409)
