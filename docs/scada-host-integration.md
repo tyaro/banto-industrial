@@ -1,8 +1,8 @@
 # SCADA Host へのロガー・ヒストリアン・帳票の組み込み
 
-2026-12-20 [#1209](https://github.com/tyaro/banto-industrial/issues/1209)。共通ロガーに日別ファイルの転記・正本との照合と、公開時の内容を再開時に照合する API を実装。§2 の調査基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
+2026-12-20 [#1209](https://github.com/tyaro/banto-industrial/issues/1209)。共通ロガーに日中の構成変更を含む複数区間の照合 API を実装（§6）。複数区間の Host との結合は temp-scada 側のローカル環境で確認済み。§2 の調査基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
 
-Host の初回組み込みは [temp-scada #632](https://github.com/tyaro/temp-scada/pull/632)、独自の日締め・公開は [#633](https://github.com/tyaro/temp-scada/pull/633) でマージ済み。共通の照合 API（§5）への接続は [#634](https://github.com/tyaro/temp-scada/pull/634) で進行中。
+Host の初回組み込みは [temp-scada #632](https://github.com/tyaro/temp-scada/pull/632)、日締め・公開は [#633](https://github.com/tyaro/temp-scada/pull/633)、単一区間の照合 API（§5）への接続は [#634](https://github.com/tyaro/temp-scada/pull/634) でマージ済み。
 
 ## 1. 決定済みの構成と今回の提案
 
@@ -77,5 +77,16 @@ Host は正本のセッションのメンバーと転記対象の対応表を照
 Host は両時点で正本から独立に取得した全セッションの `SessionWindow { session_id: String, start_ms: i64, end_ms: i64 }` を時系列順に渡す。開始には前日以前でも実際の開始時刻を使う。終了は翌日 0 時で切ってもよいが、公開前と再開時で表現を揃える。現地日で切った半開区間 `[開始, 終了)` が重複も隙間もなく一日を覆う必要がある。
 
 全対象を対応表とメンバーに残し、実開始時刻と対応する `period_ms` から当日の予定が 0 件と確認できる場合だけ、観測と欠測の両方がなくても許容する。例えば前日 23:59:59.500 開始、1 秒周期なら当日最初の予定は 00:00:00.500。00:00:00.200 または .500 終了なら 0 件、.600 終了なら観測か明示的な欠測が必要になる。予定した全周期の照合は引き続き Host が行う。
+
+## 6. 日中に計画・対応表・周期・系列構成が変わる場合
+
+Host は同じ確定断面から、構成ごとに `banto_collect::committed::DayPart<'a>` を時系列順に組み立てる。各区間に `config: &'a StoreConfig`、転記入力とは独立に取得した `expected: &'a Day`、全セッションの `windows: &'a [SessionWindow]` を渡す。配置・ストア・所有者世代・確定上限・UTC オフセットは全区間で共通とする。
+
+各区間は半開区間で、現地日全体を隙間も重複もなく覆う。日中は実際のセッション境界でだけ分け、同じセッションを複数区間に割り当てない。前日からの継続と翌日への継続は日界でのみ許す。予定 0 件の扱いは §5 と同じで、対象を残し、未確定範囲は認めない。
+
+観測・欠測の `commit_version` が異なる区間に重複した場合は拒否する。系列の追加・削除があっても、`series_id` と `(hub_instance_id, incarnation_id)` の一対一の対応は日内で維持する。
+
+- 公開前は `verify_sealed_parts(root, date, &parts).await` で全区間を照合する。日全体の `DaySeal` には、各区間の正規化した付随記録とセッション範囲、グループ順・列順を含む `StoreConfig` 全項目を区間順に反映した SHA-256 を保存する。
+- 再開時は正本から期待値を再構成し、`reopen_sealed_parts(root, date, &parts, &seal).await` に渡す。成功時は `Ok(())` が返る。§5 の単一区間 API は従来どおり使用できる。公開時と再開時で API を混用しない。
 
 続きは [Host 内の配線](scada-host-wiring.md) と [段階別の受入と切り戻し](scada-host-acceptance.md)。

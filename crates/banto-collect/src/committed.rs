@@ -11,6 +11,9 @@ use std::{
 };
 use Error::Invalid;
 
+mod parts;
+pub use parts::{day_part_dir, reopen_sealed_parts, verify_sealed_parts, DayPart};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValueType {
     Number,
@@ -207,6 +210,31 @@ struct Column<'a> {
 }
 type Columns<'a> = HashMap<(&'a str, &'a str), Column<'a>>;
 
+#[derive(Default)]
+struct Identities<'a> {
+    series: HashMap<&'a str, (&'a str, &'a str)>,
+    incarnations: HashMap<(&'a str, &'a str), &'a str>,
+}
+
+impl<'a> Identities<'a> {
+    fn check(&mut self, m: &'a Mapping) -> Result<(), Error> {
+        let identity = (m.hub_instance_id.as_str(), m.incarnation_id.as_str());
+        let series = m.series_id.as_str();
+        if self
+            .series
+            .insert(series, identity)
+            .is_some_and(|old| old != identity)
+            || self
+                .incarnations
+                .insert(identity, series)
+                .is_some_and(|old| old != series)
+        {
+            return Err(Invalid("系列と記録元の識別情報の対応が一意ではありません"));
+        }
+        Ok(())
+    }
+}
+
 fn columns<'a>(day: &'a Day, config: &StoreConfig) -> Result<Columns<'a>, Error> {
     let mut positions = HashMap::new();
     for (g, group) in config.groups.iter().enumerate() {
@@ -215,8 +243,7 @@ fn columns<'a>(day: &'a Day, config: &StoreConfig) -> Result<Columns<'a>, Error>
         }
     }
     let mut result = HashMap::new();
-    let mut series = HashMap::new();
-    let mut incarnations = HashMap::new();
+    let mut identities = Identities::default();
     let mut used = HashMap::new();
     for m in &day.mappings {
         let &(group, index) = positions
@@ -244,16 +271,10 @@ fn columns<'a>(day: &'a Day, config: &StoreConfig) -> Result<Columns<'a>, Error>
             return Err(Invalid("系列の識別情報、型、単位または周期が不正です"));
         }
         // 同名の再作成も別系列とする。区間が替わっても同一の列に別系列を混ぜない。
-        let identity = (&m.hub_instance_id, &m.incarnation_id);
-        if series
-            .insert(&m.series_id, identity)
-            .is_some_and(|previous| previous != identity)
-            || incarnations
-                .insert(identity, &m.series_id)
-                .is_some_and(|previous| previous != &m.series_id)
-            || used
-                .insert((group, index), &m.series_id)
-                .is_some_and(|previous| previous != &m.series_id)
+        identities.check(m)?;
+        if used
+            .insert((group, index), &m.series_id)
+            .is_some_and(|previous| previous != &m.series_id)
             || result
                 .insert(
                     (m.series_id.as_str(), m.segment_id.as_str()),
@@ -272,7 +293,7 @@ fn columns<'a>(day: &'a Day, config: &StoreConfig) -> Result<Columns<'a>, Error>
         || day
             .unknown_coverage
             .iter()
-            .any(|id| !series.contains_key(id))
+            .any(|id| !identities.series.contains_key(id.as_str()))
     {
         return Err(Invalid("対応のない列または不明な欠測系列があります"));
     }
