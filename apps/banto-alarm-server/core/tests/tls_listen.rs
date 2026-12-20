@@ -20,6 +20,8 @@ use banto_alarm_server_core::api::TlsStatus;
 use banto_alarm_server_core::config::CliArgs;
 use banto_alarm_server_core::definitions;
 mod issuer;
+#[path = "tls_listen/reconnect.rs"]
+mod reconnect;
 use banto_alarm_server_core::place::tls::{listen_identity, TlsLoadError};
 use banto_alarm_server_core::place::{PlaceError, Protection};
 use banto_alarm_server_core::tls_identity::{
@@ -160,12 +162,10 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-/// 指紋で固定して TLS でつなぐ（`versions` の版だけを出す。ALPN は http/1.1）。
-async fn connect_tls(
-    addr: SocketAddr,
+fn pinned_connector(
     fingerprint: Fingerprint,
     versions: &[&'static SupportedProtocolVersion],
-) -> std::io::Result<TlsStream<TcpStream>> {
+) -> TlsConnector {
     let provider = Arc::new(banto_tls_provider::ring_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
@@ -177,10 +177,20 @@ async fn connect_tls(
         }))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    TlsConnector::from(Arc::new(config))
+}
+
+/// 指紋で固定して TLS でつなぐ（`versions` の版だけを出す。ALPN は http/1.1）。
+async fn connect_tls(
+    addr: SocketAddr,
+    fingerprint: Fingerprint,
+    versions: &[&'static SupportedProtocolVersion],
+) -> std::io::Result<TlsStream<TcpStream>> {
     let tcp = TcpStream::connect(addr).await?;
     tokio::time::timeout(
         WAIT,
-        TlsConnector::from(Arc::new(config))
+        pinned_connector(fingerprint, versions)
             .connect(ServerName::try_from("localhost").unwrap(), tcp),
     )
     .await
