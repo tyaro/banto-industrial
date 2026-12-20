@@ -1,0 +1,582 @@
+//! SCADA 正本の一断面を帳票用の未公開領域へ転記する。収集や公開は行わない。
+use banto_tstore::{
+    staged::{self, StagedRow},
+    LocalDate, StoreConfig, TstoreError,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
+use Error::Invalid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueType {
+    Number,
+    Bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    Real,
+    Computed,
+    Internal,
+    Db,
+    Simulation,
+    DerivedSimulation,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    Good,
+    Bad,
+    Stale,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reason {
+    Bad,
+    Stale,
+    UnknownQuality,
+    SimulationExcluded,
+    UnknownSource,
+    SourceUnavailable,
+    Unresolved,
+    IdentityPending,
+    MissingValue,
+    NonFinite,
+    TypeMismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Value {
+    Number(f64),
+    Bool(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceEpoch {
+    pub hub_instance_id: String,
+    pub run_id: Option<u64>,
+    pub catalog_revision: u64,
+    pub sdk_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mapping {
+    pub series_id: String,
+    pub segment_id: String,
+    pub hub_instance_id: String,
+    pub incarnation_id: String,
+    pub external_name: String,
+    pub source: Source,
+    pub value_type: ValueType,
+    pub period_ms: u32,
+    pub unit: Option<String>,
+    pub group_key: String,
+    pub tag_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Observation {
+    pub series_id: String,
+    pub segment_id: String,
+    pub session_id: String,
+    pub sequence: u64,
+    pub commit_version: u64,
+    pub clock_epoch: String,
+    pub sample_time_ms: i64,
+    pub ingested_at_ms: i64,
+    pub source_time_ms: Option<i64>,
+    pub source_epoch: Option<SourceEpoch>,
+    pub quality: Option<Quality>,
+    pub source: Option<Source>,
+    pub value: Option<Value>,
+    pub reason: Option<Reason>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    pub series_id: String,
+    pub segment_id: String,
+    pub session_id: String,
+    pub gap_id: String,
+    pub commit_version: u64,
+    pub clock_epoch: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub observed_at_ms: i64,
+    pub reason: String,
+}
+
+/// 正本の固定メンバーのうちこの断面へ転記する対象。観測が一件もない対象も含める。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMember {
+    pub session_id: String,
+    pub series_id: String,
+    pub segment_id: String,
+}
+
+/// 時間範囲は開始を含み終了を含まない UTC ミリ秒。unknown_coverage は範囲を
+/// 確定できない系列 ID。未公開で保存するが締め可能とはみなさない。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Day {
+    pub deployment_id: String,
+    pub store_id: String,
+    pub plan_id: String,
+    pub plan_version: u64,
+    pub mapping_version: u64,
+    pub owner_generation: u64,
+    pub commit_limit: u64,
+    pub utc_offset_ms: i64,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub mappings: Vec<Mapping>,
+    pub session_members: Vec<SessionMember>,
+    pub observations: Vec<Observation>,
+    pub gaps: Vec<Gap>,
+    pub unknown_coverage: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("確定分の取り込みを拒否しました: {0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Storage(#[from] TstoreError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+/// 付随記録の形式。対応表や記録計画の版とは独立。
+const FORMAT: u8 = 2;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Evidence<T> {
+    version: u8,
+    day: T,
+}
+
+fn blank(s: &str) -> bool {
+    s.trim().is_empty() || s.chars().any(char::is_control)
+}
+
+fn check_period(date: LocalDate, day: &Day) -> Result<(), Error> {
+    // 加算前に検査。to_ms は翌日の 0 時ちょうどでもよい。
+    let offset = day.utc_offset_ms;
+    let belongs = |t: i64| {
+        t.checked_add(offset)
+            .is_some_and(|local| LocalDate::from_epoch_ms(local, 0) == date)
+    };
+    if !(1..=9999).contains(&date.year)
+        || offset.unsigned_abs() > 14 * 3_600_000
+        || day.from_ms >= day.to_ms
+        || !belongs(day.from_ms)
+        || !belongs(day.to_ms - 1)
+    {
+        return Err(Invalid("転記範囲が指定した日付に収まりません"));
+    }
+    if blank(&day.deployment_id)
+        || blank(&day.store_id)
+        || blank(&day.plan_id)
+        || day.plan_version == 0
+        || day.mappings.is_empty()
+    {
+        return Err(Invalid("配置・記録元・記録計画と版・対応表が必要です"));
+    }
+    Ok(())
+}
+
+struct Column<'a> {
+    mapping: &'a Mapping,
+    group: usize,
+    index: usize,
+}
+type Columns<'a> = HashMap<(&'a str, &'a str), Column<'a>>;
+
+fn columns<'a>(day: &'a Day, config: &StoreConfig) -> Result<Columns<'a>, Error> {
+    let mut positions = HashMap::new();
+    for (g, group) in config.groups.iter().enumerate() {
+        for (i, tag) in group.tags.iter().enumerate() {
+            positions.insert((&group.key, &tag.key), (g, i));
+        }
+    }
+    let mut result = HashMap::new();
+    let mut series = HashMap::new();
+    let mut incarnations = HashMap::new();
+    let mut used = HashMap::new();
+    for m in &day.mappings {
+        let &(group, index) = positions
+            .get(&(&m.group_key, &m.tag_key))
+            .ok_or(Invalid("対応する転記先の列がありません"))?;
+        let g = &config.groups[group];
+        let tag = &g.tags[index];
+        let expected = match m.value_type {
+            ValueType::Number => "f64",
+            ValueType::Bool => "bit",
+        };
+        if [
+            &m.series_id,
+            &m.segment_id,
+            &m.hub_instance_id,
+            &m.incarnation_id,
+            &m.external_name,
+        ]
+        .iter()
+        .any(|v| blank(v))
+            || g.period_ms != m.period_ms
+            || tag.unit != m.unit
+            || tag.data_type != expected
+        {
+            return Err(Invalid("系列の識別情報、型、単位または周期が不正です"));
+        }
+        // 同名の再作成も別系列とする。区間が替わっても同一の列に別系列を混ぜない。
+        let identity = (&m.hub_instance_id, &m.incarnation_id);
+        if series
+            .insert(&m.series_id, identity)
+            .is_some_and(|previous| previous != identity)
+            || incarnations
+                .insert(identity, &m.series_id)
+                .is_some_and(|previous| previous != &m.series_id)
+            || used
+                .insert((group, index), &m.series_id)
+                .is_some_and(|previous| previous != &m.series_id)
+            || result
+                .insert(
+                    (m.series_id.as_str(), m.segment_id.as_str()),
+                    Column {
+                        mapping: m,
+                        group,
+                        index,
+                    },
+                )
+                .is_some()
+        {
+            return Err(Invalid("系列・区間と列の対応が一意ではありません"));
+        }
+    }
+    if used.len() != positions.len()
+        || day
+            .unknown_coverage
+            .iter()
+            .any(|id| !series.contains_key(id))
+    {
+        return Err(Invalid("対応のない列または不明な欠測系列があります"));
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+struct Sessions<'a> {
+    clocks: HashMap<&'a str, &'a str>,
+    members: HashMap<&'a str, HashMap<&'a str, &'a str>>,
+}
+
+impl<'a> Sessions<'a> {
+    fn new(day: &'a Day, columns: &Columns<'_>) -> Result<Self, Error> {
+        let mut sessions = Self::default();
+        for m in &day.session_members {
+            if blank(&m.session_id)
+                || !columns.contains_key(&(m.series_id.as_str(), m.segment_id.as_str()))
+                || sessions
+                    .members
+                    .entry(&m.session_id)
+                    .or_default()
+                    .insert(&m.series_id, &m.segment_id)
+                    .is_some()
+            {
+                return Err(Invalid(
+                    "転記対象のセッション・系列・区間が不正または重複しています",
+                ));
+            }
+        }
+        Ok(sessions)
+    }
+
+    fn check(
+        &mut self,
+        session: &'a str,
+        clock: &'a str,
+        series: &'a str,
+        segment: &'a str,
+    ) -> Result<(), Error> {
+        if self
+            .members
+            .get(session)
+            .and_then(|m| m.get(series))
+            .copied()
+            != Some(segment)
+        {
+            return Err(Invalid(
+                "観測または欠測が転記対象のセッション・系列・区間と一致しません",
+            ));
+        }
+        if blank(clock)
+            || self
+                .clocks
+                .insert(session, clock)
+                .is_some_and(|old| old != clock)
+        {
+            return Err(Invalid("固定メンバーの記録中に時計の世代が変わりました"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope<'a> {
+    Series(&'a str),
+    Session(&'a str),
+}
+
+type Intervals<'a> = BTreeMap<(Scope<'a>, i64), i64>;
+
+fn gaps<'a>(
+    day: &'a Day,
+    sessions: &mut Sessions<'a>,
+    gap_commits: &mut HashSet<u64>,
+) -> Result<Intervals<'a>, Error> {
+    let mut intervals = BTreeMap::new();
+    let mut receipts = HashMap::new();
+    for gap in &day.gaps {
+        let id = gap.series_id.as_str();
+        sessions.check(&gap.session_id, &gap.clock_epoch, id, &gap.segment_id)?;
+        if blank(&gap.gap_id)
+            || !(1..=day.commit_limit).contains(&gap.commit_version)
+            || blank(&gap.reason)
+            || gap.from_ms < day.from_ms
+            || gap.to_ms > day.to_ms
+            || gap.to_ms > gap.observed_at_ms
+            || gap.from_ms >= gap.to_ms
+            || intervals
+                .insert((Scope::Series(id), gap.from_ms), gap.to_ms)
+                .is_some()
+        {
+            return Err(Invalid("欠測範囲または識別情報が不正です"));
+        }
+        // 1 回の欠測はセッションの全メンバーに共通。複数系列への展開で
+        // 確定位置・時刻・理由が異なる行を同じ欠測として扱わない。
+        let facts = (
+            gap.commit_version,
+            gap.from_ms,
+            gap.to_ms,
+            gap.observed_at_ms,
+            &gap.reason,
+        );
+        let (previous, count) = receipts
+            .entry((gap.session_id.as_str(), &gap.gap_id))
+            .or_insert((facts, 0usize));
+        if *previous != facts {
+            return Err(Invalid("同じ欠測 ID に異なる内容があります"));
+        }
+        if *count == 0
+            && (!gap_commits.insert(gap.commit_version)
+                || intervals
+                    .insert((Scope::Session(&gap.session_id), gap.from_ms), gap.to_ms)
+                    .is_some())
+        {
+            return Err(Invalid("欠測の確定位置または区間が重複しています"));
+        }
+        *count += 1;
+    }
+    // 対象外の系列は check で、同一系列の二重計上は開始時刻の重複で拒否済み。
+    for ((session, _), (_, count)) in receipts {
+        if sessions.members[session].len() != count {
+            return Err(Invalid(
+                "セッション共通の欠測が転記対象の全系列に展開されていません",
+            ));
+        }
+    }
+    let mut last = None;
+    for (&(id, start), &end) in &intervals {
+        if last.is_some_and(|(prev, to)| prev == id && to > start) {
+            return Err(Invalid(
+                "同じ系列またはセッションの欠測範囲が重複しています",
+            ));
+        }
+        last = Some((id, end));
+    }
+    Ok(intervals)
+}
+
+impl Observation {
+    fn actual_source(&self) -> bool {
+        matches!(
+            self.source,
+            Some(Source::Real | Source::Computed | Source::Internal | Source::Db)
+        )
+    }
+
+    fn reason_matches(&self, observed: bool) -> bool {
+        match self.reason {
+            // 除外する値を理由のない NULL にすると正本の欠測証拠を復元できない。
+            None => {
+                self.value.is_some() && self.quality == Some(Quality::Good) && self.actual_source()
+            }
+            Some(Reason::Bad) => self.quality == Some(Quality::Bad),
+            Some(Reason::Stale) => self.quality == Some(Quality::Stale),
+            Some(Reason::UnknownQuality) => self.quality == Some(Quality::Unknown),
+            Some(Reason::SimulationExcluded) => {
+                matches!(
+                    self.source,
+                    Some(Source::Simulation | Source::DerivedSimulation)
+                )
+            }
+            Some(Reason::UnknownSource) => self.source == Some(Source::Unknown),
+            Some(Reason::SourceUnavailable | Reason::Unresolved | Reason::IdentityPending) => {
+                !observed && self.value.is_none()
+            }
+            Some(Reason::MissingValue | Reason::NonFinite | Reason::TypeMismatch) => {
+                self.value.is_none() && self.quality == Some(Quality::Good) && self.actual_source()
+            }
+        }
+    }
+
+    fn project(&self, mapping: &Mapping) -> Result<Option<f64>, Error> {
+        let observed =
+            self.quality.is_some() || self.source.is_some() || self.source_time_ms.is_some();
+        if (observed && self.source_epoch.is_none())
+            || self
+                .source_epoch
+                .as_ref()
+                .is_some_and(|epoch| epoch.hub_instance_id != mapping.hub_instance_id)
+            || self.source.is_some_and(|source| source != mapping.source)
+        {
+            return Err(Invalid("観測の由来または世代が系列と一致しません"));
+        }
+        if !self.reason_matches(observed) {
+            return Err(Invalid("無値の理由が観測内容と一致しません"));
+        }
+        let value = match (self.value, mapping.value_type) {
+            (Some(Value::Number(n)), ValueType::Number) if n.is_finite() => n,
+            (Some(Value::Bool(v)), ValueType::Bool) => f64::from(u8::from(v)),
+            (None, _) => return Ok(None),
+            _ => return Err(Invalid("値の型または有限性が不正です")),
+        };
+        // 品質不良時の直前値や模擬値を、数値が付いているだけで実績にしない。
+        if self.reason.is_some() {
+            return Ok(None);
+        }
+        if self.source_time_ms.is_none() {
+            return Err(Invalid("有効な観測には元の時刻が必要です"));
+        }
+        Ok(Some(value))
+    }
+}
+
+/// 転記には単一の読み取り断面を渡す。コミット上限だけで締めの可否は判断しない。
+/// 構成のタグ型は数値が f64、真偽値が bit。時刻のない欠測は補間しない。
+/// 出力先は新規の作業ディレクトリ。中断・失敗した領域への追記は行わない。
+pub async fn stage_day(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    day: &Day,
+) -> Result<(), Error> {
+    check_period(date, day)?;
+    let (rows, evidence) = prepare(day, config)?;
+    staged::write_day(dir, date, config, &rows, &evidence).await?;
+    Ok(())
+}
+
+fn prepare(day: &Day, config: &StoreConfig) -> Result<(Vec<StagedRow>, Vec<u8>), Error> {
+    let columns = columns(day, config)?;
+    let mut sessions = Sessions::new(day, &columns)?;
+    let mut gap_commits = HashSet::new();
+    let gaps = gaps(day, &mut sessions, &mut gap_commits)?;
+    let mut ids = HashMap::new();
+    let mut times = HashSet::new();
+    let mut ticks = HashMap::new();
+    let mut commits = HashMap::new();
+    let mut epochs = HashMap::new();
+    let mut rows = BTreeMap::new();
+    let mut duplicates = HashSet::new();
+    for (position, o) in day.observations.iter().enumerate() {
+        let series = o.series_id.as_str();
+        let column = columns
+            .get(&(series, o.segment_id.as_str()))
+            .ok_or(Invalid("未登録の系列・区間です"))?;
+        let t = o.sample_time_ms;
+        sessions.check(&o.session_id, &o.clock_epoch, series, &o.segment_id)?;
+        if o.sequence == 0
+            || !(1..=day.commit_limit).contains(&o.commit_version)
+            || gap_commits.contains(&o.commit_version)
+            || !(day.from_ms..day.to_ms).contains(&t)
+        {
+            return Err(Invalid("観測の識別情報、採取時刻または確定位置が不正です"));
+        }
+        let tick = (&o.session_id, o.sequence);
+        if let Some(previous) = ids.insert((series, tick), o) {
+            if previous != o {
+                return Err(Invalid("同じ観測 ID に異なる内容があります"));
+            }
+            duplicates.insert(position);
+            continue;
+        }
+        let context = (o.commit_version, &o.clock_epoch, t, o.ingested_at_ms);
+        if ticks
+            .insert(tick, context)
+            .is_some_and(|old| old != context)
+            || commits
+                .insert(o.commit_version, tick)
+                .is_some_and(|old| old != tick)
+            || o.source_epoch.as_ref().is_some_and(|epoch| {
+                epochs
+                    .insert((tick, &epoch.hub_instance_id), epoch)
+                    .is_some_and(|old| old != epoch)
+            })
+        {
+            return Err(Invalid("同じ採取の確定位置・時刻・世代が一致しません"));
+        }
+        if !times.insert((series, t))
+            || [Scope::Series(series), Scope::Session(&o.session_id)]
+                .into_iter()
+                .any(|scope| {
+                    gaps.range((scope, i64::MIN)..=(scope, t))
+                        .next_back()
+                        .is_some_and(|(_, end)| t < *end)
+                })
+        {
+            return Err(Invalid(
+                "同じ系列の採取時刻が他の観測または欠測と重なります",
+            ));
+        }
+        let value = o.project(column.mapping)?;
+        let group = column.group;
+        let row = rows.entry((group, t)).or_insert_with(|| StagedRow {
+            group_index: group,
+            ptime: t,
+            values: vec![None; config.groups[group].tags.len()],
+        });
+        row.values[column.index] = value;
+    }
+    // 確定順を維持し、重複があったときだけ付随記録用に複製する。
+    let mut normalized = std::borrow::Cow::Borrowed(day);
+    if !duplicates.is_empty() {
+        let mut pos = 0;
+        normalized.to_mut().observations.retain(|_| {
+            let keep = !duplicates.contains(&pos);
+            pos += 1;
+            keep
+        });
+    }
+    let bytes = serde_json::to_vec(&Evidence {
+        version: FORMAT,
+        day: normalized.as_ref(),
+    })?;
+    Ok((rows.into_values().collect(), bytes))
+}
+
+/// 未公開の日ファイルから入力断面を読み戻す。同一内容の再送は一度だけ現れる。
+pub async fn read_day(dir: &Path, date: LocalDate) -> Result<Day, Error> {
+    let bytes = staged::read_evidence(dir, date).await?;
+    let Evidence::<Day> { version, day } = serde_json::from_slice(&bytes)?;
+    if version != FORMAT {
+        return Err(Invalid("付随記録の版に対応していません"));
+    }
+    check_period(date, &day)?;
+    Ok(day)
+}

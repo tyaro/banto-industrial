@@ -28,6 +28,7 @@ banto-tstore = { path = "../banto-tstore" }
 # banto-tags services already return), folded into CollectError via `From`.
 banto-core = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 # collect_events persistence. No `macros`/`migrate`: this crate creates its
 # one table with an idempotent `CREATE TABLE IF NOT EXISTS` rather than
 # sqlx::migrate! - the consuming app shares ONE SQLite database across I1's
@@ -61,8 +62,6 @@ tempfile = { workspace = true }
 # (`Migrator::run_to`) to seed a pre-0018 database whose `threshold_*`
 # columns still hold values, then lets `banto_tags::migrate` apply the rest.
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "migrate"] }
-# R2b-1d: the §4.4 exclusion tests build connections' JSON `settings`.
-serde_json = { workspace = true }
 # R2b-3a-3: the plan is built with a driver registry and read through the
 # broker, so the tests use the built-in drivers (banto-drivers no longer
 # depends on this crate) and the broker's fake handles (#344's tests).
