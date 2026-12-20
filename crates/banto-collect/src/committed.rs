@@ -4,6 +4,7 @@ use banto_tstore::{
     LocalDate, StoreConfig, TstoreError,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -498,10 +499,111 @@ pub async fn verify_day(
     config: &StoreConfig,
     expected: &Day,
 ) -> Result<(), Error> {
+    verify_evidence(dir, date, config, expected).await?;
+    Ok(())
+}
+
+async fn verify_evidence(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    expected: &Day,
+) -> Result<Vec<u8>, Error> {
     check_period(date, expected)?;
     let (rows, evidence) = prepare(expected, config)?;
     staged::verify_day(dir, date, config, &rows, &evidence).await?;
+    Ok(evidence)
+}
+
+/// Host が信頼できる公開ポインタに保存する照合結果。署名や最新性の証明ではない。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaySeal {
+    commit_limit: u64,
+    evidence_sha256: [u8; 32],
+}
+
+impl DaySeal {
+    pub fn commit_limit(&self) -> u64 {
+        self.commit_limit
+    }
+}
+
+/// [`verify_day`] と同様、Host が正本から独立に作成した期待値と照合する。
+/// 固定 UTC オフセットの現地日全体を対象とし、全対応と全メンバーについて
+/// 観測または明示欠測が少なくとも一件あることを要求する。
+///
+/// 周期ごとの完全性、所有者と世代の最新性の確認、照合から公開までの専有、
+/// 進捗と照合結果を含む公開ポインタの原子的な置換は Host が担う。
+pub async fn verify_sealed_day(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    expected: &Day,
+) -> Result<DaySeal, Error> {
+    // verify_evidence で両端が指定日に収まることも確認する。
+    if expected.to_ms.checked_sub(expected.from_ms) != Some(86_400_000)
+        || !expected.unknown_coverage.is_empty()
+    {
+        return Err(Invalid("現地日全体の対象範囲を確定する必要があります"));
+    }
+    check_coverage(expected)?;
+    let evidence = verify_evidence(dir, date, config, expected).await?;
+    Ok(DaySeal {
+        commit_limit: expected.commit_limit,
+        evidence_sha256: Sha256::digest(&evidence).into(),
+    })
+}
+
+fn check_coverage(day: &Day) -> Result<(), Error> {
+    // 観測件数によらず、未確認の対象だけを保持する。
+    let mut members: HashSet<_> = day
+        .session_members
+        .iter()
+        .map(|m| (&m.series_id, &m.segment_id, &m.session_id))
+        .collect();
+    let mut mappings: HashSet<_> = day
+        .mappings
+        .iter()
+        .map(|m| (&m.series_id, &m.segment_id))
+        .collect();
+    for (series, segment, session) in day
+        .observations
+        .iter()
+        .map(|o| (&o.series_id, &o.segment_id, &o.session_id))
+        .chain(
+            day.gaps
+                .iter()
+                .map(|g| (&g.series_id, &g.segment_id, &g.session_id)),
+        )
+    {
+        members.remove(&(series, segment, session));
+        mappings.remove(&(series, segment));
+        if members.is_empty() && mappings.is_empty() {
+            break;
+        }
+    }
+    if !members.is_empty() || !mappings.is_empty() {
+        return Err(Invalid(
+            "観測も明示欠測もない系列・区間またはセッションのメンバーがあります",
+        ));
+    }
     Ok(())
+}
+
+/// Host が不変に保つ公開済みの日を、公開時の構成とポインタの照合結果で再検査する。
+/// 読み戻した付随記録だけで公開の可否を判断しない。
+pub async fn reopen_sealed_day(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    seal: &DaySeal,
+) -> Result<Day, Error> {
+    let day = read_day(dir, date).await?;
+    if verify_sealed_day(dir, date, config, &day).await? != *seal {
+        return Err(Invalid("公開時の照合結果と一致しません"));
+    }
+    Ok(day)
 }
 
 fn prepare(day: &Day, config: &StoreConfig) -> Result<(Vec<StagedRow>, Vec<u8>), Error> {
