@@ -65,6 +65,9 @@ pub(crate) enum Behaviour {
 #[derive(Default)]
 struct State {
     words: HashMap<String, u16>,
+    read_batches: usize,
+    write_batches: usize,
+    completed_phases: usize,
     /// Per-address quality / source time that `read_batch_detailed` reports
     /// (an address without an entry is Good with no time, like the default).
     detailed: HashMap<String, (ReadQuality, Option<i64>)>,
@@ -114,6 +117,17 @@ impl FakePlc {
     /// The word at a canonical address (`None` if never seeded or written).
     pub(crate) fn word(&self, canonical: &str) -> Option<u16> {
         self.lock().words.get(canonical).copied()
+    }
+
+    /// Driver calls, including ones whose reply never reached the broker.
+    pub(crate) fn batch_counts(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.read_batches, state.write_batches)
+    }
+
+    /// Completed send/receive phases in `Behaviour::Steps`.
+    pub(crate) fn completed_phases(&self) -> usize {
+        self.lock().completed_phases
     }
 
     /// While `true`, every connect attempt fails (a closed port).
@@ -194,6 +208,7 @@ impl FakePlc {
                         tokio::time::timeout(deadline, tokio::time::sleep(phase))
                             .await
                             .map_err(|_| FatalError::Timeout)?;
+                        self.lock().completed_phases += 1;
                     }
                 }
                 Ok(false)
@@ -217,6 +232,7 @@ impl Session for FakeSession {
         Box::pin(async move {
             // An await point inside the call, like a real wire round trip,
             // so the job loop's "one call at a time" is actually exercised.
+            self.plc.lock().read_batches += 1;
             tokio::task::yield_now().await;
             if let Some(err) = self.plc.take_fatal() {
                 return Err(err);
@@ -272,6 +288,7 @@ impl Session for FakeSession {
         items: &'a [WriteItem],
     ) -> BoxFuture<'a, Result<Vec<Result<(), ItemError>>, FatalError>> {
         Box::pin(async move {
+            self.plc.lock().write_batches += 1;
             tokio::task::yield_now().await;
             if let Some(err) = self.plc.take_fatal() {
                 return Err(err);

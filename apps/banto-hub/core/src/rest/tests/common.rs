@@ -45,10 +45,18 @@ pub(super) fn test_manager_with_clock(
     pool: sqlx::SqlitePool,
     clock: Arc<dyn Clock>,
 ) -> (Arc<CollectorManager>, tempfile::TempDir) {
+    test_manager_with_drivers(pool, clock, crate::test_support::test_drivers())
+}
+
+fn test_manager_with_drivers(
+    pool: sqlx::SqlitePool,
+    clock: Arc<dyn Clock>,
+    drivers: crate::broker_glue::HubDrivers,
+) -> (Arc<CollectorManager>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let sessions = Arc::new(crate::broker_glue::HubSessions::new(
         banto_broker::BackoffConfig::default(),
-        crate::test_support::test_drivers(),
+        drivers,
     ));
     let sim_registry = Arc::new(crate::broker_glue::BrokerSimRegistry::new());
     let computed = Arc::new(crate::computed::ComputedEngine::new(Arc::new(
@@ -114,14 +122,31 @@ pub(super) async fn test_env_with_clock(clock: Arc<dyn Clock>) -> TestEnv {
 /// 状態では一切変えないこと」）。
 async fn test_env_with_clock_and_lock(clock: Arc<dyn Clock>, locked_down: bool) -> TestEnv {
     let pool = migrate_memory().await.expect("migrate_memory");
-    test_env_on_pool(pool, clock, locked_down).await
+    test_env_on_pool(
+        pool,
+        clock,
+        locked_down,
+        crate::test_support::test_drivers(),
+    )
+    .await
+}
+
+pub(super) async fn test_env_with_drivers(drivers: crate::broker_glue::HubDrivers) -> TestEnv {
+    let pool = migrate_memory().await.expect("migrate_memory");
+    test_env_on_pool(pool, Arc::new(SystemClock), true, drivers).await
 }
 
 /// 別接続からの書き込みと競合させるテスト用（#528）: メモリ DB ではなく
 /// **ファイルの DB**（接続が複数開く）の上に [`test_env`] と同じ環境を組む。
 pub(super) async fn test_env_on_file_db(path: &std::path::Path) -> TestEnv {
     let pool = crate::db::init_db(path).await.expect("init_db");
-    test_env_on_pool(pool, Arc::new(SystemClock), true).await
+    test_env_on_pool(
+        pool,
+        Arc::new(SystemClock),
+        true,
+        crate::test_support::test_drivers(),
+    )
+    .await
 }
 
 /// [`test_env_with_clock_and_lock`] の本体（渡された `pool` の上に環境を組む）。
@@ -129,6 +154,7 @@ async fn test_env_on_pool(
     pool: sqlx::SqlitePool,
     clock: Arc<dyn Clock>,
     locked_down: bool,
+    drivers: crate::broker_glue::HubDrivers,
 ) -> TestEnv {
     let (tx, _rx) = tokio_broadcast::channel(16);
     let users = UsersService::new(Db::Sqlite(pool.clone()));
@@ -136,7 +162,7 @@ async fn test_env_on_pool(
     let collection_groups = CollectionGroupService::new(pool.clone());
     let tags = TagService::new(pool.clone());
     let api_keys = ApiKeysService::new(pool.clone());
-    let (manager, dir) = test_manager_with_clock(pool.clone(), clock);
+    let (manager, dir) = test_manager_with_drivers(pool.clone(), clock, drivers);
     // R2b-6b: like production (`crate::runtime`), the REST service carries the registry.
     let plc_connections = manager.plc_connections();
 

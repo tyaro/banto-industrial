@@ -167,11 +167,30 @@ impl Drop for TempDir {
 /// The tests that need a real SLMP / Modbus session went to
 /// `apps/banto-hub/host/tests/` (R2b-0).
 pub(crate) fn test_drivers() -> crate::broker_glue::HubDrivers {
+    drivers_with_word_delay(None)
+}
+
+/// #1596 当該テストの SLMP セッションだけで第 2 分割の応答を保留する。
+/// 切断後も明示的に解放するまで再接続を完了させない。
+#[derive(Default)]
+pub(crate) struct WordDelay {
+    pub chunks: AtomicU64,
+    pub writes: AtomicU64,
+    pub reconnect: tokio::sync::Notify,
+}
+
+pub(crate) fn drivers_with_word_delay(
+    delay: Option<std::sync::Arc<WordDelay>>,
+) -> crate::broker_glue::HubDrivers {
     let mut registry = banto_driver_api::DriverRegistry::new();
     for protocol in ["modbus-tcp", "slmp"] {
+        let mut driver = FakePlcDriver::new(protocol);
+        if protocol == "slmp" {
+            driver.delay = delay.clone();
+        }
         registry
             .register(banto_driver_api::DriverEntry::session(std::sync::Arc::new(
-                FakePlcDriver::new(protocol),
+                driver,
             )))
             .expect("fake PLC driver ids are distinct");
     }
@@ -213,6 +232,7 @@ pub(crate) fn plc_conn(id: i64, protocol: &str, port: u16) -> banto_tags::PlcCon
 /// as a session-type driver dials `host:port` from the settings (see
 /// [`test_drivers`]).
 pub(crate) struct FakePlcDriver {
+    delay: Option<std::sync::Arc<WordDelay>>,
     descriptor: banto_driver_api::DriverDescriptor,
     /// Whose `banto_plc` address grammar [`Self::parse_address`] reads
     /// (`"modbus-tcp"` / `"slmp"`; anything else refuses). The id itself for
@@ -229,6 +249,7 @@ impl FakePlcDriver {
     /// without a simulator, R2b-3a-3) that reads addresses like `grammar`.
     pub(crate) fn with_grammar(protocol: &str, grammar: &str) -> Self {
         Self {
+            delay: None,
             descriptor: banto_driver_api::DriverDescriptor::new(
                 banto_driver_api::DriverId::new(protocol).expect("valid driver id"),
                 "0.0.0-test",
@@ -377,6 +398,7 @@ impl banto_driver_api::SessionDriver for FakePlcDriver {
         use banto_driver_api::FatalError;
         let host = settings.get("host").unwrap_or_default().to_string();
         let port = settings.get("port").and_then(|p| p.parse::<u16>().ok());
+        let delay = self.delay.clone();
         Box::pin(async move {
             let Some(port) = port else {
                 return Err(FatalError::InvalidConfig("fake driver: no port".into()));
@@ -392,7 +414,15 @@ impl banto_driver_api::SessionDriver for FakePlcDriver {
             .map_err(|err| {
                 FatalError::Io(format!("fake driver: connect to {host}:{port}: {err}"))
             })?;
-            Ok(Box::new(FakeSession { _stream: stream }) as Box<dyn banto_driver_api::Session>)
+            if let Some(gate) = &delay {
+                if gate.chunks.load(Ordering::SeqCst) >= 2 {
+                    gate.reconnect.notified().await;
+                }
+            }
+            Ok(Box::new(FakeSession {
+                _stream: stream,
+                delay,
+            }) as Box<dyn banto_driver_api::Session>)
         })
     }
 }
@@ -410,6 +440,7 @@ pub(crate) const FAKE_WORD: f64 = 1234.0;
 /// the real drivers in `banto-hub-host` and the driver crates).
 struct FakeSession {
     _stream: tokio::net::TcpStream,
+    delay: Option<std::sync::Arc<WordDelay>>,
 }
 
 impl banto_driver_api::Session for FakeSession {
@@ -425,6 +456,12 @@ impl banto_driver_api::Session for FakeSession {
     > {
         use banto_driver_api::{DataType, ItemError, TagKind, Value};
         Box::pin(async move {
+            if let Some(gate) = &self.delay {
+                // 1 タグだけの周期収集は通す。応答待ちを中断するのは Broker の実際の期限。
+                if specs.len() > 1 && gate.chunks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::future::pending::<()>().await;
+                }
+            }
             Ok(specs
                 .iter()
                 .map(|spec| match spec.kind {
@@ -445,7 +482,12 @@ impl banto_driver_api::Session for FakeSession {
         'a,
         Result<Vec<Result<(), banto_driver_api::ItemError>>, banto_driver_api::FatalError>,
     > {
-        Box::pin(async move { Ok(items.iter().map(|_| Ok(())).collect()) })
+        Box::pin(async move {
+            if let Some(gate) = &self.delay {
+                gate.writes.fetch_add(items.len() as u64, Ordering::SeqCst);
+            }
+            Ok(items.iter().map(|_| Ok(())).collect())
+        })
     }
 
     fn disconnect(&mut self) -> banto_driver_api::BoxFuture<'_, ()> {

@@ -443,6 +443,110 @@ async fn word_write_reconciles_only_the_acknowledged_chunk_after_audit_timeout()
 }
 
 #[tokio::test]
+async fn slow_word_read_interrupts_shared_heartbeat_until_explicit_write_after_reconnect() {
+    use crate::test_support::{drivers_with_word_delay, WordDelay};
+    use std::sync::{atomic::Ordering, Arc};
+
+    // #1596 ループバックの模擬セッションで範囲読取りの第 2 分割だけ応答を保留。
+    // 期限、再接続、REST の判定と生存信号の集計は通常の経路を通す。
+    let delay = Arc::new(WordDelay::default());
+    let env =
+        super::common::test_env_with_drivers(drivers_with_word_delay(Some(delay.clone()))).await;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = block_with_timing(
+        &env,
+        &socket,
+        json!({"deadlineMs":2000,"reserveMs":200,"stepMs":35}),
+    )
+    .await;
+    let admin = &env.admin_token;
+    let router = &env.router;
+    let (status, group) = admin_post(
+        router,
+        "/api/collection-groups",
+        admin,
+        json!({"name":"fast","plcConnectionId":id,"periodMs":1000,"enabled":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    let (status, tag) = admin_post(
+        router,
+        "/api/tags",
+        admin,
+        json!({"name":"alive","collectionGroupId":group["id"],"address":"D14192",
+            "dataType":"i16","enabled":true,"writable":true,"writeKind":"heartbeat"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tag}");
+    let (status, body) = admin_post(router, "/api/write-control/enable", admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, key) = issue_api_key(router, admin, "heartbeat", &[]).await;
+    let token = key["key"].as_str().unwrap();
+    start(&env, id).await;
+
+    let beat = |v: i32| {
+        admin_post(
+            router,
+            "/api/v1/values/line.fast.alive",
+            token,
+            json!({"v":v}),
+        )
+    };
+    let (status, body) = beat(1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = timeout(
+        Duration::from_secs(5),
+        v1_get(
+            router,
+            token,
+            &format!("{READ}?offset=0&wordCount=8192&waitMs=1500"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    assert_eq!(body["error"], "word_block_timeout");
+    assert!(body.get("values").is_none());
+    assert_eq!(delay.chunks.load(Ordering::SeqCst), 2);
+    timeout(Duration::from_secs(2), async {
+        while !matches!(
+            env.manager.broker_status(id),
+            Some(banto_broker::BrokerConnectionStatus::Reconnecting { .. })
+        ) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (status, body) = timeout(Duration::from_secs(2), beat(0)).await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"], "write_failed");
+    let (status, failed) = v1_get(router, token, "/api/heartbeats").await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed[0]["okCount"], 1);
+    assert_eq!(failed[0]["consecutiveFailures"], 1);
+    delay.reconnect.notify_one();
+    wait_connected(&env, id).await;
+    // 接続が戻っただけでは失敗分を再送しない。生存信号は毎秒 2 件まで。
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(delay.writes.load(Ordering::SeqCst), 1);
+    let (status, body) = beat(0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(delay.writes.load(Ordering::SeqCst), 2);
+    let (status, recovered) = v1_get(router, token, "/api/heartbeats").await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered[0]["okCount"], 2);
+    assert_eq!(recovered[0]["consecutiveFailures"], 0);
+    assert_eq!(
+        admin_post(router, "/api/collection/stop", admin, json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn word_read_waits_for_next_poll_without_yielding_its_reservation() {
     let env = test_env().await;
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
