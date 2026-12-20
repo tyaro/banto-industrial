@@ -70,6 +70,15 @@ pub trait SessionDriver: DriverBase {
 /// One live connection (what `banto-broker`'s job loop runs since R2b-3a-2).
 /// Owned by one host task, which serializes reads and writes (`&mut self`).
 pub trait Session: Send + 'static {
+    /// Whether a previous operation already established that this session
+    /// cannot be used again. Inspect local state only, without I/O. The host
+    /// can then refuse a new write before sending it and reconnect, preserving
+    /// the previous operation's per-item results. `false` makes no guarantee
+    /// that the next operation will succeed.
+    fn is_broken(&self) -> bool {
+        false
+    }
+
     /// Reacquire device evidence on the existing physical session before a
     /// new diagnostic attempt. Old drivers have no optional diagnostics.
     fn refresh_diagnostic<'a>(&'a mut self) -> BoxFuture<'a, Result<(), FatalError>> {

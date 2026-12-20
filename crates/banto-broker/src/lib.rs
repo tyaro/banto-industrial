@@ -2323,8 +2323,11 @@ async fn run_broker_task(
                             let _ = respond_to.send(Ok(refused));
                             continue;
                         }
+                        // A previous split write may have returned per-item outcomes
+                        // on a now broken session. Only this new job is known unsent.
+                        let broken = matches!(&state, ConnState::Connected(s) if s.is_broken());
                         let outcome = match &mut state {
-                            ConnState::Connected(session) => Some(
+                            ConnState::Connected(session) if !broken => Some(
                                 bounded_job(
                                     write_job_limit(items.len(), timeouts.response),
                                     items.len(),
@@ -2334,7 +2337,8 @@ async fn run_broker_task(
                             ),
                             _ => None,
                         };
-                        answer(connection_id, respond_to, outcome)
+                        let fatal = answer(connection_id, respond_to, outcome);
+                        fatal || broken
                     }
                     Job::SetClock { make, respond_to } => {
                         let (outcome, time) = match &mut state {
