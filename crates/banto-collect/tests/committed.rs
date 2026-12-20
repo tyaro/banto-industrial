@@ -14,6 +14,8 @@ use std::path::Path;
 mod load;
 #[path = "committed/parts.rs"]
 mod parts;
+#[path = "committed/recovery.rs"]
+mod recovery;
 
 const HOUR: i64 = 3_600_000;
 const JST: i64 = 9 * HOUR;
