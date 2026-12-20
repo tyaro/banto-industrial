@@ -60,7 +60,7 @@ use banto_service_control::{
     dispatch_failure_lines, install_service, preshutdown_console_line, print_console_lines,
     run_service, uninstall_service, ConsoleLine, InstallError, InstallKind, InstallOutcome,
     ServiceContext, ServiceExit, ServiceProgram, ServiceSpec, ServiceStartKind, StopAttempt,
-    UninstallError, UninstallOutcome, PRESHUTDOWN_TIMEOUT,
+    StopSignal, UninstallError, UninstallOutcome, PRESHUTDOWN_TIMEOUT,
 };
 
 /// SCM 上のサービス名。
@@ -499,10 +499,16 @@ impl ServiceProgram for AlarmProgram {
             }
             let notice = ctx.stopped().await;
             eprintln!("{LABEL}: 停止します（{:?}）", notice.signal);
-            server
-                .shutdown()
-                .await
-                .map_err(banto_alarm_server_core::RunError::Serve)
+            let result = server.shutdown().await;
+            let elapsed = notice.received_at.elapsed();
+            // 計測行を書けなくても停止の結果は変えない。
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                shutdown_timing_line(notice.signal, elapsed, result.is_ok())
+            );
+            result.map_err(banto_alarm_server_core::RunError::Serve)
         });
         match result {
             Ok(()) => {
@@ -517,10 +523,55 @@ impl ServiceProgram for AlarmProgram {
     }
 }
 
+/// ハンドラの初回通知からサーバー本体の shutdown 完了まで。SCM への Stopped
+/// 報告は含まない。30 秒との比較は参考値。報告用の余裕を使った場合も区別する。
+/// 予算は丸め前の値で判定し、表示だけ ms に切り上げる。
+fn shutdown_timing_line(signal: StopSignal, elapsed: Duration, success: bool) -> String {
+    let elapsed_ms = elapsed.as_nanos().div_ceil(1_000_000);
+    let result = if success { "ok" } else { "error" };
+    let timing = match signal {
+        StopSignal::ServiceStop => "not_applicable",
+        StopSignal::OsPreshutdown if elapsed > PRESHUTDOWN_TIMEOUT => "exceeded",
+        StopSignal::OsPreshutdown if !success => "failed",
+        StopSignal::OsPreshutdown
+            if elapsed > banto_service_control::stop_work_budget(PRESHUTDOWN_TIMEOUT) =>
+        {
+            "in_report_margin"
+        }
+        StopSignal::OsPreshutdown => "within_work_budget",
+    };
+    format!(
+        "{LABEL}: server_shutdown signal={signal:?} elapsed_ms={elapsed_ms} result={result} server_timing={timing} scm_stopped=not_measured"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use banto_service_control::PreshutdownReport;
+
+    #[test]
+    fn shutdown_timing_distinguishes_work_budget_report_margin_and_timeout() {
+        let limit = Duration::from_secs(30);
+        let os = StopSignal::OsPreshutdown;
+        assert!(shutdown_timing_line(os, Duration::from_secs(27), true)
+            .contains("server_timing=within_work_budget"));
+        assert_eq!(
+            shutdown_timing_line(os, limit, true),
+            "banto-alarm-server: server_shutdown signal=OsPreshutdown elapsed_ms=30000 result=ok server_timing=in_report_margin scm_stopped=not_measured"
+        );
+        assert!(
+            shutdown_timing_line(os, limit + Duration::from_nanos(1), true)
+                .contains("elapsed_ms=30001 result=ok server_timing=exceeded")
+        );
+        assert!(shutdown_timing_line(os, Duration::from_millis(1), false)
+            .contains("elapsed_ms=1 result=error server_timing=failed"));
+        assert!(
+            shutdown_timing_line(StopSignal::ServiceStop, limit, true).contains(
+                "signal=ServiceStop elapsed_ms=30000 result=ok server_timing=not_applicable"
+            )
+        );
+    }
 
     fn out(text: &str) -> ConsoleLine {
         ConsoleLine::Stdout(text.to_string())
