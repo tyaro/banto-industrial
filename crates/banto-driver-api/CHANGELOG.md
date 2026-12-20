@@ -11,6 +11,7 @@ R2b-6a（docs/hub/driver/banto-hub-driver-ui-design.md §3。2026-10-24）。UI 
 
 ### 追加（既定つき。既存のドライバは何も直さずに動く）
 
+- `Session::is_broken`（#678、既定は `false`）。前の処理でセッションが使えなくなったと判明しているかを通信なしで返す。broker は新たな書込みを送る前に断って再接続でき、前の書込みの項目別結果は維持する。
 - 新しいモジュール `schema`: `SettingsSchema` / `SettingField`（`new` + `required` / `default` / `help` / `advanced`）/ `FieldKind`（`Text` / `Host` / `Integer` / `Choice` / `Bool` / `Secret`）/ `ChoiceOption` / `SettingValue` / `FieldGroup`。どれも `#[non_exhaustive]`、`serde` feature で UI にそのまま渡せる JSON になる。
 - `KindName`（`Numeric(DataType)` / `String`。JSON では `"bit"`・`"u16"`…`"f64"`・`"string"`）。
 - `DriverBase::settings_schema`（既定: 空）、`DriverBase::supported_kinds`（既定: 64bit を除く数値と bit。string なし）、`DriverBase::offset_words`（既定: 「ワード単位のオフセットに対応しません」のエラー）。

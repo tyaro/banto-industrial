@@ -78,6 +78,10 @@ windows-sys = { version = "0.101", features = [
 # `tests/common/mod.rs` は core の `tests/common/mod.rs` を `#[path]` で読み、
 # `hub_drivers()`（`builtin()`）だけを足す。
 [dev-dependencies]
+# OPC UA クライアントの通し試験用のループバックサーバーと切断用プロキシ。
+banto-driver-opcua = { path = "../../../crates/banto-driver-opcua" }
+banto-driver-conformance = { path = "../../../crates/banto-driver-conformance", version = "0.3.0" }
+banto-opcua-server = { workspace = true }
 banto-api-keys = { path = "../../../crates/banto-api-keys" }
 sha2 = { workspace = true }
 tempfile = "3"

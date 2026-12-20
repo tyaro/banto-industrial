@@ -444,6 +444,10 @@ fn item_result(outcome: WriteOutcome) -> Result<(), ItemError> {
 }
 
 impl Session for OpcUaSession {
+    fn is_broken(&self) -> bool {
+        self.broken.is_some()
+    }
+
     /// The plain read has no quality, so an Uncertain node (a value the
     /// server itself does not vouch for) is **not** returned as a value: it
     /// is that tag's `ItemError::Device` carrying the node's StatusCode.
@@ -619,11 +623,14 @@ mod tests {
     async fn a_broken_session_refuses_every_call_without_sending() {
         let mut s = OpcUaSession {
             client: None,
-            broken: Some(FatalError::Timeout),
+            broken: None,
             subscribe: true,
             monitored: Vec::new(),
             monitored_at: HashMap::new(),
         };
+        assert!(!s.is_broken());
+        s.broken = Some(FatalError::Timeout);
+        assert!(s.is_broken());
         let specs = [spec(banto_driver_api::DataType::I16)];
         assert_eq!(s.read_batch(&specs).await, Err(FatalError::Timeout));
         assert_eq!(

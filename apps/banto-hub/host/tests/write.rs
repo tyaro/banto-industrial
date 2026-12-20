@@ -56,6 +56,8 @@ use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 mod common;
+#[path = "write/opcua_client.rs"]
+mod opcua_client;
 use common::TempEnv;
 
 const CLIENT_HEADER: (&str, &str) = ("X-Banto-Client", "banto");
