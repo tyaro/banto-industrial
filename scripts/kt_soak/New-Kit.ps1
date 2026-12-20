@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-開発 PC で KT-J4124 用の持ち出し ZIP を作る。ビルド元は引数で明示する。
+開発 PC で KT-J4125 用の持ち出し ZIP を作る。ビルド元は引数で明示する。
 両製品のリリース用スクリプトが出力した同版の x64 セットアップを指定する。
 #>
 [CmdletBinding()]
@@ -42,7 +42,7 @@ $files = [ordered]@{
     'Export-Soak.ps1' = "$PSScriptRoot\Export-Soak.ps1"
     'config/README.md' = "$PSScriptRoot\config\README.md"
     'config/hub-tags.csv' = "$PSScriptRoot\config\hub-tags.csv"
-    'README.md' = "$PSScriptRoot\..\..\docs\testing\kt-j4124-soak.md"
+    'README.md' = "$PSScriptRoot\..\..\docs\testing\kt-j4125-soak.md"
 }
 foreach ($path in $files.Values) {
     if (![IO.File]::Exists($path) -or [IO.FileInfo]::new($path).Length -eq 0) {
@@ -51,7 +51,7 @@ foreach ($path in $files.Values) {
 }
 
 $output = (New-Item -ItemType Directory -Path $OutDir).FullName
-$name = 'KT-J4124-soak.zip'
+$name = 'KT-J4125-soak.zip'
 $zip = [IO.Path]::Combine($output, $name)
 $file = [IO.File]::Open("$zip.partial", 'CreateNew', 'Write', 'None')
 try {

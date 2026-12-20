@@ -118,7 +118,7 @@ for role, group, offset in (("hub", "grp:1", 100), ("chrono", "grp:2", 600)):
     foreach ($part in $parts[1..2]) {
         Assert-Contains $part @('| 枠数 | 86400 |', '| 切断回数 | 1 |', '| 再接続回数 | 1 |', '| 最長切断時間 (ms) | 1250 |')
     }
-    Write-Output "KT-J4124 Export/Inspect/Report OK (PowerShell $($PSVersionTable.PSVersion))"
+    Write-Output "KT-J4125 Export/Inspect/Report OK (PowerShell $($PSVersionTable.PSVersion))"
 } finally {
     [Console]::OutputEncoding = $savedConsole
     $OutputEncoding = $savedOutput

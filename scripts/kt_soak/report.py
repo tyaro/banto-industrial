@@ -1,4 +1,4 @@
-"""KT-J4124 から回収した停止後のコピーを開発 PC で集計する。"""
+"""KT-J4125 から回収した停止後のコピーを開発 PC で集計する。"""
 
 import argparse
 import csv
@@ -194,7 +194,7 @@ def build(args):
         sections.append("\n".join("#" + line if line.startswith("#") else line
                                   for line in markdown(data).splitlines()[1:]).strip())
 
-    summary = ["# KT-J4124 連続運転記録", "",
+    summary = ["# KT-J4125 連続運転記録", "",
                f"製品別に初回予定から {args.duration_secs} 秒、周期 1 秒。合否は判定しません。"]
     if alerts:
         summary.extend(["", "**要確認（不完全な記録を含む可能性があります）**", ""])

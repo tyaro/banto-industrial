@@ -1,4 +1,4 @@
-# KT-J4124 での Hub・ChronoGazer 24 時間運転
+# KT-J4125 での Hub・ChronoGazer 24 時間運転
 
 未公開の **alpha.10 検証用**。両セットアップのビルド元は `cd8d3a43`。配布・本番導入や 72 時間の出荷判定は対象外。
 
@@ -15,7 +15,7 @@ Test-Path "$env:ProgramData\BantoHub"
 Test-Path "$env:ProgramData\ChronoGazer"
 ```
 
-1. `Get-FileHash .\KT-J4124-soak.zip -Algorithm SHA256` を、開発側で控えた `KT-J4124-soak.zip.sha256` の値と照合する。一致したら新規フォルダーに展開し、以降はその直下で操作する。各ファイルの SHA-256 は `SHA256SUMS.txt`、ビルド元は `SOURCE_COMMIT.txt` で照合する。
+1. `Get-FileHash .\KT-J4125-soak.zip -Algorithm SHA256` を、開発側で控えた `KT-J4125-soak.zip.sha256` の値と照合する。一致したら新規フォルダーに展開し、以降はその直下で操作する。各ファイルの SHA-256 は `SHA256SUMS.txt`、ビルド元は `SOURCE_COMMIT.txt` で照合する。
 2. 直下の Hub と ChronoGazer のセットアップを順に実行する。新規導入時はセットアップがそれぞれ `BantoHub` と `ChronoGazer` を登録し、サービスは停止状態で始まる。運用モードへの切替は導入後に行う。上のサービス照会を再実行し、両方の実名・実行パスと `Stopped` を確認する。登録漏れや想定外の起動があれば中断する。
 3. 同梱の `config/README.md` に従い、接続を無効にしたまま両製品に読取専用の設定を用意する。`config/hub-tags.csv` は Hub 専用。試験中のスリープ・自動再起動の有無、保持期間、空き容量、時刻とタイムゾーンを確認して記録する。
 
@@ -133,4 +133,4 @@ $chronoSetup = Read-Host 'ChronoGazer セットアップの絶対パス'
     -SourceCommit $source -OutDir 'D:\KT-Soak\kit-01'
 ```
 
-出力は `KT-J4124-soak.zip` と `KT-J4124-soak.zip.sha256`。再生成のたびにハッシュを取り直し、使用した版とともに保存する。
+出力は `KT-J4125-soak.zip` と `KT-J4125-soak.zip.sha256`。再生成のたびにハッシュを取り直し、使用した版とともに保存する。
