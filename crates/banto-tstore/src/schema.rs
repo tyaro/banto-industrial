@@ -352,8 +352,8 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
     let mut config_hash: Option<String> = None;
     let mut file_id: Option<String> = None;
     for row in meta_rows {
-        let key: String = row.get("key");
-        let value: String = row.get("value");
+        let key: String = row.try_get("key")?;
+        let value: String = row.try_get("value")?;
         match key.as_str() {
             "format_version" => format_version = value.parse().ok(),
             "created_at_ms" => created_at_ms = value.parse().ok(),
@@ -389,10 +389,10 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
 
     let mut groups = Vec::with_capacity(group_rows.len());
     for group_row in group_rows {
-        let group_key: String = group_row.get("group_key");
-        let group_name: String = group_row.get("group_name");
-        let period_ms: i64 = group_row.get("period_ms");
-        let table_name: String = group_row.get("table_name");
+        let group_key: String = group_row.try_get("group_key")?;
+        let group_name: String = group_row.try_get("group_name")?;
+        let period_ms: u32 = group_row.try_get("period_ms")?;
+        let table_name: String = group_row.try_get("table_name")?;
 
         let column_rows = sqlx::query(
             "SELECT column_name, tag_key, tag_name, data_type, unit, decimals \
@@ -405,22 +405,21 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
         let columns = column_rows
             .into_iter()
             .map(|column_row| {
-                let decimals: i64 = column_row.get("decimals");
-                ColumnMeta {
-                    column_name: column_row.get("column_name"),
-                    tag_key: column_row.get("tag_key"),
-                    tag_name: column_row.get("tag_name"),
-                    data_type: column_row.get("data_type"),
-                    unit: column_row.get("unit"),
-                    decimals: decimals as u8,
-                }
+                Ok(ColumnMeta {
+                    column_name: column_row.try_get("column_name")?,
+                    tag_key: column_row.try_get("tag_key")?,
+                    tag_name: column_row.try_get("tag_name")?,
+                    data_type: column_row.try_get("data_type")?,
+                    unit: column_row.try_get("unit")?,
+                    decimals: column_row.try_get("decimals")?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
         groups.push(GroupMeta {
             key: group_key,
             name: group_name,
-            period_ms: period_ms as u32,
+            period_ms,
             table_name,
             columns,
         });
@@ -439,6 +438,48 @@ pub(crate) async fn read_file_meta(pool: &SqlitePool) -> Result<FileMeta, Tstore
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn read_file_meta_rejects_overflow_and_wrong_storage_types() {
+        let config = StoreConfig {
+            groups: vec![crate::GroupConfig {
+                key: "g".into(),
+                name: "group".into(),
+                period_ms: 1000,
+                tags: vec![crate::TagColumn {
+                    key: "t".into(),
+                    name: "tag".into(),
+                    data_type: "f64".into(),
+                    unit: None,
+                    decimals: 2,
+                }],
+            }],
+        };
+        for update in [
+            // 切り詰めると元の 1000 ms、2 桁に見えてしまう値。
+            "UPDATE tstore_groups SET period_ms = 4294967296 + 1000",
+            "UPDATE tstore_columns SET decimals = 256 + 2",
+            "UPDATE tstore_meta SET value = X'FF' WHERE key = 'config_hash'",
+            "UPDATE tstore_groups SET period_ms = 'invalid'",
+            "UPDATE tstore_columns SET decimals = 2.5",
+            "UPDATE tstore_columns SET tag_name = X'FF'",
+        ] {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            create_schema(&pool, &config, "hash", LocalDate::new(2026, 12, 1), 0)
+                .await
+                .unwrap();
+            let meta = read_file_meta(&pool).await.unwrap();
+            assert_eq!(meta.groups[0].period_ms, 1000);
+            assert_eq!(meta.groups[0].columns[0].decimals, 2);
+            sqlx::query(update).execute(&pool).await.unwrap();
+            assert!(read_file_meta(&pool).await.is_err(), "{update}");
+            pool.close().await;
+        }
+    }
 
     #[test]
     fn table_name_for_index_is_one_based() {
