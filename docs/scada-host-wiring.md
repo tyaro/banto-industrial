@@ -1,6 +1,6 @@
 # SCADA Host 内の記録・警報履歴・帳票の配線案
 
-2026-12-20 共通ロガーの取り込み口を実装。Host への配線は設計段階。[#1209](https://github.com/tyaro/banto-industrial/issues/1209) のうち、[統合方針](scada-host-integration.md) を実現する Host 内の責務と処理順を示す。[製品構成](product-structure.md) に従い、ChronoGazer のプロセスや設定 DB は使わない。導入の判定と切り戻しは [受入計画](scada-host-acceptance.md) に分ける。
+2026-12-20 単一区間の照合は Host に接続済み。複数区間は共通ロガーに実装し、temp-scada 側の配線と結合確認は未完了。[#1209](https://github.com/tyaro/banto-industrial/issues/1209) のうち、[統合方針](scada-host-integration.md) を実現する Host 内の責務と処理順を示す。[製品構成](product-structure.md) に従い、ChronoGazer のプロセスや設定 DB は使わない。導入の判定と切り戻しは [受入計画](scada-host-acceptance.md) に分ける。
 
 ## 1. 所有権
 
@@ -27,6 +27,12 @@
 - [共通ロガーの取り込み口](../crates/banto-collect/src/committed.rs)には、正本の世代・確定位置、系列の対応、採取時刻、記録周期、値と品質を渡す。通知は読み出しのきっかけにだけ使い、最後に公開した位置の続きから順に読む。履歴画面の間引き結果や直近値から測定行を生成しない。[統合方針 §3](scada-host-integration.md) の日ごとの締め判定と照合を経て、派生ファイル群と再開位置を同じ世代として公開する。中断時は未公開分を破棄して正本から再生成する。
 - [締め](../crates/banto-historian/src/archive.rs) は `archive::run_with_pass_notifications` を使う。起動時と締めの境界が変わったとき、現在から 1 時間前のローカル日付より古い日を対象にする。Host の `StoreOwner` は書き込み中・未 flush・取り込み途中・再構築中の日を除外し、片付けの可否を同じ書き手ロック内で再確認する。締めの通知は再点検の合図で、全日成功の保証には使わない。
 - [保持](../crates/banto-historian/src/retention.rs) は `RetentionDays` と `spawn_holding` を使う。保持期限を過ぎ、2 段目の完成から 24 時間以上たち再読できた値の SQLite だけを退避し、退避から 30 日後に掃除する。出来事の SQLite は日別 Parquet 作成後も正本。帳票 DB、完成版、警報履歴、カーソルを値の再構築・退避に巻き込まない。
+
+### 複数区間を一日分として公開する手順
+
+1. Host は正本の計画版・対応表の版と適用範囲、各予定周期の観測か明示欠測を確認する。未公開世代の中に日別の空の専用ディレクトリ `root` を作り、書き手が専有する。
+2. `day_part_dir(root, index)` が返す未作成の子ディレクトリに、既存の `stage_day` で区間ごとに対象日の 001 を転記する。添字は時系列順で 0 始まり。直下には `part-00000000` など予定した子だけを置き、公開記録や一時ファイルを混ぜない。
+3. [統合方針 §6](scada-host-integration.md) の照合後、所有権と正本の最新性を再確認し、世代名・日全体の `DaySeal`・再開位置を一括で公開する。再開時も全区間を照合してから利用する。一部だけを切り替えず、失敗時は旧公開と再開位置を保つ。排他と公開切替は Host が担う。
 
 ### 正本の収集を優先するための保留限度（追加）
 
