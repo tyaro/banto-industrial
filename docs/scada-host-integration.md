@@ -1,6 +1,6 @@
 # SCADA Host へのロガー・ヒストリアン・帳票の組み込み
 
-2026-12-20 [#1209](https://github.com/tyaro/banto-industrial/issues/1209)。共通ロガーに日中の構成変更を含む複数区間の照合 API を実装（§6）。複数区間の Host への組み込みは temp-scada 側の別作業で、結合は未確認。§2 の調査基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
+2026-12-20 [#1209](https://github.com/tyaro/banto-industrial/issues/1209)。共通ロガーに日中の構成変更を含む複数区間の照合 API を実装（§6）。複数区間の Host との結合は temp-scada 側のローカル環境で確認済み。§2 の調査基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
 
 Host の初回組み込みは [temp-scada #632](https://github.com/tyaro/temp-scada/pull/632)、日締め・公開は [#633](https://github.com/tyaro/temp-scada/pull/633)、単一区間の照合 API（§5）への接続は [#634](https://github.com/tyaro/temp-scada/pull/634) でマージ済み。
 

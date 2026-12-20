@@ -1,6 +1,6 @@
 # SCADA Host 内の記録・警報履歴・帳票の配線案
 
-2026-12-20 単一区間の照合は Host に接続済み。複数区間は共通ロガーに実装し、temp-scada 側の配線と結合確認は未完了。[#1209](https://github.com/tyaro/banto-industrial/issues/1209) のうち、[統合方針](scada-host-integration.md) を実現する Host 内の責務と処理順を示す。[製品構成](product-structure.md) に従い、ChronoGazer のプロセスや設定 DB は使わない。導入の判定と切り戻しは [受入計画](scada-host-acceptance.md) に分ける。
+2026-12-20 単一区間の照合は Host に接続済み。複数区間も temp-scada 側のローカル環境で結合確認済み。[#1209](https://github.com/tyaro/banto-industrial/issues/1209) のうち、[統合方針](scada-host-integration.md) を実現する Host 内の責務と処理順を示す。[製品構成](product-structure.md) に従い、ChronoGazer のプロセスや設定 DB は使わない。導入の判定と切り戻しは [受入計画](scada-host-acceptance.md) に分ける。
 
 ## 1. 所有権
 

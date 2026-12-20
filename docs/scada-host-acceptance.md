@@ -1,6 +1,6 @@
 # SCADA Host 組み込みの段階と受入計画（#1209）
 
-2026-12-20 単一区間は [temp-scada #634](https://github.com/tyaro/temp-scada/pull/634) で Host との結合を確認。複数区間は共通ロガーに実装し、Host との結合は未確認。組み込みの境界は[連携設計](scada-host-integration.md)、製品の分担は[製品構成](product-structure.md)による。対象は既存の SCADA Host に共通部品を組み込む構成。ChronoGazer のインストールや、別の常駐プロセスは前提にしない。
+2026-12-20 単一区間は [temp-scada #634](https://github.com/tyaro/temp-scada/pull/634) で Host との結合を確認。複数区間は共通ロガー `905b5195` と temp-scada `32c56470` の組合せで、Windows の実 SQLite を使った日締め結合試験 18 件がローカルで合格。マージ後の依存更新と CI での再検証は別途行う。組み込みの境界は[連携設計](scada-host-integration.md)、製品の分担は[製品構成](product-structure.md)による。対象は既存の SCADA Host に共通部品を組み込む構成。ChronoGazer のインストールや、別の常駐プロセスは前提にしない。
 
 ## 1. 担当と試験環境
 
