@@ -99,11 +99,12 @@ pub async fn write_day(
     pool.close().await;
     result?;
 
-    verify_file(&path, date, config, &grouped, evidence).await
+    verify_file(dir, &path, date, config, &grouped, evidence).await
 }
 
 /// 未公開の指定日 001 ファイルを読み取り専用で開き、正本から再計算した内容と照合する。
-/// 呼出側は照合開始から公開までファイルを専有し、変更・差し替えを防ぐこと。
+/// 通常検索が認識するファイルはこの 1 個に限る。呼出側は照合開始から公開まで
+/// 日別作業ディレクトリを専有し、ファイルの追加・変更・差し替えを防ぐこと。
 pub async fn verify_day(
     dir: &Path,
     date: LocalDate,
@@ -113,7 +114,7 @@ pub async fn verify_day(
 ) -> Result<(), TstoreError> {
     let path = path_for(dir, date)?;
     let grouped = group_rows(date, config, rows)?;
-    verify_file(&path, date, config, &grouped, evidence).await
+    verify_file(dir, &path, date, config, &grouped, evidence).await
 }
 
 async fn insert_day(
@@ -162,12 +163,20 @@ async fn insert_day(
 }
 
 async fn verify_file(
+    dir: &Path,
     path: &Path,
     date: LocalDate,
     config: &StoreConfig,
     grouped: &[Vec<&StagedRow>],
     evidence: &[u8],
 ) -> Result<(), TstoreError> {
+    // 001 の内容が一致しても、別の連番や別日のファイルがあれば検索結果が変わり得る。
+    let files = crate::list_data_files(dir)?;
+    if !matches!(files.as_slice(), [file] if file.path == path) {
+        return Err(TstoreError::IncompatibleFile(
+            "日別作業領域の検索対象が指定日の 001 ファイル 1 個と一致しません".into(),
+        ));
+    }
     let reader = TsReader::open(path).await?;
     let result = verify_rows(&reader, date, config, grouped, evidence).await;
     reader.close().await;
@@ -401,6 +410,51 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_day_ignores_unrelated_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("stage");
+        let date = LocalDate::new(1970, 1, 1);
+        let config = config();
+        let rows = [row(0)];
+        write_day(&dir, date, &config, &rows, b"x").await.unwrap();
+        let note = dir.join("note.txt");
+        std::fs::write(&note, b"note").unwrap();
+        verify_day(&dir, date, &config, &rows, b"x").await.unwrap();
+        assert_eq!(std::fs::read(note).unwrap(), b"note");
+    }
+
+    async fn reject_extra_file(extra_name: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("stage");
+        let date = LocalDate::new(1970, 1, 1);
+        let config = config();
+        let rows = [row(0)];
+        write_day(&dir, date, &config, &rows, b"x").await.unwrap();
+        let original = path_for(&dir, date).unwrap();
+        let extra = dir.join(extra_name);
+        let before = std::fs::read(&original).unwrap();
+        std::fs::copy(&original, &extra).unwrap();
+        assert_eq!(crate::list_data_files(&dir).unwrap().len(), 2);
+        let result = verify_day(&dir, date, &config, &rows, b"x").await;
+        assert_eq!(std::fs::read(original).unwrap(), before);
+        assert_eq!(std::fs::read(extra).unwrap(), before);
+        assert!(
+            result.is_err(),
+            "余分な検索対象を受理しました: {extra_name}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_day_rejects_extra_sequence() {
+        reject_extra_file("19700101-002.sqlite3").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_day_rejects_extra_date() {
+        reject_extra_file("19700102-001.sqlite3").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
