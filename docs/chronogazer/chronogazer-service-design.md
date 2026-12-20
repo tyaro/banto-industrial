@@ -305,6 +305,8 @@ stopsはinstaller由来の1行のみ）。INSTDIRのhashと名前の集合は不
 | B3-4 インストーラ                       | `apps/chronogazer/installer`、共通 nsh、`build-release-chronogazer.ps1`。PR-A（共通 nsh）・PR-B（シェルの `--quit-for-update`）・PR-E（elev の使用中の扱い）・PR-C（インストーラ本体）は **2026-10-31 実装済み**（下の B3-4 PR-B・PR-C の実装メモ。実機確認は未）                                                                                                      | 実機で新規・稼働中の上書き・アンインストール（ProgramData は残る）・再インストール                                                                                                                                                                                      |
 | B3-5 実機確認と docs                    | OS 再起動・サインアウト・シャットダウン・Hub と同居・24h → 72h soak                                                                                                                                                                                                                                                                                                    | R0 §4（72h で欠測ゼロ、メモリ増加なし）、結果を docs に                                                                                                                                                                                                                 |
 
+B3-5 の 24h・72h 運転では、停止後に [連続運転の集計手順](../testing/soak-report.md) で欠測・重複・時刻差・切断と復帰を確認する。
+
 **B1-1 の実装メモ（2026-10-12、実装済み）**:
 
 - 起動は `EngineRuntime::open`（A1 の排他 → リストア予約の適用 → `init_db`）と `OpenedEngine::start`（サービス → Hub → 収集 → listener → 監査の定期の流し込み）の 2 段。デスクトップは今どおり DB を開けた後・サービスの前に窓を作るため、B1-2 では間で窓を作る。B1-2 の呼び方の見通しは `apps/chronogazer/core/src/engine.rs` のモジュール doc。
