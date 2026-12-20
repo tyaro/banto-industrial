@@ -65,9 +65,11 @@ def report(args, groups, exclusions):
         results[key] = {"period_ms": period, **summary}
 
     source = connections = None
+    connection_status = "unmeasured"
     warnings = []
     if args.events is not None:
-        source, events, warnings = sources.events(args.events, start, end)
+        source, events, warnings, has_gaps = sources.events(args.events, start, end)
+        connection_status = "incomplete" if has_gaps else "observed"
         connections = metrics.summarize_events(events, exclusions)
     return {
         "start_ms": start,
@@ -76,6 +78,7 @@ def report(args, groups, exclusions):
         "exclusions": exclusions,
         "groups": results,
         "connections": connections,
+        "connection_status": connection_status,
         "event_source": source,
         "warnings": warnings,
     }
@@ -129,15 +132,20 @@ def markdown(data):
         lines.append("未測定（イベント DB の指定なし）")
     else:
         lines.append(f"記録元 {data['event_source']}")
-        if not data["connections"]:
+        incomplete = data["connection_status"] == "incomplete"
+        if incomplete:
+            lines.append("**不完全（出来事の欠けあり）**。接続の判定は未測定。記録された分だけを参考に示します。")
+        elif not data["connections"]:
             lines.append("期間内の切断・再接続記録なし")
         for key, summary in data["connections"].items():
-            table(key, summary, {
+            starts = "、".join(map(str, summary["unconfirmed_since_ms"]))
+            table(f"{key}（不完全）" if incomplete else key, {**summary, "starts": starts or None}, {
                 "disconnects": "切断回数",
                 "unplanned_disconnects": "意図しない切断回数",
                 "reconnects": "再接続回数",
                 "unmatched_reconnects": "対応する切断のない再接続回数",
                 "repeated_disconnects": "切断中の追加の切断回数",
+                "starts": "前の収集区間で復帰未確認の切断開始 (UTC epoch ms)",
                 "open_since_ms": "未復旧の切断開始 (UTC epoch ms)",
                 "max_outage_ms": "最長切断時間 (ms)",
                 "max_recovery_ms": "予定断線の終了から再接続までの最大時間 (ms)",

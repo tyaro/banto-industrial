@@ -132,29 +132,33 @@ _WARN = {
 
 
 def events(db: Path, start_ms: int,
-           end_ms: int) -> tuple[str, list[tuple[int, str, str]], list[str]]:
-    """公開するのは切断・復帰の時刻と接続キー、固定の警告だけ。"""
+           end_ms: int) -> tuple[str, list[tuple[int, str | None, str]], list[str], bool]:
+    """切断・復帰と収集の境界を同じ順序で返す。欠けの有無は警告文と分離する。"""
     rows = []
     warnings = []
+    has_gaps = False
     with _open(db) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "events" in tables and "collect_events" not in tables:
             source, query = "chronogazer", _HISTORIAN
             if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
                 raise ValueError("未対応の historian の形式です")
-            if _has_gaps(conn, start_ms, end_ms):
+            has_gaps = _has_gaps(conn, start_ms, end_ms)
+            if has_gaps:
                 warnings.append("期間に重なる可能性のあるローカルの出来事の欠けがあります")
         elif "collect_events" in tables and "events" not in tables:
             source, query = "hub", _HUB
         else:
             raise ValueError("出来事の DB の種類を特定できません")
         for timestamp, key, kind in conn.execute(query, (start_ms, end_ms)):
+            if not isinstance(timestamp, int):
+                raise ValueError("出来事の時刻が整数ではありません")
             if kind in ("plc_disconnected", "plc_reconnected"):
                 if not isinstance(key, str) or not re.fullmatch(r"conn:[0-9]+", key):
                     raise ValueError("出来事の接続キーが不正です")
-                if not isinstance(timestamp, int):
-                    raise ValueError("出来事の時刻が整数ではありません")
                 rows.append((timestamp, key, kind))
-            elif kind in _WARN and _WARN[kind] not in warnings:
+            elif kind in ("collection_started", "collection_stopped", "abnormal_end"):
+                rows.append((timestamp, None, kind))
+            if kind in _WARN and _WARN[kind] not in warnings:
                 warnings.append(_WARN[kind])
-    return source, rows, warnings
+    return source, rows, warnings, has_gaps

@@ -107,7 +107,7 @@ class SourcesTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("PRAGMA journal_mode=WAL")
         original = self.db.read_bytes()
-        self.assertEqual(events(self.db, 0, 1), ("hub", [], []))
+        self.assertEqual(events(self.db, 0, 1), ("hub", [], [], False))
         self.assertEqual(list(self.folder.iterdir()), [self.db])
         self.assertEqual(self.db.read_bytes(), original)
         for suffix in ("-wal", "-journal"):
@@ -126,8 +126,13 @@ class SourcesTest(unittest.TestCase):
                 (2, None, "collection_stopped"), (3, None, "clock_regression_entered"),
                 (4, None, "SECRET"),
             ])
-            kind, rows, warnings = events(self.db, 0, 5)
-            self.assertEqual((kind, rows), (source, expected))
+            kind, rows, warnings, has_gaps = events(self.db, 0, 5)
+            self.assertFalse(has_gaps)
+            self.assertEqual(kind, source)
+            self.assertEqual(rows, [
+                expected[0], (1, None, "collection_started"),
+                (2, None, "collection_stopped"), expected[1],
+            ])
             self.assertEqual(len(warnings), 3)
             self.assertNotIn("SECRET", repr(warnings))
             self.db.unlink()
@@ -143,7 +148,9 @@ class SourcesTest(unittest.TestCase):
                 INSERT INTO event_gaps VALUES ('external', '19700101', '19700101', 1, 2);
                 INSERT INTO event_gaps VALUES ('local', '19700101', '19700101', 6, 7);
             """)
-        self.assertEqual(events(self.db, 0, 6), ("chronogazer", [(5, "conn:1", "plc_disconnected")], []))
+        self.assertEqual(events(self.db, 0, 6), (
+            "chronogazer", [(5, "conn:1", "plc_disconnected")], [], False,
+        ))
         self.assertTrue(events(self.db, 7, 8)[2])
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("INSERT INTO event_gaps VALUES ('local', '19700101', '19700101', NULL, NULL)")

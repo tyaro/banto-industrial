@@ -126,13 +126,23 @@ def summarize_group(
     }
 
 
-def summarize_events(rows: Iterable[tuple[int, str, str]], exclusions: Intervals) -> dict:
+def summarize_events(rows: Iterable[tuple[int, str | None, str]], exclusions: Intervals) -> dict:
     """接続ごとに最初の断から次の復帰までを組にする。未復帰は時間の最大値に含めない。"""
     result = {}
     periods = iter(exclusions)
     planned = next(periods, None)
-    returns = {}
+    # 切断中の接続だけを保持する。値は予定断線の終了時刻または None。
+    pending = {}
     for ts, key, kind in rows:
+        if kind in ("collection_stopped", "collection_started", "abnormal_end"):
+            for connection in pending:
+                stats = result[connection]
+                stats["unconfirmed_since_ms"].append(stats["open_since_ms"])
+                stats["open_since_ms"] = None
+            pending.clear()
+            continue
+        if key is None:
+            raise ValueError("接続キーがありません")
         while planned is not None and planned[1] <= ts:
             planned = next(periods, None)
         if key not in result:
@@ -142,6 +152,7 @@ def summarize_events(rows: Iterable[tuple[int, str, str]], exclusions: Intervals
                 "reconnects": 0,
                 "unmatched_reconnects": 0,
                 "repeated_disconnects": 0,
+                "unconfirmed_since_ms": [],
                 "open_since_ms": None,
                 "max_outage_ms": None,
                 "max_recovery_ms": None,
@@ -157,8 +168,7 @@ def summarize_events(rows: Iterable[tuple[int, str, str]], exclusions: Intervals
                 stats["repeated_disconnects"] += 1
             else:
                 stats["open_since_ms"] = ts
-                if intentional:
-                    returns[key] = planned[1]
+                pending[key] = planned[1] if intentional else None
         elif kind == "plc_reconnected":
             stats["reconnects"] += 1
             if since is None:
@@ -166,8 +176,9 @@ def summarize_events(rows: Iterable[tuple[int, str, str]], exclusions: Intervals
                 continue
             stats["open_since_ms"] = None
             stats["max_outage_ms"] = max(stats["max_outage_ms"] or 0, ts - since)
-            if key in returns:
-                stats["max_recovery_ms"] = max(stats["max_recovery_ms"] or 0, ts - returns.pop(key))
+            planned_end = pending.pop(key)
+            if planned_end is not None:
+                stats["max_recovery_ms"] = max(stats["max_recovery_ms"] or 0, ts - planned_end)
         else:
             raise ValueError("接続イベントの種類が不正です")
     return result

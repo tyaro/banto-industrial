@@ -94,7 +94,8 @@ class ConnectionMetrics(unittest.TestCase):
         self.assertEqual(stats["a"], {
             "disconnects": 4, "unplanned_disconnects": 1, "reconnects": 3,
             "unmatched_reconnects": 1, "repeated_disconnects": 1,
-            "open_since_ms": 40, "max_outage_ms": 15, "max_recovery_ms": 5,
+            "unconfirmed_since_ms": [], "open_since_ms": 40,
+            "max_outage_ms": 15, "max_recovery_ms": 5,
         })
         self.assertEqual(stats["b"]["open_since_ms"], 20)
         self.assertEqual(stats["b"]["unplanned_disconnects"], 1)
@@ -110,3 +111,19 @@ class ConnectionMetrics(unittest.TestCase):
         self.assertEqual(stats["b"]["max_recovery_ms"], 0)
         self.assertIsNone(stats["b"]["open_since_ms"])
         self.assertEqual(summarize_events([], []), {})
+
+    def test_collection_boundaries_end_all_pending_pairs_and_planned_recoveries(self):
+        for boundary in ("collection_stopped", "collection_started", "abnormal_end"):
+            with self.subTest(boundary=boundary):
+                stats = summarize_events([
+                    (1000, "a", "plc_disconnected"), (1500, "b", "plc_disconnected"),
+                    (2000, None, boundary), (3500, "b", "plc_reconnected"),
+                    (5000, "a", "plc_disconnected"), (5400, "a", "plc_reconnected"),
+                ], [(1000, 2000)])
+                self.assertEqual(stats["a"]["unconfirmed_since_ms"], [1000])
+                self.assertEqual(stats["a"]["max_outage_ms"], 400)
+                self.assertEqual(stats["a"]["repeated_disconnects"], 0)
+                self.assertIsNone(stats["a"]["max_recovery_ms"])
+                self.assertEqual(stats["b"]["unconfirmed_since_ms"], [1500])
+                self.assertEqual(stats["b"]["unmatched_reconnects"], 1)
+                self.assertIsNone(stats["b"]["max_outage_ms"])

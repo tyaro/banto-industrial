@@ -1,7 +1,9 @@
 """実 SQLite と python -m の入出力を通した集計試験。"""
 
 import json
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -48,6 +50,7 @@ class CliTest(unittest.TestCase):
                         "--exclude", f"{START + 1000}:{START + 2000}")
         result = json.loads(proc.stdout)
         self.assertEqual(result["event_source"], "hub")
+        self.assertEqual(result["connection_status"], "observed")
         self.assertEqual(result["exclusions"], [[START + 1000, START + 2000]])
         group = result["groups"]["grp:1"]
         for key, value in {
@@ -77,6 +80,7 @@ class CliTest(unittest.TestCase):
         result = json.loads(output)
         self.assertIsNone(result["connections"])
         self.assertIsNone(result["event_source"])
+        self.assertEqual(result["connection_status"], "unmeasured")
         self.assertIsNone(result["groups"]["grp:1"]["missing_pct_after"])
 
     def test_multiple_periods_and_sorted_exclusions(self):
@@ -91,6 +95,40 @@ class CliTest(unittest.TestCase):
         self.assertEqual(result["groups"]["grp:1"]["excluded_slots"], 2)
         self.assertEqual(result["groups"]["grp:2"]["excluded_slots"], 0)
         self.assertEqual(result["connections"], {})
+        self.assertEqual(result["connection_status"], "observed")
+
+    def test_restart_keeps_previous_disconnect_unconfirmed(self):
+        make_hub(self.events, [
+            (START, "conn:1", "plc_disconnected"),
+            (START + 1000, None, "collection_stopped"),
+            (START + 2000, None, "collection_started"),
+            (START + 2500, "conn:1", "plc_connected"),
+            (START + 3000, "conn:1", "plc_disconnected"),
+            (START + 3400, "conn:1", "plc_reconnected"),
+        ])
+        output = self.cli("--events", self.events, "--format", "json").stdout
+        stats = json.loads(output)["connections"]["conn:1"]
+        self.assertEqual(stats["unconfirmed_since_ms"], [START])
+        self.assertEqual(stats["max_outage_ms"], 400)
+        self.assertEqual(stats["repeated_disconnects"], 0)
+        self.assertEqual(stats["reconnects"], 1)
+        self.assertIn(f"復帰未確認の切断開始 (UTC epoch ms) | {START}",
+                      self.cli("--events", self.events).stdout)
+
+    def test_historian_gap_marks_empty_and_nonempty_connection_summaries_incomplete(self):
+        for rows in ([], [(START + 100, "conn:1", "plc_disconnected")]):
+            with self.subTest(rows=rows):
+                make_historian(self.events, rows)
+                with closing(sqlite3.connect(self.events)) as db, db:
+                    db.execute("INSERT INTO event_gaps VALUES ('local','20261220','20261220',?,?)",
+                               (START - 1, START))
+                output = self.cli("--events", self.events).stdout
+                self.assertIn("不完全", output.split("## 接続イベント")[1].split("## 注意")[0])
+                self.assertNotIn("期間内の切断・再接続記録なし", output)
+                data = json.loads(self.cli("--events", self.events, "--format", "json").stdout)
+                self.assertEqual(data["connection_status"], "incomplete")
+                self.assertEqual(len(data["connections"]), len(rows))
+                self.events.unlink()
 
     def test_invalid_inputs_leave_stdout_empty(self):
         for options in [
