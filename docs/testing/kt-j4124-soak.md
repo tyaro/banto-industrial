@@ -110,6 +110,19 @@ D10001 は各製品の測定期間で値の変化回数と最長同値期間を�
 
 ## 5. 開発側でキットを再生成する
 
+開発 PC のリポジトリ直下で次の試験を行う。サービス照会は模擬し、PLC や実サービスは操作しない。結合試験は日付をまたぐ 24 時間分の模擬データを使う。
+
+```powershell
+node --test scripts/kt_soak/config/test-config.mjs
+python -X utf8 -B -m unittest discover -s scripts/soak_report -t .
+python -X utf8 -B -m unittest discover -s scripts/kt_soak -t .
+powershell.exe -NoProfile -File scripts/kt_soak/Test-Measure.ps1
+powershell.exe -NoProfile -File scripts/kt_soak/Test-Export.ps1
+powershell.exe -NoProfile -File scripts/kt_soak/Test-Kit.ps1
+```
+
+セットアップを作り直す場合は、指定したビルド元の作業ツリーで `scripts/build-release.ps1` と `scripts/build-release-chronogazer.ps1` をこの順に PowerShell 7 で実行する。それぞれ `-OutDir` で別々の空の出力先を指定する。
+
 同じビルド元の検証用セットアップ 2 本を用意し、手順・設定・スクリプトを含むリポジトリのルートで実行する。再生成先は未作成のディレクトリにする。
 
 ```powershell
