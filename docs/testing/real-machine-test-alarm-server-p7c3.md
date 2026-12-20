@@ -3,7 +3,7 @@
 > これは共通認証 I3 より前の版の試験記録です。現行版で利用者を設定するときは、§2 の `create-admin` と利用者管理の代わりに[警報サーバーの参加手順](../alarm-server/alarm-server-design.md#i3-での変更2026-12-12)を使ってください。以下の結果には I3 の実機確認は含みません。
 
 作成日: 2026-12-10
-状態: **実施済み（2026-12-10）**。結果は §13。確かめた範囲は、同じ版の exe での置き換え・VM（Hyper-V の Default Switch）からの LAN の接続・PRESHUTDOWN の経路まで。**未確認**: 異なる版への更新、Hub 側の証明書の作り直し（§6 は Hub に触れず pin を替える方法で行った。オーナー決定）、PRESHUTDOWN の 30 秒の判定、実 LAN でのファイアウォールの規則の要否、§10 の実 LAN での一斉再接続。2026-12-20 に隔離したループバックでの計測結果を §10 に追記した。実施で見つけた手順の誤り（§6 の `prepare-place` の順、§7 の exe の出力の文字コード）は直してある。
+状態: **実施済み（2026-12-10）**。結果は §13。確かめた範囲は、同じ版の exe での置き換え・VM（Hyper-V の Default Switch）からの LAN の接続・PRESHUTDOWN の経路まで。**未確認**: 異なる版への更新、Hub 側の証明書の作り直し（§6 の実サービスでの更新。ループバックでの再生成は確認済み）、PRESHUTDOWN の 30 秒の判定、実 LAN でのファイアウォールの規則の要否、§10 の実 LAN での一斉再接続。2026-12-20 に隔離したループバックでの計測結果を §10 に追記した。実施で見つけた手順の誤り（§6 の `prepare-place` の順、§7 の exe の出力の文字コード）は直してある。
 関連: [alarm-server-design.md](../alarm-server/alarm-server-design.md) §6「P7c で決めたこと」（P7c-3 の項と「更新」の手順）、CI の更新・戻しの一巡 `.github/workflows/alarm-server-service-acceptance.yml`（#1499）、[product-structure.md](../product-structure.md)。
 
 管理者の **PowerShell 7（`pwsh`）** で行う（`-SkipHttpErrorCheck`・`-SkipCertificateCheck` を使うので、Windows PowerShell 5.1 では動かない。別の PC の §9 も同じ）。`<…>` は自分の値に置き換える。キー・パスワード・API キーの値はこの文書にも記録にも書かない（指紋・版・時刻・終了コードだけ書く）。
@@ -294,6 +294,24 @@ Invoke-RestMethod "$base/api/v1/alarms/history" -Headers $eng | ConvertTo-Json -
 記録する物: `hub` の欄、`engine` の欄、snapshot と history の発報・復帰・ACK の時刻と値。
 
 ## 6. Hub の証明書の更新（古い PEM なら未接続、直すと戻る）
+
+### 6.1 隔離した結合試験（2026-12-20 合格）
+
+```powershell
+cargo test --locked -p banto-alarm-server-core --test hub_integration hub_certificate_renewal_requires_replacing_the_pin_to_resume_subscription
+```
+
+[結合試験](../../apps/banto-alarm-server/core/tests/hub_integration.rs) では、一時 Hub の内部ビットを警報サーバーが購読する。Hub の `generate_identity` で証明書を 2 回生成し、同じループバックの TLS 待ち受けで切り替えた。各段階で警報サーバーを再起動し、同じ定義を再利用した。
+
+| 待ち受け / 警報サーバーの pin | 確認結果                                                                                |
+| ----------------------------- | --------------------------------------------------------------------------------------- |
+| 更新前 / 旧                   | 購読が live、Hub ID が一致、判定が Running                                              |
+| 更新後 / 旧                   | TLS 接続失敗、reconnecting、last_error は transport、判定は Unavailable（Disconnected） |
+| 更新後 / 新                   | 購読が live に戻り、Hub ID が一致、last_error が消え、判定が Running                    |
+
+TLS の終端は試験用で、接続先は試験内の Hub に限定した。配布版の更新コマンド、保護されたファイルへの保存、Windows サービスの再起動を通す確認は次の手順で行う。
+
+### 6.2 試験機でのサービス更新
 
 別の項目として行う。**Hub の証明書を作り直すと、同じ PC の Hub の他のクライアントの pin も変わる**ので、試験機で行う（ChronoGazer・sink を同じ Hub で使っているなら、その pin の書き換えも要る）。
 
