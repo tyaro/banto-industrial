@@ -1,0 +1,171 @@
+"""python -m scripts.soak_report で連続運転の実測値を出力する。"""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+from . import metrics, sources
+
+
+def arguments():
+    parser = argparse.ArgumentParser(
+        description="連続運転の記録を集計します。時刻は UTC epoch ms、区間は開始を含み終了を含みません。",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--data", required=True, type=Path, help="日別 SQLite のディレクトリ")
+    parser.add_argument("--events", type=Path, help="イベント DB（省略時は未測定）")
+    parser.add_argument("--start-ms", type=int, required=True, help="初回収集予定時刻")
+    parser.add_argument("--end-ms", type=int, required=True, help="集計終了時刻")
+    parser.add_argument("--group", action="append", required=True, metavar="grp:1=1000",
+                        help="グループと周期 (ms)。複数指定可")
+    parser.add_argument("--exclude", action="append", default=[], metavar="START:END",
+                        help="意図した断線の区間。複数指定可")
+    parser.add_argument("--late-ms", type=int, required=True, help="遅延と数える境界 (ms、超過時)")
+    parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    args = parser.parse_args()
+    if not args.data.is_dir() or (args.events is not None and not args.events.is_file()):
+        parser.error("--data はディレクトリ、--events はファイルを指定してください")
+    if args.start_ms >= args.end_ms or args.late_ms < 0:
+        parser.error("開始は終了より前、--late-ms は 0 以上にしてください")
+
+    groups = {}
+    for item in args.group:
+        if not re.fullmatch(r"grp:[1-9][0-9]*=[1-9][0-9]*", item):
+            parser.error("--group は grp:1=1000 の形で正の ID と周期を指定してください")
+        key, period = item.split("=")
+        if key in groups:
+            parser.error("同じグループを複数指定できません")
+        groups[key] = int(period)
+        if (args.end_ms - args.start_ms) % groups[key]:
+            parser.error("集計時間は各グループの周期の整数倍にしてください")
+
+    exclusions = []
+    for item in args.exclude:
+        if not re.fullmatch(r"-?[0-9]+:-?[0-9]+", item):
+            parser.error("--exclude は START:END の形で指定してください")
+        start, end = map(int, item.split(":"))
+        if not args.start_ms <= start < end <= args.end_ms:
+            parser.error("除外区間は集計期間内に収まる正の長さにしてください")
+        exclusions.append((start, end))
+    exclusions.sort()
+    if any(b > c for (_, b), (c, _) in zip(exclusions, exclusions[1:])):
+        parser.error("除外区間が重複しています")
+    return args, groups, exclusions
+
+
+def report(args, groups, exclusions):
+    start, end = args.start_ms, args.end_ms
+    results = {}
+    for key, period in groups.items():
+        rows = sources.samples(args.data, key, period, start, end)
+        summary = metrics.summarize_group(rows, start, end, period, exclusions, args.late_ms)
+        results[key] = {"period_ms": period, **summary}
+
+    source = connections = None
+    warnings = []
+    if args.events is not None:
+        source, events, warnings = sources.events(args.events, start, end)
+        connections = metrics.summarize_events(events, exclusions)
+    return {
+        "start_ms": start,
+        "end_ms": end,
+        "late_ms": args.late_ms,
+        "exclusions": exclusions,
+        "groups": results,
+        "connections": connections,
+        "event_source": source,
+        "warnings": warnings,
+    }
+
+
+def markdown(data):
+    excluded = "、".join(f"[{a}, {b})" for a, b in data["exclusions"])
+    lines = [
+        "# 連続運転の実測値",
+        "",
+        f"- 集計期間 (UTC epoch ms) [{data['start_ms']}, {data['end_ms']})",
+        f"- 除外区間 (UTC epoch ms) {excluded or 'なし'}",
+        f"- 遅延の基準は除外後の枠の開始から先頭行まで {data['late_ms']} ms 超",
+        "",
+        "除外区間に丸ごと収まる枠だけを除きます。NULL を含む行も行数に含めます。合否は判定しません。",
+    ]
+
+    def table(key, values, labels):
+        lines.extend(["", f"## {key}", "", "| 項目 | 実測 |", "| --- | ---: |"])
+        for name, label in labels.items():
+            value = values[name]
+            lines.append(f"| {label} | {value if value is not None else '－'} |")
+
+    for group, summary in data["groups"].items():
+        table(group, summary, {
+            "period_ms": "周期 (ms)",
+            "slots": "枠数",
+            "rows": "行数",
+            "missing": "行の無い枠",
+            "duplicate_slots": "同じ枠に 2 行以上",
+            "extra_rows": "各枠の 2 行目以降の行数",
+            "longest_missing_start_ms": "最長欠測の開始 (UTC epoch ms)",
+            "longest_missing_ms": "最長欠測 (ms)",
+            "max_interval_ms": "隣接行の最大間隔 (ms)",
+            "null_rows": "NULL を含む行",
+            "excluded_slots": "除いた枠",
+            "slots_after": "除外後の枠数",
+            "missing_after": "除外後の欠測枠数",
+            "missing_pct_after": "除外後の欠測率 (%)",
+            "longest_missing_after_start_ms": "除外後の最長欠測の開始 (UTC epoch ms)",
+            "longest_missing_after_ms": "除外後の最長欠測 (ms)",
+            "null_rows_after": "除外後の NULL を含む行",
+            "max_delay_ms": "除外後の最大遅延 (ms)",
+            "p95_delay_ms": "除外後の遅延 p95 (ms、nearest-rank)",
+            "p99_delay_ms": "除外後の遅延 p99 (ms、nearest-rank)",
+            "late_slots": "除外後の遅延枠数",
+        })
+
+    lines.extend(["", "## 接続イベント", ""])
+    if data["connections"] is None:
+        lines.append("未測定（イベント DB の指定なし）")
+    else:
+        lines.append(f"記録元 {data['event_source']}")
+        if not data["connections"]:
+            lines.append("期間内の切断・再接続記録なし")
+        for key, summary in data["connections"].items():
+            table(key, summary, {
+                "disconnects": "切断回数",
+                "unplanned_disconnects": "意図しない切断回数",
+                "reconnects": "再接続回数",
+                "unmatched_reconnects": "対応する切断のない再接続回数",
+                "repeated_disconnects": "切断中の追加の切断回数",
+                "open_since_ms": "未復旧の切断開始 (UTC epoch ms)",
+                "max_outage_ms": "最長切断時間 (ms)",
+                "max_recovery_ms": "予定断線の終了から再接続までの最大時間 (ms)",
+            })
+    if data["warnings"]:
+        lines.extend(["", "## 注意", ""])
+        lines.extend(f"- {warning}" for warning in data["warnings"])
+    return "\n".join(lines)
+
+
+def main():
+    try:
+        args, groups, exclusions = arguments()
+        data = report(args, groups, exclusions)
+    except (OSError, sqlite3.Error, OverflowError):
+        print("入力データを読み込めません。ファイルと時刻を確認してください", file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print(f"入力エラー: {error}", file=sys.stderr)
+        return 2
+    if args.format == "json":
+        print(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(markdown(data))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    sys.exit(main())
