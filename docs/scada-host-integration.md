@@ -2,7 +2,7 @@
 
 2026-12-20 [#1209](https://github.com/tyaro/banto-industrial/issues/1209)。共通ロガーに日別ファイルの転記・正本との照合と、公開時の内容を再開時に照合する API を実装。§2 の調査基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
 
-Host の初回組み込みは [temp-scada #632](https://github.com/tyaro/temp-scada/pull/632) でマージ済み。下流のローカル版 `f14d29b1` は industrial `f86c38ff` に依存し、独自に日締め・公開を実装している。§5 の API への接続は後続作業。
+Host の初回組み込みは [temp-scada #632](https://github.com/tyaro/temp-scada/pull/632)、独自の日締め・公開は [#633](https://github.com/tyaro/temp-scada/pull/633) でマージ済み。共通の照合 API（§5）への接続は [#634](https://github.com/tyaro/temp-scada/pull/634) で進行中。
 
 ## 1. 決定済みの構成と今回の提案
 
@@ -69,5 +69,13 @@ Host は正本のセッションのメンバーと転記対象の対応表を照
 1. Host は予定した各周期に観測か明示的な欠測があることを正本で確認する。締める日は §4 の `verify_day` に代えて `banto_collect::committed::verify_sealed_day(dir, date, config, &expected)` を呼ぶ。独立に取得した期待値との一致に加え、現地日の全体を対象とし、`unknown_coverage` が空で、対応表の各系列・区間と各セッションの対象メンバーに観測か明示的な欠測があることを要求する。
 2. 成功時に返る `DaySeal` は、正規化した付随記録の SHA-256 で照合時の内容を識別する。Host は公開直前に正本の最新性と所有権を再確認し、世代名と serde で保存した `DaySeal` を一つの公開記録として原子的に置き換える。確定上限は `seal.commit_limit()` で取得できる。
 3. 再開時は公開記録から世代名と `DaySeal` を復元し、指定の世代で `reopen_sealed_day(dir, date, config, &seal)` を呼ぶ。成功すると `Day` が返る。別の世代で実績行と付随記録のつじつまが合っていても、公開時と内容が違えば拒否する。照合に失敗したらその世代を使わず、再開位置も進めない。
+
+### 当日の収集予定が 0 件のセッションを含む場合
+
+[temp-scada #634](https://github.com/tyaro/temp-scada/pull/634) のレビューで、日をまたぐ短い区間に当日の収集予定がない場合も、上記の API が観測か欠測を要求することが分かった。この場合は公開前に `verify_sealed_day_with_windows(dir, date, config, &expected, &windows)`、再開時に `reopen_sealed_day_with_windows(dir, date, config, &seal, &windows)` を使う。`Day` と `DaySeal` の形式は共通だが、区間も SHA-256 の計算に含めるため、従来の API と混用できない。
+
+Host は両時点で正本から独立に取得した全セッションの `SessionWindow { session_id: String, start_ms: i64, end_ms: i64 }` を時系列順に渡す。開始には前日以前でも実際の開始時刻を使う。終了は翌日 0 時で切ってもよいが、公開前と再開時で表現を揃える。現地日で切った半開区間 `[開始, 終了)` が重複も隙間もなく一日を覆う必要がある。
+
+全対象を対応表とメンバーに残し、実開始時刻と対応する `period_ms` から当日の予定が 0 件と確認できる場合だけ、観測と欠測の両方がなくても許容する。例えば前日 23:59:59.500 開始、1 秒周期なら当日最初の予定は 00:00:00.500。00:00:00.200 または .500 終了なら 0 件、.600 終了なら観測か明示的な欠測が必要になる。予定した全周期の照合は引き続き Host が行う。
 
 続きは [Host 内の配線](scada-host-wiring.md) と [段階別の受入と切り戻し](scada-host-acceptance.md)。
