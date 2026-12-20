@@ -10,6 +10,9 @@ use banto_tstore::{
 };
 use std::path::Path;
 
+#[path = "committed/parts.rs"]
+mod parts;
+
 const HOUR: i64 = 3_600_000;
 const JST: i64 = 9 * HOUR;
 
