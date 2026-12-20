@@ -1,6 +1,6 @@
 # SCADA Host 組み込みの段階と受入計画（#1209）
 
-2026-12-20 単一区間は [temp-scada #634](https://github.com/tyaro/temp-scada/pull/634) で Host との結合を確認。複数区間は共通ロガー `905b5195` と temp-scada `32c56470` の組合せで、Windows の実 SQLite を使った日締め結合試験 18 件がローカルで合格。マージ後の依存更新と CI での再検証は別途行う。組み込みの境界は[連携設計](scada-host-integration.md)、製品の分担は[製品構成](product-structure.md)による。対象は既存の SCADA Host に共通部品を組み込む構成。ChronoGazer のインストールや、別の常駐プロセスは前提にしない。
+2026-12-20 単一区間は [temp-scada #634](https://github.com/tyaro/temp-scada/pull/634) で Host との結合を確認。複数区間は [#1616](https://github.com/tyaro/banto-industrial/pull/1616)（`cbd5ea3f`）と、同版に依存を固定した [temp-scada #638](https://github.com/tyaro/temp-scada/pull/638)（`a26f36bf`）をマージ済み。Windows の実 SQLite で日締め結合を確認し、Host の CI も合格した。組み込みの境界は[連携設計](scada-host-integration.md)、製品の分担は[製品構成](product-structure.md)による。対象は既存の SCADA Host に共通部品を組み込む構成。ChronoGazer のインストールや、別の常駐プロセスは前提にしない。
 
 ## 1. 担当と試験環境
 
@@ -59,6 +59,30 @@ Host との結合では、同じ読み取り断面の正本から期待値を独
 派生側の再開後に対象・最終公開位置・解除理由・削除範囲を照合し、未取得のまま失われ復元できない範囲が「再構築不能」となること。削除範囲の証拠を欠く場合も試し、影響し得る期間を公開・固定せず、旧世代と完成版を保持すること。
 
 締め済みの日への遅着、試験時計を前日まで戻しての記録、記録計画の変更を別々に試す。影響する日と系列の公開可否を再判定し、別世代への再構築と照合が完了するまで切り替えない。正本と退避先のいずれにも元の観測がない範囲は再構築不能と表示し、既存の派生世代を空の結果で置き換えない。出来事 DB と帳票 DB は再構築の対象から外す。
+
+#### 共通ロガーの 24 時間分の日締め負荷試験（2026-12-20）
+
+[`9e0e2fbf` の試験](../crates/banto-collect/tests/committed/load.rs)で、数値と真偽値を各 1 秒周期で 24 時間分生成し、一時領域の SQLite に一括転記した。単一区間と正午に計画・対応表の版を切り替える 2 区間を交互に、毎回別プロセスで実行した。全 6 回で照合と再開に成功し、`TsReader` で読み戻した各 86,400 行の時刻と両列の値が全件一致した。
+
+Windows、Core Ultra 7 155H、メモリ 32 GiB、Rust 1.98.1 の release ビルドで次の 2 コマンドを 3 回繰り返す。
+
+```powershell
+cargo test --release --locked -p banto-collect --test committed load::single_day -- --exact --ignored --nocapture
+cargo test --release --locked -p banto-collect --test committed load::two_parts -- --exact --ignored --nocapture
+```
+
+|  回 | 区間数 | 転記 stage（秒） | 照合 verify（秒） | 再開 reopen（秒） |
+| --: | -----: | ---------------: | ----------------: | ----------------: |
+|   1 |      1 |            2.269 |             0.493 |             0.814 |
+|   1 |      2 |            2.843 |             0.646 |             0.579 |
+|   2 |      1 |            3.098 |             0.628 |             1.046 |
+|   2 |      2 |            3.157 |             0.731 |             0.751 |
+|   3 |      1 |            3.719 |             0.672 |             0.915 |
+|   3 |      2 |            4.154 |             0.887 |             0.763 |
+
+転記時間は各区間の合計。再開は単一区間では復元した `Day` と期待値の比較を含み、2 区間では `reopen_sealed_parts` の呼び出しを測った。入力・期待値の生成、`DaySeal` の保存形式への変換と復元、最後の `TsReader` による全件確認は計測外。
+
+転記直後の日別ファイルの合計は単一区間で 71,176,192 バイト、2 区間で 71,196,672 バイト。テストプロセスの `PeakWorkingSet64` を別途 50 ミリ秒ごとに取得した最大値は順に 422,682,624 バイト、219,607,040 バイトだった。試験データも含むプロセス全体の参考値である。時間を圧縮した共通部品の計測であり、24 時間の連続運転と運用上限の判定は行っていない。
 
 ### ④ H3 の長期履歴
 
