@@ -51,7 +51,13 @@ impl TsReader {
     /// key/table missing).
     pub async fn open(path: &Path) -> Result<Self, TstoreError> {
         let pool = schema::connect_readonly(path).await?;
-        let file_meta = schema::read_file_meta(&pool).await?;
+        let file_meta = match schema::read_file_meta(&pool).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                pool.close().await;
+                return Err(error);
+            }
+        };
         Ok(Self {
             pool,
             groups: file_meta.groups,
@@ -320,6 +326,11 @@ pub struct TsSnapshot<'a> {
 }
 
 impl TsSnapshot<'_> {
+    /// 未公開日ファイルの検証では、付随記録も同じ読み取り取引で照合する。
+    pub(crate) fn staged_connection(&mut self) -> &mut sqlx::SqliteConnection {
+        &mut self.tx
+    }
+
     /// このスナップショットの元の版。鍵の無い古いファイルは `None`。
     pub fn data_version(&self) -> Option<i64> {
         self.data_version
@@ -366,18 +377,19 @@ impl TsSnapshot<'_> {
         }
         let rows = query.bind(limit).fetch_all(&mut *self.tx).await?;
 
-        Ok(rows
-            .into_iter()
+        // SQLite の REAL 列にも TEXT などが混入し得る。公開前の照合でも
+        // 読み取れない行を panic や欠測扱いにせず、呼出側へ失敗を返す。
+        rows.into_iter()
             .map(|row| {
-                let ptime_ms: i64 = row.get("ptime");
+                let ptime_ms = row.try_get("ptime")?;
                 let values = group
                     .columns
                     .iter()
-                    .map(|column| row.get::<Option<f64>, _>(column.column_name.as_str()))
-                    .collect();
-                Sample { ptime_ms, values }
+                    .map(|column| row.try_get::<Option<f64>, _>(column.column_name.as_str()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Sample { ptime_ms, values })
             })
-            .collect())
+            .collect()
     }
 
     /// 読み取りのトランザクションを閉じ（読むだけなので巻き戻す）、接続を pool へ返す。

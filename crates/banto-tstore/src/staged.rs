@@ -8,7 +8,7 @@ use crate::{
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-    SqlitePool,
+    SqliteConnection, SqlitePool,
 };
 use std::path::{Path, PathBuf};
 
@@ -74,7 +74,7 @@ fn group_rows<'a>(
 
 /// 未作成の `dir` を作り、指定日の 001 ファイル 1 個に全行と付随記録を保存する。
 /// 日付への振り分けは呼出側が行い、ここでは通常の検索で発見できる範囲を検査する。
-/// ファイルを閉じ、通常の読み出しで全行と付随記録を照合してから成功を返す。
+/// ファイルを閉じ、[`verify_day`] と同じ検査で全行と付随記録を照合してから成功を返す。
 pub async fn write_day(
     dir: &Path,
     date: LocalDate,
@@ -99,14 +99,21 @@ pub async fn write_day(
     pool.close().await;
     result?;
 
-    let reader = TsReader::open(&path).await?;
-    let result = verify_rows(&reader, config, &grouped).await;
-    reader.close().await;
-    result?;
-    if read_evidence(dir, date).await? != evidence {
-        return Err(TstoreError::Storage("付随記録の照合に失敗しました".into()));
-    }
-    Ok(())
+    verify_file(&path, date, config, &grouped, evidence).await
+}
+
+/// 未公開の指定日 001 ファイルを読み取り専用で開き、正本から再計算した内容と照合する。
+/// 呼出側は照合開始から公開までファイルを専有し、変更・差し替えを防ぐこと。
+pub async fn verify_day(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    rows: &[StagedRow],
+    evidence: &[u8],
+) -> Result<(), TstoreError> {
+    let path = path_for(dir, date)?;
+    let grouped = group_rows(date, config, rows)?;
+    verify_file(&path, date, config, &grouped, evidence).await
 }
 
 async fn insert_day(
@@ -154,12 +161,96 @@ async fn insert_day(
     Ok(())
 }
 
-async fn verify_rows(
-    reader: &TsReader,
+async fn verify_file(
+    path: &Path,
+    date: LocalDate,
     config: &StoreConfig,
     grouped: &[Vec<&StagedRow>],
+    evidence: &[u8],
+) -> Result<(), TstoreError> {
+    let reader = TsReader::open(path).await?;
+    let result = verify_rows(&reader, date, config, grouped, evidence).await;
+    reader.close().await;
+    result
+}
+
+async fn verify_layout(
+    reader: &TsReader,
+    conn: &mut SqliteConnection,
+    date: LocalDate,
+    config: &StoreConfig,
+) -> Result<(), TstoreError> {
+    let mismatch = || TstoreError::IncompatibleFile("日付または記録構成が一致しません".into());
+    // ハッシュとメタデータを両方照合する。未使用の表や孤立した列も検出する。
+    let (day, hash, tables, columns): (String, String, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT value FROM tstore_meta WHERE key='local_date'),
+                (SELECT value FROM tstore_meta WHERE key='config_hash'),
+                (SELECT count(*) FROM sqlite_master WHERE type='table' AND name GLOB 'samples_*'),
+                (SELECT count(*) FROM tstore_columns)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if day != date.to_yyyymmdd()
+        || hash != compute_config_hash(config)
+        || reader.groups().len() != config.groups.len()
+        || tables != config.groups.len() as i64
+        || columns
+            != config
+                .groups
+                .iter()
+                .map(|g| g.tags.len() as i64)
+                .sum::<i64>()
+    {
+        return Err(mismatch());
+    }
+    for (index, group) in config.groups.iter().enumerate() {
+        let meta = reader.group(&group.key).ok_or_else(mismatch)?;
+        if meta.name != group.name
+            || meta.period_ms != group.period_ms
+            || meta.table_name != schema::table_name_for_index(index)
+            || meta.columns.len() != group.tags.len()
+        {
+            return Err(mismatch());
+        }
+        // 通常の reader はメタデータに記載された列だけを読む。物理列も別に検査する。
+        let layout: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT p.name,p.type,p.pk,p.hidden,c.column_index FROM pragma_table_xinfo(?) p
+             LEFT JOIN tstore_columns c ON c.column_name=p.name AND c.group_key=? ORDER BY p.cid",
+        )
+        .bind(&meta.table_name)
+        .bind(&group.key)
+        .fetch_all(&mut *conn)
+        .await?;
+        if layout.len() != group.tags.len() + 1
+            || !matches!(layout.first(), Some((n,t,1,0,None)) if n=="ptime" && t=="INTEGER")
+        {
+            return Err(mismatch());
+        }
+        for (i, (column, tag)) in meta.columns.iter().zip(&group.tags).enumerate() {
+            if column.column_name != schema::column_name_for_index(i)
+                || !matches!(&layout[i+1], (n,t,0,0,Some(idx)) if n==&column.column_name && t=="REAL" && *idx==i as i64)
+                || column.tag_key != tag.key
+                || column.tag_name != tag.name
+                || column.data_type != tag.data_type
+                || column.unit != tag.unit
+                || column.decimals != tag.decimals
+            {
+                return Err(mismatch());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn verify_rows(
+    reader: &TsReader,
+    date: LocalDate,
+    config: &StoreConfig,
+    grouped: &[Vec<&StagedRow>],
+    evidence: &[u8],
 ) -> Result<(), TstoreError> {
     let mut snapshot = reader.begin_snapshot().await?;
+    verify_layout(reader, snapshot.staged_connection(), date, config).await?;
     for (group, rows) in config.groups.iter().zip(grouped) {
         let mut expected = rows.iter();
         let mut after = None;
@@ -181,6 +272,15 @@ async fn verify_rows(
         if expected.next().is_some() {
             return Err(TstoreError::Storage("記録行が不足しています".into()));
         }
+    }
+    let matches: bool = sqlx::query_scalar(
+        "SELECT count(*)=1 AND count(*) FILTER (WHERE id=1 AND payload=?)=1 FROM tstore_evidence",
+    )
+    .bind(evidence)
+    .fetch_one(snapshot.staged_connection())
+    .await?;
+    if !matches {
+        return Err(TstoreError::Storage("付随記録の照合に失敗しました".into()));
     }
     snapshot.finish().await
 }
@@ -273,9 +373,74 @@ mod tests {
         );
         // 照合では件数だけでなく同じ時刻の値の違いも検出する。
         rows[0].values[0] = Some(1.26);
-        let different = group_rows(date, &config, &rows).unwrap();
-        assert!(verify_rows(&reader, &config, &different).await.is_err());
         reader.close().await;
+        assert!(verify_day(&dir, date, &config, &rows, &evidence)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_day_does_not_create_files_or_repair_missing_data() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("stage");
+        let date = LocalDate::new(1970, 1, 1);
+        let config = config();
+        let rows = [row(0)];
+        assert!(verify_day(&dir, date, &config, &rows, b"x").await.is_err());
+        assert!(!dir.exists());
+        write_day(&dir, date, &config, &rows, b"x").await.unwrap();
+        verify_day(&dir, date, &config, &rows, b"x").await.unwrap();
+        let mut other = config.clone();
+        other.groups[0].tags[0].unit = None;
+        assert!(verify_day(&dir, date, &other, &rows, b"x").await.is_err());
+        assert!(verify_day(&dir, date, &config, &[], b"x").await.is_err());
+        assert!(verify_day(&dir, date, &config, &rows, b"y").await.is_err());
+        assert!(
+            verify_day(&dir, LocalDate::new(1970, 1, 2), &config, &rows, b"x")
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_day_detects_modified_rows_evidence_and_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let date = LocalDate::new(1970, 1, 1);
+        let config = config();
+        let rows = [row(0)];
+        for (i, change) in [
+            "UPDATE samples_1 SET c1=NULL",
+            "UPDATE samples_1 SET c1='invalid'",
+            "DELETE FROM samples_1",
+            "UPDATE tstore_evidence SET payload=x'00'",
+            "DELETE FROM tstore_evidence",
+            "UPDATE tstore_meta SET value='19700102' WHERE key='local_date'",
+            "UPDATE tstore_meta SET value='other' WHERE key='config_hash'",
+            "UPDATE tstore_groups SET group_name='changed' WHERE group_key='B'",
+            "UPDATE tstore_columns SET unit='cm'",
+            "UPDATE tstore_columns SET column_index=1",
+            "ALTER TABLE samples_2 ADD COLUMN c2 REAL",
+            "CREATE TABLE samples_3 (ptime INTEGER PRIMARY KEY)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = root.path().join(i.to_string());
+            write_day(&dir, date, &config, &rows, b"x").await.unwrap();
+            let path = path_for(&dir, date).unwrap();
+            let pool = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path))
+                .await
+                .unwrap();
+            sqlx::query(change).execute(&pool).await.unwrap();
+            pool.close().await;
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                verify_day(&dir, date, &config, &rows, b"x").await.is_err(),
+                "{change}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
