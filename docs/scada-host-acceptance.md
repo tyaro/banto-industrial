@@ -120,9 +120,11 @@ Windows の一時 SQLite に前日分 86,400 周期（172,800 観測）を確定
 
 #### 共通ロガーの記録停止前後の回帰試験（2026-12-20）
 
-[`1297ad10` の試験](../crates/banto-collect/tests/committed/recovery.rs)に合格した。Host の停止・復旧は模擬データで表し、停止直前と別セッションでの再開直後の各 2 秒分を一時 SQLite に転記した。連番が 1 に戻り確定位置が前進した後も、`TsReader` で数値・真偽と時刻が全 4 行で一致し、停止中の行は増えなかった。
+[記録停止前後の試験](../crates/banto-collect/tests/committed/recovery.rs)に合格した。Host の停止・復旧は模擬データで表し、停止直前と別セッションでの再開直後の各 2 秒分を一時 SQLite に転記した。連番が 1 に戻り確定位置が前進した後も、`TsReader` で数値・真偽と時刻が全 4 行で一致し、停止中の行は増えなかった。
 
-範囲不明の `unknown_coverage` は再読後も残り、日締めを拒否した。不明範囲の申告が抜けても、セッション窓の断絶で締めを拒否した。同じ確定値と確定上限で、連続した窓に明示欠測 `samplingMissed` がある対照例は日締めと再開に成功した。その `DaySeal` では停止を挟む断面を再開できなかった。
+範囲不明の `unknown_coverage` は再読後も残り、日締めを拒否した。再開時も `DaySeal` の比較に入る前に範囲不明で拒否した。不明範囲の申告が抜けても、セッション窓の断絶で締めを拒否した。
+
+別に、値・時刻・確定上限・連続したセッション窓をそろえ、明示欠測 `samplingMissed` の ID だけが異なる 2 断面を用意した。それぞれ日締めと自身の `DaySeal` による再開に成功した。`DaySeal` を交換すると、両方向とも「公開時の照合結果と一致しません」で再開を拒否した。
 
 ```powershell
 cargo test --locked -p banto-collect --test committed recovery::recorder_restart_preserves_commits_but_cannot_inherit_a_gap_seal -- --exact
@@ -137,7 +139,7 @@ cargo test --locked -p banto-collect --test committed recovery::recorder_restart
 
 ##### 修正後の停止証拠と後続日の公開
 
-temp-scada `a8a2e33b`（`committed-day` 有効）で、**停止当日は保留し、中断セッションとの重なりを否定できた翌日の公開・再読に合格した。** Host が worker の終了を待って SQLite に保存した停止後の確認時刻は、旧書き手がすでに停止していた証拠として使う。旧セッションの終了時刻は不明のまま保持する。
+[temp-scada #640](https://github.com/tyaro/temp-scada/pull/640) の `a8a2e33b`（`committed-day` 有効）で、**停止当日は保留し、中断セッションとの重なりを否定できた翌日の公開・再読に合格した。** Host が worker の終了を待って SQLite に保存した停止後の確認時刻は、旧書き手がすでに停止していた証拠として使う。旧セッションの終了時刻は不明のまま保持する。
 
 - 実 worker の停止と明示再開の試験で、停止後の記録時計が旧セッションの最終観測から新セッションの初回観測までの間にあり、正本の記録と照合できることを確認した。
 - 別の一時 SQLite を使った `terminal_clock_and_successor_protect_following_day_publication` で、翌日の観測 4 件・明示欠測 4 件・メンバー 6 件を公開し、同じ世代と再開位置を再読した。停止後の確認時刻は対象日の開始より前、確定順で直後のセッションの開始は確認時刻以降かつ対象日の開始以前であることを求める。

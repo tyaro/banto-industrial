@@ -1,5 +1,6 @@
 //! #1209 記録停止を挟む正本の断面と、明示欠測を持つ別の断面を区別する。
 use super::*;
+use banto_collect::committed::Error;
 
 #[tokio::test]
 async fn recorder_restart_preserves_commits_but_cannot_inherit_a_gap_seal() {
@@ -113,11 +114,29 @@ async fn recorder_restart_preserves_commits_but_cannot_inherit_a_gap_seal() {
             .is_err()
     );
     let seal = roundtrip_windows(&complete, &config, &known, &continuous).await;
-    // 値と確定上限が同じでも、別断面の欠測や連続窓を流用できない。
+    // 停止を挟む断面は照合結果を比較する前に範囲不明で拒否される。
     assert!(verify_day(&partial, date(), &config, &known).await.is_err());
-    assert!(
-        reopen_sealed_day_with_windows(&partial, date(), &config, &seal, &continuous)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        reopen_sealed_day_with_windows(&partial, date(), &config, &seal, &continuous).await,
+        Err(Error::Invalid(
+            "現地日全体の対象範囲を確定する必要があります"
+        ))
+    ));
+
+    // 締め可能な断面同士で、共通欠測の ID だけを変えて照合結果を交換する。
+    let other = dir.path().join("other-gap");
+    let mut alternative = known.clone();
+    for gap in &mut alternative.gaps {
+        gap.gap_id = "missed-2".into();
+    }
+    stage_day(&other, date(), &config, &alternative)
+        .await
+        .unwrap();
+    let other_seal = roundtrip_windows(&other, &config, &alternative, &continuous).await;
+    for (path, foreign) in [(&complete, &other_seal), (&other, &seal)] {
+        assert!(matches!(
+            reopen_sealed_day_with_windows(path, date(), &config, foreign, &continuous).await,
+            Err(Error::Invalid("公開時の照合結果と一致しません"))
+        ));
+    }
 }
