@@ -1,6 +1,8 @@
 # SCADA Host へのロガー・ヒストリアン・帳票の組み込み
 
-2026-12-20 共通ロガーの未公開データ作成と正本に対する再照合を実装。SCADA Host への配線は temp-scada 側で進める。[#1209](https://github.com/tyaro/banto-industrial/issues/1209)。下流の確認基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
+2026-12-20 [#1209](https://github.com/tyaro/banto-industrial/issues/1209)。共通ロガーに日別ファイルの転記・正本との照合と、公開時の内容を再開時に照合する API を実装。§2 の調査基準は [temp-scada `beedd85a`](https://github.com/tyaro/temp-scada/tree/beedd85a43966a2293f7dcda84f4f2f23ab5e4e6)。
+
+Host の初回組み込みは [temp-scada #632](https://github.com/tyaro/temp-scada/pull/632) でマージ済み。下流のローカル版 `f14d29b1` は industrial `f86c38ff` に依存し、独自に日締め・公開を実装している。§5 の API への接続は後続作業。
 
 ## 1. 決定済みの構成と今回の提案
 
@@ -61,5 +63,11 @@ Host は正本のセッションのメンバーと転記対象の対応表を照
 除外理由を省略できるのは、品質が `Good` で由来が `Real`・`Computed`・`Internal`・`Db` のいずれかであり、型の合う有効値がある場合だけ。品質不良や模擬値などは対応する理由を添える。理由がない場合は作業ディレクトリを作る前に拒否し、理由を推測して補わない。
 
 この処理の成功は転記と再読の確認までを示す。正本での確定判定、欠測を含む日ごとの締め、公開世代と再開位置の切り替えは Host 側で別途行う。初版は対象範囲の観測と付随記録をメモリー上に展開するため、本番向けには系列数・周期に応じた使用量の確認が必要。
+
+## 5. 締めた日の公開と再開時の照合
+
+1. Host は予定した各周期に観測か明示的な欠測があることを正本で確認する。締める日は §4 の `verify_day` に代えて `banto_collect::committed::verify_sealed_day(dir, date, config, &expected)` を呼ぶ。独立に取得した期待値との一致に加え、現地日の全体を対象とし、`unknown_coverage` が空で、対応表の各系列・区間と各セッションの対象メンバーに観測か明示的な欠測があることを要求する。
+2. 成功時に返る `DaySeal` は、正規化した付随記録の SHA-256 で照合時の内容を識別する。Host は公開直前に正本の最新性と所有権を再確認し、世代名と serde で保存した `DaySeal` を一つの公開記録として原子的に置き換える。確定上限は `seal.commit_limit()` で取得できる。
+3. 再開時は公開記録から世代名と `DaySeal` を復元し、指定の世代で `reopen_sealed_day(dir, date, config, &seal)` を呼ぶ。成功すると `Day` が返る。別の世代で実績行と付随記録のつじつまが合っていても、公開時と内容が違えば拒否する。照合に失敗したらその世代を使わず、再開位置も進めない。
 
 続きは [Host 内の配線](scada-host-wiring.md) と [段階別の受入と切り戻し](scada-host-acceptance.md)。
