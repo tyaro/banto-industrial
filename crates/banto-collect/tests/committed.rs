@@ -1,8 +1,8 @@
 //! #1209 SCADA Host 受入計画②。正本から取り出した断面を未公開の世代へ書き、
 //! 既存の TsReader が読む実績と付随記録の両方を照合する。
 use banto_collect::committed::{
-    read_day, stage_day, Day, Gap, Mapping, Observation, Quality, Reason, SessionMember, Source,
-    SourceEpoch, Value, ValueType,
+    read_day, stage_day, verify_day, Day, Gap, Mapping, Observation, Quality, Reason,
+    SessionMember, Source, SourceEpoch, Value, ValueType,
 };
 use banto_tstore::{
     list_data_files, GroupConfig, LocalDate, Sample, StoreConfig, TagColumn, TsReader,
@@ -350,8 +350,7 @@ async fn shared_gap_missing_a_member_is_rejected_before_staging() {
     assert_eq!(read_day(&separate, date()).await.unwrap(), day);
 }
 
-#[tokio::test]
-async fn one_gap_can_cover_multiple_members_only_with_consistent_committed_evidence() {
+fn shared_gap_fixture() -> (StoreConfig, Day) {
     let (config, mut day) = fixture(&[
         ("level", Source::Real, ValueType::Number),
         ("run", Source::Real, ValueType::Bool),
@@ -372,6 +371,12 @@ async fn one_gap_can_cover_multiple_members_only_with_consistent_committed_evide
         });
     }
     day.observations.push(sample);
+    (config, day)
+}
+
+#[tokio::test]
+async fn one_gap_can_cover_multiple_members_only_with_consistent_committed_evidence() {
+    let (config, day) = shared_gap_fixture();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shared");
     stage_day(&path, date(), &config, &day).await.unwrap();
@@ -431,6 +436,69 @@ async fn one_gap_can_cover_multiple_members_only_with_consistent_committed_evide
             "case {index}"
         );
         assert!(!rejected.exists());
+    }
+}
+
+#[tokio::test]
+async fn verification_normalizes_replays_but_preserves_evidence_order() {
+    let (config, day) = shared_gap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared");
+    stage_day(&path, date(), &config, &day).await.unwrap();
+    verify_day(&path, date(), &config, &day).await.unwrap();
+
+    let mut replay = day.clone();
+    replay.observations.push(day.observations[0].clone());
+    verify_day(&path, date(), &config, &replay).await.unwrap();
+    replay.observations[1].source_time_ms = Some(replay.from_ms);
+    assert!(verify_day(&path, date(), &config, &replay).await.is_err());
+    let mut reordered = day.clone();
+    reordered.gaps.reverse();
+    assert!(verify_day(&path, date(), &config, &reordered)
+        .await
+        .is_err());
+    assert_eq!(read_day(&path, date()).await.unwrap(), day);
+}
+
+#[tokio::test]
+async fn independent_snapshot_detects_omissions_and_changes_even_with_identical_samples() {
+    let (config, mut expected) = shared_gap_fixture();
+    // この観測を落としても実績列は NULL のまま。付随記録で区別する。
+    let mut invalid = point(&expected, 1, 0, Value::Bool(true));
+    invalid.quality = Some(Quality::Bad);
+    invalid.reason = Some(Reason::Bad);
+    expected.observations.push(invalid);
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    stage_day(&original, date(), &config, &expected)
+        .await
+        .unwrap();
+    let samples = read_samples(&original, &config).await;
+    for (index, change) in [
+        |d: &mut Day| d.gaps.clear(),
+        |d: &mut Day| d.observations.truncate(1),
+        |d: &mut Day| d.commit_limit += 1,
+        |d: &mut Day| d.owner_generation += 1,
+        |d: &mut Day| d.to_ms -= HOUR,
+        |d: &mut Day| {
+            d.mappings[0].source = Source::Computed;
+            d.observations[0].source = Some(Source::Computed);
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = expected.clone();
+        change(&mut input);
+        let path = dir.path().join(format!("generation-{index}"));
+        // 転記単独では整合する。独立に取得した正本との差を検出できること。
+        stage_day(&path, date(), &config, &input).await.unwrap();
+        verify_day(&path, date(), &config, &input).await.unwrap();
+        assert_eq!(read_samples(&path, &config).await, samples);
+        assert!(
+            verify_day(&path, date(), &config, &expected).await.is_err(),
+            "case {index}"
+        );
     }
 }
 

@@ -482,6 +482,28 @@ pub async fn stage_day(
     Ok(())
 }
 
+/// 未公開の転記先の構成・実績行・付随記録を、正本の断面から再生成した期待値と照合する。
+///
+/// Host は転記時と同じ確定位置・範囲に固定した正本から、転記先の [`read_day`] に
+/// 依存せず `expected` を組み立てる。転記入力と期待値の両方から漏れた観測や
+/// 共通欠測は検出できないため、正本の対象一覧・件数・欠測証拠を独立に確認する。
+///
+/// [`stage_day`] と同じく、同一系列・セッション・連番の同内容の観測は初出だけを残す。
+/// それ以外は付随記録の各配列の順序も照合するため、読み出し順を固定すること。
+/// 部分日の照合もできる。成功は指定範囲での一致のみを示し、日締めの可否判定、
+/// 世代の公開・再公開や進捗の更新は行わない。
+pub async fn verify_day(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    expected: &Day,
+) -> Result<(), Error> {
+    check_period(date, expected)?;
+    let (rows, evidence) = prepare(expected, config)?;
+    staged::verify_day(dir, date, config, &rows, &evidence).await?;
+    Ok(())
+}
+
 fn prepare(day: &Day, config: &StoreConfig) -> Result<(Vec<StagedRow>, Vec<u8>), Error> {
     let columns = columns(day, config)?;
     let mut sessions = Sessions::new(day, &columns)?;
