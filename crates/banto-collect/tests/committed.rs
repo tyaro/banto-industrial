@@ -1,8 +1,9 @@
 //! #1209 SCADA Host 受入計画②。正本から取り出した断面を未公開の世代へ書き、
 //! 既存の TsReader が読む実績と付随記録の両方を照合する。
 use banto_collect::committed::{
-    read_day, reopen_sealed_day, stage_day, verify_day, verify_sealed_day, Day, DaySeal, Gap,
-    Mapping, Observation, Quality, Reason, SessionMember, Source, SourceEpoch, Value, ValueType,
+    read_day, reopen_sealed_day, reopen_sealed_day_with_windows, stage_day, verify_day,
+    verify_sealed_day, verify_sealed_day_with_windows, Day, DaySeal, Gap, Mapping, Observation,
+    Quality, Reason, SessionMember, SessionWindow, Source, SourceEpoch, Value, ValueType,
 };
 use banto_tstore::{
     list_data_files, GroupConfig, LocalDate, Sample, StoreConfig, TagColumn, TsReader,
@@ -496,6 +497,172 @@ async fn persisted_seal_binds_two_sessions_and_shared_gaps_to_one_generation() {
                 .await
                 .is_err(),
             "case {index}"
+        );
+    }
+}
+
+fn window(id: &str, start_ms: i64, end_ms: i64) -> SessionWindow {
+    SessionWindow {
+        session_id: id.into(),
+        start_ms,
+        end_ms,
+    }
+}
+
+async fn roundtrip_windows(
+    path: &Path,
+    config: &StoreConfig,
+    day: &Day,
+    windows: &[SessionWindow],
+) -> DaySeal {
+    let seal = verify_sealed_day_with_windows(path, date(), config, day, windows)
+        .await
+        .unwrap();
+    let saved = serde_json::to_vec(&seal).unwrap();
+    let restored = serde_json::from_slice(&saved).unwrap();
+    let reopened = reopen_sealed_day_with_windows(path, date(), config, &restored, windows)
+        .await
+        .unwrap();
+    assert_eq!(&reopened, day);
+    restored
+}
+
+#[tokio::test]
+async fn previous_session_ending_before_its_first_tick_today_can_be_sealed() {
+    let (config, mut day) = shared_gap_fixture();
+    let midnight = day.from_ms;
+    let mut previous = day.session_members.clone();
+    for member in &mut previous {
+        member.session_id = "previous".into();
+    }
+    day.session_members.splice(..0, previous);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("midnight");
+    stage_day(&path, date(), &config, &day).await.unwrap();
+    verify_day(&path, date(), &config, &day).await.unwrap();
+    assert!(verify_sealed_day(&path, date(), &config, &day)
+        .await
+        .is_err());
+    // 前日 23:59:59.500 開始。半開区間なので最初の予定 .500 で終了しても 0 件。
+    let windows = |end| {
+        [
+            window("previous", midnight - 500, midnight + end),
+            window("session-A", midnight + end, day.to_ms),
+        ]
+    };
+    let early = roundtrip_windows(&path, &config, &day, &windows(200)).await;
+    roundtrip_windows(&path, &config, &day, &windows(500)).await;
+    assert!(
+        reopen_sealed_day_with_windows(&path, date(), &config, &early, &windows(500))
+            .await
+            .is_err()
+    );
+    assert!(
+        verify_sealed_day_with_windows(&path, date(), &config, &day, &windows(600))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn seals_with_and_without_windows_are_not_interchangeable() {
+    let (config, day) = shared_gap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("complete");
+    stage_day(&path, date(), &config, &day).await.unwrap();
+    let windows = [window("session-A", day.from_ms, day.to_ms)];
+    let original = verify_sealed_day(&path, date(), &config, &day)
+        .await
+        .unwrap();
+    let bound = roundtrip_windows(&path, &config, &day, &windows).await;
+    assert!(reopen_sealed_day(&path, date(), &config, &bound)
+        .await
+        .is_err());
+    assert!(
+        reopen_sealed_day_with_windows(&path, date(), &config, &original, &windows)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn three_sessions_partition_the_day_and_contain_their_own_samples_and_gaps() {
+    let (config, mut day) = fixture(&[
+        ("level", Source::Real, ValueType::Number),
+        ("run", Source::Real, ValueType::Bool),
+    ]);
+    let midnight = day.from_ms;
+    let noon = midnight + 12 * HOUR;
+    let windows = [
+        window("previous", midnight - 500, midnight + 200),
+        window("morning", midnight + 200, noon),
+        window("afternoon", noon, day.to_ms),
+    ];
+    // temp-scada と同じく全 6 所属を残し、当日開始の 2 セッションだけに
+    // 開始時の観測と残りの明示欠測を各系列 1 件ずつ保存する。
+    let members = std::mem::take(&mut day.session_members);
+    for (i, w) in windows.iter().enumerate() {
+        for (column, member) in members.iter().enumerate() {
+            day.session_members.push(SessionMember {
+                session_id: w.session_id.clone(),
+                ..member.clone()
+            });
+            if i == 0 {
+                continue;
+            }
+            let value = [Value::Number(5.0), Value::Bool(true)][column];
+            let sample = Observation {
+                session_id: w.session_id.clone(),
+                sample_time_ms: w.start_ms,
+                source_time_ms: Some(w.start_ms),
+                ingested_at_ms: w.start_ms,
+                commit_version: i as u64 * 2 - 1,
+                ..point(&day, column, 0, value)
+            };
+            day.gaps.push(Gap {
+                session_id: w.session_id.clone(),
+                gap_id: format!("missed-{i}"),
+                commit_version: sample.commit_version + 1,
+                series_id: member.series_id.clone(),
+                segment_id: member.segment_id.clone(),
+                clock_epoch: sample.clock_epoch.clone(),
+                from_ms: w.start_ms + 1000,
+                to_ms: w.end_ms,
+                observed_at_ms: w.end_ms,
+                reason: "samplingMissed".into(),
+            });
+            day.observations.push(sample);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partition");
+    stage_day(&path, date(), &config, &day).await.unwrap();
+    roundtrip_windows(&path, &config, &day, &windows).await;
+    for (i, change) in [
+        |w: &mut [SessionWindow]| w.swap(0, 1),
+        |w: &mut [SessionWindow]| w[0].session_id = "other".into(),
+        |w: &mut [SessionWindow]| w[0].session_id = "morning".into(),
+        |w: &mut [SessionWindow]| w[0].end_ms -= 1,
+        |w: &mut [SessionWindow]| w[0].end_ms += 1,
+        |w: &mut [SessionWindow]| {
+            w[0].end_ms += 1;
+            w[1].start_ms += 1;
+        }, // 午前の観測が外れる
+        |w: &mut [SessionWindow]| {
+            w[1].end_ms -= 1;
+            w[2].start_ms -= 1;
+        }, // 午前の欠測がはみ出す
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut invalid = windows.clone();
+        change(&mut invalid);
+        assert!(
+            verify_sealed_day_with_windows(&path, date(), &config, &day, &invalid)
+                .await
+                .is_err(),
+            "case {i}"
         );
     }
 }

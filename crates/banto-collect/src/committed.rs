@@ -120,6 +120,15 @@ pub struct SessionMember {
     pub segment_id: String,
 }
 
+/// 正本上のセッション区間（UTC ミリ秒、終了は含まない）。開始は周期の起点なので
+/// 日境界で切らない。終了は翌日 0 時で切ってもよい。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SessionWindow {
+    pub session_id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
 /// 時間範囲は開始を含み終了を含まない UTC ミリ秒。unknown_coverage は範囲を
 /// 確定できない系列 ID。未公開で保存するが締め可能とはみなさない。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -541,21 +550,94 @@ pub async fn verify_sealed_day(
     config: &StoreConfig,
     expected: &Day,
 ) -> Result<DaySeal, Error> {
+    verify_seal(dir, date, config, expected, None).await
+}
+
+/// [`verify_sealed_day`] と同じ照合に、正本から時系列順に取得した全セッションの
+/// 区間を用いる。対象日を隙間・重複なく分割し、その日の区間に採取予定がない
+/// メンバーに限り証拠がなくてもよい。全周期の完全性の確認は Host が担う。
+/// Host は再検査用に同じ区間列を保持すること。
+pub async fn verify_sealed_day_with_windows(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    expected: &Day,
+    windows: &[SessionWindow],
+) -> Result<DaySeal, Error> {
+    verify_seal(dir, date, config, expected, Some(windows)).await
+}
+
+async fn verify_seal(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    expected: &Day,
+    windows: Option<&[SessionWindow]>,
+) -> Result<DaySeal, Error> {
     // verify_evidence で両端が指定日に収まることも確認する。
     if expected.to_ms.checked_sub(expected.from_ms) != Some(86_400_000)
         || !expected.unknown_coverage.is_empty()
     {
         return Err(Invalid("現地日全体の対象範囲を確定する必要があります"));
     }
-    check_coverage(expected)?;
+    check_coverage(expected, windows)?;
     let evidence = verify_evidence(dir, date, config, expected).await?;
+    let mut digest = Sha256::digest(&evidence);
+    if let Some(windows) = windows {
+        digest = Sha256::new()
+            .chain_update(b"banto-collect:session-windows:v1\0")
+            .chain_update(digest)
+            .chain_update(serde_json::to_vec(windows)?)
+            .finalize();
+    }
     Ok(DaySeal {
         commit_limit: expected.commit_limit,
-        evidence_sha256: Sha256::digest(&evidence).into(),
+        evidence_sha256: digest.into(),
     })
 }
 
-fn check_coverage(day: &Day) -> Result<(), Error> {
+fn check_windows<'a>(
+    day: &Day,
+    windows: &'a [SessionWindow],
+) -> Result<HashMap<&'a str, &'a SessionWindow>, Error> {
+    let mut by_id = HashMap::new();
+    let mut next = day.from_ms;
+    for w in windows {
+        let end = w.end_ms.min(day.to_ms);
+        if w.start_ms.max(day.from_ms) != next
+            || next >= end
+            || by_id.insert(w.session_id.as_str(), w).is_some()
+        {
+            return Err(Invalid("セッションの順序・区間または識別子が不正です"));
+        }
+        next = end;
+    }
+    let ids: HashSet<_> = day
+        .session_members
+        .iter()
+        .map(|m| m.session_id.as_str())
+        .collect();
+    if next != day.to_ms || ids.len() != by_id.len() || ids.iter().any(|id| !by_id.contains_key(id))
+    {
+        return Err(Invalid(
+            "セッション区間が対象日または固定メンバーと一致しません",
+        ));
+    }
+    if day.observations.iter().any(|o| {
+        by_id
+            .get(o.session_id.as_str())
+            .is_none_or(|w| !(w.start_ms..w.end_ms).contains(&o.sample_time_ms))
+    }) || day.gaps.iter().any(|g| {
+        by_id
+            .get(g.session_id.as_str())
+            .is_none_or(|w| g.from_ms < w.start_ms || g.to_ms > w.end_ms)
+    }) {
+        return Err(Invalid("観測または欠測が所属セッションの区間外です"));
+    }
+    Ok(by_id)
+}
+
+fn check_coverage(day: &Day, windows: Option<&[SessionWindow]>) -> Result<(), Error> {
     // 観測件数によらず、未確認の対象だけを保持する。
     let mut members: HashSet<_> = day
         .session_members
@@ -567,6 +649,32 @@ fn check_coverage(day: &Day) -> Result<(), Error> {
         .iter()
         .map(|m| (&m.series_id, &m.segment_id))
         .collect();
+    if let Some(windows) = windows {
+        let by_id = check_windows(day, windows)?;
+        let periods: HashMap<_, _> = day
+            .mappings
+            .iter()
+            .map(|m| ((&m.series_id, &m.segment_id), i128::from(m.period_ms)))
+            .collect();
+        for m in &day.session_members {
+            let key = (&m.series_id, &m.segment_id);
+            let period = periods
+                .get(&key)
+                .copied()
+                .filter(|p| *p > 0)
+                .ok_or(Invalid(
+                    "セッションの系列・区間に有効な採取周期がありません",
+                ))?;
+            let w = by_id[m.session_id.as_str()];
+            // 日の開始より前から続く周期の位相を保ち、極端な時刻の差も i128 で扱う。
+            let from = i128::from(w.start_ms.max(day.from_ms));
+            let first = from + (i128::from(w.start_ms) - from).rem_euclid(period);
+            if first >= i128::from(w.end_ms.min(day.to_ms)) {
+                members.remove(&(&m.series_id, &m.segment_id, &m.session_id));
+                mappings.remove(&key);
+            }
+        }
+    }
     for (series, segment, session) in day
         .observations
         .iter()
@@ -599,8 +707,30 @@ pub async fn reopen_sealed_day(
     config: &StoreConfig,
     seal: &DaySeal,
 ) -> Result<Day, Error> {
+    reopen(dir, date, config, seal, None).await
+}
+
+/// [`verify_sealed_day_with_windows`] と同じ正本由来の区間列で公開済みの日を再検査する。
+/// 区間列を使わない [`verify_sealed_day`] の照合結果とは交換できない。
+pub async fn reopen_sealed_day_with_windows(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    seal: &DaySeal,
+    windows: &[SessionWindow],
+) -> Result<Day, Error> {
+    reopen(dir, date, config, seal, Some(windows)).await
+}
+
+async fn reopen(
+    dir: &Path,
+    date: LocalDate,
+    config: &StoreConfig,
+    seal: &DaySeal,
+    windows: Option<&[SessionWindow]>,
+) -> Result<Day, Error> {
     let day = read_day(dir, date).await?;
-    if verify_sealed_day(dir, date, config, &day).await? != *seal {
+    if verify_seal(dir, date, config, &day, windows).await? != *seal {
         return Err(Invalid("公開時の照合結果と一致しません"));
     }
     Ok(day)
