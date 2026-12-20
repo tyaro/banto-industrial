@@ -29,6 +29,7 @@ banto-tstore = { path = "../banto-tstore" }
 banto-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
 # collect_events persistence. No `macros`/`migrate`: this crate creates its
 # one table with an idempotent `CREATE TABLE IF NOT EXISTS` rather than
 # sqlx::migrate! - the consuming app shares ONE SQLite database across I1's

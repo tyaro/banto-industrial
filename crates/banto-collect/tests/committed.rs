@@ -1,8 +1,8 @@
 //! #1209 SCADA Host 受入計画②。正本から取り出した断面を未公開の世代へ書き、
 //! 既存の TsReader が読む実績と付随記録の両方を照合する。
 use banto_collect::committed::{
-    read_day, stage_day, verify_day, Day, Gap, Mapping, Observation, Quality, Reason,
-    SessionMember, Source, SourceEpoch, Value, ValueType,
+    read_day, reopen_sealed_day, stage_day, verify_day, verify_sealed_day, Day, DaySeal, Gap,
+    Mapping, Observation, Quality, Reason, SessionMember, Source, SourceEpoch, Value, ValueType,
 };
 use banto_tstore::{
     list_data_files, GroupConfig, LocalDate, Sample, StoreConfig, TagColumn, TsReader,
@@ -436,6 +436,104 @@ async fn one_gap_can_cover_multiple_members_only_with_consistent_committed_evide
             "case {index}"
         );
         assert!(!rejected.exists());
+    }
+}
+
+#[tokio::test]
+async fn persisted_seal_binds_two_sessions_and_shared_gaps_to_one_generation() {
+    let (config, mut day) = shared_gap_fixture();
+    // A の run には明示欠測だけがあり、B は level の観測から再開する。
+    day.session_members.push(SessionMember {
+        session_id: "session-B".into(),
+        ..day.session_members[0].clone()
+    });
+    let mut next = point(&day, 0, 4, Value::Number(6.0));
+    next.session_id = "session-B".into();
+    next.sequence = 1;
+    day.observations.push(next);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sealed");
+    stage_day(&path, date(), &config, &day).await.unwrap();
+    let seal = verify_sealed_day(&path, date(), &config, &day)
+        .await
+        .unwrap();
+    let saved = serde_json::to_vec(&seal).unwrap();
+    let restored: DaySeal = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(restored.commit_limit(), day.commit_limit);
+    assert_eq!(
+        reopen_sealed_day(&path, date(), &config, &restored)
+            .await
+            .unwrap(),
+        day
+    );
+
+    for (index, change) in [
+        |d: &mut Day| d.observations[1].value = Some(Value::Number(7.0)),
+        |d: &mut Day| d.owner_generation += 1,
+        |d: &mut Day| d.observations[0].source_time_ms = Some(d.from_ms),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut other = day.clone();
+        change(&mut other);
+        let candidate = dir.path().join(format!("other-{index}"));
+        stage_day(&candidate, date(), &config, &other)
+            .await
+            .unwrap();
+        // 確定位置が同じでも、正本と違えば日締めできず、旧世代の証明でも再開できない。
+        verify_sealed_day(&candidate, date(), &config, &other)
+            .await
+            .unwrap();
+        assert!(
+            verify_sealed_day(&candidate, date(), &config, &day)
+                .await
+                .is_err(),
+            "case {index}"
+        );
+        assert!(
+            reopen_sealed_day(&candidate, date(), &config, &restored)
+                .await
+                .is_err(),
+            "case {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn staging_can_verify_incomplete_days_but_cannot_seal_them() {
+    let (config, day) = shared_gap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    for (index, change) in [
+        |d: &mut Day| d.from_ms += HOUR,
+        |d: &mut Day| d.to_ms -= HOUR,
+        |d: &mut Day| d.unknown_coverage.push(d.mappings[0].series_id.clone()),
+        |d: &mut Day| {
+            d.session_members.push(SessionMember {
+                session_id: "session-B".into(),
+                ..d.session_members[0].clone()
+            })
+        },
+        |d: &mut Day| {
+            d.gaps.clear();
+            d.session_members.truncate(1); // run は対応だけあり、所属と証拠がない。
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut partial = day.clone();
+        change(&mut partial);
+        let path = dir.path().join(format!("partial-{index}"));
+        stage_day(&path, date(), &config, &partial).await.unwrap();
+        verify_day(&path, date(), &config, &partial).await.unwrap();
+        assert!(
+            verify_sealed_day(&path, date(), &config, &partial)
+                .await
+                .is_err(),
+            "case {index}"
+        );
+        assert_eq!(read_day(&path, date()).await.unwrap(), partial);
     }
 }
 
