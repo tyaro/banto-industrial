@@ -10,6 +10,8 @@ use banto_tstore::{
 };
 use std::path::Path;
 
+#[path = "committed/load.rs"]
+mod load;
 #[path = "committed/parts.rs"]
 mod parts;
 
