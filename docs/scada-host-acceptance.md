@@ -128,6 +128,15 @@ Windows の一時 SQLite に前日分 86,400 周期（172,800 観測）を確定
 cargo test --locked -p banto-collect --test committed recovery::recorder_restart_preserves_commits_but_cannot_inherit_a_gap_seal -- --exact
 ```
 
+#### Host の記録 worker の復旧と後続日の日締め（2026-12-20）
+
+temp-scada `e2afd62f` で、**Host 再起動後の明示的な記録再開に合格した。後続日の日締めは保留された。**
+
+- `writer_conflict_requires_explicit_recorder_recovery`。Windows の一時 SQLite と合成 Hub で製品の記録 worker を 100 ミリ秒周期で動かし、別接続の書き込みロックで停止させた。解除後 500 ミリ秒は自動追記がなく、稼働中の Host への再開要求も `NotAllowed` となった。同じ保存先で Host を起動し直し、旧セッションの `interrupted` と適用計画を確認して記録を明示的に再開した。旧確定分は変わらず、新セッションの連番は 1 から始まった。停止中の値や欠測の補完はなく、SQLite の整合性・外部キー検査も合格した。旧セッションの最終観測から新セッションの初回観測までの 976 ミリ秒は、単独試験 1 回の観測間隔である。
+- `prior_interrupted_session_blocks_even_a_fully_covered_following_day`。別の一時 SQLite で、終了済みの 3 セッションの観測と明示欠測が翌日全体を覆う条件を用意した。前日のセッションだけを終了時刻不明の `interrupted` に変えると、停止当日と翌日の日締めがともに `unclosed session` で保留された。
+
+後続修正の受入条件は、停止当日を保留し、正本の証拠から中断セッションとの重なりを否定できる後続日だけを日締めの対象に戻すこと。終了時刻を推定せず、重なりが不明な日は保留を続ける。
+
 ### ④ H3 の長期履歴
 
 警報サーバーの古い順の取得を Host 内で 1 系統だけ開始する。同一警報の発生・復帰を履歴 A の連番 1・2 とし、初回は `after` を省く。取得後の保存前と保存直後に停止する試験を分け、復旧後は出来事が各 1 件、続きが `A:2` 相当となることを確認する。通信切断、証明書不一致、認証失敗では位置が進まないこと。
