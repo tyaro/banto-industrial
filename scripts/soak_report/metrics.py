@@ -133,16 +133,25 @@ def summarize_events(rows: Iterable[tuple[int, str | None, str]], exclusions: In
     planned = next(periods, None)
     # 切断中の接続だけを保持する。値は予定断線の終了時刻または None。
     pending = {}
+
+    def end_interval(connection):
+        stats = result[connection]
+        stats["unconfirmed_since_ms"].append(stats["open_since_ms"])
+        stats["open_since_ms"] = None
+        del pending[connection]
+
     for ts, key, kind in rows:
         if kind in ("collection_stopped", "collection_started", "abnormal_end"):
-            for connection in pending:
-                stats = result[connection]
-                stats["unconfirmed_since_ms"].append(stats["open_since_ms"])
-                stats["open_since_ms"] = None
-            pending.clear()
+            for connection in list(pending):
+                end_interval(connection)
             continue
         if key is None:
             raise ValueError("接続キーがありません")
+        # 設定反映でこの接続だけ収集タスクが作り直される。初回接続は復帰に数えない。
+        if kind == "plc_connected":
+            if key in pending:
+                end_interval(key)
+            continue
         while planned is not None and planned[1] <= ts:
             planned = next(periods, None)
         if key not in result:

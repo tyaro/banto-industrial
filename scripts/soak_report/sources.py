@@ -133,7 +133,7 @@ _WARN = {
 
 def events(db: Path, start_ms: int,
            end_ms: int) -> tuple[str, list[tuple[int, str | None, str]], list[str], bool]:
-    """切断・復帰と収集の境界を同じ順序で返す。欠けの有無は警告文と分離する。"""
+    """初回接続・切断・復帰と収集の境界を同じ順序で返す。欠けの有無は警告文と分離する。"""
     rows = []
     warnings = []
     has_gaps = False
@@ -153,7 +153,7 @@ def events(db: Path, start_ms: int,
         for timestamp, key, kind in conn.execute(query, (start_ms, end_ms)):
             if not isinstance(timestamp, int):
                 raise ValueError("出来事の時刻が整数ではありません")
-            if kind in ("plc_disconnected", "plc_reconnected"):
+            if kind in ("plc_connected", "plc_disconnected", "plc_reconnected"):
                 if not isinstance(key, str) or not re.fullmatch(r"conn:[0-9]+", key):
                     raise ValueError("出来事の接続キーが不正です")
                 rows.append((timestamp, key, kind))

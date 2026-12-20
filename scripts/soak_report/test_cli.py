@@ -115,6 +115,33 @@ class CliTest(unittest.TestCase):
         self.assertIn(f"復帰未確認の切断開始 (UTC epoch ms) | {START}",
                       self.cli("--events", self.events).stdout)
 
+    def test_new_connection_task_separates_only_its_own_outages(self):
+        for make in (make_hub, make_historian):
+            with self.subTest(source=make.__name__):
+                path = self.data / f"{make.__name__}.sqlite3"
+                make(path, [
+                    (START + 1000, "conn:1", "plc_disconnected"),
+                    (START + 1200, "conn:2", "plc_disconnected"),
+                    (START + 2000, "conn:1", "plc_connected"),
+                    (START + 2200, "conn:3", "plc_connected"),
+                    (START + 2500, "conn:2", "plc_reconnected"),
+                    (START + 3000, "conn:1", "plc_disconnected"),
+                    (START + 3400, "conn:1", "plc_reconnected"),
+                ])
+                output = self.cli("--events", path, "--format", "json",
+                                  "--exclude", f"{START + 1000}:{START + 2000}").stdout
+                stats = json.loads(output)["connections"]
+                self.assertNotIn("conn:3", stats)
+                first = stats["conn:1"]
+                self.assertEqual(first["unconfirmed_since_ms"], [START + 1000])
+                self.assertEqual(first["max_outage_ms"], 400)
+                self.assertEqual(first["repeated_disconnects"], 0)
+                self.assertEqual(first["reconnects"], 1)
+                self.assertIsNone(first["max_recovery_ms"])
+                self.assertEqual(stats["conn:2"]["unconfirmed_since_ms"], [])
+                self.assertEqual(stats["conn:2"]["max_outage_ms"], 1300)
+                self.assertEqual(stats["conn:2"]["max_recovery_ms"], 500)
+
     def test_historian_gap_marks_empty_and_nonempty_connection_summaries_incomplete(self):
         for rows in ([], [(START + 100, "conn:1", "plc_disconnected")]):
             with self.subTest(rows=rows):
