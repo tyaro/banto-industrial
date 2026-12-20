@@ -1,6 +1,6 @@
 # SCADA Host 組み込みの段階と受入計画（#1209）
 
-2026-12-20 単一区間は [temp-scada #634](https://github.com/tyaro/temp-scada/pull/634) で Host との結合を確認。複数区間は [#1616](https://github.com/tyaro/banto-industrial/pull/1616)（`cbd5ea3f`）と、同版に依存を固定した [temp-scada #638](https://github.com/tyaro/temp-scada/pull/638)（`a26f36bf`）をマージ済み。Windows の実 SQLite で日締め結合を確認し、Host の CI も合格した。組み込みの境界は[連携設計](scada-host-integration.md)、製品の分担は[製品構成](product-structure.md)による。対象は既存の SCADA Host に共通部品を組み込む構成。ChronoGazer のインストールや、別の常駐プロセスは前提にしない。
+2026-12-20 単一区間は [temp-scada #634](https://github.com/tyaro/temp-scada/pull/634) で Host との結合を確認。複数区間は [#1616](https://github.com/tyaro/banto-industrial/pull/1616)（`cbd5ea3f`）と、同版に依存を固定した [temp-scada #638](https://github.com/tyaro/temp-scada/pull/638)（`a26f36bf`）をマージ済み。③に [temp-scada #639](https://github.com/tyaro/temp-scada/pull/639) の並行記録の実測と、共通ロガーで記録停止前後の確定値を照合した結果を記載した。組み込みの境界は[連携設計](scada-host-integration.md)、製品の分担は[製品構成](product-structure.md)による。対象は既存の SCADA Host に共通部品を組み込む構成。ChronoGazer のインストールや、別の常駐プロセスは前提にしない。
 
 ## 1. 担当と試験環境
 
@@ -84,7 +84,7 @@ cargo test --release --locked -p banto-collect --test committed load::two_parts 
 
 転記直後の日別ファイルの合計は単一区間で 71,176,192 バイト、2 区間で 71,196,672 バイト。テストプロセスの `PeakWorkingSet64` を別途 50 ミリ秒ごとに取得した最大値は順に 422,682,624 バイト、219,607,040 バイトだった。試験データも含むプロセス全体の参考値である。時間を圧縮した共通部品の計測であり、24 時間の連続運転と運用上限の判定は行っていない。
 
-#### Host の日締めと翌日の並行追記（2026-12-20）（2026-12-20）
+#### Host の日締めと翌日の並行追記（2026-12-20）
 
 **修正後は、実 Recorder による 1 秒周期の並行記録に合格した。** temp-scada `39381335` は WAL の読み取り断面で正本を再照合し、所有者を確認する区間だけ短く書き込みを予約して、外部の変更と公開ポインタを確認する。別接続で前日の観測を変更すると、その後に通常の追記が成功しても公開を拒否して旧ポインタを維持した。再開直前に変更した場合も再開を保留した。
 
@@ -95,7 +95,7 @@ Windows の一時 SQLite に前日分 86,400 周期（172,800 観測）を確定
 | 単一版                   |                   61 / 61 |                    122 |      0 |        0 |
 | 正午に計画・対応表を変更 |                   57 / 57 |                    114 |      0 |        0 |
 
-両ケースで公開世代の一致と SQLite の整合性を確認した。再現手順は temp-scada `98a26c2e` の `docs/performance/host-committed-day-load.md` を参照。前日のデータ量を 24 時間相当にした試験で、実機での連続運転や停止した記録 worker の復旧は未検証。
+両ケースで公開世代の一致と SQLite の整合性を確認した。再現手順は temp-scada `98a26c2e` の `docs/performance/host-committed-day-load.md` を参照。前日のデータ量を 24 時間相当にしたこの試験では、実機での連続運転や停止した記録 worker の復旧は対象外とした。
 
 [temp-scada #639](https://github.com/tyaro/temp-scada/pull/639)（`98a26c2e`）では、公開ポインタの一時ファイルへの書き込みと同期を正本の書き込み予約前に済ませる。別プロセスが正本の書き手を所有している間は、予約前に最終切替を保留する。
 
@@ -116,7 +116,36 @@ Windows の一時 SQLite に前日分 86,400 周期（172,800 観測）を確定
 
 **実時間 1 秒周期の追試でも、22 回のうち最後の 5 時刻分（2 系列で 10 観測）が未記録となった。** 複数版で午前・午後の先頭各 12,000 秒を記録し、各半日の残りを明示欠測とした。翌日の追記は失敗しても採取時刻を毎秒進めた。通常 10 回と準備中 7 回は成功し、公開中 2 回と再開中 3 回は失敗した（`DatabaseBusy` 1 回、`NeedsReopen` 4 回）。測定終了まで復旧しておらず、停止が 5 秒で解消することを示す結果ではない。
 
-ここでの再開は公開済み世代の再読を指す。製品の記録処理はストアの書き込みエラーで停止し、次周期に自動で再試行しない。記録処理自体の復旧は未検証。
+ここでの再開は公開済み世代の再読を指す。製品の記録処理はストアの書き込みエラーで停止し、次周期に自動で再試行しない。修正前の測定では記録処理自体の復旧を試していない。
+
+#### 共通ロガーの記録停止前後の回帰試験（2026-12-20）
+
+[記録停止前後の試験](../crates/banto-collect/tests/committed/recovery.rs)に合格した。Host の停止・復旧は模擬データで表し、停止直前と別セッションでの再開直後の各 2 秒分を一時 SQLite に転記した。連番が 1 に戻り確定位置が前進した後も、`TsReader` で数値・真偽と時刻が全 4 行で一致し、停止中の行は増えなかった。
+
+範囲不明の `unknown_coverage` は再読後も残り、日締めを拒否した。再開時も `DaySeal` の比較に入る前に範囲不明で拒否した。不明範囲の申告が抜けても、セッション窓の断絶で締めを拒否した。
+
+別に、値・時刻・確定上限・連続したセッション窓をそろえ、明示欠測 `samplingMissed` の ID だけが異なる 2 断面を用意した。それぞれ日締めと自身の `DaySeal` による再開に成功した。`DaySeal` を交換すると、両方向とも「公開時の照合結果と一致しません」で再開を拒否した。
+
+```powershell
+cargo test --locked -p banto-collect --test committed recovery::recorder_restart_preserves_commits_but_cannot_inherit_a_gap_seal -- --exact
+```
+
+#### Host の記録 worker の復旧と後続日の日締め（2026-12-20）
+
+修正前の temp-scada `e2afd62f` では、**Host 再起動後の明示的な記録再開に合格した。後続日の日締めは保留された。**
+
+- `writer_conflict_requires_explicit_recorder_recovery`。Windows の一時 SQLite と合成 Hub で製品の記録 worker を 100 ミリ秒周期で動かし、別接続の書き込みロックで停止させた。解除後 500 ミリ秒は自動追記がなく、稼働中の Host への再開要求も `NotAllowed` となった。同じ保存先で Host を起動し直し、旧セッションの `interrupted` と適用計画を確認して記録を明示的に再開した。旧確定分は変わらず、新セッションの連番は 1 から始まった。停止中の値や欠測の補完はなく、SQLite の整合性・外部キー検査も合格した。旧セッションの最終観測から新セッションの初回観測までの 976 ミリ秒は、単独試験 1 回の観測間隔である。
+- `prior_interrupted_session_blocks_even_a_fully_covered_following_day`。別の一時 SQLite で、終了済みの 3 セッションの観測と明示欠測が翌日全体を覆う条件を用意した。前日のセッションだけを終了時刻不明の `interrupted` に変えると、停止当日と翌日の日締めがともに `unclosed session` で保留された。
+
+##### 修正後の停止証拠と後続日の公開
+
+[temp-scada #640](https://github.com/tyaro/temp-scada/pull/640) の `a8a2e33b`（`committed-day` 有効）で、**停止当日は保留し、中断セッションとの重なりを否定できた翌日の公開・再読に合格した。** Host が worker の終了を待って SQLite に保存した停止後の確認時刻は、旧書き手がすでに停止していた証拠として使う。旧セッションの終了時刻は不明のまま保持する。
+
+- 実 worker の停止と明示再開の試験で、停止後の記録時計が旧セッションの最終観測から新セッションの初回観測までの間にあり、正本の記録と照合できることを確認した。
+- 別の一時 SQLite を使った `terminal_clock_and_successor_protect_following_day_publication` で、翌日の観測 4 件・明示欠測 4 件・メンバー 6 件を公開し、同じ世代と再開位置を再読した。停止後の確認時刻は対象日の開始より前、確定順で直後のセッションの開始は確認時刻以降かつ対象日の開始以前であることを求める。
+- `resumed_at_midnight_requires_a_strictly_earlier_stop_witness` では再開を日界に固定した。停止後の確認が日界の 1 ミリ秒前なら翌日の照合に成功し、日界ちょうどと 1 ミリ秒後なら保留された。
+
+旧版や強制終了などで証拠が残らない場合は、時刻を推定・補記せず後続日も保留する。公開準備後に証拠を削除した場合や、時計の逆行・確定連番の矛盾などがある場合は公開と再開を拒否し、既存の公開ポインタと再開位置を維持した。
 
 ### ④ H3 の長期履歴
 
