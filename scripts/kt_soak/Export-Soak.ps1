@@ -77,7 +77,7 @@ foreach ($dir in $measurement,$hub,$chrono) {
 }
 $json = Get-LocalPath "$measurement\measurement.json"
 $csv = Get-LocalPath "$measurement\resources.csv"
-$record = [IO.File]::ReadAllText($json) | ConvertFrom-Json
+$record = & "$PSScriptRoot\Read-Measurement.ps1" -MeasurementDir $measurement
 $services = @($record.hub_service, $record.chrono_service)
 Assert-Stopped $services
 if ($record.status -eq 'running') { throw '測定が終了していません。' }

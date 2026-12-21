@@ -92,11 +92,51 @@ function Get-ResourceRow($Target, [long]$Epoch, [long]$Elapsed) {
     return [pscustomobject]$row
 }
 
-function Save-Measurement {
+function Write-MeasurementError([Management.Automation.ErrorRecord]$Failure, [string]$Operation, [int]$Attempt = 1, [bool]$Retry = $false) {
+    # ログ先も書けないときに元のエラーを隠さない。
+    try {
+        $cause = $Failure.Exception.GetBaseException()
+        $entry = [ordered]@{
+            timestamp = [DateTimeOffset]::Now.ToString('o')
+            operation = $Operation; samples = $record.samples
+            attempt = $Attempt; retry = $Retry
+            hresult = '0x{0:X8}' -f $cause.HResult
+            message = $cause.Message; stack = $Failure.ScriptStackTrace
+            exception_stack = $cause.StackTrace
+        }
+        [IO.File]::AppendAllText($errorLog, (($entry | ConvertTo-Json -Compress) + [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
+    } catch {
+        [Console]::Error.WriteLine("監視エラーログの保存失敗: $($_.Exception.Message)")
+    }
+}
+
+function Save-Measurement([int]$MaxRetries = 5) {
     # 強制終了しても直前の正常な JSON を残す。
-    [IO.File]::WriteAllText("$metadata.tmp", ($record | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-    if ([IO.File]::Exists($metadata)) { [IO.File]::Replace("$metadata.tmp", $metadata, [NullString]::Value) }
-    else { [IO.File]::Move("$metadata.tmp", $metadata) }
+    $operation = 'WriteAllText'
+    try {
+        [IO.File]::WriteAllText("$metadata.tmp", ($record | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        if (![IO.File]::Exists($metadata)) {
+            $operation = 'Move'
+            [IO.File]::Move("$metadata.tmp", $metadata)
+            return
+        }
+    } catch {
+        Write-MeasurementError $_ $operation
+        throw
+    }
+    # CSV は確定済み。再採取せず、同じ一時ファイルの置換だけを再試行する。
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            [IO.File]::Replace("$metadata.tmp", $metadata, [NullString]::Value)
+            return
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            $retry = $cause -is [IO.IOException] -and $cause.HResult -eq 0x80070020 -and $attempt -le $MaxRetries
+            Write-MeasurementError $_ 'File.Replace' $attempt $retry
+            if (!$retry) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 }
 
 if ($HubService -eq $ChronoService) { throw '異なるサービス名を指定してください。' }
@@ -114,6 +154,7 @@ foreach ($target in $targets) {
 if ($targets[0].path -eq $targets[1].path) { throw '異なるデータフォルダーを指定してください。' }
 $null = New-Item -ItemType Directory -Path $out
 $metadata = [IO.Path]::Combine($out, 'measurement.json')
+$errorLog = [IO.Path]::Combine($out, 'measurement-errors.jsonl')
 $csv = [IO.Path]::Combine($out, 'resources.csv')
 $writer = [IO.StreamWriter]::new([IO.File]::Open($csv, 'CreateNew', 'Write', 'Read'), [Text.UTF8Encoding]::new($true))
 $duration = $DurationSeconds * 1000L
@@ -125,8 +166,10 @@ $record = [ordered]@{
     status = 'running'; clock_changed = $false; samples = 0
     hub_service = $HubService; chrono_service = $ChronoService
 }
+$operation = 'Save-Measurement'
 try {
     Save-Measurement
+    $operation = 'Measure-Soak'
     $due = 0L
     while ($true) {
         while (($wait = $due - $watch.ElapsedMilliseconds) -gt 0) {
@@ -148,7 +191,9 @@ try {
         $record.elapsed_ms = $elapsed
         $record.end_ms = $epoch
         if ($elapsed -ge $duration) { $record.status = 'completed'; break }
+        $operation = 'Save-Measurement'
         Save-Measurement
+        $operation = 'Measure-Soak'
         # 遅れた枠をまとめて採取したように見せない。次の予定時刻へ進む。
         $due = [Math]::Min($duration, [long]([Math]::Floor($watch.ElapsedMilliseconds / $interval) + 1) * $interval)
     }
@@ -157,9 +202,20 @@ try {
     throw
 } catch {
     $record.status = 'failed'
+    if ($operation -ne 'Save-Measurement') { Write-MeasurementError $_ $operation }
     throw
 } finally {
-    $writer.Dispose()
+    $failed = $record.status -in 'failed', 'interrupted'
+    try { $writer.Dispose() }
+    catch {
+        Write-MeasurementError $_ 'CSV.Dispose'
+        if (!$failed) { throw }
+    }
     if ($record.status -eq 'running') { $record.status = 'interrupted' }
-    Save-Measurement
+    if ($failed) {
+        # 最初の例外を保ったまま終了状態の保存を一度だけ試す。
+        try { Save-Measurement -MaxRetries 0 } catch {}
+    } else {
+        Save-Measurement
+    }
 }

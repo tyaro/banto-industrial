@@ -6,10 +6,20 @@ function Assert-Measure([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
-$mock = @{hub=0; chrono=0; interrupt=$false}
+$mock = @{hub=0; chrono=0; interrupt=$false; mode=''; handle=$null; retries=0}
 function Get-CimInstance($ClassName, $Filter, $OperationTimeoutSec) {
     if ($Filter -eq "Name='SoakHub'") {
         $mock.hub++
+        if ($mock.hub -eq 1 -and $mock.mode) {
+            $path = "$($params.OutputDir)\measurement.json"
+            if ($mock.mode -eq 'readonly') {
+                [IO.File]::SetAttributes($path, 'ReadOnly')
+            } else {
+                $share = [IO.FileShare]::ReadWrite
+                if ($mock.mode -eq 'shared') { $share = $share -bor [IO.FileShare]::Delete }
+                $mock.handle = [IO.File]::Open($path, 'Open', 'Read', $share)
+            }
+        }
         if ($mock.hub -eq 2) { return [pscustomobject]@{State='Stopped'; ProcessId=0} }
         return [pscustomobject]@{State='Running'; ProcessId=42}
     }
@@ -29,6 +39,13 @@ function Get-Process($Id) {
 }
 function Start-Sleep($Milliseconds) {
     if ($mock.interrupt) { throw [OperationCanceledException]::new() }
+    if ($mock.mode -and $Milliseconds -eq 100 -and $mock.handle) {
+        $mock.retries++
+        if ($mock.mode -eq 'release' -and $mock.retries -eq 2) {
+            $mock.handle.Dispose()
+            $mock.handle = $null
+        }
+    }
     [Threading.Thread]::Sleep($Milliseconds)
 }
 
@@ -70,6 +87,48 @@ try {
     try { & $measure @params } catch [OperationCanceledException] {}
     $meta = Get-Content "$root\cancel\measurement.json" -Encoding UTF8 -Raw | ConvertFrom-Json
     Assert-Measure ($meta.status -eq 'interrupted' -and $meta.samples -eq 1) '中断の記録'
+    $mock.interrupt = $false
+    $params.DurationSeconds = 1
+    $read = Join-Path $PSScriptRoot 'Read-Measurement.ps1'
+    foreach ($mode in 'release','shared','locked','readonly') {
+        $mock.hub = $mock.chrono = $mock.retries = 0
+        $mock.mode = $mode
+        $params.OutputDir = "$root\$mode"
+        $path = "$root\$mode\measurement.json"
+        $log = "$root\$mode\measurement-errors.jsonl"
+        $failure = $null
+        try { & $measure @params }
+        catch { $failure = $_.Exception.GetBaseException() }
+        finally {
+            if ($mock.handle) { $mock.handle.Dispose(); $mock.handle = $null }
+            if ($mode -eq 'readonly') { [IO.File]::SetAttributes($path, 'Normal') }
+        }
+        $meta = & $read -MeasurementDir $params.OutputDir
+        $exclusive = [IO.File]::Open($path, 'Open', 'Read', 'None')
+        $exclusive.Dispose()
+        $rows = @(Import-Csv "$root\$mode\resources.csv")
+        if ($mode -in 'release','shared') {
+            Assert-Measure (!$failure -and $meta.status -eq 'completed' -and $meta.samples -eq 2 -and $rows.Count -eq 4) "完了・重複なし $mode"
+        } else {
+            Assert-Measure ($failure -and $meta.samples -eq 0 -and $rows.Count -eq 2) "前回のJSON保持 $mode"
+        }
+        if ($mode -eq 'shared') {
+            Assert-Measure (![IO.File]::Exists($log)) '削除共有ありなら置換に成功'
+            continue
+        }
+        $errors = @(Get-Content -LiteralPath $log -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json })
+        foreach ($entry in $errors) {
+            Assert-Measure ($entry.timestamp -and $entry.stack -and $entry.operation -eq 'File.Replace' -and $entry.samples -eq 1) 'エラーの記録'
+        }
+        if ($mode -eq 'readonly') {
+            Assert-Measure ($errors.Count -eq 2 -and !$errors[0].retry -and $errors[0].hresult -ne '0x80070020') '共有違反以外は再試行しない'
+        } elseif ($mode -eq 'release') {
+            Assert-Measure ($errors.Count -eq 2 -and $errors[1].attempt -eq 2 -and $errors[1].retry) '共有違反の回復'
+        } else {
+            Assert-Measure ($failure.HResult -eq 0x80070020 -and $mock.retries -eq 5) '永続競合で再試行打ち切り'
+            Assert-Measure ($errors.Count -eq 7 -and $errors[5].attempt -eq 6 -and !$errors[5].retry -and !$errors[6].retry) '上限と終了状態の別保存'
+        }
+    }
     Write-Output "Measure-Soak OK (PowerShell $($PSVersionTable.PSVersion))"
 } finally {
     if ($root -eq [IO.Path]::GetFullPath((Join-Path $temp $name))) {

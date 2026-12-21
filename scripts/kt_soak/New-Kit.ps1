@@ -39,6 +39,7 @@ $files = [ordered]@{
     $hub.Name = $hub.FullName
     $chrono.Name = $chrono.FullName
     'Measure-Soak.ps1' = "$PSScriptRoot\Measure-Soak.ps1"
+    'Read-Measurement.ps1' = "$PSScriptRoot\Read-Measurement.ps1"
     'Export-Soak.ps1' = "$PSScriptRoot\Export-Soak.ps1"
     'config/README.md' = "$PSScriptRoot\config\README.md"
     'config/hub-tags.csv' = "$PSScriptRoot\config\hub-tags.csv"
