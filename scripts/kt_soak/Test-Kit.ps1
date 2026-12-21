@@ -118,6 +118,33 @@ for role, group, offset in (("hub", "grp:1", 100), ("chrono", "grp:2", 600)):
     foreach ($part in $parts[1..2]) {
         Assert-Contains $part @('| 枠数 | 86400 |', '| 切断回数 | 1 |', '| 再接続回数 | 1 |', '| 最長切断時間 (ms) | 1250 |')
     }
+    # 最終 CSV は確定したが、進捗 JSON が 1 回前のまま置換に失敗した場合。
+    $json = "$root\measure\measurement.json"
+    $meta = & "$PSScriptRoot\Read-Measurement.ps1" -MeasurementDir "$root\measure"
+    $meta.status = 'running'
+    $meta.samples--
+    $meta.elapsed_ms -= 60000
+    $meta.end_ms -= 60000
+    [IO.File]::WriteAllText($json, ($meta | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+    $before = @{}
+    foreach ($file in 'measurement.json','resources.csv') {
+        $before[$file] = (Get-FileHash -LiteralPath "$root\measure\$file").Hash
+    }
+    $recovered = "$root\recovered"
+    & "$PSScriptRoot\Export-Soak.ps1" -MeasurementDir "$root\measure" -HubDataDir "$root\hub" `
+        -ChronoDataDir "$root\chrono" -HubDb "$root\settings.sqlite3" -OutputDir $recovered `
+        -RecoverUnconfirmed -WarningVariable warnings
+    Assert-Contains ($warnings -join "`n") @('完了未確認')
+    if ($checks.MockHub -ne 4 -or $checks.MockChrono -ne 4) { throw '救済回収前後の停止確認不足' }
+    foreach ($folder in "$root\measure",$recovered) {
+        foreach ($file in $before.Keys) {
+            if ((Get-FileHash -LiteralPath "$folder\$file").Hash -ne $before[$file]) { throw "原本と不一致: $file" }
+        }
+    }
+    $lines = python -X utf8 -B -m scripts.kt_soak.report $recovered --duration-secs 86400 --late-ms 100 `
+        --hub-group grp:1 --hub-start-ms $origins[0] --chrono-group grp:2 --chrono-start-ms $origins[1]
+    if ($LASTEXITCODE) { throw '完了未確認の集計失敗' }
+    Assert-Contains ($lines -join "`n") @('監視の完了または予定時間の到達を確認できません','監視に欠け')
     Write-Output "KT-J4125 Export/Inspect/Report OK (PowerShell $($PSVersionTable.PSVersion))"
 } finally {
     [Console]::OutputEncoding = $savedConsole

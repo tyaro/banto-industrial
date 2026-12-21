@@ -9,7 +9,9 @@ param(
     [Parameter(Mandatory)][string]$HubDataDir,
     [Parameter(Mandatory)][string]$ChronoDataDir,
     [Parameter(Mandatory)][string]$HubDb,
-    [Parameter(Mandatory)][string]$OutputDir
+    [Parameter(Mandatory)][string]$OutputDir,
+    # 操作者が監視プロセスの終了を確認した場合だけ指定する。
+    [switch]$RecoverUnconfirmed
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -80,7 +82,14 @@ $csv = Get-LocalPath "$measurement\resources.csv"
 $record = & "$PSScriptRoot\Read-Measurement.ps1" -MeasurementDir $measurement
 $services = @($record.hub_service, $record.chrono_service)
 Assert-Stopped $services
-if ($record.status -eq 'running') { throw '測定が終了していません。' }
+if ($RecoverUnconfirmed) {
+    if ($record.status -ne 'running') { throw '完了未確認の running だけが対象です。通常の回収を使ってください。' }
+    # CSV は最終 JSON の更新より先に閉じる。書き手の不在だけで終了とは判断しない。
+    try { $probe = [IO.File]::Open($csv, 'Open', 'Read', 'Read') }
+    catch { throw "CSV の書き手が残っているか読み取れません。回収を中止します: $_" }
+    $probe.Dispose()
+    Write-Warning '測定の完了未確認。監視プロセスの終了を確認済みの資料として原本のまま回収します。'
+} elseif ($record.status -eq 'running') { throw '測定が終了していません。' }
 Assert-Database $config
 Assert-Database $historian
 $daily = @{hub = @(Get-DayFiles $hub); chrono = @(Get-DayFiles $chrono)}
@@ -172,6 +181,21 @@ $null = [KtSoakSqlite]::Run("$out\chrono\events.sqlite3", "$chronoSql
     PRAGMA user_version=2;
     COMMIT;")
 Assert-Stopped $services
-[IO.File]::Copy($csv, "$out\resources.csv")
-[IO.File]::Copy($json, "$out\measurement.json")
+$source = [IO.File]::Open($csv, 'Open', 'Read', 'Read')
+try {
+    $destination = [IO.File]::Open("$out\resources.csv", 'CreateNew', 'Write', 'None')
+    try { $source.CopyTo($destination) }
+    finally { $destination.Dispose() }
+    # 監視終了処理との競合で別の状態を取り込まないよう、検査した内容をそのまま保存する。
+    $inputJson = [IO.File]::Open($json, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+        $destination = [IO.File]::Open("$out\measurement.json", 'CreateNew', 'Write', 'None')
+        try { $inputJson.CopyTo($destination) }
+        finally { $destination.Dispose() }
+    } finally { $inputJson.Dispose() }
+    $saved = & "$PSScriptRoot\Read-Measurement.ps1" -MeasurementDir $out
+    if (($saved | ConvertTo-Json -Compress) -cne ($record | ConvertTo-Json -Compress)) {
+        throw '回収中に進捗が変化しました。終了確認後、新しい回収先でやり直してください。'
+    }
+} finally { $source.Dispose() }
 Write-Output "回収が完了しました。公開せず保護して保管してください: $out"

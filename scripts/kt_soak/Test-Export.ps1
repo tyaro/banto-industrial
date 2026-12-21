@@ -107,6 +107,18 @@ with sqlite3.connect(out/'chrono/events.sqlite3') as db:
 assert not any(p.rglob('*-shm'))
 '@ | python -B - $root
     if ($LASTEXITCODE) { throw '回収内容の検証失敗' }
+    $params.OutputDir = "$root\recovery"
+    $json = "$root\measure\measurement.json"
+    [IO.File]::WriteAllText($json, [IO.File]::ReadAllText($json).Replace('completed','running'))
+    Assert-Refused '終了していません'
+    $params.RecoverUnconfirmed = $true
+    $mockServices.running = 'MockChrono'
+    Assert-Refused '停止'
+    $mockServices.running = ''
+    $writer = [IO.File]::Open("$root\measure\resources.csv", 'Open', 'Write', 'Read')
+    try { Assert-Refused 'CSV の書き手' }
+    finally { $writer.Dispose() }
+    if (Test-Path -LiteralPath $params.OutputDir) { throw '拒否時に出力が作成されました。' }
     Write-Output 'Export-Soak mock checks passed'
 } finally {
     Pop-Location

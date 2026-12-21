@@ -82,6 +82,17 @@ Get-Service -Name BantoHub,ChronoGazer
 
 正常終了した回収先だけを開発 PC に移す。直下に `measurement.json` と `resources.csv`、`hub` と `chrono` の各配下に `data` と `events.sqlite3` がある。後者は集計用の抜粋。`-HubDb` は試験 PC 内でイベントを読み出すための入力に限る。**両製品の設定 DB や資格情報は開発 PC に転送しない。** 回収した時系列にも実測値が含まれるため、持ち出し先を制限する。
 
+### 最終保存に失敗して進捗が running のまま残った場合
+
+通常の回収は `running` を拒否する。**操作者が監視プロセスの終了を確認できた場合だけ**、両試験サービスを上記の手順で正常停止し、両方が `Stopped` であることを確認してから、次のコマンドで完了未確認の資料を回収する。CSV は最終 JSON 保存より先に閉じるため、CSV が開けることや時刻の更新が止まったことだけで終了を判断しない。終了を確認できなければ回収を保留する。
+
+```powershell
+.\Export-Soak.ps1 -MeasurementDir $measurement -HubDataDir $hubData `
+    -ChronoDataDir $chronoData -HubDb $hubDb -OutputDir $export -RecoverUnconfirmed
+```
+
+毎回新しい回収先を指定する。CSV に書き手が残っている場合や、回収中に進捗内容の変更を検出した場合は回収を中止する。失敗した回収先は使用しない。JSON と CSV は原本のままコピーされる。最終の CSV 行があっても `completed` には変更せず、原本や回収先に手を加えない。回収時の「完了未確認」と集計時の「監視の完了または予定時間の到達を確認できません」を記録し、正常完了として扱わない。
+
 ## 4. 開発 PC で集計する
 
 リポジトリのルートで実行する。日別 DB の `tstore_groups` で `Read1s` の `group_key` と `period_ms=1000` を照合する。専用コマンドには周期を付けず、各製品の実際のキーを渡す。時刻はすべて UTC epoch ミリ秒。

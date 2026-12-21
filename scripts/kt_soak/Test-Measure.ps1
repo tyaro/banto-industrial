@@ -10,7 +10,9 @@ $mock = @{hub=0; chrono=0; interrupt=$false; mode=''; handle=$null; retries=0}
 function Get-CimInstance($ClassName, $Filter, $OperationTimeoutSec) {
     if ($Filter -eq "Name='SoakHub'") {
         $mock.hub++
-        if ($mock.hub -eq 1 -and $mock.mode) {
+        if ($mock.mode -eq 'final' -and $mock.hub -eq 2) {
+            $mock.handle = [IO.File]::Open("$($params.OutputDir)\measurement.json", 'Open', 'Read', 'ReadWrite')
+        } elseif ($mock.hub -eq 1 -and $mock.mode -and $mock.mode -ne 'final') {
             $path = "$($params.OutputDir)\measurement.json"
             if ($mock.mode -eq 'readonly') {
                 [IO.File]::SetAttributes($path, 'ReadOnly')
@@ -90,7 +92,7 @@ try {
     $mock.interrupt = $false
     $params.DurationSeconds = 1
     $read = Join-Path $PSScriptRoot 'Read-Measurement.ps1'
-    foreach ($mode in 'release','shared','locked','readonly') {
+    foreach ($mode in 'release','shared','locked','readonly','final') {
         $mock.hub = $mock.chrono = $mock.retries = 0
         $mock.mode = $mode
         $params.OutputDir = "$root\$mode"
@@ -107,6 +109,13 @@ try {
         $exclusive = [IO.File]::Open($path, 'Open', 'Read', 'None')
         $exclusive.Dispose()
         $rows = @(Import-Csv "$root\$mode\resources.csv")
+        if ($mode -eq 'final') {
+            Assert-Measure ($failure.HResult -eq 0x80070020 -and $mock.retries -eq 5) '最終保存の再試行上限'
+            Assert-Measure ($meta.status -eq 'running' -and $meta.samples -eq 1 -and $rows.Count -eq 4) '終端CSVと前回のJSON保持'
+            $csvCheck = [IO.File]::Open("$root\$mode\resources.csv", 'Open', 'Read', 'None')
+            $csvCheck.Dispose()
+            continue
+        }
         if ($mode -in 'release','shared') {
             Assert-Measure (!$failure -and $meta.status -eq 'completed' -and $meta.samples -eq 2 -and $rows.Count -eq 4) "完了・重複なし $mode"
         } else {
