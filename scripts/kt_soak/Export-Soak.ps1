@@ -198,4 +198,8 @@ try {
         throw '回収中に進捗が変化しました。終了確認後、新しい回収先でやり直してください。'
     }
 } finally { $source.Dispose() }
-Write-Output "回収が完了しました。公開せず保護して保管してください: $out"
+if ($RecoverUnconfirmed) {
+    Write-Output "測定完了未確認として回収しました。公開せず保護して保管してください: $out"
+} else {
+    Write-Output "回収が完了しました。公開せず保護して保管してください: $out"
+}

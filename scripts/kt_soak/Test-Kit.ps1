@@ -98,8 +98,9 @@ for role, group, offset in (("hub", "grp:1", 100), ("chrono", "grp:2", 600)):
 '@ | python -X utf8 -B - $root
     if ($LASTEXITCODE -or $origins.Count -ne 2) { throw '試験データの生成失敗' }
 
-    & "$PSScriptRoot\Export-Soak.ps1" -MeasurementDir "$root\measure" -HubDataDir "$root\hub" `
-        -ChronoDataDir "$root\chrono" -HubDb "$root\settings.sqlite3" -OutputDir $out
+    $messages = @(& "$PSScriptRoot\Export-Soak.ps1" -MeasurementDir "$root\measure" -HubDataDir "$root\hub" `
+        -ChronoDataDir "$root\chrono" -HubDb "$root\settings.sqlite3" -OutputDir $out)
+    if ($messages[-1] -cne "回収が完了しました。公開せず保護して保管してください: $out") { throw '通常回収の終了表示が不正です。' }
     if ($checks.MockHub -ne 2 -or $checks.MockChrono -ne 2) { throw '回収前後の停止確認不足' }
     $inspect = python -X utf8 -B -m scripts.kt_soak.inspect_run $out
     if ($LASTEXITCODE) { throw '暖機の検査失敗' }
@@ -131,9 +132,10 @@ for role, group, offset in (("hub", "grp:1", 100), ("chrono", "grp:2", 600)):
         $before[$file] = (Get-FileHash -LiteralPath "$root\measure\$file").Hash
     }
     $recovered = "$root\recovered"
-    & "$PSScriptRoot\Export-Soak.ps1" -MeasurementDir "$root\measure" -HubDataDir "$root\hub" `
+    $messages = @(& "$PSScriptRoot\Export-Soak.ps1" -MeasurementDir "$root\measure" -HubDataDir "$root\hub" `
         -ChronoDataDir "$root\chrono" -HubDb "$root\settings.sqlite3" -OutputDir $recovered `
-        -RecoverUnconfirmed -WarningVariable warnings
+        -RecoverUnconfirmed -WarningVariable warnings)
+    if ($messages[-1] -cne "測定完了未確認として回収しました。公開せず保護して保管してください: $recovered") { throw '完了未確認での回収の終了表示が不正です。' }
     Assert-Contains ($warnings -join "`n") @('完了未確認')
     if ($checks.MockHub -ne 4 -or $checks.MockChrono -ne 4) { throw '救済回収前後の停止確認不足' }
     foreach ($folder in "$root\measure",$recovered) {
