@@ -38,6 +38,7 @@ if ($chrono.Name -ne "ChronoGazer_${version}_x64-setup.exe") {
 $files = [ordered]@{
     $hub.Name = $hub.FullName
     $chrono.Name = $chrono.FullName
+    'Start-SoakTask.ps1' = "$PSScriptRoot\Start-SoakTask.ps1"
     'Measure-Soak.ps1' = "$PSScriptRoot\Measure-Soak.ps1"
     'Read-Measurement.ps1' = "$PSScriptRoot\Read-Measurement.ps1"
     'Export-Soak.ps1' = "$PSScriptRoot\Export-Soak.ps1"

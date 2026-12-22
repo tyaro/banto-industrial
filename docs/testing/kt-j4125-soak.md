@@ -43,13 +43,17 @@ $export = 'C:\KT-Soak\export-01'
 
 `Get-Service -Name BantoHub,ChronoGazer` で両方が `Running` であることを確認する。各製品の設定とログで実際の保存先を確認し、§1 の既定パスと異なる場合は実際のフルパスに置き換える。**サービス切替後に両製品とも 2 分以上暖機**し、各製品で 16 点の値・品質と 1 秒周期の記録、日別 DB の作成を確認する。測定前に遅延の境界（ms）を決める。収集予定の基準時刻とグループ ID は製品ごとに控える。
 
+管理者権限でタスクが参照するため、キットは他の一般ユーザーが書き込めないローカル固定ドライブの専用フォルダーへコピーし、ハッシュ照合後にそこで実行する。共有フォルダーから直接起動しない。
+
 ```powershell
-.\Measure-Soak.ps1 -HubService BantoHub -ChronoService ChronoGazer `
+.\Start-SoakTask.ps1 -HubService BantoHub -ChronoService ChronoGazer `
     -HubDataDir $hubData -ChronoDataDir $chronoData -OutputDir $measurement `
     -DurationSeconds 86520 -IntervalSeconds 60
 ```
 
-測定は 24 時間と前後の余裕計 120 秒。ウィンドウを閉じずに終了を待つ。異常・中断時も記録を残し、別の運転とつなぎ合わせない。監視中に設定や時計を変えない。
+測定は 24 時間と前後の余裕計 120 秒。タスクスケジューラに `\Banto-KT-Soak` をトリガーなしで登録し、その場で 1 回起動する。現在の管理者の対話ログオンで Windows 標準の PowerShell 5.1 を使い、パスワードは保存しない。実行上限は測定時間に 1 時間を加えた長さ。既存の同名タスクや測定先には上書きしない。
+
+初回採取が表示されたら起動用の窓や Codex は閉じてよい。**Windows からサインアウトせず、スリープ・再起動・時計変更を避ける**。設定や展開先を変更しない。自動再実行は行わず、異常・中断時も別の運転とつなぎ合わせない。
 
 ### 進捗と異常時の確認
 
@@ -57,7 +61,13 @@ $export = 'C:\KT-Soak\export-01'
 
 ```powershell
 .\Read-Measurement.ps1 -MeasurementDir $measurement
+Get-ScheduledTask -TaskPath '\' -TaskName Banto-KT-Soak | Select-Object State,Actions
+Get-ScheduledTaskInfo -TaskPath '\' -TaskName Banto-KT-Soak | Select-Object LastRunTime,LastTaskResult
 ```
+
+開始から 60 秒後にも採取数と `end_ms` が進み、タスクが Running であることを確認する。初回採取の確認が 30 秒でタイムアウトしても裏で測定が続く場合がある。再起動せず上記の状態と CSV を調べる。`running` のまま更新が止まり、タスクが終了していれば中断扱いとする。
+
+終了後は今回の実行先・開始時刻を照合し、タスクが Ready に戻ったことと終了コードを記録する。正常終了には `LastTaskResult` が 0 であることと §3 の測定結果の両方が必要。監視プロセスの終了を確認後、今回作成したタスクだけを `Unregister-ScheduledTask -TaskPath '\' -TaskName Banto-KT-Soak` で解除する。異常時も測定原本を保持する。
 
 監視側は `measurement.json` の置換で共有違反（`0x80070020`）が発生したときだけ、100 ミリ秒間隔で最大 5 回再試行する。CSV の同じ測定行は再出力しない。再試行で回復した場合も、測定先の `measurement-errors.jsonl` に例外発生日時、処理名、測定数、試行番号、再試行の有無、HResult、メッセージ、スタックを残す。
 
@@ -138,6 +148,7 @@ node --test scripts/kt_soak/config/test-config.mjs
 python -X utf8 -B -m unittest discover -s scripts/soak_report -t .
 python -X utf8 -B -m unittest discover -s scripts/kt_soak -t .
 powershell.exe -NoProfile -File scripts/kt_soak/Test-Measure.ps1
+powershell.exe -NoProfile -File scripts/kt_soak/Test-SoakTask.ps1
 powershell.exe -NoProfile -File scripts/kt_soak/Test-Export.ps1
 powershell.exe -NoProfile -File scripts/kt_soak/Test-Kit.ps1
 ```
