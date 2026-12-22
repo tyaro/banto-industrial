@@ -1058,6 +1058,63 @@ async fn a_new_tag_rebuilds_the_subscription_and_the_same_tags_are_sent_again() 
     server.shutdown().await.unwrap();
 }
 
+/// 同じタグに `bit` のある定義を足す適用は断り、`bit` の無い適用中の警報を巻き込まない（#1620）。
+#[tokio::test(flavor = "multi_thread")]
+async fn mixing_a_word_bit_into_a_running_alarms_tag_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    definitions::seed(
+        dir.path(),
+        "hub-a",
+        "project-a",
+        1,
+        &json!([bit("alarm-1", "T1")]),
+    )
+    .await
+    .unwrap();
+    // 0/1 を持つ整数のタグ。
+    let word = |v: f64| TagReading {
+        data_type: "u16".into(),
+        ..reading("T1", v)
+    };
+    let (feed, rx) = watch::channel(up(vec![word(0.0)]));
+    let factory: HubLinkFactory = Arc::new(move |_: &BTreeSet<String>| {
+        Ok::<_, HubLinkError>(HubLink::new(rx.clone(), Arc::new(Probe)))
+    });
+    let server = start_with_hub_links(config(dir.path()), factory)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (_admin, eng) = users(&server).await;
+    eventually(addr, &eng, |s| {
+        s["engine"]["state"] == "running" && display_of(s, "alarm-1").as_deref() == Some("normal")
+    })
+    .await;
+    let before = call(addr, "GET", PATH, &eng, &[], None).await;
+    let etag = before.etag().unwrap();
+
+    let mut with_bit = bit("alarm-2", "T1");
+    with_bit["source"]["bit"] = json!(0);
+    let list = json!([bit("alarm-1", "T1"), with_bit]);
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "invalid_definitions");
+    assert_eq!(reply.body["problems"][0]["index"], 1);
+    assert_eq!(reply.body["problems"][0]["field"], "source.bit");
+    assert_eq!(reply.body["problems"][0]["code"], "conflict");
+
+    let after = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(after.etag().unwrap(), etag);
+    assert_eq!(after.body, before.body);
+
+    // 適用中の警報はそのまま発報できる。
+    feed.send(up(vec![word(1.0)])).unwrap();
+    eventually(addr, &eng, |s| {
+        display_of(s, "alarm-1").as_deref() == Some("active_unacked")
+    })
+    .await;
+    server.shutdown().await.unwrap();
+}
+
 /// 照合（`hub_id` の応答）を `open` が真になるまで返さない口。
 struct GatedProbe(watch::Receiver<bool>);
 

@@ -376,6 +376,8 @@ pub fn referenced_tags(specs: &BTreeMap<String, ConditionSpec>) -> BTreeSet<Stri
 }
 
 /// 使う定義が全部、ビット番号の無い警報ビットのタグ（0/1 の整数を bool にしてよいタグ）。
+/// ビット番号ありとなしの混在は適用の検査で断る（[`crate::definitions::parse_definitions`]）。
+/// ここで混在を数のまま渡すのは、守りの二重化。
 pub fn bit_only_tags(specs: &BTreeMap<String, ConditionSpec>) -> BTreeSet<String> {
     let mut bit = BTreeSet::new();
     let mut other = BTreeSet::new();

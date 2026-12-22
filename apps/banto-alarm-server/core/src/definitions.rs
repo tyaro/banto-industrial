@@ -25,6 +25,8 @@
 //!   無ければ `manual`。
 //! - `source.bit`（任意、0〜31 の整数）はワード（整数）タグのビット番号（#1620。0 が最下位）。
 //!   無ければ bit タグ（または 0/1 の整数）そのもの。`null` は「無い」と読まずに断る。
+//!   有効な定義どうしで、同じタグを `bit` ありとなしの両方で使う列は断る（`conflict`。
+//!   混ざると `bit` の無い側が 0/1 の整数を読めず、黙って評価不能になる）。
 //! - `source.kind` は `bit`（警報ビット）だけを受ける。`threshold`（上下限）は形として
 //!   読めるが、第 1 段階の受入の外なので `unsupported` で断る（U6）。
 //! - `enabled: false` の定義は判定しない（適用済みの写しには残る）。
@@ -105,7 +107,7 @@ pub struct Problem {
     /// 欄（`source.tag` のように点で区切る。定義そのものなら空）。
     pub field: String,
     /// 種類: `not_object`・`missing`・`invalid_type`・`empty`・`too_long`・`duplicate`・
-    /// `unknown_field`・`invalid_value`・`out_of_range`・`unsupported`。
+    /// `unknown_field`・`invalid_value`・`out_of_range`・`unsupported`・`conflict`。
     pub code: &'static str,
     pub message: String,
 }
@@ -253,6 +255,8 @@ pub fn parse_definitions(values: &[Value]) -> Result<Vec<Definition>, Vec<Proble
     let mut problems = Vec::new();
     let mut definitions = Vec::new();
     let mut ids = BTreeSet::new();
+    // `definitions` と同じ並びの、定義の列の中の位置。
+    let mut indexes = Vec::new();
     for (index, value) in values.iter().enumerate() {
         let mut reader = Reader {
             index,
@@ -264,13 +268,49 @@ pub fn parse_definitions(values: &[Value]) -> Result<Vec<Definition>, Vec<Proble
                 reader.problem("id", "duplicate", "警報の id が重複しています");
             } else {
                 definitions.push(definition);
+                indexes.push(index);
             }
         }
     }
+    check_mixed_bits(&definitions, &indexes, &mut problems);
     if problems.is_empty() {
         Ok(definitions)
     } else {
         Err(problems)
+    }
+}
+
+/// 有効な定義どうしで、同じタグを `source.bit` ありとなしの両方で使っていたら、ある側の
+/// 各定義に `conflict` を足す。件数が多いので、タグごとの map で 1 回ずつなめる。
+fn check_mixed_bits(definitions: &[Definition], indexes: &[usize], problems: &mut Vec<Problem>) {
+    // タグ → `bit` の無い最初の定義の id。
+    let mut plain: BTreeMap<&str, &str> = BTreeMap::new();
+    for definition in definitions.iter().filter(|d| d.enabled) {
+        if let Source::Bit { tag, bit: None, .. } = &definition.spec.source {
+            plain.entry(tag).or_insert(&definition.id);
+        }
+    }
+    for (definition, &index) in definitions.iter().zip(indexes) {
+        if !definition.enabled {
+            continue;
+        }
+        let Source::Bit {
+            tag, bit: Some(_), ..
+        } = &definition.spec.source
+        else {
+            continue;
+        };
+        if let Some(other) = plain.get(tag.as_str()) {
+            problems.push(Problem {
+                index,
+                id: Some(definition.id.clone()),
+                field: "source.bit".into(),
+                code: "conflict",
+                message: format!(
+                    "同じタグを bit の無い警報「{other}」でも使っています。同じタグではビット番号の指定をそろえてください（全部の定義に source.bit を指定するか、全部で省く）"
+                ),
+            });
+        }
     }
 }
 
@@ -897,6 +937,59 @@ mod tests {
                 .collect();
             assert_eq!(summary, [("source.bit", code)], "{bit}");
         }
+    }
+
+    #[test]
+    fn enabled_definitions_must_not_mix_a_tag_with_and_without_a_bit() {
+        let definition = |id: &str, tag: &str, number: Option<u8>, enabled: bool| {
+            let mut value = bit(id, tag);
+            value["enabled"] = json!(enabled);
+            if let Some(number) = number {
+                value["source"]["bit"] = json!(number);
+            }
+            value
+        };
+        let parse = |list: Vec<Value>| parse_definitions(&list);
+
+        let problems = parse(vec![
+            definition("b0", "W", Some(0), true),
+            definition("plain", "W", None, true),
+            definition("b1", "W", Some(1), true),
+        ])
+        .unwrap_err();
+        let summary: Vec<(usize, Option<&str>, &str, &str)> = problems
+            .iter()
+            .map(|p| (p.index, p.id.as_deref(), p.field.as_str(), p.code))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (0, Some("b0"), "source.bit", "conflict"),
+                (2, Some("b1"), "source.bit", "conflict"),
+            ]
+        );
+        assert!(problems.iter().all(|p| p.message.contains("「plain」")));
+
+        // どちらかが無効なら通る。
+        for (plain, with_bit) in [(false, true), (true, false)] {
+            assert!(parse(vec![
+                definition("plain", "W", None, plain),
+                definition("b0", "W", Some(0), with_bit),
+            ])
+            .is_ok());
+        }
+        // 全部 bit ありなら通る。
+        assert!(parse(vec![
+            definition("b0", "W", Some(0), true),
+            definition("b1", "W", Some(1), true),
+        ])
+        .is_ok());
+        // 別のタグなら通る。
+        assert!(parse(vec![
+            definition("plain", "T", None, true),
+            definition("b0", "W", Some(0), true),
+        ])
+        .is_ok());
     }
 
     #[test]
