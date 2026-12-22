@@ -62,6 +62,7 @@ pub enum Input {
     /// （host の利用者の id。分からなければ `None`）、`account_uid` は使い回さないアカウントの
     /// 識別子（host の DB を戻して id の採番が戻っても別人と重ならない物。分からなければ
     /// `None`）。SCADA 経由では account_id・account_uid を空にし、申告を actor_* に分ける。
+    /// `request_id` は送った側が要求に付けた ID（記録するだけで、判定には使わない）。
     Ack {
         condition: String,
         occurrence: String,
@@ -74,6 +75,7 @@ pub enum Input {
         actor_terminal: Option<String>,
         actor_api_key_id: Option<i64>,
         actor_api_key_label: Option<String>,
+        request_id: Option<String>,
     },
     /// Engine 単位の評価不能の始まり（`Some`）・終わり（`None`）。
     EngineAvailability {
@@ -149,6 +151,9 @@ pub enum EventKind {
         actor_api_key_id: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         actor_api_key_label: Option<String>,
+        /// 確認した要求に送った側が付けた ID（[`Input::Ack`] の物）。`None` は指定なし。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     AutoAcked,
     UnavailableStarted {
@@ -432,6 +437,7 @@ impl Engine {
                 actor_terminal,
                 actor_api_key_id,
                 actor_api_key_label,
+                request_id,
             } => {
                 let outcome = match settled(&next, condition) {
                     None => AckOutcome::NotFound,
@@ -450,6 +456,7 @@ impl Engine {
                                 actor_terminal: actor_terminal.clone(),
                                 actor_api_key_id: *actor_api_key_id,
                                 actor_api_key_label: actor_api_key_label.clone(),
+                                request_id: request_id.clone(),
                             },
                         );
                         next.insert(condition.clone(), Some(state));

@@ -251,6 +251,7 @@ async fn the_engine_runs_from_the_input_and_is_restored_after_a_restart() {
             terminal: None,
         }
         .into(),
+        request_id: None,
     };
     assert_eq!(
         input.request(ack(recurrence + 1)).await.unwrap(),

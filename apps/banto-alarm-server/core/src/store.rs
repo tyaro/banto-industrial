@@ -213,6 +213,7 @@ pub async fn write_apply(
         actor_terminal: None,
         actor_api_key_id: None,
         actor_api_key_label: None,
+        request_id: None,
         project_id: Some(current.project_id.to_owned()),
         project_revision: Some(revision_i64(current.revision)?),
         detail: applied_detail,
@@ -338,8 +339,8 @@ async fn write_states_and_events(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
              actor_account_uid, actor_source, actor_scada_id, actor_terminal, actor_api_key_id, \
-             actor_api_key_label, project_id, project_revision, detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             actor_api_key_label, project_id, project_revision, detail, request_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -363,6 +364,7 @@ async fn write_states_and_events(
         .bind(&row.project_id)
         .bind(row.project_revision)
         .bind(row.detail.to_string())
+        .bind(&row.request_id)
         .execute(&mut **tx)
         .await?;
         row.seq = inserted.last_insert_rowid();
@@ -399,6 +401,8 @@ pub struct StoredEvent {
     pub actor_terminal: Option<String>,
     pub actor_api_key_id: Option<i64>,
     pub actor_api_key_label: Option<String>,
+    /// 確認の要求に送った側が付けた ID。`None` は指定なしか、確認以外の出来事。
+    pub request_id: Option<String>,
     /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
     /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
     /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
@@ -469,6 +473,7 @@ impl StoredEvent {
             actor_terminal: None,
             actor_api_key_id: None,
             actor_api_key_label: None,
+            request_id: None,
             project_id: None,
             project_revision: None,
             detail,
@@ -482,6 +487,7 @@ impl StoredEvent {
             actor_terminal,
             actor_api_key_id,
             actor_api_key_label,
+            request_id,
         } = &event.kind
         {
             row.actor = Some(user.clone());
@@ -492,6 +498,7 @@ impl StoredEvent {
             row.actor_terminal = actor_terminal.clone();
             row.actor_api_key_id = *actor_api_key_id;
             row.actor_api_key_label = actor_api_key_label.clone();
+            row.request_id = request_id.clone();
         }
         Ok(row)
     }
@@ -633,6 +640,8 @@ pub struct HistoryEvent {
     pub actor_terminal: Option<String>,
     pub actor_api_key_id: Option<i64>,
     pub actor_api_key_label: Option<String>,
+    /// 確認の要求に送った側が付けた ID。`None` は指定なしか、確認以外の出来事。
+    pub request_id: Option<String>,
     /// このイベントが属する Project の id（[`EventProject`]。設計 §6「P5b で決めたこと」）。
     /// 警報の id は Project の中でだけ一意なので、警報ごとの履歴では所属をこの欄で判定する。
     /// `None` は所属なし（未適用の間）か不明（0107 より前の行。今の Project で埋めない）。
@@ -649,7 +658,7 @@ macro_rules! event_columns {
         "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
          occurrence, recurrence, value, quality, actor, actor_account_id, actor_account_uid, \
          actor_source, actor_scada_id, actor_terminal, actor_api_key_id, actor_api_key_label, \
-         project_id, project_revision, detail"
+         project_id, project_revision, detail, request_id"
     };
 }
 
@@ -678,10 +687,66 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
         actor_terminal: row.try_get("actor_terminal")?,
         actor_api_key_id: row.try_get("actor_api_key_id")?,
         actor_api_key_label: row.try_get("actor_api_key_label")?,
+        request_id: row.try_get("request_id")?,
         project_id: row.try_get("project_id")?,
         project_revision: row.try_get("project_revision")?,
         detail: serde_json::from_str(&detail)?,
     })
+}
+
+/// ある回を確認したイベント（ACK の口の結果の `acknowledgement`。#1620）。欄の名前と中身は
+/// `events` の列と同じ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Acknowledgement {
+    pub event_id: String,
+    pub seq: i64,
+    pub wall_time_ms: i64,
+    /// `acked` か `autoAcked`。
+    pub kind: String,
+    pub actor: Option<String>,
+    pub actor_source: Option<String>,
+    pub actor_scada_id: Option<String>,
+    pub actor_terminal: Option<String>,
+    pub request_id: Option<String>,
+}
+
+// `kind IN (…)` は 0109 の部分索引の WHERE と同じ式にする（違うと索引が使われず全件を読む）。
+const ACKNOWLEDGEMENT_SQL: &str =
+    "SELECT event_id, seq, wall_time_ms, kind, actor, actor_source, actor_scada_id, \
+     actor_terminal, request_id FROM events \
+     WHERE kind IN ('acked','autoAcked') AND occurrence = ? AND recurrence = ? \
+     AND hub_id = ? AND alarm_id = ? ORDER BY seq LIMIT 1";
+
+/// 回（`occurrence`・`recurrence`）を確認したイベントを読む。無ければ `None`。
+pub async fn read_acknowledgement(
+    pool: &SqlitePool,
+    hub_id: &str,
+    alarm_id: &str,
+    occurrence: &str,
+    recurrence: u32,
+) -> Result<Option<Acknowledgement>, StoreError> {
+    use sqlx::Row;
+    let row = sqlx::query(ACKNOWLEDGEMENT_SQL)
+        .bind(occurrence)
+        .bind(i64::from(recurrence))
+        .bind(hub_id)
+        .bind(alarm_id)
+        .fetch_optional(pool)
+        .await?;
+    row.map(|row| {
+        Ok(Acknowledgement {
+            event_id: row.try_get("event_id")?,
+            seq: row.try_get("seq")?,
+            wall_time_ms: row.try_get("wall_time_ms")?,
+            kind: row.try_get("kind")?,
+            actor: row.try_get("actor")?,
+            actor_source: row.try_get("actor_source")?,
+            actor_scada_id: row.try_get("actor_scada_id")?,
+            actor_terminal: row.try_get("actor_terminal")?,
+            request_id: row.try_get("request_id")?,
+        })
+    })
+    .transpose()
 }
 
 /// 履歴の口（新しい順）の絞り込み。どれも `None`（空）なら絞らない。
@@ -959,6 +1024,7 @@ mod tests {
                 actor_terminal: None,
                 actor_api_key_id: None,
                 actor_api_key_label: None,
+                request_id: None,
             },
             EventKind::AutoAcked,
             EventKind::UnavailableStarted {
@@ -1061,6 +1127,76 @@ mod tests {
                     && event.actor_terminal.is_none()
             );
         }
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_0109_keeps_previous_events_without_a_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = banto_storage::connect_sqlite(dir.path().join(DB_FILE_NAME))
+            .await
+            .unwrap();
+        let mut previous = sqlx::migrate!("./migrations-joiner-sqlite");
+        previous.migrations = previous
+            .iter()
+            .filter(|m| m.version < 109)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        previous.run(&pool).await.unwrap();
+        history_id(&pool).await.unwrap();
+        sqlx::query("INSERT INTO events (event_id,wall_time_ms,source,hub_id,kind,alarm_id,occurrence,recurrence,actor,actor_source,detail) VALUES ('old',1,'alarmServer','hub-a','acked','alarm-1','run',0,'op1','session','{}')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let pool = open(dir.path()).await.unwrap();
+        let page = read_history(&pool, &HistoryFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_id, "old");
+        assert!(page.events[0].request_id.is_none());
+        let found = read_acknowledgement(&pool, "hub-a", "alarm-1", "run", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.actor.as_deref(), Some("op1"));
+        assert!(found.request_id.is_none());
+        assert!(read_acknowledgement(&pool, "hub-b", "alarm-1", "run", 0)
+            .await
+            .unwrap()
+            .is_none());
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_acknowledgement_lookup_uses_the_partial_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(dir.path()).await.unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {ACKNOWLEDGEMENT_SQL}");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind("run")
+            .bind(0_i64)
+            .bind("hub-a")
+            .bind("alarm-1")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let plan: Vec<String> = rows
+            .iter()
+            .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|step| step.contains(
+                "SEARCH events USING INDEX events_ack_occurrence (occurrence=? AND recurrence=?)"
+            )),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN")),
+            "{plan:?}"
+        );
         pool.close().await;
     }
 
