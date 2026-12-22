@@ -2277,3 +2277,303 @@ async fn the_history_of_one_alarm_id_tells_the_projects_apart_across_a_takeover(
     pool.close().await;
     assert_eq!(legacy, (None, None));
 }
+
+// ---- 分類キー（labels、#1620） ----
+
+fn labelled(id: &str, tag: &str, labels: Value) -> Value {
+    let mut definition = bit(id, tag);
+    definition["labels"] = labels;
+    definition
+}
+
+async fn feed(server: &RunningServer, tag: &str, value: bool) {
+    let input = server.input().unwrap();
+    input
+        .request(bit_value(input.subscription(), tag, value))
+        .await
+        .unwrap();
+}
+
+async fn connect_hub(server: &RunningServer) {
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::connection(
+            input.subscription(),
+            HubConnection::Live,
+        ))
+        .await
+        .unwrap();
+}
+
+/// 履歴の全部（古い順）の (種類, 警報の id, labels)。
+async fn labels_of(addr: SocketAddr, token: &str) -> Vec<(String, Value, Value)> {
+    let page = history_of(addr, token, "limit=1000").await;
+    let mut rows: Vec<_> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_owned(),
+                e["alarm_id"].clone(),
+                e["labels"].clone(),
+            )
+        })
+        .collect();
+    rows.reverse();
+    rows
+}
+
+/// 警報 `id` の種類 `kind` のイベントの labels（古い順）。
+fn labels_for(rows: &[(String, Value, Value)], kind: &str, id: &str) -> Vec<Value> {
+    rows.iter()
+        .filter(|(k, alarm, _)| k == kind && alarm == id)
+        .map(|(.., labels)| labels.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_and_snapshot_are_filtered_by_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let list = json!([
+        labelled(
+            "alarm-1",
+            "T1",
+            json!({ "process": "pretreat", "equipment": "A-01" })
+        ),
+        labelled(
+            "alarm-2",
+            "T2",
+            json!({ "process": "pretreat", "equipment": "B,02" })
+        ),
+        labelled("alarm-3", "T3", json!({ "process": "焼成" })),
+        bit("alarm-4", "T4"),
+    ]);
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    connect_hub(&server).await;
+    let now_ms = || std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+    let started = now_ms() - 60_000;
+    for tag in ["T1", "T2", "T3", "T4"] {
+        feed(&server, tag, true).await;
+    }
+    feed(&server, "T1", false).await;
+
+    let range = format!("from={started}&to={}", now_ms() + 60_000);
+    let ids = |page: &Value| -> Vec<String> {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["alarm_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let pretreat = history_of(addr, &eng, &format!("label.process=pretreat&{range}")).await;
+    assert_eq!(
+        ids(&pretreat),
+        ["alarm-1", "alarm-2", "alarm-1"],
+        "{pretreat}"
+    );
+    let seqs: Vec<i64> = pretreat["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] > w[1]), "{seqs:?}");
+    // 同じキーは OR、別のキーは AND。値は URL デコードの後の完全一致（カンマは区切らない）。
+    let or = history_of(
+        addr,
+        &eng,
+        "label.process=pretreat&label.process=%E7%84%BC%E6%88%90",
+    )
+    .await;
+    assert_eq!(ids(&or), ["alarm-1", "alarm-3", "alarm-2", "alarm-1"]);
+    let and = history_of(addr, &eng, "label.process=pretreat&label.equipment=B%2C02").await;
+    assert_eq!(ids(&and), ["alarm-2"]);
+    // limit=1 で続きを辿っても欠けと重なりが無い。
+    let mut walked = Vec::new();
+    let mut query = "label.process=pretreat&limit=1".to_owned();
+    loop {
+        let page = history_of(addr, &eng, &query).await;
+        walked.extend(
+            page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["seq"].as_i64().unwrap()),
+        );
+        let Some(before) = page["next_before"].as_i64() else {
+            break;
+        };
+        query = format!("label.process=pretreat&limit=1&before={before}");
+    }
+    assert_eq!(walked, seqs);
+    for none in [
+        "label.process=pre".to_owned(),
+        "label.Process=pretreat".to_owned(),
+        "label.nothing=x".to_owned(),
+        format!("label.process=pretreat&to={started}"),
+    ] {
+        let page = history_of(addr, &eng, &none).await;
+        assert_eq!(page["events"], json!([]), "{none}");
+        assert_eq!(page["next_before"], Value::Null, "{none}");
+    }
+
+    // snapshot は conditions だけが減る。
+    let all = snapshot(addr, &eng).await;
+    assert_eq!(condition(&all, "alarm-4").unwrap()["labels"], json!({}));
+    let filtered = async |query: &str| {
+        let path = format!("{}?{query}", alarms::SNAPSHOT_PATH);
+        let reply = call(addr, "GET", &path, &eng, &[], None).await;
+        assert_eq!(reply.code, 200, "{query}: {}", reply.body);
+        reply.body
+    };
+    let one = filtered("label.equipment=B%2C02").await;
+    assert_eq!(
+        one["conditions"],
+        json!([condition(&all, "alarm-2").unwrap()])
+    );
+    for field in ["seq", "version", "engine", "applied"] {
+        assert_eq!(one[field], all[field], "{field}");
+    }
+    let or = filtered("label.equipment=A-01&label.equipment=B%2C02").await;
+    assert_eq!(or["conditions"].as_array().unwrap().len(), 2);
+    let none = filtered("label.equipment=A-01&label.process=%E7%84%BC%E6%88%90").await;
+    assert_eq!(none["conditions"], json!([]));
+
+    // 断る形。
+    let sixty_four = vec!["label.a=b"; 64].join("&");
+    history_of(addr, &eng, &sixty_four).await;
+    filtered(&sixty_four).await;
+    let bad = [
+        "label.=x".to_owned(),
+        "label.1a=x".to_owned(),
+        "label.a.b=x".to_owned(),
+        "label.a=".to_owned(),
+        "label.a".to_owned(),
+        format!("label.a={}", "x".repeat(65)),
+        format!("{sixty_four}&label.a=b"),
+        "label=x".to_owned(),
+        "proces=x".to_owned(),
+    ];
+    for path in [alarms::SNAPSHOT_PATH, "/api/v1/alarms/history"] {
+        for query in &bad {
+            let reply = call(addr, "GET", &format!("{path}?{query}"), &eng, &[], None).await;
+            assert_eq!(reply.code, 400, "{path}?{query}");
+        }
+    }
+    // snapshot は label. のほかの欄を受けない。history の欄の重複と、追いつきの絞り込みは 400。
+    for path in [
+        format!("{}?alarm=alarm-1", alarms::SNAPSHOT_PATH),
+        "/api/v1/alarms/history?alarm=a&alarm=b&label.a=b".to_owned(),
+        "/api/v1/alarms/events?label.process=pretreat".to_owned(),
+    ] {
+        let reply = call(addr, "GET", &path, &eng, &[], None).await;
+        assert_eq!(reply.code, 400, "{path}");
+    }
+    // 追いつきの口にも labels が出る。
+    let reply = call(addr, "GET", "/api/v1/alarms/events", &eng, &[], None).await;
+    let events = reply.body["events"].as_array().unwrap();
+    for event in events {
+        let expected = match event["alarm_id"].as_str() {
+            Some("alarm-3") => json!({ "process": "焼成" }),
+            Some("alarm-4") => json!({}),
+            Some(_) => continue,
+            None => Value::Null,
+        };
+        assert_eq!(event.get("labels"), Some(&expected), "{event}");
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_keep_the_labels_they_were_written_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let v = |n: u32| json!({ "v": n.to_string() });
+    let list = |one: u32, two: u32, active_when: bool| {
+        let mut list = json!([
+            labelled("alarm-1", "T1", v(one)),
+            labelled("alarm-2", "T2", v(two)),
+        ]);
+        list[0]["source"]["activeWhen"] = json!(active_when);
+        list
+    };
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list(1, 1, true))).await;
+    let etag = reply.etag().unwrap();
+    connect_hub(&server).await;
+    feed(&server, "T1", true).await;
+    feed(&server, "T2", true).await;
+    let round = condition(&snapshot(addr, &eng).await, "alarm-1").unwrap()["occurrence"].clone();
+
+    // labels だけの変更: 回は続き、displayChanged に入る。
+    let next = body("project-a", 2, &list(2, 2, true));
+    let reply = put(addr, &eng, if_match(&etag), &next).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["display_changed"], json!(["alarm-1", "alarm-2"]));
+    assert_eq!(reply.body["ended"], json!([]));
+    let etag = reply.etag().unwrap();
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(condition(&snap, "alarm-1").unwrap()["occurrence"], round);
+    assert_eq!(condition(&snap, "alarm-1").unwrap()["labels"], v(2));
+    feed(&server, "T1", false).await;
+    let ack = json!({ "items": [{ "id": "alarm-1", "occurrence": round, "recurrence": 0 }] });
+    let reply = call(addr, "POST", "/api/v1/alarms/ack", &eng, &[], Some(&ack)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let rows = labels_of(addr, &eng).await;
+    assert_eq!(labels_for(&rows, "occurred", "alarm-1"), [v(1)]);
+    assert_eq!(labels_for(&rows, "returned", "alarm-1"), [v(2)]);
+    assert_eq!(labels_for(&rows, "acked", "alarm-1"), [v(2)]);
+    assert!(rows
+        .iter()
+        .filter(|(_, alarm, _)| alarm.is_null())
+        .all(|(.., labels)| labels.is_null()));
+
+    // 再起動の後のイベントにも付く。
+    server.shutdown().await.unwrap();
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let eng = login(addr, "eng", "eng-password-1").await;
+    connect_hub(&server).await;
+    feed(&server, "T1", true).await;
+    let rows = labels_of(addr, &eng).await;
+    assert_eq!(labels_for(&rows, "occurred", "alarm-1"), [v(1), v(2)]);
+
+    // 評価に関わる変更（alarm-1）・削除（alarm-2）と同時なら、ended は適用の前の値。
+    let only_one = json!([list(3, 3, false)[0].clone()]);
+    let reply = put(
+        addr,
+        &eng,
+        if_match(&etag),
+        &body("project-a", 3, &only_one),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(reply.body["ended"], json!(["alarm-1", "alarm-2"]));
+    let etag = reply.etag().unwrap();
+    let rows = labels_of(addr, &eng).await;
+    assert_eq!(labels_for(&rows, "ended", "alarm-1"), [v(2)]);
+    assert_eq!(labels_for(&rows, "ended", "alarm-2"), [v(2)]);
+
+    // 別の Project への引き継ぎも、前の回は旧い Project の値。
+    connect_hub(&server).await;
+    feed(&server, "T1", false).await;
+    let reply = takeover(
+        addr,
+        &eng,
+        &[if_match(&etag)],
+        &takeover_body("project-a", "project-b", 1, &list(4, 4, false)),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    connect_hub(&server).await;
+    feed(&server, "T1", false).await;
+    let rows = labels_of(addr, &eng).await;
+    assert_eq!(labels_for(&rows, "ended", "alarm-1"), [v(2), v(3)]);
+    assert_eq!(labels_for(&rows, "occurred", "alarm-1").last(), Some(&v(4)));
+    server.shutdown().await.unwrap();
+}

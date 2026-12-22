@@ -5,7 +5,8 @@
 //! `migrations-joiner-sqlite/` の 1 組だけを当てる（共通認証 I3）。
 //!
 //! `0001`〜`0006` は banto `apps/admin-template/core/migrations-joiner-sqlite/` と同じ。
-//! 利用者の表は持たない。`0101`〜`0107` は以前の警報サーバーの業務の表の写し。0108 は SCADA の ACK の記録。
+//! 利用者の表は持たない。`0101`〜`0107` は以前の警報サーバーの業務の表の写し。0108 は SCADA の ACK の記録、0109 は確認の
+//! 要求 ID、0110 はイベントの分類キー（`events.labels`、#1620。書いた時点の定義の値）。
 //! `migrations-sqlite/` は旧版の DB を再現する試験にだけ残す。旧版の DB は変換せず、
 //! 別のデータフォルダで新規に始める。
 //!
@@ -31,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::definitions::DisplayInfo;
 use banto_alarm::{Event, EventKind, LastState, Unavailable};
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -93,6 +95,8 @@ pub async fn load_condition_states(
 /// - `events`: Engine が返した順のまま（`events.seq` がその順になる）。
 /// - `project`: このイベントが属する Project（書く時点で適用されている版。未適用なら `None`。
 ///   [`EventProject`]）。
+/// - `display`: 判定している定義の表示の情報。警報のイベントに、その時点の分類キー
+///   （`events.labels`）を写す（定義に無ければ NULL）。
 /// - `while_unavailable`: Engine 単位の評価不能（通信断など）が明けてから、または condition
 ///   単位の評価不能（PLC の通信断の stale など、P6a）に入ってから、まだ最初に判定できる値
 ///   （とその値で始まった待ち）で判定し直していない condition（P3b、設計 §3.2
@@ -103,19 +107,21 @@ pub async fn load_condition_states(
 /// 書く前にイベントの id（UUID v7）を全部作り、乱数が取れなければ何も書かない。
 /// 戻り値は実際に DB へ書いたか（差分が無ければ DB に触れず `None`）と、書いたイベント
 /// （通番つき。P4b の配信が送る。[`StoredEvent`]）。
+#[allow(clippy::too_many_arguments)]
 pub async fn write_transition(
     pool: &SqlitePool,
     hub_id: &str,
     states: &[(String, Option<LastState>)],
     events: &[Event],
     project: Option<EventProject<'_>>,
+    display: &BTreeMap<String, DisplayInfo>,
     while_unavailable: &BTreeSet<String>,
     updated_at_ms: i64,
 ) -> Result<Option<Vec<StoredEvent>>, StoreError> {
     if states.is_empty() && events.is_empty() {
         return Ok(None);
     }
-    let mut rows = event_rows(events, project, while_unavailable)?;
+    let mut rows = event_rows(events, project, display, while_unavailable)?;
     let states_json = states_json(states)?;
     // 読んでから書く文は無いが、Hub の sink と同じく書き込みのロックを最初に取る。
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -171,13 +177,18 @@ pub struct AppliedWrite<'a> {
 ///   未適用なら `None`）。引き継ぎでは旧い Project。
 /// - `boundary_events`: 購読の世代を切り替える未接続のイベント。新しい購読の世代の始まりなので
 ///   新しい版（`applied`）。
-/// - 適用のイベント: 新しい版。
+/// - 適用のイベント: 新しい版（分類キーは NULL）。
+///
+/// 分類キー（`events.labels`）も同じ分け方で、`ending_events` は適用の前の定義
+/// （`previous_display`）、`boundary_events` は新しい定義（`display`）の値を写す。
 #[allow(clippy::too_many_arguments)]
 pub async fn write_apply(
     pool: &SqlitePool,
     hub_id: &str,
     applied: &AppliedWrite<'_>,
     previous: Option<EventProject<'_>>,
+    previous_display: &BTreeMap<String, DisplayInfo>,
+    display: &BTreeMap<String, DisplayInfo>,
     states: &[(String, Option<LastState>)],
     ending_events: &[Event],
     boundary_events: &[Event],
@@ -188,10 +199,11 @@ pub async fn write_apply(
         project_id: applied.project_id,
         revision: applied.revision,
     };
-    let mut rows = event_rows(ending_events, previous, while_unavailable)?;
+    let mut rows = event_rows(ending_events, previous, previous_display, while_unavailable)?;
     rows.extend(event_rows(
         boundary_events,
         Some(current),
+        display,
         while_unavailable,
     )?);
     rows.push(StoredEvent {
@@ -216,6 +228,7 @@ pub async fn write_apply(
         request_id: None,
         project_id: Some(current.project_id.to_owned()),
         project_revision: Some(revision_i64(current.revision)?),
+        labels: None,
         detail: applied_detail,
     });
     let states_json = states_json(states)?;
@@ -268,6 +281,7 @@ fn revision_i64(revision: u64) -> Result<i64, StoreError> {
 fn event_rows(
     events: &[Event],
     project: Option<EventProject<'_>>,
+    display: &BTreeMap<String, DisplayInfo>,
     while_unavailable: &BTreeSet<String>,
 ) -> Result<Vec<StoredEvent>, StoreError> {
     let revision = project
@@ -283,6 +297,11 @@ fn event_rows(
         let mut row = StoredEvent::new(id, event, marked)?;
         row.project_id = project.map(|project| project.project_id.to_owned());
         row.project_revision = revision;
+        row.labels = event
+            .condition
+            .as_ref()
+            .and_then(|condition| display.get(condition))
+            .map(|display| display.labels.clone());
         rows.push(row);
     }
     Ok(rows)
@@ -339,8 +358,8 @@ async fn write_states_and_events(
             "INSERT INTO events (event_id, wall_time_ms, observed_time_ms, source, hub_id, \
              kind, alarm_id, occurrence, recurrence, value, quality, actor, actor_account_id, \
              actor_account_uid, actor_source, actor_scada_id, actor_terminal, actor_api_key_id, \
-             actor_api_key_label, project_id, project_revision, detail, request_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             actor_api_key_label, project_id, project_revision, detail, request_id, labels) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.event_id)
         .bind(row.wall_time_ms)
@@ -365,6 +384,7 @@ async fn write_states_and_events(
         .bind(row.project_revision)
         .bind(row.detail.to_string())
         .bind(&row.request_id)
+        .bind(row.labels.as_ref().map(serde_json::to_string).transpose()?)
         .execute(&mut **tx)
         .await?;
         row.seq = inserted.last_insert_rowid();
@@ -409,6 +429,9 @@ pub struct StoredEvent {
     pub project_id: Option<String>,
     /// このイベントが起きたときに判定していた定義の revision（`project_id` と同じく `None` あり）。
     pub project_revision: Option<i64>,
+    /// このイベントを書いた時点で判定していた定義の分類キー（#1620）。分類キーの無い定義は
+    /// 空。`None` は警報でない出来事・表示の情報が無い・0110 より前の行（今の定義で埋めない）。
+    pub labels: Option<BTreeMap<String, String>>,
     pub detail: serde_json::Value,
 }
 
@@ -476,6 +499,7 @@ impl StoredEvent {
             request_id: None,
             project_id: None,
             project_revision: None,
+            labels: None,
             detail,
         };
         if let EventKind::Acked {
@@ -648,6 +672,9 @@ pub struct HistoryEvent {
     pub project_id: Option<String>,
     /// このイベントが起きたときに判定していた定義の revision（`project_id` と同じく `None` あり）。
     pub project_revision: Option<i64>,
+    /// このイベントを書いた時点で判定していた定義の分類キー（#1620）。分類キーの無い定義は
+    /// 空。`None` は警報でない出来事・表示の情報が無い・0110 より前の行（今の定義で埋めない）。
+    pub labels: Option<BTreeMap<String, String>>,
     pub detail: serde_json::Value,
 }
 
@@ -658,7 +685,7 @@ macro_rules! event_columns {
         "seq, event_id, wall_time_ms, observed_time_ms, source, hub_id, kind, alarm_id, \
          occurrence, recurrence, value, quality, actor, actor_account_id, actor_account_uid, \
          actor_source, actor_scada_id, actor_terminal, actor_api_key_id, actor_api_key_label, \
-         project_id, project_revision, detail, request_id"
+         project_id, project_revision, detail, request_id, labels"
     };
 }
 
@@ -666,6 +693,7 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
     use sqlx::Row;
     let value: Option<String> = row.try_get("value")?;
     let detail: String = row.try_get("detail")?;
+    let labels: Option<String> = row.try_get("labels")?;
     Ok(HistoryEvent {
         seq: row.try_get("seq")?,
         event_id: row.try_get("event_id")?,
@@ -690,6 +718,7 @@ fn history_event(row: &sqlx::sqlite::SqliteRow) -> Result<HistoryEvent, StoreErr
         request_id: row.try_get("request_id")?,
         project_id: row.try_get("project_id")?,
         project_revision: row.try_get("project_revision")?,
+        labels: labels.as_deref().map(serde_json::from_str).transpose()?,
         detail: serde_json::from_str(&detail)?,
     })
 }
@@ -749,6 +778,10 @@ pub async fn read_acknowledgement(
     .transpose()
 }
 
+/// 分類キーの条件（キー → 値）。キーごとの値のどれかに完全一致し（OR）、全部のキーを満たす
+/// （AND）。
+pub type LabelConditions = BTreeMap<String, Vec<String>>;
+
 /// 履歴の口（新しい順）の絞り込み。どれも `None`（空）なら絞らない。
 #[derive(Debug, Clone, Default)]
 pub struct HistoryFilter {
@@ -762,6 +795,8 @@ pub struct HistoryFilter {
     pub alarm_id: Option<String>,
     /// イベントが属する Project の id（`events.project_id`。所属なし・不明の行は合わない）。
     pub project_id: Option<String>,
+    /// 分類キー（[`LabelConditions`]）。`labels` が NULL の行と、そのキーの無い行は合わない。
+    pub labels: LabelConditions,
     /// 通番がこれ未満（続きのカーソル）。
     pub before: Option<i64>,
 }
@@ -812,6 +847,12 @@ pub async fn read_history(
     if let Some(project_id) = filter.project_id.as_deref() {
         query = query.bind(project_id);
     }
+    for (key, values) in &filter.labels {
+        // キーは形を確かめた英数字・`_`・`-` だけだが、SQL には埋めずに path として渡す。
+        query = query
+            .bind(format!("$.\"{key}\""))
+            .bind(serde_json::to_string(values)?);
+    }
     if let Some(before) = filter.before {
         query = query.bind(before);
     }
@@ -833,7 +874,8 @@ pub async fn read_history(
 /// 履歴の口の SQL。絞り込みは**渡されたものだけ**を WHERE に書く（`?n IS NULL OR …` の
 /// 形にすると、SQLite は続きのカーソル `seq < ?` を integer primary key の範囲検索に使えず、
 /// 表を全部なめる。Codex のレビュー、2026-12-09）。プレースホルダの順は
-/// from・to・kinds・alarm・project・before・limit（渡されたものだけ）。
+/// from・to・kinds・alarm・project・labels（キーの順に path と値の列）・before・limit
+/// （渡されたものだけ）。
 fn history_sql(filter: &HistoryFilter) -> String {
     let mut clauses: Vec<&str> = Vec::new();
     if filter.from_ms.is_some() {
@@ -851,6 +893,12 @@ fn history_sql(filter: &HistoryFilter) -> String {
     if filter.project_id.is_some() {
         clauses.push("project_id = ?");
     }
+    clauses.extend(
+        filter
+            .labels
+            .iter()
+            .map(|_| "json_extract(labels, ?) IN (SELECT value FROM json_each(?))"),
+    );
     if filter.before.is_some() {
         clauses.push("seq < ?");
     }
@@ -1167,6 +1215,41 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_0110_keeps_previous_events_without_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = banto_storage::connect_sqlite(dir.path().join(DB_FILE_NAME))
+            .await
+            .unwrap();
+        let mut previous = sqlx::migrate!("./migrations-joiner-sqlite");
+        previous.migrations = previous
+            .iter()
+            .filter(|m| m.version < 110)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        previous.run(&pool).await.unwrap();
+        history_id(&pool).await.unwrap();
+        sqlx::query("INSERT INTO events (event_id,wall_time_ms,source,hub_id,kind,alarm_id,detail) VALUES ('old',1,'alarmServer','hub-a','occurred','alarm-1','{}')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let pool = open(dir.path()).await.unwrap();
+        let page = read_history(&pool, &HistoryFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].labels, None);
+        let filter = HistoryFilter {
+            labels: BTreeMap::from([("process".to_owned(), vec!["pretreat".to_owned()])]),
+            ..HistoryFilter::default()
+        };
+        let page = read_history(&pool, &filter, 10).await.unwrap();
+        assert!(page.events.is_empty());
         pool.close().await;
     }
 

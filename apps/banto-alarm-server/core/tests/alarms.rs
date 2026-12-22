@@ -47,6 +47,7 @@ async fn write_definitions(dir: &Path) {
             "id": "alarm-1", "name": "炉 1", "enabled": true, "severity": "medium",
             "source": { "kind": "bit", "tag": "T1", "activeWhen": true },
             "onDelayMs": 0, "ackMode": "manual", "message": "炉 1 異常",
+            "labels": { "process": "pretreat" },
         }]),
     )
     .await
@@ -349,12 +350,18 @@ async fn the_stream_continues_from_the_snapshot_one_by_one_and_a_restart_raises_
         let condition = &change["conditions"][0];
         assert_eq!(condition["id"], "alarm-1");
         assert_eq!(condition["message"], "炉 1 異常");
+        assert_eq!(condition["labels"], json!({ "process": "pretreat" }));
         displays.push(condition["display"].as_str().unwrap().to_owned());
         let events = change["events"].as_array().unwrap();
         assert!(!events.is_empty(), "{change}");
         for event in events {
             let seq = event["seq"].as_i64().unwrap();
             assert!(seq > last_event_seq, "{change}");
+            assert_eq!(
+                event["labels"],
+                json!({ "process": "pretreat" }),
+                "{change}"
+            );
             last_event_seq = seq;
         }
     }
