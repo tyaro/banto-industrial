@@ -83,6 +83,7 @@ fn input(value: &Value) -> Input {
             actor_terminal: value["actorTerminal"].as_str().map(str::to_owned),
             actor_api_key_id: value["actorApiKeyId"].as_i64(),
             actor_api_key_label: value["actorApiKeyLabel"].as_str().map(str::to_owned),
+            request_id: value["requestId"].as_str().map(str::to_owned),
         },
         "engine" => Input::EngineAvailability {
             unavailable: serde_json::from_value(value["unavailable"].clone()).unwrap(),

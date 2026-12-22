@@ -4,6 +4,8 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+- **警報サーバー** の確認（ACK）の要求に、任意の要求 ID `requestId` を付けられるようにしました。確認の記録に残り、結果の `acknowledgement` で、送った回を確認した日時・人・要求 ID を返します。応答を受け取れずに送り直したとき、自分の前の要求で受理されたのかを区別できます。ID は要求ごとに UUID などで作ります（[設計](docs/alarm-server/alarm-server-design.md)、#1620）。
+
 - **共通ロガー** の [SCADA 日締め](docs/scada-host-integration.md) で、日をまたいだセッションに当日の収集予定がない場合も、対象を残したまま締められる API を追加しました。再開時にも正本のセッション区間を公開時の記録と照合します（#1209）。
 
 - **Hub の OPC UA クライアント** で、分割書込み中に切断が判明した直後の未送信の書込みを、監査に `failed` と記録するよう修正しました。送信済みで応答を受け取れなかった分は `uncertain` のまま、自動再送は行いません（[受入試験](docs/testing/opcua-client-acceptance.md)、#678）。
