@@ -1073,6 +1073,7 @@ impl AlarmRuntime {
             &states,
             &transition.events,
             self.event_project(),
+            &self.display,
             &self.while_unavailable,
             now.wall_ms,
         )
@@ -1466,6 +1467,8 @@ impl AlarmRuntime {
                 event_kind,
             },
             self.event_project(),
+            &self.display,
+            &display,
             &states,
             &events,
             &boundary_events,

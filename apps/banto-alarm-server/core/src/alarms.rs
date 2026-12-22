@@ -5,6 +5,12 @@
 //! | `GET /api/v1/alarms/snapshot` | `alarm.read`（セッションか API キー） | [`Snapshot`] |
 //! | `GET /api/v1/alarms/stream`（WebSocket） | `alarm.read`。ブラウザは `Sec-WebSocket-Protocol: bearer, <トークン>` でもよい | 最初に [`Snapshot`]、続けて [`Change`]・[`StatusUpdate`] |
 //!
+//! ## 分類キーの絞り込み（#1620）
+//!
+//! snapshot はクエリ `label.<キー>=<値>`（規則は [`crate::history`] の「分類キー」と同じ）で
+//! `conditions` を絞れる。`seq`・`version`・`engine`・`applied` は全体のまま。ほかの欄は 400。
+//! 配信（WebSocket）は絞らない（連番の飛びを見つけるため）。
+//!
 //! ## 確定した状態だけを出す
 //!
 //! snapshot と配信は、判定の task が保存を確定した（`Engine::commit` した）後の状態だけから
@@ -64,7 +70,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -77,6 +83,7 @@ use tokio::sync::{broadcast, watch};
 use crate::api::EngineStatus;
 use crate::auth::{self, AlarmPermission, Auth};
 use crate::definitions::{AppliedVersion, DisplayInfo, Severity};
+use crate::history;
 use crate::store::{SessionInfo, StoredEvent};
 
 /// snapshot の口のパス。
@@ -157,6 +164,8 @@ pub struct ConditionView {
     pub message: Option<String>,
     /// 優先度（定義の `severity`: `high`・`medium`・`low`。表示の情報が無ければ null）。
     pub severity: Option<Severity>,
+    /// 今の定義の分類キー（`labels`。無ければ空。表示の情報が無ければ null）。
+    pub labels: Option<BTreeMap<String, String>>,
 }
 
 impl ConditionView {
@@ -186,6 +195,7 @@ impl ConditionView {
             name: display.map(|display| display.name.clone()),
             message: display.map(|display| display.message.clone()),
             severity: display.map(|display| display.severity),
+            labels: display.map(|display| display.labels.clone()),
         }
     }
 }
@@ -431,9 +441,28 @@ pub fn router(state: AlarmsState, auth: &Auth) -> Router {
     Router::new().merge(snapshot).merge(stream)
 }
 
-async fn snapshot(State(state): State<AlarmsState>) -> Response {
+/// `label.<キー>=<値>` だけを受ける。減るのは `conditions` だけで、ほかの欄は全体のまま。
+async fn snapshot(State(state): State<AlarmsState>, uri: Uri) -> Response {
+    let labels = match history::split_label_query(&uri) {
+        Ok((labels, rest)) if rest.is_empty() => labels,
+        Ok(_) => return history::bad_request("snapshot のクエリは label.<キー>=<値> だけです"),
+        Err(message) => return history::bad_request(message),
+    };
     let snapshot = state.view.borrow().clone();
-    Json(&*snapshot).into_response()
+    if labels.is_empty() {
+        return Json(&*snapshot).into_response();
+    }
+    let mut filtered = (*snapshot).clone();
+    filtered.conditions.retain(|condition| {
+        labels.iter().all(|(key, values)| {
+            condition
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(key))
+                .is_some_and(|value| values.contains(value))
+        })
+    });
+    Json(filtered).into_response()
 }
 
 /// `Sec-WebSocket-Protocol: bearer, <トークン>` を `Authorization` に移す（モジュール doc

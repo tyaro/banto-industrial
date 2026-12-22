@@ -29,6 +29,10 @@
 //!   混ざると `bit` の無い側が 0/1 の整数を読めず、黙って評価不能になる）。
 //! - `source.kind` は `bit`（警報ビット）だけを受ける。`threshold`（上下限）は形として
 //!   読めるが、第 1 段階の受入の外なので `unsupported` で断る（U6）。
+//! - `labels`（任意）は分類キー（#1620）: `{"process":"pretreat","equipment":"A-01"}` のような
+//!   文字列のオブジェクト。省略と `{}` は同じ。表示の情報で、判定には使わない（変えても回を
+//!   終えない）。キーの形は [`is_label_key`]、値は前後の空白と制御文字を除く 1〜
+//!   [`MAX_LABEL_VALUE_CHARS`] 文字、数は [`MAX_LABELS`] まで。
 //! - `enabled: false` の定義は判定しない（適用済みの写しには残る）。
 //! - 知らない欄は断る（綴りの誤りで定義が黙って既定値になるのを防ぐ）。
 //!
@@ -64,6 +68,38 @@ use crate::store::{self, StoreError};
 pub const MAX_DEFINITIONS: usize = 1000;
 /// 警報の id・Project の id の長さの上限（文字数）。
 pub const MAX_ID_CHARS: usize = 200;
+/// 1 つの定義の分類キー（`labels`）の数の上限。
+pub const MAX_LABELS: usize = 16;
+/// 分類キーのキーの長さの上限（ASCII なので文字数もバイト数も同じ）。
+pub const MAX_LABEL_KEY_CHARS: usize = 32;
+/// 分類キーの値の長さの上限（Unicode のスカラー値の数）。
+pub const MAX_LABEL_VALUE_CHARS: usize = 64;
+
+/// 分類キーのキーの形: 先頭が ASCII の英字、続きは英数字・`_`・`-`、1〜
+/// [`MAX_LABEL_KEY_CHARS`] 文字。大文字と小文字は区別する。
+pub fn is_label_key(key: &str) -> bool {
+    key.len() <= MAX_LABEL_KEY_CHARS
+        && key.starts_with(|c: char| c.is_ascii_alphabetic())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 分類キーの値の誤り（`code` と説明の後半）。正しければ `None`。
+fn label_value_error(value: &str) -> Option<(&'static str, &'static str)> {
+    if value.is_empty() {
+        Some(("empty", "が空です"))
+    } else if value.chars().count() > MAX_LABEL_VALUE_CHARS {
+        Some(("too_long", "は 64 文字までです"))
+    } else if value.chars().any(char::is_control) {
+        Some(("invalid_value", "に制御文字は使えません"))
+    } else if value.trim() != value {
+        Some(("invalid_value", "の前後に空白は付けられません"))
+    } else {
+        None
+    }
+}
+
 /// JavaScript の `Number.MAX_SAFE_INTEGER`（2^53 − 1）。
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -85,6 +121,8 @@ pub struct DisplayInfo {
     pub message: String,
     /// 優先度（`severity`）。
     pub severity: Severity,
+    /// 分類キー（`labels`。無ければ空）。
+    pub labels: BTreeMap<String, String>,
 }
 
 /// 検査を通った定義の 1 件。
@@ -324,6 +362,7 @@ const DEFINITION_FIELDS: &[&str] = &[
     "onDelayMs",
     "offDelayMs",
     "ackMode",
+    "labels",
 ];
 const BIT_SOURCE_FIELDS: &[&str] = &["kind", "tag", "activeWhen", "bit"];
 
@@ -421,6 +460,7 @@ impl Reader<'_> {
                 }
             },
         };
+        let labels = self.labels(object);
         if self.problems.len() > before {
             return None;
         }
@@ -452,6 +492,7 @@ impl Reader<'_> {
                 message: message.unwrap_or_else(|| name.clone()),
                 name,
                 severity,
+                labels,
             },
         })
     }
@@ -493,6 +534,65 @@ impl Reader<'_> {
                 None
             }
         }
+    }
+
+    /// 分類キーを読む。誤りは全部積む（呼び手は誤りがあれば定義を捨てる）。形の違うキーは
+    /// 欄の名前に入れず（長いキーで応答を膨らませないため）、説明には先頭だけを出す。
+    fn labels(&mut self, object: &Map<String, Value>) -> BTreeMap<String, String> {
+        let mut labels = BTreeMap::new();
+        let entries = match object.get("labels") {
+            None => return labels,
+            Some(Value::Object(entries)) => entries,
+            Some(_) => {
+                self.problem(
+                    "labels",
+                    "invalid_type",
+                    "labels はオブジェクトにしてください",
+                );
+                return labels;
+            }
+        };
+        if entries.len() > MAX_LABELS {
+            self.problem(
+                "labels",
+                "out_of_range",
+                format!("labels は {MAX_LABELS} 個までです"),
+            );
+        }
+        for (key, value) in entries {
+            let (field, name) = if is_label_key(key) {
+                (format!("labels.{key}"), format!("labels.{key}"))
+            } else {
+                let mut short: String = key.chars().take(MAX_LABEL_KEY_CHARS).collect();
+                if short.len() < key.len() {
+                    short.push('…');
+                }
+                self.problem(
+                    "labels",
+                    "invalid_value",
+                    format!(
+                        "labels のキー {short:?} は使えません。英字で始め、英数字・_・- で {MAX_LABEL_KEY_CHARS} 文字までにしてください"
+                    ),
+                );
+                ("labels".to_owned(), format!("labels のキー {short:?} の値"))
+            };
+            match value {
+                Value::String(value) => match label_value_error(value) {
+                    Some((code, message)) => {
+                        self.problem(&field, code, format!("{name} {message}"));
+                    }
+                    None => {
+                        labels.insert(key.clone(), value.clone());
+                    }
+                },
+                _ => self.problem(
+                    &field,
+                    "invalid_type",
+                    format!("{name} は文字列にしてください"),
+                ),
+            }
+        }
+        labels
     }
 
     fn source(&mut self, value: Option<&Value>) -> Option<Source> {
@@ -899,6 +999,89 @@ mod tests {
         let (specs, display) = evaluated(&definitions);
         assert_eq!(specs.keys().collect::<Vec<_>>(), ["a1"]);
         assert_eq!(display["a1"].name, "警報 a1");
+    }
+
+    #[test]
+    fn labels_are_read_and_checked() {
+        let with = |labels: Value| {
+            let mut definition = bit("a", "T1");
+            definition["labels"] = labels;
+            definition
+        };
+        let read =
+            |labels: Value| parse_definitions(&[with(labels)]).map(|d| d[0].display.labels.clone());
+        let errors = |labels: Value| {
+            read(labels)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| (p.field, p.code))
+                .collect::<Vec<_>>()
+        };
+        let one = |field: &str, code: &'static str| vec![(field.to_owned(), code)];
+
+        // 省略と {} は同じく空。
+        let omitted = parse_definitions(&[bit("a", "T1")]).unwrap();
+        assert!(omitted[0].display.labels.is_empty());
+        assert!(read(json!({})).unwrap().is_empty());
+        let labels = read(json!({ "process": "前 処理,1", "Process": "x", "a_b-1": "A-01" }));
+        assert_eq!(labels.unwrap().len(), 3);
+
+        for bad in [json!(null), json!([]), json!("x"), json!(1)] {
+            assert_eq!(errors(bad), one("labels", "invalid_type"));
+        }
+        // キー。
+        assert!(read(json!({ "k".repeat(32): "v" })).is_ok());
+        for key in [
+            "",
+            "1a",
+            "_a",
+            "a.b",
+            "a\"b",
+            "a b",
+            "工程",
+            &"k".repeat(33),
+        ] {
+            assert_eq!(errors(json!({ key: "v" })), one("labels", "invalid_value"));
+        }
+        // 長いキーは説明で切り詰め、欄の名前にも入れない。
+        let problems = read(json!({ "k".repeat(1000): 1 })).unwrap_err();
+        assert_eq!(problems.len(), 2);
+        assert!(problems
+            .iter()
+            .all(|p| p.field == "labels" && p.message.chars().count() < 120));
+        // 値。
+        assert!(read(json!({ "k": "あ".repeat(64) })).is_ok());
+        for (value, code) in [
+            (json!(""), "empty"),
+            (json!("あ".repeat(65)), "too_long"),
+            (json!("a\nb"), "invalid_value"),
+            (json!(" a"), "invalid_value"),
+            (json!("a\u{3000}"), "invalid_value"),
+            (json!(1), "invalid_type"),
+            (json!(null), "invalid_type"),
+        ] {
+            assert_eq!(errors(json!({ "k": value })), one("labels.k", code));
+        }
+        // 数。
+        let many = |n: usize| {
+            Value::Object(
+                (0..n)
+                    .map(|i| (format!("k{i:02}"), json!("v")))
+                    .collect::<Map<_, _>>(),
+            )
+        };
+        assert_eq!(read(many(16)).unwrap().len(), 16);
+        assert_eq!(errors(many(17)), one("labels", "out_of_range"));
+        // 1 件の定義の誤りは全部出す。
+        let mut definition = with(json!({ "a": "", "b": 1 }));
+        definition["name"] = json!("");
+        let problems = parse_definitions(&[definition]).unwrap_err();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+
+        // 版の hash は labels で変わる（無い定義の hash は欄を足す前と同じ。固定値の試験が見る）。
+        let plain = definitions_hash(&[bit("a", "T1")]).unwrap();
+        let labelled = definitions_hash(&[with(json!({ "k": "v" }))]).unwrap();
+        assert_ne!(plain, labelled);
     }
 
     #[test]
