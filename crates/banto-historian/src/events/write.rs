@@ -265,7 +265,7 @@ fn conflict(found: &Stored) -> EventRejection {
 
 /// `given` を書いて読み直せば `stored` と同じになるか。
 fn same_body(stored: &EventBody, given: &EventBody) -> bool {
-    let written = EventBody {
+    let mut written = EventBody {
         value: finite(given.value),
         limit_value: finite(given.limit_value),
         // JSON の小数は文字にして読み直すと最後の桁が変わりうるので、同じ道を通してから比べる。
@@ -275,6 +275,15 @@ fn same_body(stored: &EventBody, given: &EventBody) -> bool {
             .and_then(|p| serde_json::from_str(&p.to_string()).ok()),
         ..given.clone()
     };
+    // 分類キーを取り込む前に保存した警報を、警報サーバーの復元後の送り直し（labels 付き）で
+    // 断らない。保存した行は書き換えない。
+    let stored_without_labels = stored.category == EventCategory::Alarm
+        && matches!(&stored.payload, Some(serde_json::Value::Object(p)) if !p.contains_key("labels"));
+    if stored_without_labels {
+        if let Some(serde_json::Value::Object(p)) = &mut written.payload {
+            p.remove("labels");
+        }
+    }
     *stored == written
 }
 

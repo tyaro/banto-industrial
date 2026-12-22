@@ -243,3 +243,155 @@ async fn upgrade_v1_keeps_the_store_and_rejects_a_mislabelled_schema() {
         .unwrap();
     store.close().await.unwrap();
 }
+
+fn labelled(mut row: Value, labels: Value) -> Value {
+    row["labels"] = labels;
+    row
+}
+
+async fn payloads(store: &EventStore) -> Vec<Value> {
+    store
+        .read_events(&EventFilter::default(), EventOrder::OldestFirst, 100, None)
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|e| e.payload.unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn labels_stay_in_the_payload_and_reach_the_sealed_parquet() {
+    use crate::archive::close_event_pass;
+    use arrow_array::{Array, StringArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let temp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let store = open(temp.path(), &clock).await;
+    let first = start(&store).await;
+    let body = page(
+        "h",
+        4,
+        vec![
+            labelled(row(1, "a", T0), json!({"process":"pretreat"})),
+            labelled(row(2, "b", T0), json!({})),
+            labelled(row(3, "c", T0), Value::Null),
+            row(4, "d", T0),
+        ],
+    );
+    commit(&store, &first, &body).await.unwrap();
+    let stored = payloads(&store).await;
+    assert_eq!(stored[0]["labels"], json!({"process":"pretreat"}));
+    assert_eq!(stored[1]["labels"], json!({}));
+    assert!(stored[2].get("labels").is_none());
+    assert!(stored[3].get("labels").is_none());
+
+    clock.advance_ms(DAY + 60 * MIN);
+    let place = banto_tstore::DataPlace::Path(temp.path().into());
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let report = close_event_pass(&store, &place, &*clock, &stop).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    let file = std::fs::File::open(
+        temp.path()
+            .join("archive/2026/12/20261218.events.g0001.parquet"),
+    )
+    .unwrap();
+    let batch = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let column = batch
+        .column_by_name("payload")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let sealed: Vec<Value> = (0..column.len())
+        .map(|i| serde_json::from_str(column.value(i)).unwrap())
+        .collect();
+    assert_eq!(sealed, stored);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_resend_with_labels_matches_a_row_saved_without_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(temp.path(), &clock()).await;
+    let first = start(&store).await;
+    let original = page("old", 1, vec![row(1, "a", T0)]);
+    let cursor = commit(&store, &first, &original).await.unwrap().next;
+    let before = payloads(&store).await;
+
+    let mut restored = page(
+        "new",
+        1,
+        vec![labelled(row(1, "a", T0), json!({"process":"pretreat"}))],
+    );
+    restored["reset"] = json!(true);
+    restored["reset_reason"] = json!("history_changed");
+    let result = commit(&store, &cursor, &restored).await.unwrap();
+    assert!(result.results[0].as_ref().unwrap().duplicate);
+    assert_eq!(result.next.after().as_deref(), Some("new:1"));
+    assert_eq!(count(&store, COUNT_EVENTS).await, 1);
+    assert_eq!(payloads(&store).await, before);
+    // 増える欠けは作り直しの 1 件だけ。
+    assert_eq!(count(&store, COUNT_GAPS).await, 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM event_gaps WHERE reason='history_recreated'"
+        )
+        .await,
+        1
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn other_differences_in_labelled_alarms_are_still_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(temp.path(), &clock()).await;
+    let first = start(&store).await;
+    let pre = json!({"process":"pretreat"});
+    let original = page(
+        "h",
+        2,
+        vec![
+            labelled(row(1, "with", T0), pre.clone()),
+            row(2, "without", T0),
+        ],
+    );
+    let cursor = commit(&store, &first, &original).await.unwrap().next;
+    let mut other_actor = labelled(row(7, "without", T0), pre.clone());
+    other_actor["actor"] = json!("op2");
+    let resent = page(
+        "h",
+        7,
+        vec![
+            row(3, "with", T0),
+            labelled(row(4, "with", T0), Value::Null),
+            labelled(row(5, "with", T0), json!({"process":"paint"})),
+            labelled(row(6, "with", T0), json!({})),
+            other_actor,
+        ],
+    );
+    let result = commit(&store, &cursor, &resent).await.unwrap();
+    assert_eq!(result.results.len(), 5);
+    for refused in &result.results {
+        assert!(matches!(refused, Err(EventRejection::Conflict { .. })));
+    }
+    assert_eq!(count(&store, COUNT_EVENTS).await, 2);
+
+    // 警報でない出来事は、labels だけの差でも断る。
+    let mut note = event("note", T0);
+    note.body.payload = Some(json!({"a":1}));
+    append_ok(&store, &note).await;
+    note.body.payload = Some(json!({"a":1,"labels":{}}));
+    let refused = store.append(std::slice::from_ref(&note)).await.unwrap();
+    assert!(matches!(refused[0], Err(EventRejection::Conflict { .. })));
+    store.close().await.unwrap();
+}
