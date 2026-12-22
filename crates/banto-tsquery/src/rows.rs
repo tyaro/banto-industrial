@@ -1,4 +1,4 @@
-//! [`crate::TsQuery::read_rows`]: 任意の行の区間で 1 時間の集計を合わせ、積算を行の境で続ける
+//! [`crate::TsQuery::read_rows`]: 任意の行の区間で 1 時間（行の境の時間だけ 1 分）の集計を合わせ、積算を行の境で続ける
 //! 汎用の読みの口（#1232 段 2a、docs/chronogazer/report-design.md §6.1・§6.2・§6.3、
 //! historian-archive-design.md §5・§6・§7）。帳票のこと（集計の種類・末尾の行・欠測の印・注記）は
 //! ここに置かず、ChronoGazer の側（段 2b）が持つ（オーナー決定 2026-12-08、帳票の設計書 §10 の 14）。
@@ -7,24 +7,32 @@
 //! ## 行の区間
 //!
 //! 行は `[start_ms, end_ms)` の並び（昇順・重ならない。間が空いてもよい）。長さは行ごとに違って
-//! よい（ローカルの 0 時を日ごとに UTC へ変換した 23・25 時間の日）。両端は **UTC の正時**に
-//! そろっていなければならず、そろわなければ [`TsQueryError::InvalidInput`] で断る（正時でない
-//! ずれの地域は 1 時間の集計から作れない。1 分の集計から作る経路は後の段。帳票の設計書 §5.1 の
-//! 「初版は対象外にしてもよい」）。
+//! よい（ローカルの 0 時を日ごとに UTC へ変換した 23・25 時間の日）。両端は **UTC の分**に
+//! そろっていなければならず、そろわなければ [`TsQueryError::InvalidInput`] で断る（1 分より細かい
+//! 集計は無い）。
 //!
-//! ## 1 時間の集計の行を集める（窓 `[最初の行の頭, 最後の行の終わり)`）
+//! ## 桶の幅（#1628、docs/chronogazer/report-day-boundary-design.md §5）
+//!
+//! 1 時間の集計は正時でない境（08:30 など）で分けられないので、**境が途中（正時でない位置）に入る
+//! 1 時間だけ 1 分の桶**、ほかは 1 時間の桶にする（[`BucketWidths`]）。見るのは全部の行の頭と
+//! 終わり（間の空いた行の境も）と窓の両端だけで、元の状態（締めた・締める前・重なり）には
+//! 依らない。同じ行なら、締める前・締めた後・SQLite を消した後で同じ桶を同じ順に足すので、浮動
+//! 小数の和まで同じ値になる。境が全部正時なら 1 時間の桶だけで、1 分の集計は開かない。
+//!
+//! ## 集計の行を集める（窓 `[最初の行の頭, 最後の行の終わり)`）
 //!
 //! 元・読み分け・欠測・範囲の固定は [`crate::TsQuery::read_decimated`] の 2 段目
 //! （[`crate::archive_decimate`] の `Query`）と同じ関数で決める（historian §6）。グループごとに元を
 //! 集め、範囲が交わらない元は 1 つずつ、交わる元のつながりは突き合わせて、**1 つのタグ・1 つの元・
 //! 1 つの桶ごとの集計の行**（`banto_tarchive::AggPiece`）にする:
 //!
-//! - **締めた元**（Archive）: 2 段目の `agg1h` の行をそのまま（`visit_agg_tags`、大きさと
-//!   SHA-256 を先に確かめる）。欠測が隠しうる桶だけ生の値で読み（隠される行があれば誤り）、
-//!   下と同じく行にする。窓の両端は正時なので端の桶は無い。
+//! - **締めた元**（Archive）: 1 時間の桶は 2 段目の `agg1h`、1 分の桶は `agg1m` の行をそのまま
+//!   （`visit_agg_tags`、大きさと SHA-256 を先に確かめる）。使う桶のある成果物だけを開く。欠測が
+//!   隠しうる桶だけ（その桶の幅で）生の値で読み（隠される行があれば誤り）、下と同じく行にする
+//!   （[`ArchivePlan`]）。窓の両端は分で、端の時間は 1 分の桶なので、端で切れる桶は無い。
 //! - **締める前の元**（Tstore）: SQLite の生の値を流して読み、同じ足し方
 //!   （`banto_tarchive::AggPieceBuilder`、書き出しと同じ `Acc`）でその場で行にする。同じ元の同じ
-//!   桶なので、締めた後の `agg1h` の行と同じ値になる（SQLite を消した後も同じ）。
+//!   桶なので、締めた後の `agg1h`・`agg1m` の行と同じ値になる（SQLite を消した後も同じ）。
 //! - **時刻の重なる元**（同じグループ。時計の戻り・作り直したファイル）: ③b-2（補正の集計の
 //!   配線）が済むまでは、重なる組を**生の値から集計し直す**（帳票の設計書 §6.1 の 2）。組の行を
 //!   `read_range` と同じ規則（同じ時刻は後から書かれた元の行をまるごと）で突き合わせ、続いた
@@ -53,7 +61,9 @@
 //! ## 最初の行の前の値（帳票の設計書 §6.2）
 //!
 //! リングカウンタのタグだけ、最初の行の頭から `prev_lookback_ms`（呼ぶ側の上限。1 時間の倍数だけ受ける。帳票は 31 日）まで、
-//! 1 日ずつさかのぼって同じ読みで最後の値を探す（見つけたら止める）。上限の中に無ければ
+//! 1 日ずつさかのぼって同じ読みで最後の値を探す（見つけたら止める）。下限は「最初の行の頭 − 上限」
+//! ちょうど（08:30 始まりなら 31 日前の 08:30:00 の値は対象、08:29:59 は対象外）。窓の内側の境は
+//! 正時にそろえる（1 分の桶で読む時間は最初の行の頭と下限の時間だけ）。上限の中に無ければ
 //! [`TagRows::prev_not_found`] を立て、最初の行は行の中の増分だけになる。さかのぼった窓の読めない
 //! 元のうち、見つけた値より後に掛かるもの（それより新しい値を隠しうる）は [`TagRows::unreadable`]
 //! に入れる。
@@ -102,10 +112,13 @@ use std::sync::Arc;
 use banto_tarchive::{
     bucket_start, roll_up, visit_agg_tags, visit_raw_tags, AggPiece, AggPieceBuilder, AggVisit,
     ArchiveDir, ArtifactEntry, ArtifactKind, Integration, PrevValue, RawVisit, RollupSpec, HOUR_MS,
+    MINUTE_MS,
 };
 use banto_tstore::{DataPlace, TsReader};
 
-use crate::archive_decimate::{overlap_groups, AggPlan, Budgets, Piece, PieceKind, Query};
+use crate::archive_decimate::{
+    clamp_i64, overlap_groups, AggPlan, Budgets, Piece, PieceKind, Query,
+};
 use crate::archive_raw::{
     check_gaps, find_gaps, open_tstore_source, raw_gaps, FoundManifest, Gap, LoadCache, Merged,
     Routing,
@@ -118,6 +131,128 @@ use crate::used::{window_sources, GroupUse, UsedRecorder};
 
 /// さかのぼって前の値を探す 1 回の窓の幅。
 const LOOKBACK_STEP_MS: i64 = 86_400_000;
+
+/// 窓の桶の幅（モジュール冒頭「桶の幅」）: 境が途中に入る 1 時間だけ 1 分、ほかは 1 時間。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BucketWidths {
+    /// 1 分の桶にする 1 時間の番号（`t.div_euclid(HOUR_MS)`）。昇順・重複なし。
+    minute_hours: Vec<i64>,
+}
+
+impl BucketWidths {
+    /// 窓 `[from_ms, end_ms)` と行の境だけから決める。
+    fn new(from_ms: i64, end_ms: i64, rows: &[RowRange]) -> Self {
+        let mut minute_hours: Vec<i64> = rows
+            .iter()
+            .flat_map(|r| [r.start_ms, r.end_ms])
+            .chain([from_ms, end_ms])
+            .filter(|t| t.rem_euclid(HOUR_MS) != 0)
+            .map(|t| t.div_euclid(HOUR_MS))
+            .collect();
+        minute_hours.sort_unstable();
+        minute_hours.dedup();
+        Self { minute_hours }
+    }
+
+    fn is_minute(&self, t_ms: i64) -> bool {
+        self.minute_hours
+            .binary_search(&t_ms.div_euclid(HOUR_MS))
+            .is_ok()
+    }
+
+    /// `t_ms` の入る桶の幅。
+    fn width_at(&self, t_ms: i64) -> i64 {
+        if self.is_minute(t_ms) {
+            MINUTE_MS
+        } else {
+            HOUR_MS
+        }
+    }
+
+    /// 1 分の桶にする時間 `[頭, 頭 + 1 時間)`（昇順）。
+    fn minute_ranges(&self) -> impl Iterator<Item = (i128, i128)> + '_ {
+        let hour = i128::from(HOUR_MS);
+        self.minute_hours
+            .iter()
+            .map(move |&h| (i128::from(h) * hour, (i128::from(h) + 1) * hour))
+    }
+}
+
+/// 1 つの締めた元の、集計から読む桶と生の値で読む区間。1 時間の桶と 1 分の桶のそれぞれを、
+/// トレンドと同じ [`AggPlan`]（窓の中にまるごと入り、欠測が隠しえない桶だけ集計から）で決める。
+/// 窓のどの時刻も、集計の桶 1 つか生の値の区間 1 つのどちらかだけに入る。
+struct ArchivePlan {
+    widths: BucketWidths,
+    /// 1 時間の桶（1 分の桶にする時間は除いてある）。
+    hour: AggPlan,
+    minute: AggPlan,
+    use_hour: bool,
+    use_minute: bool,
+    /// 生の値で読む区間（昇順・重ならない半開区間）。
+    raw_ranges: Vec<(i64, i64)>,
+}
+
+impl ArchivePlan {
+    /// `[start, last]` は元の（窓に切った）範囲、`hiding` は欠測が隠しうる区間。
+    fn new(
+        from_ms: i64,
+        to_ms: i64,
+        widths: &BucketWidths,
+        hiding: &[(i64, i64, usize)],
+        (start, last): (i64, i64),
+    ) -> Self {
+        let end = i128::from(last) + 1;
+        let minute = AggPlan::new(from_ms, to_ms, MINUTE_MS, hiding);
+        let hour_all = AggPlan::new(from_ms, to_ms, HOUR_MS, hiding);
+        let mut hour_skips = hiding.to_vec();
+        hour_skips.extend(
+            widths
+                .minute_ranges()
+                .map(|(lo, hi)| (clamp_i64(lo), clamp_i64(hi), 0)),
+        );
+        let hour = AggPlan::new(from_ms, to_ms, HOUR_MS, &hour_skips);
+
+        let mut use_minute = false;
+        let mut raw_ranges: Vec<(i64, i64)> = Vec::new();
+        let mut add = |plan: &AggPlan, lo: i128, hi: i128| {
+            let (lo, hi) = (lo.max(i128::from(start)), hi.min(end));
+            if lo >= hi {
+                return false;
+            }
+            for (s, e) in plan.raw_ranges(clamp_i64(lo), hi) {
+                match raw_ranges.last_mut() {
+                    Some(prev) if s <= prev.1 => prev.1 = prev.1.max(e),
+                    _ => raw_ranges.push((s, e)),
+                }
+            }
+            plan.uses_any(clamp_i64(lo), clamp_i64(hi - 1))
+        };
+        let mut cursor = i128::from(start);
+        for (lo, hi) in widths.minute_ranges() {
+            add(&hour_all, cursor, lo);
+            use_minute |= add(&minute, lo, hi);
+            cursor = cursor.max(hi);
+        }
+        add(&hour_all, cursor, end);
+        Self {
+            use_hour: hour.uses_any(start, last),
+            use_minute,
+            widths: widths.clone(),
+            hour,
+            minute,
+            raw_ranges,
+        }
+    }
+
+    /// 幅 `bucket_ms` の成果物の、頭が `bucket` の桶を使うか。
+    fn uses(&self, bucket_ms: i64, bucket: i64) -> bool {
+        if bucket_ms == MINUTE_MS {
+            self.widths.is_minute(bucket) && self.minute.uses(bucket)
+        } else {
+            self.hour.uses(bucket)
+        }
+    }
+}
 
 /// 値を出した元（書いた順の番号、グループの番号）。順序は書いた順 → グループの並び。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,15 +296,17 @@ impl SlotInfo {
 }
 
 /// タグごとに、続いた同じ元・同じ桶の値を 1 つの集計の行にまとめる。
-struct Runs {
+struct Runs<'w> {
+    widths: &'w BucketWidths,
     current: Vec<Option<(Slot, AggPieceBuilder, Option<String>)>>,
     built: Vec<Vec<Built>>,
     read_unit: usize,
 }
 
-impl Runs {
-    fn new(tag_count: usize) -> Self {
+impl<'w> Runs<'w> {
+    fn new(tag_count: usize, widths: &'w BucketWidths) -> Self {
         Self {
+            widths,
             current: vec![None; tag_count],
             built: vec![Vec::new(); tag_count],
             read_unit: 0,
@@ -186,7 +323,9 @@ impl Runs {
         ptime_ms: i64,
         value: f64,
     ) {
-        let bucket = bucket_start(ptime_ms, HOUR_MS);
+        // 幅は時刻の入る 1 時間だけで決まるので、桶の頭が同じなら幅も同じ。
+        let bucket_ms = self.widths.width_at(ptime_ms);
+        let bucket = bucket_start(ptime_ms, bucket_ms);
         if let Some((s, builder, _)) = &mut self.current[tag] {
             if *s == slot && builder.bucket_start_ms() == bucket {
                 builder.add(ptime_ms, value);
@@ -203,12 +342,12 @@ impl Runs {
         let unit = info.units.get(info_tag).cloned().flatten();
         self.current[tag] = Some((
             slot,
-            AggPieceBuilder::new(HOUR_MS, info.period_ms, &data_type, ptime_ms, value),
+            AggPieceBuilder::new(bucket_ms, info.period_ms, &data_type, ptime_ms, value),
             unit,
         ));
     }
 
-    /// 2 段目の `agg1h` の行をそのまま。
+    /// 2 段目の `agg1h`・`agg1m` の行をそのまま。
     fn add_piece(&mut self, tag: usize, piece: AggPiece, unit: Option<String>) {
         self.built[tag].push(Built {
             piece,
@@ -277,6 +416,7 @@ pub(crate) async fn read_rows(
         &keys,
         first.start_ms,
         last.end_ms,
+        rows,
         budgets,
     )
     .await?;
@@ -289,10 +429,12 @@ pub(crate) async fn read_rows(
     let mut lookback_gaps: Vec<Vec<RawGap>> = vec![Vec::new(); tags.len()];
     if !ring.is_empty() && prev_lookback_ms > 0 {
         let ring_keys: Vec<String> = ring.iter().map(|&t| keys[t].clone()).collect();
-        let limit = ceil_to_hour(first.start_ms.saturating_sub(prev_lookback_ms));
+        // 上限は 1 時間の倍数なので下限も分にそろう（i64 の下限で切れたときだけ切り上げる）。
+        let limit = ceil_to_minute(first.start_ms.saturating_sub(prev_lookback_ms));
         let mut chunk_end = first.start_ms;
         while chunk_end > limit && ring.iter().any(|&t| prevs[t].is_none()) {
-            let chunk_start = chunk_end.saturating_sub(LOOKBACK_STEP_MS).max(limit);
+            // 内側の境は正時（最初の窓だけ、最初の行の頭の端数の分だけ長い）。
+            let chunk_start = floor_to_hour(chunk_end.saturating_sub(LOOKBACK_STEP_MS)).max(limit);
             let window = read_window(
                 place,
                 root,
@@ -302,6 +444,7 @@ pub(crate) async fn read_rows(
                 &ring_keys,
                 chunk_start,
                 chunk_end,
+                &[],
                 budgets,
             )
             .await?;
@@ -340,7 +483,8 @@ pub(crate) async fn read_rows(
         let mut i = 0;
         for row in rows {
             // 行の前（間の空いた行の間を含む）の値は、次の行の前の値として続ける。
-            while i < built.len() && built[i].piece.bucket_start_ms < row.start_ms {
+            // 頭をまたぐ桶は `BucketWidths` が作らない。あれば `roll_up` へ渡して断らせる。
+            while i < built.len() && bucket_end(&built[i].piece) <= row.start_ms {
                 before = Some(prev_of(&built[i].piece));
                 i += 1;
             }
@@ -410,9 +554,9 @@ fn check_input(
                 row.start_ms, row.end_ms
             ));
         }
-        if row.start_ms.rem_euclid(HOUR_MS) != 0 || row.end_ms.rem_euclid(HOUR_MS) != 0 {
+        if row.start_ms.rem_euclid(MINUTE_MS) != 0 || row.end_ms.rem_euclid(MINUTE_MS) != 0 {
             return invalid(format!(
-                "行の区間 [{}, {}) が UTC の正時にそろっていません（正時でないずれの区間は 1 時間の集計から作れません）",
+                "行の区間 [{}, {}) が UTC の分にそろっていません（1 分より細かい境の行は集計から作れません）",
                 row.start_ms, row.end_ms
             ));
         }
@@ -458,16 +602,25 @@ fn prev_of(piece: &AggPiece) -> PrevValue {
     }
 }
 
-fn ceil_to_hour(t: i64) -> i64 {
-    let floor = t.div_euclid(HOUR_MS) * HOUR_MS;
-    if floor == t {
-        t
-    } else {
-        floor.saturating_add(HOUR_MS)
+/// 集計の行の桶の終わり（含まない）。
+fn bucket_end(piece: &AggPiece) -> i64 {
+    piece.bucket_start_ms.saturating_add(piece.bucket_ms)
+}
+
+fn ceil_to_minute(t: i64) -> i64 {
+    match t.rem_euclid(MINUTE_MS) {
+        0 => t,
+        over => t.saturating_add(MINUTE_MS - over),
     }
 }
 
-/// 窓 `[from_ms, to_ms)`（どちらも正時）の、タグごとの 1 時間の集計の行（モジュール冒頭）。
+/// 正時へ切り下げる（i64 に収まらなければそのまま）。
+fn floor_to_hour(t: i64) -> i64 {
+    t.checked_sub(t.rem_euclid(HOUR_MS)).unwrap_or(t)
+}
+
+/// 窓 `[from_ms, end_ms)`（どちらも UTC の分）の、タグごとの集計の行（モジュール冒頭）。`rows` は
+/// 桶の幅を決める行の境（[`BucketWidths`]。さかのぼりの窓は両端だけなので空）。
 #[allow(clippy::too_many_arguments)]
 async fn read_window(
     place: &DataPlace,
@@ -478,9 +631,11 @@ async fn read_window(
     tag_keys: &[String],
     from_ms: i64,
     end_ms: i64,
+    rows: &[RowRange],
     budgets: Budgets,
 ) -> Result<WindowRead, TsQueryError> {
     let to_ms = end_ms - 1;
+    let widths = BucketWidths::new(from_ms, end_ms, rows);
     // 同じセッションの同じ窓なら、元の一覧と印は最初の読みのものを使う（モジュール冒頭「セッションと鮮度」）。
     let loaded = loads.load(place, root, from_ms, to_ms).await?;
     let (sources, markers) = (&loaded.sources, &loaded.markers);
@@ -547,7 +702,7 @@ async fn read_window(
         .collect();
     used.record(from_ms, end_ms, group_keys, window_sources(&routes, &uses));
 
-    let mut runs = Runs::new(tag_keys.len());
+    let mut runs = Runs::new(tag_keys.len(), &widths);
     let mut units: Vec<ReadUnit> = Vec::new();
     for (gi, query) in queries.iter().enumerate() {
         let spans = query.spans(&pieces[gi]);
@@ -601,7 +756,7 @@ async fn read_window(
 
     let mut per_tag = runs.built;
     for (t, built) in per_tag.iter_mut().enumerate() {
-        resolve_cross_group(&queries, &pieces, &units, t, built).await?;
+        resolve_cross_group(&queries, &pieces, &units, &widths, t, built).await?;
     }
     Ok(WindowRead {
         per_tag,
@@ -615,6 +770,7 @@ async fn resolve_cross_group(
     queries: &[Query<'_>],
     pieces: &[Vec<Piece<'_>>],
     units: &[ReadUnit],
+    widths: &BucketWidths,
     t: usize,
     built: &mut Vec<Built>,
 ) -> Result<(), TsQueryError> {
@@ -679,7 +835,7 @@ async fn resolve_cross_group(
                 }
             }
         }
-        let mut runs = Runs::new(1);
+        let mut runs = Runs::new(1, widths);
         runs.read_unit = chain[0];
         let mut infos: BTreeMap<Slot, SlotInfo> = BTreeMap::new();
         for (ptime_ms, (slot, value)) in values {
@@ -732,7 +888,7 @@ impl<'a> Query<'a> {
         index: usize,
         piece: &Piece<'a>,
         span: (i64, i64),
-        runs: &mut Runs,
+        runs: &mut Runs<'_>,
     ) -> Result<(), TsQueryError> {
         let source = &self.sources[index];
         let reader = open_tstore_source(self.place, source).await?;
@@ -750,7 +906,7 @@ impl<'a> Query<'a> {
         gi: usize,
         piece: &Piece<'a>,
         span: (i64, i64),
-        runs: &mut Runs,
+        runs: &mut Runs<'_>,
     ) -> Result<(), TsQueryError> {
         let Some(group) = reader.group(self.group_key) else {
             return Ok(());
@@ -793,8 +949,9 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
-    /// 1 つで読む締めた元: `agg1h` の行をそのまま、欠測が隠しうる桶だけ生の値から（隠される行が
-    /// あれば誤り）。読んだメタデータの周期・単位は読む前の見込みと同じでなければ誤り。
+    /// 1 つで読む締めた元: `agg1h`・`agg1m` の行をそのまま（使う桶のある成果物だけを開く）、欠測が
+    /// 隠しうる桶だけ生の値から（隠される行があれば誤り。[`ArchivePlan`]）。読んだ
+    /// メタデータの周期・単位は読む前の見込みと同じでなければ誤り。
     async fn rows_archive(
         &self,
         gi: usize,
@@ -802,29 +959,42 @@ impl<'a> Query<'a> {
         (start, last): (i64, i64),
         found: &FoundManifest,
         entry: &ArtifactEntry,
-        runs: &mut Runs,
+        runs: &mut Runs<'_>,
     ) -> Result<(), TsQueryError> {
         let manifest = found.checked.manifest();
         let hiding = self.hiding_ranges(piece.order);
-        let Some(agg_entry) = manifest
-            .files
-            .iter()
-            .find(|e| e.kind == ArtifactKind::Agg1h && e.group_key == self.group_key)
-            .cloned()
-        else {
-            return Err(TsQueryError::Archive {
-                path: found.dir.display_path().join(manifest.file_name()),
-                message: format!(
-                    "グループ {} の 1 時間の集計の項目が印にありません",
-                    self.group_key
-                ),
-            });
-        };
-        let plan = AggPlan::new(self.from_ms, self.to_ms, HOUR_MS, &hiding);
-        let raw_ranges = plan.raw_ranges(start, i128::from(last) + 1);
-        let use_agg = plan.uses_any(start, last);
+        let plan = ArchivePlan::new(
+            self.from_ms,
+            self.to_ms,
+            runs.widths,
+            &hiding,
+            (start, last),
+        );
+        // 使う桶のある成果物だけ（正時の行では 1 分の集計を開かない）。
+        let mut agg_entries: Vec<(i64, ArtifactEntry)> = Vec::new();
+        for (needed, kind, bucket_ms, label) in [
+            (plan.use_hour, ArtifactKind::Agg1h, HOUR_MS, "1 時間"),
+            (plan.use_minute, ArtifactKind::Agg1m, MINUTE_MS, "1 分"),
+        ] {
+            if !needed {
+                continue;
+            }
+            let Some(agg_entry) = manifest
+                .files
+                .iter()
+                .find(|e| e.kind == kind && e.group_key == self.group_key)
+            else {
+                return Err(TsQueryError::Archive {
+                    path: found.dir.display_path().join(manifest.file_name()),
+                    message: format!(
+                        "グループ {} の {label}の集計の項目が印にありません",
+                        self.group_key
+                    ),
+                });
+            };
+            agg_entries.push((bucket_ms, agg_entry.clone()));
+        }
 
-        let agg_path = found.dir.display_path().join(&agg_entry.path);
         let raw_path = found.dir.display_path().join(&entry.path);
         let dir = Arc::clone(&found.dir);
         let source = manifest.source.clone();
@@ -836,30 +1006,31 @@ impl<'a> Query<'a> {
             Vec<(i64, Vec<Option<f64>>)>,
             Option<(usize, i64)>,
         );
-        let (agg_visit, agg_pieces, raw): (_, _, Option<RawPart>) =
+        let (agg_visits, agg_pieces, raw): (Vec<_>, _, Option<RawPart>) =
             tokio::task::spawn_blocking(move || {
                 let mut agg_pieces: Vec<(usize, AggPiece)> = Vec::new();
-                let agg_visit = use_agg.then(|| {
-                    visit_agg_tags(
+                let mut agg_visits = Vec::new();
+                for (bucket_ms, agg_entry) in &agg_entries {
+                    let visit = visit_agg_tags(
                         &*dir,
                         &source,
-                        &agg_entry,
+                        agg_entry,
                         &tags,
-                        &|bucket| plan.uses(bucket),
-                        budget,
+                        &|bucket| plan.uses(*bucket_ms, bucket),
+                        // 予算は両方の集計の行を合わせた数。
+                        budget - agg_pieces.len(),
                         &|| false,
-                        &mut |tag, piece| {
-                            if piece.count > 0 {
-                                agg_pieces.push((tag, piece.clone()));
-                            }
-                        },
-                    )
-                });
-                let agg_done = agg_visit
-                    .as_ref()
-                    .is_none_or(|v| matches!(v, Ok(AggVisit::Done { .. })));
-                if !agg_done || raw_ranges.is_empty() {
-                    return (agg_visit, agg_pieces, None);
+                        &mut |tag, piece| agg_pieces.push((tag, piece.clone())),
+                    );
+                    let done = matches!(visit, Ok(AggVisit::Done { .. }));
+                    agg_visits.push((dir.display_path().join(&agg_entry.path), visit));
+                    if !done {
+                        return (agg_visits, agg_pieces, None);
+                    }
+                }
+                agg_pieces.retain(|(_, piece)| piece.count > 0);
+                if plan.raw_ranges.is_empty() {
+                    return (agg_visits, agg_pieces, None);
                 }
                 let hidden: Cell<Option<(usize, i64)>> = Cell::new(None);
                 let mut raw_rows: Vec<(i64, Vec<Option<f64>>)> = Vec::new();
@@ -867,7 +1038,7 @@ impl<'a> Query<'a> {
                     &*dir,
                     &source,
                     &entry,
-                    &raw_ranges,
+                    &plan.raw_ranges,
                     &tags,
                     budget,
                     &|| hidden.get().is_some(),
@@ -883,7 +1054,7 @@ impl<'a> Query<'a> {
                     },
                 );
                 (
-                    agg_visit,
+                    agg_visits,
                     agg_pieces,
                     Some((raw_visit, raw_rows, hidden.get())),
                 )
@@ -891,7 +1062,7 @@ impl<'a> Query<'a> {
             .await
             .map_err(|err| TsQueryError::Storage(err.to_string()))?;
 
-        if let Some(visit) = agg_visit {
+        for (agg_path, visit) in agg_visits {
             let archive_error = |message: String| TsQueryError::Archive {
                 path: agg_path.clone(),
                 message,
@@ -946,5 +1117,106 @@ impl<'a> Query<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: i64 = HOUR_MS;
+    const M: i64 = MINUTE_MS;
+
+    fn row(start_ms: i64, end_ms: i64) -> RowRange {
+        RowRange { start_ms, end_ms }
+    }
+
+    #[test]
+    fn only_hours_with_a_boundary_inside_use_minute_buckets() {
+        let whole = BucketWidths::new(0, 24 * H, &[row(0, 5 * H), row(6 * H, 24 * H)]);
+        assert_eq!(whole.minute_hours, Vec::<i64>::new());
+        // 24 時間の行 2 つと、間の空いた行（境 40:30・50:15）。負の時刻も下へ切る。
+        let half = 30 * M;
+        let widths = BucketWidths::new(
+            -half,
+            60 * H,
+            &[
+                row(-half, 24 * H - half),
+                row(24 * H - half, 40 * H + half),
+                row(50 * H + 15 * M, 60 * H),
+            ],
+        );
+        assert_eq!(widths.minute_hours, [-1, 23, 40, 50]);
+        assert_eq!(widths.width_at(-1), M);
+        assert_eq!(widths.width_at(0), H);
+        assert_eq!(widths.width_at(23 * H - 1), H);
+        assert_eq!(widths.width_at(23 * H), M);
+        assert_eq!(widths.width_at(24 * H - 1), M);
+        assert_eq!(widths.width_at(24 * H), H);
+        // i64 の端でもあふれない。
+        let edge = BucketWidths::new(i64::MIN, i64::MAX, &[]);
+        assert_eq!(edge.width_at(i64::MIN), M);
+        assert_eq!(edge.width_at(i64::MAX), M);
+        assert_eq!(edge.minute_ranges().count(), 2);
+    }
+
+    /// 窓のどの分も、1 時間の桶・1 分の桶・生の値の区間のちょうど 1 つに入る。欠測が隠しうる分は
+    /// 必ず生の値。
+    #[test]
+    fn every_minute_is_read_exactly_once() {
+        let (from, end) = (30 * M, 6 * H + 30 * M);
+        let rows = [row(from, 3 * H + 30 * M), row(3 * H + 30 * M, end)];
+        let widths = BucketWidths::new(from, end, &rows);
+        assert_eq!(widths.minute_hours, [0, 3, 6]);
+        let s = 1_000;
+        for hiding in [
+            vec![],
+            // 1 分の時間の中、1 分 → 1 時間の境、1 時間 → 1 分の境、窓の両端、全部。
+            vec![(3 * H + 29 * M + 30 * s, 3 * H + 30 * M + 30 * s, 0)],
+            vec![(4 * H - 30 * s, 4 * H + 30 * s, 0)],
+            vec![(3 * H - 30 * s, 3 * H + 30 * s, 0)],
+            vec![(from, from + s, 0), (end - s, end, 1)],
+            vec![(2 * H, 2 * H + s, 0), (2 * H + 5 * M, 5 * H, 1)],
+            vec![(from, end, 0)],
+        ] {
+            let plan = ArchivePlan::new(from, end - 1, &widths, &hiding, (from, end - 1));
+            let (mut any_hour, mut any_minute) = (false, false);
+            for t in (from..end).step_by(M as usize) {
+                let hour = plan.uses(H, bucket_start(t, H));
+                let minute = plan.uses(M, t);
+                let raw = plan
+                    .raw_ranges
+                    .iter()
+                    .filter(|(lo, hi)| *lo <= t && t < *hi)
+                    .count();
+                assert_eq!(
+                    usize::from(hour) + usize::from(minute) + raw,
+                    1,
+                    "{} 分 {hiding:?} {:?}",
+                    t / M,
+                    plan.raw_ranges
+                );
+                if hiding.iter().any(|&(lo, hi, _)| lo < t + M && t < hi) {
+                    assert_eq!(raw, 1);
+                }
+                any_hour |= hour;
+                any_minute |= minute;
+            }
+            assert_eq!((plan.use_hour, plan.use_minute), (any_hour, any_minute));
+            assert!(plan.raw_ranges.windows(2).all(|w| w[0].1 < w[1].0));
+            // 窓の外（最初の行の頭の前・最後の行の終わりの後）の桶は使わない。
+            assert!(!plan.uses(M, from - M) && !plan.uses(M, end));
+            assert!(!plan.uses(H, 0) && !plan.uses(H, 6 * H));
+        }
+        // 元が 1 時間の桶だけ・1 分の桶だけに掛かれば、もう一方は開かない。
+        let plan = |span| ArchivePlan::new(from, end - 1, &widths, &[], span);
+        let only_hour = plan((H, 2 * H));
+        assert!(only_hour.use_hour && !only_hour.use_minute);
+        let only_minute = plan((3 * H + 5, 3 * H + 10));
+        assert!(!only_minute.use_hour && only_minute.use_minute);
+        // 正時の境では 1 分の桶は無い。
+        let whole = BucketWidths::new(0, 6 * H, &[row(0, 6 * H)]);
+        let plan = ArchivePlan::new(0, 6 * H - 1, &whole, &[], (0, 6 * H - 1));
+        assert!(plan.use_hour && !plan.use_minute && plan.raw_ranges.is_empty());
     }
 }

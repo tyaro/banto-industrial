@@ -80,7 +80,7 @@ pub struct UsedSources {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsedWindow {
-    /// 窓 `[start_ms, end_ms)`（UTC の epoch ms、どちらも正時）。
+    /// 窓 `[start_ms, end_ms)`（UTC の epoch ms、どちらも分にそろう。正時とは限らない。#1628）。
     pub start_ms: i64,
     pub end_ms: i64,
     /// この窓で求めたグループの鍵（昇順・重複なし）。

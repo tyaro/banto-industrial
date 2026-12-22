@@ -1305,7 +1305,7 @@ fn agg_kind(from_ms: i64, bin_ms: i64) -> Option<(ArtifactKind, i64)> {
     .find(|(_, bucket_ms)| bin_ms % bucket_ms == 0 && from_ms.rem_euclid(*bucket_ms) == 0)
 }
 
-fn clamp_i64(v: i128) -> i64 {
+pub(crate) fn clamp_i64(v: i128) -> i64 {
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
