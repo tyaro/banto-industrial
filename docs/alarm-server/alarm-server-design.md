@@ -301,7 +301,7 @@ temp-scada の段階 3 §4 の形をそのまま使う。
 - **結果の `acknowledgement`**: 項目ごとに常に欄を出し、送った回（Hub・`id`・`occurrence`・`recurrence` が同じ）を確認したイベントの `event_id`・`seq`・`wall_time_ms`・`kind`（`acked`・`autoAcked`）・`actor`・`actor_source`・`actor_scada_id`・`actor_terminal`・`request_id` を返す。無ければ `null`。`accepted`・`already_acknowledged`・`other_occurrence`・`not_found` で引く（送り直すまでに別の回になった・定義が外れたときも、前の要求の受理が分かる）。`store_error`・`engine_stopped`・`hub_mismatch`・`internal_error` は `null`。
 - **`null` の意味**: 確認されていないことの証明ではない（`ackMode` が `none`、古い控え、読みの失敗など）。読みに失敗しても受理は確定済みなので `result` は変えず、標準エラーに記録する。
 - **引き方**: 判定の後に部分索引（`events (occurrence, recurrence)`、確認の 2 種類だけ）で読む。判定の task との受け渡しは変えない。
-- **見える範囲**: `alarm.ack` だけを持つキー・利用者（`alarm.read` なし）にも、送った回の確認者の名前・端末名・要求 ID が見える。回の `occurrence`（UUID v7）を知っている相手に限られ、誰の要求で受理されたかを返すのがこの欄の目的なので許す。履歴の一覧は今までどおり `alarm.read` が要る。
+- **見える範囲（2026-12-22 オーナー決定）**: `alarm.ack` だけを持つキー・利用者（`alarm.read` なし）にも、送った回の確認者の名前・端末名・要求 ID が見える。回の `occurrence`（UUID v7）を知っている相手に限られ（定義を外した回・Project の引き継ぎ前の回も対象）、誰の要求で受理されたかを返すのがこの欄の目的なので許す。履歴の一覧は今までどおり `alarm.read` が要る。
 - **ヒストリアン**: 取り込む出来事の欄は足さない（`detail` で payload に入る。欄を足すと復元後の同一内容の照合に影響しうる）。
 
 ### P4c-2 で決めたこと（履歴と古い順の追いつき、2026-12-09）
