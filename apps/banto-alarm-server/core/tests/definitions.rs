@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use banto_alarm::{Quality, TagValue};
 use banto_alarm_server_core::alarms;
+use banto_alarm_server_core::apply::MAX_APPLY_BODY_BYTES;
 use banto_alarm_server_core::definitions;
 mod issuer;
 use banto_alarm_server_core::hub;
@@ -33,10 +34,13 @@ use banto_alarm_server_core::runtime::{
     HubConnection, HubValue, Precondition,
 };
 use banto_alarm_server_core::{store, Config};
+use futures_util::StreamExt;
 use issuer::{start, start_with_hub_links, RunningServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const CSRF: (&str, &str) = ("X-Banto-Client", "banto");
 const PATH: &str = "/api/v1/definitions/hub-a";
@@ -86,9 +90,11 @@ async fn request(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await.unwrap();
+    // 本文の上限で断るときは送り切る前に応答して閉じるので、送りながら読む。
+    let (mut read, mut write) = stream.split();
+    let mut raw = Vec::new();
+    let _ = tokio::join!(write.write_all(body.as_bytes()), read.read_to_end(&mut raw));
+    let raw = String::from_utf8(raw).unwrap();
     let (head, body) = raw.split_once("\r\n\r\n").expect("ヘッダーと本文");
     let code = head
         .split_whitespace()
@@ -487,6 +493,58 @@ async fn a_bad_body_hash_or_definition_is_refused_and_nothing_is_applied() {
     assert_eq!(reply.code, 404, "どれも適用していない: {}", reply.body);
     server.shutdown().await.unwrap();
     assert!(events(dir.path()).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn as_many_definitions_as_the_limit_are_accepted() {
+    assert_eq!(definitions::MAX_DEFINITIONS, 4096);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let list = |n: usize| Value::Array((0..n).map(|i| bit(&format!("a{i}"), "T")).collect());
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list(4097))).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "bad_request");
+    assert_eq!(reply.body["message"], "definitions は 4096 件までです");
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list(4096))).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(snap["conditions"].as_array().unwrap().len(), 4096);
+    server.shutdown().await.unwrap();
+}
+
+/// `PUT` と引き継ぎの本文は axum の既定（2 MB）を超えても受け、8 MiB を超えたら断る。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_apply_body_limit_is_above_the_default_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let list = |message: usize| {
+        let mut definition = bit("alarm-1", "T1");
+        definition["message"] = json!("a".repeat(message));
+        json!([definition])
+    };
+    let large = body("project-a", 1, &list(3 * 1024 * 1024));
+    let too_large = body("project-a", 2, &list(8 * 1024 * 1024));
+
+    let reply = put(addr, &eng, FIRST, &too_large).await;
+    assert_eq!(reply.code, 400, "{}", reply.body["kind"]);
+    assert_eq!(reply.body["kind"], "bad_request");
+    let reply = put(addr, &eng, FIRST, &large).await;
+    assert_eq!(reply.code, 200, "{}", reply.body["kind"]);
+    let etag = reply.etag().unwrap();
+
+    let takeover_body = |mut body: Value| {
+        body["project_id"] = json!("project-b");
+        body["from_project_id"] = json!("project-a");
+        body
+    };
+    let reply = takeover(addr, &eng, &[if_match(&etag)], &takeover_body(too_large)).await;
+    assert_eq!(reply.code, 400, "{}", reply.body["kind"]);
+    assert_eq!(reply.body["kind"], "bad_request");
+    let reply = takeover(addr, &eng, &[if_match(&etag)], &takeover_body(large)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body["kind"]);
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2575,5 +2633,245 @@ async fn events_keep_the_labels_they_were_written_with() {
     let rows = labels_of(addr, &eng).await;
     assert_eq!(labels_for(&rows, "ended", "alarm-1"), [v(2), v(3)]);
     assert_eq!(labels_for(&rows, "occurred", "alarm-1").last(), Some(&v(4)));
+    server.shutdown().await.unwrap();
+}
+
+/// `count` 件の定義。`message` を省くので、snapshot には `name` が 2 回出る。
+fn named_list(count: usize, name: &str) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|i| {
+                let mut definition = bit(&format!("a{i}"), "T");
+                definition["name"] = json!(name);
+                definition
+            })
+            .collect(),
+    )
+}
+
+fn estimate(list: &Value) -> usize {
+    alarms::worst_snapshot_bytes(&definitions::parse_definitions(list.as_array().unwrap()).unwrap())
+}
+
+/// 本文の上限の内側でも、snapshot が配信の 1 通の上限を超える定義は適用しない。
+#[tokio::test(flavor = "multi_thread")]
+async fn definitions_too_large_to_deliver_are_refused_by_apply_and_takeover() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let large = named_list(definitions::MAX_DEFINITIONS, &"n".repeat(1919));
+    let large_body = body("project-a", 2, &large);
+    assert!(large_body.to_string().len() <= MAX_APPLY_BODY_BYTES);
+    let refused = |reply: Reply| {
+        assert_eq!(reply.code, 400, "{}", reply.body["kind"]);
+        assert_eq!(reply.body["kind"], "delivery_too_large");
+        assert_eq!(
+            reply.body["limit_bytes"],
+            alarms::MAX_STREAM_MESSAGE_BYTES as u64
+        );
+        assert_eq!(reply.body["estimated_bytes"], estimate(&large) as u64);
+    };
+
+    refused(put(addr, &eng, FIRST, &large_body).await);
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.code, 404, "{}", reply.body["kind"]);
+
+    let reply = put(
+        addr,
+        &eng,
+        FIRST,
+        &body("project-a", 1, &named_list(1, "n")),
+    )
+    .await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let etag = reply.etag().unwrap();
+    let before = snapshot(addr, &eng).await;
+    refused(put(addr, &eng, if_match(&etag), &large_body).await);
+    let mut takeover_body = body("project-b", 2, &large);
+    takeover_body["from_project_id"] = json!("project-a");
+    refused(takeover(addr, &eng, &[if_match(&etag)], &takeover_body).await);
+    assert_eq!(snapshot(addr, &eng).await, before);
+    let reply = call(addr, "GET", PATH, &eng, &[], None).await;
+    assert_eq!(reply.etag().unwrap(), etag);
+    server.shutdown().await.unwrap();
+}
+
+/// 適用の検査の見積もりは、実際の snapshot の JSON の長さ以上。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_estimate_is_not_below_the_real_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let labels: serde_json::Map<String, Value> = (0..definitions::MAX_LABELS)
+        .map(|i| (format!("key{i:02}"), json!("炉\"\\ 前".repeat(8))))
+        .collect();
+    let text = "炉 1 の\"異常\"\n\t\\\u{1}😀";
+    let define = |id: &str, tag: &str| {
+        let mut definition = bit(id, tag);
+        definition["name"] = json!(text);
+        definition
+    };
+    let mut pending = define("pending", "T1");
+    pending["onDelayMs"] = json!(600_000);
+    pending["labels"] = Value::Object(labels.clone());
+    let mut active = define("active", "T1");
+    active["message"] = json!(text.repeat(20));
+    active["labels"] = Value::Object(labels);
+    let returned = define("returned", "T2");
+    let waiting = define("waiting", "T3");
+    let bad = define("bad", "T4");
+    let mut disabled = define("disabled", "T1");
+    disabled["enabled"] = json!(false);
+    let list = json!([pending, active, returned, waiting, bad, disabled]);
+    let enabled = Value::Array(list.as_array().unwrap()[..5].to_vec());
+    assert_eq!(estimate(&list), estimate(&enabled), "無効な定義は数えない");
+
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let input = server.input().unwrap();
+    let subscription = input.subscription();
+    for value in [
+        AlarmInput::connection(subscription, HubConnection::Live),
+        bit_value(subscription, "T1", true),
+        bit_value(subscription, "T2", true),
+        bit_value(subscription, "T2", false),
+        AlarmInput::value(
+            subscription,
+            HubValue {
+                tag: "T4".into(),
+                value: Some(TagValue::Bool(true)),
+                quality: Quality::Bad,
+                int_bits: None,
+                source_timestamp_ms: None,
+                resolved: true,
+            },
+        ),
+    ] {
+        input.request(value).await.unwrap();
+    }
+    let snap = snapshot(addr, &eng).await;
+    for (id, display) in [
+        ("pending", "pending"),
+        ("active", "active_unacked"),
+        ("returned", "returned_unacked"),
+    ] {
+        assert_eq!(condition(&snap, id).unwrap()["display"], display, "{snap}");
+    }
+    assert_eq!(
+        condition(&snap, "waiting").unwrap()["unavailable"],
+        "initial_value"
+    );
+    assert_eq!(condition(&snap, "bad").unwrap()["unavailable"], "bad");
+    assert_eq!(snap["conditions"].as_array().unwrap().len(), 5);
+    assert!(
+        snap.to_string().len() <= estimate(&list),
+        "{} > {}",
+        snap.to_string().len(),
+        estimate(&list)
+    );
+    server.shutdown().await.unwrap();
+}
+
+type Stream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// 上限を外さない（既定の設定の）受け手でつなぐ。
+async fn default_stream(addr: SocketAddr, token: &str) -> Stream {
+    let mut request = format!("ws://{addr}{}", alarms::STREAM_PATH)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert(CSRF.0, CSRF.1.parse().unwrap());
+    tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+
+/// ping を除いた次の 1 通。
+async fn next_message(stream: &mut Stream) -> WsMessage {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(60), stream.next())
+            .await
+            .expect("通知が来ない")
+            .expect("close の前に切れた")
+            .expect("読めない");
+        if !matches!(message, WsMessage::Ping(_) | WsMessage::Pong(_)) {
+            return message;
+        }
+    }
+}
+
+async fn next_json(stream: &mut Stream) -> (usize, Value) {
+    let message = next_message(stream).await;
+    let text = message.into_text().unwrap();
+    (text.len(), serde_json::from_str(&text).unwrap())
+}
+
+/// 上限のすぐ下の定義の snapshot は既定の受け手が読める。上限を超える `change` は
+/// 送らずに取り直しを知らせて閉じる。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_over_the_stream_limit_becomes_a_resync() {
+    const LIMIT: usize = alarms::MAX_STREAM_MESSAGE_BYTES;
+    let count = definitions::MAX_DEFINITIONS;
+    let base = 1_000;
+    let spare = LIMIT - estimate(&named_list(count, &"n".repeat(base)));
+    // `name` の 1 文字は 1 件につき 2 バイト（`name` と `message`）。
+    let length = base + spare / (2 * count);
+    let list = named_list(count, &"n".repeat(length));
+    assert!(estimate(&list) <= LIMIT && LIMIT - estimate(&list) < 2 * count);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let first = body("project-a", 1, &list);
+    assert!(first.to_string().len() <= MAX_APPLY_BODY_BYTES);
+    let reply = put(addr, &eng, FIRST, &first).await;
+    assert_eq!(reply.code, 200, "{}", reply.body["kind"]);
+    let etag = reply.etag().unwrap();
+    // 受け手をつなぐ前に全件を発報させる。
+    let input = server.input().unwrap();
+    for value in [
+        AlarmInput::connection(input.subscription(), HubConnection::Live),
+        bit_value(input.subscription(), "T", true),
+    ] {
+        input.request(value).await.unwrap();
+    }
+
+    let mut stream = None;
+    for _ in 0..2 {
+        let mut connected = default_stream(addr, &eng).await;
+        let (bytes, snap) = next_json(&mut connected).await;
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(snap["conditions"].as_array().unwrap().len(), count);
+        assert!(
+            bytes > LIMIT * 9 / 10 && bytes <= estimate(&list),
+            "{bytes}"
+        );
+        stream = Some(connected);
+    }
+    let mut stream = stream.unwrap();
+
+    // 全件の表示と評価の内容を変える（全件の condition と `ended` が 1 通になる）。
+    let mut next = named_list(count, &"m".repeat(length));
+    for definition in next.as_array_mut().unwrap() {
+        definition["ackMode"] = json!("autoOnReturn");
+    }
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &next)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body["kind"]);
+    let (_, notice) = next_json(&mut stream).await;
+    assert_eq!(notice, json!({ "type": "resync", "reason": "too_large" }));
+    let WsMessage::Close(Some(frame)) = next_message(&mut stream).await else {
+        panic!("close が来ない");
+    };
+    assert_eq!(u16::from(frame.code), alarms::CLOSE_RESYNC);
+
+    let mut stream = default_stream(addr, &eng).await;
+    let (_, snap) = next_json(&mut stream).await;
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["applied"]["revision"], 2);
+    assert_eq!(snap["conditions"].as_array().unwrap().len(), count);
+    drop(stream);
     server.shutdown().await.unwrap();
 }

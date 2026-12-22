@@ -45,6 +45,13 @@
 //! 連番の飛びを見つけたときも同じく `"reason":"gap"` で閉じる。1 つの送りが [`SEND_TIMEOUT`] を超えても閉じる。受け手は
 //! つなぎ直す（最初に snapshot が来る）。
 //!
+//! ## 1 通の大きさ
+//!
+//! 1 通は [`MAX_STREAM_MESSAGE_BYTES`] まで。`change` がこれを超えたら送らず、
+//! `"reason":"too_large"` の `resync` を送って同じく 1013 で閉じる（受け手は snapshot を
+//! 読み直し、イベントは追いつきの口で埋める）。snapshot は超えないように、定義の適用のときに
+//! 最悪の状態の大きさ（[`worst_snapshot_bytes`]）で断る。
+//!
 //! ## 接続の間
 //!
 //! [`PING_EVERY`] ごとに ping を送る。[`RECHECK_EVERY`] ごとに、開いたときのトークンが今も
@@ -64,7 +71,7 @@
 //! 明示したトークンには CSRF の印を求めない（印を足して通す）。URL の `?token=` は
 //! ログ・履歴に残るので受けない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,7 +89,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::api::EngineStatus;
 use crate::auth::{self, AlarmPermission, Auth};
-use crate::definitions::{AppliedVersion, DisplayInfo, Severity};
+use crate::definitions::{AppliedVersion, Definition, DisplayInfo, Severity};
 use crate::history;
 use crate::store::{SessionInfo, StoredEvent};
 
@@ -105,6 +112,64 @@ pub const CLOSE_RESYNC: u16 = 1013;
 pub const CLOSE_UNAUTHORIZED: u16 = 1008;
 /// 警報サーバーが止まる・判定の task が止まった（Going Away）。
 pub const CLOSE_GOING_AWAY: u16 = 1001;
+
+/// WebSocket の 1 通の上限（バイト）。受け手（tokio-tungstenite）の既定の 1 フレームの
+/// 上限 16 MiB に余裕を持たせた値。
+pub const MAX_STREAM_MESSAGE_BYTES: usize = 15 * 1024 * 1024;
+
+/// snapshot の `conditions` の外の欄（世代・session・`engine`・`applied` の project_id・
+/// hash・適用した人など。どれも長さが限られる）に見込む大きさ。
+const SNAPSHOT_ENVELOPE_BYTES: usize = 16 * 1024;
+
+/// 適用の検査で使う、この定義を当てたときの snapshot の JSON の大きさの上限（バイト）。
+/// 判定する（`enabled` の）定義ごとに、状態の欄を全部いちばん長くした [`ConditionView`] を
+/// 実際に直列化して長さを足す。
+pub fn worst_snapshot_bytes(definitions: &[Definition]) -> usize {
+    let mut written = ByteCount(0);
+    for definition in definitions.iter().filter(|definition| definition.enabled) {
+        let display = &definition.display;
+        let view = ConditionView {
+            id: definition.id.clone(),
+            display: "returned_unacked",
+            // 真偽は `false` のほうが長い。
+            active: false,
+            acked: false,
+            // UUID の文字列の長さ（36 文字）。
+            occurrence: Some("0".repeat(36)),
+            recurrence: u32::MAX,
+            delay: Some("off_delay"),
+            awaiting_reoccurrence: false,
+            unavailable: Some("initial_value"),
+            order_key: Some(OrderKey {
+                generation: u64::MAX,
+                seq: u64::MAX,
+            }),
+            occurred_at_ms: Some(i64::MIN),
+            name: Some(display.name.clone()),
+            message: Some(display.message.clone()),
+            severity: Some(display.severity),
+            labels: Some(display.labels.clone()),
+        };
+        serde_json::to_writer(&mut written, &view).expect("condition は直列化できる");
+        // 区切りのカンマ。
+        written.0 += 1;
+    }
+    SNAPSHOT_ENVELOPE_BYTES + written.0
+}
+
+/// 書いた長さだけを数える（直列化の文字列を溜めない）。
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// 適用中の定義の版（P5a。設計 §6「P5a で決めたこと」）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -227,8 +292,56 @@ pub struct Snapshot {
     pub engine: EngineStatus,
     /// 適用中の定義の識別（無ければ null）。
     pub applied: Option<AppliedDefinitions>,
-    /// 全 condition（警報の id の順）。
-    pub conditions: Vec<ConditionView>,
+    /// 全 condition（警報の id の順）。要素は前の snapshot と共有する（変わった condition
+    /// だけを作り直す。JSON は共有しない場合と同じ）。
+    #[serde(serialize_with = "serialize_views")]
+    pub conditions: Vec<Arc<ConditionView>>,
+}
+
+fn serialize_views<S: serde::Serializer>(
+    views: &[Arc<ConditionView>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(views.iter().map(|view| &**view))
+}
+
+/// 全 condition の表示を Engine から作る（警報の id の順）。
+pub(crate) fn all_views(
+    engine: &Engine,
+    display: &BTreeMap<String, DisplayInfo>,
+) -> Vec<Arc<ConditionView>> {
+    engine
+        .conditions()
+        .iter()
+        .map(|(id, condition)| Arc::new(ConditionView::of(id, condition, display.get(id))))
+        .collect()
+}
+
+/// 前の列（id の順）を写して、`changed` の condition だけを差し替え・削除・挿入する。
+/// `changed` の外の condition と表示の情報が前の列を作ったときのままであること。
+/// 件数が Engine と合わなければ `None`（全件を作り直す）。
+pub(crate) fn patched_views(
+    previous: &[Arc<ConditionView>],
+    engine: &Engine,
+    display: &BTreeMap<String, DisplayInfo>,
+    changed: &BTreeSet<String>,
+) -> Option<Vec<Arc<ConditionView>>> {
+    let mut views = previous.to_vec();
+    for id in changed {
+        let at = views.binary_search_by(|view| view.id.as_str().cmp(id));
+        let next = engine
+            .condition(id)
+            .map(|condition| Arc::new(ConditionView::of(id, condition, display.get(id))));
+        match (at, next) {
+            (Ok(at), Some(view)) => views[at] = view,
+            (Ok(at), None) => {
+                views.remove(at);
+            }
+            (Err(at), Some(view)) => views.insert(at, view),
+            (Err(_), None) => {}
+        }
+    }
+    (views.len() == engine.conditions().len()).then_some(views)
 }
 
 impl Snapshot {
@@ -246,14 +359,14 @@ impl Snapshot {
         }
     }
 
-    /// 確定した Engine から作る。
+    /// 確定した Engine から作る。`conditions` は全 condition の表示（id の順）。
     pub fn build(
         engine: &Engine,
         version: u64,
         hub_id: &str,
         status: EngineStatus,
         applied: Option<AppliedDefinitions>,
-        display: &BTreeMap<String, DisplayInfo>,
+        conditions: Vec<Arc<ConditionView>>,
     ) -> Self {
         let session = engine.session();
         Self {
@@ -264,11 +377,7 @@ impl Snapshot {
             hub_id: Some(hub_id.to_owned()),
             engine: status,
             applied,
-            conditions: engine
-                .conditions()
-                .iter()
-                .map(|(id, condition)| ConditionView::of(id, condition, display.get(id)))
-                .collect(),
+            conditions,
         }
     }
 }
@@ -524,16 +633,24 @@ async fn run_stream(mut socket: WebSocket, state: AlarmsState, token: Option<Str
             received = updates.recv() => {
                 let sent = match next_step(received, &mut last_seq, &mut last_version) {
                     Step::Send(Update::Change(change)) => {
-                        send(&mut socket, &Outgoing::Change(&change)).await
+                        // 長さを見るための直列化をそのまま送る。
+                        match serde_json::to_string(&Outgoing::Change(&change)) {
+                            Ok(text) if text.len() > MAX_STREAM_MESSAGE_BYTES => {
+                                resync(&mut socket, "too_large").await;
+                                return;
+                            }
+                            Ok(text) => {
+                                send_message(&mut socket, Message::Text(text.into())).await
+                            }
+                            Err(_) => Err(SendFailed),
+                        }
                     }
                     Step::Send(Update::Status(status)) => {
                         send(&mut socket, &Outgoing::Status(&status)).await
                     }
                     Step::Skip => Ok(()),
                     Step::Resync(reason) => {
-                        if send(&mut socket, &Outgoing::Resync { reason }).await.is_ok() {
-                            close(&mut socket, CLOSE_RESYNC, reason).await;
-                        }
+                        resync(&mut socket, reason).await;
                         return;
                     }
                     Step::Closed => {
@@ -572,6 +689,13 @@ async fn run_stream(mut socket: WebSocket, state: AlarmsState, token: Option<Str
                 }
             }
         }
+    }
+}
+
+/// 取り直しを知らせて 1013 で閉じる。
+async fn resync(socket: &mut WebSocket, reason: &'static str) {
+    if send(socket, &Outgoing::Resync { reason }).await.is_ok() {
+        close(socket, CLOSE_RESYNC, reason).await;
     }
 }
 

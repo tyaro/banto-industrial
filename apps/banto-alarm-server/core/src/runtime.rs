@@ -92,11 +92,20 @@
 //! broadcast の送りは待たない（受け手が遅れたら受け手の側で `Lagged` になる）ので、
 //! 判定の task は受け手に止められない。
 //!
+//! snapshot の `conditions` は、前の snapshot の列を写して、前の snapshot の後に確定した
+//! 遷移が触れた condition（[`banto_alarm::Transition::conditions`]。`Engine::commit` が状態を
+//! 変えるのはこの中だけ）だけを差し替える（表示は前の snapshot と共有する。#1620 の 4。
+//! 全件を作り直すと、確定 1 回の時間の大半を占めるため）。定義の適用（表示の情報も変わる）と
+//! 起動は全件を作り直す。debug ビルドでは、差分で作った列が全件の作り直しと一致することを
+//! 毎回確かめる。
+//!
 //! ## 復元
 //!
 //! [`AlarmRuntime::start_applied`] が適用済みの写し（`applied_definitions`）の定義を Engine に
 //! 与え、`condition_states` の行のうち定義にある警報の id を `Input::Restore` で戻す。定義に
-//! 無い行は起動では触らない（次の適用で消す）。
+//! 無い行は起動では触らない（次の適用で消す）。1 件ずつの保存・確定・後始末はふつうの入力と
+//! 同じで、status と snapshot は全部戻してから 1 回だけ出す（1 件ごとに全件を作り直さない。
+//! 受け手はまだいない）。起動の直後の snapshot の `version` は 1。
 //!
 //! ## 定義の適用（P5a、設計 §6「P5a で決めたこと」）
 //!
@@ -193,7 +202,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::alarms::{AppliedDefinitions, Change, Snapshot, StatusUpdate, Update};
+use crate::alarms::{self, AppliedDefinitions, Change, Snapshot, StatusUpdate, Update};
 use crate::api::{EngineState, EngineStatus, UnavailableConditions};
 use crate::definitions::{self, AppliedRecord, AppliedVersion, Definition, DisplayInfo};
 use crate::store::{self, AppliedWrite, SessionInfo, StoreError, StoredEvent};
@@ -651,6 +660,10 @@ pub struct AlarmRuntime {
     specs: watch::Sender<Arc<WatchedSpecs>>,
     /// 確定した状態だけから作った snapshot（モジュール doc「snapshot と変化の配信」）。
     view: watch::Sender<Arc<Snapshot>>,
+    /// 今の snapshot の後に確定した遷移が触れた condition（次の snapshot で差し替える）。
+    view_dirty: BTreeSet<String>,
+    /// 次の snapshot は全件を作り直す（起動・定義の適用）。
+    view_rebuild: bool,
     /// 確定した変化・status の変化の配信。
     updates: broadcast::Sender<Update>,
 }
@@ -769,14 +782,23 @@ impl AlarmRuntime {
             }))
             .0,
             view,
+            view_dirty: BTreeSet::new(),
+            view_rebuild: true,
             updates,
         };
+        // 受け手を作る口（`subscribe_*`・`updates`）は、この関数が返した後にしか呼べない。
+        // そのため、復元の間は配信を出さなくてよい。
+        debug_assert_eq!(runtime.status.receiver_count(), 0);
+        debug_assert_eq!(runtime.view.receiver_count(), 0);
+        debug_assert_eq!(runtime.updates.receiver_count(), 0);
         runtime.reconcile = runtime.referenced_tags();
         for (id, row) in stored {
             if specs.contains_key(&id) {
+                let input = Input::Restore { condition: id, row };
                 runtime
-                    .process(now, &Input::Restore { condition: id, row })
-                    .await?;
+                    .settle_input(now, &input, Disposition::Drop)
+                    .await
+                    .0?;
             }
         }
         runtime.publish_status();
@@ -994,8 +1016,29 @@ impl AlarmRuntime {
         input: &Input,
         disposition: Disposition,
     ) -> Result<Option<AckOutcome>, ProcessError> {
-        let was_unavailable = self.engine.unavailable().is_some();
         let status_before = self.status.borrow().clone();
+        let (result, committed_change) = self.settle_input(now, input, disposition).await;
+        self.publish_status();
+        match committed_change {
+            Some((conditions, events)) => self.publish_change(conditions, events),
+            None if *self.status.borrow() != status_before => self.publish_status_update(),
+            None => {}
+        }
+        result
+    }
+
+    /// 1 つの入力の保存・確定・後始末（status・snapshot・変化は出さない）。結果と、画面へ
+    /// 知らせる変更があれば変わった condition とイベントを返す。
+    async fn settle_input(
+        &mut self,
+        now: Now,
+        input: &Input,
+        disposition: Disposition,
+    ) -> (
+        Result<Option<AckOutcome>, ProcessError>,
+        Option<(Vec<String>, Vec<StoredEvent>)>,
+    ) {
+        let was_unavailable = self.engine.unavailable().is_some();
         let result = self.try_process(now, input).await;
         let mut committed_change = None;
         let result = match result {
@@ -1033,13 +1076,7 @@ impl AlarmRuntime {
                 @ (ProcessError::Step(_) | ProcessError::HubMismatch | ProcessError::NotApplied),
             ) => Err(err),
         };
-        self.publish_status();
-        match committed_change {
-            Some((conditions, events)) => self.publish_change(conditions, events),
-            None if *self.status.borrow() != status_before => self.publish_status_update(),
-            None => {}
-        }
-        result
+        (result, committed_change)
     }
 
     async fn try_process(&mut self, now: Now, input: &Input) -> Result<Committed, ProcessError> {
@@ -1081,9 +1118,11 @@ impl AlarmRuntime {
 
         let ack = transition.ack;
         let changed = transition.changed;
-        let conditions = transition.conditions.keys().cloned().collect();
+        let conditions: Vec<String> = transition.conditions.keys().cloned().collect();
         let entered = entered_unavailable(&self.engine, &transition.conditions);
         self.engine.commit(transition);
+        // 配る変更が無くても覚える（次の snapshot で差し替える）。
+        self.view_dirty.extend(conditions.iter().cloned());
         self.record_rows(states);
         // condition 単位で評価不能になった condition に印を付ける（モジュール doc「印」）。
         // 外すのは Engine 単位と同じく `after_commit` の `retain_marks`。
@@ -1142,18 +1181,29 @@ impl AlarmRuntime {
             .collect()
     }
 
-    /// 確定した今の状態から snapshot を作り直す。
-    /// 送信順の版を 1 進めた値を返す（snapshot・change・status で共通。モジュール doc の
-    /// `version`）。
-    fn publish_view(&self) -> u64 {
-        let version = self.view.borrow().version + 1;
+    /// 確定した今の状態の snapshot を入れ、送信順の版を 1 進めた値を返す（snapshot・
+    /// change・status で共通。モジュール doc の `version`）。`conditions` は、できれば前の
+    /// snapshot の列の差し替えで作る（モジュール doc「snapshot と変化の配信」）。
+    fn publish_view(&mut self) -> u64 {
+        let previous = self.view.borrow().clone();
+        let version = previous.version + 1;
+        let rebuild = std::mem::take(&mut self.view_rebuild);
+        let dirty = std::mem::take(&mut self.view_dirty);
+        // 前の列が空（未適用）・件数が合わないときは全件を作り直す。
+        let conditions = (!rebuild && !previous.conditions.is_empty())
+            .then(|| {
+                alarms::patched_views(&previous.conditions, &self.engine, &self.display, &dirty)
+            })
+            .flatten()
+            .unwrap_or_else(|| alarms::all_views(&self.engine, &self.display));
+        debug_assert_eq!(conditions, alarms::all_views(&self.engine, &self.display));
         let snapshot = Snapshot::build(
             &self.engine,
             version,
             &self.hub_id,
             self.status.borrow().clone(),
             self.applied_view(),
-            &self.display,
+            conditions,
         );
         self.view.send_replace(Arc::new(snapshot));
         version
@@ -1161,12 +1211,12 @@ impl AlarmRuntime {
 
     /// 確定した変化: snapshot を作り直してから配信する（モジュール doc「snapshot と変化の
     /// 配信」）。受け手がいなくても、遅れていても待たない。
-    fn publish_change(&self, conditions: Vec<String>, events: Vec<StoredEvent>) {
+    fn publish_change(&mut self, conditions: Vec<String>, events: Vec<StoredEvent>) {
         self.publish_change_with(conditions, events, None);
     }
 
     fn publish_change_with(
-        &self,
+        &mut self,
         conditions: Vec<String>,
         events: Vec<StoredEvent>,
         applied: Option<AppliedDefinitions>,
@@ -1484,6 +1534,8 @@ impl AlarmRuntime {
         self.record_rows(states);
         self.display = display;
         self.applied = Some(version.clone());
+        // 定義と表示の情報が変わったので、次の snapshot は全件を作り直す。
+        self.view_rebuild = true;
         // 終えた（始め直した）condition の印は外す。残りは、終える `step` が確定した他の
         // condition の満了した待ち・未接続にした結果も含め、ふつうの入力と同じ後始末で絞る
         // （モジュール doc「確定の後の後始末」）。
@@ -1525,7 +1577,7 @@ impl AlarmRuntime {
     }
 
     /// 連番の進まない status の変化（保存の失敗・照合し直しの進み）。
-    fn publish_status_update(&self) {
+    fn publish_status_update(&mut self) {
         let version = self.publish_view();
         let session = self.engine.session();
         let _ = self.updates.send(Update::Status(Arc::new(StatusUpdate {
@@ -1763,6 +1815,7 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alarms::ConditionView;
     use banto_alarm::{Judgement, Sound};
 
     fn judgement() -> Judgement {
@@ -1991,5 +2044,237 @@ mod tests {
         assert!(entered(&engine, &sample("T1", Some(false), Quality::Bad, true)).is_empty());
         // 判定できる値に戻るのは入るのではない。
         assert!(entered(&engine, &bit_value("T1", true)).is_empty());
+    }
+
+    // ---- snapshot の差分の更新と復元（#1620 の 4） ----
+
+    const HUB: &str = "hub-a";
+
+    fn definition(id: &str, tag: &str, message: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": id, "message": message, "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": tag, "activeWhen": true },
+            "ackMode": "manual",
+        })
+    }
+
+    async fn apply_list(rt: &mut AlarmRuntime, at: u64, list: Vec<serde_json::Value>) {
+        let history = store::history_id(&rt.pool).await.unwrap();
+        let revision = rt.applied.as_ref().map_or(1, |a| a.revision + 1);
+        let precondition = rt.applied.as_ref().map_or(Precondition::NoneApplied, |a| {
+            Precondition::Matches(a.etag(&history))
+        });
+        let command = ApplyCommand {
+            project_id: "project-a".into(),
+            revision,
+            hash: definitions::definitions_hash(&list).unwrap(),
+            body: serde_json::to_string(&list).unwrap(),
+            definitions: definitions::parse_definitions(&list).unwrap(),
+            precondition,
+            applier: Applier {
+                username: "eng".into(),
+                account_id: None,
+                account_uid: "uid-eng".into(),
+            },
+            mode: ApplyMode::Apply,
+        };
+        rt.apply_definitions(now(at), command).await.unwrap();
+    }
+
+    /// snapshot の列が、Engine から全件を作り直した列と同じ。
+    fn assert_view(rt: &AlarmRuntime) {
+        assert_eq!(
+            rt.snapshot().conditions,
+            alarms::all_views(&rt.engine, &rt.display)
+        );
+    }
+
+    async fn input(rt: &mut AlarmRuntime, at: u64, input: AlarmInput) {
+        rt.apply(now(at), &input).await.unwrap();
+        assert_view(rt);
+    }
+
+    fn value_of(rt: &AlarmRuntime, tag: &str, value: bool) -> AlarmInput {
+        AlarmInput::value(
+            rt.subscription(),
+            HubValue {
+                tag: tag.into(),
+                value: Some(TagValue::Bool(value)),
+                quality: Quality::Good,
+                int_bits: None,
+                source_timestamp_ms: None,
+                resolved: true,
+            },
+        )
+    }
+
+    fn connection(rt: &AlarmRuntime, state: HubConnection) -> AlarmInput {
+        AlarmInput::connection(rt.subscription(), state)
+    }
+
+    fn ack_of(rt: &AlarmRuntime, id: &str) -> AlarmInput {
+        let state = &rt.engine.condition(id).unwrap().state;
+        AlarmInput::Ack {
+            condition: id.into(),
+            occurrence: state.occurrence.clone().unwrap(),
+            recurrence: state.recurrence,
+            actor: Arc::new(AckActor::Session {
+                user: "op".into(),
+                account_id: None,
+                account_uid: "uid-op".into(),
+                terminal: None,
+            }),
+            request_id: None,
+        }
+    }
+
+    async fn started(pool: &SqlitePool) -> AlarmRuntime {
+        let session = store::begin_session(pool).await.unwrap();
+        let applied = definitions::load_applied(pool, HUB).await.unwrap();
+        AlarmRuntime::start_applied(pool.clone(), HUB, &session, applied.as_ref(), now(0))
+            .await
+            .unwrap()
+    }
+
+    /// 差分で作った snapshot の列は、どの入力の後も全件の作り直しと同じ（debug の照合に
+    /// 頼らずに確かめる）。変わっていない要素は前の snapshot と共有する。
+    #[tokio::test]
+    async fn the_patched_snapshot_matches_a_full_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = store::open(dir.path()).await.unwrap();
+        let mut rt = started(&pool).await;
+        let list = vec![
+            definition("a", "T1", "a"),
+            definition("b", "T2", "b"),
+            definition("c", "T3", "c"),
+        ];
+        apply_list(&mut rt, 1, list).await;
+        assert_view(&rt);
+        let live = connection(&rt, HubConnection::Live);
+        input(&mut rt, 2, live).await;
+        for (at, tag) in [(3, "T1"), (4, "T2"), (5, "T3")] {
+            let value = value_of(&rt, tag, false);
+            input(&mut rt, at, value).await;
+        }
+        let before = rt.snapshot();
+        let value = value_of(&rt, "T2", true);
+        input(&mut rt, 6, value).await;
+        let after = rt.snapshot();
+        assert_eq!(after.conditions[1].display, "active_unacked");
+        assert!(Arc::ptr_eq(&before.conditions[0], &after.conditions[0]));
+        assert!(Arc::ptr_eq(&before.conditions[2], &after.conditions[2]));
+        let ack = ack_of(&rt, "b");
+        input(&mut rt, 7, ack).await;
+        assert_eq!(rt.snapshot().conditions[1].display, "active_acked");
+        let value = value_of(&rt, "T2", false);
+        input(&mut rt, 8, value).await;
+        let value = value_of(&rt, "T1", true);
+        input(&mut rt, 9, value).await;
+        let lost = connection(&rt, HubConnection::Disconnected);
+        input(&mut rt, 10, lost).await;
+        let live = connection(&rt, HubConnection::Live);
+        input(&mut rt, 11, live).await;
+        let value = value_of(&rt, "T1", false);
+        input(&mut rt, 12, value).await;
+        // 文言の変更と追加、続けて削除。
+        let list = vec![
+            definition("0", "T1", "0"),
+            definition("a", "T1", "新しい文言"),
+            definition("b", "T2", "b"),
+            definition("c", "T3", "c"),
+        ];
+        apply_list(&mut rt, 13, list).await;
+        assert_view(&rt);
+        apply_list(&mut rt, 14, vec![definition("b", "T2", "b")]).await;
+        assert_view(&rt);
+        let live = connection(&rt, HubConnection::Live);
+        input(&mut rt, 15, live).await;
+        let value = value_of(&rt, "T2", true);
+        input(&mut rt, 16, value).await;
+    }
+
+    /// 復元は全部戻してから snapshot を 1 回だけ出す。中身は止める前の状態を持つ。
+    #[tokio::test]
+    async fn a_restore_publishes_one_snapshot_with_the_saved_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = store::open(dir.path()).await.unwrap();
+        let mut rt = started(&pool).await;
+        let list = vec![
+            definition("acked", "T1", "1"),
+            definition("unacked", "T2", "2"),
+            definition("returned", "T3", "3"),
+            definition("bad", "T4", "4"),
+        ];
+        apply_list(&mut rt, 1, list).await;
+        let live = connection(&rt, HubConnection::Live);
+        input(&mut rt, 2, live).await;
+        for (at, tag) in [(3, "T1"), (4, "T2"), (5, "T3"), (6, "T4")] {
+            let value = value_of(&rt, tag, at != 6);
+            input(&mut rt, at, value).await;
+        }
+        let ack = ack_of(&rt, "acked");
+        input(&mut rt, 7, ack).await;
+        let value = value_of(&rt, "T3", false);
+        input(&mut rt, 8, value).await;
+        let bad = AlarmInput::value(
+            rt.subscription(),
+            HubValue {
+                tag: "T4".into(),
+                value: None,
+                quality: Quality::Bad,
+                int_bits: None,
+                source_timestamp_ms: None,
+                resolved: true,
+            },
+        );
+        input(&mut rt, 9, bad).await;
+        let stopped = rt.snapshot();
+        let reported = |rt: &AlarmRuntime| {
+            rt.engine
+                .condition("bad")
+                .unwrap()
+                .state
+                .reported_unavailable
+        };
+        assert_eq!(reported(&rt), Some(Unavailable::Bad));
+        drop(rt);
+
+        let mut rt = started(&pool).await;
+        let restored = rt.snapshot();
+        assert_view(&rt);
+        assert_eq!(restored.version, 1, "snapshot は 1 回だけ");
+        assert_eq!(restored.seq, rt.engine.seq());
+        assert_eq!(restored.engine, rt.status());
+        assert_eq!(restored.applied, stopped.applied);
+        assert_eq!(reported(&rt), Some(Unavailable::Bad));
+        assert_eq!(restored.conditions.len(), stopped.conditions.len());
+        for (restored, stopped) in restored.conditions.iter().zip(&stopped.conditions) {
+            let mut expected = ConditionView::clone(stopped);
+            expected.unavailable = Some("initial_value");
+            assert_eq!(**restored, expected);
+        }
+        // 次の変化は snapshot の続きの番号。
+        let mut updates = rt.updates().subscribe();
+        let live = connection(&rt, HubConnection::Live);
+        input(&mut rt, 1, live).await;
+        let value = value_of(&rt, "T2", false);
+        input(&mut rt, 2, value).await;
+        let mut last_version = restored.version;
+        let mut last_seq = restored.seq;
+        while let Ok(update) = updates.try_recv() {
+            let (version, seq) = match &update {
+                Update::Change(change) => (change.version, change.seq),
+                Update::Status(status) => (status.version, status.seq),
+            };
+            assert!(version > last_version);
+            last_version = version;
+            if matches!(update, Update::Change(_)) {
+                assert_eq!(seq, last_seq + 1);
+                last_seq = seq;
+            }
+        }
+        assert_eq!(rt.snapshot().version, last_version);
+        assert_eq!(rt.snapshot().seq, last_seq);
+        assert!(last_seq > restored.seq);
     }
 }

@@ -64,8 +64,9 @@ use sqlx::SqlitePool;
 
 use crate::store::{self, StoreError};
 
-/// 1 回の適用で受ける定義の上限（temp-scada の `MAX_ALARM_DEFINITIONS` と同じ）。
-pub const MAX_DEFINITIONS: usize = 1000;
+/// 1 回の適用で受ける定義の上限。LEAPS の見積もり 1,000〜4,000 件と通信異常の最大 32 件が
+/// 収まる値（2026-12-23 オーナー決定。#1620 の 4 の計測による）。
+pub const MAX_DEFINITIONS: usize = 4096;
 /// 警報の id・Project の id の長さの上限（文字数）。
 pub const MAX_ID_CHARS: usize = 200;
 /// 1 つの定義の分類キー（`labels`）の数の上限。
