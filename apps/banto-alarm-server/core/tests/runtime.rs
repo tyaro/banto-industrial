@@ -81,6 +81,7 @@ fn ack(occurrence: &str, recurrence: u32) -> Input {
             terminal: None,
         }
         .into(),
+        request_id: None,
     }
     .to_engine_input()
 }
@@ -484,6 +485,7 @@ async fn a_no_op_success_does_not_clear_the_store_error_of_a_dropped_input() {
                     terminal: None,
                 }
                 .into(),
+                request_id: None,
             }
             .to_engine_input(),
         )
@@ -709,6 +711,7 @@ async fn apply_keeps_a_failed_value_and_clears_the_error_once_it_is_reconciled()
                 terminal: None,
             }
             .into(),
+            request_id: None,
         },
     )
     .await

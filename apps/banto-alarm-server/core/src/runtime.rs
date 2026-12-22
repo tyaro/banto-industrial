@@ -306,6 +306,8 @@ pub enum AlarmInput {
         occurrence: String,
         recurrence: u32,
         actor: Arc<AckActor>,
+        /// 要求に付いた ID（記録するだけで、判定には使わない。#1620）。
+        request_id: Option<Arc<str>>,
     },
 }
 
@@ -345,6 +347,7 @@ impl AlarmInput {
                 occurrence,
                 recurrence,
                 actor,
+                request_id,
             } => match actor.as_ref() {
                 AckActor::Session {
                     user,
@@ -363,6 +366,7 @@ impl AlarmInput {
                     actor_terminal: terminal.clone(),
                     actor_api_key_id: None,
                     actor_api_key_label: None,
+                    request_id: request_id.as_deref().map(str::to_owned),
                 },
                 AckActor::Scada {
                     user,
@@ -382,6 +386,7 @@ impl AlarmInput {
                     actor_terminal: Some(terminal.clone()),
                     actor_api_key_id: Some(*key_id),
                     actor_api_key_label: Some(key_label.clone()),
+                    request_id: request_id.as_deref().map(str::to_owned),
                 },
             },
         }

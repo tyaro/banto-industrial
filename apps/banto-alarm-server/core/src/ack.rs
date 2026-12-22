@@ -7,7 +7,7 @@
 //! ## 本文と結果
 //!
 //! ```json
-//! { "items": [ { "id": "alarm-1", "occurrence": "0193…", "recurrence": 0 } ] }
+//! { "requestId": "6f1c2a9e-3b7d-4c51-9a0e-2d8b5f4c7e13", "items": [ { "id": "alarm-1", "occurrence": "0193…", "recurrence": 0 } ] }
 //! ```
 //!
 //! 項目の名前は snapshot の condition（[`crate::alarms::ConditionView`]）の `id`・
@@ -15,10 +15,22 @@
 //! 見ている回の列）。項目は 1〜[`MAX_ITEMS`] 件。空・上限超え・形の誤り（知らない欄を
 //! 含む）は 400 で、どの項目も当てない。
 //!
+//! `requestId`（任意。セッションと SCADA のキーの両方）は送る側が要求に付ける ID で、items の
+//! 全件に共通。1〜64 バイトの ASCII の印字できる文字（空白を除く）。外れたものと `null` は 400。
+//! 確認のイベントの `request_id` に残すだけで、**冪等キーではない**: 同じ値で送っても判定は
+//! (`id`, `occurrence`, `recurrence`) だけで行う。
+//!
+//! 利用側は、新しい要求ごとに、利用側の別・インスタンス・再起動をまたいで重ならない ID（UUID
+//! など）を作る。連番は使わない。同じ要求を送り直すときだけ同じ ID を使う。サーバーは一意か
+//! どうかを確かめない。
+//!
 //! 応答は 200 で、送った順に 1 件ずつの結果:
 //!
 //! ```json
-//! { "results": [ { "id": "alarm-1", "occurrence": "0193…", "recurrence": 0, "result": "accepted" } ] }
+//! { "results": [ { "id": "alarm-1", "occurrence": "0193…", "recurrence": 0, "result": "accepted",
+//!   "acknowledgement": { "event_id": "0193…", "seq": 12, "wall_time_ms": 1797000000000,
+//!     "kind": "acked", "actor": "op1", "actor_source": "session", "actor_scada_id": null,
+//!     "actor_terminal": null, "request_id": "6f1c2a9e-3b7d-4c51-9a0e-2d8b5f4c7e13" } } ] }
 //! ```
 //!
 //! `result` は [`AckResult`]: `accepted`（受理）・`other_occurrence`（別の回）・
@@ -26,6 +38,21 @@
 //! 状態は変わらない）・`engine_stopped`（Engine 停止中: 定義が未適用か判定の task が
 //! 止まっている）・`hub_mismatch`（別の Hub を検出している間。下の「Hub の切断中」）・
 //! `internal_error`（想定外。ふつうは起きない）。
+//!
+//! ## 確認した記録（#1620）
+//!
+//! `acknowledgement`（[`crate::store::Acknowledgement`] か `null`。欄は常にある）は、**送った回**
+//! （Hub・`id`・`occurrence`・`recurrence` が同じ）を確認したイベント。応答を失って送り直した
+//! 側が、`request_id` を見て自分の前の要求で受理されたのかを区別する。`accepted`・
+//! `already_acknowledged` のほか、`other_occurrence`・`not_found`（送り直すまでに別の回に
+//! なった・定義が外れた）でも引く。`store_error`・`engine_stopped`・`hub_mismatch`・
+//! `internal_error` は `null`。確認のイベントが無い（`ackMode` が `none` など）ときと、読みに
+//! 失敗したとき（`result` は変えず、標準エラーに記録する）も `null`。**`null` はその回が
+//! 確認されていないことの証明ではない。**
+//!
+//! `request_id` の一致は本人性の証明ではない（SCADA のキーでは `actor`・`actor_terminal` も
+//! 申告）。一致しない・`acknowledgement` が `null` のときは、自分の要求の結果は不明のまま扱う
+//! （受理されたとも、されていないとも決めない）。
 //!
 //! ## 一括の ACK の約束（2026-12-09 オーナーのレビュー）
 //!
@@ -77,9 +104,11 @@ use axum::{Json, Router};
 use banto_alarm::AckOutcome;
 use banto_core::ErrorBody;
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
 
 use crate::auth::{self, AckOperator, AlarmPermission, Auth};
 use crate::runtime::{AckActor, AlarmInput, InputSender, ProcessError, RequestError};
+use crate::store::{self, Acknowledgement};
 use std::sync::Arc;
 
 /// ACK の口のパス。
@@ -93,6 +122,10 @@ pub struct AckState {
     /// 判定の入力の口（`hub_id` が無ければ `None`）。`None` か定義が未適用なら、どの項目も
     /// `engine_stopped`。
     pub input: Option<InputSender>,
+    /// 判定している Hub の id（`input` と同じく無ければ `None`）。
+    pub hub_id: Option<String>,
+    /// 確認のイベントを引く DB。
+    pub pool: SqlitePool,
 }
 
 /// 本文。
@@ -106,6 +139,8 @@ pub struct AckRequest {
     actor_id: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     terminal: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    request_id: Option<String>,
 }
 
 // serde の構造体が受け取れる位置指定の配列は使わせない。
@@ -148,6 +183,11 @@ fn valid_label(value: &str) -> bool {
         })
 }
 
+// actorId と requestId の形。
+fn valid_ascii_id(value: &str) -> bool {
+    (1..=64).contains(&value.len()) && value.bytes().all(|c| c.is_ascii_graphic())
+}
+
 /// 確かめた主体と申告を合わせる。全項目を処理する前に 1 回だけ検査する。
 impl AckActor {
     fn checked(operator: AckOperator, request: &AckRequest) -> Result<Self, &'static str> {
@@ -177,9 +217,11 @@ impl AckActor {
                     .filter(|v| valid_label(v))
                     .ok_or("actor が無いか正しくありません")?;
                 let terminal = terminal.ok_or("terminal が必要です")?;
-                if request.actor_id.as_deref().is_some_and(|v| {
-                    !(1..=64).contains(&v.len()) || !v.bytes().all(|c| c.is_ascii_graphic())
-                }) {
+                if request
+                    .actor_id
+                    .as_deref()
+                    .is_some_and(|v| !valid_ascii_id(v))
+                {
                     return Err("actorId が正しくありません");
                 }
                 Ok(Self::Scada {
@@ -226,6 +268,8 @@ pub struct AckItemResult {
     #[serde(flatten)]
     pub item: AckItem,
     pub result: AckResult,
+    /// 送った回を確認したイベント（モジュール doc「確認した記録」）。
+    pub acknowledgement: Option<Acknowledgement>,
 }
 
 /// 応答。
@@ -268,28 +312,81 @@ async fn ack(
     if request.items.len() > MAX_ITEMS {
         return bad_request(format!("items は {MAX_ITEMS} 件までです"));
     }
+    if request
+        .request_id
+        .as_deref()
+        .is_some_and(|v| !valid_ascii_id(v))
+    {
+        return bad_request("requestId が正しくありません");
+    }
     let actor = match AckActor::checked(operator, &request) {
         Ok(actor) => Arc::new(actor),
         Err(message) => return bad_request(message),
     };
+    let request_id: Option<Arc<str>> = request.request_id.map(Into::into);
     let mut results = Vec::with_capacity(request.items.len());
     for item in request.items {
         let result = match &state.input {
-            Some(input) => ack_one(input, &item, actor.clone()).await,
+            Some(input) => ack_one(input, &item, actor.clone(), request_id.clone()).await,
             None => AckResult::EngineStopped,
         };
-        results.push(AckItemResult { item, result });
+        let acknowledgement = acknowledgement(&state, &item, result).await;
+        results.push(AckItemResult {
+            item,
+            result,
+            acknowledgement,
+        });
     }
     Json(AckResponse { results }).into_response()
 }
 
-async fn ack_one(input: &InputSender, item: &AckItem, actor: Arc<AckActor>) -> AckResult {
+/// 判定が済んだ結果だけ、送った回の確認のイベントを引く。読めなくても受理は確定済みなので
+/// `result` は変えない。
+async fn acknowledgement(
+    state: &AckState,
+    item: &AckItem,
+    result: AckResult,
+) -> Option<Acknowledgement> {
+    match result {
+        AckResult::Accepted
+        | AckResult::AlreadyAcknowledged
+        | AckResult::OtherOccurrence
+        | AckResult::NotFound => {}
+        AckResult::StoreError
+        | AckResult::EngineStopped
+        | AckResult::HubMismatch
+        | AckResult::InternalError => return None,
+    }
+    let read = store::read_acknowledgement(
+        &state.pool,
+        state.hub_id.as_deref()?,
+        &item.id,
+        &item.occurrence,
+        item.recurrence,
+    )
+    .await;
+    read.unwrap_or_else(|err| {
+        eprintln!(
+            "banto-alarm-server: ACK の記録を読めません: {:?}: {err}",
+            item.id
+        );
+        None
+    })
+}
+
+async fn ack_one(
+    input: &InputSender,
+    item: &AckItem,
+    actor: Arc<AckActor>,
+    request_id: Option<Arc<str>>,
+) -> AckResult {
     let answer = input
         .request(AlarmInput::Ack {
             condition: item.id.clone(),
             occurrence: item.occurrence.clone(),
             recurrence: item.recurrence,
             actor,
+            request_id,
         })
         .await;
     match answer {
@@ -327,6 +424,8 @@ mod tests {
             r#"{"items": [], "terminal":"desk", "terminal":"panel"}"#,
             r#"{"items": [], "actorId":"one", "actorId":"two"}"#,
             r#"{"items": [], "actorId":null}"#,
+            r#"{"items": [], "requestId":"one", "requestId":"two"}"#,
+            r#"{"items": [], "requestId":null}"#,
         ] {
             assert!(serde_json::from_str::<AckBody>(body).is_err(), "{body}");
         }

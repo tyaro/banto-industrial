@@ -454,8 +454,9 @@ async fn an_ack_that_could_not_be_stored_is_a_store_error_and_changes_nothing() 
     .execute(&pool)
     .await
     .unwrap();
-    let results = ack(addr, &op, vec![viewed(&before, "alarm-1")]).await;
-    assert_eq!(results, ["store_error"]);
+    let results = ack_with_id(addr, &op, None, vec![viewed(&before, "alarm-1")]).await;
+    assert_eq!(results[0]["result"], "store_error");
+    assert_eq!(results[0].get("acknowledgement"), Some(&Value::Null));
     let after = snapshot(addr, &op).await;
     assert_eq!(after["seq"], before["seq"], "連番は進まない");
     assert_eq!(condition(&after, "alarm-1")["display"], "active_unacked");
@@ -511,7 +512,9 @@ async fn without_definitions_every_item_is_engine_stopped() {
     let addr = server.local_addr();
     let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
     let item = json!({ "id": "alarm-1", "occurrence": "x", "recurrence": 0 });
-    assert_eq!(ack(addr, &op, vec![item]).await, ["engine_stopped"]);
+    let results = ack_with_id(addr, &op, None, vec![item]).await;
+    assert_eq!(results[0]["result"], "engine_stopped");
+    assert_eq!(results[0].get("acknowledgement"), Some(&Value::Null));
     server.shutdown().await.unwrap();
 }
 
@@ -655,10 +658,9 @@ async fn an_ack_while_another_hub_is_detected_is_refused_but_one_while_disconnec
         .unwrap();
     let during = snapshot(addr, &op).await;
     assert_eq!(during["engine"]["reason"], "hub_mismatch", "{during}");
-    assert_eq!(
-        ack(addr, &op, vec![viewed(&viewing, "alarm-1")]).await,
-        ["hub_mismatch"]
-    );
+    let refused = ack_with_id(addr, &op, None, vec![viewed(&viewing, "alarm-1")]).await;
+    assert_eq!(refused[0]["result"], "hub_mismatch");
+    assert_eq!(refused[0].get("acknowledgement"), Some(&Value::Null));
     assert_eq!(
         condition(&snapshot(addr, &op).await, "alarm-1")["acked"],
         false
@@ -910,5 +912,246 @@ async fn ack_only_key_checks_claim_before_any_item_and_accepts_a_viewer_without_
     assert_eq!(viewer["actor_terminal"], claim["terminal"]);
     assert_eq!(viewer.get("actor_scada_id"), Some(&Value::Null));
     assert_eq!(viewer.get("actor_account_uid"), Some(&Value::Null));
+    server.shutdown().await.unwrap();
+}
+
+/// ACK を `request_id` 付きで（`None` は付けずに）送り、`results` を返す。
+async fn ack_with_id(
+    addr: SocketAddr,
+    token: &str,
+    request_id: Option<&str>,
+    items: Vec<Value>,
+) -> Vec<Value> {
+    let mut body = json!({ "items": items });
+    if let Some(request_id) = request_id {
+        body["requestId"] = json!(request_id);
+    }
+    let (code, reply) = session_call(addr, "POST", ACK_PATH, token, Some(&body)).await;
+    assert_eq!(code, 200, "{reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    reply["results"].as_array().unwrap().clone()
+}
+
+/// 履歴の確認のイベント（新しい順）。
+async fn history_acks(addr: SocketAddr, token: &str) -> Vec<Value> {
+    use banto_alarm_server_core::history::HISTORY_PATH;
+    let path = format!("{HISTORY_PATH}?kind=acked,autoAcked");
+    let (code, reply) = session_call(addr, "GET", &path, token, None).await;
+    assert_eq!(code, 200, "{reply}");
+    let page: Value = serde_json::from_str(&reply).unwrap();
+    page["events"].as_array().unwrap().clone()
+}
+
+const ACKNOWLEDGEMENT_FIELDS: [&str; 9] = [
+    "event_id",
+    "seq",
+    "wall_time_ms",
+    "kind",
+    "actor",
+    "actor_source",
+    "actor_scada_id",
+    "actor_terminal",
+    "request_id",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resent_ack_tells_which_request_acknowledged_the_occurrence() {
+    use banto_alarm_server_core::history::EVENTS_PATH;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, op) = acking_server(dir.path()).await;
+    let addr = server.local_addr();
+    let item = viewed(&snapshot(addr, &op).await, "alarm-1");
+
+    let first = ack_with_id(addr, &op, Some("req-1"), vec![item.clone()]).await;
+    assert_eq!(first[0]["result"], "accepted");
+    let record = first[0]["acknowledgement"].clone();
+    assert_eq!(
+        record.as_object().unwrap().len(),
+        ACKNOWLEDGEMENT_FIELDS.len()
+    );
+    assert_eq!(record["kind"], "acked");
+    assert_eq!(record["actor"], "op1");
+    assert_eq!(record["actor_source"], "session");
+    assert_eq!(record["request_id"], "req-1");
+    let history = history_acks(addr, &op).await;
+    assert_eq!(history.len(), 1);
+    for field in ACKNOWLEDGEMENT_FIELDS {
+        assert_eq!(record.get(field), history[0].get(field), "{field}");
+    }
+    assert_eq!(history[0]["detail"]["request_id"], "req-1");
+    let (code, reply) = session_call(addr, "GET", EVENTS_PATH, &op, None).await;
+    assert_eq!(code, 200, "{reply}");
+    let page: Value = serde_json::from_str(&reply).unwrap();
+    for event in page["events"].as_array().unwrap() {
+        let expected = if event["kind"] == "acked" {
+            json!("req-1")
+        } else {
+            Value::Null
+        };
+        assert_eq!(event.get("request_id"), Some(&expected), "{event}");
+    }
+
+    // 同じ要求の送り直し。
+    let again = ack_with_id(addr, &op, Some("req-1"), vec![item.clone()]).await;
+    assert_eq!(again[0]["result"], "already_acknowledged");
+    assert_eq!(again[0]["acknowledgement"], record);
+    // 別の人の別の要求（SCADA のキー）でも、先の記録が返る。
+    let issued = issue_scada_key(addr, &admin, &["alarm.ack"]).await;
+    let other = json!({"requestId":"req-2","actor":"other","terminal":"盤","items":[item.clone()]});
+    let (code, reply) = by_key(addr, &issued, &other).await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["results"][0]["result"], "already_acknowledged");
+    assert_eq!(reply["results"][0]["acknowledgement"], record);
+    // ID の一致は本人性の証明ではない: 別の送信元が同じ requestId を使っても、返るのは受理した
+    // セッションの記録（actor・actor_source は先の人）。
+    let same_id = json!({"requestId":"req-1","actor":"other","terminal":"盤","items":[item]});
+    let (code, reply) = by_key(addr, &issued, &same_id).await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["results"][0]["result"], "already_acknowledged");
+    let returned = &reply["results"][0]["acknowledgement"];
+    assert_eq!(returned["request_id"], "req-1");
+    assert_eq!(returned["actor"], "op1");
+    assert_eq!(returned["actor_source"], "session");
+    assert_eq!(history_acks(addr, &op).await, history);
+
+    server.shutdown().await.unwrap();
+    assert_eq!(ack_events(dir.path()).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resent_old_occurrence_still_returns_its_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, op) = acking_server(dir.path()).await;
+    let addr = server.local_addr();
+    let input = server.input().unwrap();
+    let issued = issue_scada_key(addr, &admin, &["alarm.ack"]).await;
+    let old = viewed(&snapshot(addr, &op).await, "alarm-1");
+    let claim = json!({"requestId":"req-scada","actor":"viewer","actorId":"sub-1",
+        "terminal":"盤 1","items":[old]});
+    let (code, reply) = by_key(addr, &issued, &claim).await;
+    assert_eq!(code, 200, "{reply}");
+    let record = reply["results"][0]["acknowledgement"].clone();
+    assert_eq!(record["actor_source"], "scada");
+    assert_eq!(record["actor_scada_id"], "sub-1");
+    assert_eq!(record["actor_terminal"], "盤 1");
+    assert_eq!(record["request_id"], "req-scada");
+
+    // 復帰して再発報。古い回の送り直しには古い回の記録が付く。
+    input.request(bit_value("T1", false)).await.unwrap();
+    input.request(bit_value("T1", true)).await.unwrap();
+    let results = ack_with_id(addr, &op, Some("req-3"), vec![old]).await;
+    assert_eq!(results[0]["result"], "other_occurrence");
+    assert_eq!(results[0]["acknowledgement"], record);
+
+    // まだ確認していない回を、ずれた再発報の数で送っても何も付かない。無い id も同じ。
+    let current = viewed(&snapshot(addr, &op).await, "alarm-1");
+    let mut shifted = current.clone();
+    shifted["recurrence"] = json!(current["recurrence"].as_u64().unwrap() + 1);
+    let mut unknown = current;
+    unknown["id"] = json!("no-such-alarm");
+    let results = ack_with_id(addr, &op, None, vec![shifted, unknown]).await;
+    assert_eq!(results[0]["result"], "other_occurrence");
+    assert_eq!(results[1]["result"], "not_found");
+    for result in &results {
+        assert_eq!(result.get("acknowledgement"), Some(&Value::Null));
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automatic_acknowledgement_is_returned_without_an_actor() {
+    let dir = tempfile::tempdir().unwrap();
+    definitions::seed(
+        dir.path(),
+        "hub-a",
+        "project-a",
+        1,
+        &json!([{
+            "id": "alarm-1", "name": "alarm-1", "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": "T1", "activeWhen": true },
+            "onDelayMs": 0, "ackMode": "autoOnReturn",
+        }]),
+    )
+    .await
+    .unwrap();
+    let server = start(config(dir.path())).await.unwrap();
+    let addr = server.local_addr();
+    let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
+    let input = server.input().unwrap();
+    input
+        .request(AlarmInput::connection(0, HubConnection::Live))
+        .await
+        .unwrap();
+    input.request(bit_value("T1", true)).await.unwrap();
+    let item = viewed(&snapshot(addr, &op).await, "alarm-1");
+    input.request(bit_value("T1", false)).await.unwrap();
+
+    let results = ack_with_id(addr, &op, Some("req-1"), vec![item]).await;
+    let record = &results[0]["acknowledgement"];
+    assert_eq!(record["kind"], "autoAcked", "{results:?}");
+    for field in [
+        "actor",
+        "actor_source",
+        "actor_scada_id",
+        "actor_terminal",
+        "request_id",
+    ] {
+        assert_eq!(record.get(field), Some(&Value::Null), "{field}");
+    }
+    assert_eq!(
+        record["event_id"],
+        history_acks(addr, &op).await[0]["event_id"]
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_request_id_is_refused_and_an_omitted_one_is_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, op) = acking_server(dir.path()).await;
+    let addr = server.local_addr();
+    let issued = issue_scada_key(addr, &admin, &["alarm.ack"]).await;
+    let item = viewed(&snapshot(addr, &op).await, "alarm-1");
+    for bad in [
+        json!(""),
+        json!("x".repeat(65)),
+        json!("a b"),
+        json!("要求"),
+        json!("a\u{7f}"),
+        json!(1),
+        Value::Null,
+    ] {
+        let session = json!({"requestId":bad,"items":[item]});
+        let (code, reply) = session_call(addr, "POST", ACK_PATH, &op, Some(&session)).await;
+        assert_eq!(code, 400, "{session} → {reply}");
+        let scada = json!({"requestId":bad,"actor":"a","terminal":"b","items":[item]});
+        assert_eq!(by_key(addr, &issued, &scada).await.0, 400, "{scada}");
+    }
+    assert!(ack_events(dir.path()).await.is_empty());
+
+    // 上限ちょうどは受ける。省略は null。
+    let longest = "x".repeat(64);
+    let results = ack_with_id(addr, &op, Some(&longest), vec![item]).await;
+    assert_eq!(results[0]["result"], "accepted");
+    assert_eq!(
+        results[0]["acknowledgement"]["request_id"],
+        longest.as_str()
+    );
+    server
+        .input()
+        .unwrap()
+        .request(bit_value("T2", true))
+        .await
+        .unwrap();
+    let second = viewed(&snapshot(addr, &op).await, "alarm-2");
+    let results = ack_with_id(addr, &op, None, vec![second]).await;
+    assert_eq!(results[0]["result"], "accepted");
+    assert_eq!(
+        results[0]["acknowledgement"].get("request_id"),
+        Some(&Value::Null)
+    );
+    let history = history_acks(addr, &op).await;
+    assert_eq!(history[0].get("request_id"), Some(&Value::Null));
+    assert_eq!(history[0]["detail"].get("request_id"), None);
     server.shutdown().await.unwrap();
 }

@@ -700,6 +700,7 @@ async fn only_a_round_that_is_active_or_unacked_writes_ended_when_definitions_ch
                     terminal: None,
                 }
                 .into(),
+                request_id: None,
             })
             .await
             .unwrap();
@@ -787,6 +788,7 @@ async fn ended_with_other_alarms_delay_settled(
                 terminal: None,
             }
             .into(),
+            request_id: None,
         })
         .await
         .unwrap();

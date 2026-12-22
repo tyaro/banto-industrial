@@ -565,6 +565,8 @@ async fn start_server(
     .merge(ack::router(
         AckState {
             input: engine.as_ref().map(|engine| engine.input.clone()),
+            hub_id: config.hub_id.clone(),
+            pool: pool.clone(),
         },
         &auth,
     ))
