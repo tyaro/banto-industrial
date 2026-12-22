@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use banto_alarm::{
     AckMode, ConditionSpec, Engine, EngineUnavailable, Input, LastState, Now, Quality, Sample,
-    Session, Source, TagValue, Timer, Unavailable,
+    Session, Source, SpecError, TagValue, Timer, Unavailable,
 };
 use serde_json::{json, Value};
 
@@ -67,6 +67,7 @@ fn input(value: &Value) -> Input {
                     other => panic!("品質: {other}"),
                 },
                 value: value.get("value").map(tag_value),
+                int_bits: value["intBits"].as_u64().map(|bits| bits as u8),
                 source_timestamp_ms: value["sourceTimestampMs"].as_i64(),
             },
         },
@@ -475,6 +476,7 @@ fn evaluation_key_ignores_display_and_tracks_evaluation() {
         source: Source::Bit {
             tag: tag.into(),
             active_when: true,
+            bit: None,
         },
         on_delay_ms: 0,
         off_delay_ms: 0,
@@ -514,6 +516,7 @@ fn signed_zero_change_resets_live_condition_like_the_durable_hash() {
                     resolved: true,
                     quality: Quality::Good,
                     value: Some(TagValue::Number(1.0)),
+                    int_bits: None,
                     source_timestamp_ms: None,
                 },
             },
@@ -570,6 +573,7 @@ fn last_state_round_trips_and_keeps_the_open_reason() {
                 source: Source::Bit {
                     tag: "B".into(),
                     active_when: true,
+                    bit: None,
                 },
                 on_delay_ms: 0,
                 off_delay_ms: 0,
@@ -588,6 +592,7 @@ fn last_state_round_trips_and_keeps_the_open_reason() {
             resolved: true,
             quality,
             value: bit.map(TagValue::Bool),
+            int_bits: None,
             source_timestamp_ms: None,
         },
     };
@@ -612,4 +617,178 @@ fn last_state_round_trips_and_keeps_the_open_reason() {
     assert_eq!(row.occurrence.as_deref(), Some("occ"));
     let text = serde_json::to_string(&row).unwrap();
     assert_eq!(serde_json::from_str::<LastState>(&text).unwrap(), row);
+}
+
+// ---- ワードのビット（#1620） ----
+
+fn word(bit: Option<u8>, active_when: bool) -> ConditionSpec {
+    ConditionSpec {
+        source: Source::Bit {
+            tag: "W".into(),
+            active_when,
+            bit,
+        },
+        on_delay_ms: 0,
+        off_delay_ms: 0,
+        ack_mode: AckMode::Manual,
+    }
+}
+
+fn word_input(value: TagValue, int_bits: Option<u8>, at: i64) -> Input {
+    Input::Value {
+        tag: "W".into(),
+        sample: Sample {
+            resolved: true,
+            quality: Quality::Good,
+            value: Some(value),
+            int_bits,
+            source_timestamp_ms: Some(at),
+        },
+    }
+}
+
+/// 1 つの値を当てた後の (成立して発報中か, 評価不能の理由)。
+fn judge_word(
+    bit: u8,
+    active_when: bool,
+    value: TagValue,
+    int_bits: Option<u8>,
+) -> (bool, Option<Unavailable>) {
+    let mut engine = Engine::new(Session {
+        id: "s".into(),
+        generation: 1,
+    });
+    engine.define("a", word(Some(bit), active_when)).unwrap();
+    let now = Now {
+        mono_ms: 1,
+        wall_ms: 1,
+    };
+    let transition = engine
+        .step(now, &word_input(value, int_bits, 1), &mut || {
+            "occ".to_owned()
+        })
+        .unwrap();
+    engine.commit(transition);
+    let state = &engine.condition("a").unwrap().state;
+    (state.active, state.unavailable)
+}
+
+#[test]
+fn a_word_bit_is_taken_from_signed_and_unsigned_integers() {
+    let set = |bit, number: f64, width| {
+        let (active, unavailable) = judge_word(bit, true, TagValue::Number(number), Some(width));
+        assert_eq!(unavailable, None, "bit {bit} of {number} ({width})");
+        active
+    };
+    // u16 のビット 0・15。
+    assert!(set(0, 1.0, 16) && !set(0, 2.0, 16));
+    assert!(set(15, 32768.0, 16) && !set(15, 32767.0, 16));
+    assert!(set(15, 65535.0, 16));
+    // i16 の負の数（2 の補数）。
+    for bit in 0..16 {
+        assert!(set(bit, -1.0, 16), "-1 のビット {bit}");
+        assert_eq!(set(bit, -32768.0, 16), bit == 15, "-32768 のビット {bit}");
+    }
+    // u32・i32 のビット 31。
+    assert!(set(31, 2_147_483_648.0, 32) && !set(31, 2_147_483_647.0, 32));
+    assert!(set(31, -2_147_483_648.0, 32) && set(31, 4_294_967_295.0, 32));
+    // activeWhen=false はビットが落ちているときに成立する。
+    let low = |number| judge_word(3, false, TagValue::Number(number), Some(16)).0;
+    assert!(low(0.0) && !low(8.0));
+}
+
+#[test]
+fn a_word_bit_that_cannot_be_read_is_unavailable() {
+    let mismatch = |bit, value: TagValue, width| {
+        assert_eq!(
+            judge_word(bit, false, value.clone(), width),
+            (false, Some(Unavailable::TypeMismatch)),
+            "bit {bit} of {value:?} ({width:?})"
+        );
+    };
+    let number = TagValue::Number;
+    mismatch(16, number(0.0), Some(16));
+    mismatch(0, number(1.5), Some(16));
+    mismatch(0, TagValue::Bool(true), Some(16));
+    mismatch(0, TagValue::Text("1".into()), Some(16));
+    mismatch(0, number(1.0), None);
+    mismatch(0, number(65536.0), Some(16));
+    mismatch(0, number(-32769.0), Some(16));
+    mismatch(0, number(4_294_967_296.0), Some(32));
+    mismatch(0, number(-2_147_483_649.0), Some(32));
+    for number in [f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            judge_word(0, true, TagValue::Number(number), Some(16)),
+            (false, Some(Unavailable::NonFinite))
+        );
+    }
+}
+
+#[test]
+fn other_bits_of_the_same_word_do_not_change_the_condition() {
+    let mut engine = Engine::new(Session {
+        id: "s".into(),
+        generation: 1,
+    });
+    engine.define("a", word(Some(0), true)).unwrap();
+    let mut ids = || "occ".to_owned();
+    let now = |mono_ms| Now {
+        mono_ms,
+        wall_ms: 1,
+    };
+    for (at, number) in [(1, 1.0), (2, 0.0)] {
+        let first = engine
+            .step(
+                now(at),
+                &word_input(TagValue::Number(number), Some(16), 1),
+                &mut ids,
+            )
+            .unwrap();
+        engine.commit(first);
+        // ビット 0 以外だけが変わる（観測の時刻も進む）。
+        let other = engine
+            .step(
+                now(at),
+                &word_input(TagValue::Number(number + 0x8002 as f64), Some(16), 2),
+                &mut ids,
+            )
+            .unwrap();
+        assert!(!other.changed);
+        assert!(other.events.is_empty());
+        engine.commit(other);
+        let state = &engine.condition("a").unwrap().state;
+        assert_eq!(
+            state.observation.as_ref().unwrap().value,
+            TagValue::Bool(number == 1.0),
+            "判定の値はワードでなくビット"
+        );
+    }
+}
+
+#[test]
+fn the_bit_number_is_part_of_the_evaluation_key_only_when_present() {
+    // bit の無い定義の鍵は前からの文字列のまま（保存した最後の状態の hash の元）。
+    assert_eq!(
+        word(None, true).evaluation_key(),
+        "v1|bit|1:W|true|on=0|off=0|ack=manual"
+    );
+    assert_eq!(
+        word(Some(0), true).evaluation_key(),
+        "v1|bit|1:W|true|bit=0|on=0|off=0|ack=manual"
+    );
+    assert_ne!(
+        word(Some(0), true).evaluation_key(),
+        word(Some(1), true).evaluation_key()
+    );
+    assert_eq!(
+        serde_json::to_value(&word(None, true).source).unwrap(),
+        json!({ "kind": "bit", "tag": "W", "activeWhen": true })
+    );
+}
+
+#[test]
+fn spec_validation_limits_the_bit_number() {
+    assert!(word(Some(0), true).validate().is_ok());
+    assert!(word(Some(31), true).validate().is_ok());
+    assert_eq!(word(Some(32), true).validate(), Err(SpecError::InvalidBit));
 }

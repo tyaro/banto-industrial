@@ -27,6 +27,9 @@ pub struct Sample {
     pub resolved: bool,
     pub quality: Quality,
     pub value: Option<TagValue>,
+    /// 整数の型のタグの幅（ビット数）。ワードのビットの定義（[`crate::Source::Bit`] の
+    /// `bit`）の判定に使う。`None` は、整数でないか、値が正確に運べない型（64 ビット）。
+    pub int_bits: Option<u8>,
     /// Hub の source timestamp（参考。判定・並びには使わない）。
     pub source_timestamp_ms: Option<i64>,
 }

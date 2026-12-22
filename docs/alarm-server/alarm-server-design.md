@@ -67,6 +67,7 @@ PLC ──SLMP 等── Hub ──WebSocket 購読（banto-tagclient）── �
 - `banto-tagclient` の購読（WebSocket、`external_name` で bind）。読む値は値 `v`・品質 `q`（good・stale・bad）・時刻 `t`（Hub の値の時刻）・catalog での解決の有無。
 - **Hub の購読キー**（#1543）。新規発行する場合は Hub の API キー画面でスコープを空のまま発行し、設定ファイルの `[hub].api_key` に指定する。警報の定義が参照する収集グループが REST・WebSocket に公開されていることを確認する。新方式のキーは同じ経路で公開中の書込可のタグにも書けるため、発行前に各グループの公開範囲とタグの書込可の設定を確認する。有効な旧方式の読取り専用キーは、更新後も従来の読み取りスコープのまま使える。
 - **警報ビットの成立**: タグの型が bool（または 0/1 の整数）で、`v` が定義の発報極性（`activeWhen`: 1 で発報か 0 で発報か）と一致したら成立。品質が good のときだけ判定に使う。
+- **ワードのビット**（#1620）: 定義の `source.bit` があるときは、整数のタグ（`i16`・`u16`・`i32`・`u32`）のそのビットが発報極性と一致したら成立。型の幅を超えるビットや整数でない値は型不一致（§6「#1620 で決めたこと」）。
 - **最初の良好値から判定**: 起動・再接続・定義の適用の直後は「初期値待ち」で、最初の good の値が届いてから判定する。持っていた古い値や欠けた値で発報・復帰させない（temp-scada 段階 3 §4.5 と同じ）。
 - **時刻**: 判定と並びは警報サーバーの到着順と単調時計で行う。Hub の `t` は「観測の時刻」の参考の列としてイベントに残す（後戻り・欠けがありうる）。発報の時刻の表示には警報サーバーの壁時計を使い、観測の時刻を添える。
 - **通信断の間**: 直前の状態（発報中・未確認など）をそのまま持ち、「評価不能」を示す（新しい発報・復帰は起こさない）。理由の分け方は段階 3 §4.5 の表を引き継ぐ（Engine 単位: 未接続・受信の途絶。condition 単位: 初期値待ち・更新停止〔stale〕・不良〔bad〕・未解決・値なし・型不一致）。Engine 単位の理由はイベントを 1 件だけ書く（接続の揺れで履歴を溢れさせない）。
@@ -109,6 +110,7 @@ temp-scada の段階 3 §4 の形をそのまま使う。
 | 警報の id  | Project の中で変わらない id（UUID v7）。並びと ACK はこの id で指す |
 | タグ       | Hub のタグの `external_name`                                        |
 | 発報極性   | `activeWhen`（1 か 0）                                              |
+| ビット番号 | 任意の `source.bit`（0〜31。整数のワードの 1 ビット。0 が最下位）   |
 | 文言       | 一覧に出す文                                                        |
 | 優先度     | severity（段階 3 の値をそのまま）                                   |
 | 遅延       | 発報の遅延・復帰の遅延（ミリ秒。無ければ 0）                        |
@@ -296,6 +298,19 @@ temp-scada の段階 3 §4 の形をそのまま使う。
   - **`actor`・`actorId`・`terminal` は scada-server が自分の情報から決める**: ログインしたブラウザなら scada-server のセッションの利用者、ログイン無しの端末なら端末の登録の名前と組み込みの閲覧者の名前。端末・ブラウザが本文で名乗った値は使わない。
 - **temp-scada への申し送り**: 上の scada-server の契約を守る。temp-scada の受入に「閲覧者（ログイン無しの許可した端末）と管理者は中継できる・Guest と登録の無い端末では警報サーバーへの呼び出しが起きない・端末が名乗った `actor` は記録に載らない」を足す。キーには `alarm.read` と `alarm.ack` の両方を付け、scada-server 1 台に 1 つ。`actor`・`terminal` の上限と文字の規則は送る前に SCADA 側でも確かめる。Guest の ACK を止めるのは scada-server の責任で、警報サーバーは止めない。401 はキーの失効として運用の警告に出す（ログインし直す処理は要らない）。別々の端末の ACK をまとめない。送り直しは一括の ACK の約束に従う。履歴の表示では `actor_source` で SCADA の申告を見分ける。
 
+### #1620 で決めたこと（ワードのビット、2026-12-22）
+
+- **形**: `source` は `{"kind":"bit","tag":"<ワードのタグ>","bit":n,"activeWhen":true}`。`bit` は任意の 0〜31 の整数（0 が最下位）で、`null`・小数・負は断る。16 ビットのワード 1 つに最大 16 件を割り当てられる。`bit` の無い定義の判定・評価に関わる内容の hash・定義の版の hash・イベントの形は変えない。`bit` が違う定義は評価に関わる内容が違う。
+- **型と幅**: 対象は `i16`・`u16`（16 ビット）と `i32`・`u32`（32 ビット）。幅は catalog の型から決め、負の数は 2 の補数のビットで読む。
+- **読めないときは評価不能**: 幅を超えるビット（`u16` のビット 16 など）・整数でない値・型の範囲の外の値・対象外の型は型不一致（NaN・無限大は非有限）。「発報していない」にはしない。
+- **64 ビットは対象外**: 値は f64 で運ぶので、2^53 を超えると下のビットが正確でない。
+- **判定の値はビット**: 判定に使う値は取り出したビットの bool。同じワードのほかのビットが変わっても、その condition の状態とイベントは変わらない。
+- **0/1 の扱い**: 有効な定義どうしで、同じタグを `bit` のある定義と無い定義の両方で使う列は、適用の検査で断る（`bit` のある側の各定義に `source.bit` の `conflict`。何も当てない）。混ざると `bit` の無い側は 0/1 の整数を読めず、変えていない警報が黙って評価不能になるため。無効の定義は数えない。判定の側も、`bit` のある定義を持つタグは数のまま渡す（守りの二重化）。
+- **スケールなしのタグを使う**: catalog にはスケールの情報が無く、値がスケール済みかを警報サーバーは見分けられない。ビットを使うタグはスケールを設定しない（設定すると、整数になった換算後の値のビットを読んでしまう）。
+- **LEAPS への移行の受入条件**:
+  - 定義を作る側で、ビットを使うタグにスケールが無いことを照合するか、適用の手順で確認する。
+  - 統括 PLC は、局の通信異常の間もその局の警報領域を 0 にせず、前の値を保つ（2026-12-22 オーナー決定）。統括との通信が正常で品質が good なら、0 は通常の復帰として記録されるため。警報サーバーに、設備の状態で評価を止める機能は足さない。この形では、断の間の警報は評価不能と示さず前の状態のまま見え、断の間の変化は戻った時刻の発報・復帰として記録する（「評価不能の間に変わった」の印は付かない）。局の断は別の警報で示す。統括 PLC のプログラムの変更と、断・復旧・PLC の起動し直しを含めた結合試験は、これから行う。
+
 ### #1620 で決めたこと（確認の要求 ID、2026-12-22）
 
 [#1620](https://github.com/tyaro/banto-industrial/issues/1620) の 5。ACK の応答を失った利用側が送り直したとき、自分の前の要求で受理されたのか、ほかの人が確認したのかを区別できるようにする。
@@ -340,7 +355,7 @@ temp-scada の段階 3 §4 の形をそのまま使う。
 - **上下限（`source.kind = "threshold"`）は今は断る**（`unsupported`）: 状態機械は持つが、temp-scada の上下限は 1 つの定義が限界ごとに複数の condition（`<id>:hh` など）に分かれ、限界ごとに文言・優先度を持つので、受入の範囲（U6=a）に入れる段で展開の規則と試験を足す。
 - **hash（U8=a）**: `definitions`（JSON の配列そのもの）を RFC 8785（JSON Canonicalization Scheme）と同じ規則で正規化した UTF-8 のバイト列の SHA-256 を、小文字の 16 進 64 桁にしたもの。規則: 空白を入れない／配列の並びはそのまま（並べ替えると hash は変わる）／オブジェクトの鍵は UTF-16 の符号単位の順（ASCII の鍵ならバイトの順）／文字列は `"`・`\`・制御文字だけを逃がし（`\b`・`\f`・`\n`・`\r`・`\t`、ほかの U+0000〜U+001F は小文字の `\u00xx`）、`/` や日本語はそのまま／数は ECMAScript の `Number.prototype.toString`（`JSON.stringify` と同じ。`1.0` は `1`、`-0` は `0`、1e21 以上と 1e-6 未満だけ指数で `1e+21`・`1e-7`）で、±(2^53−1) を超える整数は断る。JavaScript では鍵を並べ替えて `JSON.stringify` すれば同じ列になる。見本: `[{"enabled":true,"id":"a1","name":"炉","onDelayMs":1000,"severity":"high","source":{"activeWhen":true,"kind":"bit","tag":"T1"}}]` の hash は `a49738f4fe953633a60d2ecf783e51a32b582c9897398070a71e9e2ae9affef7`（`definitions::tests`）。警報サーバーが計算し直し、本文の `hash` と違えば 400 `hash_mismatch`（計算した値を `computed` に返す）。適用済みの写しの本文は正規化した形で保存する。
 - **版の前提**: `ETag` は**適用の世代**から作る強い entity tag（`"<履歴の id>-<適用の世代>-<hash の先頭 16 桁>"`）。適用の世代は `applied_definitions.apply_generation`（migration `0106`）で、写しが変わる適用のたびに 1 増え、同じ版を送り直した `unchanged` では変わらない。`GET`・`PUT` の本文の版にも `apply_generation` を出す。hash だけの `ETag` では、同じ定義で revision だけ進めた適用を挟んでも古い `ETag` が通り、前の版の内容に戻すと古い `ETag` がまた通るため（2026-12-09、PR #1490 のオーナーのレビュー）。内容の照合は本文の `hash` のまま。適用の世代は DB の中の数なので、DB の復元（`restore`）の後に同じ番号が別の適用に再び振られうる。そのため `ETag` の頭に今の履歴の id（`history.history_id`）を付ける。復元で履歴の id が新しくなるので `ETag` も変わり、復元の前に見た `ETag` の `If-Match` は通らない（ふつうの再起動では履歴の id は変わらず `ETag` も変わらない）。`PUT` は `If-Match: <今の ETag>`、最初の適用だけ `If-None-Match: *` を要する。どちらも無ければ 428 `precondition_required`、合わなければ 412 `precondition_failed`（今の `ETag` を `current_etag` に）。`If-Match: *` は 400（今の版を確かめずに上書きできるため）。版の前提の確かめは判定の task の中で行う（同時の 2 つの適用で後のものが前のものを黙って上書きしない）。
-- **結果**: 200 は受理（`unchanged: false`）か同じ版（同じ Project・revision・hash。何も書かず `unchanged: true`）で、本文は版（`applied`）と `added`・`changed`・`removed`・`display_changed`・`ended`（回を終えた警報）、`ETag` は適用後の版。400 は形の誤り（`bad_request`）・`hash_mismatch`・検査の誤り（`invalid_definitions`。`problems` に `index`・`id`・`field`〔`source.tag` など〕・`code`〔`missing`・`invalid_type`・`empty`・`too_long`・`duplicate`・`unknown_field`・`invalid_value`・`out_of_range`・`unsupported`・`not_object`〕・`message` の列。1 つでもあれば何も当てない）。409 は別の Project（`other_project`、`current_project_id`。差し替えは P5b の引き継ぎの口）と、同じ revision で別の hash（`revision_reused`）。503 は保存できない（`store_error`）・判定の task が止まっている（`engine_stopped`）。誤りの本文は `{"kind", "message", …}`。順は 404 → 428 → 本文の形 → hash → 検査 → Project → 版の前提 → 同じ版。
+- **結果**: 200 は受理（`unchanged: false`）か同じ版（同じ Project・revision・hash。何も書かず `unchanged: true`）で、本文は版（`applied`）と `added`・`changed`・`removed`・`display_changed`・`ended`（回を終えた警報）、`ETag` は適用後の版。400 は形の誤り（`bad_request`）・`hash_mismatch`・検査の誤り（`invalid_definitions`。`problems` に `index`・`id`・`field`〔`source.tag` など〕・`code`〔`missing`・`invalid_type`・`empty`・`too_long`・`duplicate`・`unknown_field`・`invalid_value`・`out_of_range`・`unsupported`・`not_object`・`conflict`〕・`message` の列。1 つでもあれば何も当てない）。409 は別の Project（`other_project`、`current_project_id`。差し替えは P5b の引き継ぎの口）と、同じ revision で別の hash（`revision_reused`）。503 は保存できない（`store_error`）・判定の task が止まっている（`engine_stopped`）。誤りの本文は `{"kind", "message", …}`。順は 404 → 428 → 本文の形 → hash → 検査 → Project → 版の前提 → 同じ版。
 - **適用は 1 トランザクション**: 判定の task が、ほかの入力と同じ順に当てる（入力の口に「定義の適用」を足した）。Engine の写しの上で、評価に関わる内容（タグ・発報極性・遅延・ACK の種類＝`ConditionSpec::evaluation_key`）が変わった・`enabled: false` にした condition を `definitionChanged`、列から消えた condition を `definitionDeleted` で終え（`Input::EndCondition`）、`Engine::replace_definitions` で置き換える。適用済みの写し（upsert）・最後の状態（終えた condition と定義に無い古い行は消し、足した・始め直した condition は初期の状態）・終えた回の `ended`・適用のイベント `definitionsApplied`（`detail` に版・前の版・`added`・`changed`・`removed`・`displayChanged`。`ended` の後に書く）を 1 つのトランザクションで書き、**書けたときだけ** Engine を差し替える。書けなければ Engine・適用中の版・表示の情報は前のまま（P3a の規則と同じ。503 を返し、status の `store_error` に出す）。保存に失敗して持っている通信の状態の境目があれば先に当て、当てられなければ適用しない（ACK と同じ）。
 - **condition を終える規則（U9=a で実装。オーナーの確認待ち）**: 名前・文言・優先度だけの変更では回を終えない（表示だけ更新し、snapshot・配信に出る）。タグ・発報極性・遅延・ACK の種類の変更・無効化・削除は終える。`ended` のイベントは、終える時点（満了済みの待ちを確定した後）の condition が発報中か未確認のときだけ書き（`unacked` で未確認だったかが分かる。復帰して確認も済んだ警報は最後の回の識別子が残っていても書かない）、正常の condition の終わりは書かない。始め直した condition は初期値待ちから。
 - **配信**: 1 つの適用は Engine の変更の連番をちょうど 1 進め、`change` を 1 つ送る（`conditions` は適用の前後の全 condition、`removed` は消えた condition、`events` は `ended` と `definitionsApplied`、`applied` に新しい版。適用でない `change` には `applied` の欄を出さない）。snapshot の `applied` も新しい版になる。

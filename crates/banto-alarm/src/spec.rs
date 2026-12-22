@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 /// on／off delay の上限（設計§3、0〜600000 ms）。
 pub const MAX_DELAY_MS: u64 = 600_000;
 
+/// ワードのビット番号の上限（32 ビット整数の最上位）。
+pub const MAX_BIT_INDEX: u8 = 31;
+
 /// しきい値の限界の名前。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -48,9 +51,16 @@ pub enum Source {
         #[serde(default)]
         deadband: f64,
     },
-    /// bit タグ。`activeWhen` と等しい値で成立する。
+    /// bit タグ、または整数（ワード）タグの 1 ビット。`activeWhen` と等しい値で成立する。
     #[serde(rename_all = "camelCase")]
-    Bit { tag: String, active_when: bool },
+    Bit {
+        tag: String,
+        active_when: bool,
+        /// ワードの中のビット番号（0 が最下位。0〜[`MAX_BIT_INDEX`]）。無ければ bit タグ。
+        /// あれば、タグの整数の型の幅（[`crate::Sample::int_bits`]）の中でだけ判定する。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bit: Option<u8>,
+    },
 }
 
 impl Source {
@@ -108,6 +118,7 @@ pub enum SpecError {
     NonFiniteLimit,
     InvalidDeadband,
     DelayTooLong,
+    InvalidBit,
 }
 
 impl std::fmt::Display for SpecError {
@@ -117,6 +128,7 @@ impl std::fmt::Display for SpecError {
             SpecError::NonFiniteLimit => "限界の値が有限ではありません",
             SpecError::InvalidDeadband => "deadband は有限で 0 以上にしてください",
             SpecError::DelayTooLong => "delay は 0〜600000 ms にしてください",
+            SpecError::InvalidBit => "bit は 0〜31 にしてください",
         };
         f.write_str(text)
     }
@@ -142,6 +154,11 @@ impl ConditionSpec {
                 return Err(SpecError::InvalidDeadband);
             }
         }
+        if let Source::Bit { bit: Some(bit), .. } = &self.source {
+            if *bit > MAX_BIT_INDEX {
+                return Err(SpecError::InvalidBit);
+            }
+        }
         if self.on_delay_ms > MAX_DELAY_MS || self.off_delay_ms > MAX_DELAY_MS {
             return Err(SpecError::DelayTooLong);
         }
@@ -150,7 +167,7 @@ impl ConditionSpec {
 
     /// 評価に関わる内容の正規の文字列（設計§5.2 の hash の元）。
     ///
-    /// 発生元の種類・タグ・`activeWhen`、自分の限界の名前と値、deadband、on／off delay、
+    /// 発生元の種類・タグ・`activeWhen`・ビット番号（あるときだけ）、自分の限界の名前と値、deadband、on／off delay、
     /// `ackMode` を含む。表示の情報は含めない。host はこれを hash にして「最後の状態」の
     /// 行と突き合わせる。タグは長さを前置して区切り文字との衝突を避ける。
     pub fn evaluation_key(&self) -> String {
@@ -168,8 +185,17 @@ impl ConditionSpec {
                 value,
                 deadband
             ),
-            Source::Bit { tag, active_when } => {
-                format!("bit|{}:{}|{}", tag.len(), tag, active_when)
+            Source::Bit {
+                tag,
+                active_when,
+                bit,
+            } => {
+                let key = format!("bit|{}:{}|{}", tag.len(), tag, active_when);
+                // ビット番号は有るときだけ足す（無い定義の鍵は変えない）。
+                match bit {
+                    Some(bit) => format!("{key}|bit={bit}"),
+                    None => key,
+                }
             }
         };
         format!(

@@ -811,16 +811,44 @@ fn classify(spec: &ConditionSpec, sample: &Sample) -> Result<Observation, Unavai
         return Err(Unavailable::NoValue);
     };
     match (&spec.source, value) {
-        (Source::Threshold { .. }, TagValue::Number(number)) if !number.is_finite() => {
+        (Source::Threshold { .. }, TagValue::Number(number))
+        | (Source::Bit { bit: Some(_), .. }, TagValue::Number(number))
+            if !number.is_finite() =>
+        {
             Err(Unavailable::NonFinite)
         }
         (Source::Threshold { .. }, TagValue::Number(_))
-        | (Source::Bit { .. }, TagValue::Bool(_)) => Ok(Observation {
+        | (Source::Bit { bit: None, .. }, TagValue::Bool(_)) => Ok(Observation {
             value: value.clone(),
             source_timestamp_ms: sample.source_timestamp_ms,
         }),
+        // 判定に使う値はワードでなく取り出したビット（ほかのビットの変化を持ち込まない）。
+        (Source::Bit { bit: Some(bit), .. }, TagValue::Number(number)) => {
+            let set = word_bit(*number, sample.int_bits, *bit).ok_or(Unavailable::TypeMismatch)?;
+            Ok(Observation {
+                value: TagValue::Bool(set),
+                source_timestamp_ms: sample.source_timestamp_ms,
+            })
+        }
         _ => Err(Unavailable::TypeMismatch),
     }
+}
+
+/// 幅 `width` の整数のワード `number` のビット `bit`（負の数は 2 の補数）。
+///
+/// 幅が無い・32 を超える、ビットが幅の外、値が整数でない、幅で表せる範囲（符号付き・
+/// 符号なしのどちらか）の外なら `None`（黙って「立っていない」にしない）。
+fn word_bit(number: f64, width: Option<u8>, bit: u8) -> Option<bool> {
+    let width = width.filter(|width| *width <= 32)?;
+    if bit >= width || number.fract() != 0.0 {
+        return None;
+    }
+    let min = -(1i64 << (width - 1));
+    let max = (1i64 << width) - 1;
+    if number < min as f64 || number > max as f64 {
+        return None;
+    }
+    Some((number as i64 >> bit) & 1 == 1)
 }
 
 /// 条件が成立しているか（設計§4.2）。発生と継続の両方で等号を含める。
