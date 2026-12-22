@@ -19,6 +19,9 @@
 //! temp-scada の Project の警報の定義そのまま（camelCase。[`crate::definitions`]）。知らない欄は
 //! 400。本文は [`MAX_APPLY_BODY_BYTES`]（8 MiB）まで、`definitions` は
 //! [`MAX_DEFINITIONS`](crate::definitions::MAX_DEFINITIONS) 件まで（超えれば 400）。
+//! 当てた後の snapshot が配信の 1 通の上限
+//! （[`MAX_STREAM_MESSAGE_BYTES`](crate::alarms::MAX_STREAM_MESSAGE_BYTES)）を超えうる
+//! 定義も 400（`delivery_too_large`。見積もりと上限を `estimated_bytes`・`limit_bytes` に返す）。
 //! `hash` は定義の列を正規化した SHA-256（[`crate::definitions`] の「版の hash」）で、
 //! 警報サーバーが計算し直して違えば 400（`hash_mismatch`、計算した値を `computed` に返す）。
 //!
@@ -83,6 +86,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use crate::alarms;
 use crate::auth::{self, AlarmPermission, Auth, DefineOperator};
 use crate::definitions::{self, AppliedVersion, MAX_DEFINITIONS, MAX_ID_CHARS, MAX_SAFE_INTEGER};
 use crate::runtime::{
@@ -386,6 +390,18 @@ fn command(
             json!({ "problems": problems }),
         )
     })?;
+    let estimated = alarms::worst_snapshot_bytes(&parsed);
+    if estimated > alarms::MAX_STREAM_MESSAGE_BYTES {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "delivery_too_large",
+            "一覧の大きさが配信の上限を超えるので適用していません。名前・文言・分類キーを短くするか、件数を減らしてください",
+            json!({
+                "estimated_bytes": estimated,
+                "limit_bytes": alarms::MAX_STREAM_MESSAGE_BYTES,
+            }),
+        ));
+    }
     Ok(ApplyCommand {
         project_id: body.project_id,
         revision: body.revision,
