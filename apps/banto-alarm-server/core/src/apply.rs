@@ -17,7 +17,9 @@
 //!
 //! 包みの欄の名前は警報サーバーの API に合わせて snake_case、`definitions` の各要素は
 //! temp-scada の Project の警報の定義そのまま（camelCase。[`crate::definitions`]）。知らない欄は
-//! 400。`hash` は定義の列を正規化した SHA-256（[`crate::definitions`] の「版の hash」）で、
+//! 400。本文は [`MAX_APPLY_BODY_BYTES`]（8 MiB）まで、`definitions` は
+//! [`MAX_DEFINITIONS`](crate::definitions::MAX_DEFINITIONS) 件まで（超えれば 400）。
+//! `hash` は定義の列を正規化した SHA-256（[`crate::definitions`] の「版の hash」）で、
 //! 警報サーバーが計算し直して違えば 400（`hash_mismatch`、計算した値を `computed` に返す）。
 //!
 //! ## 版の前提
@@ -72,7 +74,7 @@
 //! （権限の無い要求の `denied` は [`crate::auth::protect`] が残す）。
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -105,6 +107,10 @@ pub struct DefinitionsState {
     pub pool: SqlitePool,
 }
 
+/// `PUT` と引き継ぎの本文の上限（バイト）。axum の既定の 2 MB では、文言の長い定義が
+/// [`MAX_DEFINITIONS`] 件に届く前に断られるため。超えた要求は 400 `bad_request`。
+pub const MAX_APPLY_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// `PUT` の本文（モジュール doc）。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +134,7 @@ pub fn router(state: DefinitionsState, auth: &Auth) -> Router {
         Router::new()
             .route(DEFINITIONS_PATH, put(put_definitions))
             .route(TAKEOVER_PATH, post(post_takeover))
+            .layer(DefaultBodyLimit::max(MAX_APPLY_BODY_BYTES))
             .with_state(state),
         AlarmPermission::Define,
         auth,

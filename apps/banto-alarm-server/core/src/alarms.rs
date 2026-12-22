@@ -64,7 +64,7 @@
 //! 明示したトークンには CSRF の印を求めない（印を足して通す）。URL の `?token=` は
 //! ログ・履歴に残るので受けない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -227,8 +227,56 @@ pub struct Snapshot {
     pub engine: EngineStatus,
     /// 適用中の定義の識別（無ければ null）。
     pub applied: Option<AppliedDefinitions>,
-    /// 全 condition（警報の id の順）。
-    pub conditions: Vec<ConditionView>,
+    /// 全 condition（警報の id の順）。要素は前の snapshot と共有する（変わった condition
+    /// だけを作り直す。JSON は共有しない場合と同じ）。
+    #[serde(serialize_with = "serialize_views")]
+    pub conditions: Vec<Arc<ConditionView>>,
+}
+
+fn serialize_views<S: serde::Serializer>(
+    views: &[Arc<ConditionView>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(views.iter().map(|view| &**view))
+}
+
+/// 全 condition の表示を Engine から作る（警報の id の順）。
+pub(crate) fn all_views(
+    engine: &Engine,
+    display: &BTreeMap<String, DisplayInfo>,
+) -> Vec<Arc<ConditionView>> {
+    engine
+        .conditions()
+        .iter()
+        .map(|(id, condition)| Arc::new(ConditionView::of(id, condition, display.get(id))))
+        .collect()
+}
+
+/// 前の列（id の順）を写して、`changed` の condition だけを差し替え・削除・挿入する。
+/// `changed` の外の condition と表示の情報が前の列を作ったときのままであること。
+/// 件数が Engine と合わなければ `None`（全件を作り直す）。
+pub(crate) fn patched_views(
+    previous: &[Arc<ConditionView>],
+    engine: &Engine,
+    display: &BTreeMap<String, DisplayInfo>,
+    changed: &BTreeSet<String>,
+) -> Option<Vec<Arc<ConditionView>>> {
+    let mut views = previous.to_vec();
+    for id in changed {
+        let at = views.binary_search_by(|view| view.id.as_str().cmp(id));
+        let next = engine
+            .condition(id)
+            .map(|condition| Arc::new(ConditionView::of(id, condition, display.get(id))));
+        match (at, next) {
+            (Ok(at), Some(view)) => views[at] = view,
+            (Ok(at), None) => {
+                views.remove(at);
+            }
+            (Err(at), Some(view)) => views.insert(at, view),
+            (Err(_), None) => {}
+        }
+    }
+    (views.len() == engine.conditions().len()).then_some(views)
 }
 
 impl Snapshot {
@@ -246,14 +294,14 @@ impl Snapshot {
         }
     }
 
-    /// 確定した Engine から作る。
+    /// 確定した Engine から作る。`conditions` は全 condition の表示（id の順）。
     pub fn build(
         engine: &Engine,
         version: u64,
         hub_id: &str,
         status: EngineStatus,
         applied: Option<AppliedDefinitions>,
-        display: &BTreeMap<String, DisplayInfo>,
+        conditions: Vec<Arc<ConditionView>>,
     ) -> Self {
         let session = engine.session();
         Self {
@@ -264,11 +312,7 @@ impl Snapshot {
             hub_id: Some(hub_id.to_owned()),
             engine: status,
             applied,
-            conditions: engine
-                .conditions()
-                .iter()
-                .map(|(id, condition)| ConditionView::of(id, condition, display.get(id)))
-                .collect(),
+            conditions,
         }
     }
 }

@@ -86,9 +86,11 @@ async fn request(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await.unwrap();
+    // 本文の上限で断るときは送り切る前に応答して閉じるので、送りながら読む。
+    let (mut read, mut write) = stream.split();
+    let mut raw = Vec::new();
+    let _ = tokio::join!(write.write_all(body.as_bytes()), read.read_to_end(&mut raw));
+    let raw = String::from_utf8(raw).unwrap();
     let (head, body) = raw.split_once("\r\n\r\n").expect("ヘッダーと本文");
     let code = head
         .split_whitespace()
@@ -487,6 +489,58 @@ async fn a_bad_body_hash_or_definition_is_refused_and_nothing_is_applied() {
     assert_eq!(reply.code, 404, "どれも適用していない: {}", reply.body);
     server.shutdown().await.unwrap();
     assert!(events(dir.path()).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn as_many_definitions_as_the_limit_are_accepted() {
+    assert_eq!(definitions::MAX_DEFINITIONS, 4096);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let list = |n: usize| Value::Array((0..n).map(|i| bit(&format!("a{i}"), "T")).collect());
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list(4097))).await;
+    assert_eq!(reply.code, 400, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "bad_request");
+    assert_eq!(reply.body["message"], "definitions は 4096 件までです");
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list(4096))).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let snap = snapshot(addr, &eng).await;
+    assert_eq!(snap["conditions"].as_array().unwrap().len(), 4096);
+    server.shutdown().await.unwrap();
+}
+
+/// `PUT` と引き継ぎの本文は axum の既定（2 MB）を超えても受け、8 MiB を超えたら断る。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_apply_body_limit_is_above_the_default_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+    let list = |message: usize| {
+        let mut definition = bit("alarm-1", "T1");
+        definition["message"] = json!("a".repeat(message));
+        json!([definition])
+    };
+    let large = body("project-a", 1, &list(3 * 1024 * 1024));
+    let too_large = body("project-a", 2, &list(8 * 1024 * 1024));
+
+    let reply = put(addr, &eng, FIRST, &too_large).await;
+    assert_eq!(reply.code, 400, "{}", reply.body["kind"]);
+    assert_eq!(reply.body["kind"], "bad_request");
+    let reply = put(addr, &eng, FIRST, &large).await;
+    assert_eq!(reply.code, 200, "{}", reply.body["kind"]);
+    let etag = reply.etag().unwrap();
+
+    let takeover_body = |mut body: Value| {
+        body["project_id"] = json!("project-b");
+        body["from_project_id"] = json!("project-a");
+        body
+    };
+    let reply = takeover(addr, &eng, &[if_match(&etag)], &takeover_body(too_large)).await;
+    assert_eq!(reply.code, 400, "{}", reply.body["kind"]);
+    assert_eq!(reply.body["kind"], "bad_request");
+    let reply = takeover(addr, &eng, &[if_match(&etag)], &takeover_body(large)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body["kind"]);
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
