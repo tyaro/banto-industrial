@@ -10,6 +10,7 @@ use banto_tstore::LocalDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
+use std::collections::BTreeMap;
 
 const MAX_EVENTS: usize = 1000;
 const MARGIN_MS: i64 = 10 * 60_000;
@@ -105,6 +106,9 @@ struct AlarmEvent {
     actor_api_key_label: Option<String>,
     project_id: Option<String>,
     project_revision: Option<i64>,
+    // 分類キー。欄なし・null（分からない）は payload に欄を書かず、{}（無い）と分ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    labels: Option<BTreeMap<String, String>>,
     detail: Value,
 }
 
