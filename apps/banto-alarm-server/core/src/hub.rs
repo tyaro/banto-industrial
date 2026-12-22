@@ -41,6 +41,9 @@
 //! - 型が `bit` の値は 0 → `false`・1 → `true`。0/1 の整数（`i16`〜`u64`）は、そのタグを
 //!   使う定義が全部警報ビットのときだけ bool にする（設計 §3.2「bool または 0/1 の整数」。
 //!   上下限の定義もあるタグは数のまま）。ほかは数（警報ビットの定義には型不一致になる）。
+//! - ワードのビットの定義（`source.bit`、#1620）があるタグは数のまま渡し、ビットは
+//!   `banto-alarm` が取り出す。型の幅は catalog の型から付ける（`i16`・`u16` は 16、
+//!   `i32`・`u32` は 32。ほかは無し）。
 //! - Hub の `t` は観測の時刻（参考の列）。
 //!
 //! ## `hub_id` の照合（§3.3）
@@ -372,20 +375,30 @@ pub fn referenced_tags(specs: &BTreeMap<String, ConditionSpec>) -> BTreeSet<Stri
         .collect()
 }
 
-/// 使う定義が全部警報ビットのタグ（0/1 の整数を bool にしてよいタグ）。
+/// 使う定義が全部、ビット番号の無い警報ビットのタグ（0/1 の整数を bool にしてよいタグ）。
 pub fn bit_only_tags(specs: &BTreeMap<String, ConditionSpec>) -> BTreeSet<String> {
     let mut bit = BTreeSet::new();
     let mut other = BTreeSet::new();
     for spec in specs.values() {
         match &spec.source {
-            Source::Bit { tag, .. } => bit.insert(tag.clone()),
-            Source::Threshold { tag, .. } => other.insert(tag.clone()),
+            Source::Bit { tag, bit: None, .. } => bit.insert(tag.clone()),
+            // ワードのビットは数から取り出すので、値 0・1 でも bool にしない。
+            Source::Bit { tag, .. } | Source::Threshold { tag, .. } => other.insert(tag.clone()),
         };
     }
     bit.difference(&other).cloned().collect()
 }
 
 const INTEGER_TYPES: [&str; 6] = ["i16", "u16", "i32", "u32", "i64", "u64"];
+
+/// ワードのビットを判定できる型の幅。64 ビットは値を f64 で運び正確でないため外す。
+fn int_bits(data_type: &str) -> Option<u8> {
+    match data_type {
+        "i16" | "u16" => Some(16),
+        "i32" | "u32" => Some(32),
+        _ => None,
+    }
+}
 
 /// 1 つの値を判定の入力に変える（モジュール doc「値の変え方」）。
 pub fn to_hub_value(reading: &TagReading, bit_only: &BTreeSet<String>) -> HubValue {
@@ -405,6 +418,7 @@ pub fn to_hub_value(reading: &TagReading, bit_only: &BTreeSet<String>) -> HubVal
         tag: reading.tag.clone(),
         value: if reading.resolved { value } else { None },
         quality: reading.quality,
+        int_bits: int_bits(&reading.data_type),
         source_timestamp_ms: if reading.resolved { reading.t } else { None },
         resolved: reading.resolved,
     }
@@ -794,6 +808,55 @@ mod tests {
         let unresolved = to_hub_value(&TagReading::unresolved("T"), &bit_only);
         assert!(!unresolved.resolved);
         assert_eq!(unresolved.value, None);
+    }
+
+    #[test]
+    fn the_word_width_follows_the_catalog_type() {
+        let none = BTreeSet::new();
+        for (data_type, width) in [
+            ("i16", Some(16)),
+            ("u16", Some(16)),
+            ("i32", Some(32)),
+            ("u32", Some(32)),
+            ("i64", None),
+            ("u64", None),
+            ("f32", None),
+            ("f64", None),
+            ("bit", None),
+            ("", None),
+        ] {
+            let value = to_hub_value(&reading(data_type, Some(5.0)), &none);
+            assert_eq!(value.int_bits, width, "{data_type}");
+        }
+    }
+
+    #[test]
+    fn a_tag_with_a_word_bit_definition_keeps_0_and_1_as_numbers() {
+        let spec = |bit| ConditionSpec {
+            source: Source::Bit {
+                tag: "T".into(),
+                active_when: true,
+                bit,
+            },
+            on_delay_ms: 0,
+            off_delay_ms: 0,
+            ack_mode: Default::default(),
+        };
+        let plain = BTreeMap::from([("a".to_owned(), spec(None))]);
+        assert!(bit_only_tags(&plain).contains("T"));
+        let mixed = BTreeMap::from([
+            ("a".to_owned(), spec(None)),
+            ("b".to_owned(), spec(Some(0))),
+        ]);
+        let bit_only = bit_only_tags(&mixed);
+        assert!(bit_only.is_empty());
+        assert_eq!(referenced_tags(&mixed), BTreeSet::from(["T".to_owned()]));
+        for v in [0.0, 1.0] {
+            assert_eq!(
+                to_hub_value(&reading("u16", Some(v)), &bit_only).value,
+                Some(TagValue::Number(v))
+            );
+        }
     }
 
     #[test]

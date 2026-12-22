@@ -149,6 +149,7 @@ fn bit_value(active: bool) -> AlarmInput {
             tag: "T1".into(),
             value: Some(TagValue::Bool(active)),
             quality: Quality::Good,
+            int_bits: None,
             source_timestamp_ms: None,
             resolved: true,
         },

@@ -23,6 +23,8 @@
 //! - `id`・`name`・`enabled`・`source`・`severity` は必須。`message` は無ければ `name`
 //!   （temp-scada の host と同じ）。`onDelayMs`・`offDelayMs` は無ければ 0、`ackMode` は
 //!   無ければ `manual`。
+//! - `source.bit`（任意、0〜31 の整数）はワード（整数）タグのビット番号（#1620。0 が最下位）。
+//!   無ければ bit タグ（または 0/1 の整数）そのもの。`null` は「無い」と読まずに断る。
 //! - `source.kind` は `bit`（警報ビット）だけを受ける。`threshold`（上下限）は形として
 //!   読めるが、第 1 段階の受入の外なので `unsupported` で断る（U6）。
 //! - `enabled: false` の定義は判定しない（適用済みの写しには残る）。
@@ -48,7 +50,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use banto_alarm::{AckMode, ConditionSpec, Source, MAX_DELAY_MS};
+use banto_alarm::{AckMode, ConditionSpec, Source, MAX_BIT_INDEX, MAX_DELAY_MS};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -283,7 +285,7 @@ const DEFINITION_FIELDS: &[&str] = &[
     "offDelayMs",
     "ackMode",
 ];
-const BIT_SOURCE_FIELDS: &[&str] = &["kind", "tag", "activeWhen"];
+const BIT_SOURCE_FIELDS: &[&str] = &["kind", "tag", "activeWhen", "bit"];
 
 struct Reader<'p> {
     index: usize,
@@ -537,12 +539,38 @@ impl Reader<'_> {
                 None
             }
         };
+        let bit = match object.get("bit") {
+            None => None,
+            Some(Value::Number(number)) if number.is_i64() || number.is_u64() => {
+                let bit = number
+                    .as_u64()
+                    .and_then(|bit| u8::try_from(bit).ok())
+                    .filter(|bit| *bit <= MAX_BIT_INDEX);
+                if bit.is_none() {
+                    self.problem(
+                        "source.bit",
+                        "out_of_range",
+                        format!("source.bit は 0〜{MAX_BIT_INDEX} にしてください"),
+                    );
+                }
+                bit
+            }
+            Some(_) => {
+                self.problem(
+                    "source.bit",
+                    "invalid_type",
+                    "source.bit は整数にしてください",
+                );
+                None
+            }
+        };
         if self.problems.len() > before {
             return None;
         }
         Some(Source::Bit {
             tag: tag?,
             active_when: active_when?,
+            bit,
         })
     }
 }
@@ -831,6 +859,44 @@ mod tests {
         let (specs, display) = evaluated(&definitions);
         assert_eq!(specs.keys().collect::<Vec<_>>(), ["a1"]);
         assert_eq!(display["a1"].name, "警報 a1");
+    }
+
+    #[test]
+    fn a_word_bit_is_read_and_checked() {
+        let with_bit = |bit: Value| {
+            json!([{
+                "id": "a1", "name": "x", "enabled": true, "severity": "high",
+                "source": { "kind": "bit", "tag": "W", "activeWhen": true, "bit": bit },
+            }])
+        };
+        for bit in [0, 15, 31] {
+            let definitions = parse_definitions(with_bit(json!(bit)).as_array().unwrap()).unwrap();
+            assert_eq!(
+                definitions[0].spec.source,
+                Source::Bit {
+                    tag: "W".into(),
+                    active_when: true,
+                    bit: Some(bit),
+                }
+            );
+        }
+        for (bit, code) in [
+            (json!(32), "out_of_range"),
+            (json!(256), "out_of_range"),
+            (json!(-1), "out_of_range"),
+            (json!(1.5), "invalid_type"),
+            (json!(3.0), "invalid_type"),
+            (json!("3"), "invalid_type"),
+            (Value::Null, "invalid_type"),
+        ] {
+            let problems =
+                parse_definitions(with_bit(bit.clone()).as_array().unwrap()).unwrap_err();
+            let summary: Vec<(&str, &str)> = problems
+                .iter()
+                .map(|p| (p.field.as_str(), p.code))
+                .collect();
+            assert_eq!(summary, [("source.bit", code)], "{bit}");
+        }
     }
 
     #[test]

@@ -217,6 +217,8 @@ pub struct HubValue {
     /// 値（`None` は値なし）。bool・数値以外は `TagValue::Text`。
     pub value: Option<TagValue>,
     pub quality: Quality,
+    /// 整数の型のタグの幅（`banto_alarm::Sample::int_bits`）。
+    pub int_bits: Option<u8>,
     /// Hub の値の時刻（観測の時刻。参考の列）。
     pub source_timestamp_ms: Option<i64>,
     /// catalog で外部名を解決できたか。
@@ -232,6 +234,7 @@ impl HubValue {
                 resolved: self.resolved,
                 quality: self.quality,
                 value: self.value.clone(),
+                int_bits: self.int_bits,
                 source_timestamp_ms: self.source_timestamp_ms,
             },
         }
@@ -1852,6 +1855,7 @@ mod tests {
                 tag: tag.into(),
                 value: Some(TagValue::Bool(value)),
                 quality: Quality::Good,
+                int_bits: None,
                 source_timestamp_ms: None,
                 resolved: true,
             },
@@ -1873,6 +1877,7 @@ mod tests {
                 source: banto_alarm::Source::Bit {
                     tag: tag.into(),
                     active_when: true,
+                    bit: None,
                 },
                 on_delay_ms,
                 off_delay_ms: 0,
@@ -1914,6 +1919,7 @@ mod tests {
                 tag: tag.into(),
                 value: value.map(TagValue::Bool),
                 quality,
+                int_bits: None,
                 source_timestamp_ms: None,
                 resolved,
             },
@@ -1935,6 +1941,7 @@ mod tests {
                 source: banto_alarm::Source::Bit {
                     tag: tag.into(),
                     active_when: true,
+                    bit: None,
                 },
                 on_delay_ms: 0,
                 off_delay_ms: 0,

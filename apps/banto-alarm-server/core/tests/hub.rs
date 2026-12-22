@@ -116,20 +116,22 @@ async fn env(probe: Arc<FakeProbe>) -> Env {
 }
 
 async fn env_with_on_delay(probe: Arc<FakeProbe>, on_delay_ms: u64) -> Env {
-    let dir = tempfile::tempdir().unwrap();
-    definitions::seed(
-        dir.path(),
-        HUB,
-        "project-a",
-        1,
-        &serde_json::json!([{
+    env_with_definitions(
+        probe,
+        serde_json::json!([{
             "id": "alarm-1", "name": "alarm-1", "enabled": true, "severity": "high",
             "source": { "kind": "bit", "tag": TAG, "activeWhen": true },
             "ackMode": "manual", "onDelayMs": on_delay_ms,
         }]),
     )
     .await
-    .unwrap();
+}
+
+async fn env_with_definitions(probe: Arc<FakeProbe>, list: serde_json::Value) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    definitions::seed(dir.path(), HUB, "project-a", 1, &list)
+        .await
+        .unwrap();
     let mut config = Config::with_data_dir(dir.path());
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.hub_id = Some(HUB.into());
@@ -578,5 +580,64 @@ async fn a_synthetic_disconnect_that_failed_to_save_still_ends_the_previous_dela
         Some(&serde_json::json!(true)),
         "{events:?}"
     );
+    env.close().await;
+}
+
+/// ワードのビット（#1620）: 1 つの u16 のタグに 2 件を定義し、橋（`to_hub_value`）を通した
+/// ワードの値で、それぞれが自分のビットだけで発報・復帰する。
+#[tokio::test(flavor = "multi_thread")]
+async fn two_bits_of_one_word_occur_and_return_separately() {
+    let definition = |id: &str, bit: u8| {
+        serde_json::json!({
+            "id": id, "name": id, "enabled": true, "severity": "high",
+            "source": { "kind": "bit", "tag": TAG, "activeWhen": true, "bit": bit },
+        })
+    };
+    let env = env_with_definitions(
+        FakeProbe::new(Ok(Some(HUB))),
+        serde_json::json!([definition("bit-0", 0), definition("bit-15", 15)]),
+    )
+    .await;
+    let word = |v: f64| {
+        let mut state = up(1, Some(v));
+        if let HubFeed::Up { readings, .. } = &mut state.feed {
+            readings[0].data_type = "u16".into();
+        }
+        state
+    };
+    env.feed.send_replace(word(0.0));
+    env.wait_for("動作中", |s, _| {
+        s.engine_status().state == EngineState::Running
+    })
+    .await;
+    let changes = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT kind, alarm_id FROM events WHERE kind IN ('occurred', 'returned') ORDER BY seq",
+        )
+        .fetch_all(&env.pool)
+        .await
+        .unwrap()
+    };
+    // 値 1 は 0/1 だが、数のまま渡ってビット 0 が立つ。
+    let steps = [
+        (1.0, "occurred", "bit-0"),
+        (32769.0, "occurred", "bit-15"),
+        (32768.0, "returned", "bit-0"),
+        (0.0, "returned", "bit-15"),
+    ];
+    let mut expected = Vec::new();
+    for (value, kind, condition) in steps {
+        env.feed.send_replace(word(value));
+        expected.push((kind.to_owned(), condition.to_owned()));
+        env.wait_for(kind, |_, k| {
+            k.iter()
+                .filter(|k| *k == "occurred" || *k == "returned")
+                .count()
+                == expected.len()
+        })
+        .await;
+        env.settle().await;
+        assert_eq!(changes().await, expected, "値 {value}");
+    }
     env.close().await;
 }

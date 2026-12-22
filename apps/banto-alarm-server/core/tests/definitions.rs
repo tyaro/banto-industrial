@@ -212,6 +212,7 @@ fn bit_value(subscription: u64, tag: &str, value: bool) -> AlarmInput {
             tag: tag.into(),
             value: Some(TagValue::Bool(value)),
             quality: Quality::Good,
+            int_bits: None,
             source_timestamp_ms: None,
             resolved: true,
         },

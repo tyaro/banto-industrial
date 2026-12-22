@@ -13,6 +13,8 @@
 //! 重ならない物）を足した（#1439 P4c-2、2026-12-09）。`None` のときの serde の形は写し元と
 //! 同じ。#1527 でさらに、ACK の経路・SCADA の利用者の申告 id・端末名・確認済みキーの
 //! id とラベルを追加した。これらも None ならイベントの JSON に出さない。
+//! #1620 で、整数のワードの 1 ビットを発生元にする `Source::Bit` の `bit` と、型の幅
+//! `Sample::int_bits` を足した。`bit` が None の定義の判定・評価の鍵・JSON の形は同じ。
 //!
 //! 入出力を持たない純粋な状態機械。`Engine::step(時刻, 入力)` が次の状態とイベントを返し、
 //! host が警報 DB に書けたら `Engine::commit` で確定する。時刻・新しい occurrence の id・
@@ -28,7 +30,7 @@ pub use engine::{
     AckOutcome, Condition, DefineError, EndReason, Engine, Event, EventKind, Input, Judgement, Now,
     OccurrenceIds, Session, Sound, StepError, Transition,
 };
-pub use spec::{AckMode, ConditionSpec, LimitKind, Source, SpecError, MAX_DELAY_MS};
+pub use spec::{AckMode, ConditionSpec, LimitKind, Source, SpecError, MAX_BIT_INDEX, MAX_DELAY_MS};
 pub use state::{
     ConditionState, DisplayState, EngineUnavailable, LastState, Observation, OrderKey, Quality,
     Sample, TagValue, Timer, Unavailable,

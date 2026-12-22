@@ -60,6 +60,7 @@ fn bit_value(active: bool) -> AlarmInput {
             tag: "T1".into(),
             value: Some(TagValue::Bool(active)),
             quality: Quality::Good,
+            int_bits: None,
             source_timestamp_ms: None,
             resolved: true,
         },
@@ -399,6 +400,7 @@ fn specs() -> std::collections::BTreeMap<String, ConditionSpec> {
             source: Source::Bit {
                 tag: TAG.to_owned(),
                 active_when: true,
+                bit: None,
             },
             on_delay_ms: 0,
             off_delay_ms: 0,
@@ -421,6 +423,7 @@ fn value(active: bool) -> Input {
             tag: TAG.to_owned(),
             value: Some(TagValue::Bool(active)),
             quality: Quality::Good,
+            int_bits: None,
             source_timestamp_ms: None,
             resolved: true,
         },
