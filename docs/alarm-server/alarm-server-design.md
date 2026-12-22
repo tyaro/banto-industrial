@@ -296,6 +296,8 @@ temp-scada の段階 3 §4 の形をそのまま使う。
 - **要求 ID**: ACK の本文の最上位に任意の `requestId`（items の全件に共通）。形は `actorId` と同じ 1〜64 バイトの ASCII の印字できる文字（空白を除く）。不正と `null` は 400 で 1 件も当てない。セッションと SCADA のキーの両方で受ける。
 - **記録**: `Input::Ack`・`EventKind::Acked` の `request_id` と、migration `0109` の列 `events.request_id`。履歴・追いつき・配信の `change` のイベントに `request_id` を載せる（無ければ `null`。`detail` には指定があるときだけ入る）。
 - **冪等キーではない**: 判定は今までどおり (`id`, `occurrence`, `recurrence`) だけ。
+- **利用側の ID の作り方**: 新しい要求ごとに、利用側の別・インスタンス・再起動をまたいで重ならない ID（UUID など）を作る。連番は使わない。同じ要求を送り直すときだけ同じ ID を使う。サーバーは一意かどうかを確かめない。
+- **一致の扱い**: `request_id` の一致は本人性の証明ではない（SCADA のキーでは `actor`・`actor_terminal` も申告）。一致しない・`acknowledgement` が `null` のときは、自分の要求の結果は不明のまま扱う（受理されたとも、されていないとも決めない）。
 - **結果の `acknowledgement`**: 項目ごとに常に欄を出し、送った回（Hub・`id`・`occurrence`・`recurrence` が同じ）を確認したイベントの `event_id`・`seq`・`wall_time_ms`・`kind`（`acked`・`autoAcked`）・`actor`・`actor_source`・`actor_scada_id`・`actor_terminal`・`request_id` を返す。無ければ `null`。`accepted`・`already_acknowledged`・`other_occurrence`・`not_found` で引く（送り直すまでに別の回になった・定義が外れたときも、前の要求の受理が分かる）。`store_error`・`engine_stopped`・`hub_mismatch`・`internal_error` は `null`。
 - **`null` の意味**: 確認されていないことの証明ではない（`ackMode` が `none`、古い控え、読みの失敗など）。読みに失敗しても受理は確定済みなので `result` は変えず、標準エラーに記録する。
 - **引き方**: 判定の後に部分索引（`events (occurrence, recurrence)`、確認の 2 種類だけ）で読む。判定の task との受け渡しは変えない。

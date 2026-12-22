@@ -7,7 +7,7 @@
 //! ## 本文と結果
 //!
 //! ```json
-//! { "requestId": "req-1", "items": [ { "id": "alarm-1", "occurrence": "0193…", "recurrence": 0 } ] }
+//! { "requestId": "6f1c2a9e-3b7d-4c51-9a0e-2d8b5f4c7e13", "items": [ { "id": "alarm-1", "occurrence": "0193…", "recurrence": 0 } ] }
 //! ```
 //!
 //! 項目の名前は snapshot の condition（[`crate::alarms::ConditionView`]）の `id`・
@@ -20,13 +20,17 @@
 //! 確認のイベントの `request_id` に残すだけで、**冪等キーではない**: 同じ値で送っても判定は
 //! (`id`, `occurrence`, `recurrence`) だけで行う。
 //!
+//! 利用側は、新しい要求ごとに、利用側の別・インスタンス・再起動をまたいで重ならない ID（UUID
+//! など）を作る。連番は使わない。同じ要求を送り直すときだけ同じ ID を使う。サーバーは一意か
+//! どうかを確かめない。
+//!
 //! 応答は 200 で、送った順に 1 件ずつの結果:
 //!
 //! ```json
 //! { "results": [ { "id": "alarm-1", "occurrence": "0193…", "recurrence": 0, "result": "accepted",
 //!   "acknowledgement": { "event_id": "0193…", "seq": 12, "wall_time_ms": 1797000000000,
 //!     "kind": "acked", "actor": "op1", "actor_source": "session", "actor_scada_id": null,
-//!     "actor_terminal": null, "request_id": "req-1" } } ] }
+//!     "actor_terminal": null, "request_id": "6f1c2a9e-3b7d-4c51-9a0e-2d8b5f4c7e13" } } ] }
 //! ```
 //!
 //! `result` は [`AckResult`]: `accepted`（受理）・`other_occurrence`（別の回）・
@@ -45,6 +49,10 @@
 //! `internal_error` は `null`。確認のイベントが無い（`ackMode` が `none` など）ときと、読みに
 //! 失敗したとき（`result` は変えず、標準エラーに記録する）も `null`。**`null` はその回が
 //! 確認されていないことの証明ではない。**
+//!
+//! `request_id` の一致は本人性の証明ではない（SCADA のキーでは `actor`・`actor_terminal` も
+//! 申告）。一致しない・`acknowledgement` が `null` のときは、自分の要求の結果は不明のまま扱う
+//! （受理されたとも、されていないとも決めない）。
 //!
 //! ## 一括の ACK の約束（2026-12-09 オーナーのレビュー）
 //!

@@ -453,8 +453,9 @@ async fn an_ack_that_could_not_be_stored_is_a_store_error_and_changes_nothing() 
     .execute(&pool)
     .await
     .unwrap();
-    let results = ack(addr, &op, vec![viewed(&before, "alarm-1")]).await;
-    assert_eq!(results, ["store_error"]);
+    let results = ack_with_id(addr, &op, None, vec![viewed(&before, "alarm-1")]).await;
+    assert_eq!(results[0]["result"], "store_error");
+    assert_eq!(results[0].get("acknowledgement"), Some(&Value::Null));
     let after = snapshot(addr, &op).await;
     assert_eq!(after["seq"], before["seq"], "連番は進まない");
     assert_eq!(condition(&after, "alarm-1")["display"], "active_unacked");
@@ -510,7 +511,9 @@ async fn without_definitions_every_item_is_engine_stopped() {
     let addr = server.local_addr();
     let op = user(&server, "op1", &["alarm.read", "alarm.ack"]).await;
     let item = json!({ "id": "alarm-1", "occurrence": "x", "recurrence": 0 });
-    assert_eq!(ack(addr, &op, vec![item]).await, ["engine_stopped"]);
+    let results = ack_with_id(addr, &op, None, vec![item]).await;
+    assert_eq!(results[0]["result"], "engine_stopped");
+    assert_eq!(results[0].get("acknowledgement"), Some(&Value::Null));
     server.shutdown().await.unwrap();
 }
 
@@ -654,10 +657,9 @@ async fn an_ack_while_another_hub_is_detected_is_refused_but_one_while_disconnec
         .unwrap();
     let during = snapshot(addr, &op).await;
     assert_eq!(during["engine"]["reason"], "hub_mismatch", "{during}");
-    assert_eq!(
-        ack(addr, &op, vec![viewed(&viewing, "alarm-1")]).await,
-        ["hub_mismatch"]
-    );
+    let refused = ack_with_id(addr, &op, None, vec![viewed(&viewing, "alarm-1")]).await;
+    assert_eq!(refused[0]["result"], "hub_mismatch");
+    assert_eq!(refused[0].get("acknowledgement"), Some(&Value::Null));
     assert_eq!(
         condition(&snapshot(addr, &op).await, "alarm-1")["acked"],
         false
@@ -994,11 +996,21 @@ async fn a_resent_ack_tells_which_request_acknowledged_the_occurrence() {
     assert_eq!(again[0]["acknowledgement"], record);
     // 別の人の別の要求（SCADA のキー）でも、先の記録が返る。
     let issued = issue_scada_key(addr, &admin, &["alarm.ack"]).await;
-    let other = json!({"requestId":"req-2","actor":"other","terminal":"盤","items":[item]});
+    let other = json!({"requestId":"req-2","actor":"other","terminal":"盤","items":[item.clone()]});
     let (code, reply) = by_key(addr, &issued, &other).await;
     assert_eq!(code, 200, "{reply}");
     assert_eq!(reply["results"][0]["result"], "already_acknowledged");
     assert_eq!(reply["results"][0]["acknowledgement"], record);
+    // ID の一致は本人性の証明ではない: 別の送信元が同じ requestId を使っても、返るのは受理した
+    // セッションの記録（actor・actor_source は先の人）。
+    let same_id = json!({"requestId":"req-1","actor":"other","terminal":"盤","items":[item]});
+    let (code, reply) = by_key(addr, &issued, &same_id).await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["results"][0]["result"], "already_acknowledged");
+    let returned = &reply["results"][0]["acknowledgement"];
+    assert_eq!(returned["request_id"], "req-1");
+    assert_eq!(returned["actor"], "op1");
+    assert_eq!(returned["actor_source"], "session");
     assert_eq!(history_acks(addr, &op).await, history);
 
     server.shutdown().await.unwrap();
