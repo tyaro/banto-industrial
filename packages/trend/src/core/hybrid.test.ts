@@ -567,6 +567,120 @@ describe('hybridData — そのほか', () => {
 	});
 });
 
+describe('hybridData — 収集の間隔が周期より少し長い履歴', () => {
+	// 実測の収集の間隔（周期 500 ms）。
+	const intervals = [515, 500, 499, 501, 500, 500, 500, 485, 515, 485, 516];
+	const times = intervals.reduce((ts, d) => [...ts, ts[ts.length - 1] + d], [T0]);
+	const point = (tMs: number, v: number | null = 1): Bin => ({ tMs, min: v, max: v });
+	const historyOf = (bins: Bin[], endMs: number, startMs = T0): TrendData => ({
+		range: { startMs, endMs },
+		series: { a: { bins, binMs: 500 } }
+	});
+	const draw = (history: TrendData, samples?: LiveSample[]) =>
+		hybridData({
+			history,
+			live: samples ? { a: pen(samples) } : {},
+			penIds: ['a'],
+			binMs: 500,
+			sampleIntervalMs: { a: 500 }
+		})!.series.a!;
+	const gapsAt = (s: TrendSeries) => s.bins.filter((b) => b.min === null).map((b) => b.tMs);
+	const end = times[times.length - 1] + 500;
+
+	it('履歴だけ: 線が 1 本のまま', () => {
+		const s = draw(
+			historyOf(
+				times.map((t) => point(t)),
+				end
+			)
+		);
+		expect(gapsAt(s)).toEqual([]);
+		expect(segments(s)).toBe(1);
+	});
+
+	it('ライブあり: 途中もつなぎ目も線が 1 本のまま', () => {
+		// liveFrom の直前の間隔は 515 ms。
+		const s = draw(
+			historyOf(
+				times.map((t) => point(t)),
+				end
+			),
+			times.slice(9).map((tMs) => ({ tMs, value: 1 }))
+		);
+		// 最後の区間の後（ライブの格子の終わり）の欠測は、今までどおり。
+		expect(gapsAt(s).filter((t) => t < times[times.length - 1])).toEqual([]);
+		expect(segments(s)).toBe(1);
+	});
+
+	it('間隔がちょうど 1.5 倍ならつながり、超えたら切れる（1 周期の抜けも）', () => {
+		const s = draw(historyOf([point(T0), point(T0 + 750), point(T0 + 1501)], T0 + 2001));
+		expect(gapsAt(s)).toEqual([T0 + 1250]);
+		expect(segments(s)).toBe(2);
+		const skipped = draw(historyOf([point(T0), point(T0 + 1000)], T0 + 1500));
+		expect(gapsAt(skipped)).toEqual([T0 + 500]);
+		expect(segments(skipped)).toBe(2);
+	});
+
+	it('次の区間が欠測なら、間隔が 1.5 倍以内でも延ばさない', () => {
+		const s = draw(historyOf([point(T0), point(T0 + 515, null), point(T0 + 1030)], T0 + 1530));
+		expect(gapsAt(s)).toEqual([T0 + 500, T0 + 515]);
+		expect(segments(s)).toBe(2);
+	});
+
+	it("'samples' の系列は延ばさない", () => {
+		const history = historyOf([point(T0), point(T0 + 515)], T0 + 1015);
+		const s = draw({
+			...history,
+			series: { a: { ...history.series.a!, kind: 'samples' } }
+		});
+		expect(gapsAt(s)).toEqual([T0 + 500]);
+	});
+
+	it('延長のせいで境界の読み直しが増えない', () => {
+		const history = historyOf([point(T0), point(T0 + 515)], T0 + 1015);
+		for (const liveFrom of [T0 + 500, T0 + 505]) {
+			const live = { a: pen([{ tMs: liveFrom, value: 1 }]) };
+			expect(boundaryPlan({ history, live, penIds: ['a'] })).toEqual([]);
+		}
+	});
+
+	describe('つなぎ目', () => {
+		const bins = [point(T0), point(T0 + 515)];
+
+		it('liveFrom まで 1.5 倍以内なら続き', () => {
+			const s = draw(historyOf(bins, T0 + 2000), [{ tMs: T0 + 1030, value: 1 }]);
+			expect(gapsAt(s)).toEqual([]);
+			expect(segments(s)).toBe(1);
+		});
+
+		it('liveFrom が遠ければ切れる', () => {
+			const s = draw(historyOf(bins, T0 + 2000), [{ tMs: T0 + 1266, value: 1 }]);
+			expect(gapsAt(s)).toEqual([T0 + 1015]);
+			expect(segments(s)).toBe(2);
+		});
+
+		it('履歴の取得範囲の終わりが liveFrom より手前なら切れる', () => {
+			const s = draw(historyOf(bins, T0 + 1020), [{ tMs: T0 + 1030, value: 1 }]);
+			expect(gapsAt(s)).toEqual([T0 + 1015]);
+		});
+
+		it('ライブの最初の区間に値が無ければ延ばさない', () => {
+			// liveAppend は null で始まらないので、直接組み立てる。
+			const a: LivePen = {
+				...pen([{ tMs: T0 + 1030, value: 1 }]),
+				samples: [{ tMs: T0 + 1030, value: null }]
+			};
+			const s = hybridData({
+				history: historyOf(bins, T0 + 2000),
+				live: { a },
+				penIds: ['a'],
+				binMs: 500
+			})!.series.a!;
+			expect(gapsAt(s)).toEqual([T0 + 1015, T0 + 1030]);
+		});
+	});
+});
+
 describe('createBoundaryLoader', () => {
 	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => vi.useRealTimers());
