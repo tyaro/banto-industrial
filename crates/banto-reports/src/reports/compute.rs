@@ -1542,8 +1542,86 @@ pub(crate) fn completion_bounds(
     Ok(bounds)
 }
 
+/// 件数 × 絶対値の最大の和がこれ以下のタグは、期間の中のどの区間で足しても桁あふれしない。
+const NO_OVERFLOW_TOTAL: f64 = 1e280;
+
+/// 日の並び `days`（昇順・隙間なし）を、日の境の前後の正時で切った行。正時でない境は行の途中に
+/// 入る。最初と最後の端は切り上げず、窓を `days` と同じにする。境が全部正時なら `days` と同じ。
+fn hour_rows(days: &[RowRange]) -> Vec<RowRange> {
+    let (Some(first), Some(last)) = (days.first(), days.last()) else {
+        return Vec::new();
+    };
+    let mut cuts: Vec<i64> = days
+        .iter()
+        .flat_map(|d| [d.start_ms, d.end_ms])
+        .flat_map(|at| {
+            let head = at - at.rem_euclid(HOUR_MS);
+            let next = if head == at { at } else { head + HOUR_MS };
+            [head, next]
+        })
+        .map(|at| at.clamp(first.start_ms, last.end_ms))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .map(|w| RowRange {
+            start_ms: w[0],
+            end_ms: w[1],
+        })
+        .collect()
+}
+
+/// `day` に項目の値があるか。日の中に丸ごと入る行に値があれば `Some(true)`、日に掛かるどの行にも
+/// 無ければ `Some(false)`。日の境をまたぐ行にだけあれば、どちらの日の値か分からないので `None`。
+///
+/// 平均・積算（率・リングカウンタ）・1 だった時間は、合う型の値が区間に 1 つでもあれば求まり、
+/// 無ければ求まらない（`banto_tarchive::roll_up`。リングカウンタの前の値は大きさを変えるだけ）。
+/// だから行に分けて見ても、1 日の区間で見ても、あるなしは同じになる。
+fn day_has_value(item: &ReportItem, rows: Option<&TagRows>, day: &RowRange) -> Option<bool> {
+    let rows = rows.map_or(&[][..], |r| &r.rows[..]);
+    let from = rows.partition_point(|r| r.end_ms <= day.start_ms);
+    let mut found = Some(false);
+    for row in rows[from..].iter().take_while(|r| r.start_ms < day.end_ms) {
+        if row
+            .rolled
+            .as_ref()
+            .and_then(|b| row_value(item, b))
+            .is_some()
+        {
+            if day.start_ms <= row.start_ms && row.end_ms <= day.end_ms {
+                return Some(true);
+            }
+            found = None;
+        }
+    }
+    found
+}
+
+/// 値がとても大きく、区間の取り方で和があふれうるか。あふれは読みの誤りになるので、日の区間
+/// そのもので確かめる。
+fn may_overflow(read: &TagRead, rows: &TagRows) -> bool {
+    let ring = match read.integration {
+        Integration::RingCounter { ring_size } => ring_size,
+        _ => 0.0,
+    };
+    let total: f64 = rows
+        .rows
+        .iter()
+        .filter_map(|r| r.rolled.as_ref())
+        .map(|b| b.count as f64 * (b.min.abs().max(b.max.abs()) + ring))
+        .sum();
+    // 和があふれて無限大になったときも含む。
+    total > NO_OVERFLOW_TOTAL
+}
+
 /// 年報の表では 1 日の記録なしを「一部欠け」としか判定できない。完成時だけ、月の行と
 /// 同じ読みの設定・同じ窓で日ごとの集計も確かめる（§5.5）。表の値は日から合成しない。
+///
+/// 要るのは値のあるなしだけなので、日の境が正時でなければ（08:30 始まり）、先に正時で切った行
+/// （[`hour_rows`]）を読む。期間の両端のほかは 1 時間の集計だけで済み、全部の日の 1 分の集計を
+/// 開かない（#1628）。境の 1 時間にしか値が無く、どちらの日のものか分からない日
+/// （[`day_has_value`]）だけ、本来の境で読み直す。どの読みも窓・グループが月の行と同じなので、
+/// 使った元の記録は増えない。境が全部正時なら、日の行を 1 回読むだけ。
 async fn missing_days(
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
@@ -1554,28 +1632,88 @@ async fn missing_days(
 ) -> Result<Vec<Vec<String>>, ReportComputeError> {
     let bounds: Vec<_> = dates.iter().map(|d| starts.day_bounds(zone, *d)).collect();
     check_minute_aligned(&bounds, "year")?;
-    let ranges: Vec<_> = bounds
+    let days: Vec<_> = bounds
         .into_iter()
         .map(|(start_ms, end_ms)| RowRange { start_ms, end_ms })
         .collect();
-    let read = checked_rows(session, reads, &ranges).await?;
-    let mut fields = Vec::new();
-    for item in report.pages.iter().flat_map(|p| &p.items) {
-        let rows = read.get(&item.tag_id);
-        let mut days = Vec::new();
-        for (index, date) in dates.iter().enumerate() {
-            if rows
-                .and_then(|r| r.rows.get(index))
-                .and_then(|r| r.rolled.as_ref())
-                .and_then(|b| row_value(item, b))
-                .is_none()
-            {
-                days.push(iso_date(*date));
+    let items: Vec<&ReportItem> = report.pages.iter().flat_map(|p| &p.items).collect();
+    let rows = hour_rows(&days);
+    let on_the_hour = rows == days;
+    let read = match checked_rows(session, reads, &rows).await {
+        Ok(read) => Some(read),
+        Err(err) if on_the_hour => return Err(err),
+        // 細かい行だけの誤り（打ち消し合う値の途中のあふれ）かもしれないので、日の区間で決める。
+        Err(_) => None,
+    };
+    let overflowing: BTreeSet<i64> = reads
+        .iter()
+        .filter(|_| !on_the_hour)
+        .filter(|r| {
+            read.as_ref()
+                .and_then(|read| read.get(&r.tag_id))
+                .is_some_and(|rows| may_overflow(r, rows))
+        })
+        .map(|r| r.tag_id)
+        .collect();
+    let mut found: Vec<Vec<Option<bool>>> = items
+        .iter()
+        .map(|item| {
+            let judge = |day| match &read {
+                Some(read) if !overflowing.contains(&item.tag_id) => {
+                    day_has_value(item, read.get(&item.tag_id), day)
+                }
+                _ => None,
+            };
+            days.iter().map(judge).collect()
+        })
+        .collect();
+
+    // 決まらなかった日とタグだけ、日の区間を行にして読み直す。間は埋めて窓を変えない。
+    let mut open_tags = BTreeSet::new();
+    let mut open_days = BTreeSet::new();
+    for (item, found) in items.iter().zip(&found) {
+        for (day, _) in found.iter().enumerate().filter(|(_, f)| f.is_none()) {
+            open_tags.insert(item.tag_id);
+            open_days.insert(day);
+        }
+    }
+    if let (Some(first), Some(last), false) = (days.first(), days.last(), open_days.is_empty()) {
+        let mut rows = Vec::new();
+        let mut at = first.start_ms;
+        let fill = |rows: &mut Vec<RowRange>, start_ms, end_ms| {
+            if start_ms < end_ms {
+                rows.push(RowRange { start_ms, end_ms });
+            }
+        };
+        for &day in &open_days {
+            fill(&mut rows, at, days[day].start_ms);
+            rows.push(days[day]);
+            at = days[day].end_ms;
+        }
+        fill(&mut rows, at, last.end_ms);
+        let reads: Vec<TagRead> = reads
+            .iter()
+            .filter(|r| open_tags.contains(&r.tag_id))
+            .cloned()
+            .collect();
+        let read = checked_rows(session, &reads, &rows).await?;
+        for (item, found) in items.iter().zip(&mut found) {
+            for (day, found) in days.iter().zip(found).filter(|(_, f)| f.is_none()) {
+                *found = day_has_value(item, read.get(&item.tag_id), day);
             }
         }
-        fields.push(days);
     }
-    Ok(fields)
+    Ok(found
+        .iter()
+        .map(|found| {
+            dates
+                .iter()
+                .zip(found)
+                .filter(|(_, found)| **found != Some(true))
+                .map(|(date, _)| iso_date(*date))
+                .collect()
+        })
+        .collect())
 }
 
 /// 今の 1 日の始まりの設定を読んで [`completion_with`] を呼ぶ。

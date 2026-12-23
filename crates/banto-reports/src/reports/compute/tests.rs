@@ -17,6 +17,7 @@ use banto_tags::{CollectionGroupInput, TagInput};
 use tempfile::TempDir;
 
 mod day_start;
+mod missing_days;
 
 /// 設定が空のとき（00:00）の区切り。
 fn midnight() -> DayStarts {
