@@ -18,6 +18,7 @@
 		addReportDayStart,
 		defaultApplyFrom,
 		describeDayLengthChanges,
+		isRefusal,
 		listReportDayStarts,
 		removeReportDayStart,
 		updateReportDayStart,
@@ -34,6 +35,10 @@
 	let busy = $state(false);
 	/** 画面の内容が古い（版の食い違い・行が無い・結果が分からない）。読み直すまで変えられない。 */
 	let stale = $state(false);
+	/** 結果の分からなかった変更を送ったときの版。版が変わるのを確かめるまで持つ。 */
+	let unconfirmedRevision: number | null = null;
+	/** 読み直しても版が変わっていない（遅れて確定することがある）。 */
+	let unchanged = $state(false);
 	let error = $state('');
 	let notice = $state('');
 	let applyFromError = $state('');
@@ -59,6 +64,9 @@
 		isDirty: () => canEdit && (addDirty || editDirty),
 		isSaving: () => busy
 	});
+
+	/** 未保存の入力がある間は、ほかの行の操作でそれを捨てない。 */
+	const rowsLocked = $derived(addDirty || editDirty);
 
 	const addExists = $derived(
 		settings?.starts.some((start) => start.applyFrom === addDateText.trim()) ?? false
@@ -86,6 +94,7 @@
 		notice = '';
 		applyFromError = '';
 		timeError = '';
+		unchanged = false;
 	}
 
 	function resetAdd(): void {
@@ -118,6 +127,12 @@
 		busy = false;
 		if (result.kind === 'ok') {
 			apply(result.value);
+			if (result.value.revision === unconfirmedRevision) {
+				unchanged = true;
+				notice = 'まだ変わっていません。少し待ってから、もう一度再読み込みして確かめてください。';
+			} else {
+				unconfirmedRevision = null;
+			}
 			return;
 		}
 		// 読めなかったのを「設定なし」に見せない。
@@ -130,7 +145,9 @@
 	}
 
 	async function change(run: () => Promise<ReportDayStartSettings>, done: string): Promise<void> {
-		if (busy || stale) return;
+		if (busy || stale || !settings) return;
+		const sentRevision = settings.revision;
+		unconfirmedRevision = null;
 		busy = true;
 		clearErrors();
 		const result = await runWithLimit(run, COLLECT_UI_TIMEOUT_MS);
@@ -140,16 +157,21 @@
 			notice = done;
 			return;
 		}
-		if (result.kind === 'timedOut') {
-			stale = true;
-			error = '結果を確認できません。再読み込みして確かめてください。';
+		if (result.kind === 'failed' && isRefusal(result.error)) {
+			showFailure(result.error);
 			return;
 		}
-		showFailure(result.error);
+		// 時間切れ・通信断・応答の破損・5xx は、サーバーでは確定しているかもしれない。
+		unconfirmedRevision = sentRevision;
+		stale = true;
+		error = '結果を確認できません。再読み込みして確かめてください。';
 	}
 
 	function showFailure(failure: unknown): void {
-		if (isRevisionConflict(failure)) {
+		if (
+			isRevisionConflict(failure) ||
+			(isProviderError(failure) && failure.body.kind === 'conflict')
+		) {
 			stale = true;
 			error = errorMessage(failure);
 			return;
@@ -250,7 +272,7 @@
 										<button
 											type="button"
 											aria-label={`${start.applyFrom} の時刻を変更`}
-											disabled={busy || stale}
+											disabled={busy || stale || rowsLocked}
 											onclick={() => startEdit(start)}
 										>
 											変更
@@ -258,7 +280,7 @@
 										<button
 											type="button"
 											aria-label={`${start.applyFrom} を取り消し`}
-											disabled={busy || stale}
+											disabled={busy || stale || rowsLocked}
 											onclick={() => {
 												clearErrors();
 												removing = start;
@@ -274,6 +296,9 @@
 				</table>
 			</div>
 			<p class="note">{settings.starts[0].applyFrom} より前の日は 00:00 です。</p>
+			{#if canEdit && rowsLocked && !stale}
+				<p class="note">入力中の変更を保存するか、取り消してから操作してください。</p>
+			{/if}
 		{:else}
 			<p class="note">設定はありません。どの日も 00:00 です。</p>
 		{/if}
@@ -375,7 +400,7 @@
 
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	{#if notice}<p class="note" role="status">{notice}</p>{/if}
-	{#if stale || (!settings && !busy)}
+	{#if stale || unchanged || (!settings && !busy)}
 		<div class="save-row">
 			<button type="button" disabled={busy} onclick={load}>再読み込み</button>
 		</div>

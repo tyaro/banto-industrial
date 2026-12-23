@@ -4,6 +4,7 @@ import {
 	addReportDayStart,
 	defaultApplyFrom,
 	describeDayLengthChanges,
+	isRefusal,
 	listReportDayStarts,
 	removeReportDayStart,
 	updateReportDayStart
@@ -65,6 +66,25 @@ describe('帳票の 1 日の始まりの呼び出し', () => {
 		const conflict = { body: { kind: 'validation' } };
 		api.httpRequest.mockRejectedValueOnce(conflict);
 		await expect(addReportDayStart('2026-12-24', '08:30', 1)).rejects.toBe(conflict);
+	});
+});
+
+describe('失敗の分け方', () => {
+	const failure = (kind: string) => ({ body: { kind } });
+
+	it.each(['validation', 'bad_request', 'conflict', 'not_found', 'unauthorized', 'forbidden'])(
+		'%s はサーバーが断った',
+		(kind) => expect(isRefusal(failure(kind))).toBe(true)
+	);
+
+	// 通信断と 5xx の本文の無い応答は `other` で届く。
+	it.each(['storage', 'other', 'unknown_kind'])('%s は結果が分からない', (kind) =>
+		expect(isRefusal(failure(kind))).toBe(false)
+	);
+
+	it('応答の破損や形の無い誤りは結果が分からない', () => {
+		for (const error of [new SyntaxError('bad json'), new Error('x'), 'x', {}, null, undefined])
+			expect(isRefusal(error)).toBe(false);
 	});
 });
 

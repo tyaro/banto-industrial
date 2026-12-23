@@ -66,6 +66,26 @@ export async function removeReportDayStart(
 	});
 }
 
+/** サーバーが処理せずに断ったと分かる `ErrorBody` の種類。 */
+const REFUSED_KINDS = new Set([
+	'validation',
+	'bad_request',
+	'conflict',
+	'not_found',
+	'unauthorized',
+	'forbidden'
+]);
+
+/**
+ * 変更の失敗が、サーバーが確かに断ったもの（何も変わっていない）か。通信断・
+ * 応答の破損・5xx（`storage`・`other`）・知らない誤りは、送った変更が確定して
+ * いるかもしれないので `false`。
+ */
+export function isRefusal(failure: unknown): boolean {
+	const kind = (failure as { body?: { kind?: unknown } } | null | undefined)?.body?.kind;
+	return typeof kind === 'string' && REFUSED_KINDS.has(kind);
+}
+
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 

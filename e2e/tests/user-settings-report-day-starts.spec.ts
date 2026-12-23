@@ -1,6 +1,7 @@
 /**
  * #1628 帳票の 1 日の始まりの設定（`/settings/reports`）。管理者の追加 → 時刻の変更 →
- * 取り消しと、閲覧者は読むだけであることを固定する。最後に行を消すので、後のスペックの
+ * 取り消しと、閲覧者は読むだけであること、未保存の入力と結果の分からない失敗の扱いを
+ * 固定する。最後に行を消すので、後のスペックの
  * 帳票は 00:00 のまま。ファイル名は `smoke.spec.ts`（管理者アカウントを作る）より後。
  */
 import { expect, test, type Page } from '@playwright/test';
@@ -59,12 +60,70 @@ test('帳票の 1 日の始まり: 管理者は追加・変更・取り消し、
 	await section.getByRole('button', { name: '時刻を保存' }).click();
 	await expect(row).toContainText('09:00');
 
+	// 未保存の入力がある間は、一覧の行を操作できない（追加欄）。
+	const editRow = section.getByRole('button', { name: `${applyFrom} の時刻を変更` });
+	const removeRow = section.getByRole('button', { name: `${applyFrom} を取り消し` });
+	const lockedNote = section.getByText(
+		'入力中の変更を保存するか、取り消してから操作してください。'
+	);
+	const secondDate = await date.inputValue();
+	await time.fill('07:00');
+	await time.press('Tab');
+	await expect(editRow).toBeDisabled();
+	await expect(removeRow).toBeDisabled();
+	await expect(lockedNote).toBeVisible();
+	await section.getByRole('button', { name: '変更を取り消す' }).click();
+	await expect(editRow).toBeEnabled();
+	await expect(lockedNote).toHaveCount(0);
+
+	// 変更欄。まだ何も変えていなければ別の行へ切り替えられ、変えたら操作できない。
+	await time.fill('07:00');
+	await time.press('Tab');
+	await section.getByRole('button', { name: '追加する' }).click();
+	const editSecond = section.getByRole('button', { name: `${secondDate} の時刻を変更` });
+	await editSecond.click();
+	await expect(time).toHaveValue('07:00');
+	await editRow.click();
+	await expect(time).toHaveValue('09:00');
+	await time.fill('09:30');
+	await time.press('Tab');
+	await expect(editSecond).toBeDisabled();
+	await expect(section.getByRole('button', { name: `${secondDate} を取り消し` })).toBeDisabled();
+	await section.getByRole('button', { name: 'やめる' }).click();
+	await expect(editSecond).toBeEnabled();
+
+	// サーバーには届くが応答が返らない変更は、結果を確認できないとして扱う。
+	const rowUrl = '**/api/report-day-starts/*';
+	await page.route(rowUrl, async (route) => {
+		if (route.request().method() !== 'PUT') return route.continue();
+		await route.fetch();
+		await route.abort();
+	});
+	await editRow.click();
+	await time.fill('10:00');
+	await time.press('Tab');
+	await section.getByRole('button', { name: '時刻を保存' }).click();
+	await expect(
+		section.getByText('結果を確認できません。再読み込みして確かめてください。')
+	).toBeVisible();
+	await expect(editRow).toBeDisabled();
+	await expect(removeRow).toBeDisabled();
+	await expect(section.getByRole('button', { name: '時刻を保存' })).toBeDisabled();
+	await page.unroute(rowUrl);
+	await section.getByRole('button', { name: '再読み込み' }).click();
+	await expect(row).toContainText('10:00');
+	await expect(editRow).toBeEnabled();
+
+	await section.getByRole('button', { name: `${secondDate} を取り消し` }).click();
+	await page.getByRole('alertdialog').getByRole('button', { name: '取り消す' }).click();
+	await expect(editSecond).toHaveCount(0);
+
 	const viewer = await browser.newPage();
 	try {
 		await login(viewer, VIEWER_USERNAME, VIEWER_PASSWORD);
 		await viewer.goto('/settings/reports');
 		const readOnly = viewer.getByRole('region', { name: '帳票の 1 日の始まり' });
-		await expect(readOnly.getByRole('row').filter({ hasText: applyFrom })).toContainText('09:00');
+		await expect(readOnly.getByRole('row').filter({ hasText: applyFrom })).toContainText('10:00');
 		await expect(readOnly.getByRole('button')).toHaveCount(0);
 		await expect(readOnly.getByRole('columnheader', { name: '変えた人' })).toHaveCount(0);
 	} finally {
