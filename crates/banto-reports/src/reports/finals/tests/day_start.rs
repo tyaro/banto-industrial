@@ -629,6 +629,75 @@ async fn a_change_in_the_middle_of_the_month_never_saves_the_old_boundaries() {
     e.close().await;
 }
 
+/// 設定の口での変更が計算と保存の間に入れば、古い計算は残らない。完成した後は、その日に掛かる変更を断る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setting_added_while_computing_discards_the_old_table_and_a_saved_day_blocks_changes() {
+    use crate::reports::day_start::settings::{self, ReportDayStartPayload};
+    let e = Env::setup_days(None, &[]).await;
+    e.write_half_hours(4).await;
+    let now = one(4);
+    e.seal(now).await;
+    let id = e.key.report_id;
+    let payload = |date: &str, revision| ReportDayStartPayload {
+        apply_from: date.into(),
+        time: "08:30".into(),
+        expected_revision: Some(revision),
+    };
+    let daily = |offset: i64| {
+        let e = &e;
+        async move {
+            let date = LocalDate::new(2026, 12, offset as u32 + 1);
+            let table = compute::daily(&e.pool, &e.query, &ZONE, id, date, now)
+                .await
+                .unwrap();
+            let table = serde_json::to_value(table).unwrap();
+            let rows = table["rows"].as_array().unwrap();
+            let from = rows[0]["startMs"].as_i64().unwrap() - start() - offset * DAY_MS;
+            (
+                table["dayStart"].as_str().unwrap().to_owned(),
+                from / MIN,
+                rows.len(),
+            )
+        }
+    };
+    assert_eq!(daily(1).await, ("00:00".into(), 0, 24));
+
+    let old = e.computed("daily", id, &day(1), now).await;
+    settings::add(&e.pool, &ZONE, now, "boss", &payload(&day(1), 0))
+        .await
+        .unwrap();
+    let service = e.service();
+    assert_eq!(
+        service.save(&old, 0).await.unwrap(),
+        Pending(PendingReason::DayStartChanged)
+    );
+    assert!(e.stored("daily", id, &day(1)).await.is_none());
+    // 境目の前の日は長くなり、その日からは 8:30 始まりになる。
+    assert_eq!(daily(0).await, ("00:00".into(), 0, 33));
+    assert_eq!(daily(1).await, ("08:30".into(), 510, 24));
+
+    // 取り消すと元の区切りに戻る。
+    settings::remove(&e.pool, &ZONE, now, &day(1), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(daily(0).await, ("00:00".into(), 0, 24));
+    assert_eq!(daily(1).await, ("00:00".into(), 0, 24));
+
+    assert_eq!(e.automatic(id, &day(1), now).await, Created { revision: 1 });
+    let saved = e.stored("daily", id, &day(1)).await.unwrap();
+    let add = |date: String| {
+        let e = &e;
+        async move { settings::add(&e.pool, &ZONE, now, "boss", &payload(&date, 2)).await }
+    };
+    assert!(matches!(
+        add(day(2)).await,
+        Err(BantoError::Validation { .. })
+    ));
+    add(day(3)).await.unwrap();
+    assert_eq!(e.stored("daily", id, &day(1)).await.unwrap(), saved);
+    e.close().await;
+}
+
 /// 確認の後に、期間と関係のない日付の設定だけが変わる。表は同じでも、確認し直すまで完成させない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_outside_the_period_after_the_confirmation_needs_a_new_one() {
@@ -739,5 +808,126 @@ async fn a_long_day_is_exported_with_distinct_row_labels() {
             assert_eq!(labels[24], "翌 08:30");
         }
     }
+    e.close().await;
+}
+
+/// 12/24 から 08:30 の行があり、12/23 の元は締まっている。
+async fn half_past_from_the_24th() -> Env {
+    use crate::reports::day_start::settings::{self, ReportDayStartPayload};
+    let e = Env::setup_days(None, &[]).await;
+    e.created_at(start() + 22 * DAY_MS).await;
+    e.write(22, (0..48).map(|i| i * 30)).await;
+    e.seal(one(23)).await;
+    let payload = ReportDayStartPayload {
+        apply_from: "2026-12-24".into(),
+        time: "08:30".into(),
+        expected_revision: Some(0),
+    };
+    settings::add(&e.pool, &ZONE, one(22), "boss", &payload)
+        .await
+        .unwrap();
+    // 始まりが 8:30 の間は、12/23 の日報は 12/25 の 1 時まで完成しない。
+    e.sweep(one(23) + HOUR_MS).await;
+    assert!(e.finals().await.is_empty());
+    e
+}
+
+/// 時刻を「取り消し → 追加」で直すと、間の巡回が 0 時の区切りで完成させ、追加が断られる。この動きは
+/// 残るので、時刻の変更は 1 つの操作（`settings::replace`）で行う。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_between_removing_and_adding_saves_the_wrong_day_and_blocks_the_addition() {
+    use crate::reports::day_start::settings::{self, ReportDayStartPayload};
+    let e = half_past_from_the_24th().await;
+    // 12/24 02:00。
+    let now = one(23) + HOUR_MS;
+    settings::remove(&e.pool, &ZONE, now, "2026-12-24", Some(1))
+        .await
+        .unwrap();
+    e.sweep(now).await;
+    assert_eq!(e.finals().await, ["2026-12-23"]);
+    let id = e.key.report_id;
+    let saved = e.stored("daily", id, "2026-12-23").await.unwrap();
+    let from = start() + 22 * DAY_MS;
+    assert_eq!((saved.from_ms, saved.to_ms), (from, from + DAY_MS));
+    let payload = ReportDayStartPayload {
+        apply_from: "2026-12-24".into(),
+        time: "07:30".into(),
+        expected_revision: Some(2),
+    };
+    let Err(BantoError::Validation { field_errors }) =
+        settings::add(&e.pool, &ZONE, now, "boss", &payload).await
+    else {
+        panic!("完成版があるので足せない");
+    };
+    assert_eq!(field_errors[0].field, "applyFrom");
+    assert!(field_errors[0].message.contains("2026-12-23 まで"));
+    e.close().await;
+}
+
+/// 同じ場面で時刻だけを変えると、間の区切りは現れず、12/25 の 1 時に新しい区切りで完成する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_the_time_never_exposes_the_day_boundary_without_the_row() {
+    use crate::reports::day_start::settings::{self, ReportDayStartTimePayload};
+    let e = half_past_from_the_24th().await;
+    let now = one(23) + HOUR_MS;
+    let payload = ReportDayStartTimePayload {
+        time: "07:30".into(),
+        expected_revision: Some(1),
+    };
+    settings::replace(&e.pool, &ZONE, now, "boss", "2026-12-24", &payload)
+        .await
+        .unwrap();
+    e.sweep(now).await;
+    assert!(e.finals().await.is_empty());
+    e.write(23, (0..48).map(|i| i * 30)).await;
+    e.seal(one(24)).await;
+    e.sweep(one(24) - 1).await;
+    assert!(e.finals().await.is_empty());
+    e.sweep(one(24)).await;
+    assert_eq!(e.finals().await, ["2026-12-23"]);
+    let id = e.key.report_id;
+    let saved = e.stored("daily", id, "2026-12-23").await.unwrap();
+    let from = start() + 22 * DAY_MS;
+    assert_eq!(
+        (saved.from_ms, saved.to_ms),
+        (from, from + DAY_MS + 450 * MIN)
+    );
+    e.close().await;
+}
+
+/// 計算と保存の間に時刻を変えれば、古い計算は保存されない。完成した後は変えられない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_time_replaced_while_computing_discards_the_old_table() {
+    use crate::reports::day_start::settings::{self, ReportDayStartTimePayload};
+    let e = Env::setup_days(None, &[]).await;
+    e.write_half_hours(4).await;
+    set_day_starts(&e.pool, &[("2026-12-02", 510)]).await;
+    let now = one(4);
+    e.seal(now).await;
+    let id = e.key.report_id;
+    let replace = |time: &str, revision| {
+        let payload = ReportDayStartTimePayload {
+            time: time.into(),
+            expected_revision: Some(revision),
+        };
+        let pool = &e.pool;
+        async move { settings::replace(pool, &ZONE, now, "boss", "2026-12-02", &payload).await }
+    };
+    let old = e.computed("daily", id, &day(1), now).await;
+    let revision = replace("07:30", 1).await.unwrap().settings.revision;
+    assert_eq!(
+        e.service().save(&old, 0).await.unwrap(),
+        Pending(PendingReason::DayStartChanged)
+    );
+    assert!(e.stored("daily", id, &day(1)).await.is_none());
+    assert_eq!(e.automatic(id, &day(1), now).await, Created { revision: 1 });
+    let saved = e.stored("daily", id, &day(1)).await.unwrap();
+    let from = start() + DAY_MS + 450 * MIN;
+    assert_eq!((saved.from_ms, saved.to_ms), (from, from + DAY_MS));
+    assert!(matches!(
+        replace("06:30", revision).await,
+        Err(BantoError::Validation { .. })
+    ));
+    assert_eq!(e.stored("daily", id, &day(1)).await.unwrap(), saved);
     e.close().await;
 }

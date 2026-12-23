@@ -4,6 +4,7 @@ DELETE /api/collection-groups/{id}
 DELETE /api/display-groups/{id}
 DELETE /api/free-trends/{id}
 DELETE /api/plc-connections/{id}
+DELETE /api/report-day-starts/{applyFrom}
 DELETE /api/reports/{id}
 DELETE /api/tags/{id}
 DELETE /api/ui-settings/{key}
@@ -39,6 +40,7 @@ GET /api/permissions
 GET /api/plc-connections
 GET /api/plc-connections/{id}
 GET /api/postgres-backups
+GET /api/report-day-starts
 GET /api/report-finals
 GET /api/report-finals/{id}/{kind}/{period}/status
 GET /api/report-finals/{id}/{kind}/{period}/{revision}
@@ -78,6 +80,7 @@ POST /api/display-groups
 POST /api/free-trends
 POST /api/plc-connections
 POST /api/postgres-backups
+POST /api/report-day-starts
 POST /api/report-finals
 POST /api/report-print/claim
 POST /api/report-print/{id}/finish
@@ -97,6 +100,7 @@ PUT /api/display-groups/order
 PUT /api/display-groups/{id}
 PUT /api/free-trends/{id}
 PUT /api/plc-connections/{id}
+PUT /api/report-day-starts/{applyFrom}
 PUT /api/report-print/{id}
 PUT /api/reports/{id}
 PUT /api/settings/auth
