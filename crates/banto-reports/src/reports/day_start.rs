@@ -126,6 +126,14 @@ impl DayStarts {
         hhmm(self.minute_on(date))
     }
 
+    /// `first` の日から `last` の日までの期間の、始まりと終わり（`YYYY-MM-DD HH:MM`）。終わりは
+    /// `last` の翌日とその日の始まりの時刻。UTC を経ないので、夏時間でずれる日も設定した時刻のまま。
+    pub fn period_labels(&self, first: LocalDate, last: LocalDate) -> (String, String) {
+        let next = LocalDate::from_epoch_ms((last.to_days_since_epoch() + 1) * DAY_MS, 0);
+        let label = |date| format!("{} {}", iso_date(date), self.label_on(date));
+        (label(first), label(next))
+    }
+
     /// `first` の後から `last` までに時刻が変わる日。同じ時刻の行は変更に数えない。
     pub fn changes_within(&self, first: LocalDate, last: LocalDate) -> Vec<DayStartChange> {
         let mut current = self.minute_on(first);

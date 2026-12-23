@@ -34,7 +34,8 @@
 		resolveYearParam,
 		shiftYear,
 		shouldRedirectToFiscalYear,
-		yearlyViewQuery
+		yearlyViewQuery,
+		periodRangeLabel
 	} from '#lib/reports/reportPeriodView.js';
 
 	const FAILED_MESSAGE = '年報を読み込めませんでした。時間をおいて再読み込みしてください。';
@@ -45,6 +46,7 @@
 	const badYear = $derived(yearParam.kind === 'bad' ? yearParam.raw : null);
 
 	let table = $state<YearlyReportTable | null>(null);
+	const range = $derived(table ? periodRangeLabel(table) : null);
 	// 表を受け取った時点の端末の時刻（進行中の行の判定。再描画で変えない）。
 	let nowMs = $state(0);
 	let loading = $state(false);
@@ -156,6 +158,7 @@
 	{:else}
 		<header class="head">
 			<h2>{table ? table.title || table.name : '年報の途中経過'}</h2>
+			{#if range}<p data-testid="report-period-range">{range}</p>{/if}
 			<p class="note">
 				<strong>
 					途中経過です。

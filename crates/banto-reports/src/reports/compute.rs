@@ -276,6 +276,9 @@ pub struct DailyReportTable {
     pub day_start: String,
     /// 期間の途中で 1 日の始まりが変わった日（最初の日は含めない。日報ではいつも空）。
     pub day_start_changes: Vec<DayStartChange>,
+    /// 期間の始まりと終わり（ローカルの `YYYY-MM-DD HH:MM`、[`DayStarts::period_labels`]）。
+    pub period_start: String,
+    pub period_end: String,
     /// 期間が終わり、掛かる元が全部締め済みか。`false` なら途中の計算。完成できるかどうかは
     /// 示さない（記録なしなどの判定は完成状況の口で読む）。
     pub sources_sealed: bool,
@@ -306,6 +309,9 @@ pub struct MonthlyReportTable {
     pub day_start: String,
     /// 月の途中で 1 日の始まりが変わった日（1 日からの変更は `dayStart` に出る）。
     pub day_start_changes: Vec<DayStartChange>,
+    /// 期間の始まりと終わり（ローカルの `YYYY-MM-DD HH:MM`、[`DayStarts::period_labels`]）。
+    pub period_start: String,
+    pub period_end: String,
     /// 期間が終わり、掛かる元が全部締め済みか（日報と同じ）。
     pub sources_sealed: bool,
     /// 行（日の昇順。28〜31 行）。
@@ -348,6 +354,9 @@ pub struct YearlyReportTable {
     pub day_start: String,
     /// 年度の途中で 1 日の始まりが変わった日（最初の日からの変更は `dayStart` に出る）。
     pub day_start_changes: Vec<DayStartChange>,
+    /// 期間の始まりと終わり（ローカルの `YYYY-MM-DD HH:MM`、[`DayStarts::period_labels`]）。
+    pub period_start: String,
+    pub period_end: String,
     /// 期間が終わり、掛かる元が全部締め済みか（日報と同じ）。
     pub sources_sealed: bool,
     /// 行（月の昇順。12 行）。
@@ -793,6 +802,7 @@ async fn daily_table(
     let ComputedPages { pages, notes, .. } =
         compute_pages(pool, session, report, &spans, now_ms).await?;
 
+    let (period_start, period_end) = starts.period_labels(date, date);
     Ok(DailyReportTable {
         report_id: report.id,
         name: report.name.clone(),
@@ -805,6 +815,8 @@ async fn daily_table(
         utc_offset_ms: zone.offset_at_ms(from_ms),
         day_start: starts.label_on(date),
         day_start_changes: Vec::new(),
+        period_start,
+        period_end,
         sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms).await,
         rows: heads,
         pages,
@@ -945,6 +957,7 @@ async fn monthly_table(
         .collect();
     let ComputedPages { pages, notes, .. } =
         compute_pages(pool, session, report, &spans, now_ms).await?;
+    let (period_start, period_end) = starts.period_labels(dates[0], dates[dates.len() - 1]);
     Ok(MonthlyReportTable {
         report_id: report.id,
         name: report.name.clone(),
@@ -957,6 +970,8 @@ async fn monthly_table(
         utc_offset_ms: zone.offset_at_ms(from_ms),
         day_start: starts.label_on(dates[0]),
         day_start_changes: starts.changes_within(dates[0], dates[dates.len() - 1]),
+        period_start,
+        period_end,
         sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms).await,
         rows,
         pages,
@@ -1066,6 +1081,7 @@ async fn yearly_table(
     let first = LocalDate::new(fiscal_year, start_month, 1);
     let next = LocalDate::new(fiscal_year + 1, start_month, 1);
     let last = LocalDate::from_epoch_ms((next.to_days_since_epoch() - 1) * DAY_MS, 0);
+    let (period_start, period_end) = starts.period_labels(first, last);
     Ok((
         YearlyReportTable {
             report_id: report.id,
@@ -1080,6 +1096,8 @@ async fn yearly_table(
             utc_offset_ms: zone.offset_at_ms(from_ms),
             day_start: starts.label_on(first),
             day_start_changes: starts.changes_within(first, last),
+            period_start,
+            period_end,
             sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms).await,
             rows,
             pages,

@@ -7,6 +7,7 @@ use crate::reports::{
 use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Workbook, Worksheet, XlsxError};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,9 @@ mod tests;
 #[serde(rename_all = "camelCase")]
 struct Table {
     title: String,
+    // 古い完成版には無い。
+    period_start: Option<String>,
+    period_end: Option<String>,
     stamp_labels: Vec<String>,
     rows: Vec<Head>,
     pages: Vec<Page>,
@@ -256,6 +260,14 @@ fn sheet_name(heading: Option<&str>, page: usize, names: &mut HashSet<String>) -
     unreachable!()
 }
 
+/// 表題の下に出す期間。始まりも終わりも 00:00 のときと、欄の無い古い完成版では出さない
+/// （画面の `periodRangeLabel` と同じ規則）。
+fn period_range(table: &Table) -> Option<String> {
+    let (start, end) = (table.period_start.as_ref()?, table.period_end.as_ref()?);
+    let midnight = |at: &str| at.ends_with(" 00:00");
+    (!(midnight(start) && midnight(end))).then(|| format!("{start} 〜 {end}"))
+}
+
 // 押印欄の方が多い帳票でも、項目の幅を表全体に均等に割り振る。
 #[derive(Clone, Copy)]
 struct Span(u16, u16);
@@ -286,6 +298,11 @@ fn fill_sheet(
     labels: &[String],
 ) -> Result<(), XlsxError> {
     let page = &table.pages[index];
+    // 期間の行は表題のすぐ下。出すときは、下の行をすべて 1 行ずらす。
+    let range = period_range(table);
+    let shift = u32::from(range.is_some());
+    let header = HEADER + shift;
+    let first = FIRST + shift;
     let count = page.items.len() as u16;
     let last = count.max(table.stamp_labels.len() as u16).max(6);
     let full = Span(0, last);
@@ -300,7 +317,7 @@ fn fill_sheet(
         .set_paper_size(9)
         .set_print_fit_to_pages(1, 1)
         .set_print_center_horizontally(true)
-        .set_repeat_rows(HEADER, FIRST - 1)?;
+        .set_repeat_rows(header, first - 1)?;
     sheet.set_column_width(0, 21)?;
     for col in 1..=last {
         sheet.set_column_width(col, 16)?;
@@ -312,29 +329,32 @@ fn fill_sheet(
         &table.title,
         &center.clone().set_bold().set_font_size(17),
     )?;
-    full.text(sheet, 1, info, &center)?;
+    if let Some(range) = &range {
+        full.text(sheet, 1, range, &center)?;
+    }
+    full.text(sheet, 1 + shift, info, &center)?;
     if !table.stamp_labels.is_empty() {
-        sheet.set_row_height(3, 32)?;
+        sheet.set_row_height(3 + shift, 32)?;
         for (i, label) in table.stamp_labels.iter().rev().enumerate() {
             let col = last - i as u16;
-            Span(col, col).text(sheet, 2, label, &head)?;
-            Span(col, col).text(sheet, 3, "", &grid)?;
+            Span(col, col).text(sheet, 2 + shift, label, &head)?;
+            Span(col, col).text(sheet, 3 + shift, "", &grid)?;
         }
     }
     for (i, label) in ["タグ", "項目", "単位", "集計"].iter().enumerate() {
-        Span(0, 0).text(sheet, HEADER + i as u32, label, &head)?;
+        Span(0, 0).text(sheet, header + i as u32, label, &head)?;
     }
     for (i, label) in labels.iter().enumerate() {
-        Span(0, 0).text(sheet, FIRST + i as u32, label, &grid)?;
+        Span(0, 0).text(sheet, first + i as u32, label, &grid)?;
     }
-    let end = FIRST + labels.len() as u32;
+    let end = first + labels.len() as u32;
     for (i, label) in TOTALS.iter().enumerate() {
         Span(0, 0).text(sheet, end + i as u32, label, &head)?;
     }
     for (i, item) in page.items.iter().enumerate() {
         let i = i as u16;
         let span = Span(i * last / count + 1, (i + 1) * last / count);
-        write_item(sheet, span, item, end, &head, &grid)?;
+        write_item(sheet, span, item, header..end, &head, &grid)?;
     }
     let mut row = end + 4;
     full.text(
@@ -355,12 +375,15 @@ fn write_item(
     sheet: &mut Worksheet,
     span: Span,
     item: &Item,
-    end: u32,
+    // 見出しの最初の行から、末尾の集計の最初の行の手前まで。
+    rows: Range<u32>,
     head: &Format,
     grid: &Format,
 ) -> Result<(), XlsxError> {
     let invalid = || XlsxError::CustomError("完成版の項目・値が不正です。".to_string());
-    if item.cells.len() != (end - FIRST) as usize {
+    let (header, end) = (rows.start, rows.end);
+    let first = header + (FIRST - HEADER);
+    if item.cells.len() != (end - first) as usize {
         return Err(invalid());
     }
     let (kind, code) = match item.aggregation.as_str() {
@@ -399,7 +422,7 @@ fn write_item(
     .iter()
     .enumerate()
     {
-        span.text(sheet, HEADER + i as u32, label, head)?;
+        span.text(sheet, header + i as u32, label, head)?;
     }
     let plain = grid.clone().set_num_format(code.as_str());
     let marked = grid.clone().set_num_format(format!("{code}\"＊\""));
@@ -424,7 +447,7 @@ fn write_item(
         Ok(())
     };
     for (i, cell) in item.cells.iter().enumerate() {
-        let row = FIRST + i as u32;
+        let row = first + i as u32;
         match (cell.state.as_str(), cell.value) {
             ("ok" | "partial", Some(n)) => value(sheet, row, Some(n), cell.state == "partial")?,
             ("noRecord", None) => value(sheet, row, None, false)?,

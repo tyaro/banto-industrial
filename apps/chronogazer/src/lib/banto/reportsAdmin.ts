@@ -204,6 +204,12 @@ export interface DailyReportTable {
 	revision: number;
 	/** ローカルの日付（`YYYY-MM-DD`）。 */
 	date: string;
+	/**
+	 * 期間の始まりと終わり（サーバーのローカルの `YYYY-MM-DD HH:MM`）。
+	 * 欄の無い古い完成版では省かれる。
+	 */
+	periodStart?: string;
+	periodEnd?: string;
 	fromMs: number;
 	toMs: number;
 	utcOffsetMs: number;
@@ -244,6 +250,12 @@ export interface MonthlyReportTable {
 	revision: number;
 	/** ローカルの年月（`YYYY-MM`）。 */
 	month: string;
+	/**
+	 * 期間の始まりと終わり（サーバーのローカルの `YYYY-MM-DD HH:MM`）。
+	 * 欄の無い古い完成版では省かれる。
+	 */
+	periodStart?: string;
+	periodEnd?: string;
 	fromMs: number;
 	toMs: number;
 	utcOffsetMs: number;
@@ -274,6 +286,12 @@ export interface YearlyReportTable {
 	fiscalYear: number;
 	/** 年度の始まりの月（1〜12）。 */
 	startMonth: number;
+	/**
+	 * 期間の始まりと終わり（サーバーのローカルの `YYYY-MM-DD HH:MM`）。
+	 * 欄の無い古い完成版では省かれる。
+	 */
+	periodStart?: string;
+	periodEnd?: string;
 	fromMs: number;
 	toMs: number;
 	utcOffsetMs: number;

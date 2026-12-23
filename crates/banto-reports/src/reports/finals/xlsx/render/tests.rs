@@ -277,3 +277,64 @@ fn a_long_day_fits_on_one_page_and_longer_tables_are_refused() {
     assert!(table("monthly", 31).is_ok());
     assert_eq!(table("monthly", 32).unwrap_err(), refused);
 }
+
+fn with_period(start: &str, end: &str) -> FinalSnapshot {
+    let mut s = snapshot();
+    s.table["periodStart"] = json!(start);
+    s.table["periodEnd"] = json!(end);
+    s
+}
+
+/// 始まりも終わりも 00:00 の期間は、欄の無い古い完成版と同じ出力（行・セル・書式・印刷の設定）。
+#[test]
+fn a_midnight_period_leaves_the_workbook_unchanged() {
+    let old = render(&snapshot()).unwrap();
+    let new = render(&with_period("2026-11-01 00:00", "2026-11-02 00:00")).unwrap();
+    for path in [
+        "xl/workbook.xml",
+        "xl/styles.xml",
+        "xl/sharedStrings.xml",
+        "xl/worksheets/sheet1.xml",
+        "xl/worksheets/sheet2.xml",
+    ] {
+        assert_eq!(xml(&old, path), xml(&new, path), "{path}");
+    }
+}
+
+/// 期間は表題のすぐ下の行。下の行は 1 行ずつずれ、繰り返し行と印刷範囲も追う。
+#[test]
+fn the_period_sits_under_the_title_and_shifts_the_rest_by_one_row() {
+    let plain = render(&snapshot()).unwrap();
+    let mut plain_book = Xlsx::new(Cursor::new(&plain)).unwrap();
+    // 片方だけが 00:00 でも出す。
+    for (start, end) in [
+        ("2026-11-01 08:30", "2026-11-02 08:30"),
+        ("2026-11-01 00:00", "2026-11-02 08:30"),
+        ("2026-11-01 08:30", "2026-11-02 00:00"),
+    ] {
+        let bytes = render(&with_period(start, end)).unwrap();
+        let mut book = Xlsx::new(Cursor::new(&bytes)).unwrap();
+        for name in ["A_B", "a_b (2)"] {
+            let before = plain_book.worksheet_range(name).unwrap();
+            let after = book.worksheet_range(name).unwrap();
+            assert_eq!(after.height(), before.height() + 1);
+            assert_eq!(after.width(), before.width());
+            assert_eq!(after[(0, 0)], before[(0, 0)]);
+            assert_eq!(after[(1, 0)].to_string(), format!("{start} 〜 {end}"));
+            for row in 1..before.height() {
+                for col in 0..before.width() {
+                    assert_eq!(after[(row + 1, col)], before[(row, col)], "{row},{col}");
+                }
+            }
+        }
+        let workbook = xml(&bytes, "xl/workbook.xml");
+        assert!(workbook.contains("$6:$9"), "{workbook}");
+        assert!(workbook.contains("$A$1:$G$17"), "{workbook}");
+        let sheet = xml(&bytes, "xl/worksheets/sheet1.xml");
+        // 期間の行は全幅の結合。押印欄の高い行も 1 行下がる。
+        assert!(sheet.contains("<mergeCell ref=\"A2:G2\"/>"), "{sheet}");
+        let tall = "<row r=\"5\" spans=\"1:7\" ht=\"32.25\"";
+        assert!(sheet.contains(tall), "{sheet}");
+        assert!(!sheet.contains("<f>"));
+    }
+}

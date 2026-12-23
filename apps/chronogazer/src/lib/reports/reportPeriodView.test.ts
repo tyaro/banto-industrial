@@ -8,6 +8,7 @@ import {
 	fiscalYearOf,
 	isInProgress,
 	monthRowLabel,
+	periodRangeLabel,
 	inProgressNoteText,
 	noteView,
 	parseMonth,
@@ -264,5 +265,27 @@ describe('年度の自動決定の遷移の守り', () => {
 		expect(
 			shouldRedirectToFiscalYear({ ...base, yearParamKind: 'ok', startedYearParamKind: 'ok' })
 		).toBe(true);
+	});
+});
+
+describe('periodRangeLabel', () => {
+	const range = (periodStart?: string, periodEnd?: string) =>
+		periodRangeLabel({ periodStart, periodEnd });
+
+	it('どちらかが 00:00 でなければ期間を出す', () => {
+		expect(range('2026-12-23 08:30', '2026-12-24 08:30')).toBe(
+			'2026-12-23 08:30 〜 2026-12-24 08:30'
+		);
+		expect(range('2026-12-23 00:00', '2026-12-24 08:30')).toBe(
+			'2026-12-23 00:00 〜 2026-12-24 08:30'
+		);
+		expect(range('2026-12-23 08:30', '2026-12-24 00:00')).toBe(
+			'2026-12-23 08:30 〜 2026-12-24 00:00'
+		);
+	});
+
+	it('始まりも終わりも 00:00 のときと、欄の無い古い完成版では出さない', () => {
+		expect(range('2026-12-23 00:00', '2026-12-24 00:00')).toBeNull();
+		expect(range()).toBeNull();
 	});
 });
