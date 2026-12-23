@@ -3018,16 +3018,17 @@ async fn watch_collection_status(app: AppHandle, controller: Arc<CollectionContr
 
 /// `src/main.rs` から呼ばれる唯一の公開エントリポイント。
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // 設計 §4.2「単一インスタンス」: 第二インスタンスは既存ウィンドウを
         // 前面化して自身は終了する。single-instance プラグインは公式に
         // 「他プラグインより先に登録すること」が推奨されているため、
         // `.plugin(...)` の最初の呼び出しにする。
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
-        }))
-        // T16-1: トレイ「アプリを終了」の確認ダイアログ用（実装指示 3.）。
-        .plugin(tauri_plugin_dialog::init())
+        }));
+    // T16-1: トレイ「アプリを終了」の確認ダイアログ用（実装指示 3.）。画面の
+    // `window.confirm` を差し替えさせないため、共通の関数で登録する。
+    banto_desktop_tray::register_dialog(builder)
         // T16-1: `×` でトレイ格納した初回だけの継続通知用（実装指示 4.、UX-7）。
         .plugin(tauri_plugin_notification::init())
         // #1281 PR1: 見張りの窓（dock のパネル）を OS の別ウィンドウへ出す（banto-tauri-panel）。
@@ -3219,6 +3220,28 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    /// `tauri-plugin-dialog` を直接登録すると、画面の `window.confirm` が非同期に
+    /// 差し替えられ、削除などが確認なしで進む（`banto_desktop_tray::register_dialog` の
+    /// モジュールの doc）。
+    #[test]
+    fn dialog_plugin_is_registered_only_through_register_dialog() {
+        let direct = concat!("tauri_plugin_dialog", "::init");
+        let shared = concat!("banto_desktop_tray", "::register_dialog(");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut shared_calls = 0;
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(!path.is_dir(), "サブディレクトリも調べること: {path:?}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains(direct),
+                "{path:?} が {direct} を直接呼んでいる"
+            );
+            shared_calls += text.matches(shared).count();
+        }
+        assert_eq!(shared_calls, 1);
+    }
+
     #[test]
     fn default_plain_port_start_failure_has_conditional_conflict_remedy_only() {
         let (message, cause) = desktop_start_failure("original bind failure", Some(8722), None);

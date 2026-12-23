@@ -37,6 +37,9 @@
 //!   （2026-10-13）で Tauri に依存しない `crates/banto-exit-once` へ移し、ここは
 //!   再公開だけにした（画面の無い `chronogazer-server` のコンソールの終了も
 //!   同じ仕組みで 1 回化するため。`chronogazer-core` は Tauri に依存できない）。
+//! - [`register_dialog`] — `tauri-plugin-dialog` の登録。プラグインが画面の
+//!   `window.confirm` を非同期に差し替えるのを防ぐので、アプリはプラグインを
+//!   直接登録せず必ずこれを使う（`native_dialogs` モジュールの doc）。
 //!
 //! 持たないもの（アプリごとに中身が違う）:
 //!
@@ -95,7 +98,10 @@
 //! 切り離すと何も残らない。判断の部分（[`QuitGate`]・[`claim_once_flag`]）
 //! だけは Tauri を起動せずにテストできる形に出してある。
 
+mod native_dialogs;
+
 pub use banto_exit_once::{ExitCleanupOnce, ExitCleanupOutcome, ExitCleanupReport};
+pub use native_dialogs::register_dialog;
 
 use std::path::Path;
 use std::sync::Mutex;
