@@ -820,4 +820,101 @@ test.describe.serial('chronogazer 監視画面（R1-D の D-1・D-2）', () => {
 			await page.unroute('**/api/collect/values*');
 		}
 	});
+
+	test('10. グループが 1 つならタブを出さずグラフを下端まで広げ、現在値は右に縦に並ぶ（狭ければ下。印刷は今までの形）', async () => {
+		// 一覧だけを差し替える（ほかのスペックや上の試験のグループに依らない）。
+		let names = [GROUP_TREND];
+		await page.route('**/api/display-groups', async (route) => {
+			const response = await route.fetch();
+			const list = (await response.json()) as NamedRow[];
+			await route.fulfill({ response, json: list.filter((g) => names.includes(g.name)) });
+		});
+		const started = await page.request.post('/api/collect/start', { headers });
+		expect(started.ok(), `POST /api/collect/start が ${started.status()}`).toBe(true);
+		try {
+			await page.setViewportSize({ width: 1600, height: 1000 });
+			await page.goto(`/monitor?group=${groupIds[GROUP_TREND]}`);
+			const trend = page.getByRole('region', { name: `${GROUP_TREND} のトレンド表示` });
+			await expect(trend).toBeVisible({ timeout: 20_000 });
+			await expect(page.getByRole('tablist')).toHaveCount(0);
+			await expect(page.getByRole('tabpanel')).toHaveCount(0);
+			await expect(page.getByRole('heading', { level: 3, name: GROUP_TREND })).toBeVisible();
+
+			const plot = trend.locator('.bi-trend__plot');
+			const box = async (locator: ReturnType<Page['locator']>) => {
+				const b = await locator.boundingBox();
+				expect(b).not.toBeNull();
+				return b!;
+			};
+			// パネルの下の余白（枠と内側の余白・画面の余白）だけを残して下端まで。
+			await expect
+				.poll(async () => {
+					const b = await box(plot);
+					return 1000 - (b.y + b.height);
+				})
+				.toBeLessThan(60);
+			// 伸び続けない（中身が箱の大きさを決めていない）。
+			const before = (await box(plot)).height;
+			await page.waitForTimeout(1_500);
+			expect((await box(plot)).height).toBe(before);
+
+			const items = trend.getByRole('list', { name: 'ペン' }).getByRole('listitem');
+			await expect(items).toHaveCount(2);
+			for (const index of [0, 1]) {
+				await expect(items.nth(index).locator('.value')).toHaveText(/^\d+$/, { timeout: 20_000 });
+			}
+			const [plotBox, first, second] = [
+				await box(plot),
+				await box(items.nth(0)),
+				await box(items.nth(1))
+			];
+			expect(first.x).toBeGreaterThanOrEqual(plotBox.x + plotBox.width);
+			expect(second.x).toBe(first.x);
+			expect(second.y).toBeGreaterThanOrEqual(first.y + first.height);
+
+			// 1 項目は 2 行で、カーソルを置いても高さは変わらない。見出しと項目の左端はそろう。
+			const heights = async () => [
+				(await box(items.nth(0))).height,
+				(await box(items.nth(1))).height
+			];
+			const idle = await heights();
+			expect(Math.max(...idle)).toBeLessThan(60);
+			await plot.hover();
+			await expect(items.nth(0).getByText('カーソル')).toBeVisible();
+			expect(await heights()).toEqual(idle);
+			const title = await box(trend.getByText('現在値', { exact: true }).first());
+			const head = await box(items.nth(0).locator('.bi-trend__side-head'));
+			expect(Math.abs(title.x - head.x)).toBeLessThan(1);
+			await page.mouse.move(0, 0);
+
+			// 低い窓は最低の高さを保ち、パネルの中をスクロールする。
+			await page.setViewportSize({ width: 1600, height: 420 });
+			await expect.poll(async () => (await box(plot)).height).toBe(320);
+
+			// 狭い幅では下に回る。
+			await page.setViewportSize({ width: 420, height: 900 });
+			await expect
+				.poll(async () => (await box(items.nth(0))).y - (await box(plot)).y)
+				.toBeGreaterThanOrEqual(320);
+
+			// 印刷の形は今までと同じ: 高さ 320、凡例は下で横並び、現在値は出さない。
+			await page.setViewportSize({ width: 1600, height: 1000 });
+			await page.emulateMedia({ media: 'print' });
+			await expect.poll(async () => (await box(plot)).height).toBe(320);
+			await expect(trend.locator('.value')).toHaveCount(0);
+			expect((await box(items.nth(0))).y).toBeGreaterThanOrEqual((await box(plot)).y + 320);
+			expect((await box(items.nth(1))).y).toBe((await box(items.nth(0))).y);
+			await page.emulateMedia({ media: null });
+			await expect(trend.locator('.value')).toHaveCount(2);
+
+			// 2 つならタブが出る。
+			names = [GROUP_TREND, GROUP_1];
+			await page.reload();
+			await expect(tab(GROUP_TREND)).toHaveAttribute('aria-selected', 'true');
+			await expect(tab(GROUP_1)).toBeVisible();
+		} finally {
+			await page.emulateMedia({ media: null });
+			await page.unroute('**/api/display-groups');
+		}
+	});
 });

@@ -976,6 +976,9 @@
 								<TrendPanel
 									group={{ name: viewed.name }}
 									pens={trendPens}
+									views={penViews}
+									timeLabel={collectTimeLabel}
+									tagsHref={resolveAppPath('/tags')}
 									data={trendFeedCurrent ? trendFeed.data : null}
 									view={trendFeedCurrent ? trendFeed.view : null}
 									following={!trendFeedCurrent || trendFeed.following}

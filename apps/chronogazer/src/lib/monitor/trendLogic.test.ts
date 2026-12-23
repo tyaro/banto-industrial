@@ -36,6 +36,7 @@ import {
 	serverClockNow,
 	tickFollow,
 	type ServerClock,
+	trendCurrentText,
 	trendDescription,
 	tagUnitOf,
 	trendNotices,
@@ -738,5 +739,25 @@ describe('tagUnitOf（履歴の保存時の単位と比べる今の単位、#130
 				archiveNotes: ['X']
 			})
 		).toEqual(['X']);
+	});
+});
+
+describe('trendCurrentText', () => {
+	const view = { value: 12.345, display: '12.3' };
+	it('ペンの小数桁があればそれで出す', () => {
+		expect(trendCurrentText(view, { isBit: false, decimals: 2 })).toBe('12.35');
+	});
+	it('小数桁が無ければ現在値の表示のまま', () => {
+		expect(trendCurrentText(view, { isBit: false, decimals: null })).toBe('12.3');
+	});
+	it('bit は True / False の表示のまま', () => {
+		expect(trendCurrentText({ value: 1, display: 'True' }, { isBit: true, decimals: 0 })).toBe(
+			'True'
+		);
+	});
+	it('値が無ければ 0 にせず「—」のまま', () => {
+		expect(trendCurrentText({ value: null, display: '—' }, { isBit: false, decimals: 1 })).toBe(
+			'—'
+		);
 	});
 });
