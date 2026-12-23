@@ -10,8 +10,9 @@ use banto_tstore::{Clock, DataPlace, LocalDate};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
-use super::compute::{local_to_utc_ms, LocalZone, SystemZone, DAY_MS, HOUR_MS};
-use super::finals::{storage::FinalKey, FinalService};
+use super::compute::{LocalZone, SystemZone, DAY_MS};
+use super::day_start::DayStarts;
+use super::finals::{close_ms, local_close, storage::FinalKey, FinalService};
 use super::{DEFAULT_FISCAL_YEAR_START_MONTH, KIND_DAILY, KIND_MONTHLY, KIND_YEARLY};
 
 const PAGE: usize = 64;
@@ -101,16 +102,19 @@ pub(super) async fn sweep_with_pause(
     }
 }
 
-// 今日の 1 時に締めた場合は今日の 0 時、それまでは前日の 0 時が締めの境。
-// UTC で 24 時間を引くと夏時間の切替日にずれるので、ローカルの暦を使う。
-fn cutoff(zone: &dyn LocalZone, now: i64) -> LocalDate {
-    let today = LocalDate::from_epoch_ms(now.saturating_add(zone.offset_at_ms(now)), 0);
-    let midnight = today.to_days_since_epoch().saturating_mul(DAY_MS);
-    if now < local_to_utc_ms(zone, midnight + HOUR_MS) {
-        LocalDate::from_epoch_ms(midnight - DAY_MS, 0)
-    } else {
-        today
+fn date(day: i64) -> LocalDate {
+    LocalDate::from_epoch_ms(day * DAY_MS, 0)
+}
+
+// 完成できる最後の日の翌日（この日より前の日は締めの時刻を過ぎている）。完成の判定と同じ
+// `close_ms` で決める。D 日の終わりは D+1 日の始まりなので、境の日の始まりで比べる。
+fn cutoff(zone: &dyn LocalZone, starts: &DayStarts, now: i64) -> LocalDate {
+    let mut until = LocalDate::from_epoch_ms(now.saturating_add(zone.offset_at_ms(now)), 0)
+        .to_days_since_epoch();
+    while now < close_ms(zone, starts.start_ms(zone, date(until))) {
+        until -= 1;
     }
+    date(until)
 }
 
 /// 締めの境を含む期間の 1 つ前から、定義を作った日を含む期間まで。新しい順。
@@ -149,11 +153,27 @@ fn periods(
     })
 }
 
-// 日報は今回の締めから 7 日超過の初日までの 8 回分。月報・年報は直近 1 回分。
+// 日報は今回の締めから 7 日超過の初日までの 8 回分。月報・年報は直近 1 回分。1 日の始まりを
+// 早めた境目では 2 日分が同じ回に締まるので、日報は日数でなく締めの時刻で数える。
 // 境は巡回開始時に固定し、巡回中に日付が変わっても重複や取りこぼしを作らない。
-fn priority_start(kind: &str, fiscal: u32, until: LocalDate) -> LocalDate {
+fn priority_start(
+    zone: &dyn LocalZone,
+    starts: &DayStarts,
+    kind: &str,
+    fiscal: u32,
+    until: LocalDate,
+) -> LocalDate {
     match kind {
-        KIND_DAILY => LocalDate::from_epoch_ms((until.to_days_since_epoch() - 8) * DAY_MS, 0),
+        KIND_DAILY => {
+            let closed = |end: i64| local_close(zone, starts.start_ms(zone, date(end)));
+            let end = until.to_days_since_epoch();
+            let oldest = closed(end) - 7 * DAY_MS;
+            let mut first = end - 1;
+            while closed(first) >= oldest {
+                first -= 1;
+            }
+            date(first)
+        }
         KIND_MONTHLY => {
             let previous = LocalDate::from_epoch_ms(
                 (LocalDate::new(until.year, until.month, 1).to_days_since_epoch() - 1) * DAY_MS,
@@ -181,7 +201,17 @@ async fn complete(
     if !(0..LocalDate::new(9002, 1, 1).to_days_since_epoch() * DAY_MS).contains(&now) {
         return Ok(());
     }
-    let initial = cutoff(service.zone, now);
+    // 途中で変わっても、個々の完成が読み直して判定し、保存のときに版を照合する。
+    let starts = match DayStarts::load(service.pool).await {
+        Ok(starts) => starts,
+        Err(error) => {
+            eprintln!(
+                "banto: 1 日の始まりの設定を読めないため、帳票の自動完成を見送ります: {error:?}"
+            );
+            return Ok(());
+        }
+    };
+    let initial = cutoff(service.zone, &starts, now);
     let mut until = initial;
     // 全定義の直近分を先に回し、過去分だけに待ち時間を設ける。
     for recent in [true, false] {
@@ -207,9 +237,9 @@ async fn complete(
                 let Some(created) = created.filter(|&t| t >= 0 && t <= now) else {
                     continue;
                 };
-                let first = LocalDate::from_epoch_ms(created, service.zone.offset_at_ms(created));
+                let first = starts.date_at(service.zone, created);
                 let fiscal = fiscal.unwrap_or(DEFAULT_FISCAL_YEAR_START_MONTH) as u32;
-                let split = priority_start(&kind, fiscal, initial);
+                let split = priority_start(service.zone, &starts, &kind, fiscal, initial);
                 let first = if recent { first.max(split) } else { first };
                 let upper = |end: LocalDate| if recent { end } else { end.min(split) };
                 let mut candidates = periods(&kind, fiscal, first, upper(until));
@@ -257,7 +287,7 @@ async fn complete(
                         // 締めの境も戻ったら未来の候補をまとめて飛ばし、古い未完成分は拾う。
                         let at = clock.now_ms();
                         if at < now {
-                            let revised = cutoff(service.zone, at.max(0));
+                            let revised = cutoff(service.zone, &starts, at.max(0));
                             if revised < until {
                                 until = revised;
                                 candidates = periods(&kind, fiscal, first, upper(until));

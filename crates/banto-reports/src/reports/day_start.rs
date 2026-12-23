@@ -10,7 +10,9 @@
 //! - 読めない値（日付の形・時刻の範囲・版の行が無い）は誤りにする。00:00 とみなすと、違う区切りの
 //!   表を正しい表として返してしまうため。
 //!
-//! 設定を変える口はまだ無い（完成版の保存のときの版の照合と一緒に出す。設計書 §9）。
+//! - 完成版の保存は、計算に使った版を書き込みのトランザクションの中で照合する（§3.3）。
+//!
+//! 設定を変える口はまだ無い（設計書 §9）。
 
 use banto_core::BantoError;
 use banto_tstore::LocalDate;
@@ -96,6 +98,20 @@ impl DayStarts {
     pub fn day_bounds(&self, zone: &dyn LocalZone, date: LocalDate) -> (i64, i64) {
         let next = LocalDate::from_epoch_ms((date.to_days_since_epoch() + 1) * DAY_MS, 0);
         (self.start_ms(zone, date), self.start_ms(zone, next))
+    }
+
+    /// `at_ms` の属する日（1 日の始まりで区切った日）。
+    pub fn date_at(&self, zone: &dyn LocalZone, at_ms: i64) -> LocalDate {
+        let date = |day: i64| LocalDate::from_epoch_ms(day * DAY_MS, 0);
+        let mut day =
+            LocalDate::from_epoch_ms(at_ms, zone.offset_at_ms(at_ms)).to_days_since_epoch();
+        while at_ms < self.start_ms(zone, date(day)) {
+            day -= 1;
+        }
+        while at_ms >= self.start_ms(zone, date(day + 1)) {
+            day += 1;
+        }
+        date(day)
     }
 
     /// `date` の時刻の表示（`HH:MM`）。

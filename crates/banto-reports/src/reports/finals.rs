@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use banto_core::BantoError;
 use banto_historian::events::EventStore;
-use banto_tsquery::{ChangeReason, SourceChange, SourceRead, TsQuery, UsedSources};
+use banto_tsquery::{ChangeReason, SourceChange, SourceRead, TsQuery, UsedSources, UsedWindow};
 use sqlx::SqlitePool;
 
 use super::compute::{self, local_to_utc_ms, LocalZone, ReportComputeError, DAY_MS, HOUR_MS};
@@ -53,12 +53,15 @@ pub enum PendingReason {
     NoRecord,
     Unusable,
     SourceChanged,
+    DayStartChanged,
 }
 
 impl PendingReason {
     pub fn message(self) -> &'static str {
         match self {
-            Self::BeforeClose => "対象期間の翌日 1 時の締め時刻に達していません。",
+            Self::BeforeClose => {
+                "締めの時刻に達していません。対象期間が終わる日（0 時に終わるときはその前の日）の翌日 1 時から完成できます。"
+            }
             Self::Unreadable => "帳票の元を読み取れません。元を復旧してください。",
             Self::Unsealed => "締めていない元があります。締め直してください。",
             Self::MissingDay => {
@@ -69,6 +72,9 @@ impl PendingReason {
             }
             Self::Unusable => "未確定または計算できない項目があります。",
             Self::SourceChanged => "計算中に元が変わりました。もう一度計算してください。",
+            Self::DayStartChanged => {
+                "計算中に 1 日の始まりの設定が変わりました。もう一度計算してください。"
+            }
         }
     }
 }
@@ -92,6 +98,37 @@ fn invalid(field: &str, message: &str) -> BantoError {
     }
 }
 
+/// 期間 `[_, to_ms)` を完成できるようになるローカルの時刻（ローカルの ms）。期間に掛かる最後の
+/// ローカルの日付の、翌日の 1 時（その日付の元を締める巡回の時刻）。巡回もこれで期間を選ぶ。
+pub(super) fn local_close(zone: &dyn LocalZone, to_ms: i64) -> i64 {
+    let last = to_ms - 1;
+    ((last + zone.offset_at_ms(last)).div_euclid(DAY_MS) + 1) * DAY_MS + HOUR_MS
+}
+
+/// [`local_close`] の UTC の時刻。
+pub(super) fn close_ms(zone: &dyn LocalZone, to_ms: i64) -> i64 {
+    local_to_utc_ms(zone, local_close(zone, to_ms))
+}
+
+/// 期間に掛かる窓（リングカウンタのさかのぼりの窓は入らない）。
+pub(super) fn period_windows(
+    used: &UsedSources,
+    from: i64,
+    to: i64,
+) -> impl Iterator<Item = &UsedWindow> {
+    used.windows
+        .iter()
+        .filter(move |w| w.start_ms < to && w.end_ms > from)
+}
+
+/// 期間に掛かる窓に元が出た日付（YYYYMMDD）。
+pub(super) fn covered_days(used: &UsedSources, from: i64, to: i64) -> BTreeSet<&str> {
+    period_windows(used, from, to)
+        .flat_map(|w| &w.sources)
+        .filter_map(|s| s.name.split_once('-').map(|(day, _)| day))
+        .collect()
+}
+
 // 期間に掛かる読みだけで毎日の元を確認する。積算で前の値だけ読めた場合や、元が 0 件で
 // all_from_archive が真になる場合を「正常に読んだが件数がない」と取り違えない。
 // 表の「元は締め済み」（`sourcesSealed`）もこの判定を使う。
@@ -109,13 +146,7 @@ pub(super) fn archive_gate(
     {
         return Err(PendingReason::Unreadable);
     }
-    let covered: BTreeSet<_> = used
-        .windows
-        .iter()
-        .filter(|w| w.start_ms < to && w.end_ms > from)
-        .flat_map(|w| &w.sources)
-        .filter_map(|s| s.name.split_once('-').map(|(day, _)| day))
-        .collect();
+    let covered = covered_days(used, from, to);
     if days.is_empty() || days.iter().any(|day| !covered.contains(day.as_str())) {
         return Err(PendingReason::MissingDay);
     }
@@ -189,8 +220,9 @@ impl FinalService<'_> {
                 "完成版が変わりました。最新の番号を確認してください。",
             ));
         }
+        let starts = DayStarts::load(self.pool).await?;
         let completed = self
-            .assess(&report, period, now_ms, previous.as_ref(), true)
+            .assess(&starts, &report, period, now_ms, previous.as_ref(), true)
             .await?
             .map_err(|reason| invalid("period", reason.message()))?;
         if confirmation_id(&completed)? != request.confirmation_id {
@@ -211,32 +243,34 @@ impl FinalService<'_> {
         Ok(report.enabled && created.is_some_and(|t| t < to_ms))
     }
 
-    async fn bounds(&self, report: &Report, period: &str) -> Result<(i64, i64), BantoError> {
-        let starts = DayStarts::load(self.pool).await?;
-        compute::completion_bounds(self.zone, &starts, report, period).map_err(|err| match err {
+    fn bounds(
+        &self,
+        starts: &DayStarts,
+        report: &Report,
+        period: &str,
+    ) -> Result<(i64, i64), BantoError> {
+        compute::completion_bounds(self.zone, starts, report, period).map_err(|err| match err {
             ReportComputeError::Request(error) => error,
             _ => BantoError::Storage("帳票の対象期間を取得できません。".into()),
         })
     }
 
-    fn local_close(&self, to: i64) -> i64 {
-        (to + self.zone.offset_at_ms(to)).div_euclid(DAY_MS) * DAY_MS + HOUR_MS
-    }
-
     // 画面の判定、手動保存、自動作成で締めの条件を共有する。DB への書き込みは行わない。
+    // 1 日の始まりの設定は呼び出し側が 1 度だけ読み、期間の両端と計算に同じ写しを使う。
     async fn assess(
         &self,
+        starts: &DayStarts,
         report: &Report,
         period: &str,
         now_ms: i64,
         previous: Option<&FinalSnapshot>,
         manual: bool,
     ) -> Result<Result<compute::Completion, PendingReason>, BantoError> {
-        let bounds = self.bounds(report, period).await?;
-        if now_ms < local_to_utc_ms(self.zone, self.local_close(bounds.1)) {
+        let bounds = self.bounds(starts, report, period)?;
+        if now_ms < close_ms(self.zone, bounds.1) {
             return Ok(Err(PendingReason::BeforeClose));
         }
-        self.prepare(report, period, now_ms, previous, bounds, manual)
+        self.prepare(starts, report, period, now_ms, previous, bounds, manual)
             .await
     }
 
@@ -247,7 +281,8 @@ impl FinalService<'_> {
         now_ms: i64,
     ) -> Result<CompletionOutcome, BantoError> {
         let report = ReportService::new(self.pool.clone()).get(report_id).await?;
-        let (_, to) = self.bounds(&report, period).await?;
+        let starts = DayStarts::load(self.pool).await?;
+        let (_, to) = self.bounds(&starts, &report, period)?;
         if !self.eligible(&report, to).await? {
             return Ok(CompletionOutcome::Ineligible);
         }
@@ -259,11 +294,13 @@ impl FinalService<'_> {
         if storage::latest(self.pool, &key).await?.is_some() {
             return Ok(CompletionOutcome::AlreadyComplete);
         }
-        let local_close = self.local_close(to);
-        let completed = match self.assess(&report, period, now_ms, None, false).await? {
+        let completed = match self
+            .assess(&starts, &report, period, now_ms, None, false)
+            .await?
+        {
             Ok(result) => result,
             Err(reason) => {
-                if now_ms >= local_to_utc_ms(self.zone, local_close + 7 * DAY_MS) {
+                if now_ms >= local_to_utc_ms(self.zone, local_close(self.zone, to) + 7 * DAY_MS) {
                     if storage::overdue(
                         self.pool,
                         &key,
@@ -319,11 +356,13 @@ impl FinalService<'_> {
             xlsx_error: None,
             changed_at_ms: None,
             changes: vec![],
+            day_start_version: Some(completed.day_start_version),
         };
         Ok(snapshot)
     }
 
-    // 同時に走った別の巡回が同じ期間を完成させていれば成功扱いにする。
+    // 同時に走った別の巡回が同じ期間を完成させていれば成功扱いにする。計算の後に 1 日の始まりの
+    // 設定が変わっていれば、巡回は次の回で計算し直す。
     // 手動操作の競合は、確認した版が古くなったことを必ず操作者に返す。
     async fn save(
         &self,
@@ -355,7 +394,11 @@ impl FinalService<'_> {
             return Ok(CompletionOutcome::Ineligible);
         }
         let bounds = (snapshot.from_ms, snapshot.to_ms);
-        if self.bounds(&current, &key.period).await.ok() == Some(bounds)
+        let starts = DayStarts::load(self.pool).await.ok();
+        if starts
+            .as_ref()
+            .and_then(|s| self.bounds(s, &current, &key.period).ok())
+            == Some(bounds)
             && storage::latest(self.pool, key)
                 .await?
                 .is_some_and(|latest| {
@@ -365,11 +408,16 @@ impl FinalService<'_> {
         {
             return Ok(CompletionOutcome::AlreadyComplete);
         }
+        if starts.is_some_and(|s| Some(s.version()) != snapshot.day_start_version) {
+            return Ok(CompletionOutcome::Pending(PendingReason::DayStartChanged));
+        }
         Err(conflict)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
+        starts: &DayStarts,
         report: &Report,
         period: &str,
         now_ms: i64,
@@ -400,8 +448,10 @@ impl FinalService<'_> {
                 ));
             }
         }
-        let c = match compute::completion(self.pool, self.query, self.zone, report, period, now_ms)
-            .await
+        let c = match compute::completion_with(
+            self.pool, self.query, self.zone, starts, report, period, now_ms,
+        )
+        .await
         {
             Ok(c) => c,
             Err(ReportComputeError::Request(error)) => return Err(error),

@@ -527,7 +527,7 @@ pub(crate) async fn read_rows(
     Ok(out)
 }
 
-fn check_input(
+pub(crate) fn check_input(
     group_keys: &[String],
     tags: &[RowTag],
     rows: &[RowRange],

@@ -12,6 +12,8 @@ use banto_tstore::{
 use serde_json::json;
 use sqlx::Connection;
 
+mod day_start;
+
 use super::*;
 use crate::reports::compute::FixedZone;
 use crate::reports::test_support::{fixture, report_payload, set_day_starts};
@@ -153,11 +155,17 @@ async fn xlsx_rollback_and_restart_do_not_extend_retry_delay() {
     e.close().await;
 }
 
+/// 毎正時の、0 時からの分。
+fn hours(range: std::ops::Range<i64>) -> impl Iterator<Item = i64> {
+    range.map(|h| h * 60)
+}
+
 struct Env {
     pool: SqlitePool,
     events: EventStore,
     query: TsQuery,
     data: PathBuf,
+    groups: Vec<GroupConfig>,
     payload: ReportPayload,
     key: FinalKey,
     _dir: TempDir,
@@ -189,9 +197,8 @@ impl Env {
         let data = dir.path().join("data");
         std::fs::create_dir(&data).unwrap();
         let place = DataPlace::Path(data.clone());
-        let group_key = format!("grp:{group}");
         let groups = vec![GroupConfig {
-            key: group_key.clone(),
+            key: format!("grp:{group}"),
             name: "設備".into(),
             period_ms: 1_800_000,
             tags: vec![TagColumn {
@@ -202,28 +209,6 @@ impl Env {
                 decimals: 0,
             }],
         }];
-        for &offset in day_offsets {
-            let midnight = start() + offset * DAY_MS;
-            let writer = TsWriter::open(
-                &data,
-                StoreConfig {
-                    groups: groups.clone(),
-                },
-                Arc::new(ManualClock::new(midnight, JST)),
-            )
-            .await
-            .unwrap();
-            // 各時間に 1 点だけ（50%）の一部欠け。指定した 1 時間だけは点そのものが無い。
-            for h in 0..24 {
-                if Some(h) != missing_hour {
-                    writer
-                        .append(&group_key, midnight + h * HOUR_MS, &[Some(h as f64)])
-                        .await
-                        .unwrap();
-                }
-            }
-            writer.close().await.unwrap();
-        }
         let events = EventStore::open(
             &DataPlace::Path(dir.path().into()),
             Arc::new(ManualClock::new(due(), JST)),
@@ -231,11 +216,12 @@ impl Env {
         )
         .await
         .unwrap();
-        Self {
+        let e = Self {
             pool: f.pool,
             events,
             query: TsQuery::with_place(place.clone()).with_archive(archive_root(&place)),
             data,
+            groups,
             payload,
             key: FinalKey {
                 report_id: report.id,
@@ -243,7 +229,37 @@ impl Env {
                 period: DAY.into(),
             },
             _dir: dir,
+        };
+        for &offset in day_offsets {
+            // 各時間に 1 点だけ（50%）の一部欠け。指定した 1 時間だけは点そのものが無い。
+            e.write(
+                offset,
+                hours(0..24).filter(|&m| Some(m / 60) != missing_hour),
+            )
+            .await;
         }
+        e
+    }
+
+    /// 12/1 から `offset` 日後の元に、0 時から `minutes` 分後の 1 点ずつ（値は時）を書く。
+    async fn write(&self, offset: i64, minutes: impl Iterator<Item = i64>) {
+        let midnight = start() + offset * DAY_MS;
+        let config = StoreConfig {
+            groups: self.groups.clone(),
+        };
+        let clock = Arc::new(ManualClock::new(midnight, JST));
+        let writer = TsWriter::open(&self.data, config, clock).await.unwrap();
+        for m in minutes {
+            writer
+                .append(
+                    &self.groups[0].key,
+                    midnight + m * 60_000,
+                    &vec![Some((m / 60) as f64); self.groups[0].tags.len()],
+                )
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
     }
 
     fn service(&self) -> FinalService<'_> {

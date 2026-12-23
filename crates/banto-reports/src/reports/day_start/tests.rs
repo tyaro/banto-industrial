@@ -101,3 +101,29 @@ async fn broken_values_are_refused_by_the_table_and_by_the_reader() {
         .unwrap();
     assert!(DayStarts::load(&pool).await.is_err(), "版の行が無い");
 }
+
+/// 時刻の属する日。帳票を作った日の判定に使う。
+#[tokio::test]
+async fn a_moment_belongs_to_the_day_that_has_already_started() {
+    use super::super::compute::FixedZone;
+    let zone = FixedZone(9 * 60 * MINUTE_MS);
+    let pool = fixture().await.pool;
+    let at = |day: u32, minute: i64| {
+        d(12, day).to_days_since_epoch() * DAY_MS - zone.0 + minute * MINUTE_MS
+    };
+    let midnight = DayStarts::load(&pool).await.unwrap();
+    assert_eq!(midnight.date_at(&zone, at(24, 0)), d(12, 24));
+    assert_eq!(midnight.date_at(&zone, at(24, 0) - 1), d(12, 23));
+    set_day_starts(&pool, &[("2026-12-20", 510), ("2026-12-24", 0)]).await;
+    let starts = DayStarts::load(&pool).await.unwrap();
+    for (day, minute, want) in [
+        (20, 509, 19), // 8:29 は前の日（32 時間 30 分の日）
+        (20, 510, 20),
+        (21, 480, 20),
+        (23, 510, 23),
+        (23, 1439, 23), // 15 時間 30 分の日
+        (24, 0, 24),
+    ] {
+        assert_eq!(starts.date_at(&zone, at(day, minute)), d(12, want));
+    }
+}
