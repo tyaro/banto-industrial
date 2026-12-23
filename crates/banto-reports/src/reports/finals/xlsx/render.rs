@@ -435,7 +435,9 @@ fn write_item(
         span.text(sheet, row, "", style)?;
         if let Some(n) = val {
             let n = if item.aggregation == "on_time" {
-                n / 86_400_000.0
+                // 端数の秒がちょうど 0.5 のとき、Excel の [h]:mm は一部の値で表示を誤る
+                // （6:59:59.5 が 6:59）。整数の秒にしてから日数にする。
+                (n / 1000.0 + 0.5).floor() / 86_400.0
             } else {
                 n
             };
