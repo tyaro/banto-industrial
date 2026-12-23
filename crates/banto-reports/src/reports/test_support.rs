@@ -164,3 +164,29 @@ pub fn valid_payload(f: &Fixture, name: &str) -> ReportPayload {
         ]],
     )
 }
+
+/// 1 日の始まりの設定（適用開始日と 0 時からの分）を入れ替え、版を 1 増やす。
+#[cfg(test)]
+pub(crate) async fn set_day_starts(pool: &SqlitePool, starts: &[(&str, i64)]) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM report_day_starts")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (date, minute) in starts {
+        sqlx::query(
+            "INSERT INTO report_day_starts (apply_from, start_minute, changed_by, changed_at_ms)
+             VALUES (?, ?, 'test', 0)",
+        )
+        .bind(date)
+        .bind(minute)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE report_day_start_version SET version = version + 1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}

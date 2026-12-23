@@ -1034,6 +1034,143 @@ async fn an_unreadable_source_across_a_minute_boundary_hides_only_its_range() {
     }
 }
 
+/// #1437・#1628: タグが g1（1 秒周期）→ g2（2 秒周期）へ移った後に時計が戻り、同じ時刻の値が
+/// 08:30 の行の境（1 分の桶）と、1 分の桶と 1 時間の桶の境の前後に両方ある。同じ時刻は後の g2 の
+/// 値を採り、前の値も後の元から続ける。率の積算と有効な時間は、行ごとに採った元の周期で数える。
+#[tokio::test]
+async fn a_moved_tag_across_a_minute_boundary_uses_the_later_value_and_its_period() {
+    const S: i64 = DAY1_START_MS;
+    const OPEN: i64 = S + 30 * MIN;
+    for center in [OPEN, S + H] {
+        let tmp = TempDir::new("rows-minute-moved");
+        let c = tag("c", None, 0);
+        let old = store_config(vec![group("g1", 1_000, vec![c.clone()])]);
+        let new = store_config(vec![group("g2", 2_000, vec![c])]);
+        // 時刻 → (値, 採った元の周期)。
+        let mut merged: std::collections::BTreeMap<i64, (f64, i64)> = Default::default();
+        let writer = open_writer(tmp.path(), old, clock_at(S)).await;
+        for i in -90..40 {
+            let (t, v) = (center + i * 1_000, (900 + i) as f64);
+            writer.append("g1", t, &[Some(v)]).await.unwrap();
+            merged.insert(t, (v, 1_000));
+        }
+        writer.close().await.unwrap();
+        let writer = open_writer(tmp.path(), new, clock_at(S + 2 * H)).await;
+        for i in -10..50 {
+            let (t, v) = (center + i * 2_000, ((950 + 7 * i) % 1000) as f64);
+            writer.append("g2", t, &[Some(v)]).await.unwrap();
+            merged.insert(t, (v, 2_000));
+        }
+        writer.close().await.unwrap();
+        assert_eq!(tstore_names(tmp.path()).len(), 2);
+
+        let rows = [row(OPEN - H, OPEN), row(OPEN, OPEN + 2 * H)];
+        let rate = [RowTag {
+            tag_key: "c".to_string(),
+            integration: Integration::Rate { unit_ms: 1_000 },
+        }];
+        let mut before = None;
+        let mut deltas = Vec::new();
+        for (r, bounds) in rows.iter().enumerate() {
+            let inside: Vec<(f64, i64)> = merged
+                .range(bounds.start_ms..bounds.end_ms)
+                .map(|(_, v)| *v)
+                .collect();
+            let mut delta = 0.0;
+            for &(v, _) in &inside {
+                if let Some(b) = before {
+                    delta += if v < b { v - b + 1000.0 } else { v - b };
+                }
+                before = Some(v);
+            }
+            let sum: f64 = inside.iter().map(|v| v.0).sum();
+            let integral: f64 = inside.iter().map(|(v, p)| v * *p as f64 / 1_000.0).sum();
+            let valid: i64 = inside.iter().map(|v| v.1).sum();
+            deltas.push((r, inside.len() as u64, sum, delta, integral, valid));
+        }
+        let ring_rows = [ring("c", 1000.0)];
+        let groups = ["g1", "g2"];
+        // 率は別の読みにする（1 つの読みに同じタグは 1 度だけ）。
+        let integral = read(tmp.path(), &groups, &rate, &rows, 0).await.unwrap();
+        let counter = three_ways(tmp.path(), &groups, &ring_rows, &rows, LOOKBACK_MS).await;
+        let closed = read(tmp.path(), &groups, &rate, &rows, 0).await.unwrap();
+        assert_eq!(integral, closed, "率も SQLite を消した後で同じ");
+        for (r, count, sum, delta, wanted, valid) in deltas {
+            let Some(got) = counter[0].rows[r].rolled.as_ref() else {
+                assert_eq!(count, 0, "{r}");
+                continue;
+            };
+            assert_eq!(got.count, count, "{r}");
+            assert_eq!(got.mean, sum / count as f64, "{r}");
+            assert_eq!(got.counter_delta, Some(delta), "{r}");
+            assert_eq!(got.valid_ms, valid, "{r}");
+            let rate = integral[0].rows[r].rolled.as_ref().unwrap();
+            assert_eq!(rate.integral, Some(wanted), "{r}");
+        }
+    }
+}
+
+/// 2 進で割り切れない小数値でも、締める前・締めた後・SQLite を消した後で、和・平均・積算が
+/// ビットまで同じ（`three_ways` は等しさで比べる）。生の値から計算した値とは丸めの範囲で合う。
+#[tokio::test]
+async fn fractional_values_are_the_same_before_and_after_closing() {
+    let tmp = TempDir::new("rows-minute-fraction");
+    const S: i64 = DAY1_START_MS;
+    const OPEN: i64 = S + 30 * MIN;
+    let config = store_config(vec![group(
+        "g1",
+        1_000,
+        vec![tag("v", None, 3), tag("c", None, 3)],
+    )]);
+    let writer = open_writer_with_large_buffer(tmp.path(), config, clock_at(S)).await;
+    let mut samples = Vec::new();
+    for i in 0..3 * 3_600_i64 {
+        // 桁の大きく違う値を混ぜ、足す順で和の丸めが変わるようにする。
+        let v = (i % 97) as f64 * 0.1 + if i % 13 == 0 { 1.0e9 / 3.0 } else { 1.0 / 7.0 };
+        let c = (i as f64 * 0.37) % 1000.0;
+        writer
+            .append("g1", S + i * 1_000, &[Some(v), Some(c)])
+            .await
+            .unwrap();
+        samples.push((S + i * 1_000, v, c));
+    }
+    writer.close().await.unwrap();
+    let rows = [
+        row(OPEN, OPEN + H),
+        row(OPEN + H, OPEN + H + 7 * MIN),
+        row(OPEN + H + 7 * MIN, S + 3 * H),
+    ];
+    let tags = [
+        RowTag {
+            tag_key: "v".to_string(),
+            integration: Integration::Rate { unit_ms: H },
+        },
+        ring("c", 1000.0),
+    ];
+    let got = three_ways(tmp.path(), &["g1"], &tags, &rows, LOOKBACK_MS).await;
+    let close = |a: f64, b: f64| assert!((a - b).abs() <= b.abs() * 1e-12 + 1e-9, "{a} {b}");
+    let mut before = samples.iter().rfind(|s| s.0 < OPEN).map(|s| s.2);
+    for (r, bounds) in rows.iter().enumerate() {
+        let inside: Vec<_> = samples
+            .iter()
+            .filter(|s| (bounds.start_ms..bounds.end_ms).contains(&s.0))
+            .collect();
+        let sum: f64 = inside.iter().map(|s| s.1).sum();
+        let v = got[0].rows[r].rolled.as_ref().unwrap();
+        assert_eq!(v.count, inside.len() as u64);
+        close(v.mean, sum / inside.len() as f64);
+        close(v.integral.unwrap(), sum * 1_000.0 / H as f64);
+        let mut delta = 0.0;
+        for s in &inside {
+            let b = before.unwrap();
+            delta += if s.2 < b { s.2 - b + 1000.0 } else { s.2 - b };
+            before = Some(s.2);
+        }
+        let c = got[1].rows[r].rolled.as_ref().unwrap();
+        close(c.counter_delta.unwrap(), delta);
+    }
+}
+
 /// リングカウンタの前の値の下限は、最初の行の頭のちょうど 31 日前（30 分 0 秒は使い、29 分 59 秒は
 /// 使わない）。その間の一周と、行の境をまたぐ一周も数える。最初の行の頭の値は前の値にしない。
 #[tokio::test]

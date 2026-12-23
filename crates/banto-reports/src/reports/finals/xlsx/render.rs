@@ -6,7 +6,7 @@ use crate::reports::{
 };
 use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Workbook, Worksheet, XlsxError};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
 mod tests;
@@ -28,6 +28,11 @@ enum Head {
     Hour {
         #[serde(rename = "localHour")]
         hour: u32,
+        // 古い完成版には無い。
+        #[serde(rename = "localTime")]
+        time: Option<String>,
+        #[serde(rename = "localDate")]
+        date: Option<String>,
     },
     Day {
         date: String,
@@ -136,23 +141,32 @@ pub(super) fn render(s: &FinalSnapshot) -> Result<Vec<u8>, String> {
     book.save_to_buffer().map_err(|e| e.to_string())
 }
 
+/// 日報の見出しは画面と同じ規則（注記の見出し `compute::hour_labels` にそろえる）。
 fn row_labels(rows: &[Head]) -> Result<Vec<String>, String> {
-    let mut counts = [0; 24];
-    for row in rows {
-        if let Head::Hour { hour } = row {
-            *counts.get_mut(*hour as usize).ok_or("時刻が不正です。")? += 1;
-        }
-    }
-    let mut seen = [0; 24];
+    // 1 行でも正時でない行があれば、全部の行を `HH:MM` にする。
+    let by_time = rows
+        .iter()
+        .any(|r| matches!(r, Head::Hour { time: Some(t), .. } if !t.ends_with(":00")));
+    let first_date = match rows.first() {
+        Some(Head::Hour { date, .. }) => date.as_deref(),
+        _ => None,
+    };
     let mut labels = Vec::new();
     for row in rows {
         labels.push(match row {
-            Head::Hour { hour } if counts[*hour as usize] > 1 => {
-                let n = &mut seen[*hour as usize];
-                *n += 1;
-                format!("{hour} 時（{n} 回目）")
+            Head::Hour { hour, time, date } => {
+                if *hour >= 24 || time.as_deref().is_some_and(|t| !is_hhmm(t)) {
+                    return Err("時刻が不正です。".into());
+                }
+                let label = match time {
+                    Some(time) if by_time => time.clone(),
+                    _ => format!("{hour} 時"),
+                };
+                match (date.as_deref(), first_date) {
+                    (Some(date), Some(first)) if date > first => format!("翌 {label}"),
+                    _ => label,
+                }
             }
-            Head::Hour { hour } => format!("{hour} 時"),
             Head::Day { date, weekday } => format!(
                 "{date}（{}）",
                 DAYS.get(*weekday).ok_or("曜日が不正です。")?
@@ -160,7 +174,30 @@ fn row_labels(rows: &[Head]) -> Result<Vec<String>, String> {
             Head::Month { year, month } => format!("{year}年{month}月"),
         })
     }
+    // 夏時間の終わりの日のように同じ見出しが 2 回出るときは、回を付ける。
+    let mut counts = HashMap::new();
+    for label in &labels {
+        *counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    let mut seen = HashMap::new();
+    for (label, row) in labels.iter_mut().zip(rows) {
+        if matches!(row, Head::Hour { .. }) && counts[label.as_str()] > 1 {
+            let n = seen.entry(label.clone()).or_insert(0);
+            *n += 1;
+            *label = format!("{label}（{n} 回目）");
+        }
+    }
     Ok(labels)
+}
+
+fn is_hhmm(text: &str) -> bool {
+    let two = |part: &str, limit: u32| {
+        part.len() == 2
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u32>().is_ok_and(|n| n < limit)
+    };
+    text.split_once(':')
+        .is_some_and(|(h, m)| two(h, 24) && two(m, 60))
 }
 
 fn sheet_name(heading: Option<&str>, page: usize, names: &mut HashSet<String>) -> String {

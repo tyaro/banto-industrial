@@ -29,6 +29,7 @@
 //! report_bench sizes    <dir>                  # SQLite・Parquet の大きさ
 //! report_bench read     <dir> daily|monthly|yearly [--dump <path>]   # 1 回計算し、1 行の JSON を出す
 //! report_bench service-read <dir> daily|monthly|yearly [--dump <path>] # 製品の口で 1 回計算する
+//! report_bench complete <dir> daily|monthly|yearly   # 完成版の判定（completion）を 1 回測り、1 行の JSON を出す
 //! report_bench compare  <a.json> <b.json>      # --dump の 2 つを比べる（違えば終了コード 1）
 //! ```
 //!
@@ -70,7 +71,9 @@ use banto_tstore::{
     DataPlace, GroupConfig, LocalDate, ManualClock, StoreConfig, TagColumn, TsWriter, WriterOptions,
 };
 use chronogazer_core::collect::CollectorService;
-use chronogazer_core::reports::compute::{daily, monthly, yearly, ComputedPage, FixedZone};
+use chronogazer_core::reports::compute::{
+    completion, daily, monthly, yearly, ComputedPage, FixedZone,
+};
 use chronogazer_core::reports::{ReportPayload, ReportService};
 use chronogazer_core::rest::{CollectionGroupPayload, TagPayload};
 use chronogazer_core::tag_integration::{TagIntegrationPayload, TagIntegrationService};
@@ -828,15 +831,21 @@ fn print_read(
     );
 }
 
-async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
-    require_free_dump_target(dump);
+/// `read`・`complete` が読む目印・設定 DB・問い合わせの口（時刻を測る前に用意する）。
+async fn open_for_read(dir: &Path) -> (Marker, sqlx::SqlitePool, TsQuery) {
     let marker: Marker =
-        serde_json::from_str(&read_marker_text(&dir).expect("目印が無い")).expect("目印の形が違う");
+        serde_json::from_str(&read_marker_text(dir).expect("目印が無い")).expect("目印の形が違う");
     let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
         .await
         .expect("init_db");
-    let place = DataPlace::Path(data_dir(&dir));
+    let place = DataPlace::Path(data_dir(dir));
     let q = TsQuery::with_place(place.clone()).with_archive(archive_root(&place));
+    (marker, pool, q)
+}
+
+async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
+    require_free_dump_target(dump);
+    let (marker, pool, q) = open_for_read(&dir).await;
     let zone = FixedZone(JST);
     let m0 = mem();
     let started = Instant::now();
@@ -865,6 +874,41 @@ async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
     let secs = started.elapsed().as_secs_f64();
     print_read("read", case, &outcome, secs, m0);
     finish_read(dump, &outcome);
+}
+
+/// 完成版の判定（`completion`。年報は日ごとの行も調べる）を 1 回計算する。帳票の定義の読みは測らない。
+async fn complete(dir: PathBuf, case: &str) {
+    let (marker, pool, q) = open_for_read(&dir).await;
+    let (id, period) = match case {
+        "daily" => (marker.daily_id, "2025-06-15"),
+        "monthly" => (marker.monthly_id, "2025-06"),
+        "yearly" => (marker.yearly_id, "2025"),
+        other => panic!("未知のケース: {other}"),
+    };
+    let report = ReportService::new(pool.clone())
+        .get(id)
+        .await
+        .expect("帳票が無い");
+    let zone = FixedZone(JST);
+    let m0 = mem();
+    let started = Instant::now();
+    let outcome: Result<(String, Value), String> =
+        completion(&pool, &q, &zone, &report, period, now_ms())
+            .await
+            .map(|c| {
+                let rows = c.table["rows"].as_array().map_or(0, Vec::len);
+                let detail = format!(
+                    "rows={rows} days={} missing={} unusable={}",
+                    c.days.len(),
+                    c.missing,
+                    c.unusable
+                );
+                (detail, Value::Null)
+            })
+            .map_err(|e| format!("{e:?}"));
+    let secs = started.elapsed().as_secs_f64();
+    print_read("complete", case, &outcome, secs, m0);
+    finish_read(None, &outcome);
 }
 
 /// 製品の口（`CollectorService::report_*`。`run_long_read` と 30 秒の時間切れを通す）で 1 回計算する。
@@ -1006,9 +1050,10 @@ async fn main() {
             let dump = dump_arg(&args[4..]);
             service_read(PathBuf::from(&args[2]), &args[3], dump.as_deref()).await
         }
+        Some("complete") => complete(PathBuf::from(&args[2]), &args[3]).await,
         Some("compare") => compare(PathBuf::from(&args[2]), PathBuf::from(&args[3])),
         _ => eprintln!(
-            "usage: report_bench generate|close|copy-archived|sizes|read|service-read|compare ..."
+            "usage: report_bench generate|close|copy-archived|sizes|read|service-read|complete|compare ..."
         ),
     }
 }

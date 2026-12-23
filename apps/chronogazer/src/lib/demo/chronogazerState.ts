@@ -508,7 +508,9 @@ export class ChronoGazerRegistry {
 		const rows = Array.from({ length: 24 }, (_, h) => ({
 			startMs: fromMs + h * HOUR,
 			endMs: fromMs + (h + 1) * HOUR,
-			localHour: h
+			localHour: h,
+			localTime: `${String(h).padStart(2, '0')}:00`,
+			localDate: date
 		}));
 		const pages = this.demoPages(
 			report,

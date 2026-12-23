@@ -14,7 +14,7 @@ use sqlx::Connection;
 
 use super::*;
 use crate::reports::compute::FixedZone;
-use crate::reports::test_support::{fixture, report_payload};
+use crate::reports::test_support::{fixture, report_payload, set_day_starts};
 use crate::reports::ReportPayload;
 use tempfile::TempDir;
 
@@ -1112,5 +1112,107 @@ async fn a_missing_archive_artifact_blocks_both_paths_until_restored() {
         e.auto(at + 2 * HOUR_MS).await,
         CompletionOutcome::Created { revision: 1 }
     );
+    e.close().await;
+}
+
+/// #1628: 08:30 始まりの D 日は、D+1 日の元が無い・締まっていない・読めない間は完成しない。
+/// 締めた後に完成した版は、新しい欄ごと画面・Excel の口で読める。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_day_starting_at_half_past_waits_for_the_next_days_source() {
+    let now = due() + DAY_MS;
+    let half_past = [("2026-01-01", 510)];
+
+    let e = Env::setup(None).await;
+    set_day_starts(&e.pool, &half_past).await;
+    e.seal(now).await;
+    assert_eq!(
+        e.auto(now).await,
+        CompletionOutcome::Pending(PendingReason::MissingDay),
+        "D+1 日の元が無い"
+    );
+    assert!(!e.status().await.can_complete, "手でも完成できない");
+    // 対照: 0 時始まりなら同じ元で完成する。
+    set_day_starts(&e.pool, &[]).await;
+    assert_eq!(
+        e.auto(now).await,
+        CompletionOutcome::Created { revision: 1 }
+    );
+    e.close().await;
+
+    let e = Env::setup_days(None, &[0, 1]).await;
+    set_day_starts(&e.pool, &half_past).await;
+    e.seal(due()).await;
+    assert_eq!(
+        e.auto(now).await,
+        CompletionOutcome::Pending(PendingReason::Unsealed),
+        "D+1 日の元が締まっていない"
+    );
+    assert!(!e.status().await.can_complete);
+    e.seal(now).await;
+    assert_eq!(
+        e.auto(now).await,
+        CompletionOutcome::Created { revision: 1 }
+    );
+    let saved = e.latest().await;
+    assert_eq!(
+        (saved.from_ms, saved.to_ms),
+        (
+            start() + 17 * HOUR_MS / 2,
+            start() + DAY_MS + 17 * HOUR_MS / 2
+        )
+    );
+    assert_eq!(saved.table["dayStart"], "08:30");
+    assert_eq!(saved.table["sourcesSealed"], true);
+    assert_eq!(saved.table["rows"][16]["localTime"], "00:30");
+    assert_eq!(saved.table["rows"][16]["localDate"], "2026-12-02");
+    let target = || actions::FinalTarget {
+        report_id: e.key.report_id,
+        kind: "daily".into(),
+        period: DAY.into(),
+    };
+    let detail = actions::get(&e.pool, target(), 1).await.unwrap();
+    assert_eq!(detail.table, saved.table);
+    let xlsx = xlsx::download(&e.pool, target(), 1).await.unwrap();
+    assert!(xlsx.starts_with(b"PK"));
+    e.close().await;
+
+    let e = Env::setup_days(None, &[0, 1]).await;
+    set_day_starts(&e.pool, &half_past).await;
+    e.seal(now).await;
+    let mut dirs = vec![e.data.clone()];
+    let mut removed = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if name.starts_with("20261202") && !name.ends_with(".json") {
+                std::fs::remove_file(path).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed > 1, "SQLite と 2 段目の成果物を消す");
+    assert_eq!(
+        e.auto(now).await,
+        CompletionOutcome::Pending(PendingReason::Unreadable),
+        "D+1 日の元が読めない"
+    );
+    e.close().await;
+}
+
+/// 壊れた設定を 00:00 とみなして完成させない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broken_day_start_setting_never_completes() {
+    let e = Env::setup(None).await;
+    e.seal(due()).await;
+    sqlx::query("DELETE FROM report_day_start_version")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let result = e.service().automatic(e.key.report_id, DAY, due()).await;
+    assert!(matches!(result, Err(BantoError::Storage(_))), "{result:?}");
+    assert_eq!(storage::latest(&e.pool, &e.key).await.unwrap(), None);
     e.close().await;
 }

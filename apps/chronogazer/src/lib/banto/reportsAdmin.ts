@@ -176,6 +176,10 @@ export interface ReportRowHead {
 	startMs: number;
 	endMs: number;
 	localHour: number;
+	/** 行の頭のローカルの時刻（`HH:MM`）。古い完成版には無い。 */
+	localTime?: string;
+	/** 行の頭のローカルの日付（`YYYY-MM-DD`）。古い完成版には無い。 */
+	localDate?: string;
 }
 
 export type ReportNoteKind =
