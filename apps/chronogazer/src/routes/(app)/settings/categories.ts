@@ -15,7 +15,7 @@ import { redirect } from '@sveltejs/kit';
 import { resolveAppPath, type AppPath } from '#lib/navigation.js';
 
 export type SettingsCategoryId =
-	'appearance' | 'account' | 'connectivity' | 'data' | 'security' | 'collect' | 'mode';
+	'appearance' | 'account' | 'connectivity' | 'data' | 'security' | 'collect' | 'reports' | 'mode';
 
 export interface SettingsCategory {
 	id: SettingsCategoryId;
@@ -35,6 +35,8 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
 	// 状態の読み取りは viewer 以上なので、操作を出さないだけで閲覧はできる
 	// （`+layout.ts` の `visible.collect` とその doc 参照）。
 	{ id: 'collect', path: '/settings/collect', label: '収集' },
+	// #1628: 帳票の 1 日の始まり。読むのは全ロールなので、admin 限定の「データ」には置かない。
+	{ id: 'reports', path: '/settings/reports', label: '帳票' },
 	// #623 PR-4: 設定モード ⇔ 運用モードの切り替え（Tauri のデスクトップの窓・admin だけ）。
 	{ id: 'mode', path: '/settings/mode', label: '運用モード' }
 ];

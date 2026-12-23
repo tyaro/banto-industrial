@@ -38,6 +38,9 @@ import { SETTINGS_CATEGORIES, type SettingsCategoryId } from './categories';
  *   ボタンを出さないことで表す - カテゴリごと隠すと viewer が状態を見る手段を
  *   失う。
  *
+ * - `reports`（#1628、帳票の 1 日の始まり）: **常に表示**。読み取りは viewer 以上で、
+ *   追加・変更・取り消しは `ReportDayStartsSection.svelte` が管理者にだけ出す。
+ *
  * - `mode`（#623 PR-4、新設）: `tauri && admin`。設定モード ⇔ 運用モードの切り替えは
  *   この PC の中で記録している Tauri の窓からだけ行う（サービスの画面（運用モード）には
  *   シェルのコマンドが無く、設定モードへはトレイの「設定モードに切り替える」で戻る）。
@@ -78,6 +81,7 @@ export async function load({ parent }) {
 		data: admin,
 		security: (tauri && canManageAuthMode()) || (server && admin && localGrantSupported),
 		collect: true,
+		reports: true,
 		mode: tauri && admin
 	};
 
