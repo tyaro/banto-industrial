@@ -51,7 +51,7 @@ $export = 'C:\KT-Soak\export-01'
 & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command 'Get-ExecutionPolicy -List'
 ```
 
-`MachinePolicy`・`UserPolicy`・`Process`・`CurrentUser`・`LocalMachine` の順に見て、最初の `Undefined` 以外の値が有効になる。`RemoteSigned` ならそのまま次へ進む。すべて `Undefined` のとき（Windows クライアントの既定は `Restricted`）か、`CurrentUser`・`LocalMachine` の値が `Restricted` のときは、タスクからスクリプトを起動できない。`Start-SoakTask.ps1` は実行ポリシーを変えないので、**環境の規定で許され、管理者の承認を得た場合だけ**、同じフォルダーに起動用のコピーを作り、このタスクの引数にだけ `-ExecutionPolicy RemoteSigned` を足す。PC の設定と、ハッシュを照合した元のファイルは変えない。
+`MachinePolicy`・`UserPolicy`・`Process`・`CurrentUser`・`LocalMachine` の順に見て、最初の `Undefined` 以外の値が有効になる。`RemoteSigned` なら引数は足さず、下のファイルの確認へ進む。すべて `Undefined` のとき（Windows クライアントの既定は `Restricted`）か、`CurrentUser`・`LocalMachine` の値が `Restricted` のときは、タスクからスクリプトを起動できない。`Start-SoakTask.ps1` は実行ポリシーを変えないので、**環境の規定で許され、管理者の承認を得た場合だけ**、同じフォルダーに起動用のコピーを作り、このタスクの引数にだけ `-ExecutionPolicy RemoteSigned` を足す。PC の設定と、ハッシュを照合した元のファイルは変えない。
 
 ```powershell
 $from = '-NoProfile -NonInteractive -WindowStyle Hidden -File'
@@ -61,7 +61,18 @@ $to = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hid
 [IO.File]::WriteAllText("$PWD\Start-SoakTask-RemoteSigned.ps1", $source.Replace($from, $to), [Text.UTF8Encoding]::new($true))
 ```
 
-この場合は、次の起動でコピーのほうを実行し、コピーを使ったことと承認者を試験の記録に残す。`MachinePolicy`・`UserPolicy` の値は引数では変えられず、`AllSigned` の環境では未署名のキットを使えない。どちらも規定を回避せず中断する。
+この場合は、起動でコピーのほうを実行し、コピーを使ったことと承認者を試験の記録に残す。`MachinePolicy`・`UserPolicy` の値は引数では変えられず、`AllSigned` の環境では未署名のキットを使えない。どちらも規定を回避せず中断する。
+
+**次に、スクリプトにダウンロード由来の印（`Zone.Identifier`）が無いことと、タスクと同じ PowerShell で読み込めることを確かめる。** `RemoteSigned` でも、インターネット由来の印が付いた未署名のスクリプトは拒否される。ハッシュの照合ではこの印は分からない。
+
+```powershell
+Get-Item -Path "$PWD\*.ps1" -Stream Zone.Identifier -ErrorAction SilentlyContinue | Select-Object FileName
+& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File "$PWD\Measure-Soak.ps1"
+```
+
+1 行目は、何も出なければ印は無い。2 行目は引数を渡さないので測定は始まらない。**必須パラメーター（`HubService` など）の不足のエラーなら読み込めている**。「読み込めません」「デジタル署名されていません」なら、実行ポリシーで拒否されている。起動用のコピーを使うときは、2 行目の `-File` の前にも `-ExecutionPolicy RemoteSigned` を足して確かめる。
+
+印があれば起動しない。環境の規定で許され、管理者の承認を得た場合だけ、ハッシュを照合したキットのファイルに限って `Unblock-File` で印を外し（中身とハッシュは変わらない）、上の 2 つをもう一度確かめて、外したファイルと承認者を記録に残す。許可されない場合は中断する。
 
 ```powershell
 .\Start-SoakTask.ps1 -HubService BantoHub -ChronoService ChronoGazer `
