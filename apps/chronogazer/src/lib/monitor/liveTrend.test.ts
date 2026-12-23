@@ -40,4 +40,32 @@ describe('LiveTrend', () => {
 		]);
 		trend.reset();
 	});
+
+	it('観測の時刻が同じまま stale になったら、収集周期の後から欠測', () => {
+		const trend = new LiveTrend();
+		const poll = (serverNowMs: number, quality: 'good' | 'stale') =>
+			trend.update({
+				target: { id: 1, pens: [{ tagId: 7 }] },
+				current: {
+					phase: 'ready',
+					values: { 'tag:7': { value: 1, ptimeMs: NOW, quality, lastGoodMs: NOW } },
+					failures: 0,
+					lastOkAt: 0,
+					serverNowMs
+				},
+				width: 600,
+				windowSec: 60,
+				periodMs: 5000,
+				views: [{ value: quality === 'good' ? 1 : null }],
+				visible: true,
+				collectPeriodOf: () => 1000
+			});
+		poll(NOW, 'good');
+		poll(NOW + 5000, 'stale');
+		expect(trend.feed.live[trendPenId(0, 7)]?.samples).toEqual([
+			{ tMs: NOW, value: 1 },
+			{ tMs: NOW + 1000, value: null, mark: true }
+		]);
+		trend.reset();
+	});
 });

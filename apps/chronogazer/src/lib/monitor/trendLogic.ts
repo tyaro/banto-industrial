@@ -34,9 +34,10 @@
  *   PR #543 のレビュー P2）。
  * - サンプルの時刻は**観測の時刻**（`ptimeMs`。履歴の行の時刻と同じ）で、時計とは別。同じ観測を
  *   何度読んでも 1 点なので、収集周期がポーリングより長いタグも、履歴から描いたときと同じ形になる。
- * - 読み取りの失敗・収集の停止・タブが隠れた間・観測の間が空いたとき（[`observeCadence`]）は、
- *   リングバッファに途切れを知らせる（`liveBreakAll`。その範囲は履歴で描く）。`bad` / `stale` の値は
- *   `null`（欠測）のサンプル。
+ * - 読み取りの失敗・収集の停止・タブが隠れた間・観測の間が空いたとき（[`observeCadence`]）・観測の
+ *   時刻が戻ったときは、リングバッファに途切れを知らせる（その範囲は履歴で描く）。`bad` / `stale` の
+ *   値は `null`（欠測）のサンプル。時刻が同じまま `stale` になったら、観測の時刻 + 収集周期から欠測
+ *   （`liveObserve`）。
  *
  * ## 管理線（#1207・#1231 PR 7）
  *
@@ -277,6 +278,16 @@ export function observeCadence(
 export interface HistoryRequested {
 	range: TimeRange;
 	binMs: number;
+	/**
+	 * ペンの並びどおりの、要求のときの最後の観測の時刻（無ければ `null`）。収集の時計が戻った間は
+	 * 表示の右端より前で、範囲の終わりまで読めたとはみなさない。
+	 */
+	observedMs?: readonly (number | null)[];
+}
+
+/** 要求した履歴で、そのペンの記録を読めているとみなせる終わり。 */
+export function historyCoveredTo(requested: HistoryRequested, penIndex: number): number {
+	return Math.min(requested.range.endMs, requested.observedMs?.[penIndex] ?? Infinity);
 }
 
 /**
@@ -289,8 +300,8 @@ export interface HistoryRequested {
  * 1. まだ要求していない。
  * 2. 区間の幅が変わった（拡大・縮小・描画域の幅）。リングバッファのまとめ方も履歴の幅で決まるため。
  * 3. 表示範囲の左端が、最後に要求した範囲の外にある（左へパン・縮小、追従で窓 1 つぶん進んだ）。
- * 4. あるペンの `liveFrom` が要求した範囲の終わりより後で、表示範囲の中にある（途切れの後に
- *    書き直し始めた。その間は履歴に記録があるかもしれない）。
+ * 4. あるペンの `liveFrom` が読めた終わり（[`historyCoveredTo`]）より後で、表示範囲の中にある
+ *    （途切れの後に書き直し始めた。その間は履歴に記録があるかもしれない）。
  * 5. 追従を止めている間は、履歴で描く部分の終わりが要求した範囲の終わりより後。
  */
 export function needsHistoryReload(input: {
@@ -312,7 +323,8 @@ export function needsHistoryReload(input: {
 	if (view.startMs < requested.range.startMs || view.startMs >= requested.range.endMs) return true;
 	if (
 		liveFroms.some(
-			(f) => f !== null && f > requested.range.endMs && f > view.startMs && f < view.endMs
+			(f, i) =>
+				f !== null && f > historyCoveredTo(requested, i) && f > view.startMs && f < view.endMs
 		)
 	) {
 		return true;

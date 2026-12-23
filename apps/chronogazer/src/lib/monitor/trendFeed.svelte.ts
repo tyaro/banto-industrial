@@ -9,7 +9,8 @@
  *   `null` の値（bad・stale）は欠測のサンプル。ポーリングの失敗・収集の停止・タブが隠れた間は
  *   画面が [`TrendFeed.breakLive`] を呼び、途切れを知らせる（その範囲は履歴で描く）。
  *   保持時間は `liveRetainMs(時間窓)`、サンプル間隔はタグの収集周期とポーリングの周期の長い方。
- *   サンプルの時刻は観測の時刻で、同じ観測は 1 点。前の観測から間隔の `LIVE_GAP_RATIO` 倍を超えて
+ *   サンプルの時刻は観測の時刻で、同じ観測は 1 点（`liveObserve`。値が変わらず古くなったら収集周期の
+ *   分で切り、時刻が戻ったらそこから始め直して履歴で補う）。前の観測から間隔の `LIVE_GAP_RATIO` 倍を超えて
  *   空いたら（確認の窓・スリープなどで画面の処理が止まった）、そのペンの途切れとして履歴で描く
  *   （`observeCadence`）。
  * - **過去**: 表示範囲に要る履歴の区間（`createRangeLoader`、debounce 200 ms・abort）。
@@ -44,15 +45,17 @@ import {
 	boundaryPlan,
 	createBoundaryLoader,
 	createRangeLoader,
+	EMPTY_LIVE_PEN,
 	hybridData,
-	liveAppendAll,
+	lastObservation,
 	liveBreakAll,
+	liveObserve,
 	liveRetainMs,
 	pruneBoundary,
 	type BoundaryLoader,
 	type BoundaryValues,
 	type LiveBuffers,
-	type LiveSample,
+	type LivePen,
 	type RangeLoader,
 	type TimeRange,
 	type TrendData,
@@ -73,6 +76,7 @@ import {
 	type HistoryUnitMismatch
 } from '../historical/historyLogic';
 import {
+	historyCoveredTo,
 	needsHistoryReload,
 	NORMAL_CADENCE,
 	observeCadence,
@@ -111,6 +115,8 @@ export interface TrendConfig {
 	plotWidthPx: number;
 	/** ペンの並びどおりのサンプル間隔（ms。収集周期とポーリングの周期の長い方）。 */
 	sampleIntervalMs: readonly (number | null)[];
+	/** ペンの並びどおりの収集周期（ms）。観測 1 つが値を持つ長さ。無ければサンプル間隔を使う。 */
+	collectPeriodMs?: readonly (number | null)[];
 	/**
 	 * ペンの並びどおりのタグの今の単位（`trendLogic.ts` の `tagUnitOf`。`undefined` = 判らない）。
 	 * 履歴の保存時の単位と違う期間を注記する（値はそのまま描く。#1306 読み出し ③c-2b）。変わったら作り直す。
@@ -247,6 +253,8 @@ export class TrendFeed {
 	#appliedSnapshot: object | null = null;
 	/** ペン ID → 構成のサンプル間隔（ms）。 */
 	#configIntervals: Readonly<Record<string, number>> = {};
+	/** ペンの並びどおりの収集周期（ms）。 */
+	#collectPeriods: readonly (number | null)[] = [];
 	/** ペン ID → 観測の届き方。 */
 	#cadences = new Map<string, LiveCadence>();
 
@@ -287,6 +295,7 @@ export class TrendFeed {
 			this.#configIntervals = intervals;
 			this.#cadences.clear();
 		}
+		this.#collectPeriods = config.collectPeriodMs ?? [];
 		this.#applyIntervals();
 		this.#maybeLoad();
 		return rebuilt;
@@ -322,7 +331,8 @@ export class TrendFeed {
 	/**
 	 * 現在値を 1 回分書き足す（`values` はペンの並びどおり、`nowMs` はサーバーの時計）。
 	 * `observedMs` は値の観測の時刻（サーバーの `ptimeMs`、ペンの並びどおり）。サンプルはその時刻に
-	 * 置き、前と同じ観測は足さない（履歴の点と同じ形になる）。無い・未来なら `nowMs`。
+	 * 置き、前と同じ観測は足さない（履歴の点と同じ形になる）。無い・未来なら `nowMs`。値も観測の
+	 * 時刻も無い（応答にタグが居ない）ときは、前の観測が古くなったものとして扱う。
 	 */
 	append(
 		rawNowMs: number,
@@ -331,31 +341,47 @@ export class TrendFeed {
 	): void {
 		if (this.key === null) return;
 		const nowMs = Math.floor(rawNowMs); // 整数のミリ秒にそろえる（configure と同じ）。
-		const samples: Record<string, LiveSample> = {};
-		const stalled: string[] = [];
+		const retainMs = liveRetainMs(this.#windowMs);
+		const changed: Record<string, LivePen> = {};
 		this.penIds.forEach((id, i) => {
-			const v = values[i];
-			const tMs = Math.min(nowMs, Math.floor(observedMs?.[i] ?? nowMs));
-			samples[id] = { tMs, value: v === undefined ? null : v };
-			const last = this.live[id]?.samples.at(-1);
+			const value = values[i] ?? null;
+			let pen = this.live[id];
+			const last = lastObservation(pen);
+			const missing = observedMs !== undefined && value === null ? last?.tMs : undefined;
+			const tMs = Math.min(nowMs, Math.floor(observedMs?.[i] ?? missing ?? nowMs));
 			const interval = this.#configIntervals[id];
-			if (last === undefined || interval === undefined || tMs <= last.tMs) return;
-			const seen = observeCadence(
-				this.#cadences.get(id) ?? NORMAL_CADENCE,
-				tMs - last.tMs,
-				interval
-			);
-			this.#cadences.set(id, seen.cadence);
-			if (seen.stalled) stalled.push(id);
+			if (last !== undefined && interval !== undefined && tMs > last.tMs) {
+				const seen = observeCadence(
+					this.#cadences.get(id) ?? NORMAL_CADENCE,
+					tMs - last.tMs,
+					interval
+				);
+				this.#cadences.set(id, seen.cadence);
+				if (seen.stalled) pen = undefined;
+			}
+			const holdMs = this.#collectPeriods[i] ?? interval ?? 0;
+			const next = liveObserve(pen, { tMs, value }, { retainMs, nowMs, holdMs });
+			if (next !== (this.live[id] ?? EMPTY_LIVE_PEN)) changed[id] = next;
+			this.#rewindRequested(i, tMs);
 		});
 		this.#applyIntervals();
-		const next = liveAppendAll(liveBreakAll(this.live, stalled), samples, {
-			retainMs: liveRetainMs(this.#windowMs)
-		});
-		if (next === this.live) return;
-		this.live = next;
+		if (Object.keys(changed).length === 0) return;
+		this.live = { ...this.live, ...changed };
 		this.#refreshBoundary();
 		this.#maybeLoad();
+	}
+
+	/**
+	 * 収集の時計が戻り、観測の時刻 `tMs` がもう読めた範囲の中に入ったら、読めた終わりを戻す。
+	 * それより前の記録は読めているので読み直さないが、この後の途切れでは読み直す。
+	 */
+	#rewindRequested(index: number, tMs: number): void {
+		const requested = this.#requested;
+		if (requested === null || tMs >= historyCoveredTo(requested, index)) return;
+		const observedMs = this.penIds.map((_, i) =>
+			i === index ? tMs : (requested.observedMs?.[i] ?? null)
+		);
+		this.#requested = { ...requested, observedMs };
 	}
 
 	/** 途切れを知らせる（ポーリングの失敗・収集の停止・タブが隠れた）。 */
@@ -517,9 +543,11 @@ export class TrendFeed {
 		// 途切れの後に書き直し始めた直後（liveFrom が要求した範囲より後で新しい）は、flush を
 		// 待ってから読む（1 回目は構成を当てたときの待ちで済んでいる）。
 		const now = this.nowMs;
-		const requestedEnd = this.#requested?.range.endMs ?? Infinity;
+		const requested = this.#requested;
 		const newest = Math.max(
-			...liveFroms.map((f) => (f !== null && f > requestedEnd ? f : -Infinity))
+			...liveFroms.map((f, i) =>
+				f !== null && requested !== null && f > historyCoveredTo(requested, i) ? f : -Infinity
+			)
 		);
 		if (now !== null && newest > now - this.#graceMs) {
 			if (this.#retryTimer === null) {
@@ -534,7 +562,8 @@ export class TrendFeed {
 			}
 			return;
 		}
-		this.#requested = { range: view, binMs };
+		const observedMs = this.penIds.map((id) => lastObservation(this.live[id])?.tMs ?? null);
+		this.#requested = { range: view, binMs, observedMs };
 		this.historyState = 'loading';
 		this.#loader.request({ range: view, penIds: this.penIds, bins: this.bins });
 	}

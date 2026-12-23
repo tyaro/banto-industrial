@@ -350,6 +350,86 @@ describe('TrendFeed', () => {
 		});
 	});
 
+	describe('収集の時計が戻ったとき', () => {
+		const at = (sec: number) => NOW + sec * 1000;
+		/** 開いて 6 分たち、時計が 5 分戻ったところ。`obs` は観測の時刻（秒）。 */
+		async function rewound() {
+			const { fetch, calls } = controllableFetch();
+			const feed = newFeed(fetch);
+			const cfg = config({ penTagIds: [7, 8], sampleIntervalMs: [1000, 1000] });
+			const other = trendPenId(1, 8);
+			const add = async (sec: number, obs: number, obsOther = obs) => {
+				feed.sync(cfg, at(sec), {}, [obs, obsOther], [at(obs), at(obsOther)]);
+				await vi.advanceTimersByTimeAsync(1000);
+			};
+			for (let s = 0; s <= 360; s++) await add(s, s);
+			expect(historyCalls(calls)).toHaveLength(1);
+			return { feed, calls, add, other };
+		}
+
+		it('5 分戻って毎秒届くと、すぐ点が増え、読み直しは 1 回', async () => {
+			const { feed, calls, add, other } = await rewound();
+			// 表示の時計は戻らない。もう 1 本のペンは 1 回遅れて戻る。
+			await add(360, 61, 360);
+			for (let i = 1; i <= 30; i++) await add(360, 61 + i);
+			expect(feed.live[PEN]?.liveFrom).toBe(at(61));
+			expect(feed.live[PEN]?.samples).toHaveLength(31);
+			expect(feed.live[other]?.samples).toHaveLength(30);
+			expect(feed.data?.series[PEN]?.bins.some((b) => b.tMs === at(91) && b.min === 91)).toBe(true);
+			expect(historyCalls(calls)).toHaveLength(2);
+		});
+
+		it('戻った時刻が追いつく前に途切れても、履歴を読み直す', async () => {
+			const { feed, calls, add } = await rewound();
+			for (let i = 0; i <= 5; i++) await add(360, 61 + i);
+			expect(historyCalls(calls)).toHaveLength(2);
+			for (let i = 0; i <= 5; i++) await add(360, 100 + i);
+			expect(feed.live[PEN]?.liveFrom).toBe(at(100));
+			expect(historyCalls(calls)).toHaveLength(3);
+		});
+	});
+
+	describe('同じ観測の時刻のまま古くなったとき', () => {
+		const at = (ms: number) => NOW + ms;
+		const binAt = (feed: TrendFeed, tMs: number) =>
+			feed.data?.series[PEN]?.bins.findLast((b) => b.tMs <= tMs);
+
+		it.each([
+			{ name: '収集 1 秒・ポーリング 5 秒', poll: 5000, staleAt: 5000, back: 9900 },
+			{ name: '収集 1 秒・ポーリング 1 秒', poll: 1000, staleAt: 2600, back: 2900 }
+		])('$name: 収集周期の分だけ値を持ち、復帰してもつながない', async ({ poll, staleAt, back }) => {
+			const { fetch, calls } = controllableFetch();
+			const feed = newFeed(fetch);
+			const cfg = config({ sampleIntervalMs: [poll], collectPeriodMs: [1000] });
+			feed.sync(cfg, at(0), {}, [1], [at(0)]);
+			feed.sync(cfg, at(staleAt), {}, [null], [at(0)]);
+			feed.sync(cfg, at(staleAt + 10), {}, [null], [at(0)]);
+			expect(binAt(feed, at(999))).toMatchObject({ min: 1 });
+			expect(binAt(feed, at(1000))).toEqual({ tMs: at(1000), min: null, max: null });
+			expect(binAt(feed, at(staleAt))).toMatchObject({ min: null });
+
+			feed.sync(cfg, at(back + 100), {}, [2], [at(back)]);
+			expect(feed.live[PEN]?.liveFrom).toBe(at(0));
+			expect(binAt(feed, at(back - 1))).toMatchObject({ tMs: at(1000), min: null });
+			expect(binAt(feed, at(back + 50))).toMatchObject({ min: 2 });
+			await vi.advanceTimersByTimeAsync(GRACE + DEBOUNCE);
+			expect(historyCalls(calls)).toHaveLength(1);
+		});
+
+		it('応答からタグが消えたときも同じで、戻った後の観測を捨てない', () => {
+			const feed = newFeed(controllableFetch().fetch);
+			const cfg = config({ sampleIntervalMs: [10_000], collectPeriodMs: [10_000] });
+			feed.sync(cfg, at(5000), {}, [1], [at(0)]);
+			feed.sync(cfg, at(12_000), {}, [null], [null]);
+			feed.sync(cfg, at(13_000), {}, [2], [at(11_000)]);
+			expect(feed.live[PEN]?.samples.map((s) => [s.tMs - NOW, s.value])).toEqual([
+				[0, 1],
+				[10_000, null],
+				[11_000, 2]
+			]);
+		});
+	});
+
 	it('liveFrom より前へパンして読み済みなら、現在値が届いても同じ履歴を読み直さない', async () => {
 		const { fetch, calls } = controllableFetch();
 		const feed = newFeed(fetch);

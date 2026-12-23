@@ -91,6 +91,7 @@ export class LiveTrend {
 				sampleIntervalMs: penTagIds.map(
 					(tagId) => Math.max(input.collectPeriodOf(tagId) ?? 0, periodMs ?? 0) || null
 				),
+				collectPeriodMs: penTagIds.map((tagId) => input.collectPeriodOf(tagId)),
 				...(input.unitOf ? { penUnits: penTagIds.map((tagId) => input.unitOf?.(tagId)) } : {})
 			},
 			now,

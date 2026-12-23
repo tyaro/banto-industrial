@@ -743,6 +743,26 @@ describe('hybridData — ライブの点（まとめる必要の無い細かさ�
 		expect(at(s, samples[6].tMs + 10)).toMatchObject({ min: 60, max: 60 });
 	});
 
+	it('欠測の始まりの印（liveObserve）で、線・カーソル・bit の帯が切れる', () => {
+		const samples: LiveSample[] = [
+			{ tMs: T0, value: 1 },
+			{ tMs: T0 + S, value: null, mark: true },
+			{ tMs: T0 + 10 * S, value: 1 }
+		];
+		const range = { startMs: T0, endMs: T0 + 5 * S };
+		for (const n of [2, 3]) {
+			const s = draw(samples.slice(0, n), {
+				sampleIntervalMs: { a: 5 * S },
+				nowMs: T0 + (n === 2 ? 5 : 11) * S
+			});
+			expect(segments(s)).toBe(n - 1);
+			expect(at(s, T0 + S - 1)).toMatchObject({ min: 1 });
+			missingAt(s, T0 + S);
+			missingAt(s, T0 + 5 * S - 1);
+			expect(bitSpans(s.bins, s.binMs, id, range)).toEqual([{ x: T0, width: S, state: 'true' }]);
+		}
+	});
+
 	it('間隔が LIVE_GAP_RATIO 倍までつながり、超えたら 1 間隔分で切れる', () => {
 		const limit = LIVE_GAP_RATIO * S;
 		const two = (gap: number) => draw([T0, T0 + gap].map((tMs) => ({ tMs, value: 1 })));
