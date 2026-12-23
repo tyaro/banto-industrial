@@ -5,6 +5,7 @@
  *
  * - 値は丸めていない（API が丸める前の値を返す）。桁は項目の `decimals`、`on_time` は ms を
  *   `h:mm`（24 時間を超えうる）で出す。
+ *   丸めは完成版の Excel の表示と同じにする（`formatOnTime`・`formatDecimal`）。
  * - 状態は文字の印でも区別する（色だけに頼らない）。`pending` は欠測ではなく「まだ」。
  * - 日付は `YYYY-MM-DD` の文字列のまま暦の計算をし（`Date.UTC`）、端末のタイムゾーンで日がずれない。
  */
@@ -41,13 +42,60 @@ export function resolveDecimals(decimals: number | null): number {
 	return Math.min(6, Math.max(0, Math.trunc(decimals)));
 }
 
-/** ms → `h:mm`（24 時間を超えうる）。負・非有限は空。分は切り捨てず四捨五入する。 */
+/**
+ * ms → `h:mm`（24 時間を超えうる）。負・非有限は空。完成版の Excel の `[h]:mm` と同じく分は
+ * 切り捨てる（2026-12-23 オーナー決定）。ただし Excel は秒を四捨五入してから切り捨てるので、
+ * 22 分 59.5 秒からは `0:23`。ちょうど 0.5 秒の境目まで合わせるため、時と分は Excel の表示と
+ * 一致することを確かめた順序の浮動小数点の演算で取り出す（式を整理しない）。
+ */
 export function formatOnTime(ms: number): string {
 	if (!Number.isFinite(ms) || ms < 0) return '';
-	const totalMinutes = Math.round(ms / 60_000);
-	const h = Math.floor(totalMinutes / 60);
-	const m = totalMinutes % 60;
+	// Excel と同じく、日の単位に直して半秒を足してから切り捨てる。
+	const days = ms / 86_400_000 + 0.5 / 86_400;
+	const h = Math.floor(days * 24);
+	const hourOfDay = (days - Math.floor(days)) * 24;
+	const m = Math.floor((hourOfDay - Math.floor(hourOfDay)) * 60);
 	return `${h}:${String(m).padStart(2, '0')}`;
+}
+
+/**
+ * 小数点以下 `decimals` 桁の文字。完成版の Excel と同じ丸め（2026-12-23 オーナー決定）:
+ * 有効 15 桁の 10 進の表記にしてから、0 から遠い方へ四捨五入する（`toFixed` は 2 進の値で
+ * 丸めるので使わない）。丸めて 0 になる負の値に `-` は付けない。指数の表記にはしない。
+ */
+export function formatDecimal(value: number, decimals: number): string {
+	const [digits, exponent] = excelDigits(Math.abs(value));
+	// 値を 10^-decimals を 1 とする整数にするとき、15 桁のうち残る桁の数。
+	const keep = exponent + 1 + decimals;
+	let scaled: string;
+	if (keep >= digits.length) {
+		scaled = digits + '0'.repeat(keep - digits.length);
+	} else if (keep < 0) {
+		scaled = '0';
+	} else {
+		const up = digits[keep] >= '5' ? 1n : 0n;
+		scaled = String(BigInt(digits.slice(0, keep) || '0') + up);
+	}
+	scaled = scaled.replace(/^0+(?=\d)/, '').padStart(decimals + 1, '0');
+	const sign = value < 0 && /[1-9]/.test(scaled) ? '-' : '';
+	const point = scaled.length - decimals;
+	return decimals === 0 ? sign + scaled : `${sign}${scaled.slice(0, point)}.${scaled.slice(point)}`;
+}
+
+/**
+ * 0 以上の有限の値を Excel が表示に使う有効 15 桁にする。返すのは 15 桁の数字の列と、先頭の桁の
+ * 10 の指数。2 進の値がちょうど 15 桁の間の半分のとき、Excel は切り捨てる（`toExponential(14)`
+ * は切り上げる）ので、長い桁から自分で丸める。
+ */
+function excelDigits(value: number): [string, number] {
+	const [mantissa, exponent] = value.toExponential(40).split('e');
+	const all = mantissa.replace('.', '');
+	const head = all.slice(0, 15);
+	const rest = all.slice(15);
+	if (rest <= '5'.padEnd(rest.length, '0')) return [head, Number(exponent)];
+	const up = String(BigInt(head) + 1n);
+	// 繰り上がって桁が増えたら、指数を 1 つ上げる。
+	return [up.slice(0, 15), Number(exponent) + up.length - head.length];
 }
 
 /** 項目の集計・桁に従った値の文字。非有限（null・NaN・Infinity）は空。 */
@@ -57,7 +105,7 @@ export function formatValue(
 ): string {
 	if (value === null || !Number.isFinite(value)) return '';
 	if (item.aggregation === 'on_time') return formatOnTime(value);
-	return value.toFixed(resolveDecimals(item.decimals));
+	return formatDecimal(value, resolveDecimals(item.decimals));
 }
 
 // --- 欄の表示 ----------------------------------------------------------------

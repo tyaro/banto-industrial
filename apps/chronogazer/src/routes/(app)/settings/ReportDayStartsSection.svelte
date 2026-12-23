@@ -68,6 +68,12 @@
 	/** 未保存の入力がある間は、ほかの行の操作でそれを捨てない。 */
 	const rowsLocked = $derived(addDirty || editDirty);
 
+	/**
+	 * 成功の知らせは、次の入力を始めたら出さない（「未保存の変更があります」と並べない）。
+	 * 再読み込みのあとの案内（`unchanged`）は残す。
+	 */
+	const noticeVisible = $derived(notice !== '' && (unchanged || !rowsLocked));
+
 	const addExists = $derived(
 		settings?.starts.some((start) => start.applyFrom === addDateText.trim()) ?? false
 	);
@@ -399,7 +405,7 @@
 	{/if}
 
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
-	{#if notice}<p class="note" role="status">{notice}</p>{/if}
+	{#if noticeVisible}<p class="note" role="status">{notice}</p>{/if}
 	{#if stale || unchanged || (!settings && !busy)}
 		<div class="save-row">
 			<button type="button" disabled={busy} onclick={load}>再読み込み</button>

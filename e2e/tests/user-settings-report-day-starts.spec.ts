@@ -54,6 +54,14 @@ test('帳票の 1 日の始まり: 管理者は追加・変更・取り消し、
 	await expect(row).toContainText('08:30');
 	await expect(row).toContainText(ADMIN_USERNAME);
 
+	// 次の入力を始めたら、成功の知らせは出さない。
+	const added = section.getByText('追加しました。');
+	await expect(added).toBeVisible();
+	await time.fill('07:00');
+	await time.press('Tab');
+	await expect(added).toHaveCount(0);
+	await section.getByRole('button', { name: '変更を取り消す' }).click();
+
 	await section.getByRole('button', { name: `${applyFrom} の時刻を変更` }).click();
 	await time.fill('09:00');
 	await time.press('Tab');
