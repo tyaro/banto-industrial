@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TrendData, TrendSeries } from './data';
+import { bitMissingSpans, bitSpans } from './bitBands';
 import { binAt } from './cursor';
 import { envelopePath } from './geometry';
 import type { TrendFetchRequest } from './loader';
@@ -10,6 +11,7 @@ import {
 	createBoundaryLoader,
 	estimateIntervalMs,
 	hybridData,
+	LIVE_GAP_RATIO,
 	withTrueEnds,
 	liveBinMs,
 	liveBins,
@@ -78,7 +80,7 @@ describe('liveBinMs / estimateIntervalMs / liveBins', () => {
 	});
 
 	it('間隔のゆらぎで値の無い格子ができず、線が 1 本のまま', () => {
-		// 間隔 1 秒 ± 0.3 秒、履歴の幅 1 秒 → 2 秒に広げる。
+		// 間隔 1 秒 ± 0.3 秒、履歴の幅 1 秒 → まとめずに点のまま。
 		const s: LiveSample[] = [];
 		for (let i = 0; i < 300; i++) s.push({ tMs: T0 + i * 1000 + (i % 2 ? 300 : -300), value: i });
 		s[0].tMs = T0;
@@ -90,7 +92,7 @@ describe('liveBinMs / estimateIntervalMs / liveBins', () => {
 			binMs: 1000,
 			sampleIntervalMs: { a: 1000 }
 		})!;
-		expect(out.series.a!.binMs).toBe(2000);
+		expect(out.series.a!.bins).toHaveLength(300);
 		expect(segments(out.series.a!)).toBe(1);
 	});
 });
@@ -239,7 +241,7 @@ describe('hybridData — 設計書 §8 の受け入れ', () => {
 	});
 });
 
-describe('hybridData — 幅を広げたときの履歴の終わり', () => {
+describe('hybridData — ライブが付いたときの履歴の終わり', () => {
 	it('履歴の区間が取得範囲の終わりで切れ、ライブとの隙間（読んでいない時刻）は欠測になる', () => {
 		const history: TrendData = {
 			range: { startMs: 0, endMs: 500 },
@@ -254,7 +256,6 @@ describe('hybridData — 幅を広げたときの履歴の終わり', () => {
 			sampleIntervalMs: { a: 1000 }
 		})!;
 		const s = out.series.a!;
-		expect(s.binMs).toBe(2000);
 		expect(s.bins[1]).toEqual({ tMs: 500, min: null, max: null });
 		expect(binAt(s.bins, s.binMs, 250)).toEqual({ tMs: 0, min: 1, max: 1 });
 		expect(binAt(s.bins, s.binMs, 750)).toBeNull();
@@ -284,7 +285,6 @@ describe('hybridData — 幅を広げたときの履歴の終わり', () => {
 			sampleIntervalMs: { a: 1000 }
 		})!;
 		const s = out.series.a!;
-		expect(s.binMs).toBeGreaterThan(1000);
 		expect(s.bins.slice(0, 5)).toEqual([
 			{ tMs: 0, min: 1, max: 1 },
 			{ tMs: 1000, min: null, max: null },
@@ -324,7 +324,7 @@ describe('hybridData — 本当の範囲の外は欠測（規則 1 つ）', () =
 	});
 
 	it('ライブの先頭の途中区間: [liveFrom, 格子の終わり) の外は欠測で、次の値まで線をつながない', () => {
-		const live = { a: pen([19 * S, 40 * S].map((tMs) => ({ tMs, value: 1 }))) };
+		const live = { a: pen([19 * S, 60 * S].map((tMs) => ({ tMs, value: 1 }))) };
 		const out = hybridData({
 			history: null,
 			live,
@@ -336,8 +336,8 @@ describe('hybridData — 本当の範囲の外は欠測（規則 1 つ）', () =
 		expect(s.binMs).toBe(20 * S);
 		expect(at(s, 19.5 * S)).toEqual({ tMs: 19 * S, min: 1, max: 1 });
 		missingAt(s, 30 * S);
-		expect(at(s, 40 * S)).not.toBeNull();
-		// 19 秒の区間と 40 秒の区間の間で線が切れる。
+		expect(at(s, 60 * S)).not.toBeNull();
+		// 19 秒の区間と 60 秒の区間の間（サンプル間隔の 3 倍を超える）で線が切れる。
 		expect(segments(s)).toBe(2);
 	});
 
@@ -678,6 +678,126 @@ describe('hybridData — 収集の間隔が周期より少し長い履歴', () =
 			})!.series.a!;
 			expect(gapsAt(s)).toEqual([T0 + 1015, T0 + 1030]);
 		});
+	});
+});
+
+describe('hybridData — ライブの点（まとめる必要の無い細かさ）', () => {
+	// 1 秒間隔（ゆらぎつき）で単調に増える値。
+	const jitter = [0, 12, -8, 15, 3, -14, 9, 0];
+	const ramp = (from: number, to: number): LiveSample[] => {
+		const out: LiveSample[] = [];
+		for (let i = from; i < to; i++)
+			out.push({ tMs: T0 + i * S + jitter[i % jitter.length], value: i * 10 });
+		return out;
+	};
+	const asBins = (samples: LiveSample[]): Bin[] =>
+		samples.map((s) => ({ tMs: s.tMs, min: s.value, max: s.value }));
+	const draw = (samples: LiveSample[], extra: Partial<Parameters<typeof hybridData>[0]> = {}) =>
+		hybridData({
+			history: null,
+			live: { a: pen(samples) },
+			penIds: ['a'],
+			binMs: 100,
+			sampleIntervalMs: { a: S },
+			nowMs: samples[samples.length - 1].tMs + S,
+			...extra
+		})!.series.a!;
+	const path = (s: TrendSeries, endMs: number) =>
+		envelopePath(s.bins, s.binMs, id, id, { startMs: T0, endMs });
+	const points = (d: string) =>
+		d
+			.split(/[ML]/)
+			.slice(1)
+			.map((p) => p.split(',').map(Number));
+
+	it('単調な値で段（水平・垂直の線）ができず、履歴から描いた線と同じ', () => {
+		const samples = ramp(0, 30);
+		const end = samples[29].tMs + S;
+		const d = path(draw(samples), end);
+		const pts = points(d);
+		expect(pts).toHaveLength(30);
+		for (let i = 1; i < pts.length; i++) {
+			expect(pts[i][0]).toBeGreaterThan(pts[i - 1][0]);
+			expect(pts[i][1]).toBeGreaterThan(pts[i - 1][1]);
+		}
+		// 途中まで履歴・その後ライブでも、全部が履歴でも、線は同じ。
+		const historyOf = (n: number): TrendData => ({
+			range: { startMs: T0, endMs: n < 30 ? samples[n].tMs : end },
+			series: { a: { bins: asBins(samples.slice(0, n)), binMs: S } }
+		});
+		const all = hybridData({ history: historyOf(30), live: {}, penIds: ['a'], binMs: 100 })!;
+		// 履歴だけの系列は区間を収集周期の幅で切るので、ゆらぎの半分（15 ms）までの差は残る。
+		const whole = points(path(all.series.a!, end));
+		expect(whole.map((p) => p[1])).toEqual(pts.map((p) => p[1]));
+		whole.forEach((p, i) => expect(Math.abs(p[0] - pts[i][0])).toBeLessThan(15));
+		expect(path(draw(samples.slice(10), { history: historyOf(10) }), end)).toBe(d);
+	});
+
+	it('null のサンプルで切れる', () => {
+		const samples = ramp(0, 10);
+		samples[5].value = null;
+		const s = draw(samples);
+		expect(segments(s)).toBe(2);
+		missingAt(s, samples[5].tMs + 10);
+		expect(at(s, samples[4].tMs + 10)).toMatchObject({ min: 40, max: 40 });
+		expect(at(s, samples[6].tMs + 10)).toMatchObject({ min: 60, max: 60 });
+	});
+
+	it('間隔が LIVE_GAP_RATIO 倍までつながり、超えたら 1 間隔分で切れる', () => {
+		const limit = LIVE_GAP_RATIO * S;
+		const two = (gap: number) => draw([T0, T0 + gap].map((tMs) => ({ tMs, value: 1 })));
+		expect(segments(two(limit))).toBe(1);
+		expect(at(two(limit), T0 + limit - 1)).not.toBeNull();
+		const cut = two(limit + 1);
+		expect(segments(cut)).toBe(2);
+		expect(at(cut, T0 + S - 1)).not.toBeNull();
+		missingAt(cut, T0 + S);
+	});
+
+	it('最後のサンプルは、次を待つ間だけ今まで伸び、届かなければ 1 間隔分に戻る', () => {
+		const samples = ramp(0, 5);
+		const last = samples[4].tMs;
+		expect(at(draw(samples, { nowMs: last + 2500 }), last + 2400)).not.toBeNull();
+		const stale = draw(samples, { nowMs: last + 10 * S });
+		expect(at(stale, last + S - 1)).not.toBeNull();
+		missingAt(stale, last + S);
+	});
+
+	it('収集周期の長いタグ（10 秒）も観測ごとの点になる', () => {
+		const samples = [0, 1, 2, 3].map((i) => ({ tMs: T0 + i * 10 * S, value: i }));
+		const s = draw(samples, { sampleIntervalMs: { a: 10 * S }, nowMs: T0 + 35 * S });
+		expect(s.bins).toEqual(asBins(samples));
+		expect(segments(s)).toBe(1);
+	});
+
+	it('広い時間窓（基の幅がサンプル間隔の 1.5 倍以上）では格子にまとめる', () => {
+		const s = draw(ramp(0, 30), { binMs: 5 * S });
+		expect(s.binMs).toBe(5 * S);
+		expect(s.bins.length).toBeLessThanOrEqual(7);
+		expect(s.bins[1]).toEqual({ tMs: T0 + 5 * S, min: 60, max: 100 });
+	});
+
+	it('格子でも、サンプルが 1 つ飛んで空の格子ができただけなら切れない', () => {
+		// 幅 1.5 秒の格子で、[1.5, 3) 秒が空（間隔 2 秒）。
+		const samples = [0, 1400, 3400, 4400].map((d) => ({ tMs: T0 + d, value: 1 }));
+		const s = draw(samples, { binMs: 1500 });
+		expect(segments(s)).toBe(1);
+		expect(at(s, T0 + 2 * S)).not.toBeNull();
+	});
+
+	it('bit の帯: 履歴・つなぎ目・ライブを通して記録なしが無く、値の変わり目はサンプルの時刻', () => {
+		const samples = ramp(0, 20).map((s, i) => ({ ...s, value: i >= 12 ? 1 : 0 }));
+		const end = samples[19].tMs + S;
+		const history: TrendData = {
+			range: { startMs: T0, endMs: samples[8].tMs },
+			series: { a: { bins: asBins(samples.slice(0, 8)), binMs: S } }
+		};
+		const s = draw(samples.slice(8), { history });
+		const range = { startMs: T0, endMs: end };
+		expect(bitMissingSpans(s.bins, s.binMs, id, range)).toEqual([]);
+		expect(bitSpans(s.bins, s.binMs, id, range)).toEqual([
+			{ x: samples[12].tMs, width: end - samples[12].tMs, state: 'true' }
+		]);
 	});
 });
 

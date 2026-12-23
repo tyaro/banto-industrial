@@ -197,6 +197,7 @@ export {
 	boundaryValuesFrom,
 	pruneBoundary,
 	estimateIntervalMs,
+	LIVE_GAP_RATIO,
 	liveBinMs,
 	liveBins,
 	hybridData,

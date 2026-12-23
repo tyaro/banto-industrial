@@ -17,6 +17,7 @@ import {
 } from '@banto-industrial/trend';
 import { TIME_WINDOW_OPTIONS } from '../../routes/(app)/groups/groupsPageLogic';
 import {
+	CADENCE_STREAK,
 	DEFAULT_TREND_WINDOW_SEC,
 	FOLLOW_TOLERANCE_MS,
 	HISTORY_UNAVAILABLE_NOTE,
@@ -26,6 +27,8 @@ import {
 	groupDefaultWindowSec,
 	loadTrendWindowOverride,
 	needsHistoryReload,
+	NORMAL_CADENCE,
+	observeCadence,
 	penLegendLabel,
 	rangeChangeFollow,
 	resolveLimits,
@@ -759,5 +762,33 @@ describe('trendCurrentText', () => {
 		expect(trendCurrentText({ value: null, display: '—' }, { isBit: false, decimals: 1 })).toBe(
 			'—'
 		);
+	});
+});
+
+describe('observeCadence（観測の間が空いたときの途切れ）', () => {
+	/** 間隔 1 秒のペンに、観測の間隔を順に当てる。 */
+	function run(gaps: readonly number[]) {
+		let cadence = NORMAL_CADENCE;
+		const stalled = gaps.map((gap) => {
+			const r = observeCadence(cadence, gap, 1000);
+			cadence = r.cadence;
+			return r.stalled;
+		});
+		return { cadence, stalled };
+	}
+
+	it('間隔の 3 倍までは続き、超えたら途切れ', () => {
+		expect(run([1000, 2100, 3000]).stalled).toEqual([false, false, false]);
+		expect(run([3001, 1000, 30_000]).stalled).toEqual([true, false, true]);
+	});
+
+	it('続けて超えたら実際の間隔に合わせ、元の速さが続いたら途切れとして戻す', () => {
+		const slow = run([4000, 4200, 4100, 4000, 9000]);
+		expect(CADENCE_STREAK).toBe(3);
+		expect(slow.stalled).toEqual([true, true, false, false, false]);
+		expect(slow.cadence.slowMs).toBe(4000);
+		const back = run([4000, 4200, 4100, 1000, 1000, 1000, 1000]);
+		expect(back.stalled).toEqual([true, true, false, false, false, true, false]);
+		expect(back.cadence).toEqual(NORMAL_CADENCE);
 	});
 });

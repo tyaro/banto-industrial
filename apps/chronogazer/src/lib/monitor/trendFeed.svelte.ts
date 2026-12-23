@@ -9,6 +9,9 @@
  *   `null` の値（bad・stale）は欠測のサンプル。ポーリングの失敗・収集の停止・タブが隠れた間は
  *   画面が [`TrendFeed.breakLive`] を呼び、途切れを知らせる（その範囲は履歴で描く）。
  *   保持時間は `liveRetainMs(時間窓)`、サンプル間隔はタグの収集周期とポーリングの周期の長い方。
+ *   サンプルの時刻は観測の時刻で、同じ観測は 1 点。前の観測から間隔の `LIVE_GAP_RATIO` 倍を超えて
+ *   空いたら（確認の窓・スリープなどで画面の処理が止まった）、そのペンの途切れとして履歴で描く
+ *   （`observeCadence`）。
  * - **過去**: 表示範囲に要る履歴の区間（`createRangeLoader`、debounce 200 ms・abort）。
  *   区間の数は描画域の幅から（`historyBins`）。いつ読み直すかは `needsHistoryReload`
  *   （追従中は毎秒読まない。拡大・縮小・パンで範囲を出た・区間の幅が変わった・途切れの後）。
@@ -71,11 +74,14 @@ import {
 } from '../historical/historyLogic';
 import {
 	needsHistoryReload,
+	NORMAL_CADENCE,
+	observeCadence,
 	rangeChangeFollow,
 	startFollow,
 	tickFollow,
 	type FollowState,
 	type HistoryRequested,
+	type LiveCadence,
 	type TrendHistoryState
 } from './trendLogic';
 import { trendPenId } from './trendPens';
@@ -188,7 +194,7 @@ export class TrendFeed {
 	nowMs = $state<number | null>(null);
 	/** 履歴の区間の数。 */
 	bins = $state(1);
-	/** ペン ID → サンプル間隔（ms）。 */
+	/** ペン ID → サンプル間隔（ms）。届き方が遅いペンは実際の間隔（`observeCadence`）。 */
 	sampleIntervalMs = $state.raw<Readonly<Record<string, number>>>({});
 	/** 履歴に居なかったタグ（登録が見つからない）。 */
 	unknownTagIds = $state.raw<number[]>([]);
@@ -239,6 +245,10 @@ export class TrendFeed {
 	 * 作る）。同じスナップショットを 2 回書かない。構成を作り直したら `null` に戻す。
 	 */
 	#appliedSnapshot: object | null = null;
+	/** ペン ID → 構成のサンプル間隔（ms）。 */
+	#configIntervals: Readonly<Record<string, number>> = {};
+	/** ペン ID → 観測の届き方。 */
+	#cadences = new Map<string, LiveCadence>();
 
 	constructor(options: TrendFeedOptions = {}) {
 		const raw = options.fetchHistory ?? ((params, signal) => getCollectHistory(params, signal));
@@ -273,39 +283,75 @@ export class TrendFeed {
 			const v = config.sampleIntervalMs[i];
 			if (typeof v === 'number' && Number.isFinite(v) && v > 0) intervals[id] = v;
 		});
-		if (!sameNumbers(intervals, this.sampleIntervalMs)) this.sampleIntervalMs = intervals;
+		if (!sameNumbers(intervals, this.#configIntervals)) {
+			this.#configIntervals = intervals;
+			this.#cadences.clear();
+		}
+		this.#applyIntervals();
 		this.#maybeLoad();
 		return rebuilt;
+	}
+
+	#applyIntervals(): void {
+		const out: Record<string, number> = {};
+		for (const [id, v] of Object.entries(this.#configIntervals))
+			out[id] = this.#cadences.get(id)?.slowMs ?? v;
+		if (!sameNumbers(out, this.sampleIntervalMs)) this.sampleIntervalMs = out;
 	}
 
 	/**
 	 * 構成を当て、まだ書いていないスナップショットなら書き足す（画面はこれだけを呼ぶ）。
 	 * `snapshot` は現在値の表（同じオブジェクトは 2 回書かない）、`values` はペンの並び
-	 * どおりの値（`null` = 欠測）、`nowMs` は表示の時計（`serverClockNow`）。
+	 * どおりの値（`null` = 欠測）、`nowMs` は表示の時計（`serverClockNow`）、`observedMs` は
+	 * 値の観測の時刻（[`TrendFeed.append`]）。
 	 */
 	sync(
 		config: TrendConfig,
 		rawNowMs: number,
 		snapshot: object,
-		values: readonly (number | null)[]
+		values: readonly (number | null)[],
+		observedMs?: readonly (number | null)[]
 	): void {
 		const nowMs = Math.floor(rawNowMs);
 		this.configure(config, nowMs);
 		if (snapshot === this.#appliedSnapshot) return;
 		this.#appliedSnapshot = snapshot;
-		this.append(nowMs, values);
+		this.append(nowMs, values, observedMs);
 	}
 
-	/** 現在値を 1 回分書き足す（`values` はペンの並びどおり、`nowMs` はサーバーの時計）。 */
-	append(rawNowMs: number, values: readonly (number | null)[]): void {
+	/**
+	 * 現在値を 1 回分書き足す（`values` はペンの並びどおり、`nowMs` はサーバーの時計）。
+	 * `observedMs` は値の観測の時刻（サーバーの `ptimeMs`、ペンの並びどおり）。サンプルはその時刻に
+	 * 置き、前と同じ観測は足さない（履歴の点と同じ形になる）。無い・未来なら `nowMs`。
+	 */
+	append(
+		rawNowMs: number,
+		values: readonly (number | null)[],
+		observedMs?: readonly (number | null)[]
+	): void {
 		if (this.key === null) return;
 		const nowMs = Math.floor(rawNowMs); // 整数のミリ秒にそろえる（configure と同じ）。
 		const samples: Record<string, LiveSample> = {};
+		const stalled: string[] = [];
 		this.penIds.forEach((id, i) => {
 			const v = values[i];
-			samples[id] = { tMs: nowMs, value: v === undefined ? null : v };
+			const tMs = Math.min(nowMs, Math.floor(observedMs?.[i] ?? nowMs));
+			samples[id] = { tMs, value: v === undefined ? null : v };
+			const last = this.live[id]?.samples.at(-1);
+			const interval = this.#configIntervals[id];
+			if (last === undefined || interval === undefined || tMs <= last.tMs) return;
+			const seen = observeCadence(
+				this.#cadences.get(id) ?? NORMAL_CADENCE,
+				tMs - last.tMs,
+				interval
+			);
+			this.#cadences.set(id, seen.cadence);
+			if (seen.stalled) stalled.push(id);
 		});
-		const next = liveAppendAll(this.live, samples, { retainMs: liveRetainMs(this.#windowMs) });
+		this.#applyIntervals();
+		const next = liveAppendAll(liveBreakAll(this.live, stalled), samples, {
+			retainMs: liveRetainMs(this.#windowMs)
+		});
 		if (next === this.live) return;
 		this.live = next;
 		this.#refreshBoundary();
@@ -350,6 +396,8 @@ export class TrendFeed {
 		this.follow = null;
 		this.nowMs = null;
 		this.sampleIntervalMs = {};
+		this.#configIntervals = {};
+		this.#cadences.clear();
 		this.historyState = 'idle';
 		this.unknownTagIds = [];
 		this.simulationTagIds = [];
@@ -365,6 +413,7 @@ export class TrendFeed {
 		this.#requested = null;
 		this.#graceDone = false;
 		this.#windowMs = config.windowMs;
+		this.#cadences.clear();
 		this.key = key;
 		this.groupId = config.groupId;
 		this.penIds = config.penTagIds.map((tagId, i) => trendPenId(i, tagId));
