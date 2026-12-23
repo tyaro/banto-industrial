@@ -16,6 +16,9 @@
 	 * - **縦軸はペンごと**（部品の既定。単位は凡例に、Q7）。bit のペンは縦軸 0〜1（小数桁は指定しない。False / True で出し、属性で帯にもできる）
 	 *   （`toTrendPens`。ヒストリカルと共通）。
 	 * - **系列の色はペンの色の枠（`colorSlot`）**。部品が `--banto-chart-<枠>` で塗る。
+	 * - **画面いっぱい + 右の列**（2026-12-23 オーナー決定）: グラフは空いた高さを使い（最低 320px）、
+	 *   凡例は右に縦に並べて各信号の現在値を大きく出す。品質・しきい値の言い方はデジタル表示と同じ
+	 *   （`views` は `penView`）。追従を止めて過去を見ていても、右は現在値のまま。印刷には出さない。
 	 * - **凡例は部品のもの**（押せない一覧）。管理線はペンの属性で、部品が描く（`toTrendPens`）。
 	 * - 部品の図は中が読まれないので、ペン・単位・窓・値の範囲を画面外の文
 	 *   （`trendDescription`）で伝える（D-2 の `meterDescription` と同じ作法）。
@@ -25,7 +28,13 @@
 	 */
 	import { TrendChart, type TimeRange, type TrendData } from '@banto-industrial/trend';
 	import type { DisplayGroup } from '#lib/banto/displayGroupsAdmin.js';
-	import { trendDescription, trendWindowLabel, type TrendPenInfo } from './trendLogic';
+	import {
+		trendCurrentText,
+		trendDescription,
+		trendWindowLabel,
+		type TrendPenInfo
+	} from './trendLogic';
+	import { lastReceivedText, type PenView } from './monitorLogic';
 	import TrendNotes from './TrendNotes.svelte';
 	import NoteOverlay from './NoteOverlay.svelte';
 	import { sessionStore } from '#lib/session.svelte.js';
@@ -35,6 +44,12 @@
 	interface Props {
 		group: Pick<DisplayGroup, 'name'>;
 		pens: readonly TrendPenInfo[];
+		/** 現在値の表示（`pens` と同じ並び）。 */
+		views: readonly PenView[];
+		/** 時刻の表示（端末のロケール）。 */
+		timeLabel: (epochMs: number) => string;
+		/** 設定不正のペンに添える記録へのリンク（`null` = 出さない）。 */
+		tagsHref: string | null;
 		/** 描画データ（`null` = まだ無い・別のグループのもの）。 */
 		data: TrendData | null;
 		/** 表示範囲（`null` = まだ無い。窓の幅の仮の範囲で何も描かない）。 */
@@ -63,6 +78,9 @@
 	let {
 		group,
 		pens,
+		views,
+		timeLabel,
+		tagsHref,
 		data,
 		view,
 		following,
@@ -157,12 +175,38 @@
 					data={displayed.data}
 					timeBands={displayed.timeBands}
 					height={320}
+					fillHeight
+					legendPlacement="right"
 					emptyMessage="表示できる値はまだありません"
 					bind:width
 					nowMs={displayed.nowMs ?? undefined}
 					onRangeChange={printChart ? undefined : onRangeChange}
 					legendLabel="ペン"
 				>
+					{#snippet legendValue(_pen, index)}
+						{@const view = views[index]}
+						{#if view && pens[index]}
+							{@const lastReceived = lastReceivedText(view, timeLabel)}
+							<span class="current" data-state={view.state} data-level={view.level}>
+								<span class="value-label">現在値</span>
+								<span class="reading">
+									{#if view.state !== 'good'}<span class="state">{view.stateLabel}</span>{/if}
+									{#if view.levelLabel && view.level !== 'normal'}
+										<span class="level">{view.levelLabel}</span>
+									{/if}
+									<span class="number">
+										<span class="value">{trendCurrentText(view, pens[index])}</span>
+										{#if pens[index].unit}<span class="unit">{pens[index].unit}</span>{/if}
+									</span>
+								</span>
+								{#if lastReceived !== null}<span class="last-received">{lastReceived}</span>{/if}
+								{#if view.linkToTags && tagsHref}
+									<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- tagsHref は呼び出し側が resolveAppPath() で作る -->
+									<a class="fix-link" href={tagsHref}>「記録」ページで直す</a>
+								{/if}
+							</span>
+						{/if}
+					{/snippet}
 					{#snippet plotOverlay(plotWidth, plotHeight, yAt)}
 						<NoteOverlay
 							{notes}
@@ -183,6 +227,8 @@
 
 <style>
 	.trend-panel {
+		/* 画面の残りの高さを使う（低い窓では中身の高さのまま、親がスクロールする）。 */
+		flex: 1 0 auto;
 		display: flex;
 		flex-direction: column;
 		gap: 0.5rem;
@@ -191,6 +237,101 @@
 		border-radius: var(--banto-radius);
 		background: var(--banto-surface);
 		min-width: 0;
+	}
+
+	/* 右の列の 2 行目（左は部品の縦軸の範囲・カーソルの値）にそのまま並ぶ。 */
+	.current {
+		display: contents;
+	}
+
+	.reading {
+		display: flex;
+		flex: 0 1 auto;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		align-items: baseline;
+		gap: 0.35rem;
+		max-width: 100%;
+		margin-left: auto;
+	}
+
+	.last-received,
+	.fix-link {
+		display: block;
+		flex: 0 0 100%;
+		min-width: 0;
+	}
+
+	.number {
+		margin-left: auto;
+		min-width: 0;
+		text-align: right;
+		overflow-wrap: anywhere;
+	}
+
+	.value {
+		font-size: 1.5rem;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+		line-height: 1.2;
+	}
+
+	.unit {
+		margin-left: 0.25rem;
+		color: var(--banto-text-muted);
+	}
+
+	/* 品質・しきい値の色はデジタル表示（`DigitalPanel.svelte`）と同じ。 */
+	.state,
+	.level {
+		padding: 0.05rem 0.4rem;
+		border-radius: var(--banto-radius);
+		font-size: 0.75rem;
+	}
+
+	.current[data-state='bad'] .state,
+	.current[data-state='invalid'] .state {
+		background: var(--banto-danger-tint);
+		color: var(--banto-danger-tint-text);
+	}
+
+	.current[data-state='stale'] .state,
+	.current[data-state='uncollected'] .state,
+	.current[data-level='H'] .level,
+	.current[data-level='L'] .level {
+		background: var(--banto-warning-tint);
+		color: var(--banto-warning-tint-text);
+	}
+
+	.current[data-level='HH'] .level,
+	.current[data-level='LL'] .level {
+		background: var(--banto-danger-tint);
+		color: var(--banto-danger-tint-text);
+	}
+
+	.current:not([data-state='good']) .value {
+		color: var(--banto-text-muted);
+	}
+
+	.current[data-level='H'] .value,
+	.current[data-level='L'] .value {
+		color: var(--banto-warning);
+	}
+
+	.current[data-level='HH'] .value,
+	.current[data-level='LL'] .value {
+		color: var(--banto-danger);
+	}
+
+	.last-received,
+	.fix-link {
+		font-size: 0.75rem;
+		text-align: right;
+		color: var(--banto-text-muted);
+	}
+
+	.fix-link {
+		color: var(--banto-primary);
 	}
 
 	.toolbar {
@@ -233,6 +374,8 @@
 		border-radius: var(--banto-radius);
 	}
 
+	/* 読み上げ用の隠し文字。`.sr-only` はパネルの説明文だけにする。 */
+	.value-label,
 	.sr-only {
 		position: absolute;
 		width: 1px;

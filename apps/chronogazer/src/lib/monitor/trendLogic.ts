@@ -50,7 +50,7 @@ import {
 } from '@banto-industrial/trend';
 import type { Pen, PenStyle } from '../banto/displayGroupsAdmin';
 import type { TagWithThresholds, ThresholdFields } from '../banto/tagThresholdsAdmin';
-import { formatValue, isBitTag } from './monitorLogic';
+import { formatValue, isBitTag, type PenView } from './monitorLogic';
 
 // --- 時間窓 ------------------------------------------------------------------
 
@@ -539,4 +539,18 @@ export function trendNotices(input: {
 	notices.push(...(input.archiveNotes ?? []));
 	// 同じ文面は 1 つにまとめる（each のキーが文字列のため。順は最初に出た順）。
 	return [...new Set(notices)];
+}
+
+/**
+ * トレンドの右の列に出す現在値の文字列（純関数）。値が無ければ現在値の表示のまま（「—」）。
+ * 小数桁はペンの属性があればそれ（`TrendPenInfo.decimals`）に合わせる — 同じ項目のカーソルの値・
+ * 縦軸の範囲と桁が食い違わないように。
+ */
+export function trendCurrentText(
+	view: Pick<PenView, 'value' | 'display'>,
+	pen: Pick<TrendPenInfo, 'isBit' | 'decimals'>
+): string {
+	return view.value !== null && !pen.isBit && pen.decimals !== null
+		? formatValue(view.value, pen.decimals)
+		: view.display;
 }
