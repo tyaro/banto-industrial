@@ -518,3 +518,54 @@ async fn windows_with_minute_boundaries_are_recorded_and_compared() {
         "{changes:?}"
     );
 }
+
+/// 値を読まない記録（#1628）は、同じ窓を読んだときと同じ元になり、比べ直しも同じに働く。
+#[tokio::test]
+async fn sources_recorded_without_reading_match_a_read_of_the_same_window() {
+    let tmp = TempDir::new("used-only");
+    let names = write_hours(tmp.path()).await;
+    const S: i64 = DAY1_START_MS;
+    let groups = ["g1".to_string(), "none".to_string()];
+    let only = || async {
+        let query = with_archive(tmp.path());
+        let session = query.rows_session();
+        session.record_sources(&groups, S, S + 3 * H).await.unwrap();
+        session.used_sources()
+    };
+    // 1 日目の記録は 3 時間。後ろの空の 1 時間も含めて、締める前と後。
+    for closed in [false, true] {
+        if closed {
+            export(tmp.path(), &names[0], 1).await;
+        }
+        let read = record(tmp.path(), &["g1", "none"], &[plain("t1")], &hours(S, 3)).await;
+        let used = only().await;
+        assert_eq!(used, read);
+        assert_eq!(used.all_from_archive(), closed);
+        assert_eq!(used.windows[0].sources.len(), 1);
+    }
+    let used = only().await;
+    let query = with_archive(tmp.path());
+    assert_eq!(query.check_used_sources(&used).await.unwrap(), []);
+    export(tmp.path(), &names[0], 2).await;
+    let changes = query.check_used_sources(&used).await.unwrap();
+    assert!(
+        matches!(
+            changes[..],
+            [banto_tsquery::SourceChange {
+                reason: ChangeReason::GenerationChanged { .. },
+                ..
+            }]
+        ),
+        "{changes:?}"
+    );
+
+    let session = query.rows_session();
+    for (groups, start, end) in [
+        (&groups[..0], S, S + H),
+        (&groups[..], S, S),
+        (&groups[..], S, S + 1),
+    ] {
+        assert!(session.record_sources(groups, start, end).await.is_err());
+    }
+    assert!(session.used_sources().windows.is_empty());
+}

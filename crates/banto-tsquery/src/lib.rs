@@ -473,6 +473,33 @@ impl RowsSession<'_> {
         .await
     }
 
+    /// `[start_ms, end_ms)`（UTC の分にそろえる）の `group_keys` の元だけを、値を読まずに
+    /// [`Self::used_sources`] の窓として記録する（#1628）。帳票の期間が端の日の一部にしか掛からず、
+    /// その範囲に記録が無いときに、その日の元の有無と締めを確かめるために使う。元の選び方は
+    /// [`TsQuery::check_used_sources`] と同じ。
+    pub async fn record_sources(
+        &self,
+        group_keys: &[String],
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<(), TsQueryError> {
+        let Some(root) = &self.query.archive else {
+            return Err(TsQueryError::InvalidInput(
+                "record_sources には 2 段目の置き場（with_archive）が要ります".to_string(),
+            ));
+        };
+        used::record_sources(
+            &self.query.place,
+            root,
+            &self.loads,
+            &self.used,
+            group_keys,
+            start_ms,
+            end_ms,
+        )
+        .await
+    }
+
     /// このセッションで窓の元の一覧を実際に集めた回数（範囲ごとに 1 回。計測・試験用）。
     pub fn loads(&self) -> usize {
         self.loads.loads()

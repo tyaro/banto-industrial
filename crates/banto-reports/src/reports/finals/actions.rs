@@ -223,10 +223,11 @@ impl FinalService<'_> {
             ));
         }
         let old = storage::latest(self.pool, &key).await?;
+        let starts = DayStarts::load(self.pool).await?;
         let mut confirmation = None;
         let mut missing_fields = Vec::new();
         let (can_complete, missing, message) = match self
-            .assess(&report, &key.period, now, old.as_ref(), true)
+            .assess(&starts, &report, &key.period, now, old.as_ref(), true)
             .await
         {
             Ok(Ok(c)) => {

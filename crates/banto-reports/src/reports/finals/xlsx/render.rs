@@ -94,7 +94,18 @@ struct Note {
 const DAYS: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
 const HEADER: u32 = 4;
 const FIRST: u32 = HEADER + 4;
+/// 日報の行数の上限。1 日の始まりを変える日は最大で 24 時間 + 23 時間 59 分になり、夏時間の終わりで
+/// さらに延びる（今ある最大の幅は 2 時間）。合わせて 49 時間 59 分で、最後の短い行も 1 行。
+const MAX_DAILY_ROWS: usize = 24 + 24 + 2;
 const TOTALS: [&str; 4] = ["最大", "最小", "平均", "合計"];
+
+fn max_rows(kind: &str) -> usize {
+    if kind == KIND_DAILY {
+        MAX_DAILY_ROWS
+    } else {
+        31
+    }
+}
 
 pub(super) fn render(s: &FinalSnapshot) -> Result<Vec<u8>, String> {
     let table = Table::deserialize(&s.table).map_err(|e| e.to_string())?;
@@ -105,7 +116,7 @@ pub(super) fn render(s: &FinalSnapshot) -> Result<Vec<u8>, String> {
             .iter()
             .any(|p| p.items.is_empty() || p.items.len() > MAX_ITEMS_PER_PAGE)
         || table.rows.is_empty()
-        || table.rows.len() > 31
+        || table.rows.len() > max_rows(&s.key.kind)
         || table.stamp_labels.len() > MAX_STAMP_LABELS
         || table.notes.iter().any(|n| n.page >= table.pages.len())
     {

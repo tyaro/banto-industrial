@@ -41,6 +41,10 @@ pub struct FinalSnapshot {
     pub xlsx_error: Option<String>,
     pub changed_at_ms: Option<i64>,
     pub changes: Vec<SourceChange>,
+    /// 計算に使った 1 日の始まりの設定の版（#1628）。[`append`] が今の版と照合するだけで、保存しない。
+    /// 保存済みの版を読んだものは `None` で、そのままでは追記できない。
+    #[serde(skip)]
+    pub day_start_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -158,6 +162,7 @@ async fn read(
             .transpose()
             .map_err(json_error)?
             .unwrap_or_default(),
+        day_start_version: None,
     }))
 }
 
@@ -226,6 +231,17 @@ pub(super) async fn append(
     if previous.map_or(0, |p| p.0) != expected_revision {
         return Err(revision_conflict_error(
             "完成版が更新されました。読み直してください。",
+        ));
+    }
+    // 期間の両端が同じでも途中の区切りが違いうるので、版で比べる（設計書 §3.3）。
+    let day_start_version: Option<i64> =
+        sqlx::query_scalar("SELECT version FROM report_day_start_version")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?;
+    if day_start_version.is_none() || day_start_version != s.day_start_version {
+        return Err(revision_conflict_error(
+            "1 日の始まりの設定が変わりました。完成状況をもう一度確認してください。",
         ));
     }
     if previous.is_some_and(|(_, from, to, offset)| {
@@ -481,6 +497,7 @@ mod tests {
             xlsx_error: None,
             changed_at_ms: None,
             changes: vec![],
+            day_start_version: Some(0),
         }
     }
 
@@ -552,8 +569,13 @@ mod tests {
             append(&pool, &first, 0).await,
             Err(BantoError::NotFound { .. })
         ));
-        assert_eq!(get(&pool, k, 1).await.unwrap(), Some(first.clone()));
-        assert_eq!(latest(&pool, k).await.unwrap(), Some(second));
+        // 1 日の始まりの版は照合だけに使い、保存しない。
+        let stored = |s: &FinalSnapshot| FinalSnapshot {
+            day_start_version: None,
+            ..s.clone()
+        };
+        assert_eq!(get(&pool, k, 1).await.unwrap(), Some(stored(&first)));
+        assert_eq!(latest(&pool, k).await.unwrap(), Some(stored(&second)));
         let rows = list(&pool, k.report_id, 10, 0).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].revision, 2);

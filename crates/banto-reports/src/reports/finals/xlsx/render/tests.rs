@@ -42,6 +42,7 @@ fn snapshot() -> FinalSnapshot {
         xlsx_error: None,
         changed_at_ms: None,
         changes: vec![],
+        day_start_version: None,
     }
 }
 
@@ -239,4 +240,40 @@ fn sheet_names_are_bounded_unique_and_safe() {
         assert!(name.encode_utf16().count() <= 31);
     }
     assert_eq!(names.len(), 13);
+}
+
+/// 1 日の始まりを変える日の長い日報。行が増えても 1 ページに収める設定のまま、最後の行まで刷る。
+#[test]
+fn a_long_day_fits_on_one_page_and_longer_tables_are_refused() {
+    let table = |kind: &str, n: usize| {
+        let mut s = snapshot();
+        s.key.kind = kind.into();
+        if kind == "monthly" {
+            s.key.period = "2026-11".into();
+        }
+        s.table["rows"] = (0..n)
+            .map(|i| match kind {
+                "monthly" => json!({"date":"2026-11-01","weekday":0}),
+                _ => json!({"localHour":i % 24,"localTime":format!("{:02}:30", i % 24),
+                    "localDate":format!("2026-11-{:02}", 1 + i / 24)}),
+            })
+            .collect();
+        let cells: Vec<_> = (0..n).map(|_| json!({"state":"ok","value":1.0})).collect();
+        for page in s.table["pages"].as_array_mut().unwrap() {
+            for item in page["items"].as_array_mut().unwrap() {
+                item["cells"] = json!(cells);
+            }
+        }
+        render(&s)
+    };
+    let bytes = table("daily", MAX_DAILY_ROWS).unwrap();
+    let sheet = xml(&bytes, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("fitToPage=\"1\""));
+    assert!(!sheet.contains("fitToHeight"), "高さも 1 ページ（既定値）");
+    // 見出し 8 行・本体 50 行・末尾 4 行・注記 2 行。
+    assert!(xml(&bytes, "xl/workbook.xml").contains("$A$1:$G$64"));
+    let refused = "完成版のページまたは行数が不正です。";
+    assert_eq!(table("daily", MAX_DAILY_ROWS + 1).unwrap_err(), refused);
+    assert!(table("monthly", 31).is_ok());
+    assert_eq!(table("monthly", 32).unwrap_err(), refused);
 }

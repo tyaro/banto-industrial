@@ -20,6 +20,9 @@
 //! 窓を何度読んでも、グループの鍵と元を合わせた 1 つの窓にする（セッションの中では同じ窓は
 //! 同じ読み分けなので、同じ元の読み先が食い違うことはない）。
 //!
+//! 値を読まずに元だけを記録する窓もある（[`crate::RowsSession::record_sources`]、#1628）。元の選び方は
+//! 比べ直しと同じ（`list_sources`）なので、普通の窓と区別せずに比べられる。
+//!
 //! 補正の集計（historian ③b-2）はまだ読みに配線されていないので記録しない。配線するときは
 //! [`SourceRead`] に補正の印の世代と記録した元を足す（[`SourceRead`] は `tier` で区別する
 //! タグ付きの形なので、種類を足しても今の記録は読める）。
@@ -65,8 +68,9 @@ use banto_tstore::DataPlace;
 use serde::{Deserialize, Serialize};
 
 use crate::archive_decimate::{Budgets, Query};
-use crate::archive_raw::{self, find_gaps, Gap, Routing};
+use crate::archive_raw::{self, find_gaps, FoundManifests, Gap, LoadCache, Routing, TstoreSource};
 use crate::error::TsQueryError;
+use crate::types::RowRange;
 
 /// 帳票の 1 回の計算が実際に使った元（モジュール冒頭「何を記録するか」）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,19 +332,65 @@ async fn current_sources(
 ) -> Result<Vec<UsedSource>, TsQueryError> {
     let (from_ms, to_ms) = (window.start_ms, window.end_ms - 1);
     let (sources, markers) = archive_raw::load(place, root, from_ms, to_ms).await?;
-    let routing = Routing::new(&sources, &markers);
-    let routes = routing.routes(&markers);
-    let gaps: Vec<Vec<Gap>> = window
-        .group_keys
+    list_sources(
+        place,
+        &sources,
+        &markers,
+        &window.group_keys,
+        from_ms,
+        to_ms,
+    )
+    .await
+}
+
+/// [`crate::RowsSession::record_sources`]: 窓 `[start_ms, end_ms)` の元を、値を読まずに記録する。
+pub(crate) async fn record_sources(
+    place: &DataPlace,
+    root: &Arc<dyn ArchiveDir>,
+    loads: &LoadCache,
+    used: &UsedRecorder,
+    group_keys: &[String],
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<(), TsQueryError> {
+    crate::rows::check_input(group_keys, &[], &[RowRange { start_ms, end_ms }], 0)?;
+    let (from_ms, to_ms) = (start_ms, end_ms - 1);
+    let loaded = loads.load(place, root, from_ms, to_ms).await?;
+    let sources = list_sources(
+        place,
+        &loaded.sources,
+        &loaded.markers,
+        group_keys,
+        from_ms,
+        to_ms,
+    )
+    .await?;
+    used.record(start_ms, end_ms, group_keys, sources);
+    Ok(())
+}
+
+/// 集めた元を読み分け、`[from_ms, to_ms]` の `group_keys` の読みに掛かる元の一覧を作る。値は
+/// 読まない（2 段目の Parquet は開かない）。
+async fn list_sources(
+    place: &DataPlace,
+    sources: &[TstoreSource],
+    markers: &FoundManifests,
+    group_keys: &[String],
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<UsedSource>, TsQueryError> {
+    let routing = Routing::new(sources, markers);
+    let routes = routing.routes(markers);
+    let gaps: Vec<Vec<Gap>> = group_keys
         .iter()
-        .map(|g| find_gaps(&routes, &markers, g, from_ms, to_ms))
+        .map(|g| find_gaps(&routes, markers, g, from_ms, to_ms))
         .collect();
-    let mut uses = Vec::with_capacity(window.group_keys.len());
-    for (group_key, gaps) in window.group_keys.iter().zip(&gaps) {
+    let mut uses = Vec::with_capacity(group_keys.len());
+    for (group_key, gaps) in group_keys.iter().zip(&gaps) {
         let query = Query {
             place,
-            sources: &sources,
-            markers: &markers,
+            sources,
+            markers,
             routing: &routing,
             routes: &routes,
             gaps: &[],

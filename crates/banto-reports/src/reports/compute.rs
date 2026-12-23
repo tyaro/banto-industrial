@@ -89,7 +89,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use banto_core::BantoError;
-use banto_tsquery::{Integration, RowRange, RowTag, RowsSession, TagRows, TsQuery, TsQueryError};
+use banto_tsquery::{
+    Integration, RowRange, RowTag, RowsSession, TagRows, TsQuery, TsQueryError, UsedSources,
+};
 use banto_tstore::LocalDate;
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -190,8 +192,47 @@ fn source_days(zone: &dyn LocalZone, from_ms: i64, to_ms: i64) -> Vec<String> {
         .collect()
 }
 
-/// 期間が終わり、掛かる元が全部締め済みか。元の判定は完成版の判定（`finals::archive_gate`）と同じ。
-fn sources_sealed(
+/// 期間の両端の日のうち、期間がその日の一部にしか掛からず、読みにその日の元が出なかった日だけ、
+/// ローカルの 1 日全体の元を値を読まずに記録する（#1628）。08:30 始まりで翌日の記録が 9 時から
+/// しか無い日を、元が無い日と区別するため。元があれば締めと版も普通の窓と同じく確かめられる。
+/// 0 時始まりの期間はどの日もまるごと掛かるので、窓を足さない。
+async fn record_edge_days(
+    session: &RowsSession<'_>,
+    zone: &dyn LocalZone,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<(), TsQueryError> {
+    let used = session.used_sources();
+    let covered = finals::covered_days(&used, from_ms, to_ms);
+    let groups: BTreeSet<String> = finals::period_windows(&used, from_ms, to_ms)
+        .flat_map(|w| w.group_keys.iter().cloned())
+        .collect();
+    let groups: Vec<String> = groups.into_iter().collect();
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let day_of = |at_ms: i64| {
+        LocalDate::from_epoch_ms(at_ms, zone.offset_at_ms(at_ms)).to_days_since_epoch()
+    };
+    for day in BTreeSet::from([day_of(from_ms), day_of(to_ms - 1)]) {
+        let start_ms = local_to_utc_ms(zone, day * DAY_MS);
+        let end_ms = local_to_utc_ms(zone, (day + 1) * DAY_MS);
+        let name = LocalDate::from_epoch_ms(day * DAY_MS, 0).to_yyyymmdd();
+        let whole = from_ms <= start_ms && end_ms <= to_ms;
+        if !whole && !covered.contains(name.as_str()) {
+            session.record_sources(&groups, start_ms, end_ms).await?;
+        }
+    }
+    Ok(())
+}
+
+/// 期間が終わり、`used` の掛かる元が全部締め済みか。元の判定は完成版の判定（`finals::archive_gate`）と同じ。
+fn sealed(used: &UsedSources, days: &[String], from_ms: i64, to_ms: i64, now_ms: i64) -> bool {
+    to_ms <= now_ms && finals::archive_gate(used, days, from_ms, to_ms).is_ok()
+}
+
+/// 表に入れる [`sealed`]。期間の外の記録しか無い端の日の元を確かめられないときは、表は読めているので誤りにせず偽。
+async fn sources_sealed(
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
     from_ms: i64,
@@ -199,13 +240,16 @@ fn sources_sealed(
     now_ms: i64,
 ) -> bool {
     to_ms <= now_ms
-        && finals::archive_gate(
+        && record_edge_days(session, zone, from_ms, to_ms)
+            .await
+            .is_ok()
+        && sealed(
             &session.used_sources(),
             &source_days(zone, from_ms, to_ms),
             from_ms,
             to_ms,
+            now_ms,
         )
-        .is_ok()
 }
 
 // --- 結果の形 -----------------------------------------------------------------
@@ -761,7 +805,7 @@ async fn daily_table(
         utc_offset_ms: zone.offset_at_ms(from_ms),
         day_start: starts.label_on(date),
         day_start_changes: Vec::new(),
-        sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms),
+        sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms).await,
         rows: heads,
         pages,
         notes,
@@ -913,7 +957,7 @@ async fn monthly_table(
         utc_offset_ms: zone.offset_at_ms(from_ms),
         day_start: starts.label_on(dates[0]),
         day_start_changes: starts.changes_within(dates[0], dates[dates.len() - 1]),
-        sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms),
+        sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms).await,
         rows,
         pages,
         notes,
@@ -1036,7 +1080,7 @@ async fn yearly_table(
             utc_offset_ms: zone.offset_at_ms(from_ms),
             day_start: starts.label_on(first),
             day_start_changes: starts.changes_within(first, last),
-            sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms),
+            sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms).await,
             rows,
             pages,
             notes,
@@ -1151,6 +1195,13 @@ async fn compute_pages(
     })
 }
 
+fn read_error(err: TsQueryError) -> ReportComputeError {
+    match err {
+        err @ TsQueryError::Archive { .. } => ReportComputeError::Unreadable(err.to_string()),
+        err => ReportComputeError::Unavailable(err.to_string()),
+    }
+}
+
 async fn checked_rows(
     session: &RowsSession<'_>,
     reads: &[TagRead],
@@ -1158,10 +1209,7 @@ async fn checked_rows(
 ) -> Result<HashMap<i64, TagRows>, ReportComputeError> {
     let read = read_tag_rows(session, reads, ranges)
         .await
-        .map_err(|err| match err {
-            err @ TsQueryError::Archive { .. } => ReportComputeError::Unreadable(err.to_string()),
-            err => ReportComputeError::Unavailable(err.to_string()),
-        })?;
+        .map_err(read_error)?;
     // 読めない元が 1 つでもあれば、件数 0 の項目しか無くても帳票全体を誤りにする（§6.4）。
     let mut unreadable: Vec<String> = Vec::new();
     for (tag_id, tag_rows) in &read {
@@ -1430,10 +1478,12 @@ pub struct Completion {
     /// 途中経過と同じ、丸める前の表・末尾の行・注記。
     pub table: serde_json::Value,
     /// 本体とカウンタのさかのぼりを含む、実際に計算したセッションの元。
-    pub used: banto_tsquery::UsedSources,
+    pub used: UsedSources,
     pub from_ms: i64,
     pub to_ms: i64,
     pub utc_offset_ms: i64,
+    /// 計算に使った 1 日の始まりの設定の版。保存のときに今の版と照合する（#1628）。
+    pub day_start_version: i64,
     /// 期間の UTC の範囲に掛かるローカルの日付（YYYYMMDD、昇順。元のファイルの日付）。1 日の始まりが
     /// 0 時でなければ最後の日の翌日も入る。さかのぼりの日は含めない。
     pub days: Vec<String>,
@@ -1528,8 +1578,7 @@ async fn missing_days(
     Ok(fields)
 }
 
-/// 指定された定義の写しで計算する。途中で定義を読み直さず、全ての読みが終わってから
-/// そのセッションの元を受け取る。読めない元は「記録なし」にせず誤りのまま返す。
+/// 今の 1 日の始まりの設定を読んで [`completion_with`] を呼ぶ。
 pub async fn completion(
     pool: &SqlitePool,
     query: &TsQuery,
@@ -1538,16 +1587,30 @@ pub async fn completion(
     period: &str,
     now_ms: i64,
 ) -> Result<Completion, ReportComputeError> {
+    let starts = load_starts(pool).await?;
+    completion_with(pool, query, zone, &starts, report, period, now_ms).await
+}
+
+/// 指定された定義と 1 日の始まりの設定の写しで計算する。途中で定義を読み直さず、全ての読みが終わってから
+/// そのセッションの元を受け取る。読めない元は「記録なし」にせず誤りのまま返す。
+pub(crate) async fn completion_with(
+    pool: &SqlitePool,
+    query: &TsQuery,
+    zone: &dyn LocalZone,
+    starts: &DayStarts,
+    report: &Report,
+    period: &str,
+    now_ms: i64,
+) -> Result<Completion, ReportComputeError> {
     let dates: Vec<_> = calendar(report, period)?
         .map(|day| LocalDate::from_epoch_ms(day * DAY_MS, 0))
         .collect();
     let first = dates[0];
-    let starts = load_starts(pool).await?;
     let session = query.rows_session();
     let mut hours = Vec::new();
     let (table, pages, from_ms, to_ms, utc_offset_ms, annual_reads) = match report.kind.as_str() {
         KIND_DAILY => {
-            let t = daily_table(pool, &session, zone, &starts, report, first, now_ms).await?;
+            let t = daily_table(pool, &session, zone, starts, report, first, now_ms).await?;
             hours = hour_labels(first, &t.rows);
             (
                 serde_json::to_value(&t),
@@ -1563,7 +1626,7 @@ pub async fn completion(
                 pool,
                 &session,
                 zone,
-                &starts,
+                starts,
                 report,
                 first.year,
                 first.month,
@@ -1581,7 +1644,7 @@ pub async fn completion(
         }
         KIND_YEARLY => {
             let (t, reads) =
-                yearly_table(pool, &session, zone, &starts, report, first.year, now_ms).await?;
+                yearly_table(pool, &session, zone, starts, report, first.year, now_ms).await?;
             (
                 serde_json::to_value(&t),
                 t.pages,
@@ -1593,7 +1656,7 @@ pub async fn completion(
         }
         _ => unreachable!("calendar で検証済み"),
     };
-    let table = table.map_err(|err| ReportComputeError::Unavailable(err.to_string()))?;
+    let mut table = table.map_err(|err| ReportComputeError::Unavailable(err.to_string()))?;
     let unusable = now_ms < to_ms
         || pages
             .iter()
@@ -1601,7 +1664,7 @@ pub async fn completion(
             .flat_map(|i| &i.cells)
             .any(|cell| matches!(cell.state, CellState::Pending | CellState::NotApplicable));
     let mut days = match annual_reads.filter(|_| !unusable) {
-        Some(reads) => missing_days(&session, zone, &starts, report, &reads, &dates).await?,
+        Some(reads) => missing_days(&session, zone, starts, report, &reads, &dates).await?,
         None => Vec::new(),
     }
     .into_iter();
@@ -1636,13 +1699,22 @@ pub async fn completion(
             }
         }
     }
+    // 表の `sourcesSealed` で確かめ済みなら同じ窓になる。確かめられなければ、ここで誤りにする。
+    record_edge_days(&session, zone, from_ms, to_ms)
+        .await
+        .map_err(read_error)?;
+    // 表を作ったときは確かめられず、今は確かめられたのかもしれない。返す元の一覧で決め直す。
+    let used = session.used_sources();
+    let days = source_days(zone, from_ms, to_ms);
+    table["sourcesSealed"] = sealed(&used, &days, from_ms, to_ms, now_ms).into();
     Ok(Completion {
         table,
-        used: session.used_sources(),
+        used,
         from_ms,
         to_ms,
         utc_offset_ms,
-        days: source_days(zone, from_ms, to_ms),
+        day_start_version: starts.version(),
+        days,
         missing: !missing_fields.is_empty(),
         missing_fields,
         unusable,
