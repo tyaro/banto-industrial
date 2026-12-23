@@ -970,6 +970,7 @@ name = "banto-desktop-tray"
 version = "0.1.0"
 dependencies = [
  "banto-exit-once",
+ "serde_json",
  "tauri",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",

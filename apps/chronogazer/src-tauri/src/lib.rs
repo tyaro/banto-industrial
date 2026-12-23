@@ -5724,7 +5724,7 @@ pub fn run() {
             }
         }
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // #392 A2: 2 つ目の起動は既存の窓を前に出し、2 つ目のプロセスは
         // プラグインの setup の中で（下の `setup()`・A1 の排他・DB に触れる前に）
         // 終わる。プラグインは「他のプラグインより先に登録する」決まりなので
@@ -5740,17 +5740,17 @@ pub fn run() {
         // 要求）なら、窓を開かずに確認なしの終了へ（[`tray::request_quit_for_update`]）。
         // `args` は 2 つ目のプロセスの argv（プログラム名を含む）。
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if chronogazer_core::mode_switch::wants_quit_for_update(
-                args.iter().map(String::as_str),
-            ) {
+            if chronogazer_core::mode_switch::wants_quit_for_update(args.iter().map(String::as_str))
+            {
                 tray::request_quit_for_update(app);
             } else {
                 tray::open_main_window(app);
             }
-        }))
-        // #392 A2: トレイの「終了」の確認と、× で隠した初回の通知
-        // （`banto-desktop-tray` が Rust 側から呼ぶ。JS 側の権限は使わない）。
-        .plugin(tauri_plugin_dialog::init())
+        }));
+    // #392 A2: トレイの「終了」の確認と、× で隠した初回の通知
+    // （`banto-desktop-tray` が Rust 側から呼ぶ。JS 側の権限は使わない）。画面の
+    // `window.confirm` を差し替えさせないため、dialog は共通の関数で登録する。
+    banto_desktop_tray::register_dialog(builder)
         .plugin(tauri_plugin_notification::init())
         // #392 B2-4c の後: シェルのライフサイクルの状態機械（トレイの終了の確認の段階・
         // 移り変わり・復旧・終了の扉。`QuitGate` の代わりもこれ）。`setup()` より前に
@@ -5954,6 +5954,28 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    /// `tauri-plugin-dialog` を直接登録すると、画面の `window.confirm` が非同期に
+    /// 差し替えられ、削除などが確認なしで進む（`banto_desktop_tray::register_dialog` の
+    /// モジュールの doc）。
+    #[test]
+    fn dialog_plugin_is_registered_only_through_register_dialog() {
+        let direct = concat!("tauri_plugin_dialog", "::init");
+        let shared = concat!("banto_desktop_tray", "::register_dialog(");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut shared_calls = 0;
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(!path.is_dir(), "サブディレクトリも調べること: {path:?}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains(direct),
+                "{path:?} が {direct} を直接呼んでいる"
+            );
+            shared_calls += text.matches(shared).count();
+        }
+        assert_eq!(shared_calls, 1);
+    }
+
     async fn auth_config_apply_body(
         state: &AppState,
         disabled: bool,
