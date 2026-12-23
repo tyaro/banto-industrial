@@ -18,7 +18,8 @@
 //! Tauri は登録の順に並べたプラグインの init script を、その順で webview に渡す
 //! （`PluginStore::register`・`PluginStore::initialization_script`、`manager/webview.rs` の
 //! `prepare_pending_webview`）。wry もその順で 1 本ずつ登録する。順を間違えた場合は
-//! `confirm` が常に `false` を返す（確認なしで進むことはない）。
+//! `confirm` が常に `false` を返す（確認なしで進むことはない）。固定した `confirm` は、本来の
+//! 関数の結果が真偽値の `true` のときだけ `true` を返す（Promise などと例外は `false`）。
 //!
 //! # 効く範囲
 //!
@@ -72,7 +73,8 @@ mod tests {
         let harness = format!(
             r#"
 const vm = require('node:vm');
-const window = {{ console: {{ error() {{}} }}, asked: [], answer: true, invoked: 0 }};
+const window = {{ asked: [], errors: [], answer: true, invoked: 0 }};
+window.console = {{ error: (m) => void window.errors.push(m) }};
 window.window = window;
 // bind した関数は、本来の関数と同じく toString が [native code] になる。
 window.confirm = ((m) => (window.asked.push(m), window.answer)).bind(null);
@@ -158,8 +160,92 @@ process.stdout.write(String(vm.runInContext({probe}, window)));
         let mut twice = scripts();
         twice.extend(scripts());
         assert_eq!(
-            eval(&twice, "JSON.stringify([confirm('a'), asked])"),
-            r#"[true,["a"]]"#
+            eval(&twice, "JSON.stringify([confirm('a'), asked, errors])"),
+            r#"[true,["a"],[]]"#
         );
+    }
+
+    /// 画面と同じ形の操作。`confirm` の戻り値の型と、操作が走ったかを返す。
+    const GUARDED: &str = "let done = false; \
+         (() => { if (!window.confirm('a')) return; done = true; })(); \
+         JSON.stringify([typeof window.confirm('b'), window.confirm('c'), done])";
+
+    /// `prelude` を先に走らせてから、登録する順の init script を走らせる。
+    fn after(prelude: String) -> Vec<String> {
+        let mut all = vec![prelude];
+        all.extend(scripts());
+        all
+    }
+
+    #[test]
+    fn only_a_boolean_true_goes_ahead() {
+        for body in [
+            "return Promise.resolve(true)",
+            "throw new Error('x')",
+            "return undefined",
+            "return 'Ok'",
+            "return 1",
+        ] {
+            // bind して「本来の関数」に見せる。
+            let prelude = format!("window.confirm = function () {{ {body} }}.bind(null);");
+            assert_eq!(
+                eval(&after(prelude), GUARDED),
+                r#"["boolean",false,false]"#,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_locked_but_writable_confirm_is_repaired() {
+        for function in [
+            "() => Promise.resolve(true)",
+            "(() => Promise.resolve(true)).bind(null)",
+        ] {
+            let prelude = format!(
+                "Object.defineProperty(window, 'confirm', \
+                 {{ configurable: false, writable: true, value: {function} }});"
+            );
+            // 固定する側だけを 2 回走らせる（直した後は書き換え不可なので、後から走る
+            // プラグインの strict mode の代入は例外になる。固定は保たれる）。
+            let pin = scripts().remove(0);
+            let all = [prelude, pin.clone(), pin];
+            assert_eq!(
+                eval(&all, GUARDED),
+                r#"["boolean",false,false]"#,
+                "{function}"
+            );
+            assert_eq!(
+                eval(
+                    &all,
+                    "JSON.stringify([Object.getOwnPropertyDescriptor(window, 'confirm').writable, \
+                     errors.filter((e) => e.includes('cannot be pinned'))])"
+                ),
+                "[false,[]]",
+                "{function}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirm_that_cannot_be_pinned_is_reported() {
+        for shape in [
+            "get: () => () => Promise.resolve(true)",
+            "writable: false, value: () => Promise.resolve(true)",
+        ] {
+            let prelude = format!(
+                "Object.defineProperty(window, 'confirm', {{ configurable: false, {shape} }});"
+            );
+            // 固定する側だけを走らせる（直せない `confirm` への代入は試さない）。
+            assert_eq!(
+                eval(
+                    &[prelude, scripts().remove(0)],
+                    "JSON.stringify([errors, \
+                     Object.getOwnPropertyDescriptor(window, 'alert').configurable])"
+                ),
+                r#"[["window.confirm was locked by someone else and cannot be pinned"],false]"#,
+                "{shape}"
+            );
+        }
     }
 }
