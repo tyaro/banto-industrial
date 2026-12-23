@@ -1,6 +1,6 @@
 # KT-J4125 での Hub・ChronoGazer 24 時間運転
 
-未公開の **alpha.10 検証用**。両セットアップのビルド元は `cd8d3a43`。配布・本番導入や 72 時間の出荷判定は対象外。
+**`0.3.0-alpha.10` の公開前の検証版を使う手順**。両セットアップのビルド元は `cd8d3a43` で、2026-12-24 に公開した `v0.3.0-alpha.10`（`ade36bd4`）とは別のビルド。この検証版での結果は、公開版の受入にはならない。配布・本番導入や 72 時間の出荷判定は対象外。
 
 試験 PC は Windows x64。管理者として開いた 64 ビット版のシェルを使う。資源監視は Windows PowerShell 5.1 と PowerShell 7.7.0 で検証済み。回収には Windows PowerShell 5.1 を使う。回収処理は .NET の `Add-Type` による C# のコンパイルと Windows の `winsqlite3.dll` を利用する。PowerShell の実行ポリシーとコード実行は環境の規定に従い、許可されない場合は中断する。集計は開発 PC の Python 3.11 以上で行う。
 
@@ -44,6 +44,24 @@ $export = 'C:\KT-Soak\export-01'
 `Get-Service -Name BantoHub,ChronoGazer` で両方が `Running` であることを確認する。各製品の設定とログで実際の保存先を確認し、§1 の既定パスと異なる場合は実際のフルパスに置き換える。**サービス切替後に両製品とも 2 分以上暖機**し、各製品で 16 点の値・品質と 1 秒周期の記録、日別 DB の作成を確認する。測定前に遅延の境界（ms）を決める。収集予定の基準時刻とグループ ID は製品ごとに控える。
 
 管理者権限でタスクが参照するため、キットは他の一般ユーザーが書き込めないローカル固定ドライブの専用フォルダーへコピーし、ハッシュ照合後にそこで実行する。共有フォルダーから直接起動しない。
+
+**起動前に、タスクが使う Windows PowerShell 5.1 の実行ポリシーを確かめる。** PowerShell 7 とは設定が別で、起動用のシェルで動いてもタスク側では拒否されることがある。
+
+```powershell
+& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command 'Get-ExecutionPolicy -List'
+```
+
+`MachinePolicy`・`UserPolicy`・`Process`・`CurrentUser`・`LocalMachine` の順に見て、最初の `Undefined` 以外の値が有効になる。`RemoteSigned` ならそのまま次へ進む。すべて `Undefined` のとき（Windows クライアントの既定は `Restricted`）か、`CurrentUser`・`LocalMachine` の値が `Restricted` のときは、タスクからスクリプトを起動できない。`Start-SoakTask.ps1` は実行ポリシーを変えないので、**環境の規定で許され、管理者の承認を得た場合だけ**、同じフォルダーに起動用のコピーを作り、このタスクの引数にだけ `-ExecutionPolicy RemoteSigned` を足す。PC の設定と、ハッシュを照合した元のファイルは変えない。
+
+```powershell
+$from = '-NoProfile -NonInteractive -WindowStyle Hidden -File'
+$source = [IO.File]::ReadAllText("$PWD\Start-SoakTask.ps1")
+if (($source -split [regex]::Escape($from)).Count -ne 2) { throw '置き換える箇所が 1 つではありません。' }
+$to = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File'
+[IO.File]::WriteAllText("$PWD\Start-SoakTask-RemoteSigned.ps1", $source.Replace($from, $to), [Text.UTF8Encoding]::new($true))
+```
+
+この場合は、次の起動でコピーのほうを実行し、コピーを使ったことと承認者を試験の記録に残す。`MachinePolicy`・`UserPolicy` の値は引数では変えられず、`AllSigned` の環境では未署名のキットを使えない。どちらも規定を回避せず中断する。
 
 ```powershell
 .\Start-SoakTask.ps1 -HubService BantoHub -ChronoService ChronoGazer `
