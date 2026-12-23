@@ -763,6 +763,49 @@ describe('hybridData — ライブの点（まとめる必要の無い細かさ�
 		}
 	});
 
+	describe('格子にまとめるときの末尾の欠測', () => {
+		const w = 10 * S;
+		const grid = (samples: LiveSample[], nowMs: number) => draw(samples, { binMs: w, nowMs });
+		const value = (d: number): LiveSample => ({ tMs: T0 + d, value: 1 });
+		const none = (d: number, mark?: true): LiveSample => ({ tMs: T0 + d, value: null, mark });
+		const bands = (s: TrendSeries, endMs: number) =>
+			bitSpans(s.bins, s.binMs, id, { startMs: T0, endMs });
+
+		it('最後の格子は、末尾に続く null の最初の時刻で値・カーソル・帯が切れる', () => {
+			// 欠測の始まりの印と、印でない bad の null が続く場合。
+			for (const tail of [[none(S, true)], [none(S), none(2 * S)]]) {
+				const s = grid([value(0), ...tail], T0 + 5 * S);
+				expect(s.binMs).toBe(w);
+				expect(s.bins).toEqual([
+					{ tMs: T0, min: 1, max: 1 },
+					{ tMs: T0 + S, min: null, max: null }
+				]);
+				expect(at(s, T0 + S - 1)).toMatchObject({ min: 1 });
+				missingAt(s, T0 + S);
+				missingAt(s, T0 + 5 * S - 1);
+				expect(bands(s, T0 + 5 * S)).toEqual([{ x: T0, width: S, state: 'true' }]);
+			}
+		});
+
+		it('次の観測が同じ格子に来たら、格子の終わりまで戻る', () => {
+			const s = grid([value(0), none(S, true), value(6 * S)], T0 + 7 * S);
+			expect(s.bins).toEqual([{ tMs: T0, min: 1, max: 1 }]);
+			expect(at(s, T0 + S)).not.toBeNull();
+			expect(at(s, T0 + w - 1)).not.toBeNull();
+		});
+
+		it('途中の格子の欠測は集約に表れない', () => {
+			const s = grid([value(0), none(S, true), value(12 * S)], T0 + 13 * S);
+			expect(at(s, T0 + w - 1)).toMatchObject({ min: 1, max: 1 });
+		});
+
+		it('値が続く末尾は、格子の終わりまで', () => {
+			const s = grid([value(0), value(S)], T0 + 5 * S);
+			expect(s.bins).toEqual([{ tMs: T0, min: 1, max: 1 }]);
+			expect(bands(s, T0 + w)).toEqual([{ x: T0, width: w, state: 'true' }]);
+		});
+	});
+
 	it('間隔が LIVE_GAP_RATIO 倍までつながり、超えたら 1 間隔分で切れる', () => {
 		const limit = LIVE_GAP_RATIO * S;
 		const two = (gap: number) => draw([T0, T0 + gap].map((tMs) => ({ tMs, value: 1 })));

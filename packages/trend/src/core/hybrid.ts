@@ -22,7 +22,8 @@
  *     「水平 → 垂直」の段になる）。
  *   - **格子**: それ以外は、エポックに揃えた基の幅の格子で最小・最大にまとめる。最初の区間だけ
  *     `tMs = liveFrom` で始める（格子の途中から）。`null` のサンプルは値に数えず、値が 1 つも無い区間は
- *     欠測（null）。サンプルが 1 つも無い格子は出さない。
+ *     欠測（null）。サンプルが 1 つも無い格子は出さない。途中の格子の中の一部の欠測は、最小・最大の
+ *     集約には表れない（履歴の区間と同じ）。末尾の欠測だけは、下の規則の本当の終わりで切る。
  *   サンプル間隔は利用側が渡す（収集周期・ポーリングの間隔）。渡さなければバッファの直近の間隔の
  *   中央値で見積もる。
  * - 出力の系列の `binMs` は 1 本なので、基の幅と、いちばん長い区間（始まりから本当の終わりまで）の長い方に
@@ -60,7 +61,9 @@
  *   終わり（先頭の途中区間も同じ）。
  * - ライブの最後の区間: 点なら、出力の終わりまでが同じ倍率以下の間は出力の終わりまで（次がまだ届いて
  *   いないだけ）、超えたら `tMs + サンプル間隔`（古い値で線を伸ばさない）。格子なら格子の終わりで、次の
- *   格子にサンプルが届くまでカーソルの値だけが「—」になる。
+ *   格子にサンプルが届くまでカーソルの値だけが「—」になる。ただし最後の格子に値があり、最後のサンプルが
+ *   null（`liveObserve` の印でも bad でも）なら、末尾に続く null の最初の時刻まで（格子の終わりは
+ *   超えない）。同じ格子に次の値が届けば、格子の終わりに戻る。
  * 欠測の区間（元から値の無い区間）の後には入れない（もう切れている）。つなぎ目は、読み直した区間の
  * 本当の終わり = `liveFrom` = 最初のライブの区間の始まりなので欠測は入らず、両側に値があれば線は
  * つながる。
@@ -145,6 +148,8 @@ interface LiveCell {
 	bin: Bin;
 	first: LiveSample;
 	last: LiveSample;
+	/** 末尾に続く値の無いサンプルの最初の時刻。最後のサンプルに値があれば null。 */
+	nullFromMs: number | null;
 }
 
 function liveCells(samples: readonly LiveSample[], liveFrom: number, binMs: number): LiveCell[] {
@@ -155,13 +160,15 @@ function liveCells(samples: readonly LiveSample[], liveFrom: number, binMs: numb
 		if (!fin(s.tMs) || s.tMs < liveFrom) continue;
 		const start = Math.max(liveFrom, Math.floor(s.tMs / binMs) * binMs);
 		if (!cur || cur.bin.tMs !== start) {
-			cur = { bin: { tMs: start, min: null, max: null }, first: s, last: s };
+			cur = { bin: { tMs: start, min: null, max: null }, first: s, last: s, nullFromMs: null };
 			out.push(cur);
 		}
 		cur.last = s;
 		const { bin } = cur;
 		const v = s.value;
-		if (fin(v)) {
+		if (!fin(v)) cur.nullFromMs ??= s.tMs;
+		else {
+			cur.nullFromMs = null;
 			bin.min = bin.min === null ? v : Math.min(bin.min, v);
 			bin.max = bin.max === null ? v : Math.max(bin.max, v);
 		}
@@ -261,9 +268,10 @@ const liveJoins = (a: LiveSample, b: LiveSample, intervalMs: number | undefined)
 /** リングバッファを格子でまとめた区間と本当の終わり。 */
 function liveGridSpans(lp: ActiveLive, w: number, intervalMs: number | undefined): BinSpan[] {
 	const cells = liveCells(lp.samples, lp.liveFrom, w);
-	return cells.map(({ bin, last }, i) => {
+	return cells.map(({ bin, last, nullFromMs }, i) => {
 		const cellEnd = Math.floor(bin.tMs / w) * w + w;
 		const next = cells[i + 1];
+		if (!next && nullFromMs !== null) return { bin, endMs: Math.min(cellEnd, nullFromMs) };
 		const joins = next && liveJoins(last, next.first, intervalMs);
 		return { bin, endMs: joins ? Math.max(cellEnd, next.bin.tMs) : cellEnd };
 	});
