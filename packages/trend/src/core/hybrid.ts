@@ -12,16 +12,23 @@
  *   その区間は欠測（min・max とも null）にして線を切る**。履歴のまま残すと `liveFrom` 以後の値を
  *   二重に数え（§8 の (4)）、落とすと線が区間 1 つぶん飛ぶうえ縦軸もずれる。読み直しは 200 ms ほどで
  *   届くので、一瞬の切れ目のほうが害が小さい。
- * - リングバッファの値は、エポックに揃えた幅 `liveBinMs` の格子で最小・最大にまとめる。最初の区間だけ
- *   `tMs = liveFrom` で始める（格子の途中から）。`null` のサンプルは値に数えず、値が 1 つも無い区間は
- *   欠測（null）。サンプルが 1 つも無い格子は出さない（下の規則で欠測の区間が入って線が切れる）。
- * - 幅 `liveBinMs` は、履歴の系列の `binMs`（無ければ利用側が渡す `binMs`）を、サンプル間隔の 1.5 倍
- *   以上になるまで整数倍に広げたもの。サンプル間隔ちょうどの幅だと、間隔のゆらぎで値の無い格子が
- *   できて線が細切れになるため（間隔が幅未満なら、幅 ≥ 1.5 × 間隔のどの区間にも値が入る）。
+ * - リングバッファの値の出し方は、基の幅（履歴の系列の `binMs`。無ければ利用側が渡す `binMs`）と
+ *   サンプル間隔で決める:
+ *   - **点**: 基の幅がサンプル間隔の 1.5 倍に満たない（まとめる必要が無い細かさ）なら、サンプル 1 つを
+ *     1 区間（始まり `tMs` = サンプルの時刻、最小 = 最大 = 値、`null` は欠測）で出す。描く x は履歴の
+ *     区間と同じく区間の中央（`geometry.ts` の `binCenterMs`）で、サンプルの時刻そのものではない。
+ *     最後の区間は今まで伸びるので、次のサンプルが来るまで最後の点の x は動く。短い時間窓の履歴も実際の
+ *     サンプルの点で返るので、開き直したときと同じ形になる（幅を広げてまとめると、値が単調に動くだけで
+ *     「水平 → 垂直」の段になる）。
+ *   - **格子**: それ以外は、エポックに揃えた基の幅の格子で最小・最大にまとめる。最初の区間だけ
+ *     `tMs = liveFrom` で始める（格子の途中から）。`null` のサンプルは値に数えず、値が 1 つも無い区間は
+ *     欠測（null）。サンプルが 1 つも無い格子は出さない。途中の格子の中の一部の欠測は、最小・最大の
+ *     集約には表れない（履歴の区間と同じ）。末尾の欠測だけは、下の規則の本当の終わりで切る。
  *   サンプル間隔は利用側が渡す（収集周期・ポーリングの間隔）。渡さなければバッファの直近の間隔の
  *   中央値で見積もる。
- * - 出力の系列の `binMs` は、リングバッファがあるペンでは `liveBinMs`（履歴の幅以上）、無いペンでは
- *   履歴の `binMs`。描画とカーソルは区間の終わりを `binEndMs`（`min(tMs + binMs, 次の tMs)`）で決める。
+ * - 出力の系列の `binMs` は 1 本なので、基の幅と、いちばん長い区間（始まりから本当の終わりまで）の長い方に
+ *   する。描画とカーソルは区間の終わりを `binEndMs`（`min(tMs + binMs, 次の tMs)`）で決めるので、短い区間は
+ *   次の区間か、下の規則の欠測で切れる。リングバッファの無いペンは履歴の `binMs`。
  * - 出力の `range` は 1 本: 始まりは履歴の取得範囲の始まりと各ペンの `liveFrom` の早い方、終わりは
  *   履歴の取得範囲の終わり・`nowMs`・最新のサンプルの直後の遅い方（`nowMs` はリングバッファを持つ
  *   ペンがあるときだけ使う。履歴だけなら取得範囲のまま）。履歴が無い（読み出し中・失敗）ときは
@@ -46,11 +53,17 @@
  *   取得範囲の終わりが `liveFrom` 以後なら `liveFrom` まで。取得範囲の終わりが手前なら、読んでいない
  *   時刻なので延ばさない。
  * - 境界の区間（読み直し、またはまだで欠測）: `liveFrom`。
- * - ライブの区間: その格子の終わり（`floor(tMs / w) * w + w`）。先頭の途中区間（`tMs = liveFrom`）も
- *   その格子の終わりで、次の値のある格子までは欠測。
- * - ライブの最後の区間も格子の終わり。新しい格子にまだサンプルが届いていない間は、その格子（`nowMs`
- *   まで）が欠測になる。線の点は区間の中央なので描画は変わらず、カーソルの値だけが「—」になる
- *   （値の無い時刻なので正しい。次のサンプルで埋まる）。
+ * - ライブの区間は、次の区間までの隣り合うサンプルの両方に値があり、間隔がサンプル間隔の
+ *   `LIVE_GAP_RATIO` 倍以下なら、次の区間の始まりまで（収集とポーリングのずれで 1 つ飛んでも切らない）。
+ *   利用側はこの倍率を超えた間を途切れとして履歴で描き直すので、切れたまま残る穴ができない。
+ *   `liveObserve` の欠測の始まりの印は値の無いサンプルなので、倍率以内でもそこで切れる。
+ *   つながらないときは、点なら `tMs + サンプル間隔`（次のサンプルを超えない）、格子ならその格子の
+ *   終わり（先頭の途中区間も同じ）。
+ * - ライブの最後の区間: 点なら、出力の終わりまでが同じ倍率以下の間は出力の終わりまで（次がまだ届いて
+ *   いないだけ）、超えたら `tMs + サンプル間隔`（古い値で線を伸ばさない）。格子なら格子の終わりで、次の
+ *   格子にサンプルが届くまでカーソルの値だけが「—」になる。ただし最後の格子に値があり、最後のサンプルが
+ *   null（`liveObserve` の印でも bad でも）なら、末尾に続く null の最初の時刻まで（格子の終わりは
+ *   超えない）。同じ格子に次の値が届けば、格子の終わりに戻る。
  * 欠測の区間（元から値の無い区間）の後には入れない（もう切れている）。つなぎ目は、読み直した区間の
  * 本当の終わり = `liveFrom` = 最初のライブの区間の始まりなので欠測は入らず、両側に値があれば線は
  * つながる。
@@ -64,6 +77,13 @@ import type { Bin } from './pens';
 import type { TimeRange } from './range';
 
 const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+
+/**
+ * ライブの隣り合うサンプルの間隔が、サンプル間隔の何倍までなら続きとみなすか。周期の揃わない収集と
+ * ポーリングでは 1 つ飛んで約 2 倍になるので、その遅れの余裕を足した。利用側が途切れを知らせる
+ * 基準（`liveBreak`）も同じ値を使う（別の値だと、線が切れたのに履歴で埋まらない穴ができる）。
+ */
+export const LIVE_GAP_RATIO = 3;
 
 /** つなぎ合わせの材料。 */
 export interface HybridSources {
@@ -112,7 +132,8 @@ export function estimateIntervalMs(samples: readonly LiveSample[]): number | und
 }
 
 /**
- * リングバッファをまとめる幅。`baseBinMs` をサンプル間隔の 1.5 倍以上になるまで整数倍に広げる。
+ * 値の無い格子ができない幅。`hybridData` は、これが `baseBinMs` のままなら格子でまとめ、広がるなら
+ * サンプルを点のまま出す。`baseBinMs` をサンプル間隔の 1.5 倍以上になるまで整数倍に広げる。
  * 間隔が無効なら `baseBinMs` のまま。`baseBinMs` が無効なら間隔の 1.5 倍（それも無ければ 1000）。
  */
 export function liveBinMs(baseBinMs: number, sampleIntervalMs?: number): number {
@@ -122,28 +143,45 @@ export function liveBinMs(baseBinMs: number, sampleIntervalMs?: number): number 
 	return baseBinMs * Math.max(1, Math.ceil((iv * 1.5) / baseBinMs - 1e-9));
 }
 
+/** 格子の区間と、その中の最初・最後のサンプル。 */
+interface LiveCell {
+	bin: Bin;
+	first: LiveSample;
+	last: LiveSample;
+	/** 末尾に続く値の無いサンプルの最初の時刻。最後のサンプルに値があれば null。 */
+	nullFromMs: number | null;
+}
+
+function liveCells(samples: readonly LiveSample[], liveFrom: number, binMs: number): LiveCell[] {
+	const out: LiveCell[] = [];
+	if (!(fin(binMs) && binMs > 0)) return out;
+	let cur: LiveCell | null = null;
+	for (const s of samples) {
+		if (!fin(s.tMs) || s.tMs < liveFrom) continue;
+		const start = Math.max(liveFrom, Math.floor(s.tMs / binMs) * binMs);
+		if (!cur || cur.bin.tMs !== start) {
+			cur = { bin: { tMs: start, min: null, max: null }, first: s, last: s, nullFromMs: null };
+			out.push(cur);
+		}
+		cur.last = s;
+		const { bin } = cur;
+		const v = s.value;
+		if (!fin(v)) cur.nullFromMs ??= s.tMs;
+		else {
+			cur.nullFromMs = null;
+			bin.min = bin.min === null ? v : Math.min(bin.min, v);
+			bin.max = bin.max === null ? v : Math.max(bin.max, v);
+		}
+	}
+	return out;
+}
+
 /**
  * サンプルを幅 `binMs` の格子（エポックに揃える）で最小・最大にまとめる。`liveFrom` より前の
  * サンプルは捨て、最初の区間は `liveFrom` で始める。値の無い区間は欠測、サンプルの無い格子は出さない。
  */
 export function liveBins(samples: readonly LiveSample[], liveFrom: number, binMs: number): Bin[] {
-	const out: Bin[] = [];
-	if (!(fin(binMs) && binMs > 0)) return out;
-	let cur: Bin | null = null;
-	for (const s of samples) {
-		if (!fin(s.tMs) || s.tMs < liveFrom) continue;
-		const start = Math.max(liveFrom, Math.floor(s.tMs / binMs) * binMs);
-		if (!cur || cur.tMs !== start) {
-			cur = { tMs: start, min: null, max: null };
-			out.push(cur);
-		}
-		const v = s.value;
-		if (fin(v)) {
-			cur.min = cur.min === null ? v : Math.min(cur.min, v);
-			cur.max = cur.max === null ? v : Math.max(cur.max, v);
-		}
-	}
-	return out;
+	return liveCells(samples, liveFrom, binMs).map((c) => c.bin);
 }
 
 /** 区間と、その区間が本当に値を持つ範囲の終わり（排他）。 */
@@ -223,11 +261,44 @@ function splitHistory(
 	return { before, straddle: null };
 }
 
-function activeLive(live: LiveBuffers, penId: string): (LivePen & { liveFrom: number }) | null {
+/** 隣り合うサンプルを続きとみなせるか（冒頭の規則）。 */
+const liveJoins = (a: LiveSample, b: LiveSample, intervalMs: number | undefined): boolean =>
+	fin(a.value) && fin(b.value) && fin(intervalMs) && b.tMs - a.tMs <= intervalMs * LIVE_GAP_RATIO;
+
+/** リングバッファを格子でまとめた区間と本当の終わり。 */
+function liveGridSpans(lp: ActiveLive, w: number, intervalMs: number | undefined): BinSpan[] {
+	const cells = liveCells(lp.samples, lp.liveFrom, w);
+	return cells.map(({ bin, last, nullFromMs }, i) => {
+		const cellEnd = Math.floor(bin.tMs / w) * w + w;
+		const next = cells[i + 1];
+		if (!next && nullFromMs !== null) return { bin, endMs: Math.min(cellEnd, nullFromMs) };
+		const joins = next && liveJoins(last, next.first, intervalMs);
+		return { bin, endMs: joins ? Math.max(cellEnd, next.bin.tMs) : cellEnd };
+	});
+}
+
+/** リングバッファのサンプルを点のまま出した区間と本当の終わり。`rangeEndMs` は出力の終わり。 */
+function livePointSpans(lp: ActiveLive, intervalMs: number, rangeEndMs: number): BinSpan[] {
+	const samples = lp.samples.filter((s) => fin(s.tMs) && s.tMs >= lp.liveFrom);
+	return samples.map((s, i) => {
+		const value = fin(s.value) ? s.value : null;
+		const next = samples[i + 1];
+		const joins = next
+			? liveJoins(s, next, intervalMs)
+			: rangeEndMs - s.tMs <= intervalMs * LIVE_GAP_RATIO;
+		const nextMs = next?.tMs ?? rangeEndMs;
+		return {
+			bin: { tMs: s.tMs, min: value, max: value },
+			endMs: joins ? nextMs : Math.min(s.tMs + intervalMs, nextMs)
+		};
+	});
+}
+
+type ActiveLive = LivePen & { liveFrom: number };
+
+function activeLive(live: LiveBuffers, penId: string): ActiveLive | null {
 	const p = live[penId];
-	return p && fin(p.liveFrom) && p.samples.length > 0
-		? (p as LivePen & { liveFrom: number })
-		: null;
+	return p && fin(p.liveFrom) && p.samples.length > 0 ? (p as ActiveLive) : null;
 }
 
 /** 境界の区間の一覧（ペンごと 0〜1 個）。 */
@@ -307,6 +378,16 @@ export function hybridData(input: HybridInput): TrendData | null {
 	let startMs = history ? history.range.startMs : Infinity;
 	let endMs = history ? history.range.endMs : -Infinity;
 	let anyLive = false;
+	for (const penId of penIds) {
+		const lp = activeLive(live, penId);
+		if (!lp) continue;
+		anyLive = true;
+		startMs = Math.min(startMs, lp.liveFrom);
+		endMs = Math.max(endMs, lp.samples[lp.samples.length - 1].tMs + 1);
+	}
+	if (!history && !anyLive) return null;
+	if (anyLive && fin(input.nowMs)) endMs = Math.max(endMs, input.nowMs);
+	if (!(startMs < endMs)) return null;
 
 	for (const penId of penIds) {
 		const hs = history?.series[penId];
@@ -316,14 +397,14 @@ export function hybridData(input: HybridInput): TrendData | null {
 				spans[penId] = { spans: historySpans(hs, history.range.endMs), binMs: hs.binMs };
 			continue;
 		}
-		anyLive = true;
-		startMs = Math.min(startMs, lp.liveFrom);
-		endMs = Math.max(endMs, lp.samples[lp.samples.length - 1].tMs + 1);
 		const base = hs && fin(hs.binMs) && hs.binMs > 0 ? hs.binMs : input.binMs;
 		const interval = input.sampleIntervalMs?.[penId] ?? estimateIntervalMs(lp.samples);
 		const w = liveBinMs(base, interval);
+		const asPoints = fin(interval) && interval > 0 && w !== base;
+		const liveSpans = asPoints
+			? livePointSpans(lp, interval, endMs)
+			: liveGridSpans(lp, w, interval);
 		const out: BinSpan[] = [];
-		const bins = liveBins(lp.samples, lp.liveFrom, w);
 		if (hs && history) {
 			const { before, straddle } = splitHistory(hs, history.range.endMs, lp.liveFrom);
 			out.push(...before);
@@ -336,20 +417,21 @@ export function hybridData(input: HybridInput): TrendData | null {
 				const last = before[before.length - 1];
 				const joins =
 					history.range.endMs >= lp.liveFrom &&
-					bins.length > 0 &&
-					hasValue(bins[0]) &&
+					liveSpans.length > 0 &&
+					hasValue(liveSpans[0].bin) &&
 					hasValue(last.bin) &&
 					isContinuous(hs, last.bin.tMs, lp.liveFrom);
 				out[out.length - 1] = { bin: last.bin, endMs: joins ? lp.liveFrom : last.baseEndMs };
 			}
 		}
-		for (const b of bins) out.push({ bin: b, endMs: Math.floor(b.tMs / w) * w + w });
-		spans[penId] = { spans: out, binMs: w };
+		out.push(...liveSpans);
+		const binMs = out.reduce(
+			(m, sp) => (hasValue(sp.bin) ? Math.max(m, sp.endMs - sp.bin.tMs) : m),
+			asPoints ? (fin(base) && base > 0 ? base : interval) : w
+		);
+		spans[penId] = { spans: out, binMs };
 	}
 
-	if (!history && !anyLive) return null;
-	if (anyLive && fin(input.nowMs)) endMs = Math.max(endMs, input.nowMs);
-	if (!(startMs < endMs)) return null;
 	const series: Record<string, TrendSeries> = {};
 	for (const [penId, s] of Object.entries(spans))
 		series[penId] = { bins: withTrueEnds(s.spans, endMs), binMs: s.binMs };

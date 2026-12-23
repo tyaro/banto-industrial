@@ -264,6 +264,172 @@ describe('TrendFeed', () => {
 		expect(again[1].params.toMs).toBe(NOW + 33_100 - 1);
 	});
 
+	describe('画面の処理が止まって観測の間が空いたとき', () => {
+		/** 開いて履歴を読み、`NOW + 5 秒` まで毎秒書き足したところ。 */
+		async function opened() {
+			const { fetch, calls } = controllableFetch();
+			const feed = newFeed(fetch);
+			const add = async (sec: number, waitMs = 1000) => {
+				feed.sync(config(), NOW + sec * 1000, {}, [sec]);
+				await vi.advanceTimersByTimeAsync(waitMs);
+			};
+			const answer = async (untilSec: number) => {
+				const points: [number, number][] = [];
+				for (let s = -60; s <= untilSec; s++) points.push([NOW + s * 1000, s]);
+				historyCalls(calls)
+					.at(-1)!
+					.resolve(ready({ series: [series(7, 1000, points)] }));
+				await vi.advanceTimersByTimeAsync(0);
+			};
+			for (let s = 0; s <= 5; s++) await add(s);
+			await answer(2);
+			expect(historyCalls(calls)).toHaveLength(1);
+			return { feed, calls, add, answer };
+		}
+		const holes = (feed: TrendFeed, fromMs: number, toMs: number) =>
+			(feed.data?.series[PEN]?.bins ?? []).filter(
+				(b) => b.min === null && b.tMs >= fromMs && b.tMs < toMs
+			);
+
+		it('30 秒止まった後の最初の書き足しで途切れ、履歴を 1 回読み直して穴が埋まる', async () => {
+			const { feed, calls, add, answer } = await opened();
+			await add(35);
+			expect(feed.live[PEN]?.liveFrom).toBe(NOW + 35_000);
+			for (let s = 36; s <= 40; s++) await add(s);
+			expect(historyCalls(calls)).toHaveLength(2);
+			await answer(37);
+			expect(holes(feed, NOW, NOW + 40_000)).toEqual([]);
+			for (let s = 41; s <= 60; s++) await add(s);
+			expect(historyCalls(calls)).toHaveLength(2);
+		});
+
+		it('許容内の遅れ（間隔の 3 倍まで）では途切れず、読み直さない', async () => {
+			const { feed, calls, add } = await opened();
+			for (const s of [8, 9, 11, 14, 17, 18]) await add(s, 3000);
+			expect(feed.live[PEN]?.liveFrom).toBe(NOW);
+			expect(historyCalls(calls)).toHaveLength(1);
+			expect(holes(feed, NOW, NOW + 18_000)).toEqual([]);
+		});
+
+		it('読み直しに失敗しても繰り返さない', async () => {
+			const { calls, add } = await opened();
+			for (let s = 35; s <= 39; s++) await add(s);
+			expect(historyCalls(calls)).toHaveLength(2);
+			historyCalls(calls)[1].resolve({ state: 'unavailable' });
+			for (let s = 40; s <= 70; s++) await add(s);
+			expect(historyCalls(calls)).toHaveLength(2);
+		});
+
+		it('いつも遅い環境では実際の間隔に合わせ、途切れと読み直しを繰り返さない', async () => {
+			const { feed, calls, add } = await opened();
+			for (let i = 1; i <= 40; i++) await add(5 + i * 4, 4000);
+			expect(feed.sampleIntervalMs[PEN]).toBe(4000);
+			expect(historyCalls(calls).length).toBeLessThanOrEqual(3);
+			expect(feed.live[PEN]?.samples.length).toBeGreaterThan(30);
+		});
+	});
+
+	it('観測の時刻に置き、同じ観測は 1 点。古いまま届かなくなったら線を伸ばさない', () => {
+		const feed = newFeed(controllableFetch().fetch);
+		const cfg = config({ sampleIntervalMs: [10_000] });
+		for (let s = 0; s <= 25; s++) {
+			const observed = NOW - 3000 + Math.floor(s / 10) * 10_000;
+			feed.sync(cfg, NOW + s * 1000, {}, [Math.floor(s / 10)], [observed]);
+		}
+		expect(feed.live[PEN]?.samples).toEqual([
+			{ tMs: NOW - 3000, value: 0 },
+			{ tMs: NOW + 7000, value: 1 },
+			{ tMs: NOW + 17_000, value: 2 }
+		]);
+		// 品質が stale になっても観測の時刻は同じまま。最後の観測の 1 間隔後で切れる。
+		feed.sync(cfg, NOW + 60_000, {}, [null], [NOW + 17_000]);
+		expect(feed.data?.series[PEN]?.bins.at(-1)).toEqual({
+			tMs: NOW + 27_000,
+			min: null,
+			max: null
+		});
+	});
+
+	describe('収集の時計が戻ったとき', () => {
+		const at = (sec: number) => NOW + sec * 1000;
+		/** 開いて 6 分たち、時計が 5 分戻ったところ。`obs` は観測の時刻（秒）。 */
+		async function rewound() {
+			const { fetch, calls } = controllableFetch();
+			const feed = newFeed(fetch);
+			const cfg = config({ penTagIds: [7, 8], sampleIntervalMs: [1000, 1000] });
+			const other = trendPenId(1, 8);
+			const add = async (sec: number, obs: number, obsOther = obs) => {
+				feed.sync(cfg, at(sec), {}, [obs, obsOther], [at(obs), at(obsOther)]);
+				await vi.advanceTimersByTimeAsync(1000);
+			};
+			for (let s = 0; s <= 360; s++) await add(s, s);
+			expect(historyCalls(calls)).toHaveLength(1);
+			return { feed, calls, add, other };
+		}
+
+		it('5 分戻って毎秒届くと、すぐ点が増え、読み直しは 1 回', async () => {
+			const { feed, calls, add, other } = await rewound();
+			// 表示の時計は戻らない。もう 1 本のペンは 1 回遅れて戻る。
+			await add(360, 61, 360);
+			for (let i = 1; i <= 30; i++) await add(360, 61 + i);
+			expect(feed.live[PEN]?.liveFrom).toBe(at(61));
+			expect(feed.live[PEN]?.samples).toHaveLength(31);
+			expect(feed.live[other]?.samples).toHaveLength(30);
+			expect(feed.data?.series[PEN]?.bins.some((b) => b.tMs === at(91) && b.min === 91)).toBe(true);
+			expect(historyCalls(calls)).toHaveLength(2);
+		});
+
+		it('戻った時刻が追いつく前に途切れても、履歴を読み直す', async () => {
+			const { feed, calls, add } = await rewound();
+			for (let i = 0; i <= 5; i++) await add(360, 61 + i);
+			expect(historyCalls(calls)).toHaveLength(2);
+			for (let i = 0; i <= 5; i++) await add(360, 100 + i);
+			expect(feed.live[PEN]?.liveFrom).toBe(at(100));
+			expect(historyCalls(calls)).toHaveLength(3);
+		});
+	});
+
+	describe('同じ観測の時刻のまま古くなったとき', () => {
+		const at = (ms: number) => NOW + ms;
+		const binAt = (feed: TrendFeed, tMs: number) =>
+			feed.data?.series[PEN]?.bins.findLast((b) => b.tMs <= tMs);
+
+		it.each([
+			{ name: '収集 1 秒・ポーリング 5 秒', poll: 5000, staleAt: 5000, back: 9900 },
+			{ name: '収集 1 秒・ポーリング 1 秒', poll: 1000, staleAt: 2600, back: 2900 }
+		])('$name: 収集周期の分だけ値を持ち、復帰してもつながない', async ({ poll, staleAt, back }) => {
+			const { fetch, calls } = controllableFetch();
+			const feed = newFeed(fetch);
+			const cfg = config({ sampleIntervalMs: [poll], collectPeriodMs: [1000] });
+			feed.sync(cfg, at(0), {}, [1], [at(0)]);
+			feed.sync(cfg, at(staleAt), {}, [null], [at(0)]);
+			feed.sync(cfg, at(staleAt + 10), {}, [null], [at(0)]);
+			expect(binAt(feed, at(999))).toMatchObject({ min: 1 });
+			expect(binAt(feed, at(1000))).toEqual({ tMs: at(1000), min: null, max: null });
+			expect(binAt(feed, at(staleAt))).toMatchObject({ min: null });
+
+			feed.sync(cfg, at(back + 100), {}, [2], [at(back)]);
+			expect(feed.live[PEN]?.liveFrom).toBe(at(0));
+			expect(binAt(feed, at(back - 1))).toMatchObject({ tMs: at(1000), min: null });
+			expect(binAt(feed, at(back + 50))).toMatchObject({ min: 2 });
+			await vi.advanceTimersByTimeAsync(GRACE + DEBOUNCE);
+			expect(historyCalls(calls)).toHaveLength(1);
+		});
+
+		it('応答からタグが消えたときも同じで、戻った後の観測を捨てない', () => {
+			const feed = newFeed(controllableFetch().fetch);
+			const cfg = config({ sampleIntervalMs: [10_000], collectPeriodMs: [10_000] });
+			feed.sync(cfg, at(5000), {}, [1], [at(0)]);
+			feed.sync(cfg, at(12_000), {}, [null], [null]);
+			feed.sync(cfg, at(13_000), {}, [2], [at(11_000)]);
+			expect(feed.live[PEN]?.samples.map((s) => [s.tMs - NOW, s.value])).toEqual([
+				[0, 1],
+				[10_000, null],
+				[11_000, 2]
+			]);
+		});
+	});
+
 	it('liveFrom より前へパンして読み済みなら、現在値が届いても同じ履歴を読み直さない', async () => {
 		const { fetch, calls } = controllableFetch();
 		const feed = newFeed(fetch);

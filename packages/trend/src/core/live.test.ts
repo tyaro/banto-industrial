@@ -6,6 +6,8 @@ import {
 	liveAppendAll,
 	liveBreak,
 	liveBreakAll,
+	liveObserve,
+	lastObservation,
 	liveRetainMs,
 	type LivePen
 } from './live';
@@ -110,6 +112,55 @@ describe('liveAppend', () => {
 		// cutoff = 2 分。先頭の null（2 分）を捨てて 3 分から。
 		expect(p.liveFrom).toBe(3 * M);
 		expect(p.samples.map((s) => s.tMs)).toEqual([3 * M, 12 * M]);
+	});
+});
+
+describe('liveObserve', () => {
+	const S = 1000;
+	const observe = (p: LivePen | undefined, tMs: number, value: number | null, nowMs = tMs) =>
+		liveObserve(p, { tMs, value }, { ...opts, nowMs, holdMs: S });
+	const two = observe(observe(undefined, 10 * S, 1), 11 * S, 2);
+	const mark = (tMs: number) => ({ tMs, value: null, mark: true });
+
+	it('同じ観測は 1 点。同じ時刻で値が違えば新しい値に置き換える', () => {
+		expect(observe(two, 11 * S, 2, 13 * S)).toBe(two);
+		expect(observe(two, 11 * S, 5).samples).toEqual([
+			{ tMs: 10 * S, value: 1 },
+			{ tMs: 11 * S, value: 5 }
+		]);
+	});
+
+	it('時刻が戻ったら途切れとし、戻った時刻から始め直す', () => {
+		const back = observe(two, 4 * S, 7, 12 * S);
+		expect(back).toEqual({ liveFrom: 4 * S, samples: [{ tMs: 4 * S, value: 7 }] });
+		expect(observe(back, 5 * S, 8, 12 * S).samples).toHaveLength(2);
+		expect(observe(two, 4 * S, null, 12 * S)).toBe(EMPTY_LIVE_PEN);
+	});
+
+	it('同じ時刻のまま null になったら、観測の時刻 + 収集周期から欠測（1 回だけ）', () => {
+		expect(observe(two, 11 * S, null, 12 * S - 1)).toBe(two);
+		const stale = observe(two, 11 * S, null, 14 * S);
+		expect(stale.samples.at(-1)).toEqual(mark(12 * S));
+		expect(lastObservation(stale)).toEqual({ tMs: 11 * S, value: 2 });
+		expect(observe(stale, 11 * S, null, 20 * S)).toBe(stale);
+	});
+
+	it('欠測の印は観測ではない: 次の観測を捨てず、逆行とも取り違えない', () => {
+		const stale = observe(two, 11 * S, null, 14 * S);
+		expect(observe(stale, 13 * S, 3).samples.slice(1)).toEqual([
+			{ tMs: 11 * S, value: 2 },
+			mark(12 * S),
+			{ tMs: 13 * S, value: 3 }
+		]);
+		// 印と同じか、印より前（間が収集周期以内）の観測なら印を外す。
+		for (const tMs of [12 * S, 12 * S - 5]) {
+			const next = observe(stale, tMs, 3, 14 * S);
+			expect(next.liveFrom).toBe(10 * S);
+			expect(next.samples.slice(1)).toEqual([
+				{ tMs: 11 * S, value: 2 },
+				{ tMs, value: 3 }
+			]);
+		}
 	});
 });
 

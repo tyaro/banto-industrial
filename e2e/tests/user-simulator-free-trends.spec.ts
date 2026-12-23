@@ -349,6 +349,15 @@ test.describe.serial('chronogazer 自由トレンドの画面（#1207・#1231 PR
 		let frozen: string;
 		try {
 			await expect(windowPicker).toBeDisabled();
+			// 「メモを取得中」の行が出た分だけグラフが低くなる。描き直しが済んでから線を読む。
+			await expect(page.getByText('印刷用のメモを取得中です')).toBeVisible();
+			await expect
+				.poll(() =>
+					plot.evaluate(
+						(el) => el.clientHeight - Number(el.querySelector('svg')?.getAttribute('height'))
+					)
+				)
+				.toBe(0);
 			frozen = (await line.getAttribute('d')) ?? '';
 			await plot.press('ArrowLeft');
 			await page.waitForResponse('**/api/collect/values*', { timeout: 5000 });

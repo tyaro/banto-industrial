@@ -8,7 +8,8 @@
  *   基準に端末の単調な経過時間で進める。受け取るまでは `null` で、トレンドを作らない。時計は
  *   サーバー全体のものなので、対象（グループ・自由トレンド）を替えても残す。
  * - **途切れ**: 読み取りの失敗（連続失敗が増えた）・収集の停止・タブが隠れた間は
- *   `breakLive()` でリングバッファに途切れを知らせる。
+ *   `breakLive()` でリングバッファに途切れを知らせる。これらに当たらずに画面の処理が止まった間
+ *   （確認の窓・PC のスリープ）は、`TrendFeed` が観測の間隔で見つける。
  * - **対象の切り替え**: 前の対象の線は、新しい対象の値が来る前でも捨てる。
  *
  * 画面は `$effect` の中で依存する値を読み、`untrack` の中から [`LiveTrend.update`] を呼ぶ。
@@ -90,11 +91,14 @@ export class LiveTrend {
 				sampleIntervalMs: penTagIds.map(
 					(tagId) => Math.max(input.collectPeriodOf(tagId) ?? 0, periodMs ?? 0) || null
 				),
+				collectPeriodMs: penTagIds.map((tagId) => input.collectPeriodOf(tagId)),
 				...(input.unitOf ? { penUnits: penTagIds.map((tagId) => input.unitOf?.(tagId)) } : {})
 			},
 			now,
 			current.values,
-			views.map((view) => view.value)
+			views.map((view) => view.value),
+			// 観測の時刻（履歴の行の時刻と同じ）。応答のキーは `tag:<id>`（`groupPenViews`）。
+			penTagIds.map((tagId) => current.values?.[`tag:${tagId}`]?.ptimeMs ?? null)
 		);
 	}
 

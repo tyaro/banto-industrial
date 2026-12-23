@@ -28,12 +28,16 @@
  *
  * - サンプルの `ptimeMs`（読みに行った時刻）を時計にすると、表示中のタグがすべて収集周期
  *   60 秒のとき `ptimeMs` が 60 秒間止まり、毎分線が切れた（PR #543 のオーナーレビュー P2）。
- *   応答の時刻はサンプルの古さに関係しないので、good のサンプルは常に「サーバーの今」に書かれる。
+ *   応答の時刻はサンプルの古さに関係しない。
  * - **サーバーの時刻を受け取るまでは時計が無い**（`null`）。そのあいだリングバッファに書かず、
  *   履歴も要求しない（端末の時計で書くと、後から来たサーバーの時刻が「過去」に見えて捨てられる。
  *   PR #543 のレビュー P2）。
- * - 読み取りの失敗・収集の停止・タブが隠れた間は、リングバッファに途切れを知らせる
- *   （`liveBreakAll`。その範囲は履歴で描く）。`bad` / `stale` の値は `null`（欠測）のサンプル。
+ * - サンプルの時刻は**観測の時刻**（`ptimeMs`。履歴の行の時刻と同じ）で、時計とは別。同じ観測を
+ *   何度読んでも 1 点なので、収集周期がポーリングより長いタグも、履歴から描いたときと同じ形になる。
+ * - 読み取りの失敗・収集の停止・タブが隠れた間・観測の間が空いたとき（[`observeCadence`]）・観測の
+ *   時刻が戻ったときは、リングバッファに途切れを知らせる（その範囲は履歴で描く）。`bad` / `stale` の
+ *   値は `null`（欠測）のサンプル。時刻が同じまま `stale` になったら、観測の時刻 + 収集周期から欠測
+ *   （`liveObserve`）。
  *
  * ## 管理線（#1207・#1231 PR 7）
  *
@@ -45,6 +49,7 @@ import {
 	followRange,
 	isAtNow,
 	isValidRange,
+	LIVE_GAP_RATIO,
 	type TimeRange,
 	type TrendData
 } from '@banto-industrial/trend';
@@ -223,10 +228,66 @@ export function rangeChangeFollow(state: FollowState, next: TimeRange, nowMs: nu
 	return { following: false, widthMs: next.endMs - next.startMs, view: next };
 }
 
+/** 観測の間隔の様子を見る回数（連続してこの回数で切り替える）。 */
+export const CADENCE_STREAK = 3;
+
+/**
+ * ペン 1 本の観測の届き方。`slowMs` は、設定の間隔より遅い届き方が続いたときの実際の間隔
+ * （普段は `null`）。`streak` は切り替えの条件が続いた回数、`minGapMs` はその間の最短の間隔。
+ */
+export interface LiveCadence {
+	slowMs: number | null;
+	streak: number;
+	minGapMs: number;
+}
+
+export const NORMAL_CADENCE: LiveCadence = { slowMs: null, streak: 0, minGapMs: Infinity };
+
+/**
+ * 新しい観測が前の観測から `gapMs` 空いて届いたとき、途切れ（`stalled`。画面の処理が止まった・
+ * PC のスリープなど）とみなすか（純関数）。限界は線をつなぐ限界と同じ間隔の [`LIVE_GAP_RATIO`] 倍で、
+ * 線が切れる間は必ず途切れとして履歴で描き直す。
+ *
+ * 通信や収集がいつも遅い環境で、途切れと履歴の読み直しを観測のたびに繰り返さないよう、超えるのが
+ * [`CADENCE_STREAK`] 回続いたら実際の間隔を使う。元の速さに戻ったら（同じ回数続いたら）設定の間隔に
+ * 戻し、遅い間につないだ部分を履歴で描き直すため途切れとする。
+ */
+export function observeCadence(
+	cadence: LiveCadence,
+	gapMs: number,
+	intervalMs: number
+): { cadence: LiveCadence; stalled: boolean } {
+	const within = gapMs <= intervalMs * LIVE_GAP_RATIO;
+	if (cadence.slowMs === null) {
+		if (within) return { cadence: NORMAL_CADENCE, stalled: false };
+		const streak = cadence.streak + 1;
+		const minGapMs = Math.min(cadence.minGapMs, gapMs);
+		if (streak < CADENCE_STREAK)
+			return { cadence: { slowMs: null, streak, minGapMs }, stalled: true };
+		return {
+			cadence: { slowMs: minGapMs, streak: 0, minGapMs: Infinity },
+			stalled: gapMs > minGapMs * LIVE_GAP_RATIO
+		};
+	}
+	const streak = within ? cadence.streak + 1 : 0;
+	if (streak >= CADENCE_STREAK) return { cadence: NORMAL_CADENCE, stalled: true };
+	return { cadence: { ...cadence, streak }, stalled: gapMs > cadence.slowMs * LIVE_GAP_RATIO };
+}
+
 /** 最後に出した履歴の要求（範囲と区間の幅）。 */
 export interface HistoryRequested {
 	range: TimeRange;
 	binMs: number;
+	/**
+	 * ペンの並びどおりの、要求のときの最後の観測の時刻（無ければ `null`）。収集の時計が戻った間は
+	 * 表示の右端より前で、範囲の終わりまで読めたとはみなさない。
+	 */
+	observedMs?: readonly (number | null)[];
+}
+
+/** 要求した履歴で、そのペンの記録を読めているとみなせる終わり。 */
+export function historyCoveredTo(requested: HistoryRequested, penIndex: number): number {
+	return Math.min(requested.range.endMs, requested.observedMs?.[penIndex] ?? Infinity);
 }
 
 /**
@@ -239,8 +300,8 @@ export interface HistoryRequested {
  * 1. まだ要求していない。
  * 2. 区間の幅が変わった（拡大・縮小・描画域の幅）。リングバッファのまとめ方も履歴の幅で決まるため。
  * 3. 表示範囲の左端が、最後に要求した範囲の外にある（左へパン・縮小、追従で窓 1 つぶん進んだ）。
- * 4. あるペンの `liveFrom` が要求した範囲の終わりより後で、表示範囲の中にある（途切れの後に
- *    書き直し始めた。その間は履歴に記録があるかもしれない）。
+ * 4. あるペンの `liveFrom` が読めた終わり（[`historyCoveredTo`]）より後で、表示範囲の中にある
+ *    （途切れの後に書き直し始めた。その間は履歴に記録があるかもしれない）。
  * 5. 追従を止めている間は、履歴で描く部分の終わりが要求した範囲の終わりより後。
  */
 export function needsHistoryReload(input: {
@@ -262,7 +323,8 @@ export function needsHistoryReload(input: {
 	if (view.startMs < requested.range.startMs || view.startMs >= requested.range.endMs) return true;
 	if (
 		liveFroms.some(
-			(f) => f !== null && f > requested.range.endMs && f > view.startMs && f < view.endMs
+			(f, i) =>
+				f !== null && f > historyCoveredTo(requested, i) && f > view.startMs && f < view.endMs
 		)
 	) {
 		return true;

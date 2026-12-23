@@ -829,6 +829,15 @@ test.describe.serial('chronogazer 監視画面（R1-D の D-1・D-2）', () => {
 			const list = (await response.json()) as NamedRow[];
 			await route.fulfill({ response, json: list.filter((g) => names.includes(g.name)) });
 		});
+		// 値は桁数を固定する（ランプは伸び続け、札のある項目が折り返すかが実行の時刻で変わる）。
+		await page.route('**/api/collect/values*', async (route) => {
+			const response = await route.fetch();
+			const json = await response.json();
+			for (const sample of Object.values<{ value: number | null } | null>(json.data ?? {})) {
+				if (sample !== null && sample.value !== null) sample.value = 12345;
+			}
+			await route.fulfill({ response, json });
+		});
 		const started = await page.request.post('/api/collect/start', { headers });
 		expect(started.ok(), `POST /api/collect/start が ${started.status()}`).toBe(true);
 		try {
@@ -861,7 +870,7 @@ test.describe.serial('chronogazer 監視画面（R1-D の D-1・D-2）', () => {
 			const items = trend.getByRole('list', { name: 'ペン' }).getByRole('listitem');
 			await expect(items).toHaveCount(2);
 			for (const index of [0, 1]) {
-				await expect(items.nth(index).locator('.value')).toHaveText(/^\d+$/, { timeout: 20_000 });
+				await expect(items.nth(index).locator('.value')).toHaveText('12345', { timeout: 20_000 });
 			}
 			const [plotBox, first, second] = [
 				await box(plot),
@@ -872,13 +881,16 @@ test.describe.serial('chronogazer 監視画面（R1-D の D-1・D-2）', () => {
 			expect(second.x).toBe(first.x);
 			expect(second.y).toBeGreaterThanOrEqual(first.y + first.height);
 
-			// 1 項目は 2 行で、カーソルを置いても高さは変わらない。見出しと項目の左端はそろう。
+			// 札の無い項目は 2 行（しきい値の札は、並ばなければ行を足す。設計書 §9.2）。どちらも
+			// カーソルを置いても高さは変わらない。見出しと項目の左端はそろう。
 			const heights = async () => [
 				(await box(items.nth(0))).height,
 				(await box(items.nth(1))).height
 			];
 			const idle = await heights();
-			expect(Math.max(...idle)).toBeLessThan(60);
+			await expect(items.nth(0).locator('.level')).toHaveCount(0);
+			await expect(items.nth(1).locator('.level')).toBeVisible();
+			expect(idle[0]).toBeLessThan(60);
 			await plot.hover();
 			await expect(items.nth(0).getByText('カーソル')).toBeVisible();
 			expect(await heights()).toEqual(idle);
@@ -914,6 +926,7 @@ test.describe.serial('chronogazer 監視画面（R1-D の D-1・D-2）', () => {
 			await expect(tab(GROUP_1)).toBeVisible();
 		} finally {
 			await page.emulateMedia({ media: null });
+			await page.unroute('**/api/collect/values*');
 			await page.unroute('**/api/display-groups');
 		}
 	});

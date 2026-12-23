@@ -7,7 +7,8 @@
  *   時刻、途切れた（`liveBreak`）後は、その後の最初の値の時刻。途切れより前のサンプルは捨てる
  *   （その範囲は履歴で描く）。始まりを待っている間（`liveFrom` が null）の `null` のサンプルは
  *   捨てる（何も知らない時刻を欠測として描かず、履歴に任せる）。
- * - 時刻が前のサンプル以下のもの（重複・巻き戻り）は捨てる。
+ * - `liveAppend` は、時刻が前のサンプル以下のもの（重複・巻き戻り）を捨てる。サンプルが観測の時刻に
+ *   あり、同じ観測を何度も読む利用側は `liveObserve` を使う（同じ時刻の更新と時計の逆行を扱う）。
  * - 長さは利用側が渡す保持時間 `retainMs`（設計では追従の窓の 2 倍か 30 分の長い方。
  *   `liveRetainMs`）。最新のサンプルの時刻から測る。
  *
@@ -27,6 +28,8 @@
 export interface LiveSample {
 	tMs: number;
 	value: number | null;
+	/** `liveObserve` が足した欠測の始まりの印（`value` は null）。観測ではない。 */
+	mark?: true;
 }
 
 /** ペン 1 本のリングバッファ。`samples` は `tMs` の昇順で、すべて `liveFrom` 以後。 */
@@ -100,6 +103,60 @@ export function liveAppend(
 	const cutoff = sample.tMs - retainMs;
 	const keep = samples.findIndex((s) => s.tMs >= cutoff);
 	return normalize(samples.slice(keep));
+}
+
+/** 最後の観測（欠測の始まりの印は数えない）。 */
+export function lastObservation(pen: LivePen | undefined): LiveSample | undefined {
+	const samples = pen?.samples ?? [];
+	const last = samples[samples.length - 1];
+	return last?.mark ? samples[samples.length - 2] : last;
+}
+
+export interface LiveObserveOptions extends LiveOptions {
+	/** 今（観測の時刻と同じ時計）。 */
+	nowMs: number;
+	/** 観測 1 つが値を持つ長さ（収集周期）。履歴の区間の幅と同じ。 */
+	holdMs: number;
+}
+
+/**
+ * 観測を 1 つ読んだ結果を書き足す。`sample.tMs` は観測の時刻で、同じ観測を何度読んでもよい。
+ *
+ * - 新しい時刻: 書き足す（`liveAppend`）。
+ * - 前の時刻（時計の逆行）: 途切れとし、その時刻から始め直す。
+ * - 同じ時刻で値が違う: 新しい値に置き換える（記録も新しい書込みを優先する）。
+ * - 同じ時刻で値が null になった（古くなった）: 値は観測の時刻 + `holdMs` まで（履歴の区間の終わりと
+ *   同じ）とし、そこに欠測の始まりの印を置く。まだその時刻でなければ何もしない。印は、次の観測が
+ *   来ても残る（届いていないと分かっている間をつながない）。
+ */
+export function liveObserve(
+	pen: LivePen | undefined,
+	sample: LiveSample,
+	options: LiveObserveOptions
+): LivePen {
+	const cur = pen ?? EMPTY_LIVE_PEN;
+	if (!fin(sample.tMs)) return cur;
+	const last = lastObservation(cur);
+	if (!last) return liveAppend(cur, sample, options);
+	if (sample.tMs < last.tMs) return liveAppend(EMPTY_LIVE_PEN, sample, options);
+	const marked = cur.samples[cur.samples.length - 1] !== last;
+	if (sample.tMs > last.tMs) {
+		// 印より前の観測が後から届いたら、印は要らない（間が `holdMs` 以内）。
+		const covers = marked && cur.samples[cur.samples.length - 1].tMs >= sample.tMs;
+		return liveAppend(
+			covers ? { liveFrom: cur.liveFrom, samples: cur.samples.slice(0, -1) } : cur,
+			sample,
+			options
+		);
+	}
+	if (fin(sample.value)) {
+		if (sample.value === last.value) return cur;
+		const next = { tMs: last.tMs, value: sample.value };
+		return { liveFrom: cur.liveFrom, samples: cur.samples.map((s) => (s === last ? next : s)) };
+	}
+	const tMs = last.tMs + options.holdMs;
+	if (marked || last.value === null || !(options.holdMs > 0 && tMs <= options.nowMs)) return cur;
+	return { liveFrom: cur.liveFrom, samples: [...cur.samples, { tMs, value: null, mark: true }] };
 }
 
 /**
