@@ -311,6 +311,12 @@ async fn a_key_cannot_enter_the_routes_that_do_not_take_keys() {
         ("GET", "/api/ui-settings/theme", None),
         ("GET", "/api/events", None),
         ("POST", "/api/report-finals", Some(json!({}))),
+        (
+            "POST",
+            "/api/report-day-starts",
+            Some(json!({"applyFrom": "2026-12-24", "time": "08:30", "expectedRevision": 0})),
+        ),
+        ("DELETE", "/api/report-day-starts/2026-12-24", None),
         ("GET", "/api/report-print", None),
         ("GET", "/api/alarm-feed", None),
         ("PUT", "/api/alarm-feed", Some(json!({}))),

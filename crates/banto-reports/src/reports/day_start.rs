@@ -11,15 +11,16 @@
 //!   表を正しい表として返してしまうため。
 //!
 //! - 完成版の保存は、計算に使った版を書き込みのトランザクションの中で照合する（§3.3）。
-//!
-//! 設定を変える口はまだ無い（設計書 §9）。
+//! - 設定を読む・足す・取り消す口は [`settings`]。
 
 use banto_core::BantoError;
 use banto_tstore::LocalDate;
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use super::compute::{local_to_utc_ms, parse_report_date, LocalZone, DAY_MS};
+
+pub mod settings;
 
 const MINUTE_MS: i64 = 60_000;
 /// 1 日の始まりに使える時刻の上限（23:59）。
@@ -46,12 +47,17 @@ pub struct DayStartChange {
 impl DayStarts {
     /// 設定 DB から版と並びを読む。
     pub async fn load(pool: &SqlitePool) -> Result<Self, BantoError> {
+        Self::load_on(&mut *pool.acquire().await.map_err(super::storage)?).await
+    }
+
+    /// [`DayStarts::load`] を、呼び出し側のトランザクションの中で行う。
+    async fn load_on(conn: &mut SqliteConnection) -> Result<Self, BantoError> {
         let rows: Vec<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT v.version, s.apply_from, s.start_minute
              FROM report_day_start_version v LEFT JOIN report_day_starts s ON 1
              ORDER BY s.apply_from",
         )
-        .fetch_all(pool)
+        .fetch_all(conn)
         .await
         .map_err(super::storage)?;
         let broken = |what: &str| BantoError::Storage(format!("1 日の始まりの設定が不正: {what}"));
@@ -59,11 +65,7 @@ impl DayStarts {
         let mut starts = Vec::new();
         for (_, date, minute) in rows {
             let Some(date) = date else { continue };
-            // `parse_report_date` は形だけを見るので、暦に無い日（2 月 30 日など）は往復で確かめる。
-            let from = parse_report_date(&date)
-                .ok()
-                .filter(|d| LocalDate::from_epoch_ms(d.to_days_since_epoch() * DAY_MS, 0) == *d)
-                .ok_or_else(|| broken(&format!("適用開始日 {date}")))?;
+            let from = parse_date(&date).ok_or_else(|| broken(&format!("適用開始日 {date}")))?;
             let minute = minute
                 .filter(|m| (0..=MAX_MINUTE).contains(m))
                 .ok_or_else(|| broken(&format!("{date} の時刻 {minute:?}")))?;
@@ -75,6 +77,11 @@ impl DayStarts {
     /// 設定の版。変えるたびに 1 増える。
     pub fn version(&self) -> i64 {
         self.version
+    }
+
+    /// `date` を適用開始日とする行があるか。
+    fn has(&self, date: LocalDate) -> bool {
+        self.starts.iter().any(|(from, _)| *from == date)
     }
 
     /// `date` に有効な時刻（0 時からの分）。
@@ -134,6 +141,14 @@ impl DayStarts {
         }
         changes
     }
+}
+
+/// `YYYY-MM-DD` を読む。`parse_report_date` は形だけを見るので、暦に無い日（2 月 30 日など）は
+/// 往復で確かめる。
+fn parse_date(raw: &str) -> Option<LocalDate> {
+    parse_report_date(raw)
+        .ok()
+        .filter(|d| LocalDate::from_epoch_ms(d.to_days_since_epoch() * DAY_MS, 0) == *d)
 }
 
 /// 0 時からの分を `HH:MM` にする。

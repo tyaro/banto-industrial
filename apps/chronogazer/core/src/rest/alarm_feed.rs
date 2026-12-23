@@ -22,7 +22,8 @@ use serde_json::Value;
 
 pub const RESOURCE: &str = "alarm_feed";
 
-fn authorize(session: &FreeTrendActor) -> Result<(), BantoError> {
+/// 管理者のログインのセッションか（`report_day_starts` も使う）。
+pub(super) fn authorize(session: &FreeTrendActor) -> Result<(), BantoError> {
     match session {
         FreeTrendActor::Account {
             role: Role::Admin, ..

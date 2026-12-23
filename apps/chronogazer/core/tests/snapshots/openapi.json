@@ -2753,6 +2753,63 @@
         ],
         "type": "object"
       },
+      "ReportDayStart": {
+        "properties": {
+          "applyFrom": {
+            "type": "string"
+          },
+          "changedAtMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "changedBy": {
+            "type": "string"
+          },
+          "time": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "applyFrom",
+          "time",
+          "changedBy",
+          "changedAtMs"
+        ],
+        "type": "object"
+      },
+      "ReportDayStartSettings": {
+        "properties": {
+          "earliestApplyFrom": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "starts": {
+            "items": {
+              "$ref": "#/components/schemas/ReportDayStart"
+            },
+            "type": "array"
+          },
+          "today": {
+            "type": "string"
+          },
+          "todayTime": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "starts",
+          "today",
+          "todayTime"
+        ],
+        "type": "object"
+      },
       "ReportDuplicatePayload": {
         "properties": {
           "name": {
@@ -5314,6 +5371,39 @@
         "summary": "PLC 接続の更新",
         "tags": [
           "plc-connections"
+        ]
+      }
+    },
+    "/api/report-day-starts": {
+      "get": {
+        "description": "日報・月報・年報に共通の 1 日の始まりの設定。適用開始日と時刻の一覧、今の版、今日の時刻、追加で選べる最も早い適用開始日を返す。どの適用開始日よりも前の日は 00:00。読み取り（`read` キーで足りる）。変更は管理者のログインだけで、API キーではできない。",
+        "operationId": "report_day_starts_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportDayStartSettings"
+                }
+              }
+            },
+            "description": "1 日の始まりの設定"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "帳票の 1 日の始まりの設定",
+        "tags": [
+          "reports"
         ]
       }
     },
