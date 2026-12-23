@@ -2,6 +2,7 @@
 //! 拒否）。検証の総当たりは `crate::reports` のテスト。
 
 use crate::reports::test_support::fixture_on;
+use crate::rest::actor::{api_key_gate, ApiKeyGate};
 use crate::rest::tests::router_with_role_tokens_and_pool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -43,6 +44,22 @@ async fn send(
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
     (status, value)
+}
+
+/// `api_router` と同じキーの照合の層を被せ、`read` だけのキーを発行して返す。
+async fn with_read_key(
+    router: Router,
+    pool: sqlx::SqlitePool,
+    audit: crate::audit::AuditLogService,
+) -> (Router, String) {
+    let api_keys = crate::api_keys::ApiKeysService::new(pool);
+    let issued = api_keys
+        .issue("reader", vec!["read".to_string()], None)
+        .await
+        .expect("issue");
+    let gate = ApiKeyGate { api_keys, audit };
+    let router = router.layer(axum::middleware::from_fn_with_state(gate, api_key_gate));
+    (router, issued.key)
 }
 
 /// `audit_log` の (action, result, origin, detail) を古い順に。
@@ -345,12 +362,14 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
         crate::test_support::drivers(),
     )
     .with_fixed_report_clock_for_test();
+    let audit = crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone()));
     let router = super::reports_router(
         ReportService::new(pool.clone()),
         collect,
-        crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone())),
+        audit.clone(),
         auth,
     );
+    let (router, key) = with_read_key(router, pool.clone(), audit).await;
     let body = json!({
         "name": "日報1",
         "kind": "daily",
@@ -359,6 +378,14 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
     let (status, created) = send(&router, "POST", "/api/reports", &editor, Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let path = format!("/api/reports/{}/daily?date=2026-12-01", created["id"]);
+
+    // 日付の誤りの 422 には `code` が無い。
+    let bad = format!("/api/reports/{}/daily?date=2026-13-01", created["id"]);
+    for token in [&viewer, &key] {
+        let (status, err) = send(&router, "GET", &bad, token, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert!(err.get("code").is_none(), "{err}");
+    }
 
     // 記録の無い日: 200、欄は全部 noRecord。
     let (status, table) = send(&router, "GET", &path, &viewer, None).await;
@@ -429,11 +456,19 @@ async fn daily_route_tells_no_record_from_an_unreadable_source() {
     }
     assert!(removed > 0, "欠けさせる成果物がある");
 
-    let (status, err) = send(&router, "GET", &path, &viewer, None).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
-    assert_eq!(err["field_errors"][0]["field"], "date");
-    assert_eq!(err["field_errors"][0]["message"], REPORT_UNREADABLE_MESSAGE);
-    assert!(err.get("pages").is_none(), "表は返さない: {err}");
+    for token in [&viewer, &key] {
+        let (status, err) = send(&router, "GET", &path, token, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        // 本文はこれで全部（表は返さない）。
+        assert_eq!(
+            err,
+            json!({
+                "kind": "validation",
+                "field_errors": [{ "field": "date", "message": REPORT_UNREADABLE_MESSAGE }],
+                "code": "source_unreadable",
+            })
+        );
+    }
     pool.close().await;
 }
 
@@ -619,12 +654,14 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
         crate::test_support::drivers(),
     )
     .with_fixed_report_clock_for_test();
+    let audit = crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone()));
     let router = super::reports_router(
         ReportService::new(pool.clone()),
         collect,
-        crate::audit::AuditLogService::new(crate::db::Db::Sqlite(pool.clone())),
+        audit.clone(),
         auth,
     );
+    let (router, key) = with_read_key(router, pool.clone(), audit).await;
     let mut ids = Vec::new();
     for kind in ["monthly", "yearly"] {
         let body = json!({
@@ -644,6 +681,20 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
         ),
         (format!("/api/reports/{}/yearly?year=2026", ids[1]), "year"),
     ];
+
+    // 月・年の誤り、日報の口に月報（日報でない）の 422 には `code` が無い。
+    for bad in [
+        format!("/api/reports/{}/monthly?month=2026-13", ids[0]),
+        format!("/api/reports/{}/yearly?year=abc", ids[1]),
+        format!("/api/reports/{}/daily?date=2026-12-01", ids[0]),
+    ] {
+        for token in [&viewer, &key] {
+            let (status, err) = send(&router, "GET", &bad, token, None).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {err}");
+            assert_eq!(err["kind"], "validation", "{bad}: {err}");
+            assert!(err.get("code").is_none(), "{bad}: {err}");
+        }
+    }
 
     // 記録の無い期間: 200。固定の今（2026-12-08 12:00 JST）から決まる通りに、月報は 1〜8 日が
     // noRecord・9 日以降が pending、年報は 4〜12 月が noRecord・1〜3 月が pending。
@@ -730,14 +781,21 @@ async fn monthly_and_yearly_routes_tell_no_record_from_an_unreadable_source() {
     assert!(removed > 0, "欠けさせる成果物がある");
 
     for (path, field) in &cases {
-        let (status, err) = send(&router, "GET", path, &viewer, None).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {err}");
-        assert_eq!(err["field_errors"][0]["field"], *field, "{path}");
-        assert_eq!(
-            err["field_errors"][0]["message"], REPORT_UNREADABLE_PERIOD_MESSAGE,
-            "{path}"
-        );
-        assert!(err.get("pages").is_none(), "表は返さない: {err}");
+        for token in [&viewer, &key] {
+            let (status, err) = send(&router, "GET", path, token, None).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {err}");
+            assert_eq!(
+                err,
+                json!({
+                    "kind": "validation",
+                    "field_errors": [
+                        { "field": field, "message": REPORT_UNREADABLE_PERIOD_MESSAGE }
+                    ],
+                    "code": "source_unreadable",
+                }),
+                "{path}"
+            );
+        }
     }
     pool.close().await;
 }

@@ -25,6 +25,25 @@ use sqlx::SqlitePool;
 use super::history::{run_long_read, LongReadStop, HISTORY_LONG_READ_TIMEOUT};
 use super::CollectorService;
 
+/// 日報・月報・年報の読み出しの誤り。REST が締めた日の元を読めない 422 を型で見分けて
+/// 本文に印を足すためのもの（#1628、設計書 §7）。画面の口（Tauri）は [`BantoError`] へ
+/// 変えて返すので、形は変わらない。
+#[derive(Debug)]
+pub enum ReportReadError {
+    /// 締めた日の元（2 段目）を読めない。中身は利用者へ返す 422。
+    SourceUnreadable(BantoError),
+    /// そのほかの誤り。
+    Other(BantoError),
+}
+
+impl From<ReportReadError> for BantoError {
+    fn from(err: ReportReadError) -> Self {
+        match err {
+            ReportReadError::SourceUnreadable(err) | ReportReadError::Other(err) => err,
+        }
+    }
+}
+
 impl CollectorService {
     /// 帳票の計算に渡す今（UTC ms）とタイムゾーン。本番は [`super::server_now_ms`] と
     /// [`SystemZone`]。試験は [`Self::with_report_clock_for_test`] で固定する。
@@ -64,7 +83,7 @@ impl CollectorService {
         &self,
         report_id: i64,
         date: LocalDate,
-    ) -> Result<DailyReportTable, BantoError> {
+    ) -> Result<DailyReportTable, ReportReadError> {
         let (now_ms, zone) = self.report_clock();
         self.run_report(
             "帳票の日報",
@@ -84,7 +103,7 @@ impl CollectorService {
         report_id: i64,
         year: i32,
         month: u32,
-    ) -> Result<MonthlyReportTable, BantoError> {
+    ) -> Result<MonthlyReportTable, ReportReadError> {
         let (now_ms, zone) = self.report_clock();
         self.run_report(
             "帳票の月報",
@@ -102,7 +121,7 @@ impl CollectorService {
         &self,
         report_id: i64,
         fiscal_year: i32,
-    ) -> Result<YearlyReportTable, BantoError> {
+    ) -> Result<YearlyReportTable, ReportReadError> {
         let (now_ms, zone) = self.report_clock();
         self.run_report(
             "帳票の年報",
@@ -120,22 +139,24 @@ impl CollectorService {
         target: FinalTarget,
     ) -> Result<FinalStatus, BantoError> {
         let (now, zone) = self.report_clock();
-        self.run_report(
-            "帳票の完成判定",
-            ReportComputeError::unreadable_error,
-            move |pool, query| async move {
-                FinalService {
-                    pool: &pool,
-                    query: &query,
-                    events: None,
-                    zone: &*zone,
-                }
-                .status(target, now)
-                .await
-                .map_err(ReportComputeError::Request)
-            },
-        )
-        .await
+        let status = self
+            .run_report(
+                "帳票の完成判定",
+                ReportComputeError::unreadable_error,
+                move |pool, query| async move {
+                    FinalService {
+                        pool: &pool,
+                        query: &query,
+                        events: None,
+                        zone: &*zone,
+                    }
+                    .status(target, now)
+                    .await
+                    .map_err(ReportComputeError::Request)
+                },
+            )
+            .await?;
+        Ok(status)
     }
 
     /// 呼び出し側で editor 以上を確認し、認証結果から得た操作者を渡す。
@@ -222,13 +243,14 @@ impl CollectorService {
     }
 
     /// 帳票の計算 3 種の共通の外側。長い読み出しの絞りを通し、[`ReportComputeError`] を
-    /// 口の誤りへ写す（`label` はログの頭、`unreadable` は読めない元の 422）。
+    /// 口の誤りへ写す（`label` はログの頭、`unreadable` は読めない元の 422。読めない元だけは
+    /// [`ReportReadError::SourceUnreadable`] で区別を残す）。
     async fn run_report<T, F, Fut>(
         &self,
         label: &str,
         unreadable: fn() -> BantoError,
         build: F,
-    ) -> Result<T, BantoError>
+    ) -> Result<T, ReportReadError>
     where
         T: Send + 'static,
         F: FnOnce(SqlitePool, TsQuery) -> Fut,
@@ -244,13 +266,14 @@ impl CollectorService {
             fut,
         )
         .await;
-        let unavailable = || BantoError::Storage(REPORT_UNAVAILABLE_MESSAGE.to_owned());
+        let unavailable =
+            || ReportReadError::Other(BantoError::Storage(REPORT_UNAVAILABLE_MESSAGE.to_owned()));
         match outcome {
             Ok(Ok(table)) => Ok(table),
-            Ok(Err(ReportComputeError::Request(err))) => Err(err),
+            Ok(Err(ReportComputeError::Request(err))) => Err(ReportReadError::Other(err)),
             Ok(Err(ReportComputeError::Unreadable(detail))) => {
                 eprintln!("banto: {label}の元が読めません: {detail}");
-                Err(unreadable())
+                Err(ReportReadError::SourceUnreadable(unreadable()))
             }
             Ok(Err(ReportComputeError::Unavailable(detail))) => {
                 eprintln!("banto: {label}を読み出せませんでした: {detail}");

@@ -673,6 +673,7 @@ pub use export::{
 };
 
 mod report_reads;
+pub use report_reads::ReportReadError;
 
 // #1306 ⑤a: 締めた日のトレンド・期間 CSV・日報が、保持の削除の口で tstore の SQLite を消した後も
 // 同じ結果になる受入と、設計書 §8 の退避からの書き出し直しの試験。
