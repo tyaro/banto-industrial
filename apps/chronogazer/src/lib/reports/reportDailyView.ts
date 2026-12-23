@@ -153,19 +153,29 @@ export function tailCellView(
 }
 
 /**
- * 行見出しの並び（`0 時`…。夏時間の 23 行でもそのまま）。夏時間の終わりの日のように同じ
- * `localHour` が 2 回出るときは「N 時（1 回目）」「N 時（2 回目）」。行は時刻の順に並ぶ。
+ * 日報の行見出しの並び（完成版の Excel と同じ規則）。全部の行が正時（`localTime` の無い古い
+ * 完成版も含む）なら `0 時`…、1 行でも端数があれば全部の行を `08:30` の形にする。最初の行より
+ * 後の日付の行には「翌 」を付ける。夏時間の終わりの日のように同じ見出しが 2 回出るときは
+ * 「（1 回目）」「（2 回目）」を付ける。行は時刻の順に並ぶ。
  */
-export function rowLabels(rows: Pick<ReportRowHead, 'localHour'>[]): string[] {
-	const counts = new Map<number, number>();
-	for (const r of rows) counts.set(r.localHour, (counts.get(r.localHour) ?? 0) + 1);
-	const seen = new Map<number, number>();
-	return rows.map((r) => {
-		const total = counts.get(r.localHour) ?? 1;
-		if (total < 2) return `${r.localHour} 時`;
-		const nth = (seen.get(r.localHour) ?? 0) + 1;
-		seen.set(r.localHour, nth);
-		return `${r.localHour} 時（${nth} 回目）`;
+export function rowLabels(
+	rows: Pick<ReportRowHead, 'localHour' | 'localTime' | 'localDate'>[]
+): string[] {
+	const byTime = rows.some((r) => r.localTime !== undefined && !r.localTime.endsWith(':00'));
+	const firstDate = rows[0]?.localDate;
+	const labels = rows.map((r) => {
+		const label = byTime && r.localTime !== undefined ? r.localTime : `${r.localHour} 時`;
+		const next = r.localDate !== undefined && firstDate !== undefined && r.localDate > firstDate;
+		return next ? `翌 ${label}` : label;
+	});
+	const counts = new Map<string, number>();
+	for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+	const seen = new Map<string, number>();
+	return labels.map((label) => {
+		if ((counts.get(label) ?? 1) < 2) return label;
+		const nth = (seen.get(label) ?? 0) + 1;
+		seen.set(label, nth);
+		return `${label}（${nth} 回目）`;
 	});
 }
 

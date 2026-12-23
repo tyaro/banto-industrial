@@ -546,6 +546,58 @@ async fn a_half_hour_offset_is_computed_from_minute_aggregates() {
     e.f.pool.close().await;
 }
 
+/// ずれが 30 分だけ変わる地域（+10:30 ⇔ +11:00、ローカル 2:00 で切り替え）の 0 時始まり。
+/// 切り替えより後の行は端数の時刻になり、注記の見出しは全部の行が `HH:MM`。
+#[tokio::test]
+async fn a_half_hour_daylight_saving_shows_minutes_in_every_row() {
+    let e = env().await;
+    let id = e.report(vec![item(e.f.numeric, "average", None)]).await;
+    let d = day_d();
+    let midnight = d.to_days_since_epoch() * DAY_MS;
+    let (standard, summer) = (10 * H + HALF, 11 * H);
+    // (切り替えの瞬間, 前後のずれ, 行数, 日の長さ, 最初の 4 行)。
+    for (at, before_ms, after_ms, count, length, head) in [
+        (
+            midnight - DAY_MS + 15 * H + HALF,
+            standard,
+            summer,
+            24,
+            23 * H + HALF,
+            ["00:00", "01:00", "02:30", "03:30"],
+        ),
+        (
+            midnight - DAY_MS + 15 * H,
+            summer,
+            standard,
+            25,
+            24 * H + HALF,
+            ["00:00", "01:00", "01:30", "02:30"],
+        ),
+    ] {
+        let zone = OneSwitch {
+            at_utc_ms: at,
+            before_ms,
+            after_ms,
+        };
+        let t = e.compute(&zone, id, d, i64::MAX).await.unwrap();
+        assert_eq!(
+            (t.from_ms, t.to_ms - t.from_ms),
+            (midnight - before_ms, length)
+        );
+        let rows = hour_bounds(&t);
+        assert_eq!(rows.len(), count);
+        for (i, &(start, end)) in rows.iter().enumerate() {
+            assert_eq!(start, t.from_ms + i as i64 * H);
+            assert_eq!(end - start, if i + 1 == count { HALF } else { H });
+        }
+        let times: Vec<&str> = t.rows.iter().map(|r| r.local_time.as_str()).collect();
+        assert_eq!(times[..4], head);
+        assert_eq!(times[count - 1], "23:30");
+        assert_eq!(hour_labels(d, &t.rows), times);
+    }
+    e.f.pool.close().await;
+}
+
 /// 23 時台が飛ぶ日に 23:59 → 00:00 へ変えると、次の始まりの方が早くなる。負の長さの行を作らない。
 #[tokio::test]
 async fn a_day_without_length_is_refused() {

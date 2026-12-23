@@ -31,6 +31,7 @@ function item(over: Partial<ComputedItem> = {}): ComputedItem {
 		...over
 	};
 }
+const pad2 = (n: number) => String(n).padStart(2, '0');
 const cell = (over: Partial<ReportCell>): ReportCell => ({
 	value: 1.234,
 	state: 'ok',
@@ -115,6 +116,37 @@ describe('欄の表示', () => {
 		} satisfies ReportNote;
 		expect(noteText(note, [{ heading: '1 号機', items: [] }])).toBe('〔1 号機〕x');
 		expect(noteText(note, [{ heading: null, items: [] }])).toBe('x');
+	});
+
+	it('行見出しの時刻と翌日', () => {
+		const daily = (...rows: [number, string, boolean?][]) =>
+			rowLabels(
+				rows.map(([localHour, localTime, next]) => ({
+					localHour,
+					localTime,
+					localDate: next ? '2026-11-02' : '2026-11-01'
+				}))
+			);
+		const seq24 = Array.from({ length: 24 }, (_, i) => i);
+		// 固定 +5:30 の 0 時始まり。
+		expect(daily(...seq24.map((h): [number, string] => [h, `${pad2(h)}:00`]))).toEqual(
+			seq24.map((h) => `${h} 時`)
+		);
+		expect(daily([23, '23:00'], [0, '00:00', true])).toEqual(['23 時', '翌 0 時']);
+		// 30 分の夏時間の開始日と終了日。
+		expect(daily([0, '00:00'], [1, '01:00'], [2, '02:30'])).toEqual(['00:00', '01:00', '02:30']);
+		expect(daily([0, '00:00'], [1, '01:00'], [1, '01:30'])).toEqual(['00:00', '01:00', '01:30']);
+		// 08:30 始まり。08:30 と翌 08:30 は別の見出し。
+		expect(daily([8, '08:30'], [0, '00:30', true], [8, '08:30', true])).toEqual([
+			'08:30',
+			'翌 00:30',
+			'翌 08:30'
+		]);
+		expect(daily([1, '01:30'], [1, '01:30'], [2, '02:30'])).toEqual([
+			'01:30（1 回目）',
+			'01:30（2 回目）',
+			'02:30'
+		]);
 	});
 });
 

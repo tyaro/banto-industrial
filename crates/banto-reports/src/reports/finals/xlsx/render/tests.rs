@@ -137,6 +137,88 @@ fn monthly_and_yearly_headers_use_the_saved_local_calendar() {
     }
 }
 
+/// 日報の行。`(localHour, localTime, 翌日か)`。
+fn daily(rows: &[(u32, &str, bool)]) -> Vec<String> {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|&(hour, time, next)| {
+            let date = if next { "2026-11-02" } else { "2026-11-01" };
+            json!({"startMs":0,"endMs":0,"localHour":hour,"localTime":time,"localDate":date})
+        })
+        .collect();
+    labels(json!(rows)).unwrap()
+}
+
+fn labels(rows: serde_json::Value) -> Result<Vec<String>, String> {
+    row_labels(&Vec::<Head>::deserialize(&rows).unwrap())
+}
+
+#[test]
+fn daily_headers_on_the_hour_keep_the_old_wording() {
+    // 固定 +5:30 の 0 時始まり。
+    let times: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
+    let rows: Vec<_> = (0..24)
+        .map(|h| (h, times[h as usize].as_str(), false))
+        .collect();
+    let want: Vec<String> = (0..24).map(|h| format!("{h} 時")).collect();
+    assert_eq!(daily(&rows), want);
+    assert_eq!(
+        daily(&[(23, "23:00", false), (0, "00:00", true)]),
+        ["23 時", "翌 0 時"]
+    );
+    // localTime の無い古い表。
+    assert_eq!(
+        labels(json!([{"localHour":0},{"localHour":1},{"localHour":1},{"localHour":2}])).unwrap(),
+        ["0 時", "1 時（1 回目）", "1 時（2 回目）", "2 時"]
+    );
+}
+
+#[test]
+fn daily_headers_show_minutes_when_any_row_is_off_the_hour() {
+    // 30 分の夏時間の開始日と終了日。
+    assert_eq!(
+        daily(&[
+            (0, "00:00", false),
+            (1, "01:00", false),
+            (2, "02:30", false)
+        ]),
+        ["00:00", "01:00", "02:30"]
+    );
+    assert_eq!(
+        daily(&[
+            (0, "00:00", false),
+            (1, "01:00", false),
+            (1, "01:30", false)
+        ]),
+        ["00:00", "01:00", "01:30"]
+    );
+    // 08:30 始まり。08:30 と翌 08:30 は別の見出し。
+    assert_eq!(
+        daily(&[(8, "08:30", false), (0, "00:30", true), (8, "08:30", true)]),
+        ["08:30", "翌 00:30", "翌 08:30"]
+    );
+    assert_eq!(
+        daily(&[
+            (1, "01:30", false),
+            (1, "01:30", false),
+            (2, "02:30", false)
+        ]),
+        ["01:30（1 回目）", "01:30（2 回目）", "02:30"]
+    );
+}
+
+#[test]
+fn a_damaged_row_time_is_refused() {
+    for time in ["", "8:30", "24:00", "08:60", "+8:30", "08-30"] {
+        assert_eq!(
+            labels(json!([{"localHour":8,"localTime":time}])).unwrap_err(),
+            "時刻が不正です。",
+            "{time}"
+        );
+    }
+    assert!(labels(json!([{"localHour":24}])).is_err());
+}
+
 #[test]
 fn incomplete_or_damaged_tables_are_not_published() {
     let mut s = snapshot();
