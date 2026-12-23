@@ -45,8 +45,8 @@ export function resolveDecimals(decimals: number | null): number {
 /**
  * ms → `h:mm`（24 時間を超えうる）。負・非有限は空。完成版の Excel の `[h]:mm` と同じく、秒を
  * 四捨五入してから分を切り捨てる（2026-12-23 オーナー決定。22 分 59.5 秒からは `0:23`）。
- * 0.5 秒ちょうどの一部の値では Excel の表示がずれる（1 分。時だけが繰り上がると約 1 時間で、
- * 352799500 ms が `98:59`）が、それには合わせず、整数の秒から時と分を取り出して正しい値を出す。
+ * 整数の秒から時と分を取り出す。端数のままだと Excel は 0.5 秒ちょうどの一部の値の表示をずらす
+ * （352799500 ms が `98:59`）ので、xlsx にも同じ整数の秒で書いている（banto-reports の render.rs）。
  */
 export function formatOnTime(ms: number): string {
 	if (!Number.isFinite(ms) || ms < 0) return '';
