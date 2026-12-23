@@ -74,6 +74,14 @@ Get-Item -Path "$PWD\*.ps1" -Stream Zone.Identifier -ErrorAction SilentlyContinu
 
 印があれば起動しない。環境の規定で許され、管理者の承認を得た場合だけ、ハッシュを照合したキットのファイルに限って `Unblock-File` で印を外し（中身とハッシュは変わらない）、上の 2 つをもう一度確かめて、外したファイルと承認者を記録に残す。許可されない場合は中断する。
 
+**最後に、起動用スクリプトを動かすシェル自身の実行ポリシーを確かめる。** タスク側の確認だけでは、起動できるとは限らない。起動に使う管理者のシェルで `Get-ExecutionPolicy -List` を実行し、上と同じ順で有効な値を見る。`RemoteSigned` ならそのまま起動する。`Restricted` のときは、起動用のコピーも実行できない。環境の規定で許され、管理者の承認を得た場合だけ、このシェルに限って次を実行し、記録に残す。シェルを閉じれば元に戻る。許可されない場合は中断する。
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+```
+
+この設定は、同じシェルから開く PowerShell にも引き継がれるが、タスクには引き継がれない。先に実行するとタスク側の確認が `RemoteSigned` に見えてしまうので、**必ずタスク側の確認をすべて終えてから実行する**。やり直すときは新しいシェルで始める。
+
 ```powershell
 .\Start-SoakTask.ps1 -HubService BantoHub -ChronoService ChronoGazer `
     -HubDataDir $hubData -ChronoDataDir $chronoData -OutputDir $measurement `
