@@ -584,6 +584,8 @@ async fn a_change_in_the_middle_of_the_month_never_saves_the_old_boundaries() {
     assert_eq!((saved.from_ms, saved.to_ms), (old.from_ms, old.to_ms));
     assert_ne!(saved.table, old.table);
     assert_eq!(saved.table["dayStartChanges"][0]["date"], "2026-12-10");
+    assert_eq!(saved.table["periodStart"], "2026-12-01 08:30");
+    assert_eq!(saved.table["periodEnd"], "2027-01-01 08:30");
     // 別の巡回が新しい区切りで完成させた後なら、古い計算は成功扱いで捨てる。
     assert_eq!(service.save(&old, 0).await.unwrap(), AlreadyComplete);
     assert_eq!(e.stored("monthly", id, month).await.unwrap(), saved);
@@ -783,9 +785,21 @@ async fn a_long_day_is_exported_with_distinct_row_labels() {
     set_day_starts(&e.pool, &[("2026-12-02", 510), ("2026-12-03", 600)]).await;
     e.seal(one(4)).await;
     let id = e.key.report_id;
-    for (period, rows, first, last) in [
-        (day(0), 33, "0 時", "翌 8 時"),
-        (day(1), 26, "08:30", "翌 09:30"),
+    for (period, rows, first, last, range) in [
+        (
+            day(0),
+            33,
+            "0 時",
+            "翌 8 時",
+            "2026-12-01 00:00 〜 2026-12-02 08:30",
+        ),
+        (
+            day(1),
+            26,
+            "08:30",
+            "翌 09:30",
+            "2026-12-02 08:30 〜 2026-12-03 10:00",
+        ),
     ] {
         assert_eq!(
             e.automatic(id, &period, one(4)).await,
@@ -799,11 +813,13 @@ async fn a_long_day_is_exported_with_distinct_row_labels() {
         let bytes = xlsx::download(&e.pool, target, 1).await.unwrap();
         let mut book = Xlsx::new(std::io::Cursor::new(bytes)).unwrap();
         let sheet = book.worksheet_range_at(0).unwrap().unwrap();
-        let labels: Vec<String> = (8..8 + rows).map(|r| sheet[(r, 0)].to_string()).collect();
+        // 表題の下に期間の行があるので、本体は 9 行目（0 始まり）から。
+        assert_eq!(sheet[(1, 0)].to_string(), range);
+        let labels: Vec<String> = (9..9 + rows).map(|r| sheet[(r, 0)].to_string()).collect();
         assert_eq!(labels[0], first);
         assert_eq!(labels[rows - 1], last);
         assert_eq!(labels.iter().collect::<BTreeSet<_>>().len(), rows);
-        assert_eq!(sheet[(8 + rows, 0)].to_string(), "最大");
+        assert_eq!(sheet[(9 + rows, 0)].to_string(), "最大");
         if rows == 26 {
             assert_eq!(labels[24], "翌 08:30");
         }

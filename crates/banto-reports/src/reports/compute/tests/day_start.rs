@@ -217,6 +217,10 @@ async fn records_around_the_start_go_to_the_right_day_and_row() {
         (t.date.as_str(), t.day_start.as_str()),
         ("2026-12-01", "08:30")
     );
+    assert_eq!(
+        [&t.period_start, &t.period_end],
+        ["2026-12-01 08:30", "2026-12-02 08:30"]
+    );
     let mut expected = vec![None; 24];
     expected[0] = Some(3.0);
     expected[1] = Some(8.0);
@@ -287,6 +291,9 @@ async fn days_and_months_across_the_year_end_match_the_raw_values() {
     }
     assert_eq!(open(&months[0]).1, new_year + OPEN);
     assert_eq!(open(&months[1]).0, new_year + OPEN);
+    let periods = |i: usize| [&months[i].period_start, &months[i].period_end];
+    assert_eq!(periods(0), ["2026-12-01 08:30", "2027-01-01 08:30"]);
+    assert_eq!(periods(1), ["2027-01-01 08:30", "2027-02-01 08:30"]);
 
     let last = LocalDate::new(2026, 12, 31);
     let t = e.three_ways(id, last, new_year + 10 * DAY_MS).await;
@@ -295,6 +302,10 @@ async fn days_and_months_across_the_year_end_match_the_raw_values() {
         (new_year - DAY_MS + OPEN, new_year + OPEN)
     );
     check(&t.pages[0].items, &hour_bounds(&t), &samples);
+    assert_eq!(
+        [&t.period_start, &t.period_end],
+        ["2026-12-31 08:30", "2027-01-01 08:30"]
+    );
     // 積算・1 だった時間は、日報の合計と月報の行が同じ。
     for i in 1..4 {
         let sum = t.pages[0].items[i].tail.sum.unwrap().value.unwrap();
@@ -332,6 +343,13 @@ async fn fiscal_and_calendar_years_match_the_raw_values() {
         assert_eq!(
             (t.day_start.as_str(), t.day_start_changes.len()),
             ("08:30", 0)
+        );
+        assert_eq!(
+            [t.period_start.clone(), t.period_end.clone()],
+            [
+                format!("2026-{start:02}-01 08:30"),
+                format!("2027-{start:02}-01 08:30")
+            ]
         );
         check(&t.pages[0].items, &month_rows(&t), &samples);
     }
@@ -381,6 +399,15 @@ async fn a_change_is_absorbed_by_the_day_before_it() {
             assert!(t.day_start_changes.is_empty());
             let expected = if date.day < 24 { before } else { after };
             assert_eq!(t.day_start, expected);
+            if date.day == 23 {
+                assert_eq!(
+                    [&t.period_start, &t.period_end],
+                    [
+                        &format!("2026-12-23 {before}"),
+                        &format!("2026-12-24 {after}")
+                    ]
+                );
+            }
             if date.day != 23 {
                 assert_eq!(t.to_ms - t.from_ms, DAY_MS, "{date:?}");
                 continue;
@@ -437,6 +464,15 @@ async fn a_change_on_the_first_day_belongs_to_the_new_period() {
     assert_eq!(day_rows(&after)[0], (april + OPEN, april + DAY_MS + OPEN));
     assert_eq!([&before.day_start, &after.day_start], ["00:00", "08:30"]);
     assert!(before.day_start_changes.is_empty() && after.day_start_changes.is_empty());
+    // 変更の境目の前の月は、終わりだけが 08:30。
+    assert_eq!(
+        [&before.period_start, &before.period_end],
+        ["2026-03-01 00:00", "2026-04-01 08:30"]
+    );
+    assert_eq!(
+        [&after.period_start, &after.period_end],
+        ["2026-04-01 08:30", "2026-05-01 08:30"]
+    );
 
     let before = yearly_at(&e, &ZONE, year, 2025).await.unwrap();
     let after = yearly_at(&e, &ZONE, year, 2026).await.unwrap();
@@ -445,6 +481,14 @@ async fn a_change_on_the_first_day_belongs_to_the_new_period() {
     assert_eq!((before.to_ms, after.from_ms), (april + OPEN, april + OPEN));
     assert_eq!([&before.day_start, &after.day_start], ["00:00", "08:30"]);
     assert!(before.day_start_changes.is_empty() && after.day_start_changes.is_empty());
+    assert_eq!(
+        [&before.period_start, &before.period_end],
+        ["2025-04-01 00:00", "2026-04-01 08:30"]
+    );
+    assert_eq!(
+        [&after.period_start, &after.period_end],
+        ["2026-04-01 08:30", "2027-04-01 08:30"]
+    );
     // 年度の途中の変更は年報に出る。
     set_day_starts(&e.f.pool, &[("2026-04-02", 510)]).await;
     let t = yearly_at(&e, &ZONE, year, 2026).await.unwrap();
@@ -504,8 +548,17 @@ async fn a_start_that_is_skipped_or_repeated_by_daylight_saving() {
         let times: Vec<&str> = t.rows.iter().map(|r| r.local_time.as_str()).collect();
         if hours == 23 {
             assert_eq!(times[..2], ["03:30", "04:30"]);
+            // 期間の表記は設定した時刻のまま。実際の始まりは行の時刻。
+            assert_eq!(
+                [&t.period_start, &t.period_end],
+                ["2026-03-08 02:30", "2026-03-09 02:30"]
+            );
         } else {
             assert_eq!(times[..3], ["01:30", "01:30", "02:30"]);
+            assert_eq!(
+                [&t.period_start, &t.period_end],
+                ["2026-11-01 01:30", "2026-11-02 01:30"]
+            );
         }
         e.f.pool.close().await;
     }

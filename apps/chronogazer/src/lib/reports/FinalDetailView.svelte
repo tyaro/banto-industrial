@@ -1,7 +1,12 @@
 <script lang="ts">
 	import { getFinal, type FinalDetail, type FinalTarget } from '#lib/banto/reportFinals.js';
 	import { classifyDailyError, rowLabels } from './reportDailyView.js';
-	import { dayRowLabels, monthRowLabels, fiscalPeriodLabel } from './reportPeriodView.js';
+	import {
+		dayRowLabels,
+		monthRowLabels,
+		fiscalPeriodLabel,
+		periodRangeLabel
+	} from './reportPeriodView.js';
 	import ReportTableView from './ReportTableView.svelte';
 	import { kindLabel } from './reportsLogic.js';
 	import { excelStatus } from './reportExcelView.js';
@@ -50,7 +55,9 @@
 		<button type="button" onclick={() => retry++}>再試行</button>
 	{:else if detail}
 		{@const { row, table, definition } = detail}
+		{@const range = periodRangeLabel(table)}
 		<h3>{definition.title || definition.name}</h3>
+		{#if range}<p data-testid="report-period-range">{range}</p>{/if}
 		<p>
 			{definition.name}（定義 第{row.definitionRevision}版）・{new Date(
 				row.createdAtMs

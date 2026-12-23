@@ -318,3 +318,14 @@ export function fiscalPeriodLabel(
 	if (!first || !last) return `${fiscalYear} 年度`;
 	return `${fiscalYear} 年度（${monthRowLabel(first)}〜${monthRowLabel(last)}）`;
 }
+
+/**
+ * 表題の下に出す期間（docs/chronogazer/report-day-boundary-design.md §6）。始まりも終わりも
+ * 00:00 のときと、欄の無い古い完成版では `null`（Excel の `period_range` と同じ規則）。
+ */
+export function periodRangeLabel(table: { periodStart?: string; periodEnd?: string }) {
+	const { periodStart, periodEnd } = table;
+	if (!periodStart || !periodEnd) return null;
+	if (periodStart.endsWith(' 00:00') && periodEnd.endsWith(' 00:00')) return null;
+	return `${periodStart} 〜 ${periodEnd}`;
+}

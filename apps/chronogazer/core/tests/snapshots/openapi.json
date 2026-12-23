@@ -769,6 +769,12 @@
             },
             "type": "array"
           },
+          "periodEnd": {
+            "type": "string"
+          },
+          "periodStart": {
+            "type": "string"
+          },
           "reportId": {
             "format": "int64",
             "type": "integer"
@@ -816,6 +822,8 @@
           "utcOffsetMs",
           "dayStart",
           "dayStartChanges",
+          "periodStart",
+          "periodEnd",
           "sourcesSealed",
           "rows",
           "pages",
@@ -1684,6 +1692,12 @@
             },
             "type": "array"
           },
+          "periodEnd": {
+            "type": "string"
+          },
+          "periodStart": {
+            "type": "string"
+          },
           "reportId": {
             "format": "int64",
             "type": "integer"
@@ -1731,6 +1745,8 @@
           "utcOffsetMs",
           "dayStart",
           "dayStartChanges",
+          "periodStart",
+          "periodEnd",
           "sourcesSealed",
           "rows",
           "pages",
@@ -3753,6 +3769,12 @@
             },
             "type": "array"
           },
+          "periodEnd": {
+            "type": "string"
+          },
+          "periodStart": {
+            "type": "string"
+          },
           "reportId": {
             "format": "int64",
             "type": "integer"
@@ -3806,6 +3828,8 @@
           "utcOffsetMs",
           "dayStart",
           "dayStartChanges",
+          "periodStart",
+          "periodEnd",
           "sourcesSealed",
           "rows",
           "pages",
