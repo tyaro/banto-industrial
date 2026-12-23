@@ -423,3 +423,113 @@ fn rows_are_cut_at_the_hours_around_each_bound() {
     );
     assert!(hour_rows(&[]).is_empty());
 }
+
+/// 2 段目の、元の日付が `date`（`YYYYMMDD`）で名前が `suffix` を含むファイル。1 つだけ。
+fn archived(e: &Env, date: &str, suffix: &str) -> PathBuf {
+    let mut found = Vec::new();
+    let mut stack = vec![e.data.join(banto_historian::archive::ARCHIVE_DIR)];
+    while let Some(path) = stack.pop() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let p = entry.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                stack.push(p);
+            } else if name.starts_with(date) && name.contains(suffix) {
+                found.push(p);
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "{date} {suffix}: {found:?}");
+    found.pop().unwrap()
+}
+
+/// 1 分の集計の中ほどの 1 バイトを反転する（大きさは同じ）。
+fn flipped(original: &[u8]) -> Vec<u8> {
+    let mut bytes = original.to_vec();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    bytes
+}
+
+/// 年報の完成の結果（確認の番号の材料）。毎回新しい `TsQuery` で読む。
+async fn completed(
+    e: &Env,
+    zone: &dyn LocalZone,
+    report: &Report,
+) -> Result<String, ReportComputeError> {
+    let c = completion(&e.f.pool, &e.query(), zone, report, "2026", i64::MAX).await?;
+    Ok(serde_json::to_string(&(&c.table, &c.used, &c.missing_fields)).unwrap())
+}
+
+/// 判定に要らない日の 1 分の集計が壊れていても完成は止まらず、要る所（境の 1 時間の読み直し、
+/// 月の境）の 1 分の集計や印が壊れていれば誤り。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_damage_where_the_judgment_reads_stops_completion() {
+    let zone = FixedZone(JST);
+    let e = env().await;
+    set_day_starts(&e.f.pool, &[("2026-01-01", 510)]).await;
+    let report = yearly_report(&e).await;
+    let daily_id = e.report(vec![item(e.f.numeric, "average", None)]).await;
+    let times = [
+        // 月の境の 1 時間（月の行の端）。
+        at(5, 1, 8 * H + 45 * MIN),
+        // 日の中ほどだけ。
+        at(5, 10, 12 * H),
+        // 境の 1 時間だけ。
+        at(6, 10, 8 * H + 45 * MIN),
+    ];
+    write_at(&e, &zone, &times, TYPES).await;
+    e.close_at(at(4, 1, 0) + 370 * DAY_MS).await;
+    e.remove_sqlite();
+    let before = completed(&e, &zone, &report).await.unwrap();
+    let date = LocalDate::new(YEAR, 5, 10);
+    e.compute(&zone, daily_id, date, i64::MAX).await.unwrap();
+
+    let yearly_only = || async {
+        let query = e.query();
+        yearly(&e.f.pool, &query, &zone, report.id, YEAR, i64::MAX).await
+    };
+    // (元の日付, ファイル, 表だけの計算も誤るか, 完成が誤るか)
+    let cases = [
+        ("20260510", ".agg1m.", false, false),
+        ("20260610", ".agg1m.", false, true),
+        ("20260501", ".agg1m.", true, true),
+        ("20260510", ".manifest.json", true, true),
+    ];
+    for (day, suffix, table_fails, fails) in cases {
+        let path = archived(&e, day, suffix);
+        let original = std::fs::read(&path).unwrap();
+        let broken = if suffix == ".agg1m." {
+            flipped(&original)
+        } else {
+            b"{ broken".to_vec()
+        };
+        std::fs::write(&path, broken).unwrap();
+
+        let table = yearly_only().await;
+        assert_eq!(table.is_err(), table_fails, "{day} {suffix}: {table:?}");
+        match completed(&e, &zone, &report).await {
+            Ok(after) => {
+                assert!(!fails, "{day} {suffix}: 完成が成り立った");
+                assert_eq!(after, before, "{day} {suffix}");
+                // 同じ元を 1 分の集計で読む日報は誤り。
+                let err = e
+                    .compute(&zone, daily_id, date, i64::MAX)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, ReportComputeError::Unreadable(_)), "{err:?}");
+            }
+            Err(err) => {
+                assert!(fails, "{day} {suffix}: {err:?}");
+                assert!(
+                    matches!(err, ReportComputeError::Unreadable(_)),
+                    "{day} {suffix}: {err:?}"
+                );
+            }
+        }
+
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(completed(&e, &zone, &report).await.unwrap(), before);
+    }
+    e.f.pool.close().await;
+}
