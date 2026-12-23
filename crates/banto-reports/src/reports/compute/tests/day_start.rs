@@ -548,8 +548,17 @@ async fn a_start_that_is_skipped_or_repeated_by_daylight_saving() {
         let times: Vec<&str> = t.rows.iter().map(|r| r.local_time.as_str()).collect();
         if hours == 23 {
             assert_eq!(times[..2], ["03:30", "04:30"]);
+            // 期間の表記は設定した時刻のまま。実際の始まりは行の時刻。
+            assert_eq!(
+                [&t.period_start, &t.period_end],
+                ["2026-03-08 02:30", "2026-03-09 02:30"]
+            );
         } else {
             assert_eq!(times[..3], ["01:30", "01:30", "02:30"]);
+            assert_eq!(
+                [&t.period_start, &t.period_end],
+                ["2026-11-01 01:30", "2026-11-02 01:30"]
+            );
         }
         e.f.pool.close().await;
     }
