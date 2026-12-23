@@ -89,7 +89,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use banto_core::BantoError;
-use banto_tsquery::{Integration, RowRange, RowTag, RowsSession, TagRows, TsQuery, TsQueryError};
+use banto_tsquery::{
+    Integration, RowRange, RowTag, RowsSession, TagRows, TsQuery, TsQueryError, UsedSources,
+};
 use banto_tstore::LocalDate;
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -224,8 +226,12 @@ async fn record_edge_days(
     Ok(())
 }
 
-/// 期間が終わり、掛かる元が全部締め済みか。元の判定は完成版の判定（`finals::archive_gate`）と同じ。
-/// 期間の外の記録しか無い端の日の元を確かめられないときは、表は読めているので誤りにせず偽。
+/// 期間が終わり、`used` の掛かる元が全部締め済みか。元の判定は完成版の判定（`finals::archive_gate`）と同じ。
+fn sealed(used: &UsedSources, days: &[String], from_ms: i64, to_ms: i64, now_ms: i64) -> bool {
+    to_ms <= now_ms && finals::archive_gate(used, days, from_ms, to_ms).is_ok()
+}
+
+/// 表に入れる [`sealed`]。期間の外の記録しか無い端の日の元を確かめられないときは、表は読めているので誤りにせず偽。
 async fn sources_sealed(
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
@@ -237,13 +243,13 @@ async fn sources_sealed(
         && record_edge_days(session, zone, from_ms, to_ms)
             .await
             .is_ok()
-        && finals::archive_gate(
+        && sealed(
             &session.used_sources(),
             &source_days(zone, from_ms, to_ms),
             from_ms,
             to_ms,
+            now_ms,
         )
-        .is_ok()
 }
 
 // --- 結果の形 -----------------------------------------------------------------
@@ -1472,7 +1478,7 @@ pub struct Completion {
     /// 途中経過と同じ、丸める前の表・末尾の行・注記。
     pub table: serde_json::Value,
     /// 本体とカウンタのさかのぼりを含む、実際に計算したセッションの元。
-    pub used: banto_tsquery::UsedSources,
+    pub used: UsedSources,
     pub from_ms: i64,
     pub to_ms: i64,
     pub utc_offset_ms: i64,
@@ -1650,7 +1656,7 @@ pub(crate) async fn completion_with(
         }
         _ => unreachable!("calendar で検証済み"),
     };
-    let table = table.map_err(|err| ReportComputeError::Unavailable(err.to_string()))?;
+    let mut table = table.map_err(|err| ReportComputeError::Unavailable(err.to_string()))?;
     let unusable = now_ms < to_ms
         || pages
             .iter()
@@ -1697,14 +1703,18 @@ pub(crate) async fn completion_with(
     record_edge_days(&session, zone, from_ms, to_ms)
         .await
         .map_err(read_error)?;
+    // 表を作ったときは確かめられず、今は確かめられたのかもしれない。返す元の一覧で決め直す。
+    let used = session.used_sources();
+    let days = source_days(zone, from_ms, to_ms);
+    table["sourcesSealed"] = sealed(&used, &days, from_ms, to_ms, now_ms).into();
     Ok(Completion {
         table,
-        used: session.used_sources(),
+        used,
         from_ms,
         to_ms,
         utc_offset_ms,
         day_start_version: starts.version(),
-        days: source_days(zone, from_ms, to_ms),
+        days,
         missing: !missing_fields.is_empty(),
         missing_fields,
         unusable,

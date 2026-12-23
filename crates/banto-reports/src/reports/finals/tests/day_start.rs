@@ -1,8 +1,12 @@
 //! 1 日の始まりが 0 時でない期間の完成（#1628 段 3）: 締めの時刻、朝から記録が始まる日、保存の
 //! ときの設定の版の照合、巡回、長い日の Excel。
 
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
 use super::*;
 use crate::reports::sweep::{sweep, sweep_with_pause};
+use banto_tarchive::ArchiveDir;
 use calamine::{Reader, Xlsx};
 use CompletionOutcome::{AlreadyComplete, Created, Pending};
 
@@ -389,6 +393,112 @@ async fn an_unreadable_next_day_outside_the_period_blocks_completion() {
     e.close().await;
 }
 
+/// 2 段目の根。元の一覧を集めるたびに 1 回ずつ開かれるので、`fail_at` 回目だけ失敗させる。
+#[derive(Debug)]
+struct FlakyRoot {
+    inner: Arc<dyn ArchiveDir>,
+    opens: AtomicUsize,
+    /// 0 なら失敗しない。
+    fail_at: AtomicUsize,
+}
+
+impl FlakyRoot {
+    fn reset(&self, fail_at: usize) {
+        self.opens.store(0, SeqCst);
+        self.fail_at.store(fail_at, SeqCst);
+    }
+}
+
+impl ArchiveDir for FlakyRoot {
+    fn open_dir(&self, name: &str) -> io::Result<Option<Arc<dyn ArchiveDir>>> {
+        if self.opens.fetch_add(1, SeqCst) + 1 == self.fail_at.load(SeqCst) {
+            return Err(io::Error::other("注入した一時的な失敗"));
+        }
+        self.inner.open_dir(name)
+    }
+    fn create_new(&self, name: &str) -> io::Result<Option<std::fs::File>> {
+        self.inner.create_new(name)
+    }
+    fn open_read(&self, name: &str) -> io::Result<Option<std::fs::File>> {
+        self.inner.open_read(name)
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<bool> {
+        self.inner.remove(name)
+    }
+    fn rename_no_replace(&self, from: &str, to: &str) -> io::Result<bool> {
+        self.inner.rename_no_replace(from, to)
+    }
+    fn list_names(&self) -> io::Result<Vec<String>> {
+        self.inner.list_names()
+    }
+    fn ensure_dir(&self, name: &str) -> io::Result<Arc<dyn ArchiveDir>> {
+        self.inner.ensure_dir(name)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn display_path(&self) -> PathBuf {
+        self.inner.display_path()
+    }
+}
+
+/// 翌日の元の一覧が、表を作るときだけ読めず、完成の判定では読めた場合。途中の計算の表は「締め済み」
+/// にしないが、完成版は判定に使った元のとおり「締め済み」で保存する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_next_day_that_becomes_readable_again_is_saved_as_sealed() {
+    let mut e = Env::setup_days(None, &[]).await;
+    for offset in 0..2 {
+        e.write(offset, hours(9..18)).await;
+    }
+    set_day_starts(&e.pool, &HALF_PAST).await;
+    e.seal(one(2)).await;
+    let place = DataPlace::Path(e.data.clone());
+    let root = Arc::new(FlakyRoot {
+        inner: archive_root(&place),
+        opens: AtomicUsize::new(0),
+        fail_at: AtomicUsize::new(0),
+    });
+    e.query = TsQuery::with_place(place).with_archive(root.clone());
+    let (id, now) = (e.key.report_id, one(2));
+    let sealed = || async {
+        let date = LocalDate::new(2026, 12, 1);
+        let table = compute::daily(&e.pool, &e.query, &ZONE, id, date, now).await;
+        table.unwrap().sources_sealed
+    };
+
+    // 表を作るときの最後の 1 回が、翌日の元の一覧。
+    assert!(sealed().await);
+    let last = root.opens.load(SeqCst);
+    assert!(last > 1, "期間の元と、翌日の元");
+    root.reset(last);
+    assert!(!sealed().await, "途中の計算");
+    assert_eq!(root.opens.load(SeqCst), last);
+
+    let report = ReportService::new(e.pool.clone()).get(id).await.unwrap();
+    root.reset(last);
+    let c = compute::completion(&e.pool, &e.query, &ZONE, &report, DAY, now)
+        .await
+        .unwrap();
+    assert_eq!(root.opens.load(SeqCst), last + 1, "1 回だけ読み直した");
+    assert_eq!(c.table["sourcesSealed"], true);
+
+    root.reset(0);
+    let status = e.status_of("daily", id, DAY, now).await;
+    let request = ManualCompletion {
+        confirmation_id: &status.confirmation_id.unwrap(),
+        ..editor(0)
+    };
+    root.reset(last);
+    let outcome = e.service().manual(id, DAY, now, request).await.unwrap();
+    assert_eq!(outcome, Created { revision: 1 });
+    assert!(root.opens.load(SeqCst) > last, "保存のときも 1 回失敗した");
+    assert_eq!(e.latest().await.table["sourcesSealed"], true);
+    e.close().await;
+}
+
 /// 期間の始めの側: D 日の記録が 08:30 より前だけ。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_day_recorded_only_before_the_day_start_can_be_completed() {
@@ -516,6 +626,44 @@ async fn a_change_in_the_middle_of_the_month_never_saves_the_old_boundaries() {
     let result = actions::commit(&e.pool, first).await;
     assert!(is_revision_conflict(&result.unwrap_err()), "手での完成");
     assert!(e.stored("monthly", id, month).await.is_none());
+    e.close().await;
+}
+
+/// 確認の後に、期間と関係のない日付の設定だけが変わる。表は同じでも、確認し直すまで完成させない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_outside_the_period_after_the_confirmation_needs_a_new_one() {
+    let e = Env::setup_days(None, &[0, 1]).await;
+    set_day_starts(&e.pool, &HALF_PAST).await;
+    let (id, now) = (e.key.report_id, one(2));
+    e.seal(now).await;
+    let service = e.service();
+    let report = ReportService::new(e.pool.clone()).get(id).await.unwrap();
+    let compute = || async {
+        compute::completion(&e.pool, &e.query, &ZONE, &report, DAY, now)
+            .await
+            .unwrap()
+    };
+    let confirm = || async {
+        let status = e.status_of("daily", id, DAY, now).await;
+        status.confirmation_id.unwrap()
+    };
+    let request = |confirmation_id| ManualCompletion {
+        confirmation_id,
+        ..editor(0)
+    };
+
+    let seen = confirm().await;
+    let before = compute().await;
+    set_day_starts(&e.pool, &[HALF_PAST[0], ("2027-03-01", 600)]).await;
+    let after = compute().await;
+    assert_eq!((before.table, before.used), (after.table, after.used));
+    let result = service.manual(id, DAY, now, request(&seen)).await;
+    assert!(is_revision_conflict(&result.unwrap_err()));
+    assert!(e.stored("daily", id, DAY).await.is_none());
+
+    let seen = confirm().await;
+    let outcome = service.manual(id, DAY, now, request(&seen)).await.unwrap();
+    assert_eq!(outcome, Created { revision: 1 });
     e.close().await;
 }
 

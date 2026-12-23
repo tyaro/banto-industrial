@@ -1501,6 +1501,7 @@ dependencies = [
  "banto-safe-root",
  "banto-storage",
  "banto-tags",
+ "banto-tarchive",
  "banto-tsquery",
  "banto-tstore",
  "calamine",
