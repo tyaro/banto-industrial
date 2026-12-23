@@ -45,6 +45,10 @@ fn input(date: &str, time: &str, revision: i64) -> Option<Value> {
     Some(json!({ "applyFrom": date, "time": time, "expectedRevision": revision }))
 }
 
+fn time(time: &str, revision: i64) -> Option<Value> {
+    Some(json!({ "time": time, "expectedRevision": revision }))
+}
+
 #[tokio::test]
 async fn reading_is_for_viewers_and_keys_and_changing_only_for_a_logged_in_admin() {
     let (router, admin, editor, viewer, pool, _) = router_with_role_tokens_pool_and_auth().await;
@@ -66,6 +70,8 @@ async fn reading_is_for_viewers_and_keys_and_changing_only_for_a_logged_in_admin
         assert_eq!(send(&router, "GET", PATH, token, None).await.0, read);
         let body = input("2026-12-24", "08:30", 0);
         assert_eq!(send(&router, "POST", PATH, token, body).await.0, change);
+        let body = time("08:30", 0);
+        assert_eq!(send(&router, "PUT", &one, token, body).await.0, change);
         assert_eq!(send(&router, "DELETE", &one, token, None).await.0, change);
     }
     let (status, body) = send(&router, "GET", PATH, Some(&admin), None).await;
@@ -84,13 +90,42 @@ async fn reading_is_for_viewers_and_keys_and_changing_only_for_a_logged_in_admin
     .unwrap();
     // API キーは手前の reject_api_key が `api_keys` として記録する。
     let names: Vec<_> = denied.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["viewer", "viewer", "editor", "editor"]);
+    assert_eq!(
+        names,
+        ["viewer", "viewer", "viewer", "editor", "editor", "editor"]
+    );
     assert!(denied.iter().all(|(_, d)| d.contains("2026-12-24")));
 }
 
 #[tokio::test]
-async fn an_admin_adds_and_removes_with_conflicts_errors_and_audit() {
-    let (router, admin, _, viewer, pool, _) = router_with_role_tokens_pool_and_auth().await;
+async fn only_a_logged_in_admin_sees_who_changed_the_setting() {
+    let (router, admin, editor, viewer, pool, _) = router_with_role_tokens_pool_and_auth().await;
+    let body = input("2026-12-24", "08:30", 0);
+    let (_, added) = send(&router, "POST", PATH, Some(&admin), body).await;
+    let (_, read) = send(&router, "GET", PATH, Some(&admin), None).await;
+    assert_eq!(read["starts"][0]["changedBy"], "testadmin");
+    assert_eq!(read, added);
+    let mut hidden = read;
+    let row = hidden["starts"][0].as_object_mut().unwrap();
+    row.remove("changedBy").unwrap();
+    assert!(row["changedAtMs"].as_i64().unwrap() > 0);
+    let keys = crate::api_keys::ApiKeysService::new(pool.clone());
+    let mut tokens = vec![viewer, editor];
+    for scope in ["read", "config"] {
+        let key = keys.issue(scope, vec![scope.into()], None).await.unwrap();
+        tokens.push(key.key);
+    }
+    for token in &tokens {
+        let (status, read) = send(&router, "GET", PATH, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        // null でも空文字でもなく、欄が無い。ほかの欄は管理者と同じ。
+        assert_eq!(read, hidden);
+    }
+}
+
+#[tokio::test]
+async fn an_admin_adds_changes_and_removes_with_conflicts_errors_and_audit() {
+    let (router, admin, _, _, pool, _) = router_with_role_tokens_pool_and_auth().await;
     let admin = Some(admin.as_str());
     let post = |body| send(&router, "POST", PATH, admin, body);
     let (status, added) = post(input("2026-12-24", "08:30", 0)).await;
@@ -100,7 +135,7 @@ async fn an_admin_adds_and_removes_with_conflicts_errors_and_audit() {
     assert_eq!(added["starts"][0]["time"], "08:30");
     assert_eq!(added["starts"][0]["changedBy"], "testadmin");
     assert!(added["starts"][0]["changedAtMs"].as_i64().unwrap() > 0);
-    let (_, read) = send(&router, "GET", PATH, Some(&viewer), None).await;
+    let (_, read) = send(&router, "GET", PATH, admin, None).await;
     assert_eq!(read, added);
 
     let missing = Some(json!({ "applyFrom": "2026-12-25", "time": "09:00" }));
@@ -116,22 +151,56 @@ async fn an_admin_adds_and_removes_with_conflicts_errors_and_audit() {
         assert_eq!(error["kind"], "validation");
         assert_eq!(error["field_errors"][0]["field"], field);
     }
+    let put = |date: &str, body| {
+        let path = format!("{PATH}/{date}");
+        let router = &router;
+        async move { send(router, "PUT", &path, admin, body).await }
+    };
+    for (date, body, code, field) in [
+        ("2026-12-24", time("07:30", 0), 409, "expectedRevision"),
+        (
+            "2026-12-24",
+            Some(json!({ "time": "07:30" })),
+            409,
+            "expectedRevision",
+        ),
+        ("2026-12-24", time("24:00", 1), 422, "time"),
+        ("x", time("07:30", 1), 422, "applyFrom"),
+    ] {
+        let (status, error) = put(date, body).await;
+        assert_eq!(status, code, "{error}");
+        assert_eq!(error["field_errors"][0]["field"], field);
+    }
+    assert_eq!(put("2026-12-25", time("07:30", 1)).await.0, 404);
+    // 未知の欄（適用開始日の付け替えを含む）は断る。
+    assert_eq!(
+        put("2026-12-24", input("2026-12-25", "07:30", 1)).await.0,
+        422
+    );
+    let (_, read) = send(&router, "GET", PATH, admin, None).await;
+    assert_eq!(read, added, "断った変更は何も変えない");
+    let (status, changed) = put("2026-12-24", time("07:30", 1)).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["revision"], 2);
+    assert_eq!(changed["starts"].as_array().unwrap().len(), 1);
+    assert_eq!(changed["starts"][0]["time"], "07:30");
+
     for (path, code) in [
-        ("2026-12-24?expectedRevision=0", 409),
+        ("2026-12-24?expectedRevision=1", 409),
         ("2026-12-24", 409),
-        ("2026-12-25?expectedRevision=1", 404),
-        ("x?expectedRevision=1", 422),
+        ("2026-12-25?expectedRevision=2", 404),
+        ("x?expectedRevision=2", 422),
     ] {
         let path = format!("{PATH}/{path}");
         let (status, error) = send(&router, "DELETE", &path, admin, None).await;
         assert_eq!(status, code, "{path}: {error}");
     }
-    let path = format!("{PATH}/2026-12-24?expectedRevision=1");
+    let path = format!("{PATH}/2026-12-24?expectedRevision=2");
     let (status, removed) = send(&router, "DELETE", &path, admin, None).await;
     assert_eq!(status, StatusCode::OK, "{removed}");
     assert_eq!(
         (&removed["revision"], &removed["starts"]),
-        (&json!(2), &json!([]))
+        (&json!(3), &json!([]))
     );
 
     // 成功だけを残す。前後の時刻が分かる。
@@ -154,7 +223,8 @@ async fn an_admin_adds_and_removes_with_conflicts_errors_and_audit() {
         rows,
         [
             ("create", "ok", "2026-12-24", detail("00:00", "08:30", 1)),
-            ("delete", "ok", "2026-12-24", detail("08:30", "00:00", 2)),
+            ("update", "ok", "2026-12-24", detail("08:30", "07:30", 2)),
+            ("delete", "ok", "2026-12-24", detail("07:30", "00:00", 3)),
         ]
     );
 }
@@ -197,7 +267,10 @@ async fn joined_and_local_admins_can_change_but_other_subjects_cannot() {
         };
         let result = add_as(&collect, &audit, &actor, &session, "tauri", &payload).await;
         if allowed {
-            assert_eq!(result.unwrap().starts.last().unwrap().changed_by, "joined");
+            assert_eq!(
+                result.unwrap().starts.last().unwrap().changed_by.as_deref(),
+                Some("joined")
+            );
             revision += 1;
         } else {
             assert!(matches!(result, Err(BantoError::Forbidden)));

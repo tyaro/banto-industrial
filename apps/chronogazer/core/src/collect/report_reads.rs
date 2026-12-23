@@ -11,6 +11,7 @@ use crate::reports::compute::{
 };
 use crate::reports::day_start::settings::{
     self as day_start_settings, DayStartEdit, ReportDayStartPayload, ReportDayStartSettings,
+    ReportDayStartTimePayload,
 };
 use crate::reports::finals::{
     actions::{self, CompleteRequest, FinalRow, FinalStatus, FinalTarget},
@@ -181,7 +182,8 @@ impl CollectorService {
     }
 
     /// 帳票の 1 日の始まりの設定（#1628）。記録は読まないので、長い読み出しの絞りは通さない。
-    pub async fn report_day_starts(&self) -> Result<ReportDayStartSettings, BantoError> {
+    /// 変えた人の名前も含むので、外へは `rest::report_day_starts::list_as` を通して返す。
+    pub(crate) async fn report_day_starts(&self) -> Result<ReportDayStartSettings, BantoError> {
         let (now_ms, zone) = self.report_clock();
         day_start_settings::read(&self.inner.ctx.pool, &*zone, now_ms).await
     }
@@ -194,6 +196,18 @@ impl CollectorService {
     ) -> Result<DayStartEdit, BantoError> {
         let (now_ms, zone) = self.report_clock();
         day_start_settings::add(&self.inner.ctx.pool, &*zone, now_ms, actor, payload).await
+    }
+
+    /// 既にある適用開始日の時刻を変える。管理者かどうかは呼び出し側で確かめる。
+    pub(crate) async fn replace_report_day_start(
+        &self,
+        actor: &str,
+        apply_from: &str,
+        payload: &ReportDayStartTimePayload,
+    ) -> Result<DayStartEdit, BantoError> {
+        let (now_ms, zone) = self.report_clock();
+        let pool = &self.inner.ctx.pool;
+        day_start_settings::replace(pool, &*zone, now_ms, actor, apply_from, payload).await
     }
 
     /// 適用開始日を取り消す。管理者かどうかは呼び出し側で確かめる。

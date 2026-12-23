@@ -100,6 +100,7 @@ PUT /api/display-groups/order
 PUT /api/display-groups/{id}
 PUT /api/free-trends/{id}
 PUT /api/plc-connections/{id}
+PUT /api/report-day-starts/{applyFrom}
 PUT /api/report-print/{id}
 PUT /api/reports/{id}
 PUT /api/settings/auth

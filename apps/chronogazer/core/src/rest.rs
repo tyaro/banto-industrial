@@ -58,7 +58,7 @@
 //! | *      | `/api/display-groups[/order\|/{id}]` | `DisplayGroupPayload` | 表示グループ（viewer+ 読み取り / editor+ 書き込み、#393。表は `rest::display_groups` の doc） |
 //! | *      | `/api/tag-integration[/{tagId}]` | `TagIntegrationPayload` | 記録計の側の積算の設定（viewer+ 読み取り / editor+ 書き込み、#1306。表は `rest::tag_integration` の doc） |
 //! | *      | `/api/reports[/{id}[/duplicate]]` | `ReportPayload` | 帳票（日報・月報・年報）の定義（viewer+ 読み取り / editor+ 書き込み、#1232 段 1a。表は `rest::reports` の doc） |
-//! | *      | `/api/report-day-starts[/{applyFrom}]` | `ReportDayStartPayload` | 帳票の 1 日の始まりの設定（viewer+ 読み取り / admin のログインだけ書き込み、#1628。表は `rest::report_day_starts` の doc） |
+//! | *      | `/api/report-day-starts[/{applyFrom}]` | `ReportDayStartPayload` / `ReportDayStartTimePayload` | 帳票の 1 日の始まりの設定（viewer+ 読み取り / admin のログインだけ書き込み、#1628。表は `rest::report_day_starts` の doc） |
 //! | *      | `/api/tag-thresholds[/{tagId}]` | `TagThresholdsPayload` | 記録計の側のしきい値（viewer+ 読み取り / editor+ 書き込み、#532。表は `rest::tag_thresholds` の doc） |
 //! | GET    | `/api/collect`   | -                        | `CollectorStateView` (viewer+, #383 段階2b/R1-C) |
 //! | POST   | `/api/collect/start\|stop\|restart` | -     | `CollectOutcome` (editor+) |

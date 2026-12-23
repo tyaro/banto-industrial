@@ -133,7 +133,7 @@ use chronogazer_core::reports::compute::{
     parse_report_date, parse_report_month, DailyReportTable, MonthlyReportTable, YearlyReportTable,
 };
 use chronogazer_core::reports::day_start::settings::{
-    ReportDayStartPayload, ReportDayStartSettings,
+    ReportDayStartPayload, ReportDayStartSettings, ReportDayStartTimePayload,
 };
 use chronogazer_core::reports::finals::actions::{
     self as finals, CompleteRequest, FinalDetail, FinalFilter, FinalRow, FinalStatus, FinalTarget,
@@ -3469,7 +3469,7 @@ async fn reports_final_status(
     state.services.collect.report_final_status(target).await
 }
 
-/// `viewer`+: 帳票の 1 日の始まりの設定（#1628）。
+/// `viewer`+: 帳票の 1 日の始まりの設定（#1628）。変えた人の名前は `admin` のログインだけに返す。
 #[tauri::command]
 async fn report_day_starts_list(
     state: State<'_, AppState>,
@@ -3480,8 +3480,8 @@ async fn report_day_starts_list(
 async fn report_day_starts_list_body(
     state: &AppState,
 ) -> Result<ReportDayStartSettings, BantoError> {
-    require_role(state, Role::Viewer, report_day_starts::RESOURCE).await?;
-    state.services.collect.report_day_starts().await
+    let (_, actor) = trend_session(state, report_day_starts::RESOURCE).await?;
+    report_day_starts::list_as(&state.services.collect, &actor).await
 }
 
 /// `admin` のログインだけ: 適用開始日の追加。版の食い違いは REST の `409` と同じ本文の検証エラー。
@@ -3504,6 +3504,34 @@ async fn report_day_starts_add_body(
         &desktop_audit_actor(&identity, state.services.builtin_admin_id),
         &actor,
         "tauri",
+        &input,
+    )
+    .await
+}
+
+/// `admin` のログインだけ: 既にある適用開始日の時刻の変更。
+#[tauri::command]
+async fn report_day_starts_update(
+    state: State<'_, AppState>,
+    apply_from: String,
+    input: ReportDayStartTimePayload,
+) -> Result<ReportDayStartSettings, BantoError> {
+    report_day_starts_update_body(&state, &apply_from, input).await
+}
+
+async fn report_day_starts_update_body(
+    state: &AppState,
+    apply_from: &str,
+    input: ReportDayStartTimePayload,
+) -> Result<ReportDayStartSettings, BantoError> {
+    let (identity, actor) = trend_session(state, report_day_starts::RESOURCE).await?;
+    report_day_starts::replace_as(
+        &state.services.collect,
+        &state.services.audit,
+        &desktop_audit_actor(&identity, state.services.builtin_admin_id),
+        &actor,
+        "tauri",
+        apply_from,
         &input,
     )
     .await
@@ -5853,6 +5881,7 @@ pub fn run() {
             reports_complete,
             report_day_starts_list,
             report_day_starts_add,
+            report_day_starts_update,
             report_day_starts_remove,
             get_alarm_feed,
             set_alarm_feed,
@@ -11768,6 +11797,14 @@ mod tests {
             report_day_starts_add_body(&state, input(0)).await,
             Err(BantoError::Unauthorized)
         ));
+        let time = |revision| ReportDayStartTimePayload {
+            time: "07:30".into(),
+            expected_revision: Some(revision),
+        };
+        assert!(matches!(
+            report_day_starts_update_body(&state, "2026-12-24", time(0)).await,
+            Err(BantoError::Unauthorized)
+        ));
         for (name, role) in [("reader", Role::Viewer), ("writer", Role::Editor)] {
             let user = state
                 .services
@@ -11785,6 +11822,10 @@ mod tests {
                 Err(BantoError::Forbidden)
             ));
             assert!(matches!(
+                report_day_starts_update_body(&state, "2026-12-24", time(0)).await,
+                Err(BantoError::Forbidden)
+            ));
+            assert!(matches!(
                 report_day_starts_remove_body(&state, "2026-12-24", Some(0)).await,
                 Err(BantoError::Forbidden)
             ));
@@ -11798,12 +11839,21 @@ mod tests {
         state.set_session_for_test(Some(DesktopSession::Account(admin)));
         let added = report_day_starts_add_body(&state, input(0)).await.unwrap();
         assert_eq!(added.revision, 1);
-        assert_eq!(added.starts[0].changed_by, "boss");
+        assert_eq!(added.starts[0].changed_by.as_deref(), Some("boss"));
         let err = report_day_starts_add_body(&state, input(0))
             .await
             .expect_err("古い版");
         assert_eq!(only_field_error(err).field, "expectedRevision");
-        let removed = report_day_starts_remove_body(&state, "2026-12-24", Some(1))
+        let err = report_day_starts_update_body(&state, "2026-12-24", time(0))
+            .await
+            .expect_err("古い版");
+        assert_eq!(only_field_error(err).field, "expectedRevision");
+        let changed = report_day_starts_update_body(&state, "2026-12-24", time(1))
+            .await
+            .unwrap();
+        assert_eq!((changed.revision, changed.starts.len()), (2, 1));
+        assert_eq!(changed.starts[0].time, "07:30");
+        let removed = report_day_starts_remove_body(&state, "2026-12-24", Some(2))
             .await
             .unwrap();
         assert!(removed.starts.is_empty());
@@ -11825,8 +11875,57 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(count("denied", "denied"), 4);
-        assert_eq!((count("create", "ok"), count("delete", "ok")), (1, 1));
+        assert_eq!(count("denied", "denied"), 6);
+        for action in ["create", "update", "delete"] {
+            assert_eq!(count(action, "ok"), 1, "{action}");
+        }
+    }
+
+    /// 変えた人の名前は管理者のログインだけに返す。ログイン不要モードは、役割が admin でも除く。
+    #[tokio::test]
+    async fn report_day_starts_show_who_changed_them_only_to_a_logged_in_admin() {
+        let state = app_state().await;
+        let mut users = vec![];
+        for (name, role) in [
+            ("boss", Role::Admin),
+            ("reader", Role::Viewer),
+            ("writer", Role::Editor),
+        ] {
+            let user = state
+                .services
+                .users
+                .create_user(name, "password123", name, role)
+                .await
+                .unwrap();
+            users.push(DesktopSession::Account(user));
+        }
+        let boss = users.remove(0);
+        state.set_session_for_test(Some(boss.clone()));
+        let input = ReportDayStartPayload {
+            apply_from: "2026-12-24".into(),
+            time: "08:30".into(),
+            expected_revision: Some(0),
+        };
+        let added = report_day_starts_add_body(&state, input).await.unwrap();
+        let shown = report_day_starts_list_body(&state).await.unwrap();
+        assert_eq!(shown, added);
+        assert_eq!(shown.starts[0].changed_by.as_deref(), Some("boss"));
+        let mut hidden = serde_json::to_value(&shown).unwrap();
+        let row = hidden["starts"][0].as_object_mut().unwrap();
+        row.remove("changedBy").unwrap();
+        for user in users {
+            state.set_session_for_test(Some(user));
+            let read = report_day_starts_list_body(&state).await.unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), hidden);
+        }
+        state.set_session_for_test(Some(boss));
+        auth_config_apply_body(&state, true, "admin").await.unwrap();
+        assert!(matches!(
+            read_slot(&state).0,
+            Some(DesktopSession::AuthDisabledLocal(_))
+        ));
+        let read = report_day_starts_list_body(&state).await.unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), hidden);
     }
 
     /// **#1232 段 1a（Tauri 経路）**: REST と同じサービス・同じ検証・同じ監査の形。viewer は

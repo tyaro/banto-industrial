@@ -132,7 +132,9 @@ async fn a_moment_belongs_to_the_day_that_has_already_started() {
 mod edit {
     use super::super::super::compute::FixedZone;
     use super::super::super::finals::close_ms;
-    use super::super::settings::{self, DayStartEdit, ReportDayStartPayload};
+    use super::super::settings::{
+        self, DayStartEdit, ReportDayStartPayload, ReportDayStartTimePayload,
+    };
     use super::*;
     use crate::revision::is_revision_conflict;
 
@@ -154,6 +156,19 @@ mod edit {
             expected_revision: Some(revision),
         };
         settings::add(pool, &ZONE, now(), "boss", &payload).await
+    }
+
+    async fn replace(
+        pool: &SqlitePool,
+        date: &str,
+        time: &str,
+        revision: i64,
+    ) -> Result<DayStartEdit, BantoError> {
+        let payload = ReportDayStartTimePayload {
+            time: time.into(),
+            expected_revision: Some(revision),
+        };
+        settings::replace(pool, &ZONE, now() + 1, "chief", date, &payload).await
     }
 
     async fn remove(
@@ -214,8 +229,8 @@ mod edit {
             ("2026-12-24", "08:30")
         );
         assert_eq!(
-            (row.changed_by.as_str(), row.changed_at_ms),
-            ("boss", now())
+            (row.changed_by.as_deref(), row.changed_at_ms),
+            (Some("boss"), now())
         );
         // 8:30 の前でも、今日の日付の日報の始まりは 8:30。
         assert_eq!(edit.settings.today_time, "08:30");
@@ -242,6 +257,36 @@ mod edit {
         assert_eq!((edit.settings.revision, edit.settings.starts.len()), (4, 0));
     }
 
+    /// 変えるのは指した行の時刻・変えた人・変えた時刻だけ。同じ時刻でも保存し、版を進める。
+    #[tokio::test]
+    async fn replacing_changes_only_the_time_of_that_row_and_bumps_the_version() {
+        let pool = fixture().await.pool;
+        add(&pool, "2026-12-24", "08:30", 0).await.unwrap();
+        let old = add(&pool, "2027-01-01", "09:00", 1).await.unwrap().settings;
+        for (time, before, revision) in [("07:30", "08:30", 3), ("07:30", "07:30", 4)] {
+            let edit = replace(&pool, "2026-12-24", time, revision - 1)
+                .await
+                .unwrap();
+            assert_eq!((edit.before.as_str(), edit.after.as_str()), (before, time));
+            assert_eq!(edit.settings.revision, revision);
+            assert_eq!(edit.settings.today_time, time);
+            let row = &edit.settings.starts[0];
+            assert_eq!(
+                (row.apply_from.as_str(), row.time.as_str()),
+                ("2026-12-24", time)
+            );
+            assert_eq!(
+                (row.changed_by.as_deref(), row.changed_at_ms),
+                (Some("chief"), now() + 1)
+            );
+            assert_eq!(edit.settings.starts[1..], old.starts[1..]);
+            assert_eq!(
+                settings::read(&pool, &ZONE, now()).await.unwrap(),
+                edit.settings
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stale_versions_bad_input_duplicates_and_missing_rows_change_nothing() {
         let pool = fixture().await.pool;
@@ -253,6 +298,15 @@ mod edit {
             &remove(&pool, "2026-12-24", 0).await.unwrap_err()
         ));
         let none = settings::remove(&pool, &ZONE, now(), "2026-12-24", None).await;
+        assert!(is_revision_conflict(&none.unwrap_err()), "版が無い");
+        assert!(is_revision_conflict(
+            &replace(&pool, "2026-12-24", "09:00", 0).await.unwrap_err()
+        ));
+        let payload = ReportDayStartTimePayload {
+            time: "09:00".into(),
+            expected_revision: None,
+        };
+        let none = settings::replace(&pool, &ZONE, now(), "boss", "2026-12-24", &payload).await;
         assert!(is_revision_conflict(&none.unwrap_err()), "版が無い");
         for date in [
             "",
@@ -267,6 +321,8 @@ mod edit {
             assert_eq!(errors[0].0, "applyFrom", "{date}");
             let errors = fields(remove(&pool, date, 1).await.unwrap_err());
             assert_eq!(errors[0].0, "applyFrom", "{date}");
+            let errors = fields(replace(&pool, date, "08:30", 1).await.unwrap_err());
+            assert_eq!(errors[0].0, "applyFrom", "{date}");
         }
         for time in [
             "", "8:30", "24:00", "23:60", "08:30:00", "0830", "+8:30", "08:+3", "８:30",
@@ -274,10 +330,16 @@ mod edit {
             let errors = fields(add(&pool, "2026-12-25", time, 1).await.unwrap_err());
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].0, "time", "{time}");
+            let errors = fields(replace(&pool, "2026-12-24", time, 1).await.unwrap_err());
+            assert_eq!(errors[0].0, "time", "{time}");
         }
         assert_eq!(fields(add(&pool, "x", "x", 1).await.unwrap_err()).len(), 2);
         let errors = fields(add(&pool, "2026-12-24", "09:00", 1).await.unwrap_err());
-        assert!(errors[0].0 == "applyFrom" && errors[0].1.contains("既にあります"));
+        assert!(errors[0].0 == "applyFrom" && errors[0].1.contains("時刻の変更を使"));
+        assert!(matches!(
+            replace(&pool, "2026-12-25", "09:00", 1).await,
+            Err(BantoError::NotFound { .. })
+        ));
         assert!(matches!(
             remove(&pool, "2026-12-25", 1).await,
             Err(BantoError::NotFound { .. })
@@ -285,9 +347,9 @@ mod edit {
         assert_eq!(settings::read(&pool, &ZONE, now()).await.unwrap(), before);
     }
 
-    /// 前の日から後に掛かる完成版があれば足せず、示した日なら足せる。取り消しも同じ境目。
+    /// 前の日から後に掛かる完成版があれば足せず、示した日なら足せる。時刻の変更と取り消しも同じ境目。
     #[tokio::test]
-    async fn finals_that_reach_the_previous_day_block_both_changes() {
+    async fn finals_that_reach_the_previous_day_block_every_change() {
         // (種類, 期間, 年度の始まりの月, 期間の最後の日, 選べる最も早い日)
         for (kind, period, month, last, earliest) in [
             ("daily", "2026-12-23", 0, "2026-12-23", "2026-12-25"),
@@ -326,12 +388,23 @@ mod edit {
             let read = add(&pool, earliest, "08:30", 0).await.unwrap().settings;
             // 行のある日は、もう追加では選べない。
             assert!(read.earliest_apply_from.unwrap().as_str() > earliest);
-            remove(&pool, earliest, 1).await.unwrap();
+            replace(&pool, earliest, "07:30", 1).await.unwrap();
+            remove(&pool, earliest, 2).await.unwrap();
 
             set_day_starts(&pool, &[(&iso_date(blocked), 510)]).await;
-            let errors = fields(remove(&pool, &iso_date(blocked), 3).await.unwrap_err());
-            assert!(errors[0].1.contains(last) && errors[0].1.contains(earliest));
-            assert_eq!(DayStarts::load(&pool).await.unwrap().version(), 3);
+            for result in [
+                replace(&pool, &iso_date(blocked), "07:30", 4).await,
+                remove(&pool, &iso_date(blocked), 4).await,
+            ] {
+                let errors = fields(result.unwrap_err());
+                assert_eq!(errors[0].0, "applyFrom");
+                assert!(errors[0].1.contains(last) && errors[0].1.contains(earliest));
+            }
+            let kept = DayStarts::load(&pool).await.unwrap();
+            assert_eq!(
+                (kept.version(), kept.label_on(blocked)),
+                (4, "08:30".into())
+            );
         }
     }
 
