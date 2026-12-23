@@ -68,12 +68,6 @@
 	/** 未保存の入力がある間は、ほかの行の操作でそれを捨てない。 */
 	const rowsLocked = $derived(addDirty || editDirty);
 
-	/**
-	 * 成功の知らせは、次の入力を始めたら出さない（「未保存の変更があります」と並べない）。
-	 * 再読み込みのあとの案内（`unchanged`）は残す。
-	 */
-	const noticeVisible = $derived(notice !== '' && (unchanged || !rowsLocked));
-
 	const addExists = $derived(
 		settings?.starts.some((start) => start.applyFrom === addDateText.trim()) ?? false
 	);
@@ -101,6 +95,15 @@
 		applyFromError = '';
 		timeError = '';
 		unchanged = false;
+	}
+
+	/**
+	 * 成功の知らせは、次の入力を始めたら消す（「未保存の変更があります」と並べず、入力を
+	 * 戻しても出さない）。再読み込みのあとの案内（`unchanged`）は残す。
+	 * 部品はカレンダー・一覧から選んだときも `onTextInput` を呼ぶ。
+	 */
+	function dismissNotice(): void {
+		if (!unchanged) notice = '';
 	}
 
 	function resetAdd(): void {
@@ -317,7 +320,10 @@
 					id="day-start-edit-time"
 					bind:value={editTime}
 					text={editTimeText}
-					onTextInput={(text) => (editTimeText = text)}
+					onTextInput={(text) => {
+						editTimeText = text;
+						dismissNotice();
+					}}
 					disabled={busy}
 					invalid={!!timeError}
 				/>
@@ -352,7 +358,10 @@
 					id="day-start-date"
 					bind:value={addDate}
 					text={addDateText}
-					onTextInput={(text) => (addDateText = text)}
+					onTextInput={(text) => {
+						addDateText = text;
+						dismissNotice();
+					}}
 					min={settings.earliestApplyFrom ?? undefined}
 					disabled={busy}
 					invalid={!!applyFromError}
@@ -363,7 +372,10 @@
 					id="day-start-time"
 					bind:value={addTime}
 					text={addTimeText}
-					onTextInput={(text) => (addTimeText = text)}
+					onTextInput={(text) => {
+						addTimeText = text;
+						dismissNotice();
+					}}
 					disabled={busy}
 					invalid={!!timeError}
 				/>
@@ -405,7 +417,7 @@
 	{/if}
 
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
-	{#if noticeVisible}<p class="note" role="status">{notice}</p>{/if}
+	{#if notice}<p class="note" role="status">{notice}</p>{/if}
 	{#if stale || unchanged || (!settings && !busy)}
 		<div class="save-row">
 			<button type="button" disabled={busy} onclick={load}>再読み込み</button>

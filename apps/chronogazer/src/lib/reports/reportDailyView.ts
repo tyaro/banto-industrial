@@ -43,18 +43,16 @@ export function resolveDecimals(decimals: number | null): number {
 }
 
 /**
- * ms → `h:mm`（24 時間を超えうる）。負・非有限は空。完成版の Excel の `[h]:mm` と同じく分は
- * 切り捨てる（2026-12-23 オーナー決定）。ただし Excel は秒を四捨五入してから切り捨てるので、
- * 22 分 59.5 秒からは `0:23`。ちょうど 0.5 秒の境目まで合わせるため、時と分は Excel の表示と
- * 一致することを確かめた順序の浮動小数点の演算で取り出す（式を整理しない）。
+ * ms → `h:mm`（24 時間を超えうる）。負・非有限は空。完成版の Excel の `[h]:mm` と同じく、秒を
+ * 四捨五入してから分を切り捨てる（2026-12-23 オーナー決定。22 分 59.5 秒からは `0:23`）。
+ * 0.5 秒ちょうどの一部の値では Excel の表示がずれる（1 分。時だけが繰り上がると約 1 時間で、
+ * 352799500 ms が `98:59`）が、それには合わせず、整数の秒から時と分を取り出して正しい値を出す。
  */
 export function formatOnTime(ms: number): string {
 	if (!Number.isFinite(ms) || ms < 0) return '';
-	// Excel と同じく、日の単位に直して半秒を足してから切り捨てる。
-	const days = ms / 86_400_000 + 0.5 / 86_400;
-	const h = Math.floor(days * 24);
-	const hourOfDay = (days - Math.floor(days)) * 24;
-	const m = Math.floor((hourOfDay - Math.floor(hourOfDay)) * 60);
+	const seconds = Math.floor(ms / 1000 + 0.5);
+	const h = Math.floor(seconds / 3600);
+	const m = Math.floor((seconds % 3600) / 60);
 	return `${h}:${String(m).padStart(2, '0')}`;
 }
 

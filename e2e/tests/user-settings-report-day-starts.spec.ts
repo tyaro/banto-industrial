@@ -61,6 +61,9 @@ test('帳票の 1 日の始まり: 管理者は追加・変更・取り消し、
 	await time.press('Tab');
 	await expect(added).toHaveCount(0);
 	await section.getByRole('button', { name: '変更を取り消す' }).click();
+	// 入力を取り消しても、知らせは復活しない。
+	await expect(section.getByRole('button', { name: '変更を取り消す' })).toHaveCount(0);
+	await expect(added).toHaveCount(0);
 
 	await section.getByRole('button', { name: `${applyFrom} の時刻を変更` }).click();
 	await time.fill('09:00');
