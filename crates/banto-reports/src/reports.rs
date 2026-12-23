@@ -44,6 +44,7 @@
 //! `report_items.tag_id` はタグ ID（`tags.id`）。FK は張らない（0112 の注記）。
 
 pub mod compute;
+pub mod day_start;
 pub mod finals;
 pub mod print;
 pub mod sweep;

@@ -18,6 +18,7 @@ use banto_tsquery::{ChangeReason, SourceChange, SourceRead, TsQuery, UsedSources
 use sqlx::SqlitePool;
 
 use super::compute::{self, local_to_utc_ms, LocalZone, ReportComputeError, DAY_MS, HOUR_MS};
+use super::day_start::DayStarts;
 use super::{field_error, Report, ReportService};
 use crate::revision::{is_revision_conflict, revision_conflict_error};
 use banto_admin_services::users::Role;
@@ -93,7 +94,8 @@ fn invalid(field: &str, message: &str) -> BantoError {
 
 // 期間に掛かる読みだけで毎日の元を確認する。積算で前の値だけ読めた場合や、元が 0 件で
 // all_from_archive が真になる場合を「正常に読んだが件数がない」と取り違えない。
-fn archive_gate(
+// 表の「元は締め済み」（`sourcesSealed`）もこの判定を使う。
+pub(super) fn archive_gate(
     used: &UsedSources,
     days: &[String],
     from: i64,
@@ -209,8 +211,9 @@ impl FinalService<'_> {
         Ok(report.enabled && created.is_some_and(|t| t < to_ms))
     }
 
-    fn bounds(&self, report: &Report, period: &str) -> Result<(i64, i64), BantoError> {
-        compute::completion_bounds(self.zone, report, period).map_err(|err| match err {
+    async fn bounds(&self, report: &Report, period: &str) -> Result<(i64, i64), BantoError> {
+        let starts = DayStarts::load(self.pool).await?;
+        compute::completion_bounds(self.zone, &starts, report, period).map_err(|err| match err {
             ReportComputeError::Request(error) => error,
             _ => BantoError::Storage("帳票の対象期間を取得できません。".into()),
         })
@@ -229,7 +232,7 @@ impl FinalService<'_> {
         previous: Option<&FinalSnapshot>,
         manual: bool,
     ) -> Result<Result<compute::Completion, PendingReason>, BantoError> {
-        let bounds = self.bounds(report, period)?;
+        let bounds = self.bounds(report, period).await?;
         if now_ms < local_to_utc_ms(self.zone, self.local_close(bounds.1)) {
             return Ok(Err(PendingReason::BeforeClose));
         }
@@ -244,7 +247,7 @@ impl FinalService<'_> {
         now_ms: i64,
     ) -> Result<CompletionOutcome, BantoError> {
         let report = ReportService::new(self.pool.clone()).get(report_id).await?;
-        let (_, to) = self.bounds(&report, period)?;
+        let (_, to) = self.bounds(&report, period).await?;
         if !self.eligible(&report, to).await? {
             return Ok(CompletionOutcome::Ineligible);
         }
@@ -352,7 +355,7 @@ impl FinalService<'_> {
             return Ok(CompletionOutcome::Ineligible);
         }
         let bounds = (snapshot.from_ms, snapshot.to_ms);
-        if compute::completion_bounds(self.zone, &current, &key.period).ok() == Some(bounds)
+        if self.bounds(&current, &key.period).await.ok() == Some(bounds)
             && storage::latest(self.pool, key)
                 .await?
                 .is_some_and(|latest| {

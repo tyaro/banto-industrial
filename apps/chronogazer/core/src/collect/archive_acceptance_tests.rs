@@ -236,9 +236,14 @@ impl TwoDays {
         .expect("prune")
     }
 
+    /// 締めの前後で変わる「元は締め済み」の欄は、比べないように落とす（帳票の計算の試験で見る）。
     async fn daily(&self, day: i64) -> Result<DailyReportTable, BantoError> {
         let date = LocalDate::from_epoch_ms(L0 + day * 24 * H, OFFSET_MS);
-        self.svc.report_daily(self.report_id, date).await
+        let table = self.svc.report_daily(self.report_id, date).await?;
+        Ok(DailyReportTable {
+            sources_sealed: false,
+            ..table
+        })
     }
 
     async fn readings(&self) -> Readings {

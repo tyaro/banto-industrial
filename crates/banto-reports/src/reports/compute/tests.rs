@@ -16,6 +16,25 @@ use banto_tags::CollectionGroupService;
 use banto_tags::{CollectionGroupInput, TagInput};
 use tempfile::TempDir;
 
+mod day_start;
+
+/// 設定が空のとき（00:00）の区切り。
+fn midnight() -> DayStarts {
+    DayStarts::default()
+}
+
+fn day_bounds(zone: &dyn LocalZone, date: LocalDate) -> (i64, i64) {
+    midnight().day_bounds(zone, date)
+}
+
+fn completion_bounds(
+    zone: &dyn LocalZone,
+    report: &Report,
+    period: &str,
+) -> Result<(i64, i64), ReportComputeError> {
+    super::completion_bounds(zone, &midnight(), report, period)
+}
+
 const H: i64 = HOUR_MS;
 const HALF: i64 = 30 * 60_000;
 const JST: i64 = 9 * H;
@@ -201,7 +220,8 @@ impl Env {
         removed
     }
 
-    /// 締める前・締めた後・SQLite を消した後で同じ表になることを確かめ、その表を返す。
+    /// 締める前・締めた後・SQLite を消した後で同じ表になることを確かめ、その表を返す。違うのは
+    /// 「元は締め済み」の欄だけ。
     async fn three_ways(
         &self,
         report_id: i64,
@@ -218,13 +238,19 @@ impl Env {
             .compute(&zone, report_id, date, i64::MAX)
             .await
             .unwrap();
-        assert_eq!(before, closed, "締めた後");
+        assert!(!before.sources_sealed && closed.sources_sealed);
+        let unsealed = |t: DailyReportTable| DailyReportTable {
+            sources_sealed: false,
+            ..t
+        };
+        assert_eq!(before, unsealed(closed), "締めた後");
         self.remove_sqlite();
         let removed = self
             .compute(&zone, report_id, date, i64::MAX)
             .await
             .unwrap();
-        assert_eq!(before, removed, "SQLite を消した後");
+        assert!(removed.sources_sealed);
+        assert_eq!(before, unsealed(removed), "SQLite を消した後");
         before
     }
 }
@@ -322,7 +348,7 @@ fn day_bounds_follow_each_local_midnight() {
 }
 
 /// 夏時間の日は 23・25 行で、行の境はローカルの 0 時のまま。各 UTC の正時の値が 1 つずつの
-/// 行に入る（前後の日に漏れない）。正時でないずれの地域は断る。
+/// 行に入る（前後の日に漏れない）。ずれに秒の端数がある地域は断る。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daylight_saving_days_have_23_and_25_rows() {
     let e = env().await;
@@ -372,13 +398,13 @@ async fn daylight_saving_days_have_23_and_25_rows() {
     }
 
     let err = e
-        .compute(&FixedZone(5 * H + 30 * 60_000), id, day_d(), i64::MAX)
+        .compute(&FixedZone(5 * H + 30 * SEC), id, day_d(), i64::MAX)
         .await
         .unwrap_err();
     match err {
         ReportComputeError::Request(BantoError::Validation { field_errors }) => {
             assert_eq!(field_errors[0].field, "date");
-            assert_eq!(field_errors[0].message, NON_HOUR_OFFSET_MESSAGE);
+            assert_eq!(field_errors[0].message, NON_MINUTE_OFFSET_MESSAGE);
         }
         other => panic!("{other:?}"),
     }
@@ -1373,7 +1399,7 @@ async fn a_monthly_report_with_a_daylight_saving_day_keeps_local_midnights() {
     e.f.pool.close().await;
 }
 
-/// 種類の違う帳票・存在しない月・年・正時でないずれは検証の誤り。
+/// 種類の違う帳票・存在しない月・年・秒の端数のあるずれは検証の誤り。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn period_reports_reject_wrong_kinds_and_invalid_periods() {
     let e = env().await;
@@ -1409,7 +1435,7 @@ async fn period_reports_reject_wrong_kinds_and_invalid_periods() {
             "{y}"
         );
     }
-    let odd = FixedZone(5 * H + HALF);
+    let odd = FixedZone(5 * H + 30 * SEC);
     assert_eq!(
         error_field(
             monthly_at(&e, &odd, monthly_id, 2026, 12)

@@ -6,24 +6,26 @@
 //!
 //! ## 期間の区切りと行（§5.1・§5.2）
 //!
-//! - 日は、その日のローカルの 0 時と翌日のローカルの 0 時を**個別に** UTC へ変換した
-//!   `[頭, 次の頭)`（[`day_bounds`]）。行はその頭から UTC の 1 時間ごと。夏時間の日は 23・25 行に
+//! - 日は、その日の 1 日の始まり（[`DayStarts`]、既定はローカルの 0 時。#1628）と翌日の始まりを
+//!   **個別に** UTC へ変換した `[頭, 次の頭)`（[`DayStarts::day_bounds`]）。設定は 1 回の計算の
+//!   始めに 1 度だけ読み、終わりまで同じものを使う。行はその頭から UTC の 1 時間ごとで、最後が
+//!   1 時間に満たなければ短い行（始まりを変えた境目の日など）。夏時間の日は 23・25 行に
 //!   なる（行の見出しのローカルの時〔[`ReportRowHead::local_hour`]〕は 25 時間の日に同じ時が 2 回
 //!   出る）。ローカル時刻と UTC の対応は [`LocalZone`] から引く（本番は OS の
-//!   [`SystemZone`]、試験は差し替える）。ローカルの 0 時が無い日（夏時間の切り替えが 0 時）は
+//!   [`SystemZone`]、試験は差し替える）。始まりの時刻が無い日（夏時間の切り替えで飛ぶ）は
 //!   切り替え前のずれで変換する（後ろへずらす）。2 回ある日は先の方。
 //! - **月報の行は月の各日**（暦の日数のまま 28〜31 行。[`ReportDayRow`]: ローカルの日付と曜日
-//!   〔0 = 日曜 … 6 = 土曜〕）。区間は各日の [`day_bounds`]（固定の 24 時間で刻まない）。
+//!   〔0 = 日曜 … 6 = 土曜〕）。区間は各日の [`DayStarts::day_bounds`]（固定の 24 時間で刻まない）。
 //!   **年報の行は年度の始まりの月から 12 か月**（[`ReportMonthRow`]: ローカルの年・月）。区間は
-//!   月の 1 日のローカルの 0 時と翌月の 1 日のローカルの 0 時を個別に変換する。年度は「始まりの月
+//!   月の 1 日の始まりと翌月の 1 日の始まりを個別に変換する。年度は「始まりの月
 //!   がある年」（始まりの月 4 の 2026 年度 = 2026-04〜2027-03）。始まりの月は帳票の
 //!   `fiscal_year_start_month`（無ければ 4）。月報・年報の行は、日・月の区間をそのまま
 //!   `read_rows` へ渡して求める（日報の時の行を足し上げて作らない。積算の継ぎ目は `read_rows` が
 //!   行の境で続ける）。
-//! - 両端が UTC の正時にそろわない（UTC からのずれが正時でない地域）行があれば、初版の対象外として
-//!   検証の誤り（日報 `date`・月報 `month`・年報 `year`。§5.1、未決 §10 の 5。`read_rows` も
-//!   断る）で断る。帳票の種類が違えば `reportId`、月・年が範囲外（月 1〜12、年 1970〜9000）なら
-//!   月報は `month`・年報は `year`。
+//! - 両端が UTC の分にそろわない（UTC からのずれに秒の端数がある）行があれば、検証の誤り（日報
+//!   `date`・月報 `month`・年報 `year`。`read_rows` も断る）で断る。正時にそろわない行（+5:30 の
+//!   地域・08:30 始まり）は `read_rows` が境の 1 時間だけ 1 分の集計から作る。帳票の種類が違えば
+//!   `reportId`、月・年が範囲外（月 1〜12、年 1970〜9000）なら月報は `month`・年報は `year`。
 //!
 //! ## 読み（§6.1・§6.3、オーナーの助言 2026-12-08）
 //!
@@ -92,8 +94,9 @@ use banto_tstore::LocalDate;
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::day_start::{hhmm, iso_date, DayStartChange, DayStarts};
 use super::{
-    field_error, storage, Report, ReportItem, ReportService, AGG_AVERAGE, AGG_INTEGRAL,
+    field_error, finals, storage, Report, ReportItem, ReportService, AGG_AVERAGE, AGG_INTEGRAL,
     AGG_ON_TIME, DEFAULT_FISCAL_YEAR_START_MONTH, KIND_DAILY, KIND_MONTHLY, KIND_YEARLY,
 };
 use crate::tag_integration::{
@@ -103,6 +106,7 @@ use crate::tag_integration::{
 
 /// 1 時間（ms）。
 pub const HOUR_MS: i64 = 3_600_000;
+const MINUTE_MS: i64 = 60_000;
 /// 24 時間（ms）。
 pub const DAY_MS: i64 = 86_400_000;
 /// リングカウンタの前の値をさかのぼる上限（期間の始めから 31 日。オーナー決定 2026-12-08、
@@ -116,9 +120,12 @@ pub const REPORT_UNREADABLE_MESSAGE: &str = "この日の記録の一部（2 段
 /// 月報・年報で 2 段目の元が読めないときの文言（`month`・`year`。日報の文言は期間が「日」なので
 /// 別にしてある）。
 pub const REPORT_UNREADABLE_PERIOD_MESSAGE: &str = "この期間の記録の一部（2 段目に書き出した締めた日のファイル）が読めないか欠けているため帳票を作れません。期間を変えるか、管理者に確認してください";
-/// UTC からのずれが正時でない日の文言（§5.1 の初版の対象外）。
-pub const NON_HOUR_OFFSET_MESSAGE: &str =
-    "UTC からのずれが正時でない地域の帳票は、まだ作れません（1 時間の集計から行を作れないため）";
+/// UTC からのずれに秒の端数がある日の文言（1 分の集計からも行を作れない）。
+pub const NON_MINUTE_OFFSET_MESSAGE: &str =
+    "UTC からのずれに秒の端数がある地域の帳票は作れません（1 分の集計から行を作れないため）";
+/// 夏時間の切り替えと 1 日の始まりの変更が重なり、次の始まりが前の始まりより後にならない日の文言。
+pub const EMPTY_DAY_MESSAGE: &str =
+    "夏時間の切り替えと 1 日の始まりの変更が重なり、日の長さが無くなるため帳票を作れません";
 
 // --- ローカル時刻 -------------------------------------------------------------
 
@@ -172,13 +179,33 @@ pub fn local_to_utc_ms(zone: &dyn LocalZone, local_ms: i64) -> i64 {
         .unwrap_or_else(|| local_ms - candidates.iter().copied().min().unwrap_or(0))
 }
 
-/// その日のローカルの 0 時と翌日のローカルの 0 時を、個別に UTC へ変換した `[頭, 次の頭)`。
-pub fn day_bounds(zone: &dyn LocalZone, date: LocalDate) -> (i64, i64) {
-    let local = date.to_days_since_epoch() * DAY_MS;
-    (
-        local_to_utc_ms(zone, local),
-        local_to_utc_ms(zone, local + DAY_MS),
-    )
+/// `[from_ms, to_ms)` に掛かるローカルの日付（昇順、YYYYMMDD）。元のファイルはローカルの 0 時で
+/// 切るので、1 日の始まりが 0 時でなければ、帳票の最後の日の翌日も入る。
+fn source_days(zone: &dyn LocalZone, from_ms: i64, to_ms: i64) -> Vec<String> {
+    let day = |at_ms: i64| {
+        LocalDate::from_epoch_ms(at_ms, zone.offset_at_ms(at_ms)).to_days_since_epoch()
+    };
+    (day(from_ms)..=day(to_ms - 1))
+        .map(|d| LocalDate::from_epoch_ms(d * DAY_MS, 0).to_yyyymmdd())
+        .collect()
+}
+
+/// 期間が終わり、掛かる元が全部締め済みか。元の判定は完成版の判定（`finals::archive_gate`）と同じ。
+fn sources_sealed(
+    session: &RowsSession<'_>,
+    zone: &dyn LocalZone,
+    from_ms: i64,
+    to_ms: i64,
+    now_ms: i64,
+) -> bool {
+    to_ms <= now_ms
+        && finals::archive_gate(
+            &session.used_sources(),
+            &source_days(zone, from_ms, to_ms),
+            from_ms,
+            to_ms,
+        )
+        .is_ok()
 }
 
 // --- 結果の形 -----------------------------------------------------------------
@@ -201,14 +228,21 @@ pub struct DailyReportTable {
     pub to_ms: i64,
     /// 日の頭の UTC からのずれ（ms。完成版に記録する値、§5.1）。
     pub utc_offset_ms: i64,
-    /// 行（時刻の昇順。23・24・25 行）。
+    /// 期間の最初の日の 1 日の始まり（`HH:MM`）。
+    pub day_start: String,
+    /// 期間の途中で 1 日の始まりが変わった日（最初の日は含めない。日報ではいつも空）。
+    pub day_start_changes: Vec<DayStartChange>,
+    /// 期間が終わり、掛かる元が全部締め済みか。`false` なら途中の計算。完成できるかどうかは
+    /// 示さない（記録なしなどの判定は完成状況の口で読む）。
+    pub sources_sealed: bool,
+    /// 行（時刻の昇順。1 時間ごと、最後が 1 時間に満たなければ短い行。ふつう 24 行）。
     pub rows: Vec<ReportRowHead>,
     pub pages: Vec<ComputedPage>,
     /// 注記の節（ページ・項目の順）。
     pub notes: Vec<ReportNote>,
 }
 
-/// 月報の表（#1232 段 3a）。行は月の各日（ローカルの 0 時〜翌日の 0 時）。共通の欄は日報と同じ。
+/// 月報の表（#1232 段 3a）。行は月の各日（1 日の始まり〜翌日の始まり）。共通の欄は日報と同じ。
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MonthlyReportTable {
@@ -219,11 +253,17 @@ pub struct MonthlyReportTable {
     pub revision: i64,
     /// ローカルの年月（`YYYY-MM`）。
     pub month: String,
-    /// 月の `[fromMs, toMs)`（UTC の epoch ms。月の 1 日の 0 時〜翌月の 1 日の 0 時）。
+    /// 月の `[fromMs, toMs)`（UTC の epoch ms。月の 1 日の始まり〜翌月の 1 日の始まり）。
     pub from_ms: i64,
     pub to_ms: i64,
     /// 月の頭の UTC からのずれ（ms）。
     pub utc_offset_ms: i64,
+    /// 月の 1 日の 1 日の始まり（`HH:MM`）。
+    pub day_start: String,
+    /// 月の途中で 1 日の始まりが変わった日（1 日からの変更は `dayStart` に出る）。
+    pub day_start_changes: Vec<DayStartChange>,
+    /// 期間が終わり、掛かる元が全部締め済みか（日報と同じ）。
+    pub sources_sealed: bool,
     /// 行（日の昇順。28〜31 行）。
     pub rows: Vec<ReportDayRow>,
     pub pages: Vec<ComputedPage>,
@@ -242,8 +282,8 @@ pub struct ReportDayRow {
     pub weekday: u32,
 }
 
-/// 年報の表（#1232 段 3a）。行は年度の始まりの月から 12 か月（各月のローカルの 1 日の 0 時〜
-/// 翌月の 1 日の 0 時）。
+/// 年報の表（#1232 段 3a）。行は年度の始まりの月から 12 か月（各月の 1 日の始まり〜
+/// 翌月の 1 日の始まり）。
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct YearlyReportTable {
@@ -260,6 +300,12 @@ pub struct YearlyReportTable {
     pub from_ms: i64,
     pub to_ms: i64,
     pub utc_offset_ms: i64,
+    /// 年度の最初の日の 1 日の始まり（`HH:MM`）。
+    pub day_start: String,
+    /// 年度の途中で 1 日の始まりが変わった日（最初の日からの変更は `dayStart` に出る）。
+    pub day_start_changes: Vec<DayStartChange>,
+    /// 期間が終わり、掛かる元が全部締め済みか（日報と同じ）。
+    pub sources_sealed: bool,
     /// 行（月の昇順。12 行）。
     pub rows: Vec<ReportMonthRow>,
     pub pages: Vec<ComputedPage>,
@@ -279,13 +325,17 @@ pub struct ReportMonthRow {
 }
 
 /// 1 つの行の区間と見出し。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportRowHead {
     pub start_ms: i64,
     pub end_ms: i64,
     /// 行の頭のローカルの時（0〜23。25 時間の日は同じ時が 2 回）。
     pub local_hour: u32,
+    /// 行の頭のローカルの時刻（`HH:MM`）。
+    pub local_time: String,
+    /// 行の頭のローカルの日付（`YYYY-MM-DD`）。1 日の始まりが 0 時でなければ翌日の行がある。
+    pub local_date: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
@@ -401,7 +451,7 @@ pub struct ReportNote {
 /// 計算の誤り。
 #[derive(Debug)]
 pub enum ReportComputeError {
-    /// 定義が無い・日報でない・日付が正しくない・正時でないずれ（`NotFound`・`Validation`）。
+    /// 定義が無い・日報でない・日付が正しくない・分にそろわないずれ（`NotFound`・`Validation`）。
     Request(BantoError),
     /// 2 段目の元が読めない（422、[`ReportComputeError::unreadable_error`]）。中身はログ用。
     Unreadable(String),
@@ -620,7 +670,33 @@ pub async fn daily(
     now_ms: i64,
 ) -> Result<DailyReportTable, ReportComputeError> {
     let report = load_report(pool, report_id, KIND_DAILY, "日報の帳票ではありません").await?;
-    daily_table(pool, &query.rows_session(), zone, &report, date, now_ms).await
+    let starts = load_starts(pool).await?;
+    let session = query.rows_session();
+    daily_table(pool, &session, zone, &starts, &report, date, now_ms).await
+}
+
+async fn load_starts(pool: &SqlitePool) -> Result<DayStarts, ReportComputeError> {
+    DayStarts::load(pool)
+        .await
+        .map_err(|err| ReportComputeError::Unavailable(format!("{err:?}")))
+}
+
+/// 日報の行の見出し（注記の文に入る）。行がどれも正時から始まる日は「8 時」、端数のある日は
+/// 「08:30」。日報の日付より後の日付の行には「翌」を付ける。
+fn hour_labels(date: LocalDate, rows: &[ReportRowHead]) -> Vec<String> {
+    let date = iso_date(date);
+    let on_the_hour = rows.iter().all(|r| r.local_time.ends_with(":00"));
+    rows.iter()
+        .map(|r| {
+            let next = r.local_date > date;
+            match (next, on_the_hour) {
+                (false, true) => format!("{} 時", r.local_hour),
+                (true, true) => format!("翌 {} 時", r.local_hour),
+                (false, false) => r.local_time.clone(),
+                (true, false) => format!("翌 {}", r.local_time),
+            }
+        })
+        .collect()
 }
 
 fn check_day(date: LocalDate) -> Result<(), ReportComputeError> {
@@ -638,33 +714,36 @@ async fn daily_table(
     pool: &SqlitePool,
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
+    starts: &DayStarts,
     report: &Report,
     date: LocalDate,
     now_ms: i64,
 ) -> Result<DailyReportTable, ReportComputeError> {
     check_day(date)?;
-    let (from_ms, to_ms) = day_bounds(zone, date);
-    if from_ms.rem_euclid(HOUR_MS) != 0 || to_ms.rem_euclid(HOUR_MS) != 0 || to_ms <= from_ms {
-        return Err(ReportComputeError::Request(validation(
-            "date",
-            NON_HOUR_OFFSET_MESSAGE,
-        )));
-    }
+    let (from_ms, to_ms) = starts.day_bounds(zone, date);
+    check_minute_aligned(&[(from_ms, to_ms)], "date")?;
     let heads: Vec<ReportRowHead> = (from_ms..to_ms)
         .step_by(HOUR_MS as usize)
-        .map(|start| ReportRowHead {
-            start_ms: start,
-            end_ms: start + HOUR_MS,
-            local_hour: ((start + zone.offset_at_ms(start)).rem_euclid(DAY_MS) / HOUR_MS) as u32,
+        .map(|start| {
+            let offset = zone.offset_at_ms(start);
+            let minute = ((start + offset).rem_euclid(DAY_MS) / MINUTE_MS) as u32;
+            ReportRowHead {
+                start_ms: start,
+                end_ms: (start + HOUR_MS).min(to_ms),
+                local_hour: minute / 60,
+                local_time: hhmm(minute),
+                local_date: iso_date(LocalDate::from_epoch_ms(start, offset)),
+            }
         })
         .collect();
 
     let spans: Vec<Span> = heads
         .iter()
-        .map(|h| Span {
+        .zip(hour_labels(date, &heads))
+        .map(|(h, label)| Span {
             start_ms: h.start_ms,
             end_ms: h.end_ms,
-            label: format!("{} 時", h.local_hour),
+            label,
         })
         .collect();
     let ComputedPages { pages, notes, .. } =
@@ -676,10 +755,13 @@ async fn daily_table(
         title: report.title.clone().unwrap_or_else(|| report.name.clone()),
         stamp_labels: report.stamp_labels.clone(),
         revision: report.revision,
-        date: format!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
+        date: iso_date(date),
         from_ms,
         to_ms,
         utc_offset_ms: zone.offset_at_ms(from_ms),
+        day_start: starts.label_on(date),
+        day_start_changes: Vec::new(),
+        sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms),
         rows: heads,
         pages,
         notes,
@@ -695,14 +777,6 @@ const MAX_YEAR: i32 = 9000;
 /// 曜日（0 = 日曜 … 6 = 土曜）。1970-01-01 は木曜。
 fn weekday_of(date: LocalDate) -> u32 {
     (date.to_days_since_epoch() + 4).rem_euclid(7) as u32
-}
-
-/// `year` 年 `month` 月（1〜12）の 1 日のローカルの 0 時の UTC。
-fn month_start(zone: &dyn LocalZone, year: i32, month: u32) -> i64 {
-    local_to_utc_ms(
-        zone,
-        LocalDate::new(year, month, 1).to_days_since_epoch() * DAY_MS,
-    )
 }
 
 fn next_month(year: i32, month: u32) -> (i32, u32) {
@@ -732,22 +806,23 @@ async fn load_report(
     Ok(report)
 }
 
-/// 行の両端が UTC の正時にそろっていなければ誤り（`field`）。
-fn check_hour_aligned(bounds: &[(i64, i64)], field: &str) -> Result<(), ReportComputeError> {
-    if bounds.iter().all(|&(from, to)| {
-        from.rem_euclid(HOUR_MS) == 0 && to.rem_euclid(HOUR_MS) == 0 && to > from
-    }) {
-        Ok(())
-    } else {
-        Err(ReportComputeError::Request(validation(
-            field,
-            NON_HOUR_OFFSET_MESSAGE,
-        )))
+/// 行の両端が UTC の分にそろい、長さがあることを確かめる（違えば `field` の誤り）。
+fn check_minute_aligned(bounds: &[(i64, i64)], field: &str) -> Result<(), ReportComputeError> {
+    let error = |message| Err(ReportComputeError::Request(validation(field, message)));
+    if bounds
+        .iter()
+        .any(|&(from, to)| from.rem_euclid(MINUTE_MS) != 0 || to.rem_euclid(MINUTE_MS) != 0)
+    {
+        return error(NON_MINUTE_OFFSET_MESSAGE);
     }
+    if bounds.iter().any(|&(from, to)| to <= from) {
+        return error(EMPTY_DAY_MESSAGE);
+    }
+    Ok(())
 }
 
 /// 帳票 `report_id`（月報）の `year` 年 `month` 月（ローカル）の表を計算する。行は各日（各日の
-/// ローカルの 0 時と翌日の 0 時を個別に UTC へ変換。夏時間の日は 23・25 時間）。行の値は日の区間
+/// 始まりと翌日の始まりを個別に UTC へ変換。夏時間の日は 23・25 時間）。行の値は日の区間
 /// をそのまま `read_rows` へ渡して求める（日報の時の行を足し上げない。積算の継ぎ目は `read_rows`
 /// が行の境で続ける）。ほかの規則は日報と同じ（`compute_pages`）。
 pub async fn monthly(
@@ -760,10 +835,12 @@ pub async fn monthly(
     now_ms: i64,
 ) -> Result<MonthlyReportTable, ReportComputeError> {
     let report = load_report(pool, report_id, KIND_MONTHLY, "月報の帳票ではありません").await?;
+    let starts = load_starts(pool).await?;
     monthly_table(
         pool,
         &query.rows_session(),
         zone,
+        &starts,
         &report,
         year,
         month,
@@ -782,10 +859,12 @@ fn check_month(year: i32, month: u32) -> Result<(), ReportComputeError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn monthly_table(
     pool: &SqlitePool,
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
+    starts: &DayStarts,
     report: &Report,
     year: i32,
     month: u32,
@@ -793,22 +872,21 @@ async fn monthly_table(
 ) -> Result<MonthlyReportTable, ReportComputeError> {
     check_month(year, month)?;
     let (next_year, next_month) = next_month(year, month);
-    let from_ms = month_start(zone, year, month);
-    let to_ms = month_start(zone, next_year, next_month);
     let first = LocalDate::new(year, month, 1).to_days_since_epoch();
     let last = LocalDate::new(next_year, next_month, 1).to_days_since_epoch();
     let dates: Vec<LocalDate> = (first..last)
         .map(|d| LocalDate::from_epoch_ms(d * DAY_MS, 0))
         .collect();
-    let bounds: Vec<(i64, i64)> = dates.iter().map(|d| day_bounds(zone, *d)).collect();
-    check_hour_aligned(&bounds, "month")?;
+    let bounds: Vec<(i64, i64)> = dates.iter().map(|d| starts.day_bounds(zone, *d)).collect();
+    check_minute_aligned(&bounds, "month")?;
+    let (from_ms, to_ms) = (bounds[0].0, bounds[bounds.len() - 1].1);
     let rows: Vec<ReportDayRow> = dates
         .iter()
         .zip(&bounds)
         .map(|(d, &(start_ms, end_ms))| ReportDayRow {
             start_ms,
             end_ms,
-            date: format!("{:04}-{:02}-{:02}", d.year, d.month, d.day),
+            date: iso_date(*d),
             weekday: weekday_of(*d),
         })
         .collect();
@@ -833,6 +911,9 @@ async fn monthly_table(
         from_ms,
         to_ms,
         utc_offset_ms: zone.offset_at_ms(from_ms),
+        day_start: starts.label_on(dates[0]),
+        day_start_changes: starts.changes_within(dates[0], dates[dates.len() - 1]),
+        sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms),
         rows,
         pages,
         notes,
@@ -841,7 +922,7 @@ async fn monthly_table(
 
 /// 帳票 `report_id`（年報）の `fiscal_year` 年度（始まりの月がある年）の表を計算する。始まりの月は
 /// 帳票の `fiscal_year_start_month`（無ければ [`DEFAULT_FISCAL_YEAR_START_MONTH`]）。行は始まりの月
-/// から 12 か月（各月の 1 日のローカルの 0 時と翌月の 1 日の 0 時を個別に UTC へ変換）で、行の値は
+/// から 12 か月（各月の 1 日の始まりと翌月の 1 日の始まりを個別に UTC へ変換）で、行の値は
 /// 月の区間をそのまま `read_rows` へ渡して求める。ほかの規則は日報と同じ。
 pub async fn yearly(
     pool: &SqlitePool,
@@ -852,10 +933,12 @@ pub async fn yearly(
     now_ms: i64,
 ) -> Result<YearlyReportTable, ReportComputeError> {
     let report = load_report(pool, report_id, KIND_YEARLY, "年報の帳票ではありません").await?;
+    let starts = load_starts(pool).await?;
     Ok(yearly_table(
         pool,
         &query.rows_session(),
         zone,
+        &starts,
         &report,
         fiscal_year,
         now_ms,
@@ -888,6 +971,7 @@ async fn yearly_table(
     pool: &SqlitePool,
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
+    starts: &DayStarts,
     report: &Report,
     fiscal_year: i32,
     now_ms: i64,
@@ -903,10 +987,13 @@ async fn yearly_table(
         .iter()
         .map(|&(y, m)| {
             let (ny, nm) = next_month(y, m);
-            (month_start(zone, y, m), month_start(zone, ny, nm))
+            (
+                starts.start_ms(zone, LocalDate::new(y, m, 1)),
+                starts.start_ms(zone, LocalDate::new(ny, nm, 1)),
+            )
         })
         .collect();
-    check_hour_aligned(&bounds, "year")?;
+    check_minute_aligned(&bounds, "year")?;
     let rows: Vec<ReportMonthRow> = months
         .iter()
         .zip(&bounds)
@@ -931,7 +1018,10 @@ async fn yearly_table(
         notes,
         reads,
     } = compute_pages(pool, session, report, &spans, now_ms).await?;
-    let from_ms = bounds[0].0;
+    let (from_ms, to_ms) = (bounds[0].0, bounds[11].1);
+    let first = LocalDate::new(fiscal_year, start_month, 1);
+    let next = LocalDate::new(fiscal_year + 1, start_month, 1);
+    let last = LocalDate::from_epoch_ms((next.to_days_since_epoch() - 1) * DAY_MS, 0);
     Ok((
         YearlyReportTable {
             report_id: report.id,
@@ -942,8 +1032,11 @@ async fn yearly_table(
             fiscal_year,
             start_month,
             from_ms,
-            to_ms: bounds[11].1,
+            to_ms,
             utc_offset_ms: zone.offset_at_ms(from_ms),
+            day_start: starts.label_on(first),
+            day_start_changes: starts.changes_within(first, last),
+            sources_sealed: sources_sealed(session, zone, from_ms, to_ms, now_ms),
             rows,
             pages,
             notes,
@@ -1341,7 +1434,8 @@ pub struct Completion {
     pub from_ms: i64,
     pub to_ms: i64,
     pub utc_offset_ms: i64,
-    /// 対象のローカル日（YYYYMMDD、昇順）。さかのぼりの日は含めない。
+    /// 期間の UTC の範囲に掛かるローカルの日付（YYYYMMDD、昇順。元のファイルの日付）。1 日の始まりが
+    /// 0 時でなければ最後の日の翌日も入る。さかのぼりの日は含めない。
     pub days: Vec<String>,
     /// 「記録なし」の行がある（年報は日の行も含む）。
     pub missing: bool,
@@ -1387,15 +1481,14 @@ fn calendar(report: &Report, period: &str) -> Result<std::ops::Range<i64>, Repor
 /// 読み出しができないときにも使える、対象期間の UTC の両端（終端は含まない）。
 pub(crate) fn completion_bounds(
     zone: &dyn LocalZone,
+    starts: &DayStarts,
     report: &Report,
     period: &str,
 ) -> Result<(i64, i64), ReportComputeError> {
     let days = calendar(report, period)?;
-    let bounds = (
-        local_to_utc_ms(zone, days.start * DAY_MS),
-        local_to_utc_ms(zone, days.end * DAY_MS),
-    );
-    check_hour_aligned(&[bounds], "period")?;
+    let start_ms = |day: i64| starts.start_ms(zone, LocalDate::from_epoch_ms(day * DAY_MS, 0));
+    let bounds = (start_ms(days.start), start_ms(days.end));
+    check_minute_aligned(&[bounds], "period")?;
     Ok(bounds)
 }
 
@@ -1404,12 +1497,13 @@ pub(crate) fn completion_bounds(
 async fn missing_days(
     session: &RowsSession<'_>,
     zone: &dyn LocalZone,
+    starts: &DayStarts,
     report: &Report,
     reads: &[TagRead],
     dates: &[LocalDate],
 ) -> Result<Vec<Vec<String>>, ReportComputeError> {
-    let bounds: Vec<_> = dates.iter().map(|d| day_bounds(zone, *d)).collect();
-    check_hour_aligned(&bounds, "year")?;
+    let bounds: Vec<_> = dates.iter().map(|d| starts.day_bounds(zone, *d)).collect();
+    check_minute_aligned(&bounds, "year")?;
     let ranges: Vec<_> = bounds
         .into_iter()
         .map(|(start_ms, end_ms)| RowRange { start_ms, end_ms })
@@ -1426,10 +1520,7 @@ async fn missing_days(
                 .and_then(|b| row_value(item, b))
                 .is_none()
             {
-                days.push(format!(
-                    "{:04}-{:02}-{:02}",
-                    date.year, date.month, date.day
-                ));
+                days.push(iso_date(*date));
             }
         }
         fields.push(days);
@@ -1451,10 +1542,13 @@ pub async fn completion(
         .map(|day| LocalDate::from_epoch_ms(day * DAY_MS, 0))
         .collect();
     let first = dates[0];
+    let starts = load_starts(pool).await?;
     let session = query.rows_session();
+    let mut hours = Vec::new();
     let (table, pages, from_ms, to_ms, utc_offset_ms, annual_reads) = match report.kind.as_str() {
         KIND_DAILY => {
-            let t = daily_table(pool, &session, zone, report, first, now_ms).await?;
+            let t = daily_table(pool, &session, zone, &starts, report, first, now_ms).await?;
+            hours = hour_labels(first, &t.rows);
             (
                 serde_json::to_value(&t),
                 t.pages,
@@ -1469,6 +1563,7 @@ pub async fn completion(
                 pool,
                 &session,
                 zone,
+                &starts,
                 report,
                 first.year,
                 first.month,
@@ -1485,7 +1580,8 @@ pub async fn completion(
             )
         }
         KIND_YEARLY => {
-            let (t, reads) = yearly_table(pool, &session, zone, report, first.year, now_ms).await?;
+            let (t, reads) =
+                yearly_table(pool, &session, zone, &starts, report, first.year, now_ms).await?;
             (
                 serde_json::to_value(&t),
                 t.pages,
@@ -1505,7 +1601,7 @@ pub async fn completion(
             .flat_map(|i| &i.cells)
             .any(|cell| matches!(cell.state, CellState::Pending | CellState::NotApplicable));
     let mut days = match annual_reads.filter(|_| !unusable) {
-        Some(reads) => missing_days(&session, zone, report, &reads, &dates).await?,
+        Some(reads) => missing_days(&session, zone, &starts, report, &reads, &dates).await?,
         None => Vec::new(),
     }
     .into_iter();
@@ -1519,7 +1615,9 @@ pub async fn completion(
                 }
                 let row = &table["rows"][index];
                 labels.push(match report.kind.as_str() {
-                    KIND_DAILY => format!("{}時（{}行目）", row["localHour"], index + 1),
+                    KIND_DAILY => {
+                        format!("{}（{}行目）", hours[index].replace(' ', ""), index + 1)
+                    }
                     KIND_MONTHLY => format!("{}日", index + 1),
                     _ => format!("{}年{}月", row["year"], row["month"]),
                 });
@@ -1544,7 +1642,7 @@ pub async fn completion(
         from_ms,
         to_ms,
         utc_offset_ms,
-        days: dates.into_iter().map(LocalDate::to_yyyymmdd).collect(),
+        days: source_days(zone, from_ms, to_ms),
         missing: !missing_fields.is_empty(),
         missing_fields,
         unusable,
