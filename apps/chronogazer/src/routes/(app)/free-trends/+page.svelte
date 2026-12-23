@@ -250,6 +250,8 @@
 	/** 下書きを始められるのは、作れる人か、その自由トレンドを変えられる人。 */
 	const canDraftSelected = $derived(selected !== null && (canCreate || canEditSelected));
 	const paneOpen = $derived(creating || (editing && canDraftSelected));
+	/** 「記録」ページは閲覧公開では入れないので、そのときはリンクを出さない。 */
+	const tagsHref = $derived(sessionStore.publicViewer ? null : resolveAppPath('/tags'));
 	/** 編集欄に出す下書き。持っていなければ保存された内容（新規は空）から始める。 */
 	const working = $derived.by((): FreeTrendDraft | null => {
 		if (creating) return newDraft ?? emptyDraft();
@@ -978,7 +980,7 @@
 									pens={trendPens}
 									views={penViews}
 									timeLabel={collectTimeLabel}
-									tagsHref={resolveAppPath('/tags')}
+									{tagsHref}
 									data={trendFeedCurrent ? trendFeed.data : null}
 									view={trendFeedCurrent ? trendFeed.view : null}
 									following={!trendFeedCurrent || trendFeed.following}

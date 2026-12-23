@@ -31,7 +31,10 @@
  * No `waitForTimeout`/`sleep`: every wait is a locator auto-retry.
  */
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { RUN_DIR_ENV, RUN_TOKEN_ENV, ownsRunDir } from '../chronogazer-e2e-run-dir';
 
 const ADMIN_USERNAME = 'pv-admin';
 const ADMIN_PASSWORD = 'E2ePvAdminPass1';
@@ -58,6 +61,8 @@ const PV_CONNECTION = 'PV-シミュレーション';
 const PV_COLLECTION_GROUP = 'PV-収集';
 const PV_TAG_SCALED = 'PV-工学値';
 const PV_TAG_UNSET = 'PV-レンジなし';
+const PV_TAG_INVALID = 'PV-設定不正';
+const PV_FREE_TREND = 'PV-自由トレンド';
 const PV_GROUPS = [
 	{ name: 'PV-デジタル', kind: 'digital' },
 	{ name: 'PV-バー', kind: 'bar' },
@@ -108,11 +113,12 @@ async function cleanupMonitorFixtures(
 			expect([204, 404], `DELETE ${listUrl}/${row.id}`).toContain(res.status());
 		}
 	};
+	await deleteByName('/api/free-trends', [PV_FREE_TREND]);
 	await deleteByName(
 		'/api/display-groups',
 		PV_GROUPS.map((g) => g.name)
 	);
-	await deleteByName('/api/tags', [PV_TAG_SCALED, PV_TAG_UNSET]);
+	await deleteByName('/api/tags', [PV_TAG_SCALED, PV_TAG_UNSET, PV_TAG_INVALID]);
 	await deleteByName('/api/collection-groups', [PV_COLLECTION_GROUP]);
 	await deleteByName('/api/plc-connections', [PV_CONNECTION]);
 }
@@ -279,6 +285,30 @@ test.describe.serial('ChronoGazer viewer-public mode', () => {
 			timeMs: Date.now() - 10_000,
 			text: noteText
 		});
+		// 設定不正のペン（自由トレンド）。REST は不正なアドレスを受け付けないので、
+		// DB の行を直接書き換える（user-simulator-monitor.spec.ts と同じ）。
+		const invalid = await postJson<NamedRow>(page.request, headers, '/api/tags', {
+			...tagBase,
+			name: PV_TAG_INVALID,
+			address: '40003'
+		});
+		const runDir = process.env[RUN_DIR_ENV] ?? '';
+		expect(ownsRunDir(runDir, process.env[RUN_TOKEN_ENV]), '一時ディレクトリの所有').toBe(true);
+		const db = new DatabaseSync(path.join(runDir, 'chronogazer-e2e-public-viewer.sqlite3'));
+		try {
+			db.exec('PRAGMA busy_timeout = 5000');
+			const result = db
+				.prepare('UPDATE tags SET address = ? WHERE id = ?')
+				.run('D3000', invalid.id);
+			expect(Number(result.changes)).toBe(1);
+		} finally {
+			db.close();
+		}
+		const freeTrend = await postJson<NamedRow>(page.request, headers, '/api/free-trends', {
+			name: PV_FREE_TREND,
+			timeWindowSec: 300,
+			pens: [{ tagId: scaled.id }, { tagId: invalid.id }]
+		});
 		const start = await page.request.post('/api/collect/start', { headers });
 		expect(start.ok(), `POST /api/collect/start が ${start.status()}`).toBe(true);
 
@@ -334,6 +364,16 @@ test.describe.serial('ChronoGazer viewer-public mode', () => {
 				await expect(panel.getByRole('link')).toHaveCount(0);
 			}
 			await expect(viewer.getByRole('button', { name: 'ログアウト' })).toHaveCount(0);
+
+			// 自由トレンドの設定不正のペン: ログインした人（`page`）には「記録」への
+			// リンクが出て、閲覧者には出ない。
+			const fixLink = (target: Page) => target.getByRole('link', { name: '「記録」ページで直す' });
+			for (const target of [page, viewer]) {
+				await target.goto(`/free-trends?id=${freeTrend.id}`);
+				await expect(target.getByText('設定不正（収集対象外）')).toBeVisible({ timeout: 20_000 });
+			}
+			await expect(fixLink(page)).toHaveAttribute('href', '/tags');
+			await expect(fixLink(viewer)).toHaveCount(0);
 		} finally {
 			await context.close();
 		}
