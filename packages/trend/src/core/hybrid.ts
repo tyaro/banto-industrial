@@ -36,6 +36,15 @@
  * - 履歴の区間: `min(binEndMs(tMs, 履歴の binMs, 元の次の tMs), 履歴の取得範囲の終わり)`。途中の穴・
  *   取得範囲の終わり・ライブとの隙間・ライブの無いペンで範囲が延びた場合が、どれもこれで切れる。
  *   取得範囲の終わり以後に始まる区間は使わない。
+ * - ただし、その区間と次の履歴の区間の両方に値があり、始まり同士の間隔が `binMs * GAP_BIN_RATIO`
+ *   （`envelopePath` と同じ 1.5 倍）以下なら、次の区間の始まりまで（取得範囲の終わりは超えない）。
+ *   短い時間窓の履歴は実際のサンプル時刻の点と `binMs` = 収集周期で返り、間隔が周期より少し長いだけで
+ *   欠測になるのを防ぐ。`liveFrom` があるペンでは延長は `liveFrom` で止め、またぐ区間の判定は延長前の
+ *   終わりで行う（延長で読み直しは増えない）。'samples' の系列は延ばさない。
+ * - `liveFrom` より前の最後の履歴の区間（またぐ区間が無いとき）は、次の履歴の区間でなくライブを見る:
+ *   その区間とライブの最初の区間の両方に値があり、`liveFrom - tMs` が `binMs * GAP_BIN_RATIO` 以下で、
+ *   取得範囲の終わりが `liveFrom` 以後なら `liveFrom` まで。取得範囲の終わりが手前なら、読んでいない
+ *   時刻なので延ばさない。
  * - 境界の区間（読み直し、またはまだで欠測）: `liveFrom`。
  * - ライブの区間: その格子の終わり（`floor(tMs / w) * w + w`）。先頭の途中区間（`tMs = liveFrom`）も
  *   その格子の終わりで、次の値のある格子までは欠測。
@@ -47,7 +56,7 @@
  * つながる。
  */
 
-import { binEndMs } from './geometry';
+import { binEndMs, GAP_BIN_RATIO } from './geometry';
 import type { TrendData, TrendSeries } from './data';
 import type { LiveBuffers, LivePen, LiveSample } from './live';
 import { isAbortError, type TrendFetch } from './loader';
@@ -162,33 +171,54 @@ export function withTrueEnds(spans: readonly BinSpan[], rangeEndMs: number): Bin
 	return out;
 }
 
-/** 履歴の区間とその本当の終わり（`min(binEndMs, 取得範囲の終わり)`）。取得範囲の終わり以後は使わない。 */
-function historySpans(series: TrendSeries, rangeEndMs: number): BinSpan[] {
-	const out: BinSpan[] = [];
+/** 履歴の区間。`baseEndMs` は延長前の終わり（`min(binEndMs, 取得範囲の終わり)`）。 */
+interface HistorySpan extends BinSpan {
+	baseEndMs: number;
+}
+
+/** 始まりが `tMs` の区間から `nextTMs` の区間までを続きとみなせる間隔か。'samples' はみなさない。 */
+function isContinuous(series: TrendSeries, tMs: number, nextTMs: number): boolean {
+	const { binMs } = series;
+	return (
+		series.kind !== 'samples' &&
+		fin(binMs) &&
+		binMs > 0 &&
+		nextTMs > tMs &&
+		nextTMs - tMs <= binMs * GAP_BIN_RATIO
+	);
+}
+
+/** 履歴の区間とその本当の終わり（冒頭の規則）。取得範囲の終わり以後は使わない。 */
+function historySpans(series: TrendSeries, rangeEndMs: number): HistorySpan[] {
+	const out: HistorySpan[] = [];
 	const { bins, binMs } = series;
 	for (let i = 0; i < bins.length; i++) {
 		const b = bins[i];
 		if (!fin(b.tMs)) continue;
 		if (b.tMs >= rangeEndMs) break;
-		out.push({ bin: b, endMs: Math.min(binEndMs(b.tMs, binMs, bins[i + 1]?.tMs), rangeEndMs) });
+		const next = bins[i + 1];
+		const baseEndMs = Math.min(binEndMs(b.tMs, binMs, next?.tMs), rangeEndMs);
+		const joins = next && hasValue(b) && hasValue(next) && isContinuous(series, b.tMs, next.tMs);
+		const endMs = joins ? Math.max(baseEndMs, Math.min(next.tMs, rangeEndMs)) : baseEndMs;
+		out.push({ bin: b, endMs, baseEndMs });
 	}
 	return out;
 }
 
 /**
- * 履歴の系列を `liveFrom` で分ける。`before` は本当の終わりが `liveFrom` 以下の区間（`historySpans`）、
- * `straddle` は `liveFrom` をまたぐ区間の始まり。
+ * 履歴の系列を `liveFrom` で分ける。`before` は延長前の終わりが `liveFrom` 以下の区間（本当の終わりは
+ * `liveFrom` で止める）、`straddle` は延長前の終わりが `liveFrom` をまたぐ区間の始まり。
  */
 function splitHistory(
 	series: TrendSeries,
 	rangeEndMs: number,
 	liveFrom: number
-): { before: BinSpan[]; straddle: number | null } {
-	const before: BinSpan[] = [];
+): { before: HistorySpan[]; straddle: number | null } {
+	const before: HistorySpan[] = [];
 	for (const sp of historySpans(series, rangeEndMs)) {
 		if (sp.bin.tMs >= liveFrom) break;
-		if (sp.endMs > liveFrom) return { before, straddle: sp.bin.tMs };
-		before.push(sp);
+		if (sp.baseEndMs > liveFrom) return { before, straddle: sp.bin.tMs };
+		before.push({ ...sp, endMs: Math.min(sp.endMs, liveFrom) });
 	}
 	return { before, straddle: null };
 }
@@ -293,6 +323,7 @@ export function hybridData(input: HybridInput): TrendData | null {
 		const interval = input.sampleIntervalMs?.[penId] ?? estimateIntervalMs(lp.samples);
 		const w = liveBinMs(base, interval);
 		const out: BinSpan[] = [];
+		const bins = liveBins(lp.samples, lp.liveFrom, w);
 		if (hs && history) {
 			const { before, straddle } = splitHistory(hs, history.range.endMs, lp.liveFrom);
 			out.push(...before);
@@ -300,10 +331,19 @@ export function hybridData(input: HybridInput): TrendData | null {
 				const got = boundary?.[boundaryKey(penId, straddle, lp.liveFrom)];
 				const bin = got ? { ...got, tMs: straddle } : { tMs: straddle, min: null, max: null };
 				out.push({ bin, endMs: lp.liveFrom });
+			} else if (before.length > 0) {
+				// つなぎ目の前の区間は、次の履歴でなくライブの最初の区間との続きで終わりを決める。
+				const last = before[before.length - 1];
+				const joins =
+					history.range.endMs >= lp.liveFrom &&
+					bins.length > 0 &&
+					hasValue(bins[0]) &&
+					hasValue(last.bin) &&
+					isContinuous(hs, last.bin.tMs, lp.liveFrom);
+				out[out.length - 1] = { bin: last.bin, endMs: joins ? lp.liveFrom : last.baseEndMs };
 			}
 		}
-		for (const b of liveBins(lp.samples, lp.liveFrom, w))
-			out.push({ bin: b, endMs: Math.floor(b.tMs / w) * w + w });
+		for (const b of bins) out.push({ bin: b, endMs: Math.floor(b.tMs / w) * w + w });
 		spans[penId] = { spans: out, binMs: w };
 	}
 

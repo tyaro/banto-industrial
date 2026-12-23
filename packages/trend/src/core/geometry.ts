@@ -26,6 +26,12 @@ import type { Bin } from './pens';
 
 type Scale = (v: number) => number;
 
+/**
+ * 隣の区間の始まりとの間隔が `binMs` の何倍までなら続きとみなすか（超えたら線を切る）。
+ * `hybrid.ts` の「本当の終わり」も同じ基準を使う。
+ */
+export const GAP_BIN_RATIO = 1.5;
+
 const fin = (v: number | null | undefined): v is number =>
 	typeof v === 'number' && Number.isFinite(v);
 const r2 = (v: number) => Math.round(v * 100) / 100;
@@ -134,7 +140,7 @@ export function envelopePath(
 			endSegment();
 			continue;
 		}
-		if (binOk && prevT !== null && b.tMs - prevT > binMs * 1.5) endSegment();
+		if (binOk && prevT !== null && b.tMs - prevT > binMs * GAP_BIN_RATIO) endSegment();
 		prevT = b.tMs;
 		const yLo = y(Math.min(lo, hi));
 		const yHi = y(Math.max(lo, hi));
