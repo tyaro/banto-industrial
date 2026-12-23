@@ -338,3 +338,53 @@ fn the_period_sits_under_the_title_and_shifts_the_rest_by_one_row() {
         assert!(!sheet.contains("<f>"));
     }
 }
+
+/// 「1 だった時間」は整数の秒にしてから日数で書く。端数のままだと Excel の [h]:mm が誤る。
+#[test]
+fn on_time_cells_are_written_as_whole_seconds() {
+    // (元の値 ms, 書く秒)
+    let cases = [
+        (352_799_500.0, 352_800.0),
+        (25_199_500.0, 25_200.0),
+        (1_379_500.0, 1_380.0),
+        (1_379_000.0, 1_379.0),
+        // 端数つきの平均。
+        (25_199_499.75, 25_199.0),
+    ];
+    let mut s = snapshot();
+    s.table["rows"] = json!(vec![json!({"localHour":1}); cases.len()]);
+    for page in s.table["pages"].as_array_mut().unwrap() {
+        for item in page["items"].as_array_mut().unwrap() {
+            // 1 件おきに「＊」の付く欄。
+            item["cells"] = json!(cases
+                .iter()
+                .enumerate()
+                .map(|(i, (ms, _))| {
+                    json!({"state":if i % 2 == 0 { "ok" } else { "partial" },"value":ms})
+                })
+                .collect::<Vec<_>>());
+        }
+    }
+    let tail =
+        |ms: f64, incomplete: bool| json!({"value":ms,"outOfRange":false,"incomplete":incomplete});
+    s.table["pages"][0]["items"][1]["tail"] = json!({
+        "max":tail(352_799_500.0, false),"min":tail(1_379_500.0, true),
+        "avg":tail(25_199_499.75, false),"sum":tail(25_199_500.0, true)});
+
+    let bytes = render(&s).unwrap();
+    let mut book = Xlsx::new(Cursor::new(&bytes)).unwrap();
+    let page = book.worksheet_range("A_B").unwrap();
+    let days = |row: usize| match &page[(row, 4)] {
+        Data::DateTime(d) => d.as_f64(),
+        Data::Float(n) => *n,
+        other => panic!("時間が数値ではありません {other:?}"),
+    };
+    for (i, (ms, seconds)) in cases.iter().enumerate() {
+        assert_eq!(days(8 + i), seconds / 86_400.0, "{ms}");
+    }
+    // 末尾の行（最大・最小・平均・合計）。
+    let end = 8 + cases.len();
+    for (i, seconds) in [352_800.0, 1_380.0, 25_199.0, 25_200.0].iter().enumerate() {
+        assert_eq!(days(end + i), seconds / 86_400.0, "末尾 {i}");
+    }
+}
