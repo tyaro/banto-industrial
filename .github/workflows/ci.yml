@@ -1163,7 +1163,15 @@ jobs:
       # 無いと壊れる。GitHub のランナーは checkout 先が同じパスなので、ワークスペース
       # 直下へ展開すれば一致する。`--extract-overwrite` は展開先に既存ファイルが
       # あっても失敗させないため。
+      # TEMP / TMP: 既定の一時フォルダは C:（OS のディスク）で、書き込みが毎秒 400 回ほどで
+      # 頭打ちになる（1 回 11〜14 ms、CPU は 10〜15%）。試験は一時フォルダに SQLite を作って
+      # 確定のたびにディスクへ書き出すので、待ち行列ができ、時間を見る試験（chronogazer_server の
+      # 停止の上限 3 秒など）がときどき落ちた。作業用のディスク（runner.temp、1 回 0.5 ms 前後）へ
+      # 向ける。計測は .config/nextest.toml の「一時フォルダのディスク」（2026-12-23）。
       - name: test (nextest)
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci --partition count:${{ matrix.shard }}/3
       # テストごとの所要時間（遅いテスト探し用）。失敗しても残す。
       - name: Upload nextest junit
