@@ -684,6 +684,7 @@
 							bind:width
 							{onRangeChange}
 							legendLabel="ペン"
+							legendPlacement="right"
 						/>
 					</section>
 				{/if}

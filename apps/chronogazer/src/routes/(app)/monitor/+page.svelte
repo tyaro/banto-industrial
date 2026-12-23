@@ -4,6 +4,9 @@
 	 * （`routes/+page.ts`、`routes/login/+page.svelte`）。閲覧公開のセッションにも
 	 * 開いている（`navigation.ts` の `publicViewer: true`）。
 	 *
+	 * 表示グループが 1 つだけ（束も無い）のときはタブの列を出さず、名前を「監視」の横に出す
+	 * （2026-12-23 オーナー決定。トレンドを画面いっぱいに使う）。
+	 *
 	 * D-1 でやること:
 	 *
 	 * - **表示グループのタブ**（表示の並び）。選択は URL の `?group=<id>` に載せ、
@@ -133,6 +136,9 @@
 	const visibleGroups = $derived(
 		bundles === null ? (groups ?? []) : groupsOfBundle(groups ?? [], selectedBundleKey)
 	);
+
+	/** 表示グループが 1 つだけ（束も無い）ならタブの列は出さず、名前を見出しに出す（2026-12-23）。 */
+	const showTabs = $derived(bundles !== null || (groups?.length ?? 0) > 1);
 
 	/** 束のタブを押すと、その束の最初のグループを見せる。 */
 	function showBundle(key: string | null): void {
@@ -365,6 +371,9 @@
 <div class="page">
 	<div class="page-header">
 		<h2>監視</h2>
+		{#if !showTabs && selectedGroup}
+			<h3 class="group-name" title={selectedGroup.name}>{selectedGroup.name}</h3>
+		{/if}
 	</div>
 
 	{#if groups === null && displayGroupCatalog.error !== null}
@@ -417,23 +426,25 @@
 				{/each}
 			</div>
 		{/if}
-		<div class="tabs" role="tablist" aria-label="表示グループ">
-			{#each visibleGroups as group, index (group.id)}
-				<button
-					type="button"
-					role="tab"
-					id={`monitor-tab-${group.id}`}
-					aria-selected={group.id === selection.id}
-					aria-controls="monitor-panel"
-					tabindex={group.id === selection.id ? 0 : -1}
-					class:active={group.id === selection.id}
-					onclick={() => showGroup(group.id)}
-					onkeydown={(event) => onTabKeydown(event, index)}
-				>
-					{group.name}
-				</button>
-			{/each}
-		</div>
+		{#if showTabs}
+			<div class="tabs" role="tablist" aria-label="表示グループ">
+				{#each visibleGroups as group, index (group.id)}
+					<button
+						type="button"
+						role="tab"
+						id={`monitor-tab-${group.id}`}
+						aria-selected={group.id === selection.id}
+						aria-controls="monitor-panel"
+						tabindex={group.id === selection.id ? 0 : -1}
+						class:active={group.id === selection.id}
+						onclick={() => showGroup(group.id)}
+						onkeydown={(event) => onTabKeydown(event, index)}
+					>
+						{group.name}
+					</button>
+				{/each}
+			</div>
+		{/if}
 
 		{#if selection.missingRequested !== null}
 			<p class="note warn" role="status">
@@ -445,8 +456,8 @@
 			<div
 				class="panel"
 				id="monitor-panel"
-				role="tabpanel"
-				aria-labelledby={`monitor-tab-${selectedGroup.id}`}
+				role={showTabs ? 'tabpanel' : undefined}
+				aria-labelledby={showTabs ? `monitor-tab-${selectedGroup.id}` : undefined}
 			>
 				{#if !isKindRendered(selectedGroup.kind)}
 					<div class="empty-state">
@@ -505,6 +516,9 @@
 						<TrendPanel
 							group={selectedGroup}
 							pens={trendPens}
+							views={penViews}
+							timeLabel={collectTimeLabel}
+							{tagsHref}
 							data={trendFeedCurrent ? trendFeed.data : null}
 							view={trendFeedCurrent ? trendFeed.view : null}
 							following={!trendFeedCurrent || trendFeed.following}
@@ -553,6 +567,19 @@
 
 	.page-header {
 		flex: 0 0 auto;
+		display: flex;
+		align-items: baseline;
+		gap: 0.75rem;
+		min-width: 0;
+	}
+
+	.group-name {
+		margin: 0;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-size: 1rem;
 	}
 
 	.page-header h2 {

@@ -29,9 +29,13 @@
     利用側の印は `legendBadge`）。どのペンを選ぶと何が変わるかは利用側が決める。
   - 時刻の軸の罫線の刻みは `timeStepMs`（null は自動）で固定でき、実際に使った刻みは `onTimeGrid` で
     返す（`core/timeTicks.ts` の `timeGrid`。ラベルは刻みの倍数に間引き、使えない指定は自動に戻す）。
+  - 凡例は `legendPlacement: 'right'` で右の列に縦に並ぶ（箱が 700px 未満なら下）。列は描画域の高さに
+    収まり、多ければ列だけがスクロールする。`legendValue` は各項目に足す値（現在値）。
+  - `fillHeight` は高さを親（縦の flex）に合わせる。`height` は最低の高さになる。
+  - 右の列・高さ合わせは画面だけのもの。印刷の間は、下の凡例と `height` の高さに戻す。
 -->
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { flushSync, type Snippet } from 'svelte';
 	import { linearScale } from '@banto/charts';
 	import { bandLayout, type TrendBands } from './core/bands';
 	import { limitLabelY, limitLayout } from './core/limits';
@@ -92,6 +96,13 @@
 		 */
 		data: TrendData | null;
 		height?: number;
+		/** 高さを親に合わせる（親は縦の flex）。`height` は最低の高さになる。 */
+		fillHeight?: boolean;
+		/** 凡例の置き場所。`right` は右の列に縦に並べる（箱が狭ければ下）。 */
+		legendPlacement?: 'bottom' | 'right';
+		/** 右の列の各項目に足す値（現在値）。渡すと列の上に `legendValueLabel` の見出しを出す。 */
+		legendValue?: Snippet<[TrendPen, number]>;
+		legendValueLabel?: string;
 		/** 図の名前（aria-label）。 */
 		label: string;
 		/** 描画域の横幅（px）。利用側へ返す（`binCount` に使う）。 */
@@ -139,6 +150,10 @@
 		pens,
 		data,
 		height = 360,
+		fillHeight = false,
+		legendPlacement = 'bottom',
+		legendValue,
+		legendValueLabel = '現在値',
 		label,
 		width = $bindable(0),
 		loading = false,
@@ -170,6 +185,8 @@
 	const ZOOM_IN = 0.8;
 
 	let outerWidth = $state(0);
+	let outerHeight = $state(0);
+	let printing = $state(false);
 	let plotEl = $state<HTMLDivElement | null>(null);
 	let cursorMs = $state<number | null>(null);
 	/** 固定カーソル A・B（時刻 UTC ms）。範囲が動いても時刻で持つので線もいっしょに流れる。 */
@@ -191,11 +208,40 @@
 	const marginLeft = $derived(owners.left !== null ? AXIS_W : EDGE_PAD);
 	const marginRight = $derived(owners.right !== null ? AXIS_W : EDGE_PAD);
 	const plotWidth = $derived(Math.max(0, outerWidth - marginLeft - marginRight));
-	const plotHeight = $derived(Math.max(0, height - MARGIN_TOP - MARGIN_BOTTOM));
+	const side = $derived(legendPlacement === 'right' && !printing);
+	const filling = $derived(fillHeight && !printing);
+	const chartHeight = $derived(filling && outerHeight > 0 ? outerHeight : height);
+	const plotHeight = $derived(Math.max(0, chartHeight - MARGIN_TOP - MARGIN_BOTTOM));
 	const valid = $derived(isValidRange(range) && plotWidth > 0 && plotHeight > 0);
 
 	$effect(() => {
-		width = plotWidth;
+		// 印刷の間の幅は利用側へ返さない（区間の数が変わって読み直しになる）。
+		if (!printing) width = plotWidth;
+	});
+
+	// 印刷は紙の形（下の凡例・固定の高さ）に戻す。大きさの通知（ResizeObserver）は印刷までに
+	// 届かないので、その場で測り直す。画面の形を変えない使い方では何もしない。
+	$effect(() => {
+		if (legendPlacement !== 'right' && !fillHeight) return;
+		const set = (value: boolean) => {
+			flushSync(() => (printing = value));
+			if (!plotEl) return;
+			outerWidth = plotEl.clientWidth;
+			outerHeight = plotEl.clientHeight;
+		};
+		const before = () => set(true);
+		const after = () => set(false);
+		// `beforeprint` を通らない経路（印刷の表示の確認）は media の変化で拾う。
+		const media = window.matchMedia?.('print');
+		const change = (e: MediaQueryListEvent) => set(e.matches);
+		window.addEventListener('beforeprint', before);
+		window.addEventListener('afterprint', after);
+		media?.addEventListener('change', change);
+		return () => {
+			window.removeEventListener('beforeprint', before);
+			window.removeEventListener('afterprint', after);
+			media?.removeEventListener('change', change);
+		};
 	});
 
 	// 帯の置き場と、アナログの縦の長さ（帯の分を除く）。
@@ -372,6 +418,18 @@
 		const unit = pen.unit ? ` ${pen.unit}` : '';
 		return `${formatValue(d[0], pen.decimals)}〜${formatValue(d[1], pen.decimals)}${unit}`;
 	}
+	/** 右の列の A・B・差は 1 行に詰めるので、単位を外す（同じ項目の現在値・範囲に出ている）。 */
+	function withoutUnit(pen: TrendPen, text: string): string {
+		const tail = pen.unit ? ` ${pen.unit}` : '';
+		return tail && text.endsWith(tail) ? text.slice(0, -tail.length) : text;
+	}
+	function shortObservationTime(tMs: number, cursor: number | null): string {
+		const full = formatObservationTime(tMs);
+		const day = formatDateTime(tMs).slice(0, 11);
+		return cursor !== null && formatDateTime(cursor).startsWith(day)
+			? full.slice(day.length)
+			: full;
+	}
 	function limitsText(p: TrendPen): string {
 		const ls = (p.limits ?? []).filter((l) => Number.isFinite(l.value));
 		return ls.length > 0
@@ -547,311 +605,377 @@
 	});
 </script>
 
-<div class="bi-trend">
-	<!-- 図は独自のキー操作（← → + - Esc）を持つので role="application" にして
+<div class="bi-trend" class:bi-trend--side={side} class:bi-trend--fill={filling}>
+	<div class="bi-trend__layout">
+		<!-- 図は独自のキー操作（← → + - Esc）を持つので role="application" にして
 	     フォーカスを受ける。Svelte は application を操作できない役割と数えるので、
 	     その 2 つの警告だけを止める。 -->
-	<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-	<div
-		class="bi-trend__plot"
-		class:bi-trend__plot--interactive={!!onRangeChange}
-		bind:this={plotEl}
-		bind:clientWidth={outerWidth}
-		style:height="{height}px"
-		role="application"
-		aria-roledescription="トレンド"
-		aria-label={label}
-		aria-describedby="{uid}-summary"
-		tabindex="0"
-		{onkeydown}
-		{onpointermove}
-		{onpointerdown}
-		{onpointerup}
-		onpointercancel={endDrag}
-		{onpointerleave}
-	>
-		<svg width={outerWidth} {height} aria-hidden="true" focusable="false">
-			<defs>
-				<clipPath id="{uid}-clip">
-					<rect x="0" y="0" width={plotWidth} height={plotHeight} />
-				</clipPath>
-				<pattern
-					id="{uid}-missing"
-					width="6"
-					height="6"
-					patternUnits="userSpaceOnUse"
-					patternTransform="rotate(45)"
-				>
-					<line class="bi-trend__missing-line" x1="0" y1="0" x2="0" y2="6" />
-				</pattern>
-				<clipPath id="{uid}-eff-clip">
-					<rect x={lineClip?.x ?? 0} y="0" width={lineClip?.width ?? 0} height={plotHeight} />
-				</clipPath>
-				<clipPath id="{uid}-analog-clip">
-					<rect x="0" y="0" width={plotWidth} height={analogHeight} />
-				</clipPath>
-				{#each limitLayouts as lay, i (pens[i].id)}
-					{#each lay.rects as r, j (j)}
-						<clipPath id="{uid}-lim-{i}-{j}">
-							<rect x="0" y={r.y} width={plotWidth} height={r.height} />
-						</clipPath>
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+		<div
+			class="bi-trend__plot"
+			class:bi-trend__plot--interactive={!!onRangeChange}
+			bind:this={plotEl}
+			bind:clientWidth={outerWidth}
+			bind:clientHeight={outerHeight}
+			style:height={filling ? undefined : `${height}px`}
+			style:min-height={filling ? `${height}px` : undefined}
+			role="application"
+			aria-roledescription="トレンド"
+			aria-label={label}
+			aria-describedby="{uid}-summary"
+			tabindex="0"
+			{onkeydown}
+			{onpointermove}
+			{onpointerdown}
+			{onpointerup}
+			onpointercancel={endDrag}
+			{onpointerleave}
+		>
+			<svg width={outerWidth} height={chartHeight} aria-hidden="true" focusable="false">
+				<defs>
+					<clipPath id="{uid}-clip">
+						<rect x="0" y="0" width={plotWidth} height={plotHeight} />
+					</clipPath>
+					<pattern
+						id="{uid}-missing"
+						width="6"
+						height="6"
+						patternUnits="userSpaceOnUse"
+						patternTransform="rotate(45)"
+					>
+						<line class="bi-trend__missing-line" x1="0" y1="0" x2="0" y2="6" />
+					</pattern>
+					<clipPath id="{uid}-eff-clip">
+						<rect x={lineClip?.x ?? 0} y="0" width={lineClip?.width ?? 0} height={plotHeight} />
+					</clipPath>
+					<clipPath id="{uid}-analog-clip">
+						<rect x="0" y="0" width={plotWidth} height={analogHeight} />
+					</clipPath>
+					{#each limitLayouts as lay, i (pens[i].id)}
+						{#each lay.rects as r, j (j)}
+							<clipPath id="{uid}-lim-{i}-{j}">
+								<rect x="0" y={r.y} width={plotWidth} height={r.height} />
+							</clipPath>
+						{/each}
 					{/each}
-				{/each}
-			</defs>
-			<g transform="translate({marginLeft},{MARGIN_TOP})">
-				{#each gridTicks as t (t.v)}
-					<line class="bi-trend__grid" x1="0" x2={plotWidth} y1={t.y} y2={t.y} />
-				{/each}
-				{#each xGrid?.lines ?? [] as tMs (tMs)}
-					<line class="bi-trend__grid" x1={xScale(tMs)} x2={xScale(tMs)} y1="0" y2={plotHeight} />
-				{/each}
-				{#each xGrid?.ticks ?? [] as t (t.tMs)}
-					<text class="bi-trend__tick" x={xScale(t.tMs)} y={plotHeight + 16} text-anchor="middle">
-						{t.label}
-					</text>
-				{/each}
-				<rect class="bi-trend__frame" x="0" y="0" width={plotWidth} height={plotHeight} />
-
-				{#if owners.left !== null}
-					{#each leftTicks as t (t.v)}
-						<text
-							class="bi-trend__tick"
-							x="-6"
-							y={t.y}
-							text-anchor="end"
-							dominant-baseline="middle"
-						>
-							{tickText(owners.left, t.v)}
+				</defs>
+				<g transform="translate({marginLeft},{MARGIN_TOP})">
+					{#each gridTicks as t (t.v)}
+						<line class="bi-trend__grid" x1="0" x2={plotWidth} y1={t.y} y2={t.y} />
+					{/each}
+					{#each xGrid?.lines ?? [] as tMs (tMs)}
+						<line class="bi-trend__grid" x1={xScale(tMs)} x2={xScale(tMs)} y1="0" y2={plotHeight} />
+					{/each}
+					{#each xGrid?.ticks ?? [] as t (t.tMs)}
+						<text class="bi-trend__tick" x={xScale(t.tMs)} y={plotHeight + 16} text-anchor="middle">
+							{t.label}
 						</text>
 					{/each}
-				{/if}
-				{#if owners.right !== null}
-					{#each rightTicks as t (t.v)}
-						<text
-							class="bi-trend__tick"
-							x={plotWidth + 6}
-							y={t.y}
-							text-anchor="start"
-							dominant-baseline="middle"
-						>
-							{tickText(owners.right, t.v)}
-						</text>
-					{/each}
-				{/if}
+					<rect class="bi-trend__frame" x="0" y="0" width={plotWidth} height={plotHeight} />
 
-				<g clip-path="url(#{uid}-clip)">
-					{#each timeLayout.background as b, i (i)}
-						<rect
-							x={b.x}
-							y="0"
-							width={b.width}
-							height={plotHeight}
-							fill={b.colorVar}
-							fill-opacity="0.15"
-						>
-							<title>{b.label}</title>
-						</rect>
-					{/each}
-					<g clip-path="url(#{uid}-analog-clip)">
-						{#each bandRectList as b, i (i)}
+					{#if owners.left !== null}
+						{#each leftTicks as t (t.v)}
+							<text
+								class="bi-trend__tick"
+								x="-6"
+								y={t.y}
+								text-anchor="end"
+								dominant-baseline="middle"
+							>
+								{tickText(owners.left, t.v)}
+							</text>
+						{/each}
+					{/if}
+					{#if owners.right !== null}
+						{#each rightTicks as t (t.v)}
+							<text
+								class="bi-trend__tick"
+								x={plotWidth + 6}
+								y={t.y}
+								text-anchor="start"
+								dominant-baseline="middle"
+							>
+								{tickText(owners.right, t.v)}
+							</text>
+						{/each}
+					{/if}
+
+					<g clip-path="url(#{uid}-clip)">
+						{#each timeLayout.background as b, i (i)}
 							<rect
-								class="bi-trend__band"
-								x="0"
-								y={b.y}
-								width={plotWidth}
-								height={b.height}
+								x={b.x}
+								y="0"
+								width={b.width}
+								height={plotHeight}
 								fill={b.colorVar}
+								fill-opacity="0.15"
 							>
 								<title>{b.label}</title>
 							</rect>
 						{/each}
-					</g>
-					{#each bitBandViews as bb (bb.pen.id)}
-						<rect class="bi-trend__bit-bg" x="0" y={bb.y} width={plotWidth} height={bb.height} />
-						{#each bb.missing as ms, j (j)}
+						<g clip-path="url(#{uid}-analog-clip)">
+							{#each bandRectList as b, i (i)}
+								<rect
+									class="bi-trend__band"
+									x="0"
+									y={b.y}
+									width={plotWidth}
+									height={b.height}
+									fill={b.colorVar}
+								>
+									<title>{b.label}</title>
+								</rect>
+							{/each}
+						</g>
+						{#each bitBandViews as bb (bb.pen.id)}
+							<rect class="bi-trend__bit-bg" x="0" y={bb.y} width={plotWidth} height={bb.height} />
+							{#each bb.missing as ms, j (j)}
+								<rect
+									class="bi-trend__missing"
+									x={ms.x}
+									y={bb.y}
+									width={ms.width}
+									height={bb.height}
+									fill="url(#{uid}-missing)"
+								>
+									<title>記録なし</title>
+								</rect>
+							{/each}
+							{#each bb.spans as sp, j (j)}
+								<rect
+									x={sp.x}
+									y={bb.y}
+									width={sp.width}
+									height={bb.height}
+									fill={penColor(bb.pen)}
+									opacity={sp.state === 'true' ? 1 : 0.4}
+								/>
+							{/each}
+							{#if bb.showLabel}
+								<text
+									class="bi-trend__bit-label"
+									x="4"
+									y={bb.y + bb.height / 2}
+									dominant-baseline="middle"
+								>
+									{bb.pen.label}
+								</text>
+							{/if}
+						{/each}
+						{#each timeLayout.bitOverlays as b, i (i)}
 							<rect
-								class="bi-trend__missing"
-								x={ms.x}
-								y={bb.y}
-								width={ms.width}
-								height={bb.height}
-								fill="url(#{uid}-missing)"
+								x={b.x}
+								y={b.y}
+								width={b.width}
+								height={b.height}
+								fill={b.colorVar}
+								fill-opacity="0.35"
 							>
-								<title>記録なし</title>
+								<title>{b.label}</title>
 							</rect>
 						{/each}
-						{#each bb.spans as sp, j (j)}
+						<g clip-path="url(#{uid}-analog-clip)">
+							{#each limitLayouts as lay, i (pens[i].id)}
+								{#each lay.lines as l, j (j)}
+									<line
+										class="bi-trend__limit"
+										x1="0"
+										x2={plotWidth}
+										y1={l.y}
+										y2={l.y}
+										stroke={l.colorVar}
+									>
+										<title>{l.label}</title>
+									</line>
+									<text
+										class="bi-trend__limit-label"
+										x={plotWidth - 4}
+										y={limitLabelY(l.y)}
+										text-anchor="end"
+										fill={l.colorVar}
+									>
+										{l.label}
+									</text>
+								{/each}
+							{/each}
+							{#each pens as pen, i (pen.id)}
+								{#if paths[i] && resolveLineStyle(pen.lineStyle) !== 'none'}
+									<path
+										class="bi-trend__line"
+										d={paths[i]}
+										clip-path="url(#{uid}-eff-clip)"
+										stroke={penColor(pen)}
+										stroke-width={resolveLineWidth(pen.lineWidth)}
+										stroke-dasharray={dashArray(pen.lineStyle, pen.lineWidth) ?? undefined}
+									/>
+								{/if}
+								{#if markerPaths[i]}
+									<path class="bi-trend__marker" d={markerPaths[i]} fill={penColor(pen)} />
+								{/if}
+								{#each limitLayouts[i]?.rects ?? [] as r, j (j)}
+									<g clip-path="url(#{uid}-lim-{i}-{j})">
+										{#if paths[i] && resolveLineStyle(pen.lineStyle) !== 'none'}
+											<path
+												class="bi-trend__line"
+												d={paths[i]}
+												clip-path="url(#{uid}-eff-clip)"
+												stroke={r.colorVar}
+												stroke-width={resolveLineWidth(pen.lineWidth)}
+												stroke-dasharray={dashArray(pen.lineStyle, pen.lineWidth) ?? undefined}
+											/>
+										{/if}
+										{#if markerPaths[i]}
+											<path class="bi-trend__marker" d={markerPaths[i]} fill={r.colorVar} />
+										{/if}
+									</g>
+								{/each}
+							{/each}
+						</g>
+						{#each timeLayout.lanes as b, i (i)}
 							<rect
-								x={sp.x}
-								y={bb.y}
-								width={sp.width}
-								height={bb.height}
-								fill={penColor(bb.pen)}
-								opacity={sp.state === 'true' ? 1 : 0.4}
-							/>
-						{/each}
-						{#if bb.showLabel}
-							<text
-								class="bi-trend__bit-label"
-								x="4"
-								y={bb.y + bb.height / 2}
-								dominant-baseline="middle"
+								x={b.x}
+								y={b.y}
+								width={b.width}
+								height={b.height}
+								fill={b.colorVar}
+								fill-opacity="0.35"
 							>
-								{bb.pen.label}
-							</text>
-						{/if}
-					{/each}
-					{#each timeLayout.bitOverlays as b, i (i)}
-						<rect
-							x={b.x}
-							y={b.y}
-							width={b.width}
-							height={b.height}
-							fill={b.colorVar}
-							fill-opacity="0.35"
-						>
-							<title>{b.label}</title>
-						</rect>
-					{/each}
-					<g clip-path="url(#{uid}-analog-clip)">
-						{#each limitLayouts as lay, i (pens[i].id)}
-							{#each lay.lines as l, j (j)}
-								<line
-									class="bi-trend__limit"
-									x1="0"
-									x2={plotWidth}
-									y1={l.y}
-									y2={l.y}
-									stroke={l.colorVar}
-								>
-									<title>{l.label}</title>
-								</line>
-								<text
-									class="bi-trend__limit-label"
-									x={plotWidth - 4}
-									y={limitLabelY(l.y)}
-									text-anchor="end"
-									fill={l.colorVar}
-								>
-									{l.label}
-								</text>
-							{/each}
+								<title>{b.label}</title>
+							</rect>
 						{/each}
-						{#each pens as pen, i (pen.id)}
-							{#if paths[i] && resolveLineStyle(pen.lineStyle) !== 'none'}
-								<path
-									class="bi-trend__line"
-									d={paths[i]}
-									clip-path="url(#{uid}-eff-clip)"
-									stroke={penColor(pen)}
-									stroke-width={resolveLineWidth(pen.lineWidth)}
-									stroke-dasharray={dashArray(pen.lineStyle, pen.lineWidth) ?? undefined}
-								/>
-							{/if}
-							{#if markerPaths[i]}
-								<path class="bi-trend__marker" d={markerPaths[i]} fill={penColor(pen)} />
-							{/if}
-							{#each limitLayouts[i]?.rects ?? [] as r, j (j)}
-								<g clip-path="url(#{uid}-lim-{i}-{j})">
-									{#if paths[i] && resolveLineStyle(pen.lineStyle) !== 'none'}
-										<path
-											class="bi-trend__line"
-											d={paths[i]}
-											clip-path="url(#{uid}-eff-clip)"
-											stroke={r.colorVar}
-											stroke-width={resolveLineWidth(pen.lineWidth)}
-											stroke-dasharray={dashArray(pen.lineStyle, pen.lineWidth) ?? undefined}
-										/>
-									{/if}
-									{#if markerPaths[i]}
-										<path class="bi-trend__marker" d={markerPaths[i]} fill={r.colorVar} />
-									{/if}
-								</g>
-							{/each}
-						{/each}
-					</g>
-					{#each timeLayout.lanes as b, i (i)}
-						<rect
-							x={b.x}
-							y={b.y}
-							width={b.width}
-							height={b.height}
-							fill={b.colorVar}
-							fill-opacity="0.35"
-						>
-							<title>{b.label}</title>
-						</rect>
-					{/each}
-					{#each timeMarkLines as m, i (i)}
-						<line
-							x1={m.x}
-							x2={m.x}
-							y1="0"
-							y2={plotHeight}
-							stroke={m.colorVar}
-							stroke-dasharray="3 3"
-						>
-							<title>{m.label}</title>
-						</line>
-						{#if m.showLabel}
-							<text
-								class="bi-trend__limit-label"
-								x={m.labelSide === 'left' ? m.x - 3 : m.x + 3}
-								y="10"
-								text-anchor={m.labelSide === 'left' ? 'end' : 'start'}
-								fill={m.colorVar}
-							>
-								<title>{m.label}</title>{m.label}
-							</text>
-						{/if}
-					{/each}
-					{#if cursorX !== null}
-						<line class="bi-trend__cursor" x1={cursorX} x2={cursorX} y1="0" y2={plotHeight} />
-					{/if}
-					{#each [{ name: 'A', x: fixedAX }, { name: 'B', x: fixedBX }] as c (c.name)}
-						{#if c.x !== null}
+						{#each timeMarkLines as m, i (i)}
 							<line
-								class="bi-trend__fixed"
-								x1={c.x}
-								x2={c.x}
+								x1={m.x}
+								x2={m.x}
 								y1="0"
 								y2={plotHeight}
-								data-cursor={c.name}
-							/>
-							<text
-								class="bi-trend__fixed-name"
-								x={c.x > plotWidth - 14 ? c.x - 3 : c.x + 3}
-								text-anchor={c.x > plotWidth - 14 ? 'end' : 'start'}
-								y="10"
+								stroke={m.colorVar}
+								stroke-dasharray="3 3"
 							>
-								{c.name}
-							</text>
+								<title>{m.label}</title>
+							</line>
+							{#if m.showLabel}
+								<text
+									class="bi-trend__limit-label"
+									x={m.labelSide === 'left' ? m.x - 3 : m.x + 3}
+									y="10"
+									text-anchor={m.labelSide === 'left' ? 'end' : 'start'}
+									fill={m.colorVar}
+								>
+									<title>{m.label}</title>{m.label}
+								</text>
+							{/if}
+						{/each}
+						{#if cursorX !== null}
+							<line class="bi-trend__cursor" x1={cursorX} x2={cursorX} y1="0" y2={plotHeight} />
 						{/if}
-					{/each}
-				</g>
+						{#each [{ name: 'A', x: fixedAX }, { name: 'B', x: fixedBX }] as c (c.name)}
+							{#if c.x !== null}
+								<line
+									class="bi-trend__fixed"
+									x1={c.x}
+									x2={c.x}
+									y1="0"
+									y2={plotHeight}
+									data-cursor={c.name}
+								/>
+								<text
+									class="bi-trend__fixed-name"
+									x={c.x > plotWidth - 14 ? c.x - 3 : c.x + 3}
+									text-anchor={c.x > plotWidth - 14 ? 'end' : 'start'}
+									y="10"
+								>
+									{c.name}
+								</text>
+							{/if}
+						{/each}
+					</g>
 
-				{#if loading || (!hasData && valid)}
-					<text
-						class="bi-trend__message"
-						x={plotWidth / 2}
-						y={plotHeight / 2}
-						text-anchor="middle"
-						dominant-baseline="middle"
-					>
-						{loading ? '読み込み中…' : emptyMessage}
-					</text>
-				{/if}
-			</g>
-		</svg>
-		{#if plotOverlay && valid}
-			<div
-				class="bi-trend__overlay"
-				style:left="{marginLeft}px"
-				style:top="{MARGIN_TOP}px"
-				style:width="{plotWidth}px"
-				style:height="{plotHeight}px"
-			>
-				{@render plotOverlay(plotWidth, plotHeight, overlayY)}
+					{#if loading || (!hasData && valid)}
+						<text
+							class="bi-trend__message"
+							x={plotWidth / 2}
+							y={plotHeight / 2}
+							text-anchor="middle"
+							dominant-baseline="middle"
+						>
+							{loading ? '読み込み中…' : emptyMessage}
+						</text>
+					{/if}
+				</g>
+			</svg>
+			{#if plotOverlay && valid}
+				<div
+					class="bi-trend__overlay"
+					style:left="{marginLeft}px"
+					style:top="{MARGIN_TOP}px"
+					style:width="{plotWidth}px"
+					style:height="{plotHeight}px"
+				>
+					{@render plotOverlay(plotWidth, plotHeight, overlayY)}
+				</div>
+			{/if}
+		</div>
+
+		{#if side || pens.length > 0 || cursorMs !== null || fixed.a !== null || fixed.b !== null}
+			<div class="bi-trend__side">
+				<div class="bi-trend__side-inner">
+					{#if side}
+						<div class="bi-trend__side-times">
+							<div class="bi-trend__side-header">
+								{#if legendValue}<p class="bi-trend__side-title">{legendValueLabel}</p>{/if}
+								<p class="bi-trend__cursor-time bi-trend__cursor-time--hover">
+									{#if cursorMs !== null}カーソル {formatDateTime(cursorMs, true)}{/if}
+								</p>
+							</div>
+							{#if fixed.a !== null}
+								<p class="bi-trend__cursor-time">A {formatDateTime(fixed.a, true)}</p>
+							{/if}
+							{#if fixed.b !== null}
+								<p class="bi-trend__cursor-time">B {formatDateTime(fixed.b, true)}</p>
+							{/if}
+							{#if fixed.a !== null && fixed.b !== null}
+								<p class="bi-trend__cursor-time">Δt {formatDuration(fixed.b - fixed.a)}</p>
+							{/if}
+						</div>
+					{/if}
+					{#if pens.length > 0}
+						<ul class="bi-trend__legend" aria-label={legendLabel}>
+							{#each pens as pen, i (pen.id)}
+								<li class="bi-trend__legend-item">
+									{#if onPenSelect}
+										<button
+											type="button"
+											class="bi-trend__legend-button"
+											aria-pressed={selectedPenId === pen.id}
+											onclick={() => onPenSelect(pen.id)}
+										>
+											{#if side}{@render sideBody(pen, i)}{:else}{@render legendBody(pen, i)}{/if}
+										</button>
+									{:else if side}
+										{@render sideBody(pen, i)}
+									{:else}
+										{@render legendBody(pen, i)}
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					{/if}
+					{#if !side}
+						{#if cursorMs !== null}
+							<p class="bi-trend__cursor-time">{formatDateTime(cursorMs, true)}</p>
+						{/if}
+						{#if fixed.a !== null || fixed.b !== null}
+							<p class="bi-trend__cursor-time">
+								{#if fixed.a !== null}A {formatDateTime(fixed.a, true)}{/if}
+								{#if fixed.b !== null}
+									B {formatDateTime(fixed.b, true)}{/if}
+								{#if fixed.a !== null && fixed.b !== null}
+									Δt {formatDuration(fixed.b - fixed.a)}{/if}
+							</p>
+						{/if}
+					{/if}
+				</div>
 			</div>
 		{/if}
 	</div>
@@ -859,44 +983,71 @@
 	<p id="{uid}-summary" class="bi-trend__sr">{label}。{summary}</p>
 	<p class="bi-trend__sr" aria-live="polite">{loading ? '読み込み中' : ''}</p>
 	<p class="bi-trend__sr" aria-live="polite">{announce}</p>
-
-	{#if pens.length > 0}
-		<ul class="bi-trend__legend" aria-label={legendLabel}>
-			{#each pens as pen, i (pen.id)}
-				<li class="bi-trend__legend-item">
-					{#if onPenSelect}
-						<button
-							type="button"
-							class="bi-trend__legend-button"
-							aria-pressed={selectedPenId === pen.id}
-							onclick={() => onPenSelect(pen.id)}
-						>
-							{@render legendBody(pen, i)}
-						</button>
-					{:else}
-						{@render legendBody(pen, i)}
-					{/if}
-				</li>
-			{/each}
-		</ul>
-	{/if}
-	{#if cursorMs !== null}
-		<p class="bi-trend__cursor-time">{formatDateTime(cursorMs, true)}</p>
-	{/if}
-	{#if fixed.a !== null || fixed.b !== null}
-		<p class="bi-trend__cursor-time">
-			{#if fixed.a !== null}A {formatDateTime(fixed.a, true)}{/if}
-			{#if fixed.b !== null}
-				B {formatDateTime(fixed.b, true)}{/if}
-			{#if fixed.a !== null && fixed.b !== null}
-				Δt {formatDuration(fixed.b - fixed.a)}{/if}
-		</p>
-	{/if}
 </div>
+
+{#snippet sideBody(pen: TrendPen, i: number)}
+	<span class="bi-trend__side-head">
+		<TrendPenSwatch {pen} />
+		<span class="bi-trend__side-name" title={pen.label}>{pen.label}</span>
+		{#if pen.axis === 'right'}<span class="bi-trend__muted">（右軸）</span>{/if}
+	</span>
+	<!-- 左は縦軸の範囲（現在値があるときは、カーソルを置いている間はカーソルの値）。右は現在値
+	     （無ければカーソルの値）。左は 2 行ぶんの高さを常に取り、置くたびに高さが変わらないように。 -->
+	<span class="bi-trend__side-main">
+		{#if legendValue && readout}
+			<span class="bi-trend__side-left" title={readout[i].text}>
+				<span class="bi-trend__muted">カーソル</span>
+				<span class="bi-trend__value">{readout[i].text}</span>
+				{@render sideObsTime(readout[i], cursorMs)}
+			</span>
+		{:else}
+			<span class="bi-trend__side-left bi-trend__muted" title={rangeText(pen, domains[i])}>
+				{rangeText(pen, domains[i])}
+			</span>
+		{/if}
+		{#if legendValue}
+			<span class="bi-trend__current">{@render legendValue(pen, i)}</span>
+		{:else if readout}
+			<span class="bi-trend__side-right bi-trend__value">
+				{readout[i].text}
+				{@render sideObsTime(readout[i], cursorMs)}
+			</span>
+		{/if}
+	</span>
+	{#if readoutA || readoutB}
+		<span class="bi-trend__side-fixed">
+			{#if readoutA}
+				<span class="bi-trend__value">
+					A {withoutUnit(pen, readoutA[i].text)}
+					{@render sideObsTime(readoutA[i], fixed.a)}
+				</span>
+			{/if}
+			{#if readoutB}
+				<span class="bi-trend__value">
+					B {withoutUnit(pen, readoutB[i].text)}
+					{@render sideObsTime(readoutB[i], fixed.b)}
+				</span>
+			{/if}
+			{#if readoutA && readoutB}
+				<span class="bi-trend__value">
+					差 {withoutUnit(pen, cursorDiff(pen, readoutA[i], readoutB[i]))}
+				</span>
+			{/if}
+		</span>
+	{/if}
+	{#if legendBadge}{@render legendBadge(pen)}{/if}
+{/snippet}
 
 {#snippet obsTime(v: CursorValue)}
 	{#if typeof v.tMs === 'number'}<small class="bi-trend__muted">
 			({formatObservationTime(v.tMs)})
+		</small>{/if}
+{/snippet}
+
+<!-- 右の列は幅が狭いので、観測がカーソルと同じ日なら時刻だけを出す。 -->
+{#snippet sideObsTime(v: CursorValue, cursor: number | null)}
+	{#if typeof v.tMs === 'number'}<small class="bi-trend__muted bi-trend__obs">
+			({shortObservationTime(v.tMs, cursor)})
 		</small>{/if}
 {/snippet}
 
@@ -1058,6 +1209,195 @@
 	}
 	.bi-trend__value {
 		font-variant-numeric: tabular-nums;
+	}
+	/* 既定（下の凡例）では包みは無いのと同じ。 */
+	.bi-trend__layout,
+	.bi-trend__side,
+	.bi-trend__side-inner {
+		display: contents;
+	}
+	/* 高さ合わせ: 描画域の大きさは中身に依存させない（svg を流れから外す。伸び続けないように）。 */
+	.bi-trend--fill {
+		flex: 1 0 auto;
+	}
+	.bi-trend--fill .bi-trend__layout {
+		display: flex;
+		flex-direction: column;
+		flex: 1 0 auto;
+		gap: var(--banto-space-1);
+	}
+	.bi-trend--fill .bi-trend__plot {
+		flex: 1 0 auto;
+	}
+	.bi-trend--fill .bi-trend__plot > svg {
+		position: absolute;
+		top: 0;
+		left: 0;
+	}
+	.bi-trend--side {
+		container-type: inline-size;
+	}
+	.bi-trend--side .bi-trend__layout {
+		display: flex;
+		flex-direction: row;
+		gap: var(--banto-space-2);
+	}
+	.bi-trend--side .bi-trend__plot {
+		flex: 1 1 0;
+		width: auto;
+		min-width: 0;
+	}
+	/* 列の中身は高さに数えない（多いときは列の中でスクロールする）。 */
+	.bi-trend--side .bi-trend__side {
+		display: block;
+		position: relative;
+		flex: 0 0 16rem;
+	}
+	.bi-trend--side .bi-trend__side-inner {
+		display: flex;
+		flex-direction: column;
+		gap: var(--banto-space-1);
+		position: absolute;
+		inset: 0;
+	}
+	.bi-trend--side .bi-trend__legend {
+		/* 中の読み上げ用の隠し文字（absolute）も、この箱の中でスクロールさせる。 */
+		position: relative;
+		flex: 0 1 auto;
+		flex-direction: column;
+		flex-wrap: nowrap;
+		gap: 0;
+		min-height: 0;
+		overflow-y: auto;
+		scrollbar-gutter: stable;
+		padding: 0 2px;
+	}
+	.bi-trend--side .bi-trend__legend-item,
+	.bi-trend--side .bi-trend__legend-button {
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		flex: 0 0 auto;
+		gap: 0;
+		min-width: 0;
+		text-align: left;
+	}
+	.bi-trend--side .bi-trend__legend-item {
+		border-bottom: 1px solid var(--banto-border);
+		padding: 1px 0;
+	}
+	/* 見出しと項目の左端をそろえる（列の余白と同じ）。 */
+	.bi-trend__side-times {
+		padding: 0 2px;
+	}
+	.bi-trend__side-times p {
+		margin: 0;
+	}
+	.bi-trend__side-header {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		column-gap: var(--banto-space-1);
+		font-size: var(--banto-font-size-sm);
+		line-height: 1.4;
+		min-height: 1.4em;
+	}
+	.bi-trend__side-title {
+		font-weight: 600;
+	}
+	.bi-trend__side-header .bi-trend__cursor-time {
+		margin-left: auto;
+	}
+	.bi-trend__side-head,
+	.bi-trend__side-main,
+	.bi-trend__side-fixed {
+		display: flex;
+		align-items: center;
+		column-gap: var(--banto-space-1);
+		min-width: 0;
+	}
+	.bi-trend__side-head {
+		line-height: 1.3;
+	}
+	.bi-trend__side-main,
+	.bi-trend__side-fixed {
+		flex-wrap: wrap;
+	}
+	.bi-trend__side-fixed {
+		align-items: baseline;
+		column-gap: 0.75rem;
+		font-size: var(--banto-font-size-xs);
+		line-height: 1.3;
+	}
+	.bi-trend__side-name {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	/* 2 行まで折り返し、それより長ければ省略（全文は title）。右の値を押しのけない。 */
+	.bi-trend__side-left,
+	.bi-trend__side-right {
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
+		overflow-wrap: anywhere;
+		font-size: var(--banto-font-size-xs);
+		line-height: 1.25;
+	}
+	.bi-trend__side-left {
+		flex: 1 1 0;
+		min-width: 5.5rem;
+		/* 値があっても無くても 2 行ぶん（現在値の無い使い方でも高さが変わらないように）。 */
+		height: 2.5em;
+		align-content: center;
+	}
+	.bi-trend__side-right {
+		flex: 0 1 auto;
+		max-width: 58%;
+		margin-left: auto;
+		text-align: right;
+	}
+	.bi-trend__obs {
+		white-space: nowrap;
+	}
+	/* 利用側の中身を 2 行目の並びにそのまま入れる（注記や導線だけが次の行に下りられるように）。 */
+	.bi-trend__current {
+		display: contents;
+	}
+	@container (max-width: 699px) {
+		.bi-trend--side .bi-trend__layout {
+			flex-direction: column;
+		}
+		.bi-trend--side .bi-trend__plot {
+			flex: 0 0 auto;
+			width: 100%;
+		}
+		.bi-trend--side.bi-trend--fill .bi-trend__plot {
+			flex: 1 0 auto;
+		}
+		.bi-trend--side .bi-trend__side {
+			flex: 0 0 auto;
+		}
+		.bi-trend--side .bi-trend__side-inner {
+			position: static;
+		}
+		.bi-trend--side .bi-trend__legend {
+			flex-direction: row;
+			flex-wrap: wrap;
+			overflow: visible;
+		}
+		.bi-trend--side .bi-trend__legend-item {
+			flex: 1 1 13rem;
+		}
+	}
+	@media print {
+		.bi-trend__current {
+			display: none;
+		}
 	}
 	.bi-trend__sr {
 		position: absolute;
