@@ -18,20 +18,24 @@
 //! `origin: "rest"`）。検証は `crate::reports` の 1 か所で、Tauri の `reports_*` コマンドも
 //! 同じサービス・同じ検証を通る。版の食い違いは `409 Conflict`（本文は `kind: "validation"`、
 //! `field_errors` の `expectedRevision`）。MCP には出さない（設計書 §10 の 13）。
+//!
+//! 日報・月報・年報の計算が締めた日の元を読めずに断る 422 だけは、本文に
+//! `code: "source_unreadable"` を足す（日付の誤りなどと文言を読まずに見分けるため。#1628）。
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::middleware;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use banto_core::BantoError;
+use banto_core::{BantoError, ErrorBody};
 use banto_server::{ApiError, AuthState};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{require_session_or_api_key, Actor, RevisionConflictRejection};
 use crate::audit::AuditLogService;
-use crate::collect::CollectorService;
+use crate::collect::{CollectorService, ReportReadError};
 use crate::ops::{require_configure, Via};
 use crate::reports::compute::{
     parse_report_date, parse_report_month, parse_report_year, DailyReportTable, MonthlyReportTable,
@@ -329,6 +333,52 @@ pub(super) async fn duplicate(
     Ok(Json(copy))
 }
 
+/// 締めた日の元を読めない 422 の本文の `code`。
+const SOURCE_UNREADABLE_CODE: &str = "source_unreadable";
+
+/// 日報・月報・年報の読み出しの失敗。読めない元だけ、422 の本文の一番上に `code` を足す。
+pub(super) enum ReportReadRejection {
+    Api(ApiError),
+    SourceUnreadable(BantoError),
+}
+
+impl From<BantoError> for ReportReadRejection {
+    fn from(err: BantoError) -> Self {
+        Self::Api(ApiError(err))
+    }
+}
+
+impl From<ReportReadError> for ReportReadRejection {
+    fn from(err: ReportReadError) -> Self {
+        match err {
+            ReportReadError::SourceUnreadable(err) => Self::SourceUnreadable(err),
+            ReportReadError::Other(err) => err.into(),
+        }
+    }
+}
+
+impl IntoResponse for ReportReadRejection {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct Body {
+            #[serde(flatten)]
+            error: ErrorBody,
+            code: &'static str,
+        }
+        match self {
+            Self::Api(err) => err.into_response(),
+            Self::SourceUnreadable(err) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(Body {
+                    error: ErrorBody::from(&err),
+                    code: SOURCE_UNREADABLE_CODE,
+                }),
+            )
+                .into_response(),
+        }
+    }
+}
+
 /// `GET /api/reports/{id}/daily` のクエリ。
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
@@ -353,7 +403,7 @@ pub(super) struct DailyQuery {
         (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
         (status = 403, description = "ロールが足りない"),
         (status = 404, description = "指定の id が無い"),
-        (status = 422, description = "日報の帳票でない・日付の誤り・UTC からのずれに秒の端数がある日・2 段目の元が読めない（`field_errors` に理由）"),
+        (status = 422, description = "日報の帳票でない・日付の誤り・UTC からのずれに秒の端数がある日・2 段目の元が読めない（`field_errors` に理由。元が読めないときだけ本文に `code: \"source_unreadable\"` が付く）"),
         (status = 500, description = "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"),
     ),
     security(("api_key" = [])),
@@ -362,7 +412,7 @@ pub(super) async fn daily(
     State(state): State<ReportOps>,
     Path(id): Path<i64>,
     Query(query): Query<DailyQuery>,
-) -> Result<Json<DailyReportTable>, ApiError> {
+) -> Result<Json<DailyReportTable>, ReportReadRejection> {
     let date = parse_report_date(query.date.as_deref().unwrap_or(""))?;
     Ok(Json(state.collect.report_daily(id, date).await?))
 }
@@ -390,7 +440,7 @@ pub(super) struct MonthlyQuery {
         (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
         (status = 403, description = "ロールが足りない"),
         (status = 404, description = "指定の id が無い"),
-        (status = 422, description = "月報の帳票でない・年月の誤り・UTC からのずれに秒の端数がある月・2 段目の元が読めない（`field_errors` に理由）"),
+        (status = 422, description = "月報の帳票でない・年月の誤り・UTC からのずれに秒の端数がある月・2 段目の元が読めない（`field_errors` に理由。元が読めないときだけ本文に `code: \"source_unreadable\"` が付く）"),
         (status = 500, description = "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"),
     ),
     security(("api_key" = [])),
@@ -399,7 +449,7 @@ pub(super) async fn monthly(
     State(state): State<ReportOps>,
     Path(id): Path<i64>,
     Query(query): Query<MonthlyQuery>,
-) -> Result<Json<MonthlyReportTable>, ApiError> {
+) -> Result<Json<MonthlyReportTable>, ReportReadRejection> {
     let (year, month) = parse_report_month(query.month.as_deref().unwrap_or(""))?;
     Ok(Json(state.collect.report_monthly(id, year, month).await?))
 }
@@ -427,7 +477,7 @@ pub(super) struct YearlyQuery {
         (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
         (status = 403, description = "ロールが足りない"),
         (status = 404, description = "指定の id が無い"),
-        (status = 422, description = "年報の帳票でない・年度の誤り・UTC からのずれに秒の端数がある月・2 段目の元が読めない（`field_errors` に理由）"),
+        (status = 422, description = "年報の帳票でない・年度の誤り・UTC からのずれに秒の端数がある月・2 段目の元が読めない（`field_errors` に理由。元が読めないときだけ本文に `code: \"source_unreadable\"` が付く）"),
         (status = 500, description = "レジストリ・データファイルを読み出せない・時間切れ（理由はサーバーのログ）"),
     ),
     security(("api_key" = [])),
@@ -436,7 +486,7 @@ pub(super) async fn yearly(
     State(state): State<ReportOps>,
     Path(id): Path<i64>,
     Query(query): Query<YearlyQuery>,
-) -> Result<Json<YearlyReportTable>, ApiError> {
+) -> Result<Json<YearlyReportTable>, ReportReadRejection> {
     let year = parse_report_year(query.year.as_deref().unwrap_or(""))?;
     Ok(Json(state.collect.report_yearly(id, year).await?))
 }

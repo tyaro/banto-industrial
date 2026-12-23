@@ -3789,7 +3789,7 @@ async fn reports_daily_body(
 ) -> Result<DailyReportTable, BantoError> {
     require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
     let date = parse_report_date(&date)?;
-    state.services.collect.report_daily(id, date).await
+    Ok(state.services.collect.report_daily(id, date).await?)
 }
 
 /// `viewer`+: 月報の帳票 `id` の `month`（ローカルの年月 `YYYY-MM`）の表。
@@ -3810,7 +3810,11 @@ async fn reports_monthly_body(
 ) -> Result<MonthlyReportTable, BantoError> {
     require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
     let (year, month) = parse_report_month(&month)?;
-    state.services.collect.report_monthly(id, year, month).await
+    Ok(state
+        .services
+        .collect
+        .report_monthly(id, year, month)
+        .await?)
 }
 
 /// `viewer`+: 年報の帳票 `id` の `year` 年度（始まりの月がある年、`YYYY`）の表。
@@ -3831,7 +3835,7 @@ async fn reports_yearly_body(
     year: i32,
 ) -> Result<YearlyReportTable, BantoError> {
     require_role(state, Role::Viewer, REPORTS_RESOURCE).await?;
-    state.services.collect.report_yearly(id, year).await
+    Ok(state.services.collect.report_yearly(id, year).await?)
 }
 
 /// `editor`+: 帳票の定義の写し（名前を変えて複製）。
