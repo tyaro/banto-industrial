@@ -10,12 +10,15 @@
 //!
 //! - 区間の頭は `floor((t − offset) / width) × width + offset`（[`rollup_bucket_start`]、
 //!   切り捨ては `div_euclid`）。日本の日で切るなら `offset_ms = −9 h`（UTC の 15:00 が頭）。
-//! - `width_ms` は正で、どの集計の行の幅 `bucket_ms` の倍数でなければならず、集計の行の区間は
-//!   出す区間の 1 つにまるごと入らなければならない（`offset` も行の幅にそろう）。合わなければ
-//!   [`RollupError::Misaligned`]（確かめるのは使う行だけ。範囲の外の行は使わず確かめもしない）。
+//! - `width_ms` は正。集計の行の区間 `[bucket_start_ms, bucket_start_ms + bucket_ms)` は、出す区間の
+//!   1 つに**まるごと**入らなければならない。区間の幅・ずらしが行の幅の倍数である必要はない
+//!   （08:30 始まりの 24 時間の区間に、境をまたがない 1 時間の行と境の時間の 1 分の行を混ぜて
+//!   渡せる。#1628）。`bucket_ms` は正で、`bucket_start_ms` は `bucket_ms` の格子（UTC の epoch、
+//!   [`crate::bucket_start`]）にそろう。合わなければ [`RollupError::Misaligned`]。
 //! - `from_ms`・`to_ms` も出す区間の頭にそろっていなければならない（`from ≦ to`）。使うのは
-//!   `bucket_start_ms` が `[from, to)` に入る行だけで、ほかの行は無視する（境目の差は前の値
-//!   [`PrevValue`] で受ける）。
+//!   `bucket_start_ms` が `[from, to)` に入る行だけ。範囲の外の行は使わず確かめもしない（境目の
+//!   差は前の値 [`PrevValue`] で受ける）が、`from` をまたぐ行は黙って捨てずに
+//!   [`RollupError::Misaligned`]（範囲の中の値が落ちるため）。
 //! - 行の無い区間は**行を出さない**（0 の行を作らない）。出す行は区間の昇順。
 //!
 //! ## 基本の合わせ方（規則 2）
@@ -338,16 +341,15 @@ fn validate_spec(spec: &RollupSpec) -> Result<(), RollupError> {
 
 fn validate_piece(piece: &AggPiece, spec: &RollupSpec) -> Result<(), RollupError> {
     let b = piece.bucket_ms;
-    if b <= 0 || spec.width_ms % b != 0 {
+    if b <= 0 {
         return Err(RollupError::Misaligned(format!(
-            "区間の幅 {} が行の幅 {b} の倍数ではありません",
-            spec.width_ms
+            "行の幅 {b} が正ではありません"
         )));
     }
-    if spec.offset_ms.rem_euclid(b) != 0 {
+    if piece.bucket_start_ms.rem_euclid(b) != 0 {
         return Err(RollupError::Misaligned(format!(
-            "ずらし {} が行の幅 {b} にそろっていません",
-            spec.offset_ms
+            "行の頭 {} が行の幅 {b} の格子にそろっていません",
+            piece.bucket_start_ms
         )));
     }
     let start = rollup_bucket_start(piece.bucket_start_ms, spec.width_ms, spec.offset_ms);
@@ -393,6 +395,18 @@ pub fn roll_up(
     spec: &RollupSpec,
 ) -> Result<Vec<RolledBucket>, RollupError> {
     validate_spec(spec)?;
+    // 範囲の始めをまたぐ行は、頭が範囲の外でも中の値を持ちうるので断る（終わりをまたぐ行は
+    // 下の `validate_piece` が断る）。
+    if let Some(piece) = pieces.iter().find(|p| {
+        spec.from_ms < spec.to_ms
+            && p.bucket_start_ms < spec.from_ms
+            && i128::from(p.bucket_start_ms) + i128::from(p.bucket_ms) > i128::from(spec.from_ms)
+    }) {
+        return Err(RollupError::Misaligned(format!(
+            "行の区間 {}（幅 {}）が範囲の始め {} をまたいでいます",
+            piece.bucket_start_ms, piece.bucket_ms, spec.from_ms
+        )));
+    }
     // 範囲の外の行は使わず、確かめもしない（幅の合わない行があっても正しい問い合わせを断らない）。
     let mut used: Vec<&AggPiece> = pieces
         .iter()

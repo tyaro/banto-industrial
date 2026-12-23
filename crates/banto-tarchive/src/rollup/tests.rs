@@ -374,13 +374,16 @@ fn f_misaligned_width_offset_and_range_are_errors() {
         Integration::None
     )));
     assert!(misaligned(spec(0, 0, T10, T11, Integration::None)));
-    // ずらしが行の幅にそろわない（+5:30）。
-    let ist = 330 * MINUTE_MS;
+    // 24 時間の区間の境（10:30）を行がまたぐ。頭だけが範囲に入る・終わりだけが範囲に入る、の両方。
+    let half = T10 + 30 * MINUTE_MS;
+    let day = |from: i64| spec(DAY_MS, half, from, from + DAY_MS, Integration::None);
+    assert!(misaligned(day(half - DAY_MS)));
+    assert!(misaligned(day(half)));
     assert!(misaligned(spec(
         DAY_MS,
-        ist,
-        rollup_bucket_start(T10, DAY_MS, ist),
-        rollup_bucket_start(T10, DAY_MS, ist) + DAY_MS,
+        half,
+        half - DAY_MS,
+        half + DAY_MS,
         Integration::None
     )));
     // from・to がそろわない、from > to。
@@ -622,4 +625,73 @@ fn a_type_change_keeps_valid_time_and_mean_per_type() {
     assert_eq!(b.bool_valid_ms, 2 * 5000);
     assert_eq!(b.numeric_mean, Some(6.0));
     assert_eq!(b.on_ms, Some(5000));
+}
+
+/// #1628: 桶が区間にまるごと入れば、30 分ずれた 24 時間の区間でも通る（幅の違う桶を混ぜてよい）。
+#[test]
+fn pieces_inside_a_day_starting_at_half_past_are_rolled_up() {
+    let half = T10 + 30 * MINUTE_MS;
+    // 境の時間は 1 分の行、ほかは 1 時間の行。境の直前と境ちょうど。
+    let before = piece_of(
+        half - MINUTE_MS,
+        MINUTE_MS,
+        1000,
+        "f64",
+        &[(half - 1000, 1.0)],
+    );
+    let at = piece_of(half, MINUTE_MS, 1000, "f64", &[(half, 3.0)]);
+    let hour = piece_of(T11, HOUR_MS, 1000, "f64", &[(T11, 5.0), (T12 - 1000, 9.0)]);
+    let out = roll_up(
+        &[hour, at, before],
+        None,
+        &spec(DAY_MS, half, half - DAY_MS, half + DAY_MS, ring(10.0)),
+    )
+    .unwrap();
+    assert_eq!(
+        out.iter()
+            .map(|b| (b.bucket_start_ms, b.count, b.min, b.max))
+            .collect::<Vec<_>>(),
+        vec![(half - DAY_MS, 1, 1.0, 1.0), (half, 3, 3.0, 9.0)]
+    );
+    // 継ぎ目 1 → 3 の 2 と 3 → 5 の 2 と行の中の 4 は、どれも後ろの区間。
+    assert_eq!(out[1].counter_delta, Some(8.0));
+    // 24 時間でない・1 時間の倍数でない長さ（32 時間 30 分）の区間。
+    let hour = piece_of(T11, HOUR_MS, 1000, "f64", &[(T11, 5.0)]);
+    let width = DAY_MS + 8 * HOUR_MS + 30 * MINUTE_MS;
+    let out = roll_up(
+        &[hour],
+        None,
+        &spec(width, half, half, half + width, Integration::None),
+    )
+    .unwrap();
+    assert_eq!(out[0].count, 1);
+}
+
+/// 幅・ずらしの検査を緩めても、壊れた桶は通さない: 幅が正でない・格子にそろわない・i64 の上限を
+/// 越える。
+#[test]
+fn f_broken_buckets_are_still_misaligned() {
+    let half = T10 + 30 * MINUTE_MS;
+    let broken = |bucket_start_ms: i64, bucket_ms: i64, s: RollupSpec| {
+        let mut piece = piece_of(T10, HOUR_MS, 1000, "f64", &[(half, 1.0)]);
+        piece.bucket_start_ms = bucket_start_ms;
+        piece.bucket_ms = bucket_ms;
+        matches!(roll_up(&[piece], None, &s), Err(RollupError::Misaligned(_)))
+    };
+    let day = spec(DAY_MS, half, half, half + DAY_MS, Integration::None);
+    assert!(broken(T11, 0, day));
+    assert!(broken(T11, -HOUR_MS, day));
+    // 区間の中に入っていても、1 時間の桶の頭が正時でない。
+    assert!(broken(half, HOUR_MS, day));
+    assert!(!broken(T11, HOUR_MS, day));
+    // 上限の近くで終わりが i64 に収まらない桶。
+    let start = (i64::MAX / HOUR_MS) * HOUR_MS;
+    let near = spec(
+        MINUTE_MS,
+        start,
+        start,
+        start + MINUTE_MS,
+        Integration::None,
+    );
+    assert!(broken(start, HOUR_MS, near));
 }

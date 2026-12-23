@@ -240,7 +240,7 @@ pub struct RowTag {
 }
 
 /// [`crate::TsQuery::read_rows`] の 1 つの行の区間 `[start_ms, end_ms)`（UTC の epoch ms）。
-/// 長さは行ごとに違ってよい（帳票の 23・25 時間の日）。両端は UTC の正時。
+/// 長さは行ごとに違ってよい（帳票の 23・25 時間の日）。両端は UTC の分にそろえる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowRange {
     pub start_ms: i64,
@@ -252,7 +252,8 @@ pub struct RowRange {
 pub struct RowValue {
     pub start_ms: i64,
     pub end_ms: i64,
-    /// 行に入る 1 時間の集計を `banto_tarchive::roll_up` で合わせたもの（件数・最小・最大・
+    /// 行に入る 1 時間（行の境の時間だけ 1 分）の集計を `banto_tarchive::roll_up` で
+    /// 合わせたもの（件数・最小・最大・
     /// 平均・最初・最後・有効な時間 `Σ count × period_ms`・bool の 1 だった時間と切り替わり・
     /// 率の積算・カウンタの差分）。`None` = 行に値が無い（記録なし）。
     pub rolled: Option<RolledBucket>,
@@ -287,7 +288,7 @@ pub struct TagRows {
     /// グループの分。リングカウンタはさかのぼった範囲の、見つけた前の値より後に掛かる分も）。
     /// 古い値を隠しうる元は [`crate::TsQueryError::Archive`] の誤りになる。
     pub unreadable: Vec<RawGap>,
-    /// 行の値の**保存時の単位**の区間（[`RawRange::unit_spans`] と同じ約束。使った 1 時間の
-    /// 集計の行ごとの最初と最後の `ptime` で表す）。
+    /// 行の値の**保存時の単位**の区間（[`RawRange::unit_spans`] と同じ約束。使った 1 時間・
+    /// 1 分の集計の行ごとの最初と最後の `ptime` で表す）。
     pub unit_spans: Vec<UnitSpan>,
 }

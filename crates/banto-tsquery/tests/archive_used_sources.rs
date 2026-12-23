@@ -442,3 +442,79 @@ async fn the_ring_counter_lookback_windows_are_recorded() {
     );
     assert!(matches!(changes[0].reason, ChangeReason::NowTstore { .. }));
 }
+
+/// #1628: 境が正時でない窓（主の窓・さかのぼりの窓）の記録も、締めた後・SQLite を消した後の
+/// 比べ直しで違いが無い。境のちょうど前で終わる元は主の窓に入らず、書き足せば違いになる。
+#[tokio::test]
+async fn windows_with_minute_boundaries_are_recorded_and_compared() {
+    let tmp = TempDir::new("used-minute");
+    const MIN: i64 = 60_000;
+    const OPEN: i64 = DAY1_START_MS + 30 * MIN;
+    let config = |keys: &[&str]| {
+        let tags = keys.iter().map(|k| tag(k, None, 0)).collect();
+        store_config(vec![group("g1", 1_000, tags)])
+    };
+    // 1 つ目の元は境の 1 ms 前まで、2 つ目は境ちょうどから。
+    let writer = open_writer(tmp.path(), config(&["t1"]), clock_at(DAY1_START_MS)).await;
+    for t in [OPEN - 1_000, OPEN - 1] {
+        writer.append("g1", t, &[Some(1.0)]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let old = tstore_names(tmp.path());
+    let writer = open_writer(tmp.path(), config(&["t1", "x"]), clock_at(OPEN)).await;
+    for t in [OPEN, OPEN + H] {
+        writer.append("g1", t, &[Some(2.0), None]).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let names = tstore_names(tmp.path());
+    let new = names.iter().find(|n| **n != old[0]).unwrap();
+    for name in &names {
+        export(tmp.path(), name, 1).await;
+    }
+
+    let tags = [RowTag {
+        tag_key: "t1".to_string(),
+        integration: Integration::RingCounter { ring_size: 10.0 },
+    }];
+    let used = record(tmp.path(), &["g1"], &tags, &hours(OPEN, 2)).await;
+    assert!(used.all_from_archive());
+    let windows: Vec<(i64, i64, Vec<String>)> = used
+        .windows
+        .iter()
+        .map(|w| {
+            let names = w.sources.iter().map(|s| s.name.clone()).collect();
+            (w.start_ms, w.end_ms, names)
+        })
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            (DAY1_START_MS - DAY_MS, OPEN, vec![stem(&old[0])]),
+            (OPEN, OPEN + 2 * H, vec![stem(new)]),
+        ]
+    );
+    let check = || async {
+        with_archive(tmp.path())
+            .check_used_sources(&used)
+            .await
+            .unwrap()
+    };
+    assert_eq!(check().await, []);
+    remove_tstore_file(tmp.path(), &old[0]);
+    assert_eq!(check().await, []);
+
+    // 2 つ目の元へ書き足すと版が変わり、主の窓の違いになる。
+    let writer = open_writer(tmp.path(), config(&["t1", "x"]), clock_at(OPEN)).await;
+    writer
+        .append("g1", OPEN + H + 1_000, &[Some(3.0), None])
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+    let changes = check().await;
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.start_ms == OPEN && c.name == stem(new)),
+        "{changes:?}"
+    );
+}

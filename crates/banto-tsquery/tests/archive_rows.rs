@@ -1,7 +1,7 @@
-//! [`TsQuery::read_rows`]（#1232 段 2a）: 任意の行の区間で 1 時間の集計を合わせ、積算を行の境で
+//! [`TsQuery::read_rows`]（#1232 段 2a）: 任意の行の区間で集計を合わせ、積算を行の境で
 //! 続ける口。締める前（SQLite だけ）・締めた後・SQLite を消した後で同じ行の値になること、夏時間の
 //! 23・25 時間の行、リングカウンタの一周・行の境・欠測をまたぐ増分・さかのぼる上限、率の積算、
-//! bool の 1 だった時間、読めない元、記録なし・一部欠け、正時でない区間、重なる元、グループを
+//! bool の 1 だった時間、読めない元、記録なし・一部欠け、正時でない境（#1628）、重なる元、グループを
 //! またぐ重なり（#1437）。
 
 mod common;
@@ -367,7 +367,7 @@ async fn unreadable_sources_are_an_error_or_listed() {
     assert!(matches!(err, TsQueryError::Archive { .. }), "{err:?}");
 }
 
-/// 正時にそろわない区間・昇順でない区間・置き場の無い読み・正しくない積算の設定は断る。
+/// 分にそろわない区間・昇順でない区間・置き場の無い読み・正しくない積算の設定は断る。
 #[tokio::test]
 async fn invalid_rows_are_refused() {
     let tmp = TempDir::new("rows-invalid");
@@ -375,8 +375,9 @@ async fn invalid_rows_are_refused() {
     const S: i64 = DAY1_START_MS;
     let half = 30 * MIN;
     for rows in [
-        vec![row(S + half, S + H + half)],
-        vec![row(S, S + half)],
+        vec![row(S + 1_000, S + H)],
+        vec![row(S, S + half + 1)],
+        vec![row(S + half, S + H), row(S + H + 30_000, S + 2 * H)],
         vec![row(S, S + H), row(S, S + H)],
         vec![row(S + H, S)],
     ] {
@@ -682,4 +683,457 @@ async fn a_new_session_does_not_take_a_stale_marker_after_the_closed_day_is_writ
     let reused = kept.read_rows(&groups, &tags, &rows, 0).await.unwrap();
     assert_eq!(reused, first);
     assert_eq!(kept.loads(), 1);
+}
+
+/// 生の値（時刻, 値）の列。
+type Samples = Vec<(i64, f64)>;
+
+/// 生の値から独立に計算した 1 つの行の値と、行ごとの結果が同じことを確かめる。値は整数なので
+/// 和は足す順によらず正確。`prev` は最初の行の前の値。
+fn check_rows(
+    got: &TagRows,
+    samples: &[(i64, f64)],
+    period_ms: i64,
+    integration: Integration,
+    is_bool: bool,
+    prev: Option<f64>,
+) {
+    let mut before = prev;
+    for value in &got.rows {
+        // 間の空いた行の間の値は、次の行の前の値になる。
+        if let Some((_, v)) = samples
+            .iter()
+            .rfind(|(p, _)| got.rows[0].start_ms <= *p && *p < value.start_ms)
+        {
+            before = Some(*v);
+        }
+        let inside: Vec<(i64, f64)> = samples
+            .iter()
+            .copied()
+            .filter(|(p, _)| value.start_ms <= *p && *p < value.end_ms)
+            .collect();
+        let label = format!("{} [{}, {})", got.tag_key, value.start_ms, value.end_ms);
+        let Some(&(first_ptime, first_value)) = inside.first() else {
+            assert_eq!(value.rolled, None, "{label}");
+            continue;
+        };
+        let &(last_ptime, last_value) = inside.last().unwrap();
+        let rolled = value.rolled.as_ref().unwrap_or_else(|| panic!("{label}"));
+        let sum: f64 = inside.iter().map(|s| s.1).sum();
+        assert_eq!(rolled.count, inside.len() as u64, "{label}");
+        assert_eq!(rolled.mean, sum / inside.len() as f64, "{label}");
+        let min = inside.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+        let max = inside.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!((rolled.min, rolled.max), (min, max), "{label}");
+        assert_eq!(
+            (rolled.first_ptime_ms, rolled.first_value),
+            (first_ptime, first_value),
+            "{label}"
+        );
+        assert_eq!(
+            (rolled.last_ptime_ms, rolled.last_value),
+            (last_ptime, last_value),
+            "{label}"
+        );
+        assert_eq!(value.valid_ms(), inside.len() as i64 * period_ms, "{label}");
+
+        let (mut delta, mut changes, mut last) = (0.0, 0, before);
+        for &(_, v) in &inside {
+            if let Some(a) = last {
+                if let Integration::RingCounter { ring_size } = integration {
+                    delta += if v < a { v - a + ring_size } else { v - a };
+                }
+                changes += u64::from((a != 0.0) != (v != 0.0));
+            }
+            last = Some(v);
+        }
+        before = last;
+        let ones = inside.iter().filter(|s| s.1 != 0.0).count() as i64;
+        assert_eq!(rolled.on_ms, is_bool.then_some(ones * period_ms), "{label}");
+        assert_eq!(rolled.transitions, is_bool.then_some(changes), "{label}");
+        let (integral, counter) = match integration {
+            Integration::None => (None, None),
+            Integration::Rate { unit_ms } => (Some(sum * period_ms as f64 / unit_ms as f64), None),
+            Integration::RingCounter { .. } => (None, Some(delta)),
+        };
+        assert_eq!(rolled.integral, integral, "{label}");
+        assert_eq!(rolled.counter_delta, counter, "{label}");
+    }
+}
+
+/// `v`（率）・`c`（一周 1000 のカウンタ）・`b`（bool）を `from` から `to` まで 1 分ごとに書き、
+/// 毎時 29 分 59 秒の値も足す（08:29:59 と 08:30:00 の両方がある）。7 行に 1 行は NULL、
+/// `from + 5 時間 10 分` から 2 時間は行が無い。返すのは書いた NULL でない値（タグの順）。
+async fn write_days(dir: &Path, from: i64, to: i64) -> [Samples; 3] {
+    const DAY_OFFSET_MS: i64 = 9 * H;
+    let clock = clock_at(from);
+    let config = store_config(vec![group(
+        "g1",
+        60_000,
+        vec![tag("v", None, 0), tag("c", None, 0), bit("b")],
+    )]);
+    let writer = open_writer_with_large_buffer(dir, config, clock.clone()).await;
+    let mut times: Vec<i64> = (0..(to - from) / MIN).map(|i| from + i * MIN).collect();
+    times.extend(
+        (0..(to - from) / H)
+            .map(|h| (from.div_euclid(H) + h) * H + 30 * MIN - 1_000)
+            .filter(|t| *t >= from),
+    );
+    times.sort_unstable();
+    let gap = from + 5 * H + 10 * MIN..from + 7 * H + 10 * MIN;
+    let mut out = [Samples::new(), Samples::new(), Samples::new()];
+    let day_of = |t: i64| (t + DAY_OFFSET_MS).div_euclid(DAY_MS);
+    let mut day = day_of(from);
+    for (i, t) in times.into_iter().enumerate() {
+        if gap.contains(&t) {
+            continue;
+        }
+        if day_of(t) != day {
+            writer.flush().await.unwrap();
+            clock.advance_ms(DAY_MS);
+            day = day_of(t);
+        }
+        let i = i as i64;
+        let values = [
+            ((i * 37) % 101 - 50) as f64,
+            ((i * 7) % 1000) as f64,
+            f64::from(u8::from((i / 11) % 3 == 0)),
+        ];
+        let null = i % 7 == 3;
+        writer
+            .append("g1", t, &values.map(|v| (!null).then_some(v)))
+            .await
+            .unwrap();
+        if !null {
+            for (tag, v) in values.into_iter().enumerate() {
+                out[tag].push((t, v));
+            }
+        }
+    }
+    writer.close().await.unwrap();
+    assert!(tstore_names(dir).len() >= 2);
+    out
+}
+
+/// #1628: 08:30 が境の行（1 時間ごとと最後の 30 分・24 時間・32 時間 30 分と 15 時間 30 分・間の
+/// 空いた行・+5:30 の日）が、生の値から計算した値と同じ。締める前・締めた後・SQLite を消した後で
+/// 同じ。
+#[tokio::test]
+async fn rows_with_minute_boundaries_match_the_raw_values() {
+    // 日本の 0 時（UTC の前の日 15 時）から 2 日半。
+    const MIDNIGHT: i64 = DAY1_START_MS - 9 * H;
+    const OPEN: i64 = MIDNIGHT + 8 * H + 30 * MIN;
+    let mut hourly = hours(OPEN, 24);
+    hourly.push(row(OPEN + 24 * H, OPEN + 24 * H + 30 * MIN));
+    let layouts = [
+        ("1 時間ごとと最後の 30 分", hourly),
+        (
+            "24 時間",
+            vec![
+                row(OPEN - 8 * H, OPEN + 16 * H),
+                row(OPEN + 16 * H, OPEN + 40 * H),
+            ],
+        ),
+        (
+            "32 時間 30 分・15 時間 30 分",
+            vec![
+                row(MIDNIGHT, OPEN + DAY_MS),
+                row(OPEN + DAY_MS, MIDNIGHT + 2 * DAY_MS),
+            ],
+        ),
+        (
+            "間の空いた行",
+            vec![
+                row(OPEN, OPEN + 90 * MIN),
+                row(OPEN + 5 * H + 7 * MIN, OPEN + 9 * H),
+                row(OPEN + 20 * H, OPEN + 30 * H + MIN),
+            ],
+        ),
+        (
+            "+5:30 の日",
+            vec![row(
+                MIDNIGHT + 3 * H + 30 * MIN,
+                MIDNIGHT + 27 * H + 30 * MIN,
+            )],
+        ),
+        ("正時", hours(MIDNIGHT + 8 * H, 24)),
+    ];
+    let ring_size = 1000.0;
+    let tags = [
+        RowTag {
+            tag_key: "v".to_string(),
+            integration: Integration::Rate { unit_ms: 60_000 },
+        },
+        ring("c", ring_size),
+        plain("b"),
+    ];
+    let tmp = TempDir::new("rows-minute");
+    let samples = write_days(tmp.path(), MIDNIGHT, MIDNIGHT + 60 * H).await;
+    let names = tstore_names(tmp.path());
+    let mut firsts: Vec<Vec<TagRows>> = Vec::new();
+    for state in ["締める前", "締めた後", "SQLite を消した後"] {
+        match state {
+            "締めた後" => {
+                for name in &names {
+                    export(tmp.path(), name, 1).await;
+                }
+            }
+            "SQLite を消した後" => {
+                for name in &names {
+                    remove_tstore_file(tmp.path(), name);
+                }
+            }
+            _ => {}
+        }
+        for (i, (label, rows)) in layouts.iter().enumerate() {
+            let got = read(tmp.path(), &["g1"], &tags, rows, LOOKBACK_MS)
+                .await
+                .unwrap();
+            if state == "締める前" {
+                let start = rows[0].start_ms;
+                let prev = samples[1].iter().rfind(|(p, _)| *p < start).copied();
+                assert_eq!(
+                    got[1].prev.as_ref().map(|p| (p.ptime_ms, p.value)),
+                    prev,
+                    "{label}"
+                );
+                for (t, tag) in tags.iter().enumerate() {
+                    // bool の切り替わりは前の値を探さない（リングカウンタだけ）。
+                    let prev = prev.filter(|_| t == 1).map(|p| p.1);
+                    check_rows(&got[t], &samples[t], MIN, tag.integration, t == 2, prev);
+                }
+                firsts.push(got);
+            } else {
+                assert_eq!(firsts[i], got, "{label}: {state}");
+            }
+        }
+    }
+}
+
+/// 境の直前（29 分 59 秒・29 分 59.999 秒）は前の行、境ちょうど（30 分 0 秒）は後ろの行。最初の
+/// 行の頭の直前と最後の行の終わりちょうどは、どの行にも入らない。
+#[tokio::test]
+async fn values_around_a_half_past_boundary_go_to_the_right_row() {
+    let tmp = TempDir::new("rows-minute-edge");
+    const B: i64 = DAY1_START_MS + 30 * MIN;
+    let config = store_config(vec![group("g1", 1_000, vec![tag("t1", None, 0)])]);
+    let writer = open_writer(tmp.path(), config, clock_at(B)).await;
+    for (i, t) in [
+        B - 1,
+        B,
+        B + H - 1_000,
+        B + H - 1,
+        B + H,
+        B + 2 * H - 1,
+        B + 2 * H,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writer
+            .append("g1", t, &[Some(2_f64.powi(i as i32))])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+    let got = three_ways(tmp.path(), &["g1"], &[plain("t1")], &hours(B, 2), 0).await;
+    let sums: Vec<f64> = got[0]
+        .rows
+        .iter()
+        .map(|r| r.rolled.as_ref().unwrap())
+        .map(|r| r.mean * r.count as f64)
+        .collect();
+    assert_eq!(sums, [2.0 + 4.0 + 8.0, 16.0 + 32.0]);
+}
+
+/// 時刻の重なる元（後から書かれた元の行を採る）が、行の境（1 分の桶）と、1 分の桶と 1 時間の桶の
+/// 境に掛かる。
+#[tokio::test]
+async fn overlapping_sources_across_a_minute_boundary_match_the_merged_values() {
+    const S: i64 = DAY1_START_MS;
+    const OPEN: i64 = S + 30 * MIN;
+    for center in [OPEN, S + H] {
+        let tmp = TempDir::new("rows-minute-overlap");
+        let c = tag("c", None, 0);
+        let first = store_config(vec![group("g1", 10_000, vec![c.clone()])]);
+        let second = store_config(vec![group("g1", 10_000, vec![c, tag("x", None, 0)])]);
+        let mut merged: std::collections::BTreeMap<i64, f64> = Default::default();
+        let writer = open_writer(tmp.path(), first, clock_at(S)).await;
+        for i in -120..30 {
+            let (t, v) = (center + i * 10_000, (900 + i) as f64);
+            writer.append("g1", t, &[Some(v)]).await.unwrap();
+            merged.insert(t, v);
+        }
+        writer.close().await.unwrap();
+        let writer = open_writer(tmp.path(), second, clock_at(S + 2 * H)).await;
+        for i in -9..60 {
+            let (t, v) = (center + i * 10_000, ((950 + 5 * i) % 1000) as f64);
+            writer.append("g1", t, &[Some(v), None]).await.unwrap();
+            merged.insert(t, v);
+        }
+        writer.close().await.unwrap();
+        assert_eq!(tstore_names(tmp.path()).len(), 2);
+        let samples: Samples = merged.into_iter().collect();
+        let tags = [ring("c", 1000.0)];
+        let rows = [row(OPEN - H, OPEN), row(OPEN, OPEN + 2 * H)];
+        let got = three_ways(tmp.path(), &["g1"], &tags, &rows, LOOKBACK_MS).await;
+        assert!(got[0].prev_not_found);
+        check_rows(&got[0], &samples, 10_000, tags[0].integration, false, None);
+    }
+}
+
+/// 読めない後の元（欠測）が隠しうる範囲が、行の境と、1 分・1 時間の桶の境に掛かる。隠される値が
+/// 無ければ同じ桶のほかの値を落とさず 2 度数えず、あれば誤り。
+#[tokio::test]
+async fn an_unreadable_source_across_a_minute_boundary_hides_only_its_range() {
+    const S: i64 = DAY1_START_MS;
+    const OPEN: i64 = S + 30 * MIN;
+    for (center, hidden) in [(OPEN, false), (OPEN, true), (S + H, false), (S + H, true)] {
+        let tmp = TempDir::new("rows-minute-hidden");
+        let t1 = tag("t1", None, 0);
+        let first = store_config(vec![group("g1", 10_000, vec![t1.clone()])]);
+        let second = store_config(vec![group("g1", 10_000, vec![t1, tag("x", None, 0)])]);
+        // 読めない元の範囲は center の前後 25 秒。古い元はその外（同じ分の中にも値がある）。
+        let mut samples = Samples::new();
+        let writer = open_writer(tmp.path(), first, clock_at(S)).await;
+        for i in -60..400_i64 {
+            if i.abs() < 3 && !(hidden && i == 0) {
+                continue;
+            }
+            let (t, v) = (center + i * 10_000, (i * 3) as f64);
+            writer.append("g1", t, &[Some(v)]).await.unwrap();
+            samples.push((t, v));
+        }
+        writer.close().await.unwrap();
+        let old = tstore_names(tmp.path())[0].clone();
+        let writer = open_writer(tmp.path(), second, clock_at(S + 2 * H)).await;
+        for t in [center - 25_000, center + 25_000] {
+            writer.append("g1", t, &[Some(1.0), None]).await.unwrap();
+        }
+        writer.close().await.unwrap();
+        let names = tstore_names(tmp.path());
+        assert_eq!(names.len(), 2);
+        make_missing(tmp.path(), &names[1]).await;
+
+        let rows = [row(OPEN - H, OPEN), row(OPEN, OPEN + 2 * H)];
+        let tags = [plain("t1")];
+        let before = read(tmp.path(), &["g1"], &tags, &rows, 0).await;
+        export(tmp.path(), &old, 1).await;
+        remove_tstore_file(tmp.path(), &old);
+        let after = read(tmp.path(), &["g1"], &tags, &rows, 0).await;
+        if hidden {
+            for err in [before.unwrap_err(), after.unwrap_err()] {
+                assert!(matches!(err, TsQueryError::Archive { .. }), "{err:?}");
+            }
+            continue;
+        }
+        let before = before.unwrap();
+        assert_eq!(before, after.unwrap());
+        assert_eq!(before[0].unreadable.len(), 1);
+        check_rows(&before[0], &samples, 10_000, Integration::None, false, None);
+    }
+}
+
+/// リングカウンタの前の値の下限は、最初の行の頭のちょうど 31 日前（30 分 0 秒は使い、29 分 59 秒は
+/// 使わない）。その間の一周と、行の境をまたぐ一周も数える。最初の行の頭の値は前の値にしない。
+#[tokio::test]
+async fn the_lookback_limit_is_exact_at_half_past() {
+    const B: i64 = DAY1_START_MS + 30 * MIN;
+    let config = store_config(vec![group("g1", 60_000, vec![tag("c", None, 0)])]);
+    for with_limit in [false, true] {
+        let tmp = TempDir::new("rows-minute-lookback");
+        let old = B - LOOKBACK_MS;
+        let writer = open_writer(tmp.path(), config.clone(), clock_at(old)).await;
+        writer
+            .append("g1", old - 1_000, &[Some(700.0)])
+            .await
+            .unwrap();
+        if with_limit {
+            writer.append("g1", old, &[Some(900.0)]).await.unwrap();
+        }
+        writer.close().await.unwrap();
+        let writer = open_writer(tmp.path(), config.clone(), clock_at(B)).await;
+        let mut samples = Samples::new();
+        // 最初の値は 10（900 から一周）。行の境 B + 1 時間で 990 → 0 の一周。
+        for i in 0..120 {
+            let v = if i < 60 {
+                10.0 + (i * 980 / 59) as f64
+            } else {
+                (i - 60) as f64
+            };
+            writer.append("g1", B + i * MIN, &[Some(v)]).await.unwrap();
+            samples.push((B + i * MIN, v));
+        }
+        writer.close().await.unwrap();
+
+        let rows = hours(B, 2);
+        let tags = [ring("c", 1000.0)];
+        let got = three_ways(tmp.path(), &["g1"], &tags, &rows, LOOKBACK_MS).await;
+        let expected = with_limit.then_some((old, 900.0));
+        assert_eq!(
+            got[0].prev.as_ref().map(|p| (p.ptime_ms, p.value)),
+            expected
+        );
+        assert_eq!(got[0].prev_not_found, !with_limit);
+        let prev = expected.map(|p| p.1);
+        check_rows(&got[0], &samples, MIN, tags[0].integration, false, prev);
+        let deltas: Vec<f64> = got[0]
+            .rows
+            .iter()
+            .map(|r| r.rolled.as_ref().unwrap().counter_delta.unwrap())
+            .collect();
+        let first = if with_limit { 110.0 + 980.0 } else { 980.0 };
+        assert_eq!(deltas, [first, 10.0 + 59.0]);
+
+        // さかのぼる窓は正時の行と同じ数（主の窓 1 つ + 31）を超えない。
+        let query = with_archive(tmp.path());
+        let session = query.rows_session();
+        session
+            .read_rows(&tag_keys(&["g1"]), &tags, &rows, LOOKBACK_MS)
+            .await
+            .unwrap();
+        assert_eq!(session.loads(), 1 + 31);
+    }
+}
+
+/// `kind` の集計の成果物の中身を壊す（大きさは同じで SHA-256 が印と合わない）。
+fn corrupt(dir: &Path, manifest: &banto_tarchive::Manifest, kind: ArtifactKind) {
+    let entry = manifest.files.iter().find(|e| e.kind == kind).unwrap();
+    let path = month_path(dir, manifest).join(&entry.path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&path, bytes).unwrap();
+}
+
+/// 開くのは使う桶のある集計だけ: 1 分の集計が壊れていても正時の行は同じ値、境が正時でない行は
+/// 誤り。1 時間の集計が壊れていても、1 分の桶だけの行は同じ値。
+#[tokio::test]
+async fn only_the_needed_aggregates_are_opened() {
+    const S: i64 = DAY1_START_MS;
+    let whole = hours(S, 3);
+    let halves = vec![
+        row(S, S + 30 * MIN),
+        row(S + 30 * MIN, S + 90 * MIN),
+        row(S + 90 * MIN, S + 150 * MIN),
+    ];
+    let tags = [plain("t1"), plain("t2")];
+    for (kind, fine, broken) in [
+        (ArtifactKind::Agg1m, &whole, &halves),
+        (ArtifactKind::Agg1h, &halves, &whole),
+    ] {
+        let tmp = TempDir::new("rows-minute-needed");
+        let names = write_hours(tmp.path()).await;
+        let before = read(tmp.path(), &["g1"], &tags, fine, 0).await.unwrap();
+        let manifest = export(tmp.path(), &names[0], 1).await;
+        remove_tstore_file(tmp.path(), &names[0]);
+        read(tmp.path(), &["g1"], &tags, broken, 0).await.unwrap();
+        corrupt(tmp.path(), &manifest, kind);
+        let after = read(tmp.path(), &["g1"], &tags, fine, 0).await.unwrap();
+        assert_eq!(before, after, "{kind:?}");
+        let err = read(tmp.path(), &["g1"], &tags, broken, 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TsQueryError::Archive { .. }), "{err:?}");
+    }
 }
