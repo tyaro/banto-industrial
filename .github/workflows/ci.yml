@@ -1166,12 +1166,25 @@ jobs:
       # TEMP / TMP: 既定の一時フォルダは C:（OS のディスク）で、書き込みが毎秒 400 回ほどで
       # 頭打ちになる（1 回 11〜14 ms、CPU は 10〜15%）。試験は一時フォルダに SQLite を作って
       # 確定のたびにディスクへ書き出すので、待ち行列ができ、時間を見る試験（chronogazer_server の
-      # 停止の上限 3 秒など）がときどき落ちた。作業用のディスク（runner.temp、1 回 0.5 ms 前後）へ
+      # 停止の上限 3 秒など）がときどき落ちた。作業用のディスク（runner.temp の下、1 回 0.5 ms 前後）へ
       # 向ける。計測は .config/nextest.toml の「一時フォルダのディスク」（2026-12-23）。
+      # 専用のフォルダを作り、DACL を利用者のプロファイルの Temp と同じ（SYSTEM・Administrators・
+      # 利用者本人がフル、継承なし）にする: D: の既定には利用者本人の許可が無く、管理者の権限を
+      # 外したトークンで一時フォルダに書く試験（banto-safe-root）が「アクセス拒否」で落ちる。
+      - name: Prepare test temp directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'test-temp'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)F"
+          if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
+          "TEST_TEMP=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: test (nextest)
         env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
+          TEMP: ${{ env.TEST_TEMP }}
+          TMP: ${{ env.TEST_TEMP }}
         run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci --partition count:${{ matrix.shard }}/3
       # テストごとの所要時間（遅いテスト探し用）。失敗しても残す。
       - name: Upload nextest junit
