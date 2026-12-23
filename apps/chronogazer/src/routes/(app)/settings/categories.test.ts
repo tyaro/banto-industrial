@@ -54,9 +54,15 @@ describe('SETTINGS_CATEGORIES', () => {
 			'data',
 			'security',
 			'collect',
+			'reports',
 			'mode'
 		]);
 		expect(SETTINGS_CATEGORIES.at(-2)).toEqual({
+			id: 'reports',
+			path: '/settings/reports',
+			label: '帳票'
+		});
+		expect(SETTINGS_CATEGORIES.at(-3)).toEqual({
 			id: 'collect',
 			path: '/settings/collect',
 			label: '収集'

@@ -85,7 +85,9 @@
 	color: var(--banto-text);
 }
 
-.settings-layout button {
+/* 確認ダイアログ（`@banto/ui` の ConfirmDialog、#1628）のボタンは部品の見た目のままにする。
+   `:where` なので、ほかのボタンへの効き方（詳細度）は変わらない。 */
+.settings-layout button:where(:not([role='alertdialog'] *)) {
 	padding: 0.5rem 1rem;
 	border: none;
 	border-radius: var(--banto-radius);
@@ -95,11 +97,11 @@
 	cursor: pointer;
 }
 
-.settings-layout button:hover:not(:disabled) {
+.settings-layout button:where(:not([role='alertdialog'] *)):hover:not(:disabled) {
 	background: var(--banto-primary-hover);
 }
 
-.settings-layout button:disabled {
+.settings-layout button:where(:not([role='alertdialog'] *)):disabled {
 	opacity: 0.6;
 	cursor: not-allowed;
 }
