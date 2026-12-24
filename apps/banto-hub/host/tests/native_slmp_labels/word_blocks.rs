@@ -75,42 +75,147 @@ async fn audit(pool: &sqlx::SqlitePool, correlation: &str, expected: &str, reply
 // 製品は受付から 100 ms 以内にブローカーが始められないと、何も送らずに
 // word_block_busy を返す。遅い CI では超えるので、その応答だけをやり直す。
 // 監査は correlation_id ごとに 1 行なので、やり直しごとに別の ID を使う。
-// 戻り値の最後は、応答が返った回の correlation_id。
-async fn post_unless_busy(
-    addr: SocketAddr,
-    key: &str,
-    sim: &Simulator,
-    offset: u32,
-    values: &[u16],
+// 戻り値は、最後の応答、その回の correlation_id、busy だった回の ID と応答。
+// 無応答は書けたか分からないので、再送せずに落とす。
+async fn retry_busy(
+    words: usize,
     correlation: &str,
-) -> (u16, Value, String) {
+    sent: impl Fn() -> usize,
+    mut send: impl AsyncFnMut(String) -> (u16, Value),
+) -> (u16, Value, String, Vec<(String, Value)>) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut id = correlation.to_owned();
-    let mut attempt = 0;
+    let mut busy = Vec::new();
     loop {
-        let before = sim.write_command_count();
-        let (status, reply) = http(
-            addr,
-            "POST",
-            PATH,
-            Some(key),
-            Some(json!({"offset":offset,"values":values,"correlation_id":id})),
-        )
-        .await;
+        let before = sent();
+        // 8192 語（9 フレーム）の書込みが遅い CI でも誤って落ちない長さ。
+        let limit = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (status, reply) = tokio::time::timeout_at(limit, send(id.clone()))
+            .await
+            .expect("HTTP の応答が無い");
         if status != 503 || reply["error"] != "word_block_busy" {
-            return (status, reply, id);
+            return (status, reply, id, busy);
         }
         assert_eq!(reply["confirmedWords"], 0, "{reply}");
-        assert_eq!(reply["unsentWords"], values.len(), "{reply}");
-        assert_eq!(sim.write_command_count(), before, "busy なのに送信した");
+        assert_eq!(reply["unsentWords"], words, "{reply}");
+        assert_eq!(sent(), before, "busy なのに送信した");
         assert!(
             tokio::time::Instant::now() < deadline,
             "word_block_busy が続く: {reply}"
         );
+        busy.push((id, reply));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        attempt += 1;
-        id = format!("{correlation}-retry{attempt}");
+        id = format!("{correlation}-retry{}", busy.len());
     }
+}
+
+async fn post_unless_busy(
+    addr: SocketAddr,
+    key: &str,
+    sim: &Simulator,
+    pool: &sqlx::SqlitePool,
+    offset: u32,
+    values: &[u16],
+    correlation: &str,
+) -> (u16, Value, String) {
+    let (status, reply, id, busy) = retry_busy(
+        values.len(),
+        correlation,
+        || sim.write_command_count(),
+        async |id| {
+            let body = json!({"offset":offset,"values":values,"correlation_id":id});
+            http(addr, "POST", PATH, Some(key), Some(body)).await
+        },
+    )
+    .await;
+    for (id, reply) in busy {
+        audit(pool, &id, "failed", &reply).await;
+    }
+    (status, reply, id)
+}
+
+fn busy_reply() -> (u16, Value) {
+    let reply = json!({"error":"word_block_busy","confirmedWords":0,"unsentWords":2});
+    (503, reply)
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_busy_uses_a_new_id_and_returns_the_successful_one() {
+    let mut ids = Vec::new();
+    let (status, _, id, busy) = retry_busy(
+        2,
+        "c",
+        || 0,
+        async |id| {
+            ids.push(id);
+            if ids.len() == 1 {
+                busy_reply()
+            } else {
+                (200, json!({}))
+            }
+        },
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(ids, ["c", "c-retry1"]);
+    assert_eq!(id, "c-retry1");
+    assert_eq!(busy.len(), 1);
+    assert_eq!(busy[0].0, "c");
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "word_block_busy が続く")]
+async fn retry_busy_gives_up_at_the_deadline() {
+    retry_busy(2, "c", || 0, async |_| busy_reply()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_busy_does_not_resend_after_502() {
+    let mut calls = 0;
+    let (status, ..) = retry_busy(
+        2,
+        "c",
+        || 0,
+        async |_| {
+            calls += 1;
+            (502, json!({"error":"word_write_failed"}))
+        },
+    )
+    .await;
+    assert_eq!((status, calls), (502, 1));
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "HTTP の応答が無い")]
+async fn retry_busy_does_not_resend_without_a_reply() {
+    let mut calls = 0;
+    retry_busy(
+        2,
+        "c",
+        || 0,
+        async |_| {
+            calls += 1;
+            assert_eq!(calls, 1, "再送した");
+            std::future::pending().await
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "busy なのに送信した")]
+async fn retry_busy_fails_if_busy_reply_sent_a_frame() {
+    let count = std::cell::Cell::new(0);
+    retry_busy(
+        2,
+        "c",
+        || count.get(),
+        async |_| {
+            count.set(count.get() + 1);
+            busy_reply()
+        },
+    )
+    .await;
 }
 
 async fn start_hub(
@@ -187,8 +292,16 @@ async fn word_block_roundtrip_and_audit_on_native_slmp() {
     ] {
         let values: Vec<_> = (0..count).map(|i| u16::MAX - i as u16).collect();
         let before = sim.write_command_count();
-        let (status, reply, correlation) =
-            post_unless_busy(addr, &key, &sim, offset, &values, &format!("plan-{count}")).await;
+        let (status, reply, correlation) = post_unless_busy(
+            addr,
+            &key,
+            &sim,
+            &pool,
+            offset,
+            &values,
+            &format!("plan-{count}"),
+        )
+        .await;
         assert_eq!(status, 200, "{reply}");
         assert_eq!(reply["confirmedWords"], count);
         assert_eq!(sim.write_command_count(), before + frames);
@@ -238,7 +351,7 @@ async fn word_block_roundtrip_and_audit_on_native_slmp() {
         }
         let before = sim.write_command_count();
         let (status, reply, sent_as) =
-            post_unless_busy(addr, &key, &sim, offset, &[77; 2048], correlation).await;
+            post_unless_busy(addr, &key, &sim, &pool, offset, &[77; 2048], correlation).await;
         assert_eq!(status, 502, "{reply}");
         assert_eq!(reply["confirmedWords"], 960);
         assert_eq!(reply["unknownWords"], if lost { 960 } else { 0 });
@@ -429,6 +542,16 @@ async fn shared_word_read_waits_for_next_tick_without_blocking_heartbeat() {
         })
         .await
     );
+    // 生存信号がまだ一度も成功していないので、書込みは時刻によらず busy になる。
+    let before = sim.write_command_count();
+    let body = json!({"offset":0,"values":[1,2],"correlation_id":"busy-write"});
+    let (status, busy) = http(addr, "POST", PATH, Some(&key), Some(body)).await;
+    assert_eq!(status, 503, "{busy}");
+    assert_eq!(busy["error"], "word_block_busy");
+    assert_eq!(busy["confirmedWords"], 0, "{busy}");
+    assert_eq!(busy["unsentWords"], 2, "{busy}");
+    assert_eq!(sim.write_command_count(), before);
+    audit(&pool, "busy-write", "failed", &busy).await;
     sim.set_word(SlmpDevice::D, 1, 11);
     let first = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
