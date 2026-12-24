@@ -180,6 +180,7 @@
 		configExclusionsView,
 		coverageReloadStarted,
 		coverageReloadSettled,
+		addressHelpForGroup,
 		type SaveGuardToken,
 		type DeleteGuardToken,
 		type ListLoadState
@@ -875,8 +876,9 @@
 					type: 'text',
 					required: true,
 					// iQ-R の SLMP 接続はグローバルラベルを @名前 で指定できる（読取りだけ。
-					// f64 はラベルだけ。#1501 段 ②-c）。フォームに補足行の仕組みが無いので
-					// placeholder とデータ型の選択肢で案内する。
+					// f64 はラベルだけ。#1501 段 ②-c）。フォームに欄ごとの補足行の仕組みが
+					// 無いので、欄の中は placeholder で案内し、ドライバごとの書き方は
+					// フォームの上の「アドレスの書き方」（`addressHelpDetails`）に出す。
 					placeholder: 'D3000 / 40001 / @ラベル名 など'
 				},
 				{
@@ -1888,6 +1890,17 @@
 		</section>
 	{/if}
 
+	<!-- タグの追加・編集のフォームの上に閉じて出す、選択中のグループのドライバの書き方。 -->
+	{#snippet addressHelpDetails(groupId: unknown)}
+		{@const help = addressHelpForGroup(groupId, groups, connections, drivers)}
+		{#if help}
+			<details class="address-help">
+				<summary>アドレスの書き方（{help.driverName}）</summary>
+				<p>{help.text}</p>
+			</details>
+		{/if}
+	{/snippet}
+
 	<!--
 			#1179 PR4b: 右ペイン。記録項目の詳細（編集・しきい値・削除）か、作成
 			フォーム（記録項目・接続先・収集グループ）のどれか 1 つ。編集者以上の
@@ -1911,6 +1924,7 @@
 			<div class="detail-pane-body">
 				{#if rightPane === 'tag' && selectedTag && canWrite}
 					<UnsavedChangesNotice pending={editTagStore.isDirty} label={UNSAVED_NOTICE} />
+					{@render addressHelpDetails(editTagStore.values[`${TAG_EDIT}CollectionGroupId`])}
 					<BantoForm
 						schema={tagSchema(TAG_EDIT)}
 						store={editTagStore}
@@ -1991,6 +2005,7 @@
 					</div>
 				{:else if rightPane === 'createTag' && canWrite}
 					<UnsavedChangesNotice pending={createTagStore.isDirty} label={UNSAVED_NOTICE} />
+					{@render addressHelpDetails(createTagStore.values[`${TAG_CREATE}CollectionGroupId`])}
 					<BantoForm
 						schema={tagSchema(TAG_CREATE)}
 						store={createTagStore}
@@ -2556,6 +2571,23 @@
 
 	.loading {
 		color: var(--banto-text-muted);
+	}
+
+	.address-help {
+		margin-bottom: 0.75rem;
+		color: var(--banto-text-muted);
+		font-size: 0.8rem;
+	}
+
+	.address-help summary {
+		cursor: pointer;
+	}
+
+	/* 説明の改行を保ち、長い例（NodeId など）は狭いペインでも折り返す。 */
+	.address-help p {
+		margin: 0.4rem 0 0;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 	}
 
 	/* #394 レビュー P1-3: 読み込みに失敗した一覧は「0件」ではなく、

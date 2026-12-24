@@ -64,7 +64,14 @@
  *    タグ」の一覧は無くなった。下記「E」）。
  */
 
-import type { Tag, TagDataType, TagInput } from '#lib/banto/tagRegistryAdmin.js';
+import type {
+	CollectionGroup,
+	DriverInfo,
+	PlcConnection,
+	Tag,
+	TagDataType,
+	TagInput
+} from '#lib/banto/tagRegistryAdmin.js';
 import type { TagThresholdsInput, ThresholdFields } from '#lib/banto/tagThresholdsAdmin.js';
 import type {
 	IntegrationKind,
@@ -695,3 +702,28 @@ export const INTEGRATION_SAVED_MESSAGE = '積算の設定を保存しました';
 // 保存の失敗が「版の食い違い（他者が先に更新した）」か。判定は表示グループと共通
 // （`#lib/banto/revisionConflict.ts`）。既存の呼び出し元のためにここからも引ける。
 export { isRevisionConflict } from '#lib/banto/revisionConflict.js';
+
+/** タグのフォームに出す「アドレスの書き方」。 */
+export interface DriverAddressHelp {
+	driverName: string;
+	/** ドライバの説明（日本語・複数行）。中身は解析せずそのまま出す。 */
+	text: string;
+}
+
+/**
+ * 選んでいる収集グループ → 接続 → ドライバと引いて、アドレスの書き方を返す。
+ * `groupId` はフォームの値（未選択なら空）。どこかが引けない（未選択・一覧が未読込や
+ * 読込失敗で `null`）か、説明が空なら `null`（何も出さない）。
+ */
+export function addressHelpForGroup(
+	groupId: unknown,
+	groups: readonly CollectionGroup[] | null,
+	connections: readonly PlcConnection[] | null,
+	drivers: readonly DriverInfo[] | null
+): DriverAddressHelp | null {
+	const group = groups?.find((g) => g.id === Number(groupId));
+	const connection = connections?.find((c) => c.id === group?.plcConnectionId);
+	const driver = drivers?.find((d) => d.id === connection?.protocol);
+	if (!driver || driver.addressHelp === '') return null;
+	return { driverName: driver.displayName, text: driver.addressHelp };
+}

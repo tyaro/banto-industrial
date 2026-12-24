@@ -335,6 +335,13 @@ test.describe.serial('chronogazer 「記録」ページ（#383 段階2a / R1-B�
 		await expect(page.getByTestId('record-add-hint')).toHaveCount(0);
 		const form = await openCreateRecord(page);
 		await expect(form.getByLabel('収集グループ').locator('option:checked')).toHaveText(GROUP_NAME);
+		// 選択中のグループのドライバの書き方は閉じて出て、見出しを押すと開く。
+		const addressHelp = form.getByText('アドレスの書き方（Modbus TCP）', { exact: true });
+		const addressHelpText = form.locator('details.address-help p');
+		await expect(addressHelp).toBeVisible();
+		await expect(addressHelpText).toBeHidden();
+		await addressHelp.click();
+		await expect(addressHelpText).toBeVisible();
 		await form.getByLabel('名前').fill(TAG_NAME);
 		await form.getByLabel('デバイスアドレス').fill('40001');
 		await form.getByRole('button', { name: '作成' }).click();
