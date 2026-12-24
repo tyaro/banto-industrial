@@ -19,7 +19,8 @@
 //! A source delivers values **on change**. So the loop does not wait for
 //! messages; on every group tick it takes [`ExternalSource::snapshot`] - the
 //! latest value the source *holds* for every external name - and records
-//! that. A value that has not changed for an hour is still recorded every
+//! that. (Groups that fire together share one snapshot; a newer tick, or
+//! ticks chosen anew after a clock jump, take it again.) A value that has not changed for an hour is still recorded every
 //! cycle with Good quality (H4: the source's own timestamp is **not** used to
 //! judge freshness; Stale and Bad come only from the source's quality label
 //! and from the link not being Live). `snapshot` is synchronous and must be
@@ -59,8 +60,9 @@
 //! key (H4: no new `EventKind`) with exactly the PLC tasks' meaning
 //! ([`LinkTracker`]): `plc_connected` the first time the link is Live,
 //! `plc_disconnected` when a Live link drops, `plc_reconnected` when it comes
-//! back. The state is sampled **once per tick-wake** and only edges are
-//! emitted, so a sub-tick flicker of the link never reaches the event table
+//! back. The state is sampled **once per wake in which a group is due** (and
+//! again within that wake when a later group is due for a newer tick) and
+//! only edges are emitted, so a sub-tick flicker of the link never reaches the event table
 //! and a long outage is one `plc_disconnected` (the #344 rule).
 
 use std::collections::HashMap;
@@ -95,8 +97,9 @@ pub struct ExternalReading {
 }
 
 /// One consistent view of everything the source holds, taken once per
-/// tick-wake (every group firing in that wake reads the same view, so two
-/// groups can never disagree about whether the link was Live).
+/// wake (groups firing for the same tick read the same view, so they can
+/// never disagree about whether the link was Live). A group whose tick is
+/// newer, because an earlier group's storage ran into it, gets a new view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternalSnapshot {
     pub link: ExternalLink,
@@ -141,7 +144,8 @@ impl ExternalSnapshot {
 /// implements it; [`crate::Collector::start_with_sources`] takes it.
 ///
 /// **Contract for implementors**: [`Self::snapshot`] is called from the
-/// collection task on every tick-wake. It must not block on I/O, must not
+/// collection task on every wake in which a group is due (again within one wake
+/// when the tick moves on). It must not block on I/O, must not
 /// wait on an async lock, and should cost about one read lock plus a copy of
 /// the held values. It reports [`ExternalLink::Live`] only when the values it
 /// returns are the source's current ones.

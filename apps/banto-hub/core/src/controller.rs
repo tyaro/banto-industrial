@@ -702,7 +702,7 @@ impl CollectionController {
 
         // R2a-1c（§4.5「停止前の Good を開始後に戻さない」）: `apply_run` **より前**に
         // ブリッジの接続の保持値を捨てて epoch を進める。`apply_run` が立てる外部
-        // 接続のタスクは最初の tick を待たずにすぐスナップショットを取って記録する
+        // 接続のタスクは次の刻み（100 ms 周期なら直後）でスナップショットを取って記録する
         // （`banto_collect` の `run_external_connection`）ので、後に置くと停止中に
         // 保持した値・停止の前に問い合わせた値が新しい収集の Good として tstore に
         // 書かれうる。`collecting: true` はまだ知らせない（下の started の枝）。

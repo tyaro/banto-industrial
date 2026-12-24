@@ -32,7 +32,7 @@ use banto_tags::{
     CollectionGroupInput, CollectionGroupService, PlcConnectionInput, PlcConnectionService,
     TagInput, TagService,
 };
-use banto_tstore::{ManualClock, SystemClock, TsReader, WriterOptions};
+use banto_tstore::{Clock, RunningClock, SystemClock, TsReader, WriterOptions};
 use sqlx::SqlitePool;
 
 // ---------------------------------------------------------------------------
@@ -1441,13 +1441,8 @@ async fn current_value_quality_transitions_good_bad_stale() {
         .unwrap();
 
     let config = build_config(&pool, drivers()).await.unwrap();
-    // ManualClock so staleness can be forced deterministically after stop.
-    // (Frozen "now" makes every append share one ptime; `banto-tstore`'s
-    // upsert - owner decision 2026-08-08, docs/improvement-plan.md H4 -
-    // resolves that by letting the newest write for that ptime replace the
-    // stored row rather than rejecting it, so this is harmless here - this
-    // test only inspects the in-memory cache, not the stored row count.)
-    let clock = Arc::new(ManualClock::new(1_760_000_000_000, 0));
+    // RunningClock so staleness can be forced deterministically after stop.
+    let clock = Arc::new(RunningClock::new(1_760_000_000_000, 0));
     let (collector, _broker) = start_collector(
         &pool,
         config,
@@ -1533,12 +1528,9 @@ async fn clock_regression_emits_edge_events_and_overwrites_the_colliding_row() {
 
     let config = build_config(&pool, drivers()).await.unwrap();
     let base_ms: i64 = 1_780_000_000_000;
-    // ManualClock so the regression/recovery can be driven deterministically
-    // by the test rather than waiting for real wall-clock drift - scheduling
-    // (when a tick fires) still runs on real tokio timers regardless (see
-    // `task.rs`'s module doc); only the *stamped* `ptime_ms` comes from this
-    // clock, which is exactly what H4's detection watches.
-    let clock = Arc::new(ManualClock::new(base_ms, 0));
+    // RunningClock so the test sets the regression/recovery: ticks go by this
+    // clock, which otherwise runs with real time.
+    let clock = Arc::new(RunningClock::new(base_ms, 0));
     let (collector, _broker) = start_collector(
         &pool,
         config,
@@ -1551,32 +1543,47 @@ async fn clock_regression_emits_edge_events_and_overwrites_the_colliding_row() {
     .unwrap();
     let current = collector.current_values();
 
-    // Phase 1: clock parked at base_ms - let a real tick land there and
-    // durably flush (fast_options() flushes on every append).
-    assert!(
-        wait_until(Duration::from_secs(10), || async {
-            current.get("tag:1").map(|s| s.ptime_ms) == Some(base_ms)
-        })
-        .await,
-        "expected a tick recorded at base_ms before advancing the clock"
-    );
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Phase 1: remember a few ticks recorded with the first value (durable:
+    // fast_options() flushes on every append).
+    let mut first_ticks = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while first_ticks.len() < 5 {
+        assert!(tokio::time::Instant::now() < deadline, "{first_ticks:?}");
+        if let Some(sample) = current.get("tag:1").filter(|s| s.value == Some(1.0)) {
+            first_ticks.insert(sample.ptime_ms);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // Advance forward - this becomes the pre-regression high-water mark.
-    let ahead_ms = base_ms + 5_000;
+    let ahead_ms = base_ms + 60_000;
     clock.set_now_ms(ahead_ms);
     assert!(
         wait_until(Duration::from_secs(10), || async {
-            current.get("tag:1").map(|s| s.ptime_ms) == Some(ahead_ms)
+            current.get("tag:1").is_some_and(|s| s.ptime_ms >= ahead_ms)
         })
         .await,
-        "expected a tick recorded at ahead_ms"
+        "expected a tick recorded after ahead_ms"
     );
 
-    // Regress: jump back to base_ms, colliding with the very first row -
-    // must be reported exactly once as it happens.
+    // Regress: jump back to before the first ticks, so they are recorded a
+    // second time - must be reported exactly once as it happens.
     sim.set_holding_register(0, 99); // the value the overwrite must carry
-    clock.set_now_ms(base_ms);
+    clock.set_now_ms(base_ms - 500);
+    let mut overwritten = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while overwritten.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "none of {first_ticks:?} was recorded again"
+        );
+        overwritten = current
+            .get("tag:1")
+            .filter(|s| s.value == Some(99.0) && first_ticks.contains(&s.ptime_ms))
+            .map(|s| s.ptime_ms);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let overwritten = overwritten.unwrap();
     assert!(
         wait_until(Duration::from_secs(10), || async {
             count_events(&pool, "clock_regression_entered").await >= 1
@@ -1584,12 +1591,11 @@ async fn clock_regression_emits_edge_events_and_overwrites_the_colliding_row() {
         .await,
         "expected a clock_regression_entered event"
     );
-    // Let a few more regressed-clock ticks land (all still at ptime =
-    // base_ms) so the overwrite with register value 99 is durable.
+    // A few more regressed ticks.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Recover: advance past the prior high-water mark.
-    clock.set_now_ms(ahead_ms + 1_000);
+    clock.set_now_ms(ahead_ms + 60_000);
     assert!(
         wait_until(Duration::from_secs(10), || async {
             count_events(&pool, "clock_regression_cleared").await >= 1
@@ -1615,24 +1621,119 @@ async fn clock_regression_emits_edge_events_and_overwrites_the_colliding_row() {
         "the recovery must be reported exactly once"
     );
 
-    // The row at base_ms must reflect the OVERWRITE (99), not the original
+    // The row recorded twice must reflect the OVERWRITE (99), not the original
     // pre-regression value (1) - proof the regressed interval's data
     // survives via last-write-wins, never a rejected or duplicated append.
     let rows = read_all_group_rows(&env.data_dir()).await;
+    let collided: Vec<_> = rows.iter().filter(|r| r.ptime_ms == overwritten).collect();
     assert_eq!(
-        rows.iter().filter(|r| r.ptime_ms == base_ms).count(),
+        collided.len(),
         1,
         "the ptime collision must resolve to exactly one row, not a duplicate"
     );
-    let row_at_base = rows
-        .iter()
-        .find(|r| r.ptime_ms == base_ms)
-        .expect("a row at base_ms must exist");
     assert_eq!(
-        row_at_base.values[0],
+        collided[0].values[0],
         Some(99.0),
         "the regressed-interval write must have overwritten the pre-regression row"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Clock ticks (docs/crates/banto-collect-clock-grid-design.md)
+// ---------------------------------------------------------------------------
+
+/// Every row carries a multiple of its group's period and no tick is recorded
+/// twice - from an odd start, across a step back of less than a second, and
+/// for the rows without values of an outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_carry_the_clock_ticks_also_across_a_small_step_back_and_an_outage() {
+    let _serial = TEST_SERIAL.lock().await;
+    let env = TempEnv::new("ticks");
+    let sim = Simulator::start().await;
+    sim.set_holding_register(0, 7);
+    let pool = open_registry(&env).await;
+    let conn = PlcConnectionService::new(pool.clone())
+        .create(conn_input("PLC1", sim.addr.port()))
+        .await
+        .unwrap();
+    let mut periods = std::collections::HashMap::new();
+    for (n, period) in [100, 500].into_iter().enumerate() {
+        let group = CollectionGroupService::new(pool.clone())
+            .create(group_input(&format!("G{n}"), conn.id, period))
+            .await
+            .unwrap();
+        TagService::new(pool.clone())
+            .create(tag_input(&format!("t{n}"), group.id, "40001", "i16"))
+            .await
+            .unwrap();
+        periods.insert(format!("grp:{}", group.id), period);
+    }
+
+    let config = build_config(&pool, drivers()).await.unwrap();
+    let base_ms: i64 = 1_780_000_000_037;
+    let clock = Arc::new(RunningClock::new(base_ms, 0));
+    let (collector, _broker) = start_collector(
+        &pool,
+        config,
+        &env.data_dir(),
+        clock.clone(),
+        EventSink::new(pool.clone()),
+        fast_options(),
+    )
+    .await
+    .unwrap();
+    let current = collector.current_values();
+    let reached = |ms: i64| {
+        let current = current.clone();
+        async move {
+            wait_until(Duration::from_secs(10), || async {
+                current.get("tag:1").is_some_and(|s| s.ptime_ms >= ms)
+            })
+            .await
+        }
+    };
+    assert!(reached(base_ms + 1_000).await, "collecting");
+
+    // Less than a second back: waited out. Nothing is recorded again, which
+    // the counter below would show (a repeated tick is one row, two counts).
+    clock.advance_ms(-700);
+    assert!(reached(clock.now_ms() + 1_500).await, "goes on after it");
+
+    sim.stop();
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            count_events(&pool, "plc_disconnected").await >= 1
+        })
+        .await,
+        "expected plc_disconnected"
+    );
+    assert!(reached(clock.now_ms() + 600).await, "ticks never stop");
+    let timing = collector.timing();
+    collector.stop().await.unwrap();
+
+    assert_eq!(count_events(&pool, "clock_regression_entered").await, 0);
+    let files = banto_tstore::list_data_files(&env.data_dir()).unwrap();
+    assert_eq!(files.len(), 1);
+    let reader = TsReader::open(&files[0].path).await.unwrap();
+    assert_eq!(reader.groups().len(), 2);
+    for group in reader.groups() {
+        let period = periods[&group.key];
+        let rows = reader.read_range(&group.key, 0, i64::MAX).await.unwrap();
+        assert!(rows.iter().all(|r| r.ptime_ms % period == 0), "{period} ms");
+        assert!(rows.windows(2).all(|w| w[0].ptime_ms < w[1].ptime_ms));
+        assert!(rows[0].ptime_ms > base_ms, "starts at the next tick");
+        assert!(rows.iter().any(|r| r.values[0] == Some(7.0)));
+        assert!(
+            rows.last().unwrap().values[0].is_none(),
+            "the outage leaves rows without values"
+        );
+        let recorded = timing[&group.key].recorded;
+        assert!(
+            rows.len() as u64 >= recorded && recorded > 0,
+            "a tick was recorded twice: {recorded} reads, {} rows",
+            rows.len()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2121,7 +2222,7 @@ async fn mini_soak_100ms_three_groups_row_counts_within_tolerance() {
         );
         // Lower bound is deliberately loose (H7 ⑤, 2026-08-08: >=2, i.e.
         // ~1/15 of the theoretical ~30): the scheduler is
-        // MissedTickBehavior::Skip, so a busy CI runner can only ever LOSE
+        // skip-only (no catching up), so a busy CI runner can only ever LOSE
         // ticks, never burst extra rows. Both the earlier >=18 bound and the
         // subsequent >=10 (a third of theoretical) bound proved flaky on
         // real CI - severe oversubscription was observed to crater counts to

@@ -93,7 +93,7 @@ pub mod staged;
 pub(crate) mod test_support;
 pub mod writer;
 
-pub use clock::{Clock, ManualClock, SystemClock};
+pub use clock::{Clock, ManualClock, RunningClock, SystemClock};
 pub use config::{GroupConfig, StoreConfig, TagColumn, MAX_TAGS_PER_GROUP};
 pub use date::LocalDate;
 pub use error::TstoreError;

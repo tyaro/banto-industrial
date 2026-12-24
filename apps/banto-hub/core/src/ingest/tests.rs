@@ -882,7 +882,7 @@ async fn a_good_value_before_a_stop_is_not_good_after_the_restart() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let restart_ms = env.now_ms();
     env.start().await;
-    // 開始の直後（最初の tick はタスクの起動と同時）から Bad。ping は続いている。
+    // 開始の直後（最初の刻みの前も後も）から Bad。ping は続いている。
     assert_eq!(env.current(general_tag), BAD);
     assert_eq!(env.current(bridge_tag), BAD);
     // 時間で待たず観測の数で待つ（#957）。
@@ -934,7 +934,7 @@ async fn a_general_senders_values_received_while_stopped_are_good_right_after_st
         .into_iter()
         .filter(|(p, _)| *p >= start_ms)
         .collect();
-    // 最初の行（開始と同時の tick）から Good の値。
+    // 最初の行（開始の次の刻み）から Good の値。
     assert!(rows.len() >= 3, "{rows:?}");
     assert!(rows.iter().all(|(_, v)| *v == Some(3.0)), "{rows:?}");
     env.finish().await;

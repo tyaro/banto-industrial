@@ -74,6 +74,8 @@ const EVENT_KINDS = [
 	'clock_regression_cleared',
 	'append_failure_entered',
 	'append_failure_cleared',
+	'collection_late_entered',
+	'collection_late_cleared',
 	'abnormal_end',
 	'archive_rewritten',
 	'archive_failed'
@@ -381,13 +383,15 @@ describe('eventKindLabel', () => {
 		}
 	});
 
-	it('対になるイベントは対になる文言にする（超過/復帰、失敗/復帰、逆行/復帰）', () => {
+	it('対になるイベントは対になる文言にする（超過/復帰、失敗/復帰、逆行/復帰、遅れ/復帰）', () => {
 		expect(eventKindLabel('threshold_entered')).toBe('しきい値超過');
 		expect(eventKindLabel('threshold_cleared')).toBe('しきい値復帰');
 		expect(eventKindLabel('clock_regression_entered')).toBe('時刻逆行');
 		expect(eventKindLabel('clock_regression_cleared')).toBe('時刻逆行復帰');
 		expect(eventKindLabel('append_failure_entered')).toBe('書き込み失敗');
 		expect(eventKindLabel('append_failure_cleared')).toBe('書き込み復帰');
+		expect(eventKindLabel('collection_late_entered')).toBe('収集の遅れ');
+		expect(eventKindLabel('collection_late_cleared')).toBe('収集の遅れ復帰');
 	});
 
 	it('#383 P5: 接続の 3 種は PLC 直結にも外部の取り込みにも通る語（「PLC」を付けない）', () => {

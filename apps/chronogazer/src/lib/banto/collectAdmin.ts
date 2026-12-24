@@ -1401,6 +1401,8 @@ const eventKindLabels: Record<string, string> = {
 	clock_regression_cleared: '時刻逆行復帰',
 	append_failure_entered: '書き込み失敗',
 	append_failure_cleared: '書き込み復帰',
+	collection_late_entered: '収集の遅れ',
+	collection_late_cleared: '収集の遅れ復帰',
 	abnormal_end: '異常終了',
 	archive_rewritten: 'アーカイブ再作成',
 	archive_failed: 'アーカイブ作成失敗',

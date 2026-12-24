@@ -1524,8 +1524,9 @@ async fn parity_6_db_outage_is_bad_and_recovers() {
     fixture.finish().await;
 }
 
-/// 7: 収集の停止で両方とも Bad。開始の直後の最初の tick は Bad で、停止前の Good を記録
-/// しない。新しい問い合わせの後で Good（止めている間に変えた値）。並びは両方とも
+/// 7: 収集の停止で両方とも Bad。開始の後は停止前の Good を記録せず、行は値なしか新しい
+/// 問い合わせの値（収集は次の刻みから記録するので、最初の行より先に新しい値が届くことが
+/// ある）。新しい問い合わせの後で Good（止めている間に変えた値）。並びは両方とも
 /// 「停止前の値 → Bad → 新しい値」で、開始の後に停止前の値が一度も出ない。tstore にも
 /// 開始の後の停止前の値の行が無い（ブリッジのタグ）。ブリッジのタグは、読むときに導かれた
 /// Stale だけを控えない（#948。開始の後の tick の遅れが `stale(12.5)` を作る。4・5・6・8 と
@@ -1559,7 +1560,7 @@ async fn parity_7_stop_and_start_never_revive_the_old_value() {
     assert_eq!(sequences[0], expected, "Hub DB Source");
     assert_eq!(sequences[1], expected, "bridge");
 
-    // tstore（ブリッジのタグ）: 開始の後の最初の行は値なし、停止前の値の行は無い。
+    // tstore（ブリッジのタグ）: 開始の後の行は値なしか新しい値、停止前の値の行は無い。
     collection(&fixture.app, "stop").await;
     let rows = fixture.recorded("a").await;
     let before: Vec<_> = rows.iter().filter(|(p, _)| *p < restart_ms).collect();
@@ -1568,9 +1569,8 @@ async fn parity_7_stop_and_start_never_revive_the_old_value() {
         before.iter().any(|(_, v)| *v == Some(11.5)),
         "the value was recorded before the stop: {before:?}"
     );
-    assert_eq!(after.first().map(|(_, v)| *v), Some(None), "{after:?}");
     assert!(
-        after.iter().all(|(_, v)| *v != Some(11.5)),
+        after.iter().all(|(_, v)| matches!(*v, None | Some(12.5))),
         "no row of the pre-stop value after the restart: {after:?}"
     );
     assert!(after.iter().any(|(_, v)| *v == Some(12.5)), "{after:?}");

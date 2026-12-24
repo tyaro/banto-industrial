@@ -11,6 +11,7 @@
 //! to fake two `i64`s, never a calendar computation of its own.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Instant;
 
 /// Source of "now" for rotation decisions. `Send + Sync` (and object-safe -
 /// no generics/associated types) so a writer can hold it as `Arc<dyn Clock>`
@@ -111,6 +112,57 @@ impl Clock for ManualClock {
     }
 }
 
+/// A test clock that runs with real time and can still be set, for tests that
+/// drive the collection engine: `banto-collect` reads on the ticks of the wall
+/// clock, so with a [`ManualClock`] nobody moves it would wait forever.
+///
+/// It starts at `start_ms` and advances with the monotonic clock, so nothing
+/// but the test itself ever makes it jump.
+#[derive(Debug)]
+pub struct RunningClock {
+    started: Instant,
+    /// What the clock would read at `started`; setting the clock moves this.
+    start_ms: AtomicI64,
+    utc_offset_ms: i64,
+}
+
+impl RunningClock {
+    pub fn new(start_ms: i64, utc_offset_ms: i64) -> Self {
+        Self {
+            started: Instant::now(),
+            start_ms: AtomicI64::new(start_ms),
+            utc_offset_ms,
+        }
+    }
+
+    fn elapsed_ms(&self) -> i64 {
+        i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
+
+    /// Set the clock; it keeps running from there.
+    pub fn set_now_ms(&self, now_ms: i64) {
+        self.start_ms
+            .store(now_ms.saturating_sub(self.elapsed_ms()), Ordering::SeqCst);
+    }
+
+    /// Step the clock by `delta_ms` (negative: back).
+    pub fn advance_ms(&self, delta_ms: i64) {
+        self.start_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for RunningClock {
+    fn now_ms(&self) -> i64 {
+        self.start_ms
+            .load(Ordering::SeqCst)
+            .saturating_add(self.elapsed_ms())
+    }
+
+    fn utc_offset_ms(&self) -> i64 {
+        self.utc_offset_ms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +195,21 @@ mod tests {
         let clock = ManualClock::new(0, 0);
         clock.set_utc_offset_ms(-8 * 3_600_000);
         assert_eq!(clock.utc_offset_ms(), -8 * 3_600_000);
+    }
+
+    #[test]
+    fn running_clock_advances_by_itself_and_can_be_set() {
+        let clock = RunningClock::new(1_000, 9 * 3_600_000);
+        assert_eq!(clock.utc_offset_ms(), 9 * 3_600_000);
+        let first = clock.now_ms();
+        assert!(first >= 1_000);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(clock.now_ms() >= first + 20);
+
+        clock.set_now_ms(500_000);
+        assert!((500_000..510_000).contains(&clock.now_ms()));
+        clock.advance_ms(-100_000);
+        assert!((400_000..410_000).contains(&clock.now_ms()));
     }
 
     #[test]

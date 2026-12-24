@@ -2,33 +2,44 @@
 //! (recorder-requirements.md §3.1, plan.md §5's I3b design), the crate's
 //! central concurrency decision.
 //!
-//! ## Why one task per connection, with an in-task min-deadline scheduler
+//! ## Why one task per connection, with an in-task scheduler
 //!
 //! A single connection's socket must never be read by two `read_batch` calls
 //! at once. Rather than a sub-task per group feeding an mpsc to a socket-owner
 //! task, this uses the simpler shape the design permitted: **one task owns the
 //! one client and services every group on that connection sequentially**. The
-//! groups' independent periods are multiplexed by a hand-rolled next-deadline
-//! scheduler (`next_fire[i]`) instead of N `tokio::time::Interval`s + a
-//! dynamic `select!` - it handles an arbitrary group count without pulling in
-//! `futures::select_all`, and implements `MissedTickBehavior::Skip` semantics
-//! explicitly: after a group fires, its deadline advances by *whole periods
-//! from its original phase* until it lands in the future. Staying
-//! phase-aligned (rather than rescheduling from "now") keeps per-tick wake
-//! latency - notably Windows' ~15ms timer granularity - from accumulating
-//! into a longer effective period over a 24/365 run; skipping (never firing
-//! twice back-to-back to catch up) means a period missed while the task was
-//! busy reading another group is simply absent. The gap surfaces as a
-//! missing row in the store - which is the correct record-of-fact for a
-//! recorder (recorder-requirements.md §3.1: a missed sample is a gap, not
-//! something to back-fill with a burst).
+//! groups' independent periods are multiplexed by [`crate::schedule::ClockGrid`]
+//! instead of N `tokio::time::Interval`s + a dynamic `select!`.
+//!
+//! ## Reads happen on the clock's ticks (owner decision 2026-12-25)
+//!
+//! docs/crates/banto-collect-clock-grid-design.md. A group is read on the
+//! multiples of its period on the collection PC's wall clock, and its row
+//! carries exactly that tick (`08:02:06.000`), not the moment the read
+//! started. The clocks are read again **right before each group**
+//! ([`GroupTimer::take_due`]): when an earlier group's read runs into the
+//! next tick, the later group is recorded as the current tick, not as the old
+//! one. A tick nobody got to is simply absent (never caught up on by firing
+//! twice back-to-back) - the correct record-of-fact for a recorder
+//! (recorder-requirements.md §3.1: a missed sample is a gap, not something to
+//! back-fill with a burst).
+//!
+//! Because the row no longer shows how late a read started, the lateness is
+//! kept elsewhere: `collection_late_entered` / `collection_late_cleared`
+//! episode edges, and the per-group counters behind
+//! [`crate::Collector::timing`]. It is measured on the monotonic clock, so
+//! setting the PC's clock is never lateness.
+//!
+//! The first read of a task is at the first tick after it starts, so nothing
+//! is recorded at the moment of starting itself. A wait is at most 1 s, so a
+//! changed wall clock is noticed soon even by a 60 s group.
 //!
 //! Because everything runs in one task with one `await` in flight at a time,
 //! single-socket exclusivity is structural, not enforced by a lock.
 //!
 //! ## Ticks never stop, even while disconnected
 //!
-//! The scheduler keeps firing on every group's period regardless of
+//! The scheduler keeps firing on every group's ticks regardless of
 //! connection state. When the connection is down (or a reconnect is in
 //! flight), a fired group appends an all-NULL row and marks its tags Bad
 //! (recorder-requirements.md §3.1: "PLC 断で Bad を記録し続け" - the gap is an
@@ -50,7 +61,7 @@
 //!   connection has not yet been confirmed working again emits nothing: the
 //!   outage that is already on record simply continues.
 //! - `plc_reconnected` - emitted on the **first `read_batch` that succeeds
-//!   after a `plc_disconnected`**, carrying that tick's `ptime_ms`. A
+//!   after a `plc_disconnected`**, carrying that tick's time. A
 //!   successful `connect()` only *arms* it (`pending_reconnect_event`).
 //!
 //! That indirection exists because a successful `connect()` is a claim about
@@ -91,15 +102,15 @@
 //! below):
 //!
 //! - **Clock regression.** [`ClockRegressionTracker`] remembers the highest
-//!   `ptime_ms` a connection's tick has ever observed; a new tick whose
-//!   `ptime_ms` is *smaller* means the collection PC's wall clock just moved
-//!   backwards (NTP sync, manual correction). `banto-tstore`'s upsert (owner
-//!   decision 2026-08-08, docs/improvement-plan.md H4,
-//!   `banto_tstore::writer`'s module doc) already makes this safe to keep
-//!   appending through - the wall clock is always trusted, and a `ptime`
-//!   collision is resolved by letting the newest write win rather than
-//!   rejecting it - so this crate does *not* clamp `ptime_ms` to be
-//!   monotonic anywhere; it only makes the fact that it regressed observable.
+//!   wall clock value a connection's task has seen; a value more than 1 s
+//!   below it means the collection PC's clock was moved backwards (NTP sync,
+//!   manual correction). The clock is always trusted: the ticks are chosen
+//!   anew from the new time and `banto-tstore`'s upsert (owner decision
+//!   2026-08-08, docs/improvement-plan.md H4, `banto_tstore::writer`'s module
+//!   doc) lets the newest write win when a tick is recorded a second time.
+//!   This crate does *not* clamp the time to be monotonic; it only makes the
+//!   fact that it regressed observable. A step back of 1 s or less is waited
+//!   out instead: no overwrite, no event (owner decision 2026-12-25).
 //! - **Append failure.** [`AppendHealth`] tracks, per group, whether
 //!   `TsWriter::append` is currently in a failing streak. What used to be
 //!   `let _ = writer.append(...).await;` (failure silently swallowed) is now
@@ -108,21 +119,23 @@
 //!   24/365 design is unchanged: a storage failure still never stops the tick
 //!   loop, it is just no longer silent. This includes `banto-tstore`'s #424
 //!   rejection (`TstoreError::PtimeOutsideFileDate`, owner decision
-//!   2026-09-24): if the wall clock jumps by about a day between reading a
-//!   tick's `ptime_ms` and the `append`, that one sample would land in a
+//!   2026-09-24): if the wall clock jumps by about a day between taking a
+//!   tick and the `append`, that one sample would land in a
 //!   file a query covering its time could miss, so it is dropped (not retried) and
-//!   reported through this same failure path; the next tick's `ptime_ms`
-//!   comes from the jumped clock and is written normally.
+//!   reported through this same failure path; the next tick comes from the
+//!   jumped clock and is written normally.
 //!
 //! ## External connections (#383 段階3 P3)
 //!
 //! A `"push"` connection has no socket: [`run_external_connection`] runs the
-//! **same** scheduler (per-group phase-aligned deadlines, skip on a missed
-//! period), the same clock-regression and append-failure trackers, and the
-//! same row/cache/threshold step (`record_ticks`) as [`run_connection`] -
-//! only the source of a tick's values differs. On every tick-wake it takes
-//! one [`crate::external::ExternalSource::snapshot`] (synchronous and
-//! lock-light, never the network), turns the link state into
+//! **same** scheduler ([`GroupTimer`]), the same clock-regression, lateness
+//! and append-failure trackers, and the same row/cache/threshold step
+//! (`record_ticks`) as [`run_connection`] - only the source of a tick's values
+//! differs. On every wake in which a group is due it takes
+//! a [`crate::external::ExternalSource::snapshot`] (synchronous and
+//! lock-light, never the network), takes a new one within the same wake only
+//! when a later group is due for a newer tick (an earlier group's storage ran
+//! into it), turns the link state into
 //! `plc_connected` / `plc_disconnected` / `plc_reconnected` edges
 //! ([`crate::external::LinkTracker`], the #344 rule) and the per-tag
 //! readings into cache + row values ([`crate::external::classify_external`]).
@@ -147,6 +160,10 @@ use crate::current::{CurrentUpdate, CurrentValuesHandle, Quality};
 use crate::event::{CollectEvent, EventKind, EventSink, ThresholdLevel};
 use crate::external::{
     classify_external, ExternalLink, ExternalSnapshot, ExternalSource, LinkEdge, LinkTracker,
+};
+use crate::schedule::{
+    ClockGrid, ClockRegressionTracker, ClockTransition, DueTick, GroupTiming, LatenessSummary,
+    LatenessTracker,
 };
 
 /// Reconnect backoff bounds (recorder-requirements.md §3.1: "失敗時バックオフ
@@ -220,6 +237,29 @@ pub(crate) fn retain_status(status: &StatusMap, keys: &HashSet<String>) {
         .retain(|k, _| keys.contains(k));
 }
 
+/// Every collected group's punctuality, by group key (unique across the
+/// config; a group belongs to one connection). Same lock choice as
+/// [`StatusMap`].
+pub(crate) type TimingMap = Arc<RwLock<HashMap<String, GroupTiming>>>;
+
+/// Start counting `plan`'s groups from zero - called before the connection's
+/// task is spawned, so a replaced connection never adds to its old numbers.
+pub(crate) fn reset_timing(timing: &TimingMap, plan: &ConnectionPlan) {
+    let mut map = timing.write().expect("timing map lock poisoned");
+    for group in &plan.groups {
+        map.insert(group.key.clone(), GroupTiming::default());
+    }
+}
+
+/// Drop every timing entry whose group is not in `keys` (cf.
+/// [`retain_status`]).
+pub(crate) fn retain_timing(timing: &TimingMap, keys: &HashSet<String>) {
+    timing
+        .write()
+        .expect("timing map lock poisoned")
+        .retain(|k, _| keys.contains(k));
+}
+
 /// Everything one connection task shares with the rest of the engine.
 pub(crate) struct TaskContext {
     /// The *current* writer, read fresh on every append via `borrow().clone()`
@@ -236,6 +276,7 @@ pub(crate) struct TaskContext {
     pub current: CurrentValuesHandle,
     pub events: EventSink,
     pub status: StatusMap,
+    pub timing: TimingMap,
     pub backoff: BackoffConfig,
     /// Effective per-connection simulation mode for this task. This is
     /// carried in the shared task context so record_group does not need an
@@ -297,68 +338,6 @@ fn set_status(ctx: &TaskContext, key: &str, status: ConnectionStatus) {
         .insert(key.to_string(), status);
 }
 
-/// The transition [`ClockRegressionTracker::observe`] reports - `None` on
-/// every ordinary (non-edge) tick, which is most of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClockTransition {
-    /// This tick's `ptime_ms` is the first one smaller than the tracker's
-    /// high-water mark - a regression episode just started.
-    Entered { high_water_ms: i64, ptime_ms: i64 },
-    /// This tick's `ptime_ms` climbed back to (or past) the high-water mark
-    /// recorded before the regression - the episode just ended.
-    Recovered { ptime_ms: i64 },
-}
-
-/// One connection's clock-regression episode detector (H4, this module's doc
-/// comment). Pure and `Clock`-independent by design (a plain `i64` in, an
-/// `Option<ClockTransition>` out) so the edge logic itself is unit-testable
-/// without spinning up a task/writer/socket - see this module's tests.
-///
-/// `regressed` plus a separately-held `high_water_ms` (rather than folding
-/// "regressed" into e.g. `high_water_ms` going `None`) mirrors
-/// [`AppendHealth`]'s shape below: the peak must stay remembered *through*
-/// the whole episode so [`Self::observe`] can tell "recovered" (>= the old
-/// peak) apart from "still regressed, but a little less so than the tick
-/// before" (still < the old peak) - both would otherwise look identical if
-/// the peak were overwritten on every observation.
-#[derive(Debug, Default)]
-struct ClockRegressionTracker {
-    high_water_ms: Option<i64>,
-    regressed: bool,
-}
-
-impl ClockRegressionTracker {
-    /// Record one tick's `ptime_ms`. Returns the edge transition, if this
-    /// tick is one - `None` for the first-ever call (nothing to compare
-    /// against yet), every ordinary forward/flat tick, and every repeat tick
-    /// while still inside an already-reported regression.
-    fn observe(&mut self, ptime_ms: i64) -> Option<ClockTransition> {
-        let Some(high_water_ms) = self.high_water_ms else {
-            self.high_water_ms = Some(ptime_ms);
-            return None;
-        };
-
-        if self.regressed {
-            if ptime_ms >= high_water_ms {
-                self.regressed = false;
-                self.high_water_ms = Some(ptime_ms);
-                Some(ClockTransition::Recovered { ptime_ms })
-            } else {
-                None
-            }
-        } else if ptime_ms < high_water_ms {
-            self.regressed = true;
-            Some(ClockTransition::Entered {
-                high_water_ms,
-                ptime_ms,
-            })
-        } else {
-            self.high_water_ms = Some(ptime_ms);
-            None
-        }
-    }
-}
-
 /// The transition [`AppendHealth::record`] reports - `None` on every
 /// non-edge call (a repeat failure within an already-reported streak, or a
 /// success while already healthy).
@@ -413,6 +392,168 @@ impl AppendHealth {
     }
 }
 
+/// How much of a wait is left to [`std::thread::sleep`]. More than one tick of
+/// the coarse timer (about 15 ms on Windows), so `tokio`'s sleep, which may
+/// overrun by that much, still ends before the target.
+const FINE_WAIT: Duration = Duration::from_millis(30);
+
+/// Wait for `wait`, waking close to the target (design §5): `tokio`'s timer
+/// covers all but the last [`FINE_WAIT`], and a blocking thread sleeps the
+/// rest with the OS's high-resolution timer.
+///
+/// Dropping this in a `select!` is harmless: the blocking thread cannot be
+/// cancelled, but it touches nothing and ends by itself within [`FINE_WAIT`].
+async fn precise_sleep(wait: Duration) {
+    let target = Instant::now() + wait;
+    if wait > FINE_WAIT {
+        tokio::time::sleep_until(target - FINE_WAIT).await;
+    }
+    if target <= Instant::now() {
+        return;
+    }
+    let slept = tokio::task::spawn_blocking(move || {
+        // Measured on the thread: starting it takes time too.
+        std::thread::sleep(target.saturating_duration_since(Instant::now()));
+    })
+    .await;
+    if slept.is_err() {
+        // The blocking pool did not run it (the runtime is shutting down).
+        // Still wait, or the caller's loop would spin.
+        tokio::time::sleep_until(target).await;
+    }
+}
+
+/// The time side of a connection's loop, shared by [`run_connection`] and
+/// [`run_external_connection`]: reads both clocks, drives the pure parts of
+/// [`crate::schedule`], and turns what they report into events and counters.
+struct GroupTimer<'a> {
+    ctx: &'a TaskContext,
+    conn_key: &'a str,
+    groups: &'a [GroupPlan],
+    grid: ClockGrid,
+    /// H4: one per connection - a clock regression is a fact about the
+    /// collection PC, not about a group or about PLC connectivity.
+    clock_tracker: ClockRegressionTracker,
+    /// One per group.
+    late: Vec<LatenessTracker>,
+}
+
+impl<'a> GroupTimer<'a> {
+    fn new(ctx: &'a TaskContext, conn_key: &'a str, groups: &'a [GroupPlan]) -> Self {
+        let now_ms = ctx.clock.now_ms();
+        let mut clock_tracker = ClockRegressionTracker::default();
+        clock_tracker.observe(now_ms);
+        Self {
+            ctx,
+            conn_key,
+            groups,
+            grid: ClockGrid::new(groups.iter().map(|g| g.period_ms), now_ms, Instant::now()),
+            clock_tracker,
+            late: groups
+                .iter()
+                .map(|g| LatenessTracker::new(g.period_ms))
+                .collect(),
+        }
+    }
+
+    /// Read both clocks and let the grid and the regression tracker see them.
+    /// Reporting a regression may wait for storage, so the clocks are read
+    /// again after it: the returned pair is always fresh.
+    async fn read_clocks(&mut self) -> (i64, Instant) {
+        loop {
+            let (wall_ms, mono) = (self.ctx.clock.now_ms(), Instant::now());
+            self.grid.observe(wall_ms, mono);
+            match self.clock_tracker.observe(wall_ms) {
+                Some(transition) => {
+                    emit_clock_transition(self.ctx, self.conn_key, transition).await;
+                }
+                None => return (wall_ms, mono),
+            }
+        }
+    }
+
+    /// The top of the loop: close quiet lateness episodes, look at the clock,
+    /// and say how long to wait.
+    async fn next_wait(&mut self) -> Duration {
+        for i in 0..self.groups.len() {
+            if let Some(summary) = self.late[i].poll(Instant::now()) {
+                self.emit_late_cleared(i, summary, false).await;
+            }
+        }
+        let (wall_ms, _) = self.read_clocks().await;
+        self.grid.next_wait(wall_ms)
+    }
+
+    /// The tick group `i` has to record now, if any. Call it right before
+    /// reading the group: the time from here on is the read's own.
+    async fn take_due(&mut self, i: usize) -> Option<DueTick> {
+        let (wall_ms, mono) = self.read_clocks().await;
+        let due = self.grid.take_due(i, wall_ms, mono)?;
+        self.ctx
+            .timing
+            .write()
+            .expect("timing map lock poisoned")
+            .entry(self.groups[i].key.clone())
+            .or_default()
+            .record(&due, self.late[i].is_over(&due));
+        Some(due)
+    }
+
+    /// Take `due`'s lateness into group `i`'s episode. Separate from
+    /// [`Self::take_due`] and called after the group was recorded, so that
+    /// reporting a late read does not delay that read further.
+    async fn note_lateness(&mut self, i: usize, due: &DueTick) {
+        if !self.late[i].record(due, Instant::now()) {
+            return;
+        }
+        self.ctx
+            .events
+            .emit(CollectEvent::connection(
+                due.tick_ms,
+                EventKind::CollectionLateEntered,
+                self.conn_key,
+                Some(format!(
+                    "グループ {} の読み始めが予定より {}ms 遅れました（境界 {}ms）",
+                    self.groups[i].key,
+                    due.late_ms,
+                    self.late[i].limit_ms()
+                )),
+            ))
+            .await;
+    }
+
+    /// Close the lateness episodes still open when the task stops.
+    async fn finish(&mut self) {
+        for i in 0..self.groups.len() {
+            if let Some(summary) = self.late[i].finish() {
+                self.emit_late_cleared(i, summary, true).await;
+            }
+        }
+    }
+
+    async fn emit_late_cleared(&self, i: usize, summary: LatenessSummary, stopping: bool) {
+        let key = &self.groups[i].key;
+        let how = if stopping {
+            "が続いたまま収集を止めました"
+        } else {
+            "が収まりました"
+        };
+        self.ctx
+            .events
+            .emit(CollectEvent::connection(
+                self.ctx.clock.now_ms(),
+                EventKind::CollectionLateCleared,
+                self.conn_key,
+                Some(format!(
+                    "グループ {key} の読み始めの遅れ{how}\
+                     （超えた回数 {}、最大 {}ms、飛ばした刻み {}）",
+                    summary.over_count, summary.max_late_ms, summary.skipped
+                )),
+            ))
+            .await;
+    }
+}
+
 /// Run one connection's collection loop until `stop_rx` flips to `true`.
 pub(crate) async fn run_connection(
     plan: ConnectionPlan,
@@ -422,21 +563,15 @@ pub(crate) async fn run_connection(
     let conn_key = plan.key.clone();
     let group_count = plan.groups.len();
 
-    // Per-group next-fire deadlines (all "now" => every group fires
-    // immediately on entry) and per-group per-tag active threshold levels.
-    let start = Instant::now();
-    let mut next_fire: Vec<Instant> = vec![start; group_count];
+    let mut timer = GroupTimer::new(&ctx, &conn_key, &plan.groups);
+    // Per-group per-tag active threshold levels.
     let mut threshold_state: Vec<Vec<Option<ThresholdLevel>>> = plan
         .groups
         .iter()
         .map(|g| vec![None; g.tags.len()])
         .collect();
-    // H4: one clock-regression tracker for the whole connection (`ptime_ms`
-    // is computed once per tick-wake, shared by every group that fires in
-    // it - see the `tokio::time::sleep_until(soonest)` arm below), and one
-    // append-failure tracker per group (`AppendHealth`'s own doc comment
-    // explains why per-group, not per-connection).
-    let mut clock_tracker = ClockRegressionTracker::default();
+    // H4: one append-failure tracker per group (`AppendHealth`'s own doc
+    // comment explains why per-group, not per-connection).
     let mut append_health: Vec<AppendHealth> = vec![AppendHealth::default(); group_count];
 
     // Start out wanting to connect immediately.
@@ -446,7 +581,7 @@ pub(crate) async fn run_connection(
     // confirmed yet - see this module's doc comment ("What
     // `plc_reconnected` means").
     let mut pending_reconnect_event = false;
-    let mut state = ConnState::Backoff { at: start };
+    let mut state = ConnState::Backoff { at: Instant::now() };
     set_status(
         &ctx,
         &conn_key,
@@ -454,14 +589,7 @@ pub(crate) async fn run_connection(
     );
 
     loop {
-        // Soonest group deadline (group_count >= 1 is guaranteed by
-        // build_config, which skips connections with no groups; the fallback
-        // keeps this total for safety).
-        let soonest = next_fire
-            .iter()
-            .copied()
-            .min()
-            .unwrap_or_else(|| start + Duration::from_secs(3600));
+        let wait = timer.next_wait().await;
 
         tokio::select! {
             biased;
@@ -535,29 +663,13 @@ pub(crate) async fn run_connection(
                 }
             }
 
-            _ = tokio::time::sleep_until(soonest) => {
-                let now = Instant::now();
-                let ptime_ms = ctx.clock.now_ms();
-
-                // H4: detected once per tick-wake (not per group - every
-                // group firing this wake shares this same `ptime_ms`),
-                // regardless of connection state - a clock regression is a
-                // fact about the collection PC, not about PLC connectivity.
-                if let Some(transition) = clock_tracker.observe(ptime_ms) {
-                    emit_clock_transition(&ctx, &conn_key, ptime_ms, transition).await;
-                }
-
+            _ = precise_sleep(wait) => {
                 for i in 0..group_count {
-                    if next_fire[i] > now {
+                    let Some(due) = timer.take_due(i).await else {
                         continue;
-                    }
-                    // MissedTickBehavior::Skip: advance by whole periods from
-                    // the original phase until the deadline is in the future.
-                    // Phase-aligned (no per-tick latency drift) but never
-                    // fires twice back-to-back to catch up - see module doc.
-                    while next_fire[i] <= now {
-                        next_fire[i] += plan.groups[i].period;
-                    }
+                    };
+                    let ptime_ms = due.tick_ms;
+                    let time = (ptime_ms, Some(timer.grid.deadline(i)));
 
                     // Read this group iff currently connected. The match's
                     // borrow of `state` is released at the end of the
@@ -589,7 +701,7 @@ pub(crate) async fn run_connection(
                             record_group(
                                 &plan.groups[i],
                                 Some(&results),
-                                (ptime_ms, Some(next_fire[i])),
+                                time,
                                 &ctx,
                                 &conn_key,
                                 &mut threshold_state[i],
@@ -604,7 +716,7 @@ pub(crate) async fn run_connection(
                             record_group(
                                 &plan.groups[i],
                                 None,
-                                (ptime_ms, Some(next_fire[i])),
+                                time,
                                 &ctx,
                                 &conn_key,
                                 &mut threshold_state[i],
@@ -642,7 +754,7 @@ pub(crate) async fn run_connection(
                             record_group(
                                 &plan.groups[i],
                                 None,
-                                (ptime_ms, Some(next_fire[i])),
+                                time,
                                 &ctx,
                                 &conn_key,
                                 &mut threshold_state[i],
@@ -651,6 +763,7 @@ pub(crate) async fn run_connection(
                             .await;
                         }
                     }
+                    timer.note_lateness(i, &due).await;
                 }
             }
         }
@@ -658,6 +771,7 @@ pub(crate) async fn run_connection(
 
     // Graceful task exit: close the socket if we still hold one, and mark the
     // connection Stopped.
+    timer.finish().await;
     if let ConnState::Connected(mut client) = state {
         client.disconnect().await;
     }
@@ -768,7 +882,7 @@ async fn record_group(
 }
 
 /// #383 段階3 P3: an external group's tick - each tag's reading from the
-/// wake's one `snapshot`, mapped by [`classify_external`] (the
+/// tick's `snapshot`, mapped by [`classify_external`] (the
 /// `crate::external` table), then the same [`record_ticks`] a PLC group uses.
 async fn record_external_group(
     group: &GroupPlan,
@@ -970,14 +1084,12 @@ pub(crate) async fn run_external_connection(
 ) {
     let conn_key = plan.key.clone();
     let group_count = plan.groups.len();
-    let start = Instant::now();
-    let mut next_fire: Vec<Instant> = vec![start; group_count];
+    let mut timer = GroupTimer::new(&ctx, &conn_key, &plan.groups);
     let mut threshold_state: Vec<Vec<Option<ThresholdLevel>>> = plan
         .groups
         .iter()
         .map(|g| vec![None; g.tags.len()])
         .collect();
-    let mut clock_tracker = ClockRegressionTracker::default();
     let mut append_health: Vec<AppendHealth> = vec![AppendHealth::default(); group_count];
     let mut link = LinkTracker::default();
     set_status(
@@ -989,11 +1101,7 @@ pub(crate) async fn run_external_connection(
     );
 
     loop {
-        let soonest = next_fire
-            .iter()
-            .copied()
-            .min()
-            .unwrap_or_else(|| start + Duration::from_secs(3600));
+        let wait = timer.next_wait().await;
 
         tokio::select! {
             biased;
@@ -1004,104 +1112,122 @@ pub(crate) async fn run_external_connection(
                 }
             }
 
-            _ = tokio::time::sleep_until(soonest) => {
-                let now = Instant::now();
-                let ptime_ms = ctx.clock.now_ms();
-
-                if let Some(transition) = clock_tracker.observe(ptime_ms) {
-                    emit_clock_transition(&ctx, &conn_key, ptime_ms, transition).await;
-                }
-
-                // One snapshot per wake: every group firing now sees the same
-                // link state and values (`crate::external`'s module doc).
-                let snapshot = source.snapshot(&conn_key);
-                let live = snapshot.is_live();
-                set_status(
-                    &ctx,
-                    &conn_key,
-                    if live {
-                        ConnectionStatus::Connected
-                    } else {
-                        // The subscription reconnects itself; the ticks of
-                        // this loop are not retries, so there is no attempt
-                        // counter to report (EXTERNAL_RECONNECT_ATTEMPT).
-                        ConnectionStatus::Reconnecting {
-                            attempt: EXTERNAL_RECONNECT_ATTEMPT,
-                        }
-                    },
-                );
-                if let Some(edge) = link.observe(live) {
-                    let (kind, detail) = match edge {
-                        LinkEdge::Connected => (EventKind::PlcConnected, None),
-                        LinkEdge::Reconnected => (EventKind::PlcReconnected, None),
-                        LinkEdge::Disconnected => (
-                            EventKind::PlcDisconnected,
-                            match &snapshot.link {
-                                ExternalLink::Down { detail } => detail.clone(),
-                                ExternalLink::Live => None,
-                            },
-                        ),
-                    };
-                    ctx.events
-                        .emit(CollectEvent::connection(
-                            ptime_ms,
-                            kind,
-                            conn_key.clone(),
-                            detail,
-                        ))
-                        .await;
-                }
-
+            _ = precise_sleep(wait) => {
+                // One snapshot per tick, taken when the first group turns out
+                // to be due: groups firing for the same tick see the same link
+                // state and values (`crate::external`'s module doc). An earlier
+                // group's storage can run into the next tick, and a view from
+                // before it must not be recorded as that tick's. A newer tick
+                // takes it again, and so do ticks chosen anew after a clock
+                // jump (a new generation of the grid), where the numbers do
+                // not compare. After a step back, event times go back too.
+                let mut taken: Option<(u64, i64, ExternalSnapshot)> = None;
                 for i in 0..group_count {
-                    if next_fire[i] > now {
+                    let Some(due) = timer.take_due(i).await else {
                         continue;
-                    }
-                    while next_fire[i] <= now {
-                        next_fire[i] += plan.groups[i].period;
-                    }
+                    };
+                    // Read after `take_due`, which looks at the clock again.
+                    let generation = timer.grid.generation();
+                    let snapshot = match &mut taken {
+                        Some((taken_in, tick_ms, snapshot))
+                            if *taken_in == generation && due.tick_ms <= *tick_ms =>
+                        {
+                            snapshot
+                        }
+                        _ => {
+                            let snapshot = source.snapshot(&conn_key);
+                            observe_link(&ctx, &conn_key, &snapshot, &mut link, due.tick_ms).await;
+                            &mut taken.insert((generation, due.tick_ms, snapshot)).2
+                        }
+                    };
                     record_external_group(
                         &plan.groups[i],
-                        &snapshot,
-                        ptime_ms,
+                        snapshot,
+                        due.tick_ms,
                         &ctx,
                         &conn_key,
                         &mut threshold_state[i],
                         &mut append_health[i],
                     )
                     .await;
+                    timer.note_lateness(i, &due).await;
                 }
             }
         }
     }
 
+    timer.finish().await;
     set_status(&ctx, &conn_key, ConnectionStatus::Stopped);
 }
 
-/// Emit the clock-regression edge [`ClockRegressionTracker::observe`]
-/// reported (shared by [`run_connection`] and [`run_external_connection`]).
-async fn emit_clock_transition(
+/// Turn a snapshot's link state into the connection's status and, on an edge,
+/// its connect / disconnect event at `tick_ms`.
+async fn observe_link(
     ctx: &TaskContext,
     conn_key: &str,
-    ptime_ms: i64,
-    transition: ClockTransition,
+    snapshot: &ExternalSnapshot,
+    link: &mut LinkTracker,
+    tick_ms: i64,
 ) {
-    let (kind, detail) = match transition {
-        ClockTransition::Entered { high_water_ms, .. } => (
+    let live = snapshot.is_live();
+    set_status(
+        ctx,
+        conn_key,
+        if live {
+            ConnectionStatus::Connected
+        } else {
+            // The subscription reconnects itself; the ticks of this loop are
+            // not retries, so there is no attempt counter to report
+            // (EXTERNAL_RECONNECT_ATTEMPT).
+            ConnectionStatus::Reconnecting {
+                attempt: EXTERNAL_RECONNECT_ATTEMPT,
+            }
+        },
+    );
+    let Some(edge) = link.observe(live) else {
+        return;
+    };
+    let (kind, detail) = match edge {
+        LinkEdge::Connected => (EventKind::PlcConnected, None),
+        LinkEdge::Reconnected => (EventKind::PlcReconnected, None),
+        LinkEdge::Disconnected => (
+            EventKind::PlcDisconnected,
+            match &snapshot.link {
+                ExternalLink::Down { detail } => detail.clone(),
+                ExternalLink::Live => None,
+            },
+        ),
+    };
+    ctx.events
+        .emit(CollectEvent::connection(tick_ms, kind, conn_key, detail))
+        .await;
+}
+
+/// Emit the clock-regression edge [`ClockRegressionTracker::observe`]
+/// reported. The event carries the clock value itself, not a tick.
+async fn emit_clock_transition(ctx: &TaskContext, conn_key: &str, transition: ClockTransition) {
+    let (now_ms, kind, detail) = match transition {
+        ClockTransition::Entered {
+            high_water_ms,
+            now_ms,
+        } => (
+            now_ms,
             EventKind::ClockRegressionEntered,
             format!(
-                "収集PCの時計が逆行しました: {high_water_ms}ms → {ptime_ms}ms \
+                "収集PCの時計が逆行しました: {high_water_ms}ms → {now_ms}ms \
                  (Δ{}ms)",
-                ptime_ms - high_water_ms
+                now_ms - high_water_ms
             ),
         ),
-        ClockTransition::Recovered { .. } => (
+        ClockTransition::Recovered { now_ms } => (
+            now_ms,
             EventKind::ClockRegressionCleared,
-            format!("収集PCの時計逆行から復旧しました: {ptime_ms}ms"),
+            format!("収集PCの時計逆行から復旧しました: {now_ms}ms"),
         ),
     };
     ctx.events
         .emit(CollectEvent::connection(
-            ptime_ms,
+            now_ms,
             kind,
             conn_key.to_string(),
             Some(detail),
@@ -1190,6 +1316,16 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(91));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn precise_sleep_never_ends_early() {
+        for ms in [0, 1, 7, 29, 31, 80] {
+            let wait = Duration::from_millis(ms);
+            let started = Instant::now();
+            precise_sleep(wait).await;
+            assert!(started.elapsed() >= wait, "{ms} ms");
+        }
+    }
+
     fn tag_with(thresholds: Thresholds) -> crate::config::TagPlan {
         crate::config::TagPlan {
             key: "tag:1".to_string(),
@@ -1224,93 +1360,6 @@ mod tests {
         });
         assert_eq!(classify_threshold(90.0, &tag), Some(ThresholdLevel::H));
         assert_eq!(classify_threshold(10.0, &tag), None);
-    }
-
-    // --- H4 (2026-08-08 owner decision): clock-regression tracker ---------
-    // Pure logic, no task/writer/socket needed - see `ClockRegressionTracker`'s
-    // own doc comment for why this shape was chosen.
-
-    #[test]
-    fn clock_regression_tracker_first_observation_is_never_a_transition() {
-        let mut tracker = ClockRegressionTracker::default();
-        assert_eq!(
-            tracker.observe(1_000),
-            None,
-            "nothing to compare against yet"
-        );
-    }
-
-    #[test]
-    fn clock_regression_tracker_forward_and_flat_ticks_never_transition() {
-        let mut tracker = ClockRegressionTracker::default();
-        tracker.observe(1_000);
-        assert_eq!(tracker.observe(1_100), None);
-        assert_eq!(
-            tracker.observe(1_100),
-            None,
-            "an unchanged (frozen-clock) ptime is not itself a regression"
-        );
-        assert_eq!(tracker.observe(2_000), None);
-    }
-
-    #[test]
-    fn clock_regression_tracker_reports_entered_once_then_stays_silent_while_still_regressed() {
-        let mut tracker = ClockRegressionTracker::default();
-        tracker.observe(5_000); // establishes the high-water mark
-        assert_eq!(
-            tracker.observe(1_000),
-            Some(ClockTransition::Entered {
-                high_water_ms: 5_000,
-                ptime_ms: 1_000,
-            })
-        );
-        // Still below the high-water mark on every later tick of this same
-        // episode - must not re-fire, even though ptime is itself advancing.
-        assert_eq!(tracker.observe(1_500), None);
-        assert_eq!(tracker.observe(4_999), None);
-    }
-
-    #[test]
-    fn clock_regression_tracker_reports_recovered_once_ptime_reaches_the_high_water_mark() {
-        let mut tracker = ClockRegressionTracker::default();
-        tracker.observe(5_000);
-        tracker.observe(1_000); // Entered
-        assert_eq!(
-            tracker.observe(4_999),
-            None,
-            "not recovered yet - one ms short of the high-water mark"
-        );
-        assert_eq!(
-            tracker.observe(5_000),
-            Some(ClockTransition::Recovered { ptime_ms: 5_000 }),
-            "reaching (not just exceeding) the high-water mark counts as recovered"
-        );
-        assert_eq!(
-            tracker.observe(5_001),
-            None,
-            "back to normal - no repeat event"
-        );
-    }
-
-    #[test]
-    fn clock_regression_tracker_detects_a_second_independent_episode() {
-        let mut tracker = ClockRegressionTracker::default();
-        tracker.observe(1_000);
-        assert!(matches!(
-            tracker.observe(500),
-            Some(ClockTransition::Entered { .. })
-        ));
-        assert!(matches!(
-            tracker.observe(1_000),
-            Some(ClockTransition::Recovered { .. })
-        ));
-        // A fresh regression from the new (higher) high-water mark must be
-        // detected again, not suppressed by the episode that already closed.
-        tracker.observe(2_000);
-        assert!(matches!(
-            tracker.observe(1_500),
-            Some(ClockTransition::Entered { .. })
-        ));
     }
 
     // --- H4: append-failure tracker (pure logic) ---------------------------
@@ -1414,6 +1463,7 @@ mod tests {
             current: CurrentValuesHandle::new(clock.clone()),
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
+            timing: TimingMap::default(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -1553,6 +1603,7 @@ mod tests {
             current: CurrentValuesHandle::new(clock.clone()),
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
+            timing: TimingMap::default(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -1742,6 +1793,7 @@ mod tests {
             current: CurrentValuesHandle::new(clock.clone()),
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
+            timing: TimingMap::default(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -1862,6 +1914,224 @@ mod tests {
         );
     }
 
+    /// What two 100 ms external groups on one connection left behind.
+    struct TwoGroupRun {
+        /// (group, ptime) -> the row's value.
+        rows: std::collections::BTreeMap<(&'static str, i64), Option<f64>>,
+        events: Vec<(EventKind, i64)>,
+    }
+
+    /// Run two external groups through one tick, the source Live at first.
+    /// Every event write calls `meanwhile` with the number of events written
+    /// before it: what happens while the first group's storage takes its time.
+    async fn run_two_external_groups(
+        meanwhile: impl Fn(usize, &ManualClock, &std::sync::Mutex<ExternalSnapshot>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> TwoGroupRun {
+        use crate::external::{ExternalQuality, ExternalReading};
+        use std::sync::Mutex;
+
+        struct Source(Arc<Mutex<ExternalSnapshot>>);
+        impl ExternalSource for Source {
+            fn snapshot(&self, _: &str) -> ExternalSnapshot {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        type Meanwhile = dyn Fn(usize, &ManualClock, &Mutex<ExternalSnapshot>) + Send + Sync;
+        struct SlowWrite {
+            clock: Arc<ManualClock>,
+            source: Arc<Mutex<ExternalSnapshot>>,
+            written: Arc<Mutex<Vec<(EventKind, i64)>>>,
+            meanwhile: Box<Meanwhile>,
+        }
+        impl crate::event::EventDestination for SlowWrite {
+            fn submit(
+                &self,
+                event: CollectEvent,
+                _: &tokio::sync::broadcast::Sender<CollectEvent>,
+            ) {
+                let mut written = self.written.lock().unwrap();
+                (self.meanwhile)(written.len(), &self.clock, &self.source);
+                written.push((event.kind, event.ts_ms));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manual = Arc::new(ManualClock::new(T0_MS, 9 * 3_600_000));
+        let clock: Arc<dyn Clock> = manual.clone();
+        let config = StoreConfig {
+            groups: ["g1", "g2"]
+                .map(|key| GroupConfig {
+                    key: key.to_string(),
+                    name: key.to_string(),
+                    period_ms: 100,
+                    tags: vec![TagColumn {
+                        key: format!("{key}:t"),
+                        name: "T".to_string(),
+                        data_type: "f64".to_string(),
+                        unit: None,
+                        decimals: 0,
+                    }],
+                })
+                .to_vec(),
+        };
+        let writer = Arc::new(
+            TsWriter::open(dir.path(), config, clock.clone())
+                .await
+                .expect("writer should open"),
+        );
+        let (writer_tx, writer_rx) = watch::channel(writer.clone());
+        let reading = ExternalReading {
+            value: Some(1.0),
+            quality: ExternalQuality::Good,
+        };
+        let source = Arc::new(Mutex::new(ExternalSnapshot::live(HashMap::from([(
+            "n".to_string(),
+            reading,
+        )]))));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let status: StatusMap = Arc::new(RwLock::new(HashMap::new()));
+        let timing = TimingMap::default();
+        let ctx = TaskContext {
+            writer_rx,
+            clock: clock.clone(),
+            current: CurrentValuesHandle::new(clock.clone()),
+            events: EventSink::with_destination(Arc::new(SlowWrite {
+                clock: manual.clone(),
+                source: source.clone(),
+                written: written.clone(),
+                meanwhile: Box::new(meanwhile),
+            })),
+            status: status.clone(),
+            timing: timing.clone(),
+            backoff: BackoffConfig::default(),
+            simulation: false,
+            factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
+        };
+        let group = |key: &str| GroupPlan {
+            key: key.to_string(),
+            period: Duration::from_millis(100),
+            period_ms: 100,
+            requests: vec![],
+            external_names: vec!["n".to_string()],
+            tags: vec![crate::config::TagPlan {
+                key: format!("{key}:t"),
+                scaling: None,
+                thresholds: Thresholds::default(),
+            }],
+        };
+        let plan = ConnectionPlan {
+            key: "conn:1".to_string(),
+            config: crate::config::ProtocolConfig::External,
+            simulation: false,
+            groups: vec![group("g1"), group("g2")],
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run_external_connection(
+            plan,
+            ctx,
+            Arc::new(Source(source)),
+            stop_rx,
+        ));
+        // The status appears once the ticks are chosen; only then move on.
+        let wait_for = |done: Box<dyn Fn() -> bool + Send>| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("timed out");
+        };
+        let seen = status.clone();
+        wait_for(Box::new(move || {
+            seen.read().unwrap().contains_key("conn:1")
+        }))
+        .await;
+        manual.advance_ms(100);
+        let seen = timing.clone();
+        wait_for(Box::new(move || seen.read().unwrap().contains_key("g2"))).await;
+        stop_tx.send(true).unwrap();
+        task.await.unwrap();
+
+        // The rows, not the current values: g1 may already have gone round
+        // again for the new tick when the stop arrives.
+        drop(writer_tx);
+        let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
+        writer.close().await.unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        for file in banto_tstore::list_data_files(dir.path()).unwrap() {
+            let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
+            for key in ["g1", "g2"] {
+                for sample in reader.read_range(key, i64::MIN, i64::MAX).await.unwrap() {
+                    rows.insert((key, sample.ptime_ms), sample.values[0]);
+                }
+            }
+        }
+        let events = written.lock().unwrap().clone();
+        TwoGroupRun { rows, events }
+    }
+
+    /// The first group's storage (here: the link event) runs into the next
+    /// tick while the link drops: the second group must not record the view
+    /// taken before that tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_external_group_on_a_newer_tick_takes_a_new_snapshot() {
+        let run = run_two_external_groups(|written, clock, source| {
+            if written == 0 {
+                clock.advance_ms(100);
+                *source.lock().unwrap() = ExternalSnapshot::down(None);
+            }
+        })
+        .await;
+        let rows = &run.rows;
+        assert_eq!(rows.get(&("g1", T0_MS + 100)), Some(&Some(1.0)));
+        assert_eq!(rows.get(&("g2", T0_MS + 200)), Some(&None), "{rows:?}");
+        assert_eq!(
+            run.events,
+            vec![
+                (EventKind::PlcConnected, T0_MS + 100),
+                (EventKind::PlcDisconnected, T0_MS + 200),
+            ]
+        );
+    }
+
+    /// The clock goes back 2 s during the first group's storage and the link
+    /// drops: the second group's tick is chosen anew and is *older* than the
+    /// view taken before, which must not be recorded as that tick's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_external_group_after_a_clock_step_back_takes_a_new_snapshot() {
+        let run = run_two_external_groups(|written, clock, source| match written {
+            0 => {
+                clock.advance_ms(-2_000);
+                *source.lock().unwrap() = ExternalSnapshot::down(None);
+            }
+            // The regression event, written while the second group is being
+            // decided on: its next tick comes within the same wake-up.
+            1 => clock.advance_ms(100),
+            _ => {}
+        })
+        .await;
+        let rows = &run.rows;
+        assert_eq!(rows.get(&("g1", T0_MS + 100)), Some(&Some(1.0)));
+        assert_eq!(rows.get(&("g2", T0_MS - 1_800)), Some(&None), "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|(&(_, ptime), value)| ptime >= T0_MS || value.is_none()),
+            "{rows:?}"
+        );
+        assert_eq!(
+            run.events,
+            vec![
+                (EventKind::PlcConnected, T0_MS + 100),
+                (EventKind::ClockRegressionEntered, T0_MS - 1_900),
+                (EventKind::PlcDisconnected, T0_MS - 1_800),
+            ]
+        );
+    }
+
     fn reading_of(value: Value, quality: ReadQuality) -> Result<Reading, ItemError> {
         Ok(Reading::new(value, quality, None))
     }
@@ -1966,6 +2236,7 @@ mod tests {
             current: CurrentValuesHandle::new(clock.clone()),
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
+            timing: TimingMap::default(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -2115,6 +2386,7 @@ mod tests {
             current: CurrentValuesHandle::new(clock.clone()),
             events: EventSink::new(pool),
             status: Arc::new(RwLock::new(HashMap::new())),
+            timing: TimingMap::default(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),

@@ -127,6 +127,8 @@ _WARN = {
     "clock_regression_cleared": "期間中に時計の逆行からの復帰が記録されています",
     "append_failure_entered": "期間中に記録失敗が発生しています",
     "append_failure_cleared": "期間中に記録失敗からの復帰が記録されています",
+    "collection_late_entered": "期間中に収集の遅れが記録されています",
+    "collection_late_cleared": "期間中に収集の遅れからの復帰が記録されています",
     "abnormal_end": "期間中に異常終了が記録されています",
 }
 

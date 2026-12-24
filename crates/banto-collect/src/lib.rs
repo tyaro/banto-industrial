@@ -91,6 +91,7 @@ pub mod event;
 // #383 段階3 P3: the external value source (banto-hub as a data source) -
 // the trait the app implements and the pure mapping the task uses.
 pub mod external;
+mod schedule;
 pub mod sessions;
 mod task;
 
@@ -117,6 +118,7 @@ pub use event::{
 pub use external::{
     ExternalLink, ExternalQuality, ExternalReading, ExternalSnapshot, ExternalSource,
 };
+pub use schedule::GroupTiming;
 pub use sessions::{BrokerSessions, SessionSync};
 pub use task::{BackoffConfig, ConnectionStatus, EXTERNAL_RECONNECT_ATTEMPT};
 
