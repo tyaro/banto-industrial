@@ -59,8 +59,8 @@
 //! key (H4: no new `EventKind`) with exactly the PLC tasks' meaning
 //! ([`LinkTracker`]): `plc_connected` the first time the link is Live,
 //! `plc_disconnected` when a Live link drops, `plc_reconnected` when it comes
-//! back. The state is sampled **once per tick-wake** and only edges are
-//! emitted, so a sub-tick flicker of the link never reaches the event table
+//! back. The state is sampled **once per wake in which a group is due** and
+//! only edges are emitted, so a sub-tick flicker of the link never reaches the event table
 //! and a long outage is one `plc_disconnected` (the #344 rule).
 
 use std::collections::HashMap;
@@ -95,7 +95,7 @@ pub struct ExternalReading {
 }
 
 /// One consistent view of everything the source holds, taken once per
-/// tick-wake (every group firing in that wake reads the same view, so two
+/// wake (every group firing in that wake reads the same view, so two
 /// groups can never disagree about whether the link was Live).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternalSnapshot {
@@ -141,7 +141,7 @@ impl ExternalSnapshot {
 /// implements it; [`crate::Collector::start_with_sources`] takes it.
 ///
 /// **Contract for implementors**: [`Self::snapshot`] is called from the
-/// collection task on every tick-wake. It must not block on I/O, must not
+/// collection task on every wake in which a group is due. It must not block on I/O, must not
 /// wait on an async lock, and should cost about one read lock plus a copy of
 /// the held values. It reports [`ExternalLink::Live`] only when the values it
 /// returns are the source's current ones.

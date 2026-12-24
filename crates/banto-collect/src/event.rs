@@ -62,16 +62,18 @@ pub enum EventKind {
     /// A tag's scaled value left a threshold band (`level` = the band it
     /// left, `value` = the reading that cleared it).
     ThresholdCleared,
-    /// H4 (2026-08-08 オーナー決定, docs/improvement-plan.md): a connection's
-    /// tick observed a `ptime_ms` smaller than the highest one it had seen so
-    /// far - the collection PC's wall clock jumped backwards (NTP sync,
-    /// manual correction). Episode-edge, like `threshold_entered`: emitted
-    /// once when the regression is first observed, not on every subsequent
-    /// regressed tick (`detail` carries the before/after ms). See
-    /// `task::ClockRegressionTracker`.
+    /// H4 (2026-08-08 オーナー決定, docs/improvement-plan.md): a connection
+    /// saw the collection PC's wall clock more than 1 s below the highest
+    /// value it had seen so far - it was moved backwards (NTP sync, manual
+    /// correction). A smaller step back is waited out and not reported
+    /// (2026-12-25 オーナー決定). Episode-edge, like `threshold_entered`:
+    /// emitted once when the regression is first observed, not on every
+    /// subsequent regressed tick (`detail` carries the before/after ms, and
+    /// `ts_ms` is the clock value itself). See
+    /// `schedule::ClockRegressionTracker`.
     ClockRegressionEntered,
     /// The companion edge to [`EventKind::ClockRegressionEntered`]: this
-    /// connection's `ptime_ms` climbed back to (or past) the high-water mark
+    /// connection's clock climbed back to (or past) the high-water mark
     /// recorded before the regression - emitted once.
     ClockRegressionCleared,
     /// H4: `banto_tstore::TsWriter::append` started failing for one of this
@@ -87,6 +89,17 @@ pub enum EventKind {
     /// for this connection/group succeeded again after one or more failures -
     /// emitted once (`detail` carries how many consecutive appends failed).
     AppendFailureCleared,
+    /// A group's read started later than half its period or 500 ms, whichever
+    /// is shorter (2026-12-25 オーナー決定,
+    /// docs/crates/banto-collect-clock-grid-design.md §4). The row carries the
+    /// tick, so this is where the lateness shows. Emitted once when an episode
+    /// begins (`ts_ms` is the late tick, `detail` names the group and the ms).
+    CollectionLateEntered,
+    /// The companion edge to [`EventKind::CollectionLateEntered`]: a minute
+    /// passed without another late read, or collection stopped. `detail`
+    /// carries how many reads were late, the latest one, and how many ticks
+    /// were skipped.
+    CollectionLateCleared,
 }
 
 impl EventKind {
@@ -104,6 +117,8 @@ impl EventKind {
             EventKind::ClockRegressionCleared => "clock_regression_cleared",
             EventKind::AppendFailureEntered => "append_failure_entered",
             EventKind::AppendFailureCleared => "append_failure_cleared",
+            EventKind::CollectionLateEntered => "collection_late_entered",
+            EventKind::CollectionLateCleared => "collection_late_cleared",
         }
     }
 }
@@ -178,8 +193,9 @@ impl CollectEvent {
         }
     }
 
-    /// A connection-scoped event (`plc_connected`/`plc_disconnected`/
-    /// `plc_reconnected`), with an optional reason `detail`.
+    /// A connection-scoped event (`plc_*`, and the `clock_regression_*`,
+    /// `append_failure_*` and `collection_late_*` edges), with an optional
+    /// `detail`.
     pub(crate) fn connection(
         ts_ms: i64,
         kind: EventKind,

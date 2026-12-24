@@ -93,8 +93,8 @@
 //!    the run silently collected nothing. The rows at risk are the old
 //!    file's last unflushed buffer, which no longer affects whether the new
 //!    configuration is running.
-//! 6. **`retain` the current-value cache and status map** down to the new
-//!    config's live tag/connection keys, so a removed tag or connection does
+//! 6. **`retain` the current-value cache, status and timing maps** down to the
+//!    new config's live tag/connection/group keys, so a removed one does
 //!    not linger forever with a slowly-staling last-known value.
 //! 7. **Adopt `new_config` as `self.config`** - the point of no return, done
 //!    last so every earlier step could still consult the *old* config.
@@ -202,9 +202,10 @@ use crate::current::{CurrentValuesHandle, GoodHistory};
 use crate::error::CollectError;
 use crate::event::{CollectEvent, EventKind, EventSink};
 use crate::external::ExternalSource;
+use crate::schedule::GroupTiming;
 use crate::task::{
-    retain_status, run_connection, run_external_connection, BackoffConfig, ConnectionStatus,
-    StatusMap, TaskContext,
+    reset_timing, retain_status, retain_timing, run_connection, run_external_connection,
+    BackoffConfig, ConnectionStatus, StatusMap, TaskContext, TimingMap,
 };
 
 /// Tunables for [`Collector::start_with_client_factory`]. `Default` matches
@@ -303,6 +304,7 @@ pub struct Collector {
     writer_tx: watch::Sender<Arc<TsWriter>>,
     current: CurrentValuesHandle,
     status: StatusMap,
+    timing: TimingMap,
     events: EventSink,
     clock: Arc<dyn Clock>,
     /// Needed by [`Collector::apply_config`] to reopen a rotated writer at
@@ -329,7 +331,8 @@ impl Collector {
     ///
     /// `clock` is shared with the store (rotation) and the cache (staleness)
     /// so every "now" agrees; in production pass `Arc::new(SystemClock)`, in
-    /// tests a `ManualClock`. Fails with [`CollectError::Config`] if `config`
+    /// tests a `RunningClock` (a `ManualClock` that nobody moves never reaches
+    /// the next tick, so nothing is ever collected). Fails with [`CollectError::Config`] if `config`
     /// has no connections (nothing to collect) or [`CollectError::Tstore`] if
     /// the store cannot be opened.
     ///
@@ -439,6 +442,7 @@ impl Collector {
 
         let current = CurrentValuesHandle::with_good_history(clock.clone(), good_history);
         let status: StatusMap = Arc::new(RwLock::new(HashMap::new()));
+        let timing = TimingMap::default();
 
         events
             .emit(CollectEvent::lifecycle(
@@ -455,6 +459,7 @@ impl Collector {
                 current: current.clone(),
                 events: events.clone(),
                 status: status.clone(),
+                timing: timing.clone(),
                 backoff: options.backoff,
                 simulation: plan.simulation,
                 factory: factory.clone(),
@@ -467,6 +472,7 @@ impl Collector {
             writer_tx,
             current,
             status,
+            timing,
             events,
             clock,
             place,
@@ -632,7 +638,7 @@ impl Collector {
         // --- 5. Spawn tasks for added/replaced connections ------------------
         for key in added.iter().chain(replaced.iter()) {
             let plan = new_map[key.as_str()];
-            // 同じタグを残す場合も、新タスクの最初の採取までは旧位相を使わない。
+            // 同じタグを残す場合も、新タスクの最初の採取までは旧い予定を使わない。
             self.current.clear_schedule(
                 plan.groups
                     .iter()
@@ -645,6 +651,7 @@ impl Collector {
                 current: self.current.clone(),
                 events: self.events.clone(),
                 status: self.status.clone(),
+                timing: self.timing.clone(),
                 backoff: self.options.backoff,
                 simulation: plan.simulation,
                 factory: factory.clone(),
@@ -682,6 +689,13 @@ impl Collector {
             .map(|c| c.key.clone())
             .collect();
         retain_status(&self.status, &live_conn_keys);
+        let live_group_keys: HashSet<String> = new_config
+            .connections
+            .iter()
+            .flat_map(|c| c.groups.iter())
+            .map(|g| g.key.clone())
+            .collect();
+        retain_timing(&self.timing, &live_group_keys);
 
         // Nothing left running to ever flush again on its own - push
         // whatever is buffered to disk now rather than leaving it stranded
@@ -725,6 +739,18 @@ impl Collector {
         self.status
             .read()
             .expect("status map lock poisoned")
+            .clone()
+    }
+
+    /// How punctually every group has been read, by group key: a point-in-time
+    /// snapshot of the in-memory counters. They start from zero with the
+    /// connection's task, i.e. at start and again when
+    /// [`Collector::apply_config`] replaces the connection; a group no longer
+    /// in the config is dropped.
+    pub fn timing(&self) -> HashMap<String, GroupTiming> {
+        self.timing
+            .read()
+            .expect("timing map lock poisoned")
             .clone()
     }
 
@@ -800,6 +826,7 @@ fn spawn_task(
     external: Option<&Arc<dyn ExternalSource>>,
 ) -> ConnectionTask {
     let (stop_tx, stop_rx) = watch::channel(false);
+    reset_timing(&ctx.timing, &plan);
     let handle = match (&plan.config, external) {
         (ProtocolConfig::External, Some(source)) => tokio::spawn(run_external_connection(
             plan,
@@ -1273,6 +1300,142 @@ mod tests {
         );
     }
 
+    // --- Clock ticks (docs/crates/banto-collect-clock-grid-design.md) -----
+
+    /// A fake [`CollectClient`] whose every read takes `delay`.
+    struct SlowClient {
+        delay: Duration,
+    }
+
+    impl CollectClient for SlowClient {
+        fn connect(&mut self) -> BoxFuture<'_, Result<(), FatalError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read_batch<'a>(&'a mut self, specs: &'a [TagSpec]) -> BoxFuture<'a, ReadBatch> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                Ok(specs.iter().map(|_| Ok(Value::F64(42.0))).collect())
+            })
+        }
+
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    async fn start_slow(
+        dir: &TempDir,
+        config: CollectorConfig,
+        delay: Duration,
+    ) -> (Collector, ClientFactory, broadcast::Receiver<CollectEvent>) {
+        let factory: ClientFactory =
+            Arc::new(move |_key: &str| Box::new(SlowClient { delay }) as Box<dyn CollectClient>);
+        let events = EventSink::new(banto_storage::connect_sqlite_memory().await.unwrap());
+        let live = events.subscribe();
+        let collector = Collector::start_with_client_factory(
+            config,
+            dir.path(),
+            Arc::new(SystemClock),
+            events,
+            CollectorOptions::default(),
+            factory.clone(),
+        )
+        .await
+        .expect("start");
+        (collector, factory, live)
+    }
+
+    /// Reads that outlast the period: one `collection_late_entered` however
+    /// many reads are late, one `collection_late_cleared` when the task stops,
+    /// and counters that start over with a replaced connection and go away
+    /// with a removed group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_reads_leave_one_episode_and_counters() {
+        let dir = TempDir::new();
+        let (mut collector, factory, mut live) =
+            start_slow(&dir, one_tag_config(), Duration::from_millis(70)).await;
+        assert!(collector.timing().contains_key("grp:1"), "known from start");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while collector.timing()["grp:1"].over_count < 5 {
+            assert!(tokio::time::Instant::now() < deadline, "never late");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let before = collector.timing()["grp:1"];
+        assert!(before.recorded >= before.over_count);
+        assert!(before.max_late_ms > 10 && before.max_late_ms >= before.last_late_ms);
+        assert!(before.skipped >= 5, "{before:?}");
+
+        // Replaced: the old task closes its episode, the new one counts anew.
+        let mut replaced = one_tag_config();
+        replaced.connections[0].groups[0].period = Duration::from_secs(60);
+        replaced.connections[0].groups[0].period_ms = 60_000;
+        collector
+            .apply_config(replaced, factory.clone())
+            .await
+            .expect("replace");
+        assert!(collector.timing()["grp:1"].recorded <= 1);
+
+        let kinds: Vec<(EventKind, Option<String>)> = std::iter::from_fn(|| live.try_recv().ok())
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::CollectionLateEntered | EventKind::CollectionLateCleared
+                )
+            })
+            .inspect(|e| assert_eq!(e.connection_key.as_deref(), Some("conn:1")))
+            .map(|e| (e.kind, e.detail))
+            .collect();
+        assert_eq!(
+            kinds.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            vec![
+                EventKind::CollectionLateEntered,
+                EventKind::CollectionLateCleared
+            ],
+            "{kinds:?}"
+        );
+        for (_, detail) in &kinds {
+            let detail = detail.as_deref().unwrap();
+            assert!(
+                detail.contains("grp:1") && detail.contains("ms"),
+                "{detail}"
+            );
+        }
+
+        collector
+            .apply_config(
+                CollectorConfig {
+                    connections: vec![],
+                    store_config: StoreConfig { groups: vec![] },
+                },
+                factory,
+            )
+            .await
+            .expect("empty");
+        assert!(collector.timing().is_empty());
+        collector.stop().await.expect("stop");
+    }
+
+    /// A stop does not wait for the next tick, however far away it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_does_not_wait_for_the_next_tick() {
+        let dir = TempDir::new();
+        let mut config = one_tag_config();
+        config.connections[0].groups[0].period = Duration::from_secs(60);
+        config.connections[0].groups[0].period_ms = 60_000;
+        let (collector, _factory, _live) = start_slow(&dir, config, Duration::ZERO).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        collector.stop().await.expect("stop");
+        // The longest single wait is 1 s; not even that is waited out.
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     // --- #383 段階3 P3: external (R2a-1b `"push"`) connections ----------------
     //
     // These drive `crate::task::run_external_connection` end to end through a
@@ -1307,7 +1470,7 @@ mod tests {
             [MEASURED, SIMULATED, STALE, BAD, UNKNOWN_QUALITY, ABSENT];
 
         /// A hand-set source: whatever `set` last stored, counting how many
-        /// times the task sampled it (= tick-wakes of the push connection).
+        /// times the task sampled it (= wakes in which the push connection was due).
         struct MockSource {
             snapshot: Mutex<ExternalSnapshot>,
             samples: AtomicUsize,
@@ -1508,16 +1671,25 @@ mod tests {
         }
 
         /// Every stored row of `group_key` across the data files in `dir`
-        /// (read after `stop()` flushed and closed the writer).
+        /// (read after `stop()` flushed and closed the writer). Checks on the
+        /// way that every row - with values or without - carries a tick of the
+        /// group's period.
         async fn rows(dir: &TempDir, group_key: &str) -> Vec<Vec<Option<f64>>> {
             let mut rows = Vec::new();
             for file in banto_tstore::list_data_files(dir.path()).unwrap() {
                 let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
+                let period_ms = reader
+                    .groups()
+                    .iter()
+                    .find(|g| g.key == group_key)
+                    .map(|g| i64::from(g.period_ms))
+                    .expect("the group is in the file");
                 for sample in reader
                     .read_range(group_key, i64::MIN, i64::MAX)
                     .await
                     .unwrap()
                 {
+                    assert_eq!(sample.ptime_ms % period_ms, 0, "{group_key}");
                     rows.push(sample.values);
                 }
             }
@@ -1525,7 +1697,7 @@ mod tests {
         }
 
         /// The PLC connection's rows: after the first tick that read (the
-        /// first tick fires while its fake client is still connecting, an
+        /// first tick may come while its fake client is still connecting, an
         /// all-NULL row like any PLC connection's), every row carries the
         /// fake client's 42 - the push connection beside it changes nothing.
         fn assert_plc_rows_unaffected(plc_rows: &[Vec<Option<f64>>]) {

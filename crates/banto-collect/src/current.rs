@@ -85,8 +85,7 @@ use banto_tstore::Clock;
 
 /// How many collection periods a tag may go without a fresh update before a
 /// stored-Good sample reads back as [`Quality::Stale`]. 2.5 (design decision)
-/// is loose enough that a single skipped tick (a `MissedTickBehavior::Skip`
-/// gap, see `task.rs`) does not flap a healthy tag into Stale, but tight
+/// is loose enough that a single skipped tick (see `task.rs`) does not flap a healthy tag into Stale, but tight
 /// enough that a stalled feed is flagged within a few periods.
 pub const STALE_PERIOD_FACTOR: f64 = 2.5;
 
@@ -111,7 +110,8 @@ pub enum Quality {
 pub struct CurrentSample {
     /// The scaled engineering value, or `None` for a missing/failed reading.
     pub value: Option<f64>,
-    /// UTC epoch milliseconds of this sample (the collection PC's clock) -
+    /// UTC epoch milliseconds of this sample: the tick of the collection PC's
+    /// clock it was read for (a multiple of the group's period) -
     /// the time of the latest **attempt**, also for a Bad sample (a failed
     /// read). Not "when a value was last received": see
     /// [`CurrentReading::last_good_ms`].
@@ -147,7 +147,7 @@ pub struct CurrentReading {
 struct Entry {
     /// 最新の採取が正常だった場合だけ、受け取った単調時計の時刻を残す。
     received_good: Option<std::time::Instant>,
-    /// PLC タスクの周期位相から求めた次回予定。受信が遅れても先送りしない。
+    /// PLC タスクの次の刻みの予定時刻。受信が遅れても先送りしない。
     next_fire: Option<std::time::Instant>,
     value: Option<f64>,
     ptime_ms: i64,

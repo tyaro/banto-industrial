@@ -14,23 +14,33 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn bulk_values_use_one_instant_for_all_selected_plc_samples() {
     use std::sync::atomic::{AtomicI64, Ordering};
-    const TICK: i64 = 1_800_000_000_000;
-    struct AdvancingClock(AtomicI64);
+    /// 収集は時計の刻みで読むので、値がそろうまでは実時間で進む（`calls` が負）。
+    /// その後は `instant` に固定し、読むたびに 200 ms 進める。
+    struct AdvancingClock {
+        running: banto_tstore::RunningClock,
+        instant: AtomicI64,
+        calls: AtomicI64,
+    }
     impl banto_tstore::Clock for AdvancingClock {
         fn now_ms(&self) -> i64 {
-            let elapsed = self
-                .0
+            match self
+                .calls
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                     (n >= 0).then_some(n + 200)
-                })
-                .unwrap_or(0);
-            TICK + elapsed
+                }) {
+                Ok(elapsed) => self.instant.load(Ordering::SeqCst) + elapsed,
+                Err(_) => self.running.now_ms(),
+            }
         }
         fn utc_offset_ms(&self) -> i64 {
             0
         }
     }
-    let clock = Arc::new(AdvancingClock(AtomicI64::new(-1)));
+    let clock = Arc::new(AdvancingClock {
+        running: banto_tstore::RunningClock::new(1_800_000_000_000, 0),
+        instant: AtomicI64::new(0),
+        calls: AtomicI64::new(-1),
+    });
     let env = super::common::test_env_with_clock(clock.clone()).await;
     // seed_scope_fixture intentionally only needs a catalog. Its tags
     // default to disabled, so create enabled PLC tags for live samples.
@@ -90,7 +100,13 @@ async fn bulk_values_use_one_instant_for_all_selected_plc_samples() {
         computed: manager.computed_engine(),
         audit: AuditLogService::new(Db::Sqlite(env.pool.clone())),
     };
-    clock.0.store(0, Ordering::SeqCst);
+    // 2 つのタグは同じグループなので、最後の記録の時刻も同じ。
+    let instant = current
+        .get(&map.get(names[0]).unwrap().tag_key)
+        .unwrap()
+        .ptime_ms;
+    clock.instant.store(instant, Ordering::SeqCst);
+    clock.calls.store(0, Ordering::SeqCst);
     let response = build_values_response(
         &state,
         &map,
@@ -98,13 +114,13 @@ async fn bulk_values_use_one_instant_for_all_selected_plc_samples() {
         &runtime,
         names.map(String::from).to_vec(),
     );
-    assert_eq!(clock.0.swap(-1, Ordering::SeqCst), 200);
+    assert_eq!(clock.calls.swap(-1, Ordering::SeqCst), 200);
     manager.shutdown().await;
-    assert_eq!(response.t, TICK);
+    assert_eq!(response.t, instant);
     let values = serde_json::to_value(response.values).unwrap();
     for (i, name) in names.iter().enumerate() {
         assert_eq!(values[i]["tag"], *name);
-        assert_eq!(values[i]["t"], TICK);
+        assert_eq!(values[i]["t"], instant);
         assert_eq!(values[i]["q"], "good");
     }
 }

@@ -124,7 +124,7 @@ class SourcesTest(unittest.TestCase):
                 expected[1], (-1, "conn:1", "plc_disconnected"), expected[0],
                 (5, "conn:1", "plc_reconnected"), (1, None, "collection_started"),
                 (2, None, "collection_stopped"), (3, None, "clock_regression_entered"),
-                (4, None, "SECRET"),
+                (4, "conn:1", "collection_late_entered"), (4, None, "SECRET"),
             ])
             kind, rows, warnings, has_gaps = events(self.db, 0, 5)
             self.assertFalse(has_gaps)
@@ -133,7 +133,7 @@ class SourcesTest(unittest.TestCase):
                 expected[0], (1, None, "collection_started"),
                 (2, None, "collection_stopped"), expected[1],
             ])
-            self.assertEqual(len(warnings), 3)
+            self.assertEqual(len(warnings), 4)
             self.assertNotIn("SECRET", repr(warnings))
             self.db.unlink()
 

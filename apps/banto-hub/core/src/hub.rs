@@ -3122,7 +3122,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn invalid_plc_bit_metadata_is_stable_across_derived_stale() {
-        let clock = Arc::new(banto_tstore::ManualClock::new(1_000, 0));
+        let clock = Arc::new(banto_tstore::RunningClock::new(1_000, 0));
         let (_dir, manager, pool) = manager_env_with_clock(clock.clone()).await;
         seed_running_simulation(&pool).await;
         commit_and_apply(&manager).await.unwrap();
@@ -3153,7 +3153,7 @@ mod tests {
         assert_eq!((fresh.value, fresh.quality), (None, Quality::Bad));
         assert_eq!(fresh.source_time_ms, None);
         assert_eq!(fresh.quality_since_ms, Some(raw.sample.ptime_ms));
-        clock.set_now_ms(10_000);
+        clock.advance_ms(10_000);
         let stale = collect.get_reading(&entry.tag_key).unwrap();
         assert_eq!(stale.sample.quality, Quality::Stale);
         assert_ne!(stale.quality_since_ms, raw.quality_since_ms);
@@ -3161,7 +3161,7 @@ mod tests {
             read_current_view(&entry, Some(&collect), &store, clock.now_ms()),
             fresh
         );
-        clock.set_now_ms(20_000);
+        clock.advance_ms(10_000);
         assert_eq!(
             read_current_view(&entry, Some(&collect), &store, clock.now_ms()),
             fresh
@@ -3215,7 +3215,7 @@ mod tests {
     /// 0/1 以外）、収集の現在値が無いとき。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_current_view_with_stored_matches_the_view_and_returns_stored_quality() {
-        let clock = Arc::new(banto_tstore::ManualClock::new(1_000, 0));
+        let clock = Arc::new(banto_tstore::RunningClock::new(1_000, 0));
         let (_dir, manager, pool) = manager_env_with_clock(clock.clone()).await;
         seed_running_simulation(&pool).await;
         commit_and_apply(&manager).await.unwrap();
@@ -3252,7 +3252,7 @@ mod tests {
         assert_eq!(read(&bit), (false, Quality::Bad, Some(Quality::Good)));
         assert_eq!(read(&disabled), (false, Quality::Bad, Some(Quality::Good)));
         // 保存は Good のまま、読むときに Stale と導かれる。
-        clock.set_now_ms(10_000);
+        clock.advance_ms(10_000);
         assert_eq!(read(&entry), (true, Quality::Stale, Some(Quality::Good)));
         assert_eq!(read(&bit), (false, Quality::Bad, Some(Quality::Good)));
         assert_eq!(read(&disabled), (false, Quality::Bad, Some(Quality::Good)));
@@ -3661,7 +3661,7 @@ mod tests {
     async fn prune_while_running_keeps_the_file_held_by_a_failed_rotation() {
         use sqlx::Connection;
 
-        let clock = Arc::new(banto_tstore::ManualClock::new(
+        let clock = Arc::new(banto_tstore::RunningClock::new(
             banto_tstore::LocalDate::new(2026, 7, 12).to_days_since_epoch() * 86_400_000
                 + 12 * 3_600_000,
             0,
