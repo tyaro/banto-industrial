@@ -227,7 +227,7 @@ async fn start_hub(
 ) {
     let db_path = dir.path().join("registry.sqlite3");
     let pool = init_db(&db_path).await.unwrap();
-    let key = common::published_key(&pool, "leaps", &[]).await.0;
+    let key = common::published_key(&pool, "app", &[]).await.0;
     let hub = HubRuntime::start(HubConfig {
         drivers: common::hub_drivers(),
         db_path: db_path.to_string_lossy().into_owned(),

@@ -6,7 +6,7 @@
 
 ## 1. 背景と決めたこと
 
-- 利用側のアプリ（生産ラインの管理）は、PLC の時計を 1 日 1 回 PC の時計に合わせることを前提にしている（LEAPS の受け渡し標準仕様 4.10）。今の時計合わせは WASM の SLMP ゲスト（`clock-v1`）にしかなく、`TRUSTED_PUBLIC_KEYS` が空なので製品の hub では使えない（#1162 の P-0a）。
+- 利用側のアプリ（生産ラインの管理）は、PLC の時計を 1 日 1 回 PC の時計に合わせることを前提にしている（利用側のアプリの受け渡し標準仕様 4.10）。今の時計合わせは WASM の SLMP ゲスト（`clock-v1`）にしかなく、`TRUSTED_PUBLIC_KEYS` が空なので製品の hub では使えない（#1162 の P-0a）。
 - **#1501 は案 2（2026-12-10 オーナー）**: WASM は 2026-12-06 に凍結しているので、ネイティブの `crates/banto-driver-slmp` に時計合わせ（段 ①）とラベルの一括読み書き（段 ② 041C・段 ③ 141B）を移す。署名の本番鍵はこの Issue では扱わない。
 - **#1505（2026-12-10 オーナー）**: 時計は PLC の回路が `DATEWR`・`DATERD` で扱い、PC は普通のデバイスで依頼と結果だけをやりとりする「回路とのやりとり」の方式を足す。特殊リレーを直に扱う今の方式は比べる元として残し、接続ごとに選ぶ。
 - 時計合わせの口（`FrameConnection` の `supports_clock`・`set_clock_next`・`supports_clock_read`・`read_clock_next`）、スケジュール・監査・REST（`apps/banto-hub/core/src/clock_sync.rs`・`clock_read.rs`・`rest/clock_sync.rs`）は既にある。ネイティブの接続がこの口を実装すれば、そのまま乗る。
