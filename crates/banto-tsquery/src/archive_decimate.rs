@@ -95,10 +95,15 @@
 //!   [`TsQueryError::TooManyValues`].
 //!
 //! Sources whose spans intersect (a chain of overlapping spans is one group)
-//! are first merged row by row by the same rule as `read_range` (the
-//! later-written source's **whole** row - its NULLs are not filled), then
-//! binned. That merge holds rows, so it is limited to [`OVERLAP_VALUE_BUDGET`]
-//! values (rows x tags), else [`TsQueryError::TooManyValues`]. A Tstore
+//! are split, in time order, at every `ptime` where the set of covering spans
+//! changes ([`segments`], #1306): a segment only one source covers is binned
+//! alone as above, its span clipped to the segment (a day that overlaps the
+//! next one by ten minutes is still read alone outside those minutes); only a
+//! segment two or more cover is first merged row by row by the same rule as
+//! `read_range` (the later-written source's **whole** row - its NULLs are not
+//! filled), then binned. That merge holds rows, so each such segment is limited
+//! to [`OVERLAP_VALUE_BUDGET`] values (rows x tags), else
+//! [`TsQueryError::TooManyValues`]. A Tstore
 //! source's span is its rows' `MIN`/`MAX(ptime)` in range; an Archive
 //! source's is its marker's span of the group clipped to the range (wider
 //! than the rows at worst - an overlap merge that was not needed, never a
@@ -106,7 +111,7 @@
 //!
 //! The gap check of a source binned alone looks for any of its rows inside a
 //! gap that hides it (SQL `LIMIT 1` for Tstore, while visiting for Archive);
-//! for a merged group it is [`crate::archive_raw::check_gaps`] on the merged
+//! for a merged segment it is [`crate::archive_raw::check_gaps`] on the merged
 //! rows.
 //!
 //! ## 集計から寄せる（読み出し ③b-1、2026-12-07）
@@ -116,15 +121,18 @@
 //!   以下のまま。置き場の無い [`crate::decimate`] の経路は変えない）。区間の頭は
 //!   `origin + i * bin_ms`（`origin` は下の「任意の開始時刻」で `from_ms` を格子へ切り下げた時刻）。素通しの判定も今どおり（丸めた幅が周期と同じとき
 //!   だけ）。
-//! - **使う条件**: 時刻の範囲がほかの元と交わらない（1 つずつ寄せる）Archive の元で、`bin_ms` が
+//! - **使う条件**: ほかの元と重ならない区間（1 つずつ寄せる）の Archive の元で、`bin_ms` が
 //!   1 時間の倍数かつ `from_ms` が 1 時間の格子（UTC の epoch から）にそろえば 1 時間の集計、
 //!   1 分の倍数かつ 1 分にそろえば 1 分の集計（`agg_kind`）。どちらでもなければ上の生の値の読み。
-//!   重なる元のつながりは今どおり生の値を突き合わせる（補正の集計を使うのは ③b-2）。
+//!   2 つ以上の元が重なる区間は生の値を突き合わせる（補正の集計を使うのは ③b-2）。
 //!   SQLite の元は今どおり SQL の `GROUP BY`。
 //! - 区間は集計の桶の倍数で `from_ms` も桶にそろうので、桶は 1 つの区間にまるごと入る。集計の
 //!   桶を使うのは、桶がまるごと `[from_ms, to_ms]` に入り、欠測が隠しうる時刻（`hiding_ranges`）を
 //!   含まない桶だけ（`AggPlan`）。範囲の終わりの端の桶（`to_ms` は桶の端と限らない）と、欠測が
 //!   隠しうる桶は**その桶だけ**生の値で読む（隠される行の確かめは生の値の読みで今どおり）。
+//!   重なりの区間で元を途中で区切ったとき（`Cuts`）は、切れ目の掛かる桶の集計は区間の外の行も
+//!   含むので使わず、その桶の区間の中の行だけを生の値で読む（切れ目が桶の境ちょうどなら集計の
+//!   まま）。
 //!   同じ元の別の時刻なので、1 つの区間で桶と生の値を混ぜても二重に数えない。集計の行の
 //!   `min`・`max`・`count`（0 なら値なし）を区間の min/max と `Gap` に使う。
 //! - 集計は印の項目から `banto_tarchive::visit_agg_tags` で読む: 大きさと SHA-256 をファイルごとに
@@ -173,7 +181,7 @@
 //! 使わない**（集計の桶の `sum` は桶ごとに丸めた和なので）。[`Fold::MinMax`] は和を寄せず、上の
 //! 「集計から寄せる」をそのまま使う。約束は `crate::stats` の冒頭。
 //!
-//! 元は時刻の順に寄せる（`overlap_groups` は範囲の順）。1 つずつ寄せる元の下書きは、空から
+//! 元は時刻の順に寄せる（`overlap_groups` は範囲の順、その中の `segments` も時刻の順）。1 つずつ寄せる元の下書きは、空から
 //! でなく、それまでに寄せた区間の値の写しから始めて足し、戻す（`Grid::window`・
 //! `Grid::put_window`。単位は件数が増えた区間・タグだけ確かめる）。こうして区間の和は元を
 //! またいでも 1 本の `KbnSum` に時刻の順に `add` し続けるので、元ごとの和を後から
@@ -185,7 +193,8 @@
 //! (and twice when the passthrough is tried and the range has too many rows
 //! for it). On the aggregate grid only the (much smaller) aggregate file is
 //! hashed, plus the raw file of a source with an edge bucket or a hidden
-//! bucket. The trend history API reads this path (③c-2a); the screen shows
+//! bucket. A source split into segments is opened (and hashed) once per segment.
+//! The trend history API reads this path (③c-2a); the screen shows
 //! its gaps and units in ③c-2b.
 
 use std::cell::Cell;
@@ -214,7 +223,7 @@ use crate::units::{units_of, BinUnits, SpanBuilder};
 /// (module doc). No row is kept, so this bounds the work, not the memory.
 pub(crate) const STREAM_VALUE_BUDGET: usize = 100_000_000;
 
-/// Values (rows x requested tags) the merge of one group of overlapping
+/// Values (rows x requested tags) the merge of one segment of overlapping
 /// sources may hold (module doc; about 16 bytes each plus a row's overhead).
 pub(crate) const OVERLAP_VALUE_BUDGET: usize = 16_000_000;
 
@@ -893,12 +902,11 @@ impl<'a> Query<'a> {
         let spans = self.spans(pieces);
         let with_sum = fold.with_sum();
         let mut grid = Grid::new(num_bins, tag_count);
-        for group in overlap_groups(pieces) {
-            match group.as_slice() {
+        // 時刻の順に: 1 つの元だけの区間はその元だけ、2 つ以上の区間は突き合わせて寄せる。
+        for segment in overlap_groups(pieces).iter().flat_map(|g| segments(g)) {
+            let span = segment.span;
+            match segment.pieces.as_slice() {
                 [piece] => {
-                    let Some(span) = piece.span else {
-                        continue;
-                    };
                     let window = BinWindow::of(span, from_ms, bin_ms, num_bins);
                     // 元の区間の下書きは、それまでに寄せた値から始める（和は時刻の順に
                     // 1 本の和へ足す。`Grid::window`）。
@@ -921,24 +929,9 @@ impl<'a> Query<'a> {
                     };
                     grid.put_window(window.first, scratch, &piece.units);
                 }
-                _ => {
-                    let lo = group.iter().filter_map(|p| p.span).map(|s| s.0).min();
-                    let hi = group.iter().filter_map(|p| p.span).map(|s| s.1).max();
-                    let (Some(lo), Some(hi)) = (lo, hi) else {
-                        continue;
-                    };
-                    let mut orders: Vec<usize> = group.iter().map(|p| p.order).collect();
-                    orders.sort_unstable();
-                    let max_rows = self.budgets.overlap / tag_count.max(1);
-                    let merged = match self.merge(orders, lo, hi, max_rows, &spans).await {
-                        Err(TsQueryError::TooManyRows { .. }) => {
-                            return Err(TsQueryError::TooManyValues {
-                                max: self.budgets.overlap,
-                            })
-                        }
-                        other => other?,
-                    };
-                    check_gaps(self.gaps, &merged)?;
+                group => {
+                    let orders = group.iter().map(|p| p.order).collect();
+                    let merged = self.merge_overlap(orders, span, &spans).await?;
                     for (ptime_ms, (order, values)) in merged {
                         let Some(index) = bin_index(ptime_ms, from_ms, bin_ms, num_bins) else {
                             continue;
@@ -959,6 +952,29 @@ impl<'a> Query<'a> {
             }
         }
         Ok(grid.finish())
+    }
+
+    /// 重なる元（`orders`）の `[lo, hi]` を突き合わせた行（[`Self::merge`]。間引き・統計と
+    /// `crate::rows` で共通）。持つ値が重なりの予算を超えたら [`TsQueryError::TooManyValues`]、
+    /// 欠測が隠しうる行があれば [`TsQueryError::Archive`]。
+    pub(crate) async fn merge_overlap(
+        &self,
+        mut orders: Vec<usize>,
+        (lo, hi): (i64, i64),
+        spans: &[Option<(i64, i64)>],
+    ) -> Result<Merged, TsQueryError> {
+        orders.sort_unstable();
+        let max_rows = self.budgets.overlap / self.tag_keys.len().max(1);
+        let merged = match self.merge(orders, lo, hi, max_rows, spans).await {
+            Err(TsQueryError::TooManyRows { .. }) => {
+                return Err(TsQueryError::TooManyValues {
+                    max: self.budgets.overlap,
+                })
+            }
+            other => other?,
+        };
+        check_gaps(self.gaps, &merged)?;
+        Ok(merged)
     }
 
     /// [`merge_routes`] of the routes at `orders` over `[from_ms, to_ms]`,
@@ -1038,12 +1054,13 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
-    /// Fold an Archive source binned alone into `acc`, the accumulator of
+    /// Fold `[start, last]` of an Archive source binned alone into `acc`, the accumulator of
     /// `window`'s bins (on the blocking pool), checking its gaps, its period
     /// and its units on the way. When the bins line up with the 1-hour or
     /// 1-minute aggregate (module doc), the whole buckets come from the
-    /// aggregate and only the edge bucket and the buckets a gap may hide from
-    /// the raw values; otherwise every row from the raw values.
+    /// aggregate and only the edge bucket, the buckets a gap may hide and the
+    /// buckets the segment cuts ([`Cuts`]) from the raw values; otherwise every
+    /// row from the raw values.
     #[allow(clippy::too_many_arguments)]
     async fn bin_archive(
         &self,
@@ -1086,7 +1103,8 @@ impl<'a> Query<'a> {
         let (raw_ranges, agg_plan) = match &agg {
             None => (vec![(start, clamp_i64(end))], None),
             Some((agg_entry, bucket_ms)) => {
-                let plan = AggPlan::new(self.from_ms, self.to_ms, *bucket_ms, &hiding);
+                let cuts = Cuts::of(piece, (start, last));
+                let plan = AggPlan::new(self.from_ms, self.to_ms, *bucket_ms, &hiding, cuts);
                 let raw = plan.raw_ranges(start, end);
                 // この元の範囲に使える集計の桶が 1 つも無ければ、集計のファイルは開かない
                 // （大きさ・SHA-256 の照合も走らせない）。
@@ -1309,6 +1327,27 @@ pub(crate) fn clamp_i64(v: i128) -> i64 {
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
+/// 1 つの元を途中で区切って読む区間（[`Segment`]）の切れ目（`None` = その側は元の端のままで、
+/// 切っていない）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Cuts {
+    /// 区間の頭（含む）。
+    pub(crate) start: Option<i64>,
+    /// 区間の終わり（含まない）。
+    pub(crate) end: Option<i64>,
+}
+
+impl Cuts {
+    /// `piece` の `[start, last]` だけを読むときの切れ目。
+    pub(crate) fn of(piece: &Piece<'_>, (start, last): (i64, i64)) -> Self {
+        Self {
+            start: piece.span.filter(|s| s.0 < start).map(|_| start),
+            // `last` は元の範囲の終わりより前なので、足してもあふれない。
+            end: piece.span.filter(|s| last < s.1).map(|_| last + 1),
+        }
+    }
+}
+
 /// 1 つの元を集計から寄せるときの、集計を使う桶と生の値で読む区間（モジュール冒頭）。
 #[derive(Debug, Clone)]
 pub(crate) struct AggPlan {
@@ -1317,7 +1356,9 @@ pub(crate) struct AggPlan {
     /// 集計を使える桶の頭の上限（含まない）: 桶がまるごと `[from_ms, to_ms]` に入るのは
     /// `bucket + bucket_ms <= to_ms + 1` の桶だけ。
     full_end: i128,
-    /// 欠測が隠しうる時刻を含む桶（桶の幅にそろえた半開区間。昇順で重ならない）。
+    /// 集計を使わない桶（桶の幅にそろえた半開区間。昇順で重ならない）: 欠測が隠しうる時刻を
+    /// 含む桶と、元を途中で区切った区間（[`Cuts`]）の外の行を含む桶（区間の外の桶すべてと、
+    /// 切れ目の掛かる桶。切れ目が桶の境ちょうどなら、境の内側の桶は使う）。
     skipped: Vec<(i128, i128)>,
 }
 
@@ -1327,6 +1368,7 @@ impl AggPlan {
         to_ms: i64,
         bucket_ms: i64,
         hiding: &[(i64, i64, usize)],
+        cuts: Cuts,
     ) -> Self {
         let b = i128::from(bucket_ms);
         let full_end = (i128::from(to_ms) + 1).div_euclid(b) * b;
@@ -1338,6 +1380,12 @@ impl AggPlan {
                 (lo, hi)
             })
             .collect();
+        if let Some(start) = cuts.start {
+            skipped.push((i128::MIN, (i128::from(start) + b - 1).div_euclid(b) * b));
+        }
+        if let Some(end) = cuts.end {
+            skipped.push((i128::from(end).div_euclid(b) * b, i128::MAX));
+        }
         skipped.sort_unstable();
         let mut merged: Vec<(i128, i128)> = Vec::new();
         for (lo, hi) in skipped {
@@ -1354,7 +1402,7 @@ impl AggPlan {
         }
     }
 
-    /// 頭が `bucket` の集計の桶を使うか: まるごと範囲の中で、欠測が隠しうる桶でない。
+    /// 頭が `bucket` の集計の桶を使うか: まるごと範囲と元の区間の中で、欠測が隠しうる桶でない。
     pub(crate) fn uses(&self, bucket: i64) -> bool {
         let bucket = i128::from(bucket);
         bucket >= i128::from(self.from_ms)
@@ -1388,7 +1436,7 @@ impl AggPlan {
     }
 
     /// 生の値で読む区間（`[start, end)` に切る。昇順で重ならない、空でない半開区間）:
-    /// 範囲の終わりの端の桶と、欠測が隠しうる桶。
+    /// 範囲の終わりの端の桶、欠測が隠しうる桶、元を区切った切れ目の掛かる桶。
     pub(crate) fn raw_ranges(&self, start: i64, end: i128) -> Vec<(i64, i64)> {
         let start = i128::from(start);
         let mut ranges: Vec<(i128, i128)> = self.skipped.clone();
@@ -1537,6 +1585,50 @@ pub(crate) fn overlap_groups<'p, 'a>(pieces: &'p [Piece<'a>]) -> Vec<Vec<&'p Pie
     groups
 }
 
+/// 重なる元の組の、1 つの区間（[`segments`]）。
+pub(crate) struct Segment<'p, 'a> {
+    /// 区間の範囲（両端を含む）。
+    pub(crate) span: (i64, i64),
+    /// 範囲がこの区間を覆う元（組の中の順。ほかの元はこの区間に行を持たない）。
+    pub(crate) pieces: Vec<&'p Piece<'a>>,
+}
+
+/// 組（[`overlap_groups`]）を、覆っている元の集合が変わる時刻で区切る（時刻の昇順。
+/// [`split_spans`]）。元が 1 つの組は、その元の範囲そのままの 1 つの区間。
+pub(crate) fn segments<'p, 'a>(group: &[&'p Piece<'a>]) -> Vec<Segment<'p, 'a>> {
+    let (pieces, spans): (Vec<&Piece<'a>>, Vec<(i64, i64)>) =
+        group.iter().filter_map(|p| p.span.map(|s| (*p, s))).unzip();
+    split_spans(&spans)
+        .into_iter()
+        .map(|(span, covering)| Segment {
+            span,
+            pieces: covering.into_iter().map(|i| pieces[i]).collect(),
+        })
+        .collect()
+}
+
+/// 範囲（両端を含む）の並びを、覆っている範囲の集合が変わる時刻で区切った区間（両端を含む、
+/// 時刻の昇順で重ならない）と、それぞれを覆う範囲の番号（昇順）。どの範囲にも入らない時刻は
+/// 区間にしない（つながった組なら隙間は無い）。
+fn split_spans(spans: &[(i64, i64)]) -> Vec<((i64, i64), Vec<usize>)> {
+    // 終わりは「次の時刻」で区切る（`i64::MAX` の次もあふれないよう i128 で）。
+    let mut cuts: Vec<i128> = spans
+        .iter()
+        .flat_map(|&(start, last)| [i128::from(start), i128::from(last) + 1])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .filter_map(|cut| {
+            let span = (clamp_i64(cut[0]), clamp_i64(cut[1] - 1));
+            let covering: Vec<usize> = (0..spans.len())
+                .filter(|&i| spans[i].0 <= span.0 && span.1 <= spans[i].1)
+                .collect();
+            (!covering.is_empty()).then_some((span, covering))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     //! The value budgets (`tests/archive_decimated.rs` covers the rest): the
@@ -1620,7 +1712,13 @@ mod tests {
     fn edge_and_hidden_buckets_are_read_from_the_raw_values() {
         let m = MINUTE_MS;
         // 範囲 [0, 10m + 30s]、欠測が隠しうる [3m + 10s, 4m + 5s)。
-        let plan = AggPlan::new(0, 10 * m + 30_000, m, &[(3 * m + 10_000, 4 * m + 5_000, 0)]);
+        let plan = AggPlan::new(
+            0,
+            10 * m + 30_000,
+            m,
+            &[(3 * m + 10_000, 4 * m + 5_000, 0)],
+            Cuts::default(),
+        );
         let used: Vec<i64> = (0..12).map(|i| i * m).filter(|b| plan.uses(*b)).collect();
         assert_eq!(used, vec![0, m, 2 * m, 5 * m, 6 * m, 7 * m, 8 * m, 9 * m]);
         // 元の範囲 [30s, 10m + 30s] に切る。
@@ -1633,6 +1731,96 @@ mod tests {
             plan.raw_ranges(0, i128::from(2 * m)),
             Vec::<(i64, i64)>::new()
         );
+    }
+
+    /// 重なる範囲を、覆う元の集合が変わる時刻で区切る（隙間・重複なし、時刻の昇順）。
+    #[test]
+    fn spans_are_split_where_the_covering_set_changes() {
+        const MAX: i64 = i64::MAX;
+        type Span = (i64, i64);
+        type Case = (&'static str, Vec<Span>, Vec<(Span, Vec<usize>)>);
+        let cases: Vec<Case> = vec![
+            ("無し", vec![], vec![]),
+            ("1 つ", vec![(3, 9)], vec![((3, 9), vec![0])]),
+            (
+                "入れ子",
+                vec![(0, 10), (3, 5)],
+                vec![((0, 2), vec![0]), ((3, 5), vec![0, 1]), ((6, 10), vec![0])],
+            ),
+            (
+                "3 つの連鎖",
+                vec![(0, 10), (8, 20), (15, 30)],
+                vec![
+                    ((0, 7), vec![0]),
+                    ((8, 10), vec![0, 1]),
+                    ((11, 14), vec![1]),
+                    ((15, 20), vec![1, 2]),
+                    ((21, 30), vec![2]),
+                ],
+            ),
+            (
+                "1 点の重なり",
+                vec![(0, 5), (5, 9)],
+                vec![((0, 4), vec![0]), ((5, 5), vec![0, 1]), ((6, 9), vec![1])],
+            ),
+            ("同じ範囲", vec![(2, 7), (2, 7)], vec![((2, 7), vec![0, 1])]),
+            (
+                "外の元の中で隣り合う",
+                vec![(0, 9), (2, 4), (5, 7)],
+                vec![
+                    ((0, 1), vec![0]),
+                    ((2, 4), vec![0, 1]),
+                    ((5, 7), vec![0, 2]),
+                    ((8, 9), vec![0]),
+                ],
+            ),
+            (
+                "i64 の端",
+                vec![(i64::MIN, MAX), (MAX - 1, MAX), (MAX, MAX)],
+                vec![
+                    ((i64::MIN, MAX - 2), vec![0]),
+                    ((MAX - 1, MAX - 1), vec![0, 1]),
+                    ((MAX, MAX), vec![0, 1, 2]),
+                ],
+            ),
+        ];
+        for (label, spans, want) in cases {
+            assert_eq!(split_spans(&spans), want, "{label}");
+        }
+    }
+
+    /// 元を途中で区切った区間では、区間の外の行を含む桶の集計を使わず、切れ目の掛かる桶の
+    /// 区間の中だけを生の値で読む。切れ目が桶の境ちょうどなら生の値は読まない。
+    #[test]
+    fn buckets_cut_by_a_segment_are_read_from_the_raw_values() {
+        let m = MINUTE_MS;
+        let plan = |start, end| AggPlan::new(0, 10 * m - 1, m, &[], Cuts { start, end });
+        let used = |plan: &AggPlan| -> Vec<i64> { (-1..11).filter(|i| plan.uses(i * m)).collect() };
+        // 桶の途中 [2m + 10s, 5m + 20s)。
+        let (start, end) = (2 * m + 10_000, 5 * m + 20_000);
+        let cut = plan(Some(start), Some(end));
+        assert_eq!(used(&cut), vec![3, 4]);
+        assert_eq!(
+            cut.raw_ranges(start, i128::from(end)),
+            vec![(start, 3 * m), (5 * m, end)]
+        );
+        assert!(cut.uses_any(start, end - 1));
+        // 桶の境ちょうど [2m, 5m)。
+        let cut = plan(Some(2 * m), Some(5 * m));
+        assert_eq!(used(&cut), vec![2, 3, 4]);
+        assert_eq!(cut.raw_ranges(2 * m, i128::from(5 * m)), vec![]);
+        assert!(cut.uses_any(2 * m, 5 * m - 1));
+        // 1 つの桶の中だけの区間は、全部を生の値で。
+        let cut = plan(Some(start), Some(start + 5));
+        assert_eq!(used(&cut), Vec::<i64>::new());
+        assert_eq!(
+            cut.raw_ranges(start, i128::from(start + 5)),
+            vec![(start, start + 5)]
+        );
+        assert!(!cut.uses_any(start, start + 4));
+        // 片側だけ切った区間のもう片側（元の端の桶）は集計のまま。
+        assert_eq!(used(&plan(Some(start), None)), vec![3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(used(&plan(None, Some(end))), vec![0, 1, 2, 3, 4]);
     }
 
     /// Day 1 from Parquet (5 rows x 1 tag = 5 values visited): a stream budget
@@ -1733,9 +1921,9 @@ mod tests {
         );
     }
 
-    /// Two overlapping sources merge into 7 rows x 1 tag: an overlap budget of
-    /// 7 reads them, 6 is [`TsQueryError::TooManyValues`] (from tstore and
-    /// from Parquet).
+    /// Two sources overlapping at T2..T4 merge 3 rows x 1 tag there: an overlap
+    /// budget of 3 reads them, 2 is [`TsQueryError::TooManyValues`] (from tstore
+    /// and from Parquet).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_overlap_merge_over_its_budget_is_an_error() {
         let dir = TempDir::new("archive-decimate-overlap-budget");
@@ -1745,7 +1933,7 @@ mod tests {
             overlap,
         };
         for label in ["tstore", "2 段目"] {
-            let ok = read(dir.path(), t(0), t(6), budgets(7)).await.unwrap();
+            let ok = read(dir.path(), t(0), t(6), budgets(3)).await.unwrap();
             assert_eq!(
                 ok.bins[0].tags,
                 vec![BinValue::Range {
@@ -1754,11 +1942,127 @@ mod tests {
                 }],
                 "{label}"
             );
-            let err = read(dir.path(), t(0), t(6), budgets(6)).await.unwrap_err();
+            let err = read(dir.path(), t(0), t(6), budgets(2)).await.unwrap_err();
             assert!(
-                matches!(err, TsQueryError::TooManyValues { max: 6 }),
+                matches!(err, TsQueryError::TooManyValues { max: 2 }),
                 "{label}: {err}"
             );
+            if label == "tstore" {
+                for name in &names {
+                    export(dir.path(), name, 1).await;
+                    remove_tstore_file(dir.path(), name);
+                }
+            }
+        }
+    }
+
+    /// 重なりがわずかな 2 つの元（`-001` が T0..T99、`-002` が T98..T197）: 突き合わせるのは重なる
+    /// 2 行 × 1 タグだけなので、予算 2 で間引き・統計・帳票の行が読め、1 なら
+    /// [`TsQueryError::TooManyValues`]（SQLite からも Parquet からも。値は予算によらない）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_overlapping_part_counts_against_the_overlap_budget() {
+        let dir = TempDir::new("archive-decimate-overlap-part-budget");
+        for (file, extra) in [(0, None), (1, Some(tag("x", None, 1)))] {
+            let mut tags = vec![tag("t1", None, 1)];
+            tags.extend(extra);
+            let nulls = tags.len() - 1;
+            let writer = open_writer(
+                dir.path(),
+                store_config(vec![group("g1", 1_000, tags)]),
+                clock_at(DAY1_START_MS + file * 60_000),
+            )
+            .await;
+            for i in 0..100 {
+                let mut values = vec![Some((1_000 * file + i) as f64)];
+                values.extend(vec![None; nulls]);
+                writer
+                    .append("g1", t(98 * file + i), &values)
+                    .await
+                    .unwrap();
+            }
+            writer.close().await.unwrap();
+        }
+        let names = tstore_names(dir.path());
+        assert_eq!(names.len(), 2, "{names:?}");
+        let root: Arc<dyn ArchiveDir> = PathDir::shared(dir.path());
+        let place = DataPlace::Path(dir.path().to_path_buf());
+        let keys = tag_keys(&["t1"]);
+        let budgets = |overlap| Budgets {
+            stream: STREAM_VALUE_BUDGET,
+            overlap,
+        };
+        let stats = async |fold, overlap| {
+            let (to_ms, bin_ms) = (t(197), 60_000);
+            read_binned_stats(
+                &place,
+                &root,
+                "g1",
+                &keys,
+                DAY1_START_MS,
+                to_ms,
+                bin_ms,
+                fold,
+                budgets(overlap),
+            )
+            .await
+            .map(|got| {
+                let slot = |acc: &Vec<SumAccumulator>| acc[0].map(|(min, max, n, _)| (min, max, n));
+                got.acc.iter().map(slot).collect::<Vec<_>>()
+            })
+        };
+        let rows = async |overlap| {
+            crate::rows::read_rows(
+                &place,
+                &root,
+                &Default::default(),
+                &Default::default(),
+                &tag_keys(&["g1"]),
+                &[crate::RowTag {
+                    tag_key: "t1".to_string(),
+                    integration: crate::Integration::None,
+                }],
+                &[crate::RowRange {
+                    start_ms: DAY1_START_MS,
+                    end_ms: DAY1_START_MS + HOUR_MS,
+                }],
+                0,
+                budgets(overlap),
+            )
+            .await
+            .map(|got| {
+                let rolled = got[0].rows[0].rolled.clone().unwrap();
+                (rolled.count, rolled.min, rolled.max)
+            })
+        };
+        for label in ["tstore", "2 段目"] {
+            let got = read(dir.path(), t(0), t(197), budgets(2)).await.unwrap();
+            assert_eq!(got.bins[0].tags, range(0.0, 1_099.0), "{label}");
+            for fold in [Fold::MinMax, Fold::Sums] {
+                assert_eq!(
+                    stats(fold, 2).await.unwrap(),
+                    [
+                        Some((0.0, 59.0, 60)),
+                        Some((60.0, 1_021.0, 60)),
+                        Some((1_022.0, 1_081.0, 60)),
+                        Some((1_082.0, 1_099.0, 18)),
+                    ],
+                    "{label} {fold:?}"
+                );
+            }
+            assert_eq!(rows(2).await.unwrap(), (198, 0.0, 1_099.0), "{label}");
+
+            let errors = [
+                read(dir.path(), t(0), t(197), budgets(1)).await.err(),
+                stats(Fold::MinMax, 1).await.err(),
+                stats(Fold::Sums, 1).await.err(),
+                rows(1).await.err(),
+            ];
+            for err in errors {
+                assert!(
+                    matches!(err, Some(TsQueryError::TooManyValues { max: 1 })),
+                    "{label}: {err:?}"
+                );
+            }
             if label == "tstore" {
                 for name in &names {
                     export(dir.path(), name, 1).await;

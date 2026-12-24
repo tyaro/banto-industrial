@@ -10,7 +10,8 @@ use std::path::Path;
 
 use banto_tarchive::{ArtifactKind, PathDir};
 use banto_tsquery::{
-    Integration, RowRange, RowTag, TagRows, TsQuery, TsQueryError, DEFAULT_MAX_RAW_ROWS,
+    BinValue, BinnedStats, Integration, RowRange, RowTag, TagRows, TsQuery, TsQueryError, UnitSpan,
+    DEFAULT_MAX_RAW_ROWS,
 };
 use banto_tstore::TagColumn;
 use common::archive::*;
@@ -979,6 +980,424 @@ async fn overlapping_sources_across_a_minute_boundary_match_the_merged_values() 
         let got = three_ways(tmp.path(), &["g1"], &tags, &rows, LOOKBACK_MS).await;
         assert!(got[0].prev_not_found);
         check_rows(&got[0], &samples, 10_000, tags[0].integration, false, None);
+    }
+}
+
+/// 重なりの区切りの試験の周期。
+const STEP: i64 = 10_000;
+
+/// 突き合わせた後の行の期待値: 時刻 → （勝った元の番号、タグの順の値）。
+type MergedRows = std::collections::BTreeMap<i64, (usize, [Option<f64>; 4])>;
+
+/// `v`（単位が元ごとに違う整数）・`c`（一周 1000）・`b`（bool）・`f`（2 進で割り切れない小数）の
+/// 元を `times` の順に書く（後ほど新しい。ファイルを分けるため `x<番号>` の列を足す）。7 行に 1 行は
+/// NULL の行。2 番目の元には `b` の列が無い。返すのは後から書かれた元の行をまるごと採った期待値。
+async fn write_sources(dir: &Path, times: &[Vec<i64>]) -> MergedRows {
+    let mut merged = MergedRows::new();
+    for (k, times) in times.iter().enumerate() {
+        let unit = ["MPa", "kPa", "bar"][k];
+        let has_bit = k != 1;
+        let mut columns = vec![
+            tag("v", Some(unit), 0),
+            tag("c", None, 0),
+            tag("f", None, 3),
+        ];
+        if has_bit {
+            columns.push(bit("b"));
+        }
+        columns.push(tag(&format!("x{k}"), None, 0));
+        let width = columns.len();
+        let config = store_config(vec![group("g1", STEP as u32, columns)]);
+        let clock = clock_at(DAY1_START_MS + k as i64 * MIN);
+        let writer = open_writer_with_large_buffer(dir, config, clock).await;
+        for (i, &ptime_ms) in times.iter().enumerate() {
+            let i = i as i64;
+            let some = |v: f64| (i % 7 != 3).then_some(v);
+            let v = some(((i * 37) % 101 - 50 + 1_000 * k as i64) as f64);
+            let c = some(((i * 7 + 400 * k as i64) % 1_000) as f64);
+            let b = some(f64::from(u8::from((i / 11) % 3 == k as i64))).filter(|_| has_bit);
+            let f = some((i % 97) as f64 * 0.1 + if i % 13 == 0 { 1.0e9 / 3.0 } else { 1.0 / 7.0 });
+            let mut row = vec![v, c, f];
+            if has_bit {
+                row.push(b);
+            }
+            row.resize(width, None);
+            writer.append("g1", ptime_ms, &row).await.unwrap();
+            merged.insert(ptime_ms, (k, [v, c, b, f]));
+        }
+        writer.close().await.unwrap();
+    }
+    assert_eq!(tstore_names(dir).len(), times.len());
+    merged
+}
+
+/// 重なりを区切った読みの、統計・min/max・間引きを期待値 `merged` から素朴に計算した値と比べる。
+/// 返すのは状態の間で（和のビットまで）比べるための結果。
+async fn check_bins(dir: &Path, merged: &MergedRows, label: &str) -> Vec<BinnedStats> {
+    const S: i64 = DAY1_START_MS;
+    let query = with_archive(dir);
+    let keys = tag_keys(&["v", "c", "b", "f"]);
+    // 1 つのタグの、`[lo, hi)` の値と単位。
+    let naive = |tag: usize, lo: i64, hi: i64| {
+        let mut values = Vec::new();
+        let mut units = std::collections::BTreeSet::new();
+        for (k, row) in merged.range(lo..hi).map(|(_, row)| row) {
+            if let Some(v) = row[tag] {
+                values.push(v);
+                units.insert((tag == 0).then_some(["MPa", "kPa", "bar"][*k].to_string()));
+            }
+        }
+        (values, units)
+    };
+    let range_of = |values: &[f64]| {
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (min, max)
+    };
+    let units_at = |spans: &[UnitSpan], t: i64| -> std::collections::BTreeSet<Option<String>> {
+        let here = spans.iter().filter(|s| s.from_ms <= t && t <= s.to_ms);
+        here.map(|s| s.unit.clone()).collect()
+    };
+    let mut out = Vec::new();
+    for (from_ms, to_ms, bin_ms) in [
+        (S, S + 6 * H - 1, H),
+        (S, S + 6 * H - 1, MIN),
+        (S + 30 * MIN, S + 5 * H + 17 * MIN + 23_000, 30 * MIN),
+        (S + 7_000, S + 5 * H + 12_345, 90_000),
+    ] {
+        for sums in [true, false] {
+            let got = if sums {
+                query
+                    .read_binned_stats("g1", &keys, from_ms, to_ms, bin_ms)
+                    .await
+            } else {
+                query
+                    .read_binned_min_max("g1", &keys, from_ms, to_ms, bin_ms)
+                    .await
+            }
+            .unwrap();
+            for bin in &got.bins {
+                let hi = (bin.ptime_ms + bin_ms).min(to_ms + 1);
+                for (tag, stat) in bin.tags.iter().enumerate() {
+                    let label = format!("{label}: {bin_ms} {} {tag} {sums}", bin.ptime_ms - S);
+                    let (values, units) = naive(tag, bin.ptime_ms, hi);
+                    let Some(stat) = stat else {
+                        assert!(values.is_empty(), "{label}");
+                        continue;
+                    };
+                    assert_eq!(stat.count as usize, values.len(), "{label}");
+                    assert_eq!((stat.min, stat.max), range_of(&values), "{label}");
+                    if sums && tag != 3 {
+                        assert_eq!(stat.sum, values.iter().sum::<f64>(), "{label}");
+                    }
+                    assert_eq!(
+                        units_at(&got.unit_spans[tag], bin.ptime_ms),
+                        units,
+                        "{label}"
+                    );
+                }
+            }
+            if sums {
+                out.push(got);
+            }
+        }
+    }
+    for (from_ms, to_ms, target_bins) in [
+        (S, S + 6 * H - 1, 6),
+        (S, S + 6 * H - 1, 360),
+        (S + 12 * MIN + 34_567, S + 5 * H + 17 * MIN + 23_000, 50),
+        (S + 12 * MIN + 34_567, S + 5 * H + 17 * MIN + 23_000, 700),
+    ] {
+        let got = query
+            .read_decimated("g1", &keys, from_ms, to_ms, target_bins)
+            .await
+            .unwrap();
+        assert!(got.bin_ms > STEP, "素通しでない");
+        for bin in &got.bins {
+            let hi = (bin.ptime_ms + got.bin_ms).min(to_ms + 1);
+            for (tag, value) in bin.tags.iter().enumerate() {
+                let label = format!("{label}: 間引き {} {} {tag}", got.bin_ms, bin.ptime_ms - S);
+                let (values, units) = naive(tag, bin.ptime_ms, hi);
+                let want = match range_of(&values) {
+                    _ if values.is_empty() => BinValue::Gap,
+                    (min, max) => BinValue::Range { min, max },
+                };
+                assert_eq!(*value, want, "{label}");
+                if !values.is_empty() {
+                    assert_eq!(
+                        units_at(&got.unit_spans[tag], bin.ptime_ms),
+                        units,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 重なる元は、覆う元の集合が変わる時刻で区切って読む（#1306）。切れ目が 1 分・1 時間の桶の途中・
+/// 境ちょうど、入れ子（中の元の前後が外の元）、3 つの連鎖、1 点の重なり、交互の時刻で、帳票の行・
+/// 統計・min/max・間引きが、後から書かれた元の行を採った値から素朴に計算した値と同じ。締める前・
+/// 最初の元だけ締めた混在・締めた後・SQLite を消した後で（小数の和のビットまで）同じ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_sources_split_into_segments_match_the_merged_values() {
+    const S: i64 = DAY1_START_MS;
+    // `[from, to]`（S からの ms）を 10 秒ごとに。`to` の時刻の行も必ず書く。
+    let every = |from: i64, to: i64| -> Vec<i64> {
+        let mut times: Vec<i64> = (0..=(to - from) / STEP)
+            .map(|i| S + from + i * STEP)
+            .collect();
+        if times.last() != Some(&(S + to)) {
+            times.push(S + to);
+        }
+        times
+    };
+    let (m, s) = (MIN, 1_000);
+    let layouts = [
+        (
+            "桶の途中",
+            vec![
+                every(0, 2 * H + 10 * m + 20 * s),
+                every(2 * H + 7 * m + 30 * s, 5 * H + 50 * s),
+            ],
+        ),
+        (
+            "1 時間の境ちょうど",
+            vec![every(0, 3 * H - 1), every(2 * H, 5 * H)],
+        ),
+        (
+            "1 分の境ちょうど",
+            vec![every(0, 2 * H + 45 * m - 1), every(2 * H + 15 * m, 5 * H)],
+        ),
+        (
+            "入れ子",
+            vec![
+                every(0, 6 * H - STEP),
+                every(2 * H + 13 * m + 20 * s, 3 * H + 41 * m + 10 * s),
+            ],
+        ),
+        (
+            "1 つの分の中の入れ子",
+            vec![
+                every(0, 6 * H - STEP),
+                every(2 * H + 13 * m + 20 * s, 2 * H + 13 * m + 40 * s),
+            ],
+        ),
+        (
+            "外の元が後から書かれた入れ子",
+            vec![
+                every(2 * H + 13 * m + 20 * s, 3 * H + 41 * m + 10 * s),
+                every(0, 6 * H - STEP),
+            ],
+        ),
+        // 2 時間 9 分に始まる窓では、前の元の範囲の始まりが SQLite（2 時間 15 分 20 秒の行）と
+        // 締めた元（印の範囲なので窓の頭）で違い、区切る時刻も違う。
+        (
+            "窓の中で行が遅れて始まる前の元",
+            vec![
+                [
+                    every(H, H + 50 * m),
+                    every(2 * H + 15 * m + 20 * s, 3 * H + 20 * s),
+                ]
+                .concat(),
+                every(0, 6 * H - STEP),
+            ],
+        ),
+        (
+            "3 つの連鎖",
+            vec![
+                every(0, 2 * H + 10 * m),
+                every(2 * H + 40 * s, 4 * H + 30 * m),
+                every(4 * H + 10 * m + 10 * s, 6 * H - STEP),
+            ],
+        ),
+        (
+            "1 点の重なり",
+            vec![every(0, 2 * H + 20 * s), every(2 * H + 20 * s, 5 * H)],
+        ),
+        (
+            "交互の時刻",
+            vec![
+                every(0, 2 * H + 10 * m),
+                every(2 * H - 5 * m + 5 * s, 4 * H + 5 * s),
+            ],
+        ),
+    ];
+    let tags = [
+        RowTag {
+            tag_key: "v".to_string(),
+            integration: Integration::Rate { unit_ms: STEP },
+        },
+        ring("c", 1000.0),
+        plain("b"),
+        RowTag {
+            tag_key: "f".to_string(),
+            integration: Integration::Rate { unit_ms: H },
+        },
+    ];
+    let half = 30 * m;
+    let row_sets = [
+        hours(S, 6),
+        vec![
+            row(S + half, S + 2 * H + half),
+            row(S + 2 * H + half, S + 3 * H + 17 * m),
+            row(S + 4 * H, S + 5 * H + half),
+        ],
+        // 重なりの途中で始まる窓。
+        vec![
+            row(S + 2 * H + 9 * m, S + 2 * H + 30 * m),
+            row(S + 3 * H, S + 4 * H),
+        ],
+    ];
+    for (label, times) in &layouts {
+        let tmp = TempDir::new("rows-segments");
+        let merged = write_sources(tmp.path(), times).await;
+        let raw = with_archive(tmp.path())
+            .read_range("g1", &tag_keys(&["v", "c", "b", "f"]), S, S + 6 * H, None)
+            .await
+            .unwrap();
+        let raw: Vec<_> = raw
+            .rows
+            .into_iter()
+            .map(|r| (r.ptime_ms, r.values))
+            .collect();
+        let want: Vec<_> = merged.iter().map(|(t, r)| (*t, r.1.to_vec())).collect();
+        assert_eq!(raw, want, "{label}: 期待値は `read_range` の行と同じ");
+        let samples: Vec<Samples> = (0..4)
+            .map(|tag| {
+                let values = merged.iter().filter_map(|(t, r)| Some((*t, r.1[tag]?)));
+                values.collect()
+            })
+            .collect();
+
+        let names = tstore_names(tmp.path());
+        let mut first = None;
+        for state in [
+            "締める前",
+            "最初の元だけ締めた",
+            "締めた後",
+            "SQLite を消した後",
+        ] {
+            match state {
+                "最初の元だけ締めた" => {
+                    export(tmp.path(), &names[0], 1).await;
+                    remove_tstore_file(tmp.path(), &names[0]);
+                }
+                "締めた後" => {
+                    for name in &names[1..] {
+                        export(tmp.path(), name, 1).await;
+                    }
+                }
+                "SQLite を消した後" => {
+                    for name in &names[1..] {
+                        remove_tstore_file(tmp.path(), name);
+                    }
+                }
+                _ => {}
+            }
+            let label = format!("{label}・{state}");
+            let mut all_rows = Vec::new();
+            for rows in &row_sets {
+                let got = read(tmp.path(), &["g1"], &tags, rows, DAY_MS)
+                    .await
+                    .unwrap();
+                let start = rows[0].start_ms;
+                let prev = samples[1].iter().rfind(|(p, _)| *p < start).map(|p| p.1);
+                assert_eq!(got[1].prev.as_ref().map(|p| p.value), prev, "{label}");
+                for t in 0..3 {
+                    let prev = prev.filter(|_| t == 1);
+                    check_rows(
+                        &got[t],
+                        &samples[t],
+                        STEP,
+                        tags[t].integration,
+                        t == 2,
+                        prev,
+                    );
+                }
+                // 単位は値を採った元のもの。
+                for (ptime_ms, (k, values)) in &merged {
+                    let inside = rows
+                        .iter()
+                        .any(|r| r.start_ms <= *ptime_ms && *ptime_ms < r.end_ms);
+                    if inside && values[0].is_some() {
+                        let unit = ["MPa", "kPa", "bar"][*k];
+                        let mut spans = got[0].unit_spans.iter();
+                        assert!(
+                            spans.any(|s| s.from_ms <= *ptime_ms
+                                && *ptime_ms <= s.to_ms
+                                && s.unit.as_deref() == Some(unit)),
+                            "{label}: {ptime_ms} {unit}"
+                        );
+                    }
+                }
+                all_rows.push(got);
+            }
+            let bins = check_bins(tmp.path(), &merged, &label).await;
+            match &first {
+                None => first = Some((all_rows, bins)),
+                Some((rows, stats)) => {
+                    assert_eq!(rows, &all_rows, "{label}: 帳票の行");
+                    assert_eq!(stats, &bins, "{label}: 統計");
+                }
+            }
+        }
+    }
+}
+
+/// 重なる元の組でも、読めない元（欠測）が隠しうる行の誤りは変わらない: 欠測が 1 つの元だけの区間に
+/// 掛かれば誤り、欠測より後に書かれた元の行が勝っている重なりの中だけなら誤りにせず `unreadable` に
+/// 出る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gap_over_a_segment_is_an_error_only_if_it_hides_a_row() {
+    const S: i64 = DAY1_START_MS;
+    let every = |from: i64, to: i64| -> Vec<i64> {
+        (from / STEP..=to / STEP).map(|i| S + i * STEP).collect()
+    };
+    let keys = tag_keys(&["v"]);
+    for (gap, hides) in [
+        // 重なり [2h, 3h] の中（後の元の行が勝つ）。
+        ((2 * H + 10 * MIN, 2 * H + 20 * MIN), false),
+        // 前の元だけの区間から重なりへ掛かる。
+        ((2 * H - 10 * MIN, 2 * H + 10 * MIN), true),
+        // 前の元だけの区間の中。
+        ((H + 10 * MIN, H + 20 * MIN), true),
+    ] {
+        let tmp = TempDir::new("rows-segment-gap");
+        let sources = [every(0, 3 * H), every(gap.0, gap.1), every(2 * H, 4 * H)];
+        write_sources(tmp.path(), &sources).await;
+        let names = tstore_names(tmp.path());
+        make_missing(tmp.path(), &names[1]).await;
+        for state in ["締める前", "SQLite を消した後"] {
+            if state != "締める前" {
+                for name in [&names[0], &names[2]] {
+                    export(tmp.path(), name, 1).await;
+                    remove_tstore_file(tmp.path(), name);
+                }
+            }
+            let query = with_archive(tmp.path());
+            let to_ms = S + 5 * H - 1;
+            let rows = read(tmp.path(), &["g1"], &[plain("v")], &hours(S, 5), 0).await;
+            let stats = query.read_binned_stats("g1", &keys, S, to_ms, H).await;
+            let min_max = query.read_binned_min_max("g1", &keys, S, to_ms, H).await;
+            let decimated = query.read_decimated("g1", &keys, S, to_ms, 5).await;
+            if hides {
+                let errors = [rows.err(), stats.err(), min_max.err(), decimated.err()];
+                for err in errors {
+                    assert!(
+                        matches!(&err, Some(TsQueryError::Archive { message, .. })
+                            if message.contains("確かめられません")),
+                        "{state} {gap:?}: {err:?}"
+                    );
+                }
+            } else {
+                assert_eq!(rows.unwrap()[0].unreadable.len(), 1, "{state}");
+                assert_eq!(stats.unwrap().gaps.len(), 1, "{state}");
+                assert_eq!(min_max.unwrap().gaps.len(), 1, "{state}");
+                assert_eq!(decimated.unwrap().gaps.len(), 1, "{state}");
+            }
+        }
     }
 }
 
