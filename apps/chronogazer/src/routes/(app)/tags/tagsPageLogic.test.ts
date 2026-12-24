@@ -24,6 +24,7 @@ import {
 	configExclusionsView,
 	coverageReloadStarted,
 	coverageReloadSettled,
+	addressHelpForGroup,
 	buildTagInput,
 	connectionOptionLabel,
 	tagDataTypeOptions,
@@ -44,7 +45,12 @@ import {
 	type ListSectionView,
 	type CreateFormGate
 } from './tagsPageLogic';
-import type { Tag } from '#lib/banto/tagRegistryAdmin.js';
+import type {
+	CollectionGroup,
+	DriverInfo,
+	PlcConnection,
+	Tag
+} from '#lib/banto/tagRegistryAdmin.js';
 
 // --- A: isSaveStillCurrent / runGuardedSave --------------------------------
 
@@ -809,5 +815,43 @@ describe('積算の設定のフォーム', () => {
 		expect(integrationUnsupported('bool')).toBe(true);
 		expect(integrationUnsupported('string')).toBe(true);
 		expect(integrationUnsupported('f32')).toBe(false);
+	});
+});
+
+describe('addressHelpForGroup', () => {
+	// 引くのに使う項目だけを持つ。
+	const groups = [
+		{ id: 1, plcConnectionId: 10 },
+		{ id: 2, plcConnectionId: 99 }
+	] as CollectionGroup[];
+	const connections = [{ id: 10, protocol: 'opcua' }] as PlcConnection[];
+	const drivers = [
+		{ id: 'opcua', displayName: 'OPC UA', addressHelp: '1行目\n2行目' }
+	] as DriverInfo[];
+
+	it('グループ→接続→ドライバと一致すれば、ドライバ名と説明を返す（値が文字列でも）', () => {
+		const expected = { driverName: 'OPC UA', text: '1行目\n2行目' };
+		expect(addressHelpForGroup(1, groups, connections, drivers)).toEqual(expected);
+		expect(addressHelpForGroup('1', groups, connections, drivers)).toEqual(expected);
+	});
+
+	it('グループ未選択なら null', () => {
+		expect(addressHelpForGroup('', groups, connections, drivers)).toBeNull();
+		expect(addressHelpForGroup(undefined, groups, connections, drivers)).toBeNull();
+	});
+
+	it('接続が引けなければ null', () => {
+		expect(addressHelpForGroup(2, groups, connections, drivers)).toBeNull();
+	});
+
+	it('一覧が null（未読込・読込失敗）なら null', () => {
+		expect(addressHelpForGroup(1, null, connections, drivers)).toBeNull();
+		expect(addressHelpForGroup(1, groups, null, drivers)).toBeNull();
+		expect(addressHelpForGroup(1, groups, connections, null)).toBeNull();
+	});
+
+	it('説明が空なら null', () => {
+		const empty = [{ ...drivers[0], addressHelp: '' }];
+		expect(addressHelpForGroup(1, groups, connections, empty)).toBeNull();
 	});
 });

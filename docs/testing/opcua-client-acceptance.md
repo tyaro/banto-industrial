@@ -24,7 +24,7 @@ ChronoGazer では UaAnsiCServer からの読取りも実機で確認済み（#1
 | 6 分割書込み中の切断 | 応答済み・結果不明・未送信を区別。自動再送なし。再接続後の新規書込みは成功（§3）                                                                                 |
 | 7 依存検査・CI       | cargo-deny の advisories・bans・licenses・sources が合格。CI は PR で確認                                                                                        |
 
-- `nsu=` の URI の書き方（`;` は `%3B`、`%` は `%25`）は、ドライバの説明文にあり、Hub の画面に出る。**ChronoGazer のアドレスの欄には、NodeId の例も書き方も無い**。
+- `nsu=` の URI の書き方（`;` は `%3B`、`%` は `%25`）は、ドライバの説明文にあり、Hub の画面に出る。ChronoGazer もタグの追加・編集の画面に、この説明文（NodeId の例と書き方）を出す。
 
 ## 3. 切断直後の書込み結果
 
