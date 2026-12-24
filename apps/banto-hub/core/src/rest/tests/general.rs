@@ -1424,3 +1424,89 @@ async fn commit_catalog_and_notify_removes_a_session_once_the_last_group_is_disa
 
     controller.stop().await;
 }
+
+/// `GET /api/collection/timing`: 止まっていれば空、収集中はグループごとの行、
+/// レジストリから消えた（未適用の）グループは名前と接続が `null` で残る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_timing_reports_the_running_groups() {
+    let env = test_env().await;
+    let path = "/api/collection/timing";
+    let (status, _) = admin_get(&env.router, path, "no-such-token").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = admin_get(&env.router, path, &env.viewer_token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "running": false, "groups": [] }));
+
+    let (status, conn) = admin_post(
+        &env.router,
+        "/api/plc-connections",
+        &env.admin_token,
+        json!({"protocol":"modbus-tcp","name":"line1","enabled":true,
+            "settings":{"host":"127.0.0.1","port":15101}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conn:?}");
+    let (status, group) = admin_post(
+        &env.router,
+        "/api/collection-groups",
+        &env.admin_token,
+        json!({"name":"fast","plcConnectionId":conn["id"],"periodMs":100,"enabled":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{group:?}");
+    let (status, tag) = admin_post(
+        &env.router,
+        "/api/tags",
+        &env.admin_token,
+        json!({"name":"temp01","collectionGroupId":group["id"],"address":"40001",
+            "dataType":"i16","enabled":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tag:?}");
+    let controller = CollectionController::new(env.manager.clone());
+    controller.start(RunMode::AllSimulation).await.unwrap();
+
+    let body = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (status, body) = admin_get(&env.router, path, &env.admin_token).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if body["groups"][0]["recorded"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+            {
+                break body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a tick is recorded");
+    assert_eq!(body["running"], true, "{body}");
+    assert_eq!(body["groups"].as_array().unwrap().len(), 1, "{body}");
+    let row = &body["groups"][0];
+    assert_eq!(row["groupId"], group["id"]);
+    assert_eq!(row["groupName"], "fast");
+    assert_eq!(row["connectionId"], conn["id"]);
+    assert_eq!(row["connectionName"], "line1");
+    assert_eq!(row["periodMs"], 100);
+    assert_eq!(row["lateThresholdMs"], 50);
+    for field in ["lastLateMs", "maxLateMs", "overCount", "skipped"] {
+        assert!(row[field].is_u64(), "{field}: {body}");
+    }
+
+    // レジストリだけを直接消す（収集へは適用しない）。
+    for sql in ["DELETE FROM tags", "DELETE FROM collection_groups"] {
+        sqlx::query(sql).execute(&env.pool).await.unwrap();
+    }
+    let (_, body) = admin_get(&env.router, path, &env.admin_token).await;
+    let row = &body["groups"][0];
+    assert_eq!(row["groupId"], group["id"], "{body}");
+    assert_eq!(row["groupName"], serde_json::Value::Null);
+    assert_eq!(row["connectionId"], serde_json::Value::Null);
+    assert_eq!(row["connectionName"], serde_json::Value::Null);
+    assert_eq!(row["periodMs"], 100);
+
+    env.manager.shutdown().await;
+    let (_, body) = admin_get(&env.router, path, &env.admin_token).await;
+    assert_eq!(body, json!({ "running": false, "groups": [] }));
+}

@@ -25,6 +25,17 @@ describe('buildKeyNames / resolveKeyLabel（キー → 名前、#383 P5）', () 
 		expect(resolveKeyLabel('tag:100', names)).toBe('炉温');
 	});
 
+	it('グループのキーは名前に、接続が分かれば接続の名前も引ける', () => {
+		const withConnection = buildKeyNames({
+			connections: [{ id: 1, name: 'PLC1' }],
+			groups: [{ id: 10, name: '温度', plcConnectionId: 1 }],
+			tags: []
+		});
+		expect(resolveKeyLabel('grp:10', withConnection)).toBe('温度');
+		expect(resolveKeyLabel('grp-conn:10', withConnection)).toBe('PLC1');
+		expect(resolveKeyLabel('grp:99', withConnection)).toBe('grp:99');
+	});
+
 	it('別のグループに同名のタグがあるときだけ、グループ名で区別する', () => {
 		expect(resolveKeyLabel('tag:101', names)).toBe('共通（温度）');
 		expect(resolveKeyLabel('tag:102', names)).toBe('共通（圧力）');

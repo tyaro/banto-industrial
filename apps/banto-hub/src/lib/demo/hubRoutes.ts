@@ -19,7 +19,7 @@ import type { ListParams, ListResult } from '@banto/admin-core';
 import type { PublicationSettings } from '#lib/banto/groupPublication.js';
 import type { HeartbeatEntry } from '#lib/banto/heartbeat.js';
 import type { LocalAdminStatus } from '#lib/banto/localAdmin.js';
-import type { RawStatusResponse } from '#lib/banto/hubStatus.js';
+import type { CollectionTimingResponse, RawStatusResponse } from '#lib/banto/hubStatus.js';
 import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
 import type { PendingChange } from '#lib/banto/pendingChangesAdmin.js';
 import type { AdminWriteTarget } from '#lib/banto/tagWrite.js';
@@ -62,6 +62,27 @@ function statusOf(registry: HubRegistry): RawStatusResponse {
 		dbSource: [],
 		ingest: [],
 		sink: { sidecar: { state: 'unknown', lastSeenAt: null }, groups: [] }
+	};
+}
+
+/** `GET /api/collection/timing` の模擬（収集は動いていて、遅れは無い）。 */
+function collectionTimingOf(registry: HubRegistry): CollectionTimingResponse {
+	return {
+		running: true,
+		groups: registry.groups.map((group) => ({
+			groupId: group.id,
+			groupName: group.name,
+			connectionId: group.plcConnectionId,
+			connectionName:
+				registry.connections.find((c) => c.id === group.plcConnectionId)?.name ?? null,
+			periodMs: group.periodMs,
+			lateThresholdMs: Math.min(Math.floor(group.periodMs / 2), 500),
+			recorded: 0,
+			lastLateMs: 0,
+			maxLateMs: 0,
+			overCount: 0,
+			skipped: 0
+		}))
 	};
 }
 
@@ -246,6 +267,11 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		{ method: 'GET', path: '/api/pending-changes', handle: () => json(pendingChanges) },
 		{ method: 'GET', path: '/api/local-admin/status', handle: () => json(localAdmin) },
 		{ method: 'GET', path: '/api/status', handle: () => json(statusOf(registry)) },
+		{
+			method: 'GET',
+			path: '/api/collection/timing',
+			handle: () => json(collectionTimingOf(registry))
+		},
 		{ method: 'GET', path: '/api/heartbeats', handle: () => json(heartbeatsOf(registry)) },
 		{ method: 'GET', path: '/api/tag-catalog', handle: () => json(registry.catalog()) },
 		// 下のログのパネルの取得。デモには記録が無いので空を返す（cursor 等は受け流す）。

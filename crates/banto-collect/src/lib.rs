@@ -100,7 +100,7 @@ pub use client::{
     broker_client_factory, BrokerReadClient, ClientFactory, CollectClient, ReadBatch,
     ReadBatchDetailed, BROKER_RECONNECT_GRACE,
 };
-pub use collector::{ApplyReport, Collector, CollectorOptions};
+pub use collector::{ApplyReport, Collector, CollectorOptions, TimingHandle};
 pub use config::{
     build_config, build_config_from, build_config_from_with_registry, build_config_lenient_from,
     build_config_lenient_with_thresholds, config_exclusions, connections_with_collected_groups,

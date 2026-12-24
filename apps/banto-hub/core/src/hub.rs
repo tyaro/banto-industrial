@@ -220,7 +220,7 @@ use banto_broker::{BrokerConnectionStatus, BrokerError, BrokerHandle, ReadOnlyHa
 use banto_collect::{
     connections_with_collected_groups, ApplyReport, CollectEvent, Collector, CollectorOptions,
     ConnectionStatus, CurrentReading, CurrentSample, CurrentValuesHandle, EventSink,
-    ExternalSource, Quality, RegistrySnapshot,
+    ExternalSource, Quality, RegistrySnapshot, TimingHandle,
 };
 use banto_core::ListParams;
 use banto_tags::{CollectionGroupService, PlcConnection, PlcConnectionService, TagService};
@@ -1021,6 +1021,9 @@ struct Inner {
     /// is safe: the handle's identity never changes across an `apply_config`
     /// call on the same `Collector`).
     current: Option<CurrentValuesHandle>,
+    /// The running collector's punctuality counters, cached, set and cleared
+    /// together with `current` for the same reason.
+    timing: Option<TimingHandle>,
     /// The most recent `apply_config` call's report, or `None` if the last
     /// successful rebuild did not go through `apply_config` (a fresh
     /// `Collector` start, or a transition to the empty state - see
@@ -1344,6 +1347,7 @@ impl CollectorManager {
                 running_revision: 0,
                 last_error: None,
                 current: None,
+                timing: None,
                 last_apply: None,
                 applied_runtime: RegistrySnapshot::default(),
                 applied_registry: RegistrySnapshot::default(),
@@ -2679,6 +2683,7 @@ impl CollectorManager {
             {
                 let mut inner = self.inner.lock().expect("hub state lock poisoned");
                 inner.current = None;
+                inner.timing = None;
                 inner.last_apply = None;
                 inner.last_error = None;
                 // #341 レビュー対応: この分岐も「適用に成功した」状態なので
@@ -2694,14 +2699,18 @@ impl CollectorManager {
 
         let factory = banto_collect::broker_client_factory(Arc::new(broker_handles));
         let mut collector_guard = self.collector.lock().await;
-        let commit: Result<(Option<ApplyReport>, CurrentValuesHandle), String> =
+        let commit: Result<(Option<ApplyReport>, CurrentValuesHandle, TimingHandle), String> =
             if let Some(message) = self.take_injected_apply_failure() {
                 // テスト専用の注入（`Self::fail_next_apply`）。セッション同期は
                 // 既に走っているので、下のロールバック経路もそのまま通る。
                 Err(message)
             } else if let Some(collector) = collector_guard.as_mut() {
                 match collector.apply_config(config, factory).await {
-                    Ok(report) => Ok((Some(report), collector.current_values())),
+                    Ok(report) => Ok((
+                        Some(report),
+                        collector.current_values(),
+                        collector.timing_handle(),
+                    )),
                     Err(err) => Err(err.to_string()),
                 }
             } else {
@@ -2721,15 +2730,16 @@ impl CollectorManager {
                 {
                     Ok(collector) => {
                         let handle = collector.current_values();
+                        let timing = collector.timing_handle();
                         *collector_guard = Some(collector);
-                        Ok((None, handle))
+                        Ok((None, handle, timing))
                     }
                     Err(err) => Err(err.to_string()),
                 }
             };
         drop(collector_guard);
-        let (apply_report, current_handle) = match commit {
-            Ok(pair) => pair,
+        let (apply_report, current_handle, timing_handle) = match commit {
+            Ok(handles) => handles,
             Err(message) => {
                 // #341 レビュー対応（2026-09-14、このメソッドの doc comment
                 // 「失敗時のロールバック」）: collector 側が失敗した時点で、
@@ -2744,6 +2754,7 @@ impl CollectorManager {
         {
             let mut inner = self.inner.lock().expect("hub state lock poisoned");
             inner.current = Some(current_handle);
+            inner.timing = Some(timing_handle);
             inner.last_apply = apply_report;
             inner.last_error = None;
             // #341 レビュー対応: 次に失敗したときの戻し先はこの構成。
@@ -2789,6 +2800,17 @@ impl CollectorManager {
             .lock()
             .expect("hub state lock poisoned")
             .current
+            .clone()
+    }
+
+    /// The running collector's punctuality counters, or `None` while nothing
+    /// is collecting. Synchronous and not read through [`Self::collector`],
+    /// like [`Self::current_values`].
+    pub fn timing_handle(&self) -> Option<TimingHandle> {
+        self.inner
+            .lock()
+            .expect("hub state lock poisoned")
+            .timing
             .clone()
     }
 
@@ -2858,6 +2880,7 @@ impl CollectorManager {
         }
         let mut inner = self.inner.lock().expect("hub state lock poisoned");
         inner.current = None;
+        inner.timing = None;
         inner.last_apply = None;
     }
 

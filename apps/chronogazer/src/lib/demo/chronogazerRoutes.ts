@@ -225,6 +225,12 @@ export function createChronoGazerRoutes(
 				return json(values);
 			}
 		},
+		// `/settings/collect` の収集の遅れ。デモは収集を動かさない。
+		{
+			method: 'GET',
+			path: '/api/collect/timing',
+			handle: () => json({ state: 'notRunning' })
+		},
 		// `/monitor` が最初のグループで読む。
 		{
 			method: 'GET',

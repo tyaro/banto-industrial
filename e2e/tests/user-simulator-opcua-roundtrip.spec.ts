@@ -345,6 +345,12 @@ test.describe.serial('chronogazer OPC UA 模擬サーバー相手の収集の一
 		await expect(row).toContainText('接続中', { timeout: 20_000 });
 		await expect(row).not.toContainText('再接続中');
 
+		// 収集の遅れの表に、動いているグループの行が接続の名前と周期付きで出る。
+		const timingRow = page.locator('table.collect-timing tbody tr');
+		await expect(timingRow).toHaveCount(1);
+		await expect(timingRow).toContainText(CONNECTION_NAME);
+		await expect(timingRow).toContainText(/\d+ ms/);
+
 		// 値は good で届き、模擬サーバーが 1 秒ごとに +1 するので、後の読み出しは
 		// 最初に good で読めた値より大きくなる。
 		let first: number | undefined;

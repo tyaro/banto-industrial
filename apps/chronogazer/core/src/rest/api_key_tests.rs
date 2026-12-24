@@ -155,6 +155,7 @@ async fn a_read_key_reads_config_and_collect_state_without_the_csrf_header() {
         "/api/collect",
         "/api/collect/values",
         "/api/collect/connections",
+        "/api/collect/timing",
         "/api/collect/events",
     ] {
         let (status, body) = fx.send(key_req("GET", path, &key, None)).await;

@@ -247,7 +247,11 @@ pub(crate) type TimingMap = Arc<RwLock<HashMap<String, GroupTiming>>>;
 pub(crate) fn reset_timing(timing: &TimingMap, plan: &ConnectionPlan) {
     let mut map = timing.write().expect("timing map lock poisoned");
     for group in &plan.groups {
-        map.insert(group.key.clone(), GroupTiming::default());
+        let fresh = GroupTiming {
+            period_ms: u64::from(group.period_ms),
+            ..GroupTiming::default()
+        };
+        map.insert(group.key.clone(), fresh);
     }
 }
 

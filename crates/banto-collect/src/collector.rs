@@ -294,6 +294,20 @@ pub struct ApplyReport {
     pub writer_rotated: bool,
 }
 
+/// Shared read access to a [`Collector`]'s punctuality counters
+/// ([`Collector::timing_handle`]).
+#[derive(Debug, Clone)]
+pub struct TimingHandle {
+    map: TimingMap,
+}
+
+impl TimingHandle {
+    /// The counters by group key, at this moment.
+    pub fn snapshot(&self) -> HashMap<String, GroupTiming> {
+        self.map.read().expect("timing map lock poisoned").clone()
+    }
+}
+
 /// A running collection engine. Self-driving after [`Collector::start_with_client_factory`]
 /// (recorder-requirements.md §4: runs independently of the UI); hold it for
 /// the process lifetime and call [`Collector::stop`] to shut down cleanly.
@@ -748,10 +762,17 @@ impl Collector {
     /// [`Collector::apply_config`] replaces the connection; a group no longer
     /// in the config is dropped.
     pub fn timing(&self) -> HashMap<String, GroupTiming> {
-        self.timing
-            .read()
-            .expect("timing map lock poisoned")
-            .clone()
+        self.timing_handle().snapshot()
+    }
+
+    /// A handle onto [`Self::timing`]'s counters that does not borrow the
+    /// collector, for a reader that must not wait for `apply_config`. It stays
+    /// the same across `apply_config`; after [`Collector::stop`] it keeps the
+    /// last numbers.
+    pub fn timing_handle(&self) -> TimingHandle {
+        TimingHandle {
+            map: Arc::clone(&self.timing),
+        }
     }
 
     /// Subscribe a live event consumer (UI feed). Each subscriber sees events
@@ -1355,7 +1376,10 @@ mod tests {
         let dir = TempDir::new();
         let (mut collector, factory, mut live) =
             start_slow(&dir, one_tag_config(), Duration::from_millis(70)).await;
+        let one_tag_period_ms = u64::from(one_tag_config().connections[0].groups[0].period_ms);
         assert!(collector.timing().contains_key("grp:1"), "known from start");
+        let handle = collector.timing_handle();
+        assert_eq!(handle.snapshot()["grp:1"].period_ms, one_tag_period_ms);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while collector.timing()["grp:1"].over_count < 5 {
@@ -1376,6 +1400,7 @@ mod tests {
             .await
             .expect("replace");
         assert!(collector.timing()["grp:1"].recorded <= 1);
+        assert_eq!(handle.snapshot()["grp:1"].period_ms, 60_000);
 
         let kinds: Vec<(EventKind, Option<String>)> = std::iter::from_fn(|| live.try_recv().ok())
             .filter(|e| {
@@ -1414,7 +1439,9 @@ mod tests {
             .await
             .expect("empty");
         assert!(collector.timing().is_empty());
+        assert!(handle.snapshot().is_empty());
         collector.stop().await.expect("stop");
+        assert!(handle.snapshot().is_empty(), "readable after the stop");
     }
 
     /// A stop does not wait for the next tick, however far away it is.

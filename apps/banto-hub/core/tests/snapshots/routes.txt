@@ -17,6 +17,7 @@ GET /api/auth/status
 GET /api/collection-groups
 GET /api/collection-groups/{id}
 GET /api/collection-groups/{id}/publication
+GET /api/collection/timing
 GET /api/db-command-acceptance
 GET /api/db-keys
 GET /api/db-resources

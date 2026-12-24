@@ -563,6 +563,37 @@ export async function getHubStatus(signal?: AbortSignal): Promise<StatusResponse
 	return fromRawStatus(raw);
 }
 
+/** `GET /api/collection/timing` のグループ 1 件分。値はその接続の収集を始めてからのもの。 */
+export interface CollectionTimingGroup {
+	groupId: number;
+	groupName: string | null;
+	connectionId: number | null;
+	connectionName: string | null;
+	periodMs: number;
+	/** 「遅れた」と数える境界（周期の半分と 500 ms の短い方）。 */
+	lateThresholdMs: number;
+	/** 処理した回数（切断中なども含む）。 */
+	recorded: number;
+	/** 予定の時刻から読み始めるまでの遅れ。 */
+	lastLateMs: number;
+	maxLateMs: number;
+	/** 境界を超えた回数。 */
+	overCount: number;
+	/** 遅れで記録できなかった（欠測にした）回数。 */
+	skipped: number;
+}
+
+export interface CollectionTimingResponse {
+	running: boolean;
+	/** 並びはサーバーが決める。 */
+	groups: CollectionTimingGroup[];
+}
+
+/** 収集グループごとの収集の遅れ。 */
+export async function getCollectionTiming(signal?: AbortSignal): Promise<CollectionTimingResponse> {
+	return httpGet<CollectionTimingResponse>('/api/collection/timing', signal);
+}
+
 /** 全タグの現在値スナップショット（`?tags=` 省略 = 全件）。 */
 export async function getHubValues(): Promise<ValuesResponse> {
 	return httpGet<ValuesResponse>('/api/values');

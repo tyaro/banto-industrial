@@ -84,6 +84,9 @@ test.describe.serial('chronogazer 収集の設定カテゴリ（R1-C の C-3b）
 		// 走っていないときに接続の表（見出し）は出さない。
 		await expect(page.getByRole('columnheader', { name: '状態' })).toHaveCount(0);
 
+		await expect(page.getByRole('heading', { level: 3, name: '収集の遅れ' })).toBeVisible();
+		await expect(page.getByText('収集が動いていないため、収集の遅れはありません。')).toBeVisible();
+
 		for (const label of ACTION_LABELS) {
 			await expect(page.getByRole('button', { name: label })).toBeVisible();
 		}

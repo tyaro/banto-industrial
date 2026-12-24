@@ -154,6 +154,11 @@ test.describe.serial('banto-hub pending apply/cancel', () => {
 		await page.goto('/status');
 		await expect(page.getByRole('heading', { level: 2, name: 'Pending changes' })).toBeVisible();
 
+		// 収集中の「収集の遅れ」: 見出しと表が出る。
+		const timing = page.getByTestId('collection-timing');
+		await expect(timing.getByRole('heading', { level: 2, name: '収集の遅れ' })).toBeVisible();
+		await expect(timing.getByRole('columnheader', { name: '記録できなかった回数' })).toBeVisible();
+
 		const row = page.locator('tbody tr', { hasText: `#${pendingId}` });
 		await expect(row).toBeVisible();
 		await row.getByRole('button', { name: '適用' }).click();
