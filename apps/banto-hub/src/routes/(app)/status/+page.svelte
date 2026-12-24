@@ -80,6 +80,18 @@
 		statusFailureToast
 	} from '#lib/banto/runControlView.js';
 	import { PAUSE_NOTE } from '#lib/banto/hostSwitchGate.js';
+	import { onMount } from 'svelte';
+	import { getCollectionTiming, type CollectionTimingResponse } from '#lib/banto/hubStatus.js';
+	import {
+		TIMING_EXPLANATION,
+		timingConnectionLabel,
+		timingGroupLabel,
+		timingSeverity,
+		timingSeverityLabel,
+		timingStaleNote,
+		timingView
+	} from '#lib/banto/collectionTimingView.js';
+	import { createSerialPoller } from '#lib/banto/serialPoller.js';
 	import {
 		describeInvokeError,
 		isLocalShell,
@@ -242,6 +254,28 @@
 		void pollPending();
 		const timer = setInterval(() => void pollPending(), POLL_INTERVAL_MS);
 		return () => clearInterval(timer);
+	});
+
+	// 収集の遅れ。読めなかったときは前の値を残し、いつの値かを添える。
+	let timing = $state<CollectionTimingResponse | null>(null);
+	let timingReadAt = $state<number | null>(null);
+	let timingFailed = $state(false);
+	const timingState = $derived(timingView(timing, timingFailed));
+
+	onMount(() => {
+		const poller = createSerialPoller({
+			intervalMs: POLL_INTERVAL_MS,
+			run: (signal) => getCollectionTiming(signal),
+			onResult: (value) => {
+				timing = value;
+				timingReadAt = Date.now();
+				timingFailed = false;
+			},
+			onError: () => {
+				timingFailed = true;
+			}
+		});
+		return () => poller.stop();
 	});
 
 	function pendingStateLabel(state: PendingChange['state']): string {
@@ -592,6 +626,53 @@
 					</tbody>
 				</table>
 			{/if}
+		{/if}
+	</section>
+
+	<section data-testid="collection-timing">
+		<h2>収集の遅れ</h2>
+		<p class="note">{TIMING_EXPLANATION}</p>
+		{#if timingFailed && timing}
+			<p class="note poll-stale" role="status">{timingStaleNote(timingReadAt)}</p>
+		{/if}
+		{#if timingState === 'loading'}
+			<p class="note">読み込み中…</p>
+		{:else if timingState === 'unreadable'}
+			<p class="note poll-stale" role="status">収集の遅れを読み込めませんでした。</p>
+		{:else if timingState === 'notRunning'}
+			<p class="note">収集していません。</p>
+		{:else if timingState === 'empty'}
+			<p class="note">収集中ですが、収集グループは 0 件です。</p>
+		{:else if timing}
+			<table class="timing-table">
+				<thead>
+					<tr>
+						<th>接続</th>
+						<th>グループ</th>
+						<th>周期</th>
+						<th>最後の遅れ</th>
+						<th>最大の遅れ</th>
+						<th>遅れた回数</th>
+						<th>記録できなかった回数</th>
+						<th>判定</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each timing.groups as group (group.groupId)}
+						{@const severity = timingSeverity(group)}
+						<tr class={`timing-${severity}`}>
+							<td>{timingConnectionLabel(group)}</td>
+							<td>{timingGroupLabel(group)}</td>
+							<td>{group.periodMs} ms</td>
+							<td>{group.lastLateMs} ms</td>
+							<td>{group.maxLateMs} ms</td>
+							<td>{group.overCount} 回（{group.lateThresholdMs} ms 超）</td>
+							<td>{group.skipped} 回</td>
+							<td>{timingSeverityLabel(severity)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
 		{/if}
 	</section>
 
@@ -1209,6 +1290,22 @@
 		   区別する。 */
 		color: var(--banto-text-muted);
 		font-style: italic;
+	}
+
+	/* 収集の遅れ。色に加えて「判定」の列の文字でも分かるようにする。 */
+	tr.timing-missed td {
+		background: var(--banto-warning-tint);
+		color: var(--banto-warning-tint-text);
+		font-weight: 600;
+	}
+
+	tr.timing-late td:last-child {
+		color: var(--banto-text);
+		font-weight: 600;
+	}
+
+	.poll-stale {
+		color: var(--banto-text);
 	}
 
 	.table-wrap {

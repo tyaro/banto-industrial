@@ -635,7 +635,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use banto_collect::{
     build_config_lenient_with_thresholds, config_exclusions, BrokerSessions, ClientFactory,
     CollectError, CollectEvent, Collector, CollectorOptions, ConfigExclusion, ConnectionStatus,
-    CurrentReading, CurrentValuesHandle, EventSink, ExclusionUnit, Quality, RegistrySnapshot,
+    CurrentReading, CurrentValuesHandle, EventSink, ExclusionUnit, GroupTiming, Quality,
+    RegistrySnapshot, TimingHandle,
 };
 use banto_core::{BantoError, ListParams};
 use banto_tags::{CollectionGroupService, PlcConnectionService, TagService};
@@ -1306,6 +1307,44 @@ pub struct ConnectionView {
     pub simulation: bool,
 }
 
+/// グループごとの収集の遅れの公開用の形（[`banto_collect::GroupTiming`]）。
+/// 接続の収集を始めてからの値で、接続先やパスは含まない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupTimingView {
+    /// 動いている構成でグループを読んでいる接続（`conn:<id>`）。
+    pub connection_key: String,
+    /// 動いている構成の周期（ms）。
+    pub period_ms: u64,
+    /// これを超えて遅れて読み始めたら「遅れ」（周期の半分と 500 ms の短い方）。
+    pub late_threshold_ms: u64,
+    /// 担当した刻みの数。切断中・シミュレーション・書き込み失敗の刻みも入る。
+    pub recorded: u64,
+    /// 直近の遅れ（ms）。
+    pub last_late_ms: u64,
+    /// 最大の遅れ（ms）。
+    pub max_late_ms: u64,
+    /// 境界を超えた回数。
+    pub over_count: u64,
+    /// 遅れて飛ばした刻みの数。
+    pub skipped: u64,
+}
+
+impl From<GroupTiming> for GroupTimingView {
+    fn from(timing: GroupTiming) -> Self {
+        Self {
+            late_threshold_ms: timing.late_threshold_ms(),
+            connection_key: timing.connection_key,
+            period_ms: timing.period_ms,
+            recorded: timing.recorded,
+            last_late_ms: timing.last_late_ms,
+            max_late_ms: timing.max_late_ms,
+            over_count: timing.over_count,
+            skipped: timing.skipped,
+        }
+    }
+}
+
 /// ライフサイクルタスクが接続状態の問い合わせに返すもの（内部用）。
 /// `statuses` と `simulated` を**同じ 1 回の応答**で返すのは、別々に読むと
 /// 間に停止・再起動が挟まって食い違いうるため。
@@ -1895,6 +1934,9 @@ struct Published {
     /// 共有ハンドル（`Arc<RwLock<..>>` 包み）で、**タスクの外で保持してよい**
     /// （このモジュールの doc「現在値はキューから外して葉に公開する」）。
     current: Option<CurrentValuesHandle>,
+    /// 走っているときだけ `Some`。[`Collector::timing_handle`] の収集の遅れの
+    /// 統計。現在値と同じく状態と一緒に書き、読み取りキューは通さない。
+    timing: Option<TimingHandle>,
     /// 走っているときだけ `Some`。いま使っている `TsWriter` への**弱い**参照。
     /// 保持期間の削除が、**書き手が今開いている日付のファイルを消さない**ために
     /// 書き手のロックの下で削除する（#538、[`CollectorService::prune_data_files_checked`]）。
@@ -1956,6 +1998,15 @@ impl CollectorContext {
             .clone()
     }
 
+    /// 収集の遅れの統計のハンドル。**走っていなければ `None`**。
+    fn timing(&self) -> Option<TimingHandle> {
+        self.published
+            .lock()
+            .expect("collector published lock poisoned")
+            .timing
+            .clone()
+    }
+
     /// 現在値ハンドルと、**同じ状態が持つ**外したタグのキー（#414 段階2）を
     /// **1 回のロックで**読む。別々に読むと、間に再起動が挟まって「新しい
     /// エンジンの現在値」に「前の起動の除外」を混ぜうる。走っていなければ
@@ -1978,6 +2029,7 @@ impl CollectorContext {
             .expect("collector published lock poisoned");
         published.state = state;
         published.current = current;
+        published.timing = None;
         published.writer = None;
     }
 
@@ -1986,6 +2038,7 @@ impl CollectorContext {
         &self,
         state: CollectorState,
         current: CurrentValuesHandle,
+        timing: TimingHandle,
         writer: std::sync::Weak<banto_tstore::TsWriter>,
     ) {
         let mut published = self
@@ -1994,6 +2047,7 @@ impl CollectorContext {
             .expect("collector published lock poisoned");
         published.state = state;
         published.current = Some(current);
+        published.timing = Some(timing);
         published.writer = Some(writer);
     }
 
@@ -2204,6 +2258,7 @@ impl CollectorService {
             published: Mutex::new(Published {
                 state: CollectorState::Stopped,
                 current: None,
+                timing: None,
                 writer: None,
             }),
             writer_gate: tokio::sync::Mutex::new(()),
@@ -2575,6 +2630,22 @@ impl CollectorService {
         ValuesResponse {
             readout: self.values(),
             server_now_ms: server_now_ms(),
+        }
+    }
+
+    /// **収集の遅れの統計**（`GET /api/collect/timing` / `collect_timing`）。
+    /// キーは `grp:<id>`。[`Self::values`] と同じくキューを通らないので、
+    /// [`Readout::Unavailable`] は返らない。
+    pub fn timing(&self) -> Readout<HashMap<String, GroupTimingView>> {
+        match self.inner.ctx.timing() {
+            None => Readout::NotRunning,
+            Some(handle) => Readout::Ready {
+                data: handle
+                    .snapshot()
+                    .into_iter()
+                    .map(|(key, timing)| (key, GroupTimingView::from(timing)))
+                    .collect(),
+            },
         }
     }
 
@@ -3069,6 +3140,7 @@ impl CollectorService {
             published: Mutex::new(Published {
                 state: CollectorState::Stopped,
                 current: None,
+                timing: None,
                 writer: None,
             }),
             writer_gate: tokio::sync::Mutex::new(()),
@@ -3333,6 +3405,7 @@ impl Lifecycle {
         // `publish` 呼び出しで書くので、「走っているのに現在値が読めない」
         // という食い違いが起こらない（[`Published`] の doc）。
         let current = collector.current_values();
+        let timing = collector.timing_handle();
         // 弱い参照にして、すぐ `Receiver` と一時的な `Arc` を手放す
         // （[`Published::writer`] の doc）。
         let writer = Arc::downgrade(&collector.writer_handle().borrow());
@@ -3344,7 +3417,8 @@ impl Lifecycle {
             tag_keys,
             exclusions,
         };
-        self.ctx.publish_running(state.clone(), current, writer);
+        self.ctx
+            .publish_running(state.clone(), current, timing, writer);
         Ok(state)
     }
 
@@ -4464,6 +4538,104 @@ mod tests {
             serde_json::to_value(ready).expect("serialize"),
             serde_json::json!({"state": "ready", "data": {}, "serverNowMs": 5})
         );
+    }
+
+    /// 収集の遅れの統計: 走っていなければ `notRunning`、走っていればグループ
+    /// ごとの行が開始の時点からある。停止でハンドルは取り下げる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timing_is_ready_only_while_running() {
+        let dir = TempDir::new();
+        let (pool, svc) = service(&dir).await;
+        seed_one_tag(&pool, "40001").await;
+        assert_eq!(svc.timing(), Readout::NotRunning);
+
+        svc.start().await.expect("start");
+        let timing = svc.timing();
+        let data = timing.data().expect("ready");
+        assert_eq!(data.len(), 1, "{data:?}");
+        let (key, view) = data.iter().next().expect("one group");
+        assert!(key.starts_with("grp:"), "{key}");
+        assert_eq!((view.period_ms, view.late_threshold_ms), (1000, 500));
+        let json = serde_json::to_value(view).expect("serialize");
+        let mut fields: Vec<&str> = json
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "connectionKey",
+                "lastLateMs",
+                "lateThresholdMs",
+                "maxLateMs",
+                "overCount",
+                "periodMs",
+                "recorded",
+                "skipped"
+            ]
+        );
+
+        svc.stop().await.expect("stop");
+        assert_eq!(svc.timing(), Readout::NotRunning);
+    }
+
+    /// 収集の遅れの接続は動いている構成のもの: 登録だけを別の接続へ移しても、
+    /// 再起動するまでは元の接続。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timing_keeps_the_running_connection_until_a_restart() {
+        let dir = TempDir::new();
+        let (pool, svc) = service(&dir).await;
+        seed_one_tag(&pool, "40001").await;
+        let (a,): (i64,) = sqlx::query_as("SELECT id FROM plc_connections")
+            .fetch_one(&pool)
+            .await
+            .expect("connection a");
+        let connection_key = |svc: &CollectorService| {
+            let timing = svc.timing();
+            let data = timing.data().expect("ready");
+            assert_eq!(data.len(), 1, "{data:?}");
+            data.values()
+                .next()
+                .expect("one group")
+                .connection_key
+                .clone()
+        };
+
+        svc.start().await.expect("start");
+        assert_eq!(connection_key(&svc), format!("conn:{a}"));
+
+        let b = PlcConnectionService::new(pool.clone())
+            .create(PlcConnectionInput {
+                name: "PLC2".to_string(),
+                protocol: "modbus-tcp".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unit_id: 1,
+                enabled: true,
+                simulation: false,
+                word_order: "low_high".to_string(),
+                cpu_type: None,
+                database: None,
+                username: None,
+                secrets: Default::default(),
+                settings: None,
+            })
+            .await
+            .expect("connection b")
+            .id;
+        sqlx::query("UPDATE collection_groups SET plc_connection_id = ?")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .expect("move the group");
+        assert_eq!(connection_key(&svc), format!("conn:{a}"));
+
+        svc.restart().await.expect("restart");
+        assert_eq!(connection_key(&svc), format!("conn:{b}"));
+        svc.stop().await.expect("stop");
     }
 
     /// `/tags` の印（[`registry_exclusions`]）は、**収集の開始が外すものと

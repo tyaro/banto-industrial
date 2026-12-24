@@ -292,6 +292,12 @@ struct LatenessEpisode {
     on_time_since: bool,
 }
 
+/// A read that started later than this is "late": half the period or 500 ms,
+/// whichever is shorter.
+fn late_limit_ms(period_ms: u64) -> u64 {
+    (period_ms / 2).min(500)
+}
+
 /// One group's lateness episodes: the first read over the limit opens one,
 /// a minute without another closes it, so a group that is late all the time
 /// leaves two events, not one per read.
@@ -302,10 +308,10 @@ pub(crate) struct LatenessTracker {
 }
 
 impl LatenessTracker {
-    /// The limit is half the period or 500 ms, whichever is shorter.
+    /// The limit is [`late_limit_ms`].
     pub fn new(period_ms: u32) -> Self {
         Self {
-            limit_ms: u64::from(period_ms / 2).min(500),
+            limit_ms: late_limit_ms(u64::from(period_ms)),
             episode: None,
         }
     }
@@ -366,8 +372,13 @@ impl LatenessTracker {
 
 /// How punctually one group has been read since its connection's task
 /// started ([`crate::Collector::timing`]). In memory only.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupTiming {
+    /// The connection (`conn:<id>`) the running configuration reads the group
+    /// from; the registry may already say otherwise.
+    pub connection_key: String,
+    /// The period of the running configuration, in ms.
+    pub period_ms: u64,
     /// Ticks handled. A tick without a value (disconnected) counts, and so
     /// does one that is not stored (simulation, a failed write).
     pub recorded: u64,
@@ -383,6 +394,11 @@ pub struct GroupTiming {
 }
 
 impl GroupTiming {
+    /// The limit [`Self::over_count`] counts against, in ms.
+    pub fn late_threshold_ms(&self) -> u64 {
+        late_limit_ms(self.period_ms)
+    }
+
     pub(crate) fn record(&mut self, due: &DueTick, over: bool) {
         self.recorded += 1;
         self.last_late_ms = due.late_ms;
@@ -951,6 +967,17 @@ mod tests {
     }
 
     #[test]
+    fn the_late_threshold_is_half_the_period_up_to_500_ms() {
+        for (period_ms, limit) in [(100, 50), (500, 250), (1_000, 500), (60_000, 500)] {
+            let timing = GroupTiming {
+                period_ms,
+                ..GroupTiming::default()
+            };
+            assert_eq!(timing.late_threshold_ms(), limit, "{period_ms} ms");
+        }
+    }
+
+    #[test]
     fn timing_accumulates_every_tick() {
         let mut timing = GroupTiming::default();
         timing.record(&late(3, 0), false);
@@ -959,6 +986,8 @@ mod tests {
         assert_eq!(
             timing,
             GroupTiming {
+                connection_key: String::new(),
+                period_ms: 0,
                 recorded: 3,
                 last_late_ms: 2,
                 max_late_ms: 1_600,

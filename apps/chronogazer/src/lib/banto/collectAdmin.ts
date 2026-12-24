@@ -614,6 +614,36 @@ export async function getCollectConnections(
 }
 
 /**
+ * グループ 1 件の収集の遅れ。値はその接続の収集を始めてからのもの
+ * （接続の構成を変えると 0 から）。
+ */
+export interface CollectTiming {
+	/** 動いている構成でグループを読んでいる接続（`conn:<id>`）。 */
+	connectionKey: string;
+	periodMs: number;
+	/** 「遅れた」と数える境界（周期の半分と 500 ms の短い方）。 */
+	lateThresholdMs: number;
+	/** 処理した回数（切断中なども含む）。 */
+	recorded: number;
+	/** 予定の時刻から読み始めるまでの遅れ。 */
+	lastLateMs: number;
+	maxLateMs: number;
+	/** 境界を超えた回数。 */
+	overCount: number;
+	/** 遅れで記録できなかった（欠測にした）回数。 */
+	skipped: number;
+}
+
+/** グループ（`grp:<id>`）ごとの収集の遅れ（`viewer` 以上）。 */
+export async function getCollectTiming(
+	signal?: AbortSignal
+): Promise<Readout<Record<string, CollectTiming>>> {
+	if (getBantoMode() === 'tauri')
+		return invokeCommand<Readout<Record<string, CollectTiming>>>('collect_timing');
+	return httpJson<Readout<Record<string, CollectTiming>>>('/api/collect/timing', 'GET', signal);
+}
+
+/**
  * `collect_events` の 1 ページ（**新しい順**、`viewer` 以上）。
  *
  * 総件数は `totalCount`（監査ログ一覧の `ListResult` と同じ綴り）。
@@ -1031,7 +1061,7 @@ export function collectStateHeadline(state: CollectorStateView, stale: boolean):
 }
 
 /** 取得できていない表示の種類（文言を出し分けるためだけの型）。 */
-export type CollectPollSubject = 'status' | 'connections';
+export type CollectPollSubject = 'status' | 'connections' | 'timing';
 
 /**
  * 取得できていない間に添える一文（純関数）。
@@ -1041,7 +1071,9 @@ export type CollectPollSubject = 'status' | 'connections';
  * 別の嘘になる）ので、このひと言が唯一の断り書きになる。
  */
 export function collectStaleNote(subject: CollectPollSubject, lastPolledAt: number | null): string {
-	const what = subject === 'status' ? '収集の状態' : '接続ごとの状態';
+	const what = { status: '収集の状態', connections: '接続ごとの状態', timing: '収集の遅れ' }[
+		subject
+	];
 	if (lastPolledAt === null) {
 		return `${what}を取得できていません（まだ一度も取得できていません）。`;
 	}

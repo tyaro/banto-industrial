@@ -107,8 +107,8 @@ use chronogazer_core::ui_settings::{UiSetting, UiSettingRevision, UiSettingsOwne
 use chronogazer_core::collect::{
     registry_exclusions, validate_export_request, validate_history_request, CollectEventList,
     CollectExport, CollectHistory, CollectOutcome, CollectorStateView, ConnectionView, EventPage,
-    ExclusionView, Readout, StateIntervals, ValuesResponse, COLLECT_AUDIT_RESOURCE,
-    COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
+    ExclusionView, GroupTimingView, Readout, StateIntervals, ValuesResponse,
+    COLLECT_AUDIT_RESOURCE, COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
 };
 // #393: 表示グループ。検証・保存は REST と同じ `DisplayGroupService`。
 use chronogazer_core::display_groups::{
@@ -4386,6 +4386,23 @@ async fn collect_connections(
     collect_connections_body(&state).await
 }
 
+/// Body of [`collect_timing`]（spec M14 split-function pattern）。
+async fn collect_timing_body(
+    state: &AppState,
+) -> Result<Readout<HashMap<String, GroupTimingView>>, BantoError> {
+    require_collect_reader(state).await?;
+    Ok(state.services.collect.timing())
+}
+
+/// `GET`-ish command: グループごとの収集の遅れ。**`viewer` 以上**。
+/// [`collect_values`] と同じくキューを通らない。
+#[tauri::command]
+async fn collect_timing(
+    state: State<'_, AppState>,
+) -> Result<Readout<HashMap<String, GroupTimingView>>, BantoError> {
+    collect_timing_body(&state).await
+}
+
 /// Body of [`collect_events_list`]（spec M14 split-function pattern）。
 async fn collect_events_list_body(
     state: &AppState,
@@ -5898,6 +5915,7 @@ pub fn run() {
             collect_restart,
             collect_values,
             collect_connections,
+            collect_timing,
             collect_events_list,
             collect_history,
             collect_state_intervals,
@@ -7398,6 +7416,9 @@ mod tests {
         collect_connections_body(&state)
             .await
             .expect_err("未認証で接続状態が読めている");
+        collect_timing_body(&state)
+            .await
+            .expect_err("未認証で収集の遅れが読めている");
         collect_events_list_body(&state, EventPage::default())
             .await
             .expect_err("未認証でイベント一覧が読めている");
@@ -7426,6 +7447,10 @@ mod tests {
             .await
             .expect("viewer は接続状態を読めること");
         assert_eq!(connections, Readout::NotRunning, "{connections:?}");
+        let timing = collect_timing_body(&state)
+            .await
+            .expect("viewer は収集の遅れを読めること");
+        assert_eq!(timing, Readout::NotRunning, "{timing:?}");
 
         // イベント一覧は走っていなくても読める（0 件という事実が返る）。
         let events = collect_events_list_body(&state, EventPage::default())

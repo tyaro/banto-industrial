@@ -1527,6 +1527,59 @@
         },
         "type": "object"
       },
+      "GroupTimingView": {
+        "properties": {
+          "connectionKey": {
+            "type": "string"
+          },
+          "lastLateMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lateThresholdMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxLateMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "overCount": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "periodMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recorded": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connectionKey",
+          "periodMs",
+          "lateThresholdMs",
+          "recorded",
+          "lastLateMs",
+          "maxLateMs",
+          "overCount",
+          "skipped"
+        ],
+        "type": "object"
+      },
       "HistoryGap": {
         "properties": {
           "fromMs": {
@@ -2520,6 +2573,112 @@
                   },
                   "required": [
                     "quality"
+                  ],
+                  "type": "object"
+                },
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "state": {
+                "enum": [
+                  "ready"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Readout_HashMap_String_GroupTimingView": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "enum": [
+                  "notRunning"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "enum": [
+                  "unavailable"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "additionalProperties": {
+                  "properties": {
+                    "connectionKey": {
+                      "type": "string"
+                    },
+                    "lastLateMs": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "lateThresholdMs": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "maxLateMs": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "overCount": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "periodMs": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "recorded": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "skipped": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "connectionKey",
+                    "periodMs",
+                    "lateThresholdMs",
+                    "recorded",
+                    "lastLateMs",
+                    "maxLateMs",
+                    "overCount",
+                    "skipped"
                   ],
                   "type": "object"
                 },
@@ -4343,6 +4502,39 @@
           }
         ],
         "summary": "収集の停止",
+        "tags": [
+          "collect"
+        ]
+      }
+    },
+    "/api/collect/timing": {
+      "get": {
+        "description": "グループごとの収集の周期・遅れの境界・遅れの回数など。接続の収集を始めてからの値。読み取り（`read` キーで足りる）。",
+        "operationId": "collect_timing",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readout_HashMap_String_GroupTimingView"
+                }
+              }
+            },
+            "description": "収集の遅れ（キーは `grp:<id>`）"
+          },
+          "401": {
+            "description": "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"
+          },
+          "403": {
+            "description": "ロールが足りない"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "グループごとの収集の遅れ",
         "tags": [
           "collect"
         ]

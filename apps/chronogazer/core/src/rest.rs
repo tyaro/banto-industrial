@@ -64,6 +64,7 @@
 //! | POST   | `/api/collect/start\|stop\|restart` | -     | `CollectOutcome` (editor+) |
 //! | GET    | `/api/collect/values` | -                   | `Readout<{[tagKey]: CurrentSampleView}>` + `serverNowMs` (viewer+, C-3a / D-3b) |
 //! | GET    | `/api/collect/connections` | -              | `Readout<{[connKey]: ConnectionView}>` (viewer+, C-3a / `simulation` = #413) |
+//! | GET    | `/api/collect/timing` | -                   | `Readout<{[groupKey]: GroupTimingView}>` (viewer+、収集の遅れの統計) |
 //! | GET    | `/api/collect/events?offset=&limit=&asOfId=&fromMs=&toMs=` | -    | `Readout<CollectEventList>` (viewer+, C-3a / `asOfId` = #409) |
 //! | GET    | `/api/collect/history?tagIds=&fromMs=&toMs=&bins=` | - | `Readout<CollectHistory>` (viewer+, R1-D の D-3a。締めた日は 2 段目からも読み、系列ごとに `unreadable`・`gaps`・`unitSpans`、#1306 読み出し ③c-2a。欠測の範囲は `gaps` が正で、一部だけ欠測の区間の点は読めた値の包絡、画面は `gaps` で線を切り、欠測のある系列を注記する ③c-2b。単位が混ざった区間も値は保存したまま、点は両方の単位の区間に入る ③c-2) |
 //! | GET    | `/api/collect/state-intervals?tagId=&fromMs=&toMs=&runningValues=` | - | `Readout<StateIntervals>` (viewer+, #1554。ビット・整数タグの状態区間と稼働・停止・不明の時間。開始以上・終了未満、最長31日、最大10万区間) |
@@ -301,8 +302,8 @@ mod local_grant_tests;
 use crate::collect::{
     parse_tag_ids, validate_export_request, validate_history_request, CollectEventList,
     CollectExport, CollectHistory, CollectOutcome, CollectorService, CollectorStateView,
-    ConnectionView, EventPage, ExportRequest, HistoryRequest, Readout, ValuesResponse,
-    COLLECT_AUDIT_RESOURCE, COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
+    ConnectionView, EventPage, ExportRequest, GroupTimingView, HistoryRequest, Readout,
+    ValuesResponse, COLLECT_AUDIT_RESOURCE, COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
 };
 use crate::collect::{ExclusionView, StateIntervals};
 use crate::ops::{CollectOperation, CollectOps, RegistryOps, Via};
@@ -450,6 +451,28 @@ async fn collect_connections_handler(
     State(state): State<CollectState>,
 ) -> Json<Readout<HashMap<String, ConnectionView>>> {
     Json(state.collect.connections().await)
+}
+
+/// `GET /api/collect/timing`（**`viewer` 以上**）: グループごとの収集の遅れ。
+/// メモリの統計を読むだけで、ライフサイクルのキューを通らない。
+#[utoipa::path(
+    get,
+    path = "/api/collect/timing",
+    tag = "collect",
+    operation_id = "collect_timing",
+    summary = "グループごとの収集の遅れ",
+    description = "グループごとの収集の周期・遅れの境界・遅れの回数など。接続の収集を始めてからの値。読み取り（`read` キーで足りる）。",
+    responses(
+        (status = 200, description = "収集の遅れ（キーは `grp:<id>`）", body = Readout<HashMap<String, GroupTimingView>>),
+        (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
+        (status = 403, description = "ロールが足りない"),
+    ),
+    security(("api_key" = [])),
+)]
+async fn collect_timing_handler(
+    State(state): State<CollectState>,
+) -> Json<Readout<HashMap<String, GroupTimingView>>> {
+    Json(state.collect.timing())
 }
 
 /// `GET /api/collect/events?offset=&limit=&asOfId=&fromMs=&toMs=` のクエリ（C-3a。
@@ -901,6 +924,7 @@ fn collect_router(collect: CollectorService, audit: AuditLogService, auth: AuthS
         // どれも監査しない（読み取りは監査しない、という全体の規約）。
         .route("/api/collect/values", get(collect_values_handler))
         .route("/api/collect/connections", get(collect_connections_handler))
+        .route("/api/collect/timing", get(collect_timing_handler))
         .route("/api/collect/events", get(collect_events_handler))
         // R1-D の D-3a: 直近の履歴。同じ床・監査しない・キューを通らない。
         .route("/api/collect/history", get(collect_history_handler))
@@ -5898,6 +5922,7 @@ mod tests {
         for path in [
             "/api/collect/values",
             "/api/collect/connections",
+            "/api/collect/timing",
             "/api/collect/events",
         ] {
             // トークン無しは拒否（`require_auth` が最初に効く）。
@@ -5948,6 +5973,15 @@ mod tests {
         )
         .await;
         assert_eq!(connections["state"], "notRunning", "{connections}");
+        let timing = body_json(
+            router
+                .clone()
+                .oneshot(get_auth("/api/collect/timing", &viewer))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(timing["state"], "notRunning", "{timing}");
 
         // イベント一覧は走っていなくても読める（0 件という事実が返る）。
         let events = body_json(

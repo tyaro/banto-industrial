@@ -579,3 +579,18 @@ describe('/api/heartbeats の模擬（#1502 段 2）', () => {
 		});
 	});
 });
+
+describe('/api/collection/timing の模擬', () => {
+	it('登録の収集グループを、接続の名前つきで返す', async () => {
+		const registry = new HubRegistry();
+		const route = createHubRoutes(registry).find((r) => r.path === '/api/collection/timing')!;
+		const body = await (await route.handle({} as never)).json();
+		expect(body.running).toBe(true);
+		expect(body.groups.map((g: { groupId: number }) => g.groupId)).toEqual(
+			registry.groups.map((g) => g.id)
+		);
+		expect(body.groups[0].connectionName).toBe(
+			registry.connection(registry.groups[0].plcConnectionId)!.name
+		);
+	});
+});

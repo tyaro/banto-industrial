@@ -489,7 +489,12 @@ async fn spec_enabled_probe(router: &Router) -> bool {
 async fn local_admin_grant_reads_admin_status_values_and_catalog() {
     let env = test_env_unlocked().await;
     let token = local_admin_grant(&env.router).await;
-    for path in ["/api/status", "/api/values", "/api/tag-catalog"] {
+    for path in [
+        "/api/status",
+        "/api/values",
+        "/api/tag-catalog",
+        "/api/collection/timing",
+    ] {
         assert_eq!(
             unauthenticated_status(&env.router, path).await,
             StatusCode::UNAUTHORIZED,
@@ -506,7 +511,12 @@ async fn local_admin_grant_reads_admin_status_values_and_catalog() {
 #[tokio::test]
 async fn locked_down_admin_status_values_and_catalog_require_a_token() {
     let env = test_env().await;
-    for path in ["/api/status", "/api/values", "/api/tag-catalog"] {
+    for path in [
+        "/api/status",
+        "/api/values",
+        "/api/tag-catalog",
+        "/api/collection/timing",
+    ] {
         assert_eq!(
             unauthenticated_status(&env.router, path).await,
             StatusCode::UNAUTHORIZED,

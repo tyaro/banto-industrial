@@ -15,7 +15,7 @@
  */
 import { listCollectionGroups, listPlcConnections, listTags } from './tagRegistryAdmin';
 
-/** キー（`conn:<id>` / `tag:<id>`）→ 表示名。 */
+/** キー（`conn:<id>` / `grp:<id>` / `tag:<id>`）→ 表示名。 */
 export type KeyNames = ReadonlyMap<string, string>;
 
 interface Named {
@@ -34,6 +34,9 @@ export function buildKeyNames(input: {
 	}
 	const groupNames = new Map(input.groups.map((group) => [group.id, group.name]));
 	const tagNameCount = new Map<string, number>();
+	for (const group of input.groups) {
+		names.set(`grp:${group.id}`, group.name);
+	}
 	for (const tag of input.tags) {
 		tagNameCount.set(tag.name, (tagNameCount.get(tag.name) ?? 0) + 1);
 	}

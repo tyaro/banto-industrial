@@ -68,6 +68,7 @@
 		connectionStatusLabel,
 		getCollectConnections,
 		getCollectStatus,
+		getCollectTiming,
 		isCollectStale,
 		isPollGenerationCurrent,
 		isPollResultFresh,
@@ -78,6 +79,7 @@
 		toCollectStateView,
 		type CollectAction,
 		type CollectorStateView,
+		type CollectTiming,
 		type ConnectionView,
 		type Readout
 	} from '#lib/banto/collectAdmin.js';
@@ -86,6 +88,12 @@
 		resolveKeyLabel,
 		type KeyNames
 	} from '#lib/banto/collectNames.js';
+	import {
+		TIMING_EXPLANATION,
+		collectTimingNote,
+		timingRows,
+		timingSeverityLabel
+	} from '#lib/banto/collectTimingView.js';
 	import { errorMessage } from './shared';
 
 	/** 操作は editor 以上（`chronogazer_core::collect::COLLECT_OPERATION_ROLE`）。 */
@@ -104,11 +112,16 @@
 	let status = $state<CollectorStateView | null>(null);
 	let connections = $state<Readout<Record<string, ConnectionView>> | null>(null);
 
+	let timing = $state<Readout<Record<string, CollectTiming>> | null>(null);
+
 	/** 連続失敗回数（成功で 0 に戻る）と、最後に取得できた時刻。表示ごとに別。 */
 	let statusFailures = $state(0);
 	let connectionsFailures = $state(0);
 	let lastStatusAt = $state<number | null>(null);
 	let lastConnectionsAt = $state<number | null>(null);
+	let timingFailures = $state(0);
+	let lastTimingAt = $state<number | null>(null);
+	const timingStale = $derived(isCollectStale(timingFailures));
 	const statusStale = $derived(isCollectStale(statusFailures));
 	const connectionsStale = $derived(isCollectStale(connectionsFailures));
 	/** まだ一度も読めていないことを、状態名のどれかに寄せて言い切らない。 */
@@ -135,6 +148,8 @@
 	const refreshKeyNames = createKeyNamesRefresher((names) => {
 		keyNames = names;
 	});
+
+	const timingList = $derived(timing?.state === 'ready' ? timingRows(timing.data, keyNames) : []);
 
 	let busy = $state(false);
 	/** 明示操作の結果（受付・完了・打ち切り）。エラーとは別の行に出す。 */
@@ -213,7 +228,7 @@
 	let pollGeneration = 0;
 
 	/**
-	 * 1 周期ぶんの読み取り。状態 → 接続ごとの状態の順に、**それぞれ上限付きで**
+	 * 1 周期ぶんの読み取り。状態 → 接続ごとの状態 → 収集の遅れの順に、**それぞれ上限付きで**
 	 * 直列に読む。直列なのは、並べて投げると、
 	 * 遅れた古い応答が新しい応答の後に着いて表示を巻き戻せるから。
 	 *
@@ -247,6 +262,20 @@
 			if (isPollResultFresh(connectionsSentAt, appliedSeq)) connections = connectionsOutcome.value;
 		} else {
 			connectionsFailures = nextPollFailureCount(connectionsFailures, 'failed');
+		}
+
+		const timingSentAt = appliedSeq;
+		const timingOutcome = await runWithLimit(
+			(signal) => getCollectTiming(signal),
+			COLLECT_READ_TIMEOUT_MS
+		);
+		if (!isPollGenerationCurrent(generation, pollGeneration)) return;
+		if (timingOutcome.kind === 'ok') {
+			timingFailures = nextPollFailureCount(timingFailures, 'ok');
+			lastTimingAt = Date.now();
+			if (isPollResultFresh(timingSentAt, appliedSeq)) timing = timingOutcome.value;
+		} else {
+			timingFailures = nextPollFailureCount(timingFailures, 'failed');
 		}
 	}
 
@@ -417,6 +446,47 @@
 		<p class="note">接続ごとの状態はまだ取得できていません。</p>
 	{/if}
 
+	<h3 class="collect-subheading">収集の遅れ</h3>
+	<p class="note">{TIMING_EXPLANATION}</p>
+	{#if timingStale}
+		<p class="note poll-stale" role="status">{collectStaleNote('timing', lastTimingAt)}</p>
+	{/if}
+	{#if timing}
+		<p class="note">{collectTimingNote(timing.state, timingList.length)}</p>
+		{#if timingList.length > 0}
+			<table class="collect-timing">
+				<thead>
+					<tr>
+						<th scope="col">接続</th>
+						<th scope="col">グループ</th>
+						<th scope="col">周期</th>
+						<th scope="col">最後の遅れ</th>
+						<th scope="col">最大の遅れ</th>
+						<th scope="col">遅れた回数</th>
+						<th scope="col">記録できなかった回数</th>
+						<th scope="col">判定</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each timingList as row (row.key)}
+						<tr class={`timing-${row.severity}`}>
+							<td>{row.connection}</td>
+							<td title={row.key}>{row.group}</td>
+							<td>{row.timing.periodMs} ms</td>
+							<td>{row.timing.lastLateMs} ms</td>
+							<td>{row.timing.maxLateMs} ms</td>
+							<td>{row.timing.overCount} 回（{row.timing.lateThresholdMs} ms 超）</td>
+							<td>{row.timing.skipped} 回</td>
+							<td>{timingSeverityLabel(row.severity)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		{/if}
+	{:else}
+		<p class="note">収集の遅れはまだ取得できていません。</p>
+	{/if}
+
 	<p class="note">
 		収集の開始・停止・接続の切断などの記録は「イベント」画面で見られます。「記録」ページでの変更（接続のシミュレーションの切替を含む）は自動では反映されません（「収集を再起動」で反映します）。
 	</p>
@@ -470,13 +540,37 @@
 		max-width: 40rem;
 	}
 
+	.collect-timing {
+		margin-top: 0.5rem;
+		border-collapse: collapse;
+		width: 100%;
+	}
+
 	.collect-connections th,
 	.collect-connections td,
+	.collect-timing th,
+	.collect-timing td,
 	.collect-exclusion-list th,
 	.collect-exclusion-list td {
 		text-align: left;
 		padding: 0.25rem 0.5rem;
 		border-bottom: 1px solid var(--banto-border);
 		font-size: 0.8rem;
+	}
+
+	/* 周期・遅れ・判定は途中で折り返さない（遅れた回数の列だけ折り返してよい）。 */
+	.collect-timing td:nth-child(n + 3):not(:nth-child(6)) {
+		white-space: nowrap;
+	}
+
+	/* 収集の遅れ。色に加えて「判定」の列の文字でも分かるようにする。 */
+	.timing-missed td {
+		background: var(--banto-warning-tint);
+		color: var(--banto-warning-tint-text);
+		font-weight: 600;
+	}
+
+	.timing-late td:last-child {
+		font-weight: 600;
 	}
 </style>

@@ -16,6 +16,7 @@ use super::{
     StatusResponse, SystemInfoSampler, SystemInfoSnapshot, TagSpaceState, TagsQuery, ToSchema,
     ValueEntry, ValuesQuery, ValuesResponse, WriteControl,
 };
+use banto_core::ListParams;
 
 // --- 管理系 `GET /api/status`・`GET /api/values`・`GET /api/tag-catalog`・
 // `GET /api/tag-stream`（設計 §5.6・2026-08-31 オーナー決定「案A」） --------
@@ -522,6 +523,92 @@ async fn admin_values(
     .into_response()
 }
 
+/// `GET /api/collection/timing` の 1 グループ分。値は動いている収集の統計
+/// （[`banto_collect::GroupTiming`]）。接続の ID も動いている構成のもの。
+/// 名前はレジストリから引くので、レジストリに無いもの（削除が未適用など）は
+/// `null`。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct AdminGroupTiming {
+    group_id: i64,
+    group_name: Option<String>,
+    connection_id: i64,
+    connection_name: Option<String>,
+    period_ms: u64,
+    late_threshold_ms: u64,
+    recorded: u64,
+    last_late_ms: u64,
+    max_late_ms: u64,
+    over_count: u64,
+    skipped: u64,
+}
+
+/// `GET /api/collection/timing` の応答。収集していなければ `running: false` と
+/// 空の一覧。DB Source の収集グループなど、統計に無いグループは載らない。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct AdminCollectionTimingResponse {
+    running: bool,
+    groups: Vec<AdminGroupTiming>,
+}
+
+/// `GET /api/collection/timing` - グループごとの収集の遅れ（管理系のみ）。
+/// 並びは接続 ID、グループ ID の順。
+async fn admin_collection_timing(
+    State(state): State<TagSpaceState>,
+) -> Result<Json<AdminCollectionTimingResponse>, ApiError> {
+    let Some(handle) = state.manager.timing_handle() else {
+        return Ok(Json(AdminCollectionTimingResponse {
+            running: false,
+            groups: Vec::new(),
+        }));
+    };
+    let groups = state
+        .manager
+        .collection_groups()
+        .list(ListParams::default())
+        .await
+        .map_err(ApiError)?
+        .rows;
+    let connections = state
+        .manager
+        .plc_connections()
+        .list(ListParams::default())
+        .await
+        .map_err(ApiError)?
+        .rows;
+    let mut rows: Vec<AdminGroupTiming> = handle
+        .snapshot()
+        .into_iter()
+        .filter_map(|(key, timing)| {
+            let group_id: i64 = key.strip_prefix("grp:")?.parse().ok()?;
+            let group = groups.iter().find(|g| g.id == group_id);
+            let connection_id: i64 = timing.connection_key.strip_prefix("conn:")?.parse().ok()?;
+            Some(AdminGroupTiming {
+                group_id,
+                group_name: group.map(|g| g.name.clone()),
+                connection_id,
+                connection_name: connections
+                    .iter()
+                    .find(|c| c.id == connection_id)
+                    .map(|c| c.name.clone()),
+                period_ms: timing.period_ms,
+                late_threshold_ms: timing.late_threshold_ms(),
+                recorded: timing.recorded,
+                last_late_ms: timing.last_late_ms,
+                max_late_ms: timing.max_late_ms,
+                over_count: timing.over_count,
+                skipped: timing.skipped,
+            })
+        })
+        .collect();
+    rows.sort_by_key(|row| (row.connection_id, row.group_id));
+    Ok(Json(AdminCollectionTimingResponse {
+        running: true,
+        groups: rows,
+    }))
+}
+
 /// [`CatalogTagEntry`]のcamelCase版（`GET /api/tag-catalog`用、
 /// [`admin_tag_catalog`]参照）。`banto_tags`/`crate::hub::TagEntry`は
 /// `/api/v1/*`向けに意図して snake_case のまま（同型の doc comment
@@ -658,6 +745,7 @@ pub(super) fn admin_status_router(
     };
     Router::new()
         .route("/api/status", get(admin_status))
+        .route("/api/collection/timing", get(admin_collection_timing))
         .route("/api/values", get(admin_values))
         .route("/api/tag-catalog", get(admin_tag_catalog))
         .with_state(state)
