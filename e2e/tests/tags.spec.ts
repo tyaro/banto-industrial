@@ -904,4 +904,90 @@ test.describe.serial('chronogazer 「記録」ページ（#383 段階2a / R1-B�
 			page.off('dialog', onDialog);
 		}
 	});
+
+	test('19. 編集画面で別のドライバの収集グループへ切り替えると「アドレスの書き方」が替わる（#678）', async () => {
+		const OPC_CONNECTION = `E2E-OPC-HELP-${RUN}`;
+		const OPC_GROUP = `E2EOPC説明グループ-${RUN}`;
+		const login = await page.request.post('/api/auth/login', {
+			headers: { 'X-Banto-Client': 'banto' },
+			data: { username: ADMIN_USERNAME, password: ADMIN_PASSWORD }
+		});
+		const { token } = (await login.json()) as { token: string };
+		const headers = { 'X-Banto-Client': 'banto', Authorization: `Bearer ${token}` };
+
+		// 見出しと本文の期待値はカタログから取る。
+		const catalog = await page.request.get('/api/drivers', { headers });
+		const drivers = (await catalog.json()) as Array<{
+			id: string;
+			displayName: string;
+			addressHelp: string;
+		}>;
+		const modbus = drivers.find((d) => d.id === 'modbus-tcp')!;
+		const opcua = drivers.find((d) => d.id === 'opcua')!;
+		expect(opcua.addressHelp).toContain('nsu=');
+
+		let connectionId: number | undefined;
+		let groupId: number | undefined;
+		try {
+			// 無効の接続先にする（実際の通信は始めない）。
+			const connection = await page.request.post('/api/plc-connections', {
+				headers,
+				data: {
+					name: OPC_CONNECTION,
+					protocol: 'opcua',
+					enabled: false,
+					settings: { endpointUrl: 'opc.tcp://127.0.0.1:1' }
+				}
+			});
+			expect(connection.ok(), await connection.text()).toBe(true);
+			connectionId = ((await connection.json()) as { id: number }).id;
+			const group = await page.request.post('/api/collection-groups', {
+				headers,
+				data: {
+					name: OPC_GROUP,
+					plcConnectionId: connectionId,
+					periodMs: 1000,
+					enabled: false
+				}
+			});
+			expect(group.ok(), await group.text()).toBe(true);
+			groupId = ((await group.json()) as { id: number }).id;
+
+			await page.goto('/tags');
+			await recordList(page).getByRole('gridcell', { name: TAG_NAME, exact: true }).click();
+			const detail = detailPane(page);
+			await expect(detail.getByRole('heading', { level: 3, name: TAG_NAME })).toBeVisible();
+			const select = detail.getByLabel('収集グループ');
+			const summary = detail.locator('details.address-help summary');
+			const text = detail.locator('details.address-help p');
+			const expectHelp = async (driver: typeof modbus): Promise<void> => {
+				await expect(summary).toHaveText(`アドレスの書き方（${driver.displayName}）`);
+				await expect(text).toHaveText(driver.addressHelp);
+			};
+
+			await expect(select.locator('option:checked')).toHaveText(GROUP_NAME);
+			await expectHelp(modbus);
+			await select.selectOption({ label: OPC_GROUP });
+			await expectHelp(opcua);
+			await select.selectOption({ label: GROUP_NAME });
+			await expectHelp(modbus);
+			// 保存はしない（次の画面遷移で未保存の確認が出ても承認して捨てる）。
+		} finally {
+			const accept = (dialog: Dialog): void => void dialog.accept();
+			page.on('dialog', accept);
+			try {
+				await page.goto('/tags');
+			} finally {
+				page.off('dialog', accept);
+			}
+			if (groupId !== undefined) {
+				const res = await page.request.delete(`/api/collection-groups/${groupId}`, { headers });
+				expect(res.status()).toBe(204);
+			}
+			if (connectionId !== undefined) {
+				const res = await page.request.delete(`/api/plc-connections/${connectionId}`, { headers });
+				expect(res.status()).toBe(204);
+			}
+		}
+	});
 });
