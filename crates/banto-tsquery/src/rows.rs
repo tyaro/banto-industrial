@@ -23,7 +23,7 @@
 //!
 //! 元・読み分け・欠測・範囲の固定は [`crate::TsQuery::read_decimated`] の 2 段目
 //! （[`crate::archive_decimate`] の `Query`）と同じ関数で決める（historian §6）。グループごとに元を
-//! 集め、範囲が交わらない元は 1 つずつ、交わる元のつながりは突き合わせて、**1 つのタグ・1 つの元・
+//! 集め、1 つの元だけの区間はその元だけ、元の範囲が交わる区間は突き合わせて、**1 つのタグ・1 つの元・
 //! 1 つの桶ごとの集計の行**（`banto_tarchive::AggPiece`）にする:
 //!
 //! - **締めた元**（Archive）: 1 時間の桶は 2 段目の `agg1h`、1 分の桶は `agg1m` の行をそのまま
@@ -33,11 +33,19 @@
 //! - **締める前の元**（Tstore）: SQLite の生の値を流して読み、同じ足し方
 //!   （`banto_tarchive::AggPieceBuilder`、書き出しと同じ `Acc`）でその場で行にする。同じ元の同じ
 //!   桶なので、締めた後の `agg1h`・`agg1m` の行と同じ値になる（SQLite を消した後も同じ）。
-//! - **時刻の重なる元**（同じグループ。時計の戻り・作り直したファイル）: ③b-2（補正の集計の
-//!   配線）が済むまでは、重なる組を**生の値から集計し直す**（帳票の設計書 §6.1 の 2）。組の行を
-//!   `read_range` と同じ規則（同じ時刻は後から書かれた元の行をまるごと）で突き合わせ、続いた
-//!   同じ元・同じ桶の行ごとに 1 つの集計の行にする（行の周期・型・単位はその元のもの）。行は
-//!   時刻で重ならないので、`roll_up` の重なりの拒否に当たらない。
+//! - **時刻の重なる元**（同じグループ。時計の戻り・作り直したファイル）: 重なる組を、覆っている
+//!   元の集合が変わる時刻で区切り（`archive_decimate::segments`）、1 つの元だけの区間は上の 2 つの
+//!   読みをその区間に切って使う。2 つ以上の元が重なる区間だけ、③b-2（補正の集計の配線）が済む
+//!   までは**生の値から集計し直す**（帳票の設計書 §6.1 の 2）: 区間の行を `read_range` と同じ規則
+//!   （同じ時刻は後から書かれた元の行をまるごと）で突き合わせる。続いた同じ元・同じ桶の行ごとに
+//!   1 つの集計の行にする（行の周期・型・単位はその元のもの）。行は時刻で重ならないので、
+//!   `roll_up` の重なりの拒否に当たらない。
+//!   - 締めた元の、切れ目の掛かる桶の集計は区間の外の行も含むので使わず、区間の中の行だけを生の値で
+//!     読む。切れ目が桶の境ちょうどなら集計のまま。
+//!   - **区間の境では集計の行を閉じない**（`Runs::flush` は組の終わりだけ）: 境をまたいで同じ元・
+//!     同じ桶の行が続けば 1 つの集計の行のまま。元の範囲は SQLite なら行の最初と最後、締めた元なら
+//!     印の範囲なので、区切る時刻は締める前と後で違いうる。集計の行の切れ方を行の並びだけで決める
+//!     ことで、和の丸めまで同じになる。
 //!
 //! ## グループをまたぐ重なり（#1437、帳票の設計書 §6.3）
 //!
@@ -117,11 +125,10 @@ use banto_tarchive::{
 use banto_tstore::{DataPlace, TsReader};
 
 use crate::archive_decimate::{
-    clamp_i64, overlap_groups, AggPlan, Budgets, Piece, PieceKind, Query,
+    clamp_i64, overlap_groups, segments, AggPlan, Budgets, Cuts, Piece, PieceKind, Query,
 };
 use crate::archive_raw::{
-    check_gaps, find_gaps, open_tstore_source, raw_gaps, FoundManifest, Gap, LoadCache, Merged,
-    Routing,
+    find_gaps, open_tstore_source, raw_gaps, FoundManifest, Gap, LoadCache, Routing,
 };
 use crate::error::TsQueryError;
 use crate::raw::visit_file_rows;
@@ -193,24 +200,26 @@ struct ArchivePlan {
 }
 
 impl ArchivePlan {
-    /// `[start, last]` は元の（窓に切った）範囲、`hiding` は欠測が隠しうる区間。
+    /// `[start, last]` は元の（窓と、重なりの区間に切った）範囲、`hiding` は欠測が隠しうる区間、
+    /// `cuts` は元を途中で区切った切れ目（掛かる桶は 1 時間も 1 分も生の値で読む）。
     fn new(
         from_ms: i64,
         to_ms: i64,
         widths: &BucketWidths,
         hiding: &[(i64, i64, usize)],
         (start, last): (i64, i64),
+        cuts: Cuts,
     ) -> Self {
         let end = i128::from(last) + 1;
-        let minute = AggPlan::new(from_ms, to_ms, MINUTE_MS, hiding);
-        let hour_all = AggPlan::new(from_ms, to_ms, HOUR_MS, hiding);
+        let minute = AggPlan::new(from_ms, to_ms, MINUTE_MS, hiding, cuts);
+        let hour_all = AggPlan::new(from_ms, to_ms, HOUR_MS, hiding, cuts);
         let mut hour_skips = hiding.to_vec();
         hour_skips.extend(
             widths
                 .minute_ranges()
                 .map(|(lo, hi)| (clamp_i64(lo), clamp_i64(hi), 0)),
         );
-        let hour = AggPlan::new(from_ms, to_ms, HOUR_MS, &hour_skips);
+        let hour = AggPlan::new(from_ms, to_ms, HOUR_MS, &hour_skips, cuts);
 
         let mut use_minute = false;
         let mut raw_ranges: Vec<(i64, i64)> = Vec::new();
@@ -719,32 +728,35 @@ async fn read_window(
                 lo,
                 hi,
             });
-            match group.as_slice() {
-                [piece] => match &piece.kind {
-                    PieceKind::Tstore(index) => {
-                        query
-                            .rows_tstore(gi, *index, piece, (lo, hi), &mut runs)
-                            .await?
-                    }
-                    PieceKind::Archive { found, entry } => {
-                        query
-                            .rows_archive(gi, piece, (lo, hi), found, entry, &mut runs)
-                            .await?
-                    }
-                },
-                _ => {
-                    let merged = query
-                        .merge_unit(&units[runs.read_unit], &spans, tag_keys.len())
-                        .await?;
-                    for (ptime_ms, (order, values)) in merged {
-                        let Some(piece) = group.iter().find(|p| p.order == order) else {
-                            continue;
-                        };
-                        let info = SlotInfo::of(piece);
-                        let slot = Slot { order, group: gi };
-                        for (tag, value) in values.iter().enumerate() {
-                            if let Some(value) = *value {
-                                runs.push(tag, slot, &info, tag, ptime_ms, value);
+            // 時刻の順に: 1 つの元だけの区間はその元だけ、2 つ以上の区間は突き合わせて読む。
+            // 区間の境では `flush` しない（モジュール冒頭「時刻の重なる元」）。
+            for segment in segments(&group) {
+                match segment.pieces.as_slice() {
+                    [piece] => match &piece.kind {
+                        PieceKind::Tstore(index) => {
+                            query
+                                .rows_tstore(gi, *index, piece, segment.span, &mut runs)
+                                .await?
+                        }
+                        PieceKind::Archive { found, entry } => {
+                            query
+                                .rows_archive(gi, piece, segment.span, found, entry, &mut runs)
+                                .await?
+                        }
+                    },
+                    covering => {
+                        let orders = covering.iter().map(|p| p.order).collect();
+                        let merged = query.merge_overlap(orders, segment.span, &spans).await?;
+                        for (ptime_ms, (order, values)) in merged {
+                            let Some(piece) = covering.iter().find(|p| p.order == order) else {
+                                continue;
+                            };
+                            let info = SlotInfo::of(piece);
+                            let slot = Slot { order, group: gi };
+                            for (tag, value) in values.iter().enumerate() {
+                                if let Some(value) = *value {
+                                    runs.push(tag, slot, &info, tag, ptime_ms, value);
+                                }
                             }
                         }
                     }
@@ -818,7 +830,9 @@ async fn resolve_cross_group(
                 ..*query
             };
             let spans = one.spans(&pieces[unit.group]);
-            let merged = one.merge_unit(unit, &spans, 1).await?;
+            let merged = one
+                .merge_overlap(unit.orders.clone(), (unit.lo, unit.hi), &spans)
+                .await?;
             for (ptime_ms, (order, row)) in merged {
                 let Some(value) = row.first().copied().flatten() else {
                     continue;
@@ -859,28 +873,6 @@ async fn resolve_cross_group(
 }
 
 impl<'a> Query<'a> {
-    /// 読みの単位の元を突き合わせた行（`read_range` と同じ規則。予算は重なる組の値の数）。
-    async fn merge_unit(
-        &self,
-        unit: &ReadUnit,
-        spans: &[Option<(i64, i64)>],
-        tag_count: usize,
-    ) -> Result<Merged, TsQueryError> {
-        let mut orders = unit.orders.clone();
-        orders.sort_unstable();
-        let max_rows = self.budgets.overlap / tag_count.max(1);
-        let merged = match self.merge(orders, unit.lo, unit.hi, max_rows, spans).await {
-            Err(TsQueryError::TooManyRows { .. }) => {
-                return Err(TsQueryError::TooManyValues {
-                    max: self.budgets.overlap,
-                })
-            }
-            other => other?,
-        };
-        check_gaps(self.gaps, &merged)?;
-        Ok(merged)
-    }
-
     /// 1 つで読む締める前の元（SQLite の生の値を流して集計の行に。欠測が隠しうる行は誤り）。
     async fn rows_tstore(
         &self,
@@ -949,9 +941,10 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
-    /// 1 つで読む締めた元: `agg1h`・`agg1m` の行をそのまま（使う桶のある成果物だけを開く）、欠測が
-    /// 隠しうる桶だけ生の値から（隠される行があれば誤り。[`ArchivePlan`]）。読んだ
-    /// メタデータの周期・単位は読む前の見込みと同じでなければ誤り。
+    /// 1 つで読む締めた元の `[start, last]`: `agg1h`・`agg1m` の行をそのまま（使う桶のある
+    /// 成果物だけを開く）、欠測が隠しうる桶と元を区切った切れ目の掛かる桶だけ生の値から
+    /// （隠される行があれば誤り。[`ArchivePlan`]）。読んだメタデータの周期・単位は読む前の
+    /// 見込みと同じでなければ誤り。
     async fn rows_archive(
         &self,
         gi: usize,
@@ -969,6 +962,7 @@ impl<'a> Query<'a> {
             runs.widths,
             &hiding,
             (start, last),
+            Cuts::of(piece, (start, last)),
         );
         // 使う桶のある成果物だけ（正時の行では 1 分の集計を開かない）。
         let mut agg_entries: Vec<(i64, ArtifactEntry)> = Vec::new();
@@ -1179,7 +1173,14 @@ mod tests {
             vec![(2 * H, 2 * H + s, 0), (2 * H + 5 * M, 5 * H, 1)],
             vec![(from, end, 0)],
         ] {
-            let plan = ArchivePlan::new(from, end - 1, &widths, &hiding, (from, end - 1));
+            let plan = ArchivePlan::new(
+                from,
+                end - 1,
+                &widths,
+                &hiding,
+                (from, end - 1),
+                Cuts::default(),
+            );
             let (mut any_hour, mut any_minute) = (false, false);
             for t in (from..end).step_by(M as usize) {
                 let hour = plan.uses(H, bucket_start(t, H));
@@ -1208,15 +1209,43 @@ mod tests {
             assert!(!plan.uses(M, from - M) && !plan.uses(M, end));
             assert!(!plan.uses(H, 0) && !plan.uses(H, 6 * H));
         }
+        // 元を途中で区切った区間: 区間の中の時刻はちょうど 1 度ずつ、区間の外の行を含む桶は使わない。
+        // 切れ目は 1 分・1 時間の桶の途中と境ちょうど。
+        for (lo, hi) in [
+            (H + 10 * M + 20 * s, 4 * H + 5 * M + 40 * s),
+            (H, 5 * H),
+            (2 * H + 10 * M, 3 * H + 10 * M),
+            (3 * H + 10 * M + 10 * s, 3 * H + 40 * M),
+            (3 * H + 10 * M + 10 * s, 3 * H + 10 * M + 50 * s),
+            (H + 10 * s, H + 20 * s),
+        ] {
+            let cuts = Cuts {
+                start: Some(lo),
+                end: Some(hi),
+            };
+            let plan = ArchivePlan::new(from, end - 1, &widths, &[], (lo, hi - 1), cuts);
+            for t in (from..end).step_by(10 * s as usize) {
+                let used = [(H, bucket_start(t, H)), (M, bucket_start(t, M))]
+                    .into_iter()
+                    .filter(|&(width, bucket)| plan.uses(width, bucket))
+                    .inspect(|&(width, bucket)| {
+                        assert!(lo <= bucket && bucket + width <= hi, "{lo} {hi} {bucket}")
+                    })
+                    .count();
+                let raw = plan.raw_ranges.iter().filter(|r| r.0 <= t && t < r.1);
+                let want = usize::from(lo <= t && t < hi);
+                assert_eq!(used + raw.count(), want, "{lo} {hi} {t}");
+            }
+        }
         // 元が 1 時間の桶だけ・1 分の桶だけに掛かれば、もう一方は開かない。
-        let plan = |span| ArchivePlan::new(from, end - 1, &widths, &[], span);
+        let plan = |span| ArchivePlan::new(from, end - 1, &widths, &[], span, Cuts::default());
         let only_hour = plan((H, 2 * H));
         assert!(only_hour.use_hour && !only_hour.use_minute);
         let only_minute = plan((3 * H + 5, 3 * H + 10));
         assert!(!only_minute.use_hour && only_minute.use_minute);
         // 正時の境では 1 分の桶は無い。
         let whole = BucketWidths::new(0, 6 * H, &[row(0, 6 * H)]);
-        let plan = ArchivePlan::new(0, 6 * H - 1, &whole, &[], (0, 6 * H - 1));
+        let plan = ArchivePlan::new(0, 6 * H - 1, &whole, &[], (0, 6 * H - 1), Cuts::default());
         assert!(plan.use_hour && !plan.use_minute && plan.raw_ranges.is_empty());
     }
 }
