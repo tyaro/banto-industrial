@@ -1117,19 +1117,27 @@ pub(crate) async fn run_external_connection(
                 // to be due: groups firing for the same tick see the same link
                 // state and values (`crate::external`'s module doc). An earlier
                 // group's storage can run into the next tick, and a view from
-                // before it must not be recorded as that tick's. Only a newer
-                // tick takes it again, so event times never go back.
-                let mut taken: Option<(i64, ExternalSnapshot)> = None;
+                // before it must not be recorded as that tick's. A newer tick
+                // takes it again, and so do ticks chosen anew after a clock
+                // jump (a new generation of the grid), where the numbers do
+                // not compare. After a step back, event times go back too.
+                let mut taken: Option<(u64, i64, ExternalSnapshot)> = None;
                 for i in 0..group_count {
                     let Some(due) = timer.take_due(i).await else {
                         continue;
                     };
+                    // Read after `take_due`, which looks at the clock again.
+                    let generation = timer.grid.generation();
                     let snapshot = match &mut taken {
-                        Some((tick_ms, snapshot)) if due.tick_ms <= *tick_ms => snapshot,
+                        Some((taken_in, tick_ms, snapshot))
+                            if *taken_in == generation && due.tick_ms <= *tick_ms =>
+                        {
+                            snapshot
+                        }
                         _ => {
                             let snapshot = source.snapshot(&conn_key);
                             observe_link(&ctx, &conn_key, &snapshot, &mut link, due.tick_ms).await;
-                            &mut taken.insert((due.tick_ms, snapshot)).1
+                            &mut taken.insert((generation, due.tick_ms, snapshot)).2
                         }
                     };
                     record_external_group(
@@ -1906,11 +1914,22 @@ mod tests {
         );
     }
 
-    /// The first group's storage (here: the link event) runs into the next
-    /// tick while the link drops: the second group must not record the view
-    /// taken before that tick.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_external_group_on_a_newer_tick_takes_a_new_snapshot() {
+    /// What two 100 ms external groups on one connection left behind.
+    struct TwoGroupRun {
+        /// (group, ptime) -> the row's value.
+        rows: std::collections::BTreeMap<(&'static str, i64), Option<f64>>,
+        events: Vec<(EventKind, i64)>,
+    }
+
+    /// Run two external groups through one tick, the source Live at first.
+    /// Every event write calls `meanwhile` with the number of events written
+    /// before it: what happens while the first group's storage takes its time.
+    async fn run_two_external_groups(
+        meanwhile: impl Fn(usize, &ManualClock, &std::sync::Mutex<ExternalSnapshot>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> TwoGroupRun {
         use crate::external::{ExternalQuality, ExternalReading};
         use std::sync::Mutex;
 
@@ -1920,24 +1939,21 @@ mod tests {
                 self.0.lock().unwrap().clone()
             }
         }
-        /// Writing the first event takes one period, and the link drops
-        /// meanwhile.
-        struct SlowFirstWrite {
+        type Meanwhile = dyn Fn(usize, &ManualClock, &Mutex<ExternalSnapshot>) + Send + Sync;
+        struct SlowWrite {
             clock: Arc<ManualClock>,
             source: Arc<Mutex<ExternalSnapshot>>,
             written: Arc<Mutex<Vec<(EventKind, i64)>>>,
+            meanwhile: Box<Meanwhile>,
         }
-        impl crate::event::EventDestination for SlowFirstWrite {
+        impl crate::event::EventDestination for SlowWrite {
             fn submit(
                 &self,
                 event: CollectEvent,
                 _: &tokio::sync::broadcast::Sender<CollectEvent>,
             ) {
                 let mut written = self.written.lock().unwrap();
-                if written.is_empty() {
-                    self.clock.advance_ms(100);
-                    *self.source.lock().unwrap() = ExternalSnapshot::down(None);
-                }
+                (self.meanwhile)(written.len(), &self.clock, &self.source);
                 written.push((event.kind, event.ts_ms));
             }
         }
@@ -1982,10 +1998,11 @@ mod tests {
             writer_rx,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
-            events: EventSink::with_destination(Arc::new(SlowFirstWrite {
+            events: EventSink::with_destination(Arc::new(SlowWrite {
                 clock: manual.clone(),
                 source: source.clone(),
                 written: written.clone(),
+                meanwhile: Box::new(meanwhile),
             })),
             status: status.clone(),
             timing: timing.clone(),
@@ -2044,7 +2061,7 @@ mod tests {
         drop(writer_tx);
         let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
         writer.close().await.unwrap();
-        let mut rows = HashMap::new();
+        let mut rows = std::collections::BTreeMap::new();
         for file in banto_tstore::list_data_files(dir.path()).unwrap() {
             let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
             for key in ["g1", "g2"] {
@@ -2053,13 +2070,64 @@ mod tests {
                 }
             }
         }
+        let events = written.lock().unwrap().clone();
+        TwoGroupRun { rows, events }
+    }
+
+    /// The first group's storage (here: the link event) runs into the next
+    /// tick while the link drops: the second group must not record the view
+    /// taken before that tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_external_group_on_a_newer_tick_takes_a_new_snapshot() {
+        let run = run_two_external_groups(|written, clock, source| {
+            if written == 0 {
+                clock.advance_ms(100);
+                *source.lock().unwrap() = ExternalSnapshot::down(None);
+            }
+        })
+        .await;
+        let rows = &run.rows;
         assert_eq!(rows.get(&("g1", T0_MS + 100)), Some(&Some(1.0)));
         assert_eq!(rows.get(&("g2", T0_MS + 200)), Some(&None), "{rows:?}");
         assert_eq!(
-            *written.lock().unwrap(),
+            run.events,
             vec![
                 (EventKind::PlcConnected, T0_MS + 100),
                 (EventKind::PlcDisconnected, T0_MS + 200),
+            ]
+        );
+    }
+
+    /// The clock goes back 2 s during the first group's storage and the link
+    /// drops: the second group's tick is chosen anew and is *older* than the
+    /// view taken before, which must not be recorded as that tick's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_external_group_after_a_clock_step_back_takes_a_new_snapshot() {
+        let run = run_two_external_groups(|written, clock, source| match written {
+            0 => {
+                clock.advance_ms(-2_000);
+                *source.lock().unwrap() = ExternalSnapshot::down(None);
+            }
+            // The regression event, written while the second group is being
+            // decided on: its next tick comes within the same wake-up.
+            1 => clock.advance_ms(100),
+            _ => {}
+        })
+        .await;
+        let rows = &run.rows;
+        assert_eq!(rows.get(&("g1", T0_MS + 100)), Some(&Some(1.0)));
+        assert_eq!(rows.get(&("g2", T0_MS - 1_800)), Some(&None), "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|(&(_, ptime), value)| ptime >= T0_MS || value.is_none()),
+            "{rows:?}"
+        );
+        assert_eq!(
+            run.events,
+            vec![
+                (EventKind::PlcConnected, T0_MS + 100),
+                (EventKind::ClockRegressionEntered, T0_MS - 1_900),
+                (EventKind::PlcDisconnected, T0_MS - 1_800),
             ]
         );
     }

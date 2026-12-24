@@ -107,6 +107,8 @@ pub(crate) struct ClockGrid {
     /// Both clocks at the latest [`Self::observe`] (or at the start).
     last_wall_ms: i64,
     last_mono: Instant,
+    /// How often the ticks have been chosen anew (see [`Self::generation`]).
+    generation: u64,
 }
 
 impl ClockGrid {
@@ -132,7 +134,15 @@ impl ClockGrid {
             high_water_ms: wall_ms,
             last_wall_ms: wall_ms,
             last_mono: mono,
+            generation: 0,
         }
+    }
+
+    /// Goes up every time a clock jump, back or forward, makes every group's
+    /// ticks be chosen anew. Ticks of different generations do not compare: a
+    /// smaller one is not an earlier moment.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Take the current time into account. Call it whenever the clocks were
@@ -154,6 +164,7 @@ impl ClockGrid {
             self.high_water_ms.max(wall_ms)
         };
         if back || jumped_ms > CLOCK_TOLERANCE_MS {
+            self.generation += 1;
             for group in &mut self.groups {
                 group.restart(wall_ms, mono);
             }
@@ -631,6 +642,30 @@ mod tests {
         clocks.observe(&mut grid);
         clocks.pass(500);
         assert_eq!(clocks.take(&mut grid, 0), on_time(T0 - 13_000));
+    }
+
+    #[test]
+    fn only_a_big_jump_starts_a_new_generation() {
+        let mut clocks = Clocks::at(T0);
+        let mut grid = clocks.grid(&[100]);
+        clocks.pass(100);
+        clocks.observe(&mut grid);
+        // Small steps, either way.
+        clocks.set(-1_000);
+        clocks.observe(&mut grid);
+        clocks.set(1_000);
+        clocks.observe(&mut grid);
+        assert_eq!(grid.generation(), 0);
+
+        clocks.set(-1_001);
+        clocks.observe(&mut grid);
+        assert_eq!(grid.generation(), 1, "a big step back");
+        clocks.observe(&mut grid);
+        assert_eq!(grid.generation(), 1, "counted once");
+
+        clocks.set(1_001);
+        clocks.observe(&mut grid);
+        assert_eq!(grid.generation(), 2, "a big step forward");
     }
 
     #[test]

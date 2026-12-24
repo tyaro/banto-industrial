@@ -19,7 +19,8 @@
 //! A source delivers values **on change**. So the loop does not wait for
 //! messages; on every group tick it takes [`ExternalSource::snapshot`] - the
 //! latest value the source *holds* for every external name - and records
-//! that. A value that has not changed for an hour is still recorded every
+//! that. (Groups that fire together share one snapshot; a newer tick, or
+//! ticks chosen anew after a clock jump, take it again.) A value that has not changed for an hour is still recorded every
 //! cycle with Good quality (H4: the source's own timestamp is **not** used to
 //! judge freshness; Stale and Bad come only from the source's quality label
 //! and from the link not being Live). `snapshot` is synchronous and must be
