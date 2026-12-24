@@ -14,7 +14,7 @@ const PATH: &str = "/api/config-bundle?dryRun=true";
 const APPLY: &str = "/api/config-bundle?dryRun=false";
 
 fn declaration() -> Value {
-    json!({"version":1,"bundle":"leaps-main","connections":[{
+    json!({"version":1,"bundle":"app-main","connections":[{
         "name":"line1","protocol":"slmp","enabled":true,"simulation":false,
         "settings":{"host":"192.0.2.10","port":5007}
     }]})
@@ -456,13 +456,13 @@ async fn prune_only_removes_unchanged_owned_rows_after_reference_check() {
     let (etag, diff) = preview(&env, body.clone()).await;
     assert_eq!(diff["add"].as_array().unwrap().len(), 4);
     apply(&env, &body, &etag, StatusCode::OK).await;
-    let mut empty = json!({"version":1,"bundle":"leaps-main","prune":true,
+    let mut empty = json!({"version":1,"bundle":"app-main","prune":true,
         "connections":[],"groups":[],"tags":[],"wordBlocks":[]});
     let (etag, diff) = preview(&env, empty.clone()).await;
     assert_eq!(diff["remove"].as_array().unwrap().len(), 4);
     empty["bundle"] = json!("other");
     assert_eq!(preview(&env, empty.clone()).await.1["remove"], json!([]));
-    empty["bundle"] = json!("leaps-main");
+    empty["bundle"] = json!("app-main");
     sqlx::query("UPDATE tags SET comment='edited' WHERE name='alive'")
         .execute(&env.pool)
         .await
@@ -617,7 +617,7 @@ async fn prune_deletes_children_before_parents_and_is_idempotent() {
     let body = full_bundle();
     let (etag, _) = preview(&env, body.clone()).await;
     apply(&env, &body, &etag, StatusCode::OK).await;
-    let empty = json!({"version":1,"bundle":"leaps-main","prune":true,
+    let empty = json!({"version":1,"bundle":"app-main","prune":true,
         "connections":[],"groups":[],"tags":[],"wordBlocks":[]});
     let (etag, _) = preview(&env, empty.clone()).await;
     let result = apply(&env, &empty, &etag, StatusCode::OK).await;

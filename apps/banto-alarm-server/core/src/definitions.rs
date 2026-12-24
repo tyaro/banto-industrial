@@ -64,7 +64,7 @@ use sqlx::SqlitePool;
 
 use crate::store::{self, StoreError};
 
-/// 1 回の適用で受ける定義の上限。LEAPS の見積もり 1,000〜4,000 件と通信異常の最大 32 件が
+/// 1 回の適用で受ける定義の上限。利用側のアプリの見積もり 1,000〜4,000 件と通信異常の最大 32 件が
 /// 収まる値（2026-12-23 オーナー決定。#1620 の 4 の計測による）。
 pub const MAX_DEFINITIONS: usize = 4096;
 /// 警報の id・Project の id の長さの上限（文字数）。
