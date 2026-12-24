@@ -1386,7 +1386,7 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "never late");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let before = collector.timing()["grp:1"];
+        let before = collector.timing()["grp:1"].clone();
         assert!(before.recorded >= before.over_count);
         assert!(before.max_late_ms > 10 && before.max_late_ms >= before.last_late_ms);
         assert!(before.skipped >= 5, "{before:?}");
@@ -1442,6 +1442,31 @@ mod tests {
         assert!(handle.snapshot().is_empty());
         collector.stop().await.expect("stop");
         assert!(handle.snapshot().is_empty(), "readable after the stop");
+    }
+
+    /// The counters name the running connection: a group moved by
+    /// `apply_config` is counted from zero under the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_moved_group_is_counted_anew_under_its_new_connection() {
+        let dir = TempDir::new();
+        let (mut collector, factory, _live) =
+            start_slow(&dir, one_tag_config(), Duration::ZERO).await;
+        let handle = collector.timing_handle();
+        assert_eq!(handle.snapshot()["grp:1"].connection_key, "conn:1");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while handle.snapshot()["grp:1"].recorded < 50 {
+            assert!(tokio::time::Instant::now() < deadline, "never recorded");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut moved = one_tag_config();
+        moved.connections[0].key = "conn:2".to_string();
+        collector.apply_config(moved, factory).await.expect("move");
+        let after = handle.snapshot()["grp:1"].clone();
+        assert_eq!(after.connection_key, "conn:2");
+        assert!(after.recorded < 50, "{after:?}");
+        collector.stop().await.expect("stop");
     }
 
     /// A stop does not wait for the next tick, however far away it is.

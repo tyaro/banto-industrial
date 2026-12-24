@@ -248,6 +248,7 @@ pub(crate) fn reset_timing(timing: &TimingMap, plan: &ConnectionPlan) {
     let mut map = timing.write().expect("timing map lock poisoned");
     for group in &plan.groups {
         let fresh = GroupTiming {
+            connection_key: plan.key.clone(),
             period_ms: u64::from(group.period_ms),
             ..GroupTiming::default()
         };

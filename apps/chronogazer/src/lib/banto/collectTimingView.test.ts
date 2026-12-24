@@ -8,6 +8,7 @@ import {
 } from './collectTimingView';
 
 const TIMING: CollectTiming = {
+	connectionKey: 'conn:1',
 	periodMs: 1000,
 	lateThresholdMs: 500,
 	recorded: 10,
@@ -43,15 +44,15 @@ describe('collectTimingNote', () => {
 describe('timingRows', () => {
 	it('グループ ID の順に並べ、名前を引けないものはキーのまま出す', () => {
 		const rows = timingRows(
-			{ 'grp:10': TIMING, 'grp:2': { ...TIMING, skipped: 1 } },
+			{ 'grp:10': { ...TIMING, connectionKey: 'conn:9' }, 'grp:2': { ...TIMING, skipped: 1 } },
 			new Map([
 				['grp:2', '温度'],
-				['grp-conn:2', 'PLC1']
+				['conn:1', 'PLC1']
 			])
 		);
 		expect(rows.map((r) => [r.connection, r.group, r.severity])).toEqual([
 			['PLC1', '温度', 'missed'],
-			['-', 'grp:10', 'ok']
+			['conn:9', 'grp:10', 'ok']
 		]);
 	});
 });

@@ -58,6 +58,5 @@ describe('名前の表示', () => {
 		expect(timingConnectionLabel({ connectionId: 2, connectionName: null })).toBe(
 			'接続 #2（登録なし）'
 		);
-		expect(timingConnectionLabel({ connectionId: null, connectionName: null })).toBe('-');
 	});
 });

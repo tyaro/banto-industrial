@@ -15,7 +15,7 @@
  */
 import { listCollectionGroups, listPlcConnections, listTags } from './tagRegistryAdmin';
 
-/** キー（`conn:<id>` / `grp:<id>` / `tag:<id>`、`grp-conn:<id>` はグループの接続）→ 表示名。 */
+/** キー（`conn:<id>` / `grp:<id>` / `tag:<id>`）→ 表示名。 */
 export type KeyNames = ReadonlyMap<string, string>;
 
 interface Named {
@@ -25,7 +25,7 @@ interface Named {
 
 export function buildKeyNames(input: {
 	connections: readonly Named[];
-	groups: readonly (Named & { plcConnectionId?: number })[];
+	groups: readonly Named[];
 	tags: readonly (Named & { collectionGroupId: number })[];
 }): Map<string, string> {
 	const names = new Map<string, string>();
@@ -34,13 +34,8 @@ export function buildKeyNames(input: {
 	}
 	const groupNames = new Map(input.groups.map((group) => [group.id, group.name]));
 	const tagNameCount = new Map<string, number>();
-	const connectionNames = new Map(input.connections.map((c) => [c.id, c.name]));
 	for (const group of input.groups) {
 		names.set(`grp:${group.id}`, group.name);
-		// 収集の遅れの表の「接続」の列用: グループのキーから接続の名前を引く。
-		const connectionName =
-			group.plcConnectionId === undefined ? undefined : connectionNames.get(group.plcConnectionId);
-		if (connectionName !== undefined) names.set(`grp-conn:${group.id}`, connectionName);
 	}
 	for (const tag of input.tags) {
 		tagNameCount.set(tag.name, (tagNameCount.get(tag.name) ?? 0) + 1);

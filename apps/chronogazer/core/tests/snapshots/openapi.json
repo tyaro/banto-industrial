@@ -1529,6 +1529,9 @@
       },
       "GroupTimingView": {
         "properties": {
+          "connectionKey": {
+            "type": "string"
+          },
           "lastLateMs": {
             "format": "int64",
             "minimum": 0,
@@ -1566,6 +1569,7 @@
           }
         },
         "required": [
+          "connectionKey",
           "periodMs",
           "lateThresholdMs",
           "recorded",
@@ -2627,6 +2631,9 @@
               "data": {
                 "additionalProperties": {
                   "properties": {
+                    "connectionKey": {
+                      "type": "string"
+                    },
                     "lastLateMs": {
                       "format": "int64",
                       "minimum": 0,
@@ -2664,6 +2671,7 @@
                     }
                   },
                   "required": [
+                    "connectionKey",
                     "periodMs",
                     "lateThresholdMs",
                     "recorded",

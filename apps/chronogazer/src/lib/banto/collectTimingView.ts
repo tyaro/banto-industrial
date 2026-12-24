@@ -7,7 +7,7 @@ import type { CollectTiming, ReadoutState } from './collectAdmin';
 import type { KeyNames } from './collectNames';
 
 export const TIMING_EXPLANATION =
-	'値はその接続の収集を始めてからのものです（接続の構成を変えると 0 に戻ります）。遅れは予定の時刻から読み始めるまでの時間です。遅れた回数は、境界（周期の半分と 500 ms の短い方）を超えた回数です。記録できなかった回数は、遅れのため欠測にした回数です。';
+	'値はその接続の収集を始めてからのものです（接続の構成を変えると 0 に戻ります）。遅れは予定の時刻から読み始めるまでの時間です。遅れた回数は、境界（周期の半分と 500 ms の短い方）を超えた回数です。記録できなかった回数は、遅れのため欠測にした回数です（切断や書き込みの失敗による欠測は含みません）。';
 
 export type TimingSeverity = 'missed' | 'late' | 'ok';
 
@@ -60,7 +60,7 @@ export function timingRows(data: Record<string, CollectTiming>, names: KeyNames)
 		.sort(([a], [b]) => groupId(a) - groupId(b))
 		.map(([key, timing]) => ({
 			key,
-			connection: names.get(`grp-conn:${groupId(key)}`) ?? '-',
+			connection: names.get(timing.connectionKey) ?? timing.connectionKey,
 			group: names.get(key) ?? key,
 			severity: timingSeverity(timing),
 			timing

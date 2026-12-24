@@ -5,7 +5,7 @@
 import type { CollectionTimingGroup, CollectionTimingResponse } from './hubStatus';
 
 export const TIMING_EXPLANATION =
-	'値はその接続の収集を始めてからのものです（接続の構成を変えると 0 に戻ります）。遅れは予定の時刻から読み始めるまでの時間です。遅れた回数は、境界（周期の半分と 500 ms の短い方）を超えた回数です。記録できなかった回数は、遅れのため欠測にした回数です。';
+	'値はその接続の収集を始めてからのものです（接続の構成を変えると 0 に戻ります）。遅れは予定の時刻から読み始めるまでの時間です。遅れた回数は、境界（周期の半分と 500 ms の短い方）を超えた回数です。記録できなかった回数は、遅れのため欠測にした回数です（切断や書き込みの失敗による欠測は含みません）。';
 
 /** 表示の状態。「読み込み中」「読めない」「収集していない」「0 件」を分ける。 */
 export type TimingViewState = 'loading' | 'unreadable' | 'notRunning' | 'empty' | 'rows';
@@ -54,6 +54,5 @@ export function timingGroupLabel(
 export function timingConnectionLabel(
 	group: Pick<CollectionTimingGroup, 'connectionId' | 'connectionName'>
 ): string {
-	if (group.connectionName !== null) return group.connectionName;
-	return group.connectionId === null ? '-' : `接続 #${group.connectionId}（登録なし）`;
+	return group.connectionName ?? `接続 #${group.connectionId}（登録なし）`;
 }

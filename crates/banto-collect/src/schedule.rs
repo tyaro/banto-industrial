@@ -372,8 +372,11 @@ impl LatenessTracker {
 
 /// How punctually one group has been read since its connection's task
 /// started ([`crate::Collector::timing`]). In memory only.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupTiming {
+    /// The connection (`conn:<id>`) the running configuration reads the group
+    /// from; the registry may already say otherwise.
+    pub connection_key: String,
     /// The period of the running configuration, in ms.
     pub period_ms: u64,
     /// Ticks handled. A tick without a value (disconnected) counts, and so
@@ -983,6 +986,7 @@ mod tests {
         assert_eq!(
             timing,
             GroupTiming {
+                connection_key: String::new(),
                 period_ms: 0,
                 recorded: 3,
                 last_late_ms: 2,

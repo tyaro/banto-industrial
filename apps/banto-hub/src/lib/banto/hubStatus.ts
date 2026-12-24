@@ -567,7 +567,8 @@ export async function getHubStatus(signal?: AbortSignal): Promise<StatusResponse
 export interface CollectionTimingGroup {
 	groupId: number;
 	groupName: string | null;
-	connectionId: number | null;
+	/** 動いている構成の接続。名前は登録に無ければ `null`。 */
+	connectionId: number;
 	connectionName: string | null;
 	periodMs: number;
 	/** 「遅れた」と数える境界（周期の半分と 500 ms の短い方）。 */

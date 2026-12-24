@@ -618,6 +618,8 @@ export async function getCollectConnections(
  * （接続の構成を変えると 0 から）。
  */
 export interface CollectTiming {
+	/** 動いている構成でグループを読んでいる接続（`conn:<id>`）。 */
+	connectionKey: string;
 	periodMs: number;
 	/** 「遅れた」と数える境界（周期の半分と 500 ms の短い方）。 */
 	lateThresholdMs: number;

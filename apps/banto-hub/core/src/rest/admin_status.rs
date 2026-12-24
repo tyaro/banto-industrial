@@ -524,14 +524,15 @@ async fn admin_values(
 }
 
 /// `GET /api/collection/timing` の 1 グループ分。値は動いている収集の統計
-/// （[`banto_collect::GroupTiming`]）。名前と接続はレジストリから引くので、
-/// レジストリに無いグループ（削除が未適用など）は `null`。
+/// （[`banto_collect::GroupTiming`]）。接続の ID も動いている構成のもの。
+/// 名前はレジストリから引くので、レジストリに無いもの（削除が未適用など）は
+/// `null`。
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct AdminGroupTiming {
     group_id: i64,
     group_name: Option<String>,
-    connection_id: Option<i64>,
+    connection_id: i64,
     connection_name: Option<String>,
     period_ms: u64,
     late_threshold_ms: u64,
@@ -552,7 +553,7 @@ struct AdminCollectionTimingResponse {
 }
 
 /// `GET /api/collection/timing` - グループごとの収集の遅れ（管理系のみ）。
-/// 並びは接続 ID（`null` は最後）、グループ ID の順。
+/// 並びは接続 ID、グループ ID の順。
 async fn admin_collection_timing(
     State(state): State<TagSpaceState>,
 ) -> Result<Json<AdminCollectionTimingResponse>, ApiError> {
@@ -582,14 +583,14 @@ async fn admin_collection_timing(
         .filter_map(|(key, timing)| {
             let group_id: i64 = key.strip_prefix("grp:")?.parse().ok()?;
             let group = groups.iter().find(|g| g.id == group_id);
-            let connection_id = group.map(|g| g.plc_connection_id);
+            let connection_id: i64 = timing.connection_key.strip_prefix("conn:")?.parse().ok()?;
             Some(AdminGroupTiming {
                 group_id,
                 group_name: group.map(|g| g.name.clone()),
                 connection_id,
                 connection_name: connections
                     .iter()
-                    .find(|c| Some(c.id) == connection_id)
+                    .find(|c| c.id == connection_id)
                     .map(|c| c.name.clone()),
                 period_ms: timing.period_ms,
                 late_threshold_ms: timing.late_threshold_ms(),
@@ -601,7 +602,7 @@ async fn admin_collection_timing(
             })
         })
         .collect();
-    rows.sort_by_key(|row| (row.connection_id.unwrap_or(i64::MAX), row.group_id));
+    rows.sort_by_key(|row| (row.connection_id, row.group_id));
     Ok(Json(AdminCollectionTimingResponse {
         running: true,
         groups: rows,

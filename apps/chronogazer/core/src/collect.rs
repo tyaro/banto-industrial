@@ -1309,9 +1309,11 @@ pub struct ConnectionView {
 
 /// グループごとの収集の遅れの公開用の形（[`banto_collect::GroupTiming`]）。
 /// 接続の収集を始めてからの値で、接続先やパスは含まない。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupTimingView {
+    /// 動いている構成でグループを読んでいる接続（`conn:<id>`）。
+    pub connection_key: String,
     /// 動いている構成の周期（ms）。
     pub period_ms: u64,
     /// これを超えて遅れて読み始めたら「遅れ」（周期の半分と 500 ms の短い方）。
@@ -1331,8 +1333,9 @@ pub struct GroupTimingView {
 impl From<GroupTiming> for GroupTimingView {
     fn from(timing: GroupTiming) -> Self {
         Self {
-            period_ms: timing.period_ms,
             late_threshold_ms: timing.late_threshold_ms(),
+            connection_key: timing.connection_key,
+            period_ms: timing.period_ms,
             recorded: timing.recorded,
             last_late_ms: timing.last_late_ms,
             max_late_ms: timing.max_late_ms,
@@ -4564,6 +4567,7 @@ mod tests {
         assert_eq!(
             fields,
             [
+                "connectionKey",
                 "lastLateMs",
                 "lateThresholdMs",
                 "maxLateMs",
@@ -4576,6 +4580,62 @@ mod tests {
 
         svc.stop().await.expect("stop");
         assert_eq!(svc.timing(), Readout::NotRunning);
+    }
+
+    /// 収集の遅れの接続は動いている構成のもの: 登録だけを別の接続へ移しても、
+    /// 再起動するまでは元の接続。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timing_keeps_the_running_connection_until_a_restart() {
+        let dir = TempDir::new();
+        let (pool, svc) = service(&dir).await;
+        seed_one_tag(&pool, "40001").await;
+        let (a,): (i64,) = sqlx::query_as("SELECT id FROM plc_connections")
+            .fetch_one(&pool)
+            .await
+            .expect("connection a");
+        let connection_key = |svc: &CollectorService| {
+            let timing = svc.timing();
+            let data = timing.data().expect("ready");
+            assert_eq!(data.len(), 1, "{data:?}");
+            data.values()
+                .next()
+                .expect("one group")
+                .connection_key
+                .clone()
+        };
+
+        svc.start().await.expect("start");
+        assert_eq!(connection_key(&svc), format!("conn:{a}"));
+
+        let b = PlcConnectionService::new(pool.clone())
+            .create(PlcConnectionInput {
+                name: "PLC2".to_string(),
+                protocol: "modbus-tcp".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unit_id: 1,
+                enabled: true,
+                simulation: false,
+                word_order: "low_high".to_string(),
+                cpu_type: None,
+                database: None,
+                username: None,
+                secrets: Default::default(),
+                settings: None,
+            })
+            .await
+            .expect("connection b")
+            .id;
+        sqlx::query("UPDATE collection_groups SET plc_connection_id = ?")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .expect("move the group");
+        assert_eq!(connection_key(&svc), format!("conn:{a}"));
+
+        svc.restart().await.expect("restart");
+        assert_eq!(connection_key(&svc), format!("conn:{b}"));
+        svc.stop().await.expect("stop");
     }
 
     /// `/tags` の印（[`registry_exclusions`]）は、**収集の開始が外すものと
