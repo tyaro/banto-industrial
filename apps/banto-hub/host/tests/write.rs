@@ -218,6 +218,27 @@ impl TestApp {
             .expect("収集を開始できる");
         assert_eq!(status.state, CollectionState::Running, "{status:?}");
     }
+
+    /// 収集開始の直後は PLC への接続がまだのことがあり、その間の書込みは 502 に
+    /// なる。書込みの成功を期待する試験は、書く前にここで接続を待つ
+    /// （書込み自体はやり直さない）。
+    async fn wait_connected(&self) {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM plc_connections")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+        assert!(!ids.is_empty(), "PLC 接続が未登録");
+        for id in ids {
+            assert!(
+                wait_until(Duration::from_secs(10), || async {
+                    self.manager.broker_status(id)
+                        == Some(banto_broker::BrokerConnectionStatus::Connected)
+                })
+                .await,
+                "PLC 接続 {id} が Connected にならない"
+            );
+        }
+    }
 }
 
 async fn test_app(label: &str) -> TestApp {
@@ -502,6 +523,7 @@ async fn e2e_write_then_collection_reads_the_value_back_through_the_same_broker_
         true,
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
 
     let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
@@ -587,6 +609,7 @@ async fn e2e_modbus_write_then_collection_reads_the_value_back() {
         true,
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
 
     let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
@@ -1286,6 +1309,7 @@ async fn gate_bool_value_to_a_bit_tag_is_ok() {
         true,
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
     let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.flag"]).await;
 
@@ -1324,6 +1348,7 @@ async fn repeated_writes_to_one_tag_are_never_limited_or_tripped() {
         true,
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
     let (key, key_id) =
         common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01", "read"]).await;
@@ -1392,6 +1417,7 @@ async fn there_is_no_global_rate_limit_across_tags() {
         .unwrap();
     }
     app.commit_and_start().await;
+    app.wait_connected().await;
     app.write_control.enable();
     let scopes: Vec<&str> = scopes_owned.iter().map(String::as_str).collect();
     let (key, _id) = common::legacy_key(&app.pool, "writer", &scopes).await;
@@ -1430,6 +1456,7 @@ async fn successful_write_leaves_an_ok_audit_row() {
         true,
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
     let (key, key_id) = common::published_key(&app.pool, "writer", &[]).await;
 
@@ -1779,6 +1806,7 @@ async fn string_tag_write_lands_utf8_bytes_on_the_wire() {
         "utf8",
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
 
     let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.recipe"]).await;
@@ -1820,6 +1848,7 @@ async fn string_tag_write_lands_shift_jis_bytes_on_the_wire() {
         "shift_jis",
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
 
     let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.recipe"]).await;
@@ -2471,6 +2500,7 @@ async fn write_with_correlation_id_returns_audit_id_and_leaves_the_claims_in_the
         true,
     )
     .await;
+    app.wait_connected().await;
     app.write_control.enable();
     let (key, _id) = common::legacy_key(&app.pool, "writer", &["write:line1.fast.temp01"]).await;
 
@@ -2741,6 +2771,7 @@ async fn heartbeat_loop_audits_only_first_failures_and_recovery() {
         .await
         .unwrap();
     app.commit_and_start().await;
+    app.wait_connected().await;
     app.write_control.enable();
     let external_name = "line1.fast.alive";
     let (key, key_id) = common::legacy_key(&app.pool, "scada", &["write:line1.fast.alive"]).await;

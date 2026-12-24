@@ -1221,11 +1221,8 @@ async fn modbus_test_reuses_existing_broker_session_without_dialing_a_second_soc
         .await
         .expect("broker session should report Connected");
 
-    assert_eq!(
-        sim.connection_count(),
-        1,
-        "collection should hold one socket"
-    );
+    // collection should hold one socket
+    assert_connection_count(&sim, 1).await;
 
     // 接続テストを実行 - `connectionId`を渡し、既存 broker セッションを
     // 再利用させる。
@@ -1794,6 +1791,17 @@ async fn a_required_driver_secret_is_reported_as_a_settings_field() {
     assert!(message.contains("settings.token: 必須です"), "{message}");
 }
 
+/// 模擬 PLC は accept のタスクが動いてから接続を数えるので、接続する側が成功を
+/// 返した直後はまだ増えていないことがある。期限付きで待ってから、ちょうど
+/// `expected` であることを確かめる。
+async fn assert_connection_count(sim: &ModbusSimulator, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sim.connection_count() < expected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sim.connection_count(), expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secret_driver_probe_never_opens_saved_secret_and_reuses_unchanged_session() {
     let app = test_app_with_secret_driver("t12-secret-probe", true).await;
@@ -1853,7 +1861,7 @@ async fn secret_driver_probe_never_opens_saved_secret_and_reuses_unchanged_sessi
     )
     .await;
     assert_eq!(body["ok"], true, "{body}");
-    assert_eq!(sim.connection_count(), 1);
+    assert_connection_count(&sim, 1).await;
     assert_eq!(
         *app.secret_inputs.lock().unwrap(),
         vec![Some("temporary-token".to_owned())],
@@ -1876,6 +1884,8 @@ async fn secret_driver_probe_never_opens_saved_secret_and_reuses_unchanged_sessi
     .await
     .unwrap()
     .unwrap();
+    // 直接の接続テストの 1 本 + broker の 1 本。
+    assert_connection_count(&sim, 2).await;
     let sockets = sim.connection_count();
     let inputs = app.secret_inputs.lock().unwrap().len();
     // Destroy the sealed row after the broker has connected: reuse needs only the
@@ -1973,7 +1983,7 @@ async fn optional_saved_secret_requires_explicit_input_before_direct_probe() {
         .await;
         assert_eq!(body["ok"], true, "{body}");
     }
-    assert_eq!(sim.connection_count(), 3);
+    assert_connection_count(&sim, 3).await;
     assert_eq!(
         *app.secret_inputs.lock().unwrap(),
         vec![Some("temporary-optional-token".to_owned()), None, None],
@@ -1997,6 +2007,8 @@ async fn optional_saved_secret_requires_explicit_input_before_direct_probe() {
     .await
     .unwrap()
     .unwrap();
+    // 直接の接続テストの 3 本 + broker の 1 本。
+    assert_connection_count(&sim, 4).await;
     let sockets = sim.connection_count();
     let inputs = app.secret_inputs.lock().unwrap().len();
     sqlx::query("DELETE FROM plc_connection_secrets WHERE connection_id = ?")
