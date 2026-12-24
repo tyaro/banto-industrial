@@ -72,6 +72,47 @@ async fn audit(pool: &sqlx::SqlitePool, correlation: &str, expected: &str, reply
     assert!(detail.get("values").is_none());
 }
 
+// 製品は受付から 100 ms 以内にブローカーが始められないと、何も送らずに
+// word_block_busy を返す。遅い CI では超えるので、その応答だけをやり直す。
+// 監査は correlation_id ごとに 1 行なので、やり直しごとに別の ID を使う。
+// 戻り値の最後は、応答が返った回の correlation_id。
+async fn post_unless_busy(
+    addr: SocketAddr,
+    key: &str,
+    sim: &Simulator,
+    offset: u32,
+    values: &[u16],
+    correlation: &str,
+) -> (u16, Value, String) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut id = correlation.to_owned();
+    let mut attempt = 0;
+    loop {
+        let before = sim.write_command_count();
+        let (status, reply) = http(
+            addr,
+            "POST",
+            PATH,
+            Some(key),
+            Some(json!({"offset":offset,"values":values,"correlation_id":id})),
+        )
+        .await;
+        if status != 503 || reply["error"] != "word_block_busy" {
+            return (status, reply, id);
+        }
+        assert_eq!(reply["confirmedWords"], 0, "{reply}");
+        assert_eq!(reply["unsentWords"], values.len(), "{reply}");
+        assert_eq!(sim.write_command_count(), before, "busy なのに送信した");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "word_block_busy が続く: {reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attempt += 1;
+        id = format!("{correlation}-retry{attempt}");
+    }
+}
+
 async fn start_hub(
     dir: &tempfile::TempDir,
 ) -> (
@@ -145,18 +186,9 @@ async fn word_block_roundtrip_and_audit_on_native_slmp() {
         (32768, 8192, 9),
     ] {
         let values: Vec<_> = (0..count).map(|i| u16::MAX - i as u16).collect();
-        let correlation = format!("plan-{count}");
         let before = sim.write_command_count();
-        let (status, reply) = http(
-            addr,
-            "POST",
-            PATH,
-            Some(&key),
-            Some(json!({
-                "offset":offset,"values":values,"correlation_id":correlation
-            })),
-        )
-        .await;
+        let (status, reply, correlation) =
+            post_unless_busy(addr, &key, &sim, offset, &values, &format!("plan-{count}")).await;
         assert_eq!(status, 200, "{reply}");
         assert_eq!(reply["confirmedWords"], count);
         assert_eq!(sim.write_command_count(), before + frames);
@@ -205,16 +237,8 @@ async fn word_block_roundtrip_and_audit_on_native_slmp() {
             sim.inject_end_code(SlmpDevice::ZR, start + 960, 0xc051)
         }
         let before = sim.write_command_count();
-        let (status, reply) = http(
-            addr,
-            "POST",
-            PATH,
-            Some(&key),
-            Some(json!({
-                "offset":offset,"values":vec![77;2048],"correlation_id":correlation
-            })),
-        )
-        .await;
+        let (status, reply, sent_as) =
+            post_unless_busy(addr, &key, &sim, offset, &[77; 2048], correlation).await;
         assert_eq!(status, 502, "{reply}");
         assert_eq!(reply["confirmedWords"], 960);
         assert_eq!(reply["unknownWords"], if lost { 960 } else { 0 });
@@ -227,7 +251,7 @@ async fn word_block_roundtrip_and_audit_on_native_slmp() {
             if lost { 77 } else { 0 }
         );
         assert_eq!(sim.get_word(SlmpDevice::ZR, start + 1920), 0);
-        audit(&pool, correlation, result, &reply).await;
+        audit(&pool, &sent_as, result, &reply).await;
     }
     relay.await.unwrap();
     hub.shutdown().await;
