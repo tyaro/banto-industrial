@@ -478,7 +478,7 @@ async fn delayed_collection_reply_does_not_shift_the_next_word_read_cutoff() {
             // Only the first collection read (0401, D0/D1) is delayed.
             if request.get(15..17) == Some(&[1, 4][..]) {
                 if let Some(sent) = first.take() {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    tokio::time::sleep(Duration::from_millis(510)).await;
                     sent.send(tokio::time::Instant::now()).unwrap();
                 }
             }
@@ -497,15 +497,17 @@ async fn delayed_collection_reply_does_not_shift_the_next_word_read_cutoff() {
         .await
     );
     write_heartbeat(addr, &key, 1).await;
-    // 17 × 35 ms + 200 ms fits a fresh second with 205 ms to spare.
-    // The scheduled next collection is already at most 550 ms away.
-    let path = format!("{PATH}/read-now?offset=0&wordCount=8160");
+    // 9 steps (480 words each): 9 × 35 ms + 200 ms reserve = 515 ms. A cutoff
+    // wrongly based on the reply time would admit this until 485 ms after it.
+    // The scheduled next collection is at most 490 ms away; less the 200 ms
+    // reserve that is 290 ms < 315 ms, so the correct answer is always busy.
+    let path = format!("{PATH}/read-now?offset=0&wordCount=4320");
     let before = sim.read_command_count();
     let (status, busy) = http(addr, "GET", &path, Some(&key), None).await;
     assert_eq!(status, 503, "{busy}");
     assert_eq!(busy["error"], "word_block_busy");
     assert!(
-        released.elapsed() < Duration::from_millis(205),
+        released.elapsed() < Duration::from_millis(485),
         "missed the regression window"
     );
     assert_eq!(sim.read_command_count(), before);
@@ -520,7 +522,7 @@ async fn delayed_collection_reply_does_not_shift_the_next_word_read_cutoff() {
     write_heartbeat(addr, &key, 2).await;
     let (status, reply) = http(addr, "GET", &path, Some(&key), None).await;
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["values"].as_array().unwrap().len(), 8160);
+    assert_eq!(reply["values"].as_array().unwrap().len(), 4320);
     hub.shutdown().await;
     relay.abort();
     pool.close().await;
