@@ -59,7 +59,8 @@
 //! key (H4: no new `EventKind`) with exactly the PLC tasks' meaning
 //! ([`LinkTracker`]): `plc_connected` the first time the link is Live,
 //! `plc_disconnected` when a Live link drops, `plc_reconnected` when it comes
-//! back. The state is sampled **once per wake in which a group is due** and
+//! back. The state is sampled **once per wake in which a group is due** (and
+//! again within that wake when a later group is due for a newer tick) and
 //! only edges are emitted, so a sub-tick flicker of the link never reaches the event table
 //! and a long outage is one `plc_disconnected` (the #344 rule).
 
@@ -95,8 +96,9 @@ pub struct ExternalReading {
 }
 
 /// One consistent view of everything the source holds, taken once per
-/// wake (every group firing in that wake reads the same view, so two
-/// groups can never disagree about whether the link was Live).
+/// wake (groups firing for the same tick read the same view, so they can
+/// never disagree about whether the link was Live). A group whose tick is
+/// newer, because an earlier group's storage ran into it, gets a new view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternalSnapshot {
     pub link: ExternalLink,
@@ -141,7 +143,8 @@ impl ExternalSnapshot {
 /// implements it; [`crate::Collector::start_with_sources`] takes it.
 ///
 /// **Contract for implementors**: [`Self::snapshot`] is called from the
-/// collection task on every wake in which a group is due. It must not block on I/O, must not
+/// collection task on every wake in which a group is due (again within one wake
+/// when the tick moves on). It must not block on I/O, must not
 /// wait on an async lock, and should cost about one read lock plus a copy of
 /// the held values. It reports [`ExternalLink::Live`] only when the values it
 /// returns are the source's current ones.

@@ -132,8 +132,10 @@
 //! and append-failure trackers, and the same row/cache/threshold step
 //! (`record_ticks`) as [`run_connection`] - only the source of a tick's values
 //! differs. On every wake in which a group is due it takes
-//! one [`crate::external::ExternalSource::snapshot`] (synchronous and
-//! lock-light, never the network), turns the link state into
+//! a [`crate::external::ExternalSource::snapshot`] (synchronous and
+//! lock-light, never the network), takes a new one within the same wake only
+//! when a later group is due for a newer tick (an earlier group's storage ran
+//! into it), turns the link state into
 //! `plc_connected` / `plc_disconnected` / `plc_reconnected` edges
 //! ([`crate::external::LinkTracker`], the #344 rule) and the per-tag
 //! readings into cache + row values ([`crate::external::classify_external`]).
@@ -880,7 +882,7 @@ async fn record_group(
 }
 
 /// #383 段階3 P3: an external group's tick - each tag's reading from the
-/// wake's one `snapshot`, mapped by [`classify_external`] (the
+/// tick's `snapshot`, mapped by [`classify_external`] (the
 /// `crate::external` table), then the same [`record_ticks`] a PLC group uses.
 async fn record_external_group(
     group: &GroupPlan,
@@ -1111,20 +1113,23 @@ pub(crate) async fn run_external_connection(
             }
 
             _ = precise_sleep(wait) => {
-                // One snapshot per wake, taken when the first group turns out
-                // to be due: every group firing now sees the same link state
-                // and values (`crate::external`'s module doc).
-                let mut taken: Option<ExternalSnapshot> = None;
+                // One snapshot per tick, taken when the first group turns out
+                // to be due: groups firing for the same tick see the same link
+                // state and values (`crate::external`'s module doc). An earlier
+                // group's storage can run into the next tick, and a view from
+                // before it must not be recorded as that tick's. Only a newer
+                // tick takes it again, so event times never go back.
+                let mut taken: Option<(i64, ExternalSnapshot)> = None;
                 for i in 0..group_count {
                     let Some(due) = timer.take_due(i).await else {
                         continue;
                     };
                     let snapshot = match &mut taken {
-                        Some(snapshot) => snapshot,
-                        None => {
+                        Some((tick_ms, snapshot)) if due.tick_ms <= *tick_ms => snapshot,
+                        _ => {
                             let snapshot = source.snapshot(&conn_key);
                             observe_link(&ctx, &conn_key, &snapshot, &mut link, due.tick_ms).await;
-                            taken.insert(snapshot)
+                            &mut taken.insert((due.tick_ms, snapshot)).1
                         }
                     };
                     record_external_group(
@@ -1897,6 +1902,164 @@ mod tests {
                 (T0_MS, Some(1.0)),
                 (fresh_ptime, Some(3.0)),
                 (fresh_ptime + 100, Some(4.0)),
+            ]
+        );
+    }
+
+    /// The first group's storage (here: the link event) runs into the next
+    /// tick while the link drops: the second group must not record the view
+    /// taken before that tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_external_group_on_a_newer_tick_takes_a_new_snapshot() {
+        use crate::external::{ExternalQuality, ExternalReading};
+        use std::sync::Mutex;
+
+        struct Source(Arc<Mutex<ExternalSnapshot>>);
+        impl ExternalSource for Source {
+            fn snapshot(&self, _: &str) -> ExternalSnapshot {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        /// Writing the first event takes one period, and the link drops
+        /// meanwhile.
+        struct SlowFirstWrite {
+            clock: Arc<ManualClock>,
+            source: Arc<Mutex<ExternalSnapshot>>,
+            written: Arc<Mutex<Vec<(EventKind, i64)>>>,
+        }
+        impl crate::event::EventDestination for SlowFirstWrite {
+            fn submit(
+                &self,
+                event: CollectEvent,
+                _: &tokio::sync::broadcast::Sender<CollectEvent>,
+            ) {
+                let mut written = self.written.lock().unwrap();
+                if written.is_empty() {
+                    self.clock.advance_ms(100);
+                    *self.source.lock().unwrap() = ExternalSnapshot::down(None);
+                }
+                written.push((event.kind, event.ts_ms));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manual = Arc::new(ManualClock::new(T0_MS, 9 * 3_600_000));
+        let clock: Arc<dyn Clock> = manual.clone();
+        let config = StoreConfig {
+            groups: ["g1", "g2"]
+                .map(|key| GroupConfig {
+                    key: key.to_string(),
+                    name: key.to_string(),
+                    period_ms: 100,
+                    tags: vec![TagColumn {
+                        key: format!("{key}:t"),
+                        name: "T".to_string(),
+                        data_type: "f64".to_string(),
+                        unit: None,
+                        decimals: 0,
+                    }],
+                })
+                .to_vec(),
+        };
+        let writer = Arc::new(
+            TsWriter::open(dir.path(), config, clock.clone())
+                .await
+                .expect("writer should open"),
+        );
+        let (writer_tx, writer_rx) = watch::channel(writer.clone());
+        let reading = ExternalReading {
+            value: Some(1.0),
+            quality: ExternalQuality::Good,
+        };
+        let source = Arc::new(Mutex::new(ExternalSnapshot::live(HashMap::from([(
+            "n".to_string(),
+            reading,
+        )]))));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let status: StatusMap = Arc::new(RwLock::new(HashMap::new()));
+        let timing = TimingMap::default();
+        let ctx = TaskContext {
+            writer_rx,
+            clock: clock.clone(),
+            current: CurrentValuesHandle::new(clock.clone()),
+            events: EventSink::with_destination(Arc::new(SlowFirstWrite {
+                clock: manual.clone(),
+                source: source.clone(),
+                written: written.clone(),
+            })),
+            status: status.clone(),
+            timing: timing.clone(),
+            backoff: BackoffConfig::default(),
+            simulation: false,
+            factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
+        };
+        let group = |key: &str| GroupPlan {
+            key: key.to_string(),
+            period: Duration::from_millis(100),
+            period_ms: 100,
+            requests: vec![],
+            external_names: vec!["n".to_string()],
+            tags: vec![crate::config::TagPlan {
+                key: format!("{key}:t"),
+                scaling: None,
+                thresholds: Thresholds::default(),
+            }],
+        };
+        let plan = ConnectionPlan {
+            key: "conn:1".to_string(),
+            config: crate::config::ProtocolConfig::External,
+            simulation: false,
+            groups: vec![group("g1"), group("g2")],
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run_external_connection(
+            plan,
+            ctx,
+            Arc::new(Source(source)),
+            stop_rx,
+        ));
+        // The status appears once the ticks are chosen; only then move on.
+        let wait_for = |done: Box<dyn Fn() -> bool + Send>| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("timed out");
+        };
+        let seen = status.clone();
+        wait_for(Box::new(move || {
+            seen.read().unwrap().contains_key("conn:1")
+        }))
+        .await;
+        manual.advance_ms(100);
+        let seen = timing.clone();
+        wait_for(Box::new(move || seen.read().unwrap().contains_key("g2"))).await;
+        stop_tx.send(true).unwrap();
+        task.await.unwrap();
+
+        // The rows, not the current values: g1 may already have gone round
+        // again for the new tick when the stop arrives.
+        drop(writer_tx);
+        let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
+        writer.close().await.unwrap();
+        let mut rows = HashMap::new();
+        for file in banto_tstore::list_data_files(dir.path()).unwrap() {
+            let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
+            for key in ["g1", "g2"] {
+                for sample in reader.read_range(key, i64::MIN, i64::MAX).await.unwrap() {
+                    rows.insert((key, sample.ptime_ms), sample.values[0]);
+                }
+            }
+        }
+        assert_eq!(rows.get(&("g1", T0_MS + 100)), Some(&Some(1.0)));
+        assert_eq!(rows.get(&("g2", T0_MS + 200)), Some(&None), "{rows:?}");
+        assert_eq!(
+            *written.lock().unwrap(),
+            vec![
+                (EventKind::PlcConnected, T0_MS + 100),
+                (EventKind::PlcDisconnected, T0_MS + 200),
             ]
         );
     }

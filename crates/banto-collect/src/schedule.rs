@@ -25,10 +25,16 @@
 //! | --- | --- |
 //! | back by at most [`CLOCK_TOLERANCE_MS`] | the next tick stays; no tick is recorded twice |
 //! | back by more | the next ticks are chosen anew from the new time; colliding rows are overwritten (H4) |
-//! | forward by more than [`CLOCK_TOLERANCE_MS`] past a tick | that tick is not recorded; the next one is chosen anew |
+//! | forward by more than [`CLOCK_TOLERANCE_MS`] | every group of the connection chooses its next tick anew; ticks jumped over are not recorded |
 //!
 //! "Back" is measured against the highest *clock value* seen, not the last
 //! tick, so small steps back add up until they count as a big one.
+//!
+//! "Forward" is the step between two consecutive [`ClockGrid::observe`]s: how
+//! much more the wall clock advanced than the monotonic one. It does not
+//! depend on any group's deadline, so all periods judge it alike. The steps
+//! are deliberately not summed: a slow correction (NTP slewing) adds a few ms
+//! at a time and, added up over hours, would look like a jump.
 
 use std::time::Duration;
 
@@ -98,6 +104,9 @@ pub(crate) struct ClockGrid {
     /// Deliberately not [`ClockRegressionTracker`]'s: after a big step back
     /// this one restarts from the new time, so a second one is noticed too.
     high_water_ms: i64,
+    /// Both clocks at the latest [`Self::observe`] (or at the start).
+    last_wall_ms: i64,
+    last_mono: Instant,
 }
 
 impl ClockGrid {
@@ -121,32 +130,39 @@ impl ClockGrid {
         Self {
             groups,
             high_water_ms: wall_ms,
+            last_wall_ms: wall_ms,
+            last_mono: mono,
         }
     }
 
     /// Take the current time into account. Call it whenever the clocks were
     /// read: at the top of the loop, and before deciding on a group.
     pub fn observe(&mut self, wall_ms: i64, mono: Instant) {
-        if wall_ms < self.high_water_ms.saturating_sub(CLOCK_TOLERANCE_MS) {
-            self.high_water_ms = wall_ms;
+        // How much more the wall clock moved than real time did, since the
+        // previous look only (see the module doc).
+        let real_ms = mono.saturating_duration_since(self.last_mono).as_millis();
+        let jumped_ms = wall_ms
+            .saturating_sub(self.last_wall_ms)
+            .saturating_sub(i64::try_from(real_ms).unwrap_or(i64::MAX));
+        self.last_wall_ms = wall_ms;
+        self.last_mono = mono;
+
+        let back = wall_ms < self.high_water_ms.saturating_sub(CLOCK_TOLERANCE_MS);
+        self.high_water_ms = if back {
+            wall_ms
+        } else {
+            self.high_water_ms.max(wall_ms)
+        };
+        if back || jumped_ms > CLOCK_TOLERANCE_MS {
             for group in &mut self.groups {
                 group.restart(wall_ms, mono);
             }
             return;
         }
-        self.high_water_ms = self.high_water_ms.max(wall_ms);
 
         for group in &mut self.groups {
             if wall_ms < group.next_ms {
                 group.deadline = deadline_of(group.next_ms, wall_ms, mono);
-                continue;
-            }
-            // Past the tick by the wall clock. If the monotonic clock does not
-            // account for it, the wall clock was set forward.
-            let past_ms = wall_ms.saturating_sub(group.next_ms);
-            let late_ms = i64::try_from(late_ms(group.deadline, mono)).unwrap_or(i64::MAX);
-            if past_ms.saturating_sub(late_ms) > CLOCK_TOLERANCE_MS {
-                group.restart(wall_ms, mono);
             }
         }
     }
@@ -652,6 +668,76 @@ mod tests {
         assert_eq!(clocks.take(&mut grid, 0), None);
         clocks.pass(299);
         assert_eq!(clocks.take(&mut grid, 0), on_time(T0 + 3_000));
+    }
+
+    #[test]
+    fn a_step_forward_before_a_60_second_deadline_is_noticed() {
+        let mut clocks = Clocks::at(T0);
+        let mut grid = clocks.grid(&[60_000]);
+        clocks.pass(58_000);
+        clocks.observe(&mut grid);
+        clocks.set(2_500);
+        assert_eq!(clocks.take(&mut grid, 0), None, "60.000 is not recorded");
+        assert_eq!(grid.next_wait(clocks.wall), Duration::from_secs(1));
+        clocks.pass(59_500);
+        assert_eq!(clocks.take(&mut grid, 0), on_time(T0 + 120_000));
+    }
+
+    #[test]
+    fn a_step_forward_is_judged_alike_for_every_period() {
+        for (step, jumped) in [(1_000, false), (1_001, true)] {
+            let mut clocks = Clocks::at(T0);
+            let mut grid = clocks.grid(&[100, 60_000]);
+            clocks.pass(59_500);
+            clocks.take(&mut grid, 0).expect("due");
+            clocks.set(step);
+            // The wall clock is now past both groups' next tick.
+            assert_eq!(clocks.take(&mut grid, 0).is_none(), jumped, "{step}");
+            assert_eq!(clocks.take(&mut grid, 1).is_none(), jumped, "{step}");
+        }
+    }
+
+    #[test]
+    fn a_step_forward_during_a_long_read_is_noticed() {
+        let mut clocks = Clocks::at(T0);
+        let mut grid = clocks.grid(&[1_000, 60_000]);
+        clocks.pass(1_000);
+        assert_eq!(clocks.take(&mut grid, 0), on_time(T0 + 1_000));
+        clocks.pass(57_000); // group 0's read ...
+        clocks.set(2_500); // ... during which the clock is set
+        assert_eq!(clocks.take(&mut grid, 0), None);
+        assert_eq!(clocks.take(&mut grid, 1), None);
+    }
+
+    #[test]
+    fn being_2500_ms_late_without_a_step_is_recorded_as_lateness() {
+        let mut clocks = Clocks::at(T0);
+        let mut grid = clocks.grid(&[60_000]);
+        clocks.pass(58_000);
+        clocks.observe(&mut grid);
+        clocks.pass(4_500);
+        assert_eq!(
+            clocks.take(&mut grid, 0),
+            Some(DueTick {
+                tick_ms: T0 + 60_000,
+                late_ms: 2_500,
+                skipped: 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_slow_correction_never_adds_up_to_a_jump() {
+        let mut clocks = Clocks::at(T0);
+        let mut grid = clocks.grid(&[1_000]);
+        let mut recorded = 0;
+        // 5 ms gained in every second: 3,000 ms in all.
+        for _ in 0..600 {
+            clocks.pass(995);
+            clocks.set(5);
+            recorded += i32::from(clocks.take(&mut grid, 0).is_some());
+        }
+        assert_eq!(recorded, 600);
     }
 
     #[test]
