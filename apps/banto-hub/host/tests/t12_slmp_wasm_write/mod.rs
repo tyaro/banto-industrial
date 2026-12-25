@@ -1357,7 +1357,20 @@ async fn hub_api_timeout_then_explicit_recovery_and_revoked_key_rejection() {
         rows_after, matching_rows,
         "revoked request must not create a write audit row"
     );
-    assert_eq!(commands_before_revoke, commands_after_revoke);
+    // 60 秒周期の収集は毎分 0 秒に読むので（#1662）、この間に 0x0401（読取り）が
+    // 増えることがある。読取りだけを除いて比べる。
+    let not_reads = |commands: &[(u16, u32)]| -> Vec<(u16, u32)> {
+        commands
+            .iter()
+            .copied()
+            .filter(|(command, _)| *command != 0x0401)
+            .collect()
+    };
+    assert_eq!(
+        not_reads(&commands_before_revoke),
+        not_reads(&commands_after_revoke),
+        "a revoked key request must not send anything to the PLC"
+    );
     assert_eq!(accepted_before_revoke, accepted_after_revoke);
     assert!(first_closed);
     assert!(second_accepted);
