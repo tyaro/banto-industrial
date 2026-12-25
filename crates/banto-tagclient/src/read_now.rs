@@ -27,6 +27,9 @@
 //!    write may take effect after the read-now.
 //! 4. Nothing is promised for a read-now sent concurrently with a write, or
 //!    for a write made over another connection or another Hub.
+//! 5. Nothing is promised when the Hub's settings changed in between: a name
+//!    then may mean another connection or address, so the read-now may look
+//!    at another place than the write did.
 //!
 //! [`ReadNowValue::t`] is when the Hub finished the read and built the
 //! response (Hub clock, epoch milliseconds), not when the PLC sampled the

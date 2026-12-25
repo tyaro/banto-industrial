@@ -306,9 +306,10 @@ impl RestClient {
     /// are on the same connection of the same Hub. It does **not** promise
     /// that the value equals what was written, that the PLC program has
     /// already reacted to the write, anything after
-    /// [`ErrorKind::WriteUncertain`], or anything for a concurrent write or a
-    /// write through another connection or Hub. See the [`crate::read_now`]
-    /// module doc.
+    /// [`ErrorKind::WriteUncertain`], anything for a concurrent write or a
+    /// write through another connection or Hub, or anything when the tag's
+    /// connection or address was changed in between. See the
+    /// [`crate::read_now`] module doc.
     ///
     /// The returned `t` is the Hub's clock when it built the response, not the
     /// PLC's sampling time, and two read-nows are not one instant.
