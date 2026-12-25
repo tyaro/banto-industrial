@@ -137,6 +137,7 @@ mod tests {
             period_ms: 100,
             enabled: true,
             writable: false,
+            write_together: false,
             tag_kind: "plc".into(),
             expression: None,
             retain: false,

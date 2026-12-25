@@ -2,6 +2,11 @@
 //! フレームとして確かめる。この口だけが 0403 と 1402 を使う(収集は 0401)。
 use super::sequence::{audits, Relay, RANDOM_READ, RANDOM_WRITE};
 use super::*;
+use banto_tagclient::{
+    Endpoint, RequestedValue, RestClient, SecretApiKey, TogetherOutcome, TogetherReport,
+    WriteOptions,
+};
+use tokio::net::TcpListener;
 // 0403・1402 に答える方の模擬 PLC(`super` のものは 0401・1401 とラベルだけ)。
 use banto_plc::slmp::simulator::Simulator;
 
@@ -258,5 +263,89 @@ async fn a_caller_that_goes_away_does_not_stop_the_write_or_its_audit() {
     scene.assert_audits(2, "ok").await;
     assert_eq!(scene.real(), 42.5);
     assert_eq!(scene.relay.random_writes(), [(1, 1)]);
+    scene.sim.stop();
+}
+
+/// 実物の Hub の応答を SDK(`write_together`)が読めること。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sdk_writes_tags_together() {
+    let scene = scene("together-sdk").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = scene.app.router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = RestClient::with_request_timeout(
+        Endpoint::new(format!("http://{address}")).unwrap(),
+        SecretApiKey::new(scene.key.clone()).unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(client
+        .fetch_status()
+        .await
+        .unwrap()
+        .supports_write_together());
+    let [mv, trkf, status] = ["mv", "trkf", "status"].map(|name| scene.tag(name));
+    let catalog = client.fetch_catalog().await.unwrap();
+    for name in [&mv, &trkf] {
+        let tag = catalog.tags.iter().find(|t| t.external_name == *name);
+        assert!(tag.unwrap().write_together, "{name}");
+    }
+    let audited = |report: &TogetherReport| report.writes().iter().all(|w| w.audit_id().is_some());
+    let options = WriteOptions::default().with_correlation_id("job-1");
+    let real_and_bit = [
+        (mv.as_str(), RequestedValue::Num(42.5)),
+        (trkf.as_str(), RequestedValue::Bool(true)),
+    ];
+
+    // 口の無い Hub では単票の口(`/values/{tag}`)に当たる。形が合わず、何も書かれない。
+    let old = json!({ "writes": [{ "tag": mv, "v": 1.0 }] });
+    let request = HttpRequest::post("/api/v1/values/write-together-absent")
+        .header("Authorization", format!("Bearer {}", scene.key))
+        .header("Content-Type", "application/json")
+        .body(Body::from(old.to_string()))
+        .unwrap();
+    let response = scene.app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(scene.sim.write_command_count(), 0);
+
+    let report = client
+        .write_together(&real_and_bit, options.clone())
+        .await
+        .unwrap();
+    assert!(report.is_completed(), "{report:?}");
+    assert!(audited(&report), "{report:?}");
+    assert_eq!(scene.relay.random_writes(), [(1, 1)]);
+    assert!(scene.relay.writes().is_empty());
+    assert_eq!(scene.real(), 42.5);
+    assert_eq!(scene.sim.get_word(SlmpDevice::D, 300), 0x00F8);
+
+    let written = scene.sim.write_command_count();
+    let overlap = [
+        (status.as_str(), RequestedValue::Num(1.0)),
+        (trkf.as_str(), RequestedValue::Bool(false)),
+    ];
+    let report = client
+        .write_together(&overlap, options.clone())
+        .await
+        .unwrap();
+    assert_eq!(report.outcome(), TogetherOutcome::Rejected, "{report:?}");
+    assert_eq!(report.writes()[0].code(), Some("write_failed"));
+    assert_eq!(scene.sim.write_command_count(), written);
+    assert_eq!(scene.relay.random_writes().len(), 1);
+
+    scene.sim.fail_next_random_write_after(1, 0xC051);
+    let report = client
+        .write_together(&real_and_bit, options.clone())
+        .await
+        .unwrap();
+    assert_eq!(report.outcome(), TogetherOutcome::Uncertain, "{report:?}");
+    assert_eq!(report.code(), Some("plc_error"));
+    assert!(audited(&report), "{report:?}");
+    assert_eq!(scene.relay.random_writes().len(), 2, "never resent");
+
+    server.abort();
     scene.sim.stop();
 }

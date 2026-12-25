@@ -4,14 +4,14 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
-利用側のアプリ向けの SDK（`banto-tagclient`）に PLC からその場で読む口を、警報サーバーに種別ごとに履歴を引く口を、Hub に要求の順に書いて失敗したら止める口と、複数のタグを 1 回の要求で読む口を足しました。
+利用側のアプリ向けの SDK（`banto-tagclient`）に PLC からその場で読む口を、警報サーバーに種別ごとに履歴を引く口を、Hub に要求の順に書いて失敗したら止める口と、複数のタグを 1 回の要求で読む口と書く口を足しました。
 
 ### Hub
 
 追加
 
 - `POST /api/v1/values/sequence` で、同じ接続の 1〜16 件を要求の順に 1 件ずつ書けます。1 件が失敗か結果不明になったら、残りは送りません。途中で書込みの受付を止めたときや Hub の終了が始まったときも、残りは送りません。先頭に「このタグがこの値のときだけ」の条件（`only_if`）を付けられます。対応の有無は `capabilities` の `write_sequence_v1` で分かります。Hub を通らない書込みは防げません（[契約](docs/hub/write-sequence-design.md)、#1669）。
-- `POST /api/v1/values/write-together` で、同じ接続の 1〜64 件を PLC への 1 回の書込み要求で書けます。REAL の操作量と、状態のワードの中の 1 ビットのような離れた番地の組も渡せます（SLMP のランダム書込み 1402。iQ-R はワードだけで 80 点、Q/L は 160 点まで。実機は未確認）。1 回にまとまらないときは、何も書かずに断ります。書込みの要求を送った後に成功と言えなければ、PLC が異常を返したときも `uncertain` です。接続ごとの対応は `GET /api/v1/tags` の `write_together` で分かります。ワードの中のビットは読んでから書き戻すので、その間に PLC が同じワードへ加えた変更を消すことがあります。同じスキャンで反映されることは約束しません（[契約](docs/hub/write-together-design.md)、#1668）。
+- `POST /api/v1/values/write-together` で、同じ接続の 1〜64 件を PLC への 1 回の書込み要求で書けます。REAL の操作量と、状態のワードの中の 1 ビットのような離れた番地の組も渡せます（SLMP のランダム書込み 1402。iQ-R はワードだけで 80 点、Q/L は 160 点まで。実機は未確認）。1 回にまとまらないときは、何も書かずに断ります。書込みの要求を送った後に成功と言えなければ、PLC が異常を返したときも `uncertain` です。接続ごとの対応は `GET /api/v1/tags` の `write_together` で分かります。ワードの中のビットは読んでから書き戻すので、その間に PLC が同じワードへ加えた変更を消すことがあります。同じスキャンで反映されることは約束しません。模擬の接続は書く範囲の重なりと 1402 の上限を調べないので、`completed` でも実機の接続で 1 回にまとまる保証にはなりません（[契約](docs/hub/write-together-design.md)、#1668）。
 - `POST /api/v1/values/read-now` で、同じ接続の 1〜64 件のタグを、PLC への 1 回の要求でまとめて読めます。モードの 3 ビットのような組を、読む間に変わった値と混ぜずに受け取るための口です。SLMP では、離れた番地や D と M の混在も 1 回で読めます（ランダム読出し 0403。iQ-R は 96 点、Q/L は 192 点まで。実機は未確認）。1 回にまとまらないときは、何も読まずに断ります。同じスキャンの値であることは約束しません（[使い方](docs/hub/read-now-together-design.md)、#1670）。
 
 ### banto-tagclient
@@ -21,6 +21,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - `RestClient::read_tag_now` で、収集を待たずに 1 タグを PLC から読めます。書込みの成功を受け取った後に呼ぶと、同じ Hub の同じ接続では、その書込みより後の値が返ります。PLC のプログラムが反応し終えていることまでは約束しません（[契約と失敗の分類](docs/crates/banto-tagclient-design.md)、#1670）。
 - `RestClient::write_sequence` で、Hub の順番書きを呼べます。途中で止まったときも `Ok` で返るので、`is_completed()` と件ごとの結果を見てください。応答が確かめられないときは `WriteUncertain` です。先に `HubStatus::supports_write_sequence()` で対応の有無を確かめます（[使い方](docs/crates/banto-tagclient-design.md)、#1669）。
 - `RestClient::read_tags_now` で、同じ接続の複数のタグを、PLC への 1 回の要求で読めます。全件がそろったときだけ値が返り、同じスキャンの値であることは約束しません。先に `HubStatus::supports_read_together()` で対応の有無を確かめます（[使い方](docs/crates/banto-tagclient-design.md)、#1670）。
+- `RestClient::write_together` で、同じ接続の複数のタグを、PLC への 1 回の書込み要求で書けます。結果は全件で 1 つで、断られた場合も `Ok` で返るので `is_completed()` を見てください。`Uncertain` と `WriteUncertain` では自動で再送しないでください。先に `HubStatus::supports_write_together()` とタグの `write_together` で対応を確かめます。`CatalogTag` に欄 `write_together` が増えたので、構造体を直接組み立てるコードは直しが要ります（[使い方](docs/crates/banto-tagclient-design.md)、#1668）。
 
 ### 警報サーバー
 

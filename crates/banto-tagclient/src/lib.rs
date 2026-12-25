@@ -47,6 +47,15 @@
 //! not a success by itself: [`SequenceReport`] says what was written. Check
 //! [`HubStatus::supports_write_sequence`] first.
 //!
+//! [`RestClient::write_together`] (#1668) has the Hub write up to 64 tags of
+//! one connection with one write request to the PLC, or nothing. Check
+//! [`HubStatus::supports_write_together`], then
+//! [`CatalogTag::write_together`](types::CatalogTag::write_together), call it
+//! and check [`TogetherReport::is_completed`]. After
+//! [`TogetherOutcome::Uncertain`] or [`ErrorKind::WriteUncertain`] do not
+//! resend automatically: a read showing the old value does not prove that
+//! nothing was written.
+//!
 //! [`RestClient::write_tag`] is deliberately independent of `worker.rs`'s
 //! reconnect/backoff supervisor: it is a single request that never retries
 //! automatically (2026-09-01 owner decision), because resending a write the
@@ -118,6 +127,7 @@ pub mod types;
 mod worker;
 pub mod write;
 pub mod write_sequence;
+pub mod write_together;
 mod ws_transport;
 
 pub use binding::{
@@ -135,9 +145,10 @@ pub use secret::{SecretApiKey, SecretError};
 pub use types::{
     BindingView, CatalogSnapshot, CatalogTag, CollectionMode, GenerationSnapshot, HubStatus,
     StableTagId, TagClientConnectionState, TagClientState, ValueEntry, ValueQuality, ValueSource,
-    ValuesSnapshot, READ_NOW_TOGETHER_V1, WRITE_CONTRACT_V1, WRITE_SEQUENCE_V1,
+    ValuesSnapshot, READ_NOW_TOGETHER_V1, WRITE_CONTRACT_V1, WRITE_SEQUENCE_V1, WRITE_TOGETHER_V1,
 };
 pub use write::{RequestedValue, WriteOptions, WriteReceipt};
 pub use write_sequence::{
     SequenceEntry, SequenceOutcome, SequenceReport, SequenceState, WriteSequence,
 };
+pub use write_together::{TogetherEntry, TogetherOutcome, TogetherReport};

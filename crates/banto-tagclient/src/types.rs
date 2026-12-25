@@ -222,6 +222,14 @@ pub struct CatalogTag {
     pub period_ms: i64,
     pub enabled: bool,
     pub writable: bool,
+    /// Whether the kind of this tag's connection supports
+    /// `POST /api/v1/values/write-together`
+    /// ([`RestClient::write_together`](crate::RestClient::write_together),
+    /// #1668). It says nothing about whether the tag may be written, and a set
+    /// that does not go into one request is still refused. `false` from a Hub
+    /// that predates it.
+    #[serde(default)]
+    pub write_together: bool,
     pub tag_kind: String,
     pub expression: Option<String>,
     pub retain: bool,
@@ -243,6 +251,10 @@ pub const WRITE_SEQUENCE_V1: &str = "write_sequence_v1";
 /// Capability name for reading several tags with one PLC request (#1670,
 /// `POST /api/v1/values/read-now`, docs/hub/read-now-together-design.md).
 pub const READ_NOW_TOGETHER_V1: &str = "read_now_together_v1";
+
+/// Capability name for writing several tags with one PLC request (#1668,
+/// `POST /api/v1/values/write-together`, docs/hub/write-together-design.md).
+pub const WRITE_TOGETHER_V1: &str = "write_together_v1";
 
 /// The subset of `GET /api/v1/status` a consumer needs to decide which Hub
 /// contracts it may rely on (#1223). The version string cannot tell (it was
@@ -296,6 +308,13 @@ impl HubStatus {
     /// ([`READ_NOW_TOGETHER_V1`]).
     pub fn supports_read_together(&self) -> bool {
         self.has_capability(READ_NOW_TOGETHER_V1)
+    }
+
+    /// Whether the Hub can write several tags with one PLC request
+    /// ([`WRITE_TOGETHER_V1`]). Whether a connection can is on each
+    /// [`CatalogTag::write_together`].
+    pub fn supports_write_together(&self) -> bool {
+        self.has_capability(WRITE_TOGETHER_V1)
     }
 }
 
@@ -728,6 +747,7 @@ mod tests {
             period_ms: 100,
             enabled: true,
             writable: false,
+            write_together: false,
             tag_kind: "tag".into(),
             expression: None,
             retain: false,

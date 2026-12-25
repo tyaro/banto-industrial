@@ -94,6 +94,8 @@ impl From<TogetherReport> for WriteTogetherResponse {
 /// 接続ごとの対応は `GET /api/v1/tags` の `write_together` で分かる。ワードの中のビットを書くと、
 /// 読んでから書くまでの間に PLC が同じワードへ加えた変更を消すことがある(ビットデバイスを
 /// ワードの値と混ぜたときの、同じ 16 点も)。同じスキャンで反映されることは約束しない。
+/// 模擬の接続は書く範囲の重なりと SLMP のランダム書込みの上限を調べないので、`completed` でも
+/// 実機の接続で 1 回にまとまる保証にはならない。
 #[utoipa::path(
     post,
     path = "/api/v1/values/write-together",
