@@ -6,7 +6,8 @@
 //!
 //! `0001`〜`0006` は banto `apps/admin-template/core/migrations-joiner-sqlite/` と同じ。
 //! 利用者の表は持たない。`0101`〜`0107` は以前の警報サーバーの業務の表の写し。0108 は SCADA の ACK の記録、0109 は確認の
-//! 要求 ID、0110 はイベントの分類キー（`events.labels`、#1620。書いた時点の定義の値）。
+//! 要求 ID、0110 はイベントの分類キー（`events.labels`、#1620。書いた時点の定義の値）、0111 は
+//! そのキー `class` の式の索引（#1659。[`history_sql`]）。
 //! `migrations-sqlite/` は旧版の DB を再現する試験にだけ残す。旧版の DB は変換せず、
 //! 別のデータフォルダで新規に始める。
 //!
@@ -778,9 +779,27 @@ pub async fn read_acknowledgement(
     .transpose()
 }
 
-/// 分類キーの条件（キー → 値）。キーごとの値のどれかに完全一致し（OR）、全部のキーを満たす
-/// （AND）。
-pub type LabelConditions = BTreeMap<String, Vec<String>>;
+/// 1 つの分類キーの条件。値のどれかに完全一致するか、`missing` ならそのキーが無い（OR）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LabelCondition {
+    /// 合わせる値（重複は無い）。
+    pub values: Vec<String>,
+    /// そのキーの無い行（`labels` が NULL の行も）に合う。
+    pub missing: bool,
+}
+
+impl LabelCondition {
+    /// キーの値（無ければ `None`）が合うか。
+    pub(crate) fn matches(&self, value: Option<&String>) -> bool {
+        match value {
+            Some(value) => self.values.contains(value),
+            None => self.missing,
+        }
+    }
+}
+
+/// 分類キーの条件（キー → 条件）。全部のキーを満たす（AND）。
+pub type LabelConditions = BTreeMap<String, LabelCondition>;
 
 /// 履歴の口（新しい順）の絞り込み。どれも `None`（空）なら絞らない。
 #[derive(Debug, Clone, Default)]
@@ -795,7 +814,8 @@ pub struct HistoryFilter {
     pub alarm_id: Option<String>,
     /// イベントが属する Project の id（`events.project_id`。所属なし・不明の行は合わない）。
     pub project_id: Option<String>,
-    /// 分類キー（[`LabelConditions`]）。`labels` が NULL の行と、そのキーの無い行は合わない。
+    /// 分類キー（[`LabelConditions`]）。`labels` が NULL の行と、そのキーの無い行は、
+    /// [`LabelCondition::missing`] のときだけ合う。
     pub labels: LabelConditions,
     /// 通番がこれ未満（続きのカーソル）。
     pub before: Option<i64>,
@@ -819,44 +839,21 @@ pub async fn read_history(
     filter: &HistoryFilter,
     limit: u32,
 ) -> Result<HistoryPage, StoreError> {
-    let kinds = if filter.kinds.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&filter.kinds)?)
-    };
+    let (sql, binds) = history_sql(filter, limit)?;
     let mut tx = pool.begin().await?;
     let history_id: String =
         sqlx::query_scalar("SELECT history_id FROM history WHERE singleton = 1")
             .fetch_one(&mut *tx)
             .await?;
     // 組むのは静的な断片だけで、値は全部バインドする（[`history_sql`]）。
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(history_sql(filter)));
-    // 値のバインドは [`history_sql`] が書いた順（渡された絞り込みだけ）。
-    if let Some(from_ms) = filter.from_ms {
-        query = query.bind(from_ms);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for bind in binds {
+        query = match bind {
+            Bind::Int(value) => query.bind(value),
+            Bind::Text(value) => query.bind(value),
+        };
     }
-    if let Some(to_ms) = filter.to_ms {
-        query = query.bind(to_ms);
-    }
-    if let Some(kinds) = kinds {
-        query = query.bind(kinds);
-    }
-    if let Some(alarm_id) = filter.alarm_id.as_deref() {
-        query = query.bind(alarm_id);
-    }
-    if let Some(project_id) = filter.project_id.as_deref() {
-        query = query.bind(project_id);
-    }
-    for (key, values) in &filter.labels {
-        // キーは形を確かめた英数字・`_`・`-` だけだが、SQL には埋めずに path として渡す。
-        query = query
-            .bind(format!("$.\"{key}\""))
-            .bind(serde_json::to_string(values)?);
-    }
-    if let Some(before) = filter.before {
-        query = query.bind(before);
-    }
-    let rows = query.bind(i64::from(limit) + 1).fetch_all(&mut *tx).await?;
+    let rows = query.fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let more = rows.len() > limit as usize;
     let events = rows
@@ -871,44 +868,128 @@ pub async fn read_history(
     })
 }
 
-/// 履歴の口の SQL。絞り込みは**渡されたものだけ**を WHERE に書く（`?n IS NULL OR …` の
-/// 形にすると、SQLite は続きのカーソル `seq < ?` を integer primary key の範囲検索に使えず、
-/// 表を全部なめる。Codex のレビュー、2026-12-09）。プレースホルダの順は
-/// from・to・kinds・alarm・project・labels（キーの順に path と値の列）・before・limit
-/// （渡されたものだけ）。
-fn history_sql(filter: &HistoryFilter) -> String {
-    let mut clauses: Vec<&str> = Vec::new();
-    if filter.from_ms.is_some() {
-        clauses.push("wall_time_ms >= ?");
+/// 履歴の口の SQL にバインドする値。
+#[derive(Debug, Clone)]
+enum Bind {
+    Int(i64),
+    Text(String),
+}
+
+/// WHERE の静的な断片と、その中のプレースホルダに順に入れる値。
+type Clause = (&'static str, Vec<Bind>);
+
+/// 索引 `events_class`（0111）を持つ分類キー。
+const INDEXED_LABEL: &str = "class";
+// 式は 0111 の索引と同じ形にする（path をバインドすると索引が使われない）。
+const CLASS_EQUALS: &str = "json_extract(labels, '$.\"class\"') = ?";
+const CLASS_MISSING: &str = "json_extract(labels, '$.\"class\"') IS NULL";
+
+/// 索引の無い分類キーの条件。
+fn label_clause(key: &str, condition: &LabelCondition) -> Result<Clause, StoreError> {
+    // キーは形を確かめた英数字・`_`・`-` だけだが、SQL には埋めずに path として渡す。
+    let path = Bind::Text(format!("$.\"{key}\""));
+    let values = Bind::Text(serde_json::to_string(&condition.values)?);
+    Ok(match (condition.values.is_empty(), condition.missing) {
+        (true, true) => ("json_extract(labels, ?) IS NULL", vec![path]),
+        (false, true) => (
+            "(json_extract(labels, ?) IS NULL \
+             OR json_extract(labels, ?) IN (SELECT value FROM json_each(?)))",
+            vec![path.clone(), path, values],
+        ),
+        (_, false) => (
+            "json_extract(labels, ?) IN (SELECT value FROM json_each(?))",
+            vec![path, values],
+        ),
+    })
+}
+
+/// `clauses` を WHERE にして足し、値を同じ順に積む。
+fn push_where<'a>(
+    sql: &mut String,
+    binds: &mut Vec<Bind>,
+    clauses: impl Iterator<Item = &'a Clause>,
+) {
+    for (index, (clause, values)) in clauses.enumerate() {
+        sql.push_str(if index == 0 { " WHERE " } else { " AND " });
+        sql.push_str(clause);
+        binds.extend(values.iter().cloned());
     }
-    if filter.to_ms.is_some() {
-        clauses.push("wall_time_ms < ?");
+}
+
+/// 新しい順の `LIMIT` を足す。
+fn push_newest(sql: &mut String, binds: &mut Vec<Bind>, limit: i64) {
+    sql.push_str(" ORDER BY seq DESC LIMIT ?");
+    binds.push(Bind::Int(limit));
+}
+
+/// 履歴の口の SQL とバインドする値（`limit` + 1 件まで読む）。絞り込みは**渡されたものだけ**を
+/// WHERE に書く（`?n IS NULL OR …` の形にすると、SQLite は続きのカーソル `seq < ?` を integer
+/// primary key の範囲検索に使えず、表を全部なめる。Codex のレビュー、2026-12-09）。
+///
+/// 分類キー `class`（#1659）は索引の式で絞る。枝（値ごと・キーの無い行）が 2 つ以上のときは、
+/// 枝ごとに索引を新しい順に `limit` + 1 件まで読んで `UNION ALL` し、その通番の行を読む
+/// （1 つの条件にまとめると、合う行を全部並べ直すため）。ほかの条件は全部の枝の中に入れる。
+/// 枝どうしは重ならない。
+fn history_sql(filter: &HistoryFilter, limit: u32) -> Result<(String, Vec<Bind>), StoreError> {
+    let mut clauses: Vec<Clause> = Vec::new();
+    if let Some(from_ms) = filter.from_ms {
+        clauses.push(("wall_time_ms >= ?", vec![Bind::Int(from_ms)]));
+    }
+    if let Some(to_ms) = filter.to_ms {
+        clauses.push(("wall_time_ms < ?", vec![Bind::Int(to_ms)]));
     }
     if !filter.kinds.is_empty() {
-        clauses.push("kind IN (SELECT value FROM json_each(?))");
+        let kinds = Bind::Text(serde_json::to_string(&filter.kinds)?);
+        clauses.push(("kind IN (SELECT value FROM json_each(?))", vec![kinds]));
     }
-    if filter.alarm_id.is_some() {
-        clauses.push("alarm_id = ?");
+    if let Some(alarm_id) = &filter.alarm_id {
+        clauses.push(("alarm_id = ?", vec![Bind::Text(alarm_id.clone())]));
     }
-    if filter.project_id.is_some() {
-        clauses.push("project_id = ?");
+    if let Some(project_id) = &filter.project_id {
+        clauses.push(("project_id = ?", vec![Bind::Text(project_id.clone())]));
     }
-    clauses.extend(
-        filter
-            .labels
-            .iter()
-            .map(|_| "json_extract(labels, ?) IN (SELECT value FROM json_each(?))"),
-    );
-    if filter.before.is_some() {
-        clauses.push("seq < ?");
+    let mut branches: Vec<Clause> = Vec::new();
+    for (key, condition) in &filter.labels {
+        if key == INDEXED_LABEL {
+            branches.extend(
+                condition
+                    .values
+                    .iter()
+                    .map(|value| (CLASS_EQUALS, vec![Bind::Text(value.clone())])),
+            );
+            if condition.missing {
+                branches.push((CLASS_MISSING, Vec::new()));
+            }
+            if !branches.is_empty() {
+                continue;
+            }
+        }
+        clauses.push(label_clause(key, condition)?);
     }
+    if let Some(before) = filter.before {
+        clauses.push(("seq < ?", vec![Bind::Int(before)]));
+    }
+    let rows = i64::from(limit) + 1;
     let mut sql = concat!("SELECT ", event_columns!(), " FROM events").to_owned();
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
+    let mut binds = Vec::new();
+    if branches.len() < 2 {
+        push_where(&mut sql, &mut binds, branches.iter().chain(&clauses));
+    } else {
+        sql.push_str(" WHERE seq IN (");
+        for (index, branch) in branches.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(" UNION ALL ");
+            }
+            sql.push_str("SELECT seq FROM (SELECT seq FROM events");
+            let conditions = std::iter::once(branch).chain(&clauses);
+            push_where(&mut sql, &mut binds, conditions);
+            push_newest(&mut sql, &mut binds, rows);
+            sql.push(')');
+        }
+        sql.push(')');
     }
-    sql.push_str(" ORDER BY seq DESC LIMIT ?");
-    sql
+    push_newest(&mut sql, &mut binds, rows);
+    Ok((sql, binds))
 }
 
 /// 追いつきの口が「続けられない」と答えた理由。
@@ -945,6 +1026,16 @@ pub struct CatchUp {
     pub more: bool,
 }
 
+/// 今までに振った `events.seq` の最大（1 件も無ければ 0）。行を消した後も戻らないように、
+/// 表の `MAX(seq)` でなく `sqlite_sequence` を読む。
+const ASSIGNED_SEQ_SQL: &str =
+    "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'events'";
+
+/// 履歴に今までに振った最後の通番（1 件も無ければ 0）。
+pub async fn last_event_seq(pool: &SqlitePool) -> Result<i64, StoreError> {
+    Ok(sqlx::query_scalar(ASSIGNED_SEQ_SQL).fetch_one(pool).await?)
+}
+
 /// 古い順の追いつき（`GET /api/v1/alarms/events`）。`after` は (履歴の id, 通番)、
 /// `None` は今の履歴の最初から。
 ///
@@ -970,11 +1061,9 @@ pub async fn read_events_after(
         sqlx::query_scalar("SELECT history_id FROM history WHERE singleton = 1")
             .fetch_one(&mut *tx)
             .await?;
-    let assigned: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'events'",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let assigned: i64 = sqlx::query_scalar(ASSIGNED_SEQ_SQL)
+        .fetch_one(&mut *tx)
+        .await?;
     let (reset, start) = match after {
         None => (None, 0),
         Some((id, _)) if id != history_id => (Some(ResetReason::HistoryChanged), 0),
@@ -1245,7 +1334,13 @@ mod tests {
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.events[0].labels, None);
         let filter = HistoryFilter {
-            labels: BTreeMap::from([("process".to_owned(), vec!["pretreat".to_owned()])]),
+            labels: BTreeMap::from([(
+                "process".to_owned(),
+                LabelCondition {
+                    values: vec!["pretreat".to_owned()],
+                    missing: false,
+                },
+            )]),
             ..HistoryFilter::default()
         };
         let page = read_history(&pool, &filter, 10).await.unwrap();
@@ -1403,7 +1498,8 @@ mod tests {
             },
         ];
         for filter in &filters {
-            let sql = format!("EXPLAIN QUERY PLAN {}", history_sql(filter));
+            let (sql, _) = history_sql(filter, 10).unwrap();
+            let sql = format!("EXPLAIN QUERY PLAN {sql}");
             let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .fetch_all(&pool)
                 .await
@@ -1423,7 +1519,260 @@ mod tests {
             );
         }
         // 絞らなければ WHERE は無い（通番の降順に読むだけ）。
-        assert!(!history_sql(&HistoryFilter::default()).contains("WHERE"));
+        let (sql, _) = history_sql(&HistoryFilter::default(), 10).unwrap();
+        assert!(!sql.contains("WHERE"));
+        pool.close().await;
+    }
+
+    /// 0110 までの DB に 0111 が当たり、既存の行が分類キーで引ける。
+    #[tokio::test]
+    async fn migration_0111_indexes_previous_events_by_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = banto_storage::connect_sqlite(dir.path().join(DB_FILE_NAME))
+            .await
+            .unwrap();
+        let mut previous = sqlx::migrate!("./migrations-joiner-sqlite");
+        previous.migrations = previous
+            .iter()
+            .filter(|m| m.version < 111)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        previous.run(&pool).await.unwrap();
+        history_id(&pool).await.unwrap();
+        for (id, labels) in [("field", Some(r#"{"class":"field"}"#)), ("none", None)] {
+            sqlx::query("INSERT INTO events (event_id,wall_time_ms,source,kind,labels,detail) VALUES (?,1,'alarmServer','occurred',?,'{}')")
+                .bind(id).bind(labels).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let pool = open(dir.path()).await.unwrap();
+        for (condition, expected) in [
+            (class_condition(&["field"], false), vec!["field"]),
+            (class_condition(&[], true), vec!["none"]),
+            (class_condition(&["field"], true), vec!["none", "field"]),
+        ] {
+            let filter = HistoryFilter {
+                labels: condition,
+                ..HistoryFilter::default()
+            };
+            let page = read_history(&pool, &filter, 10).await.unwrap();
+            let got: Vec<&str> = page.events.iter().map(|e| e.event_id.as_str()).collect();
+            assert_eq!(got, expected, "{filter:?}");
+        }
+        assert_eq!(last_event_seq(&pool).await.unwrap(), 2);
+        // 行を消しても、振った最大は戻らない。
+        sqlx::query("DELETE FROM events")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(last_event_seq(&pool).await.unwrap(), 2);
+        pool.close().await;
+    }
+
+    /// 分類キーの条件を値の種類と組み合わせた表で、SQL を通した結果（`limit=2` で最後まで
+    /// たどる）が、全件を素直に絞った結果と一致する（#1659。抜けも重なりも無い）。
+    #[tokio::test]
+    async fn the_label_conditions_match_a_plain_filter_when_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(dir.path()).await.unwrap();
+        history_id(&pool).await.unwrap();
+        // `labels` が NULL の行と、`class` の無い行と、値の違う行。
+        let classes = [None, Some(""), Some("field"), Some("system"), Some("mes")];
+        let processes = [None, Some("a"), Some("b")];
+        let kinds = ["occurred", "acked", "definitionsApplied"];
+        let mut tx = pool.begin().await.unwrap();
+        for index in 0..90_usize {
+            let class = classes[index % classes.len()];
+            let process = processes[(index / 5) % processes.len()];
+            // `class` が `None` の行は `labels` ごと NULL。`""` は `class` の無い map。
+            let labels = class.map(|class| {
+                let mut map = serde_json::Map::new();
+                if !class.is_empty() {
+                    map.insert("class".into(), class.into());
+                }
+                if let Some(process) = process {
+                    map.insert("process".into(), process.into());
+                }
+                serde_json::Value::Object(map).to_string()
+            });
+            sqlx::query(
+                "INSERT INTO events (event_id,wall_time_ms,source,kind,alarm_id,project_id,labels,detail) \
+                 VALUES (?,?,'alarmServer',?,?,?,?,'{}')",
+            )
+            .bind(format!("e{index}"))
+            // 時刻は通番の順と揃えない。
+            .bind(i64::try_from((index * 37) % 90).unwrap())
+            .bind(kinds[(index / 2) % kinds.len()])
+            .bind(format!("alarm-{}", index % 4))
+            .bind(if index % 7 == 0 { None } else { Some("p1") })
+            .bind(labels)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let all = read_history(&pool, &HistoryFilter::default(), 1000)
+            .await
+            .unwrap()
+            .events;
+        assert_eq!(all.len(), 90);
+
+        let condition = |values: &[&str], missing| LabelCondition {
+            values: values.iter().map(|value| (*value).to_owned()).collect(),
+            missing,
+        };
+        let class_conditions = [
+            None,
+            Some(condition(&["field"], false)),
+            Some(condition(&[], true)),
+            Some(condition(&["field"], true)),
+            Some(condition(&["field", "system"], false)),
+            Some(condition(&["field", "system"], true)),
+        ];
+        let process_conditions = [
+            None,
+            Some(condition(&["a"], false)),
+            Some(condition(&[], true)),
+            Some(condition(&["a"], true)),
+        ];
+        let base = HistoryFilter::default();
+        let others = [
+            base.clone(),
+            HistoryFilter {
+                kinds: vec!["acked".into()],
+                ..base.clone()
+            },
+            HistoryFilter {
+                kinds: vec!["occurred".into(), "definitionsApplied".into()],
+                before: Some(60),
+                ..base.clone()
+            },
+            HistoryFilter {
+                from_ms: Some(20),
+                to_ms: Some(70),
+                ..base.clone()
+            },
+            HistoryFilter {
+                alarm_id: Some("alarm-1".into()),
+                ..base.clone()
+            },
+            HistoryFilter {
+                project_id: Some("p1".into()),
+                before: Some(45),
+                ..base.clone()
+            },
+        ];
+        for class in &class_conditions {
+            for process in &process_conditions {
+                for other in &others {
+                    let mut filter = other.clone();
+                    for (key, wanted) in [("class", class), ("process", process)] {
+                        if let Some(wanted) = wanted {
+                            filter.labels.insert(key.to_owned(), wanted.clone());
+                        }
+                    }
+                    let expected: Vec<i64> = all
+                        .iter()
+                        .filter(|e| {
+                            filter.from_ms.is_none_or(|from| e.wall_time_ms >= from)
+                                && filter.to_ms.is_none_or(|to| e.wall_time_ms < to)
+                                && (filter.kinds.is_empty() || filter.kinds.contains(&e.kind))
+                                && filter
+                                    .alarm_id
+                                    .as_ref()
+                                    .is_none_or(|id| e.alarm_id.as_ref() == Some(id))
+                                && filter
+                                    .project_id
+                                    .as_ref()
+                                    .is_none_or(|id| e.project_id.as_ref() == Some(id))
+                                && filter.before.is_none_or(|before| e.seq < before)
+                                && filter.labels.iter().all(|(key, wanted)| {
+                                    wanted.matches(
+                                        e.labels.as_ref().and_then(|labels| labels.get(key)),
+                                    )
+                                })
+                        })
+                        .map(|e| e.seq)
+                        .collect();
+                    let mut walked = Vec::new();
+                    let mut page_filter = filter.clone();
+                    loop {
+                        let page = read_history(&pool, &page_filter, 2).await.unwrap();
+                        assert!(page.events.len() <= 2);
+                        walked.extend(page.events.iter().map(|e| e.seq));
+                        if !page.more {
+                            break;
+                        }
+                        page_filter.before = page.events.last().map(|last| last.seq);
+                    }
+                    assert_eq!(walked, expected, "{filter:?}");
+                }
+            }
+        }
+        pool.close().await;
+    }
+
+    fn class_condition(values: &[&str], missing: bool) -> LabelConditions {
+        BTreeMap::from([(
+            INDEXED_LABEL.to_owned(),
+            LabelCondition {
+                values: values.iter().map(|value| (*value).to_owned()).collect(),
+                missing,
+            },
+        )])
+    }
+
+    /// `class` の条件は索引 `events_class` を使い、表を全部なめず、並べ直さない（#1659）。
+    #[tokio::test]
+    async fn the_class_conditions_use_the_expression_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(dir.path()).await.unwrap();
+        assert_eq!(last_event_seq(&pool).await.unwrap(), 0);
+        let conditions = [
+            class_condition(&["field"], false),
+            class_condition(&[], true),
+            class_condition(&["field", "system"], false),
+            class_condition(&["field"], true),
+            class_condition(&["field", "system"], true),
+        ];
+        for labels in conditions {
+            for before in [None, Some(10)] {
+                let filter = HistoryFilter {
+                    labels: labels.clone(),
+                    before,
+                    ..HistoryFilter::default()
+                };
+                let (sql, binds) = history_sql(&filter, 10).unwrap();
+                assert_eq!(sql.matches('?').count(), binds.len(), "{sql}");
+                let sql = format!("EXPLAIN QUERY PLAN {sql}");
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                for bind in binds {
+                    query = match bind {
+                        Bind::Int(value) => query.bind(value),
+                        Bind::Text(value) => query.bind(value),
+                    };
+                }
+                let rows = query.fetch_all(&pool).await.unwrap();
+                let plan: Vec<String> = rows
+                    .iter()
+                    .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+                    .collect();
+                let branches = labels["class"].values.len() + usize::from(labels["class"].missing);
+                let used = plan
+                    .iter()
+                    .filter(|step| {
+                        step.contains("USING INDEX events_class")
+                            || step.contains("USING COVERING INDEX events_class")
+                    })
+                    .count();
+                assert_eq!(used, branches, "{filter:?}: {plan:?}");
+                assert!(
+                    !plan.iter().any(|step| step == "SCAN events"
+                        || step.contains("USE TEMP B-TREE FOR ORDER BY")),
+                    "{filter:?}: {plan:?}"
+                );
+            }
+        }
         pool.close().await;
     }
 }

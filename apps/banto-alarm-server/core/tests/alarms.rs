@@ -475,6 +475,7 @@ async fn a_step_that_could_not_be_stored_is_neither_in_the_snapshot_nor_in_the_s
     // snapshot は前の状態・前の連番のまま、「履歴に書けない」だけが出る。
     let after = rt.snapshot();
     assert_eq!(after.seq, before.seq);
+    assert_eq!(after.history_seq, before.history_seq);
     assert_eq!(after.conditions, before.conditions);
     assert!(after.engine.store_error.is_some());
     // 配信は連番の進まない `status` だけ。
@@ -504,7 +505,8 @@ async fn a_step_that_could_not_be_stored_is_neither_in_the_snapshot_nor_in_the_s
     assert_eq!(change.version, rt.snapshot().version);
     assert_eq!(change.conditions[0].display, "active_unacked");
     assert_eq!(change.events[0].kind, "occurred");
-    assert!(change.events[0].seq > 0);
+    assert_eq!(change.events[0].seq, before.history_seq + 1);
+    assert_eq!(rt.snapshot().history_seq, change.events.last().unwrap().seq);
     assert_eq!(rt.snapshot().seq, change.seq);
 }
 
