@@ -3,12 +3,11 @@
 //!
 //! Two owner decisions (2026-09-01) shape everything in this module:
 //!
-//! 1. **Single-tag writes only.** Batch/recipe writes are not implemented.
-//!    The server's "1 write = 1 request = 1 audit row" invariant (design
-//!    §6-3 log-before-write) does not obviously extend to a batch (one audit
-//!    row per value, or one for the whole batch? what does a partial failure
-//!    report?), and getting that wrong would mean redoing this later. It is
-//!    deferred until a real batch/recipe requirement appears.
+//! 1. **Single-tag writes, plus ordered sequences.** Only the ordered
+//!    sequence write was added ([`crate::write_sequence`], #1669,
+//!    2026-12-25): the Hub returns an audit row and a result for every item,
+//!    which settles the two points batch writes were held back for. The
+//!    unordered `/batch` is still not offered.
 //! 2. **No automatic retry.** [`RestClient::write_tag`] is a single request:
 //!    on any failure it returns immediately with a stable [`ErrorKind`] and
 //!    performs no further network I/O. Unlike the read/subscribe path
@@ -48,7 +47,7 @@ use crate::secret::SecretApiKey;
 /// Upper bound of the response body this module reads. Only the `error` code
 /// (or the receipt) is wanted; anything larger is cut off and treated as
 /// unreadable.
-const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// Same limits as banto-hub's `WriteMeta::parse` (`write_path.rs`).
 const MAX_CORRELATION_ID_CHARS: usize = 64;
 const MAX_ON_BEHALF_OF_CHARS: usize = 128;
@@ -71,7 +70,7 @@ pub enum RequestedValue {
 }
 
 impl RequestedValue {
-    fn to_json(&self) -> serde_json::Value {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
         match self {
             RequestedValue::Num(value) => json!(value),
             RequestedValue::Bool(value) => json!(value),
@@ -204,26 +203,44 @@ pub(crate) async fn send_write(
         .await
         .map_err(|error| log_write_send_failure(endpoint, &error))?;
     let status = response.status();
-    let body = read_limited_body(&mut response).await;
+    let body = read_limited_body(&mut response, MAX_ERROR_BODY_BYTES).await;
     if status.is_success() {
         return Ok(parse_receipt(endpoint, body.as_deref()));
     }
-    let code = body.as_deref().and_then(error_code);
-    let detail = body
-        .as_deref()
-        .and_then(|body| error_detail(body, options.correlation_id.as_deref()));
-    classify_write_failure(endpoint, status, code.as_deref())
-        .map_err(|error| error.with_detail(detail))
+    Err(write_failure(
+        endpoint,
+        status,
+        body.as_deref(),
+        options.correlation_id.as_deref(),
+    ))
 }
 
-/// Read at most [`MAX_ERROR_BODY_BYTES`] of the body. `None` when it could not
-/// be read or was larger than the limit.
-pub(crate) async fn read_limited_body(response: &mut reqwest::Response) -> Option<Vec<u8>> {
+/// The error for a failed write response (single or sequence).
+pub(crate) fn write_failure(
+    endpoint: &Endpoint,
+    status: StatusCode,
+    body: Option<&[u8]>,
+    sent_correlation_id: Option<&str>,
+) -> Error {
+    let code = body.and_then(error_code);
+    let detail = body.and_then(|body| error_detail(body, sent_correlation_id));
+    match classify_write_failure(endpoint, status, code.as_deref()) {
+        Err(error) => error.with_detail(detail),
+        Ok(never) => match never {},
+    }
+}
+
+/// Read at most `limit` bytes of the body. `None` when it could not be read or
+/// was larger than the limit.
+pub(crate) async fn read_limited_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Option<Vec<u8>> {
     let mut buffer = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if buffer.len() + chunk.len() > MAX_ERROR_BODY_BYTES {
+                if buffer.len() + chunk.len() > limit {
                     return None;
                 }
                 buffer.extend_from_slice(&chunk);
@@ -240,6 +257,16 @@ fn error_code(body: &[u8]) -> Option<String> {
     value.get("error")?.as_str().map(str::to_owned)
 }
 
+/// A Hub machine code, kept only when it is `[a-z0-9_]{1,64}`: no other
+/// server text reaches the public surface.
+pub(crate) fn hub_code(code: &str) -> Option<String> {
+    let safe = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    safe.then(|| code.to_owned())
+}
+
 /// Build the public [`WriteErrorDetail`] from a failure body. `code` only when
 /// it is `[a-z0-9_]{1,64}`; `correlation_id` only when it equals what was sent;
 /// `None` when nothing usable was found.
@@ -248,13 +275,7 @@ fn error_detail(body: &[u8], sent_correlation_id: Option<&str>) -> Option<WriteE
     let code = value
         .get("error")
         .and_then(serde_json::Value::as_str)
-        .filter(|code| {
-            (1..=64).contains(&code.len())
-                && code
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        })
-        .map(str::to_owned);
+        .and_then(hub_code);
     let audit_id = value.get("audit_id").and_then(serde_json::Value::as_i64);
     let correlation_id = value
         .get("correlation_id")
@@ -296,7 +317,7 @@ fn parse_receipt(endpoint: &Endpoint, body: Option<&[u8]>) -> WriteReceipt {
 /// Any other failure (timeout after sending, connection cut mid-response, ...)
 /// happens after the request may have reached the Hub, so the outcome is
 /// unknown: [`ErrorKind::WriteUncertain`].
-fn log_write_send_failure(endpoint: &Endpoint, error: &reqwest::Error) -> Error {
+pub(crate) fn log_write_send_failure(endpoint: &Endpoint, error: &reqwest::Error) -> Error {
     tracing::warn!(
         host = ?endpoint.host(),
         port = ?endpoint.port(),
@@ -326,8 +347,8 @@ fn log_write_send_failure(endpoint: &Endpoint, error: &reqwest::Error) -> Error 
 ///   [`ErrorKind::WriteForbidden`] (`not_writable` / `missing_write_scope` /
 ///   `session_token_cannot_write`): a configuration problem that will not go
 ///   away on retry.
-/// - 503 with the Hub's own code (`writes_disabled` / `collection_not_running`)
-///   is [`ErrorKind::WriteUnavailable`], a transient state where nothing was
+/// - 503 with the Hub's own code (`writes_disabled` / `collection_not_running`
+///   / `shutting_down`) is [`ErrorKind::WriteUnavailable`], a transient state where nothing was
 ///   sent. A 503 without a readable or known code (a proxy's) is
 ///   [`ErrorKind::WriteUncertain`].
 /// - 504 and any other 5xx not listed here -> [`ErrorKind::WriteUncertain`]
@@ -345,7 +366,7 @@ fn classify_write_failure(
     endpoint: &Endpoint,
     status: StatusCode,
     code: Option<&str>,
-) -> Result<WriteReceipt> {
+) -> Result<std::convert::Infallible> {
     let kind = match status {
         StatusCode::UNAUTHORIZED => ErrorKind::Unauthorized,
         StatusCode::FORBIDDEN => match code {
@@ -353,7 +374,9 @@ fn classify_write_failure(
             _ => ErrorKind::WriteForbidden,
         },
         StatusCode::SERVICE_UNAVAILABLE => match code {
-            Some("writes_disabled" | "collection_not_running") => ErrorKind::WriteUnavailable,
+            Some("writes_disabled" | "collection_not_running" | "shutting_down") => {
+                ErrorKind::WriteUnavailable
+            }
             _ => ErrorKind::WriteUncertain,
         },
         StatusCode::BAD_GATEWAY => match code {

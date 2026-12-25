@@ -4,6 +4,10 @@
 use super::*;
 use banto_hub_core::profile_lock::HubHostKind;
 use banto_hub_core::runtime::{HubConfig, HubRuntime};
+use banto_tagclient::{
+    Endpoint, ReadValue, RequestedValue, RestClient, SecretApiKey, SequenceOutcome, SequenceReport,
+    SequenceState, WriteOptions, WriteSequence,
+};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -397,5 +401,80 @@ async fn a_missing_scope_refuses_everything_and_is_audited() {
     let audits = scene.audits().await;
     assert_eq!(audits.len(), 1, "{audits:?}");
     assert_eq!(audits[0].0, "rejected");
+    scene.sim.stop();
+}
+
+/// 実物の Hub の応答を SDK が読めること: 全件成功、条件の不一致、1 件目の失敗。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sdk_reads_real_sequence_reports() {
+    let scene = scene("seq-sdk").await;
+    let tag = |i: usize| scene.body["writes"][i]["tag"].as_str().unwrap();
+    let sequence = WriteSequence::new()
+        .then(tag(0), RequestedValue::Num(11.0))
+        .then(tag(1), RequestedValue::Num(22.0))
+        .then(tag(2), RequestedValue::Bool(true));
+    let guarded = sequence
+        .clone()
+        .only_if(tag(2), RequestedValue::Bool(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = scene.app.router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = RestClient::with_request_timeout(
+        Endpoint::new(format!("http://{address}")).unwrap(),
+        SecretApiKey::new(scene.key.clone()).unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let states = |report: &SequenceReport| -> Vec<SequenceState> {
+        report.writes().iter().map(|w| w.state()).collect()
+    };
+    assert!(client
+        .fetch_status()
+        .await
+        .unwrap()
+        .supports_write_sequence());
+
+    let report = client
+        .write_sequence(&guarded, WriteOptions::default())
+        .await
+        .unwrap();
+    assert!(report.is_completed(), "{report:?}");
+    assert_eq!(states(&report), [SequenceState::Ok; 3]);
+    assert!(report.writes().iter().all(|w| w.audit_id().is_some()));
+    assert_eq!(scene.relay.writes(), [(101, 1), (100, 1), (102, 1)]);
+
+    let report = client
+        .write_sequence(&guarded, WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.outcome(), SequenceOutcome::ConditionNotMet);
+    assert_eq!(report.code(), Some("condition_not_met"));
+    assert_eq!(report.current(), Some(&ReadValue::Bool(true)));
+    assert_eq!(states(&report), [SequenceState::NotSent; 3]);
+    assert_eq!(scene.relay.writes().len(), 3);
+
+    scene.sim.set_word(SlmpDevice::D, 102, 0);
+    scene.sim.inject_end_code(SlmpDevice::D, 101, 0xC051);
+    let report = client
+        .write_sequence(&sequence, WriteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.outcome(), SequenceOutcome::Stopped);
+    assert_eq!(
+        states(&report),
+        [
+            SequenceState::Failed,
+            SequenceState::NotSent,
+            SequenceState::NotSent
+        ]
+    );
+    assert_eq!(report.writes()[0].code(), Some("write_failed"));
+    assert_eq!(scene.relay.writes()[3..], [(101, 1)]);
+    assert_eq!(scene.sim.get_word(SlmpDevice::D, 102), 0);
+
+    server.abort();
     scene.sim.stop();
 }

@@ -6,10 +6,9 @@
 //! single-tag write), network-free publish-gate core, direct authenticated
 //! WebSocket handshakes, and a public owner for one generation. The consumed
 //! `TagClientHandle::restart` API replaces credentials and endpoint ownership
-//! only after the old worker is stopped and joined. PLC/Modbus access, batch/
-//! recipe writes, Tauri, and keyring integration remain outside this crate's
-//! boundary (batch/recipe writes are deferred until a real requirement
-//! appears - see the `write` module doc).
+//! only after the old worker is stopped and joined. PLC/Modbus access,
+//! unordered batch/recipe writes, Tauri, and keyring integration remain
+//! outside this crate's boundary (see the `write` module doc).
 //!
 //! **Bindings and writes are keyed by `external_name`
 //! (`{connection}.{group}.{tag}`), never by the Hub's numeric
@@ -36,6 +35,12 @@
 //! [`RestClient::read_tag_now`] (#1670) has the Hub read one tag from the
 //! device now, bypassing its collection cache; the [`read_now`] module doc
 //! says what that does and does not guarantee after a write.
+//!
+//! [`RestClient::write_sequence`] (#1669) has the Hub write up to 16 tags of
+//! one connection in the requested order and stop at the first one that is not
+//! confirmed, optionally only if a condition tag holds a given value. A 200 is
+//! not a success by itself: [`SequenceReport`] says what was written. Check
+//! [`HubStatus::supports_write_sequence`] first.
 //!
 //! [`RestClient::write_tag`] is deliberately independent of `worker.rs`'s
 //! reconnect/backoff supervisor: it is a single request that never retries
@@ -106,6 +111,7 @@ mod test_support;
 pub mod types;
 mod worker;
 pub mod write;
+pub mod write_sequence;
 mod ws_transport;
 
 pub use binding::{
@@ -122,6 +128,9 @@ pub use secret::{SecretApiKey, SecretError};
 pub use types::{
     BindingView, CatalogSnapshot, CatalogTag, CollectionMode, GenerationSnapshot, HubStatus,
     StableTagId, TagClientConnectionState, TagClientState, ValueEntry, ValueQuality, ValueSource,
-    ValuesSnapshot, WRITE_CONTRACT_V1,
+    ValuesSnapshot, WRITE_CONTRACT_V1, WRITE_SEQUENCE_V1,
 };
 pub use write::{RequestedValue, WriteOptions, WriteReceipt};
+pub use write_sequence::{
+    SequenceEntry, SequenceOutcome, SequenceReport, SequenceState, WriteSequence,
+};

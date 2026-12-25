@@ -1,7 +1,7 @@
 # banto-tagclient 設計
 
 作成日: 2026-08-29
-状態: **2026-12-25: PLC からその場で読む `RestClient::read_tag_now` を足し、書込みとの順序の契約を書いた（§4.6、#1670）。2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
+状態: **2026-12-25: 要求の順に書き、失敗したら止める `RestClient::write_sequence` を足した（§4.7、#1669）。PLC からその場で読む `RestClient::read_tag_now` を足し、書込みとの順序の契約を書いた（§4.6、#1670）。2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
 **2026-09-30 オーナー決定（docs/scada/scada-design.md §9.6）で、bindingと書き込みの同一性を
 Hub内部の数値ID（`StableTagId`）から外部名（`external_name`）に変更した（§3.1・§4.4。
 SDKと呼び出し側は追従済み）。改名でbindingがunresolvedになるのは仕様。**
@@ -222,6 +222,8 @@ impl RestClient {
 	pub async fn write_tag(&self, external_name: &str, value: RequestedValue) -> Result<()>;
 	// #1670: 収集を待たず PLC から読む。§4.6参照。
 	pub async fn read_tag_now(&self, external_name: &str) -> Result<ReadNowValue>;
+	// #1669: 要求の順に書き、失敗したら止める。§4.7参照。
+	pub async fn write_sequence(&self, sequence: &WriteSequence, options: WriteOptions) -> Result<SequenceReport>;
 	pub fn start(self, requests: Vec<BindingRequest>) -> Result<TagClientHandle>;
 }
 
@@ -322,7 +324,8 @@ catalogを取って塞ごうとしていたレースも同じ理由で受容し�
 log-before-write）と衝突する。監査行をバッチ単位でまとめるか値ごとに分けるか、
 途中失敗時にどこまで書けたかをどう呼出側へ返すか、といった設計判断が必要であり、
 実要件を見ずに決めると作り直しになる。よって単一タグ書き込みのみとし、需要が出てから
-着手する。
+着手する。**2026-12-25（#1669）: 順番書き（§4.7）だけを足した。** Hubが件ごとに監査の行と結果を
+返すので、上の2点が決まった。順不同の`/batch`は引き続き出さない。
 
 **オーナー決定2: 書き込みは自動リトライしない（2026-09-01）**。読取・購読は
 `worker.rs`の指数backoffで再接続するが、書き込みを勝手に再送するとPLCへの二重書き込み
@@ -397,7 +400,7 @@ log-before-write）と衝突する。監査行をバッチ単位でまとめる�
 | 502                      | `write_uncertain`・既定（リバースプロキシの502など。届いたか不明なので安全側）          | `WriteUncertain`   |
 | 500                      | `audit_write_failed`（送っていない）                                                    | `Transport`        |
 | 500                      | `internal`・既定（送ったか保証できない）                                                | `WriteUncertain`   |
-| 503                      | `writes_disabled`/`collection_not_running`（Hubのコード。送っていない）                 | `WriteUnavailable` |
+| 503                      | `writes_disabled`/`collection_not_running`/`shutting_down`（Hubのコード。送っていない） | `WriteUnavailable` |
 | 503                      | 上記以外・読めない（プロキシの503など。送ったか保証できない）                           | `WriteUncertain`   |
 | 504・上に無いその他の5xx | -（プロキシが転送した後のタイムアウトなど。送ったか保証できない）                       | `WriteUncertain`   |
 | リダイレクト             | -                                                                                       | `InvalidEndpoint`  |
@@ -494,6 +497,33 @@ read-now は収集のキャッシュを使わず、OPC UA の購読方式の接�
 `t` は Hub が読み終えて応答を作った時刻（Hub の時計、ミリ秒 epoch）で、PLC が値を採った時刻では
 ない。購読の値の `t`（採取時刻）とは意味が違う。1 件ずつの読取りなので、2 つのタグの read-now は
 同じ瞬間の値ではない。モードの複数の bit を 1 件ずつ読んで食い違ったら、反映の成功と判断しない。
+
+### 4.7 要求の順の書込み `write_sequence`（#1669、2026-12-25）
+
+`POST /api/v1/values/sequence` を 1 回呼び、同じ接続のタグを要求の順に 1 件ずつ書かせる。1 件が失敗か
+結果不明になったら、Hub は残りを送らない。口の契約と約束しないことの正は
+[write-sequence-design.md](../hub/write-sequence-design.md)。
+
+```rust
+let sequence = WriteSequence::new()
+	.then("plc1.fic101.MODEIN", RequestedValue::Num(3.0))
+	.then("plc1.fic101.E_", RequestedValue::Bool(true))
+	.only_if("plc1.fic101.E_", RequestedValue::Bool(false)); // 省ける
+let report = client.write_sequence(&sequence, WriteOptions::default()).await?;
+if !report.is_completed() { /* report.outcome() と report.writes() の state を見る */ }
+```
+
+- **先に `HubStatus::supports_write_sequence()`（`write_sequence_v1`）を確かめる。** 無い Hub は何も書かずに断る。
+- **`Ok` は、全部書けたという意味ではない。** 途中で止まった・条件が合わない・断られた場合も `Ok` で返る。
+- 自動の再試行はしない。
+- 送る前に断る（`InvalidTagSelection`）: 0 件、同じタグが 2 回、`write_tag` が断る名前。件数の上限・条件の型・
+  同じ接続かどうかは Hub が決める（`WriteRejected`、または `Rejected` の報告）。
+- 200 の本文は厳密に確かめる。読めない、件数・順番・タグ名が要求と違う、知らない `outcome`・`state`、組合せの
+  矛盾は `WriteUncertain`。200 以外の 2xx も同じ。単票の書込み（200 なら本文が読めなくても成功）とは違う。
+- 200 以外の分類は §4.4 の表と同じ。
+- `WriteUncertain`（時間切れを含む）の後も、Hub は最後まで書くことがある。読んで確かめる。
+  `with_request_timeout` は、Hub の 1 件ごとの上限の合計より長くする。
+- Hub の `detail` の文は持たない（コードだけ。§4.4 と同じ）。
 
 ## 5. 状態機械と再接続
 

@@ -236,6 +236,10 @@ pub struct CatalogTag {
 /// is reported as 502 `write_uncertain` (distinct from `write_failed`).
 pub const WRITE_CONTRACT_V1: &str = "write_contract_v1";
 
+/// Capability name for the ordered sequence write (#1669,
+/// `POST /api/v1/values/sequence`, docs/hub/write-sequence-design.md).
+pub const WRITE_SEQUENCE_V1: &str = "write_sequence_v1";
+
 /// The subset of `GET /api/v1/status` a consumer needs to decide which Hub
 /// contracts it may rely on (#1223). The version string cannot tell (it was
 /// the same before and after #1201), so Hubs list capability names instead.
@@ -276,6 +280,12 @@ impl HubStatus {
     /// `false` for older Hubs that omit `capabilities`: do not write to them.
     pub fn supports_write_contract(&self) -> bool {
         self.has_capability(WRITE_CONTRACT_V1)
+    }
+
+    /// Whether the Hub offers the ordered sequence write
+    /// ([`WRITE_SEQUENCE_V1`]).
+    pub fn supports_write_sequence(&self) -> bool {
+        self.has_capability(WRITE_SEQUENCE_V1)
     }
 }
 
