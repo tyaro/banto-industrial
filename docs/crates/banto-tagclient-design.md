@@ -591,7 +591,8 @@ pub enum TogetherOutcome { Completed, Rejected, Uncertain } // non_exhaustive
 - 200 の本文は 1 MiB まで読み、厳密に確かめる。JSON でない、上限を超える、切れた、件数・順番・タグ名が要求と違う、
   知らない `outcome`、`outcome` と中身の矛盾は `WriteUncertain`。矛盾は、`completed` なのに全体か件に `error` が
   ある、`uncertain` なのに全体の `error` が無い、`completed`・`uncertain` なのに `audit_id` の無い件がある、
-  `rejected` なのに全体にも件にも `error` が無い、の 4 つ。200 以外の 2xx も `WriteUncertain`。
+  `rejected` なのに全体にも件にも `error` が無い、`rejected` なのに、送った後の結果不明を示すコード
+  （`plc_error`・`verification_failed`・`write_uncertain`）が全体か件にある、の 5 つ。200 以外の 2xx も `WriteUncertain`。
 - 200 以外の分類は §4.4 の表と同じ。
 - 口の無い古い Hub では単票の口（`/values/{tag}`）に当たり、本文の形が合わず 422（`WriteRejected`）。何も書かれない。
 - Hub の `detail` は持たない（コードだけ）。`plc_error` の終了コードは Hub の監査で見る。

@@ -25,6 +25,9 @@ use crate::write_sequence::uncertain;
 /// Upper bound of a 200 body; comfortably holds the Hub's 64 entries, their
 /// `detail` texts included.
 const MAX_TOGETHER_BODY_BYTES: usize = 1024 * 1024;
+/// Codes the Hub gives only after the send; a `rejected` carrying one
+/// contradicts itself.
+const SENT_CODES: [&str; 3] = ["plc_error", "verification_failed", "write_uncertain"];
 
 /// How a write-together ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +216,13 @@ fn parse_report(requested: &[(&str, RequestedValue)], body: &[u8]) -> Option<Tog
     let consistent = match outcome {
         TogetherOutcome::Completed => wire.error.is_none() && !any_entry_error && all_audited,
         TogetherOutcome::Uncertain => wire.error.is_some() && all_audited,
-        TogetherOutcome::Rejected => wire.error.is_some() || any_entry_error,
+        TogetherOutcome::Rejected => {
+            (wire.error.is_some() || any_entry_error)
+                && !std::iter::once(&wire.error)
+                    .chain(wire.writes.iter().map(|entry| &entry.error))
+                    .flatten()
+                    .any(|code| SENT_CODES.contains(&code.as_str()))
+        }
     };
     if !consistent {
         return None;
@@ -408,6 +417,12 @@ mod tests {
             assert_eq!((report.outcome(), report.code()), (O::Rejected, None));
             assert_eq!(report.writes()[0].code(), code);
         }
+        let body = self::report("rejected", Some("some_new_reason")).to_string();
+        let report = answer(200, &body).await.unwrap();
+        assert_eq!(
+            (report.outcome(), report.code()),
+            (O::Rejected, Some("some_new_reason"))
+        );
         let body = self::report("uncertain", Some("Free text")).to_string();
         let report = answer(200, &body).await.unwrap();
         assert_eq!((report.outcome(), report.code()), (O::Uncertain, None));
@@ -448,6 +463,15 @@ mod tests {
         let mut entry_error = report("completed", None);
         entry_error["writes"][0]["error"] = json!("write_failed");
         bodies.push(entry_error.to_string());
+        // Codes of a sent request on a set that claims nothing was sent.
+        for code in ["plc_error", "verification_failed", "write_uncertain"] {
+            bodies.push(report("rejected", Some(code)).to_string());
+            for overall in [None, Some("write_failed")] {
+                let mut body = report("rejected", overall);
+                body["writes"][1]["error"] = json!(code);
+                bodies.push(body.to_string());
+            }
+        }
         for body in bodies {
             let head: String = body.chars().take(200).collect();
             let error = answer(200, &body).await.expect_err(&head);
