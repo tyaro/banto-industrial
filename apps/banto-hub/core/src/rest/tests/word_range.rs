@@ -182,9 +182,15 @@ async fn write_words(
         data["correlation_id"] = json!(id);
         let (status, body) = admin_post(router, WRITE, key, data).await;
         if body["error"] == "word_block_busy" {
-            assert_eq!(body["confirmedWords"], 0, "{body}");
-            assert_eq!(body["unsentWords"], words, "{body}");
-            assert_eq!(detail(env, &id).await["result"], "failed");
+            let row = detail(env, &id).await;
+            for record in [&body, &row] {
+                assert_eq!(record["result"], "failed", "{record}");
+                assert_eq!(record["confirmedWords"], 0, "{record}");
+                assert_eq!(record["unknownWords"], 0, "{record}");
+                assert_eq!(record["rejectedWords"], 0, "{record}");
+                assert_eq!(record["unsentWords"], words, "{record}");
+            }
+            assert_eq!(row["reason"], "word_block_busy", "{row}");
         }
         (status, body)
     })
