@@ -735,6 +735,23 @@ pub struct WriteExpectation {
     pub generation: Option<WriteGeneration>,
 }
 
+impl WriteExpectation {
+    /// Why a job must not reach the session started for `target`.
+    fn refusal(
+        &self,
+        connection_id: i64,
+        target: Option<&WriteTargetFingerprint>,
+    ) -> Option<ItemError> {
+        if Some(&self.target) != target {
+            Some(target_changed(connection_id))
+        } else if self.generation.as_ref().is_some_and(|g| !g.is_current()) {
+            Some(generation_changed(connection_id))
+        } else {
+            None
+        }
+    }
+}
+
 /// One thing a broker task can be asked to do, paired with where to send the
 /// result. Read, Diagnose and ReadClock are read-only; this is the read/write safety boundary a
 /// caller relies on: a caller that only ever gets a [`ReadOnlyHandle`] can
@@ -778,6 +795,8 @@ enum Job {
     /// one request to the device, or nothing.
     ReadTogether {
         specs: Vec<TagSpec>,
+        /// Checked in the task right before the session is called.
+        expected: WriteExpectation,
         respond_to: oneshot::Sender<ReadTogetherOutcome>,
     },
     Write {
@@ -877,7 +896,9 @@ pub type ReadDetailedOutcome = Result<Vec<Result<Reading, ItemError>>, BrokerErr
 /// What a read-together job answers. `Ok(None)`: this connection's driver
 /// cannot tell whether one request reads the tags, nothing was sent.
 /// `Ok(Some(Read))` has one result per spec, in order (see
-/// `Session::read_batch_together`). Same errors as [`ReadOutcome`].
+/// `Session::read_batch_together`), or [`ItemError::TargetChanged`] for every
+/// spec when the expectation did not hold (nothing was sent). Same errors as
+/// [`ReadOutcome`].
 pub type ReadTogetherOutcome = Result<Option<TogetherRead>, BrokerError>;
 
 /// What a write job answers: one result per item, in order.
@@ -1123,11 +1144,21 @@ impl BrokerHandle {
 
     /// #1670: read `specs` as one job and one request to the device, or read
     /// nothing. The values come from one request and one response; the same
-    /// scan is not promised. Fails fast like [`read`](Self::read).
-    pub async fn read_together(&self, specs: Vec<TagSpec>) -> ReadTogetherOutcome {
+    /// scan is not promised. Fails fast like [`read`](Self::read). `expected`
+    /// is checked like [`write_checked`](Self::write_checked)'s, so tags
+    /// resolved for other settings are not read through this session.
+    pub async fn read_together(
+        &self,
+        specs: Vec<TagSpec>,
+        expected: WriteExpectation,
+    ) -> ReadTogetherOutcome {
         let (respond_to, rx) = oneshot::channel();
         self.tx
-            .send(Job::ReadTogether { specs, respond_to })
+            .send(Job::ReadTogether {
+                specs,
+                expected,
+                respond_to,
+            })
             .await
             .map_err(|_| BrokerError::TaskGone {
                 connection_id: self.connection_id,
@@ -1335,8 +1366,12 @@ impl ReadOnlyHandle {
     }
 
     /// Identical to [`BrokerHandle::read_together`].
-    pub async fn read_together(&self, specs: Vec<TagSpec>) -> ReadTogetherOutcome {
-        self.inner.read_together(specs).await
+    pub async fn read_together(
+        &self,
+        specs: Vec<TagSpec>,
+        expected: WriteExpectation,
+    ) -> ReadTogetherOutcome {
+        self.inner.read_together(specs, expected).await
     }
 
     /// Identical to [`BrokerHandle::read_words`].
@@ -2353,7 +2388,12 @@ async fn run_broker_task(
                         };
                         answer(connection_id, respond_to, outcome)
                     }
-                    Job::ReadTogether { specs, respond_to } => {
+                    Job::ReadTogether { specs, expected, respond_to } => {
+                        if let Some(error) = expected.refusal(connection_id, write_target.as_ref()) {
+                            let refused = vec![Err(error); specs.len()];
+                            let _ = respond_to.send(Ok(Some(TogetherRead::Read(refused))));
+                            continue;
+                        }
                         let outcome = match &mut state {
                             ConnState::Connected(session) => Some(
                                 tokio::time::timeout(
@@ -2376,15 +2416,8 @@ async fn run_broker_task(
                     Job::Write { items, expected, respond_to } => {
                         // #1280: compared here, in the task, right before the
                         // session gets the items (module `write_target`).
-                        let refusal = expected.and_then(|expected| {
-                            if Some(&expected.target) != write_target.as_ref() {
-                                Some(target_changed(connection_id))
-                            } else if expected.generation.is_some_and(|g| !g.is_current()) {
-                                Some(generation_changed(connection_id))
-                            } else {
-                                None
-                            }
-                        });
+                        let refusal = expected
+                            .and_then(|e| e.refusal(connection_id, write_target.as_ref()));
                         if let Some(error) = refusal {
                             let refused = vec![Err(error); items.len()];
                             let _ = respond_to.send(Ok(refused));
@@ -3377,10 +3410,24 @@ mod tests {
             connect: Duration::from_secs(3),
             response: Duration::from_millis(500),
         };
-        let (handle, task, _shutdown) = spawn_task(plc.connector(), quick_backoff(), timeouts);
+        let target = |port| WriteTargetFingerprint::of_connection(&conn(1, port), false);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let (handle, task) = spawn_task_with_connector_limit(
+            1,
+            plc.connector(),
+            quick_backoff(),
+            timeouts,
+            timeouts.connect,
+            shutdown_rx,
+            Some(target(5000)),
+        );
         wait_connected(&handle).await;
         let specs = vec![rspec("D2", DataType::U16), rspec("D1", DataType::U16)];
-        let read = || handle.read_together(specs.clone());
+        let expecting = |port, generation| WriteExpectation {
+            target: target(port),
+            generation,
+        };
+        let read = || handle.read_together(specs.clone(), expecting(5000, None));
 
         assert_eq!(read().await, Ok(None));
         plc.set_together(Together::NotOneRequest);
@@ -3393,10 +3440,35 @@ mod tests {
         ])));
         assert_eq!(read().await, values);
         assert_eq!(
-            handle.read_only().read_together(specs.clone()).await,
+            handle
+                .read_only()
+                .read_together(specs.clone(), expecting(5000, None))
+                .await,
             values
         );
         assert_eq!(plc.calls(), ["R:D2,D1", "R:D2,D1"]);
+
+        // Another target or an old generation: the session is not called and
+        // the connection stays up.
+        let epoch = Arc::new(AtomicU64::new(0));
+        let old = WriteGeneration::capture(epoch.clone());
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let mut status = handle.status_watch();
+        status.mark_unchanged();
+        for expected in [expecting(5001, None), expecting(5000, Some(old))] {
+            let refused = handle.read_together(specs.clone(), expected).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Ok(Some(TogetherRead::Read(r)))
+                        if matches!(r[..], [Err(ItemError::TargetChanged(_)), Err(ItemError::TargetChanged(_))])
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(plc.calls().len(), 2, "nothing is read");
+        assert!(!status.has_changed().unwrap(), "the connection is kept");
+        assert_eq!(read().await, values);
 
         // A wrong count and a session that never answers drop the connection.
         let failed = |reason: String| {

@@ -980,15 +980,17 @@ const WRITE_TARGET_CHANGED_DETAIL: &str =
 /// 一度だけ読み、識別子の照合とその後の組み立て・送信の両方に使う(読み直さない)。
 /// タグの行・そのグループ・接続の行は 1 つの読み取りの transaction で読む
 /// (`TagService::get_with_owners`)ので、同じ設定の世代の組になる。
-struct WriteSet {
+///
+/// 複数タグのその場読み(`crate::read_path::together`)も、同じ一組と照合を使う。
+pub(crate) struct WriteSet {
     /// PLC タグの接続の行(DB から読んだもの。PLC タグでなければ `None`)。
-    conn: Option<banto_tags::PlcConnection>,
+    pub(crate) conn: Option<banto_tags::PlcConnection>,
     /// タグの持ち主の接続の行(タグの種類によらない。実効の有効・模擬・ID を見るため)。
     owner: banto_tags::PlcConnection,
     /// タグのグループの行。
-    group: banto_tags::CollectionGroup,
+    pub(crate) group: banto_tags::CollectionGroup,
     /// DB から読んだタグの行。
-    tag_row: banto_tags::Tag,
+    pub(crate) tag_row: banto_tags::Tag,
     /// 送り先の種類(接続の行の `simulation` と収集の形から)。
     target: Option<WriteTarget>,
     /// 収集の形が全部シミュレーションか。
@@ -1015,7 +1017,7 @@ impl WriteSet {
     }
 
     /// broker に載せる接続の指紋(PLC タグだけ)。
-    fn connection_fingerprint(&self) -> Option<WriteTargetFingerprint> {
+    pub(crate) fn connection_fingerprint(&self) -> Option<WriteTargetFingerprint> {
         self.conn.as_ref().map(|conn| {
             crate::write_target::connection_fingerprint(conn, self.target.map(WriteTarget::as_str))
         })
@@ -1052,6 +1054,21 @@ impl WriteSet {
             && entry.heartbeat == (self.tag_row.write_kind == banto_tags::WRITE_KIND_HEARTBEAT)
     }
 
+    /// #1525: 外部名で引いた項目が、改名・スケーリング・文字列の形式まで含めて DB の一組と
+    /// 揃っているか(適用していない変更が無いか)。
+    pub(crate) fn matches_applied(&self, entry: &crate::hub::TagEntry, map: &TagMap) -> bool {
+        self.matches_heartbeat_catalog(entry)
+            && entry.connection == self.owner.name
+            && entry.group == self.group.name
+            && entry.retain == self.tag_row.retain
+            // 内部タグは工学値をそのまま保存し、push は送り手が工学値を送る。登録時の
+            // scaling は適用せず、catalog にも載らない。
+            && (self.conn.is_none()
+                || self.owner.protocol == banto_tags::PUSH_PROTOCOL
+                || entry.scaling == self.tag_row.scaling())
+            && map.matches_string_format(&self.tag_row)
+    }
+
     /// DB の一組で見た関門(タグそのもの → プロトコル)。書けなければ理由の語(§7.1、GET の
     /// `reason` と同じ語)。`protocol_supported` は接続のプロトコルに broker のドライバが
     /// あるか(PLC タグでなければ true)。
@@ -1076,7 +1093,7 @@ impl WriteSet {
 /// transaction でまとめて読む(`TagService::get_with_owners`)。接続は catalog の
 /// 接続 ID ではなく、この読みのグループから決める。送り先の種類は
 /// 接続の行の `simulation` と、収集の形で決める。
-async fn read_write_set(
+pub(crate) async fn read_write_set(
     manager: &CollectorManager,
     tag_id: i64,
     collection_mode: Option<RunMode>,
@@ -1361,15 +1378,7 @@ impl ResolvedWrite {
     /// #1525: 外部名で認可した API キーの通常書き込みとまとめ書き。
     /// 生存信号への切り替え、親の改名、送る値や範囲だけが変わった場合も止める。
     fn verify_api_target(&self, map: &TagMap) -> Result<(), WriteRejection> {
-        let set = &self.set;
-        if set.matches_heartbeat_catalog(&self.entry)
-            && self.entry.connection == set.owner.name
-            && self.entry.group == set.group.name
-            && self.entry.retain == set.tag_row.retain
-            // 内部タグは工学値をそのまま保存する。登録時の scaling は適用しない。
-            && (set.conn.is_none() || self.entry.scaling == set.tag_row.scaling())
-            && map.matches_string_format(&set.tag_row)
-        {
+        if self.set.matches_applied(&self.entry, map) {
             Ok(())
         } else {
             Err(WriteRejection::WriteTargetChanged(

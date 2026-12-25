@@ -5467,7 +5467,7 @@
             "description": "not_found（無い、または公開していないタグ）"
           },
           "409": {
-            "description": "read_target_changed（読む間に設定か運転が変わった）"
+            "description": "read_target_changed（適用していない設定の変更があり何も読んでいない、または読む間に設定か運転が変わった）"
           },
           "422": {
             "description": "invalid_read_tags（件数・重複・知らない欄）/ not_plc_backed / invalid_address / different_connections / not_one_request（1 回の要求にまとまらない。何も読んでいない）"

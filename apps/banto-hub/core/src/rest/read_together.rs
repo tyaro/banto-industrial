@@ -92,7 +92,7 @@ impl IntoResponse for TogetherRejection {
         (status = 200, description = "全部のタグの値", body = ReadTogetherResponse),
         (status = 403, description = "読取りの権限が無い"),
         (status = 404, description = "not_found（無い、または公開していないタグ）"),
-        (status = 409, description = "read_target_changed（読む間に設定か運転が変わった）"),
+        (status = 409, description = "read_target_changed（適用していない設定の変更があり何も読んでいない、または読む間に設定か運転が変わった）"),
         (status = 422, description = "invalid_read_tags（件数・重複・知らない欄）/ not_plc_backed / invalid_address / different_connections / not_one_request（1 回の要求にまとまらない。何も読んでいない）"),
         (status = 501, description = "read_unsupported_protocol / read_together_unsupported（接続のドライバが対応していない）"),
         (status = 502, description = "read_failed（PLC から読めない）"),

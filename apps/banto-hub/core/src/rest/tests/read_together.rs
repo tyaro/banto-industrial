@@ -102,25 +102,32 @@ async fn env() -> Env {
         let mut answers = device.answers.lock().unwrap();
         answers.insert(canonical(address), Ok(value));
     }
-    let conn = env.manager.plc_connections().get(line).await.unwrap();
-    let handle = env.manager.sessions().ensure_connection(&conn).unwrap();
-    handle
-        .status_watch()
-        .wait_for(|s| *s == banto_broker::BrokerConnectionStatus::Connected)
-        .await
-        .unwrap();
     let (_, key) = issue_api_key(&env.router, &env.admin_token, "reader", &[]).await;
-    Env {
+    let env = Env {
         key: key["key"].as_str().unwrap().to_string(),
         env,
         device,
         line,
         other_group: groups["other"],
         _socket: socket,
-    }
+    };
+    env.connect().await;
+    env
 }
 
 impl Env {
+    /// 今の DB の行で `line` のセッションを始め、つながるのを待つ。
+    async fn connect(&self) {
+        let manager = &self.env.manager;
+        let conn = manager.plc_connections().get(self.line).await.unwrap();
+        let handle = manager.sessions().ensure_connection(&conn).unwrap();
+        handle
+            .status_watch()
+            .wait_for(|s| *s == banto_broker::BrokerConnectionStatus::Connected)
+            .await
+            .unwrap();
+    }
+
     async fn read(&self, tags: &[&str]) -> (StatusCode, Value) {
         self.read_as(&self.key, tags).await
     }
@@ -364,7 +371,207 @@ async fn refusals_read_nothing() {
         env.line
     );
     env.sql(&push).await;
-    check(&[AUTO], unsupported, "read_unsupported_protocol", None).await;
+    env.commit().await;
+    // push のスケーリングは catalog に載らないが、未適用とは扱わない。
+    for tag in [AUTO, SCALED] {
+        check(&[tag], unsupported, "read_unsupported_protocol", None).await;
+    }
+}
+
+const READ: [&str; 3] = [AUTO, SCALED, TEXT];
+
+fn assert_changed((status, reply): (StatusCode, Value), context: &str) {
+    assert_eq!(status, StatusCode::CONFLICT, "{context}: {reply}");
+    assert_eq!(reply["error"], "read_target_changed", "{context}");
+    assert!(reply["detail"].is_string() && reply.get("values").is_none());
+}
+
+/// DB に保存しただけの変更があれば、何も読まない。適用すれば、新しい定義で読める。
+#[tokio::test]
+async fn an_unapplied_change_reads_nothing_until_it_is_applied() {
+    // (変更、適用した後の SCALED と TEXT の外部名、SCALED の値)。値が無ければ 404。
+    for (change, scaled, text, value) in [
+        (
+            "UPDATE tags SET data_type = 'i16' WHERE name = 'scaled'",
+            SCALED,
+            TEXT,
+            Some(25.0),
+        ),
+        (
+            "UPDATE tags SET address = '40013' WHERE name = 'scaled'",
+            SCALED,
+            TEXT,
+            Some(0.3),
+        ),
+        (
+            "UPDATE tags SET eng_hi = 1000 WHERE name = 'scaled'",
+            SCALED,
+            TEXT,
+            Some(250.0),
+        ),
+        (
+            "UPDATE tags SET string_length = 6 WHERE name = 'text'",
+            SCALED,
+            TEXT,
+            Some(25.0),
+        ),
+        (
+            "UPDATE tags SET string_encoding = 'shift_jis' WHERE name = 'text'",
+            SCALED,
+            TEXT,
+            Some(25.0),
+        ),
+        (
+            "UPDATE tags SET collection_group_id = \
+             (SELECT id FROM collection_groups WHERE name = 'other') WHERE name = 'scaled'",
+            "line.other.scaled",
+            TEXT,
+            Some(25.0),
+        ),
+        (
+            "UPDATE tags SET name = 'renamed' WHERE name = 'scaled'",
+            "line.g.renamed",
+            TEXT,
+            Some(25.0),
+        ),
+        ("DELETE FROM tags WHERE name = 'scaled'", SCALED, TEXT, None),
+    ] {
+        let env = env().await;
+        env.sql(change).await;
+        assert_changed(env.read(&READ).await, change);
+        assert_eq!(env.calls(), 0, "{change}");
+        // 変わっていないタグだけなら読める。
+        assert_eq!(env.read(&[AUTO]).await.0, StatusCode::OK, "{change}");
+
+        env.commit().await;
+        let (status, reply) = env.read(&[AUTO, scaled, text]).await;
+        match value {
+            Some(value) => {
+                assert_eq!(status, StatusCode::OK, "{change}: {reply}");
+                let got = reply["values"][1]["v"].as_f64().unwrap();
+                assert!((got - value).abs() < 1e-9, "{change}: {got}");
+            }
+            None => assert_eq!(status, StatusCode::NOT_FOUND, "{change}: {reply}"),
+        }
+    }
+}
+
+/// グループと接続の変更は、そのグループ・接続の全部のタグに効く。
+#[tokio::test]
+async fn an_unapplied_group_or_connection_change_reads_nothing() {
+    for change in [
+        "UPDATE collection_groups SET name = 'renamed' WHERE name = 'g'",
+        "UPDATE plc_connections SET name = 'renamed' WHERE name = 'line'",
+        "UPDATE plc_connections SET simulation = 1 WHERE name = 'line'",
+    ] {
+        let env = env().await;
+        env.sql(change).await;
+        assert_changed(env.read(&[AUTO]).await, change);
+        assert_eq!(env.calls(), 0, "{change}");
+    }
+}
+
+/// 接続の設定は、catalog に適用しても、生きたセッションが前の設定のままなら読まない。
+#[tokio::test]
+async fn a_session_with_other_settings_is_not_read() {
+    for (key, value) in [("host", "'localhost'"), ("unit_id", "2")] {
+        let env = env().await;
+        env.sql(&format!(
+            "UPDATE plc_connections SET settings = json_set(settings, '$.{key}', {value}) \
+             WHERE name = 'line'"
+        ))
+        .await;
+        assert_changed(env.read(&READ).await, key);
+        env.commit().await;
+        assert_changed(env.read(&READ).await, key);
+        assert_eq!(env.calls(), 0, "{key}");
+
+        let sessions = env.env.manager.sessions();
+        assert!(sessions.stop_and_join(env.line).await);
+        env.connect().await;
+        let (status, reply) = env.read(&READ).await;
+        assert_eq!(status, StatusCode::OK, "{key}: {reply}");
+    }
+}
+
+/// 読取りに効かない欄だけの変更では断らない。
+#[tokio::test]
+async fn an_unapplied_display_change_does_not_refuse() {
+    let env = env().await;
+    env.sql("UPDATE tags SET comment = 'c', unit = 'V', decimals = 1, revision = revision + 1")
+        .await;
+    let (status, reply) = env.read(&READ).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+/// DB 側だけ非公開のグループへ移ったタグは、ほかのタグが未適用でも 404。
+#[tokio::test]
+async fn a_tag_moved_to_a_hidden_group_is_not_found() {
+    let env = env().await;
+    env.hide(env.other_group).await;
+    env.sql(&format!(
+        "UPDATE tags SET collection_group_id = {} WHERE name = 'scaled'",
+        env.other_group
+    ))
+    .await;
+    env.sql("DELETE FROM tags WHERE name = 'auto'").await;
+    let (status, reply) = env.read(&READ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(reply, json!({ "error": "not_found", "tag": SCALED }));
+    assert_eq!(env.calls(), 0);
+}
+
+/// 読む間に DB だけが変わっても、照合を通った 1 組の型・スケーリングで値を作る。
+#[tokio::test]
+async fn a_save_during_the_read_does_not_mix_into_the_values() {
+    let env = env().await;
+    let save = env.sql(
+        "UPDATE tags SET data_type = 'i16', address = '40013', eng_hi = 1000 \
+         WHERE name = 'scaled'",
+    );
+    let (status, reply) = env.read_while(&[AUTO, SCALED], save).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["values"][1], json!({ "tag": SCALED, "v": 25.0 }));
+    assert_changed(env.read(&[AUTO, SCALED]).await, "saved");
+    assert_eq!(env.calls(), 1);
+}
+
+/// 接続の模擬でも、試運転の全部模擬でも読める(機器の偽物は呼ばれない)。
+#[tokio::test]
+async fn simulated_connections_are_read() {
+    for (simulated, start) in [
+        (true, "/api/collection/start"),
+        (false, "/api/collection/start-all-simulation"),
+    ] {
+        let env = env().await;
+        if simulated {
+            env.sql("UPDATE plc_connections SET simulation = 1 WHERE name = 'line'")
+                .await;
+            env.commit().await;
+        }
+        let (status, reply) =
+            admin_post(&env.env.router, start, &env.env.admin_token, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let mut last = Value::Null;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, reply) = env.read(&[AUTO, MAN, SCALED]).await;
+                last = reply;
+                if status == StatusCode::OK {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{start}: {last}"));
+        assert_eq!(last["values"].as_array().unwrap().len(), 3);
+        assert_eq!(env.calls(), 0, "{start}");
+        // 模擬のセッションでも、未適用の変更は断る。
+        env.sql("UPDATE tags SET eng_hi = 1000 WHERE name = 'scaled'")
+            .await;
+        assert_changed(env.read(&[SCALED]).await, start);
+    }
 }
 
 /// 1 件でも読めなければ値を返さない。`tag` は原因が 1 件のときだけ。
@@ -392,12 +599,7 @@ async fn one_failed_tag_fails_the_whole_read() {
 #[tokio::test]
 async fn a_change_during_the_read_withholds_the_values() {
     let env = env().await;
-    let changed = |(status, reply): (StatusCode, Value)| {
-        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-        assert_eq!(reply["error"], "read_target_changed");
-        assert!(reply["detail"].is_string() && reply.get("values").is_none());
-    };
-    changed(env.read_while(&[AUTO], env.commit()).await);
+    assert_changed(env.read_while(&[AUTO], env.commit()).await, "commit");
 
     // 関係の無いグループの公開の停止では断らず、読んでいるタグなら 404。
     let (status, reply) = env.read_while(&[AUTO], env.hide(env.other_group)).await;

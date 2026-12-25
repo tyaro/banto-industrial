@@ -1,20 +1,26 @@
 //! 複数のタグを PLC への 1 回の要求と応答で読む `POST /api/v1/values/read-now` の本体
 //! (#1670 の 3、docs/hub/read-now-together-design.md)。
 //!
-//! 1 件ごとの関門・番地の解決・スケーリングは、単票([`super::execute_read_now`])と同じ関数を
-//! 使う。ここが持つのは、全件が同じ 1 つの接続であること、broker へのジョブを 1 つだけ
-//! 出すこと、1 件でもだめなら値を返さないこと、読む間に設定か運転が変わったら
-//! 返さないことだけ。1 回の要求にまとまるかはドライバの計画が決め、番地からは推測しない。
+//! 番地の解決・スケーリングは、単票([`super::execute_read_now`])と同じ関数を使う。ここが
+//! 持つのは、全件が同じ 1 つの接続であること、broker へのジョブを 1 つだけ出すこと、
+//! 1 件でもだめなら値を返さないこと、読む間に設定か運転が変わったら返さないことだけ。
+//! 1 回の要求にまとまるかはドライバの計画が決め、番地からは推測しない。
+//!
+//! 適用済みの定義(catalog)・DB の行・生きたセッションの接続の設定が揃っていなければ、
+//! 何も送らない。書込みと同じ一組([`WriteSet`])を 1 度だけ読んで照合し、番地の解決と
+//! スケーリングにもその行を使う(読み直さない)。セッションとの照合は broker のタスクの中。
 //!
 //! キーの読取りの権限は、単票と同じく口の側([`crate::rest`])が先に確かめる。
 
+use banto_broker::{WriteExpectation, WriteGeneration};
 use banto_driver_api::{ItemError, TogetherRead};
 
 use super::{
-    engineering_value, require_plc_backed, resolve_read_target, ReadNowRejection, ReadNowValue,
+    build_plc_read_spec, engineering_value, require_plc_backed, ReadNowRejection, ReadNowValue,
 };
 use crate::controller::{CollectionController, CollectionState, RunId, RunMode};
 use crate::hub::{CollectorManager, TagEntry, TagMap};
+use crate::write_path::{read_write_set, WriteRejection, WriteSet};
 
 /// 1 回の要求のタグの上限。
 pub const MAX_READ_TOGETHER_TAGS: usize = 64;
@@ -29,7 +35,7 @@ pub enum TogetherReason {
     NotOneRequest,
     /// ドライバが、1 回の要求で読めるかを答えられない。
     Unsupported,
-    /// 読む間に設定か運転が変わった。
+    /// 適用していない設定の変更があるか、読む間に設定か運転が変わった。
     TargetChanged,
 }
 
@@ -91,7 +97,7 @@ impl TogetherRejection {
                 "この接続のドライバは、1 回の要求でまとめて読むことに対応していません（何も読んでいません）"
             }
             TogetherReason::TargetChanged => {
-                "読む間に設定か運転が変わりました。もう一度読んでください"
+                "設定の変更がまだ適用されていないか、読む間に設定か運転が変わりました。適用を確かめてから、もう一度読んでください"
             }
         };
         Some(text.to_string())
@@ -115,19 +121,26 @@ pub fn check_tags(tags: &[String]) -> Result<(), TogetherReason> {
 }
 
 /// 読む前に控える、設定と運転の世代。catalog を取る前に作る。
-#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReadGeneration {
-    epoch: u64,
+    catalog: WriteGeneration,
     run: (CollectionState, RunMode, Option<RunId>),
 }
 
 impl ReadGeneration {
     pub(crate) fn capture(manager: &CollectorManager, controller: &CollectionController) -> Self {
-        let status = controller.status();
         Self {
-            epoch: manager.write_target_epoch(),
-            run: (status.state, status.mode, status.run_id),
+            catalog: manager.word_block_generation(),
+            run: Self::run(controller),
         }
+    }
+
+    fn run(controller: &CollectionController) -> (CollectionState, RunMode, Option<RunId>) {
+        let status = controller.status();
+        (status.state, status.mode, status.run_id)
+    }
+
+    fn is_current(&self, controller: &CollectionController) -> bool {
+        self.catalog.is_current() && self.run == Self::run(controller)
     }
 }
 
@@ -146,7 +159,7 @@ pub(crate) async fn execute_read_together(
             None => return Err(TogetherRejection::at(tag, ReadNowRejection::NotFound)),
         }
     }
-    let result = read_entries(manager, map, &entries).await;
+    let result = read_entries(manager, map, &entries, &generation).await;
     // 単票と同じく、読む間に公開が止まったり同名の別タグになったときは値を返さない。
     if let Some(route) = map.publication_route() {
         let published = manager.published(route);
@@ -156,7 +169,7 @@ pub(crate) async fn execute_read_together(
             }
         }
     }
-    if ReadGeneration::capture(manager, controller) != generation {
+    if !generation.is_current(controller) {
         return Err(TogetherReason::TargetChanged.into());
     }
     result
@@ -166,6 +179,7 @@ async fn read_entries(
     manager: &CollectorManager,
     map: &TagMap,
     entries: &[(&str, &TagEntry)],
+    generation: &ReadGeneration,
 ) -> Result<Vec<ReadNowValue>, TogetherRejection> {
     for (tag, entry) in entries {
         require_plc_backed(entry).map_err(|e| TogetherRejection::at(tag, e))?;
@@ -174,25 +188,62 @@ async fn read_entries(
     if entries.iter().any(|(_, e)| e.ids.0 != connection_id) {
         return Err(TogetherReason::DifferentConnections.into());
     }
-    let mut specs = Vec::with_capacity(entries.len());
-    let mut rows = Vec::with_capacity(entries.len());
+    let mut sets = Vec::with_capacity(entries.len());
     for (tag, entry) in entries {
-        let (spec, row) = resolve_read_target(manager, map, entry)
-            .await
-            .map_err(|e| match e {
-                // 接続の理由で、このタグだけの原因ではない。
-                ReadNowRejection::UnsupportedProtocol => TogetherReason::Read(e).into(),
-                e => TogetherRejection::at(tag, e),
-            })?;
-        specs.push(spec);
-        rows.push(row);
+        match read_write_set(manager, entry.ids.2, Some(generation.run.1)).await {
+            // catalog の適用待ちで DB 側だけ非公開グループへ移った場合も値を読まない。
+            Ok(set) if !map.group_visible(set.group.id) => {
+                return Err(TogetherRejection::at(tag, ReadNowRejection::NotFound))
+            }
+            Ok(set) => sets.push(set),
+            // 行が消えている。残りのタグの公開を見てから、下の件数の違いで断る。
+            Err(WriteRejection::WriteTargetChanged(_)) => {}
+            Err(err) => {
+                let detail = err.detail().unwrap_or_default();
+                return Err(TogetherRejection::at(
+                    tag,
+                    ReadNowRejection::Internal(detail),
+                ));
+            }
+        }
+    }
+    let target = sets.first().and_then(WriteSet::connection_fingerprint);
+    let applied = sets.len() == entries.len()
+        && entries.iter().zip(&sets).all(|((_, entry), set)| {
+            set.matches_applied(entry, map) && set.connection_fingerprint() == target
+        });
+    let (true, Some(target), Some(conn)) =
+        (applied, target, sets.first().and_then(|s| s.conn.as_ref()))
+    else {
+        return Err(TogetherReason::TargetChanged.into());
+    };
+
+    if !manager.sessions().is_broker_managed(&conn.protocol) {
+        return Err(TogetherReason::Read(ReadNowRejection::UnsupportedProtocol).into());
+    }
+    let mut specs = Vec::with_capacity(entries.len());
+    for ((tag, entry), set) in entries.iter().zip(&sets) {
+        specs.push(
+            build_plc_read_spec(manager.registry(), conn, entry, &set.tag_row)
+                .map_err(|e| TogetherRejection::at(tag, e))?,
+        );
     }
 
     // 単票と同じ non-spawning peek。
     let Some(handle) = manager.sessions().handle_for(connection_id) else {
         return Err(TogetherReason::Read(ReadNowRejection::NoSession).into());
     };
-    let results = match handle.read_together(specs).await {
+    let expected = WriteExpectation {
+        target,
+        generation: Some(generation.catalog.clone()),
+    };
+    let results = match handle.read_together(specs, expected).await {
+        // broker がセッションを呼ぶ前に断った(全件が同じ答え)。
+        Ok(Some(TogetherRead::Read(results)))
+            if matches!(results.first(), Some(Err(ItemError::TargetChanged(_)))) =>
+        {
+            return Err(TogetherReason::TargetChanged.into())
+        }
         Ok(Some(TogetherRead::Read(results))) => results,
         Ok(Some(TogetherRead::NotOneRequest)) => return Err(TogetherReason::NotOneRequest.into()),
         Ok(_) => return Err(TogetherReason::Unsupported.into()),
@@ -205,11 +256,11 @@ async fn read_entries(
     }
     Ok(entries
         .iter()
-        .zip(&rows)
+        .zip(&sets)
         .zip(results.into_iter().flatten())
-        .map(|(((tag, _), row), value)| ReadNowValue {
+        .map(|(((tag, _), set), value)| ReadNowValue {
             tag: tag.to_string(),
-            value: engineering_value(row, value),
+            value: engineering_value(&set.tag_row, value),
         })
         .collect())
 }

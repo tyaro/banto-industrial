@@ -184,11 +184,34 @@ async fn read_resolved(
     entry: &crate::hub::TagEntry,
 ) -> Result<ReadNowValue, ReadNowRejection> {
     require_plc_backed(entry)?;
-    let (spec, tag_row) = resolve_read_target(manager, map, entry).await?;
+    let (connection_id, _group_id, tag_id) = entry.ids;
+
+    let conn = manager
+        .plc_connections()
+        .get(connection_id)
+        .await
+        .map_err(map_registry_error)?;
+
+    // gate 3: ①a の gate 5 と同じプロトコルゲート。
+    if !manager.sessions().is_broker_managed(&conn.protocol) {
+        return Err(ReadNowRejection::UnsupportedProtocol);
+    }
+
+    let tag_row = manager
+        .tags()
+        .get(tag_id)
+        .await
+        .map_err(map_registry_error)?;
+
+    // catalog の適用待ちで DB 側だけ非公開グループへ移った場合も値を読まない。
+    if !map.group_visible(tag_row.collection_group_id) {
+        return Err(ReadNowRejection::NotFound);
+    }
+    let spec = build_plc_read_spec(manager.registry(), &conn, entry, &tag_row)?;
 
     // gate 4: non-spawning peek(このモジュールの doc comment参照) - 新規に
     // 実機へダイヤルしない。
-    let Some(handle) = manager.sessions().handle_for(entry.ids.0) else {
+    let Some(handle) = manager.sessions().handle_for(conn.id) else {
         return Err(ReadNowRejection::NoSession);
     };
 
@@ -223,40 +246,6 @@ fn require_plc_backed(entry: &crate::hub::TagEntry) -> Result<(), ReadNowRejecti
         return Err(ReadNowRejection::NotPlcBacked);
     }
     Ok(())
-}
-
-/// PLC タグ 1 件の接続と番地を確かめ、読取りの [`TagSpec`] とタグの行にする
-/// (単票と [`together`] が共有する)。何も送らない。
-async fn resolve_read_target(
-    manager: &CollectorManager,
-    map: &crate::hub::TagMap,
-    entry: &crate::hub::TagEntry,
-) -> Result<(TagSpec, banto_tags::Tag), ReadNowRejection> {
-    let (connection_id, _group_id, tag_id) = entry.ids;
-
-    let conn = manager
-        .plc_connections()
-        .get(connection_id)
-        .await
-        .map_err(map_registry_error)?;
-
-    // gate 3: ①a の gate 5 と同じプロトコルゲート。
-    if !manager.sessions().is_broker_managed(&conn.protocol) {
-        return Err(ReadNowRejection::UnsupportedProtocol);
-    }
-
-    let tag_row = manager
-        .tags()
-        .get(tag_id)
-        .await
-        .map_err(map_registry_error)?;
-
-    // catalog の適用待ちで DB 側だけ非公開グループへ移った場合も値を読まない。
-    if !map.group_visible(tag_row.collection_group_id) {
-        return Err(ReadNowRejection::NotFound);
-    }
-    let spec = build_plc_read_spec(manager.registry(), &conn, entry, &tag_row)?;
-    Ok((spec, tag_row))
 }
 
 /// スケーリング(このモジュールの doc comment「スケーリング」節参照):
