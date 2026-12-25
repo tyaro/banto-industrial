@@ -2,6 +2,8 @@
 //! フレームとして確かめる。見るのは書込み(1401)だけで、いつ混ざってもよい収集の読取りは
 //! 数えない。
 use super::*;
+use banto_hub_core::profile_lock::HubHostKind;
+use banto_hub_core::runtime::{HubConfig, HubRuntime};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -157,15 +159,19 @@ impl Scene {
             .collect()
     }
 
-    /// `job-1` の監査の結果(要求の順)。
     async fn audits(&self) -> Vec<(String, Option<String>)> {
-        sqlx::query_as(
-            "SELECT result, detail FROM hub_write_audit WHERE correlation_id = 'job-1' ORDER BY id",
-        )
-        .fetch_all(&self.app.pool)
-        .await
-        .unwrap()
+        audits(&self.app.pool).await
     }
+}
+
+/// `job-1` の監査の結果(要求の順)。
+async fn audits(pool: &SqlitePool) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT result, detail FROM hub_write_audit WHERE correlation_id = 'job-1' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -244,6 +250,131 @@ async fn a_caller_that_goes_away_does_not_stop_the_job_or_its_audit() {
     .expect("every audit row settles as ok");
     assert_eq!(scene.relay.writes(), [(101, 1), (100, 1), (102, 1)]);
     scene.sim.stop();
+}
+
+/// 1 件目の応答待ちの間に呼び手が切れ、続けて Hub が終了しても、終了は順番書きの確定を
+/// 待ってから設定 DB を閉じる。1 件目は `ok`、残りは送らずに確定する。本物の起動と終了を通す。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_settles_the_audit_and_sends_nothing_more() {
+    let env = TempEnv::new(TEMP_ENV_PREFIX, "seq-shutdown");
+    let pool = init_db(env.registry_path()).await.expect("init_db");
+    let sim = Simulator::start().await;
+    let relay = Relay::start(sim.addr).await;
+    let conn = PlcConnectionService::new(pool.clone())
+        .create(slmp_conn_input("line1", relay.port))
+        .await
+        .unwrap();
+    let group = CollectionGroupService::new(pool.clone())
+        .create(group_input("g", conn.id, 100))
+        .await
+        .unwrap();
+    for (name, address, data_type) in [
+        ("high", "D101", "u16"),
+        ("low", "D100", "u16"),
+        ("go", "D102.3", "bit"),
+    ] {
+        TagService::new(pool.clone())
+            .create(tag_input(name, group.id, address, data_type, true, true))
+            .await
+            .unwrap();
+    }
+    let (key, _) = common::published_key(&pool, "writer", &[]).await;
+    let hub = HubRuntime::start(HubConfig {
+        drivers: common::hub_drivers(),
+        db_path: env.registry_path().to_string_lossy().into_owned(),
+        port_override: Some(0),
+        bind_override: Some("127.0.0.1".into()),
+        data_dir_override: Some(env.data_dir()),
+        profile_id: "seq-shutdown".into(),
+        host_kind: HubHostKind::Console,
+        skip_profile_lock: true,
+        default_tls: None,
+    })
+    .await
+    .unwrap();
+    let addr = hub.local_addr();
+    let (status, grant) =
+        common::http::http(addr, "POST", "/api/auth/grant/localAdmin", None, None).await;
+    assert_eq!(status, 200, "{grant}");
+    let admin = grant["token"].as_str();
+    for route in ["/api/collection/start", "/api/write-control/enable"] {
+        let (status, reply) = common::http::http(addr, "POST", route, admin, Some(json!({}))).await;
+        assert_eq!(status, 200, "{route}: {reply}");
+    }
+    let probe = "/api/v1/values/line1.g.high/read-now";
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while common::http::http(addr, "GET", probe, Some(&key), None)
+            .await
+            .0
+            != 200
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the session connects");
+
+    let (reached, held) = oneshot::channel();
+    let release = Arc::new(Notify::new());
+    *relay.hold.lock().unwrap() = Some(Hold {
+        reached,
+        release: release.clone(),
+    });
+    let body = json!({
+        "writes": [
+            { "tag": "line1.g.high", "v": 11 },
+            { "tag": "line1.g.low", "v": 22 },
+            { "tag": "line1.g.go", "v": true },
+        ],
+        "correlation_id": "job-1",
+    });
+    let caller_key = key.clone();
+    let caller = tokio::spawn(async move {
+        common::http::http(addr, "POST", PATH, Some(&caller_key), Some(body)).await
+    });
+    tokio::time::timeout(Duration::from_secs(10), held)
+        .await
+        .expect("the first write reaches the device")
+        .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    let shutdown = tokio::spawn(hub.shutdown_and_report());
+    // 終了が受付を閉じたことは、何も書かない要求が 503 に変わることで分かる(待ち受けは、
+    // broker が 1 件目を待っている間は開いている)。応答の上限(1 秒)の内に解放する。
+    let harmless = json!({ "writes": [{ "tag": "line1.g.absent", "v": 1 }] });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while common::http::http(addr, "POST", PATH, Some(&key), Some(harmless.clone()))
+            .await
+            .0
+            != 503
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the shutdown closes the intake");
+    assert!(!shutdown.is_finished());
+    release.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(60), shutdown)
+        .await
+        .expect("the shutdown ends")
+        .unwrap();
+    assert!(report.db_closed, "{report:?}");
+
+    let audits = audits(&pool).await;
+    let results: Vec<&str> = audits.iter().map(|(result, _)| result.as_str()).collect();
+    assert_eq!(results, ["ok", "failed", "failed"], "{audits:?}");
+    for (_, detail) in &audits[1..] {
+        let detail = detail.as_deref().unwrap();
+        assert!(detail.contains("送っていません: Hub の終了"), "{detail}");
+    }
+    assert_eq!(relay.writes(), [(101, 1)]);
+    assert_eq!(sim.get_word(SlmpDevice::D, 101), 11);
+    assert_eq!(sim.get_word(SlmpDevice::D, 100), 0);
+    assert_eq!(sim.get_word(SlmpDevice::D, 102), 0);
+    pool.close().await;
+    sim.stop();
 }
 
 /// 1 件でも `write:` が足りなければ、一括と同じ 403 で何も書かず、足りない件を監査に残す。

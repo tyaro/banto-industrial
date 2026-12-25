@@ -6,14 +6,19 @@
 //! 順番書きだけの規則: 要求の形([`SequenceRequest::new`])、全件が同じ 1 つの PLC 接続で
 //! あること、先頭の条件(`only_if`)の解決、全件の監査の行を作ってから送ること、
 //! 「送っていない」件の区別。順番と停止そのものは broker の 1 ジョブ
-//! (`BrokerHandle::write_sequence`)が守る。
+//! (`BrokerHandle::write_sequence`)が守る。受理の後に書込みの受付停止か Hub の終了が始まったら、
+//! まだ送っていない件は送らない([`send_gate`])。
 //!
 //! キーのスコープ(`write:{tag}` と条件のタグの読取り)は、単票・まとめ書きと同じく
 //! 口の側([`crate::rest`])が先に確かめる。
 
-use banto_broker::{NotSentReason, SequenceGuard, SequenceItem};
+use std::sync::Arc;
+
+use banto_broker::{NotSentReason, SendGate, SendRefusal, SequenceGuard, SequenceItem};
 
 use super::*;
+use crate::detached::DetachedTasks;
+use crate::write_control::WriteAdmission;
 
 /// 1 回の要求の `writes` の上限。1 件ずつ送る間、同じ接続の収集も待つので小さくする。
 pub const MAX_SEQUENCE_WRITES: usize = 16;
@@ -201,6 +206,7 @@ struct ResolvedGuard {
 
 const NOT_PLC_BACKED: &str = "not_plc_backed";
 const CONNECTION_MISMATCH: &str = "connection_mismatch";
+const SHUTTING_DOWN: &str = "shutting_down";
 
 /// 順番書きの本体。`Err` は要求の形の誤り(条件の型は catalog を引いて初めて分かる)。
 ///
@@ -268,16 +274,21 @@ pub async fn execute_write_sequence(
         }
     };
 
-    if !deps.write_control.is_enabled() {
+    // ここで控えた受付が、送る直前ごとの確認の基準になる(監査の行を作る間の停止も効く)。
+    let Some(admission) = deps.write_control.admit() else {
         audit_writes_disabled(deps, key, &prepared, &claim).await;
         return Ok(refused(entries, WriteRejection::WritesDisabled.into()));
-    }
+    };
 
     // log-before-write: 全件の行ができるまで何も送らない。
     for (entry, p) in entries.iter_mut().zip(&prepared) {
         let row = p.audit_row(key, WriteAuditResult::Ok, &claim);
         match deps.write_audit.insert_pending(&row).await {
-            Ok(id) => entry.audit_id = Some(id),
+            Ok(id) => {
+                entry.audit_id = Some(id);
+                #[cfg(test)]
+                test_hooks::after_verify(&format!("sequence-row:{:p}", deps.manager)).await;
+            }
             Err(err) => {
                 eprintln!("banto-hub: 書き込み監査(log-before-write、順番書き)の記録に失敗しました: {err}");
                 let refusal = Refusal::new(
@@ -324,6 +335,7 @@ pub async fn execute_write_sequence(
                 target: fingerprint,
                 generation: Some(generation),
             },
+            send_gate(admission, deps.manager.detached().clone()),
         )
         .await;
 
@@ -346,6 +358,25 @@ pub async fn execute_write_sequence(
     }
     report.writes = entries;
     Ok(report)
+}
+
+/// 送る直前の確認: 控えた受付が続いていて、Hub の終了が始まっていないこと。
+fn send_gate(admission: WriteAdmission, detached: DetachedTasks) -> SendGate {
+    Arc::new(move || {
+        if !admission.is_current() {
+            return Err(SendRefusal {
+                code: WriteRejection::WritesDisabled.rest_error_code(),
+                detail: "書込みの受付が停止されました".into(),
+            });
+        }
+        if detached.is_closed() {
+            return Err(SendRefusal {
+                code: SHUTTING_DOWN,
+                detail: "Hub の終了が始まりました".into(),
+            });
+        }
+        Ok(())
+    })
 }
 
 impl SequenceEntry {
@@ -508,6 +539,7 @@ fn summarize(results: &[SequenceItem]) -> SequenceReport {
     let error = match reason {
         Some(NotSentReason::Changed(_)) => Some("write_target_changed"),
         Some(NotSentReason::Broker(_)) => Some("write_failed"),
+        Some(NotSentReason::Refused(refusal)) => Some(refusal.code),
         Some(NotSentReason::GuardMismatch { .. } | NotSentReason::GuardUnreadable(_)) => {
             Some(outcome.as_str())
         }
@@ -530,6 +562,7 @@ fn reason_text(reason: &NotSentReason) -> String {
     match reason {
         NotSentReason::Changed(error) => error.to_string(),
         NotSentReason::Broker(error) => error.to_string(),
+        NotSentReason::Refused(refusal) => refusal.detail.clone(),
         NotSentReason::GuardMismatch { .. } => "先頭の条件(only_if)が合いませんでした".into(),
         NotSentReason::GuardUnreadable(error) => {
             format!("先頭の条件(only_if)のタグを読めませんでした: {error}")

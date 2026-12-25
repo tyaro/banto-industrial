@@ -1,5 +1,6 @@
 //! #1669: [`BrokerHandle::write_sequence`] on the fake device.
 use super::*;
+use std::sync::atomic::AtomicBool;
 
 async fn setup() -> (SessionDirectory, BrokerHandle, FakePlc) {
     let plc = FakePlc::new();
@@ -19,6 +20,28 @@ fn expecting(generation: Option<WriteGeneration>) -> WriteExpectation {
         target: WriteTargetFingerprint::of_connection(&conn(7, 5000), false),
         generation,
     }
+}
+
+fn open() -> SendGate {
+    Arc::new(|| Ok(()))
+}
+
+fn refusal() -> SendRefusal {
+    SendRefusal {
+        code: "closed",
+        detail: "fake".into(),
+    }
+}
+
+/// A gate that refuses once the flag is set.
+fn closable() -> (SendGate, Arc<AtomicBool>) {
+    let closed = Arc::new(AtomicBool::new(false));
+    let seen = closed.clone();
+    let gate = move || match seen.load(Ordering::SeqCst) {
+        true => Err(refusal()),
+        false => Ok(()),
+    };
+    (Arc::new(gate), closed)
 }
 
 fn trigger(canonical: &str) -> WriteItem {
@@ -51,7 +74,9 @@ async fn items_reach_the_driver_one_by_one_in_the_callers_order() {
         witem("D10", 2.0),
         witem("D5", 3.0),
     ];
-    let result = handle.write_sequence(items, None, expecting(None)).await;
+    let result = handle
+        .write_sequence(items, None, expecting(None), open())
+        .await;
     assert_eq!(result, vec![SequenceItem::Written; 4]);
     assert_eq!(plc.calls(), ["W:D5.0", "W:D11", "W:D10", "W:D5"]);
     dir.stop_and_join(7).await;
@@ -70,6 +95,7 @@ async fn no_other_job_runs_between_the_guard_and_the_last_item() {
         vec![witem("D3", 1.0), witem("D2", 2.0), witem("D1", 3.0)],
         guard("D0", 0.0),
         expecting(None),
+        open(),
     );
     let rivals = async {
         while plc.calls().is_empty() {
@@ -101,6 +127,7 @@ async fn an_item_error_stops_the_rest_and_keeps_the_session() {
                 vec![witem("D1", 1.0), witem("D2", 2.0), trigger("D3")],
                 None,
                 expecting(None),
+                open(),
             )
             .await;
         assert_eq!(
@@ -132,6 +159,7 @@ async fn a_fatal_error_leaves_that_item_unknown_and_drops_the_session() {
             vec![witem("D1", 1.0), witem("D2", 2.0), trigger("D3")],
             None,
             expecting(None),
+            open(),
         )
         .await;
     assert_eq!(result[0], SequenceItem::Written);
@@ -157,7 +185,12 @@ async fn a_hanging_write_ends_unknown_at_the_job_limit() {
     plc.set_behaviour(Behaviour::Hang);
     let started = tokio::time::Instant::now();
     let result = handle
-        .write_sequence(vec![witem("D1", 1.0), trigger("D2")], None, expecting(None))
+        .write_sequence(
+            vec![witem("D1", 1.0), trigger("D2")],
+            None,
+            expecting(None),
+            open(),
+        )
         .await;
     assert!(
         started.elapsed()
@@ -183,6 +216,7 @@ async fn a_generation_change_midway_stops_the_rest() {
             vec![witem("D1", 1.0), witem("D2", 2.0), trigger("D3")],
             None,
             expecting(Some(generation.clone())),
+            open(),
         )
         .await;
     assert_eq!(result[0], SequenceItem::Written);
@@ -204,6 +238,7 @@ async fn a_generation_change_midway_stops_the_rest() {
             vec![witem("D1", 1.0)],
             guard("D0", 0.0),
             expecting(Some(generation)),
+            open(),
         )
         .await;
     assert!(matches!(
@@ -220,6 +255,7 @@ async fn a_generation_change_midway_stops_the_rest() {
             vec![witem("D1", 1.0)],
             guard("D0", 0.0),
             expecting(Some(generation)),
+            open(),
         )
         .await;
     assert!(matches!(
@@ -230,6 +266,43 @@ async fn a_generation_change_midway_stops_the_rest() {
     dir.stop_and_join(7).await;
 }
 
+/// Closed before the guard is read, before the first item, and after it: the
+/// items already sent keep their result, the rest never reaches the driver.
+#[tokio::test]
+async fn a_closed_gate_keeps_the_unsent_items_off_the_wire() {
+    for (close_after, sent, calls) in [
+        (None, 0, vec![]),
+        (Some("D0"), 0, vec!["R:D0"]),
+        (Some("D1"), 1, vec!["R:D0", "W:D1"]),
+    ] {
+        let (dir, handle, plc) = setup().await;
+        let (gate, closed) = closable();
+        match close_after {
+            None => closed.store(true, Ordering::SeqCst),
+            Some(address) => {
+                plc.after_call(address, move || closed.store(true, Ordering::SeqCst));
+            }
+        }
+        let result = handle
+            .write_sequence(
+                vec![witem("D1", 1.0), witem("D2", 2.0), trigger("D3")],
+                guard("D0", 0.0),
+                expecting(None),
+                gate,
+            )
+            .await;
+        let mut expected = vec![SequenceItem::Written; sent];
+        expected.resize(3, not_sent(NotSentReason::Refused(refusal())));
+        assert_eq!(result, expected, "{close_after:?}");
+        assert_eq!(plc.calls(), calls);
+        assert_eq!(
+            *handle.status_watch().borrow(),
+            BrokerConnectionStatus::Connected
+        );
+        dir.stop_and_join(7).await;
+    }
+}
+
 #[tokio::test]
 async fn the_guard_decides_before_the_first_item() {
     let (dir, handle, plc) = setup().await;
@@ -237,14 +310,14 @@ async fn the_guard_decides_before_the_first_item() {
     let items = || vec![witem("D1", 1.0), trigger("D2")];
 
     let result = handle
-        .write_sequence(items(), guard("D0", 5.0), expecting(None))
+        .write_sequence(items(), guard("D0", 5.0), expecting(None), open())
         .await;
     assert_eq!(result, vec![SequenceItem::Written; 2]);
     assert_eq!(plc.calls(), ["R:D0", "W:D1", "W:D2"]);
 
     plc.clear_calls();
     let result = handle
-        .write_sequence(items(), guard("D0", 6.0), expecting(None))
+        .write_sequence(items(), guard("D0", 6.0), expecting(None), open())
         .await;
     let mismatch = NotSentReason::GuardMismatch {
         current: Value::F64(5.0),
@@ -253,7 +326,7 @@ async fn the_guard_decides_before_the_first_item() {
 
     plc.refuse_item("D8", device_error());
     let result = handle
-        .write_sequence(items(), guard("D8", 0.0), expecting(None))
+        .write_sequence(items(), guard("D8", 0.0), expecting(None), open())
         .await;
     assert!(
         result
@@ -271,7 +344,7 @@ async fn the_guard_decides_before_the_first_item() {
     status.borrow_and_update();
     plc.fail_next_call();
     let result = handle
-        .write_sequence(items(), guard("D0", 5.0), expecting(None))
+        .write_sequence(items(), guard("D0", 5.0), expecting(None), open())
         .await;
     assert!(
         result
@@ -292,7 +365,7 @@ async fn another_target_or_a_broken_or_missing_session_sends_nothing() {
         generation: None,
     };
     let result = handle
-        .write_sequence(vec![witem("D1", 1.0)], guard("D0", 0.0), other)
+        .write_sequence(vec![witem("D1", 1.0)], guard("D0", 0.0), other, open())
         .await;
     assert!(matches!(
         result[..],
@@ -312,6 +385,7 @@ async fn another_target_or_a_broken_or_missing_session_sends_nothing() {
             vec![witem("D1", 1.0), witem("D2", 2.0), trigger("D3")],
             None,
             expecting(None),
+            open(),
         )
         .await;
     assert_eq!(result[0], SequenceItem::Written);
@@ -322,7 +396,7 @@ async fn another_target_or_a_broken_or_missing_session_sends_nothing() {
     // Reconnecting: fails fast, sends nothing.
     plc.clear_calls();
     let result = handle
-        .write_sequence(vec![witem("D1", 1.0)], None, expecting(None))
+        .write_sequence(vec![witem("D1", 1.0)], None, expecting(None), open())
         .await;
     assert_eq!(result, vec![not_sent(down)]);
     assert!(plc.calls().is_empty());
@@ -365,7 +439,10 @@ async fn an_ended_task_keeps_what_is_known() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         task.abort();
     };
-    let (result, ()) = tokio::join!(handle.write_sequence(items(), None, expecting(None)), abort);
+    let (result, ()) = tokio::join!(
+        handle.write_sequence(items(), None, expecting(None), open()),
+        abort
+    );
     assert_eq!(
         result,
         vec![
@@ -374,7 +451,9 @@ async fn an_ended_task_keeps_what_is_known() {
             not_sent(NotSentReason::Broker(gone())),
         ]
     );
-    let result = handle.write_sequence(items(), None, expecting(None)).await;
+    let result = handle
+        .write_sequence(items(), None, expecting(None), open())
+        .await;
     assert_eq!(result, vec![not_sent(NotSentReason::Broker(gone())); 3]);
     fake_task.abort();
 }

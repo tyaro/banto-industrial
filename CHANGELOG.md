@@ -10,7 +10,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 追加
 
-- `POST /api/v1/values/sequence` で、同じ接続の 1〜16 件を要求の順に 1 件ずつ書けます。1 件が失敗か結果不明になったら、残りは送りません。先頭に「このタグがこの値のときだけ」の条件（`only_if`）を付けられます。対応の有無は `capabilities` の `write_sequence_v1` で分かります。Hub を通らない書込みは防げません（[契約](docs/hub/write-sequence-design.md)、#1669）。
+- `POST /api/v1/values/sequence` で、同じ接続の 1〜16 件を要求の順に 1 件ずつ書けます。1 件が失敗か結果不明になったら、残りは送りません。途中で書込みの受付を止めたときや Hub の終了が始まったときも、残りは送りません。先頭に「このタグがこの値のときだけ」の条件（`only_if`）を付けられます。対応の有無は `capabilities` の `write_sequence_v1` で分かります。Hub を通らない書込みは防げません（[契約](docs/hub/write-sequence-design.md)、#1669）。
 
 ### banto-tagclient
 

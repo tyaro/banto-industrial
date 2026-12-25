@@ -234,7 +234,7 @@ mod session;
 mod word_block;
 mod write_target;
 
-pub use sequence::{NotSentReason, SequenceGuard, SequenceItem};
+pub use sequence::{NotSentReason, SendGate, SendRefusal, SequenceGuard, SequenceItem};
 pub use session::{Connector, NoSecretOpener, SecretOpener};
 pub use word_block::{WordFailure, WordLimits, WordProgress, WordStep};
 pub use write_target::{

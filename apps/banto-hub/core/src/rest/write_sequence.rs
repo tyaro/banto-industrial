@@ -7,8 +7,8 @@
 
 use super::{
     forbidden_response, missing_write_scope_response, parse_requested_value,
-    session_token_cannot_write_response, ApiKeyContext, Deserialize, Extension, IntoResponse, Json,
-    Response, Serialize, State, StatusCode, ToSchema, WriteState,
+    session_token_cannot_write_response, shutting_down_response, ApiKeyContext, Deserialize,
+    Extension, IntoResponse, Json, Response, Serialize, State, StatusCode, ToSchema, WriteState,
 };
 use crate::api_keys::HubScopeChecks;
 use crate::write_path::sequence::{
@@ -117,7 +117,8 @@ fn invalid_response(invalid: SequenceInvalid) -> Response {
 /// API キー専用。権限と事前の検査はまとめ書き(`/api/v1/values/batch`)と同じで、1 件でも
 /// 通らなければ何も書かない。前の 1 件が成功と分かるまで次を送らず、失敗か結果不明なら
 /// 残りを送らない。その間、同じ接続の収集とほかの書込みは入らない。途中で止まっても
-/// 書いた分は戻さず、自動で再送もしない。Hub を通らない書込みは防げない。
+/// 書いた分は戻さず、自動で再送もしない。途中で書込みの受付停止か Hub の終了が始まったら、
+/// まだ送っていない件は送らない。Hub を通らない書込みは防げない。
 #[utoipa::path(
     post,
     path = "/api/v1/values/sequence",
@@ -126,6 +127,7 @@ fn invalid_response(invalid: SequenceInvalid) -> Response {
         (status = 200, description = "書けたかどうかは outcome と writes[].state を参照", body = WriteSequenceResponse),
         (status = 403, description = "missing_write_scope（旧方式で1件でもスコープ不足）/ session_token_cannot_write / only_if のタグを読む権限が無い"),
         (status = 422, description = "要求の形の誤り（件数・重複・知らない欄・only_if の型や値・correlation_id・on_behalf_of）。何も書かない"),
+        (status = 503, description = "Hub の終了中（何も書かない）"),
     ),
     tag = "tag-space",
 )]
@@ -179,7 +181,9 @@ pub(super) async fn v1_write_values_sequence(
     }
 
     // 呼び手が切れてこの future が捨てられても、始めた書込みと監査の確定は最後まで行う。
-    let run = tokio::spawn(async move {
+    // 終了の待ちに数え、受付を閉じた後は 503（`crate::detached`）。
+    let detached = state.manager.detached().clone();
+    let Some(run) = detached.spawn(async move {
         let deps = WriteDeps {
             manager: state.manager.as_ref(),
             collection_controller: state.collection_controller.as_deref(),
@@ -187,7 +191,9 @@ pub(super) async fn v1_write_values_sequence(
             write_control: state.write_control.as_ref(),
         };
         execute_write_sequence(&deps, &ctx, ExternalChannel::Rest, request, &meta).await
-    });
+    }) else {
+        return shutting_down_response();
+    };
     match run.await {
         Ok(Ok(report)) => Json(WriteSequenceResponse::from(report)).into_response(),
         Ok(Err(invalid)) => invalid_response(invalid),

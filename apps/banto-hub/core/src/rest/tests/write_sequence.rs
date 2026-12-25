@@ -116,6 +116,56 @@ async fn keys_need_write_for_every_item_and_read_for_the_condition() {
     }
 }
 
+/// Hub の終了が切り離したタスクの受付を閉じた後は 503 で、監査の行も作らない。
+#[tokio::test]
+async fn a_new_request_is_503_once_the_shutdown_started() {
+    let env = test_env().await;
+    seed_scope_fixture(&env.router, &env.admin_token).await;
+    let (_, open) = issue_api_key(&env.router, &env.admin_token, "open", &[]).await;
+    let send = || {
+        admin_post(
+            &env.router,
+            PATH,
+            open["key"].as_str().unwrap(),
+            json!({ "writes": two() }),
+        )
+    };
+    let rows = || async {
+        env.write_audit.write_pending().await.unwrap();
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM hub_write_audit")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap()
+    };
+    // 終了の前は、書込み可でない 2 件の拒否が監査に残る。
+    let (status, _) = send().await;
+    assert_eq!((status, rows().await), (StatusCode::OK, 2));
+
+    env.manager.detached().close();
+    let (status, reply) = send().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(
+        reply,
+        json!({ "status": "unavailable", "reason": "hub is shutting down" })
+    );
+    // 別のキー(窓の中でまとめられない)でも行は増えない。
+    let (_, other) = legacy_api_key(
+        &env.pool,
+        "other",
+        &[&format!("write:{TEMP01}"), &format!("write:{TEMP02}")],
+    )
+    .await;
+    let (status, _) = admin_post(
+        &env.router,
+        PATH,
+        other["key"].as_str().unwrap(),
+        json!({ "writes": two() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rows().await, 2);
+}
+
 #[tokio::test]
 async fn status_announces_the_capability() {
     let env = test_env().await;

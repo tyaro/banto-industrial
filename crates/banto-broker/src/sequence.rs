@@ -7,11 +7,16 @@
 //! reordering or merging addresses. An optional [`SequenceGuard`] is read in
 //! the same job before the first item. Nothing is ever retried.
 //!
+//! The caller's [`SendGate`] is asked right before every send, so permission
+//! withdrawn midway keeps the remaining items off the wire.
+//!
 //! Every item is answered with what is known about it ([`SequenceItem`]):
 //! an item that was never handed to the driver is `NotSent` with the reason,
 //! never an [`ItemError`], so a caller cannot mistake it for a device answer.
 //! That still holds when the broker task goes away mid-job: [`Reply`] sends
 //! the progress made so far when it is dropped.
+use std::sync::Arc;
+
 use super::{
     bounded_job, oneshot, read_job_limit, target_changed, write_job_limit, BrokerError,
     BrokerHandle, ConnState, Duration, ItemError, Job, Session, TagSpec, Value, WriteExpectation,
@@ -25,6 +30,17 @@ pub struct SequenceGuard {
     pub spec: TagSpec,
     pub expected: Value,
 }
+
+/// Why a [`SendGate`] does not allow sending. This crate only passes it on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendRefusal {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// Asked in the broker task before the guard is read and right before each
+/// item is sent. Must return at once.
+pub type SendGate = Arc<dyn Fn() -> Result<(), SendRefusal> + Send + Sync>;
 
 /// What is known about one item of a sequence.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +64,8 @@ pub enum NotSentReason {
     /// The session belongs to another write target, or the catalog/run
     /// generation changed after the write was prepared.
     Changed(ItemError),
+    /// The caller's [`SendGate`] no longer allows it.
+    Refused(SendRefusal),
     /// No usable session, or the broker task is gone.
     Broker(BrokerError),
     /// The guard's device value differs.
@@ -85,6 +103,7 @@ pub(super) struct Request {
     items: Vec<WriteItem>,
     guard: Option<SequenceGuard>,
     expected: WriteExpectation,
+    gate: SendGate,
     reply: Reply,
 }
 
@@ -94,13 +113,14 @@ impl BrokerHandle {
     /// order. Not on [`super::ReadOnlyHandle`]: it writes to the PLC.
     ///
     /// Same fail-fast-when-down policy and the same checks before the first
-    /// send as [`Self::write_checked`]; the generation is checked again before
-    /// every item.
+    /// send as [`Self::write_checked`]; the generation and `gate` are checked
+    /// again before every item.
     pub async fn write_sequence(
         &self,
         items: Vec<WriteItem>,
         guard: Option<SequenceGuard>,
         expected: WriteExpectation,
+        gate: SendGate,
     ) -> Vec<SequenceItem> {
         let gone = BrokerError::TaskGone {
             connection_id: self.connection_id,
@@ -116,6 +136,7 @@ impl BrokerHandle {
             items,
             guard,
             expected,
+            gate,
         };
         // A refused job is dropped here, and its reply says "not sent".
         let _ = self.tx.send(Job::WriteSequence(Box::new(request))).await;
@@ -145,13 +166,14 @@ impl Request {
             items,
             guard,
             expected,
+            gate,
             mut reply,
         } = self;
         if Some(&expected.target) != target {
             reply.not_sent(0, NotSentReason::Changed(target_changed(connection_id)));
             return false;
         }
-        if let Err(reason) = current(connection_id, &expected) {
+        if let Err(reason) = may_send(connection_id, &expected, &gate) {
             reply.not_sent(0, reason);
             return false;
         }
@@ -172,7 +194,7 @@ impl Request {
             }
         }
         for index in 0..items.len() {
-            if let Err(reason) = current(connection_id, &expected) {
+            if let Err(reason) = may_send(connection_id, &expected, &gate) {
                 reply.not_sent(index, reason);
                 return session.is_broken();
             }
@@ -217,13 +239,18 @@ fn disconnected(connection_id: i64) -> NotSentReason {
     NotSentReason::Broker(BrokerError::Disconnected { connection_id })
 }
 
-/// Whether the catalog/run generation is still the one the write was made for.
-fn current(connection_id: i64, expected: &WriteExpectation) -> Result<(), NotSentReason> {
+/// Whether the catalog/run generation is still the one the write was made for
+/// and the caller still allows sending.
+fn may_send(
+    connection_id: i64,
+    expected: &WriteExpectation,
+    gate: &SendGate,
+) -> Result<(), NotSentReason> {
     match &expected.generation {
         Some(generation) if !generation.is_current() => Err(NotSentReason::Changed(
             super::generation_changed(connection_id),
         )),
-        _ => Ok(()),
+        _ => gate().map_err(NotSentReason::Refused),
     }
 }
 

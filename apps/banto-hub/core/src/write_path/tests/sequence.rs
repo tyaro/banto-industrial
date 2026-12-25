@@ -36,6 +36,16 @@ struct Device {
     errors: HashMap<String, ItemError>,
     /// 次の読取りを、届いたと知らせてから止める。
     hold_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// その番地を読むか書いた時に 1 回だけ呼ぶ(応答を返す前)。
+    on_call: HashMap<String, Box<dyn FnOnce() + Send>>,
+}
+
+impl Device {
+    fn called(&mut self, canonical: &str) {
+        if let Some(hook) = self.on_call.remove(canonical) {
+            hook();
+        }
+    }
 }
 
 struct RecordingDriver {
@@ -112,6 +122,9 @@ impl Session for RecordingSession {
                 }
             })
             .collect();
+        for spec in specs {
+            device.called(&spec.address.canonical);
+        }
         let hold = device.hold_read.take();
         Box::pin(async move {
             if let Some((reached, resume)) = hold {
@@ -140,6 +153,9 @@ impl Session for RecordingSession {
                 }
             })
             .collect();
+        for item in items {
+            device.called(&item.spec.address.canonical);
+        }
         Box::pin(async move { Ok(results) })
     }
 
@@ -162,7 +178,7 @@ struct Env {
     manager: Arc<CollectorManager>,
     device: Arc<Mutex<Device>>,
     write_audit: WriteAuditService,
-    write_control: WriteControl,
+    write_control: Arc<WriteControl>,
     /// `Some` なら収集中かの関門も通す(製品の構成と同じ)。
     controller: Option<CollectionController>,
     key: ApiKeyContext,
@@ -434,7 +450,7 @@ async fn env() -> Env {
         .unwrap();
     let env = Env {
         write_audit: WriteAuditService::new(pool.clone()),
-        write_control: WriteControl::new(true),
+        write_control: Arc::new(WriteControl::new(true)),
         controller: None,
         key: ApiKeyContext {
             id: issued.id,
@@ -792,4 +808,107 @@ async fn the_condition_value_is_withheld_once_the_tag_is_hidden() {
     let (report, ()) = tokio::join!(env.run(handshake(), Some(num(STATE, 1.0))), hide);
     assert_eq!(report.outcome, SequenceResult::ConditionNotMet);
     assert_eq!(report.current, None);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Interruption {
+    Stop,
+    /// 停止してすぐ再開する。受付は有効に戻るが、前の控えは戻らない。
+    StopAndResume,
+    Shutdown,
+}
+
+/// 受理の後に受付停止か Hub の終了が始まったら、どの段階でも、まだ送っていない件は送らない。
+/// 送った件の結果はそのまま確定する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interruption_after_admission_keeps_the_unsent_items_off_the_wire() {
+    use Interruption::{Shutdown, Stop, StopAndResume};
+    for interruption in [Stop, StopAndResume, Shutdown] {
+        // (止める所, 送った件数, 条件を読んだか)
+        for (at, sent, guard_read) in [
+            ("first audit row", 0, false),
+            ("before the job", 0, false),
+            ("guard read", 0, true),
+            ("first write", 1, true),
+        ] {
+            let case = format!("{interruption:?} at {at}");
+            let env = env().await;
+            let (control, detached) = (env.write_control.clone(), env.manager.detached().clone());
+            let interrupt = move || match interruption {
+                Stop => control.disable(),
+                StopAndResume => {
+                    control.disable();
+                    control.enable();
+                }
+                Shutdown => detached.close(),
+            };
+            let run = env.run(handshake(), Some(num(STATE, 0.0)));
+            let manager = env.manager.as_ref();
+            let hook = match at {
+                "first audit row" => Some(format!("sequence-row:{manager:p}")),
+                "before the job" => Some(format!("api:{manager:p}")),
+                _ => None,
+            };
+            let report = if let Some(hook) = hook {
+                let (reached, resume) = super::test_hooks::pause_after_verify(&hook);
+                let step = async {
+                    tokio::time::timeout(Duration::from_secs(10), reached)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    interrupt();
+                    resume.send(()).unwrap();
+                };
+                tokio::join!(run, step).0
+            } else {
+                let address = if at == "guard read" { "40080" } else { "40011" };
+                env.device
+                    .lock()
+                    .unwrap()
+                    .on_call
+                    .insert(canonical(address), Box::new(interrupt));
+                run.await
+            };
+
+            let (outcome, code) = (
+                if sent == 0 {
+                    SequenceResult::Rejected
+                } else {
+                    SequenceResult::Stopped
+                },
+                if interruption == Shutdown {
+                    "shutting_down"
+                } else {
+                    "writes_disabled"
+                },
+            );
+            assert_eq!(report.outcome, outcome, "{case}: {report:?}");
+            assert_eq!(report.error, Some(code), "{case}");
+            assert!(report.detail.is_some(), "{case}");
+            let mut expected = vec![SequenceState::Ok; sent];
+            expected.resize(3, SequenceState::NotSent);
+            assert_eq!(states(&report), expected, "{case}");
+            let mut calls = Vec::new();
+            if guard_read {
+                calls.push(format!("R:{}", canonical("40080")));
+            }
+            calls.extend(writes(&["40011"][..sent]));
+            assert_eq!(env.calls(), calls, "{case}");
+            let rows = env.rows().await;
+            assert_eq!(rows.len(), 3, "{case}");
+            for (index, row) in rows.iter().enumerate() {
+                if index < sent {
+                    assert_eq!(row.1, "ok", "{case}");
+                } else {
+                    assert_eq!(row.1, "failed", "{case}");
+                    let detail = row.2.as_deref().unwrap();
+                    assert!(detail.contains("送っていません: "), "{case}: {detail}");
+                }
+            }
+            if interruption == StopAndResume {
+                let report = env.run(handshake(), None).await;
+                assert_eq!(report.outcome, SequenceResult::Completed, "{case}");
+            }
+        }
+    }
 }
