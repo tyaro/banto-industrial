@@ -126,7 +126,7 @@ pub use driver::{
 pub use error::{DeviceError, FatalError, ItemError};
 pub use frame::{
     FrameCheck, FrameConnection, FrameDriver, FrameRule, Planned, PrefixEncoding, PrefixSpec, Step,
-    WriteProgress,
+    TogetherProgress, WriteProgress,
 };
 pub use registry::{DriverEntry, DriverKind, DriverRegistry, RegistryError};
 pub use schema::{
@@ -137,5 +137,5 @@ pub use session::{BoxFuture, ConnectContext, Session, SessionDriver};
 pub use settings::{keys, DuplicateKey, FieldError, Setting, Settings};
 pub use types::{
     DataType, RawValue, ReadQuality, Reading, StringEncoding, TagKind, TagSpec, TagValue,
-    TogetherRead, Value, WordOrder, WriteItem,
+    TogetherRead, TogetherWrite, Value, WordOrder, WriteItem,
 };

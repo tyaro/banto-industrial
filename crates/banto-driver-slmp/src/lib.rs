@@ -42,6 +42,9 @@
 //! - `random_read.rs` (#1670, docs/hub/read-now-together-design.md §3): the
 //!   one random read (0403) of tags that must be read together but do not fit
 //!   one bulk read. Only `plan_read_together` uses it.
+//! - `random_write.rs` (#1668, docs/hub/write-together-design.md §3): tags
+//!   written with one request (1401, 1402 or 141B) or not at all. Only
+//!   `write_together_next` uses it.
 //! - [`classify_read`] / [`classify_write`] (`classify.rs`): the §3.4 table
 //!   from `PlcError` / `PlcWriteError` to `ItemError` / `FatalError`
 //!   (`frame_conn.rs` maps the write errors it makes through it).
@@ -64,6 +67,7 @@ mod label;
 mod label_read;
 mod label_write;
 mod random_read;
+mod random_write;
 mod request;
 #[cfg(test)]
 mod slmp_parity;

@@ -216,6 +216,34 @@ pub enum WriteProgress {
     Done(Vec<Result<(), ItemError>>),
 }
 
+/// [`FrameConnection::write_together_next`]'s answer (#1668). Not part of the
+/// WIT.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum TogetherProgress {
+    /// This driver has no such write. Only as the first answer.
+    Unsupported,
+    /// The items do not fit in one write request. Only as the first answer.
+    NotOneRequest,
+    /// Nothing is written: one error per item, in order. Only before
+    /// [`Write`](Self::Write).
+    Rejected(Vec<ItemError>),
+    /// A step that changes nothing in the device, before or after the write.
+    Read(Planned),
+    /// The write request. At most once. Its covers are all the items.
+    Write(Planned),
+    /// The end: the write succeeded. Only after [`Write`](Self::Write).
+    Written,
+    /// The end: the write was sent and its effect is not known. Only after
+    /// [`Write`](Self::Write).
+    Uncertain(ItemError),
+}
+
 /// A frame-type driver (design §4.2). Makes one [`FrameConnection`] per
 /// connection.
 pub trait FrameDriver: DriverBase {
@@ -235,8 +263,8 @@ pub trait FrameDriver: DriverBase {
 ///
 /// Methods that change state take `&mut self`: `handshake_next` /
 /// `farewell` (connection state), `plan_read` / `plan_read_together`
-/// (transaction numbering shared by reads and writes) and `write_next` (numbering and the write in
-/// progress). `decode_read` and `is_complete` take `&self`.
+/// (transaction numbering shared by reads and writes) and `write_next` /
+/// `write_together_next` (numbering and the write in progress). `decode_read` and `is_complete` take `&self`.
 pub trait FrameConnection: Send + 'static {
     /// Replace protocol-local discovery state before an explicit recheck.
     /// The engine then handshakes the replacement over the same transport.
@@ -378,6 +406,25 @@ pub trait FrameConnection: Send + 'static {
             "このドライバは書き込みに対応していません".into(),
         ))
     }
+
+    /// Write all of `items` with one write request, one step at a time
+    /// (#1668, for `Session::write_batch_together`).
+    ///
+    /// `prev_response = None` starts a new write and must drop any state an
+    /// earlier, interrupted one left (the engine may stop before sending a
+    /// step); every later call gets the previous step's response and the same
+    /// `items`, until an answer other than [`TogetherProgress::Read`] /
+    /// [`TogetherProgress::Write`]. Whether the items fit is decided before
+    /// the first step. A driver that overrides this also sets
+    /// [`Capabilities::write_together`](crate::Capabilities::write_together).
+    /// Default: [`TogetherProgress::Unsupported`]. Not part of the WIT.
+    fn write_together_next(
+        &mut self,
+        _items: &[WriteItem],
+        _prev_response: Option<&[u8]>,
+    ) -> Result<TogetherProgress, FatalError> {
+        Ok(TogetherProgress::Unsupported)
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +491,10 @@ mod tests {
             c.write_next(&[], None),
             Err(FatalError::Protocol(_))
         ));
+        assert_eq!(
+            c.write_together_next(&[], None),
+            Ok(TogetherProgress::Unsupported)
+        );
     }
 
     #[test]

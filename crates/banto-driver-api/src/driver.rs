@@ -124,6 +124,15 @@ pub struct Capabilities {
     pub read: bool,
     /// The driver can write.
     pub write: bool,
+    /// The driver can write several tags with one request
+    /// ([`Session::write_batch_together`](crate::Session::write_batch_together),
+    /// #1668). A given set of tags may still not fit. Left out of the JSON
+    /// when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub write_together: bool,
 }
 
 impl Capabilities {
@@ -134,7 +143,19 @@ impl Capabilities {
 
     /// The given combination.
     pub const fn new(read: bool, write: bool) -> Self {
-        Capabilities { read, write }
+        Capabilities {
+            read,
+            write,
+            write_together: false,
+        }
+    }
+
+    /// The same with [`write_together`](Self::write_together) set.
+    pub const fn with_write_together(self) -> Self {
+        Capabilities {
+            write_together: true,
+            ..self
+        }
     }
 }
 
@@ -352,6 +373,28 @@ mod tests {
     fn capabilities_constants() {
         assert_eq!(Capabilities::READ_ONLY, Capabilities::new(true, false));
         assert_eq!(Capabilities::READ_WRITE, Capabilities::new(true, true));
+        let plain = Capabilities::new(true, true);
+        assert!(!plain.write_together);
+        let together = plain.with_write_together();
+        assert!(together.read && together.write && together.write_together);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn write_together_is_in_the_json_only_when_true() {
+        for (capabilities, json) in [
+            (Capabilities::READ_WRITE, r#"{"read":true,"write":true}"#),
+            (
+                Capabilities::READ_WRITE.with_write_together(),
+                r#"{"read":true,"write":true,"write_together":true}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&capabilities).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<Capabilities>(json).unwrap(),
+                capabilities
+            );
+        }
     }
 
     #[test]

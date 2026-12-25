@@ -21,7 +21,7 @@ use std::time::Duration;
 use crate::driver::DriverBase;
 use crate::error::{FatalError, ItemError};
 use crate::settings::Settings;
-use crate::types::{Reading, TagSpec, TogetherRead, Value, WriteItem};
+use crate::types::{Reading, TagSpec, TogetherRead, TogetherWrite, Value, WriteItem};
 
 /// A boxed, `Send` future - what keeps [`SessionDriver`] and [`Session`]
 /// object-safe. The same definition as `banto_plc::BoxFuture`.
@@ -196,6 +196,28 @@ pub trait Session: Send + 'static {
         })
     }
 
+    /// Write all of `items` with one write request, or none of them (#1668).
+    /// `None` means the driver has no such contract, nothing was sent.
+    /// Reads before and after the write are separate requests.
+    ///
+    /// `may_write` is called exactly once, right before the write request is
+    /// sent; `false` sends nothing and gives [`TogetherWrite::Held`]. It is
+    /// not called when there is no write to send.
+    ///
+    /// `Err` is connection-fatal. If `may_write` had returned `true`, the
+    /// values may have been written; if it had not been called, the write
+    /// was not sent.
+    ///
+    /// That the values reach the same scan of the device's program is **not**
+    /// promised.
+    fn write_batch_together<'a>(
+        &'a mut self,
+        _items: &'a [WriteItem],
+        _may_write: &'a mut (dyn FnMut() -> bool + Send),
+    ) -> BoxFuture<'a, Result<Option<TogetherWrite>, FatalError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Close the connection gracefully. Called once, when the host task
     /// stops; never concurrently with a read or write.
     fn disconnect(&mut self) -> BoxFuture<'_, ()>;
@@ -266,6 +288,16 @@ mod tests {
     fn default_read_batch_together_has_no_contract() {
         let mut s: Box<dyn Session> = Box::new(ReadOnly);
         assert_eq!(block_on_ready(s.read_batch_together(&[])), Ok(None));
+    }
+
+    #[test]
+    fn default_write_batch_together_has_no_contract() {
+        let mut s: Box<dyn Session> = Box::new(ReadOnly);
+        let mut may_write = || panic!("nothing to send");
+        assert_eq!(
+            block_on_ready(s.write_batch_together(&[], &mut may_write)),
+            Ok(None)
+        );
     }
 
     #[test]

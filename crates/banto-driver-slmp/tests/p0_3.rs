@@ -102,7 +102,7 @@ use std::time::{Duration, Instant};
 
 use banto_driver_api::{
     ConnectContext, DataType, DriverAddress, DriverBase, FatalError, ItemError, Session, Settings,
-    StringEncoding, TagKind, TagSpec, TogetherRead, Value, WriteItem,
+    StringEncoding, TagKind, TagSpec, TogetherRead, TogetherWrite, Value, WriteItem,
 };
 use banto_driver_engine::transport::TransportSpec;
 use banto_driver_engine::{EngineEvent, EngineEvents, FrameSession};
@@ -2436,4 +2436,102 @@ async fn tags_are_read_together_in_one_request_or_not_at_all() {
     assert!(session.is_connected());
     session.disconnect().await;
     sim.stop();
+}
+
+/// #1668: tags are written with one request or not at all, and `may_write` is
+/// asked once, after the read that comes first and before the write.
+#[tokio::test]
+async fn tags_are_written_together_in_one_request_or_not_at_all() {
+    let long = |a: &str| {
+        let kind = TagKind::string(200, StringEncoding::ShiftJis);
+        WriteItem::new(spec(a, kind), Value::Str("x".into()))
+    };
+    let word = |a: &str, v: f64| num(a, DataType::U16, v);
+    let mixed = || [word("D0", 7.0), bitw("D100.0", true)];
+    // What goes wrong, and when.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault {
+        None,
+        Held,
+        DeadBefore,
+        DeadAtTheWrite,
+        RefusedRead,
+    }
+    for (items, fault, steps_sent, asked, writes) in [
+        (mixed().to_vec(), Fault::None, 3, 1, 1),
+        (mixed().to_vec(), Fault::Held, 1, 1, 0),
+        (mixed().to_vec(), Fault::DeadBefore, 1, 0, 0),
+        (mixed().to_vec(), Fault::DeadAtTheWrite, 2, 1, 0),
+        (mixed().to_vec(), Fault::RefusedRead, 1, 0, 0),
+        (vec![word("D0", 7.0), word("D9", 9.0)], Fault::None, 1, 1, 1),
+        // Over one 1402, and two values for one word.
+        (vec![long("D0"), word("D300", 1.0)], Fault::None, 0, 0, 0),
+        (vec![word("D0", 1.0), word("D0", 2.0)], Fault::None, 0, 0, 0),
+    ] {
+        let sim = Simulator::start().await;
+        sim.set_word(SlmpDevice::D, 100, 0x00F0);
+        let host = sim.addr.ip().to_string();
+        let port = sim.addr.port();
+        let steps = Arc::<Steps>::default();
+        let mut session = FrameSession::connect(
+            &SlmpDriver,
+            &settings(&host, port, "r"),
+            &TransportSpec::Tcp { host, port },
+            &ConnectContext::new("p0-3", Duration::from_secs(2), Duration::from_millis(300)),
+            Some(steps.clone()),
+        )
+        .await
+        .unwrap();
+        match fault {
+            Fault::DeadBefore => sim.hang(),
+            Fault::RefusedRead => sim.inject_end_code(SlmpDevice::D, 100, 0xC051),
+            _ => {}
+        }
+        let mut calls = 0;
+        let mut may_write = || {
+            calls += 1;
+            assert_eq!(sim.write_command_count(), 0);
+            if fault == Fault::DeadAtTheWrite {
+                sim.hang();
+            }
+            fault != Fault::Held
+        };
+        let outcome = session.write_batch_together(&items, &mut may_write).await;
+        let what = format!("{fault:?} {items:?}: {outcome:?}");
+        match fault {
+            Fault::DeadBefore | Fault::DeadAtTheWrite => {
+                assert_eq!(outcome, Err(FatalError::Timeout), "{what}");
+                assert!(!session.is_connected());
+            }
+            Fault::Held => assert_eq!(outcome, Ok(Some(TogetherWrite::Held))),
+            Fault::RefusedRead => assert!(
+                matches!(&outcome, Ok(Some(TogetherWrite::Rejected(e))) if e.len() == 2
+                    && e.iter().all(|e| matches!(e, ItemError::Device(d) if d.code == 0xC051))),
+                "{what}"
+            ),
+            Fault::None if asked == 1 => {
+                assert_eq!(outcome, Ok(Some(TogetherWrite::Written)), "{what}");
+                assert_eq!(sim.get_word(SlmpDevice::D, 0), 7);
+            }
+            Fault::None => assert!(
+                matches!(
+                    outcome,
+                    Ok(Some(
+                        TogetherWrite::NotOneRequest | TogetherWrite::Rejected(_)
+                    ))
+                ),
+                "{what}"
+            ),
+        }
+        assert_eq!(steps.0.load(Ordering::SeqCst), steps_sent, "{what}");
+        assert_eq!(
+            (calls, sim.write_command_count()),
+            (asked, writes),
+            "{what}"
+        );
+        let bit = u16::from(fault == Fault::None && steps_sent == 3);
+        assert_eq!(sim.get_word(SlmpDevice::D, 100), 0x00F0 | bit, "{what}");
+        session.disconnect().await;
+        sim.stop();
+    }
 }

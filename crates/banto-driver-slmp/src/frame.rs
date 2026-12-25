@@ -11,8 +11,9 @@
 //! `validate_response`) puts on and accepts from the wire, which the tests in
 //! `slmp_parity.rs` check byte for byte against the crate itself, for every
 //! combination. Besides those, the label commands `0x041C` / `0x141B`, and
-//! the random read `0x0403` (#1670, [`random_read`]) for
-//! `plan_read_together` only.
+//! the random read `0x0403` (#1670, [`random_read`]) and write `0x1402`
+//! (#1668, [`random_write_words`] / [`random_write_bits`]) for tags that are
+//! read or written together only.
 //!
 //! ## Request (`54 00` ...)
 //!
@@ -81,6 +82,8 @@ pub(crate) const COMMAND_BULK_READ: u16 = 0x0401;
 pub(crate) const COMMAND_RANDOM_READ: u16 = 0x0403;
 /// Bulk write.
 pub(crate) const COMMAND_BULK_WRITE: u16 = 0x1401;
+/// Random write (#1668; SLMP reference manual pp. 52-55).
+pub(crate) const COMMAND_RANDOM_WRITE: u16 = 0x1402;
 /// Label Read Random (#1501 段 ②-b, docs/hub/driver/native-slmp-label-design.md
 /// §4.1).
 pub(crate) const COMMAND_LABEL_READ: u16 = 0x041C;
@@ -323,7 +326,7 @@ pub(crate) fn bulk_read(
     Ok(request(route, series, COMMAND_BULK_READ, span, &[]))
 }
 
-/// One access point of a random read: the first device number of it.
+/// One access point of a random read / write: the first device number of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Point {
     pub(crate) device: SlmpDevice,
@@ -347,6 +350,21 @@ pub(crate) const fn max_random_points(series: Series) -> usize {
     }
 }
 
+/// The device numbers of `point`, `words` words long, end within the limit.
+fn check_point(point: &Point, words: u64) -> Result<(), RequestError> {
+    let width = match point.device.access() {
+        SlmpAccess::Bit => words * 16,
+        SlmpAccess::Word => words,
+    };
+    if u64::from(point.number) + width - 1 > u64::from(MAX_DEVICE_NUMBER) {
+        return Err(RequestError(format!(
+            "{}{} からの {width} 点はデバイス番号の上限 0x{MAX_DEVICE_NUMBER:X} を超えます",
+            point.device, point.number
+        )));
+    }
+    Ok(())
+}
+
 impl RandomPoints {
     /// The response data of this read, in bytes.
     pub(crate) fn data_len(&self) -> usize {
@@ -364,16 +382,7 @@ impl RandomPoints {
                 (Series::Q, SlmpDevice::ZR) => 2,
                 _ => 1,
             };
-            let width = match point.device.access() {
-                SlmpAccess::Bit => words * 16,
-                SlmpAccess::Word => words,
-            };
-            if u64::from(point.number) + width - 1 > u64::from(MAX_DEVICE_NUMBER) {
-                return Err(RequestError(format!(
-                    "{}{} からの {width} 点はデバイス番号の上限 0x{MAX_DEVICE_NUMBER:X} を超えます",
-                    point.device, point.number
-                )));
-            }
+            check_point(point, words)?;
         }
         let max = max_random_points(series);
         if count == 0 || count > max {
@@ -456,6 +465,99 @@ pub(crate) fn random_data(
             .map(|&[a, b, c, d]| [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])])
             .collect(),
     ))
+}
+
+/// The values of one word-unit random write, in request order: a word per
+/// word point (16 points of a bit device), two per double word point, the
+/// lower number first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RandomValues {
+    pub(crate) words: Vec<(Point, u16)>,
+    pub(crate) dwords: Vec<(Point, [u16; 2])>,
+}
+
+/// The limit of one word-unit random write: word points × 12 + double word
+/// points × 14.
+const fn max_random_write_weight(series: Series) -> usize {
+    match series {
+        Series::Q => 1920,
+        Series::R => 960,
+    }
+}
+
+/// The most points of one bit-unit random write.
+const fn max_random_write_bits(series: Series) -> usize {
+    match series {
+        Series::Q => 188,
+        Series::R => 94,
+    }
+}
+
+/// A word-unit random write (`0x1402`): the two counts (one byte each), then
+/// every word point with its word, then every double word point with its two.
+pub(crate) fn random_write_words(
+    route: &Route,
+    series: Series,
+    values: &RandomValues,
+) -> Result<Vec<u8>, RequestError> {
+    let (words, dwords) = (values.words.len(), values.dwords.len());
+    let (weight, max) = (words * 12 + dwords * 14, max_random_write_weight(series));
+    if weight == 0 || weight > max {
+        return Err(RequestError(format!(
+            "ランダム書込みのワード {words} 点・ダブルワード {dwords} 点は 1 回の上限を超えるか 0 点です"
+        )));
+    }
+    let count = |n: usize| u8::try_from(n).expect("checked: at most 160 points");
+    let mut body = Vec::new();
+    body.extend_from_slice(&COMMAND_RANDOM_WRITE.to_le_bytes());
+    body.extend_from_slice(&subcommand(series, false).to_le_bytes());
+    body.extend_from_slice(&[count(words), count(dwords)]);
+    for (point, word) in &values.words {
+        check_point(point, 1)?;
+        push_device(&mut body, series, point.device, point.number);
+        body.extend_from_slice(&word.to_le_bytes());
+    }
+    for (point, [first, second]) in &values.dwords {
+        check_point(point, 2)?;
+        push_device(&mut body, series, point.device, point.number);
+        body.extend_from_slice(&first.to_le_bytes());
+        body.extend_from_slice(&second.to_le_bytes());
+    }
+    Ok(envelope(route, &body))
+}
+
+/// A bit-unit random write (`0x1402`) of bit devices: the count (one byte),
+/// then every point with its value (one byte on Q / L, two on iQ-R).
+pub(crate) fn random_write_bits(
+    route: &Route,
+    series: Series,
+    bits: &[(Point, bool)],
+) -> Result<Vec<u8>, RequestError> {
+    let max = max_random_write_bits(series);
+    if bits.is_empty() || bits.len() > max {
+        return Err(RequestError(format!(
+            "ランダム書込みのビット {} 点は 1〜{max} 点の範囲外です",
+            bits.len()
+        )));
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&COMMAND_RANDOM_WRITE.to_le_bytes());
+    body.extend_from_slice(&subcommand(series, true).to_le_bytes());
+    body.push(u8::try_from(bits.len()).expect("checked: at most 188 points"));
+    for (point, on) in bits {
+        if point.device.access() != SlmpAccess::Bit || point.number > MAX_DEVICE_NUMBER {
+            return Err(RequestError(format!(
+                "{}{} にはビット単位で書き込めません",
+                point.device, point.number
+            )));
+        }
+        push_device(&mut body, series, point.device, point.number);
+        match series {
+            Series::Q => body.push(u8::from(*on)),
+            Series::R => body.extend_from_slice(&u16::from(*on).to_le_bytes()),
+        }
+    }
+    Ok(envelope(route, &body))
 }
 
 /// A word-unit bulk write (`0x1401`): `words` to the word device `span`
@@ -1007,6 +1109,125 @@ mod tests {
         RandomPoints {
             words: list(words),
             dwords: list(dwords),
+        }
+    }
+
+    /// #1668: the two examples of the SLMP reference manual (pp. 54-55,
+    /// subcommands 0001 and 0000), and the same in the iQ-R form.
+    #[test]
+    fn a_random_write_is_the_manuals_examples() {
+        use SlmpDevice::*;
+        let r = Route::default();
+        let at = |device, number| Point { device, number };
+        let bits = [(at(M, 50), false), (at(Y, 0x2F), true)];
+        let q = random_write_bits(&r, Series::Q, &bits).unwrap();
+        assert_eq!(&q[11..15], &[0x11, 0x00, 0x10, 0x00]); // 2 + 5 + 2 * 5
+        assert_eq!(
+            &q[15..],
+            &[
+                0x02, 0x14, 0x01, 0x00, 0x02, // 1402 / 0001, 2 points
+                0x32, 0x00, 0x00, 0x90, 0x00, // M50 off
+                0x2F, 0x00, 0x00, 0x9D, 0x01, // Y2F on
+            ]
+        );
+        let iqr = random_write_bits(&r, Series::R, &bits).unwrap();
+        assert_eq!(
+            &iqr[15..],
+            &[
+                0x02, 0x14, 0x03, 0x00, 0x02, //
+                0x32, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, //
+                0x2F, 0x00, 0x00, 0x00, 0x9D, 0x00, 0x01, 0x00,
+            ]
+        );
+
+        let values = RandomValues {
+            words: vec![
+                (at(D, 0), 0x0550),
+                (at(D, 1), 0x0575),
+                (at(M, 100), 0x0540),
+                (at(X, 0x20), 0x0583),
+            ],
+            dwords: vec![
+                (at(D, 1500), [0x1202, 0x0439]),
+                (at(Y, 0x160), [0x2607, 0x2375]),
+                (at(M, 1111), [0x0475, 0x0425]),
+            ],
+        };
+        let q = random_write_words(&r, Series::Q, &values).unwrap();
+        assert_eq!(&q[11..15], &[0x38, 0x00, 0x10, 0x00]); // 2 + 6 + 4 * 6 + 3 * 8
+        assert_eq!(
+            &q[15..],
+            &[
+                0x02, 0x14, 0x00, 0x00, 0x04, 0x03, // 1402 / 0000, 4 and 3 points
+                0x00, 0x00, 0x00, 0xA8, 0x50, 0x05, // D0
+                0x01, 0x00, 0x00, 0xA8, 0x75, 0x05, // D1
+                0x64, 0x00, 0x00, 0x90, 0x40, 0x05, // M100
+                0x20, 0x00, 0x00, 0x9C, 0x83, 0x05, // X20
+                0xDC, 0x05, 0x00, 0xA8, 0x02, 0x12, 0x39, 0x04, // D1500
+                0x60, 0x01, 0x00, 0x9D, 0x07, 0x26, 0x75, 0x23, // Y160
+                0x57, 0x04, 0x00, 0x90, 0x75, 0x04, 0x25, 0x04, // M1111
+            ]
+        );
+        let iqr = random_write_words(&r, Series::R, &values).unwrap();
+        assert_eq!(&iqr[15..21], &[0x02, 0x14, 0x02, 0x00, 0x04, 0x03]);
+        assert_eq!(&iqr[21..29], &[0, 0, 0, 0, 0xA8, 0, 0x50, 0x05]);
+        assert_eq!(
+            &iqr[iqr.len() - 10..],
+            &[0x57, 0x04, 0x00, 0x00, 0x90, 0x00, 0x75, 0x04, 0x25, 0x04]
+        );
+    }
+
+    #[test]
+    fn a_random_write_out_of_range_is_not_built() {
+        use SlmpDevice::*;
+        let r = Route::default();
+        let at = |device, number| Point { device, number };
+        let words = |series, words: usize, dwords: usize| {
+            let values = RandomValues {
+                words: vec![(at(D, 0), 1); words],
+                dwords: vec![(at(D, 0), [1, 2]); dwords],
+            };
+            random_write_words(&r, series, &values).is_ok()
+        };
+        for (series, w, d, ok) in [
+            (Series::R, 0, 0, false),
+            (Series::R, 80, 0, true),
+            (Series::R, 81, 0, false),
+            (Series::R, 0, 68, true),
+            (Series::R, 0, 69, false),
+            // 10 * 12 + 60 * 14 = 960.
+            (Series::R, 10, 60, true),
+            (Series::R, 11, 60, false),
+            (Series::Q, 160, 0, true),
+            (Series::Q, 161, 0, false),
+            (Series::Q, 0, 137, true),
+            (Series::Q, 0, 138, false),
+        ] {
+            assert_eq!(words(series, w, d), ok, "{series:?} {w} {d}");
+        }
+        for (series, max) in [(Series::Q, 188), (Series::R, 94)] {
+            for (count, ok) in [(0, false), (1, true), (max, true), (max + 1, false)] {
+                let bits = vec![(at(M, 0), true); count];
+                assert_eq!(random_write_bits(&r, series, &bits).is_ok(), ok);
+            }
+            // The last device number.
+            for (device, number, word, dword) in [
+                (D, 0xFF_FFFF, true, false),
+                (D, 0xFF_FFFE, true, true),
+                (M, 0xFF_FFF0, true, false),
+                (M, 0xFF_FFF1, false, false),
+                (M, 0xFF_FFE0, true, true),
+            ] {
+                let one = |words, dwords| {
+                    random_write_words(&r, series, &RandomValues { words, dwords }).is_ok()
+                };
+                assert_eq!(one(vec![(at(device, number), 0)], vec![]), word);
+                assert_eq!(one(vec![], vec![(at(device, number), [0; 2])]), dword);
+            }
+            let bit = |device, number| {
+                random_write_bits(&r, series, &[(at(device, number), true)]).is_ok()
+            };
+            assert!(bit(M, 0xFF_FFFF) && !bit(M, 0x100_0000) && !bit(D, 0));
         }
     }
 
