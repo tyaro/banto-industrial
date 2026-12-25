@@ -362,6 +362,11 @@ impl LabelJob {
         (!self.checks.is_empty()).then_some(LabelStage::Check(0))
     }
 
+    /// One 041C and one 141B are enough (#1668).
+    pub(crate) fn is_one_write(&self) -> bool {
+        self.checks.len() == 1 && self.writes.len() == 1
+    }
+
     /// Every item the job serves.
     pub(crate) fn items(&self) -> impl Iterator<Item = u32> + '_ {
         self.entries.iter().flat_map(|e| e.items.iter().copied())

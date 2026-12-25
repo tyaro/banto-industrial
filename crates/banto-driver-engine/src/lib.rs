@@ -30,8 +30,8 @@ use std::time::Duration;
 use banto_driver_api::{
     BoxFuture, CivilTime, ClockProgress, ClockReadProgress, ConnectContext, DiagnosticProgress,
     DiagnosticReport, FatalError, FrameCheck, FrameConnection, FrameDriver, FrameRule, ItemError,
-    Planned, PrefixEncoding, PrefixSpec, RawValue, Session, Settings, Step, TagSpec, TogetherRead,
-    Value, WriteItem, WriteProgress,
+    Planned, PrefixEncoding, PrefixSpec, RawValue, Session, Settings, Step, TagSpec,
+    TogetherProgress, TogetherRead, TogetherWrite, Value, WriteItem, WriteProgress,
 };
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use transport::{Transport, TransportSpec};
@@ -415,6 +415,26 @@ impl Session for FrameSession {
                 Ok(values) => {
                     self.core = Some(core);
                     Ok(values)
+                }
+                Err(error) => {
+                    core.close().await;
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn write_batch_together<'a>(
+        &'a mut self,
+        items: &'a [WriteItem],
+        may_write: &'a mut (dyn FnMut() -> bool + Send),
+    ) -> BoxFuture<'a, Result<Option<TogetherWrite>, FatalError>> {
+        Box::pin(async move {
+            let mut core = self.take_core()?;
+            match core.write_together(items, may_write).await {
+                Ok(outcome) => {
+                    self.core = Some(core);
+                    Ok(outcome)
                 }
                 Err(error) => {
                     core.close().await;
@@ -857,15 +877,7 @@ impl Core {
                     ))
                 }
                 WriteProgress::Send(planned) => {
-                    let mut seen = std::collections::BTreeSet::new();
-                    for &cover in &planned.covers {
-                        if cover as usize >= items.len() || !seen.insert(cover) {
-                            return Err(self.violation_fatal(
-                                "C10",
-                                format!("write_next の covers に範囲外か重複の添字 {cover}"),
-                            ));
-                        }
-                    }
+                    self.check_write_covers("write_next", &planned, items.len())?;
                     if let Some(events) = &self.events {
                         events.record(EngineEvent::WriteStep(planned.covers.clone()));
                     }
@@ -878,6 +890,112 @@ impl Core {
                     ))
                 }
             }
+        }
+        unreachable!()
+    }
+
+    fn check_write_covers(
+        &self,
+        method: &str,
+        planned: &Planned,
+        items: usize,
+    ) -> Result<(), FatalError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for &cover in &planned.covers {
+            if cover as usize >= items || !seen.insert(cover) {
+                return Err(self.violation_fatal(
+                    "C10",
+                    format!("{method} の covers に範囲外か重複の添字 {cover}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 全件を 1 つの書込みの要求で書く（#1668）。`may_write` は書込みの step を送る直前に
+    /// 1 回だけ呼ぶ。書けない接続と、契約の無いドライバでは何も送らずに `None`。
+    async fn write_together(
+        &mut self,
+        items: &[WriteItem],
+        may_write: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<Option<TogetherWrite>, FatalError> {
+        if !self.can_write {
+            return Ok(None);
+        }
+        let max_steps = items.len().saturating_mul(3).saturating_add(8);
+        let mut previous = None;
+        let mut written = false;
+        for steps in 0..=max_steps {
+            let progress = self
+                .conn
+                .write_together_next(items, previous.as_deref())
+                .map_err(|e| self.driver_fatal("write_together_next", e))?;
+            // 送る前にしか返せない答えと、書込みの前・後にしか返せない答え。
+            let in_order = match &progress {
+                TogetherProgress::Unsupported | TogetherProgress::NotOneRequest => steps == 0,
+                TogetherProgress::Rejected(_) | TogetherProgress::Write(_) => !written,
+                TogetherProgress::Written | TogetherProgress::Uncertain(_) => written,
+                _ => true,
+            };
+            if !in_order {
+                return Err(self.violation_fatal(
+                    "C10",
+                    format!(
+                        "write_together_next が {steps} step の後（書込みは{}）に {progress:?} を返した",
+                        if written { "送信済み" } else { "未送信" }
+                    ),
+                ));
+            }
+            let is_write = matches!(progress, TogetherProgress::Write(_));
+            let planned = match progress {
+                TogetherProgress::Unsupported => return Ok(None),
+                TogetherProgress::NotOneRequest => return Ok(Some(TogetherWrite::NotOneRequest)),
+                TogetherProgress::Rejected(errors) if errors.len() != items.len() => {
+                    return Err(self.violation_fatal(
+                        "C3",
+                        format!(
+                            "書き込みの結果の件数が要求と合わない（Rejected が {} 件、items は {} 件）",
+                            errors.len(),
+                            items.len()
+                        ),
+                    ));
+                }
+                TogetherProgress::Rejected(errors) => {
+                    return Ok(Some(TogetherWrite::Rejected(errors)))
+                }
+                TogetherProgress::Written => return Ok(Some(TogetherWrite::Written)),
+                TogetherProgress::Uncertain(error) => {
+                    return Ok(Some(TogetherWrite::Uncertain(error)))
+                }
+                TogetherProgress::Read(planned) | TogetherProgress::Write(planned) => planned,
+                other => {
+                    return Err(self.violation_fatal(
+                        "C10",
+                        format!(
+                            "write_together_next が未知の TogetherProgress を返した: {other:?}"
+                        ),
+                    ))
+                }
+            };
+            if steps == max_steps {
+                return Err(self.violation_fatal(
+                    "C16",
+                    format!("書き込みの手順が上限 {max_steps} step を超えた"),
+                ));
+            }
+            self.check_write_covers("write_together_next", &planned, items.len())?;
+            if is_write {
+                // 送れない step で `may_write` を呼ばないよう、先に確かめる。
+                self.validate_step(&planned.step)?;
+                if !may_write() {
+                    return Ok(Some(TogetherWrite::Held));
+                }
+                written = true;
+            }
+            if let Some(events) = &self.events {
+                events.record(EngineEvent::WriteStep(planned.covers.clone()));
+            }
+            previous = Some(self.exchange(&planned.step).await?);
         }
         unreachable!()
     }

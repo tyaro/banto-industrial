@@ -537,6 +537,32 @@ pub enum TogetherRead {
     Read(Vec<Result<Value, ItemError>>),
 }
 
+/// What [`Session::write_batch_together`](crate::Session::write_batch_together)
+/// did with a set of items (#1668). One outcome for all of them.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[non_exhaustive]
+pub enum TogetherWrite {
+    /// The items do not fit in one write request. Nothing was sent.
+    NotOneRequest,
+    /// The write was not sent (a read before it may have been). One error per
+    /// item, in order: an item to blame has its own reason, every other item
+    /// is [`ItemError::Rejected`].
+    Rejected(Vec<ItemError>),
+    /// `may_write` answered `false`. The write was not sent.
+    Held,
+    /// The device accepted the write, and what the driver reads back agreed.
+    Written,
+    /// The write was sent, but the device answered an error, or the read-back
+    /// failed or disagreed. Some or all of the values may be in the device,
+    /// and no single item is to blame.
+    Uncertain(ItemError),
+}
+
 impl Reading {
     /// A Good reading with no source time (what the default
     /// `read_batch_detailed` produces).

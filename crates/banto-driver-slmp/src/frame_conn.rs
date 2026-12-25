@@ -28,6 +28,8 @@
 //! - `plan_read_together` (#1670) is `plan_read`'s plan when that is one step
 //!   already, otherwise one random read of everything where `random_read.rs`
 //!   can make it. `plan_read` itself never plans a random read.
+//! - `write_together_next` (#1668) is `random_write.rs`. It shares no state
+//!   with `write_next`, which never sends a random write.
 //! - #1501 段 ②-b: the label tags (`@name`) are left out of that device plan
 //!   and planned by `label_read.rs` into 041C steps after the device steps;
 //!   `decode_read` tells a 041C step by `frame::parse_label_request`.
@@ -62,9 +64,9 @@
 use banto_driver_api::{
     keys, CivilTime, ClockProgress, ClockReadProgress, DataType, DeviceError, FatalError,
     FrameCheck, FrameConnection, FrameDriver, ItemError, Planned, RawValue, Settings, Step,
-    TagKind, TagSpec, WordOrder, WriteItem, WriteProgress,
+    TagKind, TagSpec, TogetherProgress, WordOrder, WriteItem, WriteProgress,
 };
-use banto_plc::{plan_slmp_batch, Address, BatchReadRequest};
+use banto_plc::{plan_slmp_batch, Address, BatchReadRequest, SlmpDevice};
 use banto_plc_write::{plan_slmp_write_batch, BatchWriteRequest, PlcWriteError, WritePayload};
 
 use crate::clock::{self, ClockSetup};
@@ -72,6 +74,7 @@ use crate::frame::{self, Answer, Route, Series, Span};
 use crate::label_read;
 use crate::label_write::{self, LabelJob, LabelStage};
 use crate::random_read;
+use crate::random_write::{self, Link};
 use crate::request::{read_request, write_request, Prep};
 use crate::{classify_write, SlmpDriver};
 
@@ -97,6 +100,7 @@ impl FrameDriver for SlmpDriver {
                 settings.get(keys::WORD_ORDER).unwrap_or("low_high"),
             ),
             write: None,
+            together: None,
             clock,
             clock_run: None,
             relay_run: None,
@@ -113,6 +117,8 @@ pub(crate) struct SlmpConnection {
     word_order: WordOrder,
     /// The write in progress (`None` between writes).
     write: Option<WriteRun>,
+    /// #1668: the write of everything at once in progress.
+    together: Option<random_write::Run>,
     /// #1501 段 ①-b: the clock settings (`clock.rs`).
     clock: ClockSetup,
     /// The clock set in progress (`None` between clock sets).
@@ -188,6 +194,25 @@ pub(crate) fn refusal(code: u16) -> Result<ItemError, FatalError> {
     classify_write(PlcWriteError::SlmpEndCode {
         code,
         message: frame::end_code_name(code).to_string(),
+    })
+}
+
+/// `current` with only the planned bits changed. The two masks are disjoint
+/// by construction (`plan_slmp_write_batch`, `random_write.rs`).
+pub(crate) fn write_back_word(current: u16, set_mask: u16, clear_mask: u16) -> u16 {
+    (current & !(set_mask | clear_mask)) | set_mask
+}
+
+/// A confirming read that disagrees on `bit` of the word at `device` /
+/// `number`.
+pub(crate) fn bit_mismatch(
+    device: SlmpDevice,
+    number: u32,
+    bit: u8,
+) -> Result<ItemError, FatalError> {
+    classify_write(PlcWriteError::BitWriteVerificationFailed {
+        area: format!("{device}{number}"),
+        bit,
     })
 }
 
@@ -537,6 +562,33 @@ impl FrameConnection for SlmpConnection {
             .collect::<Result<Vec<_>, _>>()
             .map(WriteProgress::Done)
     }
+
+    fn write_together_next(
+        &mut self,
+        items: &[WriteItem],
+        prev_response: Option<&[u8]>,
+    ) -> Result<TogetherProgress, FatalError> {
+        let link = Link {
+            route: &self.route,
+            series: self.series,
+            order: self.word_order,
+        };
+        // A fatal error leaves no write behind: `take` drops the run.
+        let (run, progress) = match prev_response {
+            None => {
+                self.together = None;
+                link.start(items)?
+            }
+            Some(response) => {
+                let run = self.together.take().ok_or_else(|| {
+                    FatalError::Protocol("書き込みの応答が、書き込みの開始なしに届いた".into())
+                })?;
+                link.next(run, response)?
+            }
+        };
+        self.together = run;
+        Ok(progress)
+    }
 }
 
 impl SlmpConnection {
@@ -747,9 +799,8 @@ impl SlmpConnection {
             ) => {
                 let current = frame::words(data, 1)?[0];
                 // Only the planned bits change; every other bit is the one
-                // just read (`execute_one_bit_write`'s step 2). The two masks
-                // are disjoint by construction (`plan_slmp_write_batch`).
-                let word = (current & !(set_mask | clear_mask)) | set_mask;
+                // just read (`execute_one_bit_write`'s step 2).
+                let word = write_back_word(current, *set_mask, *clear_mask);
                 Ok(Some(Stage::WriteBack(word)))
             }
             (Job::Rmw { .. }, Stage::WriteBack(_)) => Ok(Some(Stage::Confirm)),
@@ -762,10 +813,7 @@ impl SlmpConnection {
                     run.results[item as usize] = Some(if landed == value {
                         Ok(())
                     } else {
-                        Err(classify_write(PlcWriteError::BitWriteVerificationFailed {
-                            area: format!("{}{}", span.device, span.start),
-                            bit,
-                        })?)
+                        Err(bit_mismatch(span.device, span.start, bit)?)
                     });
                 }
                 Ok(None)
@@ -870,7 +918,6 @@ fn combine(first: u16, second: u16, order: WordOrder) -> u32 {
 #[cfg(test)]
 mod tests {
     use banto_driver_api::{DriverBase, StringEncoding, Value};
-    use banto_plc::SlmpDevice;
 
     use super::*;
 
@@ -880,6 +927,7 @@ mod tests {
             series: crate::parse_cpu_type(cpu).into(),
             word_order: banto_broker::parse_word_order(order),
             write: None,
+            together: None,
             clock: ClockSetup::None,
             clock_run: None,
             relay_run: None,

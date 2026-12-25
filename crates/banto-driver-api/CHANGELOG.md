@@ -23,6 +23,7 @@ R2b-6a（docs/hub/driver/banto-hub-driver-ui-design.md §3。2026-10-24）。UI 
 - `DriverAddress::index: Option<u64>` と `with_index`（アドレスの area の中の位置。`new` は `None`）。`DriverAddress` は `#[non_exhaustive]` なので、`new` / `with_*` で作っているコードは直さなくてよい。
 - `Session::read_batch_detailed`（#1324、docs/chronogazer/opcua-client-design.md §3.6。既定: `read_batch` を呼び、各 `Ok(value)` を Good・時刻なしの `Reading` に包む。`Err` はそのまま）。上書きするドライバは `read_batch` と同じ値を返すこと。
 - `Reading { value, quality, source_time_ms: Option<i64> }`（UNIX エポックのミリ秒。`Reading::good` / `Reading::new` で作る）と `ReadQuality`（`Good` / `Uncertain`。使う側は Uncertain を Stale として扱う）。どれも `#[non_exhaustive]`、`serde` feature あり。Bad は値がないので従来どおり `ItemError`。
+- 複数の値を 1 回の書込み要求で書く口（#1668、docs/hub/write-together-design.md）: `Session::write_batch_together`（既定: `None` = 対応なし）と結果の `TogetherWrite`、`FrameConnection::write_together_next`（既定: `Unsupported`）と `TogetherProgress`、`Capabilities::write_together`（既定: `false`。`with_write_together` で立てる。JSON には `true` のときだけ出る）。書込みの要求を送る直前に、呼び手の `may_write` を 1 回だけ呼ぶ。`Err` のとき、`may_write` が `true` を返した後なら書かれたかもしれない。WIT には写さない（WASM は既定のまま）。
 
 ### 壊れること
 

@@ -64,7 +64,7 @@ fn descriptor() -> &'static DriverDescriptor {
             DriverId::new(PROTOCOL).expect("PROTOCOL is a valid driver id"),
             env!("CARGO_PKG_VERSION"),
             "MELSEC SLMP",
-            Capabilities::READ_WRITE,
+            Capabilities::READ_WRITE.with_write_together(),
         )
     })
 }
@@ -927,7 +927,10 @@ mod tests {
         assert_eq!(d.id.as_str(), PROTOCOL);
         assert_eq!(d.id.as_str(), "slmp");
         assert_eq!(d.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(d.capabilities, Capabilities::READ_WRITE);
+        assert_eq!(
+            d.capabilities,
+            Capabilities::READ_WRITE.with_write_together()
+        );
         assert_eq!(d.transports, vec![Transport::Tcp]);
         assert_eq!(d.api_version, banto_driver_api::API_VERSION);
         assert_eq!(driver().descriptor(), d);

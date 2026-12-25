@@ -146,6 +146,10 @@ struct Conn {
     write_sent: usize,
     done_count: Option<usize>,
     write_covers: Vec<u32>,
+    /// `write_together_next` の答え（順に 1 つずつ。最後の答えを繰り返す）。
+    /// 空なら trait の既定。
+    together: Vec<TogetherProgress>,
+    together_sent: usize,
     check: Option<FrameCheck>,
     error: Option<(&'static str, FatalError)>,
     farewell: bool,
@@ -181,6 +185,8 @@ impl Conn {
             write_sent: 0,
             done_count: None,
             write_covers: vec![0],
+            together: Vec::new(),
+            together_sent: 0,
             check: None,
             error: None,
             farewell: false,
@@ -330,6 +336,20 @@ impl FrameConnection for Conn {
             self.step.clone(),
             self.write_covers.clone(),
         )))
+    }
+    fn write_together_next(
+        &mut self,
+        _items: &[WriteItem],
+        previous: Option<&[u8]>,
+    ) -> Result<TogetherProgress, FatalError> {
+        self.fail("write_together_next")?;
+        if previous.is_none() {
+            self.together_sent = 0;
+        }
+        let at = self.together_sent;
+        self.together_sent += 1;
+        let answer = self.together.get(at).or(self.together.last());
+        Ok(answer.cloned().unwrap_or(TogetherProgress::Unsupported))
     }
 }
 
@@ -1780,4 +1800,159 @@ async fn read_together_keeps_the_plan_and_response_checks_fatal() {
         assert!(events.has("C3") && !s.is_connected());
         assert_eq!(stats.sends.load(Ordering::SeqCst), usize::from(!bad_cover));
     }
+}
+
+/// `write_batch_together` に `answers` を順に返すドライバを 1 回走らせた結果
+/// （結果、接続が残ったか、送信の数、`may_write` を呼んだときの送信の数）。
+async fn run_together(
+    answers: Vec<TogetherProgress>,
+    allow: bool,
+    events: Arc<Recorder>,
+) -> (
+    Result<Option<TogetherWrite>, FatalError>,
+    bool,
+    usize,
+    Vec<usize>,
+) {
+    let stats = Arc::<Stats>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.together = answers;
+    let mut s = session(conn, Wire::new(stats.clone()), events);
+    let mut asked = Vec::new();
+    let mut may_write = || {
+        asked.push(stats.sends.load(Ordering::SeqCst));
+        allow
+    };
+    let items = [item(), item()];
+    let outcome = s.write_batch_together(&items, &mut may_write).await;
+    let sends = stats.sends.load(Ordering::SeqCst);
+    (outcome, s.is_connected(), sends, asked)
+}
+
+fn together_step(covers: &[u32]) -> Planned {
+    Planned::new(Step::new(vec![1], FrameRule::Fixed(1), 32), covers.to_vec())
+}
+
+/// 結果はどれも接続を保ち、`may_write` は書込みの step の直前に 1 回だけ呼ばれる。
+#[tokio::test(start_paused = true)]
+async fn write_together_asks_once_right_before_the_write() {
+    use TogetherProgress::*;
+    let (read, write) = (
+        || Read(together_step(&[1])),
+        || Write(together_step(&[0, 1])),
+    );
+    let error = || ItemError::Rejected("x".into());
+    for (answers, allow, expected, sends, asked) in [
+        (vec![], true, None, 0, vec![]),
+        (
+            vec![NotOneRequest],
+            true,
+            Some(TogetherWrite::NotOneRequest),
+            0,
+            vec![],
+        ),
+        (
+            vec![Rejected(vec![error(); 2])],
+            true,
+            Some(TogetherWrite::Rejected(vec![error(); 2])),
+            0,
+            vec![],
+        ),
+        (
+            vec![read(), Rejected(vec![error(); 2])],
+            true,
+            Some(TogetherWrite::Rejected(vec![error(); 2])),
+            1,
+            vec![],
+        ),
+        (
+            vec![write(), Written],
+            true,
+            Some(TogetherWrite::Written),
+            1,
+            vec![0],
+        ),
+        (
+            vec![read(), write(), read(), Written],
+            true,
+            Some(TogetherWrite::Written),
+            3,
+            vec![1],
+        ),
+        (
+            vec![read(), write(), Uncertain(error())],
+            true,
+            Some(TogetherWrite::Uncertain(error())),
+            2,
+            vec![1],
+        ),
+        (
+            vec![write(), Written],
+            false,
+            Some(TogetherWrite::Held),
+            0,
+            vec![0],
+        ),
+        (
+            vec![read(), write(), read(), Written],
+            false,
+            Some(TogetherWrite::Held),
+            1,
+            vec![1],
+        ),
+    ] {
+        let events = Arc::<Recorder>::default();
+        let got = run_together(answers.clone(), allow, events).await;
+        assert_eq!(got, (Ok(expected), true, sends, asked), "{answers:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_together_contract_violations_are_fatal() {
+    use TogetherProgress::*;
+    let (read, write) = (|| Read(together_step(&[0])), || Write(together_step(&[0])));
+    let error = || ItemError::Rejected("x".into());
+    let bad_step = || Planned::new(Step::new(vec![1], FrameRule::Fixed(1), 0), vec![0]);
+    for (answers, check, sends, asked) in [
+        (vec![write(), write()], "C10", 1, 1),
+        (vec![write(), NotOneRequest], "C10", 1, 1),
+        (vec![write(), Unsupported], "C10", 1, 1),
+        (vec![write(), Rejected(vec![error(); 2])], "C10", 1, 1),
+        (vec![read(), NotOneRequest], "C10", 1, 0),
+        (vec![read(), Unsupported], "C10", 1, 0),
+        (vec![Written], "C10", 0, 0),
+        (vec![Uncertain(error())], "C10", 0, 0),
+        (vec![read(), Written], "C10", 1, 0),
+        (vec![Rejected(vec![error()])], "C3", 0, 0),
+        (vec![Write(together_step(&[2]))], "C10", 0, 0),
+        (vec![Read(together_step(&[0, 0]))], "C10", 0, 0),
+        (vec![Write(bad_step())], "C9", 0, 0),
+        // 3 × 2 件 + 8 step まで。
+        (vec![read()], "C16", 14, 0),
+        (vec![write(), read()], "C16", 14, 1),
+    ] {
+        let events = Arc::<Recorder>::default();
+        let (outcome, connected, sent, calls) =
+            run_together(answers.clone(), true, events.clone()).await;
+        assert!(
+            matches!(outcome, Err(FatalError::Protocol(_))),
+            "{answers:?}: {outcome:?}"
+        );
+        assert!(events.has(check) && !connected, "{answers:?}");
+        assert_eq!((sent, calls.len()), (sends, asked), "{answers:?}");
+    }
+}
+
+/// 書けない接続では、ドライバに訊かずに `None`。
+#[tokio::test(start_paused = true)]
+async fn write_together_needs_a_connection_that_may_write() {
+    let stats = Arc::<Stats>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.error = Some(("write_together_next", FatalError::Protocol("asked".into())));
+    let mut s = session(conn, Wire::new(stats.clone()), Arc::default());
+    s.core.as_mut().unwrap().can_write = false;
+    let mut may_write = || panic!("nothing to send");
+    let outcome = s.write_batch_together(&[item()], &mut may_write).await;
+    assert_eq!(outcome, Ok(None));
+    assert!(s.is_connected());
 }
