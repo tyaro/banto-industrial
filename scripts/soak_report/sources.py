@@ -93,7 +93,7 @@ def samples(data_dir: Path, group: str, period_ms: int, start_ms: int,
         yield from heapq.merge(*streams, key=lambda row: row[0])
 
 
-def _has_gaps(conn: sqlite3.Connection, start_ms: int, end_ms: int) -> bool:
+def _gap_ranges(conn: sqlite3.Connection, end_ms: int) -> Iterator[tuple[int, int]]:
     # GapRange は両端を含む。日しかない場合は記録時の時差が不明なので ±14h を考慮。
     pad = 14 * 3_600_000
     for first, last, lo, hi in conn.execute(
@@ -104,17 +104,61 @@ def _has_gaps(conn: sqlite3.Connection, start_ms: int, end_ms: int) -> bool:
             hi = _midnight(last) + _DAY + pad - 1
         if not isinstance(lo, int) or not isinstance(hi, int) or lo > hi:
             raise ValueError("出来事の欠けの範囲が不正です")
-        if lo < end_ms and hi >= start_ms:
-            return True
-    return False
+        if lo < end_ms:
+            yield lo, hi
+
+
+def gaps(db: Path, end_ms: int) -> list[tuple[int, int]]:
+    """end_ms より前に始まるローカルの出来事の欠け。欠けの表が無い Hub は常に空。"""
+    with _open(db) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='event_gaps'").fetchone():
+            return []
+        return list(_gap_ranges(conn, end_ms))
+
+
+LATE = ("collection_late_entered", "collection_late_cleared")
+# 詳細文の固定書式（banto-collect の task.rs）。全文が一致しなければ使わない。
+# 同じ書式の解釈が scripts/kt_soak/Export-Soak.ps1 にもある。
+_NUM = "([0-9]{1,18})"
+_GROUP = "グループ (grp:[0-9]{1,18}) "
+_DETAIL = {
+    "collection_late_entered": (
+        re.compile(f"{_GROUP}の読み始めが予定より {_NUM}ms 遅れました（境界 [0-9]{{1,18}}ms）"),
+        ("late_ms",),
+    ),
+    "collection_late_cleared": (
+        re.compile(f"{_GROUP}の読み始めの遅れ(?:が収まりました|が続いたまま収集を止めました)"
+                   f"（超えた回数 {_NUM}、最大 {_NUM}ms、飛ばした刻み {_NUM}）"),
+        ("over_count", "max_late_ms", "skipped"),
+    ),
+}
+_EXPORTED = ("group_key", "late_ms", "over_count", "max_late_ms", "skipped")
+
+
+def _late_info(kind: str, values: tuple) -> dict | None:
+    """回収で取り出した列、または詳細文 1 列から、遅れのグループと数値を作る。"""
+    pattern, names = _DETAIL[kind]
+    if len(values) == 1:
+        match = pattern.fullmatch(values[0]) if isinstance(values[0], str) else None
+        if match is None:
+            return None
+        group, *numbers = match.groups()
+        return {"group": group, **dict(zip(names, map(int, numbers)))}
+    row = dict(zip(_EXPORTED, values))
+    group = row["group_key"]
+    if not isinstance(group, str) or not re.fullmatch(r"grp:[0-9]+", group):
+        return None
+    if any(type(row[name]) is not int or row[name] < 0 for name in names):
+        return None
+    return {"group": group, **{name: row[name] for name in names}}
 
 
 _HUB = """
-    SELECT ts, connection_key, kind FROM collect_events
+    SELECT ts, connection_key, kind, {extra} FROM collect_events
     WHERE ts >= ? AND ts < ? ORDER BY ts, id
 """
 _HISTORIAN = """
-    SELECT time_ms, connection_key, kind FROM events e
+    SELECT time_ms, connection_key, kind, {extra} FROM events e
     WHERE time_ms >= ? AND time_ms < ? AND producer='local'
       AND (category='collection' OR (category='store' AND kind='abnormal_end'))
       AND voided=0 AND NOT EXISTS (SELECT 1 FROM events n WHERE n.replaces_seq=e.seq)
@@ -135,30 +179,42 @@ _WARN = {
 
 def events(db: Path, start_ms: int,
            end_ms: int) -> tuple[str, list[tuple[int, str | None, str]], list[str], bool]:
-    """初回接続・切断・復帰と収集の境界を同じ順序で返す。欠けの有無は警告文と分離する。"""
+    """初回接続・切断・復帰、収集の遅れと収集の境界を同じ順序で返す。欠けの有無は警告文と分離する。
+
+    収集の遅れの行だけは 4 列目にグループと数値を持つ。取り出せなければ None。
+    """
     rows = []
     warnings = []
     has_gaps = False
     with _open(db) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "events" in tables and "collect_events" not in tables:
-            source, query = "chronogazer", _HISTORIAN
+            source, query, table, detail = "chronogazer", _HISTORIAN, "events", "internal_detail"
             if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
                 raise ValueError("未対応の historian の形式です")
-            has_gaps = _has_gaps(conn, start_ms, end_ms)
+            has_gaps = any(hi >= start_ms for _, hi in _gap_ranges(conn, end_ms))
             if has_gaps:
                 warnings.append("期間に重なる可能性のあるローカルの出来事の欠けがあります")
         elif "collect_events" in tables and "events" not in tables:
-            source, query = "hub", _HUB
+            source, query, table, detail = "hub", _HUB, "collect_events", "detail"
         else:
             raise ValueError("出来事の DB の種類を特定できません")
-        for timestamp, key, kind in conn.execute(query, (start_ms, end_ms)):
+        columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if "group_key" in columns:
+            extra = ", ".join(_EXPORTED)
+        else:
+            extra = detail if detail in columns else "NULL"
+        for timestamp, key, kind, *values in conn.execute(query.format(extra=extra), (start_ms, end_ms)):
             if not isinstance(timestamp, int):
                 raise ValueError("出来事の時刻が整数ではありません")
             if kind in ("plc_connected", "plc_disconnected", "plc_reconnected"):
                 if not isinstance(key, str) or not re.fullmatch(r"conn:[0-9]+", key):
                     raise ValueError("出来事の接続キーが不正です")
                 rows.append((timestamp, key, kind))
+            elif kind in LATE:
+                if not isinstance(key, str) or not re.fullmatch(r"conn:[0-9]+", key):
+                    raise ValueError("出来事の接続キーが不正です")
+                rows.append((timestamp, key, kind, _late_info(kind, tuple(values))))
             elif kind in ("collection_started", "collection_stopped", "abnormal_end"):
                 rows.append((timestamp, None, kind))
             if kind in _WARN and _WARN[kind] not in warnings:

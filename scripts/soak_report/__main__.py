@@ -64,13 +64,19 @@ def report(args, groups, exclusions):
         summary = metrics.summarize_group(rows, start, end, period, exclusions, args.late_ms)
         results[key] = {"period_ms": period, **summary}
 
-    source = connections = None
+    source = connections = lateness = None
     connection_status = "unmeasured"
     warnings = []
     if args.events is not None:
         source, events, warnings, has_gaps = sources.events(args.events, start, end)
         connection_status = "incomplete" if has_gaps else "observed"
-        connections = metrics.summarize_events(events, exclusions)
+        connections = metrics.summarize_events(
+            (row for row in events if row[2] not in sources.LATE), exclusions)
+        before = sources.events(args.events, -(2**62), start)[1]
+        lateness = metrics.summarize_lateness(before + events, start, sources.gaps(args.events, end))
+        warnings.extend(f"収集の遅れの欄は不完全。{reason}" for reason in lateness["incomplete_reasons"])
+        if lateness["open_at_start"]:
+            warnings.append("集計開始の時点で収集の遅れが続いていました")
     return {
         "start_ms": start,
         "end_ms": end,
@@ -79,6 +85,7 @@ def report(args, groups, exclusions):
         "groups": results,
         "connections": connections,
         "connection_status": connection_status,
+        "lateness": lateness,
         "event_source": source,
         "warnings": warnings,
     }
@@ -150,6 +157,40 @@ def markdown(data):
                 "max_outage_ms": "最長切断時間 (ms)",
                 "max_recovery_ms": "予定断線の終了から再接続までの最大時間 (ms)",
             })
+    lines.extend(["", "## 収集の遅れ", ""])
+    late = data["lateness"]
+    if late is None:
+        lines.append("未測定（イベント DB の指定なし）")
+    else:
+        title = "収集の遅れ"
+        missing = None
+        if late["incomplete_reasons"]:
+            lines.append("**不完全**。記録された分だけを参考に示し、組から出せない値は未測定とします。")
+            title += "（不完全）"
+            missing = "未測定"
+        lines.append("1 回は遅れの始まりから復帰までのひとまとまりで、遅れた読み取りの数ではありません。"
+                     "復帰は遅れの無い状態が約 1 分続くか収集を止めたときに記録されます。"
+                     "継続時間は遅れの大きさではありません。超えた回数と飛ばした刻みは復帰の記録の合計で、"
+                     "未復帰のぶんは入りません。"
+                     "この出来事を記録しない版の記録では 0 になり、遅れがなかったという意味ではありません。")
+        starts = late["unclosed_since_ms"]
+        unclosed = None
+        if starts is not None:
+            unclosed = f"未復帰 {'、'.join(map(str, starts))}" if starts else "なし"
+        values = {**late, "unclosed": unclosed}
+        if missing:
+            values = {key: missing if value is None else value for key, value in values.items()}
+        table(title + "の回数・時間・大きさ", values, {
+            "entered": "遅れが始まった回数",
+            "open_at_start": "集計開始の時点で続いていた遅れ",
+            "max_duration_ms": "復帰が記録された遅れの最長の継続時間 (ms)",
+            "unclosed": "未復帰の遅れの開始 (UTC epoch ms)",
+            "unmatched_cleared": "対応する開始のない復帰",
+            "cleared_from_before": "開始前からの遅れの復帰（継続時間と下の値に期間前のぶんを含む）",
+            "max_late_ms": "最大の遅れ (ms)",
+            "over_count": "境界を超えた回数",
+            "skipped": "飛ばした刻み",
+        })
     if data["warnings"]:
         lines.extend(["", "## 注意", ""])
         lines.extend(f"- {warning}" for warning in data["warnings"])

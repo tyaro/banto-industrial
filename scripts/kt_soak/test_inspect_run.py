@@ -24,9 +24,9 @@ class InspectRunTest(unittest.TestCase):
         meta = {"start_ms": 60000, "end_ms": 86460500, "duration_seconds": 86401}
         (self.folder / "measurement.json").write_text(json.dumps(meta), encoding="utf-8-sig")
 
-    def inspect(self, expected):
+    def inspect(self, expected, *options):
         proc = subprocess.run(
-            [sys.executable, "-X", "utf8", "-B", "-m", "scripts.kt_soak.inspect_run", self.folder],
+            [sys.executable, "-X", "utf8", "-B", "-m", "scripts.kt_soak.inspect_run", self.folder, *options],
             cwd=Path(__file__).resolve().parents[2], capture_output=True, encoding="utf-8",
         )
         self.assertEqual(proc.returncode, expected, proc.stderr + proc.stdout)
@@ -47,6 +47,18 @@ class InspectRunTest(unittest.TestCase):
         self.assertIn("最大ずれ（位相幅）14 ms", output)
         self.assertIn("遅延や枠境界の判定は参考値", output)
         self.assertEqual(output.count("24 時間分の監視期間を確認できません"), 1)
+
+    def test_duration_changes_the_required_monitoring_period(self):
+        make_tstore(self.hub / "19700101-001.sqlite3", warm())
+        make_tstore(self.chrono / "19700101-001.sqlite3", warm())
+        self.assertNotIn("監視期間を確認できません", self.inspect(0))
+        self.assertEqual(self.inspect(0, "--duration-secs", "259200")
+                         .count("この起点から 72 時間分の監視期間を確認できません"), 2)
+        meta = {"start_ms": 60000, "end_ms": 259380000, "duration_seconds": 259320}
+        (self.folder / "measurement.json").write_text(json.dumps(meta), encoding="utf-8")
+        self.assertNotIn("監視期間を確認できません",
+                         self.inspect(0, "--duration-secs", "259200"))
+        self.inspect(2, "--duration-secs", "0")
 
     def test_late_first_sample_does_not_shift_the_origin(self):
         make_tstore(self.hub / "19700101-001.sqlite3", [(10, 1, 2)] + warm()[1:])
