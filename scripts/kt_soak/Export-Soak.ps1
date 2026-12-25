@@ -162,20 +162,55 @@ foreach ($role in 'hub','chrono') {
     }
 }
 
+# 収集の遅れの 2 種類は、詳細文が固定書式（banto-collect の task.rs）と全文一致するときだけ、
+# グループのキーと数値を列にして持ち出す。合わなければ NULL。詳細文そのものは持ち出さない。
+# 同じ書式の解釈が scripts/soak_report/sources.py にもある。
+function Get-Between([string]$Column, [string]$Left, [string]$Right) {
+    $from = "instr($Column,'$Left')+$($Left.Length)"
+    return "substr($Column,$from,instr($Column,'$Right')-($from))"
+}
+function Test-Digits([string]$Value) {
+    return "length($Value) BETWEEN 1 AND 18 AND $Value NOT GLOB '*[^0-9]*'"
+}
+function Get-LateSql([string]$Columns, [string]$Detail, [string]$From) {
+    $group = "substr(g,1,4)='grp:' AND $(Test-Digits 'substr(g,5)')"
+    $entered = "kind='collection_late_entered' AND d='グループ '||g||' の読み始めが予定より '||a||
+        'ms 遅れました（境界 '||b||'ms）' AND $group AND $(Test-Digits 'a') AND $(Test-Digits 'b')"
+    $cleared = "kind='collection_late_cleared' AND d IN (
+        'グループ '||g||' の読み始めの遅れが収まりました（超えた回数 '||n||'、最大 '||m||'ms、飛ばした刻み '||s||'）',
+        'グループ '||g||' の読み始めの遅れが続いたまま収集を止めました（超えた回数 '||n||'、最大 '||m||'ms、飛ばした刻み '||s||'）')
+        AND $group AND $(Test-Digits 'n') AND $(Test-Digits 'm') AND $(Test-Digits 's')"
+    return "SELECT $Columns,
+        CASE WHEN e_ok OR c_ok THEN g END AS group_key,
+        CASE WHEN e_ok THEN CAST(a AS INTEGER) END AS late_ms,
+        CASE WHEN c_ok THEN CAST(n AS INTEGER) END AS over_count,
+        CASE WHEN c_ok THEN CAST(m AS INTEGER) END AS max_late_ms,
+        CASE WHEN c_ok THEN CAST(s AS INTEGER) END AS skipped
+      FROM (SELECT *, $entered AS e_ok, $cleared AS c_ok FROM (SELECT $Columns, $Detail AS d,
+        substr($Detail,6,instr($Detail,' の読み始め')-6) AS g,
+        $(Get-Between $Detail '予定より ' 'ms 遅れました') AS a,
+        $(Get-Between $Detail '（境界 ' 'ms）') AS b,
+        $(Get-Between $Detail '超えた回数 ' '、最大 ') AS n,
+        $(Get-Between $Detail '、最大 ' 'ms、飛ばした') AS m,
+        $(Get-Between $Detail '飛ばした刻み ' '）') AS s
+        FROM $From))"
+}
+
 # 自由記述・名前・詳細・設定は転送しない。集計用の抜粋であり、復元用 DB ではない。
 $kinds = "('plc_connected','plc_disconnected','plc_reconnected','collection_started',
            'collection_stopped','clock_regression_entered','clock_regression_cleared',
            'append_failure_entered','append_failure_cleared','collection_late_entered',
            'collection_late_cleared','abnormal_end')"
 $null = [KtSoakSqlite]::Run("$out\hub\events.sqlite3", "$hubSql
-    CREATE TABLE collect_events AS SELECT id,ts,kind,connection_key FROM src.collect_events
-    WHERE kind IN $kinds;")
+    CREATE TABLE collect_events AS $(Get-LateSql 'id,ts,kind,connection_key' 'detail' `
+        "src.collect_events WHERE kind IN $kinds");")
 $null = [KtSoakSqlite]::Run("$out\chrono\events.sqlite3", "$chronoSql
     BEGIN;
-    CREATE TABLE events AS SELECT seq,time_ms,kind,connection_key,producer,category,voided,replaces_seq
-    FROM src.events e WHERE producer='local' AND kind IN $kinds
-      AND (category='collection' OR (category='store' AND kind='abnormal_end'))
-      AND voided=0 AND NOT EXISTS (SELECT 1 FROM src.events n WHERE n.replaces_seq=e.seq);
+    CREATE TABLE events AS $(Get-LateSql `
+        'seq,time_ms,kind,connection_key,producer,category,voided,replaces_seq' 'internal_detail' `
+        "src.events e WHERE producer='local' AND kind IN $kinds
+          AND (category='collection' OR (category='store' AND kind='abnormal_end'))
+          AND voided=0 AND NOT EXISTS (SELECT 1 FROM src.events n WHERE n.replaces_seq=e.seq)");
     CREATE INDEX events_replaced ON events(replaces_seq);
     CREATE TABLE event_gaps AS SELECT producer,first_day,last_day,from_ms,to_ms
     FROM src.event_gaps WHERE producer='local';

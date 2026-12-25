@@ -9,7 +9,8 @@ import sys
 import tempfile
 import unittest
 
-from .test_sources import make_historian, make_hub, make_tstore
+from .test_sources import (ENTERED, TWO_GROUPS, entered_detail, cleared_detail, CLEARED,
+                           make_historian, make_hub, make_tstore)
 
 
 START = 1_797_724_800_000  # 2026-12-20 00:00 UTC
@@ -156,6 +157,39 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(data["connection_status"], "incomplete")
                 self.assertEqual(len(data["connections"]), len(rows))
                 self.events.unlink()
+
+    def test_two_groups_on_one_connection_in_both_products(self):
+        for make in (make_hub, make_historian):
+            with self.subTest(source=make.__name__):
+                path = self.data / f"{make.__name__}.sqlite3"
+                make(path, [(START + ts, *rest) for ts, *rest in TWO_GROUPS])
+                data = json.loads(self.cli("--events", path, "--format", "json").stdout)
+                late = data["lateness"]
+                self.assertEqual(late["max_duration_ms"], 200)
+                self.assertEqual(late["unclosed_since_ms"], [])
+                self.assertEqual((late["max_late_ms"], late["over_count"], late["skipped"]),
+                                 (900, 6, 4))
+                output = self.cli("--events", path).stdout
+                self.assertIn("最大の遅れ (ms) | 900", output)
+                self.assertNotIn("未測定", output.split("## 収集の遅れ", 1)[1])
+
+    def test_gap_before_the_window_makes_lateness_incomplete(self):
+        make_historian(self.events, [
+            (START - 100, "conn:1", ENTERED, entered_detail("grp:1", 600)),
+            (START + 1100, "conn:1", ENTERED, entered_detail("grp:1", 600)),
+            (START + 1200, "conn:1", CLEARED, cleared_detail("grp:1", 1, 700, 0)),
+        ])
+        with closing(sqlite3.connect(self.events)) as db, db:
+            db.execute("INSERT INTO event_gaps VALUES ('local','20261219','20261219',?,?)",
+                       (START - 80, START - 70))
+        data = json.loads(self.cli("--events", self.events, "--format", "json").stdout)
+        self.assertEqual(data["connection_status"], "observed")
+        self.assertIsNone(data["lateness"]["max_duration_ms"])
+        self.assertIsNone(data["lateness"]["unclosed_since_ms"])
+        self.assertEqual(data["lateness"]["entered"], 1)
+        section = self.cli("--events", self.events).stdout.split("## 収集の遅れ", 1)[1]
+        self.assertIn("不完全", section)
+        self.assertIn("最長の継続時間 (ms) | 未測定", section)
 
     def test_invalid_inputs_leave_stdout_empty(self):
         for options in [

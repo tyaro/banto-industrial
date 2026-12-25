@@ -193,46 +193,94 @@ def summarize_events(rows: Iterable[tuple[int, str | None, str]], exclusions: In
     return result
 
 
-def summarize_lateness(rows: Iterable[tuple[int, str | None, str]], start_ms: int) -> dict:
-    """収集の遅れの開始と復帰を接続ごとに古い順で組にする。
+def summarize_lateness(rows: Iterable[tuple], start_ms: int,
+                       gaps: Iterable[tuple[int, int]] = ()) -> dict:
+    """収集の遅れの開始と復帰を（接続, グループ）ごとに古い順で組にする。
 
     rows には開始時点で続いていた遅れが分かるよう、start_ms より前の出来事も含める。
-    出来事の詳細（グループ名）は回収しないので、グループは区別しない。
+    遅れの行は (時刻, 接続, 種類, グループと数値または None)。gaps は集計終了より前に始まる
+    出来事の欠け。組を取り違え得るときは、組から出す値を None（未測定）にする。
     """
-    pending: dict[str, list[int]] = {}
+    rows = list(rows)
+    restarts = ("collection_started", "abnormal_end")
+    first_late = min((row[0] for row in rows
+                      if row[0] >= start_ms and row[2].startswith("collection_late_")), default=None)
+    # 欠けより後、開始前か期間内の最初の遅れより前に組をやり直していれば、その欠けは影響しない。
+    missing, stale_until = False, None
+    for _, hi in gaps:
+        reset = min((row[0] for row in rows if row[2] in restarts and row[0] > hi), default=None)
+        if hi >= start_ms or reset is None or (first_late is not None and reset >= first_late):
+            missing = True
+        elif reset >= start_ms:
+            stale_until = hi if stale_until is None else max(hi, stale_until)
+
+    pending: dict[tuple, list[int]] = {}
     unclosed = []
-    entered = unmatched = 0
-    longest = open_at_start = None
+    entered = unmatched = carried = 0
+    unknown_group = False
+    open_at_start = longest = max_late = over = skipped = None
 
     def still_open():
         return sorted(since for values in pending.values() for since in values)
 
-    for ts, key, kind in rows:
+    for ts, key, kind, *info in rows:
         inside = ts >= start_ms
         if inside and open_at_start is None:
             open_at_start = len(still_open())
-        if kind in ("collection_started", "abnormal_end"):
+        if kind in restarts:
             # 収集が作り直されたら、残っていた遅れに復帰の記録は来ない。
             if inside:
                 unclosed.extend(still_open())
+            else:
+                unknown_group = False
             pending.clear()
-        elif kind == "collection_late_entered":
-            entered += inside
-            pending.setdefault(key, []).append(ts)
-        elif kind == "collection_late_cleared":
-            if pending.get(key):
-                since = pending[key].pop(0)
-                if inside:
-                    longest = max(longest or 0, ts - since)
-            elif inside:
-                unmatched += 1
+            continue
+        if kind not in ("collection_late_entered", "collection_late_cleared"):
+            continue
+        entering = kind == "collection_late_entered"
+        entered += inside and entering
+        if stale_until is not None and ts <= stale_until:
+            continue
+        values = info[0]
+        if values is None:
+            unknown_group = True
+            continue
+        pair = key, values["group"]
+        if inside:
+            late = values["late_ms"] if entering else values["max_late_ms"]
+            max_late = late if max_late is None else max(max_late, late)
+        if entering:
+            pending.setdefault(pair, []).append(ts)
+            continue
+        if inside:
+            over = (over or 0) + values["over_count"]
+            skipped = (skipped or 0) + values["skipped"]
+        if pending.get(pair):
+            since = pending[pair].pop(0)
+            if inside:
+                carried += since < start_ms
+                longest = ts - since if longest is None else max(longest, ts - since)
+        elif inside:
+            unmatched += 1
     if open_at_start is None:
         open_at_start = len(still_open())
     unclosed.extend(still_open())
+
+    reasons = []
+    if missing:
+        reasons.append("出来事の欠けがあり、遅れの開始か復帰が失われている可能性があります")
+    if unknown_group:
+        reasons.append("グループと数値を読み取れない遅れの記録があります")
+    paired = not reasons
     return {
         "entered": entered,
-        "open_at_start": open_at_start,
-        "max_duration_ms": longest,
-        "unclosed_since_ms": unclosed,
-        "unmatched_cleared": unmatched,
+        "open_at_start": open_at_start if paired and stale_until is None else None,
+        "max_duration_ms": longest if paired else None,
+        "unclosed_since_ms": sorted(unclosed) if paired else None,
+        "unmatched_cleared": unmatched if paired else None,
+        "cleared_from_before": carried if paired else None,
+        "max_late_ms": None if unknown_group else max_late,
+        "over_count": None if unknown_group else over,
+        "skipped": None if unknown_group else skipped,
+        "incomplete_reasons": reasons,
     }

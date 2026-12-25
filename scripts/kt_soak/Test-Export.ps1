@@ -35,7 +35,8 @@ try {
     @'
 from pathlib import Path
 import json, sqlite3, sys
-from scripts.soak_report.test_sources import make_tstore, make_hub, make_historian
+from scripts.soak_report.test_sources import (BAD_DETAILS, TWO_GROUPS, make_tstore,
+    make_hub, make_historian)
 p = Path(sys.argv[1])
 for folder in ('measure','hub','chrono/events'):
     (p/folder).mkdir(parents=True)
@@ -46,16 +47,15 @@ for product in ('hub','chrono'):
     make_tstore(p/product/'19700101-001.sqlite3', [(1000,1,2)])
     make_tstore(p/product/'19700102-001.sqlite3', [(86400000,1,2)])
     (p/product/'other.sqlite3').write_bytes(b'SECRET')
-late = ['collection_late_entered', 'collection_late_cleared']
-make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected'),
-    (1200,'conn:1',late[0]), (1250,'conn:1',late[1])])
+bad = [(2500+i,'conn:1',kind,detail) for i,(kind,detail) in enumerate(BAD_DETAILS)]
+make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected'), *TWO_GROUPS, *bad])
 with sqlite3.connect(p/'settings.sqlite3') as db:
     db.execute("CREATE TABLE settings AS SELECT 'SECRET' AS private")
 make_historian(p/'chrono/events/events.sqlite3', [
     (1000,'conn:2','plc_disconnected'), (1100,'conn:2','plc_disconnected'),
     (1300,'conn:2','plc_reconnected'), (1400,'conn:2','plc_connected'),
     (1500,'conn:2','plc_connected'), (1600,'conn:2','plc_connected'),
-    (1700,'conn:2',late[0]), (1800,'conn:2',late[1])])
+    (300,None,'collection_started'), *TWO_GROUPS, *bad])
 with sqlite3.connect(p/'chrono/events/events.sqlite3') as db:
     db.executescript("""
       UPDATE events SET replaces_seq=1 WHERE seq=2;
@@ -88,9 +88,12 @@ with sqlite3.connect(p/'chrono/events/events.sqlite3') as db:
     if (($mockServices.checks - $before) -ne 4) { throw '両サービスの停止確認不足' }
     Assert-Refused '新規'
     @'
+from argparse import Namespace
 from pathlib import Path
 import sqlite3, sys
+from scripts.soak_report.__main__ import report
 from scripts.soak_report.sources import events, samples
+from scripts.soak_report.test_sources import BAD_DETAILS, TWO_GROUPS
 p = Path(sys.argv[1])
 out = p/'out'
 assert len([f for f in out.rglob('*') if f.is_file()]) == 8
@@ -100,16 +103,36 @@ for name in ('measurement.json','resources.csv'):
     assert (out/name).read_bytes() == (p/'measure'/name).read_bytes()
 for product in ('hub','chrono'):
     assert list(samples(out/product/'data','grp:1',1000,0,90000000)) == [(1000,False),(86400000,False)]
-late = ['collection_late_entered', 'collection_late_cleared']
-source, rows, warnings, gaps = events(out/'hub/events.sqlite3',0,3000)
+# 回収で取り出した列と、元の詳細文から Python で取り出した値は同じになる。
+def late_rows(path):
+    return [r for r in events(path,0,3000)[1] if r[2].startswith('collection_late_')]
+for product, original in (('hub', p/'settings.sqlite3'), ('chrono', p/'chrono/events/events.sqlite3')):
+    exported = late_rows(out/product/'events.sqlite3')
+    assert exported == late_rows(original), exported
+    assert len(exported) == len(TWO_GROUPS) + len(BAD_DETAILS)
+    assert [r[3]['group'] for r in exported[:4]] == ['grp:1','grp:2','grp:2','grp:1'], exported
+    assert all(r[3] is None for r in exported[4:]), exported
+    # 集計まで通す。書式外の記録を含む期間は不完全になる。
+    def lateness(end):
+        args = Namespace(data=out/product/'data', events=out/product/'events.sqlite3',
+                         start_ms=1000, end_ms=end, late_ms=100)
+        return report(args, {'grp:1':1000}, [])['lateness']
+    good = lateness(2000)
+    assert good['max_duration_ms'] == 200 and good['unclosed_since_ms'] == [], good
+    assert (good['max_late_ms'], good['over_count'], good['skipped']) == (900, 6, 4), good
+    assert not good['incomplete_reasons'], good
+    broken = lateness(3000)
+    assert broken['max_duration_ms'] is None and broken['max_late_ms'] is None, broken
+    assert broken['incomplete_reasons'], broken
+source, rows, warnings, gaps = events(out/'hub/events.sqlite3',0,2000)
 assert source == 'hub' and not gaps
-assert rows == [(1000,'conn:1','plc_disconnected'),(1200,'conn:1',late[0]),(1250,'conn:1',late[1])], rows
-source, rows, warnings, gaps = events(out/'chrono/events.sqlite3',0,3000)
+assert [r[:3] for r in rows] == [(1000,'conn:1','plc_disconnected')] + [r[:3] for r in TWO_GROUPS], rows
+source, rows, warnings, gaps = events(out/'chrono/events.sqlite3',0,2000)
 assert source == 'chronogazer' and gaps and warnings
-assert rows == [(1100,'conn:2','plc_disconnected'),(1300,'conn:2','plc_reconnected'),
-                (1700,'conn:2',late[0]),(1800,'conn:2',late[1])], rows
+assert [r[:3] for r in rows] == [(300,None,'collection_started'), (1100,'conn:2','plc_disconnected'),
+    (1300,'conn:2','plc_reconnected')] + [r[:3] for r in TWO_GROUPS], rows
 with sqlite3.connect(out/'chrono/events.sqlite3') as db:
-    assert db.execute('SELECT count(*) FROM events').fetchone()[0] == 4
+    assert db.execute('SELECT count(*) FROM events').fetchone()[0] == 3 + len(TWO_GROUPS) + len(BAD_DETAILS)
     assert db.execute('SELECT count(*) FROM event_gaps').fetchone()[0] == 1
 assert not any(p.rglob('*-shm'))
 '@ | python -B - $root

@@ -22,12 +22,54 @@ def make_tstore(path, rows, group="grp:1", period_ms=1000, table="samples_1"):
         db.executemany("INSERT INTO samples_1 VALUES (?, ?, ?)", rows)
 
 
+# 収集の遅れの詳細文（banto-collect の task.rs の固定書式）。回収（Test-Export.ps1）と
+# Python の解釈の両方を、同じ例文で試す。
+ENTERED, CLEARED = "collection_late_entered", "collection_late_cleared"
+
+
+def entered_detail(group, late_ms):
+    return f"グループ {group} の読み始めが予定より {late_ms}ms 遅れました（境界 500ms）"
+
+
+def cleared_detail(group, over, max_ms, skipped, stopping=False):
+    how = "が続いたまま収集を止めました" if stopping else "が収まりました"
+    return (f"グループ {group} の読み始めの遅れ{how}"
+            f"（超えた回数 {over}、最大 {max_ms}ms、飛ばした刻み {skipped}）")
+
+
+# 同じ接続の 2 グループが、始まりと逆の順に復帰する。最長の継続は grp:1 の 200 ms。
+TWO_GROUPS = [
+    (1700, "conn:1", ENTERED, entered_detail("grp:1", 600)),
+    (1710, "conn:1", ENTERED, entered_detail("grp:2", 700)),
+    (1770, "conn:1", CLEARED, cleared_detail("grp:2", 2, 900, 3, stopping=True)),
+    (1900, "conn:1", CLEARED, cleared_detail("grp:1", 4, 800, 1)),
+]
+BAD_DETAILS = [
+    (ENTERED, entered_detail("grp:1", 600) + "SECRET"),
+    (ENTERED, "SECRET" + entered_detail("grp:1", 600)),
+    (ENTERED, entered_detail("SECRET", 600)),
+    (ENTERED, entered_detail("grp:1 SECRET", 600)),
+    (ENTERED, entered_detail("grp:1", "SECRET")),
+    (ENTERED, entered_detail("grp:1", "６００")),
+    (ENTERED, entered_detail("grp:1", -1)),
+    (ENTERED, entered_detail("grp:1", "9" * 19)),
+    (ENTERED, entered_detail("grp:1", 600) + "\n"),
+    (ENTERED, cleared_detail("grp:1", 1, 2, 3)),
+    (ENTERED, None),
+    (CLEARED, cleared_detail("grp:1", 1, 2, "3 SECRET")),
+    (CLEARED, cleared_detail("grp:1", 1, "", 3)),
+    (CLEARED, cleared_detail("grp:1", 1, 2, 3).replace("収まりました", "SECRET")),
+    (CLEARED, "SECRET"),
+]
+
+
 def make_hub(path, rows):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TABLE collect_events(
             id INTEGER PRIMARY KEY, ts INTEGER, connection_key TEXT, kind TEXT, detail TEXT
         )""")
-        db.executemany("INSERT INTO collect_events VALUES (NULL, ?, ?, ?, 'SECRET')", rows)
+        db.executemany("INSERT INTO collect_events VALUES (NULL, ?, ?, ?, ?)",
+                       [(*row, "SECRET")[:4] for row in rows])
 
 
 def make_historian(path, rows):
@@ -43,7 +85,9 @@ def make_historian(path, rows):
                 producer TEXT, first_day TEXT, last_day TEXT, from_ms INTEGER, to_ms INTEGER
             );
         """)
-        db.executemany("INSERT INTO events(time_ms,connection_key,kind) VALUES (?, ?, ?)", rows)
+        db.executemany(
+            "INSERT INTO events(time_ms,connection_key,kind,internal_detail) VALUES (?, ?, ?, ?)",
+            [(*row, "SECRET")[:4] for row in rows])
 
 
 class SourcesTest(unittest.TestCase):
@@ -132,11 +176,27 @@ class SourcesTest(unittest.TestCase):
             self.assertEqual(rows, [
                 expected[0], (1, None, "collection_started"),
                 (2, None, "collection_stopped"), expected[1],
-                (4, "conn:1", "collection_late_entered"),
+                (4, "conn:1", "collection_late_entered", None),
             ])
             self.assertEqual(len(warnings), 4)
             self.assertNotIn("SECRET", repr(warnings))
             self.db.unlink()
+
+    def test_late_details_are_parsed_only_when_the_whole_text_matches(self):
+        for make in (make_hub, make_historian):
+            with self.subTest(source=make.__name__):
+                bad = [(i, "conn:1", kind, detail) for i, (kind, detail) in enumerate(BAD_DETAILS)]
+                make(self.db, TWO_GROUPS + bad)
+                rows = events(self.db, 0, 3000)[1]
+                self.assertEqual([r[3] for r in rows[:len(bad)]], [None] * len(bad))
+                self.assertEqual([r[3] for r in rows[len(bad):]], [
+                    {"group": "grp:1", "late_ms": 600},
+                    {"group": "grp:2", "late_ms": 700},
+                    {"group": "grp:2", "over_count": 2, "max_late_ms": 900, "skipped": 3},
+                    {"group": "grp:1", "over_count": 4, "max_late_ms": 800, "skipped": 1},
+                ])
+                self.assertNotIn("SECRET", repr(rows))
+                self.db.unlink()
 
     def test_historian_excludes_other_sources_and_replaced_or_voided_events(self):
         make_historian(self.db, [(i, "conn:1", "plc_disconnected") for i in range(1, 6)])

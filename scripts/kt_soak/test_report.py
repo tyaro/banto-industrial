@@ -8,7 +8,8 @@ import sys
 import tempfile
 import unittest
 
-from ..soak_report.test_sources import make_historian, make_hub, make_tstore
+from ..soak_report.test_sources import (cleared_detail, entered_detail, make_historian, make_hub,
+                                        make_tstore)
 
 
 class ReportTest(unittest.TestCase):
@@ -66,8 +67,9 @@ class ReportTest(unittest.TestCase):
     def test_lateness_is_counted_per_product_or_unmeasured(self):
         (self.folder / "hub" / "events.sqlite3").unlink()
         make_hub(self.folder / "hub" / "events.sqlite3", [
-            (2000, "conn:1", "collection_late_entered"), (64000, "conn:1", "collection_late_cleared"),
-            (70000, "conn:1", "collection_late_entered")])
+            (2000, "conn:1", "collection_late_entered", entered_detail("grp:1", 600)),
+            (64000, "conn:1", "collection_late_cleared", cleared_detail("grp:1", 1, 600, 0)),
+            (70000, "conn:1", "collection_late_entered", entered_detail("grp:1", 700))])
         (self.folder / "chrono" / "events.sqlite3").unlink()
         _, hub, chrono = self.cli().split("の収集・接続")
         for text in ("遅れが始まった回数 | 2", "最長の継続時間 (ms) | 62000", "未復帰 70000"):

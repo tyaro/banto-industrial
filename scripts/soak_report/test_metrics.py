@@ -3,25 +3,88 @@ import unittest
 from .metrics import summarize_events, summarize_group, summarize_lateness
 
 
+def entered(ts, conn="a", group="grp:1", late=600):
+    return ts, conn, "collection_late_entered", {"group": group, "late_ms": late}
+
+
+def cleared(ts, conn="a", group="grp:1", max_ms=800, over=1, skipped=0):
+    return ts, conn, "collection_late_cleared", {
+        "group": group, "over_count": over, "max_late_ms": max_ms, "skipped": skipped}
+
+
+def started(ts):
+    return ts, None, "collection_started"
+
+
 class LatenessMetrics(unittest.TestCase):
     def test_counts_pairs_and_keeps_unclosed(self):
-        entered, cleared = "collection_late_entered", "collection_late_cleared"
         self.assertEqual(summarize_lateness([
-            (10, "a", entered),             # 開始時点で続いている
-            (110, "b", entered), (130, "a", cleared), (150, "b", cleared),
-            (160, "b", cleared),            # 対応する開始なし
-            (170, "a", entered), (180, None, "collection_started"),
-            (190, "a", entered),
+            entered(10),                    # 開始時点で続いている
+            entered(110, "b"), cleared(130, max_ms=900, over=2, skipped=3), cleared(150, "b"),
+            cleared(160, "b"),              # 対応する開始なし
+            entered(170, late=1000), started(180), entered(190),
         ], 100), {
             "entered": 3, "open_at_start": 1, "max_duration_ms": 120,
-            "unclosed_since_ms": [170, 190], "unmatched_cleared": 1,
+            "unclosed_since_ms": [170, 190], "unmatched_cleared": 1, "cleared_from_before": 1,
+            "max_late_ms": 1000, "over_count": 4, "skipped": 3, "incomplete_reasons": [],
         })
+
+    def test_groups_on_one_connection_are_paired_separately(self):
+        result = summarize_lateness([
+            entered(0), entered(10, group="grp:2"),
+            cleared(70, group="grp:2"), cleared(200),
+        ], 0)
+        self.assertEqual((result["max_duration_ms"], result["unclosed_since_ms"]), (200, []))
 
     def test_no_events_and_open_only_before_the_window(self):
         self.assertIsNone(summarize_lateness([], 0)["max_duration_ms"])
-        result = summarize_lateness([(10, "a", "collection_late_entered")], 100)
+        result = summarize_lateness([entered(10)], 100)
         self.assertEqual((result["entered"], result["open_at_start"], result["unclosed_since_ms"]),
                          (0, 1, [10]))
+        self.assertIsNone(result["max_late_ms"])
+
+    def test_clock_regression_never_gives_a_negative_duration(self):
+        # 時刻順に読むので、開始より前の時刻の復帰は組にならない。
+        result = summarize_lateness([cleared(50), entered(100)], 0)
+        self.assertEqual((result["max_duration_ms"], result["unmatched_cleared"],
+                          result["unclosed_since_ms"]), (None, 1, [100]))
+
+    def test_unknown_group_leaves_only_the_count(self):
+        unknown = (110, "a", "collection_late_entered", None)
+        result = summarize_lateness([unknown, entered(120), cleared(130)], 100)
+        self.assertEqual(result["entered"], 2)
+        for key in ("open_at_start", "max_duration_ms", "unclosed_since_ms", "unmatched_cleared",
+                    "cleared_from_before", "max_late_ms", "over_count", "skipped"):
+            self.assertIsNone(result[key], key)
+        self.assertEqual(len(result["incomplete_reasons"]), 1)
+        # 開始前に収集を作り直していれば、それより前の記録は結果に入らない。
+        old = (10, "a", "collection_late_entered", None)
+        self.assertEqual(summarize_lateness([old, started(50), entered(120)], 100)
+                         ["incomplete_reasons"], [])
+
+    def test_gap_before_the_window_hides_paired_values(self):
+        rows = [entered(10), entered(1100), cleared(1200)]
+        result = summarize_lateness(rows, 1000, [(20, 30)])
+        self.assertEqual(result["entered"], 1)
+        for key in ("open_at_start", "max_duration_ms", "unclosed_since_ms", "cleared_from_before"):
+            self.assertIsNone(result[key], key)
+        self.assertEqual((result["max_late_ms"], result["over_count"]), (800, 1))
+        self.assertEqual(len(result["incomplete_reasons"]), 1)
+
+    def test_restart_after_a_gap_makes_it_harmless(self):
+        rows = [entered(10), started(40), entered(1100), cleared(1200)]
+        result = summarize_lateness(rows, 1000, [(20, 30)])
+        self.assertEqual((result["max_duration_ms"], result["unclosed_since_ms"],
+                          result["open_at_start"], result["incomplete_reasons"]), (100, [], 0, []))
+        # 期間内でも最初の遅れより前ならよい。欠けより前の開始は、未復帰にも数えない。
+        rows = [entered(10), started(1050), entered(1100), cleared(1200)]
+        result = summarize_lateness(rows, 1000, [(20, 30)])
+        self.assertEqual((result["max_duration_ms"], result["unclosed_since_ms"],
+                          result["open_at_start"], result["incomplete_reasons"]), (100, [], None, []))
+        # 遅れより後の作り直しと、期間に重なる欠けは不完全のまま。
+        for rows, gap in (([entered(10), cleared(1100), started(1200)], (20, 30)),
+                          ([started(40), entered(1100)], (900, 1000))):
+            self.assertTrue(summarize_lateness(rows, 1000, [gap])["incomplete_reasons"])
 
 
 class GroupMetrics(unittest.TestCase):

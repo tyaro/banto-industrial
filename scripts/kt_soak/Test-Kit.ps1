@@ -35,7 +35,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import csv, json, sqlite3, sys
-from scripts.soak_report.test_sources import make_hub, make_historian
+from scripts.soak_report.test_sources import make_hub, make_historian, cleared_detail, entered_detail
 
 p = Path(sys.argv[1])
 for folder in ("measure", "hub", "chrono/events"):
@@ -98,8 +98,8 @@ for role, group, offset in (("hub", "grp:1", 100), ("chrono", "grp:2", 600)):
               (origin+3600000, "conn:1", "plc_disconnected"),
               (origin+3601250, "conn:1", "plc_reconnected"),
               (origin+length*1000, "conn:1", "plc_disconnected"),
-              (origin+7200000, "conn:1", "collection_late_entered"),
-              (origin+7262000, "conn:1", "collection_late_cleared")]
+              (origin+7200000, "conn:1", "collection_late_entered", entered_detail(group, 600)),
+              (origin+7262000, "conn:1", "collection_late_cleared", cleared_detail(group, 1, 600, 0))]
     if role == "hub":
         make_hub(p / "settings.sqlite3", events)
     else:
