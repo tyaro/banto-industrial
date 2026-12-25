@@ -4,13 +4,21 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
-利用側のアプリ向けの SDK（`banto-tagclient`）に、PLC からその場で読む口を足しました。Hub の変更はありません。
+利用側のアプリ向けの SDK（`banto-tagclient`）に PLC からその場で読む口を、警報サーバーに種別ごとに履歴を引く口を足しました。Hub の変更はありません。
 
 ### banto-tagclient
 
 追加
 
 - `RestClient::read_tag_now` で、収集を待たずに 1 タグを PLC から読めます。書込みの成功を受け取った後に呼ぶと、同じ Hub の同じ接続では、その書込みより後の値が返ります。PLC のプログラムが反応し終えていることまでは約束しません（[契約と失敗の分類](docs/crates/banto-tagclient-design.md)、#1670）。
+
+### 警報サーバー
+
+追加
+
+- 履歴と snapshot の口で、分類キーの無い警報を引けます（`label_missing=<キー>`）。`label.class=A&label_missing=class` のように書くと、「値が A、またはキーが無い」を 1 回で引けます（#1659）。
+- 種別を入れるキー `class` で履歴を絞る処理を速くしました。更新後の最初の起動で索引を作るので、履歴が多いと起動に少し時間がかかります。更新後の DB は前の版では開けないので、更新の前に DB を控えてください（#1659）。
+- snapshot に `history_id` と `history_seq`（履歴の最後の通番）を足しました。履歴の口と配信をつなぐときに、抜けを見分けられます（[使い方](docs/alarm-server/alarm-server-design.md)、#1659）。
 
 ## v0.3.0-alpha.11 — 2026-12-25（アルファ）
 

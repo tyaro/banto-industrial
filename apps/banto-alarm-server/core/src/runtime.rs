@@ -99,6 +99,10 @@
 //! 起動は全件を作り直す。debug ビルドでは、差分で作った列が全件の作り直しと一致することを
 //! 毎回確かめる。
 //!
+//! snapshot の `history_id`・`history_seq`（[`crate::alarms`] の「履歴との突き合わせ」）は、
+//! 起動のときに DB から読み、保存できた遷移・適用のイベントの通番で進める（確定のたびに DB を
+//! 読み直さない。保存に失敗した入力では進まない）。起動の復元で書いたイベントも含む。
+//!
 //! ## 復元
 //!
 //! [`AlarmRuntime::start_applied`] が適用済みの写し（`applied_definitions`）の定義を Engine に
@@ -632,6 +636,10 @@ pub struct AlarmRuntime {
     engine: Engine,
     pool: SqlitePool,
     hub_id: String,
+    /// 履歴の id（起動のときに読む。復元はサーバーを止めて行うので、動いている間は同じ）。
+    history_id: String,
+    /// 振った最後の履歴の通番（snapshot の `history_seq`）。
+    history_seq: i64,
     /// DB に書いてある最後の状態（同じなら書き直さない）。
     rows: BTreeMap<String, LastState>,
     status: watch::Sender<EngineStatus>,
@@ -756,15 +764,20 @@ impl AlarmRuntime {
             );
         }
         let (status, _) = watch::channel(EngineStatus::not_applied());
+        let history_id = store::history_id(&pool).await?;
+        let history_seq = store::last_event_seq(&pool).await?;
         let (view, _) = watch::channel(Arc::new(Snapshot::not_applied(
             session,
             Some(hub_id.clone()),
+            (history_id.clone(), history_seq),
         )));
         let (updates, _) = broadcast::channel(UPDATES_CAPACITY);
         let mut runtime = Self {
             engine,
             pool,
             hub_id,
+            history_id,
+            history_seq,
             rows: stored.clone(),
             status,
             store_error: None,
@@ -1115,6 +1128,7 @@ impl AlarmRuntime {
             now.wall_ms,
         )
         .await?;
+        self.advance_history(stored.as_deref().unwrap_or_default());
 
         let ack = transition.ack;
         let changed = transition.changed;
@@ -1135,6 +1149,13 @@ impl AlarmRuntime {
             conditions,
             events: stored.unwrap_or_default(),
         })
+    }
+
+    /// 書けたイベントの通番まで `history_seq` を進める（ふつうの入力と定義の適用で共通）。
+    fn advance_history(&mut self, stored: &[StoredEvent]) {
+        if let Some(last) = stored.last() {
+            self.history_seq = last.seq;
+        }
     }
 
     /// 書けた最後の状態を覚える（ふつうの入力と定義の適用で共通）。
@@ -1201,6 +1222,7 @@ impl AlarmRuntime {
             &self.engine,
             version,
             &self.hub_id,
+            (self.history_id.clone(), self.history_seq),
             self.status.borrow().clone(),
             self.applied_view(),
             conditions,
@@ -1529,6 +1551,7 @@ impl AlarmRuntime {
         .map_err(ProcessError::from)?;
 
         // 書けたので確定する。
+        self.advance_history(&stored);
         let was_unavailable = self.engine.unavailable().is_some();
         self.engine = next;
         self.record_rows(states);

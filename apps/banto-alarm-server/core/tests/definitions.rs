@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use banto_alarm::{Quality, TagValue};
+use banto_alarm_server_core::ack::ACK_PATH;
 use banto_alarm_server_core::alarms;
 use banto_alarm_server_core::apply::MAX_APPLY_BODY_BYTES;
 use banto_alarm_server_core::definitions;
@@ -967,9 +968,11 @@ async fn nothing_changes_when_the_apply_cannot_be_saved() {
     .await;
     list[0]["source"]["activeWhen"] = json!(false);
     let next = body("project-a", 2, &list);
+    let history_seq = snapshot(addr, &eng).await["history_seq"].clone();
     let reply = put(addr, &eng, if_match(&etag), &next).await;
     assert_eq!(reply.code, 503, "{}", reply.body);
     assert_eq!(reply.body["kind"], "store_error");
+    assert_eq!(snapshot(addr, &eng).await["history_seq"], history_seq);
 
     let after = snapshot(addr, &eng).await;
     assert_eq!(after["seq"], before["seq"], "Engine は前のまま");
@@ -2336,6 +2339,126 @@ async fn the_history_of_one_alarm_id_tells_the_projects_apart_across_a_takeover(
     assert_eq!(legacy, (None, None));
 }
 
+// ---- snapshot の history_seq と配信の突き合わせ（#1659） ----
+
+/// 最初の `snapshot` の後の `change` のイベントの通番が、`history_seq` の次から `last` まで
+/// 欠けずに続く。
+async fn assert_continues(client: &mut Stream, first: &Value, last: i64) {
+    assert_eq!(first["type"], "snapshot", "{first}");
+    let mut next = first["history_seq"].as_i64().unwrap() + 1;
+    while next <= last {
+        let (_, message) = next_json(client).await;
+        match message["type"].as_str().unwrap() {
+            "change" => {
+                assert!(message.get("history_seq").is_none(), "{message}");
+                for event in message["events"].as_array().unwrap() {
+                    assert_eq!(event["seq"].as_i64(), Some(next), "{message}");
+                    next += 1;
+                }
+            }
+            "status" => assert!(message.get("history_seq").is_none(), "{message}"),
+            other => panic!("{other}: {message}"),
+        }
+    }
+    assert_eq!(next, last + 1);
+}
+
+/// 履歴の口の全件の通番（古い順）。1 から欠けていないことも確かめる。
+async fn history_last(addr: SocketAddr, token: &str) -> i64 {
+    let page = history_of(addr, token, "limit=1000").await;
+    let mut seqs: Vec<i64> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    seqs.reverse();
+    let last = i64::try_from(seqs.len()).unwrap();
+    assert_eq!(seqs, (1..=last).collect::<Vec<_>>());
+    last
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshot_history_seq_joins_the_history_and_the_stream_without_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, admin, eng) = setup(dir.path()).await;
+    let addr = server.local_addr();
+
+    // イベントが 1 件も無ければ 0。
+    let mut early = default_stream(addr, &eng).await;
+    let early_first = next_json(&mut early).await.1;
+    assert_eq!(early_first["history_seq"], 0, "{early_first}");
+    assert_eq!(
+        early_first["history_id"],
+        history_of(addr, &eng, "").await["history_id"]
+    );
+
+    let list = json!([bit("alarm-1", "T1")]);
+    let reply = put(addr, &eng, FIRST, &body("project-a", 1, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let etag = reply.etag().unwrap();
+    connect_hub(&server).await;
+    feed(&server, "T1", true).await;
+    feed(&server, "T1", false).await;
+
+    let mut middle = default_stream(addr, &eng).await;
+    let middle_first = next_json(&mut middle).await.1;
+    let joined = middle_first["history_seq"].as_i64().unwrap();
+    assert!(joined > 0);
+    assert_eq!(joined, history_last(addr, &eng).await);
+
+    feed(&server, "T1", true).await;
+    let current = snapshot(addr, &eng).await;
+    let c = condition(&current, "alarm-1").unwrap();
+    let ack = json!({ "items": [{
+        "id": "alarm-1", "occurrence": c["occurrence"], "recurrence": c["recurrence"],
+    }] });
+    let reply = call(addr, "POST", ACK_PATH, &eng, &[], Some(&ack)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let list = json!([bit("alarm-1", "T1"), bit("alarm-2", "T2")]);
+    let reply = put(addr, &eng, if_match(&etag), &body("project-a", 2, &list)).await;
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    connect_hub(&server).await;
+    feed(&server, "T2", true).await;
+
+    let last = history_last(addr, &eng).await;
+    assert!(last > joined);
+    assert_eq!(snapshot(addr, &eng).await["history_seq"], last);
+    assert_continues(&mut early, &early_first, last).await;
+    assert_continues(&mut middle, &middle_first, last).await;
+    drop((early, middle, admin));
+    let history_id = early_first["history_id"].clone();
+    server.shutdown().await.unwrap();
+
+    // 再起動: 起動で書いたイベントも含めて続きの値。
+    let server = start(config(dir.path())).await.unwrap();
+    let (_admin, eng) = (
+        login(server.local_addr(), issuer::OWNER, issuer::PASSWORD).await,
+        user(&server, "eng2", &["alarm.read"]).await,
+    );
+    let restarted = snapshot(server.local_addr(), &eng).await;
+    let after = history_last(server.local_addr(), &eng).await;
+    assert!(after >= last);
+    assert_eq!(restarted["history_seq"], after);
+    assert_eq!(restarted["history_id"], history_id);
+    server.shutdown().await.unwrap();
+
+    // 行が消えても戻らない（`sqlite_sequence`）。判定しない起動（`hub_id` 無し）でも同じ。
+    sql(dir.path(), "DELETE FROM events").await;
+    for judging in [true, false] {
+        let mut config = config(dir.path());
+        if !judging {
+            config.hub_id = None;
+        }
+        let server = start(config).await.unwrap();
+        let reader = user(&server, &format!("reader-{judging}"), &["alarm.read"]).await;
+        let now = snapshot(server.local_addr(), &reader).await;
+        let seq = now["history_seq"].as_i64().unwrap();
+        assert!(seq >= after, "{now}");
+        server.shutdown().await.unwrap();
+    }
+}
+
 // ---- 分類キー（labels、#1620） ----
 
 fn labelled(id: &str, tag: &str, labels: Value) -> Value {
@@ -2502,6 +2625,41 @@ async fn history_and_snapshot_are_filtered_by_labels() {
     let none = filtered("label.equipment=A-01&label.process=%E7%84%BC%E6%88%90").await;
     assert_eq!(none["conditions"], json!([]));
 
+    // `label_missing` はキーの無い行・`labels` が NULL の行に合う（#1659）。同じキーの値とは
+    // OR、別のキーとは AND。
+    let condition_ids = |snapshot: &Value| -> Vec<String> {
+        snapshot["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let missing = filtered("label_missing=equipment").await;
+    assert_eq!(condition_ids(&missing), ["alarm-3", "alarm-4"]);
+    for field in ["seq", "history_id", "history_seq", "applied"] {
+        assert_eq!(missing[field], all[field], "{field}");
+    }
+    let either = filtered("label.equipment=A-01&label_missing=equipment").await;
+    assert_eq!(condition_ids(&either), ["alarm-1", "alarm-3", "alarm-4"]);
+    let both = filtered("label_missing=equipment&label_missing=process").await;
+    assert_eq!(condition_ids(&both), ["alarm-4"]);
+    let history = history_of(addr, &eng, "label_missing=equipment&limit=1000").await;
+    let events = history["events"].as_array().unwrap();
+    assert!(events.iter().all(|e| e["labels"]["equipment"].is_null()));
+    assert!(events.iter().any(|e| e["labels"].is_null()), "{history}");
+    assert!(
+        events.iter().any(|e| e["alarm_id"] == "alarm-3"),
+        "{history}"
+    );
+    let either = history_of(
+        addr,
+        &eng,
+        "label.equipment=B%2C02&label_missing=equipment&label_missing=equipment&kind=occurred",
+    )
+    .await;
+    assert_eq!(ids(&either), ["alarm-4", "alarm-3", "alarm-2"]);
+
     // 断る形。
     let sixty_four = vec!["label.a=b"; 64].join("&");
     history_of(addr, &eng, &sixty_four).await;
@@ -2516,6 +2674,12 @@ async fn history_and_snapshot_are_filtered_by_labels() {
         format!("{sixty_four}&label.a=b"),
         "label=x".to_owned(),
         "proces=x".to_owned(),
+        "label_missing=".to_owned(),
+        "label_missing".to_owned(),
+        "label_missing=1a".to_owned(),
+        "label_missing=a.b".to_owned(),
+        format!("{sixty_four}&label_missing=a"),
+        vec!["label_missing=a"; 65].join("&"),
     ];
     for path in [alarms::SNAPSHOT_PATH, "/api/v1/alarms/history"] {
         for query in &bad {

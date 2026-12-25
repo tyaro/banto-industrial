@@ -482,6 +482,14 @@ async fn start_server(
         _ => None,
     };
 
+    // 判定しない起動の snapshot の `history_seq`（判定するときは runtime が持つ）。
+    let history_seq = match store::last_event_seq(&pool).await {
+        Ok(seq) => seq,
+        Err(err) => {
+            pool.close().await;
+            return Err(err.into());
+        }
+    };
     let status = Status {
         version: crate::VERSION,
         hub_id: config.hub_id.clone(),
@@ -499,6 +507,7 @@ async fn start_server(
             watch::channel(Arc::new(Snapshot::not_applied(
                 &status.session,
                 config.hub_id.clone(),
+                (status.history_id.clone(), history_seq),
             )))
             .1,
             tokio::sync::broadcast::channel(1).0,

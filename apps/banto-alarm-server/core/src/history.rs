@@ -10,7 +10,7 @@
 //! クエリ: `from`・`to`（UNIX エポックのミリ秒。壁時計の時刻 `wall_time_ms` が `from` 以上
 //! `to` 未満）・`kind`（種類の名前をカンマで区切る。[`store::EVENT_KINDS`] のどれか）・
 //! `alarm`（警報の id）・`project`（イベントが属する Project の id。所属なし・不明〔`null`〕の
-//! 行は合わない）・`label.<キー>`（分類キー。下の「分類キー」）・`before`（この通番より古いもの。続きのカーソル）・`limit`（既定
+//! 行は合わない）・`label.<キー>`・`label_missing`（分類キー。下の「分類キー」）・`before`（この通番より古いもの。続きのカーソル）・`limit`（既定
 //! [`DEFAULT_LIMIT`]・最大 [`MAX_LIMIT`]）。並びは通番の降順（確定の順）。
 //!
 //! 応答: `{"history_id", "events": [...], "next_before": <通番> | null}`。`next_before` は
@@ -25,13 +25,15 @@
 //! イベントが外れても、各イベントだけで判定できる。`null` は所属なし（未適用の間）か不明
 //! （この欄を足す前の行）で、今の Project のものとみなしてはいけない。
 //!
-//! ## 分類キー（#1620）
+//! ## 分類キー（#1620・#1659）
 //!
 //! `label.<キー>=<値>` は、イベントの `labels`（書いた時点の定義の値）で絞る。値は URL
-//! デコードの後の完全一致。同じキーを複数書くと OR、別のキーは AND（カンマ区切りにはしない:
-//! 値にカンマを使えるため）。`labels` が `null` の行と、そのキーの無い行は合わない。キーや値の
-//! 形が違う・条件が合計 [`MAX_LABEL_CONDITIONS`] 個を超えるときは 400。追いつきの口は
-//! 絞らない（通番の欠けを見分けるため）。
+//! デコードの後の完全一致。`label_missing=<キー>` はそのキーの無い行（`labels` が `null` の
+//! 行も）に合う。同じキーの指定（値どうし・値と `label_missing`）は OR、別のキーは AND
+//! （カンマ区切りにはしない: 値にカンマを使えるため）。`label_missing` が無ければ、`labels` が
+//! `null` の行と、そのキーの無い行は合わない。キーや値の形が違う・条件（`label_missing` も
+//! 数える）が合計 [`MAX_LABEL_CONDITIONS`] 個を超えるときは 400。キー `class` は索引で引く
+//! （[`store::read_history`]）。追いつきの口は絞らない（通番の欠けを見分けるため）。
 //!
 //! ## 追いつき（古い順）
 //!
@@ -85,10 +87,10 @@ pub const EVENTS_PATH: &str = "/api/v1/alarms/events";
 pub const DEFAULT_LIMIT: u32 = 100;
 /// `limit` の最大。
 pub const MAX_LIMIT: u32 = 1000;
-/// 分類キーの条件（`label.<キー>=<値>`）の数の上限。
+/// 分類キーの条件（`label.<キー>=<値>`・`label_missing=<キー>`）の数の上限。
 pub const MAX_LABEL_CONDITIONS: usize = 64;
 
-/// クエリから分類キーの条件を分ける。返すのは (キーごとの値、ほかの欄の生の区切り)。
+/// クエリから分類キーの条件を分ける。返すのは (キーごとの条件、ほかの欄の生の区切り)。
 /// snapshot の口（[`crate::alarms`]）も使う。
 pub(crate) fn split_label_query(uri: &Uri) -> Result<(LabelConditions, Vec<&str>), String> {
     let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(uri)
@@ -99,24 +101,33 @@ pub(crate) fn split_label_query(uri: &Uri) -> Result<(LabelConditions, Vec<&str>
     let mut rest = Vec::new();
     let mut conditions = 0;
     for ((name, value), segment) in pairs.into_iter().zip(segments.filter(|s| !s.is_empty())) {
-        let Some(key) = name.strip_prefix("label.") else {
+        if name == "label_missing" {
+            if !definitions::is_label_key(&value) {
+                return Err("label_missing のキーの形が違います".to_owned());
+            }
+            labels.entry(value).or_default().missing = true;
+        } else if let Some(key) = name.strip_prefix("label.") {
+            if !definitions::is_label_key(key) {
+                return Err("label. のキーの形が違います".to_owned());
+            }
+            if value.is_empty() || value.chars().count() > definitions::MAX_LABEL_VALUE_CHARS {
+                return Err(format!(
+                    "label.{key} の値は 1〜{} 文字です",
+                    definitions::MAX_LABEL_VALUE_CHARS
+                ));
+            }
+            let values = &mut labels.entry(key.to_owned()).or_default().values;
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        } else {
             rest.push(segment);
             continue;
-        };
-        if !definitions::is_label_key(key) {
-            return Err("label. のキーの形が違います".to_owned());
-        }
-        if value.is_empty() || value.chars().count() > definitions::MAX_LABEL_VALUE_CHARS {
-            return Err(format!(
-                "label.{key} の値は 1〜{} 文字です",
-                definitions::MAX_LABEL_VALUE_CHARS
-            ));
         }
         conditions += 1;
         if conditions > MAX_LABEL_CONDITIONS {
             return Err(format!("label の条件は {MAX_LABEL_CONDITIONS} 個までです"));
         }
-        labels.entry(key.to_owned()).or_default().push(value);
     }
     Ok((labels, rest))
 }

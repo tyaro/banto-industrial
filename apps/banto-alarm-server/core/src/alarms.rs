@@ -5,11 +5,20 @@
 //! | `GET /api/v1/alarms/snapshot` | `alarm.read`（セッションか API キー） | [`Snapshot`] |
 //! | `GET /api/v1/alarms/stream`（WebSocket） | `alarm.read`。ブラウザは `Sec-WebSocket-Protocol: bearer, <トークン>` でもよい | 最初に [`Snapshot`]、続けて [`Change`]・[`StatusUpdate`] |
 //!
-//! ## 分類キーの絞り込み（#1620）
+//! ## 分類キーの絞り込み（#1620・#1659）
 //!
-//! snapshot はクエリ `label.<キー>=<値>`（規則は [`crate::history`] の「分類キー」と同じ）で
-//! `conditions` を絞れる。`seq`・`version`・`engine`・`applied` は全体のまま。ほかの欄は 400。
+//! snapshot はクエリ `label.<キー>=<値>`・`label_missing=<キー>`（規則は [`crate::history`] の
+//! 「分類キー」と同じ）で `conditions` を絞れる。`seq`・`version`・`engine`・`applied`・
+//! `history_id`・`history_seq` は全体のまま。ほかの欄は 400。
 //! 配信（WebSocket）は絞らない（連番の飛びを見つけるため）。
+//!
+//! ## 履歴との突き合わせ（#1659）
+//!
+//! snapshot の `history_id` は履歴の id、`history_seq` はこの snapshot の状態を確定した保存
+//! までに振った最後の履歴の通番（`events.seq`。1 件も無ければ 0。`seq` とは別）。最初の
+//! `snapshot` の `history_seq` を S とすると、履歴の口には通番 S までの全イベントがあり、
+//! 続く `change` の `events` の通番を順に並べると S+1 から欠けずに続く。`change`・`status`
+//! にはこの 2 欄を付けない。
 //!
 //! ## 確定した状態だけを出す
 //!
@@ -117,8 +126,8 @@ pub const CLOSE_GOING_AWAY: u16 = 1001;
 /// 上限 16 MiB に余裕を持たせた値。
 pub const MAX_STREAM_MESSAGE_BYTES: usize = 15 * 1024 * 1024;
 
-/// snapshot の `conditions` の外の欄（世代・session・`engine`・`applied` の project_id・
-/// hash・適用した人など。どれも長さが限られる）に見込む大きさ。
+/// snapshot の `conditions` の外の欄（世代・session・`history_id`・`history_seq`・`engine`・
+/// `applied` の project_id・hash・適用した人など。どれも長さが限られる）に見込む大きさ。
 const SNAPSHOT_ENVELOPE_BYTES: usize = 16 * 1024;
 
 /// 適用の検査で使う、この定義を当てたときの snapshot の JSON の大きさの上限（バイト）。
@@ -288,6 +297,11 @@ pub struct Snapshot {
     /// 送信順の版（[`Change`]・[`StatusUpdate`] と共通）。
     pub version: u64,
     pub hub_id: Option<String>,
+    /// 履歴の id（履歴の口の `history_id` と同じ）。
+    pub history_id: String,
+    /// この snapshot の状態を確定した保存までに振った最後の履歴の通番（モジュール doc
+    /// 「履歴との突き合わせ」）。
+    pub history_seq: i64,
     /// `GET /api/v1/status/detail` の `engine` と同じ形。「履歴に書けない」は `store_error`。
     pub engine: EngineStatus,
     /// 適用中の定義の識別（無ければ null）。
@@ -346,13 +360,19 @@ pub(crate) fn patched_views(
 
 impl Snapshot {
     /// 定義が無い（判定していない）。
-    pub fn not_applied(session: &SessionInfo, hub_id: Option<String>) -> Self {
+    pub fn not_applied(
+        session: &SessionInfo,
+        hub_id: Option<String>,
+        history: (String, i64),
+    ) -> Self {
         Self {
             generation: u64::try_from(session.generation).unwrap_or(0),
             session_id: session.id.clone(),
             seq: 0,
             version: 0,
             hub_id,
+            history_id: history.0,
+            history_seq: history.1,
             engine: EngineStatus::not_applied(),
             applied: None,
             conditions: Vec::new(),
@@ -364,6 +384,7 @@ impl Snapshot {
         engine: &Engine,
         version: u64,
         hub_id: &str,
+        history: (String, i64),
         status: EngineStatus,
         applied: Option<AppliedDefinitions>,
         conditions: Vec<Arc<ConditionView>>,
@@ -375,6 +396,8 @@ impl Snapshot {
             seq: engine.seq(),
             version,
             hub_id: Some(hub_id.to_owned()),
+            history_id: history.0,
+            history_seq: history.1,
             engine: status,
             applied,
             conditions,
@@ -550,11 +573,15 @@ pub fn router(state: AlarmsState, auth: &Auth) -> Router {
     Router::new().merge(snapshot).merge(stream)
 }
 
-/// `label.<キー>=<値>` だけを受ける。減るのは `conditions` だけで、ほかの欄は全体のまま。
+/// `label.<キー>=<値>`・`label_missing=<キー>` だけを受ける。減るのは `conditions` だけで、ほかの欄は全体のまま。
 async fn snapshot(State(state): State<AlarmsState>, uri: Uri) -> Response {
     let labels = match history::split_label_query(&uri) {
         Ok((labels, rest)) if rest.is_empty() => labels,
-        Ok(_) => return history::bad_request("snapshot のクエリは label.<キー>=<値> だけです"),
+        Ok(_) => {
+            return history::bad_request(
+                "snapshot のクエリは label.<キー>=<値> と label_missing=<キー> だけです",
+            )
+        }
         Err(message) => return history::bad_request(message),
     };
     let snapshot = state.view.borrow().clone();
@@ -563,12 +590,8 @@ async fn snapshot(State(state): State<AlarmsState>, uri: Uri) -> Response {
     }
     let mut filtered = (*snapshot).clone();
     filtered.conditions.retain(|condition| {
-        labels.iter().all(|(key, values)| {
-            condition
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(key))
-                .is_some_and(|value| values.contains(value))
+        labels.iter().all(|(key, wanted)| {
+            wanted.matches(condition.labels.as_ref().and_then(|labels| labels.get(key)))
         })
     });
     Json(filtered).into_response()
